@@ -17,15 +17,43 @@
 
 ## Problem
 
-Split out of SYS-03 (closed 2026-12-16). The torch works on r27-73 (Control Centre FlashlightModule via
-`SweetHaptics` AVFlashlight stand-in -> `kern.sweet_torch`; ADT `/product/camera flash=1` from
-`MKIMAGE_ADT_FLASH=1`), but camera capture and hardware video decode are not ported:
+Split out of SYS-03 (closed 2026-12-16), when neither camera capture nor hardware video decode was ported.
 
-- The ADT has no `/arm-io/isp`, so Camera.app is hidden; launching it from Control Centre crashes it.
-- The iOS 16 path (`phone/audio` `camera_device.c` (~4,900 lines) / `inject_media.c` inside mediaserverd)
-  targets iOS 16 Celestial/CMCapture internals and has no iOS 27.3 equivalent yet. Sensor tables
-  (`camera-imx363.tab`, `camera-imx481.tab`, `camera-imx355.tab`) are not staged.
-- VideoToolbox -> `SweetVenus` hardware decode (`vtvenus`) is not wired; the venus/qsee daemons were not ported.
+**Found on 2026-12-25: most of both was built on the evening of 2026-12-20 and never committed or logged here.** The
+phone holds the only copies, made between 21:01 and 23:57. Copies and hashes: `$PF27/sys04/phone-old/` (not in git).
+None of it is in `state/redfin.toml` (`state diff` lists part of it as unexpected).
+
+| On the phone | What it is | State on r27-fs07-1 (6580E14A), 2026-12-25 |
+|---|---|---|
+| `/System/Library/VideoDecoders/ExampleIPB.videodecoder` (= `/var/local/lib/vtvenus.dylib`) | hardware decoder plug-in | works, in use by `videocodecd`: verified (userland) |
+| `/System/Library/VideoEncoders/ExampleIPB.videoencoder` (= `/var/local/lib/vtvenc.dylib`) | hardware encoder plug-in | loaded by `videocodecd`, instances are created; no frame seen encoded today |
+| `/var/local/lib/SweetCamera.dylib` | the camera behind `cameracaptured` | off: missing from `kern.sweet_exec_inject`. Loaded for a minute it gives iOS a back and a front camera with 10 and 6 formats: verified (userland). Preview and photo not tried |
+| `/var/local/fw/camera-imx{355,363,481}.{tab,isp}` | sensor tables | staged |
+| `/var/local/bin/{camera_test,camera_avtest,venusc,vtenc_test}` | test tools | `camera_avtest` works |
+
+`/private/var/local/camera.log` of 2026-12-20/21 shows live preview from both cameras at 30 fps with exposure, white
+balance and lens shading, and one photograph taken; before that also crashes of `cameracaptured` (signal 11).
+
+### Hardware decoding, measured
+
+1920x1080 30 fps test clips on r27-fs07-1, cable, idle phone; `vtdecode` reads back and checksums every picture:
+
+| Clip | Hardware | Software | Pictures |
+|---|---|---|---|
+| H.264, installed plug-in (in `videocodecd`) | 56.7 fps | 13.6 fps | 300 of 300 equal to the software decoder and to ffmpeg |
+| H.264, plug-in built from this branch (in the test process) | 71.6 fps | | 300 of 300 equal |
+| HEVC 8-bit / 10-bit, through AVAssetReader to BGRA | 74.5 / 74.5 fps | not run | count only |
+
+The clips and reference checksums are in `$PF27/sys04/`.
+
+### Where the source is
+
+- Decoder: this branch, `phone/video/`, from ios-redfin 96c45b3; builds for iOS 27 without code changes.
+- Encoder: ios-redfin `phone/video/vtvenc.c`; not brought over yet.
+- Camera: ios-redfin `phone/audio/{camera_device,camera_isp,inject_media}.c` hold most of it (331 of 375 and 193 of 222
+  of their longer strings are in the binary). About 50 strings are in neither ios-redfin nor HakiOS: that is the lost
+  iOS 27 part. They name the changes: `+[FigMetalContext metalDevice]`, `BWGraph connectOutput:nil`, p420 -> 420f for
+  BWUBNode, BWAssistiveOverlayNode and BWMeteorHeadroomNode, direct JPEG and still buffers, rotation by VTPixelRotation.
 
 ## Goal
 
@@ -34,12 +62,15 @@ decode H.264/HEVC on Venus, with the torch still working.
 
 ## Steps
 
-1. Find where iOS 27.3 capture lives now (cameracaptured / CMCapture in the shared cache) and pick the
-   injection point; decide what of `camera_device.c` carries over.
-2. Stage the sensor tables and add the `/arm-io/isp` + camera ADT nodes behind an mkimage switch.
-3. Wire preview/capture for one sensor end-to-end, then the others; keep the FlashlightModule working.
-4. Wire VideoToolbox -> `SweetVenus` decode and verify with `vtdecode` / `avplay`.
-5. Promote everything into `state/redfin.toml` (0 drift) and update `devices/redfin/device.conf`.
+1. Ask the owner whether the 2026-12-20 camera source still exists somewhere. If not, rebuild it from ios-redfin plus the
+   list above, with the binary as the reference.
+2. With source in git: add `SweetCamera.dylib cameracaptured` to the default of `kern.sweet_exec_inject`
+   (`xnu/src/bsd/dev/sweet_exec_inject.c`). To try it before that, set the sysctl through `pa27 sh` and restart
+   `cameracaptured`; `pa27 state set` refuses the `;` in the value.
+3. Camera app: preview and photo on both cameras, then video recording (needs the encoder), torch still working.
+4. Encoder source and build next to the decoder; check it with `vtenc_test`.
+5. Replace the binaries on the phone with ones built from git, add both plug-in folders to the managed roots and the
+   files to `state/redfin.toml` (0 drift), update `devices/redfin/device.conf`.
 
 ## Done when
 
@@ -50,7 +81,7 @@ decode H.264/HEVC on Venus, with the torch still working.
 
 - Any camera, ISP or torch test shows a thermal or electrical fault, or needs a firmware-partition change.
 
-### Audit findings to fold in (from Pass 2A, `~/redfin27-scratch/gpu-audit-report.md`)
+### Audit findings, done on this branch (b147e74; parser fuzzed on the PC with address and overflow checks)
 
 - **M28 (`phone/tools/vtdecode.m:72-75, 140-150, 177-178, 274-294, 321`):** check `fseek()`/`ftell() >= 0` in `--raw` mode (negative `ftell()` wraps `len + 4` to `3` before `fread()`), check `raw_luma != NULL`, check `ph == 0 || pw <= raw_luma_cap / ph` and `pw <= bpr`, guard `fd != NULL` and `dt > 0`, and `CFRelease()` `hw` and `s`.
 - **Minor (`phone/tools/venus_h264.c:11-24, 41-47, 104-119, 141-158`):** synchronize `crc_tab` lazy init in `crc32_buf()` (check `venusd`/`venusc` callers), add overflow guards in `sps_parse()` (`wmb * 16`, `hmu * 16`, `(l + rr) * ux`) plus `cx + cw <= w` / `cy + ch <= h`, and avoid `uint32_t` truncation of `alen` in `split_aus()`.

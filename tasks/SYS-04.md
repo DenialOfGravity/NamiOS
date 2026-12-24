@@ -49,7 +49,8 @@ The clips and reference checksums are in `$PF27/sys04/`.
 ### Where the source is
 
 - Decoder: this branch, `phone/video/`, from ios-redfin 96c45b3; builds for iOS 27 without code changes.
-- Encoder: ios-redfin `phone/video/vtvenc.c`; not brought over yet.
+- Encoder: this branch, `phone/video/vtvenc.c`, from the same place; its strings match the binary on the phone. The one
+  built here has not run yet.
 - Camera: ios-redfin `phone/audio/{camera_device,camera_isp,inject_media}.c` hold most of it (331 of 375 and 193 of 222
   of their longer strings are in the binary). About 50 strings are in neither ios-redfin nor HakiOS: that is the lost
   iOS 27 part. They name the changes: `+[FigMetalContext metalDevice]`, `BWGraph connectOutput:nil`, p420 -> 420f for
@@ -68,7 +69,7 @@ decode H.264/HEVC on Venus, with the torch still working.
    (`xnu/src/bsd/dev/sweet_exec_inject.c`). To try it before that, set the sysctl through `pa27 sh` and restart
    `cameracaptured`; `pa27 state set` refuses the `;` in the value.
 3. Camera app: preview and photo on both cameras, then video recording (needs the encoder), torch still working.
-4. Encoder source and build next to the decoder; check it with `vtenc_test`.
+4. Check the encoder built from this branch with `vtenc_test`.
 5. Replace the binaries on the phone with ones built from git, add both plug-in folders to the managed roots and the
    files to `state/redfin.toml` (0 drift), update `devices/redfin/device.conf`.
 

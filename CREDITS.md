@@ -16,7 +16,7 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   modular `phone/hmetal/bench/plugin/` bundle, A620 `ChipInfo`/fixtures, and stage cache/YCbCr/rotation work).
 - **ios-sweet** (dipa-studio, <https://github.com/dipa-studio/ios-sweet>, MIT) and **ios-flame**
   (NWylynko / Yofuness, <https://github.com/NWylynko/ios-flame>, MIT): foundational XNU-on-Qualcomm port,
-  shim, `Sweet*` IOKit drivers, and Venus video stack.
+  shim, `Sweet*` IOKit drivers, and Venus video stack (`phone/video/`, by way of ios-redfin, MIT).
 - **HakiOS** (OOSEX GANG, <https://github.com/oosexgang/hakios-xnu-kernel>, MIT / APSL-2.0) and
   **Pixel 4a `sunfish-27`** (lopro104, <https://github.com/lopro104/hakios_kernel_google_sunfish> &
   <https://github.com/lopro104/hakios_device_google_sunfish>, MIT / APSL-2.0): `pacstrip.c`, `fips26.py`,

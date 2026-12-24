@@ -11,13 +11,15 @@
  * temporal processing, then FinishDelayedFrames. --hw: require (default) / enable hardware (the decoder
  * specification keys), any (no keys), off (EnableHardware... = false: the software reference). --inproc:
  * kVTDecompressionSessionOption_AllowClientProcessDecode, so the decoder runs in this process instead of
- * mediaserverd (a plugin crash only kills vtdecode). Prints the session's hardware flag, then per output frame
+ * mediaserverd (a plugin crash only kills vtdecode). --plugin PATH (implies --inproc): load a decoder plug-in that
+ * is not installed (phone/video/out/ExampleIPB.videodecoder) and register it in this process only. Prints the session's hardware flag, then per output frame
  * (output order) pts, size, flags and the CRC32 of the visible luma (venusc's / venusctl's CRC), then frames,
  * dropped, errors, wall time (first DecodeFrame to the last frame) and fps. Exit 0: every AU came back as a frame.
  */
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/time.h>
 #include "venus_h264.h"
@@ -69,7 +71,7 @@ static void raw_output(void *refcon, void *frame, OSStatus st, VTDecodeInfoFlags
 		const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), pw = CVPixelBufferGetWidthOfPlane(pb, 0),
 		       ph = CVPixelBufferGetHeightOfPlane(pb, 0);
-		if (y && pw * ph <= raw_luma_cap) {
+		if (y && raw_luma && pw <= bpr && (ph == 0 || pw <= raw_luma_cap / ph)) {
 			for (size_t r = 0; r < ph; r++)
 				memcpy(raw_luma + r * pw, y + r * bpr, pw);
 			crc = crc32_buf(raw_luma, pw * ph);
@@ -111,7 +113,7 @@ static int raw_nal(const uint8_t *s, size_t len, size_t *pos, size_t *off, size_
 
 static int raw_main(int argc, char **argv)
 {
-	const char *in = NULL, *hw = "require";
+	const char *in = NULL, *hw = "require", *plugin = NULL;
 	int inproc = 0, maxf = -1;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (int i = 2; i < argc; i++) {
@@ -119,6 +121,8 @@ static int raw_main(int argc, char **argv)
 			hw = argv[++i];
 		else if (!strcmp(argv[i], "--inproc"))
 			inproc = 1;
+		else if (!strcmp(argv[i], "--plugin") && i + 1 < argc)
+			plugin = argv[++i], inproc = 1;
 		else if (!strcmp(argv[i], "--frames") && i + 1 < argc)
 			maxf = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--quiet"))
@@ -129,20 +133,35 @@ static int raw_main(int argc, char **argv)
 			in = NULL, i = argc;
 	}
 	if (!in || maxf == 0 || (strcmp(hw, "require") && strcmp(hw, "enable") && strcmp(hw, "any") && strcmp(hw, "off"))) {
-		fprintf(stderr, "usage: vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--frames N] [--quiet]\n");
+		fprintf(stderr, "usage: vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--plugin PATH] [--frames N] [--quiet]\n");
 		return 2;
+	}
+	if (plugin) {
+		void *dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
+		void (*reg)(void) = dl ? (void (*)(void))dlsym(dl, "ExampleIPBDecoderRegister") : NULL;
+		if (!reg) {
+			printf("vtdecode: plug-in %s: %s\n", plugin, dlerror());
+			return 1;
+		}
+		reg();
+		printf("vtdecode: plug-in %s registered in this process\n", plugin);
 	}
 	FILE *fp = fopen(in, "rb");
 	if (!fp) {
 		printf("vtdecode: can't read %s\n", in);
 		return 1;
 	}
-	fseek(fp, 0, SEEK_END);
-	size_t len = (size_t)ftell(fp);
-	fseek(fp, 0, SEEK_SET);
+	long flen = fseek(fp, 0, SEEK_END) ? -1 : ftell(fp);
+	if (flen <= 0 || flen > INT32_MAX || fseek(fp, 0, SEEK_SET)) {
+		printf("vtdecode: %s: empty, over 2 GB or not seekable\n", in);
+		fclose(fp);
+		return 1;
+	}
+	size_t len = (size_t)flen;
 	uint8_t *s = malloc(len + 4);
 	if (!s || fread(s, 1, len, fp) != len) {
 		printf("vtdecode: can't read %s\n", in);
+		fclose(fp);
 		return 1;
 	}
 	fclose(fp);
@@ -191,11 +210,16 @@ static int raw_main(int argc, char **argv)
 	VTDecompressionSessionRef vs = NULL;
 	st = VTDecompressionSessionCreateWithOptions(NULL, fd, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs,
 	    &cb, (__bridge CFDictionaryRef)opts, &vs);
-	printf("vtdecode: session (--hw %s%s): OSStatus %d\n", hw, inproc ? ", in process" : ", remote (mediaserverd)", (int)st);
+	printf("vtdecode: session (--hw %s%s): OSStatus %d\n", hw, inproc ? ", in process" : ", remote", (int)st);
 	if (st || !vs)
 		return 1;
 	CFBooleanRef hwflag = NULL;
 	VTSessionCopyProperty(vs, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hwflag);
+	CFStringRef did = NULL;
+	if (!VTSessionCopyProperty(vs, CFSTR("DecoderID"), NULL, &did) && did)
+		printf("vtdecode: decoder: %s\n", [(__bridge id)did description].UTF8String);
+	if (did)
+		CFRelease(did);
 	printf("vtdecode: using hardware decoder: %s\n", hwflag == kCFBooleanTrue ? "yes" : hwflag ? "no" : "unknown");
 	if (hwflag)
 		CFRelease(hwflag);
@@ -272,6 +296,10 @@ int main(int argc, char **argv)
 			return 1;
 		AVAssetTrack *t = tracks[0];
 		CMFormatDescriptionRef fd = (__bridge CMFormatDescriptionRef)t.formatDescriptions.firstObject;
+		if (!fd) {
+			printf("no format description\n");
+			return 1;
+		}
 		FourCharCode codec = CMFormatDescriptionGetMediaSubType(fd);
 		CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fd);
 		printf("codec %c%c%c%c %dx%d nominal %.1f fps\n", codec >> 24, codec >> 16, codec >> 8, codec,
@@ -281,8 +309,10 @@ int main(int argc, char **argv)
 		NSDictionary *spec = @{ (__bridge id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES };
 		OSStatus st = VTDecompressionSessionCreate(NULL, fd, (__bridge CFDictionaryRef)spec, NULL, NULL, &s);
 		printf("VTDecompressionSession (require hardware): OSStatus %d\n", (int)st);
-		if (s)
+		if (s) {
 			VTDecompressionSessionInvalidate(s);
+			CFRelease(s);
+		}
 		s = NULL;
 		st = VTDecompressionSessionCreate(NULL, fd, NULL, NULL, NULL, &s);
 		printf("VTDecompressionSession (any decoder, software allowed): OSStatus %d\n", (int)st);
@@ -290,7 +320,10 @@ int main(int argc, char **argv)
 			CFBooleanRef hw = NULL;
 			VTSessionCopyProperty(s, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
 			printf("  using hardware decoder: %s\n", hw == kCFBooleanTrue ? "yes" : "no");
+			if (hw)
+				CFRelease(hw);
 			VTDecompressionSessionInvalidate(s);
+			CFRelease(s);
 		}
 
 		NSError *err = nil;
@@ -318,7 +351,7 @@ int main(int argc, char **argv)
 				break;
 		}
 		double dt = CFAbsoluteTimeGetCurrent() - t0;
-		printf("decoded %u frames in %.2f s = %.1f fps (status %ld %s)\n", frames, dt, frames / dt,
+		printf("decoded %u frames in %.2f s = %.1f fps (status %ld %s)\n", frames, dt, dt > 0 ? frames / dt : 0.0,
 		    (long)r.status, r.error ? r.error.description.UTF8String : "");
 	}
 	return 0;

@@ -302,6 +302,10 @@ build_ios27-userland() {
 	install -m755 phone/bt/out/bluetool "$U/var/local/bin/bluetool"
 	install -m755 phone/haptics/out/SweetHaptics.dylib "$U/var/local/lib/SweetHaptics.dylib"
 	install -m755 phone/fps/out/SweetFPS.dylib "$U/var/local/lib/SweetFPS.dylib"
+	# SYS-04: the VideoToolbox decoder plug-in for the Venus video hardware (client of the kernel service SweetVenus)
+	bash phone/video/build.sh || return 1
+	mkdir -p "$U/System/Library/VideoDecoders"
+	install -m755 phone/video/out/ExampleIPB.videodecoder "$U/System/Library/VideoDecoders/ExampleIPB.videodecoder"
 	# SYS-03: the iOS 16 on-phone debugging tools (phone/tools: sweetmon, sweettrace, sweetctl, pvm, tsample, ...,
 	# toybox-full). A name that is also a pinned bootstrap import below keeps the pinned binary (it is overwritten).
 	bash phone/tools/build.sh || return 1

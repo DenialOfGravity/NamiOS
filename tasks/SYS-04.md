@@ -56,6 +56,30 @@ The clips and reference checksums are in `$PF27/sys04/`.
   iOS 27 part. They name the changes: `+[FigMetalContext metalDevice]`, `BWGraph connectOutput:nil`, p420 -> 420f for
   BWUBNode, BWAssistiveOverlayNode and BWMeteorHeadroomNode, direct JPEG and still buffers, rotation by VTPixelRotation.
 
+### How hard is rebuilding the camera source from iOS 16? (evaluated 2026-12-25, on the PC)
+
+**Moderate (about 2 of 5), and the result can be checked.** Method: `camera_device.c`, `camera_isp.c` and `inject_media.c`
+from ios-redfin 96c45b3 built with this repo's toolchain (`-O2`), then compared function by function with the phone's
+`SweetCamera.dylib`, which kept its function names (156 functions, 30,842 instructions).
+
+| | functions | instructions |
+|---|---|---|
+| the same as iOS 16 | 128 | 17,556 |
+| changed | 14, plus the import stubs | 11,286 (most of it unchanged code inside `_frames`, `_render_line`) |
+| new | 13 | 2,000 |
+
+- Changed, by size of the difference: `_set_format_requirements`, `_emit_sample_buffer`, `_stream_copy_property` (new metadata
+  keys through `_put`/`_key_is`), `_frames` (+313 instructions), `_shared_vendor`, `_redwood_media_init`; small edits in
+  `_stream_stop`, `_stream_finalize`, `_stream_set_property`, `_isp_ae`, `_give`, `_gnr_render`,
+  `_redwood_camera_device_create`. `_render_line` calls and says the same as before: probably only compiled differently.
+- New: `_format_from` (replaces `_format` and `_format_list`), rotation and scaling (`_fast_rot_transfer`, `_nv12_rot_piece`,
+  `_nv12_scale_piece`), a Metal device fallback, a guard for `BWGraph connectOutput:nil`, two passthrough render nodes, crash
+  handlers. `zword` turns the six tried into readable C (`_format_from` complete in 257 lines).
+- The ISP code, sensor tables and 3A are (nearly) unchanged, `_isp_ae` by a few instructions; those would have been the hard part.
+- How to check it: the comparison must reach "same" for each function, and the old binary is there to compare behaviour.
+- Not covered: whether preview and photos work with the old binary. That was never tried here (only that iOS lists both
+  cameras), so faults in it would be rebuilt too. Try the old binary with the owner first.
+
 ## Goal
 
 Camera.app shows a live preview and takes photos on the rear and front sensors, and AVPlayer/VideoToolbox
@@ -63,8 +87,9 @@ decode H.264/HEVC on Venus, with the torch still working.
 
 ## Steps
 
-1. Ask the owner whether the 2026-12-20 camera source still exists somewhere. If not, rebuild it from ios-redfin plus the
-   list above, with the binary as the reference.
+1. The owner has no copy of the 2026-12-20 camera source for now (2026-12-25). Rebuild it from ios-redfin 96c45b3 plus the
+   27 functions listed under "How hard is rebuilding", until the comparison with the phone's binary shows no difference that
+   is not explained. Before that, try preview and a photo with the old binary.
 2. With source in git: add `SweetCamera.dylib cameracaptured` to the default of `kern.sweet_exec_inject`
    (`xnu/src/bsd/dev/sweet_exec_inject.c`). To try it before that, set the sysctl through `pa27 sh` and restart
    `cameracaptured`; `pa27 state set` refuses the `;` in the value.

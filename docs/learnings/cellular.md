@@ -74,3 +74,39 @@ Evidence: PWR-25: tsample of abm-helper on r27-pwr25-6 (deadlock in CoredumpTrac
 ### L18 · 2026-12-24 17:45 · KRN-15/claude · r27-usb02-1 (F2870873) · observed
 To tell from iOS 27.3 logs what carried a phone call: CommCenter logs at dial time "Voice Call state change: active=true ... CS: true|false, VoIP: true|false" and "ShouldNormalCallContinue: BBOnline, IMSReg, WiFiReg". CS true with IMSReg and WiFiReg false is a circuit-switched cellular call. On LTE the modem then falls back to 3G by itself: NAS SigInfo (0x0051) changes from TLV 0x14 (LTE) to 0x13 (WCDMA) and "kRatUTRAN system: CS attach" follows. The kernel SWEET VOICE lines cannot tell, since they only show that the audio runs through the modem and DSP. Read it afterwards with /var/local/bin/oslogshow FROM TO -l CommCenter, filtered on the phone, because pa27 sh cuts long output to about 200 lines
 Evidence: call of 2026-12-24 17:39:01 on r27-usb02-1 (F2870873): oslogshow CommCenter, klog uptime 1902.9-1915.6, ipsec0/ipsec1 0 packets since boot
+
+### L19 · 2026-12-25 00:08 · TEL-06/claude · r27-fs07-1 (6580E14A) · inferred
+On iOS 27.3 the phone side runs IMS (SIP, AKA, IPsec in libIPTelephony.dylib) and the modem only carries the voice through a QMI media service (QMIRTPCommandDriver, namespace ms). The Pixel 5 modem under our kernel publishes neither that service (0x52 in sweet_qmux.c's names, number not confirmed) nor IMSS 0x12, only PDC 0x24, so CommCenter's VoLTE has no voice path. kern.sweet_bb_state lists the modem's services as svc:verinst@node:port in hex. The modem's carrier configuration requests (/readonly/vendor/mbn/...) fail because sweet_efs.c serves only /readonly/firmware/image/ and /readwrite/; the files are in the Pixel's vendor.img under /rfs/msm/mpss/readonly/vendor/mbn
+Evidence: strings and symbols of libIPTelephony 24C69; kern.sweet_bb_state on r27-fs07-1 (6580E14A); debugfs of vendor.img UP1A.231105.001.B2
+
+### L20 · 2026-12-25 00:22 · TEL-06/claude · r27-fs07-1 (6580E14A) · observed
+The Pixel 5 modem (MPSS) takes its carrier settings (MCFG) in two steps: at each boot it reads /readonly/vendor/mbn/mcfg_{hw,sw}/mbn_{hw,sw}.dig over TFTP and, if the digest differs from its stored one, mbn_*.txt and every file listed there; then a configuration must be selected. PDC 0x22 answering result 0x10 (not provisioned) means none is selected, so not even SW_DEFAULT applies and all of the modem's IMS services stay off (no IMSS 0x12 on QRTR). Loaded is not selected: PDC 0x24 lists 25 stored carrier files on this phone while none is active. Which SIMs a file is for is in its MCFG_TRL trailer: tag 4 = ICCID prefixes, tag 6 = MCC/MNC pairs.
+Evidence: phone/tools/pdcread.c on r27-fs07-1 2026-12-25; strings of modem.b*; ~/redfin27-work/radio/mbn
+
+### L21 · 2026-12-25 00:22 · TEL-06/claude · r27-fs07-1 (6580E14A) · observed
+QRTR flow control on /dev/sweet-mqrtr and -aux is up to the program: the modem stops after 10 packets to a port until it gets RESUME_TX (type 7, payload {7, node 1, own port, 0, 0}) in reply to a packet whose header has confirm_rx set. The block belongs to the port number and stays after the program exits (DEL_CLIENT at close did not clear it), so the next run on that port gets no answer at all and looks like a dead modem; sending one RESUME_TX first clears it.
+Evidence: pdcread: run 1 stopped after 10 answers, run 2 got 0, run 3 with RESUME_TX got all, modem never restarted (klog)
+
+### L22 · 2026-12-25 00:37 · TEL-06/claude · r27-tel06-1 (3A17F96E) · observed
+PDC on the Pixel 5 modem: List Configs (0x24) returns at most 25 entries and sets TLV 0x12 = 1 when there are more, so a short list does not show that a file is missing. A configuration's ID is the SHA-1 of its .mbn file: ask for one with Get Config Info (0x28). 0x2D reads the features of a slot (TLV 0x01 = slot; answer TLV 0x11 = selection mode, 3 = automatic by SIM), 0x2E sets them. If mbn_sw.dig equals the digest the modem stored, it reads only that file and neither loads nor selects anything, even with automatic selection on and none active.
+Evidence: phone/tools/pdcread.c on r27-tel06-1, two boots 2026-12-25; layouts from libqmiservices.so and libril-qc-hal-qmi.so of the Pixel vendor image
+
+### L23 · 2026-12-25 00:51 · TEL-06/claude · r27-tel06-1 (3A17F96E) · observed
+The Pixel 5 modem reloads its carrier files (MCFG) only when mbn_sw.dig differs from the digest it stored: any other 32 bytes make it read mbn_sw.txt and the listed files at its next start, and with automatic selection on (PDC 0x2D mode 3) it then activates the file matching the SIM by itself, without PDC 0x23/0x27. The choice is kept in the rmtfs storage, so it holds across restarts and under other kernels. IMSS (0x12) and IMSA (0x21) appear on QRTR only once a carrier file is active.
+Evidence: r27-tel06-1 (3A17F96E): klog mbn reads, pdcread before/after and after a second restart, kern.sweet_bb_state; tasks/TEL-06.md
+
+### L24 · 2026-12-25 00:51 · TEL-06/claude · r27-tel06-1 (3A17F96E) · observed
+IMSA (0x21) and IMSS (0x12) on the Pixel 5 modem refuse every query with error 0x46 until the client binds to a SIM: IMSA 0x33 with TLV 0x10, IMSS 0x98 with TLV 0x01 (u32 0 = first SIM). Then IMSA 0x20 TLV 0x12 is the registration (0 not registered, 1 registering, 2 registered, 3 limited) and IMSS 0x90 which services are switched on (0x11 voice, 0x15 Wi-Fi calling, 0x19 registration, 0x1b SMS). Switched on does not mean registered.
+Evidence: phone/tools/pdcread.c -r on r27-tel06-1; message layouts from libqmi and the Pixel's libqmiservices.so
+
+### L25 · 2026-12-25 00:51 · TEL-06/claude · r27-tel06-1 (3A17F96E) · inferred
+The Pixel 5 modem's own IMS contains a client for QMI service 0x302 (IMS DCM, the IMS data connection manager), which on Android the phone side serves from imsdatadaemon (PDP activate/deactivate, get IP address, link address; 17 messages, 7 indications). Our kernel announces only 0x40, 0x1000, 0xe and 0xf to the modem. So the modem's IMS may stay unregistered with error 0 because nobody answers its request for the ims connection; it may also apply only in hybrid mode (/nv/item_files/ims/ims_hybrid_enable, set to 1 by the Pixel's mcfg_hw files).
+Evidence: modem firmware strings ims_qmi_dcm_client.c, qpDcm.c; service object 0x302 in vendor imsdatadaemon at 0x28ab8; kern.sweet_bb_state on r27-tel06-1
+
+### L26 · 2026-12-25 01:07 · TEL-06/claude · r27-tel06-2 (70CF3477) · observed
+The Pixel 5 modem's IMS waits for QMI service 0x302 instance 1 (IMS DCM) on the phone's side: within 1 ms of the NEW_SERVER it sends 0x23 (its fe80:: address and port 9099), 0x2e and 0x34, and 3-4 s later 0x20, TLV 0x01 starting with the APN name 'ims', which asks us to open that data connection. Refused with QMI error 0x5e it does not ask again for at least 70 s and IMSA stays at not registered. A program can stand in for a missing phone-side service without a kernel change: open /dev/qrtr, MQRTR_IOC_PORT, write a NEW_SERVER packet.
+Evidence: phone/tools/qmilisten.c on r27-tel06-1 (75 s) and r27-tel06-2 (25 s, fresh boot); message table in vendor imsdatadaemon; confirms the inferred L25
+
+### L27 · 2026-12-25 01:07 · TEL-06/claude · r27-tel06-2 (70CF3477) · observed
+Whether an LTE cell offers voice over LTE is TLV 0x21 of NAS SysInfo (0x004d answer, 0x004e indication); CommCenter's log prints those messages as <private>, so read it in the kernel (kern.sweet_lte_voice in sweet_qmux.c, taken from traffic CommCenter already has, no extra NAS client). It is 0 until the SIM has registered, so read it after the PIN is through.
+Evidence: r27-tel06-2 klog 74.435 (0) and 74.697 (1); libqmi qmi-service-nas.json 'LTE Voice Support'

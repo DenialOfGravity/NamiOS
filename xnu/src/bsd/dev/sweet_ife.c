@@ -1056,8 +1056,8 @@ sweet_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 		sweet_ife_clocks_down();
 		return EIO;
 	}
-	/* Kick CSID0 TPG */
-	iwr(ife.csid0, CSID_TPG_CTRL, 0x1u);
+	/* Kick CSID0 TPG (same control word as sweet_cam.c: payload/color-bar/4-lane/en) */
+	iwr(ife.csid0, CSID_TPG_CTRL, (4u << 20) | (0x80u << 8) | (3u << 4) | 7u);
 	ife.tpg_on = true;
 
 	bool got_sof = false, got_done = false;

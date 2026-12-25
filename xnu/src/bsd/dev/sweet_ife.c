@@ -130,9 +130,9 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 
 #define IFE_CAMIF_CMD           0x0478u
 #define IFE_CAMIF_CFG           0x047cu
-#define IFE_CAMIF_FRAME_CFG     0x0488u
-#define IFE_CAMIF_WINDOW_W      0x048cu
-#define IFE_CAMIF_WINDOW_H      0x0490u
+#define IFE_CAMIF_LINE_SKIP     0x0488u /* PDAF lineSkip mask (0 when PDAF skip disabled) */
+#define IFE_CAMIF_PIXEL_SKIP    0x048cu /* PDAF pixelSkip mask (0 when PDAF skip disabled) */
+#define IFE_CAMIF_SUBSAMPLE     0x0490u
 #define IFE_CAMIF_IRQ_SUB_PAT   0x049cu
 #define IFE_CAMIF_EPOCH_IRQ     0x04a0u
 #define IFE_REG_UPDATE          0x04acu
@@ -208,9 +208,12 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 #define BUS_IRQ_STATUS2         0x2064u
 #define BUS_IRQ_GLOBAL_CLEAR    0x2068u
 #define BUS_COMP_ERROR          0x206cu
+#define BUS_IMAGE_SIZE_VIOL     0x2074u
+#define BUS_CCIF_VIOL           0x2078u
 #define BUS_ADDR_SYNC_FRAME_HDR 0x2080u
 #define BUS_ADDR_SYNC_NO_SYNC   0x2084u
 #define BUS_TEST_CTRL           0x211cu
+#define BUS_PERF_CFG            0x226cu /* vfe175_130_bus_hw_info+0x4c: init to 0x82 */
 
 /* Write Master k (WM3 = FULL Y, WM4 = FULL CbCr) */
 #define WM_BASE(k)              (0x2200u + 0x100u * (k))
@@ -565,11 +568,12 @@ csid0_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t w
 {
 	vm_offset_t c = ife.csid0;
 	/*
-	 * CSID175_200 IPP_CFG0 (0x200):
-	 *   [26:22] VC, [21:16] DT (0x2b = RAW10), [15:12] decode_format (2 = MIPI RAW10 -> 10-bit unpacked),
-	 *   [2] timestamp_en, [31] pipe_en.
+	 * CSID175_200 IPP_CFG0 (0x200) (verified against cam_ife_csid.ko cam_ife_csid_init_hw):
+	 *   [26:22] VC, [21:16] DT (0x2b = RAW10), [15:12] decode_format (2 = MIPI RAW10 -> 10-bit),
+	 *   [7] ipp_pix_sel (ipp_reg_offset+0x94 = 7), [1:0] 0x3, [31] pipe_en.
+	 *   IPP_CFG1 (0x204) |= 0x2.
 	 */
-	uint32_t ipp_cfg0 = (vc << 22) | (RAW10_DT << 16) | (2u << 12) | (1u << 2);
+	uint32_t ipp_cfg0 = (vc << 22) | (RAW10_DT << 16) | (2u << 12) | (1u << 7) | 0x3u;
 
 	iwr(c, CSID_RX_CFG0, (lanes - 1u) | (lane_cfg << 4) | ((uint32_t)(phy < 0 ? 0 : (phy & 3)) << 20));
 	iwr(c, CSID_RX_CFG1, (1u << 6) | 1u);
@@ -588,7 +592,7 @@ csid0_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t w
 	}
 
 	iwr(c, CSID_IPP_CFG0, ipp_cfg0);
-	iwr(c, CSID_IPP_CFG1, 0);
+	iwr(c, CSID_IPP_CFG1, ird(c, CSID_IPP_CFG1) | 0x2u);
 	iwr(c, CSID_IPP_FRM_DROP_PER, 1);
 	iwr(c, CSID_IPP_FRM_DROP_PAT, 0);
 	iwr(c, CSID_IPP_IRQ_SUB_PER, 1);
@@ -806,7 +810,7 @@ ife0_config_wm(uint32_t wm, uint32_t pa, uint32_t width_bytes, uint32_t height, 
 	iwr(f, WM_IRQ_SUB_PERIOD(wm), 0);
 	iwr(f, WM_IRQ_SUB_PATTERN(wm), 1);
 	iwr(f, WM_IMAGE_ADDR(wm), pa);
-	iwr(f, WM_FRAME_INC(wm), 0);
+	iwr(f, WM_FRAME_INC(wm), stride * height);
 	iwr(f, WM_CFG(wm), 1u); /* line mode (en=1, mode=0) for pixel YUV write masters */
 }
 
@@ -855,18 +859,18 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 
 	/*
 	 * CAMIF (vfe175_130 / camxifecamiftitan17x):
-	 *   0x47c CFG       = 0x004000c0 (vfe_output_en + timing defaults)
-	 *   0x488 FRAME_CFG = height (active lines)
-	 *   0x48c WINDOW_W  = width  (active pixels)
+	 *   0x47c CFG       = 0x004000c0 (vfe_output_en + timing defaults, bit 5 PDAF skip off)
+	 *   0x488 LINE_SKIP = 0 (PDAF lineSkip mask)
+	 *   0x48c PIX_SKIP  = 0 (PDAF pixelSkip mask)
 	 *   0x490 SUBSAMPLE = 0x0f0f (no drop)
 	 *   0x49c IRQ_SUB   = 0x1
 	 *   0xce4 RAW_CROP_W = (first_pixel << 16) | last_pixel
 	 *   0xce8 RAW_CROP_H = (first_line  << 16) | last_line
 	 */
 	iwr(f, IFE_CAMIF_CFG, 0x004000c0u);
-	iwr(f, IFE_CAMIF_FRAME_CFG, height & 0xffffu);
-	iwr(f, IFE_CAMIF_WINDOW_W, width & 0xffffu);
-	iwr(f, IFE_CAMIF_WINDOW_H, 0x0f0fu);
+	iwr(f, IFE_CAMIF_LINE_SKIP, 0);
+	iwr(f, IFE_CAMIF_PIXEL_SKIP, 0);
+	iwr(f, IFE_CAMIF_SUBSAMPLE, 0x0f0fu);
 	iwr(f, IFE_CAMIF_IRQ_SUB_PAT, 0x1u);
 	iwr(f, IFE_CAMIF_RAW_CROP_W, (0u << 16) | ((width - 1u) & 0x3fffu));
 	iwr(f, IFE_CAMIF_RAW_CROP_H, (0u << 16) | ((height - 1u) & 0x3fffu));
@@ -910,6 +914,7 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_FULL_C_RCC_EN, RCC_EN_ROUND | RCC_EN_CLAMP);
 
 	/* Bus Ver2 setup: WM3 (Y PLAIN_8) + WM4 (CbCr PLAIN_8_SWAP = NV12) */
+	iwr(f, BUS_PERF_CFG, 0x82u);
 	iwr(f, BUS_ADDR_SYNC_FRAME_HDR, 0);
 	iwr(f, BUS_CGC_OVD, 0xfffffu);
 	iwr(f, BUS_TEST_CTRL, 0);
@@ -1043,12 +1048,13 @@ sweet_ife_show_paths(const char *when)
 	}
 	vm_offset_t c = ife.csid0, f = ife.ife0;
 	printf("SWEET IFE: %s: CSID0 rx irq %#x pkts %u ecc %#x crc %u; IPP irq %#x status %#x; "
-	    "IFE0 irq %#x %#x viol %#x; bus irq %#x %#x %#x comp %#x; WM3 %#x/%#x WM4 %#x/%#x\n",
+	    "IFE0 irq %#x %#x viol %#x; bus irq %#x %#x %#x comp %#x isv %#x ccif %#x; WM3 %#x/%#x WM4 %#x/%#x\n",
 	    when,
 	    ird(c, CSID_RX_IRQ_STATUS), ird(c, CSID_RX_PKTS), ird(c, CSID_RX_ECC), ird(c, CSID_RX_CRC),
 	    ird(c, CSID_IPP_IRQ_STATUS), ird(c, CSID_IPP_STATUS),
 	    ird(f, IFE_IRQ_STATUS0), ird(f, IFE_IRQ_STATUS1), ird(f, IFE_VIOLATION_STATUS),
-	    ird(f, BUS_IRQ_STATUS0), ird(f, BUS_IRQ_STATUS1), ird(f, BUS_IRQ_STATUS2), ird(f, BUS_COMP_ERROR),
+	    ird(f, BUS_IRQ_STATUS0), ird(f, BUS_IRQ_STATUS1), ird(f, BUS_IRQ_STATUS2),
+	    ird(f, BUS_COMP_ERROR), ird(f, BUS_IMAGE_SIZE_VIOL), ird(f, BUS_CCIF_VIOL),
 	    ird(f, WM_STATUS0(WM_FULL_Y)), ird(f, WM_STATUS1(WM_FULL_Y)),
 	    ird(f, WM_STATUS0(WM_FULL_C)), ird(f, WM_STATUS1(WM_FULL_C)));
 }

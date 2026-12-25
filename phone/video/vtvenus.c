@@ -1619,10 +1619,24 @@ static OSStatus submit(struct vd *v, VTVideoDecoderFrame frame, CMSampleBufferRe
 	}
 	v->sent_cfg = 1;
 	v->need_sync = 0;
+	if (v->n_in == 0)
+		say("first frame flags %#x", (unsigned)flags);
 	v->n_in++;
 	gop_add(v, v->tx + (with_ps ? v->ps_len : 0), (size_t)len - (with_ps ? v->ps_len : 0), tag, sync);
-	if (info)
-		*info = kVTDecodeInfo_Asynchronous;
+	if (flags & kVTDecodeFrame_EnableAsynchronousDecompression) {
+		if (info)
+			*info = kVTDecodeInfo_Asynchronous;
+		return 0;
+	}
+	/* SYS-04: synchronous DecodeFrame (bit 0 clear): VideoToolbox drops the frame token right after we return 0
+	 * if (flags & 0x9) == 0, so wait until reader finishes VTDecoderSessionEmitDecodedFrame for this tag. */
+	pthread_mutex_lock(&v->mu);
+	double sw0 = mono();
+	int lim = io_ms(v);
+	while (((s->used && s->tag == tag) || v->emitting > 0) && !v->dead && !v->lost && !v->invalid &&
+	       (mono() - sw0) * 1e3 < lim)
+		wait_ms(v, 20);
+	pthread_mutex_unlock(&v->mu);
 	return 0;
 }
 

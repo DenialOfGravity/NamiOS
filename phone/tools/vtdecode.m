@@ -37,6 +37,7 @@ extern OSStatus VTDecompressionSessionCreateWithOptions(CFAllocatorRef, CMVideoF
 
 /* ---- --raw (video 4b) ---- */
 static pthread_mutex_t raw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t raw_cv = PTHREAD_COND_INITIALIZER;
 static int raw_out, raw_drop, raw_err, raw_quiet;
 static double raw_t_last;
 static uint8_t *raw_luma;
@@ -62,6 +63,7 @@ static void raw_output(void *refcon, void *frame, OSStatus st, VTDecodeInfoFlags
 		if (!raw_quiet)
 			printf("vtdecode: frame (AU %ld): status %d, info flags %#x, %s\n", (long)(intptr_t)frame, (int)st,
 			    (unsigned)flags, ib ? "image" : "no image");
+		pthread_cond_broadcast(&raw_cv);
 		pthread_mutex_unlock(&raw_mu);
 		return;
 	}
@@ -91,6 +93,7 @@ static void raw_output(void *refcon, void *frame, OSStatus st, VTDecodeInfoFlags
 			    (long)(intptr_t)frame, w, h, f >> 24, f >> 16, f >> 8, f);
 	}
 	raw_out++;
+	pthread_cond_broadcast(&raw_cv);
 	pthread_mutex_unlock(&raw_mu);
 }
 
@@ -117,7 +120,7 @@ static int raw_nal(const uint8_t *s, size_t len, size_t *pos, size_t *off, size_
 static int raw_main(int argc, char **argv)
 {
 	const char *in = NULL, *hw = "require", *plugin = NULL;
-	int inproc = 0, maxf = -1;
+	int inproc = 0, maxf = -1, lockstep = 0, sync_mode = 0;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "--hw") && i + 1 < argc)
@@ -130,13 +133,17 @@ static int raw_main(int argc, char **argv)
 			maxf = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--quiet"))
 			raw_quiet = 1;
+		else if (!strcmp(argv[i], "--lockstep"))
+			lockstep = 1;
+		else if (!strcmp(argv[i], "--sync"))
+			sync_mode = 1;
 		else if (!in && argv[i][0] != '-')
 			in = argv[i];
 		else
 			in = NULL, i = argc;
 	}
 	if (!in || maxf == 0 || (strcmp(hw, "require") && strcmp(hw, "enable") && strcmp(hw, "any") && strcmp(hw, "off"))) {
-		fprintf(stderr, "usage: vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--plugin PATH] [--frames N] [--quiet]\n");
+		fprintf(stderr, "usage: vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--plugin PATH] [--frames N] [--quiet] [--lockstep] [--sync]\n");
 		return 2;
 	}
 	if (plugin) {
@@ -255,8 +262,12 @@ static int raw_main(int argc, char **argv)
 			break;
 		}
 		VTDecodeInfoFlags info = 0;
-		st = VTDecompressionSessionDecodeFrame(vs, sb,
-		    kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing, (void *)(intptr_t)n, &info);
+		pthread_mutex_lock(&raw_mu);
+		int done_before = raw_out + raw_drop + raw_err;
+		pthread_mutex_unlock(&raw_mu);
+		VTDecodeFrameFlags dflags = sync_mode ? 0 :
+		    (kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing);
+		st = VTDecompressionSessionDecodeFrame(vs, sb, dflags, (void *)(intptr_t)n, &info);
 		CFRelease(sb);
 		CFRelease(bb);
 		sent++;
@@ -265,6 +276,33 @@ static int raw_main(int argc, char **argv)
 			printf("vtdecode: AU %d: DecodeFrame OSStatus %d\n", n, (int)st);
 			if (derr > 5)
 				break;
+		} else if (sync_mode) {
+			pthread_mutex_lock(&raw_mu);
+			int got = raw_out + raw_drop + raw_err;
+			pthread_mutex_unlock(&raw_mu);
+			if (got <= done_before) {
+				derr++;
+				printf("vtdecode: AU %d: --sync DecodeFrame returned 0 without emitting synchronously (info %#x)\n",
+				    n, (unsigned)info);
+				break;
+			}
+		} else if (lockstep) {
+			struct timespec ts;
+			struct timeval tv;
+			gettimeofday(&tv, NULL);
+			ts.tv_sec = tv.tv_sec + 2;
+			ts.tv_nsec = tv.tv_usec * 1000L;
+			pthread_mutex_lock(&raw_mu);
+			int rc = 0;
+			while (raw_out + raw_drop + raw_err <= done_before && rc == 0)
+				rc = pthread_cond_timedwait(&raw_cv, &raw_mu, &ts);
+			int got = raw_out + raw_drop + raw_err;
+			pthread_mutex_unlock(&raw_mu);
+			if (got <= done_before) {
+				derr++;
+				printf("vtdecode: AU %d: --lockstep TIMEOUT (2000 ms) waiting for frame emission\n", n);
+				break;
+			}
 		}
 	}
 	st = VTDecompressionSessionFinishDelayedFrames(vs);

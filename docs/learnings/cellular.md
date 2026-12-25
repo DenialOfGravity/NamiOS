@@ -110,3 +110,15 @@ Evidence: phone/tools/qmilisten.c on r27-tel06-1 (75 s) and r27-tel06-2 (25 s, f
 ### L27 · 2026-12-25 01:07 · TEL-06/claude · r27-tel06-2 (70CF3477) · observed
 Whether an LTE cell offers voice over LTE is TLV 0x21 of NAS SysInfo (0x004d answer, 0x004e indication); CommCenter's log prints those messages as <private>, so read it in the kernel (kern.sweet_lte_voice in sweet_qmux.c, taken from traffic CommCenter already has, no extra NAS client). It is 0 until the SIM has registered, so read it after the PIN is through.
 Evidence: r27-tel06-2 klog 74.435 (0) and 74.697 (1); libqmi qmi-service-nas.json 'LTE Voice Support'
+
+### L28 · 2026-12-25 01:42 · TEL-06/claude · r27-tel06-3 (D46B4011) · observed
+The Pixel 5 modem registers for VoLTE itself about 1.5 s after the phone side answers its QMI 0x302 request 0x20 for real: response with a connection number, a WDS start of the ims APN on an own mux (9), then indication 0x20 with the address as text. Its SIP and voice packets stay inside the modem, so no iOS interface is needed. A failed or lost connection is indication 0x20 with error 0x0d and no address.
+Evidence: phone/tools/imsdcm.c on r27-tel06-2 (10 min) and sweet_ims.c on r27-tel06-3: IMSA registration 2, voice and SMS 2; ~/redfin27-work/re/imsdatadaemon/ANALYSIS.md
+
+### L29 · 2026-12-25 01:42 · TEL-06/claude · r27-tel06-3 (D46B4011) · observed
+CommCenter on iOS 27.3 drops calls whose QMI VOICE call type is not 0, 7 or 9 (EurekaCallCommandDriver::handleVoiceAllCallStatusIndication, items of 0x002e TLV 0x01). The Pixel modem reports a VoLTE call as type 2, so the call connects but CommCenter never sees it from the baseband, callservicesd sets no phone audio session, nobody opens /dev/redwood-voice and both sides hear nothing, although the modem's voice frames arrive.
+Evidence: owner's VoLTE call on r27-tel06-2 (dl 1641 frames, 1641 unread), oslogshow against a 3G call; ~/redfin27-work/re/imsdatadaemon/ANALYSIS.md
+
+### L30 · 2026-12-25 01:49 · TEL-06/claude · r27-tel06-5 (41B7A2FA) · inferred
+The Pixel modem stops (assertion 0 at ds_rmnet_meta_sm.c:5363, shown by kern.sweet_ssr_state) about 18 s after a WDS StartNetworkInterface on any mux when the AP side of the IPA data path (route, pipes, GSI channels) was not started before it, even for a connection whose packets stay inside the modem; iOS's own start after it is never answered and the modem does not restart by itself. Start the path first: sweet_ipa_prepare() in sweet_ipa.c; receive may start 2 s after arming, the 40 s of kern.sweet_ipa_join_s are not needed.
+Evidence: r27-tel06-3 (D46B4011) crash without the path; r27-tel06-4 (6BDA683D) and -5 (41B7A2FA) same order with the path running: registered, mobile data ok; one crash seen, not repeated on purpose

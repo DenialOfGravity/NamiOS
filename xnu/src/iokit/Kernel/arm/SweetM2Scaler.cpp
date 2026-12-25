@@ -591,7 +591,8 @@ m2_hw_run_stripe(uint32_t srcIova, const struct m2_surf_geom *sg,
 	sweet_mdp_wr(v + M2_QS_INIT_UV_H, (uint32_t)(srcYuv ? (initX >> 1) : initX) & 0xffffffu);
 	sweet_mdp_wr(v + M2_QS_INIT_Y_V, (uint32_t)initY & 0xffffffu);
 	sweet_mdp_wr(v + M2_QS_INIT_UV_V, (uint32_t)(srcYuv ? (initY >> 1) : initY) & 0xffffffu);
-	uint32_t preH = M2_MODE_PRELOAD_H(sweet_m2_mode) ? M2_MODE_PRELOAD_H(sweet_m2_mode) : 4u;
+	/* SYS-04: 5 across, 3 down puts output pixel 0 on source pixel 0; 4 across (msm's default) lands one pixel right */
+	uint32_t preH = M2_MODE_PRELOAD_H(sweet_m2_mode) ? M2_MODE_PRELOAD_H(sweet_m2_mode) : 5u;
 	sweet_mdp_wr(v + M2_QS_PRELOAD, 0x03000300u | (preH << 16) | preH);     /* UV v, UV h, Y v, Y h */
 	sweet_mdp_wr(v + M2_QS_SRC_SIZE, src_sz);
 	sweet_mdp_wr(v + M2_QS_SRC_SIZE_UV, srcYuv ? uv_sz : src_sz);
@@ -879,7 +880,7 @@ m2_try_hw(SweetSurface *src, const struct m2_surf_geom *sg,
 
 	/*
 	 * SYS-04: 1:1 NV12 is the processor's. The pipe goes 4:2:0 -> 4:4:4 RGB -> 4:2:0, so its copy is never exact
-	 * (27 dB, moved one pixel sideways), and at 1080p it takes 7.9 ms against 2.0 ms for the plane copy.
+	 * (the chroma is filtered twice), and at 1080p it takes 7.9 ms against 2.0 ms for the plane copy.
 	 */
 	if (sg->isNv12 && dg->isNv12 && sg->fmt == dg->fmt && (sweet_m2_mode & M2_MODE_HW_COPY) == 0 &&
 	    ((srcX16 | srcY16) & 0x1ffffULL) == 0 && srcW16 == (uint64_t)dstW << 16 && srcH16 == (uint64_t)dstH << 16) {

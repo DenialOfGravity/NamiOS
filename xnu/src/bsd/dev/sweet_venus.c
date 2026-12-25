@@ -3277,14 +3277,10 @@ sv_dec_start_hfi(const uint8_t *au, uint32_t len)
 	    sv_set_prop(SV_P_WORK_ROUTE, 2u, 0, 0, 1) != 0) {
 		return sv.err ? sv.err : -EIO;
 	}
-	{
-		uint32_t cont = 1;
-		(void)sv_set_propv(SV_P_CONTINUE_XFER, &cont, 1, 20, true);
-		if (sv_dec_order != 0) {
-			uint32_t ord = SV_ORDER_DECODE;
-			if (sv_set_propv(SV_P_OUTPUT_ORDER, &ord, 1, 20, true) != 0) {
-				SV_SAY("OUTPUT_ORDER_DECODE failed (err=0x%x)\n", sv.err);
-			}
+	if (sv_dec_order != 0) {
+		uint32_t ord = SV_ORDER_DECODE;
+		if (sv_set_propv(SV_P_OUTPUT_ORDER, &ord, 1, 20, true) != 0) {
+			SV_SAY("OUTPUT_ORDER_DECODE failed (err=0x%x)\n", sv.err);
 		}
 	}
 	if (sv_get_bufreq() != 0) {

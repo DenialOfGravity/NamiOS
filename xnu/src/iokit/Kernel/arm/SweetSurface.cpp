@@ -730,25 +730,31 @@ class SweetSurfaceSendRight : public OSObject {
 
 public:
 	SweetSurface *surface;
+	bool holdUse;
 
 	bool
-	initWithSurface(SweetSurface *s)
+	initWithSurface(SweetSurface *s, bool hold)
 	{
 		if (!OSObject::init()) {
 			return false;
 		}
 		s->retain();
 		surface = s;
-		OSAddAtomic(1, &s->portUse);
-		sweet_surface_publish_use(s);
+		holdUse = hold;
+		if (holdUse) {
+			OSAddAtomic(1, &s->portUse);
+			sweet_surface_publish_use(s);
+		}
 		return true;
 	}
 	void
 	free() APPLE_KEXT_OVERRIDE
 	{
 		if (surface != NULL) {
-			OSAddAtomic(-1, &surface->portUse);
-			sweet_surface_publish_use(surface);
+			if (holdUse) {
+				OSAddAtomic(-1, &surface->portUse);
+				sweet_surface_publish_use(surface);
+			}
 			OSSafeReleaseNULL(surface);
 		}
 		OSObject::free();
@@ -757,16 +763,29 @@ public:
 
 OSDefineMetaClassAndStructors(SweetSurfaceSendRight, OSObject);
 
-mach_port_name_t
-sweet_surface_port_in_task(SweetSurface *s, task_t task)
+static mach_port_name_t
+sweet_surface_port_in_task_opts(SweetSurface *s, task_t task, uint64_t options)
 {
 	mach_port_name_t name = 0;
+	/*
+	 * 24C69 IOSurface kext: selector 35 scalarInput[1] bit 0 (IOSurfaceWiringAssertion ->
+	 * IOSurfaceWiredSendRight 0xfffffff009c49d08) ORs bit 1 (NoUseCount) before calling
+	 * IOSurfaceSendRight::initWithSurface (0xfffffff009c4972c), which only increments
+	 * category-0 use count when (options & 2) == 0.
+	 */
+	bool hold = (options & 3u) == 0;
 	SweetSurfaceSendRight *right = OSTypeAlloc(SweetSurfaceSendRight);
-	if (right != NULL && right->initWithSurface(s)) {
+	if (right != NULL && right->initWithSurface(s, hold)) {
 		IOUserClient::copyPortNameForObjectInTask(task, right, &name);  /* the port keeps its own reference */
 	}
 	OSSafeReleaseNULL(right);
 	return name;
+}
+
+mach_port_name_t
+sweet_surface_port_in_task(SweetSurface *s, task_t task)
+{
+	return sweet_surface_port_in_task_opts(s, task, 0);
 }
 
 static uint32_t
@@ -2834,7 +2853,8 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			OSSafeReleaseNULL(s);
 			return kIOReturnNotFound;
 		}
-		args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
+		uint64_t opts = args->scalarInputCount >= 2 ? args->scalarInput[1] : 0;
+		args->scalarOutput[0] = sweet_surface_port_in_task_opts(s, fTask, opts);
 		args->scalarOutputCount = 1;
 		s->release();
 		sweet_surf_log_once("sel", selector);
@@ -3941,7 +3961,7 @@ sweet_surface_inuse_set(int mode)
 	if (mode != 0) {
 		sweet_inuse_start();
 	}
-	if ((old == 0) != (mode == 0)) {
+	if ((old == 0) != (mode == 0) || ((old ^ mode) & 16) != 0) {
 		sweet_inuse_republish(mode);
 	}
 	if (sweet_inuse_lock != NULL) {

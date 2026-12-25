@@ -208,7 +208,9 @@ struct __attribute__((packed)) m2_transform_req {
 #define M2_OPT_WRITE_ONLY       (1ULL << 48)
 
 /* ---- Runtime state & stats ---- */
-static int sweet_m2_mode = 1;           /* 0=off, 1=hw+cpu, 2=cpu-only; bit2(4)=verbose */
+static int sweet_m2_mode = 1;           /* 0=off, 1=hw+cpu, 2=cpu-only; bit2(4)=verbose; tests: M2_MODE_* */
+#define M2_MODE_HW_COPY         8               /* 1:1 NV12 through the hardware too */
+#define M2_MODE_PRELOAD_H(m)    (((uint32_t)(m) >> 8) & 0x7fu)  /* QSEED3LITE horizontal preload, 0 = the default */
 static bool sweet_m2_published = false;
 static IOLock *sweet_m2_hw_lock = NULL;
 static bool m2_cdm_was_active = true;
@@ -589,7 +591,8 @@ m2_hw_run_stripe(uint32_t srcIova, const struct m2_surf_geom *sg,
 	sweet_mdp_wr(v + M2_QS_INIT_UV_H, (uint32_t)(srcYuv ? (initX >> 1) : initX) & 0xffffffu);
 	sweet_mdp_wr(v + M2_QS_INIT_Y_V, (uint32_t)initY & 0xffffffu);
 	sweet_mdp_wr(v + M2_QS_INIT_UV_V, (uint32_t)(srcYuv ? (initY >> 1) : initY) & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_PRELOAD, 0x03040304u);
+	uint32_t preH = M2_MODE_PRELOAD_H(sweet_m2_mode) ? M2_MODE_PRELOAD_H(sweet_m2_mode) : 4u;
+	sweet_mdp_wr(v + M2_QS_PRELOAD, 0x03000300u | (preH << 16) | preH);     /* UV v, UV h, Y v, Y h */
 	sweet_mdp_wr(v + M2_QS_SRC_SIZE, src_sz);
 	sweet_mdp_wr(v + M2_QS_SRC_SIZE_UV, srcYuv ? uv_sz : src_sz);
 	sweet_mdp_wr(v + M2_QS_DST_SIZE, dst_sz);
@@ -871,6 +874,15 @@ m2_try_hw(SweetSurface *src, const struct m2_surf_geom *sg,
 	}
 	if (srcHInt > 8192u || dstH > 8192u) {
 		__atomic_fetch_add(&m2_st.fb_geom, 1, __ATOMIC_RELAXED);
+		return false;
+	}
+
+	/*
+	 * SYS-04: 1:1 NV12 is the processor's. The pipe goes 4:2:0 -> 4:4:4 RGB -> 4:2:0, so its copy is never exact
+	 * (27 dB, moved one pixel sideways), and at 1080p it takes 7.9 ms against 2.0 ms for the plane copy.
+	 */
+	if (sg->isNv12 && dg->isNv12 && sg->fmt == dg->fmt && (sweet_m2_mode & M2_MODE_HW_COPY) == 0 &&
+	    ((srcX16 | srcY16) & 0x1ffffULL) == 0 && srcW16 == (uint64_t)dstW << 16 && srcH16 == (uint64_t)dstH << 16) {
 		return false;
 	}
 

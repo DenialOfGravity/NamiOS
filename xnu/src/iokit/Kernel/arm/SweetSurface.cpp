@@ -154,6 +154,7 @@ enum {
 #define kIOSurfaceLockReadOnly          0x1
 
 static IOLock       *sweet_surface_lock;
+static IOSimpleLock *sweet_surface_use_lock;    /* SYS-04: orders sweet_surface_publish_use's stores */
 static IOLock       *sweet_values_lock;
 static IOLock       *sweet_owner_lock;
 static IOLock       *sweet_event_lock;
@@ -649,6 +650,13 @@ sweet_surface_pin_memory(SweetSurface *s)
 static void
 sweet_surface_init_lock(void)
 {
+	if (__atomic_load_n(&sweet_surface_use_lock, __ATOMIC_ACQUIRE) == NULL) {       /* first: a surface needs both */
+		IOSimpleLock *lock = IOSimpleLockAlloc();
+		IOSimpleLockInit(lock);
+		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_surface_use_lock)) {
+			IOSimpleLockFree(lock);
+		}
+	}
 	if (sweet_surface_lock == NULL) {
 		IOLock *lock = IOLockAlloc();
 		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_surface_lock)) {
@@ -710,11 +718,54 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 	return s;
 }
 
+/*
+ * SYS-04: what a surface's mach port holds, as Apple's IOSurfaceSendRight (24C69 IOSurface kext, init 0x..9c4972c,
+ * free 0x..9c49814): one use count (category 0) from the port's creation until its last send right goes. A surface
+ * on its way to another process has no other: the sender has released it and the receiver has not looked it up yet.
+ * Without this count IOSurfaceIsInUse said no in that window, and videocodecd's pixel buffer pool gave the picture's
+ * buffer to the video decoder again before mediaplaybackd had read it (6 to 9 of 180 pictures showed a later one).
+ */
+class SweetSurfaceSendRight : public OSObject {
+	OSDeclareDefaultStructors(SweetSurfaceSendRight);
+
+public:
+	SweetSurface *surface;
+
+	bool
+	initWithSurface(SweetSurface *s)
+	{
+		if (!OSObject::init()) {
+			return false;
+		}
+		s->retain();
+		surface = s;
+		OSAddAtomic(1, &s->portUse);
+		sweet_surface_publish_use(s);
+		return true;
+	}
+	void
+	free() APPLE_KEXT_OVERRIDE
+	{
+		if (surface != NULL) {
+			OSAddAtomic(-1, &surface->portUse);
+			sweet_surface_publish_use(surface);
+			OSSafeReleaseNULL(surface);
+		}
+		OSObject::free();
+	}
+};
+
+OSDefineMetaClassAndStructors(SweetSurfaceSendRight, OSObject);
+
 mach_port_name_t
 sweet_surface_port_in_task(SweetSurface *s, task_t task)
 {
 	mach_port_name_t name = 0;
-	IOUserClient::copyPortNameForObjectInTask(task, s, &name);
+	SweetSurfaceSendRight *right = OSTypeAlloc(SweetSurfaceSendRight);
+	if (right != NULL && right->initWithSurface(s)) {
+		IOUserClient::copyPortNameForObjectInTask(task, right, &name);  /* the port keeps its own reference */
+	}
+	OSSafeReleaseNULL(right);
 	return name;
 }
 
@@ -1755,7 +1806,7 @@ sweet_surface_set_purgeable(SweetSurface *s, uint32_t newState, uint32_t *oldSta
 		}
 		bool busyDma = (s->displayUse > 0 || s->lockCount > 0 || s->pinCount > 0 ||
 		    __atomic_load_n(&s->gpuHold, __ATOMIC_ACQUIRE) > 0 || s->gpuPending > 0);
-		if (busyDma || (fromPressure && (s->clientUse > 0 || s->clientUse1 > 0))) {
+		if (busyDma || (fromPressure && (s->clientUse > 0 || s->clientUse1 > 0 || s->portUse > 0))) {
 			if (!fromPressure && s->purgeableState == kSweetPurgeableNonVolatile) {
 				if (s->ownerCharged && s->ownerTask != TASK_NULL) {
 					sweet_surf_ledger_adjust(s->ownerTask, s->ownerLedgerTag, s->ownerNoFootprint, -(int64_t)s->allocSize);
@@ -2768,7 +2819,8 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kSweetSurfaceLookupFromPort: {
 		OSObject *obj = NULL;
 		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
-		SweetSurface *s = OSDynamicCast(SweetSurface, obj);
+		SweetSurfaceSendRight *right = OSDynamicCast(SweetSurfaceSendRight, obj);       /* SYS-04 */
+		SweetSurface *s = right != NULL ? right->surface : NULL;
 		if (ret == kIOReturnSuccess) {
 			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
 		}
@@ -3572,7 +3624,8 @@ sweet_surface_client_use(void *id, void *category, int delta)
  * writer while backboardd's GPU work still sampled them.
  *   0      0983 exactly: scanout slots publish clientUse + displayUse, the rest never
  *   !0     every surface publishes clientUse + displayUse + gpuHold (category 0) and clientUse1 (category 1); a
- *          client's own use counts go away with it (SweetSurfaceRef::free). gpuHold: a GPU job that uses the surface
+ *          client's own use counts go away with it (SweetSurfaceRef::free). SYS-04: category 0 also counts the
+ *          surface's mach ports (SweetSurfaceSendRight). gpuHold: a GPU job that uses the surface
  *          has not landed. A submission that names its BOs (NativeAdrenoAbiSubmitBoListFlag, hakios-metal) holds
  *          exactly the surfaces behind its named imports; one that does not (older userland) holds every surface
  *          its client has imported and mapped (an over-estimate). The hold is taken before the job is queued and
@@ -3582,6 +3635,7 @@ sweet_surface_client_use(void *id, void *category, int delta)
  *   bit 2  (4) no GPU holds (use counts only: tells the two effects apart)
  *   bit 3  (8) IOSurfaceLock waits (<= 200 ms) for the GPU: a read-only lock for the last job that writes the
  *          surface, a read-write lock for the last job that uses it (as IOSurfaceLock syncs with the GPU on iOS)
+ *   bit 4 (16) mach ports hold no use count (as before SYS-04)
  * GPU-to-GPU: jobs of one ring run in order. The compositor has a ring of its own since GPU-13 (preemption) and
  * overtakes the others' jobs: SweetSurfaceCoh.cpp sweet_surface_xring_wait (GPU-42) holds a job until the other ring
  * has finished writing the surfaces it uses. Fences of two rings do not compare, so each ring's newest is kept.
@@ -3608,7 +3662,7 @@ sweet_surface_inuse_mode(void)
 	if (sweet_inuse_mode < 0) {
 		int m = 1;
 		bool given = PE_parse_boot_argn("sweetsurfinuse", &m, sizeof(m));
-		if (m < 0 || m > 15) {
+		if (m < 0 || m > 31) {
 			m = 0;
 		}
 		if (OSCompareAndSwap((UInt32)-1, (UInt32)m, (volatile UInt32 *)&sweet_inuse_mode) && given) {
@@ -3627,8 +3681,11 @@ sweet_surface_publish_use(SweetSurface *s)
 	}
 	int mode = sweet_surface_inuse_mode();
 	uint64_t v;
+	/* SYS-04: counts are read and stored under one lock, so an older sum never replaces a newer one */
+	IOSimpleLockLock(sweet_surface_use_lock);
 	if (mode == 0) {
 		if (s->scanSlot == 0) {
+			IOSimpleLockUnlock(sweet_surface_use_lock);
 			return;         /* only the display's own surfaces: the others stay as before (never in use) */
 		}
 		int32_t c0 = s->clientUse + s->displayUse, c1 = s->clientUse1;
@@ -3637,8 +3694,10 @@ sweet_surface_publish_use(SweetSurface *s)
 		/* 1258: each term clamped by itself (a stray decrement must not cancel a GPU hold) */
 		int32_t cu = s->clientUse, du = s->displayUse;
 		int32_t gu = __atomic_load_n(&s->gpuHold, __ATOMIC_RELAXED);
+		int32_t pu = (mode & 16) == 0 ? s->portUse : 0;
 		int32_t c1 = s->clientUse1;
-		uint32_t c0 = (uint32_t)(cu < 0 ? 0 : cu) + (uint32_t)(du < 0 ? 0 : du) + (uint32_t)(gu < 0 ? 0 : gu);
+		uint32_t c0 = (uint32_t)(cu < 0 ? 0 : cu) + (uint32_t)(du < 0 ? 0 : du) + (uint32_t)(gu < 0 ? 0 : gu) +
+		    (uint32_t)(pu < 0 ? 0 : pu);
 		v = (uint64_t)(uint32_t)(c1 < 0 ? 0 : c1) << 32 | c0;
 		__atomic_fetch_add(&sweet_inuse_st.publish, 1, __ATOMIC_RELAXED);
 		if (v != 0) {
@@ -3646,6 +3705,7 @@ sweet_surface_publish_use(SweetSurface *s)
 		}
 	}
 	*(volatile uint64_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE) = v;
+	IOSimpleLockUnlock(sweet_surface_use_lock);
 }
 
 /* 1258: every surface in the table publishes again (after a mode change); mode 0 clears the non-slot ones */
@@ -3726,7 +3786,7 @@ sweet_surface_gpu_kick(void)
 static void
 sweet_inuse_stats_locked(void)
 {
-	uint32_t total = 0, used = 0, cu = 0, du = 0, gu = 0;
+	uint32_t total = 0, used = 0, cu = 0, du = 0, gu = 0, pu = 0;
 	IOLockLock(sweet_surface_lock);
 	for (uint32_t id = 1; id < SWEET_SURFACE_MAX_ID; id++) {
 		SweetSurface *s = sweet_surface_table[id];
@@ -3737,6 +3797,7 @@ sweet_inuse_stats_locked(void)
 		used += *(volatile uint64_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE) != 0;
 		cu += s->clientUse > 0 || s->clientUse1 > 0;
 		du += s->displayUse > 0;
+		pu += s->portUse > 0;
 		gu += __atomic_load_n(&s->gpuHold, __ATOMIC_RELAXED) > 0;
 	}
 	IOLockUnlock(sweet_surface_lock);
@@ -3761,11 +3822,11 @@ sweet_inuse_stats_locked(void)
 	uint64_t st_lockWaitNs = XST(lockWaitNs);
 #undef XST
 	IOLog("SWEET SURF INUSE: 5s: mode %d | publishes %u (in use %u) | gpu holds +%u -%u timeout %u overflow %u cancel %u, "
-	    "held %u (max %u, oldest %llu ms) | in use now %u of %u surfaces (client %u display %u gpu %u)\n",
+	    "held %u (max %u, oldest %llu ms) | in use now %u of %u surfaces (client %u display %u gpu %u port %u)\n",
 	    __atomic_load_n(&sweet_inuse_mode, __ATOMIC_RELAXED),
 	    st_publish, st_publishUsed, st_hold, st_holdEnd,
 	    st_holdTimeout, st_holdOverflow, st_cancel, sweet_inuse_n, st_maxHeld,
-	    ns / 1000000, used, total, cu, du, gu);
+	    ns / 1000000, used, total, cu, du, gu, pu);
 	IOLog("SWEET SURF INUSE: 5s: submits listed %u (named %u) all-imports %u, surfaces held %u, overflow %u | imports "
 	    "matched %u unmatched %u | lock waits %u (%llu us, late %u)\n", st_subListed, st_subNamed,
 	    st_subAll, st_subHeld, st_subOverflow, st_importHit,
@@ -3872,7 +3933,7 @@ extern "C" int sweet_surface_inuse_set(int mode);
 int
 sweet_surface_inuse_set(int mode)
 {
-	if (mode < 0 || mode > 15) {
+	if (mode < 0 || mode > 31) {
 		return EINVAL;
 	}
 	int old = sweet_surface_inuse_mode();

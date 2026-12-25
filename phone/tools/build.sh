@@ -36,6 +36,7 @@
 #   dylibtest PATH [SYMBOL]    load a library in its own process and check its classes and methods (FS-07; for an arm64e
 #                              library the tool needs cpusubtype 0x80000002 too, see learnings macho L1)
 #   avplay / vtdecode (ios-redfin phone/video)  AVPlayer / VideoToolbox decode probes (SYS-03 video check)
+#   vtenc_test  [-c avc1|hvc1] ... -o OUT: encode drawn frames, written as an Annex B file (SYS-04)
 # Left out of the iOS 16 list: expt/exq/runmigrator/imgtest (one-off probes), pdptest (xnu-1075 pdp_ip) and simpin
 # (talks to the iOS 16 wland daemon; cellular is SYS-02) kept as source, the venus/qsee/fpc component builds (camera/video/Touch ID wire-ups have their own steps).
 set -euo pipefail
@@ -77,6 +78,7 @@ build dylibtest dylibtest.m -framework Foundation -lobjc
 build mic_test mic_test.m -fobjc-arc -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreFoundation
 build avplay avplay.m -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore
 build vtdecode vtdecode.m venus_h264.c -fobjc-arc -framework Foundation -framework AVFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo
+build vtenc_test vtenc_test.c -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface
 build sweetmon sweetmon.c lz4/lz4.c -DSWEETMON_VERSION="\"$(git rev-parse --short HEAD 2>/dev/null || date +%F)\""
 # SweetControl.app + setuid sweetctl
 bash ../sweetctl/build.sh

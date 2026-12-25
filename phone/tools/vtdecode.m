@@ -1,10 +1,13 @@
 /*
  * vtdecode: can this phone decode video, how fast, and in hardware or software?
- *   vtdecode FILE [SECONDS]
+ *   vtdecode FILE [SECONDS] [--crc]
  * 1. AVAssetReader decodes the first video track to BGRA (the whole AVFoundation/VideoToolbox path) and
  *    prints frames, wall time and fps.
  * 2. VTIsHardwareDecodeSupported for the track's codec, and a VTDecompressionSession created with
  *    RequireHardwareAcceleratedVideoDecoder: prints its OSStatus (0 = hardware decoder exists).
+ * --crc: decode to the codec's own planes instead (420v, or x420 for 10 bits) and print the CRC32 of each picture's
+ *    visible luma, rows tight (x420: 16-bit little-endian words, the value in the top 10 bits). H.264 and HEVC decoding
+ *    is exact, so these equal a reference decoder's.
  *   vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--frames N] [--quiet]
  * Video 4b (the vtvenus plugin, phone/video/vtvenus.c): an Annex B H.264 file (venusc's splitter, venus_h264.c)
  * through one VTDecompressionSession to '420v' buffers: CMSampleBuffers of AVCC access units, pts n/30 s, async +
@@ -277,17 +280,51 @@ static int raw_main(int argc, char **argv)
 	return out == sent && !derr && !err ? 0 : 1;
 }
 
+/* ---- --crc ---- */
+static OSType luma_format(CMFormatDescriptionRef fd)
+{
+	CFNumberRef n = CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_BitsPerComponent);
+	int bits = 8;
+	if (n)
+		CFNumberGetValue(n, kCFNumberIntType, &bits);
+	return bits > 8 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
+
+static void luma_crc(unsigned i, CMSampleBufferRef sb)
+{
+	CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+	OSType f = pb ? CVPixelBufferGetPixelFormatType(pb) : 0;
+	size_t bytes = f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? 2 : 1;
+	if (!pb || !CVPixelBufferIsPlanar(pb) || CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) {
+		printf("vtdecode: picture %u: no planes to read\n", i);
+		return;
+	}
+	const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	size_t w = CVPixelBufferGetWidthOfPlane(pb, 0) * bytes, h = CVPixelBufferGetHeightOfPlane(pb, 0),
+	       bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	uint8_t *t = y && w <= bpr && h && w <= SIZE_MAX / h ? malloc(w * h) : NULL;
+	if (t) {
+		for (size_t r = 0; r < h; r++)
+			memcpy(t + r * w, y + r * bpr, w);
+		printf("vtdecode: picture %u: %zux%zu %c%c%c%c luma crc32 %08x\n", i, w / bytes, h, f >> 24, f >> 16, f >> 8, f,
+		    crc32_buf(t, w * h));
+		free(t);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
 		if (argc > 1 && !strcmp(argv[1], "--raw"))
 			return raw_main(argc, argv);
 		if (argc < 2) {
-			fprintf(stderr, "usage: vtdecode FILE [SECONDS] | vtdecode --raw IN.h264 [--hw require|enable|any|off] "
+			fprintf(stderr, "usage: vtdecode FILE [SECONDS] [--crc] | vtdecode --raw IN.h264 [--hw require|enable|any|off] "
 			    "[--inproc] [--frames N] [--quiet]\n");
 			return 2;
 		}
-		double limit = argc > 2 ? atof(argv[2]) : 15;
+		int crc = argc > 2 && !strcmp(argv[argc - 1], "--crc");
+		double limit = argc > 2 + crc ? atof(argv[2]) : 15;
 		NSURL *u = [NSURL fileURLWithPath:@(argv[1])];
 		AVURLAsset *asset = [AVURLAsset URLAssetWithURL:u options:nil];
 		NSArray *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
@@ -333,7 +370,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		AVAssetReaderTrackOutput *o = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:t
-		    outputSettings:@{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) }];
+		    outputSettings:@{ (id)kCVPixelBufferPixelFormatTypeKey: @(crc ? luma_format(fd) : kCVPixelFormatType_32BGRA) }];
 		[r addOutput:o];
 		if (![r startReading]) {
 			printf("startReading failed: %s\n", r.error.description.UTF8String);
@@ -345,6 +382,8 @@ int main(int argc, char **argv)
 			CMSampleBufferRef sb = [o copyNextSampleBuffer];
 			if (!sb)
 				break;
+			if (crc)
+				luma_crc(frames, sb);
 			frames++;
 			CFRelease(sb);
 			if (CFAbsoluteTimeGetCurrent() - t0 > limit)

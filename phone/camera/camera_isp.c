@@ -932,6 +932,90 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0,
 	const int32_t *k = video_range ? video : full;
 	int32_t oy = (video_range ? 16 << 16 : 0) + (1 << 15);
 
+#ifdef __ARM_NEON
+	{
+		uint16x8_t ky0 = vdupq_n_u16((uint16_t)k[0]);
+		uint16x8_t ky1 = vdupq_n_u16((uint16_t)k[1]);
+		uint16x8_t ky2 = vdupq_n_u16((uint16_t)k[2]);
+		uint32x4_t voy = vdupq_n_u32((uint32_t)oy);
+
+		for (int l = 0; l < 2; l++) {
+			const uint8_t *p = l ? rgb1 : rgb0;
+			uint8_t *out = l ? y1 : y0;
+			if (out == NULL) {
+				continue;
+			}
+			uint32_t x = 0;
+			for (; x + 16 <= width; x += 16, p += 48) {
+				uint8x16x3_t rgb = vld3q_u8(p);
+				uint16x8_t r_lo = vmovl_u8(vget_low_u8(rgb.val[0]));
+				uint16x8_t g_lo = vmovl_u8(vget_low_u8(rgb.val[1]));
+				uint16x8_t b_lo = vmovl_u8(vget_low_u8(rgb.val[2]));
+				uint16x8_t r_hi = vmovl_u8(vget_high_u8(rgb.val[0]));
+				uint16x8_t g_hi = vmovl_u8(vget_high_u8(rgb.val[1]));
+				uint16x8_t b_hi = vmovl_u8(vget_high_u8(rgb.val[2]));
+
+				uint32x4_t y_0 = vmlal_u16(vmlal_u16(vmlal_u16(voy, vget_low_u16(r_lo), vget_low_u16(ky0)),
+				    vget_low_u16(g_lo), vget_low_u16(ky1)), vget_low_u16(b_lo), vget_low_u16(ky2));
+				uint32x4_t y_1 = vmlal_u16(vmlal_u16(vmlal_u16(voy, vget_high_u16(r_lo), vget_low_u16(ky0)),
+				    vget_high_u16(g_lo), vget_low_u16(ky1)), vget_high_u16(b_lo), vget_low_u16(ky2));
+				uint32x4_t y_2 = vmlal_u16(vmlal_u16(vmlal_u16(voy, vget_low_u16(r_hi), vget_low_u16(ky0)),
+				    vget_low_u16(g_hi), vget_low_u16(ky1)), vget_low_u16(b_hi), vget_low_u16(ky2));
+				uint32x4_t y_3 = vmlal_u16(vmlal_u16(vmlal_u16(voy, vget_high_u16(r_hi), vget_low_u16(ky0)),
+				    vget_high_u16(g_hi), vget_low_u16(ky1)), vget_high_u16(b_hi), vget_low_u16(ky2));
+
+				uint16x8_t yn_lo = vcombine_u16(vshrn_n_u32(y_0, 16), vshrn_n_u32(y_1, 16));
+				uint16x8_t yn_hi = vcombine_u16(vshrn_n_u32(y_2, 16), vshrn_n_u32(y_3, 16));
+				vst1q_u8(out + x, vcombine_u8(vmovn_u16(yn_lo), vmovn_u16(yn_hi)));
+			}
+			for (; x < width; x++, p += 3) {
+				out[x] = (uint8_t)((k[0] * p[0] + k[1] * p[1] + k[2] * p[2] + oy) >> 16);
+			}
+		}
+
+		int32x4_t vbias = vdupq_n_s32((128 << 18) + (1 << 17) - 1);
+		uint32_t x = 0;
+		for (; x + 16 <= width; x += 16) {
+			uint8x16x3_t a = vld3q_u8(rgb0 + 3 * x);
+			uint8x16x3_t b = vld3q_u8(rgb1 + 3 * x);
+			uint16x8_t R = vaddq_u16(vpaddlq_u8(a.val[0]), vpaddlq_u8(b.val[0]));
+			uint16x8_t G = vaddq_u16(vpaddlq_u8(a.val[1]), vpaddlq_u8(b.val[1]));
+			uint16x8_t B = vaddq_u16(vpaddlq_u8(a.val[2]), vpaddlq_u8(b.val[2]));
+
+			int32x4_t R0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(R)));
+			int32x4_t G0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(G)));
+			int32x4_t B0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(B)));
+			int32x4_t R1 = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(R)));
+			int32x4_t G1 = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(G)));
+			int32x4_t B1 = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(B)));
+
+			int32x4_t cb0 = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vbias, R0, k[3]), G0, k[4]), B0, k[5]);
+			int32x4_t cb1 = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vbias, R1, k[3]), G1, k[4]), B1, k[5]);
+			int32x4_t cr0 = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vbias, R0, k[6]), G0, k[7]), B0, k[8]);
+			int32x4_t cr1 = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vbias, R1, k[6]), G1, k[7]), B1, k[8]);
+
+			int16x8_t cb16 = vcombine_s16(vqmovn_s32(vshrq_n_s32(cb0, 18)), vqmovn_s32(vshrq_n_s32(cb1, 18)));
+			int16x8_t cr16 = vcombine_s16(vqmovn_s32(vshrq_n_s32(cr0, 18)), vqmovn_s32(vshrq_n_s32(cr1, 18)));
+			uint8x8x2_t pair;
+			pair.val[0] = vqmovun_s16(cb16);
+			pair.val[1] = vqmovun_s16(cr16);
+			vst2_u8(uv + x, pair);
+		}
+		for (; x < width; x += 2) {
+			uint32_t x1 = x + 1 < width ? x + 1 : x;
+			int32_t R = rgb0[3 * x] + rgb0[3 * x1] + rgb1[3 * x] + rgb1[3 * x1];
+			int32_t G = rgb0[3 * x + 1] + rgb0[3 * x1 + 1] + rgb1[3 * x + 1] + rgb1[3 * x1 + 1];
+			int32_t B = rgb0[3 * x + 2] + rgb0[3 * x1 + 2] + rgb1[3 * x + 2] + rgb1[3 * x1 + 2];
+			int32_t cb = (k[3] * R + k[4] * G + k[5] * B + (128 << 18) + (1 << 17) - 1) >> 18;
+			int32_t cr = (k[6] * R + k[7] * G + k[8] * B + (128 << 18) + (1 << 17) - 1) >> 18;
+
+			uv[x] = (uint8_t)(cb < 0 ? 0 : cb > 255 ? 255 : cb);
+			uv[x + 1] = (uint8_t)(cr < 0 ? 0 : cr > 255 ? 255 : cr);
+		}
+		return;
+	}
+#endif
+
 	for (int l = 0; l < 2; l++) {
 		const uint8_t *p = l ? rgb1 : rgb0;
 		uint8_t *out = l ? y1 : y0;
@@ -1018,16 +1102,65 @@ unpack_line(const struct redwood_camera_frame *f, const uint8_t *raw, int y, int
 {
 	y = y < 0 ? 0 : y >= (int)f->height ? (int)f->height - 1 : y;
 	const uint8_t *line = raw + (size_t)y * f->stride;
+	const int black = (int)f->black;
+	uint32_t x = 0, w = f->width;
 
-	for (uint32_t x = 0; x + 3 < f->width + 3 && x < f->width; x += 4) {
+	for (; x + 4 <= w; x += 4) {
 		const uint8_t *g = line + (x >> 2) * 5;
+		uint8_t lo = g[4];
+		int v0 = ((g[0] << 2) | (lo & 3)) - black;
+		int v1 = ((g[1] << 2) | ((lo >> 2) & 3)) - black;
+		int v2 = ((g[2] << 2) | ((lo >> 4) & 3)) - black;
+		int v3 = ((g[3] << 2) | ((lo >> 6) & 3)) - black;
 
-		for (int i = 0; i < 4 && x + i < f->width; i++) {
-			int v = (g[i] << 2 | (g[4] >> (i * 2) & 3)) - (int)f->black;
-
-			out[x + i] = v < 0 ? 0 : v;
+		out[x] = v0 > 0 ? v0 : 0;
+		out[x + 1] = v1 > 0 ? v1 : 0;
+		out[x + 2] = v2 > 0 ? v2 : 0;
+		out[x + 3] = v3 > 0 ? v3 : 0;
+	}
+	if (x < w) {
+		const uint8_t *g = line + (x >> 2) * 5;
+		for (uint32_t i = 0; x + i < w; i++) {
+			int v = (g[i] << 2 | (g[4] >> (i * 2) & 3)) - black;
+			out[x + i] = v > 0 ? v : 0;
 		}
 	}
+}
+
+/* edge pixel helper for full_line (!isp->reference) */
+static inline void
+full_edge_px(const struct isp *isp, const struct ipipe *q, const struct lsc_row *lr, const struct redwood_camera_frame *f,
+    const int *const l[3], uint32_t y, int x, const int colour[4], uint8_t *rgb)
+{
+	int w = (int)f->width;
+	float sum[3] = { 0, 0, 0 };
+	int n[3] = { 0, 0, 0 };
+	int64_t val[3];
+	int32_t gn[3];
+
+	for (int dy = -1; dy <= 1; dy++) {
+		const int *line = l[dy + 1];
+		int yy = (int)y + dy;
+
+		yy = yy < 0 ? 0 : yy >= (int)f->height ? (int)f->height - 1 : yy;
+		for (int dx = -1; dx <= 1; dx++) {
+			int xx = x + dx < 0 ? 0 : x + dx >= w ? w - 1 : x + dx;
+			int c = colour[(yy & 1) * 2 + (xx & 1)];
+
+			if (dx == 0 && dy == 0) {
+				sum[c] = (float)line[xx] * 64;
+				n[c] = 64;
+			} else if (n[c] < 64) {
+				sum[c] += (float)line[xx];
+				n[c]++;
+			}
+		}
+	}
+	for (int c = 0; c < 3; c++) {
+		val[c] = (int64_t)lroundf(sum[c] / (n[c] ? n[c] : 1) * 4);
+	}
+	lsc_row_at(lr, (uint32_t)x, gn);
+	ipixel(isp, q, (val[0] * gn[0] + 512) >> 10, (val[1] * gn[1] + 512) >> 10, (val[2] * gn[2] + 512) >> 10, rgb + 3 * x);
 }
 
 /* one line (y) at full size as 8-bit R, G, B, from the lines y - 1, y, y + 1 (l[0..2]) */
@@ -1039,11 +1172,6 @@ full_line(const struct isp *isp, const struct redwood_camera_frame *f, const int
 	float v_pos = f->height > 1 ? (float)y / (f->height - 1) : 0, gains[3] = { 1, 1, 1 };
 
 	if (!isp->reference) {
-		/*
-		 * (redfin, B8: integers; inside the frame the same means written out -- at a red or blue site green from the
-		 * four beside it and the other colour from the four corners, at a green site each colour from the two of it
-		 * beside it -- and the general loop only at the frame's edges, where it counts clamped neighbours as it does)
-		 */
 		struct ipipe q;
 		struct lsc_row lr;
 		bool inner = y >= 1 && y + 1 < f->height;
@@ -1051,51 +1179,228 @@ full_line(const struct isp *isp, const struct redwood_camera_frame *f, const int
 
 		ipipe_init(p, &q);
 		lsc_row_init(isp, v_pos, (uint32_t)w, &lr);
-		for (int x = 0; x < w; x++) {
-			int64_t val[3];
-			int32_t gn[3];
+		if (!inner || w < 3) {
+			for (int x = 0; x < w; x++) {
+				full_edge_px(isp, &q, &lr, f, l, y, x, colour, rgb);
+			}
+			return;
+		}
+		full_edge_px(isp, &q, &lr, f, l, y, 0, colour, rgb);
+		/* Hoist Bayer phase out of inner loop: even/odd pixels alternate between G and R/B */
+		const int c_even = colour[(y & 1) * 2];
+		const int c_odd = colour[(y & 1) * 2 + 1];
+		const bool even_is_g = (c_even == 1);
+		const int c_horiz = even_is_g ? c_odd : c_even;      /* R or B on this row */
+		const uint8_t *gamma = isp->gamma;
+#ifdef __ARM_NEON
+		/*
+		 * 4-wide NEON demosaic + linear LSC + 3x3 CCM (8 pixels/iter: 4 even + 4 odd).
+		 * sr/sg/sb in 1/4ths of a 10-bit step (max 15344), m32 in 1/256ths (max ~32768):
+		 * 3-term sum <= 1.5e9 < INT32_MAX, >>10 rounds to gamma[0..4095] within <=0.5 LSB.
+		 */
+		const int32_t m00 = (int32_t)lroundf(p->m[0][0] * 256), m01 = (int32_t)lroundf(p->m[0][1] * 256), m02 = (int32_t)lroundf(p->m[0][2] * 256);
+		const int32_t m10 = (int32_t)lroundf(p->m[1][0] * 256), m11 = (int32_t)lroundf(p->m[1][1] * 256), m12 = (int32_t)lroundf(p->m[1][2] * 256);
+		const int32_t m20 = (int32_t)lroundf(p->m[2][0] * 256), m21 = (int32_t)lroundf(p->m[2][1] * 256), m22 = (int32_t)lroundf(p->m[2][2] * 256);
+		const int32x4_t vzero = vdupq_n_s32(0), vmax4095 = vdupq_n_s32(4095);
+		const int32x4_t v0123 = { 0, 1, 2, 3 };
+		const int32x4_t v0246 = { 0, 2, 4, 6 };
+		const int32x4_t v1357 = { 1, 3, 5, 7 };
+		uint8_t *dst = rgb + 3;
+		int x = 1;
 
-			if (inner && x > 0 && x + 1 < w) {
-				int c0 = colour[(y & 1) * 2 + (x & 1)];
+		/* Step linearly across each of the 16 LSC grid spans (no per-pixel 64-bit multiplies) */
+		for (int gx = 0; gx < LSC_W - 1 && x < w - 1; gx++) {
+			int x_end = (int)(((uint64_t)(gx + 1) * (uint64_t)(w - 1)) / (LSC_W - 1));
+			if (gx == LSC_W - 2 || x_end > w - 1) {
+				x_end = w - 1;
+			}
+			int span_x0 = (int)(((uint64_t)gx * (uint64_t)(w - 1)) / (LSC_W - 1));
+			int span_len = x_end - span_x0;
+			if (span_len < 1) {
+				span_len = 1;
+			}
+			/* 14-bit fractional LSC gain (16384 = 1/4096 step; fits int32 up to 32x gain) */
+			int32_t gr0 = lr.g[0][gx] << 14, dgr = ((lr.g[0][gx + 1] - lr.g[0][gx]) << 14) / span_len;
+			int32_t gg0 = lr.g[1][gx] << 14, dgg = ((lr.g[1][gx + 1] - lr.g[1][gx]) << 14) / span_len;
+			int32_t gb0 = lr.g[2][gx] << 14, dgb = ((lr.g[2][gx + 1] - lr.g[2][gx]) << 14) / span_len;
 
-				if (c0 == 1) {
-					val[1] = (int64_t)l1[x] * 4;
-					val[colour[(y & 1) * 2 + ((x + 1) & 1)]] = (int64_t)(l1[x - 1] + l1[x + 1]) * 2;
-					val[colour[((y + 1) & 1) * 2 + (x & 1)]] = (int64_t)(l0[x] + l2[x]) * 2;
+			/* Align x to odd so pairs (x, x+1) have fixed parity (x is odd, x+1 is even) */
+			if ((x & 1) == 0 && x < x_end) {
+				int32_t vr, vg, vb;
+				int dx = x - span_x0;
+				if (even_is_g) {
+					int32_t ch = (l1[x - 1] + l1[x + 1]) << 1;
+					int32_t cv = (l0[x] + l2[x]) << 1;
+					vg = l1[x] << 2;
+					vr = c_horiz == 0 ? ch : cv;
+					vb = c_horiz == 0 ? cv : ch;
 				} else {
-					val[c0] = (int64_t)l1[x] * 4;
-					val[1] = l0[x] + l2[x] + l1[x - 1] + l1[x + 1];
-					val[2 - c0] = l0[x - 1] + l0[x + 1] + l2[x - 1] + l2[x + 1];
+					int32_t cc = l1[x] << 2;
+					int32_t cd = l0[x - 1] + l0[x + 1] + l2[x - 1] + l2[x + 1];
+					vg = l0[x] + l2[x] + l1[x - 1] + l1[x + 1];
+					vr = c_horiz == 0 ? cc : cd;
+					vb = c_horiz == 0 ? cd : cc;
 				}
-			} else {
-				float sum[3] = { 0, 0, 0 };
-				int n[3] = { 0, 0, 0 };
+				int32_t sr = (vr * ((gr0 + dx * dgr) >> 14) + 2048) >> 12;
+				int32_t sg = (vg * ((gg0 + dx * dgg) >> 14) + 2048) >> 12;
+				int32_t sb = (vb * ((gb0 + dx * dgb) >> 14) + 2048) >> 12;
+				int32_t o0 = (m00 * sr + m01 * sg + m02 * sb + 512) >> 10;
+				int32_t o1 = (m10 * sr + m11 * sg + m12 * sb + 512) >> 10;
+				int32_t o2 = (m20 * sr + m21 * sg + m22 * sb + 512) >> 10;
+				dst[0] = gamma[o0 < 0 ? 0 : o0 > 4095 ? 4095 : o0];
+				dst[1] = gamma[o1 < 0 ? 0 : o1 > 4095 ? 4095 : o1];
+				dst[2] = gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+				dst += 3;
+				x++;
+			}
+			for (; x + 8 <= x_end; x += 8, dst += 24) {
+				/* x is odd: load 8 pixels starting at x-1 (even), x (odd), x+1 (even) for rows 0,1,2 */
+				int32x4x2_t r0_l = vld2q_s32(l0 + x - 1);   /* .val[0]=even(x-1..x+5), .val[1]=odd(x..x+6) */
+				int32x4x2_t r0_r = vld2q_s32(l0 + x + 1);   /* .val[0]=even(x+1..x+7), .val[1]=odd(x+2..x+8) */
+				int32x4x2_t r1_l = vld2q_s32(l1 + x - 1);
+				int32x4x2_t r1_r = vld2q_s32(l1 + x + 1);
+				int32x4x2_t r2_l = vld2q_s32(l2 + x - 1);
+				int32x4x2_t r2_r = vld2q_s32(l2 + x + 1);
 
-				for (int dy = -1; dy <= 1; dy++) {
-					const int *line = l[dy + 1];
-					int yy = (int)y + dy;
+				/* Odd sites (x, x+2, x+4, x+6): center = r1_l.val[1], left = r1_l.val[0], right = r1_r.val[0] */
+				/* Even sites (x+1, x+3, x+5, x+7): center = r1_r.val[0], left = r1_l.val[1], right = r1_r.val[1] */
+				int32x4_t odd_r, odd_g, odd_b, ev_r, ev_g, ev_b;
+				if (!even_is_g) {
+					/* Odd is G, Even is c_horiz */
+					int32x4_t o_ch = vshlq_n_s32(vaddq_s32(r1_l.val[0], r1_r.val[0]), 1);
+					int32x4_t o_cv = vshlq_n_s32(vaddq_s32(r0_l.val[1], r2_l.val[1]), 1);
+					odd_g = vshlq_n_s32(r1_l.val[1], 2);
+					odd_r = c_horiz == 0 ? o_ch : o_cv;
+					odd_b = c_horiz == 0 ? o_cv : o_ch;
 
-					yy = yy < 0 ? 0 : yy >= (int)f->height ? (int)f->height - 1 : yy;
-					for (int dx = -1; dx <= 1; dx++) {
-						int xx = x + dx < 0 ? 0 : x + dx >= w ? w - 1 : x + dx;
-						int c = colour[(yy & 1) * 2 + (xx & 1)];
+					int32x4_t e_cc = vshlq_n_s32(r1_r.val[0], 2);
+					int32x4_t e_cd = vaddq_s32(vaddq_s32(r0_l.val[1], r0_r.val[1]), vaddq_s32(r2_l.val[1], r2_r.val[1]));
+					ev_g = vaddq_s32(vaddq_s32(r0_r.val[0], r2_r.val[0]), vaddq_s32(r1_l.val[1], r1_r.val[1]));
+					ev_r = c_horiz == 0 ? e_cc : e_cd;
+					ev_b = c_horiz == 0 ? e_cd : e_cc;
+				} else {
+					/* Even is G, Odd is c_horiz */
+					int32x4_t o_cc = vshlq_n_s32(r1_l.val[1], 2);
+					int32x4_t o_cd = vaddq_s32(vaddq_s32(r0_l.val[0], r0_r.val[0]), vaddq_s32(r2_l.val[0], r2_r.val[0]));
+					odd_g = vaddq_s32(vaddq_s32(r0_l.val[1], r2_l.val[1]), vaddq_s32(r1_l.val[0], r1_r.val[0]));
+					odd_r = c_horiz == 0 ? o_cc : o_cd;
+					odd_b = c_horiz == 0 ? o_cd : o_cc;
 
-						if (dx == 0 && dy == 0) {
-							sum[c] = (float)line[xx] * 64;
-							n[c] = 64;
-						} else if (n[c] < 64) {
-							sum[c] += (float)line[xx];
-							n[c]++;
-						}
-					}
+					int32x4_t e_ch = vshlq_n_s32(vaddq_s32(r1_l.val[1], r1_r.val[1]), 1);
+					int32x4_t e_cv = vshlq_n_s32(vaddq_s32(r0_r.val[0], r2_r.val[0]), 1);
+					ev_g = vshlq_n_s32(r1_r.val[0], 2);
+					ev_r = c_horiz == 0 ? e_ch : e_cv;
+					ev_b = c_horiz == 0 ? e_cv : e_ch;
 				}
-				for (int c = 0; c < 3; c++) {
-					val[c] = (int64_t)lroundf(sum[c] / (n[c] ? n[c] : 1) * 4);
+				int dx = x - span_x0;
+				int32x4_t gr_o = vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(gr0 + dx * dgr), v0246, dgr), 14);
+				int32x4_t gg_o = vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(gg0 + dx * dgg), v0246, dgg), 14);
+				int32x4_t gb_o = vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(gb0 + dx * dgb), v0246, dgb), 14);
+				int32x4_t gr_e = vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(gr0 + dx * dgr), v1357, dgr), 14);
+				int32x4_t gg_e = vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(gg0 + dx * dgg), v1357, dgg), 14);
+				int32x4_t gb_e = vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(gb0 + dx * dgb), v1357, dgb), 14);
+
+				int32x4_t sr_o = vrshrq_n_s32(vmulq_s32(odd_r, gr_o), 12);
+				int32x4_t sg_o = vrshrq_n_s32(vmulq_s32(odd_g, gg_o), 12);
+				int32x4_t sb_o = vrshrq_n_s32(vmulq_s32(odd_b, gb_o), 12);
+				int32x4_t sr_e = vrshrq_n_s32(vmulq_s32(ev_r, gr_e), 12);
+				int32x4_t sg_e = vrshrq_n_s32(vmulq_s32(ev_g, gg_e), 12);
+				int32x4_t sb_e = vrshrq_n_s32(vmulq_s32(ev_b, gb_e), 12);
+
+				int32x4_t or_o = vminq_s32(vmaxq_s32(vrshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(sr_o, m00), sg_o, m01), sb_o, m02), 10), vzero), vmax4095);
+				int32x4_t og_o = vminq_s32(vmaxq_s32(vrshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(sr_o, m10), sg_o, m11), sb_o, m12), 10), vzero), vmax4095);
+				int32x4_t ob_o = vminq_s32(vmaxq_s32(vrshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(sr_o, m20), sg_o, m21), sb_o, m22), 10), vzero), vmax4095);
+				int32x4_t or_e = vminq_s32(vmaxq_s32(vrshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(sr_e, m00), sg_e, m01), sb_e, m02), 10), vzero), vmax4095);
+				int32x4_t og_e = vminq_s32(vmaxq_s32(vrshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(sr_e, m10), sg_e, m11), sb_e, m12), 10), vzero), vmax4095);
+				int32x4_t ob_e = vminq_s32(vmaxq_s32(vrshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(sr_e, m20), sg_e, m21), sb_e, m22), 10), vzero), vmax4095);
+
+				int32_t ro[4], go[4], bo[4], re[4], ge[4], be[4];
+				vst1q_s32(ro, or_o); vst1q_s32(go, og_o); vst1q_s32(bo, ob_o);
+				vst1q_s32(re, or_e); vst1q_s32(ge, og_e); vst1q_s32(be, ob_e);
+				for (int k = 0; k < 4; k++) {
+					dst[6 * k + 0] = gamma[ro[k]];
+					dst[6 * k + 1] = gamma[go[k]];
+					dst[6 * k + 2] = gamma[bo[k]];
+					dst[6 * k + 3] = gamma[re[k]];
+					dst[6 * k + 4] = gamma[ge[k]];
+					dst[6 * k + 5] = gamma[be[k]];
 				}
 			}
-			lsc_row_at(&lr, (uint32_t)x, gn);
-			ipixel(isp, &q, (val[0] * gn[0] + 512) >> 10, (val[1] * gn[1] + 512) >> 10, (val[2] * gn[2] + 512) >> 10, rgb + 3 * x);
+			(void)v0123;
+			for (; x < x_end; x++, dst += 3) {
+				int32_t vr, vg, vb;
+				int dx = x - span_x0;
+				if (((x & 1) == 0) == even_is_g) {
+					int32_t ch = (l1[x - 1] + l1[x + 1]) << 1;
+					int32_t cv = (l0[x] + l2[x]) << 1;
+					vg = l1[x] << 2;
+					vr = c_horiz == 0 ? ch : cv;
+					vb = c_horiz == 0 ? cv : ch;
+				} else {
+					int32_t cc = l1[x] << 2;
+					int32_t cd = l0[x - 1] + l0[x + 1] + l2[x - 1] + l2[x + 1];
+					vg = l0[x] + l2[x] + l1[x - 1] + l1[x + 1];
+					vr = c_horiz == 0 ? cc : cd;
+					vb = c_horiz == 0 ? cd : cc;
+				}
+				int32_t sr = (vr * ((gr0 + dx * dgr) >> 14) + 2048) >> 12;
+				int32_t sg = (vg * ((gg0 + dx * dgg) >> 14) + 2048) >> 12;
+				int32_t sb = (vb * ((gb0 + dx * dgb) >> 14) + 2048) >> 12;
+				int32_t o0 = (m00 * sr + m01 * sg + m02 * sb + 512) >> 10;
+				int32_t o1 = (m10 * sr + m11 * sg + m12 * sb + 512) >> 10;
+				int32_t o2 = (m20 * sr + m21 * sg + m22 * sb + 512) >> 10;
+				dst[0] = gamma[o0 < 0 ? 0 : o0 > 4095 ? 4095 : o0];
+				dst[1] = gamma[o1 < 0 ? 0 : o1 > 4095 ? 4095 : o1];
+				dst[2] = gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+			}
 		}
+#else
+		const int64_t m00 = q.m[0][0], m01 = q.m[0][1], m02 = q.m[0][2];
+		const int64_t m10 = q.m[1][0], m11 = q.m[1][1], m12 = q.m[1][2];
+		const int64_t m20 = q.m[2][0], m21 = q.m[2][1], m22 = q.m[2][2];
+		uint64_t lsc_acc = lr.step;
+		const uint64_t lsc_step = lr.step;
+		uint8_t *dst = rgb + 3;
+
+		for (int x = 1; x < w - 1; x++, lsc_acc += lsc_step, dst += 3) {
+			int32_t vr, vg, vb;
+			if (((x & 1) == 0) == even_is_g) {
+				int32_t ch = (l1[x - 1] + l1[x + 1]) << 1;
+				int32_t cv = (l0[x] + l2[x]) << 1;
+				vg = l1[x] << 2;
+				vr = c_horiz == 0 ? ch : cv;
+				vb = c_horiz == 0 ? cv : ch;
+			} else {
+				int32_t cc = l1[x] << 2;
+				int32_t cd = l0[x - 1] + l0[x + 1] + l2[x - 1] + l2[x + 1];
+				vg = l0[x] + l2[x] + l1[x - 1] + l1[x + 1];
+				vr = c_horiz == 0 ? cc : cd;
+				vb = c_horiz == 0 ? cd : cc;
+			}
+			uint64_t at = (lsc_acc + 32768) >> 16;
+			uint32_t gx = (uint32_t)(at >> 16);
+			int64_t t = (int64_t)(at & 0xffff);
+			if (gx > LSC_W - 2) {
+				gx = LSC_W - 2;
+				t = 65536;
+			}
+			int32_t gr = lr.g[0][gx] + (int32_t)(((int64_t)(lr.g[0][gx + 1] - lr.g[0][gx]) * t + 32768) >> 16);
+			int32_t gg = lr.g[1][gx] + (int32_t)(((int64_t)(lr.g[1][gx + 1] - lr.g[1][gx]) * t + 32768) >> 16);
+			int32_t gb = lr.g[2][gx] + (int32_t)(((int64_t)(lr.g[2][gx + 1] - lr.g[2][gx]) * t + 32768) >> 16);
+
+			int64_t sr = ((int64_t)vr * gr + 512) >> 10;
+			int64_t sg = ((int64_t)vg * gg + 512) >> 10;
+			int64_t sb = ((int64_t)vb * gb + 512) >> 10;
+
+			int64_t o0 = (m00 * sr + m01 * sg + m02 * sb + (1 << 13)) >> 14;
+			int64_t o1 = (m10 * sr + m11 * sg + m12 * sb + (1 << 13)) >> 14;
+			int64_t o2 = (m20 * sr + m21 * sg + m22 * sb + (1 << 13)) >> 14;
+			dst[0] = gamma[o0 < 0 ? 0 : o0 > 4095 ? 4095 : o0];
+			dst[1] = gamma[o1 < 0 ? 0 : o1 > 4095 ? 4095 : o1];
+			dst[2] = gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+		}
+#endif
+		full_edge_px(isp, &q, &lr, f, l, y, w - 1, colour, rgb);
 		return;
 	}
 	for (int x = 0; x < w; x++) {
@@ -1153,18 +1458,29 @@ isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f
 	}
 	cfa(f->bayer, colour);
 	pipe_init(isp, &p);
-	for (uint32_t row = first_row & ~1u; row < end_row && row < f->height; row += 2) {
-		for (int i = 0; i < 4; i++) {
-			unpack_line(f, raw, (int)row - 1 + i, lines[i]);
+	uint32_t row0 = first_row & ~1u;
+	if (row0 < end_row && row0 < f->height) {
+		/* Sliding 4-line buffer: unpack each RAW10 row once instead of twice */
+		int *l0 = lines[0], *l1 = lines[1], *l2 = lines[2], *l3 = lines[3];
+
+		unpack_line(f, raw, (int)row0 - 1, l0);
+		unpack_line(f, raw, (int)row0, l1);
+		for (uint32_t row = row0; row < end_row && row < f->height; row += 2) {
+			unpack_line(f, raw, (int)row + 1, l2);
+			unpack_line(f, raw, (int)row + 2, l3);
+			const int *const above[3] = { l0, l1, l2 }, *const below[3] = { l1, l2, l3 };
+			bool second = row + 1 < f->height;
+
+			full_line(isp, f, above, row, colour, &p, rgb[0]);
+			full_line(isp, f, below, second ? row + 1 : row, colour, &p, rgb[1]);
+			nv12_pair(rgb[0], rgb[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
+			    uv + (size_t)(row / 2) * uv_stride, video_range);
+			int *t0 = l0, *t1 = l1;
+			l0 = l2;
+			l1 = l3;
+			l2 = t0;
+			l3 = t1;
 		}
-		const int *const above[3] = { lines[0], lines[1], lines[2] }, *const below[3] = { lines[1], lines[2], lines[3] };
-
-		bool second = row + 1 < f->height;
-
-		full_line(isp, f, above, row, colour, &p, rgb[0]);
-		full_line(isp, f, below, second ? row + 1 : row, colour, &p, rgb[1]);
-		nv12_pair(rgb[0], rgb[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
 	}
 }
 

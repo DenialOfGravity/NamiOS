@@ -515,6 +515,8 @@ static CFStringRef out_key_native_h_post_gdc;
 static CFStringRef out_key_max_scale;
 static CFStringRef out_key_min_scale;
 static CFStringRef out_key_max_dims;
+static CFStringRef fmt_key_fes_w;
+static CFStringRef fmt_key_fes_h;
 
 /*
  * The frames' metadata: what H10ISP's stream attaches to every frame (a dictionary under
@@ -636,6 +638,10 @@ find_functions(void)
 	out_key_min_scale = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureStreamVideoOutputKey_MaxOutputDimensions");
 	out_key_max_dims = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCaptureStreamVideoFormatKey_FrontEndScalerOutputWidth");
+	fmt_key_fes_w = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCaptureStreamVideoFormatKey_FrontEndScalerOutputHeight");
+	fmt_key_fes_h = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_attachment = port != NULL ? *port : NULL;
 	for (int i = 0; i < MD_KEYS; i++) {
@@ -890,6 +896,7 @@ struct camera_format {
 	bool            sifr;
 	int             af_system;              /* -1: omitted, 0: fixed, 2: PDAF */
 	int             crop_width, crop_height;
+	int             fes_width, fes_height;  /* FrontEndScalerOutputWidth/Height (0 = no FES) */
 };
 
 static CFDictionaryRef
@@ -938,6 +945,15 @@ format(const struct camera_format *spec, bool binned, double fov, double pixel_s
 	}
 	if (spec->af_system >= 0) {
 		put(f, "AutoFocusSystem", number_i(spec->af_system));
+	}
+	if (spec->fes_width > 0 && spec->fes_height > 0) {
+		CFNumberRef fw = number_i(spec->fes_width);
+		CFNumberRef fh = number_i(spec->fes_height);
+
+		CFDictionarySetValue(f, fmt_key_fes_w != NULL ? fmt_key_fes_w : CFSTR("FrontEndScalerOutputWidth"), fw);
+		CFDictionarySetValue(f, fmt_key_fes_h != NULL ? fmt_key_fes_h : CFSTR("FrontEndScalerOutputHeight"), fh);
+		CFRelease(fw);
+		CFRelease(fh);
 	}
 
 	put(outputs, "PrimaryScaler", output_info(crop_width, crop_height));
@@ -992,38 +1008,53 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
 static const char *mode_name(uint32_t kind);
 static uint64_t frame_time(const struct redwood_camera_frame *f);
 
+#define MAX_FORMATS 4
+
 static const struct camera {
 	uint32_t        sensor;         /* the kernel's (the frames' sensor, REDWOOD_CAMERA_SENSOR) */
 	const char      *name, *unique_id;
 	bool            turned;         /* its sensor the other way up from the iPhone's: the pictures turned half round */
 	double          focal_length, f_number, pixel_size, fov;
-	struct camera_format formats[2];        /* "Photo", and a video format */
+	int             nformats;
+	struct camera_format formats[MAX_FORMATS]; /* Photo, Video-60, Video-FullSensor-FES-30, Video-FES-60 */
 	bool            lens_motor;     /* focus can move (where the kernel says so: the frames' focus) */
 	uint32_t        module_sensor_id;       /* D421 CameraSetup.plist DefaultSensorIDs */
 	double          digital_zoom_base;      /* extra digital zoom factor (1.0 for physical lens, 2.0 for virtual tele) */
 } cameras[4] = {
-	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.38, 1.7, 1.4, 68.8,
-	  { { 4224, 3168, 60, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024 },
-	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376 } }, true, 0x0503, 1.0 },
-	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", true, 2.59, 2.0, 1.12, 72.2,
-	  { { 4032, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, -1, 4032, 3024 },
-	    { 4032, 2272, 60, REDWOOD_CAMERA_MODE_VIDEO60, false, -1, 4032, 2268 } }, false, 0x0514, 1.0 },
-	{ 3, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", false, 2.13, 2.2, 1.0, 94.5,
-	  { { 4224, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 0, 4032, 3024 },
-	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 0, 4224, 2376 } }, false, 0x0372, 1.0 },
-	{ 1, "Back Telephoto Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", false, 6.0, 2.0, 1.0, 37.8,
-	  { { 4224, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024 },
-	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376 } }, true, 0x0356, 2.0 },
+	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.38, 1.7, 1.4, 68.8, 4,
+	  { { 4224, 3168, 60, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 0, 0 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 0, 0 },
+	    { 4224, 3168, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 2304, 1728 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 2304, 1296 } }, true, 0x0503, 1.0 },
+	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", true, 2.59, 2.0, 1.12, 72.2, 4,
+	  { { 4032, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, -1, 4032, 3024, 0, 0 },
+	    { 4032, 2272, 60, REDWOOD_CAMERA_MODE_VIDEO60, false, -1, 4032, 2268, 0, 0 },
+	    { 4032, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, -1, 4032, 3024, 2112, 1584 },
+	    { 4032, 2272, 60, REDWOOD_CAMERA_MODE_VIDEO60, false, -1, 4032, 2268, 2112, 1188 } }, false, 0x0514, 1.0 },
+	{ 3, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", false, 2.13, 2.2, 1.0, 94.5, 4,
+	  { { 4224, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 0, 4032, 3024, 0, 0 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 0, 4224, 2376, 0, 0 },
+	    { 4224, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 0, 4032, 3024, 2304, 1648 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 0, 4224, 2376, 2304, 1296 } }, false, 0x0372, 1.0 },
+	{ 1, "Back Telephoto Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", false, 6.0, 2.0, 1.0, 37.8, 4,
+	  { { 4224, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 0, 0 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 0, 0 },
+	    { 4224, 3024, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 2304, 1648 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 2304, 1296 } }, true, 0x0356, 2.0 },
 };
 #define CAMERAS 4
 
 static const struct camera uw_as_back[2] = {
-	{ 3, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 2.13, 2.2, 1.0, 94.5,
-	  { { 4224, 3168, 60, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024 },
-	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376 } }, false, 0x0503, 1.0 },
-	{ 3, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 2.13, 2.2, 1.0, 94.5,
-	  { { 4224, 3168, 60, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024 },
-	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376 } }, false, 0x0503, 1.0 },
+	{ 3, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 2.13, 2.2, 1.0, 94.5, 4,
+	  { { 4224, 3168, 60, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 0, 0 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 0, 0 },
+	    { 4224, 3168, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 2304, 1728 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 2304, 1296 } }, false, 0x0503, 1.0 },
+	{ 3, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 2.13, 2.2, 1.0, 94.5, 4,
+	  { { 4224, 3168, 60, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 0, 0 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 0, 0 },
+	    { 4224, 3168, 30, REDWOOD_CAMERA_MODE_PHOTO, true, 2, 4032, 3024, 2304, 1728 },
+	    { 4224, 2384, 60, REDWOOD_CAMERA_MODE_VIDEO60, true, 2, 4224, 2376, 2304, 1296 } }, false, 0x0503, 1.0 },
 };
 
 /* the camera the back camera's stream is (see uw_as_back) */
@@ -1109,6 +1140,17 @@ static struct stream *
 stream_of(CMBaseObjectRef o)
 {
 	return derived_storage(o);
+}
+
+static const struct camera_format *
+stream_format(const struct stream *s)
+{
+	int i = s->format_index;
+
+	if (i < 0 || i >= s->camera->nformats) {
+		i = 0;
+	}
+	return &s->camera->formats[i];
 }
 
 static int
@@ -1212,7 +1254,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if ((stream_key_gdc_rects != NULL && CFEqual(key, stream_key_gdc_rects)) ||
 	    key_is(key, "VideoOutputGeometricDistortionCorrectedRects")) {
 		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
-		const struct camera_format *fmt = &s->camera->formats[s->format_index & 1];
+		const struct camera_format *fmt = stream_format(s);
 		double def_w = fmt->crop_width > 0 ? fmt->crop_width : fmt->width;
 		double def_h = fmt->crop_height > 0 ? fmt->crop_height : fmt->height;
 
@@ -1643,7 +1685,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			s->mode_wanted = s->running;
 		}
 		s->format_index = (int)i;
-		say("stream: format %lld (%s)", (long long)i, mode_name(s->camera->formats[i < 2 ? i : 0].kind));
+		say("stream: format %lld (%s)", (long long)i, mode_name(stream_format(s)->kind));
 		return 0;
 	}
 	if (key_is(key, "ZoomFactor")) {
@@ -1659,7 +1701,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		zoom = zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
 		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
-			say("stream: zoom %.2fx", zoom);
+			say("stream[%s]: zoom %.2fx", s->camera->name, zoom);
 		}
 		s->zoom = (float)zoom;
 		return 0;
@@ -2453,9 +2495,15 @@ render_piece(void *context, size_t i)
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else if (j->still) {
-		isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
-		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
-		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end, j->format == PF_420V);
+		if (j->width == j->f->width && j->height == j->f->height && j->isp->zoom <= 1.001f && !j->isp->turned) {
+			isp_render_full_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+			    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
+			    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), first, end, j->format == PF_420V);
+		} else {
+			isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+			    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
+			    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end, j->format == PF_420V);
+		}
 	} else {
 		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
@@ -4009,6 +4057,7 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 	uint64_t idle_since = monotonic_ms();
 	/* (ws-cam-binned) the binned mode for the moving picture; the last frame's exposure, carried over a mode change */
 	uint32_t bin_mode = binned_mode(s->camera), bin_gain = 0, bin_line_ns = 0, bin_settle = 0;
+	bool bin_exp_pending = false;
 	struct ife_link ife = { 0 };
 
 	if (s->camera->sensor == 1 && cam_flag_bool("kern.sweet_cam_ife", IFE_FLAG, false, 6)) {
@@ -4070,7 +4119,7 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 			/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
 			if (!switched) {
 				struct redwood_camera_command c = { .command = REDWOOD_CAMERA_SENSOR, .a = s->camera->sensor, .b = REDWOOD_CAMERA_MODE_ANY,
-					.c = s->camera->formats[s->format_index & 1].kind };
+					.c = stream_format(s)->kind };
 
 				c.b = bin == BIN_PREVIEW && c.c == REDWOOD_CAMERA_MODE_PHOTO ? bin_mode : c.b;      /* (ws-cam-binned) */
 				if (vid_bin && c.c != REDWOOD_CAMERA_MODE_PHOTO) {
@@ -4117,23 +4166,32 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 		 * and AE waits for it. The photo format's binned mode is asked for with the flag; without it, one left over from
 		 * an earlier opening is not kept.
 		 */
-		const struct camera_format *fmt = &s->camera->formats[s->format_index & 1];
-		bool small = (int)f->width < fmt->width, bin_able = s->camera->sensor == 1 && fmt->kind == REDWOOD_CAMERA_MODE_PHOTO;
+		const struct camera_format *fmt = stream_format(s);
+		/* D421 formats advertise SensorWidth=4224 while IMX363 full-res is 4032x3024 and binned is 2016x1512. */
+		bool small = f->width < 3000, bin_able = s->camera->sensor == 1 && fmt->kind == REDWOOD_CAMERA_MODE_PHOTO;
 		bool bin_want = bin_able && bin == BIN_PREVIEW;
 
 		if (bin != BIN_OFF && bin_ns != 0 && f->line_ns != 0 && f->line_ns != bin_line_ns &&
 		    (f->reserved[REDWOOD_CAMERA_R_FLAGS] & REDWOOD_CAMERA_MODE_CHANGED)) {
-			struct redwood_camera_command e = { .command = REDWOOD_CAMERA_EXPOSURE, .a = (uint32_t)(bin_ns / f->line_ns), .b = bin_gain };
+			uint64_t cur_ns = (uint64_t)f->exposure_lines * f->line_ns;
+			bool exp_close = cur_ns * 10 >= bin_ns * 9 && cur_ns * 9 <= bin_ns * 10 &&
+			    (bin_gain == 0 || (f->gain * 20 >= bin_gain * 19 && f->gain * 19 <= bin_gain * 20));
+			if (!exp_close) {
+				struct redwood_camera_command e = { .command = REDWOOD_CAMERA_EXPOSURE, .a = (uint32_t)(bin_ns / f->line_ns), .b = bin_gain };
 
-			e.a = e.a < 4 ? 4 : e.a;
-			isp.asked = true;
-			isp.asked_lines = e.a;
-			isp.asked_gain = e.b;
-			isp.asked_frame_lines = 0;
-			isp.asked_digital = 0;
-			isp.asked_frames = 0;
-			bin_settle = 0;
-			(void)write(device, &e, sizeof(e));
+				e.a = e.a < 4 ? 4 : e.a;
+				isp.asked = true;
+				isp.asked_lines = e.a;
+				isp.asked_gain = e.b;
+				isp.asked_frame_lines = 0;
+				isp.asked_digital = 0;
+				isp.asked_frames = 0;
+				bin_settle = 0;
+				bin_exp_pending = true;
+				(void)write(device, &e, sizeof(e));
+			} else {
+				bin_exp_pending = false;
+			}
 		}
 		bin_ns = (uint64_t)f->exposure_lines * f->line_ns;
 		bin_gain = f->gain;
@@ -4286,7 +4344,7 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 			flash = flash == 2 ? lux > 335 : flash;         /* (auto: about 8x at 1/30 s and darker) */
 			if (af_searching(&af) && af.state != AF_WATCH && shot.waited++ < 20) {
 				/* (focus first) */
-			} else if (bin != BIN_OFF && bin_able && (small || (isp.asked && bin_settle++ < 3)) &&
+			} else if (bin != BIN_OFF && bin_able && (small || (bin_exp_pending && isp.asked && bin_settle++ < 2)) &&
 			    (bin_since == 0 || monotonic_ms() - bin_since < 2000)) {
 				/* (ws-cam-binned) the full mode for the photograph first, and its exposure; the frames go on meanwhile */
 				if (bin == BIN_PREVIEW) {
@@ -4296,10 +4354,12 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 					bin = BIN_FULL;
 					bin_since = monotonic_ms();
 					bin_settle = 0;
+					bin_exp_pending = false;
 					(void)write(device, &m, sizeof(m));
 					say("a photograph: the full mode asked for");
 				}
 			} else if (!flash || !has_flash) {
+				bin_exp_pending = false;
 				give_still = true;
 			} else {
 				unsigned frames_lit = (unsigned)(PREFLASH_MS / frame_ms + 0.5);
@@ -4556,6 +4616,11 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 				continue;
 			}
 			if (!still) {
+				if (bin == BIN_FULL && !small && !give_still && stills_wanted > 0) {
+					/* Transitional full-res frame while AE settles: skip CPU preview render to grab still sooner */
+					CVPixelBufferRelease(pb);
+					continue;
+				}
 				moving[taken].output = i;
 				moving[taken].pb = pb;
 				moving[taken].handler = (void *)_Block_copy(out->handler);
@@ -4827,7 +4892,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	s->workers++;
 	pthread_mutex_unlock(&s->worker_lock);
 	CFRetain(o);                    /* (the worker's, until it goes) */
-	say("stream: frames begin (format %d, a %s mode)", s->format_index, mode_name(s->camera->formats[s->format_index & 1].kind));
+	say("stream: frames begin (format %d, a %s mode)", s->format_index, mode_name(stream_format(s)->kind));
 	pthread_attr_init(&attributes);
 	pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
 	if (pthread_create(&thread, &attributes, worker, start) != 0) {
@@ -5044,10 +5109,13 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 		s->out[i].name = output_names[i];
 	}
 
-	CFDictionaryRef f[2] = { format(&camera->formats[0], false, camera->fov, camera->pixel_size),
-		format(&camera->formats[1], false, camera->fov, camera->pixel_size) };
+	CFDictionaryRef f[MAX_FORMATS];
+	int nf = camera->nformats > MAX_FORMATS ? MAX_FORMATS : camera->nformats;
 
-	s->formats = CFArrayCreate(NULL, (const void **)f, 2, &kCFTypeArrayCallBacks);
+	for (int i = 0; i < nf; i++) {
+		f[i] = format(&camera->formats[i], false, camera->fov, camera->pixel_size);
+	}
+	s->formats = CFArrayCreate(NULL, (const void **)f, nf, &kCFTypeArrayCallBacks);
 	/*
 	 * (redfin: /private/var/local/camera-plain-props: the properties r18f listed and no more -- the guessed names of
 	 * custom exposure and white balance left out, for telling whether they change what the capture stack does)
@@ -5088,8 +5156,9 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 		}
 		s->supported = sup;
 	}
-	CFRelease(f[0]);
-	CFRelease(f[1]);
+	for (int i = 0; i < nf; i++) {
+		CFRelease(f[i]);
+	}
 	return o;
 }
 
@@ -5113,6 +5182,7 @@ static const struct prop sync_group_props[] = {
 	{ "MaximumNumberOfSlaveStreamsWithoutFrameSkipping", "Number", "ReadWrite" },
 	{ "MaximumNumberOfSlaveStreamsWithFrameProcessingEnabled", "Number", "ReadWrite" },
 	{ "MaximumNumberOfEnabledSlaveTimeMachines", "Number", "ReadWrite" },
+	{ "ZoomFactor", "Number", "ReadWrite" },
 	{ "ZoomFactorByPortTypeAndOutput", "Collection", "ReadWrite" },
 	{ "StillImageCaptureNow", "Collection", "WriteOnly" },
 };
@@ -5309,6 +5379,43 @@ sync_group_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 			g->base_zooms = CFRetain(value);
 			pthread_mutex_unlock(&g->lock);
+		}
+		return 0;
+	}
+	if (key_is(key, "ZoomFactor") && value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		double gz = 1.0;
+
+		CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &gz);
+		gz = gz < 1.0 ? 1.0 : gz;
+		pthread_mutex_lock(&g->lock);
+		CFArrayRef streams = g->streams != NULL ? (CFArrayRef)CFRetain(g->streams) : NULL;
+		CFDictionaryRef bzs = g->base_zooms != NULL ? (CFDictionaryRef)CFRetain(g->base_zooms) : NULL;
+		pthread_mutex_unlock(&g->lock);
+		if (streams != NULL) {
+			for (CFIndex i = 0, n = CFArrayGetCount(streams); i < n; i++) {
+				CMBaseObjectRef obj = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
+				struct stream *st = stream_of(obj);
+				double bz = 1.0;
+
+				if (bzs != NULL) {
+					CFTypeRef v = CFDictionaryGetValue(bzs, st->port);
+
+					if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+						CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &bz);
+					}
+				}
+				double sz = gz / (bz > 0.01 ? bz : 1.0);
+
+				sz = sz < 1.0 ? 1.0 : sz > MAX_ZOOM ? MAX_ZOOM : sz;
+				if (fabs(sz - st->zoom) >= 0.05 || (sz == 1.0) != (st->zoom == 1.0f)) {
+					say("sync: group zoom %.2fx -> %s %.2fx (base %.3f)", gz, st->camera->name, sz, bz);
+				}
+				st->zoom = (float)sz;
+			}
+			CFRelease(streams);
+		}
+		if (bzs != NULL) {
+			CFRelease(bzs);
 		}
 		return 0;
 	}

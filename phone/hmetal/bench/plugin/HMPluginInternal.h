@@ -264,7 +264,7 @@ hm_pool_log_on(void)
 	return on != 0;
 }
 
-static volatile int hm_prewarm_active;
+extern volatile int hm_prewarm_active;
 
 #define HM_FAST_PROG_N 16
 struct hm_fast_prog {

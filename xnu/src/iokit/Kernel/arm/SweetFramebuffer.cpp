@@ -2176,7 +2176,7 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
-	setProperty("SupportRelbufInfoCb", 1ULL, 32);  /* GPU-26: enables IOMobileFramebufferRelbufInfo (type 9) */
+	setProperty("SupportRelbufInfoCb", 1ULL, 32);  /* GPU-26: enables IOMobileFramebufferRelbufInfo (type 7; SWEET_FB_NOTIFY_RELBUF) */
 	/*
 	 * 0925: a dictionary, as on an iPhone's AppleCLCD. VideoToolbox's FigGetAlignmentForIOSurfaceOutputToDisplayService
 	 * takes CFDictionaryGetValue(property, "PlaneBaseAlignmentLinear"): on a number mediaserverd died

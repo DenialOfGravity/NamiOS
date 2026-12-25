@@ -211,12 +211,16 @@ main(void)
 		CHECK_ENV("HM_SPEC_ASYNC", "1");
 		CHECK_ENV("HM_UBWC_RT", "1");
 		CHECK_ENV("HM_UBWC_ZERO", "12288");
-		CHECK_ENV("HM_RT_CACHE", "32");
+		CHECK_ENV("HM_RT_CACHE", "128");
+		CHECK_ENV("HM_RT_CACHE_IDLE_S", "60");
+		CHECK_ENV("HM_POOL_KEEP_MB", "64");
+		CHECK_ENV("HM_TEX_CACHE_ALL", "1");
 		CHECK_ENV("HM_FETCH_LIGHT", "1");
 		CHECK_ENV("HM_FETCH_ORDER", "3");
 		CHECK_ENV("HM_BARRIER_LIGHT", "1");
 		CHECK_ENV("HM_CLEAR_DCE", "2");
 		CHECK_ENV("HM_CULL", "3");
+		CHECK_ENV("CA_DISABLE_THROTTLE", "1");
 		CHECK(ca_bits == 7);
 
 		clear_hm_env();
@@ -227,6 +231,7 @@ main(void)
 		CHECK_ENV("HM_GMEM", "auto,128");
 		CHECK_ENV("HM_GMEM_DEPTH", "1");
 		CHECK_ENV("HM_RT_CACHE", "64");
+		CHECK_ENV("HM_MSAA_FALLBACK", "2");
 
 		clear_hm_env();
 		hm_env_prepare_process(root, "Photos", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
@@ -238,6 +243,26 @@ main(void)
 		hm_env_prepare_process(root, "com.apple.WebKit.GPU", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
 		CHECK(st.rejected == 0);
 		CHECK_ENV("HM_RT_CACHE", "24");
+
+		clear_hm_env();
+		hm_env_prepare_process(root, "MercuryPosterExtension", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+		CHECK(st.rejected == 0);
+		CHECK_ENV("HM_MSAA_FALLBACK", "2");
+		CHECK_ENV("HM_UBWC_RT", "1");
+		CHECK_ENV("HM_RT_CACHE", "32");
+		CHECK_ENV("HM_GMEM", "0");
+
+		clear_hm_env();
+		hm_env_prepare_process(root, "SpringBoard", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+		CHECK(st.rejected == 0);
+		CHECK_ENV("RB_MAX_GLYPH_MASK_AREA", "262144");
+		CHECK_ENV("RB_SCHEDULER", "7");
+
+		clear_hm_env();
+		hm_env_prepare_process(root, "WidgetRenderer_Default", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+		CHECK(st.rejected == 0);
+		CHECK_ENV("RB_MAX_GLYPH_MASK_AREA", "262144");
+		CHECK_ENV("RB_SCHEDULER", "7");
 	}
 
 	char rm_cmd[PATH_MAX + 32];

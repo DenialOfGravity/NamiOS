@@ -1026,8 +1026,8 @@ hakios_metal_texture* hakios_metal_texture_new_memoryless(hakios_metal_device* d
         if (r != nullptr) r->canPurge = false;
         return r;
     }
-    // (GPU-13) Validate with Texture::plan (exact parity with Texture::make: e.g. multisample Depth32Float_Stencil8
-    // must fail here so HM_MSAA_FALLBACK downgrades it to 1-sample instead of failing later in liveTex and dropping draws).
+    // (GPU-13) Validate with Texture::plan (exact parity with Texture::make: unsupported descriptors
+    // must fail here instead of failing later in liveTex and dropping draws).
     const FormatInfo* fi = nullptr;
     uint64_t pitch = 0, plannedBytes = 0;
     std::string why;

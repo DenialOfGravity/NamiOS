@@ -120,8 +120,8 @@ uint64_t monoNs() { return uint64_t(std::chrono::duration_cast<std::chrono::nano
 // one compiler for the chip, as the kernel names it: Mesa's table resolves 0x06030500 to the Adreno 7c+ Gen 3 row and
 // (redfin) 0x06020000 to FD620 through its 0x060200ff wildcard. The chip is the device's own (a6xx::chip(), selected
 // when the Gpu was made), so a Gpu must exist before the first compile; one GPU per process
-// (GPU-17) Default-off A620 scalar ALU opt-in (HM_SCALAR_ALU=1; verified clean on A620 silicon; early_preamble is NO-GO on A620)
-bool scalarAluOn() { return comp::envOn("HM_SCALAR_ALU", false); }
+// (GPU-17 / GPU-47) Default-on A620 scalar ALU (HM_SCALAR_ALU=0 disables; verified clean on A620 silicon; early_preamble is NO-GO on A620)
+bool scalarAluOn() { return comp::envOn("HM_SCALAR_ALU", true); }
 
 ir3_compiler* makeCompiler(struct ::fd_dev_info* infoStorage) {
     fd_dev_id id{};
@@ -785,8 +785,8 @@ uint32_t fsTexBurstFor(const std::string& name) {
 }
 
 uint32_t codegenFlags() { return (scratchFoldOn() ? 1u : 0u) | (fcOutputFoldOn() ? 0u : 2u) | (lutTexOn() ? 0u : 8u); }
-// (GPU-09/GPU-11/GPU-17) the stage cache's key: codegenFlags plus bit 6 (64u) for HM_SCRATCH_PROMOTE,
-// plus optional default-off bit 8 (256u) for HM_SCALAR_ALU, and bit 9 (512u) for an HM_FS_TEX_BURST that is not the
+// (GPU-09/GPU-11/GPU-17/GPU-47) the stage cache's key: codegenFlags plus bit 6 (64u) for HM_SCRATCH_PROMOTE,
+// plus bit 8 (256u) for HM_SCALAR_ALU (default on since GPU-47), and bit 9 (512u) for an HM_FS_TEX_BURST that is not the
 // default (GPU-32: an A/B needs a cache directory for each such value, they share the bit).
 // Not in codegenFlags: the front-end memo and read/control masks come before lowering and stay valid.
 uint32_t stageCodegenFlags() {

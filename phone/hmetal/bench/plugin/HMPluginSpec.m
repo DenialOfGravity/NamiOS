@@ -393,6 +393,8 @@ hm_prewarm_on(void)
 	return e == NULL || e[0] == 0 || atoi(e) != 0;
 }
 
+volatile int hm_prewarm_active = 0;
+
 static int
 hm_prewarm_busy(__unused void *ctx)
 {

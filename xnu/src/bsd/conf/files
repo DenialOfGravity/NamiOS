@@ -171,6 +171,7 @@ bsd/dev/sweet_loc.c			standard
 bsd/dev/sweet_mpss.c			standard
 bsd/dev/sweet_torch.c			standard
 bsd/dev/sweet_cam.c			standard
+bsd/dev/sweet_ife.c			standard
 bsd/dev/sweet_icp.c			standard
 bsd/dev/sweet_vmmu.c			standard
 bsd/dev/sweet_venus.c			standard

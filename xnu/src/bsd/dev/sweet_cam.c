@@ -58,6 +58,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "sweet_spmi.h"
+#include "sweet_ife.h"
 #include <vm/memory_types.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -2776,9 +2777,12 @@ sensor_down(void)
  * its chip ID, its tables (init, resM, the exposure, tpgN), CSID-lite 0 and IFE-lite 0 into frame_pa, the CSIPHY.
  * *powered says whether the sensor was powered (stream_down() takes it down again). Gain is the sensor's code.
  */
+static bool cap_ife_active;     /* true while full IFE0 NV12 pixel path is active */
+
 static bool
-stream_up(unsigned si, unsigned mode_n, unsigned pattern, unsigned settle, uint32_t lines, uint32_t gain, uint32_t frame_lines,
-    uint32_t dgain, uint32_t frame_pa, bool *powered)
+stream_up_ex(unsigned si, unsigned mode_n, unsigned pattern, unsigned settle, uint32_t lines, uint32_t gain, uint32_t frame_lines,
+    uint32_t dgain, uint32_t frame_pa, bool *powered, bool want_ife, uint32_t ife_uv_off, uint32_t ife_stride, uint32_t ife_bayer,
+    uint32_t ife_black, struct sweet_ife_params *ife_params)
 {
 	const struct sensor *s = &sensors[si];
 	const struct tab_mode *m = &sc.mode[mode_n];
@@ -2787,6 +2791,7 @@ stream_up(unsigned si, unsigned mode_n, unsigned pattern, unsigned settle, uint3
 	cm.broken = false;
 	cm.reset_taken = false;
 	*powered = false;
+	cap_ife_active = false;
 	if (!cap_up(phy)) {
 		return false;
 	}
@@ -2829,17 +2834,30 @@ stream_up(unsigned si, unsigned mode_n, unsigned pattern, unsigned settle, uint3
 	if (ok) {
 		lens_up(si);    /* 0929: the lens motor, where the module has one (a failure there only means no focus) */
 	}
-	if (ok) {
+	uint32_t lane_cfg = sc.lane_assign & ((1u << (4 * m->lanes)) - 1);
+	if (ok && want_ife) {
+		cstep("IFE0 NV12 pixel path");
+		if (sweet_ife_clocks_up(cap.camcc) &&
+		    sweet_ife_start((int)phy, m->lanes, lane_cfg, 0, m->width, m->height, ife_bayer, ife_black,
+		    frame_pa, frame_pa + ife_uv_off, ife_stride, ife_params)) {
+			cap_ife_active = true;
+		} else {
+			printf("SWEET CAM: IFE0 NV12 bring-up failed: falling back to IFE-lite RAW10\n");
+			sweet_ife_stop();
+			sweet_ife_clocks_down();
+		}
+	}
+	if (ok && !cap_ife_active) {
 		cstep("CSID reset");
 		ok = csid_reset();
-	}
-	if (ok) {
-		cstep("CSID configuration");
-		ok = csid_config((int)phy, m->lanes, sc.lane_assign & ((1u << (4 * m->lanes)) - 1), 0, m->width, m->height);
-	}
-	if (ok) {
-		cstep("IFE configuration");
-		ok = ife_config(frame_pa, 0);   /* each frame into the same place, unless told otherwise frame by frame */
+		if (ok) {
+			cstep("CSID configuration");
+			ok = csid_config((int)phy, m->lanes, lane_cfg, 0, m->width, m->height);
+		}
+		if (ok) {
+			cstep("IFE configuration");
+			ok = ife_config(frame_pa, 0);   /* each frame into the same place, unless told otherwise frame by frame */
+		}
 	}
 	if (ok) {
 		cstep("CSIPHY");
@@ -2848,11 +2866,24 @@ stream_up(unsigned si, unsigned mode_n, unsigned pattern, unsigned settle, uint3
 	return ok;
 }
 
+static bool
+stream_up(unsigned si, unsigned mode_n, unsigned pattern, unsigned settle, uint32_t lines, uint32_t gain, uint32_t frame_lines,
+    uint32_t dgain, uint32_t frame_pa, bool *powered)
+{
+	return stream_up_ex(si, mode_n, pattern, settle, lines, gain, frame_lines, dgain, frame_pa, powered,
+	    false, 0, 0, 0, 0, NULL);
+}
+
 static void
 stream_down(bool powered)
 {
 	cstep("taking it all down");
 	cap_smmu_faults();
+	if (cap_ife_active) {
+		sweet_ife_stop();
+		sweet_ife_clocks_down();
+		cap_ife_active = false;
+	}
 	paths_down();
 	csiphy_down();
 	if (powered) {
@@ -3034,7 +3065,30 @@ static struct {
 	uint64_t        sof;            /* 0929: its start of frame (mach time) */
 	uint32_t        focus, flags;   /* 0929: the lens's position (or REDWOOD_CAMERA_NO_FOCUS), REDWOOD_CAMERA_FLAG_* */
 	uint32_t        gen;            /* 0932: ios_gen when it was written */
+	bool            nv12;           /* IFE0 hardware NV12 frame */
+	uint32_t        wb_r, wb_g, wb_b; /* WB gains applied by IFE0 (256 = 1x) */
 } place[RING];
+static uint32_t ios_fmt_want = SWEET_CAM_FMT_RAW10, ios_fmt_modes;
+static bool ios_use_ife;
+static uint32_t ios_nv12_stride, ios_nv12_uv_off, ios_nv12_bytes;
+static struct sweet_ife_params ios_ife_params;
+static bool ios_ife_params_ready;
+static LCK_MTX_DECLARE(lsc_copy_lock, &ios_grp);
+static uint16_t lsc_copy_buf[4][SWEET_IFE_LSC_H][SWEET_IFE_LSC_W];
+
+static inline uint32_t
+ios_mode_bayer(const struct tab_mode *m)
+{
+	return m->cfa == 0 ? 3u : m->cfa == 1 ? 2u : m->cfa == 2 ? 1u : 0u;
+}
+
+static inline bool
+ios_want_ife_for_mode(uint32_t mode_n, const struct tab_mode *m)
+{
+	return sweet_ife_enabled() && ios_fmt_want == SWEET_CAM_FMT_NV12 &&
+	    mode_n < 32u && ((ios_fmt_modes & (1u << mode_n)) != 0) &&
+	    (m->width & 1u) == 0 && (m->height & 1u) == 0;
+}
 static uint64_t ring_pa, ring_bytes, place_bytes;
 static volatile unsigned ios_copying;  /* 0932: reads copying out of the places now */
 static vm_offset_t ring_va;
@@ -3385,7 +3439,11 @@ ios_warm_switch(uint32_t mode_n)
 	ios_halt();             /* 0934 */
 	(void)sensor_table("off");
 	sleep_ms(frame_ms > 200 ? 200 : frame_ms);
-	paths_down();
+	if (cap_ife_active) {
+		sweet_ife_stop();
+	} else {
+		paths_down();
+	}
 	csiphy_down();
 	ios_mode_set(ios_sensor, mode_n);
 	const struct tab_mode *m = ios_mode;
@@ -3393,15 +3451,51 @@ ios_warm_switch(uint32_t mode_n)
 	exposure_limits(&lines, &gain, &frame_lines);
 	char res[8];
 	snprintf(res, sizeof(res), "res%u", mode_n);
-	bool ok = ring_alloc(ios_stride * m->height) && sensor_table(res) &&
-	    sensor_exposure(lines, gain_code(gain), frame_lines, dgain_limit(ios_dgain)) && csid_reset() &&
-	    csid_config((int)phy, m->lanes, sc.lane_assign & ((1u << (4 * m->lanes)) - 1), 0, m->width, m->height) &&
-	    ife_config((uint32_t)ring_pa, 0) && csiphy_up(phy, m->lanes, sc.lane_assign, m->settle);
+	bool want_ife = ios_want_ife_for_mode(mode_n, m);
+	uint32_t raw_bytes = ios_stride * m->height;
+	sweet_ife_nv12_layout(m->width, m->height, &ios_nv12_stride, &ios_nv12_uv_off, &ios_nv12_bytes);
+	uint32_t need_bytes = want_ife && ios_nv12_bytes > raw_bytes ? ios_nv12_bytes : raw_bytes;
+	uint32_t lane_cfg = sc.lane_assign & ((1u << (4 * m->lanes)) - 1);
+	bool ok = ring_alloc(need_bytes) && sensor_table(res) &&
+	    sensor_exposure(lines, gain_code(gain), frame_lines, dgain_limit(ios_dgain));
+	bool now_ife = false;
+	if (ok && want_ife) {
+		lck_mtx_lock(&ios_lock);
+		struct sweet_ife_params snap = ios_ife_params;
+		ios_ife_params.wb_dirty = ios_ife_params.ccm_dirty = ios_ife_params.gamma_dirty = ios_ife_params.lsc_dirty = false;
+		lck_mtx_unlock(&ios_lock);
+		if ((cap_ife_active || sweet_ife_clocks_up(cap.camcc)) &&
+		    sweet_ife_start((int)phy, m->lanes, lane_cfg, 0, m->width, m->height, ios_mode_bayer(m), ios_black,
+		    (uint32_t)ring_pa, (uint32_t)(ring_pa + ios_nv12_uv_off), ios_nv12_stride, &snap)) {
+			now_ife = true;
+			cap_ife_active = true;
+		} else {
+			printf("SWEET CAM: warm switch IFE0 failed: falling back to IFE-lite RAW10\n");
+			sweet_ife_stop();
+			sweet_ife_clocks_down();
+			cap_ife_active = false;
+		}
+	} else if (cap_ife_active) {
+		sweet_ife_clocks_down();
+		cap_ife_active = false;
+	}
+	if (ok && !now_ife) {
+		ring_frame_bytes = raw_bytes;
+		ok = csid_reset() && csid_config((int)phy, m->lanes, lane_cfg, 0, m->width, m->height) &&
+		    ife_config((uint32_t)ring_pa, 0);
+	} else if (ok && now_ife) {
+		ring_frame_bytes = ios_nv12_bytes;
+	}
 	if (ok) {
-		wr(cap.ife, IFE_IRQ_CLEAR0, 0xffffffffu);
-		wr(cap.ife, IFE_IRQ_GLOBAL_CLEAR, 1);
-		wr(cap.ife, BUS_IRQ_CLEAR1, 0xffffffffu);
-		wr(cap.ife, BUS_IRQ_GLOBAL_CLEAR, 1);
+		ok = csiphy_up(phy, m->lanes, sc.lane_assign, m->settle);
+	}
+	if (ok) {
+		if (!now_ife) {
+			wr(cap.ife, IFE_IRQ_CLEAR0, 0xffffffffu);
+			wr(cap.ife, IFE_IRQ_GLOBAL_CLEAR, 1);
+			wr(cap.ife, BUS_IRQ_CLEAR1, 0xffffffffu);
+			wr(cap.ife, BUS_IRQ_GLOBAL_CLEAR, 1);
+		}
 		ok = sensor_table("on");
 	}
 	if (!ok) {
@@ -3409,6 +3503,7 @@ ios_warm_switch(uint32_t mode_n)
 		ios_mode_set(ios_sensor, old_n);
 		return false;
 	}
+	ios_use_ife = now_ife;
 	ios_now.lines = ios_next.lines = lines;
 	ios_now.gain = ios_next.gain = gain;
 	ios_now.frame_lines = ios_next.frame_lines = frame_lines;
@@ -3416,11 +3511,15 @@ ios_warm_switch(uint32_t mode_n)
 	exp_pipe_reset();
 	lck_mtx_lock(&ios_lock);
 	place[0].state = PLACE_WRITING;
+	place[0].nv12 = now_ife;
+	place[0].wb_r = ios_ife_params.wb_r;
+	place[0].wb_g = ios_ife_params.wb_g;
+	place[0].wb_b = ios_ife_params.wb_b;
 	ios_streaming = true;
 	ios_last_read = ios_ms();
 	lck_mtx_unlock(&ios_lock);
-	printf("SWEET CAM: /dev/redwood-camera: mode %u -> %u without a power cycle in %llu ms\n", old_n, mode_n,
-	    (unsigned long long)(ios_ms() - t0));
+	printf("SWEET CAM: /dev/redwood-camera: mode %u -> %u (%s) without a power cycle in %llu ms\n", old_n, mode_n,
+	    now_ife ? "IFE0 NV12" : "RAW10", (unsigned long long)(ios_ms() - t0));
 	return true;
 }
 
@@ -3438,6 +3537,10 @@ ios_halt(void)
 {
 	uint32_t frame_ms = (uint32_t)((uint64_t)ios_line_ns * (ios_now.frame_lines ? ios_now.frame_lines : ios_mode->frame_length) /
 	    1000000u) + 1;
+	if (cap_ife_active) {
+		sweet_ife_halt(frame_ms);
+		return;
+	}
 	uint64_t end = ios_ms() + 2 * frame_ms + 20;
 	while (ios_ms() < end && !(rd(cap.ife, BUS_IRQ_STATUS1) & WM0_DONE)) {
 		sleep_ms(1);
@@ -3464,7 +3567,15 @@ ios_session(void)
 	const char *why = "a fault";
 
 	ios_frames_done = ios_given = ios_writes_late = 0;
-	if (!ring_alloc(ios_stride * ios_mode->height)) {
+	if (!ios_ife_params_ready) {
+		sweet_ife_params_init(&ios_ife_params);
+		ios_ife_params_ready = true;
+	}
+	bool want_ife = ios_want_ife_for_mode(ios_mode_n, ios_mode);
+	uint32_t raw_bytes = ios_stride * ios_mode->height;
+	sweet_ife_nv12_layout(ios_mode->width, ios_mode->height, &ios_nv12_stride, &ios_nv12_uv_off, &ios_nv12_bytes);
+	uint32_t need_bytes = want_ife && ios_nv12_bytes > raw_bytes ? ios_nv12_bytes : raw_bytes;
+	if (!ring_alloc(need_bytes)) {
 		ios_broken = true;
 		return;
 	}
@@ -3475,6 +3586,10 @@ ios_session(void)
 	gain = ios_ask.gain;
 	frame_lines = ios_ask.frame_lines;
 	ios_ask.pending = false;
+	struct sweet_ife_params snap = ios_ife_params;
+	if (want_ife) {
+		ios_ife_params.wb_dirty = ios_ife_params.ccm_dirty = ios_ife_params.gamma_dirty = ios_ife_params.lsc_dirty = false;
+	}
 	lck_mtx_unlock(&ios_lock);
 	exposure_limits(&lines, &gain, &frame_lines);
 	lck_mtx_lock(&sweet_cam_lock);
@@ -3483,11 +3598,19 @@ ios_session(void)
 		lck_mtx_unlock(&sweet_cam_lock);
 		return;
 	}
-	bool ok = stream_up(ios_sensor, ios_mode_n, 0, 0, lines, gain_code(gain), frame_lines, dgain_limit(ios_dgain), (uint32_t)ring_pa,
-	    &powered);
+	bool ok = stream_up_ex(ios_sensor, ios_mode_n, 0, 0, lines, gain_code(gain), frame_lines, dgain_limit(ios_dgain),
+	    (uint32_t)ring_pa, &powered, want_ife, ios_nv12_uv_off, ios_nv12_stride, ios_mode_bayer(ios_mode), ios_black, &snap);
+	ios_use_ife = cap_ife_active;
+	ring_frame_bytes = ios_use_ife ? ios_nv12_bytes : raw_bytes;
+	place[0].nv12 = ios_use_ife;
+	place[0].wb_r = snap.wb_r;
+	place[0].wb_g = snap.wb_g;
+	place[0].wb_b = snap.wb_b;
 	if (ok) {
-		wr(cap.ife, IFE_IRQ_CLEAR0, 0xffffffffu);
-		wr(cap.ife, IFE_IRQ_GLOBAL_CLEAR, 1);
+		if (!ios_use_ife) {
+			wr(cap.ife, IFE_IRQ_CLEAR0, 0xffffffffu);
+			wr(cap.ife, IFE_IRQ_GLOBAL_CLEAR, 1);
+		}
 		ok = sensor_table("on");
 	}
 	if (!ok) {
@@ -3555,10 +3678,31 @@ ios_session(void)
 		}
 		sleep_ms(1);
 		uint64_t now = ios_ms();
-		uint32_t top = rd(cap.ife, IFE_IRQ_STATUS0), bus_st = rd(cap.ife, BUS_IRQ_STATUS1);
-		if (!(top & RDI0_SOF) && !(bus_st & WM0_DONE)) {
+		bool got_sof = false, got_done = false;
+		if (ios_use_ife) {
+			uint32_t ev = sweet_ife_poll_events();
+			got_sof = (ev & SWEET_IFE_EVT_SOF) != 0;
+			got_done = (ev & SWEET_IFE_EVT_DONE) != 0;
+		} else {
+			uint32_t top = rd(cap.ife, IFE_IRQ_STATUS0), bus_st = rd(cap.ife, BUS_IRQ_STATUS1);
+			got_sof = (top & RDI0_SOF) != 0;
+			got_done = (bus_st & WM0_DONE) != 0;
+			if (got_sof) {
+				wr(cap.ife, IFE_IRQ_CLEAR0, top & RDI0_SOF);
+				wr(cap.ife, IFE_IRQ_GLOBAL_CLEAR, 1);
+			}
+			if (got_done) {
+				wr(cap.ife, BUS_IRQ_CLEAR1, bus_st & WM0_DONE);
+				wr(cap.ife, BUS_IRQ_GLOBAL_CLEAR, 1);
+			}
+		}
+		if (!got_sof && !got_done) {
 			if (now - last_frame > FRAME_TIMEOUT_MS) {
-				show_paths("no frame");
+				if (ios_use_ife) {
+					sweet_ife_show_paths("no frame");
+				} else {
+					show_paths("no frame");
+				}
 				why = "no frame for 1.5 s";
 				ios_broken = true;
 				break;
@@ -3569,12 +3713,8 @@ ios_session(void)
 			}
 			continue;
 		}
-		wr(cap.ife, IFE_IRQ_CLEAR0, top & RDI0_SOF);
-		wr(cap.ife, IFE_IRQ_GLOBAL_CLEAR, 1);
-		wr(cap.ife, BUS_IRQ_CLEAR1, bus_st & WM0_DONE);
-		wr(cap.ife, BUS_IRQ_GLOBAL_CLEAR, 1);
 		lck_mtx_lock(&ios_lock);
-		if (bus_st & WM0_DONE) {
+		if (got_done) {
 			last_frame = now;
 			ios_frames_done++;
 			exp_pipe_advance(ios_frames_done);
@@ -3588,6 +3728,7 @@ ios_session(void)
 			place[writing].exposure_lines = ios_now.lines;
 			place[writing].gain = ios_now.gain;
 			place[writing].frame_lines = ios_now.frame_lines;
+			place[writing].nv12 = ios_use_ife;
 			/* 0929: the lens; moving if it moved while any of the frame's lines were exposed (first line: SOF - exposure) */
 			place[writing].focus = lens.up ? lens.pos : REDWOOD_CAMERA_NO_FOCUS;
 			place[writing].flags = 0;
@@ -3606,7 +3747,7 @@ ios_session(void)
 		}
 		/* 0933: the flash: off after the last lit frame's end; a new one armed at a frame's end */
 		bool flash_off = false, flash_on = false;
-		if (bus_st & WM0_DONE) {
+		if (got_done) {
 			if (fl.state == FL_LIT && ios_frames_done >= fl.last) {
 				flash_off = true;
 			}
@@ -3624,7 +3765,7 @@ ios_session(void)
 				flash_on = true;        /* lit at the next SOF (frame k + 1's) */
 			}
 		}
-		if (top & RDI0_SOF) {
+		if (got_sof) {
 			if (next >= 0) {
 				writing = next;         /* (the address given at the last SOF, taken at this one) */
 				next = -1;
@@ -3673,14 +3814,24 @@ ios_session(void)
 				 * the next frame is written into (r18g: the oldest READY place could be read while overwritten)
 				 */
 				place[next].state = PLACE_QUEUED;
-				wr(cap.ife, WM0_IMAGE_ADDR, (uint32_t)(ring_pa + (uint64_t)next * place_bytes));
-				wr(cap.ife, IFE_REG_UPDATE, 0x2);
+				uint32_t next_pa = (uint32_t)(ring_pa + (uint64_t)next * place_bytes);
+				if (ios_use_ife) {
+					place[next].nv12 = true;
+					place[next].wb_r = ios_ife_params.wb_r;
+					place[next].wb_g = ios_ife_params.wb_g;
+					place[next].wb_b = ios_ife_params.wb_b;
+					sweet_ife_queue_frame(next_pa, next_pa + ios_nv12_uv_off, &ios_ife_params);
+				} else {
+					place[next].nv12 = false;
+					wr(cap.ife, WM0_IMAGE_ADDR, next_pa);
+					wr(cap.ife, IFE_REG_UPDATE, 0x2);
+				}
 			}
 		}
 		uint64_t sof_now = place[writing].sof;
-		/* KMV-06: apply sensor exposure/gain (group hold) & focus at RDI0_SOF when cam_sof3a=1 so I2C writes
+		/* KMV-06: apply sensor exposure/gain (group hold) & focus at SOF when cam_sof3a=1 so I2C writes
 		 * finish during the active frame (~15-30 ms before next VSYNC) instead of straddling the 155 us VBLANK. */
-		bool trig_3a = cam_sof3a ? ((top & RDI0_SOF) != 0) : ((bus_st & WM0_DONE) != 0);
+		bool trig_3a = cam_sof3a ? got_sof : got_done;
 		bool ask = trig_3a && ios_ask.pending;
 		uint32_t al = ios_ask.lines, ag = ios_ask.gain, af = ios_ask.frame_lines, ad = ios_ask.dgain;
 		ios_ask.pending = ios_ask.pending && !ask;
@@ -3696,7 +3847,7 @@ ios_session(void)
 		if (flash_on) {
 			fl.state = FL_ARMED;
 		}
-		if (fl.state == FL_ARMED && (top & RDI0_SOF)) {
+		if (fl.state == FL_ARMED && got_sof) {
 			uint64_t frame_ns = (uint64_t)ios_line_ns * ios_now.frame_lines, span;
 			unsigned ms = (unsigned)((frame_ns * (fl.frames + 1) + 16 * NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
 			int err = sweet_torch_flash(fl.ma, &ms, fl.pre);
@@ -3730,7 +3881,7 @@ ios_session(void)
 				}
 			}
 		}
-		if (bus_st & WM0_DONE) {
+		if (got_done) {
 			wakeup(&ios_frames_done);
 		}
 		if (ask) {
@@ -3753,8 +3904,12 @@ ios_session(void)
 				cam_sof_exp_cnt++;
 			}
 		}
-		if ((bus_st & WM0_DONE) && (ios_frames_done == 30 || ios_frames_done % 900 == 0)) {
-			show_paths("streaming");
+		if (got_done && (ios_frames_done == 30 || ios_frames_done % 900 == 0)) {
+			if (ios_use_ife) {
+				sweet_ife_show_paths("streaming");
+			} else {
+				show_paths("streaming");
+			}
 		}
 	}
 	flash_stop();           /* 0933 */
@@ -3850,9 +4005,15 @@ camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused 
 static int
 camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	lck_mtx_lock(&ios_lock);
 	ios_open = false;
 	ios_wanted = false;
+	ios_fmt_want = SWEET_CAM_FMT_RAW10;
+	ios_fmt_modes = 0;
+	sweet_ife_params_init(&ios_ife_params);
+	ios_ife_params_ready = true;
 	ios_epoch++;            /* 0934 */
+	lck_mtx_unlock(&ios_lock);
 	wakeup(&ios_open);
 	wakeup(&ios_frames_done);
 	return 0;
@@ -3910,14 +4071,25 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	place[b].state = PLACE_READING;
 	ios_given = place[b].sequence;
+	bool is_nv12 = place[b].nv12;
+	struct sweet_ife_frame_nv12 nv;
+	bzero(&nv, sizeof(nv));
 	bzero(&f, sizeof(f));
 	memcpy(f.magic, REDWOOD_CAMERA_MAGIC, 8);
-	f.header_bytes = sizeof(f);
+	f.header_bytes = is_nv12 ? (uint32_t)(sizeof(f) + sizeof(nv)) : (uint32_t)sizeof(f);
 	f.width = ios_mode->width;
 	f.height = ios_mode->height;
-	f.stride = ios_stride;
-	f.format = 1;
-	f.bayer = ios_mode->cfa == 0 ? 3 : ios_mode->cfa == 1 ? 2 : ios_mode->cfa == 2 ? 1 : 0;      /* CamX's order -> the header's */
+	f.stride = is_nv12 ? ios_nv12_stride : ios_stride;
+	f.format = is_nv12 ? SWEET_CAM_FMT_NV12 : SWEET_CAM_FMT_RAW10;
+	if (is_nv12) {
+		nv.plane1_offset = ios_nv12_uv_off;
+		nv.plane1_stride = ios_nv12_stride;
+		nv.wb_r = place[b].wb_r;
+		nv.wb_g = place[b].wb_g;
+		nv.wb_b = place[b].wb_b;
+		nv.isp = 1;
+	}
+	f.bayer = ios_mode_bayer(ios_mode);      /* CamX's order -> the header's */
 	f.black = ios_black;                            /* 0931 */
 	f.sequence = place[b].sequence;
 	f.time = place[b].time;
@@ -3947,6 +4119,9 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	lck_mtx_unlock(&ios_lock);
 
 	error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
+	if (error == 0 && is_nv12 && uio_resid(uio) > 0) {
+		error = uiomove((caddr_t)&nv, (int)MIN(sizeof(nv), (size_t)uio_resid(uio)), uio);
+	}
 	if (error == 0 && uio_resid(uio) > 0) {
 		uint32_t n = (uint32_t)MIN((uint64_t)frame_bytes, (uint64_t)uio_resid(uio));
 		uint64_t t0 = mach_absolute_time(), t1, t2, ns1, ns2;
@@ -3988,15 +4163,106 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		return EINVAL;
 	}
 	switch (c.command) {
-	case REDWOOD_CAMERA_EXPOSURE:
+	case REDWOOD_CAMERA_EXPOSURE: {
+		uint32_t wb[3] = { 0, 0, 0 };
+		bool has_wb = false;
+		if (c.bytes >= sizeof(wb) && uio_resid(uio) >= (user_ssize_t)sizeof(wb)) {
+			if (uiomove((caddr_t)wb, sizeof(wb), uio) != 0) {
+				return EINVAL;
+			}
+			has_wb = true;
+		}
 		lck_mtx_lock(&ios_lock);
-		ios_ask.lines = c.a;
-		ios_ask.gain = c.b;
-		ios_ask.frame_lines = c.c;
-		ios_ask.dgain = c.d;    /* 0931: digital gain, 256 = 1x, 0 = as it is */
-		ios_ask.pending = true;
+		if (has_wb) {
+			if (wb[0]) ios_ife_params.wb_r = wb[0];
+			if (wb[1]) ios_ife_params.wb_g = wb[1];
+			if (wb[2]) ios_ife_params.wb_b = wb[2];
+			ios_ife_params.wb_dirty = true;
+		}
+		if (c.a != 0 || !has_wb) {
+			ios_ask.lines = c.a;
+			ios_ask.gain = c.b;
+			ios_ask.frame_lines = c.c;
+			ios_ask.dgain = c.d;    /* 0931: digital gain, 256 = 1x, 0 = as it is */
+			ios_ask.pending = true;
+		}
 		lck_mtx_unlock(&ios_lock);
 		return 0;
+	}
+	case SWEET_CAM_CMD_FORMAT:
+		if (c.a != SWEET_CAM_FMT_RAW10 && c.a != SWEET_CAM_FMT_NV12) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&ios_lock);
+		ios_fmt_want = c.a;
+		ios_fmt_modes = c.b ? c.b : 0xffffffffu;
+		lck_mtx_unlock(&ios_lock);
+		return 0;
+	case SWEET_CAM_CMD_COLOUR:
+		if (c.a == 1) { /* 3x3 CCM: 9 int32_t (4096 = 1.0) or 0 bytes = identity */
+			int32_t m[9];
+			if (c.bytes == 0) {
+				bzero(m, sizeof(m));
+				m[0] = m[4] = m[8] = 4096;
+			} else if (c.bytes == sizeof(m) && uio_resid(uio) >= (user_ssize_t)sizeof(m)) {
+				if (uiomove((caddr_t)m, sizeof(m), uio) != 0) return EINVAL;
+			} else {
+				return EINVAL;
+			}
+			lck_mtx_lock(&ios_lock);
+			memcpy(ios_ife_params.ccm, m, sizeof(m));
+			ios_ife_params.ccm_valid = true;
+			ios_ife_params.ccm_dirty = true;
+			lck_mtx_unlock(&ios_lock);
+			return 0;
+		} else if (c.a == 2) { /* Gamma: 65 uint16_t (0..1023) or 0 bytes = default */
+			uint16_t k[SWEET_IFE_GAMMA_KNOTS];
+			if (c.bytes == sizeof(k) && uio_resid(uio) >= (user_ssize_t)sizeof(k)) {
+				if (uiomove((caddr_t)k, sizeof(k), uio) != 0) return EINVAL;
+				lck_mtx_lock(&ios_lock);
+				memcpy(ios_ife_params.gamma, k, sizeof(k));
+				ios_ife_params.gamma_valid = true;
+				ios_ife_params.gamma_dirty = true;
+				lck_mtx_unlock(&ios_lock);
+				return 0;
+			} else if (c.bytes == 0) {
+				lck_mtx_lock(&ios_lock);
+				sweet_ife_gamma_default(ios_ife_params.gamma);
+				ios_ife_params.gamma_valid = true;
+				ios_ife_params.gamma_dirty = true;
+				lck_mtx_unlock(&ios_lock);
+				return 0;
+			}
+			return EINVAL;
+		} else if (c.a == 3) { /* LSC 17x13x4 table: uint16_t h[4] + g[4][13][17] or 0 bytes = off */
+			uint16_t h[4];
+			size_t gbytes = sizeof(ios_ife_params.lsc);
+			if (c.bytes == 0) {
+				lck_mtx_lock(&ios_lock);
+				ios_ife_params.lsc_valid = false;
+				ios_ife_params.lsc_dirty = true;
+				lck_mtx_unlock(&ios_lock);
+				return 0;
+			}
+			if (c.bytes != sizeof(h) + gbytes || uio_resid(uio) < (user_ssize_t)(sizeof(h) + gbytes)) {
+				return EINVAL;
+			}
+			if (uiomove((caddr_t)h, sizeof(h), uio) != 0) {
+				return EINVAL;
+			}
+			lck_mtx_lock(&lsc_copy_lock);
+			error = uiomove((caddr_t)lsc_copy_buf, (int)gbytes, uio);
+			if (error == 0) {
+				lck_mtx_lock(&ios_lock);
+				memcpy(ios_ife_params.lsc, lsc_copy_buf, gbytes);
+				ios_ife_params.lsc_valid = true;
+				ios_ife_params.lsc_dirty = true;
+				lck_mtx_unlock(&ios_lock);
+			}
+			lck_mtx_unlock(&lsc_copy_lock);
+			return error;
+		}
+		return EINVAL;
 	case REDWOOD_CAMERA_FOCUS:
 		/* 0929: a position 0 (infinity) .. 1023 (macro), b = 1 park; taken at the next frame's end (the frames say
 		 * REDWOOD_CAMERA_NO_FOCUS where there is no lens motor, and then this does nothing) */
@@ -4075,6 +4341,13 @@ cam_job(void *arg __unused, wait_result_t w __unused)
 		err = capture_tpg();
 	} else if (job.what == 21) {
 		err = capture_sensor((unsigned)job.a, (unsigned)job.b, job.c);
+	} else if (job.what == 24) {
+		if (cap_up(0)) {
+			err = sweet_ife_tpg_test(cap.camcc, cap.frames_pa, cap.frames_va);
+			cap_down();
+		} else {
+			err = EIO;
+		}
 	}
 	printf("SWEET CAM: job %u done: %d\n", job.what, err);
 	job.busy = false;
@@ -4100,7 +4373,7 @@ sweet_cam_cmd_args(unsigned what, uint64_t a, uint64_t b, uint64_t c)
 		printf("SWEET CAM: /dev/redwood-camera is streaming: not now\n");
 		return EBUSY;
 	}
-	if (what == 20 || what == 21) {
+	if (what == 20 || what == 21 || what == 24) {
 		if (job.busy) {
 			return EBUSY;
 		}

@@ -3700,6 +3700,14 @@ ios_session(void)
 			if (now - last_frame > FRAME_TIMEOUT_MS) {
 				if (ios_use_ife) {
 					sweet_ife_show_paths("no frame");
+					if (ios_frames_done == 0) {
+						printf("SWEET CAM: IFE0 timed out with 0 frames: falling back to IFE-lite RAW10\n");
+						lck_mtx_lock(&ios_lock);
+						ios_fmt_want = SWEET_CAM_FMT_RAW10;
+						lck_mtx_unlock(&ios_lock);
+						why = "IFE0 no frame (falling back to RAW10)";
+						break;
+					}
 				} else {
 					show_paths("no frame");
 				}

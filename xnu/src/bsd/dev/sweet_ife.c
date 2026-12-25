@@ -110,6 +110,10 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 /* ---- IFE0 Top & CAMIF (vfe175_130, base 0x0acaf000) ---- */
 #define IFE_HW_VERSION          0x0000u
 #define IFE_GLOBAL_RESET        0x0018u
+#define IFE_CGC_OVD_LENS        0x002cu
+#define IFE_CGC_OVD_STATS       0x0030u
+#define IFE_CGC_OVD_COLOR       0x0034u
+#define IFE_CGC_OVD_ZOOM        0x0038u
 #define IFE_MODULE_LENS_EN      0x0040u
 #define IFE_MODULE_STATS_EN     0x0044u
 #define IFE_MODULE_COLOR_EN     0x0048u
@@ -132,6 +136,9 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 #define IFE_CAMIF_IRQ_SUB_PAT   0x049cu
 #define IFE_CAMIF_EPOCH_IRQ     0x04a0u
 #define IFE_REG_UPDATE          0x04acu
+#define IFE_CAMIF_DEBUG         0x0c48u
+#define IFE_CAMIF_RAW_CROP_W    0x0ce4u
+#define IFE_CAMIF_RAW_CROP_H    0x0ce8u
 
 #define IFE_IRQ0_CAMIF_SOF      (1u << 0)
 #define IFE_IRQ0_RESET_ACK      (1u << 31)
@@ -833,6 +840,12 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_IRQ_CLEAR1, 0xffffffffu);
 	iwr(f, IFE_IRQ_GLOBAL_CLEAR, 1);
 
+	/* Un-gate pixel pipeline module clocks before configuring blocks */
+	iwr(f, IFE_CGC_OVD_LENS, 0xffffffffu);
+	iwr(f, IFE_CGC_OVD_STATS, 0xffffffffu);
+	iwr(f, IFE_CGC_OVD_COLOR, 0xffffffffu);
+	iwr(f, IFE_CGC_OVD_ZOOM, 0xffffffffu);
+
 	/*
 	 * CORE_CFG (0x0050): [1:0] Bayer pattern (0=RGGB, 1=GRBG, 2=BGGR, 3=GBRG).
 	 * redwood_camera_frame bayer: 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR.
@@ -840,12 +853,23 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	uint32_t cfa = (bayer == 2u) ? 3u : (bayer == 3u) ? 2u : (bayer & 3u);
 	iwr(f, IFE_CORE_CFG, cfa);
 
-	/* CAMIF (0x478..0x4a0): active pixel window from CSID0 IPP */
-	iwr(f, IFE_CAMIF_CFG, 0x0u);
-	iwr(f, IFE_CAMIF_FRAME_CFG, ((height - 1u) << 16) | (width - 1u));
-	iwr(f, IFE_CAMIF_WINDOW_W, (width - 1u) << 16);
-	iwr(f, IFE_CAMIF_WINDOW_H, (height - 1u) << 16);
-	iwr(f, IFE_CAMIF_IRQ_SUB_PAT, 0xffffffffu);
+	/*
+	 * CAMIF (vfe175_130 / camxifecamiftitan17x):
+	 *   0x47c CFG       = 0x004000c0 (vfe_output_en + timing defaults)
+	 *   0x488 FRAME_CFG = height (active lines)
+	 *   0x48c WINDOW_W  = width  (active pixels)
+	 *   0x490 SUBSAMPLE = 0x0f0f (no drop)
+	 *   0x49c IRQ_SUB   = 0x1
+	 *   0xce4 RAW_CROP_W = (first_pixel << 16) | last_pixel
+	 *   0xce8 RAW_CROP_H = (first_line  << 16) | last_line
+	 */
+	iwr(f, IFE_CAMIF_CFG, 0x004000c0u);
+	iwr(f, IFE_CAMIF_FRAME_CFG, height & 0xffffu);
+	iwr(f, IFE_CAMIF_WINDOW_W, width & 0xffffu);
+	iwr(f, IFE_CAMIF_WINDOW_H, 0x0f0fu);
+	iwr(f, IFE_CAMIF_IRQ_SUB_PAT, 0x1u);
+	iwr(f, IFE_CAMIF_RAW_CROP_W, (0u << 16) | ((width - 1u) & 0x3fffu));
+	iwr(f, IFE_CAMIF_RAW_CROP_H, (0u << 16) | ((height - 1u) & 0x3fffu));
 	iwr(f, IFE_CAMIF_EPOCH_IRQ, ((height / 2u) << 16) | 0x14u);
 
 	/* Pixel pipeline stages */
@@ -855,19 +879,15 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_DEMOSAIC_INTERP + 0x4, 0x08000066u);
 	ife0_write_cst_bt601_full();
 
-	/* Full Y (1:1) & Full CbCr (4:2:0) MNDS + Crop + 8-bit Round/Clamp */
+	/* Full Y (1:1) & Full CbCr (4:2:0) MNDS + 10-bit -> 8-bit Round/Clamp (shift 2 = 0x10) */
 	ife0_write_mnds_plane(IFE_MNDS_FULL_Y, width, height, width, height);
 	ife0_write_mnds_plane(IFE_MNDS_FULL_C, width, height, width / 2u, height / 2u);
 
-	iwr(f, IFE_FULL_Y_CROP_H, ((width - 1u) << 16) | 0u);
-	iwr(f, IFE_FULL_Y_CROP_V, ((height - 1u) << 16) | 0u);
 	iwr(f, IFE_FULL_Y_CLAMP, 0x0ff00000u);
-	iwr(f, IFE_FULL_Y_ROUND, 0x6u);
+	iwr(f, IFE_FULL_Y_ROUND, 0x16u);        /* [5:3]=2 (10b->8b shift), [2:0]=6 (round Y) */
 
-	iwr(f, IFE_FULL_C_CROP_H, ((width / 2u - 1u) << 16) | 0u);
-	iwr(f, IFE_FULL_C_CROP_V, ((height / 2u - 1u) << 16) | 0u);
 	iwr(f, IFE_FULL_C_CLAMP, 0x0ff00000u);
-	iwr(f, IFE_FULL_C_ROUND, 0x7u);
+	iwr(f, IFE_FULL_C_ROUND, 0x17u);        /* [5:3]=2 (10b->8b shift), [2:0]=7 (round C) */
 
 	/* Apply WB, CCM, Gamma (marks all dirty on first start) */
 	if (params) {
@@ -881,13 +901,13 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 		ife0_apply_dirty_params(&defp);
 	}
 
-	/* Enable active pixel pipeline blocks */
+	/* Enable active pixel pipeline blocks (MNDS already sizes output, so skip Crop10) */
 	iwr(f, IFE_MODULE_LENS_EN, LENS_EN_BLS | LENS_EN_DEMOSAIC);
 	iwr(f, IFE_MODULE_STATS_EN, 0);
 	iwr(f, IFE_MODULE_COLOR_EN, COLOR_EN_CC | COLOR_EN_GAMMA);
 	iwr(f, IFE_MODULE_ZOOM_EN, ZOOM_EN_CST | ZOOM_EN_MNDS_FULL_Y | ZOOM_EN_MNDS_FULL_C);
-	iwr(f, IFE_FULL_Y_RCC_EN, RCC_EN_CROP | RCC_EN_ROUND | RCC_EN_CLAMP);
-	iwr(f, IFE_FULL_C_RCC_EN, RCC_EN_CROP | RCC_EN_ROUND | RCC_EN_CLAMP);
+	iwr(f, IFE_FULL_Y_RCC_EN, RCC_EN_ROUND | RCC_EN_CLAMP);
+	iwr(f, IFE_FULL_C_RCC_EN, RCC_EN_ROUND | RCC_EN_CLAMP);
 
 	/* Bus Ver2 setup: WM3 (Y PLAIN_8) + WM4 (CbCr PLAIN_8_SWAP = NV12) */
 	iwr(f, BUS_ADDR_SYNC_FRAME_HDR, 0);
@@ -907,9 +927,10 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_IRQ_GLOBAL_CLEAR, 1);
 	iwr(f, IFE_IRQ_MASK0, IFE_IRQ0_CAMIF_SOF);
 
-	/* Arm CAMIF + latch first frame configuration */
-	iwr(f, IFE_CAMIF_CMD, 1u);
+	/* Arm CAMIF (0x4 = enable) + latch first frame configuration */
+	iwr(f, IFE_CAMIF_CMD, 0x4u);
 	iwr(f, IFE_REG_UPDATE, IFE_RUP_CAMIF);
+	iwr(f, IFE_CAMIF_DEBUG, ird(f, IFE_CAMIF_DEBUG) | 1u);
 	ife.ife_on = true;
 
 	printf("SWEET IFE: IFE0 NV12 started (%ux%u stride %u cfa %u, hw %#x bus %#x)\n",

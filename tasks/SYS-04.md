@@ -56,6 +56,27 @@ The clips and reference checksums are in `$PF27/sys04/`.
   iOS 27 part. They name the changes: `+[FigMetalContext metalDevice]`, `BWGraph connectOutput:nil`, p420 -> 420f for
   BWUBNode, BWAssistiveOverlayNode and BWMeteorHeadroomNode, direct JPEG and still buffers, rotation by VTPixelRotation.
 
+### Hardware video finished (2026-12-25, r27-sys04-2)
+
+Two kernel faults spoiled video in apps while the same plug-ins were exact inside a test process:
+
+| Fault | Effect | Fix |
+|---|---|---|
+| A surface's mach port held no use count | 3 to 10 of 180 decoded pictures were replaced by a later one | `SweetSurfaceSendRight` (`kern.sweet_surf_inuse` +16: as before) |
+| The scaler put YUV and scaled pictures one pixel right | encoder input at 27 dB; no HEVC picture equal | preload 5 across; 1:1 NV12 is copied by the processor |
+
+Checked with the plug-ins built from git, by the route apps use (`videocodecd`), on r27-sys04-2:
+
+| Check | Result |
+|---|---|
+| HEVC 8-bit and 10-bit decode, 180 pictures each, against a software decoder | 180/180 and 180/180 equal |
+| `avplay` 10-bit clip | 180 of 180 shown, 0 dropped |
+| Encode 1080p, 60 pictures | H.264 45.2 dB at 16 Mbit/s, HEVC 39.5 dB at 12 Mbit/s; 0 dropped |
+| Encode speed (20 Dec plug-in, r27-tel06-5) | 1080p 70 (H.264) and 79 fps (HEVC); 4K 36 and 37 fps |
+
+Tools: `vtdecode FILE N --crc`, `vtenc_test -R -N`, `scaleshift`. Undo: the 20 Dec plug-ins are beside the new ones as
+`*.st-prev`. Left: the owner's playback check, then the merge. The camera stays open.
+
 ### How hard is rebuilding the camera source from iOS 16? (evaluated 2026-12-25, on the PC)
 
 **Moderate (about 2 of 5), and the result can be checked.** Method: `camera_device.c`, `camera_isp.c` and `inject_media.c`

@@ -50,6 +50,8 @@ roots = [
   "/System/Library/Extensions/SweetMetal2.bundle",
   "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
   "/System/Library/xpc",
+  "/System/Library/VideoDecoders/ExampleIPB.videodecoder",
+  "/System/Library/VideoEncoders/ExampleIPB.videoencoder",
   "/Applications/SweetControl.app",
   "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches",
   "/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist",
@@ -198,6 +200,27 @@ note = "ssh: never restarted by state.py"
 
 
 # Single files. source = PF-relative path of the build output (builds/<target>/<ref>-<sha10>/NAME), agent/stage/..., "stock" (Apple, untouched) or "unknown" (provenance not found: resolve or retire).
+# SYS-04: the VideoToolbox plug-ins for the Venus video hardware (source: phone/video)
+[[file]]
+path = "/System/Library/VideoDecoders/ExampleIPB.videodecoder"
+source = "builds/ios27-userland/task_SYS-04-a52fbe4bfd/System/Library/VideoDecoders/ExampleIPB.videodecoder"
+sha256 = "2d1eac6a0b3cb36c2a5fc1ee5ac7354bed5c5f960e1229ca8eeaa6db3d23cf2a"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/SYS-04"
+sha = "a52fbe4bfd"
+
+[[file]]
+path = "/System/Library/VideoEncoders/ExampleIPB.videoencoder"
+source = "builds/ios27-userland/task_SYS-04-a52fbe4bfd/System/Library/VideoEncoders/ExampleIPB.videoencoder"
+sha256 = "d78985904dc5e26e17b58b024f445d9ca11f194789f9a5a902a50e6e446749f7"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/SYS-04"
+sha = "a52fbe4bfd"
+
 [[file]]
 path = "/System/Library/xpc/launchd.plist"
 source = "builds/ios27-userland/task_PWR-02-079de8eb75/System/Library/xpc/launchd.plist"

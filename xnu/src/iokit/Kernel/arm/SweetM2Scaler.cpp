@@ -164,7 +164,11 @@ void proc_selfname(char *buf, int size);
 #define FOURCC_422V             0x34323276u     /* '422v' */
 #define FOURCC_422F             0x34323266u     /* '422f' */
 
-/* Verified iOS 16.7.16 TransformSurfaceData (0x170 = 368 bytes, sel 1) */
+/* Verified iOS 27.3 (24C69) TransformSurfaceData (0x1b0 = 432 bytes, sel 1).
+ * Compared to iOS 16.7.16 (0x170 B): srcWidth/Height inserted at +0x48/+0x4c, shifting dstRect
+ * +8 B to +0x60..+0x6c; dstWidth/Height + sync/event fields inserted at +0x70..+0xa7, shifting
+ * alphaOverride to +0xa8, border* to +0xac..+0xc8, writeOnly* to +0xcc..+0xd2; WriteOnlyMode
+ * moved from bit 48 (now ITUVariantCSCEnable) to bit 49. */
 struct __attribute__((packed)) m2_transform_req {
 	uint32_t srcSurfaceID;          /* +0x00 */
 	uint32_t dstSurfaceID;          /* +0x04 */
@@ -176,26 +180,35 @@ struct __attribute__((packed)) m2_transform_req {
 	uint64_t srcY16;                /* +0x30 */
 	uint64_t srcW16;                /* +0x38 */
 	uint64_t srcH16;                /* +0x40 */
-	uint64_t rsvd48;                /* +0x48 */
+	uint32_t srcWidth;              /* +0x48 */
+	uint32_t srcHeight;             /* +0x4c */
 	uint64_t rsvd50;                /* +0x50 */
-	uint32_t dstX;                  /* +0x58 */
-	uint32_t dstY;                  /* +0x5c */
-	uint32_t dstW;                  /* +0x60 */
-	uint32_t dstH;                  /* +0x64 */
-	uint32_t alphaOverride;         /* +0x68 (options & 0x40000) */
-	uint32_t borderX;               /* +0x6c (options & 0x10000000) */
-	uint32_t borderY;               /* +0x70 */
-	uint32_t borderW;               /* +0x74 */
-	uint32_t borderH;               /* +0x78 */
-	uint32_t borderAlpha;           /* +0x7c */
-	uint32_t borderRedY;            /* +0x80 */
-	uint32_t borderGreenCb;         /* +0x84 */
-	uint32_t borderBlueCr;          /* +0x88 */
-	uint16_t writeOnlyAlpha;        /* +0x8c (options & (1ULL<<48)) */
-	uint16_t writeOnlyRedY;         /* +0x8e */
-	uint16_t writeOnlyGreenCb;      /* +0x90 */
-	uint16_t writeOnlyBlueCr;       /* +0x92 */
+	uint64_t rsvd58;                /* +0x58 */
+	uint32_t dstX;                  /* +0x60 */
+	uint32_t dstY;                  /* +0x64 */
+	uint32_t dstW;                  /* +0x68 */
+	uint32_t dstH;                  /* +0x6c */
+	uint32_t dstWidth;              /* +0x70 */
+	uint32_t dstHeight;             /* +0x74 */
+	uint64_t syncFields[6];         /* +0x78..+0xa7 */
+	uint32_t alphaOverride;         /* +0xa8 (options & 0x40000) */
+	uint32_t borderX;               /* +0xac (options & 0x10000000) */
+	uint32_t borderY;               /* +0xb0 */
+	uint32_t borderW;               /* +0xb4 */
+	uint32_t borderH;               /* +0xb8 */
+	uint32_t borderAlpha;           /* +0xbc */
+	uint32_t borderRedY;            /* +0xc0 */
+	uint32_t borderGreenCb;         /* +0xc4 */
+	uint32_t borderBlueCr;          /* +0xc8 */
+	uint16_t writeOnlyAlpha;        /* +0xcc (options & (1ULL<<49)) */
+	uint16_t writeOnlyRedY;         /* +0xce */
+	uint16_t writeOnlyGreenCb;      /* +0xd0 */
+	uint16_t writeOnlyBlueCr;       /* +0xd2 */
 };
+static_assert(__builtin_offsetof(struct m2_transform_req, dstX) == 0x60, "dstX offset");
+static_assert(__builtin_offsetof(struct m2_transform_req, alphaOverride) == 0xa8, "alphaOverride offset");
+static_assert(__builtin_offsetof(struct m2_transform_req, borderX) == 0xac, "borderX offset");
+static_assert(__builtin_offsetof(struct m2_transform_req, writeOnlyAlpha) == 0xcc, "writeOnlyAlpha offset");
 
 #define M2_OPT_FLIP_V           (1ULL << 0)     /* verified VT 0x194ccdc48: FlipVerticalOrientation */
 #define M2_OPT_FLIP_H           (1ULL << 1)     /* verified VT 0x194ccdc50: FlipHorizontalOrientation */
@@ -205,7 +218,7 @@ struct __attribute__((packed)) m2_transform_req {
 #define M2_OPT_ALPHA_OVERRIDE   (1ULL << 18)
 #define M2_OPT_BORDER_FILL      (1ULL << 28)
 #define M2_OPT_ZERO_FILL        (1ULL << 30)
-#define M2_OPT_WRITE_ONLY       (1ULL << 48)
+#define M2_OPT_WRITE_ONLY       (1ULL << 49)    /* 24C69: bit 48 is ITUVariantCSCEnable, bit 49 is WriteOnlyMode */
 
 /* ---- Runtime state & stats ---- */
 static int sweet_m2_mode = 1;           /* 0=off, 1=hw+cpu, 2=cpu-only; bit2(4)=verbose; tests: M2_MODE_* */
@@ -1872,8 +1885,8 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
 {
 	switch (selector) {
-	case 1: { /* TransformSurface / BlitSurface / TransferSurface (0x170 B in) */
-		if (args->structureInput == NULL || args->structureInputSize < 0x68u) {
+	case 1: { /* TransformSurface / BlitSurface / TransferSurface (0x1b0 B in on 24C69) */
+		if (args->structureInput == NULL || args->structureInputSize < 0x70u) {
 			__atomic_fetch_add(&m2_st.errs, 1, __ATOMIC_RELAXED);
 			return kIOReturnBadArgument;
 		}
@@ -1979,6 +1992,7 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	case 6: /* Profiler */
 	case 7: /* ConfigurePerformanceStats */
 	case 8: /* KernelTests */
+	case 10: /* SetClientProperty (24C69 IOSurfaceAcceleratorCreate sel 0xa, 0x18 B) */
 		return kIOReturnSuccess;
 	case 5: /* GetID */
 		if (args->scalarOutput != NULL && args->scalarOutputCount >= 1) {

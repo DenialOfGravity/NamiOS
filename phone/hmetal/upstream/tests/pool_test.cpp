@@ -9,6 +9,7 @@
 #include "hakios-metal/fake_gpu.hpp"
 #include "hakios-metal/hakios_metal.h"
 #include "hakios-metal/texture.hpp"
+#include "../src/c_api_internal.hpp"
 #include "test.hpp"
 
 using namespace hakios::metal;
@@ -321,5 +322,72 @@ TEST(device_trim_releases_queue_pieces_and_command_streams) {
     CHECK(after < before);
     hakios_metal_texture_free(target);
     hakios_metal_queue_free(q);
+    hakios_metal_close(d);
+}
+
+// (SYS-04) Re-allocating an Empty purgeable texture or buffer under GPU pool pressure triggers
+// poolPurgeForGpu -> purgeVolatileOnly on the same thread; must never self-deadlock on purge->m,
+// must reclaim other volatile entries to satisfy the allocation, and must prune non-volatile entries.
+TEST(purgeable_realloc_under_pool_pressure_does_not_deadlock) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    auto t = std::make_unique<Budget>(std::make_unique<FakeGpu>(true), 256ull << 10);
+    Budget* budget = t.get();
+    d->gpu = std::make_unique<Gpu>(std::move(t));
+    hakios_metal_heap_set(d, 0, 0);
+    hakios_metal_rt_cache_set(d, 0, 0, 0);
+
+    // 1. Texture: fill 256 KB budget with two 128 KB textures; mark t1 Volatile (adds to volatileTexs)
+    // then Empty (still in volatileTexs!), refill with t3, mark t2 Volatile, then re-allocate t1 via
+    // set_purgeable(NonVolatile) -> hits ENOMEM -> poolPurgeForGpu -> purgeVolatileOnly walks t1!
+    hakios_metal_texture* t1 = hakios_metal_texture_new(d, 2, kBgra, 256, 128, 1 | 4);
+    hakios_metal_texture* t2 = hakios_metal_texture_new(d, 2, kBgra, 256, 128, 1 | 4);
+    CHECK(t1 != nullptr && t2 != nullptr);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, 3), 2u);   // Volatile -> registered in volatileTexs
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, 4), 3u);   // Empty -> backing freed, still in volatileTexs
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, 1), 4u);   // Empty
+    hakios_metal_texture* t3 = hakios_metal_texture_new(d, 2, kBgra, 256, 128, 1 | 4);
+    CHECK(t3 != nullptr);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t2, 3), 2u);   // Volatile, reclaimable
+    const int refusedBefore = budget->refused;
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, 2), 4u);   // NonVolatile -> realloc under pressure!
+    CHECK(budget->refused > refusedBefore);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, 1), 2u);   // NonVolatile with live backing
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t2, 1), 4u);   // t2 was purged to make room
+    hakios_metal_texture_free(t3);
+    hakios_metal_texture_free(t2);
+    hakios_metal_texture_free(t1);
+
+    // 2. Buffer: same pressure-realloc path via hakios_metal_buffer_set_purgeable(NonVolatile)
+    hakios_metal_buffer* b1 = hakios_metal_buffer_new(d, 128ull << 10);
+    hakios_metal_buffer* b2 = hakios_metal_buffer_new(d, 128ull << 10);
+    CHECK(b1 != nullptr && b2 != nullptr);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, 3), 2u);    // Volatile -> registered in volatileBufs
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, 4), 3u);    // Empty -> backing freed, still in volatileBufs
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, 1), 4u);
+    hakios_metal_buffer* b3 = hakios_metal_buffer_new(d, 128ull << 10);
+    CHECK(b3 != nullptr);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b2, 3), 2u);
+    const int refusedBeforeBuf = budget->refused;
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, 2), 4u);
+    CHECK(budget->refused > refusedBeforeBuf);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, 1), 2u);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b2, 1), 4u);
+    unsigned purged = 0;
+    uint64_t trimmed = 0;
+    // Repeated Volatile/NonVolatile cycles do not bloat volatileBufs after purge pruning
+    for (int i = 0; i < 16; i++) {
+        CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, 3), 2u);
+        CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, 2), 3u);
+    }
+    hakios_metal_device_purge(d, &purged, &trimmed);
+    CHECK_EQ(purged, 0u);
+    {
+        std::lock_guard<std::mutex> dg(d->purgeLock);
+        CHECK_EQ(d->volatileBufs.size(), size_t(0));
+        CHECK_EQ(d->volatileTexs.size(), size_t(0));
+    }
+    hakios_metal_buffer_free(b3);
+    hakios_metal_buffer_free(b2);
+    hakios_metal_buffer_free(b1);
     hakios_metal_close(d);
 }

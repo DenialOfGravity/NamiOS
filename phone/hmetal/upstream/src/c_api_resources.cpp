@@ -301,7 +301,8 @@ unsigned hakios_metal_buffer_set_purgeable(hakios_metal_buffer* b, unsigned stat
     unsigned prev = kPurgeNonVolatile;
     bool registerVolatile = false;
     {
-        std::lock_guard<std::mutex> g(b->purge->m);
+        std::shared_ptr<Buffer> discard;
+        std::unique_lock<std::mutex> g(b->purge->m);
         prev = b->purge->state;
         if (state == kPurgeEmpty) {
             // (GPU-11) Empty: immediately discard backing if no command buffer or view holds it (use_count == 1
@@ -309,7 +310,7 @@ unsigned hakios_metal_buffer_set_purgeable(hakios_metal_buffer* b, unsigned stat
             // contents on explicit Empty; guard exposed on automatic Volatile pressure purge.
             b->buffer.reset();
             if (b->purge->buf != nullptr && b->purge->buf.use_count() == 1) {
-                b->purge->buf.reset();
+                discard = std::move(b->purge->buf);
                 b->purge->exposed = false;
                 b->exposed = false;
                 b->purge->state = kPurgeEmpty;
@@ -329,22 +330,39 @@ unsigned hakios_metal_buffer_set_purgeable(hakios_metal_buffer* b, unsigned stat
             }
         } else if (state == kPurgeNonVolatile) {
             if (b->purge->buf == nullptr && b->purge->dev != nullptr && b->purge->dev->gpu != nullptr) {
+                // Unlock purge->m across newBuffer(): under GPU pool pressure newBuffer() calls
+                // poolPurgeForGpu() -> purgeVolatileOnly(), which must never deadlock on this mutex.
+                hakios_metal_device* dev = b->purge->dev;
+                const uint64_t len = b->purge->length ? b->purge->length : 1;
+                const bool bufCache = b->purge->bufCache;
+                g.unlock();
                 std::string why;
-                b->purge->buf = newBuffer(*b->purge->dev->gpu, b->purge->length ? b->purge->length : 1, &why, kPoolApp, b->purge->bufCache);
-                if (b->purge->buf != nullptr && b->purge->buf->contents() != nullptr) {
-                    memset(b->purge->buf->contents(), 0, size_t(b->purge->buf->length()));
+                std::shared_ptr<Buffer> fresh = newBuffer(*dev->gpu, len, &why, kPoolApp, bufCache);
+                if (fresh != nullptr && fresh->contents() != nullptr) {
+                    memset(fresh->contents(), 0, size_t(fresh->length()));
+                }
+                g.lock();
+                if (b->purge->buf == nullptr && fresh != nullptr) {
+                    b->purge->buf = std::move(fresh);
+                } else {
+                    discard = std::move(fresh);
                 }
                 b->buffer = b->purge->buf;
-                b->purge->state = kPurgeNonVolatile;
+                b->purge->state = b->purge->buf != nullptr ? kPurgeNonVolatile : kPurgeEmpty;
+                g.unlock();
                 return kPurgeEmpty;
             }
             b->buffer = b->purge->buf;
             b->purge->state = kPurgeNonVolatile;
         }
+        g.unlock();
     }
     if (registerVolatile && b->dev != nullptr) {
         std::lock_guard<std::mutex> dg(b->dev->purgeLock);
-        b->dev->volatileBufs.push_back(b->purge);
+        if (!b->purge->inVolatileList) {
+            b->purge->inVolatileList = true;
+            b->dev->volatileBufs.push_back(b->purge);
+        }
     }
     return prev;
 }
@@ -375,14 +393,15 @@ unsigned hakios_metal_texture_set_purgeable(hakios_metal_texture* t, unsigned st
     unsigned prev = kPurgeNonVolatile;
     bool registerVolatile = false;
     {
-        std::lock_guard<std::mutex> g(t->purge->m);
+        std::shared_ptr<Texture> discard;
+        std::unique_lock<std::mutex> g(t->purge->m);
         prev = t->purge->state;
         if (state == kPurgeEmpty) {
             t->texture.reset();
             const bool sole = t->purge->tex != nullptr && t->purge->tex.use_count() == 1 &&
                               (t->purge->tex->buffer() == nullptr || t->purge->tex->buffer().use_count() == 1);
             if (sole && !t->purge->exposed) {
-                t->purge->tex.reset();
+                discard = std::move(t->purge->tex);
                 t->purge->state = kPurgeEmpty;
             } else if (t->purge->tex == nullptr) {
                 t->purge->state = kPurgeEmpty;
@@ -400,22 +419,48 @@ unsigned hakios_metal_texture_set_purgeable(hakios_metal_texture* t, unsigned st
             }
         } else if (state == kPurgeNonVolatile) {
             if (t->purge->tex == nullptr && t->purge->dev != nullptr && t->purge->dev->gpu != nullptr) {
+                // Unlock purge->m across Texture::make(): under GPU pool pressure newBuffer() calls
+                // poolPurgeForGpu() -> purgeVolatileOnly(), which must never deadlock on this mutex.
+                hakios_metal_device* dev = t->purge->dev;
+                TextureDesc desc = t->purge->desc;
+                const bool memoryless = t->purge->memoryless;
+                g.unlock();
                 std::string why;
-                t->purge->tex = Texture::make(*t->purge->dev->gpu, t->purge->desc, &why);
-                if (t->purge->tex != nullptr && t->purge->tex->buffer() != nullptr && t->purge->tex->buffer()->contents() != nullptr) {
-                    memset(t->purge->tex->buffer()->contents(), 0, size_t(t->purge->tex->buffer()->length()));
+                std::shared_ptr<Texture> fresh = Texture::make(*dev->gpu, desc, &why);
+                if (fresh != nullptr) {
+                    if (memoryless) fresh->setMemoryless(true);
+                    if (!memoryless && fresh->buffer() != nullptr && fresh->buffer()->contents() != nullptr) {
+                        memset(fresh->buffer()->contents(), 0, size_t(fresh->buffer()->length()));
+                    }
+                }
+                g.lock();
+                if (t->purge->tex == nullptr && fresh != nullptr) {
+                    t->purge->tex = std::move(fresh);
+                    if (t->purge->tex->buffer() != nullptr) {
+                        t->purge->allocBytes = t->purge->tex->buffer()->length();
+                        t->allocBytes = t->purge->allocBytes;
+                    }
+                    t->purge->bytesPerRow = t->purge->tex->bytesPerRow();
+                    t->bytesPerRow = t->purge->bytesPerRow;
+                } else {
+                    discard = std::move(fresh);
                 }
                 t->texture = t->purge->tex;
-                t->purge->state = kPurgeNonVolatile;
+                t->purge->state = t->purge->tex != nullptr ? kPurgeNonVolatile : kPurgeEmpty;
+                g.unlock();
                 return kPurgeEmpty;
             }
             t->texture = t->purge->tex;
             t->purge->state = kPurgeNonVolatile;
         }
+        g.unlock();
     }
     if (registerVolatile && t->dev != nullptr) {
         std::lock_guard<std::mutex> dg(t->dev->purgeLock);
-        t->dev->volatileTexs.push_back(t->purge);
+        if (!t->purge->inVolatileList) {
+            t->purge->inVolatileList = true;
+            t->dev->volatileTexs.push_back(t->purge);
+        }
     }
     return prev;
 }
@@ -425,39 +470,80 @@ uint64_t purgeVolatileOnly(hakios_metal_device* d, unsigned* purgedCount) {
     uint64_t freed = 0;
     unsigned count = 0;
     if (d != nullptr && purgeOn()) {
-        std::vector<std::shared_ptr<PurgeBuf>> bs;
-        std::vector<std::shared_ptr<PurgeTex>> ts;
+        std::vector<std::shared_ptr<PurgeBuf>> bs, keepB;
+        std::vector<std::shared_ptr<PurgeTex>> ts, keepT;
         {
             std::lock_guard<std::mutex> dg(d->purgeLock);
-            std::vector<std::weak_ptr<PurgeBuf>> keepB;
-            for (auto& w : d->volatileBufs) {
-                if (auto p = w.lock()) { bs.push_back(p); keepB.push_back(w); }
+            std::vector<std::weak_ptr<PurgeBuf>> rawB;
+            std::vector<std::weak_ptr<PurgeTex>> rawT;
+            rawB.swap(d->volatileBufs);
+            rawT.swap(d->volatileTexs);
+            for (auto& w : rawB) {
+                if (auto p = w.lock()) {
+                    p->inVolatileList = false;
+                    bs.push_back(std::move(p));
+                }
             }
-            d->volatileBufs.swap(keepB);
-            std::vector<std::weak_ptr<PurgeTex>> keepT;
-            for (auto& w : d->volatileTexs) {
-                if (auto p = w.lock()) { ts.push_back(p); keepT.push_back(w); }
+            for (auto& w : rawT) {
+                if (auto p = w.lock()) {
+                    p->inVolatileList = false;
+                    ts.push_back(std::move(p));
+                }
             }
-            d->volatileTexs.swap(keepT);
         }
         for (auto& p : bs) {
-            std::lock_guard<std::mutex> g(p->m);
-            if (p->state == kPurgeVolatile && !p->exposed && p->buf != nullptr && p->buf.use_count() == 1) {
-                freed += p->buf->length();
-                p->buf.reset();
-                p->state = kPurgeEmpty;
-                count++;
+            std::unique_lock<std::mutex> g(p->m, std::try_to_lock);
+            if (!g.owns_lock()) {
+                keepB.push_back(p);
+                continue;
+            }
+            if (p->state == kPurgeVolatile) {
+                if (!p->exposed && p->buf != nullptr && p->buf.use_count() == 1) {
+                    freed += p->buf->length();
+                    std::shared_ptr<Buffer> drop = std::move(p->buf);
+                    p->state = kPurgeEmpty;
+                    count++;
+                    g.unlock();
+                    drop.reset();
+                } else {
+                    keepB.push_back(p);
+                }
             }
         }
         for (auto& p : ts) {
-            std::lock_guard<std::mutex> g(p->m);
-            const bool sole = p->tex != nullptr && p->tex.use_count() == 1 &&
-                              (p->tex->buffer() == nullptr || p->tex->buffer().use_count() == 1);
-            if (p->state == kPurgeVolatile && !p->exposed && sole) {
-                freed += p->allocBytes;
-                p->tex.reset();
-                p->state = kPurgeEmpty;
-                count++;
+            std::unique_lock<std::mutex> g(p->m, std::try_to_lock);
+            if (!g.owns_lock()) {
+                keepT.push_back(p);
+                continue;
+            }
+            if (p->state == kPurgeVolatile) {
+                const bool sole = p->tex != nullptr && p->tex.use_count() == 1 &&
+                                  (p->tex->buffer() == nullptr || p->tex->buffer().use_count() == 1);
+                if (!p->exposed && sole) {
+                    freed += p->allocBytes;
+                    std::shared_ptr<Texture> drop = std::move(p->tex);
+                    p->state = kPurgeEmpty;
+                    count++;
+                    g.unlock();
+                    drop.reset();
+                } else {
+                    keepT.push_back(p);
+                }
+            }
+        }
+        if (!keepB.empty() || !keepT.empty()) {
+            std::lock_guard<std::mutex> dg(d->purgeLock);
+            for (auto& p : keepB) {
+                if (!p->inVolatileList) {
+                    p->inVolatileList = true;
+                    d->volatileBufs.push_back(p);
+                }
+            }
+            for (auto& p : keepT) {
+                if (!p->inVolatileList) {
+                    p->inVolatileList = true;
+                    d->volatileTexs.push_back(p);
+                }
             }
         }
     }

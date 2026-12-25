@@ -75,7 +75,19 @@ Checked with the plug-ins built from git, by the route apps use (`videocodecd`),
 | Encode speed (20 Dec plug-in, r27-tel06-5) | 1080p 70 (H.264) and 79 fps (HEVC); 4K 36 and 37 fps |
 
 Tools: `vtdecode FILE N --crc`, `vtenc_test -R -N`, `scaleshift`. Undo: the 20 Dec plug-ins are beside the new ones as
-`*.st-prev`. Left: the owner's playback check, then the merge. The camera stays open.
+`*.st-prev`. The camera stays open.
+
+**The owner's test failed (2026-12-25, r27-sys04-2): video does not play in Safari. Do not merge as finished.**
+The plug-in's log of that attempt (`$PF27/sys04/safari-fail-20261225/`): every session, `avc1 640x360`, gets 1 frame,
+then no DecodeFrame for 7 to 27 s, and gives that picture back only at FinishDelayedFrames. Safari seems to wait for
+the first picture before it sends a second frame, and the decoder holds it until more input comes (inferred). The
+tests here send many frames ahead, so none of them could show it. Next:
+
+1. Reproduce without Safari: `vtdecode` sending one frame and waiting for its picture (synchronous DecodeFrame).
+2. Give a picture back when no reordering is due (low-latency/decode-order output in Venus, or a drain after a frame
+   with nothing behind it), then repeat the 180/180 checks.
+3. Same time in `klog.txt`: `com.apple.WebKit.GPU` is refused textures of 9 to 54 MB ("Cannot allocate memory").
+   Unknown whether that is part of it. Not checked: Photos, and whether Safari played with the 20 Dec plug-ins.
 
 ### How hard is rebuilding the camera source from iOS 16? (evaluated 2026-12-25, on the PC)
 

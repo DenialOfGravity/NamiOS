@@ -48,7 +48,6 @@ Last reviewed on 25 December 2026. The [task tracker](tasks/INDEX.md) has curren
 | **Touch ID** | Enrolment and unlock with the rear fingerprint sensor, plus passcode |
 | **Audio and haptics** | Stereo speakers, microphone and system haptics |
 | **Sensors and torch** | Live data from the accelerometer, gyroscope, compass, barometer, proximity and light sensors; flashlight in Control Centre |
-| **Hardware video** | H.264 and HEVC decoding (8 and 10-bit HEVC) and encoding on the Pixel's video hardware |
 | **Power** | Charging, battery level and health, auto-lock and system sleep |
 
 ### 🚧 Partial
@@ -57,6 +56,7 @@ Last reviewed on 25 December 2026. The [task tracker](tasks/INDEX.md) has curren
 |---|---|---|
 | **Bluetooth** | Pairing and audio playback | Audio was glitchy in the last hands-on test |
 | **Camera** | Camera hardware starts; iOS detected both cameras in a test build | Usable preview and photo capture ([SYS-04](tasks/SYS-04.md)) |
+| **Hardware video** | H.264 and HEVC decoding and encoding on the Pixel's video hardware, in tests | Video in Safari does not play ([SYS-04](tasks/SYS-04.md)) |
 | **NFC** | The controller starts and responds | Tag reading in iOS ([SYS-06](tasks/SYS-06.md)) |
 | **Location** | Wi-Fi positioning | GPS ([TEL-04](tasks/TEL-04.md)) |
 

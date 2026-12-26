@@ -265,3 +265,7 @@ Evidence: tools/mcp/server.py + tools/agent/pa + pytest (61/61 passed) in e6d378
 ### L65 · 2026-12-26 17:55 · SYS-10/antigravity · r27-sys10-5 (FF1E58CF) · observed
 tools/agent/sweetstate.sh must check sctl nami.board.codename once and run sweetstate -S nami. (not both -S nami. and -S kern.sweet_), otherwise NamiOS kernels emit a spurious E 'no sysctl under kern.sweet_' and duplicate process/map dumps; phone/tools/sweetstate.c interesting() must include strstr(path, "Nami") so -M reports NamiMetal.bundle mappings; tools/agent/track.py now scans both tasks/*.md and tasks/archive/*.md so closed done tasks can live in tasks/archive/ without breaking pa27 tasks, pa27 index, or task ID collision checks.
 Evidence: Phase 4 live pa27 state diff on r27-sys10-5 (FF1E58CF, 0 boot/missing/sysctl/dump drift across 25 nami.* [sysctl_expect] keys) and 47/47 tools/agent unit tests passing
+
+### L66 · 2026-12-26 18:58 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+state apply cannot install files on ios27-redfin: its agent transport's put still sends the 'files put' action, which answers 'flame-files.py is retired', yet it goes on to restart the processes the entries name. Install with pa27 put LOCAL REMOTE [MODE] (no --temp: that word would be taken as the MODE and a setuid bit is lost), then edit the manifest and drop the override with state promote.
+Evidence: SYS-10 2026-12-26: state apply --manifest of 10 entries, 13 of 13 puts FAILED, 4 processes restarted; tools/agent/pa pa_put()

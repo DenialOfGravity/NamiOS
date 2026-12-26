@@ -34,8 +34,8 @@ The cutover is finished: the boot slot has held a NamiOS image since 26 December
 The transitional fallbacks are gone (SYS-10 cleanup): the kernel answers only to `nami.*`, publishes only
 `NamiMetal.bundle` and injects only the `Nami*.dylib` libraries, and `pa27` and the installer know only those names.
 
-Two old names stay in the kernel until SYS-04 merges, because its VideoToolbox plug-ins on the phone read them and turn
-hardware video off without them: the sysctls `kern.sweet_venus_on` / `kern.sweet_venus_hevc` and the `SweetVenus` base class
+A few old names stay in the kernel until SYS-04 merges, because its VideoToolbox plug-ins on the phone read them and turn
+hardware video off without them: the sysctls `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class
 of `NamiVenus`. Source file names, log tags and many comments still say `sweet` / `Sweet`; they are not an interface.
 
 ## 4. Phased Execution Roadmap

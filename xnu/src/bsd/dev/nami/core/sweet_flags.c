@@ -60,8 +60,9 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_
     "redfin 1680: vtvenc register HEVC hardware encoder (0/1, default 1; replaces vtvenc-env VTVENC_HEVC)");
 
 /*
- * SYS-10: the ExampleIPB VideoToolbox plug-ins on the phone (built from task/SYS-04) still read these two old names and
- * turn hardware video off without them. SYS-04 removes them when it moves the plug-ins to nami.cam.venus_*.
+ * SYS-10: the ExampleIPB VideoToolbox plug-ins on the phone (built from task/SYS-04) still read these two old names, and
+ * sweet_venus_kernel / sweet_venus_hevc10 (qcom/sweet_venus.c); without _on or _kernel they decode and encode in software.
+ * SYS-04 removes all four when it moves the plug-ins to nami.cam.venus_*.
  */
 SYSCTL_INT(_kern, OID_AUTO, sweet_venus_on, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_venus_on, 0,
     "old name of nami.cam.venus_on (SYS-04 VideoToolbox plug-ins)");

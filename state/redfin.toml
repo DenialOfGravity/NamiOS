@@ -367,23 +367,23 @@ owner = "0:0"
 
 [[file]]
 path = "/var/local/lib/ios27-shims/sweet_poster_shim.dylib"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/var/local/lib/ios27-shims/sweet_poster_shim.dylib"
-sha256 = "1bb3159369d8d60979d050dad00796b7c85a8e87ac134930769cb1c82f9e58f2"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/lib/ios27-shims/sweet_poster_shim.dylib"
+sha256 = "73ce9554fe6729ec5ef6ec09dfb5cedc912e8050e36ff2682ee1393f91a3ed15"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[file]]
 path = "/var/local/bin/bluetool"
-source = "builds/ios27-userland/task_SYS-03-6db4dbe54c/var/local/bin/bluetool"
-sha256 = "4901b13f7e64bdaad50fcf54afb7ba542fe5125281a944c0ecc046a5b52688fe"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/bluetool"
+sha256 = "bfaff192cd5d53f7c9c5a7453423be54595722d962b44d1d57e436984fe01911"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/SYS-03"
-sha = "6db4dbe54c"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[file]]
 path = "/var/local/lib/SweetHaptics.dylib"
@@ -398,13 +398,13 @@ restart = "SpringBoard"
 
 [[file]]
 path = "/var/local/lib/NamiHaptics.dylib"
-source = "builds/ios27-userland/task_SYS-10-44a868fba4/var/local/lib/NamiHaptics.dylib"
-sha256 = "9081ae104ba49ff36d6b1a653d7eb6c04a0b9e3ed17fb29f92b0868e9ebd5e66"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/lib/NamiHaptics.dylib"
+sha256 = "7a4678cd69dad2aebb48315d9d4d9fa2f83ae6d0dce0d4e7088589d98263c100"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-10"
-sha = "44a868fba4"
+sha = "a6faa2327c"
 restart = "SpringBoard"
 
 [[file]]
@@ -427,13 +427,13 @@ restart = "SpringBoard"
 
 [[file]]
 path = "/var/local/lib/NamiFPS.dylib"
-source = "builds/ios27-userland/task_SYS-10-44a868fba4/var/local/lib/NamiFPS.dylib"
-sha256 = "902420920c3875595ead355942127d11866bca9152f6d3dd3abcc39a487f87df"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/lib/NamiFPS.dylib"
+sha256 = "d2eb35d627a125794f5b5781d61ad1d19e739f50d8d61c9795e82ebea3ed03ff"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-10"
-sha = "44a868fba4"
+sha = "a6faa2327c"
 restart = "SpringBoard"
 
 [[file]]
@@ -497,18 +497,18 @@ owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-10"
 sha = "44a868fba4"
-note = "NamiOS FairPlay App Store auto-decrypt daemon (renamed from sweetfpcd; sweetfpcd kept until Phase 4 flash)"
+note = "NamiOS FairPlay App Store auto-decrypt daemon (renamed from sweetfpcd; the launchd.plist on the phone still starts sweetfpcd)"
 
 [[file]]
 path = "/var/local/bin/namictl"
-source = "builds/ios27-userland/task_SYS-10-44a868fba4/var/local/bin/namictl"
-sha256 = "15c2095670a5ecf82821bf6b10a3787ac8d0cd41d0a8641c7af7aa073ee8178d"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/namictl"
+sha256 = "3714dfa3ccf6561ac69021cb818a925c2d9597348a7b07cfb2ef2b24d563eb9f"
 mode = "4755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-10"
-sha = "44a868fba4"
-note = "NamiOS setuid control CLI (renamed from sweetctl; sweetctl kept until Phase 4 flash)"
+sha = "a6faa2327c"
+note = "NamiOS setuid control CLI (renamed from sweetctl; the old file stays on the phone until the owner approves deleting it)"
 
 [[file]]
 path = "/var/local/bin/runmobile"
@@ -547,25 +547,25 @@ note = "copied from the phone's own vendor/firmware partitions: never in git, ne
 
 [[bundle]]
 path = "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
 target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 restart = "audiomxd"
 CFBundleIdentifier = "com.redwood.audio"
 CFBundleVersion = "1"
-files = { "Info.plist" = "8737f502b722742a6a37bce8c512220fabc18add88717f4eb8fae5524a08d6fd", RedwoodAudio = "9f49efbd092d79b251beabc522405812a984f9a5614154dae748be04215c57ca" }
+files = { "Info.plist" = "8737f502b722742a6a37bce8c512220fabc18add88717f4eb8fae5524a08d6fd", RedwoodAudio = "3b5af4c6bb5c6d7940341b2910321e990d040fbac3cef4c37804a40b698ad75e" }
 
 [[bundle]]
 path = "/System/Library/Extensions/NamiMetal.bundle"
-source = "builds/hmetal-mesa/task_SYS-10-44a868fba4/bench/NamiMetal.bundle"
+source = "builds/hmetal-mesa/task_SYS-10-9a0620e342/bench/NamiMetal.bundle"
 target = "hmetal-mesa"
 ref = "task/SYS-10"
-sha = "44a868fba4"
+sha = "9a0620e342"
 restart = "backboardd"
 CFBundleIdentifier = "org.namios.metal"
 CFBundleVersion = "1"
-files = { NamiMetal = "11b798baf15dd12df01d9205f2edd94026761eb816f0a3b6089a68634e830ed0", "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
+files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "4332ff3db9d06653a612cc1ab0ec6393685ecfda3211bf9299bfa9110af35515", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
 
 [[bundle]]
 path = "/System/Library/Extensions/HakiosMetal.bundle"
@@ -1027,13 +1027,13 @@ sha = "3c45beb263"
 
 [[file]]
 path = "/var/local/bin/sweetmon"
-source = "builds/ios27-userland/task_USR-10-f04d6d7f56/var/local/bin/sweetmon"
-sha256 = "f74400ffed617d4f74470d22d8c52750f9811718b4ff9d095b3c434a9a7fa31a"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/sweetmon"
+sha256 = "1e437f219191832dcb5e74a4b963d06121f10aca2a23d4bd4eaf88075fef1d2c"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-10"
-sha = "f04d6d7f56"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 restart = "sweetmon"
 
 [[file]]
@@ -1068,13 +1068,13 @@ sha = "6db4dbe54c"
 
 [[file]]
 path = "/var/local/bin/tprobe"
-source = "builds/ios27-userland/task_USR-10-f04d6d7f56/var/local/bin/tprobe"
-sha256 = "a820e97bae6110bb1259ab537599defaa48691287317fbeab9b33808f9b1e13e"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/tprobe"
+sha256 = "2d017eae4116a4c00a94a2d31fd7b6f2971bd377f1deaec2032fa1b33fd0bc29"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-10"
-sha = "f04d6d7f56"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[file]]
 path = "/var/local/bin/tsample"
@@ -1098,13 +1098,13 @@ sha = "f04d6d7f56"
 
 [[file]]
 path = "/var/local/bin/xtrafetch"
-source = "builds/ios27-userland/task_USR-10-f04d6d7f56/var/local/bin/xtrafetch"
-sha256 = "44cd8eaa762274a70be2739ac277b42c6d034811e15cf4fd507f9de49f7e223d"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/xtrafetch"
+sha256 = "09882c6a5204031e97a0ebd7ceb327b6caf7665c3e41c88a1db463d6bf112c0b"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-10"
-sha = "f04d6d7f56"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[link]]
 path = "/var/local/bin/xargs"

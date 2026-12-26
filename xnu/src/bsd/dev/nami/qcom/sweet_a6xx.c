@@ -801,7 +801,8 @@ static int hfi_send(struct a6_gpu *g, uint32_t id, uint32_t *msg, uint32_t dword
 /* 1036: poll_us = how often the ack is looked for (1000: as before; the DCVS votes look every 20 us, 1 s at most) */
 static int hfi_send_us(struct a6_gpu *g, uint32_t id, uint32_t *msg, uint32_t dwords, unsigned poll_us)
 {
-	uint32_t seq = ++g->hfi_seq;
+	/* PWR-27: the header has 12 bits for it (kgsl MSG_HDR_SET_SEQNUM); unmasked, no ack matched from message 4096 on */
+	uint32_t seq = ++g->hfi_seq & 0xfffu;
 	msg[0] = (seq << 20) | (dwords << 8) | id;
 	uint64_t h = QHDR(g, HFI_Q_CMD);
 	uint32_t w = rd32(h + 44);

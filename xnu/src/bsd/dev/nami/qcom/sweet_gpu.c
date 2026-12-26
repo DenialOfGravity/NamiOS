@@ -3723,10 +3723,10 @@ sysctl_sweet_gpu_slumber_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[192];
-	snprintf(buf, sizeof(buf), "cfg=%d state=%s slumbers=%u wakes=%u prewakes=%u errs=%u last_wake_ms=%u cx=%d gx=%d",
+	snprintf(buf, sizeof(buf), "cfg=%d state=%s slumbers=%u wakes=%u prewakes=%u errs=%u last_wake_ms=%u cx=%d gx=%d hfi_seq=%u",
 	    gpu_slumber_cfg, gpu_slumbering ? "slumber" : "awake",
 	    gpu_slumber_cnt, gpu_wake_cnt, gpu_prewake_cnt, gpu_slumber_err, gpu_last_wake_ms,
-	    gpu_slumbering ? 0 : (a6_cx_up() ? 1 : 0), gpu_slumbering ? 0 : (a6_gx_up() ? 1 : 0));
+	    gpu_slumbering ? 0 : (a6_cx_up() ? 1 : 0), gpu_slumbering ? 0 : (a6_gx_up() ? 1 : 0), gpu.hfi_seq);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, slumber_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,

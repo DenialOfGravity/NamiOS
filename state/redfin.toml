@@ -386,17 +386,6 @@ ref = "task/SYS-10"
 sha = "a6faa2327c"
 
 [[file]]
-path = "/var/local/lib/SweetHaptics.dylib"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/var/local/lib/SweetHaptics.dylib"
-sha256 = "134e9b9ed5fd47b74ae4cbc1f7e86095686b4ccbb4c12a6168973716242998bd"
-mode = "644"
-owner = "0:0"
-target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
-restart = "SpringBoard"
-
-[[file]]
 path = "/var/local/lib/NamiHaptics.dylib"
 source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/lib/NamiHaptics.dylib"
 sha256 = "7a4678cd69dad2aebb48315d9d4d9fa2f83ae6d0dce0d4e7088589d98263c100"
@@ -413,17 +402,6 @@ source = "hmetal-cache-seed.key"
 sha256 = "64d9f8a511ad841e376b582680888b7f2e9cdb3aae6bc27c6908a4e7db083730"
 mode = "644"
 owner = "0:0"
-
-[[file]]
-path = "/var/local/lib/SweetFPS.dylib"
-source = "builds/ios27-userland/task_USR-14-1eb743bfde/var/local/lib/SweetFPS.dylib"
-sha256 = "a8b29c86f5c2df2fea412da2e26406a096a57ef49d94a95d14236508d8008679"
-mode = "755"
-owner = "0:0"
-target = "ios27-userland"
-ref = "task/USR-14"
-sha = "1eb743bfde"
-restart = "SpringBoard"
 
 [[file]]
 path = "/var/local/lib/NamiFPS.dylib"
@@ -566,17 +544,6 @@ restart = "backboardd"
 CFBundleIdentifier = "org.namios.metal"
 CFBundleVersion = "1"
 files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "4332ff3db9d06653a612cc1ab0ec6393685ecfda3211bf9299bfa9110af35515", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
-
-[[bundle]]
-path = "/System/Library/Extensions/HakiosMetal.bundle"
-source = "builds/hmetal-mesa/task_GPU-46-6207b63490/bench/HakiosMetal.bundle"
-target = "hmetal-mesa"
-ref = "task/GPU-46"
-sha = "6207b63490"
-restart = "backboardd"
-CFBundleIdentifier = "org.redfin.hakios-metal-bench"
-CFBundleVersion = "1"
-files = { HakiosMetal = "3679d61af24a0abe7254ce81872b10c5c2f63cff080ffca3a856784f57c011f8", "Info.plist" = "4e5e31dbeee1dddbe8cee3b74cbe495dd24ffeb0849aeca21fc9b0405417aebe", "_CodeSignature/CodeResources" = "c1cd51e0d90c1f0ab865aa0a4f152df641df269ea93bbfda6a803af9f883b92f" }
 
 
 # Symlinks.
@@ -763,10 +730,6 @@ target = "/var/local/bin/toybox"
 [[link]]
 path = "/var/local/bin/zcat"
 target = "/var/local/bin/toybox"
-
-[[link]]
-path = "/var/local/hmetal/lib/HakiosMetal.bundle"
-target = "/System/Library/Extensions/HakiosMetal.bundle"
 
 
 # Small config/flag/env files with their content (content wins; sha256 only for secret or redacted files: never their content).
@@ -1014,16 +977,6 @@ owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-03"
 sha = "6db4dbe54c"
-
-[[file]]
-path = "/var/local/bin/sweetctl"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/var/local/bin/sweetctl"
-sha256 = "cd78bff4d708363bfeb6c07625f13abe1649f3217e7d03c54c9e41d08de60384"
-mode = "4755"
-owner = "0:0"
-target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
 
 [[file]]
 path = "/var/local/bin/sweetmon"

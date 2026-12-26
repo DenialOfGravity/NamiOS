@@ -42,9 +42,30 @@
 #include <sys/time.h>
 #include <time.h>
 
-#define MAX_CLEAN_DIRS   1024
-#define MAX_WATCHED_DIRS 32
-#define SETTLE_SECS      15
+#define MAX_CLEAN_DIRS         1024
+#define MAX_WATCHED_DIRS       64
+#define RAPID_SETTLE_SECS      5
+#define PLACEHOLDER_WATCH_SECS 1800
+#define NAMIFPCD_MEMLIMIT_MB   256
+
+extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+#define MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES 7
+#define MEMORYSTATUS_MEMLIMIT_ATTR_FATAL         0x1
+
+typedef struct {
+	int32_t  memlimit_active;
+	uint32_t memlimit_active_attr;
+	int32_t  memlimit_inactive;
+	uint32_t memlimit_inactive_attr;
+} nami_memlimit_props_t;
+
+static void raise_jetsam_limit(int32_t mb) {
+	nami_memlimit_props_t p = {
+		mb, MEMORYSTATUS_MEMLIMIT_ATTR_FATAL,
+		mb, MEMORYSTATUS_MEMLIMIT_ATTR_FATAL,
+	};
+	(void)memorystatus_control(MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES, getpid(), 0, &p, sizeof(p));
+}
 
 #define VNODE_NOTES (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | \
                      NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE)
@@ -151,7 +172,7 @@ static time_t watch_subdir(int kq, const char *path, ino_t ino, time_t now) {
 
 static void prune_expired_watches(time_t now) {
 	for (size_t i = 0; i < g_nwatch; ) {
-		if (now - g_watch[i].first_seen >= SETTLE_SECS) {
+		if (now - g_watch[i].first_seen >= PLACEHOLDER_WATCH_SECS) {
 			unwatch_index(i);
 		} else {
 			i++;
@@ -187,27 +208,33 @@ static uint64_t scan_root(const char *root, int kq, int initial_scan, int *had_e
 
 		int saw_bins = (g_count > cnt_before);
 		if (g_err == err_before) {
-			if (initial_scan || saw_bins) {
+			if (saw_bins) {
 				/* Re-stat after walk (decryption renames inside bundle may update mtime). */
 				struct stat st_after;
 				if (lstat(path, &st_after) == 0) mark_clean_dir(&st_after);
 				else mark_clean_dir(&st);
 				unwatch_ino(st.st_ino);
+			} else if (initial_scan) {
+				/* Existing dir without SC_Info at daemon startup (could be an in-flight
+				 * placeholder if namifpcd just restarted): keep an O_EVTONLY watch for it. */
+				(void)watch_subdir(kq, path, st.st_ino, now);
 			} else {
-				/* Brand-new UUID dir with no SC_Info/binaries yet (installd may still be
-				 * moving <App>.app in). Watch this container dir directly until settled. */
+				/* Brand-new UUID placeholder with no SC_Info/binaries yet (large downloads
+				 * can take minutes before installd swaps the real <App>.app in). Keep the
+				 * O_EVTONLY kqueue watch open for PLACEHOLDER_WATCH_SECS with 0% idle CPU,
+				 * and only use rapid 250ms polling for RAPID_SETTLE_SECS. */
 				time_t first = watch_subdir(kq, path, st.st_ino, now);
-				if (now - first >= SETTLE_SECS) {
+				if (now - first < RAPID_SETTLE_SECS) {
+					*has_pending = 1;
+				} else if (now - first >= PLACEHOLDER_WATCH_SECS) {
 					mark_clean_dir(&st);
 					unwatch_ino(st.st_ino);
-				} else {
-					*has_pending = 1;
 				}
 			}
 		} else {
 			*had_err = 1;
 			time_t first = watch_subdir(kq, path, st.st_ino, now);
-			if (now - first < SETTLE_SECS) {
+			if (now - first < RAPID_SETTLE_SECS) {
 				*has_pending = 1;
 			} else {
 				/* Persistent error (e.g., different Apple ID): back off to fallback interval */
@@ -237,6 +264,7 @@ static int reopen_root_watch(int kq, const char *root, int *root_fd_io) {
 }
 
 int main(int argc, char **argv) {
+	raise_jetsam_limit(NAMIFPCD_MEMLIMIT_MB);
 	int once = 0;
 	for (int i = 1; i < argc; i++)
 		if (strcmp(argv[i], "--once") == 0) once = 1;
@@ -274,8 +302,8 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	printf("namifpcd: root=%s cred=%s mode=%s fallback=%ds\n",
-	       root, credp, (kq >= 0 && root_fd >= 0) ? "kqueue" : "poll", interval);
+	printf("namifpcd: root=%s cred=%s mode=%s fallback=%ds memlimit=%dMB\n",
+	       root, credp, (kq >= 0 && root_fd >= 0) ? "kqueue" : "poll", interval, NAMIFPCD_MEMLIMIT_MB);
 	fflush(stdout);
 
 	int initial_scan = 1;
@@ -357,6 +385,10 @@ int main(int argc, char **argv) {
 					coal.tv_sec = 0;
 					coal.tv_nsec = 20 * 1000 * 1000L;
 				}
+				force_scan = 1;
+			} else if (nev == 0 && g_nwatch > 0) {
+				/* Safety net for long-running download placeholders whose inner bundle
+				 * may be populated without updating Application/'s mtime. */
 				force_scan = 1;
 			}
 		} else {

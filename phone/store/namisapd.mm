@@ -580,7 +580,24 @@ void handle_client(int fd, SapEngine *engine) {
 
 } // namespace
 
+extern "C" int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+#define MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES 7
+#define MEMORYSTATUS_MEMLIMIT_ATTR_FATAL         0x1
+
+struct nami_memlimit_props_t {
+    int32_t  memlimit_active;
+    uint32_t memlimit_active_attr;
+    int32_t  memlimit_inactive;
+    uint32_t memlimit_inactive_attr;
+};
+
 int main(int argc, char **argv) {
+    nami_memlimit_props_t mp = {
+        64, MEMORYSTATUS_MEMLIMIT_ATTR_FATAL,
+        64, MEMORYSTATUS_MEMLIMIT_ATTR_FATAL,
+    };
+    (void)memorystatus_control(MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES, getpid(), 0, &mp, sizeof(mp));
+
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

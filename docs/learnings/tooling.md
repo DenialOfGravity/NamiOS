@@ -278,3 +278,7 @@ Evidence: tools/agent/test_nami_names.py test_table_is_true on 7c636efd; git gre
 ### L68 · 2026-12-26 19:18 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
 26 nami.net.* switches are declared by the QINT() macro in sweet_qmux.c, not by a visible SYSCTL_*(_nami_<sub>, OID_AUTO, leaf, ...) line, so a search for OID_AUTO misses them and calls a live switch missing; every other nami.* switch has that line. tools/agent/nami-names.tsv holds the full old-to-new table; test_nami_names.py checks it against both forms and fails when a switch or file in it is renamed or removed, so update the table in the same commit.
 Evidence: git grep 'QINT(' main -- xnu/src/bsd/dev/nami/core/sweet_qmux.c (26 uses and the #define); test_table_is_true on 7c636efd
+
+### L69 · 2026-12-26 19:40 · SYS-10/claude · r27-usr19-1 (0907B69D) · observed
+`pa27 state promote KEY --manifest FILE` parses and re-serialises the whole manifest: it moves sections ([flashed]), drops or rewrites comments and gives a diff of hundreds of lines for one entry. Edit the entry by hand in state/redfin.toml and run promote against a throwaway copy: that drops the temp-override record and leaves the manifest readable. The same trick clears the records of files deleted on purpose; otherwise a later `state revert` acts on them (it restores REMOTE.st-prev or the manifest's version).
+Evidence: SYS-10 2026-12-26: promote of dsc-alt/launchd.plist and hmbench rewrote state/redfin.toml, parsed content equal to the hand edit; 7 records of deleted files dropped with a throwaway manifest

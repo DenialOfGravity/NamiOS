@@ -21,12 +21,12 @@ bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=ios27 sweett
 [flashed]
 # The boot slot (what a power press or a reset boots): set with `pa27 flashed NAME --manifest FILE` after the
 # owner flashes an image; [boot] above is the baseline that should be running. state diff reports them apart.
-image = "r27-sys10-7"
-kernel_dir = "builds/xnu/task_SYS-10-ec82b9ff3d"
-kernel_branch = "task/SYS-10"
-kernel_sha = "ec82b9ff3d"
-kernel_uuid = "94AF8382-070A-30A3-9456-1689197BDC19"
-cmdline_file = "r27-sys10-7/r27-sys10-7.cmdline"
+image = "r27-usr19-1"
+kernel_dir = "builds/xnu/task_USR-19-ed9488b8d2"
+kernel_branch = "task/USR-19"
+kernel_sha = "ed9488b8d2"
+kernel_uuid = "0907B69D-35E2-39BD-AB8B-ECE031855719"
+cmdline_file = "r27-usr19-1/r27-usr19-1.cmdline"
 flashed = "2026-12-26"
 
 # Canonical ADT properties enforced idempotently by tools/agent/mkimage.py on every image repack.

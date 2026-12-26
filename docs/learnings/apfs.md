@@ -51,3 +51,7 @@ Evidence: r27-staged-1 (1d91c32): 2x200 concurrent O_APPEND produced exact 400 l
 ### L12 · 2026-12-26 12:26 · KRN-19/antigravity · r27-staged-1 (F6541C6D) · observed
 In apfs_rw_unmount(), calling vflush() before stopping and joining rw_committer deadlocked Wi-Fi to-fastboot / sweetctl reboot because rw_commit() still called vnode_iterate/rw_push_cb during vfs_shutdown_in_progress(); stopping rw_committer first and guarding rw_commit() avoids the unmount stall.
 Evidence: xnu/src/bsd/miscfs/apfs/apfs_rw.c (1d91c32)
+
+### L13 · 2026-12-26 23:13 · PWR-27/claude · r27-pwr27-1 (D881C646) · observed
+Which files a commit must push (kern.apfs_push_mode 3, bsd/miscfs/apfs/apfs_rw.c): each regular file that is not n_clean, or is mapped writable, sits on the mount's rm_dirty_nodes list, and rw_push_listed walks only that. The older mode 1 skipped clean files' pages but vnode_iterate still took and dropped an iocount on every vnode (~46000 after hours of use), which was most of its cost. A file leaves the list only after a push with nothing dirtied meanwhile; reclaim removes the node before the vnode can go. About 650 files stay listed for good because they are mapped writable. Proofs: mode 4 looks for unlisted dirty files, mode 2 for dirty pages in files taken for clean; both count 'missed' in kern.apfs_push_stats.
+Evidence: r27-pwr27-1 (D881C646): mode 4 missed 0 of 628482 at boot with churn, mode 2 after mode 3 missed 0; same-boot legs with churn mode 1 140.8/142.6 ms a walk, mode 3 31.3/11.1 ms, ~650 files pushed in each

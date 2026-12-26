@@ -756,13 +756,13 @@ sweet_gpu_level_cap(unsigned max_lvl)
  *      or above 1.1 x need (need = current MHz x busy / 50 %); the top after a window over 85 % busy or 50 ms busy
  *      without a break (windows >= 95 %); down one level after 4 windows in a row that want less; the floor after
  *      80 ms idle (windows < 3 %). Touch / SwapEnd (the 0970 boost sites) hold the top for kern.sweet_gpu_dcvs_boost_ms
- *      (default 1000, 0 none). 0964's thermal cap is the ceiling. Votes: HFI GX perf vote (msg 30), as 0964.
+ *      (default 250, 0 none). 0964's thermal cap is the ceiling. Votes: HFI GX perf vote (msg 30), as 0964.
  *   2  no touch boost, 4 no SwapEnd boost
  * kern.sweet_gpu_dcvs_floor MHz (default 275 since PWR-02: the lowest level at or above it), kern.sweet_gpu_mhz (read: the level
  * voted now). Line every 5 s while on: SWEET GPU DCVS 5s: MHz:ms .. | switches N | busy P% | boosts B capped C | src S.
  * 0 again: back to sweetgpufreq's level (capped as 0964 says).
  */
-static int dcvs_floor_mhz = 275, dcvs_boost_ms = 1000;  /* PWR-02: floor 275 MHz by default (touch/SwapEnd boost to 625) */
+static int dcvs_floor_mhz = 275, dcvs_boost_ms = 250;  /* PWR-02: floor 275 MHz by default (touch/SwapEnd boost to 625); PWR-27: 250 ms, was 1000: flowing frames renew it, the rest was an idle tail at 625 */
 static volatile uint64_t dcvs_boost_until;
 static bool dcvs_thread_up;
 static int dcvs_chan;

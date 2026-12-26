@@ -88,6 +88,18 @@ static bool amd_fix_enabled(void) { return flag_on("/var/local/scratch/sapd/forc
 static bool cansave_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_cansave"); }
 static bool pat_fix_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_pat_fix"); }
 static bool auto_promote_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_auto_promote"); }
+static bool promote_from_idms_enabled(void) {
+    if (!auto_promote_enabled()) return false;
+    if (flag_on("/var/local/scratch/sapd/force_auto_promote")) return true;
+    /* When naminacd (USR-19) is installed and enabled, let native setup.icloud.com
+     * iCloud sign-in create the full AppleAccount instead of synthesizing one at t=3s. */
+    if (access("/var/local/bin/naminacd", X_OK) == 0 &&
+        !flag_on("/var/local/scratch/nacd/no_nac") &&
+        !flag_on("/var/local/scratch/nacd/disable")) {
+        return false;
+    }
+    return true;
+}
 
 /* --- sapd HTTP client --- */
 static NSURL *
@@ -1427,7 +1439,7 @@ static void
 run_promote_from_idms(uint64_t seenSignoutNs)
 {
     @autoreleasepool {
-        if (!auto_promote_enabled()) return;
+        if (!promote_from_idms_enabled()) return;
         os_unfair_lock_lock(&g_acct_sync_lock);
         uint64_t curSignout = g_last_signout_ns;
         uint64_t nowNs = mono_now_ns();
@@ -1633,6 +1645,7 @@ hook_acd_did_save(id self, SEL _cmd, id store, id account, int changeType)
         }
 
         if (isIdms && (changeType == 1 || changeType == 2)) {
+            if (!promote_from_idms_enabled()) return;
             if (altCopy.length == 0 || userCopy.length == 0) return;
             if (!acct_msg0B(account, "isActive") || !acct_msg0B(account, "isAuthenticated")) return;
 

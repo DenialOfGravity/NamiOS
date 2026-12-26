@@ -7850,7 +7850,7 @@ TEST(an_extended_range_target_is_written_back_by_the_gpu_in_the_same_buffer) {
     uint64_t s0[10], s1[10], e0[5], e1[5];
     CommandBuffer::xrStats(s0);
     CommandBuffer::xrEncodeStats(e0);
-    const uint32_t submits0 = r.fake->stats().submits, dispatches0 = r.fake->stats().dispatches;
+    const uint32_t submits0 = r.fake->stats().submits, dispatches0 = r.fake->stats().dispatches, draws0 = r.fake->stats().draws;
     auto cb = clearOnce(r, clearPass(t.get(), 0.25, 0.5, 1.0, 1.0));
     CHECK(cb->status() == CommandBuffer::kCompleted);
     CHECK(t->xrLive() == nullptr);
@@ -7863,10 +7863,36 @@ TEST(an_extended_range_target_is_written_back_by_the_gpu_in_the_same_buffer) {
         CHECK_EQ(e1[1] - e0[1], 1u);
         CHECK_EQ(e1[2] - e0[2], 0u);
         CHECK_EQ(s1[8] - s0[8], 0u);   // no processor write-back
-        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 1u);
+        // (GPU-57) single-plane 64-aligned XR10 writes back through the RB TP+CCU fragment pass (1 draw, 0 compute dispatches)
+        CHECK_EQ(r.fake->stats().draws - draws0, 1u);
+        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 0u);
     } else {
         CHECK_EQ(e1[2] - e0[2], 1u);
         CHECK_EQ(s1[8] - s0[8], 1u);
+    }
+}
+
+TEST(gpu57_bgra10_xr_srgb_target_is_written_back_by_rb_fragment_pass) {
+    Texture::setXrWriteBackModeForTesting(2);
+    struct Back { ~Back() { Texture::setXrWriteBackModeForTesting(-1); } } back;
+    Rig r;
+    auto t = target(r, 64, 32, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA10_XR_sRGB);
+    if (t == nullptr) return;
+    seed(*t);
+    uint64_t e0[5], e1[5];
+    CommandBuffer::xrEncodeStats(e0);
+    const uint32_t submits0 = r.fake->stats().submits, draws0 = r.fake->stats().draws, dispatches0 = r.fake->stats().dispatches;
+    auto cb = clearOnce(r, clearPass(t.get(), 0.25, 0.5, 1.0, 0.75));
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK(t->xrLive() == nullptr);
+    CommandBuffer::xrEncodeStats(e1);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.fake->stats().submits - submits0, 1u);
+    if (hasCompiler()) {
+        CHECK_EQ(e1[0] - e0[0], 1u);
+        CHECK_EQ(e1[2] - e0[2], 0u);
+        CHECK_EQ(r.fake->stats().draws - draws0, 1u);
+        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 0u);
     }
 }
 

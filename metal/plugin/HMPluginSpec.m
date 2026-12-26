@@ -484,6 +484,25 @@ hm_xr10_on(void)
 	return __atomic_load_n(&hm_xr10_layer_active, __ATOMIC_ACQUIRE);
 }
 
+/* (GPU-57) Gate -[MTLDevice supportsExtendedXR]: defaults to YES unless HM_XR_EXT=0 or HM_XR10_LAYER=0 is set
+ * for this process in /var/local/hmetal/env, allowing apps that probe supportsExtendedXR to cleanly choose
+ * native 4 B/px BGRA8 instead of emulated 8 B/px BGRA10_XR_sRGB (555). */
+int
+hm_xr_ext_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("HM_XR_EXT");
+		if (e != NULL && e[0] != '\0') {
+			on = atoi(e) != 0;
+		} else {
+			const char *l = getenv("HM_XR10_LAYER");
+			on = (l == NULL || l[0] == '\0' || atoi(l) != 0) ? 1 : 0;
+		}
+	}
+	return on;
+}
+
 /* (GPU-41) QuartzCore has exactly two callers of -[MTLDevice supportsExtendedXR10Formats]:
  * CA::OGL::MetalContext::create_surface (compositor deep surfaces, which must stay NO in backboardd/SpringBoard)
  * and layer_private_check_pixel_format (called from -[CAMetalLayer setPixelFormat:], e.g. PencilKit requesting 550).

@@ -35,6 +35,7 @@
 #include "hakios-metal/texture.hpp"
 #include "../tests/fixtures/xr_decode_bc.hpp"
 #include "../tests/fixtures/xr_rb_fs_bc.hpp"      // (DSP-14) RB TP+CCU fragment shader for XR -> RGBA16Float   // (redfin hmv11) HM_XR_GPU's kernel
+#include "../tests/fixtures/xr_rb_enc_fs_bc.hpp"  // (GPU-57) RB TP+CCU fragment shader for RGBA16Float -> XR
 #include "../tests/fixtures/xr_encode_bc.hpp"   // (redfin hm-int5) HM_XR_WB=gpu's kernel
 #include "../tests/fixtures/ycbcr_decode_bc.hpp"   // (redfin hmyc) HM_YCBCR=native's kernel
 #include "../tests/fixtures/p010_decode_bc.hpp"    // (DSP-13) HM_YCBCR=native 10-bit P010 -> RGBA16Unorm kernel
@@ -3548,6 +3549,45 @@ struct XrEncKernel {
     std::unique_ptr<CompiledKernel> k;
     std::shared_ptr<Buffer> table;
 };
+bool xrRbEncOn() {
+    static const bool on = [] {
+        const char* e = getenv("HM_XR_RB_ENC");
+        return xrRbOn() && (e == nullptr || e[0] == 0 || strcmp(e, "0") != 0);
+    }();
+    return on;
+}
+const CompiledProgram* xrRbEncProgram(bool wide) {
+    static std::mutex m;
+    static CompiledProgram* made[2] = {nullptr, nullptr};
+    static bool tried[2] = {false, false};
+    const int idx = wide ? 1 : 0;
+    std::lock_guard<std::mutex> g(m);
+    if (tried[idx]) return made[idx];
+    tried[idx] = true;
+    if (!hasCompiler()) return nullptr;
+    std::string why;
+    std::shared_ptr<CompiledStage> vs = compileStage(kernels::p010_rb_vs_bc, sizeof kernels::p010_rb_vs_bc, &why);
+    if (vs == nullptr) {
+        render::notify("HM_XR_WB=gpu: xr_rb_enc vs refused (" + why + "); using compute xr_encode");
+        return nullptr;
+    }
+    std::shared_ptr<CompiledStage> fs = compileStage(kernels::xr_rb_enc_fs_bc, sizeof kernels::xr_rb_enc_fs_bc, &why);
+    if (fs == nullptr) {
+        render::notify("HM_XR_WB=gpu: xr_rb_enc_fs refused (" + why + "); using compute xr_encode");
+        return nullptr;
+    }
+    const PixelFormat fmt = wide ? PixelFormat::kRG32Uint : PixelFormat::kR32Uint;
+    std::unique_ptr<CompiledProgram> prog = linkProgram(vs, fs, fmt, &why);
+    if (prog == nullptr) {
+        render::notify("HM_XR_WB=gpu: xr_rb_enc link refused (" + why + "); using compute xr_encode");
+        return nullptr;
+    }
+    render::notify("HM_XR_WB=gpu: xr_rb_enc compiled (wide=" + std::to_string(idx) + ", VS " + std::to_string(vs->stage.k.numWords) +
+                   " words, FS " + std::to_string(fs->stage.k.numWords) + " words, dbl=" +
+                   std::to_string(fs->stage.k.doubleThreadsize ? 1 : 0) + "); extended-range targets written back through TP+RB");
+    made[idx] = prog.release();
+    return made[idx];
+}
 const XrEncKernel* xrEncodeKernel(Gpu& gpu) {
     static std::mutex m;
     static XrEncKernel* made = nullptr;
@@ -3602,7 +3642,7 @@ void CommandBuffer::xrEncodeStats(uint64_t out[5]) {
 void CommandBuffer::xrEncodeAppend() {
     if (xrDrawn_.empty() || Texture::xrWriteBackMode() != 2 || !error_.empty()) return;
     Texture::xrLocalWrite();   // (redfin xrreuse)
-    const XrEncKernel* xk = xrEncodeKernel(queue_.gpu());
+    const XrEncKernel* xk = nullptr;
     bool any = false;
     for (auto& [key, r] : xrDrawn_) {
         XrDrawn* d = static_cast<XrDrawn*>(r.get());
@@ -3613,9 +3653,57 @@ void CommandBuffer::xrEncodeAppend() {
         const uint8_t xr = dst.info().xr;
         const bool two = xr >= 5;
         const Texture::SurfacePlane ap = dst.secondPlane();
-        if (xk == nullptr || xr == 0 || (bpp != 4 && bpp != 8) || dst.bytesPerRow() % 4 != 0 || comp.bytesPerRow() % 8 != 0 || dst.buffer() == nullptr ||
-            comp.buffer() == nullptr || dst.compressed() || comp.compressed() || d->w == 0 || d->h == 0 || d->w > comp.width() || d->h > comp.height() ||
+        if (xr == 0 || (bpp != 4 && bpp != 8) || dst.bytesPerRow() % 4 != 0 || dst.buffer() == nullptr ||
+            comp.buffer() == nullptr || dst.compressed() || d->w == 0 || d->h == 0 || d->w > comp.width() || d->h > comp.height() ||
             (two && (ap.rowBytes < d->w || ap.offset + uint64_t(ap.rowBytes) * d->h > dst.buffer()->length()))) {
+            gXrEnc[2]++;
+            continue;
+        }
+        // (GPU-57) Single-plane XR10 ('w30r' BGR10_XR[_sRGB] and '&w4a' BGRA10_XR[_sRGB]): TP+RB+CCU fragment pass
+        // writing R32Uint / RG32Uint directly through RB CCU at THREAD128, bypassing the ~5.9 ms compute stib path.
+        const uint64_t dstOff = dst.gpuAddress() - dst.buffer()->gpuAddress();
+        if (!two && xrRbEncOn() && dstOff % 64 == 0 && dst.bytesPerRow() % 64 == 0) {
+            if (const CompiledProgram* rpProg = xrRbEncProgram(bpp == 8)) {
+                TextureDesc dd;
+                dd.format = (bpp == 8) ? PixelFormat::kRG32Uint : PixelFormat::kR32Uint;
+                dd.width = dst.width();
+                dd.height = dst.height();
+                dd.usage = kTextureUsageRenderTarget;
+                std::string why;
+                std::shared_ptr<Texture> dstTex = Texture::overBuffer(dst.buffer(), dstOff, dst.bytesPerRow(), dd, &why);
+                Piece params;
+                if (dstTex != nullptr && piece(16, &params, &why)) {
+                    const uint32_t prb[4] = {bpp == 8 ? 1u : 0u, (xr == 2 || xr == 4 || xr == 6) ? 1u : 0u, 0u, 0u};
+                    memcpy(params.contents(), prb, sizeof prb);
+                    RenderPass rp;
+                    rp.color0 = dstTex.get();
+                    rp.load = LoadAction::kDontCare;
+                    rp.store = StoreAction::kStore;
+                    Draw dc;
+                    dc.vertexCount = 3;
+                    dc.viewport = Viewport{0.0, 0.0, double(d->w), double(d->h), 0.0, 1.0};
+                    Bindings fsb;
+                    fsb.buffers = {Binding{params.buffer.get(), params.offset}};
+                    fsb.textures = {&comp};
+                    if (draw(rpProg->program, rp, dc, Bindings{}, fsb)) {
+                        keepAlive(dstTex);
+                        keep(comp.buffer());
+                        keep(dst.buffer());
+                        keepAlive(d->target);
+                        d->gpu = true;
+                        any = true;
+                        gXrEnc[0]++;
+                        continue;
+                    }
+                    static std::atomic<uint32_t> saidRb{0};
+                    if (saidRb.fetch_add(1) < 8) render::notify("HM_XR_WB=gpu: xr_rb_enc draw refused (" + error() + ")");
+                    gXrEnc[2]++;
+                    return;
+                }
+            }
+        }
+        if (xk == nullptr) xk = xrEncodeKernel(queue_.gpu());
+        if (xk == nullptr || comp.bytesPerRow() % 8 != 0 || comp.compressed()) {
             gXrEnc[2]++;
             continue;
         }

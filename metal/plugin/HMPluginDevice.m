@@ -1062,8 +1062,8 @@ hm_print_callers(const char *what)
 - (BOOL)supportsViewportAndScissorArray { return hm_3d_caps_on() ? YES : [super supportsViewportAndScissorArray]; }
 - (NSUInteger)maxViewportCount { return hm_3d_caps_on() ? 16 : [super maxViewportCount]; }
 
-/* (redfin hmv4, GPU-41, iOS 27) extended-range formats (550-555): CAMetalLayer checks supportsExtendedXR */
-- (BOOL)supportsExtendedXR { return YES; }
+/* (redfin hmv4, GPU-41, GPU-57, iOS 27) extended-range formats (550-555): CAMetalLayer checks supportsExtendedXR */
+- (BOOL)supportsExtendedXR { return hm_xr_ext_on() ? YES : NO; }
 
 - (BOOL)supportsExtendedXR10Formats
 {

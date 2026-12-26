@@ -24,6 +24,8 @@
 #include "fixtures/p010_decode_bc.hpp"    // (DSP-13) GPU P010 -> RGBA16Unorm kernel
 #include "fixtures/tri_lut_fs_bc.hpp"     // (DSP-14) 131072-byte GammaLUTs -> TP 256x256 R16Uint txf lowering
 #include "fixtures/xr_rb_fs_bc.hpp"       // (DSP-14) RB TP+CCU XR -> RGBA16Float fragment shader
+#include "fixtures/xr_rb_enc_fs_bc.hpp"   // (GPU-57) RB TP+CCU RGBA16Float -> XR fragment shader
+#include "fixtures/p010_rb_vs_bc.hpp"     // (DSP-14/GPU-57) fullscreen triangle VS for RB codecs
 #include "fixtures/a620/tex_copy_air.hpp"
 #include "fixtures/a620/tex_fill_air.hpp"
 #include "fixtures/a620/tex_size_h_air.hpp"
@@ -2048,6 +2050,29 @@ TEST(dsp14_xr_rb_fs_compiles_at_thread128) {
     CHECK_EQ(fs->stage.k.numSsbos, 0u);
     CHECK_EQ(fs->stage.k.numTextureSlots, 3u);
     CHECK_EQ(uint32_t(fs->stage.colorHalf[0]), 1u);
+}
+
+TEST(gpu57_xr_rb_enc_fs_compiles_and_links_for_r32_and_rg32) {
+    if (!hasCompiler()) return;
+    std::string why;
+    std::shared_ptr<CompiledStage> vs = compileStage(kernels::p010_rb_vs_bc, sizeof kernels::p010_rb_vs_bc, &why);
+    CHECK(vs != nullptr);
+    std::shared_ptr<CompiledStage> fs = compileStage(kernels::xr_rb_enc_fs_bc, sizeof kernels::xr_rb_enc_fs_bc, &why);
+    CHECK(fs != nullptr);
+    if (vs == nullptr || fs == nullptr) {
+        std::printf("       xr_rb_enc_fs refused: %s\n", why.c_str());
+        return;
+    }
+    CHECK(fs->stage.k.numWords > 0);
+    CHECK_EQ(fs->stage.k.doubleThreadsize, true);
+    CHECK_EQ(fs->stage.k.numSsbos, 0u);
+    CHECK_EQ(fs->stage.k.numTextureSlots, 1u);
+    auto p4 = linkProgram(vs, fs, PixelFormat::kR32Uint, &why);
+    CHECK(p4 != nullptr);
+    if (p4 == nullptr) std::printf("       xr_rb_enc link R32Uint refused: %s\n", why.c_str());
+    auto p8 = linkProgram(vs, fs, PixelFormat::kRG32Uint, &why);
+    CHECK(p8 != nullptr);
+    if (p8 == nullptr) std::printf("       xr_rb_enc link RG32Uint refused: %s\n", why.c_str());
 }
 
 TEST(gpu19_ctz_i16_compiles) {

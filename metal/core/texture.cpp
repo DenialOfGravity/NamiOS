@@ -1430,12 +1430,14 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         {0x52474241u, 4},   // 'RGBA'
         {0x4c413038u, 2},   // 'LA08'
         {0x4c303038u, 1},   // 'L008'
+        {0x41303038u, 1},   // 'A008': alpha/mask-only 8-bit surface (GPU-57: AegirPoster Depth Effect / backboardd A8Unorm)
         {0x4c303068u, 2},   // 'L00h': one half
         {0x4c303066u, 4},   // 'L00f': one float
         {0x32433068u, 4},   // '2C0h': two halves
         {0x32433066u, 8},   // '2C0f': two floats
         {0x52476841u, 8},   // 'RGhA': four halves
         {0x52476641u, 16},  // 'RGfA': four floats
+        {0x6c313072u, 4},   // 'l10r': BGR10A2Unorm 10-bit surface (GPU-57: RenderBox/backboardd/SpringBoard wide-gamut)
         {0x77333072u, 4},   // 'w30r': BGR10_XR (redfin hmv2)
         {0x26773461u, 8},   // '&w4a': BGRA10_XR (redfin hmv2)
         {0x62336138u, 4},   // 'b3a8': its BGRA plane (redfin hmv4)

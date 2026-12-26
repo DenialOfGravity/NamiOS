@@ -3,11 +3,12 @@
 Generated from the task files by `pa27 tasks` tooling (track.py index) on every state change: do not edit it.
 The task file is the truth. Live view with activity and STALE flags: `pa27 tasks` (`--all` for done ones).
 
-## doing (1)
+## doing (2)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
 | [FS-07](FS-07.md) | Free space on the iOS 27 volume: old logs, the 5.9 GiB Touch ID cache, and the unused end of its partition | FS-07/claude | tier 1 of 4 | 5/5 (a full volume stops writes and blocks apps, camera and video) / 2/5 to 4/5 by step | light for logs; one boot for the Touch ID library; step 3 needs its own go-ahead | yes: a finger for the Touch ID test; approval before the second cache is deleted and before the volume is grown | nothing |
+| [USR-20](USR-20.md) | Native clean-room Store SAP-200 + KBSYNC (`namisapd`) and instant `kqueue` FairPlay decrypt (`namifpcd`) | USR-20/antigravity | tier 2 of 4 | 4/5 (replaces slow x86-64 Unicorn `sapd-ios` + out-of-band Apple `CoreFP` assets with instant-startup MIT `apple-auth` + Apache-2.0 MbedTLS `namisapd` with real `KBSYNC`, improves App Store `buyProduct` / paid / IAP / update flows, and replaces `namifpcd`'s 5 s poll with instant `kqueue` `EVFILT_VNODE` decryption) / 3/5 | light (deploy `namisapd`, updated `sweet_mescal_shim.dylib`, updated `namifpcd`, and `launchd.plist`; verify `--test-once`, live `kqueue` decrypt, and App Store GET/install — zero kernel changes) | optional (hands-on App Store GET / instant launch check) | `USR-13` (done), `USR-19` (done) |
 
 ## paused (10)
 

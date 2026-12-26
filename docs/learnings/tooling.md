@@ -269,3 +269,7 @@ Evidence: Phase 4 live pa27 state diff on r27-sys10-5 (FF1E58CF, 0 boot/missing/
 ### L66 · 2026-12-26 18:58 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
 state apply cannot install files on ios27-redfin: its agent transport's put still sends the 'files put' action, which answers 'flame-files.py is retired', yet it goes on to restart the processes the entries name. Install with pa27 put LOCAL REMOTE [MODE] (no --temp: that word would be taken as the MODE and a setuid bit is lost), then edit the manifest and drop the override with state promote.
 Evidence: SYS-10 2026-12-26: state apply --manifest of 10 entries, 13 of 13 puts FAILED, 4 processes restarted; tools/agent/pa pa_put()
+
+### L67 · 2026-12-26 19:18 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+Most nami.* switches are declared with SYSCTL_*(_nami_<sub>, OID_AUTO, leaf, ...), but 27 nami.net.* ones come from the QINT()/QUINT() macros in sweet_qmux.c, so a search for OID_AUTO misses them and calls a live switch missing. tools/agent/nami-names.tsv holds the full old-to-new table; test_nami_names.py checks it against both forms and fails when a switch or file in it is renamed or removed, so update the table in the same commit.
+Evidence: tools/agent/test_nami_names.py test_table_is_true on 7c636efd; git grep 'QINT(' xnu/src/bsd/dev/nami/core/sweet_qmux.c

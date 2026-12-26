@@ -47,7 +47,6 @@ buttons = "63500,137583,28800,11400,51300,10500,62200,10500,1000,1,1,1"
 roots = [
   "/var/local",
   "/System/Library/Extensions/NamiMetal.bundle",
-  "/System/Library/Extensions/HakiosMetal.bundle",
   "/System/Library/Extensions/SweetMetal2.bundle",
   "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
   "/System/Library/xpc",
@@ -213,12 +212,12 @@ restart = "reboot"
 
 [[file]]
 path = "/var/local/dsc-alt/launchd.plist"
-source = "str01/dsc-alt-launchd.plist"
-sha256 = "d8251ebd8d9e13d75b8a7a4962d69845ac853261edd7fdee58fd7a343bbb86a4"
+source = "sys10/dsc-alt-launchd.plist"
+sha256 = "a4a540eca3e0e460d589ddc793c9973d1e64e45f8a77b25829759fbd09703892"
 mode = "644"
 owner = "0:0"
 restart = "reboot"
-note = "the list launchd uses with sweetdsc (SYS-05); PWR-25: PerfPowerServices + powerlogHelperd; USR-13: PathState-gated fairplayd.H2 + org.iosonpixel.sapd; STR-01: + org.iosonpixel.sweetfpw (FairPlay auto-decrypt daemon)"
+note = "the list launchd uses with sweetdsc (SYS-05); PWR-25: PerfPowerServices + powerlogHelperd; USR-13: PathState-gated fairplayd.H2 + org.iosonpixel.sapd; STR-01: + org.iosonpixel.sweetfpw (FairPlay auto-decrypt daemon); SYS-10: org.iosonpixel.sweetfpw runs /var/local/bin/namifpcd"
 
 [[file]]
 path = "/var/local/dsc-alt/libBKDM1.dylib"
@@ -255,13 +254,13 @@ sha = ""
 
 [[file]]
 path = "/var/local/bin/hmbench"
-source = "builds/hmetal-mesa/task_GPU-04-a220ddda0d/bench/hmbench"
-sha256 = "798a841a64cd6ab714c7d33cb1a2d092a420c9b1e2d2c732b8efb02ba282a8d9"
+source = "builds/metal-mesa/task_SYS-10-7c636efde3/bench/hmbench"
+sha256 = "d28d561c05cfbb96936cafcdfce1a680fa0a911c8817d2de53c8038a299e5746"
 mode = "755"
 owner = "0:0"
-target = "hmetal-mesa"
-ref = "task/GPU-04"
-sha = "a220ddda0d"
+target = "metal-mesa"
+ref = "task/SYS-10"
+sha = "7c636efde3"
 
 [[file]]
 path = "/var/local/bin/hmbench.metallib"
@@ -479,17 +478,6 @@ sha = "64ff6ac1d0"
 note = "FairPlay App Store binary decryptor + CodeDirectory SHA-1/SHA-256 page re-hasher (phone/store/sweetfp.c): fresh-vnode replacement, preserves ident/teamID/XML+DER entitlements so XNU keeps CS_VALID"
 
 [[file]]
-path = "/var/local/bin/sweetfpcd"
-source = "str01/sweetfpcd"
-sha256 = "94bb2ac7f08afbe949670fba9eaaa696a1b80e27f4b26354c03f29ff001cf24b"
-mode = "755"
-owner = "0:0"
-target = "ios27-userland"
-ref = "task/STR-02"
-sha = "64ff6ac1d0"
-note = "launchd org.iosonpixel.sweetfpw: polls /var/containers/Bundle/Application (fast read-only probe, zero writes when clean), auto-decrypts & re-hashes CodeDirectory pages for new App Store installs"
-
-[[file]]
 path = "/var/local/bin/namifpcd"
 source = "builds/ios27-userland/task_SYS-10-44a868fba4/var/local/bin/namifpcd"
 sha256 = "60c4f1e0f9157090b1070bbb2e85a9eee8cb85a5f32bdb8cce7c5f983616c6cf"
@@ -498,7 +486,7 @@ owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-10"
 sha = "44a868fba4"
-note = "NamiOS FairPlay App Store auto-decrypt daemon (renamed from sweetfpcd; the launchd.plist on the phone still starts sweetfpcd)"
+note = "NamiOS FairPlay App Store auto-decrypt daemon (was sweetfpcd); launchd job org.iosonpixel.sweetfpw starts it"
 
 [[file]]
 path = "/var/local/bin/namictl"

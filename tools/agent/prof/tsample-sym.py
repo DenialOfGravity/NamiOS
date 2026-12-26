@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""tsample-sym.py (GPU-18) TS.txt [--hm PHONE_HakiosMetal] [--hmu UNSTRIPPED_HakiosMetal] [--top N]: symbolicated profile
+"""tsample-sym.py (GPU-18) TS.txt [--hm PHONE_NamiMetal] [--hmu UNSTRIPPED_NamiMetal] [--top N]: symbolicated profile
 of a phone/tools/tsample dump (pa27 sh '/var/local/bin/tsample PROC N US [THREAD]' > TS.txt; pa27 get it).
 Shared-cache frames: dylibs extracted into $DSC_EXTRACT (default ~/redfin27-work/dsc27; ipsw dyld extract DSC NAME -o DIR)
-give local symbols via llvm-nm; others go through `ipsw dyld a2s` ($DSC, cached in TS.txt.sym.json). HakiosMetal on
+give local symbols via llvm-nm; others go through `ipsw dyld a2s` ($DSC, cached in TS.txt.sym.json). NamiMetal on
 the phone is `strip -x`: --hmu takes an unstripped relink of the same commit (bench/build.sh without strip) and maps
 addresses through the exported symbols both share. Env STACKS=pat1,pat2 prints the top stacks with PAT in the top 3 frames.
 Samples whose leaf is a libsystem_kernel trap are 'blocked/kernel' and bucketed by the first non-libsystem caller."""
@@ -42,10 +42,10 @@ if a.hmu:
     hm=ub; hmb=[x for x,_ in hm]
 symf=a.ts+'.sym.json'
 sym=json.load(open(symf)) if os.path.exists(symf) else {}
-def isdsc(path): return not ('HakiosMetal' in path or path.startswith('/var') or path.startswith('/usr/local') or path.startswith('/private'))
+def isdsc(path): return not ('NamiMetal' in path or 'HakiosMetal' in path or path.startswith('/var') or path.startswith('/usr/local') or path.startswith('/private'))
 def key(pc):
     b,path=img(pc); n=os.path.basename(path)
-    if 'HakiosMetal.bundle' in path:
+    if 'NamiMetal.bundle' in path or 'HakiosMetal.bundle' in path:
         off=pc-b+0  # nm addresses are vmaddr (no __PAGEZERO for dylib/bundle)
         if anch:
             j=bisect.bisect_right(anb,off)-1

@@ -47,7 +47,7 @@ Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the 
   reads files on the PC, when your own tools do the job faster or with less output. What matters is the concept:
   - The code running on the phone is often not the code in your checkout: the kernel, the Metal driver and each daemon
     can come from different commits. Know which commit you are reading before you trust a line number or a default.
-  - `ctx27 running` lists those commits and `ctx27 sysctl` the `kern.sweet_*` switches; both are slow to work out by hand.
+  - `ctx27 running` lists those commits and `ctx27 sysctl` the `nami.*` switches; both are slow to work out by hand.
   - This freedom is for reading only. Anything that touches the phone, shared state, locks, checkpoints or learnings
     still goes through `pa27`, even when a raw command would be quicker.
 - **External reference trees** live outside git in `~/ref/` (`relish-xnu-sm8150`, `ios-guacamole`,
@@ -97,8 +97,8 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   ~/wt27/<ID> && git branch -d task/<ID>`).
 - **Visual checks** (task row `Visual check = yes`): with UBWC scanout on (the default) `pa27 shot` has iOS draw the
   screen again: fine for what an app or the UI shows, blind to display-side faults and to damage in the frame the
-  panel really got. Display and GPU work: turn UBWC scanout off (`kern.sweet_ubwc_disp` 0 and
-  `sweetctl kill backboardd`), use `pa27 shot --panel`, and turn it back on when done; never benchmark with it off.
+  panel really got. Display and GPU work: turn UBWC scanout off (`nami.display.ubwc_disp` 0 and
+  `namictl kill backboardd`), use `pa27 shot --panel`, and turn it back on when done; never benchmark with it off.
 - **Close out every session with what you learned.** A checkpoint with `--state done|paused|blocked` is refused unless
   the task wrote a learning (or a `--contradict`) since its last close-out. Before you stop, ask: what did I not know
   when I started that the next session would otherwise rediscover? Record it. If there truly was nothing (a docs-only

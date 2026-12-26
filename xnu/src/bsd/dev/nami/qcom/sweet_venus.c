@@ -4556,6 +4556,11 @@ sysctl_sweet_venus_kernel SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_cam, OID_AUTO, venus_kernel, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_venus_kernel, "I",
     "KMV-01: in-kernel Venus video codec driver (0=userland venusd, 1=kernel SweetVenus)");
+/* SYS-10: old names the SYS-04 VideoToolbox plug-ins still read (with sweet_venus_on / _hevc in core/sweet_flags.c) */
+SYSCTL_PROC(_kern, OID_AUTO, sweet_venus_kernel, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_venus_kernel, "I", "old name of nami.cam.venus_kernel (SYS-04 VideoToolbox plug-ins)");
+SYSCTL_INT(_kern, OID_AUTO, sweet_venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_hevc10_on, 0,
+    "old name of nami.cam.venus_hevc10 (SYS-04 VideoToolbox plug-ins)");
 
 static int
 sysctl_sweet_venus_state SYSCTL_HANDLER_ARGS

@@ -1,4 +1,4 @@
-"""Comprehensive host test suite for the ios27-redfin installer (Web UI + CLI + codecs + safety guards).
+"""Comprehensive host test suite for the NamiOS installer (Web UI + CLI + codecs + safety guards).
 
 All tests run 100% locally in temporary directories using synthetic fixtures or mocked subprocesses;
 nothing here touches a physical Pixel 5 or commits any proprietary files.
@@ -134,11 +134,11 @@ def _make_fake_factory_zip(path: Path) -> Path:
 
 def _make_fake_oss_tar(path: Path, tamper: bool = False) -> Path:
     with tempfile.TemporaryDirectory() as td:
-        root = Path(td) / "ios27-redfin-oss"
+        root = Path(td) / "namios-oss"
         files_spec = {
-            "kernel/kernel.development.sweet": b"FAKEKERN" * 64,
+            "kernel/kernel.development.nami": b"FAKEKERN" * 64,
             "shim/shim-Image.lz4": b"\x04\x22\x4d\x18" + b"\x00" * 64,
-            "rootfs/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal": b"HM" * 32,
+            "rootfs/System/Library/Extensions/NamiMetal.bundle/NamiMetal": b"HM" * 32,
             "rootfs/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver/RedwoodAudio": b"RA" * 32,
             "rootfs/private/var/local/bin/dash": b"DASH" * 16,
         }
@@ -153,7 +153,7 @@ def _make_fake_oss_tar(path: Path, tamper: bool = False) -> Path:
             manifest_files[rel] = {"sha256": h, "size": len(content), "mode": "0o755"}
         manifest = {
             "schema": 1,
-            "name": "ios27-redfin-oss",
+            "name": "namios-oss",
             "version": "0.1.0",
             "git_sha": "deadbeef01",
             "proprietary_files_included": False,
@@ -161,7 +161,7 @@ def _make_fake_oss_tar(path: Path, tamper: bool = False) -> Path:
         }
         (root / OSS_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
         with tarfile.open(path, "w:gz") as tf:
-            tf.add(root, arcname="ios27-redfin-oss")
+            tf.add(root, arcname="namios-oss")
     return path
 
 
@@ -321,10 +321,10 @@ def test_proprietary_denylist_blocks_apple_and_firmware():
 
     # Clean OSS paths pass
     for ok in (
-        "kernel/kernel.development.sweet",
+        "kernel/kernel.development.nami",
         "shim/shim-Image.lz4",
-        "rootfs/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal",
-        "rootfs/private/var/local/bin/sweetctl",
+        "rootfs/System/Library/Extensions/NamiMetal.bundle/NamiMetal",
+        "rootfs/private/var/local/bin/namictl",
         "host/pacstrip",
     ):
         assert_non_proprietary_path(ok)
@@ -340,7 +340,7 @@ def test_scanner_classifies_all_slots(tmp_path: Path):
     _make_fake_ipsw(inp / "iPhone14,6_27.3_24C69_Restore.ipsw", ["iPhone14,6"], IOS_BUILD, "d49ap")
     _make_fake_ipsw(inp / "iPhone16,1_27.3_24C69_Restore.ipsw", ["iPhone16,1"], IOS_BUILD, "d83ap")
     _make_fake_factory_zip(inp / "redfin-up1a.231105.001.b2-factory-deadbeef.zip")
-    _make_fake_oss_tar(inp / "ios27-redfin-oss-test.tar.gz")
+    _make_fake_oss_tar(inp / "namios-oss-test.tar.gz")
     (inp / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host\n", encoding="utf-8")
     (inp / "twrp-3.7.0_11-0-redfin.img").write_bytes(b"ANDROID!" + b"\x00" * 4096)
 
@@ -365,7 +365,7 @@ def test_scanner_classifies_all_slots(tmp_path: Path):
 def test_oss_pack_sha_verification_and_tamper_detection(tmp_path: Path):
     good = _make_fake_oss_tar(tmp_path / "good.tar.gz", tamper=False)
     stage = resolve_oss_bundle([{"kind": "oss_tar", "path": str(good)}], work_dir=tmp_path / "w1", log=lambda _: None)
-    assert (stage / "kernel" / "kernel.development.sweet").is_file()
+    assert (stage / "kernel" / "kernel.development.nami").is_file()
 
     bad = _make_fake_oss_tar(tmp_path / "bad.tar.gz", tamper=True)
     with pytest.raises(InstallerError, match="SHA-256 mismatch"):
@@ -375,7 +375,7 @@ def test_oss_pack_sha_verification_and_tamper_detection(tmp_path: Path):
 # ---- 4. Real AVB boot.img build pipeline & TWRP ZIP packaging ----
 
 def test_build_boot_image_and_twrp_zip_end_to_end(tmp_path: Path):
-    kern = _make_minimal_macho_kernel(tmp_path / "kernel.development.sweet")
+    kern = _make_minimal_macho_kernel(tmp_path / "kernel.development.nami")
     shim = tmp_path / "shim-Image.lz4"
     shim.write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 1024)
     d421_adt = _make_minimal_d421ap_adt(tmp_path / "d421ap.adt")
@@ -532,7 +532,7 @@ def test_web_ui_server_api_security_and_upload(tmp_path: Path):
         # 1. GET / injects session token
         html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
         assert state.token in html
-        assert "ios27-redfin Installer" in html
+        assert "NamiOS Installer" in html
 
         # 2. Static assets serve cleanly
         js = urllib.request.urlopen(f"{base}/assets/app.js").read().decode("utf-8")

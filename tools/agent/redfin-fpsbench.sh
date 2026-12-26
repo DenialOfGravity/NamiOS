@@ -29,8 +29,8 @@
 #    klog.py pull only when that file is not growing or lacks the end marker ('klog src' column: mon|pull).
 #
 # v4 (2026-12-01, GPU-01): consistency during interaction, frame by frame, not fps averages.
-#  - the kernel's per-frame pacing ring (xnu 1114/1118) is on for the run (kern.sweet_pace_trace 13: 5 s lines, ring,
-#    every frame) and dumped (kern.sweet_pace_dump 1) after every phase, so no phase overruns the 2048-frame ring;
+#  - the kernel's per-frame pacing ring (xnu 1114/1118) is on for the run (nami.display.pace_trace 13: 5 s lines, ring,
+#    every frame) and dumped (nami.display.pace_dump 1) after every phase, so no phase overruns the 2048-frame ring;
 #    the value it had is put back at the end. PACE=0 in fpsbench.conf: off (the fps row only).
 #  - app animations by touch, as a user starts them: open (Settings killed, its home-screen icon tapped: the cold launch
 #    animation), close (the home gesture), open2 (the icon again: warm launch), then the settings scroll, close2.
@@ -85,11 +85,11 @@ cpus() { ph "/var/local/bin/psx $1" | awk -v n="$1" '$5 == n { print $4; exit }'
 # (v4) the per-frame pacing ring: on for the run, dumped after each phase (needs SSH: sctl on the phone)
 PACE=${PACE:-1}; PACE0=
 pace_on() { [ "$PACE" = 1 ] && [ $SSH = 1 ] || return 0
-	PACE0=$(ph "/var/local/bin/sctl kern.sweet_pace_trace" | awk '{print $NF}')
-	ph "/var/local/bin/sctl kern.sweet_pace_dump 1" >/dev/null	# empty the ring of what came before the run
-	ph "/var/local/bin/sctl kern.sweet_pace_trace 13" >/dev/null; }
-pdump() { [ "$PACE" = 1 ] && [ $SSH = 1 ] || return 0; ph "/var/local/bin/sctl kern.sweet_pace_dump 1" >/dev/null; s 1; }
-pace_off() { [ "$PACE" = 1 ] && [ $SSH = 1 ] && [ -n "$PACE0" ] && ph "/var/local/bin/sctl kern.sweet_pace_trace $PACE0" >/dev/null; }
+	PACE0=$(ph "/var/local/bin/sctl nami.display.pace_trace" | awk '{print $NF}')
+	ph "/var/local/bin/sctl nami.display.pace_dump 1" >/dev/null	# empty the ring of what came before the run
+	ph "/var/local/bin/sctl nami.display.pace_trace 13" >/dev/null; }
+pdump() { [ "$PACE" = 1 ] && [ $SSH = 1 ] || return 0; ph "/var/local/bin/sctl nami.display.pace_dump 1" >/dev/null; s 1; }
+pace_off() { [ "$PACE" = 1 ] && [ $SSH = 1 ] && [ -n "$PACE0" ] && ph "/var/local/bin/sctl nami.display.pace_trace $PACE0" >/dev/null; }
 psset() { [ $SSH = 1 ] && ph "/var/local/bin/psx Preferences" | grep -q Preferences; }
 home() { c swipe 540 2335 540 1500 120; s 1.2; }
 RUN=$LABEL-$(date +%H%M%S)
@@ -271,7 +271,7 @@ python3 -I "$T/fps-parse.py" "$KLOG" "$RUN" "$P/logs/fpsbench2.tsv" \
 if [ -n "${PROF:-}" ]; then grep -a "SWEET PROF: \(done\|dump\)" "$KLOG" | tail -1; fi
 # (v4) frame consistency during interaction (bench-pace.py), one row per phase in logs/bench-pace.tsv
 if [ -z "${HZ:-}" ] && [ $SSH = 1 ]; then
-	HZ=$(ph "/var/local/bin/sctl kern.sweet_fb_hz" | awk '{print $NF}')
+	HZ=$(ph "/var/local/bin/sctl nami.display.fb_hz" | awk '{print $NF}')
 fi
 [ "$PACE" = 1 ] && [ $SSH = 1 ] && python3 -I "$T/bench-pace.py" "$KLOG" "$RUN" --tsv "$P/logs/bench-pace.tsv" \
 	--hz "${HZ:-90}"

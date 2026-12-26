@@ -326,7 +326,7 @@ TEST(transport_surface_import_cleans_and_invalidates) {
     CHECK_EQ(fakena::surfaceRefs(id), 0);   // released with its buffer
 }
 
-// (redfin xnu 1314) kern.sweet_surf_coh = 1: a surface import is kernel-coherent. The transport sends the BO list with
+// (redfin xnu 1314) nami.gpu.surf_coh = 1: a surface import is kernel-coherent. The transport sends the BO list with
 // the kernel-coherent flag and does no dc civac of its own for it (no clean before, no invalidate after the fence); a
 // CPU access (cpuAccess) is an IOSurfaceLock, whose kernel invalidates what the job wrote. HM_KCOH=0: as before.
 TEST(transport_kernel_coherent_surface_leaves_maintenance_to_the_kernel) {

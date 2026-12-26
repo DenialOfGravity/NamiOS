@@ -20,9 +20,9 @@
 #   imgdump  shared-cache code / dlsym lookups                a2s      shared-cache address -> image+symbol (pstack)
 #   uiprobe  onscreen AX targets (pa ui)                      xtrafetch  GNSS XTRA download
 #   sweettrace  kdebug trace for tools/agent/sweet-trace.py (pa trace / pa session)
-#   sweetstate  state-dump helper (kern.sweet_* sysctls, process start times, mapped bundles)
+#   sweetstate  state-dump helper (nami.* sysctls, process start times, mapped bundles)
 #   sweetmon    monitor daemon: samples, klog tail, kdebug traces over TCP 5150 (pa mon-*, pa snap, pa crashdump)
-#   sweetctl + SweetControl.app (phone/sweetctl): setuid root helper (pa fallback, pa perf --restart, to-fastboot)
+#   namictl + SweetControl.app (phone/sweetctl): setuid root helper (pa fallback, pa perf --restart, to-fastboot)
 #   toybox-full  toybox 0.8.11 macos_defconfig + the applets the pinned bootstrap toybox lacks (xargs, killall, ...)
 #   mic_test (ios-redfin phone/audio)  record the default input, peak/RMS per second (SYS-03 mic check)
 #   scap OUT.bgra              what the screen shows, with UBWC scanout on and nothing restarted (1125x2436 BGRA)

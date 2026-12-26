@@ -274,7 +274,7 @@ static void save_before_jump(void)
 void shim_main(uintptr_t dtb)
 {
 	ticks_enter = ticks_now();
-	log_printf("ios27-redfin shim v2, entered at %lu ms\n", ms_now());
+	log_printf("NamiOS shim v2, entered at %lu ms\n", ms_now());
 	log_cpu(dtb);
 	int spmi_ok = !spmi_init();
 	if (spmi_ok) {

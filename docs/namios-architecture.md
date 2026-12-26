@@ -24,17 +24,19 @@ The repository reorganizes and renames `ios27-redfin` in place (preserving full 
 To allow porting NamiOS to additional Qualcomm Snapdragon / Adreno devices (`bramble`, `barbet`, `sunfish`, `flame`, `coral`, and non-Pixel SM7xxx/SM8xxx phones):
 
 1. **Core Darwin / iOS Compat Layer (`core/`)** — SoC- and device-agnostic: non-PAC `arm64e` (`pacstrip`, `fips26`, `sleh.c` trap emulation, Slide Info v5), XNU-to-iOS-27 ABI bridge, R/W APFS, 24 MHz timebase virtualization, AMFI/KeyStore/ACM, Apple-facing IOKit facades backed by clean internal ops tables, and iOS 27 userland shims.
-2. **Qualcomm SoC Family Drivers (`qcom/`)** — parameterized by ABL's live Linux FDT / SoC descriptor (graduating `tools/soc-args.py` from offline verification to build/boot input) rather than hardcoded SM7250 physical addresses and IRQs; per-SoC clock/OPP/topology tables live in `soc/<soc>/`.
+2. **Qualcomm SoC Family Drivers (`qcom/`)** — built from the SoC addresses in `device.toml` (`tools/gen-board.py` writes `nami_board_gen.h`; `tools/soc-args.py` reads them from a Linux FDT offline). They are build-time constants, not read from ABL's live FDT; per-SoC clock/OPP/topology tables live in `soc/<soc>/`.
 3. **Reusable Board Peripherals (`periph/`)** — independent board IC drivers (`cs35l41`, `drv2624`, `st54j`, `fpc`, `sec_ts`, `tcs3701`, `pm7250b`, OLED panels) bound declaratively by each board.
 4. **Declarative Device Packs (`devices/<codename>/`)** — single source of truth for kernel board config, boot shim memory map, ADT generation, `installer/`, and device bench state.
 
 ## 3. Cutover Policy
 
-**Coordinated cutover per phase** for the new stack (synchronized kernel, Metal driver, userland, tooling, and installer per phase), with **one deliberate safety net** across the Phase 3 transition:
-- Until the owner flashes the first NamiOS boot-slot image, the phone's flashed fallback (`state/redfin.toml [flashed]`) still runs a legacy `kern.sweet_*` / `HakiosMetal` kernel.
-- Therefore:
-  - Phase 1 promotes the source tree (`metal/`) and strips dead legacy code while preserving the runtime `HakiosMetal.bundle` path on-device.
-  - Phase 3 switches `pa27` to `nami.*` first with a tiny read-only fallback (`nami.X` → `kern.sweet_X`) so a fallback boot into an older flashed kernel stays inspectable and recoverable; that fallback is deleted in one cleanup commit once the owner flashes the first NamiOS boot image.
+The cutover is finished: the boot slot has held a NamiOS image since 26 December 2026 and the repository is `NamiOS`.
+The transitional fallbacks are gone (SYS-10 cleanup): the kernel answers only to `nami.*`, publishes only
+`NamiMetal.bundle` and injects only the `Nami*.dylib` libraries, and `pa27` and the installer know only those names.
+
+A few old names stay in the kernel until SYS-04 merges, because its VideoToolbox plug-ins on the phone read them and turn
+hardware video off without them: the sysctls `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class
+of `NamiVenus`. Source file names, log tags and many comments still say `sweet` / `Sweet`; they are not an interface.
 
 ## 4. Phased Execution Roadmap
 
@@ -59,7 +61,7 @@ To allow porting NamiOS to additional Qualcomm Snapdragon / Adreno devices (`bra
 - Migrate sysctls to structured top-level **`nami.*`** (`nami.gpu.*`, `nami.display.*`, `nami.power.*`, …) with brief read-only fallback in `pa27`.
 - Rename IOKit classes (`Nami*`), Metal bundle (`NamiMetal.bundle`, `NamiMetalDevice`), userland daemons/tools/shims (`namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib`), and installer manifests in lockstep.
 
-### Phase 4 — Polish, Owner Boot-Slot Flash & GitHub Rename *(local polish complete; boot-slot flash & GitHub rename await explicit owner confirmation)*
+### Phase 4 — Polish, Owner Boot-Slot Flash & GitHub Rename *(done: flashed, repository renamed, fallbacks removed)*
 - Separate bench/lab harness files cleanly, archive closed tasks under `tasks/archive/`.
 - Full end-to-end verification + owner flashes first NamiOS boot-slot image; drop transitional `pa27` fallback.
 - Tag `archive/ios27-redfin-pre-namios` and rename GitHub repository `DenialOfGravity/ios27-redfin` → `DenialOfGravity/NamiOS`.

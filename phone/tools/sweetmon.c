@@ -1129,7 +1129,7 @@ static void temps_resolve(void)
 {
 	for (size_t i = 0; i < NTEMP; i++) {
 		char n[64];
-		snprintf(n, sizeof(n), "kern.sweet_temp_%s", temp_names[i]);
+		snprintf(n, sizeof(n), "nami.power.temp_%s", temp_names[i]);
 		temp_miblen[i] = 4;
 		if (sysctlnametomib(n, temp_mib[i], &temp_miblen[i]) < 0)
 			temp_miblen[i] = 0;
@@ -1273,8 +1273,8 @@ static void sample_base(void)
 }
 
 /*
- * redfin 1158: Adreno perf counters. With kern.sweet_gpuperf_sel non-empty, each sample carries "gpuperf":{"sel":..,
- * "raw": kern.sweet_gpuperf} (aon=.. GROUP:COUNTABLE@slot=value ...); the collector makes the deltas. A kernel
+ * redfin 1158: Adreno perf counters. With nami.gpu.gpuperf_sel non-empty, each sample carries "gpuperf":{"sel":..,
+ * "raw": nami.gpu.gpuperf} (aon=.. GROUP:COUNTABLE@slot=value ...); the collector makes the deltas. A kernel
  * without the sysctl (ENOENT): off for good, nothing sent.
  */
 static void gpuperf_sample(struct jb *j)
@@ -1285,7 +1285,7 @@ static void gpuperf_sample(struct jb *j)
 	size_t l = sizeof(sel) - 1;
 	if (missing)
 		return;
-	if (sysctlbyname("kern.sweet_gpuperf_sel", sel, &l, NULL, 0) != 0) {
+	if (sysctlbyname("nami.gpu.gpuperf_sel", sel, &l, NULL, 0) != 0) {
 		if (errno == ENOENT)
 			missing = 1;
 		return;
@@ -1294,7 +1294,7 @@ static void gpuperf_sample(struct jb *j)
 	if (sel[0] == 0)
 		return;
 	l = sizeof(line) - 1;
-	if (sysctlbyname("kern.sweet_gpuperf", line, &l, NULL, 0) != 0)
+	if (sysctlbyname("nami.gpu.gpuperf", line, &l, NULL, 0) != 0)
 		return;
 	line[l < sizeof(line) ? l : sizeof(line) - 1] = 0;
 	jb_pf(j, ",\"gpuperf\":{\"sel\":");

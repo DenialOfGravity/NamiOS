@@ -1,4 +1,4 @@
-"""Open-source ios27-redfin build pack resolver and packager (`pack-oss`).
+"""Open-source NamiOS build pack resolver and packager (`pack-oss`).
 
 Strictly packages ONLY open-source artifacts compiled from this repository
 (XNU kernel, boot shim, HakiosMetal, RedwoodAudio, SweetHaptics, SweetFPS,
@@ -47,14 +47,9 @@ PROPRIETARY_DENY_RE = re.compile(
 KERNEL_FILENAMES = (
     "kernel.development.nami",
     "kernel.release.nami",
-    "kernel.development.sweet",
-    "kernel.release.sweet",
 )
 
-METAL_BUNDLES = (
-    ("NamiMetal.bundle", "NamiMetal"),
-    ("HakiosMetal.bundle", "HakiosMetal"),
-)
+METAL_BUNDLE = "NamiMetal.bundle/NamiMetal"
 
 # Open-source userland files installed into rootfs (relative to rootfs /); kernel & Metal checked via helpers
 OSS_REQUIRED_COMPONENTS = (
@@ -74,11 +69,9 @@ def find_staged_kernel(oss_root: Path) -> Path | None:
 
 def find_staged_metal(oss_root: Path) -> Path | None:
     ext = oss_root / "rootfs" / "System" / "Library" / "Extensions"
-    for bname, exe in METAL_BUNDLES:
-        p = ext / bname / exe
-        if p.is_file():
-            return p
-    return None
+    p = ext / METAL_BUNDLE
+    return p if p.is_file() else None
+
 
 # Standard toybox-full applet symlinks in /private/var/local/bin/ (matching state/redfin.toml)
 TOYBOX_LINKS = (
@@ -129,7 +122,6 @@ OSS_BIN_ALLOWLIST = {
     "bluetool",
     "namictl",
     "namifpcd",
-    "sweetctl",
     "sweetmon",
     "sweettrace",
     "sweetstate",
@@ -170,8 +162,6 @@ OSS_BIN_ALLOWLIST = {
 OSS_LIB_ALLOWLIST = {
     "NamiHaptics.dylib",
     "NamiFPS.dylib",
-    "SweetHaptics.dylib",
-    "SweetFPS.dylib",
     "ios27-shims/sweet_backlight_shim.dylib",
     "ios27-shims/sweet_cb_barrier.dylib",
     "ios27-shims/sweet_mad_shim.dylib",
@@ -238,7 +228,7 @@ def discover_local_oss_sources(
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Locate locally built open-source ios27-redfin artifacts (kernel, shim, Metal, audio, shims, tools)."""
+    """Locate locally built open-source NamiOS artifacts (kernel, shim, Metal, audio, shims, tools)."""
     pf = pf27_dir or default_pf27_dir()
     manifest_toml = repo_root / "state" / "redfin.toml"
     state_data: dict[str, Any] = {}
@@ -258,11 +248,7 @@ def discover_local_oss_sources(
                 kernel_path = hit
                 break
     if kernel_path is None:
-        for pat in ("*/kernel.*.nami*", "*/kernel.*.sweet*"):
-            cand = _newest_match(pf / "builds" / "xnu", pat)
-            if cand:
-                kernel_path = cand
-                break
+        kernel_path = _newest_match(pf / "builds" / "xnu", "*/kernel.*.nami*")
 
     # 2. Boot shim LZ4 (standalone build or extractable from flashed/boot image)
     shim_path: Path | None = _newest_match(pf / "builds" / "shim", "*/shim-Image.lz4")
@@ -278,7 +264,7 @@ def discover_local_oss_sources(
                     shim_fallback_img = cand
                     break
 
-    # 3. NamiMetal.bundle (or legacy HakiosMetal.bundle) & RedwoodAudio.driver
+    # 3. NamiMetal.bundle & RedwoodAudio.driver
     hmetal_dir: Path | None = None
     audio_dir: Path | None = None
     for b in state_data.get("bundle", []):
@@ -286,14 +272,10 @@ def discover_local_oss_sources(
         src = b.get("source", "")
         if p == "/System/Library/Extensions/NamiMetal.bundle" and src and (pf / src).is_dir():
             hmetal_dir = pf / src
-        elif p == "/System/Library/Extensions/HakiosMetal.bundle" and src and (pf / src).is_dir() and hmetal_dir is None:
-            hmetal_dir = pf / src
         elif p == "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver" and src and (pf / src).is_dir():
             audio_dir = pf / src
     if hmetal_dir is None:
         hmetal_dir = _newest_match(pf / "builds" / "hmetal-mesa", "*/bench/NamiMetal.bundle")
-    if hmetal_dir is None:
-        hmetal_dir = _newest_match(pf / "builds" / "hmetal-mesa", "*/bench/HakiosMetal.bundle")
     if audio_dir is None:
         audio_dir = _newest_match(
             pf / "builds" / "ios27-userland",
@@ -354,7 +336,7 @@ def discover_local_oss_sources(
     if shim_path is None and shim_fallback_img is None:
         missing.append("shim-Image.lz4")
     if hmetal_dir is None:
-        missing.append("HakiosMetal.bundle")
+        missing.append("NamiMetal.bundle")
     if audio_dir is None:
         missing.append("RedwoodAudio.driver")
 
@@ -364,7 +346,7 @@ def discover_local_oss_sources(
         "kernel": str(kernel_path) if kernel_path else None,
         "shim": str(shim_path) if shim_path else None,
         "shim_fallback_img": str(shim_fallback_img) if shim_fallback_img else None,
-        "hakios_metal": str(hmetal_dir) if hmetal_dir else None,
+        "nami_metal": str(hmetal_dir) if hmetal_dir else None,
         "redwood_audio": str(audio_dir) if audio_dir else None,
         "hm_env": str(hm_env) if hm_env.is_file() else None,
         "pacstrip": str(pacstrip_bin) if pacstrip_bin else None,
@@ -415,7 +397,7 @@ def pack_oss_bundle(
     include_host_pacstrip: bool = True,
     log: LogFn = print,
 ) -> dict[str, Any]:
-    """Create a clean, redistributable open-source ios27-redfin release tarball (.tar.gz).
+    """Create a clean, redistributable open-source NamiOS release tarball (.tar.gz).
 
     Contains ZERO proprietary Apple, Google, or Qualcomm files.
     """
@@ -437,7 +419,7 @@ def pack_oss_bundle(
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="ios27-packoss-") as td:
-        stage = Path(td) / "ios27-redfin-oss"
+        stage = Path(td) / "namios-oss"
         stage.mkdir()
 
         # 1. Kernel (decompress .gz if stored compressed so bundle always holds raw Mach-O)
@@ -463,8 +445,8 @@ def pack_oss_bundle(
                 raise InstallerError("Failed to extract shim-Image.lz4 from local boot image.")
         log(f"  + shim/shim-Image.lz4 ({sdst.stat().st_size // 1024} KiB)")
 
-        # 3. NamiMetal.bundle (or legacy HakiosMetal.bundle) & RedwoodAudio.driver
-        hm_src = Path(info["hakios_metal"])
+        # 3. NamiMetal.bundle & RedwoodAudio.driver
+        hm_src = Path(info["nami_metal"])
         hm_bname = hm_src.name if hm_src.name.endswith(".bundle") else "NamiMetal.bundle"
         hm_dst = stage / "rootfs" / "System" / "Library" / "Extensions" / hm_bname
         shutil.copytree(hm_src, hm_dst)
@@ -512,7 +494,7 @@ def pack_oss_bundle(
 
         manifest = {
             "schema": 1,
-            "name": "ios27-redfin-oss",
+            "name": "namios-oss",
             "version": __version__,
             "git_sha": git_sha,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -525,7 +507,7 @@ def pack_oss_bundle(
         tmp_out = output_path.with_suffix(output_path.suffix + ".part")
         try:
             with tarfile.open(tmp_out, "w:gz") as tf:
-                tf.add(stage, arcname="ios27-redfin-oss")
+                tf.add(stage, arcname="namios-oss")
             os.replace(tmp_out, output_path)
         except Exception:
             tmp_out.unlink(missing_ok=True)
@@ -578,7 +560,7 @@ def resolve_oss_bundle(
                         continue
                     zf.extract(m, stage)
 
-        # Locate manifest root (may be nested in ios27-redfin-oss/)
+        # Locate manifest root (may be nested in namios-oss/)
         mf_path = stage / OSS_MANIFEST_NAME
         if not mf_path.is_file():
             nested = list(stage.glob(f"*/{OSS_MANIFEST_NAME}"))
@@ -599,9 +581,9 @@ def resolve_oss_bundle(
             if meta.get("sha256") and got != meta["sha256"]:
                 raise InstallerError(f"Open-source bundle SHA-256 mismatch for {rel}: {got} != {meta['sha256']}")
         if find_staged_kernel(root) is None:
-            raise InstallerError("Open-source bundle missing required component: kernel/kernel.{development,release}.{nami,sweet}")
+            raise InstallerError("Open-source bundle missing required component: kernel/kernel.{development,release}.nami")
         if find_staged_metal(root) is None:
-            raise InstallerError("Open-source bundle missing required component: rootfs/System/Library/Extensions/{NamiMetal,HakiosMetal}.bundle")
+            raise InstallerError("Open-source bundle missing required component: rootfs/System/Library/Extensions/NamiMetal.bundle")
         for req in OSS_REQUIRED_COMPONENTS:
             if not (root / req).is_file():
                 raise InstallerError(f"Open-source bundle missing required component: {req}")
@@ -614,12 +596,12 @@ def resolve_oss_bundle(
     info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf)
     if not info["ready"]:
         raise InstallerError(
-            "No open-source ios27-redfin build pack found and local builds are incomplete "
-            f"(missing: {', '.join(info['missing'])}). Drop an ios27-redfin-oss-*.tar.gz release pack "
+            "No open-source NamiOS build pack found and local builds are incomplete "
+            f"(missing: {', '.join(info['missing'])}). Drop a namios-oss-*.tar.gz release pack "
             "or build the local repo targets first."
         )
 
-    log(f"Staging open-source artifacts from local ios27-redfin builds ({pf})...")
+    log(f"Staging open-source artifacts from local NamiOS builds ({pf})...")
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True, exist_ok=True)
@@ -642,7 +624,7 @@ def resolve_oss_bundle(
         if not _extract_shim_from_boot_img(Path(info["shim_fallback_img"]), sdst):
             raise InstallerError("Failed to extract shim-Image.lz4 from local boot image.")
 
-    hm_src = Path(info["hakios_metal"])
+    hm_src = Path(info["nami_metal"])
     hm_bname = hm_src.name if hm_src.name.endswith(".bundle") else "NamiMetal.bundle"
     shutil.copytree(hm_src, stage / "rootfs" / "System" / "Library" / "Extensions" / hm_bname)
     shutil.copytree(

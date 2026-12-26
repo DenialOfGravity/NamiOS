@@ -80,7 +80,6 @@ void sweet_gpu_pool_limits(uint32_t *cap_mb, uint32_t *reserve_mb);     /* 1097:
 void sweet_gpu_pool_dump(const char *why);                              /* 1097 */
 void sweet_mtl_clients_log(void);                                       /* 1097: below */
 uint64_t sweet_mtl_reuse_drain_all(void);                               /* 1097: below */
-int sweet_mtl_publish(int which);                                       /* 1098: below */
 void sweet_accel_gpustats(int on, uint32_t dev, uint32_t ren, uint32_t til, uint64_t inuse, uint64_t alloc,
     uint64_t rec);                                                      /* 1159: below */
 extern uint32_t sweet_mtl_drainall;                                     /* 1097: kern.sweet_gpu_pool_drainall (sweet_gpu.c) */
@@ -128,10 +127,7 @@ public:
 
 OSDefineMetaClassAndStructors(NamiAccelerator, IOAcceleratorES);
 
-static NamiAccelerator *sweet_mtl_service;     /* 1098: the published service (kern.sweet_mtl), never released */
-static uint32_t sweet_mtl_which = 3;
-static const char *sweet_mtl_plugin_name(uint32_t which);
-static const char *sweet_mtl_class_name(uint32_t which);
+static NamiAccelerator *sweet_mtl_service;     /* 1098: the published service, never released */
 
 IOService *
 NamiAccelerator::probe(IOService *provider, SInt32 *score)
@@ -147,53 +143,16 @@ NamiAccelerator::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	/*
-	 * Native Adreno Metal driver (metal/, /System/Library/Extensions/NamiMetal.bundle, class NamiMetalDevice).
-	 * sweetmtl=3 (default): NamiMetal / NamiMetalDevice.
-	 * sweetmtl=2: transitional legacy HakiosMetal / HakiosMetalDevice fallback for older rootfs images.
-	 */
-	uint32_t which = 3;
-	PE_parse_boot_argn("sweetmtl", &which, sizeof(which));
-	if (which != 2 && which != 3) {
-		which = 3;
-	}
+	/* Native Adreno Metal driver (metal/): /System/Library/Extensions/NamiMetal.bundle, class NamiMetalDevice. */
 	setProperty("model", NAMI_GPU_MODEL);
 	setProperty(kIOUserClientClassKey, "NamiAcceleratorUserClient");
+	setProperty("MetalPluginName", "NamiMetal");
+	setProperty("MetalPluginClassName", "NamiMetalDevice");
+	setProperty("IOGLBundleName", "NamiMetal");
 	sweet_mtl_service = this;
-	sweet_mtl_publish((int)which);
 	registerService();
-	IOLog("NAMI MTL: IOAcceleratorES published (MetalPluginName %s)\n", sweet_mtl_plugin_name(sweet_mtl_which));
+	IOLog("NAMI MTL: IOAcceleratorES published (MetalPluginName NamiMetal)\n");
 	return true;
-}
-
-static const char *
-sweet_mtl_plugin_name(uint32_t which)
-{
-	return which == 2 ? "HakiosMetal" : "NamiMetal";
-}
-
-static const char *
-sweet_mtl_class_name(uint32_t which)
-{
-	return which == 2 ? "HakiosMetalDevice" : "NamiMetalDevice";
-}
-
-/* nami.gpu.mtl (bsd/dev/nami/qcom/sweet_gpu.c): -1 = read only; 3 = NamiMetal, 2 = legacy HakiosMetal fallback. */
-int
-sweet_mtl_publish(int which)
-{
-	if (which < 0) {
-		return (int)sweet_mtl_which;
-	}
-	if ((which != 2 && which != 3) || sweet_mtl_service == NULL) {
-		return -1;
-	}
-	sweet_mtl_which = (uint32_t)which;
-	const char *plugin = sweet_mtl_plugin_name(sweet_mtl_which);
-	sweet_mtl_service->setProperty("MetalPluginName", plugin);
-	sweet_mtl_service->setProperty("MetalPluginClassName", sweet_mtl_class_name(sweet_mtl_which));
-	sweet_mtl_service->setProperty("IOGLBundleName", plugin);
-	return which;
 }
 
 /* ---- user client ---- */

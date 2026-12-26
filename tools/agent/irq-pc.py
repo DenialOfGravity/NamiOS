@@ -4,7 +4,7 @@
 CPU-01: where a thread spends its CPU, from the interrupted PC that every DBG_MACH_EXCP_INTR start event carries
 (arg2 = pc, arg3 = 1 for user mode). A free sampler for kernel threads, which 'p prof' cannot see (tooling L21): the
 samples are the interrupts that hit the thread, so code that runs with interrupts masked shows up at the unmask point.
---slide: the first line of kern.sweet_wake_top. Kernel symbols come from BUILD_DIR/kernel.development.sweet.gz.
+--slide: the first line of nami.power.wake_top. Kernel symbols come from BUILD_DIR/kernel.development.sweet.gz.
 """
 import argparse, bisect, collections, gzip, importlib.util, os, subprocess, tempfile
 

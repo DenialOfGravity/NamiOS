@@ -11,7 +11,7 @@ Events (class 0x21 subclass 0xA6, code << 2; phone/hmetal/upstream/include/hakio
   HM_CB   (3) a1/a2 the command buffer's GPU start/end ticks, a3 seq, a4 fence
   HM_PASS (4) a1 seq<<16 | enc, a2 gmem | bins<<8 | samples<<28, a3 w<<16 | h,
               a4 colours | depth<<8 | stencil<<9 | (load0 | store0<<2 | dload<<3 | dstore<<5) << 16
-  HM_CTR  (6) a1 seq<<16 | enc, a2..a4 idx<<56 | delta (idx 0xff none); idx = position in kern.sweet_gpuperf_regs
+  HM_CTR  (6) a1 seq<<16 | enc, a2..a4 idx<<56 | delta (idx 0xff none); idx = position in nami.gpu.gpuperf_regs
   HM_CAL  (7) GPU tick / mach pairs
 Note: with HM_PERF bit 1 every encoder ends with a wait for idle, so encoder times are serialised (no overlap) and the
 sum per command buffer is a little higher than without HM_PERF.

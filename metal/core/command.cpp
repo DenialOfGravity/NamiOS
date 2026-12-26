@@ -392,8 +392,7 @@ void CommandQueue::maybeTrim() {
         lastAvailCheckNs.store(now, std::memory_order_relaxed);
         int availMb = 9999;
         size_t sz = sizeof(availMb);
-        if ((sysctlbyname("nami.gpu.pool_avail_mb", &availMb, &sz, nullptr, 0) == 0 ||
-             sysctlbyname("kern.sweet_gpu_pool_avail_mb", &availMb, &sz, nullptr, 0) == 0) && availMb < 320) {
+        if (sysctlbyname("nami.gpu.pool_avail_mb", &availMb, &sz, nullptr, 0) == 0 && availMb < 320) {
             (void)runPoolPurgeHook(gpu_);
             gpu_.cacheDrop(availMb < 192 ? 0 : 2000000000ll);
             gpu_.heapTrim(availMb < 192);

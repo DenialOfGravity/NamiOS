@@ -109,7 +109,7 @@ struct NativeAdrenoAbiSubmit {
 /*
  * redfin xnu 1258: flags bit 1: the submission names the BOs its job uses. A NativeAdrenoAbiSubmitBoList and count
  * NativeAdrenoAbiSubmitBo entries follow the buffers; the whole record (with the 8-byte tunnel header) must stay
- * within 4096 bytes. With kern.sweet_surf_inuse on, the IOSurfaces behind the named imports read in use
+ * within 4096 bytes. With nami.display.surf_inuse on, the IOSurfaces behind the named imports read in use
  * (IOSurfaceIsInUse) until the submission's fence lands. Kernels before 1258 refuse the bit.
  * redfin xnu 1314: flags bit 2 (with bit 1): kernel-owned IOSurface cache coherency for kcoh imports.
  */

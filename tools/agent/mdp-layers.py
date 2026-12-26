@@ -11,7 +11,7 @@ How the panel is fed (redfin, DSP-01..05): under direct scanout with DS0/DS1 des
 1:1 canvas layers on DMA0-2 and scaled/NV12 layers on VIG0 in Source Split across LM0+LM1 (OUT_XY in canvas
 coordinates), keeping VIG1 free for AppleM2ScalerCSCDriver (CTL1 -> WB2). On fallback or sweetmdpds=0, CTL0 either
 stages DMA0 on the 1080x2340 panel buffer or falls back to ABL's split-panel dual-VIG (VIG0 on LM0, VIG1 on LM1).
-Kernel multi-layer GPU presents (xnu 1262/1263, kern.sweet_present_layers) composite into the panel buffer scanned by
+Kernel multi-layer GPU presents (xnu 1262/1263, nami.display.present_layers) composite into the panel buffer scanned by
 DMA0/VIG0. This script stages every pipe CTL0 names (any stage order, with the mixer's blend op per stage), so multi-
 pipe MDP frames and single-pipe frames alike come out composed cleanly.
 

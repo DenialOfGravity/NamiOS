@@ -1,4 +1,4 @@
-"""End-to-end rootless ios27-redfin build pipeline (APFS rootfs + AVB boot.img + TWRP ZIP).
+"""End-to-end rootless NamiOS build pipeline (APFS rootfs + AVB boot.img + TWRP ZIP).
 
 Reuses the battle-tested repository tools (tools/mkapfs.py, tools/mkadt.py, tools/mkpayload.py,
 tools/launchd-fips-noverify.py, tools/ios27root/gen-launchd-plist.py, tools/dsc-relink.py,
@@ -194,7 +194,7 @@ def _record_fixed_tree_manifest(src_dir: Path, root_dir: Path, manifest_path: Pa
                 lines.append(f"{stat.S_IFLNK | 0o777:o}\t{uid}\t{gid}\t{rel}\t{os.readlink(p)}\n")
             else:
                 mode = p.stat().st_mode & 0o7777
-                if rel.endswith(("/namictl", "/sweetctl")):
+                if rel.endswith("/namictl"):
                     mode = 0o4755
                 lines.append(f"{stat.S_IFREG | mode:o}\t{uid}\t{gid}\t{rel}\n")
     with open(manifest_path, "a", encoding="utf-8", errors="surrogateescape") as out:
@@ -568,7 +568,7 @@ def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_p
     for d in ("diagnostics", "uuidtext", "diagnostics/timesync"):
         _inst_file_bytes(root, manifest, 272, 272, 0o644, f"private/var/db/{d}/.migrated", b"")
 
-    # /private/var skeleton + HakiosMetal cache dirs
+    # /private/var skeleton + NamiMetal cache dirs
     _inst_dir(
         root,
         manifest,
@@ -750,7 +750,7 @@ def run_build(
     log: LogFn = print,
     on_stage: StageFn | None = None,
 ) -> dict[str, Any]:
-    """Execute the complete end-to-end ios27-redfin build pipeline."""
+    """Execute the complete end-to-end NamiOS build pipeline."""
     t0 = time.time()
 
     def stage(sid: str, pct: int, msg: str) -> None:
@@ -944,7 +944,7 @@ def run_build(
             log(f"  moved {moved} staged system apps into /Applications/")
 
     # Patch /sbin/launchd & /System/Library/xpc/launchd.plist
-    stage("patch_system", 60, "Patching launchd, generating launchd.plist, and overlaying ios27-redfin drivers...")
+    stage("patch_system", 60, "Patching launchd, generating launchd.plist, and overlaying NamiOS drivers...")
     launchd_path = rootfs_stage / "sbin" / "launchd"
     launchd_tmp = cfg.work_dir / "launchd.patched"
     _run(
@@ -997,14 +997,13 @@ def run_build(
     ssh_pub = Path(ssh_art["path"]) if ssh_art else None
     _seed_ios27_var_and_prefs(rootfs_stage, manifest, cfg.repo_root, ssh_pub, log)
 
-    # Overlay open-source ios27-redfin components (HakiosMetal, RedwoodAudio, shims, tools)
+    # Overlay open-source NamiOS components (NamiMetal, RedwoodAudio, shims, tools)
     oss_rootfs = oss_root / "rootfs"
     if oss_rootfs.is_dir():
-        log("  overlaying open-source ios27-redfin drivers, shims, and tools...")
+        log("  overlaying open-source NamiOS drivers, shims, and tools...")
         shutil.copytree(oss_rootfs, rootfs_stage, dirs_exist_ok=True)
         for sub in (
             "System/Library/Extensions/NamiMetal.bundle",
-            "System/Library/Extensions/HakiosMetal.bundle",
             "System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
             "private/var/local/bin",
             "private/var/local/lib",
@@ -1040,7 +1039,7 @@ def run_build(
 
     # ---- Stage 5: Pack native APFS rootfs image ----
     stage("pack_apfs", 68, f"Packing {cfg.apfs_size_gb} GiB native APFS rootfs (tools/mkapfs.py)...")
-    rootfs_img = cfg.output_dir / f"ios27-redfin-{IOS_BUILD}-{cfg.partition_name}.apfs.img"
+    rootfs_img = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.apfs.img"
     _run(
         [
             sys.executable,
@@ -1067,7 +1066,7 @@ def run_build(
         enable_touchid=use_touchid,
         extra_args=cfg.extra_bootargs,
     )
-    boot_img = cfg.output_dir / f"ios27-redfin-{IOS_BUILD}-{cfg.partition_name}-boot.img"
+    boot_img = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}-boot.img"
     kernel_path = find_staged_kernel(oss_root)
     if kernel_path is None:
         raise InstallerError(f"Missing kernel binary under {oss_root / 'kernel'}")
@@ -1082,7 +1081,7 @@ def run_build(
         repo_root=cfg.repo_root,
         log=log,
     )
-    (cfg.output_dir / f"ios27-redfin-{IOS_BUILD}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
+    (cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
 
     # ---- Stage 7: Package TWRP ZIP & optional Android sparse image ----
     outputs: dict[str, Any] = {
@@ -1092,7 +1091,7 @@ def run_build(
 
     if cfg.make_twrp_zip:
         stage("package_twrp", 86, "Creating TWRP flashable ZIP archive...")
-        twrp_zip = cfg.output_dir / f"ios27-redfin-{IOS_BUILD}-{cfg.partition_name}-twrp.zip"
+        twrp_zip = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}-twrp.zip"
         outputs["twrp_zip"] = build_twrp_zip(
             boot_img=boot_img,
             rootfs_img=rootfs_img,
@@ -1106,7 +1105,7 @@ def run_build(
 
     if cfg.make_sparse_img:
         stage("package_sparse", 95, "Encoding Android sparse rootfs image (.simg) for direct fastboot...")
-        simg_path = cfg.output_dir / f"ios27-redfin-{IOS_BUILD}-{cfg.partition_name}.simg"
+        simg_path = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.simg"
         stats = raw_to_sparse(rootfs_img, simg_path)
         outputs["sparse_img"] = {"path": str(simg_path), **stats}
 

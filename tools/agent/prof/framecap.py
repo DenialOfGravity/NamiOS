@@ -765,7 +765,7 @@ def print_report(cap: Capture, analysis: Dict[str, Any], ir3_loaded: bool, args:
     if cap.counters:
         print("   counters: " + ", ".join(f"{c.name}(0x{c.reg_lo:04x})" for c in cap.counters))
     else:
-        print("   counters: none (timestamps + API/lowering only; run kern.sweet_gpuperf_sel to attach a6xx counters)")
+        print("   counters: none (timestamps + API/lowering only; run nami.gpu.gpuperf_sel to attach a6xx counters)")
 
     # Per-call ordered trace
     if not args.no_calls:

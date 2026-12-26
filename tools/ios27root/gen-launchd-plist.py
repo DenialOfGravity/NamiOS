@@ -19,7 +19,7 @@ Edits, in the order they were made on the phone:
      (the cellular CommCenter job is the one SYS-01 runs).
   3. USR-03/USR-04 shims (phone/ios27-shims) as DYLD_INSERT_LIBRARIES: SpringBoard (backlight + cb_barrier),
      mobileactivationd (mad), PosterBoard (poster). iOS 27 launchd strips DYLD_* (learnings shims L1): these entries
-     are kept for parity only; kern.sweet_exec_inject is what loads the shims.
+     are kept for parity only; nami.sec.exec_inject is what loads the shims.
   4. SYS-01 Bluetooth: bluetoothd BT_HCI_TRANSPORT, BlueTool -> /var/local/bin/bluetool (phone/bt).
   5. PWR-02 idle heat: com.apple.lskdd (SEP-backed FairPlay LSKD, 36,868 pacstrip PAC insns -> SIGSEGV rc=139
      every 1.06 s with ThrottleInterval=0, 24k+ spawns/7.75 h) dropped.
@@ -90,7 +90,7 @@ SAPD_JOB = {
 # sapd (iOS 27.3 launchd ignores KeepAlive.PathState without RunAtLoad).
 SWEETFPW_JOB = {
     'Label': 'org.iosonpixel.sweetfpw',
-    'ProgramArguments': ['/var/local/bin/sweetfpcd'],
+    'ProgramArguments': ['/var/local/bin/namifpcd'],
     'EnvironmentVariables': {
         'SFPD_CRED': '/var/local/lib/sweetfp/cred.bin',
         'SFPD_ROOT': '/var/containers/Bundle/Application',

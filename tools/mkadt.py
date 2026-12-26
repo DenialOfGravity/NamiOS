@@ -149,7 +149,7 @@ def product_camera_node(ph, flash):
 # (D20AP /arm-io/spi3/mesa), plain properties only. MobileGestalt's DeviceMesaType walks IODeviceTree:/arm-io
 # for a child named "mesa" and reads mesaType; libBKDM1 (biometrickitd -module 1) looks the sensor up with
 # IOServiceNameMatching("biosensor,mesa"). No interrupts, no function-* GPIO/power references and no reg:
-# nothing on this phone drives it; the kernel persona (SweetMesa, kern.sweet_mesa) is a separate object.
+# nothing on this phone drives it; the kernel persona (SweetMesa, nami.input.mesa) is a separate object.
 # Timings copied from D20AP as found (no reader on our side; kept so property lookups see real values).
 def mesa_node(ph, mesa_type=2):
     return node('mesa', [

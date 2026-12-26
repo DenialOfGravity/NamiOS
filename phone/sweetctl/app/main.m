@@ -1,7 +1,7 @@
 /*
  * SweetControl.app (ws-n-ctl): one menu for the port's live switches. Knobs come from Knobs.json (in the bundle, or
  * /var/local/sweetctl/knobs.json on the phone when present: edit that to add knobs without a rebuild). Reads are
- * direct (sysctl, stat, fopen); every write goes through the setuid helper /var/local/bin/sweetctl. A change whose
+ * direct (sysctl, stat, fopen); every write goes through the setuid helper /var/local/bin/namictl. A change whose
  * knob says effect respring/render/userspace/reboot is listed at the top until it is acted on, with the button that
  * makes it take effect. Kernel sysctls can be pinned ("Apply at boot": /var/local/sweetctl/boot.conf, applied by
  * SweetFPS.dylib from SpringBoard once per boot). The FPS overlay's settings live in a notify state (SweetHUD.m).
@@ -18,7 +18,7 @@
 #include <math.h>
 #include <unistd.h>
 
-#define SWEETCTL	"/var/local/bin/sweetctl"
+#define SWEETCTL	"/var/local/bin/namictl"
 #define USER_KNOBS	@"/var/local/sweetctl/knobs.json"
 #define BOOT_CONF	@"/var/local/sweetctl/boot.conf"
 #define CORNERS_MARK	@"/var/local/sweetctl/corners.mark"
@@ -341,8 +341,8 @@ corners_read(void)
 	NSString *o = nil;
 	int r = run_helper(@[ @"id" ], &o);
 	self.helperRoot = r == 0;
-	self.helperState = r == 0 ? @"sweetctl: root" : (r < 0 ? @"sweetctl missing: install /var/local/bin/sweetctl"
-			  : [NSString stringWithFormat:@"sweetctl is not setuid root (%@): chown root:wheel + chmod 4755",
+	self.helperState = r == 0 ? @"namictl: root" : (r < 0 ? @"namictl missing: install /var/local/bin/namictl"
+			  : [NSString stringWithFormat:@"namictl is not setuid root (%@): chown root:wheel + chmod 4755",
 				   [o stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]]);
 }
 
@@ -461,7 +461,7 @@ corners_read(void)
 	NSString *o = nil;
 	int r = run_helper(args, &o);
 	if (r != 0) {
-		self.lastError = [NSString stringWithFormat:@"sweetctl %@: %@", [args componentsJoinedByString:@" "],
+		self.lastError = [NSString stringWithFormat:@"namictl %@: %@", [args componentsJoinedByString:@" "],
 				  o.length ? o : [NSString stringWithFormat:@"exit %d", r]];
 		return NO;
 	}

@@ -53,7 +53,7 @@ void bs_start(void)
 {
 	con_clear(BG);
 	fish(0);
-	centred("ios27-redfin", TEXT_Y, TEXT_S, WHITE);
+	centred("NamiOS", TEXT_Y, TEXT_S, WHITE);
 	on = 1;
 }
 
@@ -63,7 +63,7 @@ void bs_error(const char *why)
 		return;
 	con_clear(BG);
 	fish(1);
-	centred("ios27-redfin could not boot", TEXT_Y, TEXT_S, WHITE);
+	centred("NamiOS could not boot", TEXT_Y, TEXT_S, WHITE);
 	centred(why, WHY_Y, WHY_S, YELLOW);
 	/* The last lines of the log. */
 	unsigned start = log_len, lines = 0;

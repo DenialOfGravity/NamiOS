@@ -10,7 +10,7 @@
 	<string>org.iosonpixel.sweetfpw</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/var/local/bin/sweetfpcd</string>
+		<string>/var/local/bin/namifpcd</string>
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>

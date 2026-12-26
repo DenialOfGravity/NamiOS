@@ -154,7 +154,7 @@ EOH
 	[ -f phone/fastrpc/test.sh ] && { sh phone/fastrpc/test.sh > "$U/fastrpcd-test.log" 2>&1 || { say "WARN fastrpcd host tests failed"; tail -20 "$U/fastrpcd-test.log"; }; }
 	[ -f phone/fastrpc/build.sh ] && { sh phone/fastrpc/build.sh && cp phone/fastrpc/out/fastrpcd phone/fastrpc/org.iosonpixel.fastrpcd.plist "$U/" || say "WARN fastrpcd failed"; }
 	[ -f phone/tools/build.sh ] && { bash phone/tools/build.sh || say "WARN some phone tools failed"; }
-	[ -f phone/haptics/build.sh ] && { sh phone/haptics/build.sh && cp phone/haptics/out/SweetHaptics.dylib "$U/" || say "WARN SweetHaptics.dylib failed"; }
+	[ -f phone/haptics/build.sh ] && { sh phone/haptics/build.sh && cp phone/haptics/out/NamiHaptics.dylib "$U/" || say "WARN NamiHaptics.dylib failed"; }
 	[ -f phone/audio/build.sh ] && { sh phone/audio/build.sh > "$U/audio-build.log" 2>&1 && cp -R phone/audio/out/RedwoodAudio.driver phone/audio/out/sound_test \
 		phone/audio/out/camera_test phone/audio/out/camera_avtest phone/audio/out/mg_test phone/audio/out/vt_test "$U/" ||
 		{ say "WARN RedwoodAudio.driver failed"; tail -40 "$U/audio-build.log"; }; }
@@ -239,7 +239,7 @@ build_hmetal-mesa() {
 build_metal-mesa() { build_hmetal-mesa; }
 
 # ---- ios27-userland (USR-05: the iOS 27.3 rootfs userland that has no other target; no CI workflow) ----
-# phone/ios27-shims, phone/audio (RedwoodAudio.driver), phone/bt (bluetool), phone/haptics (SweetHaptics.dylib), phone/tools (debug tools)
+# phone/ios27-shims, phone/audio (RedwoodAudio.driver), phone/bt (bluetool), phone/haptics (NamiHaptics.dylib), phone/tools (debug tools)
 # (all rebuilt: bit-identical), launchd.plist (tools/ios27root/gen-launchd-plist.py from the IPSW's stock
 # plist: IOS27_SYS_ROOT, default ~/redfin27-work/mnt-sys/root = apfs-fuse mount of the 24C69 system DMG) and the pinned
 # bootstrap binaries of tools/agent/localbuild/ios27-bootstrap.sha256 (sha-checked imports). SHA256SUMS lists
@@ -263,7 +263,6 @@ build_ios27-userland() {
 	# STR-01: FairPlay App Store binary decryptor + auto-decrypt daemon + run-as-mobile launcher
 	install -m755 phone/store/out/sweetfpdecrypt "$U/var/local/bin/sweetfpdecrypt"
 	install -m755 phone/store/out/namifpcd "$U/var/local/bin/namifpcd"
-	install -m755 phone/store/out/namifpcd "$U/var/local/bin/sweetfpcd"
 	install -m755 phone/store/out/runmobile "$U/var/local/bin/runmobile"
 	# SYS-03: the iOS 16 on-phone debugging tools (phone/tools: sweetmon, sweettrace, namictl, pvm, tsample, ...,
 	# toybox-full). A name that is also a pinned bootstrap import below keeps the pinned binary (it is overwritten).

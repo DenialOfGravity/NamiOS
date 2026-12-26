@@ -481,7 +481,7 @@ def flash_device(
     log: LogFn = print,
     runner: RunnerFn = _default_runner,
 ) -> dict[str, Any]:
-    """Flash or test-boot ios27-redfin outputs onto a connected Pixel 5 (redfin).
+    """Flash or test-boot NamiOS outputs onto a connected Pixel 5 (redfin).
 
     Modes:
       - 'ram-boot'      : Safe RAM-only test boot (`fastboot boot boot.img`). Writes NOTHING to flash.

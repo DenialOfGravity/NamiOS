@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executable wrapper for the ios27-redfin installer (CLI + Web UI)."""
+"""Executable wrapper for the NamiOS installer (CLI + Web UI)."""
 
 import sys
 from pathlib import Path

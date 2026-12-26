@@ -1,4 +1,4 @@
-"""Unified CLI for the ios27-redfin installer (shares 100% of backend logic with the Web UI).
+"""Unified CLI for the NamiOS installer (shares 100% of backend logic with the Web UI).
 
 Subcommands:
   guide         Show exactly which proprietary files to obtain and where to place them
@@ -69,7 +69,7 @@ def _fmt_size(n: int) -> str:
 
 def cmd_guide(_args: argparse.Namespace) -> int:
     base = default_data_dir()
-    print(_bold(f"=== NamiOS / ios27-redfin Installer v{__version__} — Required User-Supplied Files ==="))
+    print(_bold(f"=== NamiOS Installer v{__version__} — Required User-Supplied Files ==="))
     print(
         f"Target: {PIXEL_MODEL} ({ACTIVE_DEVICE.codename}, {ACTIVE_DEVICE.soc}) running iOS {IOS_VERSION} "
         f"({IOS_BUILD}, {ACTIVE_DEVICE.ios_product_main} / {ACTIVE_DEVICE.ios_device_class_main.upper()})"
@@ -112,7 +112,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["can_build"] else 1
 
-    print(_bold(f"=== ios27-redfin Input & Environment Check ==="))
+    print(_bold(f"=== NamiOS Input & Environment Check ==="))
     print(f"Inputs folder: {inputs_dir} {'(exists)' if inputs_dir.is_dir() else '(not created yet)'}")
     disk = report["disk"]
     disk_badge = _green("OK") if disk["ok"] else _yellow("LOW")
@@ -279,7 +279,7 @@ def cmd_pack_oss(args: argparse.Namespace) -> int:
     out_path = (
         Path(args.output).expanduser().resolve()
         if args.output
-        else (data / "dist" / f"ios27-redfin-oss-{time.strftime('%Y%m%d')}.tar.gz")
+        else (data / "dist" / f"namios-oss-{time.strftime('%Y%m%d')}.tar.gz")
     )
     res = pack_oss_bundle(
         output_path=out_path,

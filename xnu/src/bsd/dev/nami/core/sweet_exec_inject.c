@@ -42,8 +42,8 @@ static char sweet_exec_inject_conf[4096] =
     "/var/local/lib/ios27-shims/sweet_cb_barrier.dylib SpringBoard; "
     "/var/local/lib/ios27-shims/sweet_poster_shim.dylib PosterBoard; "
     "/var/local/lib/ios27-shims/sweet_mad_shim.dylib mobileactivationd; "
-    "/var/local/lib/NamiHaptics.dylib|/var/local/lib/SweetHaptics.dylib SpringBoard Preferences; "
-    "/var/local/lib/NamiFPS.dylib|/var/local/lib/SweetFPS.dylib @ui; "
+    "/var/local/lib/NamiHaptics.dylib SpringBoard Preferences; "
+    "/var/local/lib/NamiFPS.dylib @ui; "
     "/var/local/lib/ios27-shims/sweet_mescal_shim.dylib AppStore appstored itunesstored accountsd amsaccountsd";
 
 static int
@@ -206,35 +206,21 @@ sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
 				}
 			}
 		}
-		if (matched && liblen != 0) {
-			/* Support "primary|fallback" so Nami*.dylib takes precedence without double-injecting legacy Sweet*.dylib. */
-			const char *cand = library;
-			const char *libend = library + liblen;
-			while (cand < libend) {
-				const char *bar = cand;
-				while (bar < libend && *bar != '|') {
-					bar++;
+		if (matched && liblen != 0 && sweet_exec_dylib_exists(library, liblen)) {
+			if (used + 1 + liblen >= size) {
+				static uint32_t _Atomic trunc_logged;
+				if (!os_atomic_cmpxchg(&trunc_logged, 0u, 1u, relaxed)) {
+					printf("SWEET EXEC: DYLD_INSERT_LIBRARIES truncated for %.*s (buffer %zu bytes)\n",
+					    (int)namelen, name, size);
 				}
-				size_t clen = (size_t)(bar - cand);
-				if (clen != 0 && sweet_exec_dylib_exists(cand, clen)) {
-					if (used + 1 + clen >= size) {
-						static uint32_t _Atomic trunc_logged;
-						if (!os_atomic_cmpxchg(&trunc_logged, 0u, 1u, relaxed)) {
-							printf("SWEET EXEC: DYLD_INSERT_LIBRARIES truncated for %.*s (buffer %zu bytes)\n",
-							    (int)namelen, name, size);
-						}
-					} else {
-						if (any) {
-							env[used++] = ':';
-						}
-						memcpy(env + used, cand, clen);
-						used += clen;
-						env[used] = '\0';
-						any = true;
-					}
-					break;
+			} else {
+				if (any) {
+					env[used++] = ':';
 				}
-				cand = (bar < libend) ? (bar + 1) : libend;
+				memcpy(env + used, library, liblen);
+				used += liblen;
+				env[used] = '\0';
+				any = true;
 			}
 		}
 	}

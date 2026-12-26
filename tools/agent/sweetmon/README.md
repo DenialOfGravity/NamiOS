@@ -48,7 +48,7 @@ First time only: `collector.py --make-key` writes `agent/sweetmon.key` (the agen
   battery drain, sweetmon's own cost and recent crashes.
 - **CPU busy per core:** % busy per core in each sample. cpu0-5 are silver (A55), cpu6 is gold, cpu7 is prime (A76).
 - **Cluster clocks:** MHz per cluster, from the kernel's 5 s `SWEET CPUFREQ` line.
-- **Temperatures:** the `kern.sweet_temp_*` sysctls, in degrees C (or from the `SWEET THERMAL` klog line if the
+- **Temperatures:** the `nami.power.temp_*` sysctls, in degrees C (or from the `SWEET THERMAL` klog line if the
   sysctls are missing).
 - **GPU:** busy % per 5 s and the owners table (submits and GPU ms per process), from the `SWEET GPU: 5s:` line.
 - **Memory:** used, free and compressed MB, plus wired, active, inactive, page-ins/s, faults/s and process count.

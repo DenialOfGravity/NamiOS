@@ -11,8 +11,8 @@ prints every 5 s inside the run's wall-clock window:
   SWEET SCANOUT: 5s frames: latches N | vsyncs 1:a 2:b 3:c 4+:d | p50 .. p95 .. max .. ms | ... touch->latch ...
 and prints one summary row (also appended to $PF/logs/transition-bench.tsv): latched frames, share of frames that
 took 3+ vsyncs (hitches), worst frame interval, worst swap->latch, GPU busy %, longest single IB, and per-process
-IB counts / GPU ms (MercuryPosterExtension vs backboardd vs SpringBoard). kern.sweet_surf_coh_stats and
-kern.sweet_gpu_slumber_stats are read before and after (sctl over pa27 sh) for the IOSurfaceLock-wait and GMU
+IB counts / GPU ms (MercuryPosterExtension vs backboardd vs SpringBoard). nami.gpu.surf_coh_stats and
+nami.gpu.slumber_stats are read before and after (sctl over pa27 sh) for the IOSurfaceLock-wait and GMU
 slumber deltas.
 
 Gestures per round (panel px, 1080x2340 portrait): wake (power only when the display is off), Lock -> Home
@@ -89,7 +89,7 @@ def parse(path, t0, t1):
     sc = dict(latched=0, v1=0, v2=0, v3=0, v4=0, max_ms=0.0, p95=[], s2l_max_us=0, s2l=[], chain_max=0,
               act=0, act_v2=0, act_v3=0, act_v4=0, act_p50=[])
     wake = dict(keys=[], on=[], gpu=[])           # key-down while off -> display on / GPU awake (ms)
-    # GPU-09: on-CPU ms per class on gold (CPU6) / prime (CPU7) / little (CPU0-5), and kern.sweet_ui_rebal counters
+    # GPU-09: on-CPU ms per class on gold (CPU6) / prime (CPU7) / little (CPU0-5), and nami.sched.ui_rebal counters
     cpu = dict(display=[0, 0, 0], rs=[0, 0, 0], appmain=[0, 0, 0], rebal=[0] * 8)
     re_b2 = re.compile(r'SWEET UI: bigcore2 5s: ms gold/prime/little: display (\d+)/(\d+)/(\d+) '
                        r'render-server (\d+)/(\d+)/(\d+)')
@@ -208,7 +208,7 @@ def main():
     a = ap.parse_args()
     before = {}
     if not a.no_run:
-        before = {k: sctl(k) for k in ('kern.sweet_surf_coh_stats', 'kern.sweet_gpu_slumber_stats')}
+        before = {k: sctl(k) for k in ('nami.gpu.surf_coh_stats', 'nami.gpu.slumber_stats')}
         time.sleep(a.settle)                        # start on a 5 s boundary's worth of idle
         a.t0 = time.time()
         set_display(True)

@@ -12,7 +12,7 @@
 // Cache maintenance (A620 does not snoop the CPU): driver-made buffers are write-combined for the CPU and need none.
 // Imported pages (IOSurfaces, caller userptr) keep the caller's cacheable mapping while the GPU maps them
 // non-cacheable:
-// - When kern.sweet_surf_coh >= 1 (default, HM_KCOH != 0), IOSurface imports negotiated via NativeAdrenoAbiBoMapReply2
+// - When nami.gpu.surf_coh >= 1 (default, HM_KCOH != 0), IOSurface imports negotiated via NativeAdrenoAbiBoMapReply2
 //   (NativeAdrenoAbiMapKernelCoherent) delegate clean/invalidate to the kernel (NativeAdrenoAbiSubmitKernelCoherent),
 //   and CPU readback runs an IOSurfaceLock/Unlock round trip.
 // - Otherwise (userptr, unmatched imports, or HM_KCOH=0), the transport performs dc civac on the CPU: skipping

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="installer-token" content="__INSTALLER_TOKEN__">
-  <title>ios27-redfin Installer</title>
+  <title>NamiOS Installer</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">27</div>
         <div>
-          <h1>ios27-redfin Installer <span class="ver">v__INSTALLER_VERSION__</span></h1>
+          <h1>NamiOS Installer <span class="ver">v__INSTALLER_VERSION__</span></h1>
           <p class="subtitle">Google Pixel 5 (redfin) · iOS 27.3 (24C69) · Bring-Your-Own-Proprietary-Files Builder</p>
         </div>
       </div>
@@ -51,7 +51,7 @@
             <div class="drop-title">Drag &amp; drop files or folders here</div>
             <div class="drop-sub">
               Accepts <code>.ipsw</code>, Google Pixel 5 <code>redfin-*-factory-*.zip</code>, <code>vendor.img</code>,
-              <code>radio-*.img</code>, <code>ios27-redfin-oss-*.tar.gz</code>, <code>twrp-*-redfin.img</code>, <code>.pub</code> keys, or folders.
+              <code>radio-*.img</code>, <code>namios-oss-*.tar.gz</code>, <code>twrp-*-redfin.img</code>, <code>.pub</code> keys, or folders.
             </div>
             <div class="drop-actions">
               <label class="btn btn-primary" for="file-picker">Choose Files</label>
@@ -182,7 +182,7 @@
             </div>
           </details>
 
-          <button id="btn-build" class="btn btn-primary btn-lg" disabled>Build Flashable ios27-redfin Image</button>
+          <button id="btn-build" class="btn btn-primary btn-lg" disabled>Build Flashable NamiOS Image</button>
         </div>
 
         <!-- Live Build Progress & Console -->
@@ -263,12 +263,12 @@
     <div class="modal-card">
       <h3>Pack Clean Open-Source Release Bundle</h3>
       <p class="small muted">
-        Bundles ONLY compiled open-source <code>ios27-redfin</code> binaries (XNU kernel, boot shim, HakiosMetal, RedwoodAudio,
+        Bundles ONLY compiled open-source <code>NamiOS</code> binaries (XNU kernel, boot shim, NamiMetal, RedwoodAudio,
         shims, tools, and <code>pacstrip</code>) into a redistributable <code>.tar.gz</code>. Automatically rejects any proprietary file.
       </p>
       <label class="field">
         <span>Archive Filename (saved to Output Folder)</span>
-        <input id="oss-filename" type="text" value="ios27-redfin-oss.tar.gz">
+        <input id="oss-filename" type="text" value="namios-oss.tar.gz">
       </label>
       <div class="modal-actions">
         <button id="btn-oss-cancel" class="btn btn-ghost">Cancel</button>

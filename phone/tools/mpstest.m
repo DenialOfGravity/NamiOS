@@ -2,7 +2,7 @@
  * mpstest (GPU-43): MetalPerformanceShaders' network kernels, one at a time, against the same arithmetic on the CPU, on one plug-in
  * bundle loaded into this process alone. What a wrong Vision answer is made of. Nothing of the system is changed.
  *   mpstest [NAME-PART]           the tests whose name has it (all without); one line each, "ok" or "FAIL" with the worst error
- *   MPST_BUNDLE=PATH              the bundle (default /var/local/hmetal/lib/HakiosMetal.bundle); HM_* variables apply
+ *   MPST_BUNDLE=PATH              the bundle (default /System/Library/Extensions/NamiMetal.bundle); HM_* variables apply
  *   MPST_DUMP=DIR                 every compute function there as AIR bitcode (NAME-N.air), for air2nir on the build host
  */
 #import <Foundation/Foundation.h>
@@ -263,9 +263,9 @@ int main(int argc, char **argv)
 	@autoreleasepool {
 		if (argc > 1) only = argv[1];
 		setenv("HAKIOS_METAL_ALL", "1", 1);
-		NSBundle *b = [NSBundle bundleWithPath:@(getenv("MPST_BUNDLE") ?: "/var/local/hmetal/lib/HakiosMetal.bundle")];
+		NSBundle *b = [NSBundle bundleWithPath:@(getenv("MPST_BUNDLE") ?: "/System/Library/Extensions/NamiMetal.bundle")];
 		NSError *e = nil;
-		Class c = [b loadAndReturnError:&e] ? NSClassFromString(@"HakiosMetalDevice") : Nil;
+		Class c = [b loadAndReturnError:&e] ? NSClassFromString(@"NamiMetalDevice") : Nil;
 		io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAcceleratorES"));
 
 		if (c == Nil || s == IO_OBJECT_NULL) {

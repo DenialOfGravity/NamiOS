@@ -107,7 +107,7 @@ hm_caller(char *out, size_t size)
 		}
 		image = strrchr(info.dli_fname, '/');
 		image = image != NULL ? image + 1 : info.dli_fname;
-		if (strcmp(image, "HakiosMetal") == 0 || strcmp(image, "libobjc.A.dylib") == 0 ||
+		if (strcmp(image, "NamiMetal") == 0 || strcmp(image, "libobjc.A.dylib") == 0 ||
 		    strcmp(image, "CoreFoundation") == 0 || strcmp(image, "Foundation") == 0) {
 			continue;
 		}

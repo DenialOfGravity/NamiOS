@@ -295,7 +295,7 @@ class Agent:
         return self.req('phone ' + cmd, timeout)
 
     def dump(self, script, args):
-        # dropbear refuses a command over ~9000 bytes: gzip + base64 the script, short sysctl names
+        # dropbear refuses a command over ~9000 bytes: gzip + base64 the script
         lean = '\n'.join(l.strip() for l in script.splitlines() if l.strip() and not l.strip().startswith('#')) + '\n'
         b = base64.b64encode(gzip.compress(lean.encode(), 9, mtime=0)).decode()
         cmd = (f'echo {b} | {T} base64 -d | {T} zcat | /var/local/bin/dash -s -- ' +
@@ -342,8 +342,8 @@ class Agent:
         return rc
 
 
-SYSCTL_PREFIXES = ('kern.', 'vm.', 'debug.')
-SYSCTL_KEY_RE = re.compile(r'(?:kern|vm|debug)\.[A-Za-z0-9_.]+')
+SYSCTL_PREFIXES = ('nami.', 'kern.', 'vm.', 'debug.')
+SYSCTL_KEY_RE = re.compile(r'(?:nami|kern|vm|debug)\.[A-Za-z0-9_.]+')
 
 
 def is_sysctl_key(key):
@@ -386,7 +386,7 @@ class MockTransport:
 
     def sh(self, cmd, stdin=None, timeout=60):
         # Intercept `/var/local/bin/sctl` calls in mock mode
-        m_set = re.fullmatch(r'/var/local/bin/sctl\s+((?:kern|vm|debug)\.[A-Za-z0-9_.]+)\s+(-?(?:0x)?[0-9a-fA-F]+)', cmd.strip())
+        m_set = re.fullmatch(r'/var/local/bin/sctl\s+((?:nami|kern|vm|debug)\.[A-Za-z0-9_.]+)\s+(-?(?:0x)?[0-9a-fA-F]+)', cmd.strip())
         if m_set:
             sc = self._sysctls()
             old = sc.get(m_set.group(1))
@@ -478,25 +478,25 @@ def sysctl_names(m):
     for k in load_temp():
         if is_sysctl_key(k):
             names.add(k)
-    f = os.path.join(STATE, 'sysctl-names.txt')  # kern.sweet_* from xnu/patches (state.py names)
+    f = os.path.join(STATE, 'sysctl-names.txt')  # extra sysctl names, one per line
     if os.path.exists(f):
         names |= {x.strip() for x in open(f) if x.strip()}
     return sorted(names)
 
 
-def dump_args(m, short=False):
+def dump_args(m):
     args = []
     mg = (m or {}).get('managed') or DEFAULT_MANAGED
     for g in mg.get('nohash', []):
         args += ['-x', g]
     for n in sysctl_names(m):
-        args += ['-n', n[len('kern.sweet_'):] if short and n.startswith('kern.sweet_') else n]
+        args += ['-n', n]
     return args
 
 
 def take_dump(m, tp):
     script = sweetstate_script(m)
-    text = tp.dump(script, dump_args(m, short=tp.name == 'agent'))
+    text = tp.dump(script, dump_args(m))
     return text
 
 
@@ -1407,7 +1407,7 @@ def cmd_adopt(d, a, base=None):
             m['flashed'] = cur['flashed']
     except SystemExit:
         pass
-    # sysctls: the boot conf on the phone, the rest of the readable kern.sweet_* as runtime expectations
+    # sysctls: the boot conf on the phone, the rest of the readable nami.* as runtime expectations
     c = d.content.get('/var/local/sweet-sysctl.conf')
     conf = parse_sysctl_conf(c[1].decode(errors='replace')) if c else {}
     m['sysctl'] = conf
@@ -1668,7 +1668,7 @@ def cmd_set(m, tp, key, value, by):
     temp = load_temp()
     if key.startswith(SYSCTL_PREFIXES):
         if not is_sysctl_key(key) or not re.fullmatch(r'-?(0x)?[0-9a-fA-F]+', value):
-            die('KEY (kern|vm|debug).NAME, VALUE an integer')
+            die('KEY (nami|kern|vm|debug).NAME, VALUE an integer')
         orig = m.get('sysctl', {}).get(key, m.get('sysctl_expect', {}).get(key))
         if orig is None and key in temp and temp[key].get('orig') is not None:
             orig = temp[key]['orig']
@@ -1686,7 +1686,7 @@ def cmd_set(m, tp, key, value, by):
         path, _, var = key.partition(':')
         f = next((x for x in m.get('flag', []) if x['path'] == path), None)
         if not f or 'content' not in f or not var:
-            die('KEY: (kern|vm|debug).NAME or /var/local/FLAGFILE:VAR (a KEY=VALUE line of a flag file in the manifest)')
+            die('KEY: (nami|kern|vm|debug).NAME or /var/local/FLAGFILE:VAR (a KEY=VALUE line of a flag file in the manifest)')
         check_writable(m, path)
         orig = None
         for tok in f['content'].split():
@@ -1862,7 +1862,7 @@ def summary(m):
         h = e.get('sha256', '')[:12]
         out.append(f"{e['path']:58} {tag}{'  ' + h if h else ''}")
     if m.get('sysctl'):
-        out.append('sysctl (boot) ' + ', '.join(f'{k.replace("kern.sweet_", "")} {v}' for k, v in m['sysctl'].items()))
+        out.append('sysctl (boot) ' + ', '.join(f'{k.removeprefix("nami.")} {v}' for k, v in m['sysctl'].items()))
     unk = [f['path'] for f in m.get('file', []) + m.get('bundle', []) if f.get('source') == 'unknown']
     if unk:
         out.append(f'unknown provenance ({len(unk)}): ' + ', '.join(unk))
@@ -2512,7 +2512,7 @@ def cmd_overlay(argv):
                         die(f'{var}: secret-class key refused')
                     delta.setdefault('flags_kv', {})[a.key] = {'value': a.value, 'restart': rst}
                 else:
-                    die('KEY must be (kern|vm|debug).NAME or /var/local/FLAG:VAR')
+                    die('KEY must be (nami|kern|vm|debug).NAME or /var/local/FLAG:VAR')
 
         with palock.broker_lock():
             others = load_all_overlays(include_suspended=False)

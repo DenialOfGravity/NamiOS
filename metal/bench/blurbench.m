@@ -8,7 +8,7 @@
  * wallpaper blur does. HMB_BUNDLE=PATH picks the driver bundle, HM_* its switches, so one build can be held against
  * another without touching backboardd. Private render targets are compressed when HM_UBWC_RT=1 (set here by default, as
  * backboardd runs). Every line carries an FNV-1a checksum of the drawn pixels: a faster variant must print the same one.
- *   BLUR taps dir us_min us_med  cycles/px  sum=...  [counter deltas per pixel, when kern.sweet_gpuperf_sel is set]
+ *   BLUR taps dir us_min us_med  cycles/px  sum=...  [counter deltas per pixel, when nami.gpu.gpuperf_sel is set]
  * --taps 0 is the glass chain's variable_blur_downsample instead: a BGRA8 W x H source (--size 576x896 as on the home
  * screen; compressed or, with HM_UBWC_RT=0, linear) into one of half the size.
  * --taps 104, 106, 108, 202, 204: downsample_4, _6, _8 and downsample_blur_2, _4 (GPU-33) into a quarter (202: half) of the size.
@@ -42,14 +42,13 @@ static int cmp_d(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-/* kern.sweet_gpuperf: "GROUP:countable@slot=value ..." (cumulative) */
+/* nami.gpu.gpuperf: "GROUP:countable@slot=value ..." (cumulative) */
 struct ctr { char name[24]; uint64_t v; };
 static int counters(struct ctr *c, int max)
 {
 	char buf[4096];
 	size_t len = sizeof(buf) - 1;
-	if (sysctlbyname("nami.gpu.gpuperf", buf, &len, NULL, 0) != 0 &&
-	    sysctlbyname("kern.sweet_gpuperf", buf, &len, NULL, 0) != 0)
+	if (sysctlbyname("nami.gpu.gpuperf", buf, &len, NULL, 0) != 0)
 		return 0;
 	buf[len < sizeof(buf) ? len : sizeof(buf) - 1] = 0;
 	int n = 0;

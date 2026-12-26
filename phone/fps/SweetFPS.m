@@ -1,5 +1,5 @@
 /*
- * SweetFPS.dylib (DSP-02, ported from ios-redfin phone/fps/SweetFPS.m):
+ * NamiFPS.dylib (DSP-02, ported from ios-redfin phone/fps/SweetFPS.m):
  * Rewrites UIKit / app 60 fps CADisplayLink requests onto Pixel 5's 90 Hz display heartbeat on iOS 27.3.
  *
  * Why this exists:

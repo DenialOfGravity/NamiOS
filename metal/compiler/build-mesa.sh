@@ -1,15 +1,15 @@
 #!/bin/bash
 # Mesa 25.0.7 with hakios' AIR front end, twice: for this build host (the host tests' `make test MESA=1` and the
-# fixtures' ir3_compiler) and for iOS 16 arm64 (the compiler that phone/hmetal/build.sh MESA=1 links into
+# fixtures' ir3_compiler) and for iOS 16 arm64 (the compiler that metal/build.sh MESA=1 links into
 # libhakios-metal.a and the probe). Only the static libraries hakios-metal links are built (tools/kernels.mk
 # MESA_ARCHIVE_PATHS + src/compiler/air/libair.a), plus the host's ir3_compiler; no driver, no dylib.
 #
-#   phone/hmetal/mesa/build-mesa.sh WORK TARBALL      (normally from tools/agent/localbuild build.sh build_hmesa)
+#   metal/compiler/build-mesa.sh WORK TARBALL      (normally from tools/agent/localbuild build.sh build_hmesa)
 #
 # WORK keeps everything between runs (incremental): src-host/, src-ios/ (the tarball unpacked and patched; re-made
 # only when the patches here change), build-host/, build-ios/ (meson), libdrm/ (host only: gallium freedreno's
 # configure wants libdrm_freedreno, which the build host may not have; a static one is built here), and
-# WORK/hmesa.env: MESA_SRC MESA_BUILD IOS_MESA_SRC IOS_MESA_BUILD for phone/hmetal/build.sh.
+# WORK/hmesa.env: MESA_SRC MESA_BUILD IOS_MESA_SRC IOS_MESA_BUILD for metal/build.sh.
 # Patches (this directory; hakios-xnu-kernel 2631f5d tools/mesa, MIT): host = air-*.patch + ir3-*.patch (as hakios'
 # tools/air/mk-host.sh) + glibc-call-once.py; iOS = every *.patch + hakios-drm/ (as hakios' tools/mk-mesa.sh), the
 # AIR front end air/ copied to src/compiler/air in both.

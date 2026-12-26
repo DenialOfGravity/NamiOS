@@ -1,11 +1,11 @@
-// (GPU-10) Zero-idle-cost binary per-call frame capture ring in HakiosMetal.
+// (GPU-10) Zero-idle-cost binary per-call frame capture ring in NamiMetal.
 //
 // Idle overhead:
 // - Every API/encode hot path checks framecap::active() -> single relaxed atomic<bool> load.
 // - Trigger polling (pollTriggerOnCommit) runs at most once per 200ms on commit boundaries when
 //   HM_FRAMECAP != "0", stat()'ing HM_FRAMECAP_TRIGGER (default /var/tmp/hm-framecap-go).
 // - When armed for N frames, captures ordered API calls, CPU durations, RB_DONE_TS GPU timestamps,
-//   per-draw CP_REG_TO_MEM counter deltas, pushed constants, and HakiosMetal lowering metadata,
+//   per-draw CP_REG_TO_MEM counter deltas, pushed constants, and NamiMetal lowering metadata,
 //   flushing an atomic .hmcap binary file under HM_FRAMECAP_DIR (default /var/tmp).
 #pragma once
 

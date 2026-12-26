@@ -49,7 +49,7 @@
 #include <cstdlib>
 namespace { struct EnableListingsForTest { EnableListingsForTest() { setenv("HAKIOS_METAL_LISTING", "1", 0); } } gEnableListingsForTest; }
 
-// (redfin) A620 compiler fixtures (tests/fixtures/a620/, phone/hmetal/mesa/gen-fixtures.sh)
+// (redfin) A620 compiler fixtures (tests/fixtures/a620/, metal/compiler/gen-fixtures.sh)
 #define FIX(n) (::hakios::metal::kernels::a620::n)
 
 using namespace hakios::metal;

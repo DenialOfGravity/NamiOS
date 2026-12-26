@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Send commands to the phone's command server (bsd/dev/sweet_usb.c, udp 192.168.7.2:5141)
+"""Send commands to the phone's command server (bsd/dev/nami/qcom/sweet_usb.c, udp 192.168.7.2:5141)
 and show the results from the live log (udp 5140).
 
-  tools/flame-cmd.py 'r 0x15000020 3'            one poke line (see bsd/dev/sweet_poke.c)
+  tools/flame-cmd.py 'r 0x15000020 3'            one poke line (see bsd/dev/nami/core/sweet_poke.c)
   tools/flame-cmd.py -f tools/poke/X.txt         a poke script file
   tools/flame-cmd.py reboot                      PSCI reset into fastboot
   tools/flame-cmd.py --wait 5 ...                listen longer for the results

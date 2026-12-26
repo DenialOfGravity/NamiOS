@@ -31,7 +31,8 @@ every command is in docs/tools.md; this file has the details that don't fit ther
 - `pa27 snap [--drift]` reads the sysctls listed in pa-snap.sysctls and shows temp overrides + the last state diff counts.
   Its first lines are the Metal driver per process: `FALLBACK: NAME -> SweetMetal2 for AGE: REASON` for each process
   the hakios-metal dispatcher tripped, or `metal: all on hm`.
-- `pa fallback [clear PROC...|clear all|test PROC]` (ws-hm-fallback, 2026-11-19): the dispatcher's trip markers with
+- `pa27 fallback [clear PROC...|clear all|test PROC]`: history since SYS-10, which removed the dispatcher and SweetMetal2 (every
+  process runs NamiMetal, with nothing to fall back to); it only shows and clears what older builds left. It read the trip markers with
   their reasons (MARKER.why, /var/local/hmetal/trips/NAME.why), the hm build (from the journal's `pa27 put` lines), fallback.log.
   `clear` deletes the trip marker (the owner allows clearing to return to the newest driver) and restarts the process
   once on purpose. `test PROC` arms /var/local/hmetal/trip-test: the next start trips with reason "test".

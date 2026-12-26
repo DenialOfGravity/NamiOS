@@ -294,7 +294,7 @@ static Boolean bb_first_read, bb_first_write;
 static UInt64 bb_starts;
 
 /*
- * Stage 4 (flags 4, 5): /dev/redwood-voice (xnu 1091, bsd/dev/sweet_voicedev.c; a copy of its interface, which must
+ * Stage 4 (flags 4, 5): /dev/redwood-voice (xnu 1091, bsd/dev/nami/core/sweet_voicedev.c; a copy of its interface, which must
  * stay byte for byte the same). One opener at a time; node uid/gid 501 mode 0660 (mediaserverd runs as mobile; root
  * may open it too). read(): whole 10 ms frames only (a buffer under one frame: EINVAL), O_NONBLOCK: EAGAIN when none,
  * 0 without a call. write(): any even count, never blocks (over 200 ms queued: dropped by the kernel).
@@ -1814,7 +1814,7 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 /*
  * What iOS plays on the actuator -- the haptics: the system's feedbacks and the ringer's vibration,
  * CoreHaptics' patterns, UIKit's feedbacks, as waveforms of one channel -- goes to the kernel's motor
- * driver (/dev/redwood-haptic, bsd/dev/sweet_audio.c, xnu 0914), which turns each write's peak into a
+ * driver (/dev/redwood-haptic, bsd/dev/nami/core/sweet_audio.c, xnu 0914), which turns each write's peak into a
  * DRV2624 drive level. (iOS plays on this device at all only because the device tree says the phone's
  * haptics are "closed-loop": see mkadt.py.)
  *

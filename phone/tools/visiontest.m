@@ -56,7 +56,7 @@ static CGImageRef picture(void)
 int main(int argc, char **argv)
 {
 	int rounds = argc > 1 ? atoi(argv[1]) : 1;
-	setprogname(getenv("VISIONTEST_NAME") ?: "Calculator");   /* a name HakiosMetal shows the device to (HM_SHOWN) */
+	setprogname(getenv("VISIONTEST_NAME") ?: "Calculator");   /* a name NamiMetal shows the device to (HM_SHOWN) */
 	@autoreleasepool {
 		/* this driver, not the installed one: Metal asks the runtime for the class by name, the first image with it answers */
 		if (getenv("VISIONTEST_BUNDLE") && ![[NSBundle bundleWithPath:@(getenv("VISIONTEST_BUNDLE"))] load]) return fprintf(stderr, "no bundle\n"), 1;

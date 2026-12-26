@@ -13,11 +13,11 @@
 | Related | DSP-08, DSP-07, GPU-18, GPU-26, GPU-47, `docs/gpu-driver-audit-2026-12.md` |
 | Learnings | `display` (L10, L14, L15), `perf`, `tooling` |
 | Visual check | no |
-| Kernel changes | commits on `task/DSP-18` in `xnu/src` (`iokit/Kernel/arm/SweetFramebuffer.cpp`: `AppleCLCD::frameInfo`, IOMFB sel 73/74; `bsd/dev/sweet_fb_sysctl.c`) |
+| Kernel changes | commits on `task/DSP-18` in `xnu/src` (`iokit/Kernel/arm/nami/SweetFramebuffer.cpp`: `AppleCLCD::frameInfo`, IOMFB sel 73/74; `bsd/dev/nami/core/sweet_fb_sysctl.c`) |
 
 ## Problem
 
-> **2026-12-25 audit note (`docs/gpu-driver-audit-2026-12.md`):** This task predates `GPU-26` (`cf01e2e`, `display` L28), which enabled `kern.sweet_frame_info = 51` and `kern.sweet_frame_info_shift_us = 2500` by default in `SweetFramebuffer.cpp:3934-3936` paired with `backboardd:CA_DISABLE_THROTTLE=1` (`OPT[216]`). However, `state/redfin.toml:644-712` drifted and omitted `CA_DISABLE_THROTTLE=1` (causing `hitch3+` / `4+v` regressions). **`GPU-47` now tracks restoring `CA_DISABLE_THROTTLE=1` in `state/redfin.toml` and re-verifying pacing** — re-check whether `DSP-18` should be closed once `GPU-47` lands.
+> **2026-12-25 audit note (`docs/gpu-driver-audit-2026-12.md`):** This task predates `GPU-26` (`cf01e2e`, `display` L28), which enabled `nami.display.frame_info = 51` and `nami.display.frame_info_shift_us = 2500` by default in `SweetFramebuffer.cpp:3934-3936` paired with `backboardd:CA_DISABLE_THROTTLE=1` (`OPT[216]`). However, `state/redfin.toml:644-712` drifted and omitted `CA_DISABLE_THROTTLE=1` (causing `hitch3+` / `4+v` regressions). **`GPU-47` now tracks restoring `CA_DISABLE_THROTTLE=1` in `state/redfin.toml` and re-verifying pacing** — re-check whether `DSP-18` should be closed once `GPU-47` lands.
 
 DSP-08 step 5 built per-frame timestamps for CoreAnimation, and they work mechanically. They stay **off by default**
 because CA paced animations worse with them, not because they are broken. They can come back once that is
@@ -26,11 +26,11 @@ understood.
 What exists (main, see display L14):
 - IOMFB sel 74 offers CA's 9 frame-info keys (mode 0, async notification). backboardd then registers notification
   type 3 and enables mask 0x1ff through sel 73.
-- With `kern.sweet_frame_info` bit 2, each direct-scanout latch sends `[mask 1, swap id, Presentation_time]`.
+- With `nami.display.frame_info` bit 2, each direct-scanout latch sends `[mask 1, swap id, Presentation_time]`.
   Presentation_time is the panel TE edge, derived from the DSP-08 IRQ. CA's `frame_info_callback` passes it to
   `IOMFBDisplay::add_timing`.
-- Live knobs, no reboot needed: `kern.sweet_frame_info` (default 1 = keys offered, no sends; 3 = sends; 7 = sends
-  with TE = the first TE after the flush) and `kern.sweet_frame_info_shift_us` (a signed phase offset). The
+- Live knobs, no reboot needed: `nami.display.frame_info` (default 1 = keys offered, no sends; 3 = sends; 7 = sends
+  with TE = the first TE after the flush) and `nami.display.frame_info_shift_us` (a signed phase offset). The
   `SWEET FINFO 5s` klog line counts what was sent.
 
 What was measured (display L15, r27-142/143):
@@ -50,7 +50,7 @@ and close.
 ## Steps
 
 1. Read display L10, L14, L15 and DSP-08's result log. Reproduce the A/B on the current image (IRQ tick default on):
-   `kern.sweet_frame_info` 1 vs 3, `transition-bench.py --rounds 3`, interleaved, at least 2x each. Hold a perf
+   `nami.display.frame_info` 1 vs 3, `transition-bench.py --rounds 3`, interleaved, at least 2x each. Hold a perf
    lease and set the knob back to 1 when done. Watch for the stale "left at N" message from `pa27 revert` (tooling).
 2. Reverse engineer what `CA::WindowServer::IOMFBServer::frame_info_callback` (QuartzCore 24C69 0x184342cc0) does
    per frame beyond `add_timing`: `forward_frame_info_callback`, `collect_gpu_data`, `set_throttle_reason` /

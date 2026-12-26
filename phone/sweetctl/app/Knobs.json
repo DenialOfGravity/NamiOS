@@ -3,7 +3,7 @@
  "sections": [
   {
    "title": "FPS overlay",
-   "footer": "Drawn by SweetFPS.dylib. Changes show at once. FPS 'fb' = frames that reached the panel (kernel 1060); 'dl' = an estimate from a display link on older kernels.",
+   "footer": "Drawn by NamiFPS.dylib. Changes show at once. FPS 'fb' = frames that reached the panel (kernel 1060); 'dl' = an estimate from a display link on older kernels.",
    "knobs": [
     {
      "id": "hud.on",
@@ -1070,7 +1070,7 @@
   },
   {
    "title": "Metal (hakios-metal)",
-   "footer": "ws-hm-int10 switches in /var/local/hmetal/env (sweetctl writes a new file then renames it; first change backs it up to env.pre-sweetctl). 'Reset/unset' = the build's compiled default. Nothing applies until 'Apply (restart backboardd)'. Test one group at a time.",
+   "footer": "ws-hm-int10 switches in /var/local/hmetal/env (namictl writes a new file then renames it; first change backs it up to env.pre-sweetctl). 'Reset/unset' = the build's compiled default. Nothing applies until 'Apply (restart backboardd)'. Test one group at a time.",
    "knobs": [
     {
      "id": "hm.cull",

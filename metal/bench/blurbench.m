@@ -101,11 +101,11 @@ int main(int argc, char **argv)
 			mkdir("/var/local/scratch/blurbench-cache", 0777);
 			setenv("HAKIOS_METAL_CACHE", "/var/local/scratch/blurbench-cache", 1);
 		}
-		const char *bp = getenv("HMB_BUNDLE") ? getenv("HMB_BUNDLE") : "/System/Library/Extensions/HakiosMetal.bundle";
+		const char *bp = getenv("HMB_BUNDLE") ? getenv("HMB_BUNDLE") : "/System/Library/Extensions/NamiMetal.bundle";
 		NSError *err = nil;
 		NSBundle *bundle = [NSBundle bundleWithPath:@(bp)];
 		if (![bundle loadAndReturnError:&err]) { printf("blurbench: %s: %s\n", bp, err.description.UTF8String); return 1; }
-		Class cls = NSClassFromString(@"HakiosMetalDevice");
+		Class cls = NSClassFromString(@"NamiMetalDevice");
 		io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOAcceleratorES"));
 		id<MTLDevice> dev = [[cls alloc] initWithAcceleratorPort:svc];
 		if (!dev) { printf("blurbench: no device\n"); return 1; }

@@ -1,5 +1,5 @@
 /*
- * hm_env_test.c — host unit tests for HakiosMetal.bundle's standalone
+ * hm_env_test.c — host unit tests for NamiMetal.bundle's standalone
  * HMPluginEnv loader (plugin/hm_env_parse.h).
  */
 #define _GNU_SOURCE

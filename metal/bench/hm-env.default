@@ -1,6 +1,6 @@
-# /var/local/hmetal/env (GPU-36 / GPU-04): read by HakiosMetal.bundle (HMPluginEnv) in every HakiosMetal process.
+# /var/local/hmetal/env (GPU-36 / GPU-04): read by NamiMetal.bundle (HMPluginEnv) in every NamiMetal process.
 # KEY=V             backboardd only
-# *:KEY=V           every HakiosMetal process (backboardd too)
+# *:KEY=V           every NamiMetal process (backboardd too)
 # NAME[,NAME2]:KEY=V process NAME (getprogname)
 # Proven global features are compiled defaults since GPU-36 (HM_CULL=2, HM_DEADFILL=2, HM_PLUG_FAST=1,
 # HM_DRAW_SKIP=all, HM_NOUC=1, HM_XR_REUSE=1, HM_BLEND_OPT=1, HM_PASS_FLUSH=lazy, HM_PASS_STATIC=1,

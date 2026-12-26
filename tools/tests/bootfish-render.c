@@ -1,7 +1,7 @@
 /* Draws the kernel's boot fish on the PC: cc -o t tools/tests/bootfish-render.c && ./t OUTDIR -> frame0..3.ppm */
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../xnu/src/bsd/dev/sweet_bootfish_art.h"
+#include "../../xnu/src/bsd/dev/nami/core/sweet_bootfish_art.h"
 int main(int argc, char **argv)
 {
 	uint32_t *fb = malloc(1080 * 2340 * 4);

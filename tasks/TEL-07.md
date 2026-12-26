@@ -57,7 +57,7 @@ In airplane mode with Wi-Fi on, a call goes out and comes in over Wi-Fi, with so
 
 ## Done when
 
-- In airplane mode with Wi-Fi on, IMSA says registered over Wi-Fi (`kern.sweet_ims_state`: registration 2 over 0): verified (driver).
+- In airplane mode with Wi-Fi on, IMSA says registered over Wi-Fi (`nami.net.ims_state`: registration 2 over 0): verified (driver).
 - iOS places and receives a call there: verified (userland).
 - The owner hears both directions on such a call: human-verified.
 - VoLTE calls, SMS and mobile data still work.

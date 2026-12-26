@@ -1,6 +1,6 @@
 /*
  * heic_vt.c — Route CMPhoto HEIC decoding through VideoToolbox software decompression instead of
- * VideoToolbox's tile decoder on iOS 27.3 (24C69). Linked into SweetFPS.dylib (injected into @ui).
+ * VideoToolbox's tile decoder on iOS 27.3 (24C69). Linked into NamiFPS.dylib (injected into @ui).
  *
  * Adapted from HakiOS `darwin/userland/heic_vt.c` (OOSEX GANG,
  * https://github.com/oosexgang/hakios-xnu-kernel).

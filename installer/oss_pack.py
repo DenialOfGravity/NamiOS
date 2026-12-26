@@ -1,7 +1,7 @@
 """Open-source NamiOS build pack resolver and packager (`pack-oss`).
 
 Strictly packages ONLY open-source artifacts compiled from this repository
-(XNU kernel, boot shim, HakiosMetal, RedwoodAudio, SweetHaptics, SweetFPS,
+(XNU kernel, boot shim, NamiMetal, RedwoodAudio, NamiHaptics, NamiFPS,
 ios27-shims, bluetool, dash/dropbear/toybox/debug tools, and pacstrip).
 
 Mechanically refuses to include ANY proprietary Apple, Google, or Qualcomm file

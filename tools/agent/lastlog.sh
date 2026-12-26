@@ -1,7 +1,7 @@
 #!/bin/bash
 pa() { "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
 # lastlog.sh [--current] [--lines N]: the previous boot's klog from the reset-surviving copy in the alt_ramoops
-# carve-out (xnu 1311 stall-det, LASTLOG: 0xb8241000, two 2 MB slots, bsd/dev/sweet_ufs.c).
+# carve-out (xnu 1311 stall-det, LASTLOG: 0xb8241000, two 2 MB slots, bsd/dev/nami/qcom/sweet_ufs.c).
 # The running kernel names the previous slot in nami.ufs.lastlog; this reads its header and ring from
 # /dev/pmem via SSH /var/local/bin/pmem-dump (as klog.py), unwraps it and writes
 # logs/lastlog-<date>.txt, then prints the last N (60) lines and every "SWEET STALL" line.

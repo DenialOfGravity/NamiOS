@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""framecap.py (GPU-10) -- Parse and analyze HakiosMetal binary per-call frame captures (.hmcap).
+"""framecap.py (GPU-10) -- Parse and analyze NamiMetal binary per-call frame captures (.hmcap).
 
 Usage:
   framecap.py CAPTURE.hmcap [--ir3 IR3SWEEP.tsv] [--perfetto OUT.json] [--json OUT.json]
@@ -868,7 +868,7 @@ def print_report(cap: Capture, analysis: Dict[str, Any], ir3_loaded: bool, args:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Analyze HakiosMetal per-call binary capture (.hmcap)")
+    ap = argparse.ArgumentParser(description="Analyze NamiMetal per-call binary capture (.hmcap)")
     ap.add_argument("capture", help="Input .hmcap file")
     ap.add_argument("--ir3", help="Optional ir3sweep --tsv file to join shader stats")
     ap.add_argument("--perfetto", help="Write Perfetto/Chrome Trace Event JSON to this path")

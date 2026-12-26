@@ -5,8 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
-#include "iokit/Kernel/arm/SweetBatteryModel.h"
-#include "bsd/dev/sweet_charge_model.h"
+#include "iokit/Kernel/arm/nami/SweetBatteryModel.h"
+#include "bsd/dev/nami/periph/sweet_charge_model.h"
 using namespace sweetbatt;
 
 static int failures;

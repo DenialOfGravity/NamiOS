@@ -3,7 +3,7 @@
 #   libhakios-metal.a      the core (metal/core) + the NativeAdreno transport (metal/transport)
 #   hakios-metal-probe     on-phone probe (metal/tools/probe.cpp) on that transport, signed ad hoc
 #   hmetal-host-tests.txt  the host tests' summary (a620), run first: a red host suite stops the build
-#   bench/                 hmbench, blurbench, hmbench.metallib, HakiosMetal.bundle (metal/bench/build.sh)
+#   bench/                 hmbench, blurbench, hmbench.metallib, NamiMetal.bundle (metal/bench/build.sh)
 #
 #   metal/build.sh              (WSL local build: tools/agent/localbuild sets up ios-cc; or on a Mac)
 #   HMETAL_HOST_TESTS=0 metal/build.sh   skip the host tests
@@ -125,7 +125,7 @@ AR=${AR:-$(command -v llvm-ar || echo ar)}
 [ -f "$OUT/hakios-metal-probe" ] || exit 1
 strip -x "$OUT/hakios-metal-probe" 2>/dev/null || true
 sign_adhoc "$OUT/hakios-metal-probe" || true
-# 4. the bundle & benchmarks (bench/build.sh: hmbench, blurbench, hmbench.metallib, HakiosMetal.bundle); HMETAL_BENCH=0 skips
+# 4. the bundle & benchmarks (bench/build.sh: hmbench, blurbench, hmbench.metallib, NamiMetal.bundle); HMETAL_BENCH=0 skips
 [ "${HMETAL_BENCH:-1}" = 0 ] || IOS_CC="$CC" HMB_LIBS="$LIBS" sh bench/build.sh
 (cd "$OUT" && shasum -a 256 libhakios-metal.a hakios-metal-probe 2>/dev/null || sha256sum libhakios-metal.a hakios-metal-probe) > "$OUT/SHA256SUMS"
 echo "MESA=${MESA:-} ${MESA:+(the in-process compiler: $IOS_MESA_BUILD)}" > "$OUT/MESA.txt"

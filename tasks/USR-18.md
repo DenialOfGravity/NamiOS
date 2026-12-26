@@ -9,7 +9,7 @@
 | Value / complexity | 4/5 (cuts the 2–4 min post-boot 50–73% A55 E-core CPU storm and 80–84 °C thermal level 2 throttling caused by stock daemons retrying missing/stubbed Apple hardware, IOKit, Gestalt, or cloud/FairPlay services, improving early-boot responsiveness and battery life) / 3/5 |
 | Phone use | medium (cold-boot `oslog` / `sweet-cpu` / `klog` profiling of top post-boot daemons, iterative kernel/DT/IOKit/shim fixes, cold-boot A/B comparison of cumulative daemon CPU and peak temperature) |
 | Owner needed | no (unless any fix would require a stock iOS userland change, which requires explicit owner approval) |
-| Depends on | `SYS-09` (done — `sweetfpcd` 5 s storm removed so Apple daemons are now cleanly isolated), `GPU-56` (done) |
+| Depends on | `SYS-09` (done — `namifpcd` 5 s storm removed so Apple daemons are now cleanly isolated), `GPU-56` (done) |
 | Related | `USR-17`, `USR-13`, `KRN-19`, `KRN-20`, `PWR-03` |
 | Learnings | `userland`, `perf`, `stability`, `swfp`, `power` |
 | Visual check | no |
@@ -17,7 +17,7 @@
 
 ## Problem
 
-Cold-boot CPU profiling on `r27-sys09-2` (`t = 0..330 s`, after `GPU-56` shader caching and the `SYS-09` `sweetfpcd` fix) shows that while steady-state idle settles to **~5.1% CPU / 48.4 °C**, the first **3–4 minutes after boot** saturate all 6 Cortex-A55 E-cores at **50–73% busy**, driving the SoC to **83.3 °C (thermal level 2, capping the 2 A76 P-cores to 1.8 GHz)** and degrading early-boot keyboard/Spotlight/wallpaper responsiveness.
+Cold-boot CPU profiling on `r27-sys09-2` (`t = 0..330 s`, after `GPU-56` shader caching and the `SYS-09` `namifpcd` fix) shows that while steady-state idle settles to **~5.1% CPU / 48.4 °C**, the first **3–4 minutes after boot** saturate all 6 Cortex-A55 E-cores at **50–73% busy**, driving the SoC to **83.3 °C (thermal level 2, capping the 2 A76 P-cores to 1.8 GHz)** and degrading early-boot keyboard/Spotlight/wallpaper responsiveness.
 
 Top cumulative CPU consumers observed during `t = 0..330 s` on `r27-sys09-2`:
 - `nsurlsessiond`: **71.5 s**

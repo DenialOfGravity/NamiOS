@@ -1,8 +1,8 @@
 # redfin27-mcp
 
-Linux-native OAuth 2.1 Streamable HTTP MCP server for `ios27-redfin` (Pixel 5 iOS 27.3 bring-up).
+Linux-native OAuth 2.1 Streamable HTTP MCP server for NamiOS (repo `~/ios27-redfin`; Pixel 5 iOS 27.3 bring-up).
 
-Intended for **remote agents** (e.g. Claude web, Gemini web, remote CLI harnesses) to work on `ios27-redfin`
+Intended for **remote agents** (e.g. Claude web, Gemini web, remote CLI harnesses) to work on NamiOS
 through `pa27` (`~/bin/pa27`), `ctx27` (`~/bin/ctx27`), sandboxed repo/worktree/data file access, screenshots,
 and restart-safe background jobs. Local agents running inside WSL should call `pa27`, `ctx27`, `git`, and repo
 tools directly instead of going through MCP.

@@ -17,7 +17,7 @@
 
 ## Problem
 
-`devices/redfin/device.conf` lists `nfc = works` at the **driver** level only (`sweet_nfc + SweetNFC`, ST54J probed over SE7 I2C, NCI `0x20`, fw `0x02037831`, `CORE_INIT ok`, `kern.sweet_nfc_id=4`).
+`devices/redfin/device.conf` lists `nfc = works` at the **driver** level only (`sweet_nfc + SweetNFC`, ST54J probed over SE7 I2C, NCI `0x20`, fw `0x02037831`, `CORE_INIT ok`, `nami.input.nfc_id=4`).
 There are **zero** iOS-side `nfcd` / `NearField` learnings or verified tag reads yet.
 
 Full decompilation of iOS 27.3 `nfcd` (`nfcd-372.6`, 6,665 fns) and `NearField` (2,844 fns) under `~/redfin27-work/re/{nfcd,nearfield}/ANALYSIS.md` surfaced key prerequisites:

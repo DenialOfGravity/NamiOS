@@ -27,7 +27,7 @@ Edits, in the order they were made on the phone:
      PWR-02 because it respawned without the other's database) are in again: Settings > Battery's usage card needs them.
   7. USR-13: com.apple.fairplayd.H2 kept (gated on PathState /private/var/local/fw/fairplay27.bin) and
      org.iosonpixel.sapd added (gated on PathState /var/local/sapd/sapd-ios.real) so unconfigured roots stay idle.
-  8. STR-01: org.iosonpixel.sweetfpw added (phone/store/sweetfpcd auto-decrypts FairPlay App Store
+  8. STR-01: org.iosonpixel.sweetfpw added (phone/store/namifpcd auto-decrypts FairPlay App Store
      installs under /var/containers/Bundle/Application; exits 2 until /var/local/lib/sweetfp/cred.bin exists,
      KeepAlive retries). Deployed live to /var/local/dsc-alt/launchd.plist (the sweetdsc=6 root launchd reads).
 
@@ -84,7 +84,7 @@ SAPD_JOB = {
     'StandardOutPath': '/var/local/sapd/sapd.log',
     'StandardErrorPath': '/var/local/sapd/sapd.log',
 }
-# STR-01: auto-decrypt FairPlay App Store installs (phone/store/sweetfpcd).
+# STR-01: auto-decrypt FairPlay App Store installs (phone/store/namifpcd).
 # Exits 2 while /var/local/lib/sweetfp/cred.bin is absent, so KeepAlive retries
 # until the owner's key is deployed; RunAtLoad + SuccessfulExit:false mirrors
 # sapd (iOS 27.3 launchd ignores KeepAlive.PathState without RunAtLoad).

@@ -1,6 +1,6 @@
 /*
  * Boot screen: a still picture. Loading takes under a second; what follows is XNU starting, which keeps its
- * text off the screen (kBootFlagsSweetQuiet) and makes the fish swim (xnu/src/bsd/dev/sweet_bootfish.c, same place
+ * text off the screen (kBootFlagsSweetQuiet) and makes the fish swim (xnu/src/bsd/dev/nami/core/sweet_bootfish.c, same place
  * and glyphs) until iOS draws its first frame.
  */
 #include "bootscreen.h"

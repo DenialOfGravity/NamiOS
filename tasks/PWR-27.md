@@ -32,9 +32,9 @@ with smoothness unchanged.
 
 ## Done when
 
-- [ ] votes acknowledged past message 4096 (driver)
-- [ ] `kern.apfs_push_stats` missed 0 in modes 4 and 2, and a walk several times shorter (driver)
-- [ ] Home paging pacing the same with a 250 and a 1000 ms boost (`leg-ab.py`)
+- [x] votes acknowledged past message 4096 (driver)
+- [x] `kern.apfs_push_stats` missed 0 in modes 4 and 2, and a walk several times shorter (driver)
+- [x] Home paging pacing the same with a 250 and a 1000 ms boost (`leg-ab.py`)
 
 ## Stop and report if
 

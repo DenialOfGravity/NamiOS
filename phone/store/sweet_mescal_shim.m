@@ -87,6 +87,7 @@ static bool sf_fix_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_s
 static bool amd_fix_enabled(void) { return flag_on("/var/local/scratch/sapd/force_amd_slot2"); }
 static bool cansave_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_cansave"); }
 static bool pat_fix_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_pat_fix"); }
+static bool kbsync_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_kbsync"); }
 static bool auto_promote_enabled(void) { return !flag_on("/var/local/scratch/sapd/no_auto_promote"); }
 static bool promote_from_idms_enabled(void) {
     if (!auto_promote_enabled()) return false;
@@ -226,6 +227,42 @@ sapd_sign_sync(NSData *data, NSError *__autoreleasing *errOut)
                                          userInfo:@{NSLocalizedDescriptionKey: @"sapd timeout"}];
     }
     return sig;
+}
+
+static NSData *
+sapd_kbsync_sync(NSString *dsid, NSString *guid)
+{
+    if (!kbsync_enabled() || dsid.length == 0) return nil;
+    NSURL *base = sapd_url();
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:base resolvingAgainstBaseURL:NO];
+    if (!comps) return nil;
+    comps.path = @"/kbsync.bin";
+    NSMutableArray<NSURLQueryItem *> *q = [NSMutableArray arrayWithObject:
+        [NSURLQueryItem queryItemWithName:@"dsid" value:dsid]];
+    if (guid.length > 0) {
+        [q addObject:[NSURLQueryItem queryItemWithName:@"guid" value:guid]];
+    }
+    comps.queryItems = q;
+    NSURL *url = comps.URL;
+    if (!url) return nil;
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"GET";
+    req.timeoutInterval = 4.0;
+
+    __block NSData *outData = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[sapd_session() dataTaskWithRequest:req
+                       completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+        (void)err;
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]] &&
+            ((NSHTTPURLResponse *)resp).statusCode == 200 && body.length >= 64) {
+            outData = [body copy];
+        }
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+    return outData;
 }
 
 static id
@@ -775,13 +812,14 @@ maybe_rewrite_store_req(id req)
                 /*
                  * Free-app license acquisition ("Get"): iOS 27 MZBuy.woa/wa/buyProduct rejects
                  * requests missing FairPlay kbsync + X-Apple-ActionSignature. Rewrite to Apple
-                 * Configurator's MZFinance.woa/wa/buyProduct XML plist + sapd X-Apple-ActionSignature;
-                 * hook_proto_decode_async then follows status=0 empty songList with volumeStoreDownloadProduct.
+                 * Configurator's MZFinance.woa/wa/buyProduct XML plist + namisapd kbsync +
+                 * X-Apple-ActionSignature; hook_proto_decode_async follows status=0 empty
+                 * songList with volumeStoreDownloadProduct when needed.
                  */
                 NSString *q = r.URL.query.length ? [NSString stringWithFormat:@"?%@", r.URL.query] : @"";
                 NSString *newUrlStr = [NSString stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/buyProduct%@",
                                        host ?: @"p11-buy.itunes.apple.com", q];
-                NSDictionary *newBodyDict = @{
+                NSMutableDictionary *newBodyDict = [NSMutableDictionary dictionaryWithDictionary:@{
                     @"appExtVrsId": @"0",
                     @"buyWithoutAuthorization": @"true",
                     @"guid": guid,
@@ -794,7 +832,12 @@ maybe_rewrite_store_req(id req)
                     @"pricingParameters": @"STDQ",
                     @"productType": @"C",
                     @"salableAdamId": adamId,
-                };
+                }];
+                NSString *dsidHdr = [r valueForHTTPHeaderField:@"X-Dsid"] ?: [bd[@"dsid"] description];
+                NSData *kb = sapd_kbsync_sync(dsidHdr, guid);
+                if (kb.length > 0) {
+                    newBodyDict[@"kbsync"] = [kb base64EncodedStringWithOptions:0];
+                }
                 NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:newBodyDict
                                                                              format:NSPropertyListXMLFormat_v1_0
                                                                             options:0
@@ -822,11 +865,57 @@ maybe_rewrite_store_req(id req)
                             newSigLen = b64.length;
                         }
                     }
-                    os_log(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: rewrote STDQ buyProduct -> MZFinance/buyProduct adamId=%{public}@ body=%lu sig=%lu",
-                           g_prog, adamId, (unsigned long)newBody.length, (unsigned long)newSigLen);
-                    shim_logf("rewrote STDQ buyProduct -> MZFinance/buyProduct adamId=%s body=%lu sig=%lu",
-                              adamId.UTF8String, (unsigned long)newBody.length, (unsigned long)newSigLen);
+                    os_log(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: rewrote STDQ buyProduct -> MZFinance/buyProduct adamId=%{public}@ body=%lu kbsync=%lu sig=%lu",
+                           g_prog, adamId, (unsigned long)newBody.length, (unsigned long)kb.length, (unsigned long)newSigLen);
+                    shim_logf("rewrote STDQ buyProduct -> MZFinance/buyProduct adamId=%s body=%lu kbsync=%lu sig=%lu",
+                              adamId.UTF8String, (unsigned long)newBody.length, (unsigned long)kb.length, (unsigned long)newSigLen);
                     return m;
+                }
+            } else if (kbsync_enabled() && xDsidLen > 0) {
+                /* Paid apps, IAPs, or other MZBuy requests: inject real namisapd kbsync
+                 * and SAP-200 X-Apple-ActionSignature into the gunzipped XML plist. */
+                NSString *dsidHdr = [r valueForHTTPHeaderField:@"X-Dsid"];
+                NSData *kb = sapd_kbsync_sync(dsidHdr, guid);
+                if (kb.length > 0) {
+                    NSMutableDictionary *mut = [bd mutableCopy];
+                    if ([mut[@"kbsync"] isKindOfClass:[NSData class]]) {
+                        mut[@"kbsync"] = kb;
+                    } else {
+                        mut[@"kbsync"] = [kb base64EncodedStringWithOptions:0];
+                    }
+                    NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:mut
+                                                                                 format:NSPropertyListXMLFormat_v1_0
+                                                                                options:0
+                                                                                  error:nil];
+                    if (newBody.length > 0) {
+                        NSMutableURLRequest *m = [req isKindOfClass:[NSMutableURLRequest class]]
+                            ? (NSMutableURLRequest *)req
+                            : [r mutableCopy];
+                        m.HTTPBody = newBody;
+                        [m setValue:nil forHTTPHeaderField:@"Content-Encoding"];
+                        [m setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
+                        [m setValue:[NSString stringWithFormat:@"%lu", (unsigned long)newBody.length]
+                            forHTTPHeaderField:@"Content-Length"];
+                        if (targetUA.length > 0) {
+                            [m setValue:targetUA forHTTPHeaderField:@"User-Agent"];
+                        }
+                        NSUInteger newSigLen = sigLen;
+                        if (mescal_enabled()) {
+                            NSError *signErr = nil;
+                            NSData *sig = sapd_sign_sync(newBody, &signErr);
+                            if (sig.length > 0) {
+                                NSString *b64 = [sig base64EncodedStringWithOptions:0];
+                                [m setValue:b64 forHTTPHeaderField:@"X-Apple-ActionSignature"];
+                                newSigLen = b64.length;
+                            }
+                        }
+                        os_log(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: injected kbsync (%lu B) + sig (%lu) into MZBuy pp=%{public}@ adamId=%{public}@ iap=%d",
+                               g_prog, (unsigned long)kb.length, (unsigned long)newSigLen, pp ?: @"?", adamId ?: @"?", isIAP ? 1 : 0);
+                        shim_logf("injected kbsync=%lu sig=%lu into MZBuy pp=%s adamId=%s iap=%d",
+                                  (unsigned long)kb.length, (unsigned long)newSigLen, (pp ?: @"?").UTF8String,
+                                  (adamId ?: @"?").UTF8String, isIAP ? 1 : 0);
+                        return m;
+                    }
                 }
             }
         }

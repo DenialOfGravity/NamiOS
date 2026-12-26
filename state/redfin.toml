@@ -9,13 +9,13 @@ note = "bootstrapped by state.py adopt; USR-05 resolved every source = \"unknown
 
 # What runs: image/kernel/cmdline. Never applied by state.py (no reboots): `cycle` / `boot` do that; diff checks kern.uuid and kern.bootargs.
 [boot]
-image = "r27-sys10-7"
-base = "r27-sys10-6"
-kernel_dir = "builds/xnu/task_SYS-10-ec82b9ff3d"
-kernel_branch = "task/SYS-10"
-kernel_sha = "ec82b9ff3d4ffc01a50a3410c44bc416f7c8bc67"
-kernel_uuid = "94AF8382-070A-30A3-9456-1689197BDC19"
-cmdline_file = "r27-sys10-7/r27-sys10-7.cmdline"
+image = "r27-usr19-1"
+base = "r27-sys10-7"
+kernel_dir = "builds/xnu/task_USR-19-ed9488b8d2"
+kernel_branch = "task/USR-19"
+kernel_sha = "ed9488b8d2368257723a65287e051b89b133d9c8"
+kernel_uuid = "0907B69D-35E2-39BD-AB8B-ECE031855719"
+cmdline_file = "r27-usr19-1/r27-usr19-1.cmdline"
 bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=ios27 sweettouchid=1 sweetdsc=6"
 
 [flashed]
@@ -416,13 +416,36 @@ restart = "SpringBoard"
 
 [[file]]
 path = "/var/local/lib/ios27-shims/sweet_mescal_shim.dylib"
-source = "builds/ios27-userland/task_USR-13-06304178bf/var/local/lib/ios27-shims/sweet_mescal_shim.dylib"
-sha256 = "8dc4e295b4e95c2b9bcf84cb15fe5a1977b1e941e28a57aeff55488ad599abc4"
+source = "usr19/sweet_mescal_shim.dylib"
+sha256 = "d0274f9b72caa402802fb5b524e504734e08ec8891a82824747a905971a8de57"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-13"
-sha = "06304178bf"
+ref = "task/USR-19"
+sha = "ed9488b8d2"
+note = "USR-13 App Store/Mescal/Keychain shim; USR-19 stands down synthetic idms->AppleAccount auto-promote while naminacd is active"
+
+[[file]]
+path = "/var/local/lib/ios27-shims/sweet_icloud_shim.dylib"
+source = "usr19/sweet_icloud_shim.dylib"
+sha256 = "3293c7d60a3b0738ea0d47549c68ab2feafc702c68fb3c7038edb549d9cbf80f"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-19"
+sha = "ed9488b8d2"
+note = "USR-19 standalone iCloud Absinthe/NAC, cdpd/BAA non-SEP guards, IDS timeout & clean Settings Sign-Out shim (injected via nami.sec.exec_inject)"
+
+[[file]]
+path = "/var/local/bin/naminacd"
+source = "usr19/naminacd"
+sha256 = "58ba8b34cdb4d898b98a9ad6360064633fe40bfccfb8fb700a375c296f905277"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-19"
+sha = "ed9488b8d2"
+note = "USR-19 standalone Absinthe/NAC daemon on 127.0.0.1:19836 (Unicorn ARM64 + on-demand verified macOS 27.0.1 AppleAccount, 256 MB Jetsam limit)"
 
 [[file]]
 path = "/var/local/bin/appleid-construct"

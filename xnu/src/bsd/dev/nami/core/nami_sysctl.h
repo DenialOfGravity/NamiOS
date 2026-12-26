@@ -25,8 +25,6 @@ SYSCTL_DECL(_nami_input);
 SYSCTL_DECL(_nami_sec);
 SYSCTL_DECL(_nami_debug);
 
-extern int nami_legacy_sysctl_alias;
-
 #ifdef __cplusplus
 }
 #endif

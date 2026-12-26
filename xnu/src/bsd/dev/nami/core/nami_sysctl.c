@@ -2,9 +2,7 @@
  * nami_sysctl.c — NamiOS top-level `nami.*` structured sysctl tree.
  *
  * All NamiOS kernel controls live under `nami.<subsys>.*` rather than cluttering
- * Apple's flat `kern.*` namespace. During the SYS-10 transition, `kern_newsysctl.c`
- * also resolves legacy `kern.sweet_*` and `kern.nami_*` lookups via `name2oid`
- * while `nami.debug.legacy_sysctl_alias` is non-zero.
+ * Apple's flat `kern.*` namespace.
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
 #include <sys/param.h>
@@ -26,10 +24,6 @@ SYSCTL_NODE(_nami, OID_AUTO, cam,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Camera, I
 SYSCTL_NODE(_nami, OID_AUTO, input,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Touch, keys, sensors, NFC, and Touch ID");
 SYSCTL_NODE(_nami, OID_AUTO, sec,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Passcode, QSEE, ACM, DSC, and exec inject");
 SYSCTL_NODE(_nami, OID_AUTO, debug,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Bring-up tracing and diagnostic controls");
-
-int nami_legacy_sysctl_alias = 1;
-SYSCTL_INT(_nami_debug, OID_AUTO, legacy_sysctl_alias, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &nami_legacy_sysctl_alias, 0, "Resolve legacy kern.sweet_* sysctlbyname lookups to nami.* (1=on, 0=off)");
 
 #if !__ARM_RANGE_TLBI__
 extern int sweet_pmap_refmod_range;

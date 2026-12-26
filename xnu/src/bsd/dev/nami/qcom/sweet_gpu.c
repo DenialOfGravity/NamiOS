@@ -3349,31 +3349,6 @@ uint32_t sweet_mtl_drainall = 1;
 SYSCTL_UINT(_nami_gpu, OID_AUTO, pool_drainall, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_mtl_drainall, 0,
     "SWEET GPU: a refused v2 allocation takes back every client's reuse cache first (1097, default 1)");
 
-/*
- * redfin 1098: kern.sweet_mtl 1|2|3 (start value = boot-arg sweetmtl): the Metal plug-in IOAcceleratorES publishes,
- * 1 SweetMetal/SweetMTLDevice, 2 SweetMetal2/SweetMTL2Device, 3 HakiosMetal/HakiosMetalDevice
- * (/System/Library/Extensions/HakiosMetal.bundle must be there). For processes that make their Metal device later.
- */
-extern int sweet_mtl_publish(int which);
-static int
-sysctl_sweet_mtl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_mtl_publish(-1), sizeof(value), &value, &changed);
-	if (error || !changed) {
-		return error;
-	}
-	if (sweet_mtl_publish(value) < 0) {
-		return EINVAL;
-	}
-	printf("NAMI MTL: Metal plug-in %d (%s; processes that create their device from now)\n", value,
-	    value == 2 ? "HakiosMetal" : "NamiMetal");
-	return 0;
-}
-SYSCTL_PROC(_nami_gpu, OID_AUTO, mtl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_mtl, "I", "NAMI MTL: published Metal plug-in (3 NamiMetal, 2 legacy HakiosMetal)");
-
 int sweet_gpu_pool_log = 0;
 SYSCTL_INT(_nami_gpu, OID_AUTO, pool_log, CTLFLAG_RW | CTLFLAG_LOCKED,
     &sweet_gpu_pool_log, 0, "SWEET GPU: log 32 MB pool boundary crossings and v2 holds (0=quiet, 1=verbose)");

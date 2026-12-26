@@ -660,7 +660,7 @@
   $("btn-oss-modal").addEventListener("click", () => $("modal-oss").classList.remove("hidden"));
   $("btn-oss-cancel").addEventListener("click", () => $("modal-oss").classList.add("hidden"));
   $("btn-oss-run").addEventListener("click", async () => {
-    const filename = $("oss-filename").value.trim() || "ios27-redfin-oss.tar.gz";
+    const filename = $("oss-filename").value.trim() || "namios-oss.tar.gz";
     $("modal-oss").classList.add("hidden");
     try {
       await apiPost("/api/pack-oss", { filename });

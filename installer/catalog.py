@@ -1,5 +1,5 @@
 """Authoritative catalog of proprietary inputs, open-source artifacts, firmware groups,
-host prerequisites, and canonical boot/ADT defaults for ios27-redfin (Pixel 5, iOS 27.3).
+host prerequisites, and canonical boot/ADT defaults for NamiOS (Pixel 5, iOS 27.3).
 
 Every proprietary file listed here is supplied by the end user; nothing proprietary is
 included in this repository or in prebuilt open-source release packs.
@@ -251,22 +251,22 @@ INPUT_SLOTS: tuple[InputSlotSpec, ...] = (
     ),
     InputSlotSpec(
         id="oss_bundle",
-        title="ios27-redfin Open-Source Build Pack",
+        title="NamiOS Open-Source Build Pack",
         required=True,
         category="oss",
         summary=(
-            "Compiled open-source ios27-redfin components (ZERO proprietary files): "
-            "SM7250 XNU kernel, boot shim, HakiosMetal (Mesa 25.0.7), RedwoodAudio HAL, "
-            "SweetHaptics, SweetFPS, iOS 27 shims, bluetool, SSH/shell tools, and pacstrip."
+            "Compiled open-source NamiOS components (ZERO proprietary files): "
+            "SM7250 XNU kernel, boot shim, NamiMetal (Mesa 25.0.7), RedwoodAudio HAL, "
+            "NamiHaptics, NamiFPS, iOS 27 shims, bluetool, SSH/shell tools, and pacstrip."
         ),
         where_to_get=(
-            "Auto-detected if you have a local ios27-redfin build checkout, OR drop an "
-            "ios27-redfin-oss-*.tar.gz release pack (maintainers build it with "
+            "Auto-detected if you have a local NamiOS build checkout, OR drop a "
+            "namios-oss-*.tar.gz release pack (maintainers build it with "
             "'ios27-installer pack-oss')."
         ),
         accepted_formats=(
-            "ios27-redfin-oss-*.tar.gz / .tar.xz / .zip (prebuilt open-source release pack)",
-            "Auto-detected from local ios27-redfin repo + ~/ios27-redfin-data/builds",
+            "namios-oss-*.tar.gz / .tar.xz / .zip (prebuilt open-source release pack)",
+            "Auto-detected from local NamiOS repo + ~/ios27-redfin-data/builds",
         ),
         enables="XNU kernel, bootloader shim, Adreno Metal driver, audio/haptics/FPS/UI shims",
     ),

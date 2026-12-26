@@ -1394,9 +1394,28 @@ void* handle_client(void* arg) {
 
 void on_sig(int) { g_stop.store(true); }
 
+extern "C" int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
+                                    void* buffer, size_t buffersize);
+
+void raise_jetsam_limit(int32_t limit_mb) {
+  constexpr uint32_t kSetMemlimitProps = 7;  // MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES
+  constexpr uint32_t kMemlimitFatal = 0x1;   // MEMORYSTATUS_MEMLIMIT_ATTR_FATAL
+  struct {
+    int32_t active;
+    uint32_t active_attr;
+    int32_t inactive;
+    uint32_t inactive_attr;
+  } props = {limit_mb, kMemlimitFatal, limit_mb, kMemlimitFatal};
+  (void)memorystatus_control(kSetMemlimitProps, getpid(), 0, &props, sizeof(props));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  /* Raise launchd's default 6 MB unlabeled-daemon Jetsam ceiling before loading
+   * Unicorn + AppleAccount_26A434 (~40 MB RSS during NAC signing). */
+  raise_jetsam_limit(256);
+
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_sig);

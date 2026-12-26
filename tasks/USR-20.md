@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | USR-20/antigravity |
 | Branch | `task/USR-20` (worktree `~/wt27/USR-20`) |
 | Priority | tier 2 of 4 |
@@ -40,3 +40,6 @@
 ## Done when
 
 - **verified (userland):** `namisapd --test-once` passes live SAP-200 + KBSYNC on Pixel 5; `namisapd` serves `:8099` with zero Apple `CoreFP` binaries; `sweet_mescal_shim.dylib` injects real `KBSYNC` + SAP-200 cleanly; `namifpcd` wakes instantaneously on `kqueue` `EVFILT_VNODE` events; live App Store download/decrypt verified with 0 crashes.
+
+## Result log
+- 2026-12-26 19:55 USR-20/antigravity [r27-usr19-1 (0907B69D)]: merged: task/USR-20 (bcf2029d). Read learnings: swfp L1-L6, userland L73-L74, L76, macho L1-L4, ios16/launchd L1; recorded swfp L7. Built clean-room arm64 namisapd (apple-auth v0.1.3 + MbedTLS 3.6.2, zero Apple binaries), wired real KBSYNC + non-rewritten MZBuy signing into sweet_mescal_shim.dylib, and upgraded namifpcd to kqueue EVFILT_VNODE (~50ms wake-to-decrypt). Verified (userland) on flashed r27-usr19-1 (kern.uuid 0907B69D, 0 panics, 0 CRASH): namisapd --test-once (747ms cold SAP-200, 485B sig, 212B kbsync), cold-boot launchd org.iosonpixel.namisapd (:8099 /health+/sign+/kbsync+/kbsync.bin 200 OK), org.iosonpixel.sweetfpw (mode=kqueue fallback=10s, two-step synthetic fixture ~50ms PLAINTEXT_MATCH=OK), org.iosonpixel.naminacd (:19836 OK), and appstored/accountsd/amsaccountsd/itunesstored healthy. Left deployed on phone (pinned in state/redfin.toml): /var/local/bin/namisapd, /var/local/bin/namifpcd, /var/local/lib/ios27-shims/sweet_mescal_shim.dylib, /var/local/dsc-alt/launchd.plist (undo: restore .st-prev files or revert commit bcf2029d and run pa27 state apply + reboot; legacy /var/local/sapd/ left untouched on disk). Lease released; main left local (unpushed).

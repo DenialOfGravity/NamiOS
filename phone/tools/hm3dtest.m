@@ -2,7 +2,7 @@
  * hm3dtest (GPU-44): the Metal features a 3D engine leans on, each drawn or copied offscreen and read back, on one plug-in
  * bundle loaded into this process alone. Nothing of the system is changed.
  *   hm3dtest [NAME,...]           the tests (all without a name); one line each, "ok" or "FAIL" with the numbers
- *   HM3D_BUNDLE=PATH              the bundle (default /var/local/hmetal/lib/HakiosMetal.bundle); HM_* variables apply
+ *   HM3D_BUNDLE=PATH              the bundle (default /System/Library/Extensions/NamiMetal.bundle); HM_* variables apply
  *   HM3D_OUT=DIR                  pictures there as raw pixels: SceneKit's (scene-WxH.rgba), the multisample cases' (ms-CASE.raw)
  *   HM3D_CASE=NAME                one of the multisample cases (bgra8, half, ...) alone
  *   HM3D_DUMP=DIR                 every pipeline's functions there as AIR bitcode (NAME-N.air), for air2nir on the build host
@@ -1507,10 +1507,10 @@ int main(int argc, char **argv)
 			{ "indirect", t_indirect }, { "reflection", t_reflection }, { "scene", t_scene }, { "omni", t_omni },
 		};
 		setenv("HAKIOS_METAL_ALL", "1", 1);   /* the plug-in shows itself to the processes it lists alone */
-		NSString *path = @(getenv("HM3D_BUNDLE") ?: "/var/local/hmetal/lib/HakiosMetal.bundle");
+		NSString *path = @(getenv("HM3D_BUNDLE") ?: "/System/Library/Extensions/NamiMetal.bundle");
 		NSBundle *b = [NSBundle bundleWithPath:path];
 		NSError *e = nil;
-		Class c = [b loadAndReturnError:&e] ? NSClassFromString(@"HakiosMetalDevice") : Nil;
+		Class c = [b loadAndReturnError:&e] ? NSClassFromString(@"NamiMetalDevice") : Nil;
 		io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAcceleratorES"));
 
 		if (c == Nil || s == IO_OBJECT_NULL) {

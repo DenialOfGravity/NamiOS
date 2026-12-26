@@ -1,12 +1,12 @@
 /*
  * sctl NAME [VALUE]: read or write one sysctl (toybox has no sysctl; Apple's is not on the image).
- * sctl -a [PREFIX]: every readable sysctl whose name starts with PREFIX (default kern.sweet_), "NAME: VALUE" lines;
+ * sctl -a [PREFIX]: every readable sysctl whose name starts with PREFIX (default nami.), "NAME: VALUE" lines;
  *   walks the kernel's OID tree with {0,2} next + {0,1} name (ws-tools-state).
  *   read:  "NAME: VALUE"            (int/quad in decimal; strings as-is; opaque data as hex bytes)
  *   write: "NAME: OLD -> NEW"       (VALUE decimal or 0x hex, optional leading '-'; a string for string sysctls)
  * The output is parsed by tools/agent/sweetmon/collector.py ("NAME: INT") and agent scripts; keep its shape.
- * Rewrite of the original int-only sctl (2026-10-29, source not in git): long string sysctls (kern.sweet_bb_stats,
- * kern.sweet_ssr_state, ...) were read into a 4-byte buffer and failed with ENOMEM; "0x10" was atoi()'d to 0 and
+ * Rewrite of the original int-only sctl (2026-10-29, source not in git): long string sysctls (nami.net.bb_stats,
+ * nami.net.ssr_state, ...) were read into a 4-byte buffer and failed with ENOMEM; "0x10" was atoi()'d to 0 and
  * written silently. Now the buffer is sized by a first sysctlbyname(NULL) call and retried on ENOMEM, the type comes
  * from the kernel's OID format (sysctl {0,3} name2oid + {0,4} oidfmt), and a bad VALUE is an error (exit 2).
  * Exit: 0 ok, 1 sysctl failed (perror), 2 usage / bad value.
@@ -158,31 +158,12 @@ static const char *const unsafe_oid_prefixes[] = {
 	"nami.power.chg_dump",
 	"nami.audio.haptic",
 	"nami.cam.torch",
-	"nami.gpu.reset",
-	"nami.gpu.hang",
-	"nami.net.ssr",
+	"nami.gpu.gpuhang_dump",
+	"nami.net.ssr_notify",
 	"nami.usb.reattach",
 	"nami.net.bt_recover",
 	"nami.display.pace_dump",
 	"nami.sched.clpc_dump",
-	"nami.debug.sample",
-	"kern.sweet_panic",
-	"kern.sweet_reboot",
-	"kern.sweet_hang",
-	"kern.sweet_watchdog",
-	"kern.sweet_wdt",
-	"kern.sweet_usb_reattach",
-	"kern.sweet_bt_recover",
-	"kern.sweet_bcl_test",
-	"kern.sweet_haptic",
-	"kern.sweet_torch",
-	"kern.sweet_gpu_reset",
-	"kern.sweet_gpu_hang",
-	"kern.sweet_ssr",
-	"kern.sweet_pace_dump",
-	"kern.sweet_clpc_dump",
-	"kern.sweet_chg_dump",
-	"kern.sweet_sample",
 	"machdep.cpu.halt",
 	"machdep.panic",
 	"vm.memory_pressure",
@@ -224,7 +205,7 @@ static int oid_is_readable_leaf(const int *mib, size_t cn)
 	return 1;
 }
 
-/* -a: walk the OID tree from the top node of PREFIX ("nami." or "kern.sweet_") with {0,2} next, names via {0,1} */
+/* -a: walk the OID tree from the top node of PREFIX (e.g. "nami.") with {0,2} next, names via {0,1} */
 static int list_all(const char *prefix, int force)
 {
 	int is_nami = (strcmp(prefix, "nami") == 0 || strncmp(prefix, "nami.", 5) == 0);
@@ -232,7 +213,7 @@ static int list_all(const char *prefix, int force)
 		const char *dot0 = strchr(prefix, '.');
 		if (prefix[0] == '\0' || dot0 == NULL || dot0[1] == '\0') {
 			fprintf(stderr,
-			    "sctl: -a requires 'nami.' or a targeted prefix after '<top>.' (e.g. 'kern.sweet_'); "
+			    "sctl: -a requires 'nami.' or a targeted prefix after '<top>.' (e.g. 'kern.ipc'); "
 			    "unbounded walks can wedge CPU0 (stability L5). Pass '-f -a PREFIX' to override.\n");
 			return 2;
 		}
@@ -288,11 +269,11 @@ int main(int argc, char **argv)
 {
 	if (argc >= 3 && !strcmp(argv[1], "-f") && !strcmp(argv[2], "-a")) {
 		if (argc > 3) return list_all(argv[3], 1);
-		return list_all("nami.", 1) == 0 ? 0 : list_all("kern.sweet_", 1);
+		return list_all("nami.", 1);
 	}
 	if (argc >= 2 && !strcmp(argv[1], "-a")) {
 		if (argc > 2) return list_all(argv[2], 0);
-		return list_all("nami.", 0) == 0 ? 0 : list_all("kern.sweet_", 0);
+		return list_all("nami.", 0);
 	}
 	if (argc < 2 || argc > 3) {
 		fprintf(stderr, "usage: sctl NAME [INT|0xHEX|STRING] | sctl [-f] -a [PREFIX]\n");

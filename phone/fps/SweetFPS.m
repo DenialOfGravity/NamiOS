@@ -8,13 +8,13 @@
  *   CADisplayLink requests (UIKit's com.apple.UIKit.inProcessAnimationManager scroll/spring settle animations
  *   and app display links) quantize via CAFrameRateToFrameInterval onto 90 / n (45 Hz or 30 Hz).
  *
- *   Injected into SpringBoard and foreground @ui apps by kern.sweet_exec_inject (/var/local/lib/SweetFPS.dylib).
+ *   Injected into SpringBoard and foreground @ui apps by nami.sec.exec_inject (/var/local/lib/NamiFPS.dylib).
  *   Configuration precedence:
  *     1. Environment `SWEET_FPS` (and `SWEET_FPS_TARGET`, `SWEET_FPS_MIN`)
  *     2. `/var/local/sweetfps` ("MODE [TARGET]", when readable outside app sandboxes)
- *     3. Sysctls `kern.sweet_fps` (default 2) and `kern.sweet_fb_hz` (readable inside all app sandboxes)
+ *     3. Sysctls `nami.display.fps` (default 2) and `nami.display.fb_hz` (readable inside all app sandboxes)
  *
- *   Modes (`SWEET_FPS` / `kern.sweet_fps` bitmask):
+ *   Modes (`SWEET_FPS` / `nami.display.fps` bitmask):
  *     0         disabled (no methods hooked)
  *     bit 0 (1) log CADisplayLink rate requests via NSLog ("SweetFPS: ...")
  *     bit 1 (2) rewrite preferredFramesPerSecond / preferredFrameRateRange in [min, target) -> target
@@ -62,10 +62,7 @@ sf_active_mode(void)
 	if (sf_mode_fixed) {
 		return sf_mode;
 	}
-	int m = sf_sysctl_int("nami.display.fps", -1);
-	if (m < 0) {
-		m = sf_sysctl_int("kern.sweet_fps", (int)sf_mode);
-	}
+	int m = sf_sysctl_int("nami.display.fps", (int)sf_mode);
 	return m > 0 ? (unsigned)m : 0;
 }
 
@@ -75,10 +72,7 @@ sf_active_target(void)
 	if (sf_target_fixed) {
 		return sf_target;
 	}
-	int hz = sf_sysctl_int("nami.display.fb_hz", -1);
-	if (hz <= 0) {
-		hz = sf_sysctl_int("kern.sweet_fb_hz", (int)sf_target);
-	}
+	int hz = sf_sysctl_int("nami.display.fb_hz", (int)sf_target);
 	return hz > 0 ? (float)hz : sf_target;
 }
 
@@ -368,7 +362,7 @@ sf_init(void)
 			}
 		}
 	} else {
-		int m = sf_sysctl_int("kern.sweet_fps", 0);
+		int m = sf_sysctl_int("nami.display.fps", 0);
 		sf_mode = m > 0 ? (unsigned)m : 0;
 	}
 
@@ -379,7 +373,7 @@ sf_init(void)
 			sf_target_fixed = true;
 		}
 	} else if (!sf_target_fixed) {
-		int hz = sf_sysctl_int("kern.sweet_fb_hz", 90);
+		int hz = sf_sysctl_int("nami.display.fb_hz", 90);
 		if (hz > 0) {
 			sf_target = (float)hz;
 		}

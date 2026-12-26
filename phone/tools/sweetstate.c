@@ -2,12 +2,12 @@
  * sweetstate: the parts of the state dump (phone/tools/sweetstate.sh) a shell cannot do. Read-only.
  *   sweetstate -v               version
  *   sweetstate -b               H boottime / H uptime records (kern.boottime)
- *   sweetstate -S PREFIX        S NAME VALUE for every sysctl whose name starts with PREFIX (e.g. kern.sweet_):
+ *   sweetstate -S PREFIX        S NAME VALUE for every sysctl whose name starts with PREFIX (e.g. nami.):
  *                               walks the kernel's OID tree with {0,2} "next" + {0,1} "name" (what sctl cannot list)
  *   sweetstate -P               P PID PPID UID START COMM for every process (START = epoch seconds; psx has none)
  *   sweetstate -M NAME,NAME     M PID COMM PATH: files mapped by those processes whose path has Sweet/Hakios/Redwood/
  *                               /var/local (which Metal / audio bundle a running process really uses)
- * Options combine: sweetstate -S kern.sweet_ -P -M backboardd,mediaserverd. Output is TAB separated, one record a line.
+ * Options combine: sweetstate -S nami. -P -M backboardd,mediaserverd. Output is TAB separated, one record a line.
  * Built by phone/tools/build.sh; installed through the manifest (state/redfin.toml: /var/local/bin/sweetstate).
  */
 #include <errno.h>

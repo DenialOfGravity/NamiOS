@@ -1,8 +1,8 @@
 /*
  * SweetHaptics.dylib: UIKit haptic feedback and the system vibrate sound on redfin's
  * DRV2624 motor. The kernel (xnu 0912) inserts it into SpringBoard and apps when booted
- * with sweetui=1 and the file is at /var/local/lib/SweetHaptics.dylib; each pulse is one
- * sysctl write (kern.sweet_haptic = ms | strength << 16) that only queues it for the
+ * with sweetui=1 and the file is at /var/local/lib/NamiHaptics.dylib; each pulse is one
+ * sysctl write (nami.audio.haptic = ms | strength << 16) that only queues it for the
  * driver's thread, so callers never wait on the motor.
  *
  * Covered: UIImpactFeedbackGenerator (impactOccurred, ...WithIntensity:),
@@ -18,7 +18,7 @@
  * AVFlashlight (AVFCapture), whose server is the iOS capture stack's FigFlashlight -- not ported
  * (no camera device on iOS 27 yet). AVFlashlight is answered here instead: +hasFlashlight,
  * available, not overheated, and the level written to the PM8150L flash LED driver
- * (kern.sweet_torch, 0..1000; CTLFLAG_ANYBODY), with KVO for flashlightLevel so the UI follows.
+ * (nami.cam.torch, 0..1000; CTLFLAG_ANYBODY), with KVO for flashlightLevel so the UI follows.
  * While lit the level is written again every ST_REARM_S, below the kernel's on-time limit
  * (sweettorch_secs, 120 s); a light the kernel put out (heat, a fault) is reported as off.
  */
@@ -45,8 +45,7 @@ sh_pulse(unsigned ms, unsigned strength)
 		return;
 	}
 	int v = (int)((ms & 0xffffu) | ((strength & 0xffu) << 16));
-	if (sysctlbyname("nami.audio.haptic", NULL, NULL, &v, sizeof(v)) != 0)
-		(void)sysctlbyname("kern.sweet_haptic", NULL, NULL, &v, sizeof(v));
+	(void)sysctlbyname("nami.audio.haptic", NULL, NULL, &v, sizeof(v));
 	if (sh_log) {
 		NSLog(@"SweetHaptics: %u ms strength %u", ms, strength);
 	}
@@ -197,8 +196,7 @@ st_read(void)
 {
 	int v = 0;
 	size_t len = sizeof(v);
-	return (sysctlbyname("nami.cam.torch", &v, &len, NULL, 0) == 0 ||
-	        sysctlbyname("kern.sweet_torch", &v, &len, NULL, 0) == 0) ? v : -1;
+	return sysctlbyname("nami.cam.torch", &v, &len, NULL, 0) == 0 ? v : -1;
 }
 
 static int
@@ -210,9 +208,7 @@ st_write(float level)
 	} else if (v > 1000) {
 		v = 1000;
 	}
-	int rc = sysctlbyname("nami.cam.torch", NULL, NULL, &v, sizeof(v));
-	if (rc != 0) rc = sysctlbyname("kern.sweet_torch", NULL, NULL, &v, sizeof(v));
-	return rc;
+	return sysctlbyname("nami.cam.torch", NULL, NULL, &v, sizeof(v));
 }
 
 static void
@@ -277,7 +273,7 @@ st_apply(id fl, float level, NSError **err)
 		return NO;
 	}
 	if (st_write(level) != 0) {
-		NSLog(@"SweetTorch: kern.sweet_torch write %.3f failed: %s", level, strerror(errno));
+		NSLog(@"SweetTorch: nami.cam.torch write %.3f failed: %s", level, strerror(errno));
 		if (err) {
 			*err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
 		}
@@ -410,7 +406,7 @@ st_hook(void)
 			}
 		});
 	}
-	NSLog(@"SweetTorch: AVFlashlight answered by kern.sweet_torch");
+	NSLog(@"SweetTorch: AVFlashlight answered by nami.cam.torch");
 }
 
 __attribute__((constructor)) static void
@@ -436,7 +432,7 @@ sh_init(void)
 	}
 	int v = 0;
 	size_t len = sizeof(v);
-	sh_ok = sysctlbyname("kern.sweet_haptic", &v, &len, NULL, 0) == 0;
+	sh_ok = sysctlbyname("nami.audio.haptic", &v, &len, NULL, 0) == 0;
 	if (!sh_ok) {
 		return;
 	}

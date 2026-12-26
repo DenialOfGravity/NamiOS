@@ -185,7 +185,7 @@ bool displaySurfaceSizeEnv(const char* first, uint32_t* w, uint32_t* h) {
     return false;
 }
 
-// (redfin xnu 1314) kernel-owned IOSurface cache coherency. kern.sweet_surf_coh = 1 (read once per process; absent on
+// (redfin xnu 1314) kernel-owned IOSurface cache coherency. nami.gpu.surf_coh = 1 (read once per process; absent on
 // older kernels: off) and HM_KCOH not 0: BoMap asks for the 16-byte NativeAdrenoAbiBoMapReply2; an import the kernel
 // answers with NativeAdrenoAbiMapKernelCoherent (an IOSurface's, the same id as ours) is "kcoh": in a submission
 // flagged NativeAdrenoAbiSubmitKernelCoherent (sent with the BO list only) the kernel cleans it when a CPU wrote it
@@ -198,12 +198,11 @@ bool kernelCoherentProbe() {   // (once per device: NativeAdrenoTransport::kerne
     if (e != nullptr && atoi(e) == 0) return false;
     int v = 0;
     size_t n = sizeof(v);
-    const bool k = (sysctlbyname("nami.gpu.surf_coh", &v, &n, nullptr, 0) == 0 ||
-                    sysctlbyname("kern.sweet_surf_coh", &v, &n, nullptr, 0) == 0) && v >= 1;   // (1318: 2 = locks wait too)
+    const bool k = sysctlbyname("nami.gpu.surf_coh", &v, &n, nullptr, 0) == 0 && v >= 1;   // (1318: 2 = locks wait too)
     static bool said = false;
     if (k && !said) {
         said = true;
-        fprintf(stderr, "hakios-metal: kern.sweet_surf_coh=%d: IOSurface cache maintenance left to the kernel (HM_KCOH=0: ours)\n", v);
+        fprintf(stderr, "hakios-metal: nami.gpu.surf_coh=%d: IOSurface cache maintenance left to the kernel (HM_KCOH=0: ours)\n", v);
     }
     return k;
 }
@@ -449,7 +448,7 @@ private:
     // --- the GPU addresses: first fit in [va_start, va_start + va_size), 4 KiB granules (a BO aligned to its own
     // size class would be kinder to the GPU's TLB; the kernel maps 4 KiB pages whatever we choose)
     // (redfin xnu 1316) HM_VA_ALIGN (default 1): a BO of >= 2 MiB at a 2 MiB-aligned address, >= 64 KiB at 64 KiB, so the
-    // kernel can map it with 2 MiB blocks / 64 KiB contiguous groups where its pages allow (kern.sweet_gpu_bigmap; the
+    // kernel can map it with 2 MiB blocks / 64 KiB contiguous groups where its pages allow (nami.gpu.bigmap; the
     // GPU pool places such buffers aligned, 1315). The gap in front stays free. 0: first fit at 4 KiB, as before.
     int vaAlign_ = -1;
     uint64_t vaTake(uint64_t bytes) {
@@ -787,7 +786,7 @@ private:
 
     // (redfin xnu 1258) HM_SUBMIT_BOLIST (default 1): each submission names its imported BOs (write flag from the msm
     // BO table) after the buffers, so the kernel holds exactly the IOSurfaces the job uses until its fence lands
-    // (IOSurfaceIsInUse, kern.sweet_surf_inuse); a kernel before 1258 refuses the flag once and it goes off for the
+    // (IOSurfaceIsInUse, nami.display.surf_inuse); a kernel before 1258 refuses the flag once and it goes off for the
     // process. More imports than fit in one record: sent without the list (the kernel then holds every import).
     static constexpr uint32_t kMaxListedBos = (4096 - 8 - sizeof(NativeAdrenoAbiSubmit) - sizeof(NativeAdrenoAbiSubmitBoList)) /
                                               sizeof(NativeAdrenoAbiSubmitBo);

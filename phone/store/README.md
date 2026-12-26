@@ -3,7 +3,7 @@
 Zero Apple userland binaries are modified on disk. Everything runs through:
 
 1. **`phone/store/sweet_mescal_shim.m`** (`sweet_mescal_shim.dylib`) — injected at `exec` time via
-   `kern.sweet_exec_inject` into `AppStore`, `appstored`, `itunesstored`, `accountsd`, and `amsaccountsd`:
+   `nami.sec.exec_inject` into `AppStore`, `appstored`, `itunesstored`, `accountsd`, and `amsaccountsd`:
    - Mescal (`AMSMescal` / `SSVFairPlaySAPSession`) signing routed to `sapd` (`127.0.0.1:8099/sign`)
    - No-passcode `akpu`/`SecAccessControl` → `cku` keychain downgrade in `ACDKeychain*`
    - `AMSDevice.hardwarePlatform` (`t8030`), `AMSDevice.deviceGUID` (`021122334455`), `Configurator/2.21` UA,

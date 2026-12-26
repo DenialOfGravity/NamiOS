@@ -23,7 +23,7 @@ static int avail(void)   /* MB of the kernel's GPU pool free: this port's curren
 {
 	int v = 0;
 	size_t n = sizeof v;
-	return sysctlbyname("kern.sweet_gpu_pool_avail_mb", &v, &n, NULL, 0) == 0 ? v : 0;
+	return sysctlbyname("nami.gpu.pool_avail_mb", &v, &n, NULL, 0) == 0 ? v : 0;
 }
 static void *watch(void *a)
 {

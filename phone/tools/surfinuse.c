@@ -1,5 +1,5 @@
 /*
- * surfinuse: IOSurfaceIsInUse probe for xnu 1258 (kern.sweet_surf_inuse).
+ * surfinuse: IOSurfaceIsInUse probe for xnu 1258 (nami.display.surf_inuse).
  *   surfinuse              create a surface; IsInUse; IncrementUseCount -> IsInUse; DecrementUseCount -> IsInUse;
  *                          then Increment and exit without Decrement, checked from a second process (posix_spawn of itself): the
  *                          count must go with the client that made it (1258: SweetSurfaceRef::free)

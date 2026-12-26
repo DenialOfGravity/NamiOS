@@ -48,7 +48,7 @@ void removeSurfaces();
 void setSurfaceSeed(uint32_t id, uint32_t seed);
 // (redfin hm-int5) the submit flag HM_GATE_FLAG sets (reserved bit 0) accepted from now on (false: refused, as every kernel so far)
 void setSubmitFlagsAccepted(bool on);
-// (redfin xnu 1314) a kernel with kern.sweet_surf_coh = 1: the BO list + kernel-coherent flag accepted, BoMap's 16-byte
+// (redfin xnu 1314) a kernel with nami.gpu.surf_coh = 1: the BO list + kernel-coherent flag accepted, BoMap's 16-byte
 // reply for surface imports, the kernel's clean at submission and invalidate at IOSurfaceLock (counted apart)
 void setKernelCoherent(bool on);
 int surfaceRefs(uint32_t id);   // references the transport holds (lookups not yet released)

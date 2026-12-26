@@ -7,7 +7,7 @@
 //   2  render-pass decisions: HM_PASS as each draw pass closes (sysmem or GMEM, bins, samples, size, attachments)
 //   4  shader stats: HM_SHADER for every stage or kernel compileStage / compileAir hand out (ir3's numbers when
 //      compiled now, the Kernel's when read from the memo or the cache)
-//   8  counter snapshots: the 64-bit counters kern.sweet_gpuperf_regs lists, read beside each encoder's stamps
+//   8  counter snapshots: the 64-bit counters nami.gpu.gpuperf_regs lists, read beside each encoder's stamps
 //      (CP_REG_TO_MEM), HM_CTR with their deltas; a missing or empty sysctl reads no counter
 // Header-only, as trace.hpp: every binary the core links into has it.
 #pragma once
@@ -138,7 +138,7 @@ inline std::vector<uint32_t> parseRegs(const char* text) {
     return out;
 }
 
-// kern.sweet_gpuperf_regs, read again at most once a second (or when FORCE is true)
+// nami.gpu.gpuperf_regs, read again at most once a second (or when FORCE is true)
 inline std::vector<CounterSpec> counterSpecs(bool force = false) {
     static std::mutex lock;
     static std::vector<CounterSpec> specs;
@@ -152,8 +152,7 @@ inline std::vector<CounterSpec> counterSpecs(bool force = false) {
 #if defined(__APPLE__)
         char text[1024];
         size_t len = sizeof text - 1;
-        if ((sysctlbyname("nami.gpu.gpuperf_regs", text, &len, nullptr, 0) == 0 ||
-             sysctlbyname("kern.sweet_gpuperf_regs", text, &len, nullptr, 0) == 0) && len < sizeof text) {
+        if (sysctlbyname("nami.gpu.gpuperf_regs", text, &len, nullptr, 0) == 0 && len < sizeof text) {
             text[len] = '\0';
             specs = parseSpecs(text);
         } else {
@@ -166,7 +165,7 @@ inline std::vector<CounterSpec> counterSpecs(bool force = false) {
     return specs;
 }
 
-// kern.sweet_gpuperf_regs, read again at most once a second (a kernel patch fills it; missing or empty: none)
+// nami.gpu.gpuperf_regs, read again at most once a second (a kernel patch fills it; missing or empty: none)
 inline std::vector<uint32_t> counterRegs() {
     std::vector<uint32_t> regs;
     for (const CounterSpec& s : counterSpecs()) regs.push_back(s.reg);

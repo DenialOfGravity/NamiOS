@@ -426,13 +426,13 @@ note = "USR-13/USR-19/USR-20 App Store/Mescal/Keychain shim; USR-20 adds real KB
 [[file]]
 path = "/var/local/bin/namisapd"
 source = "usr20/namisapd"
-sha256 = "fddd578790ca763708536a8d96d6a8a5ff25ee8e2905645649e4125790f008b0"
+sha256 = "7f362a0bdae979eea65a6bbbdffd62eb30aa34e163b4368d51aa2632f9392174"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/USR-20"
-sha = "1495e189"
-note = "USR-20 clean-room arm64 Store SAP-200 + KBSYNC daemon on 127.0.0.1:8099 (apple-auth v0.1.3 + MbedTLS 3.6.2, zero Apple binaries); replaces legacy sapd-ios"
+sha = "7f362a0b"
+note = "USR-20 clean-room arm64 Store SAP-200 + KBSYNC daemon on 127.0.0.1:8099 (apple-auth v0.1.3 + MbedTLS 3.6.2, 64MB Jetsam limit, zero Apple binaries); replaces legacy sapd-ios"
 
 [[file]]
 path = "/var/local/lib/ios27-shims/sweet_icloud_shim.dylib"
@@ -490,13 +490,13 @@ note = "FairPlay App Store binary decryptor + CodeDirectory SHA-1/SHA-256 page r
 [[file]]
 path = "/var/local/bin/namifpcd"
 source = "usr20/namifpcd"
-sha256 = "e368a36b2a4b5bbd079b2a3615fd9976d5ce290aaa62d5fbe48283be1412f021"
+sha256 = "34ba0606e02d5d616543edc11267fd284323e06bf5342cdd916154348e13e8eb"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/USR-20"
-sha = "1495e189"
-note = "NamiOS FairPlay App Store auto-decrypt daemon (kqueue EVFILT_VNODE + 10s fallback poll); launchd job org.iosonpixel.sweetfpw starts it"
+sha = "34ba0606"
+note = "NamiOS FairPlay App Store auto-decrypt daemon (kqueue EVFILT_VNODE, 30m placeholder watch, 256MB Jetsam limit, 10s fallback poll); launchd job org.iosonpixel.sweetfpw starts it"
 
 [[file]]
 path = "/var/local/bin/namictl"

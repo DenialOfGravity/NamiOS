@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | GPU-57/antigravity |
 | Branch | `task/GPU-57` (worktree `~/wt27/GPU-57`) |
 | Priority | - |
 | Value / complexity | ?/5 / ?/5 |
@@ -33,4 +33,4 @@ verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
 ## Stop and report if
 
 ## Result log
-
+- 2026-12-27 00:39 GPU-57/antigravity [r27-pwr27-1 (D881C646)]: Read learnings hmetal L68 L69 L78, perf L6 L12 L27 L54, surface L4, stability L2. Baseline traced on r27-pwr27-1 (earth3d-swipe p90 200.5 ms, AegirPoster GPU_SUBMIT p90 252 ms, xr_encode 5.87 ms, 1346 Earth cloud/atmo draws refused from missing A008). Next: NamiMetal fixes + kernel DCVS/poster pacing

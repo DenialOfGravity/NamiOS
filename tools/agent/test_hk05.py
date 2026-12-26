@@ -239,7 +239,7 @@ firmware = ["/var/local/fw/*"]
 "nami.debug.b" = 0
 [[process]]
 name = "sweettoold"
-restart = "/var/local/bin/sweetctl kill sweettoold"
+restart = "/var/local/bin/namictl kill sweettoold"
 [[process]]
 name = "wland"
 restart = "/var/local/bin/psx -k wland"
@@ -315,7 +315,7 @@ mode = "644"
         self.assertIn('nami.debug.b 2', sc_conf)
         # Intent-safe restart command from [[process]] was used (`sweetctl kill sweettoold`)
         rlog = open(os.path.join(self.phone_root, '.mock-restarts.log')).read()
-        self.assertIn('sweetctl kill sweettoold', rlog)
+        self.assertIn('namictl kill sweettoold', rlog)
 
         # Conflicting 3rd task touching HM_FOO must fail with exit 75!
         r_conf = self.run_tool('state.py', 'overlay', 'set', 'BAD-99', '/var/local/hmetal/env:HM_FOO', '99')

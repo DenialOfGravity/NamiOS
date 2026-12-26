@@ -47,7 +47,6 @@ buttons = "63500,137583,28800,11400,51300,10500,62200,10500,1000,1,1,1"
 roots = [
   "/var/local",
   "/System/Library/Extensions/NamiMetal.bundle",
-  "/System/Library/Extensions/SweetMetal2.bundle",
   "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
   "/System/Library/xpc",
   "/Applications/SweetControl.app",

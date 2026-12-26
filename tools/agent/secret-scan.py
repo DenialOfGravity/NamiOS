@@ -6,7 +6,7 @@
   python3 tools/agent/secret-scan.py --range A..B     scan all added lines & touched paths in git commit range A..B
   python3 tools/agent/secret-scan.py FILE [FILE...]   scan specific files
 
-Excludes xnu/patches/ (frozen upstream/author headers) and upstream xnu/src/ (non-sweet/redfin) & phone/hmetal/mesa/.
+Excludes xnu/patches/ (frozen upstream/author headers) and upstream xnu/src/ (paths without sweet, nami, redwood, flame or redfin) & phone/hmetal/mesa/.
 Exits 0 when clean, 1 on any hit.
 """
 import argparse
@@ -25,11 +25,11 @@ FORBIDDEN_PATH_RE = re.compile(
     r'|(?:^|/)private/(?:camera|store)/'
     r'|(?:^|/)[^/]*launchd\.plist'
     r'|^state/files/'
-    r'|(?:^|/)sweet_(?:cam_ife|icp_ipe)\.h$'
-    r'|(?:^|/)SweetFairPlay'
+    r'|(?:^|/)(?:sweet|nami)_(?:cam_ife|icp_ipe)\.h$'
+    r'|(?:^|/)(?:Sweet|Nami)FairPlay'
     r'|(?:^|/)redfin-extract-fairplay\.py$'
-    r'|^phone/(?:appleid|sweetstore|installd)/'
-    r'|(?:^|/)(?:sweetfpdecrypt\.c|sweetadhocsign\.m|sweetipa\.m|ipainstall\.m|ipainstall-ents\.plist|org\.iosonpixel\.sweetipad\.plist)$'
+    r'|^phone/(?:appleid|sweetstore|namistore|installd)/'
+    r'|(?:^|/)(?:(?:sweet|nami)fpdecrypt\.c|(?:sweet|nami)adhocsign\.m|(?:sweet|nami)ipa\.m|ipainstall\.m|ipainstall-ents\.plist|org\.iosonpixel\.(?:sweet|nami)ipad\.plist)$'
     r'|^tasks/STR-\d+\.md$'
     r'|^docs/learnings/(?:accounts|apsd|codesign|fairplay|ipatool|store)\.md$'
     # AGT-04: Qualcomm firmware (MBN/MDT and split .bNN parts) and rmtfs/EFS images (IMEI, calibration)
@@ -60,7 +60,7 @@ SELF_PATH = 'tools/agent/secret-scan.py'
 def _skip_content(norm):
     if norm == SELF_PATH or EXCLUDE_PATH_RE.match(norm):
         return True
-    if norm.startswith('xnu/src/') and 'sweet' not in norm.lower() and 'redfin' not in norm.lower():
+    if norm.startswith('xnu/src/') and not re.search(r'sweet|nami|redwood|flame|redfin', norm, re.I):
         return True
     return False
 

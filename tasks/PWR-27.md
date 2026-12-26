@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/PWR-27` (worktree `~/wt27/PWR-27`) |
 | Priority | tier 1 of 4 |
@@ -41,4 +41,4 @@ with smoothness unchanged.
 `kern.apfs_push_stats` shows missed > 0: `kern.apfs_push_mode` 1, and report.
 
 ## Result log
-
+- 2026-12-26 23:24 PWR-27/claude [r27-pwr27-1 (D881C646)]: merged: task/PWR-27 (afd6c5d3). verified (driver) on r27-pwr27-1 (D881C646), RAM boot only, NOT flashed (boot slot still r27-usr19-1). Read learnings apfs L1-L12, perf L12/L15/L36. HFI: seq reached 4536, 0 'no ack' (sped up by toggling nami.gpu.dcvs 0/1, 2 votes a cycle); no 2 h soak in normal use yet. APFS push mode 3: missed 0 (modes 4 and 2), walk 141 -> 11-31 ms under churn. Boost 250 ms: Home paging 2v 10.1 vs 9.7 %, legs 8-13 %. 0 panic/CRASH in 18 min, display and Wi-Fi ok. Left on the phone: the new kernel; no temp settings. Undo: boot r27-usr19-1, or kern.apfs_push_mode 1 / nami.gpu.dcvs_boost_ms 1000

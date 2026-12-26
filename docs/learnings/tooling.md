@@ -273,3 +273,7 @@ Evidence: SYS-10 2026-12-26: state apply --manifest of 10 entries, 13 of 13 puts
 ### L67 · 2026-12-26 19:18 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
 Most nami.* switches are declared with SYSCTL_*(_nami_<sub>, OID_AUTO, leaf, ...), but 27 nami.net.* ones come from the QINT()/QUINT() macros in sweet_qmux.c, so a search for OID_AUTO misses them and calls a live switch missing. tools/agent/nami-names.tsv holds the full old-to-new table; test_nami_names.py checks it against both forms and fails when a switch or file in it is renamed or removed, so update the table in the same commit.
 Evidence: tools/agent/test_nami_names.py test_table_is_true on 7c636efd; git grep 'QINT(' xnu/src/bsd/dev/nami/core/sweet_qmux.c
+
+### L68 · 2026-12-26 19:18 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+26 nami.net.* switches are declared by the QINT() macro in sweet_qmux.c, not by a visible SYSCTL_*(_nami_<sub>, OID_AUTO, leaf, ...) line, so a search for OID_AUTO misses them and calls a live switch missing; every other nami.* switch has that line. tools/agent/nami-names.tsv holds the full old-to-new table; test_nami_names.py checks it against both forms and fails when a switch or file in it is renamed or removed, so update the table in the same commit.
+Evidence: git grep 'QINT(' main -- xnu/src/bsd/dev/nami/core/sweet_qmux.c (26 uses and the #define); test_table_is_true on 7c636efd

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/USR-19` (worktree `~/wt27/USR-19`) |
 | Priority | tier 1 of 4 |
@@ -44,3 +44,6 @@
 
 - **verified (userland):** `naminacd --test-once` completes live `setup.icloud.com/setup/qualify/{cert,session}` + `NACSign` on Pixel 5; `sweet_icloud_shim.dylib` loads cleanly across target daemons with 0 crashes; `setup.icloud.com` requests carry `X-MMe-Nas-Qualify` and return `HTTP 200`.
 - **human-verified:** Owner confirms Settings Apple Account / iCloud sign-in, iCloud menu opening cleanly, and Settings Sign Out working cleanly without hangs.
+
+## Result log
+- 2026-12-26 19:34 USR-19/antigravity [r27-usr19-1 (0907B69D)]: merged: task/USR-19 (30e1e206). Read: userland L74, swfp L5, ios16/launchd L2. Left on phone: r27-usr19-1 (kern.uuid 0907B69D-35E2-39BD-AB8B-ECE031855719, verified cold RAM-boot, panic 0 CRASH 0, Wi-Fi HTTP 200), /var/local/bin/naminacd (58ba8b34, 256 MB Jetsam limit, verified under launchd with live /absinthe-sign), /var/local/lib/ios27-shims/sweet_icloud_shim.dylib (3293c7d6), /var/local/lib/ios27-shims/sweet_mescal_shim.dylib (d0274f9b), /var/local/dsc-alt/launchd.plist (+org.iosonpixel.naminacd; handed off to SYS-10 to add namifpcd). Verified (human-verified): owner confirmed Settings Sign Out, native iCloud Sign In (CloudKit+IMAPMail+7 child accounts), iCloud menu loading cleanly, and iCloud Photos syncing into Gallery. Undo: pa27 boot r27-sys10-7 or touch /var/local/scratch/nacd/disable_all.

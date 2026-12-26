@@ -50,3 +50,8 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   into `naminacd`.
 - **Unicorn Engine** (<https://github.com/unicorn-engine/unicorn>, GPL-2.0): ARM64 CPU emulator compiled
   out-of-git by `phone/store/build-nac-deps.sh` and linked into `naminacd`.
+- **apple-auth** (<https://github.com/apple-auth/apple-auth>, MIT): clean-room C++20 SAP-200 and Store
+  KBSYNC library compiled out-of-git by `phone/store/build-sap-deps.sh` and linked into `namisapd`.
+- **MbedTLS** (TrustedFirmware / Mbed TLS, <https://github.com/Mbed-TLS/mbedtls>, Apache-2.0): cryptographic
+  library (`libmbedcrypto`, `libmbedx509`) compiled out-of-git by `phone/store/build-sap-deps.sh` and linked
+  into `namisapd`.

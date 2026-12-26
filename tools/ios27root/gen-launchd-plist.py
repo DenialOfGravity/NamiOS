@@ -56,7 +56,7 @@ PWR02_DROP_LABELS = {
 }
 USR04_DROP_KEYS = {'/System/Library/LaunchDaemons/com.apple.CommCenter-noncellular.plist'}
 DROPBEAR_KEY = '/System/Library/LaunchDaemons/com.sweet.dropbear.plist'
-SAPD_KEY = '/System/Library/LaunchDaemons/org.iosonpixel.sapd.plist'
+SAPD_KEY = '/System/Library/LaunchDaemons/org.iosonpixel.namisapd.plist'
 SWEETFPW_KEY = '/System/Library/LaunchDaemons/org.iosonpixel.sweetfpw.plist'
 NAMINACD_KEY = '/System/Library/LaunchDaemons/org.iosonpixel.naminacd.plist'
 PEARL_KEY = '/System/Library/LaunchDaemons/com.apple.biometrickitd.pearl.plist'
@@ -73,10 +73,9 @@ DROPBEAR_JOB = {
     'StandardErrorPath': '/var/local/dropbear.out',
 }
 SAPD_JOB = {
-    'Label': 'org.iosonpixel.sapd',
-    'ProgramArguments': ['/var/local/sapd/sapd-ios', 'serve'],
+    'Label': 'org.iosonpixel.namisapd',
+    'ProgramArguments': ['/var/local/bin/namisapd', 'serve'],
     'EnvironmentVariables': {
-        'SAPD_HOME': '/var/local/sapd/sapd-home',
         'SAP_HARDWARE_ID_HEX': '021122334455',
     },
     'RunAtLoad': True,
@@ -84,20 +83,20 @@ SAPD_JOB = {
     'ThrottleInterval': 10,
     'POSIXSpawnType': 'Adaptive',
     'UserName': 'root',
-    'StandardOutPath': '/var/local/sapd/sapd.log',
-    'StandardErrorPath': '/var/local/sapd/sapd.log',
+    'StandardOutPath': '/var/local/namisapd.log',
+    'StandardErrorPath': '/var/local/namisapd.log',
 }
-# STR-01: auto-decrypt FairPlay App Store installs (phone/store/namifpcd).
+# STR-01 / USR-20: instant kqueue (EVFILT_VNODE) auto-decrypt for App Store installs.
 # Exits 2 while /var/local/lib/sweetfp/cred.bin is absent, so KeepAlive retries
 # until the owner's key is deployed; RunAtLoad + SuccessfulExit:false mirrors
-# sapd (iOS 27.3 launchd ignores KeepAlive.PathState without RunAtLoad).
+# namisapd (iOS 27.3 launchd ignores KeepAlive.PathState without RunAtLoad).
 SWEETFPW_JOB = {
     'Label': 'org.iosonpixel.sweetfpw',
     'ProgramArguments': ['/var/local/bin/namifpcd'],
     'EnvironmentVariables': {
         'SFPD_CRED': '/var/local/lib/sweetfp/cred.bin',
         'SFPD_ROOT': '/var/containers/Bundle/Application',
-        'SFPD_INTERVAL': '5',
+        'SFPD_INTERVAL': '10',
     },
     'RunAtLoad': True,
     'KeepAlive': {'SuccessfulExit': False},

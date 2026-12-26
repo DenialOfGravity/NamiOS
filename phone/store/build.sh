@@ -143,7 +143,28 @@ say "Building naminacd (USR-19 standalone Absinthe/NAC daemon)"
 fix_ios27_macho "$OUT/naminacd" 1
 "$LDID" -Cadhoc -S "$OUT/naminacd"
 
+SAP_DEPS="${SAP_DEPS:-$BR/sap-deps}"
+if [ ! -f "$SAP_DEPS/build/lib/libapple_auth.a" ] || [ ! -f "$SAP_DEPS/build/lib/libmbedcrypto.a" ]; then
+	say "Building SAP static dependencies (MbedTLS 3.6.2 + apple-auth v0.1.3)"
+	"$DIR/build-sap-deps.sh"
+fi
+
+say "Building namisapd (USR-20 clean-room SAP-200 + KBSYNC daemon)"
+"$IOS_CXX" -target arm64-apple-ios27.0 -isysroot "$IOS_SDK" \
+	-std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -fobjc-arc \
+	-DAPPLE_AUTH_STATIC_DEFINE \
+	-I"$SAP_DEPS/build/include" \
+	-I"$SAP_DEPS/src/apple-auth/include" \
+	"$DIR/namisapd.mm" \
+	"$SAP_DEPS/build/lib/libapple_auth.a" \
+	"$SAP_DEPS/build/lib/libmbedx509.a" \
+	"$SAP_DEPS/build/lib/libmbedcrypto.a" \
+	-framework Foundation -lobjc \
+	-o "$OUT/namisapd"
+fix_ios27_macho "$OUT/namisapd" 1
+"$LDID" -Cadhoc -S "$OUT/namisapd"
+
 say "Built store helpers in $OUT:"
 ls -lh "$OUT/sapd-ios" "$OUT/appleid-construct" "$OUT/sweet_mescal_shim.dylib" \
-	"$OUT/sweet_icloud_shim.dylib" "$OUT/naminacd" \
+	"$OUT/sweet_icloud_shim.dylib" "$OUT/naminacd" "$OUT/namisapd" \
 	"$OUT/sweetfpdecrypt" "$OUT/namifpcd" "$OUT/runmobile"

@@ -212,11 +212,11 @@ restart = "reboot"
 [[file]]
 path = "/var/local/dsc-alt/launchd.plist"
 source = "usr20/dsc-alt-launchd.plist"
-sha256 = "81d97f9624dd0d71c476694477d97b72970dca1c7df3e78281e3007cb46ced9d"
+sha256 = "f89ad37c305cfafc6c4ee545eb7550ca0567b3199407f690ea044069466953c7"
 mode = "644"
 owner = "0:0"
 restart = "reboot"
-note = "the list launchd uses with sweetdsc (SYS-05); PWR-25: PerfPowerServices + powerlogHelperd; USR-13: PathState-gated fairplayd.H2; STR-01/SYS-10/USR-20: org.iosonpixel.sweetfpw (/var/local/bin/namifpcd, kqueue + 10s fallback); USR-19: org.iosonpixel.naminacd; USR-20: org.iosonpixel.namisapd replaces org.iosonpixel.sapd"
+note = "the list launchd uses with sweetdsc (SYS-05); PWR-25: PerfPowerServices + powerlogHelperd; USR-13: PathState-gated fairplayd.H2; STR-01/SYS-10/USR-20: org.iosonpixel.sweetfpw (/var/local/bin/namifpcd, kqueue + 10s fallback); USR-19: org.iosonpixel.naminacd; USR-20: org.iosonpixel.namisapd (Interactive) replaces org.iosonpixel.sapd"
 
 [[file]]
 path = "/var/local/dsc-alt/libBKDM1.dylib"
@@ -415,13 +415,13 @@ restart = "SpringBoard"
 [[file]]
 path = "/var/local/lib/ios27-shims/sweet_mescal_shim.dylib"
 source = "usr20/sweet_mescal_shim.dylib"
-sha256 = "08fce9461d249b7381a358cf00e482eed29808eb1b8191c4eb9ffe6ad29c6f1c"
+sha256 = "35ccf3b0ff158c116f7bfeabef2e6ab98b0dac1ccbefd49233522f765c9f3129"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/USR-20"
-sha = "1495e189"
-note = "USR-13/USR-19/USR-20 App Store/Mescal/Keychain shim; USR-20 adds real KBSYNC injection via namisapd (/kbsync.bin) and non-rewritten MZBuy (paid/IAP) signing"
+sha = "35ccf3b0"
+note = "USR-13/USR-19/USR-20 App Store/Mescal/Keychain shim; USR-20 adds real KBSYNC injection via namisapd (/kbsync.bin), non-rewritten MZBuy signing, and fail-closed Mescal (retries -1004, never falls back to broken native AMSMescalFairPlay)"
 
 [[file]]
 path = "/var/local/bin/namisapd"

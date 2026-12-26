@@ -10,10 +10,12 @@ REPO="$(cd "$DIR/../.." && pwd)"
 . "$REPO/tools/agent/localbuild/env.sh"
 
 IOS_CC="${IOS_CC:-$LBIN/ios-cc}"
+IOS_CXX="${IOS_CXX:-$LBIN/ios-clang++}"
 LDID="${LDID:-$(command -v ldid || echo "$TC/bin/ldid")}"
 OUT="${OUT:-$DIR/out}"
 
 [ -x "$IOS_CC" ] || die "ios-cc not found at $IOS_CC (run localbuild setup first)"
+[ -x "$IOS_CXX" ] || die "ios-clang++ not found at $IOS_CXX (run localbuild setup first)"
 [ -x "$LDID" ] || die "ldid not found at $LDID"
 
 mkdir -p "$OUT"
@@ -114,6 +116,34 @@ say "Building sweet_mescal_shim.dylib"
 fix_ios27_macho "$OUT/sweet_mescal_shim.dylib" 1
 "$LDID" -Cadhoc -S "$OUT/sweet_mescal_shim.dylib"
 
+say "Building sweet_icloud_shim.dylib (USR-19 iCloud NAC/Settings/SignOut shim)"
+"$IOS_CC" -dynamiclib -O2 -Wall -Wextra -Werror -fPIC -fobjc-arc \
+	-install_name /var/local/lib/ios27-shims/sweet_icloud_shim.dylib \
+	-framework Foundation -lobjc \
+	-o "$OUT/sweet_icloud_shim.dylib" "$DIR/sweet_icloud_shim.m"
+fix_ios27_macho "$OUT/sweet_icloud_shim.dylib" 1
+"$LDID" -Cadhoc -S "$OUT/sweet_icloud_shim.dylib"
+
+NAC_DEPS="${NAC_DEPS:-$BR/nac-deps}"
+if [ ! -f "$NAC_DEPS/build/lib/libunicorn_arm64.a" ] || [ ! -f "$NAC_DEPS/build/lib/libipa_nac_ios.a" ]; then
+	say "Building NAC static dependencies (Unicorn 2.1.1 + WindySha/iOSStore)"
+	"$DIR/build-nac-deps.sh"
+fi
+
+say "Building naminacd (USR-19 standalone Absinthe/NAC daemon)"
+"$IOS_CXX" -target arm64-apple-ios27.0 -isysroot "$IOS_SDK" \
+	-std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -fobjc-arc \
+	-I"$NAC_DEPS/src/iOSStore/app/src/main/cpp" \
+	-isystem "$NAC_DEPS/build/include" \
+	"$DIR/naminacd.mm" \
+	"$NAC_DEPS/build/lib/libipa_nac_ios.a" \
+	"$NAC_DEPS/build/lib/libunicorn_arm64.a" \
+	-framework Foundation -framework Security -lz -lobjc \
+	-o "$OUT/naminacd"
+fix_ios27_macho "$OUT/naminacd" 1
+"$LDID" -Cadhoc -S "$OUT/naminacd"
+
 say "Built store helpers in $OUT:"
 ls -lh "$OUT/sapd-ios" "$OUT/appleid-construct" "$OUT/sweet_mescal_shim.dylib" \
+	"$OUT/sweet_icloud_shim.dylib" "$OUT/naminacd" \
 	"$OUT/sweetfpdecrypt" "$OUT/namifpcd" "$OUT/runmobile"

@@ -258,6 +258,8 @@ build_ios27-userland() {
 	install -m755 phone/haptics/out/NamiHaptics.dylib "$U/var/local/lib/NamiHaptics.dylib"
 	install -m755 phone/fps/out/NamiFPS.dylib "$U/var/local/lib/NamiFPS.dylib"
 	install -m755 phone/store/out/sweet_mescal_shim.dylib "$U/var/local/lib/ios27-shims/sweet_mescal_shim.dylib"
+	install -m755 phone/store/out/sweet_icloud_shim.dylib "$U/var/local/lib/ios27-shims/sweet_icloud_shim.dylib"
+	install -m755 phone/store/out/naminacd "$U/var/local/bin/naminacd"
 	install -m755 phone/store/out/appleid-construct "$U/var/local/bin/appleid-construct"
 	install -m755 phone/store/out/sapd-ios "$U/var/local/sapd/sapd-ios"
 	# STR-01: FairPlay App Store binary decryptor + auto-decrypt daemon + run-as-mobile launcher

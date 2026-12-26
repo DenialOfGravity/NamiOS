@@ -4,7 +4,7 @@
   hm-passes.py TRACE.swtr [--proc backboardd] [--from MS] [--to MS] [--top N] [--cbs N] [--ctr overview|NAME,...]
                [--slow N] [--labels FILE] [--json OUT]
 
-Events (class 0x21 subclass 0xA6, code << 2; phone/hmetal/upstream/include/hakios-metal/perf.hpp, src/command.cpp):
+Events (class 0x21 subclass 0xA6, code << 2; metal/include/hakios-metal/perf.hpp, src/command.cpp):
   HM_ENC  (1) a1 GPU start tick, a2 GPU end tick (CP_ALWAYS_ON 19.2 MHz; the end after a WFI), a3 kind<<56 | seq<<16 | i
               (kind 1 render 2 compute 3 blit), a4 FNV-1a 32 of the encoder label (0 none)
   HM_LABEL(2) a1 hash, a2..a4 first 24 bytes of the label (only the first time a process sees it)

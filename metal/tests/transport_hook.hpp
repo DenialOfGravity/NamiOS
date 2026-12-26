@@ -1,6 +1,6 @@
 // (redfin) Which Transport a test's Gpu gets over its FakeGpu: the fake itself (upstream's way), or, built with
-// -DHMETAL_TEST_TRANSPORT=fn, fn(fake): phone/hmetal/redfin's NativeAdreno transport in front of the same fake, so
-// that the suites run end to end through it (phone/hmetal/redfin/tests/Makefile, `make e2e`).
+// -DHMETAL_TEST_TRANSPORT=fn, fn(fake): metal/transport's NativeAdreno transport in front of the same fake, so
+// that the suites run end to end through it (metal/transport/tests/Makefile, `make e2e`).
 #pragma once
 #include <memory>
 

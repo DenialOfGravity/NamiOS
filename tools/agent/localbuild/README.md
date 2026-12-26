@@ -20,7 +20,7 @@ The action returns at once (`started pid ... -> builds/logs/<...>.log`); the bui
 `builds/<TARGET>/<REF>-<sha10>/` in the project folder: `BUILD.txt` (source sha, ref, time, `result ok|FAILED`),
 `build.log`, and the outputs:
 
-- xnu: `kernel.development.sweet.gz` (as on the builds-xnu branch), `SHA256SUMS`, `KLOG_PA.txt` (the agent's
+- xnu: `kernel.development.nami.gz` (as on the builds-xnu branch), `SHA256SUMS`, `KLOG_PA.txt` (the agent's
   `klog` address for this kernel); on failure `errors.txt`, `errors-context.txt`, `tail.txt`, `make.log.gz`.
 - userland: the same files as the builds-userland branch (RedwoodAudio.driver with `_CodeSignature`, dropbearmulti,
   dash, toybox, wland, sensd, btd, fastrpcd, phone tools, ...).

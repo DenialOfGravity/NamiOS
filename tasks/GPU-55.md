@@ -58,7 +58,7 @@ Execute the remaining feasible 3D and Metal 3/4 parity features in incremental, 
 4. **Stage 4 (`G5.1`):**
    - Implement the `MTL4*` ObjC wrapper classes (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTLTensor`) over `hakios-metal`'s C++ core and verify `MetalFX` / `MTL3On4` paths.
 5. **Per-stage verification:**
-   - After each stage, add host unit tests, run `ir3sweep` across the 20 Apple libraries, rebuild `HakiosMetal.bundle` + cache seed if codegen changed, run new `hm3dtest` cases on device, and verify UI/Maps/3D apps.
+   - After each stage, add host unit tests, run `ir3sweep` across the 20 Apple libraries, rebuild `NamiMetal.bundle` + cache seed if codegen changed, run new `hm3dtest` cases on device, and verify UI/Maps/3D apps.
 
 ## Done when
 

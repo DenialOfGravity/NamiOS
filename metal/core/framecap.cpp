@@ -1,4 +1,4 @@
-// (GPU-10) Zero-idle-cost binary per-call frame capture ring in HakiosMetal.
+// (GPU-10) Zero-idle-cost binary per-call frame capture ring in NamiMetal.
 
 #include "hakios-metal/framecap.hpp"
 

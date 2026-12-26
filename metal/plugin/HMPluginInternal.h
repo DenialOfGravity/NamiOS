@@ -1,5 +1,5 @@
 /*
- * HMPluginInternal.h — internal declarations shared across HakiosMetal.bundle modules.
+ * HMPluginInternal.h — internal declarations shared across NamiMetal.bundle modules.
  * Factorised from HakiosMetalCA.orig.m + redfin additions (GPU-38).
  */
 #ifndef HM_PLUGIN_INTERNAL_H
@@ -747,7 +747,7 @@ struct hm_standin_kind {
 @end
 
 
-/* Cross-module Metal methods implemented on HakiosMetal* classes */
+/* Cross-module Metal methods implemented on NamiMetal* classes */
 @interface NamiMetalTexture (HMPluginCrossTU)
 - (NSUInteger)width;
 - (NSUInteger)height;

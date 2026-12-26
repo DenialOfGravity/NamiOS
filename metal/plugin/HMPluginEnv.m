@@ -1,9 +1,9 @@
 /*
  * HMPluginEnv.m — standalone /var/local/hmetal/env, persistent stage-cache,
- * CoreAnimation deep-FB/compression prefs, and luma-boost loader inside HakiosMetal.bundle.
+ * CoreAnimation deep-FB/compression prefs, and luma-boost loader inside NamiMetal.bundle.
  *
  * Removes any dependency on SweetMetal2.bundle (m2shim.m) / sweetmtl=2 so direct
- * HakiosMetal loading (sweetmtl=3) configures every process identically.
+ * NamiMetal loading (sweetmtl=3) configures every process identically.
  */
 #import "HMPluginInternal.h"
 #include "hm_env_parse.h"

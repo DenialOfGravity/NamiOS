@@ -23,7 +23,7 @@
  *   namictl boot-set NAME VALUE         remember a nami.* value in /var/local/sweetctl/boot.conf
  *   namictl boot-del NAME | boot-list
  *   namictl boot-apply [--once]         set every boot.conf value now (--once: only once per kernel boot;
- *                                        SweetFPS.dylib runs it from SpringBoard at every SpringBoard start)
+ *                                        NamiFPS.dylib runs it from SpringBoard at every SpringBoard start)
  *   namictl canvas [320|360|375|390 | W H] [--render]
  *                                        read or set logical canvas via IOMobileFramebufferSetCanvasSize (sel 53);
  *                                        --render atomically restarts backboardd right after applying
@@ -665,7 +665,7 @@ kv(const char *path, const char *key, const char *val, int op)	/* op 0 get, 1 se
 
 /* ---- processes ---- */
 
-/* (ws-hm-fallback) a kill on purpose: the Metal dispatcher (phone/hmetal/bench/m2shim.m) does not count the killed
+/* (ws-hm-fallback) a kill on purpose: the Metal dispatcher (m2shim.m, removed with SYS-10) does not count the killed
  * instance's start toward its crash trip. Before signalling: HM_INTENT/NAME gets one "TIME PID SIG" line for each process
  * signalled; a kill of backboardd or SpringBoard also HM_INTENT/_ui ("TIME": the processes that go down with the render
  * server or SpringBoard: SpringBoard, posters, apps).

@@ -1,6 +1,6 @@
 /*
  * hm_env_parse.h — standalone pure-C parser and cache/CA-pref configuration
- * for /var/local/hmetal/env, shared by HakiosMetal.bundle (HMPluginEnv.m) and
+ * for /var/local/hmetal/env, shared by NamiMetal.bundle (HMPluginEnv.m) and
  * host unit tests (bench/hm_env_test.c).
  */
 #ifndef HM_ENV_PARSE_H
@@ -141,7 +141,7 @@ hm_env_is_locked(const struct hm_env_locked *locked, const char *key)
 /*
  * Parse an hmetal/env file:
  *   KEY=VALUE                 backboardd only
- *   *:KEY=VALUE               every HakiosMetal process (backboardd included)
+ *   *:KEY=VALUE               every NamiMetal process (backboardd included)
  *   NAME[,NAME2]:KEY=VALUE    process(es) matching getprogname()
  * Pre-existing CLI env keys in `locked` are preserved, while later lines in the
  * same file override earlier lines (e.g. *:HM_PREWARM=0 then HM_PREWARM=1).

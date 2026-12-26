@@ -2,7 +2,7 @@
 """Metal selectors Apple's driver has and NamiMetal does not, with who calls them on iOS 27.3.
 
 Reads the saved decompiles (~/redfin27-work/re/NAME/{index.tsv,NAME-all.c}, made by its scripts/sweep.sh and
-symbolicate.py) and phone/hmetal/bench/plugin/*.m. For each driver class it prints the selectors that Apple's class
+symbolicate.py) and metal/plugin/*.m. For each driver class it prints the selectors that Apple's class
 (AGX + IOGPU) or Metal's debug wrapper has and ours lacks: what answers instead (the size of _MTL*'s own method, or
 nothing) and the frameworks that send it. A selector name is all that is matched: a caller may mean another class.
 """

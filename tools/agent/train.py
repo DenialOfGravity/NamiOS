@@ -87,7 +87,7 @@ def classify_paths(
         if any(_glob_match(p, g) for g in merge_safe):
             continue
         matched = False
-        # Check specific subsystems before core-exclusive catch-alls so e.g. xnu/src/bsd/dev/sweet_gpu.c -> gpu
+        # Check specific subsystems before core-exclusive catch-alls so e.g. xnu/src/bsd/dev/nami/qcom/sweet_gpu.c -> gpu
         for name, cfg in subs.items():
             if name == 'core-exclusive':
                 continue

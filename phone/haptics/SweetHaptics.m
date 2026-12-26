@@ -1,5 +1,5 @@
 /*
- * SweetHaptics.dylib: UIKit haptic feedback and the system vibrate sound on redfin's
+ * NamiHaptics.dylib: UIKit haptic feedback and the system vibrate sound on redfin's
  * DRV2624 motor. The kernel (xnu 0912) inserts it into SpringBoard and apps when booted
  * with sweetui=1 and the file is at /var/local/lib/NamiHaptics.dylib; each pulse is one
  * sysctl write (nami.audio.haptic = ms | strength << 16) that only queues it for the

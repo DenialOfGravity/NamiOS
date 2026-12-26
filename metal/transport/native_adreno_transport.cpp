@@ -1233,7 +1233,7 @@ std::unique_ptr<Transport> nativeAdrenoTransportOn(unsigned int connection, std:
 std::unique_ptr<Transport> openNativeAdrenoGpu(std::string* why) {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAcceleratorES"));
     if (s == 0) {
-        *why = "no IOAcceleratorES service: the kernel has not published the GPU (SweetAccelerator)";
+        *why = "no IOAcceleratorES service: the kernel has not published the GPU (NamiAccelerator)";
         return nullptr;
     }
     io_connect_t c = 0;

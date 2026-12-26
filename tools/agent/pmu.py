@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pmu.py: CPU performance counters of the phone (nami.power.pmu, bsd/dev/sweet_pmu.c, GPU-32) as rates.
+"""pmu.py: CPU performance counters of the phone (nami.power.pmu, bsd/dev/nami/qcom/sweet_pmu.c, GPU-32) as rates.
 
   pmu.py [--set 1..5] [--secs S] [--during CMD]   count for S seconds (CMD, a shell line on the PC, runs meanwhile,
                                                   e.g. 'pa27 swipe 900 1200 180 1200 150'), print the tables

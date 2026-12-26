@@ -11,7 +11,7 @@ The repository reorganizes and renames `ios27-redfin` in place (preserving full 
 | **Project / Repo** | `ios27-redfin` | `NamiOS` (`namios`) |
 | **XNU machine config** | `MACHINE_CONFIG=SWEET`, `MASTER.arm64.sweet.MacOSX`, `ARM64_BOARD_CONFIG_SWEET` | `MACHINE_CONFIG=NAMI`, `MASTER.arm64.nami.MacOSX` + layered guards (`CONFIG_NAMI` core, `CONFIG_NAMI_QCOM` SoC, `CONFIG_BOARD_<DEV>` board) |
 | **Kernel binary** | `kernel.development.sweet` | `kernel.release.nami` / `kernel.development.nami` (coordinated with `KRN-20`) |
-| **XNU driver tree** | Flat `bsd/dev/sweet_*` + `flame_*` + `redwood_*` | `xnu/src/bsd/dev/nami/{core,qcom,periph,soc}/`, `osfmk/platform/nami/`, `iokit/Kernel/arm/nami/` |
+| **XNU driver tree** | Flat `bsd/dev/sweet_*` + `flame_*` + `redwood_*` | `xnu/src/bsd/dev/nami/{core,qcom,periph}/`, `osfmk/platform/nami/`, `iokit/Kernel/arm/nami/` |
 | **Sysctl namespace** | 469 flat `kern.sweet_*` | Structured top-level **`nami.*`** (`nami.gpu.*`, `nami.display.*`, `nami.power.*`, `nami.sched.*`, `nami.ufs.*`, `nami.net.*`, `nami.cam.*`, `nami.audio.*`, `nami.debug.*`) |
 | **IOKit classes** | `SweetFramebuffer`, `SweetAccelerator`, `RedwoodWLAN`, … | `NamiFramebuffer`, `NamiAccelerator`, `NamiWLAN`, … *(stock Apple match names such as `IOAcceleratorES`, `IOMobileFramebuffer`, `AppleM2ScalerCSCDriver` stay untouched)* |
 | **Adreno Metal driver** | `phone/hmetal/{upstream,bench/plugin,redfin,mesa}` | Top-level standalone **`metal/`** (`core/`, `plugin/`, `compiler/`, `transport/`, `tests/`, `bench/`, `tools/`) → **`NamiMetal.bundle`** *(MIT-attributed to HakiOS / OOSEX GANG & Mesa/Freedreno)* |
@@ -37,6 +37,9 @@ The transitional fallbacks are gone (SYS-10 cleanup): the kernel answers only to
 A few old names stay in the kernel until SYS-04 merges, because its VideoToolbox plug-ins on the phone read them and turn
 hardware video off without them: the sysctls `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class
 of `NamiVenus`. Source file names, log tags and many comments still say `sweet` / `Sweet`; they are not an interface.
+
+Working rules (what to call new things, where new code goes, which old names stay): AGENTS.md "NamiOS names and
+architecture". Every rename is in `tools/agent/nami-names.tsv`; `pa27 names NAME` looks one up.
 
 ## 4. Phased Execution Roadmap
 
@@ -64,4 +67,4 @@ of `NamiVenus`. Source file names, log tags and many comments still say `sweet` 
 ### Phase 4 — Polish, Owner Boot-Slot Flash & GitHub Rename *(done: flashed, repository renamed, fallbacks removed)*
 - Separate bench/lab harness files cleanly, archive closed tasks under `tasks/archive/`.
 - Full end-to-end verification + owner flashes first NamiOS boot-slot image; drop transitional `pa27` fallback.
-- Tag `archive/ios27-redfin-pre-namios` and rename GitHub repository `DenialOfGravity/ios27-redfin` → `DenialOfGravity/NamiOS`.
+- Tag `ios27-redfin-pre-namios` and rename GitHub repository `DenialOfGravity/ios27-redfin` → `DenialOfGravity/NamiOS`.

@@ -79,7 +79,7 @@ $(HOSTOUT)/drawbench: tools/drawbench.cpp $(HOST) $(wildcard include/hakios-meta
 drawbench: $(HOSTOUT)/drawbench
 
 # (redfin hm-cache) the stage cache's host tool (tools/hm-seed.cpp): `make MESA=1 out/host-mesa/hm-seed`, with
-# CXXFLAGS='-O2 -g -DHAKIOS_METAL_MESA_ID=\"...\"' as phone/hmetal/build.sh makes it, so that its key is the phone's
+# CXXFLAGS='-O2 -g -DHAKIOS_METAL_MESA_ID=\"...\"' as metal/build.sh makes it, so that its key is the phone's
 $(HOSTOUT)/hm-seed: tools/hm-seed.cpp $(HOST) $(wildcard include/hakios-metal/*.hpp)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ tools/hm-seed.cpp $(HOST) $(HOSTLIBS)

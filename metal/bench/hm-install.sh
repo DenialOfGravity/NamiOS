@@ -1,8 +1,8 @@
 #!/bin/sh
-# hm-install.sh SRC TAG: install the Metal dispatcher + hakios-metal on the phone WITHOUT overwriting files in place.
+# hm-install.sh SRC TAG: install the Metal driver (NamiMetal.bundle) on the phone WITHOUT overwriting files in place.
 #
-#   SRC  a folder on the phone holding this build's bench/ output: SweetMetal2-shim.bundle/, HakiosMetal.bundle/,
-#        hm-env.default, hm-install.sh (copy the build's bench/ folder there with `files put` first; dSYMs and seed/ need not go)
+#   SRC  a folder on the phone holding this build's bench/ output: NamiMetal.bundle/, hm-env.default,
+#        hm-install.sh (copy the build's bench/ folder there with `files put` first; dSYMs and seed/ need not go)
 #  env  (hm-int4) the phone's /var/local/hmetal/env is never replaced: the template goes to env.default and the template
 #        lines the env lacks or sets differently are printed for a hand merge. HMI_BENCH=1 also installs hmbench + metallib.
 #   TAG  names the backups: FILE.pre-TAG (made once; an existing one is kept)
@@ -17,8 +17,7 @@
 set -eu
 T=/var/local/bin/toybox
 [ -x "$T" ] || T=
-DST_SHIM=/System/Library/Extensions/SweetMetal2.bundle
-DST_HM=/var/local/hmetal/lib/HakiosMetal.bundle
+DST_HM=/System/Library/Extensions/NamiMetal.bundle
 DST_ENV=/var/local/hmetal/env
 
 put() {	# SRC DST TAG: backup DST once, then copy SRC -> DST.new and rename it over DST
@@ -61,8 +60,7 @@ envmerge() {	# TEMPLATE ENV TAG (hm-int4): the phone's env is kept as it is. The
 case ${1:-} in
 restore)
 	TAG=${2:?tag}
-	for f in SweetMetal2 Info.plist _CodeSignature/CodeResources; do restore "$DST_SHIM/$f" "$TAG"; done
-	for f in HakiosMetal Info.plist _CodeSignature/CodeResources; do restore "$DST_HM/$f" "$TAG"; done
+	for f in NamiMetal Info.plist _CodeSignature/CodeResources; do restore "$DST_HM/$f" "$TAG"; done
 	restore "$DST_ENV" "$TAG"
 	restore "$DST_ENV.default" "$TAG"
 	# (hm-int5) the seed: the one before this install back, by rename
@@ -78,8 +76,7 @@ restore)
 	;;
 *)
 	SRC=$1 TAG=${2:?tag}
-	for f in SweetMetal2 Info.plist _CodeSignature/CodeResources; do put "$SRC/SweetMetal2-shim.bundle/$f" "$DST_SHIM/$f" "$TAG"; done
-	for f in HakiosMetal Info.plist _CodeSignature/CodeResources; do put "$SRC/HakiosMetal.bundle/$f" "$DST_HM/$f" "$TAG"; done
+	for f in NamiMetal Info.plist _CodeSignature/CodeResources; do put "$SRC/NamiMetal.bundle/$f" "$DST_HM/$f" "$TAG"; done
 	envmerge "$SRC/hm-env.default" "$DST_ENV" "$TAG"
 	# optional part of the build output (hm-int3 file set): the benchmark and its metallib
 	if [ "${HMI_BENCH:-0}" = 1 ]; then
@@ -90,7 +87,7 @@ restore)
 	# compile with THIS build's hm-seed. It is valid for this build's cache key alone (HAKIOS_METAL_CACHE_FORMAT + the Mesa
 	# id, BUILD's KEY.txt): a stage of another key is never looked up, so an old seed is harmless but useless. Unpacked into
 	# cache-seed.new, then renamed over cache-seed (the one before kept as cache-seed.pre-TAG once); every process reads it
-	# through HAKIOS_METAL_CACHE_SEED (the dispatcher's "/var/local/hmetal/cache:/var/local/hmetal/cache-seed")
+	# through HAKIOS_METAL_CACHE_SEED (HMPluginEnv's "/var/local/hmetal/cache:/var/local/hmetal/cache-seed")
 	if [ -f "$SRC/cache-seed.tgz" ]; then
 		SEED=/var/local/hmetal/cache-seed
 		$T mkdir -p "$SEED.new.$$"
@@ -104,7 +101,7 @@ restore)
 		echo "seed: $n stages in $SEED ($([ -f "$SRC/cache-seed.key" ] && $T cat "$SRC/cache-seed.key" || echo 'key not recorded'))"
 	fi
 	# host-only parts, never installed: seed/ (hm-seed, mkseed.sh: run on the PC), *.dSYM
-	[ -f "$SRC/SHA256SUMS" ] && echo "build SHA256SUMS: $($T grep 'HakiosMetal.bundle/HakiosMetal' "$SRC/SHA256SUMS" | $T cut -c1-16) HakiosMetal"
+	[ -f "$SRC/SHA256SUMS" ] && echo "build SHA256SUMS: $($T grep 'NamiMetal.bundle/NamiMetal' "$SRC/SHA256SUMS" | $T cut -c1-16) NamiMetal"
 	;;
 esac
 echo "done; now: /var/local/bin/psx -k backboardd (once)"

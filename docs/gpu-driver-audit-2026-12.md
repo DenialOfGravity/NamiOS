@@ -1,5 +1,8 @@
 # Pixel 5 iOS 27.3 Metal GPU Driver Audit (2026-12)
 
+> A dated report: it uses the names and paths from before NamiOS (`phone/hmetal/`, `kern.sweet_*`, `HakiosMetal`). `pa27 names NAME`
+> gives the current one. Its line numbers belong to the commit it was written on.
+
 **Audit Date:** 2026-12-25
 **Target Platform:** Google Pixel 5 (`redfin` / Qualcomm SM7250 / Adreno 620) running iOS 27.3 (`24C69`, `iPhone12,3` / `D421AP`) on `xnu-12377.121.6`
 **Baseline Audited:** `main` @ `a8cc67f` (strictly read-only static code audit, host unit test execution, RE analysis review, historical trace/benchmark review, and learnings validation; zero phone or hardware commands executed)

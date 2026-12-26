@@ -6,7 +6,7 @@
 #   out/namictl            -> /var/local/bin/namictl, then: toybox chown root:wheel /var/local/bin/namictl && chmod 4755 /var/local/bin/namictl
 #   out/SweetControl.app/*  -> /Applications/SweetControl.app/ (root:wheel, binary 755), then: lsreg /Applications/SweetControl.app; respring
 #   (optional) app/Knobs.json -> /var/local/sweetctl/knobs.json to edit the menu on the phone without a rebuild
-# The FPS overlay is in SweetFPS.dylib (phone/fps/SweetHUD.m).
+# The FPS overlay is in NamiFPS.dylib (phone/fps/SweetHUD.m).
 set -e
 cd "$(dirname "$0")"
 CC=../../work/userland/bin/ios-cc

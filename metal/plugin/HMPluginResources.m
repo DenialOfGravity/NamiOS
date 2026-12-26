@@ -1442,7 +1442,7 @@ HM_REFUSES_OUT_LOUD
  * which is what the wallpaper's own HEIC declares) and range, made again when the surface's seed moves as the other
  * copies are. Each 2x2 block of luma takes its one chroma sample (the 4:2:0 siting). */
 /* (redfin hmyc) the matrix (1 BT.601, 2 BT.709) and range of a two-plane surface: its IOSurfaceYCbCrMatrix attachment
- * when it has one; without (SweetSurface drops values), an HD '420v' picture (1280x720 and up, a decoder's) BT.709 as
+ * when it has one; without (NamiSurface drops values), an HD '420v' picture (1280x720 and up, a decoder's) BT.709 as
  * CoreVideo tags those and SweetMetal2 takes them, anything else BT.601 (the wallpaper's HEIC, the camera's 420f).
  * Full range unless '420v'. */
 void

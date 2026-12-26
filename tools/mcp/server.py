@@ -1,4 +1,4 @@
-"""redfin27-mcp: Unified OAuth 2.1 Streamable HTTP MCP server for ios27-redfin (Pixel 5 iOS 27.3)."""
+"""redfin27-mcp: Unified OAuth 2.1 Streamable HTTP MCP server for NamiOS (~/ios27-redfin, Pixel 5 iOS 27.3)."""
 
 from __future__ import annotations
 
@@ -1027,6 +1027,7 @@ def redfin_guide() -> str:
             "  Logs: avoid recursive grep over logs/; use pa_run(['klog'|'digest',...]) or fs_search on one file.",
             "Rules (redfin_doc('agents') = AGENTS.md; same for every agent):",
             "  Read before you guess: pa_run(['learnings','--grep',RE]) searches iOS 27 + the [iOS 16] mirror (leads, less certain).",
+            "  Names: use the NamiOS ones (nami.<sub>.*, Nami*, metal/): pa_run(['names', OLD]) translates; AGENTS.md 'NamiOS names and architecture'.",
             "  Learnings explain how things work (prerequisites, ABIs, addresses, cause -> effect), never state; close-out needs one.",
             "  Say how you verified: human-verified (owner confirmed) > verified (userland, seen from iOS) > verified (driver).",
             "Safety:",

@@ -6,9 +6,9 @@
  * The device is made the way Metal.framework makes it (MTLRegisterDevices): the IOAcceleratorES service's port goes
  * to -initWithAcceleratorPort: of the plug-in's device class, loaded from its bundle with NSBundle. Nothing of the
  * system is changed: backboardd keeps its own device; this is one more v2 client of the kernel's GPU service.
- *   m2v  /System/Library/Extensions/SweetMetal2.bundle, SweetMTL2Device (metal2vulkan + Turnip; read-only use, the
- *        process has to be listed in /var/local/mtl2-clients)
- *   hm   /var/local/hmetal/lib/HakiosMetal.bundle (HMB_BUNDLE=PATH: another), HakiosMetalDevice (hakios-metal on NativeAdreno; bench/build.sh)
+ *   m2v  iOS 16's driver (SweetMTL2Device, metal2vulkan + Turnip), gone from iOS 27: only with HMB_M2V_BUNDLE=PATH naming
+ *        an old SweetMetal2.bundle (the process has to be listed in /var/local/mtl2-clients)
+ *   hm   /System/Library/Extensions/NamiMetal.bundle (HMB_BUNDLE=PATH: another), NamiMetalDevice (hakios-metal on NativeAdreno; bench/build.sh)
  * Both plug-ins register Objective-C classes of their own, so one process loads one of them.
  *
  * Workloads, all into an offscreen BGRA8 1080x2340 IOSurface-backed render target (a CoreAnimation framebuffer's shape):
@@ -268,8 +268,8 @@ int main(int argc, char **argv)
 			bundlePath = getenv("HMB_M2V_BUNDLE") ? getenv("HMB_M2V_BUNDLE") : "/System/Library/Extensions/SweetMetal2.bundle";   /* (GPU-01) the system one is the dispatcher shim since ws-hm-fallback: /var/local/hmetal/lib/SweetMetal2.bundle is metal2vulkan itself */
 			className = "SweetMTL2Device";
 		} else {
-			bundlePath = getenv("HMB_BUNDLE") ? getenv("HMB_BUNDLE") : "/var/local/hmetal/lib/HakiosMetal.bundle";   /* (GPU-01) where state/redfin.toml installs it */
-			className = "HakiosMetalDevice";
+			bundlePath = getenv("HMB_BUNDLE") ? getenv("HMB_BUNDLE") : "/System/Library/Extensions/NamiMetal.bundle";   /* (GPU-01) where state/redfin.toml installs it */
+			className = "NamiMetalDevice";
 			setenv("HAKIOS_METAL_ALL", "1", 1);     /* bench/plugin.py: the device for this process too, not backboardd alone */
 			if (!getenv("HAKIOS_METAL_CACHE")) {
 				mkdir("/var/local/hmetal/cache", 0777);

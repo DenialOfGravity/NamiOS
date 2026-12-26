@@ -2,9 +2,9 @@
 """replay-bench.py LABEL --replay FILE [--runs N] [--trace] [--temp-max C] [--no-reset] [--hz 90]
 
 A benchmark made of a real person's session (GPU-28): the touch stream recorded by `pa session` (touch-replay.py
-extract) is played back sample for sample by the kernel (bsd/dev/sweet_usb.c "replay", from a priority-92 kernel
+extract) is played back sample for sample by the kernel (bsd/dev/nami/qcom/sweet_usb.c "replay", from a priority-92 kernel
 thread at each sample's own time), so every run repeats the same flings, swipes, taps and app launches at the same
-speeds, and two variants (a HakiosMetal switch, a kernel branch) can be compared on what the owner actually does.
+speeds, and two variants (a NamiMetal switch, a kernel branch) can be compared on what the owner actually does.
 
 Per run (RUN = LABEL-HHMMSS):
   1. temperature gate: sweetmon's temp.max <= --temp-max (default 45 C; waits up to 180 s): a hot phone caps the CPUs;

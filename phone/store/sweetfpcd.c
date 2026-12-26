@@ -1,5 +1,5 @@
 /*
- * sweetfpcd — automatic FairPlay decrypt daemon for iOS 27.3 App Store installs.
+ * namifpcd — automatic FairPlay decrypt daemon for iOS 27.3 App Store installs.
  *
  * installd leaves App Store downloads encrypted (LC_ENCRYPTION_INFO_64
  * cryptid=1, SC_Info sinf + supf). Stock iOS runs them only when the
@@ -72,7 +72,7 @@ static uint64_t scan_root(const char *root, int *had_err) {
 	*had_err = 0;
 	DIR *d = opendir(root);
 	if (!d) {
-		fprintf(stderr, "sweetfpcd: opendir %s: %s\n", root, strerror(errno));
+		fprintf(stderr, "namifpcd: opendir %s: %s\n", root, strerror(errno));
 		*had_err = 1;
 		return 0;
 	}
@@ -110,7 +110,7 @@ int main(int argc, char **argv) {
 	uint64_t csz = 0;
 	uint8_t *cred = readfile(credp, &csz);
 	if (!cred || csz != 16) {
-		fprintf(stderr, "sweetfpcd: credential %s missing or not 16 bytes\n", credp);
+		fprintf(stderr, "namifpcd: credential %s missing or not 16 bytes\n", credp);
 		return 2;
 	}
 	g_cred = cred;
@@ -122,7 +122,7 @@ int main(int argc, char **argv) {
 	if (iv && *iv) interval = atoi(iv);
 	if (interval < 1) interval = 1;
 
-	printf("sweetfpcd: root=%s cred=%s interval=%ds\n", root, credp, interval);
+	printf("namifpcd: root=%s cred=%s interval=%ds\n", root, credp, interval);
 	fflush(stdout);
 	int root_clean = 0;
 	ino_t last_root_ino = 0;
@@ -143,7 +143,7 @@ int main(int argc, char **argv) {
 			uint64_t pages = scan_root(root, &had_err);
 			uint32_t reh = g_rehashed - reh_before;
 			if (pages > 0 || reh > 0) {
-				printf("sweetfpcd: decrypted %llu pages, rehashed %u binaries (total pages=%llu rehashed=%u errors=%u)\n",
+				printf("namifpcd: decrypted %llu pages, rehashed %u binaries (total pages=%llu rehashed=%u errors=%u)\n",
 				       (unsigned long long)pages, reh, (unsigned long long)g_pages, g_rehashed, g_err);
 				fflush(stdout);
 			}

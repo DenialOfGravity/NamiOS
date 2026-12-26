@@ -1,7 +1,7 @@
 // hakios-metal's Transport (the msm DRM requests of hakios's HakiosGPU) on top of our kernel's GPU user client: the
-// NativeAdreno ABI v1 (phone/hmetal/redfin/NativeAdrenoABI.h) that SweetAccelerator's v2 client speaks (xnu/src
-// bsd/dev/sweet_gpu.c + iokit/Kernel/arm/SweetAccelerator.cpp). It lets the vendored hakios-metal core
-// (phone/hmetal/upstream) run on redfin's kernel without a HakiosGPU service.
+// NativeAdreno ABI v1 (metal/transport/NativeAdrenoABI.h) that NamiAccelerator's v2 client speaks (xnu/src
+// bsd/dev/nami/qcom/sweet_gpu.c + iokit/Kernel/arm/nami/SweetAccelerator.cpp). It lets the vendored hakios-metal core
+// (metal/core) run on redfin's kernel without a HakiosGPU service.
 //
 // Conventions copied from phone/turnip/v2test.cpp and the darwin backend: the service is IOAcceleratorES, opened with
 // type 0x4147; every method is tunnelled through selector 0 as {'NTNL', method, payload}; buffers are BoAlloc'd 4 KiB

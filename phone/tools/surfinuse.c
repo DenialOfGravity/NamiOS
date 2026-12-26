@@ -2,7 +2,7 @@
  * surfinuse: IOSurfaceIsInUse probe for xnu 1258 (nami.display.surf_inuse).
  *   surfinuse              create a surface; IsInUse; IncrementUseCount -> IsInUse; DecrementUseCount -> IsInUse;
  *                          then Increment and exit without Decrement, checked from a second process (posix_spawn of itself): the
- *                          count must go with the client that made it (1258: SweetSurfaceRef::free)
+ *                          count must go with the client that made it (1258: NamiSurfaceRef::free)
  *   surfinuse scan [MS]    look up every surface id (1..4095) and sample IsInUse every 2 ms for MS (default 500):
  *                          per surface the fraction of samples in use (GPU holds flip it; the display's surfaces
  *                          stay in use); one line per surface seen in use, then a summary

@@ -4,7 +4,7 @@
  * direct (sysctl, stat, fopen); every write goes through the setuid helper /var/local/bin/namictl. A change whose
  * knob says effect respring/render/userspace/reboot is listed at the top until it is acted on, with the button that
  * makes it take effect. Kernel sysctls can be pinned ("Apply at boot": /var/local/sweetctl/boot.conf, applied by
- * SweetFPS.dylib from SpringBoard once per boot). The FPS overlay's settings live in a notify state (SweetHUD.m).
+ * NamiFPS.dylib from SpringBoard once per boot). The FPS overlay's settings live in a notify state (SweetHUD.m).
  */
 #import <UIKit/UIKit.h>
 #include <IOKit/IOKitLib.h>

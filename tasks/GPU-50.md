@@ -7,7 +7,7 @@
 | Branch | `task/GPU-50` (worktree `~/wt27/GPU-50`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (enables broken A620 LRZ, fixes scissor/cull/flat-varying rendering bugs, hardens shader cache against corruption/OOM, fixes 7 High AIR->NIR compiler bugs including silent float-atomic miscompilation, and fixes `framecap` memory leaks) / 4/5 |
-| Phone use | medium (host tests + `ir3sweep` + cache-seed rebuild + `hm3dtest` + `HakiosMetal.bundle` deploy + UBWC-off `pa27 shot` of UI/Maps/3D) |
+| Phone use | medium (host tests + `ir3sweep` + cache-seed rebuild + `hm3dtest` + `NamiMetal.bundle` deploy + UBWC-off `pa27 shot` of UI/Maps/3D) |
 | Owner needed | no |
 | Depends on | nothing (coordinate shader cache-seed rebuild with `GPU-47` if both change compiled output) |
 | Related | `docs/gpu-driver-audit-2026-12.md`, `GPU-44`, `GPU-47`, `GPU-49`, `GPU-52`, `GPU-53` |
@@ -20,7 +20,7 @@
 The 2026-12-25 code audit (`docs/gpu-driver-audit-2026-12.md`) verified High and Medium correctness, OOB, and hardware-programming bugs across the A620 render encoder, VPC linker, shader cache, Mesa AIR->NIR frontend, `ir3` patches, and `framecap`:
 
 1. **A620 LRZ completely disabled in both passes + wrong `Z_TEST_ENABLE` + missing UCHE flush (`B29` [High]):**
-   - `phone/hmetal/upstream/src/render_encode.cpp:2458, 3725-3741, 3824-3826`, `include/hakios-metal/a6xx_render_helpers.hpp:232-235`: on A620 (`hasLrzFeedback == false`), `encodeGmem` sets `FORCE_LRZ_WRITE_DIS` in `BINNING_PASS` (`:3824-3825`) AND `binControlGmem` sets it in every tile `RENDERING_PASS` (`a6xx_render_helpers.hpp:232-235`), so LRZ never writes. `:2458` sets `GRAS_LRZ_CNTL_Z_TEST_ENABLE` unconditionally even when `draw.depth.write == false`. `:3725-3741` clears LRZ via 2D `CP_BLIT` (CCU) without first flushing UCHE (`CACHE_FLUSH_TS`), risking dirty UCHE evictions overwriting cleared LRZ once LRZ writes are enabled.
+   - `metal/core/render_encode.cpp:2458, 3725-3741, 3824-3826`, `include/hakios-metal/a6xx_render_helpers.hpp:232-235`: on A620 (`hasLrzFeedback == false`), `encodeGmem` sets `FORCE_LRZ_WRITE_DIS` in `BINNING_PASS` (`:3824-3825`) AND `binControlGmem` sets it in every tile `RENDERING_PASS` (`a6xx_render_helpers.hpp:232-235`), so LRZ never writes. `:2458` sets `GRAS_LRZ_CNTL_Z_TEST_ENABLE` unconditionally even when `draw.depth.write == false`. `:3725-3741` clears LRZ via 2D `CP_BLIT` (CCU) without first flushing UCHE (`CACHE_FLUSH_TS`), risking dirty UCHE evictions overwriting cleared LRZ once LRZ writes are enabled.
 2. **Render-cull & VPC linking bugs (`B28`, `B30`, `B31` [High], `B34` [Medium]):**
    - `B28`: `render.cpp:165-169, 1581-1585, 4399-4409, 4511-4512` — `HM_CULL_SPLIT` misses `hasSc` on 1-register scissor dedup or `HM_PASS_STATIC=1` inherited scissor, restoring stale `{curTl[ei], curBr[ei]}` after IB2 split and desyncing hardware scissor from `open_->regs`.
    - `B30`: `link.cpp:151-157` — `VPC_VARYING_INTERP_MODE` computes `loc = in.inloc + c` instead of counting enabled `compmask` bits, mis-marking sparse `flat` varyings (e.g., `.z` or `.xw`) and adjacent varyings.
@@ -41,7 +41,7 @@ The 2026-12-25 code audit (`docs/gpu-driver-audit-2026-12.md`) verified High and
 5. **Framecap memory leak & race (`B25` [Medium, profiler-only — downgraded from Critical]):**
    - `framecap.cpp:203, 302, 316, 496, 515-519, 589, 866`, `framecap.hpp:177` — `Session <-> CbCollector` `shared_ptr` cycle leaks every capture, uncommitted attached CBs hang flush (`pendingCbs_` never hits 0), and `Manager::writeInProgress` is never set `true`.
 
-*(Out of critical path: `B42` in `phone/hmetal/mesa/hakios-drm/hakios.drm.c` is downgraded to Low as unbuilt on iOS 27.3 — only Turnip/Gallium/OSMesa use it.)*
+*(Out of critical path: `B42` in `metal/compiler/hakios-drm/hakios.drm.c` is downgraded to Low as unbuilt on iOS 27.3 — only Turnip/Gallium/OSMesa use it.)*
 
 ## Goal
 
@@ -59,8 +59,8 @@ Fix A620 LRZ, render-cull/VPC linking, shader cache safety, AIR->NIR compiler bu
 3. **Fix Mesa AIR->NIR & `ir3` bugs (`B35`–`B41`, `B43`):**
    - Fix `B35` (`nir_texop_lod` + operand bounds), `B36` (`e->num_ops < 9`), `B37` (`write_constant` bounds & `<N x i1>`), `B38` (sign-extend narrow GEP indices), `B39` (`live[bi]`/`taken_succ[]` in phi store pass), `B40` (signed `abs_diff`, multi-width bit ops, explicit refusal of `atomic<float>` until `GPU-55`), `B41` (`i8`/`i1` I/O & stitched returns + conditional `air.static_init`), and `B43` medium items.
 4. **Test, sweep, rebuild cache seed, and verify on device:**
-   - Add host unit tests in `phone/hmetal/upstream/tests/` and `phone/hmetal/mesa/air/` tests for `B28`–`B33`, `B35`–`B41`, and `B25`.
-   - Run `ir3sweep` across the 20 Apple libraries to verify 0 unexpected regressions and inspect shader diffs; rebuild `HakiosMetal.bundle` and host cache seed (`HM_SCRATCH_FOLD=1 HM_SCRATCH_PROMOTE=1 mkseed.sh compile`).
+   - Add host unit tests in `metal/tests/` and `metal/compiler/air/` tests for `B28`–`B33`, `B35`–`B41`, and `B25`.
+   - Run `ir3sweep` across the 20 Apple libraries to verify 0 unexpected regressions and inspect shader diffs; rebuild `NamiMetal.bundle` and host cache seed (`HM_SCRATCH_FOLD=1 HM_SCRATCH_PROMOTE=1 mkseed.sh compile`).
    - Deploy via `pa27`, run `hm3dtest`, verify `pa27 framecap` completes cleanly without leaking, and inspect Home/Control Center/Maps via UBWC-off `pa27 shot --panel`.
 
 ## Done when

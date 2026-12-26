@@ -5,7 +5,7 @@
     realuse-bench.py LABEL --no-run --klog FILE
 
 Drives continuous, finger-down 180 Hz drags through the kernel's priority-92 touch
-replayer (bsd/dev/sweet_usb.c `replay begin/add/go` via touch-replay.py), covering
+replayer (bsd/dev/nami/qcom/sweet_usb.c `replay begin/add/go` via touch-replay.py), covering
 the real-use patterns that single-fling scripts (transition-bench.py, --swipe round)
 miss:
   home-today      Home Page 1 drag pulling Today View (x 430<->650, 2 s period)

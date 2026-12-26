@@ -1,4 +1,4 @@
-// stagedis (GPU-04): disassemble HakiosMetal .stage cache entries (compiler.cpp stageCacheBlob: magic, Stage, words) and
+// stagedis (GPU-04): disassemble NamiMetal .stage cache entries (compiler.cpp stageCacheBlob: magic, Stage, words) and
 // print each stage's inputs, outputs, register footprint and wave size. The entries come from the phone's
 // /var/local/hmetal/cache (derived from Apple's shaders: keep them and their listings out of git). Build in WSL against
 // the local hmesa build (localbuild `build hmesa`):

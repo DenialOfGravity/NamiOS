@@ -46,7 +46,6 @@ class StateManifestAndDaemonTests(unittest.TestCase):
             ['audiomxd'],
         )
         self.assertEqual(self.state.restart_of('/var/local/hmetal/env'), ['backboardd'])
-        self.assertEqual(self.state.restart_of('/var/local/lib/SweetHaptics.dylib'), ['SpringBoard'])
         self.assertEqual(self.state.restart_of('/var/local/lib/NamiHaptics.dylib'), ['SpringBoard'])
         self.assertEqual(self.state.restart_of('/System/Library/Extensions/NamiMetal.bundle'), ['backboardd'])
         self.assertIn('audiomxd', self.state.PROCESSES)

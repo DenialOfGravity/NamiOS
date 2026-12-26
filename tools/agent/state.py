@@ -1295,16 +1295,13 @@ RESTART = [  # (glob on the phone path, process names restarted when it changes)
     ('/var/local/bin/sweetmon', 'sweetmon'),
     ('/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver', 'audiomxd'), ('/var/local/redwood-call-route', 'audiomxd'),
     ('/System/Library/Extensions/NamiMetal.bundle', 'backboardd'), ('/System/Library/Extensions/NamiMetal.bundle/*', 'backboardd'),
-    ('/System/Library/Extensions/HakiosMetal.bundle', 'backboardd'), ('/System/Library/Extensions/HakiosMetal.bundle/*', 'backboardd'),
-    ('/System/Library/Extensions/SweetMetal2.bundle', 'backboardd'), ('/var/local/hmetal/lib/*', 'backboardd'),
     ('/var/local/hmetal/env', 'backboardd'),
     ('/var/local/hmetal/ca/env', 'backboardd'), ('/var/local/hmetal/hm-only', 'backboardd'),
     ('/var/local/hmetal/m2-procs', 'backboardd'), ('/var/local/hmetal/m2-fallback', 'backboardd'),
     ('/var/local/mtl2-env', 'backboardd'), ('/var/local/mtl2-clients', 'backboardd'),
     ('/var/local/lib/NamiHaptics.dylib', 'SpringBoard'),
     ('/var/local/lib/NamiFPS.dylib', 'SpringBoard'),
-    ('/var/local/lib/SweetHaptics.dylib', 'SpringBoard'),
-    ('/var/local/lib/SweetFPS.dylib', 'SpringBoard'), ('/var/local/sweethud', 'SpringBoard'),
+    ('/var/local/sweethud', 'SpringBoard'),
     ('/var/local/sweetfps', 'SpringBoard'), ('/var/local/sweetcell.conf', 'SpringBoard'),
     ('/System/Library/xpc/launchd.plist', 'reboot'), ('/var/local/bin/sensd-probe.sh', 'reboot'),
 ]
@@ -1364,8 +1361,6 @@ def restart_of(p):
 
 DEFAULT_MANAGED = {
     'roots': ['/var/local', '/System/Library/Extensions/NamiMetal.bundle',
-              '/System/Library/Extensions/HakiosMetal.bundle',
-              '/System/Library/Extensions/SweetMetal2.bundle',
               '/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver',
               '/System/Library/xpc', '/Applications/SweetControl.app',
               '/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches'],

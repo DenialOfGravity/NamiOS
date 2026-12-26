@@ -101,9 +101,6 @@ firmware = [
   "/var/local/fw/*",
   "/var/local/hexagon",
   "/var/local/hexagon/*",
-  "/var/local/sapd/sapd-ios.real",
-  "/var/local/sapd/sapd-home",
-  "/var/local/sapd/sapd-home/*",
   "/dev/*",
 ]
 secret = [
@@ -460,16 +457,6 @@ note = "USR-19 standalone Absinthe/NAC daemon on 127.0.0.1:19836 (Unicorn ARM64 
 path = "/var/local/bin/appleid-construct"
 source = "builds/ios27-userland/task_USR-13-06304178bf/var/local/bin/appleid-construct"
 sha256 = "4b053db1b6ba72c4858a4cf07862f46b793fbf66e149777b5cac998b10c808fd"
-mode = "755"
-owner = "0:0"
-target = "ios27-userland"
-ref = "task/USR-13"
-sha = "06304178bf"
-
-[[file]]
-path = "/var/local/sapd/sapd-ios"
-source = "builds/ios27-userland/task_USR-13-06304178bf/var/local/sapd/sapd-ios"
-sha256 = "be8d38adc4b1d7d108b2c1506835bb737c475b36ab849be919cc866ccd975b50"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"

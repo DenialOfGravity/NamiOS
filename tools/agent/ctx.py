@@ -4,7 +4,7 @@
 Works on git refs of ~/ios27-redfin (no checkout needed), so it always reads the code that was really built:
   run   the commit of the kernel running on the phone (state/booted.json -> its README -> builds/xnu/REF-sha10):
         the whole repo at the running build (userland, tools, xnu/src)
-  hm    the commit of the HakiosMetal bundle in the phone-state manifest (state/redfin.toml on main): phone/hmetal as installed
+  hm    the commit of the NamiMetal bundle in the phone-state manifest (state/redfin.toml on main): phone/hmetal as installed
   xnu   main: xnu-12377.121.6 tree in xnu/src
   int   main
   any other branch / sha, or --dir PATH for a plain folder (e.g. ~/redfin-build/author-xnu)
@@ -18,7 +18,7 @@ Default refs: run + hm + xnu (unresolvable ones fall back to int). --ref R (repe
   ctx refs SYM [--path GLOB]       how often SYM is used, per file, plus the first hits
   ctx grep RE [--path GLOB]        hits per file plus the first hits (POSIX ERE, case-insensitive with -i)
   ctx show FILE[:A[-B]|:SYM]       a line range, or SYM's body (brace/indent matched); never more than 150 lines
-  ctx sysctl [RE]                  kern.sweet_* registry: name, default, where, description (cached per commit)
+  ctx sysctl [RE]                  nami.* registry: name, default, where, description (cached per commit)
 FILE may carry the ref ctx printed (run:PATH, main:PATH). With several refs, each file is reported once, from the first
 ref that has a hit ("differs in" names refs whose copy has another number of hits). Commits only: uncommitted edits
 need --dir ~/wt27/ID; a task branch needs --ref task/ID.
@@ -136,7 +136,7 @@ def manifest_files():
 def hm_ref():
     files, _ = manifest_files()
     for dst, src in files:
-        m = re.search(r'builds/hmetal[^/]*/[^/]*-([0-9a-f]{10})/.*HakiosMetal', src)
+        m = re.search(r'builds/hmetal[^/]*/[^/]*-([0-9a-f]{10})/.*NamiMetal', src)
         if m and git('rev-parse', '--verify', '-q', m.group(1) + '^{commit}').strip():
             return m.group(1)
     return None
@@ -509,8 +509,8 @@ def cmd_sysctl(pos, opts, o):
             if (ref, p) not in files:
                 _, ls = cat(p, {**opts, 'ref': [label(ref)] if label(ref) != 'run' else ['run']})
                 files[(ref, p)] = ls or []
-                for l in files[(ref, p)]:     # doc comments: " *   nami.X.Y / kern.sweet_x   what it does"
-                    m = re.match(r'^\+?\s*(\*|//|-)?\s*(nami\.\w+\.\w+|kern\.sweet_\w+)\s+(.{8,})$', l)
+                for l in files[(ref, p)]:     # doc comments: " *   nami.X.Y   what it does"
+                    m = re.match(r'^\+?\s*(\*|//|-)?\s*(nami\.\w+\.\w+)\s+(.{8,})$', l)
                     if m and not m.group(3).lstrip().startswith(('=', '(')):
                         docs.setdefault(m.group(2), m.group(3).strip())
             ls = files[(ref, p)]
@@ -566,7 +566,7 @@ def cmd_sysctl(pos, opts, o):
         json.dump(reg, open(cf, 'w'))
     rx = re.compile(pos[0], re.I) if pos else None
     rows = [(k, v) for k, v in sorted(reg.items()) if not rx or rx.search(k) or rx.search(v['desc'])]
-    o.p(f'{len(rows)} of {len(reg)} kern.sweet_* sysctls ({", ".join(label(r) for r in refs)})'
+    o.p(f'{len(rows)} of {len(reg)} nami.* sysctls ({", ".join(label(r) for r in refs)})'
         + ('' if pos else '; filter: ctx sysctl RE'))
     for k, v in rows:
         o.p(f'  {k:<30} {v["default"] or "-":>6}  {v["desc"][:90]}  ({v["where"].replace("xnu/patches/", "p/")})')

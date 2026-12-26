@@ -9,8 +9,7 @@
 #
 # ARGS (all optional, any order):
 #   -x GLOB    no sha256 for paths matching GLOB (find -path, relative to a root: './hmetal/ca/*.var*')
-#   -n NAME    sysctl to read when the sweetstate helper (phone/tools/sweetstate.c) is not installed (repeatable;
-#              a NAME without a dot means kern.sweet_NAME: dropbear refuses commands over ~9000 bytes)
+#   -n NAME    sysctl to read when the sweetstate helper (phone/tools/sweetstate.c) is not installed (repeatable)
 #   -q         no sha256 at all (fast listing)
 # Output: one record per line, TAB separated; the first field is the record type:
 #   #sweetstate 1                 format version
@@ -23,7 +22,7 @@
 #                                 look like PIN/PUK/ICCID/IMSI/IMEI/MSISDN are replaced ON THE PHONE by @PHONE@
 #                                 (redacted = how many)
 #   I path files kbytes           an ignored directory (scratch, caches, logs): only its size
-#   S name value                  a sysctl (all kern.sweet_* with the helper; else the -n names)
+#   S name value                  a sysctl (all nami.* with the helper; else the -n names)
 #   P pid ppid uid start comm     a process (start = epoch seconds, '-' without the helper)
 #   M pid comm path               an image mapped by a process (helper only: which Metal/audio bundle is live)
 #   E text                        a non-fatal error
@@ -38,7 +37,7 @@ while [ $# -gt 0 ]; do
 	case $1 in
 	-x) NOHASH="$NOHASH
 $2"; shift;;
-	-n) case $2 in *.*) NAMES="$NAMES $2";; *) NAMES="$NAMES kern.sweet_$2";; esac; shift;;
+	-n) NAMES="$NAMES $2"; shift;;
 	-q) QUICK=1;;
 	esac
 	shift
@@ -111,8 +110,8 @@ done
 # Optional roots (marked with a leading '?') are dumped when present without emitting an error when absent.
 MG=/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches
 ROOTS="/private/var/local=/var/local
-?/System/Library/Extensions/NamiMetal.bundle=/System/Library/Extensions/NamiMetal.bundle
-/System/Library/Extensions/HakiosMetal.bundle=/System/Library/Extensions/HakiosMetal.bundle
+/System/Library/Extensions/NamiMetal.bundle=/System/Library/Extensions/NamiMetal.bundle
+?/System/Library/Extensions/HakiosMetal.bundle=/System/Library/Extensions/HakiosMetal.bundle
 ?/System/Library/Extensions/SweetMetal2.bundle=/System/Library/Extensions/SweetMetal2.bundle
 ?/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver=/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver
 ?/System/Library/VideoDecoders/ExampleIPB.videodecoder=/System/Library/VideoDecoders/ExampleIPB.videodecoder
@@ -213,13 +212,9 @@ done
 
 # sysctls and processes
 if [ -x $HELPER ]; then
-	if sctl nami.board.codename >/dev/null 2>&1; then
-		$HELPER -S nami. -P -M backboardd,SpringBoard,audiomxd,CommCenter,PosterBoard
-	else
-		$HELPER -S kern.sweet_ -P -M backboardd,SpringBoard,audiomxd,CommCenter,PosterBoard
-	fi
+	$HELPER -S nami. -P -M backboardd,SpringBoard,audiomxd,CommCenter,PosterBoard
 	for n in $NAMES; do
-		case $n in nami.*|kern.sweet_*) continue;; esac
+		case $n in nami.*) continue;; esac
 		v=$(sctl "$n" 2>/dev/null) || continue
 		set -f; o=$IFS; IFS=$(printf '\n\t'); set -- ${v#*: }; IFS=' '; v="$*"; IFS=$o; set +f
 		echo "S${TAB}$n${TAB}$v"

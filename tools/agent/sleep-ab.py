@@ -2,16 +2,17 @@
 """A/B windows of system sleep on the cable (tasks/PWR-24.md).
 sleep-ab.py UUID8 KEY --out DIR --task ID [--secs 90] [--order 0110] [--mask 23]
 Screen off and nobody using the phone; stops when the first two windows had no sleep at all.
-Every window sleeps through kern.sweet_sleep_on_ac=SECS, which ends by itself. Only KEY and kern.sweet_syssleep_wake
+Every window sleeps through nami.sched.sleep_on_ac=SECS, which ends by itself. Only KEY and nami.sched.syssleep_wake
 are changed; both go back by name, with a read-back, on every exit."""
 import argparse, json, os, re, signal, subprocess, sys, time
 TOOL = os.environ.get('PA27', 'pa27')
 DATA = os.path.expanduser(os.environ.get('PADATA', '~/ios27-redfin-data'))
 SC = '/var/local/bin/sctl'
-WAKE = 'kern.sweet_syssleep_wake'
-AC = 'kern.sweet_sleep_on_ac'
-KEYS = ('kern.sweet_qmi_psave', 'kern.sweet_wlan_scan_sleep', 'kern.sweet_pdp_keep_sleep', 'kern.sweet_wlan_sleep_filter')
-SNAP = ('syssleep_stats', 'syssleep_log', 'modem_msgs', 'modem_wakes', 'qmi_psave_stats', 'ipa_stats', 'wlan_stats', 'wlan_wakes')
+WAKE = 'nami.sched.syssleep_wake'
+AC = 'nami.sched.sleep_on_ac'
+KEYS = ('nami.net.qmi_psave', 'nami.net.wlan_scan_sleep', 'nami.net.pdp_keep_sleep', 'nami.net.wlan_sleep_filter')
+SNAP = {'syssleep_stats': 'sched', 'syssleep_log': 'sched', 'modem_msgs': 'net', 'modem_wakes': 'net', 'qmi_psave_stats': 'net',
+        'ipa_stats': 'net', 'wlan_stats': 'net', 'wlan_wakes': 'net'}       # name: nami.* branch
 
 
 def pa27(*a, t=40):
@@ -62,8 +63,8 @@ def ac_off():
 def grab(d):
     os.makedirs(d, exist_ok=True)
     r = {}
-    for s in SNAP:
-        r[s] = get('kern.sweet_' + s)
+    for s, sub in SNAP.items():
+        r[s] = get(f'nami.{sub}.{s}')
         with open(f'{d}/{s}.txt', 'w') as f:
             f.write(r[s] + '\n')
     return r
@@ -98,7 +99,7 @@ def uptime():
 
 def settle(limit, step):
     """Wait until Wi-Fi is quiet (two samples in a row under 3 packets/s) or the phone has been up for LIMIT s."""
-    pk = lambda: sum(map(int, re.search(r'tx (\d+)/\d+ fail \d+ rx (\d+)', get('kern.sweet_wlan_stats')).groups()))
+    pk = lambda: sum(map(int, re.search(r'tx (\d+)/\d+ fail \d+ rx (\d+)', get('nami.net.wlan_stats')).groups()))
     t0, last, calm = time.time(), pk(), 0
     while calm < 2:
         up = uptime()

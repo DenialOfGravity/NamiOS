@@ -1,5 +1,5 @@
 {
- "source": "Mesa 85fda3b3640 src/freedreno/registers/adreno/a6xx_perfcntrs.json + a6xx_perfcntrs.xml (countable names); RBBM added from a6xx.xml (RBBM_PERFCTR_RBBM_SEL, 4 slots). Slot counts match xnu 1158 (kern.sweet_gpuperf_sel).",
+ "source": "Mesa 85fda3b3640 src/freedreno/registers/adreno/a6xx_perfcntrs.json + a6xx_perfcntrs.xml (countable names); RBBM added from a6xx.xml (RBBM_PERFCTR_RBBM_SEL, 4 slots). Slot counts match xnu 1158 (nami.gpu.gpuperf_sel).",
  "groups": {
   "RBBM": {
    "slots": 4,

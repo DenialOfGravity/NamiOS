@@ -10,7 +10,7 @@ ENV=/var/local/hmetal/env
 $P state set $ENV:HM_UBWC_DISPLAY 0 --temp | tail -1
 for v in $VALS; do
 	$P state set $ENV:$KEY "$v" --temp | tail -1
-	$P phone /var/local/bin/sweetctl render >/dev/null 2>&1; sleep 40; $P wake >/dev/null; sleep 3
+	$P phone /var/local/bin/namictl render >/dev/null 2>&1; sleep 40; $P wake >/dev/null; sleep 3
 	$P key 3 >/dev/null; sleep 2; $P key 3 >/dev/null; sleep 2                     # home page 1
 	$P shot "$L-$KEY=$v-home" --panel 2>&1 | grep -E '\.png' | head -1
 	$P swipe 540 2335 540 1200 150 >/dev/null; sleep 3                                  # Control Center

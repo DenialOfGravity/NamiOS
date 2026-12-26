@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """bench-pace.py: frame consistency during interaction, from the kernel's per-frame pacing ring (xnu 1114/1118,
-kern.sweet_pace_trace 13 + kern.sweet_pace_dump=1 after each phase; redfin-fpsbench.sh v4 does both).
+nami.display.pace_trace 13 + nami.display.pace_dump=1 after each phase; redfin-fpsbench.sh v4 does both).
 
   bench-pace.py KLOG RUN [--tsv FILE] [--hz 90]   per phase of one fpsbench run; appends one row per phase to FILE
   bench-pace.py --summary TSV LABEL [LABEL ...]   the rows of each LABEL pooled (counts summed over its runs), side by side
@@ -214,7 +214,7 @@ def run_mode(argv):
             sys.exit('unknown argument ' + argv[i])
     marks, frames, incomplete, lost = load(klog, run)
     if not frames:
-        print(f"pace: no frames from the ring for {run} (kern.sweet_pace_trace 13 and a dump per phase needed)")
+        print(f"pace: no frames from the ring for {run} (nami.display.pace_trace 13 and a dump per phase needed)")
         return
     res = analyse(marks, frames, hz)
     label = run.rsplit('-', 1)[0]

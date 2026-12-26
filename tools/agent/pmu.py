@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""pmu.py: CPU performance counters of the phone (kern.sweet_pmu, bsd/dev/sweet_pmu.c, GPU-32) as rates.
+"""pmu.py: CPU performance counters of the phone (nami.power.pmu, bsd/dev/sweet_pmu.c, GPU-32) as rates.
 
   pmu.py [--set 1..5] [--secs S] [--during CMD]   count for S seconds (CMD, a shell line on the PC, runs meanwhile,
                                                   e.g. 'pa27 swipe 900 1200 180 1200 150'), print the tables
-  pmu.py --file SAVED                             the tables from a saved kern.sweet_pmu_stats
+  pmu.py --file SAVED                             the tables from a saved nami.power.pmu_stats
 Sets: 1 stalls and misses, 2 TLB walks, 3 kernel share and exceptions, 4 caches, 5 bus. MPKI = per 1000 instructions.
-Needs a kernel with kern.sweet_pmu; phone access goes through pa27 (PA_ACTOR as usual)."""
+Needs a kernel with nami.power.pmu; phone access goes through pa27 (PA_ACTOR as usual)."""
 import argparse, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,14 +71,14 @@ def main():
     if a.file:
         return show(open(a.file).read())
     bg = subprocess.Popen(a.during, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if a.during else None
-    s = '/var/local/bin/sctl kern.sweet_pmu'
+    s = '/var/local/bin/sctl nami.power.pmu'
     t = pa('%s %d; sleep %d; %s_stats; %s 0' % (s, a.set, a.secs, s, s))
     if bg:
         bg.wait()
     if a.save:
         open(a.save, 'w').write(t)
     if 'set ' not in t:
-        sys.exit('no kern.sweet_pmu on this kernel? ' + t[:300])
+        sys.exit('no nami.power.pmu on this kernel? ' + t[:300])
     show(t)
 
 

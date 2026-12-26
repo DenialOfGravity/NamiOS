@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pace-k5.py KLOG [RUN]: xnu 1114 pacing ring (SWEET PACE: f lines from kern.sweet_pace_dump=1) per fpsbench phase.
+"""pace-k5.py KLOG [RUN]: xnu 1114 pacing ring (SWEET PACE: f lines from nami.display.pace_dump=1) per fpsbench phase.
 
 xnu 1118 (ws-int-k6+) prints each frame as four lines 'SWEET PACE: f1'..'f4' (each under the kernel log's 255-byte
 cut), all starting '<latch s.ms> id <id>'; they are joined by (latch, id) into the 1114 record, wherever other lines

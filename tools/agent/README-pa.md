@@ -21,10 +21,10 @@ every command is in docs/tools.md; this file has the details that don't fit ther
 - Installed as `~/bin/pa27` (symlink to `tools/agent/pa` in `~/ios27-redfin`, which stays on `main`). Runs natively inside WSL/Linux (`PA_MAX_LINES` output cap applies automatically when stdout is non-TTY and not piped/redirected).
 - `pa27 awake on|off|status`: keep the phone running during tests (no AP system sleep). Needed on battery, where a
   sleeping phone's frozen programs look like lost writes or hangs; on the cable the kernel stays awake by itself since
-  PWR-20. Hold a lease; `off` when done. Sleep tests on the cable: `kern.sweet_sleep_on_ac` (tasks/PWR-20.md).
+  PWR-20. Hold a lease; `off` when done. Sleep tests on the cable: `nami.sched.sleep_on_ac` (tasks/PWR-20.md).
 - `pa27 wake` (final 2026-11-19): no input within 15 s of a backboardd start (its pid's line in the hm starts file;
   PA_WAKE_BBD_QUIET=N changes it), since an early touch leaves SpringBoard hanging the screen; after the wake it checks
-  kern.sweet_fb_frames moves within 3 s of a no-op swipe (an idle screen draws nothing), else one real power off/on (key 0, pause, key 0) and checks again;
+  nami.display.fb_frames moves within 3 s of a no-op swipe (an idle screen draws nothing), else one real power off/on (key 0, pause, key 0) and checks again;
   "WAKE FAILED: frames still not moving" = the screen is stuck.
 - `pa27 shot` reads through /var/local/bin/pmemsnap when it is installed (re-reads the black runs a ~1 s /dev/pmem read
   of a slot redrawn every frame produces; PA_SHOT_PLAIN=1 = the plain file-server read).
@@ -35,7 +35,7 @@ every command is in docs/tools.md; this file has the details that don't fit ther
   their reasons (MARKER.why, /var/local/hmetal/trips/NAME.why), the hm build (from the journal's `pa27 put` lines), fallback.log.
   `clear` deletes the trip marker (the owner allows clearing to return to the newest driver) and restarts the process
   once on purpose. `test PROC` arms /var/local/hmetal/trip-test: the next start trips with reason "test".
-  Deliberate restarts (`sweetctl kill NAME`, render, respring) are not counted toward a trip: sweetctl notes them in
+  Deliberate restarts (`namictl kill NAME`, render, respring) are not counted toward a trip: namictl notes them in
   /var/local/hmetal/intent/ first (backboardd and SpringBoard also intent/_ui, for the processes that go down with them).
 - Installed as ~/bin/pa27 (symlink to tools/agent/pa in ~/ios27-redfin, which stays on main).
 

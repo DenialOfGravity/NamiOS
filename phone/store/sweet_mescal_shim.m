@@ -190,37 +190,51 @@ sapd_wait_release(sapd_wait_t *w)
 static NSData *
 sapd_sign_sync(NSData *data, NSError *__autoreleasing *errOut)
 {
-    __block NSData *result = nil;
-    __block NSError *resultErr = nil;
+    NSData *sig = nil;
+    NSError *err = nil;
 
-    sapd_wait_t *w = (sapd_wait_t *)calloc(1, sizeof(*w));
-    if (w == NULL) return nil;
-    pthread_mutex_init(&w->mu, NULL);
-    pthread_cond_init(&w->cv, NULL);
-    w->refs = 2;
+    /* Retry briefly on connection refused (-1004) in case namisapd is still starting/respawning. */
+    for (int attempt = 0; attempt < 6; attempt++) {
+        __block NSData *result = nil;
+        __block NSError *resultErr = nil;
 
-    sapd_sign_async(data, 45.0, ^(NSData *sig, NSError *err) {
+        sapd_wait_t *w = (sapd_wait_t *)calloc(1, sizeof(*w));
+        if (w == NULL) return nil;
+        pthread_mutex_init(&w->mu, NULL);
+        pthread_cond_init(&w->cv, NULL);
+        w->refs = 2;
+
+        sapd_sign_async(data, 45.0, ^(NSData *s, NSError *e) {
+            pthread_mutex_lock(&w->mu);
+            result = s;
+            resultErr = e;
+            w->done = true;
+            pthread_cond_signal(&w->cv);
+            pthread_mutex_unlock(&w->mu);
+            sapd_wait_release(w);
+        });
+
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 47;
+
         pthread_mutex_lock(&w->mu);
-        result = sig;
-        resultErr = err;
-        w->done = true;
-        pthread_cond_signal(&w->cv);
+        while (!w->done) {
+            if (pthread_cond_timedwait(&w->cv, &w->mu, &ts) != 0) break;
+        }
+        sig = result;
+        err = resultErr;
         pthread_mutex_unlock(&w->mu);
         sapd_wait_release(w);
-    });
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 47;
-
-    pthread_mutex_lock(&w->mu);
-    while (!w->done) {
-        if (pthread_cond_timedwait(&w->cv, &w->mu, &ts) != 0) break;
+        if (sig.length > 0) return sig;
+        if (err && [err.domain isEqualToString:NSURLErrorDomain] &&
+            err.code == NSURLErrorCannotConnectToHost && attempt < 5) {
+            usleep(500 * 1000);
+            continue;
+        }
+        break;
     }
-    NSData *sig = result;
-    NSError *err = resultErr;
-    pthread_mutex_unlock(&w->mu);
-    sapd_wait_release(w);
 
     if (sig == nil && errOut != NULL) {
         *errOut = err ?: [NSError errorWithDomain:@"SweetMescalErrorDomain" code:-3
@@ -273,6 +287,22 @@ make_ams_promise(NSData *sig)
     return ((id (*)(id, SEL, id))objc_msgSend)((id)cls, sel_registerName("promiseWithResult:"), sig);
 }
 
+static id
+make_ams_error_promise(NSError *err)
+{
+    Class cls = objc_getClass("AMSPromise");
+    if (cls == Nil) return nil;
+    NSError *e = err ?: [NSError errorWithDomain:@"SweetMescalErrorDomain" code:-4
+                                        userInfo:@{NSLocalizedDescriptionKey: @"namisapd unavailable"}];
+    return ((id (*)(id, SEL, id))objc_msgSend)((id)cls, sel_registerName("promiseWithError:"), e);
+}
+
+static bool
+allow_native_mescal_fallback(void)
+{
+    return flag_on("/var/local/scratch/sapd/allow_native_mescal_fallback");
+}
+
 /* --- Mescal hooks --- */
 static bool g_h_ams_sig_promise = false;
 static bool g_h_ams_sig_sync = false;
@@ -304,8 +334,12 @@ hook_ams_sig_promise(id self, SEL _cmd, id data, NSInteger type, id bag)
                       (long)type, (unsigned long)((NSData *)data).length, (unsigned long)sig.length);
             return p;
         }
-        os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: +AMSMescal signaturePromise failed (%{public}@), fallback",
+        os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: +AMSMescal signaturePromise failed (%{public}@), failing closed",
                      g_prog, err);
+        if (!allow_native_mescal_fallback()) {
+            id ep = make_ams_error_promise(err);
+            if (ep != nil) return ep;
+        }
     }
     return orig_ams_sig_promise(self, _cmd, data, type, bag);
 }
@@ -322,8 +356,12 @@ hook_ams_sig_sync(id self, SEL _cmd, id data, NSInteger type, id bag, NSError *_
             if (error) *error = nil;
             return sig;
         }
-        os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: +AMSMescal signatureFromData failed (%{public}@), fallback",
+        os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: +AMSMescal signatureFromData failed (%{public}@), failing closed",
                      g_prog, err);
+        if (!allow_native_mescal_fallback()) {
+            if (error) *error = err;
+            return nil;
+        }
     }
     return orig_ams_sig_sync(self, _cmd, data, type, bag, error);
 }
@@ -342,8 +380,12 @@ hook_ams_sess_async(id self, SEL _cmd, id data, id bag)
                       (unsigned long)((NSData *)data).length, fnv1a32((NSData *)data), (unsigned long)sig.length);
             return p;
         }
-        os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: -AMSMescalSession signData:bag: failed (%{public}@), fallback",
+        os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%{public}s]: -AMSMescalSession signData:bag: failed (%{public}@), failing closed",
                      g_prog, err);
+        if (!allow_native_mescal_fallback()) {
+            id ep = make_ams_error_promise(err);
+            if (ep != nil) return ep;
+        }
     }
     return orig_ams_sess_async(self, _cmd, data, bag);
 }
@@ -359,6 +401,10 @@ hook_ams_sess_sync(id self, SEL _cmd, id data, id bag, NSError *__autoreleasing 
                    g_prog, (unsigned long)((NSData *)data).length, (unsigned long)sig.length);
             if (error) *error = nil;
             return sig;
+        }
+        if (!allow_native_mescal_fallback()) {
+            if (error) *error = err;
+            return nil;
         }
     }
     return orig_ams_sess_sync(self, _cmd, data, bag, error);
@@ -377,6 +423,10 @@ hook_ams_fp_sign(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
                       (unsigned long)((NSData *)data).length, (unsigned long)sig.length);
             if (error) *error = nil;
             return sig;
+        }
+        if (!allow_native_mescal_fallback()) {
+            if (error) *error = err;
+            return nil;
         }
     }
     NSError *origErr = nil;
@@ -402,6 +452,10 @@ hook_ssv_sig(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
             if (error) *error = nil;
             return sig;
         }
+        if (!allow_native_mescal_fallback()) {
+            if (error) *error = err;
+            return nil;
+        }
     }
     return orig_ssv_sig(self, _cmd, data, error);
 }
@@ -417,9 +471,13 @@ hook_ssv_async(id self, SEL _cmd, id data, void (^completionBlock)(NSData *, NSE
                        g_prog, (unsigned long)inLen, (unsigned long)sig.length);
                 if (completionBlock) completionBlock(sig, nil);
             } else {
-                os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%s]: -SSVFairPlaySAPSession async failed (%{public}@), fallback",
+                os_log_error(OS_LOG_DEFAULT, "sweet-mescal[%s]: -SSVFairPlaySAPSession async failed (%{public}@), failing closed",
                              g_prog, err);
-                orig_ssv_async(self, _cmd, data, completionBlock);
+                if (!allow_native_mescal_fallback()) {
+                    if (completionBlock) completionBlock(nil, err);
+                } else {
+                    orig_ssv_async(self, _cmd, data, completionBlock);
+                }
             }
         });
         return;

@@ -54,6 +54,9 @@
 #   pa27 learnings [TOPIC] [--grep RE] [--ios16]   read them before guessing: hints, not facts (flags: confirmed,
 #                             CONTRADICTED, other kernel); includes the iOS 16.7 mirror tagged [iOS 16] (less certain)
 #   pa27 names NAME...|--check [FILE...]|--rewrite FILE...   old names <-> NamiOS names (AGENTS.md "NamiOS names")
+#   pa27 kexts [--check-sync] [--device redfin] [--only KEXT] [--out DIR] [--kernel PATH]
+#                             build & prelink-verify drop-in .kext packs from the current worktree's devices/<dev>/kexts.toml
+#                             (use with MKIMAGE_KEXTS=DIR pa27 mkimage ... for NAMI_NO_DRIVERS=1 drop-in kext images)
 #   pa27 learnings --task ID    the topics in ID's Learnings row with their newest entries (pa27 start prints it too)
 #                             The holder's lease ends after 20 min without its pa27 calls (PA_ACTOR=TASK/agent renews it):
 #                             then anyone may pa27 start; pa27 log + pa27 snap show what the dead session left.
@@ -1258,7 +1261,7 @@ esac
 # AGT-02: an unset PA_ACTOR journals the action, checkpoint or learning as "local" (43 of 81 iOS 27 boots by 2026-12-16):
 # warn on every call that is not read-only. The owner in a terminal: export PA_ACTOR=owner to silence it.
 if [ -z "${PA_ACTOR:-}" ] && [ -z "${PA_ACTOR_DEFAULT:-}" ] && [ "${PA_INNER_LOCKED:-0}" != 1 ]; then
-	case $act in help|-h|--help|os|start|log|holder|locks|tasks|names|learnings|resume|session-stop) ;;
+	case $act in help|-h|--help|os|start|log|holder|locks|tasks|names|kexts|learnings|resume|session-stop) ;;
 	*) echo "pa27: WARNING: PA_ACTOR is not set, so this is recorded as 'local'. Run pa27 start TASK --agent NAME," \
 		"then call pa27 from ~/wt27/TASK, or prefix PA_ACTOR=TASK/NAME (owner: PA_ACTOR=owner)" >&2;;
 	esac
@@ -1306,6 +1309,16 @@ case $act in
 	train) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/train.py" "$@";;
 	test) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/testrunner.py" "$@";;
 	names)	python3 -I "$T/nami_names.py" "$@";;
+	kexts)	local kroot=$REPO kbranch= has_out= has_sync=
+		if kroot=$(git rev-parse --show-toplevel 2>/dev/null) && [ -f "$kroot/tools/build-device-kexts.py" ]; then :; else kroot=$REPO; fi
+		for x in "$@"; do case $x in --out|-o|--out=*) has_out=1;; --check-sync) has_sync=1;; esac; done
+		if [ -z "$has_out" ] && [ -z "$has_sync" ]; then
+			kbranch=$(git -C "$kroot" rev-parse --abbrev-ref HEAD 2>/dev/null | tr '/ ' '__')
+			[ -n "$kbranch" ] || kbranch=local
+			python3 "$kroot/tools/build-device-kexts.py" --out "$P/builds/kexts/$kbranch" "$@"
+		else
+			python3 "$kroot/tools/build-device-kexts.py" "$@"
+		fi;;
 	tasks|newtask|checkpoint|merge-check|learn|learnings) PF="$P" P="$P" python3 -I "$T/track.py" "$act" "$@";;
 	q) queue "$@";;
 	sh) [ $# -gt 0 ] || { echo "pa27 sh CMD"; exit 2; }; ssh_to "$(pick_host)" "$*";;

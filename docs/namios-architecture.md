@@ -51,8 +51,28 @@ The kernel splits cleanly into **general code** (`bsd/dev/nami/core/`, `osfmk/pl
 2. **Publish once, default safely:** store the ops pointer with release semantics (`os_atomic_store` / `__atomic_store_n(..., __ATOMIC_RELEASE)`) and read with acquire. When no driver is registered, every helper must return a safe "not present" result (`0`, `ENODEV`, or no-op) and never panic.
 3. **Hot, panic, and sleep paths:** hot paths (`pcb.c`, `sweet_clpc.c`, `SweetSurface{,Coh}.cpp`) must not lock or search — gate behind a plain volatile flag if normally off and do one acquire load of the ops pointer. Panic and sleep hooks (`nami_log`, `nami_sleep`) must not allocate or lock.
 4. **Register from the driver:** call `nami_<area>_register(&my_ops)` from the driver's `NAMI_STARTUP_ENTRY` (at a rank earlier than any caller that runs during startup) or from its `IOService::start()`.
-5. **XNU KPIs from drivers:** prefer Apple's public kext exports (`xnu/src/config/*.exports`, e.g. `IOSleep`, `crc32`, `IOMallocData`, `ether_frameout`). When no exported twin exists, add a real (non-inline) wrapper function to `core/nami_kpi.{h,c}` with a comment explaining why.
-6. **Verify:** run `python3 tools/layer-audit.py --check` after building (`call`, `kpi`, `hw`; also enforced automatically by `tools/hooks/pre-merge-commit` and `--source-only` in `tools/hooks/agent-check.py`).
+5. **XNU KPIs from drivers:** prefer Apple's public kext exports (`xnu/src/config/*.exports`, e.g. `IOSleep`, `crc32`, `IOMallocData`, `ether_frameout`). When no exported twin exists, add a real (non-inline) wrapper function to `core/nami_kpi.{h,c}` with a comment explaining why and export it in `tools/nami-core.exports`.
+6. **Verify:** run `python3 tools/layer-audit.py --check`, `python3 tools/check-nami-abi.py --check`, and `pa27 kexts --check-sync` (plus `pa27 kexts` after driver edits).
+
+### 2.2 Modular Drop-In Kext Architecture (`SYS-29`, `SYS-31`, `SYS-33`, `SYS-34`)
+
+On top of the zero-driver `NAMI_NO_DRIVERS=1` base kernel (which compiles 0 crypto, AMFI, or hardware drivers), NamiOS
+packages all non-base subsystems as **17 independently swappable ARM64 Mach-O `.kext` bundles** declared in
+`devices/<codename>/kexts.toml`, prelinked at image-pack time (`tools/nami-kext-link.py` / `tools/mkpayload.py --kext`),
+and activated in-kernel with strict 16 KiB W^X page permissions (`core/nami_kext.c`, `NAMI_KPI_ABI_VERSION`):
+
+- **2 generic OSS platform kexts (`SYS-33`):** `NamiCoreCrypto.kext` (BearSSL/PRNG via stock `register_crypto_functions()`
+  and `register_and_init_prng()`, erasing all 6 Apple `crypto` file diffs to 0) and `NamiAMFI.kext` (`AppleMobileFileIntegrity`
+  IOService + `NamiEntitlements` + MACF policy).
+- **7 Qualcomm IP-block kexts (`SYS-34`):** `QcomSoC.kext` (0 peer imports), `QcomAdrenoA6xx.kext`, `QcomDisplayMDSS.kext`,
+  `QcomWCN399x.kext`, `QcomAudioADSP.kext`, `QcomModemIPA.kext`, `QcomCameraVenus.kext`.
+- **8 independently optional peripheral-IC kexts (`SYS-34`):** `NamiPanelS6E3HC2.kext` (0 peer imports), `NamiTouchSecTS.kext`,
+  `NamiAmpCS35L41.kext`, `NamiHapticDRV2624.kext`, `NamiNFCST54J.kext`, `NamiFPC.kext`, `NamiPMICQcom.kext`, `NamiRT5514.kext`.
+- **Zero `qcom -> periph` direct calls:** every peripheral callback goes through a versioned `NAMI_ABI_HEADER` ops table
+  in `core/` so any peripheral IC kext can be swapped or omitted for another board without recompiling `qcom/`.
+- **Agent & release commands:** `pa27 kexts --check-sync` (instant manifest sync check), `pa27 kexts [--only NAME]`
+  (compile & prelink-verify kexts from the current worktree), `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (bundle into a RAM-boot
+  image), and `python3 tools/mk-release.py --out DIR --tag TAG --build-kexts` (reproducible zero-proprietary GitHub Release pack).
 
 ## 3. Cutover Policy
 

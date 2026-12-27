@@ -53,6 +53,7 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include "sweet_spmi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -65,10 +66,7 @@ int sweet_torch_set(unsigned ma, unsigned ms);
 int sweet_torch_flash(unsigned ma, unsigned *ms, bool pre);
 void sweet_torch_flash_off(void);
 
-#define SP_CORE_PA      0x0c440000u
-#define SP_CHNLS_PA     0x0c600000u
-#define SP_OBS_PA       0x0e600000u
-#define SP_CNFG_PA      0x0c40a000u
+static uint64_t tc_spmi_chnls_pa, tc_spmi_obs_pa;
 
 #define FL_SID          5u
 #define FL_PERIPH       0xd3u
@@ -197,8 +195,8 @@ tc_find_channel(struct tc_chan *c, unsigned sid, unsigned periph, bool want_writ
 	c->apid = apid;
 	c->sid = sid;
 	c->periph = periph;
-	c->obs = ml_io_map(SP_OBS_PA + 0x80u * apid, 0x1000);
-	c->chnl = want_write && own == 0 ? ml_io_map(SP_CHNLS_PA + 0x10000u * apid, 0x1000) : 0;
+	c->obs = ml_io_map((vm_offset_t)(tc_spmi_obs_pa + 0x80ULL * apid), 0x1000);
+	c->chnl = want_write && own == 0 ? ml_io_map((vm_offset_t)(tc_spmi_chnls_pa + 0x10000ULL * apid), 0x1000) : 0;
 	printf("SWEET TORCH: %x:%x on APID %u, owner EE %u%s\n", sid, periph << 8, apid, own,
 	    !want_write ? "" : own == 0 ? "" : " (not ours: read only)");
 	return c->obs != 0;
@@ -586,8 +584,16 @@ torch_thread(void *arg, wait_result_t wr __unused)
 		printf("SWEET TORCH: started again (kern.sweet_torch_reinit)\n");
 	}
 	if (!tc.core) {
-		tc.core = ml_io_map(SP_CORE_PA, 0x2000);
-		tc.cnfg = ml_io_map(SP_CNFG_PA, 0x1000);
+		uint64_t core_pa = 0, cnfg_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &tc_spmi_chnls_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_OBS, &tc_spmi_obs_pa)) {
+			printf("SWEET TORCH: missing spmi board address, skipping\n");
+			goto out;
+		}
+		tc.core = ml_io_map((vm_offset_t)core_pa, 0x2000);
+		tc.cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
 	}
 	if (!tc.core || !tc.cnfg || (!tc.fl.obs && !tc_find_channel(&tc.fl, FL_SID, FL_PERIPH, mode >= 2)) ||
 	    (!tc.alarm.obs && !tc_find_channel(&tc.alarm, 4, 0x24, false))) {

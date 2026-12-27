@@ -52,20 +52,14 @@ extern lck_mtx_t redwood_aop_mailbox_lock;
 #define FW_IPA_DIR              "/private/var/local/fw/ipa"
 #define MPSS_OFF_FLAG           "/private/var/local/mpss.off"
 
+#include <pexpert/arm64/nami_board.h>
 #define PAS_MODEM               4u
-#define MPSS_PA                 NAMI_SOC_MPSS_MEM
-#define MPSS_SIZE               NAMI_SOC_MPSS_MEM_SIZE
-
 #define PAS_IPA                 15u
-#define IPA_FW_PA               0x8bc00000ULL   /* lito.dtsi pil_ipa_fw_mem */
 #define IPA_FW_SIZE             0x10000ULL
 
-#define IPA_REG_PA              0x01e40000UL
 #define IPA_COMP_HW_VERSION     0x030u
-#define IPA_SID_AP              0x520u
-#define IPA_SID_UC              0x522u
+/* IPA AP / uC stream IDs loaded from NAMI_STREAM_IPA_AP / NAMI_STREAM_IPA_UC */
 
-#define SMMU_PA                 ((unsigned long)NAMI_SOC_APPS_SMMU)
 #define SMMU_SIZE               0x100000ULL
 #define CB_CBAR                 0x0001f000u
 #define CB_CBA2R                0x00000001u
@@ -78,7 +72,6 @@ extern lck_mtx_t redwood_aop_mailbox_lock;
 #define SMP2P_IN                435u
 #define SMP2P_MAGIC             0x504d5324u
 
-#define QMP_RAM_PA              ((unsigned long)NAMI_SOC_AOSS_QMP)
 #define QMP_UP                  0x0000ffffu
 
 #define SCM_PIL(cmd)            (0x42000000ULL | (2ULL << 8) | (uint64_t)(cmd))
@@ -390,7 +383,12 @@ qmp_send(const char *msg)
 {
 	int rc = -1;
 	if (qmp_va == 0) {
-		qmp_va = ml_io_map(QMP_RAM_PA, 0x1000);
+		uint64_t qmp_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_AOSS_QMP, &qmp_pa)) {
+			MPSS_SAY("missing aoss_qmp board address, skipping\n");
+			return -1;
+		}
+		qmp_va = ml_io_map((vm_offset_t)qmp_pa, 0x1000);
 		if (qmp_va == 0) {
 			return -1;
 		}
@@ -840,7 +838,12 @@ smmu_stream_identity(vm_offset_t gr0, uint32_t sid, uint32_t smask, const char *
 static int
 ipa_smmu_setup(void)
 {
-	vm_offset_t ipa_va = ml_io_map_unmappable((vm_offset_t)IPA_REG_PA, PAGE_SIZE, VM_WIMG_IO);
+	uint64_t ipa_reg_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_IPA_REG, &ipa_reg_pa)) {
+		MPSS_SAY("missing ipa_reg board address\n");
+		return -1;
+	}
+	vm_offset_t ipa_va = ml_io_map_unmappable((vm_offset_t)ipa_reg_pa, PAGE_SIZE, VM_WIMG_IO);
 	if (ipa_va == 0) {
 		return -1;
 	}
@@ -850,12 +853,24 @@ ipa_smmu_setup(void)
 		MPSS_SAY("ipa_smmu: COMP_HW_VERSION %#010x != 0x40070000\n", hwv);
 		return -1;
 	}
-	vm_offset_t smmu_va = ml_io_map_unmappable((vm_offset_t)SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
+	uint64_t smmu_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &smmu_pa)) {
+		MPSS_SAY("missing apps_smmu board address\n");
+		return -1;
+	}
+	vm_offset_t smmu_va = ml_io_map_unmappable((vm_offset_t)smmu_pa, SMMU_SIZE, VM_WIMG_IO);
 	if (smmu_va == 0) {
 		return -1;
 	}
-	int rc = (smmu_stream_identity(smmu_va, IPA_SID_AP, 0u, "IPA-AP") == 0 &&
-	          smmu_stream_identity(smmu_va, IPA_SID_UC, 0u, "IPA-uC") == 0) ? 0 : -1;
+	uint32_t ap_sid = 0, ap_mask = 0, uc_sid = 0, uc_mask = 0;
+	if (!nami_soc_stream(NAMI_STREAM_IPA_AP, &ap_sid, &ap_mask) ||
+	    !nami_soc_stream(NAMI_STREAM_IPA_UC, &uc_sid, &uc_mask)) {
+		MPSS_SAY("missing ipa_ap/ipa_uc board stream ID, skipping IPA SMMU\n");
+		ml_io_unmap(smmu_va, SMMU_SIZE);
+		return -1;
+	}
+	int rc = (smmu_stream_identity(smmu_va, ap_sid, ap_mask, "IPA-AP") == 0 &&
+	          smmu_stream_identity(smmu_va, uc_sid, uc_mask, "IPA-uC") == 0) ? 0 : -1;
 	ml_io_unmap(smmu_va, SMMU_SIZE);
 	return rc;
 }
@@ -889,7 +904,12 @@ boot_sequence(void)
 	MPSS_SAY("voted cx.lvl[%u] mss.lvl[%u]\n", top_cx, top_mss);
 
 	/* 3. PAS load MPSS */
-	if (pas_load(PAS_MODEM, FW_MODEM_DIR, "modem", MPSS_PA, MPSS_SIZE, true, &mpss_bytes) != 0) {
+	uint64_t mpss_pa = 0, mpss_size = 0;
+	if (!nami_soc_pa(NAMI_PA_MPSS_MEM, &mpss_pa) || !nami_soc_pa(NAMI_PA_MPSS_MEM_SIZE, &mpss_size)) {
+		MPSS_SAY("missing mpss_mem board address, skipping\n");
+		return -1;
+	}
+	if (pas_load(PAS_MODEM, FW_MODEM_DIR, "modem", mpss_pa, mpss_size, true, &mpss_bytes) != 0) {
 		return -3;
 	}
 
@@ -938,7 +958,9 @@ boot_sequence(void)
 			MPSS_SAY("IP0 vote failed\n");
 			return -6;
 		}
-		if (pas_load(PAS_IPA, FW_IPA_DIR, "ipa_fws", IPA_FW_PA, IPA_FW_SIZE, false, &ipa_bytes) != 0) {
+		uint64_t ipa_fw_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_IPA_FW_MEM, &ipa_fw_pa) ||
+		    pas_load(PAS_IPA, FW_IPA_DIR, "ipa_fws", ipa_fw_pa, IPA_FW_SIZE, false, &ipa_bytes) != 0) {
 			MPSS_SAY("ipa_fws PAS load failed\n");
 			return -6;
 		}

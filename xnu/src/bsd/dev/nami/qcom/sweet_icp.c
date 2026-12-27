@@ -70,11 +70,10 @@ void sweet_icp_init(void);
 #define ICP_SAY(fmt, ...) printf("SWEET ICP: " fmt, ##__VA_ARGS__)
 
 /* ---- Hardware addresses & registers (lito-camera.dtsi, camcc-lito.c, hfi_reg.h) ---- */
-#define ICP_TBU_SF0_PAGE        0x0017d000ULL
+#include <pexpert/arm64/nami_board.h>
+#define ICP_TBU_SF0_GCC_OFF     0x0007d000ULL
 #define ICP_TBU_SF0_OFF         0x054u
-#define ICP_A5_SIERRA_PA        0x0ac10000ULL
-#define ICP_CPAS_TOP_PA         0x0ac40000ULL
-#define ICP_GIC_INTID           495u            /* GIC SPI 463 (edge) -> 32 + 463 */
+/* ICP GIC INTID loaded from NAMI_IRQ_CAM_ICP */
 
 #define CC_PLL1                 0x1000u         /* Lucid, 600 MHz: even /2 = 300 MHz (IPE) */
 #define PLL_MODE                0x00u
@@ -198,11 +197,12 @@ static const uint32_t icp_q_words[3] = { HFI_CMDQ_BYTES / 4u, HFI_MSGQ_BYTES / 4
 #define ICP_SMMU_PTE_DATA       (3ULL | (1ULL << 6) | (2ULL << 8) | (1ULL << 10) | (1ULL << 11))
 #define ICP_SMMU_PTE_PRIV       (3ULL | (2ULL << 8) | (1ULL << 10) | (1ULL << 11))
 
-static const struct { uint16_t sid, mask; } icp_sids[] = {
-	{ 0x1042, 0 }, { 0x11a0, 0 }, { 0x1220, 0 }, { 0x1300, 0x20 },
-	{ 0x1180, 0 }, { 0x1200, 0 }, { 0x11e0, 0 }, { 0x1260, 0 },
+static const nami_stream_id_t icp_stream_ids[] = {
+	NAMI_STREAM_CAM_ICP0, NAMI_STREAM_CAM_ICP1, NAMI_STREAM_CAM_ICP2, NAMI_STREAM_CAM_ICP3,
+	NAMI_STREAM_CAM_ICP4, NAMI_STREAM_CAM_ICP5, NAMI_STREAM_CAM_ICP6, NAMI_STREAM_CAM_ICP7,
 };
-#define ICP_NSID                (sizeof(icp_sids) / sizeof(icp_sids[0]))
+#define ICP_NSID                (sizeof(icp_stream_ids) / sizeof(icp_stream_ids[0]))
+static struct { uint16_t sid, mask; } icp_sids[ICP_NSID];
 
 /* Undo stack for ICP-exclusive clock/GDSC/PLL1 writes */
 enum { ICP_C_BRANCH, ICP_C_RCG, ICP_C_GDSC, ICP_C_PLL };
@@ -548,14 +548,23 @@ icp_power_down(void)
 static int
 icp_power_up(void)
 {
-	if (!icp.tbu_sf0) {
-		icp.tbu_sf0 = ml_io_map_unmappable(ICP_TBU_SF0_PAGE, 0x1000, VM_WIMG_IO);
-	}
-	if (!icp.sierra) {
-		icp.sierra = ml_io_map_unmappable(ICP_A5_SIERRA_PA, 0x1000, VM_WIMG_IO);
-	}
-	if (!icp.cpas) {
-		icp.cpas = ml_io_map_unmappable(ICP_CPAS_TOP_PA, 0x1000, VM_WIMG_IO);
+	if (!icp.tbu_sf0 || !icp.sierra || !icp.cpas) {
+		uint64_t gcc_pa = 0, sierra_pa = 0, cpas_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+		    !nami_soc_pa(NAMI_PA_CAM_ICP_SIERRA, &sierra_pa) ||
+		    !nami_soc_pa(NAMI_PA_CAM_ICP_CPAS, &cpas_pa)) {
+			ICP_SAY("missing icp/gcc board address, skipping\n");
+			return ENODEV;
+		}
+		if (!icp.tbu_sf0) {
+			icp.tbu_sf0 = ml_io_map_unmappable((vm_offset_t)(gcc_pa + ICP_TBU_SF0_GCC_OFF), 0x1000, VM_WIMG_IO);
+		}
+		if (!icp.sierra) {
+			icp.sierra = ml_io_map_unmappable((vm_offset_t)sierra_pa, 0x1000, VM_WIMG_IO);
+		}
+		if (!icp.cpas) {
+			icp.cpas = ml_io_map_unmappable((vm_offset_t)cpas_pa, 0x1000, VM_WIMG_IO);
+		}
 	}
 	if (!icp.tbu_sf0 || !icp.sierra || !icp.cpas) {
 		ICP_SAY("MMIO mapping failed\n");
@@ -939,6 +948,18 @@ icp_smmu_up(void)
 	uint32_t psize = (id1 >> 31) ? 0x10000u : 0x1000u;
 	uint32_t npage = 1u << (((id1 >> 28) & 7u) + 1u);
 	uint64_t used[4] = { 0 };
+
+	for (unsigned k = 0; k < ICP_NSID; k++) {
+		uint32_t sid = 0, mask = 0;
+		if (!nami_soc_stream(icp_stream_ids[k], &sid, &mask)) {
+			ICP_SAY("missing cam_icp%u board stream ID, skipping DMA\n", k);
+			sweet_cam_smmu_unlock();
+			icp_smmu_free_tbls();
+			return ENODEV;
+		}
+		icp_sids[k].sid = (uint16_t)(sid & 0x7fffu);
+		icp_sids[k].mask = (uint16_t)(mask & 0x7fffu);
+	}
 
 	for (uint32_t i = 0; i < nsmr && i < 128u; i++) {
 		uint32_t smr = icp_rd(icp.smmu, 0x800u + 4u * i);
@@ -1360,9 +1381,14 @@ icp_boot_a5(void)
 	icp_qtbl_init();
 
 	if (!icp.irq_attached) {
-		icp.irq_attached = sweet_spi_attach(ICP_GIC_INTID, true, icp_irq_handler, NULL);
-		ICP_SAY("GIC SPI 463 (INTID %u) attach: %s\n", ICP_GIC_INTID,
-		    icp.irq_attached ? "ok" : "failed (poll fallback)");
+		uint32_t icp_intid = 0;
+		if (!nami_soc_irq(NAMI_IRQ_CAM_ICP, &icp_intid)) {
+			ICP_SAY("missing cam_icp board IRQ (poll fallback)\n");
+		} else {
+			icp.irq_attached = sweet_spi_attach(icp_intid, true, icp_irq_handler, NULL);
+			ICP_SAY("GIC INTID %u attach: %s\n", icp_intid,
+			    icp.irq_attached ? "ok" : "failed (poll fallback)");
+		}
 	}
 
 	icp_wr(icp.sierra, HFI_A5_CONTROL, A5_CTL_EN);

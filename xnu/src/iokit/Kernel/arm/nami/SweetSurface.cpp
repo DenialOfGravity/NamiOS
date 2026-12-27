@@ -44,6 +44,7 @@ extern "C" {
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <pexpert/arm64/nami_board.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/system.h>
 #include <libkern/c++/OSArray.h>
@@ -199,7 +200,7 @@ OSDefineMetaClassAndStructors(NamiSurface, OSObject);
  * RAM, each allocated on first use and kept for the next surface. Every other create, and every create once the
  * slots are taken, gets ordinary memory as before.
  */
-#define SWEET_SCAN_CARVE_PA     0xa1400000ULL
+/* Carve-out scanout slot address comes from NAMI_PA_MDSS_CARVE via nami_soc_pa(). */
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 static struct {
 	IOMemoryDescriptor *md;
@@ -340,7 +341,13 @@ extern "C" int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 static bool
 sweet_scan_make_locked(uint32_t n)
 {
-	uint64_t pa = SWEET_SCAN_CARVE_PA;
+	uint64_t pa = 0;
+	if (n == 0) {
+		if (!nami_soc_pa(NAMI_PA_MDSS_CARVE, &pa)) {
+			IOLog("SWEET SURF: missing mdss_carve board address\n");
+			return false;
+		}
+	}
 	if (n != 0) {
 		if (sweet_scan_ram_failed) {
 			return false;

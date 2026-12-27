@@ -79,13 +79,15 @@ static void nfc_p1_boot_thread(void *arg, wait_result_t wr);
 
 #define SAY(...)                printf("SWEET NFC: " __VA_ARGS__)
 
+#include <pexpert/arm64/nami_board.h>
 #define NFC_ADDR                0x08
 #define NFC_CHUNK               64u             /* sweet_mic.c SE7_RX_MAX */
 #define NFC_WAIT_MS             100u
-#define TLMM_PA                 0x0f000000u
 #define TILE_WEST               0x00500000u
 #define TILE_EAST               0x00900000u
 #define PIN_VEN                 12u
+
+static uint64_t nfc_tlmm_pa;
 
 /* ---- the only bytes the chip may ever receive ---------------------------------------------------------------- */
 
@@ -192,9 +194,15 @@ static struct {
 static bool
 pins_map(void)
 {
+	if (nfc_tlmm_pa == 0) {
+		if (!nami_soc_pa(NAMI_PA_TLMM, &nfc_tlmm_pa)) {
+			SAY("missing tlmm board address, skipping\n");
+			return false;
+		}
+	}
 	for (unsigned i = 0; i < NPINS; i++) {
 		if (pins[i].va == 0) {
-			pins[i].va = ml_io_map(TLMM_PA + pins[i].tile + 0x1000u * pins[i].gpio, 0x1000);
+			pins[i].va = ml_io_map((vm_offset_t)(nfc_tlmm_pa + pins[i].tile + 0x1000u * pins[i].gpio), 0x1000);
 		}
 		if (pins[i].va == 0) {
 			return false;
@@ -209,8 +217,8 @@ pins_log(const char *when)
 	for (unsigned i = 0; i < NPINS; i++) {
 		uint32_t cfg = mrd(pins[i].va, 0), io = mrd(pins[i].va, 4);
 
-		SAY("%s: gpio%u %s @%#x cfg %#x (func %u pull %u drive %umA %s) io %#x (in %u out %u)\n", when,
-		    pins[i].gpio, pins[i].what, TLMM_PA + pins[i].tile + 0x1000u * pins[i].gpio, cfg, (cfg >> 2) & 0xfu,
+		SAY("%s: gpio%u %s @%#llx cfg %#x (func %u pull %u drive %umA %s) io %#x (in %u out %u)\n", when,
+		    pins[i].gpio, pins[i].what, (unsigned long long)(nfc_tlmm_pa + pins[i].tile + 0x1000u * pins[i].gpio), cfg, (cfg >> 2) & 0xfu,
 		    cfg & 3u, 2u * (((cfg >> 6) & 7u) + 1u), (cfg & (1u << 9)) ? "OUT" : "in", io, io & 1u, (io >> 1) & 1u);
 	}
 }

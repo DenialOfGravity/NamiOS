@@ -18,6 +18,7 @@
 #include "nami_sysctl.h"
 #include <mach/mach_time.h>
 #include "sweet_spmi.h"
+#include <pexpert/arm64/nami_board.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_hid_key(int key, int down);
@@ -25,9 +26,7 @@ extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
 void sweet_keys_init(void);
 
-#define KEYS_CORE_PA     0x0c440000u
-#define KEYS_OBS_PA      0x0e600000u
-#define KEYS_CNFG_PA     0x0c40a000u
+static uint64_t keys_chnl_pa;
 #define KEYS_PON_RT      0x0810u
 #define KEYS_GPIO_SID    4u
 #define KEYS_GPIO_BASE   0xc400u
@@ -72,14 +71,11 @@ static uint16_t keys_find_apid(uint16_t ppid, uint32_t count);
  * keys_irq() only masks the line and wakes keys_thread, which does the SPMI work under the bus lock and unmasks.
  * Boot-arg sweetkeysirq (default 1); 0 = polling only, as before.
  */
-#define KEYS_CHNL_PA     0x0c600000u     /* + 0x10000 * APID */
-#define KEYS_INTR_PA     0x0e700000u     /* EE 0: accumulated status, one bit per APID */
-#define KEYS_PDC_PA      0x0b220000u
 #define KEYS_PDC_PIN     1u
 #define KEYS_PDC_ENABLE  0x10u
 #define KEYS_PDC_CFG     (0x110u + 4u * KEYS_PDC_PIN)
 #define KEYS_PDC_HIGH    4u              /* level, active high */
-#define KEYS_IRQ_INTID   513u
+static uint32_t keys_irq_intid;
 #define KEYS_ACC_ENABLE  0x100u
 #define KEYS_IRQ_STATUS  0x104u
 #define KEYS_IRQ_CLEAR   0x108u
@@ -184,7 +180,7 @@ keys_src_arm(int src)
 static void
 keys_irq(__unused void *arg)
 {
-	sweet_spi_mask(KEYS_IRQ_INTID, true);
+	sweet_spi_mask(keys_irq_intid, true);
 	keys_irqs++;
 	__atomic_store_n(&keys_irq_flag, 1u, __ATOMIC_RELEASE);
 	thread_wakeup(&keys_sleep_chan);
@@ -233,7 +229,7 @@ keys_irq_service(void)
 			for (int i = 0; i < KSRC_COUNT; ++i) {
 				ours |= keys_src[i].live && keys_src[i].apid == apid;
 			}
-			vm_offset_t ch = ours ? 0 : ml_io_map(KEYS_CHNL_PA + 0x10000u * apid, 0x1000);
+			vm_offset_t ch = (ours || keys_chnl_pa == 0) ? 0 : ml_io_map((vm_offset_t)(keys_chnl_pa + 0x10000ULL * apid), 0x1000);
 			if (ch) {
 				printf("SWEET KEYS: interrupt from APID %u (status %#x) has no driver: off\n", apid,
 				    keys_rd(ch, KEYS_IRQ_STATUS));
@@ -242,7 +238,9 @@ keys_irq_service(void)
 			}
 		}
 	}
-	sweet_spi_mask(KEYS_IRQ_INTID, !keys_irq_live);
+	if (keys_irq_intid != 0) {
+		sweet_spi_mask(keys_irq_intid, !keys_irq_live);
+	}
 	if (plug) {
 		(void)sweet_power_external_refresh();
 	}
@@ -253,8 +251,15 @@ static void
 keys_irq_init(void)
 {
 	(void)PE_parse_boot_argn("sweetkeysirq", &keys_irq_want, sizeof(keys_irq_want));
-	keys_intr = ml_io_map(KEYS_INTR_PA, 0x1000);
-	keys_pdc = ml_io_map(KEYS_PDC_PA, 0x1000);
+	uint64_t intr_pa = 0, pdc_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_SPMI_INTR, &intr_pa) ||
+	    !nami_soc_pa(NAMI_PA_PDC, &pdc_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &keys_chnl_pa)) {
+		printf("SWEET KEYS: irq: missing spmi/pdc board address, polling only\n");
+		return;
+	}
+	keys_intr = ml_io_map((vm_offset_t)intr_pa, 0x1000);
+	keys_pdc = ml_io_map((vm_offset_t)pdc_pa, 0x1000);
 	if (!keys_intr || !keys_pdc) {
 		printf("SWEET KEYS: irq: mapping failed, polling only\n");
 		return;
@@ -264,7 +269,7 @@ keys_irq_init(void)
 		k->apid = keys_find_apid(k->ppid, keys_apids);
 		uint32_t owner = k->apid == KEYS_NO_APID ? 7u : (keys_rd(keys_cnfg, 0x700u + 4u * k->apid) & 7u);
 		if (owner == 0) {
-			k->ch = ml_io_map(KEYS_CHNL_PA + 0x10000u * k->apid, 0x1000);
+			k->ch = ml_io_map((vm_offset_t)(keys_chnl_pa + 0x10000ULL * k->apid), 0x1000);
 		}
 		printf("SWEET KEYS: irq: %s apid %u owner %u rt/type/hi/lo %02x %02x %02x %02x latched %02x en %02x | arb en %x st %x\n",
 		    k->name, k->apid, owner, keys_irq_rd(i, 0x10), keys_irq_rd(i, 0x11), keys_irq_rd(i, 0x12),
@@ -277,13 +282,17 @@ keys_irq_init(void)
 		printf("SWEET KEYS: irq: %s, polling only\n", keys_irq_want ? "KPDPWR did not arm" : "off (sweetkeysirq=0)");
 		return;
 	}
+	if (!nami_soc_irq(NAMI_IRQ_PMIC, &keys_irq_intid)) {
+		printf("SWEET KEYS: missing pmic board IRQ, polling only\n");
+		return;
+	}
 	keys_src[KSRC_PWR].live = true;
 	keys_src[KSRC_USBIN].live = keys_src_arm(KSRC_USBIN);
 	keys_wr(keys_pdc, KEYS_PDC_CFG, (cfg & ~7u) | KEYS_PDC_HIGH);
 	keys_wr(keys_pdc, KEYS_PDC_ENABLE, en | (1u << KEYS_PDC_PIN));
-	keys_irq_live = sweet_spi_attach(KEYS_IRQ_INTID, false, keys_irq, NULL);
+	keys_irq_live = sweet_spi_attach(keys_irq_intid, false, keys_irq, NULL);
 	printf("SWEET KEYS: irq: %s intid %u, usbin %d, pdc cfg %#x enable %#x\n", keys_irq_live ? "live" : "NO SPI",
-	    KEYS_IRQ_INTID, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG), keys_rd(keys_pdc, KEYS_PDC_ENABLE));
+	    keys_irq_intid, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG), keys_rd(keys_pdc, KEYS_PDC_ENABLE));
 }
 
 /*
@@ -359,8 +368,8 @@ bool sweet_keys_syssleep_arm(void);
 bool
 sweet_keys_syssleep_arm(void)
 {
-	if (keys_irq_live) {
-		sweet_spi_mask(KEYS_IRQ_INTID, false);
+	if (keys_irq_live && keys_irq_intid != 0) {
+		sweet_spi_mask(keys_irq_intid, false);
 	}
 	return keys_irq_live;
 }
@@ -678,9 +687,16 @@ sweet_keys_init(void)
 		printf("SWEET KEYS: disabled (sweetkeys=0)\n");
 		return;
 	}
-	keys_core = ml_io_map(KEYS_CORE_PA, 0x2000);
-	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
-	keys_obs = ml_io_map(KEYS_OBS_PA, 0x10000);
+	uint64_t core_pa = 0, cnfg_pa = 0, obs_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_OBS, &obs_pa)) {
+		printf("SWEET KEYS: missing spmi board address, skipping\n");
+		return;
+	}
+	keys_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
+	keys_cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
+	keys_obs = ml_io_map((vm_offset_t)obs_pa, 0x10000);
 	if (!keys_core || !keys_cnfg || !keys_obs) {
 		printf("SWEET KEYS: MMIO mapping failed\n");
 		return;

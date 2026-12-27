@@ -100,7 +100,8 @@ struct vmmu_status {
 #define VMMU_STATUS     _IOR('V', 5, struct vmmu_status)
 #define VMMU_DETACH     _IO('V', 6)
 
-#define VM_SMMU_PA      NAMI_SOC_APPS_SMMU
+#include <pexpert/arm64/nami_board.h>
+static uint64_t vmu_smmu_pa;
 #define MDP_SMMU_CB     2u
 #define VM_IOVA_LO      0x01000000ULL   /* fixed maps from here (the CP non-pixel range included: CVP test) */
 #define VM_IOVA_HI      0x80000000ULL   /* L1 slots 0-1; slot 2 holds the window (0xa2600000-) */
@@ -184,7 +185,7 @@ vmu_tlb_flush(void)
 {
 	uint64_t cbp = vmu_cbp();
 	__builtin_arm_dsb(0xb);         /* ISH: the cleaned PTEs before the invalidate */
-	sweet_mmio_enter("vmmu_tlb", (uint64_t)VM_SMMU_PA + cbp + 0x610);
+	sweet_mmio_enter("vmmu_tlb", vmu_smmu_pa + cbp + 0x610);
 	*vmu_reg(cbp + 0x610) = (uint32_t)vmu_asid;       /* TLBIASID */
 	*vmu_reg(cbp + 0x7f0) = 0;                       /* TLBSYNC */
 	for (int i = 0; i < 100000 && (*vmu_reg(cbp + 0x7f4) & 1); i++) {
@@ -262,7 +263,11 @@ vmu_attach(struct vmmu_attach *a)
 		return EBUSY;
 	}
 	if (!vmu_smmu) {
-		vmu_smmu = ml_io_map_unmappable((vm_offset_t)VM_SMMU_PA, 0x100000, VM_WIMG_IO);
+		if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &vmu_smmu_pa)) {
+			printf("SWEET VMMU: missing apps_smmu board address, skipping\n");
+			return ENODEV;
+		}
+		vmu_smmu = ml_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
 		if (!vmu_smmu) {
 			return ENOMEM;
 		}
@@ -1079,7 +1084,7 @@ mdp_tlb_flush_locked(void)
 {
 	uint64_t cbp = mdp_cbp();
 	__builtin_arm_dsb(0xb);
-	sweet_mmio_enter("mdpmmu_tlb", (uint64_t)VM_SMMU_PA + cbp + 0x610);
+	sweet_mmio_enter("mdpmmu_tlb", vmu_smmu_pa + cbp + 0x610);
 	*mdp_reg(cbp + 0x610) = MDP_SMMU_CB;    /* TLBIASID */
 	*mdp_reg(cbp + 0x7f0) = 0;              /* TLBSYNC */
 	for (int i = 0; i < 100000 && (*mdp_reg(cbp + 0x7f4) & 1); i++) {
@@ -1199,7 +1204,12 @@ sweet_mdpmmu_enable(void)
 		return 0;
 	}
 	if (!mdp_smmu) {
-		mdp_smmu = ml_io_map_unmappable((vm_offset_t)VM_SMMU_PA, 0x100000, VM_WIMG_IO);
+		if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &vmu_smmu_pa)) {
+			printf("SWEET VMMU: missing apps_smmu board address for MDP, skipping\n");
+			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			return ENODEV;
+		}
+		mdp_smmu = ml_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
 		if (!mdp_smmu) {
 			lck_mtx_unlock(&sweet_mdpmmu_lock);
 			return ENOMEM;
@@ -1247,7 +1257,7 @@ sweet_mdpmmu_enable(void)
 	__builtin_arm_dsb(0xb);
 	mdp_old_sctlr = sctlr;
 	uint64_t ttbr0 = mdp_l1.pa | ((uint64_t)MDP_SMMU_CB << 48);
-	sweet_mmio_enter("mdpmmu_en", (uint64_t)VM_SMMU_PA + cbp);
+	sweet_mmio_enter("mdpmmu_en", vmu_smmu_pa + cbp);
 	*mdp_reg(cbp + 0x58) = 0xffffffffu;                     /* clear FSR */
 	*mdp_reg(cbp + 0x20) = (uint32_t)ttbr0;                 /* TTBR0 lo */
 	*mdp_reg(cbp + 0x24) = (uint32_t)(ttbr0 >> 32);         /* TTBR0 hi */
@@ -1305,7 +1315,7 @@ sweet_mdpmmu_disable(void)
 		}
 	}
 	uint64_t cbp = mdp_cbp();
-	sweet_mmio_enter("mdpmmu_dis", (uint64_t)VM_SMMU_PA + cbp);
+	sweet_mmio_enter("mdpmmu_dis", vmu_smmu_pa + cbp);
 	*mdp_reg(cbp) = mdp_old_sctlr ? mdp_old_sctlr : 0xe0u;
 	__builtin_arm_dsb(0xf);
 	*mdp_reg(cbp + 0x610) = MDP_SMMU_CB;

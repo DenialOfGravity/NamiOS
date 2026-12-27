@@ -19,6 +19,7 @@
 #include <arm64/proc_reg.h>
 #include <machine/atomic.h>
 #include <machine/machine_routines.h>
+#include <pexpert/arm64/nami_board.h>
 
 #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
@@ -36,29 +37,39 @@ extern void sweet_gicd_rwp_wait(void);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
 extern void sweet_gic_cpu_resume(void);
 
-static const uint32_t sweet_syssleep_wlan_intids[] = {
-	164, 113, 447, 448, 449, 118, 126, 128, 114, 151, 152, 119,
+static const nami_irq_id_t sweet_syssleep_wlan_irq_ids[] = {
+	NAMI_IRQ_WLAN_CE0, NAMI_IRQ_WLAN_CE1, NAMI_IRQ_WLAN_CE2, NAMI_IRQ_WLAN_CE3,
+	NAMI_IRQ_WLAN_CE4, NAMI_IRQ_WLAN_CE5, NAMI_IRQ_WLAN_CE6, NAMI_IRQ_WLAN_CE7,
+	NAMI_IRQ_WLAN_CE8, NAMI_IRQ_WLAN_CE9, NAMI_IRQ_WLAN_CE10, NAMI_IRQ_WLAN_CE11,
 };
-static const uint32_t sweet_syssleep_spis[] = {
-	40,  /* broadcast timer (SPI 8) */
-	261, /* IPCC (modem / ADSP) */
-	272, /* USB DWC3 */
-	464, /* IPA GSI: cellular data (unmasked only while sweet_ipa.c armed it for the sleep) */
-	513, /* PMIC (SPMI arbiter through PDC pin 1): power key, cable plugged in */
-	164, 113, 447, 448, 449, 118, 126, 128, 114, 151, 152, 119, /* WCN3990 CE */
+static const nami_irq_id_t sweet_syssleep_spi_ids[] = {
+	NAMI_IRQ_BC_TIMER,
+	NAMI_IRQ_IPCC,
+	NAMI_IRQ_USB_DWC3,
+	NAMI_IRQ_IPA_GSI,
+	NAMI_IRQ_PMIC,
+	NAMI_IRQ_WLAN_CE0, NAMI_IRQ_WLAN_CE1, NAMI_IRQ_WLAN_CE2, NAMI_IRQ_WLAN_CE3,
+	NAMI_IRQ_WLAN_CE4, NAMI_IRQ_WLAN_CE5, NAMI_IRQ_WLAN_CE6, NAMI_IRQ_WLAN_CE7,
+	NAMI_IRQ_WLAN_CE8, NAMI_IRQ_WLAN_CE9, NAMI_IRQ_WLAN_CE10, NAMI_IRQ_WLAN_CE11,
 };
-#define SWEET_SYSSLEEP_SPI_COUNT (sizeof(sweet_syssleep_spis) / sizeof(sweet_syssleep_spis[0]))
+#define SWEET_SYSSLEEP_SPI_COUNT (sizeof(sweet_syssleep_spi_ids) / sizeof(sweet_syssleep_spi_ids[0]))
+static uint32_t sweet_syssleep_saved_id[SWEET_SYSSLEEP_SPI_COUNT];
 static uint8_t  sweet_syssleep_saved_prio[SWEET_SYSSLEEP_SPI_COUNT];
 static uint64_t sweet_syssleep_saved_route[SWEET_SYSSLEEP_SPI_COUNT];
 static bool     sweet_syssleep_gic_saved;
 static bool     sweet_syssleep_usb_off;
+static uint32_t sweet_syssleep_usb_intid;
 
 bool sweet_gic_is_wlan_intid(uint32_t intid);
 bool
 sweet_gic_is_wlan_intid(uint32_t intid)
 {
-	for (unsigned i = 0; i < sizeof(sweet_syssleep_wlan_intids) / sizeof(sweet_syssleep_wlan_intids[0]); i++) {
-		if (sweet_syssleep_wlan_intids[i] == intid) {
+	if (intid == 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(sweet_syssleep_wlan_irq_ids) / sizeof(sweet_syssleep_wlan_irq_ids[0]); i++) {
+		uint32_t id = 0;
+		if (nami_soc_irq(sweet_syssleep_wlan_irq_ids[i], &id) && id == intid) {
 			return true;
 		}
 	}
@@ -83,17 +94,23 @@ sweet_gic_syssleep_enter(uint32_t wake_mask)
 	vm_offset_t gicd_base = sweet_gic_gicd_base();
 	if (gicd_base) {
 		for (unsigned i = 0; i < SWEET_SYSSLEEP_SPI_COUNT; i++) {
-			uint32_t id = sweet_syssleep_spis[i];
+			nami_irq_id_t kind = sweet_syssleep_spi_ids[i];
+			uint32_t id = 0;
+			if (!nami_soc_irq(kind, &id) || id < 32) {
+				sweet_syssleep_saved_id[i] = 0;
+				continue;
+			}
+			sweet_syssleep_saved_id[i] = id;
 			sweet_syssleep_saved_prio[i] = *(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(id));
 			sweet_syssleep_saved_route[i] = *(volatile uint64_t *)(gicd_base + GICD_IROUTER(id));
 			bool arm = false;
-			if (id == 40) {
+			if (kind == NAMI_IRQ_BC_TIMER) {
 				arm = true;
-			} else if (id == 261 || id == 464) {
+			} else if (kind == NAMI_IRQ_IPCC || kind == NAMI_IRQ_IPA_GSI) {
 				arm = (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) != 0;
-			} else if (id == 513) {
+			} else if (kind == NAMI_IRQ_PMIC) {
 				arm = (wake_mask & (SWEET_SYSSLEEP_WAKE_PWRKEY | SWEET_SYSSLEEP_WAKE_USB)) != 0;
-			} else if (id == 272) {
+			} else if (kind == NAMI_IRQ_USB_DWC3) {
 				arm = (wake_mask & SWEET_SYSSLEEP_WAKE_USB) != 0;
 				/*
 				 * PWR-20: a cabled phone always has a USB event pending, and a pending SPI keeps CPU0 out of
@@ -102,6 +119,7 @@ sweet_gic_syssleep_enter(uint32_t wake_mask)
 				if (!arm && (*(volatile uint32_t *)(gicd_base + GICD_ISENABLER(id / 32)) & (1u << (id % 32)))) {
 					sweet_spi_mask(id, true);
 					sweet_syssleep_usb_off = true;
+					sweet_syssleep_usb_intid = id;
 				}
 			} else {
 				arm = (wake_mask & SWEET_SYSSLEEP_WAKE_WLAN) != 0;
@@ -136,13 +154,18 @@ sweet_gic_syssleep_exit(void)
 	vm_offset_t gicd_base = sweet_gic_gicd_base();
 	if (gicd_base && sweet_syssleep_gic_saved) {
 		for (unsigned i = 0; i < SWEET_SYSSLEEP_SPI_COUNT; i++) {
-			uint32_t id = sweet_syssleep_spis[i];
+			uint32_t id = sweet_syssleep_saved_id[i];
+			if (id == 0) {
+				continue;
+			}
 			*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(id)) = sweet_syssleep_saved_prio[i];
 			*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = sweet_syssleep_saved_route[i];
 		}
 		if (sweet_syssleep_usb_off) {
 			sweet_syssleep_usb_off = false;
-			sweet_spi_mask(272, false);
+			if (sweet_syssleep_usb_intid != 0) {
+				sweet_spi_mask(sweet_syssleep_usb_intid, false);
+			}
 		}
 		sweet_gicd_rwp_wait();
 		sweet_syssleep_gic_saved = false;

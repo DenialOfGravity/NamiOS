@@ -36,14 +36,15 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include <libkern/OSAtomic.h>        /* 1235 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 
-#define FPC_RST_PA      (0x0f900000u + 16u * 0x1000u)   /* TLMM EAST + gpio16 (pinctrl-lito.c) */
-#define FPC_IRQ_PA      (0x0f500000u + 112u * 0x1000u)  /* TLMM WEST + gpio112 */
+#define FPC_RST_OFF     (16u * 0x1000u)   /* TLMM EAST + gpio16 (pinctrl-lito.c) */
+#define FPC_IRQ_OFF     (112u * 0x1000u)  /* TLMM WEST + gpio112 */
 #define TLMM_CFG        0x0u    /* [1:0] pull (1 = down), [5:2] function, [8:6] drive, [9] output enable */
 #define TLMM_IO         0x4u    /* [0] in, [1] out */
 #define TLMM_INTR_CFG   0x8u    /* [0] enable, [1] polarity (1 = high), [3:2] detection (1 = rising), [4] raw, [7:5] target */
@@ -102,8 +103,14 @@ static void
 fpc_map(void)
 {
 	if (!fpc_rst) {
-		fpc_rst = ml_io_map(FPC_RST_PA, 0x1000);
-		fpc_irqp = ml_io_map(FPC_IRQ_PA, 0x1000);
+		uint64_t east = 0, west = 0;
+		if (!nami_soc_pa(NAMI_PA_TLMM_EAST, &east) ||
+		    !nami_soc_pa(NAMI_PA_TLMM_WEST, &west)) {
+			printf("SWEET FPC: missing tlmm board address, skipping\n");
+			return;
+		}
+		fpc_rst = ml_io_map((vm_offset_t)(east + FPC_RST_OFF), 0x1000);
+		fpc_irqp = ml_io_map((vm_offset_t)(west + FPC_IRQ_OFF), 0x1000);
 	}
 }
 

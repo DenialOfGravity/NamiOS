@@ -18,8 +18,8 @@
 MACHINE_TIMEOUT(gicr_wake_timeout_ns, "gicr-wake-timeout", GICR_WAKE_TIMEOUT_NS, MACHINE_TIMEOUT_UNIT_NSEC, NULL);
 
 #if defined(SWEET)
-/* Phone default; QEMU virt wires the architected virtual timer to INTID 27. */
-SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = SWEET_VTIMER_INTID;
+/* Overwritten from /arm-io/gic virtual-timer-intid in pe_init_fiq(); 27 is the ARMv8 default. */
+SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = 27;
 #endif
 
 static vm_offset_t gicd_base;

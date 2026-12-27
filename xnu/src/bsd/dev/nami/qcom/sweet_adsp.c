@@ -325,8 +325,10 @@ wr(vm_offset_t address, uint32_t value)
 	__asm__ volatile ("str %w0, [%1]" : : "r" (value), "r" (address) : "memory");
 }
 
+#include <pexpert/arm64/nami_board.h>
 struct block {
 	const char *name;
+	nami_pa_id_t pa_id;
 	uint32_t phys, size;
 	vm_offset_t base;
 };
@@ -335,7 +337,13 @@ static void
 need(struct block *b)
 {
 	if (b->base == 0) {
-		b->base = ml_io_map(b->phys, b->size);
+		uint64_t pa = 0;
+		if (!nami_soc_pa(b->pa_id, &pa)) {
+			printf("adsp: missing board address for %s\n", b->name);
+			return;
+		}
+		b->phys = (uint32_t)pa;
+		b->base = ml_io_map((vm_offset_t)pa, b->size);
 	}
 }
 
@@ -361,6 +369,9 @@ get(struct block *b, const char *name, uint32_t offset)
 	uint32_t value;
 
 	need(b);
+	if (b->base == 0) {
+		return 0;
+	}
 	value = rd(b->base + offset);
 	printf("adsp: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
 	return value;
@@ -370,6 +381,9 @@ static void
 put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 {
 	need(b);
+	if (b->base == 0) {
+		return;
+	}
 	printf("adsp: %u: about to write %s %s at %#x: %#x\n", step, b->name, name, b->phys + offset, value);
 	snprintf(last_write, sizeof(last_write), "step %u wrote %#x to %s %s at %#x", step, value, b->name, name, b->phys + offset);
 	wr(b->base + offset, value);
@@ -377,8 +391,11 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 
 /* ---- the shared memory (redwood_wifi.c, step 1) --------------------------------------------------- */
 
-#define SMEM_PHYS               ((unsigned long)NAMI_SOC_SMEM)
-#define SMEM_SIZE               ((uint32_t)NAMI_SOC_SMEM_SIZE)
+static uint64_t adsp_smem_pa, adsp_smem_size;
+static uint64_t adsp_mem_pa, adsp_mem_size;
+static uint64_t adsp_smmu_pa;
+#define SMEM_PHYS               ((unsigned long)adsp_smem_pa)
+#define SMEM_SIZE               ((uint32_t)adsp_smem_size)
 #define SMEM_US                 0
 #define SMEM_ADSP               2               /* dt: qcom,remote-pid of qcom,smp2p-adsp and qcom,glink/adsp */
 #define SMEM_GLOBAL             0xfffe
@@ -423,7 +440,15 @@ static bool
 smem_peek(uint64_t offset, void *to, uint32_t size)
 {
 	if (smem == NULL) {
-		smem = (const volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
+		if (!nami_soc_pa(NAMI_PA_SMEM, &adsp_smem_pa) ||
+		    !nami_soc_pa(NAMI_PA_SMEM_SIZE, &adsp_smem_size)) {
+			printf("adsp: missing smem board address, skipping\n");
+			return false;
+		}
+		smem = (const volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)adsp_smem_pa, (vm_size_t)adsp_smem_size, VM_WIMG_WCOMB);
+		if (smem == NULL) {
+			return false;
+		}
 	}
 	if (offset + size > SMEM_SIZE) {
 		return false;
@@ -692,7 +717,7 @@ show_crash_reason(void)
 #define QMP_DOWN                0xffff0000u
 #define QMP_MESSAGE             64
 
-static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
+static struct block aoss = { "mailbox", NAMI_PA_AOSS_QMP, 0, 0x400, 0 };
 
 #define IPCC_SEND               0x0c
 #define IPCC_RECEIVED           0x10
@@ -705,7 +730,7 @@ static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
 #define IPCC_GLINK              0u
 #define IPCC_SMP2P              2u
 
-static struct block ipcc = { "ipcc", 0x00408000, 0x1000 };
+static struct block ipcc = { "ipcc", NAMI_PA_IPCC, 0, 0x1000, 0 };
 
 static struct {
 	uint32_t glink, smp2p, said;
@@ -879,7 +904,6 @@ out:
  * the list of its levels that the boot loader's command database keeps (cmd-db.c), the first
  * position at or above the level wanted.
  */
-#define CMD_DB_PHYS             0x80860000UL
 #define CMD_DB_SIZE             0x20000UL
 
 struct cmd_db_slave {
@@ -922,7 +946,15 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 	char id[8] = { 0 };
 
 	if (cmd_db == NULL) {
-		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+		uint64_t cmddb_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_CMD_DB, &cmddb_pa)) {
+			printf("adsp: missing cmd_db board address\n");
+			return -1;
+		}
+		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable((vm_offset_t)cmddb_pa, CMD_DB_SIZE, VM_WIMG_WCOMB);
+		if (cmd_db == NULL) {
+			return -1;
+		}
 	}
 	if (!(cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 && cmd_db->magic[2] == 0x03 && cmd_db->magic[3] == 0x0c)) {
 		printf("adsp: %u: the boot loader's command database is not there\n", step);
@@ -1045,8 +1077,25 @@ step_survey(void)
 
 /* ---- step 2: the firmware -------------------------------------------------------------------------- */
 
-#define ADSP_MEMORY             ((uint32_t)NAMI_SOC_ADSP_MEM)
-#define ADSP_MEMORY_SIZE        ((uint32_t)NAMI_SOC_ADSP_MEM_SIZE)
+static inline uint32_t
+adsp_mem_base(void)
+{
+	if (adsp_mem_pa == 0) {
+		(void)nami_soc_pa(NAMI_PA_ADSP_MEM, &adsp_mem_pa);
+		(void)nami_soc_pa(NAMI_PA_ADSP_MEM_SIZE, &adsp_mem_size);
+	}
+	return (uint32_t)adsp_mem_pa;
+}
+static inline uint32_t
+adsp_mem_len(void)
+{
+	if (adsp_mem_size == 0) {
+		(void)adsp_mem_base();
+	}
+	return (uint32_t)adsp_mem_size;
+}
+#define ADSP_MEMORY             adsp_mem_base()
+#define ADSP_MEMORY_SIZE        adsp_mem_len()
 #define PAS_ADSP                1               /* dt: qcom,pas-id */
 
 
@@ -1517,9 +1566,17 @@ step_image(void)
 	if (image.segments == 0) {
 		return false;
 	}
+	if (ADSP_MEMORY == 0 || ADSP_MEMORY_SIZE == 0) {
+		printf("adsp: missing adsp_mem board address, skipping\n");
+		return false;
+	}
 	announce("put the image's segments into the audio DSP's memory (0x89200000, 40 MB: memory of nobody's until TrustZone "
 	    "starts the DSP), with zeroes where a segment is longer than its file, and read them back");
 	dsp_memory = (volatile uint32_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	if (dsp_memory == NULL) {
+		printf("adsp: %u: failed to map ADSP memory\n", step);
+		return false;
+	}
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
 		volatile uint32_t *to = dsp_memory + image.segment[s].at / 4;
@@ -1558,7 +1615,7 @@ static bool glink_items_make(void);
 #define ITEM_GLINK_DESCRIPTOR   478
 #define ITEM_GLINK_OUR_QUEUE    479
 #define ITEM_GLINK_THEIR_QUEUE  480
-static struct block smem_lock = { "shared memory's lock", 0x01f43000, 0x1000 };
+static struct block smem_lock = { "shared memory's lock", NAMI_PA_SMEM_LOCK, 0, 0x1000, 0 };
 #define LOCK_OWNER              0x000
 #define LOCK_US                 1u
 
@@ -3377,15 +3434,65 @@ struct fastrpc_alloc {
 };
 #define FASTRPC_SMMU_IDENTITY   _IOW('f', 1, struct fastrpc_smmu_identity)
 #define FASTRPC_ALLOC           _IOWR('f', 2, struct fastrpc_alloc)
-#define FASTRPC_SID_FIRST       0x1403u         /* dt: qcom,msm_fastrpc_compute_cb10-12 iommus <&apps_smmu 0x1403..0x1405 0> */
 #define FASTRPC_SIDS            3u
 #define FASTRPC_SESSION(sid)    ((sid) & 0xfu)
+static const nami_stream_id_t fastrpc_stream_ids[FASTRPC_SIDS] = {
+	NAMI_STREAM_FASTRPC_CB0, NAMI_STREAM_FASTRPC_CB1, NAMI_STREAM_FASTRPC_CB2,
+};
+static uint32_t fastrpc_sids[FASTRPC_SIDS], fastrpc_masks[FASTRPC_SIDS];
+static bool fastrpc_sids_loaded;
+
+static bool
+fastrpc_load_sids(void)
+{
+	if (fastrpc_sids_loaded) {
+		return true;
+	}
+	for (unsigned k = 0; k < FASTRPC_SIDS; k++) {
+		if (!nami_soc_stream(fastrpc_stream_ids[k], &fastrpc_sids[k], &fastrpc_masks[k])) {
+			printf("SWEET FASTRPC: missing fastrpc_cb%u board stream ID, skipping DMA\n", k);
+			return false;
+		}
+		fastrpc_sids[k] &= 0x7fffu;
+		fastrpc_masks[k] &= 0x7fffu;
+	}
+	fastrpc_sids_loaded = true;
+	return true;
+}
+
+static int
+fastrpc_find_sid(uint32_t sid)
+{
+	if (!fastrpc_load_sids()) {
+		return -1;
+	}
+	for (unsigned k = 0; k < FASTRPC_SIDS; k++) {
+		if (fastrpc_sids[k] == sid) {
+			return (int)k;
+		}
+	}
+	return -1;
+}
+
+static int
+fastrpc_find_session(uint32_t session)
+{
+	if (!fastrpc_load_sids()) {
+		return -1;
+	}
+	for (unsigned k = 0; k < FASTRPC_SIDS; k++) {
+		if (FASTRPC_SESSION(fastrpc_sids[k]) == session) {
+			return (int)k;
+		}
+	}
+	return -1;
+}
 #define FASTRPC_ANSWERS         64
 #define FASTRPC_ANSWER_MAX      64
 #define FASTRPC_POOL            32
 #define FASTRPC_ALLOC_MAX       (16u << 20)
 #define FASTRPC_LOGGED          64
-#define SMMU_PA                 ((uint32_t)NAMI_SOC_APPS_SMMU)
+#define SMMU_PA                 ((uint32_t)adsp_smmu_pa)
 
 static LCK_MTX_DECLARE(fastrpc_lock, &adsp_lock_group);
 static struct {
@@ -3518,22 +3625,33 @@ fastrpc_dsp_down(const char *why)
 static int
 fastrpc_smmu_identity(uint32_t sid)
 {
-	unsigned s = sid - FASTRPC_SID_FIRST;
+	int idx = fastrpc_find_sid(sid);
 	uint32_t id0, id1, nsmr, ncb, free_smr = ~0u, cb = ~0u;
 	uint64_t used[4] = { 0 };
 	vm_offset_t page = 0;
 	int error = 0;
 
-	if (sid < FASTRPC_SID_FIRST || s >= FASTRPC_SIDS) {
-		return EINVAL;
+	if (idx < 0) {
+		return fastrpc_sids_loaded ? EINVAL : ENODEV;
 	}
+	unsigned s = (unsigned)idx;
+	uint32_t smask = fastrpc_masks[s];
 	lck_mtx_lock(&fastrpc_lock);
 	if (fastrpc.identity[s]) {
 		lck_mtx_unlock(&fastrpc_lock);
 		return 0;
 	}
 	if (fastrpc.gr0 == 0) {
-		fastrpc.gr0 = ml_io_map(SMMU_PA, 0x1000);
+		if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &adsp_smmu_pa)) {
+			printf("SWEET FASTRPC: missing apps_smmu board address\n");
+			error = ENODEV;
+			goto out;
+		}
+		fastrpc.gr0 = ml_io_map((vm_offset_t)adsp_smmu_pa, 0x1000);
+		if (fastrpc.gr0 == 0) {
+			error = ENOMEM;
+			goto out;
+		}
 	}
 	id0 = rd(fastrpc.gr0 + 0x20);
 	id1 = rd(fastrpc.gr0 + 0x24);
@@ -3617,7 +3735,7 @@ fastrpc_smmu_identity(uint32_t sid)
 		wr(page, 0xe0);                         /* SCTLR: fault config, M = 0 (no translation) */
 	}
 	wr(fastrpc.gr0 + 0xc00 + 4 * free_smr, cb);                     /* S2CR: translate (type 0) through it */
-	wr(fastrpc.gr0 + 0x800 + 4 * free_smr, 1u << 31 | sid);        /* SMR: valid, this stream only, last */
+	wr(fastrpc.gr0 + 0x800 + 4 * free_smr, 1u << 31 | (smask << 16) | sid);        /* SMR: valid, this stream only, last */
 	wr(fastrpc.gr0 + 0x70, 0);                                      /* sTLBGSYNC */
 	for (int i = 0; i < 1000 && (rd(fastrpc.gr0 + 0x74) & 1u); i++) {
 		sleep_us(10);
@@ -3816,9 +3934,8 @@ fastrpc_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		return ENOTCONN;
 	}
 	session = (uint32_t)(m.addr >> 32);
-	if ((m.addr != 0 || m.size != 0) && (session < FASTRPC_SESSION(FASTRPC_SID_FIRST) ||
-	    session >= FASTRPC_SESSION(FASTRPC_SID_FIRST) + FASTRPC_SIDS ||
-	    !fastrpc.identity[session - FASTRPC_SESSION(FASTRPC_SID_FIRST)] || m.size > (64u << 20))) {
+	int sidx = fastrpc_find_session(session);
+	if ((m.addr != 0 || m.size != 0) && (sidx < 0 || !fastrpc.identity[sidx] || m.size > (64u << 20))) {
 		if (fastrpc.refused++ < 8) {
 			printf("SWEET FASTRPC: a message with addr %#llx size %#llx: its session has no stream set up "
 			    "(FASTRPC_SMMU_IDENTITY first), refused\n", m.addr, m.size);
@@ -3917,7 +4034,7 @@ static const struct cdevsw fastrpc_cdevsw = {
 /* ---- KMV-03: in-kernel FastRPC reverse-tunnel & apps_std VFS listener ------------------------------- */
 
 #define KFRPC_ROOT              "/private/var/local/hexagon"
-#define KFRPC_SESS              FASTRPC_SESSION(FASTRPC_SID_FIRST)
+#define KFRPC_SESS              FASTRPC_SESSION(fastrpc_sids[0])
 #define KFRPC_PD_SENSORS        2u
 #define KFRPC_HDL_REMOTECTL     0u
 #define KFRPC_HDL_INIT          1u
@@ -5418,7 +5535,7 @@ kfrpc_thread(__unused void *param, __unused wait_result_t wr_unused)
 			continue;
 		}
 
-		if (fastrpc_smmu_identity(FASTRPC_SID_FIRST) != 0 ||
+		if (!fastrpc_load_sids() || fastrpc_smmu_identity(fastrpc_sids[0]) != 0 ||
 		    kfrpc_ensure_dma(KFRPC_INIT_DMA) != 0 ||
 		    kfrpc_ensure_buf(&kfrpc.req_buf, &kfrpc.req_cap, KFRPC_INIT_BUF, false) != 0 ||
 		    kfrpc_ensure_buf(&kfrpc.rsp_buf, &kfrpc.rsp_cap, KFRPC_INIT_BUF, false) != 0) {

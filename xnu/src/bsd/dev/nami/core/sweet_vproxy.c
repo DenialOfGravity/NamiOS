@@ -106,9 +106,10 @@ extern uint32_t sweet_voicedev_rate_wanted(void);
 #define AFE_PARAM_ID_RT_PROXY_CONFIG                    0x00010213u
 #define ADSP_MEMORY_MAP_SHMEM8_4K_POOL                  3
 
+#include <pexpert/arm64/nami_board.h>
 #define PORT_RX                 0x2000          /* RT_PROXY_PORT_001_RX: the DSP renders, the AP reads (downlink) */
 #define PORT_TX                 0x2001          /* RT_PROXY_PORT_001_TX: the AP writes, the DSP captures (uplink) */
-#define AUDIO_SID_BITS          (1ull << 32)    /* sweet_sound.c: stream 0x1401's low bits, which the DSP strips */
+static uint64_t vp_audio_sid_bits;
 #define MEM_BYTES               (32 * 1024)     /* 4 download pages, 4 upload pages */
 #define SLOTS                   4
 #define IN_FLIGHT               2
@@ -404,7 +405,11 @@ sweet_vproxy_prepare(int mode, uint32_t opts)
 		px.reg[i] = true;
 	}
 	{
-		uint64_t address = px.pa | AUDIO_SID_BITS;
+		if (!nami_audio_sid_bits(&vp_audio_sid_bits)) {
+			SAY("missing audio board stream ID, skipping DMA\n");
+			goto fail;
+		}
+		uint64_t address = px.pa | vp_audio_sid_bits;
 		struct {
 			uint16_t pool, regions;
 			uint32_t property;
@@ -679,7 +684,7 @@ gain_now(int dir)
 static bool
 dl_issue(unsigned slot)
 {
-	uint64_t a = (px.pa + dl_off(slot)) | AUDIO_SID_BITS;
+	uint64_t a = (px.pa + dl_off(slot)) | vp_audio_sid_bits;
 	struct {
 		uint16_t port, reserved;
 		uint32_t lsw, msw, handle, bytes;
@@ -691,7 +696,7 @@ dl_issue(unsigned slot)
 static bool
 ul_issue(unsigned slot)
 {
-	uint64_t a = (px.pa + ul_off(slot)) | AUDIO_SID_BITS;
+	uint64_t a = (px.pa + ul_off(slot)) | vp_audio_sid_bits;
 	struct {
 		uint16_t port, reserved;
 		uint32_t lsw, msw, handle, bytes;

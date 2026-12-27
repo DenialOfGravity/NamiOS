@@ -68,7 +68,51 @@ static void zero_pa(uint64_t pa, uint64_t size)
 
 /* ---- registers ---- */
 
-#define GCC		0x00100000ull
+#include <pexpert/arm64/nami_board.h>
+
+uint64_t a6_pa_gpu, a6_pa_gpucc, a6_pa_smmu, a6_pa_fb;
+static uint64_t a6_pa_gcc, a6_pa_rscc, a6_pa_pdc, a6_pa_cmddb;
+static uint64_t a6_pa_rpmh_dict, a6_pa_zap, a6_pa_kregistry;
+static uint32_t a6_sid_gpu, a6_mask_gpu, a6_sid_gmu, a6_mask_gmu, a6_sid_gmu_aux, a6_mask_gmu_aux;
+static bool a6_addrs_ready;
+
+bool
+a6_board_addrs_init(void)
+{
+	if (a6_addrs_ready) {
+		return true;
+	}
+	if (!nami_soc_pa(NAMI_PA_GPU, &a6_pa_gpu) ||
+	    !nami_soc_pa(NAMI_PA_GPUCC, &a6_pa_gpucc) ||
+	    !nami_soc_pa(NAMI_PA_GPU_SMMU, &a6_pa_smmu) ||
+	    !nami_soc_pa(NAMI_PA_SPLASH_FB, &a6_pa_fb) ||
+	    !nami_soc_pa(NAMI_PA_GCC, &a6_pa_gcc) ||
+	    !nami_soc_pa(NAMI_PA_GPU_RSCC, &a6_pa_rscc) ||
+	    !nami_soc_pa(NAMI_PA_PDC, &a6_pa_pdc) ||
+	    !nami_soc_pa(NAMI_PA_CMD_DB, &a6_pa_cmddb) ||
+	    !nami_soc_pa(NAMI_PA_RPMH_DICT, &a6_pa_rpmh_dict) ||
+	    !nami_soc_pa(NAMI_PA_GPU_ZAP, &a6_pa_zap) ||
+	    !nami_soc_pa(NAMI_PA_KREGISTRY, &a6_pa_kregistry)) {
+		a6_log("missing gpu board address, skipping\n");
+		return false;
+	}
+	if (!nami_soc_stream(NAMI_STREAM_GPU_USER, &a6_sid_gpu, &a6_mask_gpu) ||
+	    !nami_soc_stream(NAMI_STREAM_GMU_KERNEL, &a6_sid_gmu, &a6_mask_gmu) ||
+	    !nami_soc_stream(NAMI_STREAM_GMU_AUX, &a6_sid_gmu_aux, &a6_mask_gmu_aux)) {
+		a6_log("missing gpu/gmu board stream ID, skipping\n");
+		return false;
+	}
+	a6_sid_gpu &= 0x7fffu;
+	a6_mask_gpu &= 0x7fffu;
+	a6_sid_gmu &= 0x7fffu;
+	a6_mask_gmu &= 0x7fffu;
+	a6_sid_gmu_aux &= 0x7fffu;
+	a6_mask_gmu_aux &= 0x7fffu;
+	a6_addrs_ready = true;
+	return true;
+}
+
+#define GCC		a6_pa_gcc
 #define GPUCC		A6_GPUCC
 #define GPU		A6_GPU_BASE
 #define GREG(o)		A6_GREG(o)
@@ -114,11 +158,7 @@ static void zero_pa(uint64_t pa, uint64_t size)
  */
 #define TCR2_VAL	((7u << 15) | 2u)
 
-#define GMU_SID		5
-#define GPU_SID		0
-/* lito/sm8150 DT: #iommu-cells = 2, gmu_kernel <5 0x400>, gfx3d_user <0 0x401> (smmu_bank falls back to 0) */
-#define GMU_SID_MASK	0x400
-#define GPU_SID_MASK	0x401
+/* GPU/GMU stream IDs loaded from NAMI_STREAM_{GPU_USER,GMU_KERNEL,GMU_AUX} (0 is valid for GPU_USER) */
 
 #define GMEM_L1(g)	a6_pool_pa(g, 0x0000)
 #define GMEM_L2_0(g)	a6_pool_pa(g, 0x1000)
@@ -138,11 +178,11 @@ static void zero_pa(uint64_t pa, uint64_t size)
 #define VA_LOG		A6_GMU_LOG_VA
 #define VA_HFI		0x60005000u
 
-#define RSCC		NAMI_SOC_GPU_RSCC	/* reg "rscc" (devices/<board>/device.toml) */
+#define RSCC		a6_pa_rscc
 #define RSCC_REG(o)	(RSCC + 4ull * (o))
-#define PDC		0x0b290000ull
+#define PDC		(a6_pa_pdc + 0x70000ull)
 #define PDC_REG(o)	(PDC + 4ull * (o))
-#define PDC_SEQ		0x0b490000ull
+#define PDC_SEQ		(a6_pa_pdc + 0x270000ull)
 
 #define GMU_SYSRESET	0x1f800
 #define GMU_BOOT_CFG	0x1f801
@@ -307,9 +347,9 @@ static void map_gmu_pages(uint64_t l3, uint32_t va, uint64_t pa, uint32_t size, 
 }
 
 /* T0SZ: 32 (4 GB) for the GMU, 25 (39-bit) for the GPU; walks start at level 1 either way. */
-static void smmu_bank(int smr, int cb, uint64_t ttbr0, uint32_t sid, uint32_t mask)
+static void smmu_bank(int smr, int cb, uint64_t ttbr0, bool is_gpu, uint32_t sid, uint32_t mask)
 {
-	uint32_t t0sz = sid == GPU_SID ? 25 : 32;
+	uint32_t t0sz = is_gpu ? 25 : 32;
 	uint64_t c = SMMU_CB(cb);
 	wr32(c + CB_SCTLR, 0);
 	wr32(CBA2R(cb), 1);					/* AArch64 descriptors */
@@ -474,14 +514,14 @@ static int gmu_smmu(struct a6_gpu *g)
 	map_gmu_pages(GMEM_L3_6(g), VA_DUMMY, GMEM_DUMMY(g), 0x1000, 0);
 	map_gmu_pages(GMEM_L3_6(g), VA_LOG, GMEM_LOG(g), A6_GMU_LOG_SIZE, 0);
 	map_gmu_pages(GMEM_L3_6(g), VA_HFI, GMEM_HFI(g), 0x5000, 0);	/* table + 4 queues */
-	smmu_bank(g->gmu_smr, g->gmu_cb, GMEM_L1(g), GMU_SID, GMU_SID_MASK);
-	/* 0142: the A618 GMU also has SID 4 (DT gmu_user cb); route it to the same bank (redfin's DT has it too) */
+	smmu_bank(g->gmu_smr, g->gmu_cb, GMEM_L1(g), false, a6_sid_gmu, a6_mask_gmu);
+	/* 0142: the GMU also has an auxiliary SID (DT gmu_user cb); route it to the same bank */
 	int32_t smr4, cb_unused;
 	if (!smmu_pick(&smr4, &cb_unused, g->gmu_cb + 1)) {
 		g->gmu_smr4 = smr4;
 		wr32(S2CR(smr4), (uint32_t)g->gmu_cb);
-		wr32(SMR(smr4), (1u << 31) | 4);
-		a6_log("smmu: smr%d %x (gmu sid 4) -> cb%d\n", smr4, rd32(SMR(smr4)), g->gmu_cb);
+		wr32(SMR(smr4), (1u << 31) | (a6_mask_gmu_aux << 16) | a6_sid_gmu_aux);
+		a6_log("smmu: smr%d %x (gmu aux sid %u) -> cb%d\n", smr4, rd32(SMR(smr4)), a6_sid_gmu_aux, g->gmu_cb);
 	}
 	return 0;
 }
@@ -702,13 +742,14 @@ static const uint32_t gmu_khz[] = { 0, 200000 };
 static const uint32_t gmu_lvl[] = { 0, LVL_MIN_SVS };
 
 #define CMDDB_MAGIC	0x0c0330db
-#define CMDDB_LITO	0x80860000ull	/* lito.dtsi qcom,cmd-db: a fixed reserved-memory region (0901) */
 
 static uint64_t cmddb_base(void)
 {
-	if (rd32(CMDDB_LITO + 4) == CMDDB_MAGIC)
-		return CMDDB_LITO;
-	uint64_t db = rd32(0x0c3f000cull);
+	if (a6_pa_cmddb != 0 && rd32(a6_pa_cmddb + 4) == CMDDB_MAGIC)
+		return a6_pa_cmddb;
+	if (a6_pa_rpmh_dict == 0)
+		return 0;
+	uint64_t db = rd32(a6_pa_rpmh_dict);
 	if (db < 0x80000000ull || (db & 3))
 		return 0;	/* no AOP locator (lito): do not read through a random address */
 	return rd32(db + 4) == CMDDB_MAGIC ? db : 0;
@@ -993,8 +1034,8 @@ static int gmu_hfi(struct a6_gpu *g)
 /* ---- zap shader through TrustZone PAS ---- */
 
 #define PAS_GPU		13
-/* redfin live DT pil_gpu_region@8bc15400 (0x2000); a620_zap's one loadable segment (b02, 0x68c) goes at its start */
-#define ZAP_REGION	0x8bc15400ull
+/* redfin live DT pil_gpu_region (NAMI_PA_GPU_ZAP, 0x2000); a620_zap's loadable segment goes at its start */
+#define ZAP_REGION	a6_pa_zap
 #define ZAP_MDT		"a620_zap.mdt"
 #define ZAP_B02		"a620_zap.b02"
 #define ZAP_SIZE	0x2000u
@@ -1048,7 +1089,7 @@ static int zap_load(struct a6_gpu *g)
 	if (!mdt || !b02 || slen > ZAP_SIZE)
 		return -1;
 	a6_write(a6_pool_pa(g, A6_OFF_ZAP_META), mdt, mlen);
-	uint64_t try_pa[3] = { 0, 0xc8100000ull, ZAP_REGION };
+	uint64_t try_pa[3] = { 0, a6_pa_kregistry ? (a6_pa_kregistry + 0x100000ull) : 0, ZAP_REGION };
 #ifdef KERNEL
 	uint64_t over = 0;
 	if (PE_parse_boot_argn("sweetzappa", &over, sizeof(over)) && over && !(over & 0xfff))
@@ -1907,7 +1948,7 @@ static int gpu_cp(struct a6_gpu *g)
 		return -1;
 	}
 	map_gpu_low(g);
-	smmu_bank(g->gpu_smr, g->gpu_cb, a6_pool_pa(g, A6_OFF_GT_L1), GPU_SID, GPU_SID_MASK);
+	smmu_bank(g->gpu_smr, g->gpu_cb, a6_pool_pa(g, A6_OFF_GT_L1), true, a6_sid_gpu, a6_mask_gpu);
 	return gpu_cp_init(g, false);
 }
 
@@ -2171,6 +2212,8 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
 
 int a6_power_up(struct a6_gpu *g)
 {
+	if (!a6_board_addrs_init())
+		return -1;
 	if (power_cx() || gmu_boot(g) || gmu_hfi(g) || gpu_cp(g))
 		return -1;
 	return 0;
@@ -2224,12 +2267,12 @@ int a6_wake(struct a6_gpu *g)
 	a6_log("wake: power_cx\n");
 	if (power_cx())
 		return -1;
-	smmu_bank(g->gmu_smr, g->gmu_cb, GMEM_L1(g), GMU_SID, GMU_SID_MASK);
+	smmu_bank(g->gmu_smr, g->gmu_cb, GMEM_L1(g), false, a6_sid_gmu, a6_mask_gmu);
 	if (g->gmu_smr4 >= 0) {
 		wr32(S2CR(g->gmu_smr4), (uint32_t)g->gmu_cb);
-		wr32(SMR(g->gmu_smr4), (1u << 31) | 4);
+		wr32(SMR(g->gmu_smr4), (1u << 31) | (a6_mask_gmu_aux << 16) | a6_sid_gmu_aux);
 	}
-	smmu_bank(g->gpu_smr, g->gpu_cb, a6_pool_pa(g, A6_OFF_GT_L1), GPU_SID, GPU_SID_MASK);
+	smmu_bank(g->gpu_smr, g->gpu_cb, a6_pool_pa(g, A6_OFF_GT_L1), true, a6_sid_gpu, a6_mask_gpu);
 	zero_pa(GMEM_HFI(g), 0x1000);
 	g->hfi_seq = 0;
 	if (gmu_boot_core(g) || gmu_hfi(g) || gpu_cp_init(g, true))

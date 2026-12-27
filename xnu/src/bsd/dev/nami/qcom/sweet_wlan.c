@@ -153,26 +153,27 @@ parse_dec_u32(const char **sp, bool *ok)
 
 /* ---- MMIO & DMA Pool Mapping ---- */
 
-#define SMMU_PA         NAMI_SOC_APPS_SMMU
+#include <pexpert/arm64/nami_board.h>
+static uint64_t wl_smmu_pa, wl_wlan_pa, wl_pool_pa, wl_msa_pa;
+#define SMMU_PA         wl_smmu_pa
 #define SMMU_SIZE       0x00100000U
-#define WLAN_SID        0xc0U
-#define WLAN_SID_MASK   0x1U
+/* WLAN stream ID and mask loaded from NAMI_STREAM_WLAN */
 #define CB_CBAR         0x0001f000U
 #define CB_CBA2R        0x00000001U
 #define CB_SCTLR        0x000000e0U
 
-#define WLAN_PA         NAMI_SOC_WLAN_WCSS
+#define WLAN_PA         wl_wlan_pa
 #define WLAN_MAP_SIZE   0x00280000U
 #define CE_PA           (WLAN_PA + 0x240000ULL)
 #define SHADOW_PA       (WLAN_PA + 0x32000ULL)
 
-#define POOL_PA         0xE0000000ULL
+#define POOL_PA         wl_pool_pa
 #define POOL_SIZE       0x01000000ULL
 
 static vm_offset_t smmu_va;
 static vm_offset_t wlan_va;
 static vm_offset_t pool_va;
-static uint64_t pool_next = POOL_PA;
+static uint64_t pool_next;
 
 static volatile uint32_t *
 pa_ptr32(uint64_t pa)
@@ -845,7 +846,7 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 #define WLFW_FW_INIT_IND    0x38U
 
 #define WLFW_CLIENT_ID      0x4b4e454cU
-#define MSA_PA              NAMI_SOC_WLAN_MSA
+#define MSA_PA              wl_msa_pa
 #define MSA_SIZE            0x00200000U
 #define BDF_PATH            "/private/var/local/fw/modem/bdwlan-redfin.bin"
 
@@ -1459,10 +1460,13 @@ static struct ce_state ce[CE_COUNT];
 static uint64_t rri_pa;
 static bool ce_up;
 
-/* NET-03: SM7250 WCN3990 CE0..CE11 GIC SPI INTIDs (32 + SPI from live.dtb qcom,icnss@18800000). */
-static const uint32_t ce_intid[CE_COUNT] = {
-	164, 113, 447, 448, 449, 118, 126, 128, 114, 151, 152, 119,
+/* NET-03: WCN3990 CE0..CE11 GIC SPI INTIDs loaded from nami_soc_irq(). */
+static const nami_irq_id_t ce_irq_ids[CE_COUNT] = {
+	NAMI_IRQ_WLAN_CE0, NAMI_IRQ_WLAN_CE1, NAMI_IRQ_WLAN_CE2, NAMI_IRQ_WLAN_CE3,
+	NAMI_IRQ_WLAN_CE4, NAMI_IRQ_WLAN_CE5, NAMI_IRQ_WLAN_CE6, NAMI_IRQ_WLAN_CE7,
+	NAMI_IRQ_WLAN_CE8, NAMI_IRQ_WLAN_CE9, NAMI_IRQ_WLAN_CE10, NAMI_IRQ_WLAN_CE11,
 };
+static uint32_t ce_intid[CE_COUNT];
 static int sw_irq_cfg = 1;
 static uint32_t sw_irq_attached_mask;
 static uint32_t sw_irq_armed_mask;
@@ -1504,6 +1508,10 @@ sw_ce_irq_attach_once(void)
 		ce_wr(c, CE_MISC_IE, 0);
 		ce_wr(c, CE_HOST_IS, CE_HOST_IS_ALL);
 		ce_wr(c, CE_MISC_IS, CE_MISC_IS_ALL);
+		if (!nami_soc_irq(ce_irq_ids[c], &ce_intid[c])) {
+			WLOG("ce: missing wlan_ce%u board IRQ, polling", c);
+			continue;
+		}
 		if (sweet_spi_attach(ce_intid[c], false, sw_ce_irq, (void *)(uintptr_t)c)) {
 			sweet_spi_mask(ce_intid[c], true);
 			mask |= (1u << c);
@@ -6247,6 +6255,15 @@ sweet_wlan_init(void)
 		WLOG("disabled by sweetwlank=0 (userland wland mode)");
 		return;
 	}
+	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &wl_smmu_pa) ||
+	    !nami_soc_pa(NAMI_PA_WLAN_WCSS, &wl_wlan_pa) ||
+	    !nami_soc_pa(NAMI_PA_WLAN_POOL, &wl_pool_pa) ||
+	    !nami_soc_pa(NAMI_PA_WLAN_MSA, &wl_msa_pa)) {
+		WLOG("missing wlan board address, skipping");
+		sw_enabled = 0;
+		return;
+	}
+	pool_next = wl_pool_pa;
 	smmu_va = ml_io_map_unmappable((vm_offset_t)SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
 	wlan_va = ml_io_map_unmappable((vm_offset_t)WLAN_PA, WLAN_MAP_SIZE, VM_WIMG_IO);
 	pool_va = ml_io_map_unmappable((vm_offset_t)POOL_PA, POOL_SIZE, VM_WIMG_IO);
@@ -6256,7 +6273,13 @@ sweet_wlan_init(void)
 		return;
 	}
 	/* Must run before sweet_abp_init() boots the modem. */
-	sw_smmu_ok = (smmu_stream_identity(WLAN_SID, WLAN_SID_MASK, "WLAN") == 0);
+	uint32_t wlan_sid = 0, wlan_mask = 0;
+	if (!nami_soc_stream(NAMI_STREAM_WLAN, &wlan_sid, &wlan_mask)) {
+		WLOG("missing wlan board stream ID, skipping WLAN DMA");
+		sw_enabled = 0;
+		return;
+	}
+	sw_smmu_ok = (smmu_stream_identity(wlan_sid, wlan_mask, "WLAN") == 0);
 	thread_t th = THREAD_NULL;
 	if (kernel_thread_start(sweet_wlan_thread, NULL, &th) != KERN_SUCCESS) {
 		WLOG("kernel_thread_start failed");

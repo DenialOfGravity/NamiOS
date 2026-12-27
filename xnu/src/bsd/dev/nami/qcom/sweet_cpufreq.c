@@ -50,6 +50,7 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <pexpert/arm64/NAMI.h>     /* 1182: SWEET_AMP */
+#include <pexpert/arm64/nami_board.h>
 #include "sweet_stall.h"                /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -79,11 +80,13 @@ void sweet_cpufreq_table_log(unsigned dom);
 
 struct cf_dom {
 	const char *name;
-	uint32_t pa;
+	nami_pa_id_t pa_id;
+	nami_pa_id_t lmh_id;
+	uint64_t pa;
 	unsigned first, ncpu;
 	unsigned old_cores;     /* the pre-0961 boost rule (kept for flamecpufreq=1) */
 	unsigned max_cores;     /* DT qcom,freq-domain third cell, as Linux */
-	uint32_t lmh_pa;
+	uint64_t lmh_pa;
 	vm_offset_t base, lmh;
 	unsigned n;             /* table rows */
 	uint32_t khz[CF_ROWS];
@@ -111,13 +114,13 @@ struct cf_dom {
 };
 
 static struct cf_dom cf[CF_NDOM] = {
-	{ .name = "silver", .pa = 0x18323000u, .first = 0, .ncpu = 6, .old_cores = 6, .max_cores = 6,
-	  .lmh_pa = 0x18358800u + LMH_REQ },
-	{ .name = "gold", .pa = 0x18325800u, .first = 6, .ncpu = 1, .old_cores = 2, .max_cores = 2,
-	  .lmh_pa = 0x18350800u + LMH_REQ },
+	{ .name = "silver", .pa_id = NAMI_PA_CPUFREQ_SILVER, .lmh_id = NAMI_PA_LMH_SILVER,
+	  .first = 0, .ncpu = 6, .old_cores = 6, .max_cores = 6 },
+	{ .name = "gold", .pa_id = NAMI_PA_CPUFREQ_GOLD, .lmh_id = NAMI_PA_LMH_GOLD,
+	  .first = 6, .ncpu = 1, .old_cores = 2, .max_cores = 2 },
 	/* the 1-core prime domain: the old rule treated every row as normal */
-	{ .name = "prime", .pa = 0x18327800u, .first = 7, .ncpu = 1, .old_cores = 1, .max_cores = 2,
-	  .lmh_pa = 0x18350800u + LMH_REQ },
+	{ .name = "prime", .pa_id = NAMI_PA_CPUFREQ_PRIME, .lmh_id = NAMI_PA_LMH_GOLD,
+	  .first = 7, .ncpu = 1, .old_cores = 1, .max_cores = 2 },
 };
 static bool cf_ready;
 static volatile int cf_gov_on;
@@ -1287,12 +1290,19 @@ sweet_cpufreq_init(void)
 	}
 	for (unsigned c = 0; c < CF_NDOM; ++c) {
 		struct cf_dom *d = &cf[c];
-		d->base = ml_io_map(d->pa, 0x1000);
+		if (!nami_soc_pa(d->pa_id, &d->pa)) {
+			printf("SWEET CPUFREQ: %s: missing cpufreq board address, skipping\n", d->name);
+			continue;
+		}
+		uint64_t lmh_base = 0;
+		d->lmh_pa = nami_soc_pa(d->lmh_id, &lmh_base) ? (lmh_base + LMH_REQ) : 0;
+		d->base = ml_io_map((vm_offset_t)d->pa, 0x1000);
 		if (!d->base) {
 			printf("SWEET CPUFREQ: %s: map failed\n", d->name);
 			continue;
 		}
-		d->lmh = (c > 0 && d->lmh_pa == cf[c - 1].lmh_pa) ? cf[c - 1].lmh : ml_io_map(d->lmh_pa, 4);
+		d->lmh = (d->lmh_pa == 0) ? 0 :
+		    ((c > 0 && d->lmh_pa == cf[c - 1].lmh_pa) ? cf[c - 1].lmh : ml_io_map((vm_offset_t)d->lmh_pa, 4));
 		cf_read_lut(d);
 		d->boot_idx = d->req = cf_rd(d->base, CF_PERF);
 		d->cyc_prev = cf_rd(d->base, CF_CYCLES);

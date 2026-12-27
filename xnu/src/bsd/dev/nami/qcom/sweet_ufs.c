@@ -40,6 +40,7 @@
 #include <sys/proc.h>
 #include <sys/uio.h>
 #include <sys/sysctl.h>
+#include <pexpert/arm64/nami_board.h>
 #include "nami_sysctl.h"
 #include <kern/kalloc.h>
 #include <miscfs/devfs/devfs.h>
@@ -312,8 +313,8 @@ static uint32_t _Atomic ufs_dma_inflight;
  * Boot-args: sweetufsirq=0|1 (default 1), sweetufsirqid=<intid> (default 297),
  * sweetufsirqspin=<us> (default 25). Runtime A/B via kern.sweet_ufs_irq and kern.sweet_ufs_irq_spin_us.
  */
-#define UFS_IRQ_INTID_DEFAULT   297u    /* SM7250/lito ufshc@1d84000: GIC SPI 0x109 (265) + 32, level-high */
-static uint32_t ufs_irq_intid = UFS_IRQ_INTID_DEFAULT;
+/* SM7250/lito ufshc@1d84000 IRQ INTID loaded from NAMI_IRQ_UFS (override: sweetufsirqid) */
+static uint32_t ufs_irq_intid;
 static int _Atomic ufs_irq_on;
 static int _Atomic sweet_ufs_irq_spin_us = 25;
 static bool ufs_irq_attached;
@@ -364,6 +365,10 @@ ufs_irq_set_locked(bool on)
 		return ENXIO;
 	}
 	if (on && !ufs_irq_attached) {
+		if (ufs_irq_intid == 0 && !nami_soc_irq(NAMI_IRQ_UFS, &ufs_irq_intid)) {
+			printf("SWEET UFS IRQ: missing ufs board IRQ, staying on poll\n");
+			return ENODEV;
+		}
 		ufs_wr(REG_IE, 0);
 		ufs_wr(REG_IS, IS_UTRCS);
 		(void)ufs_rd(REG_IS);
@@ -1644,11 +1649,10 @@ extern int sweet_rpmh_tcs_peek(unsigned t, uint32_t *enable, uint32_t *addr, uin
 extern int sweet_rpmh_name(uint32_t address, char *out, unsigned len);
 extern int sweet_rpmh_find(const char *res, uint32_t *address);
 
-#define UDX_PA_GCC_UFS  0x177000ull     /* GCC 0x100000 + 0x77000 (UFS PHY block, ufs_phy_gdsc at +4) */
-#define UDX_PA_GCC_REF  0x18c000ull     /* GCC 0x100000 + 0x8c000 (clkref gates) */
-#define UDX_PA_PHY      0x1d87000ull    /* ufsphy_mem@1d87000 reg size 0xe00 */
-#define UDX_PA_TLMM_RST 0xf5bc000ull    /* TLMM 0xf000000 + 0x5bc000, ufs_reset */
-#define UDX_GDSCR       0x004u          /* in the GCC_UFS page */
+#define UDX_OFF_GCC_UFS  0x77000ull     /* GCC + 0x77000 (UFS PHY block, ufs_phy_gdsc at +4) */
+#define UDX_OFF_GCC_REF  0x8c000ull     /* GCC + 0x8c000 (clkref gates) */
+#define UDX_OFF_TLMM_RST 0x5bc000ull    /* TLMM + 0x5bc000, ufs_reset */
+#define UDX_GDSCR        0x004u         /* in the GCC_UFS page */
 
 enum { UDX_HCI, UDX_PHY, UDX_GCC, UDX_GCC2, UDX_TLMM };
 #define UDX_CBCR        0x1u            /* flags: branch clock (CLK_OFF ignored by the watcher while HW_CTL is set) */
@@ -1720,17 +1724,20 @@ static void
 udx_map(void)
 {
 	/* each mapping on its own; a failed one only drops its registers ("-" in the dump) */
-	if (!udx_gcc) {
-		udx_gcc = ml_io_map(UDX_PA_GCC_UFS, 0x1000);
+	uint64_t pa = 0;
+	if ((!udx_gcc || !udx_gcc2) && nami_soc_pa(NAMI_PA_GCC, &pa)) {
+		if (!udx_gcc) {
+			udx_gcc = ml_io_map((vm_offset_t)(pa + UDX_OFF_GCC_UFS), 0x1000);
+		}
+		if (!udx_gcc2) {
+			udx_gcc2 = ml_io_map((vm_offset_t)(pa + UDX_OFF_GCC_REF), 0x1000);
+		}
 	}
-	if (!udx_gcc2) {
-		udx_gcc2 = ml_io_map(UDX_PA_GCC_REF, 0x1000);
+	if (!udx_phy && nami_soc_pa(NAMI_PA_UFS_PHY, &pa)) {
+		udx_phy = ml_io_map((vm_offset_t)pa, 0x1000);
 	}
-	if (!udx_phy) {
-		udx_phy = ml_io_map(UDX_PA_PHY, 0x1000);
-	}
-	if (!udx_tlmm) {
-		udx_tlmm = ml_io_map(UDX_PA_TLMM_RST, 0x1000);
+	if (!udx_tlmm && nami_soc_pa(NAMI_PA_TLMM, &pa)) {
+		udx_tlmm = ml_io_map((vm_offset_t)(pa + UDX_OFF_TLMM_RST), 0x1000);
 	}
 }
 
@@ -2888,7 +2895,8 @@ sweet_ufs_init(void)
 	su.writable = (rw != 0);
 	su.ready = true;
 	{
-		uint32_t irq_want = 1, irq_id = UFS_IRQ_INTID_DEFAULT, irq_spin = 25;
+		uint32_t irq_want = 1, irq_id = 0, irq_spin = 25;
+		(void)nami_soc_irq(NAMI_IRQ_UFS, &irq_id);
 		PE_parse_boot_argn("sweetufsirq", &irq_want, sizeof(irq_want));
 		PE_parse_boot_argn("sweetufsirqid", &irq_id, sizeof(irq_id));
 		if (PE_parse_boot_argn("sweetufsirqspin", &irq_spin, sizeof(irq_spin)) && irq_spin <= 5000) {
@@ -3010,7 +3018,7 @@ sweet_log_kick(void)
  * XNU-managed RAM: the mirror moves to 0x27f200000 (pram 0x27f000000, shim
  * mailbox 0x27f800000; 0x27fc00000-0x280000000 is left untouched).
  */
-#define SWEET_MIRROR_PA         0x27f200000ULL
+/* Mirror PA comes from NAMI_PA_KLOG_MIRROR */
 struct sweet_mirror_header {
 	char magic[8];
 	uint64_t total;
@@ -3031,7 +3039,7 @@ static volatile char *sweet_mirror_ring;
  * atomic offset reserve, no lock. Write-combining (uncached) mapping: stores reach DDR without cache maintenance.
  * kern.sweet_lastlog (RD string): the previous slot's PA, length, boot and uuid. Host: tools-claude/lastlog.sh.
  */
-#define SWEET_LL_PA             0xb8241000ULL
+/* Lastlog PA comes from NAMI_PA_KLOG_LL */
 #define SWEET_LL_SLOT           (2u << 20)
 #define SWEET_LL_HDR            0x1000u
 #define SWEET_LL_DATA           (SWEET_LL_SLOT - SWEET_LL_HDR)
@@ -3142,14 +3150,19 @@ sweet_lastlog_start(void)
 {
 	extern char kernel_uuid_string[];
 	extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
-	vm_offset_t m = ml_io_map_wcomb((vm_offset_t)SWEET_LL_PA, 2 * SWEET_LL_SLOT);
+	uint64_t ll_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_KLOG_LL, &ll_pa)) {
+		printf("SWEET LASTLOG: missing klog_ll board address, skipping\n");
+		return;
+	}
+	vm_offset_t m = ml_io_map_wcomb((vm_offset_t)ll_pa, 2 * SWEET_LL_SLOT);
 	if (!m) {
-		printf("SWEET LASTLOG: map of 0x%llx failed\n", SWEET_LL_PA);
+		printf("SWEET LASTLOG: map of 0x%llx failed\n", ll_pa);
 		return;
 	}
 	{
 		int cl = snprintf(sweet_canary_line, sizeof(sweet_canary_line), "SWEET CANARY: previous boot's");
-		sweet_canary((volatile uint64_t *)(m + 0x800), "alt_ramoops", SWEET_LL_PA + 0x800, sweet_canary_line + cl,
+		sweet_canary((volatile uint64_t *)(m + 0x800), "alt_ramoops", ll_pa + 0x800, sweet_canary_line + cl,
 		    sizeof(sweet_canary_line) - (size_t)cl);
 	}
 	volatile struct sweet_ll_header *hs[2];
@@ -3181,7 +3194,7 @@ sweet_lastlog_start(void)
 		uint64_t len = wpos > SWEET_LL_DATA ? SWEET_LL_DATA : wpos;
 		snprintf(sweet_ll_prev, sizeof(sweet_ll_prev), "boot %llu slot %d pa 0x%llx len %llu wpos %llu size %u%s uuid %s "
 		    "ended at uptime %llu.%03llu s | this boot %llu slot %d", p->boot, prev,
-		    SWEET_LL_PA + (uint64_t)prev * SWEET_LL_SLOT + SWEET_LL_HDR, len, wpos, SWEET_LL_DATA,
+		    ll_pa + (uint64_t)prev * SWEET_LL_SLOT + SWEET_LL_HDR, len, wpos, SWEET_LL_DATA,
 		    wpos > SWEET_LL_DATA ? " wrapped" : "", uuid, ms / 1000, ms % 1000, boot, cur);
 	}
 	volatile struct sweet_ll_header *h = hs[cur];
@@ -3220,10 +3233,10 @@ sweet_lastlog_start(void)
 		    hs[prev]->boot, hs[prev]->wpos > SWEET_LL_DATA ? (uint64_t)SWEET_LL_DATA : hs[prev]->wpos,
 		    sweet_abs_to_ms(hs[prev]->last_abs) / 1000, sweet_abs_to_ms(hs[prev]->last_abs) % 1000, sweet_ll_prev);
 	} else {
-		printf("SWEET LASTLOG: previous boot none (no valid slot at 0x%llx)\n", SWEET_LL_PA);
+		printf("SWEET LASTLOG: previous boot none (no valid slot at 0x%llx)\n", ll_pa);
 	}
 	printf("SWEET LASTLOG: this boot %llu -> slot %d at 0x%llx (2 MB ring, alt_ramoops)\n", boot, cur,
-	    SWEET_LL_PA + (uint64_t)cur * SWEET_LL_SLOT);
+	    ll_pa + (uint64_t)cur * SWEET_LL_SLOT);
 }
 
 void
@@ -3231,7 +3244,12 @@ sweet_log_mirror_start(void)
 {
 	sweet_lastlog_start();  /* 1311 */
 	extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
-	vm_offset_t m = ml_io_map_wcomb((vm_offset_t)SWEET_MIRROR_PA, 0x1000 + SWEET_LOG_SIZE);
+	uint64_t mir_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_KLOG_MIRROR, &mir_pa)) {
+		printf("SWEET LOG: missing klog_mirror board address, skipping\n");
+		return;
+	}
+	vm_offset_t m = ml_io_map_wcomb((vm_offset_t)mir_pa, 0x1000 + SWEET_LOG_SIZE);
 	if (!m) {
 		return;
 	}
@@ -3247,7 +3265,7 @@ sweet_log_mirror_start(void)
 		}
 		cl += (size_t)snprintf(sweet_canary_line + cl, sizeof(sweet_canary_line) - cl, " | mirror header %s (total %llu)",
 		    mir ? "survived" : "lost", mir ? h->total : 0);
-		(void)sweet_canary((volatile uint64_t *)(m + 0x800), "high", SWEET_MIRROR_PA + 0x800, sweet_canary_line + cl,
+		(void)sweet_canary((volatile uint64_t *)(m + 0x800), "high", mir_pa + 0x800, sweet_canary_line + cl,
 		    sizeof(sweet_canary_line) - cl);
 	}
 	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
@@ -3263,7 +3281,7 @@ sweet_log_mirror_start(void)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	sweet_mirror_hdr = h;
 	sweet_mirror_ring = r;
-	printf("SWEET LOG: uncached mirror at 0x%llx for crash rescue\n", SWEET_MIRROR_PA);
+	printf("SWEET LOG: uncached mirror at 0x%llx for crash rescue\n", mir_pa);
 	printf("%s\n", sweet_canary_line);    /* 1313 */
 }
 

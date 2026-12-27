@@ -6,7 +6,8 @@ Target identity is iPhone 11 Pro (iPhone12,3 / D421AP, A13 t8030), matching the 
 xiaomi,sweet / google,flame compat strings are kept for NamiPlatformExpert matching.
 Usage:  mkadt.py OUT.adt [--adt D421AP.adt] [--dump] [--qemu] [--highmem] [--camera] [--flash] [--backlight] [--gamut] [--mesa] [--pixel5-buttons]
 """
-import hashlib, os, struct, sys
+import hashlib, os, re, struct, subprocess, sys, tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
@@ -289,6 +290,254 @@ def apply_touchid_label(root, center=0.5, width=0.272):
     return f'/product/display0 = real buttons, /product/side-button-location = top edge {off}+{length} (Rest to Open text)'
 
 
+_NAMI_BOARD_RESERVED_KEYS = frozenset({
+    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'default-boot-args',
+})
+
+
+def _git_show_text(repo_dir, git_sha, rel_path):
+    """Read rel_path at git_sha from repo_dir, or return None if unavailable."""
+    if not git_sha:
+        return None
+    r = subprocess.run(
+        ['git', '-C', str(repo_dir), 'show', f'{git_sha}:{rel_path}'],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def load_device_toml(repo_dir=None, codename=None, git_sha=None):
+    """Load devices/<codename>/device.toml (prefers git_sha if given, else filesystem)."""
+    root_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    dev_name = (codename or os.environ.get('NAMI_DEVICE') or 'redfin').strip() or 'redfin'
+    rel = f'devices/{dev_name}/device.toml'
+    if git_sha:
+        txt = _git_show_text(root_dir, git_sha, rel)
+        if txt is not None:
+            return tomllib.loads(txt)
+    path = root_dir / rel
+    if not path.is_file():
+        raise FileNotFoundError(f'missing device pack: {path}')
+    with path.open('rb') as f:
+        return tomllib.load(f)
+
+
+_NAMI_BOARD_GEN_REL = 'xnu/src/pexpert/pexpert/arm64/nami_board_gen.h'
+
+
+def _extract_xmacro_props(header_text, macro_name):
+    """Extract ADT property names (2nd arg string literal) from a #define MACRO(X) block."""
+    m = re.search(rf'#define\s+{re.escape(macro_name)}\s*\(\s*X\s*\)\s*\\(.*?)(?:\n\s*\n|\Z)', header_text, re.S)
+    if not m:
+        return []
+    body = m.group(1)
+    return re.findall(r'X\s*\(\s*[A-Z0-9_]+\s*,\s*"([^"]+)"', body)
+
+
+def parse_required_board_keys(header_text):
+    """Return {'addrs': [...], 'irqs': [...], 'streams': [...]} required by nami_board_gen.h."""
+    return {
+        'addrs': _extract_xmacro_props(header_text, 'NAMI_PA_LIST'),
+        'irqs': _extract_xmacro_props(header_text, 'NAMI_IRQ_LIST'),
+        'streams': _extract_xmacro_props(header_text, 'NAMI_STREAM_LIST'),
+    }
+
+
+def load_required_board_keys(repo_dir=None, git_sha=None):
+    """Load required /chosen/nami-board property names from the kernel's nami_board_gen.h."""
+    root_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    txt = _git_show_text(root_dir, git_sha, _NAMI_BOARD_GEN_REL) if git_sha else None
+    if txt is None:
+        path = root_dir / _NAMI_BOARD_GEN_REL
+        if not path.is_file():
+            raise FileNotFoundError(f'missing kernel board header: {path}')
+        txt = path.read_text(encoding='utf-8')
+    keys = parse_required_board_keys(txt)
+    if not keys['addrs'] and not keys['irqs'] and not keys['streams']:
+        raise ValueError(f'{_NAMI_BOARD_GEN_REL} defines no NAMI_{{PA,IRQ,STREAM}}_LIST keys')
+    return keys
+
+
+def validate_nami_board_node(root, required_keys):
+    """Validate that root's /chosen/nami-board has all metadata, addrs, irqs, and streams required by the kernel.
+
+    Raises ValueError naming every missing or malformed property.
+    """
+    chosen = next((c for c in root.children if c.name == 'chosen'), None)
+    if chosen is None:
+        raise ValueError('ADT has no /chosen node')
+    board = next((c for c in chosen.children if c.name == 'nami-board'), None)
+    if board is None:
+        raise ValueError('ADT is missing /chosen/nami-board node')
+
+    missing = []
+    for meta in ('codename', 'model', 'soc', 'default-boot-args'):
+        v = board.prop(meta)
+        if v is None or len(v.rstrip(b'\0')) == 0:
+            missing.append(meta)
+    for k in required_keys.get('addrs') or ():
+        v = board.prop(k)
+        if v is None or len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
+            missing.append(k)
+    for k in required_keys.get('irqs') or ():
+        v = board.prop(k)
+        if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+            missing.append(k)
+    for k in required_keys.get('streams') or ():
+        v = board.prop(k)
+        # 0 is a valid stream ID (e.g. GPU gfx3d_user = [0, 0x401]): check property presence and 8-byte layout only.
+        if v is None or len(v) != 8:
+            missing.append(k)
+    if missing:
+        raise ValueError(f"/chosen/nami-board missing {len(missing)} required key(s): {', '.join(missing)}")
+
+
+def _max_phandle(root):
+    hi, stack = 0, [root]
+    while stack:
+        n = stack.pop()
+        v = n.prop('AAPL,phandle')
+        if v and len(v) >= 4:
+            hi = max(hi, struct.unpack('<I', v[:4])[0])
+        stack += n.children
+    return hi
+
+
+def build_nami_board_node(device_data, phandle_val):
+    """Build the /chosen/nami-board ADT node from parsed device.toml data."""
+    dev = device_data.get('device') or {}
+    for req in ('codename', 'model', 'soc'):
+        if not dev.get(req):
+            raise ValueError(f'device.toml [device] missing required key {req!r}')
+    boot_defs = (device_data.get('boot') or {}).get('defaults') or {}
+    default_args = ' '.join(f'{k}={v}' for k, v in boot_defs.items())
+    soc = device_data.get('soc') or {}
+    addrs = soc.get('addrs') or {}
+    irqs = soc.get('irqs') or {}
+    streams = soc.get('streams') or {}
+
+    props = [
+        ('AAPL,phandle', u32(phandle_val)),
+        ('codename', cstr(str(dev['codename']))),
+        ('model', cstr(str(dev['model']))),
+        ('soc', cstr(str(dev['soc']))),
+    ]
+    if dev.get('gpu'):
+        props.append(('gpu-model', cstr(str(dev['gpu']))))
+    props.append(('default-boot-args', cstr(default_args)))
+
+    for k, v in addrs.items():
+        ks = str(k)
+        if not ks.isascii() or len(ks) >= 32:
+            raise ValueError(f'[soc.addrs] key {ks!r} must be ASCII and < 32 bytes for ADT')
+        if ks in _NAMI_BOARD_RESERVED_KEYS or ks.startswith(('irq-', 'stream-')):
+            raise ValueError(f'[soc.addrs] key {ks!r} collides with /chosen/nami-board metadata or prefix')
+        props.append((ks, u64(int(v))))
+
+    for k, v in irqs.items():
+        prop = f'irq-{k}'
+        if not prop.isascii() or len(prop) >= 32:
+            raise ValueError(f'[soc.irqs] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+        iv = int(v)
+        if iv < 0 or iv > 0xffffffff:
+            raise ValueError(f'[soc.irqs].{k} out of uint32 range: {iv}')
+        props.append((prop, u32(iv)))
+
+    for k, v in streams.items():
+        prop = f'stream-{k}'
+        if not prop.isascii() or len(prop) >= 32:
+            raise ValueError(f'[soc.streams] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            raise ValueError(f'[soc.streams].{k} must be [sid, mask], got {v!r}')
+        sid, mask = int(v[0]), int(v[1])
+        if sid < 0 or sid > 0xffffffff or mask < 0 or mask > 0xffffffff:
+            raise ValueError(f'[soc.streams].{k} out of uint32 range: {v!r}')
+        props.append((prop, u32(sid, mask)))
+
+    return node('nami-board', props)
+
+
+def apply_cpu_cluster_types(root, device_data):
+    """Set /cpus/cpu* cluster-type ('E'/'P' or 0) from device.toml [device].amp / amp_first_p.
+
+    Returns the number of CPU nodes updated.
+    """
+    cpus = next((c for c in root.children if c.name == 'cpus'), None)
+    if cpus is None:
+        return 0
+    dev = device_data.get('device') or {}
+    amp = bool(dev.get('amp', False))
+    amp_first_p = int(dev.get('amp_first_p', dev.get('cpus', 8)))
+    updated = 0
+    for cpu in cpus.children:
+        if cpu.prop('device_type') != b'cpu\0' and not cpu.name.startswith('cpu'):
+            continue
+        reg = cpu.prop('reg')
+        cid = cpu.prop('cpu-id')
+        if reg is not None and len(reg) >= 4:
+            core = struct.unpack('<I', reg[:4])[0] >> 8
+        elif cid is not None and len(cid) >= 4:
+            core = struct.unpack('<I', cid[:4])[0]
+        else:
+            continue
+        want = u32(ord('P') if core >= amp_first_p else ord('E')) if amp else u32(0)
+        if cpu.prop('cluster-type') != want:
+            _set_prop(cpu, 'cluster-type', want)
+            updated += 1
+    return updated
+
+
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None):
+    """Idempotently install or update /chosen/nami-board and /cpus cluster-type from device.toml.
+
+    Returns a short summary string if anything was added or updated, or None if already identical.
+    """
+    chosen = next((c for c in root.children if c.name == 'chosen'), None)
+    if chosen is None:
+        raise ValueError('ADT has no /chosen node')
+    data = device_data if device_data is not None else load_device_toml(
+        repo_dir=repo_dir, codename=codename, git_sha=git_sha
+    )
+
+    existing_idx = next((i for i, c in enumerate(chosen.children) if c.name == 'nami-board'), None)
+    if existing_idx is not None:
+        old = chosen.children[existing_idx]
+        old_ph = old.prop('AAPL,phandle')
+        ph_val = struct.unpack('<I', old_ph[:4])[0] if old_ph and len(old_ph) >= 4 else (_max_phandle(root) + 1)
+    else:
+        old = None
+        ph_val = _max_phandle(root) + 1
+
+    new_node = build_nami_board_node(data, ph_val)
+    board_changed = not (old is not None and old.props == new_node.props and old.children == new_node.children)
+    if board_changed:
+        if existing_idx is not None:
+            chosen.children[existing_idx] = new_node
+        else:
+            chosen.children.append(new_node)
+
+    cpus_updated = apply_cpu_cluster_types(root, data)
+    if not board_changed and cpus_updated == 0:
+        return None
+
+    parts = []
+    dev = data['device']
+    if board_changed:
+        soc = data.get('soc') or {}
+        n_addrs = len(soc.get('addrs') or {})
+        n_irqs = len(soc.get('irqs') or {})
+        n_streams = len(soc.get('streams') or {})
+        parts.append(
+            f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs, {n_irqs} irqs, {n_streams} streams)"
+        )
+    if cpus_updated:
+        parts.append(f"/cpus cluster-type updated ({cpus_updated} CPUs)")
+    return '; '.join(parts)
+
+
 def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backlight=False, gamut=False, mesa=False,
           pixel5_buttons=False, adt_path=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/legacy/qemu-sweet.py).
@@ -374,15 +623,24 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
         # with CSR_ALLOW_UNRESTRICTED_FS (vm_unix.c shared region checks).
         node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
 
-    # SMP: all eight cores in physical-core order (redfin/lito: 0-5 Cortex-A55
-    # "silver", 6 the A76 "gold", 7 the A76 "prime"), one homogeneous cluster.
-    # The kernel defaults to one and uses cpus=N to select an initial prefix.
-    # cluster-type stays 0: this kernel has MAX_CPU_CLUSTERS 1 and no
-    # __ARM_AMP__, and ml_parse_cpu_topology() would give a 'P' core cluster
-    # id 1 (out of range). Big-core placement is patch 0147/0962 (sweetbig).
+    # SMP / AMP: all eight cores in physical-core order (redfin/lito: 0-5 Cortex-A55
+    # "silver" E-cores, 6 the A76 "gold" P-core, 7 the A76 "prime" P-core).
+    # The kernel uses __ARM_AMP__ with MAX_CPU_CLUSTERS 2 and reads each CPU's
+    # cluster-type ('E' or 'P') from here (populated from devices/<codename>/device.toml).
+    # Boot-args cpus=N, sweetamp=0, and sweetampp=N can still override at boot.
     # QEMU retains its original single-CPU tree: its MPIDRs differ.
+    amp_enabled = False
+    amp_first_p = 8
+    if not qemu:
+        try:
+            _dev = load_device_toml().get('device') or {}
+            amp_enabled = bool(_dev.get('amp', False))
+            amp_first_p = int(_dev.get('amp_first_p', _dev.get('cpus', 8)))
+        except FileNotFoundError:
+            pass
     cpu_nodes = []
     for core in range(1 if qemu else 8):
+        ctype = (ord('P') if core >= amp_first_p else ord('E')) if amp_enabled else 0
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
@@ -390,7 +648,7 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
-            ('cluster-type', u32(0)),  # homogeneous CLUSTER_TYPE_SMP, not AMP
+            ('cluster-type', u32(ctype)),
             ('die-cluster-id', u32(0)),
             ('cluster-core-id', u32(core)),
             ('l2-cache-id', u32(core)),  # per-core L2 nodes in the live FDT

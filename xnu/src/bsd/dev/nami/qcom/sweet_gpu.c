@@ -61,7 +61,7 @@ extern int vprintf(const char *fmt, va_list ap);
 extern void sweet_smc(uint64_t x[8]);
 
 void sweet_gpu_init(void);
-#define GPU_TRAIL_PA	0xE2000000ull	/* sunfish/redfin: low RAM outside XNU (a6_log mirror; the GPU pool skips it) */
+#include <pexpert/arm64/nami_board.h>
 #define GPU_TRAIL_SIZE	0x10000u
 bool sweet_gpu_ready(void);
 int sweet_gpu_surface_slot(uint64_t key);
@@ -323,8 +323,13 @@ a6_log(const char *fmt, ...)
 	 * Layout: "A6TRAIL\0" | u32 bytes | text.
 	 */
 	static volatile char *trail;
-	if (trail == NULL) {
-		trail = (volatile char *)ml_io_map(GPU_TRAIL_PA, GPU_TRAIL_SIZE);
+	static bool trail_tried;
+	if (!trail_tried) {
+		trail_tried = true;
+		uint64_t trail_pa = 0;
+		if (nami_soc_pa(NAMI_PA_GPU_TRAIL, &trail_pa)) {
+			trail = (volatile char *)ml_io_map((vm_offset_t)trail_pa, GPU_TRAIL_SIZE);
+		}
 		if (trail != NULL) {
 			const char m[8] = "A6TRAIL";
 			for (int i = 0; i < 8; i++) {
@@ -459,7 +464,7 @@ extern void sweet_surface_gpu_kick(void);       /* 1258: SweetSurface.cpp: the G
  * 1040: on by default on redfin (validated on r64u with p gpuirq 1: backboardd wakeups ~5000/s -> ~200/s, 23k IRQs,
  * 113 late, no fallback, no fps loss); boot-arg sweetgpuirq=0 keeps the old polling, p gpuirq 0|1 switches live.
  */
-static uint32_t gpu_irq_want = 1, gpu_irq_intid = 332, gpu_irq_slice_us = 5000;
+static uint32_t gpu_irq_want = 1, gpu_irq_intid = 0, gpu_irq_slice_us = 5000;
 static volatile bool gpu_irq_on;                /* the waiters sleep until the interrupt (else delay(20)) */
 static bool gpu_irq_attached;
 static uint64_t gpu_irq_slice_abs;
@@ -469,6 +474,7 @@ static volatile uint32_t gpu_irq_empty_run;
 static void
 gpu_irq_boot_args(void)
 {
+	(void)nami_soc_irq(NAMI_IRQ_GPU, &gpu_irq_intid);
 	PE_parse_boot_argn("sweetgpuirq", &gpu_irq_want, sizeof(gpu_irq_want));
 	PE_parse_boot_argn("sweetgpuirqid", &gpu_irq_intid, sizeof(gpu_irq_intid));
 	PE_parse_boot_argn("sweetgpuirqslice", &gpu_irq_slice_us, sizeof(gpu_irq_slice_us));
@@ -514,6 +520,13 @@ gpu_irq_set(bool on, const char *why)
 		return -1;
 	}
 	if (on && !gpu_irq_attached) {
+		if (gpu_irq_intid == 0) {
+			(void)nami_soc_irq(NAMI_IRQ_GPU, &gpu_irq_intid);
+		}
+		if (gpu_irq_intid == 0) {
+			a6_log("gpu irq: missing gpu board IRQ: fence waits poll\n");
+			return -1;
+		}
 		if (gpu_irq_slice_abs == 0) {
 			nanoseconds_to_absolutetime((uint64_t)gpu_irq_slice_us * NSEC_PER_USEC, &gpu_irq_slice_abs);
 		}
@@ -607,6 +620,9 @@ sweet_gpu_init(void)
 	uint32_t on = 0;
 	PE_parse_boot_argn("sweetgpu", &on, sizeof(on));
 	if (!on) {
+		return;
+	}
+	if (!a6_board_addrs_init()) {
 		return;
 	}
 	/* GPU-36: allocate pool + PT_EXTRA from unmanaged HLOS gpool and map WC in kernel_map via
@@ -1770,7 +1786,16 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, tlb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 
 /* ---- the panel ---- */
 
-#define MDP             0x0ae00000ULL
+static uint64_t
+gpu_mdp_base(void)
+{
+	static uint64_t pa;
+	if (pa == 0) {
+		(void)nami_soc_pa(NAMI_PA_MDSS, &pa);
+	}
+	return pa;
+}
+#define MDP             gpu_mdp_base()
 #define SSPP_VIG(n)     (MDP + 0x5000 + 0x2000ULL * (n))
 #define SSPP_DMA0       (MDP + 0x25000ULL)
 #define SSPP_YSTRIDE0   0x24

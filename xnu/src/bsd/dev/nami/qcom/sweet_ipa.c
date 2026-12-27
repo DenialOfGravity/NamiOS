@@ -69,11 +69,11 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 /* ---- addresses (wland ipa.c / ipagsi.c) ---- */
 
-#define IPA_REG_PA              0x01e40000UL    /* ipa-reg */
+#include <pexpert/arm64/nami_board.h>
+static uint64_t ipa_reg_pa, gsi_base_pa;
 #define IPA_REG_SIZE            0x1000u
-#define IPA_SHARED_PA           0x01e50000UL    /* local memory window (0x4b20 bytes on v4.7) */
+#define IPA_SHARED_OFF          0x10000u        /* local memory window offset from ipa-reg */
 #define IPA_SHARED_SIZE         0x4b20u
-#define GSI_BASE_PA             0x01e04000UL    /* wland GSI_BASE: offsets below are from here */
 #define GSI_EE0_LO              0xf000u         /* EE0 channel contexts .. EE0 command/irq block: PA 0x1e13000 */
 #define GSI_EE0_HI              0x13000u        /* .. PA 0x1e16fff */
 #define GSI_EE1_CH7_CTX0        0x13380u        /* EE1 (modem) ch 7 CNTXT_0: the opt-in join read, nothing else */
@@ -306,7 +306,7 @@ ipa_rd(uint32_t off)
 		mmio_refused("ipa", off);
 		return 0xffffffffu;
 	}
-	sweet_mmio_enter("ipa_rd", (uint64_t)IPA_REG_PA + off);
+	sweet_mmio_enter("ipa_rd", ipa_reg_pa + off);
 	uint32_t v = *(volatile uint32_t *)(ipa_va + off);
 	sweet_mmio_exit();
 	return v;
@@ -319,7 +319,7 @@ ipa_wr(uint32_t off, uint32_t v)
 		mmio_refused("ipa", off);
 		return;
 	}
-	sweet_mmio_enter("ipa_wr", (uint64_t)IPA_REG_PA + off);
+	sweet_mmio_enter("ipa_wr", ipa_reg_pa + off);
 	*(volatile uint32_t *)(ipa_va + off) = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	sweet_mmio_exit();
@@ -353,7 +353,7 @@ gsi_rd(uint32_t off)
 		mmio_refused("gsi", off);
 		return 0xffffffffu;
 	}
-	sweet_mmio_enter("gsi_rd", (uint64_t)GSI_BASE_PA + off);
+	sweet_mmio_enter("gsi_rd", gsi_base_pa + off);
 	uint32_t v = *(volatile uint32_t *)(gsi_va + (off - GSI_EE0_LO));
 	sweet_mmio_exit();
 	return v;
@@ -366,7 +366,7 @@ gsi_wr(uint32_t off, uint32_t v)
 		mmio_refused("gsi", off);
 		return;
 	}
-	sweet_mmio_enter("gsi_wr", (uint64_t)GSI_BASE_PA + off);
+	sweet_mmio_enter("gsi_wr", gsi_base_pa + off);
 	__asm__ volatile ("dsb sy" ::: "memory");      /* ring/TRE memory written before any command or doorbell */
 	*(volatile uint32_t *)(gsi_va + (off - GSI_EE0_LO)) = v;
 	sweet_mmio_exit();
@@ -380,12 +380,15 @@ ee1_ch7_state(void)
 		return 0;
 	}
 	if (!ee1_va) {
-		ee1_va = ml_io_map(GSI_BASE_PA + (GSI_EE1_CH7_CTX0 & ~0xfffu), 0x1000);
+		if (gsi_base_pa == 0 && !nami_soc_pa(NAMI_PA_IPA_GSI, &gsi_base_pa)) {
+			return 0;
+		}
+		ee1_va = ml_io_map((vm_offset_t)(gsi_base_pa + (GSI_EE1_CH7_CTX0 & ~0xfffu)), 0x1000);
 		if (!ee1_va) {
 			return 0;
 		}
 	}
-	sweet_mmio_enter("gsi_ee1", (uint64_t)GSI_BASE_PA + GSI_EE1_CH7_CTX0);
+	sweet_mmio_enter("gsi_ee1", gsi_base_pa + GSI_EE1_CH7_CTX0);
 	uint32_t v = *(volatile uint32_t *)(ee1_va + (GSI_EE1_CH7_CTX0 & 0xfffu));
 	sweet_mmio_exit();
 	return (v >> CH_STATE_SHIFT) & 0xf;
@@ -647,7 +650,7 @@ ev_read(int e, struct gsi_evt *out)
  * sweet_power.c's sleep loop. Called on CPU0 with interrupts masked, the other CPUs off. enter: true = something came
  * in meanwhile, do not sleep.
  */
-#define GSI_INTID               464u
+static uint32_t gsi_intid;
 #define GSI_TYPE_IRQ_MSK        0x12088u
 #define GSI_IEOB_IRQ_MSK        0x120b8u
 #define GSI_IEOB_IRQ_CLR        0x120c0u
@@ -659,15 +662,19 @@ extern void sweet_spi_mask(uint32_t intid, bool masked);
 static void
 gsi_irq(__unused void *arg)
 {
-	sweet_spi_mask(GSI_INTID, true);        /* only the sleep loop uses it, without taking it */
+	sweet_spi_mask(gsi_intid, true);        /* only the sleep loop uses it, without taking it */
 }
 
 static void
 gsi_irq_attach(void)
 {
 	if (!gsi_spi_ok) {
-		gsi_spi_ok = sweet_spi_attach(GSI_INTID, false, gsi_irq, NULL);
-		sweet_spi_mask(GSI_INTID, true);
+		if (gsi_intid == 0 && !nami_soc_irq(NAMI_IRQ_IPA_GSI, &gsi_intid)) {
+			printf("SWEET IPA: missing ipa_gsi board IRQ, sleep wake off\n");
+			return;
+		}
+		gsi_spi_ok = sweet_spi_attach(gsi_intid, false, gsi_irq, NULL);
+		sweet_spi_mask(gsi_intid, true);
 	}
 }
 
@@ -701,7 +708,7 @@ sweet_ipa_syssleep_enter(void)
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type | 1u << 3);       /* IEOB */
 	(void)gsi_rd(GSI_TYPE_IRQ_MSK);
 	gsi_slp_armed = true;
-	sweet_spi_mask(GSI_INTID, false);
+	sweet_spi_mask(gsi_intid, false);
 	return ev_waiting();
 }
 
@@ -719,7 +726,7 @@ sweet_ipa_syssleep_exit(void)
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type);
 	gsi_wr(GSI_IEOB_IRQ_MSK, 0);
 	gsi_wr(GSI_IEOB_IRQ_CLR, 1u << EV_SHARED);
-	sweet_spi_mask(GSI_INTID, true);
+	sweet_spi_mask(gsi_intid, true);
 }
 
 static int
@@ -823,9 +830,14 @@ ep_program(int ep)
 static int
 hw_up(void)
 {
-	ipa_va = ml_io_map(IPA_REG_PA, IPA_REG_SIZE);
-	sh_va = ml_io_map(IPA_SHARED_PA, 0x5000);
-	gsi_va = ml_io_map(GSI_BASE_PA + GSI_EE0_LO, GSI_EE0_HI - GSI_EE0_LO);
+	if (!nami_soc_pa(NAMI_PA_IPA_REG, &ipa_reg_pa) ||
+	    !nami_soc_pa(NAMI_PA_IPA_GSI, &gsi_base_pa)) {
+		SAY("hw: missing ipa_reg/ipa_gsi board address, skipping\n");
+		return -1;
+	}
+	ipa_va = ml_io_map((vm_offset_t)ipa_reg_pa, IPA_REG_SIZE);
+	sh_va = ml_io_map((vm_offset_t)(ipa_reg_pa + IPA_SHARED_OFF), 0x5000);
+	gsi_va = ml_io_map((vm_offset_t)(gsi_base_pa + GSI_EE0_LO), GSI_EE0_HI - GSI_EE0_LO);
 	if (!ipa_va || !sh_va || !gsi_va) {
 		SAY("hw: cannot map the IPA/GSI windows\n");
 		return -1;

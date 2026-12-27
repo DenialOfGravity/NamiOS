@@ -433,15 +433,17 @@ pdmap_handle(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 	}
 }
 
-/* ---- 2. rmtfs (QMI 14 on port 0x10, 0xe1001000 + 2.5 MiB carved-out buffer) ---- */
+/* ---- 2. rmtfs (QMI 14 on port 0x10, carved-out buffer) ---- */
+#include <pexpert/arm64/nami_board.h>
 #define RMTFS_SVC               14u
 #define RMTFS_VERINST           1u
-#define RMTFS_PA                0xe1001000ull
 #define RMTFS_SIZE              0x280000u
 #define RMTFS_SECTOR            512u
 #define RMTFS_IO_CHUNK          65536u
 #define VMID_HLOS               3u
 #define VMID_MSS_MSA            15u
+
+static uint64_t rmtfs_pa;
 
 enum {
 	RMTFS_OPEN = 1, RMTFS_CLOSE, RMTFS_RW_IOVEC, RMTFS_ALLOC_BUFF, RMTFS_GET_DEV_ERROR, RMTFS_FORCE_SYNC_IND,
@@ -482,10 +484,16 @@ rmtfs_close_all(void)
 static bool
 rmtfs_prepare(void)
 {
+	if (rmtfs_pa == 0) {
+		if (!nami_soc_pa(NAMI_PA_RMTFS_MEM, &rmtfs_pa)) {
+			EFS_SAY("rmtfs: missing rmtfs_mem board address, skipping\n");
+			return false;
+		}
+	}
 	if (rmtfs_va == 0) {
-		rmtfs_va = ml_io_map_unmappable((vm_offset_t)RMTFS_PA, RMTFS_SIZE, VM_WIMG_WCOMB);
+		rmtfs_va = ml_io_map_unmappable((vm_offset_t)rmtfs_pa, RMTFS_SIZE, VM_WIMG_WCOMB);
 		if (rmtfs_va == 0) {
-			EFS_SAY("rmtfs: ml_io_map_unmappable(%#llx, %#x) failed\n", (unsigned long long)RMTFS_PA, RMTFS_SIZE);
+			EFS_SAY("rmtfs: ml_io_map_unmappable(%#llx, %#x) failed\n", (unsigned long long)rmtfs_pa, RMTFS_SIZE);
 			return false;
 		}
 	}
@@ -506,7 +514,7 @@ rmtfs_prepare(void)
 	uint64_t t = ptoa_64(pn);
 	uint8_t *vp = (uint8_t *)scratch_va;
 
-	uint64_t mem[2] = { RMTFS_PA, RMTFS_SIZE };
+	uint64_t mem[2] = { rmtfs_pa, RMTFS_SIZE };
 	uint32_t src[1] = { VMID_HLOS };
 	struct {
 		uint32_t vm, perm;
@@ -531,7 +539,7 @@ rmtfs_prepare(void)
 	};
 	sweet_smc(x);
 	kmem_free(kernel_map, scratch_va, PAGE_SIZE);
-	EFS_SAY("rmtfs: hyp_assign %#llx+%#x -> %lld\n", (unsigned long long)RMTFS_PA, (unsigned)RMTFS_SIZE, (long long)x[0]);
+	EFS_SAY("rmtfs: hyp_assign %#llx+%#x -> %lld\n", (unsigned long long)rmtfs_pa, (unsigned)RMTFS_SIZE, (long long)x[0]);
 	if (x[0] != 0) {
 		return false;
 	}
@@ -563,12 +571,12 @@ rmtfs_iovec(uint32_t caller, uint8_t dir, const uint8_t *v, uint16_t len)
 		memcpy(e, v + hdr + 12u * i, 12);
 		uint64_t off = (uint64_t)e[0] * RMTFS_SECTOR;
 		uint64_t bytes = (uint64_t)e[2] * RMTFS_SECTOR;
-		uint64_t pa = e[1] >= (uint32_t)RMTFS_PA ? (uint64_t)e[1] : RMTFS_PA + e[1];
-		if (pa < RMTFS_PA || bytes > RMTFS_SIZE || pa - RMTFS_PA > RMTFS_SIZE - bytes) {
+		uint64_t pa = e[1] >= (uint32_t)rmtfs_pa ? (uint64_t)e[1] : rmtfs_pa + e[1];
+		if (pa < rmtfs_pa || bytes > RMTFS_SIZE || pa - rmtfs_pa > RMTFS_SIZE - bytes) {
 			EFS_SAY("rmtfs: iovec out of buffer (%x %x %x)\n", e[0], e[1], e[2]);
 			return -1;
 		}
-		uint64_t boff = pa - RMTFS_PA;
+		uint64_t boff = pa - rmtfs_pa;
 		uint64_t done = 0;
 		while (done < bytes) {
 			uint32_t chunk = (uint32_t)MIN((uint64_t)RMTFS_IO_CHUNK, bytes - done);
@@ -675,9 +683,9 @@ rmtfs_handle(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 		uint32_t size = 0;
 		(void)qmi_get_u32(&m, 2, &size);
 		if (size <= RMTFS_SIZE && rmtfs_va != 0 && rmtfs_hyp_done) {
-			EFS_SAY("rmtfs: alloc %u bytes for %u -> granted %#llx\n", size, caller, (unsigned long long)RMTFS_PA);
+			EFS_SAY("rmtfs: alloc %u bytes for %u -> granted %#llx\n", size, caller, (unsigned long long)rmtfs_pa);
 			qmi_tlv_result(&qmi_tx, 0, 0);
-			qmi_tlv_u64(&qmi_tx, 0x10, RMTFS_PA);
+			qmi_tlv_u64(&qmi_tx, 0x10, rmtfs_pa);
 		} else {
 			rmtfs_st.errs++;
 			EFS_SAY("rmtfs: alloc %u bytes REFUSED\n", size);

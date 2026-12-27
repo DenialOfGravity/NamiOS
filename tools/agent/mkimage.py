@@ -176,7 +176,7 @@ def _next_phandle(root):
     return struct.pack('<I', mx + 1)
 
 
-def apply_adt_edits(adt_bytes, mp_dir, repo_dir):
+def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
     """Idempotently enforce [adt] from state/redfin.toml plus MKIMAGE_ADT_* env overrides.
 
     Returns (new_adt_bytes, note_line).
@@ -246,6 +246,30 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir):
         if _set_adt_prop(chosen, 'osenvironment', bytes(int(eff_env))):
             changed = True
             edits.append(f'/chosen/osenvironment={eff_env} NULs')
+
+    board_env = os.environ.get('MKIMAGE_ADT_BOARD', '').strip()
+    if board_env and _adt_off(board_env):
+        chosen = next((c for c in root.children if c.name == 'chosen'), None)
+        if chosen is not None:
+            before_n = len(chosen.children)
+            chosen.children = [c for c in chosen.children if c.name != 'nami-board']
+            if len(chosen.children) != before_n:
+                changed = True
+                edits.append('/chosen/nami-board=removed (MKIMAGE_ADT_BOARD=0)')
+        env_overrode = True
+    else:
+        codename = board_env or os.environ.get('NAMI_DEVICE', 'redfin').strip() or 'redfin'
+        if board_env:
+            env_overrode = True
+        try:
+            note = mkadt.apply_nami_board(root, repo_dir=repo_dir, codename=codename, git_sha=kernel_sha)
+            required_keys = mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha)
+            mkadt.validate_nami_board_node(root, required_keys)
+        except (FileNotFoundError, ValueError) as e:
+            die(f'adt nami-board: {e}')
+        if note:
+            changed = True
+            edits.append(note)
 
     if eff_flash == '1':
         prod = next((c for c in root.children if c.name == 'product'), None)
@@ -441,14 +465,36 @@ def main():
         adt = bpay[adt_off:adt_off + adt_size]
         if b'RAMDisk' in adt:
             die(f'{base}: its payload carries a ramdisk (ADT memory-map RAMDisk): not supported')
-        repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-        adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir)
+        repo_dir = (
+            os.path.expanduser(os.environ['REPO'])
+            if os.environ.get('REPO')
+            else os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+        )
+        kernel_sha = None
+        build_txt = os.path.join(kdir, 'BUILD.txt')
+        if os.path.exists(build_txt):
+            m_src = re.search(r'^source\s+([0-9a-fA-F]{7,40})\b', open(build_txt).read(), re.M)
+            if m_src:
+                kernel_sha = m_src.group(1)
+        adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir, kernel_sha=kernel_sha)
         adt_override = os.environ.get('MKIMAGE_ADT', '').strip()
         if adt_override:
             adt_p = os.path.expanduser(adt_override)
             if not os.path.isfile(adt_p):
                 die(f'MKIMAGE_ADT not found: {adt_p}')
             adt = open(adt_p, 'rb').read()
+            if not _adt_off(os.environ.get('MKIMAGE_ADT_BOARD', '1')):
+                sys.path.insert(0, mp_dir)
+                import adt as adtlib
+                import mkadt
+                try:
+                    ov_root, _ = adtlib.parse(adt)
+                    mkadt.validate_nami_board_node(
+                        ov_root,
+                        mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha),
+                    )
+                except (FileNotFoundError, ValueError) as e:
+                    die(f'MKIMAGE_ADT {adt_p}: {e}')
             adt_note = f'ADT override {adt_p} ({len(adt)} bytes)'
         open(os.path.join(t, 'adt.bin'), 'wb').write(adt)
         bcl = bpay[CMDLINE_OFF:CMDLINE_OFF + BOOT_LINE_LENGTH - 16].split(b'\0', 1)[0].decode()

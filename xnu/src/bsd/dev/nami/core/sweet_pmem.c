@@ -106,11 +106,24 @@ struct pmem_rpmh_cl {
 #define PMEM_RPMH_CL_N  9u
 extern int sweet_rpmh_vote(unsigned client, const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 
+#include <pexpert/arm64/nami_board.h>
 #define PMEM_MAPS       16              /* 2 MB device windows, round robin */
 #define PMEM_WIN        0x200000ULL
-#define PM_VQ_PA        0xa2600000ULL   /* 1057: Venus queue block (venusd's default --phys), device windows */
-#define PM_VEN_PA       0xa2a00000ULL   /* 1057: Venus buffer window, 2 MB aligned past the queue block's windows */
-#define PM_VEN_LEN      0x0a000000ULL   /* 160 MB, to 0xaca00000 */
+#define PM_VEN_LEN      0x0a000000ULL   /* 160 MB */
+
+static inline uint64_t
+pm_vq_pa(void)
+{
+	uint64_t p = 0;
+	return nami_soc_pa(NAMI_PA_VENUS_QBLK, &p) ? p : 0;
+}
+
+static inline uint64_t
+pm_ven_pa(void)
+{
+	uint64_t p = 0;
+	return nami_soc_pa(NAMI_PA_VENUS_NP_SLOT, &p) ? p : 0;
+}
 
 static struct {
 	vm_offset_t va;
@@ -145,7 +158,8 @@ pm_io(uint64_t pa)
 			return (volatile uint32_t *)(pm_map[i].va + (pa - pm_map[i].win));
 		}
 	}
-	if (pm_venus && pa >= PM_VEN_PA && pa < PM_VEN_PA + PM_VEN_LEN) {
+	uint64_t ven_pa = pm_ven_pa();
+	if (pm_venus && ven_pa != 0 && pa >= ven_pa && pa < ven_pa + PM_VEN_LEN) {
 		return NULL;    /* 1057: never a device alias of the Venus window while it has its own mapping */
 	}
 	uint64_t lo = pa & ~(PMEM_WIN - 1);
@@ -200,8 +214,12 @@ pm_ven_map(void)
 		pm_ven_va = 0;
 		pm_ven_mapped = 0;
 	}
+	uint64_t ven_pa = pm_ven_pa();
+	if (ven_pa == 0) {
+		return 0;
+	}
 	for (unsigned i = 0; i < PMEM_MAPS; i++) {
-		if (pm_map[i].va && pm_map[i].win + pm_map[i].size > PM_VEN_PA && pm_map[i].win < PM_VEN_PA + PM_VEN_LEN) {
+		if (pm_map[i].va && pm_map[i].win + pm_map[i].size > ven_pa && pm_map[i].win < ven_pa + PM_VEN_LEN) {
 			ml_io_unmap(pm_map[i].va, (vm_size_t)pm_map[i].size);
 			pm_map[i].va = 0;
 			pm_map[i].size = 0;
@@ -210,10 +228,10 @@ pm_ven_map(void)
 	if (!pm_venus) {
 		return 0;
 	}
-	pm_ven_va = ml_io_map_unmappable((vm_offset_t)PM_VEN_PA, PM_VEN_LEN, pm_venus == 2 ? VM_WIMG_DEFAULT : VM_WIMG_WCOMB);
+	pm_ven_va = ml_io_map_unmappable((vm_offset_t)ven_pa, PM_VEN_LEN, pm_venus == 2 ? VM_WIMG_DEFAULT : VM_WIMG_WCOMB);
 	if (pm_ven_va) {
 		pm_ven_mapped = pm_venus;
-		printf("SWEET PMEM: Venus window 0x%llx+%llu MB mapped %s\n", PM_VEN_PA, PM_VEN_LEN >> 20,
+		printf("SWEET PMEM: Venus window 0x%llx+%llu MB mapped %s\n", ven_pa, PM_VEN_LEN >> 20,
 		    pm_venus == 2 ? "cacheable (DC CIVAC around accesses)" : "write-combined");
 	}
 	return pm_ven_va;
@@ -233,23 +251,24 @@ pm_rw(struct uio *uio, bool write)
 		uint64_t pa = (uint64_t)raw_off;
 		uint64_t off = pa & PAGE_MASK;
 		unsigned n = (unsigned)MIN((user_ssize_t)(PAGE_SIZE - off), uio_resid(uio));
-		if (pa >= PM_VQ_PA && pa < PM_VEN_PA + PM_VEN_LEN && pmap_valid_address(pa)) {
+		uint64_t vq_pa = pm_vq_pa(), ven_pa = pm_ven_pa();
+		if (vq_pa != 0 && ven_pa != 0 && pa >= vq_pa && pa < ven_pa + PM_VEN_LEN && pmap_valid_address(pa)) {
 			if (!pm_ven_guard_said) {
 				pm_ven_guard_said = true;
 				printf("SWEET PMEM: refused 0x%llx: the Venus range 0x%llx-0x%llx is XNU's RAM here (extra RAM"
-				    " given to the VM?): no Venus buffers there\n", pa, PM_VQ_PA, PM_VEN_PA + PM_VEN_LEN);
+				    " given to the VM?): no Venus buffers there\n", pa, vq_pa, ven_pa + PM_VEN_LEN);
 			}
 			err = EPERM;
 			break;
 		}
-		if (pm_venus && pa >= PM_VEN_PA && pa < PM_VEN_PA + PM_VEN_LEN &&
-		    n <= (PM_VEN_PA + PM_VEN_LEN) - pa) {
+		if (pm_venus && ven_pa != 0 && pa >= ven_pa && pa < ven_pa + PM_VEN_LEN &&
+		    n <= (ven_pa + PM_VEN_LEN) - pa) {
 			vm_offset_t base = pm_ven_map();
 			if (!base) {
 				err = ENOMEM;
 				break;
 			}
-			caddr_t va = (caddr_t)(base + (pa - PM_VEN_PA));
+			caddr_t va = (caddr_t)(base + (pa - ven_pa));
 			if (pm_venus == 2) {
 				if (!write) {
 					flush_dcache((vm_offset_t)va, n, FALSE);        /* DC CIVAC: drop lines older than the DMA */

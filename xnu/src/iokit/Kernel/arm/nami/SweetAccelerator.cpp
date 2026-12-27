@@ -37,6 +37,7 @@
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <pexpert/arm64/nami_board.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -149,7 +150,8 @@ NamiAccelerator::start(IOService *provider)
 		return false;
 	}
 	/* Native Adreno Metal driver (metal/): /System/Library/Extensions/NamiMetal.bundle, class NamiMetalDevice. */
-	setProperty("model", NAMI_GPU_MODEL);
+	const char *gpu_model = nami_board_gpu_model();
+	setProperty("model", (gpu_model != NULL && gpu_model[0] != '\0') ? gpu_model : "Adreno");
 	setProperty(kIOUserClientClassKey, "NamiAcceleratorUserClient");
 	setProperty("MetalPluginName", "NamiMetal");
 	setProperty("MetalPluginClassName", "NamiMetalDevice");

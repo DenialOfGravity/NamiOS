@@ -67,11 +67,9 @@ sleep_ms(uint32_t ms)
 
 /* ---- PMIC GPIOs over SPMI (the APPS EE's channels, as sweet_haptic.c's hap_spmi()) -------------------------- */
 
-#define SP_CORE_PA              0x0c440000u
-#define SP_CHNLS_PA             0x0c600000u
-#define SP_OBS_PA               0x0e600000u
-#define SP_CNFG_PA              0x0c40a000u
+#include <pexpert/arm64/nami_board.h>
 
+static uint64_t sp_chnls_pa;
 static vm_offset_t sp_core, sp_cnfg, sp_obs;
 static vm_offset_t sp_chnl[3];                  /* the three allowed peripherals' write channels, mapped once */
 static uint32_t pmic_writes = 0;                /* boot-arg sndgpio */
@@ -111,9 +109,20 @@ spmi(unsigned which, unsigned reg, bool write, uint8_t *val)
 	vm_offset_t ch;
 
 	if (sp_core == 0) {
-		sp_core = ml_io_map(SP_CORE_PA, 0x2000);
-		sp_cnfg = ml_io_map(SP_CNFG_PA, 0x1000);
-		sp_obs = ml_io_map(SP_OBS_PA, 0x10000);
+		uint64_t core_pa = 0, cnfg_pa = 0, obs_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_OBS, &obs_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &sp_chnls_pa)) {
+			SAY("missing spmi board address, skipping\n");
+			return -1;
+		}
+		sp_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
+		sp_cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
+		sp_obs = ml_io_map((vm_offset_t)obs_pa, 0x10000);
+		if (!sp_core || !sp_cnfg || !sp_obs) {
+			return -1;
+		}
 	}
 	n = mrd(sp_core, 4) & 0x7ffu;
 	for (unsigned i = 0; i < n && i < 512; i++) {
@@ -136,7 +145,7 @@ spmi(unsigned which, unsigned reg, bool write, uint8_t *val)
 	int bus = sweet_spmi_bus_lock();        /* 1062 */
 	if (write) {
 		if (sp_chnl[which] == 0) {
-			sp_chnl[which] = ml_io_map(SP_CHNLS_PA + 0x10000u * apid, 0x1000);
+			sp_chnl[which] = ml_io_map((vm_offset_t)(sp_chnls_pa + 0x10000ULL * apid), 0x1000);
 		}
 		ch = sp_chnl[which];
 		mwr(ch, 0x10, *val);

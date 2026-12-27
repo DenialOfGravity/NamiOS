@@ -71,11 +71,92 @@ CODE = [
     ('ps_hold', 0xc264000, 'xnu SweetPlatformExpert SWEET_PS_HOLD_PA', ('compat', r'^qcom,pshold$', 0)),
     ('bc_timer_ctl', 0x17c20000, 'xnu sweet_power SWEET_BC_CTL_PA', ('compat', r'^arm,armv7-timer-mem$', 0)),
     ('splash_fb', 0xa0000000, 'xnu SweetFramebuffer/sweet_a6xx SPLASH_PA', ('name', r'^cont_splash_region', 0)),
+    ('mdss', 0xae00000, 'xnu sweet_gpu MDP', ('compat', r'^qcom,mdss$', 0)),
+    ('dsi0', 0xae94000, 'xnu SweetFramebuffer SWEET_BL_DSI0_PA', ('compat', r'^qcom,mdss-dsi-ctrl$', 0)),
+    ('usb_dwc3', 0xa600000, 'xnu sweet_usb DWC3_PA', ('compat', r'^snps,dwc3$', 0)),
+    ('usb_qusb2', 0x88e2000, 'xnu sweet_usb QUSB2_PA', ('name', r'^qusb@', 0)),
+    ('usb_hsphy', 0x88e3000, 'xnu sweet_usb HSPHY_PA', ('name', r'^hsphy@', 0)),
+    ('usb_qmp', 0x88e8000, 'xnu sweet_usb QMP_PA', ('name', r'^ssphy@', 0)),
+    ('ipa_reg', 0x1e40000, 'xnu sweet_ipa IPA_PA', ('regname', r'^qcom,ipa', 'ipa-shared')),
+    ('ipa_gsi', 0x1e04000, 'xnu sweet_ipa GSI_PA', ('regname', r'^qcom,ipa', 'gsi')),
+    ('lpi_tlmm', 0x33c0000, 'xnu sweet_sound LPI_TLMM', ('compat', r'^qcom,.*lpi-pinctrl$', 0)),
+    ('touch_se', 0x880000, 'xnu sweet_sects ST_SE_PA', ('parent', r'^sec,sec_ts$')),
+    ('cpufreq_silver', 0x18323000, 'xnu sweet_cpufreq silver', ('compat', r'^qcom,cpufreq-hw$', 0)),
+    ('cpufreq_gold', 0x18325800, 'xnu sweet_cpufreq gold', ('compat', r'^qcom,cpufreq-hw$', 1)),
+    ('cpufreq_prime', 0x18327800, 'xnu sweet_cpufreq prime', ('compat', r'^qcom,cpufreq-hw$', 2)),
+    ('cam_ife_lite', 0xacc4000, 'xnu sweet_cam IFE_LITE_PA', ('name', r'^qcom,ife-lite@', 0)),
+    ('cam_csid_lite', 0xacc8000, 'xnu sweet_cam CSID_LITE_PA', ('name', r'^qcom,csid-lite@', 0)),
+    ('cam_csiphy0', 0xace0000, 'xnu sweet_cam CSIPHY_PA(0)', ('name', r'^qcom,csiphy@', 0)),
+    ('cam_refgen', 0xff1000, 'xnu sweet_cam REFGEN_PA', ('name', r'^qcom,refgen@', 0)),
+    ('cam_icp_sierra', 0xac10000, 'xnu sweet_icp ICP_A5_SIERRA_PA', ('name', r'^qcom,a5@', 0)),
+    ('cam_icp_cpas', 0xac40000, 'xnu sweet_icp ICP_CPAS_TOP_PA', ('name', r'^qcom,cam-cpas@', 0)),
+    ('venus_core', 0xaa00000, 'xnu sweet_venus SV_CORE_PA', ('compat', r'^qcom,msm-vidc$', 0)),
+    ('venus_vcc', 0xab00000, 'xnu sweet_venus SV_VCC_PA', ('compat', r'videocc', 0)),
     ('venus_tbu', 0x15182000, 'xnu sweet_venus SV_TBU_PA', ('name', r'^apps-smmu@', 1)),
+    ('venus_fw_mem', 0x86a00000, 'xnu sweet_venus SV_FW_PA', ('name', r'^pil_video_region', 0)),
+    ('efuse', 0x786000, 'xnu sweet_venus SV_EFUSE_PA', ('name', r'^qfprom@', 0)),
+]
+
+# GIC INTIDs (SPI + 32) checked against 3-cell `interrupts` properties (type=0 -> SPI).
+IRQS = [
+    ('apss_wdt', 32, 'xnu sweet_stall SS_WDT_INTID', ('irq', r'^qcom,kpss-wdt', 0)),
+    ('bc_timer', 40, 'xnu sweet_power SWEET_BC_INTID', ('irq', r'^arm,armv7-timer-mem$', 0)),
+    ('mdss', 115, 'xnu SweetFramebuffer SWEET_MDSS_INTID', ('irq', r'^qcom,mdss$', 0)),
+    ('touch', 240, 'xnu sweet_sects ST_IRQ_INTID', ('irq', r'^qcom,.*pinctrl$', 0)),
+    ('ipcc', 261, 'xnu sweet_bb IPCC_INTID', ('irq', r'^qcom,ipcc$', 0)),
+    ('usb_dwc3', 272, 'xnu sweet_usb DWC3_IRQ_INTID', ('irq', r'^snps,dwc3$', 0)),
+    ('ufs', 297, 'xnu sweet_ufs ufs_irq_intid', ('irq', r'^ufshc@', 0)),
+    ('gpu', 332, 'xnu sweet_gpu gpu_irq_intid', ('irq', r'^qcom,kgsl-3d0$', 0)),
+    ('ipa_gsi', 464, 'xnu sweet_ipa GSI_INTID', ('irqname', r'^qcom,ipa', 'gsi')),
+    ('cam_icp', 495, 'xnu sweet_icp ICP_GIC_INTID', ('irq', r'^qcom,a5@', 0)),
+    ('pmic', 513, 'xnu sweet_keys/sweet_power PMIC INTID', ('irq', r'^qcom,spmi-pmic-arb$', 0)),
+    ('bt_uart', 638, 'xnu sweet_geniuart GU_INTID', ('irq', r'^qcom,msm-geni-serial-hs$', 0)),
+    ('wlan_ce0', 164, 'xnu sweet_wlan ce_intid[0]', ('irq', r'^qcom,icnss$', 0)),
+    ('wlan_ce1', 113, 'xnu sweet_wlan ce_intid[1]', ('irq', r'^qcom,icnss$', 1)),
+    ('wlan_ce2', 447, 'xnu sweet_wlan ce_intid[2]', ('irq', r'^qcom,icnss$', 2)),
+    ('wlan_ce3', 448, 'xnu sweet_wlan ce_intid[3]', ('irq', r'^qcom,icnss$', 3)),
+    ('wlan_ce4', 449, 'xnu sweet_wlan ce_intid[4]', ('irq', r'^qcom,icnss$', 4)),
+    ('wlan_ce5', 118, 'xnu sweet_wlan ce_intid[5]', ('irq', r'^qcom,icnss$', 5)),
+    ('wlan_ce6', 126, 'xnu sweet_wlan ce_intid[6]', ('irq', r'^qcom,icnss$', 6)),
+    ('wlan_ce7', 128, 'xnu sweet_wlan ce_intid[7]', ('irq', r'^qcom,icnss$', 7)),
+    ('wlan_ce8', 114, 'xnu sweet_wlan ce_intid[8]', ('irq', r'^qcom,icnss$', 8)),
+    ('wlan_ce9', 151, 'xnu sweet_wlan ce_intid[9]', ('irq', r'^qcom,icnss$', 9)),
+    ('wlan_ce10', 152, 'xnu sweet_wlan ce_intid[10]', ('irq', r'^qcom,icnss$', 10)),
+    ('wlan_ce11', 119, 'xnu sweet_wlan ce_intid[11]', ('irq', r'^qcom,icnss$', 11)),
+]
+
+# SMMU stream IDs (sid, mask) checked against 2-cell `iommus = <&smmu sid mask>` properties.
+STREAMS = [
+    ('ipa_ap', (0x520, 0x0), 'xnu sweet_mpss IPA_SID_AP', ('iommu', r'^qcom,ipa', 0)),
+    ('ipa_uc', (0x522, 0x0), 'xnu sweet_mpss IPA_SID_UC', ('iommu', r'^qcom,ipa', 1)),
+    ('wlan', (0xc0, 0x1), 'xnu sweet_wlan WLAN_SID', ('iommu', r'^qcom,icnss$', 0)),
+    ('usb_dwc3', (0xe0, 0x0), 'xnu sweet_usb USB_SID', ('iommu', r'^snps,dwc3$', 0)),
+    ('audio', (0x1401, 0x0), 'xnu sweet_sound AUDIO_SID', ('iommu', r'^qcom,msm-audio-ion$', 0)),
+    ('fastrpc_cb0', (0x1403, 0x0), 'xnu sweet_adsp FASTRPC cb10', ('iommu', r'^qcom,msm_fastrpc_compute_cb10', 0)),
+    ('fastrpc_cb1', (0x1404, 0x0), 'xnu sweet_adsp FASTRPC cb11', ('iommu', r'^qcom,msm_fastrpc_compute_cb11', 0)),
+    ('fastrpc_cb2', (0x1405, 0x0), 'xnu sweet_adsp FASTRPC cb12', ('iommu', r'^qcom,msm_fastrpc_compute_cb12', 0)),
+    ('cam_ife', (0x800, 0x5e0), 'xnu sweet_cam IFE_STREAM', ('iommu', r'^qcom,ife-lite@', 0)),
+    ('cam_icp0', (0x1042, 0x0), 'xnu sweet_icp icp_sids[0]', ('iommu', r'^qcom,a5@', 0)),
+    ('cam_icp1', (0x11a0, 0x0), 'xnu sweet_icp icp_sids[1]', ('iommu', r'^qcom,a5@', 1)),
+    ('cam_icp2', (0x1220, 0x0), 'xnu sweet_icp icp_sids[2]', ('iommu', r'^qcom,a5@', 2)),
+    ('cam_icp3', (0x1300, 0x20), 'xnu sweet_icp icp_sids[3]', ('iommu', r'^qcom,a5@', 3)),
+    ('cam_icp4', (0x1180, 0x0), 'xnu sweet_icp icp_sids[4]', ('iommu', r'^qcom,a5@', 4)),
+    ('cam_icp5', (0x1200, 0x0), 'xnu sweet_icp icp_sids[5]', ('iommu', r'^qcom,a5@', 5)),
+    ('cam_icp6', (0x11e0, 0x0), 'xnu sweet_icp icp_sids[6]', ('iommu', r'^qcom,a5@', 6)),
+    ('cam_icp7', (0x1260, 0x0), 'xnu sweet_icp icp_sids[7]', ('iommu', r'^qcom,a5@', 7)),
+    ('venus0', (0x1380, 0x0), 'xnu sweet_venus sv_venus_sids[0]', ('iommu', r'^qcom,msm-vidc$', 0)),
+    ('venus1', (0x13a0, 0x0), 'xnu sweet_venus sv_venus_sids[1]', ('iommu', r'^qcom,msm-vidc$', 1)),
+    ('venus2', (0x13c0, 0x0), 'xnu sweet_venus sv_venus_sids[2]', ('iommu', r'^qcom,msm-vidc$', 2)),
+    ('venus3', (0x13e0, 0x0), 'xnu sweet_venus sv_venus_sids[3]', ('iommu', r'^qcom,msm-vidc$', 3)),
+    ('venus4', (0x1360, 0x0), 'xnu sweet_venus sv_venus_sids[4]', ('iommu', r'^qcom,msm-vidc$', 4)),
+    ('venus_np', (0x1304, 0xe0), 'xnu sweet_venus CVP non-pixel', ('iommu', r'^qcom,msm-vidc$', 5)),
+    ('gpu_user', (0x0, 0x401), 'xnu sweet_a6xx GPU_SID', ('iommu', r'^qcom,kgsl-3d0$', 0)),
+    ('gmu_kernel', (0x5, 0x400), 'xnu sweet_a6xx GMU_SID', ('iommu', r'^qcom,kgsl-3d0$', 1)),
+    ('gmu_aux', (0x4, 0x0), 'xnu sweet_a6xx gmu smr4', ('iommu', r'^qcom,kgsl-3d0$', 2)),
 ]
 # a selector that finds several nodes keeps them all (--check agrees when the code's value is one of them),
-# except these: the n-th hit by address (two TSENS controllers; QUP wrapper 0 of two)
-NTH = {'tsens0_tm': 0, 'tsens1_tm': 1, 'qup0_wrapper': 0}
+# except these: the n-th hit by address (two TSENS controllers; QUP wrapper 0 of two; CSIPHY0)
+NTH = {'tsens0_tm': 0, 'tsens1_tm': 1, 'qup0_wrapper': 0, 'cam_csiphy0': 0}
 
 
 # --- FDT ---------------------------------------------------------------------------------------------------
@@ -247,16 +328,53 @@ def find(root, ph, how):
                 out.append((base, f'{block.path} (hwlocks of {n.path}, stride {stride:#x})'))
             else:
                 out.append((base + stride * idx, f'{block.path} + {stride:#x} x lock {idx} (hwlocks of {n.path})'))
+    elif kind in ('irq', 'irqname'):
+        for n in select(root, how[1]):
+            c = n.cells('interrupts')
+            if not c or len(c) < 3:
+                continue
+            if kind == 'irqname':
+                names = n.strs('interrupt-names')
+                if how[2] not in names:
+                    continue
+                idx = names.index(how[2])
+            else:
+                idx = how[2]
+            if (idx + 1) * 3 > len(c):
+                continue
+            itype, inum, _flags = c[idx * 3 : idx * 3 + 3]
+            if itype == 0:                               # GIC_SPI -> INTID = 32 + SPI
+                out.append((32 + inum, f'{n.path} interrupts[{idx}] SPI {inum}'))
+    elif kind == 'iommu':
+        for n in select(root, how[1]):
+            c = n.cells('iommus')
+            if not c:
+                continue
+            idx = how[2]
+            pos = 0
+            entries = []
+            while pos < len(c):
+                smmu = ph.get(c[pos])
+                nc = smmu.ncells('#iommu-cells', 2) if smmu is not None else 2
+                if pos + 1 + nc > len(c):
+                    break
+                sid = c[pos + 1] if nc >= 1 else 0
+                mask = c[pos + 2] if nc >= 2 else 0
+                entries.append((sid, mask))
+                pos += 1 + nc
+            if idx < len(entries):
+                sid, mask = entries[idx]
+                out.append(((sid, mask), f'{n.path} iommus[{idx}]'))
     else:
         raise ValueError(kind)
     out = sorted(set(out))
     return out
 
 
-def resolve(root):
+def resolve_table(root, table):
     ph = phandles(root)
     rows = []
-    for key, val, src, how in CODE:
+    for key, val, src, how in table:
         hits = find(root, ph, how)
         if key in NTH:
             hits = [hits[NTH[key]]] if len(hits) > NTH[key] else []
@@ -264,10 +382,26 @@ def resolve(root):
     return rows
 
 
+def resolve(root):
+    return resolve_table(root, CODE)
+
+
+def resolve_irqs(root):
+    return resolve_table(root, IRQS)
+
+
+def resolve_streams(root):
+    return resolve_table(root, STREAMS)
+
+
 def main(argv):
     if argv == ['--table']:
         for key, val, src, how in CODE:
             print(f'{key:14} {val:#12x}  {src}')
+        for key, val, src, how in IRQS:
+            print(f'irq.{key:10} {val:12d}  {src}')
+        for key, val, src, how in STREAMS:
+            print(f'sid.{key:10} {val[0]:#6x}/{val[1]:#x}  {src}')
         return 0
     args = [a for a in argv if not a.startswith('--')]
     if len(args) != 1 or any(a not in ('--check', '--emit-toml') for a in argv if a.startswith('--')):
@@ -279,6 +413,8 @@ def main(argv):
         print(f'soc-args: {args[0]}: {e}', file=sys.stderr)
         return 2
     rows = resolve(root)
+    irq_rows = resolve_irqs(root)
+    sid_rows = resolve_streams(root)
     if '--emit-toml' in argv:
         print(f'# Generated by tools/soc-args.py --emit-toml from {root.strs("model")[:1] or ["(no model)"]} '
               f'{root.strs("compatible")[:2]}')
@@ -289,6 +425,20 @@ def main(argv):
             else:
                 v, where = hits[0]
                 print(f'{key} = {v:#x}  # {where}')
+        print('\n[soc.irqs]')
+        for key, val, src, hits in irq_rows:
+            if not hits:
+                print(f'# {key} = 0  # not found in DTB')
+            else:
+                v, where = hits[0]
+                print(f'{key} = {v}  # {where}')
+        print('\n[soc.streams]')
+        for key, val, src, hits in sid_rows:
+            if not hits:
+                print(f'# {key} = [0x0, 0x0]  # not found in DTB')
+            else:
+                (sid, mask), where = hits[0]
+                print(f'{key} = [{sid:#x}, {mask:#x}]  # {where}')
         return 0
     if '--check' not in argv:
         print(f'# soc-args.py: SoC addresses from {root.strs("model")[:1] or ["(no model)"]} '
@@ -300,6 +450,7 @@ def main(argv):
                 print(f'soc_{key}{"" if len(hits) == 1 else "." + str(i)}={v:#x}  # {where}')
         return 0
     bad = 0
+    total = len(rows) + len(irq_rows) + len(sid_rows)
     for key, val, src, hits in rows:
         if not hits:
             state, got = 'MISSING', 'no DT node'
@@ -309,7 +460,25 @@ def main(argv):
             state, got = 'DIFF', ', '.join(f'{v:#x} {w}' for v, w in hits)
         bad += state != 'ok'
         print(f'{state:7} {key:14} code {val:#11x}  {src}\n        {"":14} dt   {got}')
-    print(f'soc-args: {len(rows) - bad} of {len(rows)} agree' + ('' if not bad else f'; {bad} to look at'))
+    for key, val, src, hits in irq_rows:
+        if not hits:
+            state, got = 'MISSING', 'no DT IRQ'
+        elif any(v == val for v, _ in hits):
+            state, got = 'ok', next(w for v, w in hits if v == val)
+        else:
+            state, got = 'DIFF', ', '.join(f'{v} {w}' for v, w in hits)
+        bad += state != 'ok'
+        print(f'{state:7} irq.{key:10} code {val:11d}  {src}\n        {"":14} dt   {got}')
+    for key, val, src, hits in sid_rows:
+        if not hits:
+            state, got = 'MISSING', 'no DT iommus'
+        elif any(v == val for v, _ in hits):
+            state, got = 'ok', next(w for v, w in hits if v == val)
+        else:
+            state, got = 'DIFF', ', '.join(f'{v[0]:#x}/{v[1]:#x} {w}' for v, w in hits)
+        bad += state != 'ok'
+        print(f'{state:7} sid.{key:10} code {val[0]:#5x}/{val[1]:#5x}  {src}\n        {"":14} dt   {got}')
+    print(f'soc-args: {total - bad} of {total} agree' + ('' if not bad else f'; {bad} to look at'))
     return 1 if bad else 0
 
 

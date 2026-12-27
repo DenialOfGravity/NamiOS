@@ -71,45 +71,94 @@ def redfin_like(soc_ranges=b'', smem=0x80900000):
         ('cmd_db@80860000', [('reg', u32(0, 0x80860000, 0, 0x20000))], []),
         ('alt_ramoops_region@b8241000', [('reg', u32(0, 0xb8241000, 0, 0x400000))], []),
         ('pil_ipa_fw_mem@8bc00000', [('reg', u32(0, 0x8bc00000, 0, 0x10000))], []),
+        ('pil_video_region@86a00000', [('reg', u32(0, 0x86a00000, 0, 0x500000))], []),
         ('cont_splash_region@a0000000', [('reg', u32(0, 0xa0000000, 0, 0x2300000))], []),
     ])
+    wlan_ce_spis = [132, 81, 415, 416, 417, 86, 94, 96, 82, 119, 120, 87]
+    wlan_irqs = [x for spi in wlan_ce_spis for x in (0, spi, 4)]
     kids = [
         ('syscon@1f40000', [('compatible', s('syscon')), ('reg', u32(0x1f40000, 0x20000)), ('phandle', u32(0x20))], []),
         ('hwlock', [('compatible', s('qcom,tcsr-mutex')), ('syscon', u32(0x20, 0, 0x1000)), ('phandle', u32(0x21))], []),
         ('qcom,smem', [('compatible', s('qcom,smem')), ('memory-region', u32(0x10)), ('hwlocks', u32(0x21, 3))], []),
-        ('apps-smmu@15000000', [('compatible', s('qcom,qsmmu-v500')), ('reg', u32(0x15000000, 0x100000, 0x15182000, 0x20))], []),
+        ('apps-smmu@15000000', [('compatible', s('qcom,qsmmu-v500')), ('#iommu-cells', u32(2)), ('phandle', u32(0x30)),
+                                ('reg', u32(0x15000000, 0x100000, 0x15182000, 0x20))], []),
         ('qcom,qmp-aop@c300000', [('compatible', s('qcom,qmp-mbox')), ('reg', u32(0xc300000, 0x1000))], []),
-        ('qcom,ipcc@408000', [('compatible', s('qcom,ipcc')), ('reg', u32(0x408000, 0x1000))], []),
+        ('qcom,ipcc@408000', [('compatible', s('qcom,ipcc')), ('reg', u32(0x408000, 0x1000)), ('interrupts', u32(0, 229, 4))], []),
         ('tsens@c222000', [('compatible', s('qcom,tsens26xx')), ('reg', u32(0xc222000, 8, 0xc263000, 0x1ff))], []),
         ('tsens@c223000', [('compatible', s('qcom,tsens26xx')), ('reg', u32(0xc223000, 8, 0xc265000, 0x1ff))], []),
+        ('kgsl-smmu@3da0000', [('compatible', s('qcom,qsmmu-v500')), ('#iommu-cells', u32(2)), ('phandle', u32(0x31)),
+                               ('reg', u32(0x3da0000, 0x10000))], []),
         ('qcom,kgsl-3d0@3d00000', [('compatible', s('qcom,kgsl-3d0', 'qcom,kgsl-3d')),
                                    ('reg', u32(0x3d00000, 0x40000, 0x3d61000, 0x800, 0x3de0000, 0x1000)),
-                                   ('reg-names', s('kgsl_3d0_reg_memory', 'cx_dbgc', 'rscc'))], []),
+                                   ('reg-names', s('kgsl_3d0_reg_memory', 'cx_dbgc', 'rscc')),
+                                   ('interrupts', u32(0, 300, 4)),
+                                   ('iommus', u32(0x31, 0x0, 0x401, 0x31, 0x5, 0x400, 0x31, 0x4, 0x0))], []),
         ('qcom,gpucc@3d90000', [('compatible', s('qcom,lito-gpucc', 'syscon')), ('reg', u32(0x3d90000, 0x9000))], []),
-        ('kgsl-smmu@3da0000', [('compatible', s('qcom,qsmmu-v500')), ('reg', u32(0x3da0000, 0x10000))], []),
         ('qcom,lpass@3000000', [('compatible', s('qcom,pil-tz-generic')), ('reg', u32(0x3000000, 0x100)), ('memory-region', u32(0x11))], []),
         ('qcom,mss@4080000', [('compatible', s('qcom,pil-tz-generic')), ('reg', u32(0x4080000, 0x100)), ('memory-region', u32(0x13))], []),
         ('qcom,icnss@18800000', [('compatible', s('qcom,icnss')), ('reg', u32(0x18800000, 0x800000)),
-                                 ('qcom,wlan-msa-fixed-region', u32(0x12))], []),
+                                 ('qcom,wlan-msa-fixed-region', u32(0x12)),
+                                 ('interrupts', u32(*wlan_irqs)),
+                                 ('iommus', u32(0x30, 0xc0, 0x1))], []),
         ('qcom,qupv3_0_geni_se@8c0000', [('compatible', s('qcom,qupv3-geni-se')), ('reg', u32(0x8c0000, 0x2000))], []),
         ('qcom,qupv3_1_geni_se@9c0000', [('compatible', s('qcom,qupv3-geni-se')), ('reg', u32(0x9c0000, 0x2000))], []),
-        ('qcom,qup_uart@894000', [('compatible', s('qcom,msm-geni-serial-hs')), ('reg', u32(0x894000, 0x4000))], []),
+        ('qcom,qup_uart@894000', [('compatible', s('qcom,msm-geni-serial-hs')), ('reg', u32(0x894000, 0x4000)),
+                                  ('interrupts', u32(0, 606, 4))], []),
         ('i2c@98c000', [('compatible', s('qcom,i2c-geni')), ('reg', u32(0x98c000, 0x4000)),
                         ('#address-cells', u32(1)), ('#size-cells', u32(0))], [
             ('drv2624@5a', [('compatible', s('ti,drv2624')), ('reg', u32(0x5a))], [])]),
+        ('spi@880000', [('compatible', s('qcom,spi-geni')), ('reg', u32(0x880000, 0x4000)),
+                        ('#address-cells', u32(1)), ('#size-cells', u32(0))], [
+            ('touch@0', [('compatible', s('sec,sec_ts')), ('reg', u32(0))], [])]),
         ('qcom,gcc@100000', [('compatible', s('qcom,gcc-lito', 'syscon')), ('reg', u32(0x100000, 0x1f0000))], []),
         ('qcom,camcc@ad00000', [('compatible', s('qcom,lito-camcc', 'syscon')), ('reg', u32(0xad00000, 0x10000))], []),
         ('qcom,spmi@c440000', [('compatible', s('qcom,spmi-pmic-arb')),
                                ('reg', u32(0xc440000, 0x1100, 0xc600000, 0x2000000, 0xe600000, 0x100000, 0xe700000, 0xa0000, 0xc40a000, 0x26000)),
-                               ('reg-names', s('core', 'chnls', 'obsrvr', 'intr', 'cnfg'))], []),
-        ('pinctrl@f000000', [('compatible', s('qcom,lito-pinctrl')), ('reg', u32(0xf000000, 0xc00000))], []),
+                               ('reg-names', s('core', 'chnls', 'obsrvr', 'intr', 'cnfg')),
+                               ('interrupts', u32(0, 481, 4))], []),
+        ('pinctrl@f000000', [('compatible', s('qcom,lito-pinctrl')), ('reg', u32(0xf000000, 0xc00000)),
+                             ('interrupts', u32(0, 208, 4))], []),
+        ('lpi_pinctrl@33c0000', [('compatible', s('qcom,lito-lpi-pinctrl')), ('reg', u32(0x33c0000, 0x10000))], []),
         ('qcom,rpmh-rsc@18220000', [('compatible', s('qcom,rpmh-rsc')), ('reg', u32(0x18220000, 0x10000))], []),
         ('interrupt-controller@b220000', [('compatible', s('qcom,lito-pdc', 'qcom,pdc')), ('reg', u32(0xb220000, 0x30000))], []),
+        ('ufshc@1d84000', [('compatible', s('qcom,ufshc')), ('reg', u32(0x1d84000, 0x3000)), ('interrupts', u32(0, 265, 4))], []),
         ('ufsphy_mem@1d87000', [('compatible', s('qcom,ufs-phy-qmp-v4')), ('reg', u32(0x1d87000, 0xe00))], []),
         ('system-cache-controller@9200000', [('compatible', s('qcom,llcc-v1')), ('reg', u32(0x9200000, 0x50000, 0x9600000, 0x50000))], []),
-        ('qcom,wdt@17c10000', [('compatible', s('qcom,kpss-wdt')), ('reg', u32(0x17c10000, 0x1000))], []),
+        ('qcom,wdt@17c10000', [('compatible', s('qcom,kpss-wdt')), ('reg', u32(0x17c10000, 0x1000)), ('interrupts', u32(0, 0, 4))], []),
         ('qcom,pshold@c264000', [('compatible', s('qcom,pshold')), ('reg', u32(0xc264000, 0x1000))], []),
-        ('timer@17c20000', [('compatible', s('arm,armv7-timer-mem')), ('reg', u32(0x17c20000, 0x1000))], []),
+        ('timer@17c20000', [('compatible', s('arm,armv7-timer-mem')), ('reg', u32(0x17c20000, 0x1000)), ('interrupts', u32(0, 8, 4))], []),
+        ('qcom,mdss@ae00000', [('compatible', s('qcom,mdss')), ('reg', u32(0xae00000, 0x100000)), ('interrupts', u32(0, 83, 4))], []),
+        ('qcom,mdss_dsi_ctrl0@ae94000', [('compatible', s('qcom,mdss-dsi-ctrl')), ('reg', u32(0xae94000, 0x400))], []),
+        ('dwc3@a600000', [('compatible', s('snps,dwc3')), ('reg', u32(0xa600000, 0xd000)),
+                          ('interrupts', u32(0, 240, 4)), ('iommus', u32(0x30, 0xe0, 0x0))], []),
+        ('qusb@88e2000', [('reg', u32(0x88e2000, 0x400))], []),
+        ('hsphy@88e3000', [('reg', u32(0x88e3000, 0x1000))], []),
+        ('ssphy@88e8000', [('reg', u32(0x88e8000, 0x3000))], []),
+        ('qcom,ipa@1e00000', [('compatible', s('qcom,ipa')),
+                              ('reg', u32(0x1e40000, 0x40000, 0x1e04000, 0x20000)),
+                              ('reg-names', s('ipa-shared', 'gsi')),
+                              ('interrupts', u32(0, 432, 4)),
+                              ('interrupt-names', s('gsi')),
+                              ('iommus', u32(0x30, 0x520, 0x0, 0x30, 0x522, 0x0))], []),
+        ('qcom,cpufreq-hw@18323000', [('compatible', s('qcom,cpufreq-hw')),
+                                      ('reg', u32(0x18323000, 0x1000, 0x18325800, 0x1000, 0x18327800, 0x1000))], []),
+        ('qcom,ife-lite@acc4000', [('reg', u32(0xacc4000, 0x4000)), ('iommus', u32(0x30, 0x800, 0x5e0))], []),
+        ('qcom,csid-lite@acc8000', [('reg', u32(0xacc8000, 0x1000))], []),
+        ('qcom,csiphy@ace0000', [('reg', u32(0xace0000, 0x1000))], []),
+        ('qcom,refgen@ff1000', [('reg', u32(0xff1000, 0x1000))], []),
+        ('qcom,a5@ac10000', [('reg', u32(0xac10000, 0x1000)), ('interrupts', u32(0, 463, 1)),
+                             ('iommus', u32(0x30, 0x1042, 0, 0x30, 0x11a0, 0, 0x30, 0x1220, 0, 0x30, 0x1300, 0x20,
+                                            0x30, 0x1180, 0, 0x30, 0x1200, 0, 0x30, 0x11e0, 0, 0x30, 0x1260, 0))], []),
+        ('qcom,cam-cpas@ac40000', [('reg', u32(0xac40000, 0x1000))], []),
+        ('qcom,vidc@aa00000', [('compatible', s('qcom,msm-vidc')), ('reg', u32(0xaa00000, 0xe4000)),
+                               ('iommus', u32(0x30, 0x1380, 0, 0x30, 0x13a0, 0, 0x30, 0x13c0, 0,
+                                              0x30, 0x13e0, 0, 0x30, 0x1360, 0, 0x30, 0x1304, 0xe0))], []),
+        ('qcom,videocc@ab00000', [('compatible', s('qcom,lito-videocc')), ('reg', u32(0xab00000, 0x4000))], []),
+        ('qfprom@786000', [('reg', u32(0x786000, 0x4000))], []),
+        ('qcom,msm-audio-ion', [('compatible', s('qcom,msm-audio-ion')), ('iommus', u32(0x30, 0x1401, 0))], []),
+        ('qcom,msm_fastrpc_compute_cb10', [('iommus', u32(0x30, 0x1403, 0))], []),
+        ('qcom,msm_fastrpc_compute_cb11', [('iommus', u32(0x30, 0x1404, 0))], []),
+        ('qcom,msm_fastrpc_compute_cb12', [('iommus', u32(0x30, 0x1405, 0))], []),
     ]
     soc = ('soc', [('#address-cells', u32(1)), ('#size-cells', u32(1)), ('ranges', soc_ranges)], kids)
     return fdt(('', [('model', s('test redfin')), ('compatible', s('google,redfin-sm7250', 'qcom,sm7250')),
@@ -142,7 +191,17 @@ class T(unittest.TestCase):
     def test_check_all_agree(self):
         rc, out = run(self.write(redfin_like()), '--check')
         self.assertEqual(rc, 0, out)
-        self.assertIn(f'{len(sa.CODE)} of {len(sa.CODE)} agree', out)
+        total = len(sa.CODE) + len(sa.IRQS) + len(sa.STREAMS)
+        self.assertIn(f'{total} of {total} agree', out)
+
+    def test_emit_toml_includes_irqs_and_streams(self):
+        rc, out = run(self.write(redfin_like()), '--emit-toml')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('[soc.addrs]', out)
+        self.assertIn('[soc.irqs]', out)
+        self.assertIn('ufs = 297', out)
+        self.assertIn('[soc.streams]', out)
+        self.assertIn('gpu_user = [0x0, 0x401]', out)
 
     def test_args_output(self):
         rc, out = run(self.write(redfin_like()))

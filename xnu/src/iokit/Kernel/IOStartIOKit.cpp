@@ -61,6 +61,9 @@ void IORegistrySetOSBuildVersion(char * build_version);
 void IORecordProgressBackbuffer(void * buffer, size_t size, uint32_t theme);
 
 extern void OSlibkernInit(void);
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+extern void nami_kext_run_mod_init(void);
+#endif
 
 void iokit_post_constructor_init(void);
 
@@ -142,6 +145,9 @@ InitIOKit(void *dtTop)
 	//
 	IOLibInit();
 	OSlibkernInit();
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	nami_kext_run_mod_init();
+#endif
 	IOMachPortInitialize();
 
 	gIOProgressBackbufferKey  = OSSymbol::withCStringNoCopy(kIOProgressBackbufferKey);

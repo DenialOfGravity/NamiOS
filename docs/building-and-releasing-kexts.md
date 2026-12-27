@@ -5,10 +5,9 @@ NamiOS separates its generic XNU base kernel (`core/`, `osfmk/platform/nami/`, g
 **versioned registration ABIs** (`SYS-12`, `SYS-23`).
 
 This guide explains:
-1. How to **write and build** a clean NamiOS hardware driver/kext today.
-2. What is **already proven** vs. **what is still needed** for true drop-in `.kext` loading.
-3. The planned **installer kext-bundle workflow** (combining a NamiOS generic shim + base kernel release with
-   user-dropped kexts, `device.toml`, and an Apple IPSW — without compiling XNU).
+1. How to **write and build** a clean NamiOS hardware driver/kext.
+2. How to **compile a standalone drop-in `.kext`** (`tools/mk-nami-kext.py`) and **prelink it onto a generic base kernel** (`tools/mkpayload.py --kext` / `tools/nami-kext-link.py`).
+3. How to **assemble a complete bootable image + TWRP ZIP** in `installer/` using `--kexts DIR` (or the Web UI) without compiling XNU.
 
 ---
 
@@ -60,16 +59,19 @@ Pick the `core/nami_*.h` interface for your subsystem:
 
 ## 3. Creating & Testing a New Driver Module Today
 
-### Minimal driver skeleton (C)
+### Minimal standalone drop-in `.kext` skeleton (C)
 
 ```c
 #include <stdint.h>
 #include <sys/errno.h>
-#include "../core/nami_abi.h"
-#include "../core/nami_fdt.h"
-#include "../core/nami_kpi.h"
-#include "../core/nami_panel.h"
-#include "../core/nami_startup.h"
+#include "nami_abi.h"
+#include "nami_fdt.h"
+#include "nami_kext.h"
+#include "nami_kpi.h"
+#include "nami_panel.h"
+#include "nami_startup.h"
+
+NAMI_KEXT_META("my_panel", "1.0.0");
 
 static int
 my_panel_set_brightness(uint32_t level)
@@ -94,92 +96,102 @@ my_panel_init(void)
     }
 
     /* 2. Probe live FDT / board pack — bail cleanly if absent */
-    if (!nami_fdt_has_compatible("vendor,my-panel")) {
+    if (nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "vendor,my-panel") < 0) {
         return;
     }
 
     /* 3. Register with versioned ABI check (fails closed on mismatch) */
-    int rc = nami_panel_register(&my_panel_ops);
+    int rc = nami_panel_register_ops(&my_panel_ops);
     if (rc != 0) {
         /* log one line and return — never panic */
         return;
     }
 }
 
-NAMI_STARTUP_ENTRY(my_panel, NAMI_STARTUP_RANK_PERIPH, my_panel_init);
+NAMI_STARTUP_ENTRY(95, "my-panel", my_panel_init);
 ```
 
-### Registering in the build & running audits
+### Compiling, prelinking, and testing a standalone `.kext`
 
-1. Add your `.c` file to `xnu/src/bsd/conf/files` tagged `optional config_nami_drivers` (so `NAMI_NO_DRIVERS=1`
-   continues to compile a clean driverless kernel).
-2. Build and audit:
+1. **Compile into a relocatable ARM64 `.kext` (`ld64 -arch arm64 -kext -r`)** with automatic `NAMI_KEXT_META` and
+   strict KPI allowlist validation:
+   ```bash
+   python3 tools/mk-nami-kext.py -o out/my_panel.kext my_panel.c
+   python3 tools/nami-kext-link.py inspect out/my_panel.kext
+   ```
+2. **Validate and prelink against a generic `NAMI_NO_DRIVERS=1` base kernel** and boot on QEMU `virt`:
+   ```bash
+   python3 tools/nami-kext-link.py check --kernel path/to/kernel.development.nami out/my_panel.kext
+   python3 tools/qemu-smoke.py --kext out/my_panel.kext
+   ```
+3. **Bundle into a bootable payload (`tools/mkpayload.py --kext`)** — zero changes to `shim/loader.c`:
+   ```bash
+   python3 tools/mkpayload.py kernel.development.nami device.adt payload.bin \
+       --kext out/my_panel.kext \
+       --cmdline "debug=0x8 serial=3 -v keepsyms=1"
+   ```
+4. **Registering in-tree drivers & running audits** (when upstreaming into `xnu/src/bsd/conf/files` tagged
+   `optional config_nami_drivers`):
    ```bash
    tools/agent/localbuild/build.sh xnu
    python3 tools/layer-audit.py --check          # verifies call: 0, kpi: 0, hw: 0 new
    python3 tools/check-nami-abi.py --check       # verifies NAMI_ABI_HEADER + registration check
    python3 tools/xnu-diff-audit.py --check       # verifies XNU rebase hygiene
-   python3 tools/qemu-smoke.py                   # proves base kernel still boots cleanly without your driver
-   ```
-3. **Standalone `-kext` Mach-O link test:** our cross-toolchain's `ld64` supports `-kext`, so you can verify a
-   driver object links cleanly against the kext KPI surface with zero unresolved base-kernel internals:
-   ```bash
-   # Example: linking a driver object as a standalone relocatable kext Mach-O
-   ld64 -arch arm64 -kext -r my_panel.o -o my_panel.kext
+   python3 tools/tests/test_nami_kext.py         # verifies host prelinker, ABI, KPI, and CRC32 checks
+   python3 tools/qemu-smoke.py                   # proves base kernel still boots cleanly
    ```
 
 ---
 
-## 4. What Exists Today vs. Roadmap for Drop-In Kext Releases
+## 4. Live Drop-In Kext Architecture & Installer Workflow (`SYS-29`)
 
-### What is ready today
-- **Zero-driver generic base kernel:** `NAMI_NO_DRIVERS=1` links and boots cleanly on QEMU `virt` (`SYS-12`, `SYS-24`).
-- **Zero reverse-direction coupling & kext KPIs:** `call: 0`, `kpi: 0` (`SYS-12`).
-- **Self-checking versioned ABIs:** `31/31` ops structs carry `NAMI_ABI_HEADER` (`abi_version` + `struct_size`), plus
-  `nami_kpi_abi_version()` (`SYS-23`).
-- **Board-agnostic ARM64 boot shim:** one `shim/out/Image` boots across devices (`SYS-28`).
-- **Precedent in-kernel kext loader:** `SweetFPKext` already relocates and runs a separately compiled kext (`fairplay27.bin`)
-  inside this kernel.
-
-### What is still needed for true drop-in `.kext` packs (Next Milestone)
-Today, in-tree drivers are still statically linked into `kernel.development.nami` at XNU build time — there is **not yet**
-a general drop-in kext linker/loader wired into `installer/`. The planned architecture to let users assemble a device
-image **without compiling XNU** is:
+NamiOS implements Apple's iOS prelinked kernelcollection model at image-pack time, giving zero boot-time overhead and
+supporting early FDT / storage / display drivers before rootfs mount:
 
 ```
-  Official NamiOS Release               User / Community Inputs
+  Official NamiOS OSS Release           User / Community Inputs
   ┌─────────────────────────┐          ┌──────────────────────────────────┐
   │ • Generic shim/Image    │          │ • devices/<codename>/device.toml │
   │ • Generic base kernel   │          │ • Drop-in *.kext driver pack(s)  │
   │   (NAMI_NO_DRIVERS=1 +  │    +     │ • User-supplied Apple IPSW       │
-  │    KPI symbol table)    │          │ • Device proprietary firmware    │
+  │    nami-kext-sdk)       │          │ • Device proprietary firmware    │
   └───────────┬─────────────┘          └────────────────┬─────────────────┘
               └───────────────────┬─────────────────────┘
                                   ▼
                 ┌───────────────────────────────────┐
                 │   installer/ (NamiOS Installer)   │
-                │  1. Validates kext ABI vs kernel  │
-                │  2. Bundles kexts into boot image │
+                │  1. Pre-validates kext KPI ABI    │
+                │  2. Prelinks kexts (mkpayload.py) │
                 │  3. Builds ADT + APFS rootfs      │
                 └─────────────────┬─────────────────┘
                                   ▼
            namios-<codename>-boot.img  +  namios-<codename>-twrp.zip
 ```
 
-Two complementary loading mechanisms fit cleanly onto our existing `SYS-11`–`SYS-28` foundation:
+### Live commands
 
-1. **Image-pack kext bundling (Apple iOS kernelcollection model — zero boot-time slowdown, recommended):**
-   - `tools/mkpayload.py` (invoked by `installer/`) accepts `--kext path/to/foo.kext ...`, validates each kext's
-     `NAMI_KPI_ABI_VERSION` metadata, and appends the kext Mach-O segments into the `SWEETXNU` payload right alongside
-     the base kernel (or prelinks them against the base kernel's exported KPI symbol table on the PC).
-   - At boot, XNU maps the bundled kexts before `NAMI STARTUP`, runs their `NAMI_FDT_RESOLVER_ENTRY` /
-     `NAMI_STARTUP_ENTRY` / `NAMI_IOKIT_PUBLISH_ENTRY` hooks, and lets even **early storage drivers** (UFS/NVMe) come up
-     before rootfs mount with virtually zero added boot time (~tens of milliseconds).
-2. **Boot-folder drop-in kexts (Hackintosh EFI-style UX):**
-   - Users drop `.kext` binaries into an input folder (`--kexts ./my-device-kexts/`) in the installer (or on a small boot
-     partition/ramdisk), and a generalized in-kernel NamiOS kext loader (evolving from `SweetFPKext`'s Mach-O loader)
-     relocates, verifies `NAMI_ABI_HEADER` + `nami_kpi_abi_version()`, and initializes them cleanly — failing closed
-     with a single log line if a kext was built against an incompatible ABI.
+- **Package an open-source release with generic kernel, kexts, and `nami-kext-sdk`:**
+  ```bash
+  ./installer/ios27-installer pack-oss \
+      --generic-kernel path/to/kernel.development.nami \
+      --kexts-dir ./my-device-kexts \
+      --include-kext-sdk \
+      --output dist/namios-oss.tar.gz
+  ```
+- **Build a complete `boot.img` + TWRP ZIP with user-dropped `.kext`s (CLI):**
+  ```bash
+  ./installer/ios27-installer build \
+      --inputs ~/ios27-redfin-installer/inputs \
+      --kexts ./my-device-kexts \
+      --output ~/ios27-redfin-installer/out
+  ```
+- **Or drag & drop `*.kext` files directly into the Web UI** (`./installer/ios27-installer ui`) or set the
+  **Drop-In Kexts Folder** under *Advanced options*.
+- **At boot (`core/nami_kext.c`):** XNU validates the CRC32-protected `NAMIKEXT` manifest and each kext's
+  `__nami_kext_meta` (`NAMI_KPI_ABI_VERSION`), applies strict 16 KiB W^X page permissions (`__TEXT` ROX,
+  `__DATA_CONST`+GOT RNX, `__DATA` RWNX; rejected kexts are never executable), runs `__nami_fdt`, `__init_entry_set`,
+  `__mod_init_func`, `__nami_iokit_pub`, `__nami_rootdev`, and merged/sorted `__nami_init` hooks, and reports loaded
+  kexts via the read-only `nami.board.kexts` sysctl.
 
 ---
 

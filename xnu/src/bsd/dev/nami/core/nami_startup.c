@@ -8,6 +8,7 @@
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_startup.h"
+#include "nami_kext.h"
 
 extern const struct nami_startup_entry nami_startup_start[]
     __SECTION_START_SYM(NAMI_STARTUP_SEGMENT, NAMI_STARTUP_SECTION);
@@ -40,6 +41,7 @@ nami_iokit_publish_run(void)
 			e->publish();
 		}
 	}
+	nami_kext_run_iokit_publish();
 }
 
 int
@@ -56,7 +58,7 @@ nami_rootdev_open(const char *rd_name, int *dev_out)
 			return e->open(dev_out);
 		}
 	}
-	return ENOENT;
+	return nami_kext_rootdev_open(rd_name, dev_out);
 }
 
 #define NAMI_STARTUP_MAX 128
@@ -82,10 +84,6 @@ nami_startup_run(void)
 	}
 
 	uintptr_t bytes = (uintptr_t)nami_startup_end - (uintptr_t)nami_startup_start;
-	if (bytes == 0) {
-		printf("NAMI STARTUP: 0 entries\n");
-		return;
-	}
 	if (bytes % sizeof(struct nami_startup_entry) != 0) {
 		printf("NAMI STARTUP: misaligned section size %lu (entry %zu)\n",
 		    (unsigned long)bytes, sizeof(struct nami_startup_entry));
@@ -100,6 +98,13 @@ nami_startup_run(void)
 	const struct nami_startup_entry *list[NAMI_STARTUP_MAX];
 	for (size_t i = 0; i < n; i++) {
 		list[i] = &nami_startup_start[i];
+	}
+	if (n < NAMI_STARTUP_MAX) {
+		n += nami_kext_collect_startup_entries(&list[n], NAMI_STARTUP_MAX - n);
+	}
+	if (n == 0) {
+		printf("NAMI STARTUP: 0 entries\n");
+		return;
 	}
 
 	/* Insertion sort by (rank, name). */

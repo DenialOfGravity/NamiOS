@@ -257,12 +257,63 @@ def _is_android_boot_image(path: Path) -> bool:
         return False
 
 
+def _load_kext_linker_mod(repo_root: Path = REPO_ROOT):
+    import importlib.util
+    import sys
+
+    if "nami_kext_link" in sys.modules:
+        return sys.modules["nami_kext_link"]
+    link_py = repo_root / "tools" / "nami-kext-link.py"
+    if not link_py.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["nami_kext_link"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def inspect_file(path: Path) -> DetectedArtifact | None:
     """Classify a single file."""
     if not path.is_file():
         return None
     name = path.name
     lname = name.lower()
+
+    if lname.endswith(".kext"):
+        nkl = _load_kext_linker_mod()
+        if nkl is not None:
+            try:
+                meta = nkl.read_kext_meta(path)
+                return DetectedArtifact(
+                    slot="kexts",
+                    kind="nami_kext",
+                    path=str(path),
+                    size_bytes=path.stat().st_size,
+                    details={
+                        "name": meta["name"],
+                        "version": meta["version"],
+                        "kpi_abi_version": meta["kpi_abi_version"],
+                        "undef_count": len(meta["undef_symbols"]),
+                    },
+                )
+            except Exception as exc:
+                return DetectedArtifact(
+                    slot="unrecognized",
+                    kind="invalid_kext",
+                    path=str(path),
+                    size_bytes=path.stat().st_size,
+                    details={"reason": str(exc)},
+                )
+        return DetectedArtifact(
+            slot="kexts",
+            kind="nami_kext",
+            path=str(path),
+            size_bytes=path.stat().st_size,
+            details={"name": path.stem, "version": "?", "kpi_abi_version": 0},
+        )
 
     if lname.endswith((".ipsw", ".zip")):
         return inspect_zip_file(path)
@@ -655,6 +706,12 @@ def scan_inputs(
                     note = f"{items[0].details.get('key_type', 'SSH key')} ({Path(items[0].path).name})"
                 elif spec.id == "twrp_img":
                     note = f"TWRP image ready ({Path(items[0].path).name})"
+                elif spec.id == "kexts":
+                    labels = [
+                        f"{x.details.get('name', Path(x.path).stem)}@{x.details.get('version', '?')} (abi={x.details.get('kpi_abi_version', '?')})"
+                        for x in items
+                    ]
+                    note = f"{len(items)} drop-in kext(s): " + ", ".join(labels)
 
         if spec.required and status not in ("ready", "warning"):
             required_missing.append(spec.id)

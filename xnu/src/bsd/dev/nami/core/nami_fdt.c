@@ -20,6 +20,9 @@ extern vm_map_address_t phystokv(uint64_t pa);
 #endif
 
 #include "nami_fdt.h"
+#ifdef KERNEL
+#include "nami_kext.h"
+#endif
 
 /* FDT specification constants (devicetree-spec v0.4) */
 #define FDT_MAGIC       0xd00dfeedU
@@ -113,6 +116,7 @@ nami_fdt_load_early_resolvers(void)
 			e->register_fn();
 		}
 	}
+	nami_kext_run_fdt_resolvers();
 }
 #endif /* KERNEL */
 
@@ -513,6 +517,7 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 bool
 nami_fdt_init_from_boot_args(const void *boot_args_ptr, bool vm_ready)
 {
+	nami_kext_early_init(boot_args_ptr);
 	nami_fdt_load_early_resolvers();
 	const boot_args *ba = (const boot_args *)boot_args_ptr;
 	if (ba == NULL) {

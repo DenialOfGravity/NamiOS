@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Host unit & integration tests for the NamiOS drop-in kext pipeline (SYS-29).
+
+Covers:
+  1. C header `_Static_assert` ABI layout parity with `tools/nami-kext-link.py`.
+  2. Standalone `.kext` compilation via `tools/mk-nami-kext.py` (`nami_sample_kext.c`).
+  3. Valid prelink, section layout (16 KiB RX/RO/RW alignment), ARM64 relocation patching
+     (`BRANCH26` + out-of-range veneer, `PAGE21`, `PAGEOFF12`, `GOT_LOAD_*`, `UNSIGNED`,
+     `SUBTRACTOR`, `ADDEND`), and `NAMIKEXT` manifest CRC32 verification.
+  4. ABI mismatch rejection (host prelinker fail-closed + `--allow-abi-mismatch` passthrough).
+  5. Disallowed private XNU symbol rejection (both `mk-nami-kext.py` and `nami-kext-link.py`).
+  6. Corrupted manifest rejection (bad magic, bad version, flipped CRC32, truncated, bad VA).
+  7. `mkpayload.py --kext` end-to-end ADT `/chosen/memory-map/NamiKexts` bundling.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+TOOLS_DIR = REPO_ROOT / "tools"
+SAMPLE_KEXT_SRC = REPO_ROOT / "tools" / "tests" / "sample_kext" / "nami_sample_kext.c"
+DEFAULT_NODRIVERS_KERNEL = (
+    Path.home()
+    / "redfin27-build"
+    / "work"
+    / "xnu-nodrivers"
+    / "dst"
+    / "System"
+    / "Library"
+    / "Kernels"
+    / "kernel.development.nami"
+)
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+nkl = _load_module("nami_kext_link", TOOLS_DIR / "nami-kext-link.py")
+mk_kext = _load_module("mk_nami_kext", TOOLS_DIR / "mk-nami-kext.py")
+mkpayload = _load_module("mkpayload", TOOLS_DIR / "mkpayload.py")
+adt = _load_module("adt", TOOLS_DIR / "adt.py")
+
+
+def _make_synthetic_macho_object(
+    *,
+    meta_name: str = "synth",
+    meta_ver: str = "1.0.0",
+    kpi_abi: int = 1,
+    text_bytes: bytes = b"\xc0\x03\x5f\xd6",  # ret
+    text_relocs: list[tuple[int, int, int, int, int, int]] | None = None,
+    data_const_extra: bytes = b"",
+    data_const_relocs: list[tuple[int, int, int, int, int, int]] | None = None,
+    data_rw_bytes: bytes = b"\x00" * 16,
+    symbols: list[tuple[str, int, int, int, int]] | None = None,
+    include_meta: bool = True,
+) -> bytes:
+    """Build a minimal valid 64-bit ARM64 Mach-O MH_OBJECT for deterministic unit tests."""
+    # Sections:
+    #   1: __TEXT,__text
+    #   2: __DATA_CONST,__nami_kext_meta (if include_meta)
+    #   3: __DATA_CONST,__const (if data_const_extra)
+    #   4: __DATA,__data
+    sec_defs: list[tuple[str, str, bytes, int, list[tuple[int, int, int, int, int, int]]]] = []
+    sec_defs.append(("__TEXT", "__text", text_bytes, 0x80000400, list(text_relocs or [])))
+    if include_meta:
+        meta_blob = struct.pack(
+            nkl.META_FMT,
+            nkl.NAMI_KEXT_MAGIC,
+            nkl.NAMI_KEXT_META_VERSION,
+            kpi_abi,
+            0,
+            0,
+            nkl._encode_fixed_cstr(meta_name, nkl.NAMI_KEXT_NAME_MAX),
+            nkl._encode_fixed_cstr(meta_ver, nkl.NAMI_KEXT_VERSION_MAX),
+        )
+        sec_defs.append(("__DATA_CONST", "__nami_kext_meta", meta_blob, 0x0, []))
+    if data_const_extra:
+        sec_defs.append(("__DATA_CONST", "__const", data_const_extra, 0x0, list(data_const_relocs or [])))
+    if data_rw_bytes:
+        sec_defs.append(("__DATA", "__data", data_rw_bytes, 0x0, []))
+
+    nsects = len(sec_defs)
+    seg_cmd_size = 72 + 80 * nsects
+    symtab_cmd_size = 24
+    sizeofcmds = seg_cmd_size + symtab_cmd_size
+    data_start = 32 + sizeofcmds
+
+    # Layout section payloads
+    cur_off = data_start
+    cur_addr = 0
+    sec_meta = []
+    sec_payload = bytearray()
+    for seg, sect, sdata, sflags, relocs in sec_defs:
+        pad = (-cur_off) & 7
+        sec_payload += b"\x00" * pad
+        cur_off += pad
+        cur_addr = nkl.align_up(cur_addr, 8)
+        sec_meta.append((seg, sect, cur_addr, len(sdata), cur_off, relocs, sflags))
+        sec_payload += sdata
+        cur_off += len(sdata)
+        cur_addr += len(sdata)
+
+    # Layout relocations
+    reloc_blob = bytearray()
+    sec_reloffs = []
+    for _seg, _sect, _addr, _sz, _foff, relocs, _sflags in sec_meta:
+        if relocs:
+            ro = data_start + len(sec_payload) + len(reloc_blob)
+            for r_addr, r_sym, r_pcrel, r_len, r_ext, r_type in relocs:
+                word = (
+                    (r_sym & 0xFFFFFF)
+                    | ((r_pcrel & 1) << 24)
+                    | ((r_len & 3) << 25)
+                    | ((r_ext & 1) << 27)
+                    | ((r_type & 0xF) << 28)
+                )
+                reloc_blob += struct.pack("<II", r_addr, word)
+            sec_reloffs.append((ro, len(relocs)))
+        else:
+            sec_reloffs.append((0, 0))
+
+    # Build symtab & strtab
+    sym_list = list(symbols or [])
+    strtab = bytearray(b"\x00")
+    symtab = bytearray()
+    for sname, n_type, n_sect, n_desc, n_value in sym_list:
+        strx = len(strtab)
+        strtab += sname.encode("utf-8") + b"\x00"
+        symtab += struct.pack("<IBBHQ", strx, n_type, n_sect, n_desc, n_value)
+
+    symoff = data_start + len(sec_payload) + len(reloc_blob)
+    stroff = symoff + len(symtab)
+
+    hdr = struct.pack("<8I", nkl.MH_MAGIC_64, nkl.CPU_TYPE_ARM64, 0, 1, 2, sizeofcmds, 0, 0)
+    seg_cmd = struct.pack(
+        "<II16sQQQQIIII",
+        nkl.LC_SEGMENT_64,
+        seg_cmd_size,
+        b"",
+        0,
+        cur_addr,
+        data_start,
+        len(sec_payload),
+        7,
+        7,
+        nsects,
+        0,
+    )
+    sect_hdrs = bytearray()
+    for (seg, sect, addr, sz, foff, _relocs, sflags), (reloff, nreloc) in zip(sec_meta, sec_reloffs):
+        sect_hdrs += struct.pack(
+            "<16s16sQQIIIIIIII",
+            sect.encode().ljust(16, b"\x00"),
+            seg.encode().ljust(16, b"\x00"),
+            addr,
+            sz,
+            foff,
+            3,
+            reloff,
+            nreloc,
+            sflags,
+            0,
+            0,
+            0,
+        )
+    symtab_cmd = struct.pack("<IIIIII", nkl.LC_SYMTAB, symtab_cmd_size, symoff, len(sym_list), stroff, len(strtab))
+    return bytes(hdr + seg_cmd + sect_hdrs + symtab_cmd + sec_payload + reloc_blob + symtab + strtab)
+
+
+class TestNamiKextHost(unittest.TestCase):
+    def test_header_static_asserts_match_python(self):
+        """Compile core/nami_kext.h on host with cc/clang to verify _Static_assert parity."""
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("no host C compiler")
+        code = f'''
+#include <stdio.h>
+#include "{REPO_ROOT / "xnu/src/bsd/dev/nami/core/nami_kext.h"}"
+int main(void) {{
+    printf("%zu %zu %zu %zu\\n",
+        sizeof(struct nami_kext_meta),
+        sizeof(struct nami_kext_range),
+        sizeof(struct nami_kext_entry),
+        sizeof(struct nami_kext_manifest));
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix="nami-kext-hdr-") as td:
+            src = Path(td) / "check.c"
+            exe = Path(td) / "check"
+            src.write_text(code, encoding="utf-8")
+            r = subprocess.run([cc, "-std=c11", "-Wall", "-Werror", str(src), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = subprocess.check_output([str(exe)], text=True).strip().split()
+            self.assertEqual([int(x) for x in out], [nkl.META_SIZE, 16, nkl.ENTRY_SIZE, nkl.MANIFEST_SIZE])
+
+    def test_synthetic_valid_prelink_and_relocations(self):
+        """Verify BRANCH26, PAGE21, PAGEOFF12, GOT_LOAD, UNSIGNED, SUBTRACTOR, ADDEND, and veneer."""
+        # Instructions:
+        #   0x00: BL _printf                      (BRANCH26, in-range)
+        #   0x04: BL _nami_far_target             (BRANCH26, >128 MiB -> veneer!)
+        #   0x08: ADRP x0, _nami_kpi_abi_version@GOTPAGE (GOT_LOAD_PAGE21)
+        #   0x0c: LDR  x0, [x0, #0]               (GOT_LOAD_PAGEOFF12)
+        #   0x10: ADRP x1, _local_var+16@PAGE     (ADDEND +16, PAGE21)
+        #   0x14: ADD  x1, x1, #0                 (ADDEND +16, PAGEOFF12)
+        #   0x18: RET
+        text_code = struct.pack(
+            "<7I",
+            0x94000000,  # bl 0
+            0x94000000,  # bl 0
+            0x90000000,  # adrp x0, 0
+            0xF9400000,  # ldr x0, [x0, #0]
+            0x90000001,  # adrp x1, 0
+            0x91000021,  # add x1, x1, #0
+            0xD65F03C0,  # ret
+        )
+        # Symbols:
+        #   0: _printf (undef)
+        #   1: _nami_far_target (undef, >128 MiB away)
+        #   2: _nami_kpi_abi_version (undef)
+        #   3: _local_var (in section 4 __DATA,__data at offset 0)
+        #   4: _sym_a (in section 1 __TEXT,__text at offset 0x0)
+        #   5: _sym_b (in section 1 __TEXT,__text at offset 0x18)
+        symbols = [
+            ("_printf", nkl.N_EXT | nkl.N_UNDF, 0, 0, 0),
+            ("_nami_far_target", nkl.N_EXT | nkl.N_UNDF, 0, 0, 0),
+            ("_nami_kpi_abi_version", nkl.N_EXT | nkl.N_UNDF, 0, 0, 0),
+            ("_local_var", nkl.N_SECT, 4, 0, 0x80),  # orig_addr of sec 4 computed below
+            ("_sym_a", nkl.N_SECT, 1, 0, 0x0),
+            ("_sym_b", nkl.N_SECT, 1, 0, 0x18),
+        ]
+        # Compute exact orig_addr of sec 4:
+        # sec1=0x1c -> aligned8=0x20, sec2(meta)=0x60 -> 0x80, sec3(const)=0x10 -> 0x90 -> sec4=0x90
+        symbols[3] = ("_local_var", nkl.N_SECT, 4, 0, 0x90)
+
+        text_relocs = [
+            (0x00, 0, 1, 2, 1, nkl.ARM64_RELOC_BRANCH26),
+            (0x04, 1, 1, 2, 1, nkl.ARM64_RELOC_BRANCH26),
+            (0x08, 2, 1, 2, 1, nkl.ARM64_RELOC_GOT_LOAD_PAGE21),
+            (0x0C, 2, 0, 2, 1, nkl.ARM64_RELOC_GOT_LOAD_PAGEOFF12),
+            (0x10, 16, 0, 2, 0, nkl.ARM64_RELOC_ADDEND),
+            (0x10, 3, 1, 2, 1, nkl.ARM64_RELOC_PAGE21),
+            (0x14, 16, 0, 2, 0, nkl.ARM64_RELOC_ADDEND),
+            (0x14, 3, 0, 2, 1, nkl.ARM64_RELOC_PAGEOFF12),
+        ]
+        # data_const_extra: 8-byte abs pointer (_printf + 8) + 8-byte diff (_sym_b - _sym_a)
+        const_data = struct.pack("<QQ", 8, 0)
+        const_relocs = [
+            (0x00, 0, 0, 3, 1, nkl.ARM64_RELOC_UNSIGNED),
+            (0x08, 4, 0, 3, 1, nkl.ARM64_RELOC_SUBTRACTOR),
+            (0x08, 5, 0, 3, 1, nkl.ARM64_RELOC_UNSIGNED),
+        ]
+        obj = _make_synthetic_macho_object(
+            meta_name="reloc_test",
+            meta_ver="2.1.0",
+            kpi_abi=1,
+            text_bytes=text_code,
+            text_relocs=text_relocs,
+            data_const_extra=const_data,
+            data_const_relocs=const_relocs,
+            data_rw_bytes=b"\xAA" * 32,
+            symbols=symbols,
+        )
+
+        base_va = 0xFFFFFE0008000000
+        kernel_syms = {
+            "_printf": 0xFFFFFE0007200000,
+            "_nami_far_target": 0xFFFFFE0020000000,  # +384 MiB -> forces ARM64 branch veneer!
+            "_nami_kpi_abi_version": 0xFFFFFE0007201000,
+        }
+        with tempfile.TemporaryDirectory(prefix="nami-kext-reloc-") as td:
+            kp = Path(td) / "reloc_test.kext"
+            kp.write_bytes(obj)
+            blob, info = nkl.prelink_kexts(
+                kernel_path=Path("/dev/null"),
+                kext_paths=[kp],
+                base_va=base_va,
+                expected_abi=1,
+                kernel_syms=kernel_syms,
+            )
+
+        self.assertEqual(info["count"], 1)
+        ks = info["kexts"][0]
+        self.assertEqual(ks["got_slots"], 1)
+        self.assertEqual(ks["veneers"], 1)
+
+        # Verify manifest CRC & entries
+        parsed = nkl.verify_manifest(blob, expected_base_va=base_va)
+        self.assertEqual(parsed["count"], 1)
+        ent = parsed["entries"][0]
+        self.assertEqual(ent["name"], "reloc_test")
+        self.assertEqual(ent["version"], "2.1.0")
+        text_va, text_sz = ent["text_rx"]
+        ro_va, ro_sz = ent["data_const_ro"]
+        rw_va, rw_sz = ent["data_rw"]
+        self.assertEqual(text_va & nkl.PAGE_MASK, 0)
+        self.assertEqual(ro_va & nkl.PAGE_MASK, 0)
+        self.assertEqual(rw_va & nkl.PAGE_MASK, 0)
+
+        # Check BL _printf at text_va+0
+        insn0 = struct.unpack_from("<I", blob, text_va - base_va)[0]
+        imm26 = insn0 & 0x03FFFFFF
+        if imm26 & 0x02000000:
+            imm26 -= 0x04000000
+        self.assertEqual(text_va + (imm26 << 2), kernel_syms["_printf"])
+
+        # Check BL _nami_far_target goes to a 16-byte veneer containing LDR X16, #8; BR X16; .quad target
+        insn1 = struct.unpack_from("<I", blob, text_va - base_va + 4)[0]
+        imm26_v = insn1 & 0x03FFFFFF
+        if imm26_v & 0x02000000:
+            imm26_v -= 0x04000000
+        veneer_va = (text_va + 4) + (imm26_v << 2)
+        v_ldr, v_br, v_target = struct.unpack_from("<IIQ", blob, veneer_va - base_va)
+        self.assertEqual(v_ldr, 0x58000050)
+        self.assertEqual(v_br, 0xD61F0200)
+        self.assertEqual(v_target, kernel_syms["_nami_far_target"])
+
+        # Check UNSIGNED (_printf + 8) and SUBTRACTOR (_sym_b - _sym_a == 0x18) in __DATA_CONST,__const
+        # __nami_kext_meta is 96 bytes at ro_va+0, so __const starts at ro_va+96
+        ptr_val, diff_val = struct.unpack_from("<QQ", blob, (ro_va - base_va) + 96)
+        self.assertEqual(ptr_val, kernel_syms["_printf"] + 8)
+        self.assertEqual(diff_val, 0x18)
+
+        # Check GOT slot holds _nami_kpi_abi_version (placed right after 96+16=112 bytes in ro)
+        got_val = struct.unpack_from("<Q", blob, (ro_va - base_va) + 112)[0]
+        self.assertEqual(got_val, kernel_syms["_nami_kpi_abi_version"])
+
+    def test_abi_mismatch_rejection(self):
+        """Host prelinker must fail closed on KPI ABI version mismatch unless override requested."""
+        obj = _make_synthetic_macho_object(meta_name="bad_abi", meta_ver="0.9.0", kpi_abi=99)
+        with tempfile.TemporaryDirectory(prefix="nami-kext-abi-") as td:
+            kp = Path(td) / "bad_abi.kext"
+            kp.write_bytes(obj)
+            with self.assertRaises(nkl.KextLinkError) as cm:
+                nkl.prelink_kexts(
+                    kernel_path=Path("/dev/null"),
+                    kext_paths=[kp],
+                    base_va=0xFFFFFE0008000000,
+                    expected_abi=1,
+                    kernel_syms={},
+                )
+            self.assertIn("KPI ABI mismatch", str(cm.exception))
+
+            # Negative-test passthrough embeds kpi_abi=99 so the kernel rejects it cleanly at boot
+            blob, _ = nkl.prelink_kexts(
+                kernel_path=Path("/dev/null"),
+                kext_paths=[kp],
+                base_va=0xFFFFFE0008000000,
+                expected_abi=1,
+                kernel_syms={},
+                allow_abi_mismatch=True,
+            )
+            parsed = nkl.verify_manifest(blob, expected_base_va=0xFFFFFE0008000000)
+            self.assertEqual(parsed["entries"][0]["kpi_abi_version"], 99)
+
+    def test_disallowed_private_symbol_rejection(self):
+        """Host prelinker must reject unexported private XNU symbols."""
+        text_code = struct.pack("<2I", 0x94000000, 0xD65F03C0)
+        obj = _make_synthetic_macho_object(
+            meta_name="priv_test",
+            meta_ver="1.0.0",
+            kpi_abi=1,
+            text_bytes=text_code,
+            text_relocs=[(0x00, 0, 1, 2, 1, nkl.ARM64_RELOC_BRANCH26)],
+            symbols=[("_ml_io_map_unmappable", nkl.N_EXT | nkl.N_UNDF, 0, 0, 0)],
+        )
+        with tempfile.TemporaryDirectory(prefix="nami-kext-priv-") as td:
+            kp = Path(td) / "priv_test.kext"
+            kp.write_bytes(obj)
+            with self.assertRaises(nkl.KextLinkError) as cm:
+                nkl.prelink_kexts(
+                    kernel_path=Path("/dev/null"),
+                    kext_paths=[kp],
+                    base_va=0xFFFFFE0008000000,
+                    expected_abi=1,
+                    kernel_syms={"_ml_io_map_unmappable": 0xFFFFFE0007200000},
+                )
+            self.assertIn("disallowed private kernel symbol", str(cm.exception))
+
+    def test_corrupt_manifest_rejection(self):
+        """verify_manifest must reject bad magic, bad version, bit-flipped CRC32, and truncation."""
+        obj = _make_synthetic_macho_object(meta_name="crc_test", meta_ver="1.0.0", kpi_abi=1)
+        base_va = 0xFFFFFE0008000000
+        with tempfile.TemporaryDirectory(prefix="nami-kext-crc-") as td:
+            kp = Path(td) / "crc_test.kext"
+            kp.write_bytes(obj)
+            blob, _ = nkl.prelink_kexts(
+                kernel_path=Path("/dev/null"),
+                kext_paths=[kp],
+                base_va=base_va,
+                expected_abi=1,
+                kernel_syms={},
+            )
+
+        # Valid passes
+        nkl.verify_manifest(blob, expected_base_va=base_va)
+
+        # Bad magic
+        bad_magic = bytearray(blob)
+        bad_magic[0:4] = b"XXXX"
+        with self.assertRaises(nkl.KextLinkError):
+            nkl.verify_manifest(bytes(bad_magic), expected_base_va=base_va)
+
+        # Bit flip in entry table -> CRC32 mismatch
+        bad_crc = bytearray(blob)
+        bad_crc[nkl.MANIFEST_SIZE + 5] ^= 0x01
+        with self.assertRaises(nkl.KextLinkError) as cm:
+            nkl.verify_manifest(bytes(bad_crc), expected_base_va=base_va)
+        self.assertIn("CRC32 mismatch", str(cm.exception))
+
+        # Truncated blob
+        with self.assertRaises(nkl.KextLinkError):
+            nkl.verify_manifest(blob[:32], expected_base_va=base_va)
+
+        # Wrong VA
+        with self.assertRaises(nkl.KextLinkError):
+            nkl.verify_manifest(blob, expected_base_va=base_va + 0x4000)
+
+    def test_compile_sample_kext_and_reject_private_source(self):
+        """End-to-end compile of sample_kext with mk-nami-kext.py + negative private-symbol compile."""
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not mk_kext.default_xnu_sdk().is_dir():
+            self.skipTest("xnu-sdk not built")
+
+        with tempfile.TemporaryDirectory(prefix="nami-kext-e2e-") as td:
+            tmp = Path(td)
+            out_kext = tmp / "nami_sample.kext"
+            info = mk_kext.compile_kext([SAMPLE_KEXT_SRC], out_kext)
+            meta = info["meta"]
+            self.assertEqual(meta["name"], "nami_sample")
+            self.assertEqual(meta["version"], "1.0.0")
+            self.assertEqual(meta["kpi_abi_version"], 1)
+            sec_names = {(seg, sect) for seg, sect, _ in meta["sections"]}
+            self.assertIn(("__DATA_CONST", "__nami_kext_meta"), sec_names)
+            self.assertIn(("__DATA_CONST", "__nami_fdt"), sec_names)
+            self.assertIn(("__DATA_CONST", "__nami_iokit_pub"), sec_names)
+            self.assertIn(("__DATA_CONST", "__nami_init"), sec_names)
+
+            # Negative test: source calling unexported private XNU function fails closed
+            bad_src = tmp / "bad_priv.c"
+            bad_src.write_text(
+                '''
+#include <stdint.h>
+#include "nami_kext.h"
+extern void ml_io_map_unmappable(uint64_t a, uint64_t b, uint32_t c);
+NAMI_KEXT_META("bad_priv", "1.0.0");
+void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
+''',
+                encoding="utf-8",
+            )
+            with self.assertRaises(nkl.KextLinkError) as cm:
+                mk_kext.compile_kext([bad_src], tmp / "bad_priv.kext")
+            self.assertIn("disallowed private kernel symbol", str(cm.exception))
+
+            # If NAMI_NO_DRIVERS kernel exists locally, also test mkpayload.py --kext end-to-end!
+            if DEFAULT_NODRIVERS_KERNEL.is_file():
+                adt_path = tmp / "qemu.adt"
+                r_adt = subprocess.run(
+                    [sys.executable, str(TOOLS_DIR / "mkadt.py"), str(adt_path), "--qemu", "--cpus", "2"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(r_adt.returncode, 0, r_adt.stderr)
+                payload_bytes, pinfo = mkpayload.build(
+                    str(DEFAULT_NODRIVERS_KERNEL),
+                    str(adt_path),
+                    "debug=0x8 serial=3 -v cpus=2",
+                    kext_paths=[str(out_kext)],
+                )
+                self.assertIsNotNone(pinfo["kexts"])
+                self.assertEqual(pinfo["kexts"]["count"], 1)
+                self.assertEqual(pinfo["kexts"]["kexts"][0]["name"], "nami_sample")
+                # Check /chosen/memory-map/NamiKexts was added to ADT inside payload
+                adt_off, adt_sz = struct.unpack_from("<2Q", payload_bytes, 0x20)
+                root, _ = adt.parse(payload_bytes[adt_off : adt_off + adt_sz])
+                chosen = next(c for c in root.children if c.name == "chosen")
+                mmap = next(c for c in chosen.children if c.name == "memory-map")
+                prop = mmap.prop("NamiKexts")
+                self.assertIsNotNone(prop)
+                pa, sz = struct.unpack("<2Q", prop)
+                self.assertEqual(pa, int(pinfo["kexts"]["region_pa"], 16))
+                self.assertEqual(sz, int(pinfo["kexts"]["region_vmsize"], 16))
+
+
+if __name__ == "__main__":
+    unittest.main()

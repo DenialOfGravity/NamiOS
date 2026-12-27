@@ -789,3 +789,316 @@ def test_multi_device_starter_packs_and_twrp_guard(tmp_path: Path):
         assert "Google Pixel 4a (sunfish)" in ub
         assert '"$DEV_PROP" != "sunfish"' in ub
         assert "redfin" not in ub
+
+
+# ---- 10. SYS-29 drop-in kext pipeline tests ----
+
+
+def _make_synthetic_kext(
+    path: Path,
+    *,
+    name: str = "mock_drv",
+    version: str = "1.2.3",
+    kpi_abi: int = 1,
+    undef_symbol: str | None = None,
+) -> Path:
+    """Create a minimal valid ARM64 Mach-O relocatable .kext with NAMI_KEXT_META."""
+    import importlib.util
+
+    link_py = REPO_ROOT / "tools" / "nami-kext-link.py"
+    spec = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+    assert spec and spec.loader
+    nkl = sys.modules.get("nami_kext_link") or importlib.util.module_from_spec(spec)
+    if "nami_kext_link" not in sys.modules:
+        sys.modules["nami_kext_link"] = nkl
+        spec.loader.exec_module(nkl)
+
+    text_bytes = struct.pack("<2I", 0x94000000 if undef_symbol else 0xD503201F, 0xD65F03C0)
+    meta_blob = struct.pack(
+        nkl.META_FMT,
+        nkl.NAMI_KEXT_MAGIC,
+        nkl.NAMI_KEXT_META_VERSION,
+        kpi_abi,
+        0,
+        0,
+        nkl._encode_fixed_cstr(name, nkl.NAMI_KEXT_NAME_MAX),
+        nkl._encode_fixed_cstr(version, nkl.NAMI_KEXT_VERSION_MAX),
+    )
+
+    nsects = 2
+    seg_cmd_size = 72 + 80 * nsects
+    symtab_cmd_size = 24
+    sizeofcmds = seg_cmd_size + symtab_cmd_size
+    data_start = 32 + sizeofcmds
+
+    text_off = data_start
+    meta_off = text_off + len(text_bytes)
+    reloc_off = meta_off + len(meta_blob)
+
+    relocs = bytearray()
+    nreloc = 0
+    syms = []
+    if undef_symbol:
+        word = (0 & 0xFFFFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (nkl.ARM64_RELOC_BRANCH26 << 28)
+        relocs += struct.pack("<II", 0, word)
+        nreloc = 1
+        syms.append((undef_symbol, nkl.N_EXT | nkl.N_UNDF, 0, 0, 0))
+
+    strtab = bytearray(b"\x00")
+    symtab = bytearray()
+    for sname, n_type, n_sect, n_desc, n_value in syms:
+        strx = len(strtab)
+        strtab += sname.encode("utf-8") + b"\x00"
+        symtab += struct.pack("<IBBHQ", strx, n_type, n_sect, n_desc, n_value)
+
+    symoff = reloc_off + len(relocs)
+    stroff = symoff + len(symtab)
+
+    hdr = struct.pack("<8I", nkl.MH_MAGIC_64, nkl.CPU_TYPE_ARM64, 0, 1, 2, sizeofcmds, 0, 0)
+    seg_cmd = struct.pack(
+        "<II16sQQQQIIII",
+        nkl.LC_SEGMENT_64,
+        seg_cmd_size,
+        b"",
+        0,
+        len(text_bytes) + len(meta_blob),
+        data_start,
+        len(text_bytes) + len(meta_blob),
+        7,
+        7,
+        nsects,
+        0,
+    )
+    sect1 = struct.pack(
+        "<16s16sQQIIIIIIII",
+        b"__text".ljust(16, b"\x00"),
+        b"__TEXT".ljust(16, b"\x00"),
+        0,
+        len(text_bytes),
+        text_off,
+        2,
+        reloc_off if nreloc else 0,
+        nreloc,
+        0x80000400,
+        0,
+        0,
+        0,
+    )
+    sect2 = struct.pack(
+        "<16s16sQQIIIIIIII",
+        b"__nami_kext_meta".ljust(16, b"\x00"),
+        b"__DATA_CONST".ljust(16, b"\x00"),
+        len(text_bytes),
+        len(meta_blob),
+        meta_off,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    symtab_cmd = struct.pack("<IIIIII", nkl.LC_SYMTAB, symtab_cmd_size, symoff, len(syms), stroff, len(strtab))
+    path.write_bytes(hdr + seg_cmd + sect1 + sect2 + symtab_cmd + text_bytes + meta_blob + relocs + symtab + strtab)
+    return path
+
+
+def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path:
+    """Minimal ARM64 Mach-O kernel with __TEXT, LC_UNIXTHREAD, and LC_SYMTAB + ABI symbol."""
+    page = 0x4000
+    vmaddr = 0xFFFFFE0008000000
+    entry_pc = vmaddr + 0x1000
+    abi_va = vmaddr + 0x2000
+
+    syms = [
+        ("_nami_kext_kernel_kpi_abi_version", 0x0F, 1, 0, abi_va),
+        ("_printf", 0x0F, 1, 0, vmaddr + 0x1100),
+        ("_ml_io_map_unmappable", 0x0F, 1, 0, vmaddr + 0x1200),
+    ]
+    strtab = bytearray(b"\x00")
+    symtab = bytearray()
+    for name, n_type, n_sect, n_desc, n_value in syms:
+        strx = len(strtab)
+        strtab += name.encode("utf-8") + b"\x00"
+        symtab += struct.pack("<IBBHQ", strx, n_type, n_sect, n_desc, n_value)
+
+    symoff = page
+    stroff = symoff + len(symtab)
+
+    seg_cmd = struct.pack(
+        "<II16sQQQQIIII",
+        0x19,
+        72,
+        b"__TEXT".ljust(16, b"\x00"),
+        vmaddr,
+        page,
+        0,
+        page,
+        5,
+        5,
+        0,
+        0,
+    )
+    regs = [0] * 34
+    regs[32] = entry_pc
+    thread_cmd = struct.pack("<IIII", 0x5, 16 + 34 * 8, 6, 68) + struct.pack("<34Q", *regs)
+    symtab_cmd = struct.pack("<IIIIII", 0x02, 24, symoff, len(syms), stroff, len(strtab))
+    cmds = seg_cmd + thread_cmd + symtab_cmd
+    mach_hdr = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 3, len(cmds), 0, 0)
+
+    blob = bytearray(page)
+    blob[: len(mach_hdr)] = mach_hdr
+    blob[len(mach_hdr) : len(mach_hdr) + len(cmds)] = cmds
+    struct.pack_into("<I", blob, abi_va - vmaddr, kpi_abi)
+    path.write_bytes(bytes(blob) + bytes(symtab) + bytes(strtab))
+    return path
+
+
+def test_sys29_scanner_classifies_dropin_kexts(tmp_path: Path):
+    inp = tmp_path / "inputs"
+    inp.mkdir()
+    _make_synthetic_kext(inp / "mock_panel.kext", name="mock_panel", version="1.0.0", kpi_abi=1)
+    (inp / "corrupt.kext").write_bytes(b"NOT_A_MACHO")
+
+    report = scan_inputs(input_dir=inp, pf27_dir=tmp_path / "no-pf27", work_dir=tmp_path)
+    slots = {s["id"]: s for s in report["slots"]}
+    assert slots["kexts"]["status"] == "ready"
+    assert len(slots["kexts"]["artifacts"]) == 1
+    art = slots["kexts"]["artifacts"][0]
+    assert art["details"]["name"] == "mock_panel"
+    assert art["details"]["kpi_abi_version"] == 1
+    assert any(u["kind"] == "invalid_kext" for u in report["unrecognized"])
+
+
+def test_sys29_build_boot_image_with_kext_and_abi_rejection(tmp_path: Path):
+    kern = _make_minimal_macho_kernel_with_symtab(tmp_path / "kernel.development.nami", kpi_abi=1)
+    shim = tmp_path / "shim-Image.lz4"
+    shim.write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 1024)
+    d421_adt = _make_minimal_d421ap_adt(tmp_path / "d421ap.adt")
+    gpufw = tmp_path / "gpufw"
+    gpufw.mkdir()
+    for fn in GPU_BOOT_FW_FILES:
+        (gpufw / fn).write_bytes(b"FW" + fn.encode() + b"\x00" * 64)
+
+    good_kext = _make_synthetic_kext(tmp_path / "good.kext", name="good_drv", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
+    bad_abi_kext = _make_synthetic_kext(tmp_path / "bad_abi.kext", name="bad_abi", version="2.0.0", kpi_abi=99)
+    priv_kext = _make_synthetic_kext(tmp_path / "priv.kext", name="priv_drv", version="1.0.0", kpi_abi=1, undef_symbol="_ml_io_map_unmappable")
+
+    cmdline = build_cmdline("userdata", enable_touchid=False)
+
+    # 1. Valid drop-in kext bundles cleanly into boot.img with /chosen/memory-map/NamiKexts
+    boot_out = tmp_path / "boot-with-kext.img"
+    binfo = build_boot_image(
+        kernel_path=kern,
+        shim_lz4_path=shim,
+        d421ap_adt_path=d421_adt,
+        gpufw_dir=gpufw,
+        output_boot_img=boot_out,
+        cmdline=cmdline,
+        enable_touchid=False,
+        kext_paths=[good_kext],
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    assert boot_out.is_file()
+    assert len(binfo["kexts"]) == 1
+    assert binfo["kexts"][0]["name"] == "good_drv"
+
+    # Unpack boot.img ramdisk payload and confirm NAMIKEXT manifest + ADT NamiKexts entry exist
+    mkb_unpack = REPO_ROOT / "tools" / "agent" / "vendor" / "mkbootimg" / "unpack_bootimg.py"
+    unpacked = tmp_path / "unpacked"
+    subprocess.run(
+        [sys.executable, str(mkb_unpack), "--boot_img", str(boot_out), "--out", str(unpacked)],
+        check=True,
+        capture_output=True,
+    )
+    pay = (unpacked / "ramdisk").read_bytes()
+    assert pay[:8] == b"SWEETXNU"
+    adt_off, adt_sz = struct.unpack_from("<2Q", pay, 0x20)
+    assert b"NamiKexts" in pay[adt_off : adt_off + adt_sz]
+    assert b"NAMIKEXT" in pay
+
+    # 2. ABI-mismatched kext is rejected before mkpayload runs
+    with pytest.raises(InstallerError, match="KPI ABI mismatch"):
+        build_boot_image(
+            kernel_path=kern,
+            shim_lz4_path=shim,
+            d421ap_adt_path=d421_adt,
+            gpufw_dir=gpufw,
+            output_boot_img=tmp_path / "boot-bad-abi.img",
+            cmdline=cmdline,
+            enable_touchid=False,
+            kext_paths=[bad_abi_kext],
+            repo_root=REPO_ROOT,
+            log=lambda _: None,
+        )
+
+    # 3. Private XNU symbol kext is rejected before mkpayload runs
+    with pytest.raises(InstallerError, match="disallowed private kernel symbol"):
+        build_boot_image(
+            kernel_path=kern,
+            shim_lz4_path=shim,
+            d421ap_adt_path=d421_adt,
+            gpufw_dir=gpufw,
+            output_boot_img=tmp_path / "boot-priv.img",
+            cmdline=cmdline,
+            enable_touchid=False,
+            kext_paths=[priv_kext],
+            repo_root=REPO_ROOT,
+            log=lambda _: None,
+        )
+
+
+def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path):
+    from installer.oss_pack import find_staged_kext_sdk, find_staged_kexts, pack_oss_bundle
+
+    # Synthetic local PF27 tree with minimal OSS builds
+    pf = tmp_path / "pf27"
+    (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami")
+    (pf / "builds" / "shim" / "s1").mkdir(parents=True)
+    (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x00" * 64)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle" / "NamiMetal").write_bytes(b"HM")
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver").mkdir(parents=True)
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver" / "RedwoodAudio").write_bytes(b"RA")
+
+    kdir = tmp_path / "my-kexts"
+    kdir.mkdir()
+    _make_synthetic_kext(kdir / "sample_drv.kext", name="sample_drv", version="1.0.0", kpi_abi=1)
+
+    out_tar = tmp_path / "namios-oss-kexts.tar.gz"
+    res = pack_oss_bundle(
+        output_path=out_tar,
+        repo_root=REPO_ROOT,
+        pf27_dir=pf,
+        include_host_pacstrip=False,
+        kernel_override=kern,
+        kexts_dir=kdir,
+        include_kext_sdk=True,
+        log=lambda _: None,
+    )
+    assert out_tar.is_file()
+    assert res["file_count"] > 5
+
+    stage = resolve_oss_bundle(
+        [{"kind": "oss_tar", "path": str(out_tar)}],
+        work_dir=tmp_path / "stage",
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    staged_kexts = find_staged_kexts(stage)
+    assert [p.name for p in staged_kexts] == ["sample_drv.kext"]
+    sdk = find_staged_kext_sdk(stage)
+    assert sdk is not None
+    assert (sdk / "kpi-exports.txt").is_file()
+    assert (sdk / "include" / "nami" / "core" / "nami_kext.h").is_file()
+
+    # Verify CLI flags parse cleanly
+    args = build_parser().parse_args(["build", "--kexts", str(kdir), "--kext", str(kdir / "sample_drv.kext")])
+    assert args.kexts == str(kdir)
+    assert args.kext == [str(kdir / "sample_drv.kext")]
+    pargs = build_parser().parse_args(["pack-oss", "--generic-kernel", str(kern), "--kexts-dir", str(kdir), "--include-kext-sdk"])
+    assert pargs.include_kext_sdk is True
+    assert pargs.kexts_dir == str(kdir)

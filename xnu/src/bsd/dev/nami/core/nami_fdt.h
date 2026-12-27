@@ -252,6 +252,7 @@ _Static_assert(sizeof(struct nami_fdt_early_entry) == 32,
 		.register_fn = (fn_v), \
 		.pad         = { 0, 0 }, \
 	}
+#define NAMI_FDT_RESOLVER_ENTRY(name_v, fn_v) NAMI_FDT_EARLY_RESOLVER(name_v, fn_v)
 #endif /* KERNEL */
 
 #ifdef __cplusplus

@@ -27,7 +27,7 @@ None of it is in `state/redfin.toml` (`state diff` lists part of it as unexpecte
 |---|---|---|
 | `/System/Library/VideoDecoders/ExampleIPB.videodecoder` (= `/var/local/lib/vtvenus.dylib`) | hardware decoder plug-in | works, in use by `videocodecd`: verified (userland) |
 | `/System/Library/VideoEncoders/ExampleIPB.videoencoder` (= `/var/local/lib/vtvenc.dylib`) | hardware encoder plug-in | loaded by `videocodecd`, instances are created; no frame seen encoded today |
-| `/var/local/lib/SweetCamera.dylib` | the camera behind `cameracaptured` | off: missing from `kern.sweet_exec_inject`. Loaded for a minute it gives iOS a back and a front camera with 10 and 6 formats: verified (userland). Preview and photo not tried |
+| `/var/local/lib/SweetCamera.dylib` | the camera behind `cameracaptured` | off: missing from `nami.sec.exec_inject`. Loaded for a minute it gives iOS a back and a front camera with 10 and 6 formats: verified (userland). Preview and photo not tried |
 | `/var/local/fw/camera-imx{355,363,481}.{tab,isp}` | sensor tables | staged |
 | `/var/local/bin/{camera_test,camera_avtest,venusc,vtenc_test}` | test tools | `camera_avtest` works |
 
@@ -62,7 +62,7 @@ Two kernel faults spoiled video in apps while the same plug-ins were exact insid
 
 | Fault | Effect | Fix |
 |---|---|---|
-| A surface's mach port held no use count | 3 to 10 of 180 decoded pictures were replaced by a later one | `SweetSurfaceSendRight` (`kern.sweet_surf_inuse` +16: as before) |
+| A surface's mach port held no use count | 3 to 10 of 180 decoded pictures were replaced by a later one | `SweetSurfaceSendRight` (`nami.display.surf_inuse` +16: as before) |
 | The scaler put YUV and scaled pictures one pixel right | encoder input at 27 dB; no HEVC picture equal | preload 5 across; 1:1 NV12 is copied by the processor |
 
 Checked with the plug-ins built from git, by the route apps use (`videocodecd`), on r27-sys04-2:
@@ -123,8 +123,8 @@ decode H.264/HEVC on Venus, with the torch still working.
 1. The owner has no copy of the 2026-12-20 camera source for now (2026-12-25). Rebuild it from ios-redfin 96c45b3 plus the
    27 functions listed under "How hard is rebuilding", until the comparison with the phone's binary shows no difference that
    is not explained. Before that, try preview and a photo with the old binary.
-2. With source in git: add `SweetCamera.dylib cameracaptured` to the default of `kern.sweet_exec_inject`
-   (`xnu/src/bsd/dev/sweet_exec_inject.c`). To try it before that, set the sysctl through `pa27 sh` and restart
+2. With source in git: add `SweetCamera.dylib cameracaptured` to the default of `nami.sec.exec_inject`
+   (`xnu/src/bsd/dev/nami/core/nami_exec_inject.c`). To try it before that, set the sysctl through `pa27 sh` and restart
    `cameracaptured`; `pa27 state set` refuses the `;` in the value.
 3. Camera app: preview and photo on both cameras, then video recording (needs the encoder), torch still working.
 4. Check the encoder built from this branch with `vtenc_test`.

@@ -273,6 +273,7 @@ build_ios27-userland() {
 	mkdir -p "$U/System/Library/VideoDecoders" "$U/System/Library/VideoEncoders"
 	install -m755 phone/video/out/ExampleIPB.videodecoder "$U/System/Library/VideoDecoders/ExampleIPB.videodecoder"
 	install -m755 phone/video/out/ExampleIPB.videoencoder "$U/System/Library/VideoEncoders/ExampleIPB.videoencoder"
+	install -m755 phone/camera/out/NamiCamera.dylib "$U/var/local/lib/NamiCamera.dylib"
 	# SYS-03: the iOS 16 on-phone debugging tools (phone/tools: sweetmon, sweettrace, namictl, pvm, tsample, ...,
 	# toybox-full). A name that is also a pinned bootstrap import below keeps the pinned binary (it is overwritten).
 	bash phone/tools/build.sh || return 1

@@ -938,3 +938,50 @@ int fdt_find_pmic_volup(uintptr_t fdt, struct fdt_volup_info *out)
 	fdt_walk(fdt, visit_volup_ctrl, &cctx);
 	return cctx.found;
 }
+
+int fdt_psci_is_hvc(uintptr_t fdt)
+{
+	uintptr_t p, end, strings, str_end;
+	if (!fdt_bounds(fdt, &p, &end, &strings, &str_end))
+		return 0;
+	int depth = 0, in_psci = 0;
+
+	while (p + 4 <= end) {
+		uint32_t tok = be32(p);
+		p += 4;
+		switch (tok) {
+		case FDT_BEGIN_NODE: {
+			uintptr_t name = p;
+			depth++;
+			in_psci = (depth == 2 && (streq_dev(name, end, "psci") ||
+						  strprefix_dev(name, end, "psci@")));
+			p = align4(skip_str_bounded(p, end));
+			break;
+		}
+		case FDT_END_NODE:
+			if (in_psci)
+				return 0;
+			if (depth > 0)
+				depth--;
+			break;
+		case FDT_PROP: {
+			if (p + 8 > end)
+				return 0;
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (len > end - val)
+				return 0;
+			if (in_psci && nameoff < str_end - strings &&
+			    streq_dev(strings + nameoff, str_end, "method"))
+				return strlist_has(val, len, "hvc");
+			p = align4(val + len);
+			break;
+		}
+		case FDT_NOP:
+			break;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}

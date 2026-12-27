@@ -45,8 +45,14 @@ FB_W, FB_H, FB_STRIDE = 1080, 2340, 1080 * 4
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
 VTIMER_INTID = 19
-# QEMU virt (-M virt,gic-version=3 -cpu cortex-a76): GICD/GICR and the generic timer's CNTFRQ
+# QEMU virt (-M virt,gic-version=3 -cpu cortex-a76 -m 2048): RAM is 0x40000000..0xc0000000.
+# QEMU places DTB, shim Image, and initrd below 0x60000000; XNU takes 0x60000000..0xb0000000
+# (1280 MiB), leaving 0xb0000000..0xc0000000 for pram (+4 MiB) and shim ramlog stash.
+QEMU_PHYS_BASE = 0x60000000
+QEMU_MEM_SIZE = 0x50000000
+QEMU_PRAM_PA = 0xb0400000
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
+QEMU_PL011, QEMU_PL011_SIZE = 0x09000000, 0x1000
 QEMU_VTIMER_INTID = 27
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
@@ -888,7 +894,7 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_s
 
 
 def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlight=None, gamut=None, mesa=None,
-          pixel5_buttons=None, adt_path=None, device=None, device_data=None, haptics=None):
+          pixel5_buttons=None, adt_path=None, device=None, device_data=None, haptics=None, qemu_cpus=4):
     """Build an Apple Device Tree for NamiOS.
 
     When `device` or `device_data` is provided (declarative mode, SYS-18), [ios], [display], [buttons],
@@ -960,11 +966,44 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     else:
         eff_buttons = pixel5_buttons
 
-    phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
+    if qemu:
+        phys_base, mem_size = QEMU_PHYS_BASE, QEMU_MEM_SIZE
+    else:
+        phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
     seed = seed if seed is not None else os.urandom(256)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
+
+    chosen_children = [node('memory-map', [ph()]),
+        # libimage4 (cryptexd on iOS 27) requires /chosen/manifest-properties.
+        node('manifest-properties', [
+            ph(),
+            ('CHIP', u32(persona['chip_id'])),
+            ('BORD', u32(persona['board_id'])),
+            ('ECID', u64(SWEET_ECID)),
+            ('CPRO', u32(0)),
+            ('CSEC', u32(1)),
+            ('SDOM', u32(1)),
+            ('EPRO', u32(0)),
+            ('ESEC', u32(1)),
+            ('BNCH', BOOT_MANIFEST_HASH),
+        ]),
+        # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
+        # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel
+        # debugger, dtrace, nvram), lp-sip1: unauthenticated (unsealed) root.
+        # The iOS shared cache is in no trust cache, so dyld can only map it
+        # with CSR_ALLOW_UNRESTRICTED_FS (vm_unix.c shared region checks).
+        node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])]
+    if qemu:
+        # Minimal generic board metadata with zero hardware PAs/IRQs/streams (SYS-24).
+        chosen_children.append(node('nami-board', [
+            ph(),
+            ('codename', cstr('qemu-virt')),
+            ('model', cstr('QEMU ARM Virtual Machine')),
+            ('soc', cstr('qemu-virt')),
+            ('default-boot-args', cstr('')),
+        ]))
 
     chosen = node('chosen', [
         ph(),
@@ -1017,34 +1056,14 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),
         # xnu-12377 ml_unsafe_kernel_text_init() asserts if /chosen/kernel-ctrr-to-be-enabled is absent.
         ('kernel-ctrr-to-be-enabled', u32(0)),
-    ], [node('memory-map', [ph()]),
-        # libimage4 (cryptexd on iOS 27) requires /chosen/manifest-properties.
-        node('manifest-properties', [
-            ph(),
-            ('CHIP', u32(persona['chip_id'])),
-            ('BORD', u32(persona['board_id'])),
-            ('ECID', u64(SWEET_ECID)),
-            ('CPRO', u32(0)),
-            ('CSEC', u32(1)),
-            ('SDOM', u32(1)),
-            ('EPRO', u32(0)),
-            ('ESEC', u32(1)),
-            ('BNCH', BOOT_MANIFEST_HASH),
-        ]),
-        # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
-        # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel
-        # debugger, dtrace, nvram), lp-sip1: unauthenticated (unsealed) root.
-        # The iOS shared cache is in no trust cache, so dyld can only map it
-        # with CSR_ALLOW_UNRESTRICTED_FS (vm_unix.c shared region checks).
-        node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
+    ], chosen_children)
 
     # SMP / AMP: all cores in physical-core order.
     # The kernel uses __ARM_AMP__ with MAX_CPU_CLUSTERS 2 and reads each CPU's
     # cluster-type ('E' or 'P', or 0 for 1-cluster SMP) from here (populated from
     # devices/<codename>/device.toml cpu_clusters or amp_first_p, or live FDT).
     # Boot-args cpus=N, sweetamp=0, and sweetampp=N can still override at boot.
-    # QEMU retains its original single-CPU tree: its MPIDRs differ.
-    ncpus = 1 if qemu else int(dev_tbl.get('cpus', 8))
+    ncpus = max(1, int(qemu_cpus)) if qemu else int(dev_tbl.get('cpus', 8))
     ctypes = [0] * ncpus if (qemu or not dev_tbl) else resolve_cpu_cluster_types(cfg_data, ncpus=ncpus)
     mpidrs = dev_tbl.get('cpu_mpidrs') if (not qemu and dev_tbl) else None
     if mpidrs is not None and (not isinstance(mpidrs, (list, tuple)) or len(mpidrs) != ncpus):
@@ -1052,7 +1071,10 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     cpu_nodes = []
     for core in range(ncpus):
         ctype = ctypes[core]
-        mpidr_val = int(mpidrs[core]) if mpidrs is not None else (core << 8)
+        if qemu:
+            mpidr_val = core
+        else:
+            mpidr_val = int(mpidrs[core]) if mpidrs is not None else (core << 8)
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
@@ -1085,16 +1107,16 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         ('virtual-timer-intid', u32(vtimer)),
         ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
     ])
-    arm_io = node('arm-io', [
-        ph(),
-        ('device_type', cstr('sweet-io')),
-        ('compatible', cstr('sweet-io') + cstr('arm-io')),
-        # Curated SoC generation (e.g. H12 for D421AP); queried by SpringBoard/backboardd via copyDeviceTreeProperty.
-        ('soc-generation', cstr(persona['soc_generation'])),
-        ('#address-cells', u32(2)),
-        ('#size-cells', u32(2)),
-        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
-    ], [gic,
+    uart0_ph = next(phandle) if qemu else None
+    arm_io_children = [gic]
+    if qemu:
+        arm_io_children.append(node('uart0', [
+            ('AAPL,phandle', u32(uart0_ph)),
+            ('compatible', cstr('arm,pl011')),
+            ('device_type', cstr('serial')),
+            ('reg', u64(QEMU_PL011 - SOC_BASE, QEMU_PL011_SIZE)),
+        ]))
+    arm_io_children += [
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu and
         # otherwise crashes trying to set the PMU boot stage (customer builds
         # ignore the -wdt_no_pmu boot-arg).
@@ -1113,8 +1135,22 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(persona['canvas_width'])),
             ('canvas-height', u32(persona['canvas_height'])),
-        ])] + ([isp_node(ph, rear=cam_rear, front=cam_front)] if want_camera else []) +
-       ([mesa_node(ph, mesa_type=mesa_type)] if want_mesa else []))
+        ])]
+    if want_camera:
+        arm_io_children.append(isp_node(ph, rear=cam_rear, front=cam_front))
+    if want_mesa:
+        arm_io_children.append(mesa_node(ph, mesa_type=mesa_type))
+
+    arm_io = node('arm-io', [
+        ph(),
+        ('device_type', cstr('sweet-io')),
+        ('compatible', cstr('sweet-io') + cstr('arm-io')),
+        # Curated SoC generation (e.g. H12 for D421AP); queried by SpringBoard/backboardd via copyDeviceTreeProperty.
+        ('soc-generation', cstr(persona['soc_generation'])),
+        ('#address-cells', u32(2)),
+        ('#size-cells', u32(2)),
+        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
+    ], arm_io_children)
 
     fbcon = node('sweet-fbcon', [
         ph(),
@@ -1126,7 +1162,8 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
 
     # iBoot's panic region (pe_init.c check_for_panic_log): RAM above XNU's range
     # (which ends at 0x27ec00000 on redfin since 1033) and below the console mirror at 0x27f200000.
-    pram = node('pram', [ph(), ('reg', struct.pack('<2Q', PANIC_LOG_PA, PANIC_LOG_SIZE))])
+    pram_pa = QEMU_PRAM_PA if qemu else PANIC_LOG_PA
+    pram = node('pram', [ph(), ('reg', struct.pack('<2Q', pram_pa, PANIC_LOG_SIZE))])
 
     # bsd/dev/nami/qcom/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
     ufs = node('sweet-ufs', [
@@ -1139,7 +1176,10 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     # An absent pmap-max-asids property selects XNU's own MAX_ASIDS default.
     # No effaceable storage: keybagd then reads /private/var/keybags/systembag.kb
     # as a plain plist instead of decrypting it with the effaceable key.
-    defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
+    defaults_props = [ph(), ('no-effaceable-storage', u32(1))]
+    if uart0_ph is not None:
+        defaults_props.append(('serial-device', u32(uart0_ph)))
+    defaults = node('defaults', defaults_props)
 
     # MobileGestalt HomeButtonType = IODeviceTree:/buttons home-button-type
     # (D421AP: 2, no Home button; absent = 0 = Home-button device).
@@ -1183,6 +1223,12 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
 
     # Root identity from curated [ios] persona (compatible[0] = hw.model/hw.target, model = hw.machine/hw.product).
     # 'xiaomi,sweet' / 'google,flame' stay for NamiPlatformExpert matching.
+    root_children = [chosen, defaults, cpus, arm_io]
+    if not qemu:
+        root_children.append(fbcon)
+    root_children.append(buttons)
+    root_children += product
+    root_children += [pram] if qemu else [ufs, pram]
     root = node('device-tree', [
         ph(),
         ('compatible', cstr(persona['compat_class']) + cstr(persona['product']) + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')),
@@ -1192,7 +1238,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs, pram]))
+    ], root_children)
     if eff_buttons is not False and product_props:
         apply_pixel5_buttons(root, eff_buttons if isinstance(eff_buttons, (str, dict)) else None)
     return root
@@ -1231,6 +1277,10 @@ if __name__ == '__main__':
             btn_spec = sys.argv[i + 1]
         else:
             btn_spec = True
+    qemu_cpus = 4
+    if '--cpus' in sys.argv:
+        i = sys.argv.index('--cpus')
+        qemu_cpus = int(sys.argv[i + 1])
     root = build(
         qemu='--qemu' in sys.argv,
         highmem='--highmem' in sys.argv,
@@ -1243,6 +1293,7 @@ if __name__ == '__main__':
         pixel5_buttons=btn_spec,
         adt_path=adt_path,
         device=dev_name,
+        qemu_cpus=qemu_cpus,
     )
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)

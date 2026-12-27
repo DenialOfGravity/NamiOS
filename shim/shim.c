@@ -447,6 +447,10 @@ static void save_before_jump(void)
 void shim_main(uintptr_t dtb)
 {
 	ticks_enter = ticks_now();
+	uint64_t pl011_pa = 0;
+	if (fdt_find_compat_reg(dtb, "arm,pl011", (const char *)0, 0, &pl011_pa, 0) && pl011_pa)
+		log_set_pl011((uintptr_t)pl011_pa);
+	psci_set_hvc(fdt_psci_is_hvc(dtb));
 	log_printf("NamiOS shim v3 (FDT), entered at %lu ms\n", ms_now());
 	log_cpu(dtb);
 	fdt_discover_hw(dtb);

@@ -44,6 +44,7 @@
 
 #define HAS_GIC_V3                1
 #define HAS_CONTINUOUS_HWCLOCK    1 /* SM7250 19.2 MHz QTimer ticks across AP sleep */
+#define PL011_UART                1 /* ARM PrimeCell PL011 serial (opt-in via /defaults/serial-device) */
 
 #ifndef ASSEMBLER
 #define PLATFORM_PANIC_LOG_DISABLED

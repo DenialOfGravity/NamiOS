@@ -87,3 +87,6 @@ int fdt_find_gic(uintptr_t fdt, struct fdt_gic_info *out);
 
 /* Find PMIC-backed volume-up key via `gpio-keys` (linux,code = 115 / KEY_VOLUMEUP). */
 int fdt_find_pmic_volup(uintptr_t fdt, struct fdt_volup_info *out);
+
+/* Return 1 if /psci specifies `method = "hvc"`, 0 otherwise (default "smc"). */
+int fdt_psci_is_hvc(uintptr_t fdt);

@@ -19,6 +19,7 @@
 struct nami_ipa_data {
 	uint32_t hw_version;
 	const char *ver_name;
+	bool silicon_verified;          /* true only for IPA versions verified on NamiOS silicon */
 	/* MMIO windows */
 	uint32_t reg_size;
 	uint32_t shared_off;
@@ -44,6 +45,9 @@ struct nami_ipa_data {
 	uint32_t ev_cnt;
 	uint32_t tx_tre_cnt;
 	uint32_t rx_tre_cnt;
+	uint32_t tx_rsrc_grp;
+	uint32_t rx_rsrc_grp;
+	uint32_t tx_seq_val;
 	/* Filter/route SRAM partition map */
 	uint32_t flt_ep_bitmap;
 	uint32_t flt_slots;

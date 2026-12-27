@@ -39,7 +39,7 @@ const char* hakios_metal_error(void) { return lastError.c_str(); }
 
 // Tiles, GMEM offsets and the shader compiler are built for one chip (a6xx.hpp). A kernel that does not say (0) is taken at its
 // word that it is that one: only a chip it names as another is refused, so that the window server stays on OpenGL ES there.
-// (redfin) every chip a6xx.hpp has a row for (the A635, the A620)
+// (redfin) every chip a6xx_compute.hpp has a row for (A635, A620, A618, A640)
 bool hakios_metal_chip_known(uint32_t chip) { return chip == 0 || a6xx::chipFor(chip) != nullptr; }
 [[maybe_unused]] static bool chipKnown(uint32_t chip) { return hakios_metal_chip_known(chip); }
 
@@ -71,9 +71,10 @@ hakios_metal_device* hakios_metal_open(void) {
     }
     hakios_metal_device* d = deviceOn(std::move(t));
     if (!chipKnown(d->gpu->chipId())) {
-        char text[160];
-        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: this driver has tables for chip IDs %#x and %#x (a6xx.hpp), another's would hang it",
-                 d->gpu->chipId(), a6xx::kChipA635.chipId, a6xx::kChipA620.chipId);
+        char text[200];
+        snprintf(text, sizeof(text),
+                 "the GPU's chip ID is %#x: this driver has tables for A618 (%#x), A620 (%#x), A635 (%#x), A640 (%#x) (a6xx_compute.hpp), another's would hang it",
+                 d->gpu->chipId(), a6xx::kChipA618.chipId, a6xx::kChipA620.chipId, a6xx::kChipA635.chipId, a6xx::kChipA640.chipId);
         failed(text);
         delete d;
         return nullptr;

@@ -1800,6 +1800,15 @@ thumbnail_render(id self, SEL selector, void *sample_buffer, id input)
  */
 static IMP original_set_format_requirements;
 
+/* A FourCC that starts with punctuation is one of CoreVideo's compressed layouts of the format named after it. */
+static bool
+compressed_format(uint32_t pf)
+{
+	uint32_t c = pf >> 24;
+
+	return c > 0x20 && c < 0x7f && !(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z');
+}
+
 static void
 set_format_requirements(id self, SEL selector, id requirements)
 {
@@ -1809,11 +1818,17 @@ set_format_requirements(id self, SEL selector, id requirements)
 	if (wanted < 0) {
 		wanted = access("/private/var/local/camera-preview-bgra", F_OK) == 0;
 	}
-	/* iOS 27.3: replace 10-bit packed pf20/p420 with 420f across BWVideoFormatRequirements (Dec 20 fix) */
+	/*
+	 * iOS 27.3: replace 10-bit packed pf20/p420 with 420f across BWVideoFormatRequirements (Dec 20 fix), and drop
+	 * Apple's compressed formats ('&8v0', '-8v0', '[8v0', ...): nothing on this phone reads or writes them. The
+	 * encoder's input lists '[8v0', the scaling node before it on the back camera chose it, and VideoToolbox then
+	 * refused every picture with -12914, so the recordings were empty (SYS-04).
+	 */
 	if (requirements != nil && strcmp(object_getClassName(requirements), "BWVideoFormatRequirements") == 0) {
 		CFArrayRef fmts = (CFArrayRef)((id (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("supportedPixelFormats"));
 		CFIndex n = fmts != NULL ? CFArrayGetCount(fmts) : 0;
 		bool has_packed = false, has_420f = false;
+		CFIndex compressed = 0;
 
 		for (CFIndex i = 0; i < n; i++) {
 			CFTypeRef v = CFArrayGetValueAtIndex(fmts, i);
@@ -1827,11 +1842,15 @@ set_format_requirements(id self, SEL selector, id requirements)
 				if (pf == 0x34323066u /* 420f */) {
 					has_420f = true;
 				}
+				compressed += compressed_format(pf);
 			}
 		}
-		if (has_packed) {
+		if (compressed == n) {
+			compressed = 0;         /* nothing else offered: left as it is */
+		}
+		if (has_packed || compressed > 0) {
 			CFMutableArrayRef out = CFArrayCreateMutable(NULL, n + 1, &kCFTypeArrayCallBacks);
-			if (!has_420f) {
+			if (has_packed && !has_420f) {
 				uint32_t f420 = 0x34323066u;
 				CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &f420);
 				CFArrayAppendValue(out, num);
@@ -1845,13 +1864,14 @@ set_format_requirements(id self, SEL selector, id requirements)
 					CFArrayAppendValue(out, v);
 				} else {
 					CFNumberGetValue(v, kCFNumberSInt32Type, &pf);
-					if (pf != 0x70663230u && pf != 0x70343230u) {
+					if (pf != 0x70663230u && pf != 0x70343230u && (compressed == 0 || !compressed_format(pf))) {
 						CFArrayAppendValue(out, v);
 					}
 				}
 			}
-			say("redwood: cameracaptured: %s: replaced pf20/p420 with 420f\n",
-			    node != nil ? object_getClassName(node) : "(nil)");
+			say("redwood: cameracaptured: %s: %s%d compressed format(s) dropped\n",
+			    node != nil ? object_getClassName(node) : "(nil)", has_packed ? "replaced pf20/p420 with 420f, " : "",
+			    (int)compressed);
 			((void (*)(id, SEL, id))objc_msgSend)(requirements, sel_registerName("setSupportedPixelFormats:"), (id)out);
 			CFRelease(out);
 		}

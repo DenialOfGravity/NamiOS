@@ -452,6 +452,32 @@ class TestSys21CpuTopo(unittest.TestCase):
         with self.assertRaises(ValueError):
             mkadt.resolve_cpu_cluster_types(bad_tok)
 
+    def test_real_pixel5_dtb_if_present(self) -> None:
+        base_dts = Path.home() / "redfin27-work/re/ife/vboot_0.dts"
+        ovl_dts = Path.home() / "redfin27-work/re/ife/redfin.dts"
+        dtc = shutil.which("dtc")
+        fdtoverlay = shutil.which("fdtoverlay")
+        if not (base_dts.is_file() and ovl_dts.is_file() and dtc and fdtoverlay):
+            self.skipTest("local Pixel 5 DTS or dtc/fdtoverlay not present")
+        td = Path(self._tmpdir.name)
+        b_dtb = td / "real_vboot.dtb"
+        o_dtb = td / "real_ovl.dtb"
+        m_dtb = td / "real_redfin.dtb"
+        subprocess.run([dtc, "-I", "dts", "-O", "dtb", "-q", "-@", "-o", str(b_dtb), str(base_dts)], check=True)
+        subprocess.run([dtc, "-I", "dts", "-O", "dtb", "-q", "-@", "-o", str(o_dtb), str(ovl_dts)], check=True)
+        subprocess.run([fdtoverlay, "-i", str(b_dtb), "-o", str(m_dtb), str(o_dtb)], check=True)
+        r = subprocess.run([str(self._bin), "--dump", str(m_dtb)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s_map, cpus, fmt = parse_dump(r.stdout)
+        self.assertEqual(s_map["ncpus"], "8")
+        self.assertEqual(s_map["hw_clusters"], "3")
+        self.assertEqual(s_map["tiers"], "2")
+        self.assertEqual(s_map["e_mask"], "0x3f")
+        self.assertEqual(s_map["p_mask"], "0xc0")
+        self.assertEqual([c["xnu"] for c in cpus], ["E"] * 6 + ["P"] * 2)
+        self.assertEqual([c["dmips"] for c in cpus], ["1024"] * 6 + ["1740"] * 2)
+        self.assertIn("e_mask=0x3f p_mask=0xc0", fmt)
+
 
 if __name__ == "__main__":
     unittest.main()

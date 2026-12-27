@@ -73,6 +73,22 @@ def find_staged_metal(oss_root: Path) -> Path | None:
     return p if p.is_file() else None
 
 
+def find_staged_kexts(oss_root: Path) -> list[Path]:
+    """Return sorted precompiled drop-in `.kext` files shipped inside an OSS pack (if any)."""
+    kdir = oss_root / "kexts"
+    if not kdir.is_dir():
+        return []
+    return sorted(p for p in kdir.glob("*.kext") if p.is_file())
+
+
+def find_staged_kext_sdk(oss_root: Path) -> Path | None:
+    """Return path to staged `nami-kext-sdk` directory inside an OSS pack (if present)."""
+    sdk = oss_root / "nami-kext-sdk"
+    if (sdk / "nami-kext-sdk.json").is_file():
+        return sdk
+    return None
+
+
 # Standard toybox-full applet symlinks in /private/var/local/bin/ (matching state/redfin.toml)
 TOYBOX_LINKS = (
     "xargs",
@@ -395,13 +411,26 @@ def pack_oss_bundle(
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
     include_host_pacstrip: bool = True,
+    kernel_override: Path | None = None,
+    kexts_dir: Path | None = None,
+    include_kext_sdk: bool = False,
     log: LogFn = print,
 ) -> dict[str, Any]:
     """Create a clean, redistributable open-source NamiOS release tarball (.tar.gz).
 
     Contains ZERO proprietary Apple, Google, or Qualcomm files.
+    Optionally bundles a generic base kernel (`kernel_override`), precompiled open-source
+    driver packs (`kexts_dir` -> `kexts/*.kext`), and `nami-kext-sdk` (`include_kext_sdk`).
     """
     info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf27_dir)
+    if kernel_override is not None:
+        ko = Path(kernel_override)
+        if not ko.is_file():
+            raise InstallerError(f"Generic kernel override not found: {ko}")
+        info["kernel"] = str(ko)
+        if "kernel.development.nami" in info["missing"]:
+            info["missing"].remove("kernel.development.nami")
+            info["ready"] = len(info["missing"]) == 0
     if not info["ready"]:
         raise InstallerError(f"Cannot create open-source bundle; missing local builds: {', '.join(info['missing'])}")
 
@@ -478,6 +507,59 @@ def pack_oss_bundle(
             os.chmod(pdst, 0o755)
             log("  + host/pacstrip")
 
+        # 6b. Optional precompiled open-source drop-in kext pack (`kexts/*.kext`)
+        bundled_kexts: list[str] = []
+        if kexts_dir is not None:
+            kd = Path(kexts_dir)
+            if not kd.is_dir():
+                raise InstallerError(f"Kexts directory not found: {kd}")
+            import importlib.util
+            import sys as _sys
+
+            link_py = repo_root / "tools" / "nami-kext-link.py"
+            nkl = _sys.modules.get("nami_kext_link")
+            if nkl is None and link_py.is_file():
+                sp = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+                if sp and sp.loader:
+                    nkl = importlib.util.module_from_spec(sp)
+                    _sys.modules["nami_kext_link"] = nkl
+                    sp.loader.exec_module(nkl)
+            k_dst_dir = stage / "kexts"
+            k_dst_dir.mkdir(parents=True, exist_ok=True)
+            for kf in sorted(kd.glob("*.kext")):
+                if not kf.is_file():
+                    continue
+                assert_non_proprietary_path(f"kexts/{kf.name}")
+                if nkl is not None:
+                    try:
+                        nkl.read_kext_meta(kf)
+                    except Exception as exc:
+                        raise InstallerError(f"Invalid drop-in kext {kf.name}: {exc}") from exc
+                shutil.copy2(kf, k_dst_dir / kf.name)
+                bundled_kexts.append(kf.name)
+            if bundled_kexts:
+                log(f"  + kexts/ ({len(bundled_kexts)} drop-in kext(s): {', '.join(bundled_kexts)})")
+
+        # 6c. Optional open-source `nami-kext-sdk` (headers + KPI export list + kext build tools)
+        sdk_manifest: dict[str, Any] | None = None
+        if include_kext_sdk:
+            import importlib.util
+            import sys as _sys
+
+            mk_py = repo_root / "tools" / "mk-nami-kext.py"
+            if not mk_py.is_file():
+                raise InstallerError(f"Missing {mk_py} required for --include-kext-sdk")
+            sp = importlib.util.spec_from_file_location("mk_nami_kext", mk_py)
+            assert sp and sp.loader
+            mk_mod = importlib.util.module_from_spec(sp)
+            _sys.modules["mk_nami_kext"] = mk_mod
+            sp.loader.exec_module(mk_mod)
+            sdk_manifest = mk_mod.export_nami_kext_sdk(stage / "nami-kext-sdk", repo_root=repo_root)
+            log(
+                f"  + nami-kext-sdk/ (abi={sdk_manifest['kpi_abi_version']}, "
+                f"{sdk_manifest['headers']} headers, {sdk_manifest['kpi_exports']} KPI exports)"
+            )
+
         # 7. Final strict proprietary audit + manifest generation
         file_hashes: dict[str, dict[str, Any]] = {}
         for p in sorted(stage.rglob("*")):
@@ -499,6 +581,8 @@ def pack_oss_bundle(
             "git_sha": git_sha,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "proprietary_files_included": False,
+            "kexts_included": bundled_kexts,
+            "kext_sdk": sdk_manifest,
             "license_note": "MIT (original port/drivers/tools/Mesa) and APSL-2.0 (XNU kernel). Zero Apple/Google/Qualcomm proprietary files.",
             "files": file_hashes,
         }

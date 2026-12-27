@@ -350,6 +350,23 @@ INPUT_SLOTS: tuple[InputSlotSpec, ...] = (
         accepted_formats=("twrp-*-redfin.img",),
         enables="One-click RAM boot into TWRP for firmware pull and direct USB flashing",
     ),
+    InputSlotSpec(
+        id="kexts",
+        title="Drop-In NamiOS Driver Kexts (Optional)",
+        required=False,
+        category="optional",
+        summary=(
+            "Standalone precompiled ARM64 NamiOS `.kext` driver modules (`NAMI_KEXT_META`). "
+            "Validated against the base kernel's KPI ABI before building and prelinked into "
+            "the boot payload via `tools/mkpayload.py --kext` without compiling XNU."
+        ),
+        where_to_get=(
+            "Build custom drivers with `python3 tools/mk-nami-kext.py` or drop a community "
+            "device driver `.kext` pack folder here (or pass `--kexts DIR` on the CLI)."
+        ),
+        accepted_formats=("*.kext (relocatable ARM64 Mach-O with NAMI_KEXT_META)", "Folder containing *.kext files"),
+        enables="Drop-in hardware drivers on top of a generic NamiOS base kernel without recompiling XNU",
+    ),
 )
 
 INPUT_SLOT_MAP: dict[str, InputSlotSpec] = {s.id: s for s in INPUT_SLOTS}

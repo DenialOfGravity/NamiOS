@@ -36,10 +36,8 @@
 static const unsigned kCapacityMah = 4000;
 static const unsigned kPollMs = 5000;
 
-/* bsd/dev/sweet_spmi.c & sweet_charger.c */
-extern "C" int sweet_spmi_init(void);
-extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
-extern "C" int sweet_spmi_write_gauge(unsigned addr, uint8_t val);
+/* bsd/dev/nami/qcom/sweet_spmi.c & periph/sweet_charger.c */
+#include "sweet_spmi.h"
 extern "C" int sweet_charger_get_adapter(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc);
 extern "C" int sweet_battery_temperature(int *c10);
 extern "C" void sweet_charger_set_soc(int centi_percent);
@@ -472,7 +470,7 @@ NamiBattery::save(bool force)
 	sweetbatt::recordPack(&record, rec);
 	unsigned base = kSaveBase + (fSaveSeq & 1) * kSaveLen;
 	for (unsigned i = 0; i < kSaveLen; ++i) {
-		if (sweet_spmi_write_gauge(base + i, rec[i])) {
+		if (nami_spmi_write_quiet(BATT_SID, base + i, rec[i])) {
 			break;
 		}
 	}
@@ -739,6 +737,12 @@ NamiBattery::start(IOService *provider)
 	}
 	int real = 0;
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+	(void)nami_spmi_register_range(BATT_SID, 0x1000u, 0x17ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(BATT_SID, 0x3100u, 0x31ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(BATT_SID, 0x3142u, 0x3147u, NAMI_SPMI_PERM_WRITE_QUIET);
+	(void)nami_spmi_register_range(BATT_SID, 0x4800u, 0x48ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(BATT_SID, 0xb100u, 0xb1ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(BATT_SID, 0xb1a5u, 0xb1bbu, NAMI_SPMI_PERM_WRITE_QUIET);
 	fReal = real == 1 && sweet_spmi_init() == 0;
 	int pack = 1;
 	(void)PE_parse_boot_argn("sweetbattpack", &pack, sizeof(pack));

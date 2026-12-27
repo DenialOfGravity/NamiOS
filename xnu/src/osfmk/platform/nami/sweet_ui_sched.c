@@ -42,6 +42,49 @@
 #include <kern/policy_internal.h>
 #include <kern/recount.h>
 #include <os/atomic_private.h>
+#include <arm/cpu_topology.h>
+
+#ifndef MAX_SCHED_CPUS
+#define MAX_SCHED_CPUS 64
+#endif
+
+static int sweet_ui_first_p_cpu = -1;
+static int sweet_ui_total_cpus = -1;
+
+static void
+sweet_ui_topo_resolve(int *out_first_p, int *out_ncpu)
+{
+	int fp = os_atomic_load(&sweet_ui_first_p_cpu, acquire);
+	int nc = os_atomic_load(&sweet_ui_total_cpus, relaxed);
+	if (__improbable(fp < 0)) {
+		const ml_topology_info_t *topo = ml_get_topology_info();
+		nc = 8;
+		fp = -1;
+		if (topo != NULL && topo->num_cpus > 0) {
+			nc = (int)topo->num_cpus;
+			if (nc > MAX_SCHED_CPUS) {
+				nc = MAX_SCHED_CPUS;
+			}
+			for (unsigned i = 0; i < (unsigned)nc; i++) {
+				if (topo->cpus[i].cluster_type == CLUSTER_TYPE_P) {
+					fp = (int)i;
+					break;
+				}
+			}
+		}
+		if (fp < 0) {
+			fp = nc > 2 ? nc - 2 : 0;
+		}
+		os_atomic_store(&sweet_ui_total_cpus, nc, relaxed);
+		os_atomic_store(&sweet_ui_first_p_cpu, fp, release);
+	}
+	if (out_first_p) {
+		*out_first_p = fp;
+	}
+	if (out_ncpu) {
+		*out_ncpu = nc;
+	}
+}
 
 struct proc;
 extern char *proc_name_address(struct proc *p);
@@ -60,10 +103,6 @@ extern queue_head_t tasks;
 int sweet_ui_bigcore = 767;
 int sweet_defer_pbind = 1;
 int sweet_ui_pbind = 0;
-
-#ifndef MAX_SCHED_CPUS
-#define MAX_SCHED_CPUS 64
-#endif
 
 volatile uint8_t sweet_ui_cpu_cls[MAX_SCHED_CPUS];
 
@@ -109,16 +148,20 @@ void sweet_ui_account(thread_t thread, processor_t processor);
 void
 sweet_ui_account(thread_t thread, processor_t processor)
 {
+	int first_p = 6, ncpu = 8;
+	sweet_ui_topo_resolve(&first_p, &ncpu);
 	uint32_t sf = thread->sched_flags;
 	int c = (sf & TH_SFLAG_SWEET_UI_DISPLAY) ? 0 : ((sf & TH_SFLAG_SWEET_UI_RS) ? 1 : 2);
-	int b = processor->cpu_id >= 6 ? 0 : 1;
+	int b = processor->cpu_id >= first_p ? 0 : 1;
 	uint64_t ran = processor->last_dispatch > thread->computation_epoch ?
 	    processor->last_dispatch - thread->computation_epoch : 0;
 	if (c < 2) {
 		os_atomic_inc(&sweet_ui_runs[c][b], relaxed);
 		os_atomic_add(&sweet_ui_abs[c][b], ran, relaxed);
 	}
-	os_atomic_add(&sweet_ui_abs3[c][processor->cpu_id == 6 ? 0 : (processor->cpu_id == 7 ? 1 : 2)], ran, relaxed);
+	int slot = processor->cpu_id < first_p ? 2 :
+	    (processor->cpu_id == ncpu - 1 && ncpu - first_p > 1 ? 1 : 0);
+	os_atomic_add(&sweet_ui_abs3[c][slot], ran, relaxed);
 }
 
 /*
@@ -157,8 +200,11 @@ sweet_ui_choose_processor(processor_set_t pset, processor_t *hint, thread_t thre
 		}
 		old = os_atomic_load(&sweet_ui_pri_hi[c], relaxed);
 	}
-	for (int k = 0; k < 2; k++) {
-		int i = (mode & 4) ? (c == 0 ? 6 + k : 7 - k) : (7 - k);
+	int first_p = 6, ncpu = 8;
+	sweet_ui_topo_resolve(&first_p, &ncpu);
+	int n_p = ncpu > first_p ? ncpu - first_p : 0;
+	for (int k = 0; k < n_p; k++) {
+		int i = (mode & 4) ? (c == 0 ? first_p + k : (ncpu - 1) - k) : ((ncpu - 1) - k);
 		processor_t bp = processor_array[i];
 		if (bp == PROCESSOR_NULL || bp->processor_set != pset || !bp->is_recommended) {
 			continue;
@@ -198,12 +244,12 @@ sweet_ui_choose_processor(processor_set_t pset, processor_t *hint, thread_t thre
 	if (idle != PROCESSOR_NULL) {
 		*hint = idle;
 		os_atomic_inc(&sweet_ui_st_idle, relaxed);
-		os_atomic_inc(&sweet_ui_st_cls[c][idle->cpu_id == 6 ? 0 : 1], relaxed);
+		os_atomic_inc(&sweet_ui_st_cls[c][idle->cpu_id == first_p ? 0 : 1], relaxed);
 		return PROCESSOR_NULL;
 	}
 	if (low != PROCESSOR_NULL) {
 		os_atomic_inc(&sweet_ui_st_preempt, relaxed);
-		os_atomic_inc(&sweet_ui_st_cls[c][low->cpu_id == 6 ? 2 : 3], relaxed);
+		os_atomic_inc(&sweet_ui_st_cls[c][low->cpu_id == first_p ? 2 : 3], relaxed);
 		return low;
 	}
 	os_atomic_inc(&sweet_ui_st_fallback, relaxed);
@@ -356,8 +402,8 @@ extern uint32_t sched_clutch_thread_run_bucket_decr(thread_t, sched_bucket_t);
 int sweet_ui_rebal = 7;          /* DSP-04: default hold + pull + preempt-target hold (r27-114/115: display little 6% -> 2%) */
 int sweet_ui_app_pull_us = 2000; /* DSP-06: min A55 runtime (us) before Tier-2 pull of subordinate appmain (bit 512; 0 off) */
 uint64_t sweet_rebal_pull_mask;                 /* A55s with a pull pending (pset lock) */
-static uint8_t sweet_rebal_pull_tgt[2];         /* per big core (CPU6, CPU7): A55 cpu + 1 of its pull in flight */
-static uint64_t sweet_rebal_pull_at[2];
+static uint8_t sweet_rebal_pull_tgt[MAX_SCHED_CPUS]; /* per big core: little cpu + 1 of its pull in flight */
+static uint64_t sweet_rebal_pull_at[MAX_SCHED_CPUS];
 static uint64_t sweet_rebal_abs_200us, sweet_rebal_abs_2ms;
 /* 0 hold set, 1 ran-on-target, 2 ran-elsewhere, 3 cleared-on-block, 4 requeued, 5 pull sent, 6 landed-big, 7 expired, 8 preempt-hold, 9 app pull sent */
 static uint32_t sweet_rebal_st[10];
@@ -436,8 +482,10 @@ void sweet_rebal_hold(thread_t thread, processor_t processor, sched_options_t *o
 void
 sweet_rebal_hold(thread_t thread, processor_t processor, sched_options_t *options)
 {
+	int first_p = 6;
+	sweet_ui_topo_resolve(&first_p, NULL);
 	int rebal = os_atomic_load(&sweet_ui_rebal, relaxed);
-	if (processor->cpu_id < 6 || !processor->is_recommended ||
+	if (processor->cpu_id < first_p || !processor->is_recommended ||
 	    thread->bound_processor != PROCESSOR_NULL || thread->sched_pri >= BASEPRI_RTQUEUES ||
 	    (thread->state & (TH_RUN | TH_IDLE)) != TH_RUN || !sweet_rebal_cls_on(thread->sched_flags)) {
 		return;
@@ -502,8 +550,10 @@ sweet_rebal_dispatched(thread_t thread, processor_t processor)
 		sweet_rebal_unbind(thread, thread->bound_processor == processor ? 1 : 2);
 	}
 	if (thread->sched_flags & TH_SFLAG_SWEET_PULLED) {
+		int first_p = 6;
+		sweet_ui_topo_resolve(&first_p, NULL);
 		thread->sched_flags &= ~TH_SFLAG_SWEET_PULLED;
-		if (processor->cpu_id >= 6) {
+		if (processor->cpu_id >= first_p) {
 			os_atomic_inc(&sweet_rebal_st[6], relaxed);
 		}
 	}
@@ -528,7 +578,10 @@ sweet_rebal_pull_take(processor_t processor, thread_t thread, bool still_running
 		return false;
 	}
 	bit_clear(sweet_rebal_pull_mask, cpu);
-	for (int b = 0; b < 2; b++) {
+	int first_p = 6, ncpu = 8;
+	sweet_ui_topo_resolve(&first_p, &ncpu);
+	int n_p = ncpu > first_p ? ncpu - first_p : 0;
+	for (int b = 0; b < n_p && b < MAX_SCHED_CPUS; b++) {
 		if (sweet_rebal_pull_tgt[b] == cpu + 1) {
 			sweet_rebal_pull_tgt[b] = 0;            /* the big core may pull again */
 		}
@@ -540,13 +593,15 @@ sweet_rebal_pull_take(processor_t processor, thread_t thread, bool still_running
 	return true;
 }
 
-/* processor_idle on CPU6/7 before WFI: splsched, no locks held */
+/* processor_idle on P cores before WFI: splsched, no locks held */
 void sweet_rebal_idle_pull(processor_t processor);
 void
 sweet_rebal_idle_pull(processor_t processor)
 {
-	int b = processor->cpu_id - 6;
-	if (b < 0 || b > 1) {
+	int first_p = 6, ncpu = 8;
+	sweet_ui_topo_resolve(&first_p, &ncpu);
+	int b = processor->cpu_id - first_p;
+	if (b < 0 || processor->cpu_id >= ncpu || b >= MAX_SCHED_CPUS) {
 		return;
 	}
 	uint64_t abs_2ms = os_atomic_load(&sweet_rebal_abs_2ms, acquire);
@@ -565,7 +620,7 @@ sweet_rebal_idle_pull(processor_t processor)
 	}
 	int mode = os_atomic_load(&sweet_ui_bigcore, relaxed);
 	bool any = false;
-	for (int i = 0; i < 6; i++) {
+	for (int i = 0; i < first_p; i++) {
 		if (sweet_rebal_pull_bit_on(sweet_ui_cpu_cls[i], mode)) {
 			any = true;
 			break;
@@ -594,7 +649,7 @@ sweet_rebal_idle_pull(processor_t processor)
 			sweet_rebal_pull_tgt[b] = 0;
 			os_atomic_inc(&sweet_rebal_st[7], relaxed);
 		}
-		for (int i = 0; i < 6; i++) {
+		for (int i = 0; i < first_p; i++) {
 			processor_t p = processor_array[i];
 			uint8_t cls = sweet_ui_cpu_cls[i];
 			if (p == PROCESSOR_NULL || p->processor_set != pset || p->state != PROCESSOR_RUNNING ||
@@ -767,7 +822,9 @@ sweet_pace_account(thread_t thread, processor_t processor)
 		return;
 	}
 	uint64_t ep = thread->computation_epoch, end = processor->last_dispatch, mr = thread->last_made_runnable_time;
-	int l = processor->cpu_id >= 6 ? 0 : 1;
+	int first_p = 6;
+	sweet_ui_topo_resolve(&first_p, NULL);
+	int l = processor->cpu_id >= first_p ? 0 : 1;
 	os_atomic_add(&sweet_pace_acc[c][l], end > ep ? end - ep : 0, relaxed);
 	if (mr != THREAD_NOT_RUNNABLE && mr != 0 && ep > mr) {
 		os_atomic_add(&sweet_pace_acc[c][2 + l], ep - mr, relaxed);

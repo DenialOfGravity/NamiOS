@@ -51,6 +51,7 @@
 #include "nami_sysctl.h"
 #include <pexpert/arm64/NAMI.h>     /* 1182: SWEET_AMP */
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
 #include "sweet_stall.h"                /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -75,15 +76,14 @@ void sweet_cpufreq_table_log(unsigned dom);
 #define CF_CYCLES       0x9c0u
 #define CF_XO_KHZ       19200u
 #define LMH_REQ         0x704u
-#define CF_NDOM         3u
-#define CF_NCPU         8u
+#define CF_MAX_DOM      4u
+#define CF_MAX_CPU      16u
 
 struct cf_dom {
 	const char *name;
-	nami_pa_id_t pa_id;
-	nami_pa_id_t lmh_id;
 	uint64_t pa;
 	unsigned first, ncpu;
+	uint32_t cpu_mask;
 	unsigned old_cores;     /* the pre-0961 boost rule (kept for flamecpufreq=1) */
 	unsigned max_cores;     /* DT qcom,freq-domain third cell, as Linux */
 	uint64_t lmh_pa;
@@ -113,15 +113,10 @@ struct cf_dom {
 	uint32_t at_ms[CF_ROWS]; /* time at each row in this log window */
 };
 
-static struct cf_dom cf[CF_NDOM] = {
-	{ .name = "silver", .pa_id = NAMI_PA_CPUFREQ_SILVER, .lmh_id = NAMI_PA_LMH_SILVER,
-	  .first = 0, .ncpu = 6, .old_cores = 6, .max_cores = 6 },
-	{ .name = "gold", .pa_id = NAMI_PA_CPUFREQ_GOLD, .lmh_id = NAMI_PA_LMH_GOLD,
-	  .first = 6, .ncpu = 1, .old_cores = 2, .max_cores = 2 },
-	/* the 1-core prime domain: the old rule treated every row as normal */
-	{ .name = "prime", .pa_id = NAMI_PA_CPUFREQ_PRIME, .lmh_id = NAMI_PA_LMH_GOLD,
-	  .first = 7, .ncpu = 1, .old_cores = 1, .max_cores = 2 },
-};
+static struct cf_dom cf[CF_MAX_DOM];
+static unsigned cf_ndom;
+static unsigned cf_ncpu;
+static int8_t cf_cpu_to_dom[CF_MAX_CPU];
 static bool cf_ready;
 static volatile int cf_gov_on;
 static unsigned cf_gov_ms = 30;
@@ -195,15 +190,32 @@ sweet_cpufreq_frame(void)
 	}
 }
 
-/* 1182: for SweetCLPC (osfmk/kern/sched_clutch.c) */
+/* 1182: for SweetCLPC (osfmk/platform/nami/sweet_clpc.c) */
 uint32_t sweet_cpufreq_cur_khz(unsigned dom);
 uint32_t
 sweet_cpufreq_cur_khz(unsigned dom)
 {
-	if (!cf_ready || dom >= CF_NDOM || !cf[dom].base || cf[dom].req >= cf[dom].n) {
+	if (!cf_ready || dom >= cf_ndom || !cf[dom].base || cf[dom].req >= cf[dom].n) {
 		return 0;
 	}
 	return cf[dom].khz[cf[dom].req];
+}
+
+unsigned sweet_cpufreq_ndom(void);
+unsigned
+sweet_cpufreq_ndom(void)
+{
+	return cf_ndom;
+}
+
+int sweet_cpufreq_cpu_dom(unsigned cpu);
+int
+sweet_cpufreq_cpu_dom(unsigned cpu)
+{
+	if (!cf_ready || cpu >= cf_ncpu) {
+		return -1;
+	}
+	return cf_cpu_to_dom[cpu];
 }
 
 uint32_t sweet_cpufreq_cap_khz(unsigned dom);
@@ -220,7 +232,7 @@ cf_eff_cap_khz(const struct cf_dom *d)
 uint32_t
 sweet_cpufreq_cap_khz(unsigned dom)
 {
-	return (cf_ready && dom < CF_NDOM) ? cf_eff_cap_khz(&cf[dom]) : 0;
+	return (cf_ready && dom < cf_ndom) ? cf_eff_cap_khz(&cf[dom]) : 0;
 }
 
 void sweet_cpufreq_kick(void);
@@ -696,7 +708,7 @@ static LCK_MTX_DECLARE(cf_lock, &cf_grp);
 static uint64_t
 cf_pa(vm_offset_t base, uint32_t off)     /* 1311: for the MMIO breadcrumb */
 {
-	for (unsigned i = 0; i < CF_NDOM; ++i) {
+	for (unsigned i = 0; i < cf_ndom; ++i) {
 		if (cf[i].base == base) {
 			return (uint64_t)cf[i].pa + off;
 		}
@@ -753,7 +765,7 @@ cf_read_lut(struct cf_dom *d)
 void
 sweet_cpufreq_table_log(unsigned dom)
 {
-	if (dom >= CF_NDOM || !cf[dom].base) {
+	if (dom >= cf_ndom || !cf[dom].base) {
 		return;
 	}
 	struct cf_dom *d = &cf[dom];
@@ -770,7 +782,7 @@ sweet_cpufreq_table_log(unsigned dom)
 int
 sweet_cpufreq_set(unsigned dom, unsigned idx, const char *why)
 {
-	if (!cf_ready || dom >= CF_NDOM || !cf[dom].base || idx >= cf[dom].n) {
+	if (!cf_ready || dom >= cf_ndom || !cf[dom].base || idx >= cf[dom].n) {
 		return -1;
 	}
 	struct cf_dom *d = &cf[dom];
@@ -841,16 +853,16 @@ cf_pos(const struct cf_dom *d)
 
 /* Per-CPU busy % since the previous call with the same state. */
 struct cf_load {
-	uint64_t idle[CF_NCPU];
+	uint64_t idle[CF_MAX_CPU];
 	uint64_t t;
 };
 
 static void
-cf_busy(struct cf_load *ld, unsigned busy[CF_NCPU])
+cf_busy(struct cf_load *ld, unsigned busy[CF_MAX_CPU])
 {
 	uint64_t now = mach_absolute_time();
 	uint64_t dt = now - ld->t;
-	for (unsigned c = 0; c < CF_NCPU; ++c) {
+	for (unsigned c = 0; c < cf_ncpu; ++c) {
 		uint64_t idle = sweet_cpu_idle_abs((int)c);
 		uint64_t di = idle - ld->idle[c];
 		/* idle 0: no such CPU (cpus=N) or not started yet: not busy */
@@ -864,16 +876,26 @@ void
 sweet_cpufreq_log(void)
 {
 	static struct cf_load ld;
-	if (!cf_ready) {
+	if (!cf_ready || cf_ndom == 0) {
 		return;
 	}
-	unsigned busy[CF_NCPU];
+	unsigned busy[CF_MAX_CPU] = { 0 };
 	cf_busy(&ld, busy);
-	char line[440];
-	int len = snprintf(line, sizeof(line), "SWEET CPUFREQ: busy %u %u %u %u %u %u | %u | %u %%;",
-	    busy[0], busy[1], busy[2], busy[3], busy[4], busy[5], busy[6], busy[7]);
+	char line[480];
+	int len = snprintf(line, sizeof(line), "SWEET CPUFREQ: busy");
+	for (unsigned i = 0; i < cf_ndom && len < (int)sizeof(line) - 32; ++i) {
+		if (i > 0) {
+			len += snprintf(line + len, sizeof(line) - len, " |");
+		}
+		for (unsigned c = 0; c < cf_ncpu && len < (int)sizeof(line) - 16; ++c) {
+			if (cf[i].cpu_mask & (1u << c)) {
+				len += snprintf(line + len, sizeof(line) - len, " %u", busy[c]);
+			}
+		}
+	}
+	len += snprintf(line + len, sizeof(line) - len, " %%;");
 	uint64_t now = mach_absolute_time();
-	for (unsigned i = 0; i < CF_NDOM; ++i) {
+	for (unsigned i = 0; i < cf_ndom && len < (int)sizeof(line) - 64; ++i) {
 		struct cf_dom *d = &cf[i];
 		if (!d->base) {
 			continue;
@@ -888,9 +910,12 @@ sweet_cpufreq_log(void)
 		len += snprintf(line + len, sizeof(line) - len, " %s %u=%u MHz (cyc %u, lmh %u)", d->name, idx,
 		    idx < d->n ? d->khz[idx] / 1000 : 0, cyc_mhz, lmh);
 	}
-	if (cf_gov_thread) {
-		len += snprintf(line + len, sizeof(line) - len, "; gov %s %u/%u/%u changes", cf_gov_on ? "on" : "off",
-		    cf[0].changes, cf[1].changes, cf[2].changes);
+	if (cf_gov_thread && len < (int)sizeof(line) - 40) {
+		len += snprintf(line + len, sizeof(line) - len, "; gov %s ", cf_gov_on ? "on" : "off");
+		for (unsigned i = 0; i < cf_ndom && len < (int)sizeof(line) - 16; ++i) {
+			len += snprintf(line + len, sizeof(line) - len, "%s%u", i ? "/" : "", cf[i].changes);
+		}
+		len += snprintf(line + len, sizeof(line) - len, " changes");
 	}
 	{
 		extern void sweet_idle_stats(char *buf, size_t len);   /* 0965, osfmk/arm64/cpu.c */
@@ -953,21 +978,21 @@ cf_gov_log(uint64_t now)
 		char line[400];
 		int len = snprintf(line, sizeof(line), "SWEET GOV: 5s: boosts %u capped %u hold %u |", cf_boosts, cf_caphits,
 		    cf_hold_ticks);     /* 1037: hold */
-		for (unsigned i = 1; i < CF_NDOM; ++i) {
+		for (unsigned i = 1; i < cf_ndom; ++i) {
 			len += snprintf(line + len, sizeof(line) - len, " %s", cf[i].name);
 			for (unsigned r = 0; r < cf[i].n && len < (int)sizeof(line) - 16; ++r) {
 				if (cf[i].at_ms[r]) {
 					len += snprintf(line + len, sizeof(line) - len, " %u:%u", cf[i].khz[r] / 1000, cf[i].at_ms[r]);
 				}
 			}
-			len += snprintf(line + len, sizeof(line) - len, " ms%s", i + 1 < CF_NDOM ? " |" : "");
+			len += snprintf(line + len, sizeof(line) - len, " ms%s", i + 1 < cf_ndom ? " |" : "");
 		}
 		if ((sweet_clpc_freq_active() || cf_clpc_ticks || cf_clpc_load) && len < (int)sizeof(line) - 40) {
 			len += snprintf(line + len, sizeof(line) - len, " | clpc %u load %u", cf_clpc_ticks, cf_clpc_load);  /* 1182 */
 		}
 		printf("%s\n", line);
 	}
-	for (unsigned i = 0; i < CF_NDOM; ++i) {
+	for (unsigned i = 0; i < cf_ndom; ++i) {
 		bzero(cf[i].at_ms, sizeof(cf[i].at_ms));
 	}
 	cf_boosts = cf_caphits = 0;
@@ -981,7 +1006,7 @@ cf_gov_log(uint64_t now)
 static unsigned
 cf_gov_tick(struct cf_load *ld)
 {
-	unsigned busy[CF_NCPU], maxbusy = 0;
+	unsigned busy[CF_MAX_CPU] = { 0 }, maxbusy = 0;
 	uint64_t now = mach_absolute_time(), tick_ms = 0;
 	if (ld->t) {
 		absolutetime_to_nanoseconds(now - ld->t, &tick_ms);
@@ -989,7 +1014,7 @@ cf_gov_tick(struct cf_load *ld)
 	}
 	SWEET_WHERE(SWEET_STALL_GOV, "gov:busy");       /* 1311 */
 	cf_busy(ld, busy);
-	for (unsigned c = 0; c < CF_NCPU; ++c) {
+	for (unsigned c = 0; c < cf_ncpu; ++c) {
 		maxbusy = busy[c] > maxbusy ? busy[c] : maxbusy;
 	}
 	bool boost = cf_boost_on && now < cf_boost_until;
@@ -1004,14 +1029,16 @@ cf_gov_tick(struct cf_load *ld)
 	}
 	cf_boost_seen |= boost;
 	cf_boost_seen |= hold != 0;
-	for (unsigned i = 0; i < CF_NDOM; ++i) {
+	for (unsigned i = 0; i < cf_ndom; ++i) {
 		struct cf_dom *d = &cf[i];
 		if (!d->base || d->nch == 0 || d->manual) {
 			continue;
 		}
 		unsigned util = 0;
-		for (unsigned c = d->first; c < d->first + d->ncpu; ++c) {
-			util = busy[c] > util ? busy[c] : util;
+		for (unsigned c = 0; c < cf_ncpu; ++c) {
+			if ((d->cpu_mask & (1u << c)) && busy[c] > util) {
+				util = busy[c];
+			}
 		}
 		unsigned cur = cf_pos(d), ceil = cf_ceiling(d);
 		if (d->req < d->n) {
@@ -1141,7 +1168,7 @@ sweet_cpufreq_gov(int on, unsigned period_ms)
 		cf_gov_ms = period_ms;
 	}
 	if (on) {
-		for (unsigned i = 0; i < CF_NDOM; ++i) {
+		for (unsigned i = 0; i < cf_ndom; ++i) {
 			cf[i].manual = false;
 			cf[i].down = 0;
 		}
@@ -1194,7 +1221,7 @@ cf_apply_cap(unsigned dom, const char *why)
 int
 sweet_cpufreq_cap(unsigned dom, uint32_t max_khz)
 {
-	if (!cf_ready || dom >= CF_NDOM || !cf[dom].base || cf[dom].nch == 0) {
+	if (!cf_ready || dom >= cf_ndom || !cf[dom].base || cf[dom].nch == 0) {
 		return -1;
 	}
 	cf[dom].cap_khz = max_khz;
@@ -1204,7 +1231,7 @@ sweet_cpufreq_cap(unsigned dom, uint32_t max_khz)
 int
 sweet_cpufreq_bcl_cap(unsigned dom, uint32_t max_khz)
 {
-	if (!cf_ready || dom >= CF_NDOM || !cf[dom].base || cf[dom].nch == 0) {
+	if (!cf_ready || dom >= cf_ndom || !cf[dom].base || cf[dom].nch == 0) {
 		return -1;
 	}
 	cf[dom].bcl_cap_khz = max_khz;
@@ -1218,7 +1245,7 @@ sweet_cpufreq_boost_set(int on)
 {
 	cf_boost_on = on ? 1 : 0;
 	cf_boost_until = 0;
-	for (unsigned i = 0; i < CF_NDOM; ++i) {
+	for (unsigned i = 0; i < cf_ndom; ++i) {
 		cf[i].down = 0;
 	}
 	printf("SWEET GOV: big-core policy and boost %s (up %u %%, top %u %%, boost %u MHz %u ms)%s\n", on ? "on" : "off",
@@ -1229,8 +1256,150 @@ sweet_cpufreq_boost_set(int on)
 void
 sweet_cpufreq_manual(unsigned dom)
 {
-	if (dom < CF_NDOM) {
+	if (dom < cf_ndom) {
 		cf[dom].manual = true;
+	}
+}
+
+static bool
+cf_discover_fdt(void)
+{
+	if (!nami_fdt_available()) {
+		return false;
+	}
+	nami_fdt_node_t hw = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,cpufreq-hw");
+	if (hw == NAMI_FDT_NODE_INVALID) {
+		return false;
+	}
+	uint32_t hw_phandle = 0;
+	(void)nami_fdt_get_u32(hw, "phandle", &hw_phandle);
+	uint32_t fd_cells = 1;
+	(void)nami_fdt_get_u32(hw, "#freq-domain-cells", &fd_cells);
+
+	unsigned ndom = 0;
+	for (unsigned i = 0; i < CF_MAX_DOM; ++i) {
+		uint64_t pa = 0;
+		if (!nami_fdt_get_reg(hw, i, &pa, NULL) || pa == 0) {
+			break;
+		}
+		bzero(&cf[ndom], sizeof(cf[ndom]));
+		cf[ndom].pa = pa;
+		cf[ndom].first = CF_MAX_CPU;
+		ndom++;
+	}
+	if (ndom == 0) {
+		return false;
+	}
+	for (unsigned c = 0; c < CF_MAX_CPU; ++c) {
+		cf_cpu_to_dom[c] = -1;
+	}
+
+	nami_fdt_node_t cpus = nami_fdt_find_path("/cpus");
+	unsigned ncpu = 0;
+	if (cpus != NAMI_FDT_NODE_INVALID) {
+		for (nami_fdt_node_t n = nami_fdt_first_child(cpus);
+		    n != NAMI_FDT_NODE_INVALID && ncpu < CF_MAX_CPU;
+		    n = nami_fdt_next_sibling(n)) {
+			const char *dt = nami_fdt_get_string(n, "device_type");
+			if (!dt || strcmp(dt, "cpu") != 0) {
+				continue;
+			}
+			unsigned cpu_idx = ncpu++;
+			uint32_t cells = nami_fdt_u32_count(n, "qcom,freq-domain");
+			if (cells >= 2) {
+				uint32_t ph = 0, dom = 0, mcores = 0;
+				if (nami_fdt_get_u32_index(n, "qcom,freq-domain", 0, &ph) &&
+				    nami_fdt_get_u32_index(n, "qcom,freq-domain", 1, &dom) &&
+				    (hw_phandle == 0 || ph == hw_phandle) && dom < ndom) {
+					if (fd_cells >= 2 && cells >= 3) {
+						(void)nami_fdt_get_u32_index(n, "qcom,freq-domain", 2, &mcores);
+					}
+					cf_cpu_to_dom[cpu_idx] = (int8_t)dom;
+					cf[dom].cpu_mask |= (1u << cpu_idx);
+					if (cpu_idx < cf[dom].first) {
+						cf[dom].first = cpu_idx;
+					}
+					cf[dom].ncpu++;
+					if (mcores > cf[dom].max_cores) {
+						cf[dom].max_cores = mcores;
+					}
+					uint32_t lmh_ph = 0;
+					if (cf[dom].lmh_pa == 0 && nami_fdt_get_u32(n, "qcom,lmh-dcvs", &lmh_ph)) {
+						nami_fdt_node_t ln = nami_fdt_find_phandle(lmh_ph);
+						uint64_t lpa = 0;
+						if (ln != NAMI_FDT_NODE_INVALID &&
+						    nami_fdt_get_reg(ln, 0, &lpa, NULL) && lpa != 0) {
+							cf[dom].lmh_pa = lpa + LMH_REQ;
+						}
+					}
+				}
+			}
+		}
+	}
+	if (ncpu == 0) {
+		return false;
+	}
+	static const char *const names3[3] = { "silver", "gold", "prime" };
+	static const char *const names4[4] = { "dom0", "dom1", "dom2", "dom3" };
+	for (unsigned d = 0; d < ndom; ++d) {
+		if (cf[d].first >= CF_MAX_CPU) {
+			cf[d].first = 0;
+		}
+		if (cf[d].max_cores == 0) {
+			cf[d].max_cores = cf[d].ncpu ? cf[d].ncpu : 1u;
+		}
+		/* 1-core top/prime domain sharing a multi-core boost group treats every row as normal under flamecpufreq=1. */
+		if (cf[d].ncpu == 1u && cf[d].max_cores > 1u && d + 1u == ndom) {
+			cf[d].old_cores = 1u;
+		} else {
+			cf[d].old_cores = cf[d].max_cores;
+		}
+		cf[d].name = (ndom <= 3u) ? names3[d] : names4[d];
+	}
+	cf_ndom = ndom;
+	cf_ncpu = ncpu;
+	return true;
+}
+
+static void
+cf_discover_board_fallback(void)
+{
+	static const struct {
+		const char *name;
+		nami_pa_id_t pa_id, lmh_id;
+		unsigned first, ncpu, old_cores, max_cores;
+	} def[3] = {
+		{ "silver", NAMI_PA_CPUFREQ_SILVER, NAMI_PA_LMH_SILVER, 0, 6, 6, 6 },
+		{ "gold",   NAMI_PA_CPUFREQ_GOLD,   NAMI_PA_LMH_GOLD,   6, 1, 2, 2 },
+		{ "prime",  NAMI_PA_CPUFREQ_PRIME,  NAMI_PA_LMH_GOLD,   7, 1, 1, 2 },
+	};
+	for (unsigned c = 0; c < CF_MAX_CPU; ++c) {
+		cf_cpu_to_dom[c] = -1;
+	}
+	cf_ndom = 0;
+	cf_ncpu = 0;
+	for (unsigned i = 0; i < 3; ++i) {
+		uint64_t pa = 0, lmh_base = 0;
+		if (!nami_soc_pa(def[i].pa_id, &pa)) {
+			continue;
+		}
+		struct cf_dom *d = &cf[cf_ndom];
+		bzero(d, sizeof(*d));
+		d->name = def[i].name;
+		d->pa = pa;
+		d->lmh_pa = nami_soc_pa(def[i].lmh_id, &lmh_base) ? (lmh_base + LMH_REQ) : 0;
+		d->first = def[i].first;
+		d->ncpu = def[i].ncpu;
+		d->old_cores = def[i].old_cores;
+		d->max_cores = def[i].max_cores;
+		for (unsigned c = d->first; c < d->first + d->ncpu && c < CF_MAX_CPU; ++c) {
+			d->cpu_mask |= (1u << c);
+			cf_cpu_to_dom[c] = (int8_t)cf_ndom;
+			if (c + 1u > cf_ncpu) {
+				cf_ncpu = c + 1u;
+			}
+		}
+		cf_ndom++;
 	}
 }
 
@@ -1262,21 +1431,37 @@ sweet_cpufreq_init(void)
 			printf("SWEET GOV: sweetgov=%u: up %u %%, top %u %%, boost %u MHz %u ms\n", g, cf_up, cf_jump, mhz, cf_boost_ms);
 		}
 	}
-	for (unsigned c = 0; c < CF_NDOM; ++c) {
+	bool from_fdt = cf_discover_fdt();
+	if (!from_fdt) {
+		cf_discover_board_fallback();
+	}
+	if (cf_ndom == 0) {
+		printf("SWEET CPUFREQ: no cpufreq-hw domains discovered (FDT/board), skipping\n");
+		return;
+	}
+	printf("SWEET CPUFREQ: discovered %u domains (%u CPUs) from %s\n", cf_ndom, cf_ncpu, from_fdt ? "fdt" : "board");
+	for (unsigned c = 0; c < cf_ndom; ++c) {
 		struct cf_dom *d = &cf[c];
-		if (!nami_soc_pa(d->pa_id, &d->pa)) {
-			printf("SWEET CPUFREQ: %s: missing cpufreq board address, skipping\n", d->name);
+		if (!d->pa) {
 			continue;
 		}
-		uint64_t lmh_base = 0;
-		d->lmh_pa = nami_soc_pa(d->lmh_id, &lmh_base) ? (lmh_base + LMH_REQ) : 0;
 		d->base = ml_io_map((vm_offset_t)d->pa, 0x1000);
 		if (!d->base) {
 			printf("SWEET CPUFREQ: %s: map failed\n", d->name);
 			continue;
 		}
-		d->lmh = (d->lmh_pa == 0) ? 0 :
-		    ((c > 0 && d->lmh_pa == cf[c - 1].lmh_pa) ? cf[c - 1].lmh : ml_io_map((vm_offset_t)d->lmh_pa, 4));
+		d->lmh = 0;
+		if (d->lmh_pa != 0) {
+			for (unsigned p = 0; p < c; ++p) {
+				if (cf[p].lmh_pa == d->lmh_pa && cf[p].lmh) {
+					d->lmh = cf[p].lmh;
+					break;
+				}
+			}
+			if (!d->lmh) {
+				d->lmh = ml_io_map((vm_offset_t)d->lmh_pa, 4);
+			}
+		}
 		cf_read_lut(d);
 		d->boot_idx = d->req = cf_rd(d->base, CF_PERF);
 		d->cyc_prev = cf_rd(d->base, CF_CYCLES);
@@ -1284,8 +1469,9 @@ sweet_cpufreq_init(void)
 		cf_ready = true;
 		cf_build_choices(d);
 		sweet_cpufreq_table_log(c);
-		printf("SWEET CPUFREQ: %s enable %x perf %u volt[0] %x lmh raw %x (%u MHz) skip %d\n", d->name,
-		    cf_rd(d->base, CF_ENABLE), d->boot_idx, cf_rd(d->base, CF_VOLT), d->lmh ? cf_rd(d->lmh, 0) : 0,
+		printf("SWEET CPUFREQ: %s (cpus %#x max=%u) enable %x perf %u volt[0] %x lmh raw %x (%u MHz) skip %d\n",
+		    d->name, d->cpu_mask, d->max_cores, cf_rd(d->base, CF_ENABLE), d->boot_idx,
+		    cf_rd(d->base, CF_VOLT), d->lmh ? cf_rd(d->lmh, 0) : 0,
 		    d->lmh ? (cf_rd(d->lmh, 0) & 0x3ffu) * CF_XO_KHZ / 1000 : 0, d->skip);
 
 		/* The pre-0961 selection, unchanged: highest non-boost row (old core rule) under the cap. */
@@ -1326,6 +1512,8 @@ sweet_cpufreq_init(void)
 static const struct nami_cpufreq_ops sweet_cpufreq_ops = {
 	.cur_khz = sweet_cpufreq_cur_khz,
 	.kick    = sweet_cpufreq_kick,
+	.ndom    = sweet_cpufreq_ndom,
+	.cpu_dom = sweet_cpufreq_cpu_dom,
 };
 
 static void

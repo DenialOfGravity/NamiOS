@@ -564,12 +564,12 @@ nami_fdt_next_node(nami_fdt_node_t node, int *depth)
 			}
 			return (nami_fdt_node_t)tok_off;
 		} else if (tok == FDT_END_NODE) {
-			d--;
 			if (depth != NULL) {
+				d--;
 				*depth = d;
-			}
-			if (d < 0) {
-				return NAMI_FDT_NODE_INVALID;
+				if (d < 0) {
+					return NAMI_FDT_NODE_INVALID;
+				}
 			}
 		} else if (tok == FDT_PROP) {
 			uint32_t len = 0;

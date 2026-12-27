@@ -130,3 +130,7 @@ Evidence: xnu/src/bsd/dev/sweet_charger.c + sweet_thermal.c verified live on r27
 ### L31 · 2026-12-26 12:26 · PWR-26/antigravity · r27-staged-1 (F6541C6D) · observed
 sweet_spmi.c SID-2 read allowlist omitted peripheral 0x17 (PM7250B PDPHY), causing kern.sweet_chg_state to print pdphy=00:00; adding peripheral==0x17 exposes real silicon ID pdphy=02:68 alongside DCIN_INT_RT_STS (0x1410).
 Evidence: r27-staged-1 (1d91c32): kern.sweet_chg_state reports pdphy=02:68 dcin=0(0mA)
+
+### L32 · 2026-12-27 04:43 · SYS-14/antigravity · r27-sys14-3 (8619A0AA) · observed
+With driver-registered SPMI access ranges (nami_spmi_register_range in qcom/sweet_spmi.c), IOKit services that call sweet_spmi_init()/poll() during IOKit start() (such as NamiBattery::start at ~20.3s) execute before BSD NAMI_STARTUP_ENTRY(30, charger) (~20.58s). NamiBattery must therefore register the PM7250B ADC5 read (0x3100..0x31ff) and quiet-write (0x3142..0x3147) ranges itself before poll(), otherwise the first thermistor read fails with status failures 1 until sweet_charger initializes.
+Evidence: r27-sys14-1 (batt_adc fails=1 at t=20.42s) vs r27-sys14-2/r27-sys14-3 (fails=0, 30.3 C at boot) in 664b7538/2c2e16c4

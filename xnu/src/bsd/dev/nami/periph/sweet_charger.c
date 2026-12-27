@@ -150,7 +150,7 @@ adc_read(unsigned channel, bool therm, int *mv)
 	uint8_t st = 0, lo = 0, hi = 0;
 	lck_mtx_lock(&adc_mtx);
 	for (unsigned i = 0; i < sizeof(set); i++) {
-		if (sweet_spmi_write_gauge(ADC_BASE + 0x42 + i, set[i]) != 0) {
+		if (nami_spmi_write_quiet(CHG_SID, ADC_BASE + 0x42 + i, set[i]) != 0) {
 			goto out;
 		}
 	}
@@ -171,7 +171,7 @@ adc_read(unsigned channel, bool therm, int *mv)
 		}
 	}
 out:
-	(void)sweet_spmi_write_gauge(ADC_BASE + 0x46, 0);
+	(void)nami_spmi_write_quiet(CHG_SID, ADC_BASE + 0x46, 0);
 	lck_mtx_unlock(&adc_mtx);
 	return ret;
 }
@@ -1407,9 +1407,31 @@ static const struct nami_power_supply_ops sweet_charger_ps_ops = {
 };
 
 static void
+sweet_charger_register_spmi(void)
+{
+	/* PM7250B SMB5 charger, Type-C, misc, PDPHY, BCL, ADC5, QG, and QG SDAM read ranges */
+	(void)nami_spmi_register_range(CHG_SID, 0x1000u, 0x17ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(CHG_SID, 0x1d00u, 0x1dffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(CHG_SID, 0x3100u, 0x31ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(CHG_SID, 0x4800u, 0x48ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(CHG_SID, 0xb100u, 0xb1ffu, NAMI_SPMI_PERM_READ);
+	/* SMB5 charger writable control registers (gated by sweetchg=1 / nami.power.chg=1) */
+	(void)nami_spmi_register_range(CHG_SID, 0x1042u, 0x1042u, NAMI_SPMI_PERM_WRITE);
+	(void)nami_spmi_register_range(CHG_SID, 0x1061u, 0x1061u, NAMI_SPMI_PERM_WRITE);
+	(void)nami_spmi_register_range(CHG_SID, 0x1067u, 0x1068u, NAMI_SPMI_PERM_WRITE);
+	(void)nami_spmi_register_range(CHG_SID, 0x1070u, 0x1070u, NAMI_SPMI_PERM_WRITE);
+	(void)nami_spmi_register_range(CHG_SID, 0x1340u, 0x1342u, NAMI_SPMI_PERM_WRITE);
+	(void)nami_spmi_register_range(CHG_SID, 0x1365u, 0x1366u, NAMI_SPMI_PERM_WRITE);
+	(void)nami_spmi_register_range(CHG_SID, 0x1370u, 0x1370u, NAMI_SPMI_PERM_WRITE);
+	/* PM7250B ADC5 conversion setup (quiet writes for thermistor/voltage reads) */
+	(void)nami_spmi_register_range(CHG_SID, 0x3142u, 0x3147u, NAMI_SPMI_PERM_WRITE_QUIET);
+}
+
+static void
 sweet_charger_register_power(void)
 {
+	sweet_charger_register_spmi();
 	nami_power_supply_register(&sweet_charger_ps_ops);
 }
-NAMI_STARTUP_ENTRY(55, "charger_power", sweet_charger_register_power);
+NAMI_STARTUP_ENTRY(30, "charger_power", sweet_charger_register_power);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

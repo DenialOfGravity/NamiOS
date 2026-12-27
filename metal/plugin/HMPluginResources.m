@@ -120,6 +120,18 @@ hm_msaa_fallback(void)
 	}
 	[_lock unlock];
 }
+- (BOOL)hakiosWaitFor:(uint64_t)value seconds:(double)seconds
+{
+	NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
+	BOOL reached;
+
+	[_lock lock];
+	while (_value < value && [_lock waitUntilDate:until]) {
+	}
+	reached = _value >= value;
+	[_lock unlock];
+	return reached;
+}
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
 {
 	BOOL now;
@@ -171,7 +183,8 @@ hm_tight_level(NSUInteger width, NSUInteger height, NSUInteger levels, unsigned 
 	NSUInteger at = 0;
 
 	for (NSUInteger l = 0; l < levels; l++) {
-		const NSUInteger w = MAX(width >> l, (NSUInteger)1), h = MAX(height >> l, (NSUInteger)1);
+		const NSUInteger w = l < 64 ? MAX(width >> l, (NSUInteger)1) : 1;
+		const NSUInteger h = l < 64 ? MAX(height >> l, (NSUInteger)1) : 1;
 		const NSUInteger row = (w + bw - 1) / bw * bytes, down = (h + bh - 1) / bh;
 
 		if (l == level) {
@@ -321,6 +334,14 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 		*size = *align * cols;
 		return YES;
 	}
+	/* half matrices: columns of a half vector of ROWS, a three-row column four halfs */
+	if (type >= MTLDataTypeHalf2x2 && type <= MTLDataTypeHalf4x4) {
+		const unsigned k = (unsigned)(type - MTLDataTypeHalf2x2), cols = 2 + k / 3, rows = 2 + k % 3;
+
+		*align = 2 * (rows == 3 ? 4 : rows);
+		*size = *align * cols;
+		return YES;
+	}
 	return NO;
 }
 
@@ -452,18 +473,31 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	[self setArgumentBuffer:buffer offset:startOffset + arrayElement * _length];
 }
 
-/* the eight bytes of member ID's element ELEMENT in the buffer set above, or NULL (said once) */
-- (uint64_t *)hakiosSlot:(NSUInteger)index element:(NSUInteger)element
+/* the bytes of member ID's element ELEMENT in the buffer set above, or NULL (said once) */
+- (uint64_t *)hakiosSlot:(NSUInteger)index element:(NSUInteger)element isData:(BOOL)isData
 {
 	if (_buffer == nil) {
 		HM_ONCE("an argument encoder was given a member before an argument buffer; nothing is written\n");
 		return NULL;
 	}
+	const NSUInteger bufLen = [(id<MTLBuffer>)_buffer length];
+	uint8_t *contents = (uint8_t *)[(id<MTLBuffer>)_buffer contents];
+	if (contents == NULL) {
+		return NULL;
+	}
 	for (NSUInteger i = 0; i < _count; i++) {
 		if (index >= _ids[i] && index < _ids[i] + _lengths[i]) {
-			const NSUInteger at = _base + _offsets[i] + _strides[i] * (index - _ids[i] + element);
-			if (at + MIN(_strides[i], (NSUInteger)8) > [(id<MTLBuffer>)_buffer length]) return NULL;
-			return (uint64_t *)((uint8_t *)[(id<MTLBuffer>)_buffer contents] + at);
+			const NSUInteger rel = (index - _ids[i]) + element;
+			if (rel >= _lengths[i]) return NULL;
+			if (_strides[i] != 0 && rel > NSUIntegerMax / _strides[i]) return NULL;
+			const NSUInteger elemOff = _strides[i] * rel;
+			if (_base > bufLen || _offsets[i] > bufLen - _base) return NULL;
+			const NSUInteger start = _base + _offsets[i];
+			if (elemOff > bufLen - start) return NULL;
+			const NSUInteger at = start + elemOff;
+			const NSUInteger need = isData ? _strides[i] : (NSUInteger)sizeof(uint64_t);
+			if (need > bufLen - at) return NULL;
+			return (uint64_t *)(contents + at);
 		}
 	}
 	{
@@ -483,7 +517,7 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 
 - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	uint64_t *w = [self hakiosSlot:index element:0];
+	uint64_t *w = [self hakiosSlot:index element:0 isData:NO];
 	if (w != NULL) *w = buffer != nil ? [(id<MTLBuffer>)buffer gpuAddress] + offset : 0;
 }
 
@@ -494,7 +528,7 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index
 {
-	uint64_t *w = [self hakiosSlot:index element:0];
+	uint64_t *w = [self hakiosSlot:index element:0 isData:NO];
 	if (w != NULL) *w = texture != nil ? [(id<MTLTexture>)texture gpuResourceID]._impl : 0;
 }
 
@@ -505,7 +539,7 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 
 - (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
-	uint64_t *w = [self hakiosSlot:index element:0];
+	uint64_t *w = [self hakiosSlot:index element:0 isData:NO];
 	if (w != NULL) *w = sampler != nil ? [(id<MTLSamplerState>)sampler gpuResourceID]._impl : 0;
 }
 
@@ -524,7 +558,7 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 			return NULL;
 		}
 	}
-	return [self hakiosSlot:index element:0];
+	return [self hakiosSlot:index element:0 isData:YES];
 }
 
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)index
@@ -534,6 +568,35 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	return nil;
 }
 @end
+
+/*
+ * (GPU-49 B13) HM_HEAP_REUSE=0|1: whether a resource counted against a heap gives its size back when it goes (and names the
+ * heap in -heap). Default: 1, but 0 in backboardd. CoreAnimation asks its transient surface heap first and the device only when
+ * the heap says nil. Its own surfaces it pools; a heap's it destroys after the frame. While each resource here is an
+ * allocation of its own, a heap that never fills makes a new texture for every pass, where a full one leaves CA its pool.
+ * (The same was measured on the davinci port, hakios-xnu-kernel-davinci 9c7b4fad.)
+ */
+static int
+hm_heap_reuse_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("HM_HEAP_REUSE");
+
+		on = e != NULL && e[0] != 0 ? atoi(e) != 0 : strcmp(getprogname(), "backboardd") != 0;
+	}
+	return on;
+}
+/* counted resources made, refused because the heap was full, sizes given back (HM_POOL_LOG prints them) */
+static unsigned long long hm_heap_counts[3];
+unsigned long long hm_textures_made;   /* every -newTextureWithDescriptor: of the device, a heap's among them */
+int
+hm_heap_counted(unsigned long long out[3])
+{
+	for (int i = 0; i < 3; i++) out[i] = __atomic_load_n(&hm_heap_counts[i], __ATOMIC_RELAXED);
+	return hm_heap_reuse_on();
+}
 
 @implementation NamiMetalHeap
 
@@ -608,17 +671,34 @@ HM_REFUSES_OUT_LOUD
 - (id)hakiosCounted:(id)resource
 {
 	NSUInteger size = resource != nil ? [(id<MTLResource>)resource allocatedSize] : 0;
+	const NSUInteger cap = [_descriptor size];
 
 	if (resource == nil) return nil;
 	os_unfair_lock_lock(&_lock);
-	const BOOL fits = _used + [self hakiosTaken] + size <= [_descriptor size];
+	const NSUInteger cur = _used + [self hakiosTaken];
+	const BOOL fits = size <= cap && cur <= cap - size;
 	if (fits) _used += size;
 	os_unfair_lock_unlock(&_lock);
+	__atomic_fetch_add(&hm_heap_counts[fits ? 0 : 1], 1, __ATOMIC_RELAXED);
 	if (!fits) {
 		[resource release];
 		return nil;
 	}
+	if (!hm_heap_reuse_on()) return resource;   /* its -heap stays nil and its size stays used */
+	if ([resource isKindOfClass:[NamiMetalBuffer class]]) {
+		[(NamiMetalBuffer *)resource hakiosSetCountedHeap:self bytes:size];
+	} else if ([resource isKindOfClass:[NamiMetalTexture class]]) {
+		[(NamiMetalTexture *)resource hakiosSetCountedHeap:self bytes:size];
+	}
 	return resource;
+}
+
+- (void)hakiosReleaseCounted:(NSUInteger)bytes
+{
+	os_unfair_lock_lock(&_lock);
+	_used = _used >= bytes ? _used - bytes : 0;
+	os_unfair_lock_unlock(&_lock);
+	__atomic_fetch_add(&hm_heap_counts[2], 1, __ATOMIC_RELAXED);
 }
 /* (USR-12) HM_HEAP_ALIAS=1 (default): a kernel's temporary texture made from a private heap lies in the heap's memory, and
  * after -makeAliasable another may lie over it. Espresso's MPSEngine makes one heap for all blobs of a colour of its
@@ -864,6 +944,11 @@ HM_REFUSES_OUT_LOUD
 	if (_buffer != NULL) {
 		hakios_metal_buffer_free(_buffer);   /* a command buffer still using it keeps its own reference */
 	}
+	if (_heap != nil) {
+		[_heap hakiosReleaseCounted:_heapBytes];
+		[_heap release];
+	}
+	free(_callerBase);
 	if (_deallocator != nil) {
 		_deallocator(_callerBytes, _callerLength);
 		[_deallocator release];
@@ -893,27 +978,101 @@ HM_REFUSES_OUT_LOUD
 	_callerWritable = hm_probe_writable(bytes, length);
 }
 
+- (void)hakiosSetCountedHeap:(NamiMetalHeap *)heap bytes:(NSUInteger)bytes
+{
+	[heap retain];
+	[_heap release];
+	_heap = heap;
+	_heapBytes = bytes;
+}
+
 - (BOOL)hakiosHasCallerBytes { return !_zeroCopy && _callerBytes != NULL && _callerLength != 0 && _callerWritable; }
 
-- (void)hakiosBeginUseOn:(id)commandBuffer
+- (void)hakiosIncInflight
 {
-	if (_zeroCopy || !_callerWritable || _callerBytes == NULL || _callerLength == 0 || _buffer == NULL || commandBuffer == nil) return;
-	if ([commandBuffer hakiosAddWriteBack:self blit:YES]) {
-		if (__atomic_fetch_add(&_gpuInflight, 1, __ATOMIC_ACQ_REL) == 0) {
-			void *g = hakios_metal_buffer_contents(_buffer);
-			if (g != NULL) memcpy(g, _callerBytes, _callerLength);
+	os_unfair_lock_lock(&_syncLock);
+	_gpuInflight++;
+	os_unfair_lock_unlock(&_syncLock);
+}
+
+/* (GPU-49 B10) A no-copy buffer the kernel would not map is a copy, and command buffers using it overlap: the caller
+ * writes its bytes for the next one while the GPU still writes this one's. So neither side's bytes are copied whole over
+ * the other's: against the bytes both last agreed on, what the caller changed goes in, what the GPU changed comes out.
+ * (Both under _syncLock.) */
+- (void)hakiosTakeCallerBytes
+{
+	uint8_t *g = (uint8_t *)hakios_metal_buffer_contents(_buffer);
+	const uint8_t *from = (const uint8_t *)_callerBytes;
+
+	if (g == NULL) return;
+	if (_callerBase == NULL) {
+		_callerBase = malloc(_callerLength);
+		if (_callerBase != NULL) memcpy(_callerBase, from, _callerLength);
+		if (_callerBase != NULL || _gpuInflight <= 1) memcpy(g, from, _callerLength);
+		return;
+	}
+	for (NSUInteger at = 0; at < _callerLength; at += 4096) {
+		const NSUInteger n = MIN(_callerLength - at, (NSUInteger)4096);
+
+		if (memcmp(from + at, _callerBase + at, n) == 0) continue;
+		for (NSUInteger i = at; i < at + n; i++) {
+			const uint8_t v = from[i];
+
+			if (v != _callerBase[i]) g[i] = _callerBase[i] = v;
 		}
 	}
 }
 
-- (void)hakiosEndUse
+- (void)hakiosGiveCallerBytes
 {
-	if (__atomic_sub_fetch(&_gpuInflight, 1, __ATOMIC_ACQ_REL) == 0) {
-		if (_callerWritable && _callerBytes != NULL && _callerLength != 0 && _buffer != NULL) {
-			void *g = hakios_metal_buffer_contents(_buffer);
-			if (g != NULL) memcpy(_callerBytes, g, _callerLength);
+	const uint8_t *g = (const uint8_t *)hakios_metal_buffer_contents(_buffer);
+	uint8_t *to = (uint8_t *)_callerBytes;
+	uint8_t now[4096];
+
+	if (g == NULL) return;
+	if (_callerBase == NULL) {
+		if (_gpuInflight == 0) memcpy(to, g, _callerLength);
+		return;
+	}
+	for (NSUInteger at = 0; at < _callerLength; at += sizeof(now)) {
+		const NSUInteger n = MIN(_callerLength - at, (NSUInteger)sizeof(now));
+
+		memcpy(now, g + at, n);   /* (one read of write-combined memory) */
+		if (memcmp(now, _callerBase + at, n) == 0) continue;
+		for (NSUInteger i = 0; i < n; i++) {
+			if (now[i] != _callerBase[at + i]) to[at + i] = _callerBase[at + i] = now[i];
 		}
 	}
+}
+
+- (void)hakiosBeginUseOn:(id)commandBuffer
+{
+	if (![self hakiosHasCallerBytes] || _buffer == NULL || ![commandBuffer isKindOfClass:[NamiMetalCommandBuffer class]]) {
+		return;
+	}
+	if (![(NamiMetalCommandBuffer *)commandBuffer hakiosTrackBufferWriteBack:self]) {
+		return;
+	}
+	os_unfair_lock_lock(&_syncLock);
+	[self hakiosTakeCallerBytes];
+	os_unfair_lock_unlock(&_syncLock);
+}
+
+/* a command buffer that used it is done: what the GPU wrote goes to the caller now, whatever else still uses it */
+- (void)hakiosEndUse
+{
+	os_unfair_lock_lock(&_syncLock);
+	if (_gpuInflight > 0) _gpuInflight--;
+	if ([self hakiosHasCallerBytes] && _buffer != NULL) [self hakiosGiveCallerBytes];
+	os_unfair_lock_unlock(&_syncLock);
+}
+
+/* one that used it was let go without a commit */
+- (void)hakiosCancelUse
+{
+	os_unfair_lock_lock(&_syncLock);
+	if (_gpuInflight > 0) _gpuInflight--;
+	os_unfair_lock_unlock(&_syncLock);
 }
 
 - (hakios_metal_buffer *)hakiosBuffer { return _buffer; }
@@ -933,7 +1092,7 @@ HM_REFUSES_OUT_LOUD
 - (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
-- (id)heap                                  { return nil; }   /* every buffer is its own allocation; nil is Metal's answer for that */
+- (id)heap                                  { return _heap; }
 - (NSUInteger)heapOffset                    { return 0; }
 - (BOOL)isAliasable                         { return NO; }
 - (void)makeAliasable
@@ -961,6 +1120,11 @@ HM_REFUSES_OUT_LOUD
 		hm_refusal(self, _cmd, "was given no MTLTextureDescriptor; it returns nil");
 		return nil;
 	}
+	if ([self hakiosHasCallerBytes]) {
+		os_unfair_lock_lock(&_syncLock);
+		[self hakiosTakeCallerBytes];
+		os_unfair_lock_unlock(&_syncLock);
+	}
 	usage = [descriptor usage] == MTLTextureUsageUnknown ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)
 							      : [descriptor usage];
 	usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
@@ -968,14 +1132,16 @@ HM_REFUSES_OUT_LOUD
 						  (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage, (uint64_t)offset,
 						  (uint64_t)bytesPerRow);
 	if (texture == NULL && (bytesPerRow % 64 != 0 || offset % 64 != 0)) {
-		const uint8_t *from = (const uint8_t *)hakios_metal_buffer_contents(_buffer) + offset;
+		const uint8_t *base = [self hakiosHasCallerBytes] ? (const uint8_t *)_callerBytes : (const uint8_t *)hakios_metal_buffer_contents(_buffer);
+		const uint8_t *from = base != NULL ? base + offset : NULL;
 
 		HM_ONCE("a texture over a buffer's rows of %lu bytes from %lu, which the GPU cannot take as they lie, is a copy of them, "
 			"made now\n", (unsigned long)bytesPerRow, (unsigned long)offset);
 		texture = hakios_metal_texture_new_levels([_device hakiosDevice], (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
 							  (unsigned)[descriptor width], (unsigned)[descriptor height], 1, (unsigned)usage);
 		/* (upstream d7170b7f) check the source rows against the buffer before reading */
-		if (texture != NULL && (hakios_metal_buffer_holds_region(_buffer, (uint64_t)offset, texture, (unsigned)[descriptor width],
+		if (texture != NULL && (from == NULL ||
+					hakios_metal_buffer_holds_region(_buffer, (uint64_t)offset, texture, (unsigned)[descriptor width],
 									 (unsigned)[descriptor height], 0, (uint64_t)bytesPerRow, 0) != 0 ||
 					hakios_metal_texture_replace(texture, 0, 0, (unsigned)[descriptor width], (unsigned)[descriptor height], from,
 								     (uint64_t)bytesPerRow) != 0)) {
@@ -1034,12 +1200,21 @@ HM_REFUSES_OUT_LOUD
 
 HM_REFUSES_OUT_LOUD
 
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		pthread_mutex_init(&_shadowLock, NULL);
+	}
+	return self;
+}
+
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device texture:(hakios_metal_texture *)texture
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage
 {
 	/* -[_MTLObjectWithLabel init] is the designated initialiser of a resource: _MTLResource adds no ivars and no
 	 * initialiser of its own, and Apple's own texture chain ends in the same init */
-	self = [super init];
+	self = [self init];
 	if (self == nil) {
 		hakios_metal_texture_free(texture);
 		return nil;
@@ -1064,7 +1239,11 @@ HM_REFUSES_OUT_LOUD
 		hakios_metal_texture_free(_texture);   /* a command buffer still using it keeps its memory */
 	}
 	if (_heap != nil) {   /* (USR-12) */
-		[_heap hakiosRelease:_heapOffset taken:!_heapAliasable gone:YES];
+		if (_heapResident) {
+			[_heap hakiosRelease:_heapOffset taken:!_heapAliasable gone:YES];
+		} else {
+			[_heap hakiosReleaseCounted:_heapBytes];
+		}
 		[_heap release];
 	}
 	if (_iosurface != NULL) {
@@ -1080,6 +1259,7 @@ HM_REFUSES_OUT_LOUD
 		CFRelease(_iosurface);
 	}
 	free(_shadowBase);
+	pthread_mutex_destroy(&_shadowLock);
 	[_shadowUsers release];   /* (redfin hmv12) */
 	if (_turnedSurface != NULL) {
 		hakios_metal_texture_free(_turnedSurface);
@@ -1121,6 +1301,17 @@ HM_REFUSES_OUT_LOUD
 	_heap = [heap retain];
 	_heapOffset = offset;
 	_heapBytes = bytes;
+	_heapResident = YES;
+}
+
+- (void)hakiosSetCountedHeap:(NamiMetalHeap *)heap bytes:(NSUInteger)bytes
+{
+	[heap retain];
+	[_heap release];
+	_heap = heap;
+	_heapOffset = 0;
+	_heapBytes = bytes;
+	_heapResident = NO;
 }
 
 /* the layout's own bytes, every level and slice of it (the core's plan, which -heapTextureSizeAndAlignWithDescriptor:
@@ -1133,7 +1324,7 @@ HM_REFUSES_OUT_LOUD
 /* one in its heap's memory gives its bytes back to the heap; any other is its own kernel allocation, as a buffer is */
 - (void)makeAliasable
 {
-	if (_heap != nil) {
+	if (_heap != nil && _heapResident) {
 		if (!__atomic_exchange_n(&_heapAliasable, YES, __ATOMIC_ACQ_REL)) {
 			[_heap hakiosRelease:_heapOffset taken:YES gone:NO];
 		}
@@ -1158,7 +1349,8 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)isPurgeable                              { return NO; }
 - (BOOL)doesAliasResource:(id)resource
 {
-	if (_heap == nil || ![resource isKindOfClass:[NamiMetalTexture class]] || [resource heap] != _heap) return NO;
+	if (_heap == nil || !_heapResident || ![resource isKindOfClass:[NamiMetalTexture class]] ||
+	    !((NamiMetalTexture *)resource)->_heapResident || [resource heap] != _heap) return NO;
 	return _heapOffset < [resource heapOffset] + [(NamiMetalTexture *)resource hakiosHeapBytes] &&
 	       [resource heapOffset] < _heapOffset + _heapBytes;
 }
@@ -1215,7 +1407,13 @@ HM_REFUSES_OUT_LOUD
 - (id)parentTexture                 { return _parent; }
 - (NSUInteger)parentRelativeLevel   { return _parentLevel; }
 - (NSUInteger)parentRelativeSlice   { return _parentSlice; }
-- (id)rootResource                  { return self; }
+- (id)rootResource
+{
+	NamiMetalTexture *r = self;
+
+	while (r->_parent != nil) r = r->_parent;
+	return r;
+}
 - (id)buffer                        { return nil; }   /* not a view of an MTLBuffer either: the memory is the texture's own */
 - (NSUInteger)bufferOffset          { return 0; }
 - (NSUInteger)bufferBytesPerRow     { return (NSUInteger)hakios_metal_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
@@ -1298,10 +1496,13 @@ HM_REFUSES_OUT_LOUD
 
 - (hakios_metal_texture *)hakiosTransposedTexture
 {
-	if (_transposedTex != NULL) return _transposedTex;
+	hakios_metal_texture *t = __atomic_load_n(&_transposedTex, __ATOMIC_ACQUIRE);
+
+	if (t != NULL) return t;
 	if (_texture == NULL || _device == nil) return NULL;
 	@synchronized (self) {
-		if (_transposedTex != NULL) return _transposedTex;
+		t = __atomic_load_n(&_transposedTex, __ATOMIC_RELAXED);
+		if (t != NULL) return t;
 		hakios_metal_device *dev = [_device hakiosDevice];
 		const unsigned w = hakios_metal_texture_height(_texture);
 		const unsigned h = hakios_metal_texture_width(_texture);
@@ -1311,14 +1512,15 @@ HM_REFUSES_OUT_LOUD
 		const unsigned samples = hakios_metal_texture_samples(_texture);
 		const unsigned usage = hakios_metal_texture_usage(_texture);
 		if (hakios_metal_texture_memoryless(_texture)) {
-			_transposedTex = hakios_metal_texture_new_memoryless(dev, type, fmt, w, h, levels, samples, usage, 0);
+			t = hakios_metal_texture_new_memoryless(dev, type, fmt, w, h, levels, samples, usage, 0);
 		} else if (samples > 1) {
-			_transposedTex = hakios_metal_texture_new_multisample(dev, fmt, w, h, samples, usage);
+			t = hakios_metal_texture_new_multisample(dev, fmt, w, h, samples, usage);
 		} else {
-			_transposedTex = hakios_metal_texture_new_levels(dev, type, fmt, w, h, levels, usage);
+			t = hakios_metal_texture_new_levels(dev, type, fmt, w, h, levels, usage);
 		}
+		__atomic_store_n(&_transposedTex, t, __ATOMIC_RELEASE);
 	}
-	return _transposedTex;
+	return t;
 }
 
 /* A copy a kernel or a pass may have written: its rows back into the surface, the surface's seed moving as for any
@@ -1337,13 +1539,26 @@ HM_REFUSES_OUT_LOUD
 	return _hmPlaneShadow ? IOSurfaceGetHeightOfPlane(_iosurface, _iosurfacePlane) : IOSurfaceGetHeight(_iosurface);
 }
 
+- (void)hakiosMarkBlitWritten
+{
+	if (_parent != nil) {
+		[_parent hakiosMarkBlitWritten];
+		return;
+	}
+	pthread_mutex_lock(&_shadowLock);
+	_blitWritten = YES;
+	pthread_mutex_unlock(&_shadowLock);
+}
+
 - (void)hakiosWriteBackShadow
 {
 	if (_parent != nil) {
 		[_parent hakiosWriteBackShadow];
 		return;
 	}
+	pthread_mutex_lock(&_shadowLock);
 	if (!_shadow || _iosurface == NULL || ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0 && !_blitWritten)) {   /* (ws-hm-alib) */
+		pthread_mutex_unlock(&_shadowLock);
 		return;
 	}
 	/* Only the bytes the GPU changed from the base go back. CoreAnimation draws one surface (the App Library's
@@ -1357,14 +1572,16 @@ HM_REFUSES_OUT_LOUD
 
 	if (now == NULL || IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
 		free(now);
+		pthread_mutex_unlock(&_shadowLock);
 		return;
 	}
 	uint8_t *surface = [self hmShadowRows];   /* (ws-hm-photos) */
+	const BOOL hasBase = _shadowBase != NULL && _shadowBaseBytes >= bytes;
 
-	memcpy(now, _shadowBase != NULL ? _shadowBase : surface, bytes);
+	memcpy(now, hasBase ? _shadowBase : surface, bytes);
 	(void)hakios_metal_texture_read(_texture, 0, 0, hakios_metal_texture_width(_texture), hakios_metal_texture_height(_texture), now,
 					(uint64_t)[self hmShadowRowBytes]);
-	if (_shadowBase == NULL) {
+	if (!hasBase) {
 		memcpy(surface, now, bytes);
 	} else {
 		for (size_t i = 0; i < bytes; i++) {
@@ -1376,7 +1593,9 @@ HM_REFUSES_OUT_LOUD
 	IOSurfaceUnlock(_iosurface, 0, NULL);
 	free(_shadowBase);
 	_shadowBase = now;
+	_shadowBaseBytes = bytes;
 	_shadowSeed = IOSurfaceGetSeed(_iosurface);
+	pthread_mutex_unlock(&_shadowLock);
 	hm_fps_shadow(NO, hm_now() - began);
 }
 
@@ -1395,22 +1614,24 @@ HM_REFUSES_OUT_LOUD
 		[(NamiMetalTexture *)_parent hmPlaneWritten:cb];
 		return;
 	}
-	if (!_hmPlaneNative || _iosurface == NULL || cb == nil || !hm_plane_seed_on() || _hmPlaneLastCb == (void *)cb ||
-	    ![cb respondsToSelector:@selector(addCompletedHandler:)]) {
+	if (!_hmPlaneNative || _iosurface == NULL || cb == nil || !hm_plane_seed_on() ||
+	    ![cb isKindOfClass:[NamiMetalCommandBuffer class]]) {
 		return;
 	}
-	_hmPlaneLastCb = (void *)cb;
-	NamiMetalTexture *written = [self retain];
-	IOSurfaceRef s = (IOSurfaceRef)CFRetain(_iosurface);
-
+	if (![(NamiMetalCommandBuffer *)cb hakiosTrackPlaneWritten:self]) {
+		return;
+	}
+	/* Block_copy retains written (which retains _iosurface until dealloc), so uncommitted CBs release cleanly with no leak. */
+	NamiMetalTexture *written = self;
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-		if (IOSurfaceLock(s, 0, NULL) == kIOReturnSuccess) {
-			IOSurfaceUnlock(s, 0, NULL);
+		(void)done;
+		IOSurfaceRef s = written->_iosurface;
+		if (s != NULL) {
+			if (IOSurfaceLock(s, 0, NULL) == kIOReturnSuccess) {
+				IOSurfaceUnlock(s, 0, NULL);
+			}
+			hm_surface_gen(IOSurfaceGetID(s), 1);
 		}
-		hm_surface_gen(IOSurfaceGetID(s), 1);
-		if (written->_hmPlaneLastCb == (void *)done) written->_hmPlaneLastCb = NULL;
-		CFRelease(s);
-		[written release];
 	}];
 }
 
@@ -1700,10 +1921,16 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 	if (![self hakiosShadowWaitUsers:forced]) {   /* (redfin hmv12) HM_SHADOW_WAIT: no buffer still reading or drawing the copy */
 		return;   /* (a forced refresh with buffers in flight: the next buffer tries again) */
 	}
+	pthread_mutex_lock(&_shadowLock);
+	if ((seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed && !forced) {
+		pthread_mutex_unlock(&_shadowLock);
+		return;
+	}
 	_shadowFrame = hm_tr_frame();
 	__sync_fetch_and_add(&hm_shadow_copies, 1);
 	if (forced) __sync_fetch_and_add(&hm_shadow_forced, 1);
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+		pthread_mutex_unlock(&_shadowLock);
 		return;
 	}
 	const double began = hm_now();
@@ -1716,8 +1943,10 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0 || _blitWritten) {   /* (ws-hm-alib) */
 			const size_t bytes = [self hmShadowRowBytes] * [self hmShadowHeight];   /* (ws-hm-photos) */
 
-			if (_shadowBase == NULL) {
+			if (_shadowBase == NULL || _shadowBaseBytes < bytes) {
+				free(_shadowBase);
 				_shadowBase = malloc(bytes);
+				_shadowBaseBytes = _shadowBase != NULL ? bytes : 0;
 			}
 			if (_shadowBase != NULL) {
 				memcpy(_shadowBase, [self hmShadowRows], bytes);
@@ -1726,6 +1955,7 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 	}
 	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 	_shadowSeed = seed;
+	pthread_mutex_unlock(&_shadowLock);
 	hm_fps_shadow(YES, hm_now() - began);
 	if (hm_trace_on() || hm_now() - began > 0.008) {   /* (redfin hmv4) a surface copied in on the processor */
 		const double ms = (hm_now() - began) * 1e3;
@@ -1784,6 +2014,15 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
  * keeps the parent alive. A view that reinterprets the format or picks out levels needs a descriptor of its own, which
  * hakios-metal does not make yet; LOUD because of what a quiet nil did in the earlier plug-in: CoreAnimation's
  * update_image stored it, unchecked, over a texture it already had, and images composited as nothing. */
+- (NSUInteger)hakiosSliceCount
+{
+	const MTLTextureType t = [self textureType];
+
+	return t == MTLTextureType2DArray || t == MTLTextureType1DArray ? [self arrayLength] :
+	       t == MTLTextureTypeCubeArray ? 6 * [self arrayLength] :
+	       t == MTLTextureTypeCube ? 6 : 1;
+}
+
 - (id)hakiosViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type levels:(NSRange)levels
 			 slices:(NSRange)slices asked:(SEL)cmd
 {
@@ -1794,8 +2033,7 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 	}
 	hakios_metal_texture *own = NULL;
 	/* the texture's slices, as Metal counts a view's: a 2D array's layers, a cube's six faces, one for the rest */
-	const NSUInteger allSlices = [self textureType] == MTLTextureType2DArray || [self textureType] == MTLTextureType1DArray ? [self arrayLength] :
-				     [self textureType] == MTLTextureTypeCubeArray ? 6 * [self arrayLength] : [self textureType] == MTLTextureTypeCube ? 6 : 1;
+	const NSUInteger allSlices = [self hakiosSliceCount];
 
 	/* the whole texture as it is shares its handle; anything else (a level, a slice, another format of the same size a
 	 * pixel -- MPS takes each level of a pyramid so) is the core's own view of the same memory */
@@ -1829,8 +2067,7 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 	view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
 	view->_uniqueIdentifier = hm_next_resource_id();
 	if (_iosurface != NULL) {
-		view->_iosurface = (IOSurfaceRef)CFRetain(_iosurface);
-		view->_iosurfacePlane = _iosurfacePlane;
+		[view hakiosSetIOSurface:_iosurface plane:_iosurfacePlane];
 	}
 	return view;
 }
@@ -1838,7 +2075,7 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 - (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
 {
 	return [self hakiosViewWithPixelFormat:pixelFormat textureType:[self textureType]
-					levels:NSMakeRange(0, [self mipmapLevelCount]) slices:NSMakeRange(0, 1) asked:_cmd];
+					levels:NSMakeRange(0, [self mipmapLevelCount]) slices:NSMakeRange(0, [self hakiosSliceCount]) asked:_cmd];
 }
 
 - (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices
@@ -2038,7 +2275,12 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 - (NSInteger)compressionFeedback          { return 0; }
 - (BOOL)isDrawable                        { return NO; }   /* no CAMetalLayer hands these out */
 - (unsigned)swizzleKey                    { return 0; }    /* the identity swizzle's key */
-- (NSUInteger)numFaces                    { return 1; }    /* a cube has six; this is not one */
+- (NSUInteger)numFaces
+{
+	const MTLTextureType t = [self textureType];
+
+	return (t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray) ? 6 : 1;
+}
 - (NSUInteger)rotation                    { return 0; }
 - (uint64_t)uniqueIdentifier              { return _uniqueIdentifier; }
 - (uint64_t)gpuHandle                     { return _uniqueIdentifier; }
@@ -2099,19 +2341,24 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 				(unsigned long)level);
 		return NO;
 	}
-	root->_blitWritten = YES;
+	[root hakiosMarkBlitWritten];
 	[root hakiosRefreshShadow];
+	pthread_mutex_lock(&root->_shadowLock);
 	if (root->_shadowBase == NULL) {
 		const size_t bytes = IOSurfaceGetBytesPerRow(root->_iosurface) * IOSurfaceGetHeight(root->_iosurface);
 
 		if (IOSurfaceLock(root->_iosurface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
 			uint8_t *b = malloc(bytes);
 
-			if (b != NULL) memcpy(b, IOSurfaceGetBaseAddress(root->_iosurface), bytes);
+			if (b != NULL) {
+				memcpy(b, IOSurfaceGetBaseAddress(root->_iosurface), bytes);
+				root->_shadowBase = b;
+				root->_shadowBaseBytes = bytes;
+			}
 			IOSurfaceUnlock(root->_iosurface, kIOSurfaceLockReadOnly, NULL);
-			root->_shadowBase = b;
 		}
 	}
+	pthread_mutex_unlock(&root->_shadowLock);
 	if ([(NamiMetalCommandBuffer *)cb hakiosAddWriteBack:root blit:YES]) {
 		[root hakiosShadowUse:cb writer:YES];   /* HM_SHADOW_WAIT: a writer until its write-back has run */
 	}
@@ -2139,18 +2386,29 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 		HM_ONCE("replaceRegion wb: a region of a surface's copy is not written into the surface (format %u, %u bytes a pixel)\n", fmt, bpp);
 		return;
 	}
-	if (IOSurfaceLock(s, 0, NULL) != kIOReturnSuccess) return;
+	pthread_mutex_lock(&root->_shadowLock);
+	const BOOL current = IOSurfaceGetSeed(s) == root->_shadowSeed;
+
+	if (IOSurfaceLock(s, 0, NULL) != kIOReturnSuccess) {
+		pthread_mutex_unlock(&root->_shadowLock);
+		return;
+	}
 	uint8_t *surface = IOSurfaceGetBaseAddress(s);
 
 	for (NSUInteger y = 0; y < region.size.height; y++) {
 		const size_t at = (region.origin.y + y) * bpr + region.origin.x * bpp;
+		const size_t rowCopy = region.size.width * bpp;
 		const uint8_t *row = (const uint8_t *)bytes + y * bytesPerRow;
 
-		memcpy(surface + at, row, region.size.width * bpp);
-		if (root->_shadowBase != NULL) memcpy(root->_shadowBase + at, row, region.size.width * bpp);
+		memcpy(surface + at, row, rowCopy);
+		if (root->_shadowBase != NULL && at <= root->_shadowBaseBytes && rowCopy <= root->_shadowBaseBytes - at) {
+			memcpy(root->_shadowBase + at, row, rowCopy);
+		}
 	}
 	IOSurfaceUnlock(s, 0, NULL);
-	root->_shadowSeed = IOSurfaceGetSeed(s);
+	/* (GPU-49) a copy that was behind its surface stays behind: the next use takes the rest of it in, these rows with it */
+	if (current) root->_shadowSeed = IOSurfaceGetSeed(s);
+	pthread_mutex_unlock(&root->_shadowLock);
 	__sync_fetch_and_add(&hm_wb_put, 1);
 }
 
@@ -2406,7 +2664,7 @@ HM_REFUSES_OUT_LOUD
 	 * supportIndirectCommandBuffers, textureWriteRoundingMode and meshFunction (nil here), and answers <MTLRenderPipelineState> from them */
 	self = [super initWithDevice:device pipelineStateDescriptor:descriptor];
 	if (self == nil) {
-		hakios_metal_program_free(program);
+		hm_program_free(program);
 		return nil;
 	}
 	_hakiosDevice = [device retain];
@@ -2418,17 +2676,17 @@ HM_REFUSES_OUT_LOUD
 - (void)dealloc
 {
 	for (id v in [_specialised objectEnumerator]) {
-		if ([v isKindOfClass:[NSValue class]]) hakios_metal_program_free((hakios_metal_program *)[v pointerValue]);
+		if ([v isKindOfClass:[NSValue class]]) hm_program_free((hakios_metal_program *)[v pointerValue]);
 	}
 	for (id v in [_specialisedVs objectEnumerator]) {
-		if ([v isKindOfClass:[NSValue class]]) hakios_metal_program_free((hakios_metal_program *)[v pointerValue]);
+		if ([v isKindOfClass:[NSValue class]]) hm_program_free((hakios_metal_program *)[v pointerValue]);
 	}
 	[_specialisedVs release];
 	[_specialised release];
 	[_vsAir release];
 	[_fsAir release];
 	if (_program != NULL) {
-		hakios_metal_program_free(_program);   /* a draw in flight keeps its own reference */
+		hm_program_free(_program);   /* a draw in flight keeps its own reference */
 	}
 	[_hakiosDevice release];
 	[super dealloc];

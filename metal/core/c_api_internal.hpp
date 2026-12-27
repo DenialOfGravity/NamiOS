@@ -83,6 +83,7 @@ struct PurgeBuf {
     uint64_t length = 0;
     bool bufCache = false;
     bool exposed = false;
+    bool inVolatileList = false;   // (GPU-49 B19) guarded by dev->purgeLock
     unsigned state = kPurgeNonVolatile;
     std::shared_ptr<Buffer> buf;
 };
@@ -98,6 +99,7 @@ struct PurgeTex {
     unsigned origin = 0;
     bool exposed = false;
     bool memoryless = false;
+    bool inVolatileList = false;   // (GPU-49 B19) guarded by dev->purgeLock
     std::atomic<bool> materialized{false};
     unsigned state = kPurgeNonVolatile;
     std::shared_ptr<Texture> tex;
@@ -241,60 +243,106 @@ struct hakios_metal_program {
 };
 
 
+// (GPU-49 B19 / B27) Allocate purged backing OUTSIDE PurgeBuf::m so OOM -> runPoolPurgeHook() -> purgeVolatileOnly()
+// never re-enters PurgeBuf::m, and never mirror into b->buffer (which would leave use_count() == 2 while Volatile).
+inline std::shared_ptr<Buffer> materializeBuf(PurgeBuf& p) {
+    hakios_metal_device* dev = nullptr;
+    uint64_t length = 0;
+    bool bufCache = false;
+    {
+        std::lock_guard<std::mutex> g(p.m);
+        if (p.buf != nullptr) return p.buf;
+        dev = p.dev;
+        length = p.length;
+        bufCache = p.bufCache;
+    }
+    if (dev == nullptr || dev->gpu == nullptr) return nullptr;
+    std::string why;
+    auto fresh = newBuffer(*dev->gpu, length ? length : 1, &why, kPoolApp, bufCache);
+    if (fresh != nullptr && fresh->contents() != nullptr) {
+        memset(fresh->contents(), 0, size_t(fresh->length()));
+    }
+    std::lock_guard<std::mutex> g(p.m);
+    if (p.buf == nullptr && fresh != nullptr) {
+        p.buf = std::move(fresh);
+    }
+    return p.buf;
+}
+
+inline std::shared_ptr<Texture> materializeTex(hakios_metal_texture* t, PurgeTex& p) {
+    hakios_metal_device* dev = nullptr;
+    TextureDesc desc{};
+    uint64_t resId = 0;
+    bool memoryless = false;
+    {
+        std::lock_guard<std::mutex> g(p.m);
+        if (p.tex != nullptr) return p.tex;
+        dev = p.dev;
+        desc = p.desc;
+        resId = p.resId;
+        memoryless = p.memoryless;
+    }
+    if (dev == nullptr || dev->gpu == nullptr) return nullptr;
+    std::string why;
+    auto fresh = Texture::make(*dev->gpu, desc, &why);
+    if (fresh != nullptr) {
+        if (memoryless) fresh->setMemoryless(true);
+        if (fresh->buffer() != nullptr && !memoryless && fresh->buffer()->contents() != nullptr) {
+            memset(fresh->buffer()->contents(), 0, size_t(fresh->buffer()->length()));
+        }
+        Texture::registerResourceId(resId, fresh);   // (GPU-49 B27) keep Texture::byResourceId(resId) working
+    }
+    std::lock_guard<std::mutex> g(p.m);
+    if (p.tex == nullptr && fresh != nullptr) {
+        p.tex = std::move(fresh);
+        if (p.tex->buffer() != nullptr) {
+            p.allocBytes = p.tex->buffer()->length();
+            if (t != nullptr) t->allocBytes = p.allocBytes;
+        }
+        p.bytesPerRow = p.tex->bytesPerRow();
+        if (t != nullptr) t->bytesPerRow = p.bytesPerRow;
+        if (t != nullptr && !t->canPurge) {
+            t->texture = p.tex;
+            p.materialized.store(true, std::memory_order_release);
+        }
+    }
+    return p.tex;
+}
+
 inline std::shared_ptr<Buffer> liveBuf(hakios_metal_buffer* b) {
     if (b == nullptr) return nullptr;
     if (__builtin_expect(b->purge == nullptr, 1)) return b->buffer;
-    std::lock_guard<std::mutex> g(b->purge->m);
-    if (b->purge->buf == nullptr && b->purge->dev != nullptr && b->purge->dev->gpu != nullptr) {
-        std::string why;
-        b->purge->buf = newBuffer(*b->purge->dev->gpu, b->purge->length ? b->purge->length : 1, &why, kPoolApp, b->purge->bufCache);
-        if (b->purge->buf != nullptr && b->purge->buf->contents() != nullptr) {
-            memset(b->purge->buf->contents(), 0, size_t(b->purge->buf->length()));
-        }
+    {
+        std::lock_guard<std::mutex> g(b->purge->m);
+        if (b->purge->buf != nullptr) return b->purge->buf;
     }
-    b->buffer = b->purge->buf;
-    return b->purge->buf;
+    return materializeBuf(*b->purge);
 }
 inline std::shared_ptr<Texture> liveTex(hakios_metal_texture* t) {
     if (t == nullptr) return nullptr;
     if (__builtin_expect(t->purge == nullptr, 1)) return t->texture;
     if (!t->canPurge && __builtin_expect(t->purge->materialized.load(std::memory_order_acquire), 1)) return t->texture;
-    std::lock_guard<std::mutex> g(t->purge->m);
-    if (t->purge->tex == nullptr && t->purge->dev != nullptr && t->purge->dev->gpu != nullptr) {
-        std::string why;
-        t->purge->tex = Texture::make(*t->purge->dev->gpu, t->purge->desc, &why);
-        if (t->purge->tex != nullptr) {
-            if (t->purge->memoryless) t->purge->tex->setMemoryless(true);
-            if (t->purge->tex->buffer() != nullptr) {
-                t->purge->allocBytes = t->purge->tex->buffer()->length();
-                t->allocBytes = t->purge->allocBytes;
-                if (!t->purge->memoryless && t->purge->tex->buffer()->contents() != nullptr) {
-                    memset(t->purge->tex->buffer()->contents(), 0, size_t(t->purge->tex->buffer()->length()));
-                }
-            }
-            t->purge->bytesPerRow = t->purge->tex->bytesPerRow();
-            t->bytesPerRow = t->purge->bytesPerRow;
-        }
+    {
+        std::lock_guard<std::mutex> g(t->purge->m);
+        if (t->purge->tex != nullptr) return t->purge->tex;
     }
-    t->texture = t->purge->tex;
-    if (!t->canPurge && t->texture != nullptr) t->purge->materialized.store(true, std::memory_order_release);
-    return t->purge->tex;
+    return materializeTex(t, *t->purge);
 }
 inline void markBufExposed(hakios_metal_buffer* b) {
     if (b == nullptr) return;
-    b->exposed = true;
     if (b->purge != nullptr) {
         std::lock_guard<std::mutex> g(b->purge->m);
         b->purge->exposed = true;
     }
+    b->exposed = true;
 }
 inline void markTexExposed(hakios_metal_texture* t) {
     if (t == nullptr) return;
-    t->exposed = true;
     if (t->purge != nullptr) {
         std::lock_guard<std::mutex> g(t->purge->m);
         t->purge->exposed = true;
     }
+    t->exposed = true;
 }
 
 inline hakios_metal_texture* wrapOwnTexture(hakios_metal_device* d, const TextureDesc& desc, std::shared_ptr<Texture> t) {
@@ -306,8 +354,23 @@ inline hakios_metal_texture* wrapOwnTexture(hakios_metal_device* d, const Textur
     r->resId = t->resourceId();
     r->bpp = t->info().bytesPerPixel;
     r->origin = t->compressed() ? 3u : t->overBufferRows() ? 2u : t->surface() != 0 ? 1u : 0u;
-    r->canPurge = (r->allocBytes >= kPurgeMinBytes && !t->memoryless());
-    r->texture = std::move(t);
+    r->canPurge = purgeOn() && (r->allocBytes >= kPurgeMinBytes && !t->memoryless());
+    if (r->canPurge) {
+        // (GPU-49 B19) Initialize immutable PurgeTex up front; purge->tex is sole owner (no b/t->texture race or use_count==2).
+        auto pm = std::make_shared<PurgeTex>();
+        pm->dev = d;
+        pm->desc = desc;
+        pm->allocBytes = r->allocBytes;
+        pm->bytesPerRow = r->bytesPerRow;
+        pm->resId = r->resId;
+        pm->bpp = r->bpp;
+        pm->origin = r->origin;
+        pm->state = kPurgeNonVolatile;
+        pm->tex = std::move(t);
+        r->purge = std::move(pm);
+    } else {
+        r->texture = std::move(t);
+    }
     return r;
 }
 

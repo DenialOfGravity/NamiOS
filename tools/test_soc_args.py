@@ -92,7 +92,7 @@ def redfin_like(soc_ranges=b'', smem=0x80900000):
                                    ('reg', u32(0x3d00000, 0x40000, 0x3d61000, 0x800, 0x3de0000, 0x1000)),
                                    ('reg-names', s('kgsl_3d0_reg_memory', 'cx_dbgc', 'rscc')),
                                    ('interrupts', u32(0, 300, 4)),
-                                   ('iommus', u32(0x31, 0x0, 0x401, 0x31, 0x5, 0x400, 0x31, 0x4, 0x0))], []),
+                                   ('iommus', u32(0x31, 0x0, 0x401, 0x31, 0x5, 0x400, 0x31, 0x4, 0x400))], []),
         ('qcom,gpucc@3d90000', [('compatible', s('qcom,lito-gpucc', 'syscon')), ('reg', u32(0x3d90000, 0x9000))], []),
         ('qcom,lpass@3000000', [('compatible', s('qcom,pil-tz-generic')), ('reg', u32(0x3000000, 0x100)), ('memory-region', u32(0x11))], []),
         ('qcom,mss@4080000', [('compatible', s('qcom,pil-tz-generic')), ('reg', u32(0x4080000, 0x100)), ('memory-region', u32(0x13))], []),
@@ -107,9 +107,18 @@ def redfin_like(soc_ranges=b'', smem=0x80900000):
         ('i2c@98c000', [('compatible', s('qcom,i2c-geni')), ('reg', u32(0x98c000, 0x4000)),
                         ('#address-cells', u32(1)), ('#size-cells', u32(0))], [
             ('drv2624@5a', [('compatible', s('ti,drv2624')), ('reg', u32(0x5a))], [])]),
+        ('i2c@984000', [('compatible', s('qcom,i2c-geni')), ('reg', u32(0x984000, 0x4000)),
+                        ('#address-cells', u32(1)), ('#size-cells', u32(0))], [
+            ('st21nfc@08', [('compatible', s('st,st21nfc')), ('reg', u32(0x08))], [])]),
         ('spi@880000', [('compatible', s('qcom,spi-geni')), ('reg', u32(0x880000, 0x4000)),
                         ('#address-cells', u32(1)), ('#size-cells', u32(0))], [
             ('touch@0', [('compatible', s('sec,sec_ts')), ('reg', u32(0))], [])]),
+        ('qcom,msm-imem@146ab000', [('compatible', s('qcom,msm-imem')), ('reg', u32(0x146ab000, 0x1000)),
+                                    ('#address-cells', u32(1)), ('#size-cells', u32(1)),
+                                    ('ranges', u32(0, 0x146ab000, 0x1000))], [
+            ('restart_reason@65c', [('compatible', s('qcom,msm-imem-restart_reason')), ('reg', u32(0x65c, 4))], [])]),
+        ('qcom,lmh-cpu-vdd@18358800', [('compatible', s('qcom,lmh-cpu-vdd')), ('reg', u32(0x18358800, 0x1000))], []),
+        ('qcom,lmh-cpu-vdd@18350800', [('compatible', s('qcom,lmh-cpu-vdd')), ('reg', u32(0x18350800, 0x1000))], []),
         ('qcom,gcc@100000', [('compatible', s('qcom,gcc-lito', 'syscon')), ('reg', u32(0x100000, 0x1f0000))], []),
         ('qcom,camcc@ad00000', [('compatible', s('qcom,lito-camcc', 'syscon')), ('reg', u32(0xad00000, 0x10000))], []),
         ('qcom,spmi@c440000', [('compatible', s('qcom,spmi-pmic-arb')),

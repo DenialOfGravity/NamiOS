@@ -157,8 +157,7 @@ parse_dec_u32(const char **sp, bool *ok)
 static uint64_t wl_smmu_pa, wl_wlan_pa, wl_pool_pa, wl_msa_pa;
 #define SMMU_PA         wl_smmu_pa
 #define SMMU_SIZE       0x00100000U
-#define WLAN_SID        0xc0U
-#define WLAN_SID_MASK   0x1U
+/* WLAN stream ID and mask loaded from NAMI_STREAM_WLAN */
 #define CB_CBAR         0x0001f000U
 #define CB_CBA2R        0x00000001U
 #define CB_SCTLR        0x000000e0U
@@ -6274,7 +6273,13 @@ sweet_wlan_init(void)
 		return;
 	}
 	/* Must run before sweet_abp_init() boots the modem. */
-	sw_smmu_ok = (smmu_stream_identity(WLAN_SID, WLAN_SID_MASK, "WLAN") == 0);
+	uint32_t wlan_sid = 0, wlan_mask = 0;
+	if (!nami_soc_stream(NAMI_STREAM_WLAN, &wlan_sid, &wlan_mask)) {
+		WLOG("missing wlan board stream ID, skipping WLAN DMA");
+		sw_enabled = 0;
+		return;
+	}
+	sw_smmu_ok = (smmu_stream_identity(wlan_sid, wlan_mask, "WLAN") == 0);
 	thread_t th = THREAD_NULL;
 	if (kernel_thread_start(sweet_wlan_thread, NULL, &th) != KERN_SUCCESS) {
 		WLOG("kernel_thread_start failed");

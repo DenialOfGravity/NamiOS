@@ -27,7 +27,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [TEL-07](TEL-07.md) | Wi-Fi calling: give the modem's own IMS the phone's Wi-Fi | unassigned | tier 3 of 4 | 3/5 (calls where there is Wi-Fi but no mobile signal) / 5/5 (guess: a packet forwarder between the modem and Wi-Fi, IPsec perhaps) | light for steps 1-3, medium after that | yes: SIM PIN, airplane mode with Wi-Fi on, test calls | TEL-06 (VoLTE, merged 2026-12-25) |
 | [TEL-09](TEL-09.md) | Enable cellular IPv6 on pdp_ip0 and stage Dual-SIM / eSIM (P2 eUICC + P1 DSDS) bring-up | unassigned | tier 3 of 4 | 4/5 (unlocks native IPv6 / IPv4v6 / CLAT46 cellular data on `pdp_ip0` with a small kernel patch, and lays out the staged roadmap for P2 eSIM and P1+P2 DSDS) / 2/5 for Part A (IPv6), 4/5 for Part B (Dual-SIM/eSIM) | light for Part A (1 `pa27 cycle` RAM boot, `ifconfig pdp_ip0` + IPv6 curl/ping over cellular with Wi-Fi off); heavy for Part B (SIM/eSIM provisioning, QMI_NAS muxing) | yes (SIM PIN unlock + cellular IPv6 check with Wi-Fi off; eSIM profile / Dual-SIM testing if Part B is pursued) | TEL-02 (done), TEL-03 (done); **shares `sweet_ipa.c:1510` IPv6 TX fix with `TEL-07`** |
 
-## todo (17)
+## todo (18)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -48,6 +48,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [SYS-23](SYS-23.md) | Versioned nami_*_ops and nami_kpi ABI for drop-in kexts | unassigned | tier 4 of 4 | 3/5 (makes the kernel-to-driver ops and KPI contract self-checking so future separately-compiled drop-in kexts fail closed on ABI mismatch instead of silently corrupting memory) / 2/5 | light (one RAM boot verifying every driver registers cleanly with valid ABI version/size; boot slot untouched) | no | `SYS-12`, `SYS-18`, `SYS-19`, `SYS-20`, `SYS-22` (run *after* ops interfaces settle so we version them once) |
 | [SYS-24](SYS-24.md) | Zero-hardware-driver minimal safe boot proof (NAMI_NO_DRIVERS=1 on QEMU) | unassigned | tier 4 of 4 | 5/5 (proves the generic NamiOS base kernel actually *boots* without panicking when all 52 hardware drivers are absent — turning generic-kernel health into a repeatable host-only QEMU smoke test with zero phone time) / 3/5 | none (runs purely on host `qemu-system-aarch64`, zero Pixel 5 time; optional 1-boot check if any `core/` null-guard fix also touches Pixel 5 paths) | yes, once at start if `qemu-system-aarch64` is not installed yet (`sudo apt install qemu-system-arm`) | `SYS-12` (done), `SYS-19` (vendor-neutral `core/nami_fdt.c`), `SYS-21` (generic ARMv8 early boot) |
 | [SYS-25](SYS-25.md) | Pluggable camera core interconnect (core/nami_camera) decoupling iOS capture from ISP/sensor drivers | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
+| [SYS-26](SYS-26.md) | Pluggable display panel and DPU interconnect (core/nami_panel) separating OLED DCS and DPU from AppleCLCD | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 
 ## done (136)
 

@@ -1,20 +1,26 @@
 /*
- * NamiOS display shared state, vendor-neutral scanout modifier caps, and
- * driver interface (SYS-12 step 6, SYS-22).
+ * NamiOS display shared state, vendor-neutral scanout modifier caps, DPU
+ * backend interconnect, and driver interface (SYS-12 step 6, SYS-22, SYS-26).
  *
- * Generic display state (display_off, pm_idle_flags, bl_nits, fb_sleep_blank)
- * and scanout modifier negotiation (nami_display_caps) live in core/ so
- * IOPMrootDomain, sweet_motion, SweetMesa, and NamiSurface do not link
- * directly against hardware display drivers (iokit/Kernel/arm/nami/qcom/).
+ * Generic display state (display_off, pm_idle_flags, bl_nits, fb_sleep_blank),
+ * scanout modifier negotiation (nami_display_caps), DPU backend operations
+ * (nami_dpu_ops with warm linear framebuffer fallback), and pluggable panel
+ * selection (core/nami_panel.h) live in core/ so IOPMrootDomain, sweet_motion,
+ * SweetMesa, and NamiSurface do not link directly against hardware display
+ * drivers (iokit/Kernel/arm/nami/qcom/ or periph/nami_panel_*.c).
  *
  * Driver-to-core contract:
  *   1. Register display runtime hooks via nami_display_register() (optional).
- *   2. Register static hardware geometry and supported scanout modifiers via
+ *   2. Register a hardware DPU backend via nami_dpu_register() (optional).
+ *      When no DPU driver registers, core/ falls back to the warm bootloader
+ *      linear framebuffer ("warm-linear-fb", NAMI_DISP_MOD_LINEAR only).
+ *   3. Register static hardware geometry and supported scanout modifiers via
  *      nami_display_caps_register(). NAMI_DISP_MOD_LINEAR is always forced on
  *      as the universal baseline; optional modifiers (Qualcomm UBWC, ARM AFBC,
  *      NVIDIA block-linear) are advertised in supported_mods and negotiated
  *      with GPU capabilities (core/nami_gpu.h) and runtime policy.
- *   3. When no display driver is registered, core/ reports linear-only caps.
+ *   4. Panel drivers in periph/ register via nami_panel_register_ops()
+ *      (core/nami_panel.h) and are selected at display startup.
  */
 #ifndef _NAMI_DISPLAY_H_
 #define _NAMI_DISPLAY_H_
@@ -22,6 +28,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "nami_panel.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +53,29 @@ struct nami_display_caps {
 	uint32_t max_refresh_hz;                  /* peak panel refresh rate */
 	uint32_t supported_mods;                  /* NAMI_DISP_MOD_* bitmask supported by DPU (LINEAR always set) */
 	uint32_t enabled_mods;                    /* NAMI_DISP_MOD_* bitmask currently enabled by runtime policy */
+};
+
+/* Linear / modifier-tagged frame descriptor for nami_dpu_ops.present_surface() (SYS-26). */
+struct nami_dpu_surface {
+	const void *pixels;       /* kernel VA of pixel data (required for warm linear FB fallback) */
+	uint64_t    phys_addr;    /* physical address (optional for DMA-capable DPU backends) */
+	uint32_t    width;
+	uint32_t    height;
+	uint32_t    stride;       /* bytes per row */
+	uint32_t    pixel_format; /* FourCC (e.g. 0x42475241 = 'BGRA') */
+	uint32_t    modifier;     /* NAMI_DISP_MOD_* (0 treated as NAMI_DISP_MOD_LINEAR) */
+	uint32_t    dst_x;        /* destination origin in panel pixels */
+	uint32_t    dst_y;
+};
+
+/* Pluggable display controller / DPU backend interface (SYS-26). */
+struct nami_dpu_ops {
+	const char *name;
+	int  (*present_surface)(void *ctx, const struct nami_dpu_surface *surf);
+	int  (*wait_vsync)(void *ctx, uint64_t *ts_abs_out, uint64_t *seq_out);
+	int  (*set_power)(void *ctx, bool on);
+	int  (*send_dsi_cmd)(void *ctx, const struct nami_dsi_cmd *cmd);
+	bool (*get_caps)(void *ctx, struct nami_display_caps *out);
 };
 
 extern volatile int sweet_display_off;
@@ -77,6 +108,22 @@ uint32_t nami_display_supported_mods(void);
 uint32_t nami_display_enabled_mods(void);
 bool     nami_display_mod_enabled(uint32_t mod);
 int      nami_display_mod_set(uint32_t mod, bool on);
+
+/* DPU backend registration & warm linear framebuffer fallback (SYS-26). */
+void        nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx);
+void        nami_dpu_warm_fb_configure(void *fb_kva, uint64_t fb_pa,
+                                       uint32_t width, uint32_t height, uint32_t stride);
+bool        nami_dpu_is_fallback(void);
+const char *nami_dpu_driver_name(void);
+int         nami_dpu_present_surface(const struct nami_dpu_surface *surf);
+int         nami_dpu_wait_vsync(uint64_t *ts_abs_out, uint64_t *seq_out);
+int         nami_dpu_set_power(bool on);
+int         nami_dpu_send_dsi_cmd(const struct nami_dsi_cmd *cmd);
+bool        nami_dpu_get_caps(struct nami_display_caps *out);
+
+#ifndef KERNEL
+void        nami_display_reset_for_test(void);
+#endif
 
 #ifdef __cplusplus
 }

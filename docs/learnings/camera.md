@@ -33,3 +33,7 @@ Evidence: tsample cameracaptured on r27-sys04-6 (289 of 300 samples in IOSurface
 ### L8 · 2026-12-27 23:09 · SYS-04/claude · r27-sys04-9 (1E01442F) · observed
 The hardware picture path (nami.cam.ife=1, nami_ife.c: IFE0/CSID0 to NV12) gets clean data but no picture on SM7250: CSID0 counts about 169000 packets with ecc/crc 0 and IPP irq 0x1ff8, IFE0 raises 0x1e, yet write masters WM3/WM4 report 0/0 and the bus irq stays 0x2, so nothing is written and the driver falls back to RAW10 after 1.5 s. The fault is therefore between the IFE pipeline output and the bus write masters (WM/composite-group configuration), not in the sensor, CSIPHY or CSID set-up
 Evidence: r27-sys04-6, nami.cam.ife=1 with the back camera at 2016x1512, klog IFE lines at the fallback
+
+### L9 · 2026-12-27 23:09 · SYS-04/claude · r27-sys04-9 (1E01442F) · observed
+Files /private/var/local/camera-* override the matching nami.cam.* switches in NamiCamera.dylib: a first character 0 means off, an EMPTY file means on. A leftover empty camera-ife from 25 December forced the hardware path on while nami.cam.ife read 0. Look at ls /private/var/local/camera-* before trusting nami.cam.*
+Evidence: phone/camera im_flag_bool(); /var/local/camera-ife.st-prev on the phone (empty, 25 Dec)

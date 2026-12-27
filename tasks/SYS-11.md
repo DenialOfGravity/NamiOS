@@ -114,4 +114,4 @@ Booting a second phone model is not part of "done": this proves the kernel is ge
 - The base image's ADT and `device.toml` disagree about a value that works today. Report both; do not pick one silently.
 
 ## Result log
-
+- 2026-12-27 02:11 SYS-11/antigravity [r27-gpu48-1 (AE1C51AF)]: Read learnings: kernel L1-L6, build L1-L9, tooling L49/L54/L56, state L4, display L31, perf L14. Step 1 done (host-verified): added mkadt.apply_nami_board() wired into both mkimage.apply_adt_edits() and installer/builder.py, verified byte-for-byte identical /chosen/nami-board (33 props, 26 soc addrs) via test_sys11_board_adt.py, pytest installer/tests (17 passed), agent-check.py (13 checks), and built r27-sys11-step1 with worktree mkimage.py. GPU-48 holds perf lease on phone, so holding RAM boot until lease clears. Next: Step 2 (read /chosen/nami-board in kernel after SecureDTInit).

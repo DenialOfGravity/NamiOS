@@ -667,6 +667,16 @@ def build_boot_image(
             mkadt_mod.validate_nami_board_node(root, mkadt_mod.load_required_board_keys(repo_dir=repo_root))
         except (FileNotFoundError, ValueError) as exc:
             raise InstallerError(f"Boot image ADT board validation failed: {exc}") from exc
+        # SYS-35: where the kernel's in-memory patches of iOS userland go in this iOS build
+        ios_profile_mod = importlib.import_module("ios_profile")
+        try:
+            ios_note = ios_profile_mod.apply_nami_ios(
+                root, mkadt_mod.load_device_toml(repo_dir=repo_root, codename=ACTIVE_DEVICE.codename), repo_dir=repo_root
+            )
+        except ValueError as exc:
+            raise InstallerError(f"iOS build profile is not usable: {exc}") from exc
+        if ios_note:
+            log(f"  {ios_note}")
         if enable_touchid:
             mkadt_mod.apply_touchid_label(root)
         adt_bin.write_bytes(adt_mod.serialize(root))

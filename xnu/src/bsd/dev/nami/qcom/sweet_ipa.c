@@ -650,7 +650,7 @@ ev_read(int e, struct gsi_evt *out)
  * sweet_power.c's sleep loop. Called on CPU0 with interrupts masked, the other CPUs off. enter: true = something came
  * in meanwhile, do not sleep.
  */
-#define GSI_INTID               464u
+static uint32_t gsi_intid;
 #define GSI_TYPE_IRQ_MSK        0x12088u
 #define GSI_IEOB_IRQ_MSK        0x120b8u
 #define GSI_IEOB_IRQ_CLR        0x120c0u
@@ -662,15 +662,19 @@ extern void sweet_spi_mask(uint32_t intid, bool masked);
 static void
 gsi_irq(__unused void *arg)
 {
-	sweet_spi_mask(GSI_INTID, true);        /* only the sleep loop uses it, without taking it */
+	sweet_spi_mask(gsi_intid, true);        /* only the sleep loop uses it, without taking it */
 }
 
 static void
 gsi_irq_attach(void)
 {
 	if (!gsi_spi_ok) {
-		gsi_spi_ok = sweet_spi_attach(GSI_INTID, false, gsi_irq, NULL);
-		sweet_spi_mask(GSI_INTID, true);
+		if (gsi_intid == 0 && !nami_soc_irq(NAMI_IRQ_IPA_GSI, &gsi_intid)) {
+			printf("SWEET IPA: missing ipa_gsi board IRQ, sleep wake off\n");
+			return;
+		}
+		gsi_spi_ok = sweet_spi_attach(gsi_intid, false, gsi_irq, NULL);
+		sweet_spi_mask(gsi_intid, true);
 	}
 }
 
@@ -704,7 +708,7 @@ sweet_ipa_syssleep_enter(void)
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type | 1u << 3);       /* IEOB */
 	(void)gsi_rd(GSI_TYPE_IRQ_MSK);
 	gsi_slp_armed = true;
-	sweet_spi_mask(GSI_INTID, false);
+	sweet_spi_mask(gsi_intid, false);
 	return ev_waiting();
 }
 
@@ -722,7 +726,7 @@ sweet_ipa_syssleep_exit(void)
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type);
 	gsi_wr(GSI_IEOB_IRQ_MSK, 0);
 	gsi_wr(GSI_IEOB_IRQ_CLR, 1u << EV_SHARED);
-	sweet_spi_mask(GSI_INTID, true);
+	sweet_spi_mask(gsi_intid, true);
 }
 
 static int

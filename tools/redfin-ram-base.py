@@ -114,7 +114,7 @@ def main():
         margs = shlex.split(run([sys.executable, os.path.join(mkb, 'unpack_bootimg.py'), '--boot_img', base,
                                  '--out', u, '--format=mkbootimg']))
         pay = bytearray(open(os.path.join(u, 'ramdisk'), 'rb').read())
-        assert pay[:8] == b'SWEETXNU', 'BASE ramdisk is not a SWEETXNU payload'
+        assert pay[:8] in (b'SWEETXNU', b'NAMIXNU\0'), 'BASE ramdisk is not a NAMI/SWEETXNU payload'
         adt_off, adt_size = struct.unpack_from('<2Q', pay, 0x20)
         a = bytes(pay[adt_off:adt_off + adt_size])
         (o, n) = find_prop(a, 0, ['chosen'], 'dram-base')

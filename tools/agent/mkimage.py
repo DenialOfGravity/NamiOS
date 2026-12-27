@@ -176,7 +176,7 @@ def _next_phandle(root):
     return struct.pack('<I', mx + 1)
 
 
-def apply_adt_edits(adt_bytes, mp_dir, repo_dir):
+def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
     """Idempotently enforce [adt] from state/redfin.toml plus MKIMAGE_ADT_* env overrides.
 
     Returns (new_adt_bytes, note_line).
@@ -246,6 +246,41 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir):
         if _set_adt_prop(chosen, 'osenvironment', bytes(int(eff_env))):
             changed = True
             edits.append(f'/chosen/osenvironment={eff_env} NULs')
+
+    board_env = os.environ.get('MKIMAGE_ADT_BOARD', '').strip()
+    if board_env and _adt_off(board_env):
+        chosen = next((c for c in root.children if c.name == 'chosen'), None)
+        if chosen is not None:
+            before_n = len(chosen.children)
+            chosen.children = [c for c in chosen.children if c.name != 'nami-board']
+            if len(chosen.children) != before_n:
+                changed = True
+                edits.append('/chosen/nami-board=removed (MKIMAGE_ADT_BOARD=0)')
+        env_overrode = True
+    else:
+        codename = board_env or os.environ.get('NAMI_DEVICE', 'redfin').strip() or 'redfin'
+        fdt_only = os.environ.get('MKIMAGE_ADT_FDT_ONLY', '').strip() == '1'
+        if board_env or fdt_only:
+            env_overrode = True
+        try:
+            dev_data = mkadt.load_device_toml(repo_dir=repo_dir, codename=codename, git_sha=kernel_sha)
+            board_only = (dev_data.get('soc') or {}).get('board_only_addrs') or ()
+            if fdt_only and not board_only:
+                wt_data = mkadt.load_device_toml(repo_dir=repo_dir, codename=codename, git_sha=None)
+                board_only = (wt_data.get('soc') or {}).get('board_only_addrs') or ()
+                if board_only:
+                    dev_data.setdefault('soc', {})['board_only_addrs'] = list(board_only)
+            if fdt_only and not board_only:
+                raise ValueError('MKIMAGE_ADT_FDT_ONLY=1 requires [soc].board_only_addrs in device.toml')
+            note = mkadt.apply_nami_board(root, repo_dir=repo_dir, codename=codename, device_data=dev_data,
+                                          git_sha=kernel_sha, fdt_only=fdt_only)
+            required_keys = mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha)
+            mkadt.validate_nami_board_node(root, required_keys, fdt_only=fdt_only, board_only_addrs=board_only)
+        except (FileNotFoundError, ValueError) as e:
+            die(f'adt nami-board: {e}')
+        if note:
+            changed = True
+            edits.append(note)
 
     if eff_flash == '1':
         prod = next((c for c in root.children if c.name == 'product'), None)
@@ -435,20 +470,42 @@ def main():
         if '--header_version' not in margs or margs[margs.index('--header_version') + 1] != '3':
             die(f'!{base}: not a boot image v3 ({args_text.strip()[:300]})')
         bpay = open(os.path.join(u, 'ramdisk'), 'rb').read()
-        if bpay[:8] != b'SWEETXNU':
-            die(f'!{base}: the ramdisk is not a SWEETXNU payload')
+        if bpay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
+            die(f'!{base}: the ramdisk is not a NAMI/SWEETXNU payload')
         adt_off, adt_size = struct.unpack_from('<2Q', bpay, 0x20)
         adt = bpay[adt_off:adt_off + adt_size]
         if b'RAMDisk' in adt:
             die(f'{base}: its payload carries a ramdisk (ADT memory-map RAMDisk): not supported')
-        repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-        adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir)
+        repo_dir = (
+            os.path.expanduser(os.environ['REPO'])
+            if os.environ.get('REPO')
+            else os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+        )
+        kernel_sha = None
+        build_txt = os.path.join(kdir, 'BUILD.txt')
+        if os.path.exists(build_txt):
+            m_src = re.search(r'^source\s+([0-9a-fA-F]{7,40})\b', open(build_txt).read(), re.M)
+            if m_src:
+                kernel_sha = m_src.group(1)
+        adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir, kernel_sha=kernel_sha)
         adt_override = os.environ.get('MKIMAGE_ADT', '').strip()
         if adt_override:
             adt_p = os.path.expanduser(adt_override)
             if not os.path.isfile(adt_p):
                 die(f'MKIMAGE_ADT not found: {adt_p}')
             adt = open(adt_p, 'rb').read()
+            if not _adt_off(os.environ.get('MKIMAGE_ADT_BOARD', '1')):
+                sys.path.insert(0, mp_dir)
+                import adt as adtlib
+                import mkadt
+                try:
+                    ov_root, _ = adtlib.parse(adt)
+                    mkadt.validate_nami_board_node(
+                        ov_root,
+                        mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha),
+                    )
+                except (FileNotFoundError, ValueError) as e:
+                    die(f'MKIMAGE_ADT {adt_p}: {e}')
             adt_note = f'ADT override {adt_p} ({len(adt)} bytes)'
         open(os.path.join(t, 'adt.bin'), 'wb').write(adt)
         bcl = bpay[CMDLINE_OFF:CMDLINE_OFF + BOOT_LINE_LENGTH - 16].split(b'\0', 1)[0].decode()
@@ -459,7 +516,7 @@ def main():
             cl = bcl
         rtcoff, rtc_src = rtc_offset()
         if rtcoff is not None:
-            cl = ' '.join([w for w in cl.split() if not w.startswith('sweetrtcoff=')] + [f'sweetrtcoff={rtcoff}'])
+            cl = ' '.join([w for w in cl.split() if not w.startswith(('sweetrtcoff=', 'namirtcoff='))] + [f'sweetrtcoff={rtcoff}'])
         rtc_note = f'sweetrtcoff    {rtcoff} (from {rtc_src})' if rtcoff is not None else f'sweetrtcoff    none ({rtc_src})'
         if len(cl.encode()) >= BOOT_LINE_LENGTH - 16:
             die(f'cmdline {len(cl.encode())} bytes: at most {BOOT_LINE_LENGTH - 17}')
@@ -471,10 +528,24 @@ def main():
         os.chmod(os.path.join(stub, 'nm'), 0o755)
         env = dict(os.environ, PATH=stub + os.pathsep + os.environ.get('PATH', ''))
         pay = os.path.join(t, 'payload')
-        log = run([sys.executable, mkpayload, kern, os.path.join(t, 'adt.bin'), pay, '--cmdline', cl], env=env)
+        mp_cmd = [sys.executable, mkpayload, kern, os.path.join(t, 'adt.bin'), pay, '--cmdline', cl]
+        kext_note = ''
+        kexts_env = os.environ.get('MKIMAGE_KEXTS', '').strip()
+        if kexts_env:
+            kitems = [x.strip() for x in re.split(r'[:,]', kexts_env) if x.strip()]
+            for item in kitems:
+                kp = os.path.expanduser(item)
+                if os.path.isdir(kp):
+                    mp_cmd += ['--kext-dir', kp]
+                elif os.path.isfile(kp):
+                    mp_cmd += ['--kext', kp]
+                else:
+                    die(f'MKIMAGE_KEXTS entry not found: {kp}')
+            kext_note = 'kexts          ' + ', '.join(kitems) + '\n'
+        log = run(mp_cmd, env=env)
         open(os.path.join(tmp_out, 'mkpayload.log'), 'w').write(log)
         npay = open(pay, 'rb').read()
-        if npay[:8] != b'SWEETXNU':
+        if npay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
             die('!mkpayload output is not a payload')
         if (ring_va, total_va) != (0, 0):
             print(f'mkimage: note: {base} had ramlog VAs {ring_va:#x} {total_va:#x}; this image has 0 (nm stub)')
@@ -547,7 +618,7 @@ base           {base} (redfin-{base}.img sha256 {bsha}): boot header, shim, ADT 
                {'payload cmdline' if not clfile else 'cmdline from ' + clfile}, AVB footer parameters (salt {bi['Salt']})
 {shim_note}
 kernel         {os.path.relpath(kdir, P)}/{kname}  sha256 {ksha}
-{train_note}KLOG_PA        {klog}
+{train_note}{kext_note}KLOG_PA        {klog}
 {adt_note}
 {rtc_note}
 compiler       {open(os.path.join(kdir, 'COMPILER.txt')).read().strip()}

@@ -46,6 +46,7 @@
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
+#include "nami_wlan.h"
 #include <sys/systm.h>
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
@@ -318,6 +319,29 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "redwood-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static char wlan_driver_ver[256] = "nami-wlan";
+static char wlan_hw_ver[256] = "generic";
+static uint32_t wlan_phy_supported = NAMI_WLAN_PHY_DEFAULT;
+
+int
+nami_wlan_set_info(const struct nami_wlan_info *info)
+{
+	if (!NAMI_ABI_CHECK("nami_wlan_info", info, NAMI_WLAN_INFO_ABI_VERSION)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&apple80211_lock);
+	if (info->driver_version != NULL && info->driver_version[0] != '\0') {
+		strlcpy(wlan_driver_ver, info->driver_version, sizeof(wlan_driver_ver));
+	}
+	if (info->hardware_version != NULL && info->hardware_version[0] != '\0') {
+		strlcpy(wlan_hw_ver, info->hardware_version, sizeof(wlan_hw_ver));
+	}
+	if (info->phy_supported != 0) {
+		wlan_phy_supported = info->phy_supported;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	return 0;
+}
 /*
  * 0193: the country code iOS sets (COUNTRY_CODE, 51) is kept and given back, never sent to the firmware;
  * set 383 is taken and dropped. sweetwifiacc=0 refuses both again, as before.
@@ -328,33 +352,30 @@ static char country[3] = "XX";
 
 /*
  * redfin 1051: the joined network's signal for wifid, without 1014's association-time code. Bits of boot-arg
- * sweetwifisig= / sysctl kern.sweet_wifi_sig (default 0 = as before 1051):
- *   0x01  each FW_RSSI from wland (joined: every 2-10 s) posts RSSI_CHANGED (39) in the 0x250-byte layout (592 B): the only
- *         thing wifid scales the status-bar bars from (Scion PR #191). Posted from wland's write, no kernel timer.
+ * sweetwifisig= / sysctl nami.net.wifi_sig (default 35 = 0x23):
+ *   0x01  each RSSI report from the WLAN driver (joined: every 2-10 s) posts RSSI_CHANGED (39) in the 0x250-byte
+ *         layout (592 B): what wifid scales the status-bar bars from (Scion PR #191). No kernel timer.
  *   0x02  RSSI (16) and CURRENT_NETWORK (103) give that live signal instead of the last scan's before the join
  *   0x04  scan results and CURRENT_NETWORK say a noise floor (-95 dBm, noise_known 1) and snr (auto-join test:
  *         wifid refuses known networks at -40 dBm "Below minimum RSSI threshold" while noise/snr read 0)
- *   0x10  a link wland made by itself (/var/local/wlan.conf at boot, before wifid asks) is told to wifid as a
- *         join's (SSID/BSSID/LINK changed): the boot auto-join wifid refuses is then wland's (bsd/dev/flame_sta.c)
+ *   0x10  a link the driver made autonomously before wifid asks is told to wifid as a join's (SSID/BSSID/LINK changed)
  *   0x20  (redfin 1143) RSSI_BOUNDS (106) is answered: version 1, RSSI_MIN / RSSI_MAX / RSSI_THRESHOLD (dBm) from
- *         kern.sweet_wifi_rssi_min / _max / _thr (-100 / -20 / -80). Without it 106 is refused (EOPNOTSUPP), and
- *         IO80211 then gives wifid no bounds: the auto-join test for "Below minimum RSSI threshold" at -40 dBm.
+ *         nami.net.wifi_rssi_min / _max / _thr (-100 / -20 / -80). Without it 106 is refused (EOPNOTSUPP).
  *         wifid asks once when it attaches to en0: set the bit, then restart wifid (killall wifid).
- * kern.sweet_wifi_live_rssi (read only): the last signal wland reported, 0 when none. "SWEET WIFI 1051" lines.
+ * nami.net.wifi_live_rssi (read only): the last signal the driver reported, 0 when none. "SWEET WIFI 1051" lines.
  */
 #define NOISE_FLOOR     (-95)
-static int wifi_sig = 35;	/* default 35 (0x23: RSSI_BOUNDS on before boot.conf for kernel sweet_wlan) */
+static int wifi_sig = 35;	/* default 35 (0x23: RSSI_BOUNDS on before boot.conf for kernel WLAN drivers) */
 static bool wifi_sig_read;
-static int wifi_live_rssi;                      /* the joined network's last signal from wland (0: none since the link came) */
+static int wifi_live_rssi;                      /* the joined network's last signal from the driver (0: none since link up) */
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_sig, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_sig, 0, "redfin 1051: Wi-Fi signal for wifid (bits)");
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_live_rssi, CTLFLAG_RD | CTLFLAG_LOCKED, &wifi_live_rssi, 0, "redfin 1051: last signal, dBm");
-/* redfin 1143: RSSI_BOUNDS (106) answer, only with kern.sweet_wifi_sig & 0x20 (dBm; RSSI_THRESHOLD = the floor for joins) */
+/* redfin 1143: RSSI_BOUNDS (106) answer, only with nami.net.wifi_sig & 0x20 (dBm; RSSI_THRESHOLD = the floor for joins) */
 static int wifi_rssi_min = -100, wifi_rssi_max = -20, wifi_rssi_thr = -80;
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_rssi_min, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_rssi_min, 0, "redfin 1143: RSSI_BOUNDS min, dBm");
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_rssi_max, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_rssi_max, 0, "redfin 1143: RSSI_BOUNDS max, dBm");
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_rssi_thr, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_rssi_thr, 0, "redfin 1143: RSSI_BOUNDS threshold, dBm");
 
-int redwood_apple80211_sig(void);
 int
 redwood_apple80211_sig(void)
 {
@@ -498,8 +519,12 @@ get(struct apple80211req *request)
 	switch (request->req_type) {
 	case 43:
 	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
-		static const char name[256] = "redwood: ath11k for the WCN6750";
+		char name[256];
 
+		bzero(name, sizeof(name));
+		lck_mtx_lock(&apple80211_lock);
+		strlcpy(name, request->req_type == 43 ? wlan_driver_ver : wlan_hw_ver, sizeof(name));
+		lck_mtx_unlock(&apple80211_lock);
 		return give(request, name, sizeof(name));
 	}
 	case 12: {
@@ -516,7 +541,7 @@ get(struct apple80211req *request)
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
-		if (sweet_wlan_ap_enabled()) {
+		if (nami_wlan_ap_enabled()) {
 			bits[7 / 8] |= (uint8_t)(1u << (7 % 8)); /* APPLE80211_CAP_HOSTAP */
 		}
 		return give(request, bits, sizeof(bits));
@@ -529,17 +554,17 @@ get(struct apple80211req *request)
 		return give(request, &answer, sizeof(answer));
 	}
 	case 5:                                 /* POWERSAVE (PWR-03): 0 = disabled, 2 = max powersave */
-		request->req_val = sweet_wlan_ps_state() ? 2 : 0;
+		request->req_val = nami_wlan_ps_state() ? 2 : 0;
 		return 0;
 	case 15: {                              /* the mode: STA (1) or HOSTAP (8) while SoftAP is running */
 		struct sweet_ap_state aps;
-		sweet_wlan_ap_get_state(&aps);
+		nami_wlan_ap_get_state(&aps);
 		request->req_val = aps.running ? 8 : 1;
 		return 0;
 	}
 	case 26:                                /* AP_MODE */
 	case 42:                                /* STATION_LIST (wifid polls MIS clients on en0) */
-		return sweet_wlan_ap_enabled() ? ap_get(request) : EOPNOTSUPP;
+		return nami_wlan_ap_enabled() ? ap_get(request) : EOPNOTSUPP;
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
@@ -649,12 +674,17 @@ get(struct apple80211req *request)
 		request->req_val = state->phase == REDWOOD_STA_JOINED ? 4 : state->phase == REDWOOD_STA_JOINING ? 2 :
 		    state->phase == REDWOOD_STA_SCANNING ? 1 : 0;
 		break;
-	case 14: {                              /* PHY_MODE: supported (11a/b/g/n/ac) and active mode */
+	case 14: {                              /* PHY_MODE: supported (from nami_wlan_set_info) and active mode */
+		uint32_t phy_sup;
+
+		lck_mtx_lock(&apple80211_lock);
+		phy_sup = wlan_phy_supported;
+		lck_mtx_unlock(&apple80211_lock);
 		struct {
 			uint32_t version, supported, active;
 		} answer = {
 			.version = 1,
-			.supported = 0x9e,      /* 11a | 11b | 11g | 11n | 11ac */
+			.supported = phy_sup,
 			.active = state->phase == REDWOOD_STA_JOINED ? (state->bss.frequency >= 5000 ? 0x80 : 0x10) : 0,
 		};
 
@@ -884,7 +914,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return set_scan(request, said, said_size);
 	case 24:                                /* IBSS_MODE / legacy AP_MODE */
 	case 25:                                /* HOST_AP_MODE (TEL-08: wifid starts/stops MIS SoftAP on en0 -> ap1) */
-		if (!sweet_wlan_ap_enabled()) {
+		if (!nami_wlan_ap_enabled()) {
 			return EOPNOTSUPP;
 		}
 		return ap_set(request, said, said_size);
@@ -892,7 +922,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		struct apple80211_virt_if_create v;
 		int error;
 
-		if (!sweet_wlan_ap_enabled()) {
+		if (!nami_wlan_ap_enabled()) {
 			return EOPNOTSUPP;
 		}
 		if (request->req_len < sizeof(v) || request->req_data == USER_ADDR_NULL) {
@@ -908,7 +938,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		if (v.ifname[0] == '\0') {
 			strlcpy(v.ifname, "ap1", sizeof(v.ifname));
 		}
-		error = sweet_wlan_ap_create(v.ifname, v.mac);
+		error = nami_wlan_ap_create(v.ifname, v.mac);
 		if (error == 0) {
 			strlcpy(v.ifname, "ap1", sizeof(v.ifname));
 			error = copyout(&v, request->req_data, sizeof(v));
@@ -916,11 +946,11 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return error;
 	}
 	case 95: {                              /* TEL-08: VIRTUAL_IF_DELETE */
-		if (!sweet_wlan_ap_enabled()) {
+		if (!nami_wlan_ap_enabled()) {
 			return EOPNOTSUPP;
 		}
 		snprintf(said, said_size, " (virt delete)");
-		return sweet_wlan_ap_delete();
+		return nami_wlan_ap_delete();
 	}
 	case 564:                               /* NET-02: _Apple80211FilterMonitoringEvent (33B event mask); refusing skips SCDynamicStoreCreate in wifid */
 		return accepting() ? 0 : EOPNOTSUPP;
@@ -1013,10 +1043,9 @@ redwood_apple80211_ap_event(uint32_t code, const void *data, uint32_t length)
 }
 
 /*
- * 1051: wland's report of the joined network's signal (bsd/dev/flame_wlan.c, FW_RSSI, from wland's write with no
- * lock held; wland sends it only while joined, when it moved 2 dB or every 10 s).
+ * 1051: active WLAN driver's report of the joined network's signal (called with no core lock held
+ * while joined, e.g. on 2 dB change or every 10 s).
  */
-void redwood_apple80211_signal(int rssi, unsigned tx_rate);
 void
 redwood_apple80211_signal(int rssi, unsigned tx_rate)
 {
@@ -1230,7 +1259,7 @@ static int
 ap_get(struct apple80211req *request)
 {
 	struct sweet_ap_state st;
-	sweet_wlan_ap_get_state(&st);
+	nami_wlan_ap_get_state(&st);
 
 	switch (request->req_type) {
 	case 43:
@@ -1297,7 +1326,7 @@ ap_get(struct apple80211req *request)
 			return EINVAL;
 		}
 		uint8_t macs[8][6];
-		uint32_t count = sweet_wlan_ap_get_stations(macs, 8);
+		uint32_t count = nami_wlan_ap_get_stations(macs, 8);
 		uint8_t *buf = kalloc_data(request->req_len, Z_WAITOK | Z_ZERO);
 		if (buf == NULL) {
 			return ENOMEM;
@@ -1332,7 +1361,7 @@ ap_get(struct apple80211req *request)
 		}
 		if ((err = copyin(request->req_data, info, 16)) == 0) {
 			uint32_t ielen = sizeof(info->ie);
-			err = sweet_wlan_ap_get_sta_ie(info->mac, info->ie, &ielen);
+			err = nami_wlan_ap_get_sta_ie(info->mac, info->ie, &ielen);
 			if (err == 0) {
 				info->version = 1;
 				info->ie_len = ielen;
@@ -1391,7 +1420,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 		bool group = all_zero || all_ff;
 		snprintf(said, said_size, " (key %s idx=%u cipher=%u len=%u)", group ? "GTK" : "PTK",
 		    ck.key_index, ck.key_cipher_type, ck.key_len);
-		err = sweet_wlan_ap_install_key(ck.key_ea, group, ck.key_index, ck.key_cipher_type, ck.key, ck.key_len);
+		err = nami_wlan_ap_install_key(ck.key_ea, group, ck.key_index, ck.key_cipher_type, ck.key, ck.key_len);
 		memset_s(&ck, sizeof(ck), 0, sizeof(ck));
 		return err;
 	}
@@ -1403,7 +1432,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 	case 25: {                              /* HOST_AP_MODE: val=1 start, val=2/0 stop */
 		if (request->req_val == 2 || request->req_val == 0 || request->req_len == 0) {
 			snprintf(said, said_size, " (stop SoftAP)");
-			int err = sweet_wlan_ap_stop();
+			int err = nami_wlan_ap_stop();
 			struct apple80211_link_changed link = { .down = 1, .involuntary = 0, .reason = 0 };
 			redwood_ap_net_link_state(false);
 			/* Notify hostapd to terminate cleanly so next start re-reads hostapd.conf and installs GTK */
@@ -1443,7 +1472,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 				}
 				snprintf(said, said_size, " (start SoftAP ch=%u freq=%u auth=%#x/%#x ssid_len=%u ie=%u flags=%#x)",
 				    ch, freq, am->auth_lower, am->auth_upper, cfg->ssid_len, cfg->ie_len, am->flags);
-				err = sweet_wlan_ap_start(cfg);
+				err = nami_wlan_ap_start(cfg);
 				if (err == 0) {
 					struct apple80211_link_changed link = { .down = 0, .involuntary = 0, .reason = 0 };
 					redwood_ap_net_link_state(true);
@@ -1470,7 +1499,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 		if (request->req_len > 0 && request->req_len <= 512 && request->req_data != USER_ADDR_NULL) {
 			uint8_t buf[512];
 			if (copyin(request->req_data, buf, request->req_len) == 0) {
-				(void)sweet_wlan_ap_set_ies(buf, (uint16_t)request->req_len);
+				(void)nami_wlan_ap_set_ies(buf, (uint16_t)request->req_len);
 			}
 		}
 		return 0;
@@ -1486,7 +1515,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		snprintf(said, said_size, " (sta auth=%u %02x:%02x:%02x:%02x:%02x:%02x)",
 		    sa.authorize, sa.mac[0], sa.mac[1], sa.mac[2], sa.mac[3], sa.mac[4], sa.mac[5]);
-		return sweet_wlan_ap_sta_authorize(sa.mac, sa.authorize != 0);
+		return nami_wlan_ap_sta_authorize(sa.mac, sa.authorize != 0);
 	}
 	case 75:                                /* 0x4b: STA_DISASSOCIATE */
 	case 76: {                              /* 0x4c: STA_DEAUTH */
@@ -1499,7 +1528,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 			return err;
 		}
 		snprintf(said, said_size, " (sta %s reason=%u)", request->req_type == 76 ? "deauth" : "disassoc", sk.reason);
-		return sweet_wlan_ap_sta_kick(sk.mac, (uint16_t)sk.reason, request->req_type == 76);
+		return nami_wlan_ap_sta_kick(sk.mac, (uint16_t)sk.reason, request->req_type == 76);
 	}
 	default:
 		return EOPNOTSUPP;

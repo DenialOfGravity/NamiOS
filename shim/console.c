@@ -1,34 +1,63 @@
 /*
- * Minimal text console on the ABL splash framebuffer. With the MMU off
- * every access is Device memory, so stay aligned (-mstrict-align).
+ * Minimal text console on the runtime splash/simple framebuffer. With the MMU
+ * off every access is Device memory, so stay aligned (-mstrict-align).
  */
 #include "console.h"
 #include "copy.h"
 #include "font.h"
 
-#define SCALE		3
-#define CH_W		(8 * SCALE)
-#define CH_H		CON_CH_H	/* 16 * SCALE */
-#define MARGIN		24
-#define TOP		CON_TOP
 #define LABEL_COLS	8
 
 static volatile uint32_t *con_fb;
+static uintptr_t con_reg_base;
+static uint64_t con_reg_size;
+static uint32_t con_w, con_h;
 static uint32_t con_stride;	/* in pixels */
+static int con_scale = 3;
+static int con_ch_w = 24;
+static int con_ch_h = 48;
+static int con_margin = 24;
+static int con_top = 120;
 static uint32_t con_bg;
 static int row;
 
-int con_init(uintptr_t base, uint32_t stride)
+int con_init(uintptr_t base, uint32_t stride, uint32_t width, uint32_t height,
+	     uintptr_t region_base, uint64_t region_size)
 {
-	if (base < FB_SPLASH_BASE || stride < FB_W * 4 ||
-	    base + (uint64_t)stride * FB_H > FB_SPLASH_BASE + FB_SPLASH_SIZE) {
-		con_fb = 0;
+	con_fb = 0;
+	if (!base || width < 64 || height < 64 || stride < width * 4U || (stride & 3U))
 		return -1;
+	uint64_t fb_bytes = (uint64_t)stride * height;
+	if (region_size != 0) {
+		if (base < region_base || base - region_base > region_size ||
+		    fb_bytes > region_size - (base - region_base))
+			return -1;
 	}
 	con_fb = (volatile uint32_t *)base;
-	con_stride = stride / 4;
+	con_reg_base = region_size ? region_base : base;
+	con_reg_size = region_size ? region_size : fb_bytes;
+	con_w = width;
+	con_h = height;
+	con_stride = stride / 4U;
+
+	/* Reproduces scale=3, margin=24, top=120, ch_h=48 on 1080x2340. */
+	con_scale = width >= 1000 ? 3 : (width >= 640 ? 2 : 1);
+	con_ch_w = 8 * con_scale;
+	con_ch_h = 16 * con_scale;
+	con_margin = 8 * con_scale;
+	con_top = height >= 2000 ? 120 : (int)(height / 20);
 	return 0;
 }
+
+uint32_t con_width(void) { return con_w; }
+uint32_t con_height(void) { return con_h; }
+uint32_t con_stride_bytes(void) { return con_stride * 4U; }
+uintptr_t con_base_addr(void) { return (uintptr_t)con_fb; }
+uintptr_t con_region_base_addr(void) { return con_reg_base; }
+uint64_t con_region_size_bytes(void) { return con_reg_size; }
+int con_top_y(void) { return con_top; }
+int con_line_h(void) { return con_ch_h; }
+int con_text_scale(void) { return con_scale; }
 
 void con_clear(uint32_t bg)
 {
@@ -36,28 +65,40 @@ void con_clear(uint32_t bg)
 	row = 0;
 	if (!con_fb)
 		return;
-	for (int y = 0; y < FB_H; y++)
-		fill_wide((uintptr_t)(con_fb + y * con_stride), (uint64_t)bg << 32 | bg, FB_W * 4);
+	uint64_t fill_len = ((uint64_t)con_w * 4U) & ~15ULL;
+	for (uint32_t y = 0; y < con_h; y++) {
+		volatile uint32_t *line = con_fb + (uint64_t)y * con_stride;
+		if (fill_len)
+			fill_wide((uintptr_t)line, (uint64_t)bg << 32 | bg, fill_len);
+		for (uint32_t x = (uint32_t)(fill_len / 4U); x < con_w; x++)
+			line[x] = bg;
+	}
 }
 
 void con_at(int r, uint32_t bg)
 {
-	row = r;
+	row = r < 0 ? 0 : r;
 	con_bg = bg;
+}
+
+void con_bitmap(int x, int y, int scale, const uint8_t *g, uint32_t fg, uint32_t bg)
+{
+	if (!con_fb || !g || scale <= 0 || x < 0 || y < 0 ||
+	    x + 8 * scale > (int)con_w || y + 16 * scale > (int)con_h)
+		return;
+	for (int py = 0; py < 16 * scale; py++) {
+		volatile uint32_t *p = con_fb + (uint64_t)(y + py) * con_stride + x;
+		uint8_t bits = g[py / scale];
+		for (int px = 0; px < 8 * scale; px++)
+			p[px] = (bits & (0x80 >> (px / scale))) ? fg : bg;
+	}
 }
 
 void con_glyph(int x, int y, int scale, char ch, uint32_t fg, uint32_t bg)
 {
 	if (ch < 0x20 || ch > 0x7e)
 		ch = '?';
-	const unsigned char *g = font8x16[ch - 0x20];
-	if (!con_fb || x < 0 || y < 0 || x + 8 * scale > FB_W || y + 16 * scale > FB_H)
-		return;
-	for (int py = 0; py < 16 * scale; py++) {
-		volatile uint32_t *p = con_fb + (y + py) * con_stride + x;
-		for (int px = 0; px < 8 * scale; px++)
-			p[px] = (g[py / scale] & (0x80 >> (px / scale))) ? fg : bg;
-	}
+	con_bitmap(x, y, scale, font8x16[ch - 0x20], fg, bg);
 }
 
 static void put_char(int col, char ch, uint32_t fg)
@@ -65,16 +106,16 @@ static void put_char(int col, char ch, uint32_t fg)
 	if (ch < 0x20 || ch > 0x7e)
 		ch = '?';
 	const unsigned char *g = font8x16[ch - 0x20];
-	int x0 = MARGIN + col * CH_W, y0 = TOP + row * CH_H;
-	if (!con_fb || x0 + CH_W > FB_W || y0 + CH_H > FB_H)
+	int x0 = con_margin + col * con_ch_w, y0 = con_top + row * con_ch_h;
+	if (!con_fb || x0 + con_ch_w > (int)con_w || y0 + con_ch_h > (int)con_h)
 		return;
 	for (int gy = 0; gy < 16; gy++)
 		for (int gx = 0; gx < 8; gx++) {
 			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
-			for (int sy = 0; sy < SCALE; sy++) {
-				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * con_stride
-						       + x0 + gx * SCALE;
-				for (int sx = 0; sx < SCALE; sx++)
+			for (int sy = 0; sy < con_scale; sy++) {
+				volatile uint32_t *p = con_fb + (uint64_t)(y0 + gy * con_scale + sy) * con_stride
+						       + x0 + gx * con_scale;
+				for (int sx = 0; sx < con_scale; sx++)
 					p[sx] = c;
 			}
 		}
@@ -107,7 +148,9 @@ void con_home(void)
 
 int con_rows(void)
 {
-	return (FB_H - TOP) / CH_H;
+	if (con_h <= (uint32_t)con_top || con_ch_h <= 0)
+		return 0;
+	return ((int)con_h - con_top) / con_ch_h;
 }
 
 /*
@@ -117,7 +160,9 @@ int con_rows(void)
  */
 unsigned con_text(const char *s, unsigned len, uint32_t fg)
 {
-	const int cols = (FB_W - 2 * MARGIN) / CH_W;
+	const int cols = ((int)con_w - 2 * con_margin) / con_ch_w;
+	if (cols <= 0)
+		return 0;
 	int col = 0;
 	unsigned i = 0;
 	while (i < len) {

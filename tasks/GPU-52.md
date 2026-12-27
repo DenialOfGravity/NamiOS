@@ -32,6 +32,13 @@ Even after `GPU-46` brought Maps standard-mode GPU time down from ~31 ms to ~21â
 5. **Unverified Safari WebGL AA visual impact (`hmetal` L91):**
    - `hmetal` L91 (`inferred`) dismissed ~150x/fr `com.apple.WebKit.GPU` multisample `replaceRegion` refusals on WebGL AA canvases without visually comparing a rendered page.
 
+## From the davinci port (2026-12-27, read only)
+
+`65761d9c` / `5d7d5778` (https://github.com/Pistachio-Project/hakios-xnu-kernel-davinci): in a tiled pass the barrier before a framebuffer fetch is `CACHE_INVALIDATE` alone,
+without the wait for idle after it. They measured about 41.5 to 44.3 fps and 15.8 to 14.5 ms of GPU time. Ours still waits
+(`metal/core/render_encode.cpp`, the fetch barrier of tiled passes). The per-tile wait before an invalidate is there on purpose: leave it. They
+have no answer for 4x MSAA with `fbRead` in GMEM either.
+
 ## Goal
 
 Run 4x MSAA + `fbRead` (Maps) in GMEM fast enough to retire `Maps:HM_MSAA_FALLBACK=2`, serve eligible app drawables as native UBWC IOSurfaces without the 1.4 ms standin copy, reclaim remaining Maps/App Library GPU headroom, and visually verify Safari WebGL AA.
@@ -68,3 +75,4 @@ Run 4x MSAA + `fbRead` (Maps) in GMEM fast enough to retire `Maps:HM_MSAA_FALLBA
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Gaps `G1.1`, `G1.7` [corrected per `#20`]; Perf #3â€“#4, #6, #12; Learnings `hmetal` L91).
+- 2026-12-27 (GPU-49/claude): davinci's lighter fetch barrier added as a candidate.

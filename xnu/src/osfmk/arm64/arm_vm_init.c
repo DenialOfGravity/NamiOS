@@ -1624,6 +1624,23 @@ arm_vm_physmap_init(boot_args *args)
 
 #else
 
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+extern bool nami_kext_region(uint64_t *out_vmaddr, uint64_t *out_vmsize);
+extern void nami_kext_apply_protections(void (*fn)(uint64_t vmaddr, uint64_t vmsize, uint32_t prot));
+
+static void
+arm_vm_nami_kext_protect(uint64_t vmaddr, uint64_t vmsize, uint32_t prot)
+{
+	if (prot == 1u) {
+		arm_vm_page_granular_ROX((vm_offset_t)vmaddr, (unsigned long)vmsize, 0, ARM64_PAGE_UNGUARDED);
+	} else if (prot == 2u) {
+		arm_vm_page_granular_RNX((vm_offset_t)vmaddr, (unsigned long)vmsize, 0);
+	} else {
+		arm_vm_page_granular_RWNX((vm_offset_t)vmaddr, (unsigned long)vmsize, 0);
+	}
+}
+#endif
+
 static void
 arm_vm_physmap_init(boot_args *args)
 {
@@ -1634,6 +1651,22 @@ arm_vm_physmap_init(boot_args *args)
 	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA,
 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
 
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	uint64_t kext_va = 0, kext_sz = 0;
+	vm_offset_t top_va = phystokv(args->topOfKernelData);
+	if (nami_kext_region(&kext_va, &kext_sz) &&
+	    kext_va >= end_kern && kext_va + kext_sz <= top_va) {
+		if (kext_va > end_kern) {
+			arm_vm_page_granular_RWNX(end_kern, kext_va - end_kern, 0);
+		}
+		arm_vm_page_granular_RWNX(kext_va, kext_sz, 0);
+		nami_kext_apply_protections(arm_vm_nami_kext_protect);
+		if (kext_va + kext_sz < top_va) {
+			arm_vm_page_granular_RWNX(kext_va + kext_sz, top_va - (kext_va + kext_sz),
+			    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+		}
+	} else
+#endif
 	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
 
@@ -1811,21 +1844,40 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool 
 #if defined(SWEET)
 #define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
 
-static void
-sweet_early_map_final(void)
+static uint64_t
+sweet_early_map_final(const boot_args *args)
 {
-	const vm_map_address_t va = SWEET_EARLY_FB_VA;
-	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
-	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
-	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
-	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
-	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
-	assert(*slot == ARM_TTE_EMPTY);
-	*slot = (tt_entry_t)SWEET_EARLY_FB_BLOCK_PA | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
-	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
-	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED) |
-	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+	uint64_t fb_pa = args->Video.v_baseAddr;
+	uint64_t fb_row = args->Video.v_rowBytes;
+	uint64_t fb_h = args->Video.v_height;
+	if (fb_pa == 0 || fb_row == 0 || fb_h == 0) {
+		return 0;
+	}
+	uint64_t fb_size = fb_row * fb_h;
+	if (fb_size == 0 || fb_pa + fb_size - 1 < fb_pa) {
+		return 0;
+	}
+	uint64_t block_start = fb_pa & ~((uint64_t)ARM_TT_L2_SIZE - 1);
+	uint64_t block_end = (fb_pa + fb_size - 1) & ~((uint64_t)ARM_TT_L2_SIZE - 1);
+	uint64_t nblocks = ((block_end - block_start) >> ARM_TT_L2_SHIFT) + 1;
+	const vm_map_address_t va_base = SWEET_EARLY_FB_VA;
+	if (va_base + nblocks * ARM_TT_L2_SIZE > gVirtBase) {
+		return 0;
+	}
+	for (uint64_t i = 0; i < nblocks; i++) {
+		vm_map_address_t va = va_base + i * ARM_TT_L2_SIZE;
+		tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+		assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
+		tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+		tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+		assert(*slot == ARM_TTE_EMPTY);
+		*slot = (tt_entry_t)(block_start + i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED) |
+		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+	}
 	__asm__ volatile("dsb ishst" ::: "memory");
+	return va_base + (fb_pa - block_start);
 }
 #endif
 
@@ -2190,7 +2242,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 
 #if defined(SWEET)
 	/* phystokv() must still refer to the bootstrap aperture here. */
-	sweet_early_map_final();
+	uint64_t sweet_early_va = sweet_early_map_final(args);
 #endif
 	arm_vm_physmap_init(args);
 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
@@ -2199,7 +2251,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 
 #if defined(SWEET)
 	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
-	sweet_early_relocate(SWEET_EARLY_FB_VA + (SWEET_EARLY_FB_PA - SWEET_EARLY_FB_BLOCK_PA));
+	if (sweet_early_va != 0) {
+		sweet_early_relocate(sweet_early_va);
+	} else {
+		sweet_early_disable();
+	}
 #endif
 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/* Includes sweetfp.c, which is translated from fairplay-decrypt (GPL-3.0, see CREDITS.md). */
 /*
  * namifpcd — instant kqueue (EVFILT_VNODE) FairPlay decrypt daemon for iOS 27.3 App Store installs.
  *

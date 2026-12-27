@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """frames-export.py OUT.json LABEL=REPORT [LABEL=REPORT ...]
-Per-frame rows from sweet-trace.py reports (the 'per-frame critical path' table) for the frame-budget dashboard:
+Per-frame rows from nami-trace.py reports (the 'per-frame critical path' table) for the frame-budget dashboard:
 {label, i, t_ms, interval_ms, vsyncs, gpu_ms, bb_ms}. interval 0 rows (first frame) are skipped."""
 import json, re, sys
 out = []

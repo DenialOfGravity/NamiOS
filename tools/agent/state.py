@@ -460,17 +460,18 @@ def sweetstate_script(m):
     spec = (m or {}).get('_spec', default_spec())
     if spec.startswith('git:'):
         ref = spec.split(':', 2)[1]
-        for gp in ('phone/tools/sweetstate.sh', 'tools/agent/sweetstate.sh'):
+        for gp in ('tools/agent/namistate.sh', 'phone/tools/sweetstate.sh', 'tools/agent/sweetstate.sh'):
             try:
                 return git_show(ref, gp).decode()
             except subprocess.CalledProcessError:
                 pass
-    for p in (os.path.join(os.path.dirname(os.path.abspath(spec)), '..', 'phone/tools/sweetstate.sh') if not spec.startswith('git:') else '',
+    for p in (os.path.join(os.path.dirname(os.path.realpath(__file__)), 'namistate.sh'),
+              os.path.join(os.path.dirname(os.path.abspath(spec)), '..', 'phone/tools/sweetstate.sh') if not spec.startswith('git:') else '',
               os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'phone/tools/sweetstate.sh'),
               os.path.join(os.path.dirname(os.path.realpath(__file__)), 'sweetstate.sh')):
         if os.path.exists(p):
             return open(p).read()
-    die('no phone/tools/sweetstate.sh')
+    die('no tools/agent/namistate.sh')
 
 
 def sysctl_names(m):

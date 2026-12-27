@@ -1,12 +1,15 @@
 /*
- * flame (Pixel 4, SM8150) boot shim.
+ * Generic FDT-driven ARM64 NamiOS boot shim.
  *
- * ABL enters here at EL1 with the MMU and caches off and x0 = DTB. With an
- * XNU payload in the ramdisk (tools/mkpayload.py) the shim boots it;
- * without one it runs the hardware probe: everything it learns goes into
- * a text log that is written to the scratch area at the end of userdata,
- * and the phone is then reset into fastboot, so a run can be read back
- * from TWRP without anyone watching the screen.
+ * The bootloader enters here at EL1 with MMU/caches off and x0 = live Linux
+ * FDT. Every Qualcomm/platform hardware probe (MDSS/SDE, SPMI PMIC arbiter,
+ * UFSHCI, MSM watchdog, IMEM restart reason, PS_HOLD, GICv3, PMIC vol-up key)
+ * is strictly opt-in via live FDT discovery — never touching hardcoded
+ * physical addresses on unknown/non-Qualcomm boards.
+ *
+ * With an XNU payload in the ramdisk (tools/mkpayload.py) the shim boots it;
+ * without one it runs the hardware probe, writes the log to UFS scratch if
+ * available, and resets cleanly via PSCI_SYSTEM_RESET.
  */
 #include <stdint.h>
 #include "bootscreen.h"
@@ -25,19 +28,14 @@
 #include "ufs.h"
 #include "util.h"
 
-#define IMEM_RESTART_REASON	0x146ab65cUL	/* redfin (lito) qcom,msm-imem@146ab000 restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U
-#define PON_SOFT_RB_SPARE	0x88f		/* redfin: PM8150 (SID 0) PON, reason in [7:1] (as flame) */
+#define PON_SOFT_RB_SPARE	0x88f		/* PMIC PON soft reboot spare, reason in [7:1] */
 #define PON_REASON_BOOTLOADER	0x02
 #define PON_PS_HOLD_RESET_CTL	0x85a		/* [3:0] type */
 #define PON_PS_HOLD_RESET_CTL2	0x85b		/* [7] enable */
 #define PON_RESET_EN		0x80
 #define PON_HARD_RESET		0x7
-#define WDT_BASE		0x17c10000UL	/* qcom,wdt@17c10000 */
 #define WDT_HZ			32765
-
-#define GICD_BASE		0x17a00000UL
-#define GICR_BASE		0x17a60000UL
 
 #define PSCI_VERSION		0x84000000UL
 #define PSCI_CPU_ON		0xc4000003UL
@@ -49,16 +47,103 @@
 
 #define ERROR_SHOW_MS		10000	/* below the watchdog's 30 s */
 
+extern char _head[], _end[];
+
+struct shim_hw {
+	char model[128];
+	char compat[256];
+	uint32_t compat_len;
+
+	struct fdt_mem_region mem[FDT_MAX_MEM_REGIONS];
+	int n_mem;
+
+	uint64_t mdp_base;
+	uint64_t ufs_base;
+	uint64_t wdt_base;
+	uint64_t imem_reason;
+	uint64_t pshold_base;
+
+	int has_spmi;
+	struct fdt_spmi_info spmi;
+
+	int has_gic;
+	struct fdt_gic_info gic;
+
+	int has_splash;
+	uint64_t splash_base, splash_size;
+
+	int has_simple_fb;
+	struct fdt_fb_info simple_fb;
+
+	int has_volup;
+	struct fdt_volup_info volup;
+};
+
+static struct shim_hw hw;
 static int ufs_ok;
+static int spmi_ok;
 static int verbose;		/* volume up held: log and XNU console on screen */
 static volatile int in_exception;
+
+static void fdt_discover_hw(uintptr_t dtb)
+{
+	vzero(&hw, sizeof(hw));
+	if (!fdt_totalsize(dtb, 8U * 1024U * 1024U)) {
+		log_printf("fdt: invalid/absent at %lx\n", (uint64_t)dtb);
+		return;
+	}
+
+	fdt_root_model(dtb, hw.model, sizeof(hw.model));
+	hw.compat_len = fdt_root_compat(dtb, hw.compat, sizeof(hw.compat));
+	hw.n_mem = fdt_memory_ranges(dtb, hw.mem, FDT_MAX_MEM_REGIONS);
+
+	if (!fdt_find_compat_reg(dtb, "qcom,sde-kms", "mdp_phys", 0, &hw.mdp_base, 0))
+		fdt_find_compat_reg(dtb, "qcom,mdss_mdp", "mdp_phys", 0, &hw.mdp_base, 0);
+
+	hw.has_spmi = fdt_find_spmi(dtb, &hw.spmi);
+
+	if (!fdt_find_compat_reg(dtb, "qcom,ufshc", "ufs_mem", 0, &hw.ufs_base, 0))
+		fdt_find_compat_reg(dtb, "jedec,ufs-2.0", (const char *)0, 0, &hw.ufs_base, 0);
+
+	if (!fdt_find_compat_reg(dtb, "qcom,msm-watchdog", "wdt-base", 0, &hw.wdt_base, 0) &&
+	    !fdt_find_compat_reg(dtb, "qcom,apss-wdt", (const char *)0, 0, &hw.wdt_base, 0))
+		fdt_find_compat_reg(dtb, "qcom,kpss-wdt", (const char *)0, 0, &hw.wdt_base, 0);
+
+	fdt_find_compat_reg(dtb, "qcom,msm-imem-restart_reason", (const char *)0, 0,
+			    &hw.imem_reason, 0);
+	fdt_find_compat_reg(dtb, "qcom,pshold", "pshold-base", 0, &hw.pshold_base, 0);
+
+	hw.has_gic = fdt_find_gic(dtb, &hw.gic);
+	hw.has_splash = fdt_find_cont_splash(dtb, &hw.splash_base, &hw.splash_size);
+	hw.has_simple_fb = fdt_find_simple_fb(dtb, &hw.simple_fb);
+	hw.has_volup = fdt_find_pmic_volup(dtb, &hw.volup);
+
+	log_printf("fdt: model=\"%s\" compat=\"%s\" mem=%d\n",
+		   hw.model[0] ? hw.model : "(none)",
+		   hw.compat_len ? hw.compat : "(none)", hw.n_mem);
+	for (int i = 0; i < hw.n_mem; i++)
+		log_printf("fdt: mem[%d] %lx+%lx\n", i, hw.mem[i].base, hw.mem[i].size);
+	log_printf("fdt: mdp=%lx spmi=%lx ufs=%lx wdt=%lx imem=%lx pshold=%lx gicd=%lx\n",
+		   hw.mdp_base, hw.has_spmi ? hw.spmi.core : 0UL, hw.ufs_base,
+		   hw.wdt_base, hw.imem_reason, hw.pshold_base,
+		   hw.has_gic ? hw.gic.gicd : 0UL);
+	if (hw.has_splash)
+		log_printf("fdt: cont_splash %lx+%lx\n", hw.splash_base, hw.splash_size);
+	if (hw.has_simple_fb)
+		log_printf("fdt: simple-fb %lx+%lx %ux%u stride %u\n",
+			   hw.simple_fb.base, hw.simple_fb.size,
+			   hw.simple_fb.width, hw.simple_fb.height, hw.simple_fb.stride);
+	if (hw.has_volup)
+		log_printf("fdt: volup sid=%u gpio=%x alow=%d\n",
+			   hw.volup.sid, hw.volup.gpio_base, hw.volup.active_low);
+}
 
 /* Header line, then the text; zero-padded to whole blocks. */
 static void save_log(const char *why)
 {
 	if (!ufs_ok)
 		return;
-	log_printf("--- saved (%s) at %lu ms\n", why, ticks_now() / 19200);
+	log_printf("--- saved (%s) at %lu ms\n", why, ms_now());
 	uint32_t blocks = (log_len + 4095) / 4096;
 	if (blocks > UFS_SCRATCH_BLOCKS)
 		blocks = UFS_SCRATCH_BLOCKS;
@@ -73,28 +158,36 @@ static void save_log(const char *why)
 	}
 }
 
-/* Next boot goes to fastboot: PMIC PON reason (what ABL reads) plus the IMEM cookie. */
+/* Next boot goes to fastboot: PMIC PON reason (if SPMI present) plus IMEM cookie (if present). */
 static void set_reboot_bootloader(void)
 {
 	uint8_t v = 0xff, after = 0xff;
-	int rc = spmi_read(0, PON_SOFT_RB_SPARE, &v);
-	if (!rc)
-		rc = spmi_write(0, PON_SOFT_RB_SPARE, (v & 1) | PON_REASON_BOOTLOADER << 1);
-	spmi_read(0, PON_SOFT_RB_SPARE, &after);
-	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
-	log_printf("reboot reason: pon spare %x -> %x (rc %d), imem %x\n", v, after, rc,
-		   rd32(IMEM_RESTART_REASON));
+	int rc = -1;
+	if (spmi_ok) {
+		rc = spmi_read(0, PON_SOFT_RB_SPARE, &v);
+		if (!rc)
+			rc = spmi_write(0, PON_SOFT_RB_SPARE, (v & 1) | PON_REASON_BOOTLOADER << 1);
+		spmi_read(0, PON_SOFT_RB_SPARE, &after);
+	}
+	uint32_t imem_val = 0;
+	if (hw.imem_reason) {
+		wr32((uintptr_t)hw.imem_reason, RESTART_BOOTLOADER);
+		imem_val = rd32((uintptr_t)hw.imem_reason);
+	}
+	if (spmi_ok || hw.imem_reason)
+		log_printf("reboot reason: pon spare %x -> %x (rc %d), imem %x\n",
+			   v, after, rc, imem_val);
 }
 
 /*
  * Make PS_HOLD resets (PSCI SYSTEM_RESET, and TZ after a watchdog bite)
- * PMIC hard resets, as Linux does on reboot (qcom,system-reset): ABL leaves
- * WARM_RESET, and state surviving warm resets once left TWRP hanging until
- * a long key press. SOFT_RB_SPARE survives a hard reset. Sequence from
- * qpnp-power-on: disable, wait out 10 sleep-clock cycles, set type, enable.
+ * PMIC hard resets on Qualcomm SPMI platforms so stale state doesn't survive
+ * warm resets. SOFT_RB_SPARE survives a hard reset.
  */
 static void set_hard_reset(void)
 {
+	if (!spmi_ok)
+		return;
 	uint8_t ctl = 0xff, ctl2 = 0xff, after = 0xff, after2 = 0xff;
 	int rc = spmi_read(0, PON_PS_HOLD_RESET_CTL, &ctl);
 	rc |= spmi_read(0, PON_PS_HOLD_RESET_CTL2, &ctl2);
@@ -114,28 +207,37 @@ static void __attribute__((noreturn)) reset(void)
 {
 	__asm__ volatile("dsb sy" ::: "memory");
 	smc_call(PSCI_SYSTEM_RESET, 0, 0, 0);
-	wr32(0x0c264000UL, 0);	/* PS_HOLD low */
+	if (hw.pshold_base)
+		wr32((uintptr_t)hw.pshold_base, 0);	/* PS_HOLD low fallback (FDT-gated) */
 	for (;;)
 		__asm__ volatile("wfe");
 }
 
 static void wdt_off(void)
 {
-	log_printf("wdt: en %x sts %x bark %x bite %x -> off\n", rd32(WDT_BASE + 0x08),
-		   rd32(WDT_BASE + 0x0c), rd32(WDT_BASE + 0x10), rd32(WDT_BASE + 0x14));
-	wr32(WDT_BASE + 0x08, 0);
+	if (!hw.wdt_base) {
+		log_printf("wdt: absent in FDT, skipped\n");
+		return;
+	}
+	uintptr_t b = (uintptr_t)hw.wdt_base;
+	log_printf("wdt: en %x sts %x bark %x bite %x -> off\n", rd32(b + 0x08),
+		   rd32(b + 0x0c), rd32(b + 0x10), rd32(b + 0x14));
+	wr32(b + 0x08, 0);
 }
 
 static void wdt_arm(unsigned bite_s)
 {
-	log_printf("wdt: en %x sts %x bark %x bite %x\n", rd32(WDT_BASE + 0x08),
-		   rd32(WDT_BASE + 0x0c), rd32(WDT_BASE + 0x10), rd32(WDT_BASE + 0x14));
-	wr32(WDT_BASE + 0x08, 0);
-	wr32(WDT_BASE + 0x10, (bite_s - 2) * WDT_HZ);	/* bark: nobody listens */
-	wr32(WDT_BASE + 0x14, bite_s * WDT_HZ);
-	wr32(WDT_BASE + 0x04, 1);
-	wr32(WDT_BASE + 0x08, 1);
-	log_printf("wdt: armed, bite in %u s (en %x)\n", bite_s, rd32(WDT_BASE + 0x08));
+	if (!hw.wdt_base)
+		return;
+	uintptr_t b = (uintptr_t)hw.wdt_base;
+	log_printf("wdt: en %x sts %x bark %x bite %x\n", rd32(b + 0x08),
+		   rd32(b + 0x0c), rd32(b + 0x10), rd32(b + 0x14));
+	wr32(b + 0x08, 0);
+	wr32(b + 0x10, (bite_s - 2) * WDT_HZ);	/* bark: nobody listens */
+	wr32(b + 0x14, bite_s * WDT_HZ);
+	wr32(b + 0x04, 1);
+	wr32(b + 0x08, 1);
+	log_printf("wdt: armed, bite in %u s (en %x)\n", bite_s, rd32(b + 0x08));
 }
 
 void exc_handler(uint64_t slot, uint64_t *regs)
@@ -176,7 +278,7 @@ static void log_cpu(uintptr_t dtb)
 		   dtb ? __builtin_bswap32(rd32(dtb)) : 0, lo, hi, (void *)log_cpu);
 	log_printf("psci: version %lx smccc %lx\n", smc_call(PSCI_VERSION, 0, 0, 0),
 		   smc_call(SMCCC_VERSION, 0, 0, 0));
-	/* No pointer tables: the image runs unrelocated wherever ABL put it. */
+	/* No pointer tables: the image runs unrelocated wherever the bootloader put it. */
 	log_printf("psci: features cpu_on %lx reset %lx reset2 %lx suspend %lx\n",
 		   smc_call(PSCI_FEATURES, PSCI_CPU_ON, 0, 0),
 		   smc_call(PSCI_FEATURES, PSCI_SYSTEM_RESET, 0, 0),
@@ -186,6 +288,8 @@ static void log_cpu(uintptr_t dtb)
 
 static void log_pmic(void)
 {
+	if (!spmi_ok)
+		return;
 	static const uint16_t regs[] = { 0x808, 0x809, 0x80a, 0x80c, 0x810, 0x85a, 0x85b, 0x88c, 0x88f };
 	log_printf("pon:");
 	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
@@ -198,25 +302,23 @@ static void log_pmic(void)
 
 static void log_gic(void)
 {
-	log_printf("gic: ctlr %x typer %x iidr %x\n", rd32(GICD_BASE), rd32(GICD_BASE + 4),
-		   rd32(GICD_BASE + 8));
-	for (int i = 0; i < 8; i++) {
-		uintptr_t r = GICR_BASE + 0x20000UL * i;
-		log_printf("gicr%d: typer %x:%x waker %x\n", i, rd32(r + 0xc), rd32(r + 8),
-			   rd32(r + 0x14));
+	if (!hw.has_gic)
+		return;
+	uintptr_t gicd = (uintptr_t)hw.gic.gicd;
+	log_printf("gic: ctlr %x typer %x iidr %x\n", rd32(gicd), rd32(gicd + 4), rd32(gicd + 8));
+	uint64_t stride = hw.gic.gicr_stride ? hw.gic.gicr_stride : 0x20000ULL;
+	uint64_t max_r = hw.gic.gicr_size ? hw.gic.gicr_size / stride : 8;
+	if (max_r > 8)
+		max_r = 8;
+	for (uint64_t i = 0; i < max_r; i++) {
+		uintptr_t r = (uintptr_t)(hw.gic.gicr + stride * i);
+		uint32_t lo = rd32(r + 8), hi = rd32(r + 0xc);
+		log_printf("gicr%lu: typer %x:%x waker %x\n", i, hi, lo, rd32(r + 0x14));
+		if (lo & (1u << 4))	/* GICR_TYPER.Last */
+			break;
 	}
 }
 
-/*
- * redfin PMIC GPIOs (LV/MV subtype): Linux pinctrl sets these, ABL doesn't.
- *  - PM8150L (SID 4) GPIO5 = volume_up (lito-redbull-common.dtsi gpio_keys): input,
- *    30 uA pull-up, VIN 0. GPIOn regs at 0xc000 + (n-1)*0x100.
- *  - No PMIC GPIO for touch power: the sec_ts panel runs from pm8150_l17 (3.3 V,
- *    regulator-always-on, RPMh) plus TLMM GPIO35 (bus switch, low), GPIO8 reset.
- *    (sunfish had PM6150 GPIO4 touch power and PM6150L GPIO2 vol+.)
- * Regs: 0x40 MODE (LV/MV: dir 0 in / 1 out), 0x41 VIN, 0x42 PULL,
- * 0x44 OUT_SOURCE ([7] invert: high for source 0), 0x45 OUT_CTL, 0x46 EN.
- */
 static void pmic_gpio_dump(const char *what, uint32_t sid, uint32_t base)
 {
 	uint8_t v[8] = {0}, sub = 0;
@@ -228,38 +330,109 @@ static void pmic_gpio_dump(const char *what, uint32_t sid, uint32_t base)
 		   what, sid, base, sub, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
 }
 
-#define VOLUP_SID	4
-#define VOLUP_GPIO	0xc400	/* PM8150L GPIO5 */
-
-static void redfin_pmic_gpios(void)
+/*
+ * Check volume-up key via FDT-discovered PMIC SPMI GPIO (`gpio-keys`).
+ * On Pixel 5 if ABL strips the DTBO `gpio-keys` phandle, fall back only when
+ * root compatible explicitly matches `google,redfin` (never on unknown devices).
+ */
+static void check_pmic_volup(uintptr_t dtb)
 {
-	pmic_gpio_dump("volup", VOLUP_SID, VOLUP_GPIO);
-	/* volume up: input with pull-up */
-	spmi_write(VOLUP_SID, VOLUP_GPIO + 0x40, 0);
-	spmi_write(VOLUP_SID, VOLUP_GPIO + 0x41, 0);
-	spmi_write(VOLUP_SID, VOLUP_GPIO + 0x42, 0);
-	spmi_write(VOLUP_SID, VOLUP_GPIO + 0x46, 0x80);
-	delay_ms(1);		/* let the pull-up charge the line */
-	pmic_gpio_dump("volup", VOLUP_SID, VOLUP_GPIO);
-	uint8_t st = 1, en = 0;	/* STATUS1: [0] level, low = pressed */
-	if (!spmi_read(VOLUP_SID, VOLUP_GPIO + 0x46, &en) && en == 0x80 &&
-	    !spmi_read(VOLUP_SID, VOLUP_GPIO + 0x08, &st))
-		verbose = !(st & 1);
-	log_printf("volume up: %s\n", verbose ? "held, verbose boot" : "not held");
+	if (!spmi_ok)
+		return;
+	uint32_t sid = 0, gpio = 0;
+	int active_low = 1;
+	const char *src = "fdt";
+
+	if (hw.has_volup) {
+		sid = hw.volup.sid;
+		gpio = hw.volup.gpio_base;
+		active_low = hw.volup.active_low;
+	} else if (fdt_root_compat_contains(dtb, "google,redfin")) {
+		sid = 4;
+		gpio = 0xc400;	/* PM8150L GPIO5 */
+		active_low = 1;
+		src = "redfin-compat";
+	} else {
+		log_printf("volume up: no PMIC gpio-keys in FDT (use -v boot-arg for verbose)\n");
+		return;
+	}
+
+	pmic_gpio_dump("volup", sid, gpio);
+	/* Configure as input with 30 uA pull-up */
+	spmi_write(sid, gpio + 0x40, 0);
+	spmi_write(sid, gpio + 0x41, 0);
+	spmi_write(sid, gpio + 0x42, 0);
+	spmi_write(sid, gpio + 0x46, 0x80);
+	delay_ms(1);
+	pmic_gpio_dump("volup", sid, gpio);
+	uint8_t st = 1, en = 0;
+	if (!spmi_read(sid, gpio + 0x46, &en) && en == 0x80 &&
+	    !spmi_read(sid, gpio + 0x08, &st)) {
+		int level = st & 1;
+		verbose = active_low ? !level : level;
+	}
+	log_printf("volume up (%s sid%u %x): %s\n", src, sid, gpio,
+		   verbose ? "held, verbose boot" : "not held");
 }
 
-/* Plain RAM where XNU will live: is it there and writable with the MMU off? */
+/* Probe writable DRAM inside FDT /memory (skipping our own shim image). */
 static void log_ram(void)
 {
-	static const uint64_t probe[] = { 0x100000000ULL, 0x200000000ULL, 0x27ebfc000ULL };
-	for (unsigned i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
-		volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)probe[i];
+	uintptr_t img_lo = (uintptr_t)_head, img_hi = (uintptr_t)_end;
+	for (int i = 0; i < hw.n_mem && i < 3; i++) {
+		if (hw.mem[i].size < 0x10000ULL)
+			continue;
+		uint64_t addr = hw.mem[i].base + (hw.mem[i].size / 2ULL);
+		addr &= ~7ULL;
+		if (addr >= img_lo && addr < img_hi)
+			continue;
+		volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)addr;
 		uint64_t old = p[0];
-		p[0] = 0x464c414d45000000ULL | i;
+		p[0] = 0x4e414d4900000000ULL | (uint64_t)i;
 		uint64_t back = p[0];
 		p[0] = old;
-		log_printf("ram %lx: was %lx readback %lx\n", probe[i], old, back);
+		log_printf("ram %lx: was %lx readback %lx\n", addr, old, back);
 	}
+}
+
+/* Discover active framebuffer from SDE (if present) or FDT simple-framebuffer. */
+static int setup_display(uintptr_t *out_fb, uint32_t *out_stride,
+			 uint32_t *out_w, uint32_t *out_h)
+{
+	uintptr_t fb = 0;
+	uint32_t stride = 0, w = 0, h = 0;
+	uintptr_t reg_base = 0;
+	uint64_t reg_size = 0;
+	const char *src = "none";
+
+	if (hw.mdp_base && !sde_probe((uintptr_t)hw.mdp_base) && sde.fb_pa) {
+		fb = sde.fb_pa;
+		stride = sde.fb_stride;
+		w = sde.fb_w;
+		h = sde.fb_h;
+		if (hw.has_splash) {
+			reg_base = (uintptr_t)hw.splash_base;
+			reg_size = hw.splash_size;
+		}
+		src = "sde";
+	} else if (hw.has_simple_fb) {
+		fb = (uintptr_t)hw.simple_fb.base;
+		stride = hw.simple_fb.stride;
+		w = hw.simple_fb.width;
+		h = hw.simple_fb.height;
+		reg_base = (uintptr_t)hw.simple_fb.base;
+		reg_size = hw.simple_fb.size;
+		src = "simple-fb";
+	}
+
+	int ok = (fb != 0 && !con_init(fb, stride, w, h, reg_base, reg_size));
+	log_printf("display: %s (%s) fb=%lx %ux%u stride=%u at %lu ms\n",
+		   ok ? "ready" : "unavailable", src, (uint64_t)fb, w, h, stride, ms_now());
+	if (out_fb) *out_fb = ok ? fb : 0;
+	if (out_stride) *out_stride = ok ? stride : 0;
+	if (out_w) *out_w = ok ? w : 0;
+	if (out_h) *out_h = ok ? h : 0;
+	return ok;
 }
 
 static void save_before_jump(void)
@@ -274,42 +447,58 @@ static void save_before_jump(void)
 void shim_main(uintptr_t dtb)
 {
 	ticks_enter = ticks_now();
-	log_printf("NamiOS shim v2, entered at %lu ms\n", ms_now());
+	uint64_t pl011_pa = 0;
+	if (fdt_find_compat_reg(dtb, "arm,pl011", (const char *)0, 0, &pl011_pa, 0) && pl011_pa)
+		log_set_pl011((uintptr_t)pl011_pa);
+	psci_set_hvc(fdt_psci_is_hvc(dtb));
+	log_printf("NamiOS shim v3 (FDT), entered at %lu ms\n", ms_now());
 	log_cpu(dtb);
-	int spmi_ok = !spmi_init();
+	fdt_discover_hw(dtb);
+	bs_select(hw.compat, hw.compat_len, hw.model);
+
+	if (hw.has_spmi) {
+		spmi_ok = !spmi_init((uintptr_t)hw.spmi.core, (uintptr_t)hw.spmi.chnls,
+				     (uintptr_t)hw.spmi.obsrvr, (uintptr_t)hw.spmi.cnfg,
+				     hw.spmi.ee);
+	}
 	if (spmi_ok) {
 		log_pmic();
-		set_reboot_bootloader();
 		set_hard_reset();
-		redfin_pmic_gpios();
+		check_pmic_volup(dtb);
 	}
+	if (spmi_ok || hw.imem_reason)
+		set_reboot_bootloader();
+
 	/* Probe runs reset themselves; only an XNU boot arms the watchdog. */
 	wdt_off();
+
 #ifdef SHIM_DIAG
-	sde_probe();
-	uintptr_t dfb = sde.pipe ? rd32(sde.pipe + 0x14) : 0;
-	uint32_t dstride = sde.pipe ? rd32(sde.pipe + 0x24) & 0xffff : 0;
-	if (!con_init(dfb, dstride)) {
+	if (setup_display(0, 0, 0, 0)) {
 		sde_autorefresh(1);
-		diag_run(spmi_ok);
+		diag_run(spmi_ok, (uintptr_t)hw.wdt_base);
 	}
 	reset();
 #endif
-	ufs_ok = !ufs_init();
-	if (ufs_ok)
+
+	uint64_t xnu_base = 0, xnu_size = 0;
+	loader_peek_memory(dtb, &xnu_base, &xnu_size);
+	int ramlog_ok = ramlog_init(hw.mem, hw.n_mem, xnu_base, xnu_size);
+
+	if (hw.ufs_base)
+		ufs_ok = !ufs_init((uintptr_t)hw.ufs_base);
+	if (ufs_ok && ramlog_ok)
 		ramlog_rescue();
+
 #ifdef SHIM_SHOWLOG
 	/* Read-only: the shim log on UFS is the previous run's, keep it. */
-	sde_probe();
-	uintptr_t sfb = sde.pipe ? rd32(sde.pipe + 0x14) : 0;
-	uint32_t sstride = sde.pipe ? rd32(sde.pipe + 0x24) & 0xffff : 0;
-	if (!con_init(sfb, sstride)) {
+	if (setup_display(0, 0, 0, 0)) {
 		sde_autorefresh(1);
 		showlog_run(ufs_ok);
 	}
 	reset();
 #endif
-	log_printf("ufs: done at %lu ms\n", ms_now());
+	if (hw.ufs_base)
+		log_printf("ufs: done at %lu ms\n", ms_now());
 #ifdef SHIM_SMMUPROBE
 	wdt_arm(20);
 	smmuprobe_run();
@@ -323,25 +512,24 @@ void shim_main(uintptr_t dtb)
 	reset();
 #endif
 #ifdef SHIM_DISPTEST
-	sde_probe();
-	save_log("sde probe");
-	disptest_run(save_log);
-	save_log("disptest done");
+	if (setup_display(0, 0, 0, 0)) {
+		save_log("sde probe");
+		disptest_run(save_log);
+		save_log("disptest done");
+	}
 	reset();
 #endif
 
-	sde_probe();
-	uintptr_t fb = sde.pipe ? rd32(sde.pipe + 0x14) : 0;
-	uint32_t stride = sde.pipe ? rd32(sde.pipe + 0x24) & 0xffff : 0;
-	int con_ok = !con_init(fb, stride);
+	uintptr_t fb = 0;
+	uint32_t stride = 0, fb_w = 0, fb_h = 0;
+	int con_ok = setup_display(&fb, &stride, &fb_w, &fb_h);
 	if (con_ok)
 		bs_start();
 	sde_autorefresh(1);
-	log_printf("display: %s at %lu ms\n", con_ok ? "ready" : "no framebuffer", ms_now());
 	save_log("before loading");
 
 	/* An XNU payload in the ramdisk means: boot it. */
-	struct loader_fb lfb = { fb, stride, FB_W, FB_H, save_before_jump, verbose };
+	struct loader_fb lfb = { fb, stride, fb_w, fb_h, save_before_jump, verbose };
 	if (loader_has_payload(dtb))
 		wdt_arm(30);
 	const char *why = loader_boot(dtb, &lfb);
@@ -354,11 +542,9 @@ void shim_main(uintptr_t dtb)
 	save_log("done");
 	delay_ms(ERROR_SHOW_MS);
 #ifdef SHIM_HOLDLOG
-	/* sunfish bring-up: no working UFS log yet, so show it and wait. */
-	/* redfin: the log is longer than one screen, so show it a page at a time,
-	 * 20 s per page, "-- page N --" at the top, then reset. */
 	if (con_ok) {
 		unsigned off = 0, page = 0;
+		uint64_t page_ticks = ms_to_ticks(20000);
 		while (off < log_len) {
 			con_clear(0xff203040);
 			con_home();
@@ -377,7 +563,7 @@ void shim_main(uintptr_t dtb)
 				break;
 			off += n;
 			uint64_t t0 = ticks_now();
-			while (ticks_now() - t0 < 20ull * 19200000)
+			while (ticks_now() - t0 < page_ticks)
 				;
 		}
 	}

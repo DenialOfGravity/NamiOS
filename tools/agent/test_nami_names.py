@@ -22,8 +22,8 @@ class Rules(unittest.TestCase):
                 ('kern.sweet_frame_info', 'nami.display.frame_info'),
                 ('set sweet_frame_info=51 now', 'set nami.display.frame_info=51 now'),
                 ('a `kern.sweet_*` switch', 'a `nami.*` switch'),
-                ('xnu/src/bsd/dev/sweet_gpu.c:12', 'xnu/src/bsd/dev/nami/qcom/sweet_gpu.c:12'),
-                ('iokit/Kernel/arm/SweetSurface.cpp', 'iokit/Kernel/arm/nami/SweetSurface.cpp'),
+                ('xnu/src/bsd/dev/sweet_gpu.c:12', 'xnu/src/bsd/dev/nami/qcom/nami_qcom_gpu.c:12'),
+                ('iokit/Kernel/arm/SweetSurface.cpp', 'iokit/Kernel/arm/nami/NamiSurface.cpp'),
                 ('phone/hmetal/upstream/src/command.cpp', 'metal/core/command.cpp'),
                 ('phone/hmetal/bench/plugin/HMPluginEnv.m', 'metal/plugin/HMPluginEnv.m'),
                 ('phone/hmetal/', 'metal/'),
@@ -35,8 +35,8 @@ class Rules(unittest.TestCase):
 
     def test_kept(self):
         for s in ('kern.sweet_venus_on', 'the sweet_locd_qmi default', 'sweet_gpu.c', 'SweetSurface.cpp:12', 'SweetSurface.*',
-                  'HakiosMetal[backboardd 60 1]', 'phone/sweetctl/sweetctl.c', '/var/local/sweetctl/boot.conf',
-                  'ensure_local_dir("sweetctl", 0755)', 'sweetdsc=3', 'xnu/src/bsd/dev/nami/qcom/sweet_gpu.c', '~/ios27-redfin'):
+                  'HakiosMetal[backboardd 60 1]', 'phone/namictl/namictl.c', '/var/local/sweetctl/boot.conf',
+                  'ensure_local_dir("sweetctl", 0755)', 'sweetdsc=3', 'xnu/src/bsd/dev/nami/qcom/nami_qcom_gpu.c', '~/ios27-redfin'):
             self.assertEqual(self.n.new(s), s)
 
     def test_now(self):

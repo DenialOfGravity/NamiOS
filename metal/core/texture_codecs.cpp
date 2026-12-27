@@ -169,6 +169,7 @@ const std::vector<uint32_t>& Texture::xrEncodeTable() {
 }
 
 const Texture* Texture::xrRenderView(const XrTarget& t) const {
+    if (t.tex->compressed()) return t.tex.get();   // (GPU-57) a linear view over compressed blocks reads as noise
     if (t.tex->width() == desc_.width && t.tex->height() == desc_.height) return t.tex.get();
     std::lock_guard<std::mutex> g(t.views);
     const bool opaqueAlpha = info_->xr <= 2;
@@ -200,7 +201,7 @@ const Texture* Texture::xrRenderView(const XrTarget& t) const {
 }
 
 std::shared_ptr<Texture> Texture::xrSampleView(const XrTarget& t) const {
-    if (t.tex->width() == desc_.width && t.tex->height() == desc_.height) return t.sample;
+    if (t.tex->compressed() || (t.tex->width() == desc_.width && t.tex->height() == desc_.height)) return t.sample;
     std::lock_guard<std::mutex> g(t.views);
     const bool opaqueAlpha = info_->xr <= 2;
     for (const auto& sv : t.subViews) {
@@ -290,7 +291,20 @@ void Texture::xrDecodeRect(uint8_t* out, uint64_t outPitch, uint32_t W, uint32_t
     }
 }
 
-std::shared_ptr<Texture> Texture::xrDecode(Gpu& gpu, std::string* why, bool now) const {
+bool Texture::xrUbwcOn() {
+#ifdef HAKIOS_METAL_MESA
+    const char* e = getenv("HM_XR_UBWC");
+#ifdef __APPLE__
+    return e == nullptr || e[0] == '\0' || strcmp(e, "0") != 0;
+#else
+    return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+#endif
+#else
+    return false;
+#endif
+}
+
+std::shared_ptr<Texture> Texture::xrDecode(Gpu& gpu, std::string* why, bool now, bool allowUbwc) const {
     const uint8_t xr = info_->xr;
     if (xr == 0 || xrMode() != 1) return nullptr;
     if (desc_.type != TextureType::k2D || desc_.mipLevels != 1) {
@@ -302,7 +316,7 @@ std::shared_ptr<Texture> Texture::xrDecode(Gpu& gpu, std::string* why, bool now)
         refuse(why, std::string("a ") + info_->name + " texture over IOSurface " + n(surface_) + ": mapped nowhere for this processor to decode it");
         return nullptr;
     }
-    std::shared_ptr<Texture> copy = xrCopyFor(gpu, why);
+    std::shared_ptr<Texture> copy = xrCopyFor(gpu, why, !now && allowUbwc);
     if (copy == nullptr || !now) return copy;
     uint8_t* out = static_cast<uint8_t*>(copy->contents());
     if (out == nullptr) {
@@ -319,20 +333,23 @@ namespace {
 std::atomic<uint64_t> gXrReuse[6];   // (redfin xrreuse) HM_XR_REUSE: what xrReuseCounts reports
 }
 
-std::shared_ptr<Texture> Texture::xrCopyFor(Gpu& gpu, std::string* why) const {
+std::shared_ptr<Texture> Texture::xrCopyFor(Gpu& gpu, std::string* why, bool allowUbwc) const {
     xrUseSeq_.store(gDecodeUseSeq.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+    const bool wantUbwc = allowUbwc && xrUbwcOn() && desc_.width >= 16 && desc_.height >= 16;
     uint32_t slot = 0;
     std::shared_ptr<Texture> dropped;
     {
         std::lock_guard<std::mutex> g(xrReuseLock_);
-        if (xrReuseMode() != 0) {
+        if (xrReuseMode() != 0) {   // (redfin xrreuse) a slot rewritten here is no longer the kept one
             if (xrDoneSlot_ >= 0) gXrReuse[4]++;
             xrDoneSlot_ = -1;
             xrDone_ = XrReuseKey{};
         }
         slot = xrNext_.fetch_add(1) & 1;
         std::shared_ptr<Texture>& cur = xrCopy_[slot];
-        if (cur != nullptr && cur.use_count() == 1) {
+        // (redfin hmv4) a copy a buffer still in flight holds (its keepAlive: more than this slot's reference) is not
+        // rewritten under the GPU: two slots were not enough with three buffers in flight -- a new copy then
+        if (cur != nullptr && cur.use_count() == 1 && cur->compressed() == wantUbwc) {
             return cur;
         }
         dropped = std::move(cur);
@@ -347,7 +364,8 @@ std::shared_ptr<Texture> Texture::xrCopyFor(Gpu& gpu, std::string* why) const {
     d.width = desc_.width;
     d.height = desc_.height;
     d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
-    std::shared_ptr<Texture> copy = takeYcCopyFromPool(gpu, d.format, d.width, d.height);
+    d.compressed = wantUbwc;
+    std::shared_ptr<Texture> copy = takeYcCopyFromPool(gpu, d.format, d.width, d.height, wantUbwc);
     if (copy != nullptr) {
         copy->setSwizzle(swizzle_);
     } else {
@@ -395,7 +413,7 @@ void Texture::xrReuseStats(uint64_t out[6]) {
 
 void Texture::xrReuseCount(int i) { gXrReuse[i]++; }
 
-std::shared_ptr<Texture> Texture::xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseKey* key, std::string* why) const {
+std::shared_ptr<Texture> Texture::xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseKey* key, std::string* why, bool allowUbwc) const {
     *decode = true;
     *key = XrReuseKey{};
     const uint8_t xr = info_->xr;
@@ -418,10 +436,11 @@ std::shared_ptr<Texture> Texture::xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseK
             key->keyed = true;
         }
     }
+    const bool wantUbwc = allowUbwc && xrUbwcOn() && desc_.width >= 16 && desc_.height >= 16;
     xrUseSeq_.store(gDecodeUseSeq.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(xrReuseLock_);
     const bool same = key->keyed && xrDoneSlot_ >= 0 && xrDone_.keyed && xrDone_.seed == key->seed && xrDone_.epoch == key->epoch &&
-                      xrCopy_[xrDoneSlot_] != nullptr;
+                      xrCopy_[xrDoneSlot_] != nullptr && xrCopy_[xrDoneSlot_]->compressed() == wantUbwc;
     if (xrReuseMode() >= 2 && key->keyed) key->sum = xrRowsSum(xrReuseMode() >= 3 ? 1 : 16);
     if (same && (xrReuseMode() < 2 || xrDone_.sum == key->sum)) {
         *decode = false;
@@ -433,7 +452,7 @@ std::shared_ptr<Texture> Texture::xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseK
     // a slot neither decoded last (a buffer may be about to draw it) nor held by a buffer in flight, else a new copy
     const int slot = xrDoneSlot_ == 0 ? 1 : 0;
     std::shared_ptr<Texture>& copy = xrCopy_[slot];
-    if (copy != nullptr && copy.use_count() > 1) copy = nullptr;
+    if (copy != nullptr && (copy.use_count() > 1 || copy->compressed() != wantUbwc)) copy = nullptr;
     if (copy == nullptr) {
         if (const uint64_t budget = decodedCopyCacheBudgetBytes(); budget != 0) {
             const uint64_t want = uint64_t(desc_.width) * desc_.height * 8ull;
@@ -444,7 +463,8 @@ std::shared_ptr<Texture> Texture::xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseK
         d.width = desc_.width;
         d.height = desc_.height;
         d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
-        copy = takeYcCopyFromPool(gpu, d.format, d.width, d.height);
+        d.compressed = wantUbwc;
+        copy = takeYcCopyFromPool(gpu, d.format, d.width, d.height, wantUbwc);
         if (copy != nullptr) {
             copy->setSwizzle(swizzle_);
         } else {
@@ -590,7 +610,7 @@ void Texture::xrTrace(const XrTarget& t, bool load) const {
     xrNote(line);
 }
 
-std::shared_ptr<Texture::XrTarget> Texture::xrTarget(Gpu& gpu, bool load, std::string* why) const {
+std::shared_ptr<Texture::XrTarget> Texture::xrTarget(Gpu& gpu, bool load, std::string* why, bool allowUbwc) const {
     if (info_->xr == 0 || xrMode() != 1 || xrRenderMode() == 0) {
         refuse(why, std::string("a ") + info_->name + " texture as a colour attachment: the extended-range formats are sampled alone (no A6xx format writes them; HM_XR_RT=0)");
         return nullptr;
@@ -602,6 +622,8 @@ std::shared_ptr<Texture::XrTarget> Texture::xrTarget(Gpu& gpu, bool load, std::s
     std::shared_ptr<XrTarget> t;
     uint32_t cw = 0, ch = 0;
     xrCompanionSize(&cw, &ch);
+    const bool wantUbwc = allowUbwc && xrUbwcOn() && !load && cw == desc_.width && ch == desc_.height && cw >= 16 && ch >= 16 &&
+                          info_->xr <= 4 && pitch_ % 64 == 0 && offset_ % 64 == 0;
     std::shared_ptr<XrTarget> stale;  // (GPU-40 + GPU-49 B27) drop outside gXrLock so ~Texture never runs under gXrLock
     {
         std::lock_guard<std::mutex> g(gXrLock);
@@ -613,7 +635,8 @@ std::shared_ptr<Texture::XrTarget> Texture::xrTarget(Gpu& gpu, bool load, std::s
                 if (t != nullptr && (t->tex->width() != cw || t->tex->height() != ch)) stale = std::move(t);
             }
         }
-        if (t != nullptr) xrTarget_ = t;
+        if (t != nullptr && t->tex->compressed() && (!allowUbwc || load)) stale = std::move(t);   // (GPU-57)
+        xrTarget_ = t;
     }
     stale.reset();
     if (t == nullptr) {
@@ -623,10 +646,12 @@ std::shared_ptr<Texture::XrTarget> Texture::xrTarget(Gpu& gpu, bool load, std::s
         d.format = PixelFormat::kRGBA16Float;
         d.width = cw;
         d.height = ch;
-        d.usage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+        d.usage = wantUbwc ? (kTextureUsageRead | kTextureUsageRenderTarget)
+                           : (kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget);
+        d.compressed = wantUbwc;
         auto fresh = std::make_shared<XrTarget>();
         fresh->tex = make(gpu, d, why);
-        if (fresh->tex == nullptr || fresh->tex->contents() == nullptr) {
+        if (fresh->tex == nullptr || (!fresh->tex->compressed() && fresh->tex->contents() == nullptr)) {
             if (fresh->tex != nullptr) refuse(why, "the companion of a " + std::string(info_->name) + " target is mapped nowhere");
             return nullptr;
         }
@@ -648,6 +673,7 @@ std::shared_ptr<Texture::XrTarget> Texture::xrTarget(Gpu& gpu, bool load, std::s
                     if (t != nullptr && (t->tex->width() != cw || t->tex->height() != ch)) stale = std::move(t);
                 }
             }
+            if (t != nullptr && t->tex->compressed() && (!allowUbwc || load)) stale = std::move(t);
             if (t == nullptr) {
                 t = std::move(fresh);
                 if (surface_ != 0) gXrBySurface[surface_] = t;
@@ -777,6 +803,7 @@ struct YcPoolEntry {
     const Gpu* gpu = nullptr;
     PixelFormat format = PixelFormat::kRGBA8Unorm;
     uint32_t width = 0, height = 0;
+    bool compressed = false;
     uint64_t bytes = 0;
     std::shared_ptr<Texture> tex;
 };
@@ -787,10 +814,11 @@ constexpr size_t kYcPoolMaxEntries = 8;
 constexpr uint64_t kYcPoolMaxBytes = 144ull << 20;
 
 }  // namespace
-std::shared_ptr<Texture> takeYcCopyFromPool(const Gpu& gpu, PixelFormat fmt, uint32_t w, uint32_t h) {
+std::shared_ptr<Texture> takeYcCopyFromPool(const Gpu& gpu, PixelFormat fmt, uint32_t w, uint32_t h, bool compressed) {
     std::lock_guard<std::mutex> g(gYcPoolLock);
     for (auto it = gYcPool.begin(); it != gYcPool.end(); ++it) {
-        if (it->gpu == &gpu && it->format == fmt && it->width == w && it->height == h && it->tex.use_count() == 1) {
+        if (it->gpu == &gpu && it->format == fmt && it->width == w && it->height == h && it->compressed == compressed &&
+            it->tex.use_count() == 1) {
             std::shared_ptr<Texture> out = std::move(it->tex);
             gYcPoolBytes -= it->bytes;
             gYcPool.erase(it);
@@ -854,7 +882,7 @@ void Texture::recycleYcCopy(std::shared_ptr<Texture> copy) {
             gYcPool.erase(gYcPool.begin());
         }
         gYcPoolBytes += bytes;
-        gYcPool.push_back(YcPoolEntry{gpu, fmt, copy->width(), copy->height(), bytes, std::move(copy)});
+        gYcPool.push_back(YcPoolEntry{gpu, fmt, copy->width(), copy->height(), copy->compressed(), bytes, std::move(copy)});
     }
 }
 

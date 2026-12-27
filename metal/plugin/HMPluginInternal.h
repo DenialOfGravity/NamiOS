@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "hakios-metal/hakios_metal.h"
+#include "hm_gpu_caps.h"
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
@@ -203,8 +204,13 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	NSString *_name;
 	id _architecture;                        /* iOS 26/27: -targetDeviceArchitecture's object, made once */
+	struct hm_gpu_caps _hwCaps;              /* SYS-18: raw NamiGPUCaps read from IOAcceleratorES */
+	struct hm_gpu_caps _caps;                /* SYS-18: effective = hwCaps & kNamiMetalDriverCaps */
+	BOOL _hasKernelCaps;                     /* YES when IOAcceleratorES published NamiGPUCaps */
 }
 - (hakios_metal_device *)hakiosDevice;
+- (const struct hm_gpu_caps *)hakiosCaps;
+- (BOOL)supportsNonUniformThreadgroupSize;
 @end
 
 @interface NamiMetalBuffer : _MTLResource {
@@ -961,6 +967,8 @@ int
 hm_wb_sync(void);
 int
 hm_xr10_on(void);
+int
+hm_xr_ext_on(void);
 BOOL
 hm_xr10_allow_cametallayer(void);
 int

@@ -1,7 +1,7 @@
 #!/bin/bash
 # e2e-test.sh SRC.swtr [WORKDIR]: collector.py against fakephone.py on loopback (usb=127.0.0.2, wifi=127.0.0.3),
-# every API endpoint with curl, trace round trips compared with cmp. Needs python3, curl; tools/agent/sweet-trace.py
-# and sweet-prof.py next to this folder's parent (or in $TOOLS) for the analysis step.
+# every API endpoint with curl, trace round trips compared with cmp. Needs python3, curl; tools/agent/nami-trace.py
+# and nami-prof.py next to this folder's parent (or in $TOOLS) for the analysis step.
 set -u
 H=$(cd "$(dirname "$0")" && pwd)
 SRC=${1:?usage: e2e-test.sh SRC.swtr [WORKDIR]}
@@ -139,7 +139,7 @@ for mode in buffer stream; do
 	st=$(echo "$m" | j 'd["traces"][0]["state"]')
 	if cmp -s "$SRC" "$W/logs/traces/$d/trace.swtr"; then ok "trace $mode: $d/trace.swtr identical to source ($(stat -c %s "$SRC") bytes), state $st, $(echo "$m" | j 'd["traces"][0]["transfer_mbps"]') MB/s, $(python3 -c "print('%.1f' % ($(date +%s.%N) - $t1))") s total"
 	else bad "trace $mode: trace.swtr differs"; fi
-	[ "$st" = done ] && [ -s "$W/logs/traces/$d/summary.json" ] && ok "trace $mode: sweet-trace.py --summary-json ran ($(stat -c %s "$W/logs/traces/$d/summary.json") bytes)" \
+	[ "$st" = done ] && [ -s "$W/logs/traces/$d/summary.json" ] && ok "trace $mode: nami-trace.py --summary-json ran ($(stat -c %s "$W/logs/traces/$d/summary.json") bytes)" \
 		|| bad "trace $mode analysis: state $st $(echo "$m" | j 'd["traces"][0]["error"]')"
 done
 # abort
@@ -149,13 +149,13 @@ post /api/trace/stop '{"abort":true}' >/dev/null; m=$(trace_wait 10)
 # phone ends it by itself at secs
 post /api/trace/start '{"kind":"kdebug","name":"t-secs","secs":3}' >/dev/null
 m=$(trace_wait 60); [ "$(echo "$m" | j 'd["traces"][0]["state"]')" = done ] && ok "trace ends at secs without stop" || bad "trace secs"
-# kernel profiler: poke -> SWEET PROF start/done in klog -> pmem -> sweet-prof.py
+# kernel profiler: poke -> SWEET PROF start/done in klog -> pmem -> nami-prof.py
 r=$(post /api/trace/start '{"kind":"prof","name":"p1","secs":4,"opts":{"target":"backboardd","hz":1000}}')
 [ "$(echo "$r" | j 'd["ok"]')" = True ] || bad "prof start: $r"
 m=$(trace_wait 90)
 pd=$(echo "$m" | j 'd["traces"][0]["dir"]')
 [ "$(echo "$m" | j 'd["traces"][0]["state"]')" = done ] && head -c 7 "$W/logs/traces/$pd/prof.bin" | grep -q SWPROF1 \
-	&& grep -q 'samples' "$W/logs/traces/$pd/report.txt" && ok "prof: poke -> SWEET PROF lines -> pmem -> prof.bin -> sweet-prof.py report" \
+	&& grep -q 'samples' "$W/logs/traces/$pd/report.txt" && ok "prof: poke -> SWEET PROF lines -> pmem -> prof.bin -> nami-prof.py report" \
 	|| bad "prof: $(echo "$m" | j 'd["traces"][0]')"
 # prof stop early
 post /api/trace/start '{"kind":"prof","name":"p2","secs":60,"opts":{"target":"SpringBoard"}}' >/dev/null; sleep 3

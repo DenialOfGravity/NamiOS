@@ -51,7 +51,8 @@
             <div class="drop-title">Drag &amp; drop files or folders here</div>
             <div class="drop-sub">
               Accepts <code>.ipsw</code>, Google Pixel 5 <code>redfin-*-factory-*.zip</code>, <code>vendor.img</code>,
-              <code>radio-*.img</code>, <code>namios-oss-*.tar.gz</code>, <code>twrp-*-redfin.img</code>, <code>.pub</code> keys, or folders.
+              <code>radio-*.img</code>, <code>namios-oss-*.tar.gz</code>, <code>namios-kexts-*.tar.gz</code> / <code>*.kext</code> driver packs,
+              <code>twrp-*-redfin.img</code>, <code>.pub</code> keys, or folders.
             </div>
             <div class="drop-actions">
               <label class="btn btn-primary" for="file-picker">Choose Files</label>
@@ -166,8 +167,12 @@
           </div>
 
           <details class="advanced-box">
-            <summary class="small muted">Advanced options (SSH public key, extra boot-args)</summary>
+            <summary class="small muted">Advanced options (drop-in kexts folder, SSH public key, extra boot-args)</summary>
             <div class="advanced-inner">
+              <label class="field">
+                <span>Drop-In Kexts Folder or Archive (optional, <code>--kexts DIR|TARBALL</code>)</span>
+                <input id="opt-kexts-dir" type="text" placeholder="e.g. ~/namios-kexts-redfin.tar.gz or ~/my-device-kexts/ (or drag &amp; drop on the left)">
+              </label>
               <label class="field">
                 <span>Extra XNU Boot-Args (optional)</span>
                 <input id="opt-bootargs" type="text" placeholder="e.g. sweetfb_hz=60">

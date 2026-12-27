@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
-| Branch | `task/GPU-48` (worktree `~/wt27/GPU-48`) |
+| Branch | `task/GPU-48` (worktree `~/wt27/GPU-48`): fixes for `B1`-`B8` written 2026-12-25, merged with NamiOS `main` 2026-12-27 (`e9e019ca`). Host tests pass; the kernel is not built, nothing booted |
 | Priority | tier 1 of 4 |
 | Value / complexity | 5/5 (closes 2 Critical kernel panic/SError bugs, 3 High coherency/IOVA-security bugs, and 3 Medium permission/coherency/race bugs in `NamiAccelerator`, `sweet_gpu`, `SweetSurfaceCoh`, and `NativeAdrenoTransport`) / 3/5 |
 | Phone use | medium (1–2 `pa27 cycle` RAM boots, kernel slumber/wake + concurrent Ring 0/Ring 1 submit stress tests, UBWC-off `pa27 shot`, >=5 min uptime watch) |
@@ -27,6 +27,16 @@ The 2026-12-25 static code and ABI audit (`docs/gpu-driver-audit-2026-12.md`) id
 6. **`B6` [Medium | ABI / correctness]:** `SweetAccelerator.cpp:1191-1204`, `xnu/src/bsd/dev/nami/qcom/sweet_a6xx.c:1807`, `native_adreno_transport.cpp:562` — `NativeAdrenoMethodBoMap` validates `rq->permissions` (`1` = read-only for `kUserMemoryReadOnly` mmap'd weights) but never passes it to `v2MapPages`/`a6_map_pages_big`, which hardcodes `AP=01` (RW), letting shader writes silently corrupt read-only page-cache pages. Also `BoAlloc` ignores `rq->align_log2` and `GetStatus` leaves `rp->suspends = 0`.
 7. **`B7` [Medium | coherency]:** `native_adreno_transport.cpp:646, 676-690, 715, 877` + `SweetSurfaceCoh.cpp:231` — when a `bo.kcoh == true` IOSurface is written by a non-kcoh submit (`>229` imports, `HM_SUBMIT_BOLIST=0`, or `kcohRefused_`), `cpuAccess()`/`:646` and `closeBo()`/`:715` still skip `dcacheFlush()` even though the kernel recorded no `cohWriteFence`; also under `nami.gpu.surf_coh=1`, `sweet_surface_coh_lock` (`:231`) returns `kIOReturnSuccess` without invalidating while a job runs, yet `cpuAccess()` (`:676-690`) clears `invalPending = false`.
 8. **`B8` [Medium | cross-ring sync & lock races]:** `SweetSurfaceCoh.cpp:140-154` + `SweetAccelerator.cpp:1134, 1333, 1343, 1371` — `sweet_surface_xring_wait` only checks `cohWriteFence[other]` (missing non-kcoh `gpuWriteFence[other]` and the `gpuWritePending` window before `:1346`) and only counts cross-ring WAR `overwrites` without waiting; in `NamiAccelerator`, `fLastFence`, `fImportBytes`, and `fEpoch`/`fFaults` are accessed without `fLock`.
+
+## State of the branch (2026-12-27)
+
+- The code for `B1`-`B8` exists on the branch: `SweetAccelerator.cpp`, `SweetSurface.cpp`, `SweetSurfaceCoh.cpp` (`xnu/src/iokit/Kernel/arm/nami/`),
+  `sweet_gpu.c`, `sweet_a6xx.c` (`xnu/src/bsd/dev/nami/qcom/`) and `metal/transport/`. It was uncommitted work from the 25th; it is now
+  committed and carries `main`'s paths, `Nami*` classes and `nami.*` switches. Read the diff (`git diff main...task/GPU-48`) before writing anything.
+- Checked: 496 core and 22 transport tests, `xnu-diff-audit.py --check`. Next: build the kernel, then the stress loops under "Done when".
+- In `sweet_surface_set_purgeable()` `main` now detaches the memory before evicting it. The branch keeps that order and adds the atomic
+  clear of `cohClean` and the `cohDirtyGen` bump there. Detaching a second time further down would lose the memory (a leak).
+- Nothing for this task in the davinci port (GPU-49 names it): its kernel side is for another chip and board.
 
 ## Goal
 
@@ -66,3 +76,6 @@ Eliminate all 8 kernel GPU, SMMU permission, and CPU/GPU coherency races (`B1`�
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Bugs `B1`–`B8`).
+- 2026-12-27 (GPU-49/claude): branch merged with NamiOS `main` (`e9e019ca`), names aligned; state of the branch written down. Not built, not booted.
+- 2026-12-27 01:59 GPU-48/antigravity [r27-gpu48-1 (AE1C51AF)]: Read learnings hmetal L30 L98-L100, perf L5-L6 L20 L49 L65-L66, stability L6-L8, surface L8-L10, ios16/gpu L7. Rebased task/GPU-48 cleanly onto main (083d1093, including GPU-57 and SYS-12 step 1) as 1aa8f875; replaced unexported _disable/_enable_preemption in sweet_gpu.c with Libkern-exported ml_set_interrupts_enabled so tools/layer-audit.py --check passes (0 new violations). Host transport tests 22/22, xnu-diff-audit and validate-repo pass. Built and RAM-booted r27-gpu48-1 (kern.uuid AE1C51AF-C07C-3EC0-AB2B-6A70F0F1EF74, 0 panics, 0 CRASH, 0 GPU/SMMU faults; driver-verified: nami.gpu.surf_coh=2 active with 37 cleans/9 invalidates/0 waits, GPU-57 dcvs_adapt=1 and bg_poster_pace_ms=0 live, backboardd/SpringBoard/PosterBoard/MercuryPosterExt up, Wi-Fi HTTP 200). Left r27-gpu48-1 RAM-running (undo: reboot to flashed r27-pwr27-1 or pa27 boot r27-gpu57-1). Next: deploy GPU-48 NamiMetal.bundle (B4/B7), run B1/B2/B5/B6 stress tests, and UBWC-off panel visual check. [no new learnings: Rebase, layer-audit KPI fix (ml_set_interrupts_enabled), and initial kernel boot only; no new iOS 27 subsystem mechanism discovered.]
+- 2026-12-27 02:16 GPU-48/antigravity [r27-gpu48-1 (AE1C51AF)]: merged: task/GPU-48 (54b5c2eb, commit 1aa8f875). Host tests pass (502 core+mesa, 22 transport, 252 e2e), layer-audit.py --check 0 new violations, xnu-diff-audit --check pass. Verified (driver + userland) on r27-gpu48-1 (kern.uuid AE1C51AF-C07C-3EC0-AB2B-6A70F0F1EF74) + GPU-48 NamiMetal.bundle (sha 5385b973def8f6e3): B1 6-thread/2-client BoAlloc/BoFree/v2ReuseDrain 900 ops 0 errs; B2 GetTimestamp across live a6_slumber (cx=0 gx=0) & a6_wake (108k calls: 54415 zero, 53599 nonzero, 0 regressed, 0 SErrors); B5 4/4 invalid submits rejected (0xe00002c2); B6 align_log2 rejected + RO BoMap AP=11 hardware SMMU write-permission fault (fsr 8 far 1500010000 fsynr0 10013, ro_val untouched 0x11223344, faults 0->1, suspends 0->1, backboardd spared); B3/B7/B8 surf_coh=1 & 2 clean (446 cleans, 148 invalidates, 0 late); UBWC-off pa27 shot --panel of Home, Control Center, Maps, and Photos video playback clean (UBWC restored to 1); >18 min uptime, 0 panics, 0 CRASH, Wi-Fi HTTP 200. Left r27-gpu48-1 + GPU-48 NamiMetal.bundle on phone (undo: pa27 revert file:/System/Library/Extensions/NamiMetal.bundle/NamiMetal + namictl render, and reboot to flashed r27-pwr27-1 or pa27 boot r27-gpu57-1).

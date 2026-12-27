@@ -16,9 +16,10 @@ Any agent can read this file; Claude Code also loads it as the `verify` skill.
 
 **0. Host (seconds, automatic).** In Claude Code the Stop hook runs `tools/hooks/agent-check.py` on every checkout you
 edited: syntax of changed Python/shell/JSON, the guard and agent test suites when `tools/` changed,
-`xnu-diff-audit.py --check` when `xnu/src/` changed, `validate-repo.py`. ~6 s, skipped when nothing changed since the
-last pass. Other agents run it by hand: `python3 -I tools/hooks/agent-check.py` from the worktree (`--all` for all).
-A kernel change also has to build; nothing on the phone is worth doing before that.
+`xnu-diff-audit.py --check` and `layer-audit.py --check --source-only` when `xnu/src/` changed, `validate-repo.py`.
+~6 s, skipped when nothing changed since the last pass. Other agents run it by hand: `python3 -I tools/hooks/agent-check.py`
+from the worktree (`--all` for all). `pre-merge-commit` also runs the full `layer-audit.py --check` (`hw`, `call`, `kpi`)
+before merging `xnu/src/` into `main`. A kernel change also has to build; nothing on the phone is worth doing before that.
 
 **1. Boot (one `pa27 cycle`, ~1-2 min).** `pa27 cycle` / `pa27 boot` already check `kern.uuid` against the image, so a
 `boot-seen ... verified` line is the boot check: do not add `pa27 snap` just to see the uuid again. Read
@@ -55,7 +56,7 @@ warm-up round ~40 s; `pa27 fpsbench` ~4-5 min.
   NamiMetal build: hmetal L18, about 6 transitions to recompile) or right after a boot; not between two runs on a
   warm phone.
 - **Re-read instead of re-running.** `transition-bench.py LABEL --no-run --from T0 --to T1` re-analyses a window you
-  already recorded; a `pa27 trace` folder can be re-read by `session-analyse.py` and `sweet-cpu.py` as often as needed.
+  already recorded; a `pa27 trace` folder can be re-read by `session-analyse.py` and `nami-cpu.py` as often as needed.
 - **Use the cheapest bench that sees the effect**: transition-bench for transition hitches and GPU time; fpsbench only
   for what transition-bench cannot see; `pa27 trace` (holds the screen lock: drive gestures from the same shell,
   tooling L11) for CPU/scheduling causes.

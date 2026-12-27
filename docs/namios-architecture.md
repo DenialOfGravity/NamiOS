@@ -24,9 +24,35 @@ The repository reorganizes and renames `ios27-redfin` in place (preserving full 
 To allow porting NamiOS to additional Qualcomm Snapdragon / Adreno devices (`bramble`, `barbet`, `sunfish`, `flame`, `coral`, and non-Pixel SM7xxx/SM8xxx phones):
 
 1. **Core Darwin / iOS Compat Layer (`core/`)** — SoC- and device-agnostic: non-PAC `arm64e` (`pacstrip`, `fips26`, `sleh.c` trap emulation, Slide Info v5), XNU-to-iOS-27 ABI bridge, R/W APFS, 24 MHz timebase virtualization, AMFI/KeyStore/ACM, Apple-facing IOKit facades backed by clean internal ops tables, and iOS 27 userland shims.
-2. **Qualcomm SoC Family Drivers (`qcom/`)** — built from the SoC addresses in `device.toml` (`tools/gen-board.py` writes `nami_board_gen.h`; `tools/soc-args.py` reads them from a Linux FDT offline). They are build-time constants, not read from ABL's live FDT; per-SoC clock/OPP/topology tables live in `soc/<soc>/`.
+2. **Qualcomm SoC Family Drivers (`qcom/`)** — board-agnostic: compiled with `--generic` (`tools/gen-board.py` emits only the key schema in `nami_board_gen.h`, with zero board facts or fallback). At boot, `shim/loader.c` copies ABL's live Linux FDT into a page-aligned region below `topOfKernelData` (with a 32-byte `NAMIFDT` trailer immediately below `SWEETSHL` `shimlog`, leaving `boot_args` unchanged), and `nami_board_init_dt()` reads both `/chosen/nami-board` (ADT) and the live FDT (`core/nami_fdt.{c,h}`). **Precedence:** `/chosen/nami-board` (`devices/<codename>/device.toml`) always wins over live FDT, and live FDT fills every SoC address, GIC INTID, and SMMU stream ID not explicitly set in `/chosen/nami-board` (and cross-checks keys present in both via `nami.board.fdt_diff` / `nami.board.fdt_counts`). Drivers query `nami_soc_pa`, `nami_soc_irq`, `nami_soc_stream`, and `nami_fdt_*` at runtime; `tools/soc-args.py` mirrors the same FDT selector rules offline. Per-SoC clock/OPP/topology tables live in `soc/<soc>/`.
 3. **Reusable Board Peripherals (`periph/`)** — independent board IC drivers (`cs35l41`, `drv2624`, `st54j`, `fpc`, `sec_ts`, `tcs3701`, `pm7250b`, OLED panels) bound declaratively by each board.
 4. **Declarative Device Packs (`devices/<codename>/`)** — single source of truth for kernel board config, boot shim memory map, ADT generation, `installer/`, and device bench state.
+
+### 2.1 Kernel Layer Separation & Adding an Interface (`SYS-12`)
+
+The kernel splits cleanly into **general code** (`bsd/dev/nami/core/`, `osfmk/platform/nami/`, general `iokit/Kernel/arm/nami/`, and Apple's files) and **hardware drivers** (`bsd/dev/nami/qcom/`, `bsd/dev/nami/periph/`, and `iokit/Kernel/arm/nami/qcom/`).
+
+#### Allowed call directions
+
+| Caller | May call | Must NOT call |
+|---|---|---|
+| `core/`, `osfmk/platform/nami/`, general `iokit/`, Apple files | `core/`, `osfmk/platform/nami/`, general `iokit/`, XNU | `qcom/`, `periph/`, `iokit/Kernel/arm/nami/qcom/` |
+| `qcom/`, `periph/`, `iokit/Kernel/arm/nami/qcom/` | `core/`, general `iokit/`, `osfmk/platform/nami/`, exported XNU KPIs (`config/*.exports`), `core/nami_kpi.{h,c}`, and each other | Unexported Apple internals directly (unless allow-listed with `# why` for a measured hot path) |
+
+#### Self-registration sections (no central driver call lists)
+
+- **`NAMI_STARTUP_ENTRY(rank, name, fn)`** (`core/nami_startup.{h,c}`, section `__DATA_CONST,__nami_init`): drivers declare their startup entry with a numeric rank; `nami_startup_run()` invokes all entries in ascending rank order once after root storage init.
+- **`NAMI_IOKIT_PUBLISH_ENTRY(name, fn)`** (`core/nami_startup.{h,c}`, section `__DATA_CONST,__nami_iokit_pub`): IOKit hardware drivers register their publish callbacks so general `SweetKeyStore` starts them without naming them.
+- **`NAMI_ROOTDEV_ENTRY(name, fn)`** (`core/nami_startup.{h,c}`, section `__DATA_CONST,__nami_rootdev`): storage drivers register root-device resolvers invoked by `IOFindBSDRoot`.
+
+#### How to add an interface between general code and a driver
+
+1. **Shape by caller need, not by driver:** add `bsd/dev/nami/core/nami_<area>.{h,c}` with a small `struct nami_<area>_ops` (aim for a handful of functions; never expose driver-private structs). Add `bsd/dev/nami/core/nami_<area>.c` to `xnu/src/bsd/conf/files` (`standard`).
+2. **Publish once, default safely:** store the ops pointer with release semantics (`os_atomic_store` / `__atomic_store_n(..., __ATOMIC_RELEASE)`) and read with acquire. When no driver is registered, every helper must return a safe "not present" result (`0`, `ENODEV`, or no-op) and never panic.
+3. **Hot, panic, and sleep paths:** hot paths (`pcb.c`, `sweet_clpc.c`, `SweetSurface{,Coh}.cpp`) must not lock or search — gate behind a plain volatile flag if normally off and do one acquire load of the ops pointer. Panic and sleep hooks (`nami_log`, `nami_sleep`) must not allocate or lock.
+4. **Register from the driver:** call `nami_<area>_register(&my_ops)` from the driver's `NAMI_STARTUP_ENTRY` (at a rank earlier than any caller that runs during startup) or from its `IOService::start()`.
+5. **XNU KPIs from drivers:** prefer Apple's public kext exports (`xnu/src/config/*.exports`, e.g. `IOSleep`, `crc32`, `IOMallocData`, `ether_frameout`). When no exported twin exists, add a real (non-inline) wrapper function to `core/nami_kpi.{h,c}` with a comment explaining why.
+6. **Verify:** run `python3 tools/layer-audit.py --check` after building (`call`, `kpi`, `hw`; also enforced automatically by `tools/hooks/pre-merge-commit` and `--source-only` in `tools/hooks/agent-check.py`).
 
 ## 3. Cutover Policy
 

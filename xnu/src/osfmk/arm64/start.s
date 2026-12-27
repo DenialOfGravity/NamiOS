@@ -542,13 +542,22 @@ LEXT(start_first_cpu)
 	mov		x21, #0
 
 #if defined(SWEET)
-	/* Stage 0: white 64x32 band, no stack or page tables needed. Not in a quiet boot (kBootFlagsSweetQuiet). */
+	/* Stage 0: white 64x32 band from boot_args.Video, no stack or page tables needed.
+	 * Skipped in quiet boot (kBootFlagsSweetQuiet) or when no framebuffer is passed. */
 	ldr		x0, [x20, BA_BOOT_FLAGS]
 	tbnz	x0, #40, Lsweet_mark_done
-	MOV64	x0, (SWEET_EARLY_FB_PA + (SWEET_EARLY_FB_HEIGHT - 32) * SWEET_EARLY_FB_STRIDE)
+	ldr		x0, [x20, BA_VIDEO_BASE]
+	cbz		x0, Lsweet_mark_done
+	ldr		x4, [x20, BA_VIDEO_ROWBYTES]
+	cmp		x4, #(64 * 4)
+	b.lo	Lsweet_mark_done
+	ldr		x2, [x20, BA_VIDEO_HEIGHT]
+	cmp		x2, #32
+	b.lo	Lsweet_mark_done
+	sub		x2, x2, #32
+	madd	x0, x2, x4, x0
 	mov		w1, #-1
 	mov		x2, #32
-	mov		x4, #SWEET_EARLY_FB_STRIDE
 Lsweet_mark_row:
 	mov		x3, #64
 	mov		x5, x0
@@ -711,17 +720,40 @@ Lkernelcache_base_found:
 
 #if defined(SWEET)
 	/*
-	 * Splash framebuffer: one 32MB Device-GRE block in the EXISTING V=P
-	 * L2 table. Both framebuffer and RAM use L1 index 0; another call to
-	 * create_bootstrap_mapping would replace the RAM L2 table.
+	 * Splash framebuffer: map all 32MB Device-GRE L2 blocks covering
+	 * [v_baseAddr, v_baseAddr + v_rowBytes * v_height) in the EXISTING V=P
+	 * L2 table (L1 index 0). Handles v_baseAddr == 0, non-32MB-aligned base,
+	 * and framebuffers crossing a 32MB block boundary.
 	 */
-	MOV64	x10, SWEET_EARLY_FB_BLOCK_PA
+	ldr		x10, [x20, BA_VIDEO_BASE]
+	cbz		x10, Lsweet_fb_map_done
+	ldr		x11, [x20, BA_VIDEO_ROWBYTES]
+	cbz		x11, Lsweet_fb_map_done
+	ldr		x12, [x20, BA_VIDEO_HEIGHT]
+	cbz		x12, Lsweet_fb_map_done
+	mul		x11, x11, x12
+	cbz		x11, Lsweet_fb_map_done
+	add		x12, x10, x11
+	sub		x12, x12, #1
+	cmp		x12, x10
+	b.lo	Lsweet_fb_map_done
+	and		x10, x10, #~(ARM_TT_L2_SIZE - 1)
+	and		x12, x12, #~(ARM_TT_L2_SIZE - 1)
+	lsr		x6, x12, #(ARM_TT_L1_SHIFT)
+	cbnz	x6, Lsweet_fb_map_done
 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
-	orr		x11, x11, x10
-	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
-	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+	MOV64	x14, ARM_TT_L2_SIZE
 	add		x13, x25, #(2 * PGBYTES)
-	str		x11, [x13, x12, lsl #TTE_SHIFT]
+Lsweet_fb_map_loop:
+	orr		x6, x11, x10
+	and		x9, x10, #(ARM_TT_L2_INDEX_MASK)
+	lsr		x9, x9, #(ARM_TT_L2_SHIFT)
+	str		x6, [x13, x9, lsl #TTE_SHIFT]
+	cmp		x10, x12
+	b.hs	Lsweet_fb_map_done
+	add		x10, x10, x14
+	b		Lsweet_fb_map_loop
+Lsweet_fb_map_done:
 #endif
 
 	/* Ensure TTEs are visible */

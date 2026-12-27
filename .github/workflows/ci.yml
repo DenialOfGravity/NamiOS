@@ -1,0 +1,78 @@
+name: NamiOS Host CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host-audits-and-tests:
+    name: Audits, ABI, Hygiene & Host Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (with base tag for XNU diff audit)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq device-tree-compiler python3-pytest
+
+      - name: Secret & proprietary-file scan
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 tools/agent/secret-scan.py --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            python3 tools/agent/secret-scan.py
+          fi
+
+      - name: Repository script & syntax validation
+        run: python3 tools/validate-repo.py
+
+      - name: Generic board schema check
+        run: python3 tools/gen-board.py redfin --check
+
+      - name: Kernel layering audit (source-only)
+        run: python3 tools/layer-audit.py --check --source-only
+
+      - name: Versioned nami_*_ops & nami_kpi ABI audit
+        run: python3 tools/check-nami-abi.py --check
+
+      - name: XNU diff hygiene & rebaseability audit
+        run: python3 tools/xnu-diff-audit.py --check
+
+      - name: Installer unit tests
+        run: python3 -m pytest -q installer/tests
+
+      - name: Host tools unit tests
+        run: python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
+
+      - name: Per-device bootfish render & Pixel 5 parity test
+        run: |
+          mkdir -p /tmp/ci-bootfish
+          cc -O2 -Wall -Wextra -o /tmp/ci-bootfish-render tools/tests/bootfish-render.c
+          /tmp/ci-bootfish-render /tmp/ci-bootfish
+
+      - name: Validate all device packs build clean ADTs
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          from installer.catalog import list_device_profiles, load_device_profile
+          sys.path.insert(0, "tools")
+          import mkadt
+
+          profs = list_device_profiles()
+          assert "redfin" in profs, profs
+          for name in profs:
+              p = load_device_profile(name)
+              root = mkadt.build(highmem=True, device=name)
+              mkadt.apply_nami_board(root, codename=name)
+              print(f"OK device pack {name}: {p.model} ({p.soc}, status={p.status})")
+          PY

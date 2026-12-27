@@ -1794,3 +1794,27 @@ TEST(gpu49_b26_b27_view_swizzle_pvrtc_non_pot_and_depth_slices) {
     CHECK(!depthArr->replaceSlices(0, 0, 0, 0, 16, 16, 1, scratch.data(), 64, 1024, &why));
     CHECK(!depthArr->readSlices(0, 0, 0, 0, 16, 16, 1, scratch.data(), 64, 1024, &why));
 }
+
+TEST(gpu57_a008_and_l10r_iosurface_fourccs_are_accepted) {
+    auto fgPtr = std::make_unique<FakeGpu>();
+    FakeGpu& fg = *fgPtr;
+    Gpu gpu(std::move(fgPtr));
+    std::string why;
+    fg.addSurface(71, 64, 32, 64, 0x41303038u, 0, 0);   // 'A008', 1 bpp
+    fg.addSurface(72, 64, 32, 256, 0x6c313072u, 0, 0);  // 'l10r', 4 bpp
+    TextureDesc d;
+    d.width = 64;
+    d.height = 32;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    d.format = PixelFormat::kR8Unorm;
+    auto a_r8 = Texture::wrapSurface(gpu, 71, d, &why);
+    CHECK(a_r8 != nullptr);
+    d.format = PixelFormat::kA8Unorm;
+    d.usage = kTextureUsageRead;
+    auto a_a8 = Texture::wrapSurface(gpu, 71, d, &why);
+    CHECK(a_a8 != nullptr);
+    d.format = PixelFormat::kBGR10A2Unorm;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    auto l10 = Texture::wrapSurface(gpu, 72, d, &why);
+    CHECK(l10 != nullptr);
+}

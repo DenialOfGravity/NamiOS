@@ -97,7 +97,7 @@ def lz4_frame_chunks(data, compress=True, bsize=256 << 10):
 
 # ---------------------------------------------------------------- generated test files
 def make_swtr(nev=4000, secs=2.0):
-    """a small valid SWTRACE1 (layout of sweet-trace.py: header 256+ bytes, kd_buf events, thread map)"""
+    """a small valid SWTRACE1 (layout of nami-trace.py: header 256+ bytes, kd_buf events, thread map)"""
     HDR = struct.Struct('<8sIIIIQQQIIIIIIiIQ128s')
     KD = struct.Struct('<QQQQQQIIQ')
     THR = struct.Struct('<QiI32s64s')
@@ -126,7 +126,7 @@ def make_swtr(nev=4000, secs=2.0):
 
 
 def make_prof(name='backboardd', nrec=3000):
-    """a small SWPROF1 buffer (sweet-prof.py's load())"""
+    """a small SWPROF1 buffer (nami-prof.py's load())"""
     text = ('T 1001 display\nT 1002 main\nI 1800000000 /usr/lib/libfake.dylib\n').encode()
     rec0 = 256 + len(text)
     rec0 = (rec0 + 7) & ~7

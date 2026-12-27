@@ -7850,7 +7850,7 @@ TEST(an_extended_range_target_is_written_back_by_the_gpu_in_the_same_buffer) {
     uint64_t s0[10], s1[10], e0[5], e1[5];
     CommandBuffer::xrStats(s0);
     CommandBuffer::xrEncodeStats(e0);
-    const uint32_t submits0 = r.fake->stats().submits, dispatches0 = r.fake->stats().dispatches;
+    const uint32_t submits0 = r.fake->stats().submits, dispatches0 = r.fake->stats().dispatches, draws0 = r.fake->stats().draws;
     auto cb = clearOnce(r, clearPass(t.get(), 0.25, 0.5, 1.0, 1.0));
     CHECK(cb->status() == CommandBuffer::kCompleted);
     CHECK(t->xrLive() == nullptr);
@@ -7863,11 +7863,147 @@ TEST(an_extended_range_target_is_written_back_by_the_gpu_in_the_same_buffer) {
         CHECK_EQ(e1[1] - e0[1], 1u);
         CHECK_EQ(e1[2] - e0[2], 0u);
         CHECK_EQ(s1[8] - s0[8], 0u);   // no processor write-back
-        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 1u);
+        // (GPU-57) single-plane 64-aligned XR10 writes back through the RB TP+CCU fragment pass (1 draw, 0 compute dispatches)
+        CHECK_EQ(r.fake->stats().draws - draws0, 1u);
+        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 0u);
     } else {
         CHECK_EQ(e1[2] - e0[2], 1u);
         CHECK_EQ(s1[8] - s0[8], 1u);
     }
+}
+
+TEST(gpu57_bgra10_xr_srgb_target_is_written_back_by_rb_fragment_pass) {
+    Texture::setXrWriteBackModeForTesting(2);
+    struct Back { ~Back() { Texture::setXrWriteBackModeForTesting(-1); } } back;
+    Rig r;
+    auto t = target(r, 64, 32, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA10_XR_sRGB);
+    if (t == nullptr) return;
+    seed(*t);
+    uint64_t e0[5], e1[5];
+    CommandBuffer::xrEncodeStats(e0);
+    const uint32_t submits0 = r.fake->stats().submits, draws0 = r.fake->stats().draws, dispatches0 = r.fake->stats().dispatches;
+    auto cb = clearOnce(r, clearPass(t.get(), 0.25, 0.5, 1.0, 0.75));
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK(t->xrLive() == nullptr);
+    CommandBuffer::xrEncodeStats(e1);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.fake->stats().submits - submits0, 1u);
+    if (hasCompiler()) {
+        CHECK_EQ(e1[0] - e0[0], 1u);
+        CHECK_EQ(e1[2] - e0[2], 0u);
+        CHECK_EQ(r.fake->stats().draws - draws0, 1u);
+        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 0u);
+    }
+}
+
+TEST(gpu57_xr_ubwc_companions_and_decoded_copies_run_cleanly) {
+    if (!hasCompiler()) return;
+    setenv("HM_XR_UBWC", "1", 1);
+    Texture::setXrWriteBackModeForTesting(2);
+    CommandBuffer::setXrGpuForTesting(1);
+    struct Back {
+        ~Back() {
+            unsetenv("HM_XR_UBWC");
+            Texture::setXrWriteBackModeForTesting(-1);
+            CommandBuffer::setXrGpuForTesting(-1);
+        }
+    } back;
+    Rig r;
+    // 1. Render target BGR10_XR_sRGB gets a UBWC-compressed RGBA16Float companion and writes back via xr_rb_enc.
+    auto rt = target(r, 64, 32, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGR10_XR_sRGB);
+    CHECK(rt != nullptr);
+    seed(*rt);
+    uint64_t e0[5], e1[5];
+    CommandBuffer::xrEncodeStats(e0);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(flatProgram(), clearPass(rt.get(), 0.0, 0.0, 0.0, 1.0), wholeDraw(3, 64, 32), Bindings{}, Bindings{}));
+    auto live = rt->xrLive();
+    CHECK(live != nullptr);
+    CHECK(live->tex->compressed());
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CommandBuffer::xrEncodeStats(e1);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(e1[0] - e0[0], 1u);
+    CHECK_EQ(e1[2] - e0[2], 0u);
+
+    // 2. Sampled IOSurface BGR10_XR_sRGB gets a UBWC-compressed RGBA16Float decoded copy written via xr_rb.
+    r.fake->addSurface(77, 64, 32, 256, 0x77333072u, 0, 0);   // 'w30r'
+    TextureDesc sd;
+    sd.format = PixelFormat::kBGR10_XR_sRGB;
+    sd.width = 64;
+    sd.height = 32;
+    sd.usage = kTextureUsageRead;
+    std::string why;
+    auto surf = Texture::wrapSurface(*r.gpu, 77, sd, &why);
+    CHECK(surf != nullptr);
+    auto dst = target(r, 64, 32, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    CHECK(dst != nullptr);
+    uint64_t g0[6], g1[6];
+    CommandBuffer::xrGpuStats(g0);
+    auto cb2 = r.queue->commandBuffer();
+    Sampler smp = nearestClamp();
+    Bindings fsb;
+    fsb.textures = {surf.get()};
+    fsb.samplers = {&smp};
+    CHECK(cb2->draw(texProgram(), clearPass(dst.get(), 0, 0, 0, 1), wholeDraw(6, 64, 32), Bindings{}, fsb));
+    cb2->commit();
+    cb2->waitUntilCompleted();
+    CHECK(cb2->status() == CommandBuffer::kCompleted);
+    CommandBuffer::xrGpuStats(g1);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(g1[0] - g0[0], 1u);
+    CHECK_EQ(g1[2] - g0[2], 0u);
+}
+
+TEST(gpu57_readonly_color1_fbread_skips_redundant_barriers_and_overlap_flush) {
+    if (!hasCompiler()) return;
+    Rig r;
+    auto c0 = ubwcTarget(r, 64, 64, PixelFormat::kRGBA16Float);
+    auto c1 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR8Unorm);
+    CHECK(c0 != nullptr && c1 != nullptr);
+    const Program mrt1{kernels::tri_flat_vs_air, kernels::tri_mrt1_fs_air, Linkage{}, "gpu57_mrt1"};
+    Program fb1{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "gpu57_fb1"};
+    if (fb1.fs.k.numTextureSlots == 0) fb1.fs.k.numTextureSlots = 1;
+    fb1.fs.k.textures[0] = KernelTexture{};
+    fb1.fs.k.textures[0].kind = kTexSampled;
+    fb1.fs.k.textures[0].dim = kTexDim2D;
+    fb1.fs.k.textures[0].element = kElemFloat;
+    fb1.fs.k.textures[0].read = 1;
+    fb1.fs.k.textures[0].fbTarget = 2;   // [[color(1)]] read-only fetch (writes color(0) only)
+    RenderPass p{};
+    p.color0 = c0.get();
+    p.load = LoadAction::kClear;
+    p.store = StoreAction::kStore;
+    p.more[0].texture = c1.get();
+    p.more[0].load = LoadAction::kClear;
+    p.more[0].store = StoreAction::kStore;
+    uint64_t f0[2], f1[2];
+    render::fetchCounts(f0);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(mrt1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    p.load = LoadAction::kLoad;
+    p.more[0].load = LoadAction::kLoad;
+    // 3 consecutive read-only [[color(1)]] fetches that only write color(0): 1 barrier after mrt1, then 0 barriers.
+    CHECK(cb->draw(fb1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    CHECK(cb->draw(fb1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    CHECK(cb->draw(fb1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    cb->encoderEnd();
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(cb->counts().passes, 1u);
+    render::fetchCounts(f1);
+    CHECK_EQ(f1[0] - f0[0], 1u);   // exactly 1 barrier before the first read-only fetch
+    CHECK_EQ(f1[1] - f0[1], 2u);   // the next 2 fetches needed no barrier
+    // Verify GRAS_SC_CNTL.SINGLE_PRIM_MODE stays NO_FLUSH (0) even with UBWC color0!
+    render::Options sys;
+    sys.gmem = false;
+    Encoded enc(r, fb1, p, wholeDraw(3, 64, 64), sys);
+    CHECK(enc.ok);
+    CHECK_EQ((enc.reg(a6xx::REG_A6XX_GRAS_SC_CNTL) & a6xx::A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> a6xx::A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT, 0u);
 }
 
 // (ui90 xrenc v3) a 'b3a8' target whose alpha rows are neither 4-aligned nor a multiple of 4 long (WebKit's 1125-wide

@@ -235,15 +235,11 @@ enum {
 
 extern "C" {
 #if defined(ARM64_BOARD_CONFIG_SWEET)
+#include "nami_sleep.h"
 extern volatile int sweet_display_off;
 int sweet_syssleep_mode_get(void);
-bool sweet_keys_consume_rd_wake(void);
-void sweet_ipcc_syssleep_post_wake(void);
-void sweet_wlan_syssleep(bool enter);           /* PWR-22 (sweet_wlan.c) */
 static volatile uint64_t sweet_syssleep_demand_dl;
 void sweet_wake_stage(int stage);
-int sweet_power_external(void);
-int sweet_power_external_refresh(void);
 extern volatile int sweet_sleep_on_ac;
 extern volatile uint64_t sweet_sleep_on_ac_end;
 uint64_t ml_get_hwclock(void);
@@ -3230,21 +3226,20 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
 #endif
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-		sweet_wlan_syssleep(true);      /* PWR-22: no Wi-Fi scan across the sleep */
+		nami_sleep_before_sleep();      /* PWR-22: notify drivers (e.g. Wi-Fi) before sleep */
 #endif
 		getPlatform()->sleepKernel();
 
 		// The CPU(s) are off at this point,
 		// Code will resume execution here upon wake.
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-		sweet_wlan_syssleep(false);
+		nami_sleep_after_wake();
 		sweet_syssleep_demand_dl = 0;
-		sweet_ipcc_syssleep_post_wake();
 		sweet_wake_stage(0);
-		if (sweet_keys_consume_rd_wake()) {
+		if (nami_wake_keys_consume_rd_wake()) {
 			reportUserInput();
 		}
-		sweet_power_external_refresh(); /* PWR-20: its poll stood still while we slept */
+		nami_power_external_refresh();  /* PWR-20: its poll stood still while we slept */
 		sweet_pm_ac_eval();
 #endif
 
@@ -7868,7 +7863,7 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
 		// dark wake, and must be called from gated context.
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-		if (sweet_power_external() < 0 && !sweet_sleep_on_ac) {
+		if (nami_power_external() < 0 && !sweet_sleep_on_ac) {
 			err = kPMChildPreventSystemSleep;       /* PWR-20: not read yet: as if a cable were there */
 			break;
 		}
@@ -13662,7 +13657,7 @@ sweet_pm_ac_eval(void)
 		}
 		thread_call_enter_delayed(sweet_ac_timer, mach_absolute_time() + (end - now));
 	}
-	int ext = sweet_power_external();
+	int ext = nami_power_external();
 	bool want = ext != 0 && !sweet_sleep_on_ac;
 	const IOPMDriverAssertionType bits = kIOPMDriverAssertionCPUBit | kIOPMDriverAssertionPreventSystemIdleSleepBit;
 	if (want && sweet_ac_assertion == kIOPMUndefinedDriverAssertionID) {

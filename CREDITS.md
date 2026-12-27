@@ -44,7 +44,9 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   libraries used by `metal/` for Adreno 620.
 - **iauth** (tiann, <https://github.com/tiann/iauth>, GPL-3.0-or-later): standalone on-device Absinthe/NAC
   daemon design and iCloud/Settings/Sign-Out ObjC compatibility hooks adapted into `phone/store/naminacd.mm`
-  and `phone/store/sweet_icloud_shim.m`.
+  and `phone/store/sweet_icloud_shim.m`, and Store SAP session and helper code adapted into
+  `phone/store/namisapd.mm`. All three files are therefore GPL-3.0-or-later
+  ([text](phone/store/LICENSE.GPL-3.0)), not MIT.
 - **iOSStore** (WindySha, <https://github.com/WindySha/iOSStore>, MIT): C++20 Apple CDN range-fetch, Mach-O
   loader, and ARM64 emulation support library compiled out-of-git by `phone/store/build-nac-deps.sh` and linked
   into `naminacd`.
@@ -52,6 +54,10 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   out-of-git by `phone/store/build-nac-deps.sh` and linked into `naminacd`.
 - **apple-auth** (<https://github.com/apple-auth/apple-auth>, MIT): clean-room C++20 SAP-200 and Store
   KBSYNC library compiled out-of-git by `phone/store/build-sap-deps.sh` and linked into `namisapd`.
+- **fairplay-decrypt** (Ethan Arbuckle, <https://github.com/EthanArbuckle/fairplay-decrypt>, GPL-3.0): the
+  FairPlay key derivation and page decryption, translated to C in `phone/store/sweetfp.c`. That file,
+  `phone/store/sweetfpcd.c` (`namifpcd`, which includes it) and `phone/store/mkfpfixture.py` are therefore
+  GPL-3.0 ([text](phone/store/LICENSE.GPL-3.0)), not MIT.
 - **MbedTLS** (TrustedFirmware / Mbed TLS, <https://github.com/Mbed-TLS/mbedtls>, Apache-2.0): cryptographic
   library (`libmbedcrypto`, `libmbedx509`) compiled out-of-git by `phone/store/build-sap-deps.sh` and linked
   into `namisapd`.

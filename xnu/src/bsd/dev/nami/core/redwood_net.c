@@ -24,6 +24,7 @@
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
@@ -368,9 +369,9 @@ redwood_net_attach(const struct redwood_net_link *link)
 		/* (a radio's address is the phone's own: not for the log; and iOS's Wi-Fi side finds the interface by a service) */
 		printf("net: en0 attached on %s (a radio), link %s\n", link->name, net_link_up ? "up" : "down");
 		RedwoodWLANStart("en0", address);
-		if (sweet_wlan_ap_enabled()) {
+		if (nami_wlan_ap_enabled()) {
 			uint8_t ap_zero[6] = { 0 };
-			(void)sweet_wlan_ap_create("ap1", ap_zero);
+			(void)nami_wlan_ap_create("ap1", ap_zero);
 		}
 	} else {
 		printf("net: en0 attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", link->name, address[0],
@@ -395,7 +396,7 @@ ap_net_output(ifnet_t ifp, mbuf_t packet)
 	    mbuf_copydata(packet, 0, length, buf) == 0) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		lck_mtx_lock(&ap_tx_lock);
-		sent = sweet_wlan_ap_tx_ether(buf, length);
+		sent = nami_wlan_ap_tx_ether(buf, length);
 		lck_mtx_unlock(&ap_tx_lock);
 	}
 	if (sent) {
@@ -620,4 +621,130 @@ redwood_net_init(void)
 {
 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
+}
+
+/* ---- SYS-12 step 5: SoftAP + STA power-save backend registry ---- */
+static const struct nami_wlan_ap_ops *_Atomic nami_ap_ops_ptr;
+static int (*_Atomic nami_ps_state_cb)(void);
+
+int
+nami_wlan_ap_register(const struct nami_wlan_ap_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_wlan_ap_ops", ops, NAMI_WLAN_AP_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	os_atomic_store(&nami_ap_ops_ptr, ops, release);
+	return 0;
+}
+
+void
+nami_wlan_register_ps_state(int (*fn)(void))
+{
+	os_atomic_store(&nami_ps_state_cb, fn, release);
+}
+
+bool
+nami_wlan_ap_enabled(void)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->enabled != NULL) ? ops->enabled() : false;
+}
+
+int
+nami_wlan_ap_create(const char *ifname, uint8_t mac_inout[6])
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->vif != NULL) ? ops->vif(true, ifname, mac_inout) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_delete(void)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->vif != NULL) ? ops->vif(false, NULL, NULL) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_start(const struct sweet_ap_start_cfg *cfg)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->run != NULL) ? ops->run(cfg) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_stop(void)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->run != NULL) ? ops->run(NULL) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_set_ies(const uint8_t *ies, uint16_t len)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->set_ies != NULL) ? ops->set_ies(ies, len) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_install_key(const uint8_t peer_mac[6], bool group, uint16_t key_idx, uint32_t cipher,
+    const uint8_t *key, uint32_t key_len)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->install_key != NULL) ?
+	       ops->install_key(peer_mac, group, key_idx, cipher, key, key_len) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_sta_authorize(const uint8_t mac[6], bool authorize)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->sta_ctl != NULL) ?
+	       ops->sta_ctl(mac, authorize ? NAMI_AP_STA_AUTH : NAMI_AP_STA_UNAUTH, 0) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_sta_kick(const uint8_t mac[6], uint16_t reason, bool deauth)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->sta_ctl != NULL) ?
+	       ops->sta_ctl(mac, deauth ? NAMI_AP_STA_DEAUTH : NAMI_AP_STA_DISASSOC, reason) : EOPNOTSUPP;
+}
+
+int
+nami_wlan_ap_get_sta_ie(const uint8_t mac[6], uint8_t *out, uint32_t *len_inout)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->get_sta_ie != NULL) ? ops->get_sta_ie(mac, out, len_inout) : ENOENT;
+}
+
+uint32_t
+nami_wlan_ap_get_stations(uint8_t (*macs)[6], uint32_t max_count)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->get_stations != NULL) ? ops->get_stations(macs, max_count) : 0;
+}
+
+void
+nami_wlan_ap_get_state(struct sweet_ap_state *out)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	if (ops != NULL && ops->get_state != NULL) {
+		ops->get_state(out);
+	} else if (out != NULL) {
+		bzero(out, sizeof(*out));
+	}
+}
+
+bool
+nami_wlan_ap_tx_ether(const uint8_t *frame, size_t length)
+{
+	const struct nami_wlan_ap_ops *ops = os_atomic_load(&nami_ap_ops_ptr, acquire);
+	return (ops != NULL && ops->tx_ether != NULL) ? ops->tx_ether(frame, length) : false;
+}
+
+int
+nami_wlan_ps_state(void)
+{
+	int (*fn)(void) = os_atomic_load(&nami_ps_state_cb, acquire);
+	return fn != NULL ? fn() : 0;
 }

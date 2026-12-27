@@ -39,6 +39,11 @@ After `GPU-44`/`GPU-46` and the Tier 2 parity tasks (`GPU-50`–`GPU-53`), a wel
 
 *(Explicitly out of scope — hardware-limited on Adreno 620: `G5.2` tile shaders/imageblocks, `G5.4` mesh/object shaders, `G5.5` HW ray tracing, `G5.6` lossy compression, VRS/rasterization rate maps, Raster Order Groups, programmable sample positions, wave32 hardware execution, and native Apple XR10 `(c-384)/510` HW texture format.)*
 
+## From the davinci port (2026-12-27, read only)
+
+`e87468d0` (https://github.com/Pistachio-Project/hakios-xnu-kernel-davinci): a disk cache for stitched libraries (`newLibraryWithStitchedDescriptor:`), 3.9 to 0.47 s for
+their `iconservicesagent`. We have none. `1220b113` (identical inline samplers share an index) is listed in `GPU-50`.
+
 ## Goal
 
 Execute the remaining feasible 3D and Metal 3/4 parity features in incremental, independently testable stages (each stage mergeable on its own once verified, or spun into focused sub-tasks if large).
@@ -74,3 +79,4 @@ Execute the remaining feasible 3D and Metal 3/4 parity features in incremental, 
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Gaps `G1.2`, `G1.6`, `G1.9`, `G2.2`–`G2.6`, `G3.3`–`G3.5`, `G3.7`–`G3.11`, `G4.6`, `G5.1`; HW-limited `G5.2`/`G5.4`/`G5.5`/`G5.6` explicitly excluded).
+- 2026-12-27 (GPU-49/claude): davinci's stitched-library cache added as a candidate.

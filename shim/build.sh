@@ -1,18 +1,19 @@
 #!/bin/bash
-# Build the redfin (Pixel 5) shim and wrap it in a boot image v3 (redbull BoardConfig:
-# BOARD_BOOT_HEADER_VERSION 3, page 4096, boot partition 0x06000000).
-# v3 has no load offsets and no DTB: ABL takes the DTB (and a vendor ramdisk) from
-# vendor_boot on flash and places our ramdisk AFTER the vendor ramdisk, so the
-# shim searches the initrd for the payload (loader.c find_payload).
+# Build the board-agnostic ARM64 NamiOS boot shim (`shim/out/Image` + `Image.lz4`)
+# and wrap it into an Android boot image using `[boot]` packaging parameters from
+# `devices/${NAMI_DEVICE:-redfin}/device.toml` (supporting header v2/v3/v4,
+# partition_size, os_version, os_patch_level, header_cmdline, and optional AVB footer).
 #
 #   shim/build.sh [PAYLOAD] [OUT]   PAYLOAD: tools/mkpayload.py output (ramdisk);
 #                                   none -> probe-only image
+#   NAMI_DEVICE=redfin shim/build.sh "" OUT
+#                                   select device.toml for packaging (Image itself is board-agnostic)
 #   SHIM_CFLAGS=-DSHIM_SHOWLOG shim/build.sh "" OUT
 #                                   show the logs on UFS on screen (showlog.c)
 #   SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG" shim/build.sh "" OUT
-#                                   redfin first probe: never write UFS (Android data still
-#                                   in userdata), hold the log on screen for 60 s, then reset
-# Needs llvm + lld + lz4 + mkbootimg (AOSP) + avbtool. No stock DTB is needed (v3).
+#                                   first-probe mode: never write UFS, hold log on screen
+#
+# Needs llvm + lld + lz4 + mkbootimg (AOSP) + avbtool (when avb_footer is enabled).
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
@@ -31,8 +32,8 @@ for f in $SRCS; do
 	$CC $CFLAGS -c "$f" -o "out/${f%.*}.o"
 	objs="$objs out/${f%.*}.o"
 done
-# The image runs wherever ABL puts it with no relocation pass: only the
-# header's image_size (start.o, linked at 0) may be an absolute address.
+# The image runs wherever the bootloader puts it with no relocation pass: only
+# the header's image_size (start.o, linked at 0) may be an absolute address.
 # (llvm-objdump, not readelf: the Linux toolchain has no llvm-readelf and the check passed without checking.)
 rel=$($LLVM/llvm-objdump -r $(echo "$objs" | sed 's| out/start.o||'))
 [[ $rel == *R_AARCH64_* ]] || { echo "error: no relocations listed: the check does not work" >&2; exit 1; }
@@ -43,18 +44,21 @@ if grep -q R_AARCH64_ABS64 <<<"$rel"; then
 fi
 $LLD/ld.lld -static -nostdlib -T shim.ld --build-id=none -N $objs -o out/shim.elf
 $LLVM/llvm-objcopy -O binary out/shim.elf out/Image
-# ABL copies the file; pad to image_size so .bss/stacks exist as zeroed bytes.
+# Bootloaders copy the file; pad to image_size so .bss/stacks exist as zeroed bytes.
 size=$($LLVM/llvm-nm out/shim.elf | awk '$3=="_end"{print $1}')
 truncate -s $((16#$size)) out/Image
-# Google's ABL only takes compressed kernels (stock and TWRP are LZ4 frames);
-# an uncompressed Image is "Unsupported".
+# Google's ABL requires LZ4-compressed kernels (stock and TWRP are LZ4 frames).
 lz4 -q -9 -B7 -f out/Image out/Image.lz4
+
+if [ "${SHIM_IMAGE_ONLY:-0}" = "1" ]; then
+	ls -l out/Image out/Image.lz4
+	exit 0
+fi
+
 if [ -n "${1:-}" ]; then
 	cp "$1" out/ramdisk.bin
 else
-	# ABL dislikes a zero-size ramdisk on some builds: an empty newc cpio.
-	# (Python fallback where cpio is missing, e.g. Git Bash on Windows: same bytes, a
-	# newc archive holding only "." and the trailer.)
+	# Bootloaders dislike a zero-size ramdisk on some builds: an empty newc cpio.
 	if command -v cpio >/dev/null; then
 		(cd out && rm -rf rd && mkdir rd && cd rd && find . | cpio -o -H newc --quiet | gzip -9 > ../ramdisk.bin)
 	else
@@ -71,17 +75,97 @@ open(sys.argv[1], 'wb').write(gzip.compress(data, 9))
 PY
 	fi
 fi
+
+# Read [boot] packaging settings from devices/${NAMI_DEVICE:-redfin}/device.toml,
+# falling back to safe defaults if packaging a standalone probe without a device pack.
+DEV_NAME="${NAMI_DEVICE:-redfin}"
+DEV_TOML="$ROOT/devices/$DEV_NAME/device.toml"
+eval "$(python3 - "$DEV_TOML" <<'PY'
+import os, shlex, sys, tomllib
+
+path = sys.argv[1]
+boot = {}
+if os.path.isfile(path):
+    with open(path, 'rb') as f:
+        boot = tomllib.load(f).get('boot') or {}
+
+def emit(k, v):
+    print(f"{k}={shlex.quote(str(v))}")
+
+emit("BOOT_HDR_VER", boot.get("header_version", "3"))
+emit("BOOT_PART_SIZE", boot.get("partition_size", 100663296))
+emit("BOOT_OS_VER", boot.get("os_version", "14.0.0"))
+emit("BOOT_OS_PATCH", boot.get("os_patch_level", "2023-11"))
+emit("BOOT_CMDLINE", boot.get("header_cmdline", "console=null"))
+emit("BOOT_AVB_FOOTER", "1" if boot.get("avb_footer", True) else "0")
+emit("BOOT_AVB_NAME", boot.get("avb_partition_name", "boot"))
+emit("BOOT_COMPRESS", boot.get("kernel_compression", "lz4"))
+emit("BOOT_BASE", boot.get("base", ""))
+emit("BOOT_PAGESIZE", boot.get("pagesize", ""))
+emit("BOOT_KERNEL_OFF", boot.get("kernel_offset", ""))
+emit("BOOT_RAMDISK_OFF", boot.get("ramdisk_offset", ""))
+emit("BOOT_TAGS_OFF", boot.get("tags_offset", ""))
+PY
+)"
+
+find_tool() {
+	local var="$1" bin="$2"
+	shift 2
+	if [ -n "${!var:-}" ]; then
+		echo "${!var}"
+		return 0
+	fi
+	if command -v "$bin" >/dev/null 2>&1; then
+		command -v "$bin"
+		return 0
+	fi
+	local p
+	for p in "$@"; do
+		if [ -f "$p" ]; then
+			echo "python3 $p"
+			return 0
+		fi
+	done
+	echo "error: $bin not found (set $var)" >&2
+	return 1
+}
+
+MKBOOTIMG=$(find_tool MKBOOTIMG mkbootimg \
+	"$ROOT/downloads/mkbootimg/mkbootimg.py" \
+	"$HOME/redfin27-build/src/mkbootimg/mkbootimg.py" \
+	"$HOME/redfin-build/tools/mkbootimg/mkbootimg.py")
+
+KERNEL_BIN="out/Image.lz4"
+if [ "$BOOT_COMPRESS" = "none" ] || [ "$BOOT_COMPRESS" = "raw" ]; then
+	KERNEL_BIN="out/Image"
+fi
+
 OUT=${2:-out/shim-boot.img}
-MKBOOTIMG=${MKBOOTIMG:-$(command -v mkbootimg || echo "python3 $ROOT/downloads/mkbootimg/mkbootimg.py")}
-$MKBOOTIMG \
-	--header_version 3 --kernel out/Image.lz4 --ramdisk out/ramdisk.bin \
-	--os_version 14.0.0 --os_patch_level 2023-11 \
-	--cmdline "console=null" -o "$OUT"
-# Google's ABL refuses "fastboot boot" of an image without an AVB footer
-# ("Error verifying the received boot.img: Unsupported"), even unlocked: add
-# an unsigned hash footer (algorithm NONE) like TWRP's, padding to the boot
-# partition size.
-AVBTOOL=${AVBTOOL:-$(command -v avbtool || echo "python3 $ROOT/downloads/avb/avbtool.py")}
-$AVBTOOL add_hash_footer --image "$OUT" \
-	--partition_size 100663296 --partition_name boot	# 0x06000000 (redbull)
-ls -l out/Image "$OUT"
+MK_ARGS=(
+	--header_version "$BOOT_HDR_VER"
+	--kernel "$KERNEL_BIN"
+	--ramdisk out/ramdisk.bin
+	--os_version "$BOOT_OS_VER"
+	--os_patch_level "$BOOT_OS_PATCH"
+	--cmdline "$BOOT_CMDLINE"
+	-o "$OUT"
+)
+if [ "$BOOT_HDR_VER" = "2" ]; then
+	[ -n "$BOOT_BASE" ]        && MK_ARGS+=(--base "$BOOT_BASE")
+	[ -n "$BOOT_PAGESIZE" ]    && MK_ARGS+=(--pagesize "$BOOT_PAGESIZE")
+	[ -n "$BOOT_KERNEL_OFF" ]  && MK_ARGS+=(--kernel_offset "$BOOT_KERNEL_OFF")
+	[ -n "$BOOT_RAMDISK_OFF" ] && MK_ARGS+=(--ramdisk_offset "$BOOT_RAMDISK_OFF")
+	[ -n "$BOOT_TAGS_OFF" ]    && MK_ARGS+=(--tags_offset "$BOOT_TAGS_OFF")
+	[ -n "${SHIM_DTB:-}" ]     && MK_ARGS+=(--dtb "$SHIM_DTB")
+fi
+$MKBOOTIMG "${MK_ARGS[@]}"
+
+if [ "$BOOT_AVB_FOOTER" = "1" ]; then
+	AVBTOOL=$(find_tool AVBTOOL avbtool \
+		"$ROOT/downloads/avb/avbtool.py" \
+		"$HOME/redfin27-build/src/avb/avbtool.py" \
+		"$HOME/redfin-build/tools/avb/avbtool.py")
+	$AVBTOOL add_hash_footer --image "$OUT" \
+		--partition_size "$BOOT_PART_SIZE" --partition_name "$BOOT_AVB_NAME"
+fi
+ls -l out/Image out/Image.lz4 "$OUT"

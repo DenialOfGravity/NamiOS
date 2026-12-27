@@ -796,17 +796,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	}
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-	if (strcmp(rdBootVar, "ufsroot0") == 0) {
-		extern int sweet_ufs_rootdev(dev_t *dev);
-		OSSafeReleaseNULL(matching);
-		int ufs_error = sweet_ufs_rootdev(root);
-		if (ufs_error) {
-			panic("IOFindBSDRoot: SWEET UFS root %s unavailable: %d", rdBootVar, ufs_error);
+	{
+		extern int nami_rootdev_open(const char *rd_name, dev_t *dev);
+		extern void nami_startup_run(void);
+		int rd_err = nami_rootdev_open(rdBootVar, root);
+		if (rd_err != ENOENT) {
+			OSSafeReleaseNULL(matching);
+			if (rd_err) {
+				panic("IOFindBSDRoot: NAMI root %s unavailable: %d", rdBootVar, rd_err);
+			}
+			strlcpy(rootName, rdBootVar, rootNameSize);
+			IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
+			*oflags = 0;
+			goto iofrootx;
 		}
-		strlcpy(rootName, rdBootVar, rootNameSize);
-		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
-		*oflags = 0;
-		goto iofrootx;
+		/* Non-namiroot or driverless boot: still run ranked NAMI_STARTUP_ENTRY hooks once. */
+		nami_startup_run();
 	}
 #endif
 

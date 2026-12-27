@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Key derivation from sweetfp.c, translated from fairplay-decrypt (GPL-3.0, see CREDITS.md).
 """mkfixture.py — build a fake FairPlay-encrypted app bundle to test sweetfpdecrypt.
 
 Creates <out>/Test.app with:

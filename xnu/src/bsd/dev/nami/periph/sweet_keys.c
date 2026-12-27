@@ -752,6 +752,23 @@ sweet_keys_init(void)
 	}
 }
 
+#include "nami_sleep.h"
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(50, "keys", sweet_keys_init);
+static const struct nami_wake_keys_ops sweet_keys_ops = {
+	.consume_rd_wake       = sweet_keys_consume_rd_wake,
+	.power_pressed_nosleep = sweet_keys_power_pressed_nosleep,
+	.mark_wake_pending     = sweet_keys_mark_wake_pending,
+	.syssleep_arm          = sweet_keys_syssleep_arm,
+	.syssleep_check        = sweet_keys_syssleep_check,
+	.syssleep_late_press   = sweet_keys_syssleep_late_press,
+	.test_due              = sweet_keys_test_due,
+};
+
+static void
+sweet_keys_startup(void)
+{
+	nami_wake_keys_register(&sweet_keys_ops);
+	sweet_keys_init();
+}
+NAMI_STARTUP_ENTRY(50, "keys", sweet_keys_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

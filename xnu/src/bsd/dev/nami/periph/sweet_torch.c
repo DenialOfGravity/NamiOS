@@ -833,5 +833,25 @@ sweet_torch_init(void)
 }
 
 #include "nami_startup.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+static void
+sweet_torch_poke_t(const char *s, const char *end)
+{
+	uint64_t a = 0, b = 0;
+	(void)nami_poke_num(&s, end, &a);
+	bool hb = nami_poke_num(&s, end, &b);
+	printf("POKE: t %llu mA %llu ms -> %d\n", a, hb ? b : 1000,
+	    sweet_torch_set((unsigned)a, hb ? (unsigned)b : 1000));
+}
+static void
+sweet_torch_startup(void)
+{
+	nami_poke_register_op('t', false, sweet_torch_poke_t);
+	sweet_torch_init();
+}
+NAMI_STARTUP_ENTRY(230, "torch", sweet_torch_startup);
+#else
 NAMI_STARTUP_ENTRY(230, "torch", sweet_torch_init);
+#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -94,21 +94,44 @@ void redwood_ap_net_delete(void);
 void redwood_ap_net_link_state(bool up);
 void redwood_ap_net_input(const uint8_t *frame, size_t length);
 
-bool sweet_wlan_ap_enabled(void);
-int  sweet_wlan_ap_create(const char *ifname, uint8_t mac_inout[6]);
-int  sweet_wlan_ap_delete(void);
-int  sweet_wlan_ap_start(const struct sweet_ap_start_cfg *cfg);
-int  sweet_wlan_ap_stop(void);
-int  sweet_wlan_ap_set_ies(const uint8_t *ies, uint16_t len);
-int  sweet_wlan_ap_install_key(const uint8_t peer_mac[6], bool group, uint16_t key_idx, uint32_t cipher,
+/* SYS-12 step 5: SoftAP + STA power-save backend interface registered by the WLAN driver. */
+#define NAMI_AP_STA_AUTH     1
+#define NAMI_AP_STA_UNAUTH   2
+#define NAMI_AP_STA_DISASSOC 3
+#define NAMI_AP_STA_DEAUTH   4
+
+struct nami_wlan_ap_ops {
+	bool     (*enabled)(void);
+	int      (*vif)(bool create, const char *ifname, uint8_t mac_inout[6]);
+	int      (*run)(const struct sweet_ap_start_cfg *cfg);  /* non-NULL: start, NULL: stop */
+	int      (*set_ies)(const uint8_t *ies, uint16_t len);
+	int      (*install_key)(const uint8_t peer_mac[6], bool group, uint16_t key_idx, uint32_t cipher,
+	    const uint8_t *key, uint32_t key_len);
+	int      (*sta_ctl)(const uint8_t mac[6], int op, uint16_t reason);
+	int      (*get_sta_ie)(const uint8_t mac[6], uint8_t *out, uint32_t *len_inout);
+	uint32_t (*get_stations)(uint8_t (*macs)[6], uint32_t max_count);
+	void     (*get_state)(struct sweet_ap_state *out);
+	bool     (*tx_ether)(const uint8_t *frame, size_t length);
+};
+
+void     nami_wlan_ap_register(const struct nami_wlan_ap_ops *ops);
+void     nami_wlan_register_ps_state(int (*fn)(void));
+
+bool     nami_wlan_ap_enabled(void);
+int      nami_wlan_ap_create(const char *ifname, uint8_t mac_inout[6]);
+int      nami_wlan_ap_delete(void);
+int      nami_wlan_ap_start(const struct sweet_ap_start_cfg *cfg);
+int      nami_wlan_ap_stop(void);
+int      nami_wlan_ap_set_ies(const uint8_t *ies, uint16_t len);
+int      nami_wlan_ap_install_key(const uint8_t peer_mac[6], bool group, uint16_t key_idx, uint32_t cipher,
     const uint8_t *key, uint32_t key_len);
-int  sweet_wlan_ap_sta_authorize(const uint8_t mac[6], bool authorize);
-int  sweet_wlan_ap_sta_kick(const uint8_t mac[6], uint16_t reason, bool deauth);
-int  sweet_wlan_ap_get_sta_ie(const uint8_t mac[6], uint8_t *out, uint32_t *len_inout);
-uint32_t sweet_wlan_ap_get_stations(uint8_t (*macs)[6], uint32_t max_count);
-void sweet_wlan_ap_get_state(struct sweet_ap_state *out);
-bool sweet_wlan_ap_tx_ether(const uint8_t *frame, size_t length);
-int  sweet_wlan_ps_state(void);
+int      nami_wlan_ap_sta_authorize(const uint8_t mac[6], bool authorize);
+int      nami_wlan_ap_sta_kick(const uint8_t mac[6], uint16_t reason, bool deauth);
+int      nami_wlan_ap_get_sta_ie(const uint8_t mac[6], uint8_t *out, uint32_t *len_inout);
+uint32_t nami_wlan_ap_get_stations(uint8_t (*macs)[6], uint32_t max_count);
+void     nami_wlan_ap_get_state(struct sweet_ap_state *out);
+bool     nami_wlan_ap_tx_ether(const uint8_t *frame, size_t length);
+int      nami_wlan_ps_state(void);
 #endif /* KERNEL */
 
 #endif /* _SYS_REDWOOD_NET_H_ */

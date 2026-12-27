@@ -628,33 +628,7 @@ SYSCTL_PROC(_nami_sched, OID_AUTO, syssleep_log, CTLTYPE_STRING | CTLFLAG_RD | C
     0, 0, sysctl_sweet_syssleep_log, "A",
     "PWR-20: the last 16 AP sleeps: length, wake reason, and how long each stage took until the panel was lit");
 
-/* PWR-20: IOPMrootDomain.cpp reads it; a change re-evaluates the sleep policy at once. */
-volatile int sweet_sleep_on_ac;
-volatile uint64_t sweet_sleep_on_ac_end;        /* ml_get_hwclock() at which a timed one ends; 0 = none */
-extern uint64_t ml_get_hwclock(void);
-extern void sweet_pm_ac_eval(void);
-static int
-sysctl_sweet_sleep_on_ac SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	int val = sweet_sleep_on_ac, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
-	if (err || !changed) {
-		return err;
-	}
-	if (val < 0 || val > 86400) {
-		return EINVAL;
-	}
-	uint64_t t = 0;
-	nanoseconds_to_absolutetime((uint64_t)val * NSEC_PER_SEC, &t);
-	sweet_sleep_on_ac_end = val > 1 ? ml_get_hwclock() + t : 0;
-	sweet_sleep_on_ac = val;
-	sweet_pm_ac_eval();
-	return 0;
-}
-SYSCTL_PROC(_nami_sched, OID_AUTO, sleep_on_ac, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_sleep_on_ac, "I",
-    "PWR-20: AP system sleep with a cable supplying power, for tests: 0 (default) = no, N > 1 = for N s (wakes itself), 1 = until reset");
+/* PWR-20: sweet_sleep_on_ac / sweet_sleep_on_ac_end / nami.sched.sleep_on_ac moved to core/nami_cpufreq.c (SYS-12 step 5). */
 
 extern int sweet_pm_request_sleep(void);
 static int
@@ -1347,6 +1321,18 @@ sweet_cpufreq_init(void)
 	sweet_thermal_start();  /* 0960: TSENS sampling, bsd/dev/sweet_thermal.c */
 }
 
+#include "nami_cpufreq.h"
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(20, "cpufreq", sweet_cpufreq_init);
+static const struct nami_cpufreq_ops sweet_cpufreq_ops = {
+	.cur_khz = sweet_cpufreq_cur_khz,
+	.kick    = sweet_cpufreq_kick,
+};
+
+static void
+sweet_cpufreq_startup(void)
+{
+	nami_cpufreq_register(&sweet_cpufreq_ops);
+	sweet_cpufreq_init();
+}
+NAMI_STARTUP_ENTRY(20, "cpufreq", sweet_cpufreq_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -58,9 +58,9 @@
 extern char *proc_name_address(void *p);
 extern int proc_pid(void *p);
 extern vm_offset_t vm_kernel_slide;
-extern void sweet_log_kick(void);       /* bsd/dev/sweet_ufs.c (1311) */
-extern void sweet_netlog_polled(void);  /* bsd/dev/sweet_usb.c (1313): the dump out over ue0, polled */
-extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c: the klog ring, lock-free */
+extern void sweet_log_kick(void);       /* core/nami_log.c (1311) */
+extern void nami_log_netlog_polled(void);  /* core/nami_log.c (1313): polled netlog sink */
+extern void sweet_log_append(const char *c, int size);  /* core/nami_log.c: the klog ring, lock-free */
 extern int vsnprintf(char *, size_t, const char *, va_list);
 
 /* append to a line buffer `line` of length `len` (never past its end) */
@@ -480,7 +480,7 @@ ss_dump(uint64_t now, int me, uint32_t mask, bool real)
 		ss_cpu_line(i, me, mach_absolute_time(), true);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");      /* the write-combining klog mirror (sweet_ufs.c) */
-	sweet_netlog_polled();                          /* 1313: out over ue0 now, polled (no thread needed) */
+	nami_log_netlog_polled();                       /* 1313: out over ue0 now, polled (no thread needed) */
 	if ((sweet_stall_dbg & 8) && !ss_bark_why) {
 		sweet_log_kick();
 	}
@@ -769,7 +769,7 @@ ss_bark_irq(__unused void *arg)
 	ss_bark_why = NULL;
 	ss_emitf("SWEET STALL: WDT BARK dump done on cpu %d (SPI %u masked; bite unchanged)", me, ss_wdt_intid);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_netlog_polled();          /* 1313 */
+	nami_log_netlog_polled();       /* 1313 */
 	{ extern void nami_log_crash_flush(const char *reason); nami_log_crash_flush("wdt-bark"); }
 	os_atomic_store(&ss_dumping, 0u, release);
 }

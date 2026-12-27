@@ -3024,4 +3024,41 @@ sweet_bb_init(void)
 		SAY("no thread: nothing will move\n");
 	}
 }
+
+#include "nami_baseband.h"
+#include "nami_sleep.h"
+#include "nami_startup.h"
+
+static uint32_t
+sbb_get_flags(void)
+{
+	return sweet_bb;
+}
+
+static const struct nami_bb_ops sweet_bb_ops = {
+	.flags = sbb_get_flags,
+	.c2w   = sweet_qmux_c2w,
+};
+
+static int
+sbb_check_modem_wake(void)
+{
+	return sweet_ipcc_pending_nosleep() ? NAMI_MODEM_WAKE_IPCC : NAMI_MODEM_WAKE_NONE;
+}
+
+static const struct nami_syssleep_ops sweet_bb_sleep_ops = {
+	.after_wake       = sweet_ipcc_syssleep_post_wake,
+	.enter_locked     = sweet_ipcc_syssleep_enter,
+	.exit_locked      = sweet_ipcc_syssleep_exit,
+	.check_modem_wake = sbb_check_modem_wake,
+};
+
+static void
+sweet_bb_startup(void)
+{
+	nami_bb_register(&sweet_bb_ops);
+	nami_sleep_register_driver(&sweet_bb_sleep_ops);
+	sweet_bb_init();
+}
+NAMI_STARTUP_ENTRY(185, "bb", sweet_bb_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

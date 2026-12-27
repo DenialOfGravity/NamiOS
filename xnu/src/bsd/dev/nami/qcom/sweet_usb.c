@@ -3722,6 +3722,18 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 #endif
 }
 
+#include "nami_log.h"
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(260, "usb", sweet_usb_probe);
+static const struct nami_netlog_ops sweet_usb_netlog_ops = {
+	.panic_flush = sweet_netlog_panic_flush,
+	.polled      = sweet_netlog_polled,
+};
+
+static void
+sweet_usb_startup(void)
+{
+	nami_log_register_netlog(&sweet_usb_netlog_ops);
+	sweet_usb_probe();
+}
+NAMI_STARTUP_ENTRY(260, "usb", sweet_usb_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

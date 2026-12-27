@@ -76,10 +76,9 @@
 #include <vm/vm_map.h>
 #include <vm/vm_map_xnu.h>
 #include <libkern/libkern.h>
-#include "sweet_bb.h"
+#include "nami_baseband.h"
 
 void sweet_abp_init(void);
-void sweet_bb_init(void);       /* 1067: sweet_bb.c */
 void sweet_abp_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len);
 void sweet_abp_dyld_hook(void *p, uint64_t cache_start);
 void sweet_cc_datacap_hook(void *p);    /* 1156: CommCenter data-capable (vf438) in the main executable */
@@ -204,8 +203,8 @@ sweet_abp_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uin
 	if (len > ABPB_MAXFRAME) {
 		return;
 	}
-	if (sweet_bb & SBB_QMUX) {      /* 1068: the kernel router answers (sweet_qmux.c), not wland */
-		sweet_qmux_c2w(pipe, sess, type, data, len);
+	if (nami_bb_flags() & NAMI_BB_QMUX) {      /* 1068: the kernel router answers (sweet_qmux.c), not wland */
+		nami_bb_c2w(pipe, sess, type, data, len);
 		return;
 	}
 	lck_mtx_lock(&abp_lock);
@@ -232,7 +231,7 @@ sweet_abp_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uin
 static int
 ab_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	if (sweet_bb & SBB_QMUX) {
+	if (nami_bb_flags() & NAMI_BB_QMUX) {
 		printf("SWEET ABP: /dev/abpbridge refused: the kernel router owns qmux1/qmux2 (sweetbb & 2)\n");
 		return EBUSY;
 	}
@@ -474,8 +473,8 @@ void
 sweet_abp_init(void)
 {
 	uint32_t on = 0, fake = 0;
-	sweet_bb_init();        /* 1067: boot-arg sweetbb (kernel modem link / QMI router), before the bridge is made */
-	if ((sweet_bb & SBB_BOOT) && sweet_abp_readyms == 0) {
+	uint32_t bbf = nami_bb_flags();
+	if ((bbf & NAMI_BB_BOOT) && sweet_abp_readyms == 0) {
 		/* Phase 1: MPSS & ABP start before sweet-sysctl.sh (~95s); arm ABM reset settle early for first CommCenter. */
 		sweet_abp_readyms = 2000;
 	}
@@ -488,10 +487,10 @@ sweet_abp_init(void)
 	if (fake) {
 		on |= ABP_BIT_FAKEBOOT;
 	}
-	if ((sweet_bb & SBB_REALBOOT) && (on & ABP_BIT_FAKEBOOT)) {
+	if ((bbf & NAMI_BB_REALBOOT) && (on & ABP_BIT_FAKEBOOT)) {
 		printf("SWEET ABM: sweetbb & 0x40: the shouldBoot=0 page patch (sweetabp & 2 / sweetabmfake) is disabled, ABM boots for real\n");
 	}
-	if ((sweet_bb & SBB_REALBOOT) && !(on & ABP_BIT_SERVICES)) {
+	if ((bbf & NAMI_BB_REALBOOT) && !(on & ABP_BIT_SERVICES)) {
 		printf("SWEET ABM: sweetbb & 0x40 without sweetabp & 1: no AppleBasebandPCI stand-in, nothing to boot against\n");
 	}
 	if (!on) {
@@ -917,7 +916,7 @@ sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 		return;
 	}
 	abm_count++;
-	if (sweet_bb & SBB_REALBOOT) {
+	if (nami_bb_flags() & NAMI_BB_REALBOOT) {
 		if (abm_skipped++ < 4) {
 			printf("SWEET ABM: CommCenter pid %d: shouldBoot() left alone (sweetbb & 0x40, real boot)\n", pid);
 		}

@@ -3,71 +3,7 @@
 # decision: add it by hand with a "# why" behind it.
 
 # call
-call apple/IOKitBSDInit _sweet_ufs_rootdev (sweet_ufs)
-call apple/IOPMrootDomain _sweet_ipcc_syssleep_post_wake (sweet_bb)
-call apple/IOPMrootDomain _sweet_keys_consume_rd_wake (sweet_keys)
-call apple/IOPMrootDomain _sweet_power_external (sweet_charger)
-call apple/IOPMrootDomain _sweet_power_external_refresh (sweet_charger)
-call apple/IOPMrootDomain _sweet_sleep_on_ac (sweet_cpufreq)
-call apple/IOPMrootDomain _sweet_sleep_on_ac_end (sweet_cpufreq)
-call apple/IOPMrootDomain _sweet_wlan_syssleep (sweet_wlan)
-call apple/debug _sweet_netlog_panic_flush (sweet_usb)
-call apple/pcb _sweet_pmu_on (sweet_pmu)
-call apple/pcb _sweet_pmu_switch (sweet_pmu)
-call core/redwood_apple80211 _sweet_wlan_ap_create (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_delete (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_enabled (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_get_sta_ie (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_get_state (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_get_stations (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_install_key (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_set_ies (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_sta_authorize (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_sta_kick (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_start (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_stop (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ps_state (sweet_wlan)
-call core/redwood_net _sweet_wlan_ap_create (sweet_wlan)
-call core/redwood_net _sweet_wlan_ap_enabled (sweet_wlan)
-call core/redwood_net _sweet_wlan_ap_tx_ether (sweet_wlan)
-call core/sweet_abp _sweet_bb (sweet_bb)
-call core/sweet_abp _sweet_bb_init (sweet_bb)
-call core/sweet_abp _sweet_qmux_c2w (sweet_qmux) # SYS-12 step 2: sweet_qmux moved from core/; interface in step 5
-call core/sweet_audio _redwood_sound_speaker_io (sweet_sound)
-call core/sweet_audio _sweet_haptic_drive (sweet_haptic)
-call core/sweet_audio _sweet_voice_route_from_ios (sweet_voice) # SYS-12 step 2: sweet_voice moved from core/; interface in step 5
-call core/sweet_btbridge _sweet_bt_start (sweet_bt)
-call core/sweet_passcode _sweet_haptic_request (sweet_haptic)
-call core/sweet_pdp _sweet_bb (sweet_bb)
-call core/sweet_pmem _sweet_rpmh_vote (sweet_rpmh)
-call core/sweet_poke _sweet_adsp_poke (sweet_adsp)
-call core/sweet_poke _sweet_cam_cmd_args (sweet_cam)
-call core/sweet_poke _sweet_geniuart_cmd (sweet_geniuart)
 call core/sweet_poke _sweet_gpu_irq_cmd (sweet_gpu)
-call core/sweet_poke _sweet_haptic_buzz (sweet_haptic)
-call core/sweet_poke _sweet_power_cmd (sweet_thermal)
-call core/sweet_poke _sweet_sound_cmd (sweet_sound)
-call core/sweet_poke _sweet_torch_set (sweet_torch)
-call osfmk/sweet_clpc _sweet_cpufreq_cur_khz (sweet_cpufreq)
-call osfmk/sweet_clpc _sweet_cpufreq_kick (sweet_cpufreq)
-call osfmk/sweet_power _sweet_ipa_syssleep_enter (sweet_ipa)
-call osfmk/sweet_power _sweet_ipa_syssleep_exit (sweet_ipa)
-call osfmk/sweet_power _sweet_ipcc_pending_nosleep (sweet_bb)
-call osfmk/sweet_power _sweet_ipcc_syssleep_enter (sweet_bb)
-call osfmk/sweet_power _sweet_ipcc_syssleep_exit (sweet_bb)
-call osfmk/sweet_power _sweet_keys_mark_wake_pending (sweet_keys)
-call osfmk/sweet_power _sweet_keys_power_pressed_nosleep (sweet_keys)
-call osfmk/sweet_power _sweet_keys_syssleep_arm (sweet_keys)
-call osfmk/sweet_power _sweet_keys_syssleep_check (sweet_keys)
-call osfmk/sweet_power _sweet_keys_syssleep_late_press (sweet_keys)
-call osfmk/sweet_power _sweet_keys_test_due (sweet_keys)
-call osfmk/sweet_power _sweet_pmu_idle (sweet_pmu)
-call osfmk/sweet_power _sweet_pmu_on (sweet_pmu)
-call osfmk/sweet_power _sweet_pmu_resume (sweet_pmu)
-call osfmk/sweet_power _sweet_rpmh_sw_pre_collapse (sweet_rpmh)
-call osfmk/sweet_power _sweet_rpmh_sw_syssleep_flush (sweet_rpmh)
-call osfmk/sweet_power _sweet_sleep_on_ac_end (sweet_cpufreq)
-call osfmk/sweet_stall _sweet_netlog_polled (sweet_usb)
 
 # kpi
 kpi periph/sweet_charger _sysctl_io_number
@@ -101,7 +37,6 @@ kpi qcom/sweet_bb _sysctl_io_number
 kpi qcom/sweet_cam _ml_io_map_unmappable
 kpi qcom/sweet_cam _ml_io_unmap
 kpi qcom/sweet_cpufreq _clear_wait
-kpi qcom/sweet_cpufreq _ml_get_hwclock
 kpi qcom/sweet_cpufreq _sysctl_io_number
 kpi qcom/sweet_efs _kmem_alloc_contig_guard # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_efs _kmem_free_guard # SYS-12 step 2: moved from core/; reduce in step 7

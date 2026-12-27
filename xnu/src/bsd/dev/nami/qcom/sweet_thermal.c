@@ -571,4 +571,15 @@ sweet_thermal_start(void)
 		thread_deallocate(t);
 	}
 }
+
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+#include "nami_startup.h"
+static void
+sweet_thermal_register_poke(void)
+{
+	nami_poke_register_op('w', true, sweet_power_cmd);
+}
+NAMI_STARTUP_ENTRY(25, "thermal_poke", sweet_thermal_register_poke);
+#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

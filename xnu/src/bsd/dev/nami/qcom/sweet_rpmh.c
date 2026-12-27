@@ -1417,4 +1417,25 @@ SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_sw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_sw_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_sweet_rpmh_sw_state, "A", "1620 (PWR-02): RPMh sleep/wake TCS programming status");
 
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_pmem.h"
+#endif
+#include "nami_sleep.h"
+#include "nami_startup.h"
+
+static const struct nami_syssleep_ops sweet_rpmh_sleep_ops = {
+	.pre_collapse   = sweet_rpmh_sw_pre_collapse,
+	.syssleep_flush = sweet_rpmh_sw_syssleep_flush,
+};
+
+static void
+sweet_rpmh_startup(void)
+{
+	nami_sleep_register_driver(&sweet_rpmh_sleep_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
+	nami_pmem_register_rpmh(sweet_rpmh_vote);
+#endif
+}
+NAMI_STARTUP_ENTRY(35, "rpmh_hooks", sweet_rpmh_startup);
+
 #endif /* ARM64_BOARD_CONFIG_SWEET */

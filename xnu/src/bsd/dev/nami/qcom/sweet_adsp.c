@@ -6709,5 +6709,25 @@ fastrpc_start_dsp(void)
 }
 
 #include "nami_startup.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+static void
+sweet_adsp_poke_f(const char *s, const char *end)
+{
+	uint64_t a = 0, b = 0, c = 0;
+	(void)nami_poke_num(&s, end, &a);
+	(void)nami_poke_num(&s, end, &b);
+	(void)nami_poke_num(&s, end, &c);
+	printf("POKE: f %llu -> %d\n", a, sweet_adsp_poke((unsigned)a, b, c));
+}
+static void
+redwood_adsp_startup(void)
+{
+	nami_poke_register_op('f', false, sweet_adsp_poke_f);
+	redwood_adsp_init();
+}
+NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_startup);
+#else
 NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_init);
+#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

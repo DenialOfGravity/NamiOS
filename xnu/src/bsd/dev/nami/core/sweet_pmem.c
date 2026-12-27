@@ -92,7 +92,6 @@ struct pmem_rpmh {
 	uint32_t value[4];
 };
 #define PMEM_RPMH       _IOW('P', 5, struct pmem_rpmh)
-extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 /*
  * 1269: PMEM_RPMH_CL = PMEM_RPMH as one named client (id 0..8; venus = 1): with kern.sweet_rpmh_agg its BCM votes
  * are aggregated with the other clients' (sweet_rpmh.c) and its 0 drops only its own share. PMEM_RPMH stays one
@@ -104,7 +103,16 @@ struct pmem_rpmh_cl {
 };
 #define PMEM_RPMH_CL    _IOW('P', 9, struct pmem_rpmh_cl)
 #define PMEM_RPMH_CL_N  9u
-extern int sweet_rpmh_vote(unsigned client, const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
+#include <os/atomic_private.h>
+#include "nami_pmem.h"
+
+static nami_rpmh_vote_fn _Atomic pm_rpmh_vote_cb;
+
+void
+nami_pmem_register_rpmh(nami_rpmh_vote_fn fn)
+{
+	os_atomic_store(&pm_rpmh_vote_cb, fn, release);
+}
 
 #include <pexpert/arm64/nami_board.h>
 #define PMEM_MAPS       16              /* 2 MB device windows, round robin */
@@ -599,7 +607,8 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 		struct pmem_rpmh *r = (struct pmem_rpmh *)data;
 		r->res[sizeof(r->res) - 1] = 0;
 		lck_mtx_unlock(&sweet_pmem_lock);       /* waits up to 100 ms; not under our lock */
-		err = sweet_rpmh_vote(2, r->res, r->n, r->offset, r->value);
+		nami_rpmh_vote_fn fn = os_atomic_load(&pm_rpmh_vote_cb, acquire);
+		err = fn != NULL ? fn(2, r->res, r->n, r->offset, r->value) : ENODEV;
 		printf("SWEET PMEM: rpmh %s %u cmds (%#x=%u ...) -> %d\n", r->res, r->n, r->offset[0], r->value[0], err);
 		return err;
 	}
@@ -611,7 +620,8 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 		if (rc->client >= PMEM_RPMH_CL_N) {
 			return EINVAL;
 		}
-		err = sweet_rpmh_vote(3 + rc->client, r->res, r->n, r->offset, r->value);
+		nami_rpmh_vote_fn fn = os_atomic_load(&pm_rpmh_vote_cb, acquire);
+		err = fn != NULL ? fn(3 + rc->client, r->res, r->n, r->offset, r->value) : ENODEV;
 		printf("SWEET PMEM: rpmh client %u %s %u cmds (%#x=%#x ...) -> %d\n", rc->client, r->res, r->n, r->offset[0],
 		    r->value[0], err);
 		return err;

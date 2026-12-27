@@ -1,6 +1,8 @@
-# ios27-redfin Installer
+# NamiOS Installer
 
-End-user builder and flasher for running **iOS 27.3 (`24C69`)** natively on the **Google Pixel 5 (`redfin`)** — with both a **local drag-and-drop Web UI** and a **CLI**.
+End-user builder and flasher for running **NamiOS (iOS 27.3 `24C69`)** natively on supported Qualcomm Snapdragon
+devices (reference device: **Google Pixel 5 `redfin`**, driven by `devices/<codename>/device.toml`, override via
+`NAMI_DEVICE`) — with both a **local drag-and-drop Web UI** and a **CLI**.
 
 > **Zero proprietary files are shipped in this repository or in open-source release packs.**
 > Users supply their own Apple IPSW(s) and Pixel 5 firmware; the installer validates, extracts, patches, and builds a ready-to-flash **TWRP ZIP** and **AVB-signed v3 `boot.img`** locally on your machine.
@@ -16,7 +18,7 @@ End-user builder and flasher for running **iOS 27.3 (`24C69`)** natively on the 
 # or: python3 -m installer ui
 ```
 
-This starts a local server on `http://127.0.0.1:8765` and opens the installer in your browser:
+This starts a local server on `http://127.0.0.1:8766` and opens the installer in your browser:
 1. **Drag & drop** your proprietary files/folders (or link existing paths with zero copy).
 2. *(Optional)* Connect your Pixel 5 over USB (Android ADB or TWRP) and click **Pull Firmware & Calibration** to pull your phone's firmware + unique `/persist` calibration & modem EFS (read-only).
 3. Pick **Single-Boot (`userdata`, recommended)** or **Dedicated Partition (`ios27`)** and click **Build Flashable Image**.
@@ -57,7 +59,7 @@ This starts a local server on `http://127.0.0.1:8765` and opens the installer in
 |---|---|---|---|
 | **iOS 27.3 IPSW (`iPhone12,3` / iPhone 11 Pro, build `24C69`)** | **Required** | Official Apple IPSW (`iPhone12,3,iPhone12,5_27.3_24C69_Restore.ipsw`) | OS rootfs, SystemOS & AppOS Cryptexes, `D421AP` DeviceTree |
 | **Google Pixel 5 (`redfin`) Stock Firmware** | **Required** | Official Google Pixel 5 factory image ZIP (`redfin-up1a.*-factory-*.zip`) from `developers.google.com/android/images#redfin`, **or** pull directly from your Pixel 5 via USB | Adreno 620 GPU, Hexagon ADSP, CS35L41 amps, WCN3990 Wi-Fi, WCN3998 BT, MPSS modem + 59 RFCs, IPA, VoLTE MCFG, Venus video, Camera ICP, FPC Touch ID TA, Sensors/ACDB |
-| **Open-Source `ios27-redfin` Build Pack** | **Required** | Auto-detected from a local `ios27-redfin` build checkout, **or** drop an `ios27-redfin-oss-*.tar.gz` release pack (zero proprietary files) | SM7250 XNU kernel, boot shim, HakiosMetal (Mesa 25.0.7), RedwoodAudio, SweetHaptics, SweetFPS, iOS 27 shims, `bluetool`, shell/SSH tools, `pacstrip` |
+| **Open-Source NamiOS Build Pack** | **Required** | Auto-detected from a local NamiOS build checkout, **or** drop a `namios-oss-*.tar.gz` release pack (zero proprietary files) | `kernel.*.nami` (SM7250 XNU), boot shim, `NamiMetal.bundle` (Mesa 25.0.7), RedwoodAudio, `NamiHaptics.dylib`, `NamiFPS.dylib`, `namictl`, `namifpcd`, iOS 27 shims, `bluetool`, shell/SSH tools, `pacstrip` |
 | **Per-Device Pixel 5 Calibration & Modem EFS** | Recommended | Pull read-only from your own Pixel 5 in TWRP (`pull-device` / Web UI button) — cannot be downloaded | `modemst1`/`modemst2`/`fsg`/`fsc` (IMEI & cellular NV), `/persist/sensors` factory calibration, `/persist/data` (QSEE), `soc0` |
 | **iOS 27.3 Touch ID IPSW (`iPhone14,6` / iPhone SE 3rd gen, `24C69`)** | Optional | Official Apple IPSW (`iPhone14,6_27.3_24C69_Restore.ipsw`) | Extracts and relinks `/usr/lib/libBKDM1.dylib` (1.4 MB) + `biometrickitd.mesa` so the rear fingerprint sensor works as Touch ID |
 | **SSH Public Key (`*.pub`)** | Optional | Your `~/.ssh/id_ed25519.pub` (auto-detected if present) | Root/mobile SSH over USB Ethernet (`192.168.7.2`) |
@@ -84,10 +86,10 @@ Run `./installer/ios27-installer check` to verify every tool and check disk spac
 ## Output Artifacts & Flashing Safety
 
 Every build produces:
-- `ios27-redfin-24C69-<partition>-twrp.zip` — Standard TWRP-flashable ZIP containing `META-INF/com/google/android/update-binary`, AVB-signed `boot.img`, and chunked gzip APFS slices (streams directly to UFS without filling `/tmp` RAM and skips empty zero regions).
-- `ios27-redfin-24C69-<partition>-boot.img` — AVB-signed v3 Pixel 5 boot image (for safe RAM-only `fastboot boot` testing or direct flashing).
-- `ios27-redfin-24C69-<partition>.apfs.img` — Native R/W APFS rootfs image (`iOSRoot27`).
-- *(Optional `--sparse`)* `ios27-redfin-24C69-<partition>.simg` — Android sparse image for direct `fastboot flash`.
+- `namios-redfin-24C69-<partition>-twrp.zip` — Standard TWRP-flashable ZIP containing `META-INF/com/google/android/update-binary`, AVB-signed `boot.img`, and chunked gzip APFS slices (streams directly to UFS without filling `/tmp` RAM and skips empty zero regions).
+- `namios-redfin-24C69-<partition>-boot.img` — AVB-signed v3 Pixel 5 boot image (for safe RAM-only `fastboot boot` testing or direct flashing).
+- `namios-redfin-24C69-<partition>.apfs.img` — Native R/W APFS rootfs image (`iOSRoot27`).
+- *(Optional `--sparse`)* `namios-redfin-24C69-<partition>.simg` — Android sparse image for direct `fastboot flash`.
 
 **Hard safety guardrails:**
 - Both the TWRP `update-binary` and the PC flasher verify `redfin` (Pixel 5) before writing anything.
@@ -98,10 +100,10 @@ Every build produces:
 
 ## For Maintainers: Building a Clean Open-Source Release Pack (`pack-oss`)
 
-End users shouldn't have to install Xcode SDKs or compile LLVM/XNU/Mesa from scratch. Maintainers can package the compiled open-source artifacts from a local `ios27-redfin` build into a clean, redistributable tarball:
+End users shouldn't have to install Xcode SDKs or compile LLVM/XNU/Mesa from scratch. Maintainers can package the compiled open-source artifacts from a local `NamiOS` build into a clean, redistributable tarball:
 
 ```bash
-./installer/ios27-installer pack-oss --output ~/ios27-redfin-installer/dist/ios27-redfin-oss.tar.gz
+./installer/ios27-installer pack-oss --output ~/ios27-redfin-installer/dist/namios-oss.tar.gz
 ```
 
-`pack-oss` includes **only** compiled MIT/APSL-2.0 code from this repository (`kernel.development.sweet`, `shim-Image.lz4`, `HakiosMetal.bundle`, `RedwoodAudio.driver`, `SweetHaptics.dylib`, `SweetFPS.dylib`, `ios27-shims/*.dylib`, allowlisted open-source `/var/local/bin` tools, `hm-env.default`, and `pacstrip`) plus a SHA-256 `ios27-oss-manifest.json`, and enforces a strict proprietary-file denylist so no Apple, Google, Qualcomm, or device-private file can ever enter the archive.
+`pack-oss` includes **only** compiled MIT/APSL-2.0 code from this repository (`kernel.development.nami`, `shim-Image.lz4`, `NamiMetal.bundle`, `RedwoodAudio.driver`, `NamiHaptics.dylib`, `NamiFPS.dylib`, `ios27-shims/*.dylib`, allowlisted open-source `/var/local/bin` tools, `hm-env.default`, and `pacstrip`) plus a SHA-256 `ios27-oss-manifest.json`, and enforces a strict proprietary-file denylist so no Apple, Google, Qualcomm, or device-private file can ever enter the archive.

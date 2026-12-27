@@ -1,6 +1,6 @@
 /*
  * xtrafetch: download Qualcomm/Google XTRA3 GNSS predicted-orbit data directly on-device
- * and ask the kernel GNSS bridge (1307, kern.sweet_loc_reload) to re-read /var/local/loc.on.
+ * and ask the kernel GNSS bridge (1307, nami.net.loc_reload) to re-read /var/local/loc.on.
  *
  * Usage:
  *   xtrafetch            one-shot: download if missing or older than 24 h (allows cell if >= 72 h or missing)
@@ -122,10 +122,10 @@ static int atomic_write_file(const void *buf, size_t len)
 static void trigger_kernel_reload(void)
 {
 	int one = 1;
-	if (sysctlbyname("kern.sweet_loc_reload", NULL, NULL, &one, sizeof(one)) == 0)
-		log_msg("poked kern.sweet_loc_reload=1");
+	if (sysctlbyname("nami.net.loc_reload", NULL, NULL, &one, sizeof(one)) == 0)
+		log_msg("poked nami.net.loc_reload=1");
 	else
-		log_msg("sysctl kern.sweet_loc_reload failed: %s", strerror(errno));
+		log_msg("sysctl nami.net.loc_reload failed: %s", strerror(errno));
 }
 
 static int download_xtra(BOOL allow_cellular, int start_idx)

@@ -1,0 +1,716 @@
+/*
+ * Built-in AppleKeyStore for SWEET: a device without a passcode whose
+ * system keybag is always loaded and unlocked.
+ *
+ * Apple's AppleKeyStore kext (closed, SEP-backed) owns the keybags behind
+ * data protection. libaks (AppleKeyStore.framework, statically in keybagd)
+ * opens IOServiceMatching("AppleKeyStore") with type 0, calls selector 0,
+ * then one selector per aks_* function (iOS 16.7 numbering below). keybagd
+ * --init asks for the system bag (14) and only loads systembag.kb when the
+ * answer is kIOReturnNotFound; answering with a handle is the path a
+ * userspace reboot takes, so no bag file is needed.
+ *
+ * Every call is logged (selector, caller, argument shapes, result) so the
+ * next selectors the system needs show up on the console; unknown ones fail
+ * with kIOReturnUnsupported.
+ */
+#include <pexpert/arm64/board_config.h>
+
+#if defined(SWEET)
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSString.h>
+#include <sys/proc.h>
+
+/*
+ * 1195: passcode support (bsd/dev/sweet_passcode.c), only when kern.sweet_passcode != 0. At 0 every selector
+ * takes the switch below exactly as before. The passcode is an authentication gate, never a key: wrap/unwrap
+ * (10/11) ignore it and the file layer never sees a lock (design: passcode-acm-design-2026-11-18.md).
+ */
+extern "C" {
+#include <sys/errno.h>
+int sweet_pc_mode(void);
+int sweet_pc_is_set(void);
+void sweet_pc_aks_state(uint32_t *ss, uint32_t *sls, uint32_t *sfa, uint32_t *sb);
+uint32_t sweet_pc_generation(void);
+int sweet_pc_bio_pending(void);
+int sweet_pc_bio_confirm(int *was_pending);
+int sweet_pc_check_user(uint64_t uaddr, uint32_t len, int unlock);
+int sweet_pc_check_kbuf(const uint8_t *pw, uint32_t len, int unlock);
+int sweet_pc_change_user(uint64_t old_ua, uint32_t old_len, uint64_t new_ua, uint32_t new_len);
+int sweet_pc_verify_packed_user(uint64_t ua, uint32_t len);
+void sweet_pc_lock(void);
+int sweet_pc_locked(void);
+void sweet_acm_publish(void);
+void sweet_aks_notify(void);
+void SweetIOAudio2Init(void);
+}
+
+/* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
+enum {
+	kAKSOpen             = 0,
+	kAKSCreateBag        = 2,
+	kAKSSaveBag          = 3,
+	kAKSUnloadBag        = 4,
+	kAKSSetSystem        = 5,
+	kAKSLoadBag          = 6,
+	kAKSGetLockState     = 7,
+	kAKSUnlockDevice     = 9,
+	kAKSWrapKey          = 10,
+	kAKSUnwrapKey        = 11,
+	kAKSUnlockBag        = 12,
+	kAKSLockBag          = 13,
+	kAKSGetSystem        = 14,
+	kAKSGetDeviceState   = 17,
+	kAKSGetConfiguration = 31,      /* aks_get_configuration (MKBGetDeviceConfigurations): [handle] -> DER SET */
+	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
+	kAKSOperation        = 43,      /* iOS 27 _aks_operation (0x2b): [handle] + DER dict up to 0x8000 B */
+	kAKSAssertHold       = 26,      /* 0x1a: [type, timeout, (int32_t)handle], 3 in / 0 out */
+	kAKSAssertDrop       = 27,      /* 0x1b: [type, (int32_t)handle], 2 in / 0 out */
+	kAKSUnloadSessionBags = 55,
+	kAKSNotifyStateSet   = 102,
+	kAKSNotifyStateIsSet = 103,
+	kAKSAssertConsume    = 101,     /* aks_assert_consume */
+	kAKSSeSupportInRmIsSet = 107,   /* iOS 27 0x6b: aks_se_support_in_rm_is_set (0 in / 1 out bool) */
+	kAKSGetInternalState = 142,     /* iOS 27 aks_get_internal_state -> decode_extended_state */
+};
+
+/* The system (device) bag handle. */
+#define SWEET_AKS_SYSTEM_HANDLE 0
+
+/*
+ * aks lock state bits (aks_get_lock_state): bit 2 is "unlocked since boot"
+ * (MobileKeyBag MKBDeviceUnlockedSinceBoot), bit 1 "no passcode"; clear
+ * lock bits = unlocked. 0910 (after sailfish 0180): with only bit 2 and lock
+ * state 0, coreduetd asked thousands of times a minute; answer no passcode,
+ * lock state disabled (HackiOS MiniAppleKeyStore.cpp does the same).
+ */
+#define SWEET_AKS_LOCK_STATE    0x6
+
+/*
+ * 1196: keybag status events. MobileKeyBag's MKBEventsRegister (SpringBoard's SBFMobileKeyBag, Preferences, ...)
+ * adds an IOGeneralInterest notification on AppleKeyStore; aksNotificationCB maps message 0xe3ffd00d to
+ * "keybag status changed" (SpringBoard re-reads the lock state, hasPasscodeSet) and 0xe3ffd00f to "first
+ * unlock". Without it SpringBoard kept its boot-time "no passcode" state: it never called aks_lock_device and
+ * the lock screen never asked. Sent only by sweet_passcode.c (passcode set/removed, lock, unlock, mode change).
+ */
+#define SWEET_AKS_MSG_STATUS    0xe3ffd00du
+#define SWEET_AKS_ASSERT_TYPES  8
+static IOService *gAKS;
+static IOLock *gAKSAssertLock;
+static uint32_t gAKSAssertCount;
+
+static uint32_t
+sweet_aks_assert_count(void)
+{
+	uint32_t n = 0;
+	if (gAKSAssertLock != NULL) {
+		IOLockLock(gAKSAssertLock);
+		n = gAKSAssertCount;
+		IOLockUnlock(gAKSAssertLock);
+	}
+	return n;
+}
+
+class AppleKeyStore : public IOService {
+	OSDeclareDefaultStructors(AppleKeyStore);
+
+public:
+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
+
+extern "C" void sweet_m2scaler_publish(void);
+extern "C" void sweet_venus_publish(void);
+
+bool
+AppleKeyStore::start(IOService *provider)
+{
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
+	if (gAKSAssertLock == NULL) {
+		gAKSAssertLock = IOLockAlloc();
+	}
+	gAKS = this;
+	registerService();
+	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
+	if (sweet_pc_mode() != 0) {
+		sweet_acm_publish();    /* 1195: boot-arg sweetpasscode=1..3 */
+	}
+	SweetIOAudio2Init();
+	sweet_m2scaler_publish();
+	sweet_venus_publish();
+	return true;
+}
+
+class AppleKeyStoreUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
+
+private:
+	uint32_t fAssertCount;
+	uint32_t fAssertByType[SWEET_AKS_ASSERT_TYPES];
+	uint32_t fAssertOther;
+
+	void assertHold(uint64_t type);
+	void assertDrop(uint64_t type);
+	void assertDropAll(void);
+
+public:
+	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target,
+	    void *reference) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
+
+void
+AppleKeyStoreUserClient::assertHold(uint64_t type)
+{
+	if (gAKSAssertLock == NULL) {
+		return;
+	}
+	IOLockLock(gAKSAssertLock);
+	if (type < SWEET_AKS_ASSERT_TYPES) {
+		fAssertByType[type]++;
+	} else {
+		fAssertOther++;
+	}
+	fAssertCount++;
+	gAKSAssertCount++;
+	IOLockUnlock(gAKSAssertLock);
+}
+
+void
+AppleKeyStoreUserClient::assertDrop(uint64_t type)
+{
+	if (gAKSAssertLock == NULL) {
+		return;
+	}
+	IOLockLock(gAKSAssertLock);
+	uint32_t *slot = type < SWEET_AKS_ASSERT_TYPES ? &fAssertByType[type] : &fAssertOther;
+	if (*slot > 0) {
+		(*slot)--;
+		if (fAssertCount > 0) {
+			fAssertCount--;
+		}
+		if (gAKSAssertCount > 0) {
+			gAKSAssertCount--;
+		}
+	}
+	IOLockUnlock(gAKSAssertLock);
+}
+
+void
+AppleKeyStoreUserClient::assertDropAll(void)
+{
+	if (gAKSAssertLock == NULL) {
+		return;
+	}
+	IOLockLock(gAKSAssertLock);
+	uint32_t held = fAssertCount;
+	fAssertCount = 0;
+	fAssertOther = 0;
+	bzero(fAssertByType, sizeof(fAssertByType));
+	if (gAKSAssertCount >= held) {
+		gAKSAssertCount -= held;
+	} else {
+		gAKSAssertCount = 0;
+	}
+	IOLockUnlock(gAKSAssertLock);
+}
+
+IOReturn
+AppleKeyStoreUserClient::clientClose(void)
+{
+	assertDropAll();
+	terminate();
+	return kIOReturnSuccess;
+}
+
+/* Copy len bytes to the caller's output structure (inband or descriptor). */
+static IOReturn
+sweet_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+{
+	if (args->structureOutputDescriptor != NULL) {
+		if (len > args->structureOutputDescriptor->getLength()) {
+			return kIOReturnNoSpace;
+		}
+		/* descriptor must be wired before writeBytes (passcode14) */
+		if (args->structureOutputDescriptor->prepare() != kIOReturnSuccess) {
+			return kIOReturnVMError;
+		}
+		IOByteCount k = args->structureOutputDescriptor->writeBytes(0, buf, len);
+		args->structureOutputDescriptor->complete();
+		if (k != len) {
+			return kIOReturnVMError;
+		}
+		args->structureOutputDescriptorSize = len;
+		return kIOReturnSuccess;
+	}
+	if (args->structureOutput == NULL || len > args->structureOutputSize) {
+		return kIOReturnNoSpace;
+	}
+	memcpy(args->structureOutput, buf, len);
+	args->structureOutputSize = len;
+	return kIOReturnSuccess;
+}
+
+/* SEQUENCE { UTF8String key, INTEGER value } with a minimal two's-complement INTEGER (0..2^31). */
+static uint32_t
+pc_der_pair(uint8_t *p, const char *key, uint32_t value)
+{
+	uint8_t iv[5];
+	uint32_t il = 0, klen = (uint32_t)strlen(key), n = 0;
+	for (int sh = 24; sh >= 0; sh -= 8) {
+		uint8_t b = (uint8_t)(value >> sh);
+		if (il == 0 && b == 0 && sh > 0) {
+			continue;
+		}
+		if (il == 0 && (b & 0x80)) {
+			iv[il++] = 0;
+		}
+		iv[il++] = b;
+	}
+	p[n++] = 0x30;
+	p[n++] = (uint8_t)(2 + klen + 2 + il);
+	p[n++] = 0x0c;
+	p[n++] = (uint8_t)klen;
+	memcpy(p + n, key, klen);
+	n += klen;
+	p[n++] = 0x02;
+	p[n++] = (uint8_t)il;
+	memcpy(p + n, iv, il);
+	return n + il;
+}
+
+/*
+ * Device state (selector 17): a DER SET of key/INTEGER pairs that libaks
+ * decode_extended_state reads: ss state, sls lock state (MKBGetDeviceLockState:
+ * 0 = unlocked), sb backoff, sfa failed attempts, sgs generation, sas
+ * assertions, sgpe grace period, srcd recovery countdown.
+ */
+static IOReturn
+sweet_aks_device_state(IOExternalMethodArguments *args)
+{
+	const struct {
+		const char *key;
+		uint32_t value;
+	} fields[] = {
+		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 3 }, { "sb", 0 }, { "sfa", 0 },
+		{ "sgs", 0 }, { "sas", sweet_aks_assert_count() }, { "sgpe", 0 }, { "srcd", 0 },
+	};
+	uint8_t buf[160];
+	uint32_t n = 2;
+	for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		n += pc_der_pair(buf + n, fields[i].key, fields[i].value);
+	}
+	buf[0] = 0x31;
+	buf[1] = (uint8_t)(n - 2);
+	return sweet_aks_struct_out(args, buf, n);
+}
+
+static uint32_t
+sweet_aks_struct_out_size(IOExternalMethodArguments *args)
+{
+	return args->structureOutputDescriptor != NULL ?
+	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+}
+
+extern "C" void
+sweet_aks_notify(void)
+{
+	if (gAKS != NULL) {
+		gAKS->messageClients(SWEET_AKS_MSG_STATUS);
+	}
+}
+
+/* ---- 1195: passcode-mode selectors (kern.sweet_passcode != 0) ---- */
+enum {
+	kAKSLockDevice       = 8,       /* aks_lock_device (32 = lock now) */
+	kAKSChangeSecret     = 15,      /* aks_change_secret(_se): 11 scalars */
+	kAKSGeneration       = 40,
+	kAKSVerifyPassword   = 42,      /* packed struct, item 0 = passcode */
+	kAKSLockDeviceNow    = 32,
+	kAKSChangeSecretEpilogue = 105,
+};
+#define SWEET_AKS_BAD_PASSCODE  ((IOReturn)0xe007c008)  /* MobileKeyBag -> -14; SEP status -8 */
+
+static IOReturn
+pc_ret(int e)
+{
+	switch (e) {
+	case 0:
+		return kIOReturnSuccess;
+	case EAUTH:
+		return SWEET_AKS_BAD_PASSCODE;
+	case EBUSY:
+		return kIOReturnNotPermitted;   /* backoff */
+	case EFAULT:
+	case EINVAL:
+		return kIOReturnBadArgument;
+	default:
+		return kIOReturnError;
+	}
+}
+
+static IOReturn
+pc_device_state(IOExternalMethodArguments *args, bool ext)
+{
+	uint32_t ss, sls, sfa, sb;
+	sweet_pc_aks_state(&ss, &sls, &sfa, &sb);
+	/*
+	 * 7 = InBioUnlock: unlocked by Touch ID, not yet confirmed (sweet_passcode.c, 1214). SpringBoardFoundation 27.3
+	 * -[SBFUserAuthenticationController _isInBioUnlockState] tests for it; without it a match on the passcode pad
+	 * unlocks the keybag and the pad stays up. Only the extended state (selector 35) says so.
+	 */
+	if (ext && sls == 0 && sweet_pc_bio_pending()) {
+		sls = 7;
+	}
+	const struct {
+		const char *key;
+		uint32_t value;
+	} fields[] = {
+		{ "ss", ss }, { "sls", sls }, { "sb", sb }, { "sfa", sfa },
+		{ "sgs", 0 }, { "sas", sweet_aks_assert_count() }, { "sgpe", 0 }, { "srcd", 0 },
+	};
+	uint8_t buf[160];
+	uint32_t n = 2;
+	for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		n += pc_der_pair(buf + n, fields[i].key, fields[i].value);
+	}
+	buf[0] = 0x31;
+	buf[1] = (uint8_t)(n - 2);
+	return sweet_aks_struct_out(args, buf, n);
+}
+
+/*
+ * aks_get_configuration (iOS 27.3 AppleKeyStore.framework 0x247e155a0) skips keys that are absent. Answered: cpg =
+ * passcode generation, cf = configuration flags (none). Not answered, as nothing here enforces them: grace period,
+ * maximum unlock attempts, escrow and recovery values.
+ */
+static IOReturn
+pc_configuration(IOExternalMethodArguments *args)
+{
+	uint8_t buf[48];
+	uint32_t n = 2;
+	n += pc_der_pair(buf + n, "cf", 0);
+	n += pc_der_pair(buf + n, "cpg", sweet_pc_generation());
+	buf[0] = 0x31;
+	buf[1] = (uint8_t)(n - 2);
+	return sweet_aks_struct_out(args, buf, n);
+}
+
+/* aks_pack_data: u32 count, then per item u32 len + data padded to 4. Item 0 = passcode. */
+static IOReturn
+pc_verify_packed(IOExternalMethodArguments *args)
+{
+	uint8_t buf[512];
+	uint32_t len;
+	if (args->structureInputDescriptor == NULL && args->structureInputSize == 0 && args->scalarInputCount >= 4) {
+		/* passcode19: iOS 27 passes the packed buffer by address (scalars 2, 3); see sweet_passcode.c */
+		if (args->scalarInput[3] > UINT32_MAX) {
+			return kIOReturnBadArgument;
+		}
+		return pc_ret(sweet_pc_verify_packed_user(args->scalarInput[2], (uint32_t)args->scalarInput[3]));
+	}
+	if (args->structureInputDescriptor != NULL) {
+		len = (uint32_t)args->structureInputDescriptor->getLength();
+		if (len > sizeof(buf) || args->structureInputDescriptor->prepare() != kIOReturnSuccess) {
+			return kIOReturnBadArgument;
+		}
+		args->structureInputDescriptor->readBytes(0, buf, len);
+		args->structureInputDescriptor->complete();
+	} else {
+		len = args->structureInputSize;
+		if (args->structureInput == NULL || len > sizeof(buf)) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(buf, args->structureInput, len);
+	}
+	IOReturn r = kIOReturnBadArgument;
+	uint32_t cnt, ilen;
+	if (len >= 8) {
+		memcpy(&cnt, buf, 4);
+		memcpy(&ilen, buf + 4, 4);
+		if (cnt >= 1 && ilen <= len - 8) {
+			r = pc_ret(sweet_pc_check_kbuf(buf + 8, ilen, 0));
+		}
+	}
+	bzero(buf, sizeof(buf));
+	return r;
+}
+
+/* true = handled here (ret set); false = take the existing switch. */
+static bool
+sweet_aks_pc(uint32_t selector, IOExternalMethodArguments *args, IOReturn *ret, bool *logall)
+{
+	uint32_t ns = args->scalarInputCount, no = args->scalarOutputCount;
+	const uint64_t *in = args->scalarInput;
+	*logall = true;
+	switch (selector) {
+	case kAKSGetLockState: {
+		uint32_t ss, sls, sfa, sb;
+		*logall = false;
+		if (no < 1) {
+			*ret = kIOReturnBadArgument;
+			return true;
+		}
+		sweet_pc_aks_state(&ss, &sls, &sfa, &sb);
+		args->scalarOutput[0] = ss;
+		args->scalarOutputCount = 1;
+		*ret = kIOReturnSuccess;
+		return true;
+	}
+	case kAKSGetDeviceState:
+	case kAKSGetExtDeviceState:
+	case kAKSGetInternalState:
+		*logall = false;
+		args->scalarOutputCount = 0;
+		*ret = pc_device_state(args, selector == kAKSGetExtDeviceState);
+		return true;
+	case kAKSGetConfiguration:
+		*logall = false;
+		if (ns < 1 || (in[0] != SWEET_AKS_SYSTEM_HANDLE && (int32_t)in[0] >= 0)) {
+			return false;   /* another bag: refused as before */
+		}
+		args->scalarOutputCount = 0;
+		*ret = pc_configuration(args);
+		return true;
+	case kAKSLockDevice:
+	case kAKSLockDeviceNow:
+		sweet_pc_lock();
+		args->scalarOutputCount = 0;
+		*ret = kIOReturnSuccess;
+		return true;
+	case kAKSUnlockDevice:
+		args->scalarOutputCount = 0;
+		if (ns >= 3 && in[2] == 0) {
+			/* no passcode: SpringBoard's _performNilPasscodeCheck confirms a Touch ID unlock */
+			int pending = 0, e = sweet_pc_bio_confirm(&pending);
+			if (e != ENOTSUP) {
+				*ret = pc_ret(e);
+				return true;
+			}
+		}
+		*ret = (ns >= 3 && in[2] <= UINT32_MAX) ? pc_ret(sweet_pc_check_user(in[1], (uint32_t)in[2], 1)) : kIOReturnBadArgument;
+		return true;
+	case kAKSUnlockBag:
+		if (ns < 3 || in[0] != SWEET_AKS_SYSTEM_HANDLE) {
+			return false;   /* other bags: as before */
+		}
+		args->scalarOutputCount = 0;
+		*ret = in[2] <= UINT32_MAX ? pc_ret(sweet_pc_check_user(in[1], (uint32_t)in[2], 0)) : kIOReturnBadArgument;
+		return true;
+	case kAKSChangeSecret:
+		if (ns < 7 || in[4] > UINT32_MAX || in[6] > UINT32_MAX) {
+			*ret = kIOReturnBadArgument;
+			return true;
+		}
+		*ret = pc_ret(sweet_pc_change_user(in[3], (uint32_t)in[4], in[5], (uint32_t)in[6]));
+		if (no >= 1) {
+			/*
+			 * passcode13 (iOS 27.2): keybagd changes a non-SE passcode "two phase": the output is the handle of
+			 * a temporary bag with the new secret, which it then commits and unloads; 0 is refused ("KBChange
+			 * SystemNonSeSecret: temp handle is invalid: 0" -> "Failed to set new passcode"). Any other handle
+			 * is accepted here (the bag selectors ignore handles).
+			 */
+			args->scalarOutput[0] = *ret == kIOReturnSuccess ? 0x51 : 0;
+			args->scalarOutputCount = 1;
+		}
+		return true;
+	case kAKSChangeSecretEpilogue:
+	case kAKSGeneration:
+		for (uint32_t i = 0; i < no; i++) {
+			args->scalarOutput[i] = 0;
+		}
+		*ret = kIOReturnSuccess;
+		return true;
+	case kAKSAssertHold:
+		/*
+		 * 1197: a lock assertion (aks_assert_hold) keeps an *unlocked* bag unlocked; real AKS refuses it while
+		 * the bag is locked. SpringBoard's grace-period assertion (SBFAuthenticationAssertionTracker ->
+		 * MKBDeviceLockAssertion, sel 26 type 2) right after aks_lock_device decides "authenticated": our
+		 * old blanket success meant the lock screen never asked. Locked -> refused; unlocked -> as before.
+		 */
+		if (!sweet_pc_locked()) {
+			return false;
+		}
+		args->scalarOutputCount = 0;
+		*ret = kIOReturnNotPermitted;
+		return true;
+	case kAKSAssertDrop:
+		return false;   /* as before, but logged every time in passcode mode */
+	case kAKSVerifyPassword:
+		args->scalarOutputCount = 0;
+		*ret = pc_verify_packed(args);
+		return true;
+	case kAKSSaveBag:
+		args->scalarOutputCount = 0;
+		*ret = sweet_aks_struct_out(args, "SWEETKB1", 8);
+		return true;
+	default:
+		*logall = false;
+		return false;
+	}
+}
+
+IOReturn
+AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+    __unused void *reference)
+{
+	IOReturn ret = kIOReturnSuccess;
+	uint32_t in_scalars = args->scalarInputCount;
+	uint32_t in_struct = args->structureInputDescriptor != NULL ?
+	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
+	uint32_t out_scalars = args->scalarOutputCount;
+	uint32_t out_struct = sweet_aks_struct_out_size(args);
+	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
+
+	bool logall = false;
+	bool pc = sweet_pc_mode() != 0 && sweet_aks_pc(selector, args, &ret, &logall);
+
+	if (!pc) switch (selector) {
+	case kAKSOpen:
+	case kAKSUnloadBag:
+	case kAKSSetSystem:
+	case kAKSUnlockDevice:
+	case kAKSUnlockBag:
+	case kAKSLockBag:
+		args->scalarOutputCount = 0;
+		break;
+	case kAKSAssertHold:
+		/*
+		 * iOS 27.3 AppleKeyStore.framework aks_assert_hold (0x247e16cf8):
+		 * [type, timeout, (int32_t)handle], 3 scalar inputs, 0 scalar outputs.
+		 */
+		assertHold(arg0);
+		args->scalarOutputCount = 0;
+		break;
+	case kAKSAssertDrop:
+		/*
+		 * iOS 27.3 AppleKeyStore.framework aks_assert_drop (0x247e16d8c):
+		 * [type, (int32_t)handle], 2 scalar inputs, 0 scalar outputs.
+		 */
+		assertDrop(arg0);
+		args->scalarOutputCount = 0;
+		break;
+	case kAKSAssertConsume:
+	case kAKSUnloadSessionBags:
+	case kAKSNotifyStateSet:
+		args->scalarOutputCount = 0;
+		break;
+	case kAKSOperation:
+		/*
+		 * iOS 27.3 AppleKeyStore.framework _aks_operation (0x247e160a8):
+		 * SIK ops (attest/collection/status) pass [handle] + DER dict (up to 0x8000 B).
+		 * Explicitly unsupported here: never fabricate SEP-backed key material.
+		 */
+		args->scalarOutputCount = 0;
+		ret = kIOReturnUnsupported;
+		break;
+	case kAKSGetSystem:
+		if (out_scalars < 1) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		args->scalarOutput[0] = SWEET_AKS_SYSTEM_HANDLE;
+		args->scalarOutputCount = 1;
+		break;
+	case kAKSGetLockState:
+		if (out_scalars < 1) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		args->scalarOutput[0] = SWEET_AKS_LOCK_STATE;
+		args->scalarOutputCount = 1;
+		break;
+	case kAKSNotifyStateIsSet:
+	case kAKSSeSupportInRmIsSet:
+		/* Nothing set / no SE in Recovery Mode: answer 0. */
+		if (out_scalars < 1) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		args->scalarOutput[0] = 0;
+		args->scalarOutputCount = 1;
+		break;
+	case kAKSGetDeviceState:
+	case kAKSGetExtDeviceState:
+	case kAKSGetInternalState:
+		args->scalarOutputCount = 0;
+		ret = sweet_aks_device_state(args);
+		break;
+	case kAKSGetConfiguration:
+		if (in_scalars < 1 || (arg0 != SWEET_AKS_SYSTEM_HANDLE && (int32_t)arg0 >= 0)) {
+			ret = kIOReturnUnsupported;
+			break;
+		}
+		args->scalarOutputCount = 0;
+		ret = pc_configuration(args);
+		break;
+	/*
+	 * (from HackiOS, via ios-flame 0123) kAKSWrapKey / kAKSUnwrapKey: securityd wraps each keychain item's key with
+	 * its protection class before storing it. No SEP, no secret: a mark, the class and the key
+	 * mixed with a fixed pattern, 8 bytes longer like AES key wrap. Without them no keychain item
+	 * (wifid's network passwords among them) could be stored.
+	 */
+	case kAKSWrapKey: {
+		uint8_t wrapped[8 + 64];
+		size_t len = args->structureInputSize;
+		if (args->structureInput == NULL || len == 0 || len > 64 || in_scalars < 2) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		memcpy(wrapped, "HKwr", 4);
+		wrapped[4] = (uint8_t)args->scalarInput[1];
+		wrapped[5] = wrapped[6] = wrapped[7] = 0;
+		memcpy(wrapped + 8, args->structureInput, len);
+		for (size_t i = 0; i < len; i++) {
+			wrapped[8 + i] ^= (uint8_t)(0x5a + 37 * i);
+		}
+		if (out_scalars >= 1) {
+			args->scalarOutput[0] = args->scalarInput[1];
+			args->scalarOutputCount = 1;
+		}
+		ret = sweet_aks_struct_out(args, wrapped, (uint32_t)(8 + len));
+		break;
+	}
+	case kAKSUnwrapKey: {
+		uint8_t key[64];
+		const uint8_t *w = (const uint8_t *)args->structureInput;
+		size_t len = args->structureInputSize;
+		if (w == NULL || len <= 8 || len > 8 + sizeof(key) || memcmp(w, "HKwr", 4) != 0) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		memcpy(key, w + 8, len - 8);
+		for (size_t i = 0; i < len - 8; i++) {
+			key[i] ^= (uint8_t)(0x5a + 37 * i);
+		}
+		args->scalarOutputCount = 0;
+		ret = sweet_aks_struct_out(args, key, (uint32_t)(len - 8));
+		break;
+	}
+	default:
+		ret = kIOReturnUnsupported;
+		break;
+	}
+
+	static uint32_t logged[256];            /* a few lines per selector (iOS 27 selectors reach >= 142) */
+	if (logall || selector >= 256 || logged[selector]++ < 5) {
+		char name[32];
+		proc_selfname(name, sizeof(name));
+		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+		    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
+	}
+	return ret;
+}
+#endif /* SWEET */

@@ -23,7 +23,7 @@ static int avail(void)   /* MB of the kernel's GPU pool free: this port's curren
 {
 	int v = 0;
 	size_t n = sizeof v;
-	return sysctlbyname("kern.sweet_gpu_pool_avail_mb", &v, &n, NULL, 0) == 0 ? v : 0;
+	return sysctlbyname("nami.gpu.pool_avail_mb", &v, &n, NULL, 0) == 0 ? v : 0;
 }
 static void *watch(void *a)
 {
@@ -56,7 +56,7 @@ static CGImageRef picture(void)
 int main(int argc, char **argv)
 {
 	int rounds = argc > 1 ? atoi(argv[1]) : 1;
-	setprogname(getenv("VISIONTEST_NAME") ?: "Calculator");   /* a name HakiosMetal shows the device to (HM_SHOWN) */
+	setprogname(getenv("VISIONTEST_NAME") ?: "Calculator");   /* a name NamiMetal shows the device to (HM_SHOWN) */
 	@autoreleasepool {
 		/* this driver, not the installed one: Metal asks the runtime for the class by name, the first image with it answers */
 		if (getenv("VISIONTEST_BUNDLE") && ![[NSBundle bundleWithPath:@(getenv("VISIONTEST_BUNDLE"))] load]) return fprintf(stderr, "no bundle\n"), 1;

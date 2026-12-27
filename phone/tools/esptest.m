@@ -71,7 +71,7 @@ int main(int argc, char **argv)
 	@autoreleasepool {
 		if (argc < 2) return 2;
 		setlinebuf(stdout);
-		setprogname("Calculator");   /* a name HakiosMetal shows the device to (HM_SHOWN) */
+		setprogname("Calculator");   /* a name NamiMetal shows the device to (HM_SHOWN) */
 		void *h = dlopen("/System/Library/PrivateFrameworks/Espresso.framework/Espresso", RTLD_NOW);
 #define SYM(v, n) if (!(*(void **)&v = dlsym(h, n))) printf("no %s\n", n)
 		SYM(create_context, "espresso_create_context"); SYM(create_plan, "espresso_create_plan"); SYM(add_network, "espresso_plan_add_network");

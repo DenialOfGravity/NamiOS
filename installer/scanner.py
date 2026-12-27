@@ -463,7 +463,7 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
 
 
 def detect_local_oss_checkout(repo_root: Path = REPO_ROOT, pf27_dir: Path | None = None) -> DetectedArtifact | None:
-    """Detect whether this machine already has a local ios27-redfin repo + built OSS artifacts."""
+    """Detect whether this machine already has a local NamiOS repo + built OSS artifacts."""
     from .oss_pack import discover_local_oss_sources
 
     pf = pf27_dir or default_pf27_dir()
@@ -647,7 +647,7 @@ def scan_inputs(
                 if spec.id == "oss_bundle":
                     k = items[0].kind
                     note = (
-                        "Using local ios27-redfin build artifacts"
+                        "Using local NamiOS build artifacts"
                         if k == "oss_local"
                         else f"Using prebuilt open-source pack ({items[0].details.get('git_sha', 'verified')})"
                     )

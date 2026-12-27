@@ -21,7 +21,7 @@ While the phone sleeps unplugged on Wi-Fi, received Wi-Fi frames end almost ever
 r27-pwr22-3, mean sleep about 0.6 s; with Wi-Fi masked as a wake source it stayed asleep 100 % of the window).
 
 PWR-22 added a filter that the Wi-Fi firmware applies during system sleep only. It is **merged and on by default
-(7) without a measurement of what it does**. `kern.sweet_wlan_sleep_filter` is a bit mask:
+(7) without a measurement of what it does**. `nami.net.wlan_sleep_filter` is a bit mask:
 
 | Bit | Drops in the firmware while asleep |
 |---|---|
@@ -53,13 +53,13 @@ Know whether 0, 3 or 7 gives the longest sleep on the owner's network, and make 
    owner to leave the phone alone. On the cable, joined to Wi-Fi, up for more than 5 min, no other lease
    (`pa27 holder`). Note `kern.uuid` (`pa27 snap`).
 2. Prove that it sleeps at all, before any long run: `pa27 sleep`, wait for "asleep", then
-   `pa27 sh '/var/local/bin/sctl kern.sweet_sleep_on_ac 25'`, wait 30 s, and read `kern.sweet_syssleep_stats`.
+   `pa27 sh '/var/local/bin/sctl nami.sched.sleep_on_ac 25'`, wait 30 s, and read `nami.sched.syssleep_stats`.
    `sleeps=` must have gone up. If not, read the klog for what held it off ("SWEET SYSSLEEP", "sleep-blank off" = the
    screen came on) and `skip=`; do not go on to step 3.
 3. Run the comparison, about 7 min, from `~/wt27/PWR-24` with the screen still off:
 
    ```
-   PA_ACTOR=PWR-24/<you> python3 tools/agent/sleep-ab.py <UUID8> kern.sweet_wlan_sleep_filter --task PWR-24 \
+   PA_ACTOR=PWR-24/<you> python3 tools/agent/sleep-ab.py <UUID8> nami.net.wlan_sleep_filter --task PWR-24 \
        --order 07300370 --secs 30 --mask 31 --out ~/ios27-redfin-data/pwr24-filter-1
    ```
 
@@ -70,13 +70,13 @@ Know whether 0, 3 or 7 gives the longest sleep on the owner's network, and make 
 4. Check that the filter does not cut the phone off, with the value that won: start a 60 s sleep, ping the phone's
    Wi-Fi address from the PC (it must answer), and after waking look for a disassociate/rejoin in the klog and load a
    page. An ARP request for our address must still get through (bit 1 lets ARP pass).
-5. Set the default (`sw_slp_filter` in `xnu/src/bsd/dev/sweet_wlan.c`). **If 7 is not clearly better than 0, the
+5. Set the default (`sw_slp_filter` in `xnu/src/bsd/dev/nami/qcom/sweet_wlan.c`). **If 7 is not clearly better than 0, the
    default becomes 0.** Boot, merge as AGENTS.md says, record the wifi learning.
 6. If frames addressed to us (TCP/UDP 443, neighbour solicitations) are what remains, that is not this filter's job:
    write the counts into PWR-03 (ARP/NS offload, multicast list, WoW) and stop here.
 
 Left over from PWR-22, only if the runs happen to show them; do not chase them: sleep after a modem wake; the cellular
-keep-alive comparison (`kern.sweet_pdp_keep_sleep`); the Wi-Fi scan stall after wake; whether a call or SMS wakes the
+keep-alive comparison (`nami.net.pdp_keep_sleep`); the Wi-Fi scan stall after wake; whether a call or SMS wakes the
 phone (the owner cannot get a call right now).
 
 ## Done when
@@ -87,10 +87,10 @@ phone (the owner cannot get a call right now).
 
 ## Stop and report if
 
-- The phone does not answer after a window. `kern.sweet_sleep_on_ac=N` ends by itself after N s; never set it to 1
+- The phone does not answer after a window. `nami.sched.sleep_on_ac=N` ends by itself after N s; never set it to 1
   (that lasts until reset and made the phone unreachable for 40 min on 2026-12-23).
 - Wi-Fi drops off the network after a sleep, or the driver logs an error for the filter commands (`err` in
-  `kern.sweet_wlan_wakes`): set the filter to 0 and report.
+  `nami.net.wlan_wakes`): set the filter to 0 and report.
 - Never use `pa27 state revert all`: other sessions have temp entries on the phone. Revert by key.
 
 ## Result log

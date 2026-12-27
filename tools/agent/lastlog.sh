@@ -1,8 +1,8 @@
 #!/bin/bash
 pa() { "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
 # lastlog.sh [--current] [--lines N]: the previous boot's klog from the reset-surviving copy in the alt_ramoops
-# carve-out (xnu 1311 stall-det, LASTLOG: 0xb8241000, two 2 MB slots, bsd/dev/sweet_ufs.c).
-# The running kernel names the previous slot in kern.sweet_lastlog; this reads its header and ring from
+# carve-out (xnu 1311 stall-det, LASTLOG: 0xb8241000, two 2 MB slots, bsd/dev/nami/qcom/sweet_ufs.c).
+# The running kernel names the previous slot in nami.ufs.lastlog; this reads its header and ring from
 # /dev/pmem via SSH /var/local/bin/pmem-dump (as klog.py), unwraps it and writes
 # logs/lastlog-<date>.txt, then prints the last N (60) lines and every "SWEET STALL" line.
 # --current: this boot's slot instead (checks that lines land in the copy).
@@ -19,12 +19,12 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-desc=$(pa sh '/var/local/bin/sctl kern.sweet_lastlog' 2>/dev/null | tr -d '\r')
-[ -n "$desc" ] || { echo "lastlog: no kern.sweet_lastlog (phone down or kernel before 1311)"; exit 1; }
+desc=$(pa sh '/var/local/bin/sctl nami.ufs.lastlog' 2>/dev/null | tr -d '\r')
+[ -n "$desc" ] || { echo "lastlog: no nami.ufs.lastlog (phone down or kernel before 1311)"; exit 1; }
 echo "$desc"
 out=$P/logs/lastlog-$(date +%Y%m%d-%H%M%S)$([ $which = cur ] && echo -current).txt
 if [ "$which" = prev ] && printf '%s' "$desc" | grep -q 'ufs crash #'; then
-	pa sh '/var/local/bin/sctl kern.sweet_lastlog_text' 2>/dev/null | sed '1s/^kern\.sweet_lastlog_text: //' > "$out"
+	pa sh '/var/local/bin/sctl nami.ufs.lastlog_text' 2>/dev/null | sed '1s/^nami\.ufs\.lastlog_text: //' > "$out"
 	python3 - "$out" "$lines" <<'PY'
 import sys
 out, nlines = sys.argv[1], int(sys.argv[2])

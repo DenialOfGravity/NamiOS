@@ -80,12 +80,12 @@ static int64_t result_to_give(void)
 	return v;
 }
 
-/* NET-06: query kernel BT bridge readiness via kern.sweet_bt_ready first; fall back to btd-bridge.pid for userland btd */
+/* NET-06: query kernel BT bridge readiness via nami.net.bt_ready first; fall back to btd-bridge.pid for userland btd */
 static int btd_ready(void)
 {
 	int kready = 0;
 	size_t sz = sizeof(kready);
-	if (sysctlbyname("kern.sweet_bt_ready", &kready, &sz, NULL, 0) == 0)
+	if (sysctlbyname("nami.net.bt_ready", &kready, &sz, NULL, 0) == 0)
 		return kready == 1;
 	FILE *f = fopen(BTD_READY, "r");
 	int pid = 0;

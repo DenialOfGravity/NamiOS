@@ -253,3 +253,32 @@ Evidence: secret-scan.py:20-34 FORBIDDEN_PATH_RE; build.sh/xnu.sh overlay only u
 Google Pixel 5 factory image (redfin-up1a.231105.001.b2-factory-*.zip) packs radio-redfin-*.img with a 140-byte FBPK v1 header (80 B pack header + 60 B entry header for 'modem') directly before the raw FAT modem image (::/image/modem.* and ::/image/modem_pr/so/*.mbn), while inner image-redfin-*.zip holds a raw (non-sparse) ext4 vendor.img containing all other SM7250 firmware (/firmware: GPU, ADSP, CS35L41, BT, WLAN, IPA, Venus, CAMERA_ICP, fpctzappfingerprint), VoLTE MCFG (/rfs/msm/mpss/readonly/vendor/mbn/mcfg_sw), and Hexagon sensors/ACDB/DSP (/etc/sensors, /etc/acdbdata, /dsp/adsp); all extract rootlessly via FBPK offset + mtools mcopy + debugfs rdump, leaving only per-device rmtfs (modemst1/2/fsg/fsc) and /persist calibration to pull from the phone.
 Evidence: inspected ~/redfin27-work/redfin-up1a.231105.001.b2-factory-4e5a2679.zip, radio.img (153424012 B vs modem.fat 153423872 B, FAT boot sector at offset 140), vendor.img ext4 magic 0xef53 + debugfs/mdir; task/INS-01 81d66be
 - CONTRADICTED 2026-12-25 02:34 by INS-01/antigravity on r27-sys04-2 (269C6FC5): Refines tooling L62: the 140-byte FBPK v1 header before the raw FAT modem image in Pixel 5 radio-redfin-*.img is 84 B pack header (<4sI68sII: magic, ver=1, 68-byte version_str, num_entries at +0x4c, total_size at +0x50) + 56 B entry header (<I36sQII: type=1, 36-byte name 'modem', u64 size, u32 next_offset, u32 crc32), not 80 B + 60 B.
+
+### L63 · 2026-12-26 12:26 · INS-02/antigravity · r27-staged-1 (F6541C6D) · observed
+In installer/builder.py, _record_fixed_tree_manifest() ran after _inst_dir and overwrote private/var/local/hmetal/cache mode from 01777 back to 0755, and TWRP /sbin/sh lacks pipefail so unzip | gzip | dd silently masked corrupt chunk failures unless exit codes and chunks.tsv SHA-256s are checked explicitly.
+Evidence: installer/builder.py + installer/twrp.py + pytest installer/tests/test_installer.py (15/15 passed) in 27aa76b
+
+### L64 · 2026-12-26 12:26 · AGT-11/antigravity · r27-staged-1 (F6541C6D) · observed
+tools/mcp/server.py fs_write/fs_edit/fs_manage previously bypassed _bash_guard().check_edit() and protected-dir checks and _check_safe_shell() omitted cwd_path; in tools/agent/pa, pa_framecap trap RETURN never fired on SIGINT/SIGTERM and _framecap_on_exit must save/restore exit code before cap_done.
+Evidence: tools/mcp/server.py + tools/agent/pa + pytest (61/61 passed) in e6d3786
+
+### L65 · 2026-12-26 17:55 · SYS-10/antigravity · r27-sys10-5 (FF1E58CF) · observed
+tools/agent/sweetstate.sh must check sctl nami.board.codename once and run sweetstate -S nami. (not both -S nami. and -S kern.sweet_), otherwise NamiOS kernels emit a spurious E 'no sysctl under kern.sweet_' and duplicate process/map dumps; phone/tools/sweetstate.c interesting() must include strstr(path, "Nami") so -M reports NamiMetal.bundle mappings; tools/agent/track.py now scans both tasks/*.md and tasks/archive/*.md so closed done tasks can live in tasks/archive/ without breaking pa27 tasks, pa27 index, or task ID collision checks.
+Evidence: Phase 4 live pa27 state diff on r27-sys10-5 (FF1E58CF, 0 boot/missing/sysctl/dump drift across 25 nami.* [sysctl_expect] keys) and 47/47 tools/agent unit tests passing
+
+### L66 · 2026-12-26 18:58 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+state apply cannot install files on ios27-redfin: its agent transport's put still sends the 'files put' action, which answers 'flame-files.py is retired', yet it goes on to restart the processes the entries name. Install with pa27 put LOCAL REMOTE [MODE] (no --temp: that word would be taken as the MODE and a setuid bit is lost), then edit the manifest and drop the override with state promote.
+Evidence: SYS-10 2026-12-26: state apply --manifest of 10 entries, 13 of 13 puts FAILED, 4 processes restarted; tools/agent/pa pa_put()
+
+### L67 · 2026-12-26 19:18 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+Most nami.* switches are declared with SYSCTL_*(_nami_<sub>, OID_AUTO, leaf, ...), but 27 nami.net.* ones come from the QINT()/QUINT() macros in sweet_qmux.c, so a search for OID_AUTO misses them and calls a live switch missing. tools/agent/nami-names.tsv holds the full old-to-new table; test_nami_names.py checks it against both forms and fails when a switch or file in it is renamed or removed, so update the table in the same commit.
+Evidence: tools/agent/test_nami_names.py test_table_is_true on 7c636efd; git grep 'QINT(' xnu/src/bsd/dev/nami/core/sweet_qmux.c
+- CONTRADICTED 2026-12-26 19:18 by SYS-10/claude on r27-sys10-7 (94AF8382): miscounted: 26 switches, and only QINT() exists; see L68, the rest is the same
+
+### L68 · 2026-12-26 19:18 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+26 nami.net.* switches are declared by the QINT() macro in sweet_qmux.c, not by a visible SYSCTL_*(_nami_<sub>, OID_AUTO, leaf, ...) line, so a search for OID_AUTO misses them and calls a live switch missing; every other nami.* switch has that line. tools/agent/nami-names.tsv holds the full old-to-new table; test_nami_names.py checks it against both forms and fails when a switch or file in it is renamed or removed, so update the table in the same commit.
+Evidence: git grep 'QINT(' main -- xnu/src/bsd/dev/nami/core/sweet_qmux.c (26 uses and the #define); test_table_is_true on 7c636efd
+
+### L69 · 2026-12-26 19:40 · SYS-10/claude · r27-usr19-1 (0907B69D) · observed
+`pa27 state promote KEY --manifest FILE` parses and re-serialises the whole manifest: it moves sections ([flashed]), drops or rewrites comments and gives a diff of hundreds of lines for one entry. Edit the entry by hand in state/redfin.toml and run promote against a throwaway copy: that drops the temp-override record and leaves the manifest readable. The same trick clears the records of files deleted on purpose; otherwise a later `state revert` acts on them (it restores REMOTE.st-prev or the manifest's version).
+Evidence: SYS-10 2026-12-26: promote of dsc-alt/launchd.plist and hmbench rewrote state/redfin.toml, parsed content equal to the hand edit; 7 records of deleted files dropped with a throwaway manifest

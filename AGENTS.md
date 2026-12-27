@@ -1,4 +1,4 @@
-# Working on ios27-redfin (Pixel 5, iOS 27.3 on xnu-12377.121.6)
+# Working on NamiOS (iOS 27.3 on the Pixel 5 `redfin`, xnu-12377.121.6)
 
 Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the iOS 27.3 (`24C69`,
 `iPhone12,3` / `D421AP`) Pixel 5 bring-up. Keep `~/ios-redfin` (iOS 16.7.16) untouched and separate.
@@ -47,7 +47,7 @@ Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the 
   reads files on the PC, when your own tools do the job faster or with less output. What matters is the concept:
   - The code running on the phone is often not the code in your checkout: the kernel, the Metal driver and each daemon
     can come from different commits. Know which commit you are reading before you trust a line number or a default.
-  - `ctx27 running` lists those commits and `ctx27 sysctl` the `kern.sweet_*` switches; both are slow to work out by hand.
+  - `ctx27 running` lists those commits and `ctx27 sysctl` the `nami.*` switches; both are slow to work out by hand.
   - This freedom is for reading only. Anything that touches the phone, shared state, locks, checkpoints or learnings
     still goes through `pa27`, even when a raw command would be quicker.
 - **External reference trees** live outside git in `~/ref/` (`relish-xnu-sm8150`, `ios-guacamole`,
@@ -59,6 +59,45 @@ Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the 
   `~/.config/ios27-redfin/env`; never inherit `~/ios-redfin`'s `iOS_Pixel5` `$PF`) and local builds use
   `~/redfin27-build` (reusing `~/redfin-build/toolchain` if present). Windows USB interop (`fastboot.exe`,
   `adb.exe`, `usbipd.exe`) is handled internally by `pa27` / `phone-agent.sh`.
+
+## NamiOS names and architecture
+
+The project was `ios27-redfin` and is now **NamiOS** (`SYS-10`, 26 December 2026). Use the new names in code, commits,
+tasks, checkpoints and learnings. Design and layers: `docs/namios-architecture.md`.
+
+**Look a name up, never guess it:** `pa27 names NAME` (either way), `pa27 names --check [FILE...]` (old names left),
+`pa27 names --rewrite FILE...` (replaces them; read the diff). `pa27 learnings` prints `[now NEW]` after old names.
+
+| What | Name | Where |
+|---|---|---|
+| Kernel switches | `nami.<sub>.<leaf>`, `<sub>` = `board gpu display power sched ufs usb net audio cam input sec debug` (Bluetooth, cellular and GNSS are `net`; torch and video are `cam`). Nothing new under `kern.*` | nodes in `core/nami_sysctl.{c,h}`: `SYSCTL_INT(_nami_gpu, OID_AUTO, leaf, ...)` |
+| IOKit classes | `Nami*`, except classes iOS looks up by an Apple name (`AppleCLCD`, `IOAcceleratorES`) | `xnu/src/iokit/Kernel/arm/nami/` |
+| Drivers | new files `nami_*.c` / `Nami*.cpp` | `xnu/src/bsd/dev/nami/{core,qcom,periph}/`, `xnu/src/osfmk/platform/nami/` |
+| Kernel guard | `#if defined(ARM64_BOARD_CONFIG_NAMI)` in new code (`..._SWEET` is defined with it and stays in old code) | |
+| Kernel build | `MACHINE_CONFIG=NAMI`, `MASTER.arm64.nami.MacOSX`, `kernel.{development,release}.nami` | |
+| Metal driver | `NamiMetal.bundle`, class `NamiMetalDevice`; the only driver, with no fallback | `metal/` (`core include plugin compiler transport tests bench tools`) |
+| On the phone | `namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib` | `phone/` |
+| Device facts | addresses, IRQs, memory map, default boot-args | `devices/<codename>/device.toml`, then `tools/gen-board.py`; never hardcoded in a driver |
+
+**Which layer new kernel code belongs to:** `core/` = works on any phone (iOS compatibility, APFS, services iOS expects);
+`qcom/` = a block of the Qualcomm chip; `periph/` = a separate chip on the board (charger, amplifier, NFC, touch);
+`devices/<codename>/` = data only. Pixel 5 numbers in `core/` are a bug.
+
+**Old names that are still right** (do not "fix" them, and do not copy them into new names):
+- existing source files and C symbols (`sweet_gpu.c`, `SweetSurface.cpp`, `phone/sweetctl/sweetctl.c`, `sweet_*()`), klog tags
+  (`SWEET ...`, `HakiosMetal[...]`, which tools parse), boot-args (`sweetmtl=`, `sweetdsc=`), shims (`sweet_*_shim.dylib`), the
+  tools `sweetmon`, `sweettrace` and `sweetstate`, and the phone folder `/var/local/sweetctl/`;
+- `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class, until `SYS-04` merges: its video plug-ins read them;
+- the Metal core's `hakios-metal` library, `HAKIOS_METAL_*` and `HM_*` settings, and attribution in `CREDITS.md` and `metal/NOTICE`;
+- this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`, `~/wt27/`, `pa27`,
+  `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.
+
+**Records keep the names of their day:** learnings, result logs, `tasks/archive/` and dated reports. Translate what you
+take from them with `pa27 names`. Line numbers in a brief belong to the commit it names, not to `main`.
+
+**A branch from before the rename** (`pa27 start` says so): merge `main` into it before you go on. Git follows the moved
+files; then run `pa27 names --rewrite` on the files the branch changed, and give its new switches and classes `nami` names.
+Its old kernel answers only to the old switch names, which `pa27` no longer reads.
 
 ## Task, Learnings & Session Workflow
 
@@ -97,8 +136,8 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   ~/wt27/<ID> && git branch -d task/<ID>`).
 - **Visual checks** (task row `Visual check = yes`): with UBWC scanout on (the default) `pa27 shot` has iOS draw the
   screen again: fine for what an app or the UI shows, blind to display-side faults and to damage in the frame the
-  panel really got. Display and GPU work: turn UBWC scanout off (`kern.sweet_ubwc_disp` 0 and
-  `sweetctl kill backboardd`), use `pa27 shot --panel`, and turn it back on when done; never benchmark with it off.
+  panel really got. Display and GPU work: turn UBWC scanout off (`nami.display.ubwc_disp` 0 and
+  `namictl kill backboardd`), use `pa27 shot --panel`, and turn it back on when done; never benchmark with it off.
 - **Close out every session with what you learned.** A checkpoint with `--state done|paused|blocked` is refused unless
   the task wrote a learning (or a `--contradict`) since its last close-out. Before you stop, ask: what did I not know
   when I started that the next session would otherwise rediscover? Record it. If there truly was nothing (a docs-only
@@ -182,6 +221,7 @@ and `~/redfin-work/ipsw-27.3/` (keep all binaries, decompiled output, and caches
 - `docs/learnings/INDEX.md` — live topic index of hard-won iOS 27.3 bring-up hints (`pa27 learnings`);
   `docs/learnings/README.md` — what a learning is; `docs/learnings/ios16/` — read-only iOS 16.7 mirror
   (`tools/agent/mirror-ios16-learnings.py`)
+- `docs/namios-architecture.md` — NamiOS layers, naming and porting to other phones
 - `docs/ios27-bringup.md` — iOS 27.3 vs 16.7 gap analysis and architecture notes
 - `devices/redfin/device.conf` — subsystem status table
 - `tasks/INDEX.md` — active bring-up roadmap and task list

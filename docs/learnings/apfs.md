@@ -43,3 +43,15 @@ Evidence: disassembly notes ~/redfin27-work/re/apfs/ANALYSIS.md; r27-cpu01-2 (3F
 ### L10 · 2026-12-23 13:41 · CPU-01/claude · r27-cpu01-2 (3F1DE764) · observed
 rw_push_cb walks every resident page of every file with a vnode at each age commit (about 245 ms a walk with ~17000 files); a file whose pages were all pushed and that is not mapped writable cannot have a dirty page until apfs_rw_write, a mapping or a page-in-for-write marks it, so skipping known-clean files (kern.apfs_push_mode 1) cuts a walk to about 78 ms. What is left is files mapped writable, which are always walked. Mode 2 walks all and counts what mode 1 would have missed.
 Evidence: r27-cpu01-1 (7EF4C4A8): mode 2 missed 0 of 57208 pushes over 83 walks; mode 0 245/244 ms, mode 1 77/79 ms a walk; pushck 60 files rewritten by pwrite and mmap after commits, intact after reset in mode 1 (cpu01-1) and in push 1 + fsync 1 (cpu01-2)
+
+### L11 · 2026-12-26 12:26 · FS-08/antigravity · r27-staged-1 (F6541C6D) · observed
+In xnu/src/bsd/miscfs/apfs/apfs_rw.c, per-vnode n_io_lock serializes concurrent VNOP_WRITE (O_APPEND) and size-changing VNOP_SETATTR (ubc_setsize + apfs_fs_truncate) using acyclic lock order n_io_lock -> UBC -> rm_lock; n_io_lock must never be acquired in pagein, pageout, blockmap, or rw_push_cb.
+Evidence: r27-staged-1 (1d91c32): 2x200 concurrent O_APPEND produced exact 400 lines / 4000 bytes, truncate 0, 0 APFS errors
+
+### L12 · 2026-12-26 12:26 · KRN-19/antigravity · r27-staged-1 (F6541C6D) · observed
+In apfs_rw_unmount(), calling vflush() before stopping and joining rw_committer deadlocked Wi-Fi to-fastboot / sweetctl reboot because rw_commit() still called vnode_iterate/rw_push_cb during vfs_shutdown_in_progress(); stopping rw_committer first and guarding rw_commit() avoids the unmount stall.
+Evidence: xnu/src/bsd/miscfs/apfs/apfs_rw.c (1d91c32)
+
+### L13 · 2026-12-26 23:13 · PWR-27/claude · r27-pwr27-1 (D881C646) · observed
+Which files a commit must push (kern.apfs_push_mode 3, bsd/miscfs/apfs/apfs_rw.c): each regular file that is not n_clean, or is mapped writable, sits on the mount's rm_dirty_nodes list, and rw_push_listed walks only that. The older mode 1 skipped clean files' pages but vnode_iterate still took and dropped an iocount on every vnode (~46000 after hours of use), which was most of its cost. A file leaves the list only after a push with nothing dirtied meanwhile; reclaim removes the node before the vnode can go. About 650 files stay listed for good because they are mapped writable. Proofs: mode 4 looks for unlisted dirty files, mode 2 for dirty pages in files taken for clean; both count 'missed' in kern.apfs_push_stats.
+Evidence: r27-pwr27-1 (D881C646): mode 4 missed 0 of 628482 at boot with churn, mode 2 after mode 3 missed 0; same-boot legs with churn mode 1 140.8/142.6 ms a walk, mode 3 31.3/11.1 ms, ~650 files pushed in each

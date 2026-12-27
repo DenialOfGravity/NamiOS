@@ -22,7 +22,7 @@ host_stats() {
 	echo "$i rx_err $(cat /sys/class/net/$i/statistics/rx_errors) rx_over $(cat /sys/class/net/$i/statistics/rx_over_errors) rx_drop $(cat /sys/class/net/$i/statistics/rx_dropped) rx_pk $(cat /sys/class/net/$i/statistics/rx_packets)"
 }
 phone_state() {	# $1 = link, $2 = file
-	PA_LINK=$1 timeout 25 pa sh 'sctl kern.sweet_usb_state; sctl -a 2>/dev/null | grep -E "sweet_usb_(tx_|stuck|rearms|resets|autore|reattach|wdtx|txbatch|poll_us)"; sctl kern.sweet_netlog_stats' >"$2" 2>&1
+	PA_LINK=$1 timeout 25 pa sh 'sctl nami.usb.state; sctl -a 2>/dev/null | grep -E "sweet_usb_(tx_|stuck|rearms|resets|autore|reattach|wdtx|txbatch|poll_us)"; sctl nami.usb.netlog_stats' >"$2" 2>&1
 }
 
 log "run $RUN: $N x $MB MB from $SRC, stall after ${STALL_S}s without growth, give up after ${GIVEUP_S}s; PMEM=${PMEM:-0}"
@@ -89,7 +89,7 @@ for i in $(seq 1 "$N"); do
 		for w in $(seq 1 60); do usb_ok && break; sleep 1; done
 		if usb_ok; then log "USB back after ${w}s"
 		elif [ "${MANUAL:-0}" = 1 ]; then
-			log "still down: soft reattach over Wi-Fi"; PA_LINK=wifi timeout 40 pa sh 'sctl kern.sweet_usb_reattach 1' >>"$LOG" 2>&1
+			log "still down: soft reattach over Wi-Fi"; PA_LINK=wifi timeout 40 pa sh 'sctl nami.usb.reattach 1' >>"$LOG" 2>&1
 			for w in $(seq 1 40); do usb_ok && break; sleep 1; done; usb_ok && log "USB back after manual reattach" || { log "USB still down: stopping"; break; }
 		else log "USB still down: stopping (MANUAL=1 to reattach over Wi-Fi and go on)"; break; fi
 	fi

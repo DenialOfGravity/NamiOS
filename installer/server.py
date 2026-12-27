@@ -1,4 +1,4 @@
-"""Local HTTP + SSE Web UI server for the ios27-redfin installer.
+"""Local HTTP + SSE Web UI server for the NamiOS installer.
 
 Zero external dependencies (pure Python stdlib http.server + ThreadingHTTPServer):
   - Binds strictly to 127.0.0.1 with per-session CSRF token protection.
@@ -519,7 +519,7 @@ def make_handler(state: InstallerAppState):
                     return
 
                 if path == "/api/pack-oss":
-                    out_name = str(body.get("filename") or f"ios27-redfin-oss-{time.strftime('%Y%m%d')}.tar.gz")
+                    out_name = str(body.get("filename") or f"namios-oss-{time.strftime('%Y%m%d')}.tar.gz")
                     out_path = state.output_dir / Path(out_name).name
                     state.jobs.start(
                         "pack-oss",
@@ -565,9 +565,12 @@ def create_server(
     return httpd, state
 
 
+DEFAULT_PORT = 8766  # 8765 is used by sweetmon collector on localhost
+
+
 def serve_ui(
     host: str = "127.0.0.1",
-    port: int = 8765,
+    port: int = DEFAULT_PORT,
     inputs_dir: Path | None = None,
     output_dir: Path | None = None,
     work_dir: Path | None = None,
@@ -587,7 +590,7 @@ def serve_ui(
     )
     actual_host, actual_port = httpd.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"
-    print(f"ios27-redfin Installer Web UI running at {url}")
+    print(f"NamiOS Installer Web UI running at {url}")
     print("Press Ctrl+C to stop.")
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

@@ -34,7 +34,7 @@ mkdir -p "$W/sysctl" "$W/fakebin"
 cat > "$W/fakebin/sctl" <<EOF2
 #!/bin/bash
 d="$W/sysctl"
-case \$1 in kern.sweet_usb_poll_us|kern.sweet_usb_txbatch|kern.sweet_usb_tx_frames|kern.sweet_usb_tx_xfers|kern.sweet_usb_tx_drops) ;;
+case \$1 in nami.usb.poll_us|nami.usb.txbatch|nami.usb.tx_frames|nami.usb.tx_xfers|nami.usb.tx_drops) ;;
   *) echo "sysctlbyname: No such file or directory" >&2; exit 1;; esac
 [ -e "\$d/OFF" ] && { echo "sysctlbyname: No such file or directory" >&2; exit 1; }
 [ -n "\${2:-}" ] && { [[ \$2 =~ ^[0-9]+\$ ]] || { echo "usage: sctl NAME [INT]" >&2; exit 1; }; echo "\$2" > "\$d/\$1"; }
@@ -48,7 +48,7 @@ cmd=\${cmd//\/var\/local\/bin\/sctl/$W/fakebin/sctl}
 exec bash -c "\$cmd"
 EOF2
 chmod +x "$W/fakebin/sctl" "$W/fakebin/ssh"
-echo 210434 > "$W/sysctl/kern.sweet_usb_tx_frames"; echo 144198 > "$W/sysctl/kern.sweet_usb_tx_xfers"
+echo 210434 > "$W/sysctl/nami.usb.tx_frames"; echo 144198 > "$W/sysctl/nami.usb.tx_xfers"
 echo 'klog PA 0x101d0ef08  (_sweet_log_total 0xfffffe0007d0ef08)' > "$W/builds/xnu/ws-y-ram-aca60f47b8/KLOG_PA.txt"
 python3 "$H/collector.py" --root "$W" --make-key >/dev/null && [ -s "$W/agent/sweetmon.key" ] && ok "--make-key" || bad "--make-key"
 python3 "$H/fakephone.py" --key-file "$W/agent/sweetmon.key" --trace "$SRC" --speedup 5 --ctl-port $CTL --nproc 298 --link-mbps usb=4 --link-mbps wifi=60 \
@@ -178,18 +178,18 @@ r=$(post /api/speed '{"mb":24}' 120); wait $PD
 	|| bad "reply matching: speed $r ping $(cat "$W/ping-during.json")"
 # USB fast path (xnu 1034): set over ssh after auth with "sctl NAME VALUE", read back, shown in now.json and snap
 [ "$(curl -s $API/api/now | j 'd["link"]["usb_fast"]["poll_us"]==100 and d["link"]["usb_fast"]["txbatch"]==16 and not d["link"]["usb_fast"].get("error")')" = True ] \
-	&& grep -q 'sctl kern.sweet_usb_poll_us 100; /var/local/bin/sctl kern.sweet_usb_txbatch 16' "$W/ssh.log" \
+	&& grep -q 'sctl nami.usb.poll_us 100; /var/local/bin/sctl nami.usb.txbatch 16' "$W/ssh.log" \
 	&& grep -q 'USB fast path set: poll_us 100 txbatch 16' "$W/logs/mon/collector.log" && ok "usb fast path set after auth (100/16 read back, logged)" || bad "usb fast path set"
-echo 0 > "$W/sysctl/kern.sweet_usb_poll_us"; echo 0 > "$W/sysctl/kern.sweet_usb_txbatch"; ctl drop >/dev/null; sleep 1
+echo 0 > "$W/sysctl/nami.usb.poll_us"; echo 0 > "$W/sysctl/nami.usb.txbatch"; ctl drop >/dev/null; sleep 1
 waitfor 15 'd["link"]["authed"]' && sleep 2
-[ "$(cat "$W/sysctl/kern.sweet_usb_poll_us")/$(cat "$W/sysctl/kern.sweet_usb_txbatch")" = 100/16 ] && ok "usb fast path re-applied on reconnect (0/0 -> 100/16)" || bad "usb fast re-apply"
+[ "$(cat "$W/sysctl/nami.usb.poll_us")/$(cat "$W/sysctl/nami.usb.txbatch")" = 100/16 ] && ok "usb fast path re-applied on reconnect (0/0 -> 100/16)" || bad "usb fast re-apply"
 SWEETMON_API=$API python3 "$H/collector.py" ctl snap | grep -q 'USB fast path: poll_us 100 txbatch 16, tx 210434 frames / 144198 xfers (1.46 per xfer)' \
 	&& ok "mon snap shows the USB settings and counters" || bad "snap usb line"
 # usb_fast null = leave alone (config.json), then a kernel without 1034: error logged once, everything else goes on
 [ "$(post /api/usb-fast '{"value":null}' | j 'd["usb_fast"]["poll_us"]==100 and d["usb_fast_cfg"] is None')" = True ] || bad "usb-fast null via API"
-echo 0 > "$W/sysctl/kern.sweet_usb_poll_us"; echo 0 > "$W/sysctl/kern.sweet_usb_txbatch"; ctl drop >/dev/null; sleep 1
+echo 0 > "$W/sysctl/nami.usb.poll_us"; echo 0 > "$W/sysctl/nami.usb.txbatch"; ctl drop >/dev/null; sleep 1
 waitfor 15 'd["link"]["authed"]' && sleep 2
-[ "$(cat "$W/sysctl/kern.sweet_usb_poll_us")/$(cat "$W/sysctl/kern.sweet_usb_txbatch")" = 0/0 ] \
+[ "$(cat "$W/sysctl/nami.usb.poll_us")/$(cat "$W/sysctl/nami.usb.txbatch")" = 0/0 ] \
 	&& [ "$(j 'd["usb_fast"] is None' < "$W/logs/mon/config.json")" = True ] \
 	&& [ "$(curl -s $API/api/now | j 'd["link"]["usb_fast"]["poll_us"]==0')" = True ] && ok "usb_fast null in config.json: left alone (still read back 0/0)" || bad "usb_fast null"
 post /api/usb-fast '{"poll_us":100,"txbatch":16}' >/dev/null

@@ -14,7 +14,7 @@
  *                     task_for_pid: sign with tsample.plist.
  *   tprobe -c 0|1     set kern.timer.coalescing_enabled (root), then time the plain waits again.
  *   tprobe -b         2026-11-27: what one clock read costs (mach_absolute_time, mach_continuous_time,
- *                     clock_gettime_nsec_np), 1,000,000 of each, with kern.sweet_fast_abstime as it is.
+ *                     clock_gettime_nsec_np), 1,000,000 of each, with nami.display.fast_abstime as it is.
  * MIT, as userland/.
  */
 #include <mach/mach.h>
@@ -197,8 +197,8 @@ static void bench(void)
 	size_t l = sizeof(fast);
 	volatile uint64_t sink = 0;
 
-	sysctlbyname("kern.sweet_fast_abstime", &fast, &l, NULL, 0);
-	printf("kern.sweet_fast_abstime %d\n", fast);
+	sysctlbyname("nami.display.fast_abstime", &fast, &l, NULL, 0);
+	printf("nami.display.fast_abstime %d\n", fast);
 	for (int pass = 0; pass < 2; pass++) {
 		double r0 = raw_ns(CLOCK_MONOTONIC_RAW);
 		for (int i = 0; i < N; i++)

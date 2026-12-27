@@ -4,7 +4,7 @@
 #   A     cores stuck or a TrustZone call that never came back, the phone stays up
 #   B     the phone fell into fastboot (or answers nothing) on its own
 # One line per boot in $PF27/logs/boot-count.tsv. Stops at the first A or B with KEEP=1. After a B the next boot's
-# kern.sweet_prevlog_text (what the lost boot last wrote) is saved to logs/. About 75 s a boot. LEASE=TASK keeps that
+# nami.ufs.prevlog_text (what the lost boot last wrote) is saved to logs/. About 75 s a boot. LEASE=TASK keeps that
 # task's exclusive lease alive over the run (a lease ends after 10 min).
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/../pf-env.sh"
@@ -19,7 +19,7 @@ for ((i = 1; i <= n; i++)); do
 	# Only ever over USB: with USB down pa27 to-fastboot reboots over Wi-Fi, which can stall in the unmount (tooling L6)
 	for ((try = 0; try < 3; try++)); do
 		in_fb && break
-		usb || { q '/var/local/bin/sctl kern.sweet_usb_reattach 1' >/dev/null; for ((k = 0; k < 30; k++)); do usb && break; sleep 2; done; }
+		usb || { q '/var/local/bin/sctl nami.usb.reattach 1' >/dev/null; for ((k = 0; k < 30; k++)); do usb && break; sleep 2; done; }
 		usb && pa27 to-fastboot >/dev/null 2>&1
 		for ((k = 0; k < 20; k++)); do in_fb && break; sleep 2; done
 	done
@@ -47,10 +47,10 @@ for ((i = 1; i <= n; i++)); do
 			elif ! grep -q 'LET THE AUDIO DSP OUT OF RESET' "$k"; then cls=A why="audio DSP not started"
 			else cls=good; fi
 		fi
-		tz=$(q '/var/local/bin/sctl kern.sweet_tz'); uuid=$(q '/var/local/bin/sctl kern.uuid')
+		tz=$(q '/var/local/bin/sctl nami.debug.tz'); uuid=$(q '/var/local/bin/sctl kern.uuid')
 		if [ $lost = 1 ]; then
 			f=$P/logs/prevlog-$img-$(date +%Y%m%d-%H%M%S).txt
-			q '/var/local/bin/sctl kern.sweet_prevlog; /var/local/bin/sctl kern.sweet_prevlog_text' >"$f"; why="$why prevlog $f"; lost=0
+			q '/var/local/bin/sctl nami.ufs.prevlog; /var/local/bin/sctl nami.ufs.prevlog_text' >"$f"; why="$why prevlog $f"; lost=0
 		fi
 	fi
 	case $cls in good) good=$((good + 1));; A) a=$((a + 1));; B) b=$((b + 1)); lost=1;; esac

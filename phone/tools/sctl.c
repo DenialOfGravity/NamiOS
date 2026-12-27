@@ -1,12 +1,12 @@
 /*
  * sctl NAME [VALUE]: read or write one sysctl (toybox has no sysctl; Apple's is not on the image).
- * sctl -a [PREFIX]: every readable sysctl whose name starts with PREFIX (default kern.sweet_), "NAME: VALUE" lines;
+ * sctl -a [PREFIX]: every readable sysctl whose name starts with PREFIX (default nami.), "NAME: VALUE" lines;
  *   walks the kernel's OID tree with {0,2} next + {0,1} name (ws-tools-state).
  *   read:  "NAME: VALUE"            (int/quad in decimal; strings as-is; opaque data as hex bytes)
  *   write: "NAME: OLD -> NEW"       (VALUE decimal or 0x hex, optional leading '-'; a string for string sysctls)
  * The output is parsed by tools/agent/sweetmon/collector.py ("NAME: INT") and agent scripts; keep its shape.
- * Rewrite of the original int-only sctl (2026-10-29, source not in git): long string sysctls (kern.sweet_bb_stats,
- * kern.sweet_ssr_state, ...) were read into a 4-byte buffer and failed with ENOMEM; "0x10" was atoi()'d to 0 and
+ * Rewrite of the original int-only sctl (2026-10-29, source not in git): long string sysctls (nami.net.bb_stats,
+ * nami.net.ssr_state, ...) were read into a 4-byte buffer and failed with ENOMEM; "0x10" was atoi()'d to 0 and
  * written silently. Now the buffer is sized by a first sysctlbyname(NULL) call and retried on ENOMEM, the type comes
  * from the kernel's OID format (sysctl {0,3} name2oid + {0,4} oidfmt), and a bad VALUE is an error (exit 2).
  * Exit: 0 ok, 1 sysctl failed (perror), 2 usage / bad value.
@@ -137,9 +137,87 @@ static int parse(const char *s, long long *v)
 	return 0;
 }
 
-/* -a: walk the OID tree from the top node of PREFIX ("kern" -> {1}) with {0,2} next, names via {0,1} */
-static int list_all(const char *prefix)
+/* Unsafe/side-effecting OIDs skipped by `sctl -a` (stability L5: unbounded walk wedges CPU0). */
+static const char *const unsafe_oid_prefixes[] = {
+	"debug.",
+	"kern.panic",
+	"kern.reboot",
+	"kern.halt",
+	"kern.kdebug",
+	"kern.dtrace",
+	"kern.stackshot",
+	"kern.microstackshot",
+	"kern.skywalk",
+	"kern.coredump",
+	"kern.sleep",
+	"kern.hibernate",
+	"kern.jetsam",
+	"kern.proc",
+	"kern.allproc",
+	"nami.power.bcl_test",
+	"nami.power.chg_dump",
+	"nami.audio.haptic",
+	"nami.cam.torch",
+	"nami.gpu.gpuhang_dump",
+	"nami.net.ssr_notify",
+	"nami.usb.reattach",
+	"nami.net.bt_recover",
+	"nami.display.pace_dump",
+	"nami.sched.clpc_dump",
+	"machdep.cpu.halt",
+	"machdep.panic",
+	"vm.memory_pressure",
+	"vm.drop_",
+	NULL,
+};
+
+static int oid_is_unsafe(const char *name)
 {
+	for (size_t i = 0; unsafe_oid_prefixes[i] != NULL; i++) {
+		const char *p = unsafe_oid_prefixes[i];
+		size_t pl = strlen(p);
+		if (strncmp(name, p, pl) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int oid_is_readable_leaf(const int *mib, size_t cn)
+{
+	int fq[2 + CTL_MAXNAME];
+	unsigned char fmt[256];
+	size_t fl = sizeof(fmt) - 1;
+	fq[0] = 0;
+	fq[1] = 4;
+	memcpy(fq + 2, mib, cn * sizeof(int));
+	if (sysctl(fq, 2 + (u_int)cn, fmt, &fl, NULL, 0) != 0 || fl < sizeof(u_int)) {
+		return 0;
+	}
+	u_int k;
+	memcpy(&k, fmt, sizeof(k));
+	if ((k & CTLTYPE) == CTLTYPE_NODE) {
+		return 0;
+	}
+	if ((k & CTLFLAG_RD) == 0) {
+		return 0;
+	}
+	return 1;
+}
+
+/* -a: walk the OID tree from the top node of PREFIX (e.g. "nami.") with {0,2} next, names via {0,1} */
+static int list_all(const char *prefix, int force)
+{
+	int is_nami = (strcmp(prefix, "nami") == 0 || strncmp(prefix, "nami.", 5) == 0);
+	if (!force && !is_nami) {
+		const char *dot0 = strchr(prefix, '.');
+		if (prefix[0] == '\0' || dot0 == NULL || dot0[1] == '\0') {
+			fprintf(stderr,
+			    "sctl: -a requires 'nami.' or a targeted prefix after '<top>.' (e.g. 'kern.ipc'); "
+			    "unbounded walks can wedge CPU0 (stability L5). Pass '-f -a PREFIX' to override.\n");
+			return 2;
+		}
+	}
 	char top[64];
 	snprintf(top, sizeof(top), "%s", prefix);
 	char *dot = strchr(top, '.');
@@ -169,6 +247,10 @@ static int list_all(const char *prefix)
 			break;
 		if (strncmp(name, prefix, strlen(prefix)) != 0)
 			continue;
+		if (!force && oid_is_unsafe(name))
+			continue;
+		if (!oid_is_readable_leaf(cur, cn))
+			continue;
 		size_t l = 0;
 		char *v = get(name, &l);
 		if (!v)
@@ -185,10 +267,16 @@ static int list_all(const char *prefix)
 
 int main(int argc, char **argv)
 {
-	if (argc >= 2 && !strcmp(argv[1], "-a"))
-		return list_all(argc > 2 ? argv[2] : "kern.sweet_");
+	if (argc >= 3 && !strcmp(argv[1], "-f") && !strcmp(argv[2], "-a")) {
+		if (argc > 3) return list_all(argv[3], 1);
+		return list_all("nami.", 1);
+	}
+	if (argc >= 2 && !strcmp(argv[1], "-a")) {
+		if (argc > 2) return list_all(argv[2], 0);
+		return list_all("nami.", 0);
+	}
 	if (argc < 2 || argc > 3) {
-		fprintf(stderr, "usage: sctl NAME [INT|0xHEX|STRING] | sctl -a [PREFIX]\n");
+		fprintf(stderr, "usage: sctl NAME [INT|0xHEX|STRING] | sctl [-f] -a [PREFIX]\n");
 		return 2;
 	}
 	const char *name = argv[1];

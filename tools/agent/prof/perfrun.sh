@@ -7,12 +7,12 @@ PA="$T/pa"
 SEL=$1; shift
 "$PA" mon gpuperf "$SEL" >/dev/null 2>&1
 for w in "$@"; do
-	out=$("$PA" sh "/var/local/bin/sctl kern.sweet_gpuperf; cd /var/local/scratch && ${HMENV:-} ./hmbench --device hm --only $w --lib /var/local/scratch/hmbench.metallib --frames 60 2>&1 | grep -E '^RESULT  hm'; /var/local/bin/sctl kern.sweet_gpuperf" 2>&1)
+	out=$("$PA" sh "/var/local/bin/sctl nami.gpu.gpuperf; cd /var/local/scratch && ${HMENV:-} ./hmbench --device hm --only $w --lib /var/local/scratch/hmbench.metallib --frames 60 2>&1 | grep -E '^RESULT  hm'; /var/local/bin/sctl nami.gpu.gpuperf" 2>&1)
 	python3 - "$w" "$out" "$T/sweetmon/a6xx-perfcntrs.json" <<'EOF'
 import sys, re, json
 w, out = sys.argv[1], sys.argv[2]
 g = json.load(open(sys.argv[3]))['groups']
-lines = [l for l in out.splitlines() if l.startswith('kern.sweet_gpuperf')]
+lines = [l for l in out.splitlines() if l.startswith('nami.gpu.gpuperf')]
 res = [l for l in out.splitlines() if l.startswith('RESULT')]
 def parse(l):
     d = {}

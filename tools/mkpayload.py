@@ -148,7 +148,7 @@ def add_ramdisk_to_adt(adt_blob, phys, size):
 
 
 def add_poke_to_adt(adt_blob, script):
-    """Return the ADT with /chosen/sweet-poke = the register script (bsd/dev/sweet_poke.c)."""
+    """Return the ADT with /chosen/sweet-poke = the register script (bsd/dev/nami/core/sweet_poke.c)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if p[0] != 'sweet-poke']
@@ -162,7 +162,7 @@ GPU_FW = ('a650_gmu.bin', 'a650_sqe.fw', 'a620_zap.mdt', 'a620_zap.b02')
 
 
 def add_gpufw_to_adt(adt_blob, fw_dir):
-    """Return the ADT with /chosen/gpufw,<file> = the Adreno firmware (bsd/dev/sweet_gpu.c)."""
+    """Return the ADT with /chosen/gpufw,<file> = the Adreno firmware (bsd/dev/nami/qcom/sweet_gpu.c)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if not p[0].startswith('gpufw,')]
@@ -245,8 +245,8 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
-    ap.add_argument('--poke', help='register script for bsd/dev/sweet_poke.c (/chosen/sweet-poke)')
-    ap.add_argument('--gpufw', help='Adreno firmware directory for bsd/dev/sweet_gpu.c (/chosen/gpufw,*)')
+    ap.add_argument('--poke', help='register script for bsd/dev/nami/core/sweet_poke.c (/chosen/sweet-poke)')
+    ap.add_argument('--gpufw', help='Adreno firmware directory for bsd/dev/nami/qcom/sweet_gpu.c (/chosen/gpufw,*)')
     a = ap.parse_args()
     blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.poke, a.gpufw)
     open(a.out, 'wb').write(blob)

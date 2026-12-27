@@ -3,7 +3,7 @@
 
 Target identity is iPhone 11 Pro (iPhone12,3 / D421AP, A13 t8030), matching the 24C69 IPSW userland
 (1125x2436 @3x OLED, 60 Hz, no Dynamic Island, exclaves disabled). Pixel 5 SM7250 MMIO addresses and
-xiaomi,sweet / google,flame compat strings are kept for SweetPlatformExpert matching.
+xiaomi,sweet / google,flame compat strings are kept for NamiPlatformExpert matching.
 Usage:  mkadt.py OUT.adt [--adt D421AP.adt] [--dump] [--qemu] [--highmem] [--camera] [--flash] [--backlight] [--gamut] [--mesa] [--pixel5-buttons]
 """
 import hashlib, os, struct, sys
@@ -149,7 +149,7 @@ def product_camera_node(ph, flash):
 # (D20AP /arm-io/spi3/mesa), plain properties only. MobileGestalt's DeviceMesaType walks IODeviceTree:/arm-io
 # for a child named "mesa" and reads mesaType; libBKDM1 (biometrickitd -module 1) looks the sensor up with
 # IOServiceNameMatching("biosensor,mesa"). No interrupts, no function-* GPIO/power references and no reg:
-# nothing on this phone drives it; the kernel persona (SweetMesa, kern.sweet_mesa) is a separate object.
+# nothing on this phone drives it; the kernel persona (SweetMesa, nami.input.mesa) is a separate object.
 # Timings copied from D20AP as found (no reader on our side; kept so property lookups see real values).
 def mesa_node(ph, mesa_type=2):
     return node('mesa', [
@@ -434,7 +434,7 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
         # the kernel's AppleCLCD matches the compatible string.
         # launchd starts wifid only when the device tree has a "wlan" node
         # (com.apple.wifid _LimitLoadToDeviceTree = wlan, marconi-wifi); the
-        # kernel's en0 + Apple80211 (bsd/dev/flame_wlan.c) answer it (as ios-topaz)
+        # kernel's en0 + Apple80211 (bsd/dev/nami/core/flame_wlan.c) answer it (as ios-topaz)
         node('wlan', [
             ph(),
             ('device_type', cstr('wlan')),
@@ -460,7 +460,7 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
     # (which ends at 0x27ec00000 on redfin since 1033) and below the console mirror at 0x27f200000.
     pram = node('pram', [ph(), ('reg', struct.pack('<2Q', PANIC_LOG_PA, PANIC_LOG_SIZE))])
 
-    # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
+    # bsd/dev/nami/qcom/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
     ufs = node('sweet-ufs', [
         ph(),
         ('compatible', cstr('qcom,ufshc')),
@@ -507,7 +507,7 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
 
     # Identity of iPhone 11 Pro (iPhone12,3 / D421AP) whose 24C69 userland runs here:
     # compatible[0] is hw.model/hw.target (D421AP), model is hw.machine/hw.product
-    # (iPhone12,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    # (iPhone12,3). 'xiaomi,sweet' stays for NamiPlatformExpert matching.
     root = node('device-tree', [
         ph(),
         ('compatible', cstr('D421AP') + cstr('iPhone12,3') + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')),

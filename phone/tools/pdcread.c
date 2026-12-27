@@ -5,7 +5,7 @@
  * deleting and (de)activating a configuration (0x23, 0x25, 0x26, 0x27, 0x2b) and "set feature" (0x2e) write the modem's storage and have no code
  * here on purpose; sweet_qmux.c keeps all of PDC away from iOS for the same reason.
  *
- * Talks QRTR through /dev/sweet-mqrtr-aux (needs kern.sweet_mqrtr_aux & 1; one opener at a time). Message layout:
+ * Talks QRTR through /dev/sweet-mqrtr-aux (needs nami.net.mqrtr_aux & 1; one opener at a time). Message layout:
  * libqmi data/qmi-service-pdc.json; 0x2d (TLV 0x01 = slot) from the tables in the Pixel's libqmiservices.so. Of its answer
  * TLV 0x11 is the selection mode: Android's pdc_enable_auto_selection() sets it to 3, and TLV 0x13 to 1, to let the modem
  * choose a carrier file by SIM; 0 = off. The answer to each query comes as an indication with the same message number.

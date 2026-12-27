@@ -1,5 +1,5 @@
 /*
- * SweetFPS.dylib (DSP-02, ported from ios-redfin phone/fps/SweetFPS.m):
+ * NamiFPS.dylib (DSP-02, ported from ios-redfin phone/fps/SweetFPS.m):
  * Rewrites UIKit / app 60 fps CADisplayLink requests onto Pixel 5's 90 Hz display heartbeat on iOS 27.3.
  *
  * Why this exists:
@@ -8,13 +8,13 @@
  *   CADisplayLink requests (UIKit's com.apple.UIKit.inProcessAnimationManager scroll/spring settle animations
  *   and app display links) quantize via CAFrameRateToFrameInterval onto 90 / n (45 Hz or 30 Hz).
  *
- *   Injected into SpringBoard and foreground @ui apps by kern.sweet_exec_inject (/var/local/lib/SweetFPS.dylib).
+ *   Injected into SpringBoard and foreground @ui apps by nami.sec.exec_inject (/var/local/lib/NamiFPS.dylib).
  *   Configuration precedence:
  *     1. Environment `SWEET_FPS` (and `SWEET_FPS_TARGET`, `SWEET_FPS_MIN`)
  *     2. `/var/local/sweetfps` ("MODE [TARGET]", when readable outside app sandboxes)
- *     3. Sysctls `kern.sweet_fps` (default 2) and `kern.sweet_fb_hz` (readable inside all app sandboxes)
+ *     3. Sysctls `nami.display.fps` (default 2) and `nami.display.fb_hz` (readable inside all app sandboxes)
  *
- *   Modes (`SWEET_FPS` / `kern.sweet_fps` bitmask):
+ *   Modes (`SWEET_FPS` / `nami.display.fps` bitmask):
  *     0         disabled (no methods hooked)
  *     bit 0 (1) log CADisplayLink rate requests via NSLog ("SweetFPS: ...")
  *     bit 1 (2) rewrite preferredFramesPerSecond / preferredFrameRateRange in [min, target) -> target
@@ -42,6 +42,7 @@ static float sf_target = 90.0f;
 static float sf_min = 46.0f;
 static bool sf_target_fixed;
 static FILE *sf_file;
+static pthread_mutex_t sf_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int
 sf_sysctl_int(const char *name, int fallback)
@@ -61,7 +62,7 @@ sf_active_mode(void)
 	if (sf_mode_fixed) {
 		return sf_mode;
 	}
-	int m = sf_sysctl_int("kern.sweet_fps", (int)sf_mode);
+	int m = sf_sysctl_int("nami.display.fps", (int)sf_mode);
 	return m > 0 ? (unsigned)m : 0;
 }
 
@@ -71,7 +72,7 @@ sf_active_target(void)
 	if (sf_target_fixed) {
 		return sf_target;
 	}
-	int hz = sf_sysctl_int("kern.sweet_fb_hz", (int)sf_target);
+	int hz = sf_sysctl_int("nami.display.fb_hz", (int)sf_target);
 	return hz > 0 ? (float)hz : sf_target;
 }
 
@@ -85,8 +86,10 @@ sf_log(NSString *what)
 	    getprogname(), getpid(), th, q ? q : "", pthread_main_np() ? " (main)" : "", what];
 	NSLog(@"%@", line);
 	if (sf_file != NULL) {
+		pthread_mutex_lock(&sf_log_lock);
 		fprintf(sf_file, "%s\n", line.UTF8String);
 		fflush(sf_file);
+		pthread_mutex_unlock(&sf_log_lock);
 	}
 }
 
@@ -240,7 +243,7 @@ sf_hook(void)
 	if (m3 != NULL && sf_types_match(m3, "v@:q", false)) {
 		void (*orig)(id, SEL, NSInteger) = (void (*)(id, SEL, NSInteger))method_getImplementation(m3);
 		IMP n = imp_implementationWithBlock(^(id self, NSInteger k) {
-			if (sf_mode & 1) {
+			if (sf_active_mode() & 1) {
 				sf_log([NSString stringWithFormat:@"%p setFrameInterval:%ld from%@", self, (long)k, sf_caller()]);
 			}
 			orig(self, s3, k);
@@ -256,19 +259,20 @@ sf_hook(void)
 		void (*orig)(id, SEL, NSRunLoop *, NSRunLoopMode) =
 		    (void (*)(id, SEL, NSRunLoop *, NSRunLoopMode))method_getImplementation(m4);
 		IMP n = imp_implementationWithBlock(^(CADisplayLink *self, NSRunLoop *rl, NSRunLoopMode mode) {
-			if (sf_mode & 1) {
+			unsigned active = sf_active_mode();
+			if (active & 1) {
 				CAFrameRateRange r = self.preferredFrameRateRange;
 				sf_log([NSString stringWithFormat:@"%p addToRunLoop mode %@ fps %ld range {%g %g %g} from%@",
 				    self, mode, (long)self.preferredFramesPerSecond, r.minimum, r.maximum, r.preferred, sf_caller()]);
 			}
 			orig(self, s4, rl, mode);
-			if (sf_mode & 1) {
+			if (active & 1) {
 				sf_log([NSString stringWithFormat:@"%p added: %@", self, sf_state(self)]);
 				__weak CADisplayLink *weak = self;
 				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
 				    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
 					CADisplayLink *l = weak;
-					if (l != nil) {
+					if (l != nil && (sf_active_mode() & 1)) {
 						sf_log([NSString stringWithFormat:@"%p 2 s later: paused %d %@", l, l.paused, sf_state(l)]);
 					}
 				});
@@ -358,7 +362,7 @@ sf_init(void)
 			}
 		}
 	} else {
-		int m = sf_sysctl_int("kern.sweet_fps", 0);
+		int m = sf_sysctl_int("nami.display.fps", 0);
 		sf_mode = m > 0 ? (unsigned)m : 0;
 	}
 
@@ -369,7 +373,7 @@ sf_init(void)
 			sf_target_fixed = true;
 		}
 	} else if (!sf_target_fixed) {
-		int hz = sf_sysctl_int("kern.sweet_fb_hz", 90);
+		int hz = sf_sysctl_int("nami.display.fb_hz", 90);
 		if (hz > 0) {
 			sf_target = (float)hz;
 		}

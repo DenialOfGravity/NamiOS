@@ -89,6 +89,7 @@ TOPIC_RULES: List[Tuple[str, List[str]]] = [
     ("iokit-hooks", [
         "iokit/*",
         "libkern/c++/*",   # OSKext / OSObject: the kext and IOKit C++ runtime (DSP-05)
+        "libkern/libkern/c++/*",  # core libkern C++ headers (USR-13: OSMetaClass.h vtable padding)
     ]),
     ("mach", [
         "osfmk/ipc/*",
@@ -140,7 +141,7 @@ BUILD_OR_TABLE_PATTERNS = [
 ]
 
 SWEET_GUARD_RE = re.compile(
-    r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(CONFIG_SWEET|ARM64_BOARD_CONFIG_SWEET|BOARD_CONFIG_SWEET|SWEET_HFS|SWEET)\b"
+    r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(CONFIG_NAMI|ARM64_BOARD_CONFIG_NAMI|BOARD_CONFIG_NAMI|NAMI|CONFIG_SWEET|ARM64_BOARD_CONFIG_SWEET|BOARD_CONFIG_SWEET|SWEET_APFS|SWEET)\b"
 )
 ARCH_GUARD_RE = re.compile(
     r"^\s*#\s*(?:if|ifdef|ifndef|elif|else)\b.*("

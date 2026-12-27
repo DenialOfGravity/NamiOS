@@ -53,9 +53,9 @@ def newest_netlog():
 
 def read_sysctls():
     names = [
-        'kern.uuid', 'kern.sweet_clpc', 'kern.sweet_pmap_refmod_range',
-        'kern.sweet_gpu_dcvs_floor', 'kern.sweet_gpu_preempt',
-        'kern.sweet_bg_gpu_pace_ms', 'kern.sweet_idle', 'kern.sweet_frame_info',
+        'kern.uuid', 'nami.sched.clpc', 'nami.debug.pmap_refmod_range',
+        'nami.gpu.dcvs_floor', 'nami.gpu.preempt',
+        'nami.gpu.bg_gpu_pace_ms', 'nami.sched.idle', 'nami.display.frame_info',
     ]
     cmd = '; '.join(f'/var/local/bin/sctl {n} 2>/dev/null || echo "{n}: n/a"' for n in names)
     r = run_pa('sh', cmd, timeout=20)
@@ -136,8 +136,8 @@ def cmd_start(a):
 
     print(f"READY: hand-trace '{label}' recording (pid {pid}, max {a.max_secs}s, app={a.app})")
     print(f"  out_dir: {out_dir}")
-    print(f"  sysctls: clpc={sysctls.get('kern.sweet_clpc')} pmap_range={sysctls.get('kern.sweet_pmap_refmod_range')} "
-          f"gpu_floor={sysctls.get('kern.sweet_gpu_dcvs_floor')} preempt={sysctls.get('kern.sweet_gpu_preempt')}")
+    print(f"  sysctls: clpc={sysctls.get('nami.sched.clpc')} pmap_range={sysctls.get('nami.debug.pmap_refmod_range')} "
+          f"gpu_floor={sysctls.get('nami.gpu.dcvs_floor')} preempt={sysctls.get('nami.gpu.preempt')}")
     return 0
 
 

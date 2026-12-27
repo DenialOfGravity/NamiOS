@@ -343,7 +343,7 @@ class Trace:
                 'transfer_mbps': round(self.zbytes / 1e6 / x_el, 2) if x_el > 0.05 else None, 'end': self.end}
 
 
-# xnu 1158 Adreno perf counters (kern.sweet_gpuperf_sel / kern.sweet_gpuperf). Presets name countables (Mesa names,
+# xnu 1158 Adreno perf counters (nami.gpu.gpuperf_sel / nami.gpu.gpuperf). Presets name countables (Mesa names,
 # a6xx-perfcntrs.json) and must fit the kernel's slots: RBBM 4, CP 13 (slot 0 reserved), SP 23 (0 reserved), TP 12,
 # UCHE 12, LRZ 4.
 GPUPERF_PRESETS = {
@@ -369,7 +369,7 @@ GPUPERF_RAW = re.compile(r'([A-Z0-9]+):(\d+)@(\d+)=(\d+)$')
 
 
 class GpuPerf:
-    """per-second deltas and derived metrics from the daemon's raw kern.sweet_gpuperf line"""
+    """per-second deltas and derived metrics from the daemon's raw nami.gpu.gpuperf line"""
     AON_HZ = 19.2e6
 
     def __init__(self, path):
@@ -835,7 +835,7 @@ class Collector:
                 self.rtt_ms = (time.perf_counter() - t0) * 1000
 
     async def usb_fast_apply(self, host, apply=True):
-        """xnu 1034 USB Ethernet fast path: set kern.sweet_usb_poll_us / txbatch over ssh after every connect
+        """xnu 1034 USB Ethernet fast path: set nami.usb.poll_us / txbatch over ssh after every connect
         (config.json usb_fast: {"poll_us":100,"txbatch":16}; null = leave alone), read them back with the counters.
         sctl syntax: NAME [INT] (a space, not NAME=VALUE); output "NAME: VALUE"."""
         want = self.cfg.get('usb_fast', USB_FAST_DEFAULT) if apply else None
@@ -844,14 +844,14 @@ class Collector:
         if isinstance(want, dict):
             for k in ('poll_us', 'txbatch'):
                 if want.get(k) is not None:
-                    parts.append('%s kern.sweet_usb_%s %d' % (sctl, k, int(want[k])))
-        parts.append('for n in poll_us txbatch tx_frames tx_xfers tx_drops; do %s kern.sweet_usb_$n; done' % sctl)
+                    parts.append('%s nami.usb.%s %d' % (sctl, k, int(want[k])))
+        parts.append('for n in poll_us txbatch tx_frames tx_xfers tx_drops; do %s nami.usb.$n; done' % sctl)
         cmd = '; '.join(parts) + ' 2>&1'
         t0 = time.time()
         rc, out = await self.ssh_run(host, cmd, 20)
         vals = {}
         for ln in out.splitlines():
-            m = re.match(r'\s*kern\.sweet_usb_(\w+):\s*(-?\d+)\s*$', ln)
+            m = re.match(r'\s*nami\.usb\.(\w+):\s*(-?\d+)\s*$', ln)
             if m:
                 vals[m.group(1)] = int(m.group(2))
         st = {'want': want, 't': now_s(), 'host': host, 'ssh_s': round(time.time() - t0, 2)}
@@ -1904,7 +1904,7 @@ class Collector:
             return self.respond(w, 200, {'ok': not st.get('error'), 'msg': st.get('error') or 'ok', 'usb_fast': st,
                                          'usb_fast_cfg': self.cfg.get('usb_fast')})
         if path == '/api/gpuperf':
-            # {"sel": "overview" | "off" | "GROUP:COUNTABLE,..."} sets kern.sweet_gpuperf_sel (xnu 1158) over ssh;
+            # {"sel": "overview" | "off" | "GROUP:COUNTABLE,..."} sets nami.gpu.gpuperf_sel (xnu 1158) over ssh;
             # {} reads it back. Not saved: the kernel starts with it off after every boot.
             want = J.get('sel')
             try:
@@ -1914,10 +1914,10 @@ class Collector:
             if not (self.authed and self.host):
                 return self.respond(w, 200, {'ok': False, 'msg': 'phone not connected'})
             sctl = '/var/local/bin/sctl'
-            cmd = ('%s kern.sweet_gpuperf_sel %s; ' % (sctl, val) if val else '') + \
-                '%s kern.sweet_gpuperf_sel; %s kern.sweet_gpuperf_regs 2>&1' % (sctl, sctl)
+            cmd = ('%s nami.gpu.gpuperf_sel %s; ' % (sctl, val) if val else '') + \
+                '%s nami.gpu.gpuperf_sel; %s nami.gpu.gpuperf_regs 2>&1' % (sctl, sctl)
             rc, out = await self.ssh_run(self.host, cmd, 20)
-            ok = rc == 0 and (val is None or ' -> ' in out) and 'kern.sweet_gpuperf_regs:' in out
+            ok = rc == 0 and (val is None or ' -> ' in out) and 'nami.gpu.gpuperf_regs:' in out
             return self.respond(w, 200, {'ok': ok, 'msg': 'ok' if ok else 'failed (kernel without xnu 1158?)',
                                          'set': val, 'out': out.strip()[-1500:]})
         if path == '/api/rate':

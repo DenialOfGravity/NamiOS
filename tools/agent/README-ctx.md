@@ -5,8 +5,8 @@ lines instead of whole-file reads. It reads git refs of `~/ios27-redfin` directl
 that was really built and installed.
 
 Refs: `run` = the commit of the kernel running on the phone (`state/booted.json`); `hm` = the commit of the installed
-HakiosMetal bundle (`state/redfin.toml` on main plus active overlays); `xnu` and `int` = `main`; any branch/sha;
-`--dir PATH` for a folder. Default: run + hm + xnu; files under phone/hmetal are read from `hm` first. A file present in
+NamiMetal bundle (`state/redfin.toml` on main plus active overlays); `xnu` and `int` = `main`; any branch/sha;
+`--dir PATH` for a folder. Default: run + hm + xnu; files under metal are read from `hm` first. A file present in
 several refs is reported once, from the first ref with a hit; `refs`/`grep` add a "differs in" line when another ref's
 copy has a different number of hits. ctx reads commits: for uncommitted edits use `--dir ~/wt27/ID`, for a task branch
 `--ref task/ID`.
@@ -22,7 +22,7 @@ checkout you are editing, plain `git grep` is just as good.
 | `ctx find SYM` | definitions (C/C++/ObjC/Python/shell, macros, structs, sysctls) |
 | `ctx refs SYM` / `ctx grep RE [-i]` | hits per file (top 15) + first 12 hits; `--path GLOB` to narrow |
 | `ctx show FILE[:A-B|:SYM]` | a range or a whole function (brace/indent matched), max 150 lines |
-| `ctx sysctl [RE]` | the kern.sweet_* registry: default, description, where (~10 s once per commit set, then cached) |
+| `ctx sysctl [RE]` | the nami.* registry: default, description, where (~10 s once per commit set, then cached) |
 
 Output over CTX_MAX (200) lines is cut with the full text in logs/ctx-out/; CTX_FULL=1 turns that off.
 Typical flow: `ctx find X` -> `ctx show FILE:X` (one function) instead of opening the file; `ctx outline FILE` before

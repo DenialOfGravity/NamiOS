@@ -189,7 +189,7 @@ gotit:
 }
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-#include <pexpert/arm64/nami_board_gen.h>
+#include <pexpert/arm64/nami_board.h>
 #endif
 
 boolean_t
@@ -204,7 +204,7 @@ PE_parse_boot_argn(
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 	if (!PE_parse_boot_argn_internal(PE_boot_args(), "nami.nodefaults", NULL, 0, FALSE)) {
 		return PE_parse_boot_argn_internal(
-			(char *)(uintptr_t)NAMI_BOARD_DEFAULT_BOOTARGS, arg_string, arg_ptr, max_len, FALSE);
+			(char *)(uintptr_t)nami_board_default_bootargs(), arg_string, arg_ptr, max_len, FALSE);
 	}
 #endif
 	return FALSE;
@@ -233,7 +233,7 @@ PE_parse_boot_arg_str(
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 	if (!PE_parse_boot_argn_internal(PE_boot_args(), "nami.nodefaults", NULL, 0, FALSE)) {
 		return PE_parse_boot_argn_internal(
-			(char *)(uintptr_t)NAMI_BOARD_DEFAULT_BOOTARGS, arg_string, arg_ptr, strlen, TRUE);
+			(char *)(uintptr_t)nami_board_default_bootargs(), arg_string, arg_ptr, strlen, TRUE);
 	}
 #endif
 	return FALSE;

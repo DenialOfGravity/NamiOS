@@ -147,12 +147,14 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
             return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and the fragment stage reads more varyings than that");
         }
         // VPC_VARYING_INTERP_MODE: INTERP_FLAT for each component of a flat input, at two bits per location
-        // (tu_pipeline.cc tu6_emit_vpc_varying_modes; fd6_program.cc emit_interp_state); smooth is the zero
+        // (tu_pipeline.cc tu6_emit_vpc_varying_modes; fd6_program.cc emit_interp_state); smooth is the zero.
+        // Adreno VPC packs enabled compmask bits contiguously from in.inloc (GPU-50 B30).
         if (in.flat) {
-            for (uint32_t c = 0; c < lastBit(in.compmask); c++) {
+            uint32_t loc = in.inloc;
+            for (uint32_t c = 0; c < 4; c++) {
                 if (((in.compmask >> c) & 1) == 0) continue;
-                uint32_t loc = in.inloc + c;
                 l.interpMode[loc / 16] |= kInterpFlat << ((loc % 16) * 2);
+                loc++;
             }
         }
     }

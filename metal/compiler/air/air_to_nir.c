@@ -412,6 +412,111 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
 }
 
 
+/* (GPU-50 B43) WHICH STORE A LOAD FROM A SLOT READS.
+ *
+ * A slot holds one value per cell, the last one translated, and blocks are translated in reverse post-order. That value
+ * is the one a load reads as long as no other store of the cell can run after it and before the load. Asked per cell and
+ * per path, not per slot: SceneKit's commonprofile_frag keeps a reference to the surface in a SCNShaderLightingContribution
+ * and writes the colours beside it in other blocks, which says nothing about the reference.
+ */
+
+/* Can control leave FROM and enter TO without going through AVOID? */
+static bool
+block_reaches(struct air_ctx *c, const struct air_block *from, const struct air_block *to,
+              const struct air_block *avoid)
+{
+   const struct air_function *f = c->cur_body;
+   bool *seen = rzalloc_array(NULL, bool, MAX2(f->num_blocks, 1));
+   unsigned *todo = ralloc_array(seen, unsigned, MAX2(f->num_blocks, 1));
+   unsigned n = 0;
+   bool found = false;
+   todo[n++] = from->index;   /* not marked seen: a loop may come back to it */
+   while (n && !found) {
+      const struct air_block *blk = &f->blocks[todo[--n]];
+      const struct air_inst *term = blk->insts[blk->num_insts - 1];
+      for (unsigned t = 0; t < term->num_targets && !found; t++) {
+         const struct air_block *next = term->targets[t];
+         if (c->cur_taken_succ[blk->index] >= 0 && c->cur_taken_succ[blk->index] != (int)next->index)
+            continue;
+         if (next == avoid || seen[next->index])
+            continue;
+         seen[next->index] = true;
+         found = next == to;
+         todo[n++] = next->index;
+      }
+   }
+   ralloc_free(seen);
+   return found;
+}
+
+static void
+slot_note(struct air_ctx *c, struct air_slot_access **list, unsigned *num, struct air_slot_access a)
+{
+   *list = reralloc(c->mem_ctx, *list, struct air_slot_access, *num + 1);
+   (*list)[(*num)++] = a;
+}
+
+static bool
+slot_overlap(const struct air_slot_access *a, uint64_t off, uint64_t size)
+{
+   return a->off < off + size && off < a->off + a->size;
+}
+
+/* A load of type T at OFF of slot S: false when the path decides which store it reads. */
+static bool
+slot_read(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *t)
+{
+   struct air_slot *slot = &c->slots[s];
+   if (!c->cur_block || !slot->num_stores || !t)
+      return true;
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         if (!slot_read(c, s, off + air_struct_member_offset(c->m, t, i), t->members[i]))
+            return false;
+      return true;
+   }
+   if (t->kind == AIR_TYPE_ARRAY) {
+      const uint64_t es = air_type_alloc_size(c->m, t->elem);
+      for (uint64_t i = 0; i < t->count; i++)
+         if (!slot_read(c, s, off + i * es, t->elem))
+            return false;
+      return true;
+   }
+   struct air_slot_access me = { .off = off, .size = air_type_alloc_size(c->m, t), .block = c->cur_block };
+   for (unsigned i = slot->num_stores; i-- > 0;) {
+      const struct air_slot_access *st = &slot->stores[i];
+      if (!slot_overlap(st, off, me.size))
+         continue;
+      if (!me.from) {
+         me.from = st->block;   /* the last one: the value the slot holds */
+         me.val = st->val;
+      } else if (st->block != me.from && st->val != me.val &&
+                 c->cur_block != me.from && block_reaches(c, st->block, c->cur_block, me.from)) {
+         return false;
+      }
+   }
+   slot_note(c, &slot->loads, &slot->num_loads, me);
+   return true;
+}
+
+/* V stored at [OFF, OFF + SIZE) of slot S: false when a load already translated reads it, around a loop. */
+static bool
+slot_wrote(struct air_ctx *c, unsigned s, uint64_t off, uint64_t size, const struct air_val *v)
+{
+   struct air_slot *slot = &c->slots[s];
+   if (!c->cur_block)
+      return true;
+   for (unsigned i = 0; i < slot->num_loads; i++) {
+      const struct air_slot_access *ld = &slot->loads[i];
+      if (slot_overlap(ld, off, size) && ld->val != v &&
+          block_reaches(c, c->cur_block, ld->block, ld->from))
+         return false;
+   }
+   slot_note(c, &slot->stores, &slot->num_stores,
+             (struct air_slot_access) { .off = off, .size = size, .block = c->cur_block, .val = v });
+   return true;
+}
+
 /* -- values ------------------------------------------------------------- */
 
 struct air_val *
@@ -738,6 +843,8 @@ air_get_ssa(struct air_ctx *c, const struct air_value *v)
 
 /* -- constants ---------------------------------------------------------- */
 
+static bool air_const_sext_i64(const struct air_value *v, int64_t *out);
+
 static nir_def *
 scalar_constant(struct air_ctx *c, const struct air_type *t, uint64_t bits)
 {
@@ -897,16 +1004,18 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
                                 "that is not a pointer"), NULL;
          struct air_ptr p = base->ptr;
          const struct air_type *t = k->src_type;
-         uint64_t off = 0, idx = 0;
-         if (!air_const_uint(k->operands[1], &idx))
+         uint64_t off = 0;
+         int64_t sidx = 0;
+         if (!air_const_sext_i64(k->operands[1], &sidx))
             return air_error(c, "instruction: a constant getelementptr whose first "
                                 "index is not a constant"), NULL;
-         off += idx * air_type_alloc_size(c->m, t);
+         off += (uint64_t)(sidx * (int64_t)air_type_alloc_size(c->m, t));
          for (unsigned i = 2; i < k->num_operands; i++) {
-            if (!air_const_uint(k->operands[i], &idx))
-               return air_error(c, "instruction: a constant getelementptr with an index "
-                                   "that is not a constant"), NULL;
             if (t->kind == AIR_TYPE_STRUCT) {
+               uint64_t idx = 0;
+               if (!air_const_uint(k->operands[i], &idx))
+                  return air_error(c, "instruction: a constant getelementptr with an index "
+                                      "that is not a constant"), NULL;
                if (idx >= t->num_members)
                   return air_error(c, "instruction: a constant getelementptr to struct "
                                       "field %u of %u", (unsigned)idx,
@@ -914,9 +1023,13 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
                off += air_struct_member_offset(c->m, t, idx);
                t = t->members[idx];
             } else if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_VECTOR) {
-               off += idx * (t->kind == AIR_TYPE_ARRAY
+               if (!air_const_sext_i64(k->operands[i], &sidx))
+                  return air_error(c, "instruction: a constant getelementptr with an index "
+                                      "that is not a constant"), NULL;
+               uint64_t es = t->kind == AIR_TYPE_ARRAY
                                 ? air_type_alloc_size(c->m, t->elem)
-                                : MAX2(air_type_bit_size(t->elem) / 8, 1));
+                                : MAX2(air_type_bit_size(t->elem) / 8, 1);
+               off += (uint64_t)(sidx * (int64_t)es);
                t = t->elem;
             } else {
                return air_error(c, "instruction: a constant getelementptr into a "
@@ -931,6 +1044,32 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       return air_error(c, "instruction: constant expression %u", k->expr_op), NULL;
    }
    return air_error(c, "instruction: constant kind %u", k->ckind), NULL;
+}
+
+/* (GPU-50 B38) Sign-extend a narrow integer constant (i8/i16/i32) to int64_t for LLVM GEP indices */
+static bool
+air_const_sext_i64(const struct air_value *v, int64_t *out)
+{
+   uint64_t u = 0;
+   if (!air_const_uint(v, &u))
+      return false;
+   if (v && v->type && v->type->kind == AIR_TYPE_INT && v->type->bits > 0 && v->type->bits < 64) {
+      unsigned bits = v->type->bits;
+      uint64_t mask = (1ull << bits) - 1;
+      u &= mask;
+      if (u & (1ull << (bits - 1)))
+         u |= ~mask;
+   }
+   *out = (int64_t)u;
+   return true;
+}
+
+static nir_def *
+gep_index_i32(nir_builder *b, nir_def *idx)
+{
+   if (idx->bit_size == 1)
+      return nir_ineg(b, nir_b2i32(b, idx));
+   return nir_i2i32(b, idx);
 }
 
 /* -- memory ------------------------------------------------------------- */
@@ -3001,27 +3140,29 @@ translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned
       return false;
    nir_def *base = nir_iadd_imm(&c->b, nir_imul_imm(&c->b, index, l->stride), a->offset);
 
-   /* the components as stored, then as the shader's type wants them. A narrow one
-    * is taken out of the 32-bit word that holds it (Metal aligns an attribute's
-    * offset and its buffer's stride to 4, so the words are aligned and a
-    * component never straddles two), each component 32 bits wide from here on:
-    * an integer extended by its kind's sign, a half widened to a float. */
+   /* the components as stored, then as the shader's type wants them.
+    * (GPU-50 B43) Align each byte address down to 4 bytes and extract using the
+    * dynamic sub-dword byte offset ((addr & 3) * 8) so sub-dword attribute
+    * offsets and strides (e.g. uchar2/ushort2 at offset 2) work; when offset
+    * and stride are 4-aligned, NIR constant-folds addr & 3 to (byte & 3). */
    nir_def *comp[4];
    for (unsigned i = 0; i < f->comps; i++) {
       const unsigned byte = i * (f->bits / 8);
-      nir_def *word = nir_load_ssbo(&c->b, 1, 32, nir_imm_int(&c->b, a->buffer_index),
-                                    nir_iadd_imm(&c->b, base, byte & ~3u), .align_mul = 4);
-      const unsigned shift = (byte & 3u) * 8;
+      nir_def *addr = nir_iadd_imm(&c->b, base, byte);
       if (f->bits == 32) {
-         comp[i] = word;
-      } else if (f->kind == 'h') {
-         comp[i] = nir_unpack_half_2x16_split_x(&c->b, nir_ushr_imm(&c->b, word, shift));
-      } else if (f->kind == 's' || f->kind == 'S') {
-         comp[i] = nir_ibitfield_extract(&c->b, word, nir_imm_int(&c->b, shift),
-                                         nir_imm_int(&c->b, f->bits));
+         comp[i] = nir_load_ssbo(&c->b, 1, 32, nir_imm_int(&c->b, a->buffer_index),
+                                 addr, .align_mul = 4);
       } else {
-         comp[i] = nir_ubitfield_extract(&c->b, word, nir_imm_int(&c->b, shift),
-                                         nir_imm_int(&c->b, f->bits));
+         nir_def *word = nir_load_ssbo(&c->b, 1, 32, nir_imm_int(&c->b, a->buffer_index),
+                                       nir_iand_imm(&c->b, addr, ~3u), .align_mul = 4);
+         nir_def *shift = nir_ishl_imm(&c->b, nir_iand_imm(&c->b, addr, 3u), 3);
+         if (f->kind == 'h') {
+            comp[i] = nir_unpack_half_2x16_split_x(&c->b, nir_ushr(&c->b, word, shift));
+         } else if (f->kind == 's' || f->kind == 'S') {
+            comp[i] = nir_ibitfield_extract(&c->b, word, shift, nir_imm_int(&c->b, f->bits));
+         } else {
+            comp[i] = nir_ubitfield_extract(&c->b, word, shift, nir_imm_int(&c->b, f->bits));
+         }
       }
    }
    if (f->bgra && f->comps >= 3) {
@@ -3523,6 +3664,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       nir_def *loaded = nir_load_var(&c->b, var);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
+      else if (air_nir_bit_size(c, t) < loaded->bit_size)
+         /* (GPU-50 B41) make_io_var allocates 32-bit GLSL_TYPE_INT for i8 varyings; narrow back to 8-bit */
+         loaded = nir_u2uN(&c->b, loaded, air_nir_bit_size(c, t));
       c->params[param] = air_val_ssa(c, loaded);
       return true;
    }
@@ -3694,6 +3838,8 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    }
 
    nir_variable *var = make_io_var(c, nir_var_shader_out, t, location, name);
+   if (rt >= 0 && glsl_get_vector_elements(var->type) < 4)
+      var->type = glsl_vector_type(glsl_get_base_type(var->type), 4);   /* see pad_color_output */
    var->data.index = index;
    var->data.driver_location = c->nir->num_outputs++;
    c->outputs[field].location = location;
@@ -3902,16 +4048,17 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
     * slot can only resolve an offset it can read (slot_cell).
     */
    uint64_t stride = air_type_alloc_size(c->m, t);
-   uint64_t first_const;
-   if (air_const_uint(in->operands[1], &first_const)) {
-      uint32_t off = (uint32_t)first_const * (uint32_t)stride;
+   int64_t first_const;
+   if (air_const_sext_i64(in->operands[1], &first_const)) {
+      uint32_t off = (uint32_t)((int64_t)first_const * (int64_t)stride);
       if (off)
          p = air_ptr_add(c, p, nir_imm_int(&c->b, off));
    } else {
       nir_def *first = air_get_ssa(c, in->operands[1]);
       if (!first)
          return false;
-      p = air_ptr_add(c, p, nir_imul_imm(&c->b, nir_u2u32(&c->b, first), stride));
+      /* (GPU-50 B38) LLVM GEP narrow indices (i8/i16) are sign-extended, not zero-extended */
+      p = air_ptr_add(c, p, nir_imul_imm(&c->b, gep_index_i32(&c->b, first), stride));
    }
 
    for (unsigned i = 2; i < in->num_operands; i++) {
@@ -3932,23 +4079,14 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
       } else if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_VECTOR) {
          uint64_t es = t->kind == AIR_TYPE_ARRAY ? air_type_alloc_size(c->m, t->elem)
                                                  : MAX2(air_type_bit_size(t->elem) / 8, 1);
-         /* A CONSTANT INDEX IS A CONSTANT OFFSET, and saying so here is not an
-          * optimisation: a slot resolves a byte offset into one of its members
-          * only when that offset is decidable while translating (slot_cell), and
-          * `getelementptr inbounds i8, ptr %local, i64 4` -- which is how a byte
-          * offset into a struct reaches one -- used to arrive as an SSA value
-          * because nir_builder does not fold. The arithmetic is the same one
-          * the SSA path performs: nir_u2u32 takes the low 32 bits and
-          * nir_imul_imm multiplies in 32-bit wrapping, so this folds to the
-          * identical number rather than to a more correct one.
-          */
-         uint64_t ci;
-         if (air_const_uint(in->operands[i], &ci)) {
-            uint32_t off = (uint32_t)ci * (uint32_t)es;
+         /* (GPU-50 B38) Sign-extend narrow array/vector GEP indices in both constant & SSA paths */
+         int64_t ci;
+         if (air_const_sext_i64(in->operands[i], &ci)) {
+            uint32_t off = (uint32_t)(ci * (int64_t)es);
             if (off)
                p = air_ptr_add(c, p, nir_imm_int(&c->b, off));
          } else {
-            p = air_ptr_add(c, p, nir_imul_imm(&c->b, nir_u2u32(&c->b, idx), es));
+            p = air_ptr_add(c, p, nir_imul_imm(&c->b, gep_index_i32(&c->b, idx), es));
          }
          t = t->elem;
       } else {
@@ -4297,18 +4435,25 @@ translate_cmp(struct air_ctx *c, const struct air_inst *in)
    nir_def *y = air_get_ssa(c, in->operands[1]);
    if (!x || !y)
       return false;
+   /* (GPU-50 B43) Preserve IEEE-754 ordered vs unordered NaN semantics when !NNAN.
+    * Under fast-math (NNAN / UNSAFE_ALGEBRA), keep the single NIR op with zero overhead. */
+   const bool nnan = (in->flags & (AIR_FMF_NNAN | AIR_FMF_UNSAFE_ALGEBRA)) != 0;
    nir_def *res;
    switch (in->sub) {
-   /* NaN never appears in these shaders (nnan is set on every one), so the
-    * ordered and unordered forms of a comparison are the same comparison;
-    * what differs is only the answer when an operand is NaN.
-    */
-   case AIR_FCMP_OEQ: case AIR_FCMP_UEQ: res = nir_feq(&c->b, x, y); break;
-   case AIR_FCMP_ONE: case AIR_FCMP_UNE: res = nir_fneu(&c->b, x, y); break;
-   case AIR_FCMP_OGT: case AIR_FCMP_UGT: res = nir_flt(&c->b, y, x); break;
-   case AIR_FCMP_OGE: case AIR_FCMP_UGE: res = nir_fge(&c->b, x, y); break;
-   case AIR_FCMP_OLT: case AIR_FCMP_ULT: res = nir_flt(&c->b, x, y); break;
-   case AIR_FCMP_OLE: case AIR_FCMP_ULE: res = nir_fge(&c->b, y, x); break;
+   case AIR_FCMP_OEQ: res = nir_feq(&c->b, x, y); break;
+   case AIR_FCMP_UEQ: res = nnan ? nir_feq(&c->b, x, y)
+                                 : nir_inot(&c->b, nir_ior(&c->b, nir_flt(&c->b, x, y), nir_flt(&c->b, y, x))); break;
+   case AIR_FCMP_ONE: res = nnan ? nir_fneu(&c->b, x, y)
+                                 : nir_ior(&c->b, nir_flt(&c->b, x, y), nir_flt(&c->b, y, x)); break;
+   case AIR_FCMP_UNE: res = nir_fneu(&c->b, x, y); break;
+   case AIR_FCMP_OGT: res = nir_flt(&c->b, y, x); break;
+   case AIR_FCMP_UGT: res = nnan ? nir_flt(&c->b, y, x) : nir_inot(&c->b, nir_fge(&c->b, y, x)); break;
+   case AIR_FCMP_OGE: res = nir_fge(&c->b, x, y); break;
+   case AIR_FCMP_UGE: res = nnan ? nir_fge(&c->b, x, y) : nir_inot(&c->b, nir_flt(&c->b, x, y)); break;
+   case AIR_FCMP_OLT: res = nir_flt(&c->b, x, y); break;
+   case AIR_FCMP_ULT: res = nnan ? nir_flt(&c->b, x, y) : nir_inot(&c->b, nir_fge(&c->b, x, y)); break;
+   case AIR_FCMP_OLE: res = nir_fge(&c->b, y, x); break;
+   case AIR_FCMP_ULE: res = nnan ? nir_fge(&c->b, y, x) : nir_inot(&c->b, nir_flt(&c->b, y, x)); break;
    case AIR_FCMP_ORD: res = nir_iand(&c->b, nir_feq(&c->b, x, x), nir_feq(&c->b, y, y)); break;
    case AIR_FCMP_UNO: res = nir_ior(&c->b, nir_fneu(&c->b, x, x), nir_fneu(&c->b, y, y)); break;
    case AIR_FCMP_FALSE: res = nir_imm_false(&c->b); break;
@@ -4744,7 +4889,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * taking rather than refusing: two configurations that disagree about
        * everything else converge here.
        */
-      air_set(c, &in->base, air_val_ssa(c, nir_vector_insert(&c->b, v, x, i)));
+      /* (GPU-50 B43) an i1 index as a number: nir_vector_insert compares it with each lane, and lane 2 is 0 in one bit
+       * (every other width holds a lane, and a constant has to stay one) */
+      nir_def *idx = i->bit_size == 1 ? nir_b2i32(&c->b, i) : i;
+      air_set(c, &in->base, air_val_ssa(c, nir_vector_insert(&c->b, v, x, idx)));
       return true;
    }
    case AIR_OP_SHUFFLEVEC: {
@@ -4793,6 +4941,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          }
          if (undef) {
             comps[i] = nir_undef(&c->b, 1, x->bit_size);
+         } else if (sel < 0) {
+            return air_error(c, "instruction: a negative shuffle index");
          } else if (sel < x->num_components) {
             comps[i] = nir_channel(&c->b, x, sel);
          } else if (sel - x->num_components < y->num_components) {
@@ -4923,6 +5073,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return false;
       unsigned slot;
       if (slot_base(c, p, &slot)) {
+         if (!slot_read(c, slot, 0, in->base.type))
+            return air_error(c, "instruction: a load from a local holding a pointer stored in "
+                                "multiple blocks: which value it reads depends on the path");
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
          if (!v)
             return air_error(c, "instruction: a load from a local that holds a "
@@ -4938,6 +5091,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        */
       uint64_t soff;
       if (slot_at_const(c, p, &slot, &soff)) {
+         if (!slot_read(c, slot, soff, in->base.type))
+            return air_error(c, "instruction: a load from a member of a local holding a pointer "
+                                "stored in multiple blocks: which value it reads depends on the path");
          struct air_val **cell = slot_cell(c, slot, soff, in->base.type);
          if (cell && *cell) {
             air_set(c, &in->base, *cell);
@@ -5038,6 +5194,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (c->slots[sslot].init)
             return air_error(c, "instruction: a store into a read-only global, which is "
                                 "where its own initialiser lives");
+         if (!slot_wrote(c, sslot, 0, air_type_alloc_size(c->m, in->operands[0]->type), sv))
+            return air_error(c, "instruction: a store into a local holding a pointer that a load "
+                                "before it reads on the next turn of a loop");
          c->slots[sslot].val = sv;
          return true;
       }
@@ -5054,6 +5213,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          struct air_val **cell = slot_cell(c, sslot, soff,
                                            in->operands[0]->type);
          if (cell) {
+            if (!slot_wrote(c, sslot, soff, air_type_alloc_size(c->m, in->operands[0]->type), sv))
+               return air_error(c, "instruction: a store into a local holding a pointer that a load "
+                                   "before it reads on the next turn of a loop");
             *cell = sv;
             return true;
          }
@@ -5133,6 +5295,22 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    n->cf_node.parent = &c->b.impl->cf_node;
    _mesa_hash_table_insert(c->blocks, b, n);
    return n;
+}
+
+/* (GPU-50, davinci e4f6c309) A colour output of fewer than four components: the rest are 0, 0 and 1, as a texture read of
+ * such a format gives them. Left out, they are whatever the register held, and a target with more components than the
+ * function returns (an RGBA one drawn with a float) keeps that as its colour and alpha. */
+static nir_def *
+pad_color_output(struct air_ctx *c, const nir_variable *var, nir_def *d)
+{
+   if (c->nir->info.stage != MESA_SHADER_FRAGMENT || var->data.location < FRAG_RESULT_DATA0 || d->num_components >= 4)
+      return d;
+   const bool fl = glsl_type_is_float_16_32_64(var->type);
+   nir_def *comp[4];
+   for (unsigned i = 0; i < 4; i++)
+      comp[i] = i < d->num_components ? nir_channel(&c->b, d, i) :
+                fl ? nir_imm_floatN_t(&c->b, i == 3 ? 1.0 : 0.0, d->bit_size) : nir_imm_intN_t(&c->b, i == 3, d->bit_size);
+   return nir_vec(&c->b, comp, 4);
 }
 
 static bool
@@ -5239,6 +5417,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          if (glsl_type_is_integer(ot) && glsl_get_bit_size(ot) == 32 && d->bit_size < 32 &&
              d->bit_size > 1)
             d = nir_u2u32(&c->b, d);
+         d = pad_color_output(c, c->outputs[i].var, d);
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -5248,7 +5427,15 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       return air_error(c, "instruction: a returned value that is not a number");
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
+   /* (GPU-50 B41) Match struct return path: widen i1/i8/i16 into 32-bit integer output vars */
+   nir_def *d = v->def;
+   if (io_is_boolean(rt) && d->bit_size == 1)
+      d = nir_b2iN(&c->b, d, 32);
+   const struct glsl_type *ot = c->outputs[0].var->type;
+   if (glsl_type_is_integer(ot) && glsl_get_bit_size(ot) == 32 && d->bit_size < 32 && d->bit_size > 1)
+      d = nir_u2u32(&c->b, d);
+   d = pad_color_output(c, c->outputs[0].var, d);
+   nir_store_var(&c->b, c->outputs[0].var, d, BITFIELD_MASK(d->num_components));
    return true;
 }
 
@@ -5942,6 +6129,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
           * shape and the source is passed unconverted, so the two match by
           * construction rather than by a width this would have to choose.
           */
+         const struct air_val *pa = argv ? argv[i] : NULL;
+         if (pa && pa->kind == AIR_VAL_PTR && pa->ptr.class == AIR_PTR_SLOT && pa->ptr.binding < c->num_slots &&
+             !slot_read(c, pa->ptr.binding, 0, c->slots[pa->ptr.binding].type)) {
+            air_error(c, "intrinsic: a call passing a local that holds a pointer as argument %u, stored in "
+                         "multiple blocks: which value it reads depends on the path", i);
+            return NULL;
+         }
          nir_def *sv[AIR_MAX_SLOT_LEAVES];
          unsigned ns = 0;
          if (!slot_arg_leaves(c, argv ? argv[i] : NULL, sv, &ns))
@@ -6532,12 +6726,8 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
    if (!fn)
       return false;   /* translate_callee has said why */
 
-   unsigned bits = air_nir_bit_size(c, rt);
-   unsigned comps = air_nir_components(rt);
-   const struct glsl_type *gt =
-      glsl_vector_type(bits == 16 ? GLSL_TYPE_FLOAT16 :
-                       bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT, comps);
-   nir_variable *tmp = nir_local_variable_create(c->b.impl, gt, "libret");
+   /* (GPU-50 B41) Match translate_callee's param_glsl_type (handles i1 -> BOOL, i8 -> UINT8) */
+   nir_variable *tmp = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt), "libret");
 
    nir_call_instr *call = nir_call_instr_create(c->nir, fn);
    unsigned idx = 0;
@@ -6879,12 +7069,8 @@ stitch_graph(struct air_ctx *c)
          return air_error(c, "stitch: node %u calls %s, whose result is neither a "
                              "scalar nor a vector", n, node->function);
 
-      unsigned bits = air_nir_bit_size(c, rt);
-      unsigned comps = air_nir_components(rt);
-      const struct glsl_type *gt =
-         glsl_vector_type(bits == 16 ? GLSL_TYPE_FLOAT16 :
-                          bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT, comps);
-      nir_variable *tmp = nir_local_variable_create(c->b.impl, gt, "node");
+      /* (GPU-50 B41) Match translate_callee's param_glsl_type (handles i1 -> BOOL, i8 -> UINT8) */
+      nir_variable *tmp = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt), "node");
 
       nir_call_instr *call = nir_call_instr_create(c->nir, fn);
       unsigned idx = 0;
@@ -7264,7 +7450,7 @@ agg_phi_store(struct air_ctx *c, const struct air_type *t, const struct air_val 
 }
 
 static bool
-translate_body(struct air_ctx *c)
+translate_blocks(struct air_ctx *c)
 {
    const struct air_function *f = c->fn;
 
@@ -7363,12 +7549,23 @@ translate_body(struct air_ctx *c)
    int *taken_succ = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
+   c->cur_body = f;
+   c->cur_taken_succ = taken_succ;
+   c->cur_block = &f->blocks[0];
+   for (unsigned i = 0; i < f->num_args; i++) {   /* a slot argument came in filled (translate_callee) */
+      struct hash_entry *e = _mesa_hash_table_search(c->values, &f->args[i]);
+      unsigned s;
+      uint64_t off;
+      if (e && slot_at_const(c, e->data, &s, &off) && !c->slots[s].init && !c->slots[s].num_stores)
+         (void)slot_wrote(c, s, 0, air_type_alloc_size(c->m, c->slots[s].type), c->slots[s].val);
+   }
 
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
       if (!live[bi])
          continue;
       const struct air_block *blk = &f->blocks[bi];
+      c->cur_block = blk;
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
 
@@ -7577,6 +7774,9 @@ translate_body(struct air_ctx *c)
 
    /* the phi stores, now that every value exists */
    for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+      /* (GPU-50 B39) Skip dead blocks and dead folded-branch edges matching resolve_pointer_phi */
+      if (!live[bi])
+         continue;
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
@@ -7585,6 +7785,9 @@ translate_body(struct air_ctx *c)
          struct hash_entry *pe2 = c->ptr_phis ? _mesa_hash_table_search(c->ptr_phis, in) : NULL;
          if (pe2) {
             for (unsigned k = 0; k < in->num_operands; k++) {
+               unsigned pred_bi = in->targets[k]->index;
+               if (!live[pred_bi] || (taken_succ[pred_bi] >= 0 && taken_succ[pred_bi] != (int)bi))
+                  continue;
                struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
                if (!ce || undef_operand(in->operands[k]))
                   continue;
@@ -7600,6 +7803,9 @@ translate_body(struct air_ctx *c)
          if (!re)
             continue; /* a phi in an unreachable block, or one of pointers */
          for (unsigned k = 0; k < in->num_operands; k++) {
+            unsigned pred_bi = in->targets[k]->index;
+            if (!live[pred_bi] || (taken_succ[pred_bi] >= 0 && taken_succ[pred_bi] != (int)bi))
+               continue;
             struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
@@ -7648,6 +7854,21 @@ translate_body(struct air_ctx *c)
       }
    }
    return true;
+}
+
+/* One body, with the block it stands in kept for slot_read and slot_wrote. A callee is translated in the middle of its
+ * caller's, so what was there is put back. */
+static bool
+translate_body(struct air_ctx *c)
+{
+   const struct air_function *saved_body = c->cur_body;
+   const struct air_block *saved_block = c->cur_block;
+   const int *saved_taken = c->cur_taken_succ;
+   const bool ok = translate_blocks(c);
+   c->cur_body = saved_body;
+   c->cur_block = saved_block;
+   c->cur_taken_succ = saved_taken;
+   return ok;
 }
 
 /* -- module-scope variables --------------------------------------------- */
@@ -7932,6 +8153,34 @@ air_null_texture_slot(struct air_ctx *c)
  * through unchanged instead of deciding it, which is the only honest thing to
  * do from here: the decision belongs with whoever fills `supplied` in.
  */
+/* (GPU-50 B41) Is block BI of F run whenever F is, whichever way its branches go? It is when no return can be reached
+ * from the entry without it. (A store behind a branch may not happen; the one after the branches meet again does.) */
+static bool
+block_always_runs(struct air_ctx *c, const struct air_function *f, unsigned bi)
+{
+   if (bi == 0)
+      return true;
+   bool *seen = rzalloc_array(c->mem_ctx, bool, f->num_blocks);
+   unsigned *todo = ralloc_array(c->mem_ctx, unsigned, f->num_blocks);
+   unsigned n = 0;
+   seen[0] = true;
+   todo[n++] = 0;
+   while (n) {
+      const struct air_block *blk = &f->blocks[todo[--n]];
+      const struct air_inst *term = blk->num_insts ? blk->insts[blk->num_insts - 1] : NULL;
+      if (!term || term->op == AIR_OP_RET)
+         return false;
+      for (unsigned k = 0; k < term->num_targets; k++) {
+         const unsigned to = term->targets[k]->index;
+         if (to != bi && !seen[to]) {
+            seen[to] = true;
+            todo[n++] = to;
+         }
+      }
+   }
+   return true;
+}
+
 static void
 plan_global_folding(struct air_ctx *c)
 {
@@ -7972,7 +8221,7 @@ plan_global_folding(struct air_ctx *c)
                         continue;
                      }
                      if (in->op == AIR_OP_STORE && oi == 1 &&
-                         in->operands[0]->type == t && is_init) {
+                         in->operands[0]->type == t && is_init && block_always_runs(c, f, bi)) {
                         stores++;
                         continue;
                      }
@@ -8028,7 +8277,7 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
    case AIR_CONST_FLOAT: {
       const unsigned bytes = t->kind == AIR_TYPE_INT ? (t->bits + 7) / 8 : t->kind == AIR_TYPE_HALF || t->kind == AIR_TYPE_BFLOAT ? 2 :
                              t->kind == AIR_TYPE_FLOAT ? 4 : t->kind == AIR_TYPE_DOUBLE ? 8 : 0;
-      if (bytes == 0 || bytes > 8)
+      if (bytes == 0 || bytes > 8 || bytes > size)
          return false;
       memcpy(dst, &k->u, bytes);   /* little-endian, as the GPU reads it */
       return true;
@@ -8037,15 +8286,42 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
    case AIR_CONST_AGGREGATE: {
       if (t->kind != AIR_TYPE_ARRAY && t->kind != AIR_TYPE_VECTOR && t->kind != AIR_TYPE_STRUCT)
          return false;
+      /* (GPU-50 B37) Bounds-check element count and every write offset against alloc size */
+      const unsigned max_elems = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+      if (k->num_elems > max_elems)
+         return false;
       memset(dst, 0, size);
+      /* Bit-packed <N x i1> vectors occupy DIV_ROUND_UP(N, 8) bytes, not N bytes */
+      if (t->kind == AIR_TYPE_VECTOR && t->elem && t->elem->kind == AIR_TYPE_INT && t->elem->bits == 1) {
+         for (unsigned i = 0; i < k->num_elems; i++) {
+            uint64_t bit = 0;
+            if (k->ckind == AIR_CONST_DATA) {
+               bit = k->data[i] & 1u;
+            } else {
+               const struct air_constant *ek = air_value_as_constant(k->elems[i]);
+               if (!ek)
+                  return false;
+               if (ek->ckind == AIR_CONST_INT)
+                  bit = ek->u & 1u;
+               else if (ek->ckind != AIR_CONST_NULL && ek->ckind != AIR_CONST_UNDEF && ek->ckind != AIR_CONST_POISON)
+                  return false;
+            }
+            if (i / 8 >= size)
+               return false;
+            if (bit)
+               dst[i / 8] |= (uint8_t)(1u << (i % 8));
+         }
+         return true;
+      }
       for (unsigned i = 0; i < k->num_elems; i++) {
          const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+         const uint64_t eb = air_type_alloc_size(c->m, et);
          /* a vector's elements are packed at the element's size, an array's at its stride */
          const uint64_t at = t->kind == AIR_TYPE_STRUCT ? air_struct_member_offset(c->m, t, i)
-                           : t->kind == AIR_TYPE_VECTOR ? i * (uint64_t)((air_type_alloc_size(c->m, et)))
-                           : i * air_type_alloc_size(c->m, et);
+                           : i * eb;
+         if (at > size || eb > size - at)
+            return false;
          if (k->ckind == AIR_CONST_DATA) {
-            const uint64_t eb = air_type_alloc_size(c->m, et);
             if (eb > 8)
                return false;
             memcpy(dst + at, &k->data[i], eb);
@@ -8119,6 +8395,16 @@ plan_globals(struct air_ctx *c)
             }
          }
          struct air_shader_info *info = c->info;
+         /* (GPU-50, davinci 1220b113) one index for every inline sampler of the same state, so that a function and the
+          * ones linked into it, which each declare their own, name one sampler, and the hardware's sixteen last */
+         unsigned same = 0;
+         while (same < info->num_resources && !(info->resources[same].kind == AIR_RESOURCE_SAMPLER &&
+                info->resources[same].inline_sampler && info->resources[same].sampler_state == word))
+            same++;
+         if (same < info->num_resources) {
+            pl->binding = info->resources[same].index;
+            continue;
+         }
          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
                                     info->num_resources + 1);
          info->resources[info->num_resources++] = (struct air_resource) {
@@ -8318,6 +8604,54 @@ resolve_computed_locations(struct air_ctx *c)
                           r->name ? r->name : "a resource", (unsigned long long)gpl->bits);
       r->index = (unsigned)gpl->bits;
       c->params[l->param]->ptr.binding = (unsigned)gpl->bits;
+   }
+   /* (GPU-50 B43) Re-place inline samplers past any resolved computed sampler bindings so
+    * inline samplers planned in plan_globals() never collide with computed sampler indices. */
+   if (c->num_computed_locations) {
+      unsigned next_samp = 0;
+      bool has_inline = false;
+      for (unsigned k = 0; k < c->info->num_resources; k++) {
+         const struct air_resource *r = &c->info->resources[k];
+         if (r->kind != AIR_RESOURCE_SAMPLER)
+            continue;
+         if (r->inline_sampler)
+            has_inline = true;
+         else
+            next_samp = MAX2(next_samp, r->index + 1);
+      }
+      if (has_inline) {
+         /* (every move decided against the old indices, then applied to the globals once: globals of the same state share one) */
+         const unsigned count = c->info->num_resources;
+         unsigned *was = ralloc_array(c->mem_ctx, unsigned, MAX2(count, 1));
+         bool moved = false;
+         for (unsigned k = 0; k < count; k++) {
+            struct air_resource *r = &c->info->resources[k];
+            was[k] = r->index;
+            if (r->kind != AIR_RESOURCE_SAMPLER || !r->inline_sampler)
+               continue;
+            if (r->index < next_samp) {
+               r->index = next_samp++;
+               moved = true;
+            } else {
+               next_samp = r->index + 1;
+            }
+         }
+         for (unsigned gi = 0; moved && c->global_plan && gi < c->m->num_globals; gi++) {
+            struct air_global_plan *pl = &c->global_plan[gi];
+            const char *gn = c->m->globals[gi]->base.name;
+            if (pl->skip || pl->class != AIR_PTR_SAMPLER || !gn || strncmp(gn, "__air_sampler_state", 19))
+               continue;
+            for (unsigned k = 0; k < count; k++) {
+               const struct air_resource *r = &c->info->resources[k];
+               if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && was[k] == pl->binding) {
+                  pl->binding = r->index;
+                  break;
+               }
+            }
+         }
+         if (moved)
+            materialise_globals(c);
+      }
    }
    return true;
 }

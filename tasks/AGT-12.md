@@ -24,7 +24,7 @@
 
 Keep anything other people might need for their own diagnostics and debugging; remove the rest. Git keeps what is removed.
 
-## Removed (20 files)
+## Removed (21 files)
 
 - `tools/agent/nami-trace-rs.py`: an older copy of `nami-trace.py` with two extra debug prints.
 - `tools/agent/bench/` (8 files): scripts for iOS 16's Metal bundle; `prof/` and `pa27 trace|session|shot` do these jobs.
@@ -34,14 +34,13 @@ Keep anything other people might need for their own diagnostics and debugging; r
   `xnu-tree-convert.sh`, `hfsgrow-backup.sh` (one-off jobs), `token-ledger.py` (a retired workflow),
   `localbuild/hmv7-sweep.sh` (`prof/ir3sweep.sh` replaced it).
 - `tools/redfin-boot.sh`, `redfin-ram-base.py`: the old way to make and boot images, now `pa27 mkimage` / `pa27 boot`.
+- `tools/ios27root/gen-usr02-patch.py`: patched an installed phone during bring-up; its list still switched off Bluetooth, cellular
+  and the camera daemon. The installer replaced it (owner: "remove it").
 
 ## Kept under the rule
 
 All GPU analysis and bring-up scripts of the first list B, plus `gpu-owners.py`, `nfc-oslog.sh`, `unpack_bootv2.py`,
 `launchd-add-job.py`, and `bench/p5-agg.py` as `tools/agent/scanout-agg.py` (it reads lines the kernel still prints).
-
-Open: `tools/ios27root/gen-usr02-patch.py`. It is out of date (its list still switches off Bluetooth, cellular and the camera
-daemon); the owner decides whether it goes.
 
 ## Steps
 

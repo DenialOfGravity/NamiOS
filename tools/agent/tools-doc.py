@@ -65,7 +65,7 @@ GROUPS = [
     ('Build the iOS root', '', '''
         tools/: mkios27root-wsl.sh mkapfs.py apfs-grow.py remotezip.py ios_profile.py dsc_reader.py dsc-relink.py
         fix-ios27-macho.py launchd-add-job.py launchd-fips-noverify.py
-        tools/ios27root/: gen-launchd-plist.py gen-usr02-patch.py
+        tools/ios27root/: gen-launchd-plist.py
         tools/pacstrip/: pacstrip.c fips26.py'''),
     ('Check the repository', '', '''
         tools/: validate-repo.py layer-audit.py check-nami-abi.py xnu-diff-audit.py docs-gen.py

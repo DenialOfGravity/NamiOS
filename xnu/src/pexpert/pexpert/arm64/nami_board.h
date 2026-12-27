@@ -72,6 +72,11 @@ const char *nami_board_gpu_model(void);
 const char *nami_board_default_bootargs(void);
 const char *nami_board_source(void);
 const char *nami_board_missing(void);
+uint32_t    nami_board_fdt_size(void);
+const char *nami_board_fdt_model(void);
+const char *nami_board_fdt_compat(void);
+const char *nami_board_fdt_counts(void);
+const char *nami_board_fdt_diff(void);
 
 #ifdef __cplusplus
 }

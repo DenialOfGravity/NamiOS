@@ -92,7 +92,7 @@ def redfin_like(soc_ranges=b'', smem=0x80900000):
                                    ('reg', u32(0x3d00000, 0x40000, 0x3d61000, 0x800, 0x3de0000, 0x1000)),
                                    ('reg-names', s('kgsl_3d0_reg_memory', 'cx_dbgc', 'rscc')),
                                    ('interrupts', u32(0, 300, 4)),
-                                   ('iommus', u32(0x31, 0x0, 0x401, 0x31, 0x5, 0x400, 0x31, 0x4, 0x0))], []),
+                                   ('iommus', u32(0x31, 0x0, 0x401, 0x31, 0x5, 0x400, 0x31, 0x4, 0x400))], []),
         ('qcom,gpucc@3d90000', [('compatible', s('qcom,lito-gpucc', 'syscon')), ('reg', u32(0x3d90000, 0x9000))], []),
         ('qcom,lpass@3000000', [('compatible', s('qcom,pil-tz-generic')), ('reg', u32(0x3000000, 0x100)), ('memory-region', u32(0x11))], []),
         ('qcom,mss@4080000', [('compatible', s('qcom,pil-tz-generic')), ('reg', u32(0x4080000, 0x100)), ('memory-region', u32(0x13))], []),

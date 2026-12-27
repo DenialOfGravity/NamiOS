@@ -152,7 +152,7 @@ STREAMS = [
     ('venus_np', (0x1304, 0xe0), 'xnu sweet_venus CVP non-pixel', ('iommu', r'^qcom,msm-vidc$', 5)),
     ('gpu_user', (0x0, 0x401), 'xnu sweet_a6xx GPU_SID', ('iommu', r'^qcom,kgsl-3d0$', 0)),
     ('gmu_kernel', (0x5, 0x400), 'xnu sweet_a6xx GMU_SID', ('iommu', r'^qcom,kgsl-3d0$', 1)),
-    ('gmu_aux', (0x4, 0x0), 'xnu sweet_a6xx gmu smr4', ('iommu', r'^qcom,kgsl-3d0$', 2)),
+    ('gmu_aux', (0x4, 0x400), 'xnu sweet_a6xx gmu smr4', ('iommu', r'^qcom,kgsl-3d0$', 2)),
 ]
 # a selector that finds several nodes keeps them all (--check agrees when the code's value is one of them),
 # except these: the n-th hit by address (two TSENS controllers; QUP wrapper 0 of two; CSIPHY0)

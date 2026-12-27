@@ -283,4 +283,4 @@ venus4 = [0x1360, 0x0]
 venus_np = [0x1304, 0xe0]   # Venus CVP non-pixel secure persist (apps_smmu)
 gpu_user = [0x0, 0x401]     # Adreno gfx3d_user (kgsl_smmu; 0 is valid)
 gmu_kernel = [0x5, 0x400]   # Adreno gmu_kernel (kgsl_smmu)
-gmu_aux = [0x4, 0x0]        # Adreno GMU auxiliary stream (kgsl_smmu)
+gmu_aux = [0x4, 0x400]      # Adreno GMU auxiliary stream (kgsl_smmu, DT gmu_user)

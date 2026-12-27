@@ -52,8 +52,8 @@
 #define SWEET_IDLE_CLUSTER_PC    0x41002244u
 #define SWEET_IDLE_AOSS_SLEEP    0x4100c244u
 
-#define SWEET_BC_CTL_PA          0x17c20000u    /* CNTCTLBase */
-#define SWEET_BC_FRAME_PA        0x17c21000u    /* frame 0 CNTBase */
+#include <pexpert/arm64/nami_board.h>
+#define SWEET_BC_FRAME_OFF       0x1000u        /* frame 0 CNTBase offset from CNTCTLBase */
 #define SWEET_BC_INTID           (32u + 8u)     /* frame 0 physical timer, SPI 8, level */
 #define SWEET_BC_CVAL_LO         0x20u
 #define SWEET_BC_CVAL_HI         0x24u
@@ -491,8 +491,14 @@ sweet_idle_setup(void)
 	/* the broadcast timer's interrupt must reach CPU0 */
 	thread_bind(master_processor);
 	thread_block(THREAD_CONTINUE_NULL);
-	vm_offset_t ctl = ml_io_map(SWEET_BC_CTL_PA, 0x1000);
-	sweet_bc = ml_io_map(SWEET_BC_FRAME_PA, 0x1000);
+	uint64_t bc_ctl_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_BC_TIMER_CTL, &bc_ctl_pa)) {
+		printf("SWEET IDLE: missing bc_timer_ctl board address, skipping\n");
+		sweet_bc = 0;
+		goto out;
+	}
+	vm_offset_t ctl = ml_io_map((vm_offset_t)bc_ctl_pa, 0x1000);
+	sweet_bc = ml_io_map((vm_offset_t)(bc_ctl_pa + SWEET_BC_FRAME_OFF), 0x1000);
 	if (!ctl || !sweet_bc) {
 		printf("SWEET IDLE: timer map failed\n");
 		sweet_bc = 0;

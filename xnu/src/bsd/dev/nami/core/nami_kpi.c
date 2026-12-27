@@ -16,9 +16,15 @@
 #include <arm/machine_routines.h>
 #include <arm/caches_internal.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
 #include <kern/processor.h>
 #include "nami_kpi.h"
 
+extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
+extern struct processor *thread_bind(struct processor *processor);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern vm_map_address_t phystokv(uint64_t pa);
 extern boolean_t pmap_valid_address(uint64_t pa);
@@ -183,16 +189,16 @@ nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
 kern_return_t
 nami_kpi_kmem_alloc_contig(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
     vm_offset_t mask, ppnum_t max_pnum, ppnum_t pnum_mask,
-    kma_flags_t flags, vm_tag_t tag)
+    uint32_t flags, vm_tag_t tag)
 {
-	return kmem_alloc_contig(map, addrp, size, mask, max_pnum, pnum_mask, flags, tag);
+	return kmem_alloc_contig(map, addrp, size, mask, max_pnum, pnum_mask, (kma_flags_t)flags, tag);
 }
 
 kern_return_t
 nami_kpi_kmem_alloc(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
-    kma_flags_t flags, vm_tag_t tag)
+    uint32_t flags, vm_tag_t tag)
 {
-	return kmem_alloc(map, addrp, size, flags, tag);
+	return kmem_alloc(map, addrp, size, (kma_flags_t)flags, tag);
 }
 
 void

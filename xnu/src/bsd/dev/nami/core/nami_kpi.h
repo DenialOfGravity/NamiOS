@@ -69,9 +69,9 @@ int nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
 /* Contiguous / guarded kernel allocations (kmem_alloc_contig & *_guard are not exported). */
 kern_return_t nami_kpi_kmem_alloc_contig(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
                   vm_offset_t mask, ppnum_t max_pnum, ppnum_t pnum_mask,
-                  kma_flags_t flags, vm_tag_t tag);
+                  uint32_t flags, vm_tag_t tag);
 kern_return_t nami_kpi_kmem_alloc(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
-                  kma_flags_t flags, vm_tag_t tag);
+                  uint32_t flags, vm_tag_t tag);
 void          nami_kpi_kmem_free(vm_map_t map, vm_offset_t addr, vm_size_t size);
 
 /* Private VFS size & directory read helpers (vnode_open/vn_rdwr are exported, these are not). */

@@ -35,6 +35,7 @@ PRIVATE_KERNELFILES = \
 	H17.h \
 	VMAPPLE.h \
 	NAMI.h \
+	nami_board.h \
 	nami_board_gen.h
 
 

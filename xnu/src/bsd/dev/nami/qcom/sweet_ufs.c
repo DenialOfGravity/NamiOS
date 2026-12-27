@@ -68,14 +68,9 @@ extern void thread_deallocate(thread_t);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 extern void thread_set_thread_name(thread_t, const char *);
 extern int hz;
+#include "nami_startup.h"
+#include "nami_log.h"
 static void sweet_log_start(void);
-extern void sweet_sample_start(void);
-extern void sweet_cpufreq_init(void);
-extern void sweet_pmem_init(void);
-extern void sweet_gpu_init(void);
-extern void sweet_keys_init(void);
-extern void sweet_sects_init(void);
-extern void sweet_usb_probe(void);
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
 
@@ -2921,435 +2916,27 @@ sweet_ufs_init(void)
 	printf("SWEET UFS GUARD: mode %d, volume %llu of %llu blocks, tail %u blocks\n",
 	    sweet_ufs_guard, su.vol_blocks, su.nblocks, UFS_TAIL_BLOCKS);
 	sweet_log_start();
-	sweet_sample_start();
-	sweet_cpufreq_init();
-#if CONFIG_NAMI_BRINGUP_DEBUG
-	sweet_pmem_init();
-#endif
-	sweet_gpu_init();
-	sweet_keys_init();
-	sweet_sects_init();
-	{
-		extern void sweet_motion_init(void);
-		extern void sweet_haptic_init(void);
-		extern void flame_wlan_init(void);
-		extern void sweet_geniuart_init(void);
-		extern void sweet_btbridge_init(void);
-		extern void sweet_wlan_init(void);
-		extern void sweet_nfc_init(void);
-		extern void sweet_touchid_init(void);
-		extern void sweet_abp_init(void);
-		extern void sweet_loc_init(void);
-		extern void sweet_vmmu_init(void);
-		extern void sweet_venus_init(void);
-		extern void sweet_torch_init(void);
-		extern void sweet_cam_init(void);
-		extern void sweet_icp_init(void);
-		extern void sweet_audio_init(void);
-		extern void sweet_voicedev_init(void);
-		extern void redwood_adsp_init(void);
-		extern void sweet_sensors_init(void);
-		flame_wlan_init();
-		sweet_motion_init();
-		sweet_haptic_init();
-		sweet_audio_init();
-		sweet_voicedev_init();
-		redwood_adsp_init();
-		sweet_sensors_init();
-		sweet_geniuart_init();
-		sweet_btbridge_init();
-		sweet_nfc_init();
-		sweet_touchid_init();
-		sweet_wlan_init();
-		sweet_abp_init();
-		sweet_loc_init();
-		sweet_vmmu_init();
-		sweet_venus_init();
-		sweet_torch_init();
-		sweet_cam_init();
-		sweet_icp_init();
-	}
-	sweet_usb_probe();
+	nami_startup_run();
 	return 0;
 }
 
 /*
- * Persistent console log ("sweetlog"). Filming the phone screen is the only
- * other way to see the console, so every character that reaches the
- * console (kernel printf and /dev/console writes of daemons, both through
- * _cnputs) is also kept in a 4 MiB ring, and once the partition is known
- * and writable a thread copies new ring blocks to the LAST 4 MiB + 4 KiB of
- * the partition every ufslogsecs seconds (default 10), far behind the HFS
- * image at its start. Device block 0 of that area is a header:
- *   "SWEETLOG" | u32 version 1 | u32 ring size | u64 total bytes written
- *   | u64 flush sequence
- * ring offset of byte n = n % ring size. Read it from a recovery with
- * tools/sweet-log-pull.sh. Disabled with boot-arg sweetlog=0.
+ * Persistent console log flusher ("sweetlog"): the 4 MiB ring, uncached
+ * mirrors, and sweet_log_append() live in core/nami_log.c (SYS-12 step 4).
+ * Once the UFS partition is known and writable, sweet_log_thread() flushes
+ * new ring blocks to the last 4 MiB + 4 KiB of the partition and registers
+ * kick + polled crash_flush callbacks with core/nami_log.c.
  */
-#define SWEET_LOG_SIZE          (4u << 20)
 #define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
 #define SWEET_LOG_SECS          10u
 
-static char sweet_log_ring[SWEET_LOG_SIZE];
-static uint64_t _Atomic sweet_log_total;
 static int sweet_log_chan;
 static uint32_t sweet_log_secs = SWEET_LOG_SECS;
 
-/* 1311: the stall detector (osfmk/arm64/sweet_stall.c, interrupt context) asks for the ring on UFS now */
-void sweet_log_kick(void);
-void
-sweet_log_kick(void)
+static void
+ufs_log_kick(void)
 {
 	wakeup(&sweet_log_chan);
-}
-
-/*
- * Uncached mirror of the ring for crash rescue (shim/ramlog.c): DRAM keeps
- * its contents across the warm reset into fastboot, but the cached ring
- * itself loses whatever was still dirty in the CPU caches. From
- * sweet_log_mirror_start() on (once ml_io_map works), every byte also goes
- * to a write-combining mirror at the top of RAM, above XNU's range:
- *   +0      "SWEETMIR" | u64 total | u32 ring size
- *   +0x1000 ring bytes (offset of byte n = n % ring size)
- * The next shim boot copies its tail to UFS (tools/flame-log-pull.sh rescue).
- *
- * redfin (1033): XNU now takes 0x100000000-0x27ec00000 (all of the 6 GiB bank
- * above 4 GiB, mkadt.py HIGH_MEM_SIZE), so the sunfish address 0x1fa000000 is
- * XNU-managed RAM: the mirror moves to 0x27f200000 (pram 0x27f000000, shim
- * mailbox 0x27f800000; 0x27fc00000-0x280000000 is left untouched).
- */
-/* Mirror PA comes from NAMI_PA_KLOG_MIRROR */
-struct sweet_mirror_header {
-	char magic[8];
-	uint64_t total;
-	uint32_t size;
-};
-static volatile struct sweet_mirror_header *sweet_mirror_hdr;
-static volatile char *sweet_mirror_ring;
-
-/*
- * 1311 (stall-det, LASTLOG): a reset-surviving copy of the klog in Pixel 5's alt_ramoops carve-out
- * (reserved-memory alt_ramoops_region@b8241000, 4 MB; TWRP shows it as /dev/access-ramoops, TWRP's own pstore is at
- * 0xb7e41000 and stays untouched). XNU never maps it as RAM: the low-bank extra-RAM ranges (1054 xram, 1268 guards)
- * stop at 0xb7e00000 and restart at 0xb8654000 (after ramdumplog). Two 2 MB slots, each a 4 KB header + ring:
- *   "SWEETLL1" | u32 version 1 | u32 slot | u64 boot | char uuid[40] | u64 wpos | u64 last_abs | u32 size
- * wpos = bytes ever written (byte n at +4096 + n % size), last_abs = mach_absolute_time of the last write.
- * Each boot takes the slot the previous boot (highest valid boot counter) did not use and leaves that one intact;
- * every byte that goes into the klog ring (sweet_log_put, any context, interrupts off included) is copied with an
- * atomic offset reserve, no lock. Write-combining (uncached) mapping: stores reach DDR without cache maintenance.
- * kern.sweet_lastlog (RD string): the previous slot's PA, length, boot and uuid. Host: tools-claude/lastlog.sh.
- */
-/* Lastlog PA comes from NAMI_PA_KLOG_LL */
-#define SWEET_LL_SLOT           (2u << 20)
-#define SWEET_LL_HDR            0x1000u
-#define SWEET_LL_DATA           (SWEET_LL_SLOT - SWEET_LL_HDR)
-struct sweet_ll_header {
-	char magic[8];
-	uint32_t version;
-	uint32_t slot;
-	uint64_t boot;
-	char uuid[40];
-	uint64_t wpos;
-	uint64_t last_abs;
-	uint32_t size;
-	uint32_t pad;
-};
-static volatile struct sweet_ll_header *sweet_ll_hdr;
-static volatile char *sweet_ll_ring;
-static uint64_t sweet_ll_pos;
-static char sweet_ll_prev[256] = "no previous boot in the lastlog region";
-SYSCTL_STRING(_nami_ufs, OID_AUTO, lastlog, CTLFLAG_RD | CTLFLAG_LOCKED, sweet_ll_prev, sizeof(sweet_ll_prev),
-    "1311: previous boot's klog copy in alt_ramoops (pa, len, wrapped, boot, uuid, end uptime)");
-
-static void
-sweet_ll_put(const char *c, int size)
-{
-	volatile char *r = sweet_ll_ring;
-	volatile struct sweet_ll_header *h = sweet_ll_hdr;
-	if (r == NULL || h == NULL) {
-		return;
-	}
-	uint64_t at = os_atomic_add_orig(&sweet_ll_pos, (uint64_t)size, relaxed);
-	for (int i = 0; i < size; i++) {
-		r[(at + (uint64_t)i) % SWEET_LL_DATA] = c[i];
-	}
-	uint64_t end = at + (uint64_t)size;
-	if (end > h->wpos) {
-		h->wpos = end;
-	}
-	h->last_abs = mach_absolute_time();
-}
-
-static void
-sweet_log_put(const char *c, int size)
-{
-	uint64_t at = os_atomic_add_orig(&sweet_log_total, (uint64_t)size, relaxed);
-	for (int i = 0; i < size; i++) {
-		sweet_log_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
-	}
-	sweet_ll_put(c, size);  /* 1311 */
-	if (sweet_mirror_ring) {
-		for (int i = 0; i < size; i++) {
-			sweet_mirror_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
-		}
-		uint64_t end = at + (uint64_t)size;
-		if (end > sweet_mirror_hdr->total) {
-			sweet_mirror_hdr->total = end;
-		}
-	}
-}
-
-void sweet_log_mirror_start(void);
-
-/*
- * 1313: retention canaries. 32 bytes "SWEETCAN" | u64 boot | u64 mach time | u64 ~boot, written at boot into pages we
- * already own: the lastlog region (0xb8241800, slot 0's header page) and the klog mirror's header page
- * (0x27f200800, top of the high bank; 1033: mirror 0x27f200000, nothing else of ours or XNU's there). Before writing,
- * the previous boot's canary is read: "SWEET CANARY: ... survived (boot N)" or "lost (first bytes ...)". The
- * mirror's own header (SWEETMIR + total) is checked the same way before it is rewritten.
- */
-static char sweet_canary_line[300] = "SWEET CANARY: not run";
-SYSCTL_STRING(_nami_ufs, OID_AUTO, canary, CTLFLAG_RD | CTLFLAG_LOCKED, sweet_canary_line, sizeof(sweet_canary_line),
-    "1313: which boot-time canaries of the previous boot survived the reset");
-
-extern int sweet_tb24;
-
-static inline uint64_t
-sweet_abs_to_ms(uint64_t abs)
-{
-	return abs / (sweet_tb24 ? 24000ULL : 19200ULL);
-}
-
-static int
-sweet_canary(volatile uint64_t *c, const char *name, uint64_t pa, char *out, size_t len)
-{
-	uint64_t mg = 0, b = c[1], nb = c[3];
-	const char *m8 = "SWEETCAN";
-	memcpy(&mg, m8, 8);
-	bool ok = c[0] == mg && nb == ~b;
-	int n;
-	if (ok) {
-		n = snprintf(out, len, " | %s 0x%llx survived (boot %llu, written at %llu ms)", name, pa, b, sweet_abs_to_ms(c[2]));
-	} else {
-		n = snprintf(out, len, " | %s 0x%llx lost (%016llx %016llx)", name, pa, c[0], c[1]);
-	}
-	uint64_t boot = ok ? b + 1 : 1;
-	c[0] = 0;
-	__asm__ volatile ("dsb sy" ::: "memory");
-	c[1] = boot;
-	c[2] = mach_absolute_time();
-	c[3] = ~boot;
-	c[0] = mg;
-	__asm__ volatile ("dsb sy" ::: "memory");
-	return n;
-}
-
-/* 1311: pick and set up this boot's lastlog slot, describe the previous one (thread context, once) */
-static void
-sweet_lastlog_start(void)
-{
-	extern char kernel_uuid_string[];
-	extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
-	uint64_t ll_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_KLOG_LL, &ll_pa)) {
-		printf("SWEET LASTLOG: missing klog_ll board address, skipping\n");
-		return;
-	}
-	vm_offset_t m = ml_io_map_wcomb((vm_offset_t)ll_pa, 2 * SWEET_LL_SLOT);
-	if (!m) {
-		printf("SWEET LASTLOG: map of 0x%llx failed\n", ll_pa);
-		return;
-	}
-	{
-		int cl = snprintf(sweet_canary_line, sizeof(sweet_canary_line), "SWEET CANARY: previous boot's");
-		sweet_canary((volatile uint64_t *)(m + 0x800), "alt_ramoops", ll_pa + 0x800, sweet_canary_line + cl,
-		    sizeof(sweet_canary_line) - (size_t)cl);
-	}
-	volatile struct sweet_ll_header *hs[2];
-	bool ok[2];
-	for (int k = 0; k < 2; k++) {
-		hs[k] = (volatile struct sweet_ll_header *)(m + (vm_offset_t)k * SWEET_LL_SLOT);
-		const char *mg = "SWEETLL1";
-		ok[k] = hs[k]->version == 1 && hs[k]->size == SWEET_LL_DATA && hs[k]->slot == (uint32_t)k;
-		for (int i = 0; i < 8; i++) {
-			ok[k] = ok[k] && hs[k]->magic[i] == mg[i];
-		}
-	}
-	int prev = -1;
-	if (ok[0] && (!ok[1] || hs[0]->boot >= hs[1]->boot)) {
-		prev = 0;
-	} else if (ok[1]) {
-		prev = 1;
-	}
-	int cur = prev == 0 ? 1 : 0;
-	uint64_t boot = prev >= 0 ? hs[prev]->boot + 1 : 1;
-	if (prev >= 0) {
-		volatile struct sweet_ll_header *p = hs[prev];
-		char uuid[41];
-		for (int i = 0; i < 40; i++) {
-			uuid[i] = p->uuid[i];
-		}
-		uuid[40] = 0;
-		uint64_t wpos = p->wpos, ms = sweet_abs_to_ms(p->last_abs);   /* tb24-aware klog ms */
-		uint64_t len = wpos > SWEET_LL_DATA ? SWEET_LL_DATA : wpos;
-		snprintf(sweet_ll_prev, sizeof(sweet_ll_prev), "boot %llu slot %d pa 0x%llx len %llu wpos %llu size %u%s uuid %s "
-		    "ended at uptime %llu.%03llu s | this boot %llu slot %d", p->boot, prev,
-		    ll_pa + (uint64_t)prev * SWEET_LL_SLOT + SWEET_LL_HDR, len, wpos, SWEET_LL_DATA,
-		    wpos > SWEET_LL_DATA ? " wrapped" : "", uuid, ms / 1000, ms % 1000, boot, cur);
-	}
-	volatile struct sweet_ll_header *h = hs[cur];
-	for (int i = 0; i < 8; i++) {
-		h->magic[i] = 0;
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	h->version = 1;
-	h->slot = (uint32_t)cur;
-	h->boot = boot;
-	for (int i = 0; i < 40; i++) {
-		h->uuid[i] = i < 36 ? kernel_uuid_string[i] : 0;
-	}
-	h->wpos = 0;
-	h->last_abs = mach_absolute_time();
-	h->size = SWEET_LL_DATA;
-	const char *mg = "SWEETLL1";
-	for (int i = 0; i < 8; i++) {
-		h->magic[i] = mg[i];
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	/* this boot's console so far, then every byte as it comes */
-	volatile char *r = (volatile char *)(m + (vm_offset_t)cur * SWEET_LL_SLOT + SWEET_LL_HDR);
-	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
-	uint64_t from = total > SWEET_LL_DATA ? total - SWEET_LL_DATA : 0;
-	for (uint64_t i = from; i < total; i++) {
-		r[(i - from) % SWEET_LL_DATA] = sweet_log_ring[i % SWEET_LOG_SIZE];
-	}
-	sweet_ll_pos = total - from;
-	h->wpos = sweet_ll_pos;
-	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_ll_ring = r;
-	sweet_ll_hdr = h;
-	if (prev >= 0) {
-		printf("SWEET LASTLOG: previous boot %llu, %llu bytes, ended at uptime %llu.%03llu s (kern.sweet_lastlog: %s)\n",
-		    hs[prev]->boot, hs[prev]->wpos > SWEET_LL_DATA ? (uint64_t)SWEET_LL_DATA : hs[prev]->wpos,
-		    sweet_abs_to_ms(hs[prev]->last_abs) / 1000, sweet_abs_to_ms(hs[prev]->last_abs) % 1000, sweet_ll_prev);
-	} else {
-		printf("SWEET LASTLOG: previous boot none (no valid slot at 0x%llx)\n", ll_pa);
-	}
-	printf("SWEET LASTLOG: this boot %llu -> slot %d at 0x%llx (2 MB ring, alt_ramoops)\n", boot, cur,
-	    ll_pa + (uint64_t)cur * SWEET_LL_SLOT);
-}
-
-void
-sweet_log_mirror_start(void)
-{
-	sweet_lastlog_start();  /* 1311 */
-	extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
-	uint64_t mir_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_KLOG_MIRROR, &mir_pa)) {
-		printf("SWEET LOG: missing klog_mirror board address, skipping\n");
-		return;
-	}
-	vm_offset_t m = ml_io_map_wcomb((vm_offset_t)mir_pa, 0x1000 + SWEET_LOG_SIZE);
-	if (!m) {
-		return;
-	}
-	volatile struct sweet_mirror_header *h = (volatile struct sweet_mirror_header *)m;
-	volatile char *r = (volatile char *)(m + 0x1000);
-	{
-		/* 1313: canary + the old mirror header, before both are rewritten */
-		size_t cl = strlen(sweet_canary_line);
-		const char *mm = "SWEETMIR";
-		bool mir = true;
-		for (int i = 0; i < 8; i++) {
-			mir = mir && h->magic[i] == mm[i];
-		}
-		cl += (size_t)snprintf(sweet_canary_line + cl, sizeof(sweet_canary_line) - cl, " | mirror header %s (total %llu)",
-		    mir ? "survived" : "lost", mir ? h->total : 0);
-		(void)sweet_canary((volatile uint64_t *)(m + 0x800), "high", mir_pa + 0x800, sweet_canary_line + cl,
-		    sizeof(sweet_canary_line) - cl);
-	}
-	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
-	for (uint64_t i = total > SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : 0; i < total; i++) {
-		r[i % SWEET_LOG_SIZE] = sweet_log_ring[i % SWEET_LOG_SIZE];
-	}
-	h->total = total;
-	h->size = SWEET_LOG_SIZE;
-	const char *magic = "SWEETMIR";
-	for (int i = 0; i < 8; i++) {
-		h->magic[i] = magic[i];
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_mirror_hdr = h;
-	sweet_mirror_ring = r;
-	printf("SWEET LOG: uncached mirror at 0x%llx for crash rescue\n", mir_pa);
-	printf("%s\n", sweet_canary_line);    /* 1313 */
-}
-
-/*
- * Called for all console output, any context: never blocks. Each line in
- * the ring (not on screen) starts with "[sss.mmm] ", seconds since the
- * timer started (flame: 19.2 MHz). No boot-arg: this runs from the first
- * console byte, before boot-args can be read.
- * Concurrent writers can interleave mid-line, as on the console itself.
- */
-void sweet_log_append(const char *c, int size);
-static int _Atomic sweet_log_sol = 1;
-
-void
-sweet_log_append(const char *c, int size)
-{
-	if (size <= 0) {
-		return;
-	}
-	int start = 0;
-	for (int i = 0; i < size; i++) {
-		if (os_atomic_load(&sweet_log_sol, relaxed) && os_atomic_xchg(&sweet_log_sol, 0, acq_rel)) {
-			if (i > start) {
-				sweet_log_put(c + start, i - start);
-			}
-			char ts[24];
-			uint64_t ms = sweet_abs_to_ms(mach_absolute_time());
-			int n = snprintf(ts, sizeof(ts), "[%4llu.%03llu] ", ms / 1000, ms % 1000);
-			sweet_log_put(ts, n);
-			start = i;
-		}
-		if (c[i] == '\n') {
-			os_atomic_store(&sweet_log_sol, 1, release);
-		}
-	}
-	if (size > start) {
-		sweet_log_put(c + start, size - start);
-	}
-}
-
-/*
- * Copy console bytes [*pos, total) (at most max) for live log streaming
- * (sweet_usb.c). A reader that fell more than the ring behind skips ahead.
- * Returns the byte count; *pos advances.
- */
-uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
-
-uint32_t
-sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
-{
-	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
-	if (total - *pos > SWEET_LOG_SIZE) {
-		*pos = total - SWEET_LOG_SIZE;
-	}
-	uint32_t n = (uint32_t)MIN((uint64_t)max, total - *pos);
-	for (uint32_t i = 0; i < n; i++) {
-		out[i] = sweet_log_ring[(*pos + i) % SWEET_LOG_SIZE];
-	}
-	*pos += n;
-	return n;
-}
-
-uint64_t sweet_log_position(void);
-
-uint64_t
-sweet_log_position(void)
-{
-	return os_atomic_load(&sweet_log_total, relaxed);
 }
 
 struct sweet_log_header {
@@ -3436,9 +3023,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
 	for (;;) {
-		bool early = sweet_abs_to_ms(mach_absolute_time()) < SWEET_LOG_EARLY_S * 1000ull;
+		bool early = nami_log_abs_to_ms(mach_absolute_time()) < SWEET_LOG_EARLY_S * 1000ull;
 		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (early ? 1 : (int)sweet_log_secs));
-		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+		uint64_t total = sweet_log_position();
 		if (total == flushed) {
 			continue;
 		}
@@ -3452,7 +3039,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 			uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
 			uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
 			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
-			memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
+			nami_log_read_ring((uint64_t)blk * UFS_BLOCK, bounce, n * UFS_BLOCK);
 			error = ufs_write_blocks(base + 1 + blk, n, UFS_W_LOG);
 			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
 		}
@@ -3525,9 +3112,8 @@ sweet_crash_lba(void)
 	return su.first_block + su.nblocks - UFS_LOG_TAIL_BLOCKS - SWEET_CRASH_BLOCKS;
 }
 
-void sweet_ufs_crash_flush(const char *reason);
-void
-sweet_ufs_crash_flush(const char *reason)
+static void
+ufs_crash_flush(const char *reason)
 {
 	if (!su.ready || !su.writable || su.nblocks < UFS_TAIL_BLOCKS) {
 		return;
@@ -3555,13 +3141,11 @@ sweet_ufs_crash_flush(const char *reason)
 	}
 	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
 	uint8_t *dst = bounce + UFS_BLOCK;
-	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+	uint64_t total = sweet_log_position();
 	uint32_t len = total > SWEET_CRASH_MAX ? SWEET_CRASH_MAX : (uint32_t)total;
 	uint64_t from = total - len;
 	bzero(bounce, SWEET_CRASH_BLOCKS * UFS_BLOCK);
-	for (uint32_t i = 0; i < len; i++) {
-		dst[i] = (uint8_t)sweet_log_ring[(from + i) % SWEET_LOG_SIZE];
-	}
+	nami_log_read_ring(from, dst, len);
 	struct sweet_crash_header h;
 	bzero(&h, sizeof(h));
 	memcpy(h.magic, "SWEETCR1", 8);
@@ -3608,12 +3192,14 @@ sweet_crash_read_boot(void)
 				sweet_crash_prev_text[h.len] = '\0';
 				h.reason[sizeof(h.reason) - 1] = '\0';
 				h.uuid[sizeof(h.uuid) - 1] = '\0';
-				snprintf(sweet_ll_prev, sizeof(sweet_ll_prev),
+				char summary[256];
+				snprintf(summary, sizeof(summary),
 				    "ufs crash #%u (%s), %u bytes, uptime %llu.%03llu s, uuid %s",
 				    h.seq, h.reason, h.len,
 				    h.uptime_ns / NSEC_PER_SEC, (h.uptime_ns % NSEC_PER_SEC) / NSEC_PER_MSEC,
 				    h.uuid);
-				printf("SWEET LASTLOG: %s\n", sweet_ll_prev);
+				nami_log_set_lastlog(summary);
+				printf("SWEET LASTLOG: %s\n", summary);
 			} else {
 				printf("SWEET LASTLOG: UFS crash CRC mismatch (got 0x%x want 0x%x)\n", calc, h.crc32);
 			}
@@ -3642,7 +3228,7 @@ sysctl_sweet_crash_flush SYSCTL_HANDLER_ARGS
 	int val = 0, changed = 0;
 	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err == 0 && changed && val == 1) {
-		sweet_ufs_crash_flush("manual");
+		ufs_crash_flush("manual");
 	}
 	return err;
 }
@@ -3650,12 +3236,18 @@ SYSCTL_PROC(_nami_ufs, OID_AUTO, crash_flush, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
     0, 0, sysctl_sweet_crash_flush, "I",
     "1400 (SYS-01): write 1 to flush last 64 KiB of klog to UFS crash slot now");
 
+static const struct nami_log_sink_ops ufs_log_sink = {
+	.kick        = ufs_log_kick,
+	.crash_flush = ufs_crash_flush,
+};
+
 static void
 sweet_log_start(void)
 {
 	uint32_t on = 1;
 	thread_t thread;
 
+	nami_log_register_sink(&ufs_log_sink);
 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
 	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
 		return;

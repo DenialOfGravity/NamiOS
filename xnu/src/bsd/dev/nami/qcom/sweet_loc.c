@@ -3115,4 +3115,7 @@ sweet_loc_init(void)
 		LOC_SAY("failed to start kernel thread\n");
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(200, "loc", sweet_loc_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

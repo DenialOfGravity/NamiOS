@@ -3721,4 +3721,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	}
 #endif
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(260, "usb", sweet_usb_probe);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

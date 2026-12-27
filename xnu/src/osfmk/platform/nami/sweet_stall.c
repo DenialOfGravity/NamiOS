@@ -770,7 +770,7 @@ ss_bark_irq(__unused void *arg)
 	ss_emitf("SWEET STALL: WDT BARK dump done on cpu %d (SPI %u masked; bite unchanged)", me, ss_wdt_intid);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	sweet_netlog_polled();          /* 1313 */
-	{ extern void sweet_ufs_crash_flush(const char *reason); sweet_ufs_crash_flush("wdt-bark"); }
+	{ extern void nami_log_crash_flush(const char *reason); nami_log_crash_flush("wdt-bark"); }
 	os_atomic_store(&ss_dumping, 0u, release);
 }
 

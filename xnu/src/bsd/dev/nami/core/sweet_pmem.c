@@ -691,4 +691,7 @@ sweet_pmem_init(void)
 	printf("SWEET PMEM: /dev/pmem ready (major %d), Venus window %s\n", major,
 	    pm_venus == 2 ? "cached+maintenance" : pm_venus ? "write-combined" : "device (sweetvenus=0)");
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(30, "pmem", sweet_pmem_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

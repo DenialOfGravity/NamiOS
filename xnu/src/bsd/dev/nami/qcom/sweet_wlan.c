@@ -6290,4 +6290,7 @@ sweet_wlan_init(void)
 	sw_started = true;
 	WLOG("init ok (smmu=%d)", sw_smmu_ok ? 1 : 0);
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(180, "wlan", sweet_wlan_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -562,4 +562,7 @@ sweet_voicedev_kernel_state(struct sweet_voice_kstate *st)
 	st->call_count = call_count;
 }
 
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(110, "voicedev", sweet_voicedev_init);
+
 #endif /* ARM64_BOARD_CONFIG_SWEET */

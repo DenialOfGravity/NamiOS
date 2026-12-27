@@ -986,4 +986,7 @@ sweet_sects_init(void)
 		printf("SWEET SECTS: kernel_thread_start failed %d\n", kr);
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(60, "sects", sweet_sects_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

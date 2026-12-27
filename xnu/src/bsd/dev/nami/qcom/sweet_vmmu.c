@@ -1553,4 +1553,7 @@ sweet_mdpmmu_reap(bool all_idle)
 		sweet_vmmu_unpin(pins[i]);
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(210, "vmmu", sweet_vmmu_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -4504,4 +4504,7 @@ SYSCTL_PROC(_nami_input, OID_AUTO, touchid_boot, CTLTYPE_STRING | CTLFLAG_RD | C
     sysctl_sweet_touchid_boot, "A", "redfin 1247/1256: what the boot-arg sweettouchid applied: OK|FAILED: counts | "
     "key=value:ok|FAILED(errno)|skipped");
 
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(170, "touchid", sweet_touchid_init);
+
 #endif /* ARM64_BOARD_CONFIG_SWEET */

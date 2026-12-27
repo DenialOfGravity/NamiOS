@@ -751,4 +751,7 @@ sweet_keys_init(void)
 		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(50, "keys", sweet_keys_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

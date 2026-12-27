@@ -772,4 +772,7 @@ sweet_haptic_init(void)
 		thread_deallocate(t);
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(90, "haptic", sweet_haptic_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

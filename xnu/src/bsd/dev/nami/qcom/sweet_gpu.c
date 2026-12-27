@@ -4547,4 +4547,7 @@ sysctl_sweet_gpustats SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_gpu, OID_AUTO, gpustats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_gpustats, "I", "SWEET GPU: publish IOAccelerator PerformanceStatistics every 1 s (1159)");
 
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(40, "gpu", sweet_gpu_init);
+
 #endif

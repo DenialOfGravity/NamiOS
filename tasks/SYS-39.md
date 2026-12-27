@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | SYS-39/antigravity |
 | Branch | `task/SYS-39` (worktree `~/wt27/SYS-39`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 5/5 (drops the driver/kext edit -> boot -> merge loop from full ~45 s XNU recompiles down to ~2–5 s drop-in `.kext` rebuilds while preserving the exact same boot-verified and KPI/layer-audited merge guarantees) / 2/5 |
@@ -124,3 +124,4 @@ making both `merge-check` and `layer-audit.py` cleanly kext-aware:
 - Never edit guarded `tools/hooks/*` directly; never flash the phone or push to GitHub without owner approval.
 
 ## Result log
+- 2026-12-27 22:32 SYS-39/antigravity [r27-sys04-6 (1E01442F)]: started host-only work in ~/wt27/SYS-39 on task/SYS-39; read learnings tooling L73-L75, L77, L79 and build L9 (SYS-04 holds exclusive phone lease so using PA_ACTOR until idle); inspected build-device-kexts.py, mkimage.py, track.py, layer-audit.py, nami-kext-link.py; next: implement kext provenance in build-device-kexts.py and mkimage.py

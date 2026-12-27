@@ -33,10 +33,10 @@
 
 #define GB_SHIFT        14                      /* 16 KB units (GPOOL_UNIT) */
 #define GB_UNIT         (1ULL << GB_SHIFT)
-#define GB_MAXU         61440                   /* 960 MB */
+#define GB_MAXU         65536                   /* 1024 MB */
 #define GB_MAXRUN       4096                    /* free runs (GPOOL_FREE_MAX) */
 #define GB_CHUNK        128                     /* the zeroing thread's pieces: 2 MB */
-#define GB_MAXR         4
+#define GB_MAXR         8
 #define GB_NIL          0xffffffffu
 
 /*

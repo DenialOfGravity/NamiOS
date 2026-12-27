@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-16` (worktree `~/wt27/SYS-16`) |
 | Priority | tier 3 of 4 |
@@ -101,3 +101,4 @@ Commit and RAM-boot after each step. Check active GPU branches (`GPU-51`, `GPU-5
 
 ## Result log
 - 2026-12-27 03:59 SYS-16/antigravity [r27-sys12-s5 (340F44EF)]: Read learnings: kernel L7-L9, perf L2/L5/L6/L18/L19/L27/L49/L55-L57/L65-L67, display L4/L5/L11/L21, hmetal L5/L25/L30/L58/L68-L70/L72/L83/L85/L92, power L1, tooling L32, ios16/boot L4, ios16/gpu L3/L7/L24/L34/L38. Steps 1-3 implemented & host-verified on task/SYS-16 (db76ef08): removed all #if A6_GPU_ID, added runtime a6xx_chip_desc catalog (nami_a6xx_catalog.h: A620 silicon-verified + A618/A619/A640/A650 slots) keyed by FDT qcom,chipid/compatible/ADT with /chosen/nami-board firmware overrides; FDT OPP discovery (qcom,gpu-pwrlevels-bins + operating-points-v2 verified 275@64 400@128 500@192 625@256 exact match on Pixel 5 PVT DTB); dynamic gpool ranges from FDT /memory minus /reserved-memory/XNU/kregistry+ZAP/FB/board carve-outs, dropped hardcoded GPU_TRAIL_PA (gated behind sweetgputrail), FB alias from boot_args.Video via nami_board_boot_video/dram. Built task_SYS-16-db76ef08c6 (0 warnings, layer-audit 0 new across call/hw/kpi, xnu-diff-audit pass). Next: check phone state and RAM-boot r27-sys16-1 for driver/userland/visual/bench verification.
+- 2026-12-27 04:09 SYS-16/antigravity [r27-sys16-1 (9F250747)]: merged: task/SYS-16 (3666c407, merge 6def2bc9). Host-verified: zero #if A6_GPU_ID conditionals remain; PVT DTB host test passed (chip_id=0x06020000, OPPs 275@64 400@128 500@192 625@256); layer-audit.py --check (0 new across call/hw/kpi) and xnu-diff-audit.py --check pass. Verified (driver + userland) on RAM-booted r27-sys16-1 (UUID 9F250747, 415 s uptime, 0 panics, 0 CRASH, 0 SMMU faults, 0 GPU hangs): nami.gpu.chip_info reports Adreno 620 0x06020000 (fdt:qcom,chipid, hfi=v2, gmem=512KB, opp fdt:pwrlevels=275@64,400@128,500@192,625@256, gmu catalog=200@48, fb=0xa0000000+0x1400000/0xa00000 from boot_args.Video); nami.gpu.pool_ranges reports 3 FDT ranges totaling 936 MB (0xc4000000+64M 0xc8400000+380M 0xe1400000+492M, 6842 allocs, peak 855 MB, 0 refusals); GMU slumber/wake 4/4 (errs=0, last_wake_ms=28 ms); dual-ring preemption mode=3 ready=1 (sw_irqs=1777, avg=265 us); UBWC-off pa27 shot --panel verified clean on SpringBoard, Control Center, Safari, plus Maps verified clean (nami.display.ubwc_disp restored to 1); transition-bench --rounds 1 median-p50 11.2 ms (key->display 102 ms, key->GPU 0 ms). Left r27-sys16-1 RAM-booted on phone (undo: pa27 to-fastboot && pa27 boot r27-sys12-s5), lease released.

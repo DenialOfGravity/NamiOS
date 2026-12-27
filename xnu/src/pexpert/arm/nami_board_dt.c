@@ -15,6 +15,7 @@
 
 #include <kern/debug.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/boot.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/nami_board.h>
 #include <pexpert/arm64/nami_board_gen.h>
@@ -47,6 +48,13 @@ static uint32_t nami_dt_stream_mask[NAMI_STREAM_COUNT];
 static bool nami_dt_stream_valid[NAMI_STREAM_COUNT];
 
 static bool nami_dt_initialized = false;
+
+static uint64_t nami_boot_video_pa;
+static uint32_t nami_boot_video_w;
+static uint32_t nami_boot_video_h;
+static uint32_t nami_boot_video_stride;
+static uint64_t nami_boot_dram_base;
+static uint64_t nami_boot_dram_size;
 
 static const char *const nami_pa_dt_names[NAMI_PA_COUNT] = {
 #define NAMI_PA_NAME(name, prop, val) [NAMI_PA_##name] = prop,
@@ -247,6 +255,17 @@ nami_board_init_dt(void)
 		nami_dt_stream_sid[i] = 0;
 		nami_dt_stream_mask[i] = 0;
 		nami_dt_stream_valid[i] = false;
+	}
+
+	/* Capture boot_args.Video and XNU DRAM range for drivers (PE_state is not in arm64 kext exports). */
+	if (PE_state.bootArgs != NULL) {
+		const boot_args *ba = (const boot_args *)PE_state.bootArgs;
+		nami_boot_video_pa = (uint64_t)ba->Video.v_baseAddr;
+		nami_boot_video_w = (uint32_t)ba->Video.v_width;
+		nami_boot_video_h = (uint32_t)ba->Video.v_height;
+		nami_boot_video_stride = (uint32_t)ba->Video.v_rowBytes;
+		nami_boot_dram_base = ba->physBase;
+		nami_boot_dram_size = ba->memSize;
 	}
 
 	/* Parse ABL's live Linux FDT if the boot shim handed it over below shimlog. */
@@ -470,6 +489,42 @@ nami_soc_stream(nami_stream_id_t id, uint32_t *out_sid, uint32_t *out_mask)
 	}
 	if (out_mask != NULL) {
 		*out_mask = nami_dt_stream_mask[id];
+	}
+	return true;
+}
+
+bool
+nami_board_boot_video(uint64_t *out_pa, uint32_t *out_width, uint32_t *out_height, uint32_t *out_stride)
+{
+	if (nami_boot_video_pa == 0) {
+		return false;
+	}
+	if (out_pa != NULL) {
+		*out_pa = nami_boot_video_pa;
+	}
+	if (out_width != NULL) {
+		*out_width = nami_boot_video_w;
+	}
+	if (out_height != NULL) {
+		*out_height = nami_boot_video_h;
+	}
+	if (out_stride != NULL) {
+		*out_stride = nami_boot_video_stride;
+	}
+	return true;
+}
+
+bool
+nami_board_dram(uint64_t *out_phys_base, uint64_t *out_mem_size)
+{
+	if (nami_boot_dram_size == 0) {
+		return false;
+	}
+	if (out_phys_base != NULL) {
+		*out_phys_base = nami_boot_dram_base;
+	}
+	if (out_mem_size != NULL) {
+		*out_mem_size = nami_boot_dram_size;
 	}
 	return true;
 }

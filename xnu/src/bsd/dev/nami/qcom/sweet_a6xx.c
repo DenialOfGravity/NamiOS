@@ -10,10 +10,13 @@
 #include <sys/systm.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #else
 #include <string.h>
 #endif
 #include "sweet_a6xx.h"
+#include "nami_a6xx_catalog.h"
+#include "../core/nami_fdt.h"
 
 int a6_submit_wfi;	/* 0157: CP_WAIT_FOR_IDLE after each client submit (boot-arg sweetwfi) */
 /*
@@ -71,10 +74,299 @@ static void zero_pa(uint64_t pa, uint64_t size)
 #include <pexpert/arm64/nami_board.h>
 
 uint64_t a6_pa_gpu, a6_pa_gpucc, a6_pa_smmu, a6_pa_fb;
+uint64_t a6_fb_size = 0x1400000ull;
+uint64_t a6_fb_buf_off = 0xa00000ull;
 static uint64_t a6_pa_gcc, a6_pa_rscc, a6_pa_pdc, a6_pa_cmddb;
 static uint64_t a6_pa_rpmh_dict, a6_pa_zap, a6_pa_kregistry;
 static uint32_t a6_sid_gpu, a6_mask_gpu, a6_sid_gmu, a6_mask_gmu, a6_sid_gmu_aux, a6_mask_gmu_aux;
 static bool a6_addrs_ready;
+
+static const struct a6xx_chip_desc *a6_chip;
+static uint32_t a6_detected_chip_id;
+static const char *a6_chip_src = "uninit";
+
+#define A6_FW_NAME_MAX 64
+static char a6_fw_gmu[A6_FW_NAME_MAX];
+static char a6_fw_sqe[A6_FW_NAME_MAX];
+static char a6_fw_zap_mdt[A6_FW_NAME_MAX];
+static char a6_fw_zap_b02[A6_FW_NAME_MAX];
+
+static void a6_str_copy(char *dst, size_t cap, const char *src)
+{
+	if (cap == 0)
+		return;
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t n = strlen(src);
+	if (n >= cap)
+		n = cap - 1;
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
+static bool a6_str_ends_with(const char *s, const char *suf)
+{
+	size_t sl = strlen(s), sufl = strlen(suf);
+	return sl >= sufl && memcmp(s + sl - sufl, suf, sufl) == 0;
+}
+
+/* Parse upstream Linux compatible string "qcom,adreno-XYZ.P" into 0x0X0Y0Z0P. */
+static uint32_t a6_parse_adreno_compat(const char *s)
+{
+	static const char pfx[] = "qcom,adreno-";
+	const size_t plen = sizeof(pfx) - 1;
+	if (strncmp(s, pfx, plen) != 0)
+		return 0;
+	const char *p = s + plen;
+	if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9')
+		return 0;
+	uint32_t core = (uint32_t)(p[0] - '0');
+	uint32_t major = (uint32_t)(p[1] - '0');
+	uint32_t minor = (uint32_t)(p[2] - '0');
+	uint32_t patch = 0;
+	if (p[3] == '.' && p[4] >= '0' && p[4] <= '9') {
+		const char *q = p + 4;
+		while (*q >= '0' && *q <= '9') {
+			patch = patch * 10u + (uint32_t)(*q - '0');
+			q++;
+		}
+	}
+	return (core << 24) | (major << 16) | (minor << 8) | (patch & 0xffu);
+}
+
+static nami_fdt_node_t a6_fdt_find_gpu_node(void)
+{
+	if (!nami_fdt_available())
+		return NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,kgsl-3d0");
+	if (n >= 0)
+		return n;
+	n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,kgsl-3d");
+	if (n >= 0)
+		return n;
+	int depth = 0;
+	for (n = nami_fdt_next_node(NAMI_FDT_NODE_INVALID, &depth); n >= 0; n = nami_fdt_next_node(n, &depth)) {
+		if (nami_fdt_node_enabled(n) && nami_fdt_node_compatible_has_prefix(n, "qcom,adreno-"))
+			return n;
+	}
+	return NAMI_FDT_NODE_INVALID;
+}
+
+static uint32_t a6_detect_chip_id(const char **src_out)
+{
+	uint32_t cid = 0;
+#ifdef KERNEL
+	if (PE_parse_boot_argn("sweetgpuchipid", &cid, sizeof(cid)) && cid != 0) {
+		*src_out = "boot-arg";
+		return cid;
+	}
+#endif
+	nami_fdt_node_t gpu_node = a6_fdt_find_gpu_node();
+	if (gpu_node >= 0) {
+		if (nami_fdt_get_u32(gpu_node, "qcom,chipid", &cid) && cid != 0) {
+			*src_out = "fdt:qcom,chipid";
+			return cid;
+		}
+		uint32_t clen = 0;
+		const char *comp = (const char *)nami_fdt_get_prop(gpu_node, "compatible", &clen);
+		if (comp && clen > 0) {
+			uint32_t pos = 0;
+			while (pos < clen) {
+				const char *s = comp + pos;
+				uint32_t sl = 0;
+				while (pos + sl < clen && s[sl] != '\0')
+					sl++;
+				if (pos + sl >= clen)
+					break;
+				cid = a6_parse_adreno_compat(s);
+				if (cid != 0) {
+					*src_out = "fdt:compatible";
+					return cid;
+				}
+				pos += sl + 1u;
+			}
+		}
+	}
+#ifdef KERNEL
+	DTEntry board = NULL;
+	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &board) == kSuccess && board != NULL) {
+		const void *prop = NULL;
+		unsigned int sz = 0;
+		if (SecureDTGetProperty(board, "gpu-chip-id", &prop, &sz) == kSuccess && prop && sz == sizeof(uint32_t)) {
+			memcpy(&cid, prop, sizeof(cid));
+			if (cid != 0) {
+				*src_out = "adt:gpu-chip-id";
+				return cid;
+			}
+		}
+	}
+	const char *model = nami_board_gpu_model();
+	if (model && model[0] != '\0') {
+		for (size_t i = 0; i < sizeof(a6xx_chip_catalog) / sizeof(a6xx_chip_catalog[0]); i++) {
+			if (strcmp(model, a6xx_chip_catalog[i].name) == 0) {
+				*src_out = "adt:gpu-model";
+				return a6xx_chip_catalog[i].chip_id;
+			}
+		}
+	}
+#endif
+	*src_out = "none";
+	return 0;
+}
+
+static void a6_resolve_fw_names(const struct a6xx_chip_desc *chip)
+{
+	a6_str_copy(a6_fw_gmu, sizeof(a6_fw_gmu), chip->gmu_fw);
+	a6_str_copy(a6_fw_sqe, sizeof(a6_fw_sqe), chip->sqe_fw);
+	a6_str_copy(a6_fw_zap_mdt, sizeof(a6_fw_zap_mdt), chip->zap_mdt);
+	a6_str_copy(a6_fw_zap_b02, sizeof(a6_fw_zap_b02), chip->zap_b02);
+
+#ifdef KERNEL
+	DTEntry board = NULL;
+	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &board) != kSuccess || board == NULL)
+		return;
+	const void *prop = NULL;
+	unsigned int sz = 0;
+	if (SecureDTGetProperty(board, "gpu-boot-files", &prop, &sz) == kSuccess && prop && sz > 0) {
+		const char *p = (const char *)prop;
+		unsigned int pos = 0;
+		while (pos < sz) {
+			const char *s = p + pos;
+			unsigned int sl = 0;
+			while (pos + sl < sz && s[sl] != '\0')
+				sl++;
+			if (sl > 0 && sl < A6_FW_NAME_MAX) {
+				char tmp[A6_FW_NAME_MAX];
+				memcpy(tmp, s, sl);
+				tmp[sl] = '\0';
+				if (a6_str_ends_with(tmp, "_gmu.bin"))
+					a6_str_copy(a6_fw_gmu, sizeof(a6_fw_gmu), tmp);
+				else if (a6_str_ends_with(tmp, "_sqe.fw"))
+					a6_str_copy(a6_fw_sqe, sizeof(a6_fw_sqe), tmp);
+				else if (a6_str_ends_with(tmp, ".mdt"))
+					a6_str_copy(a6_fw_zap_mdt, sizeof(a6_fw_zap_mdt), tmp);
+				else if (a6_str_ends_with(tmp, ".b02"))
+					a6_str_copy(a6_fw_zap_b02, sizeof(a6_fw_zap_b02), tmp);
+			}
+			pos += sl + 1u;
+		}
+	}
+	static const struct { const char *prop; char *dst; size_t cap; } ov[] = {
+		{ "gpu-gmu-fw", a6_fw_gmu, sizeof(a6_fw_gmu) },
+		{ "gpu-sqe-fw", a6_fw_sqe, sizeof(a6_fw_sqe) },
+		{ "gpu-zap-mdt", a6_fw_zap_mdt, sizeof(a6_fw_zap_mdt) },
+		{ "gpu-zap-b02", a6_fw_zap_b02, sizeof(a6_fw_zap_b02) },
+	};
+	for (unsigned i = 0; i < sizeof(ov) / sizeof(ov[0]); i++) {
+		if (SecureDTGetProperty(board, ov[i].prop, &prop, &sz) == kSuccess && prop && sz > 1) {
+			char tmp[A6_FW_NAME_MAX];
+			size_t n = sz < sizeof(tmp) ? sz : sizeof(tmp) - 1;
+			memcpy(tmp, prop, n);
+			tmp[n] = '\0';
+			if (tmp[0] != '\0')
+				a6_str_copy(ov[i].dst, ov[i].cap, tmp);
+		}
+	}
+#endif
+}
+
+uint32_t a6_chip_id(void)
+{
+	return a6_detected_chip_id;
+}
+
+const char *a6_chip_name(void)
+{
+	return a6_chip ? a6_chip->name : "unknown";
+}
+
+uint32_t a6_gmu_log_va(void)
+{
+	return a6_chip ? a6_chip->gmu_log_va : 0x60001000u;
+}
+
+void a6_bcm_names(const char **mc, const char **sh)
+{
+	if (mc)
+		*mc = (a6_chip && a6_chip->bcm_mc) ? a6_chip->bcm_mc : "MC0";
+	if (sh)
+		*sh = (a6_chip && a6_chip->bcm_sh) ? a6_chip->bcm_sh : "SH0";
+}
+
+static void a6_opp_init_from_fdt(const struct a6xx_chip_desc *chip);
+
+/*
+ * Derive the GPU framebuffer alias (a6_pa_fb, a6_fb_size, a6_fb_buf_off) from
+ * boot_args.Video and FDT /reserved-memory splash region (clamped by board
+ * display carve-outs such as mdss_carve and dsi_pkt_mem).
+ */
+static bool a6_init_fb_alias(void)
+{
+	uint64_t fb_pa = 0;
+	uint32_t w = 0, h = 0, stride = 0;
+	const char *src = "boot_args.Video";
+	if (nami_board_boot_video(&fb_pa, &w, &h, &stride) && fb_pa != 0) {
+		fb_pa &= ~0xfffull;
+	} else if (nami_soc_pa(NAMI_PA_SPLASH_FB, &fb_pa) && fb_pa != 0) {
+		src = "board:splash_fb";
+	} else {
+		return false;
+	}
+
+	uint64_t one_buf = 0xa00000ull;
+	if (w > 0 && h > 0) {
+		uint32_t row = w * 4u;
+		if (stride > row)
+			row = stride;
+		uint32_t pitch64 = (row + 63u) & ~63u;
+		uint64_t bytes = (uint64_t)pitch64 * (uint64_t)h;
+		one_buf = (bytes + 0x1fffffull) & ~0x1fffffull;
+		if (one_buf < 0x200000ull)
+			one_buf = 0x200000ull;
+	}
+
+	uint64_t splash_end = 0;
+	if (nami_fdt_available()) {
+		nami_fdt_node_t rsv = nami_fdt_find_path("/reserved-memory");
+		if (rsv >= 0) {
+			for (nami_fdt_node_t ch = nami_fdt_first_child(rsv); ch >= 0; ch = nami_fdt_next_sibling(ch)) {
+				uint64_t rpa = 0, rsz = 0;
+				if (!(nami_fdt_get_reg(ch, 0, &rpa, &rsz) || nami_fdt_get_reg_raw(ch, 0, &rpa, &rsz)) || rsz == 0)
+					continue;
+				if (fb_pa >= rpa && fb_pa < rpa + rsz) {
+					uint64_t end = rpa + rsz;
+					if (end > splash_end)
+						splash_end = end;
+				}
+			}
+		}
+	}
+	uint64_t clamp_pa = 0;
+	if (nami_soc_pa(NAMI_PA_MDSS_CARVE, &clamp_pa) && clamp_pa > fb_pa) {
+		if (splash_end == 0 || clamp_pa < splash_end)
+			splash_end = clamp_pa;
+	}
+	if (nami_soc_pa(NAMI_PA_DSI_PKT_MEM, &clamp_pa) && clamp_pa > fb_pa) {
+		if (splash_end == 0 || clamp_pa < splash_end)
+			splash_end = clamp_pa;
+	}
+	uint64_t avail = (splash_end > fb_pa) ? ((splash_end - fb_pa) & ~0x1fffffull) : one_buf;
+
+	a6_pa_fb = fb_pa;
+	if (avail >= 2ull * one_buf) {
+		a6_fb_buf_off = one_buf;
+		a6_fb_size = 2ull * one_buf;
+	} else {
+		a6_fb_buf_off = 0;
+		a6_fb_size = one_buf;
+	}
+	a6_log("fb alias (%s): PA 0x%llx size 0x%llx buf_off 0x%llx (%ux%u stride %u)\n",
+	    src, (unsigned long long)a6_pa_fb, (unsigned long long)a6_fb_size,
+	    (unsigned long long)a6_fb_buf_off, w, h, stride);
+	return true;
+}
 
 bool
 a6_board_addrs_init(void)
@@ -82,10 +374,22 @@ a6_board_addrs_init(void)
 	if (a6_addrs_ready) {
 		return true;
 	}
-	if (!nami_soc_pa(NAMI_PA_GPU, &a6_pa_gpu) ||
+	uint32_t cid = a6_detect_chip_id(&a6_chip_src);
+	const struct a6xx_chip_desc *chip = a6xx_catalog_find(cid);
+	if (chip == NULL) {
+		a6_log("unsupported Adreno chip_id 0x%08x (src=%s), leaving GPU uninitialized\n",
+		    cid, a6_chip_src);
+		return false;
+	}
+	a6_chip = chip;
+	a6_detected_chip_id = cid;
+	a6_resolve_fw_names(chip);
+	a6_opp_init_from_fdt(chip);
+
+	if (!a6_init_fb_alias() ||
+	    !nami_soc_pa(NAMI_PA_GPU, &a6_pa_gpu) ||
 	    !nami_soc_pa(NAMI_PA_GPUCC, &a6_pa_gpucc) ||
 	    !nami_soc_pa(NAMI_PA_GPU_SMMU, &a6_pa_smmu) ||
-	    !nami_soc_pa(NAMI_PA_SPLASH_FB, &a6_pa_fb) ||
 	    !nami_soc_pa(NAMI_PA_GCC, &a6_pa_gcc) ||
 	    !nami_soc_pa(NAMI_PA_GPU_RSCC, &a6_pa_rscc) ||
 	    !nami_soc_pa(NAMI_PA_PDC, &a6_pa_pdc) ||
@@ -109,6 +413,9 @@ a6_board_addrs_init(void)
 	a6_sid_gmu_aux &= 0x7fffu;
 	a6_mask_gmu_aux &= 0x7fffu;
 	a6_addrs_ready = true;
+	a6_log("catalog: %s chip_id 0x%08x (src=%s, verified=%d, hfi=v%u, gmem=%uKB, fw=%s/%s/%s)\n",
+	    chip->name, cid, a6_chip_src, chip->silicon_verified ? 1 : 0, chip->hfi_version,
+	    chip->gmem_size >> 10, a6_fw_gmu, a6_fw_sqe, a6_fw_zap_mdt);
 	return true;
 }
 
@@ -119,12 +426,12 @@ a6_board_addrs_init(void)
 #define GMU_REG(o)	A6_GREG(o)
 #define SMMU		A6_SMMU
 
-#define GPUCC_CX_GDSCR	0x106c
-#define GPUCC_GX_GDSCR	0x100c
-#define GPUCC_GMU_RCG	0x1120
-#define GPUCC_AHB	0x1078
-#define GPUCC_CXO	0x109c
-#define GPUCC_CX_GMU	0x1098
+#define GPUCC_CX_GDSCR	(a6_chip->gpucc.cx_gdscr)
+#define GPUCC_GX_GDSCR	(a6_chip->gpucc.gx_gdscr)
+#define GPUCC_GMU_RCG	(a6_chip->gpucc.gmu_rcg)
+#define GPUCC_AHB	(a6_chip->gpucc.ahb)
+#define GPUCC_CXO	(a6_chip->gpucc.cxo)
+#define GPUCC_CX_GMU	(a6_chip->gpucc.cx_gmu)
 
 #define GMU_ITCM	0x1b400
 #define GMU_DTCM	0x1c400
@@ -249,6 +556,8 @@ static bool clk_on(uint64_t cbcr)
 
 bool a6_cx_up(void)
 {
+	if (!a6_chip)
+		return false;
 	return is_on(GPUCC + GPUCC_CX_GDSCR) && clk_on(GPUCC + GPUCC_AHB) && clk_on(GPUCC + GPUCC_CX_GMU);
 }
 
@@ -300,16 +609,16 @@ static void branch_on_later(const char *name, uint64_t reg)
 
 static int power_cx(void)
 {
-	branch_on("gcc gpu_cfg_ahb", GCC + 0x71004);
+	branch_on("gcc gpu_cfg_ahb", GCC + a6_chip->gcc.cfg_ahb);
 	a6_log("before: cx_gdsc %x gx_gdsc %x gmu_rcg %x/%x ahb %x cxo %x cx_gmu %x\n",
 	       rd32(GPUCC + GPUCC_CX_GDSCR), rd32(GPUCC + GPUCC_GX_GDSCR), rd32(GPUCC + GPUCC_GMU_RCG),
 	       rd32(GPUCC + GPUCC_GMU_RCG + 4), rd32(GPUCC + GPUCC_AHB), rd32(GPUCC + GPUCC_CXO),
 	       rd32(GPUCC + GPUCC_CX_GMU));
-	branch_on("gcc ddrss_gpu_axi", GCC + 0x71154);	/* gcc-sm8150, gcc-lito */
-	branch_on_later("gcc gpu_memnoc_gfx", GCC + 0x7100c);
-	branch_on_later("gcc gpu_snoc_dvm_gfx", GCC + 0x71018);
-	/* 0904: lito's kgsl-smmu and GMU nodes also vote gpu_cc_hlos1_vote_gpu_smmu_clk (gpucc-lito 0x5000) */
-	branch_on_later("gpucc hlos1_vote_gpu_smmu", GPUCC + 0x5000);
+	branch_on("gcc ddrss_gpu_axi", GCC + a6_chip->gcc.ddrss_gpu_axi);
+	branch_on_later("gcc gpu_memnoc_gfx", GCC + a6_chip->gcc.memnoc_gfx);
+	branch_on_later("gcc gpu_snoc_dvm_gfx", GCC + a6_chip->gcc.snoc_dvm_gfx);
+	if (a6_chip->gpucc.hlos1_vote_smmu)
+		branch_on_later("gpucc hlos1_vote_gpu_smmu", GPUCC + a6_chip->gpucc.hlos1_vote_smmu);
 
 	uint64_t gdsc = GPUCC + GPUCC_CX_GDSCR;
 	wr32(gdsc, rd32(gdsc) & ~1u);
@@ -460,8 +769,13 @@ static unsigned gmu_nprealloc;
 
 static int gmu_prealloc_map(struct a6_gpu *g)
 {
+	if (!a6_chip->gmu_vma_a650) {
+		map_gmu_pages(GMEM_L3_LOW(g), VA_ICACHE, GMEM_ICACHE(g), CACHE_SIZE, 1);
+		map_gmu_pages(GMEM_L3_LOW(g), VA_DCACHE, GMEM_DCACHE(g), CACHE_SIZE, 0);
+		return 0;
+	}
 	uint32_t len;
-	const uint8_t *fw = a6_firmware("a650_gmu.bin", &len);
+	const uint8_t *fw = a6_firmware(a6_fw_gmu, &len);
 	if (!fw)
 		return -1;
 	uint32_t next = GMU_CACHE_POOL;
@@ -552,9 +866,9 @@ static void rpmh_init(void)
 		cx = a;
 	if ((a = cmddb_addr("xo.lvl")) != 0)
 		xo = a;
-	vrm = cmddb_addr("vrm.soc");
+	vrm = a6_chip->has_vrm_soc ? cmddb_addr("vrm.soc") : 0;
 	a6_log("rpmh: cmd-db mx.lvl %x cx.lvl %x xo.lvl %x vrm.soc %x\n", mx, cx, xo, vrm);
-	const uint32_t tcs3_cx = 2;
+	const uint32_t tcs3_cx = a6_chip->tcs3_cx_val;
 	const uint32_t pdc[][2] = {
 		{ 0x1573, 7 }, { 0x1574, 0 }, { 0x1572, 0 }, { 0x1575, 0x10108 }, { 0x1576, mx },
 		{ 0x1577, 1 }, { 0x1579, 0x10108 }, { 0x157a, cx }, { 0x157b, 0 }, { 0x157d, 0x10108 },
@@ -613,7 +927,7 @@ static void hfi_table(struct a6_gpu *g)
 static int fw_load(struct a6_gpu *g)
 {
 	uint32_t len;
-	const uint8_t *fw = a6_firmware("a650_gmu.bin", &len);	/* kgsl adreno_gpu_core_a620.gmufw_name */
+	const uint8_t *fw = a6_firmware(a6_fw_gmu, &len);
 	if (!fw)
 		return -1;
 	const uint8_t *p = fw, *end = fw + len;
@@ -656,8 +970,9 @@ static int gmu_boot_core(struct a6_gpu *g)
 	rpmh_init();
 	hfi_table(g);
 
-	/* kgsl a6xx_gmu_fw_start: veto_fal10 (adreno_gpu_core_a620) -> GPU_GMU_CX_GMU_CX_FAL_INTF = 1 */
-	wr32(GMU_REG(0x1f8f0), 1);
+	/* kgsl a6xx_gmu_fw_start: veto_fal10 -> GPU_GMU_CX_GMU_CX_FAL_INTF = 1 */
+	if (a6_chip->veto_fal10)
+		wr32(GMU_REG(0x1f8f0), 1);
 	wr32(GMU_REG(GMU_GENERAL_7), 1);
 	wr32(GMU_REG(GMU_RSCC_REQ), 1u << 1);
 	(void)wait_bit(GMU_REG(GMU_RSCC_ACK), 1u << 1, 1, a6_wake_fast ? 1 : 200);	/* never acks: see a6_wake_fast */
@@ -676,7 +991,8 @@ static int gmu_boot_core(struct a6_gpu *g)
 	wr32(GMU_REG(GMU_FENCE0), (1u << 31) | (0xau << 18) | 0xa0);
 	wr32(GMU_REG(GMU_CM3_CFG), 0x4052);
 	/* kgsl: (chipid & 0xffff0000) | minor << 12 | patch << 8 (A640 0x06040001 -> 0x06040100, A618 -> 0x06018000) */
-	wr32(GMU_REG(GMU_SFR_ADDR), (uint32_t)((A6_CHIP_ID & 0xffff0000u) | (((A6_CHIP_ID >> 8) & 0xffu) << 12) | ((A6_CHIP_ID & 0xffu) << 8)));
+	wr32(GMU_REG(GMU_SFR_ADDR), (uint32_t)((a6_detected_chip_id & 0xffff0000u) |
+	    (((a6_detected_chip_id >> 8) & 0xffu) << 12) | ((a6_detected_chip_id & 0xffu) << 8)));
 	for (uint32_t i = 0; i < 4; i++)
 		wr32(GPU + 4 * (0x3c03 + i), 0x00071620);
 	wr32(GMU_REG(GMU_CP_MSG), VA_LOG | (A6_GMU_LOG_SIZE / 0x1000 - 1));
@@ -723,23 +1039,274 @@ static int gmu_boot(struct a6_gpu *g)
 #define QDATA(g, q)	(GMEM_HFI(g) + 0x1000 * ((q) + 1))
 #define QSIZE		1024
 
-#define LVL_MIN_SVS	48
-#define LVL_LOW_SVS	64
-#define LVL_SVS		128
-#define LVL_SVS_L1	192
-#define LVL_SVS_L2	224
-#define LVL_NOM		256
+#define A6_MAX_GPU_OPPS	16
+#define A6_MAX_GMU_OPPS	4
 
-/* A618 (sunfish DT pwrlevels), each at or below the A640 frequency of the same level */
-/*
- * 0904: redfin live DT gpu-pwrlevels-0/-1 (speed bins 0 and 132; SM7250 "765G"): 275 LOW_SVS, 400 SVS,
- * 500 SVS_L1, 625 NOM (lito-gpu.dtsi opp table). Bin 115 tops out at 540, same NOM corner.
- */
-static const uint32_t gpu_khz[] = { 0, 275000, 400000, 500000, 625000 };
-static const uint32_t gpu_lvl[] = { 0, LVL_LOW_SVS, LVL_SVS, LVL_SVS_L1, LVL_NOM };
-#define NLVL	(int)(sizeof(gpu_khz) / sizeof(gpu_khz[0]))
-static const uint32_t gmu_khz[] = { 0, 200000 };
-static const uint32_t gmu_lvl[] = { 0, LVL_MIN_SVS };
+static uint32_t gpu_khz[A6_MAX_GPU_OPPS] = { 0, 275000, 400000, 500000, 625000 };
+static uint32_t gpu_lvl[A6_MAX_GPU_OPPS] = { 0, A6_LVL_LOW_SVS, A6_LVL_SVS, A6_LVL_SVS_L1, A6_LVL_NOM };
+static uint32_t gpu_nlvl = 5;
+static uint32_t gmu_khz[A6_MAX_GMU_OPPS] = { 0, 200000 };
+static uint32_t gmu_lvl[A6_MAX_GMU_OPPS] = { 0, A6_LVL_MIN_SVS };
+static uint32_t gmu_nlvl = 2;
+static const char *a6_gpu_opp_src = "catalog";
+static const char *a6_gmu_opp_src = "catalog";
+
+static uint32_t a6_opp_corner(const struct nami_fdt_opp *o)
+{
+	if (o->level != 0)
+		return o->level;
+	/* Downstream Qualcomm FDT encodes RPMh ARC corner levels (48..416) in opp-microvolt. */
+	if (o->microvolt != 0 && o->microvolt <= 1024u)
+		return o->microvolt;
+	return 0;
+}
+
+static uint32_t a6_find_opp_corner(const struct nami_fdt_opp *tbl, uint32_t ntbl, uint64_t hz,
+				   const struct a6xx_chip_desc *chip)
+{
+	for (uint32_t i = 0; i < ntbl; i++) {
+		if (tbl[i].hz == hz) {
+			uint32_t c = a6_opp_corner(&tbl[i]);
+			if (c != 0)
+				return c;
+		}
+	}
+	uint32_t khz = (uint32_t)(hz / 1000ull);
+	for (uint32_t i = 1; i < chip->fallback_gpu_n; i++) {
+		if (chip->fallback_gpu_khz[i] == khz)
+			return chip->fallback_gpu_lvl[i];
+	}
+	return 0;
+}
+
+static void a6_sort_opps(uint32_t *khz, uint32_t *lvl, uint32_t n)
+{
+	for (uint32_t i = 1; i < n; i++) {
+		uint32_t k = khz[i], l = lvl[i];
+		uint32_t j = i;
+		while (j > 0 && khz[j - 1] > k) {
+			khz[j] = khz[j - 1];
+			lvl[j] = lvl[j - 1];
+			j--;
+		}
+		khz[j] = k;
+		lvl[j] = l;
+	}
+}
+
+static nami_fdt_node_t a6_fdt_find_gmu_node(void)
+{
+	if (!nami_fdt_available())
+		return NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,gpu-gmu");
+	if (n >= 0)
+		return n;
+	n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,adreno-gmu");
+	if (n >= 0)
+		return n;
+	n = nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "qcom,gmu@");
+	if (n >= 0)
+		return n;
+	return nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "gmu@");
+}
+
+static bool a6_parse_fdt_gpu_opps(const struct a6xx_chip_desc *chip)
+{
+	nami_fdt_node_t gpu_node = a6_fdt_find_gpu_node();
+	if (gpu_node < 0)
+		return false;
+
+	struct nami_fdt_opp opp_tbl[32];
+	uint32_t nopp = nami_fdt_get_opps(gpu_node, opp_tbl, 32u);
+
+	/* Find qcom,gpu-pwrlevels (direct child) or qcom,gpu-pwrlevel-bins -> matching speed-bin child. */
+	nami_fdt_node_t pwr_node = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t bins_node = NAMI_FDT_NODE_INVALID;
+	for (nami_fdt_node_t ch = nami_fdt_first_child(gpu_node); ch >= 0; ch = nami_fdt_next_sibling(ch)) {
+		if (!nami_fdt_node_enabled(ch))
+			continue;
+		if (nami_fdt_node_is_compatible(ch, "qcom,gpu-pwrlevel-bins") ||
+		    nami_fdt_node_name_has_prefix(ch, "qcom,gpu-pwrlevel-bins")) {
+			bins_node = ch;
+		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,gpu-pwrlevels")) {
+			pwr_node = ch;
+		}
+	}
+
+	if (bins_node >= 0) {
+		uint32_t want_bin = 0;
+#ifdef KERNEL
+		(void)PE_parse_boot_argn("sweetgpuspeedbin", &want_bin, sizeof(want_bin));
+#endif
+		nami_fdt_node_t first_bin = NAMI_FDT_NODE_INVALID;
+		for (nami_fdt_node_t ch = nami_fdt_first_child(bins_node); ch >= 0; ch = nami_fdt_next_sibling(ch)) {
+			if (!nami_fdt_node_enabled(ch) || !nami_fdt_node_name_has_prefix(ch, "qcom,gpu-pwrlevels"))
+				continue;
+			if (first_bin < 0)
+				first_bin = ch;
+			uint32_t bin = 0;
+			if (nami_fdt_get_u32(ch, "qcom,speed-bin", &bin) && bin == want_bin) {
+				pwr_node = ch;
+				break;
+			}
+		}
+		if (pwr_node < 0)
+			pwr_node = first_bin;
+	}
+
+	uint32_t tmp_khz[A6_MAX_GPU_OPPS];
+	uint32_t tmp_lvl[A6_MAX_GPU_OPPS];
+	uint32_t cnt = 0;
+	const char *src = NULL;
+
+	if (pwr_node >= 0) {
+		for (nami_fdt_node_t pl = nami_fdt_first_child(pwr_node);
+		     pl >= 0 && cnt < A6_MAX_GPU_OPPS - 1u; pl = nami_fdt_next_sibling(pl)) {
+			uint32_t freq_hz = 0;
+			if (!nami_fdt_get_u32(pl, "qcom,gpu-freq", &freq_hz) || freq_hz == 0)
+				continue;
+			uint32_t khz = freq_hz / 1000u;
+			uint32_t corner = a6_find_opp_corner(opp_tbl, nopp, (uint64_t)freq_hz, chip);
+			if (corner == 0)
+				(void)nami_fdt_get_u32(pl, "opp-level", &corner);
+			if (corner == 0)
+				return false;
+			bool dup = false;
+			for (uint32_t i = 0; i < cnt; i++) {
+				if (tmp_khz[i] == khz) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				tmp_khz[cnt] = khz;
+				tmp_lvl[cnt] = corner;
+				cnt++;
+			}
+		}
+		src = "fdt:pwrlevels";
+	} else if (nopp > 0) {
+		for (uint32_t i = 0; i < nopp && cnt < A6_MAX_GPU_OPPS - 1u; i++) {
+			uint32_t corner = a6_opp_corner(&opp_tbl[i]);
+			if (opp_tbl[i].hz == 0 || corner == 0)
+				continue;
+			uint32_t khz = (uint32_t)(opp_tbl[i].hz / 1000ull);
+			bool dup = false;
+			for (uint32_t j = 0; j < cnt; j++) {
+				if (tmp_khz[j] == khz) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				tmp_khz[cnt] = khz;
+				tmp_lvl[cnt] = corner;
+				cnt++;
+			}
+		}
+		src = "fdt:opp-v2";
+	}
+
+	if (cnt == 0)
+		return false;
+
+	a6_sort_opps(tmp_khz, tmp_lvl, cnt);
+	gpu_khz[0] = 0;
+	gpu_lvl[0] = 0;
+	for (uint32_t i = 0; i < cnt; i++) {
+		gpu_khz[i + 1] = tmp_khz[i];
+		gpu_lvl[i + 1] = tmp_lvl[i];
+	}
+	gpu_nlvl = cnt + 1u;
+	a6_gpu_opp_src = src;
+	return true;
+}
+
+static bool a6_parse_fdt_gmu_opps(void)
+{
+	nami_fdt_node_t gmu_node = a6_fdt_find_gmu_node();
+	if (gmu_node < 0)
+		return false;
+	struct nami_fdt_opp opp_tbl[8];
+	uint32_t nopp = nami_fdt_get_opps(gmu_node, opp_tbl, 8u);
+	if (nopp == 0)
+		return false;
+	uint32_t tmp_khz[A6_MAX_GMU_OPPS];
+	uint32_t tmp_lvl[A6_MAX_GMU_OPPS];
+	uint32_t cnt = 0;
+	for (uint32_t i = 0; i < nopp && cnt < A6_MAX_GMU_OPPS - 1u; i++) {
+		uint32_t corner = a6_opp_corner(&opp_tbl[i]);
+		if (opp_tbl[i].hz == 0 || corner == 0)
+			continue;
+		tmp_khz[cnt] = (uint32_t)(opp_tbl[i].hz / 1000ull);
+		tmp_lvl[cnt] = corner;
+		cnt++;
+	}
+	if (cnt == 0)
+		return false;
+	a6_sort_opps(tmp_khz, tmp_lvl, cnt);
+	gmu_khz[0] = 0;
+	gmu_lvl[0] = 0;
+	for (uint32_t i = 0; i < cnt; i++) {
+		gmu_khz[i + 1] = tmp_khz[i];
+		gmu_lvl[i + 1] = tmp_lvl[i];
+	}
+	gmu_nlvl = cnt + 1u;
+	a6_gmu_opp_src = "fdt:opp-v2";
+	return true;
+}
+
+static void a6_opp_init_from_fdt(const struct a6xx_chip_desc *chip)
+{
+	if (!a6_parse_fdt_gpu_opps(chip)) {
+		uint32_t n = chip->fallback_gpu_n;
+		if (n > A6_MAX_GPU_OPPS)
+			n = A6_MAX_GPU_OPPS;
+		for (uint32_t i = 0; i < n; i++) {
+			gpu_khz[i] = chip->fallback_gpu_khz[i];
+			gpu_lvl[i] = chip->fallback_gpu_lvl[i];
+		}
+		gpu_nlvl = n;
+		a6_gpu_opp_src = "catalog";
+	}
+	if (!a6_parse_fdt_gmu_opps()) {
+		gmu_khz[0] = 0;
+		gmu_lvl[0] = 0;
+		gmu_khz[1] = chip->gmu_default_khz;
+		gmu_lvl[1] = chip->gmu_default_lvl;
+		gmu_nlvl = 2;
+		a6_gmu_opp_src = "catalog";
+	}
+	char line[192];
+	int o = snprintf(line, sizeof(line), "opp (%s): %u levels [", a6_gpu_opp_src, gpu_nlvl > 0 ? gpu_nlvl - 1u : 0u);
+	for (uint32_t i = 1; i < gpu_nlvl && o > 0 && (size_t)o < sizeof(line) - 24; i++)
+		o += snprintf(line + o, sizeof(line) - (size_t)o, "%s%u@%u", i > 1 ? " " : "", gpu_khz[i] / 1000u, gpu_lvl[i]);
+	o += snprintf(line + o, sizeof(line) - (size_t)o, "] MHz; gmu (%s): [", a6_gmu_opp_src);
+	for (uint32_t i = 1; i < gmu_nlvl && o > 0 && (size_t)o < sizeof(line) - 16; i++)
+		o += snprintf(line + o, sizeof(line) - (size_t)o, "%s%u@%u", i > 1 ? " " : "", gmu_khz[i] / 1000u, gmu_lvl[i]);
+	(void)snprintf(line + o, sizeof(line) - (size_t)o, "] MHz");
+	a6_log("%s\n", line);
+}
+
+void a6_chip_info_str(char *buf, size_t len)
+{
+	int o = snprintf(buf, len, "chip_id=0x%08x name=%s src=%s verified=%d hfi=v%u gmem=%uKB fw=%s,%s,%s,%s opp(%s)=",
+	    a6_detected_chip_id, a6_chip_name(), a6_chip_src,
+	    (a6_chip && a6_chip->silicon_verified) ? 1 : 0,
+	    a6_chip ? a6_chip->hfi_version : 0u,
+	    a6_chip ? (a6_chip->gmem_size >> 10) : 0u,
+	    a6_fw_gmu, a6_fw_sqe, a6_fw_zap_mdt, a6_fw_zap_b02, a6_gpu_opp_src);
+	for (uint32_t i = 1; i < gpu_nlvl && o > 0 && (size_t)o < len - 16; i++)
+		o += snprintf(buf + o, len - (size_t)o, "%s%u@%u", i > 1 ? "," : "", gpu_khz[i] / 1000, gpu_lvl[i]);
+	if (o > 0 && (size_t)o < len - 32) {
+		o += snprintf(buf + o, len - (size_t)o, " gmu(%s)=", a6_gmu_opp_src);
+		for (uint32_t i = 1; i < gmu_nlvl && o > 0 && (size_t)o < len - 16; i++)
+			o += snprintf(buf + o, len - (size_t)o, "%s%u@%u", i > 1 ? "," : "", gmu_khz[i] / 1000, gmu_lvl[i]);
+	}
+	if (o > 0 && (size_t)o < len - 32)
+		(void)snprintf(buf + o, len - (size_t)o, " fb=0x%llx+0x%llx/0x%llx",
+		    (unsigned long long)a6_pa_fb, (unsigned long long)a6_fb_size, (unsigned long long)a6_fb_buf_off);
+}
 
 #define CMDDB_MAGIC	0x0c0330db
 
@@ -851,10 +1418,12 @@ static int hfi_send_us(struct a6_gpu *g, uint32_t id, uint32_t *msg, uint32_t dw
 		wr32(QDATA(g, HFI_Q_CMD) + 4 * w, msg[i]);
 		w = (w + 1) % QSIZE;
 	}
-	/* HFI v2 only (kgsl hfi_queue_write): the A618's legacy v1 firmware reads messages back to back and
-	 * took the 0xfafafafa padding for a 250-dword message header (0144) */
-	for (; w % 4; w = (w + 1) % QSIZE)
-		wr32(QDATA(g, HFI_Q_CMD) + 4 * w, 0xfafafafa);
+	/* HFI v2 only (kgsl hfi_queue_write): legacy v1 firmware reads messages back to back and
+	 * takes 0xfafafafa padding for a 250-dword message header (0144) */
+	if (a6_chip->hfi_version >= 2) {
+		for (; w % 4; w = (w + 1) % QSIZE)
+			wr32(QDATA(g, HFI_Q_CMD) + 4 * w, 0xfafafafa);
+	}
 	wr32(h + 44, w);
 	wr32(GMU_REG(GMU_H2G_SET), 1);
 
@@ -871,7 +1440,8 @@ static int hfi_send_us(struct a6_gpu *g, uint32_t id, uint32_t *msg, uint32_t dw
 					buf[i] = rd32(QDATA(g, HFI_Q_RESP) + 4 * r);
 					r = (r + 1) % QSIZE;
 				}
-				r = ((r + 3) & ~3u) % QSIZE;
+				if (a6_chip->hfi_version >= 2)
+					r = ((r + 3) & ~3u) % QSIZE;
 				wr32(rh + 40, r);
 				if ((hdr & 0xff) != 100 && (buf[1] >> 20) == seq)
 					return (int)buf[2];
@@ -891,7 +1461,7 @@ int a6_perf_vote(struct a6_gpu *g, uint32_t lvl);
 int a6_perf_vote(struct a6_gpu *g, uint32_t lvl)
 {
 	static uint32_t msg[8];
-	if (lvl < 1 || (int)lvl >= NLVL)
+	if (!a6_chip || a6_chip->hfi_version < 2 || lvl < 1 || lvl >= gpu_nlvl)
 		return -1;
 	msg[1] = 1;
 	msg[2] = lvl;
@@ -907,7 +1477,7 @@ int a6_perf_vote(struct a6_gpu *g, uint32_t lvl)
 int a6_perf_vote_fast(struct a6_gpu *g, uint32_t lvl)
 {
 	static uint32_t msg[8];
-	if (lvl < 1 || (int)lvl >= NLVL)
+	if (!a6_chip || a6_chip->hfi_version < 2 || lvl < 1 || lvl >= gpu_nlvl)
 		return -1;
 	msg[1] = 1;
 	msg[2] = lvl;
@@ -917,12 +1487,12 @@ int a6_perf_vote_fast(struct a6_gpu *g, uint32_t lvl)
 
 uint32_t a6_level_khz(uint32_t lvl)
 {
-	return (int)lvl < NLVL ? gpu_khz[lvl] : 0;
+	return lvl < gpu_nlvl ? gpu_khz[lvl] : 0;
 }
 
 uint32_t a6_nlevels(void)
 {
-	return (uint32_t)NLVL - 1;	/* levels 1..n */
+	return gpu_nlvl > 1 ? gpu_nlvl - 1 : 0;	/* levels 1..n */
 }
 
 #define GMU_AO_CX_BUSY_MASK	0x23b0e
@@ -952,24 +1522,38 @@ uint64_t a6_busy_counter(void)
 static int gmu_hfi(struct a6_gpu *g)
 {
 	static uint32_t msg[256];
-	uint32_t gx[NLVL], cx[2];
-	if (arc_votes(gx, gpu_lvl, NLVL, "gfx.lvl", "mx.lvl") || arc_votes(cx, gmu_lvl, 2, "cx.lvl", "mx.lvl")) {
+	uint32_t gx[A6_MAX_GPU_OPPS], cx[A6_MAX_GMU_OPPS];
+	if (arc_votes(gx, gpu_lvl, (int)gpu_nlvl, "gfx.lvl", "mx.lvl") ||
+	    arc_votes(cx, gmu_lvl, (int)gmu_nlvl, "cx.lvl", "mx.lvl")) {
 		a6_log("hfi: cmd-db levels not found\n");
 		return -1;
 	}
 	memset(msg, 0, sizeof(msg));
-	msg[1] = NLVL;
-	msg[2] = 2;
-	for (int i = 0; i < NLVL; i++) {	/* v2: struct opp_gx_desc { vote, acd, freq } x 16 */
-		msg[3 + 3 * i] = gx[i];
-		msg[4 + 3 * i] = 0xffffffff;
-		msg[5 + 3 * i] = gpu_khz[i];
+	msg[1] = gpu_nlvl;
+	msg[2] = gmu_nlvl;
+	int rc;
+	if (a6_chip->hfi_version >= 2) {
+		for (uint32_t i = 0; i < gpu_nlvl; i++) {	/* v2: struct opp_gx_desc { vote, acd, freq } x 16 */
+			msg[3 + 3 * i] = gx[i];
+			msg[4 + 3 * i] = 0xffffffff;
+			msg[5 + 3 * i] = gpu_khz[i];
+		}
+		for (uint32_t i = 0; i < gmu_nlvl; i++) {
+			msg[3 + 48 + 2 * i] = cx[i];
+			msg[4 + 48 + 2 * i] = gmu_khz[i];
+		}
+		rc = hfi_send(g, 4, msg, 3 + 48 + 8);
+	} else {
+		for (uint32_t i = 0; i < gpu_nlvl; i++) {	/* v1: struct opp_gx_desc { vote, freq } x 16 */
+			msg[3 + 2 * i] = gx[i];
+			msg[4 + 2 * i] = gpu_khz[i];
+		}
+		for (uint32_t i = 0; i < gmu_nlvl; i++) {
+			msg[3 + 32 + 2 * i] = cx[i];
+			msg[4 + 32 + 2 * i] = gmu_khz[i];
+		}
+		rc = hfi_send(g, 4, msg, 3 + 32 + 8);
 	}
-	for (int i = 0; i < 2; i++) {
-		msg[3 + 48 + 2 * i] = cx[i];
-		msg[4 + 48 + 2 * i] = gmu_khz[i];
-	}
-	int rc = hfi_send(g, 4, msg, 3 + 48 + 8);
 
 	memset(msg, 0, sizeof(msg));
 	static const uint32_t bw[][2] = {
@@ -980,19 +1564,16 @@ static int gmu_hfi(struct a6_gpu *g)
 	};
 	for (unsigned i = 0; i < sizeof(bw) / sizeof(bw[0]); i++)
 		msg[bw[i][0]] = bw[i][1];
-	/*
-	 * 0904: lito's BCM addresses from cmd-db instead of flame's: one cnoc command (CN0, as sunfish) and
-	 * the three DDR ones (MC0, SH0, ACV), level 0 only (the kernel votes MC0/SH0 itself, gpu_bus_vote).
-	 * hfi_bwtable_cmd: cnoc addrs at 6, cnoc data [2][6] at 12, ddr addrs at 24, ddr data [16][8] at 32.
-	 */
 	{
-		static const char *const ddr[] = { "MC0", "SH0", "ACV" };
-		uint32_t cn0 = cmddb_addr("CN0"), da[3], nd = 0;
+		const char *ddr[3] = { a6_chip->bcm_mc, a6_chip->bcm_sh, a6_chip->bcm_acv };
+		uint32_t cn0 = a6_chip->bcm_cn ? cmddb_addr(a6_chip->bcm_cn) : 0;
+		uint32_t da[3] = { 0, 0, 0 }, nd = 0;
 		for (unsigned i = 0; i < 3; i++)
-			if ((da[nd] = cmddb_addr(ddr[i])) != 0)
+			if (ddr[i] && (da[nd] = cmddb_addr(ddr[i])) != 0)
 				nd++;
-		a6_log("hfi: bw cmd-db CN0 %x, ddr %u found (%x %x %x)\n", cn0, nd, nd > 0 ? da[0] : 0,
-		    nd > 1 ? da[1] : 0, nd > 2 ? da[2] : 0);
+		a6_log("hfi: bw cmd-db %s %x, ddr %u found (%x %x %x)\n",
+		    a6_chip->bcm_cn ? a6_chip->bcm_cn : "none", cn0, nd,
+		    nd > 0 ? da[0] : 0, nd > 1 ? da[1] : 0, nd > 2 ? da[2] : 0);
 		if (cn0 && nd) {
 			memset(msg, 0, sizeof(msg));
 			msg[1] = 1;
@@ -1013,16 +1594,18 @@ static int gmu_hfi(struct a6_gpu *g)
 	msg[1] = 0;
 	rc |= hfi_send(g, 14, msg, 2);
 	rc |= hfi_send(g, 10, msg, 1);
-	uint32_t lvl = g->perf_level >= 1 && (int)g->perf_level < NLVL ? g->perf_level : 1;
-	msg[1] = 1;
-	msg[2] = lvl;			/* index into gpu_khz */
-	msg[3] = 0;
-	rc |= hfi_send(g, 30, msg, 4);
+	uint32_t lvl = g->perf_level >= 1 && g->perf_level < gpu_nlvl ? g->perf_level : 1;
+	if (a6_chip->hfi_version >= 2) {
+		msg[1] = 1;
+		msg[2] = lvl;			/* index into gpu_khz */
+		msg[3] = 0;
+		rc |= hfi_send(g, 30, msg, 4);
+	}
 	a6_log("hfi: perf/bw tables, core fw start, start, perf vote %u MHz -> %d\n", gpu_khz[lvl] / 1000, rc);
 
-	wr32(GMU_REG(GMU_H2G_SET), 1u << 30);	/* OOB GPU_SET */
-	int ack = wait_bit(GMU_REG(GMU_G2H_INFO), 1u << 31, 1, 1000);
-	wr32(GMU_REG(GMU_G2H_CLR), 1u << 31);
+	wr32(GMU_REG(GMU_H2G_SET), 1u << a6_chip->oob_gpu_set_bit);	/* OOB GPU_SET */
+	int ack = wait_bit(GMU_REG(GMU_G2H_INFO), 1u << a6_chip->oob_gpu_ack_bit, 1, 1000);
+	wr32(GMU_REG(GMU_G2H_CLR), 1u << a6_chip->oob_gpu_ack_bit);
 	a6_log("oob gpu_set %s, gx gdsc %x\n", ack ? "TIMEOUT" : "acked", rd32(GPUCC + GPUCC_GX_GDSCR));
 	if (!a6_gx_up()) {
 		a6_log("GX not powered; not touching GPU registers\n");
@@ -1034,10 +1617,8 @@ static int gmu_hfi(struct a6_gpu *g)
 /* ---- zap shader through TrustZone PAS ---- */
 
 #define PAS_GPU		13
-/* redfin live DT pil_gpu_region (NAMI_PA_GPU_ZAP, 0x2000); a620_zap's loadable segment goes at its start */
+/* redfin live DT pil_gpu_region (NAMI_PA_GPU_ZAP, 0x2000); zap loadable segment goes at its start */
 #define ZAP_REGION	a6_pa_zap
-#define ZAP_MDT		"a620_zap.mdt"
-#define ZAP_B02		"a620_zap.b02"
 #define ZAP_SIZE	0x2000u
 #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
 
@@ -1085,7 +1666,7 @@ static int zap_try(struct a6_gpu *g, uint64_t pa, const uint8_t *b02, uint32_t s
 static int zap_load(struct a6_gpu *g)
 {
 	uint32_t mlen, slen;
-	const uint8_t *mdt = a6_firmware(ZAP_MDT, &mlen), *b02 = a6_firmware(ZAP_B02, &slen);
+	const uint8_t *mdt = a6_firmware(a6_fw_zap_mdt, &mlen), *b02 = a6_firmware(a6_fw_zap_b02, &slen);
 	if (!mdt || !b02 || slen > ZAP_SIZE)
 		return -1;
 	a6_write(a6_pool_pa(g, A6_OFF_ZAP_META), mdt, mlen);
@@ -1385,27 +1966,48 @@ uint32_t a6_submit_ibs_async_wait(struct a6_gpu *g, const uint64_t *iova, const 
 }
 
 /*
- * GPU-13: registers wiped by a650_sqe.fw's cluster resets (ctrl[0x8d]=0x19c7/0x8018 on switch-out
- * and 0x10 on YIELD/cold-restore). Restored both via KMD_AMBLE (type 3, protected mode OFF at 0x0f36)
+ * GPU-13: registers wiped by SQE cluster resets (ctrl[0x8d]=0x19c7/0x8018 on switch-out
+ * and 0x10 on YIELD/cold-restore). Restored both via KMD_AMBLE (type 3, protected mode OFF)
  * for mid-IB resume and inline in RB on submits while preemption is active.
  */
-static const uint32_t a6_ctx_restore_regs[][2] = {
-	/* 64-bit addressing: VSC GRAS RB PC HLSQ VFD VPC UCHE SP TPL1 SECVID */
-	{ 0x0c01, 1 }, { 0x8601, 1 }, { 0x8e05, 1 }, { 0x9e01, 1 }, { 0xbe05, 1 },
-	{ 0xa601, 1 }, { 0x9601, 1 }, { 0x0e00, 1 }, { 0xae01, 1 }, { 0xb601, 1 },
-	{ 0xf810, 1 },
-	/* UCHE range, GMEM 512 KB, filter, cache ways, client PF */
-	{ 0x0e05, 0xffffffc0 }, { 0x0e06, 0x1ffff }, { 0x0e09, 0xfffff000 }, { 0x0e0a, 0x1ffff },
-	{ 0x0e07, 0xfffff000 }, { 0x0e08, 0x1ffff },
-	{ 0x0e0b, 0x100000 }, { 0x0e0c, 0 }, { 0x0e0d, 0x17ffff }, { 0x0e0e, 0 },
-	{ 0x0e18, 0x804 }, { 0x0e17, 0x4 }, { 0x0e19, 4 }, { 0x0e01, 1u << 21 },
-	/* PC_DBG_ECO_CNTL, TPL1 bicubic weights, UBWC NC_MODE_CNTL, RB GMEM save/restore */
-	{ 0x9e00, 0x00010000 | (1u << 9) },
-	{ 0xb608, 0 }, { 0xb609, 0x3fe05ff4 }, { 0xb60a, 0x3fa0ebee },
-	{ 0xb60b, 0x3f5193ed }, { 0xb60c, 0x3f0243f0 },
-	{ 0x8e08, (1u << 4) | (1u << 1) }, { 0xb604, 1u << 1 }, { 0xae02, (2u << 4) | (1u << 1) },
-	{ 0x8e50, 1 },
-};
+static uint32_t a6_emit_ctx_restore(uint32_t *dw)
+{
+	uint32_t n = 0;
+	static const uint32_t fixed[][2] = {
+		/* 64-bit addressing: VSC GRAS RB PC HLSQ VFD VPC UCHE SP TPL1 SECVID */
+		{ 0x0c01, 1 }, { 0x8601, 1 }, { 0x8e05, 1 }, { 0x9e01, 1 }, { 0xbe05, 1 },
+		{ 0xa601, 1 }, { 0x9601, 1 }, { 0x0e00, 1 }, { 0xae01, 1 }, { 0xb601, 1 },
+		{ 0xf810, 1 },
+		/* UCHE write/trap/wt ranges & filter/ways/client PF */
+		{ 0x0e05, 0xffffffc0 }, { 0x0e06, 0x1ffff }, { 0x0e09, 0xfffff000 }, { 0x0e0a, 0x1ffff },
+		{ 0x0e07, 0xfffff000 }, { 0x0e08, 0x1ffff },
+		{ 0x0e0b, 0x100000 }, { 0x0e0c, 0 },
+	};
+	for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+		dw[n++] = a6_pkt4(fixed[i][0], 1);
+		dw[n++] = fixed[i][1];
+	}
+	uint32_t gmem_end = 0x100000u + a6_chip->gmem_size - 1u;
+	dw[n++] = a6_pkt4(0x0e0d, 1); dw[n++] = gmem_end;
+	dw[n++] = a6_pkt4(0x0e0e, 1); dw[n++] = 0;
+	dw[n++] = a6_pkt4(0x0e18, 1); dw[n++] = 0x804;
+	dw[n++] = a6_pkt4(0x0e17, 1); dw[n++] = 0x4;
+	dw[n++] = a6_pkt4(0x0e19, 1); dw[n++] = 4;
+	dw[n++] = a6_pkt4(0x0e01, 1); dw[n++] = a6_chip->uche_mode_cntl;
+	dw[n++] = a6_pkt4(0x9e00, 1); dw[n++] = a6_chip->pc_dbg_eco_cntl;
+	if (a6_chip->has_bicubic) {
+		dw[n++] = a6_pkt4(0xb608, 1); dw[n++] = 0;
+		dw[n++] = a6_pkt4(0xb609, 1); dw[n++] = 0x3fe05ff4;
+		dw[n++] = a6_pkt4(0xb60a, 1); dw[n++] = 0x3fa0ebee;
+		dw[n++] = a6_pkt4(0xb60b, 1); dw[n++] = 0x3f5193ed;
+		dw[n++] = a6_pkt4(0xb60c, 1); dw[n++] = 0x3f0243f0;
+	}
+	dw[n++] = a6_pkt4(0x8e08, 1); dw[n++] = a6_chip->rb_nc_mode_cntl;
+	dw[n++] = a6_pkt4(0xb604, 1); dw[n++] = a6_chip->tpl1_nc_mode_cntl;
+	dw[n++] = a6_pkt4(0xae02, 1); dw[n++] = a6_chip->sp_nc_mode_cntl;
+	dw[n++] = a6_pkt4(0x8e50, 1); dw[n++] = 1;
+	return n;
+}
 
 uint32_t a6_submit_ibs_ring(struct a6_gpu *g, unsigned ring, const uint64_t *iova, const uint32_t *dwords, unsigned nib,
 			    unsigned timeout_ms, uint64_t wait_va, uint32_t wait_ref)
@@ -1444,10 +2046,7 @@ uint32_t a6_submit_ibs_ring(struct a6_gpu *g, unsigned ring, const uint64_t *iov
 			dw[n++] = (uint32_t)(amble_va >> 32);
 			dw[n++] = (g->kmd_amble_dw & 0xfffffu) | (3u << 20); /* KMD_AMBLE_TYPE */
 		}
-		for (unsigned i = 0; i < sizeof(a6_ctx_restore_regs) / sizeof(a6_ctx_restore_regs[0]); i++) {
-			dw[n++] = a6_pkt4(a6_ctx_restore_regs[i][0], 1);
-			dw[n++] = a6_ctx_restore_regs[i][1];
-		}
+		n += a6_emit_ctx_restore(&dw[n]);
 		dw[n++] = a6_pkt7(A6_CP_WAIT_FOR_IDLE, 0);
 		dw[n++] = a6_pkt7(A6_CP_SET_PROTECTED_MODE, 1);
 		dw[n++] = a6_cp_protect ? 1u : 0u;
@@ -1986,88 +2585,56 @@ int a6_recover(struct a6_gpu *g)
 	return rc;
 }
 
-/* GPU-39: Adreno 620 hardware clock gating (upstream Linux drivers/gpu/drm/msm/adreno/a6xx_catalog.c a620_hwcg + a6xx_gpu.c a6xx_set_hwcg) */
+/* GPU-39: Adreno A6xx hardware clock gating (driven from catalog hwcg_regs) */
 #define GMU_GX_SPTPRAC_CLK_CTL	0x1a880u	/* 0x1a800 + REG_A6XX_GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL (0x80) */
 #define GMU_AO_CGC_MODE_CNTL	0x23b09u	/* 0x1a800 + REG_A6XX_GPU_GMU_AO_GMU_CGC_MODE_CNTL (0x9309) */
 #define GMU_AO_CGC_DELAY_CNTL	0x23b0au	/* 0x1a800 + REG_A6XX_GPU_GMU_AO_GMU_CGC_DELAY_CNTL (0x930a) */
 #define GMU_AO_CGC_HYST_CNTL	0x23b0bu	/* 0x1a800 + REG_A6XX_GPU_GMU_AO_GMU_CGC_HYST_CNTL (0x930b) */
 #define RBBM_CLOCK_CNTL_REG	0x00aeu
-#define A620_CLOCK_CNTL_ON	0x8aa8aa82u
-
-static const uint32_t a620_hwcg_regs[][2] = {
-	{ 0x00b0, 0x02222222u }, { 0x00b4, 0x02222220u }, { 0x00b8, 0x00000080u }, { 0x00bc, 0x0000f3cfu },
-	{ 0x00c0, 0x02222222u }, { 0x00c4, 0x22222222u }, { 0x00c8, 0x22222222u }, { 0x00cc, 0x00022222u },
-	{ 0x00d0, 0x11111111u }, { 0x00d4, 0x11111111u }, { 0x00d8, 0x11111111u }, { 0x00dc, 0x00011111u },
-	{ 0x00e0, 0x77777777u }, { 0x00e4, 0x77777777u }, { 0x00e8, 0x77777777u }, { 0x00ec, 0x00077777u },
-	{ 0x00f0, 0x22222222u }, { 0x00f4, 0x01002222u }, { 0x00f8, 0x00002220u }, { 0x0100, 0x00040f00u },
-	{ 0x0104, 0x25222022u }, { 0x0105, 0x00005555u }, { 0x0106, 0x00000011u }, { 0x0107, 0x00445044u },
-	{ 0x0108, 0x04222222u }, { 0x0111, 0x00002222u }, { 0x0114, 0x00222222u }, { 0x0117, 0x00000002u },
-	{ 0x011b, 0x00002222u }, { 0x0109, 0x00004000u }, { 0x0112, 0x00002222u }, { 0x0115, 0x00000200u },
-	{ 0x011c, 0x00000000u }, { 0x010a, 0x00000000u }, { 0x0113, 0x00000000u }, { 0x0116, 0x04104004u },
-	{ 0x011d, 0x00000000u }, { 0x0120, 0x00000222u }, { 0x0121, 0x00000111u }, { 0x0122, 0x00000777u },
-	{ 0x010b, 0x22222222u }, { 0x0110, 0x00000004u }, { 0x010f, 0x00000002u }, { 0x0533, 0x00000182u },
-	{ 0x0044, 0x00000000u }, { 0x0042, 0x00000000u }, { 0x0118, 0x00000222u }, { 0x0119, 0x00000111u },
-	{ 0x011a, 0x00000555u },
-};
 
 void a6_set_hwcg(bool on)
 {
-	wr32(GMU_REG(GMU_AO_CGC_MODE_CNTL), on ? 0x00020200u : 0u);
-	wr32(GMU_REG(GMU_AO_CGC_DELAY_CNTL), on ? 0x00010111u : 0u);
-	wr32(GMU_REG(GMU_AO_CGC_HYST_CNTL), on ? 0x00005555u : 0u);
+	if (!a6_chip || !a6_chip->hwcg_regs || a6_chip->hwcg_count == 0)
+		return;
+	wr32(GMU_REG(GMU_AO_CGC_MODE_CNTL), on ? a6_chip->gmu_cgc_mode : 0u);
+	wr32(GMU_REG(GMU_AO_CGC_DELAY_CNTL), on ? a6_chip->gmu_cgc_delay : 0u);
+	wr32(GMU_REG(GMU_AO_CGC_HYST_CNTL), on ? a6_chip->gmu_cgc_hyst : 0u);
 
 	uint32_t cur = rd32(GREG(RBBM_CLOCK_CNTL_REG));
-	if ((!on && !cur) || (on && cur == A620_CLOCK_CNTL_ON))
+	if ((!on && !cur) || (on && cur == a6_chip->rbbm_clock_cntl_on))
 		return;
 
 	/* Disable SP clock before programming HWCG registers, then re-enable (Linux a6xx_set_hwcg). */
 	wr32(GMU_REG(GMU_GX_SPTPRAC_CLK_CTL), rd32(GMU_REG(GMU_GX_SPTPRAC_CLK_CTL)) & ~1u);
-	for (unsigned i = 0; i < sizeof(a620_hwcg_regs) / sizeof(a620_hwcg_regs[0]); i++)
-		wr32(GREG(a620_hwcg_regs[i][0]), on ? a620_hwcg_regs[i][1] : 0u);
+	for (uint32_t i = 0; i < a6_chip->hwcg_count; i++)
+		wr32(GREG(a6_chip->hwcg_regs[i].reg), on ? a6_chip->hwcg_regs[i].val : 0u);
 	wr32(GMU_REG(GMU_GX_SPTPRAC_CLK_CTL), rd32(GMU_REG(GMU_GX_SPTPRAC_CLK_CTL)) | 1u);
-	wr32(GREG(RBBM_CLOCK_CNTL_REG), on ? A620_CLOCK_CNTL_ON : 0u);
+	wr32(GREG(RBBM_CLOCK_CNTL_REG), on ? a6_chip->rbbm_clock_cntl_on : 0u);
 }
 
-/* GPU-39: Adreno 620/650 CP_PROTECT (upstream Linux a6xx_catalog.c a650_protect_regs, 48 slots) */
-#define A6_PROT_RDONLY(r, l)	((((uint32_t)(l) & 0x3fffu) << 18) | ((uint32_t)(r) & 0x3ffffu))
-#define A6_PROT_NORDWR(r, l)	((1u << 31) | A6_PROT_RDONLY((r), (l)))
+/* GPU-39: Adreno A6xx CP_PROTECT (driven from catalog protect_regs) */
 #define CP_PROTECT_CNTL_REG	0x084fu
 #define CP_PROTECT_BASE_REG	0x0850u
-#define CP_PROTECT_COUNT_MAX	48u
-
-static const uint32_t a650_protect_regs[] = {
-	A6_PROT_RDONLY(0x00000, 0x04ff), A6_PROT_RDONLY(0x00501, 0x0005), A6_PROT_RDONLY(0x0050b, 0x02f4),
-	A6_PROT_NORDWR(0x0050e, 0x0000), A6_PROT_NORDWR(0x00510, 0x0000), A6_PROT_NORDWR(0x00534, 0x0000),
-	A6_PROT_NORDWR(0x00800, 0x0082), A6_PROT_NORDWR(0x008a0, 0x0008), A6_PROT_NORDWR(0x008ab, 0x0024),
-	A6_PROT_RDONLY(0x008de, 0x00ae), A6_PROT_NORDWR(0x00900, 0x004d), A6_PROT_NORDWR(0x0098d, 0x0272),
-	A6_PROT_NORDWR(0x00e00, 0x0001), A6_PROT_NORDWR(0x00e03, 0x000c), A6_PROT_NORDWR(0x03c00, 0x00c3),
-	A6_PROT_RDONLY(0x03cc4, 0x1fff), A6_PROT_NORDWR(0x08630, 0x01cf), A6_PROT_NORDWR(0x08e00, 0x0000),
-	A6_PROT_NORDWR(0x08e08, 0x0000), A6_PROT_NORDWR(0x08e50, 0x001f), A6_PROT_NORDWR(0x08e80, 0x027f),
-	A6_PROT_NORDWR(0x09624, 0x01db), A6_PROT_NORDWR(0x09e60, 0x0011), A6_PROT_NORDWR(0x09e78, 0x0187),
-	A6_PROT_NORDWR(0x0a630, 0x01cf), A6_PROT_NORDWR(0x0ae02, 0x0000), A6_PROT_NORDWR(0x0ae50, 0x032f),
-	A6_PROT_NORDWR(0x0b604, 0x0000), A6_PROT_NORDWR(0x0b608, 0x0007), A6_PROT_NORDWR(0x0be02, 0x0001),
-	A6_PROT_NORDWR(0x0be20, 0x17df), A6_PROT_NORDWR(0x0f000, 0x0bff), A6_PROT_RDONLY(0x0fc00, 0x1fff),
-	A6_PROT_NORDWR(0x18400, 0x1fff), A6_PROT_NORDWR(0x1a800, 0x1fff), A6_PROT_NORDWR(0x1f400, 0x0443),
-	A6_PROT_RDONLY(0x1f844, 0x007b), A6_PROT_NORDWR(0x1f887, 0x001b), A6_PROT_NORDWR(0x1f8c0, 0x0000),
-};
 
 void a6_set_cp_protect(bool on)
 {
+	if (!a6_chip || !a6_chip->protect_regs || a6_chip->protect_count == 0 || a6_chip->protect_slots == 0)
+		return;
 	if (!on) {
 		wr32(GREG(CP_PROTECT_CNTL_REG), 0);
 		return;
 	}
 	/* ACCESS_PROT_EN (1) | ACCESS_FAULT_ON_VIOL_EN (2) | LAST_SPAN_INF_RANGE (8) = 0xb */
 	wr32(GREG(CP_PROTECT_CNTL_REG), 0x0000000bu);
-	const unsigned n = (unsigned)(sizeof(a650_protect_regs) / sizeof(a650_protect_regs[0]));
-	for (unsigned i = 0; i + 1 < n; i++)
-		wr32(GREG(CP_PROTECT_BASE_REG + i), a650_protect_regs[i]);
-	wr32(GREG(CP_PROTECT_BASE_REG + CP_PROTECT_COUNT_MAX - 1), a650_protect_regs[n - 1]);
+	const uint32_t n = a6_chip->protect_count;
+	for (uint32_t i = 0; i + 1 < n && i + 1 < a6_chip->protect_slots; i++)
+		wr32(GREG(CP_PROTECT_BASE_REG + i), a6_chip->protect_regs[i]);
+	wr32(GREG(CP_PROTECT_BASE_REG + a6_chip->protect_slots - 1), a6_chip->protect_regs[n - 1]);
 }
 
 static int gpu_cp_init(struct a6_gpu *g, bool resume)
 {
-	/* a6xx hw_init for the A620 (a6xx_gpu.c): 64-bit addressing, HWCG, UCHE/ROQ/UBWC, CP_PROTECT, SQE & zap */
+	/* a6xx hw_init driven from runtime chip catalog: 64-bit addressing, HWCG, UCHE/ROQ/UBWC, CP_PROTECT, SQE & zap */
 	wr32(GREG(0x3c45), 0);			/* GBIF_HALT */
 	(void)rd32(GREG(0x3c45));
 	wr32(GREG(0x16), 0);			/* RBBM_GBIF_HALT */
@@ -2082,28 +2649,33 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
 		/* UCHE: write range max, trap base, write-through base (trap 0x1fffffffff000) */
 		{ 0x0e05, 0xffffffc0 }, { 0x0e06, 0x1ffff }, { 0x0e09, 0xfffff000 }, { 0x0e0a, 0x1ffff },
 		{ 0x0e07, 0xfffff000 }, { 0x0e08, 0x1ffff },
-		{ 0x0e0b, 0x100000 }, { 0x0e0c, 0 }, { 0x0e0d, 0x17ffff }, { 0x0e0e, 0 },	/* GMEM range: 512 KB */
+		{ 0x0e0b, 0x100000 }, { 0x0e0c, 0 },
 		{ 0x0e18, 0x804 }, { 0x0e17, 0x4 },	/* UCHE_FILTER_CNTL, CACHE_WAYS */
 		{ 0x08c2, 0x02000140 }, { 0x08c1, 0x8040362c }, { 0x08c3, 128 },	/* ROQ, mem pool */
 		{ 0x098d, 1 }, { 0x0500, 1 },		/* CP_AHB_CNTL, RBBM_PERFCTR_CNTL */
-		{ 0x001f, (1u << 30) | 0x3ffff },	/* RBBM_INTERFACE_HANG_INT_CNTL: a620 hang_detect_cycles */
 		{ 0x0e19, 4 },				/* UCHE_CLIENT_PF (GPU-36: match Mesa/HakiosMetal=4) */
-		/* PC_DBG_ECO_CNTL: a620 prim_fifo_threshold 0x10000 | disable_tseskip (bit 9) */
-		{ 0x9e00, 0x00010000 | (1u << 9) },
-		/* a650 family: bicubic filter weights (TPL1_BICUBIC_WEIGHTS_TABLE_0..4) */
-		{ 0xb608, 0 }, { 0xb609, 0x3fe05ff4 }, { 0xb60a, 0x3fa0ebee }, { 0xb60b, 0x3f5193ed },
-		{ 0xb60c, 0x3f0243f0 },
 		{ 0x08d0, 0 },				/* CP_PERFCTR_CP_SEL[0]: always count */
-		/*
-		 * kgsl a6xx_start with redfin's DT: ubwc-mode 3 (mode 0, AMSBC), highest-bank-bit 14 (lower_bit 1),
-		 * min-access-length 32, a650 family uavflagprd_inv 2 in SP_NC_MODE_CNTL.
-		 */
-		{ 0x8e08, (1u << 4) | (1u << 1) }, { 0xb604, 1u << 1 }, { 0xae02, (2u << 4) | (1u << 1) },
-		{ 0x0e01, 1u << 21 }, { 0x0534, 0 },
+		{ 0x0534, 0 },
 		{ 0x8e50, 1 },				/* GPU-13: RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE */
 	};
 	for (unsigned i = 0; i < sizeof(init) / sizeof(init[0]); i++)
 		wr32(GREG(init[i][0]), init[i][1]);
+	/* Per-chip UCHE GMEM end, hang detect cycles, PC_DBG_ECO_CNTL, bicubic table, and UBWC NC_MODE_CNTL */
+	wr32(GREG(0x0e0d), 0x100000u + a6_chip->gmem_size - 1u);
+	wr32(GREG(0x0e0e), 0);
+	wr32(GREG(0x001f), (1u << 30) | a6_chip->hang_detect_cycles);
+	wr32(GREG(0x9e00), a6_chip->pc_dbg_eco_cntl);
+	if (a6_chip->has_bicubic) {
+		wr32(GREG(0xb608), 0);
+		wr32(GREG(0xb609), 0x3fe05ff4u);
+		wr32(GREG(0xb60a), 0x3fa0ebeeu);
+		wr32(GREG(0xb60b), 0x3f5193edu);
+		wr32(GREG(0xb60c), 0x3f0243f0u);
+	}
+	wr32(GREG(0x8e08), a6_chip->rb_nc_mode_cntl);
+	wr32(GREG(0xb604), a6_chip->tpl1_nc_mode_cntl);
+	wr32(GREG(0xae02), a6_chip->sp_nc_mode_cntl);
+	wr32(GREG(0x0e01), a6_chip->uche_mode_cntl);
 #ifdef KERNEL
 	{
 		int ba = 0;
@@ -2121,7 +2693,7 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
 		a6_irq_enable(a6_irq_mask);	/* 0999: a soft reset cleared it */
 
 	uint32_t len;
-	const uint8_t *sqe = a6_firmware("a650_sqe.fw", &len);	/* kgsl adreno_gpu_core_a620.sqefw_name */
+	const uint8_t *sqe = a6_firmware(a6_fw_sqe, &len);
 	if (!sqe || len < 8 || len > 0x10000)
 		return -1;
 	a6_write(a6_pool_pa(g, A6_OFF_SQE), sqe + 4, (len - 4 + 3) & ~3u);	/* minus the first dword */
@@ -2142,15 +2714,16 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
 	a6_preempt_unlock(pflags);
 	uint32_t zero_rptr[2] = { 0, 0 };
 	a6_write(a6_pool_pa(g, A6_OFF_SCRATCH + A6_RPTR_OFF(0)), zero_rptr, sizeof(zero_rptr));
-	if (g->preempt_pa != 0) {
+	if (g->preempt_pa != 0 && a6_chip->preempt_rec_size <= A6_PREEMPT_NP_OFF) {
 		wr64_greg(CP_RB_RPTR_ADDR, a6_rptr_va(0));
 		wr32(GREG(CP_RB_CNTL), A6_RB_CNTL_SHADOW);
 		wr32(GREG(CP_PREEMPT_THRESHOLD), 0x200000u);
 	} else {
 		wr32(GREG(CP_RB_CNTL), A6_RB_CNTL_NOSHADOW);	/* 32K ring, 32-byte blocks, no rptr update */
 	}
-	/* ADRENO_APRIV (a620): CP_APRIV_CNTL = kgsl A6XX_APRIV_DEFAULT (CD write/read, RB rptr wb, priv level, fetch, icache) */
-	wr32(GREG(0x0844), (1u << 6) | (1u << 5) | (1u << 3) | (1u << 2) | (1u << 1) | 1u);
+	/* ADRENO_APRIV: CP_APRIV_CNTL = kgsl A6XX_APRIV_DEFAULT (CD write/read, RB rptr wb, priv level, fetch, icache) */
+	if (a6_chip->has_apriv)
+		wr32(GREG(0x0844), (1u << 6) | (1u << 5) | (1u << 3) | (1u << 2) | (1u << 1) | 1u);
 	wr32(GREG(CP_SQE_CNTL), 1);
 
 	uint32_t me_init[] = { a6_pkt7(A6_CP_ME_INIT, 8), 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };
@@ -2161,7 +2734,7 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
 	uint32_t secure[] = { a6_pkt7(A6_CP_SET_SECURE_MODE, 1), 0 };
 	if (a6_ring(g, secure, 2, "secure mode off", 1000))
 		return -1;
-	if (g->preempt_pa != 0) {
+	if (g->preempt_pa != 0 && a6_chip->preempt_rec_size <= A6_PREEMPT_NP_OFF) {
 		/* GPU-13: initialize Ring 0 & Ring 1 preemption records and register Ring 0 save buffers */
 		static const uint8_t zctr[128];
 		a6_write(a6_pool_pa(g, A6_OFF_SCRATCH + A6_PREEMPT_CTR_OFF(0)), zctr, sizeof(zctr));
@@ -2175,13 +2748,9 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
 			rec.counter = 0;
 			a6_write(a6_preempt_rec_pa(g, r), &rec, sizeof(rec));
 		}
-		/* Build KMD_AMBLE restore IB at A6_OFF_SCRATCH + A6_KMD_AMBLE_OFF (runs with protected mode OFF at 0x0f36) */
+		/* Build KMD_AMBLE restore IB at A6_OFF_SCRATCH + A6_KMD_AMBLE_OFF (runs with protected mode OFF) */
 		uint32_t amble[96];
-		uint32_t aw = 0;
-		for (unsigned i = 0; i < sizeof(a6_ctx_restore_regs) / sizeof(a6_ctx_restore_regs[0]); i++) {
-			amble[aw++] = a6_pkt4(a6_ctx_restore_regs[i][0], 1);
-			amble[aw++] = a6_ctx_restore_regs[i][1];
-		}
+		uint32_t aw = a6_emit_ctx_restore(amble);
 		amble[aw++] = a6_pkt7(A6_CP_WAIT_FOR_IDLE, 0);
 		a6_write(a6_pool_pa(g, A6_OFF_SCRATCH + A6_KMD_AMBLE_OFF), amble, 4ull * aw);
 		g->kmd_amble_dw = aw;
@@ -2238,8 +2807,8 @@ int a6_slumber(struct a6_gpu *g)
 		return -1;
 	a6_irq_enable(0);
 	(void)a6_irq_ack();
-	/* Clear OOB_GPU_SET (A650/A620 bit 31) and ask GMU to prepare slumber (HFI msg 33). */
-	wr32(GMU_REG(GMU_H2G_SET), 1u << 31);
+	/* Clear OOB_GPU_SET and ask GMU to prepare slumber (HFI msg 33). */
+	wr32(GMU_REG(GMU_H2G_SET), 1u << a6_chip->oob_gpu_clr_bit);
 	uint32_t msg[4] = { 0, 0, 0, 0 };
 	int hrc = hfi_send(g, 33, msg, 3);
 	(void)wait_bit(GPUCC + GPUCC_GX_GDSCR, 1u << 31, 0, 200);
@@ -2253,10 +2822,11 @@ int a6_slumber(struct a6_gpu *g)
 	(void)wait_bit(gdsc, 1u << 31, 0, 100);
 	uint32_t gx = rd32(GPUCC + GPUCC_GX_GDSCR);
 	uint32_t cx = rd32(gdsc);
-	branch_off("gpucc hlos1_vote_gpu_smmu", GPUCC + 0x5000);
-	branch_off("gcc gpu_snoc_dvm_gfx", GCC + 0x71018);
-	branch_off("gcc gpu_memnoc_gfx", GCC + 0x7100c);
-	branch_off("gcc ddrss_gpu_axi", GCC + 0x71154);
+	if (a6_chip->gpucc.hlos1_vote_smmu)
+		branch_off("gpucc hlos1_vote_gpu_smmu", GPUCC + a6_chip->gpucc.hlos1_vote_smmu);
+	branch_off("gcc gpu_snoc_dvm_gfx", GCC + a6_chip->gcc.snoc_dvm_gfx);
+	branch_off("gcc gpu_memnoc_gfx", GCC + a6_chip->gcc.memnoc_gfx);
+	branch_off("gcc ddrss_gpu_axi", GCC + a6_chip->gcc.ddrss_gpu_axi);
 	a6_log("slumber: hfi %d, gx_gdsc %x cx_gdsc %x\n", hrc, gx, cx);
 	return 0;
 }
@@ -2296,7 +2866,6 @@ static const uint32_t blit_init[][2] = {
 	{ 0x9236, 0 }, { 0x9300, 0 }, { 0x9306, 1 }, { 0xb183, 0 }, { 0x80af, 0 }, { 0x8099, 0 },
 	{ 0x980a, 0 }, { 0x9210, 0 }, { 0x9211, 0 }, { 0x9602, 0 }, { 0x9e72, 0 }, { 0xb309, 0xa2 },
 	{ 0xb986, 0xfc }, { 0xa007, 0 }, { 0x8864, 0 }, { 0xb800, 0x102 },
-	{ 0x8e07, 0x08000000 },		/* RB_CCU_CNTL: sysmem, colour after 1 CCU x 64 KB of depth (A640: 2 CCUs) */
 };
 
 #define EV_CACHE_FLUSH_TS	0x04
@@ -2319,6 +2888,7 @@ uint32_t a6_blit_begin(const struct a6_gpu *g, uint32_t *dw)
 	dw[n++] = a6_pkt7(A6_CP_WAIT_FOR_IDLE, 0);
 	for (unsigned i = 0; i < sizeof(blit_init) / sizeof(blit_init[0]); i++)
 		REG(blit_init[i][0], blit_init[i][1]);
+	REG(0x8e07, a6_chip->rb_ccu_cntl);	/* RB_CCU_CNTL: sysmem CCU layout from catalog */
 	dw[n++] = a6_pkt4(0xb302, 2);	/* TPL1_GFX_BORDER_COLOR_BASE */
 	dw[n++] = (uint32_t)border;
 	dw[n++] = (uint32_t)(border >> 32);

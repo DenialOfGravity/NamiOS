@@ -35,6 +35,7 @@
 #include <kern/kalloc.h>
 #include "sweet_a6xx.h"
 #include "sweet_gpu_internal.h"
+#include "../core/nami_fdt.h"
 #include "sweet_stall.h"    /* 1311 */
 #include "SweetDisplayMask.h"
 #include "SweetTrace.h"  /* 0994 */
@@ -313,22 +314,49 @@ a6_delay_us(unsigned us)
 	delay((int)us);
 }
 
+static bool gpool_ready;
+
 void
 a6_log(const char *fmt, ...)
 {
 	va_list ap;
 	/*
-	 * sunfish: also mirror into RAM XNU does not manage (GPU_TRAIL_PA, read
-	 * with /dev/pmem): a stalled register access can wedge the console.
+	 * Optional debug trail gated behind boot-arg sweetgputrail (default 0 = off;
+	 * core/nami_log already mirrors printf into the 4 MiB crash-surviving ring):
+	 *   sweetgputrail=1        allocate GPU_TRAIL_SIZE inside the GPU pool once ready
+	 *   sweetgputrail=<pa>     map an explicit page-aligned physical debug address
 	 * Layout: "A6TRAIL\0" | u32 bytes | text.
 	 */
 	static volatile char *trail;
+	static int trail_cfg = -1;
+	static uint64_t trail_arg;
 	static bool trail_tried;
-	if (!trail_tried) {
-		trail_tried = true;
+	if (trail_cfg < 0) {
+		uint64_t v = 0;
+		if (PE_parse_boot_argn("sweetgputrail", &v, sizeof(v)) && v != 0) {
+			trail_arg = v;
+			trail_cfg = 1;
+		} else {
+			trail_cfg = 0;
+		}
+	}
+	if (trail_cfg > 0 && !trail_tried) {
 		uint64_t trail_pa = 0;
-		if (nami_soc_pa(NAMI_PA_GPU_TRAIL, &trail_pa)) {
-			trail = (volatile char *)ml_io_map((vm_offset_t)trail_pa, GPU_TRAIL_SIZE);
+		if (trail_arg == 1) {
+			if (gpool_ready) {
+				trail_tried = true;
+				if (sweet_gpu_pool_alloc_owned_quiet(GPU_TRAIL_SIZE, &trail_pa, -2, NULL, true) != 0) {
+					trail_pa = 0;
+				}
+			}
+		} else if (trail_arg >= 0x100000ULL && (trail_arg & 0xfffULL) == 0) {
+			trail_tried = true;
+			trail_pa = trail_arg;
+		} else {
+			trail_tried = true;
+		}
+		if (trail_pa != 0) {
+			trail = (volatile char *)ml_io_map_unmappable((vm_offset_t)trail_pa, GPU_TRAIL_SIZE, VM_WIMG_WCOMB);
 		}
 		if (trail != NULL) {
 			const char m[8] = "A6TRAIL";
@@ -405,11 +433,15 @@ gpu_bus_vote_level(bool low_power)
 	if (!on) {
 		return;
 	}
-	static const char *const bcm[] = { "MC0", "SH0" };
+	const char *bcm[2] = { NULL, NULL };
+	a6_bcm_names(&bcm[0], &bcm[1]);
 	uint32_t val = low_power
 	    ? (1u << 30 | 1u << 29 | 1u << 14 | 1u)
 	    : (1u << 30 | 1u << 29 | 0x3fffu << 14 | 0x3fffu);
 	for (unsigned i = 0; i < sizeof(bcm) / sizeof(bcm[0]); i++) {
+		if (!bcm[i]) {
+			continue;
+		}
 		uint32_t off = 0;
 		int rc = sweet_rpmh_vote(1, bcm[i], 1, &off, &val);
 		a6_log("bus vote %s %s -> %d\n", bcm[i], low_power ? "low" : "top", rc);
@@ -1313,6 +1345,17 @@ sysctl_sweet_gpu_mhz SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, mhz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_gpu_mhz, "I",
     "SWEET GPU: level voted now, MHz (1043: the sweetgpufreq level from boot, DCVS's level while it runs)");
+
+static int
+sysctl_sweet_gpu_chip_info SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[256];
+	a6_chip_info_str(buf, sizeof(buf));
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, chip_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+    sysctl_sweet_gpu_chip_info, "A", "SYS-16: detected Adreno A6xx catalog entry, firmware, OPPs, and FB alias");
 
 static int
 sysctl_sweet_gpu_hwcg SYSCTL_HANDLER_ARGS
@@ -2778,28 +2821,303 @@ sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t
  *
  * SWEET has no PPL, so no __ARM_PTE_PHYSMAP__: the physmap maps all managed RAM with cacheable blocks,
  * which pmap_set_cache_attributes cannot change per page. A write-combined view of a managed page is
- * then a mismatched alias: writes got lost and reads came back stale (Turnip's command streams, phone
- * test v2test). v2 buffers come from HLOS RAM below 4 GB that XNU never maps instead (the flame memory
- * node is <0xc0000000 0x140000000>; XNU takes 4 GB up; the boot ramdisk at 0xc0000000 is dead once the
- * shim has jumped; phone/wifi's radio uses 0xe0000000-0xe1000000). Units of 16 KB (a CPU page).
+ * then a mismatched alias: writes got lost and reads came back stale. v2 buffers come from HLOS RAM
+ * below 4 GB that XNU does not manage, discovered at boot from FDT /memory minus /reserved-memory,
+ * XNU managed RAM (boot_args.physBase..+memSize), kregistry+ZAP, framebuffer, and board low-RAM
+ * carve-outs (wlan_pool, rmtfs_mem). Units of 16 KB (a CPU page).
  */
-#define GPOOL_UNIT      0x4000ULL
-#define GPOOL_FREE_MAX  4096
-static const struct { uint64_t pa, size; } gpool_ranges[] = {
-	/*
-	 * redfin (0904): the same HLOS RAM (live DT memory 0xc0000000 + 3 GB, XNU from 4 GB), minus
-	 * kregistry_mem 0xc8000000 + 64 KB (no-map in the DT), wland's rmtfs buffer 0xe1001000-0xe1281000
-	 * and the GPU log trail / GMU dump area at 0xe2000000 (GPU_TRAIL_PA, 0xe2010000).
-	 */
-	{ 0xc4000000ULL, 0x04000000ULL },       /* 64 MB, up to kregistry */
-	{ 0xc8400000ULL, 0x17c00000ULL },       /* 380 MB */
-	{ 0xe2400000ULL, 0x1dc00000ULL },       /* 476 MB */
+#define GPOOL_UNIT       0x4000ULL
+#define GPOOL_ALIGN_2M   0x200000ULL
+#define GPOOL_FREE_MAX   4096
+#define GPOOL_MAX_RANGES 8
+#define GPOOL_CAND_MAX   24
+#define GPOOL_MAX_BYTES  (1024ULL << 20) /* matches sweet_gpool.c GB_MAXU (65536 x 16 KB) */
+
+struct gpool_span {
+	uint64_t pa;
+	uint64_t size;
 };
+
+static struct gpool_span gpool_ranges[GPOOL_MAX_RANGES];
+static uint32_t gpool_nranges;
+static const char *gpool_source = "uninit";
+
 /*
  * redfin 1142 (ws-ram-a): with boot-arg xram >= 20 (arm_vm_init.c) the VM takes the pool's RAM below
- * sweet_xram_gpool_floor; the pool keeps the rest. 0 (default) = the ranges above, unchanged.
+ * sweet_xram_gpool_floor; the pool keeps the rest. 0 (default) = the discovered ranges, unchanged.
  */
 uint64_t sweet_xram_gpool_floor = 0;    /* KRN-05: arm_vm_init xram reclaim not ported on iOS 27 */
+
+static void
+gpool_span_subtract(struct gpool_span *spans, uint32_t *nspans, uint64_t ex_start, uint64_t ex_end)
+{
+	if (ex_end <= ex_start) {
+		return;
+	}
+	uint32_t i = 0;
+	while (i < *nspans) {
+		uint64_t s = spans[i].pa;
+		uint64_t e = s + spans[i].size;
+		if (ex_end <= s || ex_start >= e) {
+			i++;
+			continue;
+		}
+		if (ex_start <= s && ex_end >= e) {
+			memmove(&spans[i], &spans[i + 1], (*nspans - i - 1) * sizeof(spans[0]));
+			(*nspans)--;
+		} else if (ex_start <= s) {
+			spans[i].pa = ex_end;
+			spans[i].size = e - ex_end;
+			i++;
+		} else if (ex_end >= e) {
+			spans[i].size = ex_start - s;
+			i++;
+		} else {
+			/* Split into [s, ex_start) and [ex_end, e) */
+			spans[i].size = ex_start - s;
+			if (*nspans < GPOOL_CAND_MAX) {
+				memmove(&spans[i + 2], &spans[i + 1], (*nspans - i - 1) * sizeof(spans[0]));
+				spans[i + 1].pa = ex_end;
+				spans[i + 1].size = e - ex_end;
+				(*nspans)++;
+				i += 2;
+			} else {
+				i++;
+			}
+		}
+	}
+}
+
+static void
+gpool_span_subtract_2m(struct gpool_span *spans, uint32_t *nspans, uint64_t pa, uint64_t size)
+{
+	if (size == 0) {
+		return;
+	}
+	uint64_t s = pa & ~(GPOOL_ALIGN_2M - 1);
+	uint64_t e = (pa + size + GPOOL_ALIGN_2M - 1) & ~(GPOOL_ALIGN_2M - 1);
+	if (e > s) {
+		gpool_span_subtract(spans, nspans, s, e);
+	}
+}
+
+/*
+ * Derive unmanaged HLOS GPU pool ranges below 4 GB from ABL's live FDT /memory minus
+ * /reserved-memory, XNU managed RAM, kregistry+ZAP, framebuffer, and board low-RAM carve-outs.
+ * Any /memory bank overlapping the SoC subsystem/TZ/PIL region (smem, cmd-db, ADSP, MPSS,
+ * splash FB, klog_ll, or low reserved-memory below 0xc0000000) is skipped so TrustZone/XPU
+ * gaps between PIL carve-outs are never exposed to the GPU pool.
+ */
+static void
+gpool_discover_ranges_locked(void)
+{
+	gpool_nranges = 0;
+	if (!nami_fdt_available()) {
+		gpool_source = "no-fdt";
+		printf("SWEET GPU: pool: live FDT unavailable, no GPU pool ranges\n");
+		return;
+	}
+
+	/* Step 1: find the upper bound of the low subsystem/TZ/PIL DDR bank from /reserved-memory & board PAs. */
+	uint64_t low_subsys_ceil = 0;
+	const uint64_t low_cap = 0xc0000000ULL;
+	nami_fdt_node_t rsv = nami_fdt_find_path("/reserved-memory");
+	if (rsv >= 0) {
+		for (nami_fdt_node_t ch = nami_fdt_first_child(rsv); ch >= 0; ch = nami_fdt_next_sibling(ch)) {
+			for (uint32_t idx = 0; idx < 8; idx++) {
+				uint64_t rpa = 0, rsz = 0;
+				if (!(nami_fdt_get_reg(ch, idx, &rpa, &rsz) || nami_fdt_get_reg_raw(ch, idx, &rpa, &rsz))) {
+					break;
+				}
+				if (rsz == 0) {
+					continue;
+				}
+				if (rpa < low_cap) {
+					uint64_t rend = rpa + rsz;
+					if (rend > low_subsys_ceil && rend <= low_cap) {
+						low_subsys_ceil = rend;
+					}
+				}
+			}
+		}
+	}
+	/* Round low_subsys_ceil up to 64 MB so Bank 0 (0x80000000..0xbbb00000) and its trailing XPU/ramoops gap stay excluded. */
+	if (low_subsys_ceil != 0) {
+		low_subsys_ceil = (low_subsys_ceil + 0x3ffffffULL) & ~0x3ffffffULL;
+	}
+
+	/* Collect known subsystem PAs to identify subsystem/PIL banks even on devices with unusual splits. */
+	uint64_t subsys_pas[7] = { 0 };
+	uint32_t nsubsys = 0;
+	static const nami_pa_id_t subsys_ids[] = {
+		NAMI_PA_SMEM, NAMI_PA_CMD_DB, NAMI_PA_ADSP_MEM, NAMI_PA_MPSS_MEM,
+		NAMI_PA_SPLASH_FB, NAMI_PA_KLOG_LL, NAMI_PA_GPU_ZAP,
+	};
+	for (unsigned i = 0; i < sizeof(subsys_ids) / sizeof(subsys_ids[0]); i++) {
+		uint64_t pa = 0;
+		if (nami_soc_pa(subsys_ids[i], &pa) && pa != 0) {
+			subsys_pas[nsubsys++] = pa;
+		}
+	}
+
+	/* Step 2: gather /memory banks below 4 GB (MDP/scanout/DMA32 pool users require < 4 GB). */
+	struct gpool_span cand[GPOOL_CAND_MAX];
+	uint32_t ncand = 0;
+	const uint64_t dma32_limit = 0x100000000ULL;
+	nami_fdt_node_t root = nami_fdt_root();
+	for (nami_fdt_node_t ch = nami_fdt_first_child(root); ch >= 0; ch = nami_fdt_next_sibling(ch)) {
+		if (!nami_fdt_node_enabled(ch)) {
+			continue;
+		}
+		const char *dtype = nami_fdt_get_string(ch, "device_type");
+		bool is_mem = (dtype != NULL && strcmp(dtype, "memory") == 0) ||
+		    nami_fdt_node_name_has_prefix(ch, "memory");
+		if (!is_mem) {
+			continue;
+		}
+		for (uint32_t idx = 0; idx < 16 && ncand < GPOOL_CAND_MAX; idx++) {
+			uint64_t pa = 0, sz = 0;
+			if (!nami_fdt_get_reg(ch, idx, &pa, &sz)) {
+				break;
+			}
+			if (sz == 0 || pa >= dma32_limit) {
+				continue;
+			}
+			uint64_t start = pa;
+			uint64_t end = pa + sz;
+			/* Skip whole bank if it lies entirely inside the low subsystem/TZ/PIL region. */
+			if (end <= low_subsys_ceil) {
+				continue;
+			}
+			bool has_subsys = false;
+			for (uint32_t s = 0; s < nsubsys; s++) {
+				if (subsys_pas[s] >= start && subsys_pas[s] < end) {
+					has_subsys = true;
+					break;
+				}
+			}
+			if (has_subsys && end <= low_cap) {
+				continue;
+			}
+			if (low_subsys_ceil > start) {
+				start = low_subsys_ceil;
+			}
+			/* Keep a 64 MB cushion at the start of the HLOS bank (boot ramdisk/payload area). */
+			if (start == pa && end - start > 0x4000000ULL) {
+				start += 0x4000000ULL;
+			}
+			if (end > dma32_limit) {
+				end = dma32_limit;
+			}
+			start = (start + GPOOL_ALIGN_2M - 1) & ~(GPOOL_ALIGN_2M - 1);
+			end &= ~(GPOOL_ALIGN_2M - 1);
+			if (end > start) {
+				cand[ncand].pa = start;
+				cand[ncand].size = end - start;
+				ncand++;
+			}
+		}
+	}
+
+	/* Sort candidate spans by PA ascending. */
+	for (uint32_t i = 1; i < ncand; i++) {
+		struct gpool_span tmp = cand[i];
+		uint32_t j = i;
+		while (j > 0 && cand[j - 1].pa > tmp.pa) {
+			cand[j] = cand[j - 1];
+			j--;
+		}
+		cand[j] = tmp;
+	}
+
+	/* Step 3: subtract XNU managed RAM. */
+	uint64_t dram_base = 0, dram_size = 0;
+	if (nami_board_dram(&dram_base, &dram_size)) {
+		gpool_span_subtract_2m(cand, &ncand, dram_base, dram_size);
+	}
+
+	/* Step 4: subtract every FDT /reserved-memory node with fixed reg. */
+	if (rsv >= 0) {
+		for (nami_fdt_node_t ch = nami_fdt_first_child(rsv); ch >= 0; ch = nami_fdt_next_sibling(ch)) {
+			for (uint32_t idx = 0; idx < 8; idx++) {
+				uint64_t rpa = 0, rsz = 0;
+				if (!(nami_fdt_get_reg(ch, idx, &rpa, &rsz) || nami_fdt_get_reg_raw(ch, idx, &rpa, &rsz))) {
+					break;
+				}
+				if (rsz != 0) {
+					gpool_span_subtract_2m(cand, &ncand, rpa, rsz);
+				}
+			}
+		}
+	}
+
+	/* Step 5: subtract kregistry + 4 MB window (protects kregistry_mem and 1 MB-aligned TZ ZAP at kregistry+0x100000). */
+	uint64_t pa_tmp = 0;
+	if (nami_soc_pa(NAMI_PA_KREGISTRY, &pa_tmp) && pa_tmp != 0) {
+		gpool_span_subtract_2m(cand, &ncand, pa_tmp, 0x400000ULL);
+	}
+
+	/* Step 6: subtract framebuffer (boot_args.Video / splash_fb). */
+	uint64_t fb_pa = 0;
+	if (nami_board_boot_video(&fb_pa, NULL, NULL, NULL) && fb_pa != 0) {
+		gpool_span_subtract_2m(cand, &ncand, fb_pa, A6_FB_SIZE ? A6_FB_SIZE : 0x1400000ULL);
+	} else if (nami_soc_pa(NAMI_PA_SPLASH_FB, &fb_pa) && fb_pa != 0) {
+		gpool_span_subtract_2m(cand, &ncand, fb_pa, A6_FB_SIZE ? A6_FB_SIZE : 0x1400000ULL);
+	}
+
+	/* Step 7: subtract NamiOS board low-RAM carve-outs (WLAN DMA pool 16 MB, RMTFS 2.5 MB, ABL FDT). */
+	if (nami_soc_pa(NAMI_PA_WLAN_POOL, &pa_tmp) && pa_tmp != 0) {
+		gpool_span_subtract_2m(cand, &ncand, pa_tmp, 0x01000000ULL);
+	}
+	if (nami_soc_pa(NAMI_PA_RMTFS_MEM, &pa_tmp) && pa_tmp != 0) {
+		gpool_span_subtract_2m(cand, &ncand, pa_tmp, 0x00280000ULL);
+	}
+	if (nami_fdt_orig_pa() != 0 && nami_fdt_size() != 0) {
+		gpool_span_subtract_2m(cand, &ncand, nami_fdt_orig_pa(), nami_fdt_size());
+	}
+
+	/* Step 8: subtract optional debug boot-arg PAs (sweetzappa, explicit sweetgputrail PA). */
+	uint64_t ba_pa = 0;
+	if (PE_parse_boot_argn("sweetzappa", &ba_pa, sizeof(ba_pa)) && ba_pa >= 0x100000ULL) {
+		gpool_span_subtract_2m(cand, &ncand, ba_pa, GPOOL_ALIGN_2M);
+	}
+	ba_pa = 0;
+	if (PE_parse_boot_argn("sweetgputrail", &ba_pa, sizeof(ba_pa)) && ba_pa >= 0x100000ULL) {
+		gpool_span_subtract_2m(cand, &ncand, ba_pa, GPU_TRAIL_SIZE);
+	}
+
+	/* Step 9: copy surviving >= 2 MB spans into gpool_ranges[] (capped at GPOOL_MAX_BYTES). */
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < ncand && gpool_nranges < GPOOL_MAX_RANGES; i++) {
+		uint64_t s = (cand[i].pa + GPOOL_ALIGN_2M - 1) & ~(GPOOL_ALIGN_2M - 1);
+		uint64_t e = (cand[i].pa + cand[i].size) & ~(GPOOL_ALIGN_2M - 1);
+		if (e <= s) {
+			continue;
+		}
+		uint64_t sz = e - s;
+		if (total + sz > GPOOL_MAX_BYTES) {
+			sz = (GPOOL_MAX_BYTES - total) & ~(GPOOL_ALIGN_2M - 1);
+		}
+		if (sz == 0) {
+			break;
+		}
+		gpool_ranges[gpool_nranges].pa = s;
+		gpool_ranges[gpool_nranges].size = sz;
+		gpool_nranges++;
+		total += sz;
+	}
+	gpool_source = gpool_nranges ? "fdt" : "empty";
+
+	char line[256];
+	int o = snprintf(line, sizeof(line), "SWEET GPU: pool ranges (%s): %u ranges, %llu MB total:",
+	    gpool_source, gpool_nranges, total >> 20);
+	for (uint32_t i = 0; i < gpool_nranges && o > 0 && (size_t)o < sizeof(line) - 32; i++) {
+		o += snprintf(line + o, sizeof(line) - (size_t)o, " 0x%llx+%lluM",
+		    (unsigned long long)gpool_ranges[i].pa, (unsigned long long)(gpool_ranges[i].size >> 20));
+	}
+	printf("%s\n", line);
+}
+
 static void
 gpool_range(unsigned i, uint64_t *pa, uint64_t *size)
 {
@@ -2813,22 +3131,27 @@ gpool_range(unsigned i, uint64_t *pa, uint64_t *size)
 static struct { uint64_t pa, size; } gpool_free[GPOOL_FREE_MAX];       /* sorted by address, merged */
 static uint32_t gpool_nfree;
 static uint64_t gpool_used, gpool_peak;
+static LCK_MTX_DECLARE(sweet_gpool_lock, &sweet_gpu_grp);
+static void gpool_init_locked(void);
 
 /* GPU pool bytes not in use (sweet_gpu_pool_alloc), for the per-client cap in SweetAccelerator */
 uint64_t sweet_gpu_pool_avail(void);
 uint64_t
 sweet_gpu_pool_avail(void)
 {
+	if (!__atomic_load_n(&gpool_ready, __ATOMIC_ACQUIRE)) {
+		lck_mtx_lock(&sweet_gpool_lock);
+		gpool_init_locked();
+		lck_mtx_unlock(&sweet_gpool_lock);
+	}
 	uint64_t total = 0;
-	for (unsigned i = 0; i < sizeof(gpool_ranges) / sizeof(gpool_ranges[0]); i++) {
+	for (unsigned i = 0; i < gpool_nranges; i++) {
 		uint64_t rpa, rsize;
 		gpool_range(i, &rpa, &rsize);
 		total += rsize;
 	}
-	return total - gpool_used;
+	return total > gpool_used ? total - gpool_used : 0;
 }
-static bool gpool_ready;
-static LCK_MTX_DECLARE(sweet_gpool_lock, &sweet_gpu_grp);
 
 /*
  * redfin 1097: kern.sweet_gpu_pool_fit (boot-arg sweetgpufit, default 1). 0 = first fit (0115, the lowest block that
@@ -2881,11 +3204,11 @@ gpool_v2(void)
 static void
 gpool_to_v2_locked(void)
 {
-	uint64_t pa[sizeof(gpool_ranges) / sizeof(gpool_ranges[0])], sz[sizeof(gpool_ranges) / sizeof(gpool_ranges[0])];
-	for (unsigned i = 0; i < sizeof(gpool_ranges) / sizeof(gpool_ranges[0]); i++) {
+	uint64_t pa[GPOOL_MAX_RANGES], sz[GPOOL_MAX_RANGES];
+	for (unsigned i = 0; i < gpool_nranges; i++) {
 		gpool_range(i, &pa[i], &sz[i]);
 	}
-	sweet_gbud_init(pa, sz, sizeof(gpool_ranges) / sizeof(gpool_ranges[0]));
+	sweet_gbud_init(pa, sz, gpool_nranges);
 	sweet_gbud_reset();
 	for (uint32_t i = 0; i < gpool_nfree; i++) {
 		sweet_gbud_free_import(gpool_free[i].pa, gpool_free[i].size);
@@ -2940,13 +3263,13 @@ sweet_gpu_pool_dump(const char *why)
 	uint64_t free_total, largest, top[8] = { 0 }, top_pa[8] = { 0 };
 	uint32_t nb;
 	uint64_t total = 0;
-	for (unsigned i = 0; i < sizeof(gpool_ranges) / sizeof(gpool_ranges[0]); i++) {
+	lck_mtx_lock(&sweet_gpool_lock);
+	gpool_init_locked();
+	for (unsigned i = 0; i < gpool_nranges; i++) {
 		uint64_t rpa, rsize;
 		gpool_range(i, &rpa, &rsize);
 		total += rsize;
 	}
-	lck_mtx_lock(&sweet_gpool_lock);
-	gpool_init_locked();
 	gpool_stats_locked(&free_total, &largest, &nb);
 	for (uint32_t i = 0; i < gpool_nfree; i++) {
 		uint64_t sz = gpool_free[i].size, at = gpool_free[i].pa;
@@ -2977,12 +3300,13 @@ sweet_gpu_pool_dump(const char *why)
 	sweet_mtl_clients_log();
 }
 
-/* Lock held: the free list from the ranges, once. */
+/* Lock held: discover ranges from FDT and populate the free list, once. */
 static void
 gpool_init_locked(void)
 {
 	if (!gpool_ready) {
-		for (unsigned i = 0; i < sizeof(gpool_ranges) / sizeof(gpool_ranges[0]); i++) {
+		gpool_discover_ranges_locked();
+		for (unsigned i = 0; i < gpool_nranges; i++) {
 			uint64_t rpa, rsize;
 			gpool_range(i, &rpa, &rsize);
 			if (rsize == 0) {
@@ -2992,7 +3316,7 @@ gpool_init_locked(void)
 			gpool_free[gpool_nfree].size = rsize;
 			gpool_nfree++;
 		}
-		gpool_ready = true;
+		__atomic_store_n(&gpool_ready, true, __ATOMIC_RELEASE);
 		if (gpool_v2()) {
 			gpool_to_v2_locked();        /* 1315 */
 		}
@@ -3391,6 +3715,32 @@ sysctl_sweet_gpu_pool_info SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, pool_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_gpu_pool_info, "A", "SWEET GPU: pool state (1097)");
+
+static int
+sysctl_sweet_gpu_pool_ranges SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[256];
+	lck_mtx_lock(&sweet_gpool_lock);
+	gpool_init_locked();
+	uint64_t total = 0;
+	for (unsigned i = 0; i < gpool_nranges; i++) {
+		uint64_t rpa, rsize;
+		gpool_range(i, &rpa, &rsize);
+		total += rsize;
+	}
+	int o = snprintf(buf, sizeof(buf), "src=%s n=%u total=%lluMB", gpool_source, gpool_nranges, total >> 20);
+	for (unsigned i = 0; i < gpool_nranges && o > 0 && (size_t)o < sizeof(buf) - 32; i++) {
+		uint64_t rpa, rsize;
+		gpool_range(i, &rpa, &rsize);
+		o += snprintf(buf + o, sizeof(buf) - (size_t)o, " 0x%llx+%lluM",
+		    (unsigned long long)rpa, (unsigned long long)(rsize >> 20));
+	}
+	lck_mtx_unlock(&sweet_gpool_lock);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, pool_ranges, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_gpu_pool_ranges, "A", "SYS-16: dynamic GPU pool physical RAM ranges discovered from FDT");
 
 /* GPU-16: fast integer readout of free GPU pool MB for HakiosMetal idle/background volatile purge */
 static int

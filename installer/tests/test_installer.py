@@ -481,7 +481,9 @@ def test_device_partition_safety_guards():
             validate_write_partition(bad)
 
 
-def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path):
+def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("installer.device.find_executable", lambda names: f"/mock/{names[0]}")
+
     def fake_twrp_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[bytes]:
         joined = " ".join(cmd)
         if "devices -l" in joined:

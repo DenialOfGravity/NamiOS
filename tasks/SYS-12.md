@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-12` (worktree `~/wt27/SYS-12`) |
 | Priority | tier 3 of 4 |
@@ -121,4 +121,4 @@ Steps 1-4 are useful alone and can be merged as a first part.
 - A move conflicts with an open branch. Let that branch merge first, or agree with its session.
 
 ## Result log
-
+- 2026-12-27 01:52 SYS-12/claude [r27-gpu57-1 (8CA14EF0)]: Step 1 done: read build L5-L7, kernel L1 L5, tooling L49. Rules in AGENTS.md (owner approved the six rules in chat 2026-12-27) and tools/layer-audit.py on main (7685c14d). Baseline: call 134 uses/105 names, kpi 107/28, hw 122/107. Host-checked only: 7 tests, --check passes on a build of main and fails on each kind of new entry. No kernel source change, nothing on the phone. Not wired into tools/hooks (needs the owner). Next: step 2, moving the modem/DSP files out of core/

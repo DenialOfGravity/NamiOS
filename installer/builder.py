@@ -681,15 +681,8 @@ def build_boot_image(
             mkadt_mod.apply_touchid_label(root)
         adt_bin.write_bytes(adt_mod.serialize(root))
 
-        # 3. Build SWEETXNU payload with GPU firmware embedded
-        # Provide a no-op nm stub (same as tools/agent/mkimage.py on Linux)
-        stub_bin = t / "bin"
-        stub_bin.mkdir()
-        nm_stub = stub_bin / "nm"
-        nm_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        os.chmod(nm_stub, 0o755)
-        env = dict(os.environ, PATH=str(stub_bin) + os.pathsep + os.environ.get("PATH", ""))
-
+        # 3. Build SWEETXNU payload with optional GPU firmware embedded
+        # (mkpayload.py reads ramlog VAs directly from Mach-O LC_SYMTAB; no external nm needed)
         payload_bin = t / "sweet.payload"
         validated_kexts: list[dict[str, Any]] = []
         mp_cmd = [
@@ -719,7 +712,7 @@ def build_boot_image(
             log(f"  packing XNU + {len(kext_paths)} drop-in kext(s) + ADT + Adreno 620 GPU firmware (mkpayload.py)...")
         else:
             log("  packing XNU + ADT + Adreno 620 GPU firmware (mkpayload.py)...")
-        mp_out = _run(mp_cmd, log, env=env)
+        mp_out = _run(mp_cmd, log)
 
         # 4. Wrap shim + payload in Android v3 boot image
         tmp_img = t / "boot.img"

@@ -36,14 +36,46 @@ width = 1080
 height = 2340
 stride = 4320
 refresh_hz = 90
+max_nits = 500
+gamut = "P3"
 
 [ios]
+profile = "d421ap"
 version = "27.3"
 build = "24C69"
 product_main = "iPhone12,3"
 device_class_main = "d421ap"
+target_type = "D421"
+soc_generation = "H12"
+chip_id = 0x8030
+board_id = 0x06
+baseband_chipset = "mav17"
+exclaves = false
 product_touchid = "iPhone14,6"
 device_class_touchid = "d49ap"
+
+# Declarative hardware button geometry in micrometers (active display 63.500 x 137.583 mm @ scale 1000).
+# Each button is [offset_from_top_um, length_um, edge] where edge: 0=top, 1=right, 2=bottom, 3=left.
+[buttons]
+home_button_type = 2
+opposed_power_vol = false
+display_width_um = 63500
+display_height_um = 137583
+scale = 1000
+power = [28800, 11400, 1]
+volup = [51300, 10500, 1]
+voldown = [62200, 10500, 1]
+
+# Declarative ADT hardware feature presentation (drives /arm-io/isp, /product/camera, /product/haptics,
+# /arm-io/mesa, and /backlight in tools/mkadt.py without hardcoded Pixel 5 flags).
+[features]
+camera_rear = true
+camera_front = true
+flash = true
+haptics = true
+touchid = true
+mesa_type = 2
+backlight_node = true
 
 [boot]
 partition_size = 100663296  # 0x06000000 (96 MiB)

@@ -17,6 +17,9 @@
 #include "sweet_a6xx.h"
 #include "nami_a6xx_catalog.h"
 #include "../core/nami_fdt.h"
+#ifdef KERNEL
+#include "../core/nami_gpu.h"
+#endif
 
 int a6_submit_wfi;	/* 0157: CP_WAIT_FOR_IDLE after each client submit (boot-arg sweetwfi) */
 /*
@@ -368,6 +371,36 @@ static bool a6_init_fb_alias(void)
 	return true;
 }
 
+#ifdef KERNEL
+static void
+a6_publish_gpu_caps(const struct a6xx_chip_desc *chip, uint32_t cid)
+{
+	struct nami_gpu_caps caps;
+	bzero(&caps, sizeof(caps));
+	caps.valid = 1;
+	caps.chip_id = cid;
+	a6_str_copy(caps.gpu_name, sizeof(caps.gpu_name), chip->name);
+	caps.max_threads_per_threadgroup = chip->max_threads_per_threadgroup;
+	caps.max_threadgroup_memory = chip->max_threadgroup_memory;
+	caps.min_linear_texture_alignment = chip->min_linear_texture_alignment;
+	caps.sample_count_mask = chip->sample_count_mask;
+	caps.max_buffer_length = chip->max_buffer_length;
+	caps.gmem_bytes = chip->gmem_size;
+	caps.max_viewport_count = chip->max_viewport_count;
+	if (chip->hw_feature_flags & A6_HW_CAP_UBWC)
+		caps.hw_feature_flags |= NAMI_GPU_CAP_UBWC;
+	if (chip->hw_feature_flags & A6_HW_CAP_XR10)
+		caps.hw_feature_flags |= NAMI_GPU_CAP_XR10;
+	if (chip->hw_feature_flags & A6_HW_CAP_ASTC)
+		caps.hw_feature_flags |= NAMI_GPU_CAP_ASTC;
+	if (chip->hw_feature_flags & A6_HW_CAP_NONUNIFORM_TG)
+		caps.hw_feature_flags |= NAMI_GPU_CAP_NONUNIFORM_TG;
+	if (chip->hw_feature_flags & A6_HW_CAP_3D)
+		caps.hw_feature_flags |= NAMI_GPU_CAP_3D;
+	nami_gpu_caps_register(&caps);
+}
+#endif
+
 bool
 a6_board_addrs_init(void)
 {
@@ -413,6 +446,9 @@ a6_board_addrs_init(void)
 	a6_sid_gmu_aux &= 0x7fffu;
 	a6_mask_gmu_aux &= 0x7fffu;
 	a6_addrs_ready = true;
+#ifdef KERNEL
+	a6_publish_gpu_caps(chip, cid);
+#endif
 	a6_log("catalog: %s chip_id 0x%08x (src=%s, verified=%d, hfi=v%u, gmem=%uKB, fw=%s/%s/%s)\n",
 	    chip->name, cid, a6_chip_src, chip->silicon_verified ? 1 : 0, chip->hfi_version,
 	    chip->gmem_size >> 10, a6_fw_gmu, a6_fw_sqe, a6_fw_zap_mdt);

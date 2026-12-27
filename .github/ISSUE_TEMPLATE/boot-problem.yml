@@ -1,0 +1,42 @@
+name: NamiOS does not start, or stops
+description: A black screen, a crash, a restart or a hang on any phone
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Connect the phone to your computer over USB, in fastboot mode, and run this in your copy of the repository:
+
+        ```
+        ./installer/ios27-installer report --recovery twrp.img
+        ```
+
+        It starts the recovery from memory, only reads the phone, and writes one file. Serial numbers, network names,
+        addresses, accounts and app names are removed before the file is saved. Nothing is sent. Please read the file, then attach it here.
+        More: [installer/README.md](https://github.com/DenialOfGravity/NamiOS/blob/main/installer/README.md#when-a-boot-fails)
+  - type: input
+    id: phone
+    attributes:
+      label: Phone
+      description: Model and codename
+      placeholder: Pixel 5 (redfin)
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The report
+      description: Drag the file here. If the command could not make one, paste what it printed instead.
+    validations:
+      required: true
+  - type: textarea
+    id: screen
+    attributes:
+      label: What the screen showed
+      description: Also useful as a photo, above all when the report says that no log was found.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+      description: How you built and started NamiOS, and any changes of your own (device pack, driver bundles, boot arguments).

@@ -102,6 +102,35 @@ Every build produces:
 
 ---
 
+## When a Boot Fails
+
+A black screen, a restart or a hang: connect the phone over USB and run
+
+```bash
+# phone in fastboot mode: starts your recovery image from memory (nothing is installed) and reads the logs through it
+./installer/ios27-installer report --recovery twrp-3.7.1_12-1-redfin.img
+# phone already in TWRP, in a rooted Android, or running NamiOS
+./installer/ios27-installer report
+# a log you already have: a serial console, a netlog capture, or a dump of the partition's last blocks
+./installer/ios27-installer report --from serial.txt
+```
+
+It writes one Markdown file with how far the boot got, the crash message, which hardware and drivers were found, the
+versions, and the logs. Add `--screen "what the phone showed"`, because some failures leave nothing else. On another phone
+than the Pixel 5, put `NAMI_DEVICE=<codename>` in front, as for the other commands.
+
+- **The phone is only read.** Do it before the next NamiOS boot: every boot overwrites the previous one's logs.
+- **Private data is removed before the file is saved.** Once iOS runs, only lines of known kernel subsystems are kept.
+  Serial numbers, IMEI, network and Bluetooth addresses, Wi-Fi names, e-mail addresses, positions, app names and your own
+  user and computer name are taken out. Nothing is sent. Read the file, then attach it to a GitHub issue yourself.
+- **"The kernel log never reached the phone's storage"** means that the kernel stopped before its storage driver ran. Boot
+  the same image twice in a row, without starting a recovery in between (it overwrites the RAM), then run the command again: the
+  second start may save the first one's log. A kernel that stops in its very first moments leaves nothing there either.
+- **"No log was found"** means that the shim did not run, or cannot use this phone's storage. Then the screen is the only
+  source: see step 5 of [the porting guide](../docs/porting-to-your-device.md).
+
+---
+
 ## For Maintainers: Building a Clean Open-Source Release Pack (`pack-oss`)
 
 End users shouldn't have to install Xcode SDKs or compile LLVM/XNU/Mesa from scratch. Maintainers can package the compiled open-source artifacts from a local `NamiOS` build into a clean, redistributable tarball:

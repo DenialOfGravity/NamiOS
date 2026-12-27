@@ -103,8 +103,12 @@ class TestSys11BoardAdt(unittest.TestCase):
             t = Path(td)
             d421 = _make_minimal_d421ap_adt(t / "d421ap.adt")
 
-            # 1. Base ADT built without /chosen/nami-board, then edited by mkimage.apply_adt_edits
+            # 1. Base ADT built without /chosen/nami-board and with legacy cluster-type=0,
+            #    then edited by mkimage.apply_adt_edits
             base_root = mkadt.build(seed=b"\x11" * 256, highmem=True, flash=True, adt_path=str(d421))
+            cpus_node = next(c for c in base_root.children if c.name == "cpus")
+            for cpu in cpus_node.children:
+                mkadt._set_prop(cpu, "cluster-type", struct.pack("<I", 0))
             base_bytes = adt.serialize(base_root)
             self.assertIsNone(_find_nami_board(base_bytes))
 
@@ -169,6 +173,20 @@ class TestSys11BoardAdt(unittest.TestCase):
             mk_props = _board_prop_map(nb_mkimage)
             in_props = _board_prop_map(nb_inst)
             self.assertEqual(mk_props, in_props)
+
+            # Verify /cpus/cpu* cluster-type ('E' for 0..5, 'P' for 6..7) in both ADTs
+            for label, blob in (("mkimage", edited_bytes), ("installer", inst_adt)):
+                r_parsed, _ = adt.parse(blob)
+                cpus = next(c for c in r_parsed.children if c.name == "cpus")
+                ctypes = {}
+                for cpu in cpus.children:
+                    reg = struct.unpack("<I", cpu.prop("reg")[:4])[0] >> 8
+                    ct = struct.unpack("<I", cpu.prop("cluster-type")[:4])[0]
+                    ctypes[reg] = ct
+                for core in range(6):
+                    self.assertEqual(ctypes[core], ord("E"), f"{label}: cpu{core} expected 'E'")
+                for core in (6, 7):
+                    self.assertEqual(ctypes[core], ord("P"), f"{label}: cpu{core} expected 'P'")
 
             # Verify contents against devices/redfin/device.toml
             self.assertEqual(mk_props["codename"], ACTIVE_DEVICE.codename.encode() + b"\0")

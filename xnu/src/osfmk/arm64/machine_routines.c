@@ -1180,18 +1180,19 @@ ml_parse_cpu_topology(void)
 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
 
 #if defined(SWEET)
-	/* Opt in to SMP: cpus=N (N <= SWEET_SMP_MAX_CPUS; cores 6-7 are the A76s). */
+	/* Opt in to SMP: cpus=N (N <= MAX_CPUS). */
 	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
 		cpu_boot_arg = 1;
 	}
-	if (cpu_boot_arg > SWEET_SMP_MAX_CPUS) {
-		cpu_boot_arg = SWEET_SMP_MAX_CPUS;
+	if (cpu_boot_arg > MAX_CPUS) {
+		cpu_boot_arg = MAX_CPUS;
 	}
 #endif
 #if defined(SWEET_AMP)
-	uint32_t sweet_amp_on = 1, sweet_amp_first_p = SWEET_AMP_FIRST_P;
+	uint32_t sweet_amp_on = 1, sweet_amp_first_p = MAX_CPUS;
+	boolean_t sweet_ampp_present = FALSE;
 	PE_parse_boot_argn("sweetamp", &sweet_amp_on, sizeof(sweet_amp_on));
-	PE_parse_boot_argn("sweetampp", &sweet_amp_first_p, sizeof(sweet_amp_first_p));
+	sweet_ampp_present = PE_parse_boot_argn("sweetampp", &sweet_amp_first_p, sizeof(sweet_amp_first_p));
 #endif
 
 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
@@ -1272,8 +1273,14 @@ ml_parse_cpu_topology(void)
 #if defined(SWEET_AMP)
 		if (!sweet_amp_on) {
 			cluster_type = 0;
-		} else if (cluster_type != 'E' && cluster_type != 'P') {
+		} else if (sweet_ampp_present) {
 			cluster_type = ((cpu->phys_id >> 8) >= sweet_amp_first_p) ? 'P' : 'E';
+		} else if (cluster_type != 'E' && cluster_type != 'P') {
+#if defined(SWEET_AMP_FIRST_P)
+			cluster_type = ((cpu->phys_id >> 8) >= SWEET_AMP_FIRST_P) ? 'P' : 'E';
+#else
+			cluster_type = 0;
+#endif
 		}
 #endif
 		if (cluster_type == 'E') {

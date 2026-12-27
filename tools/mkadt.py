@@ -348,10 +348,40 @@ def build_nami_board_node(device_data, phandle_val):
     return node('nami-board', props)
 
 
-def apply_nami_board(root, repo_dir=None, codename=None, device_data=None):
-    """Idempotently install or update /chosen/nami-board from devices/<codename>/device.toml.
+def apply_cpu_cluster_types(root, device_data):
+    """Set /cpus/cpu* cluster-type ('E'/'P' or 0) from device.toml [device].amp / amp_first_p.
 
-    Returns a short summary string if the node was added or updated, or None if already identical.
+    Returns the number of CPU nodes updated.
+    """
+    cpus = next((c for c in root.children if c.name == 'cpus'), None)
+    if cpus is None:
+        return 0
+    dev = device_data.get('device') or {}
+    amp = bool(dev.get('amp', False))
+    amp_first_p = int(dev.get('amp_first_p', dev.get('cpus', 8)))
+    updated = 0
+    for cpu in cpus.children:
+        if cpu.prop('device_type') != b'cpu\0' and not cpu.name.startswith('cpu'):
+            continue
+        reg = cpu.prop('reg')
+        cid = cpu.prop('cpu-id')
+        if reg is not None and len(reg) >= 4:
+            core = struct.unpack('<I', reg[:4])[0] >> 8
+        elif cid is not None and len(cid) >= 4:
+            core = struct.unpack('<I', cid[:4])[0]
+        else:
+            continue
+        want = u32(ord('P') if core >= amp_first_p else ord('E')) if amp else u32(0)
+        if cpu.prop('cluster-type') != want:
+            _set_prop(cpu, 'cluster-type', want)
+            updated += 1
+    return updated
+
+
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None):
+    """Idempotently install or update /chosen/nami-board and /cpus cluster-type from device.toml.
+
+    Returns a short summary string if anything was added or updated, or None if already identical.
     """
     chosen = next((c for c in root.children if c.name == 'chosen'), None)
     if chosen is None:
@@ -368,15 +398,25 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None):
         ph_val = _max_phandle(root) + 1
 
     new_node = build_nami_board_node(data, ph_val)
-    if old is not None and old.props == new_node.props and old.children == new_node.children:
+    board_changed = not (old is not None and old.props == new_node.props and old.children == new_node.children)
+    if board_changed:
+        if existing_idx is not None:
+            chosen.children[existing_idx] = new_node
+        else:
+            chosen.children.append(new_node)
+
+    cpus_updated = apply_cpu_cluster_types(root, data)
+    if not board_changed and cpus_updated == 0:
         return None
-    if existing_idx is not None:
-        chosen.children[existing_idx] = new_node
-    else:
-        chosen.children.append(new_node)
+
+    parts = []
     dev = data['device']
-    n_addrs = len((data.get('soc') or {}).get('addrs') or {})
-    return f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs)"
+    if board_changed:
+        n_addrs = len((data.get('soc') or {}).get('addrs') or {})
+        parts.append(f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs)")
+    if cpus_updated:
+        parts.append(f"/cpus cluster-type updated ({cpus_updated} CPUs)")
+    return '; '.join(parts)
 
 
 def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backlight=False, gamut=False, mesa=False,
@@ -464,15 +504,24 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
         # with CSR_ALLOW_UNRESTRICTED_FS (vm_unix.c shared region checks).
         node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
 
-    # SMP: all eight cores in physical-core order (redfin/lito: 0-5 Cortex-A55
-    # "silver", 6 the A76 "gold", 7 the A76 "prime"), one homogeneous cluster.
-    # The kernel defaults to one and uses cpus=N to select an initial prefix.
-    # cluster-type stays 0: this kernel has MAX_CPU_CLUSTERS 1 and no
-    # __ARM_AMP__, and ml_parse_cpu_topology() would give a 'P' core cluster
-    # id 1 (out of range). Big-core placement is patch 0147/0962 (sweetbig).
+    # SMP / AMP: all eight cores in physical-core order (redfin/lito: 0-5 Cortex-A55
+    # "silver" E-cores, 6 the A76 "gold" P-core, 7 the A76 "prime" P-core).
+    # The kernel uses __ARM_AMP__ with MAX_CPU_CLUSTERS 2 and reads each CPU's
+    # cluster-type ('E' or 'P') from here (populated from devices/<codename>/device.toml).
+    # Boot-args cpus=N, sweetamp=0, and sweetampp=N can still override at boot.
     # QEMU retains its original single-CPU tree: its MPIDRs differ.
+    amp_enabled = False
+    amp_first_p = 8
+    if not qemu:
+        try:
+            _dev = load_device_toml().get('device') or {}
+            amp_enabled = bool(_dev.get('amp', False))
+            amp_first_p = int(_dev.get('amp_first_p', _dev.get('cpus', 8)))
+        except FileNotFoundError:
+            pass
     cpu_nodes = []
     for core in range(1 if qemu else 8):
+        ctype = (ord('P') if core >= amp_first_p else ord('E')) if amp_enabled else 0
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
@@ -480,7 +529,7 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
-            ('cluster-type', u32(0)),  # homogeneous CLUSTER_TYPE_SMP, not AMP
+            ('cluster-type', u32(ctype)),
             ('die-cluster-id', u32(0)),
             ('cluster-core-id', u32(core)),
             ('l2-cache-id', u32(core)),  # per-core L2 nodes in the live FDT

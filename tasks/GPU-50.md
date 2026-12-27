@@ -4,10 +4,10 @@
 |---|---|
 | State | todo |
 | Owner | unassigned |
-| Branch | `task/GPU-50` (worktree `~/wt27/GPU-50`) |
+| Branch | `task/GPU-50` (worktree `~/wt27/GPU-50`): fixes for `B25`, `B28`-`B41`, `B43` written 2026-12-25, merged with NamiOS `main` 2026-12-27 (`cdde3240`). Host tests without Mesa pass; not run on the phone |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (enables broken A620 LRZ, fixes scissor/cull/flat-varying rendering bugs, hardens shader cache against corruption/OOM, fixes 7 High AIR->NIR compiler bugs including silent float-atomic miscompilation, and fixes `framecap` memory leaks) / 4/5 |
-| Phone use | medium (host tests + `ir3sweep` + cache-seed rebuild + `hm3dtest` + `HakiosMetal.bundle` deploy + UBWC-off `pa27 shot` of UI/Maps/3D) |
+| Phone use | medium (host tests + `ir3sweep` + cache-seed rebuild + `hm3dtest` + `NamiMetal.bundle` deploy + UBWC-off `pa27 shot` of UI/Maps/3D) |
 | Owner needed | no |
 | Depends on | nothing (coordinate shader cache-seed rebuild with `GPU-47` if both change compiled output) |
 | Related | `docs/gpu-driver-audit-2026-12.md`, `GPU-44`, `GPU-47`, `GPU-49`, `GPU-52`, `GPU-53` |
@@ -20,7 +20,7 @@
 The 2026-12-25 code audit (`docs/gpu-driver-audit-2026-12.md`) verified High and Medium correctness, OOB, and hardware-programming bugs across the A620 render encoder, VPC linker, shader cache, Mesa AIR->NIR frontend, `ir3` patches, and `framecap`:
 
 1. **A620 LRZ completely disabled in both passes + wrong `Z_TEST_ENABLE` + missing UCHE flush (`B29` [High]):**
-   - `phone/hmetal/upstream/src/render_encode.cpp:2458, 3725-3741, 3824-3826`, `include/hakios-metal/a6xx_render_helpers.hpp:232-235`: on A620 (`hasLrzFeedback == false`), `encodeGmem` sets `FORCE_LRZ_WRITE_DIS` in `BINNING_PASS` (`:3824-3825`) AND `binControlGmem` sets it in every tile `RENDERING_PASS` (`a6xx_render_helpers.hpp:232-235`), so LRZ never writes. `:2458` sets `GRAS_LRZ_CNTL_Z_TEST_ENABLE` unconditionally even when `draw.depth.write == false`. `:3725-3741` clears LRZ via 2D `CP_BLIT` (CCU) without first flushing UCHE (`CACHE_FLUSH_TS`), risking dirty UCHE evictions overwriting cleared LRZ once LRZ writes are enabled.
+   - `metal/core/render_encode.cpp:2458, 3725-3741, 3824-3826`, `include/hakios-metal/a6xx_render_helpers.hpp:232-235`: on A620 (`hasLrzFeedback == false`), `encodeGmem` sets `FORCE_LRZ_WRITE_DIS` in `BINNING_PASS` (`:3824-3825`) AND `binControlGmem` sets it in every tile `RENDERING_PASS` (`a6xx_render_helpers.hpp:232-235`), so LRZ never writes. `:2458` sets `GRAS_LRZ_CNTL_Z_TEST_ENABLE` unconditionally even when `draw.depth.write == false`. `:3725-3741` clears LRZ via 2D `CP_BLIT` (CCU) without first flushing UCHE (`CACHE_FLUSH_TS`), risking dirty UCHE evictions overwriting cleared LRZ once LRZ writes are enabled.
 2. **Render-cull & VPC linking bugs (`B28`, `B30`, `B31` [High], `B34` [Medium]):**
    - `B28`: `render.cpp:165-169, 1581-1585, 4399-4409, 4511-4512` — `HM_CULL_SPLIT` misses `hasSc` on 1-register scissor dedup or `HM_PASS_STATIC=1` inherited scissor, restoring stale `{curTl[ei], curBr[ei]}` after IB2 split and desyncing hardware scissor from `open_->regs`.
    - `B30`: `link.cpp:151-157` — `VPC_VARYING_INTERP_MODE` computes `loc = in.inloc + c` instead of counting enabled `compmask` bits, mis-marking sparse `flat` varyings (e.g., `.z` or `.xw`) and adjacent varyings.
@@ -41,7 +41,30 @@ The 2026-12-25 code audit (`docs/gpu-driver-audit-2026-12.md`) verified High and
 5. **Framecap memory leak & race (`B25` [Medium, profiler-only — downgraded from Critical]):**
    - `framecap.cpp:203, 302, 316, 496, 515-519, 589, 866`, `framecap.hpp:177` — `Session <-> CbCollector` `shared_ptr` cycle leaks every capture, uncommitted attached CBs hang flush (`pendingCbs_` never hits 0), and `Manager::writeInProgress` is never set `true`.
 
-*(Out of critical path: `B42` in `phone/hmetal/mesa/hakios-drm/hakios.drm.c` is downgraded to Low as unbuilt on iOS 27.3 — only Turnip/Gallium/OSMesa use it.)*
+*(Out of critical path: `B42` in `metal/compiler/hakios-drm/hakios.drm.c` is downgraded to Low as unbuilt on iOS 27.3 — only Turnip/Gallium/OSMesa use it.)*
+
+## State of the branch (2026-12-27)
+
+- The code for this task exists on the branch (16 files under `metal/`). It was uncommitted work from the 25th; it is now committed and carries
+  `main`'s names. Read the diff (`git diff main...task/GPU-50`) before writing anything.
+- Since the audit `main` moved the stage cache to `metal/core/compiler_cache.cpp` (GPU-56) and checks a stage file's owner and mode there. The branch gives
+  kernels (`kernelCacheLoad`, `compiler.cpp`) the same check and keeps `main`'s lookup of pending writes.
+- Checked: 496 core and 18 transport tests, without the Mesa compiler. Next: build with Mesa (`pa27 build hmesa`, then `metal-mesa`), `ir3sweep`, new cache seed.
+
+## From the davinci port (2026-12-27)
+
+The Mi 9T port (https://github.com/Pistachio-Project/hakios-xnu-kernel-davinci, Adreno 618, same `hakios-metal` ancestor). Its
+commits were read, not run. If code is copied, credit it in `CREDITS.md`. The first four change compiled shaders or the cache format: do them
+together, with one bump of `HAKIOS_METAL_CACHE_FORMAT` and one new seed.
+
+1. **Fine derivatives (`b7a2036a`).** `metal/compiler/air/air_intrinsics.c` lowers `dfdx`/`dfdy`/`fwidth` to `nir_ddx`/`nir_ddy`, which ir3 makes coarse (one value for
+   2x2 pixels). davinci uses the `_fine` forms and says Apple's GPUs do; not verified by us. Expected effect: smoother edges where RenderBox
+   takes a distance's derivative. Compare UBWC-off `pa27 shot --panel` crops, and the GPU time.
+2. **Colour outputs with fewer than 4 components (`e4f6c309`).** Pad the missing ones to (0,0,0,1) in `translate_output` (`air_to_nir.c`); today they are undefined.
+3. **Identical inline samplers share one index (`1220b113`).** `air_to_nir.c` numbers each separately, so a function and what it links can disagree. Needed for `GPU-55` (visible function tables), cheap to do here.
+4. **A checksum in each stage cache file (`be608ee6`), for `B32`.** Files are written to a temporary name and renamed, without `fsync`, and only sizes and limits are
+   checked on load. A file cut or damaged by a panic that still passes those runs as a wrong shader.
+5. **`components/metal/tools/diff` (`4865df8b`)** runs an AIR function on the CPU and compares it with the NIR we make. A good test for `B35`-`B41`.
 
 ## Goal
 
@@ -59,9 +82,11 @@ Fix A620 LRZ, render-cull/VPC linking, shader cache safety, AIR->NIR compiler bu
 3. **Fix Mesa AIR->NIR & `ir3` bugs (`B35`–`B41`, `B43`):**
    - Fix `B35` (`nir_texop_lod` + operand bounds), `B36` (`e->num_ops < 9`), `B37` (`write_constant` bounds & `<N x i1>`), `B38` (sign-extend narrow GEP indices), `B39` (`live[bi]`/`taken_succ[]` in phi store pass), `B40` (signed `abs_diff`, multi-width bit ops, explicit refusal of `atomic<float>` until `GPU-55`), `B41` (`i8`/`i1` I/O & stitched returns + conditional `air.static_init`), and `B43` medium items.
 4. **Test, sweep, rebuild cache seed, and verify on device:**
-   - Add host unit tests in `phone/hmetal/upstream/tests/` and `phone/hmetal/mesa/air/` tests for `B28`–`B33`, `B35`–`B41`, and `B25`.
-   - Run `ir3sweep` across the 20 Apple libraries to verify 0 unexpected regressions and inspect shader diffs; rebuild `HakiosMetal.bundle` and host cache seed (`HM_SCRATCH_FOLD=1 HM_SCRATCH_PROMOTE=1 mkseed.sh compile`).
+   - Add host unit tests in `metal/tests/` and `metal/compiler/air/` tests for `B28`–`B33`, `B35`–`B41`, and `B25`.
+   - Run `ir3sweep` across the 20 Apple libraries to verify 0 unexpected regressions and inspect shader diffs; rebuild `NamiMetal.bundle` and host cache seed (`HM_SCRATCH_FOLD=1 HM_SCRATCH_PROMOTE=1 mkseed.sh compile`).
    - Deploy via `pa27`, run `hm3dtest`, verify `pa27 framecap` completes cleanly without leaking, and inspect Home/Control Center/Maps via UBWC-off `pa27 shot --panel`.
+
+5. **From the davinci port:** items 1-4 above with one cache-format bump and one seed rebuild; use item 5's method for the `B35`-`B41` tests if it ports easily.
 
 ## Done when
 
@@ -77,3 +102,4 @@ Fix A620 LRZ, render-cull/VPC linking, shader cache safety, AIR->NIR compiler bu
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Bugs `B25` [downgraded to Medium], `B28`–`B41`, `B43`; `B42` downgraded to Low/unbuilt).
+- 2026-12-27 (GPU-49/claude): branch merged with NamiOS `main` (`cdde3240`), davinci items added.

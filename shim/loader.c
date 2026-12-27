@@ -57,18 +57,31 @@ _Static_assert(sizeof(struct boot_args) == 736, "boot_args layout");
 #define BOOTFLAG_QUIET	(1UL << 40)	/* kBootFlagsSweetQuiet, pexpert/arm64/boot.h */
 
 /*
- * The shim's log for XNU (bsd/dev/sweet_shimlog.c): the last SHIMLOG_SIZE bytes
+ * The shim's log for XNU (bsd/dev/nami/core/nami_shimlog.c): the last SHIMLOG_SIZE bytes
  * below topOfKernelData, which XNU never gives to the VM. A kernel that does not
  * know it wastes 64 KB; a kernel booted by an older shim finds no magic there.
  */
 #define SHIMLOG_SIZE	0x10000UL
 struct shimlog {
-	char magic[8];			/* "SWEETSHL" */
+	char magic[8];			/* "SWEETSHL" / "NAMISHL\0" */
 	uint32_t version, len;		/* 1; bytes of text that follow */
 	uint64_t t_enter, t_jump;	/* cntpct */
 	char text[];
 };
-_Static_assert(sizeof(struct shimlog) == 32, "bsd/dev/sweet_shimlog.c layout");
+_Static_assert(sizeof(struct shimlog) == 32, "bsd/dev/nami/core/nami_shimlog.c layout");
+
+/*
+ * ABL's live Linux FDT handed to XNU (bsd/dev/nami/core/nami_fdt.{c,h}): copied right
+ * behind boot_args (page-aligned), with this 32-byte trailer placed immediately below
+ * shimlog (topOfKernelData - SHIMLOG_SIZE - 32). Leaves boot_args and SWEETSHL intact.
+ */
+#define NAMI_FDT_MAX_SIZE	(2UL * 1024UL * 1024UL)
+struct nami_fdt_handoff {
+	char magic[8];			/* "NAMIFDT\0" */
+	uint32_t version, fdt_size;	/* 1; totalsize */
+	uint64_t fdt_pa, orig_fdt_pa;	/* copied PA; original ABL x0 PA */
+};
+_Static_assert(sizeof(struct nami_fdt_handoff) == 32, "bsd/dev/nami/core/nami_fdt.h layout");
 
 static int magic_ok(const volatile char *m, const char *want)
 {
@@ -93,10 +106,24 @@ typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 static uintptr_t found_pa;
 
+static int is_payload_magic(const volatile char *m)
+{
+	char c = m[0];
+	return (c == 'S' && magic_ok(m, "SWEETXNU")) ||
+	       (c == 'N' && magic_ok(m, "NAMIXNU\0"));
+}
+
+static int is_trailer_magic(const volatile char *m)
+{
+	char c = m[0];
+	return (c == 'S' && magic_ok(m, "SWEETEND")) ||
+	       (c == 'N' && magic_ok(m, "NAMIEND\0"));
+}
+
 static uintptr_t find_by_trailer(uint64_t rd_start, uint64_t rd_end)
 {
 	for (uintptr_t a = rd_end - 16; a >= rd_start && rd_end - a <= TRAILER_SLACK; a--) {
-		if (*(volatile const char *)a != 'S' || !magic_ok((const char *)a, "SWEETEND"))
+		if (!is_trailer_magic((const volatile char *)a))
 			continue;
 		uint64_t size = 0;
 		for (int i = 7; i >= 0; i--)
@@ -104,7 +131,7 @@ static uintptr_t find_by_trailer(uint64_t rd_start, uint64_t rd_end)
 		if (size < 16 || size > a + 16 - rd_start)
 			return 0;
 		uintptr_t start = a + 16 - size;
-		return magic_ok((const char *)start, "SWEETXNU") ? start : 0;
+		return is_payload_magic((const volatile char *)start) ? start : 0;
 	}
 	return 0;
 }
@@ -121,7 +148,7 @@ static uintptr_t find_payload(uintptr_t dtb)
 	found_pa = find_by_trailer(rd_start, rd_end);
 	int scanned = !found_pa;
 	for (uintptr_t a = rd_start; !found_pa && a + 8 <= rd_end; a++)
-		if (*(volatile const char *)a == 'S' && magic_ok((const char *)a, "SWEETXNU"))
+		if (is_payload_magic((const volatile char *)a))
 			found_pa = a;
 	log_printf("loader: payload at %lx (initrd +%lx) by %s, at %lu ms\n", found_pa,
 		   found_pa ? found_pa - rd_start : 0, scanned ? "scan" : "trailer", ms_now());
@@ -131,6 +158,23 @@ static uintptr_t find_payload(uintptr_t dtb)
 int loader_has_payload(uintptr_t dtb)
 {
 	return find_payload(dtb) != 0;
+}
+
+int loader_peek_memory(uintptr_t dtb, uint64_t *phys_base, uint64_t *mem_size)
+{
+	uintptr_t pa = find_payload(dtb);
+	if (!pa)
+		return 0;
+	static uint64_t hdr[(sizeof(struct payload) + 15) / 16 * 2] __attribute__((aligned(16)));
+	copy_wide((uintptr_t)hdr, pa, sizeof(hdr));
+	const struct payload *p = (const struct payload *)hdr;
+	if (p->version != 1 || p->nsegs > MAX_SEGS || !p->mem_size)
+		return 0;
+	if (phys_base)
+		*phys_base = p->phys_base;
+	if (mem_size)
+		*mem_size = p->mem_size;
+	return 1;
 }
 
 /* Last, so that the log is complete; its newest part when it does not fit. */
@@ -195,14 +239,48 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	log_printf("loader: %u segments, end %lx, %lu bytes in %lu ms\n", p->nsegs,
 		   p->kernel_end + pa_of_va_base, total_bytes, ms_now() - t0);
 
-	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
+	/* ADT, boot_args, optional ABL FDT + trailer, then shimlog; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
 	copy_wide(adt_pa, pa + p->adt_off, p->adt_size);
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
-	uintptr_t shl_pa = ba_pa + PAGE_16K;
+	uintptr_t fdt_pa = ba_pa + PAGE_16K;
+	uint32_t fdt_size = fdt_totalsize(dtb, NAMI_FDT_MAX_SIZE);
+	uintptr_t fdt_region = 0;
+	if (fdt_size) {
+		uintptr_t need = (fdt_size + sizeof(struct nami_fdt_handoff) + PAGE_16K - 1) & ~(PAGE_16K - 1);
+		uintptr_t cand_top = fdt_pa + need + SHIMLOG_SIZE;
+		int overlaps_src = (dtb + fdt_size > p->phys_base && dtb < cand_top);
+		if (!overlaps_src && cand_top <= p->phys_base + p->mem_size) {
+			fdt_region = need;
+		} else {
+			log_printf("loader: fdt skipped (dtb %lx size %u overlap=%d)\n",
+				   (uint64_t)dtb, fdt_size, overlaps_src);
+			fdt_size = 0;
+		}
+	}
+	uintptr_t shl_pa = fdt_pa + fdt_region;
 	uintptr_t top = shl_pa + SHIMLOG_SIZE;
 
-	fill_wide(ba_pa, 0, PAGE_16K + SHIMLOG_SIZE);
+	fill_wide(ba_pa, 0, PAGE_16K);
+	fill_wide(shl_pa, 0, SHIMLOG_SIZE);
+	if (fdt_size) {
+		uint64_t tfdt = ms_now();
+		copy_wide(fdt_pa, dtb, fdt_size);
+		uintptr_t pad_start = (fdt_pa + fdt_size + 15UL) & ~15UL;
+		if (pad_start < shl_pa)
+			fill_wide(pad_start, 0, shl_pa - pad_start);
+		volatile struct nami_fdt_handoff *fh =
+			(volatile struct nami_fdt_handoff *)(shl_pa - sizeof(struct nami_fdt_handoff));
+		const char *fm = "NAMIFDT";
+		for (int i = 0; i < 8; i++)
+			fh->magic[i] = fm[i];
+		fh->version = 1;
+		fh->fdt_size = fdt_size;
+		fh->fdt_pa = fdt_pa;
+		fh->orig_fdt_pa = dtb;
+		log_printf("loader: fdt %lx -> %lx (%u bytes) in %lu ms\n",
+			   (uint64_t)dtb, (uint64_t)fdt_pa, fdt_size, ms_now() - tfdt);
+	}
 	volatile struct boot_args *ba = (volatile struct boot_args *)ba_pa;
 	ba->Revision = 2;
 	ba->Version = 2;

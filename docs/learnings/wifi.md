@@ -9,6 +9,7 @@ Evidence: IO80211 __addScanResultToList +0x8d0 disass, CoreWiFi -[CWFScanResult 
 ### L2 · 2026-12-16 17:54 · NET-01/antigravity · r27-77 (6BBA828E) · observed
 iOS 27.3 CoreWiFi expects APPLE80211_M_RSSI_CHANGED (event 39) payload length 592 bytes (up from 180 / 0xb4 bytes on iOS 16.5); CWFXPCRequestProxy.m:3662 logs 'Unexpected event payload length for APPLE80211_M_RSSI_CHANGED (expected=592, actual=180)' and drops the event when redwood_apple80211.c sends the 180-byte struct.
 Evidence: wifid oslog on r27-77 after auto-join (CWFXPCRequestProxy.m:3662)
+- CONTRADICTED 2026-12-26 12:26 by KRN-18/antigravity on r27-staged-1 (F6541C6D): redwood_apple80211.c:207-212 already defines struct apple80211_rssi_changed as 0x250 (592 B) with _Static_assert; only the stale comment at :331 remained (fixed in KRN-18 1d91c32).
 
 ### L3 · 2026-12-16 18:21 · NET-02/antigravity · r27-78 (439466E9) · observed
 On iOS 27.3, wifid's WiFiDevice attach calls _Apple80211FilterMonitoringEvent -> SIOCSA80211 set 564 (33-byte event-filter mask) immediately before SCDynamicStoreCreate (0x100082340). If the kernel refuses set 564 with EOPNOTSUPP, WiFiDevice bails out before SCDynamicStoreCreate, leaving device->dynamicStoreRef NULL (logged as 'WiFiDeviceRequestAssociatedSleep: dynamicStoreRef is NULL') and device->ipv4_addr (+0xe00) stuck at 0. Consequently, 60 s after every join __WiFiDevicePrimaryTimerCallback fires, hasRoutableIPv4 returns 0, and wifid calls DISASSOCIATE with 'reason=Not Primary Interface(1005)' in an endless 60 s disconnect / 15 s rejoin loop. Accepting set 564 (return 0) in redwood_apple80211.c lets SCDynamicStoreCreate run and eliminates the loop.
@@ -34,3 +35,11 @@ Evidence: r27-next-2 logs/pwr22-wlan-filter syssleep_log: next sleep after a 113
 ### L8 · 2026-12-24 17:31 · AGT-10/claude · r27-usb02-1 (F2870873) · observed
 With the USB cable in, nettest's 'HTTP 200' says nothing about Wi-Fi: it also succeeds while en0 is 'status: inactive', so the request goes out over USB. Proof of a join is the driver's klog line 'net: the link (wcn3990) is up' (about 20 s after the kernel starts) or 'ifconfig en0' with status active and an inet address. Turning on Personal Hotspot makes wifid leave the network ('wifid sets 22 (DISASSOCIATE)', then ap1 active): that is not a fault.
 Evidence: r27-usb02-1 2026-12-24: en0 inactive after 1327.462 s, nettest HTTP 200 at 17:30; link up at 35.256 s; 'SWEET WLAN: ap: STA leave' at 1351 s
+
+### L9 · 2026-12-26 12:26 · PWR-03/antigravity · r27-staged-1 (F6541C6D) · observed
+WCN3990 WMI_HW_DATA_FILTER_CMDID (0x3b001) explicitly exempts ARP and ICMPv6 ND packets in firmware; offloading them requires WMI_SET_ARP_NS_OFFLOAD_CMDID (0x17001, 232 B: TLV 0x7b + 2x 0x7d NS + 2x 0x7c ARP, gated on wmi_svc(36)), enabled via opt-in kern.sweet_wlan_sleep_filter bit 8.
+Evidence: Pixel 5 wlan.ko disassembly (~/redfin27-work/re/wlan-ko/ANALYSIS.md) + live toggle 7->15->7 on r27-staged-1 (1d91c32)
+
+### L10 · 2026-12-26 16:47 · SYS-10/antigravity · r27-sys10-1 (5BE4EE67) · observed
+xnu/src/bsd/dev/flame_wlan.c and flame_sta.c are live on iOS 27.3 despite their legacy ios-flame filenames: in-kernel sweet_wlan.c calls flame_wlan_kern_{hello,bss_begin,bss,scan_done,join_done,left,link,rssi,rx} directly to feed en0 and redwood_apple80211.c, so they must be renamed rather than deleted during namespace cleanups.
+Evidence: xnu/src/bsd/dev/sweet_wlan.c:57-66,5309-5342; verified en0 active (192.168.1.90) on r27-sys10-1

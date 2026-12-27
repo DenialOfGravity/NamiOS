@@ -147,8 +147,30 @@ def add_ramdisk_to_adt(adt_blob, phys, size):
     return adt.serialize(root)
 
 
+def add_kexts_to_adt(adt_blob, phys, size):
+    """Return the ADT with /chosen/memory-map NamiKexts = <phys, size> (DTMemoryMapRange)."""
+    root, _ = adt.parse(adt_blob)
+    chosen = next(c for c in root.children if c.name == 'chosen')
+    mmap = next(c for c in chosen.children if c.name == 'memory-map')
+    mmap.props = [p for p in mmap.props if p[0] != 'NamiKexts']
+    mmap.props.append(('NamiKexts', 0, struct.pack('<2Q', phys, size)))
+    return adt.serialize(root)
+
+
+def _load_kext_linker():
+    if 'nami_kext_link' in sys.modules:
+        return sys.modules['nami_kext_link']
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location('nami_kext_link', os.path.join(here, 'nami-kext-link.py'))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['nami_kext_link'] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def add_poke_to_adt(adt_blob, script):
-    """Return the ADT with /chosen/sweet-poke = the register script (bsd/dev/sweet_poke.c)."""
+    """Return the ADT with /chosen/sweet-poke = the register script (bsd/dev/nami/core/nami_poke.c)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if p[0] != 'sweet-poke']
@@ -162,7 +184,7 @@ GPU_FW = ('a650_gmu.bin', 'a650_sqe.fw', 'a620_zap.mdt', 'a620_zap.b02')
 
 
 def add_gpufw_to_adt(adt_blob, fw_dir):
-    """Return the ADT with /chosen/gpufw,<file> = the Adreno firmware (bsd/dev/sweet_gpu.c)."""
+    """Return the ADT with /chosen/gpufw,<file> = the Adreno firmware (bsd/dev/nami/qcom/nami_qcom_gpu.c)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if not p[0].startswith('gpufw,')]
@@ -179,7 +201,14 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpufw_dir=None):
+PAYLOAD_MAGICS = {
+    'sweet': (b'SWEETXNU', b'SWEETEND'),
+    'nami': (b'NAMIXNU\0', b'NAMIEND\0'),
+}
+
+
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpufw_dir=None, magic='sweet',
+          kext_paths=None, exports_dir=None, allow_abi_mismatch=False):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -200,6 +229,24 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpu
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
+    kexts_info = None
+    if kext_paths:
+        nkl = _load_kext_linker()
+        kext_va = kernel_end
+        kext_blob, kexts_info = nkl.prelink_kexts(
+            kernel_path,
+            list(kext_paths),
+            base_va=kext_va,
+            exports_dir=exports_dir,
+            allow_abi_mismatch=allow_abi_mismatch,
+        )
+        kext_size = len(kext_blob)
+        assert (kext_size & (PAGE - 1)) == 0
+        kernel_end = kext_va + kext_size
+        kext_pa = kext_va - virt_base + PHYS_BASE
+        pieces.append((kext_va, kext_size, kext_blob))
+        adt_blob = add_kexts_to_adt(adt_blob, kext_pa, kext_size)
+        kexts_info['region_pa'] = hex(kext_pa)
     ramdisk = None
     if ramdisk_path:
         image = open(ramdisk_path, 'rb').read()
@@ -222,9 +269,10 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpu
     adt_off = len(out)
     out += adt_blob
     out += b'\0' * (-len(out) & 0xf)
-    out += struct.pack('<8sQ', b'SWEETEND', len(out) + 16)	# the shim finds the payload from the initrd's end
+    head_magic, end_magic = PAYLOAD_MAGICS[magic]
+    out += struct.pack('<8sQ', end_magic, len(out) + 16)	# the shim finds the payload from the initrd's end
 
-    struct.pack_into('<8sII', out, 0, b'SWEETXNU', 1, len(pieces))
+    struct.pack_into('<8sII', out, 0, head_magic, 1, len(pieces))
     struct.pack_into('<7Q', out, 0x10, virt_base, m['entry'], adt_off, len(adt_blob), kernel_end,
                      PHYS_BASE, MEM_SIZE)
     cl = cmdline.encode()
@@ -235,7 +283,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpu
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
-                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, size=len(out),
+                entry=hex(m['entry']), kernel_end=hex(kernel_end), kexts=kexts_info, ramdisk=ramdisk, size=len(out),
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -245,10 +293,26 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
-    ap.add_argument('--poke', help='register script for bsd/dev/sweet_poke.c (/chosen/sweet-poke)')
-    ap.add_argument('--gpufw', help='Adreno firmware directory for bsd/dev/sweet_gpu.c (/chosen/gpufw,*)')
+    ap.add_argument('--poke', help='register script for bsd/dev/nami/core/nami_poke.c (/chosen/sweet-poke)')
+    ap.add_argument('--gpufw', help='Adreno firmware directory for bsd/dev/nami/qcom/nami_qcom_gpu.c (/chosen/gpufw,*)')
+    ap.add_argument('--kext', action='append', default=[], help='prelink standalone drop-in .kext into payload (repeatable)')
+    ap.add_argument('--kext-dir', action='append', default=[], help='prelink all *.kext in directory into payload (repeatable)')
+    ap.add_argument('--exports-dir', default=None, help='KPI export allowlist dir or kpi-exports.txt')
+    ap.add_argument('--allow-abi-mismatch', action='store_true', help='test-only: allow ABI mismatch to test in-kernel rejection')
+    ap.add_argument('--magic', choices=('sweet', 'nami'), default='sweet',
+                    help='payload header/trailer magic (default: sweet for flashed shim compatibility)')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.poke, a.gpufw)
+    kext_list = []
+    if a.kext or a.kext_dir:
+        nkl = _load_kext_linker()
+        kext_list = nkl.collect_kext_paths(a.kext, a.kext_dir)
+    blob, info = build(
+        a.kernel, a.adt, a.cmdline, a.ramdisk, a.poke, a.gpufw,
+        magic=a.magic,
+        kext_paths=kext_list or None,
+        exports_dir=a.exports_dir,
+        allow_abi_mismatch=a.allow_abi_mismatch,
+    )
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':

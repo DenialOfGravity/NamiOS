@@ -12,26 +12,27 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   <https://github.com/apple-oss-distributions/xnu>.
 - **ios-redfin** (DenialOfGravity, <https://github.com/DenialOfGravity/ios-redfin>, MIT / APSL-2.0):
   Pixel 5 SM7250 hardware drivers, shim, tooling, `pa`/`ctx`/`state` agent workflow, `phone/fps/SweetFPS.m`, and the Adreno 620
-  `phone/hmetal/` port (`NativeAdreno` `0x4147` transport, `phone/hmetal/redfin/NativeAdrenoABI.h`,
-  modular `phone/hmetal/bench/plugin/` bundle, A620 `ChipInfo`/fixtures, and stage cache/YCbCr/rotation work).
+  `metal/` port (`NativeAdreno` `0x4147` transport, `metal/transport/NativeAdrenoABI.h`,
+  modular `metal/plugin/` bundle, A620 `ChipInfo`/fixtures, and stage cache/YCbCr/rotation work).
 - **ios-sweet** (dipa-studio, <https://github.com/dipa-studio/ios-sweet>, MIT) and **ios-flame**
   (NWylynko / Yofuness, <https://github.com/NWylynko/ios-flame>, MIT): foundational XNU-on-Qualcomm port,
   shim, `Sweet*` IOKit drivers, and Venus video stack.
 - **HakiOS** (OOSEX GANG, <https://github.com/oosexgang/hakios-xnu-kernel>, MIT / APSL-2.0) and
   **Pixel 4a `sunfish-27`** (lopro104, <https://github.com/lopro104/hakios_kernel_google_sunfish> &
   <https://github.com/lopro104/hakios_device_google_sunfish>, MIT / APSL-2.0): `pacstrip.c`, `fips26.py`,
-  in-kernel R/W APFS VFS module (`xnu/src/bsd/miscfs/apfs/`), `xnu/src/bsd/dev/sweet_exec_inject.c`
+  in-kernel R/W APFS VFS module (`xnu/src/bsd/miscfs/apfs/`), `xnu/src/bsd/dev/nami/core/sweet_exec_inject.c`
   (adapted from `kern.exec_inject` in `hakios-xnu-kernel`, APSL-2.0), `tools/mkapfs.py` (adapted from
   `tools/apfs/mkapfs.py`, MIT), `HakiosMetal` / `graphics/arcturus` (MIT)
-  core (`phone/hmetal/upstream/`), AIR-to-NIR frontend (`phone/hmetal/mesa/air/`), Mesa ir3/Darwin patches
-  (`phone/hmetal/mesa/*.patch`), iOS 27 Liquid Glass Metal SPI & reflection support
-  (`phone/hmetal/bench/plugin/HMPlugin*.m`, adapted from `graphics/arcturus/runtime/ArcturusEngineCA.m`, MIT),
+  core (`metal/core/`, `metal/include/`), AIR-to-NIR frontend (`metal/compiler/air/`), Mesa ir3/Darwin patches
+  (`metal/compiler/*.patch`), iOS 27 Liquid Glass Metal SPI & reflection support
+  (`metal/plugin/HMPlugin*.m` → `NamiMetal.bundle`, adapted from `graphics/arcturus/runtime/ArcturusEngineCA.m`, MIT),
   Darwin 26/27 bring-up techniques (`root26-darwin.sh` launchd/plist/`/private/var` skeleton patterns),
   and the APSL-2.0 ObjC runtime shims in `phone/ios27-shims/`:
   - `phone/ios27-shims/sweet_backlight_shim.c` (adapted from `components/brightness/inject_backlight.c`, APSL-2.0)
   - `phone/ios27-shims/sweet_poster_shim.c` (adapted from `components/wallpaper/inject_poster.c`, APSL-2.0)
   - `phone/ios27-shims/sweet_cb_barrier.c` (adapted from `darwin/userland/cb_barrier.c`, APSL-2.0)
   - `phone/ios27-shims/sweet_mad_shim.c` (adapted from `components/apple-id/src/inject_mad.c`, APSL-2.0)
+  - `phone/fps/heic_vt.c` (adapted from `darwin/userland/heic_vt.c`, CMPhoto `UseVTDecompression` interposer)
   (Note: no files are copied from `hakios_device_google_sunfish`, which has no root `LICENSE` file.)
 - **libdeflate** (Eric Biggers & Google LLC, MIT) and **libzbitmap** (Corellium LLC / Ernesto A. Fernández,
   MIT): decompression libraries bundled inside `xnu/src/bsd/miscfs/apfs/`.
@@ -40,4 +41,23 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   bridge design (`tb24`, `spawnattr27`, `pac-emul`, `swap27`, `hid-abi26`, `rename-swap-purgeable`, `cpemul-vfs`,
   `apple80211-scan27`, `passcode`, `cell1`), `tools/launchd-fips-noverify.py`, and `tools/ios27root/` plists.
 - **Mesa / Freedreno / Turnip** (MIT): Mesa 25.0.7 NIR / ir3 shader compiler backend and Freedreno layout/ISA
-  libraries used by `phone/hmetal/` for Adreno 620.
+  libraries used by `metal/` for Adreno 620.
+- **iauth** (tiann, <https://github.com/tiann/iauth>, GPL-3.0-or-later): standalone on-device Absinthe/NAC
+  daemon design and iCloud/Settings/Sign-Out ObjC compatibility hooks adapted into `phone/store/naminacd.mm`
+  and `phone/store/sweet_icloud_shim.m`, and Store SAP session and helper code adapted into
+  `phone/store/namisapd.mm`. All three files are therefore GPL-3.0-or-later
+  ([text](phone/store/LICENSE.GPL-3.0)), not MIT.
+- **iOSStore** (WindySha, <https://github.com/WindySha/iOSStore>, MIT): C++20 Apple CDN range-fetch, Mach-O
+  loader, and ARM64 emulation support library compiled out-of-git by `phone/store/build-nac-deps.sh` and linked
+  into `naminacd`.
+- **Unicorn Engine** (<https://github.com/unicorn-engine/unicorn>, GPL-2.0): ARM64 CPU emulator compiled
+  out-of-git by `phone/store/build-nac-deps.sh` and linked into `naminacd`.
+- **apple-auth** (<https://github.com/apple-auth/apple-auth>, MIT): clean-room C++20 SAP-200 and Store
+  KBSYNC library compiled out-of-git by `phone/store/build-sap-deps.sh` and linked into `namisapd`.
+- **fairplay-decrypt** (Ethan Arbuckle, <https://github.com/EthanArbuckle/fairplay-decrypt>, GPL-3.0): the
+  FairPlay key derivation and page decryption, translated to C in `phone/store/sweetfp.c`. That file,
+  `phone/store/sweetfpcd.c` (`namifpcd`, which includes it) and `phone/store/mkfpfixture.py` are therefore
+  GPL-3.0 ([text](phone/store/LICENSE.GPL-3.0)), not MIT.
+- **MbedTLS** (TrustedFirmware / Mbed TLS, <https://github.com/Mbed-TLS/mbedtls>, Apache-2.0): cryptographic
+  library (`libmbedcrypto`, `libmbedx509`) compiled out-of-git by `phone/store/build-sap-deps.sh` and linked
+  into `namisapd`.

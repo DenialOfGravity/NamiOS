@@ -4,7 +4,7 @@ import os, subprocess, sys, tempfile, unittest
 
 CTX = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ctx.py')
 SRC = '''static int sweet_t_on = %d;
-SYSCTL_INT(_kern, OID_AUTO, sweet_t_on, CTLFLAG_RW, &sweet_t_on, 0, "TEST: a switch");
+SYSCTL_INT(_nami_debug, OID_AUTO, t_on, CTLFLAG_RW, &sweet_t_on, 0, "TEST: a switch");
 int
 sweet_t_fn(int a)
 {
@@ -58,8 +58,8 @@ class Ctx(unittest.TestCase):
 
     def test_sysctl_first_ref_wins(self):
         for refs, val in ((('old', 'main'), '1'), (('main', 'old'), '2')):
-            o = self.ctx('sysctl', 'sweet_t_on', '--ref', refs[0], '--ref', refs[1]).stdout
-            self.assertRegex(o, rf'kern\.sweet_t_on\s+{val}\s+TEST')
+            o = self.ctx('sysctl', 't_on', '--ref', refs[0], '--ref', refs[1]).stdout
+            self.assertRegex(o, rf'nami\.debug\.t_on\s+{val}\s+TEST')
 
     def test_deprecated_still_run(self):
         for c in ('patches', 'notes'):

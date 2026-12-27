@@ -3,10 +3,12 @@
 #define _ARM64_SWEET_EARLY_H_
 
 #include <pexpert/arm64/board_config.h>
+#include <pexpert/arm64/boot.h>
 #include <stdarg.h>
 #include <stdint.h>
 
 #if defined(SWEET)
+void sweet_early_init(const boot_args *args);
 void sweet_early_mark(unsigned int stage, const char *label);
 void sweet_early_putc(char c);
 void sweet_early_panic(const char *fmt, va_list *args);
@@ -15,6 +17,7 @@ void sweet_early_disable(void);
 void sweet_early_set_quiet(uint64_t boot_flags);
 extern int sweet_quiet;
 #else
+static inline void sweet_early_init(__unused const boot_args *args) {}
 static inline void sweet_early_mark(unsigned int stage, const char *label)
 {
 	(void)stage;

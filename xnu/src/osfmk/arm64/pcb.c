@@ -73,6 +73,9 @@
 
 #include <pexpert/arm64/apple_arm64_cpu.h>
 #include <pexpert/pexpert.h>
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+#include "nami_pmu.h"
+#endif
 
 // fixme: rdar://114299113 tracks resolving the supportlib issue with hwtrace features
 
@@ -439,11 +442,9 @@ machine_switch_pmap_and_extended_context(thread_t old, thread_t new)
 	pmap_t new_pmap;
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-	/* GPU-32: the outgoing process's share of the CPU counters (bsd/dev/sweet_pmu.c) */
-	extern volatile int sweet_pmu_on;
-	extern void sweet_pmu_switch(int old_pid);
-	if (__improbable(sweet_pmu_on)) {
-		sweet_pmu_switch(task_pid(get_threadtask(old)));
+	/* GPU-32: the outgoing process's share of the CPU counters (core/nami_pmu.h) */
+	if (__improbable(nami_pmu_active)) {
+		nami_pmu_switch(task_pid(get_threadtask(old)));
 	}
 #endif
 

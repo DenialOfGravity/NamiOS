@@ -4,7 +4,7 @@
  *                             the same data CommCenter reads)
  *   pdptest ping N [COUNT]    puts 10.99.N.1 -> 10.99.N.2 (point-to-point) on pdp_ipN, sets it up, sends COUNT
  *                             (default 4) ICMP echo requests bound to it (IP_BOUND_IF) and waits 1 s for each reply.
- *                             Needs the kernel self-test first: sctl kern.sweet_pdp_test N
+ *                             Needs the kernel self-test first: sctl nami.net.pdp_test N
  * Output lines start with "pdptest:"; the last line of ping is "pdptest: pdp_ipN R/COUNT replies". Exit 0 when every
  * echo was answered, 1 otherwise, 2 on usage errors.
  */

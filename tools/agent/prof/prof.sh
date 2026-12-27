@@ -17,7 +17,7 @@ pa state set $ENV:HM_TRACE_RING_KB 32768 --temp | tail -1
 pa state set $ENV:HM_TRACE_DIR /var/tmp --temp | tail -1
 pa state set $ENV:HM_TRACE_TRIGGER /var/tmp/hm-trace-go --temp | tail -1
 for kv in $EXTRA; do pa state set "$ENV:${kv%%=*}" "${kv#*=}" --temp | tail -1; done
-pa sh 'sweetctl render' >/dev/null 2>&1
+pa sh 'namictl render' >/dev/null 2>&1
 sleep 60; c wake; sleep 2; c key 3; sleep 15
 # warm-up: Settings once (so the later launch is warm), home
 c swipe 900 1200 180 1200 250; sleep 1.5; c tap 914 290; sleep 3; c swipe 540 2335 540 1500 120; sleep 2
@@ -41,5 +41,5 @@ for f in $(pa sh 'ls /var/tmp/' 2>/dev/null | grep -E '^backboardd-[0-9]+-[0-9]+
 done
 ls -la "$OUT"
 for k in HM_TRACE HM_TRACE_DRAW_TS HM_TRACE_RING_KB HM_TRACE_DIR HM_TRACE_TRIGGER $(for kv in $EXTRA; do echo "${kv%%=*}"; done); do pa revert "$ENV:$k" 2>&1 | tail -1; done
-pa sh 'sweetctl render' >/dev/null 2>&1; sleep 60; c wake; sleep 2; c key 3
+pa sh 'namictl render' >/dev/null 2>&1; sleep 60; c wake; sleep 2; c key 3
 echo "OUT=$OUT"

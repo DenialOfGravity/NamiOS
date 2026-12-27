@@ -1,0 +1,14 @@
+# Allow-list of tools/layer-audit.py: what was in the tree when the "Keep layers separable" rules were made (SYS-12,
+# 27 December 2026). It should only shrink: `tools/layer-audit.py --prune` drops lines that are gone. A new line is a
+# decision: add it by hand with a "# why" behind it.
+
+# call
+
+# kpi
+
+# hw
+hw periph/nami_cs35l41.c CS_DSP1_CTRL_BASE
+hw periph/nami_cs35l41.c CS_DSP1_MPU_BASE
+hw qcom/nami_qcom_gpu.c WIN_BASE
+hw qcom/nami_vmmu.c MDP_IOVA_BASE
+hw qcom/nami_wlan.c CE_PA

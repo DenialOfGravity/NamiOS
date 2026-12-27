@@ -13,7 +13,7 @@ phone and fixes the difference. The phone is not the source of truth any more; t
 | `state apply --dry-run` / `state apply` | installs exactly the drifted files/bundles/flags from their `source`, sets drifted sysctls, restarts only the processes those entries name, re-dumps and verifies. Never reboots, never flashes, refuses paths outside `[managed].roots` and anything under `[managed].firmware`. Overwritten files of unknown provenance are first copied to `PF/state/attic/` |
 | `state apply --retire` | also moves the retired paths that are still there into `/var/local/scratch/retired-DATE/` (ask the user first: on 2026-11-14 that was 622 paths, about 1.2 GB of old copies) |
 | `state apply --only-new` | only paths that do not exist yet; nothing overwritten, nothing restarted |
-| `state set KEY VALUE --temp` | an experiment: `kern.sweet_x 3` (sctl now) or `/var/local/cell.on:p2keep 3` (rewrites that token/line, restart the reader yourself). Recorded in `PF/state/temp-overrides.json`; `diff` lists it as `temp`, and as `temp-lost` after a reboot |
+| `state set KEY VALUE --temp` | an experiment: `nami.display.fps 3` (sctl now) or `/var/local/cell.on:p2keep 3` (rewrites that token/line, restart the reader yourself). Recorded in `PF/state/temp-overrides.json`; `diff` lists it as `temp`, and as `temp-lost` after a reboot |
 | `state revert KEY` / `state revert all` | back to the manifest value |
 | `state promote KEY --manifest ~/wt27/BR/state/redfin.toml` | writes the temp value into a manifest file; commit it on the task branch |
 | `state snapshot [LABEL]` | dated dump + diff + summary in `PF/state/snapshots/`; prints the line for the status doc |

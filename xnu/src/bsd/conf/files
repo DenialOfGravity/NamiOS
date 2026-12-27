@@ -104,117 +104,107 @@ bsd/dev/random/randomdev.c		standard
 
 bsd/dev/memdev.c			standard
 bsd/dev/mem.c				standard
-bsd/dev/sweet_rpmh.c			standard
-bsd/dev/sweet_spmi.c			standard
-bsd/dev/sweet_ufs.c			standard
-bsd/dev/sweet_usb.c			standard
-bsd/dev/sweet_sample.c			standard
-bsd/dev/sweet_cpufreq.c			standard
-bsd/dev/sweet_flags.c			standard
-bsd/dev/sweet_stall_ctl.c		standard
-bsd/dev/sweet_thermal.c			standard
-bsd/dev/sweet_poke.c			standard
-bsd/dev/sweet_shimlog.c		standard
-bsd/dev/sweet_bootfish.c		standard
-bsd/dev/sweet_pmem.c			standard
-bsd/dev/sweet_gpu.c			standard
-bsd/dev/sweet_gpu_perf.c		standard
-bsd/dev/sweet_a6xx.c			standard
-bsd/dev/sweet_gpool.c			standard
-bsd/dev/sweet_llcc.c			standard
-bsd/dev/sweet_mem.c			standard
-bsd/dev/sweet_pmu.c			standard
-bsd/dev/sweet_fb_sysctl.c		standard
-bsd/dev/sweet_sects.c			standard
-bsd/dev/sweet_keys.c			standard
-bsd/dev/sweet_vfs_compat.c		standard
-bsd/dev/sweet_exec_inject.c		standard
-bsd/dev/sweet_charger.c			standard
-bsd/dev/sweet_files.c			standard
-bsd/dev/sweet_wakeprof.c		standard
-bsd/dev/sweet_haptic.c			standard
-bsd/dev/sweet_motion.c			standard
-bsd/dev/sweet_geniuart.c		standard
-bsd/dev/sweet_btbridge.c		standard
-bsd/dev/sweet_bt.c			standard
-bsd/dev/redwood_net.c			standard
-bsd/dev/redwood_sta.c			standard
-bsd/dev/redwood_apple80211.c		standard
-bsd/dev/flame_sta.c			standard
-bsd/dev/flame_wlan.c			standard
-bsd/dev/sweet_wlan.c			standard
-bsd/dev/sweet_audio.c			standard
-bsd/dev/sweet_sound.c			standard
-bsd/dev/sweet_cs35l41.c			standard
-bsd/dev/sweet_guard.c			standard
-bsd/dev/sweet_mic.c			standard
-bsd/dev/sweet_adsp.c			standard
-bsd/dev/sweet_sensors.c			standard
-bsd/dev/sweet_voice.c			standard
-bsd/dev/sweet_voicedev.c		standard
-bsd/dev/sweet_vproxy.c			standard
-bsd/dev/sweet_fpc.c			standard
-bsd/dev/sweet_qsee.c			standard
-bsd/dev/sweet_fpcd.c			standard
-bsd/dev/sweet_passcode.c		standard
-bsd/dev/sweet_nfc.c			standard
-bsd/dev/sweet_abp.c			standard
-bsd/dev/sweet_dsc.c			standard
-bsd/dev/sweet_pdp.c			standard
-bsd/dev/sweet_bb.c			standard
-bsd/dev/sweet_qmux.c			standard
-bsd/dev/sweet_ssr.c			standard
-bsd/dev/sweet_ipa.c			standard
-bsd/dev/sweet_efs.c			standard
-bsd/dev/sweet_ims.c			standard
-bsd/dev/sweet_loc.c			standard
-bsd/dev/sweet_mpss.c			standard
-bsd/dev/sweet_torch.c			standard
-bsd/dev/sweet_cam.c			standard
-bsd/dev/sweet_icp.c			standard
-bsd/dev/sweet_vmmu.c			standard
-bsd/dev/sweet_venus.c			standard
-bsd/kern/sweet_amfi.c			standard
-bsd/sweet_hfs/core/BTree.c		optional sweet_hfs
-bsd/sweet_hfs/core/BTreeAllocate.c	optional sweet_hfs
-bsd/sweet_hfs/core/BTreeMiscOps.c	optional sweet_hfs
-bsd/sweet_hfs/core/BTreeNodeOps.c	optional sweet_hfs
-bsd/sweet_hfs/core/BTreeNodeReserve.c	optional sweet_hfs
-bsd/sweet_hfs/core/BTreeScanner.c	optional sweet_hfs
-bsd/sweet_hfs/core/BTreeTreeOps.c	optional sweet_hfs
-bsd/sweet_hfs/core/BTreeWrapper.c	optional sweet_hfs
-bsd/sweet_hfs/core/CatalogUtilities.c	optional sweet_hfs
-bsd/sweet_hfs/core/FileExtentMapping.c	optional sweet_hfs
-bsd/sweet_hfs/core/FileIDsServices.c	optional sweet_hfs
-bsd/sweet_hfs/core/MacOSStubs.c		optional sweet_hfs
-bsd/sweet_hfs/core/UnicodeWrappers.c	optional sweet_hfs
-bsd/sweet_hfs/core/VolumeAllocation.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_attrlist.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_btreeio.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_catalog.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_chash.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_cnode.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_cprotect.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_endian.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_extents.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_fsinfo.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_hotfiles.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_journal.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_link.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_lookup.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_notification.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_quota.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_readwrite.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_resize.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_search.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_vfsops.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_vfsutils.c	optional sweet_hfs
-bsd/sweet_hfs/core/hfs_vnops.c		optional sweet_hfs
-bsd/sweet_hfs/core/hfs_xattr.c		optional sweet_hfs
-bsd/sweet_hfs/core/rangelist.c		optional sweet_hfs
-bsd/sweet_hfs/hfs_encodings/hfs_encodinghint.c	optional sweet_hfs
-bsd/sweet_hfs/hfs_encodings/hfs_encodings.c	optional sweet_hfs
-bsd/sweet_hfs/sweet_hfs_iokit.c		optional sweet_hfs
+bsd/dev/nami/qcom/nami_rpmh.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_spmi.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_tlmm.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_geni.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_ufs.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_sysctl.c		standard
+bsd/dev/nami/core/nami_board.c		standard
+bsd/dev/nami/core/nami_fdt.c		standard
+bsd/dev/nami/core/nami_cpu_topo.c	standard
+bsd/dev/nami/qcom/nami_qcom_fdt.c	optional config_nami_drivers
+bsd/dev/nami/core/nami_startup.c		standard
+bsd/dev/nami/core/nami_kext.c			standard
+bsd/dev/nami/core/nami_log.c		standard
+bsd/dev/nami/core/nami_blkdev.c		standard
+bsd/dev/nami/core/nami_haptic.c		standard
+bsd/dev/nami/core/nami_baseband.c		standard
+bsd/dev/nami/core/nami_pmu.c		standard
+bsd/dev/nami/core/nami_cpufreq.c		standard
+bsd/dev/nami/core/nami_sleep.c		standard
+bsd/dev/nami/core/nami_display.c		standard
+bsd/dev/nami/core/nami_gpu.c		standard
+bsd/dev/nami/core/nami_video.c		standard
+bsd/dev/nami/core/nami_fw.c		standard
+bsd/dev/nami/core/nami_touchid.c		standard
+bsd/dev/nami/core/nami_kpi.c			standard
+bsd/dev/nami/core/nami_sensors.c		standard
+bsd/dev/nami/core/nami_nfc.c			standard
+bsd/dev/nami/core/nami_pmic.c			standard
+bsd/dev/nami/core/nami_battery.c		standard
+bsd/dev/nami/core/nami_camera.c		standard
+bsd/dev/nami/qcom/nami_usb.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_sample.c			standard
+bsd/dev/nami/qcom/nami_qcom_cpufreq.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_flags.c			standard
+bsd/dev/nami/core/nami_stall_ctl.c		standard
+bsd/dev/nami/qcom/nami_thermal.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_poke.c			optional config_nami_bringup_debug
+bsd/dev/nami/core/nami_shimlog.c		standard
+bsd/dev/nami/core/nami_bootfish.c		standard
+bsd/dev/nami/core/nami_pmem.c			optional config_nami_bringup_debug
+bsd/dev/nami/qcom/nami_qcom_gpu.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_gpu_perf.c		optional config_nami_drivers
+bsd/dev/nami/qcom/nami_a6xx.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_gpool.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_llcc.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_mem.c			standard
+bsd/dev/nami/qcom/nami_qcom_pmu.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_fb_sysctl.c		optional config_nami_drivers
+bsd/dev/nami/periph/nami_panel_s6e3hc2.c	optional config_nami_drivers
+bsd/dev/nami/periph/nami_sects.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_keys.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_vfs_compat.c		standard
+bsd/dev/nami/core/nami_exec_inject.c		standard
+bsd/dev/nami/periph/nami_charger.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_files.c			optional config_nami_bringup_debug
+bsd/dev/nami/core/nami_wakeprof.c		standard
+bsd/dev/nami/periph/nami_periph_haptic.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_motion.c			standard
+bsd/dev/nami/qcom/nami_geniuart.c		optional config_nami_drivers
+bsd/dev/nami/core/nami_btbridge.c		standard
+bsd/dev/nami/qcom/nami_bt.c			optional config_nami_drivers
+bsd/dev/nami/core/redwood_net.c			standard
+bsd/dev/nami/core/redwood_sta.c			standard
+bsd/dev/nami/core/redwood_apple80211.c		standard
+bsd/dev/nami/qcom/flame_sta.c			optional config_nami_drivers
+bsd/dev/nami/qcom/flame_wlan.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_wlan.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_audio.c			standard
+bsd/dev/nami/qcom/nami_sound.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_cs35l41.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_rt5514.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_guard.c			standard
+bsd/dev/nami/qcom/nami_mic.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_adsp.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_qcom_sensors.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_voice.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_voicedev.c		standard
+bsd/dev/nami/qcom/nami_vproxy.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_fpc.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_qsee.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_fpcd.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_passcode.c		standard
+bsd/dev/nami/periph/nami_periph_nfc.c			optional config_nami_drivers
+bsd/dev/nami/core/nami_abp.c			standard
+bsd/dev/nami/core/nami_dsc.c			standard
+bsd/dev/nami/core/nami_iotrace.c			standard
+bsd/dev/nami/core/nami_pdp.c			standard
+bsd/dev/nami/qcom/nami_bb.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_qmux.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_ssr.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_ipa.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_efs.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_ims.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_loc.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_mpss.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_torch.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_cam.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_icp.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_vmmu.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_venus.c			optional config_nami_drivers
+bsd/kern/nami_amfi.c			optional config_nami_amfi
 bsd/miscfs/apfs/apfs_deflate.c		optional sweet_apfs
 bsd/miscfs/apfs/apfs_zbitmap.c		optional sweet_apfs
 bsd/miscfs/apfs/apfs_lib.c		optional sweet_apfs

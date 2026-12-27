@@ -57,7 +57,7 @@ int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_sigaction = crashed, .sa_flags = SA_SIGINFO };
 	sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGABRT, &sa, NULL); sigaction(SIGTRAP, &sa, NULL);
-	setprogname("iconservicesagent");       /* HakiosMetal picks its processes by name */
+	setprogname("iconservicesagent");       /* NamiMetal picks its processes by name */
 	int rounds = argc > 1 ? atoi(argv[1]) : 10, saved = 0, bad = 0, total = 0, none = 0, slight = 0;
 	const char *out = argc > 2 ? argv[2] : NULL;
 	dlopen("/System/Library/PrivateFrameworks/IconServices.framework/IconServices", RTLD_NOW);

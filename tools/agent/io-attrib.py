@@ -14,7 +14,7 @@ import os
 import struct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location('st', os.path.join(HERE, 'sweet-trace.py'))
+spec = importlib.util.spec_from_file_location('st', os.path.join(HERE, 'nami-trace.py'))
 st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
 

@@ -1,6 +1,6 @@
 // ir3sweep (GPU-09): zero-phone host-side AIR -> NIR -> ir3 shader cost sweep for Adreno 620 (0x06020000).
 // Compiles every vertex/fragment/kernel function of one or more .metallib files through hakios-metal's exact
-// compiler (phone/hmetal/upstream/src/compiler.cpp + host hmesa) in forked children and prints per-shader
+// compiler (metal/core/compiler.cpp + host hmesa) in forked children and prints per-shader
 // compile time, ir3 instruction/ALU counts, full/half register footprints, constlen, max waves, spills/fills,
 // and private memory. Defaults to Adreno 620; use ir3sweep.sh to build and run, ir3sweep-diff.py to compare.
 //

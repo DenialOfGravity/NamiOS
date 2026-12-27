@@ -9,12 +9,12 @@
  * shared queue. This file has the minimal IOHIDEventService base class and
  * two services:
  *
- *   SweetHIDButtons  consumer-control keys (power, volume, home)
- *   SweetHIDTouch    the built-in touch screen (digitizer collections)
+ *   NamiHIDButtons  consumer-control keys (power, volume, home)
+ *   NamiHIDTouch    the built-in touch screen (digitizer collections)
  *
  * Hardware drivers feed them through the C entry points sweet_hid_key()
  * and sweet_hid_touch(). redfin 0971 adds the sensor services at the end
- * (SweetHIDAccel/Gyro/ALS/Prox/Compass/Pressure/Orientation, fed through
+ * (NamiHIDAccel/Gyro/ALS/Prox/Compass/Pressure/Orientation, fed through
  * sweet_hid_sensor(): SweetMotion.h). Boot-arg sweethidtest=N (seconds) presses Home
  * every N seconds, to test the event path without input hardware.
  */
@@ -30,8 +30,12 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
-#include "../SweetDisplayMask.h"
-#include "../SweetTrace.h"   /* 0994 */
+#include "NamiDisplayMask.h"
+#include "NamiTrace.h"   /* 0994 */
+#include "nami_display.h"
+#include "nami_gpu.h"
+#include "nami_sensors.h"
+#include "nami_cpufreq.h"
 
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" uint64_t mach_continuous_time(void);
@@ -330,8 +334,8 @@ IOHIDEventService::newUserClient(task_t owningTask, void *securityID, UInt32 typ
  * Buttons. iOS takes the side/volume/home buttons as consumer-control
  * keyboard events (AppleM68Buttons publishes the same usage pair).
  */
-class SweetHIDButtons : public IOHIDEventService {
-	OSDeclareDefaultStructors(SweetHIDButtons);
+class NamiHIDButtons : public IOHIDEventService {
+	OSDeclareDefaultStructors(NamiHIDButtons);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void key(UInt32 usage, bool down);
@@ -345,7 +349,7 @@ private:
 	UInt32 fTestSecs;
 	UInt32 fTestCount;
 };
-OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+OSDefineMetaClassAndStructors(NamiHIDButtons, IOHIDEventService);
 
 /*
  * Touch screen: digitizer collection events with finger children,
@@ -361,13 +365,13 @@ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
  * app-switcher gesture.
  */
 #define SWEET_TOUCH_EDGE_PX 48
-extern "C" int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+/* sweet_display_fit_* provided by nami_display.h */
 
 /* Touch reports panel pixels; sunfish's panel is 1080x2340 (SWEET.h). */
 #define SWEET_PANEL_W 1080
 #define SWEET_PANEL_H 2340
-class SweetHIDTouch : public IOHIDEventService {
-	OSDeclareDefaultStructors(SweetHIDTouch);
+class NamiHIDTouch : public IOHIDEventService {
+	OSDeclareDefaultStructors(NamiHIDTouch);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void touch(int finger, bool down, int x, int y, uint64_t stamp = 0);
@@ -384,19 +388,19 @@ private:
 	IOFixed fX[SWEET_TOUCH_FINGERS];
 	IOFixed fY[SWEET_TOUCH_FINGERS];
 };
-OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+OSDefineMetaClassAndStructors(NamiHIDTouch, IOHIDEventService);
 
-static SweetHIDButtons *gSweetButtons;
-static SweetHIDTouch *gSweetTouch;
+static NamiHIDButtons *gSweetButtons;
+static NamiHIDTouch *gSweetTouch;
 
 bool
-SweetHIDButtons::start(IOService *provider)
+NamiHIDButtons::start(IOService *provider)
 {
 	if (!IOHIDEventService::start(provider)) {
 		return false;
 	}
 	if (PE_parse_boot_argn("sweethidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
-		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
+		fTest = IOTimerEventSource::timerEventSource(this, &NamiHIDButtons::testFired);
 		if (fTest && _hidWorkLoop->addEventSource(fTest) == kIOReturnSuccess) {
 			fTest->setTimeoutMS(fTestSecs * 1000);
 		}
@@ -407,15 +411,13 @@ SweetHIDButtons::start(IOService *provider)
 	return true;
 }
 
-extern "C" void sweet_gpu_prewake(int why);       /* GPU-07: bsd/dev/sweet_gpu.c */
-
 void
-SweetHIDButtons::key(UInt32 usage, bool down)
+NamiHIDButtons::key(UInt32 usage, bool down)
 {
 	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
 
 	if (down) {
-		sweet_gpu_prewake(1);           /* GPU-07: power / volume / home: GMU out of slumber in parallel */
+		nami_gpu_prewake(1);            /* GPU-07: power / volume / home: GMU out of slumber in parallel */
 	}
 	if (event) {
 		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
@@ -426,9 +428,9 @@ SweetHIDButtons::key(UInt32 usage, bool down)
 }
 
 void
-SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
+NamiHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
 {
-	SweetHIDButtons *self = (SweetHIDButtons *)owner;
+	NamiHIDButtons *self = (NamiHIDButtons *)owner;
 
 	/*
 	 * Home (Menu) press, then the release 100 ms later; Setup's "Hello"
@@ -441,10 +443,10 @@ SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 }
 
-extern "C" void sweet_fb_logical_size(uint32_t *w, uint32_t *h);
+/* nami_display_logical_size provided by nami_display.h */
 
 bool
-SweetHIDTouch::start(IOService *provider)
+NamiHIDTouch::start(IOService *provider)
 {
 	fLock = IOLockAlloc();
 	if (!fLock || !IOHIDEventService::start(provider)) {
@@ -577,10 +579,7 @@ sweetTouchStat(IOLock *lock, const bool *fingersDown, int finger, bool was, bool
 	}
 }
 
-extern "C" void sweet_cpufreq_boost(int why);     /* 0970: bsd/dev/sweet_cpufreq.c */
-extern "C" void sweet_touch_trace_event(uint64_t irq, uint64_t hid);     /* 1107 */
-extern "C" uint32_t sweet_pace_trace;                                   /* 1114: SweetFramebuffer.cpp */
-extern "C" void sweet_pace_trace_touch(int finger, bool down, bool was, uint64_t now);
+/* nami_cpufreq_boost provided by nami_cpufreq.h */
 /* 1044: the newest two touch event times (IRQ time with sectouchx 0x1), for SweetFramebuffer's touch -> latch */
 extern "C" volatile uint64_t sweet_hid_touch_abs[2];
 volatile uint64_t sweet_hid_touch_abs[2];
@@ -590,7 +589,7 @@ extern "C" volatile uint64_t sweet_hid_swipe_abs;       /* GPU-42: when a finger
 volatile uint64_t sweet_hid_swipe_abs;
 
 void
-SweetHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
+NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 {
 	uint64_t now = stamp ? stamp : mach_absolute_time();
 	if (now != sweet_hid_touch_abs[0]) {
@@ -598,8 +597,8 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 		sweet_hid_touch_abs[0] = now;
 	}
 	if (down) {
-		sweet_gpu_prewake(0);           /* GPU-07: GMU out of slumber while the panel wakes */
-		sweet_cpufreq_boost(0);         /* 0970: touch boost (w boost 1 / sweetgov) */
+		nami_gpu_prewake(0);            /* GPU-07: GMU out of slumber while the panel wakes */
+		nami_cpufreq_boost(0);          /* 0970: touch boost (w boost 1 / sweetgov) */
 	}
 	IOHIDEvent *collection;
 	bool any = false;
@@ -643,7 +642,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 		ny = (IOFixed)(fy < 0 ? 0 : (fy > 0xffff ? 0xffff : fy));
 	} else {
 		uint32_t lw = 0, lh = 0;
-		sweet_fb_logical_size(&lw, &lh);
+		nami_display_logical_size(&lw, &lh);
 		int effW = lw >= 320u ? (int)lw : fLogicalW;
 		int effH = lh >= 480u ? (int)lh : fLogicalH;
 		int effOffX = (effW - SWEET_PANEL_W) / 2;
@@ -722,7 +721,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
 	IOLockUnlock(fLock);
 	if (__improbable(sweet_pace_trace & 4)) {
-		sweet_pace_trace_touch(finger, down, was, now);         /* 1114: touch state / move intervals for SWEET PACE */
+		nami_display_pace_trace_touch(finger, down, was, now);  /* 1114: touch state / move intervals for SWEET PACE */
 	}
 
 	if (was != down) {
@@ -732,7 +731,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	uint64_t t1 = mach_absolute_time();
 	dispatchEvent(collection);
 	uint64_t t2 = mach_absolute_time();
-	sweet_touch_trace_event(now, t2);       /* 1107: SweetFramebuffer.cpp, touch -> latch stages */
+	nami_display_touch_trace_event(now, t2); /* 1107: SweetFramebuffer.cpp, touch -> latch stages */
 	uint32_t dispUs = sweetTouchUs(t2 - t1);
 	collection->release();
 	sweetTouchStat(fLock, fDown, finger, was, down, moved, now, x, y, dispUs);
@@ -848,7 +847,7 @@ static struct {
 #define SWEET_MOTION_SPU_TRANSPORT 0x100
 #define SWEET_MOTION_INITIAL_EVENTS 0x200
 static uint32_t gSweetMotionMask = 0x77;
-static IOLock *gSweetReadLock;          /* SweetHIDSensor::logRead */
+static IOLock *gSweetReadLock;          /* NamiHIDSensor::logRead */
 static bool gSweetMotionMaskRead;
 
 extern "C" uint32_t
@@ -1055,8 +1054,8 @@ sweet_als_xyz(const struct sweet_motion_sample *s, int64_t lux_q16,
 	*cct_out = cct;
 }
 
-class SweetHIDSensor : public IOHIDEventService {
-	OSDeclareDefaultStructors(SweetHIDSensor);
+class NamiHIDSensor : public IOHIDEventService {
+	OSDeclareDefaultStructors(NamiHIDSensor);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -1109,28 +1108,28 @@ private:
 	uint64_t        fLastDispatch;          /* 1520: last real ALS dispatch time (abstime) */
 	bool            fHasReal, fWakePending;
 };
-OSDefineMetaClassAndStructors(SweetHIDSensor, IOHIDEventService);
+OSDefineMetaClassAndStructors(NamiHIDSensor, IOHIDEventService);
 
 #define SWEET_SENSOR_CLASS(cls, idx)                                                    \
-	class cls : public SweetHIDSensor {                                             \
+	class cls : public NamiHIDSensor {                                             \
 	        OSDeclareDefaultStructors(cls);                                         \
 	protected:                                                                      \
 	        virtual int sensorIndex() APPLE_KEXT_OVERRIDE { return idx; }           \
 	};                                                                              \
-	OSDefineMetaClassAndStructors(cls, SweetHIDSensor)
+	OSDefineMetaClassAndStructors(cls, NamiHIDSensor)
 
-SWEET_SENSOR_CLASS(SweetHIDAccel, SWEET_SENSOR_ACCEL);
-SWEET_SENSOR_CLASS(SweetHIDGyro, SWEET_SENSOR_GYRO);
-SWEET_SENSOR_CLASS(SweetHIDALS, SWEET_SENSOR_ALS);
-SWEET_SENSOR_CLASS(SweetHIDProx, SWEET_SENSOR_PROX);
-SWEET_SENSOR_CLASS(SweetHIDCompass, SWEET_SENSOR_COMPASS);
-SWEET_SENSOR_CLASS(SweetHIDPressure, SWEET_SENSOR_PRESSURE);
-SWEET_SENSOR_CLASS(SweetHIDOrientation, SWEET_SENSOR_ORIENT);
+SWEET_SENSOR_CLASS(NamiHIDAccel, SWEET_SENSOR_ACCEL);
+SWEET_SENSOR_CLASS(NamiHIDGyro, SWEET_SENSOR_GYRO);
+SWEET_SENSOR_CLASS(NamiHIDALS, SWEET_SENSOR_ALS);
+SWEET_SENSOR_CLASS(NamiHIDProx, SWEET_SENSOR_PROX);
+SWEET_SENSOR_CLASS(NamiHIDCompass, SWEET_SENSOR_COMPASS);
+SWEET_SENSOR_CLASS(NamiHIDPressure, SWEET_SENSOR_PRESSURE);
+SWEET_SENSOR_CLASS(NamiHIDOrientation, SWEET_SENSOR_ORIENT);
 
-static SweetHIDSensor *gSweetSensors[SWEET_SENSOR_COUNT];
+static NamiHIDSensor *gSweetSensors[SWEET_SENSOR_COUNT];
 
 bool
-SweetHIDSensor::start(IOService *provider)
+NamiHIDSensor::start(IOService *provider)
 {
 	int i = sensorIndex();
 	const SweetSensorInfo *info = &gSweetSensorInfo[i];
@@ -1153,7 +1152,7 @@ SweetHIDSensor::start(IOService *provider)
 	fInterval = info->interval;
 	if (i == SWEET_SENSOR_ALS) {
 		PE_parse_boot_argn("sweetalsthrottle", &sweet_als_throttle, sizeof(sweet_als_throttle));
-		fInitTimer = IOTimerEventSource::timerEventSource(this, &SweetHIDSensor::initialFired);
+		fInitTimer = IOTimerEventSource::timerEventSource(this, &NamiHIDSensor::initialFired);
 		if (fInitTimer && _hidWorkLoop->addEventSource(fInitTimer) != kIOReturnSuccess) {
 			OSSafeReleaseNULL(fInitTimer);
 		}
@@ -1177,7 +1176,7 @@ SweetHIDSensor::start(IOService *provider)
 }
 
 void
-SweetHIDSensor::free(void)
+NamiHIDSensor::free(void)
 {
 	if (fInitTimer) {
 		fInitTimer->cancelTimeout();
@@ -1196,7 +1195,7 @@ SweetHIDSensor::free(void)
 }
 
 IOReturn
-SweetHIDSensor::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+NamiHIDSensor::newUserClient(task_t owningTask, void *securityID, UInt32 type,
     OSDictionary *properties, IOUserClient **handler)
 {
 	char who[32] = "?";
@@ -1209,7 +1208,7 @@ SweetHIDSensor::newUserClient(task_t owningTask, void *securityID, UInt32 type,
 }
 
 bool
-SweetHIDSensor::open(IOService *client, IOOptionBits options, void *context, Action action)
+NamiHIDSensor::open(IOService *client, IOOptionBits options, void *context, Action action)
 {
 	char who[32] = "?";
 	proc_selfname(who, sizeof(who));
@@ -1224,13 +1223,13 @@ SweetHIDSensor::open(IOService *client, IOOptionBits options, void *context, Act
 	IOLog("SWEET MOTION: %s opened by pid %d (%s) options 0x%x -> %d, %u clients\n",
 	    gSweetSensorInfo[sensorIndex()].name, proc_selfpid(), who, (unsigned)options, ok, fClients);
 	if (ok) {
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return ok;
 }
 
 void
-SweetHIDSensor::close(IOService *forClient, IOOptionBits options)
+NamiHIDSensor::close(IOService *forClient, IOOptionBits options)
 {
 	char who[32] = "?";
 	proc_selfname(who, sizeof(who));
@@ -1240,7 +1239,7 @@ SweetHIDSensor::close(IOService *forClient, IOOptionBits options)
 	IOLog("SWEET MOTION: %s closed by pid %d (%s), %u clients\n", gSweetSensorInfo[sensorIndex()].name,
 	    proc_selfpid(), who, fClients);
 	IOHIDEventService::close(forClient, options);
-	sweet_sensors_wake();
+	nami_sensors_wake();
 }
 
 static void
@@ -1279,7 +1278,7 @@ sweetFormat(OSObject *o, char *buf, size_t len)
 }
 
 void
-SweetHIDSensor::logProperty(const OSSymbol *key, OSObject *value, int pid, const char *who)
+NamiHIDSensor::logProperty(const OSSymbol *key, OSObject *value, int pid, const char *who)
 {
 	char text[200];
 	sweetFormat(value, text, sizeof(text));
@@ -1300,7 +1299,7 @@ SweetHIDSensor::logProperty(const OSSymbol *key, OSObject *value, int pid, const
 }
 
 IOReturn
-SweetHIDSensor::setProperties(OSObject *properties)
+NamiHIDSensor::setProperties(OSObject *properties)
 {
 	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 	char who[32] = "?";
@@ -1360,7 +1359,7 @@ SweetHIDSensor::setProperties(OSObject *properties)
 		keepAliveArm();         /* 1099 */
 	}
 	if (armKeep || wakeArm || batchChanged) {
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return kIOReturnSuccess;
 }
@@ -1374,7 +1373,7 @@ SweetHIDSensor::setProperties(OSObject *properties)
  * keep-alive". Stops for good at the first real sample.
  */
 void
-SweetHIDSensor::keepAliveArm(void)
+NamiHIDSensor::keepAliveArm(void)
 {
 	if (sensorIndex() != SWEET_SENSOR_ALS || !(sweet_bl_fix & 4) || fReal != 0 || fInitTimer == NULL) {
 		return;
@@ -1387,7 +1386,7 @@ SweetHIDSensor::keepAliveArm(void)
 }
 
 IOHIDEvent *
-SweetHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options)
+NamiHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options)
 {
 	IOHIDEvent *event = NULL;
 	char who[32] = "?";
@@ -1420,7 +1419,7 @@ SweetHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IO
  * portrait (Android-frame float bits, as sensd would write them).
  */
 IOHIDEvent *
-SweetHIDSensor::initialEvent()
+NamiHIDSensor::initialEvent()
 {
 	static const uint32_t v[SWEET_SENSOR_COUNT][4] = {
 		{ 0, 0x411ce80a /* 9.80665 */, 0, 0 }, { 0, 0, 0, 0 }, { 0x42c80000 /* 100 */, 0, 0, 0 }, { 0, 0, 0, 0 },
@@ -1435,20 +1434,25 @@ SweetHIDSensor::initialEvent()
 }
 
 void
-SweetHIDSensor::publishALSProps(void)
+NamiHIDSensor::publishALSProps(void)
 {
 	if (sensorIndex() != SWEET_SENSOR_ALS) {
 		return;
 	}
-	setProperty("Placement", 0ULL, 32);
+	/* DSP-20: 24C69 CoreBrightness (AABC::ALS::isFront & CBColorFilter::isFrontALS:) treats Placement 1 as front, 2 as rear (0 fails isFront and trips isRearALS). */
+	setProperty("Placement", 1ULL, 32);
 	setProperty("Orientation", 1ULL, 32);
 	if (sweet_bl_fix & 32) {
 		setProperty("crgb", 1ULL, 32);
+		setProperty("ColorSupport", kOSBooleanTrue);
 		setProperty("ALSSensorType", 8ULL, 32);
-		IOLog("SWEET MOTION: als True Tone properties published (crgb=1, ALSSensorType=8)\n");
+		IOLog("SWEET MOTION: als True Tone properties published (Placement=1, crgb=1, ColorSupport=true, ALSSensorType=8)\n");
 	} else {
 		if (getProperty("crgb") != NULL) {
 			removeProperty("crgb");
+		}
+		if (getProperty("ColorSupport") != NULL) {
+			removeProperty("ColorSupport");
 		}
 		if (getProperty("ALSSensorType") != NULL) {
 			removeProperty("ALSSensorType");
@@ -1457,9 +1461,9 @@ SweetHIDSensor::publishALSProps(void)
 }
 
 void
-SweetHIDSensor::initialFired(OSObject *owner, IOTimerEventSource *sender __unused)
+NamiHIDSensor::initialFired(OSObject *owner, IOTimerEventSource *sender __unused)
 {
-	SweetHIDSensor *self = (SweetHIDSensor *)owner;
+	NamiHIDSensor *self = (NamiHIDSensor *)owner;
 	if (self->sensorIndex() == SWEET_SENSOR_ALS && (sweet_bl_fix & 16)) {
 		struct sweet_motion_sample cached;
 		bool wake_real = false;
@@ -1510,7 +1514,7 @@ static struct {
 static uint32_t gSweetReadCount;
 
 void
-SweetHIDSensor::logRead(const char *key, bool found) const
+NamiHIDSensor::logRead(const char *key, bool found) const
 {
 	int pid = proc_selfpid();
 	if (pid <= 0 || !gSweetReadLock) {
@@ -1539,13 +1543,13 @@ SweetHIDSensor::logRead(const char *key, bool found) const
 		char who[32] = "?";
 		proc_selfname(who, sizeof(who));
 		IOLog("SWEET MOTION: %s property read %s: %s (pid %d %s)\n",
-		    gSweetSensorInfo[const_cast<SweetHIDSensor *>(this)->sensorIndex()].name, key,
+		    gSweetSensorInfo[const_cast<NamiHIDSensor *>(this)->sensorIndex()].name, key,
 		    found ? "present" : "ABSENT", pid, who);
 	}
 }
 
 OSPtr<OSObject>
-SweetHIDSensor::copyProperty(const char *aKey) const
+NamiHIDSensor::copyProperty(const char *aKey) const
 {
 	OSPtr<OSObject> obj = IOHIDEventService::copyProperty(aKey);
 	if (aKey) {
@@ -1555,14 +1559,14 @@ SweetHIDSensor::copyProperty(const char *aKey) const
 }
 
 bool
-SweetHIDSensor::serializeProperties(OSSerialize *s) const
+NamiHIDSensor::serializeProperties(OSSerialize *s) const
 {
 	logRead("(all properties)", true);
 	return IOHIDEventService::serializeProperties(s);
 }
 
 void
-SweetHIDSensor::relog()
+NamiHIDSensor::relog()
 {
 	IOLockLock(fLock);
 	fSeen->flushCollection();
@@ -1653,7 +1657,7 @@ sweet_spu_get_stats(struct sweet_spu_stats *out)
 }
 
 int
-SweetHIDSensor::post(const struct sweet_motion_sample *s, IOHIDEvent **built)
+NamiHIDSensor::post(const struct sweet_motion_sample *s, IOHIDEvent **built)
 {
 	int i = sensorIndex();
 	uint64_t now = mach_absolute_time(), ts = s->ts_mach, max_age;
@@ -1833,7 +1837,7 @@ SweetHIDSensor::post(const struct sweet_motion_sample *s, IOHIDEvent **built)
 }
 
 int
-SweetHIDSensor::status(char *buf, int len)
+NamiHIDSensor::status(char *buf, int len)
 {
 	const SweetSensorInfo *info = &gSweetSensorInfo[sensorIndex()];
 	return snprintf(buf, len, "%-11s page 0x%04x usage 0x%02x clients %u ReportInterval %u us%s Batch %u us FIFO %u events %llu%s\n",
@@ -1843,7 +1847,7 @@ SweetHIDSensor::status(char *buf, int len)
 }
 
 void
-SweetHIDSensor::want(struct sweet_motion_want *w)
+NamiHIDSensor::want(struct sweet_motion_want *w)
 {
 	int i = sensorIndex();
 	w->present |= 1u << i;
@@ -1853,7 +1857,7 @@ SweetHIDSensor::want(struct sweet_motion_want *w)
 }
 
 void
-SweetHIDSensor::batch(struct sweet_motion_batch *b)
+NamiHIDSensor::batch(struct sweet_motion_batch *b)
 {
 	int i = sensorIndex();
 	IOLockLock(fLock);
@@ -1991,8 +1995,8 @@ sweet_hid_sensor_knobs_print(void)
 
 /* ---- 1511: AppleVendorMotion (0xff0c) DeviceMotion {4} / DeviceMotion10 {8} ---- */
 
-class SweetHIDDeviceMotionBase : public IOHIDEventService {
-	OSDeclareDefaultStructors(SweetHIDDeviceMotionBase);
+class NamiHIDDeviceMotionBase : public IOHIDEventService {
+	OSDeclareDefaultStructors(NamiHIDDeviceMotionBase);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual bool open(IOService *forClient, IOOptionBits options, void *context, Action action) APPLE_KEXT_OVERRIDE;
@@ -2020,30 +2024,30 @@ private:
 	uint64_t    fLastTs;
 	uint64_t    fEvents;
 };
-OSDefineMetaClassAndStructors(SweetHIDDeviceMotionBase, IOHIDEventService);
+OSDefineMetaClassAndStructors(NamiHIDDeviceMotionBase, IOHIDEventService);
 
-class SweetHIDDeviceMotion : public SweetHIDDeviceMotionBase {
-	OSDeclareDefaultStructors(SweetHIDDeviceMotion);
+class NamiHIDDeviceMotion : public NamiHIDDeviceMotionBase {
+	OSDeclareDefaultStructors(NamiHIDDeviceMotion);
 protected:
 	virtual int dmSlot() APPLE_KEXT_OVERRIDE { return 0; }
 	virtual UInt32 dmUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_AppleVendorMotion_DeviceMotion; }
 	virtual const char *dmName() APPLE_KEXT_OVERRIDE { return "devmotion"; }
 };
-OSDefineMetaClassAndStructors(SweetHIDDeviceMotion, SweetHIDDeviceMotionBase);
+OSDefineMetaClassAndStructors(NamiHIDDeviceMotion, NamiHIDDeviceMotionBase);
 
-class SweetHIDDeviceMotion10 : public SweetHIDDeviceMotionBase {
-	OSDeclareDefaultStructors(SweetHIDDeviceMotion10);
+class NamiHIDDeviceMotion10 : public NamiHIDDeviceMotionBase {
+	OSDeclareDefaultStructors(NamiHIDDeviceMotion10);
 protected:
 	virtual int dmSlot() APPLE_KEXT_OVERRIDE { return 1; }
 	virtual UInt32 dmUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_AppleVendorMotion_DeviceMotion10; }
 	virtual const char *dmName() APPLE_KEXT_OVERRIDE { return "devmotion10"; }
 };
-OSDefineMetaClassAndStructors(SweetHIDDeviceMotion10, SweetHIDDeviceMotionBase);
+OSDefineMetaClassAndStructors(NamiHIDDeviceMotion10, NamiHIDDeviceMotionBase);
 
-static SweetHIDDeviceMotionBase *gSweetDM[2];
+static NamiHIDDeviceMotionBase *gSweetDM[2];
 
 bool
-SweetHIDDeviceMotionBase::start(IOService *provider)
+NamiHIDDeviceMotionBase::start(IOService *provider)
 {
 	if (sweet_motion_mask() == 0) {
 		return false;
@@ -2064,32 +2068,32 @@ SweetHIDDeviceMotionBase::start(IOService *provider)
 }
 
 bool
-SweetHIDDeviceMotionBase::open(IOService *forClient, IOOptionBits options, void *context, Action action)
+NamiHIDDeviceMotionBase::open(IOService *forClient, IOOptionBits options, void *context, Action action)
 {
 	bool ok = IOHIDEventService::open(forClient, options, context, action);
 	if (ok) {
 		IOLockLock(fLock);
 		fClients++;
 		IOLockUnlock(fLock);
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return ok;
 }
 
 void
-SweetHIDDeviceMotionBase::close(IOService *forClient, IOOptionBits options)
+NamiHIDDeviceMotionBase::close(IOService *forClient, IOOptionBits options)
 {
 	IOLockLock(fLock);
 	if (fClients > 0) {
 		fClients--;
 	}
 	IOLockUnlock(fLock);
-	sweet_sensors_wake();
+	nami_sensors_wake();
 	IOHIDEventService::close(forClient, options);
 }
 
 IOReturn
-SweetHIDDeviceMotionBase::setProperties(OSObject *properties)
+NamiHIDDeviceMotionBase::setProperties(OSObject *properties)
 {
 	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 	if (!dict) {
@@ -2130,13 +2134,13 @@ SweetHIDDeviceMotionBase::setProperties(OSObject *properties)
 	IOLockUnlock(fLock);
 	it->release();
 	if (wake) {
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return kIOReturnSuccess;
 }
 
 IOHIDEvent *
-SweetHIDDeviceMotionBase::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
+NamiHIDDeviceMotionBase::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
 {
 	IOHIDEvent *ev = NULL;
 	IOLockLock(fLock);
@@ -2149,7 +2153,7 @@ SweetHIDDeviceMotionBase::copyEvent(IOHIDEventType type, IOHIDEvent *matching __
 }
 
 bool
-SweetHIDDeviceMotionBase::isWanted(uint32_t *ivl_out, uint32_t *batch_out)
+NamiHIDDeviceMotionBase::isWanted(uint32_t *ivl_out, uint32_t *batch_out)
 {
 	bool on = false;
 	uint32_t ivl = 20000u;
@@ -2181,7 +2185,7 @@ SweetHIDDeviceMotionBase::isWanted(uint32_t *ivl_out, uint32_t *batch_out)
 }
 
 void
-SweetHIDDeviceMotionBase::postReport(uint64_t ts, const uint8_t *report, uint32_t len)
+NamiHIDDeviceMotionBase::postReport(uint64_t ts, const uint8_t *report, uint32_t len)
 {
 	uint64_t now = mach_absolute_time();
 	IOLockLock(fLock);

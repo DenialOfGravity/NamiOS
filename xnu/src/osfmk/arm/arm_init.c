@@ -365,6 +365,8 @@ arm_init(
 	const_boot_args = *args;
 	BootArgs = args = &const_boot_args;
 
+	sweet_early_init(args);
+
 #if APPLEVIRTUALPLATFORM
 	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
 #endif /* APPLEVIRTUALPLATFORM */

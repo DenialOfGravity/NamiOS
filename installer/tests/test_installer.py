@@ -1,4 +1,4 @@
-"""Comprehensive host test suite for the ios27-redfin installer (Web UI + CLI + codecs + safety guards).
+"""Comprehensive host test suite for the NamiOS installer (Web UI + CLI + codecs + safety guards).
 
 All tests run 100% locally in temporary directories using synthetic fixtures or mocked subprocesses;
 nothing here touches a physical Pixel 5 or commits any proprietary files.
@@ -30,15 +30,21 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from installer import InstallerError  # noqa: E402
-from installer.builder import build_boot_image  # noqa: E402
+from installer.builder import (  # noqa: E402
+    _record_fixed_tree_manifest,
+    _seed_ios27_var_and_prefs,
+    build_boot_image,
+)
 from installer.catalog import (  # noqa: E402
     BOOT_PARTITION_SIZE,
     GPU_BOOT_FW_FILES,
     IOS_BUILD,
     build_cmdline,
 )
-from installer.cli import main as cli_main  # noqa: E402
+from installer.cli import build_parser, main as cli_main  # noqa: E402
 from installer.device import (  # noqa: E402
+    _twrp_gzip_dd_cmd,
+    _verify_twrp_chunk,
     flash_device,
     probe_device,
     pull_from_device,
@@ -51,7 +57,7 @@ from installer.oss_pack import (  # noqa: E402
     sha256_file,
 )
 from installer.scanner import scan_inputs  # noqa: E402
-from installer.server import create_server  # noqa: E402
+from installer.server import DEFAULT_PORT, create_server  # noqa: E402
 from installer.sparse import (  # noqa: E402
     FBPK_ENTRY_FMT,
     FBPK_HEADER_FMT,
@@ -128,11 +134,11 @@ def _make_fake_factory_zip(path: Path) -> Path:
 
 def _make_fake_oss_tar(path: Path, tamper: bool = False) -> Path:
     with tempfile.TemporaryDirectory() as td:
-        root = Path(td) / "ios27-redfin-oss"
+        root = Path(td) / "namios-oss"
         files_spec = {
-            "kernel/kernel.development.sweet": b"FAKEKERN" * 64,
+            "kernel/kernel.development.nami": b"FAKEKERN" * 64,
             "shim/shim-Image.lz4": b"\x04\x22\x4d\x18" + b"\x00" * 64,
-            "rootfs/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal": b"HM" * 32,
+            "rootfs/System/Library/Extensions/NamiMetal.bundle/NamiMetal": b"HM" * 32,
             "rootfs/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver/RedwoodAudio": b"RA" * 32,
             "rootfs/private/var/local/bin/dash": b"DASH" * 16,
         }
@@ -147,7 +153,7 @@ def _make_fake_oss_tar(path: Path, tamper: bool = False) -> Path:
             manifest_files[rel] = {"sha256": h, "size": len(content), "mode": "0o755"}
         manifest = {
             "schema": 1,
-            "name": "ios27-redfin-oss",
+            "name": "namios-oss",
             "version": "0.1.0",
             "git_sha": "deadbeef01",
             "proprietary_files_included": False,
@@ -155,7 +161,7 @@ def _make_fake_oss_tar(path: Path, tamper: bool = False) -> Path:
         }
         (root / OSS_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
         with tarfile.open(path, "w:gz") as tf:
-            tf.add(root, arcname="ios27-redfin-oss")
+            tf.add(root, arcname="namios-oss")
     return path
 
 
@@ -315,10 +321,10 @@ def test_proprietary_denylist_blocks_apple_and_firmware():
 
     # Clean OSS paths pass
     for ok in (
-        "kernel/kernel.development.sweet",
+        "kernel/kernel.development.nami",
         "shim/shim-Image.lz4",
-        "rootfs/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal",
-        "rootfs/private/var/local/bin/sweetctl",
+        "rootfs/System/Library/Extensions/NamiMetal.bundle/NamiMetal",
+        "rootfs/private/var/local/bin/namictl",
         "host/pacstrip",
     ):
         assert_non_proprietary_path(ok)
@@ -334,7 +340,7 @@ def test_scanner_classifies_all_slots(tmp_path: Path):
     _make_fake_ipsw(inp / "iPhone14,6_27.3_24C69_Restore.ipsw", ["iPhone14,6"], IOS_BUILD, "d49ap")
     _make_fake_ipsw(inp / "iPhone16,1_27.3_24C69_Restore.ipsw", ["iPhone16,1"], IOS_BUILD, "d83ap")
     _make_fake_factory_zip(inp / "redfin-up1a.231105.001.b2-factory-deadbeef.zip")
-    _make_fake_oss_tar(inp / "ios27-redfin-oss-test.tar.gz")
+    _make_fake_oss_tar(inp / "namios-oss-test.tar.gz")
     (inp / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host\n", encoding="utf-8")
     (inp / "twrp-3.7.0_11-0-redfin.img").write_bytes(b"ANDROID!" + b"\x00" * 4096)
 
@@ -359,7 +365,7 @@ def test_scanner_classifies_all_slots(tmp_path: Path):
 def test_oss_pack_sha_verification_and_tamper_detection(tmp_path: Path):
     good = _make_fake_oss_tar(tmp_path / "good.tar.gz", tamper=False)
     stage = resolve_oss_bundle([{"kind": "oss_tar", "path": str(good)}], work_dir=tmp_path / "w1", log=lambda _: None)
-    assert (stage / "kernel" / "kernel.development.sweet").is_file()
+    assert (stage / "kernel" / "kernel.development.nami").is_file()
 
     bad = _make_fake_oss_tar(tmp_path / "bad.tar.gz", tamper=True)
     with pytest.raises(InstallerError, match="SHA-256 mismatch"):
@@ -369,7 +375,7 @@ def test_oss_pack_sha_verification_and_tamper_detection(tmp_path: Path):
 # ---- 4. Real AVB boot.img build pipeline & TWRP ZIP packaging ----
 
 def test_build_boot_image_and_twrp_zip_end_to_end(tmp_path: Path):
-    kern = _make_minimal_macho_kernel(tmp_path / "kernel.development.sweet")
+    kern = _make_minimal_macho_kernel(tmp_path / "kernel.development.nami")
     shim = tmp_path / "shim-Image.lz4"
     shim.write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 1024)
     d421_adt = _make_minimal_d421ap_adt(tmp_path / "d421ap.adt")
@@ -400,6 +406,25 @@ def test_build_boot_image_and_twrp_zip_end_to_end(tmp_path: Path):
     info_r = subprocess.run([sys.executable, str(avbtool), "info_image", "--image", str(boot_out)], capture_output=True, text=True)
     assert info_r.returncode == 0, info_r.stderr
     assert "Partition Name:        boot" in info_r.stdout
+
+    # Verify /chosen/nami-board is embedded in the boot image's ADT
+    unpack_py = REPO_ROOT / "tools" / "agent" / "vendor" / "mkbootimg" / "unpack_bootimg.py"
+    unpack_dir = tmp_path / "boot-unpack"
+    subprocess.run([sys.executable, str(unpack_py), "--boot_img", str(boot_out), "--out", str(unpack_dir)], check=True, capture_output=True)
+    pay = (unpack_dir / "ramdisk").read_bytes()
+    assert pay[:8] == b"SWEETXNU"
+    adt_off, adt_size = struct.unpack_from("<2Q", pay, 0x20)
+    if str(REPO_ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import adt as adt_mod
+    adt_root, _ = adt_mod.parse(pay[adt_off : adt_off + adt_size])
+    chosen_node = next((c for c in adt_root.children if c.name == "chosen"), None)
+    assert chosen_node is not None
+    nb_node = next((c for c in chosen_node.children if c.name == "nami-board"), None)
+    assert nb_node is not None
+    assert nb_node.prop("codename") == b"redfin\0"
+    assert nb_node.prop("soc") == b"sm7250\0"
+    assert struct.unpack("<Q", nb_node.prop("apps_smmu"))[0] == 0x15000000
 
     # Build a synthetic 6 MiB rootfs with chunk_mib=2 (chunk 0 non-zero, chunk 1 all-zero, chunk 2 non-zero)
     rootfs = tmp_path / "rootfs.apfs.img"
@@ -456,7 +481,9 @@ def test_device_partition_safety_guards():
             validate_write_partition(bad)
 
 
-def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path):
+def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("installer.device.find_executable", lambda names: f"/mock/{names[0]}")
+
     def fake_twrp_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[bytes]:
         joined = " ".join(cmd)
         if "devices -l" in joined:
@@ -526,7 +553,7 @@ def test_web_ui_server_api_security_and_upload(tmp_path: Path):
         # 1. GET / injects session token
         html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
         assert state.token in html
-        assert "ios27-redfin Installer" in html
+        assert "NamiOS Installer" in html
 
         # 2. Static assets serve cleanly
         js = urllib.request.urlopen(f"{base}/assets/app.js").read().decode("utf-8")
@@ -598,3 +625,721 @@ def test_cli_guide_and_check_json(tmp_path: Path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["can_build"] is False
     assert "ipsw_main" in data["required_missing"]
+
+
+# ---- 8. INS-02 regression tests (fresh-install prefs, hmetal cache mode, chunk integrity, port) ----
+
+def test_ins02_seed_prefs_and_hmetal_cache_sticky_mode(tmp_path: Path):
+    root = tmp_path / "rootfs"
+    root.mkdir()
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text("", encoding="utf-8")
+
+    _seed_ios27_var_and_prefs(root, manifest, REPO_ROOT, None, log=lambda _: None)
+
+    va_plist = root / "private/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist"
+    assert va_plist.is_file()
+    assert plistlib.loads(va_plist.read_bytes())["BuiltInMicSelection"] == 1
+
+    cc_plist = root / "private/var/wireless/Library/Preferences/com.apple.commcenter.device_specific_nobackup.plist"
+    assert cc_plist.is_file()
+    assert plistlib.loads(cc_plist.read_bytes())["kPostponementTicket"] == {}
+
+    # Re-scanning private/var/local/hmetal must NOT clobber cache's sticky 01777 mode back to 0755!
+    hmetal_dir = root / "private/var/local/hmetal"
+    (hmetal_dir / "env").write_text("HM_SCALAR_ALU=1\n", encoding="utf-8")
+    _record_fixed_tree_manifest(hmetal_dir, root, manifest, uid=0, gid=0)
+
+    cache_entries = [
+        ln.split("\t")
+        for ln in manifest.read_text(encoding="utf-8").splitlines()
+        if ln.endswith("\tprivate/var/local/hmetal/cache")
+    ]
+    assert cache_entries, "expected manifest entry for private/var/local/hmetal/cache"
+    # The final manifest entry (which wins in mkapfs.py) must retain 01777 (0o41777 = S_IFDIR | 0o1777).
+    assert int(cache_entries[-1][0], 8) & 0o7777 == 0o1777
+
+
+def test_ins02_chunk_sha_verification_and_posix_pipe_error_detection(tmp_path: Path):
+    raw = b"APFS_CHUNK_PAYLOAD" * 4096
+    gz = gzip.compress(raw)
+    gz_sha = hashlib.sha256(gz).hexdigest()
+    raw_sha = hashlib.sha256(raw).hexdigest()
+
+    # Valid chunk passes
+    _verify_twrp_chunk(gz, idx_str="000", expected_raw_bytes=len(raw), expected_gz_sha=gz_sha, expected_raw_sha=raw_sha)
+
+    # Bad gz_sha fails
+    with pytest.raises(InstallerError, match="compressed SHA-256 mismatch"):
+        _verify_twrp_chunk(gz, idx_str="000", expected_raw_bytes=len(raw), expected_gz_sha="0" * 64, expected_raw_sha=raw_sha)
+
+    # Bad raw_sha fails
+    with pytest.raises(InstallerError, match="raw SHA-256 mismatch"):
+        _verify_twrp_chunk(gz, idx_str="000", expected_raw_bytes=len(raw), expected_gz_sha=gz_sha, expected_raw_sha="f" * 64)
+
+    # Corrupt gzip fails
+    bad_gz = gz[: len(gz) // 2]
+    with pytest.raises(InstallerError, match="gzip integrity"):
+        _verify_twrp_chunk(bad_gz, idx_str="000", expected_raw_bytes=len(raw), expected_gz_sha="", expected_raw_sha=raw_sha)
+
+    # POSIX /bin/sh pipeline catches gzip -dc failure without pipefail!
+    out_file = tmp_path / "target.img"
+    out_file.write_bytes(b"\x00" * (2 * 1024 * 1024))
+    cmd = _twrp_gzip_dd_cmd(str(out_file), "0")
+
+    ok_res = subprocess.run(["sh", "-c", cmd], input=gz, capture_output=True)
+    assert ok_res.returncode == 0, ok_res.stderr
+    assert out_file.read_bytes()[: len(raw)] == raw
+
+    bad_res = subprocess.run(["sh", "-c", cmd], input=bad_gz, capture_output=True)
+    assert bad_res.returncode != 0, "POSIX sh pipeline must fail when gzip -dc fails on truncated/corrupt input"
+
+
+def test_ins02_twrp_update_binary_verifies_chunk_shas(tmp_path: Path):
+    boot = tmp_path / "boot.img"
+    rootfs = tmp_path / "rootfs.apfs.img"
+    boot.write_bytes(b"ANDROID!" + b"\x00" * 4096)
+    rootfs.write_bytes(b"NXSB" + b"\x11" * (1024 * 1024 - 4))
+    zpath = tmp_path / "out.zip"
+    build_twrp_zip(boot, rootfs, zpath, partition_name="userdata", chunk_mib=1, log=lambda _: None)
+
+    with zipfile.ZipFile(zpath, "r") as zf:
+        ub = zf.read("META-INF/com/google/android/update-binary").decode("utf-8")
+    assert "GOT_GZ_SHA" in ub and "GOT_RAW_SHA" in ub and "GZ_RC" in ub
+    ub_path = tmp_path / "update-binary"
+    ub_path.write_text(ub, encoding="utf-8")
+    assert subprocess.run(["sh", "-n", str(ub_path)], capture_output=True).returncode == 0
+
+
+def test_ins02_default_port_avoids_sweetmon_8765():
+    assert DEFAULT_PORT == 8766
+    assert DEFAULT_PORT != 8765
+    args = build_parser().parse_args(["ui"])
+    assert args.port == 8766
+
+
+# ---- 9. SYS-10 Phase 2 tests (declarative device.toml packs, minimal cmdline, gen-board sync) ----
+
+
+def test_sys10_device_pack_and_minimal_cmdline(tmp_path: Path):
+    from installer.catalog import ACTIVE_DEVICE, list_device_profiles, load_device_profile
+
+    assert "redfin" in list_device_profiles()
+    assert ACTIVE_DEVICE.codename == "redfin"
+    assert ACTIVE_DEVICE.soc == "sm7250"
+    assert ACTIVE_DEVICE.gpu_chip_id == 0x06020000
+    assert len(ACTIVE_DEVICE.soc_addrs) >= 26
+
+    # Minimal cmdline shrinks 42+ flags down to 6 flags (8 with Touch ID), relying on nami_board_gen.h defaults
+    cl_min = build_cmdline(partition_name="ios27", enable_touchid=False, minimal=True)
+    assert cl_min == "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=ios27"
+    cl_min_tid = build_cmdline(partition_name="ios27", enable_touchid=True, minimal=True, extra_args=["sweetgpu=0"])
+    assert cl_min_tid.split() == [
+        "debug=12", "serial=1", "cpus=8", "keepsyms=1", "rd=ufsroot0", "ufsroot=ios27",
+        "sweettouchid=1", "sweetdsc=6", "sweetgpu=0",
+    ]
+
+    # Synthetic second device pack proves installer is device-agnostic
+    bramble_dir = tmp_path / "bramble"
+    bramble_dir.mkdir()
+    redfin_toml = (REPO_ROOT / "devices" / "redfin" / "device.toml").read_text(encoding="utf-8")
+    bramble_toml = redfin_toml.replace('codename = "redfin"', 'codename = "bramble"').replace(
+        'model = "Google Pixel 5"', 'model = "Google Pixel 4a (5G)"'
+    )
+    (bramble_dir / "device.toml").write_text(bramble_toml, encoding="utf-8")
+    assert list_device_profiles(tmp_path) == ["bramble"]
+    prof = load_device_profile("bramble", devices_dir=tmp_path)
+    assert prof.codename == "bramble"
+    assert prof.model == "Google Pixel 4a (5G)"
+    assert "ufsroot=userdata" in build_cmdline(device=prof, minimal=True)
+
+
+def test_sys10_gen_board_header_in_sync():
+    res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "tools" / "gen-board.py"), "redfin", "--check"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "gen-board: ok" in res.stdout
+
+
+def test_multi_device_starter_packs_and_twrp_guard(tmp_path: Path):
+    import json
+    import zipfile
+    from installer.catalog import list_device_profiles, load_device_profile
+    from installer.twrp import build_twrp_zip
+
+    profs = list_device_profiles()
+    for name in ("redfin", "bramble", "barbet", "sunfish", "flame"):
+        assert name in profs
+        p = load_device_profile(name)
+        assert p.codename == name
+        assert (p.status == "reference") if name == "redfin" else (p.status == "experimental" and p.fdt_first)
+
+    boot = tmp_path / "boot.img"
+    boot.write_bytes(b"ANDROID!" + b"\x00" * 4096)
+    rootfs = tmp_path / "root.apfs"
+    rootfs.write_bytes(b"\x00" * (1024 * 1024))
+    out_zip = tmp_path / "sunfish-twrp.zip"
+    build_twrp_zip(boot, rootfs, out_zip, device=load_device_profile("sunfish"), log=lambda _: None)
+    with zipfile.ZipFile(out_zip) as zf:
+        man = json.loads(zf.read("manifest.json"))
+        ub = zf.read("META-INF/com/google/android/update-binary").decode("utf-8")
+        assert man["device"] == "sunfish"
+        assert man["model"] == "Google Pixel 4a"
+        assert "Google Pixel 4a (sunfish)" in ub
+        assert '"$DEV_PROP" != "sunfish"' in ub
+        assert "redfin" not in ub
+
+
+# ---- 10. SYS-29 drop-in kext pipeline tests ----
+
+
+def _make_synthetic_kext(
+    path: Path,
+    *,
+    name: str = "mock_drv",
+    version: str = "1.2.3",
+    kpi_abi: int = 1,
+    undef_symbol: str | None = None,
+) -> Path:
+    """Create a minimal valid ARM64 Mach-O relocatable .kext with NAMI_KEXT_META."""
+    import importlib.util
+
+    link_py = REPO_ROOT / "tools" / "nami-kext-link.py"
+    spec = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+    assert spec and spec.loader
+    nkl = sys.modules.get("nami_kext_link") or importlib.util.module_from_spec(spec)
+    if "nami_kext_link" not in sys.modules:
+        sys.modules["nami_kext_link"] = nkl
+        spec.loader.exec_module(nkl)
+
+    text_bytes = struct.pack("<2I", 0x94000000 if undef_symbol else 0xD503201F, 0xD65F03C0)
+    meta_blob = struct.pack(
+        nkl.META_FMT,
+        nkl.NAMI_KEXT_MAGIC,
+        nkl.NAMI_KEXT_META_VERSION,
+        kpi_abi,
+        0,
+        0,
+        nkl._encode_fixed_cstr(name, nkl.NAMI_KEXT_NAME_MAX),
+        nkl._encode_fixed_cstr(version, nkl.NAMI_KEXT_VERSION_MAX),
+    )
+
+    nsects = 2
+    seg_cmd_size = 72 + 80 * nsects
+    symtab_cmd_size = 24
+    sizeofcmds = seg_cmd_size + symtab_cmd_size
+    data_start = 32 + sizeofcmds
+
+    text_off = data_start
+    meta_off = text_off + len(text_bytes)
+    reloc_off = meta_off + len(meta_blob)
+
+    relocs = bytearray()
+    nreloc = 0
+    syms = []
+    if undef_symbol:
+        word = (0 & 0xFFFFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (nkl.ARM64_RELOC_BRANCH26 << 28)
+        relocs += struct.pack("<II", 0, word)
+        nreloc = 1
+        syms.append((undef_symbol, nkl.N_EXT | nkl.N_UNDF, 0, 0, 0))
+
+    strtab = bytearray(b"\x00")
+    symtab = bytearray()
+    for sname, n_type, n_sect, n_desc, n_value in syms:
+        strx = len(strtab)
+        strtab += sname.encode("utf-8") + b"\x00"
+        symtab += struct.pack("<IBBHQ", strx, n_type, n_sect, n_desc, n_value)
+
+    symoff = reloc_off + len(relocs)
+    stroff = symoff + len(symtab)
+
+    hdr = struct.pack("<8I", nkl.MH_MAGIC_64, nkl.CPU_TYPE_ARM64, 0, 1, 2, sizeofcmds, 0, 0)
+    seg_cmd = struct.pack(
+        "<II16sQQQQIIII",
+        nkl.LC_SEGMENT_64,
+        seg_cmd_size,
+        b"",
+        0,
+        len(text_bytes) + len(meta_blob),
+        data_start,
+        len(text_bytes) + len(meta_blob),
+        7,
+        7,
+        nsects,
+        0,
+    )
+    sect1 = struct.pack(
+        "<16s16sQQIIIIIIII",
+        b"__text".ljust(16, b"\x00"),
+        b"__TEXT".ljust(16, b"\x00"),
+        0,
+        len(text_bytes),
+        text_off,
+        2,
+        reloc_off if nreloc else 0,
+        nreloc,
+        0x80000400,
+        0,
+        0,
+        0,
+    )
+    sect2 = struct.pack(
+        "<16s16sQQIIIIIIII",
+        b"__nami_kext_meta".ljust(16, b"\x00"),
+        b"__DATA_CONST".ljust(16, b"\x00"),
+        len(text_bytes),
+        len(meta_blob),
+        meta_off,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    symtab_cmd = struct.pack("<IIIIII", nkl.LC_SYMTAB, symtab_cmd_size, symoff, len(syms), stroff, len(strtab))
+    path.write_bytes(hdr + seg_cmd + sect1 + sect2 + symtab_cmd + text_bytes + meta_blob + relocs + symtab + strtab)
+    return path
+
+
+def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path:
+    """Minimal ARM64 Mach-O kernel with __TEXT, LC_UNIXTHREAD, and LC_SYMTAB + ABI symbol."""
+    page = 0x4000
+    vmaddr = 0xFFFFFE0008000000
+    entry_pc = vmaddr + 0x1000
+    abi_va = vmaddr + 0x2000
+
+    syms = [
+        ("_nami_kext_kernel_kpi_abi_version", 0x0F, 1, 0, abi_va),
+        ("_printf", 0x0F, 1, 0, vmaddr + 0x1100),
+        ("_ml_io_map_unmappable", 0x0F, 1, 0, vmaddr + 0x1200),
+    ]
+    strtab = bytearray(b"\x00")
+    symtab = bytearray()
+    for name, n_type, n_sect, n_desc, n_value in syms:
+        strx = len(strtab)
+        strtab += name.encode("utf-8") + b"\x00"
+        symtab += struct.pack("<IBBHQ", strx, n_type, n_sect, n_desc, n_value)
+
+    symoff = page
+    stroff = symoff + len(symtab)
+
+    seg_cmd = struct.pack(
+        "<II16sQQQQIIII",
+        0x19,
+        72,
+        b"__TEXT".ljust(16, b"\x00"),
+        vmaddr,
+        page,
+        0,
+        page,
+        5,
+        5,
+        0,
+        0,
+    )
+    regs = [0] * 34
+    regs[32] = entry_pc
+    thread_cmd = struct.pack("<IIII", 0x5, 16 + 34 * 8, 6, 68) + struct.pack("<34Q", *regs)
+    symtab_cmd = struct.pack("<IIIIII", 0x02, 24, symoff, len(syms), stroff, len(strtab))
+    cmds = seg_cmd + thread_cmd + symtab_cmd
+    mach_hdr = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 3, len(cmds), 0, 0)
+
+    blob = bytearray(page)
+    blob[: len(mach_hdr)] = mach_hdr
+    blob[len(mach_hdr) : len(mach_hdr) + len(cmds)] = cmds
+    struct.pack_into("<I", blob, abi_va - vmaddr, kpi_abi)
+    path.write_bytes(bytes(blob) + bytes(symtab) + bytes(strtab))
+    return path
+
+
+def test_sys29_scanner_classifies_dropin_kexts(tmp_path: Path):
+    inp = tmp_path / "inputs"
+    inp.mkdir()
+    _make_synthetic_kext(inp / "mock_panel.kext", name="mock_panel", version="1.0.0", kpi_abi=1)
+    (inp / "corrupt.kext").write_bytes(b"NOT_A_MACHO")
+
+    report = scan_inputs(input_dir=inp, pf27_dir=tmp_path / "no-pf27", work_dir=tmp_path)
+    slots = {s["id"]: s for s in report["slots"]}
+    assert slots["kexts"]["status"] == "ready"
+    assert len(slots["kexts"]["artifacts"]) == 1
+    art = slots["kexts"]["artifacts"][0]
+    assert art["details"]["name"] == "mock_panel"
+    assert art["details"]["kpi_abi_version"] == 1
+    assert any(u["kind"] == "invalid_kext" for u in report["unrecognized"])
+
+
+def test_sys29_build_boot_image_with_kext_and_abi_rejection(tmp_path: Path):
+    kern = _make_minimal_macho_kernel_with_symtab(tmp_path / "kernel.development.nami", kpi_abi=1)
+    shim = tmp_path / "shim-Image.lz4"
+    shim.write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 1024)
+    d421_adt = _make_minimal_d421ap_adt(tmp_path / "d421ap.adt")
+    gpufw = tmp_path / "gpufw"
+    gpufw.mkdir()
+    for fn in GPU_BOOT_FW_FILES:
+        (gpufw / fn).write_bytes(b"FW" + fn.encode() + b"\x00" * 64)
+
+    good_kext = _make_synthetic_kext(tmp_path / "good.kext", name="good_drv", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
+    bad_abi_kext = _make_synthetic_kext(tmp_path / "bad_abi.kext", name="bad_abi", version="2.0.0", kpi_abi=99)
+    priv_kext = _make_synthetic_kext(tmp_path / "priv.kext", name="priv_drv", version="1.0.0", kpi_abi=1, undef_symbol="_ml_io_map_unmappable")
+
+    cmdline = build_cmdline("userdata", enable_touchid=False)
+
+    # 1. Valid drop-in kext bundles cleanly into boot.img with /chosen/memory-map/NamiKexts
+    boot_out = tmp_path / "boot-with-kext.img"
+    binfo = build_boot_image(
+        kernel_path=kern,
+        shim_lz4_path=shim,
+        d421ap_adt_path=d421_adt,
+        gpufw_dir=gpufw,
+        output_boot_img=boot_out,
+        cmdline=cmdline,
+        enable_touchid=False,
+        kext_paths=[good_kext],
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    assert boot_out.is_file()
+    assert len(binfo["kexts"]) == 1
+    assert binfo["kexts"][0]["name"] == "good_drv"
+
+    # Unpack boot.img ramdisk payload and confirm NAMIKEXT manifest + ADT NamiKexts entry exist
+    mkb_unpack = REPO_ROOT / "tools" / "agent" / "vendor" / "mkbootimg" / "unpack_bootimg.py"
+    unpacked = tmp_path / "unpacked"
+    subprocess.run(
+        [sys.executable, str(mkb_unpack), "--boot_img", str(boot_out), "--out", str(unpacked)],
+        check=True,
+        capture_output=True,
+    )
+    pay = (unpacked / "ramdisk").read_bytes()
+    assert pay[:8] == b"SWEETXNU"
+    adt_off, adt_sz = struct.unpack_from("<2Q", pay, 0x20)
+    assert b"NamiKexts" in pay[adt_off : adt_off + adt_sz]
+    assert b"NAMIKEXT" in pay
+
+    # 2. ABI-mismatched kext is rejected before mkpayload runs
+    with pytest.raises(InstallerError, match="KPI ABI mismatch"):
+        build_boot_image(
+            kernel_path=kern,
+            shim_lz4_path=shim,
+            d421ap_adt_path=d421_adt,
+            gpufw_dir=gpufw,
+            output_boot_img=tmp_path / "boot-bad-abi.img",
+            cmdline=cmdline,
+            enable_touchid=False,
+            kext_paths=[bad_abi_kext],
+            repo_root=REPO_ROOT,
+            log=lambda _: None,
+        )
+
+    # 3. Private XNU symbol kext is rejected before mkpayload runs
+    with pytest.raises(InstallerError, match="disallowed private kernel symbol"):
+        build_boot_image(
+            kernel_path=kern,
+            shim_lz4_path=shim,
+            d421ap_adt_path=d421_adt,
+            gpufw_dir=gpufw,
+            output_boot_img=tmp_path / "boot-priv.img",
+            cmdline=cmdline,
+            enable_touchid=False,
+            kext_paths=[priv_kext],
+            repo_root=REPO_ROOT,
+            log=lambda _: None,
+        )
+
+
+def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path):
+    from installer.oss_pack import find_staged_kext_sdk, find_staged_kexts, pack_oss_bundle
+
+    # Synthetic local PF27 tree with minimal OSS builds
+    pf = tmp_path / "pf27"
+    (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami")
+    (pf / "builds" / "shim" / "s1").mkdir(parents=True)
+    (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x00" * 64)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle" / "NamiMetal").write_bytes(b"HM")
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver").mkdir(parents=True)
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver" / "RedwoodAudio").write_bytes(b"RA")
+
+    kdir = tmp_path / "my-kexts"
+    kdir.mkdir()
+    _make_synthetic_kext(kdir / "sample_drv.kext", name="sample_drv", version="1.0.0", kpi_abi=1)
+
+    out_tar = tmp_path / "namios-oss-kexts.tar.gz"
+    res = pack_oss_bundle(
+        output_path=out_tar,
+        repo_root=REPO_ROOT,
+        pf27_dir=pf,
+        include_host_pacstrip=False,
+        kernel_override=kern,
+        kexts_dir=kdir,
+        include_kext_sdk=True,
+        log=lambda _: None,
+    )
+    assert out_tar.is_file()
+    assert res["file_count"] > 5
+
+    stage = resolve_oss_bundle(
+        [{"kind": "oss_tar", "path": str(out_tar)}],
+        work_dir=tmp_path / "stage",
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    staged_kexts = find_staged_kexts(stage)
+    assert [p.name for p in staged_kexts] == ["sample_drv.kext"]
+    sdk = find_staged_kext_sdk(stage)
+    assert sdk is not None
+    assert (sdk / "kpi-exports.txt").is_file()
+    assert (sdk / "include" / "nami" / "core" / "nami_kext.h").is_file()
+
+    # Verify CLI flags parse cleanly
+    args = build_parser().parse_args(["build", "--kexts", str(kdir), "--kext", str(kdir / "sample_drv.kext")])
+    assert args.kexts == str(kdir)
+    assert args.kext == [str(kdir / "sample_drv.kext")]
+    pargs = build_parser().parse_args(["pack-oss", "--generic-kernel", str(kern), "--kexts-dir", str(kdir), "--include-kext-sdk"])
+    assert pargs.include_kext_sdk is True
+    assert pargs.kexts_dir == str(kdir)
+
+
+def test_release_licenses_missing_file_is_refused(tmp_path: Path):
+    from installer.oss_pack import LICENSE_FILES, stage_licenses
+
+    repo = tmp_path / "repo"
+    for rel in LICENSE_FILES:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("text\n")
+    stage_licenses(tmp_path / "ok", repo, "abc")
+    for i, rel in enumerate(LICENSE_FILES):
+        (repo / rel).unlink()
+        with pytest.raises(InstallerError, match="licence file"):
+            stage_licenses(tmp_path / f"bad{i}", repo, "abc")
+        (repo / rel).write_text("text\n")
+
+
+def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
+    """SYS-31: reproducible OSS release pack -> SHA256SUMS + manifest -> installer --kexts consumption."""
+    import tarfile
+    from installer.oss_pack import (
+        find_staged_kernel,
+        find_staged_kexts,
+        pack_oss_release,
+        sha256_file,
+    )
+
+    pf = tmp_path / "pf27"
+    (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=1)
+    (pf / "builds" / "shim" / "s1").mkdir(parents=True)
+    (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 512)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle" / "NamiMetal").write_bytes(b"HM")
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver").mkdir(parents=True)
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver" / "RedwoodAudio").write_bytes(b"RA")
+
+    kdir = tmp_path / "redfin-kexts"
+    kdir.mkdir()
+    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
+    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="1.0.0", kpi_abi=1)
+
+    rel_dir = tmp_path / "release-v27.3"
+    manifest = pack_oss_release(
+        release_dir=rel_dir,
+        tag="v27.3-test",
+        device="redfin",
+        repo_root=REPO_ROOT,
+        pf27_dir=pf,
+        generic_kernel=kern,
+        kexts_dir=kdir,
+        include_host_pacstrip=False,
+        verify_driverless=True,
+        log=lambda _: None,
+    )
+    assert manifest["proprietary_files_included"] is False
+    assert manifest["secret_scan_clean"] is True
+    assert manifest["generic_kernel_driverless"] is True
+    assert [k["name"] for k in manifest["kexts"]] == ["periph-redfin", "qcom-sm7250"]
+
+    expected_artifacts = {
+        "namios-oss-v27.3-test.tar.gz",
+        "nami-kext-sdk-v27.3-test.tar.gz",
+        "namios-kexts-redfin-v27.3-test.tar.gz",
+        "shim-Image.lz4",
+        "kernel.development.nami.gz",
+        "namios-licenses-v27.3-test.tar.gz",
+    }
+    assert set(manifest["artifacts"].keys()) == expected_artifacts
+    assert (rel_dir / "release-manifest.json").is_file()
+    assert (rel_dir / "SHA256SUMS").is_file()
+
+    # Verify every line in SHA256SUMS matches actual file digest
+    for line in (rel_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, fname = line.split("  ", 1)
+        assert sha256_file(rel_dir / fname) == digest
+
+    # Every archive carries all licence texts and credits, byte for byte
+    from installer.oss_pack import LICENSE_FILES
+
+    for name in expected_artifacts:
+        if not name.endswith(".tar.gz"):
+            continue
+        root = name[: -len(".tar.gz")]
+        prefix = {"namios-oss-v27.3-test": "namios-oss/licenses", "namios-licenses-v27.3-test": root}.get(root, f"{root}/licenses")
+        with tarfile.open(rel_dir / name, "r:gz") as tf:
+            for rel in LICENSE_FILES:
+                assert tf.extractfile(f"{prefix}/{rel}").read() == (REPO_ROOT / rel).read_bytes(), (name, rel)
+            assert b"NamiOS (packed from commit" in tf.extractfile(f"{prefix}/README.md").read()
+
+    # Verify installer consumes the generated release pack + extracted kexts end-to-end
+    oss_tar = rel_dir / "namios-oss-v27.3-test.tar.gz"
+    stage = resolve_oss_bundle(
+        [{"kind": "oss_tar", "path": str(oss_tar)}],
+        work_dir=tmp_path / "inst-work",
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    staged_kern = find_staged_kernel(stage)
+    assert staged_kern is not None
+    staged_kexts = find_staged_kexts(stage)
+    assert len(staged_kexts) == 2
+
+    # Unpack standalone kexts tarball and build boot.img with it
+    kexts_unpacked = tmp_path / "kexts-unpacked"
+    with tarfile.open(rel_dir / "namios-kexts-redfin-v27.3-test.tar.gz", "r:gz") as tf:
+        tf.extractall(kexts_unpacked)
+    ext_kexts = sorted((kexts_unpacked / "namios-kexts-redfin-v27.3-test" / "kexts").glob("*.kext"))
+    assert len(ext_kexts) == 2
+
+    d421_adt = _make_minimal_d421ap_adt(tmp_path / "d421ap.adt")
+    gpufw = tmp_path / "gpufw"
+    gpufw.mkdir()
+    for fn in GPU_BOOT_FW_FILES:
+        (gpufw / fn).write_bytes(b"FW" + fn.encode() + b"\x00" * 64)
+
+    boot_img = tmp_path / "redfin-boot.img"
+    binfo = build_boot_image(
+        kernel_path=staged_kern,
+        shim_lz4_path=stage / "shim" / "shim-Image.lz4",
+        d421ap_adt_path=d421_adt,
+        gpufw_dir=gpufw,
+        output_boot_img=boot_img,
+        cmdline=build_cmdline("userdata", enable_touchid=False),
+        enable_touchid=False,
+        kext_paths=ext_kexts,
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    assert boot_img.is_file()
+    assert len(binfo["kexts"]) == 2
+
+    # ABI mismatch against staged generic kernel must still be rejected
+    bad_abi = _make_synthetic_kext(tmp_path / "bad_abi.kext", name="bad_abi", version="9.0.0", kpi_abi=42)
+    with pytest.raises(InstallerError, match="KPI ABI mismatch"):
+        build_boot_image(
+            kernel_path=staged_kern,
+            shim_lz4_path=stage / "shim" / "shim-Image.lz4",
+            d421ap_adt_path=d421_adt,
+            gpufw_dir=gpufw,
+            output_boot_img=tmp_path / "redfin-boot-bad.img",
+            cmdline=build_cmdline("userdata", enable_touchid=False),
+            enable_touchid=False,
+            kext_paths=[bad_abi],
+            repo_root=REPO_ROOT,
+            log=lambda _: None,
+        )
+
+    # Verify CLI --release-pack flags parse cleanly
+    rargs = build_parser().parse_args([
+        "pack-oss", "--release-pack", "--tag", "v27.3-test", "--device", "redfin",
+        "--generic-kernel", str(kern), "--kexts-dir", str(kdir), "--output", str(rel_dir),
+    ])
+    assert rargs.release_pack is True
+    assert rargs.tag == "v27.3-test"
+    assert rargs.device == "redfin"
+
+
+def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path):
+    """installer accepts namios-kexts-*.tar.gz directly via dropzone/inputs and --kexts, verifies SHA-256, and deduplicates overrides."""
+    import shutil
+    import tarfile
+    from installer.builder import collect_dropin_kexts
+    from installer.oss_pack import pack_oss_release
+
+    pf = tmp_path / "pf27"
+    (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=1)
+    (pf / "builds" / "shim" / "s1").mkdir(parents=True)
+    (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 512)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle" / "NamiMetal").write_bytes(b"HM")
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver").mkdir(parents=True)
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver" / "RedwoodAudio").write_bytes(b"RA")
+
+    kdir = tmp_path / "redfin-kexts"
+    kdir.mkdir()
+    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
+    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="1.0.0", kpi_abi=1)
+
+    rel_dir = tmp_path / "rel"
+    pack_oss_release(
+        release_dir=rel_dir,
+        tag="v27.3-drop",
+        device="redfin",
+        repo_root=REPO_ROOT,
+        pf27_dir=pf,
+        generic_kernel=kern,
+        kexts_dir=kdir,
+        include_host_pacstrip=False,
+        verify_driverless=True,
+        log=lambda _: None,
+    )
+    kexts_tar = rel_dir / "namios-kexts-redfin-v27.3-drop.tar.gz"
+    oss_tar = rel_dir / "namios-oss-v27.3-drop.tar.gz"
+
+    # 1. Scanner classifies dropped namios-kexts-*.tar.gz into the kexts slot
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    shutil.copy2(kexts_tar, inputs / kexts_tar.name)
+    report = scan_inputs(input_dir=inputs, repo_root=REPO_ROOT, pf27_dir=pf, work_dir=tmp_path / "work")
+    kexts_slot = next(s for s in report["slots"] if s["id"] == "kexts")
+    assert kexts_slot["status"] == "ready"
+    assert len(kexts_slot["artifacts"]) == 1
+    assert kexts_slot["artifacts"][0]["kind"] == "kext_pack_tar"
+    assert kexts_slot["artifacts"][0]["details"]["device"] == "redfin"
+    assert set(kexts_slot["artifacts"][0]["details"]["kext_files"]) == {"periph-redfin.kext", "qcom-sm7250.kext"}
+
+    # 2. collect_dropin_kexts unpacks tarball from both --kexts and slot_artifacts and deduplicates against oss_root
+    oss_stage = resolve_oss_bundle(
+        [{"kind": "oss_tar", "path": str(oss_tar)}],
+        work_dir=tmp_path / "stage",
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    collected_cli = collect_dropin_kexts(oss_root=oss_stage, kexts_dir=kexts_tar, work_dir=tmp_path / "work-cli")
+    assert [p.name for p in collected_cli] == ["periph-redfin.kext", "qcom-sm7250.kext"]
+    assert all("kexts-unpack" in str(p) for p in collected_cli)  # explicit archive overrides staged OSS copies
+
+    collected_slot = collect_dropin_kexts(
+        oss_root=oss_stage,
+        slot_artifacts=kexts_slot["artifacts"],
+        work_dir=tmp_path / "work-slot",
+    )
+    assert [p.name for p in collected_slot] == ["periph-redfin.kext", "qcom-sm7250.kext"]
+
+    # 3. Tampered kext inside tarball fails SHA-256 manifest verification cleanly
+    tamper_dir = tmp_path / "tamper"
+    with tarfile.open(kexts_tar, "r:gz") as tf:
+        tf.extractall(tamper_dir)
+    target_k = next(tamper_dir.rglob("periph-redfin.kext"))
+    target_k.write_bytes(target_k.read_bytes() + b"\x00")
+    bad_tar = tmp_path / "namios-kexts-bad.tar.gz"
+    with tarfile.open(bad_tar, "w:gz") as tf:
+        for child in tamper_dir.iterdir():
+            tf.add(child, arcname=child.name)
+    with pytest.raises(InstallerError, match="SHA-256 mismatch"):
+        collect_dropin_kexts(kexts_dir=bad_tar, work_dir=tmp_path / "work-bad")
+

@@ -52,17 +52,17 @@ WAKE_PROF=\"\$4\"
 ORIG_CHG=\"\$5\"
 ORIG_RPMH_SW=\"\$6\"
 LOG=\"/var/tmp/pwr-drain-\${LABEL}.log\"
-SCTL=/var/local/bin/sweetctl
+SCTL=/var/local/bin/namictl
 
 cleanup() {
 	if [ \"\$WAKE_PROF\" = \"1\" ]; then
-		\$SCTL set kern.sweet_wake_prof 0 >/dev/null 2>&1 || true
+		\$SCTL set nami.power.wake_prof 0 >/dev/null 2>&1 || true
 	fi
 	if [ -n \"\$ORIG_CHG\" ]; then
-		\$SCTL set kern.sweet_chg \"\$ORIG_CHG\" >/dev/null 2>&1 || true
+		\$SCTL set nami.power.chg \"\$ORIG_CHG\" >/dev/null 2>&1 || true
 	fi
 	if [ -n \"\$ORIG_RPMH_SW\" ]; then
-		\$SCTL set kern.sweet_rpmh_sw \"\$ORIG_RPMH_SW\" >/dev/null 2>&1 || true
+		\$SCTL set nami.power.rpmh_sw \"\$ORIG_RPMH_SW\" >/dev/null 2>&1 || true
 	fi
 	rm -f $REMOTE_PID
 	exit 0
@@ -72,36 +72,36 @@ trap cleanup INT TERM HUP EXIT
 echo \$\$ > $REMOTE_PID
 START=\$(/var/local/bin/date +%s)
 UUID=\$(\$SCTL get kern.uuid 2>/dev/null || echo unknown)
-SW_NOW=\$(\$SCTL get kern.sweet_rpmh_sw 2>/dev/null || echo ?)
-CHG_NOW=\$(\$SCTL get kern.sweet_chg 2>/dev/null || echo ?)
+SW_NOW=\$(\$SCTL get nami.power.rpmh_sw 2>/dev/null || echo ?)
+CHG_NOW=\$(\$SCTL get nami.power.chg 2>/dev/null || echo ?)
 {
 	echo \"# pwr-drain v1 label=\$LABEL start=\$START interval=\$INTERVAL duration=\$DURATION uuid=\$UUID rpmh_sw=\$SW_NOW chg=\$CHG_NOW wake_prof=\$WAKE_PROF\"
 } > \"\$LOG\"
 
 if [ \"\$WAKE_PROF\" = \"1\" ]; then
-	\$SCTL set kern.sweet_wake_prof 1 >/dev/null 2>&1 || true
-	\$SCTL set kern.sweet_wake_reset 1 >/dev/null 2>&1 || true
+	\$SCTL set nami.power.wake_prof 1 >/dev/null 2>&1 || true
+	\$SCTL set nami.power.wake_reset 1 >/dev/null 2>&1 || true
 fi
 
 IDX=0
 while :; do
 	NOW=\$(/var/local/bin/date +%s)
 	ELAPSED=\$((NOW - START))
-	BATT=\$(\$SCTL get kern.sweet_batt 2>/dev/null || echo ?)
-	SWST=\$(\$SCTL get kern.sweet_rpmh_sw_state 2>/dev/null || echo ?)
-	IPCC=\$(\$SCTL get kern.sweet_ipcc_stats 2>/dev/null || echo ?)
-	WLAN=\$(\$SCTL get kern.sweet_wlan_stats 2>/dev/null || echo ?)
-	CHG=\$(\$SCTL get kern.sweet_chg 2>/dev/null || echo ?)
+	BATT=\$(\$SCTL get nami.power.batt 2>/dev/null || echo ?)
+	SWST=\$(\$SCTL get nami.power.rpmh_sw_state 2>/dev/null || echo ?)
+	IPCC=\$(\$SCTL get nami.net.ipcc_stats 2>/dev/null || echo ?)
+	WLAN=\$(\$SCTL get nami.net.wlan_stats 2>/dev/null || echo ?)
+	CHG=\$(\$SCTL get nami.power.chg 2>/dev/null || echo ?)
 	{
 		echo \"SAMPLE idx=\$IDX epoch=\$NOW elapsed=\$ELAPSED chg=\$CHG | batt=\$BATT | sw=\$SWST | ipcc=\$IPCC | wlan=\$WLAN\"
 		if [ \"\$WAKE_PROF\" = \"1\" ] && [ \"\$IDX\" -gt 0 ]; then
 			echo \"WAKE_TOP_BEGIN\"
-			\$SCTL get kern.sweet_wake_top 2>/dev/null | /var/local/bin/head -n 10
+			\$SCTL get nami.power.wake_top 2>/dev/null | /var/local/bin/head -n 10
 			echo \"WAKE_TOP_END\"
 			echo \"IRQ_TOP_BEGIN\"
-			\$SCTL get kern.sweet_irq_top 2>/dev/null | /var/local/bin/head -n 10
+			\$SCTL get nami.power.irq_top 2>/dev/null | /var/local/bin/head -n 10
 			echo \"IRQ_TOP_END\"
-			\$SCTL set kern.sweet_wake_reset 1 >/dev/null 2>&1 || true
+			\$SCTL set nami.power.wake_reset 1 >/dev/null 2>&1 || true
 		fi
 	} >> \"\$LOG\"
 	IDX=\$((IDX + 1))
@@ -141,12 +141,12 @@ cmd_start() {
 	deploy_phone_script
 	local orig_chg="" orig_sw=""
 	if [ -n "$chg" ]; then
-		orig_chg=$("$PA" sh "sweetctl get kern.sweet_chg")
-		"$PA" sh "sweetctl set kern.sweet_chg $chg" >/dev/null
+		orig_chg=$("$PA" sh "namictl get nami.power.chg")
+		"$PA" sh "namictl set nami.power.chg $chg" >/dev/null
 	fi
 	if [ -n "$rpmh_sw" ]; then
-		orig_sw=$("$PA" sh "sweetctl get kern.sweet_rpmh_sw")
-		"$PA" sh "sweetctl set kern.sweet_rpmh_sw $rpmh_sw" >/dev/null
+		orig_sw=$("$PA" sh "namictl get nami.power.rpmh_sw")
+		"$PA" sh "namictl set nami.power.rpmh_sw $rpmh_sw" >/dev/null
 	fi
 
 	"$PA" sh "printf '%s\n' '$label' > $REMOTE_META; /bin/sh $REMOTE_SCRIPT '$label' '$interval' '$duration' '$wake_prof' '$orig_chg' '$orig_sw' </dev/null >/dev/null 2>&1 & sleep 1; cat $REMOTE_PID 2>/dev/null || echo failed"
@@ -193,8 +193,8 @@ cmd_stop() {
 			kill -KILL \"\$PID\" 2>/dev/null || true
 			rm -f $REMOTE_PID
 		fi
-		sweetctl set kern.sweet_wake_prof 0 >/dev/null 2>&1 || true
-		sweetctl set kern.sweet_chg 1 >/dev/null 2>&1 || true
+		namictl set nami.power.wake_prof 0 >/dev/null 2>&1 || true
+		namictl set nami.power.chg 1 >/dev/null 2>&1 || true
 	" >/dev/null
 
 	mkdir -p "$PF/logs"
@@ -217,14 +217,19 @@ cmd_analyze() {
 		shift
 	done
 	kdir=$(resolve_kdir "$kdir")
-	local syms=""
-	if [ -n "$kdir" ] && [ -f "$kdir/kernel.development.sweet.gz" ]; then
+	local syms="" kgz=""
+	if [ -n "$kdir" ]; then
+		for _kn in kernel.development.nami.gz kernel.release.nami.gz kernel.development.sweet.gz kernel.release.sweet.gz; do
+			[ -f "$kdir/$_kn" ] && { kgz="$kdir/$_kn"; break; }
+		done
+	fi
+	if [ -n "$kgz" ]; then
 		mkdir -p "$PF/work/syms"
 		syms="$PF/work/syms/$(basename "$kdir").nm"
 		if [ ! -s "$syms" ]; then
 			local tmp
 			tmp=$(mktemp -d)
-			gzip -dc "$kdir/kernel.development.sweet.gz" > "$tmp/kernel"
+			gzip -dc "$kgz" > "$tmp/kernel"
 			llvm-nm -n --defined-only "$tmp/kernel" 2>/dev/null | awk 'NF==3 && $2!~/[aA]/' > "$syms" || true
 			rm -rf "$tmp"
 		fi
@@ -369,12 +374,12 @@ cmd_ab() {
 		shift
 	done
 	local orig_chg orig_sw
-	orig_chg=$("$PA" sh "sweetctl get kern.sweet_chg")
-	orig_sw=$("$PA" sh "sweetctl get kern.sweet_rpmh_sw")
-	trap "\"$PA\" sh 'sweetctl set kern.sweet_wake_prof 0; sweetctl set kern.sweet_chg $orig_chg; sweetctl set kern.sweet_rpmh_sw $orig_sw' >/dev/null 2>&1 || true" EXIT
+	orig_chg=$("$PA" sh "namictl get nami.power.chg")
+	orig_sw=$("$PA" sh "namictl get nami.power.rpmh_sw")
+	trap "\"$PA\" sh 'namictl set nami.power.wake_prof 0; namictl set nami.power.chg $orig_chg; namictl set nami.power.rpmh_sw $orig_sw' >/dev/null 2>&1 || true" EXIT
 
 	for sw in 0 3; do
-		echo "=== AB phase: kern.sweet_rpmh_sw=$sw (chg=$chg, ${secs}s screen-off) ==="
+		echo "=== AB phase: nami.power.rpmh_sw=$sw (chg=$chg, ${secs}s screen-off) ==="
 		"$PA" sleep >/dev/null
 		sleep 2
 		cmd_start "ab-sw${sw}" --interval "$interval" --duration "$secs" --rpmh-sw "$sw" --chg "$chg"

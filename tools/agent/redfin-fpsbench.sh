@@ -29,8 +29,8 @@
 #    klog.py pull only when that file is not growing or lacks the end marker ('klog src' column: mon|pull).
 #
 # v4 (2026-12-01, GPU-01): consistency during interaction, frame by frame, not fps averages.
-#  - the kernel's per-frame pacing ring (xnu 1114/1118) is on for the run (kern.sweet_pace_trace 13: 5 s lines, ring,
-#    every frame) and dumped (kern.sweet_pace_dump 1) after every phase, so no phase overruns the 2048-frame ring;
+#  - the kernel's per-frame pacing ring (xnu 1114/1118) is on for the run (nami.display.pace_trace 13: 5 s lines, ring,
+#    every frame) and dumped (nami.display.pace_dump 1) after every phase, so no phase overruns the 2048-frame ring;
 #    the value it had is put back at the end. PACE=0 in fpsbench.conf: off (the fps row only).
 #  - app animations by touch, as a user starts them: open (Settings killed, its home-screen icon tapped: the cold launch
 #    animation), close (the home gesture), open2 (the icon again: warm launch), then the settings scroll, close2.
@@ -85,11 +85,11 @@ cpus() { ph "/var/local/bin/psx $1" | awk -v n="$1" '$5 == n { print $4; exit }'
 # (v4) the per-frame pacing ring: on for the run, dumped after each phase (needs SSH: sctl on the phone)
 PACE=${PACE:-1}; PACE0=
 pace_on() { [ "$PACE" = 1 ] && [ $SSH = 1 ] || return 0
-	PACE0=$(ph "/var/local/bin/sctl kern.sweet_pace_trace" | awk '{print $NF}')
-	ph "/var/local/bin/sctl kern.sweet_pace_dump 1" >/dev/null	# empty the ring of what came before the run
-	ph "/var/local/bin/sctl kern.sweet_pace_trace 13" >/dev/null; }
-pdump() { [ "$PACE" = 1 ] && [ $SSH = 1 ] || return 0; ph "/var/local/bin/sctl kern.sweet_pace_dump 1" >/dev/null; s 1; }
-pace_off() { [ "$PACE" = 1 ] && [ $SSH = 1 ] && [ -n "$PACE0" ] && ph "/var/local/bin/sctl kern.sweet_pace_trace $PACE0" >/dev/null; }
+	PACE0=$(ph "/var/local/bin/sctl nami.display.pace_trace" | awk '{print $NF}')
+	ph "/var/local/bin/sctl nami.display.pace_dump 1" >/dev/null	# empty the ring of what came before the run
+	ph "/var/local/bin/sctl nami.display.pace_trace 13" >/dev/null; }
+pdump() { [ "$PACE" = 1 ] && [ $SSH = 1 ] || return 0; ph "/var/local/bin/sctl nami.display.pace_dump 1" >/dev/null; s 1; }
+pace_off() { [ "$PACE" = 1 ] && [ $SSH = 1 ] && [ -n "$PACE0" ] && ph "/var/local/bin/sctl nami.display.pace_trace $PACE0" >/dev/null; }
 psset() { [ $SSH = 1 ] && ph "/var/local/bin/psx Preferences" | grep -q Preferences; }
 home() { c swipe 540 2335 540 1500 120; s 1.2; }
 RUN=$LABEL-$(date +%H%M%S)
@@ -100,23 +100,36 @@ RAW=/tmp/fpsbench-$$.raw
 # slot surface (1125x2436, rows = YSTRIDE0), else the old panel buffer at 0xa0000000. SHOTSRC = last source used.
 # DSP-02/04: when CTL0 stages DMA0 (1:1 scanout; VIG0 then still holds ABL's stale panel-buffer address) DMA0's
 # registers are read instead (same SSPP layout). A UBWC scanout gives "ubwc": no raw shot, page checks are blind.
+pmem_read() {	# HEX_PA LEN OUT_FILE: read raw physical bytes via SSH pmem-dump (fallback: legacy flame-files.py)
+	local pa_=$1 len=$2 out=$3
+	if [ "$SSH" = 1 ] && timeout 45 ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+		-o ConnectTimeout=5 -o LogLevel=ERROR -o BatchMode=yes "root@$SSH_HOST" "/var/local/bin/pmem-dump $pa_ $len" \
+		> "$out" 2>/dev/null </dev/null && [ "$(stat -c %s "$out" 2>/dev/null)" = "$len" ]; then
+		return 0
+	fi
+	if [ -f "$REPO/tools/flame-files.py" ]; then
+		(cd "$REPO" && timeout 40 python3 -I tools/flame-files.py read /dev/pmem "$pa_" "$len" "$out") >/dev/null 2>&1 &&
+			[ "$(stat -c %s "$out" 2>/dev/null)" = "$len" ] && return 0
+	fi
+	return 1
+}
 shot() {
 	[ "${SHOTS:-1}" = 0 ] && { echo off; return; }
 	local png=/tmp/fpsbench-$$.png rg=/tmp/fpsbench-$$.vig0 kind=blit pa=0xa0000000 len=10183680 geo=- w
 	[ -n "${1:-}" ] && png=$P/logs/bench/$RUN-$1.png
 	rm -f "$RAW" "$rg"
 	local sspp=0x0ae05000 ctl
-	(cd "$REPO" && timeout 20 python3 -I tools/flame-files.py read /dev/pmem 0x0ae02000 4 "$rg") >/dev/null 2>&1
+	pmem_read 0x0ae02000 4 "$rg" || true
 	ctl=$(od -An -tu4 -N4 "$rg" 2>/dev/null | tr -d ' ')
 	[ -n "$ctl" ] && (( (ctl >> 18) & 7 )) && sspp=0x0ae25000
 	rm -f "$rg"
-	(cd "$REPO" && timeout 20 python3 -I tools/flame-files.py read /dev/pmem "$sspp" 64 "$rg") >/dev/null 2>&1
+	pmem_read "$sspp" 64 "$rg" || true
 	w=$(python3 -I "$T/fb-shot.py" --where "$rg" "${KF:-}" 2>/dev/null)
 	[[ $w =~ ^ubwc\  ]] && { SHOTSRC=ubwc; rm -f "$rg"; echo ubwc; return; }	# xnu 1111: compressed scanout, no raw shot
 	[[ $w =~ ^(direct|blit)\ 0x[0-9a-f]+\ [0-9]+\  ]] && read -r kind pa len geo _ <<<"$w"
 	SHOTSRC=$kind
 	rm -f "$rg"
-	(cd "$REPO" && timeout 40 python3 -I tools/flame-files.py read /dev/pmem "$pa" "$len" "$RAW") >/dev/null 2>&1
+	pmem_read "$pa" "$len" "$RAW" || true
 	[ -s "$RAW" ] || { echo noshot; return; }
 	if [ "$geo" = - ]; then python3 -I "$T/fb-shot.py" "$RAW" "$png" 3 2>/dev/null || echo noshot
 	else python3 -I "$T/fb-shot.py" "$RAW" "$png" 3 "$geo" 2>/dev/null || echo noshot; fi
@@ -258,7 +271,7 @@ python3 -I "$T/fps-parse.py" "$KLOG" "$RUN" "$P/logs/fpsbench2.tsv" \
 if [ -n "${PROF:-}" ]; then grep -a "SWEET PROF: \(done\|dump\)" "$KLOG" | tail -1; fi
 # (v4) frame consistency during interaction (bench-pace.py), one row per phase in logs/bench-pace.tsv
 if [ -z "${HZ:-}" ] && [ $SSH = 1 ]; then
-	HZ=$(ph "/var/local/bin/sctl kern.sweet_fb_hz" | awk '{print $NF}')
+	HZ=$(ph "/var/local/bin/sctl nami.display.fb_hz" | awk '{print $NF}')
 fi
 [ "$PACE" = 1 ] && [ $SSH = 1 ] && python3 -I "$T/bench-pace.py" "$KLOG" "$RUN" --tsv "$P/logs/bench-pace.tsv" \
 	--hz "${HZ:-90}"

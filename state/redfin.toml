@@ -9,25 +9,25 @@ note = "bootstrapped by state.py adopt; USR-05 resolved every source = \"unknown
 
 # What runs: image/kernel/cmdline. Never applied by state.py (no reboots): `cycle` / `boot` do that; diff checks kern.uuid and kern.bootargs.
 [boot]
-image = "r27-cpu01-3"
-base = "r27-main"
-kernel_dir = "builds/xnu/task_CPU-01-911b6f435e"
-kernel_branch = "task/CPU-01"
-kernel_sha = "911b6f435ecdc7a3fdefa9c5924ac25d17ac5468"
-kernel_uuid = "3B55405B-4517-3C86-9432-4FD196DC7814"
-cmdline_file = "cmdlines/r27-sys05-dsc3.cmdline"
-bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=ios27 ufsrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1 sweetusb=2 sweetufs=15 tb24=1 sweetfb_noconsole=1 sectouch=1 sweetbl=1 flamecpufreq=2 sweetgov=4060 sweetgpufreq=4 sweetgpu=1 sweetmtl=3 sweetfbx=263 sectouchx=0xd sweetfbflip=1 sweetubwc=2 sweetbattery=1 sweethaptic=2 btbridge=1 sweetbtnub=7 adsp=2 adsp_sleep=1 sndgpio=1 sound=4 mic=1 micgain=51 sweetnfc=1 sweetbb=31 sweetabp=15 sweettorch=2 sweetcam=2 sweetcamdev=1 sb_idle_normal=1 sweettouchid=1 sweetdsc=3"
+image = "r27-pwr27-userdata"
+base = "r27-pwr27-1"
+kernel_dir = "builds/xnu/task_PWR-27-ac64775756"
+kernel_branch = "task/PWR-27"
+kernel_sha = "ac64775756b7e38d2ae2ebceb2573e7991234a5c"
+kernel_uuid = "D881C646-197F-3A52-BFB0-1778262794D4"
+cmdline_file = "r27-pwr27-userdata/r27-pwr27-userdata.cmdline"
+bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=userdata sweettouchid=1 sweetdsc=6"
 
 [flashed]
 # The boot slot (what a power press or a reset boots): set with `pa27 flashed NAME --manifest FILE` after the
 # owner flashes an image; [boot] above is the baseline that should be running. state diff reports them apart.
-image = "r27-tel06-5"
-kernel_dir = "builds/xnu/task_TEL-06-ccbbd3df49"
-kernel_branch = "task/TEL-06"
-kernel_sha = "ccbbd3df49"
-kernel_uuid = "41B7A2FA-962A-3C96-AE74-97A1C3DBB2D3"
-cmdline_file = "r27-tel06-5/r27-tel06-5.cmdline"
-flashed = "2026-12-25"
+image = "r27-pwr27-userdata"
+kernel_dir = "builds/xnu/task_PWR-27-ac64775756"
+kernel_branch = "task/PWR-27"
+kernel_sha = "ac64775756"
+kernel_uuid = "D881C646-197F-3A52-BFB0-1778262794D4"
+cmdline_file = "r27-pwr27-userdata/r27-pwr27-userdata.cmdline"
+flashed = "2026-12-27"
 
 # Canonical ADT properties enforced idempotently by tools/agent/mkimage.py on every image repack.
 # Env vars (MKIMAGE_ADT_FLASH/BB/BUTTONS/MESA) override individual keys for one-off experiments (0/off disables).
@@ -46,8 +46,7 @@ buttons = "63500,137583,28800,11400,51300,10500,62200,10500,1000,1,1,1"
 [managed]
 roots = [
   "/var/local",
-  "/System/Library/Extensions/HakiosMetal.bundle",
-  "/System/Library/Extensions/SweetMetal2.bundle",
+  "/System/Library/Extensions/NamiMetal.bundle",
   "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
   "/System/Library/xpc",
   "/Applications/SweetControl.app",
@@ -109,6 +108,7 @@ secret = [
   "/var/local/modem-profiles-*",
   "/var/local/etc/dropbear/*",
   "*.key",
+  "/var/local/lib/sweetfp/cred.bin",
   "*MobileGestalt*",
   "/var/local/fw/rmtfs/*",
 ]
@@ -132,33 +132,33 @@ scratch = "/var/local/scratch"
 # Applied at every boot if /var/local/bin/sweet-early.sh (org.iosonpixel.sweetearly) is installed; apply also sets the running value immediately with sctl. Empty on iOS 27: baseline values are kernel defaults tracked in [sysctl_expect].
 [sysctl]
 
-# Runtime values diff checks (NOT written to sweet-sysctl.conf): baseline kernel defaults and boot-arg results on r27-91+.
+# Runtime values diff checks (NOT written to sweet-sysctl.conf): NamiOS baseline kernel defaults on r27-sys10-5+.
 [sysctl_expect]
-"kern.sweet_bl_min" = 4
-"kern.sweet_bt_ready" = 1
-"kern.sweet_fb_hz" = 90
-"kern.sweet_ioaudio2" = 1
-"kern.sweet_nfc_id" = 4
-"kern.sweet_ubwc_disp" = 1
-"kern.sweet_clpc" = 3
-"kern.sweet_clpc_uitypes" = 156
-"kern.sweet_edge_p_pin" = 7
-"kern.sweet_bg_gpu_yield" = 3
-"kern.sweet_gov_framehold" = 95
-"kern.sweet_scan_latch_irq" = 1
-"kern.sweet_pmap_refmod_range" = 1
-"kern.sweet_gpu_dcvs_floor" = 275
-"kern.sweet_idle" = 2
-"kern.sweet_syssleep" = 3
-"kern.sweet_sensors_demand" = 1
-"kern.sweet_gpu_preempt" = 3
-"kern.sweet_bg_gpu_pace_ms" = 200
-"kern.sweet_ui_bigcore" = 0
-"kern.sweet_ui_rebal" = 0
-"kern.sweet_ufs_irq" = 1
-"kern.sweet_usb_autoreattach" = 1
-"kern.sweet_venus_kernel" = 1
-"kern.sweet_vmmu" = 1
+"nami.display.bl_min" = 4
+"nami.net.bt_ready" = 1
+"nami.display.fb_hz" = 90
+"nami.audio.ioaudio2" = 1
+"nami.input.nfc_id" = 4
+"nami.display.ubwc_disp" = 1
+"nami.sched.clpc" = 3
+"nami.sched.clpc_uitypes" = 158
+"nami.sched.edge_p_pin" = 15
+"nami.gpu.bg_gpu_yield" = 3
+"nami.sched.gov_framehold" = 95
+"nami.display.scan_latch_irq" = 1
+"nami.debug.pmap_refmod_range" = 1
+"nami.gpu.dcvs_floor" = 275
+"nami.sched.idle" = 2
+"nami.sched.syssleep" = 3
+"nami.input.sensors_demand" = 1
+"nami.gpu.preempt" = 3
+"nami.gpu.bg_gpu_pace_ms" = 200
+"nami.sched.ui_bigcore" = 0
+"nami.sched.ui_rebal" = 0
+"nami.ufs.irq" = 1
+"nami.usb.autoreattach" = 1
+"nami.cam.venus_kernel" = 1
+"nami.cam.vmmu" = 1
 
 # Processes expected up. restart = the command apply runs after installing something that names this process.
 [[process]]
@@ -208,12 +208,12 @@ restart = "reboot"
 
 [[file]]
 path = "/var/local/dsc-alt/launchd.plist"
-source = "pwr25/alt-new.plist"
-sha256 = "635f111899c14e894d591f36e0fdb297f695c3e78e83306b042dfca2e4691f8e"
+source = "usr20/dsc-alt-launchd.plist"
+sha256 = "f89ad37c305cfafc6c4ee545eb7550ca0567b3199407f690ea044069466953c7"
 mode = "644"
 owner = "0:0"
 restart = "reboot"
-note = "the list launchd uses with sweetdsc (SYS-05); PWR-25: with PerfPowerServices and powerlogHelperd"
+note = "the list launchd uses with sweetdsc (SYS-05); PWR-25: PerfPowerServices + powerlogHelperd; USR-13: PathState-gated fairplayd.H2; STR-01/SYS-10/USR-20: org.iosonpixel.sweetfpw (/var/local/bin/namifpcd, kqueue + 10s fallback); USR-19: org.iosonpixel.naminacd; USR-20: org.iosonpixel.namisapd (Interactive) replaces org.iosonpixel.sapd"
 
 [[file]]
 path = "/var/local/dsc-alt/libBKDM1.dylib"
@@ -250,13 +250,13 @@ sha = ""
 
 [[file]]
 path = "/var/local/bin/hmbench"
-source = "builds/hmetal-mesa/task_GPU-04-a220ddda0d/bench/hmbench"
-sha256 = "798a841a64cd6ab714c7d33cb1a2d092a420c9b1e2d2c732b8efb02ba282a8d9"
+source = "builds/metal-mesa/task_SYS-10-7c636efde3/bench/hmbench"
+sha256 = "d28d561c05cfbb96936cafcdfce1a680fa0a911c8817d2de53c8038a299e5746"
 mode = "755"
 owner = "0:0"
-target = "hmetal-mesa"
-ref = "task/GPU-04"
-sha = "a220ddda0d"
+target = "metal-mesa"
+ref = "task/SYS-10"
+sha = "7c636efde3"
 
 [[file]]
 path = "/var/local/bin/hmbench.metallib"
@@ -362,33 +362,33 @@ owner = "0:0"
 
 [[file]]
 path = "/var/local/lib/ios27-shims/sweet_poster_shim.dylib"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/var/local/lib/ios27-shims/sweet_poster_shim.dylib"
-sha256 = "1bb3159369d8d60979d050dad00796b7c85a8e87ac134930769cb1c82f9e58f2"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/lib/ios27-shims/sweet_poster_shim.dylib"
+sha256 = "73ce9554fe6729ec5ef6ec09dfb5cedc912e8050e36ff2682ee1393f91a3ed15"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[file]]
 path = "/var/local/bin/bluetool"
-source = "builds/ios27-userland/task_SYS-03-6db4dbe54c/var/local/bin/bluetool"
-sha256 = "4901b13f7e64bdaad50fcf54afb7ba542fe5125281a944c0ecc046a5b52688fe"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/bluetool"
+sha256 = "bfaff192cd5d53f7c9c5a7453423be54595722d962b44d1d57e436984fe01911"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/SYS-03"
-sha = "6db4dbe54c"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[file]]
-path = "/var/local/lib/SweetHaptics.dylib"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/var/local/lib/SweetHaptics.dylib"
-sha256 = "134e9b9ed5fd47b74ae4cbc1f7e86095686b4ccbb4c12a6168973716242998bd"
-mode = "644"
+path = "/var/local/lib/NamiHaptics.dylib"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/lib/NamiHaptics.dylib"
+sha256 = "7a4678cd69dad2aebb48315d9d4d9fa2f83ae6d0dce0d4e7088589d98263c100"
+mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 restart = "SpringBoard"
 
 [[file]]
@@ -399,15 +399,121 @@ mode = "644"
 owner = "0:0"
 
 [[file]]
-path = "/var/local/lib/SweetFPS.dylib"
-source = "builds/ios27-userland/task_GPU-22-54645e5784/var/local/lib/SweetFPS.dylib"
-sha256 = "d3d978bdc8ece5d70ce8abd5ae0a2c87d029984c674799017d2f01890c313fa8"
+path = "/var/local/lib/NamiFPS.dylib"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/lib/NamiFPS.dylib"
+sha256 = "d2eb35d627a125794f5b5781d61ad1d19e739f50d8d61c9795e82ebea3ed03ff"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/GPU-22"
-sha = "54645e5784"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 restart = "SpringBoard"
+
+[[file]]
+path = "/var/local/lib/ios27-shims/sweet_mescal_shim.dylib"
+source = "usr20/sweet_mescal_shim.dylib"
+sha256 = "35ccf3b0ff158c116f7bfeabef2e6ab98b0dac1ccbefd49233522f765c9f3129"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-20"
+sha = "35ccf3b0"
+note = "USR-13/USR-19/USR-20 App Store/Mescal/Keychain shim; USR-20 adds real KBSYNC injection via namisapd (/kbsync.bin), non-rewritten MZBuy signing, and fail-closed Mescal (retries -1004, never falls back to broken native AMSMescalFairPlay)"
+
+[[file]]
+path = "/var/local/bin/namisapd"
+source = "usr20/namisapd"
+sha256 = "7f362a0bdae979eea65a6bbbdffd62eb30aa34e163b4368d51aa2632f9392174"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-20"
+sha = "7f362a0b"
+note = "USR-20 clean-room arm64 Store SAP-200 + KBSYNC daemon on 127.0.0.1:8099 (apple-auth v0.1.3 + MbedTLS 3.6.2, 64MB Jetsam limit, zero Apple binaries); replaces legacy sapd-ios"
+
+[[file]]
+path = "/var/local/lib/ios27-shims/sweet_icloud_shim.dylib"
+source = "usr19/sweet_icloud_shim.dylib"
+sha256 = "3293c7d60a3b0738ea0d47549c68ab2feafc702c68fb3c7038edb549d9cbf80f"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-19"
+sha = "ed9488b8d2"
+note = "USR-19 standalone iCloud Absinthe/NAC, cdpd/BAA non-SEP guards, IDS timeout & clean Settings Sign-Out shim (injected via nami.sec.exec_inject)"
+
+[[file]]
+path = "/var/local/bin/naminacd"
+source = "usr19/naminacd"
+sha256 = "58ba8b34cdb4d898b98a9ad6360064633fe40bfccfb8fb700a375c296f905277"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-19"
+sha = "ed9488b8d2"
+note = "USR-19 standalone Absinthe/NAC daemon on 127.0.0.1:19836 (Unicorn ARM64 + on-demand verified macOS 27.0.1 AppleAccount, 256 MB Jetsam limit)"
+
+[[file]]
+path = "/var/local/bin/appleid-construct"
+source = "builds/ios27-userland/task_USR-13-06304178bf/var/local/bin/appleid-construct"
+sha256 = "4b053db1b6ba72c4858a4cf07862f46b793fbf66e149777b5cac998b10c808fd"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-13"
+sha = "06304178bf"
+
+[[file]]
+path = "/var/local/bin/sweetfpdecrypt"
+source = "str01/sweetfpdecrypt"
+sha256 = "60a78cc4498a39ffe329caaa391237f01303f5fd8a78f42cce45b1c74b580114"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/STR-02"
+sha = "64ff6ac1d0"
+note = "FairPlay App Store binary decryptor + CodeDirectory SHA-1/SHA-256 page re-hasher (phone/store/sweetfp.c): fresh-vnode replacement, preserves ident/teamID/XML+DER entitlements so XNU keeps CS_VALID"
+
+[[file]]
+path = "/var/local/bin/namifpcd"
+source = "usr20/namifpcd"
+sha256 = "34ba0606e02d5d616543edc11267fd284323e06bf5342cdd916154348e13e8eb"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/USR-20"
+sha = "34ba0606"
+note = "NamiOS FairPlay App Store auto-decrypt daemon (kqueue EVFILT_VNODE, 30m placeholder watch, 256MB Jetsam limit, 10s fallback poll); launchd job org.iosonpixel.sweetfpw starts it"
+
+[[file]]
+path = "/var/local/bin/namictl"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/namictl"
+sha256 = "3714dfa3ccf6561ac69021cb818a925c2d9597348a7b07cfb2ef2b24d563eb9f"
+mode = "4755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
+note = "NamiOS setuid control CLI (renamed from sweetctl; the old file stays on the phone until the owner approves deleting it)"
+
+[[file]]
+path = "/var/local/bin/runmobile"
+source = "str01/runmobile"
+sha256 = "8be1fa817cbc2f4a1bddae36837597488e4627bec924a07a84591e7bc3cbc199"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/STR-01"
+sha = "28e3f0d92b"
+note = "setgid/setuid(501)+exec launcher: CLI app launches as mobile without su/launchctl"
+
+[[file]]
+path = "/var/local/lib/sweetfp/cred.bin"
+source = "str01/fairplay.key"
+sha256 = "aa6a060bf646616c44cc6c47f30348582f56a0f5028f317bda3248d7b17aa778"
+mode = "600"
+owner = "0:0"
+note = "owner's 16-byte FairPlay account key (secret: sha-only); sweetfpcd SFPD_CRED and sweetfpdecrypt <cred> <bundle>"
 
 
 # Bundle directories: every file with its sha256; apply installs the whole bundle from source.
@@ -427,25 +533,25 @@ note = "copied from the phone's own vendor/firmware partitions: never in git, ne
 
 [[bundle]]
 path = "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
 target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 restart = "audiomxd"
 CFBundleIdentifier = "com.redwood.audio"
 CFBundleVersion = "1"
-files = { "Info.plist" = "8737f502b722742a6a37bce8c512220fabc18add88717f4eb8fae5524a08d6fd", RedwoodAudio = "9f49efbd092d79b251beabc522405812a984f9a5614154dae748be04215c57ca" }
+files = { "Info.plist" = "8737f502b722742a6a37bce8c512220fabc18add88717f4eb8fae5524a08d6fd", RedwoodAudio = "3b5af4c6bb5c6d7940341b2910321e990d040fbac3cef4c37804a40b698ad75e" }
 
 [[bundle]]
-path = "/System/Library/Extensions/HakiosMetal.bundle"
-source = "builds/hmetal-mesa/task_GPU-46-6207b63490/bench/HakiosMetal.bundle"
+path = "/System/Library/Extensions/NamiMetal.bundle"
+source = "builds/hmetal-mesa/task_SYS-10-9a0620e342/bench/NamiMetal.bundle"
 target = "hmetal-mesa"
-ref = "task/GPU-46"
-sha = "6207b63490"
+ref = "task/SYS-10"
+sha = "9a0620e342"
 restart = "backboardd"
-CFBundleIdentifier = "org.redfin.hakios-metal-bench"
+CFBundleIdentifier = "org.namios.metal"
 CFBundleVersion = "1"
-files = { HakiosMetal = "3679d61af24a0abe7254ce81872b10c5c2f63cff080ffca3a856784f57c011f8", "Info.plist" = "4e5e31dbeee1dddbe8cee3b74cbe495dd24ffeb0849aeca21fc9b0405417aebe", "_CodeSignature/CodeResources" = "c1cd51e0d90c1f0ab865aa0a4f152df641df269ea93bbfda6a803af9f883b92f" }
+files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "4332ff3db9d06653a612cc1ab0ec6393685ecfda3211bf9299bfa9110af35515", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
 
 
 # Symlinks.
@@ -633,18 +739,14 @@ target = "/var/local/bin/toybox"
 path = "/var/local/bin/zcat"
 target = "/var/local/bin/toybox"
 
-[[link]]
-path = "/var/local/hmetal/lib/HakiosMetal.bundle"
-target = "/System/Library/Extensions/HakiosMetal.bundle"
-
 
 # Small config/flag/env files with their content (content wins; sha256 only for secret or redacted files: never their content).
 [[flag]]
 path = "/var/local/hmetal/env"
 content = """
-# /var/local/hmetal/env (GPU-36 / GPU-04): read by HakiosMetal.bundle (HMPluginEnv) in every HakiosMetal process.
+# /var/local/hmetal/env (GPU-36 / GPU-04): read by NamiMetal.bundle (HMPluginEnv) in every NamiMetal process.
 # KEY=V             backboardd only
-# *:KEY=V           every HakiosMetal process (backboardd too)
+# *:KEY=V           every NamiMetal process (backboardd too)
 # NAME[,NAME2]:KEY=V process NAME (getprogname)
 # Proven global features are compiled defaults since GPU-36 (HM_CULL=2, HM_DEADFILL=2, HM_PLUG_FAST=1,
 # HM_DRAW_SKIP=all, HM_NOUC=1, HM_XR_REUSE=1, HM_BLEND_OPT=1, HM_PASS_FLUSH=lazy, HM_PASS_STATIC=1,
@@ -737,7 +839,7 @@ owner = "501:501"
 
 # Must NOT exist. diff lists them while present; `apply --retire` moves them to /var/local/scratch/retired-DATE/.
 
-# SYS-03: the iOS 16 on-phone debugging tools (phone/tools, phone/sweetctl), built by ios27-userland
+# SYS-03: the iOS 16 on-phone debugging tools (phone/tools, phone/namictl), built by ios27-userland
 
 [[file]]
 path = "/var/local/bin/mgask"
@@ -890,24 +992,14 @@ ref = "task/SYS-03"
 sha = "6db4dbe54c"
 
 [[file]]
-path = "/var/local/bin/sweetctl"
-source = "builds/ios27-userland/task_USR-09-3c45beb263/var/local/bin/sweetctl"
-sha256 = "cd78bff4d708363bfeb6c07625f13abe1649f3217e7d03c54c9e41d08de60384"
-mode = "4755"
-owner = "0:0"
-target = "ios27-userland"
-ref = "task/USR-09"
-sha = "3c45beb263"
-
-[[file]]
 path = "/var/local/bin/sweetmon"
-source = "builds/ios27-userland/task_USR-10-f04d6d7f56/var/local/bin/sweetmon"
-sha256 = "f74400ffed617d4f74470d22d8c52750f9811718b4ff9d095b3c434a9a7fa31a"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/sweetmon"
+sha256 = "1e437f219191832dcb5e74a4b963d06121f10aca2a23d4bd4eaf88075fef1d2c"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-10"
-sha = "f04d6d7f56"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 restart = "sweetmon"
 
 [[file]]
@@ -942,13 +1034,13 @@ sha = "6db4dbe54c"
 
 [[file]]
 path = "/var/local/bin/tprobe"
-source = "builds/ios27-userland/task_USR-10-f04d6d7f56/var/local/bin/tprobe"
-sha256 = "a820e97bae6110bb1259ab537599defaa48691287317fbeab9b33808f9b1e13e"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/tprobe"
+sha256 = "2d017eae4116a4c00a94a2d31fd7b6f2971bd377f1deaec2032fa1b33fd0bc29"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-10"
-sha = "f04d6d7f56"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[file]]
 path = "/var/local/bin/tsample"
@@ -972,13 +1064,13 @@ sha = "f04d6d7f56"
 
 [[file]]
 path = "/var/local/bin/xtrafetch"
-source = "builds/ios27-userland/task_USR-10-f04d6d7f56/var/local/bin/xtrafetch"
-sha256 = "44cd8eaa762274a70be2739ac277b42c6d034811e15cf4fd507f9de49f7e223d"
+source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/xtrafetch"
+sha256 = "09882c6a5204031e97a0ebd7ceb327b6caf7665c3e41c88a1db463d6bf112c0b"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/USR-10"
-sha = "f04d6d7f56"
+ref = "task/SYS-10"
+sha = "a6faa2327c"
 
 [[link]]
 path = "/var/local/bin/xargs"

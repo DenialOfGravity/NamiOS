@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-/* What XNU gets as Boot_Video (the scanned-out splash buffer). */
+/* What XNU gets as Boot_Video (the scanned-out splash/simple framebuffer). */
 struct loader_fb {
 	uint64_t base, stride, width, height;
 	void (*before_jump)(void);	/* last chance to save the log */
@@ -9,6 +9,9 @@ struct loader_fb {
 };
 
 int loader_has_payload(uintptr_t dtb);
+
+/* Inspect the payload header's (phys_base, mem_size) without loading it. Returns 1 if valid. */
+int loader_peek_memory(uintptr_t dtb, uint64_t *phys_base, uint64_t *mem_size);
 
 /* Boot the SWEETXNU payload found in the ABL ramdisk; returns only on error. */
 const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb);

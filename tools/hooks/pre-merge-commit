@@ -41,6 +41,11 @@ for h in ${heads[@]+"${heads[@]}"}; do
 		fi
 	done
 done
+if [ $rc = 0 ] && git diff --cached --name-only | grep -q '^xnu/src/' && [ -f "$REPO_ROOT/tools/layer-audit.py" ]; then
+	if ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check >&2; then
+		rc=1
+	fi
+fi
 if [ $rc != 0 ]; then
 	echo "pre-merge-commit: merge refused (AGENTS.md merge rule). Nothing was committed; 'git merge --abort' cleans up." >&2
 fi

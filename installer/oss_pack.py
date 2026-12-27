@@ -1,7 +1,7 @@
-"""Open-source ios27-redfin build pack resolver and packager (`pack-oss`).
+"""Open-source NamiOS build pack resolver and packager (`pack-oss`).
 
 Strictly packages ONLY open-source artifacts compiled from this repository
-(XNU kernel, boot shim, HakiosMetal, RedwoodAudio, SweetHaptics, SweetFPS,
+(XNU kernel, boot shim, NamiMetal, RedwoodAudio, NamiHaptics, NamiFPS,
 ios27-shims, bluetool, dash/dropbear/toybox/debug tools, and pacstrip).
 
 Mechanically refuses to include ANY proprietary Apple, Google, or Qualcomm file
@@ -44,13 +44,69 @@ PROPRIETARY_DENY_RE = re.compile(
     re.I,
 )
 
-# Open-source userland files installed into rootfs (relative to rootfs /)
+KERNEL_FILENAMES = (
+    "kernel.development.nami",
+    "kernel.release.nami",
+)
+
+METAL_BUNDLE = "NamiMetal.bundle/NamiMetal"
+
+# Licence and credit files shipped as licenses/<repo path> in every release archive (repo paths keep CREDITS.md's
+# links working). Packing fails if one is missing.
+SOURCE_URL = "https://github.com/DenialOfGravity/NamiOS"
+LICENSE_FILES = {
+    "LICENSE": "NamiOS code (MIT)",
+    "CREDITS.md": "credits and origin of each component",
+    "xnu/src/APPLE_LICENSE": "XNU kernel and the drop-in kexts built with its headers (APSL-2.0)",
+    "xnu/src/bsd/miscfs/apfs/libdeflate/COPYING": "libdeflate, in the kernel (MIT)",
+    "xnu/src/bsd/miscfs/apfs/libzbitmap/libzbitmap.h": "libzbitmap, in the kernel (MIT, copyright notice in the header)",
+    "xnu/src/libkern/crypto/sweet_bearssl/LICENSE.txt": "BearSSL, in the kernel or NamiCoreCrypto.kext (MIT)",
+    "metal/LICENSE": "NamiMetal.bundle and hmbench (MIT)",
+    "metal/NOTICE": "Mesa / Freedreno code in NamiMetal.bundle (MIT)",
+    "phone/audio/LICENSE.HackiOS": "RedwoodAudio.driver (MIT)",
+    "phone/store/LICENSE.GPL-3.0": "namifpcd (GPL-3.0; source: phone/store/sweetfpcd.c and sweetfp.c)",
+    "tools/pacstrip/LICENSE.HakiOS": "pacstrip (MIT)",
+}
+# Allowed in a pack, but their licence texts are not in this repository yet.
+UNLICENSED_BINS = frozenset({"dash", "dropbearmulti", "toybox", "toybox-full"})
+
+# Open-source userland files installed into rootfs (relative to rootfs /); kernel & Metal checked via helpers
 OSS_REQUIRED_COMPONENTS = (
-    "kernel/kernel.development.sweet",
     "shim/shim-Image.lz4",
-    "rootfs/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal",
     "rootfs/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver/RedwoodAudio",
 )
+
+
+def find_staged_kernel(oss_root: Path) -> Path | None:
+    kdir = oss_root / "kernel"
+    for name in KERNEL_FILENAMES:
+        p = kdir / name
+        if p.is_file():
+            return p
+    return None
+
+
+def find_staged_metal(oss_root: Path) -> Path | None:
+    ext = oss_root / "rootfs" / "System" / "Library" / "Extensions"
+    p = ext / METAL_BUNDLE
+    return p if p.is_file() else None
+
+
+def find_staged_kexts(oss_root: Path) -> list[Path]:
+    """Return sorted precompiled drop-in `.kext` files shipped inside an OSS pack (if any)."""
+    kdir = oss_root / "kexts"
+    if not kdir.is_dir():
+        return []
+    return sorted(p for p in kdir.glob("*.kext") if p.is_file())
+
+
+def find_staged_kext_sdk(oss_root: Path) -> Path | None:
+    """Return path to staged `nami-kext-sdk` directory inside an OSS pack (if present)."""
+    sdk = oss_root / "nami-kext-sdk"
+    if (sdk / "nami-kext-sdk.json").is_file():
+        return sdk
+    return None
+
 
 # Standard toybox-full applet symlinks in /private/var/local/bin/ (matching state/redfin.toml)
 TOYBOX_LINKS = (
@@ -99,7 +155,8 @@ OSS_BIN_ALLOWLIST = {
     "toybox",
     "toybox-full",
     "bluetool",
-    "sweetctl",
+    "namictl",
+    "namifpcd",
     "sweetmon",
     "sweettrace",
     "sweetstate",
@@ -138,8 +195,8 @@ OSS_BIN_ALLOWLIST = {
 }
 
 OSS_LIB_ALLOWLIST = {
-    "SweetHaptics.dylib",
-    "SweetFPS.dylib",
+    "NamiHaptics.dylib",
+    "NamiFPS.dylib",
     "ios27-shims/sweet_backlight_shim.dylib",
     "ios27-shims/sweet_cb_barrier.dylib",
     "ios27-shims/sweet_mad_shim.dylib",
@@ -161,6 +218,22 @@ def assert_non_proprietary_path(rel_path: str) -> None:
         raise InstallerError(f"Refusing to pack potentially proprietary/private file into OSS bundle: {norm}")
 
 
+def stage_licenses(stage: Path, repo_root: Path, git_sha: str) -> None:
+    """Copy LICENSE_FILES to stage/licenses/ and write a README naming each one and where the source is."""
+    dst_root = stage / "licenses"
+    for rel in LICENSE_FILES:
+        src = repo_root / rel
+        if not src.is_file() or src.stat().st_size == 0:
+            raise InstallerError(f"Cannot pack a release without its licence file: {rel}")
+        dst = dst_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    lines = ["# Licences", "", "Not every archive contains every component listed here.", ""]
+    lines += [f"- [{rel}]({rel}): {what}" for rel, what in LICENSE_FILES.items()]
+    lines += ["", f"Source code: {SOURCE_URL} (packed from commit {git_sha}).", ""]
+    (dst_root / "README.md").write_text("\n".join(lines), encoding="utf-8")
+
+
 def _newest_match(base: Path, pattern: str) -> Path | None:
     if not base.is_dir():
         return None
@@ -172,10 +245,11 @@ def _newest_match(base: Path, pattern: str) -> Path | None:
 
 
 def _find_kernel_in_dir(kdir: Path) -> Path | None:
-    for name in ("kernel.development.sweet", "kernel.development.sweet.gz"):
-        p = kdir / name
-        if p.is_file():
-            return p
+    for base in KERNEL_FILENAMES:
+        for name in (base, base + ".gz"):
+            p = kdir / name
+            if p.is_file():
+                return p
     return None
 
 
@@ -205,7 +279,7 @@ def discover_local_oss_sources(
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Locate locally built open-source ios27-redfin artifacts (kernel, shim, Metal, audio, shims, tools)."""
+    """Locate locally built open-source NamiOS artifacts (kernel, shim, Metal, audio, shims, tools)."""
     pf = pf27_dir or default_pf27_dir()
     manifest_toml = repo_root / "state" / "redfin.toml"
     state_data: dict[str, Any] = {}
@@ -225,9 +299,7 @@ def discover_local_oss_sources(
                 kernel_path = hit
                 break
     if kernel_path is None:
-        cand = _newest_match(pf / "builds" / "xnu", "*/kernel.development.sweet*")
-        if cand:
-            kernel_path = cand
+        kernel_path = _newest_match(pf / "builds" / "xnu", "*/kernel.*.nami*")
 
     # 2. Boot shim LZ4 (standalone build or extractable from flashed/boot image)
     shim_path: Path | None = _newest_match(pf / "builds" / "shim", "*/shim-Image.lz4")
@@ -243,18 +315,18 @@ def discover_local_oss_sources(
                     shim_fallback_img = cand
                     break
 
-    # 3. HakiosMetal.bundle & RedwoodAudio.driver
+    # 3. NamiMetal.bundle & RedwoodAudio.driver
     hmetal_dir: Path | None = None
     audio_dir: Path | None = None
     for b in state_data.get("bundle", []):
         p = b.get("path", "")
         src = b.get("source", "")
-        if p == "/System/Library/Extensions/HakiosMetal.bundle" and src and (pf / src).is_dir():
+        if p == "/System/Library/Extensions/NamiMetal.bundle" and src and (pf / src).is_dir():
             hmetal_dir = pf / src
         elif p == "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver" and src and (pf / src).is_dir():
             audio_dir = pf / src
     if hmetal_dir is None:
-        hmetal_dir = _newest_match(pf / "builds" / "hmetal-mesa", "*/bench/HakiosMetal.bundle")
+        hmetal_dir = _newest_match(pf / "builds" / "hmetal-mesa", "*/bench/NamiMetal.bundle")
     if audio_dir is None:
         audio_dir = _newest_match(
             pf / "builds" / "ios27-userland",
@@ -305,15 +377,17 @@ def discover_local_oss_sources(
             break
 
     # 6. hm-env.default from repo
-    hm_env = repo_root / "phone" / "hmetal" / "bench" / "hm-env.default"
+    hm_env = repo_root / "metal" / "bench" / "hm-env.default"
+    if not hm_env.is_file():
+        hm_env = repo_root / "phone" / "hmetal" / "bench" / "hm-env.default"
 
     missing = []
     if kernel_path is None:
-        missing.append("kernel.development.sweet")
+        missing.append("kernel.development.nami")
     if shim_path is None and shim_fallback_img is None:
         missing.append("shim-Image.lz4")
     if hmetal_dir is None:
-        missing.append("HakiosMetal.bundle")
+        missing.append("NamiMetal.bundle")
     if audio_dir is None:
         missing.append("RedwoodAudio.driver")
 
@@ -323,7 +397,7 @@ def discover_local_oss_sources(
         "kernel": str(kernel_path) if kernel_path else None,
         "shim": str(shim_path) if shim_path else None,
         "shim_fallback_img": str(shim_fallback_img) if shim_fallback_img else None,
-        "hakios_metal": str(hmetal_dir) if hmetal_dir else None,
+        "nami_metal": str(hmetal_dir) if hmetal_dir else None,
         "redwood_audio": str(audio_dir) if audio_dir else None,
         "hm_env": str(hm_env) if hm_env.is_file() else None,
         "pacstrip": str(pacstrip_bin) if pacstrip_bin else None,
@@ -372,13 +446,27 @@ def pack_oss_bundle(
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
     include_host_pacstrip: bool = True,
+    kernel_override: Path | None = None,
+    kexts_dir: Path | None = None,
+    include_kext_sdk: bool = False,
+    reproducible: bool = False,
     log: LogFn = print,
 ) -> dict[str, Any]:
-    """Create a clean, redistributable open-source ios27-redfin release tarball (.tar.gz).
+    """Create a clean, redistributable open-source NamiOS release tarball (.tar.gz).
 
     Contains ZERO proprietary Apple, Google, or Qualcomm files.
+    Optionally bundles a generic base kernel (`kernel_override`), precompiled open-source
+    driver packs (`kexts_dir` -> `kexts/*.kext`), and `nami-kext-sdk` (`include_kext_sdk`).
     """
     info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf27_dir)
+    if kernel_override is not None:
+        ko = Path(kernel_override)
+        if not ko.is_file():
+            raise InstallerError(f"Generic kernel override not found: {ko}")
+        info["kernel"] = str(ko)
+        if "kernel.development.nami" in info["missing"]:
+            info["missing"].remove("kernel.development.nami")
+            info["ready"] = len(info["missing"]) == 0
     if not info["ready"]:
         raise InstallerError(f"Cannot create open-source bundle; missing local builds: {', '.join(info['missing'])}")
 
@@ -396,19 +484,20 @@ def pack_oss_bundle(
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="ios27-packoss-") as td:
-        stage = Path(td) / "ios27-redfin-oss"
+        stage = Path(td) / "namios-oss"
         stage.mkdir()
 
         # 1. Kernel (decompress .gz if stored compressed so bundle always holds raw Mach-O)
         ksrc = Path(info["kernel"])
-        kdst = stage / "kernel" / "kernel.development.sweet"
+        kname = ksrc.name[:-3] if ksrc.name.endswith(".gz") else ksrc.name
+        kdst = stage / "kernel" / kname
         kdst.parent.mkdir(parents=True, exist_ok=True)
         if ksrc.suffix == ".gz":
             with gzip.open(ksrc, "rb") as fin, open(kdst, "wb") as fout:
                 shutil.copyfileobj(fin, fout)
         else:
             shutil.copy2(ksrc, kdst)
-        log(f"  + kernel/kernel.development.sweet ({kdst.stat().st_size // (1024 * 1024)} MiB)")
+        log(f"  + kernel/{kname} ({kdst.stat().st_size // (1024 * 1024)} MiB)")
 
         # 2. Boot shim LZ4
         sdst = stage / "shim" / "shim-Image.lz4"
@@ -421,10 +510,12 @@ def pack_oss_bundle(
                 raise InstallerError("Failed to extract shim-Image.lz4 from local boot image.")
         log(f"  + shim/shim-Image.lz4 ({sdst.stat().st_size // 1024} KiB)")
 
-        # 3. HakiosMetal.bundle & RedwoodAudio.driver
-        hm_dst = stage / "rootfs" / "System" / "Library" / "Extensions" / "HakiosMetal.bundle"
-        shutil.copytree(Path(info["hakios_metal"]), hm_dst)
-        log("  + rootfs/System/Library/Extensions/HakiosMetal.bundle")
+        # 3. NamiMetal.bundle & RedwoodAudio.driver
+        hm_src = Path(info["nami_metal"])
+        hm_bname = hm_src.name if hm_src.name.endswith(".bundle") else "NamiMetal.bundle"
+        hm_dst = stage / "rootfs" / "System" / "Library" / "Extensions" / hm_bname
+        shutil.copytree(hm_src, hm_dst)
+        log(f"  + rootfs/System/Library/Extensions/{hm_bname}")
 
         au_dst = stage / "rootfs" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver"
         shutil.copytree(Path(info["redwood_audio"]), au_dst)
@@ -452,6 +543,66 @@ def pack_oss_bundle(
             os.chmod(pdst, 0o755)
             log("  + host/pacstrip")
 
+        # 6b. Optional precompiled open-source drop-in kext pack (`kexts/*.kext`)
+        bundled_kexts: list[str] = []
+        if kexts_dir is not None:
+            kd = Path(kexts_dir)
+            if not kd.is_dir():
+                raise InstallerError(f"Kexts directory not found: {kd}")
+            import importlib.util
+            import sys as _sys
+
+            link_py = repo_root / "tools" / "nami-kext-link.py"
+            nkl = _sys.modules.get("nami_kext_link")
+            if nkl is None and link_py.is_file():
+                sp = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+                if sp and sp.loader:
+                    nkl = importlib.util.module_from_spec(sp)
+                    _sys.modules["nami_kext_link"] = nkl
+                    sp.loader.exec_module(nkl)
+            k_dst_dir = stage / "kexts"
+            k_dst_dir.mkdir(parents=True, exist_ok=True)
+            for kf in sorted(kd.glob("*.kext")):
+                if not kf.is_file():
+                    continue
+                assert_non_proprietary_path(f"kexts/{kf.name}")
+                if nkl is not None:
+                    try:
+                        nkl.read_kext_meta(kf)
+                    except Exception as exc:
+                        raise InstallerError(f"Invalid drop-in kext {kf.name}: {exc}") from exc
+                shutil.copy2(kf, k_dst_dir / kf.name)
+                bundled_kexts.append(kf.name)
+            if bundled_kexts:
+                log(f"  + kexts/ ({len(bundled_kexts)} drop-in kext(s): {', '.join(bundled_kexts)})")
+
+        # 6c. Optional open-source `nami-kext-sdk` (headers + KPI export list + kext build tools)
+        sdk_manifest: dict[str, Any] | None = None
+        if include_kext_sdk:
+            import importlib.util
+            import sys as _sys
+
+            mk_py = repo_root / "tools" / "mk-nami-kext.py"
+            if not mk_py.is_file():
+                raise InstallerError(f"Missing {mk_py} required for --include-kext-sdk")
+            sp = importlib.util.spec_from_file_location("mk_nami_kext", mk_py)
+            assert sp and sp.loader
+            mk_mod = importlib.util.module_from_spec(sp)
+            _sys.modules["mk_nami_kext"] = mk_mod
+            sp.loader.exec_module(mk_mod)
+            sdk_manifest = mk_mod.export_nami_kext_sdk(stage / "nami-kext-sdk", repo_root=repo_root)
+            log(
+                f"  + nami-kext-sdk/ (abi={sdk_manifest['kpi_abi_version']}, "
+                f"{sdk_manifest['headers']} headers, {sdk_manifest['kpi_exports']} KPI exports)"
+            )
+
+        # 6d. Licence texts and credits
+        no_text = sorted(UNLICENSED_BINS & {Path(rel).name for rel in info["userland_files"]})
+        if no_text:
+            raise InstallerError(f"No licence text in the repository for: {', '.join(no_text)} (add it to LICENSE_FILES)")
+        stage_licenses(stage, repo_root, git_sha)
+        log(f"  + licenses/ ({len(LICENSE_FILES)} files)")
+
         # 7. Final strict proprietary audit + manifest generation
         file_hashes: dict[str, dict[str, Any]] = {}
         for p in sorted(stage.rglob("*")):
@@ -466,26 +617,36 @@ def pack_oss_bundle(
                 "mode": oct(st.st_mode & 0o7777),
             }
 
+        created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if reproducible:
+            try:
+                rt = subprocess.run(
+                    ["git", "-C", str(repo_root), "log", "-1", "--format=%cI", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                )
+                if rt.returncode == 0 and rt.stdout.strip():
+                    created_at = rt.stdout.strip()
+                else:
+                    created_at = "1970-01-01T00:00:00Z"
+            except OSError:
+                created_at = "1970-01-01T00:00:00Z"
+
         manifest = {
             "schema": 1,
-            "name": "ios27-redfin-oss",
+            "name": "namios-oss",
             "version": __version__,
             "git_sha": git_sha,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "created_at": created_at,
             "proprietary_files_included": False,
-            "license_note": "MIT (original port/drivers/tools/Mesa) and APSL-2.0 (XNU kernel). Zero Apple/Google/Qualcomm proprietary files.",
+            "kexts_included": bundled_kexts,
+            "kext_sdk": sdk_manifest,
+            "license_note": "MIT (original port/drivers/tools/Mesa), APSL-2.0 (XNU kernel) and GPL-3.0 (namifpcd). Zero Apple/Google/Qualcomm proprietary files.",
             "files": file_hashes,
         }
         (stage / OSS_MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-        tmp_out = output_path.with_suffix(output_path.suffix + ".part")
-        try:
-            with tarfile.open(tmp_out, "w:gz") as tf:
-                tf.add(stage, arcname="ios27-redfin-oss")
-            os.replace(tmp_out, output_path)
-        except Exception:
-            tmp_out.unlink(missing_ok=True)
-            raise
+        _deterministic_tar_gz(stage, "namios-oss", output_path)
 
     out_sha = sha256_file(output_path)
     out_size = output_path.stat().st_size
@@ -497,6 +658,314 @@ def pack_oss_bundle(
         "git_sha": git_sha,
         "file_count": len(file_hashes),
     }
+
+
+def _deterministic_tar_gz(src_dir: Path, arcroot: str, dest_path: Path) -> None:
+    """Write a bit-for-bit reproducible .tar.gz (sorted entries, mtime=0, uid/gid=0)."""
+    tmp_out = dest_path.with_suffix(dest_path.suffix + ".part")
+    try:
+        with open(tmp_out, "wb") as raw_f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+                with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                    items = [src_dir] + sorted(src_dir.rglob("*"), key=lambda p: p.relative_to(src_dir).as_posix())
+                    for p in items:
+                        rel = p.relative_to(src_dir).as_posix() if p != src_dir else ""
+                        arcname = f"{arcroot}/{rel}" if rel else arcroot
+                        ti = tf.gettarinfo(str(p), arcname=arcname)
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = "root"
+                        ti.gname = "root"
+                        ti.mtime = 0
+                        if p.is_file():
+                            with open(p, "rb") as fobj:
+                                tf.addfile(ti, fobj)
+                        else:
+                            tf.addfile(ti)
+        os.replace(tmp_out, dest_path)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+
+def _verify_driverless_kernel(kernel_path: Path) -> bool:
+    """Confirm a base kernel Mach-O contains zero hardware-driver sentinel symbols."""
+    sentinels = {
+        "_sweet_gpu_startup",
+        "_sweet_wlan_startup",
+        "_redwood_adsp_startup",
+        "_sweet_usb_startup",
+        "_sweet_bt_autostart",
+        "_sweet_nfc_startup",
+    }
+    import importlib.util
+    import sys as _sys
+
+    link_py = REPO_ROOT / "tools" / "nami-kext-link.py"
+    nkl = _sys.modules.get("nami_kext_link")
+    if nkl is None and link_py.is_file():
+        sp = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+        if sp and sp.loader:
+            nkl = importlib.util.module_from_spec(sp)
+            _sys.modules["nami_kext_link"] = nkl
+            sp.loader.exec_module(nkl)
+    if nkl is None:
+        return True
+    syms, _ = nkl.extract_kernel_symbols(kernel_path)
+    present = sorted(s for s in sentinels if s in syms)
+    if present:
+        raise InstallerError(
+            f"Refusing to package {kernel_path.name} as a generic NAMI_NO_DRIVERS=1 kernel: "
+            f"contains hardware-driver symbols ({', '.join(present)})"
+        )
+    return True
+
+
+def _audit_stage_cleanliness(stage_dir: Path, repo_root: Path) -> None:
+    """Enforce PROPRIETARY_DENY_RE and run tools/agent/secret-scan.py over staged text files."""
+    for p in sorted(stage_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(stage_dir).as_posix()
+        assert_non_proprietary_path(rel)
+
+    scanner = repo_root / "tools" / "agent" / "secret-scan.py"
+    if scanner.is_file():
+        import sys as _sys
+
+        text_files = [
+            str(p)
+            for p in sorted(stage_dir.rglob("*"))
+            if p.is_file() and p.suffix.lower() in (".json", ".txt", ".h", ".py", ".md", ".toml", ".default")
+        ]
+        if text_files:
+            r = subprocess.run(
+                [_sys.executable, str(scanner), *text_files],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r.returncode != 0:
+                raise InstallerError(
+                    f"secret-scan rejected release artifact(s):\n{(r.stderr or r.stdout).strip()}"
+                )
+
+
+def pack_oss_release(
+    release_dir: Path,
+    *,
+    tag: str | None = None,
+    device: str = "redfin",
+    repo_root: Path = REPO_ROOT,
+    pf27_dir: Path | None = None,
+    generic_kernel: Path | None = None,
+    kexts_dir: Path | None = None,
+    include_host_pacstrip: bool = True,
+    verify_driverless: bool = True,
+    log: LogFn = print,
+) -> dict[str, Any]:
+    """Build a complete, reproducible GitHub Release artifact directory (SYS-31).
+
+    Emits:
+      - `namios-oss-<tag>.tar.gz` (generic base kernel + shim + NamiMetal + OSS phone tools + kexts + SDK)
+      - `nami-kext-sdk-<tag>.tar.gz` (standalone out-of-tree kext SDK)
+      - `namios-kexts-<device>-<tag>.tar.gz` (standalone drop-in `.kext` pack, when `kexts_dir` provided)
+      - `shim-Image.lz4` (standalone board-agnostic ARM64 boot shim)
+      - `kernel.development.nami.gz` (standalone generic base kernel, verified driverless)
+      - `namios-licenses-<tag>.tar.gz` (licence texts and credits; also inside each archive above as `licenses/`)
+      - `SHA256SUMS` and `release-manifest.json`
+
+    Strictly enforces `PROPRIETARY_DENY_RE` and `tools/agent/secret-scan.py` (zero proprietary/PII files).
+    """
+    import importlib.util
+    import sys as _sys
+    import tempfile
+
+    git_sha = "unknown"
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=10", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0:
+            git_sha = r.stdout.strip()
+    except OSError:
+        pass
+
+    rel_tag = (tag or f"v{__version__}-{git_sha}").strip()
+    release_dir = Path(release_dir)
+    release_dir.mkdir(parents=True, exist_ok=True)
+
+    # Locate generic NAMI_NO_DRIVERS=1 kernel if not explicitly passed
+    kpath = Path(generic_kernel) if generic_kernel else None
+    if kpath is None:
+        default_nodrv = (
+            Path.home()
+            / "redfin27-build"
+            / "work"
+            / "xnu-nodrivers"
+            / "dst"
+            / "System"
+            / "Library"
+            / "Kernels"
+            / "kernel.development.nami"
+        )
+        if default_nodrv.is_file():
+            kpath = default_nodrv
+
+    # Verify kernel is driverless (decompress to temp if .gz)
+    with tempfile.TemporaryDirectory(prefix="namios-rel-") as td:
+        tmp = Path(td)
+        raw_kernel: Path | None = None
+        if kpath is not None:
+            if not kpath.is_file():
+                raise InstallerError(f"Generic kernel not found: {kpath}")
+            if kpath.suffix == ".gz":
+                raw_kernel = tmp / kpath.stem
+                with gzip.open(kpath, "rb") as fin, open(raw_kernel, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+            else:
+                raw_kernel = kpath
+            if verify_driverless:
+                _verify_driverless_kernel(raw_kernel)
+
+        # 1. Unified namios-oss-<tag>.tar.gz (directly consumable by installer/)
+        oss_tar = release_dir / f"namios-oss-{rel_tag}.tar.gz"
+        oss_res = pack_oss_bundle(
+            output_path=oss_tar,
+            repo_root=repo_root,
+            pf27_dir=pf27_dir,
+            include_host_pacstrip=include_host_pacstrip,
+            kernel_override=raw_kernel,
+            kexts_dir=kexts_dir,
+            include_kext_sdk=True,
+            reproducible=True,
+            log=log,
+        )
+
+        # Unpack staged OSS bundle briefly to extract standalone shim, kernel, SDK, and kexts consistently
+        verify_stage = resolve_oss_bundle(
+            [{"kind": "oss_tar", "path": str(oss_tar)}],
+            work_dir=tmp / "verify-stage",
+            repo_root=repo_root,
+            log=lambda _: None,
+        )
+        _audit_stage_cleanliness(verify_stage, repo_root)
+
+        staged_kern = find_staged_kernel(verify_stage)
+        assert staged_kern is not None
+        if verify_driverless:
+            _verify_driverless_kernel(staged_kern)
+
+        # 2. Standalone shim-Image.lz4
+        shim_out = release_dir / "shim-Image.lz4"
+        shutil.copy2(verify_stage / "shim" / "shim-Image.lz4", shim_out)
+
+        # 3. Standalone generic kernel.development.nami.gz (deterministic gzip mtime=0)
+        kern_gz_out = release_dir / f"{staged_kern.name}.gz"
+        with open(staged_kern, "rb") as fin, open(kern_gz_out, "wb") as raw_f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gzf:
+                shutil.copyfileobj(fin, gzf)
+
+        # 4. Standalone nami-kext-sdk-<tag>.tar.gz
+        sdk_dir = find_staged_kext_sdk(verify_stage)
+        if sdk_dir is None:
+            raise InstallerError("Internal error: nami-kext-sdk missing from staged OSS bundle")
+        sdk_meta = json.loads((sdk_dir / "nami-kext-sdk.json").read_text(encoding="utf-8"))
+        stage_licenses(sdk_dir, repo_root, git_sha)
+        sdk_tar = release_dir / f"nami-kext-sdk-{rel_tag}.tar.gz"
+        _deterministic_tar_gz(sdk_dir, f"nami-kext-sdk-{rel_tag}", sdk_tar)
+
+        # 5. Standalone namios-kexts-<device>-<tag>.tar.gz (if kexts were bundled)
+        link_py = repo_root / "tools" / "nami-kext-link.py"
+        nkl = _sys.modules.get("nami_kext_link")
+        if nkl is None and link_py.is_file():
+            sp = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+            if sp and sp.loader:
+                nkl = importlib.util.module_from_spec(sp)
+                _sys.modules["nami_kext_link"] = nkl
+                sp.loader.exec_module(nkl)
+
+        staged_kexts = find_staged_kexts(verify_stage)
+        kext_records: list[dict[str, Any]] = []
+        kexts_tar: Path | None = None
+        if staged_kexts:
+            # Verify entire kext bundle prelinks cleanly against the packaged generic kernel!
+            if nkl is not None:
+                nkl.prelink_kexts(staged_kern, staged_kexts, base_va=0xFFFFFE0008000000)
+            kstage = tmp / "kexts-pack"
+            (kstage / "kexts").mkdir(parents=True)
+            for kf in staged_kexts:
+                meta = nkl.read_kext_meta(kf) if nkl is not None else {"name": kf.stem, "version": "0.0.0", "kpi_abi_version": 1}
+                shutil.copy2(kf, kstage / "kexts" / kf.name)
+                kext_records.append({
+                    "filename": kf.name,
+                    "name": meta["name"],
+                    "version": meta["version"],
+                    "kpi_abi_version": meta["kpi_abi_version"],
+                    "size_bytes": kf.stat().st_size,
+                    "sha256": sha256_file(kf),
+                })
+            pack_meta = {
+                "schema": 1,
+                "device": device,
+                "tag": rel_tag,
+                "git_sha": git_sha,
+                "kpi_abi_version": sdk_meta["kpi_abi_version"],
+                "kexts": kext_records,
+            }
+            (kstage / "kexts-pack-manifest.json").write_text(json.dumps(pack_meta, indent=2) + "\n", encoding="utf-8")
+            stage_licenses(kstage, repo_root, git_sha)
+            _audit_stage_cleanliness(kstage, repo_root)
+            kexts_tar = release_dir / f"namios-kexts-{device}-{rel_tag}.tar.gz"
+            _deterministic_tar_gz(kstage, f"namios-kexts-{device}-{rel_tag}", kexts_tar)
+
+        # 5b. Standalone namios-licenses-<tag>.tar.gz: covers the bare kernel and shim downloads
+        lic_tar = release_dir / f"namios-licenses-{rel_tag}.tar.gz"
+        _deterministic_tar_gz(verify_stage / "licenses", f"namios-licenses-{rel_tag}", lic_tar)
+
+        # 6. Collect release artifacts, enforce denylist, emit release-manifest.json & SHA256SUMS
+        artifact_paths = [oss_tar, sdk_tar, shim_out, kern_gz_out, lic_tar]
+        if kexts_tar is not None:
+            artifact_paths.append(kexts_tar)
+
+        artifacts_meta: dict[str, dict[str, Any]] = {}
+        for ap in sorted(artifact_paths, key=lambda p: p.name):
+            assert_non_proprietary_path(ap.name)
+            artifacts_meta[ap.name] = {
+                "size_bytes": ap.stat().st_size,
+                "sha256": sha256_file(ap),
+            }
+
+        release_manifest = {
+            "schema": 1,
+            "name": "namios-oss-release",
+            "tag": rel_tag,
+            "device": device,
+            "installer_version": __version__,
+            "git_sha": git_sha,
+            "kpi_abi_version": sdk_meta["kpi_abi_version"],
+            "generic_kernel_driverless": bool(verify_driverless),
+            "proprietary_files_included": False,
+            "secret_scan_clean": True,
+            "oss_bundle_files": oss_res["file_count"],
+            "kexts": kext_records,
+            "artifacts": artifacts_meta,
+        }
+        manifest_path = release_dir / "release-manifest.json"
+        manifest_path.write_text(json.dumps(release_manifest, indent=2) + "\n", encoding="utf-8")
+        _audit_stage_cleanliness(release_dir, repo_root)
+
+        sha_lines = [
+            f"{artifacts_meta[name]['sha256']}  {name}"
+            for name in sorted(artifacts_meta)
+        ]
+        sha_lines.append(f"{sha256_file(manifest_path)}  {manifest_path.name}")
+        (release_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+
+    log(f"Created verified OSS release pack ({len(artifacts_meta)} artifacts) -> {release_dir}")
+    return release_manifest
 
 
 def resolve_oss_bundle(
@@ -534,7 +1003,7 @@ def resolve_oss_bundle(
                         continue
                     zf.extract(m, stage)
 
-        # Locate manifest root (may be nested in ios27-redfin-oss/)
+        # Locate manifest root (may be nested in namios-oss/)
         mf_path = stage / OSS_MANIFEST_NAME
         if not mf_path.is_file():
             nested = list(stage.glob(f"*/{OSS_MANIFEST_NAME}"))
@@ -554,6 +1023,10 @@ def resolve_oss_bundle(
             got = sha256_file(fp)
             if meta.get("sha256") and got != meta["sha256"]:
                 raise InstallerError(f"Open-source bundle SHA-256 mismatch for {rel}: {got} != {meta['sha256']}")
+        if find_staged_kernel(root) is None:
+            raise InstallerError("Open-source bundle missing required component: kernel/kernel.{development,release}.nami")
+        if find_staged_metal(root) is None:
+            raise InstallerError("Open-source bundle missing required component: rootfs/System/Library/Extensions/NamiMetal.bundle")
         for req in OSS_REQUIRED_COMPONENTS:
             if not (root / req).is_file():
                 raise InstallerError(f"Open-source bundle missing required component: {req}")
@@ -566,18 +1039,19 @@ def resolve_oss_bundle(
     info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf)
     if not info["ready"]:
         raise InstallerError(
-            "No open-source ios27-redfin build pack found and local builds are incomplete "
-            f"(missing: {', '.join(info['missing'])}). Drop an ios27-redfin-oss-*.tar.gz release pack "
+            "No open-source NamiOS build pack found and local builds are incomplete "
+            f"(missing: {', '.join(info['missing'])}). Drop a namios-oss-*.tar.gz release pack "
             "or build the local repo targets first."
         )
 
-    log(f"Staging open-source artifacts from local ios27-redfin builds ({pf})...")
+    log(f"Staging open-source artifacts from local NamiOS builds ({pf})...")
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True, exist_ok=True)
 
     ksrc = Path(info["kernel"])
-    kdst = stage / "kernel" / "kernel.development.sweet"
+    kname = ksrc.name[:-3] if ksrc.name.endswith(".gz") else ksrc.name
+    kdst = stage / "kernel" / kname
     kdst.parent.mkdir(parents=True, exist_ok=True)
     if ksrc.suffix == ".gz":
         with gzip.open(ksrc, "rb") as fin, open(kdst, "wb") as fout:
@@ -593,7 +1067,9 @@ def resolve_oss_bundle(
         if not _extract_shim_from_boot_img(Path(info["shim_fallback_img"]), sdst):
             raise InstallerError("Failed to extract shim-Image.lz4 from local boot image.")
 
-    shutil.copytree(Path(info["hakios_metal"]), stage / "rootfs" / "System" / "Library" / "Extensions" / "HakiosMetal.bundle")
+    hm_src = Path(info["nami_metal"])
+    hm_bname = hm_src.name if hm_src.name.endswith(".bundle") else "NamiMetal.bundle"
+    shutil.copytree(hm_src, stage / "rootfs" / "System" / "Library" / "Extensions" / hm_bname)
     shutil.copytree(
         Path(info["redwood_audio"]),
         stage / "rootfs" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver",

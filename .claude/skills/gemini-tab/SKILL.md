@@ -1,6 +1,6 @@
 ---
 name: gemini-tab
-description: How to pick up, watch and steer the owner's live Gemini browser chat (gemini.google.com, driving ios27-redfin through the Redfin IOS27 MCP) from WSL - finding its mirror folder, reading state, getting woken when Gemini finishes a turn, hits a usage limit or switches its model to Auto, and sending prompts, clicking its suggested replies or starting a new chat. Use when the owner mentions "the Gemini tab", "the Gemini chat" or "the Gemini session", asks you to monitor it, or asks you to tell it what to do next.
+description: How to pick up, watch and steer the owner's live Gemini browser chat (gemini.google.com, driving NamiOS (ios27-redfin) through the Redfin IOS27 MCP) from WSL - finding its mirror folder, reading state, getting woken when Gemini finishes a turn, hits a usage limit or switches its model to Auto, and sending prompts, clicking its suggested replies or starting a new chat. Use when the owner mentions "the Gemini tab", "the Gemini chat" or "the Gemini session", asks you to monitor it, or asks you to tell it what to do next.
 ---
 
 # Following the owner's Gemini tab

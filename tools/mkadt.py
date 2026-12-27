@@ -3,10 +3,13 @@
 
 Target identity is iPhone 11 Pro (iPhone12,3 / D421AP, A13 t8030), matching the 24C69 IPSW userland
 (1125x2436 @3x OLED, 60 Hz, no Dynamic Island, exclaves disabled). Pixel 5 SM7250 MMIO addresses and
-xiaomi,sweet / google,flame compat strings are kept for SweetPlatformExpert matching.
-Usage:  mkadt.py OUT.adt [--adt D421AP.adt] [--dump] [--qemu] [--highmem] [--camera] [--flash] [--backlight] [--gamut] [--mesa] [--pixel5-buttons]
+xiaomi,sweet / google,flame compat strings are kept for NamiPlatformExpert matching.
+Usage:  mkadt.py OUT.adt [--device NAME] [--adt D421AP.adt] [--dump] [--qemu] [--highmem]
+                 [--camera|--no-camera] [--flash|--no-flash] [--backlight|--no-backlight]
+                 [--gamut [P3|sRGB]] [--mesa|--no-mesa] [--haptics|--no-haptics] [--pixel5-buttons [SPEC]]
 """
-import hashlib, os, struct, sys
+import hashlib, os, re, struct, subprocess, sys, tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
@@ -42,8 +45,14 @@ FB_W, FB_H, FB_STRIDE = 1080, 2340, 1080 * 4
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
 VTIMER_INTID = 19
-# QEMU virt (-M virt,gic-version=3 -cpu cortex-a76): GICD/GICR and the generic timer's CNTFRQ
+# QEMU virt (-M virt,gic-version=3 -cpu cortex-a76 -m 2048): RAM is 0x40000000..0xc0000000.
+# QEMU places DTB, shim Image, and initrd below 0x60000000; XNU takes 0x60000000..0xb0000000
+# (1280 MiB), leaving 0xb0000000..0xc0000000 for pram (+4 MiB) and shim ramlog stash.
+QEMU_PHYS_BASE = 0x60000000
+QEMU_MEM_SIZE = 0x50000000
+QEMU_PRAM_PA = 0xb0400000
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
+QEMU_PL011, QEMU_PL011_SIZE = 0x09000000, 0x1000
 QEMU_VTIMER_INTID = 27
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
@@ -129,6 +138,97 @@ PANIC_LOG_PA = PANIC_LOG_PA_REDFIN  # was 0x1f9000000 (sunfish), inside XNU's ra
 PANIC_LOG_SIZE = 0x80000
 
 
+# Curated, verified iOS 27.3 (24C69) persona profiles (SYS-18).
+# MobileGestalt tables, SpringBoard expectations, and sweet_abp.c dyld-cache hooks are tied to the
+# installed IPSW, so persona selection stays within this tested catalog rather than arbitrary models.
+CURATED_IOS_PROFILES = {
+    'd421ap': {
+        'profile': 'd421ap',
+        'version': '27.3',
+        'build': '24C69',
+        'product': 'iPhone12,3',
+        'device_class': 'd421ap',
+        'compat_class': 'D421AP',
+        'target_type': 'D421',
+        'target_sub_type': 'D421AP',
+        'soc_generation': 'H12',
+        'chip_id': 0x8030,
+        'board_id': 0x06,
+        'baseband_chipset': 'mav17',
+        'exclaves': False,
+        'canvas_width': 1125,
+        'canvas_height': 2436,
+        'display_scale': 3,
+        'home_button_type': 2,
+        'role': 'main',
+    },
+    'd49ap': {
+        'profile': 'd49ap',
+        'version': '27.3',
+        'build': '24C69',
+        'product': 'iPhone14,6',
+        'device_class': 'd49ap',
+        'compat_class': 'D49AP',
+        'target_type': 'D49',
+        'target_sub_type': 'D49AP',
+        'soc_generation': 'H14',
+        'chip_id': 0x8110,
+        'board_id': 0x04,
+        'baseband_chipset': 'mav20',
+        'exclaves': False,
+        'canvas_width': 750,
+        'canvas_height': 1334,
+        'display_scale': 2,
+        'home_button_type': 1,
+        'role': 'touchid-cache',
+    },
+}
+
+
+def resolve_ios_persona(device_data=None):
+    """Validate and resolve the curated [ios] persona profile from device.toml.
+
+    Raises ValueError if an unsupported/untested profile or mismatched product/device_class is configured.
+    """
+    ios = (device_data or {}).get('ios') or {}
+    adt_cfg = (device_data or {}).get('adt') or {}
+    prof_key = str(ios.get('profile') or ios.get('device_class_main') or 'd421ap').strip().lower()
+    if prof_key not in CURATED_IOS_PROFILES:
+        valid = ', '.join(sorted(CURATED_IOS_PROFILES))
+        raise ValueError(f"unsupported [ios] profile {prof_key!r} (curated profiles: {valid})")
+    base = dict(CURATED_IOS_PROFILES[prof_key])
+    if ios.get('device_class_main') and str(ios['device_class_main']).strip().lower() != base['device_class']:
+        raise ValueError(
+            f"[ios].device_class_main={ios['device_class_main']!r} conflicts with curated profile {prof_key!r} "
+            f"(expected {base['device_class']!r})"
+        )
+    if ios.get('product_main') and str(ios['product_main']).strip() != base['product']:
+        raise ValueError(
+            f"[ios].product_main={ios['product_main']!r} conflicts with curated profile {prof_key!r} "
+            f"(expected {base['product']!r})"
+        )
+    if ios.get('device_class_touchid'):
+        tid_key = str(ios['device_class_touchid']).strip().lower()
+        if tid_key not in CURATED_IOS_PROFILES:
+            valid = ', '.join(sorted(CURATED_IOS_PROFILES))
+            raise ValueError(f"unsupported [ios].device_class_touchid {tid_key!r} (curated profiles: {valid})")
+    if ios.get('target_type'):
+        base['target_type'] = str(ios['target_type']).strip()
+    if ios.get('soc_generation') or adt_cfg.get('soc_generation'):
+        base['soc_generation'] = str(ios.get('soc_generation') or adt_cfg['soc_generation']).strip()
+    if 'chip_id' in ios:
+        base['chip_id'] = int(ios['chip_id'])
+    if 'board_id' in ios:
+        base['board_id'] = int(ios['board_id'])
+    if ios.get('baseband_chipset') or adt_cfg.get('baseband'):
+        base['baseband_chipset'] = str(ios.get('baseband_chipset') or adt_cfg['baseband']).strip()
+    if 'exclaves' in ios:
+        base['exclaves'] = bool(ios['exclaves'])
+    elif 'exclaves' in adt_cfg:
+        base['exclaves'] = bool(int(adt_cfg['exclaves']))
+    return base
+
+
 # CAMERA (HackiOS xnuloader/loader.c, cam=5 / torch=N): MobileGestalt finds the cameras at
 # IODeviceTree:/arm-io/isp (its camera-rear / camera-front: still-camera, rear-/front-facing-camera),
 # and SpringBoard shows Camera.app only then. The node has neither compatible nor device_type, so no
@@ -137,8 +237,13 @@ PANIC_LOG_SIZE = 0x80000
 # camera node (pearl, burst, slow motion ...) is left out. MobileGestalt caches its answers: move
 # its cache aside once after changing these (/private/var/containers/Shared/SystemGroup/
 # systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist).
-def isp_node(ph):
-    return node('isp', [ph(), ('camera-rear', u32(1)), ('camera-front', u32(1))])
+def isp_node(ph, rear=True, front=True):
+    props = [ph()]
+    if rear:
+        props.append(('camera-rear', u32(1)))
+    if front:
+        props.append(('camera-front', u32(1)))
+    return node('isp', props)
 
 
 def product_camera_node(ph, flash):
@@ -149,7 +254,7 @@ def product_camera_node(ph, flash):
 # (D20AP /arm-io/spi3/mesa), plain properties only. MobileGestalt's DeviceMesaType walks IODeviceTree:/arm-io
 # for a child named "mesa" and reads mesaType; libBKDM1 (biometrickitd -module 1) looks the sensor up with
 # IOServiceNameMatching("biosensor,mesa"). No interrupts, no function-* GPIO/power references and no reg:
-# nothing on this phone drives it; the kernel persona (SweetMesa, kern.sweet_mesa) is a separate object.
+# nothing on this phone drives it; the kernel persona (SweetMesa, nami.input.mesa) is a separate object.
 # Timings copied from D20AP as found (no reader on our side; kept so property lookups see real values).
 def mesa_node(ph, mesa_type=2):
     return node('mesa', [
@@ -192,8 +297,40 @@ PIXEL5_BUTTONS_DEFAULT = {
 }
 
 
+def button_cfg_from_device(device_data):
+    """Build a button-geometry dict from device.toml [buttons] (falling back to PIXEL5_BUTTONS_DEFAULT)."""
+    b = (device_data or {}).get('buttons') or {}
+    if not b:
+        return dict(PIXEL5_BUTTONS_DEFAULT)
+    cfg = dict(PIXEL5_BUTTONS_DEFAULT)
+    if 'display_width_um' in b:
+        cfg['w'] = int(b['display_width_um'])
+    if 'display_height_um' in b:
+        cfg['h'] = int(b['display_height_um'])
+    if 'scale' in b:
+        cfg['scale'] = int(b['scale'])
+    for key in ('power', 'volup', 'voldown'):
+        if key in b:
+            vals = b[key]
+            if not isinstance(vals, (list, tuple)) or len(vals) != 3:
+                raise ValueError(f'[buttons].{key} must be [offset_um, length_um, edge], got {vals!r}')
+            off, length, edge = int(vals[0]), int(vals[1]), int(vals[2])
+            if length <= 0 or edge not in (0, 1, 2, 3):
+                raise ValueError(f'[buttons].{key} invalid geometry/edge: {vals!r}')
+            cfg[key] = (off, length, edge)
+    if cfg['w'] <= 0 or cfg['h'] <= 0 or cfg['scale'] <= 0:
+        raise ValueError(f'[buttons] display_width_um/display_height_um/scale must be > 0: {cfg!r}')
+    if 'home_button_type' in b:
+        cfg['home_button_type'] = int(b['home_button_type'])
+    if 'opposed_power_vol' in b:
+        cfg['opposed_power_vol'] = bool(b['opposed_power_vol'])
+    return cfg
+
+
 def parse_button_spec(spec=None):
-    """Parse None/'1'/'default' or 'W,H,poff,plen,vuoff,vulen,vdoff,vdlen[,scale[,pedge,vuedge,vdedge]]'."""
+    """Parse None/'1'/'default', a dict from button_cfg_from_device(), or 'W,H,poff,plen,vuoff,vulen,vdoff,vdlen[,scale[,pedge,vuedge,vdedge]]'."""
+    if isinstance(spec, dict):
+        return dict(spec)
     cfg = dict(PIXEL5_BUTTONS_DEFAULT)
     if spec is None or str(spec).strip() in ('', '1', 'default', 'pixel5'):
         return cfg
@@ -239,13 +376,16 @@ def apply_pixel5_buttons(root, spec=None):
         _set_prop(prod, prop_name, u32(w, h, off, length, scale, edge))
     p_edge = cfg['power'][2]
     same_side = (cfg['volup'][2] == p_edge and cfg['voldown'][2] == p_edge)
-    _set_prop(btns, 'opposed-power-vol-buttons', u32(0 if same_side else 1))
+    opposed = bool(cfg['opposed_power_vol']) if 'opposed_power_vol' in cfg else (not same_side)
+    if 'home_button_type' in cfg:
+        _set_prop(btns, 'home-button-type', u32(int(cfg['home_button_type'])))
+    _set_prop(btns, 'opposed-power-vol-buttons', u32(1 if opposed else 0))
     return (
         f"buttons {w}x{h}/{scale} "
         f"power=({cfg['power'][0]},{cfg['power'][1]},e{p_edge}) "
         f"volup=({cfg['volup'][0]},{cfg['volup'][1]},e{cfg['volup'][2]}) "
         f"voldown=({cfg['voldown'][0]},{cfg['voldown'][1]},e{cfg['voldown'][2]}) "
-        f"opposed={0 if same_side else 1}"
+        f"opposed={1 if opposed else 0}"
     )
 
 
@@ -289,17 +429,591 @@ def apply_touchid_label(root, center=0.5, width=0.272):
     return f'/product/display0 = real buttons, /product/side-button-location = top edge {off}+{length} (Rest to Open text)'
 
 
-def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backlight=False, gamut=False, mesa=False,
-          pixel5_buttons=False, adt_path=None):
-    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/legacy/qemu-sweet.py).
-    camera=True: /arm-io/isp (Camera.app on the home screen); flash=True: /product/camera flash
-    (the flashlight in Control Center). See CAMERA below.
-    gamut=True (--gamut, opt-in): /product artwork-display-gamut P3 -> sRGB (see below)."""
-    phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
-    gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
+_NAMI_BOARD_RESERVED_KEYS = frozenset({
+    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'wlan-board-data',
+    'boot-fish', 'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
+})
+
+_AUDIO_PIN_BUS_MAP = {'none': 0, 'lpi': 1, 'apps': 2}
+_AUDIO_CFG_MAGIC = 0x4e415531  # "NAU1"
+
+_BATT_PROFILE_MAGIC = 0x4e425031  # "NBP1"
+_BATT_PROFILE_VERSION = 1
+_BATT_PROFILE_BYTES = 1624
+_BATT_OCV_MAX_ROWS = 56
+_BATT_TEMP_COLS = 5
+_BATT_THERM_MAX = 72
+_BATT_CHG_MAX_ROWS = 8
+_BATT_CHG_MAX_STEPS = 8
+
+
+def pack_battery_profile(batt):
+    """Pack device.toml [battery] into the 1624-byte struct nami_battery_profile binary blob."""
+    ocv_temp = [int(x) for x in batt['ocv_temp_c10']]
+    rbat = [int(x) for x in batt['rbat_mohm']]
+    soc_pct = [int(x) for x in batt['ocv_soc_pct']]
+    ocv_dis = [[int(v) for v in row] for row in batt['ocv_discharge_mv']]
+    ocv_chg = [[int(v) for v in row] for row in batt['ocv_charge_mv']]
+    therm = [int(x) for x in (batt.get('therm_mv') or [])]
+    chg_temp = [int(x) for x in batt['chg_temp_c10']]
+    chg_fv = [int(x) for x in batt['chg_fv_mv']]
+    chg_cc = [[int(v) for v in row] for row in batt['chg_cc_ma']]
+
+    if len(ocv_temp) != _BATT_TEMP_COLS or len(rbat) != _BATT_TEMP_COLS:
+        raise ValueError('[battery] ocv_temp_c10 and rbat_mohm must each have 5 entries')
+    ocv_rows = len(soc_pct)
+    if not (2 <= ocv_rows <= _BATT_OCV_MAX_ROWS):
+        raise ValueError(f'[battery] ocv_soc_pct count {ocv_rows} out of 2..{_BATT_OCV_MAX_ROWS}')
+    if len(ocv_dis) != ocv_rows or len(ocv_chg) != ocv_rows:
+        raise ValueError('[battery] ocv_discharge_mv / ocv_charge_mv row count mismatch')
+    for row in ocv_dis + ocv_chg:
+        if len(row) != _BATT_TEMP_COLS:
+            raise ValueError('[battery] every OCV row must have 5 temperature columns')
+    if len(therm) > _BATT_THERM_MAX:
+        raise ValueError(f'[battery] therm_mv count {len(therm)} exceeds {_BATT_THERM_MAX}')
+    chg_rows = len(chg_cc)
+    chg_steps = len(chg_fv)
+    if not (1 <= chg_rows <= _BATT_CHG_MAX_ROWS) or not (1 <= chg_steps <= _BATT_CHG_MAX_STEPS):
+        raise ValueError('[battery] chg_cc_ma / chg_fv_mv dimensions out of bounds')
+    if len(chg_temp) != chg_rows + 1:
+        raise ValueError('[battery] chg_temp_c10 must have chg_rows + 1 entries')
+    for row in chg_cc:
+        if len(row) != chg_steps:
+            raise ValueError('[battery] every chg_cc_ma row must have chg_steps entries')
+
+    buf = bytearray()
+    buf += struct.pack(
+        '<12I',
+        _BATT_PROFILE_MAGIC,
+        _BATT_PROFILE_VERSION,
+        _BATT_PROFILE_BYTES,
+        0,
+        int(batt['design_capacity_mah']),
+        int(batt['fcc_max_ma']),
+        int(batt['fcc_hot_ma']),
+        int(batt['fv_max_mv']),
+        int(batt.get('vbatt_cutoff_mv', 3300)),
+        int(batt.get('fvss_vbatt_mv', 3420)),
+        ocv_rows,
+        0,
+    )
+    buf += struct.pack('<5i5i', *ocv_temp, *rbat)
+    buf += struct.pack(f'<{_BATT_OCV_MAX_ROWS}B', *(soc_pct + [0] * (_BATT_OCV_MAX_ROWS - ocv_rows)))
+    for tbl in (ocv_dis, ocv_chg):
+        flat = [v for row in tbl for v in row]
+        flat += [0] * (_BATT_OCV_MAX_ROWS * _BATT_TEMP_COLS - len(flat))
+        buf += struct.pack(f'<{_BATT_OCV_MAX_ROWS * _BATT_TEMP_COLS}H', *flat)
+    buf += struct.pack(
+        '<IiiI',
+        len(therm),
+        int(batt.get('therm_start_c10', -4000)),
+        int(batt.get('therm_step_c10', 200)),
+        0,
+    )
+    buf += struct.pack(f'<{_BATT_THERM_MAX}H', *(therm + [0] * (_BATT_THERM_MAX - len(therm))))
+    buf += struct.pack(
+        '<4I',
+        chg_rows,
+        chg_steps,
+        int(batt.get('chg_fallback_row', min(1, chg_rows - 1))),
+        0,
+    )
+    chg_temp_pad = chg_temp + [0] * (_BATT_CHG_MAX_ROWS + 1 - len(chg_temp))
+    buf += struct.pack(f'<{_BATT_CHG_MAX_ROWS + 1}iI', *chg_temp_pad, 0)
+    chg_fv_pad = chg_fv + [0] * (_BATT_CHG_MAX_STEPS - chg_steps)
+    buf += struct.pack(f'<{_BATT_CHG_MAX_STEPS}H', *chg_fv_pad)
+    cc_flat = []
+    for r in range(_BATT_CHG_MAX_ROWS):
+        row = chg_cc[r] if r < chg_rows else []
+        cc_flat.extend(row + [0] * (_BATT_CHG_MAX_STEPS - len(row)))
+    buf += struct.pack(f'<{_BATT_CHG_MAX_ROWS * _BATT_CHG_MAX_STEPS}H', *cc_flat)
+    assert len(buf) == _BATT_PROFILE_BYTES, f'expected {_BATT_PROFILE_BYTES}, got {len(buf)}'
+    return bytes(buf)
+
+
+def _pack_audio_port(audio, prefix):
+    """Pack one AFE RX or TX port descriptor into 25 little-endian u32 words."""
+    bus_str = str(audio.get(f'{prefix}_pin_bus', 'none')).strip().lower()
+    if bus_str not in _AUDIO_PIN_BUS_MAP:
+        raise ValueError(f'[audio].{prefix}_pin_bus must be one of none/lpi/apps, got {bus_str!r}')
+    offsets = list(audio.get(f'{prefix}_slot_offsets') or [])
+    if len(offsets) > 8:
+        raise ValueError(f'[audio].{prefix}_slot_offsets has {len(offsets)} entries (max 8)')
+    offsets_padded = [int(x) for x in offsets] + [0xffff] * (8 - len(offsets))
+    return [
+        int(audio.get(f'{prefix}_port', 0)),
+        int(audio.get(f'{prefix}_group', 0)),
+        1 if audio.get(f'{prefix}_group_enable', False) else 0,
+        int(audio.get(f'{prefix}_group_slot_mask', 0)),
+        int(audio.get(f'{prefix}_clk_id', 0)),
+        int(audio.get(f'{prefix}_rate', 48000)),
+        int(audio.get(f'{prefix}_channels', 0)),
+        int(audio.get(f'{prefix}_bits', 0)),
+        int(audio.get(f'{prefix}_slots', 0)),
+        int(audio.get(f'{prefix}_slot_bits', 32)),
+        int(audio.get(f'{prefix}_slot_mask', 0)),
+        _AUDIO_PIN_BUS_MAP[bus_str],
+        int(audio.get(f'{prefix}_pin_first', 0)),
+        int(audio.get(f'{prefix}_pin_count', 0)),
+        int(audio.get(f'{prefix}_pin_func', 0)),
+        int(audio.get(f'{prefix}_pin_drive', 0)),
+        int(audio.get(f'{prefix}_pin_pull', 0)),
+    ] + offsets_padded
+
+
+def _git_show_text(repo_dir, git_sha, rel_path):
+    """Read rel_path at git_sha from repo_dir, or return None if unavailable."""
+    if not git_sha:
+        return None
+    r = subprocess.run(
+        ['git', '-C', str(repo_dir), 'show', f'{git_sha}:{rel_path}'],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def load_device_toml(repo_dir=None, codename=None, git_sha=None):
+    """Load devices/<codename>/device.toml (prefers git_sha if given, else filesystem)."""
+    root_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    dev_name = (codename or os.environ.get('NAMI_DEVICE') or 'redfin').strip() or 'redfin'
+    rel = f'devices/{dev_name}/device.toml'
+    if git_sha:
+        txt = _git_show_text(root_dir, git_sha, rel)
+        if txt is not None:
+            return tomllib.loads(txt)
+    path = root_dir / rel
+    if not path.is_file():
+        raise FileNotFoundError(f'missing device pack: {path}')
+    with path.open('rb') as f:
+        return tomllib.load(f)
+
+
+_NAMI_BOARD_GEN_REL = 'xnu/src/pexpert/pexpert/arm64/nami_board_gen.h'
+
+
+def _extract_xmacro_props(header_text, macro_name):
+    """Extract ADT property names (2nd arg string literal) from a #define MACRO(X) block."""
+    m = re.search(rf'#define\s+{re.escape(macro_name)}\s*\(\s*X\s*\)\s*\\(.*?)(?:\n\s*\n|\Z)', header_text, re.S)
+    if not m:
+        return []
+    body = m.group(1)
+    return re.findall(r'X\s*\(\s*[A-Z0-9_]+\s*,\s*"([^"]+)"', body)
+
+
+def parse_required_board_keys(header_text):
+    """Return {'addrs': [...], 'irqs': [...], 'streams': [...]} required by nami_board_gen.h."""
+    return {
+        'addrs': _extract_xmacro_props(header_text, 'NAMI_PA_LIST'),
+        'irqs': _extract_xmacro_props(header_text, 'NAMI_IRQ_LIST'),
+        'streams': _extract_xmacro_props(header_text, 'NAMI_STREAM_LIST'),
+    }
+
+
+def load_required_board_keys(repo_dir=None, git_sha=None):
+    """Load required /chosen/nami-board property names from the kernel's nami_board_gen.h."""
+    root_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    txt = _git_show_text(root_dir, git_sha, _NAMI_BOARD_GEN_REL) if git_sha else None
+    if txt is None:
+        path = root_dir / _NAMI_BOARD_GEN_REL
+        if not path.is_file():
+            raise FileNotFoundError(f'missing kernel board header: {path}')
+        txt = path.read_text(encoding='utf-8')
+    keys = parse_required_board_keys(txt)
+    if not keys['addrs'] and not keys['irqs'] and not keys['streams']:
+        raise ValueError(f'{_NAMI_BOARD_GEN_REL} defines no NAMI_{{PA,IRQ,STREAM}}_LIST keys')
+    return keys
+
+
+def validate_nami_board_node(root, required_keys, fdt_only=False, board_only_addrs=None):
+    """Validate that root's /chosen/nami-board has all metadata, addrs, irqs, and streams required by the kernel.
+
+    When fdt_only=True (MKIMAGE_ADT_FDT_ONLY=1), only metadata and board_only_addrs are required
+    in the ADT because all FDT-discoverable addrs/irqs/streams are populated from ABL's live FDT.
+    Raises ValueError naming every missing or malformed property.
+    """
+    chosen = next((c for c in root.children if c.name == 'chosen'), None)
+    if chosen is None:
+        raise ValueError('ADT has no /chosen node')
+    board = next((c for c in chosen.children if c.name == 'nami-board'), None)
+    if board is None:
+        raise ValueError('ADT is missing /chosen/nami-board node')
+
+    missing = []
+    for meta in ('codename', 'model', 'soc', 'default-boot-args'):
+        v = board.prop(meta)
+        if v is None or len(v.rstrip(b'\0')) == 0:
+            missing.append(meta)
+    req_addrs = required_keys.get('addrs') or ()
+    if fdt_only:
+        keep = set(board_only_addrs or ())
+        req_addrs = [k for k in req_addrs if k in keep]
+    for k in req_addrs:
+        v = board.prop(k)
+        if v is None or len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
+            missing.append(k)
+    if not fdt_only:
+        for k in required_keys.get('irqs') or ():
+            v = board.prop(k)
+            if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+                missing.append(k)
+        for k in required_keys.get('streams') or ():
+            v = board.prop(k)
+            # 0 is a valid stream ID (e.g. GPU gfx3d_user = [0, 0x401]): check property presence and 8-byte layout only.
+            if v is None or len(v) != 8:
+                missing.append(k)
+    if missing:
+        raise ValueError(f"/chosen/nami-board missing {len(missing)} required key(s): {', '.join(missing)}")
+
+
+def _max_phandle(root):
+    hi, stack = 0, [root]
+    while stack:
+        n = stack.pop()
+        v = n.prop('AAPL,phandle')
+        if v and len(v) >= 4:
+            hi = max(hi, struct.unpack('<I', v[:4])[0])
+        stack += n.children
+    return hi
+
+
+def build_nami_board_node(device_data, phandle_val, fdt_only=False):
+    """Build the /chosen/nami-board ADT node from parsed device.toml data.
+
+    When fdt_only=True, omit FDT-discoverable [soc.addrs], [soc.irqs], and [soc.streams],
+    keeping only metadata, default-boot-args, and [soc].board_only_addrs.
+    """
+    dev = device_data.get('device') or {}
+    for req in ('codename', 'model', 'soc'):
+        if not dev.get(req):
+            raise ValueError(f'device.toml [device] missing required key {req!r}')
+    boot_defs = (device_data.get('boot') or {}).get('defaults') or {}
+    default_args = ' '.join(f'{k}={v}' for k, v in boot_defs.items())
+    soc = device_data.get('soc') or {}
+    addrs = soc.get('addrs') or {}
+    irqs = soc.get('irqs') or {}
+    streams = soc.get('streams') or {}
+    board_only = set(soc.get('board_only_addrs') or ())
+
+    props = [
+        ('AAPL,phandle', u32(phandle_val)),
+        ('codename', cstr(str(dev['codename']))),
+        ('model', cstr(str(dev['model']))),
+        ('soc', cstr(str(dev['soc']))),
+    ]
+    if dev.get('gpu'):
+        props.append(('gpu-model', cstr(str(dev['gpu']))))
+    boot_fish = str((device_data.get('boot') or {}).get('fish') or dev['codename']).strip()
+    if boot_fish:
+        props.append(('boot-fish', cstr(boot_fish)))
+    fw = device_data.get('firmware') or {}
+    if fw.get('wlan_board_data'):
+        props.append(('wlan-board-data', cstr(str(fw['wlan_board_data']))))
+    audio = device_data.get('audio') or {}
+    if audio:
+        words = (
+            [_AUDIO_CFG_MAGIC]
+            + _pack_audio_port(audio, 'rx')
+            + _pack_audio_port(audio, 'tx')
+            + [
+                int(audio.get('mic_codec_addr', 0)),
+                int(audio.get('mic_codec_reset_pin', 0)),
+                int(audio.get('mic_codec_ldo_sid', 0)),
+                int(audio.get('mic_codec_ldo_periph', 0)),
+            ]
+        )
+        props.append(('audio-cfg', u32(*words)))
+        if audio.get('mic_codec'):
+            props.append(('audio-mic-codec', cstr(str(audio['mic_codec']))))
+    batt = device_data.get('battery') or {}
+    if batt:
+        props.append(('battery-profile', pack_battery_profile(batt)))
+    props.append(('default-boot-args', cstr(default_args)))
+
+    for k, v in addrs.items():
+        ks = str(k)
+        if fdt_only and ks not in board_only:
+            continue
+        if not ks.isascii() or len(ks) >= 32:
+            raise ValueError(f'[soc.addrs] key {ks!r} must be ASCII and < 32 bytes for ADT')
+        if ks in _NAMI_BOARD_RESERVED_KEYS or ks.startswith(('irq-', 'stream-')):
+            raise ValueError(f'[soc.addrs] key {ks!r} collides with /chosen/nami-board metadata or prefix')
+        props.append((ks, u64(int(v))))
+
+    if not fdt_only:
+        for k, v in irqs.items():
+            prop = f'irq-{k}'
+            if not prop.isascii() or len(prop) >= 32:
+                raise ValueError(f'[soc.irqs] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+            iv = int(v)
+            if iv < 0 or iv > 0xffffffff:
+                raise ValueError(f'[soc.irqs].{k} out of uint32 range: {iv}')
+            props.append((prop, u32(iv)))
+
+        for k, v in streams.items():
+            prop = f'stream-{k}'
+            if not prop.isascii() or len(prop) >= 32:
+                raise ValueError(f'[soc.streams] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+            if not isinstance(v, (list, tuple)) or len(v) != 2:
+                raise ValueError(f'[soc.streams].{k} must be [sid, mask], got {v!r}')
+            sid, mask = int(v[0]), int(v[1])
+            if sid < 0 or sid > 0xffffffff or mask < 0 or mask > 0xffffffff:
+                raise ValueError(f'[soc.streams].{k} out of uint32 range: {v!r}')
+            props.append((prop, u32(sid, mask)))
+
+    return node('nami-board', props)
+
+
+def resolve_cpu_cluster_types(device_data, ncpus=None):
+    """Resolve per-CPU XNU cluster-type values (0 = SMP, ord('E'), ord('P')) from device.toml.
+
+    Supports either:
+      - explicit [device].cpu_clusters = ["E", "E", ..., "M", ..., "P"] (1-, 2-, or 3-cluster;
+        for XNU's 2-type E/P Edge scheduler, 'E' -> 'E' and 'M'/'P' -> 'P'; homogeneous lists -> 0), or
+      - legacy [device].amp + [device].amp_first_p cutoff (kept 100% backwards-compatible).
+    """
+    dev = (device_data or {}).get('device') or {}
+    count = int(ncpus if ncpus is not None else dev.get('cpus', 8))
+    if count <= 0:
+        return []
+    amp = bool(dev.get('amp', False))
+    explicit = dev.get('cpu_clusters')
+    if explicit is not None:
+        if not isinstance(explicit, (list, tuple)) or len(explicit) != count:
+            raise ValueError(
+                f'[device].cpu_clusters length ({len(explicit) if isinstance(explicit, (list, tuple)) else type(explicit).__name__}) '
+                f'must equal cpus ({count})'
+            )
+        mapped = []
+        for idx, raw in enumerate(explicit):
+            tok = str(raw).strip().upper()
+            if tok in ('E', 'LITTLE', 'SILVER'):
+                mapped.append(ord('E'))
+            elif tok in ('M', 'MID', 'MEDIUM', 'GOLD', 'P', 'BIG', 'PRIME'):
+                mapped.append(ord('P'))
+            elif tok in ('S', 'SMP', '', '0'):
+                mapped.append(0)
+            else:
+                raise ValueError(f'[device].cpu_clusters[{idx}] invalid cluster label {raw!r}')
+        # Single-tier or amp=False collapses cleanly to symmetric SMP (0).
+        if not amp or len(set(mapped)) <= 1:
+            return [0] * count
+        return mapped
+    amp_first_p = int(dev.get('amp_first_p', count))
+    if not amp or amp_first_p <= 0 or amp_first_p >= count:
+        return [0] * count
+    return [ord('P') if core >= amp_first_p else ord('E') for core in range(count)]
+
+
+def apply_cpu_cluster_types(root, device_data):
+    """Set /cpus/cpu* cluster-type ('E'/'P' or 0) from device.toml cpu_clusters or amp_first_p.
+
+    Returns the number of CPU nodes updated.
+    """
+    cpus = next((c for c in root.children if c.name == 'cpus'), None)
+    if cpus is None:
+        return 0
+    cpu_nodes = [
+        cpu for cpu in cpus.children
+        if cpu.prop('device_type') == b'cpu\0' or cpu.name.startswith('cpu')
+    ]
+    ctypes = resolve_cpu_cluster_types(device_data, ncpus=len(cpu_nodes))
+    updated = 0
+    for idx, cpu in enumerate(cpu_nodes):
+        cid = cpu.prop('cpu-id')
+        reg = cpu.prop('reg')
+        if cid is not None and len(cid) >= 4:
+            core = struct.unpack('<I', cid[:4])[0]
+        elif reg is not None and len(reg) >= 4:
+            rval = struct.unpack('<I', reg[:4])[0]
+            core = (rval >> 8) if (rval >= 0x100 and (rval & 0xff) == 0) else idx
+        else:
+            core = idx
+        ct = ctypes[core] if 0 <= core < len(ctypes) else ctypes[idx]
+        want = u32(ct)
+        if cpu.prop('cluster-type') != want:
+            _set_prop(cpu, 'cluster-type', want)
+            updated += 1
+    return updated
+
+
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None, fdt_only=False):
+    """Idempotently install or update /chosen/nami-board and /cpus cluster-type from device.toml.
+
+    Returns a short summary string if anything was added or updated, or None if already identical.
+    """
+    chosen = next((c for c in root.children if c.name == 'chosen'), None)
+    if chosen is None:
+        raise ValueError('ADT has no /chosen node')
+    data = device_data if device_data is not None else load_device_toml(
+        repo_dir=repo_dir, codename=codename, git_sha=git_sha
+    )
+
+    existing_idx = next((i for i, c in enumerate(chosen.children) if c.name == 'nami-board'), None)
+    if existing_idx is not None:
+        old = chosen.children[existing_idx]
+        old_ph = old.prop('AAPL,phandle')
+        ph_val = struct.unpack('<I', old_ph[:4])[0] if old_ph and len(old_ph) >= 4 else (_max_phandle(root) + 1)
+    else:
+        old = None
+        ph_val = _max_phandle(root) + 1
+
+    effective_fdt_only = bool(fdt_only or (data.get('soc') or {}).get('fdt_first', False))
+    new_node = build_nami_board_node(data, ph_val, fdt_only=effective_fdt_only)
+    board_changed = not (old is not None and old.props == new_node.props and old.children == new_node.children)
+    if board_changed:
+        if existing_idx is not None:
+            chosen.children[existing_idx] = new_node
+        else:
+            chosen.children.append(new_node)
+
+    cpus_updated = apply_cpu_cluster_types(root, data)
+    if not board_changed and cpus_updated == 0:
+        return None
+
+    parts = []
+    dev = data['device']
+    if board_changed:
+        soc = data.get('soc') or {}
+        if fdt_only:
+            n_addrs = len(set(soc.get('addrs') or ()) & set(soc.get('board_only_addrs') or ()))
+            parts.append(
+                f"/chosen/nami-board={dev['codename']} (fdt-only: {n_addrs} board-only addrs, 0 irqs, 0 streams)"
+            )
+        else:
+            n_addrs = len(soc.get('addrs') or {})
+            n_irqs = len(soc.get('irqs') or {})
+            n_streams = len(soc.get('streams') or {})
+            parts.append(
+                f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs, {n_irqs} irqs, {n_streams} streams)"
+            )
+    if cpus_updated:
+        parts.append(f"/cpus cluster-type updated ({cpus_updated} CPUs)")
+    return '; '.join(parts)
+
+
+def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlight=None, gamut=None, mesa=None,
+          pixel5_buttons=None, adt_path=None, device=None, device_data=None, haptics=None, qemu_cpus=4):
+    """Build an Apple Device Tree for NamiOS.
+
+    When `device` or `device_data` is provided (declarative mode, SYS-18), [ios], [display], [buttons],
+    and [features] in device.toml drive persona identity, panel nits/gamut, button geometry, camera ISP,
+    flash, haptics, Touch ID mesa, and backlight node automatically; any explicit non-None parameter
+    overrides the TOML value.
+    When neither `device` nor `device_data` is given (legacy mode), devices/redfin/device.toml supplies
+    the curated [ios] persona, display nits, and CPU cluster layout while boolean feature flags default
+    to False unless explicitly passed.
+    """
+    declarative = (device is not None) or (device_data is not None)
+    cfg_data = device_data
+    if cfg_data is None:
+        try:
+            cfg_data = load_device_toml(codename=device)
+        except FileNotFoundError:
+            if declarative:
+                raise
+            cfg_data = {}
+
+    persona = resolve_ios_persona(cfg_data)
+    dev_tbl = cfg_data.get('device') or {}
+    disp_tbl = cfg_data.get('display') or {}
+    btn_tbl = cfg_data.get('buttons') or {}
+    feat_tbl = cfg_data.get('features') or {}
+
+    # Resolve declarative feature flags vs explicit overrides
+    if camera is None:
+        if declarative:
+            cam_rear = bool(feat_tbl.get('camera_rear', False))
+            cam_front = bool(feat_tbl.get('camera_front', False))
+        else:
+            cam_rear = False
+            cam_front = False
+    else:
+        cam_rear = bool(camera)
+        cam_front = bool(camera)
+    want_camera = cam_rear or cam_front
+    want_flash = bool(feat_tbl.get('flash', False)) if (flash is None and declarative) else bool(flash)
+    want_backlight = bool(feat_tbl.get('backlight_node', False)) if (backlight is None and declarative) else bool(backlight)
+    want_haptics = bool(feat_tbl.get('haptics', True)) if haptics is None else bool(haptics)
+    if mesa is None:
+        want_mesa = bool(feat_tbl.get('touchid', False)) if declarative else False
+    else:
+        want_mesa = bool(mesa)
+    mesa_type = int(feat_tbl.get('mesa_type', 2))
+
+    # Gamut: explicit True -> 'sRGB', explicit str ('P3'/'sRGB') -> str, else device.toml [display].gamut
+    if isinstance(gamut, str) and gamut.strip():
+        eff_gamut = gamut.strip()
+    elif gamut is True:
+        eff_gamut = 'sRGB'
+    elif gamut is False:
+        eff_gamut = 'P3'
+    else:
+        eff_gamut = str(disp_tbl.get('gamut', 'P3')).strip() or 'P3'
+
+    mem_tbl = cfg_data.get('memory') or {}
+    soc_addrs_tbl = (cfg_data.get('soc') or {}).get('addrs') or {}
+    max_nits = int(disp_tbl.get('max_nits', 500))
+    fb_pa = int(disp_tbl.get('early_fb_pa', FB))
+    fb_size = int(disp_tbl.get('early_fb_size', mem_tbl.get('splash_fb_size', FB_SIZE)))
+    fb_w = int(disp_tbl.get('width', FB_W))
+    fb_h = int(disp_tbl.get('height', FB_H))
+    fb_stride = int(disp_tbl.get('stride', fb_w * 4))
+
+    # Buttons: in declarative mode, [buttons] applies automatically unless explicitly set to False
+    if pixel5_buttons is None:
+        eff_buttons = button_cfg_from_device(cfg_data) if (declarative and btn_tbl) else False
+    elif pixel5_buttons is True:
+        eff_buttons = button_cfg_from_device(cfg_data) if btn_tbl else None
+    else:
+        eff_buttons = pixel5_buttons
+
+    if qemu:
+        phys_base, mem_size = QEMU_PHYS_BASE, QEMU_MEM_SIZE
+    elif highmem:
+        phys_base = int(mem_tbl.get('high_phys_base', HIGH_PHYS_BASE))
+        mem_size = int(mem_tbl.get('high_mem_size', HIGH_MEM_SIZE))
+    else:
+        phys_base = int(mem_tbl.get('phys_base', PHYS_BASE))
+        mem_size = int(mem_tbl.get('mem_size', MEM_SIZE))
+    gicd = QEMU_GICD if qemu else int(soc_addrs_tbl.get('gicd', GICD))
+    gicr = QEMU_GICR if qemu else int(soc_addrs_tbl.get('gicr', GICR))
+    timebase = QEMU_TIMEBASE if qemu else int(dev_tbl.get('timebase_hz', TIMEBASE))
     seed = seed if seed is not None else os.urandom(256)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
+
+    chosen_children = [node('memory-map', [ph()]),
+        # libimage4 (cryptexd on iOS 27) requires /chosen/manifest-properties.
+        node('manifest-properties', [
+            ph(),
+            ('CHIP', u32(persona['chip_id'])),
+            ('BORD', u32(persona['board_id'])),
+            ('ECID', u64(SWEET_ECID)),
+            ('CPRO', u32(0)),
+            ('CSEC', u32(1)),
+            ('SDOM', u32(1)),
+            ('EPRO', u32(0)),
+            ('ESEC', u32(1)),
+            ('BNCH', BOOT_MANIFEST_HASH),
+        ]),
+        # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
+        # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel
+        # debugger, dtrace, nvram), lp-sip1: unauthenticated (unsealed) root.
+        # The iOS shared cache is in no trust cache, so dyld can only map it
+        # with CSR_ALLOW_UNRESTRICTED_FS (vm_unix.c shared region checks).
+        node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])]
+    if qemu:
+        # Minimal generic board metadata with zero hardware PAs/IRQs/streams (SYS-24).
+        chosen_children.append(node('nami-board', [
+            ph(),
+            ('codename', cstr('qemu-virt')),
+            ('model', cstr('QEMU ARM Virtual Machine')),
+            ('soc', cstr('qemu-virt')),
+            ('default-boot-args', cstr('')),
+        ]))
 
     chosen = node('chosen', [
         ph(),
@@ -307,13 +1021,13 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
         ('dram-size', u64(mem_size)),
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
-        ('firmware-version', cstr('redfin27-shim')),
+        ('firmware-version', cstr('nami-shim')),
         # iBoot's OS environment name, 32 NULs on a normal boot. IOMFB_bics_daemon
         # calls CFDataGetLength on it before its NULL check (USR-12: SIGSEGV every
         # launch without it), and strncmp(.., length)s it with "darwinos-ramdisk":
         # a zero-length property would match and park the daemon in a 1 s loop.
         ('osenvironment', bytes(32)),
-        ('system-firmware-version', cstr('redfin27-shim')),
+        ('system-firmware-version', cstr('nami-shim')),
         # iBoot's SHA-384 of the boot manifest; /sbin/mount -P 1 exits unless
         # it exists (bind mounts /private/preboot/<hex>/usr/standalone/firmware,
         # tolerating a missing directory). Fixed stand-in value.
@@ -323,14 +1037,13 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
         ('crypto-hash-method', cstr('sha2-384')),
         # MobileGestalt's screen class: display-scale (u32, default 0) comes
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
-        # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. The display is
-        # presented as the iPhone X's 1125x2436 @3x.
-        ('display-scale', u32(3)),
+        # SpringBoard's FBSDisplayMode "infxinf@0x" invalid.
+        ('display-scale', u32(persona['display_scale'])),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
-        # Synthetic ECID (not the phone's); chip-id of Apple A13 (t8030) for D421AP / iPhone12,3.
+        # Synthetic ECID (not the phone's); chip-id from curated [ios] profile.
         ('unique-chip-id', struct.pack('<Q', SWEET_ECID)),
-        ('chip-id', u32(0x8030)),
+        ('chip-id', u32(persona['chip_id'])),
         # Security status as on a dev-fused, undemoted board (tuple 0,0,1,1):
         # MobileGestalt reads these from /chosen, and mobileactivationd's
         # DeviceType then takes its native "Hactivation" branch (state
@@ -353,44 +1066,33 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
         ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),
         # xnu-12377 ml_unsafe_kernel_text_init() asserts if /chosen/kernel-ctrr-to-be-enabled is absent.
         ('kernel-ctrr-to-be-enabled', u32(0)),
-    ], [node('memory-map', [ph()]),
-        # libimage4 (cryptexd on iOS 27) requires /chosen/manifest-properties.
-        node('manifest-properties', [
-            ph(),
-            ('CHIP', u32(0x8030)),
-            ('BORD', u32(0x06)),
-            ('ECID', u64(SWEET_ECID)),
-            ('CPRO', u32(0)),
-            ('CSEC', u32(1)),
-            ('SDOM', u32(1)),
-            ('EPRO', u32(0)),
-            ('ESEC', u32(1)),
-            ('BNCH', BOOT_MANIFEST_HASH),
-        ]),
-        # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
-        # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel
-        # debugger, dtrace, nvram), lp-sip1: unauthenticated (unsealed) root.
-        # The iOS shared cache is in no trust cache, so dyld can only map it
-        # with CSR_ALLOW_UNRESTRICTED_FS (vm_unix.c shared region checks).
-        node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
+    ], chosen_children)
 
-    # SMP: all eight cores in physical-core order (redfin/lito: 0-5 Cortex-A55
-    # "silver", 6 the A76 "gold", 7 the A76 "prime"), one homogeneous cluster.
-    # The kernel defaults to one and uses cpus=N to select an initial prefix.
-    # cluster-type stays 0: this kernel has MAX_CPU_CLUSTERS 1 and no
-    # __ARM_AMP__, and ml_parse_cpu_topology() would give a 'P' core cluster
-    # id 1 (out of range). Big-core placement is patch 0147/0962 (sweetbig).
-    # QEMU retains its original single-CPU tree: its MPIDRs differ.
+    # SMP / AMP: all cores in physical-core order.
+    # The kernel uses __ARM_AMP__ with MAX_CPU_CLUSTERS 2 and reads each CPU's
+    # cluster-type ('E' or 'P', or 0 for 1-cluster SMP) from here (populated from
+    # devices/<codename>/device.toml cpu_clusters or amp_first_p, or live FDT).
+    # Boot-args cpus=N, sweetamp=0, and sweetampp=N can still override at boot.
+    ncpus = max(1, int(qemu_cpus)) if qemu else int(dev_tbl.get('cpus', 8))
+    ctypes = [0] * ncpus if (qemu or not dev_tbl) else resolve_cpu_cluster_types(cfg_data, ncpus=ncpus)
+    mpidrs = dev_tbl.get('cpu_mpidrs') if (not qemu and dev_tbl) else None
+    if mpidrs is not None and (not isinstance(mpidrs, (list, tuple)) or len(mpidrs) != ncpus):
+        raise ValueError(f'[device].cpu_mpidrs length must equal cpus ({ncpus})')
     cpu_nodes = []
-    for core in range(1 if qemu else 8):
+    for core in range(ncpus):
+        ctype = ctypes[core]
+        if qemu:
+            mpidr_val = core
+        else:
+            mpidr_val = int(mpidrs[core]) if mpidrs is not None else (core << 8)
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
             ('compatible', cstr('qcom,kryo470') + cstr('qcom,kryo485') + cstr('ARM,v8')),
-            ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
+            ('reg', u32(mpidr_val)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
-            ('cluster-type', u32(0)),  # homogeneous CLUSTER_TYPE_SMP, not AMP
+            ('cluster-type', u32(ctype)),
             ('die-cluster-id', u32(0)),
             ('cluster-core-id', u32(core)),
             ('l2-cache-id', u32(core)),  # per-core L2 nodes in the live FDT
@@ -407,34 +1109,31 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
                          ('#size-cells', u32(0))], cpu_nodes)
 
+    vtimer = QEMU_VTIMER_INTID if qemu else int(dev_tbl.get('vtimer_intid', VTIMER_INTID))
     gic = node('gic', [
         ph(),
         ('compatible', cstr('arm,gic-v3')),
         ('interrupt-controller', b''),
-        ('virtual-timer-intid', u32(QEMU_VTIMER_INTID if qemu else VTIMER_INTID)),
+        ('virtual-timer-intid', u32(vtimer)),
         ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
     ])
-    arm_io = node('arm-io', [
-        ph(),
-        ('device_type', cstr('sweet-io')),
-        ('compatible', cstr('sweet-io') + cstr('arm-io')),
-        # D421AP (A13 t8030) SoC generation; queried by SpringBoard/backboardd via copyDeviceTreeProperty.
-        ('soc-generation', cstr('H12')),
-        ('#address-cells', u32(2)),
-        ('#size-cells', u32(2)),
-        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
-    ], [gic,
+    uart0_ph = next(phandle) if qemu else None
+    arm_io_children = [gic]
+    if qemu:
+        arm_io_children.append(node('uart0', [
+            ('AAPL,phandle', u32(uart0_ph)),
+            ('compatible', cstr('arm,pl011')),
+            ('device_type', cstr('serial')),
+            ('reg', u64(QEMU_PL011 - SOC_BASE, QEMU_PL011_SIZE)),
+        ]))
+    arm_io_children += [
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu and
         # otherwise crashes trying to set the PMU boot stage (customer builds
         # ignore the -wdt_no_pmu boot-arg).
         node('wdt', [ph(), ('no-pmu', u32(1))]),
-        # Main display: IOMobileFramebuffer.framework counts /arm-io children
-        # with this device_type and reads the canvas size from the node
-        # (the presented iPhone X size, see SweetFramebuffer.cpp);
-        # the kernel's AppleCLCD matches the compatible string.
         # launchd starts wifid only when the device tree has a "wlan" node
         # (com.apple.wifid _LimitLoadToDeviceTree = wlan, marconi-wifi); the
-        # kernel's en0 + Apple80211 (bsd/dev/flame_wlan.c) answer it (as ios-topaz)
+        # kernel's en0 + Apple80211 (bsd/dev/nami/core/flame_wlan.c) answer it (as ios-topaz)
         node('wlan', [
             ph(),
             ('device_type', cstr('wlan')),
@@ -443,84 +1142,125 @@ def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backl
         node('disp0', [
             ph(),
             ('device_type', cstr('display-subsystem')),
-            ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1125)),
-            ('canvas-height', u32(2436)),
-        ])] + ([isp_node(ph)] if camera else []) + ([mesa_node(ph)] if mesa else []))
+            ('compatible', cstr('nami,display') + cstr('sweet,display')),
+            ('canvas-width', u32(persona['canvas_width'])),
+            ('canvas-height', u32(persona['canvas_height'])),
+        ])]
+    if want_camera:
+        arm_io_children.append(isp_node(ph, rear=cam_rear, front=cam_front))
+    if want_mesa:
+        arm_io_children.append(mesa_node(ph, mesa_type=mesa_type))
 
-    fbcon = node('sweet-fbcon', [
+    arm_io = node('arm-io', [
         ph(),
-        ('reg', u64(FB, FB_SIZE)),
-        ('width', u32(FB_W)),
-        ('height', u32(FB_H)),
-        ('stride', u32(FB_STRIDE)),
+        ('device_type', cstr('nami-io')),
+        ('compatible', cstr('nami-io') + cstr('sweet-io') + cstr('arm-io')),
+        # Curated SoC generation (e.g. H12 for D421AP); queried by SpringBoard/backboardd via copyDeviceTreeProperty.
+        ('soc-generation', cstr(persona['soc_generation'])),
+        ('#address-cells', u32(2)),
+        ('#size-cells', u32(2)),
+        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
+    ], arm_io_children)
+
+    fbcon = node('nami-fbcon', [
+        ph(),
+        ('reg', u64(fb_pa, fb_size)),
+        ('width', u32(fb_w)),
+        ('height', u32(fb_h)),
+        ('stride', u32(fb_stride)),
     ])
 
     # iBoot's panic region (pe_init.c check_for_panic_log): RAM above XNU's range
     # (which ends at 0x27ec00000 on redfin since 1033) and below the console mirror at 0x27f200000.
-    pram = node('pram', [ph(), ('reg', struct.pack('<2Q', PANIC_LOG_PA, PANIC_LOG_SIZE))])
+    pram_pa = QEMU_PRAM_PA if qemu else int(mem_tbl.get('panic_log_pa', PANIC_LOG_PA))
+    pram = node('pram', [ph(), ('reg', struct.pack('<2Q', pram_pa, PANIC_LOG_SIZE))])
 
-    # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
-    ufs = node('sweet-ufs', [
+    # bsd/dev/nami/qcom/nami_ufs.c: the UFS host ABL leaves running (absolute physical reg).
+    ufs_pa = int(soc_addrs_tbl.get('ufs', UFS))
+    ufs = node('nami-ufs', [
         ph(),
         ('compatible', cstr('qcom,ufshc')),
-        ('reg', u64(UFS, UFS_SIZE)),
+        ('reg', u64(ufs_pa, UFS_SIZE)),
     ])
 
     # pmap_compute_max_asids requires the node even when no overrides are set.
     # An absent pmap-max-asids property selects XNU's own MAX_ASIDS default.
     # No effaceable storage: keybagd then reads /private/var/keybags/systembag.kb
     # as a plain plist instead of decrypting it with the effaceable key.
-    defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
+    defaults_props = [ph(), ('no-effaceable-storage', u32(1))]
+    if uart0_ph is not None:
+        defaults_props.append(('serial-device', u32(uart0_ph)))
+    defaults = node('defaults', defaults_props)
 
     # MobileGestalt HomeButtonType = IODeviceTree:/buttons home-button-type
-    # (D22AP: 2, no Home button; absent = 0 = Home-button device).
+    # (D421AP: 2, no Home button; absent = 0 = Home-button device).
+    home_btn_type = int(btn_tbl.get('home_button_type', persona['home_button_type']))
+    init_opposed = 0 if (declarative and 'opposed_power_vol' in btn_tbl and not bool(btn_tbl['opposed_power_vol'])) else 1
     buttons = node('buttons', [
         ph(),
         ('button-names', cstr('volup') + cstr('voldown') + cstr('hold')),
-        ('home-button-type', u32(2)),
-        ('opposed-power-vol-buttons', u32(1)),
+        ('home-button-type', u32(home_btn_type)),
+        ('opposed-power-vol-buttons', u32(init_opposed)),
     ])
 
     product_props = d421ap_product(adt_path)
-    # Explicitly disable exclaves on SM7250 (no SPTM/exclaves hardware), and
-    # override baseband-chipset from D421AP's 'ice19' (Intel ARI) to 'mav17'
-    # (Qualcomm QMI) so MobileGestalt / locationd / CommCenter match SweetABP/QMUX.
+    # Apply persona exclaves and baseband-chipset overrides (e.g. exclaves=0, baseband='mav17').
     if product_props is not None:
-        _over = {'exclaves-enabled': u32(0), 'has-exclaves': u32(0), 'baseband-chipset': cstr('mav17')}
+        excl_u32 = u32(1 if persona['exclaves'] else 0)
+        _over = {
+            'exclaves-enabled': excl_u32,
+            'has-exclaves': excl_u32,
+            'baseband-chipset': cstr(persona['baseband_chipset']),
+        }
         product_props = [(k, _over.get(k, v)) for k, v in product_props]
         _keys = {k for k, _ in product_props}
         for _k, _v in _over.items():
             if _k not in _keys:
                 product_props.append((_k, _v))
-    # --gamut (from ios-topaz 3eacb48 / HackiOS 40e4ddc): P3 -> sRGB opt-in.
-    if gamut and product_props:
-        product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
-    haptics = d421ap_product_child('haptics', adt_path)
-    product_children = [node('haptics', [ph()] + haptics)] if haptics else []
-    if flash or camera:
-        product_children.append(product_camera_node(ph, flash))
+    # Display gamut override (P3 -> sRGB via [display].gamut or --gamut).
+    if eff_gamut.lower() != 'p3' and product_props:
+        if any(k == 'artwork-display-gamut' for k, _ in product_props):
+            product_props = [(k, cstr(eff_gamut) if k == 'artwork-display-gamut' else v) for k, v in product_props]
+        else:
+            product_props.append(('artwork-display-gamut', cstr(eff_gamut)))
+    haptics_props = d421ap_product_child('haptics', adt_path) if want_haptics else None
+    product_children = [node('haptics', [ph()] + haptics_props)] if haptics_props else []
+    if want_flash or want_camera:
+        product_children.append(product_camera_node(ph, want_flash))
     product = [node('product', [ph()] + product_props, product_children)] if product_props else []
-    bl_props = d421ap_backlight(500, adt_path) if backlight else None
+    bl_props = d421ap_backlight(max_nits, adt_path) if want_backlight else None
     if bl_props:
         product.append(node('backlight', [ph()] + bl_props))
 
-    # Identity of iPhone 11 Pro (iPhone12,3 / D421AP) whose 24C69 userland runs here:
-    # compatible[0] is hw.model/hw.target (D421AP), model is hw.machine/hw.product
-    # (iPhone12,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    # Root identity from curated [ios] persona (compatible[0] = hw.model/hw.target, model = hw.machine/hw.product).
+    # 'xiaomi,sweet' / 'google,flame' stay for NamiPlatformExpert matching.
+    root_children = [chosen, defaults, cpus, arm_io]
+    if not qemu:
+        root_children.append(fbcon)
+    root_children.append(buttons)
+    root_children += product
+    root_children += [pram] if qemu else [ufs, pram]
     root = node('device-tree', [
         ph(),
-        ('compatible', cstr('D421AP') + cstr('iPhone12,3') + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')),
-        ('model', cstr('iPhone12,3')),
-        ('target-type', cstr('D421')),
-        ('target-sub-type', cstr('D421AP')),
+        ('compatible', cstr(persona['compat_class']) + cstr(persona['product']) + cstr('nami,board') + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')),
+        ('model', cstr(persona['product'])),
+        ('target-type', cstr(persona['target_type'])),
+        ('target-sub-type', cstr(persona['target_sub_type'])),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs, pram]))
-    if pixel5_buttons and product_props:
-        apply_pixel5_buttons(root, pixel5_buttons if isinstance(pixel5_buttons, str) else None)
+    ], root_children)
+    if eff_buttons is not False and product_props:
+        apply_pixel5_buttons(root, eff_buttons if isinstance(eff_buttons, (str, dict)) else None)
     return root
+
+
+def _cli_tri_flag(argv, pos_flag, neg_flag):
+    if neg_flag in argv:
+        return False
+    if pos_flag in argv:
+        return True
+    return None
 
 
 if __name__ == '__main__':
@@ -528,16 +1268,44 @@ if __name__ == '__main__':
     if '--adt' in sys.argv:
         i = sys.argv.index('--adt')
         adt_path = sys.argv[i + 1]
-    btn_spec = False
-    if '--pixel5-buttons' in sys.argv:
+    dev_name = None
+    if '--device' in sys.argv:
+        i = sys.argv.index('--device')
+        dev_name = sys.argv[i + 1]
+    gamut_arg = None
+    if '--gamut' in sys.argv:
+        i = sys.argv.index('--gamut')
+        if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith('-'):
+            gamut_arg = sys.argv[i + 1]
+        else:
+            gamut_arg = True
+    btn_spec = None
+    if '--no-buttons' in sys.argv:
+        btn_spec = False
+    elif '--pixel5-buttons' in sys.argv:
         i = sys.argv.index('--pixel5-buttons')
         if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith('-'):
             btn_spec = sys.argv[i + 1]
         else:
             btn_spec = True
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 camera='--camera' in sys.argv, flash='--flash' in sys.argv, backlight='--backlight' in sys.argv,
-                 gamut='--gamut' in sys.argv, mesa='--mesa' in sys.argv, pixel5_buttons=btn_spec, adt_path=adt_path)
+    qemu_cpus = 4
+    if '--cpus' in sys.argv:
+        i = sys.argv.index('--cpus')
+        qemu_cpus = int(sys.argv[i + 1])
+    root = build(
+        qemu='--qemu' in sys.argv,
+        highmem='--highmem' in sys.argv,
+        camera=_cli_tri_flag(sys.argv, '--camera', '--no-camera'),
+        flash=_cli_tri_flag(sys.argv, '--flash', '--no-flash'),
+        backlight=_cli_tri_flag(sys.argv, '--backlight', '--no-backlight'),
+        gamut=gamut_arg,
+        mesa=_cli_tri_flag(sys.argv, '--mesa', '--no-mesa'),
+        haptics=_cli_tri_flag(sys.argv, '--haptics', '--no-haptics'),
+        pixel5_buttons=btn_spec,
+        adt_path=adt_path,
+        device=dev_name,
+        qemu_cpus=qemu_cpus,
+    )
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

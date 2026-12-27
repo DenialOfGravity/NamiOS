@@ -104,6 +104,13 @@ struct apfs_rwmount {
 	lck_mtx_t            rm_clock;          /* the writer's table of blocks (apfs_w's cache_lock) */
 	lck_mtx_t            rm_wake;           /* the committer's sleep */
 	lck_spin_t           rm_map_spin;       /* the nodes' n_map */
+	/*
+	 * PWR-27: every regular file whose pages may be dirty (not n_clean, or n_wmapped) that has a vnode is on
+	 * rm_dirty_nodes, or on rm_dirty_work while a walk is at it. A leaf lock: also n_clean going to 0, n_wmapped
+	 * and n_listed. Walks take turns by the mount's iterate lock, as vnode_iterate's do.
+	 */
+	lck_spin_t           rm_dirty_spin;
+	LIST_HEAD(, apfs_rwnode) rm_dirty_nodes, rm_dirty_work;
 	struct apfs_dev      rm_dev;
 	struct apfs_w        rm_w;
 	struct apfs_wvol     rm_v;
@@ -160,7 +167,15 @@ struct apfs_rwnode {
 	 * by whatever can dirty a page (and when a pageout fails); n_wmapped while a writable mapping can do it behind
 	 * our back. A new node is not clean. See rw_push_cb.
 	 */
+	/*
+	 * FS-08: per-vnode I/O lock serializing VNOP_WRITE (including IO_APPEND) and size-changing VNOP_SETATTR.
+	 * Lock order: n_io_lock -> UBC/VM (cluster_write/ubc_setsize) -> rm_lock -> rm_nlock / rm_map_spin.
+	 * Never acquired in VNOP_PAGEIN, VNOP_PAGEOUT, VNOP_BLOCKMAP, or rw_push_cb.
+	 */
+	lck_mtx_t            n_io_lock;
 	uint32_t             n_clean, n_wmapped, n_checking;
+	LIST_ENTRY(apfs_rwnode) n_dirty_link;   /* PWR-27: the mount's rm_dirty_nodes or rm_dirty_work */
+	bool                 n_listed;
 };
 #define N_CREATING      0x1
 #define N_WANTED        0x2
@@ -419,11 +434,13 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 
 static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_push_cb(vnode_t vp, void *arg);
-static int rw_push_mode = 1;
+static int rw_push_check_cb(vnode_t vp, void *arg);
+static void rw_push_listed(struct apfs_rwmount *rm);
+static int rw_push_mode = 3;
 static int rw_fsync_mode = 1;
 static uint64_t rw_fsync_plain, rw_fsync_barrier, rw_fsync_full;
 static uint32_t rw_commit_age_ms = APFS_RW_COMMIT_AGE_MS;     /* kern.apfs_commit_age_ms */
-static uint64_t rw_push_walks, rw_push_pushed, rw_push_clean, rw_push_missed, rw_push_us;
+static uint64_t rw_push_walks, rw_push_pushed, rw_push_clean, rw_push_missed, rw_push_checked, rw_push_us;
 
 /*
  * May an operation change the volume now, with BLOCKS of data besides? Called with the lock held exclusive, returns
@@ -484,10 +501,19 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	uint64_t t0, ns;
 	int error;
 
-	if (push) {
+	if (push && !rm->rm_stopping && !vfs_isforce(rm->rm_mp) && !vfs_shutdown_in_progress()) {
 		uint64_t tp = mach_absolute_time();
 
-		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+		int mode = rw_push_mode;
+
+		if (mode >= 3) {
+			rw_push_listed(rm);
+			if (mode == 4) {
+				(void)vnode_iterate(rm->rm_mp, 0, rw_push_check_cb, NULL);
+			}
+		} else {
+			(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+		}
 		rw_push_walks++;
 		rw_push_us += rw_us(tp);
 	}
@@ -562,12 +588,47 @@ rw_commit(struct apfs_rwmount *rm, bool push)
  * anything is written: 7-21 % of an A55. 0 = all files; 1 = not the ones known clean (default); 2 = all files,
  * and a page-out from one that mode 1 would have skipped is counted as missed (kern.apfs_push_stats) and logged: mode
  * 1's proof (0 of 57,208 when it became the default).
+ *
+ * PWR-27: mode 1 still took and gave back an iocount on every vnode of the volume (~17000) to find the few files that
+ * are not clean. 3 (default) = walk only those, which are kept on a list; 4 = the same, then a look at every vnode for
+ * a file that should be on the list and is not (counted as missed, and logged): mode 3's proof. The list is kept in
+ * every mode, so the mode can change at any time.
  */
+
+/* A file that is not clean goes on the mount's list (rm_dirty_spin held) */
+static void
+node_list_locked(struct apfs_rwmount *rm, struct apfs_rwnode *node)
+{
+	if (!node->n_listed && node->n_type == VREG && node->n_vp != NULLVP) {
+		node->n_listed = true;
+		LIST_INSERT_HEAD(&rm->rm_dirty_nodes, node, n_dirty_link);
+	}
+}
+
+static void
+node_unlist_locked(struct apfs_rwnode *node)
+{
+	if (node->n_listed) {
+		node->n_listed = false;
+		LIST_REMOVE(node, n_dirty_link);
+	}
+}
+
+static bool
+node_is_clean(struct apfs_rwnode *node)
+{
+	return os_atomic_load(&node->n_clean, acquire) != 0 && os_atomic_load(&node->n_wmapped, acquire) == 0;
+}
 
 static void
 node_dirtied(struct apfs_rwnode *node)
 {
-	os_atomic_store(&node->n_clean, 0, release);
+	struct apfs_rwmount *rm = node->n_mount;
+
+	lck_spin_lock(&rm->rm_dirty_spin);
+	os_atomic_store(&node->n_clean, 0, seq_cst);
+	node_list_locked(rm, node);
+	lck_spin_unlock(&rm->rm_dirty_spin);
 }
 
 static int
@@ -580,7 +641,7 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 	if (!vnode_isreg(vp) || ubc_getsize(vp) == 0 || (node = NODE(vp)) == NULL) {
 		return VNODE_RETURNED;
 	}
-	clean = os_atomic_load(&node->n_clean, acquire) != 0 && os_atomic_load(&node->n_wmapped, acquire) == 0;
+	clean = node_is_clean(node);
 	if (clean) {
 		rw_push_clean++;
 		if (mode == 1) {
@@ -596,6 +657,84 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 		node_dirtied(node);
 	}
 	os_atomic_store(&node->n_checking, 0, release);
+	return VNODE_RETURNED;
+}
+
+/*
+ * Modes 3 and 4: the listed files' dirty pages to the device. A file stays on the list while it is pushed and leaves it
+ * only when nothing dirtied it meanwhile, so one whose vnode cannot be had now (on its way out, suspended) is still
+ * there for the next walk; reclaim takes the others off.
+ */
+static void
+rw_push_listed(struct apfs_rwmount *rm)
+{
+	struct apfs_rwnode *node;
+
+	mount_iterate_lock(rm->rm_mp);
+	lck_spin_lock(&rm->rm_dirty_spin);
+	LIST_SWAP(&rm->rm_dirty_nodes, &rm->rm_dirty_work, apfs_rwnode, n_dirty_link);
+	while ((node = LIST_FIRST(&rm->rm_dirty_work)) != NULL) {
+		vnode_t vp = node->n_vp;
+		int vid = (int)node->n_vid;
+
+		LIST_REMOVE(node, n_dirty_link);
+		if (node_is_clean(node)) {
+			node->n_listed = false;         /* (pushed by a walk in another mode) */
+			continue;
+		}
+		LIST_INSERT_HEAD(&rm->rm_dirty_nodes, node, n_dirty_link);
+		/* (reclaim takes the node off the list before the vnode can go, so it is there to be held) */
+		vnode_hold(vp);
+		lck_spin_unlock(&rm->rm_dirty_spin);
+		if (vget_internal(vp, vid, VNODE_NODEAD | VNODE_WITHID | VNODE_NOSUSPEND) == 0) {
+			off_t size;
+
+			vnode_drop(vp);
+			rw_push_pushed++;
+			/* (before the push: a page dirtied while it runs clears it again) */
+			os_atomic_store(&node->n_clean, 1, seq_cst);
+			size = ubc_getsize(vp);
+			if (size != 0 && ubc_msync(vp, 0, size, NULL, UBC_PUSHDIRTY | UBC_SYNC) != 0) {
+				node_dirtied(node);
+			}
+			lck_spin_lock(&rm->rm_dirty_spin);
+			if (node_is_clean(node)) {
+				node_unlist_locked(node);
+			}
+			lck_spin_unlock(&rm->rm_dirty_spin);
+			vnode_put(vp);
+		} else {
+			vnode_drop(vp);
+		}
+		lck_spin_lock(&rm->rm_dirty_spin);
+	}
+	lck_spin_unlock(&rm->rm_dirty_spin);
+	mount_iterate_unlock(rm->rm_mp);
+}
+
+/* Mode 4: is every file that may have dirty pages on the list? */
+static int
+rw_push_check_cb(vnode_t vp, __unused void *arg)
+{
+	struct apfs_rwnode *node;
+	struct apfs_rwmount *rm;
+	bool missed;
+
+	if (!vnode_isreg(vp) || (node = NODE(vp)) == NULL) {
+		return VNODE_RETURNED;
+	}
+	rm = node->n_mount;
+	lck_spin_lock(&rm->rm_dirty_spin);
+	missed = node->n_vp != NULLVP && !node->n_listed && !node_is_clean(node);
+	if (missed) {
+		node_list_locked(rm, node);
+	}
+	lck_spin_unlock(&rm->rm_dirty_spin);
+	rw_push_checked++;
+	if (missed && os_atomic_inc(&rw_push_missed, relaxed) <= 16) {
+		printf("apfs-rw: push check: inode %llu may have dirty pages, but was not listed\n",
+		    (unsigned long long)node->n_id);
+	}
 	return VNODE_RETURNED;
 }
 
@@ -758,7 +897,10 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 			return error;
 		}
 		if (fresh == NULL) {
-			fresh = kalloc_type(struct apfs_rwnode, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+			fresh = kalloc_type(struct apfs_rwnode, Z_WAITOK | Z_ZERO);
+			if (fresh == NULL) {
+				return ENOMEM;
+			}
 		}
 		lck_mtx_lock(&rm->rm_nlock);
 		if (node_find(rm, id) != NULL) {
@@ -767,6 +909,7 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 		}
 		node = fresh;
 		fresh = NULL;
+		lck_mtx_init(&node->n_io_lock, &apfs_rw_grp, LCK_ATTR_NULL);
 		node->n_mount = rm;
 		node->n_id = id;
 		node->n_type = vtype_of(st.mode);
@@ -798,8 +941,12 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 
 	lck_mtx_lock(&rm->rm_nlock);
 	if (!error) {
-		node->n_vp = vp;
+		/* (a new node is not clean: listed as soon as it has its vnode) */
+		lck_spin_lock(&rm->rm_dirty_spin);
 		node->n_vid = vnode_vid(vp);
+		node->n_vp = vp;
+		node_list_locked(rm, node);
+		lck_spin_unlock(&rm->rm_dirty_spin);
 	}
 	if (node->n_state & N_WANTED) {
 		wakeup(node);
@@ -810,6 +957,7 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 	}
 	lck_mtx_unlock(&rm->rm_nlock);
 	if (error) {
+		lck_mtx_destroy(&node->n_io_lock, &apfs_rw_grp);
 		kfree_type(struct apfs_rwnode, node);
 	} else {
 		*vpp = vp;
@@ -1300,7 +1448,10 @@ rw_clone_tree(struct apfs_rwmount *rm, vnode_t svp, vnode_t dvp, uint32_t flags,
 	struct clone_dir *list, *work;
 	int error = 0;
 
-	list = kalloc_type(struct clone_dir, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	list = kalloc_type(struct clone_dir, Z_WAITOK | Z_ZERO);
+	if (list == NULL) {
+		return ENOMEM;
+	}
 	list->src = svp;
 	list->dst = dvp;
 	vnode_get(svp);
@@ -1371,12 +1522,20 @@ rw_clone_tree(struct apfs_rwmount *rm, vnode_t svp, vnode_t dvp, uint32_t flags,
 				error = rw_make(work->dst, &nvp, &c, &va, vnode_vtype(cvp), NULL);
 			}
 			if (error == 0 && vnode_vtype(cvp) == VDIR) {
-				struct clone_dir *sub = kalloc_type(struct clone_dir, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+				struct clone_dir *sub = kalloc_type(struct clone_dir, Z_WAITOK | Z_ZERO);
 
-				sub->src = cvp;
-				sub->dst = nvp;
-				sub->next = list;
-				list = sub;
+				if (sub == NULL) {
+					error = ENOMEM;
+					vnode_put(cvp);
+					if (nvp != NULLVP) {
+						vnode_put(nvp);
+					}
+				} else {
+					sub->src = cvp;
+					sub->dst = nvp;
+					sub->next = list;
+					list = sub;
+				}
 			} else {
 				vnode_put(cvp);
 				if (nvp != NULLVP) {
@@ -1506,9 +1665,12 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 		alloc = st.alloced;
 	}
 	if (node->n_type == VLNK) {
-		char *t = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+		char *t = kalloc_data(MAXPATHLEN, Z_WAITOK);
 		uint32_t len = 0;
 
+		if (t == NULL) {
+			return ENOMEM;
+		}
 		rw_lock_shared(rm);
 		if (apfs_fs_readlink(&rm->rm_v, node->n_id, t, MAXPATHLEN, &len) == 0) {
 			size = len;
@@ -1576,26 +1738,43 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		if (node->n_type != VREG) {
 			return EINVAL;
 		}
+		lck_mtx_lock(&node->n_io_lock);
 		old = (uint64_t)ubc_getsize(vp);
 		if (size < old) {
-			/* the pages past the new end go first (their blocks are given back below) */
+			/* Pre-check before discarding UBC pages so EROFS/ENOENT/ENOSPC never diverge UBC from disk. */
+			rw_lock(rm);
+			error = rw_may_change(rm, 0);
+			if (error == 0 && node->n_gone) {
+				error = ENOENT;
+			}
+			rw_unlock(rm);
+			if (error) {
+				lck_mtx_unlock(&node->n_io_lock);
+				return error;
+			}
+			/* Drop pages past the new end before freeing their blocks on disk (n_io_lock blocks writers). */
 			(void)ubc_setsize(vp, (off_t)size);
 			node_dirtied(node);     /* (the last page's tail was zeroed) */
 		}
 		rw_lock(rm);
-		if ((error = rw_may_change(rm, 0)) == 0) {
+		if ((error = rw_may_change(rm, 0)) == 0 && (error = (node->n_gone ? ENOENT : 0)) == 0) {
 			rw_begin(rm);
 			error = rw_changed(rm, apfs_fs_truncate(&rm->rm_v, node->n_id, size), "truncating");
 			map_drop(rm, node);
 		}
 		rw_unlock(rm);
 		if (error) {
+			if (size < old) {
+				(void)ubc_setsize(vp, (off_t)old);
+			}
+			lck_mtx_unlock(&node->n_io_lock);
 			return error;
 		}
 		if (size > old) {
 			(void)ubc_setsize(vp, (off_t)size);
 			node_dirtied(node);
 		}
+		lck_mtx_unlock(&node->n_io_lock);
 		VATTR_SET_SUPPORTED(vap, va_data_size);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_mode)) {
@@ -1700,6 +1879,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 	if (uio_resid(uio) == 0) {
 		return 0;
 	}
+	lck_mtx_lock(&node->n_io_lock);
 	rw_lock(rm);
 	error = rm->rm_broken ? EROFS : (node->n_gone ? ENOENT : 0);
 	if (error == 0 && apfs_w_space(&rm->rm_w) < APFS_RW_RESERVE + (uint64_t)uio_resid(uio) / 4096 + 1) {
@@ -1707,6 +1887,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 	}
 	rw_unlock(rm);
 	if (error) {
+		lck_mtx_unlock(&node->n_io_lock);
 		return error;
 	}
 	size = ubc_getsize(vp);
@@ -1747,6 +1928,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 			error = e;
 		}
 	}
+	lck_mtx_unlock(&node->n_io_lock);
 	if (error == 0 && (ap->a_ioflag & IO_SYNC)) {
 		error = cluster_push(vp, IO_SYNC);
 	}
@@ -1974,7 +2156,12 @@ apfs_rw_mmap(struct vnop_mmap_args *ap)
 	struct apfs_rwnode *node = NODE(ap->a_vp);
 
 	if (node != NULL && (ap->a_fflags & PROT_WRITE)) {
+		struct apfs_rwmount *rm = node->n_mount;
+
+		lck_spin_lock(&rm->rm_dirty_spin);
 		os_atomic_store(&node->n_wmapped, 1, seq_cst);
+		node_list_locked(rm, node);
+		lck_spin_unlock(&rm->rm_dirty_spin);
 	}
 	return 0;
 }
@@ -1986,8 +2173,13 @@ apfs_rw_mnomap(struct vnop_mnomap_args *ap)
 	struct apfs_rwnode *node = NODE(ap->a_vp);
 
 	if (node != NULL) {
+		struct apfs_rwmount *rm = node->n_mount;
+
+		lck_spin_lock(&rm->rm_dirty_spin);
 		os_atomic_store(&node->n_clean, 0, seq_cst);
 		os_atomic_store(&node->n_wmapped, 0, seq_cst);
+		node_list_locked(rm, node);
+		lck_spin_unlock(&rm->rm_dirty_spin);
 	}
 	return 0;
 }
@@ -2060,7 +2252,10 @@ apfs_rw_readdir(struct vnop_readdir_args *ap)
 	if (uio_offset(uio) < 0) {
 		return EINVAL;
 	}
-	ro.buf = kalloc_data(PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
+	ro.buf = kalloc_data(PAGE_SIZE, Z_WAITOK);
+	if (ro.buf == NULL) {
+		return ENOMEM;
+	}
 	rw_lock_shared(rm);
 	error = dir->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, dir->n_id, &st);
 	if (error == 0 && cookie == 0) {
@@ -2112,7 +2307,10 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 	if (node->n_type != VLNK) {
 		return EINVAL;
 	}
-	t = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+	t = kalloc_data(MAXPATHLEN, Z_WAITOK);
+	if (t == NULL) {
+		return ENOMEM;
+	}
 	rw_lock_shared(rm);
 	error = apfs_fs_readlink(&rm->rm_v, node->n_id, t, MAXPATHLEN, &len);
 	rw_unlock_shared(rm);
@@ -2253,10 +2451,14 @@ apfs_rw_reclaim(struct vnop_reclaim_args *ap)
 		rw_purge(vp, node);
 	}
 	lck_mtx_lock(&rm->rm_nlock);
+	lck_spin_lock(&rm->rm_dirty_spin);
+	node_unlist_locked(node);
 	node->n_vp = NULLVP;
 	node->n_vid = 0;
+	lck_spin_unlock(&rm->rm_dirty_spin);
 	node_unhash(rm, node);
 	lck_mtx_unlock(&rm->rm_nlock);
+	lck_mtx_destroy(&node->n_io_lock, &apfs_rw_grp);
 	kfree_type(struct apfs_rwnode, node);
 	vnode_clearfsnode(vp);
 	return 0;
@@ -2571,6 +2773,7 @@ rw_free(struct apfs_rwmount *rm)
 	lck_mtx_destroy(&rm->rm_clock, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_wake, &apfs_rw_grp);
 	lck_spin_destroy(&rm->rm_map_spin, &apfs_rw_grp);
+	lck_spin_destroy(&rm->rm_dirty_spin, &apfs_rw_grp);
 	kfree_type(struct apfs_rwmount, rm);
 }
 
@@ -2602,13 +2805,23 @@ apfs_rw_mount_internal(mount_t mp, vnode_t devvp, const char *path, int volume, 
 		}
 		return ENXIO;
 	}
-	rm = kalloc_type(struct apfs_rwmount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	rm = kalloc_type(struct apfs_rwmount, Z_WAITOK | Z_ZERO);
+	if (rm == NULL) {
+		if (owns_devvp) {
+			(void)VNOP_CLOSE(devvp, FREAD | FWRITE, ctx);
+			vnode_put(devvp);
+		}
+		return ENOMEM;
+	}
 	lck_rw_init(&rm->rm_lock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_nlock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_cmtx, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_clock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_wake, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_spin_init(&rm->rm_map_spin, &apfs_rw_grp, LCK_ATTR_NULL);
+	lck_spin_init(&rm->rm_dirty_spin, &apfs_rw_grp, LCK_ATTR_NULL);
+	LIST_INIT(&rm->rm_dirty_nodes);
+	LIST_INIT(&rm->rm_dirty_work);
 	rm->rm_mp = mp;
 	rm->rm_devvp = devvp;
 	rm->rm_devblock = devblock;
@@ -2718,18 +2931,41 @@ int
 apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 {
 	struct apfs_rwmount *rm = RM(mp);
-	int error = vflush(mp, NULLVP, (mntflags & MNT_FORCE) ? FORCECLOSE : 0);
+	int error;
 
-	if (error) {
-		return error;
-	}
+	printf("apfs-rw: unmounting (stopping committer, flags %#x)\n", mntflags);
 	lck_mtx_lock(&rm->rm_wake);
 	rm->rm_stopping = true;
 	wakeup(&rm->rm_dirty);
-	while (rm->rm_committer_on) {
-		msleep(&rm->rm_committer_on, &rm->rm_wake, PRIBIO, "apfs-rw-stop", NULL);
+	for (int tries = 0; rm->rm_committer_on; tries++) {
+		struct timespec ts = { 2, 0 };
+
+		(void)msleep(&rm->rm_committer_on, &rm->rm_wake, PRIBIO, "apfs-rw-stop", &ts);
+		if (rm->rm_committer_on && tries == 0) {
+			printf("apfs-rw: unmount waiting >2s for rw_committer\n");
+		}
 	}
 	lck_mtx_unlock(&rm->rm_wake);
+
+	printf("apfs-rw: unmounting (vflush)\n");
+	error = vflush(mp, NULLVP, (mntflags & MNT_FORCE) ? FORCECLOSE : 0);
+	if (error) {
+		lck_mtx_lock(&rm->rm_wake);
+		rm->rm_stopping = false;
+		if (!rm->rm_committer_on) {
+			thread_t th;
+
+			rm->rm_committer_on = true;
+			if (kernel_thread_start(rw_committer, rm, &th) == KERN_SUCCESS) {
+				thread_deallocate(th);
+			} else {
+				rm->rm_committer_on = false;
+			}
+		}
+		lck_mtx_unlock(&rm->rm_wake);
+		return error;
+	}
+	printf("apfs-rw: unmounting (final commit)\n");
 	error = rw_commit(rm, false);
 	printf("apfs-rw: unmounted: %llu commits (%llu ms in them, the longest %llu ms), %llu operations, %llu fsyncs%s\n",
 	    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_commit_us / 1000,
@@ -2900,9 +3136,13 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 static int
 apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char *buf = kalloc_data(8192, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	char *buf = kalloc_data(8192, Z_WAITOK | Z_ZERO);
 	size_t used = 0;
 	int error;
+
+	if (buf == NULL) {
+		return ENOMEM;
+	}
 
 	lck_mtx_lock(&apfs_rw_list_lock);
 	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && used < 4000; rm = rm->rm_next) {
@@ -2949,14 +3189,15 @@ apfs_push_mode_sysctl SYSCTL_HANDLER_ARGS
 	if (error || !changed) {
 		return error;
 	}
-	if (value < 0 || value > 2) {
+	if (value < 0 || value > 4) {
 		return EINVAL;
 	}
 	rw_push_mode = value;
 	return 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, apfs_push_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, apfs_push_mode_sysctl, "I",
-    "CPU-01: a commit's page push: 0 every file, 1 skip files known clean (default), 2 every file and count what 1 would miss");
+    "CPU-01/PWR-27: a commit's page push: 0 every file, 1 skip files known clean, 2 = 0 and count what 1 would miss, "
+    "3 only the listed files that may be dirty (default), 4 = 3 and count files that should be listed and are not");
 
 static int
 apfs_fsync_mode_sysctl SYSCTL_HANDLER_ARGS
@@ -2995,13 +3236,13 @@ apfs_push_stats_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char s[200];
-	int n = snprintf(s, sizeof(s), "mode %d walks %llu us %llu pushed %llu clean %llu missed %llu", rw_push_mode,
-	    rw_push_walks, rw_push_us, rw_push_pushed, rw_push_clean, rw_push_missed);
+	int n = snprintf(s, sizeof(s), "mode %d walks %llu us %llu pushed %llu clean %llu missed %llu checked %llu",
+	    rw_push_mode, rw_push_walks, rw_push_us, rw_push_pushed, rw_push_clean, rw_push_missed, rw_push_checked);
 
 	return SYSCTL_OUT(req, s, (size_t)MIN(n, (int)sizeof(s) - 1) + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, apfs_push_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, apfs_push_stats_sysctl,
-    "A", "CPU-01: the push walk: how many, how long, files pushed / known clean / clean but dirty (mode 2)");
+    "A", "CPU-01: the push walk: how many, how long, files pushed / known clean / missed (modes 2, 4) / looked at by mode 4");
 
 static int
 apfs_commit_age_sysctl SYSCTL_HANDLER_ARGS

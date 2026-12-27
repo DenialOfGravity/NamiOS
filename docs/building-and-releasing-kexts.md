@@ -168,14 +168,39 @@ supporting early FDT / storage / display drivers before rootfs mount:
            namios-<codename>-boot.img  +  namios-<codename>-twrp.zip
 ```
 
+### Central `kexts/` Registry & Thin Per-Device Manifests (`SYS-38`)
+
+Every NamiOS drop-in kext is defined **once** under [`kexts/`](../kexts/README.md) by **platform / SoC family / peripheral IC category** — never by phone model:
+
+```text
+kexts/
+├── base/           # NamiCoreCrypto, NamiAMFI (generic=true)
+├── soc/qcom/       # QcomSoC, QcomAdrenoA6xx, QcomDisplayMDSS, QcomWCN399x,
+│                   # QcomAudioADSP, QcomModemIPA, QcomCameraVenus
+└── periph/         # panel/, touch/, audio/, haptic/, nfc/, bio/, pmic/
+```
+
+Each `kexts/<category>/<Name>/kext.toml` declares `name`, `version`, `kpi_abi_version`, `category`, `depends`, `sources`, `include_dirs`, and `extra_cflags` (supporting both repo-root-relative `xnu/src/...` paths and kext-dir-relative `src/...` paths for out-of-tree kexts). Individual phones select the kexts they need in a thin ~15-line `devices/<codename>/kexts.toml` (`[pack]` + `kexts = [...]`), eliminating copy-paste drift across devices.
+
+**Versioning & ownership conventions:**
+- **`NAMI_KPI_ABI_VERSION` (`kpi_abi_version`):** integer ABI contract with the `NAMI_NO_DRIVERS=1` base kernel (`core/nami_kpi.h`); bump only on breaking KPI or manifest layout changes.
+- **Per-kext `version` (semver `MAJOR.MINOR.PATCH`):** evolves independently per driver.
+- **`.github/CODEOWNERS` guidance:** because kexts live in vendor/IC folders (`kexts/periph/<type>/<Name>/`) and phones live in `devices/<codename>/`, subsystem and device maintainers can own their paths cleanly without PR conflicts.
+
 ### Live commands
 
-- **Compile the granular device driver stack into standalone drop-in `.kext` bundles (`devices/<device>/kexts.toml`):**
-  On Pixel 5 (`redfin`), `devices/redfin/kexts.toml` builds **17** modular drop-in kexts: 2 generic OSS platform kexts
+- **Validate the central `kexts/` registry and every device pack (`--all-devices --check-sync`):**
+  Enforces unique kext names, existing source/include paths, per-device dependency closure, and 100% sync with XNU's `config_nami_{drivers,corecrypto,amfi}` entries:
+  ```bash
+  python3 tools/build-device-kexts.py --all-devices --check-sync
+  ```
+- **Compile a device's drop-in `.kext` pack from `kexts/` + `devices/<device>/kexts.toml`:**
+  On Pixel 5 (`redfin`), `devices/redfin/kexts.toml` selects all **17** modular drop-in kexts from `kexts/`: 2 generic OSS platform kexts
   (`NamiCoreCrypto`, `NamiAMFI`), 7 Qualcomm SM7250 IP subsystem kexts (`QcomSoC`, `QcomAdrenoA6xx`, `QcomDisplayMDSS`,
   `QcomWCN399x`, `QcomAudioADSP`, `QcomModemIPA`, `QcomCameraVenus`), and 8 independently optional peripheral-IC kexts
   (`NamiPanelS6E3HC2`, `NamiTouchSecTS`, `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiFPC`,
-  `NamiPMICQcom`, `NamiRT5514`) with **zero** `qcom -> periph` direct imports (`SYS-33`, `SYS-34`).
+  `NamiPMICQcom`, `NamiRT5514`) with **zero** `qcom -> periph` direct imports (`SYS-33`, `SYS-34`, `SYS-38`). Sibling
+  experimental packs (`bramble`, `barbet`, `sunfish`, `flame`) select only the shared kexts matching their hardware.
 
   **Inter-kext dependency graph:**
   - `NamiCoreCrypto`, `NamiAMFI` → base kernel only (device-independent OSS CoreCrypto/PRNG & AMFI/Sandbox/Entitlements)
@@ -188,8 +213,9 @@ supporting early FDT / storage / display drivers before rootfs mount:
   - All other `Nami*` peripheral IC kexts → `QcomSoC` only
 
   ```bash
-  # Build & strictly prelink-verify all granular kexts for redfin:
+  # Build & strictly prelink-verify all granular kexts for redfin (or a sibling device pack):
   python3 tools/build-device-kexts.py --device redfin --out ./dist/redfin-kexts
+  python3 tools/build-device-kexts.py --device sunfish --out ./dist/sunfish-kexts
 
   # Or build & verify a minimal or UI-only subset (e.g. bring-up bisecting / sibling phones):
   python3 tools/build-device-kexts.py --device redfin --only QcomSoC --out ./dist/redfin-soc

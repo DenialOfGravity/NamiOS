@@ -145,9 +145,11 @@ Every NamiOS hardware driver sits behind a versioned `core/nami_*.h` ops table (
 (`call: 0, kpi: 0` checked by [`tools/layer-audit.py`](tools/layer-audit.py)), and degrades gracefully if its hardware is
 absent.
 
-- **Standalone kext compilation (`tools/mk-nami-kext.py` & `tools/build-device-kexts.py`):** build drivers under
-  `devices/<codename>/kexts.toml` (or out-of-tree against `nami-kext-sdk`) into standard ARM64 relocatable Mach-O `.kext`
-  binaries (`ld64 -kext`, C + C++ `OSMetaClass`) with `NAMI_KEXT_META`, `NAMI_OPS_INIT`, and `NAMI_STARTUP_ENTRY`.
+- **Standalone kext compilation & central registry (`kexts/`, `tools/mk-nami-kext.py`, `tools/build-device-kexts.py`):**
+  every drop-in kext is defined once under [`kexts/`](kexts/README.md) (`base/`, `soc/qcom/`, `periph/*/`) and selected
+  by name in thin per-device `devices/<codename>/kexts.toml` manifests (`SYS-38`), then compiled into standard ARM64
+  relocatable Mach-O `.kext` binaries (`ld64 -kext`, C + C++ `OSMetaClass`) with `NAMI_KEXT_META`, `NAMI_OPS_INIT`, and
+  `NAMI_STARTUP_ENTRY`.
 - **17-kext drop-in prelinker, OSS releases & installer pipeline (`SYS-29`, `SYS-31`, `SYS-33`, `SYS-34`):** prelink
   and bundle standalone `.kext` files or `namios-kexts-*.tar.gz` release archives onto a zero-driver `NAMI_NO_DRIVERS=1`
   base kernel via `tools/nami-kext-link.py` / `tools/mkpayload.py --kext` — or directly inside
@@ -185,7 +187,8 @@ More technical detail is in [docs/namios-architecture.md](docs/namios-architectu
 | [`shim/`](shim) | Board-agnostic FDT-driven ARM64 boot shim, live FDT hand-off, and per-device bootfish splash |
 | [`metal/`](metal/README.md) | Standalone Adreno Metal driver (`NamiMetal.bundle`: `core/`, `plugin/`, `compiler/`, `transport/`, `tests/`, `bench/`) |
 | [`phone/`](phone) | Audio HAL, Bluetooth, `NamiHaptics.dylib`, `NamiFPS.dylib`, `namictl`, `namifpcd`, iOS 27 shims, on-device tools |
-| [`devices/`](devices) | Declarative device packs (`redfin` reference + experimental FDT-first starters: `bramble`, `barbet`, `sunfish`, `flame`) |
+| [`kexts/`](kexts/README.md) | Central drop-in kext registry (`base/`, `soc/qcom/`, `periph/*/`) with canonical `kext.toml` definitions (`SYS-38`) |
+| [`devices/`](devices) | Declarative device packs (`device.toml` + thin `kexts.toml` for `redfin`, `bramble`, `barbet`, `sunfish`, `flame`) |
 | [`installer/`](installer/README.md) | Device-pack-driven local installer (Web UI + CLI) to package TWRP-flashable ZIPs from your own IPSW/firmware |
 | [`tools/`](tools) | `mk-nami-kext.py`, `build-device-kexts.py`, `nami-kext-link.py`, `mk-release.py`, `gen-board.py`, `layer-audit.py`, `check-nami-abi.py`, `qemu-smoke.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
 | [`state/`](state/README.md) | Tracked device manifest |

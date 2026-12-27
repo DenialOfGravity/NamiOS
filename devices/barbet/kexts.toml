@@ -1,0 +1,37 @@
+# Experimental drop-in `.kext` selection manifest for Google Pixel 5a (5G) (barbet, SM7250 / lito).
+#
+# STATUS: experimental / unverified on hardware.
+# Kext definitions live in the central `kexts/` registry (SYS-38).
+# Shares the SM7250 platform and redbull peripheral family with Pixel 5 (redfin), omitting:
+#   - NamiPanelS6E3HC2: barbet uses a 60 Hz 1080x2400 s6e3fc3 OLED panel (uses bootloader splash /
+#     FDT simple-fb until a dedicated NamiPanelS6E3FC3 kext is added).
+#   - NamiRT5514: Pixel 5-specific mic DSP codec.
+
+[pack]
+device = "barbet"
+soc = "sm7250"
+kpi_abi_version = 1
+status = "experimental"
+
+kexts = [
+  # Generic OSS platform kexts (2)
+  "NamiCoreCrypto",
+  "NamiAMFI",
+
+  # Qualcomm SM7250 IP subsystem kexts (7)
+  "QcomSoC",
+  "QcomAdrenoA6xx",
+  "QcomDisplayMDSS",
+  "QcomWCN399x",
+  "QcomAudioADSP",
+  "QcomModemIPA",
+  "QcomCameraVenus",
+
+  # Shared board peripheral IC kexts (6; panel & RT5514 intentionally omitted)
+  "NamiTouchSecTS",
+  "NamiAmpCS35L41",
+  "NamiHapticDRV2624",
+  "NamiNFCST54J",
+  "NamiFPC",
+  "NamiPMICQcom",
+]

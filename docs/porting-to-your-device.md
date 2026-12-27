@@ -75,9 +75,17 @@ and fill in:
   (`core/nami_fdt`) rather than requiring all 85+ `[soc.addrs]` upfront; add verified `[soc.addrs]` / `board_only_addrs`
   as you bring up each subsystem.
 
-Verify your pack parses cleanly and builds a valid ADT:
+### Step 2b — Create `devices/<codename>/kexts.toml`
+
+Add a thin selection manifest naming only the kexts from the central [`kexts/`](../kexts/README.md) registry that match
+your phone's SoC and board ICs (see [`devices/sunfish/kexts.toml`](../devices/sunfish/kexts.toml) or
+[`devices/flame/kexts.toml`](../devices/flame/kexts.toml) for examples). Omit panel or peripheral ICs that differ from
+Pixel 5 so FDT / `simple-framebuffer` or a future `kexts/periph/<type>/<Name>/` kext can plug in cleanly.
+
+Verify your pack and kext selection parse cleanly, satisfy dependency closure, and build a valid ADT:
 
 ```bash
+python3 tools/build-device-kexts.py --all-devices --check-sync
 NAMI_DEVICE=<codename> python3 -c "from installer.catalog import ACTIVE_DEVICE; print(ACTIVE_DEVICE.codename, ACTIVE_DEVICE.model, ACTIVE_DEVICE.status)"
 python3 tools/mkadt.py /tmp/<codename>.adt --device <codename> --highmem --dump | head -40
 ```
@@ -150,7 +158,8 @@ Once your device pack builds cleanly (even as an `experimental` starter pack or 
 PR** instead of keeping a diverging fork:
 
 - Keep all board facts in `devices/<codename>/device.toml` (`[device]`, `[memory]`, `[display]`, `[ios]`, `[boot]`,
-  `[soc]`) — never add per-device `#ifdef`s to `core/`, `shim/`, or `installer/`.
+  `[soc]`) and your kext selection in `devices/<codename>/kexts.toml` — never add per-device `#ifdef`s to `core/`,
+  `shim/`, or `installer/`, and never duplicate kext source lists out of `kexts/`.
 - If you added a new panel driver, IPA version row, Adreno `ChipInfo` row, or peripheral backend, put it behind the
   appropriate `core/nami_*.h` interface so every other device using the same chip benefits automatically.
 - Mark your device pack's `status` and verification level honestly (`host-only` / `verified (driver)` /

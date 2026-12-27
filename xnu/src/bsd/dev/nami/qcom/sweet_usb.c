@@ -54,7 +54,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
-#define DWC3_IRQ_INTID  (32u + 240u)
+/* DWC3 IRQ INTID loaded from NAMI_IRQ_USB_DWC3 */
 
 #include <pexpert/arm64/nami_board.h>
 static uint64_t usb_dwc3_pa;
@@ -3684,8 +3684,14 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 		delay(1000);
 	}
 	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
-	ud_irq_on = sweet_spi_attach(DWC3_IRQ_INTID, false, ud_irq, NULL);
-	printf("SWEET USB: event IRQ INTID %u %s\n", DWC3_IRQ_INTID, ud_irq_on ? "attached" : "unavailable (poll)");
+	uint32_t dwc3_intid = 0;
+	if (!nami_soc_irq(NAMI_IRQ_USB_DWC3, &dwc3_intid)) {
+		printf("SWEET USB: missing usb_dwc3 board IRQ, polling only\n");
+		ud_irq_on = false;
+	} else {
+		ud_irq_on = sweet_spi_attach(dwc3_intid, false, ud_irq, NULL);
+		printf("SWEET USB: event IRQ INTID %u %s\n", dwc3_intid, ud_irq_on ? "attached" : "unavailable (poll)");
+	}
 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

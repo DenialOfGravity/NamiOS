@@ -58,57 +58,61 @@ CODE = [
     ('spmi_obs', 0xe600000, 'xnu sweet_spmi SP_OBS_PA', ('regname', r'^qcom,spmi-pmic-arb$', 'obsrvr')),
     ('spmi_intr', 0xe700000, 'xnu sweet_keys KEYS_INTR_PA', ('regname', r'^qcom,spmi-pmic-arb$', 'intr')),
     ('spmi_cnfg', 0xc40a000, 'xnu sweet_spmi SP_CFG_PA', ('regname', r'^qcom,spmi-pmic-arb$', 'cnfg')),
-    ('tlmm', 0xf000000, 'xnu sweet_nfc TLMM_PA', ('compat', r'^qcom,.*pinctrl$', 0)),
-    ('cmd_db', 0x80860000, 'xnu sweet_rpmh/sweet_adsp/sweet_venus CMD_DB', ('name', r'^cmd_db', 0)),
-    ('rpmh_rsc', 0x18220000, 'xnu sweet_rpmh RH_RSC_PA', ('compat', r'^qcom,rpmh-rsc$', 0)),
+    ('tlmm', 0xf000000, 'xnu sweet_nfc TLMM_PA', ('compat', r'^qcom,(?!.*(lpi|cdc)-).*pinctrl$', 0)),
+    ('cmd_db', 0x80860000, 'xnu sweet_rpmh/sweet_adsp/sweet_venus CMD_DB', ('any', ('compat', r'^qcom,cmd-db$', 0), ('name', r'^cmd_db', 0))),
+    ('rpmh_rsc', 0x18220000, 'xnu sweet_rpmh RH_RSC_PA', ('any', ('regname', r'^qcom,rpmh-rsc$', 'drv-2'), ('compat', r'^qcom,rpmh-rsc$', 0))),
     ('pdc', 0xb220000, 'xnu sweet_keys KEYS_PDC_PA', ('compat', r'^qcom,.*pdc$', 0)),
     ('ufs_phy', 0x1d87000, 'xnu sweet_ufs UDX_PA_PHY', ('name', r'^ufsphy_mem@', 0)),
     ('klog_ll', 0xb8241000, 'xnu sweet_ufs SWEET_LL_PA', ('name', r'^alt_ramoops_region', 0)),
-    ('ipa_fw_mem', 0x8bc00000, 'xnu sweet_mpss IPA_FW_PA', ('name', r'^pil_ipa_fw_mem', 0)),
-    ('llcc', 0x9200000, 'xnu sweet_llcc LLCC_BASE', ('compat', r'^qcom,llcc-', 0)),
-    ('llcc_bcast', 0x9600000, 'xnu sweet_llcc LLCC_BCAST', ('compat', r'^qcom,llcc-', 1)),
-    ('apss_wdt', 0x17c10000, 'xnu NamiPlatformExpert FLAME_WDT_PA', ('compat', r'^qcom,kpss-wdt', 0)),
+    ('ipa_fw_mem', 0x8bc00000, 'xnu sweet_mpss IPA_FW_PA', ('name', r'^pil_ipa_fw_', 0)),
+    ('llcc', 0x9200000, 'xnu sweet_llcc LLCC_BASE', ('compat', r'^qcom,llcc-(?!pmu|edac)', 0)),
+    ('llcc_bcast', 0x9600000, 'xnu sweet_llcc LLCC_BCAST', ('compat', r'^qcom,llcc-(?!pmu|edac)', 1)),
+    ('apss_wdt', 0x17c10000, 'xnu NamiPlatformExpert FLAME_WDT_PA', ('any', ('compat', r'^qcom,msm-watchdog$', 0), ('compat', r'^qcom,kpss-wdt', 0))),
     ('ps_hold', 0xc264000, 'xnu NamiPlatformExpert SWEET_PS_HOLD_PA', ('compat', r'^qcom,pshold$', 0)),
+    ('imem_reason', 0x146ab65c, 'xnu NamiPlatformExpert IMEM_RESTART_REASON', ('compat', r'^qcom,msm-imem-restart_reason$', 0)),
     ('bc_timer_ctl', 0x17c20000, 'xnu sweet_power SWEET_BC_CTL_PA', ('compat', r'^arm,armv7-timer-mem$', 0)),
     ('splash_fb', 0xa0000000, 'xnu SweetFramebuffer/sweet_a6xx SPLASH_PA', ('name', r'^cont_splash_region', 0)),
-    ('mdss', 0xae00000, 'xnu sweet_gpu MDP', ('compat', r'^qcom,mdss$', 0)),
-    ('dsi0', 0xae94000, 'xnu SweetFramebuffer SWEET_BL_DSI0_PA', ('compat', r'^qcom,mdss-dsi-ctrl$', 0)),
-    ('usb_dwc3', 0xa600000, 'xnu sweet_usb DWC3_PA', ('compat', r'^snps,dwc3$', 0)),
-    ('usb_qusb2', 0x88e2000, 'xnu sweet_usb QUSB2_PA', ('name', r'^qusb@', 0)),
+    ('mdss', 0xae00000, 'xnu sweet_gpu MDP', ('any', ('compat', r'^qcom,sde-kms$', 0), ('compat', r'^qcom,mdss$', 0))),
+    ('dsi0', 0xae94000, 'xnu SweetFramebuffer SWEET_BL_DSI0_PA', ('any', ('compat', r'^qcom,mdss-dsi-ctrl$', 0), ('compat', r'^qcom,dsi-ctrl-hw', 0))),
+    ('usb_dwc3', 0xa600000, 'xnu sweet_usb DWC3_PA', ('any', ('compat', r'^snps,dwc3$', 0), ('compat', r'^qcom,dwc-usb3-msm$', 0))),
+    ('usb_qusb2', 0x88e2000, 'xnu sweet_usb QUSB2_PA', ('any', ('name', r'^qusb@', 0), ('regname', r'^qcom,usb-hsphy-snps-femto$', 'eud_enable_reg'), ('regname', r'^qcom,msm-eud$', 'eud_mode_mgr2'))),
     ('usb_hsphy', 0x88e3000, 'xnu sweet_usb HSPHY_PA', ('name', r'^hsphy@', 0)),
     ('usb_qmp', 0x88e8000, 'xnu sweet_usb QMP_PA', ('name', r'^ssphy@', 0)),
-    ('ipa_reg', 0x1e40000, 'xnu sweet_ipa IPA_PA', ('regname', r'^qcom,ipa', 'ipa-shared')),
-    ('ipa_gsi', 0x1e04000, 'xnu sweet_ipa GSI_PA', ('regname', r'^qcom,ipa', 'gsi')),
-    ('lpi_tlmm', 0x33c0000, 'xnu sweet_sound LPI_TLMM', ('compat', r'^qcom,.*lpi-pinctrl$', 0)),
+    ('ipa_reg', 0x1e40000, 'xnu sweet_ipa IPA_PA', ('ipa-reg', r'^qcom,ipa')),
+    ('ipa_gsi', 0x1e04000, 'xnu sweet_ipa GSI_PA', ('any', ('regname', r'^qcom,ipa', 'gsi-base'), ('regname', r'^qcom,ipa', 'gsi'))),
+    ('lpi_tlmm', 0x33c0000, 'xnu sweet_sound LPI_TLMM', ('lpi-reg', r'lpi-pinctrl')),
+    ('mic_se', 0x984000, 'xnu sweet_mic/sweet_nfc I2C SE', ('any', ('parent-bus', r'^realtek,rt5514$', r'^qcom,i2c-geni$'), ('parent-bus', r'^st,st21nfc$', r'^qcom,i2c-geni$'))),
     ('touch_se', 0x880000, 'xnu sweet_sects ST_SE_PA', ('parent', r'^sec,sec_ts$')),
     ('cpufreq_silver', 0x18323000, 'xnu sweet_cpufreq silver', ('compat', r'^qcom,cpufreq-hw$', 0)),
     ('cpufreq_gold', 0x18325800, 'xnu sweet_cpufreq gold', ('compat', r'^qcom,cpufreq-hw$', 1)),
     ('cpufreq_prime', 0x18327800, 'xnu sweet_cpufreq prime', ('compat', r'^qcom,cpufreq-hw$', 2)),
-    ('cam_ife_lite', 0xacc4000, 'xnu sweet_cam IFE_LITE_PA', ('name', r'^qcom,ife-lite@', 0)),
-    ('cam_csid_lite', 0xacc8000, 'xnu sweet_cam CSID_LITE_PA', ('name', r'^qcom,csid-lite@', 0)),
-    ('cam_csiphy0', 0xace0000, 'xnu sweet_cam CSIPHY_PA(0)', ('name', r'^qcom,csiphy@', 0)),
-    ('cam_refgen', 0xff1000, 'xnu sweet_cam REFGEN_PA', ('name', r'^qcom,refgen@', 0)),
-    ('cam_icp_sierra', 0xac10000, 'xnu sweet_icp ICP_A5_SIERRA_PA', ('name', r'^qcom,a5@', 0)),
-    ('cam_icp_cpas', 0xac40000, 'xnu sweet_icp ICP_CPAS_TOP_PA', ('name', r'^qcom,cam-cpas@', 0)),
+    ('lmh_silver', 0x18358800, 'xnu sweet_cpufreq lmh silver', ('cdev', r'^lmh_cpu0_cdev$', r'^qcom,lmh-cpu-vdd$', 0)),
+    ('lmh_gold', 0x18350800, 'xnu sweet_cpufreq lmh gold', ('cdev', r'^lmh_cpu6_cdev$', r'^qcom,lmh-cpu-vdd$', 1)),
+    ('cam_ife_lite', 0xacc4000, 'xnu sweet_cam IFE_LITE_PA', ('any', ('compat', r'^qcom,vfe-lite', 0), ('name', r'^qcom,ife-lite@', 0))),
+    ('cam_csid_lite', 0xacc8000, 'xnu sweet_cam CSID_LITE_PA', ('any', ('compat', r'^qcom,csid-lite', 0), ('name', r'^qcom,csid-lite@', 0))),
+    ('cam_csiphy0', 0xace0000, 'xnu sweet_cam CSIPHY_PA(0)', ('any', ('compat', r'^qcom,csiphy$', 0), ('name', r'^qcom,csiphy@', 0))),
+    ('cam_refgen', 0xff1000, 'xnu sweet_cam REFGEN_PA', ('any', ('compat', r'refgen', 0), ('name', r'^qcom,refgen@', 0))),
+    ('cam_icp_sierra', 0xac10000, 'xnu sweet_icp ICP_A5_SIERRA_PA', ('any', ('regname', r'^qcom,cam-a5$', 'a5_sierra'), ('name', r'^qcom,a5@', 0))),
+    ('cam_icp_cpas', 0xac40000, 'xnu sweet_icp ICP_CPAS_TOP_PA', ('any', ('compat', r'^qcom,cam-cpas$', 0), ('name', r'^qcom,cam-cpas@', 0))),
     ('venus_core', 0xaa00000, 'xnu sweet_venus SV_CORE_PA', ('compat', r'^qcom,msm-vidc$', 0)),
     ('venus_vcc', 0xab00000, 'xnu sweet_venus SV_VCC_PA', ('compat', r'videocc', 0)),
     ('venus_tbu', 0x15182000, 'xnu sweet_venus SV_TBU_PA', ('name', r'^apps-smmu@', 1)),
     ('venus_fw_mem', 0x86a00000, 'xnu sweet_venus SV_FW_PA', ('name', r'^pil_video_region', 0)),
-    ('efuse', 0x786000, 'xnu sweet_venus SV_EFUSE_PA', ('name', r'^qfprom@', 0)),
+    ('efuse', 0x786000, 'xnu sweet_venus SV_EFUSE_PA', ('efuse', r'^qcom,qfprom$|^qfprom@')),
 ]
 
-# GIC INTIDs (SPI + 32) checked against 3-cell `interrupts` properties (type=0 -> SPI).
+# GIC INTIDs (SPI + 32) checked against `interrupts` / `interrupts-extended` (GIC SPI and PDC qcom,pdc-ranges).
 IRQS = [
-    ('apss_wdt', 32, 'xnu sweet_stall SS_WDT_INTID', ('irq', r'^qcom,kpss-wdt', 0)),
-    ('bc_timer', 40, 'xnu sweet_power SWEET_BC_INTID', ('irq', r'^arm,armv7-timer-mem$', 0)),
-    ('mdss', 115, 'xnu SweetFramebuffer SWEET_MDSS_INTID', ('irq', r'^qcom,mdss$', 0)),
-    ('touch', 240, 'xnu sweet_sects ST_IRQ_INTID', ('irq', r'^qcom,.*pinctrl$', 0)),
+    ('apss_wdt', 32, 'xnu sweet_stall SS_WDT_INTID', ('any', ('irq', r'^qcom,msm-watchdog$', 0), ('irq', r'^qcom,kpss-wdt', 0))),
+    ('bc_timer', 40, 'xnu sweet_power SWEET_BC_INTID', ('irq-or-child', r'^arm,armv7-timer-mem$', 0)),
+    ('mdss', 115, 'xnu SweetFramebuffer SWEET_MDSS_INTID', ('any', ('irq', r'^qcom,sde-kms$', 0), ('irq', r'^qcom,mdss$', 0))),
+    ('touch', 240, 'xnu sweet_sects ST_IRQ_INTID', ('irq', r'^qcom,(?!.*(lpi|cdc)-).*pinctrl$', 0)),
     ('ipcc', 261, 'xnu sweet_bb IPCC_INTID', ('irq', r'^qcom,ipcc$', 0)),
     ('usb_dwc3', 272, 'xnu sweet_usb DWC3_IRQ_INTID', ('irq', r'^snps,dwc3$', 0)),
-    ('ufs', 297, 'xnu sweet_ufs ufs_irq_intid', ('irq', r'^ufshc@', 0)),
+    ('ufs', 297, 'xnu sweet_ufs ufs_irq_intid', ('irq', r'^ufshc@|^qcom,ufshc$', 0)),
     ('gpu', 332, 'xnu sweet_gpu gpu_irq_intid', ('irq', r'^qcom,kgsl-3d0$', 0)),
-    ('ipa_gsi', 464, 'xnu sweet_ipa GSI_INTID', ('irqname', r'^qcom,ipa', 'gsi')),
-    ('cam_icp', 495, 'xnu sweet_icp ICP_GIC_INTID', ('irq', r'^qcom,a5@', 0)),
+    ('ipa_gsi', 464, 'xnu sweet_ipa GSI_INTID', ('any', ('irqname', r'^qcom,ipa', 'gsi-irq'), ('irqname', r'^qcom,ipa', 'gsi'))),
+    ('cam_icp', 495, 'xnu sweet_icp ICP_GIC_INTID', ('any', ('irq', r'^qcom,cam-a5$', 0), ('irq', r'^qcom,a5@', 0))),
     ('pmic', 513, 'xnu sweet_keys/sweet_power PMIC INTID', ('irq', r'^qcom,spmi-pmic-arb$', 0)),
     ('bt_uart', 638, 'xnu sweet_geniuart GU_INTID', ('irq', r'^qcom,msm-geni-serial-hs$', 0)),
     ('wlan_ce0', 164, 'xnu sweet_wlan ce_intid[0]', ('irq', r'^qcom,icnss$', 0)),
@@ -125,34 +129,34 @@ IRQS = [
     ('wlan_ce11', 119, 'xnu sweet_wlan ce_intid[11]', ('irq', r'^qcom,icnss$', 11)),
 ]
 
-# SMMU stream IDs (sid, mask) checked against 2-cell `iommus = <&smmu sid mask>` properties.
+# SMMU stream IDs (sid, mask) checked against `iommus = <&smmu sid mask>` (sync'd with core/nami_fdt.c).
 STREAMS = [
-    ('ipa_ap', (0x520, 0x0), 'xnu sweet_mpss IPA_SID_AP', ('iommu', r'^qcom,ipa', 0)),
-    ('ipa_uc', (0x522, 0x0), 'xnu sweet_mpss IPA_SID_UC', ('iommu', r'^qcom,ipa', 1)),
+    ('ipa_ap', (0x520, 0x0), 'xnu sweet_mpss IPA_SID_AP', ('any', ('iommu', r'^qcom,ipa-smmu-ap-cb$', 0), ('iommu', r'^qcom,ipa', 0))),
+    ('ipa_uc', (0x522, 0x0), 'xnu sweet_mpss IPA_SID_UC', ('any', ('iommu', r'^qcom,ipa-smmu-uc-cb$', 0), ('iommu', r'^qcom,ipa', 1))),
     ('wlan', (0xc0, 0x1), 'xnu sweet_wlan WLAN_SID', ('iommu', r'^qcom,icnss$', 0)),
-    ('usb_dwc3', (0xe0, 0x0), 'xnu sweet_usb USB_SID', ('iommu', r'^snps,dwc3$', 0)),
+    ('usb_dwc3', (0xe0, 0x0), 'xnu sweet_usb USB_SID', ('any', ('iommu', r'^qcom,dwc-usb3-msm$', 0), ('iommu', r'^snps,dwc3$', 0))),
     ('audio', (0x1401, 0x0), 'xnu sweet_sound AUDIO_SID', ('iommu', r'^qcom,msm-audio-ion$', 0)),
     ('fastrpc_cb0', (0x1403, 0x0), 'xnu sweet_adsp FASTRPC cb10', ('iommu', r'^qcom,msm_fastrpc_compute_cb10', 0)),
     ('fastrpc_cb1', (0x1404, 0x0), 'xnu sweet_adsp FASTRPC cb11', ('iommu', r'^qcom,msm_fastrpc_compute_cb11', 0)),
     ('fastrpc_cb2', (0x1405, 0x0), 'xnu sweet_adsp FASTRPC cb12', ('iommu', r'^qcom,msm_fastrpc_compute_cb12', 0)),
-    ('cam_ife', (0x800, 0x5e0), 'xnu sweet_cam IFE_STREAM', ('iommu', r'^qcom,ife-lite@', 0)),
-    ('cam_icp0', (0x1042, 0x0), 'xnu sweet_icp icp_sids[0]', ('iommu', r'^qcom,a5@', 0)),
-    ('cam_icp1', (0x11a0, 0x0), 'xnu sweet_icp icp_sids[1]', ('iommu', r'^qcom,a5@', 1)),
-    ('cam_icp2', (0x1220, 0x0), 'xnu sweet_icp icp_sids[2]', ('iommu', r'^qcom,a5@', 2)),
-    ('cam_icp3', (0x1300, 0x20), 'xnu sweet_icp icp_sids[3]', ('iommu', r'^qcom,a5@', 3)),
-    ('cam_icp4', (0x1180, 0x0), 'xnu sweet_icp icp_sids[4]', ('iommu', r'^qcom,a5@', 4)),
-    ('cam_icp5', (0x1200, 0x0), 'xnu sweet_icp icp_sids[5]', ('iommu', r'^qcom,a5@', 5)),
-    ('cam_icp6', (0x11e0, 0x0), 'xnu sweet_icp icp_sids[6]', ('iommu', r'^qcom,a5@', 6)),
-    ('cam_icp7', (0x1260, 0x0), 'xnu sweet_icp icp_sids[7]', ('iommu', r'^qcom,a5@', 7)),
-    ('venus0', (0x1380, 0x0), 'xnu sweet_venus sv_venus_sids[0]', ('iommu', r'^qcom,msm-vidc$', 0)),
-    ('venus1', (0x13a0, 0x0), 'xnu sweet_venus sv_venus_sids[1]', ('iommu', r'^qcom,msm-vidc$', 1)),
-    ('venus2', (0x13c0, 0x0), 'xnu sweet_venus sv_venus_sids[2]', ('iommu', r'^qcom,msm-vidc$', 2)),
-    ('venus3', (0x13e0, 0x0), 'xnu sweet_venus sv_venus_sids[3]', ('iommu', r'^qcom,msm-vidc$', 3)),
-    ('venus4', (0x1360, 0x0), 'xnu sweet_venus sv_venus_sids[4]', ('iommu', r'^qcom,msm-vidc$', 4)),
-    ('venus_np', (0x1304, 0xe0), 'xnu sweet_venus CVP non-pixel', ('iommu', r'^qcom,msm-vidc$', 5)),
-    ('gpu_user', (0x0, 0x401), 'xnu sweet_a6xx GPU_SID', ('iommu', r'^qcom,kgsl-3d0$', 0)),
-    ('gmu_kernel', (0x5, 0x400), 'xnu sweet_a6xx GMU_SID', ('iommu', r'^qcom,kgsl-3d0$', 1)),
-    ('gmu_aux', (0x4, 0x400), 'xnu sweet_a6xx gmu smr4', ('iommu', r'^qcom,kgsl-3d0$', 2)),
+    ('cam_ife', (0x800, 0x5e0), 'xnu sweet_cam IFE_STREAM', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'ife', 0, 'canon'), ('iommu', r'^qcom,ife-lite@', 0))),
+    ('cam_icp0', (0x1042, 0x0), 'xnu sweet_icp icp_sids[0]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 0, 'dedup'), ('iommu', r'^qcom,a5@', 0))),
+    ('cam_icp1', (0x11a0, 0x0), 'xnu sweet_icp icp_sids[1]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 1, 'dedup'), ('iommu', r'^qcom,a5@', 1))),
+    ('cam_icp2', (0x1220, 0x0), 'xnu sweet_icp icp_sids[2]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 2, 'dedup'), ('iommu', r'^qcom,a5@', 2))),
+    ('cam_icp3', (0x1300, 0x20), 'xnu sweet_icp icp_sids[3]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 3, 'dedup'), ('iommu', r'^qcom,a5@', 3))),
+    ('cam_icp4', (0x1180, 0x0), 'xnu sweet_icp icp_sids[4]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 4, 'dedup'), ('iommu', r'^qcom,a5@', 4))),
+    ('cam_icp5', (0x1200, 0x0), 'xnu sweet_icp icp_sids[5]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 5, 'dedup'), ('iommu', r'^qcom,a5@', 5))),
+    ('cam_icp6', (0x11e0, 0x0), 'xnu sweet_icp icp_sids[6]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 6, 'dedup'), ('iommu', r'^qcom,a5@', 6))),
+    ('cam_icp7', (0x1260, 0x0), 'xnu sweet_icp icp_sids[7]', ('any', ('label-iommu', r'^qcom,msm-cam-smmu-cb$', 'icp', 7, 'dedup'), ('iommu', r'^qcom,a5@', 7))),
+    ('venus0', (0x1380, 0x0), 'xnu sweet_venus sv_venus_sids[0]', ('any', ('label-iommu', r'^qcom,msm-vidc,context-bank$', 'venus_ns', 0, 'expand'), ('iommu', r'^qcom,msm-vidc$', 0))),
+    ('venus1', (0x13a0, 0x0), 'xnu sweet_venus sv_venus_sids[1]', ('any', ('label-iommu', r'^qcom,msm-vidc,context-bank$', 'venus_ns', 1, 'expand'), ('iommu', r'^qcom,msm-vidc$', 1))),
+    ('venus2', (0x13c0, 0x0), 'xnu sweet_venus sv_venus_sids[2]', ('any', ('label-iommu', r'^qcom,msm-vidc,context-bank$', 'venus_ns', 2, 'expand'), ('iommu', r'^qcom,msm-vidc$', 2))),
+    ('venus3', (0x13e0, 0x0), 'xnu sweet_venus sv_venus_sids[3]', ('any', ('label-iommu', r'^qcom,msm-vidc,context-bank$', 'venus_ns', 3, 'expand'), ('iommu', r'^qcom,msm-vidc$', 3))),
+    ('venus4', (0x1360, 0x0), 'xnu sweet_venus sv_venus_sids[4]', ('any', ('label-iommu', r'^qcom,msm-vidc,context-bank$', 'venus_ns', 4, 'expand'), ('iommu', r'^qcom,msm-vidc$', 4))),
+    ('venus_np', (0x1304, 0xe0), 'xnu sweet_venus CVP non-pixel', ('any', ('label-iommu', r'^qcom,msm-vidc,context-bank$', 'venus_sec_non_pixel', 0, 'raw'), ('iommu', r'^qcom,msm-vidc$', 5))),
+    ('gpu_user', (0x0, 0x401), 'xnu sweet_a6xx GPU_SID', ('any', ('label-iommu', r'^qcom,smmu-kgsl-cb$', 'gfx3d_user', 0, 'raw'), ('iommu', r'^qcom,kgsl-3d0$', 0))),
+    ('gmu_kernel', (0x5, 0x400), 'xnu sweet_a6xx GMU_SID', ('any', ('iommu', r'^qcom,smmu-gmu-kernel-cb$', 0), ('iommu', r'^qcom,kgsl-3d0$', 1))),
+    ('gmu_aux', (0x4, 0x400), 'xnu sweet_a6xx gmu smr4', ('any', ('iommu', r'^qcom,smmu-gmu-user-cb$', 0), ('iommu', r'^qcom,kgsl-3d0$', 2))),
 ]
 # a selector that finds several nodes keeps them all (--check agrees when the code's value is one of them),
 # except these: the n-th hit by address (two TSENS controllers; QUP wrapper 0 of two; CSIPHY0)
@@ -274,18 +278,106 @@ def phandles(root):
 
 
 # --- finding ------------------------------------------------------------------------------------------------
+def enabled(node):
+    st = node.strs('status')
+    return not st or st[0] in ('ok', 'okay')
+
+
 def select(root, rx):
-    """Nodes whose name or any compatible matches rx."""
+    """Enabled nodes whose name or any compatible matches rx."""
     r = re.compile(rx)
-    return [n for n in root.walk() if r.search(n.name) or any(r.search(c) for c in n.strs('compatible'))]
+    return [n for n in root.walk()
+            if enabled(n) and (r.search(n.name) or any(r.search(c) for c in n.strs('compatible')))]
+
+
+def _pdc_intid(ic, pin):
+    r = ic.cells('qcom,pdc-ranges') if ic is not None else None
+    if not r:
+        return None
+    for i in range(0, len(r) - 2, 3):
+        pbase, sbase, cnt = r[i], r[i + 1], r[i + 2]
+        if pbase <= pin < pbase + cnt:
+            return 32 + sbase + (pin - pbase)
+    return None
+
+
+def _irq_parent(node, ph):
+    cur = node
+    while cur is not None:
+        c = cur.cells('interrupt-parent')
+        if c:
+            return ph.get(c[0])
+        cur = cur.parent
+    return None
+
+
+def _decode_irqs(node, ph):
+    """Return list of GIC INTIDs (or None for non-GIC/unknown) from interrupts-extended or interrupts."""
+    ext = node.cells('interrupts-extended')
+    if ext:
+        pos, out = 0, []
+        while pos < len(ext):
+            ic = ph.get(ext[pos])
+            nc = ic.ncells('#interrupt-cells', 3) if ic is not None else 3
+            if pos + 1 + nc > len(ext):
+                break
+            spec = ext[pos + 1 : pos + 1 + nc]
+            if nc == 3 and spec[0] == 0:
+                out.append(32 + spec[1])
+            elif nc == 2:
+                out.append(_pdc_intid(ic, spec[0]))
+            else:
+                out.append(None)
+            pos += 1 + nc
+        return out
+    c = node.cells('interrupts')
+    if not c:
+        return []
+    ic = _irq_parent(node, ph)
+    nc = ic.ncells('#interrupt-cells', 3) if ic is not None else 3
+    out = []
+    for i in range(0, len(c) - nc + 1, nc):
+        spec = c[i : i + nc]
+        if nc == 3 and spec[0] == 0:
+            out.append(32 + spec[1])
+        elif nc == 2:
+            out.append(_pdc_intid(ic, spec[0]))
+        else:
+            out.append(None)
+    return out
+
+
+def _iommu_entries(node, ph):
+    c = node.cells('iommus')
+    if not c:
+        return []
+    pos, entries = 0, []
+    while pos < len(c):
+        smmu = ph.get(c[pos])
+        nc = smmu.ncells('#iommu-cells', 2) if smmu is not None else 2
+        if pos + 1 + nc > len(c):
+            break
+        sid = c[pos + 1] if nc >= 1 else 0
+        mask = c[pos + 2] if nc >= 2 else 0
+        entries.append((sid, mask))
+        pos += 1 + nc
+    return entries
 
 
 def find(root, ph, how):
     """[(value, where)] for one finder."""
     kind, out = how[0], []
+    if kind == 'any':
+        for sub in how[1:]:
+            hits = find(root, ph, sub)
+            if hits:
+                return hits
+        return []
     if kind in ('compat', 'name'):
         r = re.compile(how[1])
         for n in root.walk():
+            if not enabled(n):
+                continue
             if (kind == 'name' and r.search(n.name)) or (kind == 'compat' and any(r.search(c) for c in n.strs('compatible'))):
                 rg = regs(n)
                 if len(rg) > how[2]:
@@ -296,6 +388,51 @@ def find(root, ph, how):
             if how[2] in names and names.index(how[2]) < len(rg):
                 a, s = rg[names.index(how[2])]
                 out.append((a, f'{n.path} reg "{how[2]}" size {s:#x}'))
+    elif kind == 'ipa-reg':
+        for n in select(root, how[1]):
+            names, rg = n.strs('reg-names'), regs(n)
+            if 'ipa-shared' in names and names.index('ipa-shared') < len(rg):
+                a, s = rg[names.index('ipa-shared')]
+                out.append((a, f'{n.path} reg "ipa-shared" size {s:#x}'))
+            elif 'ipa-base' in names and names.index('ipa-base') < len(rg):
+                a, s = rg[names.index('ipa-base')]
+                out.append((a + 0x40000 if s >= 0x50000 else a, f'{n.path} reg "ipa-base"+0x40000'))
+    elif kind == 'lpi-reg':
+        for n in select(root, how[1]):
+            rg = regs(n)
+            if rg:
+                out.append((rg[0][0], f'{n.path} reg[0]'))
+            else:
+                c = n.cells('reg')
+                if c and c[0]:
+                    out.append((c[0], f'{n.path} raw reg[0]'))
+    elif kind == 'efuse':
+        for n in select(root, how[1]):
+            rg = regs(n)
+            if not rg:
+                continue
+            base, sz = rg[0]
+            iris = next((ch for ch in n.children if ch.name.startswith('iris@') and ch.cells('reg')), None)
+            if iris is not None:
+                out.append((base + (iris.cells('reg')[0] & ~0xfff), f'{n.path}/{iris.name}'))
+            elif sz >= 0x7000:
+                out.append((base + 0x6000, f'{n.path} +0x6000'))
+            else:
+                out.append((base, f'{n.path} reg[0]'))
+    elif kind == 'cdev':
+        cdev_rx, fb_rx, fb_idx = how[1], how[2], how[3]
+        for n in select(root, cdev_rx):
+            cd = n.cells('cooling-device')
+            t = ph.get(cd[0]) if cd else None
+            rg = regs(t) if t is not None else []
+            if rg:
+                out.append((rg[0][0], f'{n.path} -> {t.path}'))
+        if not out:
+            nodes = select(root, fb_rx)
+            if fb_idx < len(nodes):
+                rg = regs(nodes[fb_idx])
+                if rg:
+                    out.append((rg[0][0], f'{nodes[fb_idx].path} reg[0]'))
     elif kind in ('mem', 'mem-size'):
         for n in select(root, how[1]):
             c = n.cells(how[2])
@@ -305,9 +442,17 @@ def find(root, ph, how):
                 out.append((rg[0][0] if kind == 'mem' else rg[0][1], f'{n.path} {how[2]} -> {t.path}'))
     elif kind == 'parent':
         for n in select(root, how[1]):
-            rg = regs(n.parent)
-            if rg:
-                out.append((rg[0][0], f'{n.parent.path} (bus of {n.name})'))
+            if n.parent is not None and enabled(n.parent):
+                rg = regs(n.parent)
+                if rg:
+                    out.append((rg[0][0], f'{n.parent.path} (bus of {n.name})'))
+    elif kind == 'parent-bus':
+        prx = re.compile(how[2])
+        for n in select(root, how[1]):
+            if n.parent is not None and enabled(n.parent) and any(prx.search(c) for c in n.parent.strs('compatible')):
+                rg = regs(n.parent)
+                if rg:
+                    out.append((rg[0][0], f'{n.parent.path} (bus of {n.name})'))
     elif kind in ('hwlock', 'hwlock-pa'):
         for n in select(root, how[1]):
             c = n.cells('hwlocks')
@@ -328,11 +473,9 @@ def find(root, ph, how):
                 out.append((base, f'{block.path} (hwlocks of {n.path}, stride {stride:#x})'))
             else:
                 out.append((base + stride * idx, f'{block.path} + {stride:#x} x lock {idx} (hwlocks of {n.path})'))
-    elif kind in ('irq', 'irqname'):
+    elif kind in ('irq', 'irqname', 'irq-or-child'):
         for n in select(root, how[1]):
-            c = n.cells('interrupts')
-            if not c or len(c) < 3:
-                continue
+            irqs = _decode_irqs(n, ph)
             if kind == 'irqname':
                 names = n.strs('interrupt-names')
                 if how[2] not in names:
@@ -340,31 +483,55 @@ def find(root, ph, how):
                 idx = names.index(how[2])
             else:
                 idx = how[2]
-            if (idx + 1) * 3 > len(c):
-                continue
-            itype, inum, _flags = c[idx * 3 : idx * 3 + 3]
-            if itype == 0:                               # GIC_SPI -> INTID = 32 + SPI
-                out.append((32 + inum, f'{n.path} interrupts[{idx}] SPI {inum}'))
+            if idx < len(irqs) and irqs[idx] is not None:
+                out.append((irqs[idx], f'{n.path} irq[{idx}] INTID {irqs[idx]}'))
+            elif kind == 'irq-or-child':
+                for ch in n.children:
+                    if not enabled(ch):
+                        continue
+                    cirqs = _decode_irqs(ch, ph)
+                    if idx < len(cirqs) and cirqs[idx] is not None:
+                        out.append((cirqs[idx], f'{ch.path} irq[{idx}] INTID {cirqs[idx]}'))
+                        break
     elif kind == 'iommu':
         for n in select(root, how[1]):
-            c = n.cells('iommus')
-            if not c:
+            entries = _iommu_entries(n, ph)
+            if how[2] < len(entries):
+                sid, mask = entries[how[2]]
+                out.append(((sid, mask), f'{n.path} iommus[{how[2]}]'))
+    elif kind == 'label-iommu':
+        compat_rx, want_label, idx, mode = how[1], how[2], how[3], how[4]
+        for n in select(root, compat_rx):
+            if want_label not in n.strs('label'):
                 continue
-            idx = how[2]
-            pos = 0
-            entries = []
-            while pos < len(c):
-                smmu = ph.get(c[pos])
-                nc = smmu.ncells('#iommu-cells', 2) if smmu is not None else 2
-                if pos + 1 + nc > len(c):
-                    break
-                sid = c[pos + 1] if nc >= 1 else 0
-                mask = c[pos + 2] if nc >= 2 else 0
-                entries.append((sid, mask))
-                pos += 1 + nc
+            entries = _iommu_entries(n, ph)
+            if mode == 'canon':
+                entries = [(s & ~m, m) for s, m in entries]
+            elif mode == 'dedup':
+                uniq, seen = [], set()
+                for s, m in entries:
+                    key = (s & ~m, m)
+                    if key not in seen:
+                        seen.add(key)
+                        uniq.append(key)
+                entries = uniq
+            elif mode == 'expand':
+                exp = []
+                for s, m in entries:
+                    bits = [1 << b for b in range(32) if m & (1 << b)]
+                    if 0 < len(bits) <= 3:
+                        base = s & ~m
+                        for c in range(1 << len(bits)):
+                            v = base
+                            for bi, bit in enumerate(bits):
+                                if c & (1 << bi):
+                                    v |= bit
+                            exp.append((v, 0))
+                    else:
+                        exp.append((s, m))
+                entries = exp
             if idx < len(entries):
-                sid, mask = entries[idx]
-                out.append(((sid, mask), f'{n.path} iommus[{idx}]'))
+                out.append((entries[idx], f'{n.path} ({want_label}) iommus[{idx}]'))
     else:
         raise ValueError(kind)
     out = sorted(set(out))

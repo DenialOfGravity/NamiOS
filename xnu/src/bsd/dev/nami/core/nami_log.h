@@ -20,8 +20,16 @@ struct nami_log_sink_ops {
 	void (*crash_flush)(const char *reason);/* polled synchronous crash flush (no locks/alloc) */
 };
 
+struct nami_netlog_ops {
+	void (*panic_flush)(void);              /* polled panic flush over USB/network (no locks/alloc) */
+	void (*polled)(void);                   /* polled stall/bark flush (IRQ-safe) */
+};
+
 void     nami_log_register_sink(const struct nami_log_sink_ops *ops);
+void     nami_log_register_netlog(const struct nami_netlog_ops *ops);
 void     nami_log_crash_flush(const char *reason);
+void     nami_log_netlog_panic_flush(void);
+void     nami_log_netlog_polled(void);
 void     nami_log_read_ring(uint64_t from, void *dst, uint32_t len);
 void     nami_log_set_lastlog(const char *summary);
 uint64_t nami_log_abs_to_ms(uint64_t abs);

@@ -128,7 +128,7 @@
 #include <arm64/sweet_early.h>
 extern void nami_log_crash_flush(const char *reason);
 extern void sweet_log_append(const char *c, int size);
-extern void sweet_netlog_panic_flush(void);
+extern void nami_log_netlog_panic_flush(void);
 #endif /* For gPanicBase */
 #include <arm/caches_internal.h>
 #include <arm/misc_protos.h>
@@ -164,7 +164,7 @@ sweet_panic_flush(const char *fmt, va_list *args)
 		(void)strlcat(text, "\n", sizeof(text));
 		sweet_log_append(text, (int)strlen(text));
 		nami_log_crash_flush("panic");
-		sweet_netlog_panic_flush();
+		nami_log_netlog_panic_flush();
 	} else {
 		nami_log_crash_flush("panic");
 	}

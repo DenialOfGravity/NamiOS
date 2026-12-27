@@ -42,6 +42,7 @@
 #include <arm/caches_internal.h>
 #include "sweet_stall.h"
 #include "sweet_venus_abi.h"
+#include "nami_video.h"
 
 /* External XNU / SWEET helpers */
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -4384,9 +4385,10 @@ sweet_venus_uc_close(int cid)
 	lck_mtx_unlock(&sv_lock);
 }
 
-int
-sweet_venus_uc_send(int cid, const struct sweet_venus_msg *msg,
-    uint64_t payload_uaddr, uint32_t payload_len, uint32_t timeout_ms)
+static int
+sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
+    uint64_t payload_uaddr, const void *payload_kptr, uint32_t payload_len,
+    bool is_user, uint32_t timeout_ms)
 {
 	if (cid < 0 || cid >= SV_MAXCL || !msg || msg->magic != SV_MAGIC || payload_len > SV_MAX_AU) {
 		return EINVAL;
@@ -4395,9 +4397,17 @@ sweet_venus_uc_send(int cid, const struct sweet_venus_msg *msg,
 	if (payload_len > 0) {
 		kbuf = kalloc_data(payload_len, Z_WAITOK);
 		if (!kbuf) return ENOMEM;
-		if (copyin((user_addr_t)payload_uaddr, kbuf, payload_len) != 0) {
-			kfree_data(kbuf, payload_len);
-			return EFAULT;
+		if (is_user) {
+			if (copyin((user_addr_t)payload_uaddr, kbuf, payload_len) != 0) {
+				kfree_data(kbuf, payload_len);
+				return EFAULT;
+			}
+		} else {
+			if (payload_kptr == NULL) {
+				kfree_data(kbuf, payload_len);
+				return EINVAL;
+			}
+			memcpy(kbuf, payload_kptr, payload_len);
 		}
 	}
 	uint64_t t0 = sv_now_ms();
@@ -4475,8 +4485,16 @@ sweet_venus_uc_send(int cid, const struct sweet_venus_msg *msg,
 }
 
 int
-sweet_venus_uc_recv(int cid, struct sweet_venus_msg *msg_out,
-    uint64_t payload_uaddr, uint32_t payload_cap, uint32_t timeout_ms, uint32_t *needed_len_out)
+sweet_venus_uc_send(int cid, const struct sweet_venus_msg *msg,
+    uint64_t payload_uaddr, uint32_t payload_len, uint32_t timeout_ms)
+{
+	return sv_uc_send_internal(cid, msg, payload_uaddr, NULL, payload_len, true, timeout_ms);
+}
+
+static int
+sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
+    uint64_t payload_uaddr, void *payload_kptr, uint32_t payload_cap,
+    bool is_user, uint32_t timeout_ms, uint32_t *needed_len_out)
 {
 	if (cid < 0 || cid >= SV_MAXCL || !msg_out) {
 		return EINVAL;
@@ -4537,8 +4555,16 @@ sweet_venus_uc_recv(int cid, struct sweet_venus_msg *msg_out,
 
 	*msg_out = item.msg;
 	if (item.data && item.data_len) {
-		if (!payload_uaddr || copyout(item.data, (user_addr_t)payload_uaddr, item.data_len) != 0) {
-			err = EFAULT;
+		if (is_user) {
+			if (!payload_uaddr || copyout(item.data, (user_addr_t)payload_uaddr, item.data_len) != 0) {
+				err = EFAULT;
+			}
+		} else {
+			if (!payload_kptr) {
+				err = EINVAL;
+			} else {
+				memcpy(payload_kptr, item.data, item.data_len);
+			}
 		}
 		kfree_data(item.data, item.data_len);
 	}
@@ -4548,6 +4574,14 @@ sweet_venus_uc_recv(int cid, struct sweet_venus_msg *msg_out,
 	if (c->active_calls == 0) wakeup(&c->owner_drop_pending);
 	lck_mtx_unlock(&sv_lock);
 	return err;
+}
+
+int
+sweet_venus_uc_recv(int cid, struct sweet_venus_msg *msg_out,
+    uint64_t payload_uaddr, uint32_t payload_cap, uint32_t timeout_ms, uint32_t *needed_len_out)
+{
+	return sv_uc_recv_internal(cid, msg_out, payload_uaddr, NULL, payload_cap, true,
+	    timeout_ms, needed_len_out);
 }
 
 void
@@ -4623,6 +4657,382 @@ sysctl_sweet_venus_state SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_cam, OID_AUTO, venus_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_venus_state, "A", "KMV-01: kernel Venus driver state");
 
+/* ---- SYS-27: core/nami_video backend registration ---- */
+static uint32_t
+sv_codec_from_nami(uint32_t codec)
+{
+	switch (codec) {
+	case NAMI_VIDEO_CODEC_DEFAULT:
+		return 0u;
+	case NAMI_VIDEO_CODEC_H264:
+		return SV_CODEC_H264;
+	case NAMI_VIDEO_CODEC_HEVC:
+		return SV_CODEC_HEVC;
+	default:
+		return 0xffffffffu;
+	}
+}
+
+static uint32_t
+sv_codec_to_nami(uint32_t codec)
+{
+	switch (codec) {
+	case 0u:
+		return NAMI_VIDEO_CODEC_DEFAULT;
+	case SV_CODEC_H264:
+		return NAMI_VIDEO_CODEC_H264;
+	case SV_CODEC_HEVC:
+		return NAMI_VIDEO_CODEC_HEVC;
+	default:
+		return NAMI_VIDEO_CODEC_INVALID;
+	}
+}
+
+static int
+sv_video_query_caps(__unused void *ctx, struct nami_video_caps *caps)
+{
+	bzero(caps, sizeof(*caps));
+	strlcpy(caps->driver_name, "qcom-venus", sizeof(caps->driver_name));
+	caps->max_sessions = SV_MAXCL;
+	caps->max_hw_sessions = 1u;
+	if (sv_kernel_on && sweet_flag_venus_on()) {
+		caps->dec_codecs = NAMI_VIDEO_CODEC_MASK_H264;
+		caps->enc_codecs = NAMI_VIDEO_CODEC_MASK_H264;
+		caps->profiles = NAMI_VIDEO_PROF_H264_BASELINE |
+		    NAMI_VIDEO_PROF_H264_MAIN |
+		    NAMI_VIDEO_PROF_H264_HIGH;
+		caps->pixel_formats = NAMI_VIDEO_FMT_NV12;
+		caps->flags = NAMI_VIDEO_CAP_DECODE |
+		    NAMI_VIDEO_CAP_ENCODE |
+		    NAMI_VIDEO_CAP_ZERO_COPY_SURFACE;
+		if (sweet_flag_venus_hevc()) {
+			caps->dec_codecs |= NAMI_VIDEO_CODEC_MASK_HEVC;
+			caps->enc_codecs |= NAMI_VIDEO_CODEC_MASK_HEVC;
+			caps->profiles |= NAMI_VIDEO_PROF_HEVC_MAIN;
+			if (sv_hevc10_on) {
+				caps->profiles |= NAMI_VIDEO_PROF_HEVC_MAIN10;
+				caps->pixel_formats |= NAMI_VIDEO_FMT_P010;
+				caps->flags |= NAMI_VIDEO_CAP_10BIT_DECODE;
+			}
+		}
+		if (sweet_flag_venus_hwrc()) {
+			caps->flags |= NAMI_VIDEO_CAP_HW_RATE_CTRL;
+		}
+		if (sv_pc_ms > 0) {
+			caps->flags |= NAMI_VIDEO_CAP_POWER_COLLAPSE;
+		}
+		caps->max_dec_width = 4096u;
+		caps->max_dec_height = 2304u;
+		caps->max_enc_width = 4096u;
+		caps->max_enc_height = 2304u;
+	}
+	caps->valid = 1u;
+	return 0;
+}
+
+static int
+sv_video_session_open(__unused void *ctx, int *session_out)
+{
+	return sweet_venus_uc_open(session_out);
+}
+
+static void
+sv_video_session_close(__unused void *ctx, int session)
+{
+	sweet_venus_uc_close(session);
+}
+
+static int
+sv_video_configure(__unused void *ctx, int session,
+    const struct nami_video_config *cfg, uint32_t timeout_ms)
+{
+	struct sweet_venus_msg m;
+	bzero(&m, sizeof(m));
+	m.magic   = SV_MAGIC;
+	m.version = SV_PROTO_VERSION;
+	m.codec   = sv_codec_from_nami(cfg->codec);
+	m.width   = cfg->width;
+	m.height  = cfg->height;
+	m.flags   = cfg->flags;
+	m.seq     = cfg->seq;
+
+	if (cfg->dir == NAMI_VIDEO_DIR_DECODE) {
+		m.type = SV_MSG_OPEN;
+		return sv_uc_send_internal(session, &m, 0, NULL, 0, false, timeout_ms);
+	}
+	if (cfg->dir == NAMI_VIDEO_DIR_ENCODE) {
+		m.type = SV_MSG_ENC_OPEN;
+		if (cfg->has_enc_params) {
+			struct sweet_venus_enc_open eo;
+			bzero(&eo, sizeof(eo));
+			eo.fps_q16    = cfg->enc.fps_q16;
+			eo.bitrate    = cfg->enc.bitrate;
+			eo.qp_i       = cfg->enc.qp_i;
+			eo.qp_p       = cfg->enc.qp_p;
+			eo.gop        = cfg->enc.gop;
+			eo.profile    = cfg->enc.profile;
+			eo.level      = cfg->enc.level;
+			eo.seqhdr     = cfg->enc.seqhdr;
+			eo.full_range = cfg->enc.full_range;
+			eo.primaries  = cfg->enc.primaries;
+			eo.transfer   = cfg->enc.transfer;
+			eo.matrix     = cfg->enc.matrix;
+			eo.flags      = cfg->enc.flags;
+			return sv_uc_send_internal(session, &m, 0, &eo, sizeof(eo), false, timeout_ms);
+		}
+		return sv_uc_send_internal(session, &m, 0, NULL, 0, false, timeout_ms);
+	}
+	return EINVAL;
+}
+
+static int
+sv_video_submit_bitstream(__unused void *ctx, int session,
+    const struct nami_video_packet *pkt, uint32_t timeout_ms)
+{
+	struct sweet_venus_msg m;
+	bzero(&m, sizeof(m));
+	m.magic     = SV_MAGIC;
+	m.version   = SV_PROTO_VERSION;
+	m.status    = pkt->status;
+	m.pts       = pkt->pts;
+	m.flags     = pkt->flags;
+	m.codec     = sv_codec_from_nami(pkt->codec);
+	m.width     = pkt->width;
+	m.height    = pkt->height;
+	m.stride    = pkt->stride;
+	m.scanlines = pkt->scanlines;
+	m.crop_x    = pkt->crop_x;
+	m.crop_y    = pkt->crop_y;
+	m.filled    = pkt->filled;
+	m.pic_type  = pkt->pic_type;
+	m.seq       = pkt->seq;
+	m.frames    = pkt->frames;
+	m.fbd_w     = pkt->out_w;
+	m.fbd_h     = pkt->out_h;
+	m.fbd_x     = pkt->out_x;
+	m.fbd_y     = pkt->out_y;
+	m.copy_us   = pkt->copy_us;
+	m.surface   = pkt->surface_id;
+
+	switch (pkt->kind) {
+	case NAMI_VIDEO_PKT_BITSTREAM:
+		m.type = SV_MSG_FRAME;
+		break;
+	case NAMI_VIDEO_PKT_RAW_FRAME:
+		m.type = SV_MSG_ENC_FRAME;
+		break;
+	case NAMI_VIDEO_PKT_OUTPUT_BUF:
+		m.type = SV_MSG_CREDIT;
+		break;
+	case NAMI_VIDEO_PKT_UNKNOWN:
+		m.type = 0;
+		break;
+	default:
+		return EINVAL;
+	}
+
+	return sv_uc_send_internal(session, &m, pkt->data_uaddr, pkt->data_kptr,
+	    pkt->data_len, pkt->data_is_user, timeout_ms);
+}
+
+static int
+sv_video_wait_output(__unused void *ctx, int session,
+    struct nami_video_packet *pkt_out, uint32_t timeout_ms, uint32_t *needed_len_out)
+{
+	uint64_t uaddr   = pkt_out->data_uaddr;
+	void    *kptr    = pkt_out->data_kptr;
+	uint32_t cap     = pkt_out->data_cap;
+	bool     is_user = pkt_out->data_is_user;
+
+	struct sweet_venus_msg m;
+	bzero(&m, sizeof(m));
+	int err = sv_uc_recv_internal(session, &m, uaddr, kptr, cap, is_user,
+	    timeout_ms, needed_len_out);
+	if (err != 0) {
+		return err;
+	}
+
+	bzero(pkt_out, sizeof(*pkt_out));
+	pkt_out->data_uaddr   = uaddr;
+	pkt_out->data_kptr    = kptr;
+	pkt_out->data_cap     = cap;
+	pkt_out->data_is_user = is_user;
+	pkt_out->data_len     = m.len;
+	pkt_out->status       = m.status;
+	pkt_out->pts          = m.pts;
+	pkt_out->flags        = m.flags;
+	pkt_out->codec        = sv_codec_to_nami(m.codec);
+	pkt_out->width        = m.width;
+	pkt_out->height       = m.height;
+	pkt_out->stride       = m.stride;
+	pkt_out->scanlines    = m.scanlines;
+	pkt_out->crop_x       = m.crop_x;
+	pkt_out->crop_y       = m.crop_y;
+	pkt_out->filled       = m.filled;
+	pkt_out->pic_type     = m.pic_type;
+	pkt_out->seq          = m.seq;
+	pkt_out->frames       = m.frames;
+	pkt_out->out_w        = m.fbd_w;
+	pkt_out->out_h        = m.fbd_h;
+	pkt_out->out_x        = m.fbd_x;
+	pkt_out->out_y        = m.fbd_y;
+	pkt_out->copy_us      = m.copy_us;
+	pkt_out->surface_id   = m.surface;
+
+	switch (m.type) {
+	case SV_MSG_OPEN:
+		pkt_out->kind = NAMI_VIDEO_PKT_CONFIG_ACK;
+		break;
+	case SV_MSG_ENC_OPEN:
+		pkt_out->kind = NAMI_VIDEO_PKT_ENC_CONFIG_ACK;
+		break;
+	case SV_MSG_DECODED:
+		pkt_out->kind = NAMI_VIDEO_PKT_DECODED_FRAME;
+		break;
+	case SV_MSG_ENC_INDONE:
+		pkt_out->kind = NAMI_VIDEO_PKT_INPUT_DONE;
+		break;
+	case SV_MSG_ENC_DATA:
+		pkt_out->kind = NAMI_VIDEO_PKT_ENCODED_DATA;
+		break;
+	case SV_MSG_EOS_DONE:
+		pkt_out->kind = NAMI_VIDEO_PKT_EOS_DONE;
+		break;
+	case SV_MSG_CLOSE:
+		pkt_out->kind = NAMI_VIDEO_PKT_CLOSED;
+		break;
+	case SV_MSG_UNCREDIT:
+		pkt_out->kind = NAMI_VIDEO_PKT_OUTPUT_DROPPED;
+		break;
+	case SV_MSG_ERROR:
+		pkt_out->kind = NAMI_VIDEO_PKT_ERROR;
+		break;
+	default:
+		pkt_out->kind = NAMI_VIDEO_PKT_UNKNOWN;
+		break;
+	}
+	return 0;
+}
+
+static int
+sv_video_flush(__unused void *ctx, int session, uint32_t flags, uint32_t timeout_ms)
+{
+	int err = 0;
+	if (flags & NAMI_VIDEO_FLUSH_DROP_OUTPUTS) {
+		struct sweet_venus_msg m;
+		bzero(&m, sizeof(m));
+		m.magic   = SV_MAGIC;
+		m.version = SV_PROTO_VERSION;
+		m.type    = SV_MSG_UNCREDIT;
+		err = sv_uc_send_internal(session, &m, 0, NULL, 0, false, timeout_ms);
+		if (err != 0) {
+			return err;
+		}
+	}
+	if (flags & NAMI_VIDEO_FLUSH_EOS) {
+		struct sweet_venus_msg m;
+		bzero(&m, sizeof(m));
+		m.magic   = SV_MAGIC;
+		m.version = SV_PROTO_VERSION;
+		m.type    = SV_MSG_EOS;
+		err = sv_uc_send_internal(session, &m, 0, NULL, 0, false, timeout_ms);
+		if (err != 0) {
+			return err;
+		}
+	}
+	if (flags & NAMI_VIDEO_FLUSH_STOP) {
+		struct sweet_venus_msg m;
+		bzero(&m, sizeof(m));
+		m.magic   = SV_MAGIC;
+		m.version = SV_PROTO_VERSION;
+		m.type    = SV_MSG_CLOSE;
+		err = sv_uc_send_internal(session, &m, 0, NULL, 0, false, timeout_ms);
+		if (err != 0) {
+			return err;
+		}
+	}
+	if (flags & NAMI_VIDEO_FLUSH_ABORT) {
+		sweet_venus_uc_shutdown(session);
+	}
+	return 0;
+}
+
+static int
+sv_video_set_rate(__unused void *ctx, int session,
+    const struct nami_video_rate *rate, uint32_t timeout_ms)
+{
+	bool handled = false;
+	if (rate->flags & NAMI_VIDEO_RATE_BITRATE) {
+		struct sweet_venus_msg m;
+		bzero(&m, sizeof(m));
+		m.magic   = SV_MAGIC;
+		m.version = SV_PROTO_VERSION;
+		m.type    = SV_MSG_ENC_RATE;
+		m.filled  = rate->bitrate_bps;
+		m.seq     = rate->seq;
+		int err = sv_uc_send_internal(session, &m, 0, NULL, 0, false, timeout_ms);
+		if (err != 0) {
+			return err;
+		}
+		handled = true;
+	}
+	if (rate->flags & NAMI_VIDEO_RATE_QP) {
+		struct sweet_venus_msg m;
+		bzero(&m, sizeof(m));
+		m.magic   = SV_MAGIC;
+		m.version = SV_PROTO_VERSION;
+		m.type    = SV_MSG_ENC_QP;
+		m.crop_x  = rate->qp_i;
+		m.crop_y  = rate->qp_p;
+		m.seq     = rate->seq;
+		int err = sv_uc_send_internal(session, &m, 0, NULL, 0, false, timeout_ms);
+		if (err != 0) {
+			return err;
+		}
+		handled = true;
+	}
+	return handled ? 0 : ENOTSUP;
+}
+
+static int
+sv_video_query_status(__unused void *ctx, struct nami_video_status *st)
+{
+	struct sweet_venus_info info;
+	sweet_venus_uc_info(&info);
+	bzero(st, sizeof(*st));
+	st->abi_version          = info.abi_version;
+	st->driver_active        = info.kernel_active;
+	st->hw_powered           = info.hw_up;
+	st->power_collapsed      = info.pc_down;
+	st->faulted              = info.fault;
+	st->session_state        = info.sess_state;
+	st->session_is_encode    = info.sess_enc;
+	st->session_codec        = info.sess_state ?
+	    (info.sess_hevc ? NAMI_VIDEO_CODEC_HEVC : NAMI_VIDEO_CODEC_H264) :
+	    NAMI_VIDEO_CODEC_DEFAULT;
+	st->active_sessions      = info.clients;
+	st->sessions_total       = info.sessions_total;
+	st->power_collapse_count = info.pc_count;
+	st->frames_total         = info.frames_total;
+	st->last_err             = info.last_err;
+	st->width                = info.width;
+	st->height               = info.height;
+	return 0;
+}
+
+static const struct nami_video_ops sv_video_ops = {
+	.name             = "qcom-venus",
+	.query_caps       = sv_video_query_caps,
+	.session_open     = sv_video_session_open,
+	.session_close    = sv_video_session_close,
+	.configure        = sv_video_configure,
+	.submit_bitstream = sv_video_submit_bitstream,
+	.wait_output      = sv_video_wait_output,
+	.flush            = sv_video_flush,
+	.set_rate         = sv_video_set_rate,
+	.query_status     = sv_video_query_status,
+};
+
 void
 sweet_venus_init(void)
 {
@@ -4637,7 +5047,8 @@ sweet_venus_init(void)
 		sv_kernel_on = (boot_on != 0) ? 1 : 0;
 	}
 	sv_initialized = true;
-	SV_SAY("initialized (kern.sweet_venus_kernel=%d)\n", sv_kernel_on);
+	(void)nami_video_register_ops(&sv_video_ops, NULL);
+	SV_SAY("initialized (kern.sweet_venus_kernel=%d, registered with core/nami_video)\n", sv_kernel_on);
 }
 
 #include "nami_startup.h"

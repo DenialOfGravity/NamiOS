@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * sweet_icloud_shim.m — Standalone iCloud NAC/Absinthe, Settings, cdpd & Clean Sign-Out shim (USR-19).
  *
  * Pure ObjC runtime hooks injected via nami.sec.exec_inject (zero modified Apple binaries on disk).
- * Inspired by tiann/iauth's AuthCompat hook set (see CREDITS.md), tailored for ios27-redfin where
+ * Adapted in part from tiann/iauth src/auth_compat.mm (GPL-3.0-or-later, see CREDITS.md and
+ * LICENSE.GPL-3.0), tailored for NamiOS (December 2026) where
  * stock adid + FairPlayIOKit already provide native GSA Anisette and Store AMD.
  *
  * Target processes (via nami.sec.exec_inject):

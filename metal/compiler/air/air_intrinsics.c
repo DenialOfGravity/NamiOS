@@ -722,12 +722,14 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
          r = nir_bitfield_insert(&c->b, a[0], a[1], off, cnt);
       }
    } else if (!strcmp(op, "dfdx")) {
-      r = nir_ddx(&c->b, a[0]);
+      /* (GPU-50, davinci b7a2036a) each pixel's own difference, not one for the four of a quad: MSL calls these
+       * high-precision partial derivatives. ir3: dsxpp/dsypp */
+      r = nir_ddx_fine(&c->b, a[0]);
    } else if (!strcmp(op, "dfdy")) {
-      r = nir_ddy(&c->b, a[0]);
+      r = nir_ddy_fine(&c->b, a[0]);
    } else if (!strcmp(op, "fwidth")) {
-      r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
-                   nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
+      r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx_fine(&c->b, a[0])),
+                   nir_fabs(&c->b, nir_ddy_fine(&c->b, a[0])));
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
       r = nir_load_subgroup_size(&c->b);
    } else if (!strcmp(op, "all")) {
@@ -1770,6 +1772,9 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
 static bool
 llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
+   /* (GPU-50) notes to the optimiser and the debugger, their arguments metadata: nothing to run */
+   if (!strncmp(name, "llvm.experimental.noalias.scope.decl", 36) || !strncmp(name, "llvm.dbg.", 9))
+      return true;
    if (!strncmp(name, "llvm.lifetime.", 14))
       return true; /* scope markers: nothing to emit */
    /* a promise to the optimizer that its condition holds (MPS's CNN kernels

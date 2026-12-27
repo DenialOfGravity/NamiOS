@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
-| Branch | `task/GPU-49` (worktree `~/wt27/GPU-49`) |
+| State | paused |
+| Owner | GPU-49/claude |
+| Branch | `task/GPU-49` (worktree `~/wt27/GPU-49`): fixes for `B9`-`B27` written 2026-12-25, merged with NamiOS `main` 2026-12-27 (`64f92c06`), `HM_HEAP_REUSE` added (`08ea0b5b`) |
 | Priority | tier 1 of 4 |
 | Value / complexity | 5/5 (closes 6 Critical runtime deadlocks/UAFs/double-close/compute-corruption bugs plus High/Medium plugin & runtime correctness bugs across `NamiMetal.bundle`) / 4/5 |
 | Phone use | medium (host unit tests + `hm3dtest` + `NamiMetal.bundle` deploy, UI/Maps/Photos/Safari smoke, UBWC-off `pa27 shot`) |
@@ -35,6 +35,49 @@ The 2026-12-25 code audit (`docs/gpu-driver-audit-2026-12.md`) verified 6 Critic
 11. **`B26` [High runtime]:** `cb_dispatch_indirect`/`cb_set_indirect` bypassing `liveBuf()` & unchecked `liveBuf()`/`liveTex()` NULL derefs (`c_api.cpp:702, 725, 751, 794, 999, 1259, 1282`, `c_api_resources.cpp:738, 748, 1156, 1170, 1188`); missing `markPosted(cb)`, undrained `cb_append(cb, other)`, and non-atomic `st.quit` (`c_api.cpp:263, 693-795, 804-903, 989-996, 1271-1277, 2064, 2170, 2201, 2236, 2274, 2280`); unlocked `xrCopy_[slot]` vs `dropIdleDecodedCopies()` (`texture_codecs.cpp:284-312, 899-907`) and `xrRenderView`/`xrSampleView` UAF/ABA (`:171-197`); `HM_REUSE` dropping non-idempotent `fbRead` passes & >16-target passes (`reuse.cpp:190, 223, 344, 542-565, 596`); `keepPassAlive` omitting `pass->stencil` (`c_api.cpp:1848-1869`); `decodePvrtc()` non-PoT over-read (`texture.cpp:874-886, 924`) & compute framecap immediates over-read (`compute.cpp:981-989`); `Texture::view()` dropping `swizzle_`/`surfaceW_`/`surfaceH_` (`texture.cpp:1766-1870`); `packedKernel()` missing `!doubleThreadsize && !hasBarrier` check (`c_api.cpp:1175-1198, 1231`); `recoverAfterReset` double-execution risk when `HM_FAULTS_AT_COMMIT=0` (`command.cpp:1630, 1673-1715`).
 12. **`B18` & `B27` [Medium] + `B12` [Low legacy]:** Plugin blit `bytesPerRow==0`/compressed `copyFromTexture:toBuffer:`/shift UB (`HMPluginEncoders.m:165, 201-310, 354-375, 420-455`), `NamiMetalArgumentEncoder` bounds & `Half*x*` (`HMPluginResources.m:286-360, 456-475`), arena wrap/dealloc wait & MSAA stencil resolve slice (`HMPluginCommandBuffer.m:479-495, 587-595, 943-956`), `hakiosTransposedTexture` atomics (`HMPluginResources.m:1299-1326`), telemetry races & swapped `PassKind` labels (`HMPluginTelemetry.m:135-160, 1135-1155, 1391`), reflection/spec bounds (`HMPluginReflection.m:466`, `HMPluginSpec.m:56-160`); runtime resource-ID/address registry, `TILE6_3` linear access & `slicesFit` wrap, failed OOM purge state, YCbCr inline sampler pointers, `gXrLock` lock scope (`c_api_resources.cpp`, `texture.cpp`, `c_api.cpp`, `texture_codecs.cpp`); remove/gate legacy `HM_LUMA_KNOB` raw pointer deref (`B12`, Low — `HMPluginEnv.m:195-200`, `HMPluginEncoders.m:1938-1945`).
 
+## State of the branch (2026-12-27)
+
+- The code for `B9`-`B27` exists on the branch (25 files under `metal/`). It was uncommitted work from the 25th that had never been built: one
+  declaration and three tests were broken. It is committed, repaired and carries `main`'s names. 505 core, 18 transport and 251 e2e tests pass.
+- Read the diff (`git diff main...task/GPU-49`) before writing anything; most steps below are written and need checking on the phone.
+
+## From the davinci port (2026-12-27)
+
+The Mi 9T port (https://github.com/Pistachio-Project/hakios-xnu-kernel-davinci, Adreno 618, same `hakios-metal` ancestor) met some
+of the same bugs. Its commits were read, not run. If code is copied, credit it in `CREDITS.md`.
+
+1. **`B13` needs an exception for `backboardd` (davinci `953ec195`, then `9c7b4fad`).** Giving a heap's bytes back made its `backboardd` create about
+   36,000 small textures a run instead of about 2,500, at 16.4-18.4 us of CPU a draw instead of 12.0-13.6. The cause holds for iOS 27.3
+   (`QuartzCore` decompile: `create_surface_with_properties` 0x184424f9c, `finalize_surface` 0x18441be30, `finalize_surface_textures` 0x18442b868,
+   `update_surface_heap` 0x184431e08): CoreAnimation asks its transient heap first and the device only when the heap answers nil. A surface from
+   the device goes back to CA's pool; one from a heap is put on a deferred list and destroyed. Our heap's resources are separate allocations, so
+   a heap that never fills costs an allocation for each pass. On `main` the heap fills once and stays full, which hides this.
+   The branch has `HM_HEAP_REUSE=0|1` (default 1, 0 in `backboardd`); with 0 a resource's `-heap` also stays nil, as on `main`. `HM_POOL_LOG` prints
+   running totals of textures made, made from heaps, refused and given back.
+   **Measured (2026-12-27, one boot, `transition-bench.py` 2 rounds a leg, legs 0 1 0 0 1):** the same rise in textures, no rise in CPU.
+
+   | `HM_HEAP_REUSE` in `backboardd` | textures made a leg | a frame | `backboardd` CPU a frame | frames of 3+ vsyncs |
+   |---|---|---|---|---|
+   | 0 (as `main`) | 2,477 / 2,652 / 3,031 | 1.2 | 18.2 / 17.5 / 18.6 ms | 6.1 / 5.5 / 6.2 % |
+   | 1 | 16,506 / 15,762 | 7.5 | 19.3 / 17.6 ms | 6.1 / 6.3 % |
+
+   With 0 CA gets 76-84 textures from its heap, which then stays full. The likely reason the rest costs us nothing (inferred): the phone's env has
+   `backboardd:HM_RT_CACHE=128` and `HM_TEX_CACHE_ALL=1`, so a new texture is a cached allocation. Not measured with the template's 32 MB.
+   **Decision: keep the exception.** It works, and giving back in `backboardd` gains nothing for 6 times the allocations.
+   Left over: `hakiosCounted:` makes the texture before it finds the heap full, so each refusal (about 800 a leg) is an allocation made and thrown away.
+   `heapTextureSizeAndAlignWithDescriptor:` could answer first.
+2. **Zeros for a memoryless attachment that is read before it is written (`af33d5c7`, `a90acc3e`): low priority.** On davinci recycled memory showed as
+   a corrupted lock-screen clock. The owner has not seen that here for a long time. The likely reason (inferred, no before/after test): with
+   `HM_UBWC_MEMLESS=1` a large memoryless attachment is a compressed texture and `backboardd:HM_UBWC_ZERO=12288` zeroes it when it is made
+   (`ios16/hmetal L5`). Not covered: attachments under `HM_UBWC_MIN=500x500` and formats other than 8-bit RGBA/BGRA and `RGBA16Float` (davinci's clock mask is
+   `RG32Float`); those are linear and may come from `HM_RT_CACHE` with old contents. Fix only if it is ever seen.
+3. **A command buffer that waits for an event it signals itself, or two queues that wait for each other's signals (`ac107c6d`).** A buffer's signals are applied
+   when it completes, and `encodeWaitForEvent:` -> `hakiosWaitFor:` (`metal/plugin/HMPluginResources.m`) waits for them without a limit on the queue's
+   serial queue, so that queue stops for good. davinci drops a wait that an earlier signal of the same buffer meets, and fails the buffer when any other
+   wait encoded after a signal has not come within 5 s. The branch does not have this yet.
+4. **Blits and `replaceRegion:` into a texture with a shadow copy (`e46ab3cd`, `8d6e8c31`, `e713c4e6`).** They must refresh the shadow and write it back,
+   once per buffer. The branch locks `_shadowBase` and tracks resolves (`B15`, `B17`); whether every blit path is covered is not checked.
+
 ## Goal
 
 Fix every Critical and High memory-safety, deadlock, handle-lifetime, and correctness bug in the NamiMetal runtime and iOS 27.3 plugin (`B9`–`B24`, `B26`–`B27`), backed by host unit tests and device verification.
@@ -60,6 +103,10 @@ Fix every Critical and High memory-safety, deadlock, handle-lifetime, and correc
    - Add host unit tests in `metal/tests/` and `metal/transport/tests/` covering `B19` (OOM re-materialization), `B20` (poisoned CB queue teardown), `B21` (surface handover), `B22` (packed `SHARED_SIZE` & batched indirect dispatch), `B23` (pooled swizzle invalidation), `B24` (3-plane P010), and `B26` (`HM_REUSE` `fbRead` / `Texture::view` swizzle).
    - Build and deploy `NamiMetal.bundle`, run `hm3dtest` and UI/Maps/Photos/Safari/P010 media smoke tests, and run UBWC-off `pa27 shot --panel`.
 
+5. **From the davinci port:**
+   - `HM_HEAP_REUSE`: done, off in `backboardd` (item 1). Optional: check the size before the allocation in `hakiosCounted:`.
+   - Bound the event wait (item 3) with a host or on-device case for both orders; go through the blit paths for shadow copies (item 4).
+
 ## Done when
 
 - **host tests:** Upstream, `transport_test`, and `e2e` host suites pass with 0 failures, including new regression tests for `B19`–`B24` and `B26`.
@@ -74,3 +121,6 @@ Fix every Critical and High memory-safety, deadlock, handle-lifetime, and correc
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Bugs `B9`–`B24`, `B26`–`B27`; `B9`–`B11` downgraded to High and `B12`/`B17-upstream` to Low per `#25`).
+- 2026-12-27 (GPU-49/claude): branch merged with NamiOS `main`, first build fixes, `HM_HEAP_REUSE`, davinci items and the lock-screen clock note added.
+- 2026-12-27 01:23 GPU-49/claude [r27-gpu57-1 (8CA14EF0)]: Read learnings hmetal L40 L66 L82, ios16/hmetal L5, ios16/gmem L2. Done: the uncommitted work of 2026-12-25 on task/GPU-48, -49, -50 is committed and merged with NamiOS main (e9e019ca, 64f92c06, cdde3240); host tests pass on all three (49: 505 core, 18 transport, 251 e2e); NamiMetal.bundle of task/GPU-49 08ea0b5b builds with Mesa. HM_HEAP_REUSE added (off in backboardd). Task files carry the davinci port's items. Next: A/B of HM_HEAP_REUSE in backboardd on the phone once GPU-57 releases its lease; nothing of this has run on the phone.
+- 2026-12-27 01:38 GPU-49/claude [r27-gpu57-1 (8CA14EF0)]: HM_HEAP_REUSE A/B done, verified (driver) by counters and backboardd CPU, 5 legs in one boot: giving back makes 6x the textures in backboardd and changes neither CPU nor hitches, so the default stays off there. Phone restored as GPU-57 left it: NamiMetal d05eb8a9 and env a792c9f2 byte for byte (the override record of NamiMetal now names GPU-49/claude), backboardd restarted, lease released. The GPU-48 kernel (e9e019ca) builds, not booted. GPU-50 not built with Mesa. Branch test/GPU-49-ab is a throwaway merge with GPU-57. Next: boot GPU-48, hm3dtest and smoke for GPU-49, bounded event wait; nothing but the heap switch has been tried on the phone.

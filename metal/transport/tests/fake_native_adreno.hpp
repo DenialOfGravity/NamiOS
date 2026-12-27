@@ -24,6 +24,7 @@ struct Counts {
     uint32_t kcohSubmits = 0, kernelCleans = 0, kernelInvalidates = 0;   // (redfin xnu 1314) setKernelCoherent
     uint32_t flaggedSubmits = 0;   // (redfin hm-int5) submissions with NativeAdrenoAbiSubmit.reserved bit 0 (HM_GATE_FLAG)
     uint32_t lastSubmitFlags = 0;  // (ws-hm-int6) the last accepted submission's flags word (bit 0, surface id in bits 8-31)
+    uint32_t lastMapPermissions = 0;   // (GPU-48 B6) permissions word passed to the last accepted BoMap
     uint64_t lastSubmitIova = 0, lastSubmitBytes = 0;
 };
 
@@ -51,6 +52,8 @@ void setSubmitFlagsAccepted(bool on);
 // (redfin xnu 1314) a kernel with nami.gpu.surf_coh = 1: the BO list + kernel-coherent flag accepted, BoMap's 16-byte
 // reply for surface imports, the kernel's clean at submission and invalidate at IOSurfaceLock (counted apart)
 void setKernelCoherent(bool on);
+// (GPU-48 B7) Simulate nami.gpu.surf_coh=1 where IOSurfaceLock returns 0 without invalidating while a job still runs
+void setKcohLockSkipsWhileBusy(bool on);
 int surfaceRefs(uint32_t id);   // references the transport holds (lookups not yet released)
 
 // What the GPU's copy of an import holds now (its FakeGpu buffer), for a test to tell a clean from none

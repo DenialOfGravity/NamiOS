@@ -368,6 +368,12 @@ main(int     argc,
 	DECLARE("BA_MEM_SIZE", offsetof(struct boot_args, memSize));
 	DECLARE("BA_TOP_OF_KERNEL_DATA", offsetof(struct boot_args, topOfKernelData));
 	DECLARE("BA_BOOT_FLAGS", offsetof(struct boot_args, bootFlags));
+#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+	DECLARE("BA_VIDEO_BASE", offsetof(struct boot_args, Video.v_baseAddr));
+	DECLARE("BA_VIDEO_ROWBYTES", offsetof(struct boot_args, Video.v_rowBytes));
+	DECLARE("BA_VIDEO_WIDTH", offsetof(struct boot_args, Video.v_width));
+	DECLARE("BA_VIDEO_HEIGHT", offsetof(struct boot_args, Video.v_height));
+#endif
 
 #if XNU_MONITOR
 	DECLARE("PMAP_CPU_DATA_INFLIGHT_PMAP", offsetof(struct pmap_cpu_data, inflight_pmap));

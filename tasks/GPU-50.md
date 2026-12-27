@@ -4,7 +4,7 @@
 |---|---|
 | State | todo |
 | Owner | unassigned |
-| Branch | `task/GPU-50` (worktree `~/wt27/GPU-50`) |
+| Branch | `task/GPU-50` (worktree `~/wt27/GPU-50`): fixes for `B25`, `B28`-`B41`, `B43` written 2026-12-25, merged with NamiOS `main` 2026-12-27 (`cdde3240`). Host tests without Mesa pass; not run on the phone |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (enables broken A620 LRZ, fixes scissor/cull/flat-varying rendering bugs, hardens shader cache against corruption/OOM, fixes 7 High AIR->NIR compiler bugs including silent float-atomic miscompilation, and fixes `framecap` memory leaks) / 4/5 |
 | Phone use | medium (host tests + `ir3sweep` + cache-seed rebuild + `hm3dtest` + `NamiMetal.bundle` deploy + UBWC-off `pa27 shot` of UI/Maps/3D) |
@@ -43,6 +43,29 @@ The 2026-12-25 code audit (`docs/gpu-driver-audit-2026-12.md`) verified High and
 
 *(Out of critical path: `B42` in `metal/compiler/hakios-drm/hakios.drm.c` is downgraded to Low as unbuilt on iOS 27.3 — only Turnip/Gallium/OSMesa use it.)*
 
+## State of the branch (2026-12-27)
+
+- The code for this task exists on the branch (16 files under `metal/`). It was uncommitted work from the 25th; it is now committed and carries
+  `main`'s names. Read the diff (`git diff main...task/GPU-50`) before writing anything.
+- Since the audit `main` moved the stage cache to `metal/core/compiler_cache.cpp` (GPU-56) and checks a stage file's owner and mode there. The branch gives
+  kernels (`kernelCacheLoad`, `compiler.cpp`) the same check and keeps `main`'s lookup of pending writes.
+- Checked: 496 core and 18 transport tests, without the Mesa compiler. Next: build with Mesa (`pa27 build hmesa`, then `metal-mesa`), `ir3sweep`, new cache seed.
+
+## From the davinci port (2026-12-27)
+
+The Mi 9T port (https://github.com/Pistachio-Project/hakios-xnu-kernel-davinci, Adreno 618, same `hakios-metal` ancestor). Its
+commits were read, not run. If code is copied, credit it in `CREDITS.md`. The first four change compiled shaders or the cache format: do them
+together, with one bump of `HAKIOS_METAL_CACHE_FORMAT` and one new seed.
+
+1. **Fine derivatives (`b7a2036a`).** `metal/compiler/air/air_intrinsics.c` lowers `dfdx`/`dfdy`/`fwidth` to `nir_ddx`/`nir_ddy`, which ir3 makes coarse (one value for
+   2x2 pixels). davinci uses the `_fine` forms and says Apple's GPUs do; not verified by us. Expected effect: smoother edges where RenderBox
+   takes a distance's derivative. Compare UBWC-off `pa27 shot --panel` crops, and the GPU time.
+2. **Colour outputs with fewer than 4 components (`e4f6c309`).** Pad the missing ones to (0,0,0,1) in `translate_output` (`air_to_nir.c`); today they are undefined.
+3. **Identical inline samplers share one index (`1220b113`).** `air_to_nir.c` numbers each separately, so a function and what it links can disagree. Needed for `GPU-55` (visible function tables), cheap to do here.
+4. **A checksum in each stage cache file (`be608ee6`), for `B32`.** Files are written to a temporary name and renamed, without `fsync`, and only sizes and limits are
+   checked on load. A file cut or damaged by a panic that still passes those runs as a wrong shader.
+5. **`components/metal/tools/diff` (`4865df8b`)** runs an AIR function on the CPU and compares it with the NIR we make. A good test for `B35`-`B41`.
+
 ## Goal
 
 Fix A620 LRZ, render-cull/VPC linking, shader cache safety, AIR->NIR compiler bugs, and `framecap` leaks (`B25`, `B28`–`B41`, `B43`) with host regression tests, updated cache seed, and clean visual verification.
@@ -63,6 +86,8 @@ Fix A620 LRZ, render-cull/VPC linking, shader cache safety, AIR->NIR compiler bu
    - Run `ir3sweep` across the 20 Apple libraries to verify 0 unexpected regressions and inspect shader diffs; rebuild `NamiMetal.bundle` and host cache seed (`HM_SCRATCH_FOLD=1 HM_SCRATCH_PROMOTE=1 mkseed.sh compile`).
    - Deploy via `pa27`, run `hm3dtest`, verify `pa27 framecap` completes cleanly without leaking, and inspect Home/Control Center/Maps via UBWC-off `pa27 shot --panel`.
 
+5. **From the davinci port:** items 1-4 above with one cache-format bump and one seed rebuild; use item 5's method for the `B35`-`B41` tests if it ports easily.
+
 ## Done when
 
 - **host tests:** Upstream, `transport_test`, `e2e`, and AIR->NIR host tests pass with 0 failures (including new regression tests for `B25`, `B28`–`B41`); `ir3sweep` passes with 0 unexpected shader regressions.
@@ -77,3 +102,4 @@ Fix A620 LRZ, render-cull/VPC linking, shader cache safety, AIR->NIR compiler bu
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Bugs `B25` [downgraded to Medium], `B28`–`B41`, `B43`; `B42` downgraded to Low/unbuilt).
+- 2026-12-27 (GPU-49/claude): branch merged with NamiOS `main` (`cdde3240`), davinci items added.

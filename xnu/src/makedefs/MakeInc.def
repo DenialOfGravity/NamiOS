@@ -1206,6 +1206,10 @@ ifeq ($(EXCLAVES_ENABLED),1)
   DOCONF_EXCLAVES := -exclaves
 endif # !EXCLAVES_ENABLED
 
+ifeq ($(NAMI_NO_DRIVERS),1)
+  DOCONF_NAMI_DRIVERS := -nami-no-drivers
+endif
+
 
 ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/platform/libTightbeam.a),)
 XNU_CONFIG_TIGHTBEAM := 1

@@ -249,6 +249,8 @@ constexpr uint32_t rbCcuCntlGmem(const ChipInfo& c) {
 }
 static_assert(rbCcuCntlGmem(kChipA635) == 0x3c400000 && gmemCcuColorOffset(kChipA635) == kGmemCcuColorOffset, "A635 GMEM CCU");
 static_assert(gmemCcuColorOffset(kChipA620) == 0x7c000 && rbCcuCntlGmem(kChipA620) == 0x3e400000, "A620 GMEM CCU: 512K - 1 x 64K / 4");
+static_assert(gmemCcuColorOffset(kChipA618) == 0x7c000 && rbCcuCntlGmem(kChipA618) == 0x3e400000, "A618 GMEM CCU: 512K - 1 x 64K / 4");
+static_assert(gmemCcuColorOffset(kChipA640) == 0xf8000 && rbCcuCntlGmem(kChipA640) == 0x7c400000, "A640 GMEM CCU: 1M - 2 x 64K / 4");
 
 // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
 // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach

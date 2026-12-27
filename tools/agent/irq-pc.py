@@ -9,7 +9,7 @@ samples are the interrupts that hit the thread, so code that runs with interrupt
 import argparse, bisect, collections, gzip, importlib.util, os, subprocess, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location('st', os.path.join(here, 'sweet-trace.py'))
+spec = importlib.util.spec_from_file_location('st', os.path.join(here, 'nami-trace.py'))
 st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
 

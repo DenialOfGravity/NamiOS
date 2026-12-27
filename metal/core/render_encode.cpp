@@ -2304,8 +2304,29 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // consecutive framebuffer-fetching draws in sysmem (caused CC slider striping and dock flicker under both
     // HM_UBWC_RT=1 and HM_UBWC_DISPLAY=1 with HM_FETCH_ORDER=1): keep the full CCU flush + invalidate barrier
     // whenever any colour attachment of the pass is UBWC-compressed.
-    bool ubwcTarget = pass.color0 != nullptr && pass.color0->compressed();
-    for (const ColorAttachment& a : pass.more) ubwcTarget = ubwcTarget || (a.texture != nullptr && a.texture->compressed());
+    // (GPU-57) Per-attachment feedback analysis: compute exact fetched attachments (fbTarget) and written colour
+    // attachments. A read-only attachment fetch (e.g. AegirPoster clouds reading [[color(1)]] R8Unorm while writing
+    // only color(0)) has selfFeedback=false: it needs neither FLUSH_PER_OVERLAP_AND_OVERWRITE nor a barrier from
+    // UBWC compression on an unfetched attachment (color(0)).
+    uint8_t fbReadMask = 0;
+    for (uint32_t i = 0; i < fs.k.numTextureSlots && i < kMaxTextureSlots; i++) {
+        const uint8_t ft = fs.k.textures[i].fbTarget;
+        if (ft != 0 && ft <= kMaxColorOutputs) fbReadMask |= uint8_t(1u << (ft - 1u));
+    }
+    if (fs.fbRead && fbReadMask == 0) fbReadMask = 0xff;
+    uint8_t fbWrittenMask = 0;
+    for (uint32_t i = 0; i < fs.numColorOutputs && i < kMaxColorOutputs; i++) {
+        if (fs.colorRegid[i] == kRegidNone || attachmentOf(pass, i).texture == nullptr) continue;
+        const ColorBlend& b = i == 0 ? program.blend : program.moreBlend[i - 1];
+        if (b.writeMask != 0) fbWrittenMask |= uint8_t(1u << i);
+    }
+    const bool selfFeedback = (fbReadMask & fbWrittenMask) != 0;
+    bool ubwcTarget = false;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (((fbReadMask >> i) & 1u) == 0) continue;
+        const Texture* at = attachmentOf(pass, i).texture;
+        if (at != nullptr && at->compressed()) ubwcTarget = true;
+    }
     const bool sysOrdered = fs.fbRead && o.fbReadOrdered && gmem == nullptr && fetchOrderModeEnv() > 0 && !ubwcTarget;
     const bool ordered = (fs.fbRead && o.fbReadOrdered && gmem != nullptr) || sysOrdered;
     const bool barrier = fs.fbRead && o.fbReadBarrier && !skipFbBarrier && (!ordered || !afterFetch);
@@ -2438,6 +2459,17 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const bool fsDisables = fs.depthRegid != kRegidNone || draw.depthClamp || program.rasterDiscard || (fs.k.numSsbos != 0 && (program.ssboWrites & 2)) ||
                                 fs.k.numIbos != 0;
         const bool stencilWrites = stencilOn && (st.front.writeMask != 0 || st.back.writeMask != 0);
+        // (GPU-50 B29) turnip's tu6_calc_blend_lrz: a draw under which an earlier one still shows -- it blends, fetches, or
+        // leaves an attachment or a component of one alone (a depth-only draw in a pass with colour). The tiles test every
+        // draw against the whole pass's LRZ, so its depth there would drop what it does not cover. A fragment that is
+        // discarded after an early depth write is the same; one discarded before it (late Z) leaves depth alone too.
+        bool readsDest = blendMask != 0 || fs.fbRead != 0 || (fs.hasKill && fs.pad2[0] == Stage::kZEarly);
+        for (uint32_t i = 0; i < kMaxColorOutputs && !readsDest; i++) {
+            const Texture* const t = attachmentOf(pass, i).texture;
+            if (t == nullptr) continue;
+            const uint32_t all = t->info().hasAlpha ? 0xfu : 0xeu;   // MTLColorWriteMask: red 8, green 4, blue 2, alpha 1
+            readsDest = fs.colorRegid[i] == kRegidNone || ((i == 0 ? program.blend : program.moreBlend[i - 1]).writeMask & all) != all;
+        }
         uint8_t drawDir = 0;
         if (!depthOn || !lrz->valid || fsDisables) {
             tempDisable = true;
@@ -2462,10 +2494,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 if (draw.depth.write) lrz->valid = false;
                 else tempDisable = true;
             }
-            if (blendMask != 0 && draw.depth.write) lrz->valid = false;
+            if (readsDest && draw.depth.write) lrz->valid = false;
         }
         if (lrz->valid && !tempDisable && drawDir != 0) {
-            const bool lrzWrite = draw.depth.write && !fs.hasKill && blendMask == 0 && !stencilOn;
+            const bool lrzWrite = draw.depth.write && !fs.hasKill && !readsDest && !stencilOn && !(program.alphaToCoverage && samples > 1);
             // (GPU-50 B29) Turnip tu_lrz.cc:750: Z_TEST_ENABLE tracks z_write_enable (draw.depth.write), not unconditional
             const uint32_t cntl = A6XX_GRAS_LRZ_CNTL_ENABLE |
                                   (draw.depth.write ? A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE : 0u) |
@@ -2970,10 +3002,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const uint32_t rk[GroupKeys::kRastWords] = {
             grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0, halfWidth, RECTANGULAR, bias),
             bias ? fui(draw.depthBias.slope) : 0u, bias ? fui(draw.depthBias.constant) : 0u, bias ? fui(draw.depthBias.clamp) : 0u,
-            ordered && gmem == nullptr   // (ws-hm-sbar) HM_FETCH_ORDER in sysmem
+            ordered && gmem == nullptr && selfFeedback   // (ws-hm-sbar / GPU-57) HM_FETCH_ORDER in sysmem (self-feedback only)
                 ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
-            : ordered ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
-            : sysmemFetchFlush(fs.fbRead != 0 && gmem == nullptr, pass, draw.primitive)
+            : ordered && selfFeedback ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
+            : (selfFeedback && sysmemFetchFlush(fs.fbRead != 0 && gmem == nullptr, pass, draw.primitive))
                 ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
                 : grasScCntlSysmem(),
             draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u,

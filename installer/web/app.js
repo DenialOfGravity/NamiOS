@@ -580,6 +580,7 @@
         auto_clean: $("opt-auto-clean").checked,
         keep_raw_apfs: $("opt-keep-apfs").checked,
         extra_bootargs: $("opt-bootargs").value.trim(),
+        kexts_dir: $("opt-kexts-dir").value.trim(),
       });
     } catch (e) {
       appendConsole(`Build start failed: ${e.message}`);

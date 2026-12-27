@@ -49,6 +49,8 @@ class DeviceProfile:
     modem_rfc: str
     factory_hint: str
     soc_addrs: dict[str, int]
+    status: str = "reference"
+    fdt_first: bool = False
 
     @property
     def base_bootargs(self) -> list[str]:
@@ -108,6 +110,8 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         modem_rfc=str(fw.get("modem_rfc", "")),
         factory_hint=str(fw.get("factory_hint", "")),
         soc_addrs=soc_addrs,
+        status=str(dev.get("status", "reference")),
+        fdt_first=bool(raw.get("soc", {}).get("fdt_first", False)),
     )
 
 
@@ -345,6 +349,28 @@ INPUT_SLOTS: tuple[InputSlotSpec, ...] = (
         ),
         accepted_formats=("twrp-*-redfin.img",),
         enables="One-click RAM boot into TWRP for firmware pull and direct USB flashing",
+    ),
+    InputSlotSpec(
+        id="kexts",
+        title="Drop-In NamiOS Driver Kexts (Optional)",
+        required=False,
+        category="optional",
+        summary=(
+            "Standalone precompiled ARM64 NamiOS `.kext` driver modules (`NAMI_KEXT_META`). "
+            "Validated against the base kernel's KPI ABI before building and prelinked into "
+            "the boot payload via `tools/mkpayload.py --kext` without compiling XNU."
+        ),
+        where_to_get=(
+            "Build custom drivers with `python3 tools/mk-nami-kext.py` or drop a community "
+            "device driver `.kext` pack (`namios-kexts-*.tar.gz` / `.zip` or folder) here "
+            "(or pass `--kexts DIR_OR_TARBALL` on the CLI)."
+        ),
+        accepted_formats=(
+            "namios-kexts-*.tar.gz / .zip (release kext pack archive)",
+            "*.kext (relocatable ARM64 Mach-O with NAMI_KEXT_META)",
+            "Folder containing *.kext files",
+        ),
+        enables="Drop-in hardware drivers on top of a generic NamiOS base kernel without recompiling XNU",
     ),
 )
 

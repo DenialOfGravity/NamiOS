@@ -77,6 +77,8 @@ uint32_t stageCodegenFlags();   // (GPU-09/GPU-17) codegenFlags + HM_SCRATCH_PRO
 bool fbReadSinkEligible(const void* bitcode, size_t size);   // (GPU-17) HM_FBREAD_SINK=1: per-bitcode eligibility + cache salt
 const std::vector<LinkedFunction>& currentLinkedFunctions();
 const char* cacheKeyText();
+std::string cacheSealed(std::string blob);        // (GPU-50 B32) BLOB with its checksum behind it
+size_t cacheSealedSize(const std::string& blob);   // how many bytes the checksum covers, 0 when it is wrong
 std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
                            const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
 std::string stageCacheWritable(const std::string& name);

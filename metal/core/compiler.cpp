@@ -3716,7 +3716,7 @@ std::string kernelCacheBlob(const CompiledKernel& k) {
     w.u32(k.threadgroupArgBase);
     w.str(k.name);
     w.str(k.listing);
-    return w.out;
+    return cacheSealed(std::move(w.out));
 }
 // what HM_CACHE_VERIFY compares for a kernel (as stageCacheDigest: code and tables, not pointers or the listing)
 std::string kernelCacheDigest(const CompiledKernel& k) {
@@ -3746,7 +3746,7 @@ bool kernelWithinLimits(const CompiledKernel& c) {
            uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + cacheSealedSize(data)};
     auto k = std::make_unique<CompiledKernel>();
     if (r.u32() != kKernelBlobMagic || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
     k->words.resize(r.count(4));

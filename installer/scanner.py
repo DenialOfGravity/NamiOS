@@ -189,6 +189,34 @@ def inspect_zip_file(path: Path) -> DetectedArtifact | None:
             details={"contains_vendor_img": True},
         )
 
+    # Standalone NamiOS kext pack zip?
+    kext_entries = sorted(n for n in names if not n.endswith("/") and n.lower().endswith(".kext"))
+    manifest_entry = next(
+        (n for n in names if n == "kexts-pack-manifest.json" or n.endswith("/kexts-pack-manifest.json")),
+        None,
+    )
+    if manifest_entry or kext_entries:
+        pack_meta: dict[str, Any] = {}
+        if manifest_entry:
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    pack_meta = json.loads(zf.read(manifest_entry).decode("utf-8"))
+            except Exception:
+                pack_meta = {}
+        return DetectedArtifact(
+            slot="kexts",
+            kind="kext_pack_zip",
+            path=str(path),
+            size_bytes=path.stat().st_size,
+            details={
+                "device": pack_meta.get("device", ""),
+                "tag": pack_meta.get("tag", ""),
+                "kpi_abi_version": pack_meta.get("kpi_abi_version"),
+                "kext_files": [Path(n).name for n in kext_entries],
+                "kexts": pack_meta.get("kexts", []),
+            },
+        )
+
     return None
 
 
@@ -213,6 +241,30 @@ def inspect_tar_file(path: Path) -> DetectedArtifact | None:
                             "components": sorted(manifest.get("files", {}).keys()),
                         },
                     )
+            manifest_member = next(
+                (m for m in members[:50] if m.lstrip("./") == "kexts-pack-manifest.json" or m.endswith("/kexts-pack-manifest.json")),
+                None,
+            )
+            kext_members = sorted(m for m in members if m.lower().endswith(".kext"))
+            if manifest_member or kext_members:
+                pack_meta: dict[str, Any] = {}
+                if manifest_member:
+                    mf = tf.extractfile(manifest_member)
+                    if mf:
+                        pack_meta = json.loads(mf.read().decode("utf-8"))
+                return DetectedArtifact(
+                    slot="kexts",
+                    kind="kext_pack_tar",
+                    path=str(path),
+                    size_bytes=path.stat().st_size,
+                    details={
+                        "device": pack_meta.get("device", ""),
+                        "tag": pack_meta.get("tag", ""),
+                        "kpi_abi_version": pack_meta.get("kpi_abi_version"),
+                        "kext_files": [Path(m).name for m in kext_members],
+                        "kexts": pack_meta.get("kexts", []),
+                    },
+                )
     except Exception:
         return None
 
@@ -257,12 +309,63 @@ def _is_android_boot_image(path: Path) -> bool:
         return False
 
 
+def _load_kext_linker_mod(repo_root: Path = REPO_ROOT):
+    import importlib.util
+    import sys
+
+    if "nami_kext_link" in sys.modules:
+        return sys.modules["nami_kext_link"]
+    link_py = repo_root / "tools" / "nami-kext-link.py"
+    if not link_py.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["nami_kext_link"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def inspect_file(path: Path) -> DetectedArtifact | None:
     """Classify a single file."""
     if not path.is_file():
         return None
     name = path.name
     lname = name.lower()
+
+    if lname.endswith(".kext"):
+        nkl = _load_kext_linker_mod()
+        if nkl is not None:
+            try:
+                meta = nkl.read_kext_meta(path)
+                return DetectedArtifact(
+                    slot="kexts",
+                    kind="nami_kext",
+                    path=str(path),
+                    size_bytes=path.stat().st_size,
+                    details={
+                        "name": meta["name"],
+                        "version": meta["version"],
+                        "kpi_abi_version": meta["kpi_abi_version"],
+                        "undef_count": len(meta["undef_symbols"]),
+                    },
+                )
+            except Exception as exc:
+                return DetectedArtifact(
+                    slot="unrecognized",
+                    kind="invalid_kext",
+                    path=str(path),
+                    size_bytes=path.stat().st_size,
+                    details={"reason": str(exc)},
+                )
+        return DetectedArtifact(
+            slot="kexts",
+            kind="nami_kext",
+            path=str(path),
+            size_bytes=path.stat().st_size,
+            details={"name": path.stem, "version": "?", "kpi_abi_version": 0},
+        )
 
     if lname.endswith((".ipsw", ".zip")):
         return inspect_zip_file(path)
@@ -655,6 +758,20 @@ def scan_inputs(
                     note = f"{items[0].details.get('key_type', 'SSH key')} ({Path(items[0].path).name})"
                 elif spec.id == "twrp_img":
                     note = f"TWRP image ready ({Path(items[0].path).name})"
+                elif spec.id == "kexts":
+                    labels = []
+                    for x in items:
+                        if x.kind in ("kext_pack_tar", "kext_pack_zip"):
+                            kfiles = x.details.get("kext_files") or []
+                            dev = x.details.get("device") or Path(x.path).name
+                            tag = x.details.get("tag")
+                            hdr = f"pack {dev}@{tag}" if tag else f"pack {dev}"
+                            labels.append(f"{hdr} ({len(kfiles)} kext(s): {', '.join(kfiles)})")
+                        else:
+                            labels.append(
+                                f"{x.details.get('name', Path(x.path).stem)}@{x.details.get('version', '?')} (abi={x.details.get('kpi_abi_version', '?')})"
+                            )
+                    note = f"{len(items)} drop-in kext source(s): " + ", ".join(labels)
 
         if spec.required and status not in ("ready", "warning"):
             required_missing.append(spec.id)

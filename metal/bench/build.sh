@@ -127,8 +127,9 @@ cp "$PLUGIN/Info.plist" "$B/Info.plist"
 fix_ios27_macho "$B/NamiMetal" 1
 sign_adhoc "$B/NamiMetal" || codesign -f -s - "$B" 2>/dev/null || true
 nm -u "$B/NamiMetal" 2>/dev/null | grep -c . | sed 's/^/NamiMetal: undefined symbols: /' || true
-# 4. host env-parser unit test + runtime env/install helpers
+# 4. host env-parser & GPU-caps unit tests + runtime env/install helpers
 ${HOSTCC:-cc} -Wall -Wextra -Werror -Wno-format-truncation -I"$PLUGIN" -o "$O/obj/hm_env_test" "$TESTS/hm_env_test.c" && "$O/obj/hm_env_test"
+${HOSTCC:-cc} -Wall -Wextra -Werror -Wno-format-truncation -I"$PLUGIN" -o "$O/obj/hm_caps_test" "$TESTS/hm_caps_test.c" && "$O/obj/hm_caps_test"
 cp hm-env.default "$O/hm-env.default"
 cp hm-install.sh "$O/hm-install.sh"
 rm -rf "$O/obj"

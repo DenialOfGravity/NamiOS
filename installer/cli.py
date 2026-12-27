@@ -23,7 +23,7 @@ from . import InstallerError, REPO_ROOT, __version__, default_data_dir, default_
 from .builder import BuildConfig, clean_work_dir, run_build
 from .catalog import ACTIVE_DEVICE, INPUT_SLOTS, IOS_BUILD, IOS_VERSION, PIXEL_MODEL, list_device_profiles
 from .device import boot_twrp_ram, flash_device, probe_device, pull_from_device
-from .oss_pack import pack_oss_bundle
+from .oss_pack import pack_oss_bundle, pack_oss_release
 from .scanner import scan_inputs
 
 USE_COLOR = sys.stdout.isatty()
@@ -100,6 +100,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     inputs_dir = Path(args.inputs).expanduser().resolve() if args.inputs else (data / "inputs")
     work_dir = Path(args.work).expanduser().resolve() if args.work else (data / "work")
     extra = [Path(p).expanduser().resolve() for p in (args.extra or [])]
+    if getattr(args, "kexts", None):
+        extra.append(Path(args.kexts).expanduser().resolve())
+    for kp in getattr(args, "kext", None) or []:
+        extra.append(Path(kp).expanduser().resolve())
 
     report = scan_inputs(
         input_dir=inputs_dir,
@@ -182,6 +186,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     output_dir = Path(args.output).expanduser().resolve() if args.output else (data / "out")
     work_dir = Path(args.work).expanduser().resolve() if args.work else (data / "work")
     extra = [Path(p).expanduser().resolve() for p in (args.extra or [])]
+    kexts_dir = Path(args.kexts).expanduser().resolve() if getattr(args, "kexts", None) else None
+    kext_files = [Path(p).expanduser().resolve() for p in (getattr(args, "kext", None) or [])]
 
     cfg = BuildConfig(
         input_dir=inputs_dir,
@@ -197,6 +203,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         gzip_level=args.gzip_level,
         extra_bootargs=args.extra_bootarg or [],
         extra_input_paths=extra,
+        kexts_dir=kexts_dir,
+        kext_paths=kext_files,
         repo_root=REPO_ROOT,
         pf27_dir=Path(args.pf27).expanduser() if args.pf27 else None,
         keep_stage=args.keep_stage,
@@ -276,6 +284,26 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
 def cmd_pack_oss(args: argparse.Namespace) -> int:
     data = default_data_dir()
+    if getattr(args, "release_pack", False):
+        out_dir = (
+            Path(args.output).expanduser().resolve()
+            if args.output
+            else (data / "dist" / f"release-{args.tag or time.strftime('%Y%m%d')}")
+        )
+        res = pack_oss_release(
+            release_dir=out_dir,
+            tag=args.tag,
+            device=args.device,
+            repo_root=REPO_ROOT,
+            pf27_dir=Path(args.pf27).expanduser() if args.pf27 else default_pf27_dir(),
+            generic_kernel=Path(args.generic_kernel).expanduser().resolve() if args.generic_kernel else None,
+            kexts_dir=Path(args.kexts_dir).expanduser().resolve() if args.kexts_dir else None,
+            include_host_pacstrip=not args.no_pacstrip,
+            verify_driverless=not args.allow_drivers,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        return 0
     out_path = (
         Path(args.output).expanduser().resolve()
         if args.output
@@ -286,6 +314,9 @@ def cmd_pack_oss(args: argparse.Namespace) -> int:
         repo_root=REPO_ROOT,
         pf27_dir=Path(args.pf27).expanduser() if args.pf27 else default_pf27_dir(),
         include_host_pacstrip=not args.no_pacstrip,
+        kernel_override=Path(args.generic_kernel).expanduser().resolve() if args.generic_kernel else None,
+        kexts_dir=Path(args.kexts_dir).expanduser().resolve() if args.kexts_dir else None,
+        include_kext_sdk=bool(args.include_kext_sdk),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -338,6 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("check", help="Scan inputs folder, host tools, and disk space")
     sp.add_argument("--inputs", "-i", help="Folder containing your dropped proprietary files")
     sp.add_argument("--extra", "-e", action="append", help="Additional file or folder path to inspect (repeatable)")
+    sp.add_argument("--kexts", help="Optional folder or archive (.tar.gz/.zip) of drop-in *.kext driver modules")
+    sp.add_argument("--kext", action="append", help="Optional individual drop-in .kext file or pack archive (repeatable)")
     sp.add_argument("--work", "-w", help="Work/cache directory (for disk space check)")
     sp.add_argument("--pf27", help="Optional local PF27 builds directory")
     sp.add_argument("--json", action="store_true", help="Print machine-readable JSON")
@@ -355,6 +388,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("build", help="Build APFS rootfs, boot.img, and TWRP flashable ZIP")
     sp.add_argument("--inputs", "-i", help="Folder containing your proprietary files")
     sp.add_argument("--extra", "-e", action="append", help="Additional file or folder path (repeatable)")
+    sp.add_argument("--kexts", help="Folder or archive (.tar.gz/.zip) of drop-in *.kext driver modules to bundle into boot.img")
+    sp.add_argument("--kext", action="append", help="Individual drop-in .kext module or pack archive to bundle (repeatable)")
     sp.add_argument("--output", "-o", help="Output folder for TWRP ZIP, boot.img, and rootfs")
     sp.add_argument("--work", "-w", help="Temporary/cached extraction & staging folder")
     sp.add_argument("--partition", choices=("userdata", "ios27"), default="userdata", help="Target UFS partition (default: userdata)")
@@ -393,8 +428,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     # pack-oss
     sp = sub.add_parser("pack-oss", help="Maintainer: bundle open-source binaries (zero proprietary files)")
-    sp.add_argument("--output", "-o", help="Output .tar.gz path")
+    sp.add_argument("--output", "-o", help="Output .tar.gz path (or release directory when --release-pack is set)")
     sp.add_argument("--pf27", help="Local PF27 builds directory")
+    sp.add_argument("--generic-kernel", help="Optional generic base kernel Mach-O (e.g. NAMI_NO_DRIVERS=1)")
+    sp.add_argument("--kexts-dir", help="Optional folder of open-source *.kext files to pack under kexts/")
+    sp.add_argument("--include-kext-sdk", action="store_true", help="Include open-source nami-kext-sdk headers & KPI export list")
+    sp.add_argument("--release-pack", action="store_true", help="Emit complete reproducible GitHub Release dir (tarballs + SDK + kexts + SHA256SUMS + release-manifest.json)")
+    sp.add_argument("--tag", default=None, help="Release tag name for --release-pack (e.g. v27.3-sys31)")
+    sp.add_argument("--device", default="redfin", help="Target device codename for --release-pack (default: redfin)")
+    sp.add_argument("--allow-drivers", action="store_true", help="Skip NAMI_NO_DRIVERS=1 check on base kernel (testing only)")
     sp.add_argument("--no-pacstrip", action="store_true", help="Omit host pacstrip binary from bundle")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_pack_oss)

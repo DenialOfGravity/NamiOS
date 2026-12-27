@@ -1806,11 +1806,8 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       for (unsigned i = 0; i < n; i++) {
          if (fty->members[i]->kind == AIR_TYPE_LABEL)
             return fail(r, "call with a label argument");
-         /* (GPU-50 B43) metadata arguments carry absolute metadata IDs, not relative value IDs */
-         if (fty->members[i]->kind == AIR_TYPE_METADATA)
-            ids[i] = take(&rc);
-         else
-            ids[i] = take_value(r, &rc);
+         /* (a metadata argument too: LLVM's pushValue writes InstNum - the metadata's id, checked against llvm-as) */
+         ids[i] = take_value(r, &rc);
       }
       unsigned extra = 0;
       if (fty->vararg) {

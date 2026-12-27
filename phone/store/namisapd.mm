@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
- * namisapd — Clean-room Store SAP-200 (Mescal) & KBSYNC daemon for NamiOS (USR-20).
+ * namisapd — Store SAP-200 (Mescal) & KBSYNC daemon for NamiOS (USR-20).
+ *
+ * Adapted in part from tiann/iauth src/idroid_anisetted.mm (GPL-3.0-or-later, see
+ * CREDITS.md and LICENSE.GPL-3.0), December 2026.
  *
  * Replaces the x86-64 Unicorn sapd-ios + out-of-band macOS CoreFP assets with
  * native arm64 MIT apple-auth v0.1.3 + Apache-2.0 MbedTLS 3.6.2. Zero Apple

@@ -1459,7 +1459,7 @@ class Collector:
         if kind == 'kdebug':
             o = {'secs': secs}
             for k, v in opts.items():
-                if k in TRACE_COLLECTOR_OPTS:      # collector-side only (app= goes to sweet-trace.py --app): the
+                if k in TRACE_COLLECTOR_OPTS:      # collector-side only (app= goes to nami-trace.py --app): the
                     continue                       # phone daemon rejects unknown options ("unknown option app")
                 if re.fullmatch(r'[a-z_]+', str(k)) and re.fullmatch(r'[A-Za-z0-9,._-]+', str(v)):
                     o[k] = v
@@ -1600,12 +1600,12 @@ class Collector:
         tools = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         t1 = time.time()
         if tr.kind == 'kdebug':
-            cmd = [sys.executable, '-I', os.path.join(tools, 'sweet-trace.py'), out, '--summary-json',
+            cmd = [sys.executable, '-I', os.path.join(tools, 'nami-trace.py'), out, '--summary-json',
                    os.path.join(tr.dir, 'summary.json'), '--label', tr.name]
             if tr.opts.get('app'):
                 cmd += ['--app', str(tr.opts['app'])]
         else:
-            cmd = [sys.executable, '-I', os.path.join(tools, 'sweet-prof.py'), out, 'report', '--top', '30',
+            cmd = [sys.executable, '-I', os.path.join(tools, 'nami-prof.py'), out, 'report', '--top', '30',
                    '--folded', os.path.join(tr.dir, 'prof.folded')]
             k = tr.opts.get('kernel')
             if k and os.path.exists(os.path.join(self.root, k)):

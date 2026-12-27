@@ -343,6 +343,18 @@ public:
     // lives (nullptr after, or for an id no texture had)
     uint64_t resourceId() const { return id_; }
     static std::shared_ptr<Texture> byResourceId(uint64_t id);
+    // (GPU-49 B27) Register an alias resource ID (e.g. lazy memoryless or re-materialized purged handle ID) -> tex.
+    static void registerResourceId(uint64_t aliasId, const std::shared_ptr<Texture>& tex);
+    // (GPU-49 B23) Mutate swizzle on a recycled pooled copy while invalidating cached sampledDescriptor().
+    void setSwizzle(const uint8_t sw[4]) {
+        std::lock_guard<std::mutex> g(sampledDescLock_);
+        for (int k = 0; k < 4; k++) swizzle_[k] = sw[k];
+        sampledDescReady_.store(false, std::memory_order_release);
+    }
+    void invalidateSampledDescriptor() {
+        std::lock_guard<std::mutex> g(sampledDescLock_);
+        sampledDescReady_.store(false, std::memory_order_release);
+    }
     // -newTextureViewWithPixelFormat:...swizzle:: TEXTURE read through SWIZZLE (Metal's MTLTextureSwizzle numbers, red
     // to alpha: 0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha), over what it already reads -- the format's own swizzle
     // and any of a view it is. Sampling alone: a store is not swizzled, in Metal either. nullptr with *why for a number
@@ -448,10 +460,12 @@ public:
     // the _sRGB twins' through the sRGB curve extended by symmetry, BGR10_XR's alpha 1. Two copies in turn, so that the
     // one a command buffer still on the GPU reads is not rewritten under it by the next. nullptr with *why
     // (redfin hmv10) NOW false: the copy alone, its texels decoded later by xrDecodeLate (HM_XR_LATE)
-    std::shared_ptr<Texture> xrDecode(Gpu& gpu, std::string* why, bool now = true) const;
+    // (GPU-57) ALLOW_UBWC: allocate UBWC-compressed RGBA16Float when decoded via xr_rb (HM_XR_UBWC)
+    std::shared_ptr<Texture> xrDecode(Gpu& gpu, std::string* why, bool now = true, bool allowUbwc = false) const;
     // (redfin hmv10) HM_XR_LATE: xrDecode's copy (the slot's, or a new one) without its texels -- decoded later, at commit,
     // by xrDecodeLate; nullptr with *why
-    std::shared_ptr<Texture> xrCopyFor(Gpu& gpu, std::string* why) const;
+    std::shared_ptr<Texture> xrCopyFor(Gpu& gpu, std::string* why, bool allowUbwc = false) const;
+    static bool xrUbwcOn();   // (GPU-57) HM_XR_UBWC: UBWC-compressed RGBA16Float XR companions/decoded copies (default 1 on iOS)
     // (redfin xrreuse) HM_XR_REUSE=1 (default 0): a surface's decoded copy is kept and drawn again, with no decode buffer,
     // while the IOSurface seed the plug-in saw at its last bind (xrTouch) and this process's own writes into extended-range
     // rows (xrLocalWrite: write-backs, xr_encode, replace) are those of the last decode sent, as ycbcrTouch / ycbcrCopyFor
@@ -464,7 +478,7 @@ public:
     static void xrLocalWrite();          // this process wrote some extended-range rows (every kept copy decoded again)
     // xrDecode(now false)'s copy, with HM_XR_REUSE: the last one decoded if its key still holds (DECODE false), else one
     // no buffer in flight holds (DECODE true), KEY what it will hold once decoded (xrDone)
-    std::shared_ptr<Texture> xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseKey* key, std::string* why) const;
+    std::shared_ptr<Texture> xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseKey* key, std::string* why, bool allowUbwc = false) const;
     // a decode of KEY into COPY was sent (GPU: the ring runs it before any later buffer) or done on the processor
     void xrDone(const std::shared_ptr<Texture>& copy, const XrReuseKey& key) const;
     void xrForget() const;   // the copy kept is not to be drawn again (a failed decode buffer, HM_XR_CHECK)
@@ -499,6 +513,13 @@ public:
         std::atomic<uint64_t> state{0};
         std::mutex wb;                     // one write-back (or decode into it) at a time
         mutable std::mutex views;          // (redfin hm-int5) a smaller texture's views of it being made
+        struct SubView {
+            uint32_t width = 0, height = 0;
+            bool opaqueAlpha = false;
+            std::shared_ptr<Texture> rt;
+            std::shared_ptr<Texture> sample;
+        };
+        mutable std::vector<SubView> subViews;   // (GPU-49 B26) owned by XrTarget under `views` (no UAF/ABA)
         bool live() const { return (state.load() & 1) != 0; }
         uint64_t drew() {                  // a draw into it: GEN + 1 and LIVE; the new state
             uint64_t old = state.load(), now;
@@ -511,7 +532,7 @@ public:
     };
     // the companion to draw into in this texture's place, its texels decoded first from the rows when LOAD and it is
     // not live (a pass that loads what the surface holds); nullptr with *why
-    std::shared_ptr<XrTarget> xrTarget(Gpu& gpu, bool load, std::string* why) const;
+    std::shared_ptr<XrTarget> xrTarget(Gpu& gpu, bool load, std::string* why, bool allowUbwc = false) const;
     // the companion when it is live (holds newer texels than the rows), else nullptr
     std::shared_ptr<XrTarget> xrLive() const;
     // (redfin hm-int5) what a pass draws into and a draw samples in this texture's place: the companion itself, or, when
@@ -622,6 +643,7 @@ private:
     uint8_t swizzle_[4] = {2, 3, 4, 5};   // Metal's numbers (swizzled): the identity unless a swizzled view
     uint32_t swizzleWord(uint32_t dword0) const;   // TEX_CONST_0 with this texture's swizzle over the format's
     uint64_t id_ = 0;
+    uint64_t aliasId_ = 0;   // (GPU-49 B27) optional alias resource ID in gTextures
     static std::shared_ptr<Texture> adopt(Texture* t);   // every Texture is made through this: its id, and the registry
     SurfacePlane chroma_{0, 0};   // a two-plane format's second plane, in the buffer
     bool overBuffer_ = false;     // made by overBuffer: its rows a Buffer's, which the CPU writes as it likes
@@ -651,8 +673,6 @@ private:
     // (redfin hm-int5) W x H of the rows from the texture's start (a companion's whole surface, not the texture's size)
     void xrDecodeRect(uint8_t* out, uint64_t outPitch, uint32_t w, uint32_t h) const;
     uint32_t surfaceW_ = 0, surfaceH_ = 0;   // (redfin hm-int5) wrapSurface's: the IOSurface's own size (0: not a surface)
-    mutable std::shared_ptr<Texture> xrRtView_, xrSampleView_;   // (redfin hm-int5) this texture's region of a larger companion
-    mutable const XrTarget* xrViewsOf_ = nullptr;
     mutable std::atomic<bool> xrSaid_{false};   // (redfin hm-int5) HM_XR_TRACE: said once a texture
     void xrCompanionSize(uint32_t* w, uint32_t* h) const;
     void xrTrace(const XrTarget& t, bool load) const;   // the rows decoded as RGBA16Float texels
@@ -677,6 +697,7 @@ private:
     mutable std::mutex lrzLock_;
     mutable std::shared_ptr<Buffer> lrzBuf_;
     mutable uint32_t lrzPitch_ = 0, lrzHeight_ = 0;
+    mutable std::mutex sampledDescLock_;                  // (GPU-49 B23) guards sampledDesc_ init & swizzle invalidation
     mutable std::atomic<bool> sampledDescReady_{false};   // (GPU-34) cached sampledDescriptor()
     mutable a6xx::TexConst sampledDesc_{};
     uint64_t ubwcOffset_ = 0;

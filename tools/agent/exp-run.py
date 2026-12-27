@@ -17,7 +17,7 @@ Per run (variant x scene x repeat, in the plan's order):
   trace           labtrace.sh on the phone (sweettrace -t 8 -d 1 -f -z + the scene's flings, sent on the phone)
   pull            ssh cat (gzip) -> OUT/ID.swtr.gz, size checked, removed on the phone; fallback flame-files.py get
   analysis        in the background while the phone goes on: gunzip, (swtr-reduce.py if the trace is full),
-                  sweet-trace.py --summary-json, frames-export.py -> one row of OUT/summary.tsv
+                  nami-trace.py --summary-json, frames-export.py -> one row of OUT/summary.tsv
 At the end: the original mtl2-env back and backboardd restarted (restore no: left as the last variant), then the A/B
 table (median per variant and scene, difference to the first variant) -> OUT/ab.txt and stdout.
 
@@ -43,7 +43,7 @@ Plan file (one directive per line, # comments):
                               SWEET_ENCSTAT, SWEET_FNSTAT, SWEET_ENC_SLOW_MS) -> /var/local/mtl2-live; with `restart switch`
                               and the same env lines, such variants switch in ~1 s (checked: backboardd's "live:" line)
   nav swipe 540 1900 540 600 120   (scroll scene) pokes sent before the trace, one per line (sleep N: wait)
-  app Preferences             (scroll scene) the process sweet-trace.py follows (default Preferences)
+  app Preferences             (scroll scene) the process nami-trace.py follows (default Preferences)
   settings_xy 914 290         the Settings icon on home page 2;  settings_wait 3 (s after the tap)
   settings_back 2             back-button taps (90 190) after opening Settings (it restores its last subpage)
   autolock_after_restart yes  autolock 60 -> never after each backboardd restart (else the panel goes off)
@@ -457,7 +457,7 @@ class Runner:
             steps.append(f'python3 -I {q(TOOLS)}/swtr-reduce.py {q(swtr)} {q(a)}')
         rep = os.path.join(self.out, f'{tid}-report.txt')
         js = os.path.join(self.out, f'{tid}.json')
-        steps.append(f'python3 -I {q(TOOLS)}/sweet-trace.py {q(a)} --app {app} --frames 3000 --summary-json {q(js)} '
+        steps.append(f'python3 -I {q(TOOLS)}/nami-trace.py {q(a)} --app {app} --frames 3000 --summary-json {q(js)} '
                      f'--label {tid} > {q(rep)} 2>&1')
         steps.append(f'python3 -I {q(TOOLS)}/frames-export.py {q(os.path.join(self.out, "frames-" + tid + ".json"))} '
                      f'{tid}={q(rep)} >/dev/null 2>&1')

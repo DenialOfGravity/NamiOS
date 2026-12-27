@@ -20,14 +20,17 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from . import InstallerError, REPO_ROOT, __version__
 from .catalog import (
+    ACTIVE_DEVICE,
     BOOT_AVB_SALT,
     BOOT_HEADER_CMDLINE,
     BOOT_HEADER_VERSION,
@@ -41,7 +44,15 @@ from .catalog import (
     find_executable,
 )
 from .extract import extract_ipsw_main, extract_ipsw_touchid_sources, extract_pixel_firmware
-from .oss_pack import TOYBOX_LINKS, ensure_pacstrip, find_staged_kernel, resolve_oss_bundle, sha256_file
+from .oss_pack import (
+    TOYBOX_LINKS,
+    ensure_pacstrip,
+    find_staged_kernel,
+    find_staged_kext_sdk,
+    find_staged_kexts,
+    resolve_oss_bundle,
+    sha256_file,
+)
 from .scanner import scan_inputs
 from .sparse import raw_to_sparse
 from .twrp import build_twrp_zip
@@ -65,9 +76,195 @@ class BuildConfig:
     gzip_level: int = 1
     extra_bootargs: list[str] = field(default_factory=list)
     extra_input_paths: list[Path] = field(default_factory=list)
+    kexts_dir: Path | None = None
+    kext_paths: list[Path] = field(default_factory=list)
     repo_root: Path = REPO_ROOT
     pf27_dir: Path | None = None
     keep_stage: bool = False
+
+
+def _load_kext_linker(repo_root: Path = REPO_ROOT):
+    import importlib.util
+
+    if "nami_kext_link" in sys.modules:
+        return sys.modules["nami_kext_link"]
+    link_py = repo_root / "tools" / "nami-kext-link.py"
+    if not link_py.is_file():
+        raise InstallerError(f"Missing required kext prelinker: {link_py}")
+    spec = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["nami_kext_link"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _is_kext_archive(path: Path) -> bool:
+    lname = path.name.lower()
+    return path.is_file() and (
+        lname.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar", ".zip"))
+    )
+
+
+def _unpack_kext_archive(archive_path: Path, dest_dir: Path) -> list[Path]:
+    """Safely extract `*.kext` modules from a kext pack archive (.tar.gz/.tgz/.tar/.zip), verifying manifest SHA-256 if present."""
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    lname = archive_path.name.lower()
+    if lname.endswith(".zip"):
+        if not zipfile.is_zipfile(archive_path):
+            raise InstallerError(f"Not a valid kext pack zip archive: {archive_path}")
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                parts = Path(info.filename).parts
+                if info.filename.startswith("/") or ".." in parts:
+                    raise InstallerError(f"Refusing unsafe path in kext archive {archive_path.name}: {info.filename}")
+                out = dest_dir / info.filename
+                out.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(out, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    else:
+        try:
+            with tarfile.open(archive_path, "r:*") as tf:
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    parts = Path(m.name).parts
+                    if m.name.startswith("/") or ".." in parts:
+                        raise InstallerError(f"Refusing unsafe path in kext archive {archive_path.name}: {m.name}")
+                    fobj = tf.extractfile(m)
+                    if fobj is None:
+                        continue
+                    out = dest_dir / m.name
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with open(out, "wb") as dst:
+                        shutil.copyfileobj(fobj, dst)
+        except InstallerError:
+            raise
+        except Exception as exc:
+            raise InstallerError(f"Failed to unpack kext archive {archive_path}: {exc}") from exc
+
+    extracted = sorted(p for p in dest_dir.rglob("*.kext") if p.is_file())
+    if not extracted:
+        raise InstallerError(f"No *.kext modules found inside archive: {archive_path}")
+
+    # Verify kexts-pack-manifest.json SHA-256 digests when present
+    manifests = sorted(dest_dir.rglob("kexts-pack-manifest.json"))
+    if manifests:
+        mf_path = manifests[0]
+        try:
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise InstallerError(f"Invalid kexts-pack-manifest.json in {archive_path.name}: {exc}") from exc
+        by_fname = {p.name: p for p in extracted}
+        for rec in mf.get("kexts", []):
+            fn = rec.get("filename")
+            want_sha = rec.get("sha256")
+            if not fn:
+                continue
+            fp = by_fname.get(fn)
+            if fp is None:
+                raise InstallerError(f"Kext pack {archive_path.name} missing declared kext: {fn}")
+            if want_sha:
+                got_sha = sha256_file(fp)
+                if got_sha != want_sha:
+                    raise InstallerError(
+                        f"Kext pack {archive_path.name} SHA-256 mismatch for {fn}: {got_sha} != {want_sha}"
+                    )
+    return extracted
+
+
+def collect_dropin_kexts(
+    oss_root: Path | None = None,
+    slot_artifacts: list[dict[str, Any]] | None = None,
+    kexts_dir: Path | None = None,
+    kext_paths: list[Path] | None = None,
+    work_dir: Path | None = None,
+) -> list[Path]:
+    """Collect and deduplicate drop-in `.kext` files from OSS pack, inputs slot, `--kexts`, and `--kext`.
+
+    Accepts individual `.kext` files, folders of `*.kext` files, or release kext pack archives
+    (`namios-kexts-*.tar.gz` / `.tgz` / `.tar` / `.zip`). Later explicit sources override staged
+    OSS kexts with the same filename cleanly.
+    """
+    unpack_base = (work_dir / "kexts-unpack") if work_dir is not None else None
+    unpack_idx = 0
+
+    def _expand_archive(arch: Path) -> list[Path]:
+        nonlocal unpack_idx, unpack_base
+        if unpack_base is None:
+            unpack_base = Path(tempfile.mkdtemp(prefix="namios-kexts-unpack-"))
+        unpack_idx += 1
+        stem = arch.name.replace("/", "_")
+        return _unpack_kext_archive(arch, unpack_base / f"{unpack_idx:02d}-{stem}")
+
+    raw: list[Path] = []
+    if oss_root is not None:
+        raw.extend(find_staged_kexts(oss_root))
+    for art in slot_artifacts or []:
+        p = Path(art["path"])
+        kind = art.get("kind", "")
+        if kind in ("kext_pack_tar", "kext_pack_zip") or _is_kext_archive(p):
+            raw.extend(_expand_archive(p))
+        elif p.is_file() and p.suffix.lower() == ".kext":
+            raw.append(p)
+    if kexts_dir is not None:
+        kd = Path(kexts_dir)
+        if _is_kext_archive(kd):
+            raw.extend(_expand_archive(kd))
+        elif kd.is_dir():
+            raw.extend(sorted(p for p in kd.glob("*.kext") if p.is_file()))
+        else:
+            raise InstallerError(f"Drop-in kexts directory or archive not found: {kd}")
+    for kp in kext_paths or []:
+        p = Path(kp)
+        if _is_kext_archive(p):
+            raw.extend(_expand_archive(p))
+        elif p.is_dir():
+            raw.extend(sorted(f for f in p.glob("*.kext") if f.is_file()))
+        elif p.is_file():
+            raw.append(p)
+        else:
+            raise InstallerError(f"Drop-in kext path not found: {p}")
+
+    # Deduplicate by basename so explicit user kexts cleanly override staged OSS kexts of the same name
+    by_name: dict[str, Path] = {}
+    for p in raw:
+        by_name[p.name] = p
+    return [by_name[k] for k in sorted(by_name)]
+
+
+def validate_kexts_for_kernel(
+    kernel_path: Path,
+    kext_paths: list[Path],
+    repo_root: Path = REPO_ROOT,
+    exports_dir: Path | None = None,
+    log: LogFn = print,
+) -> list[dict[str, Any]]:
+    """Pre-validate drop-in `.kext` ABI version and KPI symbols against `kernel_path` before building."""
+    if not kext_paths:
+        return []
+    nkl = _load_kext_linker(repo_root)
+    exp = exports_dir
+    if exp is None:
+        cand = repo_root / "xnu" / "src" / "config"
+        if cand.is_dir():
+            exp = cand
+    try:
+        _, info = nkl.prelink_kexts(
+            kernel_path=kernel_path,
+            kext_paths=[str(p) for p in kext_paths],
+            base_va=0xFFFFFE0008800000,
+            exports_dir=exp,
+        )
+    except Exception as exc:
+        raise InstallerError(f"Drop-in kext pre-build validation failed: {exc}") from exc
+    for k in info["kexts"]:
+        log(f"  validated kext {k['name']}@{k['version']} (abi={k['kpi_abi_version']}, {k['relocs']} relocs)")
+    return list(info["kexts"])
 
 
 def clean_work_dir(work_dir: Path, log: LogFn | None = None) -> int:
@@ -400,6 +597,8 @@ def build_boot_image(
     output_boot_img: Path,
     cmdline: str,
     enable_touchid: bool = False,
+    kext_paths: list[Path] | None = None,
+    exports_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
     log: LogFn = print,
 ) -> dict[str, Any]:
@@ -463,6 +662,11 @@ def build_boot_image(
             chosen.props = [p for p in chosen.props if p[0] != "osenvironment"] + [
                 ("osenvironment", 0, bytes(int(DEFAULT_ADT_CONFIG["osenvironment"])))
             ]
+        mkadt_mod.apply_nami_board(root, repo_dir=repo_root, codename=ACTIVE_DEVICE.codename)
+        try:
+            mkadt_mod.validate_nami_board_node(root, mkadt_mod.load_required_board_keys(repo_dir=repo_root))
+        except (FileNotFoundError, ValueError) as exc:
+            raise InstallerError(f"Boot image ADT board validation failed: {exc}") from exc
         if enable_touchid:
             mkadt_mod.apply_touchid_label(root)
         adt_bin.write_bytes(adt_mod.serialize(root))
@@ -477,23 +681,35 @@ def build_boot_image(
         env = dict(os.environ, PATH=str(stub_bin) + os.pathsep + os.environ.get("PATH", ""))
 
         payload_bin = t / "sweet.payload"
-        log("  packing XNU + ADT + Adreno 620 GPU firmware (mkpayload.py)...")
-        mp_out = _run(
-            [
-                sys.executable,
-                "-I",
-                str(mkpayload_py),
-                str(kernel_path),
-                str(adt_bin),
-                str(payload_bin),
-                "--cmdline",
-                cmdline,
-                "--gpufw",
-                str(gpufw_dir),
-            ],
-            log,
-            env=env,
-        )
+        validated_kexts: list[dict[str, Any]] = []
+        mp_cmd = [
+            sys.executable,
+            "-I",
+            str(mkpayload_py),
+            str(kernel_path),
+            str(adt_bin),
+            str(payload_bin),
+            "--cmdline",
+            cmdline,
+            "--gpufw",
+            str(gpufw_dir),
+        ]
+        if kext_paths:
+            validated_kexts = validate_kexts_for_kernel(
+                kernel_path=kernel_path,
+                kext_paths=list(kext_paths),
+                repo_root=repo_root,
+                exports_dir=exports_dir,
+                log=log,
+            )
+            for kp in kext_paths:
+                mp_cmd += ["--kext", str(kp)]
+            if exports_dir is not None:
+                mp_cmd += ["--exports-dir", str(exports_dir)]
+            log(f"  packing XNU + {len(kext_paths)} drop-in kext(s) + ADT + Adreno 620 GPU firmware (mkpayload.py)...")
+        else:
+            log("  packing XNU + ADT + Adreno 620 GPU firmware (mkpayload.py)...")
+        mp_out = _run(mp_cmd, log, env=env)
 
         # 4. Wrap shim + payload in Android v3 boot image
         tmp_img = t / "boot.img"
@@ -552,6 +768,7 @@ def build_boot_image(
         "size_bytes": output_boot_img.stat().st_size,
         "sha256": bsha,
         "cmdline": cmdline,
+        "kexts": validated_kexts,
         "mkpayload_log": mp_out.strip(),
     }
 
@@ -786,6 +1003,31 @@ def run_build(
         pf27_dir=cfg.pf27_dir,
         log=log,
     )
+    kernel_path = find_staged_kernel(oss_root)
+    if kernel_path is None:
+        raise InstallerError(f"Missing kernel binary under {oss_root / 'kernel'}")
+
+    # Collect and pre-validate any drop-in .kext modules BEFORE unpacking large IPSWs
+    kext_sdk = find_staged_kext_sdk(oss_root)
+    kext_exports_dir = (kext_sdk / "kpi-exports.txt") if (kext_sdk and (kext_sdk / "kpi-exports.txt").is_file()) else None
+    all_kexts = collect_dropin_kexts(
+        oss_root=oss_root,
+        slot_artifacts=slots.get("kexts", {}).get("artifacts", []),
+        kexts_dir=cfg.kexts_dir,
+        kext_paths=cfg.kext_paths,
+        work_dir=cfg.work_dir,
+    )
+    validated_kexts: list[dict[str, Any]] = []
+    if all_kexts:
+        log(f"  validating {len(all_kexts)} drop-in kext(s) against staged kernel KPI ABI...")
+        validated_kexts = validate_kexts_for_kernel(
+            kernel_path=kernel_path,
+            kext_paths=all_kexts,
+            repo_root=cfg.repo_root,
+            exports_dir=kext_exports_dir,
+            log=log,
+        )
+
     pacstrip = ensure_pacstrip(cfg.work_dir, oss_root, cfg.repo_root, log)
 
     # ---- Stage 2: Extract Apple IPSWs ----
@@ -1039,7 +1281,7 @@ def run_build(
 
     # ---- Stage 5: Pack native APFS rootfs image ----
     stage("pack_apfs", 68, f"Packing {cfg.apfs_size_gb} GiB native APFS rootfs (tools/mkapfs.py)...")
-    rootfs_img = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.apfs.img"
+    rootfs_img = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.apfs.img"
     _run(
         [
             sys.executable,
@@ -1066,10 +1308,7 @@ def run_build(
         enable_touchid=use_touchid,
         extra_args=cfg.extra_bootargs,
     )
-    boot_img = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}-boot.img"
-    kernel_path = find_staged_kernel(oss_root)
-    if kernel_path is None:
-        raise InstallerError(f"Missing kernel binary under {oss_root / 'kernel'}")
+    boot_img = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}-boot.img"
     boot_info = build_boot_image(
         kernel_path=kernel_path,
         shim_lz4_path=oss_root / "shim" / "shim-Image.lz4",
@@ -1078,10 +1317,12 @@ def run_build(
         output_boot_img=boot_img,
         cmdline=cmdline,
         enable_touchid=use_touchid,
+        kext_paths=all_kexts or None,
+        exports_dir=kext_exports_dir,
         repo_root=cfg.repo_root,
         log=log,
     )
-    (cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
+    (cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
 
     # ---- Stage 7: Package TWRP ZIP & optional Android sparse image ----
     outputs: dict[str, Any] = {
@@ -1091,7 +1332,7 @@ def run_build(
 
     if cfg.make_twrp_zip:
         stage("package_twrp", 86, "Creating TWRP flashable ZIP archive...")
-        twrp_zip = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}-twrp.zip"
+        twrp_zip = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}-twrp.zip"
         outputs["twrp_zip"] = build_twrp_zip(
             boot_img=boot_img,
             rootfs_img=rootfs_img,
@@ -1105,7 +1346,7 @@ def run_build(
 
     if cfg.make_sparse_img:
         stage("package_sparse", 95, "Encoding Android sparse rootfs image (.simg) for direct fastboot...")
-        simg_path = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.simg"
+        simg_path = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.simg"
         stats = raw_to_sparse(rootfs_img, simg_path)
         outputs["sparse_img"] = {"path": str(simg_path), **stats}
 
@@ -1128,6 +1369,7 @@ def run_build(
         "partition": cfg.partition_name,
         "apfs_size_gb": cfg.apfs_size_gb,
         "touchid_enabled": use_touchid,
+        "kexts": validated_kexts,
         "cmdline": cmdline,
         "elapsed_seconds": elapsed,
         "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

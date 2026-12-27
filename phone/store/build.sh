@@ -149,7 +149,7 @@ if [ ! -f "$SAP_DEPS/build/lib/libapple_auth.a" ] || [ ! -f "$SAP_DEPS/build/lib
 	"$DIR/build-sap-deps.sh"
 fi
 
-say "Building namisapd (USR-20 clean-room SAP-200 + KBSYNC daemon)"
+say "Building namisapd (USR-20 SAP-200 + KBSYNC daemon)"
 "$IOS_CXX" -target arm64-apple-ios27.0 -isysroot "$IOS_SDK" \
 	-std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -fobjc-arc \
 	-DAPPLE_AUTH_STATIC_DEFINE \

@@ -30,8 +30,12 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
-#include "SweetDisplayMask.h"
-#include "SweetTrace.h"   /* 0994 */
+#include "NamiDisplayMask.h"
+#include "NamiTrace.h"   /* 0994 */
+#include "nami_display.h"
+#include "nami_gpu.h"
+#include "nami_sensors.h"
+#include "nami_cpufreq.h"
 
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" uint64_t mach_continuous_time(void);
@@ -361,7 +365,7 @@ OSDefineMetaClassAndStructors(NamiHIDButtons, IOHIDEventService);
  * app-switcher gesture.
  */
 #define SWEET_TOUCH_EDGE_PX 48
-extern "C" int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+/* sweet_display_fit_* provided by nami_display.h */
 
 /* Touch reports panel pixels; sunfish's panel is 1080x2340 (SWEET.h). */
 #define SWEET_PANEL_W 1080
@@ -407,15 +411,13 @@ NamiHIDButtons::start(IOService *provider)
 	return true;
 }
 
-extern "C" void sweet_gpu_prewake(int why);       /* GPU-07: bsd/dev/sweet_gpu.c */
-
 void
 NamiHIDButtons::key(UInt32 usage, bool down)
 {
 	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
 
 	if (down) {
-		sweet_gpu_prewake(1);           /* GPU-07: power / volume / home: GMU out of slumber in parallel */
+		nami_gpu_prewake(1);            /* GPU-07: power / volume / home: GMU out of slumber in parallel */
 	}
 	if (event) {
 		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
@@ -441,7 +443,7 @@ NamiHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 }
 
-extern "C" void sweet_fb_logical_size(uint32_t *w, uint32_t *h);
+/* nami_display_logical_size provided by nami_display.h */
 
 bool
 NamiHIDTouch::start(IOService *provider)
@@ -577,10 +579,7 @@ sweetTouchStat(IOLock *lock, const bool *fingersDown, int finger, bool was, bool
 	}
 }
 
-extern "C" void sweet_cpufreq_boost(int why);     /* 0970: bsd/dev/sweet_cpufreq.c */
-extern "C" void sweet_touch_trace_event(uint64_t irq, uint64_t hid);     /* 1107 */
-extern "C" uint32_t sweet_pace_trace;                                   /* 1114: SweetFramebuffer.cpp */
-extern "C" void sweet_pace_trace_touch(int finger, bool down, bool was, uint64_t now);
+/* nami_cpufreq_boost provided by nami_cpufreq.h */
 /* 1044: the newest two touch event times (IRQ time with sectouchx 0x1), for SweetFramebuffer's touch -> latch */
 extern "C" volatile uint64_t sweet_hid_touch_abs[2];
 volatile uint64_t sweet_hid_touch_abs[2];
@@ -598,8 +597,8 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 		sweet_hid_touch_abs[0] = now;
 	}
 	if (down) {
-		sweet_gpu_prewake(0);           /* GPU-07: GMU out of slumber while the panel wakes */
-		sweet_cpufreq_boost(0);         /* 0970: touch boost (w boost 1 / sweetgov) */
+		nami_gpu_prewake(0);            /* GPU-07: GMU out of slumber while the panel wakes */
+		nami_cpufreq_boost(0);          /* 0970: touch boost (w boost 1 / sweetgov) */
 	}
 	IOHIDEvent *collection;
 	bool any = false;
@@ -643,7 +642,7 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 		ny = (IOFixed)(fy < 0 ? 0 : (fy > 0xffff ? 0xffff : fy));
 	} else {
 		uint32_t lw = 0, lh = 0;
-		sweet_fb_logical_size(&lw, &lh);
+		nami_display_logical_size(&lw, &lh);
 		int effW = lw >= 320u ? (int)lw : fLogicalW;
 		int effH = lh >= 480u ? (int)lh : fLogicalH;
 		int effOffX = (effW - SWEET_PANEL_W) / 2;
@@ -722,7 +721,7 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
 	IOLockUnlock(fLock);
 	if (__improbable(sweet_pace_trace & 4)) {
-		sweet_pace_trace_touch(finger, down, was, now);         /* 1114: touch state / move intervals for SWEET PACE */
+		nami_display_pace_trace_touch(finger, down, was, now);  /* 1114: touch state / move intervals for SWEET PACE */
 	}
 
 	if (was != down) {
@@ -732,7 +731,7 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	uint64_t t1 = mach_absolute_time();
 	dispatchEvent(collection);
 	uint64_t t2 = mach_absolute_time();
-	sweet_touch_trace_event(now, t2);       /* 1107: SweetFramebuffer.cpp, touch -> latch stages */
+	nami_display_touch_trace_event(now, t2); /* 1107: SweetFramebuffer.cpp, touch -> latch stages */
 	uint32_t dispUs = sweetTouchUs(t2 - t1);
 	collection->release();
 	sweetTouchStat(fLock, fDown, finger, was, down, moved, now, x, y, dispUs);
@@ -1224,7 +1223,7 @@ NamiHIDSensor::open(IOService *client, IOOptionBits options, void *context, Acti
 	IOLog("SWEET MOTION: %s opened by pid %d (%s) options 0x%x -> %d, %u clients\n",
 	    gSweetSensorInfo[sensorIndex()].name, proc_selfpid(), who, (unsigned)options, ok, fClients);
 	if (ok) {
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return ok;
 }
@@ -1240,7 +1239,7 @@ NamiHIDSensor::close(IOService *forClient, IOOptionBits options)
 	IOLog("SWEET MOTION: %s closed by pid %d (%s), %u clients\n", gSweetSensorInfo[sensorIndex()].name,
 	    proc_selfpid(), who, fClients);
 	IOHIDEventService::close(forClient, options);
-	sweet_sensors_wake();
+	nami_sensors_wake();
 }
 
 static void
@@ -1360,7 +1359,7 @@ NamiHIDSensor::setProperties(OSObject *properties)
 		keepAliveArm();         /* 1099 */
 	}
 	if (armKeep || wakeArm || batchChanged) {
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return kIOReturnSuccess;
 }
@@ -2076,7 +2075,7 @@ NamiHIDDeviceMotionBase::open(IOService *forClient, IOOptionBits options, void *
 		IOLockLock(fLock);
 		fClients++;
 		IOLockUnlock(fLock);
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return ok;
 }
@@ -2089,7 +2088,7 @@ NamiHIDDeviceMotionBase::close(IOService *forClient, IOOptionBits options)
 		fClients--;
 	}
 	IOLockUnlock(fLock);
-	sweet_sensors_wake();
+	nami_sensors_wake();
 	IOHIDEventService::close(forClient, options);
 }
 
@@ -2135,7 +2134,7 @@ NamiHIDDeviceMotionBase::setProperties(OSObject *properties)
 	IOLockUnlock(fLock);
 	it->release();
 	if (wake) {
-		sweet_sensors_wake();
+		nami_sensors_wake();
 	}
 	return kIOReturnSuccess;
 }

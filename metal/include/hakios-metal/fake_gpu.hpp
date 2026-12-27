@@ -208,6 +208,7 @@ public:
     void noteBlock(uint32_t handle, uint64_t offset, uint64_t size, bool live) override;
 
     Stats stats();
+    uint32_t registerNow(uint32_t r) const { return reg(r); }   // (GPU-50) what the last job left in it; when idle
     // (ws-hm-int11) the vertex and fragment stages' CP_LOAD_STATE6 loads queued until the next draw consumes them, an
     // HLSQ_INVALIDATE_CMD of the stage dropping those still queued (the A6xx's way: a6xx.hpp's HLSQ_INVALIDATE_CMD);
     // off, each is applied as it is read (the model before)

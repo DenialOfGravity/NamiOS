@@ -8,6 +8,7 @@
 #include "hakios-metal/hakios_metal.h"
 #include "test.hpp"
 #include "hakios-metal/a6xx.hpp"
+#include "hakios-metal/texture.hpp"
 #include <chrono>
 #include <thread>
 
@@ -64,8 +65,10 @@ TEST(c_api_copy_and_callbacks) {
     CHECK(hakios_metal_open() == nullptr);      // no kernel GPU on this machine
     CHECK(hakios_metal_chip_known(0x06020000));  // (redfin) the Pixel 5's A620, as our kernel reports it
     CHECK(hakios_metal_chip_known(0x060200ff));  // ...and as Mesa's table names it
-    CHECK(!hakios_metal_chip_known(0x06010800)); // the A618 has no row
+    CHECK(hakios_metal_chip_known(0x06010800));  // (SYS-32) SM7150 / Pixel 4a sunfish A618
+    CHECK(hakios_metal_chip_known(0x06040001));  // (SYS-32) SM8150 / Pixel 4 flame A640
     CHECK(hakios_metal_chip_known(0));           // a kernel that does not say
+    CHECK(!hakios_metal_chip_known(0x06050002)); // A650: no row yet
     CHECK(!hakios_metal_chip_known(0x06060000)); // another Adreno: the tables here would hang it
     CHECK(strlen(hakios_metal_error()) > 0);
 }
@@ -1437,4 +1440,52 @@ TEST(c_api_gpu15_specialize_vs_toggle) {
         std::remove(bcPath);
         std::printf("       (llvm-as unavailable: >=1024-word VS specialization check did not run)\n");
     }
+}
+
+// (GPU-49 B26 / B27) Volatile indirect args go through liveBuf(), lazy memoryless texture registers its alias
+// resource ID in Texture::byResourceId() upon materialization, and user-memory buffers register in bufferAt().
+TEST(gpu49_b26_b27_volatile_indirect_lazy_resid_and_usermem_addr) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    hakios_metal_queue* q = hakios_metal_queue_new(d);
+
+    // 1. Lazy memoryless texture: byResourceId() works once materialized via liveTex().
+    hakios_metal_texture* ml = hakios_metal_texture_new_memoryless(d, 2, 80, 64, 64, 1, 1, 4 | 1, 0);
+    CHECK(ml != nullptr);
+    const uint64_t mlId = hakios_metal_texture_resource_id(ml);
+    CHECK(mlId != 0);
+    CHECK(hakios_metal_texture_contents(ml) != nullptr);   // triggers lazy materialization
+    CHECK(hakios::metal::Texture::byResourceId(mlId) != nullptr);
+    hakios_metal_texture_free(ml);
+
+    // 2. Volatile indirect args buffer in cb_set_indirect & cb_dispatch_indirect (B26): must materialize via liveBuf().
+    hakios_metal_buffer* args = hakios_metal_buffer_new(d, 64ull << 10);
+    CHECK(args != nullptr);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(args, 3 /* Volatile */), 2u);
+    hakios_metal_cb* cb = hakios_metal_cb_new(q);
+    hakios_metal_cb_set_indirect(cb, args, 0);
+    hakios_metal_cb_free(cb);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(args, 4 /* Empty */), 3u);
+    // Re-materialized via liveBuf in cb_set_indirect even from Empty:
+    cb = hakios_metal_cb_new(q);
+    hakios_metal_cb_set_indirect(cb, args, 0);
+    hakios_metal_cb_free(cb);
+    hakios_metal_buffer_free(args);
+
+    // 3. Deferred cb_append drains `other` before appending (B26).
+    hakios_metal_queue_set_deferred(q, 1);
+    hakios_metal_buffer* b1 = hakios_metal_buffer_new(d, 4096);
+    hakios_metal_cb* mainCb = hakios_metal_cb_new(q);
+    hakios_metal_cb* subCb = hakios_metal_cb_new(q);
+    CHECK_EQ(hakios_metal_cb_fill(subCb, b1, 0, 4096, 0xab), 0);
+    CHECK_EQ(hakios_metal_cb_append(mainCb, subCb), 0);
+    hakios_metal_cb_commit(mainCb, nullptr, nullptr);
+    hakios_metal_cb_wait(mainCb);
+    CHECK_EQ(hakios_metal_cb_status(mainCb), HAKIOS_METAL_COMPLETED);
+    CHECK_EQ(static_cast<const uint8_t*>(hakios_metal_buffer_contents(b1))[100], 0xab);
+    hakios_metal_cb_free(subCb);
+    hakios_metal_cb_free(mainCb);
+    hakios_metal_buffer_free(b1);
+
+    hakios_metal_queue_free(q);
+    hakios_metal_close(d);
 }

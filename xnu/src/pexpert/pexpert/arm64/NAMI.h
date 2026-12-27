@@ -44,25 +44,16 @@
 
 #define HAS_GIC_V3                1
 #define HAS_CONTINUOUS_HWCLOCK    1 /* SM7250 19.2 MHz QTimer ticks across AP sleep */
+#define PL011_UART                1 /* ARM PrimeCell PL011 serial (opt-in via /defaults/serial-device) */
 
 #ifndef ASSEMBLER
 #define PLATFORM_PANIC_LOG_DISABLED
 #endif /* ! ASSEMBLER */
 
-/*
- * Qualcomm numbers the architected timer PPIs 1/2/3/0 (secure phys, phys,
- * virt, hyp) instead of the usual 13/14/11/10: the virtual timer XNU uses
- * (CNTV) is INTID 16 + 3 = 19.
- */
-#define SWEET_VTIMER_INTID        NAMI_VTIMER_INTID
+/* Virtual timer PPI INTID comes from /arm-io/gic virtual-timer-intid in the ADT. */
 #define SWEET_IPI_SGI             NAMI_IPI_SGI       // SGI used for cross-CPU signals
 
-/* Early boot framebuffer geometry from devices/<board>/device.toml (nami_board_gen.h). */
-#define SWEET_EARLY_FB_PA         NAMI_EARLY_FB_PA
-#define SWEET_EARLY_FB_BLOCK_PA   NAMI_EARLY_FB_BLOCK_PA
-#define SWEET_EARLY_FB_WIDTH      NAMI_EARLY_FB_WIDTH
-#define SWEET_EARLY_FB_HEIGHT     NAMI_EARLY_FB_HEIGHT
-#define SWEET_EARLY_FB_STRIDE     NAMI_EARLY_FB_STRIDE
+/* Early boot framebuffer geometry comes from boot_args.Video (SYS-11). */
 
 #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
 

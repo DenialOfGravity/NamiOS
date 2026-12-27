@@ -19,10 +19,10 @@
 #   pmem/pmemsnap  physical memory reads (/dev/pmem)          surfinuse  IOSurface use counts
 #   imgdump  shared-cache code / dlsym lookups                a2s      shared-cache address -> image+symbol (pstack)
 #   uiprobe  onscreen AX targets (pa ui)                      xtrafetch  GNSS XTRA download
-#   sweettrace  kdebug trace for tools/agent/sweet-trace.py (pa trace / pa session)
+#   sweettrace  kdebug trace for tools/agent/nami-trace.py (pa trace / pa session)
 #   sweetstate  state-dump helper (nami.* sysctls, process start times, mapped bundles)
 #   sweetmon    monitor daemon: samples, klog tail, kdebug traces over TCP 5150 (pa mon-*, pa snap, pa crashdump)
-#   namictl + SweetControl.app (phone/sweetctl): setuid root helper (pa fallback, pa perf --restart, to-fastboot)
+#   namictl + SweetControl.app (phone/namictl): setuid root helper (pa fallback, pa perf --restart, to-fastboot)
 #   toybox-full  toybox 0.8.11 macos_defconfig + the applets the pinned bootstrap toybox lacks (xargs, killall, ...)
 #   mic_test (ios-redfin phone/audio)  record the default input, peak/RMS per second (SYS-03 mic check)
 #   scap OUT.bgra              what the screen shows, with UBWC scanout on and nothing restarted (1125x2436 BGRA)
@@ -79,8 +79,8 @@ build avplay avplay.m -fobjc-arc -framework Foundation -framework AVFoundation -
 build vtdecode vtdecode.m venus_h264.c -fobjc-arc -framework Foundation -framework AVFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 build sweetmon sweetmon.c lz4/lz4.c -DSWEETMON_VERSION="\"$(git rev-parse --short HEAD 2>/dev/null || date +%F)\""
 # SweetControl.app + setuid namictl
-bash ../sweetctl/build.sh
-cp ../sweetctl/out/namictl out/namictl
+bash ../namictl/build.sh
+cp ../namictl/out/namictl out/namictl
 # toybox-full: the source tarball is cached by the userland target (TOYBOX_TGZ overrides)
 TGZ=${TOYBOX_TGZ:-$(ls "$HOME"/redfin27-build/src/dl/toybox-0.8.11.tar.gz "$HOME"/redfin-build/src/dl/toybox-0.8.11.tar.gz 2>/dev/null | head -1 || true)}
 if [ -n "$TGZ" ]; then

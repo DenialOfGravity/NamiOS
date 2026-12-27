@@ -3733,6 +3733,8 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    }
 
    nir_variable *var = make_io_var(c, nir_var_shader_out, t, location, name);
+   if (rt >= 0 && glsl_get_vector_elements(var->type) < 4)
+      var->type = glsl_vector_type(glsl_get_base_type(var->type), 4);   /* see pad_color_output */
    var->data.index = index;
    var->data.driver_location = c->nir->num_outputs++;
    c->outputs[field].location = location;
@@ -4782,9 +4784,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * taking rather than refusing: two configurations that disagree about
        * everything else converge here.
        */
-      /* (GPU-50 B43) Normalize 1-bit/narrow index to 32-bit so nir_vector_insert's
-       * ieq_imm(..., lane) does not truncate lane >= 2 on 1-bit indices */
-      nir_def *idx = i->bit_size == 1 ? nir_b2i32(&c->b, i) : nir_u2u32(&c->b, i);
+      /* (GPU-50 B43) an i1 index as a number: nir_vector_insert compares it with each lane, and lane 2 is 0 in one bit
+       * (every other width holds a lane, and a constant has to stay one) */
+      nir_def *idx = i->bit_size == 1 ? nir_b2i32(&c->b, i) : i;
       air_set(c, &in->base, air_val_ssa(c, nir_vector_insert(&c->b, v, x, idx)));
       return true;
    }
@@ -5190,6 +5192,22 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* (GPU-50, davinci e4f6c309) A colour output of fewer than four components: the rest are 0, 0 and 1, as a texture read of
+ * such a format gives them. Left out, they are whatever the register held, and a target with more components than the
+ * function returns (an RGBA one drawn with a float) keeps that as its colour and alpha. */
+static nir_def *
+pad_color_output(struct air_ctx *c, const nir_variable *var, nir_def *d)
+{
+   if (c->nir->info.stage != MESA_SHADER_FRAGMENT || var->data.location < FRAG_RESULT_DATA0 || d->num_components >= 4)
+      return d;
+   const bool fl = glsl_type_is_float_16_32_64(var->type);
+   nir_def *comp[4];
+   for (unsigned i = 0; i < 4; i++)
+      comp[i] = i < d->num_components ? nir_channel(&c->b, d, i) :
+                fl ? nir_imm_floatN_t(&c->b, i == 3 ? 1.0 : 0.0, d->bit_size) : nir_imm_intN_t(&c->b, i == 3, d->bit_size);
+   return nir_vec(&c->b, comp, 4);
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -5294,6 +5312,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          if (glsl_type_is_integer(ot) && glsl_get_bit_size(ot) == 32 && d->bit_size < 32 &&
              d->bit_size > 1)
             d = nir_u2u32(&c->b, d);
+         d = pad_color_output(c, c->outputs[i].var, d);
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -5310,6 +5329,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
    const struct glsl_type *ot = c->outputs[0].var->type;
    if (glsl_type_is_integer(ot) && glsl_get_bit_size(ot) == 32 && d->bit_size < 32 && d->bit_size > 1)
       d = nir_u2u32(&c->b, d);
+   d = pad_color_output(c, c->outputs[0].var, d);
    nir_store_var(&c->b, c->outputs[0].var, d, BITFIELD_MASK(d->num_components));
    return true;
 }
@@ -7995,6 +8015,34 @@ air_null_texture_slot(struct air_ctx *c)
  * through unchanged instead of deciding it, which is the only honest thing to
  * do from here: the decision belongs with whoever fills `supplied` in.
  */
+/* (GPU-50 B41) Is block BI of F run whenever F is, whichever way its branches go? It is when no return can be reached
+ * from the entry without it. (A store behind a branch may not happen; the one after the branches meet again does.) */
+static bool
+block_always_runs(struct air_ctx *c, const struct air_function *f, unsigned bi)
+{
+   if (bi == 0)
+      return true;
+   bool *seen = rzalloc_array(c->mem_ctx, bool, f->num_blocks);
+   unsigned *todo = ralloc_array(c->mem_ctx, unsigned, f->num_blocks);
+   unsigned n = 0;
+   seen[0] = true;
+   todo[n++] = 0;
+   while (n) {
+      const struct air_block *blk = &f->blocks[todo[--n]];
+      const struct air_inst *term = blk->num_insts ? blk->insts[blk->num_insts - 1] : NULL;
+      if (!term || term->op == AIR_OP_RET)
+         return false;
+      for (unsigned k = 0; k < term->num_targets; k++) {
+         const unsigned to = term->targets[k]->index;
+         if (to != bi && !seen[to]) {
+            seen[to] = true;
+            todo[n++] = to;
+         }
+      }
+   }
+   return true;
+}
+
 static void
 plan_global_folding(struct air_ctx *c)
 {
@@ -8035,8 +8083,7 @@ plan_global_folding(struct air_ctx *c)
                         continue;
                      }
                      if (in->op == AIR_OP_STORE && oi == 1 &&
-                         in->operands[0]->type == t && is_init && bi == 0) {
-                        /* (GPU-50 B41) Only entry-block stores in air.static_init are guaranteed unconditional */
+                         in->operands[0]->type == t && is_init && block_always_runs(c, f, bi)) {
                         stores++;
                         continue;
                      }
@@ -8210,6 +8257,16 @@ plan_globals(struct air_ctx *c)
             }
          }
          struct air_shader_info *info = c->info;
+         /* (GPU-50, davinci 1220b113) one index for every inline sampler of the same state, so that a function and the
+          * ones linked into it, which each declare their own, name one sampler, and the hardware's sixteen last */
+         unsigned same = 0;
+         while (same < info->num_resources && !(info->resources[same].kind == AIR_RESOURCE_SAMPLER &&
+                info->resources[same].inline_sampler && info->resources[same].sampler_state == word))
+            same++;
+         if (same < info->num_resources) {
+            pl->binding = info->resources[same].index;
+            continue;
+         }
          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
                                     info->num_resources + 1);
          info->resources[info->num_resources++] = (struct air_resource) {
@@ -8425,25 +8482,33 @@ resolve_computed_locations(struct air_ctx *c)
             next_samp = MAX2(next_samp, r->index + 1);
       }
       if (has_inline) {
+         /* (every move decided against the old indices, then applied to the globals once: globals of the same state share one) */
+         const unsigned count = c->info->num_resources;
+         unsigned *was = ralloc_array(c->mem_ctx, unsigned, MAX2(count, 1));
          bool moved = false;
-         for (unsigned k = 0; k < c->info->num_resources; k++) {
+         for (unsigned k = 0; k < count; k++) {
             struct air_resource *r = &c->info->resources[k];
+            was[k] = r->index;
             if (r->kind != AIR_RESOURCE_SAMPLER || !r->inline_sampler)
                continue;
-            const unsigned old_idx = r->index;
-            if (old_idx < next_samp) {
-               const unsigned new_idx = next_samp++;
-               r->index = new_idx;
+            if (r->index < next_samp) {
+               r->index = next_samp++;
                moved = true;
-               for (unsigned gi = 0; c->global_plan && gi < c->m->num_globals; gi++) {
-                  if (!c->global_plan[gi].skip && c->global_plan[gi].class == AIR_PTR_SAMPLER &&
-                      c->global_plan[gi].binding == old_idx && c->m->globals[gi]->base.name &&
-                      r->name && !strcmp(c->m->globals[gi]->base.name, r->name)) {
-                     c->global_plan[gi].binding = new_idx;
-                  }
-               }
             } else {
-               next_samp = MAX2(next_samp, old_idx + 1);
+               next_samp = r->index + 1;
+            }
+         }
+         for (unsigned gi = 0; moved && c->global_plan && gi < c->m->num_globals; gi++) {
+            struct air_global_plan *pl = &c->global_plan[gi];
+            const char *gn = c->m->globals[gi]->base.name;
+            if (pl->skip || pl->class != AIR_PTR_SAMPLER || !gn || strncmp(gn, "__air_sampler_state", 19))
+               continue;
+            for (unsigned k = 0; k < count; k++) {
+               const struct air_resource *r = &c->info->resources[k];
+               if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && was[k] == pl->binding) {
+                  pl->binding = r->index;
+                  break;
+               }
             }
          }
          if (moved)

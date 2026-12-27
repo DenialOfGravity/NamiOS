@@ -7850,7 +7850,7 @@ TEST(an_extended_range_target_is_written_back_by_the_gpu_in_the_same_buffer) {
     uint64_t s0[10], s1[10], e0[5], e1[5];
     CommandBuffer::xrStats(s0);
     CommandBuffer::xrEncodeStats(e0);
-    const uint32_t submits0 = r.fake->stats().submits, dispatches0 = r.fake->stats().dispatches;
+    const uint32_t submits0 = r.fake->stats().submits, dispatches0 = r.fake->stats().dispatches, draws0 = r.fake->stats().draws;
     auto cb = clearOnce(r, clearPass(t.get(), 0.25, 0.5, 1.0, 1.0));
     CHECK(cb->status() == CommandBuffer::kCompleted);
     CHECK(t->xrLive() == nullptr);
@@ -7863,11 +7863,147 @@ TEST(an_extended_range_target_is_written_back_by_the_gpu_in_the_same_buffer) {
         CHECK_EQ(e1[1] - e0[1], 1u);
         CHECK_EQ(e1[2] - e0[2], 0u);
         CHECK_EQ(s1[8] - s0[8], 0u);   // no processor write-back
-        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 1u);
+        // (GPU-57) single-plane 64-aligned XR10 writes back through the RB TP+CCU fragment pass (1 draw, 0 compute dispatches)
+        CHECK_EQ(r.fake->stats().draws - draws0, 1u);
+        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 0u);
     } else {
         CHECK_EQ(e1[2] - e0[2], 1u);
         CHECK_EQ(s1[8] - s0[8], 1u);
     }
+}
+
+TEST(gpu57_bgra10_xr_srgb_target_is_written_back_by_rb_fragment_pass) {
+    Texture::setXrWriteBackModeForTesting(2);
+    struct Back { ~Back() { Texture::setXrWriteBackModeForTesting(-1); } } back;
+    Rig r;
+    auto t = target(r, 64, 32, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA10_XR_sRGB);
+    if (t == nullptr) return;
+    seed(*t);
+    uint64_t e0[5], e1[5];
+    CommandBuffer::xrEncodeStats(e0);
+    const uint32_t submits0 = r.fake->stats().submits, draws0 = r.fake->stats().draws, dispatches0 = r.fake->stats().dispatches;
+    auto cb = clearOnce(r, clearPass(t.get(), 0.25, 0.5, 1.0, 0.75));
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK(t->xrLive() == nullptr);
+    CommandBuffer::xrEncodeStats(e1);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.fake->stats().submits - submits0, 1u);
+    if (hasCompiler()) {
+        CHECK_EQ(e1[0] - e0[0], 1u);
+        CHECK_EQ(e1[2] - e0[2], 0u);
+        CHECK_EQ(r.fake->stats().draws - draws0, 1u);
+        CHECK_EQ(r.fake->stats().dispatches - dispatches0, 0u);
+    }
+}
+
+TEST(gpu57_xr_ubwc_companions_and_decoded_copies_run_cleanly) {
+    if (!hasCompiler()) return;
+    setenv("HM_XR_UBWC", "1", 1);
+    Texture::setXrWriteBackModeForTesting(2);
+    CommandBuffer::setXrGpuForTesting(1);
+    struct Back {
+        ~Back() {
+            unsetenv("HM_XR_UBWC");
+            Texture::setXrWriteBackModeForTesting(-1);
+            CommandBuffer::setXrGpuForTesting(-1);
+        }
+    } back;
+    Rig r;
+    // 1. Render target BGR10_XR_sRGB gets a UBWC-compressed RGBA16Float companion and writes back via xr_rb_enc.
+    auto rt = target(r, 64, 32, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGR10_XR_sRGB);
+    CHECK(rt != nullptr);
+    seed(*rt);
+    uint64_t e0[5], e1[5];
+    CommandBuffer::xrEncodeStats(e0);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(flatProgram(), clearPass(rt.get(), 0.0, 0.0, 0.0, 1.0), wholeDraw(3, 64, 32), Bindings{}, Bindings{}));
+    auto live = rt->xrLive();
+    CHECK(live != nullptr);
+    CHECK(live->tex->compressed());
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CommandBuffer::xrEncodeStats(e1);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(e1[0] - e0[0], 1u);
+    CHECK_EQ(e1[2] - e0[2], 0u);
+
+    // 2. Sampled IOSurface BGR10_XR_sRGB gets a UBWC-compressed RGBA16Float decoded copy written via xr_rb.
+    r.fake->addSurface(77, 64, 32, 256, 0x77333072u, 0, 0);   // 'w30r'
+    TextureDesc sd;
+    sd.format = PixelFormat::kBGR10_XR_sRGB;
+    sd.width = 64;
+    sd.height = 32;
+    sd.usage = kTextureUsageRead;
+    std::string why;
+    auto surf = Texture::wrapSurface(*r.gpu, 77, sd, &why);
+    CHECK(surf != nullptr);
+    auto dst = target(r, 64, 32, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    CHECK(dst != nullptr);
+    uint64_t g0[6], g1[6];
+    CommandBuffer::xrGpuStats(g0);
+    auto cb2 = r.queue->commandBuffer();
+    Sampler smp = nearestClamp();
+    Bindings fsb;
+    fsb.textures = {surf.get()};
+    fsb.samplers = {&smp};
+    CHECK(cb2->draw(texProgram(), clearPass(dst.get(), 0, 0, 0, 1), wholeDraw(6, 64, 32), Bindings{}, fsb));
+    cb2->commit();
+    cb2->waitUntilCompleted();
+    CHECK(cb2->status() == CommandBuffer::kCompleted);
+    CommandBuffer::xrGpuStats(g1);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(g1[0] - g0[0], 1u);
+    CHECK_EQ(g1[2] - g0[2], 0u);
+}
+
+TEST(gpu57_readonly_color1_fbread_skips_redundant_barriers_and_overlap_flush) {
+    if (!hasCompiler()) return;
+    Rig r;
+    auto c0 = ubwcTarget(r, 64, 64, PixelFormat::kRGBA16Float);
+    auto c1 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR8Unorm);
+    CHECK(c0 != nullptr && c1 != nullptr);
+    const Program mrt1{kernels::tri_flat_vs_air, kernels::tri_mrt1_fs_air, Linkage{}, "gpu57_mrt1"};
+    Program fb1{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "gpu57_fb1"};
+    if (fb1.fs.k.numTextureSlots == 0) fb1.fs.k.numTextureSlots = 1;
+    fb1.fs.k.textures[0] = KernelTexture{};
+    fb1.fs.k.textures[0].kind = kTexSampled;
+    fb1.fs.k.textures[0].dim = kTexDim2D;
+    fb1.fs.k.textures[0].element = kElemFloat;
+    fb1.fs.k.textures[0].read = 1;
+    fb1.fs.k.textures[0].fbTarget = 2;   // [[color(1)]] read-only fetch (writes color(0) only)
+    RenderPass p{};
+    p.color0 = c0.get();
+    p.load = LoadAction::kClear;
+    p.store = StoreAction::kStore;
+    p.more[0].texture = c1.get();
+    p.more[0].load = LoadAction::kClear;
+    p.more[0].store = StoreAction::kStore;
+    uint64_t f0[2], f1[2];
+    render::fetchCounts(f0);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(mrt1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    p.load = LoadAction::kLoad;
+    p.more[0].load = LoadAction::kLoad;
+    // 3 consecutive read-only [[color(1)]] fetches that only write color(0): 1 barrier after mrt1, then 0 barriers.
+    CHECK(cb->draw(fb1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    CHECK(cb->draw(fb1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    CHECK(cb->draw(fb1, p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+    cb->encoderEnd();
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(cb->counts().passes, 1u);
+    render::fetchCounts(f1);
+    CHECK_EQ(f1[0] - f0[0], 1u);   // exactly 1 barrier before the first read-only fetch
+    CHECK_EQ(f1[1] - f0[1], 2u);   // the next 2 fetches needed no barrier
+    // Verify GRAS_SC_CNTL.SINGLE_PRIM_MODE stays NO_FLUSH (0) even with UBWC color0!
+    render::Options sys;
+    sys.gmem = false;
+    Encoded enc(r, fb1, p, wholeDraw(3, 64, 64), sys);
+    CHECK(enc.ok);
+    CHECK_EQ((enc.reg(a6xx::REG_A6XX_GRAS_SC_CNTL) & a6xx::A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> a6xx::A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT, 0u);
 }
 
 // (ui90 xrenc v3) a 'b3a8' target whose alpha rows are neither 4-aligned nor a multiple of 4 long (WebKit's 1125-wide
@@ -9602,6 +9738,199 @@ TEST(gpu24_cull_split_trim_hole_and_union) {
     CHECK(renderInherit(false) == renderInherit(true));
 }
 
+
+// (GPU-50 B31) a reader in between whose result is not a colour keeps the victim too: a fetching draw that writes no
+// attachment and counts its samples, one that writes the depth, and one that samples the target as a texture
+TEST(gpu50_b31_cull_keeps_a_draw_for_a_reader_whose_effect_is_not_a_colour) {
+    CullRig c;
+    const Program flat = flatProgram(), cover = CullRig::lph();
+    Program fetch{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "fetch_no_colour"};
+    fetch.blend.writeMask = 0;
+    std::string why;
+    auto vis = newBuffer(*c.r.gpu, 64, &why);
+    Draw counted = wholeDraw(3), plain = wholeDraw(3);
+    counted.visibility = vis.get();
+    counted.visibilityMode = 1;
+    counted.visibilityReset = true;
+    for (const char* level : {"1", "2", "3"}) {
+        CullEnv e(level);
+        CHECK_EQ(c.run({{&flat, {}, plain}, {&fetch, {}, counted}, {&cover, c.rect(-1, -1, 1, 1), wholeDraw(6)}}), 3u);
+        CHECK_EQ(c.delta(0), 0u);
+    }
+}
+
+// (GPU-50 B28) HM_CULL_SPLIT puts a split draw's scissor back for the draws that inherit it. When the draw before moved only
+// one corner, only that register was written; the scissor put back was the one from before it, and a later draw with the
+// same scissor drew past it.
+TEST(gpu50_b28_split_restores_a_scissor_of_which_one_corner_was_written) {
+    const Program bg = CullRig::lph("bg"), cover = CullRig::lph("cover"), after = CullRig::lph("after");
+    auto render = [&](const char* cull, const Scissor& s) {
+        setenv("HM_CULL", cull, 1);
+        setenv("HM_CULL_SPLIT", "64", 1);
+        render::reloadDrawEnvForTesting();
+        std::vector<uint32_t> px(64 * 64);
+        {
+            CullRig c;
+            c.run({{&bg, c.rect(-1, -1, 1, 1, 0xff0000ffu), wholeDraw(6)},
+                   {&bg, c.rect(-1, -1, 1, 1, 0xff00ffffu), scissored(s.x, s.y, s.width, s.height, 6)},
+                   {&cover, c.rect(-0.5f, -0.5f, 0.25f, 0.25f, 0xff00ff00u), scissored(s.x, s.y, s.width, s.height, 6)},
+                   {&after, c.rect(-1, -1, 1, 0.75f, 0xffff0000u), scissored(s.x, s.y, s.width, s.height, 6)}});
+            memcpy(px.data(), c.t->buffer()->contents(), px.size() * 4);
+        }
+        unsetenv("HM_CULL");
+        unsetenv("HM_CULL_SPLIT");
+        render::reloadDrawEnvForTesting();
+        return px;
+    };
+    const Scissor br{0, 0, 48, 56}, tl{8, 4, 56, 60};
+    CHECK(render("0", br) == render("3", br));
+    CHECK(render("0", tl) == render("3", tl));
+}
+
+// (GPU-50 B29) A620 LRZ: written in the binning pass and in no tile (the chip has no LRZ feedback), its clear by the 2D
+// engine after the caches the last pass's LRZ writes went through were flushed
+TEST(gpu50_b29_lrz_is_written_while_binning_and_cleared_after_a_flush) {
+    using namespace a6xx;
+    if (a6xx::chip().hasLrzFeedback) return;
+    Rig r;
+    std::string why;
+    auto t = target(r);
+    auto z = target(r, 64, 64, kTextureUsageRenderTarget, PixelFormat::kDepth32Float);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.depth = z.get();
+    pass.depthLoad = LoadAction::kClear;
+    render::GmemPlan plan{};
+    plan.binW = 32; plan.binH = 32; plan.cols = 2; plan.rows = 2;
+    plan.area[2] = 63; plan.area[3] = 63;
+    plan.depthBase = 32 * 32 * 4;
+    render::LrzState lrz{};
+    lrz.base = 0x200000;
+    lrz.pitch = lrz.height = 32;
+    lrz.valid = true;
+    pm4::Stream s;
+    render::encodeGmem(s, pass, plan, {}, 0x100000, render::Options{}, 0, 1, false, 0, nullptr, 0x400000, &lrz);
+    const auto& w = s.words();
+    uint32_t binning = 0, tiles = 0, wrong = 0;
+    constexpr size_t kNone = ~size_t(0);
+    size_t flush = kNone, wait = kNone, blit = kNone;
+    for (size_t i = 0; i < w.size();) {
+        const pm4::Header h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_GRAS_BIN_CONTROL) {
+            const uint32_t v = w[i + 1];
+            const bool bins = (v & A6XX_GRAS_BIN_CONTROL_RENDER_MODE__MASK) == A6XX_GRAS_BIN_CONTROL_RENDER_MODE(BINNING_PASS);
+            const bool off = (v & A6XX_GRAS_BIN_CONTROL_FORCE_LRZ_WRITE_DIS) != 0;
+            binning += bins;
+            tiles += !bins;
+            wrong += off == bins;
+        }
+        if (h.kind == pm4::Header::kCommand && blit == kNone) {
+            if (h.opcode == CP_EVENT_WRITE && (w[i + 1] & 0xffu) == CACHE_FLUSH_TS) flush = i;
+            if (h.opcode == CP_WAIT_FOR_IDLE && flush != kNone) wait = i;
+            if (h.opcode == CP_BLIT) blit = i;
+        }
+        i += 1 + h.count;
+    }
+    CHECK_EQ(binning, 1u);
+    CHECK(tiles >= 1u);
+    CHECK_EQ(wrong, 0u);
+    CHECK(flush < wait && wait < blit && blit != kNone);
+}
+
+// (GPU-50 B29) the tiles test each draw against the whole pass's LRZ: a draw that covers what is under it writes it; one
+// under which that shows (it leaves a component or an attachment alone, or blends) does not, and ends LRZ if it writes depth
+TEST(gpu50_b29_only_a_draw_that_covers_what_is_under_it_writes_lrz) {
+    using namespace a6xx;
+    if (a6xx::chip().hasLrzFeedback) return;
+    Rig r;
+    std::string why;
+    auto t = target(r), t1 = target(r);
+    auto z = target(r, 64, 64, kTextureUsageRenderTarget, PixelFormat::kDepth32Float);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.depth = z.get();
+    pass.depthLoad = LoadAction::kClear;
+    RenderPass two = pass;
+    two.more[0].texture = t1.get();
+    const Program whole = flatProgram();
+    Program red = whole, blends = whole, none = whole;
+    red.blend.writeMask = 8;
+    none.blend.writeMask = 0;
+    blends.blend.enabled = true;
+    blends.blend.dstRgb = blends.blend.dstAlpha = 1;
+    blends.moreBlend[0].writeMask = 0xf;
+    auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+    auto cntl = [&](const Program& p, const RenderPass& on, bool write, render::LrzState* lrz) {
+        Draw d = wholeDraw();
+        d.depth.compare = 1;   // Less
+        d.depth.write = write;
+        auto vs = newBuffer(*r.gpu, 4ull * p.vs.k.numWords, &why), fs = newBuffer(*r.gpu, 4ull * p.fs.k.numWords, &why);
+        memcpy(vs->contents(), p.vs.k.words, 4ull * p.vs.k.numWords);
+        memcpy(fs->contents(), p.fs.k.words, 4ull * p.fs.k.numWords);
+        lrz->base = 0x200000;
+        lrz->pitch = lrz->height = 32;
+        pm4::Stream s;
+        CHECK(render::encodeInPass(s, p, on, d, Bindings{}, Bindings{}, vs->gpuAddress(), fs->gpuAddress(), table->gpuAddress(),
+                                   static_cast<uint8_t*>(table->contents()), &why, render::Options{}, nullptr, false, nullptr, nullptr, nullptr, false, lrz));
+        const auto& w = s.words();
+        uint32_t got = ~0u;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kRegisters && REG_A6XX_GRAS_LRZ_CNTL >= h.reg && REG_A6XX_GRAS_LRZ_CNTL < h.reg + h.count) got = w[i + 1 + (REG_A6XX_GRAS_LRZ_CNTL - h.reg)];
+            i += 1 + h.count;
+        }
+        return got;
+    };
+    const uint32_t tests = A6XX_GRAS_LRZ_CNTL_ENABLE;
+    const uint32_t writes = tests | A6XX_GRAS_LRZ_CNTL_LRZ_WRITE | A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE;
+    render::LrzState lrz{};
+    lrz.valid = true;
+    CHECK_EQ(cntl(whole, pass, true, &lrz), writes);
+    CHECK_EQ(cntl(red, pass, false, &lrz), tests);   // it writes no depth: tested, and LRZ goes on
+    CHECK_EQ(cntl(whole, pass, true, &lrz), writes);
+    CHECK(lrz.valid);
+    for (const Program* p : {&red, &none, &blends}) {
+        render::LrzState one{};
+        one.valid = true;
+        CHECK_EQ(cntl(*p, pass, true, &one), 0u);
+        CHECK(!one.valid);
+        CHECK_EQ(cntl(whole, pass, true, &one), 0u);
+    }
+    render::LrzState both{};
+    both.valid = true;
+    CHECK_EQ(cntl(whole, two, true, &both), 0u);   // colour 1 is not written
+    CHECK(!both.valid);
+}
+
+// (GPU-50 B34) the same program with one viewport and then several: the second draw names the viewport's location again
+TEST(gpu50_b34_a_second_viewport_is_not_taken_for_the_same_state) {
+    Rig r;
+    std::string why;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = flatProgram();
+    p.vs.outputs[p.vs.numOutputs++] = StageOutput{23, 20, 0, 0};
+    p.vs.writesViewport = 1;
+    CHECK(render::link(p.vs, p.fs, &p.link, &why));
+    ViewportSet v;
+    v.count = 2;
+    v.scissors = 2;
+    v.viewport[0] = Viewport{0, 0, 32, 64, 0, 1};
+    v.viewport[1] = Viewport{32, 0, 32, 64, 0, 1};
+    v.scissor[0] = v.scissor[1] = Scissor{0, 0, 64, 64};
+    Draw one = wholeDraw(), two = wholeDraw();
+    one.viewport = two.viewport = v.viewport[0];
+    two.viewports = &v;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(p, pass, one, Bindings{}, Bindings{}));
+    CHECK(cb->draw(p, pass, two, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.fake->registerNow(a6xx::REG_A6XX_GRAS_VS_LAYER_CNTL), 2u);
+}
 
 // A reader between the victim and the cover that writes an attachment the cover leaves keeps the victim: tri_mrt into
 // colours 0 and 1 with a framebuffer fetch (every level), or blending into colour 1 (levels 1-2; at 3 blending reads

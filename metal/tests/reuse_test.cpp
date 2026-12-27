@@ -384,3 +384,46 @@ TEST(reuse_check_mode_draws_and_compares) {
     reuseStats(b);
     CHECK_EQ(b[0] - a[0], 0u);
 }
+
+// (GPU-49 B26) Non-idempotent fbRead passes with blending OFF (opaque == true) must NOT be dropped on repeat,
+// and targets beyond the 16th in one CB must still record read events so live passes on them are not dropped.
+TEST(gpu49_b26_reuse_keeps_opaque_fbread_and_over_16_targets) {
+    ReuseRig r;
+    // (a) Opaque (blend disabled) fbRead with LoadAction::kLoad: f(f(x)) != f(x), must run both times!
+    r.fetches.blend.enabled = false;
+    auto loadFetch = [&](CommandBuffer& cb) {
+        RenderPass p;
+        p.color0 = r.half.get();
+        p.load = LoadAction::kLoad;
+        Draw d;
+        d.vertexCount = 3;
+        d.viewport = Viewport{0, 0, 256, 256, 0, 1};
+        Bindings v;
+        v.buffers.assign(8, Binding{r.triVb.get(), 0});
+        CHECK(cb.draw(r.fetches, p, d, v, Bindings{}, r.o));
+    };
+    CHECK_EQ(r.run(loadFetch), 1u);
+    CHECK_EQ(r.run(loadFetch), 1u);   // must NOT be dropped as a repeat!
+
+    // (b) 18 distinct render targets in one CB: target #18 drawn, read by copy, then overwritten must keep pass 1.
+    std::string why;
+    TextureDesc td;
+    td.format = PixelFormat::kBGRA8Unorm;
+    td.width = 256;
+    td.height = 256;
+    td.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (int i = 0; i < 18; i++) {
+        auto t = Texture::make(*r.gpu, td, &why);
+        CHECK(t != nullptr);
+        targets.push_back(std::move(t));
+    }
+    auto spare = newBuffer(*r.gpu, 4096, &why);
+    const uint32_t draws = r.run([&](CommandBuffer& cb) {
+        for (int i = 0; i < 17; i++) r.fill(cb, *targets[size_t(i)]);
+        r.fill(cb, *targets[17]);
+        cb.copy(*targets[17]->buffer(), 0, *spare, 0, 64);
+        r.fill(cb, *targets[17], LoadAction::kLoad, r.topVb.get());
+    });
+    CHECK_EQ(draws, 19u);   // all 17 + first pass on #18 (read by copy!) + second pass on #18
+}

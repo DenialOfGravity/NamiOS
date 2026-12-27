@@ -22,7 +22,7 @@ time and counter-derived rates; the encoder sequence of the most common CB shape
 import argparse, collections, importlib.util, json, os, statistics, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'sweet-trace.py'))
+_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'nami-trace.py'))
 st = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(st)
 

@@ -30,7 +30,7 @@ sign_adhoc() {
 }
 OUT=out
 mkdir -p "$OUT/obj"
-# compiles run HM_JOBS at a time (default 6, two groups side by side); make holds each target's output back so the test logs stay whole
+# compiles run HM_JOBS at a time (default 6, two groups side by side); make holds each target's output back so the test logs stay whole; HM_SERIAL=1 runs the two suites one after the other
 export HM_JOBS=${HM_JOBS:-6}
 MJ="-j$HM_JOBS"
 make --version 2>/dev/null | grep -q '^GNU Make [4-9]' && MJ="$MJ -Otarget"
@@ -50,10 +50,13 @@ if [ "${HMETAL_HOST_TESTS:-1}" != 0 ]; then
 			{ cat "$OUT/hmetal-host-tests.txt"; exit 1; }
 		touch tests/fixtures/*.hpp; [ ! -d "tests/fixtures/a620" ] || touch tests/fixtures/a620/*.hpp
 	fi
-	# (the core's suite and the transport's share no output: side by side, their logs joined in the old order)
-	make -s $MJ -C transport/tests all CXX="$HOSTCXX" CHIP=a620 > "$OUT/hmetal-e2e.txt" 2>&1 & e2e=$!
+	# (the core's suite and the transport's share no output: side by side, their logs joined in the old order; HM_SERIAL=1: one after
+	#  the other, for a PC short of memory)
+	make -s $MJ -C transport/tests all CXX="$HOSTCXX" CHIP=a620 > "$OUT/hmetal-e2e.txt" 2>&1 & e2e=$! e2e_rc=0
+	[ "${HM_SERIAL:-0}" = 0 ] || { wait $e2e || e2e_rc=1; }
 	core=0; make -s $MJ test CXX="$HOSTCXX" CHIP=a620 >> "$OUT/hmetal-host-tests.txt" 2>&1 || core=1
-	wait $e2e || core=1
+	[ "${HM_SERIAL:-0}" = 0 ] && { wait $e2e || e2e_rc=1; }
+	[ $e2e_rc = 0 ] || core=1
 	cat "$OUT/hmetal-e2e.txt" >> "$OUT/hmetal-host-tests.txt"; rm -f "$OUT/hmetal-e2e.txt"
 	[ $core = 0 ] || { cat "$OUT/hmetal-host-tests.txt"; exit 1; }
 	grep -E "^==|^chip:|tests, " "$OUT/hmetal-host-tests.txt"

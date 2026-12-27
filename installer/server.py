@@ -431,6 +431,8 @@ def make_handler(state: InstallerAppState):
                         raise InstallerError("APFS size must be between 20 and 108 GiB.")
                     extra_args_raw = str(body.get("extra_bootargs", "")).strip()
                     extra_args = extra_args_raw.split() if extra_args_raw else []
+                    kexts_dir_raw = str(body.get("kexts_dir", "")).strip()
+                    kexts_dir = Path(kexts_dir_raw).expanduser().resolve() if kexts_dir_raw else None
                     cfg = BuildConfig(
                         input_dir=state.inputs_dir,
                         output_dir=state.output_dir,
@@ -445,6 +447,7 @@ def make_handler(state: InstallerAppState):
                         gzip_level=int(body.get("gzip_level", 1)),
                         extra_bootargs=extra_args,
                         extra_input_paths=list(state.extra_paths),
+                        kexts_dir=kexts_dir,
                         repo_root=state.repo_root,
                         pf27_dir=state.pf27_dir,
                     )

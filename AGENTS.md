@@ -77,20 +77,50 @@ tasks, checkpoints and learnings. Design and layers: `docs/namios-architecture.m
 | Kernel build | `MACHINE_CONFIG=NAMI`, `MASTER.arm64.nami.MacOSX`, `kernel.{development,release}.nami` | |
 | Metal driver | `NamiMetal.bundle`, class `NamiMetalDevice`; the only driver, with no fallback | `metal/` (`core include plugin compiler transport tests bench tools`) |
 | On the phone | `namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib` | `phone/` |
-| Device facts | addresses, IRQs, memory map, default boot-args | `devices/<codename>/device.toml`, then `tools/gen-board.py`; never hardcoded in a driver |
+| Device facts | addresses, IRQs, SMMU stream IDs, default boot-args, CPU cluster types | `devices/<codename>/device.toml`, packed into `/chosen/nami-board` in the ADT at image build time (`tools/mkadt.py`) and read via `nami_soc_{pa,irq,stream}()` at boot; `tools/gen-board.py` emits only the generic key schema (`nami_board_gen.h`); never hardcoded in a driver |
 
 **Which layer new kernel code belongs to:** `core/` = works on any phone (iOS compatibility, APFS, services iOS expects);
 `qcom/` = a block of the Qualcomm chip; `periph/` = a separate chip on the board (charger, amplifier, NFC, touch);
 `devices/<codename>/` = data only. Pixel 5 numbers in `core/` are a bug.
 
-**Old names that are still right** (do not "fix" them, and do not copy them into new names):
-- existing source files and C symbols (`sweet_gpu.c`, `SweetSurface.cpp`, `phone/sweetctl/sweetctl.c`, `sweet_*()`), klog tags
-  (`SWEET ...`, `HakiosMetal[...]`, which tools parse), boot-args (`sweetmtl=`, `sweetdsc=`), shims (`sweet_*_shim.dylib`), the
-  tools `sweetmon`, `sweettrace` and `sweetstate`, and the phone folder `/var/local/sweetctl/`;
-- `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class, until `SYS-04` merges: its video plug-ins read them;
-- the Metal core's `hakios-metal` library, `HAKIOS_METAL_*` and `HM_*` settings, and attribution in `CREDITS.md` and `metal/NOTICE`;
-- this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`, `~/wt27/`, `pa27`,
-  `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.
+**Keep layers separable** (owner, 2026-12-27; new or changed kernel code. Do not refactor old code only for this: `SYS-12`
+does that in order). It keeps drivers swappable, portable to a new XNU base, and buildable as kexts later:
+- **Calls go one way.** `qcom/`, `periph/`, and `iokit/Kernel/arm/nami/qcom/` may call `core/` and general `iokit/`.
+  `core/`, `osfmk/platform/nami`, general `iokit/`, and Apple's files must not call a driver by name: let the driver
+  register a callback (or `NAMI_STARTUP_ENTRY` / `NAMI_IOKIT_PUBLISH_ENTRY`), and handle "no driver present"
+  (guide: `docs/namios-architecture.md` §2.1).
+- **Place code by what it knows.** Code that speaks a Qualcomm protocol (QMI, QRTR, APR) or touches a chip's registers goes
+  in `qcom/` or `periph/`, even if it serves a general iOS feature.
+- **New hardware addresses, interrupt numbers and SMMU stream IDs go in `device.toml`,** not in a driver (queried via
+  `nami_soc_{pa,irq,stream}()`; `0` is a valid stream ID). Register offsets inside a block may stay in the driver.
+- **A driver copes with missing hardware:** it logs one line and does not start. It does not panic.
+- **Keep changes to Apple's files to a small hook,** with the logic in our own files.
+- **Drivers use functions Apple exports to kexts** (`xnu/src/config/*.exports`), the public lists (`BSDKernel`, `IOKit`,
+  `Libkern`, `Mach`) before `Private` and `Unsupported`. Look there before writing a helper. For anything else, add a real
+  function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why; the first user creates the files.
+  XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`, `kalloc_type`) are fine.
+
+Enforced automatically: `tools/hooks/agent-check.py` runs `python3 tools/layer-audit.py --check --source-only` on Stop
+whenever `xnu/src/` changes, and `tools/hooks/pre-merge-commit` runs the full `python3 tools/layer-audit.py --check`
+(`hw`, `call`, `kpi`, about 1 s against the newest `xnu` build) before any merge into `main` touching `xnu/src/`. Run it
+yourself after a kernel build to catch violations early. It fails only on uses not in `tools/layer-audit.allow`; if one
+has to stay, for example in a hot path, add its line with a "# why".
+
+**Old names that are still right — and how to retire them gradually** (owner, 2026-12-27; do not copy old names into
+new code, and do not launch unrelated repo-wide renames inside feature branches):
+- **Opportunistic touch-driven cleanup (boy-scout rule):** whenever a task edits a file, feel free to migrate legacy
+  internal `sweet_*()` symbols, comments/docstrings, sysctl help strings, and `sweet*=` boot-args (`nami*=` is already
+  dual-accepted alongside `sweet*=`) in the code you touch, updating all in-repo callers in the same task.
+- **Only migrate together with every parser/caller in the same commit:** klog tags (`SWEET ...`, `HakiosMetal[...]`,
+  which `pa27` and trace/bench scripts parse — update regexes to match `(?:NAMI|SWEET)` or `NAMI` alongside any tag
+  change) and on-phone userland paths (`sweet_*_shim.dylib`, `sweetmon`/`sweettrace`/`sweetstate`, `/var/local/sweetctl/`
+  — migrate when redeploying that tool/shim, leaving a symlink/fallback during transition).
+- **Keep as-is for now:**
+  - `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class symbol (inside `NamiVenus.cpp`), until
+    `SYS-04` merges: its video plug-ins read them;
+  - the Metal core's `hakios-metal` library, `HAKIOS_METAL_*` and `HM_*` settings, and attribution in `CREDITS.md` and `metal/NOTICE`;
+  - this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`, `~/wt27/`, `pa27`,
+    `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.
 
 **Records keep the names of their day:** learnings, result logs, `tasks/archive/` and dated reports. Translate what you
 take from them with `pa27 names`. Line numbers in a brief belong to the commit it names, not to `main`.
@@ -127,7 +157,8 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   `ios16/TOPIC L<n>`. Name the entries you read (or "none relevant") in your first `pa27 checkpoint`.
 - **Checkpoints & merging:** commit WIP on `task/<ID>` in `~/wt27/<ID>` (subjects start `<ID>: `) and run
   `pa27 checkpoint <ID> "done / next"` at milestones. Merge `task/<ID>` into `main` only once (1) an image with the
-  task's current `xnu/src` files booted `verified` (`pa27 merge-check <ID>`; `pre-merge-commit` runs it), (2) nothing
+  task's current `xnu/src` files booted `verified` (`pa27 merge-check <ID>`; `pre-merge-commit` runs it along with
+  `tools/layer-audit.py --check`), (2) nothing
   broke on that image while you used it: no panic or new CRASH lines in its first ~5 min of uptime, and display/touch,
   Wi-Fi and what the task touched still work. Never wait for this: keep an eye on the klog while you work. A shorter
   look is fine when you will keep iterating on top of it; say so in the checkpoint,

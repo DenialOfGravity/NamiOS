@@ -5,32 +5,74 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-19` (worktree `~/wt27/SYS-19`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
+| Priority | tier 3 of 4 |
+| Value / complexity | 4/5 (makes `core/nami_fdt.{c,h}` a truly vendor-neutral DTB library so non-Qualcomm SoC drivers never touch `core/` or add global enum keys) / 2/5 |
+| Phone use | light (one RAM boot verifying identical `nami.board.fdt_counts` `adt=135 fdt_resolved=122 diff=0`; boot slot untouched) |
 | Owner needed | no |
-| Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-19` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-19` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Depends on | `SYS-11`, `SYS-12`, `SYS-13` (all done) |
+| Related | `SYS-13`, `SYS-14`, `SYS-15`, `SYS-17`, `SYS-24` |
+| Learnings | `kernel`, `build` |
+| Visual check | no |
+| Kernel changes | commits on `task/SYS-19` in `xnu/src/bsd/dev/nami/core/nami_fdt.{c,h}`, new `xnu/src/bsd/dev/nami/qcom/nami_qcom_fdt.c`, `xnu/src/bsd/conf/files`, `tools/test_nami_fdt.c` (AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+`SYS-13`..`SYS-15` put both the generic flattened device-tree (FDT) parser and Qualcomm-specific lookup logic inside
+`xnu/src/bsd/dev/nami/core/nami_fdt.c`:
+- Interrupt translation hardcodes Qualcomm PDC (`qcom,pdc-ranges`) alongside standard ARM GIC SPI/PPI.
+- Regulator parsing hardcodes Qualcomm `qcom,resource-name`, `qcom,pmic-id`, and `qcom,init-voltage`.
+- The key resolver table (`nami_fdt_resolve_pa` / `irq` / `stream`) hardcodes Qualcomm compatibles (`qcom,smem`,
+  `qcom,qmp-mbox`, `qcom,ipcc`, `qcom,tsens`, `qcom,llcc-*`, `qcom,csiphy`, `qcom,lmh-cpu-vdd`, etc.) inside `core/`.
+
+Per `AGENTS.md`, `core/` must work on any phone without Qualcomm-specific knowledge. On a non-Qualcomm SoC (MediaTek,
+Exynos, Tensor), `core/nami_fdt.c` should work untouched and let each SoC family register its own optional FDT
+extensions (and let drivers probe their own `compatible` nodes directly).
 
 ## Goal
 
+1. Keep `xnu/src/bsd/dev/nami/core/nami_fdt.{c,h}` as a **100% vendor-neutral FDT library**:
+   - Generic DTB parsing, node traversal (`nami_fdt_find_compatible`, `nami_fdt_next_node`, path/phandle/parent),
+     generic `reg` / `ranges` / `memory-region` / `*-gpios` / `status` / `operating-points-v2` helpers, and standard
+     ARM GIC SPI/PPI interrupt translation.
+   - Clean registration hooks in `core/nami_fdt.h` for vendor extensions:
+     - Optional interrupt-controller translator (`nami_fdt_register_irq_domain(...)`, e.g. Qualcomm PDC)
+     - Optional board-key resolver (`nami_fdt_register_soc_resolver(...)`, mapping `NAMI_PA_*` / `NAMI_IRQ_*` /
+       `NAMI_STREAM_*` keys from FDT)
+     - Optional vendor regulator name resolver (`nami_fdt_register_regulator_resolver(...)`)
+2. Move all Qualcomm `qcom,*` FDT resolution logic out of `core/nami_fdt.c` into a new
+   `xnu/src/bsd/dev/nami/qcom/nami_qcom_fdt.c` (gated by `optional config_nami_drivers` in `xnu/src/bsd/conf/files`),
+   registered early via `STARTUP(TUNABLES)` (or right before `nami_fdt_init` runs its key resolution).
+3. Keep `NAMI_NO_DRIVERS=1` linking and booting cleanly with zero Qualcomm FDT resolvers registered (resolving only
+   generic GIC/CPU/memory/simple-framebuffer nodes).
+
 ## Steps
 
-1. 
+1. **Design & split (`core/nami_fdt.{c,h}` -> `qcom/nami_qcom_fdt.c`).** Check exact init timing (`nami_fdt_init` vs.
+   `STARTUP(TUNABLES)` — ensure Qualcomm resolvers are registered before the first `nami_soc_{pa,irq,stream}()` lookup
+   in early boot!). Add `qcom/nami_qcom_fdt.c` gated by `optional config_nami_drivers` in `xnu/src/bsd/conf/files`.
+2. **Host unit tests (`tools/test_nami_fdt.c` / `tools/test_nami_fdt.py`).** Test BOTH modes on host:
+   - Generic mode (no vendor resolver registered): standard FDT traversal, GIC SPI/PPI, generic regulator bounds, no
+     crashes on Qualcomm DT nodes.
+   - Qualcomm mode (`nami_qcom_fdt.c` linked): byte-exact same `122/135` key resolution on Pixel 5's DTB.
+3. **Host builds & audits.** Verify `pa27 build xnu`, `NAMI_NO_DRIVERS=1` link (confirming `nami_qcom_fdt.o` is excluded),
+   `layer-audit.py --check` (`call: 0, kpi: 0`), `xnu-diff-audit.py --check`, and `grep -i qcom core/nami_fdt.{c,h}`
+   returns zero Qualcomm bindings.
+4. **Pixel 5 RAM-boot verification.** Pack with a post-`SYS-13` base (`NAMIFDT` preserved), RAM-boot on Pixel 5, confirm
+   `nami.board.source=adt+fdt`, `nami.board.fdt_counts` exact parity (`adt=135 fdt_resolved=122 diff=0`), and 5 min
+   uptime with 0 panics / 0 CRASH and display/touch/Wi-Fi/cellular/audio all up.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+- **Host:** zero `qcom,` strings in `core/nami_fdt.{c,h}`; `test_nami_fdt.py` passes in both generic and Qualcomm modes;
+  `NAMI_NO_DRIVERS=1` links cleanly without `nami_qcom_fdt.o`; `layer-audit.py --check` (`call: 0, kpi: 0`) and
+  `xnu-diff-audit.py --check` pass.
+- **verified (driver + userland):** Pixel 5 RAM-boot reports identical `nami.board.fdt_counts` (`diff=0`), 0 panics /
+  0 CRASH, and normal Wi-Fi/display/touch/audio/cellular operation.
 
 ## Stop and report if
 
-## Result log
+- Early boot (`PE_init_platform` before `STARTUP(TUNABLES)`) calls `nami_soc_pa()` before `nami_qcom_fdt.c` can
+  register: handle via lazy re-resolution or an explicit `NAMI_FDT_EARLY_RESOLVER` linker section (`__DATA,__nami_fdt`)
+  rather than calling `qcom/` by name from `core/`.
 
+## Result log

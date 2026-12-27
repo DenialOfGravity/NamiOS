@@ -68,7 +68,38 @@ static void zero_pa(uint64_t pa, uint64_t size)
 
 /* ---- registers ---- */
 
-#define GCC		0x00100000ull
+#include <pexpert/arm64/nami_board.h>
+
+uint64_t a6_pa_gpu, a6_pa_gpucc, a6_pa_smmu, a6_pa_fb;
+static uint64_t a6_pa_gcc, a6_pa_rscc, a6_pa_pdc, a6_pa_cmddb;
+static uint64_t a6_pa_rpmh_dict, a6_pa_zap, a6_pa_kregistry;
+static bool a6_addrs_ready;
+
+bool
+a6_board_addrs_init(void)
+{
+	if (a6_addrs_ready) {
+		return true;
+	}
+	if (!nami_soc_pa(NAMI_PA_GPU, &a6_pa_gpu) ||
+	    !nami_soc_pa(NAMI_PA_GPUCC, &a6_pa_gpucc) ||
+	    !nami_soc_pa(NAMI_PA_GPU_SMMU, &a6_pa_smmu) ||
+	    !nami_soc_pa(NAMI_PA_SPLASH_FB, &a6_pa_fb) ||
+	    !nami_soc_pa(NAMI_PA_GCC, &a6_pa_gcc) ||
+	    !nami_soc_pa(NAMI_PA_GPU_RSCC, &a6_pa_rscc) ||
+	    !nami_soc_pa(NAMI_PA_PDC, &a6_pa_pdc) ||
+	    !nami_soc_pa(NAMI_PA_CMD_DB, &a6_pa_cmddb) ||
+	    !nami_soc_pa(NAMI_PA_RPMH_DICT, &a6_pa_rpmh_dict) ||
+	    !nami_soc_pa(NAMI_PA_GPU_ZAP, &a6_pa_zap) ||
+	    !nami_soc_pa(NAMI_PA_KREGISTRY, &a6_pa_kregistry)) {
+		a6_log("missing gpu board address, skipping\n");
+		return false;
+	}
+	a6_addrs_ready = true;
+	return true;
+}
+
+#define GCC		a6_pa_gcc
 #define GPUCC		A6_GPUCC
 #define GPU		A6_GPU_BASE
 #define GREG(o)		A6_GREG(o)
@@ -138,11 +169,11 @@ static void zero_pa(uint64_t pa, uint64_t size)
 #define VA_LOG		A6_GMU_LOG_VA
 #define VA_HFI		0x60005000u
 
-#define RSCC		NAMI_SOC_GPU_RSCC	/* reg "rscc" (devices/<board>/device.toml) */
+#define RSCC		a6_pa_rscc
 #define RSCC_REG(o)	(RSCC + 4ull * (o))
-#define PDC		0x0b290000ull
+#define PDC		(a6_pa_pdc + 0x70000ull)
 #define PDC_REG(o)	(PDC + 4ull * (o))
-#define PDC_SEQ		0x0b490000ull
+#define PDC_SEQ		(a6_pa_pdc + 0x270000ull)
 
 #define GMU_SYSRESET	0x1f800
 #define GMU_BOOT_CFG	0x1f801
@@ -702,13 +733,14 @@ static const uint32_t gmu_khz[] = { 0, 200000 };
 static const uint32_t gmu_lvl[] = { 0, LVL_MIN_SVS };
 
 #define CMDDB_MAGIC	0x0c0330db
-#define CMDDB_LITO	0x80860000ull	/* lito.dtsi qcom,cmd-db: a fixed reserved-memory region (0901) */
 
 static uint64_t cmddb_base(void)
 {
-	if (rd32(CMDDB_LITO + 4) == CMDDB_MAGIC)
-		return CMDDB_LITO;
-	uint64_t db = rd32(0x0c3f000cull);
+	if (a6_pa_cmddb != 0 && rd32(a6_pa_cmddb + 4) == CMDDB_MAGIC)
+		return a6_pa_cmddb;
+	if (a6_pa_rpmh_dict == 0)
+		return 0;
+	uint64_t db = rd32(a6_pa_rpmh_dict);
 	if (db < 0x80000000ull || (db & 3))
 		return 0;	/* no AOP locator (lito): do not read through a random address */
 	return rd32(db + 4) == CMDDB_MAGIC ? db : 0;
@@ -993,8 +1025,8 @@ static int gmu_hfi(struct a6_gpu *g)
 /* ---- zap shader through TrustZone PAS ---- */
 
 #define PAS_GPU		13
-/* redfin live DT pil_gpu_region@8bc15400 (0x2000); a620_zap's one loadable segment (b02, 0x68c) goes at its start */
-#define ZAP_REGION	0x8bc15400ull
+/* redfin live DT pil_gpu_region (NAMI_PA_GPU_ZAP, 0x2000); a620_zap's loadable segment goes at its start */
+#define ZAP_REGION	a6_pa_zap
 #define ZAP_MDT		"a620_zap.mdt"
 #define ZAP_B02		"a620_zap.b02"
 #define ZAP_SIZE	0x2000u
@@ -1048,7 +1080,7 @@ static int zap_load(struct a6_gpu *g)
 	if (!mdt || !b02 || slen > ZAP_SIZE)
 		return -1;
 	a6_write(a6_pool_pa(g, A6_OFF_ZAP_META), mdt, mlen);
-	uint64_t try_pa[3] = { 0, 0xc8100000ull, ZAP_REGION };
+	uint64_t try_pa[3] = { 0, a6_pa_kregistry ? (a6_pa_kregistry + 0x100000ull) : 0, ZAP_REGION };
 #ifdef KERNEL
 	uint64_t over = 0;
 	if (PE_parse_boot_argn("sweetzappa", &over, sizeof(over)) && over && !(over & 0xfff))
@@ -2171,6 +2203,8 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
 
 int a6_power_up(struct a6_gpu *g)
 {
+	if (!a6_board_addrs_init())
+		return -1;
 	if (power_cx() || gmu_boot(g) || gmu_hfi(g) || gpu_cp(g))
 		return -1;
 	return 0;

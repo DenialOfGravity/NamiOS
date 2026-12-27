@@ -83,8 +83,12 @@
 #define A6_GPU_ID		620	/* redfin (sunfish: 618, flame: 640) */
 #endif
 
+extern uint64_t a6_pa_gpu, a6_pa_gpucc, a6_pa_smmu, a6_pa_fb;
+bool a6_board_addrs_init(void);
+
+#define A6_FB_PA		a6_pa_fb
+
 #if A6_GPU_ID == 620
-#define A6_FB_PA		0xa0000000ull	/* redfin cont_splash_region (0x2300000 long) */
 /*
  * 0904: two panel buffers for the GPU present (sweetfbflip=1): the front one ABL scans out, the back
  * one A6_FB_BUF_OFF above it, both inside the splash region. Mapped for the GPU: 10 x 2 MB.
@@ -93,12 +97,10 @@
 #define A6_FB_BUF_OFF		0xa00000ull
 #define A6_CHIP_ID		0x06020000ull	/* redfin live DT qcom,chipid */
 #elif A6_GPU_ID == 618
-#define A6_FB_PA		0x9c000000ull
 #define A6_FB_SIZE		0xa00000ull	/* mapped for the GPU: 5 x 2 MB */
 #define A6_FB_BUF_OFF		0ull		/* one panel buffer */
 #define A6_CHIP_ID		0x06010800ull	/* sunfish DT qcom,chipid */
 #else
-#define A6_FB_PA		0x9c400000ull
 #define A6_FB_SIZE		0xa00000ull
 #define A6_FB_BUF_OFF		0ull
 #define A6_CHIP_ID		0x06040001ull
@@ -300,22 +302,10 @@ uint32_t a6_blit_ib(const struct a6_gpu *g, const struct a6_blit *b, uint32_t *d
 #define A6_CP_CONTEXT_SWITCH_YIELD 0x6b	/* GPU-13: yield point for preemption */
 #define A6_CP_MEMCPY		0x75
 
-#include <pexpert/arm64/nami_board_gen.h>
-
-/* Register/state access for status and dumps (FDT-verified addresses via nami_board_gen.h) */
-#if A6_GPU_ID == 620
-#define A6_GPU_BASE		NAMI_SOC_GPU
-#define A6_GPUCC		NAMI_SOC_GPUCC
-#define A6_SMMU			NAMI_SOC_GPU_SMMU
-#elif A6_GPU_ID == 618
-#define A6_GPU_BASE		0x05000000ull	/* sunfish kgsl-3d0 (flame 0x02c00000) */
-#define A6_GPUCC		0x05090000ull	/* gpucc-sdmmagpie */
-#define A6_SMMU			0x05040000ull	/* sunfish kgsl-iommu */
-#else
-#define A6_GPU_BASE		0x02c00000ull
-#define A6_GPUCC		0x02c90000ull
-#define A6_SMMU			0x02ca0000ull
-#endif
+/* Register/state access for status and dumps (loaded at boot via nami_soc_pa()) */
+#define A6_GPU_BASE		a6_pa_gpu
+#define A6_GPUCC		a6_pa_gpucc
+#define A6_SMMU			a6_pa_smmu
 #define A6_GREG(o)		(A6_GPU_BASE + 4ull * (o))
 #define A6_SMMU_CB(n)		(A6_SMMU + 0x8000 + 0x1000ull * (n))
 #define A6_FSR_FAULT		0xc00001feu

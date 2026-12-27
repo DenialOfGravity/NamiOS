@@ -197,11 +197,12 @@ static const uint32_t icp_q_words[3] = { HFI_CMDQ_BYTES / 4u, HFI_MSGQ_BYTES / 4
 #define ICP_SMMU_PTE_DATA       (3ULL | (1ULL << 6) | (2ULL << 8) | (1ULL << 10) | (1ULL << 11))
 #define ICP_SMMU_PTE_PRIV       (3ULL | (2ULL << 8) | (1ULL << 10) | (1ULL << 11))
 
-static const struct { uint16_t sid, mask; } icp_sids[] = {
-	{ 0x1042, 0 }, { 0x11a0, 0 }, { 0x1220, 0 }, { 0x1300, 0x20 },
-	{ 0x1180, 0 }, { 0x1200, 0 }, { 0x11e0, 0 }, { 0x1260, 0 },
+static const nami_stream_id_t icp_stream_ids[] = {
+	NAMI_STREAM_CAM_ICP0, NAMI_STREAM_CAM_ICP1, NAMI_STREAM_CAM_ICP2, NAMI_STREAM_CAM_ICP3,
+	NAMI_STREAM_CAM_ICP4, NAMI_STREAM_CAM_ICP5, NAMI_STREAM_CAM_ICP6, NAMI_STREAM_CAM_ICP7,
 };
-#define ICP_NSID                (sizeof(icp_sids) / sizeof(icp_sids[0]))
+#define ICP_NSID                (sizeof(icp_stream_ids) / sizeof(icp_stream_ids[0]))
+static struct { uint16_t sid, mask; } icp_sids[ICP_NSID];
 
 /* Undo stack for ICP-exclusive clock/GDSC/PLL1 writes */
 enum { ICP_C_BRANCH, ICP_C_RCG, ICP_C_GDSC, ICP_C_PLL };
@@ -947,6 +948,18 @@ icp_smmu_up(void)
 	uint32_t psize = (id1 >> 31) ? 0x10000u : 0x1000u;
 	uint32_t npage = 1u << (((id1 >> 28) & 7u) + 1u);
 	uint64_t used[4] = { 0 };
+
+	for (unsigned k = 0; k < ICP_NSID; k++) {
+		uint32_t sid = 0, mask = 0;
+		if (!nami_soc_stream(icp_stream_ids[k], &sid, &mask)) {
+			ICP_SAY("missing cam_icp%u board stream ID, skipping DMA\n", k);
+			sweet_cam_smmu_unlock();
+			icp_smmu_free_tbls();
+			return ENODEV;
+		}
+		icp_sids[k].sid = (uint16_t)(sid & 0x7fffu);
+		icp_sids[k].mask = (uint16_t)(mask & 0x7fffu);
+	}
 
 	for (uint32_t i = 0; i < nsmr && i < 128u; i++) {
 		uint32_t smr = icp_rd(icp.smmu, 0x800u + 4u * i);

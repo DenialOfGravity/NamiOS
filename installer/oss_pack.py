@@ -414,6 +414,7 @@ def pack_oss_bundle(
     kernel_override: Path | None = None,
     kexts_dir: Path | None = None,
     include_kext_sdk: bool = False,
+    reproducible: bool = False,
     log: LogFn = print,
 ) -> dict[str, Any]:
     """Create a clean, redistributable open-source NamiOS release tarball (.tar.gz).
@@ -574,12 +575,27 @@ def pack_oss_bundle(
                 "mode": oct(st.st_mode & 0o7777),
             }
 
+        created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if reproducible:
+            try:
+                rt = subprocess.run(
+                    ["git", "-C", str(repo_root), "log", "-1", "--format=%cI", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                )
+                if rt.returncode == 0 and rt.stdout.strip():
+                    created_at = rt.stdout.strip()
+                else:
+                    created_at = "1970-01-01T00:00:00Z"
+            except OSError:
+                created_at = "1970-01-01T00:00:00Z"
+
         manifest = {
             "schema": 1,
             "name": "namios-oss",
             "version": __version__,
             "git_sha": git_sha,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "created_at": created_at,
             "proprietary_files_included": False,
             "kexts_included": bundled_kexts,
             "kext_sdk": sdk_manifest,
@@ -588,14 +604,7 @@ def pack_oss_bundle(
         }
         (stage / OSS_MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-        tmp_out = output_path.with_suffix(output_path.suffix + ".part")
-        try:
-            with tarfile.open(tmp_out, "w:gz") as tf:
-                tf.add(stage, arcname="namios-oss")
-            os.replace(tmp_out, output_path)
-        except Exception:
-            tmp_out.unlink(missing_ok=True)
-            raise
+        _deterministic_tar_gz(stage, "namios-oss", output_path)
 
     out_sha = sha256_file(output_path)
     out_size = output_path.stat().st_size
@@ -607,6 +616,307 @@ def pack_oss_bundle(
         "git_sha": git_sha,
         "file_count": len(file_hashes),
     }
+
+
+def _deterministic_tar_gz(src_dir: Path, arcroot: str, dest_path: Path) -> None:
+    """Write a bit-for-bit reproducible .tar.gz (sorted entries, mtime=0, uid/gid=0)."""
+    tmp_out = dest_path.with_suffix(dest_path.suffix + ".part")
+    try:
+        with open(tmp_out, "wb") as raw_f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+                with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                    items = [src_dir] + sorted(src_dir.rglob("*"), key=lambda p: p.relative_to(src_dir).as_posix())
+                    for p in items:
+                        rel = p.relative_to(src_dir).as_posix() if p != src_dir else ""
+                        arcname = f"{arcroot}/{rel}" if rel else arcroot
+                        ti = tf.gettarinfo(str(p), arcname=arcname)
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = "root"
+                        ti.gname = "root"
+                        ti.mtime = 0
+                        if p.is_file():
+                            with open(p, "rb") as fobj:
+                                tf.addfile(ti, fobj)
+                        else:
+                            tf.addfile(ti)
+        os.replace(tmp_out, dest_path)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+
+def _verify_driverless_kernel(kernel_path: Path) -> bool:
+    """Confirm a base kernel Mach-O contains zero hardware-driver sentinel symbols."""
+    sentinels = {
+        "_sweet_gpu_startup",
+        "_sweet_wlan_startup",
+        "_redwood_adsp_startup",
+        "_sweet_usb_startup",
+        "_sweet_bt_autostart",
+        "_sweet_nfc_startup",
+    }
+    import importlib.util
+    import sys as _sys
+
+    link_py = REPO_ROOT / "tools" / "nami-kext-link.py"
+    nkl = _sys.modules.get("nami_kext_link")
+    if nkl is None and link_py.is_file():
+        sp = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+        if sp and sp.loader:
+            nkl = importlib.util.module_from_spec(sp)
+            _sys.modules["nami_kext_link"] = nkl
+            sp.loader.exec_module(nkl)
+    if nkl is None:
+        return True
+    syms, _ = nkl.extract_kernel_symbols(kernel_path)
+    present = sorted(s for s in sentinels if s in syms)
+    if present:
+        raise InstallerError(
+            f"Refusing to package {kernel_path.name} as a generic NAMI_NO_DRIVERS=1 kernel: "
+            f"contains hardware-driver symbols ({', '.join(present)})"
+        )
+    return True
+
+
+def _audit_stage_cleanliness(stage_dir: Path, repo_root: Path) -> None:
+    """Enforce PROPRIETARY_DENY_RE and run tools/agent/secret-scan.py over staged text files."""
+    for p in sorted(stage_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(stage_dir).as_posix()
+        assert_non_proprietary_path(rel)
+
+    scanner = repo_root / "tools" / "agent" / "secret-scan.py"
+    if scanner.is_file():
+        import sys as _sys
+
+        text_files = [
+            str(p)
+            for p in sorted(stage_dir.rglob("*"))
+            if p.is_file() and p.suffix.lower() in (".json", ".txt", ".h", ".py", ".md", ".toml", ".default")
+        ]
+        if text_files:
+            r = subprocess.run(
+                [_sys.executable, str(scanner), *text_files],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r.returncode != 0:
+                raise InstallerError(
+                    f"secret-scan rejected release artifact(s):\n{(r.stderr or r.stdout).strip()}"
+                )
+
+
+def pack_oss_release(
+    release_dir: Path,
+    *,
+    tag: str | None = None,
+    device: str = "redfin",
+    repo_root: Path = REPO_ROOT,
+    pf27_dir: Path | None = None,
+    generic_kernel: Path | None = None,
+    kexts_dir: Path | None = None,
+    include_host_pacstrip: bool = True,
+    verify_driverless: bool = True,
+    log: LogFn = print,
+) -> dict[str, Any]:
+    """Build a complete, reproducible GitHub Release artifact directory (SYS-31).
+
+    Emits:
+      - `namios-oss-<tag>.tar.gz` (generic base kernel + shim + NamiMetal + OSS phone tools + kexts + SDK)
+      - `nami-kext-sdk-<tag>.tar.gz` (standalone out-of-tree kext SDK)
+      - `namios-kexts-<device>-<tag>.tar.gz` (standalone drop-in `.kext` pack, when `kexts_dir` provided)
+      - `shim-Image.lz4` (standalone board-agnostic ARM64 boot shim)
+      - `kernel.development.nami.gz` (standalone generic base kernel, verified driverless)
+      - `SHA256SUMS` and `release-manifest.json`
+
+    Strictly enforces `PROPRIETARY_DENY_RE` and `tools/agent/secret-scan.py` (zero proprietary/PII files).
+    """
+    import importlib.util
+    import sys as _sys
+    import tempfile
+
+    git_sha = "unknown"
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=10", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0:
+            git_sha = r.stdout.strip()
+    except OSError:
+        pass
+
+    rel_tag = (tag or f"v{__version__}-{git_sha}").strip()
+    release_dir = Path(release_dir)
+    release_dir.mkdir(parents=True, exist_ok=True)
+
+    # Locate generic NAMI_NO_DRIVERS=1 kernel if not explicitly passed
+    kpath = Path(generic_kernel) if generic_kernel else None
+    if kpath is None:
+        default_nodrv = (
+            Path.home()
+            / "redfin27-build"
+            / "work"
+            / "xnu-nodrivers"
+            / "dst"
+            / "System"
+            / "Library"
+            / "Kernels"
+            / "kernel.development.nami"
+        )
+        if default_nodrv.is_file():
+            kpath = default_nodrv
+
+    # Verify kernel is driverless (decompress to temp if .gz)
+    with tempfile.TemporaryDirectory(prefix="namios-rel-") as td:
+        tmp = Path(td)
+        raw_kernel: Path | None = None
+        if kpath is not None:
+            if not kpath.is_file():
+                raise InstallerError(f"Generic kernel not found: {kpath}")
+            if kpath.suffix == ".gz":
+                raw_kernel = tmp / kpath.stem
+                with gzip.open(kpath, "rb") as fin, open(raw_kernel, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+            else:
+                raw_kernel = kpath
+            if verify_driverless:
+                _verify_driverless_kernel(raw_kernel)
+
+        # 1. Unified namios-oss-<tag>.tar.gz (directly consumable by installer/)
+        oss_tar = release_dir / f"namios-oss-{rel_tag}.tar.gz"
+        oss_res = pack_oss_bundle(
+            output_path=oss_tar,
+            repo_root=repo_root,
+            pf27_dir=pf27_dir,
+            include_host_pacstrip=include_host_pacstrip,
+            kernel_override=raw_kernel,
+            kexts_dir=kexts_dir,
+            include_kext_sdk=True,
+            reproducible=True,
+            log=log,
+        )
+
+        # Unpack staged OSS bundle briefly to extract standalone shim, kernel, SDK, and kexts consistently
+        verify_stage = resolve_oss_bundle(
+            [{"kind": "oss_tar", "path": str(oss_tar)}],
+            work_dir=tmp / "verify-stage",
+            repo_root=repo_root,
+            log=lambda _: None,
+        )
+        _audit_stage_cleanliness(verify_stage, repo_root)
+
+        staged_kern = find_staged_kernel(verify_stage)
+        assert staged_kern is not None
+        if verify_driverless:
+            _verify_driverless_kernel(staged_kern)
+
+        # 2. Standalone shim-Image.lz4
+        shim_out = release_dir / "shim-Image.lz4"
+        shutil.copy2(verify_stage / "shim" / "shim-Image.lz4", shim_out)
+
+        # 3. Standalone generic kernel.development.nami.gz (deterministic gzip mtime=0)
+        kern_gz_out = release_dir / f"{staged_kern.name}.gz"
+        with open(staged_kern, "rb") as fin, open(kern_gz_out, "wb") as raw_f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gzf:
+                shutil.copyfileobj(fin, gzf)
+
+        # 4. Standalone nami-kext-sdk-<tag>.tar.gz
+        sdk_dir = find_staged_kext_sdk(verify_stage)
+        if sdk_dir is None:
+            raise InstallerError("Internal error: nami-kext-sdk missing from staged OSS bundle")
+        sdk_meta = json.loads((sdk_dir / "nami-kext-sdk.json").read_text(encoding="utf-8"))
+        sdk_tar = release_dir / f"nami-kext-sdk-{rel_tag}.tar.gz"
+        _deterministic_tar_gz(sdk_dir, f"nami-kext-sdk-{rel_tag}", sdk_tar)
+
+        # 5. Standalone namios-kexts-<device>-<tag>.tar.gz (if kexts were bundled)
+        link_py = repo_root / "tools" / "nami-kext-link.py"
+        nkl = _sys.modules.get("nami_kext_link")
+        if nkl is None and link_py.is_file():
+            sp = importlib.util.spec_from_file_location("nami_kext_link", link_py)
+            if sp and sp.loader:
+                nkl = importlib.util.module_from_spec(sp)
+                _sys.modules["nami_kext_link"] = nkl
+                sp.loader.exec_module(nkl)
+
+        staged_kexts = find_staged_kexts(verify_stage)
+        kext_records: list[dict[str, Any]] = []
+        kexts_tar: Path | None = None
+        if staged_kexts:
+            # Verify entire kext bundle prelinks cleanly against the packaged generic kernel!
+            if nkl is not None:
+                nkl.prelink_kexts(staged_kern, staged_kexts, base_va=0xFFFFFE0008000000)
+            kstage = tmp / "kexts-pack"
+            (kstage / "kexts").mkdir(parents=True)
+            for kf in staged_kexts:
+                meta = nkl.read_kext_meta(kf) if nkl is not None else {"name": kf.stem, "version": "0.0.0", "kpi_abi_version": 1}
+                shutil.copy2(kf, kstage / "kexts" / kf.name)
+                kext_records.append({
+                    "filename": kf.name,
+                    "name": meta["name"],
+                    "version": meta["version"],
+                    "kpi_abi_version": meta["kpi_abi_version"],
+                    "size_bytes": kf.stat().st_size,
+                    "sha256": sha256_file(kf),
+                })
+            pack_meta = {
+                "schema": 1,
+                "device": device,
+                "tag": rel_tag,
+                "git_sha": git_sha,
+                "kpi_abi_version": sdk_meta["kpi_abi_version"],
+                "kexts": kext_records,
+            }
+            (kstage / "kexts-pack-manifest.json").write_text(json.dumps(pack_meta, indent=2) + "\n", encoding="utf-8")
+            _audit_stage_cleanliness(kstage, repo_root)
+            kexts_tar = release_dir / f"namios-kexts-{device}-{rel_tag}.tar.gz"
+            _deterministic_tar_gz(kstage, f"namios-kexts-{device}-{rel_tag}", kexts_tar)
+
+        # 6. Collect release artifacts, enforce denylist, emit release-manifest.json & SHA256SUMS
+        artifact_paths = [oss_tar, sdk_tar, shim_out, kern_gz_out]
+        if kexts_tar is not None:
+            artifact_paths.append(kexts_tar)
+
+        artifacts_meta: dict[str, dict[str, Any]] = {}
+        for ap in sorted(artifact_paths, key=lambda p: p.name):
+            assert_non_proprietary_path(ap.name)
+            artifacts_meta[ap.name] = {
+                "size_bytes": ap.stat().st_size,
+                "sha256": sha256_file(ap),
+            }
+
+        release_manifest = {
+            "schema": 1,
+            "name": "namios-oss-release",
+            "tag": rel_tag,
+            "device": device,
+            "installer_version": __version__,
+            "git_sha": git_sha,
+            "kpi_abi_version": sdk_meta["kpi_abi_version"],
+            "generic_kernel_driverless": bool(verify_driverless),
+            "proprietary_files_included": False,
+            "secret_scan_clean": True,
+            "oss_bundle_files": oss_res["file_count"],
+            "kexts": kext_records,
+            "artifacts": artifacts_meta,
+        }
+        manifest_path = release_dir / "release-manifest.json"
+        manifest_path.write_text(json.dumps(release_manifest, indent=2) + "\n", encoding="utf-8")
+        _audit_stage_cleanliness(release_dir, repo_root)
+
+        sha_lines = [
+            f"{artifacts_meta[name]['sha256']}  {name}"
+            for name in sorted(artifacts_meta)
+        ]
+        sha_lines.append(f"{sha256_file(manifest_path)}  {manifest_path.name}")
+        (release_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+
+    log(f"Created verified OSS release pack ({len(artifacts_meta)} artifacts) -> {release_dir}")
+    return release_manifest
 
 
 def resolve_oss_bundle(

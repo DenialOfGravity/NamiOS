@@ -1,7 +1,11 @@
 /*
  * sweetfpdecrypt — App Store FairPlay binary decryptor for ios27-redfin.
  *
- * Port of the iOS 16 redfin `sweetfpdecrypt`, recreated from the staged arm64
+ * The key-derivation and page-decryption method is based on Ethan Arbuckle's
+ * fairplay-decrypt (https://github.com/EthanArbuckle/fairplay-decrypt, see
+ * CREDITS.md); this is a separate C implementation.
+ *
+ * Port of our own iOS 16 redfin `sweetfpdecrypt`, recreated from the staged arm64
  * binary ($P/usr13-fp/private/var/local/bin/sweetfpdecrypt) function by
  * function. Decrypts App Store downloads whose Mach-O carries
  * LC_ENCRYPTION_INFO_64 with cryptid=1:

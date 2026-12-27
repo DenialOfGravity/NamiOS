@@ -448,10 +448,12 @@ public:
     // the _sRGB twins' through the sRGB curve extended by symmetry, BGR10_XR's alpha 1. Two copies in turn, so that the
     // one a command buffer still on the GPU reads is not rewritten under it by the next. nullptr with *why
     // (redfin hmv10) NOW false: the copy alone, its texels decoded later by xrDecodeLate (HM_XR_LATE)
-    std::shared_ptr<Texture> xrDecode(Gpu& gpu, std::string* why, bool now = true) const;
+    // (GPU-57) ALLOW_UBWC: allocate UBWC-compressed RGBA16Float when decoded via xr_rb (HM_XR_UBWC)
+    std::shared_ptr<Texture> xrDecode(Gpu& gpu, std::string* why, bool now = true, bool allowUbwc = false) const;
     // (redfin hmv10) HM_XR_LATE: xrDecode's copy (the slot's, or a new one) without its texels -- decoded later, at commit,
     // by xrDecodeLate; nullptr with *why
-    std::shared_ptr<Texture> xrCopyFor(Gpu& gpu, std::string* why) const;
+    std::shared_ptr<Texture> xrCopyFor(Gpu& gpu, std::string* why, bool allowUbwc = false) const;
+    static bool xrUbwcOn();   // (GPU-57) HM_XR_UBWC: UBWC-compressed RGBA16Float XR companions/decoded copies (default 1 on iOS)
     // (redfin xrreuse) HM_XR_REUSE=1 (default 0): a surface's decoded copy is kept and drawn again, with no decode buffer,
     // while the IOSurface seed the plug-in saw at its last bind (xrTouch) and this process's own writes into extended-range
     // rows (xrLocalWrite: write-backs, xr_encode, replace) are those of the last decode sent, as ycbcrTouch / ycbcrCopyFor
@@ -464,7 +466,7 @@ public:
     static void xrLocalWrite();          // this process wrote some extended-range rows (every kept copy decoded again)
     // xrDecode(now false)'s copy, with HM_XR_REUSE: the last one decoded if its key still holds (DECODE false), else one
     // no buffer in flight holds (DECODE true), KEY what it will hold once decoded (xrDone)
-    std::shared_ptr<Texture> xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseKey* key, std::string* why) const;
+    std::shared_ptr<Texture> xrDecodeReuse(Gpu& gpu, bool* decode, XrReuseKey* key, std::string* why, bool allowUbwc = false) const;
     // a decode of KEY into COPY was sent (GPU: the ring runs it before any later buffer) or done on the processor
     void xrDone(const std::shared_ptr<Texture>& copy, const XrReuseKey& key) const;
     void xrForget() const;   // the copy kept is not to be drawn again (a failed decode buffer, HM_XR_CHECK)
@@ -511,7 +513,7 @@ public:
     };
     // the companion to draw into in this texture's place, its texels decoded first from the rows when LOAD and it is
     // not live (a pass that loads what the surface holds); nullptr with *why
-    std::shared_ptr<XrTarget> xrTarget(Gpu& gpu, bool load, std::string* why) const;
+    std::shared_ptr<XrTarget> xrTarget(Gpu& gpu, bool load, std::string* why, bool allowUbwc = false) const;
     // the companion when it is live (holds newer texels than the rows), else nullptr
     std::shared_ptr<XrTarget> xrLive() const;
     // (redfin hm-int5) what a pass draws into and a draw samples in this texture's place: the companion itself, or, when

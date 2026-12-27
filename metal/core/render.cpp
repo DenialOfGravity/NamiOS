@@ -414,11 +414,41 @@ std::atomic<uint64_t> gXrEnc[5];   // (redfin hm-int5) CommandBuffer::xrEncodeSt
 // (redfin hm-int5) HM_XR_VERIFY=N (default 4): the first N GPU write-backs compared, at their buffer's completion, with
 // the processor's codes for the same texels (every 8th row): "xr: encode verify ..." (a later buffer that drew the
 // companion again before this completion makes a difference that is not the kernel's: said as such)
-void xrEncodeVerify(const XrDrawn& d) {
+// (GPU-57) Forward declarations for XR RB/UBWC eligibility helpers defined below.
+bool xrGpuOn();
+uint32_t xrGpuVerifyCount();
+bool xrRbOn();
+bool xrRbEncOn();
+const CompiledProgram* xrRbProgram();
+const CompiledProgram* xrRbEncProgram(bool wide);
+bool xrFitsTp2d(const Texture& src) {
+    if (src.buffer() == nullptr || src.compressed()) return false;
+    const uint8_t xr = src.info().xr;
+    const uint32_t bpp = src.info().bytesPerPixel;
+    if (xr == 0 || (bpp != 4 && bpp != 8)) return false;
+    const uint64_t srcOff = src.gpuAddress() - src.buffer()->gpuAddress();
+    auto fits = [](const Buffer& buf, uint64_t off, uint64_t pitch, uint32_t w, uint32_t h, uint32_t elemBpp) {
+        if (off % 64 != 0 || pitch % 64 != 0) return false;
+        const uint64_t rows = (uint64_t(h) + 3ull) & ~uint64_t(3);
+        return off + (rows - 1ull) * pitch + uint64_t(w) * elemBpp <= buf.length();
+    };
+    if (!fits(*src.buffer(), srcOff, src.bytesPerRow(), src.width(), src.height(), bpp)) return false;
+    if (xr >= 5) {
+        const Texture::SurfacePlane ap = src.secondPlane();
+        if (!fits(*src.buffer(), ap.offset, ap.rowBytes, src.width(), src.height(), 1u)) return false;
+    }
+    return true;
+}
+uint32_t xrEncodeVerifyCount() {
     static const uint32_t n = [] { const char* e = getenv("HM_XR_VERIFY"); return e != nullptr && e[0] ? uint32_t(atoi(e)) : 0u; }();
+    return n;
+}
+void xrEncodeVerify(const XrDrawn& d) {
+    const uint32_t n = xrEncodeVerifyCount();
     static std::atomic<uint32_t> done{0};
     if (n == 0 || done.load() >= n || done.fetch_add(1) >= n) return;
     const Texture& c = *d.target->tex;
+    if (c.compressed()) return;
     const Texture& t = *d.source;
     const uint8_t* comp = static_cast<const uint8_t*>(c.contents());
     const uint8_t* rows = static_cast<const uint8_t*>(t.contents());
@@ -591,10 +621,15 @@ bool CommandBuffer::xrRedirect(const RenderPass& given, RenderPass* out, const R
             srcRef = Texture::byResourceId(t->resourceId());
             gpuLoad = srcRef != nullptr;
         }
-        std::shared_ptr<Texture::XrTarget> x = t->xrTarget(queue_.gpu(), load == LoadAction::kLoad && !gpuLoad, why);
+        const bool allowUbwc = Texture::xrWriteBackMode() == 2 && xrRbEncOn() && xrEncodeVerifyCount() == 0 &&
+                               t->info().xr <= 4 && t->bytesPerRow() % 64 == 0 &&
+                               t->buffer() != nullptr && ((t->gpuAddress() - t->buffer()->gpuAddress()) % 64 == 0) &&
+                               xrRbEncProgram(t->info().bytesPerPixel == 8) != nullptr &&
+                               (load != LoadAction::kLoad || (gpuLoad && xrRbOn() && xrRbProgram() != nullptr && xrFitsTp2d(*t)));
+        std::shared_ptr<Texture::XrTarget> x = t->xrTarget(queue_.gpu(), load == LoadAction::kLoad && !gpuLoad, why, allowUbwc);
         if (x == nullptr) return false;
         if (gpuLoad && !x->live()) {
-            if (x->tex->width() == t->width() && x->tex->height() == t->height() && x->tex->bytesPerRow() % 8 == 0) {
+            if (x->tex->width() == t->width() && x->tex->height() == t->height() && (x->tex->compressed() || x->tex->bytesPerRow() % 8 == 0)) {
                 XrLate l;
                 l.source = std::move(srcRef);
                 l.copy = x->tex;
@@ -671,8 +706,9 @@ bool CommandBuffer::xrRedirectCompute(const Kernel& k, const Bindings& given, Bi
             if (sub == nullptr && t->surface() != 0 && xrLateOn()) {
                 bool decode = true;
                 Texture::XrReuseKey key;
-                std::shared_ptr<Texture> c = Texture::xrReuseMode() != 0 ? t->xrDecodeReuse(queue_.gpu(), &decode, &key, why)
-                                                                         : t->xrDecode(queue_.gpu(), why, false);
+                const bool ubwcCopy = xrGpuOn() && xrRbOn() && xrGpuVerifyCount() == 0 && xrRbProgram() != nullptr && xrFitsTp2d(*t);
+                std::shared_ptr<Texture> c = Texture::xrReuseMode() != 0 ? t->xrDecodeReuse(queue_.gpu(), &decode, &key, why, ubwcCopy)
+                                                                         : t->xrDecode(queue_.gpu(), why, false, ubwcCopy);
                 if (c == nullptr) return false;
                 if (Texture::xrReuseMode() == 0) Texture::xrReuseCount(0);
                 keepAlive(c);
@@ -1730,8 +1766,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
                     // (redfin xrreuse) HM_XR_REUSE: or the copy decoded last, drawn as it is while the surface has not moved
                     bool decode = true;
                     Texture::XrReuseKey key;
-                    std::shared_ptr<Texture> c = Texture::xrReuseMode() != 0 ? t->xrDecodeReuse(queue_.gpu(), &decode, &key, &why)
-                                                                             : t->xrDecode(queue_.gpu(), &why, false);
+                    const bool ubwcCopy = xrGpuOn() && xrRbOn() && xrGpuVerifyCount() == 0 && xrRbProgram() != nullptr && xrFitsTp2d(*t);
+                    std::shared_ptr<Texture> c = Texture::xrReuseMode() != 0 ? t->xrDecodeReuse(queue_.gpu(), &decode, &key, &why, ubwcCopy)
+                                                                             : t->xrDecode(queue_.gpu(), &why, false, ubwcCopy);
                     if (c == nullptr) return refuseWork("an extended-range texture: " + why);
                     if (Texture::xrReuseMode() == 0) Texture::xrReuseCount(0);   // (decodes counted either way)
                     if (!decode) {
@@ -2345,6 +2382,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         open_->cache = render::DrawCache{};   // (GPU-31) invalidate on rare deadfill take-back instead of copying 1.2KB every draw
         open_->groups.known = 0;
         open_->lastFetched = open_->df.lastFetched;
+        open_->fbDirtyColor = open_->df.fbDirtyColor;
         if (open_->gmem) {
             for (int i = 0; i < 4; i++) open_->area[i] = open_->df.area[i];
             open_->written = open_->df.written;
@@ -2585,12 +2623,42 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         };
         sbUpPtr = &sbUp;
     }
+    // (GPU-57) Exact attachment-level fbRead dirty tracking: a read-only attachment fetch (e.g. AegirPoster clouds
+    // reading [[color(1)]] while writing only color(0)) needs 1 barrier after color(1) was written, then 0 barriers
+    // and 0 FLUSH_PER_OVERLAP across consecutive draws that do not write color(1).
+    uint8_t fbReadMask = 0;
+    if (program.fs.fbRead != 0) {
+        for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
+            const uint8_t ft = program.fs.k.textures[i].fbTarget;
+            if (ft != 0 && ft <= kMaxColorOutputs) fbReadMask |= uint8_t(1u << (ft - 1u));
+        }
+        if (fbReadMask == 0) fbReadMask = 0xff;
+    }
+    const uint8_t drawColorMask = uint8_t(render::drawnAttachments(program, pass) & ((1u << kMaxColorOutputs) - 1u));
+    const bool selfFeedback = (fbReadMask & drawColorMask) != 0;
+    if (!gmem && !dual && joins && program.fs.fbRead != 0 && encodeOptions.fbReadBarrier && !selfFeedback &&
+        (fbReadMask & open_->fbDirtyColor) == 0) {
+        skipFbBarrier = true;
+        didFbBarrier = false;
+    }
+    bool ubwcFetched = false;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (((fbReadMask >> i) & 1u) == 0) continue;
+        const Texture* at = render::attachmentOf(pass, i).texture;
+        if (at != nullptr && at->compressed()) ubwcFetched = true;
+    }
+    const bool afterFetchArg = joins && (open_->lastFetched || render::fetchOrderMode() == 2) &&
+                               (selfFeedback || (fbReadMask & open_->fbDirtyColor) == 0);
+    const bool sysOrderedArg = program.fs.fbRead != 0 && encodeOptions.fbReadOrdered && !gmem && !dual &&
+                               render::fetchOrderMode() > 0 && !ubwcFetched;
+    const bool emittedSysBarrier = !gmem && !dual && program.fs.fbRead != 0 && encodeOptions.fbReadBarrier &&
+                                   !skipFbBarrier && (!sysOrderedArg || !afterFetchArg);
     bool encoded = false;
     {
         prof::Scope tEncode(prof::kDeferEncode);
         encoded = render::encodeInPass(direct ? stream_ : body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, compact ? 0 : table.gpuAddress(),
                                        compact ? nullptr : table.contents(), &why, encodeOptions, gmem ? &plan : nullptr,
-                                       joins && (open_->lastFetched || render::fetchOrderMode() == 2), cache, compact ? &taker : nullptr, groups,
+                                       afterFetchArg, cache, compact ? &taker : nullptr, groups,
                                        skipFbBarrier, lrzPtr, sbUpPtr);
     }
     if (direct) stream_.setFilter(nullptr);
@@ -2773,8 +2841,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
     for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
         if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
     }
+    const uint8_t preFbDirtyColor = open_->fbDirtyColor;
     open_->encoderEnded = false;
     open_->lastFetched = program.fs.fbRead != 0;
+    if (emittedSysBarrier) open_->fbDirtyColor = 0;
+    open_->fbDirtyColor |= drawColorMask;
     if (trackFetchDirty) {
         if (didFbBarrier) {
             open_->fetchDirtyFull = false;
@@ -2879,6 +2950,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         open_->df.start = cullStart;
         if (!direct) (open_->gmem ? open_->bodyRegs : open_->regs).mark();   // (ws-hm-int13: was open_->df.regs = open_->regs, the whole table copied every draw; HM_DRAW_DIRECT: marked before its writes)
         open_->df.lastFetched = open_->lastFetched;
+        open_->df.fbDirtyColor = preFbDirtyColor;
         for (int i = 0; i < 4; i++) open_->df.area[i] = preArea[i];
         open_->df.written = preWritten;
         open_->df.read = preRead;
@@ -3774,8 +3846,8 @@ std::shared_ptr<CommandBuffer> CommandBuffer::xrDecodeDeferred() {
             const uint32_t bpp = src.info().bytesPerPixel;
             const bool two = xr >= 5;
             const Texture::SurfacePlane ap = src.secondPlane();
-            if (xr == 0 || (bpp != 4 && bpp != 8) || src.bytesPerRow() % 4 != 0 || dst.bytesPerRow() % 8 != 0 || src.buffer() == nullptr ||
-                dst.buffer() == nullptr || dst.compressed() || src.compressed() || dst.width() < src.width() || dst.height() < src.height() ||
+            if (xr == 0 || (bpp != 4 && bpp != 8) || src.bytesPerRow() % 4 != 0 || (!dst.compressed() && dst.bytesPerRow() % 8 != 0) ||
+                src.buffer() == nullptr || dst.buffer() == nullptr || src.compressed() || dst.width() < src.width() || dst.height() < src.height() ||
                 (two && (ap.rowBytes < src.width() || ap.offset + uint64_t(ap.rowBytes) * src.height() > src.buffer()->length()))) {
                 gXrGpu[2]++;
                 continue;
@@ -3853,6 +3925,10 @@ std::shared_ptr<CommandBuffer> CommandBuffer::xrDecodeDeferred() {
                         }
                     }
                 }
+            }
+            if (dst.compressed()) {
+                gXrGpu[2]++;
+                continue;
             }
             if (pre == nullptr) {
                 pre = queue_.commandBuffer();
@@ -5128,6 +5204,7 @@ void CommandBuffer::retirePass() {
         p->df.cache = render::DrawCache{};
         p->df.groups = render::GroupKeys{};
         p->df.lastFetched = false;
+        p->df.fbDirtyColor = 0;
         p->df.area[0] = p->df.area[1] = ~0u;
         p->df.area[2] = p->df.area[3] = 0;
         p->df.written = p->df.read = p->df.fetches = 0;
@@ -5135,6 +5212,7 @@ void CommandBuffer::retirePass() {
         p->groups = render::GroupKeys{};
         p->cache = render::DrawCache{};
         p->lastFetched = false;
+        p->fbDirtyColor = 0;
         p->fetchDirtyFull = true;
         p->fetchDirtyCount = 0;
         p->dfWrites = 0;

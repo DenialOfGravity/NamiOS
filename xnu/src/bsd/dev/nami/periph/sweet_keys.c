@@ -75,7 +75,7 @@ static uint16_t keys_find_apid(uint16_t ppid, uint32_t count);
 #define KEYS_PDC_ENABLE  0x10u
 #define KEYS_PDC_CFG     (0x110u + 4u * KEYS_PDC_PIN)
 #define KEYS_PDC_HIGH    4u              /* level, active high */
-#define KEYS_IRQ_INTID   513u
+static uint32_t keys_irq_intid;
 #define KEYS_ACC_ENABLE  0x100u
 #define KEYS_IRQ_STATUS  0x104u
 #define KEYS_IRQ_CLEAR   0x108u
@@ -180,7 +180,7 @@ keys_src_arm(int src)
 static void
 keys_irq(__unused void *arg)
 {
-	sweet_spi_mask(KEYS_IRQ_INTID, true);
+	sweet_spi_mask(keys_irq_intid, true);
 	keys_irqs++;
 	__atomic_store_n(&keys_irq_flag, 1u, __ATOMIC_RELEASE);
 	thread_wakeup(&keys_sleep_chan);
@@ -238,7 +238,9 @@ keys_irq_service(void)
 			}
 		}
 	}
-	sweet_spi_mask(KEYS_IRQ_INTID, !keys_irq_live);
+	if (keys_irq_intid != 0) {
+		sweet_spi_mask(keys_irq_intid, !keys_irq_live);
+	}
 	if (plug) {
 		(void)sweet_power_external_refresh();
 	}
@@ -280,13 +282,17 @@ keys_irq_init(void)
 		printf("SWEET KEYS: irq: %s, polling only\n", keys_irq_want ? "KPDPWR did not arm" : "off (sweetkeysirq=0)");
 		return;
 	}
+	if (!nami_soc_irq(NAMI_IRQ_PMIC, &keys_irq_intid)) {
+		printf("SWEET KEYS: missing pmic board IRQ, polling only\n");
+		return;
+	}
 	keys_src[KSRC_PWR].live = true;
 	keys_src[KSRC_USBIN].live = keys_src_arm(KSRC_USBIN);
 	keys_wr(keys_pdc, KEYS_PDC_CFG, (cfg & ~7u) | KEYS_PDC_HIGH);
 	keys_wr(keys_pdc, KEYS_PDC_ENABLE, en | (1u << KEYS_PDC_PIN));
-	keys_irq_live = sweet_spi_attach(KEYS_IRQ_INTID, false, keys_irq, NULL);
+	keys_irq_live = sweet_spi_attach(keys_irq_intid, false, keys_irq, NULL);
 	printf("SWEET KEYS: irq: %s intid %u, usbin %d, pdc cfg %#x enable %#x\n", keys_irq_live ? "live" : "NO SPI",
-	    KEYS_IRQ_INTID, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG), keys_rd(keys_pdc, KEYS_PDC_ENABLE));
+	    keys_irq_intid, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG), keys_rd(keys_pdc, KEYS_PDC_ENABLE));
 }
 
 /*
@@ -362,8 +368,8 @@ bool sweet_keys_syssleep_arm(void);
 bool
 sweet_keys_syssleep_arm(void)
 {
-	if (keys_irq_live) {
-		sweet_spi_mask(KEYS_IRQ_INTID, false);
+	if (keys_irq_live && keys_irq_intid != 0) {
+		sweet_spi_mask(keys_irq_intid, false);
 	}
 	return keys_irq_live;
 }

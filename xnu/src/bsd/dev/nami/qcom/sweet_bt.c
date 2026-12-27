@@ -2229,4 +2229,15 @@ sweet_bt_start(void)
 		bt_ready_state = -1;
 	}
 }
+
+#include "nami_startup.h"
+static void
+sweet_bt_autostart(void)
+{
+	extern bool sweet_btbridge_kernel_on(void);
+	if (sweet_btbridge_kernel_on()) {
+		sweet_bt_start();
+	}
+}
+NAMI_STARTUP_ENTRY(155, "bt", sweet_bt_autostart);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

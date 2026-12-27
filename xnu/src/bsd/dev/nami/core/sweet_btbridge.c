@@ -42,7 +42,6 @@ void sweet_btbridge_init(void);
 int sweet_btbridge_from_host(uint8_t *buf, unsigned cap, unsigned *n);
 void sweet_btbridge_to_host(const uint8_t *buf, unsigned len);
 bool sweet_btbridge_kernel_on(void);
-extern void sweet_bt_start(void);
 static void br_ctl_drain(void);
 static void br_ctl_init(void);
 static void br_sk_ctl_init(void);
@@ -417,9 +416,6 @@ sweet_btbridge_init(void)
 	if (!(on & 2)) {
 		br_ctl_init();
 		br_sk_ctl_init();
-	}
-	if (br_kernel_mode) {
-		sweet_bt_start();
 	}
 }
 

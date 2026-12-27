@@ -150,6 +150,7 @@ bsd/dev/nami/qcom/sweet_llcc.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_mem.c			standard
 bsd/dev/nami/qcom/sweet_pmu.c			optional config_nami_drivers
 bsd/dev/nami/qcom/sweet_fb_sysctl.c		optional config_nami_drivers
+bsd/dev/nami/periph/nami_panel_s6e3hc2.c	optional config_nami_drivers
 bsd/dev/nami/periph/sweet_sects.c			optional config_nami_drivers
 bsd/dev/nami/periph/sweet_keys.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_vfs_compat.c		standard

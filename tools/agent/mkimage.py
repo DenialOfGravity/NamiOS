@@ -470,8 +470,8 @@ def main():
         if '--header_version' not in margs or margs[margs.index('--header_version') + 1] != '3':
             die(f'!{base}: not a boot image v3 ({args_text.strip()[:300]})')
         bpay = open(os.path.join(u, 'ramdisk'), 'rb').read()
-        if bpay[:8] != b'SWEETXNU':
-            die(f'!{base}: the ramdisk is not a SWEETXNU payload')
+        if bpay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
+            die(f'!{base}: the ramdisk is not a NAMI/SWEETXNU payload')
         adt_off, adt_size = struct.unpack_from('<2Q', bpay, 0x20)
         adt = bpay[adt_off:adt_off + adt_size]
         if b'RAMDisk' in adt:
@@ -516,7 +516,7 @@ def main():
             cl = bcl
         rtcoff, rtc_src = rtc_offset()
         if rtcoff is not None:
-            cl = ' '.join([w for w in cl.split() if not w.startswith('sweetrtcoff=')] + [f'sweetrtcoff={rtcoff}'])
+            cl = ' '.join([w for w in cl.split() if not w.startswith(('sweetrtcoff=', 'namirtcoff='))] + [f'sweetrtcoff={rtcoff}'])
         rtc_note = f'sweetrtcoff    {rtcoff} (from {rtc_src})' if rtcoff is not None else f'sweetrtcoff    none ({rtc_src})'
         if len(cl.encode()) >= BOOT_LINE_LENGTH - 16:
             die(f'cmdline {len(cl.encode())} bytes: at most {BOOT_LINE_LENGTH - 17}')
@@ -531,7 +531,7 @@ def main():
         log = run([sys.executable, mkpayload, kern, os.path.join(t, 'adt.bin'), pay, '--cmdline', cl], env=env)
         open(os.path.join(tmp_out, 'mkpayload.log'), 'w').write(log)
         npay = open(pay, 'rb').read()
-        if npay[:8] != b'SWEETXNU':
+        if npay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
             die('!mkpayload output is not a payload')
         if (ring_va, total_va) != (0, 0):
             print(f'mkimage: note: {base} had ramlog VAs {ring_va:#x} {total_va:#x}; this image has 0 (nm stub)')

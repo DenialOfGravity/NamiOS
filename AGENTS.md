@@ -107,10 +107,12 @@ yourself after a kernel build to catch violations early. It fails only on uses n
 has to stay, for example in a hot path, add its line with a "# why".
 
 **Old names that are still right** (do not "fix" them, and do not copy them into new names):
-- existing source files and C symbols (`sweet_gpu.c`, `SweetSurface.cpp`, `phone/sweetctl/sweetctl.c`, `sweet_*()`), klog tags
-  (`SWEET ...`, `HakiosMetal[...]`, which tools parse), boot-args (`sweetmtl=`, `sweetdsc=`), shims (`sweet_*_shim.dylib`), the
-  tools `sweetmon`, `sweettrace` and `sweetstate`, and the phone folder `/var/local/sweetctl/`;
-- `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class, until `SYS-04` merges: its video plug-ins read them;
+- internal C symbols (`sweet_*()`) in existing drivers, klog tags (`SWEET ...`, `HakiosMetal[...]`, which tools parse),
+  legacy boot-arg aliases (`sweetmtl=`, `sweetdsc=`; `nami*=` is also accepted), on-phone userland shims
+  (`sweet_*_shim.dylib`), the on-phone tools `sweetmon`, `sweettrace` and `sweetstate`, and the phone folder
+  `/var/local/sweetctl/`;
+- `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class symbol (inside `NamiVenus.cpp`), until
+  `SYS-04` merges: its video plug-ins read them;
 - the Metal core's `hakios-metal` library, `HAKIOS_METAL_*` and `HM_*` settings, and attribution in `CREDITS.md` and `metal/NOTICE`;
 - this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`, `~/wt27/`, `pa27`,
   `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.

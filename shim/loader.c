@@ -57,18 +57,18 @@ _Static_assert(sizeof(struct boot_args) == 736, "boot_args layout");
 #define BOOTFLAG_QUIET	(1UL << 40)	/* kBootFlagsSweetQuiet, pexpert/arm64/boot.h */
 
 /*
- * The shim's log for XNU (bsd/dev/nami/core/sweet_shimlog.c): the last SHIMLOG_SIZE bytes
+ * The shim's log for XNU (bsd/dev/nami/core/nami_shimlog.c): the last SHIMLOG_SIZE bytes
  * below topOfKernelData, which XNU never gives to the VM. A kernel that does not
  * know it wastes 64 KB; a kernel booted by an older shim finds no magic there.
  */
 #define SHIMLOG_SIZE	0x10000UL
 struct shimlog {
-	char magic[8];			/* "SWEETSHL" */
+	char magic[8];			/* "SWEETSHL" / "NAMISHL\0" */
 	uint32_t version, len;		/* 1; bytes of text that follow */
 	uint64_t t_enter, t_jump;	/* cntpct */
 	char text[];
 };
-_Static_assert(sizeof(struct shimlog) == 32, "bsd/dev/nami/core/sweet_shimlog.c layout");
+_Static_assert(sizeof(struct shimlog) == 32, "bsd/dev/nami/core/nami_shimlog.c layout");
 
 /*
  * ABL's live Linux FDT handed to XNU (bsd/dev/nami/core/nami_fdt.{c,h}): copied right
@@ -106,10 +106,24 @@ typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 static uintptr_t found_pa;
 
+static int is_payload_magic(const volatile char *m)
+{
+	char c = m[0];
+	return (c == 'S' && magic_ok(m, "SWEETXNU")) ||
+	       (c == 'N' && magic_ok(m, "NAMIXNU\0"));
+}
+
+static int is_trailer_magic(const volatile char *m)
+{
+	char c = m[0];
+	return (c == 'S' && magic_ok(m, "SWEETEND")) ||
+	       (c == 'N' && magic_ok(m, "NAMIEND\0"));
+}
+
 static uintptr_t find_by_trailer(uint64_t rd_start, uint64_t rd_end)
 {
 	for (uintptr_t a = rd_end - 16; a >= rd_start && rd_end - a <= TRAILER_SLACK; a--) {
-		if (*(volatile const char *)a != 'S' || !magic_ok((const char *)a, "SWEETEND"))
+		if (!is_trailer_magic((const volatile char *)a))
 			continue;
 		uint64_t size = 0;
 		for (int i = 7; i >= 0; i--)
@@ -117,7 +131,7 @@ static uintptr_t find_by_trailer(uint64_t rd_start, uint64_t rd_end)
 		if (size < 16 || size > a + 16 - rd_start)
 			return 0;
 		uintptr_t start = a + 16 - size;
-		return magic_ok((const char *)start, "SWEETXNU") ? start : 0;
+		return is_payload_magic((const volatile char *)start) ? start : 0;
 	}
 	return 0;
 }
@@ -134,7 +148,7 @@ static uintptr_t find_payload(uintptr_t dtb)
 	found_pa = find_by_trailer(rd_start, rd_end);
 	int scanned = !found_pa;
 	for (uintptr_t a = rd_start; !found_pa && a + 8 <= rd_end; a++)
-		if (*(volatile const char *)a == 'S' && magic_ok((const char *)a, "SWEETXNU"))
+		if (is_payload_magic((const volatile char *)a))
 			found_pa = a;
 	log_printf("loader: payload at %lx (initrd +%lx) by %s, at %lu ms\n", found_pa,
 		   found_pa ? found_pa - rd_start : 0, scanned ? "scan" : "trailer", ms_now());

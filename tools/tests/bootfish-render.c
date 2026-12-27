@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
-#include "../../xnu/src/bsd/dev/nami/core/sweet_bootfish_art.h"
+#include "../../xnu/src/bsd/dev/nami/core/nami_bootfish_art.h"
 #include "../../shim/font.h"
 
 static uint64_t fnv1a_64(const uint8_t *data, size_t len)
@@ -55,15 +55,16 @@ static int render_legacy_redfin(const char *outdir)
 	for (size_t i = 0; i < 1080UL * 2340UL; i++)
 		fb[i] = 0xff000000U;
 	const struct nami_bootfish_spec *redfin = nami_bootfish_find_by_id("redfin");
-	int at[BOOTFISH_CELLS] = { 0 };
-	for (int n = 0; n < 2 * BOOTFISH_FRAMES; n++) {
-		for (int i = 0; i < BOOTFISH_CELLS; i++) {
-			int to = redfin->dy[n % BOOTFISH_FRAMES][i];
-			bootfish_cell(fb, 1080, i, at[i], to);
+	struct nami_bootfish_layout lay = nami_bootfish_compute_layout(1080, 2340, redfin->len);
+	int at[NAMI_BOOTFISH_MAX_CELLS] = { 0 };
+	for (int n = 0; n < 2 * NAMI_BOOTFISH_FRAMES; n++) {
+		for (int i = 0; i < (int)redfin->len; i++) {
+			int to = redfin->dy[n % NAMI_BOOTFISH_FRAMES][i];
+			nami_bootfish_draw_cell(fb, 1080, 1080, 2340, redfin, &lay, i, at[i], to, 0);
 			at[i] = to;
 		}
 		char name[512];
-		snprintf(name, sizeof(name), "%s/frame%d.ppm", outdir, n % BOOTFISH_FRAMES);
+		snprintf(name, sizeof(name), "%s/frame%d.ppm", outdir, n % NAMI_BOOTFISH_FRAMES);
 		write_ppm_crop(name, fb, 1080, 2340, 900, 1300);
 	}
 	free(fb);

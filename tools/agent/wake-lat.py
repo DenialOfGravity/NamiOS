@@ -9,7 +9,7 @@ summary (A/B of nami.sched.idle).
 import argparse, bisect, collections, importlib.util, os
 
 here = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location('st', os.path.join(here, 'sweet-trace.py'))
+spec = importlib.util.spec_from_file_location('st', os.path.join(here, 'nami-trace.py'))
 st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
 EDGES = [0.05, 0.2, 0.5, 1, 2, 5, 10, 30, 100, 1e9]

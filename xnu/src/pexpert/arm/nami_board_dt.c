@@ -719,6 +719,39 @@ nami_board_default_bootargs(void)
 	return nami_dt_defaults;
 }
 
+/*
+ * Map a boot-arg between its legacy "sweet<tail>" and NamiOS "nami<tail>"
+ * spellings so both forms work interchangeably on the boot cmdline and in
+ * device.toml defaults (SYS-30). Dotted names like "nami.nodefaults" have no
+ * alias.
+ */
+const char *
+nami_bootarg_alias(const char *arg_string, char *buf, size_t buflen)
+{
+	if (arg_string == NULL || buf == NULL || buflen < 6) {
+		return NULL;
+	}
+	const char *prefix = NULL;
+	const char *tail = NULL;
+	if (strncmp(arg_string, "sweet", 5) == 0 && arg_string[5] != '\0') {
+		prefix = "nami";
+		tail = arg_string + 5;
+	} else if (strncmp(arg_string, "nami", 4) == 0 && arg_string[4] != '\0' && arg_string[4] != '.') {
+		prefix = "sweet";
+		tail = arg_string + 4;
+	} else {
+		return NULL;
+	}
+	size_t plen = strlen(prefix);
+	size_t tlen = strlen(tail);
+	if (plen + tlen + 1 > buflen) {
+		return NULL;
+	}
+	memcpy(buf, prefix, plen);
+	memcpy(buf + plen, tail, tlen + 1);
+	return buf;
+}
+
 const char *
 nami_board_source(void)
 {

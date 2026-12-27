@@ -7,7 +7,7 @@
  * Layering: lives in bsd/dev/nami/core/ and uses only generic nami_fdt_*
  * primitives. Zero SoC-specific addresses or Qualcomm assumptions.
  */
-#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -389,4 +389,4 @@ nami_cpu_topo_format(const struct nami_cpu_topo *fdt_topo,
 	return at;
 }
 
-#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */
+#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

@@ -7,33 +7,33 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
 iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
 
 # SWEET (Pixel 5 SM7250) core boot drivers
-iokit/Kernel/arm/nami/SweetPlatformExpert.cpp				optional iokitcpp
-iokit/Kernel/arm/nami/SweetCPU.cpp						optional iokitcpp
-iokit/Kernel/arm/nami/SweetEntitlements.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetAMFI.cpp						optional iokitcpp
-iokit/Kernel/arm/nami/SweetKeyStore.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetFPKext.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetWatchdog.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetSurface.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetSurfaceCoh.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/qcom/SweetAccelerator.cpp				optional iokitcpp config_nami_drivers
-iokit/Kernel/arm/nami/qcom/SweetM2Scaler.cpp				optional iokitcpp config_nami_drivers
+iokit/Kernel/arm/nami/NamiPlatformExpert.cpp				optional iokitcpp
+iokit/Kernel/arm/nami/NamiCPU.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/NamiEntitlements.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiAMFI.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/NamiKeyStore.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiFPKext.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiWatchdog.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiSurface.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiSurfaceCoh.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/qcom/NamiAccelerator.cpp				optional iokitcpp config_nami_drivers
+iokit/Kernel/arm/nami/qcom/NamiM2Scaler.cpp				optional iokitcpp config_nami_drivers
 iokit/Kernel/arm/hid/SweetHID.cpp					optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDEvent.cpp					optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp				optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp			optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDResource.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/qcom/SweetFramebuffer.cpp				optional iokitcpp config_nami_drivers
-iokit/Kernel/arm/nami/SweetBattery.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetBatteryPack.cpp				optional iokitcpp
+iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp				optional iokitcpp config_nami_drivers
+iokit/Kernel/arm/nami/NamiBattery.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiBatteryPack.cpp				optional iokitcpp
 iokit/Kernel/arm/nami/RedwoodWLAN.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/MiniIONetworkStack.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetBTNub.cpp						optional iokitcpp
-iokit/Kernel/arm/nami/SweetAudio2.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetABP.cpp						optional iokitcpp
-iokit/Kernel/arm/nami/SweetNFC.cpp						optional iokitcpp
-iokit/Kernel/arm/nami/SweetMesa.cpp						optional iokitcpp
-iokit/Kernel/arm/nami/SweetACM.cpp						optional iokitcpp
-iokit/Kernel/arm/nami/SweetVideoMMU.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/qcom/SweetVenus.cpp					optional iokitcpp config_nami_drivers
+iokit/Kernel/arm/nami/NamiBTNub.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/NamiAudio2.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiABP.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/NamiNFC.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/NamiMesa.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/NamiACM.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/NamiVideoMMU.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/qcom/NamiVenus.cpp					optional iokitcpp config_nami_drivers
 

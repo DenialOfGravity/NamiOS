@@ -30,8 +30,8 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
-#include "SweetDisplayMask.h"
-#include "SweetTrace.h"   /* 0994 */
+#include "NamiDisplayMask.h"
+#include "NamiTrace.h"   /* 0994 */
 #include "nami_display.h"
 #include "nami_gpu.h"
 #include "nami_sensors.h"

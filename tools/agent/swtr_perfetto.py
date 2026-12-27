@@ -2,7 +2,7 @@
 """swtr_perfetto.py TRACE.swtr OUT.json [--procs NAME,...] [--from MS] [--to MS]
 
 One timeline of a sweettrace recording for ui.perfetto.dev (or chrome://tracing): open OUT.json there.
-Also reachable as `sweet-trace.py TRACE --perfetto OUT.json`.
+Also reachable as `nami-trace.py TRACE --perfetto OUT.json`.
 
 Tracks:
   - every thread (grouped by process): when it was on a CPU ("running"); our driver calls with START/END
@@ -19,7 +19,7 @@ hakios-metal events (class 0x21 subclass 0xA6, HM_PERF) appear only when the tra
 import argparse, collections, importlib.util, json, os, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'sweet-trace.py'))
+_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'nami-trace.py'))
 st = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(st)
 
@@ -128,7 +128,7 @@ def export(T, out, procs=None, t_from=None, t_to=None):
     for tid in list(run_start):
         run_end(tid, min(T.end_abs, hi))
 
-    # GPU clock -> mach time (same calibration as sweet-trace.py)
+    # GPU clock -> mach time (same calibration as nami-trace.py)
     cal = [(e[3], (e[4] + e[5]) / 2) for e in sw['GPU_CAL'] if e[3]]
     if not cal:     # no kernel GPU_CAL pairs: use hakios-metal's own (HM_CAL: GPU ticks, mach_absolute_time)
         cal = [(e[2], e[3]) for e in hm['HM_CAL'] if e[2] and e[3]]

@@ -13,7 +13,7 @@
  * are active in PE_init_platform(FALSE) during nami_board_init_dt(), well
  * before STARTUP(TUNABLES).
  */
-#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI)
 
 #ifdef KERNEL
 #include <string.h>
@@ -1049,4 +1049,4 @@ nami_qcom_fdt_register(void)
 NAMI_FDT_EARLY_RESOLVER("qcom", nami_qcom_fdt_register);
 #endif
 
-#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */
+#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

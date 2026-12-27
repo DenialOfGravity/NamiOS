@@ -8,7 +8,7 @@
  * sends are queued too (dropped when the queue is full). What wland writes back wakes the waiter, or goes to
  * en0 (received frames) and the link hook. When wland closes the device the link is down and waiters fail.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -646,4 +646,4 @@ flame_wlan_init(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(70, "flame_wlan", flame_wlan_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

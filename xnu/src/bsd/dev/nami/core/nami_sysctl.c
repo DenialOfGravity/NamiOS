@@ -4,7 +4,7 @@
  * All NamiOS kernel controls live under `nami.<subsys>.*` rather than cluttering
  * Apple's flat `kern.*` namespace.
  */
-#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include "nami_sysctl.h"

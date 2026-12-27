@@ -3124,7 +3124,7 @@ ios_mode_bayer(const struct tab_mode *m)
 static inline bool
 ios_want_ife_for_mode(uint32_t mode_n, const struct tab_mode *m)
 {
-	return nami_ife_enabled() && ios_fmt_want == NAMI_CAM_FMT_NV12 &&
+	return ios_fmt_want == NAMI_CAM_FMT_NV12 &&
 	    mode_n < 32u && ((ios_fmt_modes & (1u << mode_n)) != 0) &&
 	    (m->width & 1u) == 0 && (m->height & 1u) == 0;
 }

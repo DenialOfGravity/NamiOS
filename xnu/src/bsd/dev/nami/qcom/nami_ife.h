@@ -31,9 +31,6 @@ struct nami_ife_params {
 	bool            lsc_dirty;
 };
 
-/* Runtime knobs (sysctls in nami_ife.c) */
-extern int nami_ife_enabled(void);
-
 /* Reset per-opening colour parameters to neutral defaults (sRGB gamma, identity CCM, 1x WB) */
 void nami_ife_params_init(struct nami_ife_params *p);
 void nami_ife_gamma_default(uint16_t out[NAMI_IFE_GAMMA_KNOTS]);

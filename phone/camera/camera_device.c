@@ -3839,7 +3839,7 @@ sensor_exposure(const struct isp *isp, const struct redwood_camera_frame *f)
 
 /*
  * ws-cam-ife: /private/var/local/camera-ife (looked for at each opening of the kernel's camera): the back camera's moving
- * picture from the kernel's IFE pixel path (nami.cam.ife = 1): FORMAT NV12 is asked for and the
+ * picture from the kernel's IFE pixel path (sysctl nami.cam.ife = 1, default 0, or this file): FORMAT NV12 is asked for and the
  * binned mode (camera-binned's, else 8) streams; the hardware demosaics, white balances (the gains AWB sends each
  * frame, with the processor's digital gain), applies the colour matrix (the tuning's, sent when it moves) and the gamma
  * (sRGB's, sent once), and the plug-in only crops and scales the NV12 into the graph's buffers. AE, AWB and AF measure

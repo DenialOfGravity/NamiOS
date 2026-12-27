@@ -237,19 +237,11 @@
 #define BUS_IRQ1_WM4_DONE       (1u << WM_FULL_C)
 
 /* ---- Runtime sysctls ---- */
-static int nami_ife_en = 0;     /* also read by the camera library: 1 = it asks for NV12 frames, 0 = RAW10 as before */
+/* No on/off switch here: nami.cam.ife (core/nami_flags.c) tells the camera library to ask for NV12, and asking is the switch */
 static int nami_ife_dbg = 0;
 
-SYSCTL_INT(_nami_cam, OID_AUTO, ife, CTLFLAG_RW | CTLFLAG_LOCKED, &nami_ife_en, 0,
-    "SYS-04: rear camera preview through the IFE0 hardware pixel path as NV12 (0 = IFE-lite RAW10)");
 SYSCTL_INT(_nami_cam, OID_AUTO, ife_dbg, CTLFLAG_RW | CTLFLAG_LOCKED, &nami_ife_dbg, 0,
     "SYS-04: verbose IFE0 pixel path log");
-
-int
-nami_ife_enabled(void)
-{
-	return nami_ife_en != 0;
-}
 
 /* ---- Local MMIO helpers ---- */
 static inline uint32_t

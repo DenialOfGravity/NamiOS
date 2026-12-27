@@ -3,22 +3,6 @@
 # decision: add it by hand with a "# why" behind it.
 
 # call
-call core/redwood_apple80211 _sweet_wlan_ap_create (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_delete (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_enabled (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_get_sta_ie (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_get_state (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_get_stations (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_install_key (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_set_ies (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_sta_authorize (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_sta_kick (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_start (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ap_stop (sweet_wlan)
-call core/redwood_apple80211 _sweet_wlan_ps_state (sweet_wlan)
-call core/redwood_net _sweet_wlan_ap_create (sweet_wlan)
-call core/redwood_net _sweet_wlan_ap_enabled (sweet_wlan)
-call core/redwood_net _sweet_wlan_ap_tx_ether (sweet_wlan)
 call core/sweet_poke _sweet_gpu_irq_cmd (sweet_gpu)
 
 # kpi

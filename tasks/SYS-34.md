@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | SYS-34/antigravity |
 | Branch | `task/SYS-34` (worktree `~/wt27/SYS-34`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (splits monolithic `qcom-sm7250.kext` + `periph-redfin.kext` into ~7 Qualcomm IP subsystem kexts and ~8 individual peripheral-IC kexts, and removes all 20 `qcom -> periph` hard symbol links so any board peripheral or optional SoC subsystem can be swapped or omitted without recompiling — true Hackintosh-style mix-and-match for sibling Android phones and instant bring-up bisecting) / 3/5 |
@@ -137,3 +137,4 @@ This limits cross-device reuse and bring-up bisecting:
 - Never flash the boot slot, push to GitHub, or publish a GitHub Release without explicit owner approval.
 
 ## Result log
+- 2026-12-27 19:18 SYS-34/antigravity [r27-pwr27-userdata (D881C646)]: audit done: read kernel L17/L19/L20/L22/L23/L24, build L4/L10/L11/L12/L13/L14/L15, tooling L71/L72/L73/L74; mapped full 15-kext llvm-nm symbol graph (20 qcom->periph imports, 1 periph->periph, 4 periph/cam->adsp_fw, plus geniuart/vmmu/llcc/gpu-pm/sensors cross-subsystem edges); next: decouple boundaries via core/ NAMI_ABI_HEADER ops

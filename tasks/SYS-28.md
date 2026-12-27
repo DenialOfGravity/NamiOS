@@ -155,3 +155,4 @@ still hardcode Pixel 5 (`redfin` / SM7250) hardware and geometry:
 - Flashing the boot slot is NOT part of this task (RAM-boot only via `pa27`).
 
 ## Result log
+- 2026-12-27 14:06 SYS-28/antigravity [r27-sys27-1 (E080CC00)]: audited shim, bootfish, mkadt, and Pixel 5 DTS (read kernel L7/L8/L9/L12/L13/L15/L16/L17/L18, build L11/L12/L13, display L41); captured pre-SYS-28 bootfish golden PPMs / next: Step 1 freestanding FDT discovery + cntfrq_el0 timing

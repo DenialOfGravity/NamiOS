@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/GPU-48` (worktree `~/wt27/GPU-48`): fixes for `B1`-`B8` written 2026-12-25, merged with NamiOS `main` 2026-12-27 (`e9e019ca`). Host tests pass; the kernel is not built, nothing booted |
 | Priority | tier 1 of 4 |
@@ -77,3 +77,4 @@ Eliminate all 8 kernel GPU, SMMU permission, and CPU/GPU coherency races (`B1`â€
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Bugs `B1`â€“`B8`).
 - 2026-12-27 (GPU-49/claude): branch merged with NamiOS `main` (`e9e019ca`), names aligned; state of the branch written down. Not built, not booted.
+- 2026-12-27 01:59 GPU-48/antigravity [r27-gpu48-1 (AE1C51AF)]: Read learnings hmetal L30 L98-L100, perf L5-L6 L20 L49 L65-L66, stability L6-L8, surface L8-L10, ios16/gpu L7. Rebased task/GPU-48 cleanly onto main (083d1093, including GPU-57 and SYS-12 step 1) as 1aa8f875; replaced unexported _disable/_enable_preemption in sweet_gpu.c with Libkern-exported ml_set_interrupts_enabled so tools/layer-audit.py --check passes (0 new violations). Host transport tests 22/22, xnu-diff-audit and validate-repo pass. Built and RAM-booted r27-gpu48-1 (kern.uuid AE1C51AF-C07C-3EC0-AB2B-6A70F0F1EF74, 0 panics, 0 CRASH, 0 GPU/SMMU faults; driver-verified: nami.gpu.surf_coh=2 active with 37 cleans/9 invalidates/0 waits, GPU-57 dcvs_adapt=1 and bg_poster_pace_ms=0 live, backboardd/SpringBoard/PosterBoard/MercuryPosterExt up, Wi-Fi HTTP 200). Left r27-gpu48-1 RAM-running (undo: reboot to flashed r27-pwr27-1 or pa27 boot r27-gpu57-1). Next: deploy GPU-48 NamiMetal.bundle (B4/B7), run B1/B2/B5/B6 stress tests, and UBWC-off panel visual check. [no new learnings: Rebase, layer-audit KPI fix (ml_set_interrupts_enabled), and initial kernel boot only; no new iOS 27 subsystem mechanism discovered.]

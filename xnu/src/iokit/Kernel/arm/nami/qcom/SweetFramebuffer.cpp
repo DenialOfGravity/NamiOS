@@ -10549,8 +10549,8 @@ sweet_scan_auto(AppleCLCD *fb, const uint8_t *rec)
 	bool slot = s->scanSlot != 0 && s->width == lw && s->height == lh;
 	uint32_t sid = s->id, n = s->scanSlot;
 	s->release();
-	uint8_t armed_exp = 1;
-	if (!slot || !__atomic_compare_exchange_n(&sweet_scan_auto_armed, &armed_exp, 0, false,
+	bool armed_exp = true;
+	if (!slot || !__atomic_compare_exchange_n(&sweet_scan_auto_armed, &armed_exp, false, false,
 	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 		return;
 	}

@@ -47,6 +47,8 @@ void nami_board_init_dt(void);
 bool nami_soc_pa(nami_pa_id_t id, uint64_t *out_pa);
 bool nami_soc_irq(nami_irq_id_t id, uint32_t *out_intid);
 bool nami_soc_stream(nami_stream_id_t id, uint32_t *out_sid, uint32_t *out_mask);
+bool nami_board_boot_video(uint64_t *out_pa, uint32_t *out_width, uint32_t *out_height, uint32_t *out_stride);
+bool nami_board_dram(uint64_t *out_phys_base, uint64_t *out_mem_size);
 
 /*
  * Audio DSP addresses carry the low 4 bits of the audio SMMU stream ID at bit 32

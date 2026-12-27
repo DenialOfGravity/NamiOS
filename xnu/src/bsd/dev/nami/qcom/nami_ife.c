@@ -167,8 +167,62 @@
 #define IFE_DEMOSAIC_INTERP     0x071cu /* 2 regs */
 #define IFE_CC_BASE             0x0760u /* 13 regs */
 #define IFE_GAMMA_CFG           0x0798u /* 1 reg: bank bits [0]=R, [1]=G, [2]=B */
-#define IFE_MNDS_FULL_Y         0x09acu /* 11 regs */
-#define IFE_MNDS_FULL_C         0x09d8u /* 11 regs */
+#define IFE_MNDS_FD_Y           0x09acu /* 11 regs: Face-Detect Luma (not Full!) */
+#define IFE_MNDS_FD_C           0x09d8u /* 11 regs: Face-Detect Chroma */
+#define IFE_MNDS_FULL_Y         0x0a3cu /* 11 regs: Video (Full) Luma -> WM3 */
+#define IFE_MNDS_FULL_C         0x0a68u /* 11 regs: Video (Full) Chroma -> WM4 */
+
+/*
+ * Hardware-versioned IFE register map (SM7250 Titan 175 vfe175_130).
+ * Sibling Snapdragon Titan 17x chips (SM7150/SM8150) can add an entry keyed
+ * by VFE_HW_VERSION without touching the programming logic.
+ */
+struct nami_ife_hw_regs {
+	const char     *name;
+	uint32_t        hw_ver_mask;
+	uint32_t        hw_ver_val;
+	uint32_t        mnds_full_y;
+	uint32_t        mnds_full_c;
+	uint32_t        full_y_rcc_en;
+	uint32_t        full_y_clamp;
+	uint32_t        full_y_round;
+	uint32_t        full_c_rcc_en;
+	uint32_t        full_c_clamp;
+	uint32_t        full_c_round;
+	uint32_t        cst_base;
+	uint32_t        wm_full_y;
+	uint32_t        wm_full_c;
+};
+
+static const struct nami_ife_hw_regs ife_hw_table[] = {
+	{
+		.name          = "vfe175_130",
+		.hw_ver_mask   = 0xfff00000u,
+		.hw_ver_val    = 0x17500000u,
+		.mnds_full_y   = IFE_MNDS_FULL_Y,
+		.mnds_full_c   = IFE_MNDS_FULL_C,
+		.full_y_rcc_en = 0x0e0cu,
+		.full_y_clamp  = 0x0e18u,
+		.full_y_round  = 0x0e1cu,
+		.full_c_rcc_en = 0x0e2cu,
+		.full_c_clamp  = 0x0e38u,
+		.full_c_round  = 0x0e3cu,
+		.cst_base      = 0x0f30u,
+		.wm_full_y     = 3u,
+		.wm_full_c     = 4u,
+	},
+};
+
+static const struct nami_ife_hw_regs *
+ife_lookup_hw(uint32_t hw_ver)
+{
+	for (unsigned i = 0; i < sizeof(ife_hw_table) / sizeof(ife_hw_table[0]); i++) {
+		if ((hw_ver & ife_hw_table[i].hw_ver_mask) == ife_hw_table[i].hw_ver_val) {
+			return &ife_hw_table[i];
+		}
+	}
+	return &ife_hw_table[0];
+}
 
 #define IFE_DMI_CFG             0x0c24u
 #define IFE_DMI_ADDR            0x0c28u
@@ -279,6 +333,7 @@ static struct {
 	vm_offset_t     camcc;
 	vm_offset_t     csid0;
 	vm_offset_t     ife0;
+	const struct nami_ife_hw_regs *hw;
 	uint32_t        pll3_old;
 	uint32_t        rcg_ife0_old;
 	uint32_t        rcg_csid0_old;
@@ -735,29 +790,36 @@ static void
 ife0_write_mnds_plane(uint32_t base, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h)
 {
 	/*
-	 * MNDS16 (11 regs per plane):
-	 *   +0x00 cfg: [0] h_en, [1] v_en (0x3 when scaling; 0x3 works for 1:1 and 2:1 too)
-	 *   +0x04 h_size: [13:0] in_w-1, [29:16] out_w-1
-	 *   +0x08 h_phase_step: [21:0] (in_w << (14 + q)) / out_w, [29:28] q (0 for <= 2x)
-	 *   +0x0c h_init_int: 0
-	 *   +0x10 h_init_frac: 0
-	 *   +0x14 h_stripe: [13:0] in_w-1
-	 *   +0x18 v_size: [13:0] in_h-1, [29:16] out_h-1
-	 *   +0x1c v_phase_step: [21:0] (in_h << (14 + q)) / out_h, [29:28] q
-	 *   +0x20 v_init_int: 0
-	 *   +0x24 v_init_frac: 0
-	 *   +0x28 v_stripe: [13:0] in_h-1
+	 * Titan 175 MNDS16 (11 regs per plane, verified against camera.lito.so camxifemnds16titan17x):
+	 *   +0x00 cfg:                [0] h_en, [1] v_en (0x3 for 1:1 and downscaling)
+	 *   +0x04 horizontalSize:     [13:0] in_w-1, [29:16] out_w-1
+	 *   +0x08 horizontalPhase:    [21:0] (in_w << (14 + q)) / out_w, [29:28] q (0..3)
+	 *   +0x0c horizontalStripe0:  0 (single-stripe)
+	 *   +0x10 horizontalStripe1:  0
+	 *   +0x14 horizontalPadding:  [13:0] in_w-1
+	 *   +0x18 verticalSize:       [13:0] in_h-1, [29:16] out_h-1
+	 *   +0x1c verticalPhase:      [21:0] (in_h << (14 + q)) / out_h, [29:28] q (0..3)
+	 *   +0x20 verticalStripe0:    0
+	 *   +0x24 verticalStripe1:    0
+	 *   +0x28 verticalPadding:    [13:0] in_h-1
 	 */
-	uint32_t h_step = (in_w << 14) / out_w;
-	uint32_t v_step = (in_h << 14) / out_h;
+	uint32_t qh = 0, qv = 0;
+	while (qh < 3u && in_w > (out_w << (qh + 1u))) {
+		qh++;
+	}
+	while (qv < 3u && in_h > (out_h << (qv + 1u))) {
+		qv++;
+	}
+	uint32_t h_step = (uint32_t)(((uint64_t)in_w << (14u + qh)) / out_w);
+	uint32_t v_step = (uint32_t)(((uint64_t)in_h << (14u + qv)) / out_h);
 	iwr(ife.ife0, base + 0x00u, 0x3u);
-	iwr(ife.ife0, base + 0x04u, ((out_w - 1u) << 16) | (in_w - 1u));
-	iwr(ife.ife0, base + 0x08u, h_step & 0x3fffffu);
+	iwr(ife.ife0, base + 0x04u, ((out_w - 1u) << 16) | ((in_w - 1u) & 0x3fffu));
+	iwr(ife.ife0, base + 0x08u, (qh << 28) | (h_step & 0x3fffffu));
 	iwr(ife.ife0, base + 0x0cu, 0);
 	iwr(ife.ife0, base + 0x10u, 0);
 	iwr(ife.ife0, base + 0x14u, (in_w - 1u) & 0x3fffu);
-	iwr(ife.ife0, base + 0x18u, ((out_h - 1u) << 16) | (in_h - 1u));
-	iwr(ife.ife0, base + 0x1cu, v_step & 0x3fffffu);
+	iwr(ife.ife0, base + 0x18u, ((out_h - 1u) << 16) | ((in_h - 1u) & 0x3fffu));
+	iwr(ife.ife0, base + 0x1cu, (qv << 28) | (v_step & 0x3fffffu));
 	iwr(ife.ife0, base + 0x20u, 0);
 	iwr(ife.ife0, base + 0x24u, 0);
 	iwr(ife.ife0, base + 0x28u, (in_h - 1u) & 0x3fffu);
@@ -823,6 +885,8 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	}
 
 	vm_offset_t f = ife.ife0;
+	uint32_t hw_ver = ird(f, IFE_HW_VERSION);
+	ife.hw = ife_lookup_hw(hw_ver);
 	iwr(f, IFE_IRQ_MASK0, IFE_IRQ0_RESET_ACK);
 	iwr(f, IFE_GLOBAL_RESET, 0x3f9fu);
 	if (!iwait_bits(f, IFE_IRQ_STATUS0, IFE_IRQ0_RESET_ACK, IFE_IRQ0_RESET_ACK, 100000)) {
@@ -875,14 +939,14 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	ife0_write_cst_bt601_full();
 
 	/* Full Y (1:1) & Full CbCr (4:2:0) MNDS + 10-bit -> 8-bit Round/Clamp (shift 2 = 0x10) */
-	ife0_write_mnds_plane(IFE_MNDS_FULL_Y, width, height, width, height);
-	ife0_write_mnds_plane(IFE_MNDS_FULL_C, width, height, width / 2u, height / 2u);
+	ife0_write_mnds_plane(ife.hw->mnds_full_y, width, height, width, height);
+	ife0_write_mnds_plane(ife.hw->mnds_full_c, width, height, width / 2u, height / 2u);
 
-	iwr(f, IFE_FULL_Y_CLAMP, 0x0ff00000u);
-	iwr(f, IFE_FULL_Y_ROUND, 0x16u);        /* [5:3]=2 (10b->8b shift), [2:0]=6 (round Y) */
+	iwr(f, ife.hw->full_y_clamp, 0x0ff00000u);
+	iwr(f, ife.hw->full_y_round, 0x16u);    /* [5:3]=2 (10b->8b shift), [2:0]=6 (round Y) */
 
-	iwr(f, IFE_FULL_C_CLAMP, 0x0ff00000u);
-	iwr(f, IFE_FULL_C_ROUND, 0x17u);        /* [5:3]=2 (10b->8b shift), [2:0]=7 (round C) */
+	iwr(f, ife.hw->full_c_clamp, 0x0ff00000u);
+	iwr(f, ife.hw->full_c_round, 0x17u);    /* [5:3]=2 (10b->8b shift), [2:0]=7 (round C) */
 
 	/* Apply WB, CCM, Gamma (marks all dirty on first start) */
 	if (params) {
@@ -901,8 +965,8 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_MODULE_STATS_EN, 0);
 	iwr(f, IFE_MODULE_COLOR_EN, COLOR_EN_CC | COLOR_EN_GAMMA);
 	iwr(f, IFE_MODULE_ZOOM_EN, ZOOM_EN_CST | ZOOM_EN_MNDS_FULL_Y | ZOOM_EN_MNDS_FULL_C);
-	iwr(f, IFE_FULL_Y_RCC_EN, RCC_EN_ROUND | RCC_EN_CLAMP);
-	iwr(f, IFE_FULL_C_RCC_EN, RCC_EN_ROUND | RCC_EN_CLAMP);
+	iwr(f, ife.hw->full_y_rcc_en, RCC_EN_ROUND | RCC_EN_CLAMP);
+	iwr(f, ife.hw->full_c_rcc_en, RCC_EN_ROUND | RCC_EN_CLAMP);
 
 	/* Bus Ver2 setup: WM3 (Y PLAIN_8) + WM4 (CbCr PLAIN_8_SWAP = NV12) */
 	iwr(f, BUS_PERF_CFG, 0x82u);
@@ -910,8 +974,8 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, BUS_CGC_OVD, 0xfffffu);
 	iwr(f, BUS_TEST_CTRL, 0);
 	iwr(f, BUS_ADDR_SYNC_NO_SYNC, 0xffffffu);
-	ife0_config_wm(WM_FULL_Y, y_pa, width, height, stride, WM_PACKER_PLAIN8);
-	ife0_config_wm(WM_FULL_C, uv_pa, width, height / 2u, stride, WM_PACKER_PLAIN8_SWAP);
+	ife0_config_wm(ife.hw->wm_full_y, y_pa, width, height, stride, WM_PACKER_PLAIN8);
+	ife0_config_wm(ife.hw->wm_full_c, uv_pa, width, height / 2u, stride, WM_PACKER_PLAIN8_SWAP);
 
 	iwr(f, BUS_IRQ_CLEAR0, 0xffffffffu);
 	iwr(f, BUS_IRQ_CLEAR1, 0xffffffffu);

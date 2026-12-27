@@ -52,8 +52,8 @@ of the same bugs. Its commits were read, not run. If code is copied, credit it i
    `update_surface_heap` 0x184431e08): CoreAnimation asks its transient heap first and the device only when the heap answers nil. A surface from
    the device goes back to CA's pool; one from a heap is put on a deferred list and destroyed. Our heap's resources are separate allocations, so
    a heap that never fills costs an allocation for each pass. On `main` the heap fills once and stays full, which hides this.
-   The branch has `HM_HEAP_REUSE=0|1` (default 1, 0 in `backboardd`); with 0 a resource's `-heap` also stays nil, as on `main`. `HM_PROF=1` prints
-   textures made, made from heaps, refused and given back, a frame.
+   The branch has `HM_HEAP_REUSE=0|1` (default 1, 0 in `backboardd`); with 0 a resource's `-heap` also stays nil, as on `main`. `HM_POOL_LOG` prints
+   running totals of textures made, made from heaps, refused and given back.
 2. **Zeros for a memoryless attachment that is read before it is written (`af33d5c7`, `a90acc3e`): low priority.** On davinci recycled memory showed as
    a corrupted lock-screen clock. The owner has not seen that here for a long time. The likely reason (inferred, no before/after test): with
    `HM_UBWC_MEMLESS=1` a large memoryless attachment is a compressed texture and `backboardd:HM_UBWC_ZERO=12288` zeroes it when it is made

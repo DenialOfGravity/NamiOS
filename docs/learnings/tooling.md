@@ -286,3 +286,7 @@ Evidence: SYS-10 2026-12-26: promote of dsc-alt/launchd.plist and hmbench rewrot
 ### L70 · 2026-12-27 03:07 · SYS-11/antigravity · r27-sys11-generic (64E8669C) · observed
 In tools/agent/mkimage.py, mkadt.apply_nami_board() must run before mkadt.apply_touchid_label(), because apply_touchid_label() allocates a new AAPL,phandle for /product/display0 using max_phandle+1; running apply_nami_board() afterwards shifts the phandle on a second pass and breaks ADT idempotency. Both mkimage.py (resolving device.toml and nami_board_gen.h from the kernel's BUILD.txt source SHA) and installer/builder.py validate /chosen/nami-board against NAMI_{PA,IRQ,STREAM}_LIST via mkadt.validate_nami_board_node() and refuse images missing any required key.
 Evidence: tools/agent/test_sys11_board_adt.py (2/2 pass) and installer/tests/test_installer.py (17/17 pass) on task/SYS-11
+
+### L71 · 2026-12-27 11:20 · SYS-15/antigravity · r27-sys15-final (59092565) · observed
+pa27 mkimage defaults MKPAYLOAD_DIR to ~/ios27-redfin/tools (main's tools/mkadt.py) even when invoked from a worktree ~/wt27/<ID>, so new /chosen/nami-board properties added in a branch's tools/mkadt.py are silently omitted unless MKPAYLOAD_DIR=$PWD/tools is set in the environment
+Evidence: SYS-15: r27-sys15-s13 packed without MKPAYLOAD_DIR had empty nami.board.wlan_bdf; repacking r27-sys15-test and r27-sys15-final with MKPAYLOAD_DIR=/home/rory/wt27/SYS-15/tools packed wlan-board-data=bdwlan-redfin.bin and 220-byte audio-cfg (NAU1) into /chosen/nami-board

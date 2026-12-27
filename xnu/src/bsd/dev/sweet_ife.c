@@ -604,11 +604,17 @@ csid0_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t w
 	iwr(c, CSID_IPP_LINE_DROP_PAT, 0);
 	iwr(c, CSID_IPP_LINE_DROP_PER, 1);
 	iwr(c, CSID_IPP_CTRL, 0);
-	iwr(c, CSID_IPP_CFG0, ipp_cfg0 | (1u << 31));
+	return true;
+}
+
+static void
+csid0_start_ipp(void)
+{
+	vm_offset_t c = ife.csid0;
+	iwr(c, CSID_IPP_CFG0, ird(c, CSID_IPP_CFG0) | (1u << 31));
 	iwr(c, CSID_IPP_CTRL, 1);       /* resume at frame boundary */
 	iwr(c, CSID_IPP_IRQ_MASK, 0x7eu);
 	ife.csid_on = true;
-	return true;
 }
 
 /* ---- IFE0 IQ stage writers ---- */
@@ -837,6 +843,7 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_GLOBAL_RESET, 0x3f9fu);
 	if (!iwait_bits(f, IFE_IRQ_STATUS0, IFE_IRQ0_RESET_ACK, IFE_IRQ0_RESET_ACK, 100000)) {
 		printf("SWEET IFE: IFE0 reset timeout (irq0 %#x)\n", ird(f, IFE_IRQ_STATUS0));
+		iwr(ife.csid0, CSID_RX_CFG0, 0);
 		sweet_ife_stop();
 		return false;
 	}
@@ -932,10 +939,11 @@ sweet_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_IRQ_GLOBAL_CLEAR, 1);
 	iwr(f, IFE_IRQ_MASK0, IFE_IRQ0_CAMIF_SOF);
 
-	/* Arm CAMIF (0x4 = enable) + latch first frame configuration */
+	/* Arm CAMIF (0x4 = enable) + latch first frame configuration, then enable CSID IPP */
 	iwr(f, IFE_CAMIF_CMD, 0x4u);
 	iwr(f, IFE_REG_UPDATE, IFE_RUP_CAMIF);
 	iwr(f, IFE_CAMIF_DEBUG, ird(f, IFE_CAMIF_DEBUG) | 1u);
+	csid0_start_ipp();
 	ife.ife_on = true;
 
 	printf("SWEET IFE: IFE0 NV12 started (%ux%u stride %u cfa %u, hw %#x bus %#x)\n",
@@ -1006,7 +1014,7 @@ sweet_ife_halt(uint32_t frame_ms)
 	iwr(ife.ife0, IFE_CAMIF_CMD, 0);
 	iwr(ife.ife0, IFE_REG_UPDATE, IFE_RUP_CAMIF);
 	if (ife.csid_on) {
-		iwr(ife.csid0, CSID_IPP_CTRL, ird(ife.csid0, CSID_IPP_CTRL) & ~3u);
+		iwr(ife.csid0, CSID_IPP_CTRL, (ird(ife.csid0, CSID_IPP_CTRL) & ~3u) | 2u);
 	}
 	for (uint32_t t = 0; t < frame_ms + 20u; t++) {
 		if (ird(ife.ife0, IFE_IRQ_STATUS0) & IFE_IRQ0_CAMIF_SOF) {

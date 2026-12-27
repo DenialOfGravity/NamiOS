@@ -35,6 +35,33 @@ static struct {
 	volatile uint64_t cleans, cleanBytes, cleanSkips, marks, invals, invalBytes, lockWaits, lockLate, lockWaitNs, lockBusy;
 } coh_st;
 
+/* GPU-48 B3: pure-leaf lock serializing per-surface in-flight clean/invalidate waits (never held across coh_flush or fence waits). */
+static IOLock *coh_lock;
+
+static bool
+coh_ensure_lock(void)
+{
+	if (__atomic_load_n(&coh_lock, __ATOMIC_ACQUIRE) == NULL) {
+		IOLock *l = IOLockAlloc();
+		if (l != NULL && !OSCompareAndSwapPtr(NULL, l, (void * volatile *)&coh_lock)) {
+			IOLockFree(l);
+		}
+	}
+	return __atomic_load_n(&coh_lock, __ATOMIC_ACQUIRE) != NULL;
+}
+
+static inline uint32_t
+coh_newer_fence(uint32_t a, uint32_t b)
+{
+	if (a == 0) {
+		return b;
+	}
+	if (b == 0) {
+		return a;
+	}
+	return (int32_t)((b - a) << 1) > 0 ? b : a;
+}
+
 static void
 coh_flush(NamiSurface *s, volatile uint64_t *nops, volatile uint64_t *nbytes)
 {
@@ -65,10 +92,43 @@ sweet_surface_coh_before(const uint32_t *ids, const uint64_t *pas, uint32_t n)
 			continue;
 		}
 		if (s->pa0 == pas[i]) {
-			if (__atomic_exchange_n(&s->cohClean, 1, __ATOMIC_ACQ_REL) == 0) {
-				coh_flush(s, &coh_st.cleans, &coh_st.cleanBytes);
-			} else {
+			/* GPU-48 B3: cohClean is only set 0->1 AFTER coh_flush() completes. Fast path is lock-free when clean. */
+			if (__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE) != 0) {
 				__atomic_fetch_add(&coh_st.cleanSkips, 1, __ATOMIC_RELAXED);
+			} else if (coh_ensure_lock()) {
+				IOLockLock(coh_lock);
+				for (;;) {
+					if (__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE) != 0) {
+						IOLockUnlock(coh_lock);
+						__atomic_fetch_add(&coh_st.cleanSkips, 1, __ATOMIC_RELAXED);
+						break;
+					}
+					if (s->cohCleaning) {
+						IOLockSleep(coh_lock, (event_t)&s->cohCleaning, THREAD_UNINT);
+						continue;
+					}
+					uint64_t dirty = __atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE);
+					s->cohCleaning = 1;
+					IOLockUnlock(coh_lock);
+
+					coh_flush(s, &coh_st.cleans, &coh_st.cleanBytes);
+
+					IOLockLock(coh_lock);
+					if (__atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE) == dirty) {
+						__atomic_store_n(&s->cohClean, 1, __ATOMIC_RELEASE);
+					}
+					s->cohCleaning = 0;
+					IOLockWakeup(coh_lock, (event_t)&s->cohCleaning, false);
+					IOLockUnlock(coh_lock);
+					break;
+				}
+			} else {
+				/* Allocation fallback (should never happen): flush safely without setting cohClean early. */
+				uint64_t dirty = __atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE);
+				coh_flush(s, &coh_st.cleans, &coh_st.cleanBytes);
+				if (__atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE) == dirty) {
+					__atomic_store_n(&s->cohClean, 1, __ATOMIC_RELEASE);
+				}
 			}
 		}
 		s->release();
@@ -137,15 +197,34 @@ sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t
 	if (mode == 0) {
 		return;
 	}
-	uint32_t other = sweet_gpu_submit_ring() ^ 1u, fence = 0, w = 0, h = 0;
+	uint32_t my_ring = sweet_gpu_submit_ring();
+	uint32_t other = my_ring ^ 1u, fence = 0, w = 0, h = 0;
+	bool any_write = false;
+	for (uint32_t i = 0; i < n; i++) {
+		if (writes[i]) {
+			any_write = true;
+			break;
+		}
+	}
+	/* GPU-48 B8: acyclic pending-wait order (max depth 1): Ring 0 always waits for Ring 1 pending writes;
+	 * Ring 1 waits for Ring 0 pending writes only when its own submission is read-only (!any_write). */
+	bool wait_pending = (mode >= 2) && (my_ring == 0 || !any_write);
+	uint64_t pend_dl = 0;
+	if (wait_pending) {
+		uint64_t budget_abs = 0;
+		nanoseconds_to_absolutetime(SWEET_XRING_WAIT_NS, &budget_abs);
+		pend_dl = mach_absolute_time() + budget_abs;
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		NamiSurface *s = sweet_surface_copy(ids[i]);
 		if (s == NULL) {
 			continue;
 		}
 		if (s->pa0 == pas[i]) {
-			uint32_t f = __atomic_load_n(&s->cohWriteFence[other], __ATOMIC_ACQUIRE);
-			uint32_t u = __atomic_load_n(&s->gpuFence[other], __ATOMIC_ACQUIRE);
+			uint32_t gwf = 0, u = 0;
+			sweet_surface_xring_sample(s, other, wait_pending, pend_dl, &gwf, &u);
+			uint32_t cwf = __atomic_load_n(&s->cohWriteFence[other], __ATOMIC_ACQUIRE);
+			uint32_t f = coh_newer_fence(cwf, gwf);
 			if (f != 0 && !sweet_gpu_fence_done(f) && (fence == 0 || (int32_t)((f - fence) << 1) > 0)) {
 				fence = f;
 				w = s->width;
@@ -153,6 +232,12 @@ sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t
 			}
 			if (writes[i] && u != 0 && u != f && !sweet_gpu_fence_done(u)) {
 				__atomic_fetch_add(&xring_st.overwrites, 1, __ATOMIC_RELAXED);
+				/* GPU-48 B8: wait for cross-ring WAR (other ring's active read) so we don't overwrite in-use pixels. */
+				if (fence == 0 || (int32_t)((u - fence) << 1) > 0) {
+					fence = u;
+					w = s->width;
+					h = s->height;
+				}
 			}
 		}
 		s->release();
@@ -217,41 +302,98 @@ coh_note(NamiSurface *s, uint32_t us, uint32_t how)
 void
 sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 {
-	uint32_t f[2] = {
-		__atomic_load_n(&s->cohWriteFence[0], __ATOMIC_ACQUIRE),
-		__atomic_load_n(&s->cohWriteFence[1], __ATOMIC_ACQUIRE),
-	};
-	if (f[0] == 0 && f[1] == 0) {
-		return;
-	}
-	/* GPU-19: two-pass check-before-clear so an early return on a busy Ring 1 fence never drops Ring 0 (or vice versa) */
-	for (uint32_t r = 0; r < 2; r++) {
-		if (f[r] == 0 || sweet_gpu_fence_done(f[r])) {
+	for (;;) {
+		uint32_t f[2] = {
+			__atomic_load_n(&s->cohWriteFence[0], __ATOMIC_ACQUIRE),
+			__atomic_load_n(&s->cohWriteFence[1], __ATOMIC_ACQUIRE),
+		};
+		if (f[0] == 0 && f[1] == 0) {
+			/* GPU-48 B3: fast path lock-free only when no write fence AND no invalidation is in flight. */
+			if (__atomic_load_n(&s->cohInvalBusy, __ATOMIC_ACQUIRE) == 0) {
+				return;
+			}
+			if (!coh_ensure_lock()) {
+				return;
+			}
+			IOLockLock(coh_lock);
+			while (s->cohInvalBusy) {
+				IOLockSleep(coh_lock, (event_t)&s->cohInvalBusy, THREAD_UNINT);
+			}
+			IOLockUnlock(coh_lock);
 			continue;
 		}
-		if (sweet_surf_coh_get() != 2 || (options & kSweetLockAvoidSync) != 0) {
-			__atomic_fetch_add(&coh_st.lockBusy, 1, __ATOMIC_RELAXED);
-			coh_note(s, 0, (options & 1) ? 'r' : 'w');
-			return;         /* the job is still running: no wait, the invalidates stay for a lock after it */
+		/* GPU-19: two-pass check-before-clear so an early return on a busy Ring 1 fence never drops Ring 0 (or vice versa) */
+		for (uint32_t r = 0; r < 2; r++) {
+			if (f[r] == 0 || sweet_gpu_fence_done(f[r])) {
+				continue;
+			}
+			if (sweet_surf_coh_get() != 2 || (options & kSweetLockAvoidSync) != 0) {
+				__atomic_fetch_add(&coh_st.lockBusy, 1, __ATOMIC_RELAXED);
+				coh_note(s, 0, (options & 1) ? 'r' : 'w');
+				return;         /* the job is still running: no wait, the invalidates stay for a lock after it */
+			}
+			uint64_t t0 = mach_absolute_time(), ns = 0;
+			bool late = sweet_gpu_wait_fence_ns(f[r], 1000000000ULL) != 0;
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			__atomic_fetch_add(&coh_st.lockWaits, 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&coh_st.lockWaitNs, ns, __ATOMIC_RELAXED);
+			if (late) {
+				__atomic_fetch_add(&coh_st.lockLate, 1, __ATOMIC_RELAXED);
+			}
+			coh_note(s, (uint32_t)(ns / 1000), 'W');
 		}
-		uint64_t t0 = mach_absolute_time(), ns = 0;
-		bool late = sweet_gpu_wait_fence_ns(f[r], 1000000000ULL) != 0;
-		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-		__atomic_fetch_add(&coh_st.lockWaits, 1, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&coh_st.lockWaitNs, ns, __ATOMIC_RELAXED);
-		if (late) {
-			__atomic_fetch_add(&coh_st.lockLate, 1, __ATOMIC_RELAXED);
+		if (!coh_ensure_lock()) {
+			coh_flush(s, &coh_st.invals, &coh_st.invalBytes);
+			for (uint32_t r = 0; r < 2; r++) {
+				if (f[r] != 0) {
+					uint32_t exp = f[r];
+					(void)__atomic_compare_exchange_n(&s->cohWriteFence[r], &exp, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+				}
+			}
+			return;
 		}
-		coh_note(s, (uint32_t)(ns / 1000), 'W');
+		IOLockLock(coh_lock);
+		if (s->cohInvalBusy) {
+			IOLockSleep(coh_lock, (event_t)&s->cohInvalBusy, THREAD_UNINT);
+			IOLockUnlock(coh_lock);
+			continue;
+		}
+		uint32_t cur[2] = {
+			__atomic_load_n(&s->cohWriteFence[0], __ATOMIC_ACQUIRE),
+			__atomic_load_n(&s->cohWriteFence[1], __ATOMIC_ACQUIRE),
+		};
+		if (cur[0] == 0 && cur[1] == 0) {
+			IOLockUnlock(coh_lock);
+			return;
+		}
+		bool newer_busy = false;
+		for (uint32_t r = 0; r < 2; r++) {
+			if (cur[r] != 0 && cur[r] != f[r] && !sweet_gpu_fence_done(cur[r])) {
+				newer_busy = true;
+			}
+		}
+		if (newer_busy) {
+			IOLockUnlock(coh_lock);
+			continue;
+		}
+		/* GPU-48 B3: keep cohWriteFence[r] intact while coh_flush() runs; clear via CAS only AFTER completion. */
+		__atomic_store_n(&s->cohInvalBusy, 1, __ATOMIC_RELEASE);
+		IOLockUnlock(coh_lock);
+
+		coh_flush(s, &coh_st.invals, &coh_st.invalBytes);
+
+		IOLockLock(coh_lock);
+		for (uint32_t r = 0; r < 2; r++) {
+			if (cur[r] != 0) {
+				uint32_t exp = cur[r];
+				(void)__atomic_compare_exchange_n(&s->cohWriteFence[r], &exp, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+			}
+		}
+		__atomic_store_n(&s->cohInvalBusy, 0, __ATOMIC_RELEASE);
+		IOLockWakeup(coh_lock, (event_t)&s->cohInvalBusy, false);
+		IOLockUnlock(coh_lock);
+		return;
 	}
-	/* cleared before the invalidate (unless a newer job that writes it was queued meanwhile: its fence stays) */
-	for (uint32_t r = 0; r < 2; r++) {
-		if (f[r] != 0) {
-			uint32_t exp = f[r];
-			(void)__atomic_compare_exchange_n(&s->cohWriteFence[r], &exp, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-		}
-	}
-	coh_flush(s, &coh_st.invals, &coh_st.invalBytes);
 }
 
 void
@@ -259,6 +401,7 @@ sweet_surface_coh_unlock(NamiSurface *s, bool readOnly)
 {
 	if (!readOnly) {
 		__atomic_store_n(&s->cohClean, 0, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&s->cohDirtyGen, 1, __ATOMIC_ACQ_REL);
 	}
 }
 

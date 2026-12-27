@@ -239,6 +239,7 @@ uint64_t a6_submit_time(const struct a6_gpu *g, uint32_t fence);
 /* 4K pages (AP=01, NC) at iova -> pa; tables from the arena. Then a6_tlb_flush. */
 int a6_map(struct a6_gpu *g, uint64_t iova, uint64_t pa, uint64_t size);
 int a6_map_pages(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+int a6_map_pages_prot(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t page_size, bool ro);
 void a6_unmap(struct a6_gpu *g, uint64_t iova, uint64_t size);	/* clear 4K entries; then a6_tlb_flush */
 void a6_unmap_high(struct a6_gpu *g);	/* drop all mappings above 1 GB, reset the arena */
 void a6_tlb_flush(const struct a6_gpu *g);
@@ -247,6 +248,7 @@ extern int a6_map_check;
 extern int a6_map_replaced;
 /* 1316: 2 MB blocks / 64 KB contiguous-hint groups where the addresses allow (kern.sweet_gpu_bigmap) */
 int a6_map_pages_big(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages);
+int a6_map_pages_big_prot(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages, bool ro);
 extern uint32_t a6_map_big_blocks, a6_map_big_contig;
 extern int a6_map_attridx;	/* 1317: their MAIR attribute index (kern.sweet_gpu_llcc: 2) */
 #define A6_UNMAP_BLOCKS_MAX	64

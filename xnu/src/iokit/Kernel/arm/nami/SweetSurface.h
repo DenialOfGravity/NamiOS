@@ -63,13 +63,18 @@ public:
 	volatile SInt32           gpuHold;      /* 1 while a GPU job that uses it has not landed */
 	uint32_t                  gpuPending;   /* 1258: submissions between PENDING and fence/CANCEL (sweet_inuse_lock) */
 	uint32_t                  gpuWritePending; /* 1258: write submissions between PENDING and fence/CANCEL */
+	uint32_t                  gpuPendingRing[2];      /* GPU-48 B8: per-ring pending holds (sweet_inuse_lock) */
+	uint32_t                  gpuWritePendingRing[2]; /* GPU-48 B8: per-ring pending write holds (sweet_inuse_lock) */
 	/* GPU-42: per GPU ring (fence bit 31; their numbers do not compare), as cohWriteFence below. 0: none */
 	uint32_t                  gpuFence[2];  /* the newest such job's fence, both 0: only jobs being queued */
 	uint32_t                  gpuWriteFence[2]; /* the newest job that writes it */
 	uint64_t                  gpuHoldAbs;   /* when the hold began or was last moved on */
 	/* 1314 (kern.sweet_surf_coh, SweetSurfaceCoh.cpp): kernel-owned CPU cache coherency */
 	volatile uint32_t         cohWriteFence[2]; /* GPU-19: per-ring (0=Ring 0, 1=Ring 1) fence from flagged GPU writes */
+	volatile uint64_t         cohDirtyGen;  /* GPU-48 B3: bumped on CPU write unlock/purge/reback */
 	volatile uint8_t          cohClean;     /* 1: no CPU write since the last clean (0 at creation: clean first) */
+	volatile uint8_t          cohCleaning;  /* GPU-48 B3: 1 while a coh_flush clean is in flight (coh_lock) */
+	volatile uint8_t          cohInvalBusy; /* GPU-48 B3: 1 while a coh_flush invalidate is in flight (coh_lock) */
 	/* DSP-07 B.1 / DSP-09 B: CICP color metadata from create props / sel 0x1b SetBulkAttachments */
 	volatile uint8_t          ycbcrMatrix;      /* 0=unset, 1=709, 5/6=601, 7=240M, 9=2020 */
 	volatile uint8_t          colorPrimaries;   /* 0=unset, 1=709, 9=2020, 12=P3_D65 */
@@ -153,6 +158,8 @@ uint32_t sweet_surface_find_pa(uint64_t pa);    /* id of the surface whose byte 
  */
 void sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence,
     uint8_t *pend);
+void sweet_surface_xring_sample(NamiSurface *s, uint32_t other, bool wait_pending, uint64_t dl_abs,
+    uint32_t *write_fence_out, uint32_t *use_fence_out); /* GPU-48 B8 */
 void sweet_surface_import_stat(bool matched);
 void sweet_surface_submit_stat(bool listed, uint32_t named, uint32_t held, bool overflow);
 IOMemoryDescriptor *sweet_surface_scan_md(uint32_t slot, uint64_t *pa);

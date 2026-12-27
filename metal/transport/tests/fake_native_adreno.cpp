@@ -33,10 +33,12 @@ struct Bo {
     uint32_t fakeHandle;      // the FakeGpu buffer: the GPU's memory
     uint64_t bytes;
     uint64_t iova = 0;
+    uint32_t permissions = 0;           // (GPU-48 B6) 1=RO, 3=RW
     bool imported = false;
     uint8_t* importAddress = nullptr;   // the CPU's pages
     uint32_t kcohSurface = 0;           // (xnu 1314) BoMap answered kernel-coherent for this IOSurface
     bool kcohWritten = false;           // a flagged job wrote it: the surface's next lock invalidates
+    uint32_t kcohWriteFence = 0;        // (GPU-48 B7) fence of the kcoh job that wrote it
 };
 
 struct Service {
@@ -50,6 +52,7 @@ struct Service {
 std::recursive_mutex gLock;
 bool gFlagsAccepted = false;   // (redfin hm-int5) setSubmitFlagsAccepted
 bool gKcoh = false;            // (redfin xnu 1314) setKernelCoherent
+bool gKcohLockSkipsWhileBusy = false;   // (GPU-48 B7) simulate nami.gpu.surf_coh=1 skip-while-busy
 // one service per installed FakeGpu (tests make several rigs at once); the newest is what IOServiceOpen opens, and a
 // connection is the service's index + 0x4147 << 8
 std::vector<std::unique_ptr<Service>> gServices;
@@ -191,11 +194,13 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         auto b = s.bos.find(rq->handle);
         if (b == s.bos.end()) return kIOReturnBadArgument;
         if (b->second.iova != 0) return kIOReturnBusy;
-        if (rq->iova < kWinBase || rq->iova + b->second.bytes > kWinBase + kWinSize) return kIOReturnBadArgument;
+        if (rq->iova < kWinBase || b->second.bytes > kWinSize || rq->iova - kWinBase > kWinSize - b->second.bytes) return kIOReturnBadArgument;
         if (!gpu.placeAt(b->second.fakeHandle, rq->iova)) return kIOReturnNoResources;   // overlaps a live mapping
         b->second.iova = rq->iova;
+        b->second.permissions = rq->permissions;
         rp->iova = rq->iova;
         s.counts.maps++;
+        s.counts.lastMapPermissions = rq->permissions;
         if (gKcoh && cap >= sizeof(NativeAdrenoAbiBoMapReply2) && b->second.imported) {
             // (xnu 1314) NativeAdrenoAbiBoMapReply2: an import at byte 0 of a surface is kernel-coherent
             for (const auto& [id, sf] : gSurfaces) {
@@ -239,6 +244,7 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         }
         const NativeAdrenoAbiSubmit* rq = static_cast<const NativeAdrenoAbiSubmit*>(in);
         uint32_t lflags = 0;
+        std::vector<Bo*> kcohWrittenBos;
         if (listed) {
             const auto* l = reinterpret_cast<const NativeAdrenoAbiSubmitBoList*>(rq + 1);
             const auto* lb = reinterpret_cast<const NativeAdrenoAbiSubmitBo*>(l + 1);
@@ -253,7 +259,10 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
                 auto* gpuView = static_cast<uint8_t*>(gpu.map(b->second.fakeHandle, b->second.bytes));
                 memcpy(gpuView, b->second.importAddress, b->second.bytes);
                 s.counts.kernelCleans++;
-                if (lb[i].flags & NativeAdrenoAbiSubmitBoWrite) b->second.kcohWritten = true;
+                if (lb[i].flags & NativeAdrenoAbiSubmitBoWrite) {
+                    b->second.kcohWritten = true;
+                    kcohWrittenBos.push_back(&b->second);
+                }
             }
         }
         OUT(NativeAdrenoAbiSubmitReply);
@@ -267,10 +276,11 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         std::vector<MsmSubmitCmd> cmds(rq->buffer_count);
         for (uint32_t i = 0; i < rq->buffer_count; i++) {
             const NativeAdrenoAbiSubmitBuffer& ib = rq->buffers[i];
-            if ((ib.bytes & 3) || ib.bytes == 0 || ib.iova < kWinBase || ib.iova + ib.bytes > kWinBase + kWinSize) return kIOReturnBadArgument;
+            if ((ib.iova & 3) || (ib.bytes & 3) || ib.bytes == 0 || ib.iova < kWinBase || ib.bytes > kWinSize ||
+                ib.iova - kWinBase > kWinSize - ib.bytes) return kIOReturnBadArgument;
             const Bo* holder = nullptr;
             for (const auto& [h, b] : s.bos) {
-                if (b.iova != 0 && ib.iova >= b.iova && ib.iova + ib.bytes <= b.iova + b.bytes) holder = &b;
+                if (b.iova != 0 && ib.iova >= b.iova && ib.bytes <= b.bytes && ib.iova - b.iova <= b.bytes - ib.bytes) holder = &b;
             }
             if (holder == nullptr) return kIOReturnBadArgument;
             uint32_t idx = 0;
@@ -290,6 +300,7 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         sub.cmds = uint64_t(uintptr_t(cmds.data()));
         sub.fence_fd = -1;
         if (int e = gpu.call(kGemSubmit, &sub, sizeof(sub))) return kr(e);
+        for (Bo* wb : kcohWrittenBos) wb->kcohWriteFence = sub.fence;
         s.counts.submits++;
         s.counts.lastSubmitIova = ib.iova;
         s.counts.lastSubmitBytes = ib.bytes;
@@ -377,6 +388,7 @@ uint8_t* addSurface(uint32_t id, uint32_t width, uint32_t height, uint32_t rowBy
 
 void setSubmitFlagsAccepted(bool on) { gFlagsAccepted = on; }
 void setKernelCoherent(bool on) { gKcoh = on; }
+void setKcohLockSkipsWhileBusy(bool on) { gKcohLockSkipsWhileBusy = on; }
 
 void setSurfaceSeed(uint32_t id, uint32_t seed) {
     std::lock_guard<std::recursive_mutex> g(gLock);
@@ -512,7 +524,16 @@ int IOSurfaceLock(IOSurfaceRef s, uint32_t, uint32_t*) {
         if (!sv) continue;
         for (auto& [h, b] : sv->bos) {
             if (b.kcohSurface != s->s.id || !b.kcohWritten) continue;
+            if (fakena::gKcohLockSkipsWhileBusy && b.kcohWriteFence != 0) {
+                MsmWaitFence w{};
+                w.fence = b.kcohWriteFence;
+                w.timeout = MsmTimespec{0, 0};
+                if (sv->gpu->call(kWaitFence, &w, sizeof(w)) != 0) {
+                    continue;   // nami.gpu.surf_coh=1: job still running -> skip invalidate, return 0
+                }
+            }
             b.kcohWritten = false;
+            b.kcohWriteFence = 0;
             const auto* gpuView = static_cast<const uint8_t*>(sv->gpu->map(b.fakeHandle, b.bytes));
             memcpy(b.importAddress, gpuView, b.bytes);
             sv->counts.kernelInvalidates++;

@@ -71,6 +71,7 @@ void sweet_icp_init(void);
 /* ---- Hardware addresses & registers (lito-camera.dtsi, camcc-lito.c, hfi_reg.h) ---- */
 #include <pexpert/arm64/nami_board.h>
 #include "nami_kpi.h"
+#include "nami_camera.h"
 #define ICP_TBU_SF0_GCC_OFF     0x0007d000ULL
 #define ICP_TBU_SF0_OFF         0x054u
 /* ICP GIC INTID loaded from NAMI_IRQ_CAM_ICP */
@@ -2048,9 +2049,61 @@ icp_boot_thread(void *arg __unused, wait_result_t wr __unused)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+static int
+sweet_icp_isp_pipe_enabled(void *ctx __unused)
+{
+	return sweet_icp_pipe_enabled();
+}
+
+static int
+sweet_icp_isp_pipe_process(void *ctx __unused, uint64_t in_pa, uint32_t w, uint32_t h,
+    uint32_t stride, uint32_t uv_off, uint32_t gain_q8,
+    uint8_t **out_kva, uint32_t *out_bytes)
+{
+	return sweet_icp_pipe_process(in_pa, w, h, stride, uv_off, gain_q8, out_kva, out_bytes);
+}
+
+static void
+sweet_icp_isp_pipe_release(void *ctx __unused)
+{
+	sweet_icp_pipe_release();
+}
+
+static void
+sweet_icp_isp_pipe_stop(void *ctx __unused)
+{
+	sweet_icp_pipe_stop();
+}
+
+static int
+sweet_icp_isp_get_status(void *ctx __unused, char *buf, size_t len)
+{
+	lck_mtx_lock(&sweet_icp_lock);
+	strlcpy(buf, icp.status, len);
+	lck_mtx_unlock(&sweet_icp_lock);
+	return 0;
+}
+
+static const struct nami_camera_isp_ops sweet_icp_isp_ops = {
+	.name         = "qcom-titan175-icp",
+	.pipe_enabled = sweet_icp_isp_pipe_enabled,
+	.pipe_process = sweet_icp_isp_pipe_process,
+	.pipe_release = sweet_icp_isp_pipe_release,
+	.pipe_stop    = sweet_icp_isp_pipe_stop,
+	.get_status   = sweet_icp_isp_get_status,
+};
+
 void
 sweet_icp_init(void)
 {
+	uint64_t gcc_pa = 0, sierra_pa = 0, cpas_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_CAM_ICP_SIERRA, &sierra_pa) ||
+	    !nami_soc_pa(NAMI_PA_CAM_ICP_CPAS, &cpas_pa)) {
+		ICP_SAY("missing icp/gcc board address, skipping\n");
+		return;
+	}
+	(void)nami_camera_register_isp(&sweet_icp_isp_ops, NULL);
 	uint32_t ba = (uint32_t)icp_mode;
 	if (PE_parse_boot_argn("sweeticp", &ba, sizeof(ba))) {
 		icp_mode = (int)ba;

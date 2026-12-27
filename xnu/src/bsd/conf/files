@@ -132,6 +132,7 @@ bsd/dev/nami/core/nami_sensors.c		standard
 bsd/dev/nami/core/nami_nfc.c			standard
 bsd/dev/nami/core/nami_pmic.c			standard
 bsd/dev/nami/core/nami_battery.c		standard
+bsd/dev/nami/core/nami_camera.c		standard
 bsd/dev/nami/qcom/sweet_usb.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_sample.c			standard
 bsd/dev/nami/qcom/sweet_cpufreq.c			optional config_nami_drivers
@@ -150,6 +151,7 @@ bsd/dev/nami/qcom/sweet_llcc.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_mem.c			standard
 bsd/dev/nami/qcom/sweet_pmu.c			optional config_nami_drivers
 bsd/dev/nami/qcom/sweet_fb_sysctl.c		optional config_nami_drivers
+bsd/dev/nami/periph/nami_panel_s6e3hc2.c	optional config_nami_drivers
 bsd/dev/nami/periph/sweet_sects.c			optional config_nami_drivers
 bsd/dev/nami/periph/sweet_keys.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_vfs_compat.c		standard

@@ -139,6 +139,7 @@ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>     /* 1264 */
+#include <sys/errno.h>
 #include <sys/proc.h>
 
 enum {
@@ -572,8 +573,12 @@ public:
 	    uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, bool fullPanel,
 	    IOBufferMemoryDescriptor **outMd, uint64_t *outKey, uint32_t *outPitch, uint32_t *outW, uint32_t *outH,
 	    uintptr_t *outKva);
-	/* 0906: panel brightness (DCS 0x51 over DSI0), on its own thread: a DSI command waits for a gap
-	 * between the frames autorefresh sends, and CoreBrightness must not stall on it (as topaz 0107) */
+	/* 0906/SYS-26: pluggable OLED panel + DSI0 command transport on its own thread: a DSI command
+	 * waits for a gap between autorefresh frames, and CoreBrightness must not stall on it (as topaz 0107) */
+	const struct nami_panel_ops     *fPanel;         /* SYS-26: active periph/nami_panel_* driver */
+	struct nami_dsi_host             fDsiHost;       /* SYS-26: thin DSI transport callback */
+	struct nami_panel_backlight_caps fBlCaps;        /* SYS-26: cached panel backlight/AAB caps */
+	bool                             fHasQcomDpu;    /* SYS-26: Qualcomm MDSS present (else warm linear FB) */
 	volatile uint8_t  *fDsi;
 	volatile uint32_t *fBlPkt;
 	IOLock        *fBlLock;
@@ -1006,39 +1011,62 @@ AppleCLCD::dsiSend(const uint8_t *pkt, uint32_t size)
 	return done;
 }
 
+static bool
+sweet_dsi_host_send(void *ctx, const struct nami_dsi_cmd *cmd)
+{
+	AppleCLCD *fb = (AppleCLCD *)ctx;
+	if (fb == NULL || cmd == NULL || cmd->payload == NULL || cmd->len == 0 || cmd->len > 28u) {
+		return false;
+	}
+	if (cmd->dtype == NAMI_DSI_DCS_SHORT_WRITE) {
+		uint8_t pkt[4] = { cmd->payload[0], 0x00u, 0x05u, 0x80u };
+		return fb->dsiSend(pkt, sizeof(pkt));
+	}
+	if (cmd->dtype == NAMI_DSI_DCS_SHORT_WRITE_PARAM) {
+		if (cmd->len < 2u) {
+			return false;
+		}
+		uint8_t pkt[4] = { cmd->payload[0], cmd->payload[1], 0x15u, 0x80u };
+		return fb->dsiSend(pkt, sizeof(pkt));
+	}
+	if (cmd->dtype == NAMI_DSI_DCS_LONG_WRITE) {
+		return fb->dsiDcs(cmd->payload, cmd->len);
+	}
+	return false;
+}
+
+static void
+sweet_dsi_host_sleep_ms(void *ctx __unused, uint32_t ms)
+{
+	if (ms != 0) {
+		IOSleep(ms);
+	}
+}
+
 extern "C" {
 extern int sweet_als_sync;      /* DSP-22: bsd/dev/sweet_sensors.c */
 void sweet_sensors_display(uint32_t status, uint32_t level, uint32_t hz);
 }
 
 /*
- * DSP-22: the panel's TE2 output marks the part of the frame in which the light sensor under it may integrate.
- * s6e3hc2_te2_update_reg_locked() (msm/dsi/dsi_panel_switch.c, android-msm-redbull-4.19): rising/falling scan line,
- * then TE2 output on. Lines from the TCS3701's registry te2_table; the 90 Hz falling edge is delay_te2 - 1183.
+ * DSP-22 / SYS-26: delegate TE2 scanline window programming to the active panel driver
+ * (e.g. periph/nami_panel_s6e3hc2.c) over fDsiHost.
  */
-static uint32_t sweet_te2_rise, sweet_te2_fall;         /* p te2 RISE FALL: instead of the registry's lines */
+static uint32_t sweet_te2_rise, sweet_te2_fall;         /* p te2 RISE FALL: instead of the panel's defaults */
 
 void
 AppleCLCD::te2Update(uint32_t hz)
 {
-	if (!(sweet_als_sync & 2)) {
+	if (!(sweet_als_sync & 2) || fPanel == NULL || fPanel->set_te2 == NULL) {
 		return;
 	}
-	uint32_t rise = hz == 90 ? 1915 : 3100, fall = hz == 90 ? 2155 : 3340;
-	if (sweet_te2_fall != 0) {
-		rise = sweet_te2_rise;
-		fall = sweet_te2_fall;
-	}
-	const uint8_t unlock[3] = { 0xf0, 0x5a, 0x5a }, lock[3] = { 0xf0, 0xa5, 0xa5 };
-	const uint8_t edge[5] = { 0xb9, 0x00, (uint8_t)(((rise >> 8) << 4) | (fall >> 8)), (uint8_t)rise, (uint8_t)fall };
-	const uint8_t para[3] = { 0xb0, 0x2c, 0xf2 };
-	const uint8_t tout[4] = { 0xf2, 0x01, 0x15, 0x80 };     /* short write, one parameter, last */
-	bool ok = dsiDcs(unlock, sizeof(unlock));
-	ok = ok && dsiDcs(edge, sizeof(edge)) && dsiDcs(para, sizeof(para)) && dsiSend(tout, sizeof(tout));
-	ok = dsiDcs(lock, sizeof(lock)) && ok;
+	bool ok = fPanel->set_te2(&fDsiHost, hz, sweet_te2_rise, sweet_te2_fall);
 	static uint32_t logs;
 	if (logs++ < 4 || !ok) {
-		IOLog("SWEET FB: TE2 %u..%u at %u Hz %s\n", rise, fall, hz, ok ? "sent" : "NO DMA DONE");
+		IOLog("SWEET FB: TE2 (%s) %u..%u at %u Hz %s\n",
+		    fPanel->name ? fPanel->name : "panel",
+		    sweet_te2_fall ? sweet_te2_rise : 0u, sweet_te2_fall, hz,
+		    ok ? "sent" : "NO DMA DONE");
 	}
 }
 
@@ -1230,15 +1258,20 @@ sweet_wk_forced(AppleCLCD *fb)
 void
 AppleCLCD::sleepBlankSend(bool off)
 {
-	bool ok = true, ok2 = true, ok3 = true, did_slpin = false;
+	bool ok = true, ok3 = true, did_slpin = false;
 	uint32_t wakeWaitMs = 0;
 	bool wakeGotFrame = false, wakeTimedOut = false;
+	if (fPanel == NULL) {
+		IOLockLock(fBlLock);
+		fSlpBlanked = off;
+		fSlpHave = off;
+		IOLockWakeup(fBlLock, &fSlpBlanked, false);
+		IOLockUnlock(fBlLock);
+		return;
+	}
 	if (off) {
-		const uint8_t dispoff[4] = { 0x28, 0x00, 0x05, 0x80 };     /* DCS short write, no parameter, last */
-		ok = dsiSend(dispoff, sizeof(dispoff));
-		IOSleep(10);                                    /* the dtsi's 10 ms after 0x28 */
-		const uint8_t bl0[3] = { 0x51, 0x00, 0x00 };
-		ok2 = dsiDcs(bl0, sizeof(bl0));
+		/* SYS-26: panel driver executes display-off + zero brightness (e.g. DCS 0x28 + 10ms + 0x51 0). */
+		ok = (fPanel->blank != NULL) ? fPanel->blank(&fDsiHost, NAMI_PANEL_BLANK_DISPLAY_OFF) : false;
 		fBlHave = 0;                                    /* the level goes out again at wake */
 		IOLockLock(fBlLock);
 		fSlpBlanked = true;
@@ -1257,35 +1290,32 @@ AppleCLCD::sleepBlankSend(bool off)
 		bool stillOff = fSlpWant;
 		IOLockUnlock(fBlLock);
 		if (stillOff && (sweet_fb_sleep_blank & 2u)) {
-			uint32_t ar = sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH);
-			if (ar & (1u << 31)) {
-				fSlpAutoRef = ar;
-				sweet_mdp_wr(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH, ar & ~(1u << 31));
+			if (fHasQcomDpu) {
+				uint32_t ar = sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH);
+				if (ar & (1u << 31)) {
+					fSlpAutoRef = ar;
+					sweet_mdp_wr(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH, ar & ~(1u << 31));
+				}
 			}
-			for (int i = 0; i < 20 && (dsi_rd(fDsi, DSI_STATUS0) & 4u); i++) {
+			for (int i = 0; i < 20 && fDsi != NULL && (dsi_rd(fDsi, DSI_STATUS0) & 4u); i++) {
 				IOSleep(1);
 			}
-			const uint8_t slpin[4] = { 0x10, 0x00, 0x05, 0x80 };
-			ok3 = dsiSend(slpin, sizeof(slpin));
-			IOSleep(120);                           /* tSLPIN */
+			ok3 = (fPanel->blank != NULL) ? fPanel->blank(&fDsiHost, NAMI_PANEL_BLANK_SLEEP_IN) : false;
 			fSlpInHave = true;
 			did_slpin = true;
 		}
 	} else {
 		if (fSlpInHave) {
 			did_slpin = true;
-			const uint8_t slpout[4] = { 0x11, 0x00, 0x05, 0x80 };
-			ok3 = dsiSend(slpout, sizeof(slpout));
-			IOSleep(120);                           /* tSLPOUT */
-			const uint8_t hzpkt[4] = { 0x53, (uint8_t)(fHz == 90 ? 0x38 : 0x28), 0x15, 0x80 };
-			(void)dsiSend(hzpkt, sizeof(hzpkt));
-			if (fSlpAutoRef & (1u << 31)) {
+			ok3 = (fPanel->unblank != NULL) ?
+			    fPanel->unblank(&fDsiHost, fHz, NAMI_PANEL_UNBLANK_SLEEP_OUT) : false;
+			if (fHasQcomDpu && (fSlpAutoRef & (1u << 31))) {
 				sweet_mdp_wr(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH, fSlpAutoRef);
 			}
 			fSlpInHave = false;
 		}
 		/*
-		 * DSP-17: keep the panel blanked (DCS 0x28) until the first fresh post-wake frame has
+		 * DSP-17: keep the panel blanked until the first fresh post-wake frame has
 		 * latched on MDP and finished transferring to panel GRAM (700 ms safety bound so the
 		 * display can never stay stuck blanked if no swap arrives).
 		 */
@@ -1313,7 +1343,7 @@ AppleCLCD::sleepBlankSend(bool off)
 			IOLog("SWEET FB sleep-blank wake aborted (re-locked after %u ms)\n", wakeWaitMs);
 			return;
 		}
-		if (wakeGotFrame) {
+		if (wakeGotFrame && fHasQcomDpu) {
 			/* Wait for one INTF1 frame transfer so the fresh frame is settled in panel GRAM. */
 			uint32_t fc0 = sweet_mdp_rd(SWEET_INTF1 + INTF_FRAME_COUNT);
 			for (int i = 0; i < 25 && sweet_mdp_rd(SWEET_INTF1 + INTF_FRAME_COUNT) == fc0; i++) {
@@ -1323,8 +1353,8 @@ AppleCLCD::sleepBlankSend(bool off)
 		} else if (!waited) {
 			IOSleep(34);                            /* p disp on: keep legacy 2-frame settle */
 		}
-		const uint8_t dispon[4] = { 0x29, 0x00, 0x05, 0x80 };
-		ok = dsiSend(dispon, sizeof(dispon));
+		ok = (fPanel->unblank != NULL) ?
+		    fPanel->unblank(&fDsiHost, fHz, NAMI_PANEL_UNBLANK_DISPLAY_ON) : false;
 		sweet_wake_stage(3);            /* PWR-20 */
 		if (did_slpin) {
 			te2Update(fHz);         /* DSP-22: vendor registers do not outlive Sleep In */
@@ -1336,12 +1366,11 @@ AppleCLCD::sleepBlankSend(bool off)
 		IOLockUnlock(fBlLock);
 	}
 	sweet_sensors_display(off ? 0 : 1, off ? 0 : fBlWant, fHz);     /* DSP-22 */
-	IOLog("SWEET FB sleep-blank %s (1186/1624/DSP-17: DCS %#x %s%s%s; autoref %#x; level %#x %s%u ms)\n",
-	    off ? "on" : "off", off ? 0x28 : 0x29,
+	IOLog("SWEET FB sleep-blank %s (1186/1624/DSP-17/SYS-26: panel %s %s%s; autoref %#x; level %#x %s%u ms)\n",
+	    off ? "on" : "off", fPanel->name ? fPanel->name : "?",
 	    ok ? "sent" : "NO DMA DONE",
-	    off ? (ok2 ? ", 0x51 0 sent" : ", 0x51 0 NO DMA DONE") : "",
-	    did_slpin ? (off ? (ok3 ? ", 0x10 sent" : ", 0x10 NO DMA DONE") : (ok3 ? ", 0x11 sent" : ", 0x11 NO DMA DONE")) : "",
-	    sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH), fBlWant,
+	    did_slpin ? (off ? (ok3 ? ", slpin sent" : ", slpin NO DMA DONE") : (ok3 ? ", slpout sent" : ", slpout NO DMA DONE")) : "",
+	    fHasQcomDpu ? sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH) : 0u, fBlWant,
 	    off ? "stored, " : (wakeGotFrame ? "follows, frame latched in " : (wakeTimedOut ? "follows, frame TIMEOUT " : "follows, wait ")),
 	    wakeWaitMs);
 }
@@ -1447,14 +1476,15 @@ AppleCLCD::blLoop(void *arg)
 				continue;
 			}
 		}
-		if (fb->fSlpHave || want == fb->fBlHave || fb->fBlFails >= 3) {
+		if (fb->fSlpHave || want == fb->fBlHave || fb->fBlFails >= 3 || fb->fPanel == NULL ||
+		    fb->fPanel->set_brightness == NULL) {
 			continue;               /* 1186: blanked: the level is only stored */
 		}
-		uint8_t cmd[3] = { 0x51, (uint8_t)(want >> 8), (uint8_t)want };
-		bool ok = fb->dsiDcs(cmd, sizeof(cmd));
+		bool ok = fb->fPanel->set_brightness(&fb->fDsiHost, want);
 		static uint32_t logs;
 		if (logs++ < 12 || !ok) {
-			IOLog("SWEET BL: panel level %#x %s (dsi ctrl %#x status %#x)\n", want, ok ? "set" : "NO DMA DONE",
+			IOLog("SWEET BL: panel %s level %#x %s (dsi ctrl %#x status %#x)\n",
+			    fb->fPanel->name ? fb->fPanel->name : "?", want, ok ? "set" : "NO DMA DONE",
 			    dsi_rd(fb->fDsi, DSI_CTRL), dsi_rd(fb->fDsi, DSI_STATUS0));
 		}
 		if (ok) {
@@ -1485,9 +1515,7 @@ AppleCLCD::blSet(uint32_t level)
 	if (fBlLock == NULL) {
 		return;
 	}
-	uint32_t min_lvl = sweet_bl_min < SWEET_BL_MIN ? SWEET_BL_MIN :
-	    sweet_bl_min > SWEET_BL_MAX ? SWEET_BL_MAX : sweet_bl_min;
-	level = level < min_lvl ? min_lvl : level > SWEET_BL_MAX ? SWEET_BL_MAX : level;
+	level = nami_panel_clamp_level(&fBlCaps, level, sweet_bl_min);
 	IOLockLock(fBlLock);
 	fBlWant = level;
 	fBlReq = true;
@@ -1501,6 +1529,10 @@ AppleCLCD::blStart(void)
 	uint32_t on = 1;
 	PE_parse_boot_argn("sweetbl_dcs", &on, sizeof(on));
 	if (!on) {
+		return false;
+	}
+	if (fPanel == NULL || fPanel->set_brightness == NULL) {
+		IOLog("SWEET BL: no pluggable panel driver matched; keeping warm bootloader panel state\n");
 		return false;
 	}
 	uint64_t dsi0_pa = 0, bl_pkt_pa = 0;
@@ -1517,9 +1549,10 @@ AppleCLCD::blStart(void)
 		return false;
 	}
 	PE_parse_boot_argn("sweetfbslp", &sweet_fb_sleep_blank, sizeof(sweet_fb_sleep_blank));        /* 1186 */
-	IOLog("SWEET BL: DSI0 ctrl %#x status %#x trig %#x: brightness via DCS 0x51\n", dsi_rd(fDsi, DSI_CTRL),
-	    dsi_rd(fDsi, DSI_STATUS0), dsi_rd(fDsi, DSI_TRIG_CTRL));
-	setProperty("IOMFBBrightnessLevel", (unsigned long long)(250u << 16), 32);
+	IOLog("SWEET BL: DSI0 ctrl %#x status %#x trig %#x: brightness via panel '%s' (%u..%u)\n",
+	    dsi_rd(fDsi, DSI_CTRL), dsi_rd(fDsi, DSI_STATUS0), dsi_rd(fDsi, DSI_TRIG_CTRL),
+	    fPanel->name ? fPanel->name : "unknown", fBlCaps.min_level, fBlCaps.max_level);
+	setProperty("IOMFBBrightnessLevel", (unsigned long long)((fBlCaps.max_nits / 2u) << 16), 32);
 	return true;
 }
 
@@ -1553,7 +1586,7 @@ AppleCLCD::setProperties(OSObject *properties)
 		proc_selfname(name, sizeof(name));
 		IOLog("SWEET BL: %s sets IOMFBBrightnessLevel %llu.%02llu nits\n", name, v >> 16, ((v & 0xffff) * 100) >> 16);
 	}
-	blSet(SWEET_BL_MIN + (uint32_t)((v * (SWEET_BL_MAX - SWEET_BL_MIN)) / ((uint64_t)SWEET_BL_MAX_NITS << 16)));
+	blSet(nami_panel_nits_to_level(&fBlCaps, v, fBlCaps.max_nits));
 	return kIOReturnSuccess;
 }
 
@@ -1614,12 +1647,13 @@ AppleCLCD::serializeProperties(OSSerialize *s) const
 void
 AppleARMBacklight::publish(uint32_t level)
 {
+	uint32_t max_lvl = (fFB != NULL && fFB->fBlCaps.max_level != 0) ? fFB->fBlCaps.max_level : SWEET_BL_MAX;
 	OSDictionary *b = OSDictionary::withCapacity(3);
 	OSDictionary *p = OSDictionary::withCapacity(1);
 	if (b != NULL && p != NULL) {
 		OSNumber *n;
 		n = OSNumber::withNumber(0ULL, 32); b->setObject("min", n); OSSafeReleaseNULL(n);
-		n = OSNumber::withNumber(SWEET_BL_MAX, 32); b->setObject("max", n); OSSafeReleaseNULL(n);
+		n = OSNumber::withNumber(max_lvl, 32); b->setObject("max", n); OSSafeReleaseNULL(n);
 		n = OSNumber::withNumber(level, 32); b->setObject("value", n); OSSafeReleaseNULL(n);
 		p->setObject("brightness", b);
 		setProperty("IODisplayParameters", p);
@@ -1630,19 +1664,18 @@ AppleARMBacklight::publish(uint32_t level)
 }
 
 /*
- * redfin 0973: the panel's luminance in nits, under the names CoreBrightness's strings have (without them it
- * clamps its target to 1 nit and never updates the backlight: "systemShallUpdateBacklight=false"). The S6E3HC2
- * at its 500 nits <-> level 1023 (SWEET_BL_MAX_NITS), 2 nits the floor. Integer nits; boot-arg sweetnits=0: none.
+ * redfin 0973 / SYS-26: the panel's luminance in nits from active panel backlight caps
+ * (overridden by /backlight max-nit-value in ADT when present). Boot-arg sweetnits=0: none.
  */
 #define SWEET_BL_MIN_NITS       2u
 static uint32_t
-sweet_bl_max_nits(void)
+sweet_bl_max_nits(const AppleCLCD *fb = NULL)
 {
 	static uint32_t cached = 0;
 	if (cached != 0) {
 		return cached;
 	}
-	uint32_t v = SWEET_BL_MAX_NITS;
+	uint32_t v = (fb != NULL && fb->fBlCaps.max_nits != 0) ? fb->fBlCaps.max_nits : SWEET_BL_MAX_NITS;
 	IORegistryEntry *bl = IORegistryEntry::fromPath("/backlight", gIODTPlane);
 	if (bl != NULL) {
 		OSData *prop = OSDynamicCast(OSData, bl->getProperty("max-nit-value"));
@@ -1671,24 +1704,26 @@ AppleARMBacklight::publishNits(uint32_t level)
 	if (!on) {
 		return;
 	}
-	const uint32_t max_nits = sweet_bl_max_nits();
-	uint32_t nits = level * max_nits / SWEET_BL_MAX;
-	nits = nits < SWEET_BL_MIN_NITS ? SWEET_BL_MIN_NITS : nits;
+	const uint32_t min_nits = (fFB != NULL && fFB->fBlCaps.min_nits != 0) ? fFB->fBlCaps.min_nits : SWEET_BL_MIN_NITS;
+	const uint32_t max_lvl = (fFB != NULL && fFB->fBlCaps.max_level != 0) ? fFB->fBlCaps.max_level : SWEET_BL_MAX;
+	const uint32_t max_nits = sweet_bl_max_nits(fFB);
+	uint32_t nits = level * max_nits / max_lvl;
+	nits = nits < min_nits ? min_nits : nits;
 	if (!fNitsDone) {
 		const struct {
 			const char *key;
 			uint32_t value;
 		} fixed[] = {
-			{ "MinNits", SWEET_BL_MIN_NITS }, { "MaxNits", max_nits }, { "MaxNitsPanel", max_nits },
-			{ "HardwareAccessibleMinNits", SWEET_BL_MIN_NITS }, { "HardwareAccessibleMaxNits", max_nits },
+			{ "MinNits", min_nits }, { "MaxNits", max_nits }, { "MaxNitsPanel", max_nits },
+			{ "HardwareAccessibleMinNits", min_nits }, { "HardwareAccessibleMaxNits", max_nits },
 			/* DSP-19: iOS 27.3 CoreBrightness reads user-accessible-max-nits and digital-dimming-min-nits
 			 * via CBIORegistryParser::loadFixedFloat:toDestination: (16.16 fixed-point, as in D421AP ADT). */
 			{ "user-accessible-max-nits", max_nits << 16 },
-			{ "digital-dimming-min-nits", SWEET_BL_MIN_NITS << 16 },
+			{ "digital-dimming-min-nits", min_nits << 16 },
 			{ "brightness-nits-cap", max_nits },
-			{ "DisplayPanelLuminanceMin", SWEET_BL_MIN_NITS }, { "DisplayPanelLuminanceMid", max_nits / 2 },
+			{ "DisplayPanelLuminanceMin", min_nits }, { "DisplayPanelLuminanceMid", max_nits / 2 },
 			{ "DisplayPanelLuminanceMax", max_nits },
-			{ "DisplayProductLuminanceMin", SWEET_BL_MIN_NITS }, { "DisplayProductLuminanceMid", max_nits / 2 },
+			{ "DisplayProductLuminanceMin", min_nits }, { "DisplayProductLuminanceMid", max_nits / 2 },
 			{ "DisplayProductLuminanceMax", max_nits },
 		};
 		for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
@@ -1696,7 +1731,7 @@ AppleARMBacklight::publishNits(uint32_t level)
 		}
 		publishCalibration();   /* 1100 */
 		fNitsDone = true;
-		IOLog("SWEET BL: 0973 nits published: %u..%u nits (sweetnits=0: off)\n", SWEET_BL_MIN_NITS, max_nits);
+		IOLog("SWEET BL: 0973 nits published: %u..%u nits (sweetnits=0: off)\n", min_nits, max_nits);
 	}
 	setProperty("brightness-nits", (unsigned long long)nits, 32);
 }
@@ -1773,7 +1808,7 @@ AppleARMBacklight::publishTrueTone(void)
 		"aab-constraint-l0b", "aab-constraint-l2", "aab-constraint-lmax",
 		"aab-cap-e", "aab-cap-l",
 	};
-	if (!(sweet_bl_fix & 64)) {
+	if (!(sweet_bl_fix & 64) || fFB == NULL || !fFB->fBlCaps.aab.valid) {
 		for (unsigned i = 0; i < sizeof(aabKeys) / sizeof(aabKeys[0]); i++) {
 			if (getProperty(aabKeys[i]) != NULL) {
 				removeProperty(aabKeys[i]);
@@ -1781,14 +1816,15 @@ AppleARMBacklight::publishTrueTone(void)
 		}
 		return;
 	}
-	/* DSP-20 (kern.sweet_bl_fix & 64, opt-in): D421AP /backlight AAB constraints & caps scaled to 500-nit S6E3HC2. */
-	static const struct { const char *key; uint32_t val; } aabU32[] = {
+	/* DSP-20 / SYS-26 (kern.sweet_bl_fix & 64, opt-in): AAB constraint & cap curves from active panel driver. */
+	const struct nami_panel_aab_caps &aab = fFB->fBlCaps.aab;
+	const struct { const char *key; uint32_t val; } aabU32[] = {
 		{ "use-AAB-architecture", 1u },
-		{ "aab-constraint-e2", 600u },
-		{ "aab-constraint-emax", 5000u },
-		{ "aab-constraint-l0b", 115u },
-		{ "aab-constraint-l2", 180u },
-		{ "aab-constraint-lmax", SWEET_BL_MAX_NITS },
+		{ "aab-constraint-e2", aab.e2 },
+		{ "aab-constraint-emax", aab.emax },
+		{ "aab-constraint-l0b", aab.l0b },
+		{ "aab-constraint-l2", aab.l2 },
+		{ "aab-constraint-lmax", aab.lmax },
 	};
 	for (unsigned i = 0; i < sizeof(aabU32) / sizeof(aabU32[0]); i++) {
 		OSData *d = OSData::withBytes(&aabU32[i].val, sizeof(aabU32[i].val));
@@ -1797,10 +1833,8 @@ AppleARMBacklight::publishTrueTone(void)
 			d->release();
 		}
 	}
-	static const uint16_t aabCapE[4] = { 0u, 30u, 1000u, 5000u };
-	static const uint16_t aabCapL[4] = { 50u, 300u, SWEET_BL_MAX_NITS, 0xffffu };
-	OSData *ce = OSData::withBytes(aabCapE, sizeof(aabCapE));
-	OSData *cl = OSData::withBytes(aabCapL, sizeof(aabCapL));
+	OSData *ce = OSData::withBytes(aab.cap_e, sizeof(aab.cap_e));
+	OSData *cl = OSData::withBytes(aab.cap_l, sizeof(aab.cap_l));
 	if (ce != NULL) {
 		setProperty("aab-cap-e", ce);
 		ce->release();
@@ -1826,16 +1860,22 @@ AppleARMBacklight::publishCalibration(void)
 		return;
 	}
 #define SWEET_Q16(milli) ((unsigned long long)(((uint64_t)(milli) << 16) / 1000))
-	const uint32_t max_nits = sweet_bl_max_nits();
-	const uint32_t mid_milli = (max_nits == SWEET_BL_MAX_NITS) ? 155000u : (max_nits * 310u);
+	const uint32_t max_nits = sweet_bl_max_nits(fFB);
+	const uint32_t min_nits = (fFB != NULL && fFB->fBlCaps.min_nits != 0) ? fFB->fBlCaps.min_nits : SWEET_BL_MIN_NITS;
+	const uint32_t panel_max = (fFB != NULL && fFB->fBlCaps.max_nits != 0) ? fFB->fBlCaps.max_nits : SWEET_BL_MAX_NITS;
+	const uint32_t panel_mid = (fFB != NULL && fFB->fBlCaps.mid_nits_milli != 0) ? fFB->fBlCaps.mid_nits_milli : 155000u;
+	const uint32_t mid_milli = (max_nits == panel_max) ? panel_mid : (max_nits * 310u);
+	const uint32_t cur_max = (fFB != NULL && fFB->fBlCaps.current_max_ua != 0) ? fFB->fBlCaps.current_max_ua : 20000u;
+	const uint32_t cur_mid = (fFB != NULL && fFB->fBlCaps.current_mid_ua != 0) ? fFB->fBlCaps.current_mid_ua : 6200u;
+	const uint32_t cur_lim = (fFB != NULL && fFB->fBlCaps.current_hw_limit_ua != 0) ? fFB->fBlCaps.current_hw_limit_ua : 25000u;
 	const struct {
 		const char *key;
 		uint32_t milli;         /* value x 1000 */
 	} cal[] = {
-		{ "current-for-max-backlight", 20000 }, { "current-for-mid-backlight", 6200 },
-		{ "hardware-max-current-limit", 25000 },
-		{ "lMaxProduct", max_nits * 1000 }, { "lMidProduct", mid_milli }, { "lMinProduct", SWEET_BL_MIN_NITS * 1000 },
-		{ "lMaxPanel", max_nits * 1000 }, { "lMidPanel", mid_milli }, { "lMinPanel", SWEET_BL_MIN_NITS * 1000 },
+		{ "current-for-max-backlight", cur_max }, { "current-for-mid-backlight", cur_mid },
+		{ "hardware-max-current-limit", cur_lim },
+		{ "lMaxProduct", max_nits * 1000 }, { "lMidProduct", mid_milli }, { "lMinProduct", min_nits * 1000 },
+		{ "lMaxPanel", max_nits * 1000 }, { "lMidPanel", mid_milli }, { "lMinPanel", min_nits * 1000 },
 	};
 	OSDictionary *d = OSDictionary::withCapacity(sizeof(cal) / sizeof(cal[0]));
 	if (d == NULL) {
@@ -1854,7 +1894,8 @@ AppleARMBacklight::publishCalibration(void)
 	setProperty("backlight-calibration-parameters", d);
 	d->release();
 	IOLog("SWEET BL: 1101 backlight-calibration-parameters published (16.16): lMax/lMid/lMin Panel+Product %u/%u/%u nits, "
-	    "current max/mid/limit 20/6.2/25 mA\n", max_nits, mid_milli / 1000u, SWEET_BL_MIN_NITS);
+	    "current max/mid/limit %u/%u.%u/%u mA\n", max_nits, mid_milli / 1000u, min_nits,
+	    cur_max / 1000u, cur_mid / 1000u, (cur_mid % 1000u) / 100u, cur_lim / 1000u);
 }
 
 /* 1101: kern.sweet_bl_fix written (sweet_gpu.c): bit 8 takes effect now */
@@ -1867,18 +1908,14 @@ sweet_bl_fix_changed(void)
 	sweet_hid_als_fix_changed();
 }
 
-/* brightness-nits (16.16) -> panel level, scaled to /backlight max-nit-value (500 nits on S6E3HC2) */
+/* brightness-nits (16.16) -> panel level, scaled to active panel caps / ADT max-nit-value */
 static uint32_t
 sweet_bl_level_for_nits(uint64_t nits_q16)
 {
-	uint64_t max_q16 = (uint64_t)sweet_bl_max_nits() << 16;
-	if (nits_q16 == 0) {
-		return 0;
-	}
-	if (nits_q16 >= max_q16) {
-		return SWEET_BL_MAX;
-	}
-	return SWEET_BL_MIN + (uint32_t)((nits_q16 * (SWEET_BL_MAX - SWEET_BL_MIN)) / max_q16);
+	const AppleCLCD *fb = (sweet_bl_service != NULL && sweet_bl_service->fFB != NULL) ?
+	    sweet_bl_service->fFB : sweet_fb_instance;
+	const struct nami_panel_backlight_caps *caps = fb != NULL ? &fb->fBlCaps : NULL;
+	return nami_panel_nits_to_level(caps, nits_q16, sweet_bl_max_nits(fb));
 }
 
 /*
@@ -2067,7 +2104,8 @@ AppleARMBacklight::setProperties(OSObject *properties)
 		return d ? kIOReturnSuccess : kIOReturnBadArgument;
 	}
 	int32_t v = (int32_t)b->unsigned32BitValue();
-	uint32_t level = v < 0 ? 0 : (uint32_t)v > SWEET_BL_MAX ? SWEET_BL_MAX : (uint32_t)v;
+	uint32_t max_lvl = (fFB != NULL && fFB->fBlCaps.max_level != 0) ? fFB->fBlCaps.max_level : SWEET_BL_MAX;
+	uint32_t level = v < 0 ? 0 : (uint32_t)v > max_lvl ? max_lvl : (uint32_t)v;
 	static uint32_t logs;
 	if (logs++ < 8 || (sweet_bl_trace & 1)) {      /* 1099/1100: every one while tracing */
 		IOLog("SWEET BL: backlight brightness %u\n", level);
@@ -2080,6 +2118,133 @@ AppleARMBacklight::setProperties(OSObject *properties)
 extern "C" uint32_t sweet_mdp_layers;
 
 static bool sweet_hw_corners_enable_boot(AppleCLCD *fb);
+
+/* SYS-26: Qualcomm SDE/DPU backend ops registered with core/nami_display.c when MDSS is present. */
+static int
+sweet_dpu_present_surface(void *ctx, const struct nami_dpu_surface *surf)
+{
+	AppleCLCD *fb = (AppleCLCD *)ctx;
+	if (fb == NULL || fb->fPixels == 0) {
+		return ENODEV;
+	}
+	if (surf == NULL || surf->pixels == NULL || surf->width == 0 || surf->height == 0 ||
+	    surf->stride < surf->width * 4u) {
+		return EINVAL;
+	}
+	if (surf->modifier != 0 && surf->modifier != NAMI_DISP_MOD_LINEAR) {
+		return ENOTSUP;
+	}
+	if (surf->dst_x >= fb->fWidth || surf->dst_y >= fb->fHeight) {
+		return 0;
+	}
+	uint32_t copy_w = surf->width;
+	uint32_t copy_h = surf->height;
+	if (copy_w > fb->fWidth - surf->dst_x) {
+		copy_w = fb->fWidth - surf->dst_x;
+	}
+	if (copy_h > fb->fHeight - surf->dst_y) {
+		copy_h = fb->fHeight - surf->dst_y;
+	}
+	uint8_t *dst_base = (uint8_t *)fb->fPixels;
+	const uint8_t *src_base = (const uint8_t *)surf->pixels;
+	size_t row_bytes = (size_t)copy_w * 4u;
+	for (uint32_t y = 0; y < copy_h; y++) {
+		memcpy(dst_base + (size_t)(surf->dst_y + y) * fb->fRowBytes + (size_t)surf->dst_x * 4u,
+		    src_base + (size_t)y * surf->stride, row_bytes);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return 0;
+}
+
+static int
+sweet_dpu_wait_vsync(void *ctx, uint64_t *ts_abs_out, uint64_t *seq_out)
+{
+	AppleCLCD *fb = (AppleCLCD *)ctx;
+	if (fb == NULL) {
+		return ENODEV;
+	}
+	uint64_t ts = 0;
+	uint32_t fc = 0;
+	for (int tries = 0; tries < 8; tries++) {
+		uint32_t s0 = __atomic_load_n(&sweet_virq_seq, __ATOMIC_ACQUIRE);
+		if (s0 & 1u) {
+			continue;
+		}
+		ts = sweet_virq_last;
+		fc = sweet_virq_last_fc;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&sweet_virq_seq, __ATOMIC_RELAXED) == s0) {
+			break;
+		}
+	}
+	if (ts == 0) {
+		ts = mach_absolute_time();
+		if (fb->fHasQcomDpu) {
+			fc = sweet_mdp_rd(SWEET_INTF1 + INTF_FRAME_COUNT);
+		}
+	}
+	if (ts_abs_out != NULL) {
+		*ts_abs_out = ts;
+	}
+	if (seq_out != NULL) {
+		*seq_out = fc;
+	}
+	return 0;
+}
+
+static int
+sweet_dpu_set_power(void *ctx, bool on)
+{
+	AppleCLCD *fb = (AppleCLCD *)ctx;
+	if (fb == NULL) {
+		return ENODEV;
+	}
+	sweet_display_off = on ? 0 : 1;
+	__asm__ volatile ("dsb ishst" ::: "memory");
+	fb->sleepBlank(!on, false);
+	return 0;
+}
+
+static int
+sweet_dpu_send_dsi_cmd(void *ctx, const struct nami_dsi_cmd *cmd)
+{
+	AppleCLCD *fb = (AppleCLCD *)ctx;
+	if (fb == NULL || fb->fDsi == NULL || fb->fBlPkt == NULL) {
+		return ENODEV;
+	}
+	if (cmd == NULL || cmd->payload == NULL || cmd->len == 0 || cmd->len > 28u) {
+		return EINVAL;
+	}
+	return sweet_dsi_host_send(ctx, cmd) ? 0 : EIO;
+}
+
+static bool
+sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
+{
+	AppleCLCD *fb = (AppleCLCD *)ctx;
+	if (fb == NULL || out == NULL) {
+		return false;
+	}
+	bzero(out, sizeof(*out));
+	strlcpy(out->driver_name, "qcom-dpu", sizeof(out->driver_name));
+	out->panel_width    = fb->fWidth;
+	out->panel_height   = fb->fHeight;
+	out->logical_width  = fb->fLogicalW;
+	out->logical_height = fb->fLogicalH;
+	out->max_refresh_hz = fb->fHz;
+	out->supported_mods = NAMI_DISP_MOD_LINEAR | NAMI_DISP_MOD_QCOM_UBWC;
+	out->enabled_mods   = NAMI_DISP_MOD_LINEAR | (sweet_ubwc_disp ? NAMI_DISP_MOD_QCOM_UBWC : 0u);
+	return true;
+}
+
+static const struct nami_dpu_ops sweet_qcom_dpu_ops = {
+	.name            = "qcom-sde-dpu",
+	.present_surface = sweet_dpu_present_surface,
+	.wait_vsync      = sweet_dpu_wait_vsync,
+	.set_power       = sweet_dpu_set_power,
+	.send_dsi_cmd    = sweet_dpu_send_dsi_cmd,
+	.get_caps        = sweet_dpu_get_caps,
+};
 
 bool
 AppleCLCD::start(IOService *provider)
@@ -2306,6 +2471,47 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("sweetblfix", &sweet_bl_fix, sizeof(sweet_bl_fix));
 	PE_parse_boot_argn("sweetblnits", &sweet_bl_nits, sizeof(sweet_bl_nits));
 	PE_parse_boot_argn("sweetblmin", &sweet_bl_min, sizeof(sweet_bl_min));
+	/* SYS-26: probe Qualcomm MDSS presence and select matching pluggable panel driver. */
+	fHasQcomDpu = (sweet_fb_board_pa(NAMI_PA_MDSS) != 0);
+	fDsiHost.ctx = this;
+	fDsiHost.send_cmd = sweet_dsi_host_send;
+	fDsiHost.sleep_ms = sweet_dsi_host_sleep_ms;
+	{
+		char board_panel[64] = "";
+		IORegistryEntry *nb = IORegistryEntry::fromPath("/chosen/nami-board", gIODTPlane);
+		if (nb != NULL) {
+			OSData *pp = OSDynamicCast(OSData, nb->getProperty("display-panel"));
+			if (pp == NULL) {
+				pp = OSDynamicCast(OSData, nb->getProperty("panel"));
+			}
+			if (pp != NULL && pp->getLength() > 0) {
+				size_t n = pp->getLength();
+				if (n >= sizeof(board_panel)) {
+					n = sizeof(board_panel) - 1u;
+				}
+				memcpy(board_panel, pp->getBytesNoCopy(), n);
+				board_panel[n] = '\0';
+			}
+			nb->release();
+		}
+		struct nami_panel_probe_info pinfo;
+		bzero(&pinfo, sizeof(pinfo));
+		pinfo.board_panel    = board_panel[0] ? board_panel : NULL;
+		pinfo.board_codename = nami_board_codename();
+		pinfo.panel_width    = fWidth;
+		pinfo.panel_height   = fHeight;
+		fPanel = nami_panel_select(&pinfo);
+		(void)nami_panel_get_backlight_caps(&fBlCaps);
+		if (fPanel != NULL) {
+			IOLog("SWEET FB: panel '%s' (%s) bound (bl %u..%u, %u..%u nits)\n",
+			    fPanel->name ? fPanel->name : "unknown",
+			    fPanel->compatible ? fPanel->compatible : "none",
+			    fBlCaps.min_level, fBlCaps.max_level, fBlCaps.min_nits, fBlCaps.max_nits);
+		} else {
+			IOLog("SWEET FB: no panel driver matched (registered=%u); keeping warm bootloader panel state\n",
+			    nami_panel_registered_count());
+		}
+	}
 	if (blStart()) {
 		uint32_t blOn = 0;
 		PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
@@ -2316,29 +2522,17 @@ AppleCLCD::start(IOService *provider)
 			bl->retain();
 			bl->setProperty("backlight-control", true);
 			if (sweet_bl_nits) {
-				static const uint32_t mkt[101] = {
-				0x0020000u, 0x00232c1u, 0x002a4e6u, 0x0034888u, 0x00417c3u, 0x0050eecu, 0x0062b66u, 0x0076b31u,
-				0x008ccb2u, 0x00a4e94u, 0x00befb8u, 0x00daf24u, 0x00f8bfdu, 0x0118580u, 0x0139afeu, 0x015cbdcu,
-				0x0181788u, 0x01a7d7eu, 0x01cfd47u, 0x01f9670u, 0x0224892u, 0x025134bu, 0x027f63fu, 0x02af118u,
-				0x02e0386u, 0x0312d3bu, 0x0346defu, 0x037c55du, 0x03b3344u, 0x03eb765u, 0x0425185u, 0x046016au,
-				0x049c6dfu, 0x04da1aeu, 0x05191a5u, 0x0559695u, 0x059b04eu, 0x05ddea4u, 0x062216cu, 0x066787cu,
-				0x06ae3abu, 0x06f62d3u, 0x073f5cfu, 0x0789c78u, 0x07d56acu, 0x0822449u, 0x087052du, 0x08bf938u,
-				0x091004au, 0x0961a44u, 0x09b4709u, 0x0a0867bu, 0x0a5d87fu, 0x0ab3cf9u, 0x0b0b3cdu, 0x0b63ce1u,
-				0x0bbd81du, 0x0c18566u, 0x0c744a4u, 0x0cd15c0u, 0x0d2f8a2u, 0x0d8ed32u, 0x0def35cu, 0x0e50b08u,
-				0x0eb3421u, 0x0f16e92u, 0x0f7ba47u, 0x0fe172cu, 0x104852cu, 0x10b0435u, 0x1119432u, 0x1183512u,
-				0x11ee6c2u, 0x125a930u, 0x12c7c4bu, 0x1336000u, 0x13a5440u, 0x14158f8u, 0x1486e1au, 0x14f9393u,
-				0x156c955u, 0x15e0f50u, 0x1656573u, 0x16ccbb1u, 0x17441fau, 0x17bc840u, 0x1835e73u, 0x18b0486u,
-				0x192ba6au, 0x19a8012u, 0x1a25570u, 0x1aa3a77u, 0x1b22f18u, 0x1ba3348u, 0x1c246fau, 0x1ca6a1fu,
-				0x1d29cadu, 0x1dade97u, 0x1e32fd0u, 0x1eb904cu, 0x1f40000u,
-				};
 				bl->setProperty("new-backlight-architecture", true);
-				OSData *mktd = OSData::withBytes(mkt, sizeof(mkt));
-				if (mktd != NULL) {
-					bl->setProperty("backlight-marketing-table", mktd);
-					mktd->release();
+				if (fBlCaps.marketing_table != NULL && fBlCaps.marketing_table_len > 0) {
+					OSData *mktd = OSData::withBytes(fBlCaps.marketing_table,
+					    (unsigned int)(fBlCaps.marketing_table_len * sizeof(uint32_t)));
+					if (mktd != NULL) {
+						bl->setProperty("backlight-marketing-table", mktd);
+						mktd->release();
+					}
 				}
 			}
-			bl->publish(SWEET_BL_MAX / 2);
+			bl->publish(fBlCaps.max_level / 2u);
 			bl->registerService();
 			fBlSvc = true;
 			if (sweet_bl_fix & 2) {
@@ -2350,12 +2544,12 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(bl);
 	}
 	if (fHz == 90 && !setHz(90, true)) {
-		IOLog("SWEET FB: sweetfb_hz=90: the panel did not take DCS 0x53 0x38: 60 Hz\n");
+		IOLog("SWEET FB: sweetfb_hz=90: panel did not accept 90 Hz switch: 60 Hz\n");
 		fHz = 60;
 		sweet_fb_hz = 60;      /* 1060 */
 		fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
 	}
-	if (fFcPeriod == 0) {
+	if (fHasQcomDpu && fFcPeriod == 0) {
 		(void)measureFcPeriod(16);
 	}
 	if (sweet_fbx & SWEET_FBX_MODES) {
@@ -2375,44 +2569,39 @@ AppleCLCD::start(IOService *provider)
 	}
 	sweet_fb_instance = this;
 	PE_parse_boot_argn("sweetwakefix", &sweet_wakefix, sizeof(sweet_wakefix));  /* 1264 */
-	sweet_surface_scan_reserve();   /* 0979: the scanout slots' memory before userland (sweetscanout) */
-	{
-		/* SYS-22: advertise vendor-neutral display caps & supported scanout modifiers (linear + Qualcomm UBWC). */
-		struct nami_display_caps dcaps;
-		bzero(&dcaps, sizeof(dcaps));
-		strlcpy(dcaps.driver_name, "qcom-dpu", sizeof(dcaps.driver_name));
-		dcaps.panel_width    = fWidth;
-		dcaps.panel_height   = fHeight;
-		dcaps.logical_width  = fLogicalW;
-		dcaps.logical_height = fLogicalH;
-		dcaps.max_refresh_hz = fHz;
-		dcaps.supported_mods = NAMI_DISP_MOD_LINEAR | NAMI_DISP_MOD_QCOM_UBWC;
-		dcaps.enabled_mods   = NAMI_DISP_MOD_LINEAR | (sweet_ubwc_disp ? NAMI_DISP_MOD_QCOM_UBWC : 0u);
-		nami_display_caps_register(&dcaps);
-	}
-	{
-		uint32_t sc = 0;
-		PE_parse_boot_argn("sweetcorners", &sc, sizeof(sc));
-		if (sc != 0) {
-			(void)sweet_hw_corners_enable_boot(this);
+	if (fHasQcomDpu) {
+		sweet_surface_scan_reserve();   /* 0979: the scanout slots' memory before userland (sweetscanout) */
+		/* SYS-22 / SYS-26: register Qualcomm SDE/DPU backend and linear+UBWC caps. */
+		nami_dpu_register(&sweet_qcom_dpu_ops, this);
+		{
+			uint32_t sc = 0;
+			PE_parse_boot_argn("sweetcorners", &sc, sizeof(sc));
+			if (sc != 0) {
+				(void)sweet_hw_corners_enable_boot(this);
+			}
+			uint32_t sd = 2;
+			if (PE_parse_boot_argn("sweetdither", &sd, sizeof(sd)) && sd <= 2) {
+				sweet_mdp_dither_mode = sd;
+			}
 		}
-		uint32_t sd = 2;
-		if (PE_parse_boot_argn("sweetdither", &sd, sizeof(sd)) && sd <= 2) {
-			sweet_mdp_dither_mode = sd;
+		if (sweet_surface_scan_mode() == 1) {
+			sweet_scan_set(this, true, "boot-arg sweetscanout=1");  /* 0976 */
+		} else if (sweet_surface_scan_mode() == 2) {
+			sweet_scan_auto_armed = true;   /* 1046: on at the first slot surface's swap (AppleCLCD::swap) */
 		}
+		IOLog("SWEET SCANOUT: sweetscanout=%u (1046: 0 off, 1 on at start, 2 = default: on at the first slot swap, "
+		    "3 slots only)%s\n", sweet_surface_scan_mode(), sweet_scan_auto_armed ? ": auto armed" : "");
+	} else {
+		/* SYS-26: warm linear framebuffer fallback when no Qualcomm MDSS/DPU is present. */
+		nami_dpu_warm_fb_configure((void *)fPixels, fPhys, fWidth, fHeight, fRowBytes);
+		IOLog("SWEET FB: no Qualcomm MDSS present; using warm linear framebuffer fallback (%ux%u linear)\n",
+		    fWidth, fHeight);
 	}
-	if (sweet_surface_scan_mode() == 1) {
-		sweet_scan_set(this, true, "boot-arg sweetscanout=1");  /* 0976 */
-	} else if (sweet_surface_scan_mode() == 2) {
-		sweet_scan_auto_armed = true;   /* 1046: on at the first slot surface's swap (AppleCLCD::swap) */
-	}
-	IOLog("SWEET SCANOUT: sweetscanout=%u (1046: 0 off, 1 on at start, 2 = default: on at the first slot swap, "
-	    "3 slots only)%s\n", sweet_surface_scan_mode(), sweet_scan_auto_armed ? ": auto armed" : "");
 	IOLog("SWEET FB: sweetfbx %#x, panel %u Hz\n", sweet_fbx, fHz);
 	registerService();
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u (%u ppi)\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH, fDotPitch);
-	{
+	if (fHasQcomDpu) {
 		/* DSP-08 step 6: the MDSS vsync IRQ ticks by default (owner, 2026-12-19); boot-arg sweetvirq=0|2 overrides. */
 		uint32_t vm = 1;
 		PE_parse_boot_argn("sweetvirq", &vm, sizeof(vm));
@@ -4511,7 +4700,7 @@ AppleCLCD::measureFcPeriod(uint32_t edges)
 bool
 AppleCLCD::setHz(uint32_t hz, bool tc)
 {
-	if (hz != 60 && hz != 90) {
+	if (fPanel == NULL || fPanel->set_refresh_hz == NULL) {
 		return false;
 	}
 	if (fDsi == NULL) {
@@ -4530,9 +4719,8 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 		}
 		fBlPkt = (volatile uint32_t *)ml_io_map((vm_offset_t)bl_pkt_pa, 0x1000);
 	}
-	const uint8_t pkt[4] = { 0x53, (uint8_t)(hz == 90 ? 0x38 : 0x28), 0x15, 0x80 };   /* short write, last */
-	bool ok = dsiSend(pkt, sizeof(pkt));
-	IOLog("SWEET FB: hz %u: DCS 0x53 %#x %s\n", hz, pkt[1], ok ? "sent" : "NO DMA DONE");
+	bool ok = fPanel->set_refresh_hz(&fDsiHost, hz);
+	IOLog("SWEET FB: hz %u (%s): %s\n", hz, fPanel->name ? fPanel->name : "panel", ok ? "sent" : "NO DMA DONE");
 	if (!ok) {
 		return false;
 	}
@@ -4556,7 +4744,7 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 	if (fLock != NULL) {
 		IOLockUnlock(fLock);
 	}
-	if (tc && old != hz) {
+	if (fHasQcomDpu && tc && old != hz) {
 		uint32_t v = sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_SYNC_VSYNC), cnt = v & 0x7ffff;
 		if (fBaseTearVsync == 0 && old == 60 && cnt != 0) {
 			fBaseTearVsync = cnt;
@@ -4568,8 +4756,16 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 		}
 		IOLog("SWEET FB: hz %u: tear-check vsync %#x -> %#x\n", hz, v, sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_SYNC_VSYNC));
 	}
-	(void)measureFcPeriod(16);
+	if (fHasQcomDpu) {
+		(void)measureFcPeriod(16);
+	}
 	if (sweet_fb_instance != NULL) {
+		if (fHasQcomDpu) {
+			struct nami_display_caps dcaps;
+			if (sweet_dpu_get_caps(this, &dcaps)) {
+				nami_display_caps_register(&dcaps);
+			}
+		}
 		if (sweet_fbx & SWEET_FBX_MODES) {
 			publishModes();
 		}

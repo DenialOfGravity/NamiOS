@@ -24,6 +24,7 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include "NamiSurface.h"
+#include "NamiNv12Turn.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -1551,6 +1552,31 @@ m2_cpu_fallback(NamiSurface *src, const struct m2_surf_geom *sg,
 				}
 			}
 		}
+		m2_apply_border_fill(dstBase, dg, req, dstX, dstY, dstW, dstH);
+		m2_flush_surface_poc(dst);
+		__atomic_store_n(&dst->cohClean, 1, __ATOMIC_RELEASE);
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		__atomic_fetch_add(&m2_st.cpu_calls, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&m2_st.cpu_us_total, ns / 1000ULL, __ATOMIC_RELAXED);
+		return kIOReturnSuccess;
+	}
+
+	/* SYS-04: NV12 -> NV12 with a new size (Camera's preview turns and scales in one call): no detour through RGB */
+	if (sg->isNv12 && !sg->isP010 && dg->isNv12 && !dg->isP010 && sg->fmt == dg->fmt &&
+	    (rot90 || srcCsc == dstCsc) && sg->w > 0 && sg->h > 0 &&
+	    ((dstX | dstY | dstW | dstH) & 1u) == 0u) {
+		struct nami_nv12_turn t = {
+			.srcY = srcBase + sg->off0, .srcUV = srcBase + sg->off1,
+			.dstY = dstBase + dg->off0, .dstUV = dstBase + dg->off1,
+			.srcStrideY = sg->stride0, .srcStrideUV = sg->stride1,
+			.dstStrideY = dg->stride0, .dstStrideUV = dg->stride1,
+			.srcW = sg->w, .srcH = sg->h,
+			.cropX16 = srcX16, .cropY16 = srcY16, .cropW16 = srcW16, .cropH16 = srcH16,
+			.dstX = dstX, .dstY0 = dstY, .dstW = dstW, .dstH = dstH,
+			.rot90 = rot90, .flipH = flipH, .flipV = flipV,
+		};
+		nami_nv12_turn(&t);
 		m2_apply_border_fill(dstBase, dg, req, dstX, dstY, dstW, dstH);
 		m2_flush_surface_poc(dst);
 		__atomic_store_n(&dst->cohClean, 1, __ATOMIC_RELEASE);

@@ -267,6 +267,13 @@ build_ios27-userland() {
 	install -m755 phone/store/out/sweetfpdecrypt "$U/var/local/bin/sweetfpdecrypt"
 	install -m755 phone/store/out/namifpcd "$U/var/local/bin/namifpcd"
 	install -m755 phone/store/out/runmobile "$U/var/local/bin/runmobile"
+	# SYS-04: the VideoToolbox plug-ins for the Venus video hardware (clients of the kernel service SweetVenus) and the
+	# camera library cameracaptured loads
+	bash phone/video/build.sh && bash phone/camera/build.sh || return 1
+	mkdir -p "$U/System/Library/VideoDecoders" "$U/System/Library/VideoEncoders"
+	install -m755 phone/video/out/ExampleIPB.videodecoder "$U/System/Library/VideoDecoders/ExampleIPB.videodecoder"
+	install -m755 phone/video/out/ExampleIPB.videoencoder "$U/System/Library/VideoEncoders/ExampleIPB.videoencoder"
+	install -m755 phone/camera/out/NamiCamera.dylib "$U/var/local/lib/NamiCamera.dylib"
 	# SYS-03: the iOS 16 on-phone debugging tools (phone/tools: sweetmon, sweettrace, namictl, pvm, tsample, ...,
 	# toybox-full). A name that is also a pinned bootstrap import below keeps the pinned binary (it is overwritten).
 	bash phone/tools/build.sh || return 1

@@ -13,6 +13,7 @@ depends = ["QcomSoC"]
 description = "Qualcomm Spectra Camera ISP/ICP and Venus hardware video codec"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_cam.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_ife.c",
   "xnu/src/bsd/dev/nami/qcom/nami_icp.c",
   "xnu/src/bsd/dev/nami/qcom/nami_venus.c",
   "xnu/src/iokit/Kernel/arm/nami/qcom/NamiVenus.cpp",

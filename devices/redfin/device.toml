@@ -313,6 +313,8 @@ dsi_pkt_mem = 0xa2200000  # NamiOS choice: DSI command packet buffer inside cont
 # Camera and ICP
 cam_ife_lite = 0xacc4000
 cam_csid_lite = 0xacc8000
+cam_ife0 = 0xacaf000        # full IFE with the pixel path (SYS-04)
+cam_csid0 = 0xacb3000
 cam_csiphy0 = 0xace0000
 cam_refgen = 0xff1000
 cam_icp_sierra = 0xac10000

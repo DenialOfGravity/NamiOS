@@ -113,6 +113,7 @@ ROOTS="/private/var/local=/var/local
 /System/Library/Extensions/NamiMetal.bundle=/System/Library/Extensions/NamiMetal.bundle
 ?/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver=/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver
 ?/System/Library/VideoDecoders/ExampleIPB.videodecoder=/System/Library/VideoDecoders/ExampleIPB.videodecoder
+?/System/Library/VideoEncoders/ExampleIPB.videoencoder=/System/Library/VideoEncoders/ExampleIPB.videoencoder
 /System/Library/xpc=/System/Library/xpc
 ?/Applications/SweetControl.app=/Applications/SweetControl.app
 $MG=$MG

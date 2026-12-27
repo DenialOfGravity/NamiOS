@@ -485,7 +485,8 @@ nami_camera_pack_wire_frame(const struct nami_camera_frame_meta *m,
 	}
 	memset(f, 0, sizeof(*f));
 	memcpy(f->magic, NAMI_CAM_FRAME_MAGIC, 8);
-	f->header_bytes = (uint32_t)sizeof(*f);
+	f->header_bytes = (uint32_t)sizeof(*f) +
+	    (m->format == NAMI_CAM_FMT_NV12 ? (uint32_t)sizeof(struct nami_camera_wire_nv12) : 0u);
 	f->width = m->width;
 	f->height = m->height;
 	f->stride = m->stride;
@@ -512,8 +513,71 @@ nami_camera_pack_wire_frame(const struct nami_camera_frame_meta *m,
 	f->reserved[4] = m->fps_milli;
 }
 
+/* The part of the header that follows it for NV12 frames; false (nothing to send) for every other format. */
+bool
+nami_camera_pack_wire_nv12(const struct nami_camera_frame_meta *m, struct nami_camera_wire_nv12 *n)
+{
+	if (m == NULL || n == NULL || m->format != NAMI_CAM_FMT_NV12) {
+		return false;
+	}
+	memset(n, 0, sizeof(*n));
+	n->plane1_offset = m->uv_offset;
+	n->plane1_stride = m->uv_stride;
+	n->wb_r = m->wb_r;
+	n->wb_g = m->wb_g;
+	n->wb_b = m->wb_b;
+	n->isp = 1;
+	return true;
+}
+
+/* COLOUR: the sizes are checked here, so a backend gets whole tables only */
+static int
+cam_dispatch_colour(const struct nami_camera_wire_cmd *c, const void *data, uint32_t bytes)
+{
+	struct nami_camera_control ctrl;
+	uint32_t want;
+
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.id = NAMI_CAM_CTRL_COLOUR;
+	ctrl.u.colour.table = c->a;
+	switch (c->a) {
+	case NAMI_CAM_COLOUR_MATRIX:
+		want = 9u * (uint32_t)sizeof(int32_t);
+		break;
+	case NAMI_CAM_COLOUR_GAMMA:
+		want = NAMI_CAM_GAMMA_KNOTS * (uint32_t)sizeof(uint16_t);
+		break;
+	case NAMI_CAM_COLOUR_SHADING:
+		want = 4u * (uint32_t)sizeof(uint16_t) + NAMI_CAM_SHADING_BYTES;
+		break;
+	default:
+		return EINVAL;
+	}
+	if (c->bytes != 0u) {
+		if (c->bytes != want || bytes < want || data == NULL) {
+			return EINVAL;
+		}
+		ctrl.u.colour.values = data;
+		if (c->a == NAMI_CAM_COLOUR_SHADING) {
+			const uint16_t *head = (const uint16_t *)data;
+			if (head[0] != NAMI_CAM_SHADING_W || head[1] != NAMI_CAM_SHADING_H || head[2] != 4u || head[3] != 12u) {
+				return EINVAL;
+			}
+			ctrl.u.colour.values = head + 4;
+		}
+	}
+	return nami_camera_set_control(&ctrl);
+}
+
 int
 nami_camera_dispatch_wire_cmd(const struct nami_camera_wire_cmd *c)
+{
+	return nami_camera_dispatch_wire_cmd_data(c, NULL, 0u);
+}
+
+/* `data`: the `bytes` that came after the command (4-byte aligned), at most what c->bytes says */
+int
+nami_camera_dispatch_wire_cmd_data(const struct nami_camera_wire_cmd *c, const void *data, uint32_t bytes)
 {
 	if (c == NULL) {
 		return EINVAL;
@@ -528,6 +592,18 @@ nami_camera_dispatch_wire_cmd(const struct nami_camera_wire_cmd *c)
 
 	switch (c->command) {
 	case NAMI_CAM_CMD_EXPOSURE:
+		if (data != NULL && c->bytes >= 12u && bytes >= 12u) {
+			const uint32_t *wb = (const uint32_t *)data;
+			ctrl.id = NAMI_CAM_CTRL_WHITE_BALANCE;
+			ctrl.u.white_balance.r = wb[0];
+			ctrl.u.white_balance.g = wb[1];
+			ctrl.u.white_balance.b = wb[2];
+			int err = nami_camera_set_control(&ctrl);
+			if (c->a == 0u) {
+				return err;     /* the white balance alone */
+			}
+			memset(&ctrl, 0, sizeof(ctrl)); /* a backend without a pixel path still takes the exposure */
+		}
 		ctrl.id = NAMI_CAM_CTRL_EXPOSURE;
 		ctrl.u.exposure.lines = c->a;
 		ctrl.u.exposure.gain = c->b;
@@ -562,6 +638,18 @@ nami_camera_dispatch_wire_cmd(const struct nami_camera_wire_cmd *c)
 		    (c->b > NAMI_CAM_FLASH_FRAMES_MAX ? NAMI_CAM_FLASH_FRAMES_MAX : c->b);
 		return nami_camera_flash_strobe(c->a, frames, c->c == 1u);
 	}
+
+	case NAMI_CAM_CMD_FORMAT:
+		if (c->a != NAMI_CAM_FMT_RAW10 && c->a != NAMI_CAM_FMT_NV12) {
+			return EINVAL;
+		}
+		ctrl.id = NAMI_CAM_CTRL_FORMAT;
+		ctrl.u.format.format = c->a;
+		ctrl.u.format.modes = c->b != 0u ? c->b : 0xffffffffu;
+		return nami_camera_set_control(&ctrl);
+
+	case NAMI_CAM_CMD_COLOUR:
+		return cam_dispatch_colour(c, data, bytes);
 
 	case NAMI_CAM_CMD_KEEP:
 		return ENOTSUP;
@@ -678,7 +766,13 @@ nami_camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	struct nami_camera_wire_frame wire;
 	nami_camera_pack_wire_frame(&frame.meta, &wire);
 
+	struct nami_camera_wire_nv12 nv12;
+	bool has_nv12 = nami_camera_pack_wire_nv12(&frame.meta, &nv12);
+
 	error = uiomove((caddr_t)&wire, (int)MIN(sizeof(wire), (size_t)uio_resid(uio)), uio);
+	if (error == 0 && has_nv12 && uio_resid(uio) > 0) {
+		error = uiomove((caddr_t)&nv12, (int)MIN(sizeof(nv12), (size_t)uio_resid(uio)), uio);
+	}
 	if (error == 0 && uio_resid(uio) > 0 && frame.data != NULL && frame.data_bytes > 0) {
 		uint32_t n = (uint32_t)MIN((uint64_t)frame.data_bytes, (uint64_t)uio_resid(uio));
 		vm_offset_t at = (vm_offset_t)(uintptr_t)frame.data;
@@ -710,13 +804,21 @@ static int
 nami_camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	struct nami_camera_wire_cmd c;
+	uint32_t data[(NAMI_CAM_CMD_DATA_MAX + 3u) / 4u];       /* 1776 bytes: the shading table */
+	uint32_t bytes = 0;
 	int error;
 
 	if (uio_resid(uio) < (user_ssize_t)sizeof(c) ||
 	    (error = uiomove((caddr_t)&c, (int)sizeof(c), uio)) != 0) {
 		return EINVAL;
 	}
-	return nami_camera_dispatch_wire_cmd(&c);
+	if (c.bytes != 0u && uio_resid(uio) > 0) {
+		bytes = MIN(c.bytes, (uint32_t)MIN((user_ssize_t)sizeof(data), uio_resid(uio)));
+		if (uiomove((caddr_t)data, (int)bytes, uio) != 0) {
+			return EINVAL;
+		}
+	}
+	return nami_camera_dispatch_wire_cmd_data(&c, bytes != 0u ? data : NULL, bytes);
 }
 
 static const struct cdevsw nami_camdev_cdevsw = {

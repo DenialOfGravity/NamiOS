@@ -1,23 +1,28 @@
 /*
  * vtdecode: can this phone decode video, how fast, and in hardware or software?
- *   vtdecode FILE [SECONDS]
+ *   vtdecode FILE [SECONDS] [--crc]
  * 1. AVAssetReader decodes the first video track to BGRA (the whole AVFoundation/VideoToolbox path) and
  *    prints frames, wall time and fps.
  * 2. VTIsHardwareDecodeSupported for the track's codec, and a VTDecompressionSession created with
  *    RequireHardwareAcceleratedVideoDecoder: prints its OSStatus (0 = hardware decoder exists).
+ * --crc: decode to the codec's own planes instead (420v, or x420 for 10 bits) and print the CRC32 of each picture's
+ *    visible luma, rows tight (x420: 16-bit little-endian words, the value in the top 10 bits). H.264 and HEVC decoding
+ *    is exact, so these equal a reference decoder's.
  *   vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--frames N] [--quiet]
  * Video 4b (the vtvenus plugin, phone/video/vtvenus.c): an Annex B H.264 file (venusc's splitter, venus_h264.c)
  * through one VTDecompressionSession to '420v' buffers: CMSampleBuffers of AVCC access units, pts n/30 s, async +
  * temporal processing, then FinishDelayedFrames. --hw: require (default) / enable hardware (the decoder
  * specification keys), any (no keys), off (EnableHardware... = false: the software reference). --inproc:
  * kVTDecompressionSessionOption_AllowClientProcessDecode, so the decoder runs in this process instead of
- * mediaserverd (a plugin crash only kills vtdecode). Prints the session's hardware flag, then per output frame
+ * mediaserverd (a plugin crash only kills vtdecode). --plugin PATH (implies --inproc): load a decoder plug-in that
+ * is not installed (phone/video/out/ExampleIPB.videodecoder) and register it in this process only. Prints the session's hardware flag, then per output frame
  * (output order) pts, size, flags and the CRC32 of the visible luma (venusc's / venusctl's CRC), then frames,
  * dropped, errors, wall time (first DecodeFrame to the last frame) and fps. Exit 0: every AU came back as a frame.
  */
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/time.h>
 #include "venus_h264.h"
@@ -32,6 +37,7 @@ extern OSStatus VTDecompressionSessionCreateWithOptions(CFAllocatorRef, CMVideoF
 
 /* ---- --raw (video 4b) ---- */
 static pthread_mutex_t raw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t raw_cv = PTHREAD_COND_INITIALIZER;
 static int raw_out, raw_drop, raw_err, raw_quiet;
 static double raw_t_last;
 static uint8_t *raw_luma;
@@ -57,6 +63,7 @@ static void raw_output(void *refcon, void *frame, OSStatus st, VTDecodeInfoFlags
 		if (!raw_quiet)
 			printf("vtdecode: frame (AU %ld): status %d, info flags %#x, %s\n", (long)(intptr_t)frame, (int)st,
 			    (unsigned)flags, ib ? "image" : "no image");
+		pthread_cond_broadcast(&raw_cv);
 		pthread_mutex_unlock(&raw_mu);
 		return;
 	}
@@ -69,7 +76,7 @@ static void raw_output(void *refcon, void *frame, OSStatus st, VTDecodeInfoFlags
 		const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), pw = CVPixelBufferGetWidthOfPlane(pb, 0),
 		       ph = CVPixelBufferGetHeightOfPlane(pb, 0);
-		if (y && pw * ph <= raw_luma_cap) {
+		if (y && raw_luma && pw <= bpr && (ph == 0 || pw <= raw_luma_cap / ph)) {
 			for (size_t r = 0; r < ph; r++)
 				memcpy(raw_luma + r * pw, y + r * bpr, pw);
 			crc = crc32_buf(raw_luma, pw * ph);
@@ -86,6 +93,7 @@ static void raw_output(void *refcon, void *frame, OSStatus st, VTDecodeInfoFlags
 			    (long)(intptr_t)frame, w, h, f >> 24, f >> 16, f >> 8, f);
 	}
 	raw_out++;
+	pthread_cond_broadcast(&raw_cv);
 	pthread_mutex_unlock(&raw_mu);
 }
 
@@ -111,38 +119,59 @@ static int raw_nal(const uint8_t *s, size_t len, size_t *pos, size_t *off, size_
 
 static int raw_main(int argc, char **argv)
 {
-	const char *in = NULL, *hw = "require";
-	int inproc = 0, maxf = -1;
+	const char *in = NULL, *hw = "require", *plugin = NULL;
+	int inproc = 0, maxf = -1, lockstep = 0, sync_mode = 0;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "--hw") && i + 1 < argc)
 			hw = argv[++i];
 		else if (!strcmp(argv[i], "--inproc"))
 			inproc = 1;
+		else if (!strcmp(argv[i], "--plugin") && i + 1 < argc)
+			plugin = argv[++i], inproc = 1;
 		else if (!strcmp(argv[i], "--frames") && i + 1 < argc)
 			maxf = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--quiet"))
 			raw_quiet = 1;
+		else if (!strcmp(argv[i], "--lockstep"))
+			lockstep = 1;
+		else if (!strcmp(argv[i], "--sync"))
+			sync_mode = 1;
 		else if (!in && argv[i][0] != '-')
 			in = argv[i];
 		else
 			in = NULL, i = argc;
 	}
 	if (!in || maxf == 0 || (strcmp(hw, "require") && strcmp(hw, "enable") && strcmp(hw, "any") && strcmp(hw, "off"))) {
-		fprintf(stderr, "usage: vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--frames N] [--quiet]\n");
+		fprintf(stderr, "usage: vtdecode --raw IN.h264 [--hw require|enable|any|off] [--inproc] [--plugin PATH] [--frames N] [--quiet] [--lockstep] [--sync]\n");
 		return 2;
+	}
+	if (plugin) {
+		void *dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
+		void (*reg)(void) = dl ? (void (*)(void))dlsym(dl, "ExampleIPBDecoderRegister") : NULL;
+		if (!reg) {
+			printf("vtdecode: plug-in %s: %s\n", plugin, dlerror());
+			return 1;
+		}
+		reg();
+		printf("vtdecode: plug-in %s registered in this process\n", plugin);
 	}
 	FILE *fp = fopen(in, "rb");
 	if (!fp) {
 		printf("vtdecode: can't read %s\n", in);
 		return 1;
 	}
-	fseek(fp, 0, SEEK_END);
-	size_t len = (size_t)ftell(fp);
-	fseek(fp, 0, SEEK_SET);
+	long flen = fseek(fp, 0, SEEK_END) ? -1 : ftell(fp);
+	if (flen <= 0 || flen > INT32_MAX || fseek(fp, 0, SEEK_SET)) {
+		printf("vtdecode: %s: empty, over 2 GB or not seekable\n", in);
+		fclose(fp);
+		return 1;
+	}
+	size_t len = (size_t)flen;
 	uint8_t *s = malloc(len + 4);
 	if (!s || fread(s, 1, len, fp) != len) {
 		printf("vtdecode: can't read %s\n", in);
+		fclose(fp);
 		return 1;
 	}
 	fclose(fp);
@@ -191,11 +220,16 @@ static int raw_main(int argc, char **argv)
 	VTDecompressionSessionRef vs = NULL;
 	st = VTDecompressionSessionCreateWithOptions(NULL, fd, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs,
 	    &cb, (__bridge CFDictionaryRef)opts, &vs);
-	printf("vtdecode: session (--hw %s%s): OSStatus %d\n", hw, inproc ? ", in process" : ", remote (mediaserverd)", (int)st);
+	printf("vtdecode: session (--hw %s%s): OSStatus %d\n", hw, inproc ? ", in process" : ", remote", (int)st);
 	if (st || !vs)
 		return 1;
 	CFBooleanRef hwflag = NULL;
 	VTSessionCopyProperty(vs, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hwflag);
+	CFStringRef did = NULL;
+	if (!VTSessionCopyProperty(vs, CFSTR("DecoderID"), NULL, &did) && did)
+		printf("vtdecode: decoder: %s\n", [(__bridge id)did description].UTF8String);
+	if (did)
+		CFRelease(did);
 	printf("vtdecode: using hardware decoder: %s\n", hwflag == kCFBooleanTrue ? "yes" : hwflag ? "no" : "unknown");
 	if (hwflag)
 		CFRelease(hwflag);
@@ -228,8 +262,12 @@ static int raw_main(int argc, char **argv)
 			break;
 		}
 		VTDecodeInfoFlags info = 0;
-		st = VTDecompressionSessionDecodeFrame(vs, sb,
-		    kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing, (void *)(intptr_t)n, &info);
+		pthread_mutex_lock(&raw_mu);
+		int done_before = raw_out + raw_drop + raw_err;
+		pthread_mutex_unlock(&raw_mu);
+		VTDecodeFrameFlags dflags = sync_mode ? 0 :
+		    (kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing);
+		st = VTDecompressionSessionDecodeFrame(vs, sb, dflags, (void *)(intptr_t)n, &info);
 		CFRelease(sb);
 		CFRelease(bb);
 		sent++;
@@ -238,6 +276,33 @@ static int raw_main(int argc, char **argv)
 			printf("vtdecode: AU %d: DecodeFrame OSStatus %d\n", n, (int)st);
 			if (derr > 5)
 				break;
+		} else if (sync_mode) {
+			pthread_mutex_lock(&raw_mu);
+			int got = raw_out + raw_drop + raw_err;
+			pthread_mutex_unlock(&raw_mu);
+			if (got <= done_before) {
+				derr++;
+				printf("vtdecode: AU %d: --sync DecodeFrame returned 0 without emitting synchronously (info %#x)\n",
+				    n, (unsigned)info);
+				break;
+			}
+		} else if (lockstep) {
+			struct timespec ts;
+			struct timeval tv;
+			gettimeofday(&tv, NULL);
+			ts.tv_sec = tv.tv_sec + 2;
+			ts.tv_nsec = tv.tv_usec * 1000L;
+			pthread_mutex_lock(&raw_mu);
+			int rc = 0;
+			while (raw_out + raw_drop + raw_err <= done_before && rc == 0)
+				rc = pthread_cond_timedwait(&raw_cv, &raw_mu, &ts);
+			int got = raw_out + raw_drop + raw_err;
+			pthread_mutex_unlock(&raw_mu);
+			if (got <= done_before) {
+				derr++;
+				printf("vtdecode: AU %d: --lockstep TIMEOUT (2000 ms) waiting for frame emission\n", n);
+				break;
+			}
 		}
 	}
 	st = VTDecompressionSessionFinishDelayedFrames(vs);
@@ -253,17 +318,51 @@ static int raw_main(int argc, char **argv)
 	return out == sent && !derr && !err ? 0 : 1;
 }
 
+/* ---- --crc ---- */
+static OSType luma_format(CMFormatDescriptionRef fd)
+{
+	CFNumberRef n = CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_BitsPerComponent);
+	int bits = 8;
+	if (n)
+		CFNumberGetValue(n, kCFNumberIntType, &bits);
+	return bits > 8 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
+
+static void luma_crc(unsigned i, CMSampleBufferRef sb)
+{
+	CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+	OSType f = pb ? CVPixelBufferGetPixelFormatType(pb) : 0;
+	size_t bytes = f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? 2 : 1;
+	if (!pb || !CVPixelBufferIsPlanar(pb) || CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) {
+		printf("vtdecode: picture %u: no planes to read\n", i);
+		return;
+	}
+	const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	size_t w = CVPixelBufferGetWidthOfPlane(pb, 0) * bytes, h = CVPixelBufferGetHeightOfPlane(pb, 0),
+	       bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	uint8_t *t = y && w <= bpr && h && w <= SIZE_MAX / h ? malloc(w * h) : NULL;
+	if (t) {
+		for (size_t r = 0; r < h; r++)
+			memcpy(t + r * w, y + r * bpr, w);
+		printf("vtdecode: picture %u: %zux%zu %c%c%c%c luma crc32 %08x\n", i, w / bytes, h, f >> 24, f >> 16, f >> 8, f,
+		    crc32_buf(t, w * h));
+		free(t);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
 		if (argc > 1 && !strcmp(argv[1], "--raw"))
 			return raw_main(argc, argv);
 		if (argc < 2) {
-			fprintf(stderr, "usage: vtdecode FILE [SECONDS] | vtdecode --raw IN.h264 [--hw require|enable|any|off] "
+			fprintf(stderr, "usage: vtdecode FILE [SECONDS] [--crc] | vtdecode --raw IN.h264 [--hw require|enable|any|off] "
 			    "[--inproc] [--frames N] [--quiet]\n");
 			return 2;
 		}
-		double limit = argc > 2 ? atof(argv[2]) : 15;
+		int crc = argc > 2 && !strcmp(argv[argc - 1], "--crc");
+		double limit = argc > 2 + crc ? atof(argv[2]) : 15;
 		NSURL *u = [NSURL fileURLWithPath:@(argv[1])];
 		AVURLAsset *asset = [AVURLAsset URLAssetWithURL:u options:nil];
 		NSArray *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
@@ -272,6 +371,10 @@ int main(int argc, char **argv)
 			return 1;
 		AVAssetTrack *t = tracks[0];
 		CMFormatDescriptionRef fd = (__bridge CMFormatDescriptionRef)t.formatDescriptions.firstObject;
+		if (!fd) {
+			printf("no format description\n");
+			return 1;
+		}
 		FourCharCode codec = CMFormatDescriptionGetMediaSubType(fd);
 		CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fd);
 		printf("codec %c%c%c%c %dx%d nominal %.1f fps\n", codec >> 24, codec >> 16, codec >> 8, codec,
@@ -281,8 +384,10 @@ int main(int argc, char **argv)
 		NSDictionary *spec = @{ (__bridge id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES };
 		OSStatus st = VTDecompressionSessionCreate(NULL, fd, (__bridge CFDictionaryRef)spec, NULL, NULL, &s);
 		printf("VTDecompressionSession (require hardware): OSStatus %d\n", (int)st);
-		if (s)
+		if (s) {
 			VTDecompressionSessionInvalidate(s);
+			CFRelease(s);
+		}
 		s = NULL;
 		st = VTDecompressionSessionCreate(NULL, fd, NULL, NULL, NULL, &s);
 		printf("VTDecompressionSession (any decoder, software allowed): OSStatus %d\n", (int)st);
@@ -290,7 +395,10 @@ int main(int argc, char **argv)
 			CFBooleanRef hw = NULL;
 			VTSessionCopyProperty(s, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
 			printf("  using hardware decoder: %s\n", hw == kCFBooleanTrue ? "yes" : "no");
+			if (hw)
+				CFRelease(hw);
 			VTDecompressionSessionInvalidate(s);
+			CFRelease(s);
 		}
 
 		NSError *err = nil;
@@ -300,7 +408,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		AVAssetReaderTrackOutput *o = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:t
-		    outputSettings:@{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) }];
+		    outputSettings:@{ (id)kCVPixelBufferPixelFormatTypeKey: @(crc ? luma_format(fd) : kCVPixelFormatType_32BGRA) }];
 		[r addOutput:o];
 		if (![r startReading]) {
 			printf("startReading failed: %s\n", r.error.description.UTF8String);
@@ -312,13 +420,15 @@ int main(int argc, char **argv)
 			CMSampleBufferRef sb = [o copyNextSampleBuffer];
 			if (!sb)
 				break;
+			if (crc)
+				luma_crc(frames, sb);
 			frames++;
 			CFRelease(sb);
 			if (CFAbsoluteTimeGetCurrent() - t0 > limit)
 				break;
 		}
 		double dt = CFAbsoluteTimeGetCurrent() - t0;
-		printf("decoded %u frames in %.2f s = %.1f fps (status %ld %s)\n", frames, dt, frames / dt,
+		printf("decoded %u frames in %.2f s = %.1f fps (status %ld %s)\n", frames, dt, dt > 0 ? frames / dt : 0.0,
 		    (long)r.status, r.error ? r.error.description.UTF8String : "");
 	}
 	return 0;

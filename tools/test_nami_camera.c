@@ -569,6 +569,88 @@ test_wire_abi_and_commands(void)
 	printf("  [PASS] /dev/redwood-camera wire ABI & command dispatch\n");
 }
 
+/* SYS-04: NV12 frames and the commands that carry values (FORMAT, EXPOSURE + white balance, COLOUR) */
+static void
+test_wire_nv12_and_colour(void)
+{
+	assert(sizeof(struct nami_camera_wire_nv12) == 32);
+	nami_camera_reset_for_test();
+	struct mock_cam mc;
+	memset(&mc, 0, sizeof(mc));
+	assert(nami_camera_register_ops(&mock_ops, &mc) == 0);
+
+	/* An NV12 frame's header says 120 + 32 bytes; RAW10 has no second part */
+	struct nami_camera_frame_meta meta;
+	struct nami_camera_wire_frame wire;
+	struct nami_camera_wire_nv12 nv;
+	memset(&meta, 0, sizeof(meta));
+	meta.format = NAMI_CAM_FMT_NV12;
+	meta.stride = 2016;
+	meta.uv_offset = 2016 * 1512;
+	meta.uv_stride = 2016;
+	meta.wb_r = 500; meta.wb_g = 256; meta.wb_b = 400;
+	nami_camera_pack_wire_frame(&meta, &wire);
+	assert(wire.header_bytes == 152 && wire.format == NAMI_CAM_FMT_NV12);
+	assert(nami_camera_pack_wire_nv12(&meta, &nv));
+	assert(nv.plane1_offset == 2016 * 1512 && nv.plane1_stride == 2016 && nv.isp == 1);
+	assert(nv.wb_r == 500 && nv.wb_g == 256 && nv.wb_b == 400);
+	meta.format = NAMI_CAM_FMT_RAW10;
+	assert(!nami_camera_pack_wire_nv12(&meta, &nv));
+
+	/* FORMAT: 0 modes = all; other formats refused */
+	struct nami_camera_wire_cmd c = { .command = NAMI_CAM_CMD_FORMAT, .a = NAMI_CAM_FMT_NV12 };
+	assert(nami_camera_dispatch_wire_cmd(&c) == 0);
+	assert(mc.last_ctrl.id == NAMI_CAM_CTRL_FORMAT && mc.last_ctrl.u.format.format == NAMI_CAM_FMT_NV12 &&
+	       mc.last_ctrl.u.format.modes == 0xffffffffu);
+	c.b = 0xfffffffeu;
+	assert(nami_camera_dispatch_wire_cmd(&c) == 0 && mc.last_ctrl.u.format.modes == 0xfffffffeu);
+	c.a = 3;
+	assert(nami_camera_dispatch_wire_cmd(&c) == EINVAL);
+
+	/* EXPOSURE with 12 bytes behind it: the white balance, then the exposure; a = 0: the white balance alone */
+	uint32_t wb[3] = { 500, 256, 0 };
+	c = (struct nami_camera_wire_cmd){ .command = NAMI_CAM_CMD_EXPOSURE, .bytes = sizeof(wb), .a = 800, .b = 512 };
+	uint32_t calls = mc.ctrl_calls;
+	assert(nami_camera_dispatch_wire_cmd_data(&c, wb, sizeof(wb)) == 0);
+	assert(mc.ctrl_calls == calls + 2 && mc.last_ctrl.id == NAMI_CAM_CTRL_EXPOSURE && mc.last_ctrl.u.exposure.lines == 800);
+	c.a = 0;
+	assert(nami_camera_dispatch_wire_cmd_data(&c, wb, sizeof(wb)) == 0);
+	assert(mc.ctrl_calls == calls + 3 && mc.last_ctrl.id == NAMI_CAM_CTRL_WHITE_BALANCE);
+	assert(mc.last_ctrl.u.white_balance.r == 500 && mc.last_ctrl.u.white_balance.b == 0);
+	assert(nami_camera_dispatch_wire_cmd_data(&c, wb, 8) == 0);     /* short: an exposure as before */
+	assert(mc.last_ctrl.id == NAMI_CAM_CTRL_EXPOSURE);
+
+	/* COLOUR: whole tables or none */
+	uint32_t data[(NAMI_CAM_CMD_DATA_MAX + 3) / 4];
+	memset(data, 0, sizeof(data));
+	static const struct { uint32_t table, bytes; } tables[] = {
+		{ NAMI_CAM_COLOUR_MATRIX, 36 }, { NAMI_CAM_COLOUR_GAMMA, 130 }, { NAMI_CAM_COLOUR_SHADING, 8 + 1768 },
+	};
+	uint16_t *head = (uint16_t *)data;
+	for (unsigned i = 0; i < 3; i++) {
+		bool shading = tables[i].table == NAMI_CAM_COLOUR_SHADING;
+		c = (struct nami_camera_wire_cmd){ .command = NAMI_CAM_CMD_COLOUR, .a = tables[i].table, .bytes = tables[i].bytes };
+		if (shading) {
+			assert(nami_camera_dispatch_wire_cmd_data(&c, data, c.bytes) == EINVAL);        /* no 17 x 13 x 4 */
+			head[0] = 17; head[1] = 13; head[2] = 4; head[3] = 12;
+		}
+		assert(nami_camera_dispatch_wire_cmd_data(&c, data, c.bytes) == 0);
+		assert(mc.last_ctrl.id == NAMI_CAM_CTRL_COLOUR && mc.last_ctrl.u.colour.table == tables[i].table);
+		assert(mc.last_ctrl.u.colour.values == (shading ? (const void *)(head + 4) : (const void *)data));
+		calls = mc.ctrl_calls;
+		assert(nami_camera_dispatch_wire_cmd_data(&c, data, c.bytes - 4) == EINVAL);    /* less came than said */
+		c.bytes -= 4;
+		assert(nami_camera_dispatch_wire_cmd_data(&c, data, c.bytes) == EINVAL);        /* not the table's size */
+		assert(mc.ctrl_calls == calls);
+		c.bytes = 0;
+		assert(nami_camera_dispatch_wire_cmd(&c) == 0 && mc.last_ctrl.u.colour.values == NULL);
+	}
+	c = (struct nami_camera_wire_cmd){ .command = NAMI_CAM_CMD_COLOUR, .a = 4 };
+	assert(nami_camera_dispatch_wire_cmd(&c) == EINVAL);
+
+	printf("  [PASS] NV12 frame header, FORMAT, white balance and COLOUR commands\n");
+}
+
 static void
 test_isp_postproc(void)
 {
@@ -606,6 +688,7 @@ main(void)
 	test_registration_and_minimal_ops();
 	test_mock_backend_dispatch();
 	test_wire_abi_and_commands();
+	test_wire_nv12_and_colour();
 	test_isp_postproc();
 	printf("ALL PASSED\n");
 	return 0;

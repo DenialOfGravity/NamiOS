@@ -36,7 +36,21 @@ enum nami_camera_wire_cmd_id {
 	NAMI_CAM_CMD_SENSOR   = 3,
 	NAMI_CAM_CMD_FOCUS    = 4,
 	NAMI_CAM_CMD_FLASH    = 5,
+	NAMI_CAM_CMD_FORMAT   = 6,      /* a: enum nami_camera_pixel_format wanted, b: bit mask of modes (0 = all) */
+	NAMI_CAM_CMD_COLOUR   = 7,      /* a: enum nami_camera_colour_table, its values follow (none: the default) */
 };
+
+/* COLOUR's tables; the values follow the command, `bytes` long */
+enum nami_camera_colour_table {
+	NAMI_CAM_COLOUR_MATRIX  = 1,    /* int32_t[9], 4096 = 1.0, rows R G B out, columns R G B in */
+	NAMI_CAM_COLOUR_GAMMA   = 2,    /* uint16_t[65], output 0..1023 at input i/64 */
+	NAMI_CAM_COLOUR_SHADING = 3,    /* uint16_t[4] {17, 13, 4, 12}, then uint16_t[4][13][17] R Gr Gb B, 4096 = 1.0 */
+};
+#define NAMI_CAM_GAMMA_KNOTS            65u
+#define NAMI_CAM_SHADING_W              17u
+#define NAMI_CAM_SHADING_H              13u
+#define NAMI_CAM_SHADING_BYTES          (4u * NAMI_CAM_SHADING_H * NAMI_CAM_SHADING_W * 2u)
+#define NAMI_CAM_CMD_DATA_MAX           (8u + NAMI_CAM_SHADING_BYTES)
 
 /* Frame flags packed into wire header reserved[0] */
 #define NAMI_CAM_FLAG_FLASH_LIT         (1u << 0)
@@ -91,6 +105,18 @@ struct nami_camera_wire_frame {
 	uint32_t reserved[5];
 };
 
+/*
+ * Follows the 120-byte header when format is NAMI_CAM_FMT_NV12 (header_bytes covers both). The frame's stride is the
+ * luma plane's. EXPOSURE may carry three uint32_t (R, G, B, 256 = 1x, 0 = as it is) for the white balance.
+ */
+struct nami_camera_wire_nv12 {
+	uint32_t plane1_offset;         /* the CbCr plane, from the frame's first byte */
+	uint32_t plane1_stride;
+	uint32_t wb_r, wb_g, wb_b;      /* the white balance it was made with, 256 = 1x */
+	uint32_t isp;                   /* 1: made by the hardware's pixel path */
+	uint32_t reserved[2];
+};
+
 /* Exact binary command struct written to /dev/redwood-camera (24 bytes). */
 struct nami_camera_wire_cmd {
 	uint32_t command;
@@ -104,6 +130,8 @@ struct nami_camera_wire_cmd {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct nami_camera_wire_frame) == 120,
     "nami_camera_wire_frame ABI size mismatch");
+_Static_assert(sizeof(struct nami_camera_wire_nv12) == 32,
+    "nami_camera_wire_nv12 ABI size mismatch");
 _Static_assert(sizeof(struct nami_camera_wire_cmd) == 24,
     "nami_camera_wire_cmd ABI size mismatch");
 #endif
@@ -188,6 +216,10 @@ struct nami_camera_frame_meta {
 	uint32_t focus;
 	uint32_t flags;        /* NAMI_CAM_FLAG_* */
 	uint32_t fps_milli;
+	/* only with format NAMI_CAM_FMT_NV12 (stride is then the luma plane's) */
+	uint32_t uv_offset;    /* the CbCr plane, from the frame's first byte */
+	uint32_t uv_stride;
+	uint32_t wb_r, wb_g, wb_b; /* the white balance the hardware applied, 256 = 1x */
 };
 
 /* Dequeued frame returned by backend->dequeue_frame() and released via release_frame() */
@@ -206,6 +238,9 @@ enum nami_camera_ctrl_id {
 	NAMI_CAM_CTRL_FPS         = 4,
 	NAMI_CAM_CTRL_RESOLUTION  = 5,
 	NAMI_CAM_CTRL_GAIN        = 6,
+	NAMI_CAM_CTRL_FORMAT      = 7,
+	NAMI_CAM_CTRL_WHITE_BALANCE = 8,
+	NAMI_CAM_CTRL_COLOUR      = 9,
 };
 
 struct nami_camera_control {
@@ -237,10 +272,21 @@ struct nami_camera_control {
 			uint32_t gain;
 			uint32_t dgain;
 		} gain;
+		struct {
+			uint32_t format; /* NAMI_CAM_FMT_RAW10 or _NV12, until the last close */
+			uint32_t modes;  /* bit n: for mode n */
+		} format;
+		struct {
+			uint32_t r, g, b; /* 256 = 1x, 0 = as it is */
+		} white_balance;
+		struct {
+			uint32_t table;     /* enum nami_camera_colour_table */
+			const void *values; /* its values (sizes checked by the core), NULL = the default */
+		} colour;
 	} u;
 };
 
-#define NAMI_CAMERA_OPS_ABI_VERSION     1u
+#define NAMI_CAMERA_OPS_ABI_VERSION     2u      /* 2: SYS-04, NV12 frames, FORMAT / WHITE_BALANCE / COLOUR */
 #define NAMI_CAMERA_ISP_OPS_ABI_VERSION 1u
 #define NAMI_TORCH_OPS_ABI_VERSION      1u
 
@@ -322,7 +368,10 @@ int  nami_camera_isp_status(char *buf, size_t len);
 /* --- Pure wire-protocol & formatting helpers (compiled in KERNEL and host tests) --- */
 void nami_camera_pack_wire_frame(const struct nami_camera_frame_meta *meta,
          struct nami_camera_wire_frame *wire_out);
+bool nami_camera_pack_wire_nv12(const struct nami_camera_frame_meta *meta,
+         struct nami_camera_wire_nv12 *wire_out);
 int  nami_camera_dispatch_wire_cmd(const struct nami_camera_wire_cmd *cmd);
+int  nami_camera_dispatch_wire_cmd_data(const struct nami_camera_wire_cmd *cmd, const void *data, uint32_t bytes);
 void nami_camera_format_driver(char *buf, size_t len);
 void nami_camera_format_sensors(char *buf, size_t len);
 

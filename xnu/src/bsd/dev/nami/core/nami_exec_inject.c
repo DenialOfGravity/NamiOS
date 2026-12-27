@@ -45,7 +45,8 @@ static char sweet_exec_inject_conf[4096] =
     "/var/local/lib/NamiHaptics.dylib SpringBoard Preferences; "
     "/var/local/lib/NamiFPS.dylib @ui; "
     "/var/local/lib/ios27-shims/sweet_mescal_shim.dylib AppStore appstored itunesstored accountsd amsaccountsd; "
-    "/var/local/lib/ios27-shims/sweet_icloud_shim.dylib Preferences accountsd appleaccountd akd cdpd cloudd ind familycircled";
+    "/var/local/lib/ios27-shims/sweet_icloud_shim.dylib Preferences accountsd appleaccountd akd cdpd cloudd ind familycircled; "
+    "/var/local/lib/NamiCamera.dylib cameracaptured";
 
 static int
 sysctl_sweet_exec_inject SYSCTL_HANDLER_ARGS

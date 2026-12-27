@@ -3,50 +3,8 @@
 # decision: add it by hand with a "# why" behind it.
 
 # call
-call iokit/SweetAudio2 _sweet_mic_kernel_read (sweet_mic) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetAudio2 _sweet_mic_kernel_start (sweet_mic) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetAudio2 _sweet_mic_kernel_stop (sweet_mic) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_battery_temperature (sweet_charger) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_charger_full_count (sweet_charger) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_charger_get_adapter (sweet_charger) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_charger_set_soc (sweet_charger) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_power_external_start (sweet_charger) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_spmi_init (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_spmi_read (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetBattery _sweet_spmi_write_gauge (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetMesa _sweet_fpc_kset (sweet_fpc) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetNFC _sweet_nfc_uc_call (sweet_nfc) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetNFC _sweet_nfc_uc_event (sweet_nfc) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetPlatformExpert _sweet_pon_set_ps_hold_shutdown (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetPlatformExpert _sweet_pon_set_reboot_reason (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetPlatformExpert _sweet_reboot_fastboot (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetPlatformExpert _sweet_spmi_init (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call iokit/SweetPlatformExpert _sweet_spmi_read (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
-call ours/SweetHID _sweet_cpufreq_boost (sweet_cpufreq) # SYS-12 step 6: deferred until SYS-14 merges
 
 # kpi
-kpi periph/sweet_charger _sysctl_io_number
-kpi periph/sweet_charger _sysctl_io_string
-kpi periph/sweet_fpc _clear_wait
-kpi periph/sweet_fpc _sysctl_io_number
-kpi periph/sweet_haptic _clear_wait
-kpi periph/sweet_haptic _kernel_thread_start_priority
-kpi periph/sweet_haptic _sysctl_io_number
-kpi periph/sweet_keys _clear_wait
-kpi periph/sweet_keys _ml_get_hwclock
-kpi periph/sweet_keys _sysctl_io_number
-kpi periph/sweet_nfc _sysctl_io_number
-kpi periph/sweet_nfc _vm_shared_region_deallocate
-kpi periph/sweet_nfc _vm_shared_region_get
-kpi periph/sweet_nfc _vm_shared_region_start_address
-kpi periph/sweet_sects _kernel_thread_start_priority
-kpi periph/sweet_torch _clear_wait
-kpi periph/sweet_torch _sysctl_io_number
-kpi qcom/sweet_cpufreq _clear_wait
-kpi qcom/sweet_cpufreq _sysctl_io_number
-kpi qcom/sweet_geniuart _clear_wait
-kpi qcom/sweet_mic _ml_io_map_unmappable # SYS-12 step 2: moved from core/; reduce in step 7
-kpi qcom/sweet_spmi _sysctl_io_number
 
 # hw
 hw periph/sweet_cs35l41.c CS_DSP1_CTRL_BASE

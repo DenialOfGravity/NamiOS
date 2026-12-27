@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | SYS-39/antigravity |
 | Branch | `task/SYS-39` (worktree `~/wt27/SYS-39`) |
 | Priority | tier 2 of 4 |
@@ -125,3 +125,4 @@ making both `merge-check` and `layer-audit.py` cleanly kext-aware:
 
 ## Result log
 - 2026-12-27 22:32 SYS-39/antigravity [r27-sys04-6 (1E01442F)]: started host-only work in ~/wt27/SYS-39 on task/SYS-39; read learnings tooling L73-L75, L77, L79 and build L9 (SYS-04 holds exclusive phone lease so using PA_ACTOR until idle); inspected build-device-kexts.py, mkimage.py, track.py, layer-audit.py, nami-kext-link.py; next: implement kext provenance in build-device-kexts.py and mkimage.py
+- 2026-12-27 22:42 SYS-39/antigravity [r27-sys04-7 (1E01442F)]: merged: task/SYS-39 (2c15a619, merge 8af26544); host-only verified: build-device-kexts.py --all-devices --check-sync (17 registry kexts, 5 devices), validate-repo.py (160 py / 47 sh), check-nami-abi.py --check, layer-audit.py --check --source-only and --kexts, xnu-diff-audit.py --check, tools/tests (52/52), tools/agent/test_*.py (80/80 incl. test_track_kext_merge.py 11/11 and test_layer_audit.py 12/12), installer/tests (24/24); zero xnu/src or tools/hooks edits; optional pre-merge-commit patch verified for owner

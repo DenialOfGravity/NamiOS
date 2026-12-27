@@ -87,14 +87,33 @@ static const uint32_t ipa_v4_7_canaries[] = {
 	0x2ffc,
 };
 
+/* IPA v4.1 (SM8150 / flame, SC8180X) SRAM canary offsets — Linux drivers/net/ipa/data/ipa_data-v4.1.c */
+static const uint32_t ipa_v4_1_canaries[] = {
+	0x280, 0x284, 0x300, 0x304, 0x380, 0x384, 0x400, 0x404, 0x480, 0x484, 0x500, 0x504,
+	0x580, 0x584, 0x600, 0x604, 0x680, 0x684, 0x7c8, 0x7cc, 0xbd0, 0xbd4, 0xc28, 0xc2c,
+	0x23fc,
+};
+
+/* IPA v4.2 (SM7150 / sunfish, SC7180) SRAM canary offsets — Linux drivers/net/ipa/data/ipa_data-v4.2.c */
+static const uint32_t ipa_v4_2_canaries[] = {
+	0x280, 0x284, 0x288, 0x28c, 0x308, 0x30c, 0x310, 0x314, 0x390, 0x394, 0x398, 0x39c,
+	0x418, 0x41c, 0x420, 0x424, 0x4a0, 0x4a4, 0x5e8, 0x5ec, 0x9f0, 0x9f4, 0xa48, 0xa4c,
+	0x1ffc,
+};
+
 /*
  * Supported IPA hardware-version table keyed by COMP_HW_VERSION (0x030).
  * Adding another IPA generation is a pure data entry here.
+ * Only IPA v4.7 (SM7250 / Pixel 5 redfin) is silicon_verified on NamiOS;
+ * IPA v4.1 (SM8150 / Pixel 4 flame) and IPA v4.2 (SM7150 / Pixel 4a sunfish)
+ * are structural entries grounded in upstream Linux drivers/net/ipa/data/ipa_data-v4.{1,2}.c.
  */
 static const struct nami_ipa_data nami_ipa_table[] = {
+	/* IPA v4.7 — Qualcomm SM7250 (lito / Pixel 5 redfin): SILICON-VERIFIED */
 	{
 		.hw_version                = 0x40070000u,
 		.ver_name                  = "v4.7",
+		.silicon_verified          = true,
 		.reg_size                  = 0x1000u,
 		.shared_off                = 0x10000u,
 		.shared_map_size           = 0x5000u,
@@ -118,6 +137,9 @@ static const struct nami_ipa_data nami_ipa_table[] = {
 		.ev_cnt                    = 128u,
 		.tx_tre_cnt                = 512u,
 		.rx_tre_cnt                = 256u,
+		.tx_rsrc_grp               = 0u,
+		.rx_rsrc_grp               = 0u,
+		.tx_seq_val                = 4u,        /* IPA_SEQ_2_PASS_SKIP_LAST_UC */
 		.flt_ep_bitmap             = ((1u << 2 | 1u << 5 | 1u << 8) << 1),
 		.flt_slots                 = 15u,
 		.rt_slots                  = 15u,
@@ -149,6 +171,141 @@ static const struct nami_ipa_data nami_ipa_table[] = {
 		.qtime_ts_cfg              = 0x00180e8eu,
 		.qtime_pulse_gran          = 0x00000123u,
 		.filt_rout_hash_flush_mask = 0x1111u,
+	},
+	/*
+	 * IPA v4.1 — Qualcomm SM8150 (msmnile / Pixel 4 flame) & SC8180X: UNVERIFIED structural entry.
+	 * Grounded in upstream Linux drivers/net/ipa/data/ipa_data-v4.1.c, reg/ipa_reg-v4.1.c, reg/gsi_reg-v4.0.c.
+	 * GSI v4.0 EE0 window is 0x1c000..0x20000; QTIME regs do not exist prior to IPA v4.5.
+	 */
+	{
+		.hw_version                = 0x40010000u,
+		.ver_name                  = "v4.1",
+		.silicon_verified          = false,
+		.reg_size                  = 0x1000u,
+		.shared_off                = 0x7000u,
+		.shared_map_size           = 0x4000u,
+		.shared_window_size        = 0x4000u,
+		.smem_expect_base          = 0u,
+		.smem_expect_size          = 0x2800u,
+		.gsi_ee0_lo                = 0x1c000u,
+		.gsi_ee0_hi                = 0x20000u,
+		.gsi_ee1_ch_base           = 0x20000u,
+		.gsi_ch_stride             = 0x80u,
+		.ep_base                   = 0x0800u,
+		.ep_stride                 = 0x70u,
+		.ch_mdm_tx                 = 3u,
+		.ch_mdm_rx                 = 6u,
+		.ev_shared                 = 2u,
+		.ep_mdm_tx                 = 2u,
+		.ep_mdm_rx                 = 11u,
+		.ep_modem_ap_rx            = 13u,
+		.tlv_mdm_tx                = 16u,
+		.tlv_mdm_rx                = 9u,
+		.ev_cnt                    = 128u,
+		.tx_tre_cnt                = 512u,
+		.rx_tre_cnt                = 256u,
+		.tx_rsrc_grp               = 1u,        /* IPA_RSRC_GROUP_SRC_UL_DL */
+		.rx_rsrc_grp               = 1u,        /* IPA_RSRC_GROUP_DST_UL_DL_DPL */
+		.tx_seq_val                = 0x0804u,   /* IPA_SEQ_2_PASS_SKIP_LAST_UC | (IPA_SEQ_REP_DMA_PARSER << 8) */
+		.flt_ep_bitmap             = ((1u << 2 | 1u << 3) << 1),
+		.flt_slots                 = 15u,
+		.rt_slots                  = 15u,
+		.flt_rt_tbl_bytes          = 0x78u,
+		.route_max_idx             = 7u,
+		.sram_zero_start           = 0x280u,
+		.sram_zero_end             = 0x2400u,   /* stops before UC_EVENT_RING (0x2400..0x2800) */
+		.v4_flt_hash               = 0x288u,
+		.v4_flt_nhash              = 0x308u,
+		.v6_flt_hash               = 0x388u,
+		.v6_flt_nhash              = 0x408u,
+		.v4_rt_hash                = 0x488u,
+		.v4_rt_nhash               = 0x508u,
+		.v6_rt_hash                = 0x588u,
+		.v6_rt_nhash               = 0x608u,
+		.hdr_off                   = 0x688u,
+		.hdr_size                  = 0x140u,
+		.mdm_hdr_size              = 0x140u,
+		.proc_ctx_off              = 0x7d0u,
+		.proc_ctx_size             = 0x200u,
+		.stats_quota_off           = 0xc30u,
+		.stats_quota_size          = 0x60u,
+		.stats_drop_off            = 0x13d0u,
+		.stats_drop_size           = 0x20u,
+		.modem_mem_off             = 0x13f0u,
+		.modem_mem_size            = 0x100cu,
+		.canaries                  = ipa_v4_1_canaries,
+		.ncanaries                 = (uint32_t)(sizeof(ipa_v4_1_canaries) / sizeof(ipa_v4_1_canaries[0])),
+		.qtime_ts_cfg              = 0u,
+		.qtime_pulse_gran          = 0u,
+		.filt_rout_hash_flush_mask = 0x1111u,
+	},
+	/*
+	 * IPA v4.2 — Qualcomm SM7150 (sdmmagpie / Pixel 4a sunfish) & SC7180: UNVERIFIED structural entry.
+	 * Grounded in upstream Linux drivers/net/ipa/data/ipa_data-v4.2.c, reg/ipa_reg-v4.2.c, reg/gsi_reg-v4.0.c.
+	 * IPA v4.2 does not support hashed filter/route tables (hashed region sizes are 0) or DROP stats;
+	 * GSI v4.0 EE0 window is 0x1c000..0x20000; QTIME regs do not exist prior to IPA v4.5.
+	 */
+	{
+		.hw_version                = 0x40020000u,
+		.ver_name                  = "v4.2",
+		.silicon_verified          = false,
+		.reg_size                  = 0x1000u,
+		.shared_off                = 0x7000u,
+		.shared_map_size           = 0x2000u,
+		.shared_window_size        = 0x2000u,
+		.smem_expect_base          = 0u,
+		.smem_expect_size          = 0x2000u,
+		.gsi_ee0_lo                = 0x1c000u,
+		.gsi_ee0_hi                = 0x20000u,
+		.gsi_ee1_ch_base           = 0x20000u,
+		.gsi_ch_stride             = 0x80u,
+		.ep_base                   = 0x0800u,
+		.ep_stride                 = 0x70u,
+		.ch_mdm_tx                 = 0u,
+		.ch_mdm_rx                 = 3u,
+		.ev_shared                 = 0u,
+		.ep_mdm_tx                 = 1u,
+		.ep_mdm_rx                 = 9u,
+		.ep_modem_ap_rx            = 10u,
+		.tlv_mdm_tx                = 8u,
+		.tlv_mdm_rx                = 6u,
+		.ev_cnt                    = 128u,
+		.tx_tre_cnt                = 512u,
+		.rx_tre_cnt                = 256u,
+		.tx_rsrc_grp               = 0u,        /* IPA_RSRC_GROUP_SRC_UL_DL */
+		.rx_rsrc_grp               = 0u,        /* IPA_RSRC_GROUP_DST_UL_DL_DPL */
+		.tx_seq_val                = 0x0806u,   /* IPA_SEQ_1_PASS_SKIP_LAST_UC | (IPA_SEQ_REP_DMA_PARSER << 8) */
+		.flt_ep_bitmap             = ((1u << 1 | 1u << 4) << 1),
+		.flt_slots                 = 15u,
+		.rt_slots                  = 15u,
+		.flt_rt_tbl_bytes          = 0x78u,
+		.route_max_idx             = 7u,
+		.sram_zero_start           = 0x280u,
+		.sram_zero_end             = 0x2000u,
+		.v4_flt_hash               = 0u,
+		.v4_flt_nhash              = 0x290u,
+		.v6_flt_hash               = 0u,
+		.v6_flt_nhash              = 0x318u,
+		.v4_rt_hash                = 0u,
+		.v4_rt_nhash               = 0x3a0u,
+		.v6_rt_hash                = 0u,
+		.v6_rt_nhash               = 0x428u,
+		.hdr_off                   = 0x4a8u,
+		.hdr_size                  = 0x140u,
+		.mdm_hdr_size              = 0x140u,
+		.proc_ctx_off              = 0x5f0u,
+		.proc_ctx_size             = 0x200u,
+		.stats_quota_off           = 0xa50u,
+		.stats_quota_size          = 0x60u,
+		.stats_drop_off            = 0u,
+		.stats_drop_size           = 0u,
+		.modem_mem_off             = 0xbf0u,
+		.modem_mem_size            = 0x140cu,
+		.canaries                  = ipa_v4_2_canaries,
+		.ncanaries                 = (uint32_t)(sizeof(ipa_v4_2_canaries) / sizeof(ipa_v4_2_canaries[0])),
+		.qtime_ts_cfg              = 0u,
+		.qtime_pulse_gran          = 0u,
+		.filt_rout_hash_flush_mask = 0u,
 	},
 };
 
@@ -187,18 +344,19 @@ nami_ipa_lookup(uint32_t hw_version)
 #define EP_SEQ                  0x3c
 #define EP_STATUS               0x40
 
-/* GSI EE0 registers (from GSI base) */
-#define GSI_STATUS              0x12000u
-#define GSI_CH_CMD              0x12008u
-#define GSI_EV_CH_CMD           0x12010u
-#define GSI_HW_PARAM_2          0x12040u
-#define GSI_ERROR_LOG           0x12200u
-#define CH_CTX(ch)              (0x0f000u + (uint32_t)(ch) * 0x80u)
-#define CH_QOS(ch)              (0x0f05cu + (uint32_t)(ch) * 0x80u)
-#define CH_SCR(ch, i)           (0x0f060u + (uint32_t)(ch) * 0x80u + 4u * (uint32_t)(i))
-#define CH_DB(ch)               (0x11000u + (uint32_t)(ch) * 8u)
-#define EV_CTX(ev)              (0x10000u + (uint32_t)(ev) * 0x80u)
-#define EV_DB(ev)               (0x11100u + (uint32_t)(ev) * 8u)
+/* GSI EE0 registers (from GSI base; rebased off gsi_ee0_lo so GSI v4.0 0x1c000 and v4.5 0x0f000 both work) */
+#define GSI_EE0_BASE            (ipa_cfg ? ipa_cfg->gsi_ee0_lo : 0x0f000u)
+#define GSI_STATUS              (GSI_EE0_BASE + 0x3000u)
+#define GSI_CH_CMD              (GSI_EE0_BASE + 0x3008u)
+#define GSI_EV_CH_CMD           (GSI_EE0_BASE + 0x3010u)
+#define GSI_HW_PARAM_2          (GSI_EE0_BASE + 0x3040u)
+#define GSI_ERROR_LOG           (GSI_EE0_BASE + 0x3200u)
+#define CH_CTX(ch)              (GSI_EE0_BASE + 0x0000u + (uint32_t)(ch) * 0x80u)
+#define CH_QOS(ch)              (GSI_EE0_BASE + 0x005cu + (uint32_t)(ch) * 0x80u)
+#define CH_SCR(ch, i)           (GSI_EE0_BASE + 0x0060u + (uint32_t)(ch) * 0x80u + 4u * (uint32_t)(i))
+#define CH_DB(ch)               (GSI_EE0_BASE + 0x2000u + (uint32_t)(ch) * 8u)
+#define EV_CTX(ev)              (GSI_EE0_BASE + 0x1000u + (uint32_t)(ev) * 0x80u)
+#define EV_DB(ev)               (GSI_EE0_BASE + 0x2100u + (uint32_t)(ev) * 8u)
 
 #define CH_CHTYPE_GPI           2u
 #define CH_DIR                  (1u << 3)
@@ -728,9 +886,9 @@ ev_read(int e, struct gsi_evt *out)
  * in meanwhile, do not sleep.
  */
 static uint32_t gsi_intid;
-#define GSI_TYPE_IRQ_MSK        0x12088u
-#define GSI_IEOB_IRQ_MSK        0x120b8u
-#define GSI_IEOB_IRQ_CLR        0x120c0u
+#define GSI_TYPE_IRQ_MSK        (GSI_EE0_BASE + 0x3088u)
+#define GSI_IEOB_IRQ_MSK        (GSI_EE0_BASE + 0x30b8u)
+#define GSI_IEOB_IRQ_CLR        (GSI_EE0_BASE + 0x30c0u)
 static bool gsi_spi_ok, gsi_slp_armed;
 static uint32_t gsi_slp_type;
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
@@ -839,26 +997,27 @@ gsi_check(void)
 static void
 p2_irq_setup(void)
 {
-	static const uint32_t r[] = { 0x12180, 0x12088, 0x12098, 0x1209c, 0x12108, 0x120b8, 0x12120, 0x12100, 0x12118 };
+	static const uint32_t r[] = { 0x3180, 0x3088, 0x3098, 0x309c, 0x3108, 0x30b8, 0x3120, 0x3100, 0x3118 };
+	const uint32_t b = GSI_EE0_BASE;
 	char line[160];
 	int k = 0;
 	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
-		k += snprintf(line + k, sizeof(line) - (size_t)k, " %x", gsi_rd(r[i]));
+		k += snprintf(line + k, sizeof(line) - (size_t)k, " %x", gsi_rd(b + r[i]));
 	}
 	SAY("p2irq: before (INTSET TYPE_MSK CH_MSK EV_MSK GLOB_EN IEOB_MSK GSI_EN GLOB_STTS GSI_STTS):%s\n", line);
-	gsi_wr(0x12180, 1);                     /* INTSET: IRQ */
-	gsi_wr(0x12088, 0);                     /* TYPE_IRQ_MSK */
-	gsi_wr(0x12098, 0);                     /* SRC_CH_IRQ_MSK */
-	gsi_wr(0x1209c, 0);                     /* SRC_EV_CH_IRQ_MSK */
-	gsi_wr(0x120b8, 0);                     /* SRC_IEOB_IRQ_MSK */
-	gsi_wr(0x12108, 0);                     /* GLOB_IRQ_EN */
-	gsi_wr(0x12108, 1);                     /* ERROR_INT */
-	gsi_wr(0x12120, 0);                     /* GSI_IRQ_EN */
-	gsi_wr(0x12120, 0xe);                   /* BUS_ERROR | CMD_FIFO_OVRFLOW | MCS_STACK_OVRFLOW */
-	gsi_wr(0x12088, 1u << 2 | 1u << 6);     /* TYPE_IRQ_MSK: GLOB_EE + GENERAL */
+	gsi_wr(b + 0x3180u, 1);                 /* INTSET: IRQ */
+	gsi_wr(b + 0x3088u, 0);                 /* TYPE_IRQ_MSK */
+	gsi_wr(b + 0x3098u, 0);                 /* SRC_CH_IRQ_MSK */
+	gsi_wr(b + 0x309cu, 0);                 /* SRC_EV_CH_IRQ_MSK */
+	gsi_wr(b + 0x30b8u, 0);                 /* SRC_IEOB_IRQ_MSK */
+	gsi_wr(b + 0x3108u, 0);                 /* GLOB_IRQ_EN */
+	gsi_wr(b + 0x3108u, 1);                 /* ERROR_INT */
+	gsi_wr(b + 0x3120u, 0);                 /* GSI_IRQ_EN */
+	gsi_wr(b + 0x3120u, 0xe);               /* BUS_ERROR | CMD_FIFO_OVRFLOW | MCS_STACK_OVRFLOW */
+	gsi_wr(b + 0x3088u, 1u << 2 | 1u << 6); /* TYPE_IRQ_MSK: GLOB_EE + GENERAL */
 	k = 0;
 	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
-		k += snprintf(line + k, sizeof(line) - (size_t)k, " %x", gsi_rd(r[i]));
+		k += snprintf(line + k, sizeof(line) - (size_t)k, " %x", gsi_rd(b + r[i]));
 	}
 	SAY("p2irq: after:%s (inter-EE masks not touched)\n", line);
 }
@@ -880,9 +1039,9 @@ ep_program(int ep)
 		ipa_wr(b + EP_HDR_EXT, ext);
 		ipa_wr(b + EP_MODE, 0);
 		ipa_wr(b + EP_DEAGGR, 0);
-		ipa_wr(b + EP_SEQ, 4);                  /* IPA_SEQ_2_PASS_SKIP_LAST_UC */
+		ipa_wr(b + EP_SEQ, ipa_cfg->tx_seq_val);
 		ipa_wr(b + EP_AGGR, 0);
-		ipa_wr(b + EP_RSRC_GRP, 0);
+		ipa_wr(b + EP_RSRC_GRP, ipa_cfg->tx_rsrc_grp);
 		ipa_wr(b + EP_STATUS, st);
 	} else {
 		cfg = 1u << 1;
@@ -895,7 +1054,7 @@ ep_program(int ep)
 		ipa_wr(b + EP_HDR_MASK, mmask);
 		ipa_wr(b + EP_AGGR, 0);                 /* p2noaggr=1 */
 		ipa_wr(b + EP_HOL_EN, 0);
-		ipa_wr(b + EP_RSRC_GRP, 0);
+		ipa_wr(b + EP_RSRC_GRP, ipa_cfg->rx_rsrc_grp);
 		ipa_wr(b + EP_STATUS, 0);
 	}
 	uint32_t rh = ipa_rd(b + EP_HDR), re = ipa_rd(b + EP_HDR_EXT), rs = ipa_rd(b + EP_STATUS), rc = ipa_rd(b + EP_CTRL);
@@ -934,6 +1093,10 @@ hw_up(void)
 		SAY("hw: IPA %s channel/event index exceeds static bounds\n", d->ver_name);
 		return -1;
 	}
+	if (!d->silicon_verified) {
+		SAY("hw: IPA %s (%#010x) matched structural catalog entry (UNVERIFIED on silicon)\n",
+		    d->ver_name, v);
+	}
 	ipa_cfg = d;
 
 	/* Optional FDT override for ipa-shared MMIO base (upstream Linux DT puts it in reg-names). */
@@ -952,7 +1115,10 @@ hw_up(void)
 		return -1;
 	}
 	uint32_t sm = ipa_rd(SHARED_MEM_SIZE), size = 8 * (sm & 0xffff), base = 8 * (sm >> 16);
-	if (size != d->smem_expect_size || base != d->smem_expect_base) {
+	bool smem_bad = d->silicon_verified
+	    ? (size != d->smem_expect_size || base != d->smem_expect_base)
+	    : (base != d->smem_expect_base || size < d->smem_expect_size);
+	if (smem_bad) {
 		SAY("hw: IPA %s local memory base %#x size %#x != expected (%#x, %#x): declining\n",
 		    d->ver_name, base, size, d->smem_expect_base, d->smem_expect_size);
 		return -1;
@@ -976,15 +1142,19 @@ hw_up(void)
 	const uint32_t flt[4] = { d->v4_flt_hash, d->v4_flt_nhash, d->v6_flt_hash, d->v6_flt_nhash };
 	const uint32_t rt[4]  = { d->v4_rt_hash,  d->v4_rt_nhash,  d->v6_rt_hash,  d->v6_rt_nhash };
 	for (unsigned t = 0; t < 4; t++) {
-		sh_wr(flt[t], d->flt_ep_bitmap);
-		sh_wr(flt[t] + 4, 0);
-		for (uint32_t i = 1; i < d->flt_slots; i++) {
-			sh_wr(flt[t] + 8 * i, (uint32_t)zero_rule);
-			sh_wr(flt[t] + 8 * i + 4, (uint32_t)(zero_rule >> 32));
+		if (flt[t] != 0) {
+			sh_wr(flt[t], d->flt_ep_bitmap);
+			sh_wr(flt[t] + 4, 0);
+			for (uint32_t i = 1; i < d->flt_slots; i++) {
+				sh_wr(flt[t] + 8 * i, (uint32_t)zero_rule);
+				sh_wr(flt[t] + 8 * i + 4, (uint32_t)(zero_rule >> 32));
+			}
 		}
-		for (uint32_t i = 0; i < d->rt_slots; i++) {
-			sh_wr(rt[t] + 8 * i, (uint32_t)zero_rule);
-			sh_wr(rt[t] + 8 * i + 4, (uint32_t)(zero_rule >> 32));
+		if (rt[t] != 0) {
+			for (uint32_t i = 0; i < d->rt_slots; i++) {
+				sh_wr(rt[t] + 8 * i, (uint32_t)zero_rule);
+				sh_wr(rt[t] + 8 * i + 4, (uint32_t)(zero_rule >> 32));
+			}
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -992,7 +1162,7 @@ hw_up(void)
 	    "filter bitmap %#x, all filter/route slots -> zero rule %#llx\n",
 	    d->ver_name, d->hw_version, d->sram_zero_start, d->sram_zero_end, d->ncanaries,
 	    base + d->proc_ctx_off, was, d->flt_ep_bitmap, zero_rule);
-	if (ipa_qtime_en) {
+	if (ipa_qtime_en && d->qtime_ts_cfg != 0) {
 		uint32_t xo_was = ipa_rd(TIMERS_XO_CLK_DIV_CFG);
 		ipa_wr(QTIME_TIMESTAMP_CFG, d->qtime_ts_cfg);
 		ipa_wr(TIMERS_PULSE_GRAN_CFG, d->qtime_pulse_gran);
@@ -1060,20 +1230,28 @@ p2early(void)
 	for (int i = 0; i < 4; i++) {
 		uint64_t hi = blk + 0x100u * i, ni = hi + 0x80, pl = blk + 0x800 + 0x20u * i;
 		for (uint32_t o = 0; o < sz; o += 4) {
-			uint32_t a = sh_rd(t[i].h + o), b = sh_rd(t[i].n + o);
+			uint32_t a = t[i].h ? sh_rd(t[i].h + o) : 0u;
+			uint32_t b = sh_rd(t[i].n + o);
 			memcpy(dva(hi) + o, &a, 4);
 			memcpy(dva(ni) + o, &b, 4);
 		}
 		dma_sync(hi, 0x100);
-		pay[0] = hi;
-		pay[1] = (uint64_t)sz | (uint64_t)t[i].h << 12 | (uint64_t)sz << 28 | (uint64_t)t[i].n << 40;
+		if (t[i].h != 0) {
+			pay[0] = hi;
+			pay[1] = (uint64_t)sz | (uint64_t)t[i].h << 12 | (uint64_t)sz << 28 | (uint64_t)t[i].n << 40;
+		} else {
+			pay[0] = 0;
+			pay[1] = (uint64_t)sz << 28 | (uint64_t)t[i].n << 40;
+		}
 		pay[2] = ni;
 		dma_wr(pl, pay, sizeof(pay));
 		post_immd(pl, t[i].op);
 	}
 	ch_doorbell((int)d->ch_mdm_tx);
 	sleep_ms(50);
-	ipa_wr(FILT_ROUT_HASH_FLUSH, d->filt_rout_hash_flush_mask);
+	if (d->filt_rout_hash_flush_mask != 0) {
+		ipa_wr(FILT_ROUT_HASH_FLUSH, d->filt_rout_hash_flush_mask);
+	}
 	unsigned n = 0;
 	uint64_t t0 = sbb_ms();
 	while (n < 5 && sbb_ms() - t0 < 1000) {
@@ -1247,14 +1425,24 @@ send_init_driver(void)
 	q_pair(&q, 0x16, d->modem_mem_off, d->modem_mem_size);                    /* modem memory */
 	q_u32(&q, 0x17, d->ep_mdm_rx);                                            /* ctrl_comm_dest_end_pt: APPS_WAN_CONS */
 	q_pair(&q, 0x19, d->proc_ctx_off, d->proc_ctx_off + d->proc_ctx_size - 1);/* modem hdr proc ctx */
-	q_pair(&q, 0x1b, d->v4_rt_hash, d->route_max_idx);
-	q_pair(&q, 0x1c, d->v6_rt_hash, d->route_max_idx);
-	q_u32(&q, 0x1d, d->v4_flt_hash);
-	q_u32(&q, 0x1e, d->v6_flt_hash);
+	if (d->v4_rt_hash != 0) {
+		q_pair(&q, 0x1b, d->v4_rt_hash, d->route_max_idx);
+	}
+	if (d->v6_rt_hash != 0) {
+		q_pair(&q, 0x1c, d->v6_rt_hash, d->route_max_idx);
+	}
+	if (d->v4_flt_hash != 0) {
+		q_u32(&q, 0x1d, d->v4_flt_hash);
+	}
+	if (d->v6_flt_hash != 0) {
+		q_u32(&q, 0x1e, d->v6_flt_hash);
+	}
 	q_u32(&q, 0x1f, d->stats_quota_off);                                      /* hw stats quota */
 	q_u32(&q, 0x20, d->stats_quota_size);
-	q_u32(&q, 0x21, d->stats_drop_off);                                       /* drop stats */
-	q_u32(&q, 0x22, d->stats_drop_size);
+	if (d->stats_drop_size != 0) {
+		q_u32(&q, 0x21, d->stats_drop_off);                               /* drop stats */
+		q_u32(&q, 0x22, d->stats_drop_size);
+	}
 	SAY("qmi: > INIT_DRIVER txn %u to %u:%x (%u bytes, IPA %s, smem base %#x)\n", drv_txn, m_node, m_port,
 	    q.n, d->ver_name, d->smem_expect_base);
 	return q_send(SWEET_IPA_CLI_PORT, m_node, m_port, &q);

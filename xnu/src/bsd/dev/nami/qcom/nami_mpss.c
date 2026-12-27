@@ -1026,7 +1026,8 @@ ipa_smmu_setup(bool *unsupported_out)
 		}
 		return -1;
 	}
-	MPSS_SAY("ipa_smmu: matched IPA %s (%#010x)\n", ipa_d->ver_name, hwv);
+	MPSS_SAY("ipa_smmu: matched IPA %s (%#010x)%s\n", ipa_d->ver_name, hwv,
+	    ipa_d->silicon_verified ? "" : " (UNVERIFIED on silicon)");
 	uint64_t smmu_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &smmu_pa)) {
 		MPSS_SAY("missing apps_smmu board address\n");

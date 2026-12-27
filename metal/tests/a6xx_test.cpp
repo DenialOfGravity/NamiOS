@@ -910,7 +910,9 @@ TEST(a620_chip_row_is_mesas_fd620) {
     CHECK_EQ(c.chipId, 0x06020000u);
     CHECK(chipFor(0x06020000) == &kChipA620);   // our kernel's (xnu/patches/0904)
     CHECK(chipFor(0x060200ff) == &kChipA620);   // Mesa's wildcard
-    CHECK(chipFor(0x06010800) == nullptr);      // the A618: no row
+    CHECK(chipFor(0x06010800) == &kChipA618);   // (SYS-32) SM7150 / Pixel 4a sunfish A618
+    CHECK(chipFor(0x06040001) == &kChipA640);   // (SYS-32) SM8150 / Pixel 4 flame A640
+    CHECK(chipFor(0x06050002) == nullptr);      // A650: no row yet
     CHECK_EQ(c.gen, 1u);
     CHECK(!c.hasLpac && !c.hasLrzFeedback && !c.hasEarlyPreamble && !c.hasTexFilterCubic);
     CHECK(c.hasCpRegWrite && c.hasGmemFastClear && c.supportsDoubleThreadsize && c.hasFsTexPrefetch);
@@ -953,6 +955,120 @@ TEST(a620_chip_row_is_mesas_fd620) {
         else if (w.reg == REG_A6XX_SP_CHICKEN_BITS) CHECK_EQ(v, 0x400u);
         else if (w.reg == REG_A6XX_UCHE_CLIENT_PF) CHECK_EQ(v, 0x4u);
         else if (w.reg == REG_A6XX_SP_DBG_ECO_CNTL) CHECK_EQ(v, 0x01000000u);
+        else CHECK_EQ(v, w.value);
+    }
+}
+
+// --- (SYS-32) Adreno 618 (SM7150 / Pixel 4a sunfish) against Mesa 25.0.7 FD618 (__info7) --------------------------------
+TEST(a618_chip_row_is_mesas_fd618) {
+    const ChipInfo& c = kChipA618;
+    CHECK_EQ(c.chipId, 0x06010800u);
+    CHECK(chipFor(0x06010800) == &kChipA618);   // SM7150 / sunfish DT qcom,chipid
+    CHECK(chipFor(0x060108ff) == &kChipA618);   // Mesa's wildcard
+    CHECK(chipFor(0x06010801) == &kChipA618);   // patch rev wildcard
+    CHECK_EQ(c.gen, 1u);
+    CHECK(!c.hasLpac && !c.hasLrzFeedback && !c.hasEarlyPreamble && !c.hasTexFilterCubic);
+    CHECK(c.hasCpRegWrite && c.hasGmemFastClear && c.supportsDoubleThreadsize && c.hasFsTexPrefetch);
+    CHECK(c.indirectDrawWfmQuirk && c.depthBoundsRequireDepthTestQuirk && c.invalidateBeforeState);
+    CHECK_EQ(c.numCcu, 1u);
+    CHECK_EQ(c.numSpCores, 1u);
+    CHECK_EQ(c.fibersPerSp, 2048u);             // Mesa 25.0.7 FD618: 128 * 16
+    CHECK_EQ(c.pvtPerWaveFiberScale, 1u);
+    CHECK_EQ(c.instrCacheSize, 64u);
+    CHECK_EQ(c.regSizeVec4, 96u);               // a6xx_gen1
+    CHECK_EQ(c.gmemBytes, 512u * 1024);         // Linux a6xx_catalog.c SZ_512K
+    CHECK_EQ(c.tileAlignW, 32u);
+    CHECK_EQ(c.tileAlignH, 32u);                // FD618: 32x32 (differs from A620 32x16)
+    CHECK_EQ(c.numVscPipes, 32u);
+    CHECK_EQ(c.csSharedMemSize, 32u * 1024);
+    CHECK_EQ(c.waveGranularity, 2u);
+    CHECK_EQ(c.highestBankBit, 14u);
+    CHECK_EQ(c.ubwcSwizzle, 6u);
+    CHECK_EQ(c.macrotileMode, 0u);
+    // magic_regs, Mesa 25.0.7 FD618 (__info7)
+    CHECK_EQ(c.magic.pcPowerCntl, 0u);
+    CHECK_EQ(c.magic.tpl1DbgEcoCntl, 0x00108000u);
+    CHECK_EQ(c.magic.grasDbgEcoCntl, 0x00000880u);
+    CHECK_EQ(c.magic.spChickenBits, 0x00000430u);
+    CHECK_EQ(c.magic.ucheClientPf, 0x4u);
+    CHECK_EQ(c.magic.pcModeCntl, 0x1fu);
+    CHECK_EQ(c.magic.spDbgEcoCntl, 0u);
+    CHECK_EQ(c.magic.rbDbgEcoCntl, 0x04100000u);
+    CHECK_EQ(c.magic.rbDbgEcoCntlBlit, 0x04100000u);
+    CHECK_EQ(c.magic.hlsqDbgEcoCntl, 0x00080000u);
+    CHECK_EQ(c.magic.rbUnknown8E01, 1u);
+    CHECK_EQ(c.magic.vpcDbgEcoCntl, 0u);
+    CHECK_EQ(c.magic.ucheUnknown0E12, 1u);
+    // RB_CCU_CNTL: 1 CCU, 512K GMEM -> same CCU offsets as A620
+    CHECK_EQ(rbCcuCntlSysmem(c), 0x08000000u);
+    CHECK_EQ(gmemCcuColorOffset(c), 0x7c000u);
+    CHECK_EQ(rbCcuCntlGmem(c), 0x3e400000u);
+    for (const RegWrite& w : kStaticState) {
+        const uint32_t v = staticValue(w, c);
+        if (w.reg == REG_A6XX_TPL1_DBG_ECO_CNTL) CHECK_EQ(v, 0x00108000u);
+        else if (w.reg == REG_A6XX_GRAS_DBG_ECO_CNTL) CHECK_EQ(v, 0x00000880u);
+        else if (w.reg == REG_A6XX_SP_CHICKEN_BITS) CHECK_EQ(v, 0x00000430u);
+        else if (w.reg == REG_A6XX_UCHE_CLIENT_PF) CHECK_EQ(v, 0x4u);
+        else if (w.reg == REG_A6XX_SP_DBG_ECO_CNTL) CHECK_EQ(v, 0u);
+        else if (w.reg == REG_A6XX_HLSQ_DBG_ECO_CNTL) CHECK_EQ(v, 0x00080000u);
+        else if (w.reg == REG_A6XX_RB_UNKNOWN_8E01) CHECK_EQ(v, 1u);
+        else if (w.reg == REG_A6XX_VPC_DBG_ECO_CNTL) CHECK_EQ(v, 0u);
+        else CHECK_EQ(v, w.value);
+    }
+}
+
+// --- (SYS-32) Adreno 640 (SM8150 / Pixel 4 flame) against Mesa 25.0.7 FD640 (__info11) ------------------------------------
+TEST(a640_chip_row_is_mesas_fd640) {
+    const ChipInfo& c = kChipA640;
+    CHECK_EQ(c.chipId, 0x06040000u);
+    CHECK(chipFor(0x06040001) == &kChipA640);   // SM8150 / flame DT qcom,chipid
+    CHECK(chipFor(0x06040000) == &kChipA640);
+    CHECK(chipFor(0x060400ff) == &kChipA640);   // Mesa's wildcard
+    CHECK_EQ(c.gen, 2u);
+    CHECK(!c.hasLpac && !c.hasLrzFeedback && !c.hasEarlyPreamble && !c.hasTexFilterCubic);
+    CHECK(c.hasCpRegWrite && c.hasGmemFastClear && c.supportsDoubleThreadsize && c.hasFsTexPrefetch);
+    CHECK(c.indirectDrawWfmQuirk && c.depthBoundsRequireDepthTestQuirk && c.invalidateBeforeState);
+    CHECK_EQ(c.numCcu, 2u);
+    CHECK_EQ(c.numSpCores, 2u);
+    CHECK_EQ(c.fibersPerSp, 8192u);             // Mesa 25.0.7 FD640: 128 * 4 * 16
+    CHECK_EQ(c.pvtPerWaveFiberScale, 1u);
+    CHECK_EQ(c.instrCacheSize, 64u);
+    CHECK_EQ(c.regSizeVec4, 96u);               // a6xx_gen2
+    CHECK_EQ(c.gmemBytes, 1024u * 1024);        // Linux a6xx_catalog.c SZ_1M
+    CHECK_EQ(c.tileAlignW, 32u);
+    CHECK_EQ(c.tileAlignH, 16u);
+    CHECK_EQ(c.numVscPipes, 32u);
+    CHECK_EQ(c.csSharedMemSize, 32u * 1024);
+    CHECK_EQ(c.waveGranularity, 2u);
+    CHECK_EQ(c.highestBankBit, 15u);
+    CHECK_EQ(c.ubwcSwizzle, 6u);
+    CHECK_EQ(c.macrotileMode, 0u);
+    // magic_regs, Mesa 25.0.7 FD640 (__info11)
+    CHECK_EQ(c.magic.pcPowerCntl, 1u);
+    CHECK_EQ(c.magic.tpl1DbgEcoCntl, 0x00008000u);
+    CHECK_EQ(c.magic.grasDbgEcoCntl, 0u);
+    CHECK_EQ(c.magic.spChickenBits, 0x00000420u);
+    CHECK_EQ(c.magic.ucheClientPf, 0x4u);
+    CHECK_EQ(c.magic.pcModeCntl, 0x1fu);
+    CHECK_EQ(c.magic.spDbgEcoCntl, 0u);
+    CHECK_EQ(c.magic.rbDbgEcoCntl, 0x04100000u);
+    CHECK_EQ(c.magic.rbDbgEcoCntlBlit, 0x04100000u);
+    CHECK_EQ(c.magic.hlsqDbgEcoCntl, 0u);
+    CHECK_EQ(c.magic.rbUnknown8E01, 1u);
+    CHECK_EQ(c.magic.vpcDbgEcoCntl, 0x02000000u);
+    CHECK_EQ(c.magic.ucheUnknown0E12, 1u);
+    // RB_CCU_CNTL: 2 CCUs -> sysmem colour after 2 x 64K = 0x20000 -> 0x10000000;
+    // GMEM colour at 1M - 2 x 64K / 4 = 0xf8000 -> (0xf8 << 23) | (2 << 21) = 0x7c400000
+    CHECK_EQ(rbCcuCntlSysmem(c), 0x10000000u);
+    CHECK_EQ(gmemCcuColorOffset(c), 0xf8000u);
+    CHECK_EQ(rbCcuCntlGmem(c), 0x7c400000u);
+    for (const RegWrite& w : kStaticState) {
+        const uint32_t v = staticValue(w, c);
+        if (w.reg == REG_A6XX_TPL1_DBG_ECO_CNTL) CHECK_EQ(v, 0x00008000u);
+        else if (w.reg == REG_A6XX_SP_CHICKEN_BITS) CHECK_EQ(v, 0x00000420u);
+        else if (w.reg == REG_A6XX_UCHE_CLIENT_PF) CHECK_EQ(v, 0x4u);
+        else if (w.reg == REG_A6XX_SP_DBG_ECO_CNTL) CHECK_EQ(v, 0u);
+        else if (w.reg == REG_A6XX_RB_UNKNOWN_8E01) CHECK_EQ(v, 1u);
         else CHECK_EQ(v, w.value);
     }
 }

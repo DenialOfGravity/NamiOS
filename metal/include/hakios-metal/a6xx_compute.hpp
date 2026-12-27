@@ -969,7 +969,54 @@ inline constexpr ChipInfo kChipA620{
      /*UCHE_UNKNOWN_0E12*/ 0x00000001},
 };
 
-inline constexpr const ChipInfo* kChips[] = {&kChipA635, &kChipA620};
+// Adreno 618 (SM7150 / sdmmagpie, Pixel 4a sunfish). UNVERIFIED on silicon (awaiting real Pixel 4a hardware testing).
+// Grounded directly in Mesa 25.0.7 src/freedreno/common/freedreno_devices.py GPUId(618) = [a6xx_base, a6xx_gen1]
+// (generated freedreno_devices.h __info7): num_ccu 1, num_sp_cores 1, tile_align 32x32, num_vsc_pipes 32,
+// cs_shared_mem_size 32K, wave_granularity 2, fibers_per_sp 128 * 16 (2048), highest_bank_bit 14, ubwc_swizzle 6,
+// macrotile_mode 0; gen1: reg_size_vec4 96, instr_cache_size 64, indirect_draw_wfm_quirk,
+// depth_bounds_require_depth_test_quirk; base: has_cp_reg_write, has_gmem_fast_clear, 64K depth/colour cache per CCU,
+// QUARTER, double threadsize, fs tex prefetch. GMEM size SZ_512K from Linux drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+// (chip_id 0x06010800) and xnu/src/bsd/dev/nami/qcom/nami_a6xx_catalog.h. Patch byte wildcarded (0x060108ff in Mesa).
+inline constexpr ChipInfo kChipA618{
+    "a618 (Adreno 618)", 0x06010800, 0xffffff00u, 1,
+    /*hasLpac*/ false, /*hasLrzFeedback*/ false, /*hasEarlyPreamble*/ false, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
+    /*concurrentResolve*/ false, /*hasTexFilterCubic*/ false, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
+    /*indirectDrawWfmQuirk*/ true, /*depthBoundsRequireDepthTestQuirk*/ true, /*invalidateBeforeState*/ true, /*pvtPerWaveFiberScale*/ 1,
+    /*numCcu*/ 1, /*numSpCores*/ 1, /*fibersPerSp*/ 128 * 16, /*csSharedMemSize*/ 32 * 1024, /*waveGranularity*/ 2,
+    /*instrCacheSize*/ 64, /*regSizeVec4*/ 96, 0x10000, 0x10000, /*gmemBytes*/ 512 * 1024, /*QUARTER*/ 4,
+    32, 32, 16, 4, 1024, 1008, /*numVscPipes*/ 32,
+    /*hbb, swizzle, macrotile: Mesa 25.0.7 FD618 (__info7)*/ 14, 6, 0,
+    {/*PC_POWER_CNTL*/ 0, /*TPL1_DBG_ECO_CNTL*/ 0x00108000, /*GRAS_DBG_ECO_CNTL*/ 0x00000880, /*SP_CHICKEN_BITS*/ 0x00000430,
+     /*UCHE_CLIENT_PF*/ 0x00000004, /*PC_MODE_CNTL*/ 0x1f, /*SP_DBG_ECO_CNTL*/ 0x0, /*RB_DBG_ECO_CNTL*/ 0x04100000,
+     /*RB_DBG_ECO_CNTL_blit*/ 0x04100000, /*HLSQ_DBG_ECO_CNTL*/ 0x00080000, /*RB_UNKNOWN_8E01*/ 0x00000001, /*VPC_DBG_ECO_CNTL*/ 0x0,
+     /*UCHE_UNKNOWN_0E12*/ 0x00000001},
+};
+
+// Adreno 640 (SM8150 / msmnile, Pixel 4 flame). UNVERIFIED on silicon (awaiting real Pixel 4 hardware testing).
+// Grounded directly in Mesa 25.0.7 src/freedreno/common/freedreno_devices.py GPUId(640) = [a6xx_base, a6xx_gen2]
+// (generated freedreno_devices.h __info11): num_ccu 2, num_sp_cores 2, tile_align 32x16, num_vsc_pipes 32,
+// cs_shared_mem_size 32K, wave_granularity 2, fibers_per_sp 128 * 4 * 16 (8192), highest_bank_bit 15, ubwc_swizzle 6,
+// macrotile_mode 0; gen2: reg_size_vec4 96, instr_cache_size 64, indirect_draw_wfm_quirk,
+// depth_bounds_require_depth_test_quirk; base: has_cp_reg_write, has_gmem_fast_clear, 64K depth/colour cache per CCU,
+// QUARTER, double threadsize, fs tex prefetch. GMEM size SZ_1M from Linux drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+// (chip_id 0x06040001) and xnu/src/bsd/dev/nami/qcom/nami_a6xx_catalog.h. Low byte masked so 0x06040001 (SM8150 DT)
+// and 0x060400ff (Mesa wildcard) both match.
+inline constexpr ChipInfo kChipA640{
+    "a640 (Adreno 640)", 0x06040000, 0xffffff00u, 2,
+    /*hasLpac*/ false, /*hasLrzFeedback*/ false, /*hasEarlyPreamble*/ false, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
+    /*concurrentResolve*/ false, /*hasTexFilterCubic*/ false, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
+    /*indirectDrawWfmQuirk*/ true, /*depthBoundsRequireDepthTestQuirk*/ true, /*invalidateBeforeState*/ true, /*pvtPerWaveFiberScale*/ 1,
+    /*numCcu*/ 2, /*numSpCores*/ 2, /*fibersPerSp*/ 128 * 4 * 16, /*csSharedMemSize*/ 32 * 1024, /*waveGranularity*/ 2,
+    /*instrCacheSize*/ 64, /*regSizeVec4*/ 96, 0x10000, 0x10000, /*gmemBytes*/ 1024 * 1024, /*QUARTER*/ 4,
+    32, 16, 16, 4, 1024, 1008, /*numVscPipes*/ 32,
+    /*hbb, swizzle, macrotile: Mesa 25.0.7 FD640 (__info11)*/ 15, 6, 0,
+    {/*PC_POWER_CNTL*/ 1, /*TPL1_DBG_ECO_CNTL*/ 0x00008000, /*GRAS_DBG_ECO_CNTL*/ 0x0, /*SP_CHICKEN_BITS*/ 0x00000420,
+     /*UCHE_CLIENT_PF*/ 0x00000004, /*PC_MODE_CNTL*/ 0x1f, /*SP_DBG_ECO_CNTL*/ 0x0, /*RB_DBG_ECO_CNTL*/ 0x04100000,
+     /*RB_DBG_ECO_CNTL_blit*/ 0x04100000, /*HLSQ_DBG_ECO_CNTL*/ 0x0, /*RB_UNKNOWN_8E01*/ 0x00000001, /*VPC_DBG_ECO_CNTL*/ 0x02000000,
+     /*UCHE_UNKNOWN_0E12*/ 0x00000001},
+};
+
+inline constexpr const ChipInfo* kChips[] = {&kChipA635, &kChipA620, &kChipA618, &kChipA640};
 
 // the row for a reported chip id; nullptr for a chip this driver has no table for (0: none, see chipKnown in c_api.cpp)
 constexpr const ChipInfo* chipFor(uint32_t id) {
@@ -979,8 +1026,10 @@ constexpr const ChipInfo* chipFor(uint32_t id) {
     return nullptr;
 }
 static_assert(chipFor(0x06030500) == &kChipA635 && chipFor(0x06020000) == &kChipA620 && chipFor(0x060200ff) == &kChipA620 &&
-                  chipFor(0x06020001) == &kChipA620 && chipFor(0x06030501) == nullptr && chipFor(0x06040001) == nullptr,
-              "chip ids: the kernel's, Mesa's wildcard, lito's DT; the A618 and other A635 revisions refused");
+                  chipFor(0x06020001) == &kChipA620 && chipFor(0x06010800) == &kChipA618 && chipFor(0x060108ff) == &kChipA618 &&
+                  chipFor(0x06040001) == &kChipA640 && chipFor(0x06040000) == &kChipA640 && chipFor(0x060400ff) == &kChipA640 &&
+                  chipFor(0x06030501) == nullptr && chipFor(0x06050002) == nullptr && chipFor(0x06010900) == nullptr,
+              "chip ids: A635, A620, A618, A640 match; uncatalogued chips and other A635 revisions refused");
 
 // The chip this process drives: the A635 until a Gpu says otherwise (one GPU per process). gpu.cpp holds it.
 const ChipInfo& chip();
@@ -1232,7 +1281,9 @@ constexpr uint32_t rbCcuCntlSysmem(const ChipInfo& c) {
            A6XX_RB_CCU_CNTL_DEPTH_OFFSET(0) | A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_FULL) |
            A6XX_RB_CCU_CNTL_COLOR_OFFSET(colorOffset & 0x1fffff);
 }
-static_assert(rbCcuCntlSysmem(kChipA635) == rbCcuCntlSysmem() && rbCcuCntlSysmem(kChipA620) == 0x08000000u, "sysmem CCU per chip");
+static_assert(rbCcuCntlSysmem(kChipA635) == rbCcuCntlSysmem() && rbCcuCntlSysmem(kChipA620) == 0x08000000u &&
+                  rbCcuCntlSysmem(kChipA618) == 0x08000000u && rbCcuCntlSysmem(kChipA640) == 0x10000000u,
+              "sysmem CCU per chip");
 
 // fd6_emit_static_regs, A6XX, this chip: up to CP_SET_DRAW_STATE
 inline constexpr RegWrite kStaticState[] = {

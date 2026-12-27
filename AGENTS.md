@@ -74,15 +74,22 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
   function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why (and list any new `core/` symbol
   called by kexts in `tools/nami-core.exports`). XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`,
   `kalloc_type`) are fine.
-- **Keep drop-in kext packaging in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`):**
+- **Keep drop-in kext packaging in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`/`SYS-38`/`SYS-39`):**
   - Every driver source tagged `config_nami_{drivers,corecrypto,amfi}` in `xnu/src/{bsd,iokit,libkern}/conf/files*` MUST
-    also be listed in `devices/redfin/kexts.toml` under its matching kext (verified by `python3 tools/build-device-kexts.py --device redfin --check-sync`).
+    also be listed in `kexts/**/kext.toml` and `devices/redfin/kexts.toml` under its matching kext (verified by `python3 tools/build-device-kexts.py --all-devices --check-sync`).
   - Zero `qcom -> periph` direct calls: route peripheral callbacks through versioned `NAMI_ABI_HEADER` ops tables in
     `core/` (`NAMI_OPS_INIT`, checked by `python3 tools/check-nami-abi.py --check`) so every peripheral IC kext stays
     independently optional and swappable.
   - When changing drivers, `core/nami_kpi.*`, `core/nami_kext.*`, or `devices/redfin/kexts.toml`, run
     `python3 tools/build-device-kexts.py --device redfin` (or add `--only <KextName>` for a 1–3 s incremental check) to verify standalone `.kext` compilation and
     prelinking against `NAMI_NO_DRIVERS=1`.
+  - **Fast kext-only edit-boot-merge loop (`SYS-39`):** for branches that edit only external kext sources (zero
+    base-kernel changes), commit cleanly, rebuild just the edited kext into your pack directory (`pa27 kexts --only <KextName>`,
+    which preserves sibling provenance in `kexts-manifest.json`), pack onto a cached `NAMI_NO_DRIVERS=1` kernel with
+    `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s and embeds `KEXTS-MANIFEST.json`), boot `verified`,
+    check `pa27 merge-check <ID>`, and run `python3 tools/layer-audit.py --check --kexts DIR --base main` (verifies
+    source `hw` + `.kext` Mach-O `kpi`/prelink + zero `qcom -> periph` without needing a full monolithic `xnu-slot-0`
+    build). Dirty (`dirty: true`) kexts and mixed base+kext edits with an older base kernel are refused.
 
 Enforced automatically: `tools/hooks/agent-check.py` runs `layer-audit.py --check --source-only`,
 `check-nami-abi.py --check`, and `build-device-kexts.py --device redfin --check-sync` on Stop whenever `xnu/src/` or

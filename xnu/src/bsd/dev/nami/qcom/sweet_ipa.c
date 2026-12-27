@@ -2302,4 +2302,25 @@ SYSCTL_PROC(_nami_net, OID_AUTO, ipa_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
     "redfin 1076: kernel IPA data path state and counters");
 SYSCTL_INT(_nami_net, OID_AUTO, ipa_qtime, CTLFLAG_RW | CTLFLAG_LOCKED, &ipa_qtime_en, 0,
     "redfin 1430: 1 (default) = run downstream ipa_cfg_qtime() at IPA hw init so WDS Stop Network / airplane LPM survive (boot-arg sweetipaqtime=0 disables)");
+
+#include "nami_sleep.h"
+#include "nami_startup.h"
+
+static int
+ipa_check_modem_wake(void)
+{
+	return sweet_ipa_syssleep_enter() ? NAMI_MODEM_WAKE_DATA : NAMI_MODEM_WAKE_NONE;
+}
+
+static const struct nami_syssleep_ops sweet_ipa_sleep_ops = {
+	.exit_locked      = sweet_ipa_syssleep_exit,
+	.check_modem_wake = ipa_check_modem_wake,
+};
+
+static void
+sweet_ipa_register_sleep(void)
+{
+	nami_sleep_register_driver(&sweet_ipa_sleep_ops);
+}
+NAMI_STARTUP_ENTRY(187, "ipa_sleep", sweet_ipa_register_sleep);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

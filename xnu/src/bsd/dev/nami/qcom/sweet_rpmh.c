@@ -1419,13 +1419,23 @@ SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_sw_state, CTLTYPE_STRING | CTLFLAG_RD | 
 
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_pmem.h"
-#include "nami_startup.h"
-static void
-sweet_rpmh_register_pmem(void)
-{
-	nami_pmem_register_rpmh(sweet_rpmh_vote);
-}
-NAMI_STARTUP_ENTRY(35, "rpmh_pmem", sweet_rpmh_register_pmem);
 #endif
+#include "nami_sleep.h"
+#include "nami_startup.h"
+
+static const struct nami_syssleep_ops sweet_rpmh_sleep_ops = {
+	.pre_collapse   = sweet_rpmh_sw_pre_collapse,
+	.syssleep_flush = sweet_rpmh_sw_syssleep_flush,
+};
+
+static void
+sweet_rpmh_startup(void)
+{
+	nami_sleep_register_driver(&sweet_rpmh_sleep_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
+	nami_pmem_register_rpmh(sweet_rpmh_vote);
+#endif
+}
+NAMI_STARTUP_ENTRY(35, "rpmh_hooks", sweet_rpmh_startup);
 
 #endif /* ARM64_BOARD_CONFIG_SWEET */

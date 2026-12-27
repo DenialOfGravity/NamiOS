@@ -6291,6 +6291,31 @@ sweet_wlan_init(void)
 	WLOG("init ok (smmu=%d)", sw_smmu_ok ? 1 : 0);
 }
 
+#include "nami_sleep.h"
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(180, "wlan", sweet_wlan_init);
+
+static void
+sweet_wlan_before_sleep(void)
+{
+	sweet_wlan_syssleep(true);
+}
+
+static void
+sweet_wlan_after_wake(void)
+{
+	sweet_wlan_syssleep(false);
+}
+
+static const struct nami_syssleep_ops sweet_wlan_sleep_ops = {
+	.before_sleep = sweet_wlan_before_sleep,
+	.after_wake   = sweet_wlan_after_wake,
+};
+
+static void
+sweet_wlan_startup(void)
+{
+	nami_sleep_register_driver(&sweet_wlan_sleep_ops);
+	sweet_wlan_init();
+}
+NAMI_STARTUP_ENTRY(180, "wlan", sweet_wlan_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

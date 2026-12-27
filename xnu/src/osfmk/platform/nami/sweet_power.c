@@ -92,25 +92,13 @@ extern void sweet_gic_syssleep_cpu0_reinit(void);
 extern void sweet_gic_syssleep_exit(void);
 extern bool sweet_gic_is_wlan_intid(uint32_t intid);
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_rpmh_sw_pre_collapse(void);
-extern int sweet_rpmh_sw_syssleep_flush(void);
-extern bool sweet_keys_power_pressed_nosleep(void);
-extern void sweet_keys_mark_wake_pending(bool tap);
-extern bool sweet_keys_syssleep_arm(void);              /* PWR-20 */
-extern unsigned sweet_keys_syssleep_check(void);
-extern bool sweet_keys_syssleep_late_press(void);
-extern uint64_t sweet_keys_test_due(void);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
-extern bool sweet_ipcc_pending_nosleep(void);
-extern void sweet_ipcc_syssleep_enter(void);
-extern void sweet_ipcc_syssleep_exit(void);
-extern bool sweet_ipa_syssleep_enter(void);     /* PWR-22 (sweet_ipa.c) */
-extern void sweet_ipa_syssleep_exit(void);
 extern bool sweet_wdt_pet_nosleep(void);
 extern void sweet_pm_notify_syssleep_changed(void);
 extern uint32_t sweet_vtimer_intid;
 extern int sweet_tb24;
-extern volatile uint64_t sweet_sleep_on_ac_end;         /* PWR-20: sweet_cpufreq.c */
+extern volatile uint64_t sweet_sleep_on_ac_end;         /* PWR-20: core/nami_cpufreq.c */
+#include "nami_sleep.h"
 
 /* Saved callee-saved registers + SP + TPIDR_EL1 for PSCI resume in sweet_power_asm.s */
 uint64_t sweet_syssleep_ctx[16] __attribute__((aligned(64)));
@@ -403,7 +391,7 @@ sweet_idle_enter(cpu_data_t *cdp)
 	sweet_bc_program_locked();
 	sweet_bc_lock_drop();
 	if (state == SWEET_IDLE_AOSS_SLEEP) {
-		sweet_rpmh_sw_pre_collapse();
+		nami_sleep_pre_collapse();
 	}
 	if (__improbable(nami_pmu_active)) {
 		nami_pmu_idle();       /* GPU-32: a collapse loses the counters */
@@ -842,13 +830,13 @@ sweet_syssleep_classify_intid(uint32_t intid, uint32_t wake_mask)
 static uint32_t
 sweet_syssleep_pmic_wake(uint32_t hppir, uint32_t wake_mask)
 {
-	unsigned got = sweet_keys_syssleep_check();
+	unsigned got = nami_wake_keys_syssleep_check();
 	if ((got & 1u) && (wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY)) {
-		sweet_keys_mark_wake_pending(true);
+		nami_wake_keys_mark_wake_pending(true);
 		return SWEET_WAKE_PWRKEY;
 	}
 	if ((got & 2u) && (wake_mask & SWEET_SYSSLEEP_WAKE_USB)) {
-		sweet_keys_mark_wake_pending(false);
+		nami_wake_keys_mark_wake_pending(false);
 		return SWEET_WAKE_USB;
 	}
 	if (sweet_pmic_intid != 0 && hppir == sweet_pmic_intid) {
@@ -952,23 +940,24 @@ sweet_boot_cpu_sleep(void)
 	if (sweet_usb_intid == 0) {
 		(void)nami_soc_irq(NAMI_IRQ_USB_DWC3, &sweet_usb_intid);
 	}
-	/* PWR-14: mask ADSP (LPASS) on shared IPCC INTID so only MPSS modem wakes AP sleep. */
-	sweet_ipcc_syssleep_enter();
+	/* PWR-14: notify registered sleep drivers (e.g. mask ADSP on shared IPCC INTID). */
+	nami_sleep_enter_locked();
 
-	/* Race checks right before entering sleep: pending modem IPCC or held power key. */
-	if ((wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) && sweet_ipcc_pending_nosleep()) {
+	/* Race checks right before entering sleep: pending modem IPCC/IPA or held power key. */
+	int modem_wake = (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) ? nami_sleep_check_modem_wake() : NAMI_MODEM_WAKE_NONE;
+	if (modem_wake == NAMI_MODEM_WAKE_IPCC) {
 		wake_reason = SWEET_WAKE_MODEM;
 		wake_intid = sweet_ipcc_intid;
-	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) && sweet_ipa_syssleep_enter()) {
+	} else if (modem_wake == NAMI_MODEM_WAKE_DATA) {
 		wake_reason = SWEET_WAKE_DATA;
 		wake_intid = sweet_ipa_gsi_intid;
-	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && sweet_keys_power_pressed_nosleep()) {
-		sweet_keys_mark_wake_pending(true);
+	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && nami_wake_keys_power_pressed_nosleep()) {
+		nami_wake_keys_mark_wake_pending(true);
 		wake_reason = SWEET_WAKE_PWRKEY;
-	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && sweet_keys_syssleep_late_press()) {
+	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && nami_wake_keys_syssleep_late_press()) {
 		wake_reason = SWEET_WAKE_PWRKEY;
 	}
-	if (!sweet_keys_syssleep_arm() && poll_ms == 0) {
+	if (!nami_wake_keys_syssleep_arm() && poll_ms == 0) {
 		poll_ms = 200;
 	}
 	uint64_t poll_ticks = 0;
@@ -990,7 +979,7 @@ sweet_boot_cpu_sleep(void)
 	vm_offset_t saved_intstack_top = cdp->intstack_top;
 
 	if (wake_reason == SWEET_WAKE_NONE && mode >= 3) {
-		if (sweet_rpmh_sw_syssleep_flush() == 0) {
+		if (nami_sleep_syssleep_flush() == 0) {
 			syssleep_rpmh_flushes++;
 		}
 	}
@@ -1150,8 +1139,8 @@ sweet_boot_cpu_sleep(void)
 			wake_intid = hppir;
 			break;
 		}
-		if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && sweet_keys_power_pressed_nosleep()) {
-			sweet_keys_mark_wake_pending(true);
+		if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && nami_wake_keys_power_pressed_nosleep()) {
+			nami_wake_keys_mark_wake_pending(true);
 			wake_reason = SWEET_WAKE_PWRKEY;
 			break;
 		}
@@ -1198,8 +1187,8 @@ sweet_boot_cpu_sleep(void)
 		.slept_ms = (uint32_t)slept_ms, .reason = wake_reason, .intid = wake_intid,
 		.aoss = (uint32_t)(syssleep_psci_aoss - aoss0), .wfi = (uint32_t)(syssleep_wfi_iters - wfi0),
 	};
-	if (wake_reason == SWEET_WAKE_PWRKEY && sweet_keys_test_due() > sleep_start_hw) {
-		e->due = sweet_keys_test_due();
+	if (wake_reason == SWEET_WAKE_PWRKEY && nami_wake_keys_test_due() > sleep_start_hw) {
+		e->due = nami_wake_keys_test_due();
 	}
 	sweet_slog_next++;
 	switch (wake_reason) {
@@ -1212,8 +1201,7 @@ sweet_boot_cpu_sleep(void)
 	default:                syssleep_w_other++; break;
 	}
 
-	sweet_ipcc_syssleep_exit();
-	sweet_ipa_syssleep_exit();
+	nami_sleep_exit_locked();
 	sweet_gic_syssleep_exit();
 	sweet_wdt_pet_nosleep();
 

@@ -1398,4 +1398,18 @@ sysctl_sweet_pmic_regs SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_power, OID_AUTO, pmic_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_pmic_regs, "A", "PWR-21: read-only dump of the PM7250B peripheral in kern.sweet_pmic_page");
+
+#include "nami_sleep.h"
+#include "nami_startup.h"
+static const struct nami_power_supply_ops sweet_charger_ps_ops = {
+	.external         = sweet_power_external,
+	.external_refresh = sweet_power_external_refresh,
+};
+
+static void
+sweet_charger_register_power(void)
+{
+	nami_power_supply_register(&sweet_charger_ps_ops);
+}
+NAMI_STARTUP_ENTRY(55, "charger_power", sweet_charger_register_power);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

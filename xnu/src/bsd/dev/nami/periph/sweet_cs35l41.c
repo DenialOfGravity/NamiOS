@@ -41,17 +41,20 @@
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
 
+#include "nami_fdt.h"
+#include "nami_tlmm.h"
 #include "nami_geni.h"
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-static struct nami_geni_bus *amp_se9;
+
+static struct nami_geni_bus *amp_bus;
+static uint64_t amp_se_pa;
 
 static struct nami_geni_bus *
-amp_se9_bus(void)
+amp_i2c_bus(void)
 {
-	if (amp_se9 == NULL) {
-		amp_se9 = nami_geni_i2c_open_se(NAMI_PA_HAPTICS_SE, 400u, false);
+	if (amp_bus == NULL && amp_se_pa != 0) {
+		amp_bus = nami_geni_i2c_open_pa(amp_se_pa, 400u, false);
 	}
-	return amp_se9;
+	return amp_bus;
 }
 
 bool sweet_amp_prepare(void);
@@ -75,185 +78,176 @@ sleep_ms(uint32_t ms)
 	delay_for_interval(ms, NSEC_PER_MSEC);
 }
 
-/* ---- PMIC GPIOs over SPMI (the APPS EE's channels, as sweet_haptic.c's hap_spmi()) -------------------------- */
+/* ---- PMIC / TLMM GPIOs discovered from FDT, driven via shared sweet_spmi / nami_tlmm ---- */
 
-#include <pexpert/arm64/nami_board.h>
+#define CS_MAX_PMIC_GPIOS 6u
 
-static uint64_t sp_chnls_pa;
-static vm_offset_t sp_core, sp_cnfg, sp_obs;
-static vm_offset_t sp_chnl[3];                  /* the three allowed peripherals' write channels, mapped once */
+struct cs_pmic_gpio {
+	unsigned sid;
+	unsigned peripheral;
+	bool     has_vin;
+	uint8_t  vin;
+	char     name[48];
+};
+
+static struct cs_pmic_gpio pmic_gpios[CS_MAX_PMIC_GPIOS];
+static unsigned n_pmic_gpios;
 static uint32_t pmic_writes = 0;                /* boot-arg sndgpio */
 static LCK_GRP_DECLARE(amp_lock_group, "sweet-amp");
 static LCK_MTX_DECLARE(spmi_lock, &amp_lock_group);
+static bool cs_fdt_probed;
 
-static const struct {
-	unsigned sid, peripheral;
-	const char *name;
-} allowed[3] = {
-	{ 4, 0xca, "PM8150L GPIO11 (CS35L41 0x40 reset)" },
-	{ 2, 0xca, "PM7250B GPIO11 (CS35L41 0x41 reset)" },
-	{ 2, 0xc5, "PM7250B GPIO6 (audio LDO, mic 1)" },
-};
+static void cs_probe_fdt_once(void);
 
-static uint32_t
-mrd(vm_offset_t base, uint32_t off)
+static bool
+cs_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
 {
-	uint32_t v = *(volatile uint32_t *)(base + off);
-
-	__asm__ volatile ("dmb oshld" ::: "memory");
-	return v;
+	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
+		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
+			uint32_t sid = 0;
+			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
+				*out_sid = sid;
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
-static void
-mwr(vm_offset_t base, uint32_t off, uint32_t v)
+static bool
+cs_parse_gpio_pin_name(const char *pins, unsigned *out_pin)
 {
-	__asm__ volatile ("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(base + off) = v;
-	__asm__ volatile ("dsb osh" ::: "memory");
+	if (!pins || strncmp(pins, "gpio", 4) != 0) {
+		return false;
+	}
+	unsigned val = 0;
+	const char *p = pins + 4;
+	if (*p < '0' || *p > '9') {
+		return false;
+	}
+	while (*p >= '0' && *p <= '9') {
+		val = val * 10u + (unsigned)(*p - '0');
+		p++;
+	}
+	if (*p != '\0' || val == 0 || val > 64u) {
+		return false;
+	}
+	*out_pin = val;
+	return true;
 }
 
 static int
-spmi(unsigned which, unsigned reg, bool write, uint8_t *val)
+cs_register_pmic_gpio(unsigned sid, unsigned peripheral, bool has_vin, uint8_t vin, const char *label)
 {
-	unsigned ppid = (allowed[which].sid << 8) | allowed[which].peripheral, n, apid = 0xffff, owner = 7;
-	vm_offset_t ch;
-
-	if (sp_core == 0) {
-		uint64_t core_pa = 0, cnfg_pa = 0, obs_pa = 0;
-		if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
-		    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
-		    !nami_soc_pa(NAMI_PA_SPMI_OBS, &obs_pa) ||
-		    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &sp_chnls_pa)) {
-			SAY("missing spmi board address, skipping\n");
-			return -1;
-		}
-		sp_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
-		sp_cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
-		sp_obs = ml_io_map((vm_offset_t)obs_pa, 0x10000);
-		if (!sp_core || !sp_cnfg || !sp_obs) {
-			return -1;
+	for (unsigned i = 0; i < n_pmic_gpios; i++) {
+		if (pmic_gpios[i].sid == sid && pmic_gpios[i].peripheral == peripheral) {
+			return (int)i;
 		}
 	}
-	n = mrd(sp_core, 4) & 0x7ffu;
-	for (unsigned i = 0; i < n && i < 512; i++) {
-		uint32_t map = mrd(sp_core, 0x900u + 4u * i);
-		unsigned o;
-
-		if (!map || ((map >> 8) & 0xfffu) != ppid) {
-			continue;
-		}
-		o = mrd(sp_cnfg, 0x700u + 4u * i) & 7u;
-		if (apid == 0xffff || o == 0) {
-			apid = i;
-			owner = o;
-		}
-	}
-	if (apid == 0xffff || (write && owner != 0)) {
-		SAY("spmi %s %s reg %#x refused (apid %#x owner %u)\n", write ? "write" : "read", allowed[which].name, reg, apid, owner);
+	if (n_pmic_gpios >= CS_MAX_PMIC_GPIOS) {
 		return -1;
 	}
-	int bus = sweet_spmi_bus_lock();        /* 1062 */
-	if (write) {
-		if (sp_chnl[which] == 0) {
-			sp_chnl[which] = ml_io_map((vm_offset_t)(sp_chnls_pa + 0x10000ULL * apid), 0x1000);
-		}
-		ch = sp_chnl[which];
-		mwr(ch, 0x10, *val);
-	} else {
-		ch = sp_obs + 0x80u * apid;
-	}
-	mwr(ch, 0x00, ((write ? 0u : 1u) << 27) | ((reg & 0xffu) << 4));
-	for (unsigned i = 0; i < 1000; i++) {
-		uint32_t st = mrd(ch, 0x08);
+	unsigned idx = n_pmic_gpios++;
+	pmic_gpios[idx].sid = sid;
+	pmic_gpios[idx].peripheral = peripheral;
+	pmic_gpios[idx].has_vin = has_vin;
+	pmic_gpios[idx].vin = vin;
+	snprintf(pmic_gpios[idx].name, sizeof(pmic_gpios[idx].name), "%s (%u:%#x)",
+	    label ? label : "PMIC GPIO", sid, peripheral << 8);
+	unsigned base = peripheral << 8;
+	(void)nami_spmi_register_range(sid, base, base | 0xffu,
+	    NAMI_SPMI_PERM_READ | NAMI_SPMI_PERM_WRITE_QUIET);
+	return (int)idx;
+}
 
-		if (st & 1u) {
-			if (st & 0x0eu) {
-				sweet_spmi_bus_unlock(bus);
-				SAY("spmi %s reg %#x status %#x\n", allowed[which].name, reg, st);
-				return -1;
-			}
-			if (!write) {
-				*val = (uint8_t)mrd(ch, 0x18);
-			}
-			sweet_spmi_bus_unlock(bus);
-			return 0;
-		}
-		delay(1);
+static int
+spmi_rd_reg(unsigned which, unsigned reg, uint8_t *val)
+{
+	if (which >= n_pmic_gpios || sweet_spmi_init() != 0) {
+		return -1;
 	}
-	sweet_spmi_bus_unlock(bus);
-	SAY("spmi %s reg %#x timeout\n", allowed[which].name, reg);
-	return -1;
+	return sweet_spmi_read(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
+}
+
+static int
+spmi_wr_reg(unsigned which, unsigned reg, uint8_t val)
+{
+	if (which >= n_pmic_gpios || sweet_spmi_init() != 0) {
+		return -1;
+	}
+	return nami_spmi_write_quiet(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
 }
 
 static void
 gpio_look(unsigned which)
 {
+	if (which >= n_pmic_gpios) {
+		return;
+	}
 	uint8_t type = 0, sub = 0, st = 0, mode = 0, vin = 0, src = 0, en = 0;
 
 	lck_mtx_lock(&spmi_lock);
-	(void)spmi(which, 0x04, false, &type);
-	(void)spmi(which, 0x05, false, &sub);
-	(void)spmi(which, 0x08, false, &st);
-	(void)spmi(which, 0x40, false, &mode);
-	(void)spmi(which, 0x41, false, &vin);
-	(void)spmi(which, 0x44, false, &src);
-	(void)spmi(which, 0x46, false, &en);
+	(void)spmi_rd_reg(which, 0x04, &type);
+	(void)spmi_rd_reg(which, 0x05, &sub);
+	(void)spmi_rd_reg(which, 0x08, &st);
+	(void)spmi_rd_reg(which, 0x40, &mode);
+	(void)spmi_rd_reg(which, 0x41, &vin);
+	(void)spmi_rd_reg(which, 0x44, &src);
+	(void)spmi_rd_reg(which, 0x46, &en);
 	lck_mtx_unlock(&spmi_lock);
-	SAY("%s: type %#x sub %#x status %#x mode %#x vin %#x out-src %#x en %#x\n", allowed[which].name, type, sub, st, mode, vin,
-	    src, en);
+	SAY("%s: type %#x sub %#x status %#x mode %#x vin %#x out-src %#x en %#x\n", pmic_gpios[which].name,
+	    type, sub, st, mode, vin, src, en);
 }
 
 /*
- * One of the allowed PMIC GPIOs as an output, high or low (high < 0: only looked at). Only with sndgpio=1.
- * DIG_VIN_CTL 0x41 = 1 (power-source 1), DIG_OUT_SOURCE_CTL 0x44 = 0x80 high / 0 low, MODE_CTL 0x40 = 1, EN_CTL 0x46 = 0x80.
+ * One of the FDT-discovered audio PMIC GPIOs as an output, high or low (high < 0: only looked at).
+ * Only with sndgpio=1. DIG_VIN_CTL 0x41 (when power-source is present in FDT),
+ * DIG_OUT_SOURCE_CTL 0x44 = 0x80 high / 0 low, MODE_CTL 0x40 = 1, EN_CTL 0x46 = 0x80.
  */
 int
 sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high)
 {
 	unsigned which;
-	uint8_t type = 0, v;
+	uint8_t type = 0;
 	int err = 0;
 
+	cs_probe_fdt_once();
 	PE_parse_boot_argn("sndgpio", &pmic_writes, sizeof(pmic_writes));
-	for (which = 0; which < 3 && (allowed[which].sid != sid || allowed[which].peripheral != peripheral); which++) {
+	for (which = 0; which < n_pmic_gpios &&
+	    (pmic_gpios[which].sid != sid || pmic_gpios[which].peripheral != peripheral); which++) {
 	}
-	if (which == 3) {
-		SAY("PMIC GPIO %u:%#x is not on the allow-list\n", sid, peripheral);
+	if (which >= n_pmic_gpios) {
+		SAY("PMIC GPIO %u:%#x is not in FDT audio allow-list\n", sid, peripheral);
 		return EPERM;
 	}
 	if (high < 0 || !pmic_writes) {
 		gpio_look(which);
 		if (high >= 0) {
-			SAY("%s NOT driven %s: SPMI writes need sndgpio=1\n", allowed[which].name, high ? "high" : "low");
+			SAY("%s NOT driven %s: SPMI writes need sndgpio=1\n", pmic_gpios[which].name, high ? "high" : "low");
 			return EPERM;
 		}
 		return 0;
 	}
 	lck_mtx_lock(&spmi_lock);
-	if (spmi(which, 0x04, false, &type) || type != 0x10) {
-		SAY("%s: type %#x, not a GPIO: not written\n", allowed[which].name, type);
+	if (spmi_rd_reg(which, 0x04, &type) || type != 0x10) {
+		SAY("%s: type %#x, not a GPIO: not written\n", pmic_gpios[which].name, type);
 		err = ENXIO;
 	} else {
-		if (!(allowed[which].sid == 2 && allowed[which].peripheral == 0xca)) {
-			v = 0x01;       /* power-source 1 (the DT gives none for PM7250B GPIO11: its VIN is left as found) */
-			err |= spmi(which, 0x41, true, &v);
+		if (pmic_gpios[which].has_vin) {
+			err |= spmi_wr_reg(which, 0x41, pmic_gpios[which].vin);
 		}
-		v = high ? 0x80 : 0x00;
-		err |= spmi(which, 0x44, true, &v);
-		v = 0x01;
-		err |= spmi(which, 0x40, true, &v);
-		v = 0x80;
-		err |= spmi(which, 0x46, true, &v);
+		err |= spmi_wr_reg(which, 0x44, high ? 0x80 : 0x00);
+		err |= spmi_wr_reg(which, 0x40, 0x01);
+		err |= spmi_wr_reg(which, 0x46, 0x80);
 	}
 	lck_mtx_unlock(&spmi_lock);
-	SAY("%s driven %s -> %s\n", allowed[which].name, high ? "HIGH" : "low", err ? "FAILED" : "ok");
+	SAY("%s driven %s -> %s\n", pmic_gpios[which].name, high ? "HIGH" : "low", err ? "FAILED" : "ok");
 	return err ? EIO : 0;
 }
 
-/* ---- the amplifiers' registers (32-bit addresses and values, big-endian, on SE9) --------------------------- */
+/* ---- the amplifiers' registers (32-bit addresses and values, big-endian, on I2C) --------------------------- */
 
-#define AMP_L                   0x40
-#define AMP_R                   0x41
+#define CS_MAX_AMPS             2u
 
 #define CS_DEVID                0x00000000u
 #define CS_REVID                0x00000004u
@@ -335,21 +329,29 @@ sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high)
 #define CS_PCM_GAIN_TOP_BYPASS  5u              /* MED-06: 5.5 dB (-12 dB vs bottom) on 0x40 top Surface in ASP bypass */
 
 static struct amp {
-	uint8_t addr;
-	const char *name;
-	unsigned slot, reset_gpio;              /* reset_gpio: index into allowed[] */
+	uint8_t  addr;
+	char     name[24];
+	char     prefix[8];                     /* sound-name-prefix when cirrus,tuning-has-prefix */
+	bool     is_left;
+	unsigned slot;
+	bool     has_rst;
+	bool     rst_is_tlmm;
+	unsigned rst_pin;                       /* TLMM GPIO pin when rst_is_tlmm */
+	int      reset_gpio;                    /* index into pmic_gpios[] when !rst_is_tlmm */
+	uint32_t boost_peak_ma;
+	uint32_t boost_ind_nh;
+	uint32_t boost_cap_uf;
+	uint32_t asp_hiz;
+	uint32_t ng_select;
 	bool present, prepared, on, dsp_loaded, dsp_running;
 	uint32_t revid, otpid, pwr2, fw_xm, cspl_xm;
 	unsigned reprobes;                      /* 0958: lazy re-probes made (limit CS_REPROBE_MAX per boot) */
 	uint64_t last_try_us;                   /* 0958: when the last one began (0: none yet) */
-} amps[2] = {
-	/* (position labels as heard on the phone, r29b: 0x41 is the bottom speaker, 0x40 the top/earpiece one; routing unchanged) */
-	{ AMP_L, "0x40 (top)", 0, 0, false, false, false, false, false, 0, 0, 0, 0, 0, 0, 0 },
-	{ AMP_R, "0x41 (bottom)", 1, 1, false, false, false, false, false, 0, 0, 0, 0, 0, 0, 0 },
-};
+} amps[CS_MAX_AMPS];
+static unsigned n_amps;
 static int amp_dsp_wanted = 0;
 static uint32_t top_gain = CS_PCM_GAIN_TOP_BYPASS;                  /* MED-06: boot-arg snddsp / kern.sweet_amp_dsp (0=bypass, 1=Halo DSP) */
-static unsigned se9_waited_ms;                  /* 0958: how long sweet_amp_prepare() waited for SE9 */
+static unsigned se9_waited_ms;                  /* 0958: how long sweet_amp_prepare() waited for I2C bus */
 static LCK_MTX_DECLARE(reprobe_lock, &amp_lock_group);
 #define CS_REPROBE_MAX          20u             /* per boot, per amplifier */
 #define CS_REPROBE_GAP_US       10000000ull     /* at least 10 s between two tries of one amplifier */
@@ -358,10 +360,217 @@ static uint32_t below_now = CS_VOL_MAX_BELOW + 1;
 static volatile uint32_t amp_mask = 3;          /* 1065: which amplifiers sweet_amp_start() may power (bit i = amps[i]) */
 static bool gave_up, warned_temp;
 
+static bool
+cs_str_contains(const char *hay, const char *needle)
+{
+	if (!hay || !needle) {
+		return false;
+	}
+	size_t nlen = strlen(needle);
+	if (nlen == 0) {
+		return true;
+	}
+	for (const char *p = hay; *p != '\0'; p++) {
+		if (strncmp(p, needle, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+cs_probe_amp_reset(nami_fdt_node_t node, struct amp *a)
+{
+	/*
+	 * 1. Check pinctrl-0 for an enabled PMIC GPIO reset pin node first (handles boards like Pixel 5
+	 *    where reset-gpios points to a disabled pin while pinctrl-0 drives the active PMIC GPIO).
+	 */
+	uint32_t npin = nami_fdt_u32_count(node, "pinctrl-0");
+	for (uint32_t i = 0; i < npin; i++) {
+		uint32_t ph = 0;
+		if (!nami_fdt_get_u32_index(node, "pinctrl-0", i, &ph)) {
+			continue;
+		}
+		nami_fdt_node_t pn = nami_fdt_find_phandle(ph);
+		if (pn == NAMI_FDT_NODE_INVALID || !nami_fdt_node_enabled(pn)) {
+			continue;
+		}
+		const char *pname = nami_fdt_node_name(pn);
+		if (!pname || !cs_str_contains(pname, "reset")) {
+			continue;
+		}
+		nami_fdt_node_t ctrl = nami_fdt_parent(pn);
+		if (ctrl == NAMI_FDT_NODE_INVALID || !nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
+			continue;
+		}
+		const char *pins = nami_fdt_get_string(pn, "pins");
+		unsigned pin_num = 0, sid = 0;
+		uint32_t ctrl_base = 0;
+		if (!cs_parse_gpio_pin_name(pins, &pin_num) ||
+		    !cs_fdt_pmic_sid(ctrl, &sid) ||
+		    !nami_fdt_get_u32_index(ctrl, "reg", 0, &ctrl_base)) {
+			continue;
+		}
+		uint32_t vin = 0;
+		bool has_vin = nami_fdt_get_u32(pn, "power-source", &vin);
+		unsigned periph = (ctrl_base >> 8) + (pin_num - 1u);
+		int idx = cs_register_pmic_gpio(sid, periph, has_vin, (uint8_t)vin, a->name);
+		if (idx >= 0) {
+			a->has_rst = true;
+			a->rst_is_tlmm = false;
+			a->reset_gpio = idx;
+			return true;
+		}
+	}
+	/* 2. Standard reset-gpios fallback (either qcom,spmi-gpio or TLMM GPIO). */
+	nami_fdt_node_t ctrl = NAMI_FDT_NODE_INVALID;
+	uint32_t pin = 0, flags = 0;
+	if (nami_fdt_get_gpio(node, "reset-gpios", 0, &ctrl, &pin, &flags) ||
+	    nami_fdt_get_gpio(node, "reset-gpio", 0, &ctrl, &pin, &flags)) {
+		if (ctrl != NAMI_FDT_NODE_INVALID && nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
+			unsigned sid = 0;
+			uint32_t ctrl_base = 0;
+			if (cs_fdt_pmic_sid(ctrl, &sid) &&
+			    nami_fdt_get_u32_index(ctrl, "reg", 0, &ctrl_base) && pin >= 1u) {
+				unsigned periph = (ctrl_base >> 8) + (pin - 1u);
+				int idx = cs_register_pmic_gpio(sid, periph, false, 0, a->name);
+				if (idx >= 0) {
+					a->has_rst = true;
+					a->rst_is_tlmm = false;
+					a->reset_gpio = idx;
+					return true;
+				}
+			}
+		} else {
+			a->has_rst = true;
+			a->rst_is_tlmm = true;
+			a->rst_pin = pin;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+cs_probe_fdt_once(void)
+{
+	if (cs_fdt_probed) {
+		return;
+	}
+	cs_fdt_probed = true;
+	n_amps = 0;
+	amp_se_pa = 0;
+	if (!nami_fdt_available()) {
+		SAY("no live FDT, skipping\n");
+		return;
+	}
+	/* Discover any audio_ldo* PMIC GPIO pinctrl nodes (e.g. mic LDO driven via sweet_audio_pmic_gpio). */
+	nami_fdt_node_t gn = NAMI_FDT_NODE_INVALID;
+	while ((gn = nami_fdt_next_node(gn, NULL)) != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_node_enabled(gn) || !nami_fdt_node_is_compatible(gn, "qcom,spmi-gpio")) {
+			continue;
+		}
+		unsigned sid = 0;
+		uint32_t ctrl_base = 0;
+		if (!cs_fdt_pmic_sid(gn, &sid) || !nami_fdt_get_u32_index(gn, "reg", 0, &ctrl_base)) {
+			continue;
+		}
+		for (nami_fdt_node_t ch = nami_fdt_first_child(gn); ch != NAMI_FDT_NODE_INVALID;
+		    ch = nami_fdt_next_sibling(ch)) {
+			const char *cname = nami_fdt_node_name(ch);
+			if (!nami_fdt_node_enabled(ch) || !cname || strncmp(cname, "audio_ldo", 9) != 0) {
+				continue;
+			}
+			const char *pins = nami_fdt_get_string(ch, "pins");
+			unsigned pin_num = 0;
+			if (!cs_parse_gpio_pin_name(pins, &pin_num)) {
+				continue;
+			}
+			uint32_t vin = 0;
+			bool has_vin = nami_fdt_get_u32(ch, "power-source", &vin);
+			(void)cs_register_pmic_gpio(sid, (ctrl_base >> 8) + (pin_num - 1u),
+			    has_vin, (uint8_t)vin, cname);
+		}
+	}
+
+	nami_fdt_node_t node = NAMI_FDT_NODE_INVALID;
+	while ((node = nami_fdt_next_node(node, NULL)) != NAMI_FDT_NODE_INVALID &&
+	    n_amps < CS_MAX_AMPS) {
+		if (!nami_fdt_node_enabled(node) || !nami_fdt_node_is_compatible(node, "cirrus,cs35l41")) {
+			continue;
+		}
+		nami_fdt_node_t parent = nami_fdt_parent(node);
+		if (parent == NAMI_FDT_NODE_INVALID || !nami_fdt_node_enabled(parent)) {
+			continue;
+		}
+		uint64_t se_pa = 0;
+		uint32_t addr = 0;
+		if (!nami_fdt_get_reg(parent, 0, &se_pa, NULL) || se_pa == 0 ||
+		    !nami_fdt_get_u32_index(node, "reg", 0, &addr) || addr == 0 || addr > 0x7fu) {
+			continue;
+		}
+		if (amp_se_pa == 0) {
+			amp_se_pa = se_pa;
+		}
+		struct amp *a = &amps[n_amps];
+		bzero(a, sizeof(*a));
+		a->addr = (uint8_t)addr;
+		a->reset_gpio = -1;
+		bool is_left = nami_fdt_get_prop(node, "cirrus,left-channel-amp", NULL) != NULL;
+		bool is_right = nami_fdt_get_prop(node, "cirrus,right-channel-amp", NULL) != NULL;
+		a->is_left = is_left || (!is_right && n_amps == 0);
+		a->slot = is_right ? 1u : (is_left ? 0u : n_amps);
+		if (nami_fdt_get_prop(node, "cirrus,tuning-has-prefix", NULL) != NULL) {
+			const char *pfx = nami_fdt_get_string(node, "sound-name-prefix");
+			if (pfx && pfx[0] != '\0') {
+				strlcpy(a->prefix, pfx, sizeof(a->prefix));
+			}
+		}
+		snprintf(a->name, sizeof(a->name), "%#x (%s)", a->addr,
+		    is_left ? "top" : is_right ? "bottom" : (n_amps == 0 ? "L" : "R"));
+		a->boost_peak_ma = 3700u;
+		a->boost_ind_nh  = 1000u;
+		a->boost_cap_uf  = 15u;
+		a->asp_hiz       = 3u;
+		a->ng_select     = 0x3fu;
+		(void)nami_fdt_get_u32(node, "cirrus,boost-peak-milliamp",  &a->boost_peak_ma);
+		(void)nami_fdt_get_u32(node, "cirrus,boost-ind-nanohenry",  &a->boost_ind_nh);
+		(void)nami_fdt_get_u32(node, "cirrus,boost-cap-microfarad", &a->boost_cap_uf);
+		(void)nami_fdt_get_u32(node, "cirrus,asp-sdout-hiz",        &a->asp_hiz);
+		(void)nami_fdt_get_u32(node, "cirrus,hw-noise-gate-select", &a->ng_select);
+		(void)cs_probe_amp_reset(node, a);
+		n_amps++;
+	}
+	if (n_amps == 0) {
+		SAY("no cirrus,cs35l41 in FDT, skipping\n");
+		return;
+	}
+	amp_mask = (1u << n_amps) - 1u;
+	SAY("FDT bound %u amp(s) on I2C @%#llx\n", n_amps, (unsigned long long)amp_se_pa);
+}
+
+static void
+cs_drive_reset(struct amp *a, int high)
+{
+	if (!a->has_rst) {
+		return;
+	}
+	if (a->rst_is_tlmm) {
+		if (nami_tlmm_pin_ready(a->rst_pin)) {
+			(void)nami_gpio_cfg(a->rst_pin, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, high != 0);
+		}
+		return;
+	}
+	if (a->reset_gpio >= 0 && (unsigned)a->reset_gpio < n_pmic_gpios) {
+		(void)sweet_audio_pmic_gpio(pmic_gpios[a->reset_gpio].sid,
+		    pmic_gpios[a->reset_gpio].peripheral, high);
+	}
+}
+
 static int
 cs_read(struct amp *a, uint32_t reg, uint32_t *val)
 {
-	struct nami_geni_bus *bus = amp_se9_bus();
+	struct nami_geni_bus *bus = amp_i2c_bus();
 	if (!bus) {
 		return ENXIO;
 	}
@@ -377,7 +586,7 @@ cs_read(struct amp *a, uint32_t reg, uint32_t *val)
 static int
 cs_write(struct amp *a, uint32_t reg, uint32_t val)
 {
-	struct nami_geni_bus *bus = amp_se9_bus();
+	struct nami_geni_bus *bus = amp_i2c_bus();
 	if (!bus) {
 		return ENXIO;
 	}
@@ -400,7 +609,7 @@ cs_bits(struct amp *a, uint32_t reg, uint32_t mask, uint32_t val)
 	return err ? err : cs_write(a, reg, (old & ~mask) | (val & mask));
 }
 
-/* Burst raw write to CS35L41 memory (up to 60 bytes payload per 64-byte SE9 I2C TX FIFO transfer). */
+/* Burst raw write to CS35L41 memory (up to 60 bytes payload per 64-byte I2C TX FIFO transfer). */
 static int
 cs_write_raw(struct amp *a, uint32_t reg, const uint8_t *buf, uint32_t len)
 {
@@ -415,7 +624,7 @@ cs_write_raw(struct amp *a, uint32_t reg, const uint8_t *buf, uint32_t len)
 		tx[2] = (uint8_t)(reg >> 8);
 		tx[3] = (uint8_t)reg;
 		memcpy(tx + 4, buf, chunk);
-		struct nami_geni_bus *bus = amp_se9_bus();
+		struct nami_geni_bus *bus = amp_i2c_bus();
 		if (!bus) {
 			return ENXIO;
 		}
@@ -509,9 +718,13 @@ static bool
 halo_load(struct amp *a)
 {
 	const char *wmfw_name = (a->revid == 0xb2) ? "cs35l41-revB2-dsp1-spk-prot.wmfw" : "cs35l41-revB0-dsp1-spk-prot.wmfw";
-	const char *bin_name = (a->addr == AMP_L) ?
-	    ((a->revid == 0xb2) ? "cs35l41-revB2-dsp1-spk-prot.bin" : "cs35l41-revB0-dsp1-spk-prot.bin") :
-	    ((a->revid == 0xb2) ? "R-cs35l41-revB2-dsp1-spk-prot.bin" : "R-cs35l41-revB0-dsp1-spk-prot.bin");
+	char bin_name[64];
+	const char *bin_base = (a->revid == 0xb2) ? "cs35l41-revB2-dsp1-spk-prot.bin" : "cs35l41-revB0-dsp1-spk-prot.bin";
+	if (a->prefix[0] != '\0') {
+		snprintf(bin_name, sizeof(bin_name), "%s-%s", a->prefix, bin_base);
+	} else {
+		strlcpy(bin_name, bin_base, sizeof(bin_name));
+	}
 	const uint8_t *wmfw = NULL, *bin = NULL;
 	uint64_t wmfw_sz = 0, bin_sz = 0;
 	struct { uint32_t id, xm_base, ym_base; } algs[16];
@@ -637,7 +850,7 @@ halo_load(struct amp *a)
 		const uint8_t *cal = redwood_adsp_fw_file("cs35l41-audio.cal", &cal_sz);
 
 		if (cal != NULL && cal_sz >= 48) {
-			const uint8_t *e = cal + (a->addr == AMP_L ? 0 : 24);
+			const uint8_t *e = cal + (a->is_left ? 0 : 24);
 			uint32_t cal_r = le32_at(e + 0), cal_st = le32_at(e + 4), cal_ck = le32_at(e + 8), cal_amb = le32_at(e + 12);
 
 			if (cal_st == 1 && cal_ck == cal_r + cal_st) {
@@ -837,10 +1050,20 @@ configure(struct amp *a)
 
 	err = cs_write(a, CS_IRQ1_MASK1, CS_INT1_MASK_DEFAULT) || cs_errata(a) || cs_otp(a) ||
 	    cs_write(a, CS_DSP1_CCM_CORE_CTRL, 0);
-	/* boost: 1.0 uH (LBST 0), 15 uF (range 0): K1 0x24, K2 0x24, slope 0x75; peak (3700 - 1600) / 50 + 0x10 */
-	err = err || cs_bits(a, CS_BSTCVRT_COEFF, 0xffff, 0x24 | 0x24 << 8) || cs_bits(a, CS_BSTCVRT_SLOPE_LBST, 0xff03, 0x75 << 8 | 0) ||
-	    cs_bits(a, CS_BSTCVRT_PEAK_CUR, 0x7f, (3700 - 1600) / 50 + 0x10);
-	err = err || cs_bits(a, CS_SP_HIZ_CTRL, 0x3, 3) || cs_bits(a, CS_NG_CFG, 0x3f00, 0x3f << 8);
+	/* boost: FDT inductance/capacitance/peak current (defaults 1.0 uH, 15 uF, 3700 mA) */
+	uint32_t peak = a->boost_peak_ma < 1600u ? 1600u : (a->boost_peak_ma > 4500u ? 4500u : a->boost_peak_ma);
+	uint32_t lbst = (a->boost_ind_nh >= 2200u) ? 2u : (a->boost_ind_nh >= 1200u ? 1u : 0u);
+	uint32_t k1 = 0x24u, k2 = 0x24u, slope = 0x75u;
+	if (lbst == 1u) {
+		k1 = 0x24u; k2 = 0x24u; slope = 0x6bu;
+	} else if (lbst == 2u) {
+		k1 = 0x40u; k2 = 0x40u; slope = 0x4au;
+	}
+	err = err || cs_bits(a, CS_BSTCVRT_COEFF, 0xffff, k1 | (k2 << 8)) ||
+	    cs_bits(a, CS_BSTCVRT_SLOPE_LBST, 0xff03, (slope << 8) | lbst) ||
+	    cs_bits(a, CS_BSTCVRT_PEAK_CUR, 0x7f, (peak - 1600u) / 50u + 0x10u);
+	err = err || cs_bits(a, CS_SP_HIZ_CTRL, 0x3, a->asp_hiz & 3u) ||
+	    cs_bits(a, CS_NG_CFG, 0x3f00, (a->ng_select & 0x3fu) << 8);
 	/* DAI: DSP_A (ASP_FMT 0), SCLK and LRCLK slave (MSTR 0), no inversion; RX width 32, word length 24; 48 kHz */
 	err = err || cs_bits(a, CS_SP_FORMAT, 0x0700 | 0x10 | 0x01 | 0x40 | 0x04 | 0xff000000u, 32u << 24) ||
 	    cs_bits(a, CS_SP_RX_WL, 0x3f, 24) || cs_bits(a, CS_GLOBAL_CLK_CTRL, 0x1f, 0x03);
@@ -852,8 +1075,8 @@ configure(struct amp *a)
 	    cs_bits(a, CS_PLL_CLK_CTRL, 0x07, 0) || cs_bits(a, CS_PLL_CLK_CTRL, 0x0800, 0) || cs_bits(a, CS_PLL_CLK_CTRL, 0x10, 0x10);
 	/* the FS monitor for SCLK > 6 MHz (cs35l41_dai_set_sysclk): fs1 16, fs2 36 */
 	err = err || cs_unlock(a, true) || cs_write(a, CS_TST_FS_MON0, 16 | 36u << 12) || cs_unlock(a, false);
-	/* gain: bottom 17 (17.5 dB as Android), top 5 (5.5 dB, -12 dB balance in ASP bypass); muted, DRE on, ASP RX1 on */
-	uint32_t init_gain = (a->addr == AMP_L && !amp_dsp_wanted) ? top_gain : CS_PCM_GAIN_ANDROID;
+	/* gain: bottom/mono 17 (17.5 dB as Android), top 5 (5.5 dB, -12 dB balance in stereo ASP bypass); muted, DRE on, ASP RX1 on */
+	uint32_t init_gain = (n_amps > 1u && a->is_left && !amp_dsp_wanted) ? top_gain : CS_PCM_GAIN_ANDROID;
 	err = err || cs_bits(a, CS_AMP_GAIN_CTRL, 0x1f << 5, init_gain << 5) ||
 	    cs_bits(a, CS_AMP_DIG_VOL_CTRL, 0x7ff << 3, CS_VOL_MUTE << 3) || cs_bits(a, CS_AMP_OUT_MUTE, 0x10, 0x10) ||
 	    cs_bits(a, CS_PWR_CTRL3, 1u << 20 | 1u << 4, 1u << 20 | 1u << 4) || cs_bits(a, CS_SP_ENABLES, 1u << 16, 1u << 16);
@@ -868,16 +1091,16 @@ configure(struct amp *a)
 	return !err;
 }
 
-/* 0958: what "the SE9 bus is up" rests on: a DEVID read of each amplifier (sweet_se9_xfer: 0 = answered, ENXIO = bus down or NACK). */
+/* 0958: what "the I2C bus is up" rests on: a DEVID read of each discovered amplifier. */
 static void
 se9_look(const char *why)
 {
-	uint32_t id = 0;
-	int e0 = cs_read(&amps[0], CS_DEVID, &id), e1 = cs_read(&amps[1], CS_DEVID, &id);
-
-	SAY("SE9 state (%s): DEVID read of %s -> %d, of %s -> %d, waited %u ms at boot: %s\n", why, amps[0].name, e0, amps[1].name, e1,
-	    se9_waited_ms, e0 && e1 ? "neither answers (bus not up, or both NACK)" : e0 || e1 ?
-	    "the bus is up; the other one NACKs (reset, power or address)" : "both answer");
+	for (unsigned i = 0; i < n_amps; i++) {
+		uint32_t id = 0;
+		int e = cs_read(&amps[i], CS_DEVID, &id);
+		SAY("I2C state (%s): DEVID read of %s -> %d (waited %u ms at boot)\n",
+		    why, amps[i].name, e, se9_waited_ms);
+	}
 }
 
 static uint64_t
@@ -910,9 +1133,9 @@ reprobe_one(struct amp *a, bool force)
 	a->reprobes++;
 	snprintf(tag, sizeof(tag), "re-probe %u: ", a->reprobes);
 	if (pmic_writes) {
-		(void)sweet_audio_pmic_gpio(allowed[a->reset_gpio].sid, allowed[a->reset_gpio].peripheral, 0);
+		cs_drive_reset(a, 0);
 		sleep_ms(3);
-		(void)sweet_audio_pmic_gpio(allowed[a->reset_gpio].sid, allowed[a->reset_gpio].peripheral, 1);
+		cs_drive_reset(a, 1);
 		sleep_ms(3);
 	}
 	a->present = false;
@@ -925,11 +1148,14 @@ void
 sweet_amp_reprobe(void)
 {
 	/* (poke a probe) */
+	if (n_amps == 0) {
+		return;
+	}
 	if (!lck_mtx_try_lock(&reprobe_lock)) {
 		SAY("re-probe: one is running already\n");
 		return;
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		if (!amps[i].prepared) {
 			reprobe_one(&amps[i], true);
 		}
@@ -940,7 +1166,12 @@ sweet_amp_reprobe(void)
 bool
 sweet_amp_ready(void)
 {
-	return amps[0].prepared || amps[1].prepared;
+	for (unsigned i = 0; i < n_amps; i++) {
+		if (amps[i].prepared) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /* Found, reset (sndgpio=1), configured: powered down and muted. Once. */
@@ -959,43 +1190,54 @@ sweet_amp_prepare(void)
 		return sweet_amp_ready();
 	}
 	tried = true;
+	cs_probe_fdt_once();
+	if (n_amps == 0) {
+		return false;
+	}
 	PE_parse_boot_argn("sndgpio", &pmic_writes, sizeof(pmic_writes));
 	if (pmic_writes) {
 		/* the reset pulse cs35l41_probe() makes: low >= 2 ms, then high, 2 ms before the first access */
-		for (unsigned i = 0; i < 2; i++) {
-			(void)sweet_audio_pmic_gpio(allowed[amps[i].reset_gpio].sid, allowed[amps[i].reset_gpio].peripheral, 0);
+		for (unsigned i = 0; i < n_amps; i++) {
+			cs_drive_reset(&amps[i], 0);
 		}
 		sleep_ms(3);
-		for (unsigned i = 0; i < 2; i++) {
-			(void)sweet_audio_pmic_gpio(allowed[amps[i].reset_gpio].sid, allowed[amps[i].reset_gpio].peripheral, 1);
+		for (unsigned i = 0; i < n_amps; i++) {
+			cs_drive_reset(&amps[i], 1);
 		}
 		sleep_ms(3);
 	}
 	/*
-	 * The SE9 bus is sweet_haptic.c's, brought up by its own thread (8 s after start, then the DRV2624):
-	 * the DSP may be up before it (r26a: amps probed at 67.47 s, SE9 up at 67.67 s), and sweet_se9_xfer()
-	 * says ENXIO both for "bus not up" and for a NACK. So wait, up to 15 s, until either amplifier answers.
+	 * Wait up to 15 s until any discovered amplifier answers on I2C.
 	 */
 	{
 		uint32_t id = 0;
 		unsigned waited;
 
 		for (waited = 0; waited < 15000; waited += 100) {
-			if (cs_read(&amps[0], CS_DEVID, &id) == 0 || cs_read(&amps[1], CS_DEVID, &id) == 0) {
+			bool hit = false;
+			for (unsigned i = 0; i < n_amps; i++) {
+				if (cs_read(&amps[i], CS_DEVID, &id) == 0) {
+					hit = true;
+					break;
+				}
+			}
+			if (hit) {
 				break;
 			}
 			sleep_ms(100);
 		}
 		se9_waited_ms = waited;
-		SAY("SE9: %s after %u ms\n", waited < 15000 ? "an amplifier answers" : "NO AMPLIFIER ANSWERS (or the bus never came up)",
+		SAY("I2C: %s after %u ms\n", waited < 15000 ? "an amplifier answers" : "NO AMPLIFIER ANSWERS (or the bus never came up)",
 		    waited);
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		struct amp *a = &amps[i];
 
 		if (!probe(a, 100, "")) {
 			se9_look("boot probe failed");
-			gpio_look(a->reset_gpio);
+			if (a->has_rst && !a->rst_is_tlmm && a->reset_gpio >= 0) {
+				gpio_look((unsigned)a->reset_gpio);
+			}
 			if (!pmic_writes) {
 				SAY("%s: if its reset line above is low or an input, sndgpio=1 lets this kernel drive it high\n", a->name);
 			}
@@ -1014,7 +1256,7 @@ sweet_amp_volume(uint32_t below)
 	uint32_t code = below > CS_VOL_MAX_BELOW ? CS_VOL_MUTE : ((0x800u - below) & 0x7ffu);
 	int err = 0;
 
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		if (amps[i].prepared) {
 			err |= cs_bits(&amps[i], CS_AMP_DIG_VOL_CTRL, 0x7ff << 3, code << 3);
 		}
@@ -1029,17 +1271,17 @@ sweet_amp_start(void)
 {
 	bool any = false;
 
-	if (gave_up) {
+	if (gave_up || n_amps == 0) {
 		return false;
 	}
 	/* 0958: an amplifier missing since boot gets another try now (rate-limited inside; skipped if poke a probe is at it) */
 	if (lck_mtx_try_lock(&reprobe_lock)) {
-		for (unsigned i = 0; i < 2; i++) {
+		for (unsigned i = 0; i < n_amps; i++) {
 			reprobe_one(&amps[i], false);
 		}
 		lck_mtx_unlock(&reprobe_lock);
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		struct amp *a = &amps[i];
 		uint32_t s1 = 0, pwr2 = 0;
 		int err;
@@ -1123,42 +1365,47 @@ amp_off(struct amp *a)
 void
 sweet_amp_stop(void)
 {
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		amp_off(&amps[i]);
 	}
 }
 
 /*
- * 1065 (sweet_voice.c): only the amplifiers in `mask' may be powered (bit 0 = 0x40, slot 0, top/earpiece: Android's
- * "handset" path; bit 1 = 0x41, slot 1, bottom: "speaker-mono"); one that is on and not in it is powered down now.
- * 0 or 3 = both (the default, as before).
+ * 1065 (sweet_voice.c): only the amplifiers in `mask' may be powered (bit 0 = slot 0 top/earpiece: Android's
+ * "handset" path; bit 1 = slot 1 bottom: "speaker-mono"); one that is on and not in it is powered down now.
+ * 0 or all = all discovered amps (the default).
  */
 void
 sweet_amp_select(uint32_t mask)
 {
-	mask &= 3;
-	mask = mask == 0 ? 3 : mask;
+	if (n_amps == 0) {
+		return;
+	}
+	uint32_t full = (1u << n_amps) - 1u;
+	mask &= full;
+	mask = mask == 0 ? full : mask;
 	if (mask != amp_mask) {
-		SAY("amplifiers allowed: %s%s%s\n", (mask & 1) ? amps[0].name : "", mask == 3 ? " and " : "",
-		    (mask & 2) ? amps[1].name : "");
+		SAY("amplifiers allowed: %s%s%s\n", (mask & 1) ? amps[0].name : "",
+		    (n_amps > 1u && mask == 3) ? " and " : "",
+		    (n_amps > 1u && (mask & 2)) ? amps[1].name : "");
 	}
 	amp_mask = mask;
-	if (amps[0].prepared && !amps[0].dsp_loaded) {
+	if (n_amps > 1u && amps[0].prepared && !amps[0].dsp_loaded) {
 		uint32_t g0 = (mask == 1) ? CS_PCM_GAIN_ANDROID : top_gain;
 		(void)cs_bits(&amps[0], CS_AMP_GAIN_CTRL, 0x1f << 5, g0 << 5);
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		if (!(mask & (1u << i))) {
 			amp_off(&amps[i]);
 		}
 	}
 }
 
-/* No error reported: true. On an error both are powered down and not started again this boot. */
+/* No error reported: true. On an error all are powered down and not started again this boot. */
 bool
 sweet_amp_healthy(void)
 {
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		struct amp *a = &amps[i];
 		uint32_t s1 = 0;
 
@@ -1190,7 +1437,7 @@ bad:
 void
 sweet_amp_status(void)
 {
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		struct amp *a = &amps[i];
 		uint32_t s1 = 0, p1 = 0, p2 = 0, vol = 0;
 
@@ -1245,7 +1492,15 @@ sweet_amp_status(void)
 bool
 sweet_amp_dsp_active(void)
 {
-	return amps[0].dsp_loaded && amps[1].dsp_loaded;
+	if (n_amps == 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < n_amps; i++) {
+		if (!amps[i].dsp_loaded) {
+			return false;
+		}
+	}
+	return true;
 }
 
 int
@@ -1253,7 +1508,7 @@ sweet_amp_set_dsp(int on)
 {
 	amp_dsp_wanted = on != 0 ? 1 : 0;
 	sweet_amp_stop();
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < n_amps; i++) {
 		struct amp *a = &amps[i];
 
 		if (!a->prepared) {
@@ -1267,7 +1522,7 @@ sweet_amp_set_dsp(int on)
 			a->dsp_loaded = false;
 			(void)cs_write(a, CS_DSP1_CCM_CORE_CTRL, 0);
 			(void)cs_bits(a, CS_DAC_PCM1_SRC, 0x7f, CS_PCM_SRC_ASP);
-			if (a->addr == AMP_L && amp_mask != 1) {
+			if (n_amps > 1u && a->is_left && amp_mask != 1) {
 				(void)cs_bits(a, CS_AMP_GAIN_CTRL, 0x1f << 5, top_gain << 5);
 			}
 			SAY("%s: switched back to ASP bypass\n", a->name);
@@ -1305,10 +1560,11 @@ sysctl_sweet_amp_top_gain SYSCTL_HANDLER_ARGS
 			val = 20;
 		}
 		top_gain = (uint32_t)val;
-		if (amps[0].prepared && !amps[0].dsp_loaded && amp_mask != 1) {
+		if (n_amps > 1u && amps[0].prepared && !amps[0].dsp_loaded && amp_mask != 1) {
 			(void)cs_bits(&amps[0], CS_AMP_GAIN_CTRL, 0x1f << 5, top_gain << 5);
 		}
-		SAY("0x40 (top): ASP bypass analog gain set to %u (%u.5 dB)\n", top_gain, top_gain);
+		SAY("%s: ASP bypass analog gain set to %u (%u.5 dB)\n",
+		    n_amps > 0 ? amps[0].name : "top", top_gain, top_gain);
 	}
 	return err;
 }

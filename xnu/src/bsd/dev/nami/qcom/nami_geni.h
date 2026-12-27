@@ -119,11 +119,14 @@ struct nami_geni_i2c_cfg {
 typedef bool (*nami_geni_i2c_tx_filter_t)(const uint8_t *tx, unsigned nt);
 
 struct nami_geni_bus *nami_geni_i2c_open(const struct nami_geni_i2c_cfg *cfg);
+/* Open an I2C GENI SE by physical address (e.g. parent node reg from FDT). */
+struct nami_geni_bus *nami_geni_i2c_open_pa(uint64_t se_pa, uint32_t khz, bool latch_fail);
 /* Convenience lookup/open for board-defined I2C SEs (e.g. NAMI_PA_HAPTICS_SE, NAMI_PA_MIC_SE). */
 struct nami_geni_bus *nami_geni_i2c_open_se(nami_pa_id_t se_id, uint32_t khz, bool latch_fail);
 /* Optional per-slave-address TX filter (e.g. NFC hard allow-list on 0x08). */
 int      nami_geni_i2c_set_filter(struct nami_geni_bus *bus, uint8_t addr, nami_geni_i2c_tx_filter_t fn);
 /* Refuse TX to `addr` unless an explicit filter is installed and approves it. */
+int      nami_geni_i2c_require_filter_pa(uint64_t se_pa, uint8_t addr, nami_geni_i2c_tx_filter_t fn);
 int      nami_geni_i2c_require_filter(nami_pa_id_t se_id, uint8_t addr, nami_geni_i2c_tx_filter_t fn);
 int      nami_geni_i2c_set_khz(struct nami_geni_bus *bus, uint32_t khz);
 uint32_t nami_geni_i2c_get_khz(struct nami_geni_bus *bus);
@@ -149,6 +152,7 @@ struct nami_geni_spi_cfg {
 };
 
 struct nami_geni_bus *nami_geni_spi_open(const struct nami_geni_spi_cfg *cfg);
+struct nami_geni_bus *nami_geni_spi_open_pa(uint64_t se_pa, unsigned cs, bool cpol, bool cpha);
 struct nami_geni_bus *nami_geni_spi_open_se(nami_pa_id_t se_id);
 unsigned nami_geni_spi_fifo_words(struct nami_geni_bus *bus);
 /* Half-duplex TX_ONLY or RX_ONLY transfer bounded by one FIFO fill. Mutex-protected. */

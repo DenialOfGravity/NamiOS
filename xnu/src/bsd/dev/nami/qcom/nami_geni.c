@@ -425,10 +425,9 @@ nami_geni_i2c_set_filter(struct nami_geni_bus *b, uint8_t addr, nami_geni_i2c_tx
 }
 
 int
-nami_geni_i2c_require_filter(nami_pa_id_t se_id, uint8_t addr, nami_geni_i2c_tx_filter_t fn)
+nami_geni_i2c_require_filter_pa(uint64_t se_pa, uint8_t addr, nami_geni_i2c_tx_filter_t fn)
 {
-	uint64_t se_pa = 0;
-	if (!nami_soc_pa(se_id, &se_pa) || se_pa == 0) {
+	if (se_pa == 0) {
 		return ENODEV;
 	}
 	struct nami_geni_bus *b = geni_bus_find_or_alloc(se_pa, "i2c", NAMI_GENI_PROTO_I2C);
@@ -436,6 +435,16 @@ nami_geni_i2c_require_filter(nami_pa_id_t se_id, uint8_t addr, nami_geni_i2c_tx_
 		return ENOMEM;
 	}
 	return nami_geni_i2c_set_filter(b, addr, fn);
+}
+
+int
+nami_geni_i2c_require_filter(nami_pa_id_t se_id, uint8_t addr, nami_geni_i2c_tx_filter_t fn)
+{
+	uint64_t se_pa = 0;
+	if (!nami_soc_pa(se_id, &se_pa) || se_pa == 0) {
+		return ENODEV;
+	}
+	return nami_geni_i2c_require_filter_pa(se_pa, addr, fn);
 }
 
 int
@@ -736,14 +745,13 @@ nami_geni_spi_xfer(struct nami_geni_bus *b, bool is_tx, uint8_t *buf, unsigned l
 
 /*
  * Board/SoC SE descriptor table (SM7250 / lito GCC vote/RCG/branch offsets & pins).
- * Peripheral drivers open SE7 / SE9 / SE0 by nami_pa_id_t without hardcoding
- * SM7250 clock offsets or cross-calling each other.
+ * Peripheral drivers open their parent GENI SE by FDT physical address (or nami_pa_id_t)
+ * without hardcoding SM7250 clock offsets or cross-calling each other.
  */
 struct nami_geni_bus *
-nami_geni_i2c_open_se(nami_pa_id_t se_id, uint32_t khz, bool latch_fail)
+nami_geni_i2c_open_pa(uint64_t se_pa, uint32_t khz, bool latch_fail)
 {
-	uint64_t se_pa = 0;
-	if (!nami_soc_pa(se_id, &se_pa) || se_pa == 0) {
+	if (se_pa == 0) {
 		return NULL;
 	}
 	struct nami_geni_i2c_cfg cfg;
@@ -751,10 +759,15 @@ nami_geni_i2c_open_se(nami_pa_id_t se_id, uint32_t khz, bool latch_fail)
 	cfg.se_pa = se_pa;
 	cfg.khz = khz;
 	cfg.latch_fail = latch_fail;
+	cfg.name = "i2c";
+
+	uint64_t se9_pa = 0, se7_pa = 0;
+	(void)nami_soc_pa(NAMI_PA_HAPTICS_SE, &se9_pa);
+	(void)nami_soc_pa(NAMI_PA_MIC_SE, &se7_pa);
 
 	const char *soc = nami_board_soc();
 	bool is_sm7250 = (soc && !strcmp(soc, "sm7250"));
-	if (se_id == NAMI_PA_HAPTICS_SE) {
+	if (se9_pa != 0 && se_pa == se9_pa) {
 		cfg.name = "se9";
 		if (is_sm7250) {
 			cfg.clk.vote_off = 0x52008u;
@@ -770,7 +783,7 @@ nami_geni_i2c_open_se(nami_pa_id_t se_id, uint32_t khz, bool latch_fail)
 			cfg.pin_scl = 47u;
 			cfg.pin_func = 1u;
 		}
-	} else if (se_id == NAMI_PA_MIC_SE) {
+	} else if (se7_pa != 0 && se_pa == se7_pa) {
 		cfg.name = "se7";
 		if (is_sm7250) {
 			cfg.clk.vote_off = 0x52008u;
@@ -786,31 +799,41 @@ nami_geni_i2c_open_se(nami_pa_id_t se_id, uint32_t khz, bool latch_fail)
 			cfg.pin_scl = 7u;
 			cfg.pin_func = 1u;
 		}
-	} else {
-		cfg.name = "i2c";
 	}
 	return nami_geni_i2c_open(&cfg);
 }
 
 struct nami_geni_bus *
-nami_geni_spi_open_se(nami_pa_id_t se_id)
+nami_geni_i2c_open_se(nami_pa_id_t se_id, uint32_t khz, bool latch_fail)
 {
 	uint64_t se_pa = 0;
 	if (!nami_soc_pa(se_id, &se_pa) || se_pa == 0) {
+		return NULL;
+	}
+	return nami_geni_i2c_open_pa(se_pa, khz, latch_fail);
+}
+
+struct nami_geni_bus *
+nami_geni_spi_open_pa(uint64_t se_pa, unsigned cs, bool cpol, bool cpha)
+{
+	if (se_pa == 0) {
 		return NULL;
 	}
 	struct nami_geni_spi_cfg cfg;
 	bzero(&cfg, sizeof(cfg));
 	cfg.se_pa = se_pa;
 	cfg.mclk_div = 4u;
-	cfg.cpol = true;
-	cfg.cpha = true;
-	cfg.cs = 0u;
+	cfg.cpol = cpol;
+	cfg.cpha = cpha;
+	cfg.cs = cs;
 	cfg.word_bits = 8u;
+	cfg.name = "spi";
 
+	uint64_t se0_pa = 0;
+	(void)nami_soc_pa(NAMI_PA_TOUCH_SE, &se0_pa);
 	const char *soc = nami_board_soc();
 	bool is_sm7250 = (soc && !strcmp(soc, "sm7250"));
-	if (se_id == NAMI_PA_TOUCH_SE) {
+	if (se0_pa != 0 && se_pa == se0_pa) {
 		cfg.name = "se0";
 		if (is_sm7250) {
 			cfg.clk.vote_off = 0x52008u;
@@ -828,10 +851,18 @@ nami_geni_spi_open_se(nami_pa_id_t se_id)
 			cfg.pin_func = 1u;
 			cfg.pin_drive = NAMI_GPIO_DRV_6MA;
 		}
-	} else {
-		cfg.name = "spi";
 	}
 	return nami_geni_spi_open(&cfg);
+}
+
+struct nami_geni_bus *
+nami_geni_spi_open_se(nami_pa_id_t se_id)
+{
+	uint64_t se_pa = 0;
+	if (!nami_soc_pa(se_id, &se_pa) || se_pa == 0) {
+		return NULL;
+	}
+	return nami_geni_spi_open_pa(se_pa, 0u, true, true);
 }
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

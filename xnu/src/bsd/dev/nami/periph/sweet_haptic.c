@@ -40,22 +40,17 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "sweet_spmi.h"
+#include "nami_fdt.h"
+#include "nami_tlmm.h"
+#include "nami_geni.h"
+#include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern void thread_deallocate(thread_t);
 void sweet_haptic_init(void);
 int sweet_haptic_buzz(unsigned ms, unsigned strength);
 int sweet_haptic_request(unsigned ms, unsigned strength);
 int sweet_haptic_drive(unsigned ms, unsigned strength);
-
-#include <pexpert/arm64/nami_board.h>
-#include "nami_geni.h"
-#include "nami_kpi.h"
-#define HAP_ADDR        0x5au
-
-/* SPMI (PMIC arbiter v5, as shim/spmi.c): PM7250B is SID 2, GPIO1 = peripheral 0xc0 */
-static uint64_t hap_spmi_chnls_pa, hap_spmi_obs_pa;
 
 /* DRV2624 */
 #define DRV_ID          0x00
@@ -80,7 +75,29 @@ static uint64_t hap_spmi_chnls_pa, hap_spmi_obs_pa;
 
 static struct {
 	struct nami_geni_bus *bus;
-	vm_offset_t sp_core, sp_cnfg;
+	uint64_t se_pa;
+	uint8_t  addr;
+	bool     has_rst;
+	bool     rst_is_pmic;
+	unsigned rst_sid;
+	unsigned rst_base;      /* PMIC GPIO peripheral base (e.g. 0xc000) */
+	unsigned rst_pin;       /* TLMM GPIO pin when !rst_is_pmic */
+	uint32_t bus_khz;
+	/* DRV2624 LRA tuning parameters from FDT (with safe defaults) */
+	uint32_t rated_v;
+	uint32_t odclamp_v;
+	uint32_t lra_freq;
+	uint32_t ol_lra_freq;
+	uint32_t bemf_factor;
+	uint32_t bemf_gain;
+	uint32_t loop_gain;
+	uint32_t voltage_comp;
+	uint32_t blanking_time;
+	uint32_t idiss_time;
+	uint32_t zc_det_time;
+	uint32_t wave_shape;
+	uint32_t wave_interval;
+	uint32_t fb_brake_factor;
 	bool ready, dead;
 } hp;
 static uint32_t hap_se9_khz = 400;      /* SYS-08: 400 kHz Fast Mode (fallback: 100 via se9khz=100 or kern.sweet_se9_khz) */
@@ -93,22 +110,6 @@ static volatile uint32_t hap_req;       /* pending: ms | strength << 16; 0 = non
 static volatile uint32_t hap_reqs;
 #define HAP_MAX_ON_MS   1500u
 
-static uint32_t
-hap_rd(vm_offset_t base, uint32_t off)
-{
-	uint32_t v = *(volatile uint32_t *)(base + off);
-	__asm__ volatile("dmb oshld" ::: "memory");
-	return v;
-}
-
-static void
-hap_wr(vm_offset_t base, uint32_t off, uint32_t val)
-{
-	__asm__ volatile("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(base + off) = val;
-	__asm__ volatile("dsb osh" ::: "memory");
-}
-
 static void
 hap_sleep(unsigned ms)
 {
@@ -118,95 +119,190 @@ hap_sleep(unsigned ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-/* ---- PM7250B GPIO1 through the APPS EE's SPMI channel (shim/spmi.c) ---- */
-
-static int
-hap_spmi(unsigned sid, unsigned addr, bool write, uint8_t *val)
+static bool
+hap_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
 {
-	unsigned ppid = (sid << 8) | ((addr >> 8) & 0xffu), n = hap_rd(hp.sp_core, 4) & 0x7ffu, apid = 0xffff, own = 7;
-	for (unsigned i = 0; i < n && i < 512; i++) {
-		uint32_t map = hap_rd(hp.sp_core, 0x900u + 4u * i);
-		if (!map || ((map >> 8) & 0xfffu) != ppid) {
-			continue;
-		}
-		unsigned o = hap_rd(hp.sp_cnfg, 0x700u + 4u * i) & 7u;
-		if (apid == 0xffff || o == 0) {
-			apid = i;
-			own = o;
-		}
-	}
-	if (apid == 0xffff || (write && own != 0)) {
-		printf("SWEET HAPTIC: spmi %s %x:%x refused (apid %#x owner %u)\n", write ? "write" : "read", sid, addr, apid, own);
-		return -1;
-	}
-	vm_offset_t ch = ml_io_map((vm_offset_t)(write ? hap_spmi_chnls_pa + 0x10000ULL * apid : hap_spmi_obs_pa + 0x80ULL * apid), 0x1000);
-	if (!ch) {
-		return -1;
-	}
-	int bus = sweet_spmi_bus_lock();        /* 1062 */
-	if (write) {
-		hap_wr(ch, 0x10, *val);
-	}
-	hap_wr(ch, 0x00, ((write ? 0u : 1u) << 27) | ((addr & 0xffu) << 4));
-	for (unsigned i = 0; i < 1000; i++) {
-		uint32_t st = hap_rd(ch, 0x08);
-		if (st & 1u) {
-			if (st & 0x0eu) {
-				sweet_spmi_bus_unlock(bus);
-				printf("SWEET HAPTIC: spmi %x:%x status %#x\n", sid, addr, st);
-				return -1;
+	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
+		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
+			uint32_t sid = 0;
+			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
+				*out_sid = sid;
+				return true;
 			}
-			if (!write) {
-				*val = (uint8_t)hap_rd(ch, 0x18);
-			}
-			sweet_spmi_bus_unlock(bus);
-			return 0;
 		}
-		delay(1);
 	}
-	sweet_spmi_bus_unlock(bus);
-	printf("SWEET HAPTIC: spmi %x:%x timeout\n", sid, addr);
-	return -1;
+	return false;
 }
 
-/* GPIO1 (0xc000): DIG_OUT_SOURCE_CTL 0x44 = 0x80 (high), MODE_CTL 0x40 = 1 (output), EN_CTL 0x46 = 0x80 */
+static bool
+hap_probe_fdt(void)
+{
+	if (!nami_fdt_available()) {
+		printf("SWEET HAPTIC: no live FDT, skipping\n");
+		return false;
+	}
+	nami_fdt_node_t node = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t parent = NAMI_FDT_NODE_INVALID;
+	while ((node = nami_fdt_next_node(node, NULL)) != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_node_enabled(node) || !nami_fdt_node_is_compatible(node, "ti,drv2624")) {
+			continue;
+		}
+		parent = nami_fdt_parent(node);
+		if (parent != NAMI_FDT_NODE_INVALID && nami_fdt_node_enabled(parent)) {
+			break;
+		}
+	}
+	if (node == NAMI_FDT_NODE_INVALID) {
+		printf("SWEET HAPTIC: no ti,drv2624 in FDT, skipping\n");
+		return false;
+	}
+	uint64_t se_pa = 0;
+	uint32_t addr = 0;
+	if (!nami_fdt_get_reg(parent, 0, &se_pa, NULL) || se_pa == 0 ||
+	    !nami_fdt_get_u32_index(node, "reg", 0, &addr) || addr == 0 || addr > 0x7fu) {
+		printf("SWEET HAPTIC: ti,drv2624 invalid FDT bus/addr, skipping\n");
+		return false;
+	}
+	hp.se_pa = se_pa;
+	hp.addr = (uint8_t)addr;
+
+	uint32_t freq_hz = 0;
+	if (nami_fdt_get_u32(parent, "qcom,clk-freq-out", &freq_hz) ||
+	    nami_fdt_get_u32(parent, "clock-frequency", &freq_hz)) {
+		hp.bus_khz = (freq_hz >= 400000u) ? 400u : 100u;
+	} else {
+		hp.bus_khz = hap_se9_khz;
+	}
+
+	nami_fdt_node_t ctrl = NAMI_FDT_NODE_INVALID;
+	uint32_t pin = 0, flags = 0;
+	if (nami_fdt_get_gpio(node, "ti,reset-gpio", 0, &ctrl, &pin, &flags) ||
+	    nami_fdt_get_gpio(node, "reset-gpios", 0, &ctrl, &pin, &flags) ||
+	    nami_fdt_get_gpio(node, "enable-gpios", 0, &ctrl, &pin, &flags)) {
+		if (ctrl != NAMI_FDT_NODE_INVALID && nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
+			unsigned sid = 0;
+			uint32_t base = 0;
+			if (hap_fdt_pmic_sid(ctrl, &sid) &&
+			    nami_fdt_get_u32_index(ctrl, "reg", 0, &base) && pin >= 1u) {
+				hp.has_rst = true;
+				hp.rst_is_pmic = true;
+				hp.rst_sid = sid;
+				hp.rst_base = base + (pin - 1u) * 0x100u;
+			}
+		} else {
+			hp.has_rst = true;
+			hp.rst_is_pmic = false;
+			hp.rst_pin = pin;
+		}
+	}
+
+	/* DRV2624 LRA tuning parameters from FDT (safe open-loop LRA defaults if omitted). */
+	hp.rated_v         = 109u;
+	hp.odclamp_v       = 161u;
+	hp.lra_freq        = 172u;
+	hp.ol_lra_freq     = 155u;
+	hp.bemf_factor     = 150u;
+	hp.bemf_gain       = 0u;
+	hp.loop_gain       = 0u;
+	hp.voltage_comp    = 18u;
+	hp.blanking_time   = 2u;
+	hp.idiss_time      = 2u;
+	hp.zc_det_time     = 0u;
+	hp.wave_shape      = 1u;
+	hp.wave_interval   = 1u;
+	hp.fb_brake_factor = 0u;
+	(void)nami_fdt_get_u32(node, "ti,rated-voltage",   &hp.rated_v);
+	(void)nami_fdt_get_u32(node, "ti,odclamp-voltage", &hp.odclamp_v);
+	(void)nami_fdt_get_u32(node, "ti,lra-frequency",   &hp.lra_freq);
+	(void)nami_fdt_get_u32(node, "ti,ol-lra-frequency",&hp.ol_lra_freq);
+	(void)nami_fdt_get_u32(node, "ti,bemf-factor",     &hp.bemf_factor);
+	(void)nami_fdt_get_u32(node, "ti,bemf-gain",       &hp.bemf_gain);
+	(void)nami_fdt_get_u32(node, "ti,loop-gain",       &hp.loop_gain);
+	(void)nami_fdt_get_u32(node, "ti,voltage-comp",    &hp.voltage_comp);
+	(void)nami_fdt_get_u32(node, "ti,blanking-time",   &hp.blanking_time);
+	(void)nami_fdt_get_u32(node, "ti,idiss-time",      &hp.idiss_time);
+	(void)nami_fdt_get_u32(node, "ti,zc-det-time",     &hp.zc_det_time);
+	(void)nami_fdt_get_u32(node, "ti,lra-wave-shape",  &hp.wave_shape);
+	(void)nami_fdt_get_u32(node, "ti,waveform-interval",&hp.wave_interval);
+	(void)nami_fdt_get_u32(node, "ti,fb-brake-factor", &hp.fb_brake_factor);
+	if (hp.lra_freq == 0 || hp.lra_freq > 1000u) {
+		hp.lra_freq = 172u;
+	}
+	if (hp.ol_lra_freq == 0) {
+		hp.ol_lra_freq = 155u;
+	}
+
+	printf("SWEET HAPTIC: FDT bound se=%#llx addr=%#x khz=%u rst=%s",
+	    (unsigned long long)hp.se_pa, hp.addr, hp.bus_khz,
+	    !hp.has_rst ? "none" : hp.rst_is_pmic ? "spmi" : "tlmm");
+	if (hp.has_rst && hp.rst_is_pmic) {
+		printf("(%u:%#x)\n", hp.rst_sid, hp.rst_base);
+	} else if (hp.has_rst) {
+		printf("(gpio%u)\n", hp.rst_pin);
+	} else {
+		printf("\n");
+	}
+	return true;
+}
+
+/* Enable reset/NRST line via shared sweet_spmi (PMIC GPIO) or nami_tlmm (TLMM GPIO). */
 static bool
 hap_enable_line(void)
 {
+	if (!hp.has_rst) {
+		return true;
+	}
+	if (!hp.rst_is_pmic) {
+		if (!nami_tlmm_pin_ready(hp.rst_pin)) {
+			printf("SWEET HAPTIC: TLMM rst gpio%u unavailable\n", hp.rst_pin);
+			return false;
+		}
+		return nami_gpio_cfg(hp.rst_pin, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, true);
+	}
+	(void)nami_spmi_register_range(hp.rst_sid, hp.rst_base, hp.rst_base | 0xffu,
+	    NAMI_SPMI_PERM_READ | NAMI_SPMI_PERM_WRITE_QUIET);
+	if (sweet_spmi_init() != 0) {
+		printf("SWEET HAPTIC: SPMI unavailable\n");
+		return false;
+	}
 	uint8_t type = 0, sub = 0;
-	if (hap_spmi(2, 0xc004, false, &type) || hap_spmi(2, 0xc005, false, &sub)) {
+	if (sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x04u, &type) != 0 ||
+	    sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x05u, &sub) != 0) {
 		return false;
 	}
 	if (type != 0x10) {
-		printf("SWEET HAPTIC: PM7250B 0xc000 is type %#x subtype %#x, not a GPIO\n", type, sub);
+		printf("SWEET HAPTIC: SPMI %u:%#x is type %#x subtype %#x, not a GPIO\n",
+		    hp.rst_sid, hp.rst_base, type, sub);
 		return false;
 	}
-	static const struct { uint16_t addr; uint8_t val; } seq[] = { { 0xc044, 0x80 }, { 0xc040, 0x01 }, { 0xc046, 0x80 } };
+	/* DIG_OUT_SOURCE_CTL 0x44 = 0x80 (high), MODE_CTL 0x40 = 1 (output), EN_CTL 0x46 = 0x80 */
+	static const struct { uint8_t off, val; } seq[] = { { 0x44, 0x80 }, { 0x40, 0x01 }, { 0x46, 0x80 } };
 	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
-		uint8_t v = seq[i].val;
-		if (hap_spmi(2, seq[i].addr, true, &v)) {
+		if (nami_spmi_write_quiet(hp.rst_sid, hp.rst_base + seq[i].off, seq[i].val) != 0) {
+			printf("SWEET HAPTIC: SPMI write %u:%#x failed\n", hp.rst_sid, hp.rst_base + seq[i].off);
 			return false;
 		}
 	}
 	uint8_t mode = 0, src = 0, en = 0;
-	(void)hap_spmi(2, 0xc040, false, &mode);
-	(void)hap_spmi(2, 0xc044, false, &src);
-	(void)hap_spmi(2, 0xc046, false, &en);
-	printf("SWEET HAPTIC: PM7250B GPIO1 (subtype %#x) mode %#x out %#x en %#x\n", sub, mode, src, en);
+	(void)sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x40u, &mode);
+	(void)sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x44u, &src);
+	(void)sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x46u, &en);
+	printf("SWEET HAPTIC: PMIC GPIO %u:%#x (subtype %#x) mode %#x out %#x en %#x\n",
+	    hp.rst_sid, hp.rst_base, sub, mode, src, en);
 	return true;
 }
 
 static int
 drv_read(uint8_t reg, uint8_t *val)
 {
-	return nami_geni_i2c_xfer(hp.bus, HAP_ADDR, &reg, 1, val, 1);
+	return nami_geni_i2c_xfer(hp.bus, hp.addr, &reg, 1, val, 1);
 }
 
 static int
 drv_write(uint8_t reg, uint8_t val)
 {
 	uint8_t b[2] = { reg, val };
-	return nami_geni_i2c_xfer(hp.bus, HAP_ADDR, b, 2, NULL, 0);
+	return nami_geni_i2c_xfer(hp.bus, hp.addr, b, 2, NULL, 0);
 }
 
 static int
@@ -217,32 +313,32 @@ drv_bits(uint8_t reg, uint8_t mask, uint8_t val)
 	return err ? err : drv_write(reg, (uint8_t)((old & ~mask) | (val & mask)));
 }
 
-/* drv2624.c dev_init_platform_data with lito-redfin-haptics.dtsi's values */
+/* drv2624.c dev_init_platform_data with FDT tuning values */
 static int
 drv_config(void)
 {
-	const unsigned lra = 172, ol_lra = 155;
-	uint8_t drive_time = (uint8_t)(5 * (1000 - lra) / lra);
+	const unsigned lra = hp.lra_freq, ol_lra = hp.ol_lra_freq;
+	uint8_t drive_time = (uint8_t)(5u * (1000u - lra) / lra);
 	unsigned ol_period = 1000000000u / (24615u * ol_lra);
 	int err = 0;
 	err |= drv_bits(DRV_MODE, 0x0c, 0x02 << 2);                     /* pin: interrupt */
 	err |= drv_bits(DRV_CONTROL1, 0x80 | 0x40 | 0x10, 0x80 | 0x40 | 0x10);  /* LRA, open loop, auto brake ok */
 	err |= drv_bits(DRV_CONTROL2, 0x80, 0x00);                      /* LRA library */
-	err |= drv_write(DRV_RATED, 109);
-	err |= drv_write(DRV_OD_CLAMP, 161);
+	err |= drv_write(DRV_RATED, (uint8_t)hp.rated_v);
+	err |= drv_write(DRV_OD_CLAMP, (uint8_t)hp.odclamp_v);
 	err |= drv_bits(DRV_DRIVE_TIME, 0x1f | 0x80, drive_time);
 	err |= drv_bits(DRV_OL_PERIOD_H, 0x03, (uint8_t)((ol_period >> 8) & 3));
 	err |= drv_write(DRV_OL_PERIOD_L, (uint8_t)ol_period);
-	err |= drv_bits(DRV_LRA_OL_CTRL, 0x01, 1);                      /* sine */
-	err |= drv_write(DRV_CAL_COMP, 18);
-	err |= drv_write(DRV_CAL_BEMF, 150);
-	err |= drv_bits(DRV_LOOP, 0x03, 0);
-	err |= drv_bits(DRV_LOOP, 0x0c, 0);
-	err |= drv_bits(DRV_LOOP, 0x70, 0);
-	err |= drv_bits(DRV_BLK_IDISS, 0xf0, 2 << 4);
-	err |= drv_bits(DRV_BLK_IDISS, 0x0f, 2);
-	err |= drv_bits(DRV_ZC_OD, 0x03, 0);
-	err |= drv_bits(DRV_CONTROL2, 0x20, 1 << 5);                    /* 1 ms waveform interval */
+	err |= drv_bits(DRV_LRA_OL_CTRL, 0x01, (uint8_t)(hp.wave_shape & 1u));
+	err |= drv_write(DRV_CAL_COMP, (uint8_t)hp.voltage_comp);
+	err |= drv_write(DRV_CAL_BEMF, (uint8_t)hp.bemf_factor);
+	err |= drv_bits(DRV_LOOP, 0x03, (uint8_t)(hp.bemf_gain & 3u));
+	err |= drv_bits(DRV_LOOP, 0x0c, (uint8_t)((hp.loop_gain & 3u) << 2));
+	err |= drv_bits(DRV_LOOP, 0x70, (uint8_t)((hp.fb_brake_factor & 7u) << 4));
+	err |= drv_bits(DRV_BLK_IDISS, 0xf0, (uint8_t)((hp.blanking_time & 0xfu) << 4));
+	err |= drv_bits(DRV_BLK_IDISS, 0x0f, (uint8_t)(hp.idiss_time & 0xfu));
+	err |= drv_bits(DRV_ZC_OD, 0x03, (uint8_t)(hp.zc_det_time & 3u));
+	err |= drv_bits(DRV_CONTROL2, 0x20, (uint8_t)((hp.wave_interval & 1u) << 5));
 	err |= drv_bits(DRV_MODE, 0x03, 0x00);                          /* RTP */
 	return err;
 }
@@ -287,29 +383,18 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 	uint32_t mode = 0;
 	PE_parse_boot_argn("sweethaptic", &mode, sizeof(mode));
 	hap_sleep(8000);
-	uint64_t sp_core_pa = 0, sp_cnfg_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
-	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &sp_cnfg_pa) ||
-	    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &hap_spmi_chnls_pa) ||
-	    !nami_soc_pa(NAMI_PA_SPMI_OBS, &hap_spmi_obs_pa)) {
-		printf("SWEET HAPTIC: missing spmi board address, skipping\n");
-		goto out;
-	}
-	hp.sp_core = ml_io_map((vm_offset_t)sp_core_pa, 0x2000);
-	hp.sp_cnfg = ml_io_map((vm_offset_t)sp_cnfg_pa, 0x1000);
-	if (!hp.sp_core || !hp.sp_cnfg) {
-		printf("SWEET HAPTIC: SPMI mapping failed\n");
+	if (!hap_probe_fdt()) {
 		goto out;
 	}
 	if (!hap_enable_line()) {
 		goto out;
 	}
 	hap_sleep(5);
-	uint32_t khz = hap_se9_khz;
+	uint32_t khz = hp.bus_khz;
 	(void)PE_parse_boot_argn("se9khz", &khz, sizeof(khz));
-	hp.bus = nami_geni_i2c_open_se(NAMI_PA_HAPTICS_SE, khz, true);
+	hp.bus = nami_geni_i2c_open_pa(hp.se_pa, khz, true);
 	if (!hp.bus) {
-		printf("SWEET HAPTIC: SE9 I2C open failed\n");
+		printf("SWEET HAPTIC: I2C open @%#llx failed\n", (unsigned long long)hp.se_pa);
 		goto out;
 	}
 	if (khz != nami_geni_i2c_get_khz(hp.bus)) {
@@ -322,11 +407,12 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 	printf("SWEET HAPTIC: drv2624 id %#x status %#x (err %d, irq %#x)\n", id, st, err,
 	    nami_geni_bus_last_irq(hp.bus));
 	if (err || (id & 0xf0) != 0x00) {
-		printf("SWEET HAPTIC: no DRV2624 at 0x5a\n");
+		printf("SWEET HAPTIC: no DRV2624 at %#x\n", hp.addr);
 		goto out;
 	}
 	err = drv_config();
-	printf("SWEET HAPTIC: configured (LRA open loop, rated 109, clamp 161, SE9 %u kHz) -> %d\n", hap_se9_khz, err);
+	printf("SWEET HAPTIC: configured (LRA open loop, rated %u, clamp %u, %u kHz) -> %d\n",
+	    hp.rated_v, hp.odclamp_v, hap_se9_khz, err);
 	if (!err) {
 		hap_drv_rtp = true;
 		hp.ready = true;

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-28` (worktree `~/wt27/SYS-28`) |
 | Priority | tier 4 of 4 |
@@ -156,3 +156,4 @@ still hardcode Pixel 5 (`redfin` / SM7250) hardware and geometry:
 
 ## Result log
 - 2026-12-27 14:06 SYS-28/antigravity [r27-sys27-1 (E080CC00)]: audited shim, bootfish, mkadt, and Pixel 5 DTS (read kernel L7/L8/L9/L12/L13/L15/L16/L17/L18, build L11/L12/L13, display L41); captured pre-SYS-28 bootfish golden PPMs / next: Step 1 freestanding FDT discovery + cntfrq_el0 timing
+- 2026-12-27 14:20 SYS-28/antigravity [r27-sys28-1 (A8628D51)]: merged: task/SYS-28 (74d88ac2) — generic FDT-driven ARM64 shim (zero hardcoded SM7250 MMIO, zero R_AARCH64_ABS64, cntfrq_el0 timing, device.toml packaging) + shared per-device bootfish catalog (nami_bootfish_art.h, 6 species incl. pixel-identical redfin and wave-blue default). Host: test_shim_fdt.py (5/5), bootfish-render.c --test (exact byte parity on redfin 1080x2340 frames 0-3 + 6x4 resolutions), NAMI_NO_DRIVERS=1 + full XNU build, layer-audit (call:0, kpi:0), xnu-diff-audit PASS. Verified (driver+userland) on Pixel 5 RAM-boot r27-sys28-1 (kern.uuid A8628D51-3456-3C00-B94D-3E3817873F05, left RAM-running, boot slot untouched, undo via reboot/pa27 boot r27-sys27-1): SWEETSHL shows all FDT-discovered blocks (mdp/spmi/ufs/wdt/imem/pshold/gic/cont_splash/volup, ramlog 27f200000/27f800000, bootfish redfin), NAMIFDT 669424B diff=0, SWEET FISH species=redfin 1080x2340 scale=8 pos=(316,1010) stopped cleanly after 96 frames, iOS 27.3 desktop + Wi-Fi + GPU healthy, 0 panics / 0 CRASH.

@@ -77,7 +77,7 @@ tasks, checkpoints and learnings. Design and layers: `docs/namios-architecture.m
 | Kernel build | `MACHINE_CONFIG=NAMI`, `MASTER.arm64.nami.MacOSX`, `kernel.{development,release}.nami` | |
 | Metal driver | `NamiMetal.bundle`, class `NamiMetalDevice`; the only driver, with no fallback | `metal/` (`core include plugin compiler transport tests bench tools`) |
 | On the phone | `namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib` | `phone/` |
-| Device facts | addresses, IRQs, memory map, default boot-args | `devices/<codename>/device.toml`, then `tools/gen-board.py`; never hardcoded in a driver |
+| Device facts | addresses, IRQs, SMMU stream IDs, default boot-args, CPU cluster types | `devices/<codename>/device.toml`, packed into `/chosen/nami-board` in the ADT at image build time (`tools/mkadt.py`) and read via `nami_soc_{pa,irq,stream}()` at boot; `tools/gen-board.py` emits only the generic key schema (`nami_board_gen.h`); never hardcoded in a driver |
 
 **Which layer new kernel code belongs to:** `core/` = works on any phone (iOS compatibility, APFS, services iOS expects);
 `qcom/` = a block of the Qualcomm chip; `periph/` = a separate chip on the board (charger, amplifier, NFC, touch);

@@ -1,14 +1,17 @@
 # NamiOS Declarative Device Pack: Google Pixel 5 ("redfin", Qualcomm SM7250 / lito)
 #
 # Single source of truth for:
-#   - Kernel board & SoC header generation: python3 tools/gen-board.py redfin
-#   - FDT SoC address cross-checking:       python3 tools/soc-args.py <dtb> --check
-#   - Device-agnostic installer profiles:   installer/catalog.py (NAMI_DEVICE=redfin / --device redfin)
+#   - Runtime ADT board node (/chosen/nami-board): tools/mkadt.py (packed by mkimage.py & installer/builder.py)
+#   - Generic kernel key schema (no board facts):  python3 tools/gen-board.py [--check]
+#   - FDT SoC addr/IRQ/stream cross-checking:      python3 tools/soc-args.py <dtb> --check
+#   - Device-agnostic installer profiles:          installer/catalog.py (NAMI_DEVICE=redfin / --device redfin)
 #
 # To port NamiOS to another Snapdragon/Adreno device (e.g. bramble, barbet, sunfish, flame):
 #   1. Pull /sys/firmware/fdt from the device and run `python3 tools/soc-args.py <dtb> --emit-toml`
-#   2. Copy this directory to devices/<codename>/ and update device.toml with your SoC/panel/firmware values
-#   3. Run `python3 tools/gen-board.py <codename>` to emit the board header
+#   2. Copy this directory to devices/<codename>/ and update device.toml ([device], [display], [boot.defaults],
+#      [soc.addrs], [soc.irqs], [soc.streams], [firmware])
+#   3. Pack a boot image with `NAMI_DEVICE=<codename>` (no kernel rebuild needed unless adding new key names;
+#      if you add keys, run `python3 tools/gen-board.py` to refresh the generic key schema)
 
 [device]
 codename = "redfin"

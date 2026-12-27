@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | SYS-33/antigravity |
 | Branch | `task/SYS-33` (worktree `~/wt27/SYS-33`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (replaces ~439 lines of BearSSL/PRNG patches across 6 Apple `libkern/crypto/` + `osfmk/prng/` files with a genuine drop-in `NamiCoreCrypto.kext` using Apple's stock `register_crypto_functions()` / `register_and_init_prng()` hooks, and packages NamiOS's AMFI MACF policy + `AppleMobileFileIntegrity` IOService + entitlements parser as a drop-in `NamiAMFI.kext` — mirroring Apple's own stock iOS kext split and making future iOS 28 XNU rebases cleaner) / 4/5 |
@@ -134,3 +134,4 @@ itself ships as loadable/prelinked kexts on stock iOS:
 - Never flash the boot slot, push to GitHub, or publish a GitHub Release without explicit owner approval.
 
 ## Result log
+- 2026-12-27 18:35 SYS-33/antigravity [r27-sys32-1 (BCCC7018)]: audit done: read kernel L14/L17/L19/L20/L22/L23, build L4/L7/L9/L10/L11/L12/L13/L14, tooling L71-L74, userland L1/L3; baseline crypto +439/-9 (6 Apple files) can drop to 0 lines via NamiCoreCrypto.kext + STARTUP(EARLY_BOOT, RANK_FIRST) kext dispatch before vm_map_store_crypto_init(); NamiAMFI.kext needs only 2 small core/nami_kpi wrappers + bsd_init policy hook; FS-07 holds exclusive phone lease so doing all host+QEMU work first

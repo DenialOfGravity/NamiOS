@@ -1681,6 +1681,13 @@ hm_pool_note(double now, int force)
 	hm_print("pool: %.1f MB: app %.1f, textures %.1f, pieces %.1f (free %.1f), programs %.1f, private %.1f, tables %.1f, command streams %.1f\n",
 		 s[7] / 1048576.0, s[0] / 1048576.0, s[1] / 1048576.0, s[2] / 1048576.0, s[6] / 1048576.0, s[3] / 1048576.0, s[4] / 1048576.0,
 		 s[5] / 1048576.0, s[7] > known ? (s[7] - known) / 1048576.0 : 0.0);
+	{   /* (GPU-49 B13) running totals: every texture made, against what heaps were asked for */
+		unsigned long long h[3];
+		const int reuse = hm_heap_counted(h);
+
+		hm_print("pool: heaps: %llu textures made in all; from heaps %llu made, %llu refused (full), %llu sizes given back (HM_HEAP_REUSE=%d)\n",
+			 __atomic_load_n(&hm_textures_made, __ATOMIC_RELAXED), h[0], h[1], h[2], reuse);
+	}
 }
 
 static void

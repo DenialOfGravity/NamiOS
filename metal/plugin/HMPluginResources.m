@@ -576,7 +576,7 @@ hm_heap_reuse_on(void)
 	}
 	return on;
 }
-/* counted resources made, refused because the heap was full, sizes given back (HM_PROF prints them) */
+/* counted resources made, refused because the heap was full, sizes given back (HM_POOL_LOG prints them) */
 static unsigned long long hm_heap_counts[3];
 unsigned long long hm_textures_made;   /* every -newTextureWithDescriptor: of the device, a heap's among them */
 int

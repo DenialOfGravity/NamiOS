@@ -774,6 +774,17 @@ sweet_haptic_init(void)
 }
 
 #include "nami_haptic.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+static void
+sweet_haptic_poke_v(const char *s, const char *end)
+{
+	uint64_t a = 0, b = 0;
+	(void)nami_poke_num(&s, end, &a);
+	bool hb = nami_poke_num(&s, end, &b);
+	printf("POKE: v %llu ms -> %d\n", a, sweet_haptic_buzz((unsigned)a, hb ? (unsigned)b : 127));
+}
+#endif
 static const struct nami_haptic_ops sweet_haptic_ops = {
 	.drive   = sweet_haptic_drive,
 	.request = sweet_haptic_request,
@@ -783,6 +794,9 @@ static void
 sweet_haptic_startup(void)
 {
 	nami_haptic_register(&sweet_haptic_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
+	nami_poke_register_op('v', false, sweet_haptic_poke_v);
+#endif
 	sweet_haptic_init();
 }
 

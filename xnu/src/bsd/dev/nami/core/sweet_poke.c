@@ -27,11 +27,68 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <mach/mach_time.h>
+#include "nami_poke.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 void sweet_poke_start(void);
 void sweet_poke_run(const char *text, unsigned len);
+
+#define POKE_MAX_OPS    16
+#define POKE_MAX_PCMDS  16
+
+static struct {
+	char         op;
+	bool         word_only;
+	nami_poke_fn fn;
+} poke_ops[POKE_MAX_OPS];
+static unsigned poke_nops;
+
+static struct {
+	const char  *name;
+	nami_poke_fn fn;
+} poke_pcmds[POKE_MAX_PCMDS];
+static unsigned poke_npcmds;
+
+void
+nami_poke_register_op(char op, bool word_only, nami_poke_fn fn)
+{
+	if (fn == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < poke_nops; i++) {
+		if (poke_ops[i].op == op) {
+			poke_ops[i].word_only = word_only;
+			poke_ops[i].fn = fn;
+			return;
+		}
+	}
+	if (poke_nops < POKE_MAX_OPS) {
+		poke_ops[poke_nops].op = op;
+		poke_ops[poke_nops].word_only = word_only;
+		poke_ops[poke_nops].fn = fn;
+		poke_nops++;
+	}
+}
+
+void
+nami_poke_register_p_cmd(const char *name, nami_poke_fn fn)
+{
+	if (name == NULL || fn == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < poke_npcmds; i++) {
+		if (strcmp(poke_pcmds[i].name, name) == 0) {
+			poke_pcmds[i].fn = fn;
+			return;
+		}
+	}
+	if (poke_npcmds < POKE_MAX_PCMDS) {
+		poke_pcmds[poke_npcmds].name = name;
+		poke_pcmds[poke_npcmds].fn = fn;
+		poke_npcmds++;
+	}
+}
 
 #define POKE_MAPS       32
 #define POKE_TICKS_S    19200000ULL     /* flame timer */
@@ -146,6 +203,12 @@ poke_num(const char **p, const char *end, uint64_t *out)
 	return s > d0;
 }
 
+bool
+nami_poke_num(const char **p, const char *end, uint64_t *out)
+{
+	return poke_num(p, end, out);
+}
+
 static void
 poke_line(const char *s, const char *end, unsigned lineno)
 {
@@ -153,10 +216,18 @@ poke_line(const char *s, const char *end, unsigned lineno)
 		s++;
 	}
 	if (end - s > 2 && s[0] == 'p' && (s[1] == ' ' || s[1] == '\t')) {
-		/* redfin (0943): "p WORD ..." = display commands (SweetFramebuffer.cpp: p fc, p hz 60|90 [tc]); "p ADDR ..." stays a poll */
+		/* redfin (0943): "p WORD ..." = display/debug commands; "p ADDR ..." stays a poll */
 		const char *q = s + 1;
 		while (q < end && (*q == ' ' || *q == '\t')) {
 			q++;
+		}
+		for (unsigned i = 0; i < poke_npcmds; i++) {
+			size_t n = strlen(poke_pcmds[i].name);
+			if ((size_t)(end - q) >= n && strncmp(q, poke_pcmds[i].name, n) == 0 &&
+			    ((size_t)(end - q) == n || q[n] == ' ' || q[n] == '\t' || q[n] == '\n')) {
+				poke_pcmds[i].fn(q + n, end);
+				return;
+			}
 		}
 		if (end - q >= 4 && !strncmp(q, "prof", 4) && (end - q == 4 || q[4] == ' ')) {
 			/* 0991: p prof ... = the sampling profiler (osfmk/arm64/sweet_prof.c) */
@@ -202,35 +273,23 @@ poke_line(const char *s, const char *end, unsigned lineno)
 			return;
 		}
 	}
-	if (op == 'w') {
-		/* redfin (0961): "w WORD ..." = power/thermal commands (bsd/dev/sweet_thermal.c); "w ADDR VAL" stays a write */
-		const char *q = s;
-		while (q < end && (*q == ' ' || *q == '\t')) {
-			q++;
+	for (unsigned i = 0; i < poke_nops; i++) {
+		if (poke_ops[i].op == op) {
+			const char *q = s;
+			while (q < end && (*q == ' ' || *q == '\t')) {
+				q++;
+			}
+			if (!poke_ops[i].word_only || (q < end && *q >= 'a' && *q <= 'z')) {
+				poke_ops[i].fn(poke_ops[i].word_only ? q : s, end);
+				return;
+			}
 		}
-		if (q < end && *q >= 'a' && *q <= 'z') {
-			extern void sweet_power_cmd(const char *s, const char *end);
-			sweet_power_cmd(q, end);
-			return;
-		}
-	}
-	if (op == 'a') {
-		/* redfin WS-A (0952): a status | a tone [MS] | ...: the speakers and the microphone (bsd/dev/sweet_sound.c) */
-		extern int sweet_sound_cmd(const char *s, const char *end);
-		printf("POKE: a -> %d\n", sweet_sound_cmd(s, end));
-		return;
 	}
 	uint64_t a = 0, b = 0, c = 0, d = 0;
 	bool ha = poke_num(&s, end, &a), hb = poke_num(&s, end, &b);
 	bool hc = poke_num(&s, end, &c), hd = poke_num(&s, end, &d);
-	if (op == 'f') {
-		/* redfin (0950, WS-D): f N [A]: the audio DSP's FastRPC/QRTR (bsd/dev/sweet_adsp.c sweet_adsp_poke; f 9: help) */
-		extern int sweet_adsp_poke(unsigned what, uint64_t a, uint64_t b);
-		printf("POKE: f %llu -> %d\n", a, sweet_adsp_poke((unsigned)a, b, c));
-		return;
-	}
 	volatile uint32_t *r = NULL;
-	if (op != '@' && op != 's' && op != 'v' && op != 't' && op != 'c' && op != 'b') {
+	if (op != '@' && op != 's') {
 		if (!ha || (a & 3) || !(r = poke_reg(a))) {
 			printf("POKE: line %u: bad address\n", lineno);
 			return;
@@ -252,34 +311,6 @@ poke_line(const char *s, const char *end, unsigned lineno)
 	case 's':
 		poke_sleep_ms(a);
 		break;
-	case 'v': {
-		/* redfin (0907): v MS [STRENGTH 1..127] buzzes the DRV2624 (bsd/dev/sweet_haptic.c, sweethaptic=1) */
-		extern int sweet_haptic_buzz(unsigned ms, unsigned strength);
-		printf("POKE: v %llu ms -> %d\n", a, sweet_haptic_buzz((unsigned)a, hb ? (unsigned)b : 127));
-		break;
-	}
-	case 't': {
-		/* redfin (0918): t MA [MS] lights the flash LED at MA per channel for MS (default 1000; 0 = off) */
-		extern int sweet_torch_set(unsigned ma, unsigned ms);
-		printf("POKE: t %llu mA %llu ms -> %d\n", a, hb ? b : 1000,
-		    sweet_torch_set((unsigned)a, hb ? (unsigned)b : 1000));
-		break;
-	}
-	case 'c': {
-		/*
-		 * redfin (0919): c N powers camera sensor N up, reads its chip ID, powers it down (9: look);
-		 * 0922: c 20 the CSID's test pattern, c 21 SENSOR MODE OPTIONS a sensor's frames (sweet_cam.c)
-		 */
-		extern int sweet_cam_cmd_args(unsigned what, uint64_t a, uint64_t b, uint64_t c);
-		printf("POKE: c %llu -> %d\n", a, sweet_cam_cmd_args((unsigned)a, b, c, d));
-		break;
-	}
-	case 'b': {
-		/* redfin (0981): b 0 /dev/btuart state; b 1 HCI Read_Local_Version, b 2 QCA EDL version (sweet_geniuart.c) */
-		extern int sweet_geniuart_cmd(unsigned what);
-		printf("POKE: b %llu -> %d\n", a, sweet_geniuart_cmd((unsigned)a));
-		break;
-	}
 	case 'r': {
 		uint64_t n = hb ? b : 1;
 		for (uint64_t i = 0; i < n && i < 256; i += 4) {

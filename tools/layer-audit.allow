@@ -1,0 +1,372 @@
+# Allow-list of tools/layer-audit.py: what was in the tree when the "Keep layers separable" rules were made (SYS-12,
+# 27 December 2026). It should only shrink: `tools/layer-audit.py --prune` drops lines that are gone. A new line is a
+# decision: add it by hand with a "# why" behind it.
+
+# call
+call apple/IOKitBSDInit _sweet_ufs_rootdev (sweet_ufs)
+call apple/IOPMrootDomain _sweet_ipcc_syssleep_post_wake (sweet_bb)
+call apple/IOPMrootDomain _sweet_keys_consume_rd_wake (sweet_keys)
+call apple/IOPMrootDomain _sweet_power_external (sweet_charger)
+call apple/IOPMrootDomain _sweet_power_external_refresh (sweet_charger)
+call apple/IOPMrootDomain _sweet_sleep_on_ac (sweet_cpufreq)
+call apple/IOPMrootDomain _sweet_sleep_on_ac_end (sweet_cpufreq)
+call apple/IOPMrootDomain _sweet_wlan_syssleep (sweet_wlan)
+call apple/debug _sweet_log_append (sweet_ufs)
+call apple/debug _sweet_netlog_panic_flush (sweet_usb)
+call apple/debug _sweet_ufs_crash_flush (sweet_ufs)
+call apple/pcb _sweet_pmu_on (sweet_pmu)
+call apple/pcb _sweet_pmu_switch (sweet_pmu)
+call apple/printf _sweet_log_append (sweet_ufs)
+call apple/serial_console _sweet_log_append (sweet_ufs)
+call core/flame_wlan _sweet_wlan_join_req (sweet_wlan)
+call core/flame_wlan _sweet_wlan_leave_req (sweet_wlan)
+call core/flame_wlan _sweet_wlan_on (sweet_wlan)
+call core/flame_wlan _sweet_wlan_scan_req (sweet_wlan)
+call core/flame_wlan _sweet_wlan_tx_ether (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_create (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_delete (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_enabled (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_get_sta_ie (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_get_state (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_get_stations (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_install_key (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_set_ies (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_sta_authorize (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_sta_kick (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_start (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ap_stop (sweet_wlan)
+call core/redwood_apple80211 _sweet_wlan_ps_state (sweet_wlan)
+call core/redwood_net _sweet_wlan_ap_create (sweet_wlan)
+call core/redwood_net _sweet_wlan_ap_enabled (sweet_wlan)
+call core/redwood_net _sweet_wlan_ap_tx_ether (sweet_wlan)
+call core/sweet_abp _sweet_bb (sweet_bb)
+call core/sweet_abp _sweet_bb_init (sweet_bb)
+call core/sweet_audio _redwood_sound_speaker_io (sweet_sound)
+call core/sweet_audio _sweet_haptic_drive (sweet_haptic)
+call core/sweet_btbridge _sweet_bt_start (sweet_bt)
+call core/sweet_efs _sbb_efs_reply (sweet_bb)
+call core/sweet_efs _sbb_efs_resume_tx (sweet_bb)
+call core/sweet_efs _sbb_link_state (sweet_bb)
+call core/sweet_efs _sbb_link_ups (sweet_bb)
+call core/sweet_efs _sbb_ms (sweet_bb)
+call core/sweet_efs _sbb_srv_register_local (sweet_bb)
+call core/sweet_efs _sweet_bb (sweet_bb)
+call core/sweet_ims _sbb_efs_resume_tx (sweet_bb)
+call core/sweet_ims _sbb_link_state (sweet_bb)
+call core/sweet_ims _sbb_link_ups (sweet_bb)
+call core/sweet_ims _sbb_ms (sweet_bb)
+call core/sweet_ims _sbb_qrtr_send (sweet_bb)
+call core/sweet_ims _sbb_server_svc (sweet_bb)
+call core/sweet_ims _sbb_srv_register_local (sweet_bb)
+call core/sweet_ims _sbb_srv_unregister_local (sweet_bb)
+call core/sweet_ims _sweet_ipa_prepare (sweet_ipa)
+call core/sweet_loc _sbb_ms (sweet_bb)
+call core/sweet_loc _sbb_qrtr_send (sweet_bb)
+call core/sweet_loc _sbb_server_svc (sweet_bb)
+call core/sweet_loc _sweet_bb (sweet_bb)
+call core/sweet_mic _redwood_adsp_apr (sweet_adsp)
+call core/sweet_mic _redwood_adsp_apr_events_second (sweet_adsp)
+call core/sweet_mic _redwood_audio_dsp_memory (sweet_sound)
+call core/sweet_mic _redwood_audio_dsp_memory_put (sweet_sound)
+call core/sweet_mic _sweet_audio_pmic_gpio (sweet_cs35l41)
+call core/sweet_mic _sweet_gpu_pool_alloc (sweet_gpu)
+call core/sweet_mic _sweet_nfc_tx_allowed (sweet_nfc)
+call core/sweet_passcode _sweet_haptic_request (sweet_haptic)
+call core/sweet_pdp _sweet_bb (sweet_bb)
+call core/sweet_pmem _sweet_log_kick (sweet_ufs)
+call core/sweet_pmem _sweet_rpmh_vote (sweet_rpmh)
+call core/sweet_poke _sweet_adsp_poke (sweet_adsp)
+call core/sweet_poke _sweet_cam_cmd_args (sweet_cam)
+call core/sweet_poke _sweet_geniuart_cmd (sweet_geniuart)
+call core/sweet_poke _sweet_gpu_irq_cmd (sweet_gpu)
+call core/sweet_poke _sweet_haptic_buzz (sweet_haptic)
+call core/sweet_poke _sweet_power_cmd (sweet_thermal)
+call core/sweet_poke _sweet_sound_cmd (sweet_sound)
+call core/sweet_poke _sweet_torch_set (sweet_torch)
+call core/sweet_qmux _sbb_dev_data (sweet_bb)
+call core/sweet_qmux _sbb_dev_open (sweet_bb)
+call core/sweet_qmux _sbb_ms (sweet_bb)
+call core/sweet_qmux _sbb_qrtr_send (sweet_bb)
+call core/sweet_qmux _sbb_wake (sweet_bb)
+call core/sweet_qmux _sweet_bb (sweet_bb)
+call core/sweet_qmux _sweet_ipa_call (sweet_ipa)
+call core/sweet_qmux _sweet_ipa_ready (sweet_ipa)
+call core/sweet_sensors _redwood_qrtr_connected (sweet_adsp)
+call core/sweet_sensors _redwood_qrtr_del_client (sweet_adsp)
+call core/sweet_sensors _redwood_qrtr_send (sweet_adsp)
+call core/sweet_sensors _redwood_qrtr_server (sweet_adsp)
+call core/sweet_ssr _redwood_qrtr_send (sweet_adsp)
+call core/sweet_ssr _redwood_qrtr_server (sweet_adsp)
+call core/sweet_ssr _sbb_qrtr_send (sweet_bb)
+call core/sweet_ssr _sbb_server (sweet_bb)
+call core/sweet_ssr _sbb_smem_copy (sweet_bb)
+call core/sweet_ssr _sweet_bb (sweet_bb)
+call core/sweet_ssr _sweet_ufs_recover (sweet_ufs)
+call core/sweet_voice _redwood_adsp_apr_events_voice (sweet_adsp)
+call core/sweet_voice _redwood_adsp_apr_ports (sweet_adsp)
+call core/sweet_voice _redwood_sound_voice (sweet_sound)
+call core/sweet_vproxy _redwood_adsp_apr (sweet_adsp)
+call core/sweet_vproxy _redwood_adsp_apr_events_proxy (sweet_adsp)
+call core/sweet_vproxy _redwood_sound_call_gain_q15 (sweet_sound)
+call core/sweet_vproxy _redwood_sound_call_mode (sweet_sound)
+call core/sweet_vproxy _redwood_sound_call_mode_on (sweet_sound)
+call core/sweet_vproxy _redwood_sound_call_put (sweet_sound)
+call core/sweet_vproxy _redwood_sound_call_state (sweet_sound)
+call core/sweet_vproxy _redwood_sound_dsp_space (sweet_sound)
+call core/sweet_vproxy _sweet_gpu_pool_alloc (sweet_gpu)
+call osfmk/sweet_clpc _sweet_cpufreq_cur_khz (sweet_cpufreq)
+call osfmk/sweet_clpc _sweet_cpufreq_kick (sweet_cpufreq)
+call osfmk/sweet_power _sweet_ipa_syssleep_enter (sweet_ipa)
+call osfmk/sweet_power _sweet_ipa_syssleep_exit (sweet_ipa)
+call osfmk/sweet_power _sweet_ipcc_pending_nosleep (sweet_bb)
+call osfmk/sweet_power _sweet_ipcc_syssleep_enter (sweet_bb)
+call osfmk/sweet_power _sweet_ipcc_syssleep_exit (sweet_bb)
+call osfmk/sweet_power _sweet_keys_mark_wake_pending (sweet_keys)
+call osfmk/sweet_power _sweet_keys_power_pressed_nosleep (sweet_keys)
+call osfmk/sweet_power _sweet_keys_syssleep_arm (sweet_keys)
+call osfmk/sweet_power _sweet_keys_syssleep_check (sweet_keys)
+call osfmk/sweet_power _sweet_keys_syssleep_late_press (sweet_keys)
+call osfmk/sweet_power _sweet_keys_test_due (sweet_keys)
+call osfmk/sweet_power _sweet_pmu_idle (sweet_pmu)
+call osfmk/sweet_power _sweet_pmu_on (sweet_pmu)
+call osfmk/sweet_power _sweet_pmu_resume (sweet_pmu)
+call osfmk/sweet_power _sweet_rpmh_sw_pre_collapse (sweet_rpmh)
+call osfmk/sweet_power _sweet_rpmh_sw_syssleep_flush (sweet_rpmh)
+call osfmk/sweet_power _sweet_sleep_on_ac_end (sweet_cpufreq)
+call osfmk/sweet_stall _sweet_log_append (sweet_ufs)
+call osfmk/sweet_stall _sweet_log_kick (sweet_ufs)
+call osfmk/sweet_stall _sweet_netlog_polled (sweet_usb)
+call osfmk/sweet_stall _sweet_ufs_crash_flush (sweet_ufs)
+
+# kpi
+kpi periph/sweet_charger _sysctl_io_number
+kpi periph/sweet_charger _sysctl_io_string
+kpi periph/sweet_fpc _clear_wait
+kpi periph/sweet_fpc _sysctl_io_number
+kpi periph/sweet_fpcd _sysctl_io_number
+kpi periph/sweet_haptic _clear_wait
+kpi periph/sweet_haptic _kernel_thread_start_priority
+kpi periph/sweet_haptic _sysctl_io_number
+kpi periph/sweet_keys _clear_wait
+kpi periph/sweet_keys _ml_get_hwclock
+kpi periph/sweet_keys _sysctl_io_number
+kpi periph/sweet_nfc _sysctl_io_number
+kpi periph/sweet_nfc _vm_shared_region_deallocate
+kpi periph/sweet_nfc _vm_shared_region_get
+kpi periph/sweet_nfc _vm_shared_region_start_address
+kpi periph/sweet_sects _kernel_thread_start_priority
+kpi periph/sweet_torch _clear_wait
+kpi periph/sweet_torch _sysctl_io_number
+kpi qcom/sweet_adsp _clear_wait
+kpi qcom/sweet_adsp _kmem_alloc_guard
+kpi qcom/sweet_adsp _kvtophys
+kpi qcom/sweet_adsp _ml_io_map_unmappable
+kpi qcom/sweet_adsp _ml_io_unmap
+kpi qcom/sweet_adsp _sysctl_io_number
+kpi qcom/sweet_adsp _vnode_readdir64
+kpi qcom/sweet_adsp _vnode_setsize
+kpi qcom/sweet_bb _clear_wait
+kpi qcom/sweet_bb _sysctl_io_number
+kpi qcom/sweet_cam _ml_io_map_unmappable
+kpi qcom/sweet_cam _ml_io_unmap
+kpi qcom/sweet_cpufreq _clear_wait
+kpi qcom/sweet_cpufreq _ml_get_hwclock
+kpi qcom/sweet_cpufreq _sysctl_io_number
+kpi qcom/sweet_geniuart _clear_wait
+kpi qcom/sweet_gpool _kernel_thread_start_priority
+kpi qcom/sweet_gpool _ml_io_map_unmappable
+kpi qcom/sweet_gpool _ml_io_unmap
+kpi qcom/sweet_gpu _clean_dcache64
+kpi qcom/sweet_gpu _clear_wait
+kpi qcom/sweet_gpu _kmem_alloc_contig_guard
+kpi qcom/sweet_gpu _ml_io_map_unmappable
+kpi qcom/sweet_gpu _phystokv
+kpi qcom/sweet_gpu _pmap_valid_address
+kpi qcom/sweet_gpu _sysctl_io_number
+kpi qcom/sweet_gpu_perf _phystokv
+kpi qcom/sweet_gpu_perf _pmap_valid_address
+kpi qcom/sweet_gpu_perf _sysctl_io_number
+kpi qcom/sweet_gpu_perf _sysctl_io_string
+kpi qcom/sweet_icp _clean_dcache
+kpi qcom/sweet_icp _kmem_alloc_contig_guard
+kpi qcom/sweet_icp _kmem_free_guard
+kpi qcom/sweet_icp _ml_io_map_unmappable
+kpi qcom/sweet_icp _sysctl_io_number
+kpi qcom/sweet_ipa _kmem_alloc_contig_guard
+kpi qcom/sweet_ipa _sysctl_io_number
+kpi qcom/sweet_ipa _sysctl_io_string
+kpi qcom/sweet_mpss _kmem_alloc_contig_guard
+kpi qcom/sweet_mpss _kmem_free_guard
+kpi qcom/sweet_mpss _ml_io_map_unmappable
+kpi qcom/sweet_mpss _ml_io_unmap
+kpi qcom/sweet_pmu _cpu_broadcast_xcall_simple
+kpi qcom/sweet_pmu _sysctl_io_number
+kpi qcom/sweet_qsee _kmem_alloc_contig_guard
+kpi qcom/sweet_qsee _kmem_free_guard
+kpi qcom/sweet_qsee _sysctl_io_number
+kpi qcom/sweet_qsee _vnode_setsize
+kpi qcom/sweet_sound _clear_wait
+kpi qcom/sweet_sound _kernel_thread_start_priority
+kpi qcom/sweet_sound _ml_io_map_unmappable
+kpi qcom/sweet_sound _ml_io_unmap
+kpi qcom/sweet_spmi _sysctl_io_number
+kpi qcom/sweet_ufs _clean_dcache64
+kpi qcom/sweet_ufs _clear_wait
+kpi qcom/sweet_ufs _kernel_thread_start_priority
+kpi qcom/sweet_ufs _kernel_uuid_string
+kpi qcom/sweet_ufs _kmem_alloc_contig_guard
+kpi qcom/sweet_ufs _ml_io_map_wcomb
+kpi qcom/sweet_ufs _sysctl_io_number
+kpi qcom/sweet_usb _clear_wait
+kpi qcom/sweet_usb _dlil_post_msg
+kpi qcom/sweet_usb _ether_frameout_extended
+kpi qcom/sweet_usb _etherbroadcastaddr
+kpi qcom/sweet_usb _kernel_thread_start_priority
+kpi qcom/sweet_usb _kmem_alloc_contig_guard
+kpi qcom/sweet_usb _kmem_free_guard
+kpi qcom/sweet_usb _ml_io_map_wcomb
+kpi qcom/sweet_usb _proto_plumb
+kpi qcom/sweet_usb _sync
+kpi qcom/sweet_usb _sysctl_io_number
+kpi qcom/sweet_usb _sysctl_io_string
+kpi qcom/sweet_venus _kmem_alloc_contig_guard
+kpi qcom/sweet_venus _kmem_free_guard
+kpi qcom/sweet_venus _ml_io_map_unmappable
+kpi qcom/sweet_venus _ml_io_unmap
+kpi qcom/sweet_venus _sysctl_io_number
+kpi qcom/sweet_vmmu _clean_dcache
+kpi qcom/sweet_vmmu _clean_dcache64
+kpi qcom/sweet_vmmu _kmem_alloc_contig_guard
+kpi qcom/sweet_vmmu _kmem_free_guard
+kpi qcom/sweet_vmmu _ml_io_map_unmappable
+kpi qcom/sweet_vmmu _ml_io_unmap
+kpi qcom/sweet_vmmu _pmap_valid_address
+kpi qcom/sweet_vmmu _sysctl_io_number
+kpi qcom/sweet_wlan _clear_wait
+kpi qcom/sweet_wlan _kmem_alloc_contig_guard
+kpi qcom/sweet_wlan _kmem_free_guard
+kpi qcom/sweet_wlan _ml_io_map_unmappable
+
+# hw
+hw core/sweet_efs.c RMTFS_PA
+hw core/sweet_mic.c SE7_PA
+hw core/sweet_mic.c TLMM_SOUTH_PA
+hw core/sweet_mic.c TLMM_WEST_PA
+hw core/sweet_pmem.c PM_VEN_PA
+hw core/sweet_pmem.c PM_VQ_PA
+hw iokit/SweetFramebuffer.cpp SWEET_BL_DSI0_PA
+hw iokit/SweetFramebuffer.cpp SWEET_BL_PKT_PA
+hw iokit/SweetFramebuffer.cpp SWEET_MDP_TEST_PA
+hw iokit/SweetFramebuffer.cpp SWEET_MDSS_INTID
+hw iokit/SweetFramebuffer.cpp SWEET_SMMU_PA
+hw iokit/SweetFramebuffer.cpp SWEET_SPLASH_PA
+hw iokit/SweetPlatformExpert.cpp FLAME_WDT_PA
+hw iokit/SweetPlatformExpert.cpp SWEET_IMEM_REASON_PA
+hw iokit/SweetPlatformExpert.cpp SWEET_PS_HOLD_PA
+hw iokit/SweetSurface.cpp SWEET_SCAN_CARVE_PA
+hw osfmk/sweet_power.c SWEET_BC_CTL_PA
+hw osfmk/sweet_power.c SWEET_BC_FRAME_PA
+hw osfmk/sweet_power.c SWEET_BC_INTID
+hw osfmk/sweet_power.c SWEET_PMIC_INTID
+hw osfmk/sweet_stall.c SS_WDT_INTID
+hw periph/sweet_cs35l41.c CS_DSP1_CTRL_BASE
+hw periph/sweet_cs35l41.c CS_DSP1_MPU_BASE
+hw periph/sweet_cs35l41.c SP_CHNLS_PA
+hw periph/sweet_cs35l41.c SP_CNFG_PA
+hw periph/sweet_cs35l41.c SP_CORE_PA
+hw periph/sweet_cs35l41.c SP_OBS_PA
+hw periph/sweet_fpc.c FPC_IRQ_PA
+hw periph/sweet_fpc.c FPC_RST_PA
+hw periph/sweet_haptic.c HAP_TLMM_PA
+hw periph/sweet_haptic.c SP_CHNLS_PA
+hw periph/sweet_haptic.c SP_CNFG_PA
+hw periph/sweet_haptic.c SP_CORE_PA
+hw periph/sweet_haptic.c SP_OBS_PA
+hw periph/sweet_keys.c KEYS_CHNL_PA
+hw periph/sweet_keys.c KEYS_CNFG_PA
+hw periph/sweet_keys.c KEYS_CORE_PA
+hw periph/sweet_keys.c KEYS_INTR_PA
+hw periph/sweet_keys.c KEYS_IRQ_INTID
+hw periph/sweet_keys.c KEYS_OBS_PA
+hw periph/sweet_keys.c KEYS_PDC_PA
+hw periph/sweet_nfc.c TLMM_PA
+hw periph/sweet_sects.c ST_EAST_PA
+hw periph/sweet_sects.c ST_GCC_PA
+hw periph/sweet_sects.c ST_IRQ_INTID
+hw periph/sweet_sects.c ST_SE_PA
+hw periph/sweet_sects.c ST_WEST_PA
+hw periph/sweet_torch.c SP_CHNLS_PA
+hw periph/sweet_torch.c SP_CNFG_PA
+hw periph/sweet_torch.c SP_CORE_PA
+hw periph/sweet_torch.c SP_OBS_PA
+hw qcom/sweet_a6xx.h A6_FB_PA
+hw qcom/sweet_a6xx.h A6_GPU_BASE
+hw qcom/sweet_adsp.c CMD_DB_PHYS
+hw qcom/sweet_bb.c IPCC_INTID
+hw qcom/sweet_cam.c CAMCC_MCLK_PA
+hw qcom/sweet_cam.c CAMCC_TOP_PA
+hw qcom/sweet_cam.c CSID_LITE_PA
+hw qcom/sweet_cam.c CSIPHY_PA
+hw qcom/sweet_cam.c GCC_CAM_PA
+hw qcom/sweet_cam.c IFE_LITE_PA
+hw qcom/sweet_cam.c REFGEN_PA
+hw qcom/sweet_cam.c SP_CHNLS_PA
+hw qcom/sweet_cam.c SP_CNFG_PA
+hw qcom/sweet_cam.c SP_CORE_PA
+hw qcom/sweet_cam.c SP_OBS_PA
+hw qcom/sweet_cam.c TLMM_CAM_PA
+hw qcom/sweet_cam.c ml_io_map_unmappable(0x0ad00000)
+hw qcom/sweet_cam.c ml_io_map_unmappable(0x15000000)
+hw qcom/sweet_geniuart.c GU_GCC17_PA
+hw qcom/sweet_geniuart.c GU_INTID
+hw qcom/sweet_geniuart.c GU_TLMM_PA
+hw qcom/sweet_geniuart.c GU_VOTE_PA
+hw qcom/sweet_geniuart.c ml_io_map(0x0f949000)
+hw qcom/sweet_gpu.c GPU_TRAIL_PA
+hw qcom/sweet_gpu.c WIN_BASE
+hw qcom/sweet_icp.c ICP_A5_SIERRA_PA
+hw qcom/sweet_icp.c ICP_CPAS_TOP_PA
+hw qcom/sweet_icp.c ICP_GIC_INTID
+hw qcom/sweet_ipa.c GSI_BASE_PA
+hw qcom/sweet_ipa.c GSI_INTID
+hw qcom/sweet_ipa.c IPA_REG_PA
+hw qcom/sweet_ipa.c IPA_SHARED_PA
+hw qcom/sweet_llcc.c LLCC_BASE
+hw qcom/sweet_mpss.c IPA_FW_PA
+hw qcom/sweet_mpss.c IPA_REG_PA
+hw qcom/sweet_rpmh.c RH_DB_LITO_PA
+hw qcom/sweet_rpmh.c RH_DICT_PA
+hw qcom/sweet_rpmh.c RH_RSC_PA
+hw qcom/sweet_rpmh.c RH_TCS_PA
+hw qcom/sweet_sound.c LPI_PA
+hw qcom/sweet_spmi.c SP_CFG_PA
+hw qcom/sweet_spmi.c SP_CHNL_PA
+hw qcom/sweet_spmi.c SP_CORE_PA
+hw qcom/sweet_spmi.c SP_OBS_PA
+hw qcom/sweet_ufs.c SWEET_LL_PA
+hw qcom/sweet_ufs.c SWEET_MIRROR_PA
+hw qcom/sweet_ufs.c UDX_PA_PHY
+hw qcom/sweet_ufs.c UFS_IRQ_INTID_DEFAULT
+hw qcom/sweet_usb.c DWC3_IRQ_INTID
+hw qcom/sweet_usb.c DWC3_PA
+hw qcom/sweet_usb.c GCC_PA
+hw qcom/sweet_usb.c GCC_QUSB2PHY_PRIM_BCR_PA
+hw qcom/sweet_usb.c HSPHY_PA
+hw qcom/sweet_usb.c QMP_PA
+hw qcom/sweet_usb.c QSCRATCH_PA
+hw qcom/sweet_usb.c QUSB2_PA
+hw qcom/sweet_venus.c SV_CMDDB_PA
+hw qcom/sweet_venus.c SV_CORE_BASE
+hw qcom/sweet_venus.c SV_CORE_PA
+hw qcom/sweet_venus.c SV_EFUSE_PA
+hw qcom/sweet_venus.c SV_FW_PA
+hw qcom/sweet_venus.c SV_GCC_PA
+hw qcom/sweet_venus.c SV_NP_SLOT_PA
+hw qcom/sweet_venus.c SV_QBLK_PA
+hw qcom/sweet_venus.c SV_SMMU_TBL_PA
+hw qcom/sweet_venus.c SV_TBU_PA
+hw qcom/sweet_venus.c SV_VCC_BASE
+hw qcom/sweet_venus.c SV_VCC_PA
+hw qcom/sweet_vmmu.c MDP_IOVA_BASE
+hw qcom/sweet_wlan.c CE_PA
+hw qcom/sweet_wlan.c POOL_PA

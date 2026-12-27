@@ -1299,6 +1299,12 @@ ml_parse_cpu_topology(void)
 		} else if (cluster_type == 'P') {
 			cpu->cluster_type = CLUSTER_TYPE_P;
 		}
+#if defined(SWEET_AMP) && __AMP__
+		else {
+			/* Under __AMP__, symmetric/unclassified SMP cores form a single P-cluster. */
+			cpu->cluster_type = CLUSTER_TYPE_P;
+		}
+#endif
 
 		if (ml_readprop(child, "cluster-power-down", 0)) {
 			topology_info.cluster_power_down = 1;

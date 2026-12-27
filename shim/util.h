@@ -19,6 +19,7 @@ uint64_t ms_now(void);			/* since the counter started (reset) */
 extern uint64_t sctlr_enter;		/* SCTLR_EL1 as ABL left it (start.S) */
 extern uint64_t ticks_enter;		/* when ABL jumped to the shim */
 void delay_ms(unsigned ms);
+void psci_set_hvc(int use_hvc);
 uint64_t smc_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t smc_call5(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 		   uint64_t a5, uint64_t *r1);

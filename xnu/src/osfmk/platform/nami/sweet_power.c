@@ -195,12 +195,41 @@ sweet_psci(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
 	register uint64_t x1 __asm__("x1") = a1;
 	register uint64_t x2 __asm__("x2") = a2;
 	register uint64_t x3 __asm__("x3") = a3;
-	__asm__ volatile ("smc #0"
-	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
-	    :
-	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-	      "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+	if (nami_fdt_psci_is_hvc()) {
+		__asm__ volatile ("hvc #0"
+		    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+		    :
+		    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+		      "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+	} else {
+		__asm__ volatile ("smc #0"
+		    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+		    :
+		    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+		      "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+	}
 	return (int64_t)(int32_t)x0;
+}
+
+int32_t sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
+int32_t
+sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+{
+	return (int32_t)sweet_psci(0xC4000003ULL, target, entry, context);
+}
+
+void sweet_psci_system_off(void);
+void
+sweet_psci_system_off(void)
+{
+	(void)sweet_psci(0x84000008ULL, 0, 0, 0);
+}
+
+void sweet_psci_system_reset(void);
+void
+sweet_psci_system_reset(void)
+{
+	(void)sweet_psci(0x84000009ULL, 0, 0, 0);
 }
 
 boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);

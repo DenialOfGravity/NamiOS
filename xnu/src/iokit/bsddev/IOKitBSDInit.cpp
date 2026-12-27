@@ -798,6 +798,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 	{
 		extern int nami_rootdev_open(const char *rd_name, dev_t *dev);
+		extern void nami_startup_run(void);
 		int rd_err = nami_rootdev_open(rdBootVar, root);
 		if (rd_err != ENOENT) {
 			OSSafeReleaseNULL(matching);
@@ -809,6 +810,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 			*oflags = 0;
 			goto iofrootx;
 		}
+		/* Non-namiroot or driverless boot: still run ranked NAMI_STARTUP_ENTRY hooks once. */
+		nami_startup_run();
 	}
 #endif
 

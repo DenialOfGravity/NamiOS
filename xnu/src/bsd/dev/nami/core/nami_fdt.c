@@ -68,6 +68,7 @@ static bool     g_fdt_valid = false;
 
 static char g_fdt_model[NAMI_FDT_MODEL_MAX];
 static char g_fdt_compat[NAMI_FDT_MODEL_MAX];
+static bool g_fdt_psci_hvc = false;
 
 static struct fdt_phandle_ent g_phandles[NAMI_FDT_PHANDLE_CAP];
 static uint32_t g_phandle_count = 0;
@@ -336,6 +337,7 @@ nami_fdt_reset(void)
 	g_fdt_valid = false;
 	g_fdt_model[0] = '\0';
 	g_fdt_compat[0] = '\0';
+	g_fdt_psci_hvc = false;
 	g_phandle_count = 0;
 	g_phandle_overflow = false;
 	g_node_count = 0;
@@ -495,6 +497,15 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 	nami_fdt_node_t root = nami_fdt_root();
 	copy_cstr(g_fdt_model, sizeof(g_fdt_model), nami_fdt_get_string(root, "model"));
 	copy_cstr(g_fdt_compat, sizeof(g_fdt_compat), nami_fdt_get_string(root, "compatible"));
+
+	/* Cache PSCI conduit method ("hvc" vs default "smc") for interrupt-safe PSCI callers. */
+	nami_fdt_node_t psci = nami_fdt_find_path("/psci");
+	if (psci != NAMI_FDT_NODE_INVALID) {
+		const char *method = nami_fdt_get_string(psci, "method");
+		if (method != NULL && strcmp(method, "hvc") == 0) {
+			g_fdt_psci_hvc = true;
+		}
+	}
 	return true;
 }
 
@@ -583,6 +594,12 @@ const char *
 nami_fdt_compatible(void)
 {
 	return g_fdt_valid ? g_fdt_compat : "";
+}
+
+bool
+nami_fdt_psci_is_hvc(void)
+{
+	return g_fdt_valid && g_fdt_psci_hvc;
 }
 
 /* --- Node helpers --- */

@@ -85,6 +85,7 @@ uint64_t    nami_fdt_pa(void);
 uint64_t    nami_fdt_orig_pa(void);
 const char *nami_fdt_model(void);
 const char *nami_fdt_compatible(void);
+bool nami_fdt_psci_is_hvc(void);
 
 /* --- Tree traversal & lookup --- */
 

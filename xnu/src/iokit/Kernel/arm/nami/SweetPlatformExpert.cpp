@@ -191,9 +191,9 @@ NamiPlatformExpert::setGMTTimeOfDay(long secs)
 extern "C" void sweet_log_mirror_start(void);
 extern "C" void sweet_poke_start(void);
 extern "C" void sweet_stall_start(void);
+extern "C" void sweet_psci_system_off(void);
+extern "C" void sweet_psci_system_reset(void);
 
-#define SWEET_PSCI_SYSTEM_OFF   0x84000008ULL
-#define SWEET_PSCI_SYSTEM_RESET 0x84000009ULL
 #define SWEET_RESTART_BOOTLDR   0x77665500U
 
 static volatile uint32_t *sweet_ps_hold_va;
@@ -212,10 +212,7 @@ sweet_halt_restart(unsigned int type)
 		(void)nami_pmic_set_ps_hold_shutdown();
 		IOLog("SWEET POWER: kPEHaltCPU -> PMIC SHUTDOWN + PSCI SYSTEM_OFF\n");
 		__asm__ volatile ("dsb sy" ::: "memory");
-		{
-			register uint64_t x0 __asm__("x0") = SWEET_PSCI_SYSTEM_OFF;
-			__asm__ volatile ("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
-		}
+		sweet_psci_system_off();
 		if (sweet_ps_hold_va != NULL) {
 			*sweet_ps_hold_va = 0;
 			__asm__ volatile ("dsb sy" ::: "memory");
@@ -254,10 +251,7 @@ sweet_halt_restart(unsigned int type)
 			} while (now < end);
 		}
 		__asm__ volatile ("dsb sy" ::: "memory");
-		{
-			register uint64_t x0 __asm__("x0") = SWEET_PSCI_SYSTEM_RESET;
-			__asm__ volatile ("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
-		}
+		sweet_psci_system_reset();
 		if (sweet_ps_hold_va != NULL) {
 			*sweet_ps_hold_va = 0;
 			__asm__ volatile ("dsb sy" ::: "memory");
@@ -391,10 +385,11 @@ NamiPlatformExpert::start(IOService *provider)
 	uint8_t ctrl = 0;
 	if (sweet_rtc_read(&rtc) == 0 && nami_pmic_read(0, PM8150_RTC_CTRL, &ctrl) == 0) {
 		IOLog("SWEET RTC: PM8150 RTC %u s (ctrl %02x), time of day %ld\n", rtc, ctrl, getGMTTimeOfDay());
-		publishResource("IORTC", this);
 	} else {
 		IOLog("SWEET RTC: PM8150 RTC not readable; no time of day\n");
 	}
+	/* Always publish IORTC (getGMTTimeOfDay() returns 0 when absent) so IOKitInitializeTime does not stall 30 s. */
+	publishResource("IORTC", this);
 	IOPMrootDomain *rd = IOService::getPMRootDomain();
 	if (rd != NULL) {
 		const OSSymbol *settings[] = {

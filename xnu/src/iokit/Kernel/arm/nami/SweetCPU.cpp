@@ -30,6 +30,7 @@
 extern "C" void sweet_secondary_entry(void);
 extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
 extern "C" void sweet_idle_setup(void);
+extern "C" int32_t sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 extern "C" int32_t sweet_psci_affinity_info(uint64_t mpidr);
 extern "C" void sweet_syssleep_note_cpu_on_err(void);
 extern "C" void __attribute__((noreturn)) sweet_secondary_cpu_off(void);
@@ -38,20 +39,6 @@ extern "C" void __attribute__((noreturn)) sweet_boot_cpu_sleep(void);
 class NamiCPU;
 static NamiCPU *sweet_cpus[MAX_CPUS];
 static uint32_t sweet_cpus_present;
-
-/* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
-static int32_t
-sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
-{
-	register uint64_t x0 __asm__("x0") = 0xC4000003ULL;
-	register uint64_t x1 __asm__("x1") = target;
-	register uint64_t x2 __asm__("x2") = entry;
-	register uint64_t x3 __asm__("x3") = context;
-	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
-                 "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-                 "x14", "x15", "x16", "x17", "cc", "memory");
-	return (int32_t)x0;
-}
 
 class NamiCPU : public IOCPU {
 	OSDeclareDefaultStructors(NamiCPU);
@@ -114,8 +101,8 @@ NamiCPU::start(IOService *provider)
 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
 		return false;
 	}
-	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76 */
-	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
+	/* Generic ARMv8 MPIDR validation: ICC_SGI1R_EL1 requires Aff0 < 16. */
+	if ((cpu->phys_id & 0xff) >= 16 ||
 	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
 		panic("SWEET CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);

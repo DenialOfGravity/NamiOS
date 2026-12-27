@@ -326,6 +326,11 @@ PE_init_iokit(void)
 	if (PE_parse_boot_argn("-noprogressonce", &notused, sizeof(notused))) {
 		show_progress = FALSE;
 	}
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	if (PE_state.video.v_baseAddr == 0 || PE_state.video.v_width == 0 || PE_state.video.v_height == 0) {
+		show_progress = FALSE;
+	}
+#endif
 #else
 	show_progress = FALSE;
 	PE_parse_boot_argn("-progress", &show_progress, sizeof(show_progress));

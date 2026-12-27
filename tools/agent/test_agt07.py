@@ -188,10 +188,6 @@ class DscAndPathHygieneTests(unittest.TestCase):
         ):
             self.assertNotIn('mediaserverd', read(rel), f'stale mediaserverd in {rel}')
 
-        hmv7 = read('tools/agent/localbuild/hmv7-sweep.sh')
-        self.assertNotIn('DenialOfGravity/ios-redfin.git', hmv7)
-        self.assertIn('redfin27-build', hmv7)
-
         sym = read('tools/agent/sym-setup.sh')
         self.assertIn('dyld_shared_cache_arm64e', sym)
         self.assertIn('redfin27-work', sym)

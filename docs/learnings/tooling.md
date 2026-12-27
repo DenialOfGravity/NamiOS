@@ -326,3 +326,28 @@ Evidence: task/SYS-38: python3 tools/build-device-kexts.py --all-devices --check
 ### L80 · 2026-12-27 22:42 · SYS-39/antigravity · r27-sys04-7 (1E01442F) · observed
 Drop-in kext boots carry KEXTS-MANIFEST.json alongside README.txt (written by tools/agent/mkimage.py after SHA-256 checking every packed .kext against kexts-manifest.json), so tools/agent/track.py merge_check() must verify kext-covered xnu/src files strictly against each kext's own {git_sha, dirty==false} record instead of falling back to the base kernel source SHA: a NAMI_NO_DRIVERS=1 base kernel does not compile external driver sources and would otherwise mask older, dirty, or unbundled .kexts. On incremental --only rebuilds, tools/build-device-kexts.py preserves unmodified sibling entries from kexts-manifest.json only when their on-disk .kext SHA-256 still matches and prelink-verifies the merged pack so peripheral kexts resolve QcomSoC peer imports; tools/layer-audit.py --check --kexts DIR audits source hw + Mach-O KPI/prelink + zero qcom->periph without needing a monolithic xnu-slot-0 build whenever --is-kext-only confirms zero base-kernel changes.
 Evidence: task/SYS-39 (2c15a619): tools/agent/test_track_kext_merge.py (11/11), tools/agent/test_layer_audit.py (12/12), tools/tests (52/52 incl. real --only QcomSoC+NamiPanelS6E3HC2 prelink & layer-audit --check --kexts), installer/tests (24/24)
+
+### L81 · 2026-12-27 23:09 · SYS-04/claude · r27-sys04-9 (1E01442F) · observed
+On every drop-in kext image the kernel poke commands that live in drivers (camera 'c 24' test pattern, 'p prof', ...) do nothing and say nothing: tools/mk-nami-kext.py does not define CONFIG_NAMI_BRINGUP_DEBUG, so nami_usb.c's call to sweet_poke_run is compiled out. Use a sysctl for a test hook that has to work on kext images
+Evidence: r27-sys04-6 and r27-tel08-1: no output from pa27 poke commands; mk-nami-kext.py defines; nami_usb.c #if
+
+### L82 · 2026-12-27 23:09 · SYS-04/claude · r27-sys04-9 (1E01442F) · observed
+flock LOCK command leaves the lock file descriptor open in the command's children: an adb server started by a build kept ~/redfin27-build/heavy-build.lock for minutes after the build ended, blocking every session's heavy builds. Use flock -o (close the descriptor before running the command); fuser LOCK shows who holds it
+Evidence: 2026-12-27 22:55: fuser heavy-build.lock -> adb fork-server, cwd ~/wt27/SYS-04; free again after ending it
+
+### L83 · 2026-12-27 23:24 · SYS-04/claude · r27-sys07-2 (1E01442F) · observed
+Merging main into a branch from before the SYS-10 rename keeps files that main has deleted since, when they sit in a directory main moved away: git reports no conflict, and merging the branch back then adds them to main again. phone/hmetal/redfin/tests/out (22 compiled test files, 225 MB, removed by 3a8bcb72) came back that way, unseen by the hooks. Before merging such a branch run git diff --diff-filter=A --name-only main...task/ID and look for paths under old directories; task/SYS-06, task/FS-07, task/GPU-44 and task/SYS-07 still carry these files.
+Evidence: merge de9ec82c brought them in, ab41a650 removed them; git ls-tree of the branches on 2026-12-27
+- CONTRADICTED 2026-12-27 23:25 by SYS-04/claude on r27-sys07-2 (1E01442F): wrong cause: no side of the merge had the files (0 in the merge base, in the branch and in main). Merge commit 0ea48493 added them itself, from build output lying in the worktree; an ordinary merge of SYS-06, SYS-07, FS-07 or GPU-44 brings none back
+
+### L84 · 2026-12-27 23:25 · SYS-04/claude · r27-sys07-2 (1E01442F) · observed
+A worktree made before the SYS-10 rename still has compiled test output in phone/hmetal/redfin/tests/out (22 files, 225 MB); the .gitignore after the rename no longer covered that path, so git add -A during a merge puts it into the merge commit, and secret-scan and the merge hooks let it pass. Deleting the files in a later commit does not help a push: the blobs stay in the unpushed history. Check git status and git diff --cached --stat before committing a merge, and git rev-list --objects origin/main..main for big blobs before a push.
+Evidence: 0ea48493 has the 22 files, its parents 7a1846f5 and c96667b2 have none; 53 MB compressed not in origin/main on 2026-12-27; path added to .gitignore
+
+### L85 · 2026-12-28 00:20 · SYS-36/antigravity · r27-sys07-2 (1E01442F) · observed
+shim/shim.c:shim_main() captures ticks_enter before running two uncached FDT scans (arm,pl011 and psci) and only prints 'NamiOS shim v3 (FDT), entered at <ms>' afterwards via ms_now(), while core/nami_shimlog.c prints h->t_enter/19200. On Pixel 5's 669 KB DTB that uncached scan adds ~298 ms (loader: jump vs h->t_jump adds ~5 ms for save_before_jump), so log-matching tools like installer/report.py must allow ours_enter - said_enter up to ~500 ms and said_jump - ours_jump up to ~150 ms.
+Evidence: r27-sys36-1 (6C3DAD8C) and r27-sys36-panic crash #34: shim logged entered=19319/22223 ms vs kernel SWEET SHIM entered=19021/21925 ms (+298 ms) and jump=21529/24433 ms vs 21534/24438 ms (+5 ms)
+
+### L86 · 2026-12-28 00:20 · SYS-36/antigravity · r27-sys07-2 (1E01442F) · observed
+On iOS 27.3 NamiOS userland, /var/local/bin/toybox does not include the dd applet ('toybox: Unknown command dd', exit 127); /var/local/bin/dd is a symlink to /var/local/bin/toybox-full. Remote SSH scripts reading /dev/rufsroot0 or other devices must call dd with PATH=/var/local/bin:$PATH rather than 'toybox dd'.
+Evidence: r27-sys36-1 SSH check: 'toybox dd' returned exit 127, while 'dd if=/dev/rufsroot0 bs=4096 skip=28601338 count=1' read SWEETLOG in 1 ms (installer/report.py 66d5ae64)

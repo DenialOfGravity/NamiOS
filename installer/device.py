@@ -92,9 +92,28 @@ class DeviceStatus:
 
 
 def probe_device(runner: RunnerFn = _default_runner) -> DeviceStatus:
-    """Inspect connected USB devices over adb and fastboot (strictly read-only)."""
-    adb = find_executable(("adb", "adb.exe"))
-    fb = find_executable(("fastboot", "fastboot.exe"))
+    """Inspect connected USB devices over adb and fastboot (strictly read-only).
+
+    In WSL the phone is visible to the Windows tools, or to the Linux ones once usbipd has attached it, and both sets can
+    be installed: ask the Linux tools first, then the Windows ones.
+    """
+    found: DeviceStatus | None = None
+    asked: set[tuple[str | None, str | None]] = set()
+    for adb_names, fb_names in ((("adb", "adb.exe"), ("fastboot", "fastboot.exe")), (("adb.exe",), ("fastboot.exe",))):
+        tools = (find_executable(adb_names), find_executable(fb_names))
+        if tools in asked or (asked and tools == (None, None)):
+            continue
+        asked.add(tools)
+        st = _probe_with(*tools, runner)
+        if st.connected:
+            return st
+        found = found or st
+    assert found is not None
+    return found
+
+
+def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn) -> DeviceStatus:
+    """What one adb and one fastboot see."""
     st = DeviceStatus(adb_path=adb, fastboot_path=fb)
 
     # 1. Check ADB (Android or TWRP recovery)

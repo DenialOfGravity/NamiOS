@@ -11,6 +11,8 @@ Checks:
      - All tools/**/*.py (incl. tools/agent, tools/hooks, tools/mcp) and installer/**/*.py compile cleanly via py_compile.
   3. Shell script syntax:
      - All tools/**/*.sh, tools/agent/pa, shim/*.sh, and xnu/patches/*.sh pass bash -n check.
+  4. Tools page:
+     - Every script has a group and a description, and docs/tools.md is up to date (tools/agent/tools-doc.py --check).
 """
 import argparse, glob, os, py_compile, re, subprocess, sys
 
@@ -155,6 +157,16 @@ def validate_shell_scripts(verbose=False):
     return True
 
 
+def validate_tools_page():
+    res = subprocess.run([sys.executable, '-I', os.path.join(REPO_ROOT, 'tools/agent/tools-doc.py'), '--check'],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        print(red(f"[-] {res.stderr.strip()}"))
+        return False
+    print(green("[✓] docs/tools.md is up to date"))
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description="Validate repository integrity, patches, and scripts.")
     ap.add_argument('-v', '--verbose', action='store_true', help='Show detailed per-file output')
@@ -164,8 +176,9 @@ def main():
     ok_patches = validate_patches(a.verbose)
     ok_python = validate_python_scripts(a.verbose)
     ok_shell = validate_shell_scripts(a.verbose)
+    ok_tools = validate_tools_page()
 
-    if ok_patches and ok_python and ok_shell:
+    if ok_patches and ok_python and ok_shell and ok_tools:
         print(bold(green("\nAll repository integrity checks PASSED successfully!")))
         return 0
     else:

@@ -19,6 +19,10 @@ Keep each PR focused on **one** of these clean scopes:
 | **B. Pluggable Driver / Kext / Catalog Entry** | A new kext in `kexts/{base,soc/<vendor>,periph/<type>}/<Name>/kext.toml` (panel driver, peripheral IC driver, non-Qualcomm backend behind `core/nami_*.h`), IPA version row (`qcom/nami_ipa.c`), or Adreno `ChipInfo` row (`metal/include/hakios-metal/a6xx_compute.hpp`) | [Building, Creating & Releasing Kexts](docs/building-and-releasing-kexts.md), [`kexts/README.md`](kexts/README.md) |
 | **C. Generic Core / Shim / Installer / Tooling Fix** | Improvements to `core/`, `osfmk/platform/nami/`, `shim/`, `installer/`, or `tools/` that work across all devices without breaking existing packs | [NamiOS Architecture](docs/namios-architecture.md) |
 
+If NamiOS does not start on your phone, open an issue with the file that
+[`ios27-installer report`](installer/README.md#when-a-boot-fails) writes. It says how far the boot got, and has serial numbers
+and other private data removed.
+
 ---
 
 ## 2. Non-negotiable standards (enforced by audits)
@@ -85,7 +89,7 @@ Run the applicable checks from the repo root before opening your PR:
 ```bash
 # Always run (security, repo integrity, kext registry sync, installer, host tests)
 python3 tools/agent/secret-scan.py --staged
-python3 tools/validate-repo.py
+python3 tools/validate-repo.py    # a new script also needs a line in GROUPS of tools/agent/tools-doc.py, then run that file
 python3 tools/build-device-kexts.py --all-devices --check-sync
 python3 -m pytest -q installer/tests
 python3 -m unittest discover -s tools/tests -p 'test_*.py'

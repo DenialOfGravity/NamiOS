@@ -29,6 +29,7 @@ extern kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t a
     vm_machine_attribute_t attribute, vm_machine_attribute_val_t *value);
 extern kern_return_t vm_map_protect(vm_map_t map, vm_map_offset_t start, vm_map_offset_t end,
     boolean_t set_max, vm_prot_t new_prot);
+extern char kernel_uuid_string[];
 extern uint64_t sweet_current_task_main_macho(void);    /* osfmk/platform/nami/nami_task_helpers.c */
 
 static SECURITY_READ_ONLY_LATE(struct nami_ios_site) ios_sites[NAMI_IOS_MAX_SITES];
@@ -64,6 +65,15 @@ nami_ios_profile_init(void)
 	}
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, nami_ios_profile_init);
+
+/* What this image is, for a log that was read off the phone (installer/report.py parses the line). */
+__startup_func
+static void
+nami_ios_profile_announce(void)
+{
+	printf("NAMI IOS: image for iOS build %s, %u sites, kernel uuid %s\n", ios_build, ios_nsites, kernel_uuid_string);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, nami_ios_profile_announce);
 
 static int
 ios_note(const char *feature, int result)

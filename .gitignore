@@ -28,6 +28,7 @@ metal/out/
 xnu/out/
 xnu/out-*/
 phone/*/out/
+phone/hmetal/redfin/
 phone/metal/pipelines/
 tools/pacstrip/pacstrip
 installer/inputs/

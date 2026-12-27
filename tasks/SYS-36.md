@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-36` (worktree `~/wt27/SYS-36`) |
 | Priority | - |
@@ -44,4 +44,4 @@ file is saved, and nothing is sent.
 - Reading a phone would need a write to it.
 
 ## Result log
-
+- 2026-12-28 00:22 SYS-36/antigravity [r27-sys07-2 (1E01442F)]: merged: task/SYS-36 (2f3c2340). verified (userland) on Pixel 5: (1) live SSH report on r27-sys36-1 (6C3DAD8C, >7 min uptime, 0 panics/CRASH) after fixing toybox dd -> dd, showing all 15 boot stages, 17 kexts, 40 startup entries, 0 secret-scan findings; (2) live deliberate crash r27-sys36-panic -> fastboot -> TWRP -> report after fixing same_boot() for shim_main's ~298 ms uncached FDT-scan delay and renaming Phone -> Phone codename so Redactor keeps it, naming 'The kernel crashed while starting the driver testdriver' with full panic registers and 0 secret-scan findings; (3) earlier deliberate hang r27-sys36-hang verified writing 138 KB/77 flushes to UFS; (4) host-only: 66/66 installer pytest, layer-audit, check-nami-abi, xnu-diff-audit, build-device-kexts --check-sync all pass. Left phone running r27-sys07-2 (verified, camera + SYS-07 BT fix) for owner hands-on BT check; lease released.

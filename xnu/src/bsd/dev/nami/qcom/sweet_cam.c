@@ -79,15 +79,13 @@ void sweet_cam_smmu_unlock(void);
  * nothing is ever unmapped; r16a-r16e reset ~8 s after this driver mapped ~600 KB (GCC 384 KB, camcc 64 KB,
  * TLMM 128 KB), when SpringBoard's first frames needed mappings of their own (io_map is KMA_NOFAIL).
  */
-#define GCC_CAM_PA      0x0010b000u     /* GCC page with the camera AHB and XO branches */
-#define CAMCC_MCLK_PA   0x0ad05000u     /* camcc page with MCLK0-4 */
-#define CAMCC_TOP_PA    0x0ad0c000u     /* camcc page with the GDSC clock and the titan top GDSC */
-#define TLMM_CAM_PA     0x0f90d000u     /* TLMM EAST tile from GPIO 13: GPIO 13..28 */
+#include <pexpert/arm64/nami_board.h>
+#define GCC_CAM_OFF     0x0000b000ULL   /* GCC page with the camera AHB and XO branches */
+#define CAMCC_MCLK_OFF  0x00005000ULL   /* camcc page with MCLK0-4 */
+#define CAMCC_TOP_OFF   0x0000c000ULL   /* camcc page with the GDSC clock and the titan top GDSC */
+#define TLMM_CAM_OFF    0x0000d000ULL   /* TLMM EAST tile from GPIO 13: GPIO 13..28 */
 #define TLMM_FIRST      13u
-#define SP_CORE_PA      0x0c440000u
-#define SP_CHNLS_PA     0x0c600000u
-#define SP_OBS_PA       0x0e600000u
-#define SP_CNFG_PA      0x0c40a000u
+static uint64_t cam_sp_chnls_pa, cam_sp_obs_pa, cam_smmu_pa;
 
 #define GCC_CAMERA_AHB  0x008u          /* GCC 0xb008, critical in gcc-lito.c */
 #define GCC_CAMERA_XO   0x03cu          /* GCC 0xb03c */
@@ -254,7 +252,19 @@ spmi_channel(unsigned sid, unsigned periph, bool write, vm_offset_t *ch)
 	}
 	for (unsigned i = 0; i < sizeof(chan_cache) / sizeof(chan_cache[0]); i++) {
 		if (!chan_cache[i].va) {
-			chan_cache[i].va = ml_io_map(write ? SP_CHNLS_PA + 0x10000u * apid : SP_OBS_PA + 0x80u * apid, 0x80);
+			uint64_t base = write ? cam_sp_chnls_pa : cam_sp_obs_pa;
+			if (base == 0) {
+				if (!nami_soc_pa(write ? NAMI_PA_SPMI_CHNLS : NAMI_PA_SPMI_OBS, &base)) {
+					printf("SWEET CAM: missing spmi board address\n");
+					return false;
+				}
+				if (write) {
+					cam_sp_chnls_pa = base;
+				} else {
+					cam_sp_obs_pa = base;
+				}
+			}
+			chan_cache[i].va = ml_io_map((vm_offset_t)(write ? base + 0x10000ULL * apid : base + 0x80ULL * apid), 0x80);
 			chan_cache[i].apid = (uint16_t)apid;
 			chan_cache[i].write = write;
 			*ch = chan_cache[i].va;
@@ -513,14 +523,24 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 static bool
 cam_common_maps_locked(void)
 {
-	if (!cam_common_gcc) {
-		cam_common_gcc = ml_io_map_unmappable(GCC_CAM_PA, 0x1000, VM_WIMG_IO);
-	}
-	if (!cam_common_camcc) {
-		cam_common_camcc = ml_io_map_unmappable(0x0ad00000u, 0x10000, VM_WIMG_IO);
-	}
-	if (!cam_common_smmu) {
-		cam_common_smmu = ml_io_map_unmappable(0x15000000u, 0x100000, VM_WIMG_IO);
+	if (!cam_common_gcc || !cam_common_camcc || !cam_common_smmu) {
+		uint64_t gcc_pa = 0, camcc_pa = 0, smmu_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+		    !nami_soc_pa(NAMI_PA_CAMCC, &camcc_pa) ||
+		    !nami_soc_pa(NAMI_PA_APPS_SMMU, &smmu_pa)) {
+			printf("SWEET CAM: missing gcc/camcc/apps_smmu board address\n");
+			return false;
+		}
+		cam_smmu_pa = smmu_pa;
+		if (!cam_common_gcc) {
+			cam_common_gcc = ml_io_map_unmappable((vm_offset_t)(gcc_pa + GCC_CAM_OFF), 0x1000, VM_WIMG_IO);
+		}
+		if (!cam_common_camcc) {
+			cam_common_camcc = ml_io_map_unmappable((vm_offset_t)camcc_pa, 0x10000, VM_WIMG_IO);
+		}
+		if (!cam_common_smmu) {
+			cam_common_smmu = ml_io_map_unmappable((vm_offset_t)smmu_pa, 0x100000, VM_WIMG_IO);
+		}
 	}
 	return cam_common_gcc && cam_common_camcc && cam_common_smmu;
 }
@@ -1057,11 +1077,7 @@ probe(unsigned i)
  */
 extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 
-#define CAMCC_PA                ((uint32_t)NAMI_SOC_CAMCC)
-#define CSID_LITE_PA            0x0acc8000u
-#define IFE_LITE_PA             0x0acc4000u
-#define CSIPHY_PA(n)            (0x0ace0000u + 0x2000u * (n))
-#define SMMU_PA                 ((uint32_t)NAMI_SOC_APPS_SMMU)
+/* Camera MMIO bases come from nami_soc_pa() */
 #define GCC_CAMERA_HF_AXI       0x028u  /* GCC 0xb028 (in the GCC page mapped above) */
 #define GCC_CAMERA_SF_AXI       0x02cu
 
@@ -1402,7 +1418,11 @@ cap_smmu_up_locked(void)
 		give_up("no room in the SMMU");
 		return false;
 	}
-	cap.smmu_cb = ml_io_map_unmappable(SMMU_PA + (npage + cb) * psize, 0x1000, VM_WIMG_IO);
+	if (cam_smmu_pa == 0 && !nami_soc_pa(NAMI_PA_APPS_SMMU, &cam_smmu_pa)) {
+		give_up("missing apps_smmu board address");
+		return false;
+	}
+	cap.smmu_cb = ml_io_map_unmappable((vm_offset_t)(cam_smmu_pa + (npage + cb) * psize), 0x1000, VM_WIMG_IO);
 	if (!cap.smmu_cb) {
 		return false;
 	}
@@ -1799,8 +1819,15 @@ cap_up(unsigned phy)
 {
 	cstep("mappings");
 	if (!cap.csid) {
-		cap.csid = ml_io_map_unmappable(CSID_LITE_PA, 0x1000, VM_WIMG_IO);
-		cap.ife = ml_io_map_unmappable(IFE_LITE_PA, 0x4000, VM_WIMG_IO);
+		uint64_t csid_pa = 0, ife_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_CAM_CSID_LITE, &csid_pa) ||
+		    !nami_soc_pa(NAMI_PA_CAM_IFE_LITE, &ife_pa)) {
+			printf("SWEET CAM: missing cam_csid_lite/cam_ife_lite board address\n");
+			give_up("missing board address");
+			return false;
+		}
+		cap.csid = ml_io_map_unmappable((vm_offset_t)csid_pa, 0x1000, VM_WIMG_IO);
+		cap.ife = ml_io_map_unmappable((vm_offset_t)ife_pa, 0x4000, VM_WIMG_IO);
 	}
 	if (!cap.csid || !cap.ife) {
 		give_up("mappings");
@@ -1938,7 +1965,7 @@ capture_tpg(void)
 extern const uint8_t *redwood_adsp_fw_file(const char *name, uint64_t *size);
 extern void redwood_adsp_fw_free(const uint8_t *data, uint64_t size);
 
-#define REFGEN_PA               0x00ff1000u
+/* REFGEN base from NAMI_PA_CAM_REFGEN */
 #define REFGEN_PWRDWN_CTRL5     0x080u
 
 struct tab_mode { uint32_t width, height, x, y, lanes, cphy, settle, pixel_clock, line_length, frame_length, fps_milli, dt, cfa, table; };
@@ -2194,7 +2221,13 @@ static bool
 refgen_on(void)
 {
 	if (!sc.refgen) {
-		sc.refgen = ml_io_map_unmappable(REFGEN_PA, 0x1000, VM_WIMG_IO);
+		uint64_t refgen_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_CAM_REFGEN, &refgen_pa)) {
+			printf("SWEET CAM: missing cam_refgen board address\n");
+			give_up("missing board address");
+			return false;
+		}
+		sc.refgen = ml_io_map_unmappable((vm_offset_t)refgen_pa, 0x1000, VM_WIMG_IO);
 	}
 	if (!sc.refgen) {
 		give_up("mappings");
@@ -2250,7 +2283,13 @@ csiphy_up(unsigned phy, unsigned lanes, uint32_t lane_assign, unsigned settle)
 		lane_enable |= 1u << (2 * n);
 	}
 	if (!sc.csiphy_map[phy & 3]) {
-		sc.csiphy_map[phy & 3] = ml_io_map_unmappable(CSIPHY_PA(phy & 3), 0x1000, VM_WIMG_IO);
+		uint64_t csiphy0_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_CAM_CSIPHY0, &csiphy0_pa)) {
+			printf("SWEET CAM: missing cam_csiphy0 board address\n");
+			give_up("missing board address");
+			return false;
+		}
+		sc.csiphy_map[phy & 3] = ml_io_map_unmappable((vm_offset_t)(csiphy0_pa + 0x2000ULL * (phy & 3)), 0x1000, VM_WIMG_IO);
 	}
 	sc.csiphy = sc.csiphy_map[phy & 3];
 	if (!sc.csiphy) {
@@ -4155,12 +4194,21 @@ cam_thread(void *arg __unused, wait_result_t wr __unused)
 		camdev_make();  /* (at once: mediaserverd looks for it when it starts; reads wait for the server thread) */
 	}
 	sleep_ms(12000);        /* after the haptic driver has SE9 up (8 s) */
-	cm.gcc = ml_io_map(GCC_CAM_PA, 0x40);
-	cm.camcc = ml_io_map(CAMCC_TOP_PA, 0x200);
-	cm.mclk = ml_io_map(CAMCC_MCLK_PA, 0x100);
-	cm.tlmm = ml_io_map(TLMM_CAM_PA, 0x10000);
-	cm.sp_core = ml_io_map(SP_CORE_PA, 0x1100);
-	cm.sp_cnfg = ml_io_map(SP_CNFG_PA, 0x1000);
+	uint64_t gcc_pa = 0, camcc_pa = 0, east_pa = 0, sp_core_pa = 0, sp_cnfg_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_CAMCC, &camcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_TLMM_EAST, &east_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &sp_cnfg_pa)) {
+		printf("SWEET CAM: missing board address, skipping\n");
+		goto out;
+	}
+	cm.gcc = ml_io_map((vm_offset_t)(gcc_pa + GCC_CAM_OFF), 0x40);
+	cm.camcc = ml_io_map((vm_offset_t)(camcc_pa + CAMCC_TOP_OFF), 0x200);
+	cm.mclk = ml_io_map((vm_offset_t)(camcc_pa + CAMCC_MCLK_OFF), 0x100);
+	cm.tlmm = ml_io_map((vm_offset_t)(east_pa + TLMM_CAM_OFF), 0x10000);
+	cm.sp_core = ml_io_map((vm_offset_t)sp_core_pa, 0x1100);
+	cm.sp_cnfg = ml_io_map((vm_offset_t)sp_cnfg_pa, 0x1000);
 	if (!cm.gcc || !cm.camcc || !cm.mclk || !cm.tlmm || !cm.sp_core || !cm.sp_cnfg) {
 		printf("SWEET CAM: mapping failed\n");
 		cm.tlmm = 0;

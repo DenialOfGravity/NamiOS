@@ -464,7 +464,7 @@ extern void sweet_surface_gpu_kick(void);       /* 1258: SweetSurface.cpp: the G
  * 1040: on by default on redfin (validated on r64u with p gpuirq 1: backboardd wakeups ~5000/s -> ~200/s, 23k IRQs,
  * 113 late, no fallback, no fps loss); boot-arg sweetgpuirq=0 keeps the old polling, p gpuirq 0|1 switches live.
  */
-static uint32_t gpu_irq_want = 1, gpu_irq_intid = 332, gpu_irq_slice_us = 5000;
+static uint32_t gpu_irq_want = 1, gpu_irq_intid = 0, gpu_irq_slice_us = 5000;
 static volatile bool gpu_irq_on;                /* the waiters sleep until the interrupt (else delay(20)) */
 static bool gpu_irq_attached;
 static uint64_t gpu_irq_slice_abs;
@@ -474,6 +474,7 @@ static volatile uint32_t gpu_irq_empty_run;
 static void
 gpu_irq_boot_args(void)
 {
+	(void)nami_soc_irq(NAMI_IRQ_GPU, &gpu_irq_intid);
 	PE_parse_boot_argn("sweetgpuirq", &gpu_irq_want, sizeof(gpu_irq_want));
 	PE_parse_boot_argn("sweetgpuirqid", &gpu_irq_intid, sizeof(gpu_irq_intid));
 	PE_parse_boot_argn("sweetgpuirqslice", &gpu_irq_slice_us, sizeof(gpu_irq_slice_us));
@@ -519,6 +520,13 @@ gpu_irq_set(bool on, const char *why)
 		return -1;
 	}
 	if (on && !gpu_irq_attached) {
+		if (gpu_irq_intid == 0) {
+			(void)nami_soc_irq(NAMI_IRQ_GPU, &gpu_irq_intid);
+		}
+		if (gpu_irq_intid == 0) {
+			a6_log("gpu irq: missing gpu board IRQ: fence waits poll\n");
+			return -1;
+		}
 		if (gpu_irq_slice_abs == 0) {
 			nanoseconds_to_absolutetime((uint64_t)gpu_irq_slice_us * NSEC_PER_USEC, &gpu_irq_slice_abs);
 		}

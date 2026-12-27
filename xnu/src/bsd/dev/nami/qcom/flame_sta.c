@@ -11,6 +11,7 @@
 #include <sys/redwood_net.h>
 #include <sys/redwood_sta.h>
 #include <sys/systm.h>
+#include "nami_wlan.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 
@@ -41,7 +42,6 @@ extern bool flame_wlan_link_bss(struct flame_wlan_bss *bss);
 static struct redwood_sta_bss sta_joined_bss;
 static int sta_last_error;
 static volatile bool sta_joining;       /* redfin 1051: a join of wifid's is running (its JOIN_DONE tells wifid) */
-extern int redwood_apple80211_sig(void);
 
 static const uint16_t sta_freqs[] = {
 	2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,

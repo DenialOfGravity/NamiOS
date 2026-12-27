@@ -3037,6 +3037,8 @@ sbb_get_flags(void)
 }
 
 static const struct nami_bb_ops sweet_bb_ops = {
+	.name       = "qcom-mpss-qrtr",
+	.proto      = NAMI_BB_PROTO_QMI_QMUX,
 	.flags      = sbb_get_flags,
 	.c2w        = sweet_qmux_c2w,
 	.link_state = sbb_link_state,

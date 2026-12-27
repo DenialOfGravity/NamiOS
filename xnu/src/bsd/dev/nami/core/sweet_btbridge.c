@@ -1,19 +1,20 @@
 /*
- * redfin 0983: a byte pipe between iOS's Bluetooth stack and phone/bt/btd, so bluetoothd/BlueTool can be
- * driven over the WCN3998's HCI without an Apple transport kext. Made only with boot-arg btbridge=1:
+ * redfin 0983 / SYS-22: vendor-neutral HCI H4 byte pipe between iOS's Bluetooth stack
+ * (bluetoothd / BlueTool) and any Bluetooth controller transport (in-kernel UART/USB/SPI/SDIO
+ * HCI driver via core/nami_bt.h, or a userland bridge daemon on /dev/btbridge).
+ * Made only with boot-arg btbridge=1:
  *
  *   /dev/cu.bluetooth, /dev/uart.bluetooth   the H4 serial port bluetoothd opens (two names, one pipe:
  *                                            the daemon tries cu first, then uart). Bytes written here go
- *                                            to /dev/btbridge; reads return bytes btd wrote.
- *   /dev/btbridge                            btd --bridge opens this: it reads the host's H4 bytes,
- *                                            forwards HCI to the controller and writes replies back.
+ *                                            to the controller (h2b); reads return controller replies (b2h).
+ *   /dev/btbridge                            optional userland bridge node (only when sweetbtk=0).
  *   /dev/btwake                              the H4 wake line bluetoothd pokes; a dummy that accepts
  *                                            everything (reads return one 0 byte) so it does not block.
  *
- * Two 16 KiB rings: h2b (host -> bridge) and b2h (bridge -> host). Blocking reads (PCATCH), O_NONBLOCK
- * honoured, select()/poll() supported. The host side is one opener at a time; opening btbridge resets both
- * rings so each btd run starts clean. Nothing is interpreted here: btd owns H4. "SWEET BTBR:" log lines,
- * quiet once bytes flow. Default off: no nodes, nothing touched.
+ * Two 16 KiB rings: h2b (host -> controller) and b2h (controller -> host). Blocking reads (PCATCH),
+ * O_NONBLOCK honoured, select()/poll() supported. Nothing vendor- or chip-specific is interpreted here:
+ * the underlying HCI driver owns controller power, firmware, sleep framing, and bus transport.
+ * "SWEET BTBR:" log lines, quiet once bytes flow. Default off: no nodes, nothing touched.
  */
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <sys/param.h>
@@ -30,7 +31,9 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
+#include "nami_bt.h"
 #include <kern/locks.h>
+#include <libkern/libkern.h>
 #include <IOKit/IOBSD.h>        /* IOTaskHasEntitlement */
 #include <pexpert/pexpert.h>
 #if CONFIG_NEXUS_KERNEL_PIPE
@@ -39,9 +42,6 @@
 #endif
 
 void sweet_btbridge_init(void);
-int sweet_btbridge_from_host(uint8_t *buf, unsigned cap, unsigned *n);
-void sweet_btbridge_to_host(const uint8_t *buf, unsigned len);
-bool sweet_btbridge_kernel_on(void);
 static void br_ctl_drain(void);
 static void br_ctl_init(void);
 static void br_sk_ctl_init(void);
@@ -102,7 +102,73 @@ static struct {
 	struct ring h2b, b2h;           /* h2b: host writes / bridge reads; b2h: the reverse */
 	uint64_t host_rx, host_tx;
 	uint32_t wake_writes, wake_reads, dropped;
+	char     drv_name[NAMI_BT_NAME_MAX];
+	uint32_t drv_transport;
+	uint32_t drv_max_frame;
 } br;
+
+static const char *
+br_transport_name(uint32_t t)
+{
+	switch (t) {
+	case NAMI_BT_TRANSPORT_USERLAND: return "userland";
+	case NAMI_BT_TRANSPORT_UART:     return "uart";
+	case NAMI_BT_TRANSPORT_USB:      return "usb";
+	case NAMI_BT_TRANSPORT_SPI:      return "spi";
+	case NAMI_BT_TRANSPORT_SDIO:     return "sdio";
+	default:                         return "none";
+	}
+}
+
+void
+nami_bt_register_driver(const struct nami_bt_driver_info *info)
+{
+	if (info == NULL) {
+		return;
+	}
+	lck_mtx_lock(&br_lock);
+	strlcpy(br.drv_name, (info->driver_name != NULL && info->driver_name[0] != '\0') ? info->driver_name : "unknown",
+	    sizeof(br.drv_name));
+	br.drv_transport = info->transport;
+	br.drv_max_frame = info->max_frame;
+	lck_mtx_unlock(&br_lock);
+}
+
+void
+nami_bt_unregister_driver(void)
+{
+	lck_mtx_lock(&br_lock);
+	br.drv_name[0] = '\0';
+	br.drv_transport = NAMI_BT_TRANSPORT_NONE;
+	br.drv_max_frame = 0;
+	lck_mtx_unlock(&br_lock);
+}
+
+static int
+sysctl_bt_transport SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[160];
+	char name[NAMI_BT_NAME_MAX];
+	uint32_t tr, mf;
+	bool kmode;
+
+	lck_mtx_lock(&br_lock);
+	strlcpy(name, br.drv_name[0] ? br.drv_name : "none", sizeof(name));
+	tr = br.drv_transport;
+	mf = br.drv_max_frame;
+	kmode = br_kernel_mode;
+	if (!kmode && tr == NAMI_BT_TRANSPORT_NONE && br.bridge_open) {
+		tr = NAMI_BT_TRANSPORT_USERLAND;
+	}
+	lck_mtx_unlock(&br_lock);
+
+	int n = snprintf(buf, sizeof(buf), "driver=%s transport=%s mode=%s max_frame=%u",
+	    name, br_transport_name(tr), kmode ? "kernel" : "userland", mf);
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_nami_net, OID_AUTO, bt_transport, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_bt_transport, "A", "SYS-22: active vendor-neutral Bluetooth HCI H4 transport driver");
 
 static uint32_t
 ring_used(const struct ring *r)
@@ -402,7 +468,7 @@ sweet_btbridge_init(void)
 	br_kernel_mode = (btk != 0);
 	void *a = devfs_make_node(makedev(major, MINOR_HOST), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "cu.bluetooth");
 	void *b = devfs_make_node(makedev(major, MINOR_HOST), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "uart.bluetooth");
-	/* When XNU owns Bluetooth, omit /dev/btbridge so userland btd-bridge exits 0 cleanly without racing SE5. */
+	/* When an in-kernel HCI driver owns Bluetooth, omit /dev/btbridge so userland bridge exits cleanly without racing. */
 	void *c = br_kernel_mode ? NULL : devfs_make_node(makedev(major, MINOR_BRIDGE), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "btbridge");
 	void *d = devfs_make_node(makedev(major, MINOR_WAKE), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "btwake");
 	printf("SWEET BTBR: /dev/cu.bluetooth %s, /dev/uart.bluetooth %s, /dev/btbridge %s, /dev/btwake %s (major %d)\n",

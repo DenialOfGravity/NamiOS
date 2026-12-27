@@ -33,16 +33,13 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
+#include "nami_bt.h"
 #include "nami_geni.h"
 #include "nami_tlmm.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-
-extern int sweet_btbridge_from_host(uint8_t *buf, unsigned cap, unsigned *n);
-extern void sweet_btbridge_to_host(const uint8_t *buf, unsigned len);
-extern bool sweet_btbridge_kernel_on(void);
 
 void sweet_bt_start(void);
 
@@ -2351,10 +2348,17 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 	}
 }
 
+static const struct nami_bt_driver_info sweet_bt_drv_info = {
+	.driver_name = "qcom-wcn399x",
+	.transport   = NAMI_BT_TRANSPORT_UART,
+	.max_frame   = H4_MAX,
+};
+
 void
 sweet_bt_start(void)
 {
 	thread_t th;
+	nami_bt_register_driver(&sweet_bt_drv_info);
 	if (kernel_thread_start(bt_main_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
 	} else {
@@ -2367,7 +2371,6 @@ sweet_bt_start(void)
 static void
 sweet_bt_autostart(void)
 {
-	extern bool sweet_btbridge_kernel_on(void);
 	if (sweet_btbridge_kernel_on()) {
 		sweet_bt_start();
 	}

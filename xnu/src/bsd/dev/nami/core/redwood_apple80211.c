@@ -46,6 +46,7 @@
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
+#include "nami_wlan.h"
 #include <sys/systm.h>
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
@@ -318,6 +319,28 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "redwood-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static char wlan_driver_ver[256] = "nami-wlan";
+static char wlan_hw_ver[256] = "generic";
+static uint32_t wlan_phy_supported = NAMI_WLAN_PHY_DEFAULT;
+
+void
+nami_wlan_set_info(const struct nami_wlan_info *info)
+{
+	if (info == NULL) {
+		return;
+	}
+	lck_mtx_lock(&apple80211_lock);
+	if (info->driver_version != NULL && info->driver_version[0] != '\0') {
+		strlcpy(wlan_driver_ver, info->driver_version, sizeof(wlan_driver_ver));
+	}
+	if (info->hardware_version != NULL && info->hardware_version[0] != '\0') {
+		strlcpy(wlan_hw_ver, info->hardware_version, sizeof(wlan_hw_ver));
+	}
+	if (info->phy_supported != 0) {
+		wlan_phy_supported = info->phy_supported;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+}
 /*
  * 0193: the country code iOS sets (COUNTRY_CODE, 51) is kept and given back, never sent to the firmware;
  * set 383 is taken and dropped. sweetwifiacc=0 refuses both again, as before.
@@ -328,33 +351,30 @@ static char country[3] = "XX";
 
 /*
  * redfin 1051: the joined network's signal for wifid, without 1014's association-time code. Bits of boot-arg
- * sweetwifisig= / sysctl kern.sweet_wifi_sig (default 0 = as before 1051):
- *   0x01  each FW_RSSI from wland (joined: every 2-10 s) posts RSSI_CHANGED (39) in the 0x250-byte layout (592 B): the only
- *         thing wifid scales the status-bar bars from (Scion PR #191). Posted from wland's write, no kernel timer.
+ * sweetwifisig= / sysctl nami.net.wifi_sig (default 35 = 0x23):
+ *   0x01  each RSSI report from the WLAN driver (joined: every 2-10 s) posts RSSI_CHANGED (39) in the 0x250-byte
+ *         layout (592 B): what wifid scales the status-bar bars from (Scion PR #191). No kernel timer.
  *   0x02  RSSI (16) and CURRENT_NETWORK (103) give that live signal instead of the last scan's before the join
  *   0x04  scan results and CURRENT_NETWORK say a noise floor (-95 dBm, noise_known 1) and snr (auto-join test:
  *         wifid refuses known networks at -40 dBm "Below minimum RSSI threshold" while noise/snr read 0)
- *   0x10  a link wland made by itself (/var/local/wlan.conf at boot, before wifid asks) is told to wifid as a
- *         join's (SSID/BSSID/LINK changed): the boot auto-join wifid refuses is then wland's (bsd/dev/flame_sta.c)
+ *   0x10  a link the driver made autonomously before wifid asks is told to wifid as a join's (SSID/BSSID/LINK changed)
  *   0x20  (redfin 1143) RSSI_BOUNDS (106) is answered: version 1, RSSI_MIN / RSSI_MAX / RSSI_THRESHOLD (dBm) from
- *         kern.sweet_wifi_rssi_min / _max / _thr (-100 / -20 / -80). Without it 106 is refused (EOPNOTSUPP), and
- *         IO80211 then gives wifid no bounds: the auto-join test for "Below minimum RSSI threshold" at -40 dBm.
+ *         nami.net.wifi_rssi_min / _max / _thr (-100 / -20 / -80). Without it 106 is refused (EOPNOTSUPP).
  *         wifid asks once when it attaches to en0: set the bit, then restart wifid (killall wifid).
- * kern.sweet_wifi_live_rssi (read only): the last signal wland reported, 0 when none. "SWEET WIFI 1051" lines.
+ * nami.net.wifi_live_rssi (read only): the last signal the driver reported, 0 when none. "SWEET WIFI 1051" lines.
  */
 #define NOISE_FLOOR     (-95)
-static int wifi_sig = 35;	/* default 35 (0x23: RSSI_BOUNDS on before boot.conf for kernel sweet_wlan) */
+static int wifi_sig = 35;	/* default 35 (0x23: RSSI_BOUNDS on before boot.conf for kernel WLAN drivers) */
 static bool wifi_sig_read;
-static int wifi_live_rssi;                      /* the joined network's last signal from wland (0: none since the link came) */
+static int wifi_live_rssi;                      /* the joined network's last signal from the driver (0: none since link up) */
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_sig, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_sig, 0, "redfin 1051: Wi-Fi signal for wifid (bits)");
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_live_rssi, CTLFLAG_RD | CTLFLAG_LOCKED, &wifi_live_rssi, 0, "redfin 1051: last signal, dBm");
-/* redfin 1143: RSSI_BOUNDS (106) answer, only with kern.sweet_wifi_sig & 0x20 (dBm; RSSI_THRESHOLD = the floor for joins) */
+/* redfin 1143: RSSI_BOUNDS (106) answer, only with nami.net.wifi_sig & 0x20 (dBm; RSSI_THRESHOLD = the floor for joins) */
 static int wifi_rssi_min = -100, wifi_rssi_max = -20, wifi_rssi_thr = -80;
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_rssi_min, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_rssi_min, 0, "redfin 1143: RSSI_BOUNDS min, dBm");
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_rssi_max, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_rssi_max, 0, "redfin 1143: RSSI_BOUNDS max, dBm");
 SYSCTL_INT(_nami_net, OID_AUTO, wifi_rssi_thr, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_rssi_thr, 0, "redfin 1143: RSSI_BOUNDS threshold, dBm");
 
-int redwood_apple80211_sig(void);
 int
 redwood_apple80211_sig(void)
 {
@@ -498,8 +518,12 @@ get(struct apple80211req *request)
 	switch (request->req_type) {
 	case 43:
 	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
-		static const char name[256] = "redwood: ath11k for the WCN6750";
+		char name[256];
 
+		bzero(name, sizeof(name));
+		lck_mtx_lock(&apple80211_lock);
+		strlcpy(name, request->req_type == 43 ? wlan_driver_ver : wlan_hw_ver, sizeof(name));
+		lck_mtx_unlock(&apple80211_lock);
 		return give(request, name, sizeof(name));
 	}
 	case 12: {
@@ -649,12 +673,17 @@ get(struct apple80211req *request)
 		request->req_val = state->phase == REDWOOD_STA_JOINED ? 4 : state->phase == REDWOOD_STA_JOINING ? 2 :
 		    state->phase == REDWOOD_STA_SCANNING ? 1 : 0;
 		break;
-	case 14: {                              /* PHY_MODE: supported (11a/b/g/n/ac) and active mode */
+	case 14: {                              /* PHY_MODE: supported (from nami_wlan_set_info) and active mode */
+		uint32_t phy_sup;
+
+		lck_mtx_lock(&apple80211_lock);
+		phy_sup = wlan_phy_supported;
+		lck_mtx_unlock(&apple80211_lock);
 		struct {
 			uint32_t version, supported, active;
 		} answer = {
 			.version = 1,
-			.supported = 0x9e,      /* 11a | 11b | 11g | 11n | 11ac */
+			.supported = phy_sup,
 			.active = state->phase == REDWOOD_STA_JOINED ? (state->bss.frequency >= 5000 ? 0x80 : 0x10) : 0,
 		};
 
@@ -1013,10 +1042,9 @@ redwood_apple80211_ap_event(uint32_t code, const void *data, uint32_t length)
 }
 
 /*
- * 1051: wland's report of the joined network's signal (bsd/dev/flame_wlan.c, FW_RSSI, from wland's write with no
- * lock held; wland sends it only while joined, when it moved 2 dB or every 10 s).
+ * 1051: active WLAN driver's report of the joined network's signal (called with no core lock held
+ * while joined, e.g. on 2 dB change or every 10 s).
  */
-void redwood_apple80211_signal(int rssi, unsigned tx_rate);
 void
 redwood_apple80211_signal(int rssi, unsigned tx_rate)
 {

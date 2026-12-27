@@ -150,3 +150,7 @@ Evidence: 24C69 CommCenter + Pixel 5 netmgrd RE (~/redfin27-work/re/tel07-wfc/AN
 ### L37 · 2026-12-26 12:26 · TEL-09/antigravity · r27-staged-1 (F6541C6D) · observed
 sweet_pdp.c already plumbs PF_INET6 on pdp_ip0; enabling cellular IPv6 TX/RX through IPA requires accepting IPv6 (ver==6, len>=40) in sweet_ipa.c:tx_pump() (guarding IPv4 keep-alive state on ver==4) and recognizing WDS 0x002d IPv6 TLVs 0x25/0x26 for gw_state=3 in sweet_qmux.c.
 Evidence: r27-staged-1 (1d91c32): pdp_ip0 fe80:: up, kern.sweet_ipa_stats tx pkts 76 (v6 5), rx pkts 38 (v6 12), drops af 0
+
+### L38 · 2026-12-27 17:22 · SYS-32/antigravity · r27-sys29-2 (8BAF278E) · inferred
+IPA v4.1 (SM8150/SC8180X, COMP_HW_VERSION 0x40010000) and IPA v4.2 (SM7150/SC7180, 0x40020000) pair with GSI v4.0 whose EE0 register window starts at GSI+0x1c000 (not GSI+0x0f000 as on IPA v4.7 / GSI v4.5), omit the IPA v4.5+ QTIME registers (0x24c..0x254), and IPA v4.2 has zero-sized hashed filter/route tables and no DROP stats region; nami_ipa.c rebases all GSI EE0 register macros off ipa_cfg->gsi_ee0_lo, skips zeroed hashed/DROP QMI TLVs and QTIME writes, and zeroes hash fields in immediate table-init commands when hash offset is 0.
+Evidence: Upstream Linux drivers/net/ipa/data/ipa_data-v4.{1,2,7}.c, reg/ipa_reg-v4.{1,2,7}.c, reg/gsi_reg-v4.{0,5}.c, ipa_cmd.c, ipa_qmi.c; task/SYS-32 commit 3b30ba4c; tools/tests/test_sys32_catalogs.py (3/3 pass)

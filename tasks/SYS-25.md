@@ -71,3 +71,4 @@ kernel and iOS userland bridge untouched.
   in `Camera.app` / `cameracaptured`.
 
 ## Result log
+- 2026-12-27 13:38 SYS-25/antigravity [r27-sys21-1 (90EE4F30)]: Step 1 audit complete: mapped /dev/redwood-camera RWFRAME1 wire ABI (120B frame + 24B cmd, open/close/read/write), sweet_cam.c, sweet_icp.c, core/sweet_flags.c, and SweetCamera.dylib ABI; learnings read: camera L1-L4 (ios16/camera L3-L5), kernel L1-L18, build L1-L13. Next: implement core/nami_camera.{h,c}, adapt qcom/sweet_cam.c & sweet_icp.c, and add host unit test.

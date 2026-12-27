@@ -20,7 +20,7 @@ interconnects** and a standalone Adreno Metal driver (`NamiMetal.bundle`).
 | | |
 |---|---|
 | **Target architecture** | Generic ARM64 / Qualcomm Snapdragon (Adreno A6xx, Hexagon ADSP, WCN399x, MPSS/IPA, UFS); current verified reference: Pixel 5 (`redfin` / SM7250) |
-| **Kext architecture** | One-way `core/` ← `qcom/` / `periph/` layering (`call: 0, kpi: 0`), Apple kext-exported KPIs + `core/nami_kpi`, `31/31` versioned `NAMI_ABI_HEADER` ops tables, drop-in kext prelinker & installer roadmap ([SYS-29](tasks/SYS-29.md)) |
+| **Kext architecture** | One-way `core/` ← `qcom/` / `periph/` layering (`call: 0, kpi: 0`), Apple kext-exported KPIs + `core/nami_kpi`, `31/31` versioned `NAMI_ABI_HEADER` ops tables, standalone `ld64 -kext` prelinker + in-kernel W^X loader + `installer/` `--kexts` bundling (`SYS-29`) |
 | **iOS build** | iOS 27.3 (`24C69`), declarative iOS persona & ADT hardware overrides (`devices/<codename>/device.toml` → `tools/mkadt.py`) |
 | **Kernel** | Generic XNU `xnu-12377.121.6` + NamiOS (`MACHINE_CONFIG=NAMI`, live FDT + `/chosen/nami-board`, `nami.*` sysctls, `Nami*` IOKit) |
 | **GPU** | **NamiMetal** (`metal/` → `NamiMetal.bundle`, standalone Adreno Metal driver on Mesa 25.0.7) + runtime Adreno A6xx catalog & dynamic `NamiGPUCaps` handshake |
@@ -67,7 +67,6 @@ As of 27 December 2026 (verified on the `redfin` / SM7250 reference hardware). L
 
 ### Open work
 
-- **Drop-in kext prelinker & installer bundling pipeline** ([SYS-29](tasks/SYS-29.md))
 - **Camera capture & Venus video decode userland packaging/polish** ([SYS-04](tasks/SYS-04.md))
 - **NFC userland (`nfcd` / CoreNFC)** ([SYS-06](tasks/SYS-06.md))
 - **Bluetooth A2DP glitch fixes & HFP/BLE polish** ([SYS-07](tasks/SYS-07.md))
@@ -143,12 +142,14 @@ Every NamiOS hardware driver sits behind a versioned `core/nami_*.h` ops table (
 (`call: 0, kpi: 0` checked by [`tools/layer-audit.py`](tools/layer-audit.py)), and degrades gracefully if its hardware is
 absent.
 
-- **Today:** author kext-ready drivers under `xnu/src/bsd/dev/nami/{qcom,periph}/` with `NAMI_OPS_INIT` +
-  `NAMI_STARTUP_ENTRY` (compiled into `kernel.development.nami`, or verified as standalone `ld64 -kext` Mach-O objects).
-- **Drop-in kext prelinker & installer pipeline ([SYS-29](tasks/SYS-29.md)):** assemble a ready-to-boot image and TWRP
-  ZIP directly inside [`installer/`](installer/README.md) from an official **NamiOS generic shim + generic base kernel
-  release**, **user-dropped `.kext` driver packs**, a `device.toml`, and a user-supplied **Apple IPSW + device firmware**
-  — without compiling XNU.
+- **Standalone kext compilation (`tools/mk-nami-kext.py`):** build drivers under `xnu/src/bsd/dev/nami/{qcom,periph}/`
+  (or out-of-tree against `nami-kext-sdk`) into standard ARM64 relocatable Mach-O `.kext` binaries (`ld64 -kext`) with
+  `NAMI_KEXT_META`, `NAMI_OPS_INIT`, and `NAMI_STARTUP_ENTRY`.
+- **Drop-in kext prelinker & installer pipeline (`SYS-29`):** prelink and bundle standalone `.kext` binaries onto a
+  generic base kernel via `tools/nami-kext-link.py` / `tools/mkpayload.py --kext` — or directly inside
+  [`installer/`](installer/README.md) (`--kexts DIR` CLI & Web UI drop-zone) alongside a generic NamiOS shim/kernel
+  release, `device.toml`, and your own Apple IPSW + device firmware, with zero XNU compilation and zero boot-time hit
+  (verified live on Pixel 5 at 90 Hz with standalone `nami_panel_s6e3hc2.kext`).
 
 Full guide & ABI/release checklist: **[docs/building-and-releasing-kexts.md](docs/building-and-releasing-kexts.md)**.
 
@@ -181,7 +182,7 @@ More technical detail is in [docs/namios-architecture.md](docs/namios-architectu
 | [`phone/`](phone) | Audio HAL, Bluetooth, `NamiHaptics.dylib`, `NamiFPS.dylib`, `namictl`, `namifpcd`, iOS 27 shims, on-device tools |
 | [`devices/`](devices) | Declarative device packs (`redfin` reference + experimental FDT-first starters: `bramble`, `barbet`, `sunfish`, `flame`) |
 | [`installer/`](installer/README.md) | Device-pack-driven local installer (Web UI + CLI) to package TWRP-flashable ZIPs from your own IPSW/firmware |
-| [`tools/`](tools) | Board schema generator (`gen-board.py`), `layer-audit.py`, `check-nami-abi.py`, `qemu-smoke.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
+| [`tools/`](tools) | `mk-nami-kext.py`, `nami-kext-link.py`, `gen-board.py`, `layer-audit.py`, `check-nami-abi.py`, `qemu-smoke.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
 | [`state/`](state/README.md) | Tracked device manifest |
 | [`tasks/`](tasks/INDEX.md) | Active tasks (`tasks/`) and archived completed tasks (`tasks/archive/`) |
 | [`docs/`](docs/README.md) | [Architecture](docs/namios-architecture.md), [Porting guide](docs/porting-to-your-device.md), [Kext guide](docs/building-and-releasing-kexts.md), [learnings](docs/learnings/INDEX.md) |

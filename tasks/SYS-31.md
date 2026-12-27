@@ -116,3 +116,4 @@ To finish the end-to-end **Hackintosh-style drop-in kext & community release loo
 - Never flash the boot slot, push to GitHub, or publish a GitHub Release without explicit owner approval.
 
 ## Result log
+- 2026-12-27 17:11 SYS-31/antigravity [r27-sys29-2 (8BAF278E)]: Started SYS-31; read learnings kernel L14-L22 (L22 W^X arm_vm_physmap_init, L17 early FDT resolvers, L19 ABI headers), build L12-L14 (L12 post-SYS-13 base, L13 NAMI_NO_DRIVERS xnu-slot-0 overwrite, L14 flat .o dir), tooling L71-L73 (L71 MKPAYLOAD_DIR, L72 QEMU -display none, L73 host kext prelinker). Audited 55 config_nami_drivers files (40 qcom, 11 periph, 4 C++ IOKit) and spotted NAMI_KEXT_MAX_XNU_INIT=256 vs ~435 STARTUP/SYSCTL/LCK declarations plus unconditional NAMI_KEXT_META in nami_panel_s6e3hc2.c. Next: test-compile C++ IOKit + qcom/periph objects and inspect relocations, symbols, and sections.

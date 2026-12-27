@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | GPU-49/claude |
 | Branch | `task/GPU-49` (worktree `~/wt27/GPU-49`): fixes for `B9`-`B27` written 2026-12-25, merged with NamiOS `main` 2026-12-27 (`64f92c06`), `HM_HEAP_REUSE` added (`08ea0b5b`) |
 | Priority | tier 1 of 4 |
 | Value / complexity | 5/5 (closes 6 Critical runtime deadlocks/UAFs/double-close/compute-corruption bugs plus High/Medium plugin & runtime correctness bugs across `NamiMetal.bundle`) / 4/5 |
@@ -109,3 +109,4 @@ Fix every Critical and High memory-safety, deadlock, handle-lifetime, and correc
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Bugs `B9`–`B24`, `B26`–`B27`; `B9`–`B11` downgraded to High and `B12`/`B17-upstream` to Low per `#25`).
 - 2026-12-27 (GPU-49/claude): branch merged with NamiOS `main`, first build fixes, `HM_HEAP_REUSE`, davinci items and the lock-screen clock note added.
+- 2026-12-27 01:23 GPU-49/claude [r27-gpu57-1 (8CA14EF0)]: Read learnings hmetal L40 L66 L82, ios16/hmetal L5, ios16/gmem L2. Done: the uncommitted work of 2026-12-25 on task/GPU-48, -49, -50 is committed and merged with NamiOS main (e9e019ca, 64f92c06, cdde3240); host tests pass on all three (49: 505 core, 18 transport, 251 e2e); NamiMetal.bundle of task/GPU-49 08ea0b5b builds with Mesa. HM_HEAP_REUSE added (off in backboardd). Task files carry the davinci port's items. Next: A/B of HM_HEAP_REUSE in backboardd on the phone once GPU-57 releases its lease; nothing of this has run on the phone.

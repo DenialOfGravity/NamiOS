@@ -122,7 +122,14 @@ python3 tools/qemu-smoke.py
    ```
 3. Start minimal (`-v` on cmdline so the shim renders its log to the framebuffer, or capture `SWEETSHL` + `NAMIFDT`
    once USB Ethernet `ue0` comes up).
-4. Bring up subsystems in order:
+4. When it stops, restarts or stays black, ask the phone why. Go to fastboot mode and run this before the next boot:
+   ```bash
+   NAMI_DEVICE=<codename> ./installer/ios27-installer report --recovery <your-twrp>.img
+   ```
+   The file it writes says how far the boot got, with private data removed
+   ([what it reads](../installer/README.md#when-a-boot-fails)). If no log was found, the shim could not use the storage:
+   build it with `SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG"`, which keeps its log on the screen, page by page.
+5. Bring up subsystems in order:
    1. **Early boot & console / USB Ethernet (`ue0`)**: verify `nami.fdt.present=1`, `nami.board.source`, CPU topology
       (`nami.sched.cpu_topology`), and `nami.sec.hw_pac`.
    2. **Block storage (`core/nami_blkdev.h`)**: UFS (`qcom/sweet_ufs.c`) works on Qualcomm UFS hosts via FDT; other

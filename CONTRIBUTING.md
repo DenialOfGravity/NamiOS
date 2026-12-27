@@ -19,6 +19,10 @@ Keep each PR focused on **one** of these clean scopes:
 | **B. Pluggable Driver / Kext / Catalog Entry** | A panel driver (`periph/nami_panel_*.c`), peripheral IC driver, IPA version row (`qcom/nami_ipa.c`), Adreno `ChipInfo` row (`metal/include/hakios-metal/a6xx_compute.hpp`), or non-Qualcomm backend behind `core/nami_*.h` | [Building, Creating & Releasing Kexts](docs/building-and-releasing-kexts.md) |
 | **C. Generic Core / Shim / Installer / Tooling Fix** | Improvements to `core/`, `osfmk/platform/nami/`, `shim/`, `installer/`, or `tools/` that work across all devices without breaking existing packs | [NamiOS Architecture](docs/namios-architecture.md) |
 
+If NamiOS does not start on your phone, open an issue with the file that
+[`ios27-installer report`](installer/README.md#when-a-boot-fails) writes. It says how far the boot got, and has serial numbers
+and other private data removed.
+
 ---
 
 ## 2. Non-negotiable standards (enforced by audits)

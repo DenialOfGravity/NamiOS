@@ -50,7 +50,7 @@ SSH_HOST = "192.168.7.2"
 
 @dataclass
 class Log:
-    kind: str           # "shim", "kernel" or "panic"
+    kind: str           # "shim", "kernel", "panic" or "rescue"
     origin: str         # where it was found, for the reader
     text: str
 
@@ -105,7 +105,7 @@ def parse_tail(data: bytes, origin: str) -> list[Log]:
     if raw[:8] in RESCUE_MAGIC:
         _, size = struct.unpack_from("<QI", raw, 8)
         if 0 < size <= (RESCUE_BLOCKS - 1) * BLOCK:
-            logs.append(Log("kernel", f"{origin}: kernel log rescued from RAM", _text(raw[BLOCK : BLOCK + size])))
+            logs.append(Log("rescue", f"{origin}: kernel log rescued from RAM", _text(raw[BLOCK : BLOCK + size])))
     return logs
 
 
@@ -399,6 +399,7 @@ class Boot:
     lines: list[str] = field(default_factory=list)      # the kernel's, with the last lines before a crash added
     stages: list[tuple[str, bool, str]] = field(default_factory=list)
     earlier: Log | None = None                          # a kernel log of some boot before this one
+    from_previous: bool = False                         # the kernel log is that of the attempt just before the shim's
     panic: list[str] = field(default_factory=list)
     drivers_started: list[str] = field(default_factory=list)
     verdict: str = ""
@@ -440,6 +441,11 @@ def assemble(ev: Evidence) -> Boot:
         if same or (same is None and (one_file or ev.running)):
             b.kernel = lg
             break
+    if b.kernel is None:
+        # Before it starts a kernel, the shim copies what the last one left in RAM: the attempt before the shim's own log.
+        rescue = next((lg for lg in ev.logs if lg.kind == "rescue"), None)
+        if rescue and (b.shim is None or "ramlog: rescued" in b.shim.text):
+            b.kernel, b.from_previous = rescue, b.shim is not None
     if b.kernel is None:
         b.earlier = next(iter(kernels + crashes), None)
     else:
@@ -589,6 +595,8 @@ def render(ev: Evidence, b: Boot, screen: str = "") -> str:
     if b.kernel:
         out.append(f"- Kernel log used: {b.kernel.origin}. {len([s for s in b.lines if s.strip()]) - len(kept)} lines were left "
                    "out because they are not known to be free of private data.")
+    if b.from_previous:
+        out.append("- That kernel log is from the attempt before the last one: the last one's never reached the storage.")
     if b.earlier:
         out.append(f"- {b.earlier.origin}: from an earlier boot, so it was not used.")
     out.append("")

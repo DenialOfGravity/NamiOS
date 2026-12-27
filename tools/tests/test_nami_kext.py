@@ -641,12 +641,12 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.skipTest("XNU cross-toolchain not installed")
         if not DEFAULT_NODRIVERS_KERNEL.is_file():
             self.skipTest("NAMI_NO_DRIVERS=1 base kernel not built locally")
-        xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4] / "build"
-        if not xnu_build.is_dir():
-            self.skipTest("NAMI_NO_DRIVERS=1 build headers not present")
+        xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
+        if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
+            self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
 
         # Skip if the local NAMI_NO_DRIVERS kernel predates SYS-34 core ops exports.
-        ksyms = nkl.read_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
         if "_nami_audio_register_amp" not in ksyms:
             self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
 

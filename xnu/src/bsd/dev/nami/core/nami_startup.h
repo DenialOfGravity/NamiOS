@@ -52,6 +52,34 @@ _Static_assert(sizeof(struct nami_startup_entry) == 32, "nami_startup_entry must
 
 void nami_startup_run(void);
 
+#define NAMI_ROOTDEV_SEGMENT "__DATA_CONST"
+#define NAMI_ROOTDEV_SECTION "__nami_rootdev"
+
+struct nami_rootdev_entry {
+	const char *name;
+	int       (*open)(int *dev_out);
+	uint64_t    pad[2];
+} __attribute__((aligned(32)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_rootdev_entry) == 32, "nami_rootdev_entry must be 32 bytes");
+#else
+_Static_assert(sizeof(struct nami_rootdev_entry) == 32, "nami_rootdev_entry must be 32 bytes");
+#endif
+
+#define NAMI_ROOTDEV_ENTRY(name_v, fn_v) \
+	static const struct nami_rootdev_entry \
+	__PLACE_IN_SECTION(NAMI_ROOTDEV_SEGMENT "," NAMI_ROOTDEV_SECTION) \
+	__attribute__((aligned(32))) \
+	__nami_rootdev_entry_ ## fn_v = { \
+		.name = (name_v), \
+		.open = (fn_v), \
+		.pad  = { 0, 0 }, \
+	}
+
+/* Returns 0 on success, ENOENT if no registered rootdev matches rd_name, or driver errno. */
+int nami_rootdev_open(const char *rd_name, int *dev_out);
+
 #ifdef __cplusplus
 }
 #endif

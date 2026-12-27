@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-41` (worktree `~/wt27/SYS-41`) |
 | Priority | - |
@@ -33,4 +33,4 @@ verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
 ## Stop and report if
 
 ## Result log
-
+- 2026-12-28 00:58 SYS-41/antigravity [r27-sys40-1 (2699075C)]: merged: task/SYS-41 (15e94021). host-only (zero xnu/src edits): (1) tools/mkpayload.py parses 64-bit Mach-O LC_SYMTAB directly in pure Python to populate _sweet_log_ring/_sweet_log_total ramlog VAs (dropping no-op nm stubs in mkimage.py and installer/builder.py; verified against task_SYS-07-bfb84fe864 and 4/4 test_mkpayload_ramlog.py); also generalized --gpufw beyond redfin's 4 filenames; (2) tools/fdt-to-device.py generates validated devices/<codename>/{device.toml,kexts.toml,device.conf,pull-soc.sh} from a pulled Linux DTB (3/3 test_fdt_to_device.py covering SM8250 3-cluster E/M/P and SM7250 split-memory/17-kext registry checks); (3) installer/ adds --device everywhere, --bringup zero-proprietary RAM-boot mode, --dtb for Android boot header v2, and expected_device guards across probe/pull/flash/report (70/70 pytest, 62/62 tools/tests, validate-repo, tools-doc, gen-board, layer-audit, check-nami-abi, build-device-kexts --all-devices --check-sync all pass).

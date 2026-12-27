@@ -22,7 +22,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [TEL-07](TEL-07.md) | Wi-Fi calling: give the modem's own IMS the phone's Wi-Fi | unassigned | tier 3 of 4 | 3/5 (calls where there is Wi-Fi but no mobile signal) / 5/5 (guess: a packet forwarder between the modem and Wi-Fi, IPsec perhaps) | light for steps 1-3, medium after that | yes: SIM PIN, airplane mode with Wi-Fi on, test calls | TEL-06 (VoLTE, merged 2026-12-25) |
 | [TEL-09](TEL-09.md) | Enable cellular IPv6 on pdp_ip0 and stage Dual-SIM / eSIM (P2 eUICC + P1 DSDS) bring-up | unassigned | tier 3 of 4 | 4/5 (unlocks native IPv6 / IPv4v6 / CLAT46 cellular data on `pdp_ip0` with a small kernel patch, and lays out the staged roadmap for P2 eSIM and P1+P2 DSDS) / 2/5 for Part A (IPv6), 4/5 for Part B (Dual-SIM/eSIM) | light for Part A (1 `pa27 cycle` RAM boot, `ifconfig pdp_ip0` + IPv6 curl/ping over cellular with Wi-Fi off); heavy for Part B (SIM/eSIM provisioning, QMI_NAS muxing) | yes (SIM PIN unlock + cellular IPv6 check with Wi-Fi off; eSIM profile / Dual-SIM testing if Part B is pursued) | TEL-02 (done), TEL-03 (done); **shares `sweet_ipa.c:1510` IPv6 TX fix with `TEL-07`** |
 
-## todo (13)
+## todo (12)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -36,11 +36,10 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [GPU-54](GPU-54.md) | Kernel 4-ring GPU priority, cross-process MTLSharedEvent, idle BO reclaim, L3/thermal balance, and HM_SHOWN expansion (G1.3, G1.4, G4.1-G4.4, Perf #11, #13) | unassigned | tier 3 of 4 | 4/5 (isolates foreground apps from background GPU jobs across 4 A620 rings, adds real GPU-ring cross-process `MTLSharedEvent` sync, reclaims idle daemon GPU memory, adds per-PID hang tracking, balances L3/GPU thermals, and brings Camera/daemons into `HM_SHOWN`) / 4/5 | heavy (multiple `pa27 cycle` RAM boots, 4-ring preemption & hang stress tests, cross-process event tests, memory/thermal soaks, Camera/daemon jetsam checks) | optional (hands-on Camera / thermal feel check if `Camera` `HM_SHOWN` or thermal policy changes) | `GPU-48` (kernel GPU locking & coherency fixes); coordinate `Camera`/`cameracaptured` `HM_SHOWN` with `SYS-04` |
 | [GPU-55](GPU-55.md) | Advanced 3D and Metal 3/4 parity roadmap (VFTs, nested argbufs, BinaryArchive, ResidencySet, ICBs, Metal 4) | unassigned | tier 3 of 4 | 4/5 (closes remaining CoreImage 90-fn uber shader, MetalFX, CoreRE GPU-driven mesh, VFX, WebGPU, and Metal 4 API gaps feasible on Adreno 620) / 5/5 | medium (host tests + `ir3sweep` coverage gates first, then staged `hm3dtest` + framework/app verification on device) | no (staged sub-milestones; ask for hands-on check only when unlocking major visual features) | `GPU-50` (AIR->NIR compiler fixes), `GPU-53` (capability/format/MSAA baseline) |
 | [USR-17](USR-17.md) | Boot-stability follow-ups — early query_displays race, boot widget watchdog kills, and post-KRN-15 silent-death verification | unassigned | tier 3 of 4 | 3/5 (cleans up early-boot `chronod`/`replicatord`/`contextstored` `SIGABRT`s and widget watchdog kills so widgets load cleanly on the first try after boot, and closes the `PWR-25` <80 s silent-death question post-`KRN-15`) / 3/5 | medium (repeat RAM boots to verify post-`KRN-15` boot reliability + `pa27 trace` / `klog` profiling of t=40–130 s boot CPU/thermal/backboardd startup) | no (optional visual check that widgets populate on first try after boot) | KRN-15 (done), USR-12 (done), PWR-25 (done) |
-| [SYS-41](SYS-41.md) | Multi-phone porter tooling: Mach-O ramlog VAs in mkpayload, fdt-to-device generator, and multi-device installer with bring-up mode | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [SYS-42](SYS-42.md) | Extract inline NamiOS logic out of 5 large Apple XNU files to shrink base diff | unassigned | P2 | 4/5 / 3/5 | light (one live RAM-boot pass at the end to verify both 17-kext and monolithic boots) | no | nothing |
 | [SYS-43](SYS-43.md) | Standardize drivers on consolidated nami_kpi & surface ABI (v1-compatible, v2-ready) | unassigned | P2 | 4/5 / 3/5 | light (one live RAM-boot pass at the end with rebuilt 17-kext bundle) | no | SYS-42 |
 
-## done (165)
+## done (166)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -205,6 +204,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [SYS-35](SYS-35.md) | iOS build profiles: move 24C69 patch sites out of the kernel into profiles/, resolved by symbol, off when unknown | SYS-35/claude | medium | 4/5 / 3/5 | light (one RAM boot) | no | nothing |
 | [SYS-36](SYS-36.md) | namios report: one command that explains a failed first boot, private data removed | unassigned | - | 4/5 (outside contributors can say why a boot failed) / 3/5 | light (three RAM boots, TWRP from RAM) | no | nothing |
 | [SYS-37](SYS-37.md) | split the public contributor rules from the owner's own workflow in AGENTS.md | unassigned | - | 3/5 / 2/5 | none | no | nothing |
+| [SYS-41](SYS-41.md) | Multi-phone porter tooling: Mach-O ramlog VAs in mkpayload, fdt-to-device generator, and multi-device installer with bring-up mode | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [TEL-05](archive/TEL-05.md) | Bring modem online out of mode 5 (shutting-down) when CommCenter skips DMS SetOperatingMode(0) | TEL-05/antigravity | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [USB-02](archive/USB-02.md) | USB networking on a normal start from the flashed slot | USB-02/claude | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [USR-06](archive/USR-06.md) | Fix Safari com.apple.WebKit.GPU SIGABRT ('a problem occurred') | USR-06/antigravity | - | ?/5 / ?/5 | none / light / heavy | no | nothing |

@@ -242,8 +242,8 @@ devote(uint32_t block)
 
 /* ---- the speaker TDM pins: LPI GPIO 6-9 ---------------------------------------------------------------- */
 
-#define LPI_PA                  0x033c0000u
-#define LPI_FIRST               6               /* map gpio6..gpio9 only: 0x033c6000-0x033c9fff */
+#include <pexpert/arm64/nami_board.h>
+#define LPI_FIRST               6               /* map gpio6..gpio9 only */
 #define LPI_COUNT               4
 #define LPI_VAL(n)              (0x1000u * ((n) - LPI_FIRST))           /* [1:0] pull [5:2] func [8:6] drive [9] out value */
 #define LPI_DIR(n)              (0x1000u * ((n) - LPI_FIRST) + 4)       /* bit 1: output enabled */
@@ -264,10 +264,18 @@ pins_on(void)
 		SAY("the LPASS votes were not both granted: the LPI pins are NOT touched (an access would abort)\n");
 		return false;
 	}
-	if (lpi == 0) {
-		lpi = ml_io_map(LPI_PA + 0x1000u * LPI_FIRST, 0x1000u * LPI_COUNT);
+	uint64_t lpi_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_LPI_TLMM, &lpi_pa)) {
+		SAY("missing lpi_tlmm board address, skipping\n");
+		return false;
 	}
-	SAY("about to read the LPI pins gpio6-9 at %#x (after the votes)\n", LPI_PA + 0x1000u * LPI_FIRST);
+	if (lpi == 0) {
+		lpi = ml_io_map((vm_offset_t)(lpi_pa + 0x1000ULL * LPI_FIRST), 0x1000u * LPI_COUNT);
+		if (lpi == 0) {
+			return false;
+		}
+	}
+	SAY("about to read the LPI pins gpio6-9 at %#llx (after the votes)\n", (unsigned long long)(lpi_pa + 0x1000ULL * LPI_FIRST));
 	for (unsigned i = 0; i < LPI_COUNT; i++) {
 		lpi_found_val[i] = rd(lpi + LPI_VAL(LPI_FIRST + i));
 		lpi_found_dir[i] = rd(lpi + LPI_DIR(LPI_FIRST + i));
@@ -438,7 +446,7 @@ afe_off(void)
 
 /* ---- the DSP's view of our memory: stream 0x1401 through a bank with translation off ------------------------ */
 
-#define SMMU_PA                 ((uint32_t)NAMI_SOC_APPS_SMMU)
+static uint64_t snd_smmu_pa;
 #define AUDIO_SID               0x1401u
 #define AUDIO_SID_BITS          (1ull << 32)    /* 0x1401 & 0xf (qcom,smmu-sid-mask 0xf) at bit 32 */
 #define CB_CBAR                 0x0001f000u     /* stage 1 context, stage 2 bypass (radio.c, as ABL's banks) */
@@ -479,8 +487,14 @@ smmu_on(void)
 	if (sm.on) {
 		return true;
 	}
+	if (snd_smmu_pa == 0) {
+		if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &snd_smmu_pa)) {
+			SAY("missing apps_smmu board address, skipping\n");
+			return false;
+		}
+	}
 	if (sm.g0 == 0) {
-		sm.g0 = ml_io_map(SMMU_PA, 0x1000);
+		sm.g0 = ml_io_map((vm_offset_t)snd_smmu_pa, 0x1000);
 	}
 	id0 = rd(sm.g0 + 0x20);
 	id1 = rd(sm.g0 + 0x24);
@@ -493,7 +507,7 @@ smmu_on(void)
 		return false;
 	}
 	if (sm.gr1 == 0) {
-		sm.gr1 = ml_io_map(SMMU_PA + sm.psize, 0x1000);
+		sm.gr1 = ml_io_map((vm_offset_t)(snd_smmu_pa + sm.psize), 0x1000);
 	}
 	for (uint32_t i = 0; i < nsmr && i < 256; i++) {
 		uint32_t smr = rd(sm.g0 + 0x800 + 4 * i), s2cr = rd(sm.g0 + 0xc00 + 4 * i);
@@ -517,7 +531,7 @@ smmu_on(void)
 				return true;
 			}
 			if (type == 0) {
-				vm_offset_t cbp = ml_io_map(SMMU_PA + (sm.npage + c) * sm.psize, 0x1000);
+				vm_offset_t cbp = ml_io_map((vm_offset_t)(snd_smmu_pa + (sm.npage + c) * sm.psize), 0x1000);
 				uint32_t sctlr = rd(cbp);
 
 				SAY("SMMU: ... through CB%u, SCTLR %#x\n", c, sctlr);
@@ -536,7 +550,7 @@ smmu_on(void)
 		if ((used[c / 64] & (1ull << (c % 64))) || rd(sm.gr1 + 4 * c) != 0) {
 			continue;
 		}
-		cbp = ml_io_map(SMMU_PA + (sm.npage + c) * sm.psize, 0x1000);
+		cbp = ml_io_map((vm_offset_t)(snd_smmu_pa + (sm.npage + c) * sm.psize), 0x1000);
 		if (rd(cbp) & 1) {
 			ml_io_unmap(cbp, 0x1000);
 			continue;

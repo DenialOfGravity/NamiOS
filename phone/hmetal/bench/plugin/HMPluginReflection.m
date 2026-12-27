@@ -202,7 +202,8 @@ hm_refl_descriptor(MTLDataType type)
 	NSUInteger cap = 0;
 
 	for (HakiosReflMember *m in members) {
-		cap += 1 + (m->_struct != nil ? [[m->_struct members] count] : 0);
+		const NSUInteger len = m->_array != nil ? MAX([m->_array arrayLength], (NSUInteger)1) : 1;
+		cap += 1 + (m->_struct != nil ? len * [[m->_struct members] count] : 0);
 	}
 	_isSet = YES;
 	_ids = calloc(cap + 1, sizeof(NSUInteger));
@@ -211,24 +212,40 @@ hm_refl_descriptor(MTLDataType type)
 	_lengths = calloc(cap + 1, sizeof(NSUInteger));
 	_data = calloc(cap + 1, sizeof(BOOL));
 	_setCount = 0;
+	if (_ids == NULL || _offsets == NULL || _strides == NULL || _lengths == NULL || _data == NULL) {
+		return;
+	}
 	for (HakiosReflMember *m in members) {
 		const MTLDataType element = m->_array != nil ? [m->_array elementType] : m->_dataType;
-		const NSUInteger length = m->_array != nil ? [m->_array arrayLength] : 1;
+		const NSUInteger length = m->_array != nil ? MAX([m->_array arrayLength], (NSUInteger)1) : 1;
 		BOOL inner = NO;
 
 		if (m->_struct != nil) {
-			for (HakiosReflMember *i in [m->_struct members]) inner |= hm_refl_descriptor(i->_dataType);
+			for (HakiosReflMember *i in [m->_struct members]) {
+				const MTLDataType ie = i->_array != nil ? [i->_array elementType] : i->_dataType;
+				inner |= hm_refl_descriptor(ie);
+			}
 		}
 		if (inner) {
+			NSUInteger idSpan = 0;
 			for (HakiosReflMember *i in [m->_struct members]) {
-				const BOOL descriptor = hm_refl_descriptor(i->_dataType);
+				idSpan += i->_array != nil ? MAX([i->_array arrayLength], (NSUInteger)1) : 1;
+			}
+			if (idSpan == 0) idSpan = 1;
+			const NSUInteger elemStride = m->_array != nil ? [m->_array stride] : m->_size;
+			for (NSUInteger e = 0; e < length; e++) {
+				for (HakiosReflMember *i in [m->_struct members]) {
+					const MTLDataType ie = i->_array != nil ? [i->_array elementType] : i->_dataType;
+					const NSUInteger ilen = i->_array != nil ? MAX([i->_array arrayLength], (NSUInteger)1) : 1;
+					const BOOL descriptor = hm_refl_descriptor(ie);
 
-				_ids[_setCount] = i->_argumentIndex;
-				_offsets[_setCount] = m->_offset + i->_offset;
-				_strides[_setCount] = descriptor ? 8 : i->_size;
-				_lengths[_setCount] = 1;
-				_data[_setCount] = !descriptor;
-				_setCount++;
+					_ids[_setCount] = i->_argumentIndex + e * idSpan;
+					_offsets[_setCount] = m->_offset + e * elemStride + i->_offset;
+					_strides[_setCount] = descriptor ? 8 : i->_size;
+					_lengths[_setCount] = ilen;
+					_data[_setCount] = !descriptor;
+					_setCount++;
+				}
 			}
 			continue;
 		}
@@ -350,14 +367,16 @@ hm_refl_texture(const char *name)
 		{ "depthcube", MTLTextureTypeCube, YES }, { "depthcube_array", MTLTextureTypeCubeArray, YES },
 	};
 	HakiosReflTexture *t = [[[HakiosReflTexture alloc] init] autorelease];
-	const char *lt = name != NULL ? strchr(name, '<') : NULL;
-	const size_t head = lt != NULL ? (size_t)(lt - name) : (name != NULL ? strlen(name) : 0);
+	const char *lt;
+	size_t head;
 
 	t->_textureType = MTLTextureType2D;
 	t->_textureDataType = MTLDataTypeFloat;
 	t->_access = MTLArgumentAccessReadOnly;
 	if (name == NULL) return t;
 	if (strncmp(name, "metal::", 7) == 0) name += 7;
+	lt = strchr(name, '<');
+	head = lt != NULL ? (size_t)(lt - name) : strlen(name);
 	for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		if (strlen(kinds[i].name) == head && strncmp(kinds[i].name, name, head) == 0) {
 			t->_textureType = kinds[i].type;
@@ -453,11 +472,19 @@ hm_refl_members(NSArray *lines, NSUInteger *at, NSUInteger depth)
 			}
 			if (count > 0) {
 				HakiosReflArray *a = [[HakiosReflArray alloc] init];
+				NSUInteger idxStride = 1;
 
+				if (st != nil && [inner count] > 0) {
+					idxStride = 0;
+					for (HakiosReflMember *im in inner) {
+						idxStride += im->_array != nil ? MAX([im->_array arrayLength], (NSUInteger)1) : 1;
+					}
+					if (idxStride == 0) idxStride = 1;
+				}
 				a->_elementType = element;
 				a->_length = count;
 				a->_stride = size;
-				a->_indexStride = 1;
+				a->_indexStride = idxStride;
 				a->_struct = [st retain];
 				a->_texture = [tex retain];
 				a->_pointer = [ptr retain];

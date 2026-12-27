@@ -172,6 +172,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 @class HakiosMetalCommandQueue;
 @class HakiosMetalCommandBuffer;
+@class HakiosMetalHeap;
 
 /* _MTLDevice answers this one itself (it sends the source to MTLCompilerService); the SDK's headers do not say so */
 @interface _MTLDevice (HakiosMetalSource)
@@ -216,14 +217,21 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _callerLength;
 	BOOL _callerWritable;
 	BOOL _zeroCopy;
+	os_unfair_lock _syncLock;
 	int _gpuInflight;
+	BOOL _gpuDirty;
+	HakiosMetalHeap *_heap;
+	NSUInteger _heapBytes;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device existingBuffer:(hakios_metal_buffer *)buf callerBytes:(void *)bytes length:(NSUInteger)length writable:(BOOL)writable;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
+- (void)hakiosSetCountedHeap:(HakiosMetalHeap *)heap bytes:(NSUInteger)bytes;
 - (BOOL)hakiosHasCallerBytes;
+- (void)hakiosIncInflight;
 - (void)hakiosBeginUseOn:(id)commandBuffer;
 - (void)hakiosEndUse;
+- (void)hakiosCancelUse;
 - (hakios_metal_buffer *)hakiosBuffer;
 - (void *)contents;
 @end
@@ -306,7 +314,9 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 	unsigned long long _shadowFrame;   /* (redfin hmv8) hm_tr_frame() at its last refresh */
 	NSMutableArray *_shadowUsers;      /* (redfin hmv12) HM_SHADOW_WAIT: { command buffer, writer } using the copy */
 	BOOL _blitWritten;                  /* (ws-hm-alib) HM_BLIT_WB: a blit wrote this copy: a base kept, written back as a writer's */
+	pthread_mutex_t _shadowLock;        /* guards _shadowBase, _shadowBaseBytes, _shadowSeed across refresh/writeback/replaceRegion */
 	uint8_t *_shadowBase;               /* ... and, for a copy something writes, the surface's rows as the copy last took them */
+	size_t _shadowBaseBytes;
 	hakios_metal_texture *_turnedSurface; /* a framebuffer with a rotation: the surface itself, upright, that _texture is turned into */
 	uint32_t _turnGen;                  /* (redfin hmv4) the surface's write count when _texture last matched it (HM_ROTFIX) */
 	BOOL _turnGenKnown;
@@ -320,6 +330,7 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 	HakiosMetalHeap *_heap;             /* (USR-12) HM_HEAP_ALIAS: the heap whose memory it lies in (retained), nil: its own */
 	NSUInteger _heapOffset, _heapBytes;
 	BOOL _heapAliasable;                /* ... and -makeAliasable was sent: its bytes are the heap's to give again */
+	BOOL _heapResident;                 /* YES: in heap's shared memory (hakiosResident); NO: counted own allocation (hakiosCounted) */
 	BOOL _swizzled;                     /* a swizzled view: _texture is the core's, read through _swizzle */
 	MTLTextureSwizzleChannels _swizzle;
 	void (^_deallocator)(void *, NSUInteger);   /* a no-copy texture's: its caller's bytes are given back at dealloc */
@@ -346,6 +357,9 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 - (void)hakiosTurnInto:(hakios_metal_cb *)cb;
 - (void)hakiosSetTurned:(hakios_metal_texture *)surface rotation:(unsigned)rotation;
 - (void)hakiosSetHeap:(HakiosMetalHeap *)heap offset:(NSUInteger)offset bytes:(NSUInteger)bytes;   /* (USR-12) */
+- (void)hakiosSetCountedHeap:(HakiosMetalHeap *)heap bytes:(NSUInteger)bytes;
+- (NSUInteger)hakiosSliceCount;
+- (void)hakiosMarkBlitWritten;
 - (void)hakiosRefreshTurned:(hakios_metal_cb *)cb;   /* (redfin hmv4) */
 - (void)hakiosMarkTurnedCurrent;                     /* (DSP-14) */
 - (hakios_metal_texture *)hakiosSampledTexture;      /* (DSP-14) */
@@ -437,6 +451,7 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 }
 - (instancetype)initWithDevice:(id)device descriptor:(MTLHeapDescriptor *)descriptor;
 - (void)hakiosRelease:(NSUInteger)offset taken:(BOOL)taken gone:(BOOL)gone;
+- (void)hakiosReleaseCounted:(NSUInteger)bytes;
 @end
 
 /* An argument encoder (MTLArgumentEncoder) over the layout the AIR front end reads back (nir_air.h, air_argbuf): the
@@ -604,13 +619,15 @@ struct hm_standin_kind {
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
 	BOOL _committed;
+	BOOL _hmScheduled;                       /* scheduled handlers delivered (under _cbLock) */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { HakiosMetalEvent, value }: applied at completion / met before the GPU sees it */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
-	NSMutableArray *_writeBacks;             /* (ws-hm-alib) { SHADOW texture, blit? }: written back at completion, before events and handlers */
+	NSMutableArray *_writeBacks;             /* (ws-hm-alib) { SHADOW texture / buffer, blit? }: written back at completion, before events and handlers */
+	NSMutableArray *_planeWritten;           /* HakiosMetalTexture: native plane surfaces already registered for seed bump on this CB */
 	NSMutableArray *_arenas;                 /* (upstream 5c7defe71) 64 KB arenas for small constant payloads */
 	NSUInteger _arenaUsed;
 	os_unfair_lock _cbLock;                  /* (GPU-36) replaces @synchronized(self) */
@@ -640,6 +657,8 @@ struct hm_standin_kind {
 - (BOOL)hmdCompleted;      /* (ws-hm-defer) completed, without waiting for a deferred thread */
 - (void)hmdMarkSent;       /* (ws-hm-defer) */
 - (BOOL)hakiosAddWriteBack:(id)texture blit:(BOOL)blit;   /* (ws-hm-alib) HM_BLIT_WB */
+- (BOOL)hakiosTrackBufferWriteBack:(HakiosMetalBuffer *)buffer;
+- (BOOL)hakiosTrackPlaneWritten:(HakiosMetalTexture *)texture;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -716,6 +735,9 @@ struct hm_standin_kind {
 	NSUInteger _indirectOffset;
 	HakiosMetalBuffer *_vsBuffers[HM_MAX_BUFFERS];
 	HakiosMetalBuffer *_fsBuffers[HM_MAX_BUFFERS];
+	HakiosMetalBuffer *_visibilityBuffer;
+	uint32_t _vsCallerMask, _fsCallerMask;
+	BOOL _viewportsSent;
 	uint64_t _vsOffsets[HM_MAX_BUFFERS], _fsOffsets[HM_MAX_BUFFERS];
 	unsigned _vsHighest, _fsHighest;            /* one past the highest index bound, per stage */
 	HakiosMetalTexture *_fsTextures[HM_MAX_TEXTURES];         /* the fragment stage's [[texture(n)]], retained */
@@ -743,6 +765,7 @@ struct hm_standin_kind {
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture sub:(hakios_metal_cb *)sub;
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
+- (void)hakiosSetVisibilityBuffer:(HakiosMetalBuffer *)buffer;
 - (void)hakiosDrawInto:(HakiosMetalTexture *)standin insteadOf:(HakiosMetalTexture *)target key:(uint64_t)key;
 @end
 
@@ -1039,6 +1062,22 @@ void
 hmt_prewarm_note(const unsigned n[5]);
 void
 hmt_start(void);
+void
+hm_ca_forget_program(const void *program);
+void
+hm_forget_constants(const void *program);
+static inline void
+hm_program_free(hakios_metal_program *p)
+{
+	if (p == NULL) return;
+	hm_ca_forget_program(p);
+	hm_forget_constants(p);
+	hakios_metal_program_free(p);
+}
+BOOL
+hm_sample_enter(void);
+void
+hm_sample_leave(BOOL entered);
 void *
 hm_sampler(void *unused);
 void hm_fps_note_sampled(unsigned kind, unsigned origin, unsigned w, unsigned h, double bytes);

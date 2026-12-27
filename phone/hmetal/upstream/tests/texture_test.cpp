@@ -1668,3 +1668,128 @@ TEST(texture_in_a_heap_is_laid_out_as_its_own_would_be) {
     CHECK(Texture::inHeap(heap, 0, d, nullptr, &why) == nullptr);
     CHECK(has(why, "not a render target"));
 }
+
+// (GPU-49 B23) Pooled XR/YCbCr copies must invalidate cached sampledDescriptor() when swizzle changes,
+// and concurrent sampledDescriptor() calls must agree without racing.
+TEST(gpu49_b23_pooled_copy_swizzle_invalidates_sampled_descriptor) {
+    Rig r;
+    r.fake->addSurface(4901, 32, 32, 128, 0x77333072u /* 'w30r' */);
+    TextureDesc d;
+    d.format = PixelFormat::kBGR10_XR;
+    d.width = 32;
+    d.height = 32;
+    d.usage = kTextureUsageRead;
+    std::string why;
+    auto base = Texture::wrapSurface(r.gpu, 4901, d, &why);
+    CHECK(base != nullptr);
+    const uint8_t swA[4] = {4, 3, 2, 1};   // B, G, R, 1
+    const uint8_t swB[4] = {2, 2, 2, 5};   // R, R, R, A
+    auto sA = Texture::swizzled(base, swA, &why);
+    auto sB = Texture::swizzled(base, swB, &why);
+    CHECK(sA != nullptr && sB != nullptr);
+
+    a6xx::TexConst descA{};
+    {
+        auto copyA = sA->xrCopyFor(r.gpu, &why);
+        CHECK(copyA != nullptr);
+        copyA->setSwizzle(swA);
+        descA = copyA->sampledDescriptor();
+        // Drop sA so copyA is recycled into gYcPool while sampledDescReady_ == true!
+        copyA.reset();
+        sA.reset();
+    }
+    auto copyB = sB->xrCopyFor(r.gpu, &why);
+    CHECK(copyB != nullptr);
+    const a6xx::TexConst descB = copyB->sampledDescriptor();
+    CHECK(descA.dword[0] != descB.dword[0]);
+    // Concurrent sampledDescriptor() reads on a fresh texture must all return identical descriptors.
+    auto t = make(r, PixelFormat::kRGBA8Unorm, 16, 16);
+    CHECK(t != nullptr);
+    a6xx::TexConst out[4]{};
+    std::thread th[4];
+    for (int i = 0; i < 4; i++) th[i] = std::thread([&, i] { out[i] = t->sampledDescriptor(); });
+    for (auto& x : th) x.join();
+    for (int i = 1; i < 4; i++) CHECK_EQ(memcmp(&out[0], &out[i], sizeof(a6xx::TexConst)), 0);
+}
+
+// (GPU-49 B24) 3-plane P010 RGB (format 505, yc.planes == 3) decode fallback must allocate RGBA16Unorm
+// and convert 10-bit MSB-aligned YCbCr into 16-bit RGB (not 8-bit NV12 RGBA8Unorm).
+TEST(gpu49_b24_p010_rgb_format_505_decode_fallback) {
+    Rig r;
+    const uint32_t sid = 4902;
+    r.fake->addSurface(sid, 16, 16, 64, 0x78343230u /* 'x420' */, 0, 2);
+    // Fill Y plane (offset 0, rowBytes 64, 16x16) and UV plane (offset 1024, rowBytes 64, 8x8) with neutral white:
+    // video range 10-bit white: Y = 940 << 6 (60160), Cb = Cr = 512 << 6 (32768).
+    std::vector<uint8_t> surf(2048, 0);
+    for (uint32_t y = 0; y < 16; y++) {
+        auto* lr = reinterpret_cast<uint16_t*>(surf.data() + y * 64);
+        for (uint32_t x = 0; x < 16; x++) lr[x] = uint16_t(940u << 6);
+    }
+    for (uint32_t y = 0; y < 8; y++) {
+        auto* cr = reinterpret_cast<uint16_t*>(surf.data() + 1024 + y * 64);
+        for (uint32_t x = 0; x < 8; x++) { cr[2 * x] = uint16_t(512u << 6); cr[2 * x + 1] = uint16_t(512u << 6); }
+    }
+    r.fake->writeSurface(sid, 0, surf.data(), surf.size());
+
+    Texture::Ycbcr yc;
+    yc.matrix = 2;   // BT.709
+    yc.full = false;
+    yc.planes = 3;   // format 505: P010 RGB
+    yc.lumaOffset = 0;
+    yc.lumaRow = 64;
+    yc.chromaOffset = 1024;
+    yc.chromaRow = 64;
+    std::string why;
+    auto tex = Texture::wrapSurfaceYcbcr(r.gpu, sid, 16, 16, yc, &why);
+    CHECK(tex != nullptr);
+    bool decode = false;
+    uint64_t gen = 0;
+    auto copy = tex->ycbcrCopyFor(r.gpu, &decode, &gen, &why);
+    CHECK(copy != nullptr);
+    CHECK(copy->format() == PixelFormat::kRGBA16Unorm);
+    CHECK(tex->ycbcrDecodeInto(*copy));
+    const auto* px = reinterpret_cast<const uint16_t*>(copy->contents());
+    CHECK(px != nullptr);
+    if (px != nullptr) {
+        CHECK(px[0] >= 65400u);   // R ~ 1.0
+        CHECK(px[1] >= 65400u);   // G ~ 1.0
+        CHECK(px[2] >= 65400u);   // B ~ 1.0
+        CHECK_EQ(px[3], 0xFFFFu); // A = 1.0
+    }
+}
+
+// (GPU-49 B26 / B27) Texture::view preserves swizzle_ and surfaceW_/surfaceH_, decodePvrtc does not over-read
+// non-PoT dimensions, and replaceSlices/readSlices reject TILE6_3 depth arrays.
+TEST(gpu49_b26_b27_view_swizzle_pvrtc_non_pot_and_depth_slices) {
+    Rig r;
+    std::string why;
+    auto base = make(r, PixelFormat::kRGBA8Unorm, 16, 16);
+    const uint8_t sw[4] = {4, 3, 2, 1};
+    auto swz = Texture::swizzled(base, sw, &why);
+    CHECK(swz != nullptr);
+    auto v = Texture::view(swz, PixelFormat::kRGBA8Unorm, TextureType::k2D, 0, 1, 0, 1, &why);
+    CHECK(v != nullptr);
+    CHECK_EQ(v->sampledDescriptor().dword[0], swz->sampledDescriptor().dword[0]);
+
+    // Non-PoT 12x12 PVRTC4 (wb=3, hb=3 -> 9 blocks = 72 bytes): must not over-read heap buffer.
+    const uint64_t nBytes = pvrtcBytes(12, 12, 4);
+    CHECK_EQ(nBytes, 72ull);
+    std::vector<uint8_t> pv(size_t(nBytes), 0xff);
+    std::vector<uint8_t> rgba(12 * 12 * 4, 0);
+    decodePvrtc(pv.data(), 12, 12, 4, rgba.data());
+    CHECK_EQ(rgba[0], 255u);
+
+    // TILE6_3 depth 2D array must refuse linear CPU replaceSlices/readSlices.
+    TextureDesc dd;
+    dd.type = TextureType::k2DArray;
+    dd.format = PixelFormat::kDepth32Float;
+    dd.width = 16;
+    dd.height = 16;
+    dd.depth = 2;
+    dd.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto depthArr = Texture::make(r.gpu, dd, &why);
+    CHECK(depthArr != nullptr);
+    std::vector<uint8_t> scratch(16 * 16 * 4, 0);
+    CHECK(!depthArr->replaceSlices(0, 0, 0, 0, 16, 16, 1, scratch.data(), 64, 1024, &why));
+    CHECK(!depthArr->readSlices(0, 0, 0, 0, 16, 16, 1, scratch.data(), 64, 1024, &why));
+}

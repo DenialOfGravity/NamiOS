@@ -484,6 +484,79 @@ TEST(a_surface_buffer_dying_while_a_new_one_is_made_hands_its_handle_over) {
     gHandoverNew.reset();
 }
 
+namespace {
+Gpu* gB21Gpu = nullptr;
+void makeAndDropAnotherWhileDying() {
+    SurfaceInfo info;
+    std::string why;
+    auto b2 = surfaceBuffer(*gB21Gpu, 32, &info, &why);
+    CHECK(b2 != nullptr);
+    forgetSurfaceBuffer(gB21Gpu, b2);
+    b2.reset();   // B2 dies FIRST, erases gSurfaceBuffers[key], and closes kernel handle H!
+}
+}  // namespace
+
+// (GPU-49 B21) Handover where B2 is created over handle H and dies BEFORE B1 acquires gSurfaceLock:
+// B1 must still recognize ownership was revoked and disown its Bo instead of double-closing handle H.
+TEST(gpu49_b21_surface_buffer_handover_b2_dies_first_no_double_close) {
+    Rig r;
+    r.fake->addSurface(32, 64, 64, 256, 0x42475241u);
+    SurfaceInfo info;
+    std::string why;
+    auto b1 = surfaceBuffer(*r.gpu, 32, &info, &why);
+    CHECK(b1 != nullptr);
+    const uint64_t beforeHandovers = surfaceHandovers();
+    gB21Gpu = r.gpu.get();
+    forgetSurfaceBuffer(r.gpu.get(), b1);
+    gSurfaceDeleterHook = makeAndDropAnotherWhileDying;
+    b1.reset();
+    gSurfaceDeleterHook = nullptr;
+    CHECK_EQ(surfaceHandovers(), beforeHandovers + 1);
+    // Re-importing the surface afterwards must still succeed cleanly with 0 faults.
+    auto b3 = surfaceBuffer(*r.gpu, 32, &info, &why);
+    CHECK(b3 != nullptr);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->fill(*b3, 0, 4096, 0x6b));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->surfaceBytes(32)[100], 0x6b);
+}
+
+// (GPU-49 B20) Poisoned (timeout without reset) CB dropping the last shared_ptr<CommandQueue> must not UAF
+// this->lock_ / this->inFlight_ inside CommandQueue::waiter().
+TEST(gpu49_b20_poisoned_cb_waiter_teardown_no_uaf) {
+    Rig r(true, 0, false);   // async, no reset recovery -> timeout poisons the CB
+    int e = 0;
+    auto bo = r.gpu->newBo(4096, 0, &e);
+    static_cast<uint32_t*>(bo->cpu())[0] = pm4::type7(0x7f, 0) ^ (1u << 15);
+    uint32_t fence = 0;
+    CHECK_EQ(r.gpu->submit(0, *bo, 0, 1, {}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(0, fence, 1000000000), ETIMEDOUT);
+    auto b = buffer(r, 4096);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->fill(*b, 0, 4096, 0x33));
+    std::mutex m;
+    std::condition_variable cv;
+    bool ran = false;
+    cb->addCompletedHandler([&](CommandBuffer& done) {
+        CHECK(done.status() == CommandBuffer::kError);
+        // Drop the caller's last ref to CommandQueue while waiter() is about to pop inFlight_.
+        r.queue.reset();
+        std::lock_guard<std::mutex> g(m);
+        ran = true;
+        cv.notify_all();
+    });
+    cb->commit();
+    cb.reset();   // only waiter()'s inFlight_ / cb->owner_ keeps CommandQueue alive now
+    {
+        std::unique_lock<std::mutex> g(m);
+        cv.wait(g, [&] { return ran; });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(ran);
+}
+
 
 TEST(a_command_buffer_longer_than_one_indirect_buffer_runs_whole) {
     Rig r;

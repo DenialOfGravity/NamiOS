@@ -220,7 +220,7 @@ void CommandBuffer::reuseOpen(const RenderPass& pass, bool given) {
     const auto [w, h] = render::windowOf(pass);
     if (w != t.width() || h != t.height() || pass.depth != nullptr || pass.stencil != nullptr) p.refused = "a smaller window";
     open_->reuse = int32_t(reusePasses_.size());
-    if (reuseTargets_.size() < 16 && std::find(reuseTargets_.begin(), reuseTargets_.end(), p.target) == reuseTargets_.end()) reuseTargets_.push_back(p.target);
+    if (std::find(reuseTargets_.begin(), reuseTargets_.end(), p.target) == reuseTargets_.end()) reuseTargets_.push_back(p.target);
     reuseEvents_.push_back(ReuseEvent{ReuseEvent::kPass, open_->reuse, p.target});
     reusePasses_.push_back(std::move(p));
 }
@@ -393,6 +393,7 @@ void CommandBuffer::reuseClose(const std::vector<PassCullNote>& notes) {
     }
     // (a cover may be made of what a fetch before it, or its own, took from the target: only one before every fetch hides
     // what the pass began with)
+    p.fetches = fetches;
     if (fetches) p.full = p.coverFirst;
     p.keyed = p.droppable = true;
     if (!p.clear) return;
@@ -593,7 +594,9 @@ void CommandBuffer::reuseResolve() {
         }
         gStats[0]++;
         Buffer::Content& c = known(*p.target, serial);
-        const bool whole = p.clear || p.full, again = whole || p.opaque;   // (AGAIN: drawn twice it leaves what once did)
+        // (GPU-49 B26) A pass with fbRead that does not overwrite the whole target before fetching is not idempotent
+        // even with blending disabled (f(f(x)) != f(x)), so do not drop a repeat of it.
+        const bool whole = p.clear || p.full, again = whole || (p.opaque && !p.fetches);
         const bool same = again && c.key == key;
         p.before = c.id;
         if (logOn()) {

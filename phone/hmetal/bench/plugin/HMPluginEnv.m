@@ -191,13 +191,7 @@ hm_plugin_env_init(const char *progname)
 	if (name == NULL || name[0] == '\0') name = "?";
 
 	dispatch_once(&once, ^{
-		/* If m2shim already prepared this process, avoid repeating env/CA-pref/timer setup. */
-		const char *knob = getenv("HM_LUMA_KNOB");
-		if (knob != NULL && knob[0] != '\0') {
-			volatile int *p = (volatile int *)(uintptr_t)strtoull(knob, NULL, 16);
-			if (p != NULL) g_hm_luma_boost = *p;
-			return;
-		}
+		/* Note (B12): legacy HM_LUMA_KNOB raw pointer dereference removed; standalone luma-boost uses HM_ENV_ROOT/luma-boost. */
 
 		char user_cache[PATH_MAX];
 		size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, user_cache, sizeof(user_cache));

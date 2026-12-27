@@ -859,7 +859,33 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     };
     compute::Options useOpts = options;
     const bool batch = csBatchOn() && options.tail && !options.tailTimestampBit;
-    const uint32_t sharedBytes = std::max(k.sharedSize, b->sharedBytes);
+    // (GPU-49 B22b) Compute post-pack shared memory size (matching encodeAny) before comparing csLastShared_.
+    const uint32_t rawSharedBytes = std::max(k.sharedSize, b->sharedBytes);
+    uint32_t sharedBytes = rawSharedBytes;
+    if (options.packed && rawSharedBytes <= compute::kMaxSharedBytes) {
+        const uint32_t stride = compute::packedSharedStride(rawSharedBytes);
+        const uint64_t scaled = uint64_t(stride) * options.pack[0] * options.pack[1] * options.pack[2];
+        sharedBytes = scaled > UINT32_MAX ? UINT32_MAX : uint32_t(scaled);
+    }
+    // (GPU-49 B22a) Flush dirty UCHE writes to DRAM before a batched dispatch whose CP reads (indirect args or
+    // pushed ST6_CONSTANTS UBO ranges) could observe stale DRAM written by an earlier dispatch in the open batch.
+    if (csOpen_) {
+        bool cpHazard = (args != nullptr);
+        if (!cpHazard && !csWritten_.empty()) {
+            for (uint32_t ri = 0; ri < k.numUboRanges && !cpHazard; ri++) {
+                const KernelUboRange& r = k.uboRanges[ri];
+                if (k.constantDataUbo != 0 && r.block == k.constantDataUbo - 1) continue;
+                const uint32_t bufIdx = (k.uboMapped && r.block < kMaxHwUbos) ? k.uboMap[r.block] : r.block;
+                if (bufIdx < b->buffers.size() && b->buffers[bufIdx].buffer != nullptr) {
+                    const Buffer* uboBuf = b->buffers[bufIdx].buffer;
+                    if (std::find(csWritten_.begin(), csWritten_.end(), uboBuf) != csWritten_.end()) {
+                        cpHazard = true;
+                    }
+                }
+            }
+        }
+        if (cpHazard) closeCompute();
+    }
     if (batch) {
         useOpts.tail = false;
         if (csOpen_) {
@@ -933,6 +959,9 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         if (bb.buffer != nullptr) {
             const bool writes = i >= 64 || ((k.bufferWriteMask >> i) & 1ull) != 0;
             use(*bb.buffer, writes);
+            if (batch && writes && std::find(csWritten_.begin(), csWritten_.end(), bb.buffer) == csWritten_.end()) {
+                csWritten_.push_back(bb.buffer);
+            }
         }
     }
     if (scratch != nullptr) use(*scratch, true);
@@ -978,9 +1007,9 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         dr.args[4] = loc[1];
         dr.args[5] = loc[2];
         dr.name = k.name != nullptr ? k.name : "";
-        if (immediates != nullptr && k.constlen > 0) {
+        if (immediates != nullptr && k.numImmediates > 0 && k.constlen > 0) {
             const uint32_t maxB = framecap::maxConstBytes();
-            const uint32_t availB = k.constlen * 16u;
+            const uint32_t availB = std::min(k.numImmediates * 4u, k.constlen * 16u);
             const size_t nCopy = std::min(maxB, availB);
             if (nCopy > 0) {
                 const auto* p = reinterpret_cast<const uint8_t*>(immediates);
@@ -997,6 +1026,7 @@ void CommandBuffer::closeCompute() {
     csOpen_ = false;
     csLastProg_ = 0;
     csLastShared_ = 0;
+    csWritten_.clear();
     Piece ts;
     std::string why;
     if (piece(16, &ts, &why)) {

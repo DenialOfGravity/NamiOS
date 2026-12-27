@@ -343,6 +343,18 @@ public:
     // lives (nullptr after, or for an id no texture had)
     uint64_t resourceId() const { return id_; }
     static std::shared_ptr<Texture> byResourceId(uint64_t id);
+    // (GPU-49 B27) Register an alias resource ID (e.g. lazy memoryless or re-materialized purged handle ID) -> tex.
+    static void registerResourceId(uint64_t aliasId, const std::shared_ptr<Texture>& tex);
+    // (GPU-49 B23) Mutate swizzle on a recycled pooled copy while invalidating cached sampledDescriptor().
+    void setSwizzle(const uint8_t sw[4]) {
+        std::lock_guard<std::mutex> g(sampledDescLock_);
+        for (int k = 0; k < 4; k++) swizzle_[k] = sw[k];
+        sampledDescReady_.store(false, std::memory_order_release);
+    }
+    void invalidateSampledDescriptor() {
+        std::lock_guard<std::mutex> g(sampledDescLock_);
+        sampledDescReady_.store(false, std::memory_order_release);
+    }
     // -newTextureViewWithPixelFormat:...swizzle:: TEXTURE read through SWIZZLE (Metal's MTLTextureSwizzle numbers, red
     // to alpha: 0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha), over what it already reads -- the format's own swizzle
     // and any of a view it is. Sampling alone: a store is not swizzled, in Metal either. nullptr with *why for a number
@@ -499,6 +511,13 @@ public:
         std::atomic<uint64_t> state{0};
         std::mutex wb;                     // one write-back (or decode into it) at a time
         mutable std::mutex views;          // (redfin hm-int5) a smaller texture's views of it being made
+        struct SubView {
+            uint32_t width = 0, height = 0;
+            bool opaqueAlpha = false;
+            std::shared_ptr<Texture> rt;
+            std::shared_ptr<Texture> sample;
+        };
+        mutable std::vector<SubView> subViews;   // (GPU-49 B26) owned by XrTarget under `views` (no UAF/ABA)
         bool live() const { return (state.load() & 1) != 0; }
         uint64_t drew() {                  // a draw into it: GEN + 1 and LIVE; the new state
             uint64_t old = state.load(), now;
@@ -622,6 +641,7 @@ private:
     uint8_t swizzle_[4] = {2, 3, 4, 5};   // Metal's numbers (swizzled): the identity unless a swizzled view
     uint32_t swizzleWord(uint32_t dword0) const;   // TEX_CONST_0 with this texture's swizzle over the format's
     uint64_t id_ = 0;
+    uint64_t aliasId_ = 0;   // (GPU-49 B27) optional alias resource ID in gTextures
     static std::shared_ptr<Texture> adopt(Texture* t);   // every Texture is made through this: its id, and the registry
     SurfacePlane chroma_{0, 0};   // a two-plane format's second plane, in the buffer
     bool overBuffer_ = false;     // made by overBuffer: its rows a Buffer's, which the CPU writes as it likes
@@ -651,8 +671,6 @@ private:
     // (redfin hm-int5) W x H of the rows from the texture's start (a companion's whole surface, not the texture's size)
     void xrDecodeRect(uint8_t* out, uint64_t outPitch, uint32_t w, uint32_t h) const;
     uint32_t surfaceW_ = 0, surfaceH_ = 0;   // (redfin hm-int5) wrapSurface's: the IOSurface's own size (0: not a surface)
-    mutable std::shared_ptr<Texture> xrRtView_, xrSampleView_;   // (redfin hm-int5) this texture's region of a larger companion
-    mutable const XrTarget* xrViewsOf_ = nullptr;
     mutable std::atomic<bool> xrSaid_{false};   // (redfin hm-int5) HM_XR_TRACE: said once a texture
     void xrCompanionSize(uint32_t* w, uint32_t* h) const;
     void xrTrace(const XrTarget& t, bool load) const;   // the rows decoded as RGBA16Float texels
@@ -677,6 +695,7 @@ private:
     mutable std::mutex lrzLock_;
     mutable std::shared_ptr<Buffer> lrzBuf_;
     mutable uint32_t lrzPitch_ = 0, lrzHeight_ = 0;
+    mutable std::mutex sampledDescLock_;                  // (GPU-49 B23) guards sampledDesc_ init & swizzle invalidation
     mutable std::atomic<bool> sampledDescReady_{false};   // (GPU-34) cached sampledDescriptor()
     mutable a6xx::TexConst sampledDesc_{};
     uint64_t ubwcOffset_ = 0;

@@ -3,7 +3,6 @@
 # decision: add it by hand with a "# why" behind it.
 
 # call
-call core/sweet_poke _sweet_gpu_irq_cmd (sweet_gpu)
 
 # kpi
 kpi periph/sweet_charger _sysctl_io_number

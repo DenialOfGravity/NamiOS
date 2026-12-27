@@ -610,7 +610,7 @@ path	xnu/src/bsd/dev/sweet_cs35l41.c	xnu/src/bsd/dev/nami/periph/sweet_cs35l41.c
 path	xnu/src/bsd/dev/sweet_dsc.c	xnu/src/bsd/dev/nami/core/sweet_dsc.c
 path	xnu/src/bsd/dev/sweet_efs.c	xnu/src/bsd/dev/nami/qcom/sweet_efs.c
 path	xnu/src/bsd/dev/sweet_exec_inject.c	xnu/src/bsd/dev/nami/core/sweet_exec_inject.c
-path	xnu/src/bsd/dev/sweet_fb_sysctl.c	xnu/src/bsd/dev/nami/core/sweet_fb_sysctl.c
+path	xnu/src/bsd/dev/sweet_fb_sysctl.c	xnu/src/bsd/dev/nami/qcom/sweet_fb_sysctl.c
 path	xnu/src/bsd/dev/sweet_files.c	xnu/src/bsd/dev/nami/core/sweet_files.c
 path	xnu/src/bsd/dev/sweet_flags.c	xnu/src/bsd/dev/nami/core/sweet_flags.c
 path	xnu/src/bsd/dev/sweet_fpc.c	xnu/src/bsd/dev/nami/periph/sweet_fpc.c
@@ -677,7 +677,7 @@ path	xnu/src/iokit/Kernel/arm/SweetABP.cpp	xnu/src/iokit/Kernel/arm/nami/SweetAB
 path	xnu/src/iokit/Kernel/arm/SweetACM.cpp	xnu/src/iokit/Kernel/arm/nami/SweetACM.cpp
 path	xnu/src/iokit/Kernel/arm/SweetACMGCM.h	xnu/src/iokit/Kernel/arm/nami/SweetACMGCM.h
 path	xnu/src/iokit/Kernel/arm/SweetAMFI.cpp	xnu/src/iokit/Kernel/arm/nami/SweetAMFI.cpp
-path	xnu/src/iokit/Kernel/arm/SweetAccelerator.cpp	xnu/src/iokit/Kernel/arm/nami/SweetAccelerator.cpp
+path	xnu/src/iokit/Kernel/arm/SweetAccelerator.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/SweetAccelerator.cpp
 path	xnu/src/iokit/Kernel/arm/SweetAudio2.cpp	xnu/src/iokit/Kernel/arm/nami/SweetAudio2.cpp
 path	xnu/src/iokit/Kernel/arm/SweetBTNub.cpp	xnu/src/iokit/Kernel/arm/nami/SweetBTNub.cpp
 path	xnu/src/iokit/Kernel/arm/SweetBattery.cpp	xnu/src/iokit/Kernel/arm/nami/SweetBattery.cpp
@@ -685,13 +685,13 @@ path	xnu/src/iokit/Kernel/arm/SweetBatteryModel.h	xnu/src/iokit/Kernel/arm/nami/
 path	xnu/src/iokit/Kernel/arm/SweetBatteryPack.cpp	xnu/src/iokit/Kernel/arm/nami/SweetBatteryPack.cpp
 path	xnu/src/iokit/Kernel/arm/SweetBatteryPack.h	xnu/src/iokit/Kernel/arm/nami/SweetBatteryPack.h
 path	xnu/src/iokit/Kernel/arm/SweetCPU.cpp	xnu/src/iokit/Kernel/arm/nami/SweetCPU.cpp
-path	xnu/src/iokit/Kernel/arm/SweetDisplayMask.h	xnu/src/iokit/Kernel/arm/nami/SweetDisplayMask.h
+path	xnu/src/iokit/Kernel/arm/SweetDisplayMask.h	xnu/src/iokit/Kernel/arm/nami/qcom/SweetDisplayMask.h
 path	xnu/src/iokit/Kernel/arm/SweetEntitlements.cpp	xnu/src/iokit/Kernel/arm/nami/SweetEntitlements.cpp
 path	xnu/src/iokit/Kernel/arm/SweetFPKext.cpp	xnu/src/iokit/Kernel/arm/nami/SweetFPKext.cpp
-path	xnu/src/iokit/Kernel/arm/SweetFramebuffer.cpp	xnu/src/iokit/Kernel/arm/nami/SweetFramebuffer.cpp
-path	xnu/src/iokit/Kernel/arm/SweetGPUABI.h	xnu/src/iokit/Kernel/arm/nami/SweetGPUABI.h
+path	xnu/src/iokit/Kernel/arm/SweetFramebuffer.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/SweetFramebuffer.cpp
+path	xnu/src/iokit/Kernel/arm/SweetGPUABI.h	xnu/src/iokit/Kernel/arm/nami/qcom/SweetGPUABI.h
 path	xnu/src/iokit/Kernel/arm/SweetKeyStore.cpp	xnu/src/iokit/Kernel/arm/nami/SweetKeyStore.cpp
-path	xnu/src/iokit/Kernel/arm/SweetM2Scaler.cpp	xnu/src/iokit/Kernel/arm/nami/SweetM2Scaler.cpp
+path	xnu/src/iokit/Kernel/arm/SweetM2Scaler.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/SweetM2Scaler.cpp
 path	xnu/src/iokit/Kernel/arm/SweetMesa.cpp	xnu/src/iokit/Kernel/arm/nami/SweetMesa.cpp
 path	xnu/src/iokit/Kernel/arm/SweetNFC.cpp	xnu/src/iokit/Kernel/arm/nami/SweetNFC.cpp
 path	xnu/src/iokit/Kernel/arm/SweetPlatformExpert.cpp	xnu/src/iokit/Kernel/arm/nami/SweetPlatformExpert.cpp
@@ -699,7 +699,7 @@ path	xnu/src/iokit/Kernel/arm/SweetSurface.cpp	xnu/src/iokit/Kernel/arm/nami/Swe
 path	xnu/src/iokit/Kernel/arm/SweetSurface.h	xnu/src/iokit/Kernel/arm/nami/SweetSurface.h
 path	xnu/src/iokit/Kernel/arm/SweetSurfaceCoh.cpp	xnu/src/iokit/Kernel/arm/nami/SweetSurfaceCoh.cpp
 path	xnu/src/iokit/Kernel/arm/SweetTrace.h	xnu/src/iokit/Kernel/arm/nami/SweetTrace.h
-path	xnu/src/iokit/Kernel/arm/SweetVenus.cpp	xnu/src/iokit/Kernel/arm/nami/SweetVenus.cpp
+path	xnu/src/iokit/Kernel/arm/SweetVenus.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/SweetVenus.cpp
 path	xnu/src/iokit/Kernel/arm/SweetVideoMMU.cpp	xnu/src/iokit/Kernel/arm/nami/SweetVideoMMU.cpp
 path	xnu/src/iokit/Kernel/arm/SweetWatchdog.cpp	xnu/src/iokit/Kernel/arm/nami/SweetWatchdog.cpp
 path	xnu/src/iokit/Kernel/arm/sweet_fp_fixups.h	xnu/src/iokit/Kernel/arm/nami/sweet_fp_fixups.h

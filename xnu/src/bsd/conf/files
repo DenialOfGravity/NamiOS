@@ -134,7 +134,7 @@ bsd/dev/nami/qcom/sweet_gpool.c			standard
 bsd/dev/nami/qcom/sweet_llcc.c			standard
 bsd/dev/nami/core/sweet_mem.c			standard
 bsd/dev/nami/qcom/sweet_pmu.c			standard
-bsd/dev/nami/core/sweet_fb_sysctl.c		standard
+bsd/dev/nami/qcom/sweet_fb_sysctl.c		standard
 bsd/dev/nami/periph/sweet_sects.c			standard
 bsd/dev/nami/periph/sweet_keys.c			standard
 bsd/dev/nami/core/sweet_vfs_compat.c		standard

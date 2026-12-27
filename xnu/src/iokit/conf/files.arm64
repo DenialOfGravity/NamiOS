@@ -16,14 +16,14 @@ iokit/Kernel/arm/nami/SweetFPKext.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/SweetWatchdog.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/SweetSurface.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/SweetSurfaceCoh.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetAccelerator.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetM2Scaler.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/qcom/SweetAccelerator.cpp				optional iokitcpp
+iokit/Kernel/arm/nami/qcom/SweetM2Scaler.cpp				optional iokitcpp
 iokit/Kernel/arm/hid/SweetHID.cpp					optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDEvent.cpp					optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp				optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp			optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDResource.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetFramebuffer.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/qcom/SweetFramebuffer.cpp				optional iokitcpp
 iokit/Kernel/arm/nami/SweetBattery.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/SweetBatteryPack.cpp				optional iokitcpp
 iokit/Kernel/arm/nami/RedwoodWLAN.cpp					optional iokitcpp
@@ -35,5 +35,5 @@ iokit/Kernel/arm/nami/SweetNFC.cpp						optional iokitcpp
 iokit/Kernel/arm/nami/SweetMesa.cpp						optional iokitcpp
 iokit/Kernel/arm/nami/SweetACM.cpp						optional iokitcpp
 iokit/Kernel/arm/nami/SweetVideoMMU.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/SweetVenus.cpp						optional iokitcpp
+iokit/Kernel/arm/nami/qcom/SweetVenus.cpp					optional iokitcpp
 

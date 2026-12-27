@@ -1,12 +1,14 @@
 /*
- * redfin 1075 (P4 / M3b): cellular data interfaces pdp_ip0..pdp_ip7 and the small API the future IPA driver uses.
+ * redfin 1075 (P4 / M3b) / SYS-22: vendor-neutral cellular data interfaces pdp_ip0..pdp_ip7 and the
+ * data-plane transport API used by modem drivers (Qualcomm IPA/QMAP, USB MBIM, AT/CDC-NCM, etc.).
  *
- * Only with boot-arg sweetbb & 0x10 (RO mirror kern.sweet_bb). With the bit clear nothing here runs: no ifnet, no
- * protocol plumbers, the test sysctl refuses writes, and SweetABP's AppleIPAppender keeps 1061's accept-all answers.
+ * Enabled when nami_bb_flags() advertises NAMI_BB_DATA (or legacy boot-arg sweetbb & 0x10, or explicit
+ * sweet_pdp_enable()). When disabled nothing here runs: no ifnet, no protocol plumbers, the test sysctl
+ * refuses writes, and SweetABP's AppleIPAppender keeps 1061's accept-all answers.
  *
  * pdp_ipN: plain BSD ifnets (legacy model, no nexus), name "pdp_ip", unit N, IFT_CELLULAR / IFNET_FAMILY_CELLULAR,
  * IFF_POINTOPOINT|IFF_MULTICAST|IFF_NOARP, raw IP (no link header; demux by the IP version nibble), MTU
- * kern.sweet_pdp_mtu (1492). IPv4/IPv6 attach through protocol plumbers for IFNET_FAMILY_CELLULAR (only our units).
+ * nami.net.pdp_mtu (1492). IPv4/IPv6 attach through protocol plumbers for IFNET_FAMILY_CELLULAR (only our units).
  * CommCenter finds them by BSD name only (research/cc/P4-u2-classes.md Q2); ioctls such as SIOCGIFAFLAG_IN6,
  * SIOCGIFNAT64PREFIX and SIOCGIFCLAT46ADDR are answered by the stack (in6_control), never by this driver.
  * Created once, at the first SweetABP publish; never detached (no detach path to get wrong). Link (IFF_RUNNING +
@@ -18,8 +20,8 @@
  *                                                     Until a hook is set, output frees the packet and counts a drop.
  *   sweet_pdp_link(unit, up)                          link state.
  *   sweet_pdp_block(index, on)                        AppleIPAppender blockPDPTraffic: output dropped while set.
- * Sysctls: kern.sweet_pdp_mux (RW string, 8 mux ids, default unit + 1), kern.sweet_pdp_mtu (RW int),
- * kern.sweet_pdp_stats (RO string), kern.sweet_pdp_test (RW int: N = loopback self-test on pdp_ipN, -1 = off; 1089: 8 or 255 = off too).
+ * Sysctls: nami.net.pdp_mux (RW string, 8 bearer/mux channel ids, default unit + 1), nami.net.pdp_mtu (RW int),
+ * nami.net.pdp_stats (RO string), nami.net.pdp_test (RW int: N = loopback self-test on pdp_ipN, -1 = off; 8 or 255 = off).
  * Self-test: unit N's link goes up and its output answers IPv4 ICMP echo requests with echo replies through
  * sweet_pdp_input, so `ifconfig pdp_ipN 10.99.0.1 10.99.0.2 up; ping 10.99.0.2` proves the ifnet path end to end.
  * Turning it off gives the unit back to the registered hook and the link state it had before.
@@ -79,12 +81,18 @@ static LCK_MTX_DECLARE(pdp_mtx, &pdp_grp);
 bool
 sweet_pdp_enabled(void)
 {
-	if (pdp_on < 0) {
+	if (os_atomic_load(&pdp_on, acquire) < 0) {
 		uint32_t v = 0;
 		PE_parse_boot_argn("sweetbb", &v, sizeof(v));
-		pdp_on = ((v | nami_bb_flags()) & SWEET_PDP_SBB_BIT) ? 1 : 0;
+		os_atomic_store(&pdp_on, ((v | nami_bb_flags()) & NAMI_BB_DATA) ? 1 : 0, release);
 	}
-	return pdp_on == 1;
+	return os_atomic_load(&pdp_on, acquire) == 1;
+}
+
+void
+sweet_pdp_enable(void)
+{
+	os_atomic_store(&pdp_on, 1, release);
 }
 
 static struct pdp_unit *
@@ -427,7 +435,7 @@ sweet_pdp_link(uint32_t unit, int up)
 	return 0;
 }
 
-/* 1080: the unit that carries QMAP mux id mux (-1 none) */
+/* 1080: the unit that carries bearer/mux channel id mux (-1 none) */
 int
 sweet_pdp_mux_unit(uint32_t mux)
 {
@@ -439,7 +447,7 @@ sweet_pdp_mux_unit(uint32_t mux)
 	return -1;
 }
 
-/* 1080: pdp_ip<unit> carries mux from now on (the QMI router learned CommCenter's binding); 0 ok */
+/* 1080: pdp_ip<unit> carries bearer/mux channel id mux from now on; 0 ok */
 int
 sweet_pdp_set_mux(uint32_t unit, uint32_t mux)
 {
@@ -609,7 +617,7 @@ sysctl_pdp_mux SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, pdp_mux, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_pdp_mux, "A",
-    "redfin 1075: QMAP mux id of pdp_ip0..7 (8 unique numbers 0-255, default unit + 1)");
+    "redfin 1075: bearer/mux channel id of pdp_ip0..7 (8 unique numbers 0-255, default unit + 1)");
 
 static int
 sysctl_pdp_stats SYSCTL_HANDLER_ARGS

@@ -22,6 +22,7 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include <sys/flame_wlan.h>
+#include "nami_wlan.h"
 
 void flame_wlan_init(void);
 extern bool sweet_wlan_on(void);
@@ -56,7 +57,6 @@ struct flame_wlan_bss {
 void (*flame_wlan_ready_hook)(void);
 void (*flame_wlan_rx_hook)(const uint8_t *frame, size_t length);
 void (*flame_wlan_link_hook)(bool up);
-extern void redwood_apple80211_signal(int rssi, unsigned tx_rate);       /* redfin 1051 */
 
 static LCK_GRP_DECLARE(fw_grp, "flame-wlan");
 static LCK_MTX_DECLARE(fw_lock, &fw_grp);

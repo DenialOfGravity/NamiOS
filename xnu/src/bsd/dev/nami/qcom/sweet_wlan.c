@@ -40,6 +40,7 @@
 #include <vm/vm_kern_xnu.h>
 #include "sweet_bb.h"
 #include "sweet_stall.h"    /* 1311 */
+#include "nami_wlan.h"
 #include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_block.h"
 #include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_hash.h"
 #include "nami_kpi.h"
@@ -6476,9 +6477,16 @@ static const struct nami_wlan_ap_ops sweet_wlan_ap_ops = {
 	.tx_ether     = sweet_wlan_ap_tx_ether,
 };
 
+static const struct nami_wlan_info sweet_wlan_info = {
+	.driver_version   = "nami-qcom-wlan",
+	.hardware_version = "Qualcomm WCN399x",
+	.phy_supported    = NAMI_WLAN_PHY_DEFAULT,
+};
+
 static void
 sweet_wlan_startup(void)
 {
+	nami_wlan_set_info(&sweet_wlan_info);
 	nami_wlan_ap_register(&sweet_wlan_ap_ops);
 	nami_wlan_register_ps_state(sweet_wlan_ps_state);
 	nami_sleep_register_driver(&sweet_wlan_sleep_ops);

@@ -59,9 +59,10 @@ of the same bugs. Its commits were read, not run. If code is copied, credit it i
    `HM_UBWC_MEMLESS=1` a large memoryless attachment is a compressed texture and `backboardd:HM_UBWC_ZERO=12288` zeroes it when it is made
    (`ios16/hmetal L5`). Not covered: attachments under `HM_UBWC_MIN=500x500` and formats other than 8-bit RGBA/BGRA and `RGBA16Float` (davinci's clock mask is
    `RG32Float`); those are linear and may come from `HM_RT_CACHE` with old contents. Fix only if it is ever seen.
-3. **A command buffer that waits for an event it signals itself, or that only a later buffer of its queue signals (`ac107c6d`).** `encodeWaitForEvent:` ->
-   `hakiosWaitFor:` (`metal/plugin/HMPluginResources.m`) waits without a limit on the queue's serial queue, so that queue stops for good. davinci drops a wait
-   the same buffer already satisfies and fails the buffer after 5 s otherwise. The branch does not have this yet.
+3. **A command buffer that waits for an event it signals itself, or two queues that wait for each other's signals (`ac107c6d`).** A buffer's signals are applied
+   when it completes, and `encodeWaitForEvent:` -> `hakiosWaitFor:` (`metal/plugin/HMPluginResources.m`) waits for them without a limit on the queue's
+   serial queue, so that queue stops for good. davinci drops a wait that an earlier signal of the same buffer meets, and fails the buffer when any other
+   wait encoded after a signal has not come within 5 s. The branch does not have this yet.
 4. **Blits and `replaceRegion:` into a texture with a shadow copy (`e46ab3cd`, `8d6e8c31`, `e713c4e6`).** They must refresh the shadow and write it back,
    once per buffer. The branch locks `_shadowBase` and tracks resolves (`B15`, `B17`); whether every blit path is covered is not checked.
 

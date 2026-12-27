@@ -3434,9 +3434,59 @@ struct fastrpc_alloc {
 };
 #define FASTRPC_SMMU_IDENTITY   _IOW('f', 1, struct fastrpc_smmu_identity)
 #define FASTRPC_ALLOC           _IOWR('f', 2, struct fastrpc_alloc)
-#define FASTRPC_SID_FIRST       0x1403u         /* dt: qcom,msm_fastrpc_compute_cb10-12 iommus <&apps_smmu 0x1403..0x1405 0> */
 #define FASTRPC_SIDS            3u
 #define FASTRPC_SESSION(sid)    ((sid) & 0xfu)
+static const nami_stream_id_t fastrpc_stream_ids[FASTRPC_SIDS] = {
+	NAMI_STREAM_FASTRPC_CB0, NAMI_STREAM_FASTRPC_CB1, NAMI_STREAM_FASTRPC_CB2,
+};
+static uint32_t fastrpc_sids[FASTRPC_SIDS], fastrpc_masks[FASTRPC_SIDS];
+static bool fastrpc_sids_loaded;
+
+static bool
+fastrpc_load_sids(void)
+{
+	if (fastrpc_sids_loaded) {
+		return true;
+	}
+	for (unsigned k = 0; k < FASTRPC_SIDS; k++) {
+		if (!nami_soc_stream(fastrpc_stream_ids[k], &fastrpc_sids[k], &fastrpc_masks[k])) {
+			printf("SWEET FASTRPC: missing fastrpc_cb%u board stream ID, skipping DMA\n", k);
+			return false;
+		}
+		fastrpc_sids[k] &= 0x7fffu;
+		fastrpc_masks[k] &= 0x7fffu;
+	}
+	fastrpc_sids_loaded = true;
+	return true;
+}
+
+static int
+fastrpc_find_sid(uint32_t sid)
+{
+	if (!fastrpc_load_sids()) {
+		return -1;
+	}
+	for (unsigned k = 0; k < FASTRPC_SIDS; k++) {
+		if (fastrpc_sids[k] == sid) {
+			return (int)k;
+		}
+	}
+	return -1;
+}
+
+static int
+fastrpc_find_session(uint32_t session)
+{
+	if (!fastrpc_load_sids()) {
+		return -1;
+	}
+	for (unsigned k = 0; k < FASTRPC_SIDS; k++) {
+		if (FASTRPC_SESSION(fastrpc_sids[k]) == session) {
+			return (int)k;
+		}
+	}
+	return -1;
+}
 #define FASTRPC_ANSWERS         64
 #define FASTRPC_ANSWER_MAX      64
 #define FASTRPC_POOL            32
@@ -3575,15 +3625,17 @@ fastrpc_dsp_down(const char *why)
 static int
 fastrpc_smmu_identity(uint32_t sid)
 {
-	unsigned s = sid - FASTRPC_SID_FIRST;
+	int idx = fastrpc_find_sid(sid);
 	uint32_t id0, id1, nsmr, ncb, free_smr = ~0u, cb = ~0u;
 	uint64_t used[4] = { 0 };
 	vm_offset_t page = 0;
 	int error = 0;
 
-	if (sid < FASTRPC_SID_FIRST || s >= FASTRPC_SIDS) {
-		return EINVAL;
+	if (idx < 0) {
+		return fastrpc_sids_loaded ? EINVAL : ENODEV;
 	}
+	unsigned s = (unsigned)idx;
+	uint32_t smask = fastrpc_masks[s];
 	lck_mtx_lock(&fastrpc_lock);
 	if (fastrpc.identity[s]) {
 		lck_mtx_unlock(&fastrpc_lock);
@@ -3683,7 +3735,7 @@ fastrpc_smmu_identity(uint32_t sid)
 		wr(page, 0xe0);                         /* SCTLR: fault config, M = 0 (no translation) */
 	}
 	wr(fastrpc.gr0 + 0xc00 + 4 * free_smr, cb);                     /* S2CR: translate (type 0) through it */
-	wr(fastrpc.gr0 + 0x800 + 4 * free_smr, 1u << 31 | sid);        /* SMR: valid, this stream only, last */
+	wr(fastrpc.gr0 + 0x800 + 4 * free_smr, 1u << 31 | (smask << 16) | sid);        /* SMR: valid, this stream only, last */
 	wr(fastrpc.gr0 + 0x70, 0);                                      /* sTLBGSYNC */
 	for (int i = 0; i < 1000 && (rd(fastrpc.gr0 + 0x74) & 1u); i++) {
 		sleep_us(10);
@@ -3882,9 +3934,8 @@ fastrpc_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		return ENOTCONN;
 	}
 	session = (uint32_t)(m.addr >> 32);
-	if ((m.addr != 0 || m.size != 0) && (session < FASTRPC_SESSION(FASTRPC_SID_FIRST) ||
-	    session >= FASTRPC_SESSION(FASTRPC_SID_FIRST) + FASTRPC_SIDS ||
-	    !fastrpc.identity[session - FASTRPC_SESSION(FASTRPC_SID_FIRST)] || m.size > (64u << 20))) {
+	int sidx = fastrpc_find_session(session);
+	if ((m.addr != 0 || m.size != 0) && (sidx < 0 || !fastrpc.identity[sidx] || m.size > (64u << 20))) {
 		if (fastrpc.refused++ < 8) {
 			printf("SWEET FASTRPC: a message with addr %#llx size %#llx: its session has no stream set up "
 			    "(FASTRPC_SMMU_IDENTITY first), refused\n", m.addr, m.size);
@@ -3983,7 +4034,7 @@ static const struct cdevsw fastrpc_cdevsw = {
 /* ---- KMV-03: in-kernel FastRPC reverse-tunnel & apps_std VFS listener ------------------------------- */
 
 #define KFRPC_ROOT              "/private/var/local/hexagon"
-#define KFRPC_SESS              FASTRPC_SESSION(FASTRPC_SID_FIRST)
+#define KFRPC_SESS              FASTRPC_SESSION(fastrpc_sids[0])
 #define KFRPC_PD_SENSORS        2u
 #define KFRPC_HDL_REMOTECTL     0u
 #define KFRPC_HDL_INIT          1u
@@ -5484,7 +5535,7 @@ kfrpc_thread(__unused void *param, __unused wait_result_t wr_unused)
 			continue;
 		}
 
-		if (fastrpc_smmu_identity(FASTRPC_SID_FIRST) != 0 ||
+		if (!fastrpc_load_sids() || fastrpc_smmu_identity(fastrpc_sids[0]) != 0 ||
 		    kfrpc_ensure_dma(KFRPC_INIT_DMA) != 0 ||
 		    kfrpc_ensure_buf(&kfrpc.req_buf, &kfrpc.req_cap, KFRPC_INIT_BUF, false) != 0 ||
 		    kfrpc_ensure_buf(&kfrpc.rsp_buf, &kfrpc.rsp_cap, KFRPC_INIT_BUF, false) != 0) {

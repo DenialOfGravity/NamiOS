@@ -510,11 +510,8 @@ SYSCTL_PROC(_nami_display, OID_AUTO, cm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCK
  * UBWC_STATIC value (0 auto) and the MDSS UBWC_STATIC (0 auto: written only if it reads 0; 1 never; else that value),
  * read at each switch of the pipes to a compressed surface.
  */
-int sweet_ubwc_disp = 0;
 int sweet_ubwc_sspp = 0;
 int sweet_ubwc_mdss = 0;
-SYSCTL_INT(_nami_display, OID_AUTO, ubwc_disp, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_ubwc_disp, 0,
-    "SWEET SURF: new display surfaces UBWC-ready, compressed once hakios-metal asks (1111, needs boot-arg sweetubwc; default 0)");
 SYSCTL_INT(_nami_display, OID_AUTO, ubwc_sspp, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_ubwc_sspp, 0,
     "SWEET MDP: VIG UBWC_STATIC value for compressed scanout (1111, 0 = by decoder version)");
 SYSCTL_INT(_nami_display, OID_AUTO, ubwc_mdss, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_ubwc_mdss, 0,

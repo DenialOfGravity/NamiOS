@@ -18,6 +18,7 @@ extern volatile int sweet_display_off;
 extern uint32_t     sweet_pm_idle_flags;
 extern uint32_t     sweet_bl_nits;
 extern uint32_t     sweet_fb_sleep_blank;
+extern int          sweet_ubwc_disp;
 
 struct nami_display_ops {
 	void (*logical_size)(uint32_t *w, uint32_t *h);

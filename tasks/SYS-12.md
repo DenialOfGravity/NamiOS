@@ -72,9 +72,9 @@ splitting `qcom` from `periph` (they may keep calling each other), and renaming 
 
 Commit after each numbered step, and after each area in step 5. RAM-boot whenever behaviour could have changed.
 
-1. **Measure automatically.** Add `tools/layer-audit.py`: it reads the build's object files with `llvm-nm`, prints the table
-   above, and with `--check` fails when a wrong-direction symbol is not in a committed allow-list. Match objects by folder,
-   not by file name alone, since names can repeat. The list may only shrink. It should run in seconds.
+1. **Measure automatically.** Done and on `main`: `tools/layer-audit.py` (tests in `tools/agent/test_layer_audit.py`), today's
+   state in `tools/layer-audit.allow`, the rules in `AGENTS.md` "Keep layers separable". It does not fail on `iokit/` yet:
+   turn that on in step 6. When a listed file moves or is renamed, its lines must be edited by hand.
 2. **Move Qualcomm code out of `core/`** with `git mv` and no other edits, updating `bsd/conf/files`: the nine modem and DSP files
    and `flame_wlan.c`. Rerun the audit: some moved files are used by files that stay (`sweet_abp.c`, `sweet_pdp.c`,
    `redwood_apple80211.c`), so new wrong-direction edges will appear. Decide each: move that file too, or give it an interface.
@@ -88,9 +88,13 @@ Commit after each numbered step, and after each area in step 5. RAM-boot wheneve
    file whether it is a general Apple-facing class or hardware code. Hardware code moves to a `qcom` folder under `iokit/` and
    needs no interface. Write the decision in the log before you change GPU or display files: GPU-47, GPU-48, GPU-57 and
    SYS-04 have open work there.
-7. **Prove it.** Add a build option that leaves out all hardware files. That kernel must link; it is not meant to boot.
+7. **Reduce the `kpi` list** (28 Apple functions that are not exported, 107 uses). First replace what has an exported twin,
+   for example the two private CRC-32 copies (`sweet_crc32` in `sweet_ufs.c`, `crc32_le` in `sweet_fpcd.c`: `crc32(0, buf, len)`),
+   and the per-driver `sleep_ms()` copies (`IOSleep()`, where sleeping is allowed; not in panic or spin-lock paths). Then
+   `core/nami_kpi.{c,h}` for the rest. Keep direct calls in measured hot paths, with a "# why".
+8. **Prove it.** Add a build option that leaves out all hardware files. That kernel must link; it is not meant to boot.
    Make `layer-audit.py --check` part of the pre-merge checks (a change in `tools/hooks/` needs the owner).
-8. **Write it down.** Put the allowed directions and "how to add an interface" in `docs/namios-architecture.md`, and one
+9. **Write it down.** Put the allowed directions and "how to add an interface" in `docs/namios-architecture.md`, and one
    line in `AGENTS.md`.
 
 Steps 1-4 are useful alone and can be merged as a first part.
@@ -98,7 +102,7 @@ Steps 1-4 are useful alone and can be merged as a first part.
 ## Done when
 
 - **Host:** `layer-audit.py --check` reports 0 calls from `core`, `osfmk/platform/nami`, general `iokit` files or Apple's files into
-  `qcom` or `periph`, with an empty allow-list.
+  `qcom` or `periph`, with no `call` lines left in the allow-list.
 - **Host:** the kernel links without the hardware files, and `xnu-diff-audit.py --check` passes.
 - **verified (driver):** same drivers started in the same order; a deliberate panic still leaves its text for the next boot
   and on the USB log; early klog lines are still there.

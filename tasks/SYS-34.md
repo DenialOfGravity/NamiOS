@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | paused |
 | Owner | SYS-34/antigravity |
 | Branch | `task/SYS-34` (worktree `~/wt27/SYS-34`) |
 | Priority | tier 2 of 4 |
@@ -138,3 +138,4 @@ This limits cross-device reuse and bring-up bisecting:
 
 ## Result log
 - 2026-12-27 19:18 SYS-34/antigravity [r27-pwr27-userdata (D881C646)]: audit done: read kernel L17/L19/L20/L22/L23/L24, build L4/L10/L11/L12/L13/L14/L15, tooling L71/L72/L73/L74; mapped full 15-kext llvm-nm symbol graph (20 qcom->periph imports, 1 periph->periph, 4 periph/cam->adsp_fw, plus geniuart/vmmu/llcc/gpu-pm/sensors cross-subsystem edges); next: decouple boundaries via core/ NAMI_ABI_HEADER ops
+- 2026-12-27 19:31 SYS-34/antigravity [r27-sys33-1 (F4D37094)]: host+QEMU complete on task/SYS-34 (0d5e1320): decoupled 20->0 qcom->periph imports (plus periph->periph, fw, gpu-pm, sensors, bb->wlan) via versioned core/ NAMI_ABI_HEADER ops (36/36 check-nami-abi PASS), raised NAMI_KEXT_SUMMARY_MAX=4096 with <=160B chunked printf, split devices/redfin/kexts.toml into 15 modular kexts (7 Qcom* + 8 Nami*); verified QcomSoC-only (0 peer imports, QEMU 2.49s), 4-kext UI-only subset (QEMU 2.35s), full 15-kext pack (QEMU 2.67s, 0 panics), and tools/mk-release.py (5 artifacts); restored full-driver xnu-slot-0 (40814549) with all audits PASS (layer-audit call:0 kpi:0 hw:5/0, check-nami-abi 36/36, xnu-diff-audit, validate-repo, tools/tests 37/37, installer/tests 23/23); paused awaiting SYS-33 merge into main before Pixel 5 live RAM-boot

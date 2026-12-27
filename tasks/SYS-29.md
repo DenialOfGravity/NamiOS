@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-29` (worktree `~/wt27/SYS-29`) |
 | Priority | tier 3 of 4 |
@@ -167,3 +167,4 @@ time, so boot speed is unchanged and early FDT/storage drivers work before root 
 ## Result log
 - 2026-12-27 16:38 SYS-29/antigravity [r27-sys30-1 (8BFE1FF2)]: Started SYS-29; read learnings kernel L14,L17,L19,L20,L21, build L12,L13,L14, tooling L71,L72; inspected arm_vm_init.c, start.s, nami_fdt, nami_startup, mkpayload.py, and real driver Mach-O objects / next: implement core/nami_kext.{h,c} and kernel hooks (Phase 1 step 1)
 - 2026-12-27 16:47 SYS-29/antigravity [r27-sys30-1 (8BFE1FF2)]: Phase 1 done (commit d4e08dac): core/nami_kext.{h,c}, arm_vm_init W^X, tools/nami-kext-link.py, tools/mk-nami-kext.py, mkpayload --kext, test_nami_kext.py (6/6 PASS), QEMU virt boot with nami_sample.kext (2.26s, fdt+iokit_pub+startup active, 0 panics) + ABI-mismatch rejection (2.24s, 0 panics) / next: Phase 2 real Pixel 5 driver kext RAM-boot
+- 2026-12-27 16:58 SYS-29/antigravity [r27-sys29-2 (8BAF278E)]: merged: task/SYS-29 (f7f2c6a7). Built drop-in kext prelinker (tools/nami-kext-link.py, tools/mk-nami-kext.py, mkpayload.py --kext), in-kernel W^X kext loader (core/nami_kext.{h,c}, arm_vm_init.c, nami_fdt/startup/IOStartIOKit hooks, nami.board.kexts sysctl), and installer kext pipeline (oss_pack --generic-kernel/--kexts-dir/--include-kext-sdk, CLI --kexts, Web UI, ABI pre-validation, docs). Verified: test_nami_kext.py 6/6, QEMU virt nami_sample.kext 2.26s + ABI-mismatch rejection 2.24s, Pixel 5 r27-sys29-kext1 (0 s6e3hc2 symbols in base kernel + standalone nami_panel_s6e3hc2.kext: nami.board.kexts=nami_panel_s6e3hc2@1.0.0, 90 Hz OLED active, 309s uptime, 0 panics / 0 CRASH), r27-sys29-2 (9a4930a4) verified + merge-check ok (left RAM-running on Pixel 5; undo by rebooting to flashed boot slot), layer-audit call:0/kpi:0, check-nami-abi PASS, xnu-diff-audit PASS, pytest installer/tests 21/21, validate-repo PASS.

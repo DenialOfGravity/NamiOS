@@ -114,6 +114,14 @@ bool nami_board_audio_cfg(struct nami_audio_cfg *out);
 struct nami_battery_profile;
 const struct nami_battery_profile *nami_board_battery_profile(void);
 
+struct nami_cpu_topo;
+const struct nami_cpu_topo *nami_board_fdt_cpu_topo(void);
+int         nami_board_cpu_cluster_type(uint64_t mpidr, uint32_t cpu_id);
+
+bool        nami_sec_hw_pac(void);
+bool        nami_sec_nopac_compat(void);
+uint64_t    nami_sec_isar1(void);
+
 const char *nami_board_codename(void);
 const char *nami_board_model(void);
 const char *nami_board_soc(void);

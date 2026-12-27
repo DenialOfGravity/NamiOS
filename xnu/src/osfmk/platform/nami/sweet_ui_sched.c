@@ -48,42 +48,76 @@
 #define MAX_SCHED_CPUS 64
 #endif
 
-static int sweet_ui_first_p_cpu = -1;
-static int sweet_ui_total_cpus = -1;
+static struct {
+	uint64_t e_mask;
+	uint64_t p_mask;
+	uint8_t  p_cpus[MAX_SCHED_CPUS];
+	int      n_p;
+	int      first_p;
+	int      top_p;
+	int      ncpu;
+} sweet_ui_topo;
+static uint32_t _Atomic sweet_ui_topo_state; /* 0=uninit, 1=initing, 2=ready */
 
-static void
-sweet_ui_topo_resolve(int *out_first_p, int *out_ncpu)
+static bool
+sweet_ui_topo_ensure(void)
 {
-	int fp = os_atomic_load(&sweet_ui_first_p_cpu, acquire);
-	int nc = os_atomic_load(&sweet_ui_total_cpus, relaxed);
-	if (__improbable(fp < 0)) {
+	uint32_t st = os_atomic_load(&sweet_ui_topo_state, acquire);
+	if (__probable(st == 2u)) {
+		return true;
+	}
+	if (st == 0u && os_atomic_cmpxchg(&sweet_ui_topo_state, 0u, 1u, acquire)) {
 		const ml_topology_info_t *topo = ml_get_topology_info();
-		nc = 8;
-		fp = -1;
-		if (topo != NULL && topo->num_cpus > 0) {
-			nc = (int)topo->num_cpus;
-			if (nc > MAX_SCHED_CPUS) {
-				nc = MAX_SCHED_CPUS;
-			}
-			for (unsigned i = 0; i < (unsigned)nc; i++) {
-				if (topo->cpus[i].cluster_type == CLUSTER_TYPE_P) {
-					fp = (int)i;
-					break;
+		if (topo == NULL || topo->num_cpus == 0) {
+			os_atomic_store(&sweet_ui_topo_state, 0u, release);
+			return false;
+		}
+		int nc = (int)topo->num_cpus;
+		if (nc > MAX_SCHED_CPUS) {
+			nc = MAX_SCHED_CPUS;
+		}
+		uint64_t em = 0, pm = 0;
+		int np = 0, fp = -1, tp = -1;
+		for (int i = 0; i < nc; i++) {
+			if (topo->cpus[i].cluster_type == CLUSTER_TYPE_P ||
+			    topo->cpus[i].cluster_type == CLUSTER_TYPE_M) {
+				if (i < 64) {
+					pm |= (1ULL << i);
 				}
+				sweet_ui_topo.p_cpus[np++] = (uint8_t)i;
+				if (fp < 0) {
+					fp = i;
+				}
+				tp = i;
+			} else if (i < 64) {
+				em |= (1ULL << i);
 			}
 		}
-		if (fp < 0) {
-			fp = nc > 2 ? nc - 2 : 0;
-		}
-		os_atomic_store(&sweet_ui_total_cpus, nc, relaxed);
-		os_atomic_store(&sweet_ui_first_p_cpu, fp, release);
+		sweet_ui_topo.e_mask = em;
+		sweet_ui_topo.p_mask = pm;
+		sweet_ui_topo.n_p = np;
+		sweet_ui_topo.first_p = fp;
+		sweet_ui_topo.top_p = tp;
+		sweet_ui_topo.ncpu = nc;
+		os_atomic_store(&sweet_ui_topo_state, 2u, release);
+		return true;
 	}
-	if (out_first_p) {
-		*out_first_p = fp;
+	while (os_atomic_load(&sweet_ui_topo_state, acquire) == 1u) {
+		__builtin_arm_yield();
 	}
-	if (out_ncpu) {
-		*out_ncpu = nc;
-	}
+	return os_atomic_load(&sweet_ui_topo_state, acquire) == 2u;
+}
+
+static inline bool
+sweet_ui_cpu_is_p(int cpu)
+{
+	return cpu >= 0 && cpu < 64 && (sweet_ui_topo.p_mask & (1ULL << cpu)) != 0;
+}
+
+static inline bool
+sweet_ui_cpu_is_e(int cpu)
+{
+	return cpu >= 0 && cpu < 64 && (sweet_ui_topo.e_mask & (1ULL << cpu)) != 0;
 }
 
 struct proc;
@@ -148,19 +182,21 @@ void sweet_ui_account(thread_t thread, processor_t processor);
 void
 sweet_ui_account(thread_t thread, processor_t processor)
 {
-	int first_p = 6, ncpu = 8;
-	sweet_ui_topo_resolve(&first_p, &ncpu);
+	if (!sweet_ui_topo_ensure()) {
+		return;
+	}
 	uint32_t sf = thread->sched_flags;
 	int c = (sf & TH_SFLAG_SWEET_UI_DISPLAY) ? 0 : ((sf & TH_SFLAG_SWEET_UI_RS) ? 1 : 2);
-	int b = processor->cpu_id >= first_p ? 0 : 1;
+	bool is_p = sweet_ui_cpu_is_p(processor->cpu_id);
+	int b = is_p ? 0 : 1;
 	uint64_t ran = processor->last_dispatch > thread->computation_epoch ?
 	    processor->last_dispatch - thread->computation_epoch : 0;
 	if (c < 2) {
 		os_atomic_inc(&sweet_ui_runs[c][b], relaxed);
 		os_atomic_add(&sweet_ui_abs[c][b], ran, relaxed);
 	}
-	int slot = processor->cpu_id < first_p ? 2 :
-	    (processor->cpu_id == ncpu - 1 && ncpu - first_p > 1 ? 1 : 0);
+	int slot = !is_p ? 2 :
+	    (processor->cpu_id == sweet_ui_topo.top_p && sweet_ui_topo.n_p > 1 ? 1 : 0);
 	os_atomic_add(&sweet_ui_abs3[c][slot], ran, relaxed);
 }
 
@@ -200,11 +236,14 @@ sweet_ui_choose_processor(processor_set_t pset, processor_t *hint, thread_t thre
 		}
 		old = os_atomic_load(&sweet_ui_pri_hi[c], relaxed);
 	}
-	int first_p = 6, ncpu = 8;
-	sweet_ui_topo_resolve(&first_p, &ncpu);
-	int n_p = ncpu > first_p ? ncpu - first_p : 0;
+	if (!sweet_ui_topo_ensure() || sweet_ui_topo.n_p == 0) {
+		return PROCESSOR_NULL;
+	}
+	int n_p = sweet_ui_topo.n_p;
+	int first_p = sweet_ui_topo.first_p;
 	for (int k = 0; k < n_p; k++) {
-		int i = (mode & 4) ? (c == 0 ? first_p + k : (ncpu - 1) - k) : ((ncpu - 1) - k);
+		int i = (int)((mode & 4) ? (c == 0 ? sweet_ui_topo.p_cpus[k] : sweet_ui_topo.p_cpus[n_p - 1 - k]) :
+		    sweet_ui_topo.p_cpus[n_p - 1 - k]);
 		processor_t bp = processor_array[i];
 		if (bp == PROCESSOR_NULL || bp->processor_set != pset || !bp->is_recommended) {
 			continue;
@@ -482,10 +521,11 @@ void sweet_rebal_hold(thread_t thread, processor_t processor, sched_options_t *o
 void
 sweet_rebal_hold(thread_t thread, processor_t processor, sched_options_t *options)
 {
-	int first_p = 6;
-	sweet_ui_topo_resolve(&first_p, NULL);
+	if (!sweet_ui_topo_ensure()) {
+		return;
+	}
 	int rebal = os_atomic_load(&sweet_ui_rebal, relaxed);
-	if (processor->cpu_id < first_p || !processor->is_recommended ||
+	if (!sweet_ui_cpu_is_p(processor->cpu_id) || !processor->is_recommended ||
 	    thread->bound_processor != PROCESSOR_NULL || thread->sched_pri >= BASEPRI_RTQUEUES ||
 	    (thread->state & (TH_RUN | TH_IDLE)) != TH_RUN || !sweet_rebal_cls_on(thread->sched_flags)) {
 		return;
@@ -550,10 +590,8 @@ sweet_rebal_dispatched(thread_t thread, processor_t processor)
 		sweet_rebal_unbind(thread, thread->bound_processor == processor ? 1 : 2);
 	}
 	if (thread->sched_flags & TH_SFLAG_SWEET_PULLED) {
-		int first_p = 6;
-		sweet_ui_topo_resolve(&first_p, NULL);
 		thread->sched_flags &= ~TH_SFLAG_SWEET_PULLED;
-		if (processor->cpu_id >= first_p) {
+		if (sweet_ui_topo_ensure() && sweet_ui_cpu_is_p(processor->cpu_id)) {
 			os_atomic_inc(&sweet_rebal_st[6], relaxed);
 		}
 	}
@@ -578,12 +616,12 @@ sweet_rebal_pull_take(processor_t processor, thread_t thread, bool still_running
 		return false;
 	}
 	bit_clear(sweet_rebal_pull_mask, cpu);
-	int first_p = 6, ncpu = 8;
-	sweet_ui_topo_resolve(&first_p, &ncpu);
-	int n_p = ncpu > first_p ? ncpu - first_p : 0;
-	for (int b = 0; b < n_p && b < MAX_SCHED_CPUS; b++) {
-		if (sweet_rebal_pull_tgt[b] == cpu + 1) {
-			sweet_rebal_pull_tgt[b] = 0;            /* the big core may pull again */
+	if (sweet_ui_topo_ensure()) {
+		for (int k = 0; k < sweet_ui_topo.n_p; k++) {
+			int pcpu = (int)sweet_ui_topo.p_cpus[k];
+			if (pcpu < MAX_SCHED_CPUS && sweet_rebal_pull_tgt[pcpu] == cpu + 1) {
+				sweet_rebal_pull_tgt[pcpu] = 0;            /* the big core may pull again */
+			}
 		}
 	}
 	if (!still_running || thread->sched_pri >= BASEPRI_RTQUEUES || !sweet_rebal_pull_cls_on(thread->sched_flags)) {
@@ -598,12 +636,14 @@ void sweet_rebal_idle_pull(processor_t processor);
 void
 sweet_rebal_idle_pull(processor_t processor)
 {
-	int first_p = 6, ncpu = 8;
-	sweet_ui_topo_resolve(&first_p, &ncpu);
-	int b = processor->cpu_id - first_p;
-	if (b < 0 || processor->cpu_id >= ncpu || b >= MAX_SCHED_CPUS) {
+	if (!sweet_ui_topo_ensure() || sweet_ui_topo.n_p == 0 || sweet_ui_topo.e_mask == 0) {
 		return;
 	}
+	int b = processor->cpu_id;
+	if (b < 0 || b >= MAX_SCHED_CPUS || !sweet_ui_cpu_is_p(b)) {
+		return;
+	}
+	int ncpu = sweet_ui_topo.ncpu;
 	uint64_t abs_2ms = os_atomic_load(&sweet_rebal_abs_2ms, acquire);
 	if (abs_2ms == 0) {
 		uint64_t t200, t2m;
@@ -620,8 +660,8 @@ sweet_rebal_idle_pull(processor_t processor)
 	}
 	int mode = os_atomic_load(&sweet_ui_bigcore, relaxed);
 	bool any = false;
-	for (int i = 0; i < first_p; i++) {
-		if (sweet_rebal_pull_bit_on(sweet_ui_cpu_cls[i], mode)) {
+	for (int i = 0; i < ncpu; i++) {
+		if (sweet_ui_cpu_is_e(i) && sweet_rebal_pull_bit_on(sweet_ui_cpu_cls[i], mode)) {
 			any = true;
 			break;
 		}
@@ -649,7 +689,10 @@ sweet_rebal_idle_pull(processor_t processor)
 			sweet_rebal_pull_tgt[b] = 0;
 			os_atomic_inc(&sweet_rebal_st[7], relaxed);
 		}
-		for (int i = 0; i < first_p; i++) {
+		for (int i = 0; i < ncpu; i++) {
+			if (!sweet_ui_cpu_is_e(i)) {
+				continue;
+			}
 			processor_t p = processor_array[i];
 			uint8_t cls = sweet_ui_cpu_cls[i];
 			if (p == PROCESSOR_NULL || p->processor_set != pset || p->state != PROCESSOR_RUNNING ||
@@ -822,9 +865,10 @@ sweet_pace_account(thread_t thread, processor_t processor)
 		return;
 	}
 	uint64_t ep = thread->computation_epoch, end = processor->last_dispatch, mr = thread->last_made_runnable_time;
-	int first_p = 6;
-	sweet_ui_topo_resolve(&first_p, NULL);
-	int l = processor->cpu_id >= first_p ? 0 : 1;
+	if (!sweet_ui_topo_ensure()) {
+		return;
+	}
+	int l = sweet_ui_cpu_is_p(processor->cpu_id) ? 0 : 1;
 	os_atomic_add(&sweet_pace_acc[c][l], end > ep ? end - ep : 0, relaxed);
 	if (mr != THREAD_NOT_RUNNABLE && mr != 0 && ep > mr) {
 		os_atomic_add(&sweet_pace_acc[c][2 + l], ep - mr, relaxed);

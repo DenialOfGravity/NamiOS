@@ -93,6 +93,7 @@ sweet_gic_syssleep_enter(uint32_t wake_mask)
 {
 	vm_offset_t gicd_base = sweet_gic_gicd_base();
 	if (gicd_base) {
+		uint64_t boot_mpidr = __builtin_arm_rsr64("MPIDR_EL1") & 0xFF00FFFFFFULL;
 		for (unsigned i = 0; i < SWEET_SYSSLEEP_SPI_COUNT; i++) {
 			nami_irq_id_t kind = sweet_syssleep_spi_ids[i];
 			uint32_t id = 0;
@@ -126,7 +127,7 @@ sweet_gic_syssleep_enter(uint32_t wake_mask)
 			}
 			if (arm) {
 				*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(id)) = 0x40;
-				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = 0ULL; /* CPU 0 (MPIDR 0) */
+				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = boot_mpidr;
 			}
 		}
 		sweet_gicd_rwp_wait();

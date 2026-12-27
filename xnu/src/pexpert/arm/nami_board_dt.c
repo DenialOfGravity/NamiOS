@@ -20,6 +20,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include <pexpert/arm64/nami_board_gen.h>
 #include "../../bsd/dev/nami/core/nami_fdt.h"
+#include "../../bsd/dev/nami/core/nami_cpu_topo.h"
 #include "../../bsd/dev/nami/core/nami_battery_profile.h"
 
 #define NAMI_BOARD_STR_MAX      128
@@ -63,6 +64,12 @@ static bool nami_dt_audio_valid = false;
 
 static struct nami_battery_profile nami_dt_batt;
 static bool nami_dt_batt_valid = false;
+
+static struct nami_cpu_topo nami_dt_cpu_topo;
+static uint64_t nami_dt_isar1;
+static bool nami_dt_hw_pac = false;
+static bool nami_dt_force_nopac = false;
+static bool nami_dt_nopac_compat = true;
 
 static const char *const nami_pa_dt_names[NAMI_PA_COUNT] = {
 #define NAMI_PA_NAME(name, prop, val) [NAMI_PA_##name] = prop,
@@ -276,8 +283,23 @@ nami_board_init_dt(void)
 		nami_boot_dram_size = ba->memSize;
 	}
 
+	/* Probe ARMv8.3+ hardware PAC once at early boot (SYS-21). */
+	nami_dt_isar1 = __builtin_arm_rsr64("ID_AA64ISAR1_EL1");
+	nami_dt_hw_pac = nami_pac_isar1_has_pac(nami_dt_isar1);
+	{
+		uint32_t force_nopac = 0;
+		(void)PE_parse_boot_argn("nami.sec.force_nopac", &force_nopac, sizeof(force_nopac));
+		nami_dt_force_nopac = (force_nopac != 0);
+	}
+	nami_dt_nopac_compat = nami_pac_compute_nopac_compat(nami_dt_hw_pac, nami_dt_force_nopac);
+
 	/* Parse ABL's live Linux FDT if the boot shim handed it over below shimlog. */
 	bool has_fdt = nami_fdt_init_from_boot_args(PE_state.bootArgs, false);
+	if (has_fdt) {
+		(void)nami_cpu_topo_parse_fdt(&nami_dt_cpu_topo);
+	} else {
+		memset(&nami_dt_cpu_topo, 0, sizeof(nami_dt_cpu_topo));
+	}
 
 	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &entry) != kSuccess ||
 	    entry == NULL) {
@@ -618,6 +640,36 @@ const struct nami_battery_profile *
 nami_board_battery_profile(void)
 {
 	return nami_dt_batt_valid ? &nami_dt_batt : NULL;
+}
+
+const struct nami_cpu_topo *
+nami_board_fdt_cpu_topo(void)
+{
+	return nami_dt_cpu_topo.valid ? &nami_dt_cpu_topo : NULL;
+}
+
+int
+nami_board_cpu_cluster_type(uint64_t mpidr, uint32_t cpu_id)
+{
+	return nami_cpu_topo_lookup_xnu_type(&nami_dt_cpu_topo, mpidr, cpu_id);
+}
+
+bool
+nami_sec_hw_pac(void)
+{
+	return nami_dt_hw_pac;
+}
+
+bool
+nami_sec_nopac_compat(void)
+{
+	return nami_dt_nopac_compat;
+}
+
+uint64_t
+nami_sec_isar1(void)
+{
+	return nami_dt_isar1;
 }
 
 const char *

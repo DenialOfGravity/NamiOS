@@ -63,6 +63,9 @@
 #include <kern/coalition.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/board_config.h>
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+#include <pexpert/arm64/nami_board.h>
+#endif
 #include <kern/smr.h>
 
 #include <IOKit/IOPlatformExpert.h>
@@ -1274,14 +1277,20 @@ ml_parse_cpu_topology(void)
 		if (!sweet_amp_on) {
 			cluster_type = 0;
 		} else if (sweet_ampp_present) {
-			cluster_type = ((cpu->phys_id >> 8) >= sweet_amp_first_p) ? 'P' : 'E';
-		} else if (cluster_type != 'E' && cluster_type != 'P') {
-#if defined(SWEET_AMP_FIRST_P)
-			cluster_type = ((cpu->phys_id >> 8) >= SWEET_AMP_FIRST_P) ? 'P' : 'E';
+			cluster_type = (cpu->cpu_id >= sweet_amp_first_p) ? 'P' : 'E';
+		} else if (cluster_type != 'E' && cluster_type != 'P' && cluster_type != 'M') {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+			int fdt_ct = nami_board_cpu_cluster_type(cpu->phys_id, cpu->cpu_id);
+			cluster_type = (fdt_ct >= 0) ? fdt_ct : 0;
 #else
 			cluster_type = 0;
 #endif
 		}
+#if !HAS_MCORE
+		if (cluster_type == 'M') {
+			cluster_type = 'P';
+		}
+#endif
 #endif
 		if (cluster_type == 'E') {
 			cpu->cluster_type = CLUSTER_TYPE_E;
@@ -1344,10 +1353,10 @@ ml_parse_cpu_topology(void)
 #endif
 
 #if defined(SWEET)
-		/* Aff1 encodes the core on SM7250, not an Apple cluster ID. */
+		/* Aff1 may encode core ID on non-Apple SoCs rather than Apple cluster ID. */
 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", 0);
 		cluster->die_cluster_id = cpu->die_cluster_id;
-		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", cpu->phys_id >> 8);
+		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", cpu->cpu_id);
 #else
 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", MPIDR_CLUSTER_ID(cpu->phys_id));
 		cluster->die_cluster_id = cpu->die_cluster_id;

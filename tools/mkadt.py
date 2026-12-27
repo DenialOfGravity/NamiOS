@@ -757,30 +757,73 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
     return node('nami-board', props)
 
 
+def resolve_cpu_cluster_types(device_data, ncpus=None):
+    """Resolve per-CPU XNU cluster-type values (0 = SMP, ord('E'), ord('P')) from device.toml.
+
+    Supports either:
+      - explicit [device].cpu_clusters = ["E", "E", ..., "M", ..., "P"] (1-, 2-, or 3-cluster;
+        for XNU's 2-type E/P Edge scheduler, 'E' -> 'E' and 'M'/'P' -> 'P'; homogeneous lists -> 0), or
+      - legacy [device].amp + [device].amp_first_p cutoff (kept 100% backwards-compatible).
+    """
+    dev = (device_data or {}).get('device') or {}
+    count = int(ncpus if ncpus is not None else dev.get('cpus', 8))
+    if count <= 0:
+        return []
+    amp = bool(dev.get('amp', False))
+    explicit = dev.get('cpu_clusters')
+    if explicit is not None:
+        if not isinstance(explicit, (list, tuple)) or len(explicit) != count:
+            raise ValueError(
+                f'[device].cpu_clusters length ({len(explicit) if isinstance(explicit, (list, tuple)) else type(explicit).__name__}) '
+                f'must equal cpus ({count})'
+            )
+        mapped = []
+        for idx, raw in enumerate(explicit):
+            tok = str(raw).strip().upper()
+            if tok in ('E', 'LITTLE', 'SILVER'):
+                mapped.append(ord('E'))
+            elif tok in ('M', 'MID', 'MEDIUM', 'GOLD', 'P', 'BIG', 'PRIME'):
+                mapped.append(ord('P'))
+            elif tok in ('S', 'SMP', '', '0'):
+                mapped.append(0)
+            else:
+                raise ValueError(f'[device].cpu_clusters[{idx}] invalid cluster label {raw!r}')
+        # Single-tier or amp=False collapses cleanly to symmetric SMP (0).
+        if not amp or len(set(mapped)) <= 1:
+            return [0] * count
+        return mapped
+    amp_first_p = int(dev.get('amp_first_p', count))
+    if not amp or amp_first_p <= 0 or amp_first_p >= count:
+        return [0] * count
+    return [ord('P') if core >= amp_first_p else ord('E') for core in range(count)]
+
+
 def apply_cpu_cluster_types(root, device_data):
-    """Set /cpus/cpu* cluster-type ('E'/'P' or 0) from device.toml [device].amp / amp_first_p.
+    """Set /cpus/cpu* cluster-type ('E'/'P' or 0) from device.toml cpu_clusters or amp_first_p.
 
     Returns the number of CPU nodes updated.
     """
     cpus = next((c for c in root.children if c.name == 'cpus'), None)
     if cpus is None:
         return 0
-    dev = device_data.get('device') or {}
-    amp = bool(dev.get('amp', False))
-    amp_first_p = int(dev.get('amp_first_p', dev.get('cpus', 8)))
+    cpu_nodes = [
+        cpu for cpu in cpus.children
+        if cpu.prop('device_type') == b'cpu\0' or cpu.name.startswith('cpu')
+    ]
+    ctypes = resolve_cpu_cluster_types(device_data, ncpus=len(cpu_nodes))
     updated = 0
-    for cpu in cpus.children:
-        if cpu.prop('device_type') != b'cpu\0' and not cpu.name.startswith('cpu'):
-            continue
-        reg = cpu.prop('reg')
+    for idx, cpu in enumerate(cpu_nodes):
         cid = cpu.prop('cpu-id')
-        if reg is not None and len(reg) >= 4:
-            core = struct.unpack('<I', reg[:4])[0] >> 8
-        elif cid is not None and len(cid) >= 4:
+        reg = cpu.prop('reg')
+        if cid is not None and len(cid) >= 4:
             core = struct.unpack('<I', cid[:4])[0]
+        elif reg is not None and len(reg) >= 4:
+            rval = struct.unpack('<I', reg[:4])[0]
+            core = (rval >> 8) if (rval >= 0x100 and (rval & 0xff) == 0) else idx
         else:
-            continue
-        want = u32(ord('P') if core >= amp_first_p else ord('E')) if amp else u32(0)
+            core = idx
+        ct = ctypes[core] if 0 <= core < len(ctypes) else ctypes[idx]
+        want = u32(ct)
         if cpu.prop('cluster-type') != want:
             _set_prop(cpu, 'cluster-type', want)
             updated += 1
@@ -994,23 +1037,24 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
 
     # SMP / AMP: all cores in physical-core order.
     # The kernel uses __ARM_AMP__ with MAX_CPU_CLUSTERS 2 and reads each CPU's
-    # cluster-type ('E' or 'P') from here (populated from devices/<codename>/device.toml).
+    # cluster-type ('E' or 'P', or 0 for 1-cluster SMP) from here (populated from
+    # devices/<codename>/device.toml cpu_clusters or amp_first_p, or live FDT).
     # Boot-args cpus=N, sweetamp=0, and sweetampp=N can still override at boot.
     # QEMU retains its original single-CPU tree: its MPIDRs differ.
-    amp_enabled = False
-    amp_first_p = 8
     ncpus = 1 if qemu else int(dev_tbl.get('cpus', 8))
-    if not qemu and dev_tbl:
-        amp_enabled = bool(dev_tbl.get('amp', False))
-        amp_first_p = int(dev_tbl.get('amp_first_p', ncpus))
+    ctypes = [0] * ncpus if (qemu or not dev_tbl) else resolve_cpu_cluster_types(cfg_data, ncpus=ncpus)
+    mpidrs = dev_tbl.get('cpu_mpidrs') if (not qemu and dev_tbl) else None
+    if mpidrs is not None and (not isinstance(mpidrs, (list, tuple)) or len(mpidrs) != ncpus):
+        raise ValueError(f'[device].cpu_mpidrs length must equal cpus ({ncpus})')
     cpu_nodes = []
     for core in range(ncpus):
-        ctype = (ord('P') if core >= amp_first_p else ord('E')) if amp_enabled else 0
+        ctype = ctypes[core]
+        mpidr_val = int(mpidrs[core]) if mpidrs is not None else (core << 8)
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
             ('compatible', cstr('qcom,kryo470') + cstr('qcom,kryo485') + cstr('ARM,v8')),
-            ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
+            ('reg', u32(mpidr_val)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
             ('cluster-type', u32(ctype)),

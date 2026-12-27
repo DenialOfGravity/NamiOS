@@ -24,6 +24,8 @@ gpu = "Adreno 620"
 gpu_chip_id = 0x06020000
 cpus = 8
 amp = true
+# 2-cluster cutoff (kept for backwards compatibility); 3-cluster or non-contiguous boards
+# may instead set an explicit list: cpu_clusters = ["E", "E", "E", "E", "M", "M", "M", "P"]
 amp_first_p = 6
 vtimer_intid = 19
 ipi_sgi = 1

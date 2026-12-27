@@ -126,7 +126,7 @@ static uint64_t sweet_idle_enters[MAX_CPUS], sweet_idle_rail[MAX_CPUS];
 static uint64_t sweet_idle_resumes[MAX_CPUS], sweet_idle_early[MAX_CPUS];
 static uint64_t sweet_bc_fires, sweet_bc_kicks;
 static uint64_t sweet_idle_cl_min_abs, sweet_idle_aoss_min_abs, sweet_idle_cl_exit_abs;
-static uint32_t sweet_idle_mask, sweet_idle_all_mask;
+static uint64_t sweet_idle_mask, sweet_idle_all_mask;
 static uint64_t sweet_idle_cpu0_res, sweet_idle_cl_enters, sweet_idle_aoss_enters;
 static uint64_t sweet_idle_cl_res, sweet_idle_aoss_res, sweet_idle_denied;
 static uint64_t sweet_idle_all8, sweet_idle_max_cre_us;
@@ -317,23 +317,23 @@ static void
 sweet_bc_fire(void *arg __unused)
 {
 	uint64_t now = mach_absolute_time() + sweet_idle_exit_abs[0] / 32;    /* ~30 us slack */
-	uint32_t kick = 0;
+	uint64_t kick = 0;
 	sweet_bc_lock_take();
 	sweet_bc_wr(SWEET_BC_CTL, 0);   /* level interrupt: drop it */
 	sweet_bc_armed = 0;
 	sweet_bc_fires++;
-	for (unsigned i = 0; i < MAX_CPUS; i++) {
+	for (unsigned i = 0; i < MAX_CPUS && i < 64u; i++) {
 		if (sweet_idle_deadline[i] && sweet_idle_deadline[i] <= now) {
 			sweet_idle_deadline[i] = 0;
-			kick |= 1u << i;
+			kick |= 1ULL << i;
 		}
 	}
 	sweet_bc_armed = 1;     /* force a reprogram */
 	sweet_bc_program_locked();
 	sweet_bc_lock_drop();
 	unsigned me = (unsigned)cpu_number();
-	for (unsigned i = 0; i < MAX_CPUS; i++) {
-		if ((kick & (1u << i)) && i != me) {
+	for (unsigned i = 0; i < MAX_CPUS && i < 64u; i++) {
+		if ((kick & (1ULL << i)) && i != me) {
 			sweet_bc_kicks++;
 			(void)cpu_signal(cpu_datap((int)i), SIGPnop, NULL, NULL);
 		}
@@ -370,7 +370,9 @@ sweet_idle_enter(cpu_data_t *cdp)
 	}
 	sweet_bc_lock_take();
 	sweet_idle_deadline[cpu] = pop - exit_abs;     /* wake early by the exit latency */
-	sweet_idle_mask |= (1u << cpu);
+	if (cpu < 64u) {
+		sweet_idle_mask |= (1ULL << cpu);
+	}
 	if (mode >= 3 && sweet_idle_all_mask && sweet_idle_mask == sweet_idle_all_mask) {
 		sweet_idle_all8++;
 		uint64_t earliest = EndOfAllTime;
@@ -410,7 +412,9 @@ sweet_idle_enter(cpu_data_t *cdp)
 	/* Back here: the core did not power down (a wake-up was pending), or an error. */
 	sweet_bc_lock_take();
 	sweet_idle_req_state[cpu] = 0;
-	sweet_idle_mask &= ~(1u << cpu);
+	if (cpu < 64u) {
+		sweet_idle_mask &= ~(1ULL << cpu);
+	}
 	sweet_idle_deadline[cpu] = 0;
 	sweet_bc_program_locked();
 	sweet_bc_lock_drop();
@@ -448,7 +452,9 @@ sweet_idle_resume(cpu_data_t *cdp)
 		sweet_bc_lock_take();
 		uint32_t req_st = sweet_idle_req_state[cpu];
 		sweet_idle_req_state[cpu] = 0;
-		sweet_idle_mask &= ~(1u << cpu);
+		if (cpu < 64u) {
+			sweet_idle_mask &= ~(1ULL << cpu);
+		}
 		sweet_idle_deadline[cpu] = 0;
 		sweet_bc_program_locked();
 		sweet_bc_lock_drop();
@@ -591,15 +597,15 @@ sweet_power_probe_fdt(void)
 					if (nph == 0) {
 						continue;
 					}
-					uint32_t mask = 0;
+					uint64_t mask = 0;
 					for (uint32_t k = 0; k < nph; k++) {
 						uint32_t ph = 0;
 						if (!nami_fdt_get_u32_index(ch, "qcom,cpu", k, &ph)) {
 							continue;
 						}
-						for (unsigned c = 0; c < ncpu; c++) {
+						for (unsigned c = 0; c < ncpu && c < 64u; c++) {
 							if (cpu_ph[c] == ph) {
-								mask |= (1u << c);
+								mask |= (1ULL << c);
 							}
 						}
 					}
@@ -620,8 +626,8 @@ sweet_power_probe_fdt(void)
 						    (cpu_pc_raw != 0 && mode != cpu_pc_raw);
 						if (!is_rail) {
 							cpu_pc_raw = mode;
-							for (unsigned c = 0; c < MAX_CPUS; c++) {
-								if (mask & (1u << c)) {
+							for (unsigned c = 0; c < MAX_CPUS && c < 64u; c++) {
+								if (mask & (1ULL << c)) {
 									if (min_res) {
 										sweet_idle_min_us[c] = min_res;
 									}
@@ -632,8 +638,8 @@ sweet_power_probe_fdt(void)
 							}
 						} else {
 							cpu_rail_raw = mode;
-							for (unsigned c = 0; c < MAX_CPUS; c++) {
-								if (mask & (1u << c)) {
+							for (unsigned c = 0; c < MAX_CPUS && c < 64u; c++) {
+								if (mask & (1ULL << c)) {
 									if (min_res) {
 										sweet_idle_rail_min_us[c] = min_res;
 									}
@@ -791,7 +797,11 @@ sweet_idle_setup(void)
 	nanoseconds_to_absolutetime((uint64_t)sweet_idle_cl_min_us * NSEC_PER_USEC, &sweet_idle_cl_min_abs);
 	nanoseconds_to_absolutetime((uint64_t)sweet_idle_aoss_min_us * NSEC_PER_USEC, &sweet_idle_aoss_min_abs);
 	nanoseconds_to_absolutetime((uint64_t)sweet_idle_cl_exit_us * NSEC_PER_USEC, &sweet_idle_cl_exit_abs);
-	sweet_idle_all_mask = (real_ncpus > 0 && real_ncpus <= MAX_CPUS) ? ((1u << real_ncpus) - 1u) : 0xFFu;
+	if (real_ncpus > 0 && real_ncpus <= MAX_CPUS && real_ncpus <= 64) {
+		sweet_idle_all_mask = (real_ncpus == 64) ? ~0ULL : ((1ULL << real_ncpus) - 1ULL);
+	} else {
+		sweet_idle_all_mask = 0ULL;
+	}
 	CleanPoC_DcacheRegion_Force((vm_offset_t)&BootCpuData, sizeof(cpu_data_t));
 	__builtin_arm_dsb(DSB_SY);
 	sweet_idle_entry_pa = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);

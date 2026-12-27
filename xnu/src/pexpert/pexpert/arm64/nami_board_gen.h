@@ -27,94 +27,153 @@
 #define NAMI_GPU_MODEL            "Adreno 620"
 #define NAMI_GPU_CHIP_ID          0x06020000U
 
-/* FDT-verified SoC MMIO & reserved-memory addresses ([soc.addrs]) */
-#define NAMI_SOC_SMEM              0x80900000ULL
-#define NAMI_SOC_SMEM_SIZE         0x200000ULL
-#define NAMI_SOC_TCSR_MUTEX        0x1f40000ULL
-#define NAMI_SOC_SMEM_LOCK         0x1f43000ULL
-#define NAMI_SOC_APPS_SMMU         0x15000000ULL
-#define NAMI_SOC_AOSS_QMP          0xc300000ULL
-#define NAMI_SOC_IPCC              0x408000ULL
-#define NAMI_SOC_TSENS0_TM         0xc263000ULL
-#define NAMI_SOC_TSENS1_TM         0xc265000ULL
-#define NAMI_SOC_GPU               0x3d00000ULL
-#define NAMI_SOC_GPU_RSCC          0x3de0000ULL
-#define NAMI_SOC_GPUCC             0x3d90000ULL
-#define NAMI_SOC_GPU_SMMU          0x3da0000ULL
-#define NAMI_SOC_GPU_ZAP           0x8bc15400ULL
-#define NAMI_SOC_KREGISTRY         0xc8000000ULL
-#define NAMI_SOC_ADSP_MEM          0x89200000ULL
-#define NAMI_SOC_ADSP_MEM_SIZE     0x2800000ULL
-#define NAMI_SOC_MPSS_MEM          0x8c000000ULL
-#define NAMI_SOC_MPSS_MEM_SIZE     0x11800000ULL
-#define NAMI_SOC_WLAN_MSA          0x8ba00000ULL
-#define NAMI_SOC_WLAN_WCSS         0x18800000ULL
-#define NAMI_SOC_QUP0_WRAPPER      0x8c0000ULL
-#define NAMI_SOC_BT_UART_SE        0x894000ULL
-#define NAMI_SOC_HAPTICS_SE        0x98c000ULL
-#define NAMI_SOC_GCC               0x100000ULL
-#define NAMI_SOC_CAMCC             0xad00000ULL
-#define NAMI_SOC_SPMI_CORE         0xc440000ULL
-#define NAMI_SOC_SPMI_CHNLS        0xc600000ULL
-#define NAMI_SOC_SPMI_OBS          0xe600000ULL
-#define NAMI_SOC_SPMI_INTR         0xe700000ULL
-#define NAMI_SOC_SPMI_CNFG         0xc40a000ULL
-#define NAMI_SOC_TLMM              0xf000000ULL
-#define NAMI_SOC_TLMM_SOUTH        0xf100000ULL
-#define NAMI_SOC_TLMM_WEST         0xf500000ULL
-#define NAMI_SOC_TLMM_EAST         0xf900000ULL
-#define NAMI_SOC_CMD_DB            0x80860000ULL
-#define NAMI_SOC_RPMH_RSC          0x18220000ULL
-#define NAMI_SOC_RPMH_DICT         0xc3f000cULL
-#define NAMI_SOC_PDC               0xb220000ULL
-#define NAMI_SOC_CPUFREQ_SILVER    0x18323000ULL
-#define NAMI_SOC_CPUFREQ_GOLD      0x18325800ULL
-#define NAMI_SOC_CPUFREQ_PRIME     0x18327800ULL
-#define NAMI_SOC_LMH_SILVER        0x18358800ULL
-#define NAMI_SOC_LMH_GOLD          0x18350800ULL
-#define NAMI_SOC_UFS_PHY           0x1d87000ULL
-#define NAMI_SOC_KLOG_MIRROR       0x27f200000ULL
-#define NAMI_SOC_KLOG_LL           0xb8241000ULL
-#define NAMI_SOC_USB_DWC3          0xa600000ULL
-#define NAMI_SOC_USB_QUSB2         0x88e2000ULL
-#define NAMI_SOC_USB_HSPHY         0x88e3000ULL
-#define NAMI_SOC_USB_QMP           0x88e8000ULL
-#define NAMI_SOC_IPA_REG           0x1e40000ULL
-#define NAMI_SOC_IPA_GSI           0x1e04000ULL
-#define NAMI_SOC_IPA_FW_MEM        0x8bc00000ULL
-#define NAMI_SOC_RMTFS_MEM         0xe1001000ULL
-#define NAMI_SOC_LLCC              0x9200000ULL
-#define NAMI_SOC_LLCC_BCAST        0x9600000ULL
-#define NAMI_SOC_LPI_TLMM          0x33c0000ULL
-#define NAMI_SOC_MIC_SE            0x984000ULL
-#define NAMI_SOC_TOUCH_SE          0x880000ULL
-#define NAMI_SOC_APSS_WDT          0x17c10000ULL
-#define NAMI_SOC_PS_HOLD           0xc264000ULL
-#define NAMI_SOC_IMEM_REASON       0x146ab65cULL
-#define NAMI_SOC_BC_TIMER_CTL      0x17c20000ULL
-#define NAMI_SOC_SPLASH_FB         0xa0000000ULL
-#define NAMI_SOC_DSI0              0xae94000ULL
-#define NAMI_SOC_MDSS_CARVE        0xa1400000ULL
-#define NAMI_SOC_DSI_PKT_MEM       0xa2200000ULL
-#define NAMI_SOC_CAM_IFE_LITE      0xacc4000ULL
-#define NAMI_SOC_CAM_CSID_LITE     0xacc8000ULL
-#define NAMI_SOC_CAM_CSIPHY0       0xace0000ULL
-#define NAMI_SOC_CAM_REFGEN        0xff1000ULL
-#define NAMI_SOC_CAM_ICP_SIERRA    0xac10000ULL
-#define NAMI_SOC_CAM_ICP_CPAS      0xac40000ULL
-#define NAMI_SOC_VENUS_CORE        0xaa00000ULL
-#define NAMI_SOC_VENUS_VCC         0xab00000ULL
-#define NAMI_SOC_VENUS_TBU         0x15182000ULL
-#define NAMI_SOC_VENUS_FW_MEM      0x86a00000ULL
-#define NAMI_SOC_VENUS_QBLK        0xa2600000ULL
-#define NAMI_SOC_VENUS_SMMU_TBL    0xa29fe000ULL
-#define NAMI_SOC_VENUS_NP_SLOT     0xa2a00000ULL
-#define NAMI_SOC_EFUSE             0x786000ULL
-#define NAMI_SOC_GPU_TRAIL         0xe2000000ULL
-#define NAMI_SOC_WLAN_POOL         0xe0000000ULL
-
 /* Compiled-in hardware default boot-args (explicit cmdline overrides; nami.nodefaults=1 disables) */
 #define NAMI_BOARD_DEFAULT_BOOTARGS "ufsrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1 sweetusb=2 sweetufs=15 tb24=1 sweetfb_noconsole=1 sectouch=1 sweetbl=1 flamecpufreq=2 sweetgov=4060 sweetgpufreq=4 sweetgpu=1 sweetmtl=3 sweetfbx=263 sectouchx=0xd sweetfbflip=1 sweetubwc=2 sweetbattery=1 sweethaptic=2 btbridge=1 sweetbtnub=7 adsp=2 adsp_sleep=1 sndgpio=1 sound=4 mic=1 micgain=51 sweetnfc=1 sweetbb=31 sweetabp=15 sweettorch=2 sweetcam=2 sweetcamdev=1 sb_idle_normal=1"
+
+/* SoC physical address key schema: X(ENUM_SUFFIX, dt_prop_name, builtin_pa_or_0) */
+#define NAMI_PA_LIST(X) \
+	X(SMEM, "smem", 0x80900000ULL) \
+	X(SMEM_SIZE, "smem_size", 0x200000ULL) \
+	X(TCSR_MUTEX, "tcsr_mutex", 0x1f40000ULL) \
+	X(SMEM_LOCK, "smem_lock", 0x1f43000ULL) \
+	X(APPS_SMMU, "apps_smmu", 0x15000000ULL) \
+	X(AOSS_QMP, "aoss_qmp", 0xc300000ULL) \
+	X(IPCC, "ipcc", 0x408000ULL) \
+	X(TSENS0_TM, "tsens0_tm", 0xc263000ULL) \
+	X(TSENS1_TM, "tsens1_tm", 0xc265000ULL) \
+	X(GPU, "gpu", 0x3d00000ULL) \
+	X(GPU_RSCC, "gpu_rscc", 0x3de0000ULL) \
+	X(GPUCC, "gpucc", 0x3d90000ULL) \
+	X(GPU_SMMU, "gpu_smmu", 0x3da0000ULL) \
+	X(GPU_ZAP, "gpu_zap", 0x8bc15400ULL) \
+	X(KREGISTRY, "kregistry", 0xc8000000ULL) \
+	X(ADSP_MEM, "adsp_mem", 0x89200000ULL) \
+	X(ADSP_MEM_SIZE, "adsp_mem_size", 0x2800000ULL) \
+	X(MPSS_MEM, "mpss_mem", 0x8c000000ULL) \
+	X(MPSS_MEM_SIZE, "mpss_mem_size", 0x11800000ULL) \
+	X(WLAN_MSA, "wlan_msa", 0x8ba00000ULL) \
+	X(WLAN_WCSS, "wlan_wcss", 0x18800000ULL) \
+	X(QUP0_WRAPPER, "qup0_wrapper", 0x8c0000ULL) \
+	X(BT_UART_SE, "bt_uart_se", 0x894000ULL) \
+	X(HAPTICS_SE, "haptics_se", 0x98c000ULL) \
+	X(GCC, "gcc", 0x100000ULL) \
+	X(CAMCC, "camcc", 0xad00000ULL) \
+	X(SPMI_CORE, "spmi_core", 0xc440000ULL) \
+	X(SPMI_CHNLS, "spmi_chnls", 0xc600000ULL) \
+	X(SPMI_OBS, "spmi_obs", 0xe600000ULL) \
+	X(SPMI_INTR, "spmi_intr", 0xe700000ULL) \
+	X(SPMI_CNFG, "spmi_cnfg", 0xc40a000ULL) \
+	X(TLMM, "tlmm", 0xf000000ULL) \
+	X(TLMM_SOUTH, "tlmm_south", 0xf100000ULL) \
+	X(TLMM_WEST, "tlmm_west", 0xf500000ULL) \
+	X(TLMM_EAST, "tlmm_east", 0xf900000ULL) \
+	X(CMD_DB, "cmd_db", 0x80860000ULL) \
+	X(RPMH_RSC, "rpmh_rsc", 0x18220000ULL) \
+	X(RPMH_DICT, "rpmh_dict", 0xc3f000cULL) \
+	X(PDC, "pdc", 0xb220000ULL) \
+	X(CPUFREQ_SILVER, "cpufreq_silver", 0x18323000ULL) \
+	X(CPUFREQ_GOLD, "cpufreq_gold", 0x18325800ULL) \
+	X(CPUFREQ_PRIME, "cpufreq_prime", 0x18327800ULL) \
+	X(LMH_SILVER, "lmh_silver", 0x18358800ULL) \
+	X(LMH_GOLD, "lmh_gold", 0x18350800ULL) \
+	X(UFS_PHY, "ufs_phy", 0x1d87000ULL) \
+	X(KLOG_MIRROR, "klog_mirror", 0x27f200000ULL) \
+	X(KLOG_LL, "klog_ll", 0xb8241000ULL) \
+	X(USB_DWC3, "usb_dwc3", 0xa600000ULL) \
+	X(USB_QUSB2, "usb_qusb2", 0x88e2000ULL) \
+	X(USB_HSPHY, "usb_hsphy", 0x88e3000ULL) \
+	X(USB_QMP, "usb_qmp", 0x88e8000ULL) \
+	X(IPA_REG, "ipa_reg", 0x1e40000ULL) \
+	X(IPA_GSI, "ipa_gsi", 0x1e04000ULL) \
+	X(IPA_FW_MEM, "ipa_fw_mem", 0x8bc00000ULL) \
+	X(RMTFS_MEM, "rmtfs_mem", 0xe1001000ULL) \
+	X(LLCC, "llcc", 0x9200000ULL) \
+	X(LLCC_BCAST, "llcc_bcast", 0x9600000ULL) \
+	X(LPI_TLMM, "lpi_tlmm", 0x33c0000ULL) \
+	X(MIC_SE, "mic_se", 0x984000ULL) \
+	X(TOUCH_SE, "touch_se", 0x880000ULL) \
+	X(APSS_WDT, "apss_wdt", 0x17c10000ULL) \
+	X(PS_HOLD, "ps_hold", 0xc264000ULL) \
+	X(IMEM_REASON, "imem_reason", 0x146ab65cULL) \
+	X(BC_TIMER_CTL, "bc_timer_ctl", 0x17c20000ULL) \
+	X(SPLASH_FB, "splash_fb", 0xa0000000ULL) \
+	X(MDSS, "mdss", 0xae00000ULL) \
+	X(DSI0, "dsi0", 0xae94000ULL) \
+	X(MDSS_CARVE, "mdss_carve", 0xa1400000ULL) \
+	X(DSI_PKT_MEM, "dsi_pkt_mem", 0xa2200000ULL) \
+	X(CAM_IFE_LITE, "cam_ife_lite", 0xacc4000ULL) \
+	X(CAM_CSID_LITE, "cam_csid_lite", 0xacc8000ULL) \
+	X(CAM_CSIPHY0, "cam_csiphy0", 0xace0000ULL) \
+	X(CAM_REFGEN, "cam_refgen", 0xff1000ULL) \
+	X(CAM_ICP_SIERRA, "cam_icp_sierra", 0xac10000ULL) \
+	X(CAM_ICP_CPAS, "cam_icp_cpas", 0xac40000ULL) \
+	X(VENUS_CORE, "venus_core", 0xaa00000ULL) \
+	X(VENUS_VCC, "venus_vcc", 0xab00000ULL) \
+	X(VENUS_TBU, "venus_tbu", 0x15182000ULL) \
+	X(VENUS_FW_MEM, "venus_fw_mem", 0x86a00000ULL) \
+	X(VENUS_QBLK, "venus_qblk", 0xa2600000ULL) \
+	X(VENUS_SMMU_TBL, "venus_smmu_tbl", 0xa29fe000ULL) \
+	X(VENUS_NP_SLOT, "venus_np_slot", 0xa2a00000ULL) \
+	X(EFUSE, "efuse", 0x786000ULL) \
+	X(GPU_TRAIL, "gpu_trail", 0xe2000000ULL) \
+	X(WLAN_POOL, "wlan_pool", 0xe0000000ULL) \
+
+/* SoC GIC INTID key schema (SPI + 32): X(ENUM_SUFFIX, dt_prop_name, builtin_intid_or_0) */
+#define NAMI_IRQ_LIST(X) \
+	X(APSS_WDT, "irq-apss_wdt", 32U) \
+	X(BC_TIMER, "irq-bc_timer", 40U) \
+	X(MDSS, "irq-mdss", 115U) \
+	X(TOUCH, "irq-touch", 240U) \
+	X(IPCC, "irq-ipcc", 261U) \
+	X(USB_DWC3, "irq-usb_dwc3", 272U) \
+	X(UFS, "irq-ufs", 297U) \
+	X(GPU, "irq-gpu", 332U) \
+	X(IPA_GSI, "irq-ipa_gsi", 464U) \
+	X(CAM_ICP, "irq-cam_icp", 495U) \
+	X(PMIC, "irq-pmic", 513U) \
+	X(BT_UART, "irq-bt_uart", 638U) \
+	X(WLAN_CE0, "irq-wlan_ce0", 164U) \
+	X(WLAN_CE1, "irq-wlan_ce1", 113U) \
+	X(WLAN_CE2, "irq-wlan_ce2", 447U) \
+	X(WLAN_CE3, "irq-wlan_ce3", 448U) \
+	X(WLAN_CE4, "irq-wlan_ce4", 449U) \
+	X(WLAN_CE5, "irq-wlan_ce5", 118U) \
+	X(WLAN_CE6, "irq-wlan_ce6", 126U) \
+	X(WLAN_CE7, "irq-wlan_ce7", 128U) \
+	X(WLAN_CE8, "irq-wlan_ce8", 114U) \
+	X(WLAN_CE9, "irq-wlan_ce9", 151U) \
+	X(WLAN_CE10, "irq-wlan_ce10", 152U) \
+	X(WLAN_CE11, "irq-wlan_ce11", 119U) \
+
+/* SoC SMMU stream ID key schema: X(ENUM_SUFFIX, dt_prop_name, builtin_sid_or_0, builtin_mask_or_0) */
+#define NAMI_STREAM_LIST(X) \
+	X(IPA_AP, "stream-ipa_ap", 0x520U, 0x0U) \
+	X(IPA_UC, "stream-ipa_uc", 0x522U, 0x0U) \
+	X(WLAN, "stream-wlan", 0xc0U, 0x1U) \
+	X(USB_DWC3, "stream-usb_dwc3", 0xe0U, 0x0U) \
+	X(AUDIO, "stream-audio", 0x1401U, 0x0U) \
+	X(FASTRPC_CB0, "stream-fastrpc_cb0", 0x1403U, 0x0U) \
+	X(FASTRPC_CB1, "stream-fastrpc_cb1", 0x1404U, 0x0U) \
+	X(FASTRPC_CB2, "stream-fastrpc_cb2", 0x1405U, 0x0U) \
+	X(CAM_IFE, "stream-cam_ife", 0x800U, 0x5e0U) \
+	X(CAM_ICP0, "stream-cam_icp0", 0x1042U, 0x0U) \
+	X(CAM_ICP1, "stream-cam_icp1", 0x11a0U, 0x0U) \
+	X(CAM_ICP2, "stream-cam_icp2", 0x1220U, 0x0U) \
+	X(CAM_ICP3, "stream-cam_icp3", 0x1300U, 0x20U) \
+	X(CAM_ICP4, "stream-cam_icp4", 0x1180U, 0x0U) \
+	X(CAM_ICP5, "stream-cam_icp5", 0x1200U, 0x0U) \
+	X(CAM_ICP6, "stream-cam_icp6", 0x11e0U, 0x0U) \
+	X(CAM_ICP7, "stream-cam_icp7", 0x1260U, 0x0U) \
+	X(VENUS0, "stream-venus0", 0x1380U, 0x0U) \
+	X(VENUS1, "stream-venus1", 0x13a0U, 0x0U) \
+	X(VENUS2, "stream-venus2", 0x13c0U, 0x0U) \
+	X(VENUS3, "stream-venus3", 0x13e0U, 0x0U) \
+	X(VENUS4, "stream-venus4", 0x1360U, 0x0U) \
+	X(VENUS_NP, "stream-venus_np", 0x1304U, 0xe0U) \
+	X(GPU_USER, "stream-gpu_user", 0x0U, 0x401U) \
+	X(GMU_KERNEL, "stream-gmu_kernel", 0x5U, 0x400U) \
+	X(GMU_AUX, "stream-gmu_aux", 0x4U, 0x0U) \
+
 #endif /* !ASSEMBLER */
 
 #endif /* !_PEXPERT_ARM64_NAMI_BOARD_GEN_H */

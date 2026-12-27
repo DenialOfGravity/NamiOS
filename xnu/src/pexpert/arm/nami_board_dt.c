@@ -1,9 +1,10 @@
 /*
- * nami_board_dt.c — Runtime board metadata & SoC physical-address table (SYS-11).
+ * nami_board_dt.c — Runtime board metadata & SoC address/IRQ/stream table (SYS-11).
  *
  * Reads /chosen/nami-board once in PE_init_platform(FALSE, ...) right after
- * SecureDTInit() (before arm_vm_init()) and copies all strings and 64-bit
- * addresses into static kernel buffers. No pointers into the ADT are kept.
+ * SecureDTInit() (before arm_vm_init()) and copies all strings, 64-bit PAs,
+ * 32-bit GIC INTIDs, and (sid, mask) SMMU stream tuples into static kernel
+ * buffers. No pointers into the ADT are kept.
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
 
@@ -25,93 +26,32 @@ static char nami_dt_missing[512];
 
 static uint64_t nami_dt_pa[NAMI_PA_COUNT];
 static bool nami_dt_pa_valid[NAMI_PA_COUNT];
+
+static uint32_t nami_dt_irq[NAMI_IRQ_COUNT];
+static bool nami_dt_irq_valid[NAMI_IRQ_COUNT];
+
+static uint32_t nami_dt_stream_sid[NAMI_STREAM_COUNT];
+static uint32_t nami_dt_stream_mask[NAMI_STREAM_COUNT];
+static bool nami_dt_stream_valid[NAMI_STREAM_COUNT];
+
 static bool nami_dt_initialized = false;
 
 static const char *const nami_pa_dt_names[NAMI_PA_COUNT] = {
-	[NAMI_PA_SMEM]           = "smem",
-	[NAMI_PA_SMEM_SIZE]      = "smem_size",
-	[NAMI_PA_TCSR_MUTEX]     = "tcsr_mutex",
-	[NAMI_PA_SMEM_LOCK]      = "smem_lock",
-	[NAMI_PA_APPS_SMMU]      = "apps_smmu",
-	[NAMI_PA_AOSS_QMP]       = "aoss_qmp",
-	[NAMI_PA_IPCC]           = "ipcc",
-	[NAMI_PA_TSENS0_TM]      = "tsens0_tm",
-	[NAMI_PA_TSENS1_TM]      = "tsens1_tm",
-	[NAMI_PA_GPU]            = "gpu",
-	[NAMI_PA_GPU_RSCC]       = "gpu_rscc",
-	[NAMI_PA_GPUCC]          = "gpucc",
-	[NAMI_PA_GPU_SMMU]       = "gpu_smmu",
-	[NAMI_PA_GPU_ZAP]        = "gpu_zap",
-	[NAMI_PA_KREGISTRY]      = "kregistry",
-	[NAMI_PA_ADSP_MEM]       = "adsp_mem",
-	[NAMI_PA_ADSP_MEM_SIZE]  = "adsp_mem_size",
-	[NAMI_PA_MPSS_MEM]       = "mpss_mem",
-	[NAMI_PA_MPSS_MEM_SIZE]  = "mpss_mem_size",
-	[NAMI_PA_WLAN_MSA]       = "wlan_msa",
-	[NAMI_PA_WLAN_WCSS]      = "wlan_wcss",
-	[NAMI_PA_QUP0_WRAPPER]   = "qup0_wrapper",
-	[NAMI_PA_BT_UART_SE]     = "bt_uart_se",
-	[NAMI_PA_HAPTICS_SE]     = "haptics_se",
-	[NAMI_PA_GCC]            = "gcc",
-	[NAMI_PA_CAMCC]          = "camcc",
-	[NAMI_PA_SPMI_CORE]      = "spmi_core",
-	[NAMI_PA_SPMI_CHNLS]     = "spmi_chnls",
-	[NAMI_PA_SPMI_OBS]       = "spmi_obs",
-	[NAMI_PA_SPMI_INTR]      = "spmi_intr",
-	[NAMI_PA_SPMI_CNFG]      = "spmi_cnfg",
-	[NAMI_PA_TLMM]           = "tlmm",
-	[NAMI_PA_TLMM_SOUTH]     = "tlmm_south",
-	[NAMI_PA_TLMM_WEST]      = "tlmm_west",
-	[NAMI_PA_TLMM_EAST]      = "tlmm_east",
-	[NAMI_PA_CMD_DB]         = "cmd_db",
-	[NAMI_PA_RPMH_RSC]       = "rpmh_rsc",
-	[NAMI_PA_RPMH_DICT]      = "rpmh_dict",
-	[NAMI_PA_PDC]            = "pdc",
-	[NAMI_PA_CPUFREQ_SILVER] = "cpufreq_silver",
-	[NAMI_PA_CPUFREQ_GOLD]   = "cpufreq_gold",
-	[NAMI_PA_CPUFREQ_PRIME]  = "cpufreq_prime",
-	[NAMI_PA_LMH_SILVER]     = "lmh_silver",
-	[NAMI_PA_LMH_GOLD]       = "lmh_gold",
-	[NAMI_PA_UFS_PHY]        = "ufs_phy",
-	[NAMI_PA_KLOG_MIRROR]    = "klog_mirror",
-	[NAMI_PA_KLOG_LL]        = "klog_ll",
-	[NAMI_PA_USB_DWC3]       = "usb_dwc3",
-	[NAMI_PA_USB_QUSB2]      = "usb_qusb2",
-	[NAMI_PA_USB_HSPHY]      = "usb_hsphy",
-	[NAMI_PA_USB_QMP]        = "usb_qmp",
-	[NAMI_PA_IPA_REG]        = "ipa_reg",
-	[NAMI_PA_IPA_GSI]        = "ipa_gsi",
-	[NAMI_PA_IPA_FW_MEM]     = "ipa_fw_mem",
-	[NAMI_PA_RMTFS_MEM]      = "rmtfs_mem",
-	[NAMI_PA_LLCC]           = "llcc",
-	[NAMI_PA_LLCC_BCAST]     = "llcc_bcast",
-	[NAMI_PA_LPI_TLMM]       = "lpi_tlmm",
-	[NAMI_PA_MIC_SE]         = "mic_se",
-	[NAMI_PA_TOUCH_SE]       = "touch_se",
-	[NAMI_PA_APSS_WDT]       = "apss_wdt",
-	[NAMI_PA_PS_HOLD]        = "ps_hold",
-	[NAMI_PA_IMEM_REASON]    = "imem_reason",
-	[NAMI_PA_BC_TIMER_CTL]   = "bc_timer_ctl",
-	[NAMI_PA_SPLASH_FB]      = "splash_fb",
-	[NAMI_PA_DSI0]           = "dsi0",
-	[NAMI_PA_MDSS_CARVE]     = "mdss_carve",
-	[NAMI_PA_DSI_PKT_MEM]    = "dsi_pkt_mem",
-	[NAMI_PA_CAM_IFE_LITE]   = "cam_ife_lite",
-	[NAMI_PA_CAM_CSID_LITE]  = "cam_csid_lite",
-	[NAMI_PA_CAM_CSIPHY0]    = "cam_csiphy0",
-	[NAMI_PA_CAM_REFGEN]     = "cam_refgen",
-	[NAMI_PA_CAM_ICP_SIERRA] = "cam_icp_sierra",
-	[NAMI_PA_CAM_ICP_CPAS]   = "cam_icp_cpas",
-	[NAMI_PA_VENUS_CORE]     = "venus_core",
-	[NAMI_PA_VENUS_VCC]      = "venus_vcc",
-	[NAMI_PA_VENUS_TBU]      = "venus_tbu",
-	[NAMI_PA_VENUS_FW_MEM]   = "venus_fw_mem",
-	[NAMI_PA_VENUS_QBLK]     = "venus_qblk",
-	[NAMI_PA_VENUS_SMMU_TBL] = "venus_smmu_tbl",
-	[NAMI_PA_VENUS_NP_SLOT]  = "venus_np_slot",
-	[NAMI_PA_EFUSE]          = "efuse",
-	[NAMI_PA_GPU_TRAIL]      = "gpu_trail",
-	[NAMI_PA_WLAN_POOL]      = "wlan_pool",
+#define NAMI_PA_NAME(name, prop, val) [NAMI_PA_##name] = prop,
+	NAMI_PA_LIST(NAMI_PA_NAME)
+#undef NAMI_PA_NAME
+};
+
+static const char *const nami_irq_dt_names[NAMI_IRQ_COUNT] = {
+#define NAMI_IRQ_NAME(name, prop, val) [NAMI_IRQ_##name] = prop,
+	NAMI_IRQ_LIST(NAMI_IRQ_NAME)
+#undef NAMI_IRQ_NAME
+};
+
+static const char *const nami_stream_dt_names[NAMI_STREAM_COUNT] = {
+#define NAMI_STREAM_NAME(name, prop, sid, mask) [NAMI_STREAM_##name] = prop,
+	NAMI_STREAM_LIST(NAMI_STREAM_NAME)
+#undef NAMI_STREAM_NAME
 };
 
 static void
@@ -173,90 +113,21 @@ nami_append_missing(const char *key)
 
 #ifndef NAMI_BOARD_GENERIC
 static const uint64_t nami_builtin_pa[NAMI_PA_COUNT] = {
-	[NAMI_PA_SMEM]           = NAMI_SOC_SMEM,
-	[NAMI_PA_SMEM_SIZE]      = NAMI_SOC_SMEM_SIZE,
-	[NAMI_PA_TCSR_MUTEX]     = NAMI_SOC_TCSR_MUTEX,
-	[NAMI_PA_SMEM_LOCK]      = NAMI_SOC_SMEM_LOCK,
-	[NAMI_PA_APPS_SMMU]      = NAMI_SOC_APPS_SMMU,
-	[NAMI_PA_AOSS_QMP]       = NAMI_SOC_AOSS_QMP,
-	[NAMI_PA_IPCC]           = NAMI_SOC_IPCC,
-	[NAMI_PA_TSENS0_TM]      = NAMI_SOC_TSENS0_TM,
-	[NAMI_PA_TSENS1_TM]      = NAMI_SOC_TSENS1_TM,
-	[NAMI_PA_GPU]            = NAMI_SOC_GPU,
-	[NAMI_PA_GPU_RSCC]       = NAMI_SOC_GPU_RSCC,
-	[NAMI_PA_GPUCC]          = NAMI_SOC_GPUCC,
-	[NAMI_PA_GPU_SMMU]       = NAMI_SOC_GPU_SMMU,
-	[NAMI_PA_GPU_ZAP]        = NAMI_SOC_GPU_ZAP,
-	[NAMI_PA_KREGISTRY]      = NAMI_SOC_KREGISTRY,
-	[NAMI_PA_ADSP_MEM]       = NAMI_SOC_ADSP_MEM,
-	[NAMI_PA_ADSP_MEM_SIZE]  = NAMI_SOC_ADSP_MEM_SIZE,
-	[NAMI_PA_MPSS_MEM]       = NAMI_SOC_MPSS_MEM,
-	[NAMI_PA_MPSS_MEM_SIZE]  = NAMI_SOC_MPSS_MEM_SIZE,
-	[NAMI_PA_WLAN_MSA]       = NAMI_SOC_WLAN_MSA,
-	[NAMI_PA_WLAN_WCSS]      = NAMI_SOC_WLAN_WCSS,
-	[NAMI_PA_QUP0_WRAPPER]   = NAMI_SOC_QUP0_WRAPPER,
-	[NAMI_PA_BT_UART_SE]     = NAMI_SOC_BT_UART_SE,
-	[NAMI_PA_HAPTICS_SE]     = NAMI_SOC_HAPTICS_SE,
-	[NAMI_PA_GCC]            = NAMI_SOC_GCC,
-	[NAMI_PA_CAMCC]          = NAMI_SOC_CAMCC,
-	[NAMI_PA_SPMI_CORE]      = NAMI_SOC_SPMI_CORE,
-	[NAMI_PA_SPMI_CHNLS]     = NAMI_SOC_SPMI_CHNLS,
-	[NAMI_PA_SPMI_OBS]       = NAMI_SOC_SPMI_OBS,
-	[NAMI_PA_SPMI_INTR]      = NAMI_SOC_SPMI_INTR,
-	[NAMI_PA_SPMI_CNFG]      = NAMI_SOC_SPMI_CNFG,
-	[NAMI_PA_TLMM]           = NAMI_SOC_TLMM,
-	[NAMI_PA_TLMM_SOUTH]     = NAMI_SOC_TLMM_SOUTH,
-	[NAMI_PA_TLMM_WEST]      = NAMI_SOC_TLMM_WEST,
-	[NAMI_PA_TLMM_EAST]      = NAMI_SOC_TLMM_EAST,
-	[NAMI_PA_CMD_DB]         = NAMI_SOC_CMD_DB,
-	[NAMI_PA_RPMH_RSC]       = NAMI_SOC_RPMH_RSC,
-	[NAMI_PA_RPMH_DICT]      = NAMI_SOC_RPMH_DICT,
-	[NAMI_PA_PDC]            = NAMI_SOC_PDC,
-	[NAMI_PA_CPUFREQ_SILVER] = NAMI_SOC_CPUFREQ_SILVER,
-	[NAMI_PA_CPUFREQ_GOLD]   = NAMI_SOC_CPUFREQ_GOLD,
-	[NAMI_PA_CPUFREQ_PRIME]  = NAMI_SOC_CPUFREQ_PRIME,
-	[NAMI_PA_LMH_SILVER]     = NAMI_SOC_LMH_SILVER,
-	[NAMI_PA_LMH_GOLD]       = NAMI_SOC_LMH_GOLD,
-	[NAMI_PA_UFS_PHY]        = NAMI_SOC_UFS_PHY,
-	[NAMI_PA_KLOG_MIRROR]    = NAMI_SOC_KLOG_MIRROR,
-	[NAMI_PA_KLOG_LL]        = NAMI_SOC_KLOG_LL,
-	[NAMI_PA_USB_DWC3]       = NAMI_SOC_USB_DWC3,
-	[NAMI_PA_USB_QUSB2]      = NAMI_SOC_USB_QUSB2,
-	[NAMI_PA_USB_HSPHY]      = NAMI_SOC_USB_HSPHY,
-	[NAMI_PA_USB_QMP]        = NAMI_SOC_USB_QMP,
-	[NAMI_PA_IPA_REG]        = NAMI_SOC_IPA_REG,
-	[NAMI_PA_IPA_GSI]        = NAMI_SOC_IPA_GSI,
-	[NAMI_PA_IPA_FW_MEM]     = NAMI_SOC_IPA_FW_MEM,
-	[NAMI_PA_RMTFS_MEM]      = NAMI_SOC_RMTFS_MEM,
-	[NAMI_PA_LLCC]           = NAMI_SOC_LLCC,
-	[NAMI_PA_LLCC_BCAST]     = NAMI_SOC_LLCC_BCAST,
-	[NAMI_PA_LPI_TLMM]       = NAMI_SOC_LPI_TLMM,
-	[NAMI_PA_MIC_SE]         = NAMI_SOC_MIC_SE,
-	[NAMI_PA_TOUCH_SE]       = NAMI_SOC_TOUCH_SE,
-	[NAMI_PA_APSS_WDT]       = NAMI_SOC_APSS_WDT,
-	[NAMI_PA_PS_HOLD]        = NAMI_SOC_PS_HOLD,
-	[NAMI_PA_IMEM_REASON]    = NAMI_SOC_IMEM_REASON,
-	[NAMI_PA_BC_TIMER_CTL]   = NAMI_SOC_BC_TIMER_CTL,
-	[NAMI_PA_SPLASH_FB]      = NAMI_SOC_SPLASH_FB,
-	[NAMI_PA_DSI0]           = NAMI_SOC_DSI0,
-	[NAMI_PA_MDSS_CARVE]     = NAMI_SOC_MDSS_CARVE,
-	[NAMI_PA_DSI_PKT_MEM]    = NAMI_SOC_DSI_PKT_MEM,
-	[NAMI_PA_CAM_IFE_LITE]   = NAMI_SOC_CAM_IFE_LITE,
-	[NAMI_PA_CAM_CSID_LITE]  = NAMI_SOC_CAM_CSID_LITE,
-	[NAMI_PA_CAM_CSIPHY0]    = NAMI_SOC_CAM_CSIPHY0,
-	[NAMI_PA_CAM_REFGEN]     = NAMI_SOC_CAM_REFGEN,
-	[NAMI_PA_CAM_ICP_SIERRA] = NAMI_SOC_CAM_ICP_SIERRA,
-	[NAMI_PA_CAM_ICP_CPAS]   = NAMI_SOC_CAM_ICP_CPAS,
-	[NAMI_PA_VENUS_CORE]     = NAMI_SOC_VENUS_CORE,
-	[NAMI_PA_VENUS_VCC]      = NAMI_SOC_VENUS_VCC,
-	[NAMI_PA_VENUS_TBU]      = NAMI_SOC_VENUS_TBU,
-	[NAMI_PA_VENUS_FW_MEM]   = NAMI_SOC_VENUS_FW_MEM,
-	[NAMI_PA_VENUS_QBLK]     = NAMI_SOC_VENUS_QBLK,
-	[NAMI_PA_VENUS_SMMU_TBL] = NAMI_SOC_VENUS_SMMU_TBL,
-	[NAMI_PA_VENUS_NP_SLOT]  = NAMI_SOC_VENUS_NP_SLOT,
-	[NAMI_PA_EFUSE]          = NAMI_SOC_EFUSE,
-	[NAMI_PA_GPU_TRAIL]      = NAMI_SOC_GPU_TRAIL,
-	[NAMI_PA_WLAN_POOL]      = NAMI_SOC_WLAN_POOL,
+#define NAMI_PA_BUILTIN(name, prop, val) [NAMI_PA_##name] = (val),
+	NAMI_PA_LIST(NAMI_PA_BUILTIN)
+#undef NAMI_PA_BUILTIN
+};
+
+static const uint32_t nami_builtin_irq[NAMI_IRQ_COUNT] = {
+#define NAMI_IRQ_BUILTIN(name, prop, val) [NAMI_IRQ_##name] = (val),
+	NAMI_IRQ_LIST(NAMI_IRQ_BUILTIN)
+#undef NAMI_IRQ_BUILTIN
+};
+
+static const struct { uint32_t sid, mask; } nami_builtin_stream[NAMI_STREAM_COUNT] = {
+#define NAMI_STREAM_BUILTIN(name, prop, s, m) [NAMI_STREAM_##name] = { (s), (m) },
+	NAMI_STREAM_LIST(NAMI_STREAM_BUILTIN)
+#undef NAMI_STREAM_BUILTIN
 };
 
 static void
@@ -272,6 +143,15 @@ nami_board_load_builtin(void)
 	for (unsigned int i = 0; i < NAMI_PA_COUNT; i++) {
 		nami_dt_pa[i] = nami_builtin_pa[i];
 		nami_dt_pa_valid[i] = (nami_builtin_pa[i] != 0);
+	}
+	for (unsigned int i = 0; i < NAMI_IRQ_COUNT; i++) {
+		nami_dt_irq[i] = nami_builtin_irq[i];
+		nami_dt_irq_valid[i] = (nami_builtin_irq[i] != 0);
+	}
+	for (unsigned int i = 0; i < NAMI_STREAM_COUNT; i++) {
+		nami_dt_stream_sid[i] = nami_builtin_stream[i].sid;
+		nami_dt_stream_mask[i] = nami_builtin_stream[i].mask;
+		nami_dt_stream_valid[i] = true;
 	}
 }
 #endif /* !NAMI_BOARD_GENERIC */
@@ -291,10 +171,20 @@ nami_board_init_dt(void)
 		nami_dt_pa[i] = 0;
 		nami_dt_pa_valid[i] = false;
 	}
+	for (unsigned int i = 0; i < NAMI_IRQ_COUNT; i++) {
+		nami_dt_irq[i] = 0;
+		nami_dt_irq_valid[i] = false;
+	}
+	for (unsigned int i = 0; i < NAMI_STREAM_COUNT; i++) {
+		nami_dt_stream_sid[i] = 0;
+		nami_dt_stream_mask[i] = 0;
+		nami_dt_stream_valid[i] = false;
+	}
 
 	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &entry) == kSuccess &&
 	    entry != NULL) {
 		bool used_builtin = false;
+		bool had_missing = false;
 
 		nami_copy_dt_str(entry, "codename", nami_dt_codename, sizeof(nami_dt_codename));
 		nami_copy_dt_str(entry, "model", nami_dt_model, sizeof(nami_dt_model));
@@ -347,16 +237,78 @@ nami_board_init_dt(void)
 					continue;
 				}
 			}
+			nami_append_missing(name);
+			had_missing = true;
 #ifndef NAMI_BOARD_GENERIC
 			if (nami_builtin_pa[i] != 0) {
 				nami_dt_pa[i] = nami_builtin_pa[i];
 				nami_dt_pa_valid[i] = true;
-				nami_append_missing(name);
 				used_builtin = true;
 			}
 #endif
 		}
-		nami_copy_cstr(nami_dt_source, sizeof(nami_dt_source), used_builtin ? "adt+builtin" : "adt");
+
+		for (unsigned int i = 0; i < NAMI_IRQ_COUNT; i++) {
+			void const *prop = NULL;
+			unsigned int size = 0;
+			const char *name = nami_irq_dt_names[i];
+			if (name == NULL) {
+				continue;
+			}
+			if (SecureDTGetProperty(entry, name, &prop, &size) == kSuccess &&
+			    prop != NULL && size == sizeof(uint32_t)) {
+				uint32_t val = 0;
+				memcpy(&val, prop, sizeof(val));
+				if (val != 0) {
+					nami_dt_irq[i] = val;
+					nami_dt_irq_valid[i] = true;
+					continue;
+				}
+			}
+			nami_append_missing(name);
+			had_missing = true;
+#ifndef NAMI_BOARD_GENERIC
+			if (nami_builtin_irq[i] != 0) {
+				nami_dt_irq[i] = nami_builtin_irq[i];
+				nami_dt_irq_valid[i] = true;
+				used_builtin = true;
+			}
+#endif
+		}
+
+		for (unsigned int i = 0; i < NAMI_STREAM_COUNT; i++) {
+			void const *prop = NULL;
+			unsigned int size = 0;
+			const char *name = nami_stream_dt_names[i];
+			if (name == NULL) {
+				continue;
+			}
+			/*
+			 * 0 is a valid stream ID (e.g. GPU gfx3d_user = 0):
+			 * presence is determined solely by the ADT property existing
+			 * with the exact 8-byte (u32 sid, u32 mask) layout.
+			 * Never fall back to a guessed/default stream ID on partial ADT.
+			 */
+			if (SecureDTGetProperty(entry, name, &prop, &size) == kSuccess &&
+			    prop != NULL && size == 2 * sizeof(uint32_t)) {
+				uint32_t pair[2] = { 0, 0 };
+				memcpy(pair, prop, sizeof(pair));
+				nami_dt_stream_sid[i] = pair[0];
+				nami_dt_stream_mask[i] = pair[1];
+				nami_dt_stream_valid[i] = true;
+				continue;
+			}
+			nami_append_missing(name);
+			had_missing = true;
+		}
+
+		if (used_builtin) {
+			nami_copy_cstr(nami_dt_source, sizeof(nami_dt_source), "adt+builtin");
+		} else if (had_missing) {
+			nami_copy_cstr(nami_dt_source, sizeof(nami_dt_source), "adt-partial");
+		} else {
+			nami_copy_cstr(nami_dt_source, sizeof(nami_dt_source), "adt");
+		}
 		return;
 	}
 
@@ -375,6 +327,33 @@ nami_soc_pa(nami_pa_id_t id, uint64_t *out_pa)
 	}
 	if (out_pa != NULL) {
 		*out_pa = nami_dt_pa[id];
+	}
+	return true;
+}
+
+bool
+nami_soc_irq(nami_irq_id_t id, uint32_t *out_intid)
+{
+	if ((unsigned int)id >= NAMI_IRQ_COUNT || !nami_dt_irq_valid[id] || nami_dt_irq[id] == 0) {
+		return false;
+	}
+	if (out_intid != NULL) {
+		*out_intid = nami_dt_irq[id];
+	}
+	return true;
+}
+
+bool
+nami_soc_stream(nami_stream_id_t id, uint32_t *out_sid, uint32_t *out_mask)
+{
+	if ((unsigned int)id >= NAMI_STREAM_COUNT || !nami_dt_stream_valid[id]) {
+		return false;
+	}
+	if (out_sid != NULL) {
+		*out_sid = nami_dt_stream_sid[id];
+	}
+	if (out_mask != NULL) {
+		*out_mask = nami_dt_stream_mask[id];
 	}
 	return true;
 }

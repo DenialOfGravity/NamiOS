@@ -176,7 +176,7 @@ lmh_silver = 0x18358800
 lmh_gold = 0x18350800
 # UFS PHY and reset-surviving klog carve-outs
 ufs_phy = 0x1d87000
-klog_mirror = 0x27f200000
+klog_mirror = 0x27f200000 # NamiOS choice: uncached crash-rescue klog mirror above XNU RAM
 klog_ll = 0xb8241000
 # USB DWC3 and PHYs
 usb_dwc3 = 0xa600000
@@ -187,7 +187,7 @@ usb_qmp = 0x88e8000
 ipa_reg = 0x1e40000
 ipa_gsi = 0x1e04000
 ipa_fw_mem = 0x8bc00000
-rmtfs_mem = 0xe1001000
+rmtfs_mem = 0xe1001000    # NamiOS choice: low-RAM RMTFS carve-out outside XNU
 # LLCC system cache
 llcc = 0x9200000
 llcc_bcast = 0x9600000
@@ -200,11 +200,12 @@ apss_wdt = 0x17c10000
 ps_hold = 0xc264000
 imem_reason = 0x146ab65c
 bc_timer_ctl = 0x17c20000
-# Display splash, DSI0, and scanout/packet carve-outs
+# Display splash, MDSS, DSI0, and scanout/packet carve-outs
 splash_fb = 0xa0000000
+mdss = 0xae00000
 dsi0 = 0xae94000
-mdss_carve = 0xa1400000
-dsi_pkt_mem = 0xa2200000
+mdss_carve = 0xa1400000   # NamiOS choice: scanout carve-out inside cont_splash_region
+dsi_pkt_mem = 0xa2200000  # NamiOS choice: DSI command packet buffer inside cont_splash_region
 # Camera and ICP
 cam_ife_lite = 0xacc4000
 cam_csid_lite = 0xacc8000
@@ -217,10 +218,66 @@ venus_core = 0xaa00000
 venus_vcc = 0xab00000
 venus_tbu = 0x15182000
 venus_fw_mem = 0x86a00000
-venus_qblk = 0xa2600000
-venus_smmu_tbl = 0xa29fe000
-venus_np_slot = 0xa2a00000
+venus_qblk = 0xa2600000     # NamiOS choice: Venus HFI queues + SFR carve-out
+venus_smmu_tbl = 0xa29fe000 # NamiOS choice: Venus SMMU L1/L2 page tables inside venus_qblk
+venus_np_slot = 0xa2a00000  # NamiOS choice: Venus secure non-pixel 1 MB slot
 efuse = 0x786000
-# GPU / WLAN low-RAM pools
-gpu_trail = 0xe2000000
-wlan_pool = 0xe0000000
+# GPU / WLAN low-RAM pools (NamiOS choices outside XNU RAM)
+gpu_trail = 0xe2000000    # NamiOS choice: GPU a6_log mirror
+wlan_pool = 0xe0000000    # NamiOS choice: WLAN DMA pool
+
+# SM7250 (lito) GIC interrupt IDs (GIC INTID = SPI number + 32; edge/level stays in the driver).
+[soc.irqs]
+apss_wdt = 32     # SPI 0   (qcom,kpss-wdt bark)
+bc_timer = 40     # SPI 8   (arm,armv7-timer-mem frame 0)
+mdss = 115        # SPI 83  (MDSS/MDP display)
+touch = 240       # SPI 208 (TLMM summary / SEC touch)
+ipcc = 261        # SPI 229 (IPCC APSS client)
+usb_dwc3 = 272    # SPI 240 (USB DWC3 primary)
+ufs = 297         # SPI 265 (UFS host controller)
+gpu = 332         # SPI 300 (KGSL/Adreno GPU)
+ipa_gsi = 464     # SPI 432 (IPA GSI)
+cam_icp = 495     # SPI 463 (Camera ICP A5)
+pmic = 513        # SPI 481 (SPMI PMIC arbiter / PDC pin 1)
+bt_uart = 638     # SPI 606 (QUPv3 SE5 BT UART)
+wlan_ce0 = 164    # SPI 132 (WCN3990 CE0)
+wlan_ce1 = 113    # SPI 81  (WCN3990 CE1)
+wlan_ce2 = 447    # SPI 415 (WCN3990 CE2)
+wlan_ce3 = 448    # SPI 416 (WCN3990 CE3)
+wlan_ce4 = 449    # SPI 417 (WCN3990 CE4)
+wlan_ce5 = 118    # SPI 86  (WCN3990 CE5)
+wlan_ce6 = 126    # SPI 94  (WCN3990 CE6)
+wlan_ce7 = 128    # SPI 96  (WCN3990 CE7)
+wlan_ce8 = 114    # SPI 82  (WCN3990 CE8)
+wlan_ce9 = 151    # SPI 119 (WCN3990 CE9)
+wlan_ce10 = 152   # SPI 120 (WCN3990 CE10)
+wlan_ce11 = 119   # SPI 87  (WCN3990 CE11)
+
+# SM7250 (lito) SMMU stream IDs as [sid, mask] (0 is a valid stream ID, e.g. GPU user = [0x0, 0x401]).
+[soc.streams]
+ipa_ap = [0x520, 0x0]       # IPA AP stream (apps_smmu)
+ipa_uc = [0x522, 0x0]       # IPA uC stream (apps_smmu)
+wlan = [0xc0, 0x1]          # WCN3990 WLAN (apps_smmu)
+usb_dwc3 = [0xe0, 0x0]      # USB DWC3 primary (apps_smmu)
+audio = [0x1401, 0x0]       # ADSP audio ION (apps_smmu; low 4 bits form DSP SID tag)
+fastrpc_cb0 = [0x1403, 0x0] # FastRPC compute CB10 (apps_smmu)
+fastrpc_cb1 = [0x1404, 0x0] # FastRPC compute CB11 (apps_smmu)
+fastrpc_cb2 = [0x1405, 0x0] # FastRPC compute CB12 (apps_smmu)
+cam_ife = [0x800, 0x5e0]    # Camera IFE-lite capture (apps_smmu)
+cam_icp0 = [0x1042, 0x0]    # Camera ICP A5 (apps_smmu)
+cam_icp1 = [0x11a0, 0x0]
+cam_icp2 = [0x1220, 0x0]
+cam_icp3 = [0x1300, 0x20]
+cam_icp4 = [0x1180, 0x0]
+cam_icp5 = [0x1200, 0x0]
+cam_icp6 = [0x11e0, 0x0]
+cam_icp7 = [0x1260, 0x0]
+venus0 = [0x1380, 0x0]      # Venus video decoder streams (apps_smmu)
+venus1 = [0x13a0, 0x0]
+venus2 = [0x13c0, 0x0]
+venus3 = [0x13e0, 0x0]
+venus4 = [0x1360, 0x0]
+venus_np = [0x1304, 0xe0]   # Venus CVP non-pixel secure persist (apps_smmu)
+gpu_user = [0x0, 0x401]     # Adreno gfx3d_user (kgsl_smmu; 0 is valid)
+gmu_kernel = [0x5, 0x400]   # Adreno gmu_kernel (kgsl_smmu)
+gmu_aux = [0x4, 0x0]        # Adreno GMU auxiliary stream (kgsl_smmu)

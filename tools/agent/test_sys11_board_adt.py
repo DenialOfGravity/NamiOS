@@ -199,6 +199,23 @@ class TestSys11BoardAdt(unittest.TestCase):
                 self.assertIn(k, mk_props, f"missing [soc.addrs] key {k}")
                 self.assertEqual(struct.unpack("<Q", mk_props[k])[0], v, f"mismatch for {k}")
 
+            raw_toml = mkadt.load_device_toml(repo_dir=REPO)
+            soc = raw_toml.get("soc") or {}
+            irqs = soc.get("irqs") or {}
+            streams = soc.get("streams") or {}
+            self.assertGreaterEqual(len(irqs), 24)
+            self.assertGreaterEqual(len(streams), 26)
+            for k, v in irqs.items():
+                prop = f"irq-{k}"
+                self.assertIn(prop, mk_props, f"missing [soc.irqs] key {prop}")
+                self.assertEqual(struct.unpack("<I", mk_props[prop])[0], int(v), f"mismatch for {prop}")
+            for k, pair in streams.items():
+                prop = f"stream-{k}"
+                self.assertIn(prop, mk_props, f"missing [soc.streams] key {prop}")
+                self.assertEqual(struct.unpack("<II", mk_props[prop]), (int(pair[0]), int(pair[1])), f"mismatch for {prop}")
+            # 0 is a valid stream ID (GPU gfx3d_user)
+            self.assertEqual(struct.unpack("<II", mk_props["stream-gpu_user"]), (0, 0x401))
+
 
 if __name__ == "__main__":
     unittest.main()

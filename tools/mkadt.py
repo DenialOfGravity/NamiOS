@@ -325,7 +325,10 @@ def build_nami_board_node(device_data, phandle_val):
             raise ValueError(f'device.toml [device] missing required key {req!r}')
     boot_defs = (device_data.get('boot') or {}).get('defaults') or {}
     default_args = ' '.join(f'{k}={v}' for k, v in boot_defs.items())
-    addrs = (device_data.get('soc') or {}).get('addrs') or {}
+    soc = device_data.get('soc') or {}
+    addrs = soc.get('addrs') or {}
+    irqs = soc.get('irqs') or {}
+    streams = soc.get('streams') or {}
 
     props = [
         ('AAPL,phandle', u32(phandle_val)),
@@ -341,9 +344,29 @@ def build_nami_board_node(device_data, phandle_val):
         ks = str(k)
         if not ks.isascii() or len(ks) >= 32:
             raise ValueError(f'[soc.addrs] key {ks!r} must be ASCII and < 32 bytes for ADT')
-        if ks in _NAMI_BOARD_RESERVED_KEYS:
-            raise ValueError(f'[soc.addrs] key {ks!r} collides with /chosen/nami-board metadata key')
+        if ks in _NAMI_BOARD_RESERVED_KEYS or ks.startswith(('irq-', 'stream-')):
+            raise ValueError(f'[soc.addrs] key {ks!r} collides with /chosen/nami-board metadata or prefix')
         props.append((ks, u64(int(v))))
+
+    for k, v in irqs.items():
+        prop = f'irq-{k}'
+        if not prop.isascii() or len(prop) >= 32:
+            raise ValueError(f'[soc.irqs] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+        iv = int(v)
+        if iv < 0 or iv > 0xffffffff:
+            raise ValueError(f'[soc.irqs].{k} out of uint32 range: {iv}')
+        props.append((prop, u32(iv)))
+
+    for k, v in streams.items():
+        prop = f'stream-{k}'
+        if not prop.isascii() or len(prop) >= 32:
+            raise ValueError(f'[soc.streams] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            raise ValueError(f'[soc.streams].{k} must be [sid, mask], got {v!r}')
+        sid, mask = int(v[0]), int(v[1])
+        if sid < 0 or sid > 0xffffffff or mask < 0 or mask > 0xffffffff:
+            raise ValueError(f'[soc.streams].{k} out of uint32 range: {v!r}')
+        props.append((prop, u32(sid, mask)))
 
     return node('nami-board', props)
 
@@ -412,8 +435,13 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None):
     parts = []
     dev = data['device']
     if board_changed:
-        n_addrs = len((data.get('soc') or {}).get('addrs') or {})
-        parts.append(f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs)")
+        soc = data.get('soc') or {}
+        n_addrs = len(soc.get('addrs') or {})
+        n_irqs = len(soc.get('irqs') or {})
+        n_streams = len(soc.get('streams') or {})
+        parts.append(
+            f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs, {n_irqs} irqs, {n_streams} streams)"
+        )
     if cpus_updated:
         parts.append(f"/cpus cluster-type updated ({cpus_updated} CPUs)")
     return '; '.join(parts)

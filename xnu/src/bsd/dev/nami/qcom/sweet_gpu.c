@@ -1778,7 +1778,16 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, tlb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 
 /* ---- the panel ---- */
 
-#define MDP             0x0ae00000ULL
+static uint64_t
+gpu_mdp_base(void)
+{
+	static uint64_t pa;
+	if (pa == 0) {
+		(void)nami_soc_pa(NAMI_PA_MDSS, &pa);
+	}
+	return pa;
+}
+#define MDP             gpu_mdp_base()
 #define SSPP_VIG(n)     (MDP + 0x5000 + 0x2000ULL * (n))
 #define SSPP_DMA0       (MDP + 0x25000ULL)
 #define SSPP_YSTRIDE0   0x24

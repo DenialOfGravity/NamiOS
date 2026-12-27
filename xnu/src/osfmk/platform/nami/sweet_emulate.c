@@ -22,6 +22,9 @@
 #include <mach/vm_types.h>
 #include <mach/machine/thread_status.h>
 #include <pexpert/pexpert.h>
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+#include <pexpert/arm64/nami_board.h>
+#endif
 
 extern int sweet_tb24;  /* osfmk/arm64/machine_routines.c */
 
@@ -190,53 +193,58 @@ sweet_emulate_user(arm_context_t *context)
 	uint32_t cpsr = saved_state64(state)->cpsr;
 	unsigned rd = instr & 31, rn = (instr >> 5) & 31, rm = (instr >> 16) & 31;
 
-	/* FEAT_PAuth: RETAA/RETAB */
-	if ((instr & 0xfffffbffU) == 0xd65f0bffU) {
-		saved_state64(state)->pc = sweet_xreg(state, 30, false);
-		return true;
-	}
-	/* FEAT_PAuth: BRAA/BRAB/BRAAZ/BRABZ */
-	if ((instr & 0xfffff800U) == 0xd71f0800U || (instr & 0xfffff81fU) == 0xd61f081fU) {
-		saved_state64(state)->pc = sweet_xreg(state, rn, false);
-		return true;
-	}
-	/* FEAT_PAuth: BLRAA/BLRAB/BLRAAZ/BLRABZ */
-	if ((instr & 0xfffff800U) == 0xd73f0800U || (instr & 0xfffff81fU) == 0xd63f081fU) {
-		uint64_t target = sweet_xreg(state, rn, false);
-		saved_state64(state)->lr = pc + 4;
-		saved_state64(state)->pc = target;
-		return true;
-	}
-	/*
-	 * FEAT_PAuth: PAC*, AUT*, XPACI/XPACD (register forms).
-	 * Unsigned/non-PAC userland on SM7250 never inserts PAC bits, so PAC/AUT/XPAC are NOPs
-	 * (TBI top-byte tags, if any, remain untouched).
-	 */
-	if (((instr & 0xffffc000U) == 0xdac10000U && ((instr & (1U << 13)) == 0 || rn == 31)) ||
-	    (instr & 0xfffffbe0U) == 0xdac143e0U) {
-		saved_state64(state)->pc = pc + 4;
-		return true;
-	}
-	/* FEAT_PAuth: PACGA Xd, Xn, Xm|SP */
-	if ((instr & 0xffe0fc00U) == 0x9ac03000U) {
-		sweet_set_xreg(state, rd, sweet_xreg(state, rn, false) ^ sweet_xreg(state, rm, false), false);
-		saved_state64(state)->pc = pc + 4;
-		return true;
-	}
-	/* FEAT_PAuth: LDRAA/LDRAB Xt, [Xn|SP, #simm10*8]{!} */
-	if ((instr & 0xff200400U) == 0xf8200400U) {
-		int64_t offset = (int64_t)((uint64_t)(((instr >> 12) & 0x1ff) | ((instr >> 13) & 0x200)) << 54) >> 51;
-		user_addr_t addr = (user_addr_t)(sweet_xreg(state, rn, true) + (uint64_t)offset);
-		uint64_t v = 0;
-		if (sweet_user_load(addr, 8, &v) != 0) {
-			sweet_emulate_bad_access(state, addr);
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	if (nami_sec_nopac_compat())
+#endif
+	{
+		/* FEAT_PAuth: RETAA/RETAB */
+		if ((instr & 0xfffffbffU) == 0xd65f0bffU) {
+			saved_state64(state)->pc = sweet_xreg(state, 30, false);
+			return true;
 		}
-		if (instr & (1U << 11)) {
-			sweet_set_xreg(state, rn, addr, true);
+		/* FEAT_PAuth: BRAA/BRAB/BRAAZ/BRABZ */
+		if ((instr & 0xfffff800U) == 0xd71f0800U || (instr & 0xfffff81fU) == 0xd61f081fU) {
+			saved_state64(state)->pc = sweet_xreg(state, rn, false);
+			return true;
 		}
-		sweet_set_xreg(state, rd, v, false);
-		saved_state64(state)->pc = pc + 4;
-		return true;
+		/* FEAT_PAuth: BLRAA/BLRAB/BLRAAZ/BLRABZ */
+		if ((instr & 0xfffff800U) == 0xd73f0800U || (instr & 0xfffff81fU) == 0xd63f081fU) {
+			uint64_t target = sweet_xreg(state, rn, false);
+			saved_state64(state)->lr = pc + 4;
+			saved_state64(state)->pc = target;
+			return true;
+		}
+		/*
+		 * FEAT_PAuth: PAC*, AUT*, XPACI/XPACD (register forms).
+		 * Unsigned/non-PAC userland never inserts PAC bits, so PAC/AUT/XPAC are NOPs
+		 * (TBI top-byte tags, if any, remain untouched).
+		 */
+		if (((instr & 0xffffc000U) == 0xdac10000U && ((instr & (1U << 13)) == 0 || rn == 31)) ||
+		    (instr & 0xfffffbe0U) == 0xdac143e0U) {
+			saved_state64(state)->pc = pc + 4;
+			return true;
+		}
+		/* FEAT_PAuth: PACGA Xd, Xn, Xm|SP */
+		if ((instr & 0xffe0fc00U) == 0x9ac03000U) {
+			sweet_set_xreg(state, rd, sweet_xreg(state, rn, false) ^ sweet_xreg(state, rm, false), false);
+			saved_state64(state)->pc = pc + 4;
+			return true;
+		}
+		/* FEAT_PAuth: LDRAA/LDRAB Xt, [Xn|SP, #simm10*8]{!} */
+		if ((instr & 0xff200400U) == 0xf8200400U) {
+			int64_t offset = (int64_t)((uint64_t)(((instr >> 12) & 0x1ff) | ((instr >> 13) & 0x200)) << 54) >> 51;
+			user_addr_t addr = (user_addr_t)(sweet_xreg(state, rn, true) + (uint64_t)offset);
+			uint64_t v = 0;
+			if (sweet_user_load(addr, 8, &v) != 0) {
+				sweet_emulate_bad_access(state, addr);
+			}
+			if (instr & (1U << 11)) {
+				sweet_set_xreg(state, rn, addr, true);
+			}
+			sweet_set_xreg(state, rd, v, false);
+			saved_state64(state)->pc = pc + 4;
+			return true;
+		}
 	}
 	/* FEAT_LRCPC: LDAPR{B,H,W,X} Rt, [Xn|SP] */
 	if ((instr & 0x3ffffc00U) == 0x38bfc000U) {

@@ -701,7 +701,7 @@ sweet_clpc_set(int which, int v)
 	os_atomic_store(&clpc_mask, v, release);
 	if (!(v & CLPC_FREQ)) {
 		lck_spin_lock(&clpc_slk);
-		for (unsigned d = 0; d < 3; d++) {
+		for (unsigned d = 0; d < CLPC_MAX_DOM; d++) {
 			clpc_until[d] = 0;
 			clpc_need[d] = 0;
 		}

@@ -1,0 +1,39 @@
+# iOS 27.3.1 (24C101): made by tools/ios_profile.py resolve from profiles/sites.toml. Do not edit.
+# addr: unslid address in the cache, or offset from the Mach-O header.
+
+[ios]
+version = "27.3.1"
+build = "24C101"
+
+[[image]]
+name = "iPhone12,3"
+kind = "cache"
+uuid = "0321d90389e53fbaa9e09363401a1744"
+site = [
+  { feature = "radio-type", addr = 0x1a7e84964, words = [0x9021f3e8, 0xf9451908, 0xb100051f, 0x54000081, 0x9021f3e8, 0xb9481500] },
+  { feature = "radio-vendor", addr = 0x1a7e849ac, words = [0x9021f3e8, 0xf9451908, 0xb100051f, 0x54000081, 0x9021f3e8, 0xb9481d00] },
+  { feature = "qmux-limit", addr = 0x1cfca3f00, words = [0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0x900f23c8, 0x9129a108] },
+  { feature = "gemini", addr = 0x1cfc7cb74, words = [0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xf00f24e8, 0x9110c108] },
+  { feature = "data-subscription", addr = 0x1cfc7d7ac, words = [0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xd00f24e8, 0x91032108] },
+  { feature = "abm-should-boot", addr = 0x1cfc873b0, words = [0xf00f2488, 0x9113a108, 0x08dffd08, 0x36000088, 0xf00f2488, 0x3950c900] },
+  { feature = "battery-auth", addr = 0x1afe95cb8, words = [0xd503237f, 0xd10383ff, 0xa90d7bfd, 0x910343fd, 0xf0181568, 0xf9464108] },
+  { feature = "battery-auth-slot", addr = 0x1e5469770, words = [0x00b90019, 0x0000000b] },
+  { feature = "battery-page", addr = 0x25fccbe70, words = [0xd2800002, 0x140fd257, 0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd] },
+]
+
+[[image]]
+name = "powerd"
+kind = "macho"
+uuid = "b39f5f0a7ac736ddb2e7e09190a81763"
+site = [
+  { feature = "battery-recalibration", addr = 0xd0e0, words = [0xd503237f, 0xa9be6ffc, 0xa9017bfd, 0x910043fd, 0xd11183ff, 0xd0000528] },
+]
+
+[[image]]
+name = "locationd"
+kind = "macho"
+uuid = "b043a6dbbba93147ab5b03a69b514612"
+site = [
+  { feature = "gnss-ice", addr = 0x1882e8, words = [0xd503237f, 0xa9bf7bfd, 0x910003fd, 0x97fb2dd8, 0x370000e0, 0x97fb2d1d] },
+  { feature = "gnss-qmi", addr = 0x23d910, words = [0xd503237f, 0xa9bf7bfd, 0x910003fd, 0x97f8572d, 0x34000060, 0x97f857c8] },
+]

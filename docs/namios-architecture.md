@@ -54,6 +54,17 @@ The kernel splits cleanly into **general code** (`bsd/dev/nami/core/`, `osfmk/pl
 5. **XNU KPIs from drivers:** prefer Apple's public kext exports (`xnu/src/config/*.exports`, e.g. `IOSleep`, `crc32`, `IOMallocData`, `ether_frameout`). When no exported twin exists, add a real (non-inline) wrapper function to `core/nami_kpi.{h,c}` with a comment explaining why.
 6. **Verify:** run `python3 tools/layer-audit.py --check` after building (`call`, `kpi`, `hw`; also enforced automatically by `tools/hooks/pre-merge-commit` and `--source-only` in `tools/hooks/agent-check.py`).
 
+### 2.2 iOS Build Profiles (`SYS-35`)
+
+A few features need a function in iOS userland to answer differently (radio type, GNSS, battery health). The kernel does
+that in memory, one process at a time. **What** to change is code (`core/nami_abp.c`, through `core/nami_ios_profile.c`);
+**where** is data for one iOS build, in [`profiles/`](../profiles/README.md), packed into `/chosen/nami-ios` when the boot
+image is made. These patches never take an address from the kernel source, and a build or cache without a profile entry
+leaves the feature off (`sysctl nami.board.ios_profile`, klog `NAMI IOS:`).
+
+Still tied to `24C69` in code: the FairPlayIOKit layout (`NamiFPKext.cpp`, `nami_fp_{imports,fixups}.h`) and the struct
+sizes of a few user clients.
+
 ## 3. Cutover Policy
 
 The cutover is finished: the boot slot has held a NamiOS image since 26 December 2026 and the repository is `NamiOS`.

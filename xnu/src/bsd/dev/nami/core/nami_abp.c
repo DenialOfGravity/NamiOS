@@ -32,11 +32,10 @@
  * kernel: CommCenter's writes never wait.
  *
  * The fake-boot patch (bit 2): from shared_region_check_np() (dyld asks for the shared cache address as
- * one of the first things a process does), for a process named "CommCenter": compute the cache slide from
- * the mapped cache header, read the 10 instructions of shouldBoot() at cache VA 0x1ae1df4a8 (iOS 16.7
- * 20H392 iPhone10,3 cache) and compare them with the expected bytes (refuse and log on any difference),
+ * one of the first things a process does), for a process named "CommCenter": find shouldBoot() in the build's
+ * profile (nami_ios_profile.h), compare it with the expected words (refuse and log on any difference),
  * then do what a debugger does to set a breakpoint: cs_allow_invalid() (CS_DEBUGGED), a private
- * copy-on-write copy of that one page (vm_protect VM_PROT_COPY), write "mov w0,#0" over "mov w0,#1",
+ * copy-on-write copy of that one page (vm_protect VM_PROT_COPY), write "mov w0,#0; ret" over its start,
  * back to r-x, I-cache sync, read back. Only that process's map changes; no file is touched.
  * Log lines "SWEET ABP:".
  *

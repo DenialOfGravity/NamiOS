@@ -73,7 +73,7 @@ void sweet_icp_init(void);
 #include <pexpert/arm64/nami_board.h>
 #define ICP_TBU_SF0_GCC_OFF     0x0007d000ULL
 #define ICP_TBU_SF0_OFF         0x054u
-#define ICP_GIC_INTID           495u            /* GIC SPI 463 (edge) -> 32 + 463 */
+/* ICP GIC INTID loaded from NAMI_IRQ_CAM_ICP */
 
 #define CC_PLL1                 0x1000u         /* Lucid, 600 MHz: even /2 = 300 MHz (IPE) */
 #define PLL_MODE                0x00u
@@ -1368,9 +1368,14 @@ icp_boot_a5(void)
 	icp_qtbl_init();
 
 	if (!icp.irq_attached) {
-		icp.irq_attached = sweet_spi_attach(ICP_GIC_INTID, true, icp_irq_handler, NULL);
-		ICP_SAY("GIC SPI 463 (INTID %u) attach: %s\n", ICP_GIC_INTID,
-		    icp.irq_attached ? "ok" : "failed (poll fallback)");
+		uint32_t icp_intid = 0;
+		if (!nami_soc_irq(NAMI_IRQ_CAM_ICP, &icp_intid)) {
+			ICP_SAY("missing cam_icp board IRQ (poll fallback)\n");
+		} else {
+			icp.irq_attached = sweet_spi_attach(icp_intid, true, icp_irq_handler, NULL);
+			ICP_SAY("GIC INTID %u attach: %s\n", icp_intid,
+			    icp.irq_attached ? "ok" : "failed (poll fallback)");
+		}
 	}
 
 	icp_wr(icp.sierra, HFI_A5_CONTROL, A5_CTL_EN);

@@ -10,8 +10,16 @@
 
 #include <stddef.h>
 #include <os/atomic_private.h>
+#include "nami_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NAMI_PMU_OPS_ABI_VERSION 1u
 
 struct nami_pmu_ops {
+	NAMI_ABI_HEADER;
 	void (*on_switch)(int old_pid);
 	void (*on_idle)(void);
 	void (*on_resume)(void);
@@ -20,7 +28,7 @@ struct nami_pmu_ops {
 extern volatile int nami_pmu_active;
 extern const struct nami_pmu_ops *_Atomic nami_pmu_ops_ptr;
 
-void nami_pmu_register(const struct nami_pmu_ops *ops);
+int nami_pmu_register(const struct nami_pmu_ops *ops);
 
 static inline void
 nami_pmu_set_active(int v)
@@ -54,5 +62,9 @@ nami_pmu_resume(void)
 		ops->on_resume();
 	}
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _NAMI_PMU_H_ */

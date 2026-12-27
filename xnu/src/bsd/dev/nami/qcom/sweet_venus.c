@@ -5021,6 +5021,7 @@ sv_video_query_status(__unused void *ctx, struct nami_video_status *st)
 }
 
 static const struct nami_video_ops sv_video_ops = {
+	NAMI_OPS_INIT(NAMI_VIDEO_OPS_ABI_VERSION, struct nami_video_ops),
 	.name             = "qcom-venus",
 	.query_caps       = sv_video_query_caps,
 	.session_open     = sv_video_session_open,

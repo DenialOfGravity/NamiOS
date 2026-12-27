@@ -4172,6 +4172,7 @@ sweet_cam_ops_debug_cmd(void *ctx __unused, uint32_t what, uint64_t a, uint64_t 
 }
 
 static struct nami_camera_ops sweet_cam_ops = {
+	NAMI_OPS_INIT(NAMI_CAMERA_OPS_ABI_VERSION, struct nami_camera_ops),
 	.name            = "qcom-spectra355",
 	.flags           = 0,
 	.enumerate       = sweet_cam_ops_enumerate,

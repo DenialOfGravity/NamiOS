@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef KERNEL
 #include <libkern/section_keywords.h>
@@ -197,7 +198,10 @@ bool nami_fdt_register_regulator_resolver(const char *name, nami_fdt_regulator_r
 #include "nami_board.h"
 #endif
 
+#define NAMI_FDT_SOC_RESOLVER_ABI_VERSION 1u
+
 struct nami_fdt_soc_resolver {
+	NAMI_ABI_HEADER;
 	const char *name;
 	bool (*resolve_pa)(nami_pa_id_t id, uint64_t *out_pa);
 	bool (*resolve_irq)(nami_irq_id_t id, uint32_t *out_intid);

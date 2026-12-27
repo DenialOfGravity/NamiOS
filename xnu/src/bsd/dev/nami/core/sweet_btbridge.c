@@ -120,11 +120,11 @@ br_transport_name(uint32_t t)
 	}
 }
 
-void
+int
 nami_bt_register_driver(const struct nami_bt_driver_info *info)
 {
-	if (info == NULL) {
-		return;
+	if (!NAMI_ABI_CHECK("nami_bt_driver_info", info, NAMI_BT_DRIVER_INFO_ABI_VERSION)) {
+		return EINVAL;
 	}
 	lck_mtx_lock(&br_lock);
 	strlcpy(br.drv_name, (info->driver_name != NULL && info->driver_name[0] != '\0') ? info->driver_name : "unknown",
@@ -132,6 +132,7 @@ nami_bt_register_driver(const struct nami_bt_driver_info *info)
 	br.drv_transport = info->transport;
 	br.drv_max_frame = info->max_frame;
 	lck_mtx_unlock(&br_lock);
+	return 0;
 }
 
 void

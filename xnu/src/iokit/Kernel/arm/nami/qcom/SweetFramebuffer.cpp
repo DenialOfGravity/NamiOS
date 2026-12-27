@@ -2226,6 +2226,7 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 		return false;
 	}
 	bzero(out, sizeof(*out));
+	NAMI_ABI_SET(out, NAMI_DISPLAY_CAPS_ABI_VERSION);
 	strlcpy(out->driver_name, "qcom-dpu", sizeof(out->driver_name));
 	out->panel_width    = fb->fWidth;
 	out->panel_height   = fb->fHeight;
@@ -2238,6 +2239,7 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 }
 
 static const struct nami_dpu_ops sweet_qcom_dpu_ops = {
+	NAMI_OPS_INIT(NAMI_DPU_OPS_ABI_VERSION, struct nami_dpu_ops),
 	.name            = "qcom-sde-dpu",
 	.present_surface = sweet_dpu_present_surface,
 	.wait_vsync      = sweet_dpu_wait_vsync,
@@ -13495,6 +13497,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 #include "nami_poke.h"
 #endif
 static const struct nami_display_ops sweet_fb_display_ops = {
+	NAMI_OPS_INIT(NAMI_DISPLAY_OPS_ABI_VERSION, struct nami_display_ops),
 	.logical_size      = sweet_fb_logical_size,
 	.pace_trace_touch  = sweet_pace_trace_touch,
 	.touch_trace_event = sweet_touch_trace_event,

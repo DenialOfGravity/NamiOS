@@ -1700,6 +1700,7 @@ SYSCTL_PROC(_nami_power, OID_AUTO, pmic_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 #include "nami_sleep.h"
 #include "nami_startup.h"
 static const struct nami_power_supply_ops sweet_charger_ps_ops = {
+	NAMI_OPS_INIT(NAMI_POWER_SUPPLY_OPS_ABI_VERSION, struct nami_power_supply_ops),
 	.external         = sweet_power_external,
 	.external_refresh = sweet_power_external_refresh,
 };
@@ -1718,6 +1719,7 @@ NAMI_STARTUP_ENTRY(30, "charger_power", sweet_charger_register_power);
 #include "nami_battery.h"
 
 static const struct nami_charger_ops sweet_charger_ops = {
+	NAMI_OPS_INIT(NAMI_CHARGER_OPS_ABI_VERSION, struct nami_charger_ops),
 	.get_adapter    = sweet_charger_get_adapter,
 	.temperature    = sweet_battery_temperature,
 	.set_soc        = sweet_charger_set_soc,

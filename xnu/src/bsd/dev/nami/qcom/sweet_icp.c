@@ -2085,6 +2085,7 @@ sweet_icp_isp_get_status(void *ctx __unused, char *buf, size_t len)
 }
 
 static const struct nami_camera_isp_ops sweet_icp_isp_ops = {
+	NAMI_OPS_INIT(NAMI_CAMERA_ISP_OPS_ABI_VERSION, struct nami_camera_isp_ops),
 	.name         = "qcom-titan175-icp",
 	.pipe_enabled = sweet_icp_isp_pipe_enabled,
 	.pipe_process = sweet_icp_isp_pipe_process,

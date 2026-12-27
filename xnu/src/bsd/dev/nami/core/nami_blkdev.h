@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,7 +62,10 @@ struct nami_blkdev_info {
 	uint32_t lun;              /* Informational LUN / unit index for log messages */
 };
 
+#define NAMI_BLKDEV_OPS_ABI_VERSION 1u
+
 struct nami_blkdev_ops {
+	NAMI_ABI_HEADER;
 	const char *name;          /* Short driver name, e.g. "ufs", "nvme", "virtio-blk" */
 
 	/*

@@ -4,6 +4,7 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <sys/errno.h>
+#include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_touchid.h"
 
@@ -12,16 +13,24 @@ static const struct nami_qsee_fs_ops *_Atomic nami_qsee_fs_cur;
 static int (*_Atomic nami_rpmb_kset_cb)(int value);
 static int (*_Atomic nami_fpc_kset_cb)(int value);
 
-void
+int
 nami_fpcd_register(const struct nami_fpcd_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_fpcd_ops", ops, NAMI_FPCD_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_fpcd_cur, ops, release);
+	return 0;
 }
 
-void
+int
 nami_qsee_fs_register(const struct nami_qsee_fs_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_qsee_fs_ops", ops, NAMI_QSEE_FS_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_qsee_fs_cur, ops, release);
+	return 0;
 }
 
 void

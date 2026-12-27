@@ -2400,6 +2400,7 @@ ufs_blk_on_ready(__unused void *ctx, uint64_t first_block, uint64_t nblocks, boo
 }
 
 static const struct nami_blkdev_ops ufs_blkdev_ops = {
+	NAMI_OPS_INIT(NAMI_BLKDEV_OPS_ABI_VERSION, struct nami_blkdev_ops),
 	.name                = "ufs",
 	.probe               = ufs_blk_probe,
 	.read_blocks         = ufs_blk_read,

@@ -1021,6 +1021,7 @@ qcom_resolve_stream(nami_stream_id_t id, uint32_t *out_sid, uint32_t *out_mask)
 }
 
 static const struct nami_fdt_soc_resolver g_qcom_soc_resolver = {
+	NAMI_OPS_INIT(NAMI_FDT_SOC_RESOLVER_ABI_VERSION, struct nami_fdt_soc_resolver),
 	.name           = "qcom",
 	.resolve_pa     = qcom_resolve_pa,
 	.resolve_irq    = qcom_resolve_irq,

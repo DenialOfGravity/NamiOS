@@ -9,12 +9,16 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define NAMI_CPUFREQ_OPS_ABI_VERSION 1u
+
 struct nami_cpufreq_ops {
+	NAMI_ABI_HEADER;
 	uint32_t (*cur_khz)(unsigned dom);
 	void     (*kick)(void);
 	unsigned (*ndom)(void);
@@ -24,7 +28,7 @@ struct nami_cpufreq_ops {
 
 extern const struct nami_cpufreq_ops *nami_cpufreq_ops_ptr;
 
-void nami_cpufreq_register(const struct nami_cpufreq_ops *ops);
+int nami_cpufreq_register(const struct nami_cpufreq_ops *ops);
 
 static inline uint32_t
 nami_cpufreq_cur_khz(unsigned dom)

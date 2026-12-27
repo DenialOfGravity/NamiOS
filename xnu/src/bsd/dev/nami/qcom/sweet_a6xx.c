@@ -377,6 +377,7 @@ a6_publish_gpu_caps(const struct a6xx_chip_desc *chip, uint32_t cid)
 {
 	struct nami_gpu_caps caps;
 	bzero(&caps, sizeof(caps));
+	NAMI_ABI_SET(&caps, NAMI_GPU_CAPS_ABI_VERSION);
 	caps.valid = 1;
 	caps.chip_id = cid;
 	a6_str_copy(caps.gpu_name, sizeof(caps.gpu_name), chip->name);

@@ -9,6 +9,7 @@
 #define _NAMI_PMIC_H_
 
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,7 +21,10 @@ extern "C" {
 
 extern int sweet_reboot_fastboot;
 
+#define NAMI_PMIC_OPS_ABI_VERSION 1u
+
 struct nami_pmic_ops {
+	NAMI_ABI_HEADER;
 	int (*init)(void);
 	int (*register_range)(unsigned sid, unsigned start_addr, unsigned end_addr, unsigned perms);
 	int (*read)(unsigned sid, unsigned addr, uint8_t *out);
@@ -29,7 +33,7 @@ struct nami_pmic_ops {
 	int (*set_ps_hold_shutdown)(void);
 };
 
-void nami_pmic_register(const struct nami_pmic_ops *ops);
+int  nami_pmic_register(const struct nami_pmic_ops *ops);
 int  nami_pmic_init(void);
 int  nami_pmic_register_range(unsigned sid, unsigned start_addr, unsigned end_addr, unsigned perms);
 int  nami_pmic_read(unsigned sid, unsigned addr, uint8_t *out);

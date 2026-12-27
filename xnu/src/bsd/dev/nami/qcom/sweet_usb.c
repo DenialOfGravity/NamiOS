@@ -4000,6 +4000,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 #include "nami_log.h"
 #include "nami_startup.h"
 static const struct nami_netlog_ops sweet_usb_netlog_ops = {
+	NAMI_OPS_INIT(NAMI_NETLOG_OPS_ABI_VERSION, struct nami_netlog_ops),
 	.panic_flush = sweet_netlog_panic_flush,
 	.polled      = sweet_netlog_polled,
 };

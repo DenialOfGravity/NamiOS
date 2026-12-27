@@ -190,6 +190,7 @@ mock_query_status(void *ctx, struct nami_video_status *out)
 }
 
 static const struct nami_video_ops mock_ops_full = {
+	NAMI_OPS_INIT(NAMI_VIDEO_OPS_ABI_VERSION, struct nami_video_ops),
 	.name             = "mock-vcodec",
 	.query_caps       = mock_query_caps,
 	.session_open     = mock_session_open,
@@ -203,6 +204,7 @@ static const struct nami_video_ops mock_ops_full = {
 };
 
 static const struct nami_video_ops mock_ops_no_status = {
+	NAMI_OPS_INIT(NAMI_VIDEO_OPS_ABI_VERSION, struct nami_video_ops),
 	.name             = "mock-nostatus",
 	.query_caps       = mock_query_caps,
 	.session_open     = mock_session_open,

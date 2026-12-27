@@ -25,6 +25,15 @@ extern "C" {
 struct processor;
 struct PE_Video;
 
+/*
+ * Version of the NamiOS kernel KPI bridge (SYS-23).
+ * Bump whenever any nami_kpi_* signature or contract changes incompatibly.
+ */
+#define NAMI_KPI_ABI_VERSION 1u
+
+/* Runtime ABI handshake for separately-compiled drop-in kexts. */
+uint32_t nami_kpi_abi_version(void);
+
 /* Wait-queue cancellation: assert_wait* and thread_block are exported, clear_wait is not. */
 kern_return_t nami_kpi_clear_wait(thread_t thread, wait_result_t result);
 

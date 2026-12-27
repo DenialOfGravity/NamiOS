@@ -163,7 +163,7 @@ nami_fdt_register_regulator_resolver(const char *name, nami_fdt_regulator_resolv
 bool
 nami_fdt_register_soc_resolver(const struct nami_fdt_soc_resolver *resolver)
 {
-	if (resolver == NULL) {
+	if (!NAMI_ABI_CHECK("nami_fdt_soc_resolver", resolver, NAMI_FDT_SOC_RESOLVER_ABI_VERSION)) {
 		return false;
 	}
 	uint32_t n = __atomic_load_n(&g_soc_resolver_count, __ATOMIC_ACQUIRE);

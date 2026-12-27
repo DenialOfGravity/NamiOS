@@ -41,6 +41,16 @@ struct sync_args;
 extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
 
 /*
+ * nami_kpi_abi_version: runtime ABI handshake for separately-compiled drop-in
+ * kexts to verify compatibility with the core/nami_kpi bridge (SYS-23).
+ */
+uint32_t
+nami_kpi_abi_version(void)
+{
+	return NAMI_KPI_ABI_VERSION;
+}
+
+/*
  * clear_wait: assert_wait* and thread_block are exported in Mach.exports, but clear_wait
  * is not. Lockless IRQ/event wait loops in drivers must cancel a prepared wait when the
  * wakeup flag raced ahead of thread_block().

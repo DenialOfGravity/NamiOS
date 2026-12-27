@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -111,8 +112,11 @@ struct nami_panel_probe_info {
 	uint32_t    panel_height;   /* bootloader video height */
 };
 
+#define NAMI_PANEL_OPS_ABI_VERSION 1u
+
 /* Pluggable panel driver operations table (implemented in periph/nami_panel_*.c). */
 struct nami_panel_ops {
+	NAMI_ABI_HEADER;
 	const char *name;
 	const char *compatible;
 	bool     (*probe)(const struct nami_panel_probe_info *info);

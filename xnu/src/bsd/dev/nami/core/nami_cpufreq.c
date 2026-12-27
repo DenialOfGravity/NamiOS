@@ -8,16 +8,21 @@
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include <libkern/libkern.h>
 #include <kern/clock.h>
 #include "nami_sysctl.h"
 #include "nami_cpufreq.h"
 
 const struct nami_cpufreq_ops *nami_cpufreq_ops_ptr;
 
-void
+int
 nami_cpufreq_register(const struct nami_cpufreq_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_cpufreq_ops", ops, NAMI_CPUFREQ_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	__atomic_store_n(&nami_cpufreq_ops_ptr, ops, __ATOMIC_RELEASE);
+	return 0;
 }
 
 /* PWR-20: IOPMrootDomain.cpp and sweet_power.c read these; a change re-evaluates sleep policy at once. */

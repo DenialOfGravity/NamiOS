@@ -6711,6 +6711,7 @@ sweet_adsp_poke_f(const char *s, const char *end)
 #endif
 
 static const struct nami_fw_ops sweet_adsp_fw_ops = {
+	NAMI_OPS_INIT(NAMI_FW_OPS_ABI_VERSION, struct nami_fw_ops),
 	.read_file = redwood_adsp_fw_file,
 	.free_file = redwood_adsp_fw_free,
 };

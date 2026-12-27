@@ -26,6 +26,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,7 +66,10 @@ enum nami_bb_proto {
 	NAMI_BB_PROTO_OTHER    = 5,
 };
 
+#define NAMI_BB_OPS_ABI_VERSION 1u
+
 struct nami_bb_ops {
+	NAMI_ABI_HEADER;
 	const char *name;        /* optional human-readable driver name (e.g. "qcom-mpss-qrtr") */
 	uint32_t    proto;       /* enum nami_bb_proto */
 	uint32_t (*flags)(void);
@@ -74,7 +78,7 @@ struct nami_bb_ops {
 };
 
 /* Core -> driver registry and dispatch */
-void        nami_bb_register(const struct nami_bb_ops *ops);
+int         nami_bb_register(const struct nami_bb_ops *ops);
 uint32_t    nami_bb_flags(void);
 void        nami_bb_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len);
 int         nami_bb_link_state(void);

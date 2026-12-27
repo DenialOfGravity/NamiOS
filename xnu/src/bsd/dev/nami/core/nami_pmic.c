@@ -4,7 +4,9 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <stddef.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
+#include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_sysctl.h"
 #include "nami_pmic.h"
@@ -16,10 +18,14 @@ SYSCTL_INT(_nami_power, OID_AUTO, reboot_fastboot, CTLFLAG_RW | CTLFLAG_LOCKED,
 
 static const struct nami_pmic_ops *_Atomic nami_pmic_cur;
 
-void
+int
 nami_pmic_register(const struct nami_pmic_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_pmic_ops", ops, NAMI_PMIC_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_pmic_cur, ops, release);
+	return 0;
 }
 
 int

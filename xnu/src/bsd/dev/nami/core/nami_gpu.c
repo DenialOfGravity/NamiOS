@@ -13,10 +13,14 @@
 
 const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 
-void
+int
 nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_gpu_surface_ops", ops, NAMI_GPU_SURFACE_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	__atomic_store_n(&nami_gpu_surf_ops_ptr, ops, __ATOMIC_RELEASE);
+	return 0;
 }
 
 LCK_GRP_DECLARE(nami_gpu_caps_lck_grp, "nami_gpu_caps");
@@ -25,11 +29,11 @@ LCK_MTX_DECLARE(nami_gpu_caps_lck, &nami_gpu_caps_lck_grp);
 static struct nami_gpu_caps nami_gpu_caps_cur;
 static nami_gpu_caps_observer_t nami_gpu_caps_obs;
 
-void
+int
 nami_gpu_caps_register(const struct nami_gpu_caps *caps)
 {
-	if (caps == NULL) {
-		return;
+	if (!NAMI_ABI_CHECK("nami_gpu_caps", caps, NAMI_GPU_CAPS_ABI_VERSION)) {
+		return EINVAL;
 	}
 	struct nami_gpu_caps snap = *caps;
 	snap.gpu_name[NAMI_GPU_NAME_MAX - 1] = '\0';
@@ -43,6 +47,7 @@ nami_gpu_caps_register(const struct nami_gpu_caps *caps)
 	if (obs != NULL) {
 		obs(&snap);
 	}
+	return 0;
 }
 
 bool

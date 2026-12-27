@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "nami_abi.h"
 #include "nami_panel.h"
 
 #ifdef __cplusplus
@@ -43,7 +44,12 @@ extern "C" {
 
 #define NAMI_DISP_NAME_MAX       64
 
+#define NAMI_DISPLAY_CAPS_ABI_VERSION 1u
+#define NAMI_DPU_OPS_ABI_VERSION      1u
+#define NAMI_DISPLAY_OPS_ABI_VERSION  1u
+
 struct nami_display_caps {
+	NAMI_ABI_HEADER;
 	uint32_t valid;                           /* non-zero once populated by an active display driver */
 	char     driver_name[NAMI_DISP_NAME_MAX]; /* human-readable display controller name (e.g. "qcom-dpu") */
 	uint32_t panel_width;                     /* native panel pixels */
@@ -70,6 +76,7 @@ struct nami_dpu_surface {
 
 /* Pluggable display controller / DPU backend interface (SYS-26). */
 struct nami_dpu_ops {
+	NAMI_ABI_HEADER;
 	const char *name;
 	int  (*present_surface)(void *ctx, const struct nami_dpu_surface *surf);
 	int  (*wait_vsync)(void *ctx, uint64_t *ts_abs_out, uint64_t *seq_out);
@@ -91,17 +98,18 @@ extern int          sweet_display_fit_w;
 extern int          sweet_display_fit_h;
 
 struct nami_display_ops {
+	NAMI_ABI_HEADER;
 	void (*logical_size)(uint32_t *w, uint32_t *h);
 	void (*pace_trace_touch)(int finger, bool down, bool was, uint64_t now);
 	void (*touch_trace_event)(uint64_t irq, uint64_t hid);
 };
 
-void     nami_display_register(const struct nami_display_ops *ops);
+int      nami_display_register(const struct nami_display_ops *ops);
 void     nami_display_logical_size(uint32_t *w, uint32_t *h);
 void     nami_display_pace_trace_touch(int finger, bool down, bool was, uint64_t now);
 void     nami_display_touch_trace_event(uint64_t irq, uint64_t hid);
 
-void     nami_display_caps_register(const struct nami_display_caps *caps);
+int      nami_display_caps_register(const struct nami_display_caps *caps);
 bool     nami_display_caps_get(struct nami_display_caps *out);
 void     nami_display_caps_format(const struct nami_display_caps *caps, char *buf, size_t len);
 uint32_t nami_display_supported_mods(void);
@@ -110,7 +118,7 @@ bool     nami_display_mod_enabled(uint32_t mod);
 int      nami_display_mod_set(uint32_t mod, bool on);
 
 /* DPU backend registration & warm linear framebuffer fallback (SYS-26). */
-void        nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx);
+int         nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx);
 void        nami_dpu_warm_fb_configure(void *fb_kva, uint64_t fb_pa,
                                        uint32_t width, uint32_t height, uint32_t stride);
 bool        nami_dpu_is_fallback(void);

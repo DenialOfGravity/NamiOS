@@ -1062,6 +1062,7 @@ redwood_mic_dsp_down(void)
 #include "nami_startup.h"
 
 static const struct nami_mic_ops sweet_mic_ops = {
+	NAMI_OPS_INIT(NAMI_MIC_OPS_ABI_VERSION, struct nami_mic_ops),
 	.start = sweet_mic_kernel_start,
 	.stop  = sweet_mic_kernel_stop,
 	.read  = sweet_mic_kernel_read,

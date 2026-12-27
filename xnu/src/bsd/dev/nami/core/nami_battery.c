@@ -4,15 +4,21 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <stddef.h>
+#include <sys/errno.h>
+#include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_battery.h"
 
 static const struct nami_charger_ops *_Atomic nami_charger_cur;
 
-void
+int
 nami_charger_register(const struct nami_charger_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_charger_ops", ops, NAMI_CHARGER_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_charger_cur, ops, release);
+	return 0;
 }
 
 int

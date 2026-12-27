@@ -4500,6 +4500,7 @@ SYSCTL_PROC(_nami_input, OID_AUTO, nfc_refused, CTLTYPE_STRING | CTLFLAG_RD | CT
 #include "nami_nfc.h"
 
 static const struct nami_nfc_ops sweet_nfc_ops = {
+	NAMI_OPS_INIT(NAMI_NFC_OPS_ABI_VERSION, struct nami_nfc_ops),
 	.uc_call  = sweet_nfc_uc_call,
 	.uc_event = sweet_nfc_uc_event,
 };

@@ -3037,6 +3037,7 @@ sbb_get_flags(void)
 }
 
 static const struct nami_bb_ops sweet_bb_ops = {
+	NAMI_OPS_INIT(NAMI_BB_OPS_ABI_VERSION, struct nami_bb_ops),
 	.name       = "qcom-mpss-qrtr",
 	.proto      = NAMI_BB_PROTO_QMI_QMUX,
 	.flags      = sbb_get_flags,
@@ -3051,6 +3052,7 @@ sbb_check_modem_wake(void)
 }
 
 static const struct nami_syssleep_ops sweet_bb_sleep_ops = {
+	NAMI_OPS_INIT(NAMI_SYSSLEEP_OPS_ABI_VERSION, struct nami_syssleep_ops),
 	.after_wake       = sweet_ipcc_syssleep_post_wake,
 	.enter_locked     = sweet_ipcc_syssleep_enter,
 	.exit_locked      = sweet_ipcc_syssleep_exit,

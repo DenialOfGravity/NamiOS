@@ -323,11 +323,11 @@ static char wlan_driver_ver[256] = "nami-wlan";
 static char wlan_hw_ver[256] = "generic";
 static uint32_t wlan_phy_supported = NAMI_WLAN_PHY_DEFAULT;
 
-void
+int
 nami_wlan_set_info(const struct nami_wlan_info *info)
 {
-	if (info == NULL) {
-		return;
+	if (!NAMI_ABI_CHECK("nami_wlan_info", info, NAMI_WLAN_INFO_ABI_VERSION)) {
+		return EINVAL;
 	}
 	lck_mtx_lock(&apple80211_lock);
 	if (info->driver_version != NULL && info->driver_version[0] != '\0') {
@@ -340,6 +340,7 @@ nami_wlan_set_info(const struct nami_wlan_info *info)
 		wlan_phy_supported = info->phy_supported;
 	}
 	lck_mtx_unlock(&apple80211_lock);
+	return 0;
 }
 /*
  * 0193: the country code iOS sets (COUNTRY_CODE, 51) is kept and given back, never sent to the firmware;

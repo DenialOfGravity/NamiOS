@@ -32,6 +32,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,14 +41,17 @@ extern "C" {
 #define NAMI_WLAN_STR_MAX        64
 #define NAMI_WLAN_PHY_DEFAULT    0x9eu   /* 11a | 11b | 11g | 11n | 11ac */
 
+#define NAMI_WLAN_INFO_ABI_VERSION 1u
+
 struct nami_wlan_info {
+	NAMI_ABI_HEADER;
 	const char *driver_version;      /* APPLE80211_IOC_DRIVER_VERSION (43); NULL keeps default */
 	const char *hardware_version;    /* APPLE80211_IOC_HARDWARE_VERSION (44); NULL keeps default */
 	uint32_t    phy_supported;       /* APPLE80211_IOC_PHY_MODE (14) mask; 0 => NAMI_WLAN_PHY_DEFAULT */
 };
 
 /* Register vendor-neutral WLAN driver identity & PHY capability mask (called once at driver init). */
-void nami_wlan_set_info(const struct nami_wlan_info *info);
+int  nami_wlan_set_info(const struct nami_wlan_info *info);
 
 /* Signal/RSSI policy bits (nami.net.wifi_sig) and live RSSI/rate reporting from the active driver. */
 int  redwood_apple80211_sig(void);

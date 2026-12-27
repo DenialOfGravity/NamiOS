@@ -100,7 +100,10 @@ static const struct nami_panel_ops *NAMI_ATOMIC_QUAL nami_panel_cur;
 int
 nami_panel_register_ops(const struct nami_panel_ops *ops)
 {
-	if (ops == NULL || ops->name == NULL || ops->name[0] == '\0') {
+	if (!NAMI_ABI_CHECK("nami_panel_ops", ops, NAMI_PANEL_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	if (ops->name == NULL || ops->name[0] == '\0') {
 		return EINVAL;
 	}
 	NAMI_DISP_LOCK();
@@ -363,15 +366,13 @@ nami_dpu_warm_fb_configure(void *fb_kva, uint64_t fb_pa,
 	NAMI_DISP_UNLOCK();
 }
 
-void
+int
 nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
 {
-	NAMI_DISP_LOCK();
-	if (ops == NULL) {
-		NAMI_ATOMIC_STORE_REL(&nami_dpu_cur, NULL);
-		NAMI_DISP_UNLOCK();
-		return;
+	if (!NAMI_ABI_CHECK("nami_dpu_ops", ops, NAMI_DPU_OPS_ABI_VERSION)) {
+		return EINVAL;
 	}
+	NAMI_DISP_LOCK();
 	uint32_t slot = ++nami_dpu_gen & 1u;
 	nami_dpu_slots[slot].ops = ops;
 	nami_dpu_slots[slot].ctx = ctx;
@@ -381,10 +382,12 @@ nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
 	if (ops->get_caps != NULL) {
 		struct nami_display_caps caps;
 		memset(&caps, 0, sizeof(caps));
+		NAMI_ABI_SET(&caps, NAMI_DISPLAY_CAPS_ABI_VERSION);
 		if (ops->get_caps(ctx, &caps)) {
-			nami_display_caps_register(&caps);
+			(void)nami_display_caps_register(&caps);
 		}
 	}
+	return 0;
 }
 
 bool
@@ -555,6 +558,7 @@ nami_dpu_get_caps(struct nami_display_caps *out)
 	bool has_warm = nami_warm_fb_ensure_geom_locked();
 	if (has_warm) {
 		memset(out, 0, sizeof(*out));
+		NAMI_ABI_SET(out, NAMI_DISPLAY_CAPS_ABI_VERSION);
 		out->valid          = 1;
 		strlcpy(out->driver_name, "warm-linear-fb", sizeof(out->driver_name));
 		out->panel_width    = nami_warm_fb_state.width;
@@ -614,11 +618,11 @@ nami_disp_fmt_mods(uint32_t mask, char *buf, size_t len)
 	}
 }
 
-void
+int
 nami_display_caps_register(const struct nami_display_caps *caps)
 {
-	if (caps == NULL) {
-		return;
+	if (!NAMI_ABI_CHECK("nami_display_caps", caps, NAMI_DISPLAY_CAPS_ABI_VERSION)) {
+		return EINVAL;
 	}
 	struct nami_display_caps snap = *caps;
 	snap.driver_name[NAMI_DISP_NAME_MAX - 1] = '\0';
@@ -633,6 +637,7 @@ nami_display_caps_register(const struct nami_display_caps *caps)
 	}
 	nami_disp_caps_cur = snap;
 	NAMI_DISP_UNLOCK();
+	return 0;
 }
 
 bool
@@ -827,10 +832,14 @@ SYSCTL_PROC(_nami_display, OID_AUTO, panel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
     0, 0, sysctl_nami_display_panel, "A", "SYS-26: active pluggable display panel and DPU backend");
 #endif /* KERNEL */
 
-void
+int
 nami_display_register(const struct nami_display_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_display_ops", ops, NAMI_DISPLAY_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	NAMI_ATOMIC_STORE_REL(&nami_disp_ops, ops);
+	return 0;
 }
 
 void

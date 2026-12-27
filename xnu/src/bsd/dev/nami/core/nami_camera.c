@@ -104,7 +104,10 @@ cam_log_nodrv_once(void)
 int
 nami_camera_register_ops(const struct nami_camera_ops *ops, void *ctx)
 {
-	if (ops == NULL || ops->name == NULL || ops->name[0] == '\0') {
+	if (!NAMI_ABI_CHECK("nami_camera_ops", ops, NAMI_CAMERA_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	if (ops->name == NULL || ops->name[0] == '\0') {
 		return EINVAL;
 	}
 #ifdef KERNEL
@@ -159,7 +162,10 @@ nami_camera_driver_name(void)
 int
 nami_camera_register_isp(const struct nami_camera_isp_ops *ops, void *ctx)
 {
-	if (ops == NULL || ops->name == NULL || ops->name[0] == '\0') {
+	if (!NAMI_ABI_CHECK("nami_camera_isp_ops", ops, NAMI_CAMERA_ISP_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	if (ops->name == NULL || ops->name[0] == '\0') {
 		return EINVAL;
 	}
 #ifdef KERNEL

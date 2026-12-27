@@ -823,6 +823,9 @@ sweet_torch_init(void)
 	if (!mode) {
 		return;
 	}
+	(void)nami_spmi_register_range(FL_SID, FL_PERIPH << 8, (FL_PERIPH << 8) | 0xffu,
+	    NAMI_SPMI_PERM_READ | NAMI_SPMI_PERM_WRITE_QUIET);
+	(void)nami_spmi_register_range(4u, 0x2400u, 0x24ffu, NAMI_SPMI_PERM_READ);
 	thread_t t;
 	__atomic_store_n(&torch_running, 1, __ATOMIC_RELEASE);
 	if (kernel_thread_start(torch_thread, NULL, &t) == KERN_SUCCESS) {

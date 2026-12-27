@@ -137,6 +137,7 @@ static int
 sweet_rtc_read(uint32_t *secs)
 {
 	uint8_t b[4], again;
+	(void)nami_spmi_register_range(0, 0x6000u, 0x60ffu, NAMI_SPMI_PERM_READ);
 	if (sweet_spmi_init() != 0) {
 		return -1;
 	}

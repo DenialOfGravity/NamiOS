@@ -16,19 +16,40 @@
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 
-/* Live downstream DT has two positional reg entries, no reg-names. */
+/* Live FDT (qcom,rpmh-rsc, qcom,cmd-db) supplies DRV, TCS layout, offset, and cmd-db region. */
 #include <pexpert/arm64/nami_board.h>
-#define RH_TCS_OFF      0x0d00u
-#define RH_TCS_SIZE     0x3000u
-#define RH_DB_LITO_SIZE 0x20000u
-#define RH_DRV          2u
-#define RH_ACTIVE_N     2u       /* DT order: ACTIVE 2, SLEEP 3, WAKE 3 */
-#define RH_NORMAL_N     8u       /* hidden CONTROL TCS is not in this bank */
-#define RH_SLEEP_START  2u
-#define RH_SLEEP_N      3u
-#define RH_WAKE_START   5u
-#define RH_WAKE_N       3u
-#define RH_SW_MAX       48u      /* 3 TCS * 16 commands max per sleep/wake set */
+#include "nami_fdt.h"
+#define RH_TCS_OFF_DEF  0x0d00u
+#define RH_TCS_SIZE_MIN 0x3000u
+#define RH_DB_SIZE_DEF  0x20000u
+#define RH_TCS_STRIDE_V2 0x2a0u
+#define RH_SW_MAX       48u      /* up to 3 TCS * 16 commands max per sleep/wake set */
+
+/* Linux dt-bindings/soc/qcom,rpmh-rsc.h TCS type IDs in qcom,tcs-config */
+#define RH_TCS_TYPE_SLEEP   0u
+#define RH_TCS_TYPE_WAKE    1u
+#define RH_TCS_TYPE_ACTIVE  2u
+#define RH_TCS_TYPE_CONTROL 3u
+
+static unsigned rh_drv = 2u;
+static uint32_t rh_tcs_off = RH_TCS_OFF_DEF;
+static uint32_t rh_tcs_stride = RH_TCS_STRIDE_V2;
+static unsigned rh_active_start = 0u;
+static unsigned rh_active_n = 2u;
+static unsigned rh_sleep_start = 2u;
+static unsigned rh_sleep_n = 3u;
+static unsigned rh_wake_start = 5u;
+static unsigned rh_wake_n = 3u;
+static unsigned rh_normal_n = 8u;
+static uint64_t rh_fdt_rsc_pa;
+static uint64_t rh_fdt_cmddb_pa;
+static uint32_t rh_fdt_cmddb_sz;
+static bool rh_fdt_probed;
+static bool rh_fdt_rsc_ok;
+static bool rh_mapped;
+#define RH_KEEPALIVE_MAX 8u
+static uint32_t rh_keepalive_addrs[RH_KEEPALIVE_MAX];
+static unsigned rh_keepalive_n;
 
 static void rh_sw_program_bank(unsigned t_start, unsigned t_count, bool is_sleep);
 static void rh_sw_record_locked(uint32_t addr, uint32_t val);
@@ -36,7 +57,6 @@ static unsigned rh_sw_mode;
 static unsigned rh_sw_cnt;
 static uint32_t rh_sw_flushes;
 static bool rh_sw_dirty;
-#define RH_TCS_STRIDE   0x2a0u
 #define RH_CMD_STRIDE   0x14u
 #define RH_IRQ_EN       0x00u
 #define RH_IRQ_STATUS   0x04u
@@ -96,9 +116,9 @@ static void
 rh_last_note(uint32_t addr, uint32_t val)      /* under rh_lock */
 {
 	rh_sw_record_locked(addr, val);
-	if ((rh_sw_mode & 1u) && rh_sw_dirty && rh_sw_cnt > 0) {
-		rh_sw_program_bank(RH_SLEEP_START, RH_SLEEP_N, true);
-		rh_sw_program_bank(RH_WAKE_START, RH_WAKE_N, false);
+	if ((rh_sw_mode & 1u) && rh_sw_dirty && rh_sw_cnt > 0 && rh_sleep_n > 0 && rh_wake_n > 0) {
+		rh_sw_program_bank(rh_sleep_start, rh_sleep_n, true);
+		rh_sw_program_bank(rh_wake_start, rh_wake_n, false);
 		rh_sw_flushes++;
 		rh_sw_dirty = false;
 	}
@@ -278,71 +298,224 @@ rh_range(uint32_t off, uint32_t size)
 	return off <= rh_db_size && size <= rh_db_size - off;
 }
 
+static int rh_ro_walk(const char *want, uint32_t address, uint32_t *found, char *out, unsigned len);
+
+static void
+rh_probe_fdt(uint64_t board_rsc_pa)
+{
+	if (rh_fdt_probed) {
+		return;
+	}
+	rh_fdt_probed = true;
+	if (!nami_fdt_available()) {
+		return;
+	}
+
+	/* Locate apps_rsc: prefer label=="apps_rsc", else match board_rsc_pa. */
+	nami_fdt_node_t rsc = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t fallback = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t cur = NAMI_FDT_NODE_INVALID;
+	while ((cur = nami_fdt_find_compatible(cur, "qcom,rpmh-rsc")) != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_node_enabled(cur)) {
+			continue;
+		}
+		const char *lbl = nami_fdt_get_string(cur, "label");
+		if (lbl && !strcmp(lbl, "apps_rsc")) {
+			rsc = cur;
+			break;
+		}
+		if (board_rsc_pa != 0 && fallback == NAMI_FDT_NODE_INVALID) {
+			uint32_t drv_id = 0;
+			uint64_t pa = 0;
+			if (nami_fdt_get_u32(cur, "qcom,drv-id", &drv_id) &&
+			    nami_fdt_get_reg(cur, drv_id, &pa, NULL) && pa == board_rsc_pa) {
+				fallback = cur;
+			}
+		}
+	}
+	if (rsc == NAMI_FDT_NODE_INVALID) {
+		rsc = fallback;
+	}
+	if (rsc != NAMI_FDT_NODE_INVALID) {
+		uint32_t drv_id = 0, tcs_off = 0;
+		if (nami_fdt_get_u32(rsc, "qcom,drv-id", &drv_id) && drv_id < 5u) {
+			rh_drv = drv_id;
+		}
+		if (nami_fdt_get_u32(rsc, "qcom,tcs-offset", &tcs_off) && tcs_off > 0 && tcs_off < 0x10000u) {
+			rh_tcs_off = tcs_off;
+		}
+		char drv_name[16];
+		snprintf(drv_name, sizeof(drv_name), "drv-%u", rh_drv);
+		uint64_t fdt_pa = 0;
+		if (nami_fdt_get_reg_by_name(rsc, drv_name, &fdt_pa, NULL) ||
+		    nami_fdt_get_reg(rsc, rh_drv, &fdt_pa, NULL)) {
+			rh_fdt_rsc_pa = fdt_pa;
+		}
+		uint32_t ncells = nami_fdt_u32_count(rsc, "qcom,tcs-config");
+		if (ncells >= 2 && (ncells & 1u) == 0) {
+			unsigned pos = 0;
+			unsigned act_s = 0, act_n = 0, slp_s = 0, slp_n = 0, wak_s = 0, wak_n = 0;
+			for (uint32_t i = 0; i + 1 < ncells; i += 2) {
+				uint32_t type = 0, cnt = 0;
+				if (!nami_fdt_get_u32_index(rsc, "qcom,tcs-config", i, &type) ||
+				    !nami_fdt_get_u32_index(rsc, "qcom,tcs-config", i + 1, &cnt)) {
+					break;
+				}
+				if (type == RH_TCS_TYPE_ACTIVE) {
+					act_s = pos;
+					act_n = cnt;
+					pos += cnt;
+				} else if (type == RH_TCS_TYPE_SLEEP) {
+					slp_s = pos;
+					slp_n = cnt;
+					pos += cnt;
+				} else if (type == RH_TCS_TYPE_WAKE) {
+					wak_s = pos;
+					wak_n = cnt;
+					pos += cnt;
+				} else if (type == RH_TCS_TYPE_CONTROL) {
+					/* Hidden control TCS is outside the normal bank on v1/v2. */
+				}
+			}
+			if (act_n > 0 && pos > 0 && pos <= 32u) {
+				rh_active_start = act_s;
+				rh_active_n = act_n;
+				rh_sleep_start = slp_s;
+				rh_sleep_n = slp_n;
+				rh_wake_start = wak_s;
+				rh_wake_n = wak_n;
+				rh_normal_n = pos;
+				rh_fdt_rsc_ok = true;
+			}
+		}
+	}
+
+	/* Locate cmd-db reserved-memory region from FDT. */
+	nami_fdt_node_t cdb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,cmd-db");
+	if (cdb != NAMI_FDT_NODE_INVALID) {
+		uint64_t pa = 0, sz = 0;
+		if (nami_fdt_get_reg(cdb, 0, &pa, &sz) && pa != 0 &&
+		    sz >= RH_DB_HEADER && sz <= RH_DB_MAX) {
+			rh_fdt_cmddb_pa = pa;
+			rh_fdt_cmddb_sz = (uint32_t)sz;
+		}
+	}
+}
+
+static void
+rh_load_keepalive_bcms(void)
+{
+	static const char *const names[] = { "MC0", "SH0", "CN0", "MM0", "SN0" };
+	rh_keepalive_n = 0;
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]) && rh_keepalive_n < RH_KEEPALIVE_MAX; ++i) {
+		uint32_t addr = 0;
+		if (rh_ro_walk(names[i], 0, &addr, NULL, 0) == 0 && (addr >> 16) == RH_BCM) {
+			rh_keepalive_addrs[rh_keepalive_n++] = addr;
+		}
+	}
+}
+
+static bool
+rh_is_keepalive_bcm(uint32_t addr)
+{
+	for (unsigned i = 0; i < rh_keepalive_n; ++i) {
+		if (rh_keepalive_addrs[i] == addr) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static int
 rh_map(void)
 {
+	if (rh_mapped) {
+		return 0;
+	}
 	uint64_t rsc_pa = 0, dict_pa = 0, cmddb_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_RPMH_RSC, &rsc_pa) ||
-	    !nami_soc_pa(NAMI_PA_RPMH_DICT, &dict_pa)) {
-		printf("SWEET RPMH: missing rpmh board address, skipping\n");
+	bool have_board_rsc = nami_soc_pa(NAMI_PA_RPMH_RSC, &rsc_pa);
+	rh_probe_fdt(have_board_rsc ? rsc_pa : 0);
+	if (!have_board_rsc) {
+		rsc_pa = rh_fdt_rsc_pa;
+	}
+	if (!rsc_pa) {
+		printf("SWEET RPMH: missing rpmh_rsc address (board/FDT), skipping\n");
 		return ENODEV;
 	}
-	uint64_t tcs_pa = rsc_pa + RH_TCS_OFF;
+	uint64_t tcs_pa = rsc_pa + rh_tcs_off;
+	uint32_t tcs_map_sz = ((rh_normal_n + 2u) * rh_tcs_stride + 0xfffu) & ~0xfffu;
+	if (tcs_map_sz < RH_TCS_SIZE_MIN) {
+		tcs_map_sz = RH_TCS_SIZE_MIN;
+	}
 	if (!rh_rsc) {
 		rh_rsc = ml_io_map((vm_offset_t)rsc_pa, 0x100);
 	}
 	if (!rh_tcs) {
-		rh_tcs = ml_io_map((vm_offset_t)tcs_pa, RH_TCS_SIZE);
+		rh_tcs = ml_io_map((vm_offset_t)tcs_pa, tcs_map_sz);
 	}
-	if (!rh_dict) {
-		rh_dict = ml_io_map((vm_offset_t)dict_pa, 8);
-	}
-	if (!rh_rsc || !rh_tcs || !rh_dict) {
-		printf("SWEET RPMH: RSC/locator mapping failed\n");
+	if (!rh_rsc || !rh_tcs) {
+		printf("SWEET RPMH: RSC/TCS mapping failed\n");
 		return ENOMEM;
 	}
 	uint32_t id = rh_read(rh_rsc, 0);
 	uint32_t solver = rh_read(rh_rsc, 4);
 	uint32_t config = rh_read(rh_rsc, 0x0c);
 	unsigned major = (id >> 16) & 0xffu;
-	unsigned count = (config >> (6u * RH_DRV)) & 0x3fu;
+	unsigned count = (config >> (6u * rh_drv)) & 0x3fu;
 	rh_ncpt = (config >> 27) & 0x1fu;
-	printf("SWEET RPMH: rsc=%#llx tcs=%#llx DRV=%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u\n",
-	    (unsigned long long)rsc_pa, (unsigned long long)tcs_pa, RH_DRV, id, solver, config, count, rh_ncpt);
+	printf("SWEET RPMH: rsc=%#llx tcs=%#llx DRV=%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u "
+	    "cfg=%s(A:%u+%u S:%u+%u W:%u+%u)\n",
+	    (unsigned long long)rsc_pa, (unsigned long long)tcs_pa, rh_drv, id, solver, config, count, rh_ncpt,
+	    rh_fdt_rsc_ok ? "fdt" : "default",
+	    rh_active_start, rh_active_n, rh_sleep_start, rh_sleep_n, rh_wake_start, rh_wake_n);
 	/* This client implements the pre-v3 layout only; do not guess v3 offsets. */
 	if ((major != 1 && major != 2) || config == 0xffffffffu ||
-	    solver == 0xffffffffu || count < RH_NORMAL_N ||
-	    count > RH_TCS_SIZE / RH_TCS_STRIDE || rh_ncpt < 3 || rh_ncpt > 16) {
+	    solver == 0xffffffffu || count < rh_normal_n ||
+	    count > tcs_map_sz / rh_tcs_stride || rh_ncpt < 3 || rh_ncpt > 16) {
 		printf("SWEET RPMH: unsupported RSC geometry/revision\n");
 		return ENODEV;
 	}
 	if (!rh_db) {
-		uint32_t pa = rh_read(rh_dict, 0);
-		uint32_t size = rh_read(rh_dict, 4);
-		printf("SWEET RPMH: cmd-db locator=%#llx pa=%#x size=%#x\n", (unsigned long long)dict_pa, pa, size);
-		/* Firmware supplies the reserved RAM address; never scan physical RAM. */
-		if (pa < 0x80000000u || (pa & 3u) || (size & 3u) ||
-		    size < RH_DB_HEADER || size > RH_DB_MAX ||
-		    (uint64_t)pa + size > 0x100000000ULL) {
-			/*
-			 * redfin (lito): cmd-db is a fixed reserved-memory region
-			 * (lito.dtsi qcom,cmd-db reg <0x80860000 0x20000>), not an AOP
-			 * locator. Use it only if the locator is unusable; the magic and
-			 * version check below still has to pass.
-			 */
+		uint64_t pa = 0;
+		uint32_t size = 0;
+		const char *src = "none";
+		if (rh_fdt_cmddb_pa != 0 && rh_fdt_cmddb_sz >= RH_DB_HEADER) {
+			pa = rh_fdt_cmddb_pa;
+			size = rh_fdt_cmddb_sz;
+			src = "fdt";
+		} else if (nami_soc_pa(NAMI_PA_RPMH_DICT, &dict_pa)) {
+			if (!rh_dict) {
+				rh_dict = ml_io_map((vm_offset_t)dict_pa, 8);
+			}
+			if (rh_dict) {
+				uint32_t lpa = rh_read(rh_dict, 0);
+				uint32_t lsz = rh_read(rh_dict, 4);
+				printf("SWEET RPMH: cmd-db locator=%#llx pa=%#x size=%#x\n",
+				    (unsigned long long)dict_pa, lpa, lsz);
+				if (lpa >= 0x80000000u && !(lpa & 3u) && !(lsz & 3u) &&
+				    lsz >= RH_DB_HEADER && lsz <= RH_DB_MAX &&
+				    (uint64_t)lpa + lsz <= 0x100000000ULL) {
+					pa = lpa;
+					size = lsz;
+					src = "locator";
+				}
+			}
+		}
+		if (!pa) {
 			if (!nami_soc_pa(NAMI_PA_CMD_DB, &cmddb_pa)) {
-				printf("SWEET RPMH: invalid cmd-db locator and missing cmd_db board address\n");
+				printf("SWEET RPMH: missing cmd-db region (FDT/locator/board)\n");
 				return ENODEV;
 			}
-			printf("SWEET RPMH: invalid cmd-db locator; trying cmd-db %#llx\n", (unsigned long long)cmddb_pa);
-			pa = (uint32_t)cmddb_pa;
-			size = RH_DB_LITO_SIZE;
+			pa = cmddb_pa;
+			size = RH_DB_SIZE_DEF;
+			src = "board";
 		}
-		rh_db = ml_io_map(pa, size);
+		rh_db = ml_io_map((vm_offset_t)pa, size);
 		if (!rh_db) {
 			return ENOMEM;
 		}
 		rh_db_size = size;
+		printf("SWEET RPMH: cmd-db src=%s pa=%#llx size=%#x\n", src, (unsigned long long)pa, size);
 	}
 	uint32_t db_version = rh_read(rh_db, 0);
 	uint32_t magic = rh_read(rh_db, 4);
@@ -354,6 +527,8 @@ rh_map(void)
 		printf("SWEET RPMH: unsupported/standalone cmd-db\n");
 		return EINVAL;
 	}
+	rh_load_keepalive_bcms();
+	rh_mapped = true;
 	return 0;
 }
 
@@ -467,7 +642,7 @@ rh_abs_us(uint64_t abs)
 static bool
 rh_free(unsigned t)
 {
-	uint32_t b = t * RH_TCS_STRIDE;
+	uint32_t b = t * rh_tcs_stride;
 	/* Idle alone is insufficient: a sleep/wake payload can be armed and idle. */
 	return rh_read(rh_tcs, b + RH_STATUS) != 0 &&
 	    rh_read(rh_tcs, b + RH_STATUS) != 0xffffffffu &&
@@ -481,8 +656,8 @@ static int
 rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *values)
 {
 	int chosen = -1;
-	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
-		uint32_t b = t * RH_TCS_STRIDE;
+	for (unsigned t = rh_active_start; t < rh_active_start + rh_active_n; ++t) {
+		uint32_t b = t * rh_tcs_stride;
 		uint32_t enabled = rh_read(rh_tcs, b + RH_ENABLE);
 		printf("SWEET RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
 		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
@@ -506,7 +681,7 @@ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32
 		return EBUSY;
 	}
 	unsigned t = (unsigned)chosen;
-	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
+	uint32_t b = t * rh_tcs_stride, bit = 1u << t;
 	uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
 	if (irq_en == 0xffffffffu || !rh_free(t)) {
 		return EBUSY;
@@ -705,7 +880,7 @@ rh_reclaim(void)
 		return;
 	}
 	unsigned t = (unsigned)rh_q_tcs;
-	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
+	uint32_t b = t * rh_tcs_stride, bit = 1u << t;
 	uint32_t idle = rh_read(rh_tcs, b + RH_STATUS), irq = rh_read(rh_tcs, RH_IRQ_STATUS);
 	bool complete = idle != 0 && idle != 0xffffffffu && irq != 0xffffffffu;
 	for (unsigned c = 0; c < rh_q_n && complete; ++c) {
@@ -1074,10 +1249,10 @@ sweet_rpmh_tcs_peek(unsigned t, uint32_t *enable, uint32_t *addr, uint32_t *data
 	if (error) {
 		return error;
 	}
-	if (t >= RH_NORMAL_N) {
+	if (t >= rh_normal_n) {
 		return EINVAL;
 	}
-	uint32_t b = t * RH_TCS_STRIDE;
+	uint32_t b = t * rh_tcs_stride;
 	unsigned n = MIN(rh_ncpt, max);
 	*enable = rh_read(rh_tcs, b + RH_ENABLE);
 	for (unsigned i = 0; i < n; i++) {
@@ -1236,7 +1411,7 @@ rh_sw_program_bank(unsigned t_start, unsigned t_count, bool is_sleep)
 	uint32_t total_cmds = t_count * rh_ncpt;
 	uint32_t idx = 0;
 	for (unsigned t = t_start; t < t_start + t_count; ++t) {
-		uint32_t b = t * RH_TCS_STRIDE;
+		uint32_t b = t * rh_tcs_stride;
 		rh_write(rh_tcs, b + RH_ENABLE, 0);
 		rh_write(rh_tcs, b + RH_CONTROL, 0);
 		rh_write(rh_tcs, b + RH_WAIT, 0);
@@ -1251,7 +1426,7 @@ rh_sw_program_bank(unsigned t_start, unsigned t_count, bool is_sleep)
 		}
 		unsigned t = t_start + (idx / rh_ncpt);
 		unsigned c = idx % rh_ncpt;
-		uint32_t b = t * RH_TCS_STRIDE;
+		uint32_t b = t * rh_tcs_stride;
 		uint32_t cmd = b + c * RH_CMD_STRIDE;
 		rh_write(rh_tcs, cmd + RH_MSGID, RH_WRITE_ACK);
 		rh_write(rh_tcs, cmd + RH_ADDR, rh_sw_tab[i].addr);
@@ -1259,7 +1434,7 @@ rh_sw_program_bank(unsigned t_start, unsigned t_count, bool is_sleep)
 		idx++;
 	}
 	for (unsigned t = t_start; t < t_start + t_count; ++t) {
-		uint32_t b = t * RH_TCS_STRIDE;
+		uint32_t b = t * rh_tcs_stride;
 		uint32_t first_c = (t - t_start) * rh_ncpt;
 		uint32_t end_c = (t - t_start + 1u) * rh_ncpt;
 		uint32_t en_mask = 0;
@@ -1306,7 +1481,7 @@ rh_sw_record_locked(uint32_t addr, uint32_t val)
 	uint8_t slave = (uint8_t)((addr >> 16) & 0xffu);
 	if (slave != RH_BCM) {
 		e->sleep_val = val;
-	} else if (addr == 0x50000u || addr == 0x50004u || addr == 0x50074u) {
+	} else if (rh_is_keepalive_bcm(addr)) {
 		e->sleep_val = (val != 0) ? 0x60004001u : 0u;
 	} else {
 		e->sleep_val = 0u;
@@ -1347,9 +1522,9 @@ sweet_rpmh_sw_flush(void)
 	if (!rh_tcs) {
 		err = rh_map();
 	}
-	if (!err && rh_sw_cnt > 0) {
-		rh_sw_program_bank(RH_SLEEP_START, RH_SLEEP_N, true);
-		rh_sw_program_bank(RH_WAKE_START, RH_WAKE_N, false);
+	if (!err && rh_sw_cnt > 0 && rh_sleep_n > 0 && rh_wake_n > 0) {
+		rh_sw_program_bank(rh_sleep_start, rh_sleep_n, true);
+		rh_sw_program_bank(rh_wake_start, rh_wake_n, false);
 		rh_sw_flushes++;
 		rh_sw_dirty = false;
 	}

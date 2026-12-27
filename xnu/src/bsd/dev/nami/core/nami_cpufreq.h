@@ -14,6 +14,8 @@
 struct nami_cpufreq_ops {
 	uint32_t (*cur_khz)(unsigned dom);
 	void     (*kick)(void);
+	unsigned (*ndom)(void);
+	int      (*cpu_dom)(unsigned cpu);
 };
 
 extern const struct nami_cpufreq_ops *_Atomic nami_cpufreq_ops_ptr;
@@ -37,6 +39,26 @@ nami_cpufreq_kick(void)
 	if (ops != NULL && ops->kick != NULL) {
 		ops->kick();
 	}
+}
+
+static inline unsigned
+nami_cpufreq_ndom(void)
+{
+	const struct nami_cpufreq_ops *ops = os_atomic_load(&nami_cpufreq_ops_ptr, acquire);
+	if (ops == NULL || ops->ndom == NULL) {
+		return 0;
+	}
+	return ops->ndom();
+}
+
+static inline int
+nami_cpufreq_cpu_dom(unsigned cpu)
+{
+	const struct nami_cpufreq_ops *ops = os_atomic_load(&nami_cpufreq_ops_ptr, acquire);
+	if (ops == NULL || ops->cpu_dom == NULL) {
+		return -1;
+	}
+	return ops->cpu_dom(cpu);
 }
 
 #endif /* _NAMI_CPUFREQ_H_ */

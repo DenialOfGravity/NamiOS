@@ -47,13 +47,22 @@
 #include <vm/pmap.h>
 #include <pexpert/pexpert.h>
 
-#define SWEET_IDLE_PC            0x40000003u
-#define SWEET_IDLE_RAIL_PC       0x40000004u
-#define SWEET_IDLE_CLUSTER_PC    0x41002244u
-#define SWEET_IDLE_AOSS_SLEEP    0x4100c244u
-
 #include <pexpert/arm64/nami_board.h>
-#define SWEET_BC_FRAME_OFF       0x1000u        /* frame 0 CNTBase offset from CNTCTLBase */
+#include "nami_fdt.h"
+/* Runtime PSCI suspend state IDs and broadcast timer frame discovered from FDT (SYS-14). */
+static uint32_t sweet_psci_cpu_pc;
+static uint32_t sweet_psci_cpu_rail_pc;
+static uint32_t sweet_psci_cluster_pc;
+static uint32_t sweet_psci_aoss_sleep;
+static uint32_t sweet_idle_min_us[MAX_CPUS], sweet_idle_exit_us[MAX_CPUS];
+static uint32_t sweet_idle_rail_min_us[MAX_CPUS], sweet_idle_rail_exit_us[MAX_CPUS];
+static uint32_t sweet_idle_cl_min_us = 4000u, sweet_idle_aoss_min_us = 6000u, sweet_idle_cl_exit_us = 3000u;
+static uint64_t sweet_fdt_bc_ctl_pa, sweet_fdt_bc_frame_pa;
+static uint32_t sweet_fdt_bc_frame_num, sweet_fdt_bc_intid;
+static bool sweet_power_fdt_probed;
+static const char *sweet_psci_src = "none";
+
+#define SWEET_BC_FRAME_OFF_DEF   0x1000u        /* fallback frame 0 CNTBase offset from CNTCTLBase */
 static uint32_t sweet_bc_intid, sweet_pmic_intid, sweet_ipcc_intid, sweet_ipa_gsi_intid, sweet_usb_intid;
 #define SWEET_BC_CVAL_LO         0x20u
 #define SWEET_BC_CVAL_HI         0x24u
@@ -348,12 +357,12 @@ sweet_idle_enter(cpu_data_t *cdp)
 	}
 	uint64_t rem = pop - now, exit_abs;
 	uint32_t state;
-	if (mode >= 2 && rem >= sweet_idle_rail_min_abs[cpu]) {
-		state = SWEET_IDLE_RAIL_PC;
+	if (mode >= 2 && sweet_psci_cpu_rail_pc != 0 && rem >= sweet_idle_rail_min_abs[cpu]) {
+		state = sweet_psci_cpu_rail_pc;
 		exit_abs = sweet_idle_rail_exit_abs[cpu];
 		sweet_idle_rail[cpu]++;
-	} else if (rem >= sweet_idle_min_abs[cpu]) {
-		state = SWEET_IDLE_PC;
+	} else if (sweet_psci_cpu_pc != 0 && rem >= sweet_idle_min_abs[cpu]) {
+		state = sweet_psci_cpu_pc;
 		exit_abs = sweet_idle_exit_abs[cpu];
 		sweet_idle_enters[cpu]++;
 	} else {
@@ -378,11 +387,11 @@ sweet_idle_enter(cpu_data_t *cdp)
 			if (cre_us > sweet_idle_max_cre_us) {
 				sweet_idle_max_cre_us = cre_us;
 			}
-			if (mode >= 5 && cre >= sweet_idle_aoss_min_abs) {
-				state = SWEET_IDLE_AOSS_SLEEP;
+			if (mode >= 5 && sweet_psci_aoss_sleep != 0 && cre >= sweet_idle_aoss_min_abs) {
+				state = sweet_psci_aoss_sleep;
 				sweet_idle_aoss_enters++;
-			} else if (mode >= 4 && cre >= sweet_idle_cl_min_abs) {
-				state = SWEET_IDLE_CLUSTER_PC;
+			} else if (mode >= 4 && sweet_psci_cluster_pc != 0 && cre >= sweet_idle_cl_min_abs) {
+				state = sweet_psci_cluster_pc;
 				sweet_idle_cl_enters++;
 			}
 		}
@@ -390,7 +399,7 @@ sweet_idle_enter(cpu_data_t *cdp)
 	sweet_idle_req_state[cpu] = state;
 	sweet_bc_program_locked();
 	sweet_bc_lock_drop();
-	if (state == SWEET_IDLE_AOSS_SLEEP) {
+	if (sweet_psci_aoss_sleep != 0 && state == sweet_psci_aoss_sleep) {
 		nami_sleep_pre_collapse();
 	}
 	if (__improbable(nami_pmu_active)) {
@@ -406,14 +415,15 @@ sweet_idle_enter(cpu_data_t *cdp)
 	sweet_bc_program_locked();
 	sweet_bc_lock_drop();
 	if (rc != 0) {
-		if (rc == -3 && (state == SWEET_IDLE_CLUSTER_PC || state == SWEET_IDLE_AOSS_SLEEP)) {
+		if (rc == -3 && ((sweet_psci_cluster_pc != 0 && state == sweet_psci_cluster_pc) ||
+		    (sweet_psci_aoss_sleep != 0 && state == sweet_psci_aoss_sleep))) {
 			sweet_idle_denied++;
 			return false;
 		}
 		sweet_idle_err = (int)rc;
-		if (state == SWEET_IDLE_AOSS_SLEEP) {
+		if (sweet_psci_aoss_sleep != 0 && state == sweet_psci_aoss_sleep) {
 			sweet_idle_on = 4;
-		} else if (state == SWEET_IDLE_CLUSTER_PC) {
+		} else if (sweet_psci_cluster_pc != 0 && state == sweet_psci_cluster_pc) {
 			sweet_idle_on = 3;
 		} else {
 			sweet_idle_on = 0;
@@ -446,9 +456,9 @@ sweet_idle_resume(cpu_data_t *cdp)
 		if (cpu == 0) {
 			sweet_idle_cpu0_res++;
 		}
-		if (req_st == SWEET_IDLE_CLUSTER_PC) {
+		if (sweet_psci_cluster_pc != 0 && req_st == sweet_psci_cluster_pc) {
 			sweet_idle_cl_res++;
-		} else if (req_st == SWEET_IDLE_AOSS_SLEEP) {
+		} else if (sweet_psci_aoss_sleep != 0 && req_st == sweet_psci_aoss_sleep) {
 			sweet_idle_aoss_res++;
 		}
 	}
@@ -456,11 +466,240 @@ sweet_idle_resume(cpu_data_t *cdp)
 	timer_resync_deadlines();
 }
 
+static void
+sweet_power_probe_fdt(void)
+{
+	if (sweet_power_fdt_probed) {
+		return;
+	}
+	sweet_power_fdt_probed = true;
+
+	/* Conservative fallback latencies (us) when FDT does not provide per-CPU numbers. */
+	for (unsigned i = 0; i < MAX_CPUS; i++) {
+		sweet_idle_min_us[i] = 2000u;
+		sweet_idle_exit_us[i] = 1000u;
+		sweet_idle_rail_min_us[i] = 4500u;
+		sweet_idle_rail_exit_us[i] = 1200u;
+	}
+
+	if (!nami_fdt_available()) {
+		return;
+	}
+
+	/* Build /cpus phandle -> logical CPU index table. */
+	uint32_t cpu_ph[MAX_CPUS] = { 0 };
+	unsigned ncpu = 0;
+	nami_fdt_node_t cpus = nami_fdt_find_path("/cpus");
+	if (cpus != NAMI_FDT_NODE_INVALID) {
+		for (nami_fdt_node_t n = nami_fdt_first_child(cpus);
+		    n != NAMI_FDT_NODE_INVALID && ncpu < MAX_CPUS;
+		    n = nami_fdt_next_sibling(n)) {
+			const char *dt = nami_fdt_get_string(n, "device_type");
+			if (!dt || strcmp(dt, "cpu") != 0) {
+				continue;
+			}
+			(void)nami_fdt_get_u32(n, "phandle", &cpu_ph[ncpu]);
+			ncpu++;
+		}
+	}
+
+	/* 1. Try upstream /cpus/idle-states (arm,psci-suspend-param). */
+	nami_fdt_node_t idle_root = nami_fdt_find_path("/cpus/idle-states");
+	if (idle_root != NAMI_FDT_NODE_INVALID) {
+		for (nami_fdt_node_t st = nami_fdt_first_child(idle_root);
+		    st != NAMI_FDT_NODE_INVALID;
+		    st = nami_fdt_next_sibling(st)) {
+			if (!nami_fdt_node_enabled(st)) {
+				continue;
+			}
+			uint32_t param = 0, min_res = 0, exit_lat = 0;
+			if (!nami_fdt_get_u32(st, "arm,psci-suspend-param", &param)) {
+				continue;
+			}
+			(void)nami_fdt_get_u32(st, "min-residency-us", &min_res);
+			(void)nami_fdt_get_u32(st, "exit-latency-us", &exit_lat);
+			if ((param & 0x40000000u) == 0) {
+				continue; /* retention / WFI only */
+			}
+			unsigned pwr_lvl = (param >> 24) & 3u;
+			if (pwr_lvl == 0) {
+				if (sweet_psci_cpu_pc == 0) {
+					sweet_psci_cpu_pc = param;
+					for (unsigned i = 0; i < MAX_CPUS; i++) {
+						if (min_res) {
+							sweet_idle_min_us[i] = min_res;
+						}
+						if (exit_lat) {
+							sweet_idle_exit_us[i] = exit_lat;
+						}
+					}
+				} else if (sweet_psci_cpu_rail_pc == 0) {
+					sweet_psci_cpu_rail_pc = param;
+					for (unsigned i = 0; i < MAX_CPUS; i++) {
+						if (min_res) {
+							sweet_idle_rail_min_us[i] = min_res;
+						}
+						if (exit_lat) {
+							sweet_idle_rail_exit_us[i] = exit_lat;
+						}
+					}
+				}
+			} else if (pwr_lvl >= 1) {
+				if (sweet_psci_cluster_pc == 0) {
+					sweet_psci_cluster_pc = param;
+				} else {
+					sweet_psci_aoss_sleep = param;
+				}
+			}
+		}
+		if (sweet_psci_cpu_pc != 0) {
+			sweet_psci_src = "idle-states";
+		}
+	}
+
+	/* 2. Downstream Qualcomm qcom,lpm-levels (SM7250/SM8150/SM8250 Android DTB). */
+	if (sweet_psci_cpu_pc == 0) {
+		nami_fdt_node_t lpm = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,lpm-levels");
+		if (lpm != NAMI_FDT_NODE_INVALID) {
+			nami_fdt_node_t cl = nami_fdt_first_child(lpm);
+			if (cl != NAMI_FDT_NODE_INVALID) {
+				uint32_t cl_shift = 4u, cl_mask = 0xfffu;
+				(void)nami_fdt_get_u32(cl, "qcom,psci-mode-shift", &cl_shift);
+				(void)nami_fdt_get_u32(cl, "qcom,psci-mode-mask", &cl_mask);
+				uint32_t cpu_pc_raw = 0, cpu_rail_raw = 0;
+				uint32_t cl_cx_raw = 0, cl_aoss_raw = 0;
+				/* Pass A: CPU levels and per-CPU latencies. */
+				for (nami_fdt_node_t ch = nami_fdt_first_child(cl);
+				    ch != NAMI_FDT_NODE_INVALID;
+				    ch = nami_fdt_next_sibling(ch)) {
+					uint32_t nph = nami_fdt_u32_count(ch, "qcom,cpu");
+					if (nph == 0) {
+						continue;
+					}
+					uint32_t mask = 0;
+					for (uint32_t k = 0; k < nph; k++) {
+						uint32_t ph = 0;
+						if (!nami_fdt_get_u32_index(ch, "qcom,cpu", k, &ph)) {
+							continue;
+						}
+						for (unsigned c = 0; c < ncpu; c++) {
+							if (cpu_ph[c] == ph) {
+								mask |= (1u << c);
+							}
+						}
+					}
+					for (nami_fdt_node_t lv = nami_fdt_first_child(ch);
+					    lv != NAMI_FDT_NODE_INVALID;
+					    lv = nami_fdt_next_sibling(lv)) {
+						if (!nami_fdt_get_prop(lv, "qcom,is-reset", NULL)) {
+							continue;
+						}
+						uint32_t mode = 0, min_res = 0, exit_lat = 0;
+						if (!nami_fdt_get_u32(lv, "qcom,psci-cpu-mode", &mode)) {
+							continue;
+						}
+						(void)nami_fdt_get_u32(lv, "qcom,min-residency-us", &min_res);
+						(void)nami_fdt_get_u32(lv, "qcom,exit-latency-us", &exit_lat);
+						const char *lbl = nami_fdt_get_string(lv, "label");
+						bool is_rail = (lbl && strstr(lbl, "rail") != NULL) ||
+						    (cpu_pc_raw != 0 && mode != cpu_pc_raw);
+						if (!is_rail) {
+							cpu_pc_raw = mode;
+							for (unsigned c = 0; c < MAX_CPUS; c++) {
+								if (mask & (1u << c)) {
+									if (min_res) {
+										sweet_idle_min_us[c] = min_res;
+									}
+									if (exit_lat) {
+										sweet_idle_exit_us[c] = exit_lat;
+									}
+								}
+							}
+						} else {
+							cpu_rail_raw = mode;
+							for (unsigned c = 0; c < MAX_CPUS; c++) {
+								if (mask & (1u << c)) {
+									if (min_res) {
+										sweet_idle_rail_min_us[c] = min_res;
+									}
+									if (exit_lat) {
+										sweet_idle_rail_exit_us[c] = exit_lat;
+									}
+								}
+							}
+						}
+					}
+				}
+				/* Pass B: Cluster / AOSS levels. */
+				for (nami_fdt_node_t ch = nami_fdt_first_child(cl);
+				    ch != NAMI_FDT_NODE_INVALID;
+				    ch = nami_fdt_next_sibling(ch)) {
+					uint32_t mode = 0;
+					if (!nami_fdt_get_u32(ch, "qcom,psci-mode", &mode)) {
+						continue;
+					}
+					if (!nami_fdt_get_prop(ch, "qcom,notify-rpm", NULL)) {
+						continue;
+					}
+					const char *lbl = nami_fdt_get_string(ch, "label");
+					if ((lbl && strstr(lbl, "llcc") != NULL) || cl_cx_raw != 0) {
+						cl_aoss_raw = mode;
+					} else {
+						cl_cx_raw = mode;
+					}
+				}
+				if (cpu_pc_raw != 0) {
+					sweet_psci_cpu_pc = 0x40000000u | cpu_pc_raw;
+				}
+				if (cpu_rail_raw != 0) {
+					sweet_psci_cpu_rail_pc = 0x40000000u | cpu_rail_raw;
+				}
+				uint32_t base_cpu = cpu_rail_raw ? cpu_rail_raw : cpu_pc_raw;
+				if (cl_cx_raw != 0 && base_cpu != 0) {
+					sweet_psci_cluster_pc = 0x41000000u | ((cl_cx_raw & cl_mask) << cl_shift) | base_cpu;
+				}
+				if (cl_aoss_raw != 0 && base_cpu != 0) {
+					sweet_psci_aoss_sleep = 0x41000000u | ((cl_aoss_raw & cl_mask) << cl_shift) | base_cpu;
+				}
+				if (sweet_psci_cpu_pc != 0) {
+					sweet_psci_src = "lpm-levels";
+				}
+			}
+		}
+	}
+
+	/* 3. Broadcast timer (arm,armv7-timer-mem) frame address, number, and IRQ. */
+	nami_fdt_node_t tmr = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "arm,armv7-timer-mem");
+	if (tmr != NAMI_FDT_NODE_INVALID) {
+		(void)nami_fdt_get_reg(tmr, 0, &sweet_fdt_bc_ctl_pa, NULL);
+		for (nami_fdt_node_t fr = nami_fdt_first_child(tmr);
+		    fr != NAMI_FDT_NODE_INVALID;
+		    fr = nami_fdt_next_sibling(fr)) {
+			if (!nami_fdt_node_enabled(fr)) {
+				continue;
+			}
+			uint32_t fnum = 0;
+			uint64_t fpa = 0;
+			if (nami_fdt_get_u32(fr, "frame-number", &fnum) &&
+			    nami_fdt_get_reg(fr, 0, &fpa, NULL) && fpa != 0) {
+				sweet_fdt_bc_frame_num = fnum;
+				sweet_fdt_bc_frame_pa = fpa;
+				(void)nami_fdt_get_irq(fr, 0, &sweet_fdt_bc_intid);
+				break;
+			}
+		}
+	}
+}
+
 /* Called once from the SweetCPU startup thread when every CPU is up. */
 void sweet_idle_setup(void);
 void
 sweet_idle_setup(void)
 {
+	sweet_power_probe_fdt();
+	printf("SWEET IDLE: psci states src=%s pc=%#x rail=%#x cl=%#x aoss=%#x\n",
+	    sweet_psci_src, sweet_psci_cpu_pc, sweet_psci_cpu_rail_pc,
+	    sweet_psci_cluster_pc, sweet_psci_aoss_sleep);
 	unsigned want = 2;      /* PWR-01: default PSCI rail-PC on CPUs 1..7 (override via sweetidle=N or kern.sweet_idle) */
 	PE_parse_boot_argn("sweetidle", &want, sizeof(want));
 	if (want > 5) {
@@ -471,7 +710,8 @@ sweet_idle_setup(void)
 	sweet_psci_smode_rc = (sweet_psci_smode_feat == 0) ? sweet_psci(0x8400000FULL, 1, 0, 0) : -1;
 	printf("SWEET IDLE: PSCI_FEATURES(CPU_SUSPEND) = %lld, SET_SUSPEND_MODE feat=%lld rc=%lld\n",
 	    feat, sweet_psci_smode_feat, sweet_psci_smode_rc);
-	if (feat < 0) {
+	if (feat < 0 || sweet_psci_cpu_pc == 0) {
+		printf("SWEET IDLE: PSCI CPU_SUSPEND unavailable or no FDT idle states, staying WFI\n");
 		return;
 	}
 	/* the broadcast timer's interrupt must reach CPU0 */
@@ -479,33 +719,42 @@ sweet_idle_setup(void)
 	thread_block(THREAD_CONTINUE_NULL);
 	uint64_t bc_ctl_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_BC_TIMER_CTL, &bc_ctl_pa)) {
-		printf("SWEET IDLE: missing bc_timer_ctl board address, skipping\n");
+		bc_ctl_pa = sweet_fdt_bc_ctl_pa;
+	}
+	if (!bc_ctl_pa) {
+		printf("SWEET IDLE: missing bc_timer_ctl address (board/FDT), skipping\n");
 		sweet_bc = 0;
 		goto out;
 	}
+	uint64_t bc_frame_pa = sweet_fdt_bc_frame_pa ? sweet_fdt_bc_frame_pa : (bc_ctl_pa + SWEET_BC_FRAME_OFF_DEF);
+	uint32_t bc_acr_off = 0x40u + 4u * sweet_fdt_bc_frame_num;
 	vm_offset_t ctl = ml_io_map((vm_offset_t)bc_ctl_pa, 0x1000);
-	sweet_bc = ml_io_map((vm_offset_t)(bc_ctl_pa + SWEET_BC_FRAME_OFF), 0x1000);
+	sweet_bc = ml_io_map((vm_offset_t)bc_frame_pa, 0x1000);
 	if (!ctl || !sweet_bc) {
 		printf("SWEET IDLE: timer map failed\n");
 		sweet_bc = 0;
 		goto out;
 	}
-	uint32_t tidr = *(volatile uint32_t *)(ctl + 0x08), acr0 = *(volatile uint32_t *)(ctl + 0x40);
-	*(volatile uint32_t *)(ctl + 0x40) = 0x3f;      /* CNTACR0: RPCT RVCT RFRQ RVOFF RWVT RWPT (as Linux) */
+	uint32_t tidr = *(volatile uint32_t *)(ctl + 0x08), acr0 = *(volatile uint32_t *)(ctl + bc_acr_off);
+	*(volatile uint32_t *)(ctl + bc_acr_off) = 0x3f; /* CNTACR<n>: RPCT RVCT RFRQ RVOFF RWVT RWPT (as Linux) */
 	__builtin_arm_dsb(DSB_OSH);
-	uint32_t acr = *(volatile uint32_t *)(ctl + 0x40);
+	uint32_t acr = *(volatile uint32_t *)(ctl + bc_acr_off);
 	*(volatile uint32_t *)(sweet_bc + SWEET_BC_CTL) = 0;
 	uint32_t lo = *(volatile uint32_t *)(sweet_bc + 0x00), hi = *(volatile uint32_t *)(sweet_bc + 0x04);
 	uint64_t cnt = ((uint64_t)hi << 32) | lo;
-	printf("SWEET IDLE: timer-mem CNTTIDR %x CNTACR0 %x -> %x, frame0 CNTFRQ %u count %llx, tb24 %d, cpu%d\n",
-	    tidr, acr0, acr, *(volatile uint32_t *)(sweet_bc + 0x10), cnt, sweet_tb24, cpu_number());
+	printf("SWEET IDLE: timer-mem CNTTIDR %x CNTACR%u %x -> %x, frame%u(%#llx) CNTFRQ %u count %llx, tb24 %d, cpu%d\n",
+	    tidr, sweet_fdt_bc_frame_num, acr0, acr, sweet_fdt_bc_frame_num, (unsigned long long)bc_frame_pa,
+	    *(volatile uint32_t *)(sweet_bc + 0x10), cnt, sweet_tb24, cpu_number());
 	if ((acr & 0x21) != 0x21 || cnt == 0 || cpu_number() != 0) {
 		printf("SWEET IDLE: no usable broadcast timer: power collapse stays off\n");
 		sweet_bc = 0;
 		goto out;
 	}
 	if (!nami_soc_irq(NAMI_IRQ_BC_TIMER, &sweet_bc_intid)) {
-		printf("SWEET IDLE: missing bc_timer board IRQ: power collapse stays off\n");
+		sweet_bc_intid = sweet_fdt_bc_intid;
+	}
+	if (!sweet_bc_intid) {
+		printf("SWEET IDLE: missing bc_timer IRQ (board/FDT): power collapse stays off\n");
 		sweet_bc = 0;
 		goto out;
 	}
@@ -519,15 +768,14 @@ sweet_idle_setup(void)
 		goto out;
 	}
 	for (unsigned i = 0; i < MAX_CPUS; i++) {
-		/* lpm-levels "pc": min 1774 / 2207 us, exit 901 / 1244 us; "rail-pc": min 4001 / 5555 us, exit 915 / 1854 us */
-		nanoseconds_to_absolutetime((i >= 6 ? 2207ULL : 1774ULL) * NSEC_PER_USEC, &sweet_idle_min_abs[i]);
-		nanoseconds_to_absolutetime((i >= 6 ? 1244ULL : 901ULL) * NSEC_PER_USEC, &sweet_idle_exit_abs[i]);
-		nanoseconds_to_absolutetime((i >= 6 ? 5555ULL : 4001ULL) * NSEC_PER_USEC, &sweet_idle_rail_min_abs[i]);
-		nanoseconds_to_absolutetime((i >= 6 ? 1854ULL : 915ULL) * NSEC_PER_USEC, &sweet_idle_rail_exit_abs[i]);
+		nanoseconds_to_absolutetime((uint64_t)sweet_idle_min_us[i] * NSEC_PER_USEC, &sweet_idle_min_abs[i]);
+		nanoseconds_to_absolutetime((uint64_t)sweet_idle_exit_us[i] * NSEC_PER_USEC, &sweet_idle_exit_abs[i]);
+		nanoseconds_to_absolutetime((uint64_t)sweet_idle_rail_min_us[i] * NSEC_PER_USEC, &sweet_idle_rail_min_abs[i]);
+		nanoseconds_to_absolutetime((uint64_t)sweet_idle_rail_exit_us[i] * NSEC_PER_USEC, &sweet_idle_rail_exit_abs[i]);
 	}
-	nanoseconds_to_absolutetime(4000ULL * NSEC_PER_USEC, &sweet_idle_cl_min_abs);
-	nanoseconds_to_absolutetime(6000ULL * NSEC_PER_USEC, &sweet_idle_aoss_min_abs);
-	nanoseconds_to_absolutetime(3000ULL * NSEC_PER_USEC, &sweet_idle_cl_exit_abs);
+	nanoseconds_to_absolutetime((uint64_t)sweet_idle_cl_min_us * NSEC_PER_USEC, &sweet_idle_cl_min_abs);
+	nanoseconds_to_absolutetime((uint64_t)sweet_idle_aoss_min_us * NSEC_PER_USEC, &sweet_idle_aoss_min_abs);
+	nanoseconds_to_absolutetime((uint64_t)sweet_idle_cl_exit_us * NSEC_PER_USEC, &sweet_idle_cl_exit_abs);
 	sweet_idle_all_mask = (real_ncpus > 0 && real_ncpus <= MAX_CPUS) ? ((1u << real_ncpus) - 1u) : 0xFFu;
 	CleanPoC_DcacheRegion_Force((vm_offset_t)&BootCpuData, sizeof(cpu_data_t));
 	__builtin_arm_dsb(DSB_SY);
@@ -535,7 +783,9 @@ sweet_idle_setup(void)
 	__builtin_arm_dmb(DMB_ISH);
 	sweet_idle_on = (int)want;
 	printf("SWEET IDLE: power collapse %s (mode %d, state %#x, entry %#llx)\n",
-	    want ? "on" : "off", (int)want, want >= 2 ? SWEET_IDLE_RAIL_PC : SWEET_IDLE_PC, sweet_idle_entry_pa);
+	    want ? "on" : "off", (int)want,
+	    (want >= 2 && sweet_psci_cpu_rail_pc != 0) ? sweet_psci_cpu_rail_pc : sweet_psci_cpu_pc,
+	    sweet_idle_entry_pa);
 out:
 	thread_bind(PROCESSOR_NULL);
 	thread_block(THREAD_CONTINUE_NULL);
@@ -1042,7 +1292,8 @@ sweet_boot_cpu_sleep(void)
 			syssleep_last_nonwake = pre_hppir;
 		}
 
-		bool try_psci = (mode >= 2) && (sweet_bc != 0) && (entry_pa != 0) && (psci_empty_streak < 2) &&
+		uint32_t pstate = (mode >= 3 && sweet_psci_aoss_sleep != 0) ? sweet_psci_aoss_sleep : sweet_psci_cluster_pc;
+		bool try_psci = (mode >= 2) && (pstate != 0) && (sweet_bc != 0) && (entry_pa != 0) && (psci_empty_streak < 2) &&
 		    !nonwake_pending;
 		if ((mode >= 2) && nonwake_pending) {
 			syssleep_psci_skip++;
@@ -1051,7 +1302,6 @@ sweet_boot_cpu_sleep(void)
 		uint64_t psci_dl_hw = 0;
 
 		if (try_psci) {
-			uint32_t pstate = (mode >= 3) ? SWEET_IDLE_AOSS_SLEEP : SWEET_IDLE_CLUSTER_PC;
 			if (delta_ticks > 0) {
 				psci_dl_hw = now_hw + delta_ticks;
 				/* PWR-20: the frame counts 19.2 MHz; delta_ticks are 24 MHz with tb24 (the poll ran 5/4 long) */
@@ -1084,7 +1334,7 @@ sweet_boot_cpu_sleep(void)
 				flush_mmu_tlb();
 				sweet_gic_syssleep_cpu0_reinit();
 				used_psci_pd = true;
-				if (pstate == SWEET_IDLE_AOSS_SLEEP) {
+				if (sweet_psci_aoss_sleep != 0 && pstate == sweet_psci_aoss_sleep) {
 					syssleep_psci_aoss++;
 				} else {
 					syssleep_psci_cl++;

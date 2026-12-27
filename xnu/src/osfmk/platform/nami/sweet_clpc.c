@@ -98,9 +98,10 @@ static struct {
 	uint32_t ui_flag_chg, walks, applies, moved, gov_req, gov_kick;
 } clpc_c;
 static int32_t clpc_tg_live;
+#define CLPC_MAX_DOM 4u
 static volatile uint32_t clpc_have_frames;      /* GPU-24: set once a UI work_interval_notify actually arrives */
-static volatile uint32_t clpc_need[3];
-static volatile uint64_t clpc_until[3];
+static volatile uint32_t clpc_need[CLPC_MAX_DOM];
+static volatile uint64_t clpc_until[CLPC_MAX_DOM];
 
 #define CLPC_SLOTS      64
 static struct clpc_slot {
@@ -247,9 +248,14 @@ clpc_frame(uint32_t t, uint64_t start, uint64_t finish, uint64_t deadline)
 	if (m <= 0 || !(m & CLPC_FREQ) || !((1u << t) & (uint32_t)clpc_uitypes)) {
 		return;
 	}
-	/* SM7250 frequency domains: silver CPU0-5, gold CPU6, prime CPU7 */
-	int cpu = cpu_number();
-	unsigned dom = cpu >= 7 ? 2 : (cpu >= 6 ? 1 : 0);
+	/* Query frequency domain dynamically from cpufreq (supports 2-cluster and 3-cluster Snapdragons). */
+	unsigned cpu = (unsigned)cpu_number();
+	unsigned ndom = nami_cpufreq_ndom();
+	if (ndom == 0 || ndom > CLPC_MAX_DOM) {
+		ndom = 1u;
+	}
+	int cdom = nami_cpufreq_cpu_dom(cpu);
+	unsigned dom = (cdom >= 0 && (unsigned)cdom < ndom) ? (unsigned)cdom : 0u;
 	uint32_t cur = nami_cpufreq_cur_khz(dom);
 	if (cur == 0) {
 		return;
@@ -261,8 +267,10 @@ clpc_frame(uint32_t t, uint64_t start, uint64_t finish, uint64_t deadline)
 	}
 	uint64_t now = mach_absolute_time(), hold;
 	nanoseconds_to_absolutetime((uint64_t)clpc_hold_ms * NSEC_PER_MSEC, &hold);
+	unsigned d_start = dom ? 1u : 0u;
+	unsigned d_end = dom ? (ndom - 1u) : 0u;
 	lck_spin_lock(&clpc_slk);
-	for (unsigned d = dom ? 1 : 0; d <= (dom ? 2u : 0u); d++) {
+	for (unsigned d = d_start; d <= d_end; d++) {
 		uint32_t old = now < clpc_until[d] ? clpc_need[d] : 0;
 		uint32_t nw = need >= old ? (uint32_t)need : old - (old - (uint32_t)need) / 4;
 		clpc_need[d] = nw;
@@ -283,7 +291,7 @@ uint32_t
 sweet_clpc_need_khz(unsigned dom, uint64_t now)
 {
 	int m = os_atomic_load(&clpc_mask, relaxed);
-	if (dom >= 3 || m <= 0 || !(m & CLPC_FREQ)) {
+	if (dom >= CLPC_MAX_DOM || m <= 0 || !(m & CLPC_FREQ)) {
 		return 0;
 	}
 	uint32_t need = 0;

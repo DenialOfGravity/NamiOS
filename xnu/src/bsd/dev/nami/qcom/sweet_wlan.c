@@ -1461,10 +1461,13 @@ static struct ce_state ce[CE_COUNT];
 static uint64_t rri_pa;
 static bool ce_up;
 
-/* NET-03: SM7250 WCN3990 CE0..CE11 GIC SPI INTIDs (32 + SPI from live.dtb qcom,icnss@18800000). */
-static const uint32_t ce_intid[CE_COUNT] = {
-	164, 113, 447, 448, 449, 118, 126, 128, 114, 151, 152, 119,
+/* NET-03: WCN3990 CE0..CE11 GIC SPI INTIDs loaded from nami_soc_irq(). */
+static const nami_irq_id_t ce_irq_ids[CE_COUNT] = {
+	NAMI_IRQ_WLAN_CE0, NAMI_IRQ_WLAN_CE1, NAMI_IRQ_WLAN_CE2, NAMI_IRQ_WLAN_CE3,
+	NAMI_IRQ_WLAN_CE4, NAMI_IRQ_WLAN_CE5, NAMI_IRQ_WLAN_CE6, NAMI_IRQ_WLAN_CE7,
+	NAMI_IRQ_WLAN_CE8, NAMI_IRQ_WLAN_CE9, NAMI_IRQ_WLAN_CE10, NAMI_IRQ_WLAN_CE11,
 };
+static uint32_t ce_intid[CE_COUNT];
 static int sw_irq_cfg = 1;
 static uint32_t sw_irq_attached_mask;
 static uint32_t sw_irq_armed_mask;
@@ -1506,6 +1509,10 @@ sw_ce_irq_attach_once(void)
 		ce_wr(c, CE_MISC_IE, 0);
 		ce_wr(c, CE_HOST_IS, CE_HOST_IS_ALL);
 		ce_wr(c, CE_MISC_IS, CE_MISC_IS_ALL);
+		if (!nami_soc_irq(ce_irq_ids[c], &ce_intid[c])) {
+			WLOG("ce: missing wlan_ce%u board IRQ, polling", c);
+			continue;
+		}
 		if (sweet_spi_attach(ce_intid[c], false, sw_ce_irq, (void *)(uintptr_t)c)) {
 			sweet_spi_mask(ce_intid[c], true);
 			mask |= (1u << c);

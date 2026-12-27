@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-24` (worktree `~/wt27/SYS-24`) |
 | Priority | tier 4 of 4 |
@@ -63,3 +63,4 @@ dereference `NULL` when every hardware driver is absent on a brand-new, unseen A
 
 ## Result log
 - 2026-12-27 14:42 SYS-24/antigravity [r27-sys23-1 (7DC08685)]: Started SYS-24. Read learnings: kernel L1-L3, L7-L9, L12-L19; build L1-L13 (esp. L12 FDT-shim base, L13 NAMI_NO_DRIVERS xnu-slot-0); tooling L53-L56. Confirmed qemu-system-aarch64 10.2.1 installed. Next: enable PL011_UART in NAMI.h, build shim + NAMI_NO_DRIVERS=1 kernel, wire QEMU virt ADT, and boot on QEMU.
+- 2026-12-27 15:05 SYS-24/antigravity [r27-sys24-1 (B873E126)]: merged: task/SYS-24 (779039d9, impl 1bc8e7cc). Proved NAMI_NO_DRIVERS=1 (0/52 hardware drivers) boots cleanly on QEMU virt (4-CPU SMP 2.24s, 1-CPU UP 2.15s, rd=namiroot0 2.26s) through generic FDT shim -> PE_init_platform -> nami_board/nami_fdt -> IOKit NamiPlatformExpert + 4-core PSCI CPU_ON -> BSD APFS + NAMI STARTUP (9 entries) -> root-device wait with 0 panics. Fixed 5 real generic ARM64/driverless bugs: symmetric SMP cluster_type under __ARM_AMP__ (machine_routines.c), headless PE_init_iokit progress loop (pe_init.c), FDT /psci hvc-vs-smc conduit (shim + nami_fdt + sweet_power + SweetCPU + SweetPlatformExpert), generic ARMv8 MPIDR validation (SweetCPU.cpp), 30s IORTC stall without PMIC RTC (SweetPlatformExpert.cpp), and nami_startup_run() on non-namiroot/driverless boots (IOKitBSDInit.cpp), plus PL011_UART in NAMI.h and repeatable tools/qemu-smoke.py. Host audits: layer-audit call=0 kpi=0 hw=5(0 new), check-nami-abi 31/31 PASS, xnu-diff-audit PASS, 25/25 unit tests PASS. Verified (driver/userland): full-driver r27-sys24-1 (kern.uuid B873E126, base r27-sys23-1) RAM-booted on Pixel 5 and ran >314s (>5 min) with 0 panics, 0 CRASH, 90 Hz display (fb_frames=1659), touch (SECTS), Wi-Fi (en0 192.168.1.90), and PSCI idle m2 intact; left r27-sys24-1 RAM-running (undo: reboot or pa27 boot r27-sys23-1).

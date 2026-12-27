@@ -16,7 +16,7 @@
  * the underlying HCI driver owns controller power, firmware, sleep framing, and bus transport.
  * "SWEET BTBR:" log lines, quiet once bytes flow. Default off: no nodes, nothing touched.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -1407,4 +1407,4 @@ static void br_sk_notify_tx(void) {}
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(150, "btbridge", sweet_btbridge_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

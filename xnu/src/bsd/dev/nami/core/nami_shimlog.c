@@ -5,7 +5,7 @@
  *   kern.sweet_shimlog        the text
  *   kern.sweet_shimlog_times  "enter_ms jump_ms": when ABL started the shim, when the shim started XNU
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -82,4 +82,4 @@ shimlog_announce(void)
 	    (h->t_jump - h->t_enter) / SHIMLOG_TICKS_MS, h->len);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, shimlog_announce);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -21,9 +21,9 @@
  *   bit 2 (4) = verbose per-call klog (first 64 calls)
  */
 #include <pexpert/arm64/board_config.h>
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
-#include "SweetSurface.h"
+#include "NamiSurface.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -2211,4 +2211,4 @@ SYSCTL_PROC(_nami_display, OID_AUTO, m2scaler_stats, CTLTYPE_STRING | CTLFLAG_RD
 #include "nami_startup.h"
 NAMI_IOKIT_PUBLISH_ENTRY("m2scaler", sweet_m2scaler_publish);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

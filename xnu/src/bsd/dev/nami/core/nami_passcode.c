@@ -16,7 +16,7 @@
  *   "SWPC1 <iter> <salt hex> <PBKDF2-HMAC-SHA256 hex>\n" or "SWPC1 none\n".
  * The passcode itself is never stored and never logged (only its length).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -1327,4 +1327,4 @@ sysctl_sweet_passcode_state(__unused struct sysctl_oid *oidp, __unused void *arg
 }
 SYSCTL_PROC(_nami_sec, OID_AUTO, passcode_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_passcode_state, "A", "redfin 1195: passcode state");
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

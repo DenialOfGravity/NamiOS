@@ -8,8 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
-#include "iokit/Kernel/arm/nami/SweetBatteryModel.h"
-#include "bsd/dev/nami/periph/sweet_charge_model.h"
+#include "iokit/Kernel/arm/nami/NamiBatteryModel.h"
+#include "bsd/dev/nami/periph/nami_charge_model.h"
 using namespace sweetbatt;
 
 static int failures;

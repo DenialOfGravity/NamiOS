@@ -25,7 +25,7 @@
  * "b 1" sends HCI Read_Local_Version, "b 2" the QCA EDL version request (with the device closed, after btd
  * powered the chip) and prints what comes back.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -1110,4 +1110,4 @@ NAMI_STARTUP_ENTRY(140, "geniuart", sweet_geniuart_startup);
 #else
 NAMI_STARTUP_ENTRY(140, "geniuart", sweet_geniuart_init);
 #endif
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

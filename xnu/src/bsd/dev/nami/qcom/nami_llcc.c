@@ -28,7 +28,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "sweet_a6xx.h"
+#include "nami_a6xx.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 

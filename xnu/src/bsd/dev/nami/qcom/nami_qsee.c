@@ -14,7 +14,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -37,7 +37,7 @@
 #include <machine/machine_routines.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
-#include "sweet_qsee.h"
+#include "nami_qsee.h"
 #include "nami_kpi.h"
 
 extern void sweet_smc(uint64_t x[8]);
@@ -1953,4 +1953,4 @@ sweet_qsee_startup(void)
 	nami_qsee_fs_register(&sweet_qsee_fs_ops);
 }
 NAMI_STARTUP_ENTRY(164, "qsee_fs_hooks", sweet_qsee_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

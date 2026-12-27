@@ -21,7 +21,7 @@
  *   kern.sweet_icp_irq    (RW int): 1 = GIC SPI 463 (INTID 495) wakeup, 0 = poll
  *   kern.sweet_icp_dbg    (RW int): firmware debug queue mask (default 0x1e)
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -46,7 +46,7 @@
 #include <vm/vm_kern_xnu.h>
 #include <vm/memory_types.h>
 #include <arm/caches_internal.h>
-#include "sweet_stall.h"
+#include "nami_stall.h"
 
 /* External XNU / SWEET helpers */
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -2119,4 +2119,4 @@ sweet_icp_init(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(250, "icp", sweet_icp_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -21,7 +21,7 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include "nami_gpu.h"
-#include "SweetSurface.h"
+#include "NamiSurface.h"
 
 extern "C" {
 void FlushPoC_DcacheRegion(vm_offset_t va, unsigned length);

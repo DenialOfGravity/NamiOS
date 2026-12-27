@@ -10,7 +10,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <arm/misc_protos.h>
 #include <arm/thread.h>
@@ -369,4 +369,4 @@ sweet_emulate_user(arm_context_t *context)
 	return false;
 }
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

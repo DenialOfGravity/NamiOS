@@ -37,7 +37,7 @@
  * Each change is logged once ("SWEET THERMAL: level A -> B ..."). Boot-arg sweettcap: bit 0 (1, default)
  * CPU caps, bit 1 (2) GPU caps too (runtime GMU vote, off by default); 0 = log the levels only.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -51,8 +51,8 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_cpufreq.h"
-#include "sweet_spmi.h"
-#include "sweet_stall.h"    /* 1311 */
+#include "nami_spmi.h"
+#include "nami_stall.h"    /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_cpufreq_log(void);
@@ -777,4 +777,4 @@ sweet_thermal_register_poke(void)
 }
 NAMI_STARTUP_ENTRY(25, "thermal_poke", sweet_thermal_register_poke);
 #endif
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

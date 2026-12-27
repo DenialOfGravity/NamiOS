@@ -16,7 +16,7 @@
  *              voltages or a full charge, 40 % apart) replaces it for battery health once there is one.
  * The battery-pack service iOS's battery clients look for (PWR-23) gets its values from here: SweetBatteryPack.cpp.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
@@ -27,8 +27,8 @@
 #include <pexpert/arm64/nami_board.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
-#include "SweetBatteryModel.h"
-#include "SweetBatteryPack.h"
+#include "NamiBatteryModel.h"
+#include "NamiBatteryPack.h"
 
 /* Poll every 5 s; cell capacity & OCV/ESR tables come from /chosen/nami-board/battery-profile (SYS-17). */
 static const unsigned kPollMs = 5000;
@@ -948,4 +948,4 @@ NamiBattery::free(void)
 	OSSafeReleaseNULL(fPack);
 	IOPMPowerSource::free();
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

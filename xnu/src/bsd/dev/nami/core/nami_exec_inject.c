@@ -13,7 +13,7 @@
  *   Set boot-arg `sweet_no_inject=1` (or write an empty string to kern.sweet_exec_inject)
  *   to disable injection completely.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -252,4 +252,4 @@ sweet_mach_bad_syscall_log(int call_number)
 	}
 }
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

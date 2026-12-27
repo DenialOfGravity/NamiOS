@@ -3,7 +3,7 @@
  * Userland readers (RedwoodAudio.driver, venusd, vtvenus.dylib, vtvenc.dylib) read these sysctls first and treat the
  * legacy flag files only as deprecated transition overrides.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
@@ -78,4 +78,4 @@ int sweet_flag_venus_on(void) { return sweet_venus_on; }
 int sweet_flag_venus_hwrc(void) { return sweet_venus_hwrc; }
 int sweet_flag_venus_rpmh_soft(void) { return sweet_venus_rpmh_soft; }
 int sweet_flag_venus_hevc(void) { return sweet_venus_hevc; }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -6,7 +6,7 @@
  * Key state is read through the observer channel (EXT_READL). PWR-20 added the PMIC interrupt (below): its
  * only PMIC writes are the interrupt registers listed in keys_irq_wr(). No PON config or reset write exists.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <kern/clock.h>
@@ -17,7 +17,7 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <mach/mach_time.h>
-#include "sweet_spmi.h"
+#include "nami_spmi.h"
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_tlmm.h"
@@ -1036,4 +1036,4 @@ sweet_keys_startup(void)
 	sweet_keys_init();
 }
 NAMI_STARTUP_ENTRY(50, "keys", sweet_keys_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

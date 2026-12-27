@@ -50,7 +50,7 @@
  * One caller at a time (the feeder); redwood_guard_attenuation() and redwood_guard_monitor() may
  * be called from another thread.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <stdbool.h>
 #include <stdint.h>
 #include <kern/locks.h>
@@ -332,4 +332,4 @@ redwood_guard_decibels(uint64_t ratio)
 	}
 	return (int)(log2 * 30103 / 65536 / 1000);
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

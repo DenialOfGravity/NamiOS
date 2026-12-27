@@ -18,7 +18,7 @@
  * (cnfg 0x0c40a000 + 0x700 + 4 * APID, bits 2:0). Every write is read back
  * through the observer and logged ("SWEET CHG: write ...").
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <machine/machine_routines.h>
@@ -28,8 +28,8 @@
 #include <kern/locks.h>
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
-#include "sweet_spmi.h"
-#include "sweet_stall.h"    /* 1311 */
+#include "nami_spmi.h"
+#include "nami_stall.h"    /* 1311 */
 #include <kern/thread.h>      /* 1130 */
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
@@ -730,4 +730,4 @@ sweet_spmi_register_pmic(void)
 	nami_pmic_register(&sweet_spmi_pmic_ops);
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_spmi_register_pmic);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

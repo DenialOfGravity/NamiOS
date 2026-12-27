@@ -26,7 +26,7 @@
  * the poke "p fs" logs the server's state; "p fs reset" shuts the current
  * connection down (sock_shutdown) to free a stuck server without a reboot.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -584,4 +584,4 @@ sweet_files_start(void)
 		thread_deallocate(thread);
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

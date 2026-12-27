@@ -18,7 +18,7 @@
  * Nothing here sleeps or allocates on the proxy's data thread: fixed rings (single producer / single consumer, indices
  * only moved by their owner), thread_wakeup() for a blocked reader. Log lines: "SWEET VOICE DEV: ...".
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
@@ -34,7 +34,7 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
-#include "sweet_audio_abi.h"
+#include "nami_audio_abi.h"
 
 #define SAY(...)                printf("SWEET VOICE DEV: " __VA_ARGS__)
 
@@ -565,4 +565,4 @@ sweet_voicedev_kernel_state(struct sweet_voice_kstate *st)
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(110, "voicedev", sweet_voicedev_init);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

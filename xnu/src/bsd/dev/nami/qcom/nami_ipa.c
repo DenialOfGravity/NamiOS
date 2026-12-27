@@ -35,7 +35,7 @@
  * every other EE's registers, except the one opt-in read above. All GSI access goes through gsi_rd/gsi_wr, which refuse
  * anything outside the EE0 window PA 0x1e13000..0x1e16fff. Log lines "SWEET IPA:". Nothing here returns to fastboot.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -55,10 +55,10 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
-#include "sweet_bb.h"
-#include "sweet_ipa.h"
-#include "sweet_pdp.h"
-#include "sweet_stall.h"
+#include "nami_bb.h"
+#include "nami_ipa.h"
+#include "nami_pdp.h"
+#include "nami_stall.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -2451,4 +2451,4 @@ sweet_ipa_register_sleep(void)
 	nami_sleep_register_driver(&sweet_ipa_sleep_ops);
 }
 NAMI_STARTUP_ENTRY(187, "ipa_sleep", sweet_ipa_register_sleep);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

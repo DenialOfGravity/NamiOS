@@ -12,7 +12,7 @@
  * Every property read from a nub is logged found/MISSING (IOUserClient.cpp sweet_btnub_read); user-client
  * requests are refused and logged with the type; setProperties keys are logged. Log lines "SWEET BTNUB:".
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
@@ -235,4 +235,4 @@ SweetBTNubStart(void)
 		}
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

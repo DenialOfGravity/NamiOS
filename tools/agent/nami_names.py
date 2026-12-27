@@ -47,11 +47,11 @@ ALLOWED = {
     'tools/agent/nami-names.tsv', 'tools/agent/nami_names.py', 'tools/agent/test_nami_names.py',
     'docs/namios-architecture.md',          # the before/after table and the cutover history
     'docs/gpu-driver-audit-2026-12.md',     # a dated report
-    'tools/agent/state.py', 'tools/agent/sweetstate.sh',        # recognise old files still on the phone
+    'tools/agent/state.py', 'tools/agent/namistate.sh',         # recognise old files still on the phone
     'tools/agent/subsystems.toml', 'tools/agent/secret-scan.py', 'tools/agent/ctx.py',  # branches from before the rename
     'tools/agent/localbuild/build.sh', 'tools/agent/track.py',
     'tools/agent/mkimage.py', 'tools/agent/irq-pc.py', 'tools/agent/pwr-drain.sh',      # kernel builds from before it
-    'tools/agent/spindump-sym.py', 'tools/agent/wake-top.sh', 'tools/agent/phone-agent.sh', 'tools/agent/sweet-prof.py',
+    'tools/agent/spindump-sym.py', 'tools/agent/wake-top.sh', 'tools/agent/phone-agent.sh', 'tools/agent/nami-prof.py',
     'tools/agent/bench/g10-test.sh', 'tools/agent/xnu-tree-convert.sh',                 # iOS 16 only
     'tools/agent/session-analyse.py', 'tools/agent/hand-trace.py',      # the driver's klog tag is still HakiosMetal[
     'metal/core/c_api.cpp', 'tools/agent/prof/tsample-sym.py',

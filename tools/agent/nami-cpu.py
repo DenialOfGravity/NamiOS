@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""sweet-cpu.py TRACE.swtr [--from MS --to MS] [--procs SpringBoard,backboardd] [--top N]
+"""nami-cpu.py TRACE.swtr [--from MS --to MS] [--procs SpringBoard,backboardd] [--top N]
 
 CPU-side view of a sweettrace: where each CPU's time goes (thread / idle / interrupts), which cores the UI threads
 run on, how long they wait runnable before getting a core, how often they're preempted and by whom, and what
-kernel_task's threads and interrupts cost. Reuses sweet-trace.py's file reader.
+kernel_task's threads and interrupts cost. Reuses nami-trace.py's file reader.
 """
 import argparse
 import collections
@@ -12,7 +12,7 @@ import os
 import statistics
 
 here = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location('st', os.path.join(here, 'sweet-trace.py'))
+spec = importlib.util.spec_from_file_location('st', os.path.join(here, 'nami-trace.py'))
 st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
 

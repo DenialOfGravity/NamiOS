@@ -60,7 +60,7 @@
  * Log lines: "SWEET SOUND: ...". What is started is stopped before the DSP is shut down
  * (redwood_sound_dsp_down() from sweet_adsp.c's redwood_adsp_stop()).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -2092,4 +2092,4 @@ sweet_sound_register_hooks(void)
 #endif
 }
 NAMI_STARTUP_ENTRY(105, "sound_hooks", sweet_sound_register_hooks);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

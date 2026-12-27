@@ -45,12 +45,12 @@
  * nobody acknowledges on the PMIC's bus, and everything switched on so far is switched off again in
  * the power-down order. Whatever was found on is left on.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
-#include "sweet_stall.h"
+#include "nami_stall.h"
 #include <sys/errno.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -58,7 +58,7 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include "sweet_spmi.h"
+#include "nami_spmi.h"
 #include <vm/memory_types.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -4396,4 +4396,4 @@ sweet_cam_init(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(240, "cam", sweet_cam_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

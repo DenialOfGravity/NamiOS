@@ -59,7 +59,7 @@ void sweet_pc_hkdf32(const uint8_t *ikm, uint32_t ikml, const uint8_t *salt, uin
 #define ACM_TTL_S       600             /* passcode / biometric credential freshness */
 #define ACM_BIO_ARM_S   5               /* a verified match must be consumed within this */
 #define ACM_ERR         ((IOReturn)-3)
-#include "SweetACMGCM.h"
+#include "NamiACMGCM.h"
 #define ACM_NOT_FOUND   ((IOReturn)-7)    /* guacamole: what ACMLib callers read as "no such item" */
 
 /* credential types (kernel ACM name table order) */

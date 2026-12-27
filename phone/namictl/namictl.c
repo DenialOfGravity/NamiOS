@@ -1046,7 +1046,7 @@ int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: see the top of phone/sweetctl/sweetctl.c\n");
+		fprintf(stderr, "usage: see the top of phone/namictl/namictl.c\n");
 		return 1;
 	}
 	const char *c = argv[1];

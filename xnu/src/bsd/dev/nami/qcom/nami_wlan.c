@@ -12,7 +12,7 @@
  * Sysctls:  kern.sweet_wlan_kernel (RO), kern.sweet_wlan_stats (RO).
  * 1309:     poll tuning (RW): kern.sweet_wlan_hold_ms / busy_ms / up_ms / off_ms / act_mode.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/redwood_net.h>
 #include <sys/systm.h>
@@ -38,8 +38,8 @@
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
-#include "sweet_bb.h"
-#include "sweet_stall.h"    /* 1311 */
+#include "nami_bb.h"
+#include "nami_stall.h"    /* 1311 */
 #include "nami_wlan.h"
 #include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_block.h"
 #include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_hash.h"
@@ -6496,4 +6496,4 @@ sweet_wlan_startup(void)
 	sweet_wlan_init();
 }
 NAMI_STARTUP_ENTRY(180, "wlan", sweet_wlan_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

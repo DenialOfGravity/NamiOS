@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""sweet-prof.py: profiles from the kernel sampler (xnu 0991, p prof) on redfin.
+"""nami-prof.py: profiles from the kernel sampler (xnu 0991, p prof) on redfin.
 
-  sweet-prof.py BIN need [--imp]              phone commands that symbolise the shared-cache addresses not yet in the
+  nami-prof.py BIN need [--imp]              phone commands that symbolise the shared-cache addresses not yet in the
                                               cache (a2s; --imp: imgdump imp for the ones a2s left <redacted>)
-  sweet-prof.py BIN report [options]          flat (self) and inclusive profiles, per thread, phases, off-CPU
+  nami-prof.py BIN report [options]          flat (self) and inclusive profiles, per thread, phases, off-CPU
       --sym FILE...      a2s / imgdump-imp output files (e.g. agent/outbox/*.out) to add to the symbol cache
       --macho-dir DIR    local unstripped Mach-Os for the images outside the shared cache (matched by file name;
                          e.g. builds/metal-mesa/<ref> for NamiMetal)

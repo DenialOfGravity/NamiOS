@@ -47,7 +47,7 @@ OSDefineMetaClassAndStructors(NamiPlatformExpert, IODTPlatformExpert);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #include <pexpert/arm64/nami_board.h>
-#include "sweet_stall.h"      /* 1311 */
+#include "nami_stall.h"      /* 1311 */
 #define FLAME_WDT_RST   0x04
 #define FLAME_WDT_EN    0x08
 #define FLAME_WDT_PET_S 5

@@ -135,7 +135,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <IOKit/IOService.h>
@@ -4502,4 +4502,4 @@ SYSCTL_PROC(_nami_input, OID_AUTO, touchid_boot, CTLTYPE_STRING | CTLFLAG_RD | C
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(170, "touchid", sweet_touchid_init);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -20,7 +20,7 @@
  *   thread state), u64 kernel pc (kind 2), then n u64: pc, lr, return addresses (kind 3: the text).
  * PC side: tools-claude/sweet-prof.py.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <mach/mach_types.h>
 #include <mach/mach_time.h>
 #include <kern/task.h>
@@ -633,4 +633,4 @@ sweet_prof_cmd(const char *s, const char *end)
 		    prof.pid, prof.samples, prof.ksamples, prof.wsamples, prof.used, prof.nthreads);
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

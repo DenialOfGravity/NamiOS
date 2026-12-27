@@ -11,7 +11,7 @@
  *   5. Runs interrupt-driven RX + zero-poll TX kernel threads bridging directly with sweet_btbridge rings /
  *      com.apple.uart.bluetooth (zero periodic wakeups when idle). Disable with boot-arg sweetbtk=0.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -28,7 +28,7 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
-#include "sweet_msbc.h"
+#include "nami_msbc.h"
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
@@ -2377,4 +2377,4 @@ sweet_bt_autostart(void)
 	}
 }
 NAMI_STARTUP_ENTRY(155, "bt", sweet_bt_autostart);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

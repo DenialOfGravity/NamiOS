@@ -16,7 +16,7 @@
  * page is mapped once (device memory). A read of an unclocked block hangs
  * the SoC: the RAM log rescue (shim/ramlog.c) keeps the lines up to it.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <kern/clock.h>
@@ -399,4 +399,4 @@ sweet_poke_start(void)
 		thread_deallocate(thread);
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

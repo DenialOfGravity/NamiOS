@@ -33,7 +33,7 @@
  *   (responses, indications such as SHUTDOWN_READY_IND 0x21, requests) is logged.
  * kern.sweet_ssr_state: both processors' state, servers, counters, the last crash reason. Nothing here returns to fastboot.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -47,8 +47,8 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
-#include "sweet_bb.h"
-#include "sweet_ssr.h"
+#include "nami_bb.h"
+#include "nami_ssr.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -728,4 +728,4 @@ sweet_ssr_init(void)
 		ssr_start();
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

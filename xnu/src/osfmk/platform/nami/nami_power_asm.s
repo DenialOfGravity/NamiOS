@@ -10,7 +10,7 @@
 #include <machine/asm.h>
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
 /*
  * int64_t sweet_syssleep_psci_suspend(uint32_t state, uint64_t entry_pa,
@@ -65,4 +65,4 @@ LEXT(sweet_syssleep_psci_resume_asm)
 	mov		x0, #1
 	ret
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

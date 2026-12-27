@@ -34,7 +34,7 @@
  *       SET_REPORT_RATE (0x34) as the IC returns them
  *   0x8 touch thread at priority 92 instead of the kernel default 81
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -799,4 +799,4 @@ sweet_sects_init(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(60, "sects", sweet_sects_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

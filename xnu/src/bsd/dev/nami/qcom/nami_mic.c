@@ -36,7 +36,7 @@
  *
  * Log lines: "SWEET MIC: ...".
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -1074,4 +1074,4 @@ sweet_mic_register_hooks(void)
 	nami_audio_register_mic(&sweet_mic_ops);
 }
 NAMI_STARTUP_ENTRY(125, "mic_hooks", sweet_mic_register_hooks);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

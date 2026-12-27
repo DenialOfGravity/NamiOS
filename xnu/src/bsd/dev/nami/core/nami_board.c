@@ -5,7 +5,7 @@
  * Values are populated once in PE_init_platform(FALSE, ...) from /chosen/nami-board
  * (ADT) with live ABL Linux FDT fallback (core/nami_fdt.c).
  */
-#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <kern/startup.h>
@@ -159,4 +159,4 @@ nami_board_post_vm_init(void)
 	    (unsigned long long)nami_sec_isar1());
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, nami_board_post_vm_init);
-#endif /* ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

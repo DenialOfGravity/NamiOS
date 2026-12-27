@@ -10,7 +10,7 @@
  * DWC3 / PHY register blocks only when the GCC status registers say their
  * power domain and clocks are on (an access to a gated block would hang).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <kern/clock.h>
@@ -41,7 +41,7 @@
 #include <sys/kern_event.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
-#include "sweet_stall.h"    /* 1311 */
+#include "nami_stall.h"    /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
@@ -4012,4 +4012,4 @@ sweet_usb_startup(void)
 	sweet_usb_probe();
 }
 NAMI_STARTUP_ENTRY(260, "usb", sweet_usb_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

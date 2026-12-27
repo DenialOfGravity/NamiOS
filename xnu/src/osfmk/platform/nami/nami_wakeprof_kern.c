@@ -5,7 +5,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <kern/thread.h>
 #include <kern/task.h>
@@ -257,4 +257,4 @@ sweet_irq_top_fmt(char *buf, size_t len)
 	return n;
 }
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

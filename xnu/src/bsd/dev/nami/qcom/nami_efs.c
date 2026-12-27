@@ -3,7 +3,7 @@
  * Enabled by boot-arg sweetbb & SBB_SVC (0x04; implies SBB_LINK). Runs on its own kernel thread
  * "sweetefs" fed by a packet queue so disk VFS operations never stall the sweetbb GLINK pump.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -25,7 +25,7 @@
 #include <arm/caches_internal.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "sweet_bb.h"
+#include "nami_bb.h"
 #include "nami_kpi.h"
 
 extern void sweet_smc(uint64_t x[8]);
@@ -1307,4 +1307,4 @@ sysctl_efs_stats SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, efs_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_efs_stats, "A", "redfin Phase 3: kernel pd-mapper, rmtfs and tftp service counters");
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -2,8 +2,8 @@
  * sweet_gpu_perf.c — Adreno 620 performance counters (1160) and GPU hang dump (1161).
  * Split from sweet_gpu.c (GPU-38).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-#include "sweet_gpu_internal.h"
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+#include "nami_gpu_internal.h"
 #include "nami_sysctl.h"
 #include <kern/kalloc.h>
 #include <libkern/libkern.h>
@@ -407,4 +407,4 @@ sysctl_sweet_gpuhang_dump SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_gpu, OID_AUTO, gpuhang_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_gpuhang_dump, "I", "redfin 1161: 1 = klog CP state, ring and IB1 dwords at every GPU recovery");
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

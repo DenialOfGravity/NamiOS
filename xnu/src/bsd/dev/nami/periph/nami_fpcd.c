@@ -9,7 +9,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -26,7 +26,7 @@
 #include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "sweet_qsee.h"
+#include "nami_qsee.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -1477,4 +1477,4 @@ sweet_fpcd_startup(void)
 }
 NAMI_STARTUP_ENTRY(165, "fpcd_hooks", sweet_fpcd_startup);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

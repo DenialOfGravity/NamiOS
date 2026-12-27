@@ -28,13 +28,13 @@
  *
  * Log lines: "SWEET AMP: ...".
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include "sweet_spmi.h"
+#include "nami_spmi.h"
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -1570,4 +1570,4 @@ sysctl_sweet_amp_top_gain SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_audio, OID_AUTO, amp_top_gain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_amp_top_gain, "I",
     "CS35L41 0x40 (top) ASP bypass analog PCM gain (0..20, 1 dB steps, default 5)");
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

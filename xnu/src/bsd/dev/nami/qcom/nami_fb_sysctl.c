@@ -2,7 +2,7 @@
  * sweet_fb_sysctl.c — display, framebuffer, surface, backlight, color-management, and pacing sysctls.
  * Split from sweet_gpu.c (GPU-38).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -11,7 +11,7 @@
 #include <kern/task.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
-#include "sweet_gpu_internal.h"
+#include "nami_gpu_internal.h"
 #include "nami_kpi.h"
 
 /*
@@ -584,4 +584,4 @@ extern int sweet_fast_abstime;
 SYSCTL_INT(_nami_display, OID_AUTO, fast_abstime, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fast_abstime, 0,
     "GPU-26: 1 = answer EL0 mach_absolute_time / mach_continuous_time traps in locore.s");
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -34,7 +34,7 @@
  * imports pin the client's own pages (IOSurfaces), whose CPU caches the client maintains itself
  * (EL0 dc civac: SCTLR_EL1.UCI is set). Submits take up to 16 IBs (msm's a6xx_submit wrapping).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/arm64/nami_board.h>
@@ -43,9 +43,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMultiMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
-#include "SweetSurface.h"
-#include "SweetGPUABI.h"
-#include "SweetTrace.h"     /* 0994 */
+#include "NamiSurface.h"
+#include "NamiGPUABI.h"
+#include "NamiTrace.h"     /* 0994 */
 #include "nami_gpu.h"
 #define SWEET_V2_SUBMIT_FLAGS   (NativeAdrenoAbiSubmitWritesDisplay | NativeAdrenoAbiSubmitSurfaceMask | \
                                  NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent)  /* 1104; 1105: + surface id; 1258: + BO list; 1314 */
@@ -1566,4 +1566,4 @@ sweet_accel_gpustats(int on, uint32_t dev, uint32_t ren, uint32_t til, uint64_t 
 	sweet_mtl_service->setProperty("PerformanceStatistics", d);
 	d->release();
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

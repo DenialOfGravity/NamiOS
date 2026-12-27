@@ -92,7 +92,7 @@
  * qcom,glink/adsp, qcom,ipcc@408000, power-controller@c300000, reserved-memory), layouts from
  * Linux (see redwood_wifi.c for the files).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -135,7 +135,7 @@ extern void sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt);
 #include <arm/caches_internal.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"                 /* (0956: kern.sweet_adsp_services) */
-#include "sweet_ssr.h"                  /* 1070 */
+#include "nami_ssr.h"                  /* 1070 */
 #include "nami_kpi.h"
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern int sweet_vfs_mkdir(const char *path, int mode);
@@ -143,7 +143,7 @@ extern int sweet_vfs_unlink(const char *path);
 extern int sweet_vfs_rename(const char *from, const char *to);
 extern int sweet_vfs_rmdir(const char *path);
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 /* (sys/redwood_input.h of HackiOS: what the battery manager below would hand on) */
 struct redwood_battery_state {
 	uint32_t size;
@@ -6726,4 +6726,4 @@ redwood_adsp_startup(void)
 	redwood_adsp_init();
 }
 NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

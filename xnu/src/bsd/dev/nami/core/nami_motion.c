@@ -23,7 +23,7 @@
  *   m knobs        print them
  * Boot-arg sweetmotion=MASK (SweetMotion.h); 0: no services and no device.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -591,4 +591,4 @@ SYSCTL_UINT(_nami_input, OID_AUTO, als_throttle, CTLFLAG_RW | CTLFLAG_LOCKED, &s
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(80, "motion", sweet_motion_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

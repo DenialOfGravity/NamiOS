@@ -1,5 +1,5 @@
 #!/bin/sh
-# ws-n-ctl: SweetControl.app (settings menu) and its setuid helper namictl, into phone/sweetctl/out.
+# ws-n-ctl: SweetControl.app (settings menu) and its setuid helper namictl, into phone/namictl/out.
 # Called by phone/tools/build.sh (ios27-userland target), which copies out/namictl into the tools output.
 # output like phone/video does. Install (phone agent `files put`, then on the phone):
 #   (every file: put to NAME.new, then mv over: in-place overwrites keep a stale kernel code signature)
@@ -13,7 +13,7 @@ CC=../../work/userland/bin/ios-cc
 [ -x "$CC" ] || CC="$HOME/redfin-build/toolchain/lb-bin/ios-cc"
 [ -x "$CC" ] || CC="$HOME/redfin27-build/toolchain/lb-bin/ios-cc"
 rm -rf out; mkdir -p out/SweetControl.app
-$CC -O2 -Wall -Wextra -Werror -Wno-unused-parameter -o out/namictl sweetctl.c \
+$CC -O2 -Wall -Wextra -Werror -Wno-unused-parameter -o out/namictl namictl.c \
 	-framework IOKit -framework CoreFoundation
 codesign -f -s - out/namictl
 $CC -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fobjc-arc -o out/SweetControl.app/SweetControl app/main.m \
@@ -24,5 +24,5 @@ if command -v plutil >/dev/null 2>&1; then
 	plutil -convert binary1 out/SweetControl.app/Info.plist || echo "WARN: plutil -convert binary1 failed; keeping XML Info.plist" >&2
 fi
 python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' app/Knobs.json
-codesign -f -s - --entitlements app/SweetControl-ents.plist out/SweetControl.app
+codesign -f -s - --entitlements app/NamiControl-ents.plist out/SweetControl.app
 ls -la out out/SweetControl.app

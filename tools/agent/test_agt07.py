@@ -102,7 +102,7 @@ class TimebaseTb24Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.replay = load_module('replay_bench_agt07', 'replay-bench.py')
-        cls.prof = load_module('sweet_prof_agt07', 'sweet-prof.py')
+        cls.prof = load_module('sweet_prof_agt07', 'nami-prof.py')
 
     def test_replay_detect_klog_hz_and_fidelity_tb24(self):
         # Under tb24=1 (24 MHz), T0=2_400_000_000 ticks corresponds to 100.000 s
@@ -180,7 +180,7 @@ class DscAndPathHygieneTests(unittest.TestCase):
         self.assertIn('[ ! -f "$REPO/tools/flame-files.py" ]', pa_sh)
 
         for rel in (
-            'tools/agent/sweetstate.sh',
+            'tools/agent/namistate.sh',
             'tools/agent/prof/smoke.sh',
             'tools/agent/session-analyse.py',
             'tools/agent/sweetmon/fakephone.py',

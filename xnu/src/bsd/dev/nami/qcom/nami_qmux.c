@@ -60,7 +60,7 @@
  * 1073: kern.sweet_qmi_republish (0 off default, 1 auto once per CommCenter session, write 2 = now), _republish_ms (20).
  * Log lines "SWEET QMUX:".
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -76,9 +76,9 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include "sweet_bb.h"
-#include "sweet_ipa.h"
-#include "sweet_pdp.h"
+#include "nami_bb.h"
+#include "nami_ipa.h"
+#include "nami_pdp.h"
 #include "nami_baseband.h"
 #include "nami_kpi.h"
 
@@ -7622,4 +7622,4 @@ sysctl_gate_ids SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, wds_gate_ids, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_gate_ids, "A",
     "redfin 1080: WDS message ids held until the profile backup is acknowledged (0x0027-0x0029 always; write the extra ids)");
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -8,10 +8,10 @@
  * sweet_vmmu_pa() = physical address of the 4 KB page at an offset (0 = none).
  */
 #include <pexpert/arm64/board_config.h>
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
-#include "SweetSurface.h"
+#include "NamiSurface.h"
 
 struct SweetVmmuPin {
 	IOMemoryDescriptor *md;
@@ -264,4 +264,4 @@ sweet_venus_surf_release(void *handle)
 		s->release();
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

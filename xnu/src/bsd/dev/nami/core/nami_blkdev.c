@@ -5,7 +5,7 @@
  *
  * Dual-compiles in XNU (KERNEL) and standalone host unit tests (!KERNEL).
  */
-#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI)
 
 #ifdef KERNEL
 #include <sys/param.h>
@@ -1614,4 +1614,4 @@ nami_blkdev_rootdev_ufs(dev_t *dev)
 NAMI_ROOTDEV_ENTRY("ufsroot0", nami_blkdev_rootdev_ufs);
 
 #endif /* KERNEL */
-#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */
+#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

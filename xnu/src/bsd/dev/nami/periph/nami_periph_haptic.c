@@ -27,7 +27,7 @@
  * Writes outside the SE and the motor: GCC branch votes and the SE9 RCG (XO), the two TLMM
  * pin configs, and three PM7250B GPIO1 registers (output high = motor enabled).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -39,7 +39,7 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include "sweet_spmi.h"
+#include "nami_spmi.h"
 #include "nami_fdt.h"
 #include "nami_tlmm.h"
 #include "nami_geni.h"
@@ -612,4 +612,4 @@ sweet_haptic_startup(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(90, "haptic", sweet_haptic_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

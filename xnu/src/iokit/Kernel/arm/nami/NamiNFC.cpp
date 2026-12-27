@@ -15,7 +15,7 @@
  * 1 DownloadRequest (1 is REFUSED: kIOReturnNotPermitted), 2 PMU standby, 3 DeviceWake, 5 VBAT (accepted no-ops),
  * 6/7/8 SPMI only (kIOReturnUnsupported). All decided and logged in sweet_nfc_uc_call().
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
@@ -208,4 +208,4 @@ SweetNFCIs(const void *entry)
 {
 	return entry != NULL && (entry == nfc_nub || entry == nfc_ctl);
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

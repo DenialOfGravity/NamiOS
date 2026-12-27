@@ -16,7 +16,7 @@
  * answered kIOReturnUnsupported, which is what their callers already got
  * from the missing service. Boot-arg sweetamfi=0 leaves the service out.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>

@@ -52,7 +52,7 @@
  *   kern.sweet_abm_stats      the emulation's state and counters
  * Log lines "SWEET ABM:".
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -1234,4 +1234,4 @@ SYSCTL_INT(_nami_net, OID_AUTO, dt_baseband, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(190, "abp", sweet_abp_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

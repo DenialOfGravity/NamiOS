@@ -37,7 +37,7 @@
  * 0964: sweet_cpufreq_cap() (from the thermal policy in sweet_thermal.c) puts a
  * ceiling on a domain, in every mode.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <kern/clock.h>
@@ -52,7 +52,7 @@
 #include <pexpert/arm64/NAMI.h>     /* 1182: SWEET_AMP */
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "sweet_stall.h"                /* 1311 */
+#include "nami_stall.h"                /* 1311 */
 #include "nami_kpi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -1526,4 +1526,4 @@ sweet_cpufreq_startup(void)
 	sweet_cpufreq_init();
 }
 NAMI_STARTUP_ENTRY(20, "cpufreq", sweet_cpufreq_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

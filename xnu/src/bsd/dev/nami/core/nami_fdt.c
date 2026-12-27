@@ -6,7 +6,7 @@
  * Vendor-specific IRQ domains, regulator extractors, and board-key resolvers
  * register via nami_fdt_register_*() (and NAMI_FDT_EARLY_RESOLVER in XNU).
  */
-#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI)
 
 #ifdef KERNEL
 #include <string.h>
@@ -1864,4 +1864,4 @@ nami_fdt_resolve_stream(nami_stream_id_t id, uint32_t *out_sid, uint32_t *out_ma
 }
 #endif /* KERNEL || NAMI_FDT_WITH_BOARD_SCHEMA */
 
-#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */
+#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

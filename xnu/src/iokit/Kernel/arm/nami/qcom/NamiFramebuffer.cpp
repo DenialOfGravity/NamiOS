@@ -34,16 +34,16 @@
  * the GUI by default: boot-arg sweetfb_noconsole=1 stops drawing it from
  * the first swap on (it still reaches the persistent log; panics draw).
  */
-#include "SweetSurface.h"
+#include "NamiSurface.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOSharedDataQueue.h>
 #ifndef kIOTimeOptionsSweetCritical
 #define kIOTimeOptionsSweetCritical 0
 #endif
-#include "SweetDisplayMask.h"
-#include "SweetTrace.h"     /* 0994 */
+#include "NamiDisplayMask.h"
+#include "NamiTrace.h"     /* 0994 */
 #include "../../hid/SweetMotion.h"
-#include "sweet_stall.h"      /* 1311 */
+#include "nami_stall.h"      /* 1311 */
 #include "nami_display.h"
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */

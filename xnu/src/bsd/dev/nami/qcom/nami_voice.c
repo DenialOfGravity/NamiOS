@@ -62,7 +62,7 @@
  *   1095: the CVP is created on the proxy ports by default (as opts 1); opts 8 = 1090's switch after START_VOICE (opts 1
  *     wins over 8). Pacing of the data path: kern.sweet_voice_proxy_pace (bsd/dev/sweet_vproxy.c).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -1176,4 +1176,4 @@ sweet_voice_register_hooks(void)
 	nami_audio_register_voice_route(sweet_voice_route_from_ios);
 }
 NAMI_STARTUP_ENTRY(115, "voice_hooks", sweet_voice_register_hooks);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

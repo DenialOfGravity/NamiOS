@@ -35,7 +35,7 @@
  *
  * Userland side: work/userland/gpu/pmem.h (same structs and numbers).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -704,4 +704,4 @@ sweet_pmem_init(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(30, "pmem", sweet_pmem_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

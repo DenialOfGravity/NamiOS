@@ -4,7 +4,7 @@
  * Apple never builds that mix, so a few DEVELOPMENT-only references lose their definitions. They are here.
  */
 #include <pexpert/arm64/board_config.h>
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <mach_assert.h>
 #include <kern/debug.h>
 #include <kern/assert.h>
@@ -49,4 +49,4 @@ zone_leaks_scan(uintptr_t *instances __unused, uint32_t count __unused, uint32_t
 	*found = 0;
 }
 #endif /* !IOTRACKING */
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

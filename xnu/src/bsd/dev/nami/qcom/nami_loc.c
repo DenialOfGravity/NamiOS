@@ -19,7 +19,7 @@
  * Boot-arg: sweetlock=1 (default 1; 0 disables kernel GNSS bridge and leaves sweetlocd).
  * Sysctls:  kern.sweet_loc_kernel (RO), kern.sweet_loc_stats (RO), kern.sweet_loc_reload (RW).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -38,7 +38,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include "sweet_bb.h"
+#include "nami_bb.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -3119,4 +3119,4 @@ sweet_loc_init(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(200, "loc", sweet_loc_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

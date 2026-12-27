@@ -9,7 +9,7 @@
  * wake the worker immediately via sweet_sensors_wake(); when display is off or no streaming sensor
  * is active, the thread blocks with no timer (0 wakeups/s). Boot-arg sweetsns=0 disables.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -2266,4 +2266,4 @@ sweet_sensors_startup(void)
 	sweet_sensors_init();
 }
 NAMI_STARTUP_ENTRY(130, "sensors", sweet_sensors_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

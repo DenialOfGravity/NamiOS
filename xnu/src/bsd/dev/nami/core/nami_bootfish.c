@@ -9,7 +9,7 @@
  * via nami_bootfish_art.h so the shim still frame and XNU swimming animation
  * match pixel-for-pixel across any device and display resolution.
  */
-#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <stdatomic.h>
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -130,4 +130,4 @@ bootfish_start(void)
 	}
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, bootfish_start);
-#endif /* ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

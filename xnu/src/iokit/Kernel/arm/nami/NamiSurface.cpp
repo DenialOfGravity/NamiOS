@@ -28,7 +28,7 @@
  * Values, notifications, accelerators and shared events are accepted and
  * ignored (logged once per selector).
  */
-#include "SweetSurface.h"
+#include "NamiSurface.h"
 extern "C" {
 #include <vm/vm_map_xnu.h>
 }

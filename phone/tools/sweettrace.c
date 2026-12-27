@@ -1,5 +1,5 @@
 /*
- * sweettrace: record a kdebug trace for the frame-pacing analysis (tools/agent/sweet-trace.py).
+ * sweettrace: record a kdebug trace for the frame-pacing analysis (tools/agent/nami-trace.py).
  *
  *   sweettrace [-t SECS] [-o FILE] [-b KBUFS] [-m MAXEVENTS] [-r MS] [-d DELAY] [-p PID,...] [-c CLASS[/SUB],...]
  *              [-S] [-I] [-n] [-s SECS]
@@ -316,7 +316,7 @@ static size_t chunk_n;
 static int keepall;             /* -A */
 static uint64_t filtered;       /* DBG_MACH_SCHED events not kept (no -A) */
 
-/* GPU-09: the DBG_MACH_SCHED codes sweet-trace.py / sweet-cpu.py / swtr_perfetto.py read; every other class kept */
+/* GPU-09: the DBG_MACH_SCHED codes nami-trace.py / nami-cpu.py / swtr_perfetto.py read; every other class kept */
 static inline int swt_keep(uint32_t dbg)
 {
 	if (keepall || (dbg >> 16) != 0x0140)

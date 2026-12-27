@@ -4,7 +4,7 @@
  * register value (offsets from mainline a6xx_gmu.c/a6xx_gpu.c, a6xx.xml,
  * gpucc-sm8150.c, sm8150.dtsi).
  */
-#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_SWEET)
+#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI)
 #ifdef KERNEL
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -14,7 +14,7 @@
 #else
 #include <string.h>
 #endif
-#include "sweet_a6xx.h"
+#include "nami_a6xx.h"
 #include "nami_a6xx_catalog.h"
 #include "../core/nami_fdt.h"
 #ifdef KERNEL

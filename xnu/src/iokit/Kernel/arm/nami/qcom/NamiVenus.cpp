@@ -14,7 +14,7 @@
  * NamiSurface references before recycling the slot.
  */
 #include <pexpert/arm64/board_config.h>
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
@@ -22,7 +22,7 @@
 #include <sys/errno.h>
 
 extern "C" {
-#include "sweet_venus_abi.h"
+#include "nami_venus_abi.h"
 #include "nami_video.h"
 }
 
@@ -436,4 +436,4 @@ sweet_venus_publish(void)
 
 #include "nami_startup.h"
 NAMI_IOKIT_PUBLISH_ENTRY("venus", sweet_venus_publish);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

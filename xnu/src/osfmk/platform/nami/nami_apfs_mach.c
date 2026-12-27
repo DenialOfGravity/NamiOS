@@ -8,7 +8,7 @@
  *   - kernel/patches/0004-mach.patch (thread_runnable_and_run_self)
  */
 #include <pexpert/arm64/board_config.h>
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/thread.h>
 #include <kern/recount.h>
 #include <kern/clock.h>
@@ -34,4 +34,4 @@ thread_runnable_and_run_self(uint64_t *runnable, uint64_t *run)
 	*run = recount_current_thread_time_mach();
 	ml_set_interrupts_enabled(istate);
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

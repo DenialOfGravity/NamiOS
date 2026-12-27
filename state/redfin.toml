@@ -834,7 +834,7 @@ owner = "501:501"
 
 # Must NOT exist. diff lists them while present; `apply --retire` moves them to /var/local/scratch/retired-DATE/.
 
-# SYS-03: the iOS 16 on-phone debugging tools (phone/tools, phone/sweetctl), built by ios27-userland
+# SYS-03: the iOS 16 on-phone debugging tools (phone/tools, phone/namictl), built by ios27-userland
 
 [[file]]
 path = "/var/local/bin/mgask"

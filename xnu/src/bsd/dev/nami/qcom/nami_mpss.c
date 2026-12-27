@@ -7,7 +7,7 @@
  * or the sweetbb GLINK pump. Zero userland daemon dependency: works with sweetwifi=0 or
  * /var/local/wland.off. Leave /private/var/local/mpss.off to skip kernel modem boot.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -30,8 +30,8 @@
 #include <arm/caches_internal.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "sweet_bb.h"
-#include "sweet_ipa.h"
+#include "nami_bb.h"
+#include "nami_ipa.h"
 
 extern void sweet_smc(uint64_t x[8]);
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
@@ -1253,4 +1253,4 @@ sweet_mpss_init(void)
 		MPSS_SAY("failed to start worker thread\n");
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

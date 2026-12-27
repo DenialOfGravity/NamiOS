@@ -3,10 +3,10 @@
  * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
  * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
-#include "sweet_stall.h"
+#include "nami_stall.h"
 #include <sys/errno.h>
 #include <kern/clock.h>
 #include <machine/machine_routines.h>
@@ -1625,4 +1625,4 @@ sweet_rpmh_startup(void)
 }
 NAMI_STARTUP_ENTRY(35, "rpmh_hooks", sweet_rpmh_startup);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

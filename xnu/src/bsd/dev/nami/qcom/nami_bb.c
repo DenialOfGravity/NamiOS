@@ -26,7 +26,7 @@
  *   RW kern.sweet_mdm_up (reads the link state 0 down / 1 version done / 2 IPCRTR open; write 1 = make the link again).
  * Log lines "SWEET BB:". Nothing here returns to fastboot, ever.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -49,10 +49,10 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <os/atomic_private.h>
-#include "sweet_bb.h"
-#include "sweet_ssr.h"                  /* 1070 */
-#include "sweet_ipa.h"                  /* 1076 */
-#include "sweet_stall.h"
+#include "nami_bb.h"
+#include "nami_ssr.h"                  /* 1070 */
+#include "nami_ipa.h"                  /* 1076 */
+#include "nami_stall.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -3067,4 +3067,4 @@ sweet_bb_startup(void)
 	sweet_bb_init();
 }
 NAMI_STARTUP_ENTRY(185, "bb", sweet_bb_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

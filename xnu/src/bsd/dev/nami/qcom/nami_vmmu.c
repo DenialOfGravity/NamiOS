@@ -31,10 +31,10 @@
  *
  * Klog: "SWEET VMMU: ..." (attach, first map of a client, unmap-all, faults).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
-#include "sweet_stall.h"
+#include "nami_stall.h"
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/ioccom.h>
@@ -1554,4 +1554,4 @@ sweet_mdpmmu_reap(bool all_idle)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(210, "vmmu", sweet_vmmu_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

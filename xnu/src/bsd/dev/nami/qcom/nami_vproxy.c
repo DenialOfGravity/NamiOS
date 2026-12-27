@@ -49,7 +49,7 @@
  * kern.sweet_voice_proxy_pace 0: exactly 1090's data path. kern.sweet_voice_proxy_gain_dl / _ul: dB (-24..+24,
  * default 0 = untouched), live. 1 s lines for the first 30 s of a paced call (the ringback from ALERTING on).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -1531,4 +1531,4 @@ SYSCTL_PROC(_nami_audio, OID_AUTO, voice_mute, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
     sysctl_vp_flag, "I", "redfin 1450 (TEL-04): mute uplink (0 unmuted default, 1 muted on both CVS direct and proxy paths)");
 SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy_dtmf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &vp_ul_dtmf, 0,
     sysctl_vp_flag, "I", "redfin 1450 (TEL-04): synthesize Q.23 in-band DTMF tones onto uplink PCM (1 default, 0 off)");
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

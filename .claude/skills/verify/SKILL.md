@@ -56,7 +56,7 @@ warm-up round ~40 s; `pa27 fpsbench` ~4-5 min.
   NamiMetal build: hmetal L18, about 6 transitions to recompile) or right after a boot; not between two runs on a
   warm phone.
 - **Re-read instead of re-running.** `transition-bench.py LABEL --no-run --from T0 --to T1` re-analyses a window you
-  already recorded; a `pa27 trace` folder can be re-read by `session-analyse.py` and `sweet-cpu.py` as often as needed.
+  already recorded; a `pa27 trace` folder can be re-read by `session-analyse.py` and `nami-cpu.py` as often as needed.
 - **Use the cheapest bench that sees the effect**: transition-bench for transition hitches and GPU time; fpsbench only
   for what transition-bench cannot see; `pa27 trace` (holds the screen lock: drive gestures from the same shell,
   tooling L11) for CPU/scheduling causes.

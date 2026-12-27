@@ -41,7 +41,7 @@
  * see the P1 section at the end of this file. sweet_nfc_tx_allowed() also lets a host packet through to 0x08, but
  * only in gateway mode 1 with a chip session and only if the section-4 filter forwards it unchanged.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -4512,4 +4512,4 @@ sweet_nfc_startup(void)
 	sweet_nfc_init();
 }
 NAMI_STARTUP_ENTRY(160, "nfc", sweet_nfc_startup);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

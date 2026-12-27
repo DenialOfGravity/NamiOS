@@ -25,7 +25,7 @@
  * Controlled by kern.sweet_ioaudio2 (boot-arg ioaudio2=0|1 or runtime sysctl).
  */
 #include <pexpert/arm64/board_config.h>
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -47,7 +47,7 @@
 #include <sys/errno.h>
 
 extern "C" {
-#include "sweet_audio_abi.h"
+#include "nami_audio_abi.h"
 }
 #include "nami_audio.h"
 
@@ -1941,4 +1941,4 @@ SweetIOAudio2Init(void)
 	}
 }
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

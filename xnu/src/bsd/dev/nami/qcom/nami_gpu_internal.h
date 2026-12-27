@@ -4,7 +4,7 @@
 #ifndef _SWEET_GPU_INTERNAL_H_
 #define _SWEET_GPU_INTERNAL_H_
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -12,7 +12,7 @@
 #include <kern/thread.h>
 #include <vm/pmap.h>
 #include <sys/sysctl.h>
-#include "sweet_a6xx.h"
+#include "nami_a6xx.h"
 
 extern struct a6_gpu sweet_gpu_dev;
 extern volatile bool sweet_gpu_is_ready;
@@ -34,5 +34,5 @@ extern uint32_t sweet_touch_trace;
 void sweet_touch_trace_submit(int pid, uint64_t now);
 void sweet_pace_trace_submit(int pid, uint32_t gf, uint64_t t0, uint64_t t1);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */
 #endif /* _SWEET_GPU_INTERNAL_H_ */

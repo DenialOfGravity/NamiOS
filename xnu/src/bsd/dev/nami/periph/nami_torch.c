@@ -41,7 +41,7 @@
  * Not while the light is on as a torch (EBUSY). One lock (torch_lock) keeps the camera's calls and this thread's
  * apart.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -55,7 +55,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "sweet_spmi.h"
+#include "nami_spmi.h"
 #include "nami_kpi.h"
 
 extern int sweet_thermal_torch_dc(void);        /* 1062: sweet_thermal.c */
@@ -869,4 +869,4 @@ NAMI_STARTUP_ENTRY(230, "torch", sweet_torch_startup);
 #else
 NAMI_STARTUP_ENTRY(230, "torch", sweet_torch_init);
 #endif
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

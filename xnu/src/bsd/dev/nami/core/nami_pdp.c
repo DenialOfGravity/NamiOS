@@ -47,7 +47,7 @@
 #include <net/kpi_protocol.h>
 #include <net/dlil.h>
 #include <netinet/in.h>
-#include "sweet_pdp.h"
+#include "nami_pdp.h"
 #include "nami_baseband.h"
 
 #define SAY(fmt, ...)   printf("SWEET PDP: " fmt, ##__VA_ARGS__)

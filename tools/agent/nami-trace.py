@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-sweet-trace.py: read a sweettrace file (phone/tools/sweettrace.c, kdebug: sched, IPC, interrupts and 0994's
+nami-trace.py: read a sweettrace file (phone/tools/sweettrace.c, kdebug: sched, IPC, interrupts and 0994's
 display/GPU/touch events) and show who wakes whom in the frame chain.
 
-  sweet-trace.py TRACE.swtr [--json OUT.json] [--all] [--app Preferences] [--frames N] [--from MS] [--to MS]
+  nami-trace.py TRACE.swtr [--json OUT.json] [--all] [--app Preferences] [--frames N] [--from MS] [--to MS]
 
   --json OUT   Chrome/Perfetto trace (ui.perfetto.dev, chrome://tracing): one track per thread (running, blocked with
                the waker in the slice name and a flow arrow from it, runnable), a "calls" track per thread (IOMFB and

@@ -18,7 +18,7 @@
  * iOS plays haptics on the actuator only when the device tree's /product/haptics says closed-loop
  * (tools/mkadt.py copies it from the D22 tree). Boot-arg sweetaudio=0 makes neither node.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -33,7 +33,7 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
-#include "sweet_audio_abi.h"
+#include "nami_audio_abi.h"
 
 void sweet_audio_init(void);
 #include "nami_haptic.h"
@@ -384,4 +384,4 @@ sweet_audio_speaker_io(bool active)
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(100, "audio", sweet_audio_init);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

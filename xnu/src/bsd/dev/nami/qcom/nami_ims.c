@@ -20,7 +20,7 @@
  * kern.sweet_ims_state: the connection and what the modem's IMSA service (0x21) says of the registration.
  * Lines: "SWEET IMS: ..." (never an address or an identity).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -35,8 +35,8 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "sweet_bb.h"
-#include "sweet_ipa.h"
+#include "nami_bb.h"
+#include "nami_ipa.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -763,4 +763,4 @@ sysctl_ims_state SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, ims_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_ims_state, "A",
     "TEL-06: the modem's IMS connection and registration (registration 2 = registered; voice/sms 2 = available)");
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

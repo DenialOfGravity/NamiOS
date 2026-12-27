@@ -10,8 +10,8 @@ the screen lock), `hand-trace.py` starts `sweettrace` in the background with zer
 touches and waits until `hand-trace.py stop` sends SIGTERM. On stop it:
   1. Flushes `sweettrace`, LZ4-compresses via `sweetmon -Z`, pulls and decompresses `.swtr`.
   2. Extracts the exact `[start, stop]` klog window from the active `netlog-*.txt`.
-  3. Runs `sweet-trace.py --pace --chain --pace-frames 25 --pace-swipes --summary-json`,
-     `sweet-cpu.py`, `prof/bb-frame.py`, and `realuse-bench.py --no-run --klog`, printing
+  3. Runs `nami-trace.py --pace --chain --pace-frames 25 --pace-swipes --summary-json`,
+     `nami-cpu.py`, `prof/bb-frame.py`, and `realuse-bench.py --no-run --klog`, printing
      a unified report covering all five GPU-24 blind spots:
        - BS1: active gaps >= 100 ms (never dropped into pauses)
        - BS2: 2v (45 Hz), late>=2v, hitch3+, and 1v<->2v+ judder cadence flips
@@ -235,7 +235,7 @@ def cmd_stop(a):
     report_path = os.path.join(out_dir, 'report.txt')
     summary_json = os.path.join(out_dir, 'summary.json')
     st_args = [
-        sys.executable, os.path.join(HERE, 'sweet-trace.py'), local_swtr,
+        sys.executable, os.path.join(HERE, 'nami-trace.py'), local_swtr,
         '--app', app, '--pace', '--chain', '--pace-frames', '25', '--pace-swipes',
         '--summary-json', summary_json,
     ]
@@ -248,11 +248,11 @@ def cmd_stop(a):
     perf_json = os.path.join(out_dir, 'perfetto.json')
     if a.perfetto:
         subprocess.run([
-            sys.executable, os.path.join(HERE, 'sweet-trace.py'), local_swtr,
+            sys.executable, os.path.join(HERE, 'nami-trace.py'), local_swtr,
             '--perfetto', perf_json, '--procs', a.procs,
         ], capture_output=True, text=True, timeout=180)
 
-    cpu_script = os.path.join(HERE, 'sweet-cpu.py')
+    cpu_script = os.path.join(HERE, 'nami-cpu.py')
     if os.path.exists(cpu_script):
         rcpu = subprocess.run([sys.executable, cpu_script, local_swtr], capture_output=True, text=True, timeout=120)
         with open(os.path.join(out_dir, 'cpu.txt'), 'w') as f:

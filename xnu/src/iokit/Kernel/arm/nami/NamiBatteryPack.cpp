@@ -15,12 +15,12 @@
  *                           Settings that this phone cannot authenticate a battery, which is true.
  * sweetbattpack=0 leaves the services out.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <kern/clock.h>
-#include "SweetBatteryPack.h"
+#include "NamiBatteryPack.h"
 
 OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
 OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService);
@@ -198,4 +198,4 @@ AppleSmartBatteryPack::free(void)
 	OSSafeReleaseNULL(fBank);
 	IOService::free();
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

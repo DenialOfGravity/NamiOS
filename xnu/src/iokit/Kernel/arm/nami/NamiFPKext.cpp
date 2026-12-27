@@ -63,8 +63,8 @@
 #include <mach/vm_param.h>
 #include <arm/caches_internal.h>
 #include <libkern/crypto/aes.h>
-#include "sweet_fp_imports.h"
-#include "sweet_fp_fixups.h"
+#include "nami_fp_imports.h"
+#include "nami_fp_fixups.h"
 #include "nami_fw.h"
 
 extern "C" {

@@ -33,7 +33,7 @@
  * klog, dumps included, is also copied into a reset-surviving slot in alt_ramoops (bsd/dev/sweet_ufs.c, LASTLOG).
  * kern.sweet_stall_stats: counters.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <mach/mach_types.h>
 #include <mach/mach_time.h>
 #include <kern/task.h>
@@ -53,7 +53,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <stdarg.h>
-#include "sweet_stall.h"
+#include "nami_stall.h"
 
 extern char *proc_name_address(void *p);
 extern int proc_pid(void *p);
@@ -864,4 +864,4 @@ sweet_stall_stats(char *buf, size_t len)
 	}
 	return n;
 }
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

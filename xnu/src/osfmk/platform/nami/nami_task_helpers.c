@@ -10,7 +10,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <mach/mach_types.h>
 #include <mach/vm_statistics.h>
@@ -282,4 +282,4 @@ sweet_exit_footprint(const char *name, int pid)
 	printf("%s\n", line);
 }
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

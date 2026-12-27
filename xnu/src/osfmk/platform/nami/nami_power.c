@@ -20,7 +20,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -1514,4 +1514,4 @@ sweet_boot_cpu_sleep(void)
 	__builtin_unreachable();
 }
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

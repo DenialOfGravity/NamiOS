@@ -22,7 +22,7 @@
  * (0x1340) and CHARGING_ENABLE_CMD (0x1042) are only read. At most 200 writes per
  * boot (a register the hardware keeps resetting must not be hammered).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -34,8 +34,8 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 extern void IOSleep(unsigned milliseconds);
-#include "sweet_spmi.h"
-#include "sweet_charge_model.h"
+#include "nami_spmi.h"
+#include "nami_charge_model.h"
 #include "nami_fdt.h"
 #include "nami_kpi.h"
 #include <pexpert/arm64/nami_board.h>
@@ -1733,4 +1733,4 @@ sweet_charger_register_early(void)
 	nami_charger_register(&sweet_charger_ops);
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_charger_register_early);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

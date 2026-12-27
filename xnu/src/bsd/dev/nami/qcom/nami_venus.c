@@ -16,7 +16,7 @@
  * falls back to userland venusd). Reuses KMV-05 sysctls kern.sweet_venus_on,
  * kern.sweet_venus_hwrc, kern.sweet_venus_rpmh_soft, kern.sweet_venus_hevc.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -40,8 +40,8 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 #include <arm/caches_internal.h>
-#include "sweet_stall.h"
-#include "sweet_venus_abi.h"
+#include "nami_stall.h"
+#include "nami_venus_abi.h"
 #include "nami_video.h"
 
 /* External XNU / SWEET helpers */
@@ -5054,4 +5054,4 @@ sweet_venus_init(void)
 
 #include "nami_startup.h"
 NAMI_STARTUP_ENTRY(220, "venus", sweet_venus_init);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

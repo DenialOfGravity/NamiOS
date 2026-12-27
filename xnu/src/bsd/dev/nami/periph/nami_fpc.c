@@ -23,10 +23,10 @@
  *   storms=S masked=0|1" (1193: storm guard, see FPC_STORM_N).
  * kern.sweet_fpc_wait_edge (RW int, 1235): interrupt-driven wait for screen-off finger detect, see below.
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
-#include "sweet_stall.h"
+#include "nami_stall.h"
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
@@ -593,4 +593,4 @@ sweet_fpc_register_hooks(void)
 }
 NAMI_STARTUP_ENTRY(163, "fpc_hooks", sweet_fpc_register_hooks);
 
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

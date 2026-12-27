@@ -17,7 +17,7 @@
  * any write outside [guard_first, guard_first + guard_nblocks) right before
  * issuing SCSI WRITE(10).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -41,7 +41,7 @@
 #include <pexpert/device_tree.h>
 #include <libkern/libkern.h>
 #include <machine/atomic.h>
-#include "sweet_stall.h"
+#include "nami_stall.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
@@ -2417,4 +2417,4 @@ sweet_ufs_register_blkdev(void)
 	(void)nami_blkdev_register(&ufs_blkdev_ops, NULL, NULL);
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_ufs_register_blkdev);
-#endif /* ARM64_BOARD_CONFIG_SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

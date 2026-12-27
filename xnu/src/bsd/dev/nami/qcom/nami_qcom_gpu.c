@@ -14,7 +14,7 @@
  * the display engine then reads with a 4352-byte stride (the 2D engine's
  * destination pitch is in 64-byte units; ABL's 4320 is not one).
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -33,12 +33,12 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <kern/kalloc.h>
-#include "sweet_a6xx.h"
-#include "sweet_gpu_internal.h"
+#include "nami_a6xx.h"
+#include "nami_gpu_internal.h"
 #include "../core/nami_fdt.h"
-#include "sweet_stall.h"    /* 1311 */
-#include "SweetDisplayMask.h"
-#include "SweetTrace.h"  /* 0994 */
+#include "nami_stall.h"    /* 1311 */
+#include "NamiDisplayMask.h"
+#include "NamiTrace.h"  /* 0994 */
 /* 1317: the GPU's LLCC slices (bsd/dev/sweet_llcc.c) */
 extern int sweet_gpu_llcc;
 void sweet_llcc_gpu_program(uint64_t cb);

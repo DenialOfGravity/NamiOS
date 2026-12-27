@@ -1,5 +1,15 @@
 /*
- * test_nami_fdt.c — Standalone host unit test harness for xnu/src/bsd/dev/nami/core/nami_fdt.{c,h}.
+ * test_nami_fdt.c — Standalone host unit test harness for core/nami_fdt.{c,h}
+ * and optional qcom/nami_qcom_fdt.c (SYS-13, SYS-19).
+ *
+ * Build modes:
+ *   1. Generic mode (-DNAMI_FDT_TEST_GENERIC=1, linked with core/nami_fdt.c only):
+ *      Verifies vendor-neutral FDT parsing, GIC SPI/PPI, generic regulator bounds,
+ *      generic ARM/DT board keys, and graceful no-crash handling of Qualcomm DT nodes.
+ *   2. Qualcomm mode (default, linked with core/nami_fdt.c + qcom/nami_qcom_fdt.c):
+ *      Registers Qualcomm FDT extensions via nami_qcom_fdt_register() and verifies
+ *      PDC IRQ translation, RPMh downstream/upstream regulators, and full board-schema
+ *      resolution (122/135 parity on Pixel 5 DTB).
  *
  * Usage:
  *   test_nami_fdt --self-test         Run built-in parser/primitive/fuzz tests
@@ -15,6 +25,10 @@
 
 #define NAMI_FDT_WITH_BOARD_SCHEMA 1
 #include "nami_fdt.h"
+
+#ifndef NAMI_FDT_TEST_GENERIC
+extern void nami_qcom_fdt_register(void);
+#endif
 
 static const char *const kPaNames[NAMI_PA_COUNT] = {
 #define X(name, prop, val) [NAMI_PA_##name] = prop,
@@ -189,6 +203,18 @@ test_primitives(void)
 	fb_prop_str(&fb, "serial0", "/soc/uart@9000");
 	fb_end(&fb);
 
+	/* /chosen/framebuffer (generic simple-framebuffer) */
+	fb_begin(&fb, "chosen");
+	fb_prop_u32s(&fb, "#address-cells", v2, 1);
+	fb_prop_u32s(&fb, "#size-cells", v2, 1);
+	fb_prop_bytes(&fb, "ranges", NULL, 0);
+	fb_begin(&fb, "framebuffer@9c000000");
+	fb_prop_str(&fb, "compatible", "simple-framebuffer");
+	uint32_t fb_reg[] = { 0, 0x9c000000, 0, 0x02400000 };
+	fb_prop_u32s(&fb, "reg", fb_reg, 4);
+	fb_end(&fb);
+	fb_end(&fb);
+
 	/* /soc with non-zero ranges offset (+0x1000000) */
 	fb_begin(&fb, "soc");
 	fb_prop_u32s(&fb, "#address-cells", v1, 1);
@@ -200,6 +226,15 @@ test_primitives(void)
 	fb_begin(&fb, "intc@1000");
 	fb_prop_u32s(&fb, "phandle", gic_ph, 1);
 	fb_prop_u32s(&fb, "#interrupt-cells", v3, 1);
+	fb_end(&fb);
+
+	/* Generic ARM arch timer-mem with GIC PPI & SPI */
+	fb_begin(&fb, "timer@17c20000");
+	fb_prop_str(&fb, "compatible", "arm,armv7-timer-mem");
+	uint32_t tmr_reg[] = { 0x16c20000, 0x1000 };
+	fb_prop_u32s(&fb, "reg", tmr_reg, 2);
+	uint32_t tmr_irq[] = { 0, 8, 4 }; /* GIC SPI 8 -> INTID 40 */
+	fb_prop_u32s(&fb, "interrupts", tmr_irq, 3);
 	fb_end(&fb);
 
 	/* PDC with qcom,pdc-ranges: pin 0..41 -> SPI 480..521 */
@@ -226,7 +261,7 @@ test_primitives(void)
 	fb_prop_u32s(&fb, "reg", reg_dis, 2);
 	fb_end(&fb);
 
-	/* Enabled UART using interrupts-extended (PDC pin 1 -> SPI 481 -> INTID 513, plus GIC SPI 606 -> 638) */
+	/* Enabled UART using interrupts-extended (PDC pin 1 -> 513, GIC SPI 606 -> 638, GIC PPI 14 -> 30) */
 	fb_begin(&fb, "uart@9000");
 	fb_nop(&fb);
 	fb_prop_str(&fb, "compatible", "test,uart");
@@ -235,17 +270,29 @@ test_primitives(void)
 	fb_prop_u32s(&fb, "reg", reg_ok, 4);
 	const char rnames[] = "main\0aux";
 	fb_prop_bytes(&fb, "reg-names", rnames, sizeof(rnames));
-	uint32_t irq_ext[] = { 2, 1, 4, 1, 0, 606, 4 };
-	fb_prop_u32s(&fb, "interrupts-extended", irq_ext, 7);
-	const char inames[] = "pdc_wake\0uart_irq";
+	uint32_t irq_ext[] = { 2, 1, 4, 1, 0, 606, 4, 1, 1, 14, 4 };
+	fb_prop_u32s(&fb, "interrupts-extended", irq_ext, 11);
+	const char inames[] = "pdc_wake\0uart_irq\0ppi_irq";
 	fb_prop_bytes(&fb, "interrupt-names", inames, sizeof(inames));
 	uint32_t gpios[] = { 3, 42, 1, 3, 99, 0 };
 	fb_prop_u32s(&fb, "reset-gpios", gpios, 6);
 	uint32_t opp_ph[] = { 10 };
 	fb_prop_u32s(&fb, "operating-points-v2", opp_ph, 1);
-	uint32_t vdd_ph[] = { 20 }, vdd2_ph[] = { 21 };
+	uint32_t vdd_ph[] = { 20 }, vdd2_ph[] = { 21 }, vgen_ph[] = { 22 }, varc_ph[] = { 23 }, vinit_ph[] = { 24 };
 	fb_prop_u32s(&fb, "vdd-supply", vdd_ph, 1);
 	fb_prop_u32s(&fb, "vdd2-supply", vdd2_ph, 1);
+	fb_prop_u32s(&fb, "generic-supply", vgen_ph, 1);
+	fb_prop_u32s(&fb, "arc-supply", varc_ph, 1);
+	fb_prop_u32s(&fb, "init-supply", vinit_ph, 1);
+	fb_end(&fb);
+
+	/* Generic regulator (standard DT regulator-name + min/max microvolt) */
+	fb_begin(&fb, "regulator-3v3");
+	fb_prop_u32s(&fb, "phandle", vgen_ph, 1);
+	fb_prop_str(&fb, "regulator-name", "vdd_3v3");
+	uint32_t v33[] = { 3300000 };
+	fb_prop_u32s(&fb, "regulator-min-microvolt", v33, 1);
+	fb_prop_u32s(&fb, "regulator-max-microvolt", v33, 1);
 	fb_end(&fb);
 
 	/* Downstream Android RPMh regulator (qcom,resource-name on parent) */
@@ -257,6 +304,26 @@ test_primitives(void)
 	uint32_t l5_min[] = { 720000 }, l5_max[] = { 1056000 };
 	fb_prop_u32s(&fb, "regulator-min-microvolt", l5_min, 1);
 	fb_prop_u32s(&fb, "regulator-max-microvolt", l5_max, 1);
+	fb_end(&fb);
+	fb_end(&fb);
+
+	/* Downstream Android RPMh ARC regulator (qcom,resource-name, no microvolt bounds) */
+	fb_begin(&fb, "rpmh-regulator-cx");
+	fb_prop_str(&fb, "compatible", "qcom,rpmh-arc-regulator");
+	fb_prop_str(&fb, "qcom,resource-name", "cx.lvl");
+	fb_begin(&fb, "regulator-cx-lvl");
+	fb_prop_u32s(&fb, "phandle", varc_ph, 1);
+	fb_end(&fb);
+	fb_end(&fb);
+
+	/* Downstream Android regulator using qcom,init-voltage only */
+	fb_begin(&fb, "rpmh-regulator-ldoc3");
+	fb_prop_str(&fb, "compatible", "qcom,rpmh-vrm-regulator");
+	fb_prop_str(&fb, "qcom,resource-name", "ldoc3");
+	fb_begin(&fb, "regulator-pm8150l-l3");
+	fb_prop_u32s(&fb, "phandle", vinit_ph, 1);
+	uint32_t init_uv[] = { 1200000 };
+	fb_prop_u32s(&fb, "qcom,init-voltage", init_uv, 1);
 	fb_end(&fb);
 	fb_end(&fb);
 
@@ -301,6 +368,13 @@ test_primitives(void)
 	fb_end(&fb);
 	fb_end(&fb);
 
+	/* Qualcomm-only node (qcom,ipcc) to verify generic mode ignores it cleanly */
+	fb_begin(&fb, "ipcc@408000");
+	fb_prop_str(&fb, "compatible", "qcom,ipcc");
+	uint32_t ipcc_reg[] = { 0x408000, 0x1000 };
+	fb_prop_u32s(&fb, "reg", ipcc_reg, 2);
+	fb_end(&fb);
+
 	fb_end(&fb); /* /soc */
 	fb_end(&fb); /* / */
 
@@ -326,12 +400,56 @@ test_primitives(void)
 	assert(nami_fdt_get_reg_by_name(u, "aux", &pa, &sz));
 	assert(pa == 0x0100a000ULL && sz == 0x200ULL);
 
-	/* interrupts-extended: PDC pin 1 -> 513, GIC SPI 606 -> 638 */
+	/* Generic ARM GIC SPI & PPI work in BOTH generic and Qualcomm modes */
 	uint32_t intid = 0;
-	assert(nami_fdt_get_irq_by_name(u, "pdc_wake", &intid));
-	assert(intid == 513U);
 	assert(nami_fdt_get_irq_by_name(u, "uart_irq", &intid));
 	assert(intid == 638U);
+	assert(nami_fdt_get_irq_by_name(u, "ppi_irq", &intid));
+	assert(intid == 30U);
+
+	/* Generic board keys (arm,armv7-timer-mem + simple-framebuffer) work in BOTH modes */
+	assert(nami_fdt_resolve_pa(NAMI_PA_BC_TIMER_CTL, &pa) && pa == 0x17c20000ULL);
+	assert(nami_fdt_resolve_irq(NAMI_IRQ_BC_TIMER, &intid) && intid == 40U);
+	assert(nami_fdt_resolve_pa(NAMI_PA_SPLASH_FB, &pa) && pa == 0x9c000000ULL);
+
+	/* Generic DT regulator works in BOTH modes */
+	char rname[32];
+	uint32_t rmin = 0, rmax = 0;
+	assert(nami_fdt_get_regulator(u, "generic-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "vdd_3v3") == 0 && rmin == 3300000U && rmax == 3300000U);
+	assert(nami_fdt_find_regulator("vdd_3v3", &rmin, &rmax) && rmin == 3300000U && rmax == 3300000U);
+
+#ifdef NAMI_FDT_TEST_GENERIC
+	/* Generic mode: NO vendor resolver registered */
+	assert(!nami_fdt_get_irq_by_name(u, "pdc_wake", &intid));
+	assert(!nami_fdt_resolve_pa(NAMI_PA_IPCC, &pa));
+	/* Qualcomm RPMh regulator names are not resolved, but bounds on leaf nodes still work gracefully */
+	assert(nami_fdt_get_regulator(u, "vdd-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "regulator-pm8150-l5") == 0 && rmin == 720000U && rmax == 1056000U);
+	assert(!nami_fdt_get_regulator(u, "arc-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(!nami_fdt_get_regulator(u, "init-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(!nami_fdt_find_regulator("ldoa5", &rmin, &rmax));
+	assert(!nami_fdt_find_regulator("smpa4", &rmin, &rmax));
+#else
+	/* Qualcomm mode: PDC + RPMh regulators + Qualcomm board keys all resolve */
+	assert(nami_fdt_get_irq_by_name(u, "pdc_wake", &intid));
+	assert(intid == 513U);
+	assert(nami_fdt_resolve_pa(NAMI_PA_IPCC, &pa) && pa == 0x01408000ULL);
+	assert(nami_fdt_get_regulator(u, "vdd-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "ldoa5") == 0 && rmin == 720000U && rmax == 1056000U);
+	assert(nami_fdt_get_regulator(u, "vdd2-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "smpa4") == 0 && rmin == 1800000U && rmax == 1800000U);
+	assert(nami_fdt_get_regulator(u, "arc-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "cx.lvl") == 0 && rmin == 0U && rmax == 0U);
+	assert(nami_fdt_get_regulator(u, "init-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "ldoc3") == 0 && rmin == 1200000U && rmax == 1200000U);
+	assert(nami_fdt_find_regulator("ldoa5", &rmin, &rmax) && rmin == 720000U && rmax == 1056000U);
+	assert(nami_fdt_find_regulator("smpa4", &rmin, &rmax) && rmin == 1800000U && rmax == 1800000U);
+	assert(nami_fdt_find_regulator("ldoc3", &rmin, &rmax) && rmin == 1200000U && rmax == 1200000U);
+	assert(!nami_fdt_find_regulator("cx.lvl", &rmin, &rmax)); /* ARC node has no bounds */
+	assert(!nami_fdt_find_regulator("ldoz99", &rmin, &rmax));
+#endif
+	assert(!nami_fdt_get_regulator(u, "missing-supply", rname, sizeof(rname), &rmin, &rmax));
 
 	/* GPIOs */
 	nami_fdt_node_t gctrl = NAMI_FDT_NODE_INVALID;
@@ -359,18 +477,6 @@ test_primitives(void)
 	assert(opps[0].hz == 300000000ULL && opps[0].microvolt == 650000U && opps[0].level == 64U);
 	assert(opps[1].hz == 1804800000ULL && opps[1].microvolt == 920000U && opps[1].level == 256U);
 
-	/* Regulators (downstream qcom,resource-name + upstream qcom,pmic-id) */
-	char rname[32];
-	uint32_t rmin = 0, rmax = 0;
-	assert(nami_fdt_get_regulator(u, "vdd-supply", rname, sizeof(rname), &rmin, &rmax));
-	assert(strcmp(rname, "ldoa5") == 0 && rmin == 720000U && rmax == 1056000U);
-	assert(nami_fdt_get_regulator(u, "vdd2-supply", rname, sizeof(rname), &rmin, &rmax));
-	assert(strcmp(rname, "smpa4") == 0 && rmin == 1800000U && rmax == 1800000U);
-	assert(!nami_fdt_get_regulator(u, "missing-supply", rname, sizeof(rname), &rmin, &rmax));
-	assert(nami_fdt_find_regulator("ldoa5", &rmin, &rmax) && rmin == 720000U && rmax == 1056000U);
-	assert(nami_fdt_find_regulator("smpa4", &rmin, &rmax) && rmin == 1800000U && rmax == 1800000U);
-	assert(!nami_fdt_find_regulator("ldoz99", &rmin, &rmax));
-
 	/* Negative / malformed FDT tests */
 	assert(!nami_fdt_init_blob(NULL, 0));
 	assert(!nami_fdt_init_blob(dtb, 16));
@@ -395,7 +501,11 @@ test_primitives(void)
 
 	free(dtb);
 	nami_fdt_reset();
-	printf("self-test: ok (primitives, ranges, PDC, interrupts-extended, gpios, child-reg, opp-v2, malformed)\n");
+#ifdef NAMI_FDT_TEST_GENERIC
+	printf("self-test (generic): ok (primitives, ranges, GIC SPI/PPI, generic regulators, simple-fb, malformed)\n");
+#else
+	printf("self-test (qcom): ok (primitives, ranges, PDC, GIC SPI/PPI, qcom+generic regulators, gpios, opp-v2, malformed)\n");
+#endif
 }
 
 static int
@@ -466,6 +576,11 @@ dump_dtb(const char *path)
 int
 main(int argc, char **argv)
 {
+#ifndef NAMI_FDT_TEST_GENERIC
+	/* Verify idempotent double registration as well. */
+	nami_qcom_fdt_register();
+	nami_qcom_fdt_register();
+#endif
 	if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
 		test_primitives();
 		return 0;

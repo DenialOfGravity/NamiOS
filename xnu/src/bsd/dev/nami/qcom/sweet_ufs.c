@@ -68,14 +68,8 @@ extern void thread_deallocate(thread_t);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 extern void thread_set_thread_name(thread_t, const char *);
 extern int hz;
+#include "nami_startup.h"
 static void sweet_log_start(void);
-extern void sweet_sample_start(void);
-extern void sweet_cpufreq_init(void);
-extern void sweet_pmem_init(void);
-extern void sweet_gpu_init(void);
-extern void sweet_keys_init(void);
-extern void sweet_sects_init(void);
-extern void sweet_usb_probe(void);
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
 
@@ -2921,55 +2915,7 @@ sweet_ufs_init(void)
 	printf("SWEET UFS GUARD: mode %d, volume %llu of %llu blocks, tail %u blocks\n",
 	    sweet_ufs_guard, su.vol_blocks, su.nblocks, UFS_TAIL_BLOCKS);
 	sweet_log_start();
-	sweet_sample_start();
-	sweet_cpufreq_init();
-#if CONFIG_NAMI_BRINGUP_DEBUG
-	sweet_pmem_init();
-#endif
-	sweet_gpu_init();
-	sweet_keys_init();
-	sweet_sects_init();
-	{
-		extern void sweet_motion_init(void);
-		extern void sweet_haptic_init(void);
-		extern void flame_wlan_init(void);
-		extern void sweet_geniuart_init(void);
-		extern void sweet_btbridge_init(void);
-		extern void sweet_wlan_init(void);
-		extern void sweet_nfc_init(void);
-		extern void sweet_touchid_init(void);
-		extern void sweet_abp_init(void);
-		extern void sweet_loc_init(void);
-		extern void sweet_vmmu_init(void);
-		extern void sweet_venus_init(void);
-		extern void sweet_torch_init(void);
-		extern void sweet_cam_init(void);
-		extern void sweet_icp_init(void);
-		extern void sweet_audio_init(void);
-		extern void sweet_voicedev_init(void);
-		extern void redwood_adsp_init(void);
-		extern void sweet_sensors_init(void);
-		flame_wlan_init();
-		sweet_motion_init();
-		sweet_haptic_init();
-		sweet_audio_init();
-		sweet_voicedev_init();
-		redwood_adsp_init();
-		sweet_sensors_init();
-		sweet_geniuart_init();
-		sweet_btbridge_init();
-		sweet_nfc_init();
-		sweet_touchid_init();
-		sweet_wlan_init();
-		sweet_abp_init();
-		sweet_loc_init();
-		sweet_vmmu_init();
-		sweet_venus_init();
-		sweet_torch_init();
-		sweet_cam_init();
-		sweet_icp_init();
-	}
-	sweet_usb_probe();
+	nami_startup_run();
 	return 0;
 }
 

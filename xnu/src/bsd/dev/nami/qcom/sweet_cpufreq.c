@@ -1346,4 +1346,7 @@ sweet_cpufreq_init(void)
 	extern void sweet_thermal_start(void);
 	sweet_thermal_start();  /* 0960: TSENS sampling, bsd/dev/sweet_thermal.c */
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(20, "cpufreq", sweet_cpufreq_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -4640,4 +4640,7 @@ sweet_venus_init(void)
 	sv_initialized = true;
 	SV_SAY("initialized (kern.sweet_venus_kernel=%d)\n", sv_kernel_on);
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(220, "venus", sweet_venus_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

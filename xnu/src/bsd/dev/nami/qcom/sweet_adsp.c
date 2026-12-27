@@ -6707,4 +6707,7 @@ fastrpc_start_dsp(void)
 	thread_deallocate(thread);
 	tell("adsp: the audio DSP is being brought up: /dev/redwood-fastrpc was opened (adsp=2)\n");
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

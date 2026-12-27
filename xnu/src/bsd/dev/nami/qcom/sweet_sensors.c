@@ -2254,4 +2254,7 @@ sweet_sensors_init(void)
 		SNS_SAY("failed to start worker thread\n");
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(130, "sensors", sweet_sensors_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

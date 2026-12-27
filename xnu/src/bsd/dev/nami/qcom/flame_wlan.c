@@ -643,4 +643,7 @@ flame_wlan_init(void)
 	flame_sta_init();
 	printf("flame wlan: /dev/wlan ready (major %d)\n", major);
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(70, "flame_wlan", flame_wlan_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

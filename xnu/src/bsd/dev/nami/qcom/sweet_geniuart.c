@@ -1144,4 +1144,7 @@ sweet_btuart_sw_ctrl_k(void)
 	}
 	return (int)(gu_rd(gu.sw_ctrl, 4) & 1u);
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(140, "geniuart", sweet_geniuart_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

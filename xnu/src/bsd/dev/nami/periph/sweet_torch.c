@@ -831,4 +831,7 @@ sweet_torch_init(void)
 		__atomic_store_n(&torch_running, 0, __ATOMIC_RELEASE);
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(230, "torch", sweet_torch_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

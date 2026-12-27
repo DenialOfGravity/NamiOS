@@ -307,4 +307,7 @@ sweet_audio_speaker_io(bool active)
 	redwood_sound_speaker_io(active);
 }
 
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(100, "audio", sweet_audio_init);
+
 #endif /* ARM64_BOARD_CONFIG_SWEET */

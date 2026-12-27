@@ -1232,4 +1232,7 @@ SYSCTL_PROC(_nami_net, OID_AUTO, abm_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
 extern int sweet_dt_baseband;
 SYSCTL_INT(_nami_net, OID_AUTO, dt_baseband, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_dt_baseband, 0,
     "redfin 1440: 1 = IODeviceTree:/baseband node synthesized at boot (boot-arg sweetdtbb=0 to disable)");
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(190, "abp", sweet_abp_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

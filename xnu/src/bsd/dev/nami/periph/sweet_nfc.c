@@ -4449,4 +4449,7 @@ sysctl_nfc_refused SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_input, OID_AUTO, nfc_refused, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_nfc_refused, "A",
     "redfin 1119: refused / stripped host traffic by reason (bus = writes the SE7 bus check refused)");
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(160, "nfc", sweet_nfc_init);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

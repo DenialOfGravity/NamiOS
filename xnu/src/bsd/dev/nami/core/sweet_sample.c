@@ -139,3 +139,6 @@ sweet_sample_start(void)
 		thread_deallocate(thread);
 	}
 }
+
+#include "nami_startup.h"
+NAMI_STARTUP_ENTRY(10, "sample", sweet_sample_start);

@@ -367,8 +367,12 @@ static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
 
 #define SV_FCC(a, b, c, d) (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
 
-static const uint16_t sv_venus_sids[] = { 0x1380, 0x13a0, 0x13c0, 0x13e0, 0x1360 };
+static const nami_stream_id_t sv_venus_stream_ids[] = {
+	NAMI_STREAM_VENUS0, NAMI_STREAM_VENUS1, NAMI_STREAM_VENUS2, NAMI_STREAM_VENUS3, NAMI_STREAM_VENUS4,
+};
 #define SV_NSID 5u
+static uint16_t sv_venus_sids[SV_NSID];
+static uint16_t sv_venus_masks[SV_NSID];
 
 struct sv_branch {
 	const char *name;
@@ -1128,6 +1132,16 @@ sv_smmu_window_setup(void)
 	uint64_t used[4] = { 0 };
 	int cb = -1, slot[SV_NSID];
 
+	for (unsigned k = 0; k < SV_NSID; k++) {
+		uint32_t sid = 0, mask = 0;
+		if (!nami_soc_stream(sv_venus_stream_ids[k], &sid, &mask)) {
+			SV_SAY("missing venus%u board stream ID, skipping DMA\n", k);
+			return -ENODEV;
+		}
+		sv_venus_sids[k] = (uint16_t)(sid & 0x7fffu);
+		sv_venus_masks[k] = (uint16_t)(mask & 0x7fffu);
+	}
+
 	for (uint32_t i = 0; i < sv.smmu_nsmr && i < 128; i++) {
 		uint32_t smr = sv_rd32(s + 0x800 + 4ULL * i);
 		uint32_t s2cr = sv_rd32(s + 0xc00 + 4ULL * i);
@@ -1135,7 +1149,7 @@ sv_smmu_window_setup(void)
 			used[(s2cr & 0xffu) / 64] |= 1ULL << ((s2cr & 0xffu) % 64);
 		}
 		for (unsigned k = 0; k < SV_NSID && (smr >> 31); k++) {
-			if (sv_sid_match(smr, sv_venus_sids[k], 0)) {
+			if (sv_sid_match(smr, sv_venus_sids[k], sv_venus_masks[k])) {
 				SV_SAY("SMR%u (0x%08x) already matches Venus SID 0x%x\n", i, smr, sv_venus_sids[k]);
 				return -EBUSY;
 			}
@@ -1221,7 +1235,7 @@ sv_smmu_window_setup(void)
 	sv_wr32(cbp, SV_R_SCTLR);
 	for (unsigned k = 0; k < SV_NSID; k++) {
 		sv_wr32(s + 0xc00 + 4ULL * slot[k], (uint32_t)cb);
-		sv_wr32(s + 0x800 + 4ULL * slot[k], 0x80000000u | sv_venus_sids[k]);
+		sv_wr32(s + 0x800 + 4ULL * slot[k], 0x80000000u | ((uint32_t)sv_venus_masks[k] << 16) | sv_venus_sids[k]);
 	}
 	sv_wr32(s + 0x70, 0);
 	t0 = sv_now_ms();
@@ -1371,11 +1385,19 @@ sv_np_persist(uint32_t size, uint32_t iova)
 
 	uint64_t s = SV_SMMU_PA;
 	uint64_t used[4] = { 0 };
+	uint32_t np_sid = 0, np_mask = 0;
+	if (!nami_soc_stream(NAMI_STREAM_VENUS_NP, &np_sid, &np_mask)) {
+		SV_SAY("missing venus_np board stream ID, skipping non-pixel bank\n");
+		sv_np_unassign();
+		return 0;
+	}
+	np_sid &= 0x7fffu;
+	np_mask &= 0x7fffu;
 	int slot = -1, cb = -1;
 	for (uint32_t i = 0; i < sv.smmu_nsmr && i < 128; i++) {
 		uint32_t smr = sv_rd32(s + 0x800 + 4ULL * i);
 		uint32_t s2cr = sv_rd32(s + 0xc00 + 4ULL * i);
-		if ((smr >> 31) && sv_sid_match(smr, 0x1304u, 0xe0u)) {
+		if ((smr >> 31) && sv_sid_match(smr, np_sid, np_mask)) {
 			sv_np_unassign();
 			return 0;
 		}
@@ -1429,7 +1451,7 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	}
 	sv_wr32(cbp, SV_R_SCTLR);
 	sv_wr32(s + 0xc00 + 4ULL * slot, (uint32_t)cb);
-	sv_wr32(s + 0x800 + 4ULL * slot, 0x80000000u | (0xe0u << 16) | 0x1304u);
+	sv_wr32(s + 0x800 + 4ULL * slot, 0x80000000u | (np_mask << 16) | np_sid);
 	sv_wr32(s + 0x70, 0);
 	t0 = sv_now_ms();
 	while ((sv_rd32(s + 0x74) & 1u) && sv_now_ms() - t0 < 1000) {

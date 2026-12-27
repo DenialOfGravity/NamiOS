@@ -102,7 +102,7 @@ static uint64_t sbb_smem_pa, sbb_smem_size, sbb_tcsr_pa, sbb_ipcc_pa;
 #define IPCC_NOBODY             0xffffffffu
 #define IPCC_CLIENT_MPSS        2u
 #define IPCC_CLIENT_LPASS       3u
-#define IPCC_INTID              (32u + 229u)
+static uint32_t ipcc_intid;
 #define DB_MODEM_GLINK          ((2u << 16) | 0u)       /* client MPSS 2, signal GLINK_QMP 0 (wland ipcc.h) */
 #define DB_LPASS_GLINK          ((IPCC_CLIENT_LPASS << 16) | 0u)
 #define DB_LPASS_SMP2P          ((IPCC_CLIENT_LPASS << 16) | 2u)
@@ -238,7 +238,7 @@ ring_modem(void)
 static void
 sweet_ipcc_irq(__unused void *arg)
 {
-	sweet_spi_mask(IPCC_INTID, true);
+	sweet_spi_mask(ipcc_intid, true);
 	ipcc_irq_armed = false;
 	os_atomic_inc(&ipcc_irqs, relaxed);
 	uint32_t who = ipcc_va ? ipcc_rd(IPCC_RECEIVED) : IPCC_NOBODY;
@@ -275,9 +275,13 @@ sweet_ipcc_init(void)
 		ipcc_va = ml_io_map((vm_offset_t)sbb_ipcc_pa, 0x1000);
 	}
 	if (ipcc_va && os_atomic_cmpxchg(&ipcc_init_once, 0u, 1u, acq_rel)) {
-		ipcc_irq_on = sweet_spi_attach(IPCC_INTID, false, sweet_ipcc_irq, NULL);
-		ipcc_irq_armed = ipcc_irq_on;
-		SAY("IPCC INTID %u %s\n", IPCC_INTID, ipcc_irq_on ? "attached" : "unavailable (poll)");
+		if (!nami_soc_irq(NAMI_IRQ_IPCC, &ipcc_intid)) {
+			SAY("missing ipcc board IRQ, polling only\n");
+		} else {
+			ipcc_irq_on = sweet_spi_attach(ipcc_intid, false, sweet_ipcc_irq, NULL);
+			ipcc_irq_armed = ipcc_irq_on;
+			SAY("IPCC INTID %u %s\n", ipcc_intid, ipcc_irq_on ? "attached" : "unavailable (poll)");
+		}
 	}
 }
 
@@ -327,7 +331,7 @@ sweet_ipcc_drain(void)
 	}
 	if (ipcc_irq_on && !unknown && (sweet_pm_idle_flags & 8)) {
 		ipcc_irq_armed = true;
-		sweet_spi_mask(IPCC_INTID, false);
+		sweet_spi_mask(ipcc_intid, false);
 	}
 	lck_spin_unlock(&ipcc_lock);
 	if (saw_mpss) {
@@ -396,7 +400,7 @@ sweet_ipcc_syssleep_enter(void)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (ipcc_irq_on && !ipcc_irq_armed && !ipcc_mpss_pending && (sweet_pm_idle_flags & 8)) {
 		ipcc_irq_armed = true;
-		sweet_spi_mask(IPCC_INTID, false);
+		sweet_spi_mask(ipcc_intid, false);
 	}
 }
 
@@ -419,7 +423,7 @@ void
 sweet_ipcc_syssleep_post_wake(void)
 {
 	uint32_t no = 0;
-	if (sweet_syssleep_last_wake(&no) == IPCC_INTID) {
+	if (ipcc_intid != 0 && sweet_syssleep_last_wake(&no) == ipcc_intid) {
 		os_atomic_store(&mw_arm, no + 1, relaxed);
 	}
 	sweet_ipcc_drain();

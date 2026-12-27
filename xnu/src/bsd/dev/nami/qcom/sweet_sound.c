@@ -237,24 +237,57 @@ devote(uint32_t block)
 	voted[block] = false;
 }
 
-/* ---- the speaker TDM pins: LPI GPIO 6-9 ---------------------------------------------------------------- */
+/* ---- Speaker TDM pins (LPI or APPS TLMM from board [audio] descriptor; SYS-15) ---- */
 
 #include <pexpert/arm64/nami_board.h>
-#define LPI_FIRST               6               /* map gpio6..gpio9 only */
-#define LPI_COUNT               4
-#define LPI_VAL(n)              (0x1000u * ((n) - LPI_FIRST))           /* [1:0] pull [5:2] func [8:6] drive [9] out value */
-#define LPI_DIR(n)              (0x1000u * ((n) - LPI_FIRST) + 4)       /* bit 1: output enabled */
-#define LPI_ACTIVE              (0u | 2u << 2 | 7u << 6 | 1u << 9)      /* no pull, func2, 16 mA, high */
+#include "nami_tlmm.h"
+
+static struct nami_audio_cfg snd_acfg;
+static bool snd_acfg_ok;
+
+static bool
+snd_ensure_cfg(void)
+{
+	if (snd_acfg_ok) {
+		return true;
+	}
+	if (!nami_board_audio_cfg(&snd_acfg) || snd_acfg.rx.port_id == 0 || snd_acfg.rx.rate == 0) {
+		SAY("missing [audio] RX board config, skipping\n");
+		return false;
+	}
+	snd_acfg_ok = true;
+	return true;
+}
 
 static vm_offset_t lpi;
-static uint32_t lpi_found_val[LPI_COUNT], lpi_found_dir[LPI_COUNT];
+static uint32_t lpi_found_val[NAMI_AUDIO_MAX_PINS], lpi_found_dir[NAMI_AUDIO_MAX_PINS];
 static bool pins_taken;
 
 static bool
 pins_on(void)
 {
+	if (!snd_ensure_cfg()) {
+		return false;
+	}
+	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	unsigned cnt = rx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : rx->pin_count;
+	if (rx->pin_bus == NAMI_AUDIO_PIN_NONE || cnt == 0) {
+		return true;
+	}
+	if (rx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+		for (unsigned i = 0; i < cnt; i++) {
+			unsigned pin = (unsigned)rx->pin_first + i;
+			lpi_found_val[i] = nami_gpio_cfg_raw_read(pin);
+			(void)nami_gpio_cfg(pin, rx->pin_func, rx->pin_pull, rx->pin_drive, false, false);
+		}
+		pins_taken = true;
+		SAY("APPS TLMM %u..%u (RX TDM func=%u drv=%u) configured\n",
+		    rx->pin_first, (unsigned)rx->pin_first + cnt - 1u, rx->pin_func, rx->pin_drive);
+		return true;
+	}
 	if (!use_lpi) {
-		SAY("sndlpi=0: the LPI pins (gpio6-9) are left as they are: no clock reaches the amplifiers\n");
+		SAY("sndlpi=0: the LPI pins (gpio%u-%u) are left as they are: no clock reaches the amplifiers\n",
+		    rx->pin_first, (unsigned)rx->pin_first + cnt - 1u);
 		return true;
 	}
 	if (!voted[LPASS_HW_MACRO_BLOCK] || !voted[LPASS_HW_DCODEC_BLOCK]) {
@@ -267,28 +300,27 @@ pins_on(void)
 		return false;
 	}
 	if (lpi == 0) {
-		lpi = ml_io_map((vm_offset_t)(lpi_pa + 0x1000ULL * LPI_FIRST), 0x1000u * LPI_COUNT);
+		lpi = ml_io_map((vm_offset_t)(lpi_pa + 0x1000ULL * rx->pin_first), 0x1000u * cnt);
 		if (lpi == 0) {
 			return false;
 		}
 	}
-	SAY("about to read the LPI pins gpio6-9 at %#llx (after the votes)\n", (unsigned long long)(lpi_pa + 0x1000ULL * LPI_FIRST));
-	for (unsigned i = 0; i < LPI_COUNT; i++) {
-		lpi_found_val[i] = rd(lpi + LPI_VAL(LPI_FIRST + i));
-		lpi_found_dir[i] = rd(lpi + LPI_DIR(LPI_FIRST + i));
+	uint32_t active = (rx->pin_pull & 3u) | ((uint32_t)(rx->pin_func & 0xfu) << 2) |
+	    ((uint32_t)(rx->pin_drive & 7u) << 6) | (1u << 9);
+	SAY("about to read LPI pins gpio%u-%u at %#llx (after the votes)\n",
+	    rx->pin_first, (unsigned)rx->pin_first + cnt - 1u,
+	    (unsigned long long)(lpi_pa + 0x1000ULL * rx->pin_first));
+	for (unsigned i = 0; i < cnt; i++) {
+		lpi_found_val[i] = rd(lpi + 0x1000u * i);
+		lpi_found_dir[i] = rd(lpi + 0x1000u * i + 4u);
 	}
-	SAY("LPI gpio6-9 found: val %#x %#x %#x %#x dir %#x %#x %#x %#x\n", lpi_found_val[0], lpi_found_val[1], lpi_found_val[2],
-	    lpi_found_val[3], lpi_found_dir[0], lpi_found_dir[1], lpi_found_dir[2], lpi_found_dir[3]);
 	pins_taken = true;
-	for (unsigned i = 0; i < LPI_COUNT; i++) {
-		unsigned n = LPI_FIRST + i;
-
-		wr(lpi + LPI_VAL(n), (lpi_found_val[i] & ~0x3ffu) | LPI_ACTIVE);
-		wr(lpi + LPI_DIR(n), 1u << 1);
+	for (unsigned i = 0; i < cnt; i++) {
+		wr(lpi + 0x1000u * i, (lpi_found_val[i] & ~0x3ffu) | active);
+		wr(lpi + 0x1000u * i + 4u, 1u << 1);
 	}
-	SAY("LPI gpio6-9 now: val %#x %#x %#x %#x dir %#x %#x %#x %#x (want val[9:0] %#x dir 0x2; bits above 9 are kept as found)\n", rd(lpi + LPI_VAL(6)),
-	    rd(lpi + LPI_VAL(7)), rd(lpi + LPI_VAL(8)), rd(lpi + LPI_VAL(9)), rd(lpi + LPI_DIR(6)), rd(lpi + LPI_DIR(7)),
-	    rd(lpi + LPI_DIR(8)), rd(lpi + LPI_DIR(9)), LPI_ACTIVE);
+	SAY("LPI gpio%u-%u now: val[0]=%#x dir[0]=%#x (want val[9:0] %#x dir 0x2)\n",
+	    rx->pin_first, (unsigned)rx->pin_first + cnt - 1u, rd(lpi), rd(lpi + 4u), active);
 	return true;
 }
 
@@ -298,15 +330,24 @@ pins_off(void)
 	if (!pins_taken) {
 		return;
 	}
-	for (unsigned i = 0; i < LPI_COUNT; i++) {
-		wr(lpi + LPI_VAL(LPI_FIRST + i), lpi_found_val[i]);
-		wr(lpi + LPI_DIR(LPI_FIRST + i), lpi_found_dir[i] & 2u);
+	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	unsigned cnt = rx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : rx->pin_count;
+	if (rx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+		for (unsigned i = 0; i < cnt; i++) {
+			nami_gpio_cfg_raw_write((unsigned)rx->pin_first + i, lpi_found_val[i]);
+		}
+		SAY("APPS TLMM %u-%u put back\n", rx->pin_first, (unsigned)rx->pin_first + cnt - 1u);
+	} else if (rx->pin_bus == NAMI_AUDIO_PIN_LPI && lpi != 0) {
+		for (unsigned i = 0; i < cnt; i++) {
+			wr(lpi + 0x1000u * i, lpi_found_val[i]);
+			wr(lpi + 0x1000u * i + 4u, lpi_found_dir[i] & 2u);
+		}
+		SAY("LPI gpio%u-%u put back\n", rx->pin_first, (unsigned)rx->pin_first + cnt - 1u);
 	}
 	pins_taken = false;
-	SAY("LPI gpio6-9 put back\n");
 }
 
-/* ---- AFE: the clock, the group and the port --------------------------------------------------------------- */
+/* ---- AFE: the clock, optional group, and port (board [audio] descriptor) ---- */
 
 #define AFE_PORT_CMD_DEVICE_START               0x000100e5u
 #define AFE_PORT_CMD_DEVICE_STOP                0x000100e6u
@@ -316,17 +357,15 @@ pins_off(void)
 #define AFE_PARAM_ID_TDM_CONFIG                 0x0001029du
 #define AFE_MODULE_TDM                          0x0001028au
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG   0x00010297u
+#define AFE_MODULE_GROUP_DEVICE                 0x00010254u
+#define AFE_PARAM_ID_GROUP_DEVICE_ENABLE        0x00010256u
+#define AFE_PARAM_ID_GROUP_DEVICE_TDM_CONFIG    0x0001029eu
 #define AFE_MODULE_CLOCK_SET                    0x0001028fu
 #define AFE_PARAM_ID_CLOCK_SET                  0x00010290u
 
-#define PORT                    0x9040          /* QUIN_TDM_RX_0 */
-#define GROUP                   0x9140          /* QUIN_TDM_RX group (one port: not enabled, as Android) */
-#define CLOCK_QUIN_TDM_IBIT     0x208
 #define CLOCK_INVERT_COUPLE_NO  4
 #define RATE                    48000
-#define SLOTS                   4               /* kona.c QUIN_TDM_MAX_SLOTS with CS35L41 */
-#define SLOT_BITS               32
-#define PORT_BITS               32              /* the mixer's S32_LE */
+#define PORT_INVALID            0xffffu
 
 struct afe_param {
 	uint32_t module, param;
@@ -385,55 +424,102 @@ afe_port_param(const char *what, uint16_t port, uint32_t module, uint32_t param,
 	return cmd(what, APR_SVC_AFE, 0, AFE_PORT_CMD_SET_PARAM_V2, packet, 16 + (uint32_t)sizeof(*p) + size, 0, NULL);
 }
 
-static bool clock_on, port_on;
+static bool clock_on, group_on, port_on;
 
 static bool
 afe_clock(bool on)
 {
-	struct afe_clock_set clock = { 1, CLOCK_QUIN_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
+	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	uint32_t rate = rx->rate ? rx->rate : RATE;
+	struct afe_clock_set clock = { 1, rx->clk_id, rate * rx->slot_bits * rx->slots, CLOCK_INVERT_COUPLE_NO, 0, on };
+	char msg[80];
 
-	return afe_service_param(on ? "QUIN TDM bit clock 0x208 at 6.144 MHz, on" : "QUIN TDM bit clock, off", AFE_MODULE_CLOCK_SET,
-	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+	snprintf(msg, sizeof(msg), "RX TDM bit clock %#x at %u Hz, %s", rx->clk_id, clock.hz, on ? "on" : "off");
+	return afe_service_param(msg, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 }
 
 static bool
 afe_on(void)
 {
+	if (!snd_ensure_cfg()) {
+		return false;
+	}
+	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	uint32_t rate = rx->rate ? rx->rate : RATE;
 	struct afe_tdm tdm = {
-		.version = 1, .channels = 2, .rate = RATE, .bits = PORT_BITS, .data_format = 0, .sync_mode = 0, .sync_source = 1,
-		.slots = SLOTS, .data_out = 0, .invert_sync = 0, .data_delay = 1, .slot_bits = SLOT_BITS, .slot_mask = 0x3,
+		.version = 1, .channels = rx->channels, .rate = rate, .bits = rx->bits,
+		.data_format = 0, .sync_mode = 0, .sync_source = 1,
+		.slots = rx->slots, .data_out = 0, .invert_sync = 0, .data_delay = 1,
+		.slot_bits = rx->slot_bits, .slot_mask = rx->slot_mask,
 	};
-	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
-		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	uint16_t start[2] = { PORT, 0 };
+	struct afe_slot_mapping mapping = {
+		.version = 1, .channels = rx->channels, .bits = rx->bits, .align = 0,
+		.offsets = { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff },
+	};
+	for (unsigned i = 0; i < NAMI_AUDIO_MAX_SLOTS_OFF; i++) {
+		mapping.offsets[i] = rx->slot_offsets[i];
+	}
+	uint16_t start[2] = { rx->port_id, 0 };
+	char msg[96];
 
-	/*
-	 * msm_dai_q6_tdm_prepare()'s order: the clock, then the group -- which Android enables only for a group of
-	 * more than one port (or PRI_TDM_TX); QUIN_TDM_RX's has one (qcom,msm-cpudai-tdm-group-num-ports 1), so no
-	 * group message at all --, then the port's TDM config, its slot mapping, and its start.
-	 */
 	clock_on = afe_clock(true);
 	if (!clock_on) {
 		return false;
 	}
-	if (!afe_port_param("port 0x9040: 2 ch x 32 bits in 4 slots, sync 0/1, delay 1, mask 0x3", PORT,
-	    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
-	    !afe_port_param("port 0x9040 slot mapping: offsets 0 and 4", PORT, AFE_MODULE_TDM,
+	if (rx->group_enable && rx->group_id != 0) {
+		struct {
+			uint32_t version;
+			uint16_t group, reserved;
+			uint16_t ports[8];
+			uint32_t channels, rate, bits;
+			uint16_t slots, slot_bits;
+			uint32_t slot_mask;
+		} __attribute__((packed)) group = {
+			1, rx->group_id, 0,
+			{ rx->port_id, PORT_INVALID, PORT_INVALID, PORT_INVALID,
+			  PORT_INVALID, PORT_INVALID, PORT_INVALID, PORT_INVALID },
+			rx->slots, rate, rx->slot_bits, rx->slots, rx->slot_bits, rx->group_slot_mask,
+		};
+		struct {
+			uint16_t group, enable;
+		} __attribute__((packed)) en = { rx->group_id, 1 };
+		group_on = afe_service_param("RX group TDM config", AFE_MODULE_GROUP_DEVICE,
+		    AFE_PARAM_ID_GROUP_DEVICE_TDM_CONFIG, &group, sizeof(group)) &&
+		    afe_service_param("RX group enable", AFE_MODULE_GROUP_DEVICE,
+		    AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &en, sizeof(en));
+		if (!group_on) {
+			return false;
+		}
+	}
+	snprintf(msg, sizeof(msg), "port %#x: %u ch x %u bits in %u x %u, mask %#x",
+	    rx->port_id, rx->channels, rx->bits, rx->slots, rx->slot_bits, rx->slot_mask);
+	if (!afe_port_param(msg, rx->port_id, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
+	    !afe_port_param("RX port slot mapping", rx->port_id, AFE_MODULE_TDM,
 	    AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG, &mapping, sizeof(mapping))) {
 		return false;
 	}
-	port_on = cmd("port 0x9040, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+	snprintf(msg, sizeof(msg), "port %#x, started", rx->port_id);
+	port_on = cmd(msg, APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
 	return port_on;
 }
 
 static void
 afe_off(void)
 {
-	uint16_t stop[2] = { PORT, 0 };
+	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	uint16_t stop[2] = { rx->port_id, 0 };
 
 	if (port_on) {
-		(void)cmd("port 0x9040, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
+		(void)cmd("RX port stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
 		port_on = false;
+	}
+	if (group_on) {
+		struct {
+			uint16_t group, enable;
+		} __attribute__((packed)) dis = { rx->group_id, 0 };
+		(void)afe_service_param("RX group disable", AFE_MODULE_GROUP_DEVICE,
+		    AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &dis, sizeof(dis));
+		group_on = false;
 	}
 	if (clock_on) {
 		(void)afe_clock(false);
@@ -777,13 +863,15 @@ stream_on(void)
 		uint32_t property;
 		uint32_t low, high, size;
 	} __attribute__((packed)) map = { ASM_SHMEM_4K_POOL, 1, 0, (uint32_t)address, (uint32_t)(address >> 32), PLAY_BYTES };
+	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	uint32_t rate = rx->rate ? rx->rate : RATE;
 	struct {
 		uint16_t flags, mode, endpoint1, endpoint2;
 		uint32_t topology;
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint8_t map[8];
-	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, PORT, 0xffff, ADM_TOPOLOGY_NONE, 2, ADM_BITS, RATE,
+	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, rx->port_id, 0xffff, ADM_TOPOLOGY_NONE, rx->channels, ADM_BITS, rate,
 		                           { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
 	struct {
 		uint32_t matrix, sessions;
@@ -801,7 +889,7 @@ stream_on(void)
 		uint32_t rate;
 		uint16_t is_signed, reserved;
 		uint8_t map[8];
-	} __attribute__((packed)) format = { 20, 2, 16, RATE, 1, 0, { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
+	} __attribute__((packed)) format = { 20, rx->channels, 16, rate, 1, 0, { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
 	uint32_t run[3] = { 0, 0, 0 };
 	struct redwood_apr_answer answer;
 
@@ -812,7 +900,7 @@ stream_on(void)
 	mapped = true;
 	map_handle = answer.words[0];
 	SAY("ASM: %u KB at %#llx are the DSP's handle %#x\n", PLAY_BYTES / 1024, address, map_handle);
-	if (!cmd("ADM: device open v5, playback to 0x9040, no processing, 2 x 24 bits, 48 kHz", APR_SVC_ADM, PORT,
+	if (!cmd("ADM: device open v5, playback", APR_SVC_ADM, rx->port_id,
 	    ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), ADM_CMDRSP_DEVICE_OPEN_V5, &answer)) {
 		return false;
 	}
@@ -1456,7 +1544,11 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_t feeder;
 
 	lck_mtx_lock(&sound_lock);
-	SAY("sound=%u: %s\n", level, level == 1 ? "votes, LPI pins, QUIN TDM clock/group/port only" : level == 2 ?
+	if (!snd_ensure_cfg()) {
+		goto out;
+	}
+	SAY("sound=%u (port %#x clk %#x): %s\n", level, snd_acfg.rx.port_id, snd_acfg.rx.clk_id,
+	    level == 1 ? "votes, TDM pins, RX clock/group/port only" : level == 2 ?
 	    "the port and a stream with a -30 dBFS test tone, amplifiers OFF" : level == 3 ?
 	    "the port, a stream, the guard and the amplifiers: the test tone AUDIBLE" :
 	    "what iOS plays, through the port, a stream, the guard and the amplifiers");
@@ -1504,7 +1596,8 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	lck_mtx_unlock(&sound_lock);
-	SAY("PATH UP: QUIN_TDM_RX_0 0x9040, COPP %u, ASM session 1 running; poke `a tone MS` plays the test tone\n", copp);
+	SAY("PATH UP: RX port %#x, COPP %u, ASM session 1 running; poke `a tone MS` plays the test tone\n",
+	    snd_acfg.rx.port_id, copp);
 	if (level >= 3) {
 		thread_t watcher;
 
@@ -1611,7 +1704,8 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 		for (unsigned ms = 0; ms < 2000 && (voice_applied != amps || (amps != 0 && voice_below_applied != level_below)); ms += 10) {
 			sleep_ms(10);
 		}
-		SAY("voice: %s (watcher; port 0x9040 %s, amplifiers %s)\n", amps ? "held" : "released", port_on ? "running" : "DOWN",
+		SAY("voice: %s (watcher; port %#x %s, amplifiers %s)\n", amps ? "held" : "released",
+		    snd_acfg.rx.port_id, port_on ? "running" : "DOWN",
 		    amps_on ? "on" : amps_held_off ? "held off (poke a off)" : amps_given_up ? "GIVEN UP" : "off");
 		return amps != 0 && port_on;
 	}
@@ -1622,14 +1716,19 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 			lck_mtx_unlock(&sound_lock);
 			return false;
 		}
-		SAY("voice: no speaker path running (sound=%u): the call brings up QUIN_TDM_RX_0 0x9040 itself\n", level);
+		if (!snd_ensure_cfg()) {
+			lck_mtx_unlock(&sound_lock);
+			return false;
+		}
+		SAY("voice: no speaker path running (sound=%u): the call brings up port %#x itself\n",
+		    level, snd_acfg.rx.port_id);
 		PE_parse_boot_argn("sndlpi", &use_lpi, sizeof(use_lpi));
 		(void)vote(LPASS_HW_MACRO_BLOCK, "LPASS_HW_MACRO");
 		(void)vote(LPASS_HW_DCODEC_BLOCK, "LPASS_HW_DCODEC");
 		(void)pins_on();
 		voice_own_port = true;
 		if (!afe_on()) {
-			SAY("voice: port 0x9040 DID NOT START\n");
+			SAY("voice: port %#x DID NOT START\n", snd_acfg.rx.port_id);
 			afe_off();
 			pins_off();
 			devote(LPASS_HW_DCODEC_BLOCK);
@@ -1665,7 +1764,7 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 			devote(LPASS_HW_DCODEC_BLOCK);
 			devote(LPASS_HW_MACRO_BLOCK);
 			voice_own_port = false;
-			SAY("voice: the call's own port 0x9040 is stopped and put back\n");
+			SAY("voice: the call's own port %#x is stopped and put back\n", snd_acfg.rx.port_id);
 		}
 	}
 	voice_applied = amps;

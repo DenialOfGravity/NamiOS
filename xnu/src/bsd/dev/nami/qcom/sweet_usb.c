@@ -56,40 +56,293 @@ extern uint32_t sweet_pm_idle_flags;
 /* DWC3 IRQ INTID loaded from NAMI_IRQ_USB_DWC3 */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
 #include "nami_kpi.h"
 static uint64_t usb_dwc3_pa;
-#define GCC_SIZE                        0x00090000
-#define GCC_USB30_PRIM_BCR              0x0f000
-#define GCC_USB30_PRIM_GDSCR            0x0f004 /* bit 0: SW_COLLAPSE, bit 31: PWR_ON (lito) */
-#define GCC_USB30_PRIM_MASTER_CMD_RCGR  0x0f020 /* CFG +4 = 0x105: GPLL0_OUT_MAIN 600MHz / 3 = 200MHz */
-#define GCC_USB30_PRIM_MOCK_UTMI_CMD_RCGR 0x0f038 /* CFG +4 = 0x001: BI_TCXO 19.2MHz / 1 */
-#define GCC_USB3_PRIM_PHY_PIPE_CBCR     0x0f05c /* BRANCH_HALT_SKIP (clock comes from QMP SS PHY) */
-#define GCC_USB3_PRIM_PHY_AUX_CMD_RCGR  0x0f064 /* CFG +4 = 0x001: BI_TCXO 19.2MHz / 1 */
-#define GCC_QUSB2PHY_PRIM_BCR           0x12000 /* lito HS femto PHY block reset (gcc-lito.c) */
-#define GCC_USB3_PHY_PRIM_BCR           0x50000 /* lito QMP SS PHY block reset */
-#define GCC_USB3_DP_PHY_PRIM_BCR        0x50008 /* lito QMP USB3-DP combo PHY global reset */
-#define QMP_SIZE                        0x00003000
+#define QMP_SIZE                0x00003000
 /* DWC3 stream ID in the apps SMMU loaded from NAMI_STREAM_USB_DWC3 */
 #define CBCR_CLK_OFF            (1u << 31)
-
-static const struct {
-	const char *name;
-	uint32_t    off;
-} usb_cbcr[] = {
-	/* redfin (SM7250, gcc-lito.c halt_reg); index 0 master and 3 cfg-noc-axi gate DWC3 reads.
-	 * (flame/SM8150: sleep 0xf014, utmi 0xf018, cfg-noc 0xf078, aggre 0xf07c, aux 0xf050, clkref 0x8c008) */
-	{ "master", 0x0f010 },
-	{ "sleep", 0x0f018 },
-	{ "utmi", 0x0f01c },
-	{ "cfg-noc-axi", 0x0f07c },
-	{ "aggre-axi", 0x0f080 },
-	{ "phy-aux", 0x0f054 },
-	{ "phy-com-aux", 0x0f058 },
-	{ "clkref", 0x8c010 },
-};
-
 #define DWC3_SIZE               0x0000d000
 #define QUSB2_SIZE              0x00000400
+
+/*
+ * SoC-specific USB GCC / PHY glue descriptor (SYS-15).
+ * Separates Qualcomm GCC clock/reset offsets and QMP PHY init tables from the
+ * standard Synopsys DWC3 gadget core. On unfamiliar SoCs without an entry here,
+ * sweet_usb_probe() uses the warm-attach path when ABL left DWC3 initialized.
+ */
+struct usb_cbcr_desc {
+	const char *name;
+	uint32_t    off;
+};
+
+struct usb_phy_reg {
+	uint16_t off;
+	uint8_t  val;
+};
+
+struct usb_rail {
+	char     res[24];
+	uint32_t mv;
+};
+
+struct usb_soc_glue {
+	const char                 *soc;
+	uint32_t                    gcc_size;
+	uint32_t                    gdscr_off;
+	uint32_t                    usb30_bcr_off;
+	uint32_t                    master_rcgr_off, master_rcgr_cfg;
+	uint32_t                    utmi_rcgr_off, utmi_rcgr_cfg;
+	uint32_t                    phy_aux_rcgr_off, phy_aux_rcgr_cfg;
+	uint32_t                    phy_pipe_cbcr_off;
+	uint32_t                    hsphy_bcr_off;
+	uint32_t                    ssphy_bcr_off;
+	uint32_t                    dpphy_bcr_off;
+	const struct usb_cbcr_desc *cbcrs;
+	unsigned                    ncbcrs;
+	unsigned                    master_idx;
+	unsigned                    cfgnoc_idx;
+	unsigned                    aggre_idx;
+	uint8_t                     spmi_cc_sid;
+	uint16_t                    spmi_cc_reg;
+	const struct usb_phy_reg   *qmp_init_tbl;
+	unsigned                    qmp_init_n;
+};
+
+static const struct usb_cbcr_desc sm7250_usb_cbcr[] = {
+	/* SM7250 (lito, gcc-lito.c halt_reg); index 0 master and 3 cfg-noc-axi gate DWC3 reads. */
+	{ "master",      0x0f010 },
+	{ "sleep",       0x0f018 },
+	{ "utmi",        0x0f01c },
+	{ "cfg-noc-axi", 0x0f07c },
+	{ "aggre-axi",   0x0f080 },
+	{ "phy-aux",     0x0f054 },
+	{ "phy-com-aux", 0x0f058 },
+	{ "clkref",      0x8c010 },
+};
+
+/*
+ * SM7250 (lito) QMP USB3-DP combo PHY cold-boot init table (ssphy@88e8000).
+ * Register sequence from AOSP lito-usb.dtsi + phy-msm-ssusb-qmp.c.
+ */
+static const struct usb_phy_reg sm7250_qmp_init_tbl[] = {
+	{ 0x1010, 0x01 }, { 0x101c, 0x31 }, { 0x1020, 0x01 }, { 0x1024, 0xDE }, { 0x1028, 0x07 }, { 0x1030, 0xDE },
+	{ 0x1034, 0x07 }, { 0x1050, 0x0A }, { 0x1060, 0x20 }, { 0x1074, 0x06 }, { 0x1078, 0x06 }, { 0x107c, 0x16 },
+	{ 0x1080, 0x16 }, { 0x1084, 0x36 }, { 0x1088, 0x36 }, { 0x1094, 0x1A }, { 0x10a4, 0x04 }, { 0x10ac, 0x14 },
+	{ 0x10b0, 0x34 }, { 0x10b4, 0x34 }, { 0x10b8, 0x82 }, { 0x10bc, 0x82 }, { 0x10c4, 0x82 }, { 0x10cc, 0xAB },
+	{ 0x10d0, 0xEA }, { 0x10d4, 0x02 }, { 0x10d8, 0xAB }, { 0x10dc, 0xEA }, { 0x10e0, 0x02 }, { 0x110c, 0x02 },
+	{ 0x1110, 0x24 }, { 0x1118, 0x24 }, { 0x111c, 0x02 }, { 0x1158, 0x01 }, { 0x116c, 0x08 }, { 0x11ac, 0xCA },
+	{ 0x11b0, 0x1E }, { 0x11b4, 0xCA }, { 0x11b8, 0x1E }, { 0x11bc, 0x11 }, { 0x1234, 0x00 }, { 0x1238, 0x00 },
+	{ 0x123c, 0x16 }, { 0x1240, 0x05 }, { 0x1284, 0x55 }, { 0x1288, 0x02 }, { 0x1290, 0x2A }, { 0x1294, 0x3F },
+	{ 0x12a4, 0x12 }, { 0x12e4, 0x20 }, { 0x1414, 0x05 }, { 0x1430, 0x2F }, { 0x1434, 0x7F }, { 0x143c, 0xFF },
+	{ 0x1440, 0x0F }, { 0x1444, 0x99 }, { 0x144c, 0x04 }, { 0x1450, 0x08 }, { 0x1454, 0x05 }, { 0x1458, 0x05 },
+	{ 0x14d4, 0x54 }, { 0x14d8, 0x08 }, { 0x14ec, 0x0F }, { 0x14f0, 0x4A }, { 0x14f4, 0x0A }, { 0x14f8, 0xC0 },
+	{ 0x14fc, 0x00 }, { 0x1510, 0x77 }, { 0x151c, 0x04 }, { 0x1524, 0x0E }, { 0x155c, 0xBF }, { 0x1560, 0xBF },
+	{ 0x1564, 0x3F }, { 0x1568, 0x7F }, { 0x156c, 0x94 }, { 0x1570, 0x5B }, { 0x1574, 0x1B }, { 0x1578, 0xD2 },
+	{ 0x157c, 0x13 }, { 0x1580, 0xA9 }, { 0x15a0, 0x04 }, { 0x15a4, 0x00 }, { 0x1460, 0xA0 }, { 0x15a8, 0x0C },
+	{ 0x14dc, 0x00 }, { 0x15b0, 0x10 }, { 0x1634, 0x00 }, { 0x1638, 0x00 }, { 0x163c, 0x16 }, { 0x1640, 0x05 },
+	{ 0x1684, 0x55 }, { 0x1688, 0x02 }, { 0x1690, 0x2A }, { 0x1694, 0x3F }, { 0x16a4, 0x12 }, { 0x16e4, 0x02 },
+	{ 0x1814, 0x05 }, { 0x1830, 0x2F }, { 0x1834, 0x7F }, { 0x183c, 0xFF }, { 0x1840, 0x0F }, { 0x1844, 0x99 },
+	{ 0x184c, 0x04 }, { 0x1850, 0x08 }, { 0x1854, 0x05 }, { 0x1858, 0x05 }, { 0x18d4, 0x54 }, { 0x18d8, 0x08 },
+	{ 0x18ec, 0x0F }, { 0x18f0, 0x4A }, { 0x18f4, 0x0A }, { 0x18f8, 0xC0 }, { 0x18fc, 0x00 }, { 0x1910, 0x77 },
+	{ 0x191c, 0x04 }, { 0x1924, 0x0E }, { 0x195c, 0xBF }, { 0x1960, 0xBF }, { 0x1964, 0x3F }, { 0x1968, 0x7F },
+	{ 0x196c, 0x94 }, { 0x1970, 0x5B }, { 0x1974, 0x1B }, { 0x1978, 0xD2 }, { 0x197c, 0x13 }, { 0x1980, 0xA9 },
+	{ 0x19a0, 0x04 }, { 0x19a4, 0x00 }, { 0x1860, 0xA0 }, { 0x19a8, 0x0C }, { 0x18dc, 0x00 }, { 0x19b0, 0x10 },
+	{ 0x1cc4, 0xD0 }, { 0x1cc8, 0x07 }, { 0x1ccc, 0x20 }, { 0x1cd8, 0x13 }, { 0x1cdc, 0x21 }, { 0x1d88, 0xAA },
+	{ 0x1db0, 0x0F }, { 0x1dc0, 0x88 }, { 0x1dc4, 0x13 }, { 0x1dd0, 0x0C }, { 0x1ddc, 0x4B }, { 0x1dec, 0x10 },
+	{ 0x1f18, 0xF8 }, { 0x1f38, 0x07 },
+};
+
+static const struct usb_soc_glue usb_soc_glues[] = {
+	{
+		.soc               = "sm7250",
+		.gcc_size          = 0x00090000u,
+		.gdscr_off         = 0x0f004u,
+		.usb30_bcr_off     = 0x0f000u,
+		.master_rcgr_off   = 0x0f020u,
+		.master_rcgr_cfg   = 0x00000105u, /* GPLL0_OUT_MAIN 600MHz / 3 = 200MHz */
+		.utmi_rcgr_off     = 0x0f038u,
+		.utmi_rcgr_cfg     = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_aux_rcgr_off  = 0x0f064u,
+		.phy_aux_rcgr_cfg  = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_pipe_cbcr_off = 0x0f05cu,    /* BRANCH_HALT_SKIP (from QMP SS PHY) */
+		.hsphy_bcr_off     = 0x12000u,    /* GCC_QUSB2PHY_PRIM_BCR */
+		.ssphy_bcr_off     = 0x50000u,    /* GCC_USB3_PHY_PRIM_BCR */
+		.dpphy_bcr_off     = 0x50008u,    /* GCC_USB3_DP_PHY_PRIM_BCR */
+		.cbcrs             = sm7250_usb_cbcr,
+		.ncbcrs            = (unsigned)(sizeof(sm7250_usb_cbcr) / sizeof(sm7250_usb_cbcr[0])),
+		.master_idx        = 0u,
+		.cfgnoc_idx        = 3u,
+		.aggre_idx         = 4u,
+		.spmi_cc_sid       = 2u,          /* PM7250B TYPEC_MISC_STATUS */
+		.spmi_cc_reg       = 0x150bu,
+		.qmp_init_tbl      = sm7250_qmp_init_tbl,
+		.qmp_init_n        = (unsigned)(sizeof(sm7250_qmp_init_tbl) / sizeof(sm7250_qmp_init_tbl[0])),
+	},
+};
+
+static struct {
+	const struct usb_soc_glue *glue;
+	bool                       fdt_probed;
+	bool                       warm_generic;
+	uint64_t                   gdsc_pa;
+	struct usb_rail            hs_rails[4];
+	unsigned                   hs_nrails;
+	struct usb_rail            ss_rail;
+	bool                       has_ss_rail;
+	struct usb_phy_reg         hs_ovr[8];
+	unsigned                   hs_novr;
+} ud_soc;
+
+static uint32_t
+ud_clamp_mv(uint32_t want_mv, uint32_t min_uv, uint32_t max_uv)
+{
+	uint32_t min_mv = min_uv / 1000u;
+	uint32_t max_mv = max_uv / 1000u;
+	if (max_mv == 0) {
+		return want_mv;
+	}
+	if (want_mv < min_mv) {
+		return min_mv;
+	}
+	if (want_mv > max_mv) {
+		return max_mv;
+	}
+	return want_mv;
+}
+
+static void
+ud_add_hs_rail(nami_fdt_node_t phy_node, const char *prop, uint32_t nom_mv, bool check_vdd_lvl)
+{
+	if (ud_soc.hs_nrails >= 4u) {
+		return;
+	}
+	char res[24];
+	uint32_t min_uv = 0, max_uv = 0;
+	if (!nami_fdt_get_regulator(phy_node, prop, res, sizeof(res), &min_uv, &max_uv)) {
+		return;
+	}
+	uint32_t mv = nom_mv;
+	if (check_vdd_lvl) {
+		uint32_t lvl_uv = 0;
+		if ((nami_fdt_get_u32_index(phy_node, "qcom,vdd-voltage-level", 1u, &lvl_uv) ||
+		    nami_fdt_get_u32_index(phy_node, "qcom,vdd-voltage-level", 2u, &lvl_uv)) &&
+		    lvl_uv >= 100000u) {
+			mv = lvl_uv / 1000u;
+		}
+	}
+	mv = ud_clamp_mv(mv, min_uv, max_uv);
+	strlcpy(ud_soc.hs_rails[ud_soc.hs_nrails].res, res, sizeof(ud_soc.hs_rails[0].res));
+	ud_soc.hs_rails[ud_soc.hs_nrails].mv = mv;
+	ud_soc.hs_nrails++;
+}
+
+static void
+ud_probe_soc(void)
+{
+	if (ud_soc.fdt_probed) {
+		return;
+	}
+	ud_soc.fdt_probed = true;
+
+	const char *soc = nami_board_soc();
+	if (soc != NULL && soc[0] != '\0') {
+		for (unsigned i = 0; i < sizeof(usb_soc_glues) / sizeof(usb_soc_glues[0]); i++) {
+			if (strcmp(soc, usb_soc_glues[i].soc) == 0) {
+				ud_soc.glue = &usb_soc_glues[i];
+				break;
+			}
+		}
+	}
+	if (!nami_fdt_available()) {
+		return;
+	}
+
+	/* Locate DWC3 wrapper and child snps,dwc3 nodes. */
+	nami_fdt_node_t wrap = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,dwc-usb3-msm");
+	if (wrap == NAMI_FDT_NODE_INVALID) {
+		wrap = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,dwc3");
+	}
+	nami_fdt_node_t dwc_node = NAMI_FDT_NODE_INVALID;
+	if (wrap != NAMI_FDT_NODE_INVALID) {
+		uint32_t gdsc_ph = 0;
+		if (nami_fdt_get_u32(wrap, "USB3_GDSC-supply", &gdsc_ph)) {
+			nami_fdt_node_t gn = nami_fdt_find_phandle(gdsc_ph);
+			if (gn != NAMI_FDT_NODE_INVALID) {
+				(void)nami_fdt_get_reg(gn, 0u, &ud_soc.gdsc_pa, NULL);
+			}
+		}
+		for (nami_fdt_node_t ch = nami_fdt_first_child(wrap);
+		     ch != NAMI_FDT_NODE_INVALID; ch = nami_fdt_next_sibling(ch)) {
+			if (nami_fdt_node_is_compatible(ch, "snps,dwc3")) {
+				dwc_node = ch;
+				break;
+			}
+		}
+	}
+	if (dwc_node == NAMI_FDT_NODE_INVALID) {
+		dwc_node = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "snps,dwc3");
+	}
+
+	/* Resolve HS PHY and SS PHY nodes via dwc3 usb-phy phandles, then compatible fallback. */
+	nami_fdt_node_t hsphy = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t ssphy = NAMI_FDT_NODE_INVALID;
+	if (dwc_node != NAMI_FDT_NODE_INVALID) {
+		uint32_t ph0 = 0, ph1 = 0;
+		if (nami_fdt_get_u32_index(dwc_node, "usb-phy", 0u, &ph0)) {
+			hsphy = nami_fdt_find_phandle(ph0);
+		}
+		if (nami_fdt_get_u32_index(dwc_node, "usb-phy", 1u, &ph1)) {
+			ssphy = nami_fdt_find_phandle(ph1);
+		}
+	}
+	if (hsphy == NAMI_FDT_NODE_INVALID) {
+		hsphy = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,usb-hsphy-snps-femto");
+	}
+	if (hsphy == NAMI_FDT_NODE_INVALID) {
+		hsphy = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,snps-femto-v2-phy");
+	}
+	if (ssphy == NAMI_FDT_NODE_INVALID) {
+		ssphy = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,usb-ssphy-qmp-dp-combo");
+	}
+
+	if (hsphy != NAMI_FDT_NODE_INVALID) {
+		ud_add_hs_rail(hsphy, "vdd-supply", 880u, true);
+		ud_add_hs_rail(hsphy, "vdda18-supply", 1800u, false);
+		ud_add_hs_rail(hsphy, "vdda33-supply", 3072u, false);
+		if (ud_soc.hs_nrails == 0) {
+			ud_add_hs_rail(hsphy, "vdda-pll-supply", 1800u, false);
+			ud_add_hs_rail(hsphy, "vdda-phy-dpdm-supply", 3072u, false);
+		}
+		uint32_t nseq = nami_fdt_u32_count(hsphy, "qcom,param-override-seq");
+		for (uint32_t i = 0; i + 1u < nseq && ud_soc.hs_novr < 8u; i += 2u) {
+			uint32_t val = 0, off = 0;
+			if (nami_fdt_get_u32_index(hsphy, "qcom,param-override-seq", i, &val) &&
+			    nami_fdt_get_u32_index(hsphy, "qcom,param-override-seq", i + 1u, &off) &&
+			    off < 0x1000u) {
+				ud_soc.hs_ovr[ud_soc.hs_novr].off = (uint16_t)off;
+				ud_soc.hs_ovr[ud_soc.hs_novr].val = (uint8_t)(val & 0xffu);
+				ud_soc.hs_novr++;
+			}
+		}
+	}
+
+	if (ssphy != NAMI_FDT_NODE_INVALID) {
+		char res[24];
+		uint32_t min_uv = 0, max_uv = 0;
+		if (nami_fdt_get_regulator(ssphy, "core-supply", res, sizeof(res), &min_uv, &max_uv) ||
+		    nami_fdt_get_regulator(ssphy, "vdda-phy-supply", res, sizeof(res), &min_uv, &max_uv)) {
+			strlcpy(ud_soc.ss_rail.res, res, sizeof(ud_soc.ss_rail.res));
+			ud_soc.ss_rail.mv = ud_clamp_mv(1200u, min_uv, max_uv);
+			ud_soc.has_ss_rail = true;
+		}
+	}
+
+	printf("SWEET USB: soc=%s glue=%s gdsc_pa=0x%llx hs_rails=%u ss_rail=%s(%u) hs_ovr=%u\n",
+	    soc ? soc : "?", ud_soc.glue ? ud_soc.glue->soc : "none(warm)",
+	    (unsigned long long)ud_soc.gdsc_pa, ud_soc.hs_nrails,
+	    ud_soc.has_ss_rail ? ud_soc.ss_rail.res : "none", ud_soc.ss_rail.mv, ud_soc.hs_novr);
+}
 
 static uint32_t
 usb_rd(vm_offset_t base, uint32_t off)
@@ -141,28 +394,38 @@ ud_cbcr_on(vm_offset_t gcc, const char *name, uint32_t off)
 }
 
 /*
- * SYS-08: Cold/normal-boot USB power-on (when ABL did not run fastboot and left
- * USB30_PRIM GDSC, GCC clocks, and HS PHY powered off). Enables PM8150 L5A/L12A/L2A
- * (lito-usb.dtsi hsphy@88e3000), uncollapses USB30_PRIM GDSC, programs the three
- * GCC USB RCGs, enables branch clocks, and pulses GCC_QUSB2PHY_PRIM_BCR.
+ * Cold/normal-boot USB power-on (when ABL did not run fastboot and left
+ * USB30_PRIM GDSC, GCC clocks, and HS PHY powered off). Enables FDT-discovered
+ * HS PHY rails, uncollapses GDSC, programs GCC USB RCGs, enables branch clocks,
+ * and pulses the HS PHY block reset via the matched SoC glue descriptor.
  */
 static bool
 ud_power_on(vm_offset_t gcc)
 {
-	printf("SWEET USB: cold-boot power-on starting\n");
-	int e5 = sweet_rpmh_vreg_enable("ldoa5", 880);
-	int e12 = sweet_rpmh_vreg_enable("ldoa12", 1800);
-	int e2 = sweet_rpmh_vreg_enable("ldoa2", 3072);
-	printf("SWEET USB: PHY rails ldoa5=%d ldoa12=%d ldoa2=%d\n", e5, e12, e2);
+	const struct usb_soc_glue *g = ud_soc.glue;
+	if (!g) {
+		printf("SWEET USB: cold-boot power-on unavailable (no SoC glue)\n");
+		return false;
+	}
+	if (ud_soc.hs_nrails == 0) {
+		printf("SWEET USB: cold-boot power-on skipped (no HS PHY rails in FDT)\n");
+		return false;
+	}
+	printf("SWEET USB: cold-boot power-on starting (%s)\n", g->soc);
+	for (unsigned i = 0; i < ud_soc.hs_nrails; i++) {
+		int e = sweet_rpmh_vreg_enable(ud_soc.hs_rails[i].res, ud_soc.hs_rails[i].mv);
+		printf("SWEET USB: PHY rail %s %u mV -> %d\n",
+		    ud_soc.hs_rails[i].res, ud_soc.hs_rails[i].mv, e);
+	}
 
-	uint32_t gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
+	uint32_t gdscr = usb_rd(gcc, g->gdscr_off);
 	if (!(gdscr & (1u << 31))) {
-		usb_wr(gcc, GCC_USB30_PRIM_GDSCR, gdscr & ~1u);
+		usb_wr(gcc, g->gdscr_off, gdscr & ~1u);
 		int i;
-		for (i = 0; i < 1000 && !(usb_rd(gcc, GCC_USB30_PRIM_GDSCR) & (1u << 31)); i++) {
+		for (i = 0; i < 1000 && !(usb_rd(gcc, g->gdscr_off) & (1u << 31)); i++) {
 			delay(10);
 		}
-		gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
+		gdscr = usb_rd(gcc, g->gdscr_off);
 		printf("SWEET USB: GDSC usb30_prim 0x%08x (%s after %d0 us)\n",
 		    gdscr, (gdscr & (1u << 31)) ? "on" : "STUCK", i);
 		if (!(gdscr & (1u << 31))) {
@@ -170,40 +433,54 @@ ud_power_on(vm_offset_t gcc)
 		}
 	}
 
-	(void)ud_rcg_set(gcc, "master", GCC_USB30_PRIM_MASTER_CMD_RCGR, 0x00000105u);
-	(void)ud_rcg_set(gcc, "mock-utmi", GCC_USB30_PRIM_MOCK_UTMI_CMD_RCGR, 0x00000001u);
-	(void)ud_rcg_set(gcc, "phy-aux", GCC_USB3_PRIM_PHY_AUX_CMD_RCGR, 0x00000001u);
+	(void)ud_rcg_set(gcc, "master", g->master_rcgr_off, g->master_rcgr_cfg);
+	(void)ud_rcg_set(gcc, "mock-utmi", g->utmi_rcgr_off, g->utmi_rcgr_cfg);
+	(void)ud_rcg_set(gcc, "phy-aux", g->phy_aux_rcgr_off, g->phy_aux_rcgr_cfg);
 
 	/* Enable NoC/AXI clocks first, then core and PHY clocks. */
-	(void)ud_cbcr_on(gcc, "cfg-noc-axi", 0x0f07c);
-	(void)ud_cbcr_on(gcc, "aggre-axi", 0x0f080);
-	for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
-		(void)ud_cbcr_on(gcc, usb_cbcr[i].name, usb_cbcr[i].off);
+	if (g->cfgnoc_idx < g->ncbcrs) {
+		(void)ud_cbcr_on(gcc, g->cbcrs[g->cfgnoc_idx].name, g->cbcrs[g->cfgnoc_idx].off);
+	}
+	if (g->aggre_idx < g->ncbcrs) {
+		(void)ud_cbcr_on(gcc, g->cbcrs[g->aggre_idx].name, g->cbcrs[g->aggre_idx].off);
+	}
+	for (unsigned i = 0; i < g->ncbcrs; i++) {
+		(void)ud_cbcr_on(gcc, g->cbcrs[i].name, g->cbcrs[i].off);
 	}
 
-	/* Pulse HS femto PHY block reset (GCC_QUSB2PHY_PRIM_BCR, 0x12000). */
-	usb_wr(gcc, GCC_QUSB2PHY_PRIM_BCR, 1u);
-	delay(150);
-	usb_wr(gcc, GCC_QUSB2PHY_PRIM_BCR, 0u);
-	delay(100);
+	/* Pulse HS PHY block reset. */
+	if (g->hsphy_bcr_off != 0) {
+		usb_wr(gcc, g->hsphy_bcr_off, 1u);
+		delay(150);
+		usb_wr(gcc, g->hsphy_bcr_off, 0u);
+		delay(100);
+	}
 
-	bool ok = (usb_rd(gcc, GCC_USB30_PRIM_GDSCR) & (1u << 31)) &&
-	    !(usb_rd(gcc, 0x0f010) & CBCR_CLK_OFF) &&
-	    !(usb_rd(gcc, 0x0f07c) & CBCR_CLK_OFF);
+	uint32_t m_off = g->cbcrs[g->master_idx].off;
+	uint32_t c_off = g->cbcrs[g->cfgnoc_idx].off;
+	bool ok = (usb_rd(gcc, g->gdscr_off) & (1u << 31)) &&
+	    !(usb_rd(gcc, m_off) & CBCR_CLK_OFF) &&
+	    !(usb_rd(gcc, c_off) & CBCR_CLK_OFF);
 	printf("SWEET USB: cold-boot power-on %s (GDSC 0x%08x master 0x%08x cfg-noc 0x%08x)\n",
-	    ok ? "ok" : "FAILED", usb_rd(gcc, GCC_USB30_PRIM_GDSCR),
-	    usb_rd(gcc, 0x0f010), usb_rd(gcc, 0x0f07c));
+	    ok ? "ok" : "FAILED", usb_rd(gcc, g->gdscr_off),
+	    usb_rd(gcc, m_off), usb_rd(gcc, c_off));
 	return ok;
 }
 
 static vm_offset_t ud_gcc_base;
 static bool ud_cold_boot;
 
+static bool
+ud_gsnpsid_valid(uint32_t id)
+{
+	uint32_t hi = id >> 16;
+	return hi == 0x5533u || hi == 0x3331u || hi == 0x3332u;
+}
+
 void
 sweet_usb_probe(void)
 {
 	int enabled = 1;
-	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
 	bool clocks_on = true;
 	bool cold_boot = false;
 
@@ -212,26 +489,79 @@ sweet_usb_probe(void)
 	if (!enabled) {
 		return;
 	}
-	uint64_t gcc_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) || !nami_soc_pa(NAMI_PA_USB_DWC3, &usb_dwc3_pa)) {
-		printf("SWEET USB: missing gcc/usb_dwc3 board address, skipping\n");
+	if (!nami_soc_pa(NAMI_PA_USB_DWC3, &usb_dwc3_pa)) {
+		printf("SWEET USB: missing usb_dwc3 board address, skipping\n");
 		return;
 	}
-	vm_offset_t gcc = ml_io_map((vm_offset_t)gcc_pa, GCC_SIZE);
+	ud_probe_soc();
+
+	const struct usb_soc_glue *g = ud_soc.glue;
+	if (g == NULL) {
+		/*
+		 * Unfamiliar SoC warm-attach path: skip SoC-specific GCC/PHY reset
+		 * and attach directly to an ABL-initialized DWC3 controller (fastboot boot).
+		 */
+		if (ud_soc.gdsc_pa != 0) {
+			vm_offset_t gp = ml_io_map((vm_offset_t)(ud_soc.gdsc_pa & ~0xfffULL), 0x1000);
+			if (gp != 0) {
+				uint32_t gdscr = usb_rd(gp, (uint32_t)(ud_soc.gdsc_pa & 0xfffULL));
+				if (!(gdscr & (1u << 31))) {
+					printf("SWEET USB: unfamiliar SoC '%s' and GDSC 0x%08x is off (no cold-boot glue); skipping\n",
+					    nami_board_soc(), gdscr);
+					return;
+				}
+			}
+		}
+		vm_offset_t dwc = ml_io_map((vm_offset_t)usb_dwc3_pa, DWC3_SIZE);
+		if (dwc == 0) {
+			printf("SWEET USB: DWC3 map failed\n");
+			return;
+		}
+		uint32_t id = usb_rd(dwc, 0xc120);
+		if (!ud_gsnpsid_valid(id)) {
+			printf("SWEET USB: unfamiliar SoC '%s' bad DWC3 GSNPSID 0x%08x; skipping\n",
+			    nami_board_soc(), id);
+			return;
+		}
+		bool untouched = usb_rd(dwc, 0xc400) == 0 && usb_rd(dwc, 0xc404) == 0 && usb_rd(dwc, 0xc708) == 0;
+		if (enabled >= 2 && untouched) {
+			printf("SWEET USB: unfamiliar SoC '%s' and ABL left DWC3 uninitialized (no cold-boot glue); skipping\n",
+			    nami_board_soc());
+			return;
+		}
+		ud_soc.warm_generic = true;
+		printf("SWEET USB: unfamiliar SoC '%s' warm-attaching to ABL-initialized DWC3 (GSNPSID 0x%08x)\n",
+		    nami_board_soc(), id);
+		if (enabled >= 2) {
+			sweet_usb_gadget_start(dwc, false);
+		}
+		return;
+	}
+
+	uint64_t gcc_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa)) {
+		printf("SWEET USB: missing gcc board address, skipping\n");
+		return;
+	}
+	vm_offset_t gcc = ml_io_map((vm_offset_t)gcc_pa, g->gcc_size);
 	if (gcc == 0) {
 		printf("SWEET USB: GCC map failed\n");
 		return;
 	}
 	ud_gcc_base = gcc;
-	gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
+	uint32_t gdscr = usb_rd(gcc, g->gdscr_off);
 	printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
-	for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
-		cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
-		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
+	uint32_t cbcr[16];
+	unsigned ncbcr = g->ncbcrs < 16u ? g->ncbcrs : 16u;
+	for (unsigned i = 0; i < ncbcr; i++) {
+		cbcr[i] = usb_rd(gcc, g->cbcrs[i].off);
+		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", g->cbcrs[i].name, cbcr[i],
 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
 	}
 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
-	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+	clocks_on = (gdscr & (1u << 31)) &&
+	    !(cbcr[g->master_idx] & CBCR_CLK_OFF) &&
+	    !(cbcr[g->cfgnoc_idx] & CBCR_CLK_OFF);
 	/*
 	 * USB-02: on a start from the flashed slot ABL leaves the power domain and clocks on but never sets the
 	 * controller or its PHYs up (no event buffer, no events), and endpoint commands then time out. Switch it off
@@ -245,20 +575,20 @@ sweet_usb_probe(void)
 	if ((enabled >= 3 || untouched) && clocks_on) {
 		printf("SWEET USB: %s: collapsing GDSC, gating clocks & resetting QMP PHY for the cold-boot path\n",
 		    untouched ? "ABL did not set the controller up" : "sweetusb=3");
-		usb_wr(gcc, GCC_USB3_PRIM_PHY_PIPE_CBCR, usb_rd(gcc, GCC_USB3_PRIM_PHY_PIPE_CBCR) & ~1u);
-		usb_wr(gcc, GCC_USB3_DP_PHY_PRIM_BCR, 1u);
-		usb_wr(gcc, GCC_USB3_PHY_PRIM_BCR, 1u);
+		usb_wr(gcc, g->phy_pipe_cbcr_off, usb_rd(gcc, g->phy_pipe_cbcr_off) & ~1u);
+		usb_wr(gcc, g->dpphy_bcr_off, 1u);
+		usb_wr(gcc, g->ssphy_bcr_off, 1u);
 		delay(150);
-		usb_wr(gcc, GCC_USB3_PHY_PRIM_BCR, 0u);
-		usb_wr(gcc, GCC_USB3_DP_PHY_PRIM_BCR, 0u);
-		for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
-			usb_wr(gcc, usb_cbcr[i].off, usb_rd(gcc, usb_cbcr[i].off) & ~1u);
+		usb_wr(gcc, g->ssphy_bcr_off, 0u);
+		usb_wr(gcc, g->dpphy_bcr_off, 0u);
+		for (unsigned i = 0; i < ncbcr; i++) {
+			usb_wr(gcc, g->cbcrs[i].off, usb_rd(gcc, g->cbcrs[i].off) & ~1u);
 		}
-		usb_wr(gcc, GCC_USB30_PRIM_GDSCR, usb_rd(gcc, GCC_USB30_PRIM_GDSCR) | 1u);
-		for (int i = 0; i < 1000 && (usb_rd(gcc, GCC_USB30_PRIM_GDSCR) & (1u << 31)); i++) {
+		usb_wr(gcc, g->gdscr_off, usb_rd(gcc, g->gdscr_off) | 1u);
+		for (int i = 0; i < 1000 && (usb_rd(gcc, g->gdscr_off) & (1u << 31)); i++) {
 			delay(10);
 		}
-		printf("SWEET USB: GDSC now 0x%08x\n", usb_rd(gcc, GCC_USB30_PRIM_GDSCR));
+		printf("SWEET USB: GDSC now 0x%08x\n", usb_rd(gcc, g->gdscr_off));
 		clocks_on = false;
 	}
 	if (!clocks_on) {
@@ -285,27 +615,6 @@ sweet_usb_probe(void)
 	if (enabled >= 2) {
 		sweet_usb_gadget_start(dwc, cold_boot);
 	}
-	/*
-	 * flame's HS PHY at 0x088e2000 is a Synopsys femto PHY, not the Redmi's
-	 * QUSB2: its registers differ, so they are not read. ABL's PHY setup
-	 * is used as is (the driver never writes the PHY).
-	 */
-	if (1) {
-		return;
-	}
-	uint64_t qusb2_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_USB_QUSB2, &qusb2_pa)) {
-		return;
-	}
-	vm_offset_t phy = ml_io_map((vm_offset_t)qusb2_pa, QUSB2_SIZE);
-	if (phy == 0) {
-		return;
-	}
-	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
-	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
-	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
-	printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
-	    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
 }
 
 /*
@@ -2189,13 +2498,13 @@ ud_soft_reattach(int mode)
 	dwc_wr(DALEPENA, 0x3);
 	ud_start_setup();
 
-	if (mode >= 3 && ud_gcc_base != 0) {
-		usb_wr(ud_gcc_base, GCC_QUSB2PHY_PRIM_BCR, 1u);
+	if (mode >= 3 && ud_gcc_base != 0 && ud_soc.glue != NULL && ud_soc.glue->hsphy_bcr_off != 0) {
+		usb_wr(ud_gcc_base, ud_soc.glue->hsphy_bcr_off, 1u);
 		delay(150);
-		usb_wr(ud_gcc_base, GCC_QUSB2PHY_PRIM_BCR, 0u);
+		usb_wr(ud_gcc_base, ud_soc.glue->hsphy_bcr_off, 0u);
 		delay(100);
 	}
-	if (mode >= 2) {
+	if (mode >= 2 && !ud_soc.warm_generic) {
 		ud_hsphy_init();
 	}
 	ud_qscratch_vbus_override();
@@ -3279,6 +3588,9 @@ ud_hsphy_dump(vm_offset_t p, const char *when)
 static void
 ud_hsphy_init(void)
 {
+	if (ud_soc.warm_generic) {
+		return;
+	}
 	int doinit = 1;
 	PE_parse_boot_argn("sweethsphy", &doinit, sizeof(doinit));
 	if (!ud.hsphy) {
@@ -3312,9 +3624,10 @@ ud_hsphy_init(void)
 	hp_rmw(p, HP_UTMI_CTRL5, 1u << 1, 0);           /* POR release */
 	hp_rmw(p, HP_CTRL2, 1u << 3, 0);
 	hp_rmw(p, HP_CFG0, 1u << 1, 0);
-	/* redfin DT qcom,param-override-seq <0xC7 0x6C 0xCC 0x70> (lito-redfin-usb.dtsi) */
-	hp_rmw(p, 0x6c, 0xff, 0xc7);
-	hp_rmw(p, 0x70, 0xff, 0xcc);
+	/* Apply board-specific DT qcom,param-override-seq (val, reg_off) pairs when present. */
+	for (unsigned i = 0; i < ud_soc.hs_novr; i++) {
+		hp_rmw(p, ud_soc.hs_ovr[i].off, 0xffu, ud_soc.hs_ovr[i].val);
+	}
 	delay(1000);
 	ud_hsphy_dump(p, "after init");
 }
@@ -3375,54 +3688,22 @@ ud_qusb2_init(void)
 	return 1;
 }
 
-/*
- * SYS-10: SM7250 (lito/redfin) QMP USB3-DP combo PHY cold-boot init (ssphy@88e8000).
- * Register table generated directly from AOSP lito-usb.dtsi + qcom,lito-qmp-usb3.h;
- * init sequence follows AOSP phy-msm-ssusb-qmp.c (msm_ssphy_qmp_init).
- */
-static const struct { uint16_t off; uint8_t val; } ud_qmp_init_tbl[] = {
-	{ 0x1010, 0x01 }, { 0x101c, 0x31 }, { 0x1020, 0x01 }, { 0x1024, 0xDE }, { 0x1028, 0x07 }, { 0x1030, 0xDE },
-	{ 0x1034, 0x07 }, { 0x1050, 0x0A }, { 0x1060, 0x20 }, { 0x1074, 0x06 }, { 0x1078, 0x06 }, { 0x107c, 0x16 },
-	{ 0x1080, 0x16 }, { 0x1084, 0x36 }, { 0x1088, 0x36 }, { 0x1094, 0x1A }, { 0x10a4, 0x04 }, { 0x10ac, 0x14 },
-	{ 0x10b0, 0x34 }, { 0x10b4, 0x34 }, { 0x10b8, 0x82 }, { 0x10bc, 0x82 }, { 0x10c4, 0x82 }, { 0x10cc, 0xAB },
-	{ 0x10d0, 0xEA }, { 0x10d4, 0x02 }, { 0x10d8, 0xAB }, { 0x10dc, 0xEA }, { 0x10e0, 0x02 }, { 0x110c, 0x02 },
-	{ 0x1110, 0x24 }, { 0x1118, 0x24 }, { 0x111c, 0x02 }, { 0x1158, 0x01 }, { 0x116c, 0x08 }, { 0x11ac, 0xCA },
-	{ 0x11b0, 0x1E }, { 0x11b4, 0xCA }, { 0x11b8, 0x1E }, { 0x11bc, 0x11 }, { 0x1234, 0x00 }, { 0x1238, 0x00 },
-	{ 0x123c, 0x16 }, { 0x1240, 0x05 }, { 0x1284, 0x55 }, { 0x1288, 0x02 }, { 0x1290, 0x2A }, { 0x1294, 0x3F },
-	{ 0x12a4, 0x12 }, { 0x12e4, 0x20 }, { 0x1414, 0x05 }, { 0x1430, 0x2F }, { 0x1434, 0x7F }, { 0x143c, 0xFF },
-	{ 0x1440, 0x0F }, { 0x1444, 0x99 }, { 0x144c, 0x04 }, { 0x1450, 0x08 }, { 0x1454, 0x05 }, { 0x1458, 0x05 },
-	{ 0x14d4, 0x54 }, { 0x14d8, 0x08 }, { 0x14ec, 0x0F }, { 0x14f0, 0x4A }, { 0x14f4, 0x0A }, { 0x14f8, 0xC0 },
-	{ 0x14fc, 0x00 }, { 0x1510, 0x77 }, { 0x151c, 0x04 }, { 0x1524, 0x0E }, { 0x155c, 0xBF }, { 0x1560, 0xBF },
-	{ 0x1564, 0x3F }, { 0x1568, 0x7F }, { 0x156c, 0x94 }, { 0x1570, 0x5B }, { 0x1574, 0x1B }, { 0x1578, 0xD2 },
-	{ 0x157c, 0x13 }, { 0x1580, 0xA9 }, { 0x15a0, 0x04 }, { 0x15a4, 0x00 }, { 0x1460, 0xA0 }, { 0x15a8, 0x0C },
-	{ 0x14dc, 0x00 }, { 0x15b0, 0x10 }, { 0x1634, 0x00 }, { 0x1638, 0x00 }, { 0x163c, 0x16 }, { 0x1640, 0x05 },
-	{ 0x1684, 0x55 }, { 0x1688, 0x02 }, { 0x1690, 0x2A }, { 0x1694, 0x3F }, { 0x16a4, 0x12 }, { 0x16e4, 0x02 },
-	{ 0x1814, 0x05 }, { 0x1830, 0x2F }, { 0x1834, 0x7F }, { 0x183c, 0xFF }, { 0x1840, 0x0F }, { 0x1844, 0x99 },
-	{ 0x184c, 0x04 }, { 0x1850, 0x08 }, { 0x1854, 0x05 }, { 0x1858, 0x05 }, { 0x18d4, 0x54 }, { 0x18d8, 0x08 },
-	{ 0x18ec, 0x0F }, { 0x18f0, 0x4A }, { 0x18f4, 0x0A }, { 0x18f8, 0xC0 }, { 0x18fc, 0x00 }, { 0x1910, 0x77 },
-	{ 0x191c, 0x04 }, { 0x1924, 0x0E }, { 0x195c, 0xBF }, { 0x1960, 0xBF }, { 0x1964, 0x3F }, { 0x1968, 0x7F },
-	{ 0x196c, 0x94 }, { 0x1970, 0x5B }, { 0x1974, 0x1B }, { 0x1978, 0xD2 }, { 0x197c, 0x13 }, { 0x1980, 0xA9 },
-	{ 0x19a0, 0x04 }, { 0x19a4, 0x00 }, { 0x1860, 0xA0 }, { 0x19a8, 0x0C }, { 0x18dc, 0x00 }, { 0x19b0, 0x10 },
-	{ 0x1cc4, 0xD0 }, { 0x1cc8, 0x07 }, { 0x1ccc, 0x20 }, { 0x1cd8, 0x13 }, { 0x1cdc, 0x21 }, { 0x1d88, 0xAA },
-	{ 0x1db0, 0x0F }, { 0x1dc0, 0x88 }, { 0x1dc4, 0x13 }, { 0x1dd0, 0x0C }, { 0x1ddc, 0x4B }, { 0x1dec, 0x10 },
-	{ 0x1f18, 0xF8 }, { 0x1f38, 0x07 },
-};
-
 static bool
 ud_qmp_init(void)
 {
-	if (!ud_gcc_base) {
+	const struct usb_soc_glue *g = ud_soc.glue;
+	if (!ud_gcc_base || !g || !g->qmp_init_tbl || g->qmp_init_n == 0 || !ud_soc.has_ss_rail) {
 		return false;
 	}
-	int e9 = sweet_rpmh_vreg_enable("ldoa9", 1200);
+	int ess = sweet_rpmh_vreg_enable(ud_soc.ss_rail.res, ud_soc.ss_rail.mv);
 	/* Pulse QMP DP+USB3 global and USB3 PHY block resets, then enable PIPE clock branch. */
-	usb_wr(ud_gcc_base, GCC_USB3_DP_PHY_PRIM_BCR, 1u);
-	usb_wr(ud_gcc_base, GCC_USB3_PHY_PRIM_BCR, 1u);
+	usb_wr(ud_gcc_base, g->dpphy_bcr_off, 1u);
+	usb_wr(ud_gcc_base, g->ssphy_bcr_off, 1u);
 	delay(150);
-	usb_wr(ud_gcc_base, GCC_USB3_PHY_PRIM_BCR, 0u);
-	usb_wr(ud_gcc_base, GCC_USB3_DP_PHY_PRIM_BCR, 0u);
+	usb_wr(ud_gcc_base, g->ssphy_bcr_off, 0u);
+	usb_wr(ud_gcc_base, g->dpphy_bcr_off, 0u);
 	delay(100);
-	usb_wr(ud_gcc_base, GCC_USB3_PRIM_PHY_PIPE_CBCR, usb_rd(ud_gcc_base, GCC_USB3_PRIM_PHY_PIPE_CBCR) | 1u);
+	usb_wr(ud_gcc_base, g->phy_pipe_cbcr_off, usb_rd(ud_gcc_base, g->phy_pipe_cbcr_off) | 1u);
 
 	if (!ud.qmp) {
 		uint64_t qmp_pa = 0;
@@ -3435,10 +3716,10 @@ ud_qmp_init(void)
 	if (!ud.qmp) {
 		return false;
 	}
-	/* Read PM7250B TYPEC_MISC_STATUS (0x150b) bit 0: CC2(1)->0x02 (LANE_A), CC1(0)->0x03 (LANE_B). */
+	/* Read Type-C CC orientation from PMIC when configured in SoC glue (bit 0: CC2->0x02, CC1->0x03). */
 	uint8_t misc = 1; /* default CC2 if SPMI unavailable */
-	if (sweet_spmi_init() == 0) {
-		(void)sweet_spmi_read(2, 0x150b, &misc);
+	if (g->spmi_cc_reg != 0 && sweet_spmi_init() == 0) {
+		(void)sweet_spmi_read(g->spmi_cc_sid, g->spmi_cc_reg, &misc);
 	}
 	uint32_t typec_ctrl = (misc & 1u) ? 0x02u : 0x03u;
 
@@ -3452,8 +3733,8 @@ ud_qmp_init(void)
 	usb_wr(ud.qmp, 0x1c40, 0x01); /* USB3_DP_PCS_POWER_DOWN_CONTROL: power up USB3 PCS */
 	usb_wr(ud.qmp, 0x1c8c, 0x01); /* USB3_DP_PCS_CLAMP_ENABLE: de-assert clamp */
 
-	for (unsigned i = 0; i < sizeof(ud_qmp_init_tbl) / sizeof(ud_qmp_init_tbl[0]); i++) {
-		usb_wr(ud.qmp, ud_qmp_init_tbl[i].off, ud_qmp_init_tbl[i].val);
+	for (unsigned i = 0; i < g->qmp_init_n; i++) {
+		usb_wr(ud.qmp, g->qmp_init_tbl[i].off, g->qmp_init_tbl[i].val);
 	}
 	delay(20);
 	usb_wr(ud.qmp, 0x1c00, 0x00); /* USB3_DP_PCS_SW_RESET */
@@ -3469,8 +3750,8 @@ ud_qmp_init(void)
 		delay(10);
 	}
 	bool ok = ((st & 0x40u) == 0);
-	printf("SWEET USB: QMP SS PHY init %s after %d0 us (ldoa9=%d cc=%s typec_ctrl=0x%02x pcs_st1=0x%02x)\n",
-	    ok ? "ok" : "TIMEOUT", i, e9, (misc & 1u) ? "CC2" : "CC1", typec_ctrl, st & 0xffu);
+	printf("SWEET USB: QMP SS PHY init %s after %d0 us (%s=%d cc=%s typec_ctrl=0x%02x pcs_st1=0x%02x)\n",
+	    ok ? "ok" : "TIMEOUT", i, ud_soc.ss_rail.res, ess, (misc & 1u) ? "CC2" : "CC1", typec_ctrl, st & 0xffu);
 	return ok;
 }
 
@@ -3674,7 +3955,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	printf("SWEET USB: step start setup\n");
 	ud_start_setup();
 	printf("SWEET USB: step qscratch\n");
-	if (!cold_boot && !ud_qusb2_init()) {
+	if (!cold_boot && !ud_soc.warm_generic && !ud_qusb2_init()) {
 		ud_hsphy_init();
 	}
 	ud_qscratch_vbus_override();

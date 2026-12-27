@@ -188,6 +188,25 @@ bool nami_geni_se_wait(vm_offset_t se_va, uint32_t off, uint32_t mask, bool set,
 void nami_geni_se_cancel_abort_m(vm_offset_t se_va);
 void nami_geni_se_cancel_abort_s(vm_offset_t se_va);
 
+/* ---- Interrupt-driven UART binding (SYS-15) ---- */
+struct nami_geni_uart_ops {
+	int      (*open)(void);
+	void     (*close)(void);
+	int      (*set_baud)(uint32_t baud);
+	int      (*set_os)(uint32_t os);
+	void     (*set_flow)(bool on);
+	int      (*drain)(uint32_t ms);
+	void     (*flush)(void);
+	int      (*read)(uint8_t *buf, unsigned cap, unsigned *n, unsigned ms, bool nonblock);
+	int      (*write)(const uint8_t *buf, unsigned n);
+	uint32_t (*get_os)(void);
+	uint32_t (*get_baud)(void);
+	int      (*read_sw_ctrl)(void);
+};
+
+int nami_geni_uart_register(nami_pa_id_t se_id, const struct nami_geni_uart_ops *ops);
+const struct nami_geni_uart_ops *nami_geni_uart_get(nami_pa_id_t se_id);
+
 #ifdef __cplusplus
 }
 #endif

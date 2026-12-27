@@ -154,7 +154,9 @@ parse_dec_u32(const char **sp, bool *ok)
 /* ---- MMIO & DMA Pool Mapping ---- */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
 static uint64_t wl_smmu_pa, wl_wlan_pa, wl_pool_pa, wl_msa_pa;
+static uint32_t wl_msa_size = 0x00200000U;
 #define SMMU_PA         wl_smmu_pa
 #define SMMU_SIZE       0x00100000U
 /* WLAN stream ID and mask loaded from NAMI_STREAM_WLAN */
@@ -560,16 +562,106 @@ smmu_stream_identity(uint32_t sid, uint32_t smask, const char *label)
 	return ok ? 0 : -1;
 }
 
-/* ---- WCN3990 RPMh power rails + QDSS clock ---- */
+/* ---- WCN399x FDT regulator + MSA discovery & RPMh power-up (SYS-15) ---- */
+
+static struct sw_rail sw_fdt_rails[8];
+static uint32_t sw_fdt_nrails = 0;
+static bool sw_fdt_probed = false;
+
+static uint32_t
+wlan_clamp_mv(uint32_t want_mv, uint32_t min_uv, uint32_t max_uv)
+{
+	uint32_t min_mv = min_uv / 1000u;
+	uint32_t max_mv = max_uv / 1000u;
+	if (max_mv == 0) {
+		return want_mv;
+	}
+	if (want_mv < min_mv) {
+		return min_mv;
+	}
+	if (want_mv > max_mv) {
+		return max_mv;
+	}
+	return want_mv;
+}
+
+static void
+wlan_add_fdt_rail(nami_fdt_node_t n, const char *prop, const char *alt_prop,
+    const char *cfg_prop, uint32_t nom_mv, bool allow_zero_cfg)
+{
+	if (sw_fdt_nrails >= 8u) {
+		return;
+	}
+	char res[16];
+	uint32_t min_uv = 0, max_uv = 0;
+	if (!nami_fdt_get_regulator(n, prop, res, sizeof(res), &min_uv, &max_uv)) {
+		if (alt_prop == NULL ||
+		    !nami_fdt_get_regulator(n, alt_prop, res, sizeof(res), &min_uv, &max_uv)) {
+			return;
+		}
+	}
+	uint32_t mv = nom_mv;
+	if (cfg_prop != NULL) {
+		uint32_t c0 = 0, c1 = 0;
+		bool has0 = nami_fdt_get_u32_index(n, cfg_prop, 0u, &c0);
+		bool has1 = nami_fdt_get_u32_index(n, cfg_prop, 1u, &c1);
+		if (allow_zero_cfg && has0 && has1 && c0 == 0 && c1 == 0) {
+			mv = 0;
+		} else if (has1 && c1 >= 100000u) {
+			mv = c1 / 1000u;
+		} else if (has0 && c0 >= 100000u) {
+			mv = c0 / 1000u;
+		}
+	}
+	if (mv != 0) {
+		mv = wlan_clamp_mv(mv, min_uv, max_uv);
+	}
+	strlcpy(sw_fdt_rails[sw_fdt_nrails].res, res, sizeof(sw_fdt_rails[0].res));
+	sw_fdt_rails[sw_fdt_nrails].mv = mv;
+	sw_fdt_nrails++;
+}
+
+static void
+wlan_probe_fdt(void)
+{
+	if (sw_fdt_probed) {
+		return;
+	}
+	sw_fdt_probed = true;
+	if (!nami_fdt_available()) {
+		return;
+	}
+	nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,icnss");
+	if (n == NAMI_FDT_NODE_INVALID) {
+		n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,wcn3990-wifi");
+	}
+	if (n == NAMI_FDT_NODE_INVALID) {
+		return;
+	}
+	uint64_t msa_pa = 0, msa_sz = 0;
+	if ((nami_fdt_get_memory_region(n, "qcom,wlan-msa-fixed-region", 0u, &msa_pa, &msa_sz) ||
+	    nami_fdt_get_memory_region(n, "memory-region", 0u, &msa_pa, &msa_sz)) &&
+	    msa_sz >= 0x100000ULL && msa_sz <= 0x1000000ULL) {
+		wl_msa_size = (uint32_t)msa_sz;
+	}
+	wlan_add_fdt_rail(n, "vdd-cx-mx-supply", "vdd-0.8-cx-mx-supply", "qcom,vdd-cx-mx-config", 0u, true);
+	wlan_add_fdt_rail(n, "vdd-1.8-xo-supply", NULL, "qcom,vdd-1.8-xo-config", 1800u, false);
+	wlan_add_fdt_rail(n, "vdd-1.3-rfa-supply", NULL, "qcom,vdd-1.3-rfa-config", 1304u, false);
+	wlan_add_fdt_rail(n, "vdd-3.3-ch1-supply", NULL, "qcom,vdd-3.3-ch1-config", 3312u, false);
+	wlan_add_fdt_rail(n, "vdd-3.3-ch0-supply", NULL, "qcom,vdd-3.3-ch0-config", 3312u, false);
+	WLOG("fdt: discovered %u WCN399x rails, msa_size=%#x", sw_fdt_nrails, wl_msa_size);
+}
 
 static int
 wlan_power_up(void)
 {
-	static const struct sw_rail def_rails[5] = {
-		{ "ldoa1", 0 }, { "ldoa14", 1800 }, { "ldoc2", 1304 }, { "ldoc11", 3312 }, { "ldoc10", 3312 },
-	};
-	const struct sw_rail *rails = sw_cfg_nrails ? sw_cfg_rails : def_rails;
-	uint32_t n = sw_cfg_nrails ? sw_cfg_nrails : 5;
+	wlan_probe_fdt();
+	const struct sw_rail *rails = sw_cfg_nrails ? sw_cfg_rails : sw_fdt_rails;
+	uint32_t n = sw_cfg_nrails ? sw_cfg_nrails : sw_fdt_nrails;
+	if (n == 0) {
+		WLOG("power: no WCN399x regulators found in FDT or wlan-rails.conf; declining");
+		return ENODEV;
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t off[3] = { 0, 8, 4 };
 		uint32_t val[3] = { rails[i].mv, 7, 1 };
@@ -587,7 +679,7 @@ wlan_power_up(void)
 	if (sweet_qmp_send("{class: clock, res: qdss, val: 1}") != 0) {
 		WLOG("power: qdss qmp note: non-fatal fail (continuing)");
 	}
-	WLOG("power: %u rails on", n);
+	WLOG("power: %u rails on (%s)", n, sw_cfg_nrails ? "conf" : "fdt");
 	return 0;
 }
 
@@ -847,8 +939,9 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 
 #define WLFW_CLIENT_ID      0x4b4e454cU
 #define MSA_PA              wl_msa_pa
-#define MSA_SIZE            0x00200000U
-#define BDF_PATH            "/private/var/local/fw/modem/bdwlan-redfin.bin"
+#define MSA_SIZE            wl_msa_size
+#define BDF_DIR             "/private/var/local/fw/modem"
+#define BDF_DEFAULT_NAME    "bdwlan.bin"
 
 static LCK_GRP_DECLARE(sw_grp, "sweet_wlan");
 static LCK_MTX_DECLARE(sw_q_lock, &sw_grp);
@@ -1186,12 +1279,40 @@ static const uint16_t wlfw_shadow[12][2] = {
 static int
 wlfw_bdf_download(void)
 {
+	char bdf_path[160];
 	size_t len = 0;
-	uint8_t *bdf = sw_vfs_read(BDF_PATH, &len, 256U * 1024U);
+	uint8_t *bdf = NULL;
+
+	/*
+	 * SYS-15: Read board-data filename from /chosen/nami-board ([firmware].wlan_board_data),
+	 * falling back to bdwlan-<codename>.bin (for older ADTs) and finally bdwlan.bin.
+	 */
+	const char *board_bdf = nami_board_wlan_bdf();
+	if (board_bdf != NULL && board_bdf[0] != '\0') {
+		if (board_bdf[0] == '/') {
+			strlcpy(bdf_path, board_bdf, sizeof(bdf_path));
+		} else {
+			snprintf(bdf_path, sizeof(bdf_path), "%s/%s", BDF_DIR, board_bdf);
+		}
+		bdf = sw_vfs_read(bdf_path, &len, 256U * 1024U);
+	}
 	if (!bdf) {
-		WLOG("wlfw: missing %s", BDF_PATH);
+		const char *codename = nami_board_codename();
+		if (codename != NULL && codename[0] != '\0') {
+			snprintf(bdf_path, sizeof(bdf_path), "%s/bdwlan-%s.bin", BDF_DIR, codename);
+			bdf = sw_vfs_read(bdf_path, &len, 256U * 1024U);
+		}
+	}
+	if (!bdf) {
+		snprintf(bdf_path, sizeof(bdf_path), "%s/%s", BDF_DIR, BDF_DEFAULT_NAME);
+		bdf = sw_vfs_read(bdf_path, &len, 256U * 1024U);
+	}
+	if (!bdf) {
+		WLOG("wlfw: missing BDF (board=%s, fallback=%s/%s)",
+		    (board_bdf && board_bdf[0]) ? board_bdf : "none", BDF_DIR, BDF_DEFAULT_NAME);
 		return -1;
 	}
+	WLOG("wlfw: loading BDF %s (%zu bytes)", bdf_path, len);
 	uint32_t seg = 0;
 	int rc = 0;
 	struct qmi_buf *q = kalloc_data(sizeof(*q), Z_WAITOK);

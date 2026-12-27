@@ -59,7 +59,6 @@ extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
-extern int sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high);
 int sweet_mic_cmd(uint32_t seconds);
 void sweet_mic_status(void);
 
@@ -80,239 +79,104 @@ now_us(void)
 	return ns / 1000;
 }
 
-/* ---- QUPv3 SE7 I2C master & TLMM pins via shared nami_geni / nami_tlmm (SYS-14) ---- */
+/* ---- Board audio descriptor, external codec ops, and TX TDM pins (SYS-15) ---- */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_audio.h"
 #include "nami_tlmm.h"
-#include "nami_geni.h"
 #include "nami_kpi.h"
-#define CODEC_ADDR              0x57
-#define MIC_PIN_RESET           91u
-#define MIC_PIN_TDM_FIRST       49u
 
-static struct nami_geni_bus *mic_se7;
-
-static bool
-mic_bus_init(void)
-{
-	if (!mic_se7) {
-		mic_se7 = nami_geni_i2c_open_se(NAMI_PA_MIC_SE, 100u, true);
-	}
-	return nami_geni_bus_ready(mic_se7);
-}
-
-/* ---- the codec: 32-bit addresses and values, big-endian ---------------------------------------------------------- */
-
-#define RT_MAP                  0x18000000u     /* RT5514_DSP_MAPPING: the logical registers' window */
-#define RT_I2S_CTRL1            0x2010u
-#define RT_DIG_SOURCE_CTRL      0x20a4u
-#define RT_PLL_SOURCE_CTRL      0x2100u
-#define RT_CLK_CTRL1            0x2104u
-#define RT_CLK_CTRL2            0x2108u
-#define RT_DOWNFILTER0_CTRL1    0x2190u
-#define RT_DOWNFILTER0_CTRL2    0x2194u
-#define RT_DOWNFILTER1_CTRL1    0x21a0u
-#define RT_DOWNFILTER1_CTRL2    0x21a4u
-#define RT_PWR_ANA2             0x2008u
-#define RT_ANA_CTRL_PLL2_1      0x2250u
-#define RT_ANA_CTRL_PLL2_2      0x2254u
-#define RT_ANA_CTRL_PLL1_1      0x2260u
-#define RT_ANA_CTRL_PLL1_2      0x2264u
-#define RT_VENDOR_ID1           0x2ff0u
-#define RT_VENDOR_ID2           0x2ff4u
-#define RT_DEVICE_ID            0x10ec5514u
-#define RT_AD_AD_MUTE           (1u << 7)
-
-static bool codec_found, codec_p;               /* codec_p: VENDOR_ID1 0x80, the rt5514p (PLL2) */
-static uint32_t mic_gain = 23;                   /* "ADC1 Capture Volume" (0.75 dB steps from -17.25 dB) */
-static uint32_t gain_applied = 23;               /* 1086: what the codec has now */
-static volatile int voice_gain_db;               /* 1086: kern.sweet_voice_gain_tx (redwood_mic_voice_gain()) */
-
-static int
-rt_raw_read(uint32_t reg, uint32_t *val)
-{
-	uint8_t tx[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg }, rx[4] = { 0 };
-	int err = nami_geni_i2c_xfer(mic_se7, CODEC_ADDR, tx, 4, rx, 4);
-
-	if (!err) {
-		*val = (uint32_t)rx[0] << 24 | (uint32_t)rx[1] << 16 | (uint32_t)rx[2] << 8 | rx[3];
-	}
-	return err;
-}
-
-static int
-rt_raw_write(uint32_t reg, uint32_t val)
-{
-	uint8_t tx[8] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg,
-		          (uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val };
-	int err = nami_geni_i2c_xfer(mic_se7, CODEC_ADDR, tx, 8, NULL, 0);
-
-	if (err) {
-		SAY("codec write %#x <- %#x FAILED (%d)\n", reg, val, err);
-	}
-	return err;
-}
-
-static int
-rt_bits(uint32_t reg, uint32_t mask, uint32_t val)
-{
-	uint32_t old = 0;
-	int err = rt_raw_read(RT_MAP | reg, &old);
-
-	return err ? err : rt_raw_write(RT_MAP | reg, (old & ~mask) | (val & mask));
-}
-
-static const uint32_t rt5514p_i2c_patch[][2] = {
-	{ 0xfafafafa, 0x00000001 }, { 0x18002000, 0x000010ec }, { 0x18002004, 0x00808f81 }, { 0x18002008, 0x00770000 },
-	{ 0x18002f08, 0x00000006 }, { 0x18002f10, 0x00000000 }, { 0x18002f10, 0x00000001 }, { 0xfafafafa, 0x00000000 },
-	{ 0x18001104, 0x00000007 }, { 0x18001108, 0x00000000 }, { 0x1800110c, 0x00000000 }, { 0x18001100, 0x0000031f },
-	{ 0x18002000, 0x000010ec },
-};
-static const uint32_t rt5514_i2c_patch[][2] = {
-	{ 0x1800101c, 0x00000000 }, { 0x18001100, 0x0000031f }, { 0x18001104, 0x00000007 }, { 0x18001108, 0x00000000 },
-	{ 0x1800110c, 0x00000000 }, { 0x18001110, 0x00000000 }, { 0x18001114, 0x00000001 }, { 0x18001118, 0x00000000 },
-	{ 0x18002f08, 0x00000006 }, { 0x18002f00, 0x00055149 }, { 0x18002f00, 0x0005514b }, { 0x18002f00, 0x00055149 },
-	{ 0xfafafafa, 0x00000001 }, { 0x18002f10, 0x00000001 }, { 0x18002f10, 0x00000000 }, { 0x18002f10, 0x00000001 },
-	{ 0xfafafafa, 0x00000001 }, { 0x18002000, 0x000010ec }, { 0xfafafafa, 0x00000000 }, { 0x18001044, 0x00000000 },
-};
-/* rt5514_patch (logical registers) */
-static const uint32_t rt5514_regs_patch[][2] = {
-	{ 0x2070, 0x00000040 }, { 0x2104, 0x380200c1 }, { 0x20ac, 0x44000eee }, { 0x2200, 0x00028704 }, { 0x2224, 0x00000800 },
-	{ 0x2180, 0x00000003 }, { 0x2190, 0x0002042f }, { 0x2194, 0x0002042f }, { 0x2198, 0x10000342 }, { 0x21a0, 0x0002042f },
-	{ 0x21a4, 0x0002042f }, { 0x21a8, 0x10000342 },
-};
+static struct nami_audio_cfg mic_acfg;
+static bool mic_acfg_ok;
+static uint32_t mic_gain = 23;                   /* ADC capture volume (0..63) */
+static uint32_t gain_applied = 23;               /* what the external codec has now */
+static volatile int voice_gain_db;               /* 1086: nami.audio.voice_gain_tx (redwood_mic_voice_gain()) */
 
 static bool
-gpio91(bool high)
+mic_ensure_cfg(void)
 {
-	return nami_gpio_cfg(MIC_PIN_RESET, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, high);
-}
-
-/* Once: the bus, the supply, a reset pulse, the probe, the two patches and the static configuration. */
-static bool
-codec_init(void)
-{
-	uint32_t id2 = 0, id1 = 0;
-	int err;
-
-	if (codec_found) {
+	if (mic_acfg_ok) {
 		return true;
 	}
-	if (!mic_bus_init()) {
+	if (!nami_board_audio_cfg(&mic_acfg) || mic_acfg.tx.port_id == 0 || mic_acfg.tx.rate == 0) {
+		SAY("missing [audio] TX board config, skipping\n");
 		return false;
 	}
-	(void)sweet_audio_pmic_gpio(2, 0xc5, 1);        /* "Audio LDO Mic1" (needs sndgpio=1) */
-	SAY("codec reset: TLMM 91 low, then high\n");
-	if (!gpio91(false)) {
-		return false;
-	}
-	sleep_ms(10);
-	(void)gpio91(true);
-	sleep_ms(20);
-	err = rt_raw_read(RT_MAP | RT_VENDOR_ID2, &id2);
-	if (err || id2 != RT_DEVICE_ID) {
-		err = rt_raw_read(RT_MAP | RT_VENDOR_ID2, &id2);       /* (the driver gives it a second try) */
-	}
-	(void)rt_raw_read(RT_MAP | RT_VENDOR_ID1, &id1);
-	SAY("codec at 0x57: VENDOR_ID2 %#x VENDOR_ID1 %#x (err %d, SE irq %#x)\n", id2, id1, err,
-	    nami_geni_bus_last_irq(mic_se7));
-	if (err || id2 != RT_DEVICE_ID) {
-		SAY("NO ALC5513 (rt5514) ANSWERS at 0x57\n");
-		return false;
-	}
-	codec_p = id1 == 0x80;
-	if (codec_p) {
-		for (unsigned i = 0; i < sizeof(rt5514p_i2c_patch) / sizeof(rt5514p_i2c_patch[0]) && !err; i++) {
-			err = rt_raw_write(rt5514p_i2c_patch[i][0], rt5514p_i2c_patch[i][1]);
-		}
-	} else {
-		for (unsigned i = 0; i < sizeof(rt5514_i2c_patch) / sizeof(rt5514_i2c_patch[0]) && !err; i++) {
-			err = rt_raw_write(rt5514_i2c_patch[i][0], rt5514_i2c_patch[i][1]);
-		}
-	}
-	for (unsigned i = 0; i < sizeof(rt5514_regs_patch) / sizeof(rt5514_regs_patch[0]) && !err; i++) {
-		err = rt_raw_write(RT_MAP | rt5514_regs_patch[i][0], rt5514_regs_patch[i][1]);
-	}
-	/* the DAI: DSP_A NB/NF; TDM, 8 slots of 32 bits both ways; 16-bit words */
-	err = err || rt_bits(RT_I2S_CTRL1, (7u << 16) | (1u << 25) | (1u << 26), 2u << 16) ||
-	    rt_bits(RT_I2S_CTRL1, (1u << 28) | (3u << 10) | (3u << 6) | (3u << 8) | (3u << 4) | (1u << 30),
-	    (1u << 28) | (3u << 10) | (3u << 6) | (3u << 8) | (3u << 4)) || rt_bits(RT_I2S_CTRL1, 3u, 0);
-	/* the PLL from BCLK (SCLK) 12.288 -> 12.288 MHz: K 4, N 4, M bypassed; sysclk from the PLL; pre-divider 0 */
-	if (codec_p) {
-		err = err || rt_bits(RT_PLL_SOURCE_CTRL, 7u << 8, 3u << 8) || rt_raw_write(RT_MAP | RT_ANA_CTRL_PLL2_1, 4u << 16 | 4u << 4) ||
-		    rt_bits(RT_ANA_CTRL_PLL2_2, 1u << 2, 1u << 2);
-	} else {
-		err = err || rt_bits(RT_PLL_SOURCE_CTRL, 7u << 12, 3u << 12) || rt_raw_write(RT_MAP | RT_ANA_CTRL_PLL1_1, 4u << 16 | 4u << 4) ||
-		    rt_bits(RT_ANA_CTRL_PLL1_2, 1u << 2, 1u << 2);
-	}
-	err = err || rt_bits(RT_CLK_CTRL2, 3u, 3u) || rt_bits(RT_CLK_CTRL1, 0xfu, 1u) || rt_bits(RT_CLK_CTRL2, (7u << 8) | (7u << 4), 0);
-	/* "Stereo1 DMIC Mux" DMIC1; "ADC1 Capture Volume" mic_gain on both channels; muted until the path runs */
-	err = err || rt_bits(RT_DIG_SOURCE_CTRL, 1u, 0) || rt_bits(RT_DOWNFILTER0_CTRL1, 0x3fu << 1 | RT_AD_AD_MUTE,
-	    mic_gain << 1 | RT_AD_AD_MUTE) || rt_bits(RT_DOWNFILTER0_CTRL2, 0x3fu << 1 | RT_AD_AD_MUTE, mic_gain << 1 | RT_AD_AD_MUTE);
-	SAY("codec (%s) %s: DSP_A TDM 8 x 32, 16-bit words, PLL%u from BCLK 12.288 MHz, DMIC1 -> Stereo1, ADC1 gain %u\n",
-	    codec_p ? "rt5514p" : "rt5514", err ? "CONFIGURATION FAILED" : "configured", codec_p ? 2 : 1, mic_gain);
-	codec_found = !err;
-	gain_applied = mic_gain;        /* 1086 */
-	return codec_found;
+	mic_acfg_ok = true;
+	return true;
 }
 
-/* DAPM's power-up for DMIC1 -> Sto1 ADC MIXL -> AIF1TX, with BCLK running (the PLL locks to it) */
 static bool
-codec_on(void)
+mic_needs_codec(void)
 {
-	int err;
-
-	if (codec_p) {
-		err = rt_bits(RT_ANA_CTRL_PLL2_2, 1u, 1u) || rt_bits(RT_PWR_ANA2, 1u << 20, 1u << 20) ||
-		    rt_bits(RT_PWR_ANA2, 1u << 22, 1u << 22);
-	} else {
-		err = rt_bits(RT_ANA_CTRL_PLL1_2, 1u, 1u) || rt_bits(RT_PWR_ANA2, 1u << 16, 1u << 16) ||
-		    rt_bits(RT_PWR_ANA2, 1u << 18, 1u << 18);
-	}
-	/* "adc stereo1 filter"; "DMIC CLK": 12.288 MHz / 8 (divider index 3, rt5514_calc_dmic_clk with 1.536 MHz) */
-	err = err || rt_bits(RT_CLK_CTRL1, 1u << 23, 1u << 23) || rt_bits(RT_CLK_CTRL1, 7u << 8, 3u << 8);
-	/* rt5514_dmic_event: all four ADC paths muted, unmuted 85 ms later */
-	err = err || rt_bits(RT_DOWNFILTER0_CTRL1, RT_AD_AD_MUTE, RT_AD_AD_MUTE) || rt_bits(RT_DOWNFILTER0_CTRL2, RT_AD_AD_MUTE, RT_AD_AD_MUTE) ||
-	    rt_bits(RT_DOWNFILTER1_CTRL1, RT_AD_AD_MUTE, RT_AD_AD_MUTE) || rt_bits(RT_DOWNFILTER1_CTRL2, RT_AD_AD_MUTE, RT_AD_AD_MUTE);
-	sleep_ms(85);
-	err = err || rt_bits(RT_DOWNFILTER0_CTRL1, RT_AD_AD_MUTE, 0) || rt_bits(RT_DOWNFILTER0_CTRL2, RT_AD_AD_MUTE, 0);
-	SAY("codec %s\n", err ? "POWER-UP FAILED" : "powered: PLL, ADC filter 1, DMIC clock 1.536 MHz, unmuted");
-	return !err;
+	return mic_acfg_ok && mic_acfg.mic_codec[0] != '\0' && strcmp(mic_acfg.mic_codec, "none") != 0;
 }
 
-static void
-codec_off(void)
-{
-	(void)rt_bits(RT_DOWNFILTER0_CTRL1, RT_AD_AD_MUTE, RT_AD_AD_MUTE);
-	(void)rt_bits(RT_DOWNFILTER0_CTRL2, RT_AD_AD_MUTE, RT_AD_AD_MUTE);
-	(void)rt_bits(RT_CLK_CTRL1, 1u << 23, 0);
-	if (codec_p) {
-		(void)rt_bits(RT_PWR_ANA2, (1u << 22) | (1u << 20), 0);
-		(void)rt_bits(RT_ANA_CTRL_PLL2_2, 1u, 0);
-	} else {
-		(void)rt_bits(RT_PWR_ANA2, (1u << 18) | (1u << 16), 0);
-		(void)rt_bits(RT_ANA_CTRL_PLL1_2, 1u, 0);
-	}
-	SAY("codec powered down\n");
-}
+/* ---- TX TDM pins (APPS TLMM or LPI TLMM from board [audio] descriptor) ---- */
 
-/* ---- the PRI TDM pins (APPS TLMM 49-52) --------------------------------------------------------------------------- */
-
-static uint32_t pins_found[4];
+static uint32_t pins_found[NAMI_AUDIO_MAX_PINS];
+static uint32_t pins_found_dir[NAMI_AUDIO_MAX_PINS];
+static vm_offset_t mic_lpi_va;
 static bool pins_taken;
+
+static inline uint32_t
+mic_lpi_rd(vm_offset_t p)
+{
+	uint32_t v = *(volatile uint32_t *)p;
+	__asm__ volatile ("dmb oshld" ::: "memory");
+	return v;
+}
+
+static inline void
+mic_lpi_wr(vm_offset_t p, uint32_t v)
+{
+	__asm__ volatile ("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)p = v;
+	__asm__ volatile ("dsb osh" ::: "memory");
+}
 
 static void
 pins_on(void)
 {
-	for (unsigned i = 0; i < 4; i++) {
-		unsigned pin = MIC_PIN_TDM_FIRST + i;
-		pins_found[i] = nami_gpio_cfg_raw_read(pin);
-		/* function 1 (pri_mi2s / pri_mi2s_ws), 8 mA, no pull */
-		(void)nami_gpio_cfg(pin, 1u, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_8MA, false, false);
+	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	unsigned cnt = tx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : tx->pin_count;
+	if (tx->pin_bus == NAMI_AUDIO_PIN_NONE || cnt == 0) {
+		return;
 	}
-	pins_taken = true;
-	SAY("TLMM 49-52 (PRI TDM): were %#x %#x %#x %#x, now %#x\n", pins_found[0], pins_found[1], pins_found[2], pins_found[3],
-	    nami_gpio_cfg_raw_read(MIC_PIN_TDM_FIRST));
+	if (tx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+		for (unsigned i = 0; i < cnt; i++) {
+			unsigned pin = (unsigned)tx->pin_first + i;
+			pins_found[i] = nami_gpio_cfg_raw_read(pin);
+			(void)nami_gpio_cfg(pin, tx->pin_func, tx->pin_pull, tx->pin_drive, false, false);
+		}
+		pins_taken = true;
+		SAY("APPS TLMM %u..%u (TX TDM func=%u drv=%u): first was %#x now %#x\n",
+		    tx->pin_first, (unsigned)tx->pin_first + cnt - 1u, tx->pin_func, tx->pin_drive,
+		    pins_found[0], nami_gpio_cfg_raw_read(tx->pin_first));
+	} else if (tx->pin_bus == NAMI_AUDIO_PIN_LPI) {
+		uint64_t lpi_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_LPI_TLMM, &lpi_pa)) {
+			SAY("missing lpi_tlmm board address for TX pins\n");
+			return;
+		}
+		if (mic_lpi_va == 0) {
+			mic_lpi_va = ml_io_map((vm_offset_t)(lpi_pa + 0x1000ULL * tx->pin_first), 0x1000u * cnt);
+			if (mic_lpi_va == 0) {
+				return;
+			}
+		}
+		uint32_t active = (tx->pin_pull & 3u) | ((uint32_t)(tx->pin_func & 0xfu) << 2) |
+		    ((uint32_t)(tx->pin_drive & 7u) << 6) | (1u << 9);
+		for (unsigned i = 0; i < cnt; i++) {
+			pins_found[i] = mic_lpi_rd(mic_lpi_va + 0x1000u * i);
+			pins_found_dir[i] = mic_lpi_rd(mic_lpi_va + 0x1000u * i + 4u);
+			mic_lpi_wr(mic_lpi_va + 0x1000u * i, (pins_found[i] & ~0x3ffu) | active);
+			mic_lpi_wr(mic_lpi_va + 0x1000u * i + 4u, 1u << 1);
+		}
+		pins_taken = true;
+		SAY("LPI TLMM %u..%u (TX TDM active=%#x) configured\n",
+		    tx->pin_first, (unsigned)tx->pin_first + cnt - 1u, active);
+	}
 }
 
 static void
@@ -321,8 +185,17 @@ pins_off(void)
 	if (!pins_taken) {
 		return;
 	}
-	for (unsigned i = 0; i < 4; i++) {
-		nami_gpio_cfg_raw_write(MIC_PIN_TDM_FIRST + i, pins_found[i]);
+	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	unsigned cnt = tx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : tx->pin_count;
+	if (tx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+		for (unsigned i = 0; i < cnt; i++) {
+			nami_gpio_cfg_raw_write((unsigned)tx->pin_first + i, pins_found[i]);
+		}
+	} else if (tx->pin_bus == NAMI_AUDIO_PIN_LPI && mic_lpi_va != 0) {
+		for (unsigned i = 0; i < cnt; i++) {
+			mic_lpi_wr(mic_lpi_va + 0x1000u * i, pins_found[i]);
+			mic_lpi_wr(mic_lpi_va + 0x1000u * i + 4u, pins_found_dir[i] & 2u);
+		}
 	}
 	pins_taken = false;
 }
@@ -369,13 +242,9 @@ pins_off(void)
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2      0x00010da5u
 #define ASM_SHMEM_4K_POOL                       3
 
-#define MIC_PORT                0x9001          /* PRI_TDM_TX_0 */
-#define MIC_GROUP               0x9101
 #define PORT_INVALID            0xffff
-#define CLOCK_PRI_TDM_IBIT      0x200
 #define CLOCK_INVERT_COUPLE_NO  4
 #define MIC_RATE                48000
-#define MIC_SLOTS               8               /* no qcom,tdm-max-slots: kona.c's default 8; rt5514 set to 8 x 32 */
 #define MIC_SESSION             2
 #define MIC_STREAM_PORT         (MIC_SESSION << 8 | 1)
 #define READ_TOKEN              0x40000000u     /* | the period */
@@ -423,7 +292,7 @@ afe_param(const char *what, bool service, uint32_t module, uint32_t param, const
 	if (service) {
 		*(uint32_t *)packet = (uint32_t)sizeof(*p) + size;
 	} else {
-		*(uint16_t *)packet = MIC_PORT;
+		*(uint16_t *)packet = mic_acfg.tx.port_id;
 		*(uint16_t *)(packet + 2) = (uint16_t)(sizeof(*p) + size);
 	}
 	p->module = module;
@@ -477,11 +346,13 @@ mic_read(unsigned period)
 static bool
 afe_on(void)
 {
+	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	uint32_t rate = tx->rate ? tx->rate : MIC_RATE;
 	struct {
 		uint32_t version, id, hz;
 		uint16_t attribute, root;
 		uint32_t enable;
-	} __attribute__((packed)) clock = { 1, CLOCK_PRI_TDM_IBIT, MIC_RATE * 32 * MIC_SLOTS, CLOCK_INVERT_COUPLE_NO, 0, 1 };
+	} __attribute__((packed)) clock = { 1, tx->clk_id, rate * tx->slot_bits * tx->slots, CLOCK_INVERT_COUPLE_NO, 0, 1 };
 	struct {
 		uint32_t version;
 		uint16_t group, reserved;
@@ -489,48 +360,60 @@ afe_on(void)
 		uint32_t channels, rate, bits;
 		uint16_t slots, slot_bits;
 		uint32_t slot_mask;
-	} __attribute__((packed)) group = { 1, MIC_GROUP, 0, { MIC_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID, PORT_INVALID,
-		                                                PORT_INVALID, PORT_INVALID, PORT_INVALID }, MIC_SLOTS, MIC_RATE, 32,
-		                            MIC_SLOTS, 32, 0xff };
+	} __attribute__((packed)) group = { 1, tx->group_id, 0, { tx->port_id, PORT_INVALID, PORT_INVALID, PORT_INVALID, PORT_INVALID,
+		                                                  PORT_INVALID, PORT_INVALID, PORT_INVALID }, tx->slots, rate, tx->slot_bits,
+		                            tx->slots, tx->slot_bits, tx->group_slot_mask };
 	struct {
 		uint16_t group, enable;
-	} __attribute__((packed)) enable = { MIC_GROUP, 1 };
+	} __attribute__((packed)) enable = { tx->group_id, 1 };
 	struct {
 		uint32_t version, channels, rate, bits;
 		uint16_t data_format, sync_mode, sync_source, slots, data_out, invert_sync, data_delay, slot_bits;
 		uint32_t slot_mask;
-	} __attribute__((packed)) tdm = { 1, 1, MIC_RATE, 16, 0, 0, 1, MIC_SLOTS, 0, 0, 1, 32, 0x1 };
+	} __attribute__((packed)) tdm = { 1, tx->channels, rate, tx->bits, 0, 0, 1, tx->slots, 0, 0, 1, tx->slot_bits, tx->slot_mask };
 	struct {
 		uint32_t version;
 		uint16_t channels, bits;
 		uint32_t align;
 		uint16_t offsets[8];
-	} __attribute__((packed)) mapping = { 1, 1, 16, 0, { 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	uint16_t start[2] = { MIC_PORT, 0 };
+	} __attribute__((packed)) mapping = { 1, tx->channels, tx->bits, 0, { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
+	for (unsigned i = 0; i < NAMI_AUDIO_MAX_SLOTS_OFF; i++) {
+		mapping.offsets[i] = tx->slot_offsets[i];
+	}
+	uint16_t start[2] = { tx->port_id, 0 };
+	char msg[96];
 
-	/* msm_dai_q6_tdm_prepare()'s order: the clock, the group (enabled for PRI_TDM_TX even with one port), the port */
-	clock_on = afe_param("PRI TDM bit clock 0x200 at 12.288 MHz, on", true, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock,
-	    sizeof(clock));
+	/* msm_dai_q6_tdm_prepare()'s order: clock, optional group, port TDM config, slot mapping, device start */
+	snprintf(msg, sizeof(msg), "TX TDM bit clock %#x at %u Hz, on", tx->clk_id, clock.hz);
+	clock_on = afe_param(msg, true, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 	if (!clock_on) {
 		return false;
 	}
-	group_on = afe_param("group 0x9101: port 0x9001, 8 slots x 32, mask 0xff", true, AFE_MODULE_GROUP_DEVICE,
-	    AFE_PARAM_ID_GROUP_DEVICE_TDM_CONFIG, &group, sizeof(group)) &&
-	    afe_param("group 0x9101, on", true, AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &enable, sizeof(enable));
-	if (!group_on ||
-	    !afe_param("port 0x9001: 1 ch x 16 bits in 8 x 32, mask 1, sync 0/1, delay 1", false, AFE_MODULE_AUDIO_DEV_INTERFACE,
-	    AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
-	    !afe_param("port 0x9001 slot mapping: offset 0", false, AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG, &mapping,
-	    sizeof(mapping))) {
+	if (tx->group_enable && tx->group_id != 0) {
+		snprintf(msg, sizeof(msg), "group %#x: port %#x, %u slots x %u, mask %#x",
+		    tx->group_id, tx->port_id, tx->slots, tx->slot_bits, tx->group_slot_mask);
+		group_on = afe_param(msg, true, AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_TDM_CONFIG, &group, sizeof(group)) &&
+		    afe_param("TX group on", true, AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &enable, sizeof(enable));
+		if (!group_on) {
+			return false;
+		}
+	}
+	snprintf(msg, sizeof(msg), "port %#x: %u ch x %u bits in %u x %u, mask %#x",
+	    tx->port_id, tx->channels, tx->bits, tx->slots, tx->slot_bits, tx->slot_mask);
+	if (!afe_param(msg, false, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
+	    !afe_param("TX port slot mapping", false, AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG, &mapping, sizeof(mapping))) {
 		return false;
 	}
-	port_on = cmd("port 0x9001, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+	snprintf(msg, sizeof(msg), "port %#x, started", tx->port_id);
+	port_on = cmd(msg, APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
 	return port_on;
 }
 
 static bool
 path_on(void)
 {
+	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	uint32_t rate = tx->rate ? tx->rate : MIC_RATE;
 	struct {
 		uint16_t pool, regions;
 		uint32_t property, low, high, size;
@@ -541,7 +424,7 @@ path_on(void)
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint8_t map[8];
-	} __attribute__((packed)) open = { 0, ADM_PATH_LIVE_RECORDING, MIC_PORT, 0xffff, ADM_TOPOLOGY_NONE, 1, 16, MIC_RATE,
+	} __attribute__((packed)) open = { 0, ADM_PATH_LIVE_RECORDING, tx->port_id, 0xffff, ADM_TOPOLOGY_NONE, tx->channels, tx->bits, rate,
 		                           { PCM_CHANNEL_FC } };
 	struct {
 		uint32_t mode, endpoint, topology, format;
@@ -553,7 +436,7 @@ path_on(void)
 		uint32_t rate;
 		uint16_t is_signed, reserved;
 		uint8_t map[8];
-	} __attribute__((packed)) encoder = { ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2, 28, 0, 20, 1, 16, MIC_RATE, 1, 0, { PCM_CHANNEL_FC } };
+	} __attribute__((packed)) encoder = { ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2, 28, 0, 20, tx->channels, 16, rate, 1, 0, { PCM_CHANNEL_FC } };
 	struct {
 		uint32_t matrix, sessions;
 		uint16_t session, copps;
@@ -586,7 +469,7 @@ path_on(void)
 	    sizeof(encoder), 0, NULL)) {
 		return false;
 	}
-	if (!cmd("ADM: device open v5, live recording from 0x9001, 1 x 16 bits", APR_SVC_ADM, MIC_PORT, ADM_CMD_DEVICE_OPEN_V5, &open,
+	if (!cmd("ADM: device open v5, live recording", APR_SVC_ADM, tx->port_id, ADM_CMD_DEVICE_OPEN_V5, &open,
 	    sizeof(open), ADM_CMDRSP_DEVICE_OPEN_V5, &answer) || answer.words[0] != 0) {
 		SAY("ADM: device open REFUSED (%#x)\n", answer.words[0]);
 		return false;
@@ -601,15 +484,17 @@ path_on(void)
 static void
 dsp_off(void)
 {
-	uint16_t stop[2] = { MIC_PORT, 0 };
+	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	uint32_t rate = tx->rate ? tx->rate : MIC_RATE;
+	uint16_t stop[2] = { tx->port_id, 0 };
 	struct {
 		uint32_t version, id, hz;
 		uint16_t attribute, root;
 		uint32_t enable;
-	} __attribute__((packed)) clock = { 1, CLOCK_PRI_TDM_IBIT, MIC_RATE * 32 * MIC_SLOTS, CLOCK_INVERT_COUPLE_NO, 0, 0 };
+	} __attribute__((packed)) clock = { 1, tx->clk_id, rate * tx->slot_bits * tx->slots, CLOCK_INVERT_COUPLE_NO, 0, 0 };
 	struct {
 		uint16_t group, enable;
-	} __attribute__((packed)) disable = { MIC_GROUP, 0 };
+	} __attribute__((packed)) disable = { tx->group_id, 0 };
 
 	if (stream_open) {
 		(void)cmd("ASM: session 2 closed", APR_SVC_ASM, MIC_STREAM_PORT, ASM_STREAM_CMD_CLOSE, NULL, 0, 0, NULL);
@@ -620,16 +505,16 @@ dsp_off(void)
 		copp_open = false;
 	}
 	if (port_on) {
-		(void)cmd("port 0x9001, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
+		(void)cmd("TX port stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
 		port_on = false;
 	}
 	if (group_on) {
-		(void)afe_param("group 0x9101, off", true, AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &disable,
+		(void)afe_param("TX group off", true, AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &disable,
 		    sizeof(disable));
 		group_on = false;
 	}
 	if (clock_on) {
-		(void)afe_param("PRI TDM bit clock, off", true, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+		(void)afe_param("TX TDM bit clock, off", true, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 		clock_on = false;
 	}
 	if (mapped) {
@@ -676,22 +561,23 @@ gain_wanted(void)
 	return g < 0 ? 0 : g > 63 ? 63 : (uint32_t)g;
 }
 
-/* on the mic thread only (the codec's bus is that thread's) */
+/* on the mic thread only (external codec bus belongs to this thread) */
 static void
 gain_apply(void)
 {
+	const struct nami_mic_codec_ops *mc = mic_needs_codec() ? nami_audio_mic_codec() : NULL;
 	uint32_t g = gain_wanted();
 
-	if (!codec_found || g == gain_applied) {
+	if (!mc || !mc->set_gain || g == gain_applied) {
 		return;
 	}
-	if (rt_bits(RT_DOWNFILTER0_CTRL1, 0x3fu << 1, g << 1) || rt_bits(RT_DOWNFILTER0_CTRL2, 0x3fu << 1, g << 1)) {
+	if (!mc->set_gain(g)) {
 		SAY("ADC1 gain %u -> %u: FAILED\n", gain_applied, g);
 		gain_applied = 0xffffffffu;     /* tried again at the next period */
 		return;
 	}
 	SAY("ADC1 gain %u -> %u (%s)\n", gain_applied == 0xffffffffu ? 0 : gain_applied, g,
-	    voice_wants ? "kern.sweet_voice_gain_tx" : "micgain");
+	    voice_wants ? "nami.audio.voice_gain_tx" : "micgain");
 	gain_applied = g;
 }
 static uint32_t record_secs;
@@ -871,7 +757,10 @@ static uint64_t path_ups;
 static void
 path_down(void)
 {
-	codec_off();
+	const struct nami_mic_codec_ops *mc = mic_needs_codec() ? nami_audio_mic_codec() : NULL;
+	if (mc && mc->power_off) {
+		mc->power_off();
+	}
 	dsp_off();
 	pins_off();
 	path_is_up = false;
@@ -883,11 +772,23 @@ path_up(void)
 {
 	uint32_t run[3] = { 0, 0, 0 };
 
-	if (!codec_init()) {
+	if (!mic_ensure_cfg()) {
 		return false;
 	}
+	const struct nami_mic_codec_ops *mc = NULL;
+	if (mic_needs_codec()) {
+		mc = nami_audio_mic_codec();
+		if (mc == NULL || mc->init == NULL) {
+			SAY("board requests mic codec \"%s\" but no codec driver registered\n", mic_acfg.mic_codec);
+			return false;
+		}
+		if (!mc->init(mic_gain)) {
+			return false;
+		}
+		gain_applied = mic_gain;
+	}
 	pins_on();
-	if (!path_on() || !afe_on() || !codec_on()) {
+	if (!path_on() || !afe_on() || (mc && mc->power_on && !mc->power_on())) {
 		path_down();
 		return false;
 	}
@@ -906,8 +807,8 @@ path_up(void)
 	}
 	path_is_up = true;
 	path_ups++;
-	SAY("MIC PATH UP (%llu): PRI_TDM_TX_0 0x9001 -> COPP %u -> ASM session 2, %u reads of 20 ms queued\n", path_ups, copp,
-	    MIC_PERIODS);
+	SAY("MIC PATH UP (%llu): port %#x -> COPP %u -> ASM session 2, %u reads of 20 ms queued (codec=%s)\n",
+	    path_ups, mic_acfg.tx.port_id, copp, MIC_PERIODS, mc ? mc->name : "none");
 	return true;
 }
 
@@ -1067,9 +968,11 @@ sweet_mic_cmd(uint32_t seconds)
 void
 sweet_mic_status(void)
 {
+	const struct nami_mic_codec_ops *mc = mic_needs_codec() ? nami_audio_mic_codec() : NULL;
+	const char *cvar = (mc && mc->variant) ? mc->variant() : "none";
 	SAY("status: %s, path %s%s, %llu ups; iOS %s; codec %s; reads %u (errors %u); ring %llu written, %llu read\n",
 	    running ? "mic=1" : "off", path_is_up ? "UP" : "down", path_broken ? " (broken)" : "", path_ups,
-	    mic_ios_wants() ? "reading" : "-", codec_found ? (codec_p ? "rt5514p" : "rt5514") : "not found", reads_done, read_errors,
+	    mic_ios_wants() ? "reading" : "-", cvar, reads_done, read_errors,
 	    ring_written, ring_read);
 }
 
@@ -1120,6 +1023,9 @@ redwood_mic_dsp_up(void)
 	if (!PE_parse_boot_argn("mic", &on, sizeof(on)) || on == 0) {
 		return;
 	}
+	if (!mic_ensure_cfg()) {
+		return;
+	}
 	PE_parse_boot_argn("micgain", &mic_gain, sizeof(mic_gain));
 	mic_gain = mic_gain > 63 ? 63 : mic_gain;
 	major = cdevsw_add(-1, &mic_cdevsw);
@@ -1154,7 +1060,6 @@ redwood_mic_dsp_down(void)
 }
 
 #include "nami_startup.h"
-#include "nami_audio.h"
 
 static const struct nami_mic_ops sweet_mic_ops = {
 	.start = sweet_mic_kernel_start,

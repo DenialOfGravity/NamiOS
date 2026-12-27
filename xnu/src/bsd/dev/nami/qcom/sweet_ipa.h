@@ -11,7 +11,76 @@
 #define SWEET_IPA_SRV_PORT      0x4600u /* our IPA QMI service 0x31/1 on the kernel's modem QRTR */
 #define SWEET_IPA_CLI_PORT      0x4601u /* our client port: INIT_DRIVER / FILTER_INSTALLED_NOTIF to 0x31/2, DPM Open Port */
 
+/*
+ * IPA / GSI hardware-version descriptor (SYS-15), keyed by IPA_COMP_HW_VERSION.
+ * Adding another IPA generation (e.g. 4.2, 4.5, 4.9, 4.11) is a pure table entry
+ * in sweet_ipa.c; unlisted versions fail closed without writing IPA/GSI registers.
+ */
+struct nami_ipa_data {
+	uint32_t hw_version;
+	const char *ver_name;
+	/* MMIO windows */
+	uint32_t reg_size;
+	uint32_t shared_off;
+	uint32_t shared_map_size;
+	uint32_t shared_window_size;
+	uint32_t smem_expect_base;
+	uint32_t smem_expect_size;
+	uint32_t gsi_ee0_lo;
+	uint32_t gsi_ee0_hi;
+	uint32_t gsi_ee1_ch_base;
+	uint32_t gsi_ch_stride;
+	uint32_t ep_base;
+	uint32_t ep_stride;
+	/* GSI channels / event ring / IPA endpoints */
+	uint32_t ch_mdm_tx;
+	uint32_t ch_mdm_rx;
+	uint32_t ev_shared;
+	uint32_t ep_mdm_tx;
+	uint32_t ep_mdm_rx;
+	uint32_t ep_modem_ap_rx;
+	uint32_t tlv_mdm_tx;
+	uint32_t tlv_mdm_rx;
+	uint32_t ev_cnt;
+	uint32_t tx_tre_cnt;
+	uint32_t rx_tre_cnt;
+	/* Filter/route SRAM partition map */
+	uint32_t flt_ep_bitmap;
+	uint32_t flt_slots;
+	uint32_t rt_slots;
+	uint32_t flt_rt_tbl_bytes;
+	uint32_t route_max_idx;
+	uint32_t sram_zero_start;
+	uint32_t sram_zero_end;
+	uint32_t v4_flt_hash;
+	uint32_t v4_flt_nhash;
+	uint32_t v6_flt_hash;
+	uint32_t v6_flt_nhash;
+	uint32_t v4_rt_hash;
+	uint32_t v4_rt_nhash;
+	uint32_t v6_rt_hash;
+	uint32_t v6_rt_nhash;
+	uint32_t hdr_off;
+	uint32_t hdr_size;
+	uint32_t mdm_hdr_size;
+	uint32_t proc_ctx_off;
+	uint32_t proc_ctx_size;
+	uint32_t stats_quota_off;
+	uint32_t stats_quota_size;
+	uint32_t stats_drop_off;
+	uint32_t stats_drop_size;
+	uint32_t modem_mem_off;
+	uint32_t modem_mem_size;
+	const uint32_t *canaries;
+	uint32_t ncanaries;
+	/* Timer & flush config */
+	uint32_t qtime_ts_cfg;
+	uint32_t qtime_pulse_gran;
+	uint32_t filt_rout_hash_flush_mask;
+};
+
 __BEGIN_DECLS
+const struct nami_ipa_data *nami_ipa_lookup(uint32_t hw_version);
 void sweet_ipa_init(void);              /* sweet_bb_init, only with sweetbb & 0x10 */
 static inline bool
 sweet_ipa_port(uint32_t port)

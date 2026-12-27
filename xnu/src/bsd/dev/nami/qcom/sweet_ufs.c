@@ -312,8 +312,8 @@ static uint32_t _Atomic ufs_dma_inflight;
  * Boot-args: sweetufsirq=0|1 (default 1), sweetufsirqid=<intid> (default 297),
  * sweetufsirqspin=<us> (default 25). Runtime A/B via kern.sweet_ufs_irq and kern.sweet_ufs_irq_spin_us.
  */
-#define UFS_IRQ_INTID_DEFAULT   297u    /* SM7250/lito ufshc@1d84000: GIC SPI 0x109 (265) + 32, level-high */
-static uint32_t ufs_irq_intid = UFS_IRQ_INTID_DEFAULT;
+/* SM7250/lito ufshc@1d84000 IRQ INTID loaded from NAMI_IRQ_UFS (override: sweetufsirqid) */
+static uint32_t ufs_irq_intid;
 static int _Atomic ufs_irq_on;
 static int _Atomic sweet_ufs_irq_spin_us = 25;
 static bool ufs_irq_attached;
@@ -364,6 +364,10 @@ ufs_irq_set_locked(bool on)
 		return ENXIO;
 	}
 	if (on && !ufs_irq_attached) {
+		if (ufs_irq_intid == 0 && !nami_soc_irq(NAMI_IRQ_UFS, &ufs_irq_intid)) {
+			printf("SWEET UFS IRQ: missing ufs board IRQ, staying on poll\n");
+			return ENODEV;
+		}
 		ufs_wr(REG_IE, 0);
 		ufs_wr(REG_IS, IS_UTRCS);
 		(void)ufs_rd(REG_IS);
@@ -2891,7 +2895,8 @@ sweet_ufs_init(void)
 	su.writable = (rw != 0);
 	su.ready = true;
 	{
-		uint32_t irq_want = 1, irq_id = UFS_IRQ_INTID_DEFAULT, irq_spin = 25;
+		uint32_t irq_want = 1, irq_id = 0, irq_spin = 25;
+		(void)nami_soc_irq(NAMI_IRQ_UFS, &irq_id);
 		PE_parse_boot_argn("sweetufsirq", &irq_want, sizeof(irq_want));
 		PE_parse_boot_argn("sweetufsirqid", &irq_id, sizeof(irq_id));
 		if (PE_parse_boot_argn("sweetufsirqspin", &irq_spin, sizeof(irq_spin)) && irq_spin <= 5000) {

@@ -89,8 +89,8 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
   calls to a driver by name: let the driver register a callback, and handle "no driver present".
 - **Place code by what it knows.** Code that speaks a Qualcomm protocol (QMI, QRTR, APR) or touches a chip's registers goes
   in `qcom/` or `periph/`, even if it serves a general iOS feature.
-- **New hardware addresses and interrupt numbers go in `device.toml`,** not in a driver. Register offsets inside a block
-  may stay in the driver.
+- **New hardware addresses, interrupt numbers and SMMU stream IDs go in `device.toml`,** not in a driver (queried via
+  `nami_soc_{pa,irq,stream}()`; `0` is a valid stream ID). Register offsets inside a block may stay in the driver.
 - **A driver copes with missing hardware:** it logs one line and does not start. It does not panic.
 - **Keep changes to Apple's files to a small hook,** with the logic in our own files.
 - **Drivers use functions Apple exports to kexts** (`xnu/src/config/*.exports`), the public lists (`BSDKernel`, `IOKit`,
@@ -98,9 +98,11 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
   function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why; the first user creates the files.
   XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`, `kalloc_type`) are fine.
 
-Check with `python3 tools/layer-audit.py --check` after a kernel build (about 1 s; `--source-only` needs no build). It fails
-only on uses that are not in `tools/layer-audit.allow`. If one has to stay, for example in a hot path, add its line with a
-"# why".
+Enforced automatically: `tools/hooks/agent-check.py` runs `python3 tools/layer-audit.py --check --source-only` on Stop
+whenever `xnu/src/` changes, and `tools/hooks/pre-merge-commit` runs the full `python3 tools/layer-audit.py --check`
+(`hw`, `call`, `kpi`, about 1 s against the newest `xnu` build) before any merge into `main` touching `xnu/src/`. Run it
+yourself after a kernel build to catch violations early. It fails only on uses not in `tools/layer-audit.allow`; if one
+has to stay, for example in a hot path, add its line with a "# why".
 
 **Old names that are still right** (do not "fix" them, and do not copy them into new names):
 - existing source files and C symbols (`sweet_gpu.c`, `SweetSurface.cpp`, `phone/sweetctl/sweetctl.c`, `sweet_*()`), klog tags
@@ -146,7 +148,8 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   `ios16/TOPIC L<n>`. Name the entries you read (or "none relevant") in your first `pa27 checkpoint`.
 - **Checkpoints & merging:** commit WIP on `task/<ID>` in `~/wt27/<ID>` (subjects start `<ID>: `) and run
   `pa27 checkpoint <ID> "done / next"` at milestones. Merge `task/<ID>` into `main` only once (1) an image with the
-  task's current `xnu/src` files booted `verified` (`pa27 merge-check <ID>`; `pre-merge-commit` runs it), (2) nothing
+  task's current `xnu/src` files booted `verified` (`pa27 merge-check <ID>`; `pre-merge-commit` runs it along with
+  `tools/layer-audit.py --check`), (2) nothing
   broke on that image while you used it: no panic or new CRASH lines in its first ~5 min of uptime, and display/touch,
   Wi-Fi and what the task touched still work. Never wait for this: keep an eye on the klog while you work. A shorter
   look is fine when you will keep iterating on top of it; say so in the checkpoint,

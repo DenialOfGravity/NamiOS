@@ -93,7 +93,8 @@ Commit after each numbered step, and after each area in step 5. RAM-boot wheneve
    and the per-driver `sleep_ms()` copies (`IOSleep()`, where sleeping is allowed; not in panic or spin-lock paths). Then
    `core/nami_kpi.{c,h}` for the rest. Keep direct calls in measured hot paths, with a "# why".
 8. **Prove it.** Add a build option that leaves out all hardware files. That kernel must link; it is not meant to boot.
-   Make `layer-audit.py --check` part of the pre-merge checks (a change in `tools/hooks/` needs the owner).
+   (`layer-audit.py --check` is already wired into `tools/hooks/pre-merge-commit` and `--source-only` into
+   `tools/hooks/agent-check.py`, 2026-12-27.)
 9. **Write it down.** Put the allowed directions and "how to add an interface" in `docs/namios-architecture.md`, and one
    line in `AGENTS.md`.
 

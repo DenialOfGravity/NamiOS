@@ -16,7 +16,7 @@ Zero Apple userland binaries are modified on disk. Everything runs through:
    - `AAAccountNotificationPlugin canSaveAccount:inStore:` override for `AppleAccount`, plus bidirectional
      `-[ACDServer accountStore:didSaveAccount:changeType:]` sync (stands down synthetic auto-promote while
      `naminacd` is active for native iCloud sign-in)
-2. **`namisapd` (`org.iosonpixel.namisapd`)** — clean-room native arm64 Store SAP-200 + `KBSYNC` HTTP daemon
+2. **`namisapd` (`org.iosonpixel.namisapd`)** — native arm64 Store SAP-200 + `KBSYNC` HTTP daemon
    on `127.0.0.1:8099` (`phone/store/namisapd.mm`, statically linked with MIT `apple-auth v0.1.3` +
    Apache-2.0 `MbedTLS 3.6.2`). Replaces legacy `sapd-ios` (x86-64 Unicorn + macOS CoreFP/CommerceKit assets)
    with sub-second startup, <10 MB RSS, zero Apple binaries, and real `KBSYNC`. Endpoints: `GET /health`,

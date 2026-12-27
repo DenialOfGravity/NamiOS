@@ -43,10 +43,10 @@ GROUPS = [
         tools/agent/re/: metal-api-gap.py'''),
     ('Programs that run on the phone: diagnostics', 'Built by `phone/tools/build.sh`.', '''
         phone/tools/: build.sh a2s.c dirtyprobe.c imgdump.c membw.c memlat.c memwarn.c mgask.c pdcread.c pdptest.c pimg.c
-        pmem.c pmemsnap.c pstack.c psx.c pvm.c qmilisten.c sctl.c simpin.c surfinuse.c sweetmon.c sweetstate.c
+        pmem.c pmemsnap.c pstack.c psx.c pvm.c qmilisten.c scaleshift.c sctl.c simpin.c surfinuse.c sweetmon.c sweetstate.c
         sweettrace.c tprobe.c tsample.c autolock.m avplay.m dylibtest.m esptest.m hm3dtest.m icostress.m lsreg.m
         mic_test.m mpstest.m nettest.m openapp.m oslog.m oslogshow.m prefs.m scaletest.m scap.m scapburst.m uiprobe.m
-        visiontest.m vtdecode.m'''),
+        visiontest.m vtdecode.m vtenc_test.c'''),
     ('Programs that run on the phone: parts of the port', '', '''
         phone/tools/: imsdcm.c netsvc.m xtrafetch.m
         phone/namictl/: namictl.c build.sh

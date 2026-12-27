@@ -140,6 +140,7 @@ Built by `phone/tools/build.sh`.
 | [`phone/tools/psx.c`](../phone/tools/psx.c) | Processes on iOS without /proc (toybox ps needs it). |
 | [`phone/tools/pvm.c`](../phone/tools/pvm.c) | A vmmap -summary of sorts (redfin ws-cam-leak). |
 | [`phone/tools/qmilisten.c`](../phone/tools/qmilisten.c) | Offer one QMI service to the modem for a while and print what the modem asks of it. |
+| [`phone/tools/scaleshift.c`](../phone/tools/scaleshift.c) | Where the scaler (IOSurfaceAccelerator) puts a picture, in source pixels, against a centre-aligned scale. |
 | [`phone/tools/sctl.c`](../phone/tools/sctl.c) | Read or write one sysctl (toybox has no sysctl; Apple's is not on the image). |
 | [`phone/tools/simpin.c`](../phone/tools/simpin.c) | SIM PIN client for wland's PIN socket (cell.c, pin=1), for unattended test cycles. |
 | [`phone/tools/surfinuse.c`](../phone/tools/surfinuse.c) | IOSurfaceIsInUse probe for xnu 1258 (nami.display.surf\_inuse). |
@@ -168,6 +169,7 @@ Built by `phone/tools/build.sh`.
 | [`phone/tools/uiprobe.m`](../phone/tools/uiprobe.m) | On-device UI target & static/moving detector via AXRuntime. |
 | [`phone/tools/visiontest.m`](../phone/tools/visiontest.m) | Vision requests on one drawn picture, their results as hashes, so that two runs under different HM\_\* variables can be compared: a network that ran on the GPU rightly gives the same numbers every time. |
 | [`phone/tools/vtdecode.m`](../phone/tools/vtdecode.m) | Can this phone decode video, how fast, and in hardware or software? |
+| [`phone/tools/vtenc_test.c`](../phone/tools/vtenc_test.c) | A VTCompressionSession the way a recording makes one, through whatever encoder VideoToolbox picks |
 
 ## Programs that run on the phone: parts of the port
 

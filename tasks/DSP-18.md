@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | paused |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/DSP-18` (worktree `~/wt27/DSP-18`) |
 | Priority | tier 3 of 4 (future improvement / optimisation: the mechanism is built and merged, only off by default) |
@@ -84,3 +84,4 @@ and close.
 
 ## Result log
 - 2026-12-26 12:27 DSP-18/antigravity [r27-staged-1 (F6541C6D)]: landed kernel seqlock + reqT shift + opt-in bits 256/512 (TE-PLL + req=pres) on main (1d91c32) and completed 24C69 QuartzCore RE (~/redfin27-work/re/quartzcore/ANALYSIS.md). verified (driver) on r27-staged-1: kern.sweet_frame_info 51->819->51 clean at 90 Hz. Remaining: transition-bench.py A/B to decide default.
+- 2026-12-27 22:25 DSP-18/claude [r27-sys04-6 (1E01442F)]: closed by the owner ('dsp-18 can close', 2026-12-27): superseded by GPU-26 (nami.display.frame_info 51 + shift 2500 us by default) with backboardd:CA_DISABLE_THROTTLE=1. The opt-in bits 256/512 (TE-PLL, req=pres) stay in the code, off by default; their transition-bench A/B was never run, so no claim that they help or hurt [no new learnings: closed by owner decision, no new work done; the mechanism is already in display learnings]

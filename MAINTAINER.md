@@ -54,9 +54,12 @@ Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the 
   `adb.exe`, `usbipd.exe`) is handled internally by `pa27` / `phone-agent.sh`.
 - **Old names that stay:** this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`,
   `~/wt27/`, `pa27`, `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.
-- **Kext images:** `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu <ref>` builds a separate
-  driverless kernel without clobbering full-driver `xnu-slot-0`; pack with `MKIMAGE_KEXTS=DIR pa27 mkimage ...`. `pa27 kexts`
-  (`--only <KextName>`, `--check-sync`) runs `tools/build-device-kexts.py`.
+- **Kext images (`SYS-39` fast loop):** `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu <ref>` builds a separate
+  driverless kernel without clobbering full-driver `xnu-slot-0`; `pa27 kexts` (`--only <KextName>`, `--check-sync`) runs
+  `tools/build-device-kexts.py` and writes per-kext `{sha256, git_sha, dirty, sources}` into `kexts-manifest.json`
+  (preserving unmodified siblings on `--only`). Pack with `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s
+  and embeds `KEXTS-MANIFEST.json`), boot `verified`, then `pa27 merge-check <ID>` and
+  `python3 tools/layer-audit.py --check --kexts DIR --base main` pass for clean kext-only edits without recompiling XNU.
 - **Names:** `pa27 names` looks them up, and `pa27 learnings` prints `[now NEW]` after old names.
 
 **A branch from before the rename** (`pa27 start` says so): merge `main` into it before you go on. Git follows the moved

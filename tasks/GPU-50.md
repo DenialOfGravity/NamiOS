@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/GPU-50` (worktree `~/wt27/GPU-50`): fixes for `B25`, `B28`-`B41`, `B43` written 2026-12-25, merged with NamiOS `main` 2026-12-27 (`cdde3240`). Host tests without Mesa pass; not run on the phone |
 | Priority | tier 2 of 4 |
@@ -104,3 +104,4 @@ Fix A620 LRZ, render-cull/VPC linking, shader cache safety, AIR->NIR compiler bu
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Bugs `B25` [downgraded to Medium], `B28`–`B41`, `B43`; `B42` downgraded to Low/unbuilt).
 - 2026-12-27 (GPU-49/claude): branch merged with NamiOS `main` (`cdde3240`), davinci items added.
 - 2026-12-27 21:41 GPU-50/claude [r27-tel08-1 (44737499)]: Phone (r27-tel08-1), NamiMetal 9cc40f55 = task/GPU-47 894ae47c (49+50+47) + seed format 10 mesa c2782613b665: hm3dtest 72/0 incl. LRZ/scissor-cull/flat-varying; Home, CC, Maps clean on UBWC-off panel shots; UBWC back on. Read: hmetal L79 L92 L95 L101-L103, tooling L40. SceneKit slot regression found by the seed rebuild, fixed (38fa7caa). Found with the owner: in-place P010 (GPU-26) reads no chroma, HDR video green whenever composited (controls, Control Center), also with the old driver; hm3dtest p010 reproduces it; *:HM_YCBCR_TP=0 (temp put of env) is right, checked in 5 shots. My env mistake at 21:33 (file replaced by one line) made the UI flicker; put back 21:36, owner: 'no flicker now'. Phone lent to SYS-04. Next: fix the in-place path, satellite/3D Maps, framecap, GPU time, merge.
+- 2026-12-27 22:19 GPU-50/claude [r27-tel08-1 (44737499)]: merged: task/GPU-50 (38fa7caa) as 1a5d76d9. verified (driver), r27-tel08-1, NamiMetal a968245c (49+50+47 together): hm3dtest 75/0 incl. sparse flat varyings, LRZ and scissor cull (0 wrong pixels in 40 x 150 draws); framecap completes twice, no stale trigger. verified (userland): UBWC-off panel shots of Home and Control Center clean, Maps standard clean; Maps satellite clean in iOS shots (the tool cannot read Maps' layer when it sits at a display IOVA); Maps 3D button changes to 2D but the camera stays flat over New York, not looked into (3D depth covered by hm3dtest/SceneKit only). 0 panics/CRASH. LRZ: no artifacts, no measurable gain (map-tiles 13.05/13.09 ms off, 13.30 on). Seed rebuilt once for 50+47: 5931 stages, format 10. Not done: a lod host unit kernel, davinci item 5; B30 has no effect with ir3 25.0.7

@@ -2575,6 +2575,36 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
                 break;
             }
+            case CP_COND_REG_EXEC: {
+                // (GPU-50 B34) RENDER_MODE predicate (tu6_emit_render_cntl): skip p[1] dwords when current marker mode is excluded
+                if (h.count != 2 || (p[0] & (0xfu << 28)) != CP_COND_REG_EXEC_0_MODE_RENDER_MODE) {
+                    fault("CP_COND_REG_EXEC not of 2 words or not RENDER_MODE");
+                    return false;
+                }
+                const bool match = binning_ ? (p[0] & CP_COND_REG_EXEC_0_BINNING) != 0
+                                 : inTile_  ? (p[0] & CP_COND_REG_EXEC_0_GMEM) != 0
+                                            : (p[0] & CP_COND_REG_EXEC_0_SYSMEM) != 0;
+                if (!match) {
+                    const uint32_t skip = p[1] & 0xffffffu;
+                    if (skip > words - (i + 1 + h.count)) {
+                        fault("CP_COND_REG_EXEC skips past the end of the stream");
+                        return false;
+                    }
+                    i += skip;
+                }
+                break;
+            }
+            case CP_REG_WRITE: {
+                // (GPU-50 B34) tracked register write (TRACK_RENDER_CNTL -> RB_RENDER_CNTL)
+                if (h.count != 3) {
+                    fault("CP_REG_WRITE not of 3 words");
+                    return false;
+                }
+                const uint32_t r = p[1] & 0x3ffffu;
+                regs_[r] = p[2];
+                written_.insert(r);
+                break;
+            }
             case CP_SET_MODE:
             case CP_SKIP_IB2_ENABLE_GLOBAL:
             case CP_SKIP_IB2_ENABLE_LOCAL:

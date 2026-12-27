@@ -97,6 +97,8 @@ static uint32_t sv_debug_mask  = 0x18;  /* HFI firmware debug mask (error | fata
 static int      sv_verbose     = 0;     /* verbose per-buffer/register logging */
 static int      sv_bus_on      = 1;     /* RPMh BCM client-4 voting */
 static int      sv_hevc10_on   = 1;     /* DSP-10: HEVC Main10 10-bit P010 decode (0/1, default 1) */
+static int      sv_dec_order   = 1;     /* SYS-04: 1 = HFI_OUTPUT_ORDER_DECODE (WebKit/VT lockstep), 0 = DISPLAY */
+static int      sv_work_mode   = 0;     /* SYS-04: 0 = auto (<=720p ? 1 : 2), 1 = force WORK_MODE_1, 2 = WORK_MODE_2 */
 static uint32_t sv_in_kb       = 1024;  /* decoder input buffer floor in KB */
 static uint32_t sv_tick_ms     = 4;     /* HFI poll tick while session active */
 static uint32_t sv_pc_skip_max = 10;    /* max consecutive PC_PREP skips before full down */
@@ -113,6 +115,10 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_bus, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_bus_
     "KMV-01: Venus RPMh BCM client-4 bus voting (0/1, default 1)");
 SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_hevc10_on, 0,
     "DSP-10: Venus 10-bit HEVC Main10 P010 decode (0/1, default 1)");
+SYSCTL_INT(_nami_cam, OID_AUTO, venus_dec_order, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_dec_order, 0,
+    "SYS-04: Venus HFI_OUTPUT_ORDER_DECODE for low-latency VT/WebKit lockstep (0=display, 1=decode, default 1)");
+SYSCTL_INT(_nami_cam, OID_AUTO, venus_work_mode, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_work_mode, 0,
+    "SYS-04: Venus decode work mode override (0=auto, 1=WORK_MODE_1, 2=WORK_MODE_2)");
 
 /* ---- Hardware addresses & constants (loaded from nami_soc_pa() in sv_map_mmio) ---- */
 #include <pexpert/arm64/nami_board.h>
@@ -309,6 +315,8 @@ static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
 #define SV_P_COLOUR       0x100300au
 #define SV_P_DPB_COUNTS   0x100300bu
 #define SV_P_ENTROPY      0x1204004u
+#define SV_P_OUTPUT_ORDER 0x1203005u    /* HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER {output_order} */
+#define SV_ORDER_DECODE   0x1000002u
 #define SV_P_BUF_COUNT    0x201001u
 #define SV_P_BUF_SIZE_MIN 0x20100cu
 #define SV_P_BUF_REQ      0x202001u
@@ -3183,7 +3191,12 @@ sv_dec_pkt(int n)
 			sv.reconfig = (p[4] == SV_EV_INSUFF) ? 2 : 1;
 		} else if (p[3] == SV_EV_REL_REF && cnt >= 9) {
 			struct sv_vbuf *b = sv_find_buf(sv.opb, sv.nopb, p[6]);
-			if (b && !b->fw && !sv.eos) (void)sv_ftb(1u, b);
+			if (b && !b->fw && !sv.eos) {
+				(void)sv_ftb(1u, b);
+			} else if (!b) {
+				b = sv_find_buf(sv.dpb, sv.ndpb, p[6]);
+				if (b && !b->fw && !sv.eos) (void)sv_ftb(0u, b);
+			}
 		}
 	}
 	return 0;
@@ -3297,10 +3310,20 @@ sv_dec_start_hfi(const uint8_t *au, uint32_t len)
 	uint32_t *ri = sv_req_of(SV_B_INPUT);
 	int nin = (ri && (int)ri[5] > 4) ? (int)ri[5] : 4;
 	if (nin > 8) nin = 8;
+	uint32_t wm = (sv_work_mode == 1 || sv_work_mode == 2) ? (uint32_t)sv_work_mode :
+	    ((W * H <= 1280u * 720u) ? 1u : 2u);
 	if (sv_set_prop(SV_P_BUF_COUNT, SV_B_INPUT, (uint32_t)nin, (uint32_t)nin, 3) != 0 ||
-	    sv_set_prop(SV_P_WORK_MODE, (W * H <= 1280u * 720u) ? 1u : 2u, 0, 0, 1) != 0 ||
-	    sv_set_prop(SV_P_WORK_ROUTE, 2u, 0, 0, 1) != 0 ||
-	    sv_get_bufreq() != 0) {
+	    sv_set_prop(SV_P_WORK_MODE, wm, 0, 0, 1) != 0 ||
+	    sv_set_prop(SV_P_WORK_ROUTE, 2u, 0, 0, 1) != 0) {
+		return sv.err ? sv.err : -EIO;
+	}
+	if (sv_dec_order != 0) {
+		uint32_t ord = SV_ORDER_DECODE;
+		if (sv_set_propv(SV_P_OUTPUT_ORDER, &ord, 1, 20, true) != 0) {
+			SV_SAY("OUTPUT_ORDER_DECODE failed (err=0x%x)\n", sv.err);
+		}
+	}
+	if (sv_get_bufreq() != 0) {
 		return sv.err ? sv.err : -EIO;
 	}
 	static const uint32_t itypes[5] = { 6, 7, 8, 4, 5 };

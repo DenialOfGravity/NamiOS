@@ -11,12 +11,14 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
 - **Apple XNU** (Apple Inc., APSL-2.0): `xnu-12377.121.6` from
   <https://github.com/apple-oss-distributions/xnu>.
 - **ios-redfin** (DenialOfGravity, <https://github.com/DenialOfGravity/ios-redfin>, MIT / APSL-2.0):
-  Pixel 5 SM7250 hardware drivers, shim, tooling, `pa`/`ctx`/`state` agent workflow, `phone/fps/SweetFPS.m`, and the Adreno 620
+  Pixel 5 SM7250 hardware drivers, shim, tooling, `pa`/`ctx`/`state` agent workflow, `phone/fps/SweetFPS.m`,
+  `phone/camera/` (adapted from `phone/audio/{camera_device.c,camera_isp.c,camera_isp.h,redwood_camera.h,inject_media.c}`),
+  and the Adreno 620
   `metal/` port (`NativeAdreno` `0x4147` transport, `metal/transport/NativeAdrenoABI.h`,
   modular `metal/plugin/` bundle, A620 `ChipInfo`/fixtures, and stage cache/YCbCr/rotation work).
 - **ios-sweet** (dipa-studio, <https://github.com/dipa-studio/ios-sweet>, MIT) and **ios-flame**
   (NWylynko / Yofuness, <https://github.com/NWylynko/ios-flame>, MIT): foundational XNU-on-Qualcomm port,
-  shim, `Sweet*` IOKit drivers, and Venus video stack.
+  shim, `Sweet*` IOKit drivers, and Venus video stack (`phone/video/`, by way of ios-redfin, MIT).
 - **HakiOS** (OOSEX GANG, <https://github.com/oosexgang/hakios-xnu-kernel>, MIT / APSL-2.0) and
   **Pixel 4a `sunfish-27`** (lopro104, <https://github.com/lopro104/hakios_kernel_google_sunfish> &
   <https://github.com/lopro104/hakios_device_google_sunfish>, MIT / APSL-2.0): `pacstrip.c`, `fips26.py`,

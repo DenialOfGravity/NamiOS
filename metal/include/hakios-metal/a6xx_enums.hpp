@@ -337,13 +337,22 @@ enum Opcode : uint32_t {
     CP_MEM_TO_REG = 0x42,          // adreno_pm4.xml.h:285
     CP_SET_DRAW_STATE = 0x43,      // adreno_pm4.xml.h:271
     CP_EVENT_WRITE = 0x46,         // adreno_pm4.xml.h:234
+    CP_COND_REG_EXEC = 0x47,       // adreno_pm4.xml:464   guard packets on RENDER_MODE (tu6_emit_render_cntl)
     CP_SET_AMBLE = 0x55,           // adreno_pm4.xml.h:332  the IBs the CP runs around a context switch
     CP_CONTEXT_REG_BUNCH = 0x5c,   // adreno_pm4.xml.h:292  (register, value) pairs: turnip's stream-out disable and VFD_FETCH strides use it; not needed with type4
     CP_SET_MODE = 0x63,            // adreno_pm4.xml.h:307  Gallium writes 1 so that CP_SET_DRAW_STATE runs at once, 0 at batch start and pass begin
     CP_SET_VISIBILITY_OVERRIDE = 0x64,  // adreno_pm4.xml.h:298  1 word, 1 at a sysmem pass begin (tu_cmd_buffer.cc:2138-2139); undocumented
     CP_SET_MARKER = 0x65,          // adreno_pm4.xml.h:290
+    CP_REG_WRITE = 0x6d,           // adreno_pm4.xml:613   tracked register write (TRACK_RENDER_CNTL on A620 gen1)
     CP_MEM_TO_MEM = 0x73,          // adreno_pm4.xml.h:304
 };
+
+// CP_COND_REG_EXEC word 0 fields (adreno_pm4.xml:1948-1990) & CP_REG_WRITE word 0 tracker (adreno_pm4.xml:2101-2125)
+inline constexpr uint32_t CP_COND_REG_EXEC_0_MODE_RENDER_MODE = 3u << 28;
+inline constexpr uint32_t CP_COND_REG_EXEC_0_BINNING = 1u << 25;
+inline constexpr uint32_t CP_COND_REG_EXEC_0_GMEM = 1u << 26;
+inline constexpr uint32_t CP_COND_REG_EXEC_0_SYSMEM = 1u << 27;
+inline constexpr uint32_t CP_REG_WRITE_0_TRACK_RENDER_CNTL = 0x2u;
 
 // --- the draw's enums ----------------------------------------------------------------------------------------------------
 

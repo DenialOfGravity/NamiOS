@@ -262,8 +262,24 @@ struct air_ctx {
       struct air_val *val;
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
+      /* (GPU-50 B43) every store into the slot and every value loaded from it, in the order they were translated:
+       * what slot_read and slot_wrote decide with whether the value held here is the one a load reads */
+      struct air_slot_access {
+         uint64_t off, size;               /* bytes of the slot */
+         const struct air_block *block;
+         const struct air_block *from;     /* a load: the block of the store it was given */
+         const struct air_val *val;        /* a store: what it stored; a load: what it was given */
+      } *stores, *loads;
+      unsigned num_stores, num_loads;
    } *slots;
    unsigned num_slots;
+
+   /* The block translate_body stands in, and the one successor each block of that body takes where its branch folded
+    * (-1: all). A one-block callee translated in place (call_in_place) runs in its caller's block, which is why this
+    * is not the instruction's own parent. NULL outside a body. */
+   const struct air_function *cur_body;
+   const struct air_block *cur_block;
+   const int *cur_taken_succ;
 
    /* The reserved texture slot the null texture lives in, or -1 before anything
     * has asked for one. Allocated once per shader and shared by every

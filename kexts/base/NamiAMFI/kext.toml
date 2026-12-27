@@ -1,0 +1,18 @@
+# NamiAMFI — generic OSS AMFI / Sandbox / Quarantine / Entitlements drop-in kext (SYS-33).
+
+[kext]
+name = "NamiAMFI"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "base"
+status = "verified"
+verified_on = ["redfin", "qemu-virt"]
+in_tree = true
+generic = true
+depends = []
+description = "Generic AMFI/Sandbox/Quarantine MACF policies, XML entitlements parser, and AppleMobileFileIntegrity IOService"
+sources = [
+  "xnu/src/bsd/kern/nami_amfi.c",
+  "xnu/src/iokit/Kernel/arm/nami/NamiAMFI.cpp",
+  "xnu/src/iokit/Kernel/arm/nami/NamiEntitlements.cpp",
+]

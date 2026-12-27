@@ -1185,7 +1185,7 @@ read_function_record(struct reader *r, const struct air_bs_entry *e1)
    f->paramattr = e->ops[6];
    if (!log2_align(r, e->ops[7], &f->align))
       return false;
-   if (e->ops[8]) {
+   if (e->num_ops > 8 && e->ops[8]) {
       if (e->ops[8] - 1 >= m->num_section_names)
          return fail(r, "FUNCTION names section %" PRIu64, e->ops[8] - 1);
       f->section = m->section_names[e->ops[8] - 1];
@@ -1806,6 +1806,7 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       for (unsigned i = 0; i < n; i++) {
          if (fty->members[i]->kind == AIR_TYPE_LABEL)
             return fail(r, "call with a label argument");
+         /* (a metadata argument too: LLVM's pushValue writes InstNum - the metadata's id, checked against llvm-as) */
          ids[i] = take_value(r, &rc);
       }
       unsigned extra = 0;
@@ -2086,7 +2087,8 @@ static bool
 read_module_block(struct reader *r)
 {
    struct air_module *m = r->m;
-   bool module_md_resolved = false;
+   bool module_values_set = false;
+   unsigned resolved_md = 0;
 
    for (;;) {
       struct air_bs_entry e = air_bs_next(&r->bs);
@@ -2116,12 +2118,15 @@ read_module_block(struct reader *r)
             ok = read_metadata_kind_block(r);
             break;
          case FUNCTION_BLOCK_ID:
-            if (!module_md_resolved) {
+            if (!module_values_set) {
                /* module-level values are complete once bodies begin */
                m->num_module_values = r->num_values;
-               ok = resolve_md_values(r, 0);
+               module_values_set = true;
+            }
+            if (r->num_md > resolved_md) {
+               ok = resolve_md_values(r, resolved_md);
+               resolved_md = r->num_md;
                m->num_md = r->num_md;
-               module_md_resolved = true;
             }
             air_bs_enter(&r->bs, e.id);
             ok = ok && read_function_block(r);
@@ -2187,10 +2192,15 @@ read_module_block(struct reader *r)
       }
    }
 
-   if (!module_md_resolved) {
+   if (!module_values_set) {
       m->num_module_values = r->num_values;
-      if (!resolve_md_values(r, 0))
+      module_values_set = true;
+   }
+   /* (GPU-50 B43) resolve any module-level METADATA_BLOCKs appearing after FUNCTION_BLOCKs */
+   if (r->num_md > resolved_md) {
+      if (!resolve_md_values(r, resolved_md))
          return false;
+      resolved_md = r->num_md;
       m->num_md = r->num_md;
    }
    /* (the arrays may have moved while function bodies grew them) */

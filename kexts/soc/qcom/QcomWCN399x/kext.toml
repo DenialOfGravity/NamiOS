@@ -1,0 +1,19 @@
+# QcomWCN399x — Qualcomm WCN399x Wi-Fi and Bluetooth HCI drop-in kext (SYS-34).
+
+[kext]
+name = "QcomWCN399x"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC", "QcomModemIPA"]
+description = "Qualcomm WCN399x Wi-Fi (802.11ac) and Bluetooth HCI"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_bt.c",
+  "xnu/src/bsd/dev/nami/qcom/flame_sta.c",
+  "xnu/src/bsd/dev/nami/qcom/flame_wlan.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_wlan.c",
+]

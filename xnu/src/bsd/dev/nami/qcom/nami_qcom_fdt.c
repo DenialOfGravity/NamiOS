@@ -647,6 +647,12 @@ qcom_resolve_pa(nami_pa_id_t id, uint64_t *out_pa)
 		ok = find_nth_pa_by_addr(match_compat_prefix, "qcom,csid-lite", 0U, 0U, &val) ||
 		     resolve_reg_by_name_prefix("qcom,csid-lite@", 0U, &val);
 		break;
+	case NAMI_PA_CAM_IFE0:          /* the full IFEs: "qcom,vfe175_130" (the lite one is "qcom,vfe-lite175") */
+		ok = find_nth_pa_by_addr(match_compat_prefix, "qcom,vfe1", 0U, 0U, &val);
+		break;
+	case NAMI_PA_CAM_CSID0:
+		ok = find_nth_pa_by_addr(match_compat_prefix, "qcom,csid1", 0U, 0U, &val);
+		break;
 	case NAMI_PA_CAM_CSIPHY0:
 		ok = find_nth_pa_by_addr(match_csiphy, NULL, 0U, 0U, &val);
 		break;

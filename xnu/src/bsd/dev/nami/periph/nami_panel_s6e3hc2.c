@@ -163,6 +163,21 @@ s6e3hc2_dcs_long(const struct nami_dsi_host *dsi, const uint8_t *payload, uint16
 }
 
 static bool
+s6e3hc2_contains(const char *hay, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	if (nlen == 0) {
+		return true;
+	}
+	for (const char *p = hay; *p != '\0'; p++) {
+		if (strncmp(p, needle, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
 s6e3hc2_str_matches(const char *s)
 {
 	if (s == NULL || s[0] == '\0') {
@@ -173,7 +188,7 @@ s6e3hc2_str_matches(const char *s)
 	    strcmp(s, "google,dsi_s6e3hc2_gamma") == 0) {
 		return true;
 	}
-	return strstr(s, "s6e3hc2") != NULL;
+	return s6e3hc2_contains(s, "s6e3hc2");
 }
 
 static bool

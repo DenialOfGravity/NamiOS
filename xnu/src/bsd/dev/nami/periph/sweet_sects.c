@@ -43,6 +43,7 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
@@ -53,10 +54,6 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
     integer_t priority, thread_t *new_thread);
 void sweet_sects_init(void);
 
-#define ST_SE_PA        0x00880000u     /* spi@880000, QUPv3 wrap0 SE0 */
-#define ST_GCC_PA       0x00100000u     /* qcom,gcc@100000 */
-#define ST_WEST_PA      0x0f500000u     /* TLMM 0xf000000 + WEST (pinctrl-lito.c) */
-#define ST_EAST_PA      0x0f900000u     /* TLMM 0xf000000 + EAST */
 #define ST_GCC_VOTE     0x52008u        /* APCS_CLOCK_BRANCH_ENA_VOTE_1 */
 /* wrap0 m_ahb (6), s_ahb (7), core (8), core_2x (9), s0 (10) */
 #define ST_GCC_BITS     (0x1fu << 6)
@@ -772,10 +769,18 @@ st_thread(void *arg, wait_result_t result)
 	(void)PE_parse_boot_argn("sectouchdelay", &delay_s, sizeof(delay_s));
 	printf("SWEET SECTS: starting in %u s\n", delay_s);
 	st_wait(delay_s * 1000u);
-	st.gcc = ml_io_map(ST_GCC_PA, 0x60000);
-	st.west = ml_io_map(ST_WEST_PA, ST_GPIO_CFG(ST_PIN_IRQ + 1));
-	st.east = ml_io_map(ST_EAST_PA, ST_GPIO_CFG(ST_PIN_SPI0 + 4));
-	st.se = ml_io_map(ST_SE_PA, 0x4000);
+	uint64_t gcc_pa = 0, west_pa = 0, east_pa = 0, se_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_TLMM_WEST, &west_pa) ||
+	    !nami_soc_pa(NAMI_PA_TLMM_EAST, &east_pa) ||
+	    !nami_soc_pa(NAMI_PA_TOUCH_SE, &se_pa)) {
+		printf("SWEET SECTS: missing board address, skipping\n");
+		goto out;
+	}
+	st.gcc = ml_io_map((vm_offset_t)gcc_pa, 0x60000);
+	st.west = ml_io_map((vm_offset_t)west_pa, ST_GPIO_CFG(ST_PIN_IRQ + 1));
+	st.east = ml_io_map((vm_offset_t)east_pa, ST_GPIO_CFG(ST_PIN_SPI0 + 4));
+	st.se = ml_io_map((vm_offset_t)se_pa, 0x4000);
 	if (!st.gcc || !st.west || !st.east || !st.se) {
 		printf("SWEET SECTS: MMIO mapping failed\n");
 		goto out;

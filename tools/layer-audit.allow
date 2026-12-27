@@ -18,11 +18,6 @@ call apple/pcb _sweet_pmu_on (sweet_pmu)
 call apple/pcb _sweet_pmu_switch (sweet_pmu)
 call apple/printf _sweet_log_append (sweet_ufs)
 call apple/serial_console _sweet_log_append (sweet_ufs)
-call core/flame_wlan _sweet_wlan_join_req (sweet_wlan)
-call core/flame_wlan _sweet_wlan_leave_req (sweet_wlan)
-call core/flame_wlan _sweet_wlan_on (sweet_wlan)
-call core/flame_wlan _sweet_wlan_scan_req (sweet_wlan)
-call core/flame_wlan _sweet_wlan_tx_ether (sweet_wlan)
 call core/redwood_apple80211 _sweet_wlan_ap_create (sweet_wlan)
 call core/redwood_apple80211 _sweet_wlan_ap_delete (sweet_wlan)
 call core/redwood_apple80211 _sweet_wlan_ap_enabled (sweet_wlan)
@@ -41,36 +36,11 @@ call core/redwood_net _sweet_wlan_ap_enabled (sweet_wlan)
 call core/redwood_net _sweet_wlan_ap_tx_ether (sweet_wlan)
 call core/sweet_abp _sweet_bb (sweet_bb)
 call core/sweet_abp _sweet_bb_init (sweet_bb)
+call core/sweet_abp _sweet_qmux_c2w (sweet_qmux) # SYS-12 step 2: sweet_qmux moved from core/; interface in step 5
 call core/sweet_audio _redwood_sound_speaker_io (sweet_sound)
 call core/sweet_audio _sweet_haptic_drive (sweet_haptic)
+call core/sweet_audio _sweet_voice_route_from_ios (sweet_voice) # SYS-12 step 2: sweet_voice moved from core/; interface in step 5
 call core/sweet_btbridge _sweet_bt_start (sweet_bt)
-call core/sweet_efs _sbb_efs_reply (sweet_bb)
-call core/sweet_efs _sbb_efs_resume_tx (sweet_bb)
-call core/sweet_efs _sbb_link_state (sweet_bb)
-call core/sweet_efs _sbb_link_ups (sweet_bb)
-call core/sweet_efs _sbb_ms (sweet_bb)
-call core/sweet_efs _sbb_srv_register_local (sweet_bb)
-call core/sweet_efs _sweet_bb (sweet_bb)
-call core/sweet_ims _sbb_efs_resume_tx (sweet_bb)
-call core/sweet_ims _sbb_link_state (sweet_bb)
-call core/sweet_ims _sbb_link_ups (sweet_bb)
-call core/sweet_ims _sbb_ms (sweet_bb)
-call core/sweet_ims _sbb_qrtr_send (sweet_bb)
-call core/sweet_ims _sbb_server_svc (sweet_bb)
-call core/sweet_ims _sbb_srv_register_local (sweet_bb)
-call core/sweet_ims _sbb_srv_unregister_local (sweet_bb)
-call core/sweet_ims _sweet_ipa_prepare (sweet_ipa)
-call core/sweet_loc _sbb_ms (sweet_bb)
-call core/sweet_loc _sbb_qrtr_send (sweet_bb)
-call core/sweet_loc _sbb_server_svc (sweet_bb)
-call core/sweet_loc _sweet_bb (sweet_bb)
-call core/sweet_mic _redwood_adsp_apr (sweet_adsp)
-call core/sweet_mic _redwood_adsp_apr_events_second (sweet_adsp)
-call core/sweet_mic _redwood_audio_dsp_memory (sweet_sound)
-call core/sweet_mic _redwood_audio_dsp_memory_put (sweet_sound)
-call core/sweet_mic _sweet_audio_pmic_gpio (sweet_cs35l41)
-call core/sweet_mic _sweet_gpu_pool_alloc (sweet_gpu)
-call core/sweet_mic _sweet_nfc_tx_allowed (sweet_nfc)
 call core/sweet_passcode _sweet_haptic_request (sweet_haptic)
 call core/sweet_pdp _sweet_bb (sweet_bb)
 call core/sweet_pmem _sweet_log_kick (sweet_ufs)
@@ -83,37 +53,6 @@ call core/sweet_poke _sweet_haptic_buzz (sweet_haptic)
 call core/sweet_poke _sweet_power_cmd (sweet_thermal)
 call core/sweet_poke _sweet_sound_cmd (sweet_sound)
 call core/sweet_poke _sweet_torch_set (sweet_torch)
-call core/sweet_qmux _sbb_dev_data (sweet_bb)
-call core/sweet_qmux _sbb_dev_open (sweet_bb)
-call core/sweet_qmux _sbb_ms (sweet_bb)
-call core/sweet_qmux _sbb_qrtr_send (sweet_bb)
-call core/sweet_qmux _sbb_wake (sweet_bb)
-call core/sweet_qmux _sweet_bb (sweet_bb)
-call core/sweet_qmux _sweet_ipa_call (sweet_ipa)
-call core/sweet_qmux _sweet_ipa_ready (sweet_ipa)
-call core/sweet_sensors _redwood_qrtr_connected (sweet_adsp)
-call core/sweet_sensors _redwood_qrtr_del_client (sweet_adsp)
-call core/sweet_sensors _redwood_qrtr_send (sweet_adsp)
-call core/sweet_sensors _redwood_qrtr_server (sweet_adsp)
-call core/sweet_ssr _redwood_qrtr_send (sweet_adsp)
-call core/sweet_ssr _redwood_qrtr_server (sweet_adsp)
-call core/sweet_ssr _sbb_qrtr_send (sweet_bb)
-call core/sweet_ssr _sbb_server (sweet_bb)
-call core/sweet_ssr _sbb_smem_copy (sweet_bb)
-call core/sweet_ssr _sweet_bb (sweet_bb)
-call core/sweet_ssr _sweet_ufs_recover (sweet_ufs)
-call core/sweet_voice _redwood_adsp_apr_events_voice (sweet_adsp)
-call core/sweet_voice _redwood_adsp_apr_ports (sweet_adsp)
-call core/sweet_voice _redwood_sound_voice (sweet_sound)
-call core/sweet_vproxy _redwood_adsp_apr (sweet_adsp)
-call core/sweet_vproxy _redwood_adsp_apr_events_proxy (sweet_adsp)
-call core/sweet_vproxy _redwood_sound_call_gain_q15 (sweet_sound)
-call core/sweet_vproxy _redwood_sound_call_mode (sweet_sound)
-call core/sweet_vproxy _redwood_sound_call_mode_on (sweet_sound)
-call core/sweet_vproxy _redwood_sound_call_put (sweet_sound)
-call core/sweet_vproxy _redwood_sound_call_state (sweet_sound)
-call core/sweet_vproxy _redwood_sound_dsp_space (sweet_sound)
-call core/sweet_vproxy _sweet_gpu_pool_alloc (sweet_gpu)
 call osfmk/sweet_clpc _sweet_cpufreq_cur_khz (sweet_cpufreq)
 call osfmk/sweet_clpc _sweet_cpufreq_kick (sweet_cpufreq)
 call osfmk/sweet_power _sweet_ipa_syssleep_enter (sweet_ipa)
@@ -172,6 +111,11 @@ kpi qcom/sweet_cam _ml_io_unmap
 kpi qcom/sweet_cpufreq _clear_wait
 kpi qcom/sweet_cpufreq _ml_get_hwclock
 kpi qcom/sweet_cpufreq _sysctl_io_number
+kpi qcom/sweet_efs _kmem_alloc_contig_guard # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_efs _kmem_free_guard # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_efs _ml_io_map_unmappable # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_efs _vnode_setsize # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_efs _vnode_size # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_geniuart _clear_wait
 kpi qcom/sweet_gpool _kernel_thread_start_priority
 kpi qcom/sweet_gpool _ml_io_map_unmappable
@@ -192,24 +136,33 @@ kpi qcom/sweet_icp _kmem_alloc_contig_guard
 kpi qcom/sweet_icp _kmem_free_guard
 kpi qcom/sweet_icp _ml_io_map_unmappable
 kpi qcom/sweet_icp _sysctl_io_number
+kpi qcom/sweet_ims _sysctl_io_number # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_ipa _kmem_alloc_contig_guard
 kpi qcom/sweet_ipa _sysctl_io_number
 kpi qcom/sweet_ipa _sysctl_io_string
+kpi qcom/sweet_loc _sysctl_io_number # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_loc _vnode_setsize # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_mic _ml_io_map_unmappable # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_mpss _kmem_alloc_contig_guard
 kpi qcom/sweet_mpss _kmem_free_guard
 kpi qcom/sweet_mpss _ml_io_map_unmappable
 kpi qcom/sweet_mpss _ml_io_unmap
 kpi qcom/sweet_pmu _cpu_broadcast_xcall_simple
 kpi qcom/sweet_pmu _sysctl_io_number
+kpi qcom/sweet_qmux _sysctl_io_number # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_qsee _kmem_alloc_contig_guard
 kpi qcom/sweet_qsee _kmem_free_guard
 kpi qcom/sweet_qsee _sysctl_io_number
 kpi qcom/sweet_qsee _vnode_setsize
+kpi qcom/sweet_sensors _clear_wait # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_sensors _sysctl_io_number # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_sensors _sysctl_io_string # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_sound _clear_wait
 kpi qcom/sweet_sound _kernel_thread_start_priority
 kpi qcom/sweet_sound _ml_io_map_unmappable
 kpi qcom/sweet_sound _ml_io_unmap
 kpi qcom/sweet_spmi _sysctl_io_number
+kpi qcom/sweet_ssr _sysctl_io_number # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_ufs _clean_dcache64
 kpi qcom/sweet_ufs _clear_wait
 kpi qcom/sweet_ufs _kernel_thread_start_priority
@@ -242,6 +195,9 @@ kpi qcom/sweet_vmmu _ml_io_map_unmappable
 kpi qcom/sweet_vmmu _ml_io_unmap
 kpi qcom/sweet_vmmu _pmap_valid_address
 kpi qcom/sweet_vmmu _sysctl_io_number
+kpi qcom/sweet_voice _sysctl_io_number # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_vproxy _clear_wait # SYS-12 step 2: moved from core/; reduce in step 7
+kpi qcom/sweet_vproxy _ml_io_map_unmappable # SYS-12 step 2: moved from core/; reduce in step 7
 kpi qcom/sweet_wlan _clear_wait
 kpi qcom/sweet_wlan _kmem_alloc_contig_guard
 kpi qcom/sweet_wlan _kmem_free_guard

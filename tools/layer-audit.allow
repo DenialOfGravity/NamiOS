@@ -22,6 +22,7 @@ call iokit/SweetPlatformExpert _sweet_pon_set_reboot_reason (sweet_spmi) # SYS-1
 call iokit/SweetPlatformExpert _sweet_reboot_fastboot (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
 call iokit/SweetPlatformExpert _sweet_spmi_init (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
 call iokit/SweetPlatformExpert _sweet_spmi_read (sweet_spmi) # SYS-12 step 6: deferred until SYS-14 merges
+call ours/SweetHID _sweet_cpufreq_boost (sweet_cpufreq) # SYS-12 step 6: deferred until SYS-14 merges
 
 # kpi
 kpi periph/sweet_charger _sysctl_io_number

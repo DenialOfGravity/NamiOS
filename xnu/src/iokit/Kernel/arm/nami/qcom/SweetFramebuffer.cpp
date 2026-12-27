@@ -728,7 +728,7 @@ sweet_fb_board_pa(nami_pa_id_t id)
  */
 extern "C" {
 uint32_t sweet_bl_trace = 0;
-uint32_t sweet_bl_fix = 59;     /* 1 + 2 + 8 + 16 (wake cached ALS) + 32 (True Tone); bit 4 keep-alive off */
+/* sweet_bl_fix is defined in bsd/dev/nami/core/nami_display.c */
 /* sweet_bl_nits (default 1) lives in core/nami_display.c (SYS-12 step 6) */
 uint32_t sweet_bl_min = SWEET_BL_MIN;   /* USR-03: optional DCS 0x51 panel floor (boot-arg sweetblmin=) */
 }
@@ -9295,8 +9295,7 @@ sweet_tt_line(void)
  * kept in a buffer and printed with the 5 s line, never from the latch path). No locks: a try-lock word as 1107; the
  * vsync tick is 1107's sweet_tt.tick (stored on every tick already). 0 = one load per hook.
  */
-extern "C" uint32_t sweet_pace_trace;
-uint32_t sweet_pace_trace = 0;
+/* sweet_pace_trace is defined in bsd/dev/nami/core/nami_display.c */
 #define SWEET_PT_BINS   256             /* 0.5 ms bins to 128 ms */
 #define SWEET_PT_ST     8               /* idle, swap->sub, gate, sub->gpudone, gpudone->latch, wait (done->flip), flip->latch, swap->swapend */
 #define SWEET_PT_SLOW   16
@@ -13258,7 +13257,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 #include "nami_poke.h"
 #endif
 static const struct nami_display_ops sweet_fb_display_ops = {
-	.logical_size = sweet_fb_logical_size,
+	.logical_size      = sweet_fb_logical_size,
+	.pace_trace_touch  = sweet_pace_trace_touch,
+	.touch_trace_event = sweet_touch_trace_event,
 };
 
 static void

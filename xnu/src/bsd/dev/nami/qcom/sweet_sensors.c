@@ -2257,5 +2257,13 @@ sweet_sensors_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(130, "sensors", sweet_sensors_init);
+#include "nami_sensors.h"
+
+static void
+sweet_sensors_startup(void)
+{
+	nami_sensors_register_wake(sweet_sensors_wake);
+	sweet_sensors_init();
+}
+NAMI_STARTUP_ENTRY(130, "sensors", sweet_sensors_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

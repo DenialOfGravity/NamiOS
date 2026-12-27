@@ -72,7 +72,7 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
 void sweet_gpu_panel_stride(uint32_t stride);
 
 /* Panel mapping for touch (SweetHID.cpp): zero extents = CPU crop, otherwise the GPU's fitted rectangle. */
-int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+#include "nami_display.h"
 
 struct a6_gpu sweet_gpu_dev;
 #define gpu sweet_gpu_dev
@@ -4906,6 +4906,7 @@ static const struct nami_gpu_surface_ops sweet_gpu_surf_ops = {
 	.wait_fence_ns = sweet_gpu_wait_fence_ns,
 	.submit_ring   = sweet_gpu_submit_ring,
 	.pool_alloc    = sweet_gpu_pool_alloc,
+	.prewake       = sweet_gpu_prewake,
 };
 
 static void

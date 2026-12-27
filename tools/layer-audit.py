@@ -46,7 +46,7 @@ LAYERS = {
     'iokit_qcom': 'iokit/Kernel/arm/nami/qcom',
 }
 DRIVERS = ('qcom', 'periph', 'iokit_qcom')
-GENERAL = ('core', 'osfmk', 'iokit', 'apple')
+GENERAL = ('core', 'osfmk', 'iokit', 'ours', 'apple')
 TOPS = ('bsd', 'osfmk', 'iokit', 'pexpert', 'libkern', 'security', 'libsa', 'san')
 SOURCES = ('.c', '.cpp', '.s')
 

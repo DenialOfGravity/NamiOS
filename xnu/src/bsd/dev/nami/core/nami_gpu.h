@@ -21,6 +21,7 @@ struct nami_gpu_surface_ops {
 	int      (*wait_fence_ns)(uint32_t fence, uint64_t timeout_ns);
 	unsigned (*submit_ring)(void);
 	int      (*pool_alloc)(uint64_t bytes, uint64_t *pa);
+	void     (*prewake)(int why);
 };
 
 extern const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
@@ -59,6 +60,15 @@ nami_gpu_pool_alloc(uint64_t bytes, uint64_t *pa)
 		return ENODEV;
 	}
 	return ops->pool_alloc(bytes, pa);
+}
+
+static inline void
+nami_gpu_prewake(int why)
+{
+	const struct nami_gpu_surface_ops *ops = __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+	if (ops != NULL && ops->prewake != NULL) {
+		ops->prewake(why);
+	}
 }
 
 #ifdef __cplusplus

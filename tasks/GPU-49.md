@@ -54,6 +54,18 @@ of the same bugs. Its commits were read, not run. If code is copied, credit it i
    a heap that never fills costs an allocation for each pass. On `main` the heap fills once and stays full, which hides this.
    The branch has `HM_HEAP_REUSE=0|1` (default 1, 0 in `backboardd`); with 0 a resource's `-heap` also stays nil, as on `main`. `HM_POOL_LOG` prints
    running totals of textures made, made from heaps, refused and given back.
+   **Measured (2026-12-27, one boot, `transition-bench.py` 2 rounds a leg, legs 0 1 0 0 1):** the same rise in textures, no rise in CPU.
+
+   | `HM_HEAP_REUSE` in `backboardd` | textures made a leg | a frame | `backboardd` CPU a frame | frames of 3+ vsyncs |
+   |---|---|---|---|---|
+   | 0 (as `main`) | 2,477 / 2,652 / 3,031 | 1.2 | 18.2 / 17.5 / 18.6 ms | 6.1 / 5.5 / 6.2 % |
+   | 1 | 16,506 / 15,762 | 7.5 | 19.3 / 17.6 ms | 6.1 / 6.3 % |
+
+   With 0 CA gets 76-84 textures from its heap, which then stays full. The likely reason the rest costs us nothing (inferred): the phone's env has
+   `backboardd:HM_RT_CACHE=128` and `HM_TEX_CACHE_ALL=1`, so a new texture is a cached allocation. Not measured with the template's 32 MB.
+   **Decision: keep the exception.** It works, and giving back in `backboardd` gains nothing for 6 times the allocations.
+   Left over: `hakiosCounted:` makes the texture before it finds the heap full, so each refusal (about 800 a leg) is an allocation made and thrown away.
+   `heapTextureSizeAndAlignWithDescriptor:` could answer first.
 2. **Zeros for a memoryless attachment that is read before it is written (`af33d5c7`, `a90acc3e`): low priority.** On davinci recycled memory showed as
    a corrupted lock-screen clock. The owner has not seen that here for a long time. The likely reason (inferred, no before/after test): with
    `HM_UBWC_MEMLESS=1` a large memoryless attachment is a compressed texture and `backboardd:HM_UBWC_ZERO=12288` zeroes it when it is made
@@ -92,7 +104,7 @@ Fix every Critical and High memory-safety, deadlock, handle-lifetime, and correc
    - Build and deploy `NamiMetal.bundle`, run `hm3dtest` and UI/Maps/Photos/Safari/P010 media smoke tests, and run UBWC-off `pa27 shot --panel`.
 
 5. **From the davinci port:**
-   - Compare `HM_HEAP_REUSE=0` and `1` for `backboardd` in one boot (textures made a frame, CPU, `transition-bench.py`) and keep the better default.
+   - `HM_HEAP_REUSE`: done, off in `backboardd` (item 1). Optional: check the size before the allocation in `hakiosCounted:`.
    - Bound the event wait (item 3) with a host or on-device case for both orders; go through the blit paths for shadow copies (item 4).
 
 ## Done when

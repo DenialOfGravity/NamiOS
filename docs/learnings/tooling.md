@@ -347,3 +347,7 @@ Evidence: 0ea48493 has the 22 files, its parents 7a1846f5 and c96667b2 have none
 ### L85 · 2026-12-28 00:20 · SYS-36/antigravity · r27-sys07-2 (1E01442F) · observed
 shim/shim.c:shim_main() captures ticks_enter before running two uncached FDT scans (arm,pl011 and psci) and only prints 'NamiOS shim v3 (FDT), entered at <ms>' afterwards via ms_now(), while core/nami_shimlog.c prints h->t_enter/19200. On Pixel 5's 669 KB DTB that uncached scan adds ~298 ms (loader: jump vs h->t_jump adds ~5 ms for save_before_jump), so log-matching tools like installer/report.py must allow ours_enter - said_enter up to ~500 ms and said_jump - ours_jump up to ~150 ms.
 Evidence: r27-sys36-1 (6C3DAD8C) and r27-sys36-panic crash #34: shim logged entered=19319/22223 ms vs kernel SWEET SHIM entered=19021/21925 ms (+298 ms) and jump=21529/24433 ms vs 21534/24438 ms (+5 ms)
+
+### L86 · 2026-12-28 00:20 · SYS-36/antigravity · r27-sys07-2 (1E01442F) · observed
+On iOS 27.3 NamiOS userland, /var/local/bin/toybox does not include the dd applet ('toybox: Unknown command dd', exit 127); /var/local/bin/dd is a symlink to /var/local/bin/toybox-full. Remote SSH scripts reading /dev/rufsroot0 or other devices must call dd with PATH=/var/local/bin:$PATH rather than 'toybox dd'.
+Evidence: r27-sys36-1 SSH check: 'toybox dd' returned exit 127, while 'dd if=/dev/rufsroot0 bs=4096 skip=28601338 count=1' read SWEETLOG in 1 ms (installer/report.py 66d5ae64)

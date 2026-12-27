@@ -5867,6 +5867,8 @@ sweet_wlan_ap_create(const char *ifname, uint8_t mac_inout[6])
 	return redwood_ap_net_create(ifname, mac);
 }
 
+int sweet_wlan_ap_stop(void);
+
 int
 sweet_wlan_ap_delete(void)
 {
@@ -6311,9 +6313,53 @@ static const struct nami_syssleep_ops sweet_wlan_sleep_ops = {
 	.after_wake   = sweet_wlan_after_wake,
 };
 
+static int
+sw_ap_vif_op(bool create, const char *ifname, uint8_t mac_inout[6])
+{
+	return create ? sweet_wlan_ap_create(ifname, mac_inout) : sweet_wlan_ap_delete();
+}
+
+static int
+sw_ap_run_op(const struct sweet_ap_start_cfg *cfg)
+{
+	return cfg != NULL ? sweet_wlan_ap_start(cfg) : sweet_wlan_ap_stop();
+}
+
+static int
+sw_ap_sta_ctl_op(const uint8_t mac[6], int op, uint16_t reason)
+{
+	switch (op) {
+	case NAMI_AP_STA_AUTH:
+		return sweet_wlan_ap_sta_authorize(mac, true);
+	case NAMI_AP_STA_UNAUTH:
+		return sweet_wlan_ap_sta_authorize(mac, false);
+	case NAMI_AP_STA_DISASSOC:
+		return sweet_wlan_ap_sta_kick(mac, reason, false);
+	case NAMI_AP_STA_DEAUTH:
+		return sweet_wlan_ap_sta_kick(mac, reason, true);
+	default:
+		return EINVAL;
+	}
+}
+
+static const struct nami_wlan_ap_ops sweet_wlan_ap_ops = {
+	.enabled      = sweet_wlan_ap_enabled,
+	.vif          = sw_ap_vif_op,
+	.run          = sw_ap_run_op,
+	.set_ies      = sweet_wlan_ap_set_ies,
+	.install_key  = sweet_wlan_ap_install_key,
+	.sta_ctl      = sw_ap_sta_ctl_op,
+	.get_sta_ie   = sweet_wlan_ap_get_sta_ie,
+	.get_stations = sweet_wlan_ap_get_stations,
+	.get_state    = sweet_wlan_ap_get_state,
+	.tx_ether     = sweet_wlan_ap_tx_ether,
+};
+
 static void
 sweet_wlan_startup(void)
 {
+	nami_wlan_ap_register(&sweet_wlan_ap_ops);
+	nami_wlan_register_ps_state(sweet_wlan_ps_state);
 	nami_sleep_register_driver(&sweet_wlan_sleep_ops);
 	sweet_wlan_init();
 }

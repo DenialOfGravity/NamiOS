@@ -361,9 +361,11 @@ def load_required_board_keys(repo_dir=None, git_sha=None):
     return keys
 
 
-def validate_nami_board_node(root, required_keys):
+def validate_nami_board_node(root, required_keys, fdt_only=False, board_only_addrs=None):
     """Validate that root's /chosen/nami-board has all metadata, addrs, irqs, and streams required by the kernel.
 
+    When fdt_only=True (MKIMAGE_ADT_FDT_ONLY=1), only metadata and board_only_addrs are required
+    in the ADT because all FDT-discoverable addrs/irqs/streams are populated from ABL's live FDT.
     Raises ValueError naming every missing or malformed property.
     """
     chosen = next((c for c in root.children if c.name == 'chosen'), None)
@@ -378,19 +380,24 @@ def validate_nami_board_node(root, required_keys):
         v = board.prop(meta)
         if v is None or len(v.rstrip(b'\0')) == 0:
             missing.append(meta)
-    for k in required_keys.get('addrs') or ():
+    req_addrs = required_keys.get('addrs') or ()
+    if fdt_only:
+        keep = set(board_only_addrs or ())
+        req_addrs = [k for k in req_addrs if k in keep]
+    for k in req_addrs:
         v = board.prop(k)
         if v is None or len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
             missing.append(k)
-    for k in required_keys.get('irqs') or ():
-        v = board.prop(k)
-        if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
-            missing.append(k)
-    for k in required_keys.get('streams') or ():
-        v = board.prop(k)
-        # 0 is a valid stream ID (e.g. GPU gfx3d_user = [0, 0x401]): check property presence and 8-byte layout only.
-        if v is None or len(v) != 8:
-            missing.append(k)
+    if not fdt_only:
+        for k in required_keys.get('irqs') or ():
+            v = board.prop(k)
+            if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+                missing.append(k)
+        for k in required_keys.get('streams') or ():
+            v = board.prop(k)
+            # 0 is a valid stream ID (e.g. GPU gfx3d_user = [0, 0x401]): check property presence and 8-byte layout only.
+            if v is None or len(v) != 8:
+                missing.append(k)
     if missing:
         raise ValueError(f"/chosen/nami-board missing {len(missing)} required key(s): {', '.join(missing)}")
 
@@ -406,8 +413,12 @@ def _max_phandle(root):
     return hi
 
 
-def build_nami_board_node(device_data, phandle_val):
-    """Build the /chosen/nami-board ADT node from parsed device.toml data."""
+def build_nami_board_node(device_data, phandle_val, fdt_only=False):
+    """Build the /chosen/nami-board ADT node from parsed device.toml data.
+
+    When fdt_only=True, omit FDT-discoverable [soc.addrs], [soc.irqs], and [soc.streams],
+    keeping only metadata, default-boot-args, and [soc].board_only_addrs.
+    """
     dev = device_data.get('device') or {}
     for req in ('codename', 'model', 'soc'):
         if not dev.get(req):
@@ -418,6 +429,7 @@ def build_nami_board_node(device_data, phandle_val):
     addrs = soc.get('addrs') or {}
     irqs = soc.get('irqs') or {}
     streams = soc.get('streams') or {}
+    board_only = set(soc.get('board_only_addrs') or ())
 
     props = [
         ('AAPL,phandle', u32(phandle_val)),
@@ -431,31 +443,34 @@ def build_nami_board_node(device_data, phandle_val):
 
     for k, v in addrs.items():
         ks = str(k)
+        if fdt_only and ks not in board_only:
+            continue
         if not ks.isascii() or len(ks) >= 32:
             raise ValueError(f'[soc.addrs] key {ks!r} must be ASCII and < 32 bytes for ADT')
         if ks in _NAMI_BOARD_RESERVED_KEYS or ks.startswith(('irq-', 'stream-')):
             raise ValueError(f'[soc.addrs] key {ks!r} collides with /chosen/nami-board metadata or prefix')
         props.append((ks, u64(int(v))))
 
-    for k, v in irqs.items():
-        prop = f'irq-{k}'
-        if not prop.isascii() or len(prop) >= 32:
-            raise ValueError(f'[soc.irqs] prop {prop!r} must be ASCII and < 32 bytes for ADT')
-        iv = int(v)
-        if iv < 0 or iv > 0xffffffff:
-            raise ValueError(f'[soc.irqs].{k} out of uint32 range: {iv}')
-        props.append((prop, u32(iv)))
+    if not fdt_only:
+        for k, v in irqs.items():
+            prop = f'irq-{k}'
+            if not prop.isascii() or len(prop) >= 32:
+                raise ValueError(f'[soc.irqs] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+            iv = int(v)
+            if iv < 0 or iv > 0xffffffff:
+                raise ValueError(f'[soc.irqs].{k} out of uint32 range: {iv}')
+            props.append((prop, u32(iv)))
 
-    for k, v in streams.items():
-        prop = f'stream-{k}'
-        if not prop.isascii() or len(prop) >= 32:
-            raise ValueError(f'[soc.streams] prop {prop!r} must be ASCII and < 32 bytes for ADT')
-        if not isinstance(v, (list, tuple)) or len(v) != 2:
-            raise ValueError(f'[soc.streams].{k} must be [sid, mask], got {v!r}')
-        sid, mask = int(v[0]), int(v[1])
-        if sid < 0 or sid > 0xffffffff or mask < 0 or mask > 0xffffffff:
-            raise ValueError(f'[soc.streams].{k} out of uint32 range: {v!r}')
-        props.append((prop, u32(sid, mask)))
+        for k, v in streams.items():
+            prop = f'stream-{k}'
+            if not prop.isascii() or len(prop) >= 32:
+                raise ValueError(f'[soc.streams] prop {prop!r} must be ASCII and < 32 bytes for ADT')
+            if not isinstance(v, (list, tuple)) or len(v) != 2:
+                raise ValueError(f'[soc.streams].{k} must be [sid, mask], got {v!r}')
+            sid, mask = int(v[0]), int(v[1])
+            if sid < 0 or sid > 0xffffffff or mask < 0 or mask > 0xffffffff:
+                raise ValueError(f'[soc.streams].{k} out of uint32 range: {v!r}')
+            props.append((prop, u32(sid, mask)))
 
     return node('nami-board', props)
 
@@ -490,7 +505,7 @@ def apply_cpu_cluster_types(root, device_data):
     return updated
 
 
-def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None):
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None, fdt_only=False):
     """Idempotently install or update /chosen/nami-board and /cpus cluster-type from device.toml.
 
     Returns a short summary string if anything was added or updated, or None if already identical.
@@ -511,7 +526,7 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_s
         old = None
         ph_val = _max_phandle(root) + 1
 
-    new_node = build_nami_board_node(data, ph_val)
+    new_node = build_nami_board_node(data, ph_val, fdt_only=fdt_only)
     board_changed = not (old is not None and old.props == new_node.props and old.children == new_node.children)
     if board_changed:
         if existing_idx is not None:
@@ -527,12 +542,18 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_s
     dev = data['device']
     if board_changed:
         soc = data.get('soc') or {}
-        n_addrs = len(soc.get('addrs') or {})
-        n_irqs = len(soc.get('irqs') or {})
-        n_streams = len(soc.get('streams') or {})
-        parts.append(
-            f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs, {n_irqs} irqs, {n_streams} streams)"
-        )
+        if fdt_only:
+            n_addrs = len(set(soc.get('addrs') or ()) & set(soc.get('board_only_addrs') or ()))
+            parts.append(
+                f"/chosen/nami-board={dev['codename']} (fdt-only: {n_addrs} board-only addrs, 0 irqs, 0 streams)"
+            )
+        else:
+            n_addrs = len(soc.get('addrs') or {})
+            n_irqs = len(soc.get('irqs') or {})
+            n_streams = len(soc.get('streams') or {})
+            parts.append(
+                f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs, {n_irqs} irqs, {n_streams} streams)"
+            )
     if cpus_updated:
         parts.append(f"/cpus cluster-type updated ({cpus_updated} CPUs)")
     return '; '.join(parts)

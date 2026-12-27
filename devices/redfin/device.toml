@@ -127,6 +127,26 @@ gpu_boot_files = [
 wlan_board_data = "bdwlan-redfin.bin"
 modem_rfc = "549_38_0.mbn"
 
+# Keys that are NamiOS RAM carve-outs or SoC-internal constants absent from ABL's Linux FDT.
+# In FDT-only test images (MKIMAGE_ADT_FDT_ONLY=1), only these [soc.addrs] remain in /chosen/nami-board;
+# all other 72 addrs, 24 IRQs, and 26 SMMU streams are discovered at boot from ABL's live FDT.
+[soc]
+board_only_addrs = [
+    "tlmm_south",
+    "tlmm_west",
+    "tlmm_east",
+    "rpmh_dict",
+    "klog_mirror",
+    "rmtfs_mem",
+    "mdss_carve",
+    "dsi_pkt_mem",
+    "venus_qblk",
+    "venus_smmu_tbl",
+    "venus_np_slot",
+    "gpu_trail",
+    "wlan_pool",
+]
+
 # SM7250 (lito) physical MMIO and reserved-memory addresses verified against /sys/firmware/fdt (devices/redfin/soc.args).
 [soc.addrs]
 smem = 0x80900000

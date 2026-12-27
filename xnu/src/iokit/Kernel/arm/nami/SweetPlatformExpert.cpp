@@ -276,7 +276,12 @@ NamiPlatformExpert::start(IOService *provider)
 {
 	sweet_log_mirror_start();       /* crash rescue: bsd/dev/sweet_ufs.c */
 	sweet_stall_start();            /* kernel stall detector: osfmk/arm64/sweet_stall.c */
-	IOLog("SWEET: starting device-tree platform expert\n");
+	IOLog("SWEET: starting device-tree platform expert (board=%s source=%s)\n",
+	    nami_board_codename(), nami_board_source());
+	if (nami_board_missing()[0] != '\0') {
+		IOLog("NAMI BOARD: keys missing from /chosen/nami-board (fell back to builtin): %s\n",
+		    nami_board_missing());
+	}
 	/* USR-13: iBoot normally fills syscfg identity properties on IODeviceTree:/
 	 * and hardware identity keys on /chosen. Without serial-number / IOPlatformSerialNumber,
 	 * MGCopyAnswer("SerialNumber") returns NULL (blocking absd/Absinthe init). */

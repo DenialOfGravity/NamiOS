@@ -37,5 +37,8 @@ SYSCTL_PROC(_nami_board, OID_AUTO, defaults, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
     "NamiOS board-default boot-args");
 SYSCTL_PROC(_nami_board, OID_AUTO, source, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     (void *)nami_board_source, 0, sysctl_nami_board_str, "A",
-    "NamiOS board data source (adt or builtin)");
+    "NamiOS board data source (adt, adt+builtin, or builtin)");
+SYSCTL_PROC(_nami_board, OID_AUTO, missing, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    (void *)nami_board_missing, 0, sysctl_nami_board_str, "A",
+    "Board keys absent from /chosen/nami-board that fell back to builtin");
 #endif /* ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */

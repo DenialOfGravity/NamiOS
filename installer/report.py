@@ -280,6 +280,10 @@ PANIC_LINE = re.compile(
     r"(?:NAMI|SWEET) STALL)", re.I)
 
 
+# The first sign of iOS in the log. Before it, only the kernel can have written there.
+IOS_START = re.compile(r"load_init_program: attempting|exec launchd|libignition: |com\.apple\.|dyld\[\d|Allowing spawn of|(?:EXIT|SMP) ")
+
+
 def _body(line: str) -> str:
     return STAMP.sub("", line)
 
@@ -287,10 +291,12 @@ def _body(line: str) -> str:
 def kept_lines(lines: list[str]) -> list[str]:
     """The lines of a kernel log that may go into the report."""
     kept: list[str] = []
-    ios_runs = False
+    # A log without its start may begin in the middle of iOS: then only known lines are kept from the first one on.
+    ios_runs = not any(KERNEL_START.match(ln) for ln in lines[:20])
     panic_left = 0
     for line in lines:
         body = _body(line)
+        ios_runs = ios_runs or IOS_START.match(body) is not None
         if PANIC_START.match(body):
             panic_left = 120
         in_panic = panic_left > 0 and PANIC_LINE.match(body) is not None
@@ -305,8 +311,6 @@ def kept_lines(lines: list[str]) -> list[str]:
         if keep:
             kept.append(re.sub(r"(pid \d+: )(\S.*)", lambda m: m.group(1) + (
                 m.group(2) if m.group(2).split(":")[0].strip() in SYSTEM_PROCS else "[app]"), line) if in_panic else line)
-        if body.startswith("exec launchd"):
-            ios_runs = True
     return kept
 
 
@@ -377,7 +381,7 @@ KERNEL_STAGES = (
     ("Hardware drivers are starting", re.compile(r"NAMI STARTUP: running ")),
     ("All hardware drivers were started", re.compile(r"NAMI STARTUP: done")),
     ("The iOS storage volume was found", re.compile(r"BSD root: |apfs-rw: root_device mounted")),
-    ("iOS started its first process", re.compile(r"exec launchd")),
+    ("iOS started its first process", re.compile(r"load_init_program: attempting to load /sbin/launchd|exec launchd")),
     ("iOS opened the screen", re.compile(r"(?:NAMI|SWEET) FB: backboardd sel|SMP backboardd\[")),
     ("iOS draws to the screen", re.compile(r"(?:NAMI|SWEET) SCANOUT: 5s: frames [1-9]")),
 )
@@ -501,6 +505,9 @@ def analyse(b: Boot, ev: Evidence) -> None:
         b.verdict = f"The log ends while the driver '{b.drivers_started[-1]}' was starting."
     elif any(re.match(r"(?:NAMI|SWEET) CMD: rebooting", s) for s in bodies[-40:]):
         b.verdict = "The phone was told to restart. It had got as far as: " + reached + "."
+    elif b.stages[-1][1]:
+        b.verdict = "This boot worked: iOS draws to the screen. The log ends without a crash message."
+        b.advice = ["If something went wrong later, say what you were doing and what the screen showed."]
     else:
         b.verdict = "The log ends without a crash message. Last step reached: " + reached + "."
         b.advice = ["That means a hang, a reset by the watchdog or the phone's firmware, or that it was switched off.", photo]
@@ -559,7 +566,7 @@ def render(ev: Evidence, b: Boot, screen: str = "") -> str:
     if b.drivers_started:
         done = any(s.startswith("NAMI STARTUP: done") for s in bodies)
         out += [f"Started in this order{'' if done else ' (the last one did not finish)'}: " + ", ".join(b.drivers_started), ""]
-    boot_end = next((i for i, ln in enumerate(kept) if _body(ln).startswith("exec launchd")), len(kept))
+    boot_end = next((i for i, ln in enumerate(kept) if IOS_START.match(_body(ln))), len(kept))
     trouble = [ln for ln in kept[:boot_end] if TROUBLE.search(ln)]
     if trouble:
         out += ["Lines before iOS started that mention something missing or failing (some are normal):", "", *_fence(trouble[:60])]

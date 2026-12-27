@@ -82,6 +82,7 @@ static NSString *const kSource = @""
 "  float2 q = i.v.xy * f.k + f.o; float4 t = f.m[0] * q.x + f.m[1] * q.y + f.m[3]; V o; o.p = view.m * float4(t.xy, i.v.z * 2 - 1, 1); o.c = f.color; return o; } }\n"
 "fragment float4 costly(V v [[stage_in]]) { float4 a = v.p * 0.001; for (int k = 0; k < 40; k++) a = fma(a, v.c, a.yzwx * 0.5); return float4(fract(a.xyz), 1); }\n"
 "fragment float4 tex(V v [[stage_in]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(v.p.xy)); }\n"
+"fragment half4 texh(V v [[stage_in]], texture2d<half> t [[texture(0)]]) { constexpr sampler s(filter::linear); return t.sample(s, v.p.xy / 64); }\n"
 "fragment float4 lod(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, float2(0.5), level(8)); }\n"
 "fragment float4 deptht(V v [[stage_in]], depth2d<float> t [[texture(0)]]) { return float4(t.read(uint2(v.p.xy)), 0, 0, 1); }\n"
 "fragment float4 count(V v [[stage_in]], device atomic_uint *n [[buffer(1)]]) { atomic_fetch_add_explicit(n, 1, memory_order_relaxed); return v.c; }\n"
@@ -1896,6 +1897,57 @@ static id dumped(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, NSError **e)
 	return pipelineWas(self, _cmd, d, e);
 }
 
+/* (GPU-50) a decoder's 10-bit picture ('x420', two planes) under Metal's private format 543, which reads as (Cr, Y, Cb): what
+ * QuartzCore samples an HDR video through once something is drawn over it. As it is, and through descriptor swizzles. */
+static void t_p010(void)
+{
+	enum { W = 64, H = 64, Row = 128 };
+	static const uint16_t kY = 0x8000, kCb = 0x4000, kCr = 0xc000;
+	static const struct { const char *name; uint8_t s[4]; uint32_t want; } c[] = {
+		{ "p010-raw", { 2, 3, 4, 5 }, 0xff4080bf }, { "p010-ycbcr", { 3, 4, 2, 5 }, 0xffbf4080 }, { "p010-ycrcb", { 3, 2, 4, 1 }, 0xff40bf80 },
+	};
+	NSArray *planes = @[ @{ (id)kIOSurfacePlaneWidth: @(W), (id)kIOSurfacePlaneHeight: @(H), (id)kIOSurfacePlaneBytesPerRow: @(Row), (id)kIOSurfacePlaneBytesPerElement: @2,
+				(id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(Row * H) },
+			     @{ (id)kIOSurfacePlaneWidth: @(W / 2), (id)kIOSurfacePlaneHeight: @(H / 2), (id)kIOSurfacePlaneBytesPerRow: @(Row), (id)kIOSurfacePlaneBytesPerElement: @4,
+				(id)kIOSurfacePlaneOffset: @(Row * H), (id)kIOSurfacePlaneSize: @(Row * H / 2) } ];
+	IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfacePixelFormat: @(0x78343230),
+		(id)kIOSurfaceAllocSize: @(Row * H * 3 / 2), (id)kIOSurfacePlaneInfo: planes });
+	id<MTLRenderPipelineState> ps = pipeline(@"vquad", @"tex", MTLPixelFormatInvalid, nil), half = pipeline(@"vquad", @"texh", MTLPixelFormatInvalid, nil);
+
+	if (!surface) {
+		result("p010-raw", NO, @"no surface");
+		return;
+	}
+	IOSurfaceLock(surface, 0, NULL);
+	uint16_t *y = IOSurfaceGetBaseAddressOfPlane(surface, 0), *uv = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+	for (unsigned i = 0; i < W * H; i++) y[i] = kY;
+	for (unsigned i = 0; i < W * H / 4; i++) uv[2 * i] = kCb, uv[2 * i + 1] = kCr;
+	IOSurfaceUnlock(surface, 0, NULL);
+	for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+		uint32_t got[2] = { 0, 0 };
+		NSString *err = nil;
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)543 width:W height:H mipmapped:NO];
+		d.usage = MTLTextureUsageShaderRead;
+		d.swizzle = MTLTextureSwizzleChannelsMake(c[i].s[0], c[i].s[1], c[i].s[2], c[i].s[3]);
+		id<MTLTexture> src = [dev newTextureWithDescriptor:d iosurface:surface plane:0];
+		for (int h = 0; h < 2 && src; h++) {
+			id<MTLTexture> t = target();
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+			[e setFragmentTexture:src atIndex:0];
+			draw(e, h ? half : ps, kFull);
+			[e endEncoding];
+			err = finish(cb) ?: err;
+			got[h] = pixel(t, 20, 20, 0);
+		}
+		BOOL ok = src != nil && !err;
+		for (int h = 0; h < 2; h++)
+			for (int b = 0; b < 32; b += 8) ok &= abs((int)(got[h] >> b & 0xff) - (int)(c[i].want >> b & 0xff)) <= 1;
+		result(c[i].name, ok, @"%08x, as half %08x (%08x), %@", got[0], got[1], c[i].want, src ? err : @"no texture");
+	}
+	CFRelease(surface);
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1905,7 +1957,7 @@ int main(int argc, char **argv)
 			{ "layers", t_layers }, { "viewports", t_viewports }, { "stencil", t_stencil }, { "stage-in", t_stagein }, { "levels", t_levels }, { "groups", t_groups }, { "morph", t_morph },
 			{ "indirect", t_indirect }, { "reflection", t_reflection }, { "scene", t_scene }, { "omni", t_omni },
 			{ "events", t_events }, { "nocopy", t_nocopy }, { "batch", t_batch },
-			{ "flatvary", t_flatvary }, { "deriv", t_deriv }, { "lodquery", t_lodquery }, { "lrz", t_lrz }, { "cull", t_cull }, { "bits", t_bits },
+			{ "flatvary", t_flatvary }, { "deriv", t_deriv }, { "lodquery", t_lodquery }, { "lrz", t_lrz }, { "cull", t_cull }, { "bits", t_bits }, { "p010", t_p010 },
 		};
 		setenv("HAKIOS_METAL_ALL", "1", 1);   /* the plug-in shows itself to the processes it lists alone */
 		NSString *path = @(getenv("HM3D_BUNDLE") ?: "/System/Library/Extensions/NamiMetal.bundle");

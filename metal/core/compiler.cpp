@@ -2930,6 +2930,9 @@ bool lowerYcbcrTex(Translation& t, const YcbcrLowering& yc, std::string* why) {
                 }
                 nir_def_init(&ctex->instr, &ctex->def, origComps, origBits);
                 nir_builder_instr_insert(&b, &ctex->instr);
+                // (GPU-50) ir3 counts NTEX from here, and gather_info does not: a texture past NTEX reads as zero without
+                // an error (an HDR video under the player's controls came out green: no Cb, no Cr)
+                BITSET_SET(nir->info.textures_used, slot.auxSlot);
                 nir_def* y = nir_channel(&b, &tex->def, 0);
                 nir_def* cb = nir_channel(&b, &ctex->def, 0);
                 nir_def* cr = nir_channel(&b, &ctex->def, 1);
@@ -3576,7 +3579,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
             h.mix(&rotation, 1);
         }
         if (ycbcr != nullptr && ycbcr->any()) {
-            static const char kYcTag[] = "yc1";
+            static const char kYcTag[] = "yc2";
             h.mix(kYcTag, sizeof(kYcTag));
             h.mix(ycbcr->slots, sizeof(ycbcr->slots));
             h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));
@@ -3901,7 +3904,7 @@ std::unique_ptr<CompiledKernel> compileAirImpl(const void* bitcode, size_t size,
             }
         }
         if (ycbcr != nullptr && ycbcr->any()) {
-            static const char kYcTag[] = "yc1";
+            static const char kYcTag[] = "yc2";
             h.mix(kYcTag, sizeof(kYcTag));
             h.mix(ycbcr->slots, sizeof(ycbcr->slots));
             h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));

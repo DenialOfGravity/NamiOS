@@ -2481,6 +2481,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (fs543 != nullptr) {
         CHECK_EQ(fs543->stage.k.textures[0].kind, kTexSampled);
         CHECK_EQ(fs543->stage.k.textures[1].kind, kTexSampled);
+        CHECK_EQ(fs543->stage.k.numSamp, 2u);   // (GPU-50) SP_FS_CONFIG's NTEX: a texture past it reads as zero, no error
     } else {
         std::printf("       P010 543 fs failed: %s\n", why.c_str());
     }
@@ -2495,6 +2496,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (fs505 != nullptr) {
         CHECK_EQ(fs505->stage.k.textures[0].kind, kTexSampled);
         CHECK_EQ(fs505->stage.k.textures[2].kind, kTexSampled);
+        CHECK_EQ(fs505->stage.k.numSamp, 3u);
     } else {
         std::printf("       P010 505 fs failed: %s\n", why.c_str());
     }
@@ -2518,6 +2520,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (k543 != nullptr) {
         CHECK_EQ(k543->kernel.textures[0].kind, kTexSampled);
         CHECK_EQ(k543->kernel.textures[2].kind, kTexSampled);
+        CHECK(k543->kernel.numSamp >= 3u);
     } else {
         std::printf("       P010 543 cs failed: %s\n", why.c_str());
     }

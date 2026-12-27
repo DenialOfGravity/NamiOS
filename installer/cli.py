@@ -6,6 +6,7 @@ Subcommands:
   pull-device   Read-only pull of Pixel 5 firmware & per-device calibration over USB (ADB/TWRP)
   build         Build APFS rootfs + AVB boot.img + TWRP flashable ZIP end-to-end
   flash         Flash built outputs to Pixel 5 (ram-boot, push-twrp-zip, or flash-full)
+  report        Explain a failed boot: one file with how far it got, private data removed
   pack-oss      Maintainer helper: package clean open-source builds into a release tarball
   ui            Launch the local drag-and-drop Web UI (auto-opens in your browser)
 """
@@ -24,6 +25,7 @@ from .builder import BuildConfig, clean_work_dir, run_build
 from .catalog import ACTIVE_DEVICE, INPUT_SLOTS, IOS_BUILD, IOS_VERSION, PIXEL_MODEL, list_device_profiles
 from .device import boot_twrp_ram, flash_device, probe_device, pull_from_device
 from .oss_pack import pack_oss_bundle, pack_oss_release
+from .report import DEFAULT_PARTITIONS, SSH_HOST, make_report
 from .scanner import scan_inputs
 
 USE_COLOR = sys.stdout.isatty()
@@ -282,6 +284,29 @@ def cmd_flash(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    res = make_report(
+        from_paths=[Path(p).expanduser().resolve() for p in args.from_paths or []],
+        recovery=Path(args.recovery).expanduser().resolve() if args.recovery else None,
+        partitions=tuple(args.partition or DEFAULT_PARTITIONS),
+        host=args.host,
+        ssh_key=Path(args.ssh_key).expanduser() if args.ssh_key else None,
+        screen=args.screen or "",
+        out=Path(args.out).expanduser().resolve() if args.out else None,
+        log=(lambda _s: None) if args.json else print,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print("\n" + _bold(res["verdict"]))
+    for line in res["advice"]:
+        print(f"  - {line}")
+    print(f"\nReport: {_cyan(res['report'])}")
+    print("Serial numbers, addresses, accounts and app names were removed, and nothing was sent anywhere.")
+    print("Please read it before you attach it to a GitHub issue.")
+    return 0
+
+
 def cmd_pack_oss(args: argparse.Namespace) -> int:
     data = default_data_dir()
     if getattr(args, "release_pack", False):
@@ -425,6 +450,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="Show exact actions without touching the phone")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_flash)
+
+    # report
+    sp = sub.add_parser("report", help="Explain a failed boot: one file with how far it got, private data removed")
+    sp.add_argument("--recovery", help="Recovery image (twrp.img) to start from memory when the phone is in fastboot mode")
+    sp.add_argument("--from", dest="from_paths", action="append", metavar="PATH",
+                    help="Use logs you already have (file or folder, repeatable) instead of a phone")
+    sp.add_argument("--screen", help="What the phone's screen showed, in your own words")
+    sp.add_argument("--partition", action="append", help="Partition NamiOS was installed to (default: userdata, then ios27)")
+    sp.add_argument("--host", default=SSH_HOST, help=f"Address of a running NamiOS (default: {SSH_HOST}, over USB)")
+    sp.add_argument("--ssh-key", help="SSH key for a running NamiOS (default: your usual ones)")
+    sp.add_argument("--out", "-o", help="Where to save the report")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_report)
 
     # pack-oss
     sp = sub.add_parser("pack-oss", help="Maintainer: bundle open-source binaries (zero proprietary files)")

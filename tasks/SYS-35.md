@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | SYS-35/claude |
 | Branch | `task/SYS-35` (worktree `~/wt27/SYS-35`) |
 | Priority | medium |
@@ -51,3 +51,4 @@ installer.
 ## Result log
 
 - 2026-12-27 20:25 SYS-35/claude [r27-sys34-1 (049A751A)]: read cellular L1/L4/L5/L8, userland L11 (addresses and why of each patch). Host done on task/SYS-35 (cfd01651): tools/ios_profile.py finds all 21 24C69 sites with the addresses and words nami_abp.c had, 12/12 in 27.3.1 (24C101), and the 3 main-executable ones in 27.0 and 27.2; kernel takes them from /chosen/nami-ios; removed the dead cc_datacap patch. Kernel built, QEMU smoke PASS, layer-audit/tests ok, image r27-sys35-1 made. next: RAM boot when PWR-24 releases the phone, compare the patch list with the baseline
+- 2026-12-27 20:36 SYS-35/claude [r27-sys35-1 (5DF10C8E)]: merged: task/SYS-35 (e1e46fc7, merge 4f33316a) into local main, not pushed. Verified (userland) on r27-sys35-1 (5DF10C8E, full-driver kernel of cfd01651): nami.board.ios_profile 24C69 21 sites, all 19 process/patch pairs of the r27-sys34-1 baseline on, none refused; cellular registered with pdp_ip0 up, a current location in the weather widget, Settings Battery shows Maximum Capacity 100 %; 5 min up, 0 panic 0 CRASH; bluetoothd SIGABRT is the same as on r27-sys34-1. Not exercised: gnss-ice off path, gnss-qmi (default off), sweetdsc=1 cache. 27.3.1 sites found on the host only, never booted. Left running: r27-sys35-1 (RAM boot; a power cycle returns to the flashed image); no temp state. Later: FairPlay kext layout, resolver in the installer

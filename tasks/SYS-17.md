@@ -5,32 +5,98 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-17` (worktree `~/wt27/SYS-17`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
-| Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-17` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-17` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Priority | tier 3 of 4 |
+| Value / complexity | 3/5 (decouples every discrete IC and Qualcomm PMIC driver from Pixel 5's buses, GPIOs, SPMI SIDs, panel dimensions and battery curves so any phone sharing those chips reuses the exact same kext) / 3/5 |
+| Phone use | medium (one RAM boot per group; touch, keys, haptics, speakers, NFC, torch, battery/charger checks; boot slot untouched) |
+| Owner needed | yes, once at the end: feel haptics, hear speakers, check flashlight, and (if NFC userland is up) tag tap |
+| Depends on | `SYS-11`, `SYS-13` (FDT), `SYS-14` (`nami_geni`, `nami_tlmm`, driver-registered SPMI allow-list) |
+| Related | `SYS-06` (`sweet_nfc.c`), `PWR-26` (`sweet_charger.c`), `SYS-12`, `SYS-14` |
+| Learnings | `input`, `audio`, `power`, `camera`, `kernel` |
+| Visual check | no |
+| Kernel changes | commits on `task/SYS-17` in `xnu/src/bsd/dev/nami/periph/` and `iokit/Kernel/arm/nami/SweetBattery*` (AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+Our `periph/` drivers (and `SweetBattery.cpp`) drive widely used discrete chips and Qualcomm PMIC blocks (found across
+Pixel 4a/4a 5G/5/5a and many Snapdragon phones), yet every one of them hardcodes Pixel 5's board wiring and tuning:
+
+| Driver | Chip / compatible | Hardcoded Pixel 5 wiring & board data |
+|---|---|---|
+| `periph/sweet_haptic.c` | TI `ti,drv2624` LRA | I2C SE9, slave `0x5a`, enable/reset GPIOs, LRA open-loop drive/resonance params |
+| `periph/sweet_cs35l41.c` | Cirrus `cirrus,cs35l41` amps | I2C SE9, two amps `0x40`/`0x41`, reset GPIOs, top/bottom gain (`CS_PCM_GAIN_TOP_BYPASS`), slot map |
+| `periph/sweet_nfc.c` | ST `st,st21nfc` (ST54J) | I2C SE7, slave `0x08`, VEN/IRQ/CLKREQ GPIOs (`12`, `58`, etc.) |
+| `periph/sweet_sects.c` | Samsung `sec,sec_ts` (S6SY79x) | SPI SE0, switch/reset/IRQ GPIOs (`35`, `8`, `9`), panel size `ST_PANEL_W 1080` / `ST_PANEL_H 2340` |
+| `periph/sweet_fpc.c` | Fingerprint `fpc,fpc1020` | Reset GPIO `16` (EAST), IRQ GPIO `112` (WEST) |
+| `periph/sweet_torch.c` | `qcom,qpnp-flash-led-v2` | SPMI `FL_SID=5`, peripheral `0xd3`, temp-alarm SID `4` / `0x2400`, channel mask `0x3` |
+| `periph/sweet_keys.c` | `qcom,pm8916-pon` + PMIC GPIO | PON SID `0` (`0x0810`), Vol-Up PMIC GPIO SID `4` / `0xc400`, active-low polarity |
+| `periph/sweet_charger.c` + `sweet_charge_model.h` | `qcom,pm7250b` SMB5 + ADC5 + BCL | `CHG_SID=2`, `ADC_BASE=0x3100`, `ADC_BAT_THERM=0x4a`, `CHG_FCC_MA=2000`, `CHG_FV_MAX=4450 mV`, Pixel 5 JEITA & thermistor tables |
+| `iokit/.../SweetBattery.cpp` + `SweetBatteryModel.h` | `qcom,qgauge` (PM7250B QG) | `BATT_SID=2`, `kCapacityMah=4000`, QG base `0x4800`, SDAM save base `0xb1a5`, Pixel 5 56x5 OCV lookup tables |
 
 ## Goal
 
+Every chip driver above probes its presence and wiring from the live FDT (`SYS-13`, by standard Linux `compatible`
+string) and board data (`device.toml`), uses `nami_geni` / `nami_tlmm` (`SYS-14`), registers its own SPMI write ranges,
+and cleanly declines to attach (one log line, no panic) when that chip is not present in the FDT.
+
+**Honest scope boundary (what this does and does not do):**
+- This makes each driver **generic for its IC family**: any phone with a `drv2624`, `cs35l41`, `st21nfc`, `sec_ts`,
+  `fpc1020`, `qpnp-flash-led-v2`, `pm8916-pon`, or `pm7250b` SMB5/QG reuses the driver untouched.
+- A phone using a **different IC** (e.g., Goodix/Synaptics touch, NXP SN110 NFC, TFA9874 amp, different PMIC/fuel
+  gauge, or optical under-display fingerprint) still needs a driver for that IC.
+
+## Design
+
+- **I2C/SPI peripherals (`sweet_haptic`, `sweet_cs35l41`, `sweet_nfc`, `sweet_sects`, `sweet_fpc`):**
+  - Match by FDT `compatible` (`ti,drv2624`, `cirrus,cs35l41`, `st,st21nfc`, `sec,sec_ts`, `fpc,fpc1020`).
+  - Read parent GENI SE bus handle + `reg` (I2C slave address or SPI chip-select) and `*-gpios` from FDT.
+  - `sweet_sects.c`: read panel width/height from `boot_args.Video` / board config instead of `ST_PANEL_W`/`ST_PANEL_H`.
+  - `sweet_cs35l41.c`: support 1 or 2 amps dynamically from matching FDT nodes; keep speaker gain / channel-slot
+    mapping in `device.toml` `[audio]` with safe defaults.
+  - `sweet_haptic.c`: keep optional LRA resonance/drive tuning in `device.toml` `[haptics]`.
+- **PMIC peripherals (`sweet_torch`, `sweet_keys`, `sweet_charger`, `NamiBattery`):**
+  - Match by FDT `compatible` under the SPMI bus node to obtain `(spmi_sid, periph_base)` and register only those
+    ranges with `sweet_spmi`'s write allow-list (`SYS-14`).
+  - `sweet_keys.c`: parse `qcom,pm8916-pon` (power + resin) and `gpio-keys` (volume-up on PMIC GPIO or TLMM GPIO) so
+    both PMIC-wired and TLMM-wired volume buttons work.
+  - **Battery & charge chemistry (`SweetBatteryModel.h`, `sweet_charge_model.h`):** keep the pure math functions
+    (and `battery_model_test.cpp`) unchanged, but move the Pixel 5 cell tables (design capacity mAh, OCV charge/discharge
+    curves, ESR, thermistor curve, JEITA step table, max FCC/FV) into `devices/redfin/device.toml` (packed into a
+    compact binary property under `/chosen/nami-board/battery-profile`), with safe conservative charging defaults if a
+    board omits a profile (never over-volt or fast-charge an unknown cell!).
+- **Missing hardware safety:** if a `compatible` node is absent from FDT (or disabled with `status = "disabled"`), log
+  one line and return without touching any bus, GPIO or SPMI register.
+
 ## Steps
 
-1. 
+Commit and RAM-boot after each step. Check active branches (`SYS-06` in `sweet_nfc.c`, `PWR-26` in `sweet_charger.c`)
+before editing those files.
+
+1. **Simple GPIO/I2C/SPI chips:** convert `sweet_fpc.c`, `sweet_haptic.c`, `sweet_sects.c`, `sweet_cs35l41.c` and
+   `sweet_nfc.c` to FDT `compatible` + `nami_geni`/`nami_tlmm` binding (and dynamic screen dimensions for `sweet_sects`).
+   Verify Touch ID, haptics, touch input, stereo speakers and NFC probe.
+2. **Simple PMIC chips:** convert `sweet_torch.c` and `sweet_keys.c` to FDT SPMI SID/base + `gpio-keys` discovery and
+   driver-registered SPMI write ranges. Verify flashlight brightness levels and power / vol+ / vol- keys.
+3. **Battery & charger (`SweetBattery.cpp`, `sweet_charger.c`):** bind SPMI SIDs/bases/ADC channels from FDT; move the
+   Pixel 5 cell capacity, OCV, thermistor and JEITA tables into `devices/redfin/device.toml` -> `/chosen/nami-board`
+   with a host test (`battery_model_test.cpp`) verifying byte-exact table parity and safe fallback on missing profile.
+4. **Negative test (missing chip):** verify that marking a node absent/disabled in a host test or override logs one
+   line and skips init cleanly without panic.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+- **Host:** `battery_model_test.cpp`, `layer-audit.py --check` and `xnu-diff-audit.py --check` pass; none of the
+  listed drivers hardcodes Pixel 5 GPIO numbers, I2C/SPI addresses, SPMI SIDs, `1080x2340`, or cell tables.
+- **verified (driver):** all 9 drivers probe their exact Pixel 5 buses, GPIOs, SIDs and cell tables from FDT +
+  `device.toml`; zero panics or new CRASH lines in 5 minutes.
+- **verified (userland):** touch, keys, Touch ID, battery percentage/charging UI, flashlight toggle, media playback,
+  and haptics work as before.
+- **human-verified:** owner confirms haptics feel, stereo speaker sound, and flashlight behaviour match baseline.
 
 ## Stop and report if
 
-## Result log
+- `NamiBattery` or `sweet_charger` computes a different SOC, temperature, FCC or FV limit after moving the cell tables
+  out of headers: stop immediately and fix before charging on the phone.
+- `SYS-06` (`sweet_nfc.c`) or `PWR-26` (`sweet_charger.c`) is active: coordinate or wait for its merge before editing
+  those files.
 
+## Result log

@@ -57,11 +57,12 @@ HW_MAP = re.compile(r'\b(ml_io_map\w*)\s*\(\s*(?:\(\w+\)\s*)?(0x[0-9a-fA-F]+)')
 NUMBER = re.compile(r'\b(0x[0-9a-fA-F]+|\d+)[uUlL]*\b')
 MIN_ADDRESS = 0x100000      # smaller numbers are offsets inside a block
 
-# Put there by XNU's own macros (SYSCTL_*, LCK_*_DECLARE, TUNABLE, kalloc) because our drivers are compiled as part of
-# the kernel (XNU_KERNEL_PRIVATE). The macros are fine to use: built as a kext they expand to other functions.
+# Put there by XNU's own macros (SYSCTL_*, LCK_*_DECLARE, TUNABLE, kalloc, IOMallocData) because our drivers are
+# compiled as part of the kernel (XNU_KERNEL_PRIVATE). The macros are fine to use: built as a kext they expand to
+# exported functions (_IOMallocData_external, _kalloc_data, ...).
 FROM_MACROS = {'_sysctl_register_oid_early', '_lck_grp_startup_init', '_lck_attr_startup_init', '_lck_mtx_startup_init',
                '_lck_rw_startup_init', '_lck_spin_startup_init', '_kernel_startup_tunable_init', '_kalloc_ext',
-               '_kfree_ext', '___zone_site_register', '_KHEAP_DATA_PRIVATE', '_KHEAP_DEFAULT'}
+               '_kfree_ext', '_IOMalloc_internal', '___zone_site_register', '_KHEAP_DATA_PRIVATE', '_KHEAP_DEFAULT'}
 
 
 def die(text, code=2):

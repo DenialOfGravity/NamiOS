@@ -3048,8 +3048,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
 				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
 			};
-			extern char kernel_uuid_string[];
-			strlcpy(h.uuid, kernel_uuid_string, sizeof(h.uuid));
+			strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
 			bzero(bounce, UFS_BLOCK);
 			memcpy(bounce, &h, sizeof(h));
 			error = ufs_write_blocks(base, 1, UFS_W_LOG);

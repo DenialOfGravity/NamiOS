@@ -48,6 +48,7 @@
 #include <kern/locks.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include "sweet_spmi.h"
 #include "sweet_stall.h"    /* 1311 */
 
@@ -69,13 +70,12 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 void sweet_thermal_start(void);
 
-#define TS0_TM_PA       ((uint32_t)NAMI_SOC_TSENS0_TM)
-#define TS1_TM_PA       ((uint32_t)NAMI_SOC_TSENS1_TM)
 #define TS_SN_STATUS    0xa0u
 #define TS_TRDY         0xe4u
 #define TS_VALID        (1u << 21)
 #define TS_NONE         (-9999)
 
+static uint64_t ts_tm_pa[2];
 static vm_offset_t ts_tm[2];
 static unsigned ts_period_ms = 1000;    /* sample (0964 caps); log every 5th */
 static unsigned ts_tcap = 1;            /* sweettcap */
@@ -105,7 +105,7 @@ SYSCTL_INT(_nami_power, OID_AUTO, temp_max, CTLFLAG_RD | CTLFLAG_LOCKED, &t_max,
 static uint32_t
 ts_rd(vm_offset_t base, unsigned off)
 {
-	sweet_mmio_enter("tsens", (base == ts_tm[0] ? TS0_TM_PA : TS1_TM_PA) + off);     /* 1311 */
+	sweet_mmio_enter("tsens", (base == ts_tm[0] ? ts_tm_pa[0] : ts_tm_pa[1]) + off);     /* 1311 */
 	uint32_t v = *(volatile uint32_t *)(base + off);
 	__asm__ volatile ("dmb oshld" ::: "memory");
 	sweet_mmio_exit();
@@ -552,8 +552,13 @@ sweet_thermal_start(void)
 		printf("SWEET THERMAL: off (sweettherm=0)\n");
 		return;
 	}
-	ts_tm[0] = ml_io_map(TS0_TM_PA, 0x1000);
-	ts_tm[1] = ml_io_map(TS1_TM_PA, 0x1000);
+	if (!nami_soc_pa(NAMI_PA_TSENS0_TM, &ts_tm_pa[0]) ||
+	    !nami_soc_pa(NAMI_PA_TSENS1_TM, &ts_tm_pa[1])) {
+		printf("SWEET THERMAL: missing tsens board address, skipping\n");
+		return;
+	}
+	ts_tm[0] = ml_io_map((vm_offset_t)ts_tm_pa[0], 0x1000);
+	ts_tm[1] = ml_io_map((vm_offset_t)ts_tm_pa[1], 0x1000);
 	if (!ts_tm[0] || !ts_tm[1]) {
 		printf("SWEET THERMAL: map failed\n");
 		return;

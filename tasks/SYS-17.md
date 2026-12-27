@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-17` (worktree `~/wt27/SYS-17`) |
 | Priority | tier 3 of 4 |
@@ -100,3 +100,4 @@ before editing those files.
   those files.
 
 ## Result log
+- 2026-12-27 11:24 SYS-17/antigravity [r27-sys15-final (59092565)]: Read learnings: audio L1-L4, power L21-L32, camera L2-L4, kernel L7-L14, build L1-L10 (none on input). Host-side implementation of Steps 1-2 + conflict-free Step 3 FDT bindings + Step 4 negative host tests complete on task/SYS-17 (25535eea..c1deb265), 0 phone touches (SYS-15 active): (1) Added nami_geni_{i2c,spi}_open_pa + nami_geni_i2c_require_filter_pa in qcom/nami_geni.{c,h}; converted periph/sweet_{fpc,haptic,sects,cs35l41,nfc}.c to live FDT binding (compatible + parent SE PA + GPIOs + dynamic PE_Video/sec,max_coords panel size + dynamic 1-2 CS35L41 amps with pinctrl-0 reset override + shared sweet_spmi for DRV2624/CS35L41 PMIC GPIOs); (2) converted periph/sweet_{torch,keys}.c to live FDT SPMI SID/base + gpio-keys (PMIC or TLMM) + driver-registered SPMI ranges, replacing raw SPMI MMIO in sweet_torch.c with sweet_spmi; (3) converted periph/sweet_charger.c and iokit/.../SweetBattery.cpp to live FDT SMB5/PDPHY/BCL/ADC5/QG/SDAM SID/base/channel binding with fail-closed missing/disabled handling (deferred device.toml + mkadt.py battery-profile packing until SYS-15 merges). Host verification: tools/tests/test_periph_fdt.py 4/4 PASS (all 9 Pixel 5 bindings + mono amp + TLMM vol-up + disabled node/bus negative tests), tools/test_nami_fdt.py 2/2 PASS, battery_model_test.cpp PASS, xnu build builds/xnu/task_SYS-17-c1deb26530/kernel.development.nami.gz ok (23 s, ISA check ok, 0 warnings on changed files), layer-audit.py --check 0 new call/kpi/hw on SYS-17 objects (only 6 pre-existing stale nami_rt5514.o symbols from SYS-15's slot-0 build), xnu-diff-audit.py --check PASS. Next once SYS-15 merges: rebase onto main, move Pixel 5 battery/charger tables into devices/redfin/device.toml -> /chosen/nami-board/battery-profile with byte-exact parity + safe-default fallback tests, then RAM-boot verify on Pixel 5.

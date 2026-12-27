@@ -9,8 +9,8 @@
 | Value / complexity | 3/5 (makes the kernel-to-driver ops and KPI contract self-checking so future separately-compiled drop-in kexts fail closed on ABI mismatch instead of silently corrupting memory) / 2/5 |
 | Phone use | light (one RAM boot verifying every driver registers cleanly with valid ABI version/size; boot slot untouched) |
 | Owner needed | no |
-| Depends on | `SYS-12`, `SYS-18`, `SYS-19`, `SYS-20`, `SYS-22` (run *after* ops interfaces settle so we version them once) |
-| Related | `SYS-12`, `SYS-18`, `SYS-19`, `SYS-20`, `SYS-22` |
+| Depends on | `SYS-12`, `SYS-18`, `SYS-19`, `SYS-20`, `SYS-22`, `SYS-25`, `SYS-26`, `SYS-27` (run *after* ops interfaces settle so we version them once) |
+| Related | `SYS-12`, `SYS-18`, `SYS-19`, `SYS-20`, `SYS-22`, `SYS-25`, `SYS-26`, `SYS-27` |
 | Learnings | `kernel`, `build` |
 | Visual check | no |
 | Kernel changes | commits on `task/SYS-23` in `xnu/src/bsd/dev/nami/core/nami_*.{h,c}`, registrants in `qcom/`/`periph/`/`iokit/.../qcom/`, and new `tools/check-nami-abi.py` (AGENTS.md "NamiOS names and architecture") |

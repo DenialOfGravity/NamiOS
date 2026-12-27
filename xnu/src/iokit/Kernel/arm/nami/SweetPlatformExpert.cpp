@@ -46,8 +46,8 @@ OSDefineMetaClassAndStructors(NamiPlatformExpert, IODTPlatformExpert);
  */
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
+#include <pexpert/arm64/nami_board.h>
 #include "sweet_stall.h"      /* 1311 */
-#define FLAME_WDT_PA    0x17c10000
 #define FLAME_WDT_RST   0x04
 #define FLAME_WDT_EN    0x08
 #define FLAME_WDT_PET_S 5
@@ -94,8 +94,13 @@ static void
 flame_wdt_start(void)
 {
 	int enabled = 1;
+	uint64_t wdt_pa = 0;
 	PE_parse_boot_argn("flamewdt", &enabled, sizeof(enabled));
-	volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map(FLAME_WDT_PA, 0x1000);
+	if (!nami_soc_pa(NAMI_PA_APSS_WDT, &wdt_pa)) {
+		IOLog("FLAME WDT: missing apss_wdt board address, skipping\n");
+		return;
+	}
+	volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map((vm_offset_t)wdt_pa, 0x1000);
 	if (wdt == NULL) {
 		IOLog("FLAME WDT: mapping failed\n");
 		return;
@@ -191,8 +196,6 @@ extern "C" int sweet_pon_set_ps_hold_shutdown(void);
 
 #define SWEET_PSCI_SYSTEM_OFF   0x84000008ULL
 #define SWEET_PSCI_SYSTEM_RESET 0x84000009ULL
-#define SWEET_PS_HOLD_PA        0x0c264000ULL
-#define SWEET_IMEM_REASON_PA    0x146ab65cULL
 #define SWEET_RESTART_BOOTLDR   0x77665500U
 
 static volatile uint32_t *sweet_ps_hold_va;
@@ -354,10 +357,19 @@ NamiPlatformExpert::start(IOService *provider)
 		return false;
 	}
 	flame_wdt_start();
-	sweet_ps_hold_va = (volatile uint32_t *)ml_io_map(SWEET_PS_HOLD_PA, 0x1000);
-	sweet_imem_reason_va = (volatile uint32_t *)ml_io_map(SWEET_IMEM_REASON_PA & ~0xfffULL, 0x1000);
-	if (sweet_imem_reason_va != NULL) {
-		sweet_imem_reason_va = (volatile uint32_t *)((uintptr_t)sweet_imem_reason_va + (SWEET_IMEM_REASON_PA & 0xfffULL));
+	uint64_t ps_hold_pa = 0, imem_reason_pa = 0;
+	if (nami_soc_pa(NAMI_PA_PS_HOLD, &ps_hold_pa)) {
+		sweet_ps_hold_va = (volatile uint32_t *)ml_io_map((vm_offset_t)ps_hold_pa, 0x1000);
+	} else {
+		IOLog("SWEET POWER: missing ps_hold board address, skipping\n");
+	}
+	if (nami_soc_pa(NAMI_PA_IMEM_REASON, &imem_reason_pa)) {
+		sweet_imem_reason_va = (volatile uint32_t *)ml_io_map((vm_offset_t)(imem_reason_pa & ~0xfffULL), 0x1000);
+		if (sweet_imem_reason_va != NULL) {
+			sweet_imem_reason_va = (volatile uint32_t *)((uintptr_t)sweet_imem_reason_va + (imem_reason_pa & 0xfffULL));
+		}
+	} else {
+		IOLog("SWEET POWER: missing imem_reason board address, skipping\n");
 	}
 	PE_parse_boot_argn("sweetrebootfb", &sweet_reboot_fastboot, sizeof(sweet_reboot_fastboot));
 	PE_halt_restart = sweet_halt_restart;

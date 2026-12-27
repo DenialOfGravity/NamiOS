@@ -70,8 +70,8 @@ PANIC_PATTERNS = (
 )
 
 
-def build_milestones(cpus: int) -> list[tuple[str, re.Pattern[str]]]:
-    return [
+def build_milestones(cpus: int, extra_expect: list[str] | None = None) -> list[tuple[str, re.Pattern[str]]]:
+    ms = [
         ("shim_fdt", re.compile(r"NamiOS shim v3 \(FDT\)")),
         ("pe_serial", re.compile(r"Darwin Kernel Version ")),
         ("nami_board_fdt", re.compile(r"NAMI BOARD: qemu-virt .* fdt=\d+ B")),
@@ -84,6 +84,9 @@ def build_milestones(cpus: int) -> list[tuple[str, re.Pattern[str]]]:
         ("nami_startup_done", re.compile(r"NAMI STARTUP: done \(\d+ entries\)")),
         ("bsd_root_wait", re.compile(r'Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">(?:IOMedia|IOService)</string>')),
     ]
+    for idx, pat in enumerate(extra_expect or []):
+        ms.append((f"expect_{idx}", re.compile(pat)))
+    return ms
 
 
 def ensure_shim(shim_path: Path, rebuild: bool) -> Path:
@@ -160,8 +163,11 @@ def run_qemu(
     timeout_s: float,
     settle_s: float,
     verbose: bool,
+    extra_expect: list[str] | None = None,
+    forbid_patterns: list[str] | None = None,
 ) -> tuple[bool, list[str], str, float, str | None]:
-    milestones = build_milestones(cpus)
+    milestones = build_milestones(cpus, extra_expect=extra_expect)
+    forbid_res = [re.compile(p) for p in (forbid_patterns or [])]
     seen: dict[str, float] = {}
     panic_line: str | None = None
     lines: list[str] = []
@@ -220,6 +226,11 @@ def run_qemu(
                         if pat.search(line):
                             panic_line = line
                             break
+                    if panic_line is None:
+                        for fpat in forbid_res:
+                            if fpat.search(line):
+                                panic_line = f"forbidden output matched: {line}"
+                                break
                     if panic_line is not None:
                         break
                     for name, pat in milestones:
@@ -265,6 +276,11 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=25.0, help="boot timeout in seconds (default: 25)")
     ap.add_argument("--settle", type=float, default=1.5, help="post-milestone settle window in seconds (default: 1.5)")
     ap.add_argument("--cmdline", default="", help="override kernel boot-args")
+    ap.add_argument("--kext", action="append", default=[], help="bundle drop-in .kext into QEMU payload (repeatable)")
+    ap.add_argument("--kext-dir", action="append", default=[], help="bundle all *.kext in DIR into QEMU payload")
+    ap.add_argument("--allow-abi-mismatch", action="store_true", help="test-only: pass --allow-abi-mismatch to mkpayload.py")
+    ap.add_argument("--expect", action="append", default=[], help="additional regex milestone required in serial log")
+    ap.add_argument("--forbid", action="append", default=[], help="regex pattern forbidden in serial log")
     ap.add_argument("--log", type=Path, help="save full serial console output to PATH")
     ap.add_argument("-v", "--verbose", action="store_true", help="stream full serial console output")
     args = ap.parse_args()
@@ -312,14 +328,18 @@ def main() -> int:
             print(r_adt.stderr or r_adt.stdout, file=sys.stderr)
             return 1
 
-        r_pay = subprocess.run(
-            [
-                sys.executable, str(REPO_ROOT / "tools" / "mkpayload.py"),
-                str(kernel_bin), str(adt_path), str(payload_path),
-                "--cmdline", cmdline,
-            ],
-            capture_output=True, text=True, check=False,
-        )
+        pay_cmd = [
+            sys.executable, str(REPO_ROOT / "tools" / "mkpayload.py"),
+            str(kernel_bin), str(adt_path), str(payload_path),
+            "--cmdline", cmdline,
+        ]
+        for kp in args.kext:
+            pay_cmd += ["--kext", str(Path(kp).expanduser().resolve())]
+        for kd in args.kext_dir:
+            pay_cmd += ["--kext-dir", str(Path(kd).expanduser().resolve())]
+        if args.allow_abi_mismatch:
+            pay_cmd.append("--allow-abi-mismatch")
+        r_pay = subprocess.run(pay_cmd, capture_output=True, text=True, check=False)
         if r_pay.returncode != 0:
             print(r_pay.stderr or r_pay.stdout, file=sys.stderr)
             return 1
@@ -333,6 +353,8 @@ def main() -> int:
             timeout_s=args.timeout,
             settle_s=args.settle,
             verbose=args.verbose,
+            extra_expect=args.expect,
+            forbid_patterns=args.forbid,
         )
 
     if args.log:
@@ -342,7 +364,7 @@ def main() -> int:
     if ok:
         print(
             f"PASS: NAMI_NO_DRIVERS=1 booted on QEMU virt ({args.cpus} CPUs, {args.memory_mb} MiB) "
-            f"to BSD root-wait with 0 panics in {elapsed:.2f}s (all {len(build_milestones(args.cpus))} milestones)"
+            f"to BSD root-wait with 0 panics in {elapsed:.2f}s (all {len(build_milestones(args.cpus, extra_expect=args.expect))} milestones)"
         )
         return 0
 

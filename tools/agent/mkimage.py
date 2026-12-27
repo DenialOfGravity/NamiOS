@@ -528,7 +528,21 @@ def main():
         os.chmod(os.path.join(stub, 'nm'), 0o755)
         env = dict(os.environ, PATH=stub + os.pathsep + os.environ.get('PATH', ''))
         pay = os.path.join(t, 'payload')
-        log = run([sys.executable, mkpayload, kern, os.path.join(t, 'adt.bin'), pay, '--cmdline', cl], env=env)
+        mp_cmd = [sys.executable, mkpayload, kern, os.path.join(t, 'adt.bin'), pay, '--cmdline', cl]
+        kext_note = ''
+        kexts_env = os.environ.get('MKIMAGE_KEXTS', '').strip()
+        if kexts_env:
+            kitems = [x.strip() for x in re.split(r'[:,]', kexts_env) if x.strip()]
+            for item in kitems:
+                kp = os.path.expanduser(item)
+                if os.path.isdir(kp):
+                    mp_cmd += ['--kext-dir', kp]
+                elif os.path.isfile(kp):
+                    mp_cmd += ['--kext', kp]
+                else:
+                    die(f'MKIMAGE_KEXTS entry not found: {kp}')
+            kext_note = 'kexts          ' + ', '.join(kitems) + '\n'
+        log = run(mp_cmd, env=env)
         open(os.path.join(tmp_out, 'mkpayload.log'), 'w').write(log)
         npay = open(pay, 'rb').read()
         if npay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
@@ -604,7 +618,7 @@ base           {base} (redfin-{base}.img sha256 {bsha}): boot header, shim, ADT 
                {'payload cmdline' if not clfile else 'cmdline from ' + clfile}, AVB footer parameters (salt {bi['Salt']})
 {shim_note}
 kernel         {os.path.relpath(kdir, P)}/{kname}  sha256 {ksha}
-{train_note}KLOG_PA        {klog}
+{train_note}{kext_note}KLOG_PA        {klog}
 {adt_note}
 {rtc_note}
 compiler       {open(os.path.join(kdir, 'COMPILER.txt')).read().strip()}

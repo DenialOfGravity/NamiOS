@@ -1624,6 +1624,23 @@ arm_vm_physmap_init(boot_args *args)
 
 #else
 
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+extern bool nami_kext_region(uint64_t *out_vmaddr, uint64_t *out_vmsize);
+extern void nami_kext_apply_protections(void (*fn)(uint64_t vmaddr, uint64_t vmsize, uint32_t prot));
+
+static void
+arm_vm_nami_kext_protect(uint64_t vmaddr, uint64_t vmsize, uint32_t prot)
+{
+	if (prot == 1u) {
+		arm_vm_page_granular_ROX((vm_offset_t)vmaddr, (unsigned long)vmsize, 0, ARM64_PAGE_UNGUARDED);
+	} else if (prot == 2u) {
+		arm_vm_page_granular_RNX((vm_offset_t)vmaddr, (unsigned long)vmsize, 0);
+	} else {
+		arm_vm_page_granular_RWNX((vm_offset_t)vmaddr, (unsigned long)vmsize, 0);
+	}
+}
+#endif
+
 static void
 arm_vm_physmap_init(boot_args *args)
 {
@@ -1634,6 +1651,22 @@ arm_vm_physmap_init(boot_args *args)
 	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA,
 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
 
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	uint64_t kext_va = 0, kext_sz = 0;
+	vm_offset_t top_va = phystokv(args->topOfKernelData);
+	if (nami_kext_region(&kext_va, &kext_sz) &&
+	    kext_va >= end_kern && kext_va + kext_sz <= top_va) {
+		if (kext_va > end_kern) {
+			arm_vm_page_granular_RWNX(end_kern, kext_va - end_kern, 0);
+		}
+		arm_vm_page_granular_RWNX(kext_va, kext_sz, 0);
+		nami_kext_apply_protections(arm_vm_nami_kext_protect);
+		if (kext_va + kext_sz < top_va) {
+			arm_vm_page_granular_RWNX(kext_va + kext_sz, top_va - (kext_va + kext_sz),
+			    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+		}
+	} else
+#endif
 	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
 

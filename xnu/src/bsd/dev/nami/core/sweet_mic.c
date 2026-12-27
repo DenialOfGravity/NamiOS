@@ -112,16 +112,14 @@ wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
 
 /* ---- QUPv3 SE7 as an I2C master (sweet_haptic.c's SE9 code with SE7's numbers) ------------------------------------ */
 
-#define SE7_PA                  0x00984000u
-#define GCC_PAGE_18             0x00118000u     /* wrap1 core 0x18004, s_ahb 0x18008, s1 CBCR 0x1813c, RCG 0x18140 */
-#define GCC_PAGE_23             0x00123000u     /* wrap1 0x23138 / 0x23140 */
-#define GCC_PAGE_52             0x00152000u     /* APCS_CLOCK_BRANCH_ENA_VOTE_1 0x52008 */
+#include <pexpert/arm64/nami_board.h>
+#define GCC_OFF_18              0x18000u        /* wrap1 core 0x18004, s_ahb 0x18008, s1 CBCR 0x1813c, RCG 0x18140 */
+#define GCC_OFF_23              0x23000u        /* wrap1 0x23138 / 0x23140 */
+#define GCC_OFF_52              0x52000u        /* APCS_CLOCK_BRANCH_ENA_VOTE_1 0x52008 */
 #define GCC_VOTE                0x008u
 #define GCC_VOTE_BITS           ((0xfu << 18) | (1u << 23))     /* wrap1 core_2x, core, m_ahb, s_ahb; s1 */
 #define GCC_S1_CBCR             0x13cu
 #define GCC_S1_RCG              0x140u
-#define TLMM_WEST_PA            0x0f500000u
-#define TLMM_SOUTH_PA           0x0f100000u
 #define CODEC_ADDR              0x57
 
 #define SE_STATUS       0x040u
@@ -227,11 +225,19 @@ bus_init(void)
 		return false;
 	}
 	/* (1117: map once; a retry after sweet_se7_init_nfc() un-latched a failure reuses the mappings) */
-	bus.se = bus.se ? bus.se : ml_io_map(SE7_PA, 0x1000);
-	bus.g18 = bus.g18 ? bus.g18 : ml_io_map(GCC_PAGE_18, 0x1000);
-	bus.g23 = bus.g23 ? bus.g23 : ml_io_map(GCC_PAGE_23, 0x1000);
-	bus.g52 = bus.g52 ? bus.g52 : ml_io_map(GCC_PAGE_52, 0x1000);
-	bus.west6 = bus.west6 ? bus.west6 : ml_io_map(TLMM_WEST_PA + 0x6000u, 0x2000);  /* gpio6, gpio7 */
+	uint64_t se_pa = 0, gcc_pa = 0, west_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_MIC_SE, &se_pa) ||
+	    !nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_TLMM_WEST, &west_pa)) {
+		SAY("missing mic_se/gcc/tlmm board address, skipping\n");
+		bus.dead = true;
+		return false;
+	}
+	bus.se = bus.se ? bus.se : ml_io_map((vm_offset_t)se_pa, 0x1000);
+	bus.g18 = bus.g18 ? bus.g18 : ml_io_map((vm_offset_t)(gcc_pa + GCC_OFF_18), 0x1000);
+	bus.g23 = bus.g23 ? bus.g23 : ml_io_map((vm_offset_t)(gcc_pa + GCC_OFF_23), 0x1000);
+	bus.g52 = bus.g52 ? bus.g52 : ml_io_map((vm_offset_t)(gcc_pa + GCC_OFF_52), 0x1000);
+	bus.west6 = bus.west6 ? bus.west6 : ml_io_map((vm_offset_t)(west_pa + 0x6000u), 0x2000);  /* gpio6, gpio7 */
 	if (!bus.se || !bus.g18 || !bus.g23 || !bus.g52 || !bus.west6 || !bus_clocks()) {
 		bus.dead = true;
 		return false;
@@ -520,7 +526,10 @@ static bool
 gpio91(bool high)
 {
 	if (bus.south91 == 0) {
-		bus.south91 = ml_io_map(TLMM_SOUTH_PA + 0x5b000u, 0x1000);
+		uint64_t south_pa = 0;
+		if (nami_soc_pa(NAMI_PA_TLMM_SOUTH, &south_pa)) {
+			bus.south91 = ml_io_map((vm_offset_t)(south_pa + 0x5b000u), 0x1000);
+		}
 	}
 	if (bus.south91 == 0) {
 		return false;
@@ -647,7 +656,10 @@ static void
 pins_on(void)
 {
 	if (bus.west49 == 0) {
-		bus.west49 = ml_io_map(TLMM_WEST_PA + 0x31000u, 0x4000);       /* gpio49..52 */
+		uint64_t west_pa = 0;
+		if (nami_soc_pa(NAMI_PA_TLMM_WEST, &west_pa)) {
+			bus.west49 = ml_io_map((vm_offset_t)(west_pa + 0x31000u), 0x4000);       /* gpio49..52 */
+		}
 	}
 	for (unsigned i = 0; i < 4; i++) {
 		pins_found[i] = mrd(bus.west49, 0x1000u * i);

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-23` (worktree `~/wt27/SYS-23`) |
 | Priority | tier 4 of 4 |
@@ -64,3 +64,4 @@ function pointers and panic.
 ## Result log
 - 2026-12-27 14:20 SYS-23/antigravity [r27-sys28-1 (A8628D51)]: Started SYS-23 in ~/wt27/SYS-23; read learnings kernel L10-L18 and build L1-L13 (notably build L9/L12/L13 and kernel L14/L17); auditing all core/nami_*.h ops structs and registrants.
 - 2026-12-27 14:30 SYS-23/antigravity [r27-sys28-1 (A8628D51)]: Host Steps 1-3 complete (560343e0): core/nami_abi.h + nami_kpi_abi_version(), 31/31 ops/registration structs & 32 registrants versioned, check-nami-abi.py + test_nami_abi.py + all existing host tests pass, NAMI_NO_DRIVERS=1 + full XNU build ok (builds/xnu/task_SYS-23-560343e0d8), layer-audit call:0 kpi:0; packing r27-sys23-1 on base r27-sys28-1 and RAM-booting.
+- 2026-12-27 14:36 SYS-23/antigravity [r27-sys23-1 (7DC08685)]: merged: task/SYS-23 (153cead3, impl 560343e0) — versioned 31/31 nami_*_ops & registration structs + nami_kpi_abi_version(); verified (driver + userland) on Pixel 5 RAM-boot r27-sys23-1 (7DC08685, base r27-sys28-1, 312s uptime, 0 ABI rejections, 0 panics, 0 CRASH, all subsystems & iOS daemons up; left RAM-running on phone, undo via pa27 to-fastboot && pa27 boot r27-sys28-1, boot slot untouched); host check-nami-abi.py + test_nami_abi.py + all core host tests + NAMI_NO_DRIVERS=1 + layer-audit (call:0, kpi:0) + xnu-diff-audit pass.

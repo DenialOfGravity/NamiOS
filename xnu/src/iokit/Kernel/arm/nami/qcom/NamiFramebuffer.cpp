@@ -1043,10 +1043,7 @@ sweet_dsi_host_sleep_ms(void *ctx __unused, uint32_t ms)
 	}
 }
 
-extern "C" {
-extern int sweet_als_sync;      /* DSP-22: bsd/dev/sweet_sensors.c */
-void sweet_sensors_display(uint32_t status, uint32_t level, uint32_t hz);
-}
+#include "nami_sensors.h"
 
 /*
  * DSP-22 / SYS-26: delegate TE2 scanline window programming to the active panel driver
@@ -1057,7 +1054,7 @@ static uint32_t sweet_te2_rise, sweet_te2_fall;         /* p te2 RISE FALL: inst
 void
 AppleCLCD::te2Update(uint32_t hz)
 {
-	if (!(sweet_als_sync & 2) || fPanel == NULL || fPanel->set_te2 == NULL) {
+	if (!(nami_sensors_als_sync() & 2) || fPanel == NULL || fPanel->set_te2 == NULL) {
 		return;
 	}
 	bool ok = fPanel->set_te2(&fDsiHost, hz, sweet_te2_rise, sweet_te2_fall);
@@ -1365,7 +1362,7 @@ AppleCLCD::sleepBlankSend(bool off)
 		fSlpHave = false;
 		IOLockUnlock(fBlLock);
 	}
-	sweet_sensors_display(off ? 0 : 1, off ? 0 : fBlWant, fHz);     /* DSP-22 */
+	nami_sensors_display(off ? 0 : 1, off ? 0 : fBlWant, fHz);     /* DSP-22 */
 	IOLog("SWEET FB sleep-blank %s (1186/1624/DSP-17/SYS-26: panel %s %s%s; autoref %#x; level %#x %s%u ms)\n",
 	    off ? "on" : "off", fPanel->name ? fPanel->name : "?",
 	    ok ? "sent" : "NO DMA DONE",
@@ -1490,7 +1487,7 @@ AppleCLCD::blLoop(void *arg)
 		if (ok) {
 			fb->fBlHave = want;
 			fb->fBlFails = 0;
-			sweet_sensors_display(1, want, fb->fHz);        /* DSP-22 */
+			nami_sensors_display(1, want, fb->fHz);        /* DSP-22 */
 		} else if (++fb->fBlFails >= 3) {
 			IOLog("SWEET BL: three DSI commands without CMD_DMA_DONE: brightness off for this boot\n");
 		}
@@ -4727,7 +4724,7 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 		return false;
 	}
 	te2Update(hz);          /* DSP-22 */
-	sweet_sensors_display(fSlpHave ? 0 : 1, fSlpHave ? 0 : fBlWant, hz);
+	nami_sensors_display(fSlpHave ? 0 : 1, fSlpHave ? 0 : fBlWant, hz);
 	uint32_t old = fHwHz ? fHwHz : fHz;
 	uint64_t period;
 	nanoseconds_to_absolutetime(hz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL, &period);
@@ -11154,7 +11151,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 			}
 			vidleKick();    /* 1310: off needs its fade ticks; on its redraw */
 			sweet_cpufreq_display_changed();
-			sweet_sensors_wake();
+			nami_sensors_wake();
 			sweet_pm_notify_display_changed(off);
 			if (off) {
 				if (blanking && fPixels != 0) {
@@ -13322,7 +13319,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 			fFB->vidleKick();       /* 1310: off pauses vsync; on restarts ticks */
 			sweet_cpufreq_display_changed();
-			sweet_sensors_wake();
+			nami_sensors_wake();
 			sweet_pm_notify_display_changed(off);
 			if (off) {
 				/* DSP-17: clear buffer 0 to pure black and point DMA0 at it while panel is blanked */

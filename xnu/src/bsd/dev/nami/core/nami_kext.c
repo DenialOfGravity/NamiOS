@@ -44,7 +44,7 @@
 
 #define NAMI_KEXT_PAGE_SIZE      0x4000ULL
 #define NAMI_KEXT_PAGE_MASK      (NAMI_KEXT_PAGE_SIZE - 1ULL)
-#define NAMI_KEXT_SUMMARY_MAX    1024u
+#define NAMI_KEXT_SUMMARY_MAX    4096u
 #define NAMI_KEXT_MAX_XNU_INIT   2048u
 
 _Static_assert(sizeof(struct startup_entry) == 24, "startup_entry size mismatch");
@@ -583,8 +583,34 @@ nami_kext_startup_early_boot(void)
 			    st->reject_reason ? st->reject_reason : "invalid");
 		}
 	}
-	printf("NAMI KEXT: summary loaded=%u rejected=%u [%s]\n",
-	    (unsigned)g_kext_loaded, (unsigned)g_kext_rejected, g_kext_summary);
+	/*
+	 * XNU printf() caps a single formatted line at ~256 bytes (console_printbuf);
+	 * print the full summary in <=160-byte chunks so klog/serial never truncates
+	 * or drops the trailing newline when 15+ granular kexts are loaded.
+	 */
+	size_t sum_len = strlen(g_kext_summary);
+	if (sum_len <= 160u) {
+		printf("NAMI KEXT: summary loaded=%u rejected=%u [%s]\n",
+		    (unsigned)g_kext_loaded, (unsigned)g_kext_rejected, g_kext_summary);
+	} else {
+		printf("NAMI KEXT: summary loaded=%u rejected=%u (%zu bytes)\n",
+		    (unsigned)g_kext_loaded, (unsigned)g_kext_rejected, sum_len);
+		for (size_t off = 0; off < sum_len; ) {
+			size_t chunk = sum_len - off;
+			if (chunk > 160u) {
+				chunk = 160u;
+				/* Break cleanly after a comma when possible. */
+				for (size_t k = chunk; k > 40u; k--) {
+					if (g_kext_summary[off + k - 1u] == ',') {
+						chunk = k;
+						break;
+					}
+				}
+			}
+			printf("NAMI KEXT: summary+ %.*s\n", (int)chunk, g_kext_summary + off);
+			off += chunk;
+		}
+	}
 	nami_kext_run_xnu_init_phase_ranked(STARTUP_SUB_EARLY_BOOT - 1u, STARTUP_SUB_EARLY_BOOT,
 	    (uint32_t)STARTUP_RANK_MIDDLE, 0xffffffffu);
 }

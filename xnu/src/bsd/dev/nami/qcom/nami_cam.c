@@ -1090,7 +1090,8 @@ probe(unsigned i)
  * The frames stay in the pool after the run; tools/flame-files.py read /dev/pmem PA LEN fetches them
  * (tools/redfin-camraw.py makes a picture). Everything else is taken back in the reverse order.
  */
-extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
+#include "nami_fw.h"
+#include "nami_gpu.h"
 
 /* Camera MMIO bases come from nami_soc_pa() */
 #define GCC_CAMERA_HF_AXI       0x028u  /* GCC 0xb028 (in the GCC page mapped above) */
@@ -1807,7 +1808,7 @@ static bool
 cap_frames(void)
 {
 	if (!cap.frames_pa) {
-		if (sweet_gpu_pool_alloc(CAP_POOL_BYTES, &cap.frames_pa) != 0 || cap.frames_pa + CAP_POOL_BYTES > 0x100000000ull) {
+		if (nami_gpu_pool_alloc(CAP_POOL_BYTES, &cap.frames_pa) != 0 || cap.frames_pa + CAP_POOL_BYTES > 0x100000000ull) {
 			cap.frames_pa = 0;
 			give_up("no frame memory below 4 GB (GPU pool)");
 			return false;
@@ -1984,8 +1985,7 @@ capture_tpg(void)
  * are the titan top GDSC, refgen (0xff1000, qcom,refgen-kona-regulator: PWRDWN_CTRL5 bit 0) and PM8150 L5 (the UFS
  * and DSI PHYs' too, so on).
  */
-extern const uint8_t *redwood_adsp_fw_file(const char *name, uint64_t *size);
-extern void redwood_adsp_fw_free(const uint8_t *data, uint64_t size);
+/* Sensor capture tables loaded via core/nami_fw.h (SYS-34). */
 
 /* REFGEN base from NAMI_PA_CAM_REFGEN */
 #define REFGEN_PWRDWN_CTRL5     0x080u
@@ -2026,7 +2026,7 @@ tab_flush(void)
 {
 	for (unsigned i = 0; i < sizeof(tab_cache) / sizeof(tab_cache[0]); i++) {
 		if (tab_cache[i].data) {
-			redwood_adsp_fw_free(tab_cache[i].data, tab_cache[i].size);
+			nami_fw_free_file(tab_cache[i].data, tab_cache[i].size);
 			tab_cache[i].data = NULL;
 		}
 	}
@@ -2066,7 +2066,7 @@ tab_load(const char *name)
 		sc.data = tab_cache[slot].data;
 		sc.size = tab_cache[slot].size;
 	} else {
-		sc.data = redwood_adsp_fw_file(name, &sc.size);
+		sc.data = nami_fw_read_file(name, &sc.size);
 	}
 	if (sc.data == NULL) {
 		printf("SWEET CAM: no /private/var/local/fw/%s (tools/redfin-camtab.py makes it)\n", name);
@@ -2079,7 +2079,7 @@ tab_load(const char *name)
 		if (slot < sizeof(tab_cache) / sizeof(tab_cache[0]) && tab_cache[slot].data == sc.data) {
 			tab_cache[slot].data = NULL;
 		}
-		redwood_adsp_fw_free(sc.data, sc.size);
+		nami_fw_free_file(sc.data, sc.size);
 		sc.data = NULL;
 		return false;
 	}
@@ -3041,7 +3041,7 @@ capture_sensor(unsigned si, unsigned mode_n, uint64_t options)
  */
 #include "nami_camera.h"
 
-extern void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
+/* Pool free via core/nami_gpu.h (SYS-34). */
 
 #define REDWOOD_CAMERA_NO_FOCUS         NAMI_CAM_NO_FOCUS
 #define REDWOOD_CAMERA_FLAG_FLASH_LIT   NAMI_CAM_FLAG_FLASH_LIT
@@ -3147,8 +3147,7 @@ static struct { uint32_t pos; bool pending, park; } ios_focus;     /* 0929: FOCU
  * k + 2 .. k + 1 + b carry FLASH_LIT if the light was still on (the module's safety timer, set to the frames' time,
  * at most 100 ms for a flash, 500 ms for a pre-flash) when they ended. 0 mA: off now.
  */
-extern int sweet_torch_flash(unsigned ma, unsigned *ms, bool pre);
-extern void sweet_torch_flash_off(void);
+/* Torch flash ops via core/nami_camera.h (SYS-34). */
 #define FLASH_FRAMES_MAX        8u
 static struct { uint32_t ma, frames; bool pre, pending; } ios_flash_ask;
 enum { FL_IDLE, FL_ARMED, FL_LIT };
@@ -3165,7 +3164,7 @@ static void
 flash_stop(void)
 {
 	if (fl.state == FL_LIT) {
-		sweet_torch_flash_off();
+		nami_torch_flash_off();
 	}
 	fl.state = FL_IDLE;
 }
@@ -3237,21 +3236,21 @@ ring_alloc(uint32_t bytes)
 			return false;
 		}
 		nami_kpi_io_unmap(ring_va, ring_bytes);
-		sweet_gpu_pool_free(ring_pa, ring_bytes);
+		nami_gpu_pool_free(ring_pa, ring_bytes);
 		ring_va = 0;
 		ring_pa = 0;
 	}
-	if (sweet_gpu_pool_alloc(want, &ring_pa) != 0 || ring_pa + want > 0x100000000ull) {
+	if (nami_gpu_pool_alloc(want, &ring_pa) != 0 || ring_pa + want > 0x100000000ull) {
 		printf("SWEET CAM: no GPU pool memory below 4 GB for %u frames (%llu KB)\n", RING, want >> 10);
 		if (ring_pa) {
-			sweet_gpu_pool_free(ring_pa, want);
+			nami_gpu_pool_free(ring_pa, want);
 		}
 		ring_pa = 0;
 		return false;
 	}
 	ring_va = nami_kpi_io_map_unmappable(ring_pa, want, VM_WIMG_DEFAULT);     /* (cached: see camdev_read()) */
 	if (!ring_va) {
-		sweet_gpu_pool_free(ring_pa, want);
+		nami_gpu_pool_free(ring_pa, want);
 		ring_pa = 0;
 		return false;
 	}
@@ -3740,7 +3739,7 @@ ios_session(void)
 		if (fl.state == FL_ARMED && (top & RDI0_SOF)) {
 			uint64_t frame_ns = (uint64_t)ios_line_ns * ios_now.frame_lines, span;
 			unsigned ms = (unsigned)((frame_ns * (fl.frames + 1) + 16 * NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
-			int err = sweet_torch_flash(fl.ma, &ms, fl.pre);
+			int err = nami_torch_flash(fl.ma, &ms, fl.pre);
 			if (err == 0) {
 				nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &span);
 				fl.until = sof_now + span;

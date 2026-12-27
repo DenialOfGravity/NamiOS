@@ -18,7 +18,7 @@
 #include "nami_startup.h"
 #include "nami_tlmm.h"
 
-extern int sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high);
+#include "nami_audio.h"
 
 #define RT_SAY(...)             printf("NAMI RT5514: " __VA_ARGS__)
 
@@ -145,7 +145,7 @@ rt5514_init(uint32_t initial_gain)
 		return false;
 	}
 	if (rt_ldo_periph != 0) {
-		(void)sweet_audio_pmic_gpio(rt_ldo_sid, rt_ldo_periph, 1);
+		(void)nami_amp_pmic_gpio(rt_ldo_sid, rt_ldo_periph, 1);
 	}
 	if (rt_has_reset_pin) {
 		RT_SAY("codec reset: TLMM %u low, then high\n", rt_reset_pin);

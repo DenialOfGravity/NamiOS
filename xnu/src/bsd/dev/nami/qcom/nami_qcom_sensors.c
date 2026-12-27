@@ -2259,10 +2259,23 @@ sweet_sensors_init(void)
 #include "nami_startup.h"
 #include "nami_sensors.h"
 
+static int
+sweet_sensors_get_als_sync(void)
+{
+	return sweet_als_sync;
+}
+
+static const struct nami_sensor_ops qcom_sensor_ops = {
+	NAMI_OPS_INIT(NAMI_SENSOR_OPS_ABI_VERSION, struct nami_sensor_ops),
+	.wake     = sweet_sensors_wake,
+	.display  = sweet_sensors_display,
+	.als_sync = sweet_sensors_get_als_sync,
+};
+
 static void
 sweet_sensors_startup(void)
 {
-	nami_sensors_register_wake(sweet_sensors_wake);
+	nami_sensors_register(&qcom_sensor_ops);
 	sweet_sensors_init();
 }
 NAMI_STARTUP_ENTRY(130, "sensors", sweet_sensors_startup);

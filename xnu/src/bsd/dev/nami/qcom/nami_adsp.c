@@ -3767,7 +3767,7 @@ fastrpc_smmu_faults(void)
 	}
 }
 
-extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);       /* bsd/dev/sweet_gpu.c */
+#include "nami_gpu.h"
 
 /* Zero pool RAM (XNU has no mapping of it): through a device mapping, 2 MB at a time, 64-bit stores. */
 static bool
@@ -3826,7 +3826,7 @@ fastrpc_alloc(struct fastrpc_alloc *a)
 	}
 	lck_mtx_unlock(&fastrpc_lock);
 	if (reused < 0) {
-		if (sweet_gpu_pool_alloc(size, &pa) != 0 || pa == 0 || pa + size > 0x100000000ull) {
+		if (nami_gpu_pool_alloc(size, &pa) != 0 || pa == 0 || pa + size > 0x100000000ull) {
 			printf("SWEET FASTRPC: no %lu bytes below 4 GiB in the GPU pool%s\n", (unsigned long)size,
 			    pa ? " (above 4 GiB: kept back, not used)" : "");
 			if (pa == 0) {
@@ -4215,7 +4215,7 @@ kfrpc_ensure_dma(size_t min_bytes)
 		ncap = KFRPC_MAX_IO;
 	}
 	uint64_t npa = 0;
-	if (sweet_gpu_pool_alloc(ncap, &npa) != 0 || npa == 0 || npa + ncap > 0x100000000ull) {
+	if (nami_gpu_pool_alloc(ncap, &npa) != 0 || npa == 0 || npa + ncap > 0x100000000ull) {
 		printf("SWEET FASTRPC: kernel listener: no %zu bytes below 4 GiB in GPU pool\n", ncap);
 		return ENOMEM;
 	}

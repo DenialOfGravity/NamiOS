@@ -58,7 +58,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
+#include "nami_gpu.h"
 int sweet_mic_cmd(uint32_t seconds);
 void sweet_mic_status(void);
 
@@ -949,7 +949,7 @@ sweet_mic_cmd(uint32_t seconds)
 	seconds = seconds == 0 ? 3 : seconds > 10 ? 10 : seconds;
 	if (rec_va == 0) {
 		rec_bytes = 10 * MIC_RATE * 2;
-		if (sweet_gpu_pool_alloc(rec_bytes, &rec_pa) != 0 || rec_pa + rec_bytes > 0x100000000ull ||
+		if (nami_gpu_pool_alloc(rec_bytes, &rec_pa) != 0 || rec_pa + rec_bytes > 0x100000000ull ||
 		    (rec_va = nami_kpi_io_map_unmappable(rec_pa, rec_bytes, VM_WIMG_WCOMB)) == 0) {
 			SAY("mic: no memory for the recording\n");
 			rec_va = 0;

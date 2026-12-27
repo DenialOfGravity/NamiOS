@@ -55,6 +55,8 @@ _Static_assert(offsetof(struct nami_camera_ops, abi_version) == 0, "camera abi_v
 _Static_assert(offsetof(struct nami_camera_ops, struct_size) == 4, "camera struct_size off");
 _Static_assert(offsetof(struct nami_camera_isp_ops, abi_version) == 0, "isp abi_version off");
 _Static_assert(offsetof(struct nami_camera_isp_ops, struct_size) == 4, "isp struct_size off");
+_Static_assert(offsetof(struct nami_torch_ops, abi_version) == 0, "torch abi_version off");
+_Static_assert(offsetof(struct nami_torch_ops, struct_size) == 4, "torch struct_size off");
 _Static_assert(offsetof(struct nami_display_ops, abi_version) == 0, "display abi_version off");
 _Static_assert(offsetof(struct nami_display_ops, struct_size) == 4, "display struct_size off");
 _Static_assert(offsetof(struct nami_dpu_ops, abi_version) == 0, "dpu abi_version off");
@@ -159,6 +161,24 @@ test_camera_and_isp_abi(void)
 	assert(strcmp(nami_camera_isp_name(), "none") == 0);
 	assert(nami_camera_register_isp(&good_isp, NULL) == 0);
 	assert(strcmp(nami_camera_isp_name(), "good-isp") == 0);
+
+	/* Torch ops (SYS-34) */
+	unsigned ms = 50u;
+	assert(nami_torch_flash(100u, &ms, false) == ENODEV);
+	assert(ms == 0u);
+	struct nami_torch_ops good_torch = {
+		NAMI_OPS_INIT(NAMI_TORCH_OPS_ABI_VERSION, struct nami_torch_ops),
+		.flash = NULL,
+		.flash_off = NULL,
+	};
+	struct nami_torch_ops bad_torch = good_torch;
+	assert(nami_torch_register(NULL) == EINVAL);
+	bad_torch.abi_version = 0u;
+	assert(nami_torch_register(&bad_torch) == EINVAL);
+	bad_torch = good_torch;
+	bad_torch.struct_size -= 4u;
+	assert(nami_torch_register(&bad_torch) == EINVAL);
+	assert(nami_torch_register(&good_torch) == 0);
 }
 
 static void
@@ -316,11 +336,13 @@ CPP_TEST_HARNESS = r"""
 #include "nami_display.h"
 #include "nami_fdt.h"
 #include "nami_fw.h"
+#include "nami_gpu.h"
 #include "nami_haptic.h"
 #include "nami_log.h"
 #include "nami_nfc.h"
 #include "nami_panel.h"
 #include "nami_pmic.h"
+#include "nami_sensors.h"
 #include "nami_sleep.h"
 #include "nami_touchid.h"
 #include "nami_video.h"
@@ -362,6 +384,16 @@ main()
 {
 	static_assert(offsetof(struct nami_dpu_ops, abi_version) == 0);
 	static_assert(offsetof(struct nami_dpu_ops, struct_size) == 4);
+	static_assert(offsetof(struct nami_amp_ops, abi_version) == 0);
+	static_assert(offsetof(struct nami_amp_ops, struct_size) == 4);
+	static_assert(offsetof(struct nami_fpc_irq_ops, abi_version) == 0);
+	static_assert(offsetof(struct nami_fpc_irq_ops, struct_size) == 4);
+	static_assert(offsetof(struct nami_torch_ops, abi_version) == 0);
+	static_assert(offsetof(struct nami_torch_ops, struct_size) == 4);
+	static_assert(offsetof(struct nami_gpu_pm_ops, abi_version) == 0);
+	static_assert(offsetof(struct nami_gpu_pm_ops, struct_size) == 4);
+	static_assert(offsetof(struct nami_sensor_ops, abi_version) == 0);
+	static_assert(offsetof(struct nami_sensor_ops, struct_size) == 4);
 	assert(cpp_dpu_ops.abi_version == NAMI_DPU_OPS_ABI_VERSION);
 	assert(cpp_dpu_ops.struct_size == sizeof(struct nami_dpu_ops));
 	assert(cpp_disp_ops.abi_version == NAMI_DISPLAY_OPS_ABI_VERSION);
@@ -428,6 +460,7 @@ class TestNamiAbi(unittest.TestCase):
                 "nami_blkdev_ops",
                 "nami_camera_ops",
                 "nami_camera_isp_ops",
+                "nami_torch_ops",
                 "nami_display_ops",
                 "nami_dpu_ops",
                 "nami_display_caps",

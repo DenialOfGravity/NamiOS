@@ -22,7 +22,7 @@ enforced rules (see [`AGENTS.md`](../AGENTS.md) and [`docs/namios-architecture.m
 2. **Versioned ABI header on every ops table:** every `core/nami_*.h` ops struct starts with `NAMI_ABI_HEADER`
    (`uint32_t abi_version; uint32_t struct_size;` from [`core/nami_abi.h`](../xnu/src/bsd/dev/nami/core/nami_abi.h)).
    Registrants initialize it with `NAMI_OPS_INIT(ver, type)` and core registrars fail closed (`EINVAL`) on mismatch
-   (`31/31` ops structs enforced by [`tools/check-nami-abi.py`](../tools/check-nami-abi.py)).
+   (enforced across all ops structs by [`tools/check-nami-abi.py`](../tools/check-nami-abi.py)).
 3. **Kext-exported KPIs only:** use symbols Apple exports to kexts (`xnu/src/config/*.exports`, public lists first).
    Anything unexported goes through a single real function in [`core/nami_kpi.{h,c}`](../xnu/src/bsd/dev/nami/core/nami_kpi.h)
    gated by `nami_kpi_abi_version()` (`kpi: 0` enforced by `tools/layer-audit.py`).
@@ -170,12 +170,35 @@ supporting early FDT / storage / display drivers before rootfs mount:
 
 ### Live commands
 
-- **Compile the full device driver stack into standalone drop-in `.kext` packs (`devices/<device>/kexts.toml`):**
+- **Compile the granular device driver stack into standalone drop-in `.kext` bundles (`devices/<device>/kexts.toml`):**
+  On Pixel 5 (`redfin`), `devices/redfin/kexts.toml` builds **17** modular drop-in kexts: 2 generic OSS platform kexts
+  (`NamiCoreCrypto`, `NamiAMFI`), 7 Qualcomm SM7250 IP subsystem kexts (`QcomSoC`, `QcomAdrenoA6xx`, `QcomDisplayMDSS`,
+  `QcomWCN399x`, `QcomAudioADSP`, `QcomModemIPA`, `QcomCameraVenus`), and 8 independently optional peripheral-IC kexts
+  (`NamiPanelS6E3HC2`, `NamiTouchSecTS`, `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiFPC`,
+  `NamiPMICQcom`, `NamiRT5514`) with **zero** `qcom -> periph` direct imports (`SYS-33`, `SYS-34`).
+
+  **Inter-kext dependency graph:**
+  - `NamiCoreCrypto`, `NamiAMFI` → base kernel only (device-independent OSS CoreCrypto/PRNG & AMFI/Sandbox/Entitlements)
+  - `QcomSoC` → base kernel only (minimal bootable SoC foundation)
+  - `QcomAdrenoA6xx` ↔ `QcomDisplayMDSS` → `QcomSoC` (paired UI/GPU subset; `QcomSoC + QcomAdrenoA6xx + QcomDisplayMDSS + NamiPanelS6E3HC2` prelinks & boots standalone)
+  - `QcomCameraVenus` → `QcomSoC`
+  - `QcomAudioADSP` ↔ `QcomModemIPA` → `QcomSoC` (shared SMEM/IPCC/QRTR/voice transport)
+  - `QcomWCN399x` → `QcomSoC`, `QcomModemIPA`
+  - `NamiPanelS6E3HC2` → base kernel only
+  - All other `Nami*` peripheral IC kexts → `QcomSoC` only
+
   ```bash
+  # Build & strictly prelink-verify all granular kexts for redfin:
   python3 tools/build-device-kexts.py --device redfin --out ./dist/redfin-kexts
+
+  # Or build & verify a minimal or UI-only subset (e.g. bring-up bisecting / sibling phones):
+  python3 tools/build-device-kexts.py --device redfin --only QcomSoC --out ./dist/redfin-soc
+  python3 tools/build-device-kexts.py --device redfin \
+      --only QcomSoC,QcomAdrenoA6xx,QcomDisplayMDSS,NamiPanelS6E3HC2 --out ./dist/redfin-ui
+
   python3 tools/nami-kext-link.py check \
       --kernel ~/redfin27-build/work/xnu-nodrivers/dst/System/Library/Kernels/kernel.development.nami \
-      ./dist/redfin-kexts/qcom-sm7250.kext ./dist/redfin-kexts/periph-redfin.kext
+      ./dist/redfin-kexts/*.kext
   ```
 - **Build a complete, reproducible GitHub Release pack (generic `NAMI_NO_DRIVERS=1` kernel + `shim-Image.lz4` + `nami-kext-sdk.tar.gz` + prebuilt `.kext` pack + `NamiMetal.bundle` + OSS phone tools + `SHA256SUMS` + `release-manifest.json`):**
   ```bash

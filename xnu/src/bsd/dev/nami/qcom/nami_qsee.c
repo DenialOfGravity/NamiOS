@@ -52,10 +52,7 @@ extern int sweet_rpmb_info_kern(uint32_t *size_half, uint32_t *rw_size);
 extern int sweet_rpmb_xfer_kern(uint32_t op, uint32_t nf, uint32_t rwc, const uint8_t *in_frames,
     uint8_t *out_frames, uint32_t *out_nframes, int32_t *err_out, uint32_t *scsi_status, uint8_t sense[18]);
 
-extern uint32_t sweet_fpc_irq_count_kern(void);
-extern int sweet_fpc_level_kern(void);
-extern int sweet_fpc_wait_kern(int ms);
-extern int sweet_fpc_wait_edge_kern(int ms);
+#include "nami_touchid.h"
 
 #define QSAY(fmt, ...)  printf("SWEET QSEE: " fmt "\n", ##__VA_ARGS__)
 
@@ -1813,7 +1810,7 @@ static uint64_t g_storm_t_ms;
 static int
 irq_storm(void)
 {
-	uint32_t v = sweet_fpc_irq_count_kern();
+	uint32_t v = nami_fpc_irq_count();
 	uint64_t now = qsee_now_ms();
 	int storm = 0;
 	uint32_t dv = 0;
@@ -1846,25 +1843,25 @@ static int
 hal_wait(const struct fpc_hal_cb *cb, uint64_t t0_ms, long deadline_ms, long cap_ms)
 {
 	uint64_t tw = qsee_now_ms();
-	uint32_t c0 = sweet_fpc_irq_count_kern();
+	uint32_t c0 = nami_fpc_irq_count();
 	for (;;) {
 		if (irq_storm()) return -3;
 		if (cb && cb->stop && cb->stop(cb->ctx)) {
-			return sweet_fpc_level_kern() ? 1 : -2;
+			return nami_fpc_level() ? 1 : -2;
 		}
-		if (sweet_fpc_irq_count_kern() != c0) return 1;
+		if (nami_fpc_irq_count() != c0) return 1;
 		long left = deadline_ms ? (deadline_ms - (long)(qsee_now_ms() - t0_ms)) : 0x7fffffff;
 		if (cap_ms > 0 && cap_ms - (long)(qsee_now_ms() - tw) < left) {
 			left = cap_ms - (long)(qsee_now_ms() - tw);
 		}
 		if (left <= 0) {
-			return sweet_fpc_level_kern() ? 1 : 0;
+			return nami_fpc_level() ? 1 : 0;
 		}
 		long edge_sl = (cb && cb->edge_ms > 0) ? cb->edge_ms : 500;
-		int hit = sweet_fpc_wait_edge_kern(left < edge_sl ? (int)left : (int)edge_sl);
+		int hit = nami_fpc_wait_edge(left < edge_sl ? (int)left : (int)edge_sl);
 		if (hit == 1 || hit == 2) return 1;
 		if (hit < 0) return -1;
-		if (sweet_fpc_irq_count_kern() != c0) return 1;
+		if (nami_fpc_irq_count() != c0) return 1;
 	}
 }
 
@@ -1894,7 +1891,7 @@ sweet_qsee_fpc_capture_hal(uint32_t appid, long deadline_ms, const struct fpc_ha
 		int hit = hal_wait(cb, t0, deadline_ms, 0);
 		long up_ms = (long)(qsee_now_ms() - ta);
 		if (hit == -3) {
-			if (sweet_fpc_level_kern()) hal_cmd(cb, appid, d, 1, &st);
+			if (nami_fpc_level()) hal_cmd(cb, appid, d, 1, &st);
 			hal_cmd(cb, appid, d, 5, &st5);
 			return FPC_HAL_STORM;
 		}
@@ -1927,7 +1924,7 @@ sweet_qsee_fpc_capture_hal(uint32_t appid, long deadline_ms, const struct fpc_ha
 			    round, up_ms, (long)(qsee_now_ms() - t_down), tries > 4 ? 4 : tries, why, *st4);
 		}
 		if (!why && *st4 == 0) return FPC_HAL_GOOD;
-		if (why == 4 && sweet_fpc_level_kern()) hal_cmd(cb, appid, d, 4, &st5);
+		if (why == 4 && nami_fpc_level()) hal_cmd(cb, appid, d, 4, &st5);
 		hal_cmd(cb, appid, d, 5, &st5);
 		if (why == 4) return FPC_HAL_STORM;
 		if (why == 2) return FPC_HAL_CANCEL;

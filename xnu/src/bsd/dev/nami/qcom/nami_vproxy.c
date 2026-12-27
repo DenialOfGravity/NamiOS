@@ -69,7 +69,7 @@
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
+#include "nami_gpu.h"
 
 bool sweet_vproxy_prepare(int mode, uint32_t opts);
 bool sweet_vproxy_run(void);
@@ -368,7 +368,7 @@ sweet_vproxy_prepare(int mode, uint32_t opts)
 	px.bytes = px.samples * 2;
 	if (px.va == 0) {
 		/* kept for the whole run: whatever the DSP still writes after a call lands in our own pages */
-		if (sweet_gpu_pool_alloc(MEM_BYTES, &px.pa) != 0 || px.pa == 0 || px.pa + MEM_BYTES > 0x100000000ull) {
+		if (nami_gpu_pool_alloc(MEM_BYTES, &px.pa) != 0 || px.pa == 0 || px.pa + MEM_BYTES > 0x100000000ull) {
 			SAY("FALLBACK: no GPU-pool memory below 4 GB for the proxy's buffers\n");
 			return false;
 		}

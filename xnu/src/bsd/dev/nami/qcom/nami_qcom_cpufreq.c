@@ -142,12 +142,12 @@ static uint32_t cf_boosts, cf_caphits;
 static uint64_t cf_log_t;
 static bool cf_boost_seen;
 
+#include "nami_gpu.h"
 void sweet_cpufreq_boost(int why);
-extern void sweet_gpu_dcvs_boost(int why);     /* 1036: bsd/dev/sweet_gpu.c (kern.sweet_gpu_dcvs) */
 void
 sweet_cpufreq_boost(int why)
 {
-	sweet_gpu_dcvs_boost(why);      /* 1036: the GPU governor takes the same touch / frames-flowing hints */
+	nami_gpu_dcvs_boost(why);      /* 1036: the GPU governor takes the same touch / frames-flowing hints */
 	if (!cf_boost_on || !cf_ready || cf_boost_khz == 0) {
 		return;
 	}
@@ -453,7 +453,6 @@ extern int sweet_idle_mode_set(int mode);
 static uint32_t cf_silver_floor_khz = 576000u;
 static uint32_t cf_silver_sleep_khz = 300000u;
 
-extern void sweet_gpu_bus_pm_tick(void);
 void sweet_cpufreq_display_changed(void);
 void
 sweet_cpufreq_display_changed(void)
@@ -461,7 +460,7 @@ sweet_cpufreq_display_changed(void)
 	if (!sweet_display_off) {
 		thread_wakeup(&cf_gov_chan);
 	}
-	sweet_gpu_bus_pm_tick();
+	nami_gpu_bus_pm_tick();
 }
 
 static int

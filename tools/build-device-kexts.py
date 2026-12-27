@@ -111,7 +111,10 @@ def build_device_kexts(
         selected = [kd for kd in kext_defs if kd["name"] in wanted]
         unknown = sorted(wanted - {kd["name"] for kd in selected})
         if unknown:
-            raise RuntimeError(f"{manifest_path}: unknown --only kext(s): {', '.join(unknown)}")
+            raise RuntimeError(
+                f"{manifest_path}: unknown --only kext(s): {', '.join(unknown)} "
+                f"(known: {', '.join(sorted(kd['name'] for kd in kext_defs))})"
+            )
         kext_defs = selected
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -173,6 +176,7 @@ def build_device_kexts(
         "manifest": str(manifest_path),
         "elapsed_s": round(time.monotonic() - t0, 2),
         "kexts": [str(p) for p in built_paths],
+        "depends": {kd["name"]: list(kd.get("depends", [])) for kd in kext_defs},
         "kernel_verified": str(kpath) if kpath else None,
         "prelink_check": link_info,
     }
@@ -187,10 +191,17 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=None, help="NAMI_NO_DRIVERS=1 base kernel for strict check")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS")
     ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_*")
-    ap.add_argument("--only", action="append", default=[], help="build only the named kext(s) from kexts.toml (repeatable)")
+    ap.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="build only the named kext(s) from kexts.toml (repeatable or comma-separated)",
+    )
     ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel compile workers (0 = auto)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+
+    only_list = [x.strip() for item in args.only for x in item.split(",") if x.strip()] or None
 
     try:
         build_device_kexts(
@@ -199,7 +210,7 @@ def main() -> int:
             kernel_path=args.kernel.expanduser().resolve() if args.kernel else None,
             xnu_build_dir=args.xnu_build_dir.expanduser().resolve() if args.xnu_build_dir else None,
             verify_sync=not args.no_sync_check,
-            only=args.only or None,
+            only=only_list,
             jobs=args.jobs,
             verbose=args.verbose,
         )

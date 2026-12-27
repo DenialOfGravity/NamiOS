@@ -3,22 +3,42 @@
 # Built against the zero-driver `NAMI_NO_DRIVERS=1` base kernel via:
 #   python3 tools/build-device-kexts.py --device redfin --out OUT_DIR
 #
-# Split cleanly into four reusable packs:
-#   - NamiCoreCrypto.kext : Generic BearSSL/FIPS-180-4 CoreCrypto + HMAC-SHA256 DRBG PRNG provider (SYS-33)
-#   - NamiAMFI.kext       : Generic AMFI/Sandbox/Quarantine MACF policies + XML entitlements + AppleMobileFileIntegrity IOService (SYS-33)
-#   - qcom-sm7250.kext    : Qualcomm SM7250 SoC drivers (`qcom/` + C++ IOKit `iokit/Kernel/arm/nami/qcom/`)
-#   - periph-redfin.kext  : Pixel 5 board peripheral drivers (`periph/`)
+# Granular Hackintosh-style split (SYS-33 + SYS-34, 17 modular kexts):
+#   - 2 generic OSS platform kexts (`NamiCoreCrypto`, `NamiAMFI`)
+#   - 7 Qualcomm SM7250 IP subsystem kexts (`Qcom*`)
+#   - 8 individual board peripheral-IC kexts (`Nami*`)
+#
+# Zero `qcom -> periph` direct symbol imports: every board peripheral IC kext
+# registers through versioned `NAMI_ABI_HEADER` ops in `core/` and depends only
+# on `QcomSoC` (or the base kernel alone for `NamiPanelS6E3HC2`). Any peripheral
+# or optional subsystem can be swapped or omitted without recompiling.
+#
+# Inter-kext dependency graph:
+#   NamiCoreCrypto   -> (base kernel only; generic)
+#   NamiAMFI         -> (base kernel only; generic)
+#   QcomSoC          -> (base kernel only)
+#   QcomAdrenoA6xx  <-> QcomDisplayMDSS (paired UI/GPU; both depend on QcomSoC)
+#   QcomCameraVenus  -> QcomSoC
+#   QcomAudioADSP   <-> QcomModemIPA    (shared SMEM/IPCC/QRTR/voice; both depend on QcomSoC)
+#   QcomWCN399x      -> QcomSoC, QcomModemIPA (WCN399x QRTR/QMP firmware transport)
+#   NamiPanelS6E3HC2 -> (base kernel only)
+#   Nami{TouchSecTS,AmpCS35L41,HapticDRV2624,NFCST54J,FPC,PMICQcom,RT5514} -> QcomSoC
 
 [pack]
 device = "redfin"
 soc = "sm7250"
 kpi_abi_version = 1
 
+# ---------------------------------------------------------------------------
+# Generic OSS platform kexts (2 — device-independent, SYS-33)
+# ---------------------------------------------------------------------------
+
 [[kext]]
 name = "NamiCoreCrypto"
 version = "1.0.0"
 in_tree = true
 generic = true
+depends = []
 description = "Generic BearSSL AES/MD5/SHA-1 + FIPS 180-4 SHA-256/384/512 + HMAC-SHA256 DRBG CoreCrypto/PRNG provider"
 include_dirs = [
   "xnu/src/libkern/crypto/sweet_bearssl/inc",
@@ -45,6 +65,7 @@ name = "NamiAMFI"
 version = "1.0.0"
 in_tree = true
 generic = true
+depends = []
 description = "Generic AMFI/Sandbox/Quarantine MACF policies, XML entitlements parser, and AppleMobileFileIntegrity IOService"
 sources = [
   "xnu/src/bsd/kern/nami_amfi.c",
@@ -52,40 +73,94 @@ sources = [
   "xnu/src/iokit/Kernel/arm/nami/NamiEntitlements.cpp",
 ]
 
+# ---------------------------------------------------------------------------
+# Qualcomm SM7250 IP subsystem kexts (7)
+# ---------------------------------------------------------------------------
+
 [[kext]]
-name = "qcom-sm7250"
+name = "QcomSoC"
 version = "1.0.0"
 in_tree = true
-description = "Qualcomm SM7250 SoC drivers + C++ IOKit GPU/Display/Video classes"
+depends = []
+description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU)"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_rpmh.c",
   "xnu/src/bsd/dev/nami/qcom/nami_spmi.c",
   "xnu/src/bsd/dev/nami/qcom/nami_tlmm.c",
   "xnu/src/bsd/dev/nami/qcom/nami_geni.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_ufs.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_geniuart.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_fdt.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_ufs.c",
   "xnu/src/bsd/dev/nami/qcom/nami_usb.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_cpufreq.c",
   "xnu/src/bsd/dev/nami/qcom/nami_thermal.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qsee.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_pmu.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_vmmu.c",
+]
+
+[[kext]]
+name = "QcomAdrenoA6xx"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC", "QcomDisplayMDSS"]
+description = "Qualcomm Adreno A6xx GPU, GMU, LLCC, memory pool, and IOAcceleratorES"
+sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_gpu.c",
   "xnu/src/bsd/dev/nami/qcom/nami_gpu_perf.c",
   "xnu/src/bsd/dev/nami/qcom/nami_a6xx.c",
   "xnu/src/bsd/dev/nami/qcom/nami_gpool.c",
   "xnu/src/bsd/dev/nami/qcom/nami_llcc.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_qcom_pmu.c",
+  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiAccelerator.cpp",
+]
+
+[[kext]]
+name = "QcomDisplayMDSS"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC", "QcomAdrenoA6xx"]
+description = "Qualcomm MDSS DPU/DSI display scanout (AppleCLCD) and M2Scaler"
+sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_fb_sysctl.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_geniuart.c",
+  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp",
+  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiM2Scaler.cpp",
+]
+
+[[kext]]
+name = "QcomWCN399x"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC", "QcomModemIPA"]
+description = "Qualcomm WCN399x Wi-Fi (802.11ac) and Bluetooth HCI"
+sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_bt.c",
   "xnu/src/bsd/dev/nami/qcom/flame_sta.c",
   "xnu/src/bsd/dev/nami/qcom/flame_wlan.c",
   "xnu/src/bsd/dev/nami/qcom/nami_wlan.c",
+]
+
+[[kext]]
+name = "QcomAudioADSP"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC", "QcomModemIPA"]
+description = "Qualcomm ADSP/LPASS audio, microphone, SSC sensors, voice, and voice proxy"
+sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_sound.c",
   "xnu/src/bsd/dev/nami/qcom/nami_mic.c",
   "xnu/src/bsd/dev/nami/qcom/nami_adsp.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_sensors.c",
   "xnu/src/bsd/dev/nami/qcom/nami_voice.c",
   "xnu/src/bsd/dev/nami/qcom/nami_vproxy.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_qsee.c",
+]
+
+[[kext]]
+name = "QcomModemIPA"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC", "QcomAudioADSP"]
+description = "Qualcomm MPSS modem, IPCC/GLINK/QRTR, QMUX, SSR, IPA, EFS, IMS, and GNSS"
+sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_bb.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qmux.c",
   "xnu/src/bsd/dev/nami/qcom/nami_ssr.c",
@@ -94,31 +169,104 @@ sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_ims.c",
   "xnu/src/bsd/dev/nami/qcom/nami_loc.c",
   "xnu/src/bsd/dev/nami/qcom/nami_mpss.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_cam.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_icp.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_vmmu.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_venus.c",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiAccelerator.cpp",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiM2Scaler.cpp",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiVenus.cpp",
 ]
 
 [[kext]]
-name = "periph-redfin"
+name = "QcomCameraVenus"
 version = "1.0.0"
 in_tree = true
-description = "Google Pixel 5 (redfin) board peripheral drivers (panel, touch, keys, charger, haptics, audio amps, Touch ID, NFC, torch)"
+depends = ["QcomSoC"]
+description = "Qualcomm Spectra Camera ISP/ICP and Venus hardware video codec"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_cam.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_icp.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_venus.c",
+  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiVenus.cpp",
+]
+
+# ---------------------------------------------------------------------------
+# Board peripheral IC kexts (8 — all independently optional/swappable)
+# ---------------------------------------------------------------------------
+
+[[kext]]
+name = "NamiPanelS6E3HC2"
+version = "1.0.0"
+in_tree = true
+depends = []
+description = "Samsung S6E3HC2 90 Hz OLED DSI panel driver"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c",
+]
+
+[[kext]]
+name = "NamiTouchSecTS"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC"]
+description = "Samsung SecTS SPI touchscreen driver"
+sources = [
   "xnu/src/bsd/dev/nami/periph/nami_sects.c",
-  "xnu/src/bsd/dev/nami/periph/nami_keys.c",
-  "xnu/src/bsd/dev/nami/periph/nami_charger.c",
-  "xnu/src/bsd/dev/nami/periph/nami_periph_haptic.c",
+]
+
+[[kext]]
+name = "NamiAmpCS35L41"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC"]
+description = "Cirrus Logic CS35L41 stereo speaker amplifiers & Halo DSP"
+sources = [
   "xnu/src/bsd/dev/nami/periph/nami_cs35l41.c",
-  "xnu/src/bsd/dev/nami/periph/nami_rt5514.c",
+]
+
+[[kext]]
+name = "NamiHapticDRV2624"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC"]
+description = "Texas Instruments DRV2624 LRA haptic actuator driver"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_periph_haptic.c",
+]
+
+[[kext]]
+name = "NamiNFCST54J"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC"]
+description = "STMicroelectronics ST54J NFC NCI controller driver"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_periph_nfc.c",
+]
+
+[[kext]]
+name = "NamiFPC"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC"]
+description = "FPC1020/FPC1540 Touch ID fingerprint sensor & daemon bridge"
+sources = [
   "xnu/src/bsd/dev/nami/periph/nami_fpc.c",
   "xnu/src/bsd/dev/nami/periph/nami_fpcd.c",
-  "xnu/src/bsd/dev/nami/periph/nami_periph_nfc.c",
+]
+
+[[kext]]
+name = "NamiPMICQcom"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC"]
+description = "Qualcomm PMIC SMB5 charger/BCL, power/volume keys, and QPNP flash/torch LED"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_charger.c",
+  "xnu/src/bsd/dev/nami/periph/nami_keys.c",
   "xnu/src/bsd/dev/nami/periph/nami_torch.c",
+]
+
+[[kext]]
+name = "NamiRT5514"
+version = "1.0.0"
+in_tree = true
+depends = ["QcomSoC"]
+description = "Realtek RT5514/ALC5513 microphone DSP codec driver"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_rt5514.c",
 ]

@@ -69,6 +69,36 @@ static LCK_GRP_DECLARE(sbb_grp, "sweet-bb");
 static LCK_MTX_DECLARE(ml_lock, &sbb_grp);      /* the GLINK FIFOs, intents, channel state */
 static LCK_MTX_DECLARE(q_lock, &sbb_grp);       /* the packet queues (taken inside ml_lock, never the other way) */
 
+static void (*_Atomic sbb_wlan_qrtr_enqueue_cb)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
+static void (*_Atomic sbb_wlan_wake_cb)(void);
+
+void
+sbb_register_wlan_qrtr(void (*enqueue_fn)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n),
+    void (*wake_fn)(void))
+{
+	os_atomic_store(&sbb_wlan_qrtr_enqueue_cb, enqueue_fn, release);
+	os_atomic_store(&sbb_wlan_wake_cb, wake_fn, release);
+}
+
+static inline void
+sbb_wlan_qrtr_dispatch(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
+{
+	void (*fn)(const struct sbb_qrtr_hdr *, const uint8_t *, uint32_t) =
+	    os_atomic_load(&sbb_wlan_qrtr_enqueue_cb, acquire);
+	if (fn != NULL) {
+		fn(h, d, n);
+	}
+}
+
+static inline void
+sbb_wlan_wake_dispatch(void)
+{
+	void (*fn)(void) = os_atomic_load(&sbb_wlan_wake_cb, acquire);
+	if (fn != NULL) {
+		fn();
+	}
+}
+
 /* ---- time ---- */
 
 uint64_t
@@ -1260,7 +1290,7 @@ qrtr_in(const uint8_t *d, uint32_t n)
 			return;
 		}
 		if (h.dst_port == SBB_WLFW_PORT) {
-			sweet_wlan_qrtr_enqueue(&h, p, pl);
+			sbb_wlan_qrtr_dispatch(&h, p, pl);
 			return;
 		}
 		if (sweet_ims_port(h.dst_port)) {
@@ -1324,7 +1354,7 @@ qrtr_in(const uint8_t *d, uint32_t n)
 	    h.type == SBB_QRTR_DEL_CLIENT) {
 		if (h.type != SBB_QRTR_DEL_CLIENT) {
 			sweet_loc_qrtr_enqueue(&h, p, pl);
-			sweet_wlan_qrtr_enqueue(&h, p, pl);
+			sbb_wlan_qrtr_dispatch(&h, p, pl);
 		}
 		sweet_ims_enqueue(&h, p, pl);
 		chan_broadcast_ctrl(&h, p, pl, -1);
@@ -1629,7 +1659,7 @@ link_reinit(uint32_t timeout_ms, const char *why)
 				sweet_efs_wake();
 			}
 			sweet_loc_wake();
-			sweet_wlan_wake();
+			sbb_wlan_wake_dispatch();
 			sweet_ims_wake();
 			return 0;
 		}
@@ -1843,7 +1873,7 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 				sweet_efs_wake();
 			}
 			sweet_loc_wake();
-			sweet_wlan_wake();
+			sbb_wlan_wake_dispatch();
 			sweet_ims_wake();
 		}
 		if (sweet_bb & SBB_QMUX) {

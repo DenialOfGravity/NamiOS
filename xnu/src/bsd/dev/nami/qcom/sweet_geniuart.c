@@ -78,11 +78,11 @@ struct btuart_stats {
 #define BTUART_STATS    _IOR('B', 6, struct btuart_stats)
 #define BTUART_SET_OS   _IOW('B', 7, uint32_t)
 
-#define GU_SE_PA        ((uint32_t)NAMI_SOC_BT_UART_SE)
-#define GU_WRAP_PA      ((uint32_t)NAMI_SOC_QUP0_WRAPPER)
-#define GU_VOTE_PA      0x00152000u     /* GCC + 0x52000: APCS_CLOCK_BRANCH_ENA_VOTE_1 at +8 */
-#define GU_GCC17_PA     0x00117000u     /* GCC + 0x17000: wrap0 AHB branches, SE5 branch + RCG */
-#define GU_TLMM_PA      0x0f926000u     /* TLMM EAST (0xf900000) + GPIO 38 * 0x1000 */
+#include <pexpert/arm64/nami_board.h>
+#define GU_VOTE_OFF     0x52000u        /* GCC + 0x52000: APCS_CLOCK_BRANCH_ENA_VOTE_1 at +8 */
+#define GU_GCC17_OFF    0x17000u        /* GCC + 0x17000: wrap0 AHB branches, SE5 branch + RCG */
+#define GU_TLMM_OFF     0x26000u        /* TLMM EAST + GPIO 38 * 0x1000 */
+#define GU_SWCTRL_OFF   0x49000u        /* TLMM EAST + GPIO 73 * 0x1000 */
 #define GU_INTID        638u            /* GIC SPI 606 */
 #define GU_VOTE_BITS    ((1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 15))
 #define GU_RCG          0x600u          /* in the GCC17 page: 0x17600 */
@@ -256,14 +256,22 @@ gu_map(void)
 	if (gu.mapped) {
 		return true;
 	}
-	gu.se = ml_io_map(GU_SE_PA, 0x1000);
-	gu.wrap = ml_io_map(GU_WRAP_PA, 0x1000);
-	gu.vote = ml_io_map(GU_VOTE_PA, 0x1000);
-	gu.gcc = ml_io_map(GU_GCC17_PA, 0x1000);
-	for (unsigned i = 0; i < 4; i++) {
-		gu.tlmm[i] = ml_io_map(GU_TLMM_PA + 0x1000u * i, 0x1000);
+	uint64_t se_pa = 0, wrap_pa = 0, gcc_pa = 0, east_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_BT_UART_SE, &se_pa) ||
+	    !nami_soc_pa(NAMI_PA_QUP0_WRAPPER, &wrap_pa) ||
+	    !nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_TLMM_EAST, &east_pa)) {
+		printf("SWEET BTUART: missing board address, skipping\n");
+		return false;
 	}
-	gu.sw_ctrl = ml_io_map(0x0f949000u, 0x1000);
+	gu.se = ml_io_map((vm_offset_t)se_pa, 0x1000);
+	gu.wrap = ml_io_map((vm_offset_t)wrap_pa, 0x1000);
+	gu.vote = ml_io_map((vm_offset_t)(gcc_pa + GU_VOTE_OFF), 0x1000);
+	gu.gcc = ml_io_map((vm_offset_t)(gcc_pa + GU_GCC17_OFF), 0x1000);
+	for (unsigned i = 0; i < 4; i++) {
+		gu.tlmm[i] = ml_io_map((vm_offset_t)(east_pa + GU_TLMM_OFF + 0x1000ULL * i), 0x1000);
+	}
+	gu.sw_ctrl = ml_io_map((vm_offset_t)(east_pa + GU_SWCTRL_OFF), 0x1000);
 	gu.mapped = gu.se && gu.wrap && gu.vote && gu.gcc && gu.tlmm[0] && gu.tlmm[1] && gu.tlmm[2] && gu.tlmm[3];
 	if (!gu.mapped) {
 		printf("SWEET BTUART: ml_io_map failed\n");

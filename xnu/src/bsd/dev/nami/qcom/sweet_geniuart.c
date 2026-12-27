@@ -1146,5 +1146,23 @@ sweet_btuart_sw_ctrl_k(void)
 }
 
 #include "nami_startup.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+static void
+sweet_geniuart_poke_b(const char *s, const char *end)
+{
+	uint64_t a = 0;
+	(void)nami_poke_num(&s, end, &a);
+	printf("POKE: b %llu -> %d\n", a, sweet_geniuart_cmd((unsigned)a));
+}
+static void
+sweet_geniuart_startup(void)
+{
+	nami_poke_register_op('b', false, sweet_geniuart_poke_b);
+	sweet_geniuart_init();
+}
+NAMI_STARTUP_ENTRY(140, "geniuart", sweet_geniuart_startup);
+#else
 NAMI_STARTUP_ENTRY(140, "geniuart", sweet_geniuart_init);
+#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

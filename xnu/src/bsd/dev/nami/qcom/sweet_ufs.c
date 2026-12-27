@@ -3278,4 +3278,5 @@ sweet_ufs_rootdev(dev_t *dev)
 	*dev = su.bdev;
 	return 0;
 }
+NAMI_ROOTDEV_ENTRY("ufsroot0", sweet_ufs_rootdev);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

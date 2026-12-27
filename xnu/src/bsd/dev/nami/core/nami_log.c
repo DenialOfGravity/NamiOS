@@ -38,11 +38,18 @@ __asm__(
 );
 
 static const struct nami_log_sink_ops *_Atomic nami_log_sink;
+static const struct nami_netlog_ops *_Atomic nami_netlog_cur;
 
 void
 nami_log_register_sink(const struct nami_log_sink_ops *ops)
 {
 	os_atomic_store(&nami_log_sink, ops, release);
+}
+
+void
+nami_log_register_netlog(const struct nami_netlog_ops *ops)
+{
+	os_atomic_store(&nami_netlog_cur, ops, release);
 }
 
 void
@@ -60,6 +67,24 @@ nami_log_crash_flush(const char *reason)
 	const struct nami_log_sink_ops *sink = os_atomic_load(&nami_log_sink, acquire);
 	if (sink != NULL && sink->crash_flush != NULL) {
 		sink->crash_flush(reason);
+	}
+}
+
+void
+nami_log_netlog_panic_flush(void)
+{
+	const struct nami_netlog_ops *nl = os_atomic_load(&nami_netlog_cur, acquire);
+	if (nl != NULL && nl->panic_flush != NULL) {
+		nl->panic_flush();
+	}
+}
+
+void
+nami_log_netlog_polled(void)
+{
+	const struct nami_netlog_ops *nl = os_atomic_load(&nami_netlog_cur, acquire);
+	if (nl != NULL && nl->polled != NULL) {
+		nl->polled();
 	}
 }
 

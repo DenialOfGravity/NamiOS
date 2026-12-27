@@ -4,6 +4,7 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <sys/systm.h>
+#include <sys/errno.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_startup.h"
@@ -12,6 +13,28 @@ extern const struct nami_startup_entry nami_startup_start[]
     __SECTION_START_SYM(NAMI_STARTUP_SEGMENT, NAMI_STARTUP_SECTION);
 extern const struct nami_startup_entry nami_startup_end[]
     __SECTION_END_SYM(NAMI_STARTUP_SEGMENT, NAMI_STARTUP_SECTION);
+
+extern const struct nami_rootdev_entry nami_rootdev_start[]
+    __SECTION_START_SYM(NAMI_ROOTDEV_SEGMENT, NAMI_ROOTDEV_SECTION);
+extern const struct nami_rootdev_entry nami_rootdev_end[]
+    __SECTION_END_SYM(NAMI_ROOTDEV_SEGMENT, NAMI_ROOTDEV_SECTION);
+
+int
+nami_rootdev_open(const char *rd_name, int *dev_out)
+{
+	if (rd_name == NULL || dev_out == NULL) {
+		return EINVAL;
+	}
+	uintptr_t bytes = (uintptr_t)nami_rootdev_end - (uintptr_t)nami_rootdev_start;
+	size_t n = bytes / sizeof(struct nami_rootdev_entry);
+	for (size_t i = 0; i < n; i++) {
+		const struct nami_rootdev_entry *e = &nami_rootdev_start[i];
+		if (e->name != NULL && e->open != NULL && strcmp(rd_name, e->name) == 0) {
+			return e->open(dev_out);
+		}
+	}
+	return ENOENT;
+}
 
 #define NAMI_STARTUP_MAX 128
 

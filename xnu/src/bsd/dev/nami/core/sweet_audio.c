@@ -29,13 +29,30 @@
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <kern/locks.h>
+#include <os/atomic_private.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
 #include "sweet_audio_abi.h"
 
 void sweet_audio_init(void);
-extern int sweet_haptic_drive(unsigned ms, unsigned strength);
+#include "nami_haptic.h"
+#include "nami_audio.h"
+
+static void (*_Atomic sa_speaker_io_cb)(bool active);
+static int (*_Atomic sa_voice_route_cb)(int route);
+
+void
+nami_audio_register_speaker_io(void (*fn)(bool active))
+{
+	os_atomic_store(&sa_speaker_io_cb, fn, release);
+}
+
+void
+nami_audio_register_voice_route(int (*fn)(int route))
+{
+	os_atomic_store(&sa_voice_route_cb, fn, release);
+}
 
 struct sweet_audio_volume {
 	uint32_t below;                 /* eighths of a dB under the loudest */
@@ -43,7 +60,6 @@ struct sweet_audio_volume {
 };
 #define SWEET_AUDIO_SET_VOLUME  _IOW('r', 1, struct sweet_audio_volume)
 #define SWEET_AUDIO_SET_CALL_ROUTE _IOW('r', 2, uint32_t)      /* 1086: 1 Receiver, 2 Speaker (sweet_voice.c) */
-extern int sweet_voice_route_from_ios(int route);
 #define AUDIO_RATE              48000u
 #define MINOR_AUDIO             0
 #define MINOR_HAPTIC            1
@@ -129,7 +145,7 @@ sa_haptic(const int16_t *s, unsigned n)
 	if (sa.haptic_drives++ < 16) {
 		printf("SWEET AUDIO: actuator %u frames, peak %d -> level %u for %u ms\n", n, peak, level, ms);
 	}
-	(void)sweet_haptic_drive(ms, level);
+	(void)nami_haptic_drive(ms, level);
 }
 
 static int
@@ -167,7 +183,8 @@ static int
 sa_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc_t p)
 {
 	if (minor(dev) == MINOR_AUDIO && cmd == SWEET_AUDIO_SET_CALL_ROUTE) {
-		return sweet_voice_route_from_ios((int)*(uint32_t *)data);      /* 1086 */
+		int (*fn)(int) = os_atomic_load(&sa_voice_route_cb, acquire);
+		return fn != NULL ? fn((int)*(uint32_t *)data) : ENODEV;        /* 1086 */
 	}
 	if (minor(dev) != MINOR_AUDIO || cmd != SWEET_AUDIO_SET_VOLUME) {
 		return ENOTTY;
@@ -298,13 +315,17 @@ sweet_audio_set_volume(uint32_t below_eighths_db, bool muted)
 int
 sweet_audio_set_call_route(int route)
 {
-	return sweet_voice_route_from_ios(route);
+	int (*fn)(int) = os_atomic_load(&sa_voice_route_cb, acquire);
+	return fn != NULL ? fn(route) : ENODEV;
 }
 
 void
 sweet_audio_speaker_io(bool active)
 {
-	redwood_sound_speaker_io(active);
+	void (*fn)(bool) = os_atomic_load(&sa_speaker_io_cb, acquire);
+	if (fn != NULL) {
+		fn(active);
+	}
 }
 
 #include "nami_startup.h"

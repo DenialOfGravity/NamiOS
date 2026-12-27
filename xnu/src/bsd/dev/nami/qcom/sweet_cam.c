@@ -4302,5 +4302,26 @@ sweet_cam_init(void)
 }
 
 #include "nami_startup.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+static void
+sweet_cam_poke_c(const char *s, const char *end)
+{
+	uint64_t a = 0, b = 0, c = 0, d = 0;
+	(void)nami_poke_num(&s, end, &a);
+	(void)nami_poke_num(&s, end, &b);
+	(void)nami_poke_num(&s, end, &c);
+	(void)nami_poke_num(&s, end, &d);
+	printf("POKE: c %llu -> %d\n", a, sweet_cam_cmd_args((unsigned)a, b, c, d));
+}
+static void
+sweet_cam_startup(void)
+{
+	nami_poke_register_op('c', false, sweet_cam_poke_c);
+	sweet_cam_init();
+}
+NAMI_STARTUP_ENTRY(240, "cam", sweet_cam_startup);
+#else
 NAMI_STARTUP_ENTRY(240, "cam", sweet_cam_init);
+#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

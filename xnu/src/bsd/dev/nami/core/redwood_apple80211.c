@@ -516,7 +516,7 @@ get(struct apple80211req *request)
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
-		if (sweet_wlan_ap_enabled()) {
+		if (nami_wlan_ap_enabled()) {
 			bits[7 / 8] |= (uint8_t)(1u << (7 % 8)); /* APPLE80211_CAP_HOSTAP */
 		}
 		return give(request, bits, sizeof(bits));
@@ -529,17 +529,17 @@ get(struct apple80211req *request)
 		return give(request, &answer, sizeof(answer));
 	}
 	case 5:                                 /* POWERSAVE (PWR-03): 0 = disabled, 2 = max powersave */
-		request->req_val = sweet_wlan_ps_state() ? 2 : 0;
+		request->req_val = nami_wlan_ps_state() ? 2 : 0;
 		return 0;
 	case 15: {                              /* the mode: STA (1) or HOSTAP (8) while SoftAP is running */
 		struct sweet_ap_state aps;
-		sweet_wlan_ap_get_state(&aps);
+		nami_wlan_ap_get_state(&aps);
 		request->req_val = aps.running ? 8 : 1;
 		return 0;
 	}
 	case 26:                                /* AP_MODE */
 	case 42:                                /* STATION_LIST (wifid polls MIS clients on en0) */
-		return sweet_wlan_ap_enabled() ? ap_get(request) : EOPNOTSUPP;
+		return nami_wlan_ap_enabled() ? ap_get(request) : EOPNOTSUPP;
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
@@ -884,7 +884,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return set_scan(request, said, said_size);
 	case 24:                                /* IBSS_MODE / legacy AP_MODE */
 	case 25:                                /* HOST_AP_MODE (TEL-08: wifid starts/stops MIS SoftAP on en0 -> ap1) */
-		if (!sweet_wlan_ap_enabled()) {
+		if (!nami_wlan_ap_enabled()) {
 			return EOPNOTSUPP;
 		}
 		return ap_set(request, said, said_size);
@@ -892,7 +892,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		struct apple80211_virt_if_create v;
 		int error;
 
-		if (!sweet_wlan_ap_enabled()) {
+		if (!nami_wlan_ap_enabled()) {
 			return EOPNOTSUPP;
 		}
 		if (request->req_len < sizeof(v) || request->req_data == USER_ADDR_NULL) {
@@ -908,7 +908,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		if (v.ifname[0] == '\0') {
 			strlcpy(v.ifname, "ap1", sizeof(v.ifname));
 		}
-		error = sweet_wlan_ap_create(v.ifname, v.mac);
+		error = nami_wlan_ap_create(v.ifname, v.mac);
 		if (error == 0) {
 			strlcpy(v.ifname, "ap1", sizeof(v.ifname));
 			error = copyout(&v, request->req_data, sizeof(v));
@@ -916,11 +916,11 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return error;
 	}
 	case 95: {                              /* TEL-08: VIRTUAL_IF_DELETE */
-		if (!sweet_wlan_ap_enabled()) {
+		if (!nami_wlan_ap_enabled()) {
 			return EOPNOTSUPP;
 		}
 		snprintf(said, said_size, " (virt delete)");
-		return sweet_wlan_ap_delete();
+		return nami_wlan_ap_delete();
 	}
 	case 564:                               /* NET-02: _Apple80211FilterMonitoringEvent (33B event mask); refusing skips SCDynamicStoreCreate in wifid */
 		return accepting() ? 0 : EOPNOTSUPP;
@@ -1230,7 +1230,7 @@ static int
 ap_get(struct apple80211req *request)
 {
 	struct sweet_ap_state st;
-	sweet_wlan_ap_get_state(&st);
+	nami_wlan_ap_get_state(&st);
 
 	switch (request->req_type) {
 	case 43:
@@ -1297,7 +1297,7 @@ ap_get(struct apple80211req *request)
 			return EINVAL;
 		}
 		uint8_t macs[8][6];
-		uint32_t count = sweet_wlan_ap_get_stations(macs, 8);
+		uint32_t count = nami_wlan_ap_get_stations(macs, 8);
 		uint8_t *buf = kalloc_data(request->req_len, Z_WAITOK | Z_ZERO);
 		if (buf == NULL) {
 			return ENOMEM;
@@ -1332,7 +1332,7 @@ ap_get(struct apple80211req *request)
 		}
 		if ((err = copyin(request->req_data, info, 16)) == 0) {
 			uint32_t ielen = sizeof(info->ie);
-			err = sweet_wlan_ap_get_sta_ie(info->mac, info->ie, &ielen);
+			err = nami_wlan_ap_get_sta_ie(info->mac, info->ie, &ielen);
 			if (err == 0) {
 				info->version = 1;
 				info->ie_len = ielen;
@@ -1391,7 +1391,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 		bool group = all_zero || all_ff;
 		snprintf(said, said_size, " (key %s idx=%u cipher=%u len=%u)", group ? "GTK" : "PTK",
 		    ck.key_index, ck.key_cipher_type, ck.key_len);
-		err = sweet_wlan_ap_install_key(ck.key_ea, group, ck.key_index, ck.key_cipher_type, ck.key, ck.key_len);
+		err = nami_wlan_ap_install_key(ck.key_ea, group, ck.key_index, ck.key_cipher_type, ck.key, ck.key_len);
 		memset_s(&ck, sizeof(ck), 0, sizeof(ck));
 		return err;
 	}
@@ -1403,7 +1403,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 	case 25: {                              /* HOST_AP_MODE: val=1 start, val=2/0 stop */
 		if (request->req_val == 2 || request->req_val == 0 || request->req_len == 0) {
 			snprintf(said, said_size, " (stop SoftAP)");
-			int err = sweet_wlan_ap_stop();
+			int err = nami_wlan_ap_stop();
 			struct apple80211_link_changed link = { .down = 1, .involuntary = 0, .reason = 0 };
 			redwood_ap_net_link_state(false);
 			/* Notify hostapd to terminate cleanly so next start re-reads hostapd.conf and installs GTK */
@@ -1443,7 +1443,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 				}
 				snprintf(said, said_size, " (start SoftAP ch=%u freq=%u auth=%#x/%#x ssid_len=%u ie=%u flags=%#x)",
 				    ch, freq, am->auth_lower, am->auth_upper, cfg->ssid_len, cfg->ie_len, am->flags);
-				err = sweet_wlan_ap_start(cfg);
+				err = nami_wlan_ap_start(cfg);
 				if (err == 0) {
 					struct apple80211_link_changed link = { .down = 0, .involuntary = 0, .reason = 0 };
 					redwood_ap_net_link_state(true);
@@ -1470,7 +1470,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 		if (request->req_len > 0 && request->req_len <= 512 && request->req_data != USER_ADDR_NULL) {
 			uint8_t buf[512];
 			if (copyin(request->req_data, buf, request->req_len) == 0) {
-				(void)sweet_wlan_ap_set_ies(buf, (uint16_t)request->req_len);
+				(void)nami_wlan_ap_set_ies(buf, (uint16_t)request->req_len);
 			}
 		}
 		return 0;
@@ -1486,7 +1486,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		snprintf(said, said_size, " (sta auth=%u %02x:%02x:%02x:%02x:%02x:%02x)",
 		    sa.authorize, sa.mac[0], sa.mac[1], sa.mac[2], sa.mac[3], sa.mac[4], sa.mac[5]);
-		return sweet_wlan_ap_sta_authorize(sa.mac, sa.authorize != 0);
+		return nami_wlan_ap_sta_authorize(sa.mac, sa.authorize != 0);
 	}
 	case 75:                                /* 0x4b: STA_DISASSOCIATE */
 	case 76: {                              /* 0x4c: STA_DEAUTH */
@@ -1499,7 +1499,7 @@ ap_set(const struct apple80211req *request, char *said, size_t said_size)
 			return err;
 		}
 		snprintf(said, said_size, " (sta %s reason=%u)", request->req_type == 76 ? "deauth" : "disassoc", sk.reason);
-		return sweet_wlan_ap_sta_kick(sk.mac, (uint16_t)sk.reason, request->req_type == 76);
+		return nami_wlan_ap_sta_kick(sk.mac, (uint16_t)sk.reason, request->req_type == 76);
 	}
 	default:
 		return EOPNOTSUPP;

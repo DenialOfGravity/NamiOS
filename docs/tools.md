@@ -244,7 +244,6 @@ Built by `phone/tools/build.sh`.
 | [`tools/launchd-add-job.py`](../tools/launchd-add-job.py) | Add (or replace) one LaunchDaemons job in a copy of the phone's launchd.plist. |
 | [`tools/launchd-fips-noverify.py`](../tools/launchd-fips-noverify.py) | Give launchd's embedded Boot task "fips" (/usr/libexec/cc\_fips\_test) the -N option; --no-reboot-task removes RebootOnSuccess from Boot task NAME. |
 | [`tools/ios27root/gen-launchd-plist.py`](../tools/ios27root/gen-launchd-plist.py) | The Pixel 5 iOS 27.3 (24C69) /System/Library/xpc/launchd.plist, from the stock one. |
-| [`tools/ios27root/gen-usr02-patch.py`](../tools/ios27root/gen-usr02-patch.py) | Generate a portable USR-02 live-patch bundle (or apply directly) for an iOS 27.3 (24C69) rootfs. |
 | [`tools/pacstrip/pacstrip.c`](../tools/pacstrip/pacstrip.c) | Make arm64e code run on a CPU without pointer authentication or FEAT\_LRCPC |
 | [`tools/pacstrip/fips26.py`](../tools/pacstrip/fips26.py) | Corecrypto's FIPS self test passing again on the rewritten dyld shared cache. |
 

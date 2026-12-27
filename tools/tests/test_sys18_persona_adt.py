@@ -182,8 +182,8 @@ class TestSys18PersonaAdt(unittest.TestCase):
             self.assertIsNotNone(isp.prop("camera-rear"))
             self.assertIsNone(isp.prop("camera-front"))
 
-            # /sweet-fbcon reflects synthetic dimensions
-            fbcon = _node_by_path(root, "/sweet-fbcon")
+            # /nami-fbcon reflects synthetic dimensions
+            fbcon = _node_by_path(root, "/nami-fbcon")
             self.assertEqual(struct.unpack("<I", fbcon.prop("height"))[0], 2280)
 
     def test_curated_ios_profile_validator(self) -> None:

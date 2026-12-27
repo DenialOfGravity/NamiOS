@@ -342,10 +342,13 @@ sweet_log_mirror_start(void)
 	{
 		size_t cl = strlen(sweet_canary_line);
 		const char *mm = "SWEETMIR";
-		bool mir = true;
+		const char *nm = "NAMIMIR\0";
+		bool mir_s = true, mir_n = true;
 		for (int i = 0; i < 8; i++) {
-			mir = mir && h->magic[i] == mm[i];
+			mir_s = mir_s && h->magic[i] == mm[i];
+			mir_n = mir_n && h->magic[i] == nm[i];
 		}
+		bool mir = mir_s || mir_n;
 		cl += (size_t)snprintf(sweet_canary_line + cl, sizeof(sweet_canary_line) - cl,
 		    " | mirror header %s (total %llu)", mir ? "survived" : "lost", mir ? h->total : 0);
 		(void)sweet_canary((volatile uint64_t *)(m + 0x800), "high", mir_pa + 0x800,

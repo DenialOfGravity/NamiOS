@@ -1021,13 +1021,13 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         ('dram-size', u64(mem_size)),
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
-        ('firmware-version', cstr('redfin27-shim')),
+        ('firmware-version', cstr('nami-shim')),
         # iBoot's OS environment name, 32 NULs on a normal boot. IOMFB_bics_daemon
         # calls CFDataGetLength on it before its NULL check (USR-12: SIGSEGV every
         # launch without it), and strncmp(.., length)s it with "darwinos-ramdisk":
         # a zero-length property would match and park the daemon in a 1 s loop.
         ('osenvironment', bytes(32)),
-        ('system-firmware-version', cstr('redfin27-shim')),
+        ('system-firmware-version', cstr('nami-shim')),
         # iBoot's SHA-384 of the boot manifest; /sbin/mount -P 1 exits unless
         # it exists (bind mounts /private/preboot/<hex>/usr/standalone/firmware,
         # tolerating a missing directory). Fixed stand-in value.
@@ -1142,7 +1142,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         node('disp0', [
             ph(),
             ('device_type', cstr('display-subsystem')),
-            ('compatible', cstr('sweet,display')),
+            ('compatible', cstr('nami,display') + cstr('sweet,display')),
             ('canvas-width', u32(persona['canvas_width'])),
             ('canvas-height', u32(persona['canvas_height'])),
         ])]
@@ -1153,8 +1153,8 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
 
     arm_io = node('arm-io', [
         ph(),
-        ('device_type', cstr('sweet-io')),
-        ('compatible', cstr('sweet-io') + cstr('arm-io')),
+        ('device_type', cstr('nami-io')),
+        ('compatible', cstr('nami-io') + cstr('sweet-io') + cstr('arm-io')),
         # Curated SoC generation (e.g. H12 for D421AP); queried by SpringBoard/backboardd via copyDeviceTreeProperty.
         ('soc-generation', cstr(persona['soc_generation'])),
         ('#address-cells', u32(2)),
@@ -1162,7 +1162,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
     ], arm_io_children)
 
-    fbcon = node('sweet-fbcon', [
+    fbcon = node('nami-fbcon', [
         ph(),
         ('reg', u64(fb_pa, fb_size)),
         ('width', u32(fb_w)),
@@ -1175,9 +1175,9 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     pram_pa = QEMU_PRAM_PA if qemu else int(mem_tbl.get('panic_log_pa', PANIC_LOG_PA))
     pram = node('pram', [ph(), ('reg', struct.pack('<2Q', pram_pa, PANIC_LOG_SIZE))])
 
-    # bsd/dev/nami/qcom/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
+    # bsd/dev/nami/qcom/nami_ufs.c: the UFS host ABL leaves running (absolute physical reg).
     ufs_pa = int(soc_addrs_tbl.get('ufs', UFS))
-    ufs = node('sweet-ufs', [
+    ufs = node('nami-ufs', [
         ph(),
         ('compatible', cstr('qcom,ufshc')),
         ('reg', u64(ufs_pa, UFS_SIZE)),
@@ -1242,7 +1242,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     root_children += [pram] if qemu else [ufs, pram]
     root = node('device-tree', [
         ph(),
-        ('compatible', cstr(persona['compat_class']) + cstr(persona['product']) + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')),
+        ('compatible', cstr(persona['compat_class']) + cstr(persona['product']) + cstr('nami,board') + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')),
         ('model', cstr(persona['product'])),
         ('target-type', cstr(persona['target_type'])),
         ('target-sub-type', cstr(persona['target_sub_type'])),

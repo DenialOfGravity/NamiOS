@@ -34,7 +34,8 @@ shimlog_get(void)
 		return NULL;
 	}
 	const struct shimlog *h = (const struct shimlog *)phystokv(ba->topOfKernelData - SHIMLOG_SIZE);
-	if (memcmp(h->magic, "SWEETSHL", sizeof(h->magic)) != 0 || h->version != 1 ||
+	if ((memcmp(h->magic, "SWEETSHL", sizeof(h->magic)) != 0 &&
+	    memcmp(h->magic, "NAMISHL\0", sizeof(h->magic)) != 0) || h->version != 1 ||
 	    h->len > SHIMLOG_SIZE - sizeof(*h) - 1) {
 		return NULL;                    /* booted by an older shim */
 	}

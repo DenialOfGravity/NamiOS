@@ -148,7 +148,7 @@ def add_ramdisk_to_adt(adt_blob, phys, size):
 
 
 def add_poke_to_adt(adt_blob, script):
-    """Return the ADT with /chosen/sweet-poke = the register script (bsd/dev/nami/core/sweet_poke.c)."""
+    """Return the ADT with /chosen/sweet-poke = the register script (bsd/dev/nami/core/nami_poke.c)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if p[0] != 'sweet-poke']
@@ -162,7 +162,7 @@ GPU_FW = ('a650_gmu.bin', 'a650_sqe.fw', 'a620_zap.mdt', 'a620_zap.b02')
 
 
 def add_gpufw_to_adt(adt_blob, fw_dir):
-    """Return the ADT with /chosen/gpufw,<file> = the Adreno firmware (bsd/dev/nami/qcom/sweet_gpu.c)."""
+    """Return the ADT with /chosen/gpufw,<file> = the Adreno firmware (bsd/dev/nami/qcom/nami_qcom_gpu.c)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if not p[0].startswith('gpufw,')]
@@ -179,7 +179,13 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpufw_dir=None):
+PAYLOAD_MAGICS = {
+    'sweet': (b'SWEETXNU', b'SWEETEND'),
+    'nami': (b'NAMIXNU\0', b'NAMIEND\0'),
+}
+
+
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpufw_dir=None, magic='sweet'):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -222,9 +228,10 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpu
     adt_off = len(out)
     out += adt_blob
     out += b'\0' * (-len(out) & 0xf)
-    out += struct.pack('<8sQ', b'SWEETEND', len(out) + 16)	# the shim finds the payload from the initrd's end
+    head_magic, end_magic = PAYLOAD_MAGICS[magic]
+    out += struct.pack('<8sQ', end_magic, len(out) + 16)	# the shim finds the payload from the initrd's end
 
-    struct.pack_into('<8sII', out, 0, b'SWEETXNU', 1, len(pieces))
+    struct.pack_into('<8sII', out, 0, head_magic, 1, len(pieces))
     struct.pack_into('<7Q', out, 0x10, virt_base, m['entry'], adt_off, len(adt_blob), kernel_end,
                      PHYS_BASE, MEM_SIZE)
     cl = cmdline.encode()
@@ -245,10 +252,12 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
-    ap.add_argument('--poke', help='register script for bsd/dev/nami/core/sweet_poke.c (/chosen/sweet-poke)')
-    ap.add_argument('--gpufw', help='Adreno firmware directory for bsd/dev/nami/qcom/sweet_gpu.c (/chosen/gpufw,*)')
+    ap.add_argument('--poke', help='register script for bsd/dev/nami/core/nami_poke.c (/chosen/sweet-poke)')
+    ap.add_argument('--gpufw', help='Adreno firmware directory for bsd/dev/nami/qcom/nami_qcom_gpu.c (/chosen/gpufw,*)')
+    ap.add_argument('--magic', choices=('sweet', 'nami'), default='sweet',
+                    help='payload header/trailer magic (default: sweet for flashed shim compatibility)')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.poke, a.gpufw)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.poke, a.gpufw, magic=a.magic)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':

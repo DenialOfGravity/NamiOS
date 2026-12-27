@@ -2185,10 +2185,11 @@ ufs_blk_probe(__unused void *ctx, struct nami_blkdev_info *info_out)
 	unsigned int size = 0;
 	int error;
 
-	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+	if ((SecureDTLookupEntry(NULL, "/nami-ufs", &node) != kSuccess &&
+	    SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess) ||
 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
 	    size < 2 * sizeof(uintptr_t)) {
-		printf("SWEET UFS: no /sweet-ufs node in the device tree\n");
+		printf("SWEET UFS: no /nami-ufs or /sweet-ufs node in the device tree\n");
 		return ENXIO;
 	}
 	uint32_t cache = 0, wait = 0;

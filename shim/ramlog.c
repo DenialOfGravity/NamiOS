@@ -153,14 +153,15 @@ void ramlog_rescue(void)
 	if (!ramlog_enabled || !mirror_pa || !mailbox_pa)
 		return;
 	volatile char *mh = (volatile char *)(uintptr_t)mirror_pa;
-	if (magic_ok(mh, "SWEETMIR") && *(volatile uint32_t *)(uintptr_t)(mirror_pa + 16) == RING_SIZE) {
+	if ((magic_ok(mh, "SWEETMIR") || magic_ok(mh, "NAMIMIR\0")) &&
+	    *(volatile uint32_t *)(uintptr_t)(mirror_pa + 16) == RING_SIZE) {
 		uint64_t total = *(volatile uint64_t *)(uintptr_t)(mirror_pa + 8);
 		mh[0] = 0;
 		rescue_from(mirror_pa + 0x1000, total, "uncached mirror");
 		return;
 	}
 	volatile struct mailbox *mb = (volatile struct mailbox *)(uintptr_t)mailbox_pa;
-	if (!magic_ok(mb->magic, "SWEETRAM")) {
+	if (!magic_ok(mb->magic, "SWEETRAM") && !magic_ok(mb->magic, "NAMIRAM\0")) {
 		log_printf("ramlog: no mailbox\n");
 		return;
 	}

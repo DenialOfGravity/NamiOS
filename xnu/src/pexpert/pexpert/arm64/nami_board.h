@@ -129,6 +129,7 @@ const char *nami_board_gpu_model(void);
 const char *nami_board_boot_fish(void);
 const char *nami_board_wlan_bdf(void);
 const char *nami_board_default_bootargs(void);
+const char *nami_bootarg_alias(const char *arg_string, char *buf, size_t buflen);
 const char *nami_board_source(void);
 const char *nami_board_missing(void);
 uint32_t    nami_board_fdt_size(void);

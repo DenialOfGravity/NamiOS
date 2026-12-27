@@ -975,6 +975,9 @@ AppleCLCD::dsiSend(const uint8_t *pkt, uint32_t size)
 	dsi_wr(fDsi, DSI_INT_CTRL, dsi_rd(fDsi, DSI_INT_CTRL) | 1);
 	uint64_t bl_pkt_pa = sweet_fb_board_pa(NAMI_PA_DSI_PKT_MEM);
 	if (bl_pkt_pa == 0) {
+		if (fDsiLock != NULL) {
+			IOLockUnlock(fDsiLock);
+		}
 		return false;
 	}
 	dsi_wr(fDsi, DSI_DMA_CMD_OFFSET, (uint32_t)bl_pkt_pa);

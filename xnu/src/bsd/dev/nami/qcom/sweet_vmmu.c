@@ -1206,7 +1206,8 @@ sweet_mdpmmu_enable(void)
 	if (!mdp_smmu) {
 		if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &vmu_smmu_pa)) {
 			printf("SWEET VMMU: missing apps_smmu board address for MDP, skipping\n");
-			return -1;
+			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			return ENODEV;
 		}
 		mdp_smmu = ml_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
 		if (!mdp_smmu) {

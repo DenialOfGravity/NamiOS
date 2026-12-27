@@ -12,7 +12,7 @@
 #define UFS_SCRATCH_TAIL	(UFS_XNU_LOG_BLOCKS + UFS_SCRATCH_BLOCKS)
 #define UFS_RESCUE_BLOCKS	64u
 
-int ufs_init(void);
+int ufs_init(uintptr_t base);
 int ufs_scratch_read(uint32_t idx, uint32_t count, void *buf);
 int ufs_scratch_write(uint32_t idx, uint32_t count, const void *buf);
 int ufs_rescue_write(uint32_t idx, uint32_t count, const void *buf);

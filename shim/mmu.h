@@ -1,13 +1,12 @@
 #pragma once
 #include <stdint.h>
 
-#define FB_PHYS	0xa0000000UL	/* redfin cont_splash_region */
-
 struct mmu_info {
 	uint64_t img_lo, img_hi, ttbr;
 	uint64_t sctlr_before, sctlr_after;
 	int n_l3;
 };
 
-int mmu_enable(struct mmu_info *info);
+/* Enable EL1 stage-1 MMU; optionally maps [fb_base, fb_base + fb_size) as Normal NC. */
+int mmu_enable(struct mmu_info *info, uintptr_t fb_base, uint64_t fb_size);
 uint64_t mmu_probe(uintptr_t va);

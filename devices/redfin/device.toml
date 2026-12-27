@@ -80,6 +80,7 @@ mesa_type = 2
 backlight_node = true
 
 [boot]
+fish = "redfin"             # optional bootfish species (defaults to [device].codename; unknown -> "default")
 partition_size = 100663296  # 0x06000000 (96 MiB)
 header_version = "3"
 os_version = "14.0.0"

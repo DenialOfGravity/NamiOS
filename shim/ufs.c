@@ -1,5 +1,6 @@
 /*
- * Polled UFS access for the shim, on the host ABL leaves running.
+ * Polled UFS access for the shim, on the host ABL leaves running, gated
+ * strictly on FDT discovery (`qcom,ufshc` or `jedec,ufs-2.0`).
  *
  * Runs with the MMU off (all memory Device, so DMA needs no cache
  * maintenance). Takes over the transfer request list with our own buffers
@@ -13,8 +14,6 @@
 #include "log.h"
 #include "ufs.h"
 #include "util.h"
-
-#define UFS_BASE	0x01d84000UL	/* ufshc@1d84000, flame live FDT */
 
 #define REG_CAP		0x00
 #define REG_VER		0x08
@@ -33,8 +32,10 @@
 #define BLOCK		4096u
 #define XFER_BLOCKS	64u		/* one PRDT entry of 256 KiB */
 
-static inline uint32_t ufs_rd(uint32_t off) { return *(volatile uint32_t *)(UFS_BASE + off); }
-static inline void ufs_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(UFS_BASE + off) = v; }
+static uintptr_t ufs_base;
+
+static inline uint32_t ufs_rd(uint32_t off) { return *(volatile uint32_t *)(ufs_base + off); }
+static inline void ufs_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(ufs_base + off) = v; }
 
 struct utrd {
 	uint32_t dw0, dw1, dw2, dw3;
@@ -58,13 +59,6 @@ static uint8_t data[XFER_BLOCKS * BLOCK] __attribute__((aligned(4096)));
 static int ready;
 static uint64_t part_first, part_blocks;	/* userdata, in 4K blocks */
 static uint64_t scratch_first;
-
-static uint64_t ticks(void)
-{
-	uint64_t t;
-	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
-	return t;
-}
 
 /*
  * One SCSI command in slot 0. dir: 0 none, 1 data out (to the device),
@@ -108,9 +102,10 @@ static uint32_t scsi(const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t l
 	__asm__ volatile("dsb sy" ::: "memory");
 
 	ufs_wr(REG_UTRLDBR, 1);
-	uint64_t start = ticks();
+	uint64_t start = ticks_now();
+	uint64_t timeout = ms_to_ticks(5000);
 	while (ufs_rd(REG_UTRLDBR) & 1) {
-		if (ticks() - start > 19200000ULL * 5) {	/* 5 s */
+		if (ticks_now() - start > timeout) {
 			ufs_wr(REG_UTRLCLR, ~1u);
 			return 1;
 		}
@@ -175,11 +170,17 @@ static int find_userdata(void)
 	return -5;
 }
 
-int ufs_init(void)
+int ufs_init(uintptr_t base)
 {
+	ready = 0;
+	ufs_base = base;
+	if (!ufs_base) {
+		log_printf("ufs: absent in FDT, skipped\n");
+		return -1;
+	}
 	uint32_t cap = ufs_rd(REG_CAP), hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
-	log_printf("ufs: ver=%x cap=%x hce=%x hcs=%x is=%x rsr=%x dbr=%x utrlba=%x:%x\n",
-		   ufs_rd(REG_VER), cap, hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLRSR),
+	log_printf("ufs: base=%lx ver=%x cap=%x hce=%x hcs=%x is=%x rsr=%x dbr=%x utrlba=%x:%x\n",
+		   (uint64_t)ufs_base, ufs_rd(REG_VER), cap, hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLRSR),
 		   ufs_rd(REG_UTRLDBR), ufs_rd(REG_UTRLBAU), ufs_rd(REG_UTRLBA));
 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
 		log_printf("ufs: host not enabled/ready\n");
@@ -214,7 +215,7 @@ int ufs_init(void)
 			   ucd.resp[32] << 8 | ucd.resp[33], ucd.resp[36] & 0xf,
 			   ucd.resp[46], ucd.resp[47]);
 		/*
-		 * sunfish: ABL may leave the device powered down. Wake it like
+		 * Some ABLs leave the UFS device powered down. Wake it like
 		 * ufshcd does: START STOP UNIT, power condition ACTIVE, to the
 		 * UFS Device W-LUN (0xd0), then retry LUN 0.
 		 */
@@ -291,8 +292,6 @@ int ufs_rescue_write(uint32_t idx, uint32_t count, const void *buf)
 static int write_lba(uint64_t lba, uint32_t count, const void *buf)
 {
 #ifdef SHIM_NO_UFS_WRITE
-	/* redfin first probes: userdata still holds Android's (encrypted) data, so the
-	 * shim must not touch it. Logs only go to the screen (SHIM_HOLDLOG). */
 	(void)lba; (void)count; (void)buf;
 	return -1;
 #endif

@@ -425,7 +425,7 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'wlan-board-data',
-    'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
+    'boot-fish', 'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
 })
 
 _AUDIO_PIN_BUS_MAP = {'none': 0, 'lpi': 1, 'apps': 2}
@@ -699,6 +699,9 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
     ]
     if dev.get('gpu'):
         props.append(('gpu-model', cstr(str(dev['gpu']))))
+    boot_fish = str((device_data.get('boot') or {}).get('fish') or dev['codename']).strip()
+    if boot_fish:
+        props.append(('boot-fish', cstr(boot_fish)))
     fw = device_data.get('firmware') or {}
     if fw.get('wlan_board_data'):
         props.append(('wlan-board-data', cstr(str(fw['wlan_board_data']))))

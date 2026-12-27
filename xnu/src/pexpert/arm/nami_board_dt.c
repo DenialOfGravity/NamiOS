@@ -30,6 +30,7 @@ static char nami_dt_codename[64];
 static char nami_dt_model[NAMI_BOARD_STR_MAX];
 static char nami_dt_soc[64];
 static char nami_dt_gpu_model[64];
+static char nami_dt_boot_fish[32];
 static char nami_dt_wlan_bdf[64];
 static char nami_dt_defaults[NAMI_BOARD_DEFAULTS_MAX];
 static char nami_dt_source[32] = "uninit";
@@ -317,6 +318,7 @@ nami_board_init_dt(void)
 	nami_copy_dt_str(entry, "model", nami_dt_model, sizeof(nami_dt_model));
 	nami_copy_dt_str(entry, "soc", nami_dt_soc, sizeof(nami_dt_soc));
 	nami_copy_dt_str(entry, "gpu-model", nami_dt_gpu_model, sizeof(nami_dt_gpu_model));
+	nami_copy_dt_str(entry, "boot-fish", nami_dt_boot_fish, sizeof(nami_dt_boot_fish));
 	nami_copy_dt_str(entry, "wlan-board-data", nami_dt_wlan_bdf, sizeof(nami_dt_wlan_bdf));
 	nami_copy_dt_str(entry, "default-boot-args", nami_dt_defaults, sizeof(nami_dt_defaults));
 
@@ -694,6 +696,12 @@ const char *
 nami_board_gpu_model(void)
 {
 	return nami_dt_gpu_model;
+}
+
+const char *
+nami_board_boot_fish(void)
+{
+	return nami_dt_boot_fish;
 }
 
 const char *

@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | PWR-24/claude |
 | Branch | `task/PWR-24` (worktree `~/wt27/PWR-24`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (standby battery life on Wi-Fi) / 2/5 |
@@ -94,4 +94,4 @@ phone (the owner cannot get a call right now).
 - Never use `pa27 state revert all`: other sessions have temp entries on the phone. Revert by key.
 
 ## Result log
-
+- 2026-12-27 20:31 PWR-24/claude [r27-sys35-1 (5DF10C8E)]: read wifi L5-L10, power L7/L17/L20, tooling L43. Run 1 of sleep-ab on r27-sys34-1 (049A751A, 17 kexts), order 07300370, 30 s windows, mask 31, all 8 windows slept 98-99 %, filter err 0: Wi-Fi wakes per window 0 = 2,2,6,9; 3 = 5,5; 7 = 4,5. Level overall; with 0 the wakes include mDNS/IGMP/broadcast (12 of 19), with 3/7 mostly neighbour solicitations to us. verified (driver). Earlier windows 20:13-20:18 void (phone used at 20:13, ssh traffic). next: run 2 (order 70300730, 60 s windows) when SYS-35 releases the phone, then default

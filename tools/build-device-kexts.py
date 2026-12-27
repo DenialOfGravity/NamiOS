@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Build all drop-in `.kext` bundles declared in `devices/<device>/kexts.toml` and
-validate them together against a zero-driver `NAMI_NO_DRIVERS=1` base kernel (SYS-31).
+validate them together against a zero-driver `NAMI_NO_DRIVERS=1` base kernel (SYS-31/SYS-34).
 
 Usage:
-  python3 tools/build-device-kexts.py --device redfin --out OUT_DIR [--kernel KERNEL]
+  python3 tools/build-device-kexts.py --device redfin --check-sync
+  python3 tools/build-device-kexts.py --device redfin --out OUT_DIR [--kernel KERNEL] [--only KEXT]
 """
 from __future__ import annotations
 
@@ -67,6 +68,66 @@ def list_xnu_config_nami_drivers(repo_root: Path = REPO_ROOT) -> set[str]:
             if any(opt in tokens[1:] for opt in EXTERNAL_KEXT_OPTIONS):
                 out.add(f"xnu/src/{tokens[0]}")
     return out
+
+
+def check_device_kexts_sync(device: str, *, repo_root: Path = REPO_ROOT) -> dict:
+    """Fast host-only check: kexts.toml matches XNU config_nami_* files, all paths exist, and depends are valid."""
+    manifest_path = repo_root / "devices" / device / "kexts.toml"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"kext manifest not found: {manifest_path}")
+    cfg = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    kext_defs = cfg.get("kext", [])
+    if not kext_defs:
+        raise RuntimeError(f"{manifest_path} defines no [[kext]] entries")
+
+    names: list[str] = []
+    seen_names: set[str] = set()
+    declared_sources: set[str] = set()
+    missing_files: list[str] = []
+
+    for kd in kext_defs:
+        name = kd.get("name", "")
+        if not name:
+            raise RuntimeError(f"{manifest_path}: [[kext]] entry missing name")
+        if name in seen_names:
+            raise RuntimeError(f"{manifest_path}: duplicate kext name '{name}'")
+        seen_names.add(name)
+        names.append(name)
+        for s in kd.get("sources", []):
+            if s in declared_sources:
+                raise RuntimeError(f"{manifest_path}: source '{s}' declared in multiple kexts")
+            declared_sources.add(s)
+            if not (repo_root / s).is_file():
+                missing_files.append(s)
+        for d in kd.get("include_dirs", []):
+            if not (repo_root / d).is_dir():
+                missing_files.append(d)
+
+    if missing_files:
+        raise RuntimeError(f"{manifest_path}: missing source/include path(s): {missing_files}")
+
+    for kd in kext_defs:
+        bad_deps = [dep for dep in kd.get("depends", []) if dep not in seen_names]
+        if bad_deps:
+            raise RuntimeError(f"{manifest_path}: kext '{kd['name']}' depends on unknown kext(s): {bad_deps}")
+
+    if device == "redfin":
+        xnu_drivers = list_xnu_config_nami_drivers(repo_root)
+        missing = sorted(xnu_drivers - declared_sources)
+        extra = sorted(declared_sources - xnu_drivers)
+        if missing or extra:
+            raise RuntimeError(
+                f"{manifest_path} out of sync with config_nami_{{drivers,corecrypto,amfi}}: "
+                f"missing={missing} extra={extra}"
+            )
+
+    return {
+        "device": device,
+        "manifest": str(manifest_path),
+        "kext_count": len(names),
+        "source_count": len(declared_sources),
+        "kexts": names,
+    }
 
 
 def build_device_kexts(
@@ -187,7 +248,8 @@ def build_device_kexts(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build & validate NamiOS drop-in device .kext packs")
     ap.add_argument("--device", default="redfin", help="device codename under devices/ (default: redfin)")
-    ap.add_argument("--out", "-o", type=Path, required=True, help="output directory for *.kext bundles")
+    ap.add_argument("--out", "-o", type=Path, default=None, help="output directory for *.kext bundles (required unless --check-sync)")
+    ap.add_argument("--check-sync", action="store_true", help="fast source-only check that kexts.toml matches XNU conf/files* and paths exist")
     ap.add_argument("--kernel", type=Path, default=None, help="NAMI_NO_DRIVERS=1 base kernel for strict check")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS")
     ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_*")
@@ -204,6 +266,15 @@ def main() -> int:
     only_list = [x.strip() for item in args.only for x in item.split(",") if x.strip()] or None
 
     try:
+        if args.check_sync:
+            res = check_device_kexts_sync(args.device, repo_root=REPO_ROOT)
+            print(
+                f"build-device-kexts: sync ok ({res['device']}: {res['kext_count']} kexts, "
+                f"{res['source_count']} sources)"
+            )
+            return 0
+        if args.out is None:
+            ap.error("--out/-o is required unless --check-sync is passed")
         build_device_kexts(
             args.device,
             args.out.expanduser().resolve(),

@@ -78,6 +78,7 @@ tasks, checkpoints and learnings. Design and layers: `docs/namios-architecture.m
 | Metal driver | `NamiMetal.bundle`, class `NamiMetalDevice`; the only driver, with no fallback | `metal/` (`core include plugin compiler transport tests bench tools`) |
 | On the phone | `namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib` | `phone/` |
 | Device facts | addresses, IRQs, SMMU stream IDs, default boot-args, CPU cluster types | `devices/<codename>/device.toml`, packed into `/chosen/nami-board` in the ADT at image build time (`tools/mkadt.py`) and read via `nami_soc_{pa,irq,stream}()` at boot; `tools/gen-board.py` emits only the generic key schema (`nami_board_gen.h`); never hardcoded in a driver |
+| Drop-in kexts | 17 modular `.kext` bundles (2 generic OSS base `NamiCoreCrypto`/`NamiAMFI`, 7 `Qcom*` IP blocks, 8 optional `Nami*` peripheral ICs) | Declared in `devices/<codename>/kexts.toml`, compiled via `pa27 kexts` (`tools/build-device-kexts.py`), prelinked via `tools/nami-kext-link.py` / `MKIMAGE_KEXTS=DIR pa27 mkimage ...`, released via `tools/mk-release.py` |
 
 **Which layer new kernel code belongs to:** `core/` = works on any phone (iOS compatibility, APFS, services iOS expects);
 `qcom/` = a block of the Qualcomm chip; `periph/` = a separate chip on the board (charger, amplifier, NFC, touch);
@@ -97,14 +98,27 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
 - **Keep changes to Apple's files to a small hook,** with the logic in our own files.
 - **Drivers use functions Apple exports to kexts** (`xnu/src/config/*.exports`), the public lists (`BSDKernel`, `IOKit`,
   `Libkern`, `Mach`) before `Private` and `Unsupported`. Look there before writing a helper. For anything else, add a real
-  function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why; the first user creates the files.
-  XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`, `kalloc_type`) are fine.
+  function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why (and list any new `core/` symbol
+  called by kexts in `tools/nami-core.exports`). XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`,
+  `kalloc_type`) are fine.
+- **Keep drop-in kext packaging in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`):**
+  - Every driver source tagged `config_nami_{drivers,corecrypto,amfi}` in `xnu/src/{bsd,iokit,libkern}/conf/files*` MUST
+    also be listed in `devices/redfin/kexts.toml` under its matching kext (verified by `pa27 kexts --check-sync`).
+  - Zero `qcom -> periph` direct calls: route peripheral callbacks through versioned `NAMI_ABI_HEADER` ops tables in
+    `core/` (`NAMI_OPS_INIT`, checked by `python3 tools/check-nami-abi.py --check`) so every peripheral IC kext stays
+    independently optional and swappable.
+  - When changing drivers, `core/nami_kpi.*`, `core/nami_kext.*`, or `devices/redfin/kexts.toml`, run `pa27 kexts`
+    (or `pa27 kexts --only <KextName>` for a 1–3 s incremental check) to verify standalone `.kext` compilation and
+    prelinking against `NAMI_NO_DRIVERS=1` (`NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu <ref>`
+    builds a separate driverless kernel without clobbering full-driver `xnu-slot-0`; pack with `MKIMAGE_KEXTS=DIR pa27 mkimage ...`).
 
-Enforced automatically: `tools/hooks/agent-check.py` runs `python3 tools/layer-audit.py --check --source-only` on Stop
-whenever `xnu/src/` changes, and `tools/hooks/pre-merge-commit` runs the full `python3 tools/layer-audit.py --check`
-(`hw`, `call`, `kpi`, about 1 s against the newest `xnu` build) before any merge into `main` touching `xnu/src/`. Run it
-yourself after a kernel build to catch violations early. It fails only on uses not in `tools/layer-audit.allow`; if one
-has to stay, for example in a hot path, add its line with a "# why".
+Enforced automatically: `tools/hooks/agent-check.py` runs `python3 tools/layer-audit.py --check --source-only` (and
+`check-nami-abi.py --check` / `build-device-kexts.py --check-sync` once added to hooks) on Stop whenever `xnu/src/`
+changes, and `tools/hooks/pre-merge-commit` runs the full `python3 tools/layer-audit.py --check` (`hw`, `call`, `kpi`,
+about 1 s against the newest full-driver `xnu` build) before any merge into `main` touching `xnu/src/`. Run
+`layer-audit.py --check`, `check-nami-abi.py --check`, and `pa27 kexts --check-sync` yourself after a kernel build to
+catch violations early. `layer-audit.py` fails only on uses not in `tools/layer-audit.allow`; if one has to stay, for
+example in a hot path, add its line with a "# why".
 
 **Old names that are still right — and how to retire them gradually** (owner, 2026-12-27; do not copy old names into
 new code, and do not launch unrelated repo-wide renames inside feature branches):

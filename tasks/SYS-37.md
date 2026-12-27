@@ -6,8 +6,8 @@
 | Owner | unassigned |
 | Branch | `task/SYS-37` (worktree `~/wt27/SYS-37`) |
 | Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
+| Value / complexity | 3/5 / 2/5 |
+| Phone use | none |
 | Owner needed | no |
 | Depends on | nothing |
 | Related | - |
@@ -17,18 +17,23 @@
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+`AGENTS.md` mixed rules for everyone (layers, names, what stays out of git) with the owner's own setup (`pa27`, paths, phone
+leases, approvals), and `CONTRIBUTING.md` sends other people's agents there.
 
 ## Goal
 
+`AGENTS.md` is for every contributor. `MAINTAINER.md` holds the owner's workflow, unchanged in substance, and every agent on the
+owner's machine still reads it.
+
 ## Steps
 
-1. 
+1. Split the file; compare sentence by sentence that nothing was dropped.
+2. Point `pa27 start`, `redfin27-mcp`, the skills and the task template at the right file.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+- Every sentence of the old file is in one of the two, or was reworded on purpose (host check).
+- A fresh agent on the owner's machine finds the phone rules, both with and without `CLAUDE.local.md`.
 
 ## Stop and report if
 

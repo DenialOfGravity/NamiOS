@@ -292,11 +292,104 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'wlan-board-data',
-    'audio-cfg', 'audio-mic-codec', 'default-boot-args',
+    'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
 })
 
 _AUDIO_PIN_BUS_MAP = {'none': 0, 'lpi': 1, 'apps': 2}
 _AUDIO_CFG_MAGIC = 0x4e415531  # "NAU1"
+
+_BATT_PROFILE_MAGIC = 0x4e425031  # "NBP1"
+_BATT_PROFILE_VERSION = 1
+_BATT_PROFILE_BYTES = 1624
+_BATT_OCV_MAX_ROWS = 56
+_BATT_TEMP_COLS = 5
+_BATT_THERM_MAX = 72
+_BATT_CHG_MAX_ROWS = 8
+_BATT_CHG_MAX_STEPS = 8
+
+
+def pack_battery_profile(batt):
+    """Pack device.toml [battery] into the 1624-byte struct nami_battery_profile binary blob."""
+    ocv_temp = [int(x) for x in batt['ocv_temp_c10']]
+    rbat = [int(x) for x in batt['rbat_mohm']]
+    soc_pct = [int(x) for x in batt['ocv_soc_pct']]
+    ocv_dis = [[int(v) for v in row] for row in batt['ocv_discharge_mv']]
+    ocv_chg = [[int(v) for v in row] for row in batt['ocv_charge_mv']]
+    therm = [int(x) for x in (batt.get('therm_mv') or [])]
+    chg_temp = [int(x) for x in batt['chg_temp_c10']]
+    chg_fv = [int(x) for x in batt['chg_fv_mv']]
+    chg_cc = [[int(v) for v in row] for row in batt['chg_cc_ma']]
+
+    if len(ocv_temp) != _BATT_TEMP_COLS or len(rbat) != _BATT_TEMP_COLS:
+        raise ValueError('[battery] ocv_temp_c10 and rbat_mohm must each have 5 entries')
+    ocv_rows = len(soc_pct)
+    if not (2 <= ocv_rows <= _BATT_OCV_MAX_ROWS):
+        raise ValueError(f'[battery] ocv_soc_pct count {ocv_rows} out of 2..{_BATT_OCV_MAX_ROWS}')
+    if len(ocv_dis) != ocv_rows or len(ocv_chg) != ocv_rows:
+        raise ValueError('[battery] ocv_discharge_mv / ocv_charge_mv row count mismatch')
+    for row in ocv_dis + ocv_chg:
+        if len(row) != _BATT_TEMP_COLS:
+            raise ValueError('[battery] every OCV row must have 5 temperature columns')
+    if len(therm) > _BATT_THERM_MAX:
+        raise ValueError(f'[battery] therm_mv count {len(therm)} exceeds {_BATT_THERM_MAX}')
+    chg_rows = len(chg_cc)
+    chg_steps = len(chg_fv)
+    if not (1 <= chg_rows <= _BATT_CHG_MAX_ROWS) or not (1 <= chg_steps <= _BATT_CHG_MAX_STEPS):
+        raise ValueError('[battery] chg_cc_ma / chg_fv_mv dimensions out of bounds')
+    if len(chg_temp) != chg_rows + 1:
+        raise ValueError('[battery] chg_temp_c10 must have chg_rows + 1 entries')
+    for row in chg_cc:
+        if len(row) != chg_steps:
+            raise ValueError('[battery] every chg_cc_ma row must have chg_steps entries')
+
+    buf = bytearray()
+    buf += struct.pack(
+        '<12I',
+        _BATT_PROFILE_MAGIC,
+        _BATT_PROFILE_VERSION,
+        _BATT_PROFILE_BYTES,
+        0,
+        int(batt['design_capacity_mah']),
+        int(batt['fcc_max_ma']),
+        int(batt['fcc_hot_ma']),
+        int(batt['fv_max_mv']),
+        int(batt.get('vbatt_cutoff_mv', 3300)),
+        int(batt.get('fvss_vbatt_mv', 3420)),
+        ocv_rows,
+        0,
+    )
+    buf += struct.pack('<5i5i', *ocv_temp, *rbat)
+    buf += struct.pack(f'<{_BATT_OCV_MAX_ROWS}B', *(soc_pct + [0] * (_BATT_OCV_MAX_ROWS - ocv_rows)))
+    for tbl in (ocv_dis, ocv_chg):
+        flat = [v for row in tbl for v in row]
+        flat += [0] * (_BATT_OCV_MAX_ROWS * _BATT_TEMP_COLS - len(flat))
+        buf += struct.pack(f'<{_BATT_OCV_MAX_ROWS * _BATT_TEMP_COLS}H', *flat)
+    buf += struct.pack(
+        '<IiiI',
+        len(therm),
+        int(batt.get('therm_start_c10', -4000)),
+        int(batt.get('therm_step_c10', 200)),
+        0,
+    )
+    buf += struct.pack(f'<{_BATT_THERM_MAX}H', *(therm + [0] * (_BATT_THERM_MAX - len(therm))))
+    buf += struct.pack(
+        '<4I',
+        chg_rows,
+        chg_steps,
+        int(batt.get('chg_fallback_row', min(1, chg_rows - 1))),
+        0,
+    )
+    chg_temp_pad = chg_temp + [0] * (_BATT_CHG_MAX_ROWS + 1 - len(chg_temp))
+    buf += struct.pack(f'<{_BATT_CHG_MAX_ROWS + 1}iI', *chg_temp_pad, 0)
+    chg_fv_pad = chg_fv + [0] * (_BATT_CHG_MAX_STEPS - chg_steps)
+    buf += struct.pack(f'<{_BATT_CHG_MAX_STEPS}H', *chg_fv_pad)
+    cc_flat = []
+    for r in range(_BATT_CHG_MAX_ROWS):
+        row = chg_cc[r] if r < chg_rows else []
+        cc_flat.extend(row + [0] * (_BATT_CHG_MAX_STEPS - len(row)))
+    buf += struct.pack(f'<{_BATT_CHG_MAX_ROWS * _BATT_CHG_MAX_STEPS}H', *cc_flat)
+    assert len(buf) == _BATT_PROFILE_BYTES, f'expected {_BATT_PROFILE_BYTES}, got {len(buf)}'
+    return bytes(buf)
 
 
 def _pack_audio_port(audio, prefix):
@@ -492,6 +585,9 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
         props.append(('audio-cfg', u32(*words)))
         if audio.get('mic_codec'):
             props.append(('audio-mic-codec', cstr(str(audio['mic_codec']))))
+    batt = device_data.get('battery') or {}
+    if batt:
+        props.append(('battery-profile', pack_battery_profile(batt)))
     props.append(('default-boot-args', cstr(default_args)))
 
     for k, v in addrs.items():

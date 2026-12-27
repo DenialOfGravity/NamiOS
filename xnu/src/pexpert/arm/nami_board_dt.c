@@ -20,6 +20,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include <pexpert/arm64/nami_board_gen.h>
 #include "../../bsd/dev/nami/core/nami_fdt.h"
+#include "../../bsd/dev/nami/core/nami_battery_profile.h"
 
 #define NAMI_BOARD_STR_MAX      128
 #define NAMI_BOARD_DEFAULTS_MAX 1024
@@ -59,6 +60,9 @@ static uint64_t nami_boot_dram_size;
 
 static struct nami_audio_cfg nami_dt_audio;
 static bool nami_dt_audio_valid = false;
+
+static struct nami_battery_profile nami_dt_batt;
+static bool nami_dt_batt_valid = false;
 
 static const char *const nami_pa_dt_names[NAMI_PA_COUNT] = {
 #define NAMI_PA_NAME(name, prop, val) [NAMI_PA_##name] = prop,
@@ -341,6 +345,23 @@ nami_board_init_dt(void)
 		}
 	}
 
+	/* Optional [battery] cell & charge chemistry profile packed by tools/mkadt.py (SYS-17). */
+	nami_dt_batt_valid = false;
+	memset(&nami_dt_batt, 0, sizeof(nami_dt_batt));
+	{
+		void const *bprop = NULL;
+		unsigned int bsz = 0;
+		if (SecureDTGetProperty(entry, "battery-profile", &bprop, &bsz) == kSuccess &&
+		    bprop != NULL && bsz == sizeof(nami_dt_batt)) {
+			memcpy(&nami_dt_batt, bprop, sizeof(nami_dt_batt));
+			if (nami_battery_profile_valid(&nami_dt_batt)) {
+				nami_dt_batt_valid = true;
+			} else {
+				memset(&nami_dt_batt, 0, sizeof(nami_dt_batt));
+			}
+		}
+	}
+
 	if (nami_dt_codename[0] == '\0') {
 		nami_append_missing("codename");
 		had_missing = true;
@@ -591,6 +612,12 @@ nami_board_audio_cfg(struct nami_audio_cfg *out)
 		*out = nami_dt_audio;
 	}
 	return true;
+}
+
+const struct nami_battery_profile *
+nami_board_battery_profile(void)
+{
+	return nami_dt_batt_valid ? &nami_dt_batt : NULL;
 }
 
 const char *

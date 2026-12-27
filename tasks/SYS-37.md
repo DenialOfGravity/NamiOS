@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-37` (worktree `~/wt27/SYS-37`) |
 | Priority | - |
@@ -38,4 +38,4 @@ owner's machine still reads it.
 ## Stop and report if
 
 ## Result log
-
+- 2026-12-27 21:38 SYS-37/claude [r27-tel08-1 (44737499)]: merged: task/SYS-37 (d5c956e3), merge 419a439a. Host only, docs and tool texts; no phone, no learnings needed (none relevant). Checked: every sentence of the old AGENTS.md is in AGENTS.md or MAINTAINER.md or reworded on purpose; a fresh claude session found the phone rules with CLAUDE.local.md loaded, and without it through the pointer in AGENTS.md; tools/agent tests and validate-repo ok. Running agents keep the rules they loaded; redfin27-mcp offers redfin_doc('maintainer') after its next restart. Open: texts in tools/hooks still say AGENTS.md (guarded files, owner's REDFIN_GUARD_EDIT). [no new learnings: docs-only split of the rules file]

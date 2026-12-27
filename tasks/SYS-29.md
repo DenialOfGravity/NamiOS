@@ -165,3 +165,4 @@ time, so boot speed is unchanged and early FDT/storage drivers work before root 
 - Never flash the boot slot or push to GitHub without explicit owner approval.
 
 ## Result log
+- 2026-12-27 16:38 SYS-29/antigravity [r27-sys30-1 (8BFE1FF2)]: Started SYS-29; read learnings kernel L14,L17,L19,L20,L21, build L12,L13,L14, tooling L71,L72; inspected arm_vm_init.c, start.s, nami_fdt, nami_startup, mkpayload.py, and real driver Mach-O objects / next: implement core/nami_kext.{h,c} and kernel hooks (Phase 1 step 1)

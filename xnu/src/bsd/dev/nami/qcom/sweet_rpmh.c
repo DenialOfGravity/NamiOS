@@ -17,11 +17,9 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 
 /* Live downstream DT has two positional reg entries, no reg-names. */
-#define RH_RSC_PA       0x18220000u
-#define RH_TCS_PA       0x18220d00u
+#include <pexpert/arm64/nami_board.h>
+#define RH_TCS_OFF      0x0d00u
 #define RH_TCS_SIZE     0x3000u
-#define RH_DICT_PA      0x0c3f000cu
-#define RH_DB_LITO_PA   0x80860000u
 #define RH_DB_LITO_SIZE 0x20000u
 #define RH_DRV          2u
 #define RH_ACTIVE_N     2u       /* DT order: ACTIVE 2, SLEEP 3, WAKE 3 */
@@ -283,14 +281,21 @@ rh_range(uint32_t off, uint32_t size)
 static int
 rh_map(void)
 {
+	uint64_t rsc_pa = 0, dict_pa = 0, cmddb_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_RPMH_RSC, &rsc_pa) ||
+	    !nami_soc_pa(NAMI_PA_RPMH_DICT, &dict_pa)) {
+		printf("SWEET RPMH: missing rpmh board address, skipping\n");
+		return ENODEV;
+	}
+	uint64_t tcs_pa = rsc_pa + RH_TCS_OFF;
 	if (!rh_rsc) {
-		rh_rsc = ml_io_map(RH_RSC_PA, 0x100);
+		rh_rsc = ml_io_map((vm_offset_t)rsc_pa, 0x100);
 	}
 	if (!rh_tcs) {
-		rh_tcs = ml_io_map(RH_TCS_PA, RH_TCS_SIZE);
+		rh_tcs = ml_io_map((vm_offset_t)tcs_pa, RH_TCS_SIZE);
 	}
 	if (!rh_dict) {
-		rh_dict = ml_io_map(RH_DICT_PA, 8);
+		rh_dict = ml_io_map((vm_offset_t)dict_pa, 8);
 	}
 	if (!rh_rsc || !rh_tcs || !rh_dict) {
 		printf("SWEET RPMH: RSC/locator mapping failed\n");
@@ -302,8 +307,8 @@ rh_map(void)
 	unsigned major = (id >> 16) & 0xffu;
 	unsigned count = (config >> (6u * RH_DRV)) & 0x3fu;
 	rh_ncpt = (config >> 27) & 0x1fu;
-	printf("SWEET RPMH: rsc=%#x tcs=%#x DRV=%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u\n",
-	    RH_RSC_PA, RH_TCS_PA, RH_DRV, id, solver, config, count, rh_ncpt);
+	printf("SWEET RPMH: rsc=%#llx tcs=%#llx DRV=%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u\n",
+	    (unsigned long long)rsc_pa, (unsigned long long)tcs_pa, RH_DRV, id, solver, config, count, rh_ncpt);
 	/* This client implements the pre-v3 layout only; do not guess v3 offsets. */
 	if ((major != 1 && major != 2) || config == 0xffffffffu ||
 	    solver == 0xffffffffu || count < RH_NORMAL_N ||
@@ -314,7 +319,7 @@ rh_map(void)
 	if (!rh_db) {
 		uint32_t pa = rh_read(rh_dict, 0);
 		uint32_t size = rh_read(rh_dict, 4);
-		printf("SWEET RPMH: cmd-db locator=%#x pa=%#x size=%#x\n", RH_DICT_PA, pa, size);
+		printf("SWEET RPMH: cmd-db locator=%#llx pa=%#x size=%#x\n", (unsigned long long)dict_pa, pa, size);
 		/* Firmware supplies the reserved RAM address; never scan physical RAM. */
 		if (pa < 0x80000000u || (pa & 3u) || (size & 3u) ||
 		    size < RH_DB_HEADER || size > RH_DB_MAX ||
@@ -325,8 +330,12 @@ rh_map(void)
 			 * locator. Use it only if the locator is unusable; the magic and
 			 * version check below still has to pass.
 			 */
-			printf("SWEET RPMH: invalid cmd-db locator; trying lito cmd-db %#x\n", RH_DB_LITO_PA);
-			pa = RH_DB_LITO_PA;
+			if (!nami_soc_pa(NAMI_PA_CMD_DB, &cmddb_pa)) {
+				printf("SWEET RPMH: invalid cmd-db locator and missing cmd_db board address\n");
+				return ENODEV;
+			}
+			printf("SWEET RPMH: invalid cmd-db locator; trying cmd-db %#llx\n", (unsigned long long)cmddb_pa);
+			pa = (uint32_t)cmddb_pa;
 			size = RH_DB_LITO_SIZE;
 		}
 		rh_db = ml_io_map(pa, size);

@@ -4,7 +4,7 @@
 
 <h3>NamiOS — Native iOS 27.3 on Qualcomm Snapdragon (Pixel 5 reference device)</h3>
 
-[Status](#status) · [Modular design](#modular-design) · [How it works](#how-it-works) · [Architecture](docs/namios-architecture.md) · [Tasks](tasks/INDEX.md) · [Layout](#layout)
+[Status](#status) · [Modular design](#modular-design) · [Porting to your device](#porting-to-your-device) · [Building & releasing kexts](#building-creating-and-releasing-kexts) · [How it works](#how-it-works) · [Architecture](docs/namios-architecture.md) · [Tasks](tasks/INDEX.md) · [Layout](#layout)
 
 <img src="docs/assets/hero.webp" alt="NamiOS (iOS 27.3) on a Pixel 5: App Library, Home Screen and Control Centre" width="900">
 
@@ -115,6 +115,39 @@ multiple ARM64 devices without forking XNU or hardcoding per-phone constants (`S
   audited by [`tools/xnu-diff-audit.py`](tools/xnu-diff-audit.py) against `xnu-12377.121.6-base`, while stock iOS
   userland binaries stay unmodified on disk.
 
+## Porting to your device
+
+NamiOS ships with the Pixel 5 (`redfin`) reference pack plus FDT-first experimental starter packs for sibling Pixels
+([`devices/bramble`](devices/bramble/), [`devices/barbet`](devices/barbet/), [`devices/sunfish`](devices/sunfish/),
+[`devices/flame`](devices/flame/)). Any unrecognized ARM64 device automatically gets the default wave-blue NamiOS
+bootfish and live FDT discovery.
+
+1. Pull your device's live Linux FDT (`/sys/firmware/fdt`) with `./devices/<codename>/pull-soc.sh --emit-toml`
+   (or `python3 -I tools/soc-args.py <dtb> --emit-toml`).
+2. Create `devices/<codename>/device.toml` (`[device]`, `[memory]`, `[display]`, `[ios]`, `[boot]`, `[soc]` with
+   `fdt_first = true`), and optionally add a custom fish species to
+   [`nami_bootfish_art.h`](xnu/src/bsd/dev/nami/core/nami_bootfish_art.h).
+3. Test your generic base kernel on QEMU (`python3 tools/qemu-smoke.py`), then pack a RAM-only `fastboot boot` image
+   with `NAMI_DEVICE=<codename> bash shim/build.sh ...` or `NAMI_DEVICE=<codename> ./installer/ios27-installer ...`.
+
+Full guide: **[docs/porting-to-your-device.md](docs/porting-to-your-device.md)**.
+
+## Building, creating, and releasing kexts
+
+Every NamiOS hardware driver sits cleanly behind a versioned `core/nami_*.h` ops table (`NAMI_ABI_HEADER`, `31/31`
+checked by [`tools/check-nami-abi.py`](tools/check-nami-abi.py)), sticks to Apple kext-exported KPIs + `core/nami_kpi`
+(`call: 0, kpi: 0` checked by [`tools/layer-audit.py`](tools/layer-audit.py)), and degrades gracefully if its hardware is
+absent.
+
+- **Today:** author drivers under `xnu/src/bsd/dev/nami/{qcom,periph}/` with `NAMI_OPS_INIT` + `NAMI_STARTUP_ENTRY`
+  (compiled into `kernel.development.nami`, or verified as standalone `ld64 -kext` Mach-O objects).
+- **Planned drop-in kext installer pipeline:** let users assemble a ready-to-boot image and TWRP ZIP directly inside
+  [`installer/`](installer/README.md) from an official **NamiOS generic shim + generic base kernel release**,
+  **user-dropped `.kext` driver packs**, a `device.toml`, and their own **Apple IPSW + device firmware** — without
+  compiling XNU.
+
+Full guide & ABI/release checklist: **[docs/building-and-releasing-kexts.md](docs/building-and-releasing-kexts.md)**.
+
 ## How it works
 
 - **Boot shim (`shim/`):** Board-agnostic ARM64 loader run by Android's bootloader in place of a Linux kernel; discovers
@@ -141,7 +174,7 @@ More technical detail is in [docs/namios-architecture.md](docs/namios-architectu
 | [`shim/`](shim) | Board-agnostic FDT-driven ARM64 boot shim, live FDT hand-off, and per-device bootfish splash |
 | [`metal/`](metal/README.md) | Standalone Adreno Metal driver (`NamiMetal.bundle`: `core/`, `plugin/`, `compiler/`, `transport/`, `tests/`, `bench/`) |
 | [`phone/`](phone) | Audio HAL, Bluetooth, `NamiHaptics.dylib`, `NamiFPS.dylib`, `namictl`, `namifpcd`, iOS 27 shims, on-device tools |
-| [`devices/redfin/`](devices/redfin) | Declarative Pixel 5 device pack (`device.toml`, `device.conf`, firmware pull scripts) |
+| [`devices/`](devices) | Declarative device packs: Pixel 5 reference ([`redfin`](devices/redfin)) + experimental FDT-first starters ([`bramble`](devices/bramble), [`barbet`](devices/barbet), [`sunfish`](devices/sunfish), [`flame`](devices/flame)) |
 | [`installer/`](installer/README.md) | Device-pack-driven local installer (Web UI + CLI) to package TWRP-flashable ZIPs from your own IPSW/firmware |
 | [`tools/`](tools) | Board schema generator (`gen-board.py`), `layer-audit.py`, `check-nami-abi.py`, `qemu-smoke.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
 | [`state/`](state/README.md) | Tracked device manifest (`redfin.toml`) |

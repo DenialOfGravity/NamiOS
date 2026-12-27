@@ -860,7 +860,8 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_s
         old = None
         ph_val = _max_phandle(root) + 1
 
-    new_node = build_nami_board_node(data, ph_val, fdt_only=fdt_only)
+    effective_fdt_only = bool(fdt_only or (data.get('soc') or {}).get('fdt_first', False))
+    new_node = build_nami_board_node(data, ph_val, fdt_only=effective_fdt_only)
     board_changed = not (old is not None and old.props == new_node.props and old.children == new_node.children)
     if board_changed:
         if existing_idx is not None:
@@ -952,8 +953,11 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     else:
         eff_gamut = str(disp_tbl.get('gamut', 'P3')).strip() or 'P3'
 
+    mem_tbl = cfg_data.get('memory') or {}
+    soc_addrs_tbl = (cfg_data.get('soc') or {}).get('addrs') or {}
     max_nits = int(disp_tbl.get('max_nits', 500))
     fb_pa = int(disp_tbl.get('early_fb_pa', FB))
+    fb_size = int(disp_tbl.get('early_fb_size', mem_tbl.get('splash_fb_size', FB_SIZE)))
     fb_w = int(disp_tbl.get('width', FB_W))
     fb_h = int(disp_tbl.get('height', FB_H))
     fb_stride = int(disp_tbl.get('stride', fb_w * 4))
@@ -968,9 +972,15 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
 
     if qemu:
         phys_base, mem_size = QEMU_PHYS_BASE, QEMU_MEM_SIZE
+    elif highmem:
+        phys_base = int(mem_tbl.get('high_phys_base', HIGH_PHYS_BASE))
+        mem_size = int(mem_tbl.get('high_mem_size', HIGH_MEM_SIZE))
     else:
-        phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
-    gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
+        phys_base = int(mem_tbl.get('phys_base', PHYS_BASE))
+        mem_size = int(mem_tbl.get('mem_size', MEM_SIZE))
+    gicd = QEMU_GICD if qemu else int(soc_addrs_tbl.get('gicd', GICD))
+    gicr = QEMU_GICR if qemu else int(soc_addrs_tbl.get('gicr', GICR))
+    timebase = QEMU_TIMEBASE if qemu else int(dev_tbl.get('timebase_hz', TIMEBASE))
     seed = seed if seed is not None else os.urandom(256)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
@@ -1154,7 +1164,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
 
     fbcon = node('sweet-fbcon', [
         ph(),
-        ('reg', u64(fb_pa, FB_SIZE)),
+        ('reg', u64(fb_pa, fb_size)),
         ('width', u32(fb_w)),
         ('height', u32(fb_h)),
         ('stride', u32(fb_stride)),
@@ -1162,14 +1172,15 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
 
     # iBoot's panic region (pe_init.c check_for_panic_log): RAM above XNU's range
     # (which ends at 0x27ec00000 on redfin since 1033) and below the console mirror at 0x27f200000.
-    pram_pa = QEMU_PRAM_PA if qemu else PANIC_LOG_PA
+    pram_pa = QEMU_PRAM_PA if qemu else int(mem_tbl.get('panic_log_pa', PANIC_LOG_PA))
     pram = node('pram', [ph(), ('reg', struct.pack('<2Q', pram_pa, PANIC_LOG_SIZE))])
 
     # bsd/dev/nami/qcom/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
+    ufs_pa = int(soc_addrs_tbl.get('ufs', UFS))
     ufs = node('sweet-ufs', [
         ph(),
         ('compatible', cstr('qcom,ufshc')),
-        ('reg', u64(UFS, UFS_SIZE)),
+        ('reg', u64(ufs_pa, UFS_SIZE)),
     ])
 
     # pmap_compute_max_asids requires the node even when no overrides are set.

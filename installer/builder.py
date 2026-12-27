@@ -1045,7 +1045,7 @@ def run_build(
 
     # ---- Stage 5: Pack native APFS rootfs image ----
     stage("pack_apfs", 68, f"Packing {cfg.apfs_size_gb} GiB native APFS rootfs (tools/mkapfs.py)...")
-    rootfs_img = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.apfs.img"
+    rootfs_img = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.apfs.img"
     _run(
         [
             sys.executable,
@@ -1072,7 +1072,7 @@ def run_build(
         enable_touchid=use_touchid,
         extra_args=cfg.extra_bootargs,
     )
-    boot_img = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}-boot.img"
+    boot_img = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}-boot.img"
     kernel_path = find_staged_kernel(oss_root)
     if kernel_path is None:
         raise InstallerError(f"Missing kernel binary under {oss_root / 'kernel'}")
@@ -1087,7 +1087,7 @@ def run_build(
         repo_root=cfg.repo_root,
         log=log,
     )
-    (cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
+    (cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
 
     # ---- Stage 7: Package TWRP ZIP & optional Android sparse image ----
     outputs: dict[str, Any] = {
@@ -1097,7 +1097,7 @@ def run_build(
 
     if cfg.make_twrp_zip:
         stage("package_twrp", 86, "Creating TWRP flashable ZIP archive...")
-        twrp_zip = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}-twrp.zip"
+        twrp_zip = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}-twrp.zip"
         outputs["twrp_zip"] = build_twrp_zip(
             boot_img=boot_img,
             rootfs_img=rootfs_img,
@@ -1111,7 +1111,7 @@ def run_build(
 
     if cfg.make_sparse_img:
         stage("package_sparse", 95, "Encoding Android sparse rootfs image (.simg) for direct fastboot...")
-        simg_path = cfg.output_dir / f"namios-redfin-{IOS_BUILD}-{cfg.partition_name}.simg"
+        simg_path = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.simg"
         stats = raw_to_sparse(rootfs_img, simg_path)
         outputs["sparse_img"] = {"path": str(simg_path), **stats}
 

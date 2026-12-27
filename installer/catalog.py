@@ -49,6 +49,8 @@ class DeviceProfile:
     modem_rfc: str
     factory_hint: str
     soc_addrs: dict[str, int]
+    status: str = "reference"
+    fdt_first: bool = False
 
     @property
     def base_bootargs(self) -> list[str]:
@@ -108,6 +110,8 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         modem_rfc=str(fw.get("modem_rfc", "")),
         factory_hint=str(fw.get("factory_hint", "")),
         soc_addrs=soc_addrs,
+        status=str(dev.get("status", "reference")),
+        fdt_first=bool(raw.get("soc", {}).get("fdt_first", False)),
     )
 
 

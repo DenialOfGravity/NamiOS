@@ -760,3 +760,32 @@ def test_sys10_gen_board_header_in_sync():
     )
     assert res.returncode == 0, res.stderr + res.stdout
     assert "gen-board: ok" in res.stdout
+
+
+def test_multi_device_starter_packs_and_twrp_guard(tmp_path: Path):
+    import json
+    import zipfile
+    from installer.catalog import list_device_profiles, load_device_profile
+    from installer.twrp import build_twrp_zip
+
+    profs = list_device_profiles()
+    for name in ("redfin", "bramble", "barbet", "sunfish", "flame"):
+        assert name in profs
+        p = load_device_profile(name)
+        assert p.codename == name
+        assert (p.status == "reference") if name == "redfin" else (p.status == "experimental" and p.fdt_first)
+
+    boot = tmp_path / "boot.img"
+    boot.write_bytes(b"ANDROID!" + b"\x00" * 4096)
+    rootfs = tmp_path / "root.apfs"
+    rootfs.write_bytes(b"\x00" * (1024 * 1024))
+    out_zip = tmp_path / "sunfish-twrp.zip"
+    build_twrp_zip(boot, rootfs, out_zip, device=load_device_profile("sunfish"), log=lambda _: None)
+    with zipfile.ZipFile(out_zip) as zf:
+        man = json.loads(zf.read("manifest.json"))
+        ub = zf.read("META-INF/com/google/android/update-binary").decode("utf-8")
+        assert man["device"] == "sunfish"
+        assert man["model"] == "Google Pixel 4a"
+        assert "Google Pixel 4a (sunfish)" in ub
+        assert '"$DEV_PROP" != "sunfish"' in ub
+        assert "redfin" not in ub

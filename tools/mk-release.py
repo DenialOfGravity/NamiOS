@@ -10,6 +10,7 @@ GitHub Release artifact directory:
   - `namios-kexts-<device>-<tag>.tar.gz`
   - `shim-Image.lz4`
   - `kernel.development.nami.gz` (generic `NAMI_NO_DRIVERS=1`)
+  - `namios-licenses-<tag>.tar.gz` (also inside each archive as `licenses/`)
   - `release-manifest.json` + `SHA256SUMS`
 
 Strictly enforces `PROPRIETARY_DENY_RE` + `secret-scan.py` (zero proprietary/PII files).

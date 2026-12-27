@@ -51,6 +51,25 @@ KERNEL_FILENAMES = (
 
 METAL_BUNDLE = "NamiMetal.bundle/NamiMetal"
 
+# Licence and credit files shipped as licenses/<repo path> in every release archive (repo paths keep CREDITS.md's
+# links working). Packing fails if one is missing.
+SOURCE_URL = "https://github.com/DenialOfGravity/NamiOS"
+LICENSE_FILES = {
+    "LICENSE": "NamiOS code (MIT)",
+    "CREDITS.md": "credits and origin of each component",
+    "xnu/src/APPLE_LICENSE": "XNU kernel and the drop-in kexts built with its headers (APSL-2.0)",
+    "xnu/src/bsd/miscfs/apfs/libdeflate/COPYING": "libdeflate, in the kernel (MIT)",
+    "xnu/src/bsd/miscfs/apfs/libzbitmap/libzbitmap.h": "libzbitmap, in the kernel (MIT, copyright notice in the header)",
+    "xnu/src/libkern/crypto/sweet_bearssl/LICENSE.txt": "BearSSL, in the kernel or NamiCoreCrypto.kext (MIT)",
+    "metal/LICENSE": "NamiMetal.bundle and hmbench (MIT)",
+    "metal/NOTICE": "Mesa / Freedreno code in NamiMetal.bundle (MIT)",
+    "phone/audio/LICENSE.HackiOS": "RedwoodAudio.driver (MIT)",
+    "phone/store/LICENSE.GPL-3.0": "namifpcd (GPL-3.0; source: phone/store/sweetfpcd.c and sweetfp.c)",
+    "tools/pacstrip/LICENSE.HakiOS": "pacstrip (MIT)",
+}
+# Allowed in a pack, but their licence texts are not in this repository yet.
+UNLICENSED_BINS = frozenset({"dash", "dropbearmulti", "toybox", "toybox-full"})
+
 # Open-source userland files installed into rootfs (relative to rootfs /); kernel & Metal checked via helpers
 OSS_REQUIRED_COMPONENTS = (
     "shim/shim-Image.lz4",
@@ -197,6 +216,22 @@ def assert_non_proprietary_path(rel_path: str) -> None:
     norm = rel_path.replace("\\", "/").lstrip("./")
     if PROPRIETARY_DENY_RE.search(norm):
         raise InstallerError(f"Refusing to pack potentially proprietary/private file into OSS bundle: {norm}")
+
+
+def stage_licenses(stage: Path, repo_root: Path, git_sha: str) -> None:
+    """Copy LICENSE_FILES to stage/licenses/ and write a README naming each one and where the source is."""
+    dst_root = stage / "licenses"
+    for rel in LICENSE_FILES:
+        src = repo_root / rel
+        if not src.is_file() or src.stat().st_size == 0:
+            raise InstallerError(f"Cannot pack a release without its licence file: {rel}")
+        dst = dst_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    lines = ["# Licences", "", "Not every archive contains every component listed here.", ""]
+    lines += [f"- [{rel}]({rel}): {what}" for rel, what in LICENSE_FILES.items()]
+    lines += ["", f"Source code: {SOURCE_URL} (packed from commit {git_sha}).", ""]
+    (dst_root / "README.md").write_text("\n".join(lines), encoding="utf-8")
 
 
 def _newest_match(base: Path, pattern: str) -> Path | None:
@@ -561,6 +596,13 @@ def pack_oss_bundle(
                 f"{sdk_manifest['headers']} headers, {sdk_manifest['kpi_exports']} KPI exports)"
             )
 
+        # 6d. Licence texts and credits
+        no_text = sorted(UNLICENSED_BINS & {Path(rel).name for rel in info["userland_files"]})
+        if no_text:
+            raise InstallerError(f"No licence text in the repository for: {', '.join(no_text)} (add it to LICENSE_FILES)")
+        stage_licenses(stage, repo_root, git_sha)
+        log(f"  + licenses/ ({len(LICENSE_FILES)} files)")
+
         # 7. Final strict proprietary audit + manifest generation
         file_hashes: dict[str, dict[str, Any]] = {}
         for p in sorted(stage.rglob("*")):
@@ -730,6 +772,7 @@ def pack_oss_release(
       - `namios-kexts-<device>-<tag>.tar.gz` (standalone drop-in `.kext` pack, when `kexts_dir` provided)
       - `shim-Image.lz4` (standalone board-agnostic ARM64 boot shim)
       - `kernel.development.nami.gz` (standalone generic base kernel, verified driverless)
+      - `namios-licenses-<tag>.tar.gz` (licence texts and credits; also inside each archive above as `licenses/`)
       - `SHA256SUMS` and `release-manifest.json`
 
     Strictly enforces `PROPRIETARY_DENY_RE` and `tools/agent/secret-scan.py` (zero proprietary/PII files).
@@ -830,6 +873,7 @@ def pack_oss_release(
         if sdk_dir is None:
             raise InstallerError("Internal error: nami-kext-sdk missing from staged OSS bundle")
         sdk_meta = json.loads((sdk_dir / "nami-kext-sdk.json").read_text(encoding="utf-8"))
+        stage_licenses(sdk_dir, repo_root, git_sha)
         sdk_tar = release_dir / f"nami-kext-sdk-{rel_tag}.tar.gz"
         _deterministic_tar_gz(sdk_dir, f"nami-kext-sdk-{rel_tag}", sdk_tar)
 
@@ -872,12 +916,17 @@ def pack_oss_release(
                 "kexts": kext_records,
             }
             (kstage / "kexts-pack-manifest.json").write_text(json.dumps(pack_meta, indent=2) + "\n", encoding="utf-8")
+            stage_licenses(kstage, repo_root, git_sha)
             _audit_stage_cleanliness(kstage, repo_root)
             kexts_tar = release_dir / f"namios-kexts-{device}-{rel_tag}.tar.gz"
             _deterministic_tar_gz(kstage, f"namios-kexts-{device}-{rel_tag}", kexts_tar)
 
+        # 5b. Standalone namios-licenses-<tag>.tar.gz: covers the bare kernel and shim downloads
+        lic_tar = release_dir / f"namios-licenses-{rel_tag}.tar.gz"
+        _deterministic_tar_gz(verify_stage / "licenses", f"namios-licenses-{rel_tag}", lic_tar)
+
         # 6. Collect release artifacts, enforce denylist, emit release-manifest.json & SHA256SUMS
-        artifact_paths = [oss_tar, sdk_tar, shim_out, kern_gz_out]
+        artifact_paths = [oss_tar, sdk_tar, shim_out, kern_gz_out, lic_tar]
         if kexts_tar is not None:
             artifact_paths.append(kexts_tar)
 

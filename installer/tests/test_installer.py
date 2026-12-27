@@ -1106,6 +1106,21 @@ def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path):
     assert pargs.kexts_dir == str(kdir)
 
 
+def test_release_licenses_missing_file_is_refused(tmp_path: Path):
+    from installer.oss_pack import LICENSE_FILES, stage_licenses
+
+    repo = tmp_path / "repo"
+    for rel in LICENSE_FILES:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("text\n")
+    stage_licenses(tmp_path / "ok", repo, "abc")
+    for i, rel in enumerate(LICENSE_FILES):
+        (repo / rel).unlink()
+        with pytest.raises(InstallerError, match="licence file"):
+            stage_licenses(tmp_path / f"bad{i}", repo, "abc")
+        (repo / rel).write_text("text\n")
+
+
 def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
     """SYS-31: reproducible OSS release pack -> SHA256SUMS + manifest -> installer --kexts consumption."""
     import tarfile
@@ -1155,6 +1170,7 @@ def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
         "namios-kexts-redfin-v27.3-test.tar.gz",
         "shim-Image.lz4",
         "kernel.development.nami.gz",
+        "namios-licenses-v27.3-test.tar.gz",
     }
     assert set(manifest["artifacts"].keys()) == expected_artifacts
     assert (rel_dir / "release-manifest.json").is_file()
@@ -1164,6 +1180,19 @@ def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
     for line in (rel_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
         digest, fname = line.split("  ", 1)
         assert sha256_file(rel_dir / fname) == digest
+
+    # Every archive carries all licence texts and credits, byte for byte
+    from installer.oss_pack import LICENSE_FILES
+
+    for name in expected_artifacts:
+        if not name.endswith(".tar.gz"):
+            continue
+        root = name[: -len(".tar.gz")]
+        prefix = {"namios-oss-v27.3-test": "namios-oss/licenses", "namios-licenses-v27.3-test": root}.get(root, f"{root}/licenses")
+        with tarfile.open(rel_dir / name, "r:gz") as tf:
+            for rel in LICENSE_FILES:
+                assert tf.extractfile(f"{prefix}/{rel}").read() == (REPO_ROOT / rel).read_bytes(), (name, rel)
+            assert b"NamiOS (packed from commit" in tf.extractfile(f"{prefix}/README.md").read()
 
     # Verify installer consumes the generated release pack + extracted kexts end-to-end
     oss_tar = rel_dir / "namios-oss-v27.3-test.tar.gz"

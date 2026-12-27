@@ -111,6 +111,9 @@ struct nami_audio_cfg {
 
 bool nami_board_audio_cfg(struct nami_audio_cfg *out);
 
+struct nami_battery_profile;
+const struct nami_battery_profile *nami_board_battery_profile(void);
+
 const char *nami_board_codename(void);
 const char *nami_board_model(void);
 const char *nami_board_soc(void);

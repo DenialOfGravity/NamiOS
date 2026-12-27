@@ -54,10 +54,10 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
 #include "sweet_spmi.h"
 #include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern int sweet_thermal_torch_dc(void);        /* 1062: sweet_thermal.c */
 extern kern_return_t thread_terminate(thread_t);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -67,10 +67,6 @@ int sweet_torch_set(unsigned ma, unsigned ms);
 int sweet_torch_flash(unsigned ma, unsigned *ms, bool pre);
 void sweet_torch_flash_off(void);
 
-static uint64_t tc_spmi_chnls_pa, tc_spmi_obs_pa;
-
-#define FL_SID          5u
-#define FL_PERIPH       0xd3u
 #define FL_TYPE         0x04            /* 0x18 = flash LED module */
 #define FL_SUBTYPE      0x05
 #define FL_STATUS1      0x08
@@ -90,7 +86,7 @@ static uint64_t tc_spmi_chnls_pa, tc_spmi_obs_pa;
 #define FL_EN_LED       0x4c
 #define FL_HDRM(ch)     (0x4d + (ch))
 #define FL_CHICKEN      0x87            /* bit 0: current can change while lit */
-#define FL_CHANNELS     0x3u            /* led:switch_2 */
+#define FL_MAX_CH       3u
 
 #define TORCH_MA_DEFAULT 100u
 #define TORCH_MA_CAP     200u
@@ -112,13 +108,12 @@ static uint64_t tc_spmi_chnls_pa, tc_spmi_obs_pa;
 #define NOALARM_MA_DEFAULT 50u
 #define TSENS_DC_DEFAULT 550
 
-struct tc_chan {
-	vm_offset_t obs, chnl;  /* read (observer) and write channel of one peripheral */
-	unsigned apid, sid, periph;
-};
 static struct {
-	vm_offset_t core, cnfg;
-	struct tc_chan fl, alarm;
+	bool     fdt_probed, fdt_ok;
+	unsigned fl_sid, fl_base;
+	uint8_t  ch_mask;               /* active LED channel bitmask from FDT (e.g. 0x3) */
+	bool     has_alarm;
+	unsigned alarm_sid, alarm_base;
 	bool alarm_gen2;
 	bool alarm_ok;                  /* 1062: the PMIC temperature alarm probed fine */
 	unsigned noalarm_ma;            /* 1062 */
@@ -143,22 +138,6 @@ static volatile uint32_t torch_reinit_req;      /* 1062: kern.sweet_torch_reinit
 static unsigned torch_reinits;
 static int torch_alarm_pub;                     /* 1062: kern.sweet_torch_alarm */
 
-static uint32_t
-tc_rd32(vm_offset_t base, uint32_t off)
-{
-	uint32_t v = *(volatile uint32_t *)(base + off);
-	__asm__ volatile("dmb oshld" ::: "memory");
-	return v;
-}
-
-static void
-tc_wr32(vm_offset_t base, uint32_t off, uint32_t val)
-{
-	__asm__ volatile("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(base + off) = val;
-	__asm__ volatile("dsb osh" ::: "memory");
-}
-
 static void
 tc_sleep(unsigned ms)
 {
@@ -168,105 +147,117 @@ tc_sleep(unsigned ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-/* The arbiter channel of one peripheral; the write channel only when the APPS EE (0) owns it. */
 static bool
-tc_find_channel(struct tc_chan *c, unsigned sid, unsigned periph, bool want_write)
+tc_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
 {
-	unsigned ppid = (sid << 8) | periph, n = tc_rd32(tc.core, 4) & 0x7ffu, apid = 0xffff, own = 7;
-	uint32_t version = tc_rd32(tc.core, 0);
-	if (version < 0x50000000u || version >= 0x70000000u) {
-		printf("SWEET TORCH: SPMI arbiter %#x is not v5\n", version);
-		return false;
-	}
-	for (unsigned i = 0; i < n && i < 512; i++) {
-		uint32_t map = tc_rd32(tc.core, 0x900u + 4u * i);
-		if (!map || ((map >> 8) & 0xfffu) != ppid) {
-			continue;
-		}
-		unsigned o = tc_rd32(tc.cnfg, 0x700u + 4u * i) & 7u;
-		if (apid == 0xffff || o == 0) {
-			apid = i;
-			own = o;
+	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
+		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
+			uint32_t sid = 0;
+			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
+				*out_sid = sid;
+				return true;
+			}
 		}
 	}
-	if (apid == 0xffff) {
-		printf("SWEET TORCH: no arbiter channel for %x:%x\n", sid, periph << 8);
-		return false;
-	}
-	c->apid = apid;
-	c->sid = sid;
-	c->periph = periph;
-	c->obs = ml_io_map((vm_offset_t)(tc_spmi_obs_pa + 0x80ULL * apid), 0x1000);
-	c->chnl = want_write && own == 0 ? ml_io_map((vm_offset_t)(tc_spmi_chnls_pa + 0x10000ULL * apid), 0x1000) : 0;
-	printf("SWEET TORCH: %x:%x on APID %u, owner EE %u%s\n", sid, periph << 8, apid, own,
-	    !want_write ? "" : own == 0 ? "" : " (not ours: read only)");
-	return c->obs != 0;
+	return false;
 }
 
-/* One transfer; retried when the arbiter dropped it (as HackiOS redwood_torch.c). */
-static int
-tc_xfer(const struct tc_chan *c, bool write, uint8_t reg, uint8_t *val)
+static bool
+tc_probe_fdt(void)
 {
-	vm_offset_t ch = write ? c->chnl : c->obs;
-	unsigned at = (c->periph << 8) + reg;
-	if (!ch) {
-		return -1;
+	if (tc.fdt_probed) {
+		return tc.fdt_ok;
 	}
-	for (unsigned attempt = 0; attempt < 3; attempt++) {
-		int bus = sweet_spmi_bus_lock();        /* 1062: command, status and data as one */
-		if (write) {
-			tc_wr32(ch, 0x10, *val);
-		}
-		tc_wr32(ch, 0x00, ((write ? 0u : 1u) << 27) | ((uint32_t)reg << 4));
-		uint32_t st = 0;
-		uint8_t data = 0;
-		unsigned i;
-		for (i = 0; i < 1000; i++) {
-			st = tc_rd32(ch, 0x08);
-			if (st & 1u) {
-				break;
-			}
-			delay(1);
-		}
-		if (i < 1000 && !write && !(st & 0xeu)) {
-			data = (uint8_t)tc_rd32(ch, 0x18);
-		}
-		sweet_spmi_bus_unlock(bus);
-		if (i == 1000) {
-			printf("SWEET TORCH: spmi %s %x:%#x timeout\n", write ? "write" : "read", c->sid, at);
-			tc.dead = true;
-			return -1;
-		}
-		if (st & 0x8u) {
-			continue;       /* dropped */
-		}
-		if (st & 0x6u) {
-			printf("SWEET TORCH: spmi %s %x:%#x status %#x\n", write ? "write" : "read", c->sid, at, st);
-			return -1;
-		}
-		if (!write) {
-			*val = data;
-		}
-		return 0;
+	tc.fdt_probed = true;
+	if (!nami_fdt_available()) {
+		printf("SWEET TORCH: no live FDT, skipping\n");
+		return false;
 	}
-	printf("SWEET TORCH: spmi %x:%#x dropped 3 times\n", c->sid, at);
-	return -1;
+	nami_fdt_node_t node = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-flash-led-v2");
+	if (node == NAMI_FDT_NODE_INVALID) {
+		printf("SWEET TORCH: no qcom,qpnp-flash-led-v2 in FDT, skipping\n");
+		return false;
+	}
+	unsigned fl_sid = 0;
+	uint32_t fl_base = 0;
+	if (!tc_fdt_pmic_sid(node, &fl_sid) ||
+	    !nami_fdt_get_u32_index(node, "reg", 0, &fl_base) || fl_base > 0xff00u) {
+		printf("SWEET TORCH: qcom,qpnp-flash-led-v2 missing SPMI SID/reg in FDT, skipping\n");
+		return false;
+	}
+	uint8_t mask = 0;
+	for (nami_fdt_node_t ch = nami_fdt_first_child(node); ch != NAMI_FDT_NODE_INVALID;
+	    ch = nami_fdt_next_sibling(ch)) {
+		if (!nami_fdt_node_enabled(ch)) {
+			continue;
+		}
+		const char *lbl = nami_fdt_get_string(ch, "label");
+		uint32_t id = 0;
+		if (lbl && strcmp(lbl, "torch") == 0 &&
+		    nami_fdt_get_u32(ch, "qcom,id", &id) && id < FL_MAX_CH) {
+			mask |= (uint8_t)(1u << id);
+		}
+	}
+	if (mask == 0) {
+		mask = 0x1u;
+	}
+	tc.fl_sid = fl_sid;
+	tc.fl_base = fl_base;
+	tc.ch_mask = mask;
+
+	/* Locate the companion PMIC temp-alarm (same PMIC pair: sid & ~1 or sid). */
+	tc.has_alarm = false;
+	unsigned pair_sid = fl_sid & ~1u;
+	nami_fdt_node_t an = NAMI_FDT_NODE_INVALID;
+	while ((an = nami_fdt_next_node(an, NULL)) != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_node_enabled(an) || !nami_fdt_node_is_compatible(an, "qcom,spmi-temp-alarm")) {
+			continue;
+		}
+		unsigned asid = 0;
+		uint32_t abase = 0;
+		if (tc_fdt_pmic_sid(an, &asid) &&
+		    nami_fdt_get_u32_index(an, "reg", 0, &abase) && abase <= 0xff00u &&
+		    (asid == pair_sid || asid == fl_sid)) {
+			tc.has_alarm = true;
+			tc.alarm_sid = asid;
+			tc.alarm_base = abase;
+			break;
+		}
+	}
+	tc.fdt_ok = true;
+	printf("SWEET TORCH: FDT bound flash=%u:%#x ch_mask=%#x alarm=%s",
+	    tc.fl_sid, tc.fl_base, tc.ch_mask, tc.has_alarm ? "" : "none");
+	if (tc.has_alarm) {
+		printf("%u:%#x\n", tc.alarm_sid, tc.alarm_base);
+	} else {
+		printf("\n");
+	}
+	return true;
 }
 
 static int
 tc_read(uint8_t reg, uint8_t *val)
 {
-	return tc_xfer(&tc.fl, false, reg, val);
+	return sweet_spmi_read(tc.fl_sid, tc.fl_base + reg, val);
+}
+
+static int
+tc_alarm_read(uint8_t reg, uint8_t *val)
+{
+	if (!tc.has_alarm) {
+		return -1;
+	}
+	return sweet_spmi_read(tc.alarm_sid, tc.alarm_base + reg, val);
 }
 
 static bool
 tc_writable(uint8_t reg)
 {
 	switch (reg) {
-	case FL_SAFETY(0): case FL_SAFETY(1):
-	case FL_TGR(0): case FL_TGR(1):
+	case FL_SAFETY(0): case FL_SAFETY(1): case FL_SAFETY(2):
+	case FL_TGR(0): case FL_TGR(1): case FL_TGR(2):
 	case FL_MOD_CTRL: case FL_IRES:
-	case FL_STROBE(0): case FL_STROBE(1):
+	case FL_STROBE(0): case FL_STROBE(1): case FL_STROBE(2):
 	case FL_EN_LED:
 	case 0x50: case 0x51: case 0x52: case 0x55: case 0x5b: case 0x61: case 0x62: case 0x76:
 		return true;
@@ -294,17 +285,18 @@ tc_write_x(uint8_t reg, uint8_t mask, uint8_t val, bool dark)
 		old = 0;
 	}
 	uint8_t v = (uint8_t)((old & ~mask) | (val & mask));
-	if (tc_xfer(&tc.fl, true, reg, &v) || tc_read(reg, &back)) {
+	if (nami_spmi_write_quiet(tc.fl_sid, tc.fl_base + reg, v) || tc_read(reg, &back)) {
 		tc.dead = true;
 		return -1;
 	}
 	if ((back & mask) != (val & mask)) {
-		printf("SWEET TORCH: %#x wrote %#x read back %#x: stopping\n", 0xd300 + reg, v, back);
+		printf("SWEET TORCH: %u:%#x wrote %#x read back %#x: stopping\n",
+		    tc.fl_sid, tc.fl_base + reg, v, back);
 		tc.dead = true;
 		return -1;
 	}
 	if (tc.writes++ < 40) {
-		printf("SWEET TORCH: %#x %#x -> %#x\n", 0xd300 + reg, old, back);
+		printf("SWEET TORCH: %u:%#x %#x -> %#x\n", tc.fl_sid, tc.fl_base + reg, old, back);
 	}
 	return 0;
 }
@@ -365,9 +357,12 @@ static void
 tc_off(const char *why)
 {
 	bool was = tc.lit;
-	int err = tc_write_x(FL_EN_LED, FL_CHANNELS, 0, true);
+	int err = tc_write_x(FL_EN_LED, tc.ch_mask, 0, true);
 	err |= tc_write_x(FL_MOD_CTRL, FL_MOD_EN, 0, true);
-	for (unsigned ch = 0; ch < 2; ch++) {
+	for (unsigned ch = 0; ch < FL_MAX_CH; ch++) {
+		if (!(tc.ch_mask & (1u << ch))) {
+			continue;
+		}
 		err |= tc_write_x(FL_TGR(ch), 0x7f, 0, true);
 		err |= tc_write_x(FL_SAFETY(ch), 0xff, FL_SAFETY_OFF, true);
 	}
@@ -384,29 +379,40 @@ tc_off(const char *why)
 	}
 }
 
-/* mA per channel -> IRES bits and current code (get_current_reg_code) */
+/* mA per channel -> IRES bits/mask and current code (get_current_reg_code) */
 static void
-tc_code(unsigned ma, uint8_t *ires, uint8_t *code)
+tc_code(unsigned ma, uint8_t *ires_mask, uint8_t *ires, uint8_t *code)
 {
 	unsigned step_ua = ma <= 20 ? 5000u : 12500u;
 	unsigned idx = ma <= 20 ? 3u : 0u;
 	unsigned c = (ma * 1000u + step_ua / 2) / step_ua;
-	*ires = (uint8_t)(idx | (idx << 2));
+	uint8_t im = 0, iv = 0;
+	for (unsigned ch = 0; ch < FL_MAX_CH; ch++) {
+		if (tc.ch_mask & (1u << ch)) {
+			im |= (uint8_t)(3u << (2u * ch));
+			iv |= (uint8_t)(idx << (2u * ch));
+		}
+	}
+	*ires_mask = im;
+	*ires = iv;
 	*code = (uint8_t)(c ? c - 1 : 0);
 }
 
 static int
 tc_on(unsigned ma)
 {
-	uint8_t ires, code;
-	tc_code(ma, &ires, &code);
+	uint8_t ires_mask, ires, code;
+	tc_code(ma, &ires_mask, &ires, &code);
 	if (tc.lit && tc.flash) {
 		tc_off("the torch after a flash");      /* 0933: (the flash's safety timer would cut the torch short) */
 	}
 	if (tc.lit && tc.on_the_fly) {
-		int err = tc_write(FL_IRES, 0x0f, ires);
-		err |= tc_write(FL_TGR(0), 0x7f, code);
-		err |= tc_write(FL_TGR(1), 0x7f, code);
+		int err = tc_write(FL_IRES, ires_mask, ires);
+		for (unsigned ch = 0; ch < FL_MAX_CH; ch++) {
+			if (tc.ch_mask & (1u << ch)) {
+				err |= tc_write(FL_TGR(ch), 0x7f, code);
+			}
+		}
 		if (!err) {
 			tc.lit_ma = ma;
 			printf("SWEET TORCH: %u mA per channel (code %u, ires %#x)\n", ma, code, ires);
@@ -416,8 +422,11 @@ tc_on(unsigned ma)
 	if (tc.lit) {
 		tc_off("current change");
 	}
-	int err = tc_write(FL_IRES, 0x0f, ires);
-	for (unsigned ch = 0; ch < 2 && !err; ch++) {
+	int err = tc_write(FL_IRES, ires_mask, ires);
+	for (unsigned ch = 0; ch < FL_MAX_CH && !err; ch++) {
+		if (!(tc.ch_mask & (1u << ch))) {
+			continue;
+		}
 		err |= tc_write(FL_STROBE(ch), FL_SW_STROBE, 0);
 		err |= tc_write(FL_TGR(ch), 0x7f, code);
 		err |= tc_write(FL_SAFETY(ch), 0xff, FL_SAFETY_OFF);
@@ -426,7 +435,7 @@ tc_on(unsigned ma)
 		err |= tc_write(FL_MOD_CTRL, FL_MOD_EN, FL_MOD_EN);
 	}
 	if (!err) {
-		err |= tc_write(FL_EN_LED, FL_CHANNELS, FL_CHANNELS);
+		err |= tc_write(FL_EN_LED, tc.ch_mask, tc.ch_mask);
 	}
 	if (err) {
 		tc_off("write failed");
@@ -443,13 +452,16 @@ tc_on(unsigned ma)
 static int
 tc_flash_on(unsigned ma, unsigned ms)
 {
-	uint8_t ires, code, tmr = (uint8_t)(0x80u | (ms / 10u - 1u));
-	tc_code(ma, &ires, &code);
+	uint8_t ires_mask, ires, code, tmr = (uint8_t)(0x80u | (ms / 10u - 1u));
+	tc_code(ma, &ires_mask, &ires, &code);
 	if (tc.lit) {
 		tc_off("a new flash");
 	}
-	int err = tc_write(FL_IRES, 0x0f, ires);
-	for (unsigned ch = 0; ch < 2 && !err; ch++) {
+	int err = tc_write(FL_IRES, ires_mask, ires);
+	for (unsigned ch = 0; ch < FL_MAX_CH && !err; ch++) {
+		if (!(tc.ch_mask & (1u << ch))) {
+			continue;
+		}
 		err |= tc_write(FL_STROBE(ch), FL_SW_STROBE, 0);
 		err |= tc_write(FL_TGR(ch), 0x7f, code);
 		err |= tc_write(FL_SAFETY(ch), 0xff, tmr);
@@ -458,7 +470,7 @@ tc_flash_on(unsigned ma, unsigned ms)
 		err |= tc_write(FL_MOD_CTRL, FL_MOD_EN, FL_MOD_EN);
 	}
 	if (!err) {
-		err |= tc_write(FL_EN_LED, FL_CHANNELS, FL_CHANNELS);
+		err |= tc_write(FL_EN_LED, tc.ch_mask, tc.ch_mask);
 	}
 	if (err) {
 		tc_off("flash write failed");
@@ -481,7 +493,7 @@ tc_check(void)
 	uint8_t rt = 0, s1 = 0, s2 = 0, alarm = 0;
 	static uint8_t otst_said = 0xff;
 	if (tc_read(FL_INT_RT_STS, &rt) || tc_read(FL_STATUS1, &s1) || tc_read(FL_STATUS2, &s2) ||
-	    (tc.alarm_ok && tc_xfer(&tc.alarm, false, 0x08, &alarm))) {
+	    (tc.alarm_ok && tc_alarm_read(0x08, &alarm))) {
 		tc.dead = true;
 		return false;
 	}
@@ -531,26 +543,31 @@ tc_cap_ma(void)
 	return tc.alarm_ok || tc.noalarm_ma > tc.max_ma ? tc.max_ma : tc.noalarm_ma;
 }
 
-/* 1062: the PM8150L temperature alarm (SID 4, 0x2400): TYPE 0x09, SUBTYPE 0x08 (GEN1) / 0x09 (GEN2), STATUS */
+/* 1062: companion PMIC temperature alarm: TYPE 0x09, SUBTYPE 0x08 (GEN1) / 0x09 (GEN2), STATUS */
 static bool
 tc_probe_alarm(const char *why)
 {
 	uint8_t atype = 0, asub = 0, astatus = 0;
 	tc.alarm_ok = false;
 	torch_alarm_pub = 0;
+	if (!tc.has_alarm) {
+		printf("SWEET TORCH: no PMIC temp-alarm in FDT; using tsens cutoff at %d.%d C\n",
+		    tc.tsens_dc / 10, tc.tsens_dc % 10);
+		return false;
+	}
 	for (unsigned t = 1; t <= ALARM_TRIES; t++) {
 		atype = asub = astatus = 0;
-		if (!tc_xfer(&tc.alarm, false, 0x04, &atype) && !tc_xfer(&tc.alarm, false, 0x05, &asub) &&
-		    !tc_xfer(&tc.alarm, false, 0x08, &astatus) && atype == 0x09 && (asub == 0x08 || asub == 0x09)) {
+		if (!tc_alarm_read(0x04, &atype) && !tc_alarm_read(0x05, &asub) &&
+		    !tc_alarm_read(0x08, &astatus) && atype == 0x09 && (asub == 0x08 || asub == 0x09)) {
 			tc.alarm_gen2 = asub == 0x09;
 			tc.alarm_ok = true;
 			torch_alarm_pub = 1;
-			printf("SWEET TORCH: PM8150L temperature alarm GEN%u, status %#x (%s, try %u)\n", tc.alarm_gen2 ? 2 : 1,
-			    astatus, why, t);
+			printf("SWEET TORCH: PMIC temp-alarm %u:%#x GEN%u, status %#x (%s, try %u)\n",
+			    tc.alarm_sid, tc.alarm_base, tc.alarm_gen2 ? 2 : 1, astatus, why, t);
 			return true;
 		}
-		printf("SWEET TORCH: PM8150L temperature alarm: type %#x subtype %#x: try %u of %u failed (%s)%s\n", atype, asub,
-		    t, ALARM_TRIES, why, t < ALARM_TRIES ? ", again in 20 ms" : "");
+		printf("SWEET TORCH: PMIC temp-alarm %u:%#x: type %#x subtype %#x: try %u of %u failed (%s)%s\n",
+		    tc.alarm_sid, tc.alarm_base, atype, asub, t, ALARM_TRIES, why, t < ALARM_TRIES ? ", again in 20 ms" : "");
 		if (t < ALARM_TRIES) {
 			tc_sleep(ALARM_GAP_MS);
 		}
@@ -584,20 +601,8 @@ torch_thread(void *arg, wait_result_t wr __unused)
 	} else {
 		printf("SWEET TORCH: started again (kern.sweet_torch_reinit)\n");
 	}
-	if (!tc.core) {
-		uint64_t core_pa = 0, cnfg_pa = 0;
-		if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
-		    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
-		    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &tc_spmi_chnls_pa) ||
-		    !nami_soc_pa(NAMI_PA_SPMI_OBS, &tc_spmi_obs_pa)) {
-			printf("SWEET TORCH: missing spmi board address, skipping\n");
-			goto out;
-		}
-		tc.core = ml_io_map((vm_offset_t)core_pa, 0x2000);
-		tc.cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
-	}
-	if (!tc.core || !tc.cnfg || (!tc.fl.obs && !tc_find_channel(&tc.fl, FL_SID, FL_PERIPH, mode >= 2)) ||
-	    (!tc.alarm.obs && !tc_find_channel(&tc.alarm, 4, 0x24, false))) {
+	if (!tc.fdt_ok || sweet_spmi_init() != 0) {
+		printf("SWEET TORCH: SPMI unavailable, skipping\n");
 		goto out;
 	}
 	(void)tc_probe_alarm("start");  /* 1062: retried; without it the torch is limited, not refused */
@@ -609,10 +614,10 @@ torch_thread(void *arg, wait_result_t wr __unused)
 	tc.on_the_fly = sub >= 4 && (chicken & 1u);     /* PM6150L_FLASH_SUBTYPE onwards */
 	tc_dump("found");
 	if (type != 0x18) {
-		printf("SWEET TORCH: %x:%x is type %#x, not a flash LED module\n", FL_SID, FL_PERIPH << 8, type);
+		printf("SWEET TORCH: %u:%#x is type %#x, not a flash LED module\n", tc.fl_sid, tc.fl_base, type);
 		goto out;
 	}
-	if (mode < 2 || !tc.fl.chnl) {
+	if (mode < 2) {
 		printf("SWEET TORCH: look only (sweettorch=%u)\n", mode);
 		goto out;
 	}
@@ -786,7 +791,7 @@ sysctl_sweet_torch_reinit SYSCTL_HANDLER_ARGS
 	}
 	uint32_t mode = 0;
 	PE_parse_boot_argn("sweettorch", &mode, sizeof(mode));
-	if (!mode) {
+	if (!mode || !tc.fdt_ok) {
 		return ENODEV;
 	}
 	torch_reinits++;
@@ -824,9 +829,15 @@ sweet_torch_init(void)
 	if (!mode) {
 		return;
 	}
-	(void)nami_spmi_register_range(FL_SID, FL_PERIPH << 8, (FL_PERIPH << 8) | 0xffu,
-	    NAMI_SPMI_PERM_READ | NAMI_SPMI_PERM_WRITE_QUIET);
-	(void)nami_spmi_register_range(4u, 0x2400u, 0x24ffu, NAMI_SPMI_PERM_READ);
+	if (!tc_probe_fdt()) {
+		return;
+	}
+	unsigned fl_perms = NAMI_SPMI_PERM_READ | (mode >= 2 ? NAMI_SPMI_PERM_WRITE_QUIET : 0u);
+	(void)nami_spmi_register_range(tc.fl_sid, tc.fl_base, tc.fl_base | 0xffu, fl_perms);
+	if (tc.has_alarm) {
+		(void)nami_spmi_register_range(tc.alarm_sid, tc.alarm_base, tc.alarm_base | 0xffu,
+		    NAMI_SPMI_PERM_READ);
+	}
 	thread_t t;
 	__atomic_store_n(&torch_running, 1, __ATOMIC_RELEASE);
 	if (kernel_thread_start(torch_thread, NULL, &t) == KERN_SUCCESS) {

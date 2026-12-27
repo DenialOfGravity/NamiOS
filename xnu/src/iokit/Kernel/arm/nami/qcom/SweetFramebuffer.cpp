@@ -35,6 +35,7 @@
  * the first swap on (it still reaches the persistent log; panics draw).
  */
 #include "SweetSurface.h"
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOSharedDataQueue.h>
 #ifndef kIOTimeOptionsSweetCritical
 #define kIOTimeOptionsSweetCritical 0
@@ -1634,6 +1635,30 @@ AppleARMBacklight::publish(uint32_t level)
  * at its 500 nits <-> level 1023 (SWEET_BL_MAX_NITS), 2 nits the floor. Integer nits; boot-arg sweetnits=0: none.
  */
 #define SWEET_BL_MIN_NITS       2u
+static uint32_t
+sweet_bl_max_nits(void)
+{
+	static uint32_t cached = 0;
+	if (cached != 0) {
+		return cached;
+	}
+	uint32_t v = SWEET_BL_MAX_NITS;
+	IORegistryEntry *bl = IORegistryEntry::fromPath("/backlight", gIODTPlane);
+	if (bl != NULL) {
+		OSData *prop = OSDynamicCast(OSData, bl->getProperty("max-nit-value"));
+		if (prop != NULL && prop->getLength() >= sizeof(uint32_t)) {
+			uint32_t dt_nits = 0;
+			memcpy(&dt_nits, prop->getBytesNoCopy(), sizeof(dt_nits));
+			if (dt_nits >= 50u && dt_nits <= 4000u) {
+				v = dt_nits;
+			}
+		}
+		bl->release();
+	}
+	cached = v;
+	return v;
+}
+
 void
 AppleARMBacklight::publishNits(uint32_t level)
 {
@@ -1646,31 +1671,32 @@ AppleARMBacklight::publishNits(uint32_t level)
 	if (!on) {
 		return;
 	}
-	uint32_t nits = level * SWEET_BL_MAX_NITS / SWEET_BL_MAX;
+	const uint32_t max_nits = sweet_bl_max_nits();
+	uint32_t nits = level * max_nits / SWEET_BL_MAX;
 	nits = nits < SWEET_BL_MIN_NITS ? SWEET_BL_MIN_NITS : nits;
 	if (!fNitsDone) {
-		static const struct {
+		const struct {
 			const char *key;
 			uint32_t value;
 		} fixed[] = {
-			{ "MinNits", SWEET_BL_MIN_NITS }, { "MaxNits", SWEET_BL_MAX_NITS }, { "MaxNitsPanel", SWEET_BL_MAX_NITS },
-			{ "HardwareAccessibleMinNits", SWEET_BL_MIN_NITS }, { "HardwareAccessibleMaxNits", SWEET_BL_MAX_NITS },
+			{ "MinNits", SWEET_BL_MIN_NITS }, { "MaxNits", max_nits }, { "MaxNitsPanel", max_nits },
+			{ "HardwareAccessibleMinNits", SWEET_BL_MIN_NITS }, { "HardwareAccessibleMaxNits", max_nits },
 			/* DSP-19: iOS 27.3 CoreBrightness reads user-accessible-max-nits and digital-dimming-min-nits
 			 * via CBIORegistryParser::loadFixedFloat:toDestination: (16.16 fixed-point, as in D421AP ADT). */
-			{ "user-accessible-max-nits", SWEET_BL_MAX_NITS << 16 },
+			{ "user-accessible-max-nits", max_nits << 16 },
 			{ "digital-dimming-min-nits", SWEET_BL_MIN_NITS << 16 },
-			{ "brightness-nits-cap", SWEET_BL_MAX_NITS },
-			{ "DisplayPanelLuminanceMin", SWEET_BL_MIN_NITS }, { "DisplayPanelLuminanceMid", SWEET_BL_MAX_NITS / 2 },
-			{ "DisplayPanelLuminanceMax", SWEET_BL_MAX_NITS },
-			{ "DisplayProductLuminanceMin", SWEET_BL_MIN_NITS }, { "DisplayProductLuminanceMid", SWEET_BL_MAX_NITS / 2 },
-			{ "DisplayProductLuminanceMax", SWEET_BL_MAX_NITS },
+			{ "brightness-nits-cap", max_nits },
+			{ "DisplayPanelLuminanceMin", SWEET_BL_MIN_NITS }, { "DisplayPanelLuminanceMid", max_nits / 2 },
+			{ "DisplayPanelLuminanceMax", max_nits },
+			{ "DisplayProductLuminanceMin", SWEET_BL_MIN_NITS }, { "DisplayProductLuminanceMid", max_nits / 2 },
+			{ "DisplayProductLuminanceMax", max_nits },
 		};
 		for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
 			setProperty(fixed[i].key, (unsigned long long)fixed[i].value, 32);
 		}
 		publishCalibration();   /* 1100 */
 		fNitsDone = true;
-		IOLog("SWEET BL: 0973 nits published: %u..%u nits (sweetnits=0: off)\n", SWEET_BL_MIN_NITS, SWEET_BL_MAX_NITS);
+		IOLog("SWEET BL: 0973 nits published: %u..%u nits (sweetnits=0: off)\n", SWEET_BL_MIN_NITS, max_nits);
 	}
 	setProperty("brightness-nits", (unsigned long long)nits, 32);
 }
@@ -1800,14 +1826,16 @@ AppleARMBacklight::publishCalibration(void)
 		return;
 	}
 #define SWEET_Q16(milli) ((unsigned long long)(((uint64_t)(milli) << 16) / 1000))
-	static const struct {
+	const uint32_t max_nits = sweet_bl_max_nits();
+	const uint32_t mid_milli = (max_nits == SWEET_BL_MAX_NITS) ? 155000u : (max_nits * 310u);
+	const struct {
 		const char *key;
 		uint32_t milli;         /* value x 1000 */
 	} cal[] = {
 		{ "current-for-max-backlight", 20000 }, { "current-for-mid-backlight", 6200 },
 		{ "hardware-max-current-limit", 25000 },
-		{ "lMaxProduct", SWEET_BL_MAX_NITS * 1000 }, { "lMidProduct", 155000 }, { "lMinProduct", SWEET_BL_MIN_NITS * 1000 },
-		{ "lMaxPanel", SWEET_BL_MAX_NITS * 1000 }, { "lMidPanel", 155000 }, { "lMinPanel", SWEET_BL_MIN_NITS * 1000 },
+		{ "lMaxProduct", max_nits * 1000 }, { "lMidProduct", mid_milli }, { "lMinProduct", SWEET_BL_MIN_NITS * 1000 },
+		{ "lMaxPanel", max_nits * 1000 }, { "lMidPanel", mid_milli }, { "lMinPanel", SWEET_BL_MIN_NITS * 1000 },
 	};
 	OSDictionary *d = OSDictionary::withCapacity(sizeof(cal) / sizeof(cal[0]));
 	if (d == NULL) {
@@ -1825,8 +1853,8 @@ AppleARMBacklight::publishCalibration(void)
 #undef SWEET_Q16
 	setProperty("backlight-calibration-parameters", d);
 	d->release();
-	IOLog("SWEET BL: 1101 backlight-calibration-parameters published (16.16): lMax/lMid/lMin Panel+Product %u/155/%u nits, "
-	    "current max/mid/limit 20/6.2/25 mA\n", SWEET_BL_MAX_NITS, SWEET_BL_MIN_NITS);
+	IOLog("SWEET BL: 1101 backlight-calibration-parameters published (16.16): lMax/lMid/lMin Panel+Product %u/%u/%u nits, "
+	    "current max/mid/limit 20/6.2/25 mA\n", max_nits, mid_milli / 1000u, SWEET_BL_MIN_NITS);
 }
 
 /* 1101: kern.sweet_bl_fix written (sweet_gpu.c): bit 8 takes effect now */
@@ -1839,11 +1867,11 @@ sweet_bl_fix_changed(void)
 	sweet_hid_als_fix_changed();
 }
 
-/* brightness-nits (16.16) -> panel level, the 500-nit scale 0906/0973 assume */
+/* brightness-nits (16.16) -> panel level, scaled to /backlight max-nit-value (500 nits on S6E3HC2) */
 static uint32_t
 sweet_bl_level_for_nits(uint64_t nits_q16)
 {
-	uint64_t max_q16 = (uint64_t)SWEET_BL_MAX_NITS << 16;
+	uint64_t max_q16 = (uint64_t)sweet_bl_max_nits() << 16;
 	if (nits_q16 == 0) {
 		return 0;
 	}

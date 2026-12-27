@@ -19,6 +19,8 @@
 #include <mach/mach_time.h>
 #include "sweet_spmi.h"
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
+#include "nami_tlmm.h"
 #include "nami_kpi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -28,11 +30,40 @@ extern uint32_t sweet_pm_idle_flags;
 void sweet_keys_init(void);
 
 static uint64_t keys_chnl_pa;
-#define KEYS_PON_RT      0x0810u
-#define KEYS_GPIO_SID    4u
-#define KEYS_GPIO_BASE   0xc400u
-#define KEYS_GPIO_RT     (KEYS_GPIO_BASE + 0x10u)
 #define KEYS_NO_APID     0xffffu
+
+/* Linux input key codes used in FDT PON & gpio-keys bindings */
+#define LINUX_KEY_VOLUMEDOWN 114u
+#define LINUX_KEY_VOLUMEUP   115u
+#define LINUX_KEY_POWER      116u
+
+/* FDT-discovered key topology (zero hardcoded board SIDs/bases/GPIOs) */
+static bool     keys_pon_present;
+static unsigned keys_pon_sid;
+static uint16_t keys_pon_base;
+static uint8_t  keys_kpdpwr_bit = 1u << 0;
+static uint8_t  keys_resin_bit  = 1u << 1;
+
+static bool     keys_volup_present;
+static bool     keys_volup_is_tlmm;
+static bool     keys_volup_active_low = true;
+static unsigned keys_volup_sid;
+static uint16_t keys_volup_base;
+static unsigned keys_volup_tlmm_pin;
+
+static bool     keys_usbin_present;
+static unsigned keys_usbin_sid;
+static uint16_t keys_usbin_base;
+
+static bool     keys_rtc_present;
+static unsigned keys_rtc_sid;
+static uint16_t keys_rtc_rw_base;
+static uint16_t keys_rtc_alarm_base;
+static uint8_t  keys_rtc_bit = 1u << 1;
+
+static uint32_t keys_pdc_pin = 1u;
+static bool     keys_pdc_pin_found;
+static uint32_t keys_ee = 0u;
 
 static vm_offset_t keys_core, keys_obs, keys_cnfg;
 static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
@@ -72,9 +103,8 @@ static uint16_t keys_find_apid(uint16_t ppid, uint32_t count);
  * keys_irq() only masks the line and wakes keys_thread, which does the SPMI work under the bus lock and unmasks.
  * Boot-arg sweetkeysirq (default 1); 0 = polling only, as before.
  */
-#define KEYS_PDC_PIN     1u
 #define KEYS_PDC_ENABLE  0x10u
-#define KEYS_PDC_CFG     (0x110u + 4u * KEYS_PDC_PIN)
+#define KEYS_PDC_CFG(p)  (0x110u + 4u * (p))
 #define KEYS_PDC_HIGH    4u              /* level, active high */
 static uint32_t keys_irq_intid;
 #define KEYS_ACC_ENABLE  0x100u
@@ -90,14 +120,15 @@ static struct keys_src {
 	const char     *name;
 	uint16_t        ppid;
 	uint8_t         bit;
+	bool            present;
 	uint16_t        apid;
 	vm_offset_t     ch;
 	bool            live;
 	uint32_t        hits;
 } keys_src[KSRC_COUNT] = {
-	[KSRC_PWR]   = { .name = "kpdpwr", .ppid = 0x008, .bit = 1u << 0, .apid = KEYS_NO_APID },
-	[KSRC_USBIN] = { .name = "usbin",  .ppid = 0x213, .bit = 1u << 4, .apid = KEYS_NO_APID },
-	[KSRC_RTC]   = { .name = "rtc",    .ppid = 0x061, .bit = 1u << 1, .apid = KEYS_NO_APID },
+	[KSRC_PWR]   = { .name = "kpdpwr", .ppid = 0, .bit = 1u << 0, .present = false, .apid = KEYS_NO_APID },
+	[KSRC_USBIN] = { .name = "usbin",  .ppid = 0, .bit = 1u << 4, .present = false, .apid = KEYS_NO_APID },
+	[KSRC_RTC]   = { .name = "rtc",    .ppid = 0, .bit = 1u << 1, .present = false, .apid = KEYS_NO_APID },
 };
 static vm_offset_t keys_intr, keys_pdc;
 static uint32_t keys_apids;
@@ -266,9 +297,12 @@ keys_irq_init(void)
 	}
 	for (int i = 0; i < KSRC_COUNT; ++i) {
 		struct keys_src *k = &keys_src[i];
+		if (!k->present) {
+			continue;
+		}
 		k->apid = keys_find_apid(k->ppid, keys_apids);
 		uint32_t owner = k->apid == KEYS_NO_APID ? 7u : (keys_rd(keys_cnfg, 0x700u + 4u * k->apid) & 7u);
-		if (owner == 0) {
+		if (owner == keys_ee) {
 			k->ch = ml_io_map((vm_offset_t)(keys_chnl_pa + 0x10000ULL * k->apid), 0x1000);
 		}
 		printf("SWEET KEYS: irq: %s apid %u owner %u rt/type/hi/lo %02x %02x %02x %02x latched %02x en %02x | arb en %x st %x\n",
@@ -276,23 +310,24 @@ keys_irq_init(void)
 		    keys_irq_rd(i, 0x13), keys_irq_rd(i, 0x18), keys_irq_rd(i, 0x15),
 		    k->ch ? keys_rd(k->ch, KEYS_ACC_ENABLE) : 0xeeu, k->ch ? keys_rd(k->ch, KEYS_IRQ_STATUS) : 0xeeu);
 	}
-	uint32_t cfg = keys_rd(keys_pdc, KEYS_PDC_CFG), en = keys_rd(keys_pdc, KEYS_PDC_ENABLE);
-	printf("SWEET KEYS: irq: pdc pin %u cfg %#x bank0 enable %#x\n", KEYS_PDC_PIN, cfg, en);
-	if (!keys_irq_want || !keys_src_arm(KSRC_PWR)) {
+	uint32_t cfg = keys_rd(keys_pdc, KEYS_PDC_CFG(keys_pdc_pin)), en = keys_rd(keys_pdc, KEYS_PDC_ENABLE);
+	printf("SWEET KEYS: irq: pdc pin %u cfg %#x bank0 enable %#x\n", keys_pdc_pin, cfg, en);
+	if (!keys_irq_want || !keys_src[KSRC_PWR].present || !keys_src_arm(KSRC_PWR)) {
 		printf("SWEET KEYS: irq: %s, polling only\n", keys_irq_want ? "KPDPWR did not arm" : "off (sweetkeysirq=0)");
 		return;
 	}
-	if (!nami_soc_irq(NAMI_IRQ_PMIC, &keys_irq_intid)) {
+	if (keys_irq_intid == 0 && !nami_soc_irq(NAMI_IRQ_PMIC, &keys_irq_intid)) {
 		printf("SWEET KEYS: missing pmic board IRQ, polling only\n");
 		return;
 	}
 	keys_src[KSRC_PWR].live = true;
-	keys_src[KSRC_USBIN].live = keys_src_arm(KSRC_USBIN);
-	keys_wr(keys_pdc, KEYS_PDC_CFG, (cfg & ~7u) | KEYS_PDC_HIGH);
-	keys_wr(keys_pdc, KEYS_PDC_ENABLE, en | (1u << KEYS_PDC_PIN));
+	keys_src[KSRC_USBIN].live = keys_src[KSRC_USBIN].present && keys_src_arm(KSRC_USBIN);
+	keys_wr(keys_pdc, KEYS_PDC_CFG(keys_pdc_pin), (cfg & ~7u) | KEYS_PDC_HIGH);
+	keys_wr(keys_pdc, KEYS_PDC_ENABLE, en | (1u << keys_pdc_pin));
 	keys_irq_live = sweet_spi_attach(keys_irq_intid, false, keys_irq, NULL);
 	printf("SWEET KEYS: irq: %s intid %u, usbin %d, pdc cfg %#x enable %#x\n", keys_irq_live ? "live" : "NO SPI",
-	    keys_irq_intid, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG), keys_rd(keys_pdc, KEYS_PDC_ENABLE));
+	    keys_irq_intid, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG(keys_pdc_pin)),
+	    keys_rd(keys_pdc, KEYS_PDC_ENABLE));
 }
 
 /*
@@ -325,16 +360,21 @@ keys_test_run(int req)
 		    latched, st, flag, keys_irq_rd(p, 0x11), keys_irq_rd(p, 0x12), keys_irq_rd(p, 0x13));
 		return;
 	}
-	uint16_t rtc = keys_find_apid(0x060, keys_apids);
+	if (!keys_rtc_present) {
+		printf("SWEET KEYS: test: no RTC in FDT\n");
+		return;
+	}
+	uint16_t rtc_ppid = (uint16_t)((keys_rtc_sid << 8) | (keys_rtc_rw_base >> 8));
+	uint16_t rtc = keys_find_apid(rtc_ppid, keys_apids);
 	uint8_t b[4] = {0}, first = 0;
-	if (!keys_src[KSRC_RTC].ch || !keys_read(rtc, 0x6048, &first)) {
+	if (!keys_src[KSRC_RTC].ch || !keys_read(rtc, (uint16_t)(keys_rtc_rw_base + 0x48u), &first)) {
 		printf("SWEET KEYS: test: no RTC\n");
 		return;
 	}
 	uint64_t tick = nami_kpi_hwclock(), last = tick, close = 0;
 	nanoseconds_to_absolutetime(5 * NSEC_PER_MSEC, &close);
 	for (int i = 0; i < 2500; ++i) {        /* a second tick seen within 5 ms (no sleep in between): when the alarm is due */
-		(void)keys_read(rtc, 0x6048, &b[0]);
+		(void)keys_read(rtc, (uint16_t)(keys_rtc_rw_base + 0x48u), &b[0]);
 		tick = nami_kpi_hwclock();
 		if (b[0] != first && tick - last < close) {
 			break;
@@ -343,9 +383,9 @@ keys_test_run(int req)
 		last = tick;
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	(void)keys_read(rtc, 0x6049, &b[1]);
-	(void)keys_read(rtc, 0x604a, &b[2]);
-	(void)keys_read(rtc, 0x604b, &b[3]);
+	(void)keys_read(rtc, (uint16_t)(keys_rtc_rw_base + 0x49u), &b[1]);
+	(void)keys_read(rtc, (uint16_t)(keys_rtc_rw_base + 0x4au), &b[2]);
+	(void)keys_read(rtc, (uint16_t)(keys_rtc_rw_base + 0x4bu), &b[3]);
 	uint32_t at = (b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24) + (uint32_t)req;
 	keys_rtc_disarm();
 	bool ok = true;
@@ -441,7 +481,7 @@ sysctl_sweet_keys_stats SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_input, OID_AUTO, keys_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_keys_stats,
     "A", "PWR-20: PMIC interrupt counters; missed_taps = presses seen only by the latch");
 
-/* PWR-09: lock-free SPMI observer read of PM8150 PON KPDPWR while AP sleeps on CPU0. */
+/* PWR-09: lock-free SPMI observer read of PON KPDPWR while AP sleeps on CPU0. */
 bool sweet_keys_power_pressed_nosleep(void);
 bool
 sweet_keys_power_pressed_nosleep(void)
@@ -451,7 +491,7 @@ sweet_keys_power_pressed_nosleep(void)
 		return false;
 	}
 	uint32_t off = 0x80u * keys_pon_apid;
-	uint32_t cmd = (1u << 27) | ((uint32_t)(KEYS_PON_RT & 0xffu) << 4);
+	uint32_t cmd = (1u << 27) | ((uint32_t)((keys_pon_base + 0x10u) & 0xffu) << 4);
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(keys_obs + off) = cmd;
 	__asm__ volatile("dsb osh" ::: "memory");
@@ -460,7 +500,7 @@ sweet_keys_power_pressed_nosleep(void)
 		if (st & 1u) {
 			if (!(st & 0x0eu)) {
 				uint8_t pon = (uint8_t)keys_rd(keys_obs, off + 0x18u);
-				return (pon & 1u) != 0;
+				return (pon & keys_kpdpwr_bit) != 0;
 			}
 			return false;
 		}
@@ -611,10 +651,19 @@ keys_thread(void *arg, wait_result_t result)
 			keys_power_down = false;
 			sweet_hid_key(0, 0);
 		}
-		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
-		bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
-		int now[3] = {!!(pon & 1u), !(gpio & 1u), !!(pon & 2u)};
-		if (!pok || !gok) {
+		bool pok = keys_pon_present && keys_read(keys_pon_apid, (uint16_t)(keys_pon_base + 0x10u), &pon);
+		bool gok = false;
+		if (keys_volup_present) {
+			if (keys_volup_is_tlmm) {
+				gpio = (uint8_t)nami_gpio_read(keys_volup_tlmm_pin);
+				gok = true;
+			} else {
+				gok = keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x10u), &gpio);
+			}
+		}
+		int volup_down = keys_volup_active_low ? !(gpio & 1u) : !!(gpio & 1u);
+		int now[3] = { !!(pon & keys_kpdpwr_bit), volup_down, !!(pon & keys_resin_bit) };
+		if ((keys_pon_present && !pok) || (keys_volup_present && !gok)) {
 			if ((errors++ % 250u) == 0) {
 				printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
 				    pok, gok, keys_last_status);
@@ -623,18 +672,19 @@ keys_thread(void *arg, wait_result_t result)
 			errors = 0;
 		}
 		/* 1062: a change only if the read is confirmed (keys_still) */
-		bool pchg = pok && (now[0] != state[0] || now[2] != state[2]), gchg = gok && now[1] != state[1];
+		bool pchg = pok && (now[0] != state[0] || now[2] != state[2]);
+		bool gchg = gok && !keys_volup_is_tlmm && now[1] != state[1];
 		uint8_t t, s, again;
-		if (pchg && !keys_still(keys_pon_apid, 0x0800u, KEYS_PON_RT, keys_pon_id, keys_pon_type, keys_pon_sub,
-		    pon, &t, &s, &again)) {
+		if (pchg && !keys_still(keys_pon_apid, keys_pon_base, (uint16_t)(keys_pon_base + 0x10u),
+		    keys_pon_id, keys_pon_type, keys_pon_sub, pon, &t, &s, &again)) {
 			if (keys_dropped++ < 40) {
 				printf("SWEET KEYS: pon read %#x dropped: type %#x/%#x subtype %#x/%#x again %#x\n",
 				    pon, t, keys_pon_type, s, keys_pon_sub, again);
 			}
 			pok = false;
 		}
-		if (gchg && !keys_still(keys_gpio_apid, KEYS_GPIO_BASE, KEYS_GPIO_RT, keys_gpio_id, keys_gpio_type,
-		    keys_gpio_sub, gpio, &t, &s, &again)) {
+		if (gchg && !keys_still(keys_gpio_apid, keys_volup_base, (uint16_t)(keys_volup_base + 0x10u),
+		    keys_gpio_id, keys_gpio_type, keys_gpio_sub, gpio, &t, &s, &again)) {
 			if (keys_dropped++ < 40) {
 				printf("SWEET KEYS: volup read %#x dropped: type %#x/%#x subtype %#x/%#x again %#x\n",
 				    gpio, t, keys_gpio_type, s, keys_gpio_sub, again);
@@ -659,7 +709,7 @@ keys_thread(void *arg, wait_result_t result)
 				if (k == 0) {
 					keys_power_down = state[k] != 0;
 				}
-				printf("SWEET KEYS: key=%d down=%d pon=%#x volup:c110=%#x\n",
+				printf("SWEET KEYS: key=%d down=%d pon=%#x volup=%#x\n",
 				    k, state[k], pon, gpio);
 				if (k == 0 && state[k]) {
 					keys_note_press();
@@ -670,6 +720,177 @@ keys_thread(void *arg, wait_result_t result)
 		__atomic_store_n(&keys_busy, 0u, __ATOMIC_RELEASE);
 		keys_wait(state[0] || state[1] || state[2]);
 	}
+}
+
+static bool
+keys_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+{
+	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
+		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
+			uint32_t sid = 0;
+			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
+				*out_sid = sid;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+keys_probe_fdt(void)
+{
+	if (!nami_fdt_available()) {
+		printf("SWEET KEYS: no live FDT, skipping\n");
+		return false;
+	}
+
+	/* 1. PON block (qcom,qpnp-power-on on downstream Android DT; qcom,pm8916-pon upstream). */
+	nami_fdt_node_t pon = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-power-on");
+	if (pon == NAMI_FDT_NODE_INVALID) {
+		pon = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pm8916-pon");
+	}
+	if (pon != NAMI_FDT_NODE_INVALID) {
+		unsigned sid = 0;
+		uint32_t base = 0;
+		if (keys_fdt_pmic_sid(pon, &sid) &&
+		    nami_fdt_get_u32_index(pon, "reg", 0, &base) && base <= 0xff00u) {
+			keys_pon_present = true;
+			keys_pon_sid = sid;
+			keys_pon_base = (uint16_t)base;
+			keys_src[KSRC_PWR].present = true;
+			keys_src[KSRC_PWR].ppid = (uint16_t)((sid << 8) | (base >> 8));
+			keys_src[KSRC_PWR].bit = keys_kpdpwr_bit;
+			for (nami_fdt_node_t ch = nami_fdt_first_child(pon); ch != NAMI_FDT_NODE_INVALID;
+			    ch = nami_fdt_next_sibling(ch)) {
+				uint32_t code = 0, ptype = 0;
+				if (!nami_fdt_get_u32(ch, "linux,code", &code) ||
+				    !nami_fdt_get_u32(ch, "qcom,pon-type", &ptype)) {
+					continue;
+				}
+				if (code == LINUX_KEY_POWER && ptype < 8u) {
+					keys_kpdpwr_bit = (uint8_t)(1u << ptype);
+					keys_src[KSRC_PWR].bit = keys_kpdpwr_bit;
+				} else if (code == LINUX_KEY_VOLUMEDOWN && ptype < 8u) {
+					keys_resin_bit = (uint8_t)(1u << ptype);
+				}
+			}
+		}
+	}
+
+	/* 2. gpio-keys (volume-up on either PMIC qcom,spmi-gpio or TLMM GPIO). */
+	nami_fdt_node_t gk = NAMI_FDT_NODE_INVALID;
+	while ((gk = nami_fdt_next_node(gk, NULL)) != NAMI_FDT_NODE_INVALID &&
+	    !keys_volup_present) {
+		if (!nami_fdt_node_enabled(gk) || !nami_fdt_node_is_compatible(gk, "gpio-keys")) {
+			continue;
+		}
+		for (nami_fdt_node_t ch = nami_fdt_first_child(gk); ch != NAMI_FDT_NODE_INVALID;
+		    ch = nami_fdt_next_sibling(ch)) {
+			if (!nami_fdt_node_enabled(ch)) {
+				continue;
+			}
+			uint32_t code = 0;
+			if (!nami_fdt_get_u32(ch, "linux,code", &code) || code != LINUX_KEY_VOLUMEUP) {
+				continue;
+			}
+			nami_fdt_node_t ctrl = NAMI_FDT_NODE_INVALID;
+			uint32_t pin = 0, flags = 0;
+			if (!nami_fdt_get_gpio(ch, "gpios", 0, &ctrl, &pin, &flags)) {
+				continue;
+			}
+			keys_volup_active_low = (flags & 1u) != 0;
+			if (ctrl != NAMI_FDT_NODE_INVALID &&
+			    nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
+				unsigned sid = 0;
+				uint32_t base = 0;
+				if (keys_fdt_pmic_sid(ctrl, &sid) &&
+				    nami_fdt_get_u32_index(ctrl, "reg", 0, &base) && pin >= 1u) {
+					keys_volup_present = true;
+					keys_volup_is_tlmm = false;
+					keys_volup_sid = sid;
+					keys_volup_base = (uint16_t)(base + (pin - 1u) * 0x100u);
+					break;
+				}
+			} else {
+				keys_volup_present = true;
+				keys_volup_is_tlmm = true;
+				keys_volup_tlmm_pin = pin;
+				break;
+			}
+		}
+	}
+
+	if (!keys_pon_present && !keys_volup_present) {
+		printf("SWEET KEYS: no PON or gpio-keys in FDT, skipping\n");
+		return false;
+	}
+
+	/* 3. Optional USBIN wake source from qcom,qpnp-smb5 -> qcom,usb@*. */
+	nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
+	if (smb != NAMI_FDT_NODE_INVALID) {
+		unsigned sid = 0;
+		if (keys_fdt_pmic_sid(smb, &sid)) {
+			for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
+			    ch = nami_fdt_next_sibling(ch)) {
+				uint32_t ubase = 0;
+				if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@") &&
+				    nami_fdt_get_u32_index(ch, "reg", 0, &ubase) && ubase <= 0xff00u) {
+					keys_usbin_present = true;
+					keys_usbin_sid = sid;
+					keys_usbin_base = (uint16_t)ubase;
+					keys_src[KSRC_USBIN].present = true;
+					keys_src[KSRC_USBIN].ppid = (uint16_t)((sid << 8) | (ubase >> 8));
+					keys_src[KSRC_USBIN].bit = 1u << 4;
+					break;
+				}
+			}
+		}
+	}
+
+	/* 4. Optional RTC wake/test source from qcom,pm8941-rtc. */
+	nami_fdt_node_t rtc = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pm8941-rtc");
+	if (rtc != NAMI_FDT_NODE_INVALID) {
+		uint32_t isid = 0, iperiph = 0, ibit = 0;
+		if (nami_fdt_get_u32_index(rtc, "interrupts", 0, &isid) &&
+		    nami_fdt_get_u32_index(rtc, "interrupts", 1, &iperiph) &&
+		    nami_fdt_get_u32_index(rtc, "interrupts", 2, &ibit) &&
+		    isid <= 15u && iperiph >= 1u && iperiph <= 0xffu && ibit < 8u) {
+			keys_rtc_present = true;
+			keys_rtc_sid = isid;
+			keys_rtc_alarm_base = (uint16_t)(iperiph << 8);
+			keys_rtc_rw_base = (uint16_t)((iperiph - 1u) << 8);
+			keys_rtc_bit = (uint8_t)(1u << ibit);
+			keys_src[KSRC_RTC].present = true;
+			keys_src[KSRC_RTC].ppid = (uint16_t)((isid << 8) | iperiph);
+			keys_src[KSRC_RTC].bit = keys_rtc_bit;
+		}
+	}
+
+	/* 5. SPMI arbiter EE, PDC pin, and GIC INTID from qcom,spmi-pmic-arb. */
+	nami_fdt_node_t arb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,spmi-pmic-arb");
+	if (arb != NAMI_FDT_NODE_INVALID) {
+		(void)nami_fdt_get_u32(arb, "qcom,ee", &keys_ee);
+		uint32_t pdc_pin = 0;
+		if (nami_fdt_get_u32_index(arb, "interrupts-extended", 1, &pdc_pin) && pdc_pin < 128u) {
+			keys_pdc_pin = pdc_pin;
+			keys_pdc_pin_found = true;
+		}
+		(void)nami_fdt_get_irq(arb, 0, &keys_irq_intid);
+	}
+
+	printf("SWEET KEYS: FDT bound pon=%s(%u:%#x) volup=%s",
+	    keys_pon_present ? "ok" : "none", keys_pon_sid, keys_pon_base,
+	    !keys_volup_present ? "none" : keys_volup_is_tlmm ? "tlmm" : "spmi");
+	if (keys_volup_present && keys_volup_is_tlmm) {
+		printf("(gpio%u,%s)", keys_volup_tlmm_pin, keys_volup_active_low ? "low" : "high");
+	} else if (keys_volup_present) {
+		printf("(%u:%#x,%s)", keys_volup_sid, keys_volup_base, keys_volup_active_low ? "low" : "high");
+	}
+	printf(" usbin=%s rtc=%s pdc_pin=%u irq=%u\n",
+	    keys_usbin_present ? "ok" : "none", keys_rtc_present ? "ok" : "none",
+	    keys_pdc_pin, keys_irq_intid);
+	return true;
 }
 
 void
@@ -687,67 +908,106 @@ sweet_keys_init(void)
 		printf("SWEET KEYS: disabled (sweetkeys=0)\n");
 		return;
 	}
+	if (!keys_probe_fdt()) {
+		return;
+	}
+	if (keys_pon_present) {
+		(void)nami_spmi_register_range(keys_pon_sid, keys_pon_base, keys_pon_base | 0xffu,
+		    NAMI_SPMI_PERM_READ);
+	}
+	if (keys_volup_present && !keys_volup_is_tlmm) {
+		(void)nami_spmi_register_range(keys_volup_sid, keys_volup_base, keys_volup_base | 0xffu,
+		    NAMI_SPMI_PERM_READ);
+	}
+	if (keys_usbin_present) {
+		(void)nami_spmi_register_range(keys_usbin_sid, keys_usbin_base, keys_usbin_base | 0xffu,
+		    NAMI_SPMI_PERM_READ);
+	}
+	if (keys_rtc_present) {
+		(void)nami_spmi_register_range(keys_rtc_sid, keys_rtc_alarm_base, keys_rtc_alarm_base | 0xffu,
+		    NAMI_SPMI_PERM_READ);
+	}
+	if (keys_volup_present && keys_volup_is_tlmm) {
+		if (!nami_tlmm_pin_ready(keys_volup_tlmm_pin)) {
+			printf("SWEET KEYS: TLMM volup gpio%u unavailable\n", keys_volup_tlmm_pin);
+			keys_volup_present = false;
+		}
+	}
 	uint64_t core_pa = 0, cnfg_pa = 0, obs_pa = 0;
-	(void)nami_spmi_register_range(0u, 0x0800u, 0x08ffu, NAMI_SPMI_PERM_READ);
-	(void)nami_spmi_register_range(KEYS_GPIO_SID, KEYS_GPIO_BASE, KEYS_GPIO_BASE | 0xffu, NAMI_SPMI_PERM_READ);
-	(void)nami_spmi_register_range(2u, 0x1300u, 0x13ffu, NAMI_SPMI_PERM_READ);
-	(void)nami_spmi_register_range(0u, 0x6100u, 0x61ffu, NAMI_SPMI_PERM_READ);
-	if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
-	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
-	    !nami_soc_pa(NAMI_PA_SPMI_OBS, &obs_pa)) {
-		printf("SWEET KEYS: missing spmi board address, skipping\n");
-		return;
+	if (keys_pon_present || (keys_volup_present && !keys_volup_is_tlmm)) {
+		if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
+		    !nami_soc_pa(NAMI_PA_SPMI_OBS, &obs_pa)) {
+			printf("SWEET KEYS: missing spmi board address, skipping\n");
+			return;
+		}
+		keys_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
+		keys_cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
+		keys_obs = ml_io_map((vm_offset_t)obs_pa, 0x10000);
+		if (!keys_core || !keys_cnfg || !keys_obs) {
+			printf("SWEET KEYS: MMIO mapping failed\n");
+			return;
+		}
+		keys_version = keys_rd(keys_core, 0);
+		uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
+		if (keys_version < 0x50000000u || keys_version >= 0x70000000u ||
+		    count == 0 || count > 512) {
+			printf("SWEET KEYS: unsupported arbiter version=%#x apids=%u\n",
+			    keys_version, count);
+			return;
+		}
+		if (keys_pon_present) {
+			keys_pon_apid = keys_find_apid((uint16_t)((keys_pon_sid << 8) | (keys_pon_base >> 8)), count);
+		}
+		if (keys_volup_present && !keys_volup_is_tlmm) {
+			keys_gpio_apid = keys_find_apid((uint16_t)((keys_volup_sid << 8) | (keys_volup_base >> 8)), count);
+		}
+		uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
+		bool pok = keys_pon_present && keys_read(keys_pon_apid, (uint16_t)(keys_pon_base + 0x10u), &pon);
+		bool gok = false, mok = false, eok = false, sok = false;
+		if (keys_volup_present && !keys_volup_is_tlmm) {
+			gok = keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x10u), &gpio);
+			mok = keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x40u), &mode);
+			eok = keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x46u), &en);
+			sok = keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x05u), &subtype);
+		}
+		printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u volup-apid=%u pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
+		    keys_version, count, keys_pon_apid, keys_gpio_apid,
+		    pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);
+		/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
+		if (keys_volup_present && !keys_volup_is_tlmm) {
+			unsigned dir = subtype >= 0x10u && subtype <= 0x13u ?
+			    mode & 3u : (mode >> 4) & 7u;
+			if (!eok || !mok || !sok || !(en & 0x80u) || (dir != 0 && dir != 2)) {
+				printf("SWEET KEYS: volup PMIC GPIO not confirmed enabled as input; volume-up withheld, PMIC unchanged\n");
+				keys_gpio_apid = KEYS_NO_APID;
+				keys_volup_present = false;
+			}
+		}
+		if (!pok && !gok && !keys_volup_is_tlmm) {
+			printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
+		}
+		/* 1062: the identity a later key change is checked against (two equal reads each) */
+		uint8_t t2 = 0, s2 = 0;
+		keys_pon_id = keys_pon_present &&
+		    keys_read(keys_pon_apid, (uint16_t)(keys_pon_base + 0x04u), &keys_pon_type) &&
+		    keys_read(keys_pon_apid, (uint16_t)(keys_pon_base + 0x05u), &keys_pon_sub) &&
+		    keys_read(keys_pon_apid, (uint16_t)(keys_pon_base + 0x04u), &t2) &&
+		    keys_read(keys_pon_apid, (uint16_t)(keys_pon_base + 0x05u), &s2) &&
+		    t2 == keys_pon_type && s2 == keys_pon_sub;
+		keys_gpio_id = keys_volup_present && !keys_volup_is_tlmm && keys_gpio_apid != KEYS_NO_APID &&
+		    keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x04u), &keys_gpio_type) &&
+		    keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x05u), &keys_gpio_sub) &&
+		    keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x04u), &t2) &&
+		    keys_read(keys_gpio_apid, (uint16_t)(keys_volup_base + 0x05u), &s2) &&
+		    t2 == keys_gpio_type && s2 == keys_gpio_sub && keys_gpio_type == 0x10;
+		printf("SWEET KEYS: check %s: pon type %#x subtype %#x%s, volup type %#x subtype %#x%s\n",
+		    keys_check ? "on" : "off",
+		    keys_pon_type, keys_pon_sub, keys_pon_id ? "" : " (unconfirmed)",
+		    keys_gpio_type, keys_gpio_sub, keys_gpio_id ? "" : " (unconfirmed)");
+		keys_apids = count;
+		keys_irq_init();
 	}
-	keys_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
-	keys_cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
-	keys_obs = ml_io_map((vm_offset_t)obs_pa, 0x10000);
-	if (!keys_core || !keys_cnfg || !keys_obs) {
-		printf("SWEET KEYS: MMIO mapping failed\n");
-		return;
-	}
-	keys_version = keys_rd(keys_core, 0);
-	uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
-	if (keys_version < 0x50000000u || keys_version >= 0x70000000u ||
-	    count == 0 || count > 512) {
-		printf("SWEET KEYS: unsupported arbiter version=%#x apids=%u\n",
-		    keys_version, count);
-		return;
-	}
-	keys_pon_apid = keys_find_apid(0x008, count);
-	keys_gpio_apid = keys_find_apid((KEYS_GPIO_SID << 8) | (KEYS_GPIO_BASE >> 8), count);
-	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
-	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
-	bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
-	bool mok = keys_read(keys_gpio_apid, KEYS_GPIO_BASE + 0x40u, &mode);
-	bool eok = keys_read(keys_gpio_apid, KEYS_GPIO_BASE + 0x46u, &en);
-	bool sok = keys_read(keys_gpio_apid, KEYS_GPIO_BASE + 0x05u, &subtype);
-	printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u volup-apid=%u pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
-	    keys_version, count, keys_pon_apid, keys_gpio_apid,
-	    pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);
-	/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
-	unsigned dir = subtype >= 0x10u && subtype <= 0x13u ?
-	    mode & 3u : (mode >> 4) & 7u;
-	if (!eok || !mok || !sok || !(en & 0x80u) || (dir != 0 && dir != 2)) {
-		printf("SWEET KEYS: GPIO6 not confirmed enabled as input; volume-up withheld, PMIC unchanged\n");
-		keys_gpio_apid = KEYS_NO_APID;
-	}
-	if (!pok && !gok) {
-		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
-	}
-	/* 1062: the identity a later key change is checked against (two equal reads each) */
-	uint8_t t2 = 0, s2 = 0;
-	keys_pon_id = keys_read(keys_pon_apid, 0x0804u, &keys_pon_type) && keys_read(keys_pon_apid, 0x0805u, &keys_pon_sub) &&
-	    keys_read(keys_pon_apid, 0x0804u, &t2) && keys_read(keys_pon_apid, 0x0805u, &s2) &&
-	    t2 == keys_pon_type && s2 == keys_pon_sub;
-	keys_gpio_id = keys_gpio_apid != KEYS_NO_APID && keys_read(keys_gpio_apid, KEYS_GPIO_BASE + 0x04u, &keys_gpio_type) &&
-	    keys_read(keys_gpio_apid, KEYS_GPIO_BASE + 0x05u, &keys_gpio_sub) &&
-	    keys_read(keys_gpio_apid, KEYS_GPIO_BASE + 0x04u, &t2) && keys_read(keys_gpio_apid, KEYS_GPIO_BASE + 0x05u, &s2) &&
-	    t2 == keys_gpio_type && s2 == keys_gpio_sub && keys_gpio_type == 0x10;
-	printf("SWEET KEYS: check %s: pon type %#x subtype %#x%s, volup type %#x subtype %#x%s\n", keys_check ? "on" : "off",
-	    keys_pon_type, keys_pon_sub, keys_pon_id ? "" : " (unconfirmed)", keys_gpio_type, keys_gpio_sub,
-	    keys_gpio_id ? "" : " (unconfirmed)");
-	keys_apids = count;
-	keys_irq_init();
 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
 	if (kr == KERN_SUCCESS) {
 		thread_deallocate(thread);

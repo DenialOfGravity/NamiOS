@@ -24,19 +24,17 @@
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include "SweetBatteryModel.h"
 #include "SweetBatteryPack.h"
-/* redfin: QG fuel gauge (0x4800) and charger (0x1000) are on PM7250B, SID 2
- * (pm7250b.dtsi qcom,qgauge@4800); sunfish had them on PM6150 SID 0. */
-#define BATT_SID 2
 
-/* redfin (0966): 4000 mAh cell, poll every 5 s */
-static const unsigned kCapacityMah = 4000;
+/* Poll every 5 s; cell capacity & OCV/ESR tables come from /chosen/nami-board/battery-profile (SYS-17). */
 static const unsigned kPollMs = 5000;
 
-/* core/nami_pmic.h & core/nami_battery.h (registered early by sweet_spmi / sweet_charger) */
+/* core/nami_fdt.h, core/nami_pmic.h & core/nami_battery.h (registered early by sweet_spmi / sweet_charger) */
+#include "nami_fdt.h"
 #include "nami_pmic.h"
 #include "nami_battery.h"
 extern "C" int sweet_rtc_seconds(uint32_t *secs);       /* SweetPlatformExpert.cpp: PM8150 RTC, runs while off */
@@ -59,6 +57,19 @@ private:
 	IOTimerEventSource *fTimer;
 	AppleSmartBatteryPack *fPack;
 	bool fTimerAdded, fRunning, fReal;
+	/* FDT-discovered SPMI SIDs and peripheral bases (qcom,qpnp-qg + qcom,qpnp-smb5). */
+	unsigned fBattSid;
+	unsigned fQgBase;
+	unsigned fSdamBase;
+	unsigned fSaveBase;
+	unsigned fChgSid;
+	unsigned fChgrBase;
+	unsigned fDcdcBase;
+	unsigned fUsbBase;
+	bool     fHasChg;
+	bool     fHasAdc;
+	unsigned fAdcSid;
+	unsigned fAdcBase;
 	int fLastMode;
 	unsigned fPolls;
 	int fShown;             /* % shown to iOS, -1 until the first reading */
@@ -78,6 +89,7 @@ private:
 	uint32_t fFullCount;
 	int fTempC10;
 	bool fTempReal;
+	unsigned fDesignCapMah;         /* cell design capacity from /chosen/nami-board/battery-profile */
 	unsigned fNominalCapMah;        /* Android's learned capacity, or the design capacity */
 	unsigned fCycleCount;
 	bool fHealthKnown;
@@ -106,10 +118,11 @@ private:
 	int ringMean(unsigned fifo, unsigned entries, int *ua);
 	int rawToUa(int64_t raw) const;
 	void sampleQg(uint64_t ms, int *meanMa, int *meanMv);
+	bool probeFdt(void);
+	bool readWord(unsigned address, uint16_t *value);
 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
 	static IOReturn kicked(OSObject *owner, void *, void *, void *, void *);
-	static bool readWord(unsigned address, uint16_t *value);
 public:
 	void kick(void);
 };
@@ -130,6 +143,10 @@ NamiBattery::init(OSDictionary *dictionary)
 	fTimer = NULL;
 	fPack = NULL;
 	fTimerAdded = fRunning = fReal = false;
+	fBattSid = fQgBase = fSdamBase = fSaveBase = 0;
+	fChgSid = fChgrBase = fDcdcBase = fUsbBase = 0;
+	fHasChg = fHasAdc = false;
+	fAdcSid = fAdcBase = 0;
 	if (dictionary) {
 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
 		if (!it) {
@@ -155,7 +172,10 @@ NamiBattery::init(OSDictionary *dictionary)
 	fPolar.reset();
 	fZeroUa = 15000;        /* measured on this phone in the terminated state, 13..24 mA; refined there */
 	fTempC10 = 2500;
-	fNominalCapMah = kCapacityMah;
+	const struct nami_battery_profile *bp = nami_board_battery_profile();
+	sweetbatt::setProfile(bp);
+	fDesignCapMah = sweetbatt::designCapacityMah();
+	fNominalCapMah = fDesignCapMah;
 	fSavedSoc = fAnchorSoc = -1;
 	return true;
 }
@@ -207,7 +227,7 @@ NamiBattery::publish(int percent, unsigned mv, int ma, int instantMa, bool exter
 	if (healthMah()) {
 		putNumber("NominalChargeCapacity", healthMah());
 	}
-	putNumber("DesignCapacity", kCapacityMah);
+	putNumber("DesignCapacity", fDesignCapMah);
 	putNumber("InstantAmperage", (UInt32)instantMa);
 	putNumber("Temperature", (UInt32)fTempC10);     /* centi-degrees C */
 	putBool("SweetBatteryHardwareSampleValid", measured);
@@ -274,7 +294,7 @@ NamiBattery::publish(int percent, unsigned mv, int ma, int instantMa, bool exter
 		legacy->release();
 	}
 	if (fPack && measured) {
-		const SweetPackData data = { percent, (int)mv, ma, instantMa, fTempC10, rawMah, kCapacityMah, healthMah(),
+		const SweetPackData data = { percent, (int)mv, ma, instantMa, fTempC10, rawMah, fDesignCapMah, healthMah(),
 			fHealthKnown ? (int)fCycleCount : -1, full, fTempReal };
 		fPack->update(data);
 	}
@@ -297,8 +317,8 @@ NamiBattery::readWord(unsigned address, uint16_t *value)
 	uint16_t previous = 0;
 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
 		uint8_t lo, hi;
-		if (nami_pmic_read(BATT_SID, address, &lo) ||
-		    nami_pmic_read(BATT_SID, address + 1, &hi)) {
+		if (nami_pmic_read(fBattSid, address, &lo) ||
+		    nami_pmic_read(fBattSid, address + 1, &hi)) {
 			return false;
 		}
 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
@@ -327,11 +347,12 @@ NamiBattery::readGauge(unsigned *fifo, unsigned *n, int64_t *sumI, int64_t *sumV
 {
 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
 		uint8_t f0, f1, b[8], n0;
-		bool ok = !nami_pmic_read(BATT_SID, 0x480a, &f0) && !nami_pmic_read(BATT_SID, 0x488e, &n0);
+		bool ok = !nami_pmic_read(fBattSid, fQgBase + 0x0au, &f0) &&
+		    !nami_pmic_read(fBattSid, fQgBase + 0x8eu, &n0);
 		for (unsigned i = 0; ok && i < 8; ++i) {
-			ok = !nami_pmic_read(BATT_SID, 0x4888 + i, &b[i]);
+			ok = !nami_pmic_read(fBattSid, fQgBase + 0x88u + i, &b[i]);
 		}
-		if (!ok || nami_pmic_read(BATT_SID, 0x480a, &f1)) {
+		if (!ok || nami_pmic_read(fBattSid, fQgBase + 0x0au, &f1)) {
 			return false;
 		}
 		if (f0 != f1 || n0 != b[6]) {
@@ -356,7 +377,7 @@ NamiBattery::ringMean(unsigned fifo, unsigned entries, int *ua)
 	for (unsigned i = 0; i < entries && i < 8; ++i) {
 		uint16_t raw;
 		unsigned slot = (fifo + 15u - i) % 8u;
-		if (readWord(0x48a0 + slot * 2, &raw) && raw != 0x8000) {
+		if (readWord(fQgBase + 0xa0u + slot * 2u, &raw) && raw != 0x8000) {
 			sum += (int16_t)raw;
 			used++;
 		}
@@ -408,28 +429,31 @@ NamiBattery::sampleQg(uint64_t ms, int *meanMa, int *meanMv)
 void
 NamiBattery::readSdamHealth(void)
 {
+	if (fSdamBase == 0) {
+		return;
+	}
 	uint8_t valid = 0, b[18], live[18];
 	for (unsigned i = 0; i < sizeof(live); ++i) {
 		live[i] = 0;
-		(void)nami_pmic_read(BATT_SID, 0xb146 + i, &live[i]);
+		(void)nami_pmic_read(fBattSid, fSdamBase + 0x46u + i, &live[i]);
 	}
 	fAndroidSig = sweetbatt::crc8(live, sizeof(live), 0xff);
 	valid = live[0];
 	for (unsigned i = 0; i < sizeof(b); ++i) {
-		if (nami_pmic_read(BATT_SID, 0xb158 + i, &b[i])) {
+		if (nami_pmic_read(fBattSid, fSdamBase + 0x58u + i, &b[i])) {
 			return;
 		}
 	}
 	if (valid != 1) {
 		return;
 	}
-	/* 0xb168: learned capacity, mAh */
+	/* SDAM+0x68: learned capacity, mAh */
 	unsigned learned = b[16] | ((unsigned)b[17] << 8);
 	if (learned >= 2000 && learned <= 4500) {
 		fNominalCapMah = fLearnedCapMah = learned;
 	}
 	/*
-	 * 0xb158..0xb167: 8 buckets, one per 12.5 % of charge. google_bms.c counts each rise of 1 % in its bucket, and
+	 * SDAM+0x58..0x67: 8 buckets, one per 12.5 % of charge. google_bms.c counts each rise of 1 % in its bucket, and
 	 * the cycle count is the sum / 100: 0xffff = never written.
 	 */
 	unsigned sum = 0;
@@ -445,11 +469,14 @@ NamiBattery::readSdamHealth(void)
 }
 
 /* Our record, two copies written in turn, so a reset in the middle of a write leaves the other one. */
-static const unsigned kSaveBase = 0xb1a5, kSaveLen = sweetbatt::kRecordLen;
+static const unsigned kSaveLen = sweetbatt::kRecordLen;
 
 void
 NamiBattery::save(bool force)
 {
+	if (fSaveBase == 0) {
+		return;
+	}
 	int soc = fGauge.soc();
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_continuous_time() - fSavedTime, &ns);
@@ -464,9 +491,9 @@ NamiBattery::save(bool force)
 		fSaveSeq, fAndroidSig };
 	uint8_t rec[kSaveLen];
 	sweetbatt::recordPack(&record, rec);
-	unsigned base = kSaveBase + (fSaveSeq & 1) * kSaveLen;
+	unsigned base = fSaveBase + (fSaveSeq & 1) * kSaveLen;
 	for (unsigned i = 0; i < kSaveLen; ++i) {
-		if (nami_pmic_write_quiet(BATT_SID, base + i, rec[i])) {
+		if (nami_pmic_write_quiet(fBattSid, base + i, rec[i])) {
 			break;
 		}
 	}
@@ -490,11 +517,11 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 	const char *from = "voltage";
 	sweetbatt::Record best = {}, r = {};
 	bool have = false;
-	for (unsigned slot = 0; slot < 2; ++slot) {
+	for (unsigned slot = 0; fSaveBase != 0 && slot < 2; ++slot) {
 		uint8_t b[kSaveLen];
 		bool ok = true;
 		for (unsigned i = 0; i < kSaveLen; ++i) {
-			ok = ok && !nami_pmic_read(BATT_SID, kSaveBase + slot * kSaveLen + i, &b[i]);
+			ok = ok && !nami_pmic_read(fBattSid, fSaveBase + slot * kSaveLen + i, &b[i]);
 		}
 		/* the newer one: the sequence runs modulo 4 and the copies are one apart */
 		if (ok && sweetbatt::recordParse(b, now, &r) && (!have || ((r.seq - best.seq) & 3) == 1)) {
@@ -515,12 +542,13 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 		from = "our record";
 	}
 	fCycleCount = (fAndroidCycles + fOurCycles) / 100;
-	if (soc < 0) {
-		/* Android ran last: its value counts if it is fresh (0xb154..7: the same RTC) */
+	if (soc < 0 && fSdamBase != 0) {
+		/* Android ran last: its value counts if it is fresh (SDAM+0x54..0x57: the same RTC) */
 		uint8_t a[2] = { 0, 0 }, t[4] = { 0, 0, 0, 0 };
-		bool ok = !nami_pmic_read(BATT_SID, 0xb146, &a[0]) && !nami_pmic_read(BATT_SID, 0xb147, &a[1]);
+		bool ok = !nami_pmic_read(fBattSid, fSdamBase + 0x46u, &a[0]) &&
+		    !nami_pmic_read(fBattSid, fSdamBase + 0x47u, &a[1]);
 		for (unsigned i = 0; i < 4; ++i) {
-			ok = ok && !nami_pmic_read(BATT_SID, 0xb154 + i, &t[i]);
+			ok = ok && !nami_pmic_read(fBattSid, fSdamBase + 0x54u + i, &t[i]);
 		}
 		uint32_t then = t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
 		if (ok && a[0] == 1 && a[1] <= 100 && clock && then && now >= then && now - then < 1800) {
@@ -549,20 +577,20 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 void
 NamiBattery::poll(void)
 {
-	uint8_t type, sub, present, usb, path, charger, error, zone, icl;
-	uint16_t rawVoltage, rawCurrent;
-	bool valid = fReal &&
-	    !nami_pmic_read(BATT_SID, 0x4804, &type) && type == 0x0d &&
-	    !nami_pmic_read(BATT_SID, 0x4805, &sub) && sub == 4 &&
-	    !nami_pmic_read(BATT_SID, 0x4808, &present) && (present & 1u) &&
-	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
-	    readWord(0x48c2, &rawCurrent) && rawCurrent != 0x8000 &&
-	    !nami_pmic_read(BATT_SID, 0x1310, &usb) &&
-	    !nami_pmic_read(BATT_SID, 0x110b, &path) &&
-	    !nami_pmic_read(BATT_SID, 0x1006, &charger) &&
-	    !nami_pmic_read(BATT_SID, 0x1007, &error) &&
-	    !nami_pmic_read(BATT_SID, 0x1340, &icl) &&
-	    !nami_pmic_read(BATT_SID, 0x100d, &zone);
+	uint8_t type = 0, sub = 0, present = 0, usb = 0, path = 0, charger = 0, error = 0, zone = 0, icl = 0;
+	uint16_t rawVoltage = 0, rawCurrent = 0;
+	bool valid = fReal && fQgBase != 0 && fHasChg &&
+	    !nami_pmic_read(fBattSid, fQgBase + 0x04u, &type) && type == 0x0d &&
+	    !nami_pmic_read(fBattSid, fQgBase + 0x05u, &sub) && sub == 4 &&
+	    !nami_pmic_read(fBattSid, fQgBase + 0x08u, &present) && (present & 1u) &&
+	    readWord(fQgBase + 0xc0u, &rawVoltage) && rawVoltage != 0x8000 &&
+	    readWord(fQgBase + 0xc2u, &rawCurrent) && rawCurrent != 0x8000 &&
+	    !nami_pmic_read(fChgSid, fUsbBase + 0x10u, &usb) &&
+	    !nami_pmic_read(fChgSid, fDcdcBase + 0x0bu, &path) &&
+	    !nami_pmic_read(fChgSid, fChgrBase + 0x06u, &charger) &&
+	    !nami_pmic_read(fChgSid, fChgrBase + 0x07u, &error) &&
+	    !nami_pmic_read(fChgSid, fUsbBase + 0x40u, &icl) &&
+	    !nami_pmic_read(fChgSid, fChgrBase + 0x0du, &zone);
 	int mv = valid ? (int)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
 	valid = valid && mv >= 2800 && mv <= 4600;
@@ -725,21 +753,136 @@ NamiBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 }
 
+static bool
+batt_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+{
+	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
+		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
+			uint32_t sid = 0;
+			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
+				*out_sid = sid;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool
+NamiBattery::probeFdt(void)
+{
+	if (!nami_fdt_available()) {
+		IOLog("SWEET BATTERY: no live FDT; static fallback\n");
+		return false;
+	}
+	nami_fdt_node_t qg = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-qg");
+	if (qg == NAMI_FDT_NODE_INVALID) {
+		IOLog("SWEET BATTERY: no qcom,qpnp-qg in FDT; static fallback\n");
+		return false;
+	}
+	unsigned sid = 0;
+	if (!batt_fdt_pmic_sid(qg, &sid)) {
+		IOLog("SWEET BATTERY: qcom,qpnp-qg missing SPMI SID in FDT; static fallback\n");
+		return false;
+	}
+	fBattSid = sid;
+	for (nami_fdt_node_t ch = nami_fdt_first_child(qg); ch != NAMI_FDT_NODE_INVALID;
+	    ch = nami_fdt_next_sibling(ch)) {
+		if (!nami_fdt_node_enabled(ch)) {
+			continue;
+		}
+		uint32_t base = 0;
+		if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
+			continue;
+		}
+		if (nami_fdt_node_name_has_prefix(ch, "qcom,qgauge@")) {
+			fQgBase = base;
+		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,qg-sdam@")) {
+			fSdamBase = base;
+			fSaveBase = base + 0xa5u;
+		}
+	}
+	if (fQgBase == 0) {
+		IOLog("SWEET BATTERY: qcom,qpnp-qg missing qgauge child in FDT; static fallback\n");
+		return false;
+	}
+
+	/* Optional batt-therm ADC5 controller from qg io-channels. */
+	int tidx = nami_fdt_stringlist_index(qg, "io-channel-names", "batt-therm");
+	if (tidx >= 0) {
+		uint32_t adc_ph = 0;
+		if (nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u, &adc_ph)) {
+			nami_fdt_node_t adcn = nami_fdt_find_phandle(adc_ph);
+			unsigned asid = 0;
+			uint32_t abase = 0;
+			if (adcn != NAMI_FDT_NODE_INVALID && batt_fdt_pmic_sid(adcn, &asid) &&
+			    nami_fdt_get_u32_index(adcn, "reg", 0, &abase) && abase <= 0xff00u) {
+				fHasAdc = true;
+				fAdcSid = asid;
+				fAdcBase = abase;
+			}
+		}
+	}
+
+	/* SMB5 charger bases for external/capable/terminated/zone reads. */
+	nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
+	if (smb != NAMI_FDT_NODE_INVALID && batt_fdt_pmic_sid(smb, &fChgSid)) {
+		for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
+		    ch = nami_fdt_next_sibling(ch)) {
+			uint32_t base = 0;
+			if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
+				continue;
+			}
+			if (nami_fdt_node_name_has_prefix(ch, "qcom,chgr@")) {
+				fChgrBase = base;
+			} else if (nami_fdt_node_name_has_prefix(ch, "qcom,dcdc@")) {
+				fDcdcBase = base;
+			} else if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@")) {
+				fUsbBase = base;
+			}
+		}
+		fHasChg = (fChgrBase != 0 && fDcdcBase != 0 && fUsbBase != 0);
+	}
+	IOLog("SWEET BATTERY: FDT bound qg=%u:%#x sdam=%#x chg=%u:%#x/%#x/%#x adc=%u:%#x\n",
+	    fBattSid, fQgBase, fSdamBase, fChgSid, fChgrBase, fDcdcBase, fUsbBase, fAdcSid, fAdcBase);
+	return true;
+}
+
 bool
 NamiBattery::start(IOService *provider)
 {
 	if (!IOPMPowerSource::start(provider)) {
 		return false;
 	}
+	const struct nami_battery_profile *bp = nami_board_battery_profile();
+	if (bp == NULL) {
+		IOLog("SWEET BATTERY: no /chosen/nami-board/battery-profile; using conservative %u mAh defaults\n",
+		    fDesignCapMah);
+	} else {
+		IOLog("SWEET BATTERY: board profile loaded (%u mAh, %u OCV rows, FV max %u mV)\n",
+		    bp->design_capacity_mah, bp->ocv_rows, bp->fv_max_mv);
+	}
 	int real = 0;
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
-	(void)nami_pmic_register_range(BATT_SID, 0x1000u, 0x17ffu, NAMI_PMIC_PERM_READ);
-	(void)nami_pmic_register_range(BATT_SID, 0x3100u, 0x31ffu, NAMI_PMIC_PERM_READ);
-	(void)nami_pmic_register_range(BATT_SID, 0x3142u, 0x3147u, NAMI_PMIC_PERM_WRITE_QUIET);
-	(void)nami_pmic_register_range(BATT_SID, 0x4800u, 0x48ffu, NAMI_PMIC_PERM_READ);
-	(void)nami_pmic_register_range(BATT_SID, 0xb100u, 0xb1ffu, NAMI_PMIC_PERM_READ);
-	(void)nami_pmic_register_range(BATT_SID, 0xb1a5u, 0xb1bbu, NAMI_PMIC_PERM_WRITE_QUIET);
-	fReal = real == 1 && nami_pmic_init() == 0;
+	if (real == 1 && probeFdt()) {
+		(void)nami_pmic_register_range(fBattSid, fQgBase, fQgBase | 0xffu, NAMI_PMIC_PERM_READ);
+		if (fSdamBase != 0) {
+			(void)nami_pmic_register_range(fBattSid, fSdamBase, fSdamBase | 0xffu, NAMI_PMIC_PERM_READ);
+			(void)nami_pmic_register_range(fBattSid, fSaveBase, fSaveBase + 2u * kSaveLen - 1u,
+			    NAMI_PMIC_PERM_WRITE_QUIET);
+		}
+		if (fHasChg) {
+			(void)nami_pmic_register_range(fChgSid, fChgrBase, fChgrBase | 0xffu, NAMI_PMIC_PERM_READ);
+			(void)nami_pmic_register_range(fChgSid, fDcdcBase, fDcdcBase | 0xffu, NAMI_PMIC_PERM_READ);
+			(void)nami_pmic_register_range(fChgSid, fUsbBase, fUsbBase | 0xffu, NAMI_PMIC_PERM_READ);
+		}
+		if (fHasAdc) {
+			(void)nami_pmic_register_range(fAdcSid, fAdcBase, fAdcBase | 0xffu, NAMI_PMIC_PERM_READ);
+			(void)nami_pmic_register_range(fAdcSid, fAdcBase + 0x42u, fAdcBase + 0x47u,
+			    NAMI_PMIC_PERM_WRITE_QUIET);
+		}
+		fReal = nami_pmic_init() == 0;
+	}
 	int pack = 1;
 	(void)PE_parse_boot_argn("sweetbattpack", &pack, sizeof(pack));
 	if (fReal && pack) {

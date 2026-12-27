@@ -44,6 +44,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
 #include "nami_tlmm.h"
 #include "nami_geni.h"
 #include "nami_kpi.h"
@@ -54,13 +55,8 @@ extern void sweet_hid_touch(int finger, int down, int x, int y);
 extern void sweet_hid_touch_at(int finger, int down, int x, int y, uint64_t stamp);
 void sweet_sects_init(void);
 
-#define ST_PIN_SPI0     42u             /* EAST 42-45 = qup00 (function 1) */
-#define ST_PIN_SWITCH   35u             /* EAST; 0 = AP owns the bus, 1 = SLPI */
-#define ST_PIN_RESET    8u              /* WEST; DT default output high */
-#define ST_PIN_IRQ      9u              /* WEST; level low */
 #define ST_MAX          10u             /* MAX_SUPPORT_TOUCH_COUNT */
-#define ST_PANEL_W      1080            /* SweetHID takes panel pixels */
-#define ST_PANEL_H      2340
+#define ST_PIN_NONE     0xffffffffu
 
 /* sec_ts.h */
 #define SEC_SYNC                0xaau
@@ -92,6 +88,15 @@ void sweet_sects_init(void);
 
 static struct {
 	struct nami_geni_bus *bus;
+	uint64_t se_pa;
+	unsigned spi_cs;
+	bool     spi_cpol, spi_cpha;
+	unsigned pin_irq;
+	unsigned pin_reset;
+	unsigned pin_switch;
+	const char *avdd_res;
+	unsigned avdd_mv;
+	int      panel_w, panel_h;
 	bool started, dead;
 	int log;
 	unsigned fifo_words;
@@ -100,6 +105,102 @@ static struct {
 	int x[ST_MAX], y[ST_MAX];
 } st;
 static int st_sleep_chan;
+
+static bool
+st_probe_fdt(void)
+{
+	if (!nami_fdt_available()) {
+		printf("SWEET SECTS: no live FDT, skipping\n");
+		return false;
+	}
+	nami_fdt_node_t node = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t parent = NAMI_FDT_NODE_INVALID;
+	while ((node = nami_fdt_next_node(node, NULL)) != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_node_enabled(node) || !nami_fdt_node_is_compatible(node, "sec,sec_ts")) {
+			continue;
+		}
+		parent = nami_fdt_parent(node);
+		if (parent != NAMI_FDT_NODE_INVALID && nami_fdt_node_enabled(parent)) {
+			break;
+		}
+	}
+	if (node == NAMI_FDT_NODE_INVALID) {
+		printf("SWEET SECTS: no sec,sec_ts in FDT, skipping\n");
+		return false;
+	}
+	uint64_t se_pa = 0;
+	uint32_t cs = 0;
+	if (!nami_fdt_get_reg(parent, 0, &se_pa, NULL) || se_pa == 0) {
+		printf("SWEET SECTS: sec,sec_ts missing parent SPI SE reg in FDT, skipping\n");
+		return false;
+	}
+	(void)nami_fdt_get_u32_index(node, "reg", 0, &cs);
+
+	uint32_t irq_pin = 0, rst_pin = 0, sw_pin = 0;
+	if (!nami_fdt_get_gpio(node, "sec,irq_gpio", 0, NULL, &irq_pin, NULL) &&
+	    !nami_fdt_get_gpio(node, "irq-gpios", 0, NULL, &irq_pin, NULL)) {
+		printf("SWEET SECTS: sec,sec_ts missing irq gpio in FDT, skipping\n");
+		return false;
+	}
+	st.se_pa = se_pa;
+	st.spi_cs = cs;
+	st.spi_cpol = (nami_fdt_get_prop(node, "spi-cpol", NULL) != NULL);
+	st.spi_cpha = (nami_fdt_get_prop(node, "spi-cpha", NULL) != NULL);
+	st.pin_irq = irq_pin;
+	st.pin_reset = (nami_fdt_get_gpio(node, "sec,reset_gpio", 0, NULL, &rst_pin, NULL) ||
+	    nami_fdt_get_gpio(node, "reset-gpios", 0, NULL, &rst_pin, NULL)) ? rst_pin : ST_PIN_NONE;
+	st.pin_switch = nami_fdt_get_gpio(node, "sec,switch_gpio", 0, NULL, &sw_pin, NULL) ?
+	    sw_pin : ST_PIN_NONE;
+
+	/* Optional AVDD RPMh regulator from avdd-supply phandle (kernel L13). */
+	st.avdd_res = NULL;
+	st.avdd_mv = 0;
+	uint32_t avdd_ph = 0;
+	if (nami_fdt_get_u32(node, "avdd-supply", &avdd_ph)) {
+		nami_fdt_node_t regn = nami_fdt_find_phandle(avdd_ph);
+		if (regn != NAMI_FDT_NODE_INVALID) {
+			const char *rname = nami_fdt_get_string(regn, "qcom,resource-name");
+			if (!rname) {
+				nami_fdt_node_t rpar = nami_fdt_parent(regn);
+				if (rpar != NAMI_FDT_NODE_INVALID) {
+					rname = nami_fdt_get_string(rpar, "qcom,resource-name");
+				}
+			}
+			uint32_t uv = 0;
+			if (!nami_fdt_get_u32(regn, "regulator-max-microvolt", &uv)) {
+				(void)nami_fdt_get_u32(regn, "regulator-min-microvolt", &uv);
+			}
+			if (rname && uv >= 1000000u) {
+				st.avdd_res = rname;
+				st.avdd_mv = uv / 1000u;
+			}
+		}
+	}
+
+	/* Panel dimensions: live boot_args.Video first, then FDT sec,max_coords. */
+	st.panel_w = 0;
+	st.panel_h = 0;
+	struct PE_Video vid;
+	bzero(&vid, sizeof(vid));
+	(void)nami_kpi_pe_current_console(&vid);
+	if (vid.v_width > 0 && vid.v_height > 0) {
+		st.panel_w = (int)vid.v_width;
+		st.panel_h = (int)vid.v_height;
+	} else {
+		uint32_t fw = 0, fh = 0;
+		if (nami_fdt_get_u32_index(node, "sec,max_coords", 0, &fw) &&
+		    nami_fdt_get_u32_index(node, "sec,max_coords", 1, &fh) && fw > 0 && fh > 0) {
+			st.panel_w = (int)fw;
+			st.panel_h = (int)fh;
+		}
+	}
+	printf("SWEET SECTS: FDT bound se=%#llx cs=%u cpol=%d cpha=%d irq=gpio%u rst=%d sw=%d avdd=%s(%umV) panel=%dx%d\n",
+	    (unsigned long long)st.se_pa, st.spi_cs, st.spi_cpol, st.spi_cpha, st.pin_irq,
+	    st.pin_reset == ST_PIN_NONE ? -1 : (int)st.pin_reset,
+	    st.pin_switch == ST_PIN_NONE ? -1 : (int)st.pin_switch,
+	    st.avdd_res ? st.avdd_res : "none", st.avdd_mv, st.panel_w, st.panel_h);
+	return true;
+}
 
 static void
 st_wait(unsigned ms)
@@ -113,13 +214,13 @@ st_wait(unsigned ms)
 static bool
 st_irq_asserted(void)
 {
-	return nami_gpio_read(ST_PIN_IRQ) == 0u;
+	return nami_gpio_read(st.pin_irq) == 0u;
 }
 
 /*
  * 0911: the attention line as an interrupt via shared nami_tlmm summary dispatcher.
- * TLMM GPIO 9 (level low) feeds the TLMM summary interrupt. The handler masks the pin
- * and wakes the thread, which drains the events and unmasks it.
+ * The FDT-bound attention GPIO (level low) feeds the TLMM summary interrupt. The handler masks
+ * the pin and wakes the thread, which drains the events and unmasks it.
  */
 static volatile bool st_irq_on;
 static volatile uint32_t st_irqs;
@@ -128,11 +229,11 @@ static volatile uint64_t st_irq_t;      /* 0945: mach time of the last attention
 static bool
 st_irq(__unused void *arg)
 {
-	if (!st_irq_on || !nami_gpio_irq_status(ST_PIN_IRQ)) {
+	if (!st_irq_on || !nami_gpio_irq_status(st.pin_irq)) {
 		return false;
 	}
-	nami_gpio_irq_enable(ST_PIN_IRQ, false); /* masked until the thread has read */
-	nami_gpio_irq_clear(ST_PIN_IRQ);
+	nami_gpio_irq_enable(st.pin_irq, false); /* masked until the thread has read */
+	nami_gpio_irq_clear(st.pin_irq);
 	st_irq_t = mach_absolute_time();
 	st_irqs++;
 	thread_wakeup(&st_sleep_chan);
@@ -146,7 +247,7 @@ st_irq_wait(unsigned ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&st_sleep_chan, THREAD_UNINT, deadline);
-	nami_gpio_irq_enable(ST_PIN_IRQ, true); /* after assert_wait: no lost wakeup */
+	nami_gpio_irq_enable(st.pin_irq, true); /* after assert_wait: no lost wakeup */
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
@@ -433,9 +534,9 @@ st_handle(const uint8_t ev[8])
 		return;
 	}
 	unsigned id = tid - 1u;
-	/* IC coordinates -> panel pixels (the IC reports its own resolution). */
-	x = st.max_x > 0 ? x * ST_PANEL_W / (st.max_x + 1) : x;
-	y = st.max_y > 0 ? y * ST_PANEL_H / (st.max_y + 1) : y;
+	/* IC coordinates -> panel pixels (panel_w/panel_h from boot_args.Video / FDT). */
+	x = (st.max_x > 0 && st.panel_w > 0) ? x * st.panel_w / (st.max_x + 1) : x;
+	y = (st.max_y > 0 && st.panel_h > 0) ? y * st.panel_h / (st.max_y + 1) : y;
 	bool palm = ttype == SEC_TTYPE_PALM || ttype == SEC_TTYPE_GRIP;
 	if ((action == SEC_ACT_PRESS || action == SEC_ACT_MOVE) && !palm) {
 		bool press = !(st.active & (1u << id));
@@ -484,31 +585,35 @@ st_thread(void *arg, wait_result_t result)
 	(void)PE_parse_boot_argn("sectouchdelay", &delay_s, sizeof(delay_s));
 	printf("SWEET SECTS: starting in %u s\n", delay_s);
 	st_wait(delay_s * 1000u);
-	if (!nami_tlmm_pin_ready(ST_PIN_RESET) ||
-	    !nami_tlmm_pin_ready(ST_PIN_IRQ) ||
-	    !nami_tlmm_pin_ready(ST_PIN_SWITCH) ||
-	    !nami_tlmm_pin_ready(ST_PIN_SPI0)) {
+	if (!st_probe_fdt()) {
+		goto out;
+	}
+	if (!nami_tlmm_pin_ready(st.pin_irq) ||
+	    (st.pin_reset != ST_PIN_NONE && !nami_tlmm_pin_ready(st.pin_reset)) ||
+	    (st.pin_switch != ST_PIN_NONE && !nami_tlmm_pin_ready(st.pin_switch))) {
 		printf("SWEET SECTS: TLMM pins unavailable, skipping\n");
 		goto out;
 	}
-	printf("SWEET SECTS: TLMM cfg/io spi0=%#x/%#x irq=%#x/%#x switch=%#x/%#x reset=%#x/%#x\n",
-	    nami_gpio_cfg_raw_read(ST_PIN_SPI0), nami_gpio_io_raw_read(ST_PIN_SPI0),
-	    nami_gpio_cfg_raw_read(ST_PIN_IRQ), nami_gpio_io_raw_read(ST_PIN_IRQ),
-	    nami_gpio_cfg_raw_read(ST_PIN_SWITCH), nami_gpio_io_raw_read(ST_PIN_SWITCH),
-	    nami_gpio_cfg_raw_read(ST_PIN_RESET), nami_gpio_io_raw_read(ST_PIN_RESET));
 	/* DT pinctrl default: reset out high, irq in, bus switch out low (AP). */
-	(void)nami_gpio_cfg(ST_PIN_RESET, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, true);
-	(void)nami_gpio_cfg(ST_PIN_IRQ, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, false, false);
-	(void)nami_gpio_cfg(ST_PIN_SWITCH, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, false);
-	/* AVDD: pm8150_l17 at 3.304 V (Linux keeps it always-on; vote it anyway). */
-	int err = sweet_rpmh_vreg_enable("ldoa17", 3304);
-	if (err) {
-		printf("SWEET SECTS: L17A vote failed %d (continuing: ABL may have left it on)\n", err);
+	if (st.pin_reset != ST_PIN_NONE) {
+		(void)nami_gpio_cfg(st.pin_reset, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, true);
+	}
+	(void)nami_gpio_cfg(st.pin_irq, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, false, false);
+	if (st.pin_switch != ST_PIN_NONE) {
+		(void)nami_gpio_cfg(st.pin_switch, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, false);
+	}
+	int err = 0;
+	if (st.avdd_res && st.avdd_mv > 0) {
+		err = sweet_rpmh_vreg_enable(st.avdd_res, st.avdd_mv);
+		if (err) {
+			printf("SWEET SECTS: %s (%umV) vote failed %d (continuing: ABL may have left it on)\n",
+			    st.avdd_res, st.avdd_mv, err);
+		}
 	}
 	st_wait(70);
-	st.bus = nami_geni_spi_open_se(NAMI_PA_TOUCH_SE);
+	st.bus = nami_geni_spi_open_pa(st.se_pa, st.spi_cs, st.spi_cpol, st.spi_cpha);
 	if (!st.bus) {
-		printf("SWEET SECTS: SE0 SPI open failed\n");
+		printf("SWEET SECTS: SPI open @%#llx failed\n", (unsigned long long)st.se_pa);
 		goto out;
 	}
 	st.fifo_words = nami_geni_spi_fifo_words(st.bus);
@@ -521,7 +626,7 @@ st_thread(void *arg, wait_result_t result)
 		st_wait(30);
 		err = st_wait_ready(SEC_ACK_BOOT_COMPLETE, 100);
 	}
-	printf("SWEET SECTS: ready err=%d irq-pin=%u\n", err, nami_gpio_read(ST_PIN_IRQ));
+	printf("SWEET SECTS: ready err=%d irq-pin=%u\n", err, nami_gpio_read(st.pin_irq));
 	uint8_t id[3] = {0}, info[11] = {0}, boot = 0, status[4] = {0};
 	int ierr = st_read(SEC_READ_ID, id, sizeof(id));
 	printf("SWEET SECTS: id err=%d %02x %02x %02x\n", ierr, id[0], id[1], id[2]);
@@ -531,6 +636,10 @@ st_thread(void *arg, wait_result_t result)
 	if (!st_read(SEC_READ_PANEL_INFO, info, sizeof(info))) {
 		st.max_x = ((info[0] << 8) | info[1]) - 1;
 		st.max_y = ((info[2] << 8) | info[3]) - 1;
+		if (st.panel_w <= 0 || st.panel_h <= 0) {
+			st.panel_w = st.max_x + 1;
+			st.panel_h = st.max_y + 1;
+		}
 	}
 	(void)st_read(SEC_READ_BOOT_STATUS, &boot, 1);
 	(void)st_read(SEC_READ_TS_STATUS, status, sizeof(status));
@@ -565,15 +674,19 @@ st_thread(void *arg, wait_result_t result)
 	int irq = 1;
 	(void)PE_parse_boot_argn("sectouchirq", &irq, sizeof(irq));
 	if (irq) {
-		(void)nami_gpio_irq_cfg(ST_PIN_IRQ, NAMI_GPIO_IRQ_LEVEL_LOW, false);
-		nami_gpio_irq_clear(ST_PIN_IRQ);
-		if (nami_tlmm_irq_register(ST_PIN_IRQ, st_irq, NULL) && nami_tlmm_summary_attach()) {
+		(void)nami_gpio_irq_cfg(st.pin_irq, NAMI_GPIO_IRQ_LEVEL_LOW, false);
+		nami_gpio_irq_clear(st.pin_irq);
+		if (nami_tlmm_irq_register(st.pin_irq, st_irq, NULL) && nami_tlmm_summary_attach()) {
 			st_irq_on = true;
 		} else {
 			printf("SWEET SECTS: TLMM summary IRQ unavailable, polling every 8 ms\n");
 		}
 	}
-	printf("SWEET SECTS: sense on; %s\n", st_irq_on ? "interrupt (TLMM gpio9)" : "polling every 8 ms");
+	if (st_irq_on) {
+		printf("SWEET SECTS: sense on; interrupt (TLMM gpio%u)\n", st.pin_irq);
+	} else {
+		printf("SWEET SECTS: sense on; polling every 8 ms\n");
+	}
 	unsigned errors = 0, events = 0, ticks = 0, missed = 0;
 	uint32_t seen = 0;
 	while (!st.dead) {
@@ -639,7 +752,7 @@ st_thread(void *arg, wait_result_t result)
 		st_irq_wait(500);
 		/* Timed out with the line low and no interrupt: it is not reaching us. */
 		if (st_irq_on && st_irqs == seen && st_irq_asserted() && ++missed >= 3) {
-			nami_gpio_irq_enable(ST_PIN_IRQ, false);
+			nami_gpio_irq_enable(st.pin_irq, false);
 			st_irq_on = false;
 			printf("SWEET SECTS: attention low but no interrupt (%u taken): polling every 8 ms\n", st_irqs);
 		}
@@ -648,7 +761,7 @@ st_thread(void *arg, wait_result_t result)
 		}
 	}
 	if (st_irq_on) {
-		nami_gpio_irq_enable(ST_PIN_IRQ, false);
+		nami_gpio_irq_enable(st.pin_irq, false);
 	}
 	st_release_all();
 out:

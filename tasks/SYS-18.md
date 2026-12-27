@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-18` (worktree `~/wt27/SYS-18`) |
 | Priority | tier 3 of 4 |
@@ -82,3 +82,4 @@ Make both the **ADT hardware presentation** and **Metal GPU capability reporting
 - `NamiMetalDevice` reports a different `featureProfile`, `supportsFamily:`, or limit on Pixel 5 than baseline: fix before deploying or merging.
 
 ## Result log
+- 2026-12-27 11:37 SYS-18/antigravity [r27-sys15-final (59092565)]: Part B (Steps 2-3) implemented, compiled, and host-audited on task/SYS-18 (commits 25c3121f..20cf1373; read learnings: kernel L1-L16, gpu L1-L2, display L1-L40, build L1-L12, ios16/metal L1-L5; host-only, Pixel 5 untouched, zero SYS-17 files edited). Step 2: vendor-neutral struct nami_gpu_caps + observer registry + read-only nami.gpu.caps sysctl in core/nami_gpu.{h,c}, populated from a6xx_chip_desc in qcom/sweet_a6xx.c, published as NamiGPUCaps on IOAcceleratorES in SweetAccelerator.cpp. Step 3: NamiMetalDevice (metal/plugin/hm_gpu_caps.h + HMPluginDevice.m + HMPluginEncoders.m) reads NamiGPUCaps and intersects effective = hw & drv ceiling (featureProfile locked at 1, Pixel 5 baseline identical, all HM_* overrides preserved) with host unit test metal/tests/hm_caps_test.c. Checks: builds/xnu/task_SYS-18-bceb0e152b ok (full 16s + NAMI_NO_DRIVERS=1 19s, ISA ok), layer-audit --check call:0 kpi:0 hw:5(0 new), xnu-diff-audit --check PASS, agent-check --all 17/17 pass, builds/hmetal-mesa/task_SYS-18-20cf13731c ok (502+22+252 tests + hm_env_test + hm_caps_test 0 failures). Next: waiting for SYS-17 to merge to main before merging main into task/SYS-18, implementing Step 1 (device.toml/mkadt.py/soc-args.py), and running Step 4 Pixel 5 verification.

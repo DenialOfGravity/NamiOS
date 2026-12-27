@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-27` (worktree `~/wt27/SYS-27`) |
 | Priority | tier 4 of 4 |
@@ -65,3 +65,4 @@ intact until `SYS-04` merges because its VideoToolbox plug-ins bind to them.
   editing those files.
 
 ## Result log
+- 2026-12-27 13:45 SYS-27/antigravity [r27-sys25-1 (05D0D488)]: Read: kernel L1-L18, build L1-L13, userland L63/L67/L78/L79, ios16/display L16/L20 (no prior iOS 27 video learnings). Host-side implementation complete on task/SYS-27 (0d191381): added vendor-neutral core/nami_video.{h,c} (struct nami_video_ops, nami_video_register_ops, nami.cam.video_caps, ENODEV fail-closed, 0 Venus/Qualcomm references), wired qcom/sweet_venus.c backend registration (rank 220) and iokit/Kernel/arm/nami/qcom/SweetVenus.cpp dispatch (0 sweet_venus_uc_* calls in SweetVenus.cpo; SweetVenus base class, SVENUS_SEL_* ABI, and kern.sweet_venus_{on,kernel,hevc,hevc10} preserved for SYS-04), added tools/test_nami_video.c (all 4 test suites PASS). Verified host-side: NAMI_NO_DRIVERS=1 build ok (sha 56f5da86, nami_video.o + nami.cam.video_caps linked, sweet_venus.o/SweetVenus.cpo omitted), full-driver XNU build restored (builds/xnu/task_SYS-27-0d19138162, sha 9a2c3423), layer-audit --check ok (call 0, kpi 0, hw 5/0 new), xnu-diff-audit --check PASS. Pixel 5 untouched; no lease held. Next: RAM-boot builds/xnu/task_SYS-27-0d19138162 on a post-SYS-13 base (NAMIFDT preserved) once Pixel 5 is free behind SYS-25/SYS-26 to verify Venus probe, nami.cam.video_caps, video playback, and 5 min stability.

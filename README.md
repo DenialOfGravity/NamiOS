@@ -59,7 +59,7 @@ As of 27 December 2026 (verified on the `redfin` / SM7250 reference hardware). L
 
 | Subsystem | Working | Missing / broken |
 |---|---|---|
-| **Apple Account & App Store** | Apple Account in Settings (with device list), App Store sign-in, search, downloading/installing apps (`STDRDL` redownloads and free `STDQ` Get), and running downloaded App Store apps (auto-decrypted and CodeDirectory re-hashed on-device) via `sapd` + exec-time shim (no modified Apple binaries on disk) | iCloud sync/menus (requires FairPlay Absinthe/SEP) |
+| **Apple Account & App Store** | Apple Account in Settings (with device list), App Store sign-in, search, downloading/installing apps (`STDRDL` redownloads and free `STDQ` Get), and running downloaded App Store apps via `sapd` + exec-time shim (no modified Apple binaries on disk) | iCloud sync/menus (requires FairPlay Absinthe/SEP) |
 | **Bluetooth** | Pairing and A2DP audio playback | Audio was glitchy in the last hands-on test |
 | **Camera** | Camera ISP/clocks/torch come up; test build detected sensors | Working preview and photo capture ([SYS-04](tasks/SYS-04.md)) |
 | **Hardware video** | Venus driver up; H.264/HEVC hardware decode verified in test builds | Decoder plugin source in this repo; encoder verification ([SYS-04](tasks/SYS-04.md)) |

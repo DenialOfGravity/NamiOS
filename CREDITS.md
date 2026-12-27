@@ -52,6 +52,9 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   out-of-git by `phone/store/build-nac-deps.sh` and linked into `naminacd`.
 - **apple-auth** (<https://github.com/apple-auth/apple-auth>, MIT): clean-room C++20 SAP-200 and Store
   KBSYNC library compiled out-of-git by `phone/store/build-sap-deps.sh` and linked into `namisapd`.
+- **fairplay-decrypt** (Ethan Arbuckle, <https://github.com/EthanArbuckle/fairplay-decrypt>, GPL-3.0): the
+  FairPlay key-derivation and page-decryption method that `phone/store/sweetfp.c` is based on. `sweetfp.c` is a
+  separate C implementation written for NamiOS; no source files are copied from that project.
 - **MbedTLS** (TrustedFirmware / Mbed TLS, <https://github.com/Mbed-TLS/mbedtls>, Apache-2.0): cryptographic
   library (`libmbedcrypto`, `libmbedx509`) compiled out-of-git by `phone/store/build-sap-deps.sh` and linked
   into `namisapd`.

@@ -6,7 +6,8 @@ Target identity is iPhone 11 Pro (iPhone12,3 / D421AP, A13 t8030), matching the 
 xiaomi,sweet / google,flame compat strings are kept for NamiPlatformExpert matching.
 Usage:  mkadt.py OUT.adt [--adt D421AP.adt] [--dump] [--qemu] [--highmem] [--camera] [--flash] [--backlight] [--gamut] [--mesa] [--pixel5-buttons]
 """
-import hashlib, os, struct, sys
+import hashlib, os, struct, sys, tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
@@ -287,6 +288,95 @@ def apply_touchid_label(root, center=0.5, width=0.272):
     off = round(w - w * center - length / 2)
     _set_prop(prod, 'side-button-location', u32(w, h, off, length, scale, 0))
     return f'/product/display0 = real buttons, /product/side-button-location = top edge {off}+{length} (Rest to Open text)'
+
+
+_NAMI_BOARD_RESERVED_KEYS = frozenset({
+    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'default-boot-args',
+})
+
+
+def load_device_toml(repo_dir=None, codename=None):
+    """Load devices/<codename>/device.toml (defaults: repo root of this script, NAMI_DEVICE or 'redfin')."""
+    root_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    dev_name = (codename or os.environ.get('NAMI_DEVICE') or 'redfin').strip() or 'redfin'
+    path = root_dir / 'devices' / dev_name / 'device.toml'
+    if not path.is_file():
+        raise FileNotFoundError(f'missing device pack: {path}')
+    with path.open('rb') as f:
+        return tomllib.load(f)
+
+
+def _max_phandle(root):
+    hi, stack = 0, [root]
+    while stack:
+        n = stack.pop()
+        v = n.prop('AAPL,phandle')
+        if v and len(v) >= 4:
+            hi = max(hi, struct.unpack('<I', v[:4])[0])
+        stack += n.children
+    return hi
+
+
+def build_nami_board_node(device_data, phandle_val):
+    """Build the /chosen/nami-board ADT node from parsed device.toml data."""
+    dev = device_data.get('device') or {}
+    for req in ('codename', 'model', 'soc'):
+        if not dev.get(req):
+            raise ValueError(f'device.toml [device] missing required key {req!r}')
+    boot_defs = (device_data.get('boot') or {}).get('defaults') or {}
+    default_args = ' '.join(f'{k}={v}' for k, v in boot_defs.items())
+    addrs = (device_data.get('soc') or {}).get('addrs') or {}
+
+    props = [
+        ('AAPL,phandle', u32(phandle_val)),
+        ('codename', cstr(str(dev['codename']))),
+        ('model', cstr(str(dev['model']))),
+        ('soc', cstr(str(dev['soc']))),
+    ]
+    if dev.get('gpu'):
+        props.append(('gpu-model', cstr(str(dev['gpu']))))
+    props.append(('default-boot-args', cstr(default_args)))
+
+    for k, v in addrs.items():
+        ks = str(k)
+        if not ks.isascii() or len(ks) >= 32:
+            raise ValueError(f'[soc.addrs] key {ks!r} must be ASCII and < 32 bytes for ADT')
+        if ks in _NAMI_BOARD_RESERVED_KEYS:
+            raise ValueError(f'[soc.addrs] key {ks!r} collides with /chosen/nami-board metadata key')
+        props.append((ks, u64(int(v))))
+
+    return node('nami-board', props)
+
+
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None):
+    """Idempotently install or update /chosen/nami-board from devices/<codename>/device.toml.
+
+    Returns a short summary string if the node was added or updated, or None if already identical.
+    """
+    chosen = next((c for c in root.children if c.name == 'chosen'), None)
+    if chosen is None:
+        raise ValueError('ADT has no /chosen node')
+    data = device_data if device_data is not None else load_device_toml(repo_dir=repo_dir, codename=codename)
+
+    existing_idx = next((i for i, c in enumerate(chosen.children) if c.name == 'nami-board'), None)
+    if existing_idx is not None:
+        old = chosen.children[existing_idx]
+        old_ph = old.prop('AAPL,phandle')
+        ph_val = struct.unpack('<I', old_ph[:4])[0] if old_ph and len(old_ph) >= 4 else (_max_phandle(root) + 1)
+    else:
+        old = None
+        ph_val = _max_phandle(root) + 1
+
+    new_node = build_nami_board_node(data, ph_val)
+    if old is not None and old.props == new_node.props and old.children == new_node.children:
+        return None
+    if existing_idx is not None:
+        chosen.children[existing_idx] = new_node
+    else:
+        chosen.children.append(new_node)
+    dev = data['device']
+    n_addrs = len((data.get('soc') or {}).get('addrs') or {})
+    return f"/chosen/nami-board={dev['codename']} ({n_addrs} soc addrs)"
 
 
 def build(seed=None, qemu=False, highmem=False, camera=False, flash=False, backlight=False, gamut=False, mesa=False,

@@ -247,6 +247,28 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir):
             changed = True
             edits.append(f'/chosen/osenvironment={eff_env} NULs')
 
+    board_env = os.environ.get('MKIMAGE_ADT_BOARD', '').strip()
+    if board_env and _adt_off(board_env):
+        chosen = next((c for c in root.children if c.name == 'chosen'), None)
+        if chosen is not None:
+            before_n = len(chosen.children)
+            chosen.children = [c for c in chosen.children if c.name != 'nami-board']
+            if len(chosen.children) != before_n:
+                changed = True
+                edits.append('/chosen/nami-board=removed (MKIMAGE_ADT_BOARD=0)')
+        env_overrode = True
+    else:
+        codename = board_env or os.environ.get('NAMI_DEVICE', 'redfin').strip() or 'redfin'
+        if board_env:
+            env_overrode = True
+        try:
+            note = mkadt.apply_nami_board(root, repo_dir=repo_dir, codename=codename)
+        except (FileNotFoundError, ValueError) as e:
+            die(f'adt nami-board: {e}')
+        if note:
+            changed = True
+            edits.append(note)
+
     if eff_flash == '1':
         prod = next((c for c in root.children if c.name == 'product'), None)
         if prod is None:
@@ -441,7 +463,11 @@ def main():
         adt = bpay[adt_off:adt_off + adt_size]
         if b'RAMDisk' in adt:
             die(f'{base}: its payload carries a ramdisk (ADT memory-map RAMDisk): not supported')
-        repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+        repo_dir = (
+            os.path.expanduser(os.environ['REPO'])
+            if os.environ.get('REPO')
+            else os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+        )
         adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir)
         adt_override = os.environ.get('MKIMAGE_ADT', '').strip()
         if adt_override:

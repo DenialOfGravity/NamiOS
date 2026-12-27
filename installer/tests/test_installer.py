@@ -407,6 +407,25 @@ def test_build_boot_image_and_twrp_zip_end_to_end(tmp_path: Path):
     assert info_r.returncode == 0, info_r.stderr
     assert "Partition Name:        boot" in info_r.stdout
 
+    # Verify /chosen/nami-board is embedded in the boot image's ADT
+    unpack_py = REPO_ROOT / "tools" / "agent" / "vendor" / "mkbootimg" / "unpack_bootimg.py"
+    unpack_dir = tmp_path / "boot-unpack"
+    subprocess.run([sys.executable, str(unpack_py), "--boot_img", str(boot_out), "--out", str(unpack_dir)], check=True, capture_output=True)
+    pay = (unpack_dir / "ramdisk").read_bytes()
+    assert pay[:8] == b"SWEETXNU"
+    adt_off, adt_size = struct.unpack_from("<2Q", pay, 0x20)
+    if str(REPO_ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import adt as adt_mod
+    adt_root, _ = adt_mod.parse(pay[adt_off : adt_off + adt_size])
+    chosen_node = next((c for c in adt_root.children if c.name == "chosen"), None)
+    assert chosen_node is not None
+    nb_node = next((c for c in chosen_node.children if c.name == "nami-board"), None)
+    assert nb_node is not None
+    assert nb_node.prop("codename") == b"redfin\0"
+    assert nb_node.prop("soc") == b"sm7250\0"
+    assert struct.unpack("<Q", nb_node.prop("apps_smmu"))[0] == 0x15000000
+
     # Build a synthetic 6 MiB rootfs with chunk_mib=2 (chunk 0 non-zero, chunk 1 all-zero, chunk 2 non-zero)
     rootfs = tmp_path / "rootfs.apfs.img"
     c0 = b"NXSB" + os.urandom(2 * 1024 * 1024 - 4)

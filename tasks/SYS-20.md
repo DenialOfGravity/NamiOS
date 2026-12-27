@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-20` (worktree `~/wt27/SYS-20`) |
 | Priority | tier 3 of 4 |
@@ -70,3 +70,4 @@ A future phone with **NVMe**, **eMMC/SDHCI**, or **QEMU `virtio-blk`** shouldn't
   bounds on host tests FIRST before booting on the Pixel 5!
 
 ## Result log
+- 2026-12-27 11:49 SYS-20/antigravity [r27-sys17-1 (5C2A3C8F)]: Host implementation, unit tests, builds, and audits complete on task/SYS-20 (commit be7b9e9b; read learnings: kernel L1-L16, build L1-L12, perf L12/L15/L28/L29/L36, storage: none prior; host-only, Pixel 5 untouched). Added core/nami_blkdev.{h,c} (dual-compiling in XNU + host tests) owning struct nami_blkdev_ops registry, GPT discovery (root_part=/ufsroot=), HFS+/APFS volume probing, 512 B <-> native-block RMW + aligned fast-path framing, bdevsw/cdevsw/devfs (namiroot0 + ufsroot0 alias), partition write-guard (nami.storage.{guard,guard_hits,info} + nami.ufs.{guard,guard_hits}), FS-04 async worker, and SWEETLOG/SWEETCR1 persistent log flusher. Refactored qcom/sweet_ufs.c into a pure UFSHCI 2.1 transport backend registered via STARTUP(TUNABLES, ...) while keeping sweet_ufs_recover, RPMB, UFS IRQ/diag/pwr, and a second hardware-level partition-bounds interlock before SCSI WRITE(10). Checks (host-verified): tools/test_nami_blkdev.c PASS (ASan+UBSan, -Wall -Wextra -Werror: registration, 4K+512B GPT, chunked reads, overflow rejection, hard/inner write-guard, RMW & Android canary integrity); builds/xnu/task_SYS-20-be7b9e9bd8 ok (full 7.34 MB SHA 3444b0a8 + NAMI_NO_DRIVERS=1 6.27 MB with nami_blkdev.o linked & sweet_ufs.o omitted, ISA ok); layer-audit.py --check call:0 kpi:0 hw:5(0 new); xnu-diff-audit.py --check PASS; pa27 names --check clean; zero bdevsw/cdevsw/devfs/GPT symbols in sweet_ufs.o. Next: awaiting Pixel 5 access for Step 4 RAM-boot verification (pack on post-SYS-13 base with NAMIFDT, rd=ufsroot0 APFS R/W, write-guard check, 5 min 0 panic / 0 CRASH).

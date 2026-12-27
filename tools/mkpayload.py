@@ -225,8 +225,21 @@ def add_gpufw_to_adt(adt_blob, fw_dir):
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if not p[0].startswith('gpufw,')]
-    for name in GPU_FW:
-        chosen.props.append(('gpufw,' + name, 0, open(os.path.join(fw_dir, name), 'rb').read()))
+    if all(os.path.isfile(os.path.join(fw_dir, name)) for name in GPU_FW):
+        names = GPU_FW
+    else:
+        names = tuple(
+            sorted(
+                fn for fn in os.listdir(fw_dir)
+                if os.path.isfile(os.path.join(fw_dir, fn))
+                and fn.endswith(('.bin', '.fw', '.mdt', '.b02', '.mbn'))
+            )
+        )
+        if not names:
+            raise FileNotFoundError(f'no Adreno GPU firmware files found in {fw_dir}')
+    for name in names:
+        with open(os.path.join(fw_dir, name), 'rb') as fh:
+            chosen.props.append(('gpufw,' + name, 0, fh.read()))
     return adt.serialize(root)
 
 

@@ -1359,3 +1359,128 @@ def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path):
     with pytest.raises(InstallerError, match="SHA-256 mismatch"):
         collect_dropin_kexts(kexts_dir=bad_tar, work_dir=tmp_path / "work-bad")
 
+
+def test_sys41_multidevice_cmdline_and_input_slots():
+    from installer.catalog import build_bringup_cmdline, build_input_slots, load_device_profile
+
+    for codename in ("redfin", "bramble", "barbet", "sunfish", "flame"):
+        prof = load_device_profile(codename)
+        cl = build_cmdline(partition_name="ios27", device=prof)
+        assert "ufsroot=ios27" in cl
+        bcl = build_bringup_cmdline(partition_name="userdata", device=prof)
+        assert "nami.nodefaults=1" in bcl and "sweetusb=2" in bcl and "ufsroot=userdata" in bcl
+
+        full_slots = {s.id: s for s in build_input_slots(prof, bringup=False)}
+        assert full_slots["ipsw_main"].required is True
+        assert full_slots["pixel_factory"].required is True
+        assert codename in full_slots["pixel_factory"].title
+        assert f"twrp-*-{codename}.img" in full_slots["twrp_img"].accepted_formats
+
+        bringup_slots = {s.id: s for s in build_input_slots(prof, bringup=True)}
+        assert bringup_slots["oss_bundle"].required is True
+        assert bringup_slots["ipsw_main"].required is False
+        assert bringup_slots["pixel_factory"].required is False
+
+
+def test_sys41_probe_and_flash_honor_expected_device(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("installer.device.find_executable", lambda names: f"/mock/{names[0]}")
+
+    def fake_runner(cmd, timeout=30):
+        j = " ".join(cmd)
+        if "adb" in cmd[0] and "devices" in j:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"List of devices attached\n", stderr=b"")
+        if "fastboot" in cmd[0] and j.endswith("devices"):
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"FLAMESERIAL\tfastboot\n", stderr=b"")
+        if "getvar product" in j:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"product: flame\n")
+        if "getvar unlocked" in j:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"unlocked: yes\n")
+        if "getvar current-slot" in j:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"current-slot: a\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    st_flame = probe_device(runner=fake_runner, expected_device="flame")
+    assert st_flame.connected and st_flame.product == "flame" and st_flame.matches_device and not st_flame.is_redfin
+
+    st_redfin = probe_device(runner=fake_runner, expected_device="redfin")
+    assert st_redfin.connected and not st_redfin.matches_device
+
+    boot_img = tmp_path / "namios-flame-bringup-boot.img"
+    boot_img.write_bytes(b"ANDROID!" + b"\0" * 64)
+    res = flash_device(mode="ram-boot", boot_img=boot_img, runner=fake_runner, expected_device="flame", log=lambda _: None)
+    assert res["device"] == "flame"
+    with pytest.raises(InstallerError, match="mismatched device"):
+        flash_device(mode="ram-boot", boot_img=boot_img, runner=fake_runner, expected_device="redfin", log=lambda _: None)
+
+
+@pytest.mark.parametrize("codename,want_size", [("bramble", 100663296), ("flame", 67108864)])
+def test_sys41_bringup_build_end_to_end_zero_proprietary_files(tmp_path: Path, codename: str, want_size: int):
+    from installer.builder import BuildConfig, run_build
+    from installer.catalog import load_device_profile
+    from installer.cli import main as cli_main
+
+    pf = tmp_path / "pf27"
+    (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
+    _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami")
+    (pf / "builds" / "shim" / "s1").mkdir(parents=True)
+    (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 512)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle" / "NamiMetal").write_bytes(b"HM")
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver").mkdir(parents=True)
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver" / "RedwoodAudio").write_bytes(b"RA")
+
+    empty_inputs = tmp_path / "empty-inputs"
+    empty_inputs.mkdir()
+    out_dir = tmp_path / f"out-{codename}"
+
+    prof = load_device_profile(codename)
+    rep_full = scan_inputs(input_dir=empty_inputs, repo_root=REPO_ROOT, pf27_dir=pf, device=prof, bringup=False)
+    assert rep_full["can_build"] is False
+    rep_bringup = scan_inputs(input_dir=empty_inputs, repo_root=REPO_ROOT, pf27_dir=pf, device=prof, bringup=True)
+    assert rep_bringup["can_build"] is True and rep_bringup["device"] == codename and rep_bringup["bringup"] is True
+
+    dtb_file: Path | None = None
+    if prof.boot_header_version == "2":
+        # Header v2 devices require --dtb and must fail with a clear message when omitted
+        with pytest.raises(InstallerError, match="header v2.*--dtb"):
+            run_build(
+                BuildConfig(
+                    input_dir=empty_inputs,
+                    output_dir=out_dir,
+                    work_dir=tmp_path / f"work-{codename}-nodtb",
+                    device=codename,
+                    bringup=True,
+                    repo_root=REPO_ROOT,
+                    pf27_dir=pf,
+                ),
+                log=lambda _: None,
+            )
+        dtb_file = tmp_path / f"{codename}.dtb"
+        dtb_file.write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 60)
+
+    summary = run_build(
+        BuildConfig(
+            input_dir=empty_inputs,
+            output_dir=out_dir,
+            work_dir=tmp_path / f"work-{codename}",
+            device=codename,
+            bringup=True,
+            dtb_path=dtb_file,
+            repo_root=REPO_ROOT,
+            pf27_dir=pf,
+        ),
+        log=lambda _: None,
+    )
+    assert summary["device"] == codename and summary["bringup"] is True
+    boot_path = Path(summary["outputs"]["boot_img"]["path"])
+    assert boot_path.name == f"namios-{codename}-bringup-boot.img"
+    assert boot_path.stat().st_size == want_size
+    assert boot_path.read_bytes()[:8] == b"ANDROID!"
+    assert (out_dir / f"namios-{codename}-bringup-boot.sha256").is_file()
+    assert (out_dir / "build-summary.json").is_file()
+
+    # Verify CLI --device + --bringup flags work cleanly
+    assert cli_main(["--device", codename, "guide", "--bringup"]) == 0
+    assert cli_main(["--device", codename, "check", "--bringup", "--inputs", str(empty_inputs), "--pf27", str(pf), "--json"]) == 0
+
+

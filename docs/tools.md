@@ -225,6 +225,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/mkpayload.py`](../tools/mkpayload.py) | Pack an xnu kernel Mach-O + ADT into the payload the sweet shim boots. |
 | [`tools/lz4py.py`](../tools/lz4py.py) | Pure-Python LZ4 frame (de)compression for the shim slot of boot images (no lz4 module or binary needed). |
 | [`tools/gen-board.py`](../tools/gen-board.py) | Generate (or verify) xnu/src/pexpert/pexpert/arm64/nami\_board\_gen.h from devices/\<codename>/device.toml. |
+| [`tools/fdt-to-device.py`](../tools/fdt-to-device.py) | Generate a starter NamiOS device pack (device.toml, kexts.toml, device.conf, pull-soc.sh) from a phone's pulled Linux Flattened Device Tree (/sys/firmware/fdt). |
 | [`tools/adt.py`](../tools/adt.py) | Apple Device Tree (ADT) tools. |
 | [`tools/adt-mesa.py`](../tools/adt-mesa.py) | Add (or remove) IODeviceTree:/arm-io/mesa in an existing flat ADT (SweetMesa / Touch ID persona, opt-in). |
 | [`tools/unpack_bootv2.py`](../tools/unpack_bootv2.py) | Unpack an Android boot image header v0-v2 into kernel/ramdisk/second/dtb + header.txt. |

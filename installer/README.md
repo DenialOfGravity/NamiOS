@@ -28,12 +28,19 @@ This starts a local server on `http://127.0.0.1:8766` and opens the installer in
 
 ```bash
 # 1. Print the exact list of files you need to get and where to put them
+#    (pass --device <codename> for non-redfin device packs such as bramble, barbet, sunfish, flame)
 ./installer/ios27-installer guide
 
 # 2. Check your inputs folder, host tools, and free disk space
 ./installer/ios27-installer check --inputs ~/ios27-redfin-installer/inputs
 
-# 3. (Optional) Read-only pull of firmware + calibration/EFS from your Pixel 5 in TWRP
+# 2b. Fast bring-up mode for new devices (RAM-bootable boot.img, zero proprietary Apple/Android files required):
+./installer/ios27-installer --device bramble build --bringup --output ~/ios27-redfin-installer/out-bramble
+# For Android boot header v2 devices (e.g. flame / sunfish), pass your pulled Linux DTB with --dtb:
+./installer/ios27-installer --device flame build --bringup --dtb /tmp/flame.dtb --output ~/ios27-redfin-installer/out-flame
+./installer/ios27-installer --device bramble flash --mode ram-boot --output ~/ios27-redfin-installer/out-bramble
+
+# 3. (Optional) Read-only pull of firmware + calibration/EFS from your target phone in TWRP
 ./installer/ios27-installer pull-device --out ~/ios27-redfin-installer/inputs/pixel5-pulled
 
 # 4. Run the complete rootless build -> TWRP ZIP + boot.img + APFS rootfs

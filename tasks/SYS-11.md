@@ -98,6 +98,23 @@ Commit and RAM-boot after each step. Every step leaves a working phone.
    - Missing number: the driver polls if it already can, otherwise it logs one line and does not start.
    - `NAMI_IPI_SGI` stays compiled in; the virtual timer already comes from the ADT.
    - Check against the phone's Linux device tree with `tools/soc-args.py`, as for the addresses. UFS last.
+6c. **Move the SMMU stream IDs** (added 2026-12-27, owner asked). Do it after 6b. These IDs say which device a memory
+   access comes from, and they differ between phones: USB is `0xe0` here and `0x140` on flame and sunfish
+   (`sweet_usb.c`).
+   - What: IPA `0x520`/`0x522` (`sweet_mpss.c`), WLAN `0xc0` (`sweet_wlan.c`), USB `0xe0` (`sweet_usb.c`), audio `0x1401`
+     (`sweet_sound.c`), FastRPC `0x1403` and up (`sweet_adsp.c`), the camera processor's `icp_sids[]` (`sweet_icp.c`), and
+     Venus `sv_venus_sids[]` and `0x1304` (`sweet_venus.c`). Look at `GMU_SID_MASK` and `GPU_SID_MASK` in `sweet_a6xx.c`
+     too: they belong to the GPU's own SMMU. Search again for others; this list came from a grep.
+   - How: a `[soc.streams]` table in `device.toml` with ID and mask per entry (some devices have several), in the same ADT
+     node, read by `nami_soc_stream(ID, &sid, &mask)` with the same rules as `nami_soc_pa()`.
+   - `AUDIO_SID_BITS` is defined in both `sweet_sound.c` and `core/sweet_vproxy.c` and comes from the audio ID's low 4 bits:
+     work it out from the ID in one place.
+   - Missing ID: log one line and do not start that device's DMA. Never use 0 or a guess: a wrong ID can break another
+     device's memory access.
+   - Not these: the `*_SID` names in the SPMI, battery, charger and camera-GPIO code are PMIC addresses. `MDP_SMMU_CB` 2 is a
+     context bank, not a stream ID; if the bootloader chooses it, note it as a board fact for a follow-up.
+   - Check against the `iommus` properties in the phone's Linux device tree with `tools/soc-args.py`. Then check on the
+     phone: USB, Wi-Fi, sound, cellular data, and camera and video if they worked before.
 7. **Prove it.** Give `gen-board.py` a `--generic` output with no board facts, build that, and boot the Pixel 5 with it.
    Make it the normal build and remove the fallback. An image without the node must stop with a clear panic on the
    early console.
@@ -108,8 +125,8 @@ Commit and RAM-boot after each step. Every step leaves a working phone.
 
 - **Host:** the `--generic` kernel contains no `redfin`, `sm7250` or Pixel 5 framebuffer constant from the generated header;
   `gen-board.py --check`, `test_soc_args.py`, the installer tests and `xnu-diff-audit.py --check` pass.
-- **Host:** no driver holds a fixed interrupt number, and an image whose ADT lacks an address or interrupt that the kernel
-  needs is refused when it is built, with the missing names.
+- **Host:** no driver holds a fixed interrupt number or SMMU stream ID, and an image whose ADT lacks an address, interrupt or
+  stream ID that the kernel needs is refused when it is built, with the missing names.
 - **Host:** images from `pa27 mkimage` and from the installer hold the same `/chosen/nami-board`.
 - **verified (driver):** that kernel boots the Pixel 5 with `nami.board.source` = `adt`, 8 CPUs as 6 E + 2 P, and the same
   effective defaults as before.

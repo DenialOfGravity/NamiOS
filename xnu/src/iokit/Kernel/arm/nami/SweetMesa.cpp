@@ -4342,7 +4342,6 @@ SYSCTL_PROC(_nami_input, OID_AUTO, mesa_prematch_ms, CTLTYPE_INT | CTLFLAG_RW | 
  * write from inside the kernel to an OID without CTLFLAG_KERN (none of the sweet_* OIDs has it). Now each value goes
  * straight to the owning subsystem's setter (<name>_kset: the same checks and side effects as the sysctl handler,
  * which now calls it too), so no sysctl permission path is involved at all. */
-extern "C" int sweet_fpc_kset(int v);                  /* bsd/dev/sweet_fpc.c */
 extern "C" int sweet_passcode_kset(int v);             /* bsd/dev/sweet_passcode.c */
 extern "C" int sweet_passcode_biostate_kset(int v);
 extern "C" int sweet_passcode_bio_buzz_kset(int v);
@@ -4424,7 +4423,7 @@ tid_boot_tc(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	gTidState = 2;
 	SAY("sweettouchid=%#x: applying the Touch ID set through the subsystems' setters (1256; wake %d%s)\n", gTidBoot,
 	    w, w < 0 ? " = left alone" : "");
-	tid_set("kern.sweet_fpc", sweet_fpc_kset, 3);
+	tid_set("kern.sweet_fpc", nami_touchid_fpc_kset, 3);
 	if (!PE_parse_boot_argn("sweetpasscode", &pc, sizeof(pc))) {
 		tid_set("kern.sweet_passcode", sweet_passcode_kset, (gTidBoot & 4) ? 3 : 1);
 	} else {

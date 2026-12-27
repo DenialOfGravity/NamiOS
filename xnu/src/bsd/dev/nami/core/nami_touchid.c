@@ -10,6 +10,7 @@
 static const struct nami_fpcd_ops *_Atomic nami_fpcd_cur;
 static const struct nami_qsee_fs_ops *_Atomic nami_qsee_fs_cur;
 static int (*_Atomic nami_rpmb_kset_cb)(int value);
+static int (*_Atomic nami_fpc_kset_cb)(int value);
 
 void
 nami_fpcd_register(const struct nami_fpcd_ops *ops)
@@ -27,6 +28,12 @@ void
 nami_touchid_register_rpmb_kset(int (*fn)(int value))
 {
 	os_atomic_store(&nami_rpmb_kset_cb, fn, release);
+}
+
+void
+nami_touchid_register_fpc_kset(int (*fn)(int value))
+{
+	os_atomic_store(&nami_fpc_kset_cb, fn, release);
 }
 
 void
@@ -69,6 +76,13 @@ int
 nami_touchid_rpmb_kset(int value)
 {
 	int (*fn)(int) = os_atomic_load(&nami_rpmb_kset_cb, acquire);
+	return fn != NULL ? fn(value) : ENODEV;
+}
+
+int
+nami_touchid_fpc_kset(int value)
+{
+	int (*fn)(int) = os_atomic_load(&nami_fpc_kset_cb, acquire);
 	return fn != NULL ? fn(value) : ENODEV;
 }
 

@@ -17,6 +17,8 @@
 #include <arm/caches_internal.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+#include <vm/vm_shared_region.h>
+#include <vm/vm_shared_region_xnu.h>
 #include <kern/processor.h>
 #include "nami_kpi.h"
 
@@ -28,11 +30,13 @@ extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern vm_map_address_t phystokv(uint64_t pa);
 extern boolean_t pmap_valid_address(uint64_t pa);
+extern uint64_t ml_get_hwclock(void);
 extern char kernel_uuid_string[];
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
     void *parameter, integer_t priority, thread_t *new_thread);
 extern unsigned int cpu_broadcast_xcall_simple(boolean_t self_xcall,
     void (*func)(void *), void *parm);
+extern kern_return_t vm_shared_region_start_address(vm_shared_region_t, mach_vm_offset_t *);
 struct sync_args;
 extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
 
@@ -154,6 +158,16 @@ nami_kpi_pe_current_console(struct PE_Video *info)
 }
 
 /*
+ * ml_get_hwclock: not in Mach.exports; RTC alarm self-test measures hardware clock
+ * intervals across potential sleep boundaries.
+ */
+uint64_t
+nami_kpi_hwclock(void)
+{
+	return ml_get_hwclock();
+}
+
+/*
  * kernel_uuid_string: not in config/*.exports; crash log header embeds the running
  * kernel UUID alongside the saved klog.
  */
@@ -267,6 +281,25 @@ nami_kpi_vfs_sync(void)
 {
 	int32_t rv = 0;
 	(void)sync(kernproc, NULL, &rv);
+}
+
+/*
+ * vm_shared_region_{get,start_address,deallocate}: private VM KPIs not in
+ * config/*.exports; used by NFC debug logging to compute nfcd's dyld cache slide.
+ */
+kern_return_t
+nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out)
+{
+	if (task == NULL || start_out == NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	vm_shared_region_t sr = vm_shared_region_get(task);
+	if (sr == NULL) {
+		return KERN_FAILURE;
+	}
+	kern_return_t kr = vm_shared_region_start_address(sr, start_out);
+	vm_shared_region_deallocate(sr);
+	return kr;
 }
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

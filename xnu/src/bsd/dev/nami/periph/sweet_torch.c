@@ -55,6 +55,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "sweet_spmi.h"
+#include "nami_kpi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern int sweet_thermal_torch_dc(void);        /* 1062: sweet_thermal.c */
@@ -634,7 +635,7 @@ torch_thread(void *arg, wait_result_t wr __unused)
 		clock_interval_to_deadline(tc.lit ? 100 : 60000, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&torch_chan, THREAD_UNINT, deadline);
 		if ((torch_req & (1u << 31)) || torch_reinit_req) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);
 		}
@@ -756,7 +757,7 @@ sysctl_sweet_torch SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)torch_level, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)torch_level, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -776,7 +777,7 @@ sysctl_sweet_torch_reinit SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)torch_reinits, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)torch_reinits, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}

@@ -19,6 +19,7 @@
 #include <mach/mach_time.h>
 #include "sweet_spmi.h"
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_hid_key(int key, int down);
@@ -83,7 +84,6 @@ static uint32_t keys_irq_intid;
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
 extern int sweet_power_external_refresh(void);
-extern uint64_t ml_get_hwclock(void);
 
 enum { KSRC_PWR, KSRC_USBIN, KSRC_RTC, KSRC_COUNT };
 static struct keys_src {
@@ -331,11 +331,11 @@ keys_test_run(int req)
 		printf("SWEET KEYS: test: no RTC\n");
 		return;
 	}
-	uint64_t tick = ml_get_hwclock(), last = tick, close = 0;
+	uint64_t tick = nami_kpi_hwclock(), last = tick, close = 0;
 	nanoseconds_to_absolutetime(5 * NSEC_PER_MSEC, &close);
 	for (int i = 0; i < 2500; ++i) {        /* a second tick seen within 5 ms (no sleep in between): when the alarm is due */
 		(void)keys_read(rtc, 0x6048, &b[0]);
-		tick = ml_get_hwclock();
+		tick = nami_kpi_hwclock();
 		if (b[0] != first && tick - last < close) {
 			break;
 		}
@@ -414,7 +414,7 @@ sysctl_sweet_keys_test SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = 0, changed = 0;
-	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int err = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (err || !changed || v == 0) {
 		return err;
 	}
@@ -566,7 +566,7 @@ keys_wait(bool held)
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&keys_sleep_chan, THREAD_UNINT, deadline);
 	if (__atomic_load_n(&keys_irq_flag, __ATOMIC_ACQUIRE) || keys_test_req) {
-		(void)clear_wait(current_thread(), THREAD_AWAKENED);    /* PWR-20: it fired before the wait */
+		(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);    /* PWR-20: it fired before the wait */
 	}
 	thread_block(THREAD_CONTINUE_NULL);
 }

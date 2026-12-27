@@ -128,7 +128,7 @@ flame_wdt_start(void)
  * RTC is published as the IORTC resource: IOKitInitializeTime waits up to
  * 30 s for it (every boot did) before reading the calendar.
  */
-#include "sweet_spmi.h"
+#include "nami_pmic.h"
 
 #define PM8150_RTC_CTRL         0x6046
 #define PM8150_RTC_RDATA0       0x6048
@@ -137,18 +137,18 @@ static int
 sweet_rtc_read(uint32_t *secs)
 {
 	uint8_t b[4], again;
-	(void)nami_spmi_register_range(0, 0x6000u, 0x60ffu, NAMI_SPMI_PERM_READ);
-	if (sweet_spmi_init() != 0) {
+	(void)nami_pmic_register_range(0, 0x6000u, 0x60ffu, NAMI_PMIC_PERM_READ);
+	if (nami_pmic_init() != 0) {
 		return -1;
 	}
 	for (int tries = 0; tries < 3; tries++) {
 		for (unsigned i = 0; i < 4; i++) {
-			if (sweet_spmi_read(0, PM8150_RTC_RDATA0 + i, &b[i]) != 0) {
+			if (nami_pmic_read(0, PM8150_RTC_RDATA0 + i, &b[i]) != 0) {
 				return -1;
 			}
 		}
 		/* The low byte rolled over between the reads: read again (rtc-pm8xxx does the same). */
-		if (sweet_spmi_read(0, PM8150_RTC_RDATA0, &again) != 0) {
+		if (nami_pmic_read(0, PM8150_RTC_RDATA0, &again) != 0) {
 			return -1;
 		}
 		if (again >= b[0]) {
@@ -191,9 +191,6 @@ NamiPlatformExpert::setGMTTimeOfDay(long secs)
 extern "C" void sweet_log_mirror_start(void);
 extern "C" void sweet_poke_start(void);
 extern "C" void sweet_stall_start(void);
-extern "C" int sweet_reboot_fastboot;
-extern "C" int sweet_pon_set_reboot_reason(uint8_t reason);
-extern "C" int sweet_pon_set_ps_hold_shutdown(void);
 
 #define SWEET_PSCI_SYSTEM_OFF   0x84000008ULL
 #define SWEET_PSCI_SYSTEM_RESET 0x84000009ULL
@@ -208,11 +205,11 @@ sweet_halt_restart(unsigned int type)
 	if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
 		/* Program PM8150 PS_HOLD = SHUTDOWN (0x4) and clear bootloader cookie BEFORE PSCI_SYSTEM_OFF:
 		 * Qualcomm TZ drops PS_HOLD directly and shim.c leaves PON_PS_HOLD_RESET_CTL = HARD_RESET (0x7). */
-		(void)sweet_pon_set_reboot_reason(0x00u);
+		(void)nami_pmic_set_reboot_reason(0x00u);
 		if (sweet_imem_reason_va != NULL) {
 			*sweet_imem_reason_va = 0;
 		}
-		(void)sweet_pon_set_ps_hold_shutdown();
+		(void)nami_pmic_set_ps_hold_shutdown();
 		IOLog("SWEET POWER: kPEHaltCPU -> PMIC SHUTDOWN + PSCI SYSTEM_OFF\n");
 		__asm__ volatile ("dsb sy" ::: "memory");
 		{
@@ -230,12 +227,12 @@ sweet_halt_restart(unsigned int type)
 	if (type == kPERestartCPU || type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) {
 		bool to_fb = (type != kPERestartCPU) || (sweet_reboot_fastboot != 0);
 		if (to_fb) {
-			(void)sweet_pon_set_reboot_reason(0x02u); /* PON_REASON_BOOTLOADER */
+			(void)nami_pmic_set_reboot_reason(0x02u); /* PON_REASON_BOOTLOADER */
 			if (sweet_imem_reason_va != NULL) {
 				*sweet_imem_reason_va = SWEET_RESTART_BOOTLDR;
 			}
 		} else {
-			(void)sweet_pon_set_reboot_reason(0x00u); /* normal reboot into boot_a */
+			(void)nami_pmic_set_reboot_reason(0x00u); /* normal reboot into boot_a */
 			if (sweet_imem_reason_va != NULL) {
 				*sweet_imem_reason_va = 0;
 			}
@@ -384,7 +381,7 @@ NamiPlatformExpert::start(IOService *provider)
 #endif
 	uint32_t rtc = 0;
 	uint8_t ctrl = 0;
-	if (sweet_rtc_read(&rtc) == 0 && sweet_spmi_read(0, PM8150_RTC_CTRL, &ctrl) == 0) {
+	if (sweet_rtc_read(&rtc) == 0 && nami_pmic_read(0, PM8150_RTC_CTRL, &ctrl) == 0) {
 		IOLog("SWEET RTC: PM8150 RTC %u s (ctrl %02x), time of day %ld\n", rtc, ctrl, getGMTTimeOfDay());
 		publishResource("IORTC", this);
 	} else {

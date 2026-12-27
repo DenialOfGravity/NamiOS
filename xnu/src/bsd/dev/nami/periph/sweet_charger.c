@@ -36,6 +36,7 @@
 extern void IOSleep(unsigned milliseconds);
 #include "sweet_spmi.h"
 #include "sweet_charge_model.h"
+#include "nami_kpi.h"
 
 void sweet_charger_tick(void);
 void sweet_bcl_tick(void);
@@ -362,7 +363,7 @@ sysctl_sweet_bcl_throttle SYSCTL_HANDLER_ARGS
 	int val = bcl_throttle < 0 ? 1 : bcl_throttle;
 	lck_mtx_unlock(&bcl_lock);
 	int changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -390,7 +391,7 @@ sysctl_sweet_bcl_test SYSCTL_HANDLER_ARGS
 	int val = bcl_test_lvl;
 	lck_mtx_unlock(&bcl_lock);
 	int changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -425,7 +426,7 @@ sysctl_sweet_bcl_state SYSCTL_HANDLER_ARGS
 	snprintf(buf, sizeof(buf), "on=%d level=%d test=%d trips=%u v=%dmV i=%+dmA en=%02x irq=%02x cap=%u/%u/%uMHz",
 	    thr, lvl, tst, trips, mv, ma, en, irq,
 	    bcl_cap_khz[lvl][0] / 1000, bcl_cap_khz[lvl][1] / 1000, bcl_cap_khz[lvl][2] / 1000);
-	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 SYSCTL_PROC(_nami_power, OID_AUTO, bcl_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_bcl_state, "A", "PWR-10: PM7250B BCL throttling state and counters");
@@ -938,7 +939,7 @@ sysctl_sweet_chg SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = k9_on, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -983,7 +984,7 @@ sysctl_sweet_chg_sdp_ma SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = k9_sdp_ma, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1002,7 +1003,7 @@ sysctl_sweet_chg_rp3_ma SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = k9_rp3_ma, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1119,7 +1120,7 @@ sysctl_sweet_chg_state SYSCTL_HANDLER_ARGS
 	    mv, ma, c10 / 100, (c10 < 0 ? -c10 : c10) % 100 / 10, temp_ok ? "" : "(old)", zone,
 	    k9.step.row, k9.step.step, en & 1, il & 1, chg_full_count, pd_type, pd_sub,
 	    (dcin & 0x10) ? 1 : 0, dcin_icl * 50u, bcl_str);
-	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 SYSCTL_PROC(_nami_power, OID_AUTO, chg_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_chg_state, "A", "PWR-04: PM7250B charger, Type-C, battery, and PD PHY status");
@@ -1129,7 +1130,7 @@ sysctl_sweet_chg_dump SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed || value != 1) {
 		return error;
 	}
@@ -1300,7 +1301,7 @@ sysctl_sweet_chg_test SYSCTL_HANDLER_ARGS
 		value = (int)(ns / NSEC_PER_SEC) + 1;
 	}
 	lck_mtx_unlock(&k9_mtx);
-	err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	err = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -1434,4 +1435,22 @@ sweet_charger_register_power(void)
 	nami_power_supply_register(&sweet_charger_ps_ops);
 }
 NAMI_STARTUP_ENTRY(30, "charger_power", sweet_charger_register_power);
+
+#include <kern/startup.h>
+#include "nami_battery.h"
+
+static const struct nami_charger_ops sweet_charger_ops = {
+	.get_adapter    = sweet_charger_get_adapter,
+	.temperature    = sweet_battery_temperature,
+	.set_soc        = sweet_charger_set_soc,
+	.full_count     = sweet_charger_full_count,
+	.external_start = sweet_power_external_start,
+};
+
+static void
+sweet_charger_register_early(void)
+{
+	nami_charger_register(&sweet_charger_ops);
+}
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_charger_register_early);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

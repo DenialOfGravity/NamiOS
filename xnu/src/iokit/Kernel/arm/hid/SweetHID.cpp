@@ -35,6 +35,7 @@
 #include "nami_display.h"
 #include "nami_gpu.h"
 #include "nami_sensors.h"
+#include "nami_cpufreq.h"
 
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" uint64_t mach_continuous_time(void);
@@ -578,7 +579,7 @@ sweetTouchStat(IOLock *lock, const bool *fingersDown, int finger, bool was, bool
 	}
 }
 
-extern "C" void sweet_cpufreq_boost(int why);     /* 0970: bsd/dev/sweet_cpufreq.c */
+/* nami_cpufreq_boost provided by nami_cpufreq.h */
 /* 1044: the newest two touch event times (IRQ time with sectouchx 0x1), for SweetFramebuffer's touch -> latch */
 extern "C" volatile uint64_t sweet_hid_touch_abs[2];
 volatile uint64_t sweet_hid_touch_abs[2];
@@ -597,7 +598,7 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	}
 	if (down) {
 		nami_gpu_prewake(0);            /* GPU-07: GMU out of slumber while the panel wakes */
-		sweet_cpufreq_boost(0);         /* 0970: touch boost (w boost 1 / sweetgov) */
+		nami_cpufreq_boost(0);          /* 0970: touch boost (w boost 1 / sweetgov) */
 	}
 	IOHIDEvent *collection;
 	bool any = false;

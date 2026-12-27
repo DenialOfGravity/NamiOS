@@ -39,6 +39,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include <libkern/OSAtomic.h>        /* 1235 */
 #include "nami_tlmm.h"
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -159,7 +160,7 @@ fpc_log_thread(__unused void *arg, __unused wait_result_t wr)
 		if (fpc_logged == fpc_irqs) {
 			thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		}
 		if (fpc_storms_logged != fpc_storms) {
 			fpc_storms_logged = fpc_storms;
@@ -250,7 +251,7 @@ sysctl_sweet_fpc SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, fpc_mode, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, fpc_mode, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -306,7 +307,7 @@ sysctl_sweet_fpc_wait SYSCTL_HANDLER_ARGS
 		}
 		(void)assert_wait_deadline(&fpc_wait_chan, THREAD_ABORTSAFE, until);
 		if (fpc_level()) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			result = 1;
 			break;
 		}
@@ -386,7 +387,7 @@ sysctl_sweet_fpc_wait_edge SYSCTL_HANDLER_ARGS
 		}
 		(void)assert_wait_deadline(&fpc_wait_chan, THREAD_ABORTSAFE, until);
 		if (fpc_level() || fpc_irqs != irq0 || fpc_kicks != k0) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			continue;
 		}
 		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {
@@ -484,7 +485,7 @@ sweet_fpc_wait_kern(int ms)
 		}
 		(void)assert_wait_deadline(&fpc_wait_chan, THREAD_ABORTSAFE, until);
 		if (fpc_level()) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			result = 1;
 			break;
 		}
@@ -543,7 +544,7 @@ sweet_fpc_wait_edge_kern(int ms)
 		}
 		(void)assert_wait_deadline(&fpc_wait_chan, THREAD_ABORTSAFE, until);
 		if (fpc_level() || fpc_irqs != irq0 || fpc_kicks != k0) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			continue;
 		}
 		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {
@@ -553,5 +554,15 @@ sweet_fpc_wait_edge_kern(int ms)
 	fpc_edge_last = result;
 	return result;
 }
+
+#include "nami_startup.h"
+#include "nami_touchid.h"
+
+static void
+sweet_fpc_register_hooks(void)
+{
+	nami_touchid_register_fpc_kset(sweet_fpc_kset);
+}
+NAMI_STARTUP_ENTRY(163, "fpc_hooks", sweet_fpc_register_hooks);
 
 #endif /* ARM64_BOARD_CONFIG_SWEET */

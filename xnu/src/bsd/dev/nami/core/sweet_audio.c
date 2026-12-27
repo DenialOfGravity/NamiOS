@@ -41,6 +41,7 @@ void sweet_audio_init(void);
 
 static void (*_Atomic sa_speaker_io_cb)(bool active);
 static int (*_Atomic sa_voice_route_cb)(int route);
+static const struct nami_mic_ops *_Atomic sa_mic_ops;
 
 void
 nami_audio_register_speaker_io(void (*fn)(bool active))
@@ -52,6 +53,37 @@ void
 nami_audio_register_voice_route(int (*fn)(int route))
 {
 	os_atomic_store(&sa_voice_route_cb, fn, release);
+}
+
+void
+nami_audio_register_mic(const struct nami_mic_ops *ops)
+{
+	os_atomic_store(&sa_mic_ops, ops, release);
+}
+
+void
+nami_mic_kernel_start(void)
+{
+	const struct nami_mic_ops *ops = os_atomic_load(&sa_mic_ops, acquire);
+	if (ops != NULL && ops->start != NULL) {
+		ops->start();
+	}
+}
+
+void
+nami_mic_kernel_stop(void)
+{
+	const struct nami_mic_ops *ops = os_atomic_load(&sa_mic_ops, acquire);
+	if (ops != NULL && ops->stop != NULL) {
+		ops->stop();
+	}
+}
+
+uint32_t
+nami_mic_kernel_read(int16_t *out, uint32_t frames)
+{
+	const struct nami_mic_ops *ops = os_atomic_load(&sa_mic_ops, acquire);
+	return (ops != NULL && ops->read != NULL) ? ops->read(out, frames) : 0;
 }
 
 struct sweet_audio_volume {

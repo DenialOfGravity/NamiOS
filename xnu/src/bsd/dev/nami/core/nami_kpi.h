@@ -49,8 +49,9 @@ void nami_kpi_clean_dcache64(addr64_t addr, unsigned count, int phys);
 void nami_kpi_clean_poc_dcache(vm_offset_t va, size_t length);
 void nami_kpi_flush_poc_dcache(vm_offset_t va, size_t length);
 
-/* Boot console geometry & kernel build UUID (not in config/*.exports). */
+/* Boot console geometry, hardware clock & kernel build UUID (not in config/*.exports). */
 int         nami_kpi_pe_current_console(struct PE_Video *info);
+uint64_t    nami_kpi_hwclock(void);
 const char *nami_kpi_kernel_uuid_string(void);
 
 #ifdef BSD_KERNEL_PRIVATE
@@ -88,6 +89,9 @@ unsigned int nami_kpi_cpu_broadcast_xcall_simple(boolean_t self_xcall,
 void    nami_kpi_dlil_post_link_event(ifnet_t ifp, boolean_t up);
 errno_t nami_kpi_proto_plumb(protocol_family_t proto_family, ifnet_t ifp);
 void    nami_kpi_vfs_sync(void);
+
+/* Shared region slide lookup (vm_shared_region_* are private VM KPIs, not exported). */
+kern_return_t nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out);
 #endif /* BSD_KERNEL_PRIVATE */
 
 #ifdef __cplusplus

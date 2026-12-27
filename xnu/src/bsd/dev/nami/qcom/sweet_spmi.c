@@ -100,7 +100,7 @@ sysctl_sweet_spmi_lock SYSCTL_HANDLER_ARGS
 		sweet_spmi_bus_unlock(sweet_spmi_bus_lock());   /* boot-arg default, logged once */
 	}
 	int value = sp_bus_on, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -118,6 +118,7 @@ SYSCTL_UINT(_nami_power, OID_AUTO, spmi_lock_waits, CTLFLAG_RD | CTLFLAG_LOCKED,
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
+#include "nami_kpi.h"
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 #define SP_NO_APID    0xffffu
@@ -650,10 +651,7 @@ nami_spmi_write_quiet(unsigned sid, unsigned addr, uint8_t val)
 #define SWEET_PON_RESET_EN      0x80u
 #define SWEET_PON_SHUTDOWN      0x4u
 
-int sweet_reboot_fastboot = 1;
-SYSCTL_INT(_nami_power, OID_AUTO, reboot_fastboot, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sweet_reboot_fastboot, 0,
-    "1640 (PWR-06): 1 = UI Restart reboots to fastboot (default); 0 = normal reboot to boot_a");
+/* sweet_reboot_fastboot + nami.power.reboot_fastboot live in core/nami_pmic.c */
 
 static int
 sp_pon_write_reg(unsigned addr, uint8_t val)
@@ -712,4 +710,23 @@ sweet_pon_set_ps_hold_shutdown(void)
 	rc |= sp_pon_write_reg(SWEET_PON_PS_HOLD_CTL2, (uint8_t)(ctl2 | SWEET_PON_RESET_EN));
 	return rc;
 }
+
+#include <kern/startup.h>
+#include "nami_pmic.h"
+
+static const struct nami_pmic_ops sweet_spmi_pmic_ops = {
+	.init                 = sweet_spmi_init,
+	.register_range       = nami_spmi_register_range,
+	.read                 = sweet_spmi_read,
+	.write_quiet          = nami_spmi_write_quiet,
+	.set_reboot_reason    = sweet_pon_set_reboot_reason,
+	.set_ps_hold_shutdown = sweet_pon_set_ps_hold_shutdown,
+};
+
+static void
+sweet_spmi_register_pmic(void)
+{
+	nami_pmic_register(&sweet_spmi_pmic_ops);
+}
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_spmi_register_pmic);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

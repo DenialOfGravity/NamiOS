@@ -51,9 +51,7 @@ int sweet_haptic_buzz(unsigned ms, unsigned strength);
 int sweet_haptic_request(unsigned ms, unsigned strength);
 int sweet_haptic_drive(unsigned ms, unsigned strength);
 
-#define HAP_SE_PA       ((uint32_t)NAMI_SOC_HAPTICS_SE)
-#define HAP_GCC_PA      ((uint32_t)NAMI_SOC_GCC)
-#define HAP_TLMM_PA     0x0f500000u     /* TLMM 0x0f000000 + WEST tile */
+#include <pexpert/arm64/nami_board.h>
 #define HAP_PIN_SDA     46
 #define HAP_PIN_SCL     47
 #define HAP_GCC_VOTE    0x52008u        /* APCS_CLOCK_BRANCH_ENA_VOTE_1 */
@@ -62,10 +60,7 @@ int sweet_haptic_drive(unsigned ms, unsigned strength);
 #define HAP_ADDR        0x5au
 
 /* SPMI (PMIC arbiter v5, as shim/spmi.c): PM7250B is SID 2, GPIO1 = peripheral 0xc0 */
-#define SP_CORE_PA      0x0c440000u
-#define SP_CHNLS_PA     0x0c600000u
-#define SP_OBS_PA       0x0e600000u
-#define SP_CNFG_PA      0x0c40a000u
+static uint64_t hap_spmi_chnls_pa, hap_spmi_obs_pa;
 
 /* GENI */
 #define SE_STATUS       0x040u
@@ -193,7 +188,7 @@ hap_spmi(unsigned sid, unsigned addr, bool write, uint8_t *val)
 		printf("SWEET HAPTIC: spmi %s %x:%x refused (apid %#x owner %u)\n", write ? "write" : "read", sid, addr, apid, own);
 		return -1;
 	}
-	vm_offset_t ch = ml_io_map(write ? SP_CHNLS_PA + 0x10000u * apid : SP_OBS_PA + 0x80u * apid, 0x1000);
+	vm_offset_t ch = ml_io_map((vm_offset_t)(write ? hap_spmi_chnls_pa + 0x10000ULL * apid : hap_spmi_obs_pa + 0x80ULL * apid), 0x1000);
 	if (!ch) {
 		return -1;
 	}
@@ -549,11 +544,22 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 	uint32_t mode = 0;
 	PE_parse_boot_argn("sweethaptic", &mode, sizeof(mode));
 	hap_sleep(8000);
-	hp.gcc = ml_io_map(HAP_GCC_PA, 0x60000);
-	hp.se = ml_io_map(HAP_SE_PA, 0x4000);
-	hp.tlmm = ml_io_map(HAP_TLMM_PA, 0x40000);
-	hp.sp_core = ml_io_map(SP_CORE_PA, 0x2000);
-	hp.sp_cnfg = ml_io_map(SP_CNFG_PA, 0x1000);
+	uint64_t gcc_pa = 0, se_pa = 0, tlmm_pa = 0, sp_core_pa = 0, sp_cnfg_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_HAPTICS_SE, &se_pa) ||
+	    !nami_soc_pa(NAMI_PA_TLMM_WEST, &tlmm_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &sp_cnfg_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &hap_spmi_chnls_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_OBS, &hap_spmi_obs_pa)) {
+		printf("SWEET HAPTIC: missing board address, skipping\n");
+		goto out;
+	}
+	hp.gcc = ml_io_map((vm_offset_t)gcc_pa, 0x60000);
+	hp.se = ml_io_map((vm_offset_t)se_pa, 0x4000);
+	hp.tlmm = ml_io_map((vm_offset_t)tlmm_pa, 0x40000);
+	hp.sp_core = ml_io_map((vm_offset_t)sp_core_pa, 0x2000);
+	hp.sp_cnfg = ml_io_map((vm_offset_t)sp_cnfg_pa, 0x1000);
 	if (!hp.gcc || !hp.se || !hp.tlmm || !hp.sp_core || !hp.sp_cnfg) {
 		printf("SWEET HAPTIC: mapping failed\n");
 		goto out;

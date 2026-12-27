@@ -69,8 +69,7 @@ static uint64_t usb_dwc3_pa;
 #define GCC_USB3_PHY_PRIM_BCR           0x50000 /* lito QMP SS PHY block reset */
 #define GCC_USB3_DP_PHY_PRIM_BCR        0x50008 /* lito QMP USB3-DP combo PHY global reset */
 #define QMP_SIZE                        0x00003000
-/* DWC3 stream ID in the apps SMMU: redfin DT iommus = <&apps_smmu 0xe0 0x0> (flame/sunfish 0x140) */
-#define USB_SID                 0xe0u
+/* DWC3 stream ID in the apps SMMU loaded from NAMI_STREAM_USB_DWC3 */
 #define CBCR_CLK_OFF            (1u << 31)
 
 static const struct {
@@ -3092,10 +3091,17 @@ static int
 ud_smmu_setup(uint64_t dma_pa)
 {
 	uint64_t as_pa = 0;
+	uint32_t usb_sid = 0, usb_mask = 0;
 	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &as_pa)) {
 		printf("SWEET USB: missing apps_smmu board address\n");
 		return -1;
 	}
+	if (!nami_soc_stream(NAMI_STREAM_USB_DWC3, &usb_sid, &usb_mask)) {
+		printf("SWEET USB: missing usb_dwc3 board stream ID, skipping DMA\n");
+		return -1;
+	}
+	usb_sid &= 0x7fffu;
+	usb_mask &= 0x7fffu;
 	vm_offset_t as = ml_io_map((vm_offset_t)as_pa, AS_SIZE);
 	if (!as) {
 		return -1;
@@ -3120,8 +3126,8 @@ ud_smmu_setup(uint64_t dma_pa)
 				used[cb_idx / 64u] |= 1ULL << (cb_idx % 64u);
 			}
 		}
-		if (((USB_SID ^ (m & 0x7fff)) & ~((m >> 16) & 0x7fff) & 0x7fff) == 0) {
-			printf("SWEET USB: SMMU smr%u %x already matches %#x (s2cr %x)\n", i, m, USB_SID, c);
+		if (((usb_sid ^ (m & 0x7fffu)) & ~(((m >> 16) & 0x7fffu) | usb_mask) & 0x7fffu) == 0) {
+			printf("SWEET USB: SMMU smr%u %x already matches %#x/%#x (s2cr %x)\n", i, m, usb_sid, usb_mask, c);
 			return -1;
 		}
 	}
@@ -3151,7 +3157,7 @@ ud_smmu_setup(uint64_t dma_pa)
 		*(volatile uint32_t *)(as + pagesz + 4 * cb) = 0x1f000;        /* CBAR as ABL's banks */
 		__asm__ volatile ("dsb sy" ::: "memory");
 		*(volatile uint32_t *)(as + 0xc00 + 4 * free_smr) = (uint32_t)cb;
-		*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | USB_SID;
+		*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | (usb_mask << 16) | usb_sid;
 		__asm__ volatile ("dsb sy" ::: "memory");
 		ud_smmu_cb = cbv;
 		printf("SWEET USB: SMMU smr%d %x s2cr %x -> cb%d cbar %x cba2r %x sctlr %x (translation off, as ABL)\n",
@@ -3216,7 +3222,7 @@ ud_smmu_setup(uint64_t dma_pa)
 		delay(1);
 	}
 	*(volatile uint32_t *)(as + 0xc00 + 4 * free_smr) = (uint32_t)cb;      /* translate via cb */
-	*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | USB_SID;
+	*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | (usb_mask << 16) | usb_sid;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	/* Self-test: read back our descriptors and ask the SMMU to translate (ATS1PR). */
 	printf("SWEET USB: SMMU pt L1[%llu] %llx L2[%llu] %llx tcr %x tcr2 %x mair0 %x ttbr0 %x:%x\n",

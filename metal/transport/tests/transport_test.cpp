@@ -1,13 +1,18 @@
 // native_adreno_transport.cpp against the in-process NativeAdreno service (fake_native_adreno.cpp), on Linux through
 // the IOKit shim: the msm requests upstream's core sends, each answered through our ABI.
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 #include <cstdio>
 #include <string>
 #include <cstdlib>
 
+#include <IOKit/IOKitLib.h>
+#include "NativeAdrenoABI.h"
 #include "fake_native_adreno.hpp"
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
@@ -714,4 +719,226 @@ TEST(transport_userptr_readonly_skips_civac) {
     memcpy(&got, rw, sizeof(got));
     CHECK_EQ(got, 0x12345678u);
     nativeadreno::gCacheHook = sPrev;
+}
+
+// (GPU-48 B4) Concurrent waitFence(), cpuPrep(), and cpuAccess() must NOT return while another thread's
+// unlocked post-fence dcacheFlush() is still in flight.
+TEST(transport_wait_fence_and_cpu_access_wait_for_inflight_flush) {
+    Rig r;
+    const uint32_t id = 201, rowBytes = 256, w = 64, h = 16;
+    uint8_t* pixels = fakena::addSurface(id, w, h, rowBytes, 0x42475241);
+    memset(pixels, 0x11, rowBytes * h);
+    SurfaceInfo info;
+    int e = 0;
+    auto bo = r.gpu->surfaceBo(id, &info, &e);
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    CHECK(bo != nullptr && ib != nullptr);
+    if (bo == nullptr || ib == nullptr) return;
+
+    uint32_t fence = 0;
+    CHECK_EQ(run(r, *ib, memWrite(bo->gpuAddress() + 64, {0xfeedb4b4u}), {{bo.get(), true}}, &fence), 0);
+
+    static std::mutex m;
+    static std::condition_variable cv;
+    static bool entered = false;
+    static bool release = false;
+    static void (*prevHook)(const void*, size_t, bool) = nullptr;
+    entered = false;
+    release = false;
+    prevHook = nativeadreno::gCacheHook;
+    nativeadreno::gCacheHook = [](const void* addr, size_t len, bool before) {
+        if (!before) {
+            std::unique_lock<std::mutex> lk(m);
+            entered = true;
+            cv.notify_all();
+            cv.wait(lk, [] { return release; });
+        }
+        if (prevHook) prevHook(addr, len, before);
+    };
+    struct Restore { ~Restore() { nativeadreno::gCacheHook = prevHook; } } restore;
+
+    std::atomic<bool> t1Done{false}, t2Done{false}, t3Done{false}, t4Done{false};
+    int rc1 = -1, rc2 = -1, rc3 = -1, rc4 = -1;
+    uint32_t seen2 = 0, seen3 = 0, seen4 = 0;
+
+    std::thread t1([&] {
+        rc1 = r.gpu->wait(0, fence, 2000000000);
+        t1Done.store(true, std::memory_order_release);
+    });
+
+    {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [] { return entered; });
+    }
+
+    // t1 is now paused mid-dcacheFlush (writeFence already cleared, lock_ unlocked).
+    // Launch concurrent waitFence, cpuPrep, and cpuAccess; none may return before t1 finishes flushing!
+    std::thread t2([&] {
+        rc2 = r.gpu->wait(0, fence, 2000000000);
+        memcpy(&seen2, pixels + 64, 4);
+        t2Done.store(true, std::memory_order_release);
+    });
+    std::thread t3([&] {
+        rc3 = r.gpu->cpuPrep(*bo, 1, 2000000000);
+        memcpy(&seen3, pixels + 64, 4);
+        t3Done.store(true, std::memory_order_release);
+    });
+    std::thread t4([&] {
+        rc4 = r.gpu->cpuAccess(bo->handle(), 0);
+        memcpy(&seen4, pixels + 64, 4);
+        t4Done.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(!t1Done.load(std::memory_order_acquire));
+    CHECK(!t2Done.load(std::memory_order_acquire));
+    CHECK(!t3Done.load(std::memory_order_acquire));
+    CHECK(!t4Done.load(std::memory_order_acquire));
+
+    {
+        std::lock_guard<std::mutex> lk(m);
+        release = true;
+    }
+    cv.notify_all();
+
+    t1.join();
+    t2.join();
+    t3.join();
+    t4.join();
+    CHECK_EQ(rc1, 0);
+    CHECK_EQ(rc2, 0);
+    CHECK_EQ(rc3, 0);
+    CHECK_EQ(rc4, 0);
+    CHECK_EQ(seen2, 0xfeedb4b4u);
+    CHECK_EQ(seen3, 0xfeedb4b4u);
+    CHECK_EQ(seen4, 0xfeedb4b4u);
+    bo.reset();
+}
+
+// (GPU-48 B7a) A bo.kcoh==true IOSurface written by a non-kcoh submit (e.g. HM_SUBMIT_BOLIST=0) under
+// HM_FLUSH_AFTER=lazy must still run userland dcacheFlush() on cpuAccess() and closeBo(), never skipping it.
+TEST(transport_kcoh_non_kcoh_submit_still_invalidates) {
+    fakena::setKernelCoherent(true);
+    setenv("HM_SUBMIT_BOLIST", "0", 1);
+    setenv("HM_FLUSH_AFTER", "lazy", 1);
+    setenv("HM_FLUSH_AFTER_SURF", "64x16", 1);
+    struct Back {
+        ~Back() {
+            unsetenv("HM_SUBMIT_BOLIST");
+            unsetenv("HM_FLUSH_AFTER");
+            unsetenv("HM_FLUSH_AFTER_SURF");
+            fakena::setKernelCoherent(false);
+        }
+    } back;
+    Rig r;
+    const uint32_t id = 202, rowBytes = 256, w = 64, h = 16;
+    uint8_t* pixels = fakena::addSurface(id, w, h, rowBytes, 0x42475241);
+    memset(pixels, 0x22, rowBytes * h);
+    fakena::setSurfaceSeed(id, 9);
+    SurfaceInfo info;
+    int e = 0;
+    auto bo = r.gpu->surfaceBo(id, &info, &e);
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    CHECK(bo != nullptr && ib != nullptr);
+    if (bo == nullptr || ib == nullptr) return;
+    auto word = [](const uint8_t* p) { uint32_t v = 0; memcpy(&v, p, 4); return v; };
+
+    const auto c0 = fakena::counts();
+    uint32_t fence = 0;
+    CHECK_EQ(run(r, *ib, memWrite(bo->gpuAddress() + 64, {0xfeedb7a1u}), {{bo.get(), true}}, &fence), 0);
+    CHECK_EQ(fakena::counts().kcohSubmits, c0.kcohSubmits);    // non-kcoh submit (HM_SUBMIT_BOLIST=0)
+    CHECK_EQ(r.gpu->wait(0, fence, 1000000000), 0);
+    CHECK_EQ(fakena::counts().invalidates, c0.invalidates);    // deferred by HM_FLUSH_AFTER=lazy
+    CHECK(word(pixels + 64) != 0xfeedb7a1u);
+
+    // cpuAccess must run userland dcacheFlush even though BoMap marked bo.kcoh=true!
+    CHECK_EQ(r.gpu->cpuAccess(bo->handle(), 0), 0);
+    CHECK_EQ(fakena::counts().invalidates, c0.invalidates + 1);
+    CHECK_EQ(fakena::counts().kernelInvalidates, c0.kernelInvalidates);
+    CHECK_EQ(word(pixels + 64), 0xfeedb7a1u);
+
+    // Second non-kcoh write deferred, then closed without cpuAccess: closeBo must run userland dcacheFlush!
+    CHECK_EQ(run(r, *ib, memWrite(bo->gpuAddress() + 128, {0xfeedb7a2u}), {{bo.get(), true}}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(0, fence, 1000000000), 0);
+    CHECK(word(pixels + 128) != 0xfeedb7a2u);
+    bo.reset();
+    CHECK_EQ(fakena::counts().invalidates, c0.invalidates + 2);
+    CHECK_EQ(word(pixels + 128), 0xfeedb7a2u);
+}
+
+// (GPU-48 B7b) Under nami.gpu.surf_coh=1, sweet_surface_coh_lock skips invalidating while a GPU job is still
+// running and returns 0. cpuAccess() must wait for the BO's kcoh write fence BEFORE IOSurfaceLock.
+TEST(transport_kcoh_cpu_access_waits_for_running_job_under_mode1) {
+    fakena::setKernelCoherent(true);
+    fakena::setKcohLockSkipsWhileBusy(true);
+    struct Back {
+        ~Back() {
+            fakena::setKcohLockSkipsWhileBusy(false);
+            fakena::setKernelCoherent(false);
+        }
+    } back;
+    Rig r;
+    const uint32_t id = 203, rowBytes = 256, w = 64, h = 16;
+    uint8_t* pixels = fakena::addSurface(id, w, h, rowBytes, 0x42475241);
+    memset(pixels, 0x33, rowBytes * h);
+    SurfaceInfo info;
+    int e = 0;
+    auto bo = r.gpu->surfaceBo(id, &info, &e);
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    CHECK(bo != nullptr && ib != nullptr);
+    if (bo == nullptr || ib == nullptr) return;
+
+    const auto c0 = fakena::counts();
+    r.fake->pause();
+    uint32_t fence = 0;
+    CHECK_EQ(run(r, *ib, memWrite(bo->gpuAddress() + 64, {0xfeedb7b7u}), {{bo.get(), true}}, &fence), 0);
+    CHECK_EQ(fakena::counts().kcohSubmits, c0.kcohSubmits + 1);
+
+    // Resume the GPU after 25 ms while cpuAccess() is already called without a prior waitFence().
+    std::thread resumer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        r.fake->resume();
+    });
+    CHECK_EQ(r.gpu->cpuAccess(0, id), 0);
+    resumer.join();
+
+    CHECK_EQ(fakena::counts().kernelInvalidates, c0.kernelInvalidates + 1);
+    uint32_t got = 0;
+    memcpy(&got, pixels + 64, 4);
+    CHECK_EQ(got, 0xfeedb7b7u);
+    bo.reset();
+}
+
+// (GPU-48 B5/B6) Verify BoMap permissions (RO=1 vs RW=3) and rejection of 64-bit IOVA+bytes wraparound in Submit.
+TEST(transport_b5_b6_abi_permissions_and_wraparound) {
+    Rig r;
+    alignas(16384) static uint8_t ro[16384];
+    alignas(16384) static uint8_t rw[16384];
+    int e = 0;
+    auto boRo = r.gpu->userMemoryBo(ro, sizeof(ro), nativeadreno::kUserMemoryReadOnly, &e);
+    CHECK_EQ(e, 0);
+    CHECK(boRo != nullptr);
+    CHECK_EQ(fakena::counts().lastMapPermissions, 1u);   // B6: RO userptr mapped with permissions=1 (RO)
+    auto boRw = r.gpu->userMemoryBo(rw, sizeof(rw), 0, &e);
+    CHECK_EQ(e, 0);
+    CHECK(boRw != nullptr);
+    CHECK_EQ(fakena::counts().lastMapPermissions, 3u);   // B6: writable userptr mapped with permissions=3 (RW)
+
+    // Direct ABI check against fake NativeAdreno service for B5 64-bit IOVA wraparound:
+    auto fake2 = std::make_unique<FakeGpu>(*FakeGpu::defaultChip(), true);
+    fakena::install(fake2.get());
+    io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("IOAcceleratorES"));
+    CHECK(svc != 0);
+    io_connect_t conn = 0;
+    CHECK_EQ(IOServiceOpen(svc, 0, 0x4147, &conn), KERN_SUCCESS);
+    NativeAdrenoAbiSubmit sub{};
+    sub.buffer_count = 1;
+    sub.buffers[0].handle = 1;
+    sub.buffers[0].iova = UINT64_MAX - 7ull;   // iova >= kWinBase, iova + 16 wraps to 8 <= kWinBase + kWinSize!
+    sub.buffers[0].bytes = 16;
+    NativeAdrenoAbiSubmitReply rep{};
+    size_t rsz = sizeof(rep);
+    CHECK_EQ(IOConnectCallStructMethod(conn, NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, &rsz), kIOReturnBadArgument);
+    IOServiceClose(conn);
+    fakena::uninstall(fake2.get());
 }

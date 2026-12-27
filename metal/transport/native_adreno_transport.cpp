@@ -427,8 +427,12 @@ private:
         uint32_t writeFence = 0; // ...that named it as written (imported: invalidate once this passed)
         uint32_t cleanSeed = 0;  // a surface's: its seed at the last clean/invalidate here (seedKnown)
         bool seedKnown = false;
-        bool invalPending = false;   // (ws-hm-int6) HM_FLUSH_AFTER=lazy: the fence's invalidate left for a CPU access
-        uint64_t invalGen = 0;       // (GPU-19) bumped whenever invalPending is set so unlocked flushes never clobber newer writes
+        bool cpuInvalPending = false;   // (ws-hm-int6/GPU-48 B7) HM_FLUSH_AFTER=lazy: non-kcoh invalidate deferred for CPU access
+        uint64_t cpuInvalGen = 0;       // (GPU-19/GPU-48 B7) bumped whenever cpuInvalPending is set
+        bool kcohInvalPending = false;  // (xnu 1314/GPU-48 B7) kcoh submit write awaiting IOSurfaceLock invalidate
+        uint64_t kcohInvalGen = 0;
+        uint32_t kcohWriteFence[2] = {}; // (GPU-48 B7) per-ring newest fence of a kcoh GPU write
+        uint32_t invalInFlight = 0;     // (GPU-48 B4) unlocked invalidations currently running on this BO
         bool inWriteDirty = false;   // (GPU-36) tracked in writeDirtyBos_ for O(dirty) waitFence
         uint32_t listGen = 0, listIdx = 0;   // (GPU-36) O(1) dedup stamp in listBos()
         bool kcoh = false;           // (xnu 1314) the kernel owns this import's cache maintenance (kernelCoherent())
@@ -633,8 +637,29 @@ private:
     }
     uint64_t lazySkippedBytes_ = 0;
     int cpuAccess(std::unique_lock<std::mutex>& g, uint32_t handle, uint32_t surface) {
+        // (GPU-48 B4) Wait for any in-flight waitFence()/cpuAccess() invalidation on matching BOs to finish
+        // before inspecting pending flags or returning cleanly to the caller.
+        for (;;) {
+            bool busy = false;
+            for (auto& [h, b] : bos_) {
+                if (!(handle != 0 ? h == handle : (surface != 0 && b.surfaceId == surface))) continue;
+                if (b.invalInFlight > 0) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) break;
+            flushed_.wait(g);
+        }
         struct FlushItem { uint32_t handle; void* base; uint64_t bytes; uint64_t invalGen; };
-        struct LockItem { uint32_t handle; IOSurfaceRef surface; uint64_t invalGen; bool ok; };
+        struct LockItem {
+            uint32_t handle;
+            IOSurfaceRef surface;
+            uint64_t invalGen;
+            uint32_t wf[2];
+            uint32_t wfWaited[2];
+            bool ok;
+        };
         std::vector<FlushItem> ranges;
         std::vector<LockItem> locks;   // (xnu 1314) kcoh: the kernel's invalidate, through IOSurfaceLock
         bool found = false;
@@ -642,42 +667,76 @@ private:
         for (auto& [h, b] : bos_) {
             if (!(handle != 0 ? h == handle : (surface != 0 && b.surfaceId == surface))) continue;
             found = true;
-            if (!b.invalPending) continue;
-            if (b.kcoh) {
-                locks.push_back(LockItem{h, b.surface, b.invalGen, false});
+            // (GPU-48 B7) Track kcoh and non-kcoh pending invalidations separately so a non-kcoh submit
+            // writing a bo.kcoh==true IOSurface still runs userland dcacheFlush().
+            if (b.kcohInvalPending && b.surface != nullptr) {
+                LockItem lk{h, b.surface, b.kcohInvalGen, {0, 0}, {0, 0}, false};
+                for (uint32_t r = 0; r < 2; r++) {
+                    if (b.kcohWriteFence[r] != 0 && !fencePassed(b.kcohWriteFence[r], passedFence_)) {
+                        lk.wf[r] = b.kcohWriteFence[r];
+                    }
+                }
+                b.invalInFlight++;
+                locks.push_back(lk);
                 CFRetain(b.surface);
-                continue;
             }
-            ranges.push_back(FlushItem{h, b.importBase, b.bytes, b.invalGen});
+            if (b.cpuInvalPending && b.importBase != nullptr && !b.readOnly) {
+                b.invalInFlight++;
+                ranges.push_back(FlushItem{h, b.importBase, b.bytes, b.cpuInvalGen});
+            }
         }
         if (!locks.empty()) {
             flushing_++;
             g.unlock();
             for (auto& lk : locks) {
-                const kern_return_t lr = IOSurfaceLock(lk.surface, kIOSurfaceLockReadOnly, nullptr);   // waits for the job, then the kernel invalidates
-                if (lr == kIOReturnSuccess) {
-                    lk.ok = true;
-                    const kern_return_t ur = IOSurfaceUnlock(lk.surface, kIOSurfaceLockReadOnly, nullptr);
-                    if (ur != kIOReturnSuccess) {
-                        fprintf(stderr, "hakios-metal: cpuAccess IOSurfaceUnlock failed (0x%x)\n", unsigned(ur));
-                    }
+                // (GPU-48 B7) Under nami.gpu.surf_coh=1, sweet_surface_coh_lock skips invalidating while a GPU
+                // job is still running and still returns kIOReturnSuccess. Wait for our own kcoh write fence(s)
+                // before IOSurfaceLock so the kernel sees the fence done and always invalidates.
+                int waitErr = 0;
+                for (uint32_t r = 0; r < 2 && waitErr == 0; r++) {
+                    if (lk.wf[r] == 0) continue;
+                    NativeAdrenoAbiWaitFence w{lk.wf[r], 1000000000ull};
+                    waitErr = errnoOf(method(NativeAdrenoMethodWaitFence, &w, sizeof(w), nullptr, 0), NativeAdrenoMethodWaitFence);
+                    if (waitErr == 0) lk.wfWaited[r] = lk.wf[r];
+                }
+                if (waitErr != 0) {
+                    lockErr = waitErr;
                 } else {
-                    fprintf(stderr, "hakios-metal: cpuAccess IOSurfaceLock failed (0x%x)\n", unsigned(lr));
-                    lockErr = EIO;
+                    const kern_return_t lr = IOSurfaceLock(lk.surface, kIOSurfaceLockReadOnly, nullptr);   // kernel invalidates
+                    if (lr == kIOReturnSuccess) {
+                        lk.ok = true;
+                        const kern_return_t ur = IOSurfaceUnlock(lk.surface, kIOSurfaceLockReadOnly, nullptr);
+                        if (ur != kIOReturnSuccess) {
+                            fprintf(stderr, "hakios-metal: cpuAccess IOSurfaceUnlock failed (0x%x)\n", unsigned(ur));
+                        }
+                    } else {
+                        fprintf(stderr, "hakios-metal: cpuAccess IOSurfaceLock failed (0x%x)\n", unsigned(lr));
+                        lockErr = EIO;
+                    }
                 }
                 CFRelease(lk.surface);
             }
             g.lock();
+            for (const auto& lk : locks) {
+                for (uint32_t r = 0; r < 2; r++) {
+                    if (lk.wfWaited[r] != 0) {
+                        uint32_t& pa = passedFence_[fenceRing(lk.wfWaited[r])];
+                        if (fenceAfter(lk.wfWaited[r], pa)) pa = lk.wfWaited[r];
+                    }
+                }
+                auto it = bos_.find(lk.handle);
+                if (it != bos_.end()) {
+                    if (it->second.invalInFlight > 0) it->second.invalInFlight--;
+                    if (lk.ok && it->second.kcohInvalGen == lk.invalGen) {
+                        it->second.kcohInvalPending = false;
+                        it->second.kcohWriteFence[0] = 0;
+                        it->second.kcohWriteFence[1] = 0;
+                    }
+                }
+                if (lk.ok) kcohLocks_++;
+            }
             flushing_--;
             flushed_.notify_all();
-            for (const auto& lk : locks) {
-                if (!lk.ok) continue;
-                auto it = bos_.find(lk.handle);
-                if (it != bos_.end() && it->second.invalGen == lk.invalGen) {
-                    it->second.invalPending = false;
-                }
-                kcohLocks_++;
-            }
         }
         if (!ranges.empty()) {
             prof::Scope t(prof::kFlushAfter);
@@ -689,14 +748,17 @@ private:
                 prof::bytes(false, r.bytes, false);
             }
             g.lock();
-            flushing_--;
-            flushed_.notify_all();
             for (const auto& r : ranges) {
                 auto it = bos_.find(r.handle);
-                if (it != bos_.end() && it->second.invalGen == r.invalGen) {
-                    it->second.invalPending = false;
+                if (it != bos_.end()) {
+                    if (it->second.invalInFlight > 0) it->second.invalInFlight--;
+                    if (it->second.cpuInvalGen == r.invalGen) {
+                        it->second.cpuInvalPending = false;
+                    }
                 }
             }
+            flushing_--;
+            flushed_.notify_all();
         }
         if (lockErr != 0) return lockErr;
         return found ? 0 : ENOENT;
@@ -710,9 +772,9 @@ private:
         if (b == bos_.end()) return ENOENT;
         Bo bo = b->second;
         bos_.erase(b);
-        // (ws-hm-int6) a pending invalidate is done before the import goes: the surface outlives this buffer, and a CPU
-        // that reads it later (here or elsewhere) must not find lines cached before the GPU wrote it
-        if (bo.invalPending && bo.importBase != nullptr && !bo.kcoh && !bo.readOnly) {   // (xnu 1314: kcoh, the surface's next lock does it)
+        // (ws-hm-int6/GPU-48 B7) a pending non-kcoh invalidate is done before the import goes (even if bo.kcoh==true):
+        // the surface outlives this buffer, and a CPU that reads it later must not find stale cache lines.
+        if (bo.cpuInvalPending && bo.importBase != nullptr && !bo.readOnly) {
             dcacheFlush(bo.importBase, bo.bytes, false);
             lazyOnDemand_++;
         }
@@ -878,7 +940,7 @@ private:
         // imported pages the GPU reads (or overwrites in part): what the CPU wrote goes to memory first.
         // (GPU-36) Flush outside lock_ (held by flushing_++) so waitFence/gemNew do not stall behind multi-MB dc civac.
         const bool all = flushAll();
-        struct PreFlushItem { uint32_t handle; void* base; uint64_t bytes; uint32_t seed; bool hasSeed; uint64_t invalGen; bool wasInval; };
+        struct PreFlushItem { uint32_t handle; void* base; uint64_t bytes; uint32_t seed; bool hasSeed; uint64_t cpuInvalGen; bool wasCpuInval; };
         std::vector<PreFlushItem> preFlush;
         for (uint32_t i = 0; i < s.nr_bos; i++) {
             Bo* b = named[i];
@@ -890,7 +952,7 @@ private:
                 if (b->seedKnown && b->cleanSeed == seed) continue;
                 hasSeed = true;
             }
-            preFlush.push_back(PreFlushItem{bos[i].handle, b->importBase, b->bytes, seed, hasSeed, b->invalGen, b->invalPending});
+            preFlush.push_back(PreFlushItem{bos[i].handle, b->importBase, b->bytes, seed, hasSeed, b->cpuInvalGen, b->cpuInvalPending});
         }
         if (!preFlush.empty()) {
             flushing_++;
@@ -906,8 +968,8 @@ private:
                     it->second.cleanSeed = pf.seed;
                     it->second.seedKnown = true;
                 }
-                if (pf.wasInval && it->second.invalGen == pf.invalGen) {
-                    it->second.invalPending = false;   // (ws-hm-int6) dc civac: cleaned and invalidated
+                if (pf.wasCpuInval && it->second.cpuInvalGen == pf.cpuInvalGen) {
+                    it->second.cpuInvalPending = false;   // (ws-hm-int6) dc civac: cleaned and invalidated
                 }
             }
         }
@@ -939,7 +1001,9 @@ private:
                         Bo* b = named[i];
                         if (!b->imported || !b->kcoh) continue;
                         dcacheFlush(b->importBase, b->bytes, true);
-                        b->invalPending = false;
+                        b->kcohInvalPending = false;
+                        b->cpuInvalPending = false;
+                        b->kcohWriteFence[0] = b->kcohWriteFence[1] = 0;
                         b->seedKnown = false;
                     }
                     q.flags &= ~NativeAdrenoAbiSubmitKernelCoherent;
@@ -973,8 +1037,12 @@ private:
             named[i]->lastFence = fence;
             if ((bos[i].flags & kSubmitBoWrite) && named[i]->imported && !named[i]->readOnly) {
                 if (kc && named[i]->kcoh) {
-                    named[i]->invalPending = true;   // (xnu 1314) a CPU access of ours: the kernel's invalidate (IOSurfaceLock)
-                    named[i]->invalGen++;
+                    named[i]->kcohInvalPending = true;   // (xnu 1314) a CPU access of ours: the kernel's invalidate (IOSurfaceLock)
+                    named[i]->kcohInvalGen++;
+                    if (fence != 0 && fence != 0xffffffffu) {
+                        uint32_t& wf = named[i]->kcohWriteFence[fenceRing(fence)];
+                        if (fenceAfter(fence, wf)) wf = fence;
+                    }
                 } else {
                     named[i]->writeFence = fence;
                     if (!named[i]->inWriteDirty) {
@@ -1037,8 +1105,18 @@ private:
             if (fenceAfter(fence, pa)) pa = fence;
         }
         // the ranges are taken under the lock and flushed without it: a submission on the caller's thread does not
-        // wait for megabytes of dc civac here. The BO is held meanwhile (flushing_: closeBo waits for it).
-        std::vector<std::pair<void*, uint64_t>> ranges;
+        // wait for megabytes of dc civac here. The BO is held meanwhile (flushing_/invalInFlight/invalFlushing_:
+        // closeBo, cpuAccess, and concurrent waitFence/kGemCpuPrep all wait for in-flight invalidations to finish).
+        struct WaitFlushItem {
+            uint32_t handle;
+            void* base;
+            uint64_t bytes;
+            uint32_t seed;
+            bool updateSeed;
+            uint64_t cpuInvalGen;
+            bool wasCpuInval;
+        };
+        std::vector<WaitFlushItem> ranges;
         if (!writeDirtyBos_.empty()) {
             const bool lazy = flushAfterLazy();
             uint32_t dw = 0, dh = 0;
@@ -1063,9 +1141,9 @@ private:
                     writeDirtyBos_[i] = writeDirtyBos_.back();
                     writeDirtyBos_.pop_back();
                     if (lazy && b.surface != nullptr && IOSurfaceGetWidth(b.surface) == dw && IOSurfaceGetHeight(b.surface) == dh) {
-                        // (ws-hm-int6) HM_FLUSH_AFTER=lazy: a display surface's invalidate waits for a CPU access
-                        b.invalPending = true;
-                        b.invalGen++;
+                        // (ws-hm-int6/GPU-48 B7) HM_FLUSH_AFTER=lazy: non-kcoh display surface invalidate deferred to cpuAccess/closeBo
+                        b.cpuInvalPending = true;
+                        b.cpuInvalGen++;
                         if (lazySkipped_++ == 0) {
                             fprintf(stderr, "hakios-metal: HM_FLUSH_AFTER=lazy: first fence invalidate left pending (IOSurface %u, %ux%u, %llu KB)\n", b.surfaceId, dw, dh,
                                     (unsigned long long)(b.bytes >> 10));
@@ -1073,8 +1151,10 @@ private:
                         lazySkippedBytes_ += b.bytes;
                         continue;
                     }
-                    ranges.emplace_back(b.importBase, b.bytes);
-                    if (b.surface != nullptr && b.seedKnown) b.cleanSeed = IOSurfaceGetSeed(b.surface);   // (just invalidated: clean)
+                    const bool hasSeed = (b.surface != nullptr && b.seedKnown);
+                    const uint32_t seed = hasSeed ? IOSurfaceGetSeed(b.surface) : 0;
+                    b.invalInFlight++;
+                    ranges.push_back(WaitFlushItem{it->first, b.importBase, b.bytes, seed, hasSeed, b.cpuInvalGen, b.cpuInvalPending});
                     continue;
                 }
                 i++;
@@ -1083,14 +1163,32 @@ private:
         if (!ranges.empty()) {
             prof::Scope t(prof::kFlushAfter);
             flushing_++;
+            invalFlushing_++;
             g.unlock();
-            for (const auto& [p, n] : ranges) {
-                dcacheFlush(p, n, false);
-                prof::bytes(false, n, false);
+            for (const auto& r : ranges) {
+                dcacheFlush(r.base, r.bytes, false);
+                prof::bytes(false, r.bytes, false);
             }
             g.lock();
+            for (const auto& r : ranges) {
+                auto it = bos_.find(r.handle);
+                if (it != bos_.end()) {
+                    if (it->second.invalInFlight > 0) it->second.invalInFlight--;
+                    if (r.updateSeed && it->second.seedKnown && int32_t(r.seed - it->second.cleanSeed) >= 0) {
+                        it->second.cleanSeed = r.seed;   // (invalidated after flush completes)
+                    }
+                    if (r.wasCpuInval && it->second.cpuInvalGen == r.cpuInvalGen) {
+                        it->second.cpuInvalPending = false;
+                    }
+                }
+            }
+            invalFlushing_--;
             flushing_--;
             flushed_.notify_all();
+        }
+        // (GPU-48 B4) Never return while another thread's post-fence dcacheFlush() is still in flight.
+        if (invalFlushing_ > 0) {
+            flushed_.wait(g, [this] { return invalFlushing_ == 0; });
         }
         return 0;
     }
@@ -1201,8 +1299,9 @@ private:
     io_connect_t c_;
     mach_timebase_info_data_t timebase_{};
     std::mutex lock_;
-    std::condition_variable flushed_;   // flushing_ back to 0
-    unsigned flushing_ = 0;             // fence flushes running outside lock_
+    std::condition_variable flushed_;   // flushing_ / invalFlushing_ / invalInFlight changes
+    unsigned flushing_ = 0;             // fence/cpuAccess/submit flushes running outside lock_
+    unsigned invalFlushing_ = 0;        // (GPU-48 B4) waitFence() post-write invalidations running outside lock_
     NativeAdrenoAbiParams params_{};
     NativeAdrenoAbiDeviceInfo info_{};
     std::map<uint64_t, uint64_t> free_;   // GPU address -> bytes free there

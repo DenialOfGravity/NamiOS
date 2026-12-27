@@ -865,4 +865,88 @@ nami_geni_spi_open_se(nami_pa_id_t se_id)
 	return nami_geni_spi_open_pa(se_pa, 0u, true, true);
 }
 
+/* ---- Interrupt-driven UART registry (SYS-15) ---- */
+
+extern int      sweet_btuart_open_k(void);
+extern void     sweet_btuart_close_k(void);
+extern int      sweet_btuart_set_baud_k(uint32_t baud);
+extern int      sweet_btuart_set_os_k(uint32_t os);
+extern void     sweet_btuart_set_flow_k(bool on);
+extern int      sweet_btuart_drain_k(uint32_t ms);
+extern void     sweet_btuart_flush_k(void);
+extern int      sweet_btuart_read_k(uint8_t *buf, unsigned cap, unsigned *n, unsigned ms, bool nonblock);
+extern int      sweet_btuart_write_k(const uint8_t *buf, unsigned n);
+extern uint32_t sweet_btuart_os_k(void);
+extern uint32_t sweet_btuart_baud_k(void);
+extern int      sweet_btuart_sw_ctrl_k(void);
+
+static const struct nami_geni_uart_ops geni_btuart_default_ops = {
+	.open         = sweet_btuart_open_k,
+	.close        = sweet_btuart_close_k,
+	.set_baud     = sweet_btuart_set_baud_k,
+	.set_os       = sweet_btuart_set_os_k,
+	.set_flow     = sweet_btuart_set_flow_k,
+	.drain        = sweet_btuart_drain_k,
+	.flush        = sweet_btuart_flush_k,
+	.read         = sweet_btuart_read_k,
+	.write        = sweet_btuart_write_k,
+	.get_os       = sweet_btuart_os_k,
+	.get_baud     = sweet_btuart_baud_k,
+	.read_sw_ctrl = sweet_btuart_sw_ctrl_k,
+};
+
+#define GENI_MAX_UARTS 4u
+static struct {
+	nami_pa_id_t                     se_id;
+	const struct nami_geni_uart_ops *ops;
+} geni_uarts[GENI_MAX_UARTS];
+static unsigned geni_uart_n;
+
+int
+nami_geni_uart_register(nami_pa_id_t se_id, const struct nami_geni_uart_ops *ops)
+{
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&geni_pool_mtx);
+	for (unsigned i = 0; i < geni_uart_n; i++) {
+		if (geni_uarts[i].se_id == se_id) {
+			geni_uarts[i].ops = ops;
+			lck_mtx_unlock(&geni_pool_mtx);
+			return 0;
+		}
+	}
+	if (geni_uart_n >= GENI_MAX_UARTS) {
+		lck_mtx_unlock(&geni_pool_mtx);
+		return ENOMEM;
+	}
+	geni_uarts[geni_uart_n].se_id = se_id;
+	geni_uarts[geni_uart_n].ops = ops;
+	geni_uart_n++;
+	lck_mtx_unlock(&geni_pool_mtx);
+	return 0;
+}
+
+const struct nami_geni_uart_ops *
+nami_geni_uart_get(nami_pa_id_t se_id)
+{
+	uint64_t se_pa = 0;
+	if (!nami_soc_pa(se_id, &se_pa) || se_pa == 0) {
+		return NULL;
+	}
+	lck_mtx_lock(&geni_pool_mtx);
+	for (unsigned i = 0; i < geni_uart_n; i++) {
+		if (geni_uarts[i].se_id == se_id) {
+			const struct nami_geni_uart_ops *ops = geni_uarts[i].ops;
+			lck_mtx_unlock(&geni_pool_mtx);
+			return ops;
+		}
+	}
+	lck_mtx_unlock(&geni_pool_mtx);
+	if (se_id == NAMI_PA_BT_UART_SE) {
+		return &geni_btuart_default_ops;
+	}
+	return NULL;
+}
+
 #endif /* ARM64_BOARD_CONFIG_NAMI */

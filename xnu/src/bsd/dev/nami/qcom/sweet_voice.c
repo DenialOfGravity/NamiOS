@@ -70,6 +70,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -120,8 +121,6 @@ extern void thread_deallocate(thread_t);
 #define AUDPROC_MODULE_ID_MFC                           0x00010912u
 #define AUDPROC_PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT        0x00010913u
 
-#define RX_PORT                 0x9040          /* QUIN_TDM_RX_0: the two CS35L41 */
-#define TX_PORT                 0x9001          /* PRI_TDM_TX_0: the ALC5513's DMIC 1 */
 #define RATE                    48000
 #define PCM_CHANNEL_FL          1
 #define PCM_CHANNEL_FR          2
@@ -129,6 +128,26 @@ extern void thread_deallocate(thread_t);
 #define SESSION_NAME_LEN        20
 #define AMP_EAR                 1u              /* sweet_cs35l41.c amps[0] 0x40, slot 0 */
 #define AMP_SPEAKER             2u              /* amps[1] 0x41, slot 1 */
+
+static struct nami_audio_cfg voice_acfg;
+static bool voice_acfg_ok;
+
+static bool
+voice_ensure_cfg(void)
+{
+	if (voice_acfg_ok) {
+		return true;
+	}
+	if (!nami_board_audio_cfg(&voice_acfg) || voice_acfg.rx.port_id == 0 || voice_acfg.tx.port_id == 0) {
+		SAY("missing [audio] RX/TX board config, skipping\n");
+		return false;
+	}
+	voice_acfg_ok = true;
+	return true;
+}
+
+static inline uint16_t voice_rx_port(void) { return voice_acfg.rx.port_id; }
+static inline uint16_t voice_tx_port(void) { return voice_acfg.tx.port_id; }
 
 #define OPT_NO_DUAL             1u
 #define OPT_OLD_CVD             2u
@@ -415,21 +434,26 @@ media_formats(bool proxy, uint32_t rate)
 		(void)cvp_param(what, VSS_MODULE_CVD_GENERIC, VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO, &tx, sizeof(tx));
 		return;
 	}
-	rx.port = RX_PORT;
-	rx.channels = rx_mono ? 1 : 2;
-	rx.bits = rx_mono ? 16 : 32;
-	rx.rate = RATE;
+	rx.port = voice_rx_port();
+	rx.channels = rx_mono ? 1 : (voice_acfg.rx.channels ? voice_acfg.rx.channels : 2u);
+	rx.bits = rx_mono ? 16 : (voice_acfg.rx.bits ? voice_acfg.rx.bits : 32u);
+	rx.rate = voice_acfg.rx.rate ? voice_acfg.rx.rate : RATE;
 	rx.map[0] = rx_mono ? PCM_CHANNEL_FC : PCM_CHANNEL_FL;
 	rx.map[1] = rx_mono ? 0 : PCM_CHANNEL_FR;
-	tx.port = TX_PORT;
-	tx.channels = 1;
-	tx.bits = 16;
-	tx.rate = RATE;
+	tx.port = voice_tx_port();
+	tx.channels = voice_acfg.tx.channels ? voice_acfg.tx.channels : 1u;
+	tx.bits = voice_acfg.tx.bits ? voice_acfg.tx.bits : 16u;
+	tx.rate = voice_acfg.tx.rate ? voice_acfg.tx.rate : RATE;
 	tx.map[0] = PCM_CHANNEL_FC;
-	(void)cvp_param(rx_mono ? "CVP: RX endpoint 0x9040, 1 ch x 16 bits, 48 kHz" : "CVP: RX endpoint 0x9040, 2 ch x 32 bits, 48 kHz",
-	    VSS_MODULE_CVD_GENERIC, VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO, &rx, sizeof(rx));
-	(void)cvp_param("CVP: TX endpoint 0x9001, 1 ch x 16 bits, 48 kHz", VSS_MODULE_CVD_GENERIC,
-	    VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO, &tx, sizeof(tx));
+	{
+		char what[80];
+		snprintf(what, sizeof(what), "CVP: RX endpoint %#x, %u ch x %u bits, %u Hz",
+		    rx.port, rx.channels, rx.bits, rx.rate);
+		(void)cvp_param(what, VSS_MODULE_CVD_GENERIC, VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO, &rx, sizeof(rx));
+		snprintf(what, sizeof(what), "CVP: TX endpoint %#x, %u ch x %u bits, %u Hz",
+		    tx.port, tx.channels, tx.bits, tx.rate);
+		(void)cvp_param(what, VSS_MODULE_CVD_GENERIC, VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO, &tx, sizeof(tx));
+	}
 }
 
 /*
@@ -446,7 +470,7 @@ cvp_switch(bool to_proxy, uint32_t rate)
 		uint32_t rx_topology, mode;
 		uint16_t ec_ref_port;
 	} __attribute__((packed)) dev;
-	uint16_t tx = to_proxy ? PROXY_TX_PORT : TX_PORT, rx = to_proxy ? PROXY_RX_PORT : RX_PORT;
+	uint16_t tx = to_proxy ? PROXY_TX_PORT : voice_tx_port(), rx = to_proxy ? PROXY_RX_PORT : voice_rx_port();
 	char what[80];
 
 	if (!vcmd("MVM: pause voice", APR_SVC_MVM, mvm_handle, VSS_IMVM_CMD_PAUSE_VOICE, NULL, 0, 0, NULL)) {
@@ -583,7 +607,12 @@ voice_up(int target)
 	const char *step = "?";
 
 	starts++;
-	SAY("START %u: %s, opts %#x, VSID %#x, amplifier level %u/8 dB under Android's\n", starts, target == 2 ? "speaker" : "earpiece",
+	if (!voice_ensure_cfg()) {
+		failures++;
+		return false;
+	}
+	SAY("START %u: %s (rx=%#x tx=%#x), opts %#x, VSID %#x, amplifier level %u/8 dB under Android's\n",
+	    starts, target == 2 ? "speaker" : "earpiece", voice_rx_port(), voice_tx_port(),
 	    voice_opts, voice_vsid, below_for(target));
 
 	/* 1 the microphones */
@@ -591,9 +620,9 @@ voice_up(int target)
 	mic_held = true;
 	redwood_mic_voice_gain(gain_tx_db);
 	if (!redwood_mic_voice_hold(true, 3000)) {
-		SAY("mic path (PRI_TDM_TX_0 0x9001) NOT UP: the other side will not hear us (going on)\n");
+		SAY("mic path (port %#x) NOT UP: the other side will not hear us (going on)\n", voice_tx_port());
 	} else {
-		SAY("mic path up: PRI_TDM_TX_0 0x9001 runs\n");
+		SAY("mic path up: port %#x runs\n", voice_tx_port());
 	}
 
 	/* 2 the speakers' port and the call's amplifier */
@@ -601,9 +630,9 @@ voice_up(int target)
 	port_held = true;
 	below_applied = below_for(target);
 	if (!redwood_sound_voice(amps_for(target), below_applied)) {
-		SAY("speaker port QUIN_TDM_RX_0 0x9040 NOT RUNNING: we will not hear the other side (going on)\n");
+		SAY("speaker port %#x NOT RUNNING: we will not hear the other side (going on)\n", voice_rx_port());
 	} else {
-		SAY("speaker port 0x9040 runs; amplifier %s held for the call\n", target == 2 ? "0x41 (speaker)" : "0x40 (earpiece)");
+		SAY("speaker port %#x runs; amplifier %s held for the call\n", voice_rx_port(), target == 2 ? "0x41 (speaker)" : "0x40 (earpiece)");
 	}
 
 	/* 1090: the AFE proxy ports first (the CVP is created on them, or switched to them after START_VOICE) */
@@ -681,8 +710,8 @@ voice_up(int target)
 
 		bzero(&create, sizeof(create));
 		create.direction = 2;
-		create.tx_port = TX_PORT;
-		create.rx_port = RX_PORT;
+		create.tx_port = voice_tx_port();
+		create.rx_port = voice_rx_port();
 		if (proxy_up && (PROXY_CREATE())) {
 			create.tx_port = PROXY_TX_PORT;         /* 1090 */
 			create.rx_port = PROXY_RX_PORT;

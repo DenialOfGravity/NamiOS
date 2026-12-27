@@ -67,10 +67,55 @@ nami_audio_sid_bits(uint64_t *out_bits)
 	return true;
 }
 
+/* Board-configured ADSP AFE RX/TX port, TDM format, pin mux, and external mic codec (SYS-15). */
+#define NAMI_AUDIO_PIN_NONE      0u
+#define NAMI_AUDIO_PIN_LPI       1u
+#define NAMI_AUDIO_PIN_APPS      2u
+#define NAMI_AUDIO_MAX_SLOTS_OFF 8u
+#define NAMI_AUDIO_MAX_PINS      8u
+#define NAMI_AUDIO_CFG_MAGIC     0x4e415531u /* "NAU1" */
+#define NAMI_AUDIO_PORT_WORDS    25u
+#define NAMI_AUDIO_CFG_WORDS     (1u + 2u * NAMI_AUDIO_PORT_WORDS + 4u)
+
+struct nami_audio_port_cfg {
+	uint16_t port_id;
+	uint16_t group_id;
+	uint32_t group_enable;
+	uint32_t group_slot_mask;
+	uint32_t clk_id;
+	uint32_t rate;
+	uint16_t channels;
+	uint16_t bits;
+	uint16_t slots;
+	uint16_t slot_bits;
+	uint32_t slot_mask;
+	uint16_t slot_offsets[NAMI_AUDIO_MAX_SLOTS_OFF];
+	uint8_t  pin_bus;
+	uint8_t  pin_first;
+	uint8_t  pin_count;
+	uint8_t  pin_func;
+	uint8_t  pin_drive;
+	uint8_t  pin_pull;
+	uint16_t reserved;
+};
+
+struct nami_audio_cfg {
+	struct nami_audio_port_cfg rx;
+	struct nami_audio_port_cfg tx;
+	uint32_t mic_codec_addr;
+	uint32_t mic_codec_reset_pin;
+	uint32_t mic_codec_ldo_sid;
+	uint32_t mic_codec_ldo_periph;
+	char     mic_codec[32];
+};
+
+bool nami_board_audio_cfg(struct nami_audio_cfg *out);
+
 const char *nami_board_codename(void);
 const char *nami_board_model(void);
 const char *nami_board_soc(void);
 const char *nami_board_gpu_model(void);
+const char *nami_board_wlan_bdf(void);
 const char *nami_board_default_bootargs(void);
 const char *nami_board_source(void);
 const char *nami_board_missing(void);

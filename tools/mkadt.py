@@ -291,8 +291,42 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 
 
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
-    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'default-boot-args',
+    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'wlan-board-data',
+    'audio-cfg', 'audio-mic-codec', 'default-boot-args',
 })
+
+_AUDIO_PIN_BUS_MAP = {'none': 0, 'lpi': 1, 'apps': 2}
+_AUDIO_CFG_MAGIC = 0x4e415531  # "NAU1"
+
+
+def _pack_audio_port(audio, prefix):
+    """Pack one AFE RX or TX port descriptor into 25 little-endian u32 words."""
+    bus_str = str(audio.get(f'{prefix}_pin_bus', 'none')).strip().lower()
+    if bus_str not in _AUDIO_PIN_BUS_MAP:
+        raise ValueError(f'[audio].{prefix}_pin_bus must be one of none/lpi/apps, got {bus_str!r}')
+    offsets = list(audio.get(f'{prefix}_slot_offsets') or [])
+    if len(offsets) > 8:
+        raise ValueError(f'[audio].{prefix}_slot_offsets has {len(offsets)} entries (max 8)')
+    offsets_padded = [int(x) for x in offsets] + [0xffff] * (8 - len(offsets))
+    return [
+        int(audio.get(f'{prefix}_port', 0)),
+        int(audio.get(f'{prefix}_group', 0)),
+        1 if audio.get(f'{prefix}_group_enable', False) else 0,
+        int(audio.get(f'{prefix}_group_slot_mask', 0)),
+        int(audio.get(f'{prefix}_clk_id', 0)),
+        int(audio.get(f'{prefix}_rate', 48000)),
+        int(audio.get(f'{prefix}_channels', 0)),
+        int(audio.get(f'{prefix}_bits', 0)),
+        int(audio.get(f'{prefix}_slots', 0)),
+        int(audio.get(f'{prefix}_slot_bits', 32)),
+        int(audio.get(f'{prefix}_slot_mask', 0)),
+        _AUDIO_PIN_BUS_MAP[bus_str],
+        int(audio.get(f'{prefix}_pin_first', 0)),
+        int(audio.get(f'{prefix}_pin_count', 0)),
+        int(audio.get(f'{prefix}_pin_func', 0)),
+        int(audio.get(f'{prefix}_pin_drive', 0)),
+        int(audio.get(f'{prefix}_pin_pull', 0)),
+    ] + offsets_padded
 
 
 def _git_show_text(repo_dir, git_sha, rel_path):
@@ -439,6 +473,25 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
     ]
     if dev.get('gpu'):
         props.append(('gpu-model', cstr(str(dev['gpu']))))
+    fw = device_data.get('firmware') or {}
+    if fw.get('wlan_board_data'):
+        props.append(('wlan-board-data', cstr(str(fw['wlan_board_data']))))
+    audio = device_data.get('audio') or {}
+    if audio:
+        words = (
+            [_AUDIO_CFG_MAGIC]
+            + _pack_audio_port(audio, 'rx')
+            + _pack_audio_port(audio, 'tx')
+            + [
+                int(audio.get('mic_codec_addr', 0)),
+                int(audio.get('mic_codec_reset_pin', 0)),
+                int(audio.get('mic_codec_ldo_sid', 0)),
+                int(audio.get('mic_codec_ldo_periph', 0)),
+            ]
+        )
+        props.append(('audio-cfg', u32(*words)))
+        if audio.get('mic_codec'):
+            props.append(('audio-mic-codec', cstr(str(audio['mic_codec']))))
     props.append(('default-boot-args', cstr(default_args)))
 
     for k, v in addrs.items():

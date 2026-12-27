@@ -1498,6 +1498,144 @@ nami_fdt_get_opps(nami_fdt_node_t node, struct nami_fdt_opp *out_opps, uint32_t 
 	return count;
 }
 
+static bool
+fdt_extract_regulator_node(nami_fdt_node_t reg_node, char *res_out, size_t res_cap,
+    uint32_t *min_uv_out, uint32_t *max_uv_out)
+{
+	if (reg_node < 0) {
+		return false;
+	}
+	char name_buf[32];
+	name_buf[0] = '\0';
+
+	/* 1. Downstream Android DT: qcom,resource-name on regulator node or its parent. */
+	const char *rname = nami_fdt_get_string(reg_node, "qcom,resource-name");
+	nami_fdt_node_t par = nami_fdt_parent(reg_node);
+	if ((rname == NULL || rname[0] == '\0') && par >= 0) {
+		rname = nami_fdt_get_string(par, "qcom,resource-name");
+	}
+	if (rname != NULL && rname[0] != '\0') {
+		copy_cstr(name_buf, sizeof(name_buf), rname);
+	} else if (par >= 0) {
+		/* 2. Upstream Linux DT: parent has qcom,pmic-id ("a", "c", ...) and child is ldoN/smpsN/bob. */
+		const char *pmic_id = nami_fdt_get_string(par, "qcom,pmic-id");
+		const char *nname = nami_fdt_node_name(reg_node);
+		if (pmic_id != NULL && pmic_id[0] != '\0' && pmic_id[1] == '\0' && nname != NULL) {
+			const char *pfx = NULL;
+			const char *num = NULL;
+			if (strncmp(nname, "ldo", 3) == 0 && nname[3] >= '0' && nname[3] <= '9') {
+				pfx = "ldo";
+				num = nname + 3;
+			} else if (strncmp(nname, "smps", 4) == 0 && nname[4] >= '0' && nname[4] <= '9') {
+				pfx = "smp";
+				num = nname + 4;
+			} else if (strcmp(nname, "bob") == 0) {
+				pfx = "bob";
+				num = "1";
+			} else if (strncmp(nname, "bob", 3) == 0 && nname[3] >= '0' && nname[3] <= '9') {
+				pfx = "bob";
+				num = nname + 3;
+			}
+			if (pfx != NULL && num != NULL) {
+				size_t pos = 0;
+				while (pfx[pos] != '\0' && pos + 1 < sizeof(name_buf)) {
+					name_buf[pos] = pfx[pos];
+					pos++;
+				}
+				if (pos + 1 < sizeof(name_buf)) {
+					name_buf[pos++] = pmic_id[0];
+				}
+				while (*num >= '0' && *num <= '9' && pos + 1 < sizeof(name_buf)) {
+					name_buf[pos++] = *num++;
+				}
+				name_buf[pos] = '\0';
+			}
+		}
+	}
+
+	if (name_buf[0] == '\0') {
+		return false;
+	}
+	if (res_out != NULL && res_cap > 0) {
+		copy_cstr(res_out, res_cap, name_buf);
+	}
+
+	uint32_t min_uv = 0, max_uv = 0, init_uv = 0;
+	bool has_min = nami_fdt_get_u32(reg_node, "regulator-min-microvolt", &min_uv);
+	bool has_max = nami_fdt_get_u32(reg_node, "regulator-max-microvolt", &max_uv);
+	if (!has_min && !has_max && nami_fdt_get_u32(reg_node, "qcom,init-voltage", &init_uv)) {
+		min_uv = init_uv;
+		max_uv = init_uv;
+	} else {
+		if (!has_min) {
+			min_uv = max_uv;
+		}
+		if (!has_max) {
+			max_uv = min_uv;
+		}
+	}
+	if (min_uv_out != NULL) {
+		*min_uv_out = min_uv;
+	}
+	if (max_uv_out != NULL) {
+		*max_uv_out = max_uv;
+	}
+	return true;
+}
+
+bool
+nami_fdt_get_regulator(nami_fdt_node_t node, const char *supply_prop,
+    char *res_out, size_t res_cap, uint32_t *min_uv_out, uint32_t *max_uv_out)
+{
+	if (!g_fdt_valid || node < 0 || supply_prop == NULL) {
+		return false;
+	}
+	uint32_t ph = 0;
+	if (!nami_fdt_get_u32(node, supply_prop, &ph)) {
+		return false;
+	}
+	nami_fdt_node_t reg_node = nami_fdt_find_phandle(ph);
+	if (reg_node < 0) {
+		return false;
+	}
+	return fdt_extract_regulator_node(reg_node, res_out, res_cap, min_uv_out, max_uv_out);
+}
+
+bool
+nami_fdt_find_regulator(const char *res_name, uint32_t *min_uv_out, uint32_t *max_uv_out)
+{
+	if (!g_fdt_valid || res_name == NULL || res_name[0] == '\0') {
+		return false;
+	}
+	int depth = 0;
+	for (nami_fdt_node_t n = nami_fdt_next_node(NAMI_FDT_NODE_INVALID, &depth);
+	     n >= 0; n = nami_fdt_next_node(n, &depth)) {
+		if (!nami_fdt_node_enabled(n)) {
+			continue;
+		}
+		/* Only consider leaf regulator nodes (have min/max uV or init-voltage). */
+		uint32_t tmp = 0;
+		if (!nami_fdt_get_u32(n, "regulator-min-microvolt", &tmp) &&
+		    !nami_fdt_get_u32(n, "regulator-max-microvolt", &tmp) &&
+		    !nami_fdt_get_u32(n, "qcom,init-voltage", &tmp)) {
+			continue;
+		}
+		char found[32];
+		uint32_t min_uv = 0, max_uv = 0;
+		if (fdt_extract_regulator_node(n, found, sizeof(found), &min_uv, &max_uv) &&
+		    strcmp(found, res_name) == 0) {
+			if (min_uv_out != NULL) {
+				*min_uv_out = min_uv;
+			}
+			if (max_uv_out != NULL) {
+				*max_uv_out = max_uv;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
 /* =========================================================================
  * SYS-11 Board Schema Resolvers (NAMI_PA_* / NAMI_IRQ_* / NAMI_STREAM_*)
  * ========================================================================= */

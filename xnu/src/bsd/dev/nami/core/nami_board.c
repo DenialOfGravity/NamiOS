@@ -43,6 +43,9 @@ SYSCTL_PROC(_nami_board, OID_AUTO, model, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
 SYSCTL_PROC(_nami_board, OID_AUTO, soc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     (void *)nami_board_soc, 0, sysctl_nami_board_str, "A",
     "NamiOS SoC name");
+SYSCTL_PROC(_nami_board, OID_AUTO, wlan_bdf, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    (void *)nami_board_wlan_bdf, 0, sysctl_nami_board_str, "A",
+    "NamiOS board WLAN BDF filename");
 SYSCTL_PROC(_nami_board, OID_AUTO, defaults, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     (void *)nami_board_default_bootargs, 0, sysctl_nami_board_str, "A",
     "NamiOS board-default boot-args");

@@ -143,6 +143,18 @@ bool nami_fdt_get_gpio(nami_fdt_node_t node, const char *prop_name, uint32_t ind
 /* Resolve operating-points-v2 table referenced by node; returns number of OPPs written. */
 uint32_t nami_fdt_get_opps(nami_fdt_node_t node, struct nami_fdt_opp *out_opps, uint32_t max_opps);
 
+/*
+ * Resolve a regulator supply phandle (e.g. "vdd-supply") on `node` to its RPMh/cmd-db
+ * resource name (e.g. "ldoa5", "smpa4") and optional min/max microvolt bounds.
+ * Supports both downstream Android DT (`qcom,resource-name` on node or parent) and
+ * upstream Linux DT (`qcom,pmic-id` on parent + `ldo<N>`/`smps<N>`/`bob` child name).
+ */
+bool nami_fdt_get_regulator(nami_fdt_node_t node, const char *supply_prop,
+    char *res_out, size_t res_cap, uint32_t *min_uv_out, uint32_t *max_uv_out);
+
+/* Look up a regulator node in FDT by RPMh resource name and return its min/max microvolt bounds. */
+bool nami_fdt_find_regulator(const char *res_name, uint32_t *min_uv_out, uint32_t *max_uv_out);
+
 /* --- SYS-11 board schema resolvers (available when nami_board.h is included) --- */
 #if defined(KERNEL) || defined(NAMI_FDT_WITH_BOARD_SCHEMA)
 #ifdef KERNEL

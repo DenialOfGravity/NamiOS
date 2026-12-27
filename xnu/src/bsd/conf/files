@@ -167,6 +167,7 @@ bsd/dev/nami/qcom/sweet_wlan.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_audio.c			standard
 bsd/dev/nami/qcom/sweet_sound.c			optional config_nami_drivers
 bsd/dev/nami/periph/sweet_cs35l41.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_rt5514.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_guard.c			standard
 bsd/dev/nami/qcom/sweet_mic.c			optional config_nami_drivers
 bsd/dev/nami/qcom/sweet_adsp.c			optional config_nami_drivers

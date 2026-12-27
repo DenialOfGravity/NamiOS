@@ -54,7 +54,7 @@
 
 #include <pexpert/arm64/nami_board.h>
 #define SWEET_BC_FRAME_OFF       0x1000u        /* frame 0 CNTBase offset from CNTCTLBase */
-#define SWEET_BC_INTID           (32u + 8u)     /* frame 0 physical timer, SPI 8, level */
+static uint32_t sweet_bc_intid, sweet_pmic_intid, sweet_ipcc_intid, sweet_ipa_gsi_intid, sweet_usb_intid;
 #define SWEET_BC_CVAL_LO         0x20u
 #define SWEET_BC_CVAL_HI         0x24u
 #define SWEET_BC_CTL             0x2cu          /* bit 0 enable, 1 mask, 2 status */
@@ -75,7 +75,7 @@
 #define SWEET_WAKE_OTHER         6u
 #define SWEET_WAKE_DATA          7u     /* PWR-22: cellular data (IPA GSI, INTID 464) */
 
-#define SWEET_PMIC_INTID         513u    /* PWR-20: SPMI PMIC interrupt (PDC pin 1), sweet_keys.c */
+/* PWR-20: SPMI PMIC interrupt (PDC pin 1), sweet_keys.c — loaded from NAMI_IRQ_PMIC */
 
 #define SWEET_PSCI_CPU_OFF       0x84000002ULL
 #define SWEET_PSCI_AFFINITY_INFO 0xC4000004ULL
@@ -518,8 +518,17 @@ sweet_idle_setup(void)
 		sweet_bc = 0;
 		goto out;
 	}
-	if (!sweet_spi_attach(SWEET_BC_INTID, false, sweet_bc_fire, NULL)) {
-		printf("SWEET IDLE: SPI %u attach failed\n", SWEET_BC_INTID);
+	if (!nami_soc_irq(NAMI_IRQ_BC_TIMER, &sweet_bc_intid)) {
+		printf("SWEET IDLE: missing bc_timer board IRQ: power collapse stays off\n");
+		sweet_bc = 0;
+		goto out;
+	}
+	(void)nami_soc_irq(NAMI_IRQ_PMIC, &sweet_pmic_intid);
+	(void)nami_soc_irq(NAMI_IRQ_IPCC, &sweet_ipcc_intid);
+	(void)nami_soc_irq(NAMI_IRQ_IPA_GSI, &sweet_ipa_gsi_intid);
+	(void)nami_soc_irq(NAMI_IRQ_USB_DWC3, &sweet_usb_intid);
+	if (!sweet_spi_attach(sweet_bc_intid, false, sweet_bc_fire, NULL)) {
+		printf("SWEET IDLE: SPI %u attach failed\n", sweet_bc_intid);
 		sweet_bc = 0;
 		goto out;
 	}
@@ -816,13 +825,13 @@ sweet_syssleep_ack_timer_intid(uint32_t expected_intid)
 static uint32_t
 sweet_syssleep_classify_intid(uint32_t intid, uint32_t wake_mask)
 {
-	if (intid == 261 && (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM)) {
+	if (sweet_ipcc_intid != 0 && intid == sweet_ipcc_intid && (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM)) {
 		return SWEET_WAKE_MODEM;
 	}
-	if (intid == 464 && (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM)) {
+	if (sweet_ipa_gsi_intid != 0 && intid == sweet_ipa_gsi_intid && (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM)) {
 		return SWEET_WAKE_DATA;
 	}
-	if (intid == 272 && (wake_mask & SWEET_SYSSLEEP_WAKE_USB)) {
+	if (sweet_usb_intid != 0 && intid == sweet_usb_intid && (wake_mask & SWEET_SYSSLEEP_WAKE_USB)) {
 		return SWEET_WAKE_USB;
 	}
 	if ((wake_mask & SWEET_SYSSLEEP_WAKE_WLAN) && sweet_gic_is_wlan_intid(intid)) {
@@ -844,8 +853,8 @@ sweet_syssleep_pmic_wake(uint32_t hppir, uint32_t wake_mask)
 		sweet_keys_mark_wake_pending(false);
 		return SWEET_WAKE_USB;
 	}
-	if (hppir == SWEET_PMIC_INTID) {
-		sweet_spi_mask(SWEET_PMIC_INTID, true); /* not a wake source: quiet until keys_thread sorts it out */
+	if (sweet_pmic_intid != 0 && hppir == sweet_pmic_intid) {
+		sweet_spi_mask(sweet_pmic_intid, true); /* not a wake source: quiet until keys_thread sorts it out */
 	}
 	return SWEET_WAKE_NONE;
 }
@@ -930,16 +939,31 @@ sweet_boot_cpu_sleep(void)
 	uint32_t wake_reason = SWEET_WAKE_NONE;
 	uint32_t wake_intid = 0;
 
-	/* PWR-14: mask ADSP (LPASS) on shared IPCC INTID 261 so only MPSS modem wakes AP sleep. */
+	if (sweet_bc_intid == 0) {
+		(void)nami_soc_irq(NAMI_IRQ_BC_TIMER, &sweet_bc_intid);
+	}
+	if (sweet_pmic_intid == 0) {
+		(void)nami_soc_irq(NAMI_IRQ_PMIC, &sweet_pmic_intid);
+	}
+	if (sweet_ipcc_intid == 0) {
+		(void)nami_soc_irq(NAMI_IRQ_IPCC, &sweet_ipcc_intid);
+	}
+	if (sweet_ipa_gsi_intid == 0) {
+		(void)nami_soc_irq(NAMI_IRQ_IPA_GSI, &sweet_ipa_gsi_intid);
+	}
+	if (sweet_usb_intid == 0) {
+		(void)nami_soc_irq(NAMI_IRQ_USB_DWC3, &sweet_usb_intid);
+	}
+	/* PWR-14: mask ADSP (LPASS) on shared IPCC INTID so only MPSS modem wakes AP sleep. */
 	sweet_ipcc_syssleep_enter();
 
 	/* Race checks right before entering sleep: pending modem IPCC or held power key. */
 	if ((wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) && sweet_ipcc_pending_nosleep()) {
 		wake_reason = SWEET_WAKE_MODEM;
-		wake_intid = 261;
+		wake_intid = sweet_ipcc_intid;
 	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) && sweet_ipa_syssleep_enter()) {
 		wake_reason = SWEET_WAKE_DATA;
-		wake_intid = 464;
+		wake_intid = sweet_ipa_gsi_intid;
 	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && sweet_keys_power_pressed_nosleep()) {
 		sweet_keys_mark_wake_pending(true);
 		wake_reason = SWEET_WAKE_PWRKEY;
@@ -958,7 +982,9 @@ sweet_boot_cpu_sleep(void)
 
 	/* Drain any stale pre-sleep vtimer / broadcast timer interrupt. */
 	sweet_syssleep_ack_timer_intid(sweet_vtimer_intid);
-	sweet_syssleep_ack_timer_intid(SWEET_BC_INTID);
+	if (sweet_bc_intid != 0) {
+		sweet_syssleep_ack_timer_intid(sweet_bc_intid);
+	}
 
 	uint64_t entry_pa = sweet_idle_entry_pa ? sweet_idle_entry_pa :
 	    ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
@@ -995,7 +1021,7 @@ sweet_boot_cpu_sleep(void)
 		uint32_t pre_cls = sweet_syssleep_pmic_wake(pre_hppir, wake_mask);
 		if (pre_cls != SWEET_WAKE_NONE) {
 			wake_reason = pre_cls;
-			wake_intid = SWEET_PMIC_INTID;
+			wake_intid = sweet_pmic_intid;
 			break;
 		}
 		pre_cls = sweet_syssleep_classify_intid(pre_hppir, wake_mask);
@@ -1024,7 +1050,7 @@ sweet_boot_cpu_sleep(void)
 
 		/* PWR-11: sleep in WFI if a non-wake SPI is pending so PSCI does not bounce. */
 		bool nonwake_pending = (pre_hppir < 1020) && (pre_hppir != sweet_vtimer_intid) &&
-		    (pre_hppir != SWEET_BC_INTID);
+		    (sweet_bc_intid == 0 || pre_hppir != sweet_bc_intid);
 		if (nonwake_pending) {
 			syssleep_last_nonwake = pre_hppir;
 		}
@@ -1085,7 +1111,9 @@ sweet_boot_cpu_sleep(void)
 			if (sweet_bc) {
 				sweet_bc_wr(SWEET_BC_CTL, 0);
 			}
-			sweet_syssleep_ack_timer_intid(SWEET_BC_INTID);
+			if (sweet_bc_intid != 0) {
+		sweet_syssleep_ack_timer_intid(sweet_bc_intid);
+	}
 		}
 
 		if (!used_psci_pd) {
@@ -1115,7 +1143,7 @@ sweet_boot_cpu_sleep(void)
 		uint32_t cls = sweet_syssleep_pmic_wake(hppir, wake_mask);
 		if (cls != SWEET_WAKE_NONE) {
 			wake_reason = cls;
-			wake_intid = SWEET_PMIC_INTID;
+			wake_intid = sweet_pmic_intid;
 			break;
 		}
 		cls = sweet_syssleep_classify_intid(hppir, wake_mask);
@@ -1149,7 +1177,9 @@ sweet_boot_cpu_sleep(void)
 		sweet_bc_wr(SWEET_BC_CTL, 0);
 	}
 	sweet_syssleep_ack_timer_intid(sweet_vtimer_intid);
-	sweet_syssleep_ack_timer_intid(SWEET_BC_INTID);
+	if (sweet_bc_intid != 0) {
+		sweet_syssleep_ack_timer_intid(sweet_bc_intid);
+	}
 
 	cdp->intstack_top = saved_intstack_top;
 	cdp->cpu_reset_handler = (uintptr_t)start_cpu_paddr;

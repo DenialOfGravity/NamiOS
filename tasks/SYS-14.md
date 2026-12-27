@@ -111,3 +111,4 @@ Commit and RAM-boot after each numbered step.
   `sweet_charger.c`: coordinate or wait for its merge first.
 
 ## Result log
+- 2026-12-27 04:22 SYS-14/antigravity [r27-sys16-1 (9F250747)]: Read learnings: kernel L3-L10, power L29-L31, bluetooth L3, build L1-L10, ios16/power L1-L11. Implemented Steps 1-4 (9d24ddc9 FDT RPMh/SPMI/cpufreq/thermal/power/LLCC + 09b4282e shared qcom/nami_tlmm and qcom/nami_geni migrating all 7 callers) and merged main (SYS-16 6def2bc9). Source-only layer-audit and xnu-diff-audit PASS. Next: finish XNU build, run full layer-audit, and RAM-boot verify on Pixel 5.

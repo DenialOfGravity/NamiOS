@@ -75,36 +75,18 @@
 #define A6_PREEMPT_NONE		0u
 #define A6_PREEMPT_TRIGGERED	1u
 
-/*
- * Which Adreno this kernel drives: 640 (flame, SM8150), 618 (sunfish, SM7150, legacy GMU) or
- * 620 (redfin, SM7250 lito: A650-family GMU and register spec, HFI v2, 512 KB GMEM).
- */
-#ifndef A6_GPU_ID
-#define A6_GPU_ID		620	/* redfin (sunfish: 618, flame: 640) */
-#endif
-
 extern uint64_t a6_pa_gpu, a6_pa_gpucc, a6_pa_smmu, a6_pa_fb;
+extern uint64_t a6_fb_size, a6_fb_buf_off;
 bool a6_board_addrs_init(void);
+uint32_t a6_chip_id(void);
+const char *a6_chip_name(void);
+uint32_t a6_gmu_log_va(void);
+void a6_bcm_names(const char **mc, const char **sh);
+void a6_chip_info_str(char *buf, size_t len);
 
 #define A6_FB_PA		a6_pa_fb
-
-#if A6_GPU_ID == 620
-/*
- * 0904: two panel buffers for the GPU present (sweetfbflip=1): the front one ABL scans out, the back
- * one A6_FB_BUF_OFF above it, both inside the splash region. Mapped for the GPU: 10 x 2 MB.
- */
-#define A6_FB_SIZE		0x1400000ull
-#define A6_FB_BUF_OFF		0xa00000ull
-#define A6_CHIP_ID		0x06020000ull	/* redfin live DT qcom,chipid */
-#elif A6_GPU_ID == 618
-#define A6_FB_SIZE		0xa00000ull	/* mapped for the GPU: 5 x 2 MB */
-#define A6_FB_BUF_OFF		0ull		/* one panel buffer */
-#define A6_CHIP_ID		0x06010800ull	/* sunfish DT qcom,chipid */
-#else
-#define A6_FB_SIZE		0xa00000ull
-#define A6_FB_BUF_OFF		0ull
-#define A6_CHIP_ID		0x06040001ull
-#endif
+#define A6_FB_SIZE		a6_fb_size
+#define A6_FB_BUF_OFF		a6_fb_buf_off
 
 struct a6_ring_state {
 	uint32_t wptr;			/* ring write pointer, dwords */
@@ -310,11 +292,7 @@ uint32_t a6_blit_ib(const struct a6_gpu *g, const struct a6_blit *b, uint32_t *d
 #define A6_SMMU_CB(n)		(A6_SMMU + 0x8000 + 0x1000ull * (n))
 #define A6_FSR_FAULT		0xc00001feu
 #define A6_GMEM_LOG_OFF		0x91000ull
-#if A6_GPU_ID == 618
-#define A6_GMU_LOG_VA		0x60010000u	/* sunfish: kgsl order puts HFI at 0x60001000 */
-#else
-#define A6_GMU_LOG_VA		0x60001000u
-#endif
+#define A6_GMU_LOG_VA		a6_gmu_log_va()
 #define A6_GMU_LOG_SIZE		0x4000u
 
 #endif

@@ -437,6 +437,10 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 - (instancetype)initWithDescriptor:(MTLTextureDescriptor *)descriptor blockW:(unsigned)bw blockH:(unsigned)bh bytes:(unsigned)bytes;
 @end
 
+/* (GPU-49 B13) OUT: heap resources made, refused by a full heap, sizes given back; returns HM_HEAP_REUSE */
+int hm_heap_counted(unsigned long long out[3]);
+extern unsigned long long hm_textures_made;
+
 @interface NamiMetalHeap : NSObject <MTLHeap> {
 	id<MTLDevice> _device;
 	NSString *_label;

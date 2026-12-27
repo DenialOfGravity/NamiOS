@@ -2542,6 +2542,7 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 	MTLTextureUsage usage;
 	MTLTextureSwizzleChannels swizzle;
 
+	__atomic_fetch_add(&hm_textures_made, 1, __ATOMIC_RELAXED);
 	descriptor = hm_xr10_descriptor(descriptor);   /* (redfin hmv4) */
 	if (hm_timeline_on() && descriptor != nil && [descriptor width] * [descriptor height] >= 500000) {
 		hm_print("timeline: a texture of %lux%lu, format %lu, storage %lu, usage %#lx (not a surface)\n", (unsigned long)[descriptor width],

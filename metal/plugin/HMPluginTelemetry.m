@@ -689,6 +689,19 @@ hm_prof_note(hakios_metal_cb *cb, double gpu, BOOL present)
 				 getenv("HM_UBWC_RT") ? getenv("HM_UBWC_RT") : "unset", getenv("HM_GMEM") ? getenv("HM_GMEM") : "unset");
 			memcpy(wasU, u, sizeof(wasU));
 		}
+		{   /* (GPU-49 B13) HM_HEAP_REUSE: what heaps were asked for, against every texture made */
+			static unsigned long long wasH[3], wasT;
+			unsigned long long h[3];
+			const int reuse = hm_heap_counted(h);
+			const unsigned long long made = __atomic_load_n(&hm_textures_made, __ATOMIC_RELAXED);
+
+			hm_print("prof: sync: heap: a frame: %.2f textures made in all, %.2f resources from heaps, %.2f refused by a full heap, "
+				 "%.2f sizes given back; totals %llu / %llu / %llu / %llu (HM_HEAP_REUSE=%d)\n",
+				 (made - wasT) / frames, (h[0] - wasH[0]) / frames, (h[1] - wasH[1]) / frames, (h[2] - wasH[2]) / frames,
+				 made, h[0], h[1], h[2], reuse);
+			memcpy(wasH, h, sizeof(wasH));
+			wasT = made;
+		}
 		{   /* (ws-hm-sbar) HM_FETCH_ORDER: framebuffer-fetch barriers in sysmem passes, and fetching draws ordered without one */
 			static unsigned long long wasF[2];
 			unsigned long long f[3];

@@ -557,6 +557,35 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 }
 @end
 
+/*
+ * (GPU-49 B13) HM_HEAP_REUSE=0|1: whether a resource counted against a heap gives its size back when it goes (and names the
+ * heap in -heap). Default: 1, but 0 in backboardd. CoreAnimation asks its transient surface heap first and the device only when
+ * the heap says nil. Its own surfaces it pools; a heap's it destroys after the frame. While each resource here is an
+ * allocation of its own, a heap that never fills makes a new texture for every pass, where a full one leaves CA its pool.
+ * (The same was measured on the davinci port, hakios-xnu-kernel-davinci 9c7b4fad.)
+ */
+static int
+hm_heap_reuse_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("HM_HEAP_REUSE");
+
+		on = e != NULL && e[0] != 0 ? atoi(e) != 0 : strcmp(getprogname(), "backboardd") != 0;
+	}
+	return on;
+}
+/* counted resources made, refused because the heap was full, sizes given back (HM_PROF prints them) */
+static unsigned long long hm_heap_counts[3];
+unsigned long long hm_textures_made;   /* every -newTextureWithDescriptor: of the device, a heap's among them */
+int
+hm_heap_counted(unsigned long long out[3])
+{
+	for (int i = 0; i < 3; i++) out[i] = __atomic_load_n(&hm_heap_counts[i], __ATOMIC_RELAXED);
+	return hm_heap_reuse_on();
+}
+
 @implementation NamiMetalHeap
 
 - (NSUInteger)allocatedSize { return [_descriptor size]; }
@@ -638,10 +667,12 @@ HM_REFUSES_OUT_LOUD
 	const BOOL fits = size <= cap && cur <= cap - size;
 	if (fits) _used += size;
 	os_unfair_lock_unlock(&_lock);
+	__atomic_fetch_add(&hm_heap_counts[fits ? 0 : 1], 1, __ATOMIC_RELAXED);
 	if (!fits) {
 		[resource release];
 		return nil;
 	}
+	if (!hm_heap_reuse_on()) return resource;   /* its -heap stays nil and its size stays used */
 	if ([resource isKindOfClass:[NamiMetalBuffer class]]) {
 		[(NamiMetalBuffer *)resource hakiosSetCountedHeap:self bytes:size];
 	} else if ([resource isKindOfClass:[NamiMetalTexture class]]) {
@@ -655,6 +686,7 @@ HM_REFUSES_OUT_LOUD
 	os_unfair_lock_lock(&_lock);
 	_used = _used >= bytes ? _used - bytes : 0;
 	os_unfair_lock_unlock(&_lock);
+	__atomic_fetch_add(&hm_heap_counts[2], 1, __ATOMIC_RELAXED);
 }
 /* (USR-12) HM_HEAP_ALIAS=1 (default): a kernel's temporary texture made from a private heap lies in the heap's memory, and
  * after -makeAliasable another may lie over it. Espresso's MPSEngine makes one heap for all blobs of a colour of its

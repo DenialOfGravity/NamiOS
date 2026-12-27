@@ -4,7 +4,7 @@
 #     VideoToolbox (24C69 vtLoadVideoDecodersGuts, 0x18f3b20a8) dlopens in every process that decodes and that iOS
 #     leaves empty. H.264, HEVC Main and Main 10.
 #   out/ExampleIPB.videoencoder   the same for /System/Library/VideoEncoders/ (ExampleIPBEncoderRegister): H.264, HEVC.
-# Both run in videocodecd. Each is a client of the kernel driver (IOService SweetVenus, xnu/src/bsd/dev/sweet_venus.c).
+# Both run in videocodecd. Each is a client of the kernel driver (IOService SweetVenus, xnu/src/bsd/dev/nami/qcom/nami_venus.c).
 # arm64e cpusubtype 0x80000002 + 8-byte LC_SYMTAB.stroff as for every library loaded into iOS processes (learnings
 # macho L1), then an ad hoc signature. Sources from ios-redfin phone/video (MIT, see CREDITS.md).
 set -euo pipefail

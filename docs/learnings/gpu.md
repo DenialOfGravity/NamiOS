@@ -1,0 +1,20 @@
+# Learnings: gpu
+
+Hints from working sessions, not verified documentation: each entry says what was seen, on which image, how (evidence) and how sure. Check before relying on one; add `confirmed` or `CONTRADICTED` under it (`pa27 learn gpu --confirm N` / `--contradict N WHY`) instead of editing it.
+
+### L1 · 2026-12-27 04:09 · SYS-16/antigravity · r27-sys16-1 (9F250747) · observed
+On Pixel 5 SM7250 downstream Android FDT, qcom,kgsl-3d0@3d00000 splits GPU OPPs across two nodes: child qcom,gpu-pwrlevel-bins/qcom,gpu-pwrlevels-{0,1,3} holds descending qcom,gpu-freq (Hz) per qcom,speed-bin (0 and 0x84: 625/500/400/275/0 MHz; 0x73: 540/400/275/0 MHz), while operating-points-v2 (gpu-opp-table) maps all 8 frequencies to their RPMh ARC voltage corner inside opp-microvolt (0x40=64, 0x80=128, 0xc0=192, 0x100=256, 0x140=320, 0x180=384) instead of upstream opp-level; qcom,gmu@3d6a000 has no operating-points-v2 so GMU OPP (200 MHz @ corner 48) falls back to the chip catalog.
+Evidence: Pixel 5 PVT DTB (700572 B) + live RAM-boot r27-sys16-1 (UUID 9F250747): nami.gpu.chip_info opp(fdt:pwrlevels)=275@64,400@128,500@192,625@256 gmu(catalog)=200@48
+
+### L2 · 2026-12-27 04:09 · SYS-16/antigravity · r27-sys16-1 (9F250747) · observed
+Deriving sweet_gpu.c unmanaged GPU pool ranges (<4 GB) from ABL live FDT /memory minus /reserved-memory on SM7250 must skip the low subsystem/TZ/PIL DDR bank (0x80000000..0xbbb00000, which has unlisted XBL/TZ/XPU gaps between PIL regions) and exclude a 4 MB window at NAMI_PA_KREGISTRY (0xc8000000..0xc8400000, confirming ios16/boot L4 on iOS 27.3: FDT only lists 64 KB kregistry_mem@c8000000 while a620_zap PAS auth locks kregistry+0x100000 under TZ XPU), plus NAMI_PA_WLAN_POOL (16 MB), NAMI_PA_RMTFS_MEM (2.5 MB rounded to 2 MB), XNU DRAM, and boot_args.Video. Because _PE_state is absent from arm64 config/*.exports (fails layer-audit kpi), qcom/ drivers read boot_args.Video and physBase/memSize via nami_board_boot_video() and nami_board_dram() in pexpert/arm/nami_board_dt.c.
+Evidence: r27-sys16-1 (UUID 9F250747, 415s uptime, 6842 allocs, peak 855 MB, 0 refusals, 0 SMMU faults): nami.gpu.pool_ranges='src=fdt n=3 total=936MB 0xc4000000+64M 0xc8400000+380M 0xe1400000+492M'; layer-audit.py --check 0 new
+
+### L3 · 2026-12-27 11:36 · SYS-18/antigravity · r27-sys15-final (59092565) · inferred
+NamiAccelerator (iokit/Kernel/arm/nami/qcom/SweetAccelerator.cpp) matches IOResources from KernelConfigTables.cpp during early IOKit boot before BSD nami_startup_run() invokes NAMI_STARTUP_ENTRY(40, 'gpu', sweet_gpu_startup) -> a6_board_addrs_init(), so GPU properties derived from the A6xx catalog (such as NamiGPUCaps on IOAcceleratorES) cannot assume caps exist during NamiAccelerator::start(); registering a one-way observer via nami_gpu_caps_set_observer() in core/nami_gpu.c publishes NamiGPUCaps regardless of init order while preserving call=0/kpi=0 and NAMI_NO_DRIVERS=1 linking
+Evidence: task/SYS-18 commits 25c3121f..20cf1373; KernelConfigTables.cpp:127 vs sweet_gpu.c:4921; builds/xnu/task_SYS-18-bceb0e152b (full + NAMI_NO_DRIVERS=1 ISA ok); layer-audit --check call:0 kpi:0 hw:5(0 new); builds/hmetal-mesa/task_SYS-18-20cf13731c ok (hm_caps_test 0 failures)
+- confirmed 2026-12-27 12:01 by SYS-18/antigravity on r27-sys18-1 (904585AB)
+
+### L4 · 2026-12-27 17:22 · SYS-32/antigravity · r27-sys29-2 (8BAF278E) · observed
+NamiMetal chipFor() checks (id & c->chipIdMask) == c->chipId, so wildcarded rows (mask 0xffffff00) must store a zero low patch byte in ChipInfo::chipId (e.g. 0x06040000 for Adreno 640 so DT qcom,chipid 0x06040001 and Mesa 0x060400ff both match), and compiler.cpp makeCompiler() aborts at runtime if ChipInfo.{regSizeVec4,fibersPerSp,waveGranularity,csSharedMemSize} diverge from Mesa 25.0.7 freedreno_devices.h (FD618 __info7: 96/2048/2/32K, tile_align 32x32, 512K GMEM; FD640 __info11: 96/8192/2/32K, tile_align 32x16, 1M GMEM).
+Evidence: Local Mesa 25.0.7 freedreno_devices.py + build-host freedreno_devices.h (__info7/__info11); metal/core/compiler.cpp:145; task/SYS-32 commit 3b30ba4c; metal make test (503/503 pass) + test_sys32_catalogs.py

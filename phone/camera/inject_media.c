@@ -4,7 +4,7 @@
  * redfin: this file is HackiOS's (MIT, LICENSE.HackiOS; hackios-xnu-userland a79ff07 userland/src/inject_media.c), built
  * into RedwoodAudio.driver, which mediaserverd loads as a HAL plug-in: no injection needed. Changed for the
  * iPhone X's iOS 16.7.x on the Pixel 5: no iOS 16.5 addresses are trusted (methods replaced by class and selector;
- * the Metal device list and FigFlashlight's callers left alone), the flashlight is sysctl kern.sweet_torch.
+ * the Metal device list and FigFlashlight's callers left alone), the flashlight is sysctl nami.cam.torch.
  *
  * mediaserverd is the audio server, and also the camera's: the capture stack of CMCapture lives
  * in the same process. Soon after it starts, that stack "prewarms" the Core Image filters of the
@@ -283,13 +283,13 @@ stitcher_render(id self, SEL selector, void *sample_buffer, id input)
 static void
 flashlight_set(uint32_t level)
 {
-	/* redfin: sysctl kern.sweet_torch (xnu 0918) in place of HackiOS's /dev/redwood-torch */
+	/* redfin: sysctl nami.cam.torch (xnu 0918) in place of HackiOS's /dev/redwood-torch */
 	int value = (int)level;
-	bool taken = sysctlbyname("kern.sweet_torch", NULL, NULL, &value, sizeof(value)) == 0;
+	bool taken = sysctlbyname("nami.cam.torch", NULL, NULL, &value, sizeof(value)) == 0;
 
 	if (!taken || torch_said < 40) {
 		torch_said++;
-		say("redwood: mediaserverd: the flashlight at %u of 1000%s\n", level, taken ? "" : " (NOT TAKEN by kern.sweet_torch)");
+		say("redwood: mediaserverd: the flashlight at %u of 1000%s\n", level, taken ? "" : " (NOT TAKEN by nami.cam.torch)");
 	}
 }
 
@@ -730,7 +730,7 @@ audio_source_no_silence_fill(id self)
 	static Ivar ivar;
 	static bool looked;
 
-	if (!im_flag_bool("kern.sweet_cam_tsfix", "/private/var/local/camera-tsfix", false, 0)) {
+	if (!im_flag_bool("nami.cam.tsfix", "/private/var/local/camera-tsfix", false, 0)) {
 		return;
 	}
 	if (!looked) {
@@ -1930,7 +1930,7 @@ flashlight_classes(void)
 static bool
 noml_on(void)
 {
-	return im_flag_bool("kern.sweet_cam_noml", "/private/var/local/camera-noml", false, 1);
+	return im_flag_bool("nami.cam.noml", "/private/var/local/camera-noml", false, 1);
 }
 
 #define NOML_SWITCH(fn, what)                                                                                     \
@@ -2331,7 +2331,7 @@ redwood_media_init(void)
 	if (name == NULL || (strcmp(name, "cameracaptured") != 0 && strcmp(name, "mediaserverd") != 0)) {
 		return;
 	}
-	/* Allow HakiosMetal to expose the MTLDevice to cameracaptured (HMPluginDevice checks HAKIOS_METAL_ALL);
+	/* Allow NamiMetal to expose the MTLDevice to cameracaptured (HMPluginDevice checks HAKIOS_METAL_ALL);
 	 * required by FigCapturePreviewSinkPipeline.m:835 for Back Triple / Dual Wide preview graphs. */
 	if (access("/private/var/local/camera-no-metal", F_OK) != 0) {
 		setenv("HAKIOS_METAL_ALL", "1", 1);
@@ -2359,12 +2359,12 @@ redwood_media_init(void)
 		int level = 0;
 		size_t size = sizeof(level);
 
-		torch = sysctlbyname("kern.sweet_torch", &level, &size, NULL, 0) == 0 ? 1 : -1;
+		torch = sysctlbyname("nami.cam.torch", &level, &size, NULL, 0) == 0 ? 1 : -1;
 	}
 	camera = access("/dev/redwood-camera", F_OK) == 0;
 	if (torch >= 0) {
 		flashlight_classes();
-		say("redwood: mediaserverd: the kernel has a flashlight (kern.sweet_torch)\n");
+		say("redwood: mediaserverd: the kernel has a flashlight (nami.cam.torch)\n");
 	}
 	if (!camera) {
 		/* redfin: without the kernel's camera (sweetcamdev=1) nothing of the capture stack is touched */

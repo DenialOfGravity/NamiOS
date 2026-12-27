@@ -13,7 +13,7 @@
  *
  *   Auto-disables when Metal is active:
  *     - boot-arg `metal=1` is present, OR
- *     - a Metal plugin bundle (`HakiosMetal.bundle` or `ArcturusEngine.bundle`) is installed AND
+ *     - a Metal plugin bundle (`NamiMetal.bundle` or `ArcturusEngine.bundle`) is installed AND
  *       `IOAcceleratorES` is registered in the IORegistry.
  *   Boot-arg `poster_collections=1` forces the fallback even when Metal is active.
  *
@@ -100,14 +100,14 @@ boot_arg_given(const char *word)
 	return false;
 }
 
-/* Detect active Sweet/HakiOS Metal stack without forcing early Metal framework init. */
+/* Detect active NamiMetal stack without forcing early Metal framework init. */
 static bool
 metal_is_active(void)
 {
 	if (boot_arg_given("metal=1")) {
 		return true;
 	}
-	if (access("/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal", F_OK) != 0 &&
+	if (access("/System/Library/Extensions/NamiMetal.bundle/NamiMetal", F_OK) != 0 &&
 	    access("/System/Library/Extensions/ArcturusEngine.bundle/ArcturusEngine", F_OK) != 0) {
 		return false;
 	}

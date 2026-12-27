@@ -8,7 +8,7 @@
 
 Writes DIR/report.txt, DIR/session.json and DIR/report.html (timeline + screenshot thumbnails).
 
-What it does (sweettrace events read with sweet-trace.py's Trace; chunks are read one after the other; files that
+What it does (sweettrace events read with nami-trace.py's Trace; chunks are read one after the other; files that
 are contiguous (sweettrace -s rotation: file N ends at the time stamp where N+1 starts) are read as ONE trace: the
 scheduler / IPC / call state carries over, so nothing is lost at the file boundaries):
   - interactions: TOUCH events (kernel 0994 HID samples; fallback: klog "SWEET HID: touch N down/up" lines) grouped
@@ -52,7 +52,7 @@ import time
 from array import array
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'sweet-trace.py'))
+_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'nami-trace.py'))
 st = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(st)
 
@@ -211,7 +211,7 @@ def scan_chunk(path, g, log, carry=None):
     tend = T.end_abs * k
     carry = {'tend': tend, 'cpu_cur': cpu_cur, 'cpu_on': cpu_on, 'cpu_intr': cpu_intr, 'off_start': off_start,
              'pend': pend, 'stack': stack, 'names': names_pending}
-    # GPU clock -> mach seconds (as sweet-trace.py), per chunk
+    # GPU clock -> mach seconds (as nami-trace.py), per chunk
     if cal:
         if len(cal) >= 2 and cal[-1][0] != cal[0][0]:
             tpa = (cal[-1][0] - cal[0][0]) / (cal[-1][1] - cal[0][1])
@@ -314,7 +314,7 @@ class Ana:
         self.main = {}
         for (pid, tid), n in per.most_common():
             self.main.setdefault(pid, tid)
-        # commits (as sweet-trace.py --chain): bursts of main-thread messages to backboardd (< 0.5 ms apart) with
+        # commits (as nami-trace.py --chain): bursts of main-thread messages to backboardd (< 0.5 ms apart) with
         # >= 3 messages or one >= 500 bytes; the time is the burst's first message
         self.commits = collections.defaultdict(list)
         self.commit_bytes = collections.defaultdict(list)     # bytes of each burst (parallel to commits)

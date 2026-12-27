@@ -63,7 +63,7 @@ exploration. Keep it lean:
   revert them when done. Check `kern.uuid` (`pa_run(['snap','--short'])`) before trusting a measurement.
 - Never `fastboot`, never flash firmware partitions, never relock the bootloader. `flash-boot` needs the owner to
   run `pa27 approve flash-boot NAME` first.
-- Visual checks (task row `Visual check = yes`): take a `screen` lease, set `kern.sweet_ubwc_disp=0` for the shots,
+- Visual checks (task row `Visual check = yes`): take a `screen` lease, set `nami.display.ubwc_disp=0` for the shots,
   and restore `1` in a trap so it is restored even on failure. Never benchmark with UBWC off.
 
 ## 6. The owner, approvals and turn endings

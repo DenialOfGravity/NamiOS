@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""swtr-reduce.py IN.swtr OUT.swtr [PROC ...]: keep only what sweet-trace.py needs for the frame chain of the given
+"""swtr-reduce.py IN.swtr OUT.swtr [PROC ...]: keep only what nami-trace.py needs for the frame chain of the given
 processes (default backboardd SpringBoard Preferences): all 0994 events, IPC kmsg info, the MACH_IPC_MSG_SEND / RECV
-events (msgh_id, kmsg) of their threads (for sweet-trace.py --ipc / --chain), thread names, interrupts, wakes of their
+events (msgh_id, kmsg) of their threads (for nami-trace.py --ipc / --chain), thread names, interrupts, wakes of their
 threads and context switches in/out of their threads. Same file format, events in time order."""
 import struct
 import sys

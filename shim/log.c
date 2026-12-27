@@ -6,10 +6,31 @@
 
 char log_buf[LOG_SIZE] __attribute__((aligned(4096)));
 uint32_t log_len;
+static uintptr_t pl011_base;
+
+void log_set_pl011(uintptr_t base)
+{
+	pl011_base = base;
+}
+
+static void pl011_putc(char c)
+{
+	if (!pl011_base)
+		return;
+	if (c == '\n') {
+		while (*(volatile uint32_t *)(pl011_base + 0x18) & (1u << 5))
+			;
+		*(volatile uint32_t *)(pl011_base + 0x00) = '\r';
+	}
+	while (*(volatile uint32_t *)(pl011_base + 0x18) & (1u << 5))
+		;
+	*(volatile uint32_t *)(pl011_base + 0x00) = (uint8_t)c;
+}
 
 struct sink {
 	char *buf;
 	unsigned size, len;
+	int serial;
 };
 
 static void put(struct sink *s, char c)
@@ -17,6 +38,8 @@ static void put(struct sink *s, char c)
 	if (s->len + 1 < s->size)
 		s->buf[s->len] = c;
 	s->len++;
+	if (s->serial)
+		pl011_putc(c);
 }
 
 static void put_num(struct sink *s, uint64_t v, unsigned base, int width, int zero, int neg)
@@ -103,7 +126,7 @@ static void vformat(struct sink *s, const char *fmt, va_list ap)
 
 int fmt_vsnprintf(char *out, unsigned size, const char *fmt, va_list ap)
 {
-	struct sink s = { out, size, 0 };
+	struct sink s = { out, size, 0, 0 };
 	vformat(&s, fmt, ap);
 	if (size)
 		out[s.len < size ? s.len : size - 1] = 0;
@@ -121,7 +144,7 @@ int fmt_snprintf(char *out, unsigned size, const char *fmt, ...)
 
 void log_vprintf(const char *fmt, va_list ap)
 {
-	struct sink s = { log_buf + log_len, LOG_SIZE - log_len, 0 };
+	struct sink s = { log_buf + log_len, LOG_SIZE - log_len, 0, 1 };
 	vformat(&s, fmt, ap);
 	log_len += s.len < s.size ? s.len : (s.size ? s.size - 1 : 0);
 }

@@ -53,6 +53,10 @@
 #                             --confirm N / --contradict N WHY on someone else's
 #   pa27 learnings [TOPIC] [--grep RE] [--ios16]   read them before guessing: hints, not facts (flags: confirmed,
 #                             CONTRADICTED, other kernel); includes the iOS 16.7 mirror tagged [iOS 16] (less certain)
+#   pa27 names NAME...|--check [FILE...]|--rewrite FILE...   old names <-> NamiOS names (AGENTS.md "NamiOS names")
+#   pa27 kexts [--check-sync] [--device redfin] [--only KEXT] [--out DIR] [--kernel PATH]
+#                             build & prelink-verify drop-in .kext packs from the current worktree's devices/<dev>/kexts.toml
+#                             (use with MKIMAGE_KEXTS=DIR pa27 mkimage ... for NAMI_NO_DRIVERS=1 drop-in kext images)
 #   pa27 learnings --task ID    the topics in ID's Learnings row with their newest entries (pa27 start prints it too)
 #                             The holder's lease ends after 20 min without its pa27 calls (PA_ACTOR=TASK/agent renews it):
 #                             then anyone may pa27 start; pa27 log + pa27 snap show what the dead session left.
@@ -105,12 +109,13 @@
 #                             per process the hakios-metal dispatcher tripped (reason, age), or "metal: all on hm".
 #                             --short: ~10 lines (kernel, uptime, temp/thermal, link, crashes, metal, overrides, drift)
 #   pa27 fallback [clear PROC...|clear all|test PROC]
-#                             (ws-hm-fallback) the hakios-metal dispatcher's fallbacks to SweetMetal2: trip markers with
+#                             HISTORY (SYS-10 removed the dispatcher and SweetMetal2: NamiMetal is the only driver). Shows what
+#                             an older build left: the dispatcher's fallbacks to SweetMetal2: trip markers with
 #                             their reasons (.why), m2-fallback, m2-procs, hm-off, the hm build, fallback.log's tail.
 #                             clear: deletes the trip marker; the owner allows clearing to return to the newest driver.
 #                             Removes the marker(s), .why (kept as .why.cleared-TIME), the m2-fallback and trip-test lines,
 #                             adds "c TIME" to the starts file (earlier starts no longer count), then restarts the process
-#                             once on purpose (sweetctl kill: not counted; backboardd in the list: only it is restarted,
+#                             once on purpose (namictl kill: not counted; backboardd in the list: only it is restarted,
 #                             its followers come back with it). test PROC: trip-test lists PROC and it restarts once:
 #                             its next start trips with reason "test" (undo: pa27 fallback clear PROC).
 #   pa27 lock                   who holds the phone lock
@@ -120,19 +125,19 @@
 #                             change says off), an up-swipe so press-to-wake doesn't re-sleep it ~6 s later (unlocks
 #                             the lock screen; no-op on home), then p disp on. Retried once. Taps work after it.
 #   pa27 awake on|off|status    keep the phone running while you work or measure: on = no AP system sleep
-#                             (kern.sweet_syssleep 0, a temp override: hold a lease), then pa27 wake; off = back to the
-#                             profile. Since PWR-20 a cabled phone does not system-sleep anyway (kern.sweet_sleep_on_ac
+#                             (nami.sched.syssleep 0, a temp override: hold a lease), then pa27 wake; off = back to the
+#                             profile. Since PWR-20 a cabled phone does not system-sleep anyway (nami.sched.sleep_on_ac
 #                             0): needed on battery and on older kernels, where programs on it stand still while it
-#                             sleeps. To test sleep on the cable: sctl kern.sweet_sleep_on_ac N (N seconds, wakes
+#                             sleeps. To test sleep on the cable: sctl nami.sched.sleep_on_ac N (N seconds, wakes
 #                             itself; tasks/PWR-20.md). The screen itself still auto-locks after ~60 s without
 #                             input: pa27 wake again before anything on screen
 #   pa27 sleep                  iOS's own sleep (power key, only when it is awake), then p disp off
 #   pa27 shot [NAME] [--panel]  screenshot -> logs/shots/NAME-MMDD-HHMMSS.png + .thumb.jpg (360 px, cheap to look at).
-#                             Display compression on (kern.sweet_ubwc_disp 1, the default): iOS draws the screen again
+#                             Display compression on (nami.display.ubwc_disp 1, the default): iOS draws the screen again
 #                             (scap), saved as NAME-ios-*.png. Right for what is on screen (UI, text, an app), but it
 #                             CANNOT show a fault of the display side or of the frame that was really shown (tearing,
-#                             flicker, layers, compression damage). Display and GPU work: kern.sweet_ubwc_disp 0 and
-#                             sweetctl kill backboardd, pa27 shot --panel, then both again with 1.
+#                             flicker, layers, compression damage). Display and GPU work: nami.display.ubwc_disp 0 and
+#                             namictl kill backboardd, pa27 shot --panel, then both again with 1.
 #                             --panel (and always with compression off) reads the panel's own memory: it finds what the display engine scans (direct slot surface or the panel buffer) first
 #                             composed: every pipe CTL0/1 stages, src rect -> dst rect, mixer blend (mdp-layers.py);
 #                             prints one line per layer (+ NAME-*.layers.txt); PA_SHOT_V1=1: VIG0 only (old)
@@ -159,7 +164,7 @@
 #                             interactive start/stop real hand-swipe trace (tools/agent/hand-trace.py): zero injected
 #                             touches, captures kdebug + klog + all 5 GPU-24 blind-spot metrics on stop
 #   pa27 framecap NAME [--proc backboardd] [--frames 1] [--ir3 TSV] [--swipe pages|cc|none|"X0 Y0 X1 Y1 MS"] [--ctr overview|SPEC]
-#                             arm HakiosMetal per-call frame capture via /var/tmp/hm-framecap-go, enable a6xx
+#                             arm NamiMetal per-call frame capture via /var/tmp/hm-framecap-go, enable a6xx
 #                             hardware counters, pull LZ4-compressed .hmcap, analyse -> logs/framecap/NAME-*/
 #   pa27 session NAME [SECS] [--chunk S] [--shots S] [--pull auto|live|end] [--no-analyse] [--no-lock] [--no-rotate]
 #                             free-form UI session recorder (tools/agent/pa-session.sh): you use the phone, it records
@@ -212,7 +217,7 @@ pa_help() {
 # The Python tools behind these print their own.
 if [[ ${2:-} == -h || ${2:-} == --help ]]; then
 	case $1 in
-	start|end|note|log|holder|flashed|approve|lease|locks|overlay|train|test|tasks|newtask|checkpoint|merge-check|learn|learnings|state|tidy|handtrace) ;;
+	start|end|note|log|holder|flashed|approve|lease|locks|overlay|train|test|tasks|names|newtask|checkpoint|merge-check|learn|learnings|state|tidy|handtrace) ;;
 	*) pa_help "$1"; exit 0;;
 	esac
 fi
@@ -338,8 +343,10 @@ pa_oslog() {	# PROC SECS [--grep RE] [--raw]
 	[ -n "$proc" ] && [[ $secs =~ ^[0-9]+$ ]] || { echo "pa27 oslog PROC SECS [--grep RE] [--raw] [--debug]"; return 2; }
 	shift 2; while [ $# -gt 0 ]; do case $1 in --grep) grep=$2; shift 2;; --raw) raw=1; shift;; --debug) lv=-l; shift;; *) shift;; esac; done
 	[ "$secs" -le 300 ] || { echo "oslog: SECS capped at 300"; secs=300; }
-	mkdir -p "$P/logs/oslog"; f=$P/logs/oslog/$proc-$(date +%m%d-%H%M%S).txt
-	ssh_to "$(pick_host)" "/var/local/bin/oslog -t $secs $lv $proc" > "$f" 2>&1
+	local safe_proc=${proc//[^A-Za-z0-9._-]/_}
+	local qproc="'${proc//\'/\'\\\'\'}'"
+	mkdir -p "$P/logs/oslog"; f=$P/logs/oslog/$safe_proc-$(date +%m%d-%H%M%S).txt
+	ssh_to "$(pick_host)" "/var/local/bin/oslog -t $secs $lv $qproc" > "$f" 2>&1
 	[ -s "$f" ] || { echo "oslog: no $proc lines in $secs s${lv:+ (incl. info/debug)}${lv:- (errors/defaults only; --debug adds info/debug)}"; return 0; }
 	if [ -n "$raw" ]; then python3 "$T/logdigest.py" "$f" --label "${f#$P/}" ${grep:+--grep "$grep"} --lines 40
 	else python3 "$T/logdigest.py" "$f" --label "${f#$P/}" ${grep:+--grep "$grep"}; fi
@@ -455,13 +462,14 @@ EOF
 }
 
 # ---------------------------------------------------------------- (ws-hm-fallback) the Metal dispatcher's fallbacks
-# The dispatcher (phone/hmetal/bench/m2shim.m, /System/Library/Extensions/SweetMetal2.bundle) puts a process on
+# HISTORY: the dispatcher (m2shim.m) and SweetMetal2 are gone since SYS-10: every process runs NamiMetal.bundle, with no
+# second driver to fall back to. This only reads and clears what an older bundle left on the phone. It put a process on
 # SweetMetal2 after a crash trip; markers: ca/bbd-hm.tripped (backboardd), DARWIN_USER_TEMP_DIR/hakios-metal-NAME.m2
 # (others: /private/var/tmp or the app container's tmp), each with MARKER.why; trips/NAME.why; m2-fallback; fallback.log.
 hmfb_phone() {	# the phone side (dash + toybox): status | clear NAME... | test NAME
 cat <<'EOS'
 PT=/var/local/bin/toybox; D=/private/var/local/hmetal; now=$($PT date +%s); mode=$1; shift
-B=$D/lib/HakiosMetal.bundle/HakiosMetal; [ -f $B ] || B=$D/ca/HakiosMetal.bundle/HakiosMetal
+B=/System/Library/Extensions/NamiMetal.bundle/NamiMetal
 K=$($PT stat -c 'm%Y-s%s' $B 2>/dev/null || echo none)
 markers() {	# NAME|'' -> marker paths
 	if [ -z "$1" ] || [ "$1" = backboardd ]; then echo $D/ca/bbd-hm.tripped; fi
@@ -511,14 +519,16 @@ clear)
 		$PT chmod 666 $D/fallback.log   # the dispatcher appends as the process's user (backboardd: mobile)
 		echo "cleared $n"
 	done
+	_CTL=/var/local/bin/namictl
 	case " $* " in
-	*" backboardd "*) /var/local/bin/sweetctl kill backboardd;;
-	*) for n in "$@"; do /var/local/bin/sweetctl kill "$n" 2>&1; done;;
+	*" backboardd "*) "$_CTL" kill backboardd;;
+	*) for n in "$@"; do "$_CTL" kill "$n" 2>&1; done;;
 	esac;;
 test)
 	echo "$1" >> $D/trip-test; $PT chmod 666 $D/trip-test
 	echo "trip-test: $1 (its next start trips with reason test)"
-	/var/local/bin/sweetctl kill "$1";;
+	_CTL=/var/local/bin/namictl
+	"$_CTL" kill "$1";;
 esac
 EOS
 }
@@ -537,7 +547,7 @@ build = ""
 if mode == "long" and key[2]:
     try:
         for l in open(os.path.join(P, "logs", "journal.jsonl"), errors="replace"):
-            if '"put"' in l and "HakiosMetal" in l and "sha " + key[2] in l:
+            if '"put"' in l and "NamiMetal" in l and "sha " + key[2] in l:
                 m = re.search(r"from (\S+?) sha", l); build = m.group(1) if m else build
     except OSError: pass
 out = []
@@ -676,14 +686,14 @@ bbd_age() {	# -> seconds since backboardd started (its pid's line in the hm star
 		END{ if (pid != "" && (pid in st) && now > 0) print now - st[pid]; else print "?" }'
 }
 
-fb_moving() {	# -> 0 when kern.sweet_fb_frames moves within ${1:-3} s of a no-op swipe (frames reach the panel)
+fb_moving() {	# -> 0 when nami.display.fb_frames moves within ${1:-3} s of a no-op swipe (frames reach the panel)
 	# An idle screen draws nothing (fb_frames stays put), so the check makes iOS draw: the wake's own swipe up
 	# (home: the no-op home gesture; lock screen: unlock / passcode page), then counts the frames.
 	local a b
-	a=$(PA_SSH_TIMEOUT=10 ssh_to "$(pick_host)" '/var/local/bin/sctl kern.sweet_fb_frames' 2>/dev/null | sed 's/.*: *//')
+	a=$(PA_SSH_TIMEOUT=10 ssh_to "$(pick_host)" '/var/local/bin/sctl nami.display.fb_frames 2>/dev/null' 2>/dev/null | sed 's/.*: *//')
 	pk "swipe 540 2335 540 1500 120" >/dev/null 2>&1
 	sleep "${1:-3}"
-	b=$(PA_SSH_TIMEOUT=10 ssh_to "$(pick_host)" '/var/local/bin/sctl kern.sweet_fb_frames' 2>/dev/null | sed 's/.*: *//')
+	b=$(PA_SSH_TIMEOUT=10 ssh_to "$(pick_host)" '/var/local/bin/sctl nami.display.fb_frames 2>/dev/null' 2>/dev/null | sed 's/.*: *//')
 	FB_DELTA="${a:-?} -> ${b:-?}"
 	[[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ ]] && [ "$b" -gt "$a" ]
 }
@@ -703,9 +713,9 @@ wake_once() {	# the wake sequence: power key when iOS is asleep, a swipe, p disp
 
 pa_awake() {	# no AP system sleep while a session works on the phone: see the pa27 doc
 	case "${1:-status}" in
-	on) run "state set kern.sweet_syssleep 0 --temp" && pa_wake;;
-	off) run "state revert kern.sweet_syssleep";;
-	status) local o; o=$(PA_SSH_TIMEOUT=20 ssh_to "$(pick_host)" "/var/local/bin/sctl kern.sweet_syssleep; /var/local/bin/sctl kern.sweet_syssleep_stats; /var/local/bin/sctl kern.sweet_power_external; /var/local/bin/sctl kern.sweet_sleep_on_ac" 2>&1)
+	on) run "state set nami.sched.syssleep 0 --temp" && pa_wake;;
+	off) run "state revert nami.sched.syssleep";;
+	status) local o; o=$(PA_SSH_TIMEOUT=20 ssh_to "$(pick_host)" "/var/local/bin/sctl nami.sched.syssleep; /var/local/bin/sctl nami.sched.syssleep_stats; /var/local/bin/sctl nami.power.external; /var/local/bin/sctl nami.sched.sleep_on_ac" 2>&1)
 		echo "$o"; case "$o" in *"sweet_syssleep: 0"*) echo "awake: on (no system sleep)";;
 			*"power_external: 1"*"sleep_on_ac: 0"*) echo "awake: held by the cable (no system sleep until it is unplugged)";; *) echo "awake: off (the phone may sleep when its screen is off)";; esac;;
 	*) echo "usage: pa27 awake on|off|status"; return 2;;
@@ -714,7 +724,7 @@ pa_awake() {	# no AP system sleep while a session works on the phone: see the pa
 
 pa_wake() {	# iOS awake + display on + UI usable (not just pixels): see the pa27 doc, "screen"
 	# (final 2026-11-19) No input within ${PA_WAKE_BBD_QUIET:-15} s of a backboardd start: an early touch leaves
-	# SpringBoard in a state that hangs the screen (ws-k-wakefix). Then: frames must move (kern.sweet_fb_frames within
+	# SpringBoard in a state that hangs the screen (ws-k-wakefix). Then: frames must move (nami.display.fb_frames within
 	# 3 s), else one real power off/on (key 0, pause, key 0) and check again.
 	local i age q=${PA_WAKE_BBD_QUIET:-15} ok=
 	age=$(bbd_age)
@@ -917,7 +927,7 @@ EOF
 	local st; [ -n "$settled" ] && st="latched, $i reg reads" || st="NOT SETTLED: flush pending or pipes mid-flip in $i reads, may show a frame not yet on the panel"
 	echo "${base#$P/}.png (composed: $nl layers, $na surfaces$snapinfo$flip; $st; $geo) class $cls; thumbnail ${base#$P/}.thumb.jpg"
 	sed 's/^/  /' "$base.layers.txt"
-	grep -q 'NOT READ' "$base.layers.txt" && echo "  (hatched = a layer that could not be read raw, see NOT READ above; compressed ones need kern.sweet_ubwc_disp 0 and a backboardd restart)"
+	grep -q 'NOT READ' "$base.layers.txt" && echo "  (hatched = a layer that could not be read raw, see NOT READ above; compressed ones need nami.display.ubwc_disp 0 and a backboardd restart)"
 	return 0
 }
 
@@ -925,7 +935,7 @@ pa_shot_ios() {	# [NAME] -> logs/shots/NAME-ios-MMDD-HHMMSS.png + .thumb.jpg: th
 	local name=${1:-shot} d=$P/logs/shots stamp host said base; stamp=$(date +%m%d-%H%M%S)
 	host=$(pick_host); base=$d/$name-ios-$stamp
 	mkdir -p "$d"
-	said=$(PA_SSH_TIMEOUT=20 ssh_to "$host" 'case $(/var/local/bin/sctl kern.sweet_ubwc_disp) in *" 1") ;; *) echo OFF; exit;; esac
+	said=$(PA_SSH_TIMEOUT=20 ssh_to "$host" 'case $(/var/local/bin/sctl nami.display.ubwc_disp 2>/dev/null) in *" 1") ;; *) echo OFF; exit;; esac
 		/var/local/bin/scap /var/tmp/pa-scap.bgra' 2>/dev/null </dev/null)
 	[ "$said" = OFF ] && return 3
 	[[ $said =~ ^([0-9]+)x([0-9]+)\ drawn$ ]] || return 1
@@ -942,8 +952,8 @@ im = Image.open(sys.argv[1]).convert('RGB'); im.thumbnail((360, 780)); im.save(s
 EOF
 	echo "${base#$P/}.png (iOS redraw, ${w}x$h) class $cls; thumbnail ${base#$P/}.thumb.jpg"
 	echo "  NOTE: iOS drew the screen again for this picture. It CANNOT show display-side faults or damage in the frame the panel got"
-	echo "  (tearing, flicker, layers, compression). Display or GPU work: kern.sweet_ubwc_disp 0,"
-	echo "  sweetctl kill backboardd, pa27 shot --panel; afterwards both again with 1."
+	echo "  (tearing, flicker, layers, compression). Display or GPU work: nami.display.ubwc_disp 0,"
+	echo "  namictl kill backboardd, pa27 shot --panel; afterwards both again with 1."
 }
 
 pa_shot_v1() {	# [NAME] (the pre-ws-int-tools-shot shot: VIG0's surface only) -> logs/shots/NAME-HHMMSS.png + .thumb.jpg, prints both paths and the fb-shot CLASS
@@ -1001,14 +1011,14 @@ pa_perf() {	# on [--restart] | off [--restart] | status
 	on)
 		run "mon gpuperf overview" | tail -2
 		run "state set /var/local/hmetal/env:HM_PERF 0xf --temp --by pa-perf" | tail -2
-		[ -n "$restart" ] && { ssh_to "$(pick_host)" '/var/local/bin/sweetctl render' >/dev/null 2>&1; echo "render server restarted (HM_PERF takes effect)"; } \
+		[ -n "$restart" ] && { ssh_to "$(pick_host)" '/var/local/bin/namictl render' >/dev/null 2>&1; echo "render server restarted (HM_PERF takes effect)"; } \
 			|| echo "HM_PERF takes effect when a Metal process starts (pa27 perf on --restart restarts the render server)";;
 	off)
 		run "mon gpuperf off" | tail -1
 		run "state revert /var/local/hmetal/env:HM_PERF" | tail -2
-		[ -n "$restart" ] && ssh_to "$(pick_host)" '/var/local/bin/sweetctl render' >/dev/null 2>&1;;
+		[ -n "$restart" ] && ssh_to "$(pick_host)" '/var/local/bin/namictl render' >/dev/null 2>&1;;
 	status)
-		ssh_to "$(pick_host)" '/var/local/bin/sctl kern.sweet_gpuperf_sel; /var/local/bin/sctl kern.sweet_gpustats; /var/local/bin/toybox-full grep -h HM_PERF /var/local/hmetal/env' 2>&1;;
+		ssh_to "$(pick_host)" '/var/local/bin/sctl nami.gpu.gpuperf_sel 2>/dev/null; /var/local/bin/sctl nami.gpu.gpustats 2>/dev/null; /var/local/bin/toybox-full grep -h HM_PERF /var/local/hmetal/env' 2>&1;;
 	*) echo "pa27 perf on|off [--restart] | status"; return 2;;
 	esac
 }
@@ -1056,8 +1066,8 @@ pa_trace() {	# NAME SECS [--swipe pages|cc|none|"X0 Y0 X1 Y1 MS"] [--procs LIST]
 		run "pull /var/tmp/pa-$name.swtr ${dir#$P/}/trace.swtr" | tail -1
 	fi
 	[ -s "$dir/trace.swtr" ] || { echo "trace: nothing pulled"; return 1; }
-	python3 "$T/sweet-trace.py" "$dir/trace.swtr" --app "$app" --summary-json "$dir/summary.json" > "$dir/report.txt" 2>&1
-	python3 "$T/sweet-trace.py" "$dir/trace.swtr" --perfetto "$dir/perfetto.json" --procs "$procs" | tail -1
+	python3 "$T/nami-trace.py" "$dir/trace.swtr" --app "$app" --summary-json "$dir/summary.json" > "$dir/report.txt" 2>&1
+	python3 "$T/nami-trace.py" "$dir/trace.swtr" --perfetto "$dir/perfetto.json" --procs "$procs" | tail -1
 	grep -E '^GPU time per frame|on-screen intervals|largest gap per frame' "$dir/report.txt" | cut -c1-160
 	echo "-> ${dir#$P/}/ (report.txt, summary.json, perfetto.json for ui.perfetto.dev)"
 }
@@ -1088,14 +1098,14 @@ pa_framecap() {	# NAME [--proc backboardd] [--frames 1] [--ir3 TSV] [--swipe pag
 	local dir=$P/logs/framecap/$name-$(date +%m%d-%H%M%S); mkdir -p "$dir"
 
 	local had_ctr=0 prev_sel=""
-	prev_sel=$(ssh_to "$h" "/var/local/bin/sctl -n kern.sweet_gpuperf_sel" </dev/null 2>/dev/null || true)
+	prev_sel=$(ssh_to "$h" "/var/local/bin/sctl -n nami.gpu.gpuperf_sel" </dev/null 2>/dev/null || true)
 	if [ -n "$prev_sel" ] && [ "$prev_sel" != "off" ] && [ "$prev_sel" != "none" ]; then
 		had_ctr=1
 	elif [ "$ctr" != "off" ] && [ "$ctr" != "none" ]; then
 		if [ "$ctr" = "overview" ]; then
 			run "mon gpuperf overview" | tail -2
 		else
-			ssh_to "$h" "/var/local/bin/sctl kern.sweet_gpuperf_sel=\"$ctr\"" </dev/null >/dev/null
+			ssh_to "$h" "/var/local/bin/sctl nami.gpu.gpuperf_sel=\"$ctr\"" </dev/null >/dev/null
 		fi
 	fi
 
@@ -1111,8 +1121,14 @@ pa_framecap() {	# NAME [--proc backboardd] [--frames 1] [--ir3 TSV] [--swipe pag
 		if [ "${_FRAMECAP_HAD_CTR:-1}" = 0 ] && [ "${_FRAMECAP_CTR:-off}" != "off" ] && [ "${_FRAMECAP_CTR:-off}" != "none" ]; then
 			run "mon gpuperf off" >/dev/null 2>&1 || true
 		fi
+		trap - RETURN INT TERM
+		trap cap_done EXIT
 	}
+	_framecap_on_exit() { local rc=$?; _framecap_cleanup; (exit "$rc"); cap_done; }
 	trap _framecap_cleanup RETURN
+	trap _framecap_on_exit EXIT
+	trap '_framecap_cleanup; exit 130' INT
+	trap '_framecap_cleanup; exit 143' TERM
 
 	if [ "$proc" = "backboardd" ] && [ "$(disp_state)" != "on" ]; then
 		pa_wake >/dev/null || echo "warning: display not confirmed on"
@@ -1229,7 +1245,7 @@ pa_run_scoped() {
 pa_dispatch() {
 # Dual-boot OS guard: refuse mutating on-device actions if the phone is currently booted into iOS 16 (Darwin < 25).
 case $act in
-	put|revert|keep|sh|fallback|wake|sleep|tap|tap-ui|swipe|key|phone|phonew|putw|framecap|install-*)
+	put|revert|keep|sh|fallback|wake|awake|sleep|tap|tap-ui|swipe|key|phone|phonew|putw|framecap|trace|session|fpsbench|handtrace|install-*)
 		pa27_require_ios27 || return $?;;
 	disp|perf)
 		[ -n "${1:-}" ] && [ "$1" != status ] && { pa27_require_ios27 || return $?; };;
@@ -1245,7 +1261,7 @@ esac
 # AGT-02: an unset PA_ACTOR journals the action, checkpoint or learning as "local" (43 of 81 iOS 27 boots by 2026-12-16):
 # warn on every call that is not read-only. The owner in a terminal: export PA_ACTOR=owner to silence it.
 if [ -z "${PA_ACTOR:-}" ] && [ -z "${PA_ACTOR_DEFAULT:-}" ] && [ "${PA_INNER_LOCKED:-0}" != 1 ]; then
-	case $act in help|-h|--help|os|start|log|holder|locks|tasks|learnings|resume|session-stop) ;;
+	case $act in help|-h|--help|os|start|log|holder|locks|tasks|names|kexts|learnings|resume|session-stop) ;;
 	*) echo "pa27: WARNING: PA_ACTOR is not set, so this is recorded as 'local'. Run pa27 start TASK --agent NAME," \
 		"then call pa27 from ~/wt27/TASK, or prefix PA_ACTOR=TASK/NAME (owner: PA_ACTOR=owner)" >&2;;
 	esac
@@ -1292,6 +1308,17 @@ case $act in
 	overlay) PHONE_AGENT_INSIDE=1 PF="$P" REPO="$REPO" python3 -I "$T/state.py" overlay "$@";;
 	train) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/train.py" "$@";;
 	test) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/testrunner.py" "$@";;
+	names)	python3 -I "$T/nami_names.py" "$@";;
+	kexts)	local kroot=$REPO kbranch= has_out= has_sync=
+		if kroot=$(git rev-parse --show-toplevel 2>/dev/null) && [ -f "$kroot/tools/build-device-kexts.py" ]; then :; else kroot=$REPO; fi
+		for x in "$@"; do case $x in --out|-o|--out=*) has_out=1;; --check-sync) has_sync=1;; esac; done
+		if [ -z "$has_out" ] && [ -z "$has_sync" ]; then
+			kbranch=$(git -C "$kroot" rev-parse --abbrev-ref HEAD 2>/dev/null | tr '/ ' '__')
+			[ -n "$kbranch" ] || kbranch=local
+			python3 "$kroot/tools/build-device-kexts.py" --out "$P/builds/kexts/$kbranch" "$@"
+		else
+			python3 "$kroot/tools/build-device-kexts.py" "$@"
+		fi;;
 	tasks|newtask|checkpoint|merge-check|learn|learnings) PF="$P" P="$P" python3 -I "$T/track.py" "$act" "$@";;
 	q) queue "$@";;
 	sh) [ $# -gt 0 ] || { echo "pa27 sh CMD"; exit 2; }; ssh_to "$(pick_host)" "$*";;
@@ -1315,7 +1342,7 @@ case $act in
 	tap) [ $# -eq 2 ] || { echo "pa27 tap X Y   (panel pixels 1080x2340)"; exit 2; }; pk "tap $1 $2";;
 	tap-ui) pa_tap_ui "$@";;
 	swipe) [ $# -ge 4 ] || { echo "pa27 swipe X1 Y1 X2 Y2 [MS]"; exit 2; }; pk "swipe $1 $2 $3 $4 ${5:-250}";;
-	key) pk "key ${1:?pa27 key N (0 power, 1 vol+, 1 vol-, 3 home)} ${2:-100}";;
+	key) pk "key ${1:?pa27 key N (0 power, 1 vol+, 2 vol-, 3 home)} ${2:-100}";;
 	benchsum) [ $# -gt 0 ] || { echo "pa27 benchsum LABEL [LABEL ...]"; exit 2; }
 		python3 -I "$T/bench-pace.py" --summary "$P/logs/bench-pace.tsv" "$@";;
 	perf) pa_perf "$@";;

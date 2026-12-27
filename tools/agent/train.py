@@ -87,7 +87,7 @@ def classify_paths(
         if any(_glob_match(p, g) for g in merge_safe):
             continue
         matched = False
-        # Check specific subsystems before core-exclusive catch-alls so e.g. xnu/src/bsd/dev/sweet_gpu.c -> gpu
+        # Check specific subsystems before core-exclusive catch-alls so e.g. xnu/src/bsd/dev/nami/qcom/sweet_gpu.c -> gpu
         for name, cfg in subs.items():
             if name == 'core-exclusive':
                 continue
@@ -303,13 +303,23 @@ def publish_train_ref(repo: str, work_dir: str, train_name: str, head_sha: str) 
 
 
 def default_base_image(repo: str) -> str:
-    """Prefer `[boot].image` from `git:main:state/redfin.toml`, then `state/booted.json`, else `pa flashed --name`."""
+    """Pick the newest valid base image from `git:main:state/redfin.toml` (`[flashed].image` vs `[boot].image`,
+    preferring `[flashed]` on tie so newer flashed shims/cmdlines are never shadowed by a stale `[boot]` entry),
+    then `state/booted.json`, else `pa flashed --name`."""
     try:
         raw = subprocess.run(['git', '-C', repo, 'show', 'main:state/redfin.toml'], capture_output=True, check=True).stdout
         m = tomllib.loads(raw.decode())
-        bimg = (m.get('boot') or {}).get('image', '')
-        if bimg and os.path.isfile(os.path.join(PF, bimg, f'redfin-{bimg}.img')):
-            return bimg
+        cands: list[tuple[float, int, str]] = []
+        for prio, sec in ((1, 'flashed'), (0, 'boot')):
+            bimg = (m.get(sec) or {}).get('image', '')
+            if not bimg:
+                continue
+            p = os.path.join(PF, bimg, f'redfin-{bimg}.img')
+            if os.path.isfile(p):
+                cands.append((os.path.getmtime(p), prio, bimg))
+        if cands:
+            cands.sort(reverse=True)
+            return cands[0][2]
     except Exception as e:
         print(f'train.py: warning: failed to read main:state/redfin.toml ({e}); trying state/booted.json', file=sys.stderr)
     try:
@@ -532,6 +542,15 @@ def run_train_with_bisect(
     evicted: list[tuple[dict, dict]] = []
     surviving: list[dict] = []
     last_good_image = None
+    last_booted_tasks: list[str] = []
+    last_boot_ok = False
+
+    def _try_tracked(subset: list[dict]) -> tuple[bool, dict]:
+        nonlocal last_booted_tasks, last_boot_ok
+        ok_sub, inf_sub = _try(subset)
+        last_booted_tasks = [x['task'] for x in subset]
+        last_boot_ok = ok_sub
+        return ok_sub, inf_sub
 
     def _bisect(group: list[dict], fail_info: dict) -> None:
         nonlocal last_good_image
@@ -543,20 +562,21 @@ def run_train_with_bisect(
             evicted.append((group[0], fail_info))
             return
         first_half, second_half = _Suspect_first_split(group, fail_info.get('panic_text', ''))
-        ok1, inf1 = _try(first_half)
+        ok1, inf1 = _try_tracked(first_half)
         if ok1:
             surviving.extend(first_half)
             last_good_image = inf1.get('image')
             # Never convict a single patch in second_half without confirming it actually fails on its own
             # unless panic_text explicitly named one of its modified files or boot budget is exhausted.
+            # Reserve 1 boot so `surviving` can always be re-booted if `second_half` runs and is evicted.
             named_in_panic = any(
                 os.path.basename(f) in (fail_info.get('panic_text') or '')
                 for it in second_half for f in it.get('files', [])
             )
-            if len(second_half) == 1 and (named_in_panic or boots_used >= max_boots):
+            if len(second_half) == 1 and (named_in_panic or boots_used + 1 >= max_boots):
                 evicted.append((second_half[0], fail_info))
-            elif boots_used < max_boots:
-                ok2, inf2 = _try(second_half)
+            elif boots_used + 1 < max_boots:
+                ok2, inf2 = _try_tracked(second_half)
                 if ok2:
                     for it in second_half:
                         evicted.append((it, {'reason': 'pairwise-interaction-with-co-resident-patch', 'requeue': True}))
@@ -568,7 +588,7 @@ def run_train_with_bisect(
         else:
             _bisect(first_half, inf1)
             if boots_used < max_boots:
-                ok2, inf2 = _try(second_half)
+                ok2, inf2 = _try_tracked(second_half)
                 if ok2:
                     surviving.extend(second_half)
                     last_good_image = inf2.get('image')
@@ -577,11 +597,21 @@ def run_train_with_bisect(
 
     _bisect(selected, info)
 
-    # Ensure all surviving healthy patches are booted together if >1 survived and last boot wasn't the full surviving set
-    if len(surviving) > 1 and boots_used < max_boots:
-        ok_s, inf_s = _try(surviving)
+    # Never return ok=True while the phone is running an evicted patch or crashed to fastboot (AGT-11 / tooling L9):
+    # if surviving is non-empty and the last boot did not leave the exact surviving set running, re-boot surviving.
+    surviving_tasks = [x['task'] for x in surviving]
+    if surviving and (not last_boot_ok or last_booted_tasks != surviving_tasks):
+        ok_s, inf_s = _try_tracked(surviving)
         if ok_s:
             last_good_image = inf_s.get('image')
+        else:
+            return {
+                'ok': False,
+                'booted': [],
+                'evicted': evicted + [(it, inf_s) for it in surviving],
+                'image': None,
+                'boots_used': boots_used,
+            }
 
     return {
         'ok': len(surviving) > 0,

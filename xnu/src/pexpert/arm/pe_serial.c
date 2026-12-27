@@ -854,7 +854,8 @@ fbcon_probe(void)
 	uint32_t const *val;
 	unsigned int size;
 
-	if (SecureDTFindEntry("name", "sweet-fbcon", &entry) != kSuccess ||
+	if ((SecureDTFindEntry("name", "nami-fbcon", &entry) != kSuccess &&
+	    SecureDTFindEntry("name", "sweet-fbcon", &entry) != kSuccess) ||
 	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
 		return;
 	}

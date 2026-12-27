@@ -4,7 +4,7 @@
 Works on git refs of ~/ios27-redfin (no checkout needed), so it always reads the code that was really built:
   run   the commit of the kernel running on the phone (state/booted.json -> its README -> builds/xnu/REF-sha10):
         the whole repo at the running build (userland, tools, xnu/src)
-  hm    the commit of the HakiosMetal bundle in the phone-state manifest (state/redfin.toml on main): phone/hmetal as installed
+  hm    the commit of the NamiMetal bundle in the phone-state manifest (state/redfin.toml on main): phone/hmetal as installed
   xnu   main: xnu-12377.121.6 tree in xnu/src
   int   main
   any other branch / sha, or --dir PATH for a plain folder (e.g. ~/redfin-build/author-xnu)
@@ -18,7 +18,7 @@ Default refs: run + hm + xnu (unresolvable ones fall back to int). --ref R (repe
   ctx refs SYM [--path GLOB]       how often SYM is used, per file, plus the first hits
   ctx grep RE [--path GLOB]        hits per file plus the first hits (POSIX ERE, case-insensitive with -i)
   ctx show FILE[:A[-B]|:SYM]       a line range, or SYM's body (brace/indent matched); never more than 150 lines
-  ctx sysctl [RE]                  kern.sweet_* registry: name, default, where, description (cached per commit)
+  ctx sysctl [RE]                  nami.* registry: name, default, where, description (cached per commit)
 FILE may carry the ref ctx printed (run:PATH, main:PATH). With several refs, each file is reported once, from the first
 ref that has a hit ("differs in" names refs whose copy has another number of hits). Commits only: uncommitted edits
 need --dir ~/wt27/ID; a task branch needs --ref task/ID.
@@ -136,7 +136,7 @@ def manifest_files():
 def hm_ref():
     files, _ = manifest_files()
     for dst, src in files:
-        m = re.search(r'builds/hmetal[^/]*/[^/]*-([0-9a-f]{10})/.*HakiosMetal', src)
+        m = re.search(r'builds/hmetal[^/]*/[^/]*-([0-9a-f]{10})/.*NamiMetal', src)
         if m and git('rev-parse', '--verify', '-q', m.group(1) + '^{commit}').strip():
             return m.group(1)
     return None
@@ -198,8 +198,8 @@ def narrow(words, opts):
 
 
 def ref_rank(refs, path):
-    """refs in the order they own PATH: the installed Metal build owns phone/hmetal, else as given"""
-    return sorted(refs, key=lambda r: label(r) != 'hm') if path.startswith('phone/hmetal/') else refs
+    """refs in the order they own PATH: the installed Metal build owns metal/ (and legacy phone/hmetal/), else as given"""
+    return sorted(refs, key=lambda r: label(r) != 'hm') if path.startswith(('metal/', 'phone/hmetal/')) else refs
 
 
 def one_copy(res, refs):
@@ -490,14 +490,14 @@ def cmd_map(pos, opts, o):
 
 
 # ------------------------------------------------------------------ sysctl registry
-SYSRX = r'SYSCTL_[A-Z0-9_]+\([ \t]*_kern[ \t]*,[ \t]*OID_AUTO[ \t]*,[ \t]*sweet_'
+SYSRX = r'SYSCTL_[A-Z0-9_]+\([ \t]*(_nami_[a-z]+|_kern)[ \t]*,[ \t]*OID_AUTO[ \t]*,[ \t]*'
 
 
 def cmd_sysctl(pos, opts, o):
     refs = resolve(opts['ref'])
     key = hashlib.sha1(' '.join(git('rev-parse', *refs).split()).encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
-    cf = os.path.join(CACHE, f'sysctl2-{key}.json')
+    cf = os.path.join(CACHE, f'sysctl3-{key}.json')
     if os.path.exists(cf):
         reg = json.load(open(cf))
     else:
@@ -509,22 +509,27 @@ def cmd_sysctl(pos, opts, o):
             if (ref, p) not in files:
                 _, ls = cat(p, {**opts, 'ref': [label(ref)] if label(ref) != 'run' else ['run']})
                 files[(ref, p)] = ls or []
-                for l in files[(ref, p)]:     # doc comments: " *   kern.sweet_x   what it does"
-                    m = re.match(r'^\+?\s*(\*|//|-)?\s*kern\.(sweet_\w+)\s+(.{8,})$', l)
+                for l in files[(ref, p)]:     # doc comments: " *   nami.X.Y   what it does"
+                    m = re.match(r'^\+?\s*(\*|//|-)?\s*(nami\.\w+\.\w+)\s+(.{8,})$', l)
                     if m and not m.group(3).lstrip().startswith(('=', '(')):
-                        docs.setdefault('kern.' + m.group(2), m.group(3).strip())
+                        docs.setdefault(m.group(2), m.group(3).strip())
             ls = files[(ref, p)]
             stmt = t
             for k in range(n, min(n + 5, len(ls))):
                 if stmt.rstrip().endswith(');'): break
                 stmt += ' ' + ls[k].lstrip('+ \t')
-            m = re.search(r'OID_AUTO\s*,\s*(sweet_\w+)\s*,(.*)', stmt)
+            m = re.search(r'SYSCTL_([A-Z0-9_]+)\s*\(\s*_(\w+)\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*)', stmt)
             if not m: continue
-            name, rest = 'kern.' + m.group(1), m.group(2)
+            typ, parent, leaf, rest = m.group(1), m.group(2), m.group(3), m.group(4)
+            if parent.startswith('nami_'):
+                name = 'nami.' + parent[5:] + '.' + leaf
+            elif parent == 'kern' and leaf.startswith('sweet_'):
+                name = 'kern.' + leaf
+            else:
+                continue
             strs = re.findall(r'"((?:\\.|[^"\\])*)"', rest)
             desc = strs[-1] if strs and len(strs[-1]) > 2 else ''
             vm = re.search(r'&\s*([A-Za-z_]\w*)', rest)
-            typ = re.match(r'.*?SYSCTL_([A-Z0-9_]+)', t).group(1)
             if name in reg and not (reg[name]['where'].startswith('xnu/patches') and not p.startswith('xnu/patches')):
                 continue     # refs come in order: the running kernel's entry wins over hm's and main's
             reg[name] = {'type': typ, 'desc': desc, 'where': f'{p}:{n}', 'var': vm.group(1) if vm else '', 'default': '', 'ref': label(ref)}
@@ -561,7 +566,7 @@ def cmd_sysctl(pos, opts, o):
         json.dump(reg, open(cf, 'w'))
     rx = re.compile(pos[0], re.I) if pos else None
     rows = [(k, v) for k, v in sorted(reg.items()) if not rx or rx.search(k) or rx.search(v['desc'])]
-    o.p(f'{len(rows)} of {len(reg)} kern.sweet_* sysctls ({", ".join(label(r) for r in refs)})'
+    o.p(f'{len(rows)} of {len(reg)} nami.* sysctls ({", ".join(label(r) for r in refs)})'
         + ('' if pos else '; filter: ctx sysctl RE'))
     for k, v in rows:
         o.p(f'  {k:<30} {v["default"] or "-":>6}  {v["desc"][:90]}  ({v["where"].replace("xnu/patches/", "p/")})')

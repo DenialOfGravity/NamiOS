@@ -48,7 +48,7 @@ First time only: `collector.py --make-key` writes `agent/sweetmon.key` (the agen
   battery drain, sweetmon's own cost and recent crashes.
 - **CPU busy per core:** % busy per core in each sample. cpu0-5 are silver (A55), cpu6 is gold, cpu7 is prime (A76).
 - **Cluster clocks:** MHz per cluster, from the kernel's 5 s `SWEET CPUFREQ` line.
-- **Temperatures:** the `kern.sweet_temp_*` sysctls, in degrees C (or from the `SWEET THERMAL` klog line if the
+- **Temperatures:** the `nami.power.temp_*` sysctls, in degrees C (or from the `SWEET THERMAL` klog line if the
   sysctls are missing).
 - **GPU:** busy % per 5 s and the owners table (submits and GPU ms per process), from the `SWEET GPU: 5s:` line.
 - **Memory:** used, free and compressed MB, plus wired, active, inactive, page-ins/s, faults/s and process count.
@@ -95,7 +95,7 @@ Files (all under the project folder):
   replaces `klog PA` pulls.
 - `logs/mon/metrics-YYYYMMDD.jsonl`: one compact line per sample (for later plots).
 - `logs/traces/NAME-MMDD-HHMMSS/`: `trace.swtr` (or `prof.bin`), `meta.json` (sizes, MB/s, phone-side
-  counters), `summary.json` (`sweet-trace.py --summary-json`), `report.txt` (the analyzer output), and
+  counters), `summary.json` (`nami-trace.py --summary-json`), `report.txt` (the analyzer output), and
   `prof.folded` for profiler traces.
 - `logs/mon/collector.log`, `config.json` (link, rate, frames, klog_pa), `phone.json` (Wi-Fi address and per-link
   speed), `state.json` (klog position, for gap fill across collector restarts).
@@ -110,7 +110,7 @@ HTTP API (127.0.0.1:8765):
 
 ## Test without the phone
 
-    bash tools/agent/sweetmon/e2e-test.sh SMALL.swtr     (TOOLS=dir with sweet-trace.py and sweet-prof.py)
+    bash tools/agent/sweetmon/e2e-test.sh SMALL.swtr     (TOOLS=dir with nami-trace.py and nami-prof.py)
 
 The test runs the fake daemon on 127.0.0.2 (USB) and 127.0.0.3 (Wi-Fi). It checks connect and auth, samples into
 now.json, klog gap fill, ring overrun, both trace modes (byte-identical to the source), abort, the profiler path,

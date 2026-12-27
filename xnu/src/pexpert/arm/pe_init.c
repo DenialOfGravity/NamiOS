@@ -21,6 +21,9 @@
 #include <os/overflow.h>
 
 #include <pexpert/arm64/board_config.h>
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+#include <pexpert/arm64/nami_board.h>
+#endif
 
 #if CONFIG_SPTM
 #include <arm64/sptm/sptm.h>
@@ -323,6 +326,11 @@ PE_init_iokit(void)
 	if (PE_parse_boot_argn("-noprogressonce", &notused, sizeof(notused))) {
 		show_progress = FALSE;
 	}
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	if (PE_state.video.v_baseAddr == 0 || PE_state.video.v_width == 0 || PE_state.video.v_height == 0) {
+		show_progress = FALSE;
+	}
+#endif
 #else
 	show_progress = FALSE;
 	PE_parse_boot_argn("-progress", &show_progress, sizeof(show_progress));
@@ -466,6 +474,9 @@ PE_init_platform(boolean_t vm_initialized, void *args)
 		 * can be used..
 		 */
 		SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		nami_board_init_dt();
+#endif
 		pe_identify_machine(boot_args_ptr);
 	} else {
 		pe_arm_init_interrupts(args);

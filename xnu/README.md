@@ -1,4 +1,4 @@
-# xnu/src: the ios27-redfin kernel source
+# xnu/src: the NamiOS kernel source
 
 `xnu/src/` is seeded directly from Apple's open-source **`xnu-12377.121.6`** (macOS 26 / Darwin 25–26,
 APSL-2.0), tagged at `xnu-12377.121.6-base`.
@@ -12,52 +12,55 @@ git diff --stat xnu-12377.121.6-base -- xnu/src/
 python3 tools/xnu-diff-audit.py --check
 ```
 
-## Baseline Delta (Post KRN-01 / KRN-02)
+## Where our code lives
 
-Measured on `main` against `xnu-12377.121.6-base`:
+| Folder in `xnu/src/` | What |
+|---|---|
+| `bsd/dev/nami/core/` | works on any phone: APFS and iOS 27 compatibility, file and exec hooks, telephony/audio/sensor bridges, `nami_sysctl.{c,h}` (the `nami.*` tree) |
+| `bsd/dev/nami/qcom/` | blocks of the Qualcomm chip: GPU, UFS, USB, Wi-Fi/Bluetooth/modem, camera, video, power |
+| `bsd/dev/nami/periph/` | separate chips on the board: charger, amplifiers, haptics, NFC, touch, torch |
+| `iokit/Kernel/arm/nami/` | IOKit classes (`Nami*`, and Apple's own names where iOS looks one up) |
+| `osfmk/platform/nami/` | early boot, scheduling, idle, stall and profiling code |
+| `pexpert/pexpert/arm64/NAMI.h`, `config/MASTER.arm64.nami.MacOSX` | the machine configuration (`MACHINE_CONFIG=NAMI`) |
+| `pexpert/pexpert/arm64/nami_board_gen.h` | generated from `devices/<codename>/device.toml` by `tools/gen-board.py`: do not edit it |
 
-| Category | Files | Insertions | Deletions | Notes |
+Most files keep their older `sweet_*.c` / `Sweet*.cpp` names, and so do C symbols. New files are `nami_*.c` / `Nami*.cpp`
+(AGENTS.md "NamiOS names and architecture"; `pa27 names NAME` finds where an old path went).
+
+## Size of the delta
+
+`python3 tools/xnu-diff-audit.py --summary` prints the current numbers. On `main`, 26 December 2026, against
+`xnu-12377.121.6-base`: 319 files added (+233,117 lines, BearSSL and external headers included), 108 of Apple's files modified
+(+3,353 / -129), none deleted.
+
+The tool puts every modified Apple file into one of 8 topics (0 files in `other`):
+
+| Topic | Files | +Ins | -Del | Scope |
 |---|---:|---:|---:|---|
-| Added (`A`) | 196 | +125,786 | -0 | Isolated `Sweet*`/`sweet_*` drivers, `sweet_hfs`, `sweet_libpthread`, BearSSL, external headers, `MASTER.arm64.sweet.MacOSX` |
-| Modified (`M`) | 69 | +2,170 | -68 | Stock Apple files (2,238 lines total churn; 126,952 B / ~124 KB across 8 topic patches) |
-| Deleted (`D`) | 0 | +0 | -0 | Never delete stock Apple files |
-| **Total** | **265** | **+127,956** | **-68** | |
+| `build` | 20 | +269 | -28 | Makefiles, `makedefs/`, `config/MASTER`, `*/conf/files*`, host/toolchain portability |
+| `arm64-platform` | 25 | +949 | -26 | `pexpert/`, `osfmk/arm*`, `osfmk/console/`, `bsd/dev/arm/` (bring-up, GICv3, traps, pmap, serial) |
+| `iokit-hooks` | 10 | +515 | -8 | IOKit matching, init, platform driver hooks, libkern C++ runtime |
+| `crypto` | 6 | +439 | -9 | BearSSL/PRNG fallback hooks (`libkern/crypto/`, `osfmk/prng/`) |
+| `mach` | 16 | +393 | -10 | Mach IPC, scheduler, kernel debug, `printf` hooks |
+| `vm-shared-region` | 4 | +62 | -4 | Shared cache, dyld pager, non-PAC arm64e VM fixups |
+| `bsd-process` | 18 | +350 | -20 | BSD init/shutdown, iOS 27 syscalls, `posix_spawn`, `pthread`, sysctl |
+| `vfs-amfi-sandbox` | 9 | +376 | -24 | VFS, code signing, trustcache, lockdown mode, AMFI hooks |
 
-### Topic Buckets for Modified Stock Apple Files
-
-Every modified stock Apple file is classified by `tools/xnu-diff-audit.py` into one of 8 ordered
-topic buckets (0 files in `other`):
-
-| # | Topic | Files | +Ins | -Del | Total | Patch Size | Scope |
-|---|---|---:|---:|---:|---:|---:|---|
-| 01 | `build` | 16 | +185 | -27 | 212 | 21,986 B | Makefiles, `makedefs/`, `config/MASTER`, `*/conf/files*`, host/toolchain portability |
-| 02 | `arm64-platform` | 19 | +1,132 | -13 | 1,145 | 55,326 B | `pexpert/`, `osfmk/arm*`, `osfmk/console/`, `bsd/dev/arm/` (SM7250 bring-up, GICv3, traps, fbcon) |
-| 03 | `iokit-hooks` | 5 | +64 | -2 | 66 | 5,195 B | IOKit matching, init, and platform driver hooks (`iokit/`) |
-| 04 | `crypto` | 6 | +432 | -9 | 441 | 18,258 B | BearSSL/PRNG fallback hooks (`libkern/crypto/`, `osfmk/prng/`) |
-| 05 | `mach` | 3 | +34 | -6 | 40 | 2,755 B | Mach IPC (`mach_port.c`), kernel debug, and `printf` hooks |
-| 06 | `vm-shared-region` | 4 | +53 | -4 | 57 | 5,164 B | Shared cache slide clamp, dyld pager, non-PAC arm64e VM fixups |
-| 07 | `bsd-process` | 10 | +139 | -6 | 145 | 9,981 B | BSD init/shutdown, iOS 27 syscalls (`dup3`, `aio_*`), `posix_spawn`, `pthread`, sysctl |
-| 08 | `vfs-amfi-sandbox` | 6 | +131 | -1 | 132 | 8,287 B | VFS, code signing, trustcache, lockdown mode, AMFI hooks |
-
-Guard classification across the 69 modified stock Apple files:
-- `sweet-guarded`: 36 (`#if`/`#ifdef` referencing `ARM64_BOARD_CONFIG_SWEET`, `SWEET`, `SWEET_HFS`, or `CONFIG_SWEET`)
-- `arch-guarded`: 6 (`!defined(APPLE_ARM64_ARCH_FAMILY)`, `!defined(HAS_APPLE_PAC)`, `!__has_feature(ptrauth_calls)`, `defined(__arm64__)`)
-- `build/table`: 14 (Makefiles, `conf/files*`, `config/MASTER`, `syscalls.master`, `makesyscalls.sh`)
-- `unguarded`: 13 (mostly iOS 27 ABI / generic Linux-host compatibility edits)
+It also reports how each edit is guarded: `sweet-guarded` (its label for our guards, `ARM64_BOARD_CONFIG_NAMI` and `CONFIG_NAMI`
+included), `arch-guarded`, `build/table`, or `unguarded` (mostly iOS 27 ABI edits).
 
 ## Apple-File Hygiene Rules (for `FS-01`, `KRN-04`, `DSP-01`, `GPU-01`, `SYS-01`)
 
 To keep `xnu/src/` mechanically rebaseable onto future Apple XNU releases (iOS 27.x / iOS 28):
 
-1. **Isolate new code in `Sweet*` / `sweet_*` files.** All SM7250 / Pixel 5 drivers, filesystem
-   ports, and platform helpers MUST live in newly added (`A`) files registered via 1-line entries
-   in `*/conf/files*`.
+1. **Isolate new code in files of our own** (`nami_*.c`, `Nami*.cpp`, in the folders above). Drivers, filesystem ports and
+   platform helpers MUST live in newly added (`A`) files registered via 1-line entries in `*/conf/files*`.
 2. **Keep stock Apple edits minimal.** Limit inline changes in existing Apple files (`M`) to thin
-   1–5 line call-out hooks into `sweet_*` helpers. Do not exceed **100 changed lines (`ins + del`)**
+   1–5 line call-out hooks into helpers in our files. Do not exceed **100 changed lines (`ins + del`)**
    in any newly edited stock Apple file.
-3. **Guard platform-specific edits.** Wrap SM7250-specific hooks in
-   `#if defined(ARM64_BOARD_CONFIG_SWEET)` (or `#if defined(CONFIG_SWEET)` / `#if SWEET_*` where
-   appropriate). Use arch guards (`!defined(HAS_APPLE_PAC)`, `!defined(APPLE_ARM64_ARCH_FAMILY)`)
+3. **Guard platform-specific edits.** Wrap our hooks in
+   `#if defined(ARM64_BOARD_CONFIG_NAMI)` (or `CONFIG_NAMI`, `CONFIG_NAMI_BRINGUP_DEBUG` for bring-up servers). The build defines
+   `ARM64_BOARD_CONFIG_SWEET` along with it, so older guards still work. Use arch guards (`!defined(HAS_APPLE_PAC)`, `!defined(APPLE_ARM64_ARCH_FAMILY)`)
    for generic non-Apple ARM64 behavior.
 4. **Never delete stock Apple files (`D`).** Disable unused Apple modules in `config/MASTER*` or
    `*/conf/files*` instead.

@@ -19,12 +19,19 @@ Edits, in the order they were made on the phone:
      (the cellular CommCenter job is the one SYS-01 runs).
   3. USR-03/USR-04 shims (phone/ios27-shims) as DYLD_INSERT_LIBRARIES: SpringBoard (backlight + cb_barrier),
      mobileactivationd (mad), PosterBoard (poster). iOS 27 launchd strips DYLD_* (learnings shims L1): these entries
-     are kept for parity only; kern.sweet_exec_inject is what loads the shims.
+     are kept for parity only; nami.sec.exec_inject is what loads the shims.
   4. SYS-01 Bluetooth: bluetoothd BT_HCI_TRANSPORT, BlueTool -> /var/local/bin/bluetool (phone/bt).
   5. PWR-02 idle heat: com.apple.lskdd (SEP-backed FairPlay LSKD, 36,868 pacstrip PAC insns -> SIGSEGV rc=139
      every 1.06 s with ThrottleInterval=0, 24k+ spawns/7.75 h) dropped.
   6. PWR-25: com.apple.PerfPowerServices (dropped by step 11 until then) and com.apple.powerlogHelperd (dropped by
      PWR-02 because it respawned without the other's database) are in again: Settings > Battery's usage card needs them.
+  7. USR-13: com.apple.fairplayd.H2 kept (gated on PathState /private/var/local/fw/fairplay27.bin) and
+     org.iosonpixel.sapd added (gated on PathState /var/local/sapd/sapd-ios.real) so unconfigured roots stay idle.
+  8. STR-01: org.iosonpixel.sweetfpw added (phone/store/namifpcd auto-decrypts FairPlay App Store
+     installs under /var/containers/Bundle/Application; exits 2 until /var/local/lib/sweetfp/cred.bin exists,
+     KeepAlive retries). Deployed live to /var/local/dsc-alt/launchd.plist (the sweetdsc=6 root launchd reads).
+  9. USR-19: org.iosonpixel.naminacd added (phone/store/naminacd standalone Absinthe/NAC daemon on
+     127.0.0.1:19836 for native iCloud sign-in via setup.icloud.com).
 
 --add-mesa (SYS-05, only for boot-arg sweetdsc=1, /var/local/dsc-alt/launchd.plist): the deployed plist plus the job
 com.apple.biometrickitd.mesa of a Touch ID device's 24C69 (iPhone19,4 or iPhone14,6), _LimitLoadToDeviceTree stripped,
@@ -36,7 +43,7 @@ import sys
 
 SHIMS = '/var/local/lib/ios27-shims'
 STEP11_DROP_LABELS = {
-    'com.apple.fairplayd.H2', 'com.apple.cameracaptured',
+    'com.apple.cameracaptured',
     'com.apple.ScreenTimeAgent', 'com.apple.syncdefaultsd',
 }
 STEP11_DROP_PREFIXES = ('com.apple.osanalytics',)
@@ -49,6 +56,9 @@ PWR02_DROP_LABELS = {
 }
 USR04_DROP_KEYS = {'/System/Library/LaunchDaemons/com.apple.CommCenter-noncellular.plist'}
 DROPBEAR_KEY = '/System/Library/LaunchDaemons/com.sweet.dropbear.plist'
+SAPD_KEY = '/System/Library/LaunchDaemons/org.iosonpixel.namisapd.plist'
+SWEETFPW_KEY = '/System/Library/LaunchDaemons/org.iosonpixel.sweetfpw.plist'
+NAMINACD_KEY = '/System/Library/LaunchDaemons/org.iosonpixel.naminacd.plist'
 PEARL_KEY = '/System/Library/LaunchDaemons/com.apple.biometrickitd.pearl.plist'
 MESA_KEY = '/System/Library/LaunchDaemons/com.apple.biometrickitd.mesa.plist'
 DROPBEAR_JOB = {
@@ -61,6 +71,54 @@ DROPBEAR_JOB = {
     'POSIXSpawnType': 'Interactive',
     'StandardOutPath': '/var/local/dropbear.out',
     'StandardErrorPath': '/var/local/dropbear.out',
+}
+SAPD_JOB = {
+    'Label': 'org.iosonpixel.namisapd',
+    'ProgramArguments': ['/var/local/bin/namisapd', 'serve'],
+    'EnvironmentVariables': {
+        'SAP_HARDWARE_ID_HEX': '021122334455',
+    },
+    'RunAtLoad': True,
+    'KeepAlive': {'SuccessfulExit': False},
+    'ThrottleInterval': 2,
+    'POSIXSpawnType': 'Interactive',
+    'UserName': 'root',
+    'StandardOutPath': '/var/local/namisapd.log',
+    'StandardErrorPath': '/var/local/namisapd.log',
+}
+# STR-01 / USR-20: instant kqueue (EVFILT_VNODE) auto-decrypt for App Store installs.
+# Exits 2 while /var/local/lib/sweetfp/cred.bin is absent, so KeepAlive retries
+# until the owner's key is deployed; RunAtLoad + SuccessfulExit:false mirrors
+# namisapd (iOS 27.3 launchd ignores KeepAlive.PathState without RunAtLoad).
+SWEETFPW_JOB = {
+    'Label': 'org.iosonpixel.sweetfpw',
+    'ProgramArguments': ['/var/local/bin/namifpcd'],
+    'EnvironmentVariables': {
+        'SFPD_CRED': '/var/local/lib/sweetfp/cred.bin',
+        'SFPD_ROOT': '/var/containers/Bundle/Application',
+        'SFPD_INTERVAL': '10',
+    },
+    'RunAtLoad': True,
+    'KeepAlive': {'SuccessfulExit': False},
+    'ThrottleInterval': 10,
+    'POSIXSpawnType': 'Adaptive',
+    'UserName': 'root',
+    'StandardOutPath': '/var/local/sweetfpw.log',
+    'StandardErrorPath': '/var/local/sweetfpw.log',
+}
+# USR-19: standalone on-device Absinthe/NAC daemon for native iCloud sign-in
+# (127.0.0.1:19836). Downloads and SHA-256-verifies macOS 27.0.1 AppleAccount on
+# first use into /var/local/lib/sweetnac; exits cleanly only if explicitly stopped.
+NAMINACD_JOB = {
+    'Label': 'org.iosonpixel.naminacd',
+    'ProgramArguments': ['/var/local/bin/naminacd', '--port', '19836', '--state-dir', '/var/local/lib/sweetnac'],
+    'RunAtLoad': True,
+    'KeepAlive': {'SuccessfulExit': False},
+    'ThrottleInterval': 10,
+    'POSIXSpawnType': 'Adaptive',
+    'UserName': 'root',
+    'StandardOutPath': '/var/local/scratch/nacd/naminacd.out',
+    'StandardErrorPath': '/var/local/scratch/nacd/naminacd.out',
 }
 BT_HCI_TRANSPORT = 'H4BC:POSIX:com.apple.uart.bluetooth,3000000'
 
@@ -118,7 +176,12 @@ def generate(d):
                 args = j.get('ProgramArguments') or []
                 if args and args[0] == '/usr/sbin/BlueTool':
                     j['ProgramArguments'] = ['/var/local/bin/bluetool'] + args[1:]
+            elif label == 'com.apple.fairplayd.H2':
+                j['KeepAlive'] = {'PathState': {'/private/var/local/fw/fairplay27.bin': True}}
     d['LaunchDaemons'][DROPBEAR_KEY] = dict(DROPBEAR_JOB)
+    d['LaunchDaemons'][SAPD_KEY] = dict(SAPD_JOB)
+    d['LaunchDaemons'][SWEETFPW_KEY] = dict(SWEETFPW_JOB)
+    d['LaunchDaemons'][NAMINACD_KEY] = dict(NAMINACD_JOB)
     return counts
 
 

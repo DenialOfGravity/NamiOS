@@ -1,6 +1,6 @@
 #!/bin/bash
-# Local builds: the same steps as .github/workflows/{shim,userland,metal2,xnu}.yml, on Linux.
-#   build.sh TARGET [REF]       TARGET shim | userland | metal2 | xnu | xnu-tree | hmetal | hmesa | hmetal-mesa | ios27-userland;  REF branch or commit (default redfin-qol)
+# Local builds on Linux.
+#   build.sh TARGET [REF]       TARGET shim | userland | xnu | xnu-tree | metal | hmetal | hmesa | metal-mesa | hmetal-mesa | ios27-userland;  REF branch or commit (default main)
 #   xnu-tree builds REF of the git-tree kernel (ios-redfin branch xnu-main or xnu/*, default xnu-main) instead of the
 #   xnu/patches series. It shares xnu's build tree, so it also takes xnu's lock.
 # Source: REF of DenialOfGravity/ios-flame-redfin, fetched fresh each run into $WORK/TARGET/repo (the build trees
@@ -154,7 +154,7 @@ EOH
 	[ -f phone/fastrpc/test.sh ] && { sh phone/fastrpc/test.sh > "$U/fastrpcd-test.log" 2>&1 || { say "WARN fastrpcd host tests failed"; tail -20 "$U/fastrpcd-test.log"; }; }
 	[ -f phone/fastrpc/build.sh ] && { sh phone/fastrpc/build.sh && cp phone/fastrpc/out/fastrpcd phone/fastrpc/org.iosonpixel.fastrpcd.plist "$U/" || say "WARN fastrpcd failed"; }
 	[ -f phone/tools/build.sh ] && { bash phone/tools/build.sh || say "WARN some phone tools failed"; }
-	[ -f phone/haptics/build.sh ] && { sh phone/haptics/build.sh && cp phone/haptics/out/SweetHaptics.dylib "$U/" || say "WARN SweetHaptics.dylib failed"; }
+	[ -f phone/haptics/build.sh ] && { sh phone/haptics/build.sh && cp phone/haptics/out/NamiHaptics.dylib "$U/" || say "WARN NamiHaptics.dylib failed"; }
 	[ -f phone/audio/build.sh ] && { sh phone/audio/build.sh > "$U/audio-build.log" 2>&1 && cp -R phone/audio/out/RedwoodAudio.driver phone/audio/out/sound_test \
 		phone/audio/out/camera_test phone/audio/out/camera_avtest phone/audio/out/mg_test phone/audio/out/vt_test "$U/" ||
 		{ say "WARN RedwoodAudio.driver failed"; tail -40 "$U/audio-build.log"; }; }
@@ -174,72 +174,22 @@ EOH
 	[ -f "$OUT/dropbearmulti" ]
 }
 
-# ---- metal2 (metal2.yml) ----
-MESA_COMMIT=85fda3b36405bcaea8bffc64aa4f2651dc90770d UNIXNU_M2_COMMIT=e95b37d97875bd8b30c976fcdef44d35d9c27bf3 M2V_COMMIT=720ef1ce
-build_metal2() {
-	ios_env
-	cd "$R"
-	local V=$WORK/metal2-venv
-	[ -x "$V/bin/meson" ] || { python3 -m venv "$V" && "$V/bin/pip" install -q meson mako pyyaml packaging; } || return 1
-	mkdir -p work/turnip && ln -sfn "$V" work/turnip/venv
-	rustup toolchain list | grep -q '^1.98.0' || rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios || return 1
-	# Mesa + UniXNU's mesa patches + ours: a fresh tree per run (the meson build dir is kept in $TW/turnip-build)
-	local MM=$SRC/mesa	# one blobless checkout, reset to MESA_COMMIT and re-patched each run (only patched files change)
-	[ -d "$MM/.git" ] || git clone -q --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git "$MM" || return 1
-	git -C "$MM" cat-file -e "$MESA_COMMIT^{commit}" 2>/dev/null || git -C "$MM" fetch -q origin "$MESA_COMMIT"
-	local UM=$SRC/UniXNU-metal2
-	[ "$(git -C "$UM" rev-parse HEAD 2>/dev/null)" = "$UNIXNU_M2_COMMIT" ] || { rm -rf "$UM"; git init -q "$UM";
-		git -C "$UM" fetch -q --depth 1 "$UNIXNU_URL" "$UNIXNU_M2_COMMIT" && git -C "$UM" checkout -q FETCH_HEAD; } || return 1
-	rm -rf work/turnip/mesa work/unixnu && ln -sfn "$UM" work/unixnu
-	git -C "$MM" checkout -q -f "$MESA_COMMIT" && git -C "$MM" reset -q --hard && git -C "$MM" clean -fdxq || return 1
-	ln -sfn "$MM" work/turnip/mesa
-	( cd "$MM"
-	  for p in $(python3 -c "import json,sys;print(' '.join(json.load(open(sys.argv[1]))['patches']))" "$UM/scripts/data/adreno-compiler-inputs.json"); do
-		echo "apply $p"; git apply --whitespace=nowarn "$UM/$p" || exit 1
-	  done
-	  for p in "$R"/phone/turnip/patches/*.patch; do echo "apply $p"; git apply --whitespace=nowarn "$p" || exit 1; done ) || return 1
-	# keep the meson build dir between runs (sources changed -> ninja rebuilds what changed)
-	# a new wrapper set (bin/*) invalidates meson's cached compiler checks: configure again from scratch
-	local wh; wh=$(cat "$HERE"/bin/* | sha1sum | cut -c1-12)
-	[ "$(cat "$TW/turnip-build/.lb-wrappers" 2>/dev/null)" = "$wh" ] || { rm -rf "$TW/turnip-build"; mkdir -p "$TW/turnip-build"; }
-	ln -sfn "$TW/turnip-build" work/turnip/build-ios
-	sh tools/build-turnip-ios.sh || { cp "$TW/turnip-build/meson-logs/meson-log.txt" "$OUT/" 2>/dev/null
-		tail -40 work/turnip/build-ios.log work/turnip/configure-ios.log 2>/dev/null; return 1; }
-	echo "$wh" > "$TW/turnip-build/.lb-wrappers"
-	local M2=$SRC/metal2vulkan
-	[ -d "$M2/.git" ] || git clone -q https://github.com/steelbrain/metal2vulkan.git "$M2"
-	# the checkout's own pin where its workflow names one (ws-u-m2vup: f6a96b7d), else 720ef1ce; fetched when missing
-	local pin; pin=$(sed -n 's/^ *M2V_COMMIT: *\([0-9a-f]*\).*/\1/p' .github/workflows/metal2.yml 2>/dev/null | head -1)
-	M2V_COMMIT=${pin:-$M2V_COMMIT}; say "metal2vulkan at $M2V_COMMIT"
-	git -C "$M2" cat-file -e "$M2V_COMMIT^{commit}" 2>/dev/null || git -C "$M2" fetch -q origin || return 1
-	rm -rf work/metal2vulkan && git clone -q --shared "$M2" work/metal2vulkan && git -C work/metal2vulkan checkout -q "$M2V_COMMIT" || return 1
-	for p in phone/metal2/bridge/patches/*.patch; do echo "apply $p"; git -C work/metal2vulkan apply --whitespace=nowarn "$PWD/$p" || return 1; done
-	sed -i "s|/opt/homebrew/opt/llvm/bin/llvm-as|$(command -v llvm-as)|" tools/build-m2v-bridge.sh
-	export CC_aarch64_apple_ios="$LBIN/ios-cc" AR_aarch64_apple_ios=llvm-ar CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$LBIN/ios-cc"
-	sh tools/build-m2v-bridge.sh || return 1
-	sh phone/metal2/build.sh || return 1
-	cp work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib phone/metal2/out/
-	sh phone/turnip/build.sh || say "WARN turnip tests failed"
-	ios-cc -x c++ -std=c++17 -O2 -I phone/turnip -o phone/turnip/out/v2test phone/turnip/v2test.cpp -lc++ -framework IOKit -framework CoreFoundation &&
-		codesign -f -s - phone/turnip/out/v2test || true
-	(cd phone/metal2/out && tar cf - --exclude='*.dSYM' .) | tar xf - -C "$OUT"; mkdir -p "$OUT/turnip"	# dSYM (190 MB) stays in WSL; cp -R phone/turnip/out/. "$OUT/turnip/" 2>/dev/null
-	[ -d "$OUT/SweetMetal2.bundle" ]
-}
-
-# ---- hmetal (hakios-metal on NativeAdreno: phone/hmetal/build.sh; no CI workflow) ----
+# ---- metal / hmetal (standalone Adreno Metal driver: metal/build.sh) ----
 build_hmetal() {
 	ios_env
 	cd "$R"
-	sh phone/hmetal/build.sh || return 1
-	cp phone/hmetal/out/libhakios-metal.a phone/hmetal/out/hakios-metal-probe phone/hmetal/out/SHA256SUMS phone/hmetal/out/hmetal-host-tests.txt "$OUT/"
-	[ -d phone/hmetal/out/bench ] && cp -R phone/hmetal/out/bench "$OUT/" || true	# hmbench (ws-hm-bench): hmbench, metallib, HakiosMetal.bundle
+	local mdir=metal
+	[ -f "$mdir/build.sh" ] || mdir=phone/hmetal
+	sh "$mdir/build.sh" || return 1
+	cp "$mdir/out/libhakios-metal.a" "$mdir/out/hakios-metal-probe" "$mdir/out/SHA256SUMS" "$mdir/out/hmetal-host-tests.txt" "$OUT/"
+	[ -d "$mdir/out/bench" ] && cp -R "$mdir/out/bench" "$OUT/" || true
 	[ -f "$OUT/hakios-metal-probe" ]
 }
+build_metal() { build_hmetal; }
 
-# ---- hmesa (Mesa 25.0.7 + hakios' AIR front end for hakios-metal MESA=1: phone/hmetal/mesa/build-mesa.sh) ----
+# ---- hmesa (Mesa 25.0.7 + AIR front end for metal MESA=1: metal/compiler/build-mesa.sh) ----
 # host build (host tests, fixtures' ir3_compiler) and iOS arm64 static libs, kept in $WORK/hmesa/mesa (or $WORK/hmesa);
-# hmesa.env names them for `build hmetal-mesa`. Out: MANIFEST.txt, hmesa.env, fixtures/ (A620 compiler
-# fixtures + a620-diff.txt)
+# hmesa.env names them for `build metal-mesa` / `build hmetal-mesa`. Out: MANIFEST.txt, hmesa.env, fixtures/
 HMESA_W=$WORK/hmesa/mesa
 hmesa_env_file() {
 	for _f in "$HMESA_W/hmesa.env" "$WORK/hmesa/hmesa.env"; do
@@ -249,29 +199,33 @@ hmesa_env_file() {
 }
 build_hmesa() {
 	cd "$R"
+	local cdir=metal/compiler
+	[ -f "$cdir/build-mesa.sh" ] || cdir=phone/hmetal/mesa
 	local V=$WORK/metal2-venv
 	[ -x "$V/bin/meson" ] || { python3 -m venv "$V" && "$V/bin/pip" install -q meson mako pyyaml packaging; } || return 1
 	local t; t=$(dl https://archive.mesa3d.org/mesa-25.0.7.tar.xz) || return 1
 	# host first, without the iOS wrappers on PATH (their ar/nm/strip are for Mach-O)
-	PATH="$V/bin:$PATH" PARTS=host bash phone/hmetal/mesa/build-mesa.sh "$HMESA_W" "$t" || return 1
-	( set -a; . "$HMESA_W/hmesa.env"; set +a; bash phone/hmetal/mesa/gen-fixtures.sh "$OUT/fixtures" ) || return 1
+	PATH="$V/bin:$PATH" PARTS=host bash "$cdir/build-mesa.sh" "$HMESA_W" "$t" || return 1
+	( set -a; . "$HMESA_W/hmesa.env"; set +a; bash "$cdir/gen-fixtures.sh" "$OUT/fixtures" ) || return 1
 	ios_env
-	PATH="$V/bin:$PATH" PARTS=ios bash phone/hmetal/mesa/build-mesa.sh "$HMESA_W" "$t" || return 1
+	PATH="$V/bin:$PATH" PARTS=ios bash "$cdir/build-mesa.sh" "$HMESA_W" "$t" || return 1
 	cp "$HMESA_W/MANIFEST.txt" "$HMESA_W/hmesa.env" "$OUT/"
 	grep -c "^ios " "$OUT/MANIFEST.txt"
 }
-# ---- hmetal-mesa (phone/hmetal/build.sh with MESA=1 against the hmesa build) ----
+# ---- metal-mesa / hmetal-mesa (metal/build.sh with MESA=1 against the hmesa build) ----
 build_hmetal-mesa() {
 	local envf; envf=$(hmesa_env_file) || { say "no hmesa.env in $HMESA_W or $WORK/hmesa: build hmesa first"; return 1; }
 	say "using $envf"
 	set -a; . "$envf"; set +a
 	export MESA=1
-	build_hmetal && cp phone/hmetal/out/MESA.txt "$OUT/" || return 1
-	[ -f phone/hmetal/out/MESA_ID.txt ] && cp phone/hmetal/out/MESA_ID.txt "$OUT/"
+	local mdir=metal ccache=metal/core/compiler_cache.cpp
+	[ -f "$R/$mdir/build.sh" ] || { mdir=phone/hmetal; ccache=phone/hmetal/upstream/src/compiler_cache.cpp; }
+	build_hmetal && cp "$mdir/out/MESA.txt" "$OUT/" || return 1
+	[ -f "$mdir/out/MESA_ID.txt" ] && cp "$mdir/out/MESA_ID.txt" "$OUT/"
 	# (GPU-23) Warn loudly if $P/hmetal-cache-seed.key does not match the built format/Mesa stage key
 	local fmt mid want have=""
-	fmt=$(sed -n 's/^#define HAKIOS_METAL_CACHE_FORMAT[[:space:]]*\([0-9][0-9]*\).*/\1/p' phone/hmetal/upstream/src/compiler_cache.cpp | head -1)
-	mid=$(cat phone/hmetal/out/MESA_ID.txt 2>/dev/null || true)
+	fmt=$(sed -n 's/^#define HAKIOS_METAL_CACHE_FORMAT[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ccache" | head -1)
+	mid=$(cat "$mdir/out/MESA_ID.txt" 2>/dev/null || true)
 	if [ -n "$fmt" ] && [ -n "$mid" ]; then
 		want="hm-stage-format $fmt mesa $mid"
 		[ -f "$P/hmetal-cache-seed.key" ] && have=$(tr -d '\r\n' < "$P/hmetal-cache-seed.key")
@@ -282,9 +236,10 @@ build_hmetal-mesa() {
 		fi
 	fi
 }
+build_metal-mesa() { build_hmetal-mesa; }
 
 # ---- ios27-userland (USR-05: the iOS 27.3 rootfs userland that has no other target; no CI workflow) ----
-# phone/ios27-shims, phone/audio (RedwoodAudio.driver), phone/bt (bluetool), phone/haptics (SweetHaptics.dylib), phone/tools (debug tools)
+# phone/ios27-shims, phone/audio (RedwoodAudio.driver), phone/bt (bluetool), phone/haptics (NamiHaptics.dylib), phone/tools (debug tools)
 # (all rebuilt: bit-identical), launchd.plist (tools/ios27root/gen-launchd-plist.py from the IPSW's stock
 # plist: IOS27_SYS_ROOT, default ~/redfin27-work/mnt-sys/root = apfs-fuse mount of the 24C69 system DMG) and the pinned
 # bootstrap binaries of tools/agent/localbuild/ios27-bootstrap.sha256 (sha-checked imports). SHA256SUMS lists
@@ -295,24 +250,35 @@ build_ios27-userland() {
 	local U=$TW/out; rm -rf "$U"; mkdir -p "$U/var/local/bin" "$U/var/local/lib/ios27-shims" "$U/System/Library/xpc"
 	bash phone/ios27-shims/build.sh || return 1
 	cp phone/ios27-shims/out/*.dylib "$U/var/local/lib/ios27-shims/"
-	# SYS-03 / DSP-02: subsystem & 90 Hz CADisplayLink userland
-	bash phone/audio/build.sh && bash phone/bt/build.sh && bash phone/haptics/build.sh && bash phone/fps/build.sh || return 1
-	mkdir -p "$U/System/Library/Audio/Plug-Ins/HAL"
+	# SYS-03 / DSP-02 / USR-13: subsystem, 90 Hz CADisplayLink & store userland
+	bash phone/audio/build.sh && bash phone/bt/build.sh && bash phone/haptics/build.sh && bash phone/fps/build.sh && bash phone/store/build.sh || return 1
+	mkdir -p "$U/System/Library/Audio/Plug-Ins/HAL" "$U/var/local/sapd"
 	cp -R phone/audio/out/RedwoodAudio.driver "$U/System/Library/Audio/Plug-Ins/HAL/"
 	install -m755 phone/bt/out/bluetool "$U/var/local/bin/bluetool"
-	install -m755 phone/haptics/out/SweetHaptics.dylib "$U/var/local/lib/SweetHaptics.dylib"
-	install -m755 phone/fps/out/SweetFPS.dylib "$U/var/local/lib/SweetFPS.dylib"
-	# SYS-04: the VideoToolbox plug-ins for the Venus video hardware (clients of the kernel service SweetVenus)
-	bash phone/video/build.sh || return 1
+	install -m755 phone/haptics/out/NamiHaptics.dylib "$U/var/local/lib/NamiHaptics.dylib"
+	install -m755 phone/fps/out/NamiFPS.dylib "$U/var/local/lib/NamiFPS.dylib"
+	install -m755 phone/store/out/sweet_mescal_shim.dylib "$U/var/local/lib/ios27-shims/sweet_mescal_shim.dylib"
+	install -m755 phone/store/out/sweet_icloud_shim.dylib "$U/var/local/lib/ios27-shims/sweet_icloud_shim.dylib"
+	install -m755 phone/store/out/naminacd "$U/var/local/bin/naminacd"
+	install -m755 phone/store/out/namisapd "$U/var/local/bin/namisapd"
+	install -m755 phone/store/out/appleid-construct "$U/var/local/bin/appleid-construct"
+	install -m755 phone/store/out/sapd-ios "$U/var/local/sapd/sapd-ios"
+	# STR-01: FairPlay App Store binary decryptor + auto-decrypt daemon + run-as-mobile launcher
+	install -m755 phone/store/out/sweetfpdecrypt "$U/var/local/bin/sweetfpdecrypt"
+	install -m755 phone/store/out/namifpcd "$U/var/local/bin/namifpcd"
+	install -m755 phone/store/out/runmobile "$U/var/local/bin/runmobile"
+	# SYS-04: the VideoToolbox plug-ins for the Venus video hardware (clients of the kernel service SweetVenus) and the
+	# camera library cameracaptured loads
+	bash phone/video/build.sh && bash phone/camera/build.sh || return 1
 	mkdir -p "$U/System/Library/VideoDecoders" "$U/System/Library/VideoEncoders"
 	install -m755 phone/video/out/ExampleIPB.videodecoder "$U/System/Library/VideoDecoders/ExampleIPB.videodecoder"
 	install -m755 phone/video/out/ExampleIPB.videoencoder "$U/System/Library/VideoEncoders/ExampleIPB.videoencoder"
-	# SYS-03: the iOS 16 on-phone debugging tools (phone/tools: sweetmon, sweettrace, sweetctl, pvm, tsample, ...,
+	# SYS-03: the iOS 16 on-phone debugging tools (phone/tools: sweetmon, sweettrace, namictl, pvm, tsample, ...,
 	# toybox-full). A name that is also a pinned bootstrap import below keeps the pinned binary (it is overwritten).
 	bash phone/tools/build.sh || return 1
 	local t
 	for t in phone/tools/out/*; do [ -f "$t" ] && install -m755 "$t" "$U/var/local/bin/${t##*/}"; done
-	chmod 4755 "$U/var/local/bin/sweetctl"
+	chmod 4755 "$U/var/local/bin/namictl"
 	local sys=${IOS27_SYS_ROOT:-$HOME/redfin27-work/mnt-sys/root}
 	[ -f "$sys/System/Library/xpc/launchd.plist" ] || { say "no stock launchd.plist under $sys (mount the 24C69 system DMG: apfs-fuse)"; return 1; }
 	python3 -I tools/ios27root/gen-launchd-plist.py "$sys/System/Library/xpc/launchd.plist" "$U/System/Library/xpc/launchd.plist" || return 1

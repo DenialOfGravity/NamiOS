@@ -3,7 +3,7 @@
  * (vtvenus.c, vtvenc.c, venusc.c).
  *
  * When kern.sweet_venus_kernel != 0 (and VENUS_FORCE_SOCK != 1), opens the
- * in-kernel IOKit service "SweetVenus" (SweetVenusUserClient) and exchanges
+ * in-kernel IOKit service "SweetVenus" (NamiVenusUserClient) and exchanges
  * struct venusd_msg messages via IOConnectCallMethod. Otherwise falls back
  * transparently to the Unix domain socket /var/run/venusd.sock.
  */

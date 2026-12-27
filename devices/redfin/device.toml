@@ -1,0 +1,545 @@
+# NamiOS Declarative Device Pack: Google Pixel 5 ("redfin", Qualcomm SM7250 / lito)
+#
+# Single source of truth for:
+#   - Runtime ADT board node (/chosen/nami-board): tools/mkadt.py (packed by mkimage.py & installer/builder.py)
+#   - Generic kernel key schema (no board facts):  python3 tools/gen-board.py [--check]
+#   - FDT SoC addr/IRQ/stream cross-checking:      python3 tools/soc-args.py <dtb> --check
+#   - Device-agnostic installer profiles:          installer/catalog.py (NAMI_DEVICE=redfin / --device redfin)
+#
+# To port NamiOS to another Snapdragon/Adreno device (e.g. bramble, barbet, sunfish, flame):
+#   1. Pull /sys/firmware/fdt from the device and run `python3 tools/soc-args.py <dtb> --emit-toml`
+#   2. Copy this directory to devices/<codename>/ and update device.toml ([device], [display], [boot.defaults],
+#      [soc.addrs], [soc.irqs], [soc.streams], [firmware])
+#   3. Pack a boot image with `NAMI_DEVICE=<codename>` (no kernel rebuild needed unless adding new key names;
+#      if you add keys, run `python3 tools/gen-board.py` to refresh the generic key schema)
+
+[device]
+codename = "redfin"
+model = "Google Pixel 5"
+vendor = "Google"
+soc = "sm7250"
+soc_codename = "lito"
+soc_marketing = "Snapdragon 765G"
+gpu = "Adreno 620"
+gpu_chip_id = 0x06020000
+cpus = 8
+amp = true
+# 2-cluster cutoff (kept for backwards compatibility); 3-cluster or non-contiguous boards
+# may instead set an explicit list: cpu_clusters = ["E", "E", "E", "E", "M", "M", "M", "P"]
+amp_first_p = 6
+vtimer_intid = 19
+ipi_sgi = 1
+
+[display]
+panel = "s6e3hc2"
+early_fb_pa = 0xa0000000
+early_fb_block_pa = 0xa0000000
+width = 1080
+height = 2340
+stride = 4320
+refresh_hz = 90
+max_nits = 500
+gamut = "P3"
+
+[ios]
+profile = "d421ap"
+version = "27.3"
+build = "24C69"
+product_main = "iPhone12,3"
+device_class_main = "d421ap"
+target_type = "D421"
+soc_generation = "H12"
+chip_id = 0x8030
+board_id = 0x06
+baseband_chipset = "mav17"
+exclaves = false
+product_touchid = "iPhone14,6"
+device_class_touchid = "d49ap"
+
+# Declarative hardware button geometry in micrometers (active display 63.500 x 137.583 mm @ scale 1000).
+# Each button is [offset_from_top_um, length_um, edge] where edge: 0=top, 1=right, 2=bottom, 3=left.
+[buttons]
+home_button_type = 2
+opposed_power_vol = false
+display_width_um = 63500
+display_height_um = 137583
+scale = 1000
+power = [28800, 11400, 1]
+volup = [51300, 10500, 1]
+voldown = [62200, 10500, 1]
+
+# Declarative ADT hardware feature presentation (drives /arm-io/isp, /product/camera, /product/haptics,
+# /arm-io/mesa, and /backlight in tools/mkadt.py without hardcoded Pixel 5 flags).
+[features]
+camera_rear = true
+camera_front = true
+flash = true
+haptics = true
+touchid = true
+mesa_type = 2
+backlight_node = true
+
+[boot]
+fish = "redfin"             # optional bootfish species (defaults to [device].codename; unknown -> "default")
+partition_size = 100663296  # 0x06000000 (96 MiB)
+header_version = "3"
+os_version = "14.0.0"
+os_patch_level = "2023-11"
+header_cmdline = "console=null"
+avb_salt = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+# Minimal explicit boot-args needed when kernel board defaults (nami_board_gen.h) are active
+minimal_cmdline = [
+    "debug=12",
+    "serial=1",
+    "cpus=8",
+    "keepsyms=1",
+    "rd=ufsroot0",
+]
+touchid_cmdline = [
+    "sweettouchid=1",
+    "sweetdsc=6",
+]
+
+# Working hardware/subsystem defaults compiled into the kernel board pack.
+# Any explicit boot-arg on the boot cmdline overrides these; pass `nami.nodefaults=1` to ignore all defaults.
+[boot.defaults]
+ufsrw = "1"
+rootrw = "1"
+unentitled_ios_sim_launch = "1"
+ignition_level = "1"
+launchd_unsecure_cache = "1"
+wdt = "-1"
+sweetusb = "2"
+sweetufs = "15"
+tb24 = "1"
+sweetfb_noconsole = "1"
+sectouch = "1"
+sweetbl = "1"
+flamecpufreq = "2"
+sweetgov = "4060"
+sweetgpufreq = "4"
+sweetgpu = "1"
+sweetmtl = "3"
+sweetfbx = "263"
+sectouchx = "0xd"
+sweetfbflip = "1"
+sweetubwc = "2"
+sweetbattery = "1"
+sweethaptic = "2"
+btbridge = "1"
+sweetbtnub = "7"
+adsp = "2"
+adsp_sleep = "1"
+sndgpio = "1"
+sound = "4"
+mic = "1"
+micgain = "51"
+sweetnfc = "1"
+sweetbb = "31"
+sweetabp = "15"
+sweettorch = "2"
+sweetcam = "2"
+sweetcamdev = "1"
+sb_idle_normal = "1"
+
+[adt]
+soc_generation = "H12"
+exclaves = 0
+flash = 1
+osenvironment = 32
+mesa = 1
+baseband = "mav17"
+buttons = "63500,137583,28800,11400,51300,10500,62200,10500,1000,1,1,1"
+
+[firmware]
+factory_hint = "UP1A.231105.001.B2"
+gpu_boot_files = [
+    "a650_gmu.bin",
+    "a650_sqe.fw",
+    "a620_zap.mdt",
+    "a620_zap.b02",
+]
+wlan_board_data = "bdwlan-redfin.bin"
+modem_rfc = "549_38_0.mbn"
+
+# ADSP Q6 AFE RX/TX port, TDM format/slot masks, LPI/APPS pin mux, and external mic codec (SYS-15).
+[audio]
+rx_port = 0x9040         # QUIN_TDM_RX_0 (dual CS35L41 amps)
+rx_group = 0x9140
+rx_group_enable = false
+rx_group_slot_mask = 0xf
+rx_clk_id = 0x208        # CLOCK_QUIN_TDM_IBIT
+rx_rate = 48000
+rx_channels = 2
+rx_bits = 32
+rx_slots = 4
+rx_slot_bits = 32
+rx_slot_mask = 0x3
+rx_slot_offsets = [0, 4]
+rx_pin_bus = "lpi"       # "lpi", "apps", or "none"
+rx_pin_first = 6
+rx_pin_count = 4
+rx_pin_func = 2
+rx_pin_drive = 7         # 16 mA
+rx_pin_pull = 0          # none
+
+tx_port = 0x9001         # PRI_TDM_TX_0 (Realtek ALC5513 / RT5514 DMIC1)
+tx_group = 0x9101
+tx_group_enable = true
+tx_group_slot_mask = 0xff
+tx_clk_id = 0x200        # CLOCK_PRI_TDM_IBIT
+tx_rate = 48000
+tx_channels = 1
+tx_bits = 16
+tx_slots = 8
+tx_slot_bits = 32
+tx_slot_mask = 0x1
+tx_slot_offsets = [0]
+tx_pin_bus = "apps"      # "lpi", "apps", or "none"
+tx_pin_first = 49
+tx_pin_count = 4
+tx_pin_func = 1
+tx_pin_drive = 3         # 8 mA (NAMI_GPIO_DRV_8MA)
+tx_pin_pull = 0          # none
+
+mic_codec = "rt5514"
+mic_codec_addr = 0x57
+mic_codec_reset_pin = 91
+mic_codec_ldo_sid = 2
+mic_codec_ldo_periph = 0xc5
+
+# Keys that are NamiOS RAM carve-outs or SoC-internal constants absent from ABL's Linux FDT.
+# In FDT-only test images (MKIMAGE_ADT_FDT_ONLY=1), only these [soc.addrs] remain in /chosen/nami-board;
+# all other 72 addrs, 24 IRQs, and 26 SMMU streams are discovered at boot from ABL's live FDT.
+[soc]
+board_only_addrs = [
+    "tlmm_south",
+    "tlmm_west",
+    "tlmm_east",
+    "rpmh_dict",
+    "klog_mirror",
+    "rmtfs_mem",
+    "mdss_carve",
+    "dsi_pkt_mem",
+    "venus_qblk",
+    "venus_smmu_tbl",
+    "venus_np_slot",
+    "gpu_trail",
+    "wlan_pool",
+]
+
+# SM7250 (lito) physical MMIO and reserved-memory addresses verified against /sys/firmware/fdt (devices/redfin/soc.args).
+[soc.addrs]
+smem = 0x80900000
+smem_size = 0x200000
+tcsr_mutex = 0x1f40000
+smem_lock = 0x1f43000
+apps_smmu = 0x15000000
+aoss_qmp = 0xc300000
+ipcc = 0x408000
+tsens0_tm = 0xc263000
+tsens1_tm = 0xc265000
+gpu = 0x3d00000
+gpu_rscc = 0x3de0000
+gpucc = 0x3d90000
+gpu_smmu = 0x3da0000
+gpu_zap = 0x8bc15400
+kregistry = 0xc8000000
+adsp_mem = 0x89200000
+adsp_mem_size = 0x2800000
+mpss_mem = 0x8c000000
+mpss_mem_size = 0x11800000
+wlan_msa = 0x8ba00000
+wlan_wcss = 0x18800000
+qup0_wrapper = 0x8c0000
+bt_uart_se = 0x894000
+haptics_se = 0x98c000
+gcc = 0x100000
+camcc = 0xad00000
+# SPMI PMIC arbiter
+spmi_core = 0xc440000
+spmi_chnls = 0xc600000
+spmi_obs = 0xe600000
+spmi_intr = 0xe700000
+spmi_cnfg = 0xc40a000
+# TLMM GPIO controller and SM7250 tiles
+tlmm = 0xf000000
+tlmm_south = 0xf100000
+tlmm_west = 0xf500000
+tlmm_east = 0xf900000
+# RPMh, cmd-db, and PDC
+cmd_db = 0x80860000
+rpmh_rsc = 0x18220000
+rpmh_dict = 0xc3f000c
+pdc = 0xb220000
+# CPUfreq HW and LMh DCVSh
+cpufreq_silver = 0x18323000
+cpufreq_gold = 0x18325800
+cpufreq_prime = 0x18327800
+lmh_silver = 0x18358800
+lmh_gold = 0x18350800
+# UFS PHY and reset-surviving klog carve-outs
+ufs_phy = 0x1d87000
+klog_mirror = 0x27f200000 # NamiOS choice: uncached crash-rescue klog mirror above XNU RAM
+klog_ll = 0xb8241000
+# USB DWC3 and PHYs
+usb_dwc3 = 0xa600000
+usb_qusb2 = 0x88e2000
+usb_hsphy = 0x88e3000
+usb_qmp = 0x88e8000
+# IPA, GSI, and RMTFS
+ipa_reg = 0x1e40000
+ipa_gsi = 0x1e04000
+ipa_fw_mem = 0x8bc00000
+rmtfs_mem = 0xe1001000    # NamiOS choice: low-RAM RMTFS carve-out outside XNU
+# LLCC system cache
+llcc = 0x9200000
+llcc_bcast = 0x9600000
+# Audio LPI/I2C and Touch SPI SEs
+lpi_tlmm = 0x33c0000
+mic_se = 0x984000
+touch_se = 0x880000
+# Platform WDT, PS_HOLD, IMEM reboot reason, and broadcast timer
+apss_wdt = 0x17c10000
+ps_hold = 0xc264000
+imem_reason = 0x146ab65c
+bc_timer_ctl = 0x17c20000
+# Display splash, MDSS, DSI0, and scanout/packet carve-outs
+splash_fb = 0xa0000000
+mdss = 0xae00000
+dsi0 = 0xae94000
+mdss_carve = 0xa1400000   # NamiOS choice: scanout carve-out inside cont_splash_region
+dsi_pkt_mem = 0xa2200000  # NamiOS choice: DSI command packet buffer inside cont_splash_region
+# Camera and ICP
+cam_ife_lite = 0xacc4000
+cam_csid_lite = 0xacc8000
+cam_ife0 = 0xacaf000        # full IFE with the pixel path (SYS-04)
+cam_csid0 = 0xacb3000
+cam_csiphy0 = 0xace0000
+cam_refgen = 0xff1000
+cam_icp_sierra = 0xac10000
+cam_icp_cpas = 0xac40000
+# Venus video and QFPROM efuse
+venus_core = 0xaa00000
+venus_vcc = 0xab00000
+venus_tbu = 0x15182000
+venus_fw_mem = 0x86a00000
+venus_qblk = 0xa2600000     # NamiOS choice: Venus HFI queues + SFR carve-out
+venus_smmu_tbl = 0xa29fe000 # NamiOS choice: Venus SMMU L1/L2 page tables inside venus_qblk
+venus_np_slot = 0xa2a00000  # NamiOS choice: Venus secure non-pixel 1 MB slot
+efuse = 0x786000
+# GPU / WLAN low-RAM pools (NamiOS choices outside XNU RAM)
+gpu_trail = 0xe2000000    # NamiOS choice: GPU a6_log mirror
+wlan_pool = 0xe0000000    # NamiOS choice: WLAN DMA pool
+
+# SM7250 (lito) GIC interrupt IDs (GIC INTID = SPI number + 32; edge/level stays in the driver).
+[soc.irqs]
+apss_wdt = 32     # SPI 0   (qcom,kpss-wdt bark)
+bc_timer = 40     # SPI 8   (arm,armv7-timer-mem frame 0)
+mdss = 115        # SPI 83  (MDSS/MDP display)
+touch = 240       # SPI 208 (TLMM summary / SEC touch)
+ipcc = 261        # SPI 229 (IPCC APSS client)
+usb_dwc3 = 272    # SPI 240 (USB DWC3 primary)
+ufs = 297         # SPI 265 (UFS host controller)
+gpu = 332         # SPI 300 (KGSL/Adreno GPU)
+ipa_gsi = 464     # SPI 432 (IPA GSI)
+cam_icp = 495     # SPI 463 (Camera ICP A5)
+pmic = 513        # SPI 481 (SPMI PMIC arbiter / PDC pin 1)
+bt_uart = 638     # SPI 606 (QUPv3 SE5 BT UART)
+wlan_ce0 = 164    # SPI 132 (WCN3990 CE0)
+wlan_ce1 = 113    # SPI 81  (WCN3990 CE1)
+wlan_ce2 = 447    # SPI 415 (WCN3990 CE2)
+wlan_ce3 = 448    # SPI 416 (WCN3990 CE3)
+wlan_ce4 = 449    # SPI 417 (WCN3990 CE4)
+wlan_ce5 = 118    # SPI 86  (WCN3990 CE5)
+wlan_ce6 = 126    # SPI 94  (WCN3990 CE6)
+wlan_ce7 = 128    # SPI 96  (WCN3990 CE7)
+wlan_ce8 = 114    # SPI 82  (WCN3990 CE8)
+wlan_ce9 = 151    # SPI 119 (WCN3990 CE9)
+wlan_ce10 = 152   # SPI 120 (WCN3990 CE10)
+wlan_ce11 = 119   # SPI 87  (WCN3990 CE11)
+
+# SM7250 (lito) SMMU stream IDs as [sid, mask] (0 is a valid stream ID, e.g. GPU user = [0x0, 0x401]).
+[soc.streams]
+ipa_ap = [0x520, 0x0]       # IPA AP stream (apps_smmu)
+ipa_uc = [0x522, 0x0]       # IPA uC stream (apps_smmu)
+wlan = [0xc0, 0x1]          # WCN3990 WLAN (apps_smmu)
+usb_dwc3 = [0xe0, 0x0]      # USB DWC3 primary (apps_smmu)
+audio = [0x1401, 0x0]       # ADSP audio ION (apps_smmu; low 4 bits form DSP SID tag)
+fastrpc_cb0 = [0x1403, 0x0] # FastRPC compute CB10 (apps_smmu)
+fastrpc_cb1 = [0x1404, 0x0] # FastRPC compute CB11 (apps_smmu)
+fastrpc_cb2 = [0x1405, 0x0] # FastRPC compute CB12 (apps_smmu)
+cam_ife = [0x800, 0x5e0]    # Camera IFE-lite capture (apps_smmu)
+cam_icp0 = [0x1042, 0x0]    # Camera ICP A5 (apps_smmu)
+cam_icp1 = [0x11a0, 0x0]
+cam_icp2 = [0x1220, 0x0]
+cam_icp3 = [0x1300, 0x20]
+cam_icp4 = [0x1180, 0x0]
+cam_icp5 = [0x1200, 0x0]
+cam_icp6 = [0x11e0, 0x0]
+cam_icp7 = [0x1260, 0x0]
+venus0 = [0x1380, 0x0]      # Venus video decoder streams (apps_smmu)
+venus1 = [0x13a0, 0x0]
+venus2 = [0x13c0, 0x0]
+venus3 = [0x13e0, 0x0]
+venus4 = [0x1360, 0x0]
+venus_np = [0x1304, 0xe0]   # Venus CVP non-pixel secure persist (apps_smmu)
+gpu_user = [0x0, 0x401]     # Adreno gfx3d_user (kgsl_smmu; 0 is valid)
+gmu_kernel = [0x5, 0x400]   # Adreno gmu_kernel (kgsl_smmu)
+gmu_aux = [0x4, 0x400]      # Adreno GMU auxiliary stream (kgsl_smmu, DT gmu_user)
+
+# Battery cell & charge chemistry profile (packed into /chosen/nami-board/battery-profile by tools/mkadt.py; SYS-17).
+# Mean of Pixel 5's two stock cells (LSN + COS 4000 mAh) + adcmap_batt_therm_100k + google,battery JEITA steps.
+[battery]
+design_capacity_mah = 4000
+fcc_max_ma = 2000
+fcc_hot_ma = 1000
+fv_max_mv = 4450
+vbatt_cutoff_mv = 3300
+fvss_vbatt_mv = 3420
+
+ocv_temp_c10 = [0, 1000, 2500, 4000, 5000]
+rbat_mohm = [140, 131, 122, 119, 118]
+ocv_soc_pct = [
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28,
+    30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68,
+    70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100,
+]
+ocv_discharge_mv = [
+    [2958, 2951, 2951, 2955, 2952],
+    [3261, 3295, 3311, 3323, 3313],
+    [3449, 3441, 3447, 3450, 3441],
+    [3542, 3534, 3535, 3536, 3528],
+    [3604, 3598, 3599, 3599, 3591],
+    [3641, 3640, 3647, 3647, 3639],
+    [3658, 3659, 3672, 3672, 3666],
+    [3665, 3667, 3679, 3678, 3673],
+    [3670, 3672, 3681, 3681, 3676],
+    [3675, 3675, 3683, 3682, 3677],
+    [3679, 3679, 3685, 3683, 3678],
+    [3689, 3688, 3690, 3687, 3682],
+    [3700, 3703, 3705, 3702, 3696],
+    [3712, 3718, 3719, 3715, 3709],
+    [3723, 3730, 3731, 3726, 3721],
+    [3734, 3740, 3741, 3735, 3730],
+    [3742, 3750, 3749, 3743, 3738],
+    [3750, 3757, 3757, 3752, 3747],
+    [3757, 3763, 3764, 3762, 3758],
+    [3763, 3768, 3771, 3772, 3769],
+    [3769, 3773, 3778, 3781, 3779],
+    [3774, 3777, 3785, 3788, 3788],
+    [3779, 3782, 3792, 3795, 3795],
+    [3784, 3788, 3798, 3802, 3802],
+    [3789, 3794, 3805, 3809, 3809],
+    [3794, 3803, 3813, 3816, 3817],
+    [3799, 3813, 3821, 3825, 3825],
+    [3807, 3824, 3831, 3834, 3835],
+    [3816, 3835, 3841, 3844, 3845],
+    [3827, 3847, 3852, 3854, 3856],
+    [3843, 3859, 3864, 3866, 3867],
+    [3860, 3873, 3878, 3880, 3881],
+    [3876, 3889, 3895, 3899, 3901],
+    [3893, 3905, 3915, 3921, 3924],
+    [3911, 3924, 3936, 3943, 3945],
+    [3930, 3944, 3959, 3963, 3964],
+    [3950, 3966, 3981, 3983, 3983],
+    [3971, 3989, 4000, 4001, 4001],
+    [3994, 4013, 4018, 4019, 4020],
+    [4017, 4035, 4037, 4038, 4039],
+    [4042, 4056, 4057, 4058, 4059],
+    [4064, 4077, 4078, 4079, 4080],
+    [4085, 4099, 4100, 4101, 4102],
+    [4106, 4121, 4122, 4123, 4124],
+    [4129, 4144, 4145, 4146, 4147],
+    [4154, 4168, 4169, 4169, 4171],
+    [4179, 4192, 4192, 4193, 4194],
+    [4203, 4216, 4217, 4218, 4218],
+    [4228, 4241, 4241, 4242, 4243],
+    [4253, 4266, 4266, 4266, 4267],
+    [4279, 4291, 4290, 4290, 4291],
+    [4303, 4315, 4314, 4314, 4314],
+    [4327, 4338, 4336, 4336, 4337],
+    [4355, 4363, 4361, 4360, 4361],
+    [4387, 4391, 4389, 4386, 4386],
+    [4423, 4422, 4418, 4413, 4413],
+]
+ocv_charge_mv = [
+    [3000, 3000, 3000, 3000, 3000],
+    [3383, 3376, 3384, 3378, 3368],
+    [3514, 3505, 3502, 3495, 3486],
+    [3593, 3584, 3580, 3571, 3562],
+    [3650, 3642, 3636, 3628, 3619],
+    [3691, 3684, 3678, 3670, 3662],
+    [3707, 3702, 3698, 3691, 3685],
+    [3712, 3707, 3702, 3696, 3690],
+    [3716, 3710, 3704, 3697, 3691],
+    [3720, 3712, 3706, 3699, 3693],
+    [3725, 3716, 3708, 3701, 3696],
+    [3737, 3726, 3718, 3711, 3704],
+    [3751, 3741, 3734, 3726, 3719],
+    [3766, 3757, 3749, 3741, 3735],
+    [3780, 3771, 3763, 3755, 3748],
+    [3792, 3782, 3775, 3766, 3759],
+    [3800, 3793, 3786, 3777, 3769],
+    [3807, 3802, 3794, 3785, 3778],
+    [3812, 3807, 3800, 3791, 3785],
+    [3816, 3811, 3804, 3797, 3792],
+    [3820, 3815, 3809, 3802, 3798],
+    [3824, 3818, 3813, 3807, 3804],
+    [3828, 3821, 3817, 3813, 3811],
+    [3833, 3825, 3823, 3819, 3817],
+    [3839, 3829, 3829, 3826, 3824],
+    [3845, 3834, 3836, 3833, 3832],
+    [3852, 3839, 3843, 3842, 3841],
+    [3860, 3846, 3851, 3851, 3850],
+    [3868, 3856, 3859, 3861, 3861],
+    [3877, 3870, 3868, 3872, 3872],
+    [3887, 3885, 3878, 3883, 3884],
+    [3898, 3903, 3890, 3897, 3899],
+    [3909, 3920, 3910, 3919, 3921],
+    [3921, 3936, 3938, 3944, 3945],
+    [3934, 3951, 3961, 3964, 3964],
+    [3947, 3966, 3978, 3981, 3982],
+    [3961, 3982, 3994, 3998, 3999],
+    [3976, 3999, 4011, 4016, 4018],
+    [3991, 4016, 4030, 4035, 4036],
+    [4008, 4035, 4049, 4055, 4056],
+    [4026, 4054, 4069, 4075, 4076],
+    [4044, 4074, 4089, 4096, 4098],
+    [4064, 4094, 4111, 4118, 4120],
+    [4083, 4116, 4133, 4141, 4143],
+    [4104, 4138, 4156, 4164, 4166],
+    [4125, 4160, 4179, 4188, 4190],
+    [4146, 4183, 4203, 4212, 4215],
+    [4168, 4207, 4228, 4237, 4239],
+    [4190, 4231, 4253, 4261, 4264],
+    [4214, 4256, 4277, 4286, 4288],
+    [4237, 4280, 4302, 4310, 4312],
+    [4261, 4305, 4326, 4333, 4335],
+    [4285, 4329, 4349, 4356, 4357],
+    [4310, 4352, 4372, 4378, 4379],
+    [4336, 4375, 4394, 4401, 4402],
+    [4360, 4400, 4419, 4427, 4428],
+]
+
+therm_start_c10 = -4000
+therm_step_c10 = 200
+therm_mv = [
+    1840, 1835, 1828, 1821, 1813, 1803, 1793, 1781, 1768, 1753, 1737, 1719, 1700, 1679,
+    1655, 1630, 1603, 1574, 1543, 1510, 1475, 1438, 1400, 1360, 1318, 1276, 1232, 1187,
+    1142, 1097, 1051, 1005,  960,  915,  871,  828,  786,  745,  705,  666,  629,  594,
+     560,  527,  497,  467,  439,  413,  388,  365,  343,  322,  302,  284,  267,  251,
+     235,  221,  208,  195,  184,  173,  163,  153,  144,  136,  128,  120,  114,  107,
+]
+
+chg_fallback_row = 1
+chg_temp_c10 = [0, 1000, 2000, 4200, 4600, 4800, 5500]
+chg_fv_mv = [4200, 4300, 4390, 4410, 4430, 4450]
+chg_cc_ma = [
+    [1200,  400,    0,    0,   0,   0],
+    [2000, 1200, 1200, 1200, 600, 120],
+    [4000, 2800, 2040, 1200, 600, 120],
+    [3200, 2000, 2000, 1200, 600, 120],
+    [2000, 2000,    0,    0,   0,   0],
+    [1200,    0,    0,    0,   0,   0],
+]

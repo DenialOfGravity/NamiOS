@@ -9,11 +9,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 R=$1 OUT=$2
 X=${XNU_SLOT_DIR:-$WORK/xnu}
+[ "${NAMI_NO_DRIVERS:-0}" = 1 ] && X=$WORK/xnu-nodrivers
 SDK=${XNU_SDK_DIR:-$WORK/xnu-sdk}
 DST=$X/dst
 FR=$SDK
 XNU_TAG=xnu-12377.121.6 MACOS_VERSION=26.5 RC_DARWIN_KERNEL_VERSION=25.5.0
-KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET
+KERNEL_CONFIG=${KERNEL_CONFIG:-DEVELOPMENT} ARCH_CONFIG=ARM64 MACHINE_CONFIG=${MACHINE_CONFIG:-NAMI}
+KNAME="kernel.$(printf '%s' "$KERNEL_CONFIG" | tr A-Z a-z).$(printf '%s' "$MACHINE_CONFIG" | tr A-Z a-z)"
 DXB_REPO=https://github.com/blacktop/darwin-xnu-build DXB_SHA=663906528d1cd5ea8fde7de6f16de73db9511549
 RELEASE_URL=https://raw.githubusercontent.com/apple-oss-distributions/distribution-macOS/macos-135/release.json
 LLVM_COMMIT=58c46bae21181fb4240cf964461bea738d96d50e	# compiler-rt profile sources for libcc_kext (UniXNU's pin)
@@ -85,10 +87,10 @@ ovl=$(overlay_list); echo "${ovl:-none}" > "$OUT/PRIVATE-OVERLAY.txt"
 PREP=$X/prep
 if [ -n "${XNU_TREE:-}" ]; then
 	# xnu-tree: the source is a git tree (ios27-redfin xnu/src) with every change committed; no patching here.
-	# Only the macOS SDK's TargetConditionals.h is added (not in git: the staged libpthread and HFS include it).
+	# Only the macOS SDK's TargetConditionals.h is added (not in git: the staged libpthread includes it).
 	rm -rf "$PREP"; mkdir -p "$PREP/xnu"
 	git -C "$XNU_TREE" archive "HEAD${XNU_TREE_PATH:+:$XNU_TREE_PATH}" | tar x -C "$PREP/xnu" || die "xnu tree: git archive"
-	for d in bsd/pthread/sweet_libpthread bsd/sweet_hfs; do
+	for d in bsd/pthread/sweet_libpthread; do
 		[ -d "$PREP/xnu/$d" ] || continue
 		cp "$MAC_SDK/usr/include/TargetConditionals.h" "$PREP/xnu/$d/" 2>/dev/null || cp "$TC/TargetConditionals.h" "$PREP/xnu/$d/" || die "TargetConditionals.h"
 	done
@@ -102,7 +104,7 @@ elif [ -f "$R/xnu/src/Makefile" ]; then
 	mkdir -p "$X/xnu"
 	say "source: worktree $R/xnu/src"
 	rsync -rlc --no-times --delete --exclude .git --itemize-changes "$R/xnu/src/" "$X/xnu/" | grep -v '^\.' | head -60 || true
-	for d in bsd/pthread/sweet_libpthread bsd/sweet_hfs; do
+	for d in bsd/pthread/sweet_libpthread; do
 		[ -d "$X/xnu/$d" ] || continue
 		cp "$MAC_SDK/usr/include/TargetConditionals.h" "$X/xnu/$d/" 2>/dev/null || cp "$TC/TargetConditionals.h" "$X/xnu/$d/" || die "TargetConditionals.h"
 	done
@@ -212,6 +214,7 @@ rm -rf "$X"/build/xnu.obj/kernel.* "$DST"/System/Library/Kernels/kernel.*
 
 # Compiler or flags changed since the last build -> make does not notice: rebuild every object and the two libraries
 FLAGS_ID="$(sha1sum < "$XNU_CLANG" | cut -c1-12) $DARWIN_TRIPLE $CROSS_EXTRA_FLAGS $(sha1sum < "$CLT/bin/clang" | cut -c1-12)"
+[ "${NAMI_NO_DRIVERS:-0}" = 1 ] && FLAGS_ID="$FLAGS_ID nodrv=1"
 if [ "$(cat "$X/build/.lb-flags" 2>/dev/null)" != "$FLAGS_ID" ]; then
 	say "compiler/flags changed in slot: full slot rebuild ($FLAGS_ID)"
 	rm -rf "$X/build/xnu.obj" "$X/build/xnu.sym" "$DST"
@@ -320,6 +323,7 @@ KEEP=-k; [ "${XNU_KEEP_GOING:-1}" = 0 ] && KEEP=
 say "make install ($JOBS jobs, slot ${XNU_SLOT_IDX:-legacy}) -> $X/build/build.log"
 ( cd "$X/xnu" && make install -j"$JOBS" -Otarget $KEEP VERBOSE=YES SDKROOT=macosx \
 	TARGET_CONFIGS="$KERNEL_CONFIG $ARCH_CONFIG $MACHINE_CONFIG" CONCISE=0 LOGCOLORS=n BUILD_WERROR=0 BUILD_LTO=0 \
+	NAMI_NO_DRIVERS="${NAMI_NO_DRIVERS:-0}" \
 	SRCROOT="$X/xnu" OBJROOT="$X/build/xnu.obj" SYMROOT="$X/build/xnu.sym" DSTROOT="$DST" \
 	LD_KERNEL_LIBS="$DST/usr/local/lib/kernel/libcc_kext.a" "${LINUX_ARGS[@]}" ) > "$X/build/build.log" 2>&1
 rc=$?
@@ -327,10 +331,10 @@ grep -a -n -E 'error:|error generated|errors generated|\*\*\* \[' "$X/build/buil
 grep -a -n -B3 -A12 -E ' error:' "$X/build/build.log" | head -1500 > "$OUT/errors-context.txt"
 tail -300 "$X/build/build.log" > "$OUT/tail.txt"
 gzip -9 -c "$X/build/build.log" > "$OUT/make.log.gz"
-K=$DST/System/Library/Kernels/kernel.development.sweet
+K=$DST/System/Library/Kernels/$KNAME
 if [ $rc = 0 ] && [ -f "$K" ]; then
-	gzip -9 -c "$K" > "$OUT/kernel.development.sweet.gz"
-	(cd "$(dirname "$K")" && sha256sum kernel.development.sweet) > "$OUT/SHA256SUMS"
+	gzip -9 -c "$K" > "$OUT/$KNAME.gz"
+	(cd "$(dirname "$K")" && sha256sum "$KNAME") > "$OUT/SHA256SUMS"
 	rm -f "$OUT/errors.txt" "$OUT/errors-context.txt"
 	echo "$FLAGS_ID" > "$OUT/COMPILER.txt"
 	# ISA check: SM7250 is Cortex-A76/A55 (armv8.2 + RCpc + DotProd). Instructions of later architectures = no boot.
@@ -342,7 +346,7 @@ if [ $rc = 0 ] && [ -f "$K" ]; then
 	va=$(llvm-nm "$K" | awk '$3=="_sweet_log_total"{print $1}')
 	[ -n "$va" ] && python3 -c "import sys;print('klog PA 0x%x  (_sweet_log_total 0x%s)'%(int(sys.argv[1],16)-0xfffffe0006000000+0x100000000,sys.argv[1]))" "$va" | tee "$OUT/KLOG_PA.txt"
 	cat "$OUT/SHA256SUMS"; ls -la "$OUT"
-	say "kernel ok: ${OUT}/kernel.development.sweet.gz"
+	say "kernel ok: ${OUT}/${KNAME}.gz"
 else
 	say "make failed (rc $rc); first errors:"; head -40 "$OUT/errors.txt"; exit 1
 fi

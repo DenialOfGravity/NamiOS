@@ -1,0 +1,168 @@
+/*
+ * nami_kext.h — NamiOS drop-in kext metadata, boot manifest ABI, and in-kernel
+ * activation interface (SYS-29).
+ *
+ * Dual-compiles in XNU (KERNEL), standalone kext objects, and host unit tests
+ * (!KERNEL). The manifest layout here is shared with tools/nami-kext-link.py
+ * (enforced by _Static_assert / static_assert).
+ */
+#ifndef _NAMI_KEXT_H_
+#define _NAMI_KEXT_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef KERNEL
+#include <libkern/section_keywords.h>
+#include "nami_kpi.h"
+#define __NAMI_KEXT_PLACE_IN_SECTION(segsect) __PLACE_IN_SECTION(segsect)
+#else
+#ifndef NAMI_KPI_ABI_VERSION
+#define NAMI_KPI_ABI_VERSION 1u
+#endif
+#define __NAMI_KEXT_PLACE_IN_SECTION(segsect) __attribute__((used, section(segsect)))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NAMI_KEXT_MAGIC             "NAMIKEXT"
+#define NAMI_KEXT_META_VERSION      1u
+#define NAMI_KEXT_META_SEGMENT      "__DATA_CONST"
+#define NAMI_KEXT_META_SECTION      "__nami_kext_meta"
+#define NAMI_KEXT_NAME_MAX          48u
+#define NAMI_KEXT_VERSION_MAX       24u
+
+#define NAMI_KEXT_MANIFEST_VERSION  1u
+#define NAMI_KEXT_MAX_BUNDLED       64u
+#define NAMI_KEXT_DT_PROP           "NamiKexts"
+
+/*
+ * Embedded per-kext descriptor placed in __DATA_CONST,__nami_kext_meta by
+ * NAMI_KEXT_META(name, version). Checked both at host prelink time
+ * (tools/nami-kext-link.py) and at boot time (core/nami_kext.c).
+ */
+struct nami_kext_meta {
+	char     magic[8];                       /* "NAMIKEXT" */
+	uint32_t meta_version;                   /* NAMI_KEXT_META_VERSION (1) */
+	uint32_t kpi_abi_version;                /* NAMI_KPI_ABI_VERSION at build time */
+	uint32_t flags;                          /* reserved, 0 */
+	uint32_t reserved;                       /* 0 */
+	char     name[NAMI_KEXT_NAME_MAX];       /* NUL-terminated kext identifier */
+	char     version[NAMI_KEXT_VERSION_MAX]; /* NUL-terminated version string */
+} __attribute__((aligned(8)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 bytes");
+#else
+_Static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 bytes");
+#endif
+
+#define NAMI_KEXT_META(name_str, ver_str) \
+	static const struct nami_kext_meta \
+	__NAMI_KEXT_PLACE_IN_SECTION(NAMI_KEXT_META_SEGMENT "," NAMI_KEXT_META_SECTION) \
+	__attribute__((used, aligned(8))) \
+	__nami_kext_meta_info = { \
+		.magic           = { 'N', 'A', 'M', 'I', 'K', 'E', 'X', 'T' }, \
+		.meta_version    = NAMI_KEXT_META_VERSION, \
+		.kpi_abi_version = NAMI_KPI_ABI_VERSION, \
+		.flags           = 0u, \
+		.reserved        = 0u, \
+		.name            = name_str, \
+		.version         = ver_str, \
+	}
+
+/* Virtual address range (vmaddr == 0 && vmsize == 0 means absent). */
+struct nami_kext_range {
+	uint64_t vmaddr;
+	uint64_t vmsize;
+};
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_kext_range) == 16, "nami_kext_range must be 16 bytes");
+#else
+_Static_assert(sizeof(struct nami_kext_range) == 16, "nami_kext_range must be 16 bytes");
+#endif
+
+/*
+ * One bundled drop-in kext entry inside the prelinked NAMIKEXT boot manifest.
+ * Segments text_rx / data_const_ro / data_rw are 16 KiB page-aligned for strict
+ * W^X page-table protection during arm_vm_init().
+ */
+struct nami_kext_entry {
+	char     name[NAMI_KEXT_NAME_MAX];       /* NUL-terminated kext name */
+	char     version[NAMI_KEXT_VERSION_MAX]; /* NUL-terminated kext version */
+	uint32_t kpi_abi_version;                /* NAMI_KPI_ABI_VERSION from kext */
+	uint32_t flags;                          /* reserved, 0 */
+	struct nami_kext_range text_rx;          /* __TEXT (ROX) */
+	struct nami_kext_range data_const_ro;    /* __DATA_CONST + GOT (RNX) */
+	struct nami_kext_range data_rw;          /* __DATA + __BOOTDATA + __bss (RWNX) */
+	struct nami_kext_range sec_fdt;          /* __DATA_CONST,__nami_fdt */
+	struct nami_kext_range sec_mod_init;     /* __DATA,__mod_init_func */
+	struct nami_kext_range sec_rootdev;      /* __DATA_CONST,__nami_rootdev */
+	struct nami_kext_range sec_iokit_pub;    /* __DATA_CONST,__nami_iokit_pub */
+	struct nami_kext_range sec_startup;      /* __DATA_CONST,__nami_init */
+	struct nami_kext_range sec_xnu_init;     /* __BOOTDATA/__DATA_CONST,__init_entry_set */
+	struct nami_kext_range sec_meta;         /* __DATA_CONST,__nami_kext_meta */
+};
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_kext_entry) == 240, "nami_kext_entry must be 240 bytes");
+#else
+_Static_assert(sizeof(struct nami_kext_entry) == 240, "nami_kext_entry must be 240 bytes");
+#endif
+
+/*
+ * Prelinked NAMIKEXT boot manifest placed at the start of the ADT
+ * /chosen/memory-map "NamiKexts" region (immediately followed by entries[count]).
+ */
+struct nami_kext_manifest {
+	char     magic[8];        /* "NAMIKEXT" */
+	uint32_t version;         /* NAMI_KEXT_MANIFEST_VERSION (1) */
+	uint32_t kpi_abi_version; /* expected NAMI_KPI_ABI_VERSION */
+	uint32_t count;           /* number of nami_kext_entry records following */
+	uint32_t header_size;     /* sizeof(struct nami_kext_manifest) == 64 */
+	uint32_t entry_size;      /* sizeof(struct nami_kext_entry) == 240 */
+	uint32_t reserved;        /* 0 */
+	uint64_t region_vmaddr;   /* start VA of manifest + kext segments (16 KiB aligned) */
+	uint64_t region_vmsize;   /* total VA length of manifest + kext segments (16 KiB aligned) */
+	uint64_t manifest_crc32;  /* IEEE CRC32 over header (crc32=0) + entries[count] */
+	uint64_t pad;             /* 0 */
+};
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_kext_manifest) == 64, "nami_kext_manifest must be 64 bytes");
+#else
+_Static_assert(sizeof(struct nami_kext_manifest) == 64, "nami_kext_manifest must be 64 bytes");
+#endif
+
+#define NAMI_KEXT_PROT_RX  1u
+#define NAMI_KEXT_PROT_RO  2u
+#define NAMI_KEXT_PROT_RW  3u
+
+typedef void (*nami_kext_protect_fn)(uint64_t vmaddr, uint64_t vmsize, uint32_t prot);
+
+#ifdef KERNEL
+struct nami_startup_entry;
+
+void     nami_kext_early_init(const void *boot_args_ptr);
+bool     nami_kext_region(uint64_t *out_vmaddr, uint64_t *out_vmsize);
+void     nami_kext_apply_protections(nami_kext_protect_fn fn);
+void     nami_kext_run_fdt_resolvers(void);
+void     nami_kext_run_mod_init(void);
+int      nami_kext_rootdev_open(const char *rd_name, int *dev_out);
+void     nami_kext_run_iokit_publish(void);
+size_t   nami_kext_collect_startup_entries(const struct nami_startup_entry **out_list,
+             size_t max_entries);
+uint32_t nami_kext_loaded_count(void);
+uint32_t nami_kext_rejected_count(void);
+const char *nami_kext_summary_string(void);
+#endif /* KERNEL */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* !_NAMI_KEXT_H_ */

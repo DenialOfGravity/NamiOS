@@ -1,5 +1,5 @@
 #!/bin/bash
-# SYS-04: build SweetCamera.dylib (cameracaptured ISP device vendor & hooks for Pixel 5 on iOS 27.3) into out/.
+# SYS-04: build NamiCamera.dylib (cameracaptured ISP device vendor & hooks for Pixel 5 on iOS 27.3) into out/.
 # arm64e cpusubtype 0x80000002 + 8-byte LC_SYMTAB.stroff + ad hoc signature (learnings macho L1).
 # Adapted from ios-redfin phone/audio + HakiOS components/camera (MIT, see CREDITS.md).
 set -euo pipefail
@@ -9,10 +9,10 @@ ROOT=$(cd ../.. && pwd)
 CC="${IOS_CC:-$LBIN/ios-cc}"
 LDID="${LDID:-$TC/bin/ldid}"
 rm -rf out; mkdir -p out
-O=out/SweetCamera.dylib
+O=out/NamiCamera.dylib
 "$CC" -O2 -Wall -Wno-unused-parameter -Wno-unused-function -Wno-deprecated-declarations \
 	-Wno-unguarded-availability-new -dynamiclib \
-	-install_name "/var/local/lib/SweetCamera.dylib" \
+	-install_name "/var/local/lib/NamiCamera.dylib" \
 	-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc \
 	-o "$O" inject_media.c camera_device.c camera_isp.c 2>&1 \
 	| { grep -v -e "was built for newer 'iOS' version" -e "does not support linking for platform iOS" || true; }

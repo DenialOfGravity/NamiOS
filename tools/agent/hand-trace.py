@@ -10,8 +10,8 @@ the screen lock), `hand-trace.py` starts `sweettrace` in the background with zer
 touches and waits until `hand-trace.py stop` sends SIGTERM. On stop it:
   1. Flushes `sweettrace`, LZ4-compresses via `sweetmon -Z`, pulls and decompresses `.swtr`.
   2. Extracts the exact `[start, stop]` klog window from the active `netlog-*.txt`.
-  3. Runs `sweet-trace.py --pace --chain --pace-frames 25 --pace-swipes --summary-json`,
-     `sweet-cpu.py`, `prof/bb-frame.py`, and `realuse-bench.py --no-run --klog`, printing
+  3. Runs `nami-trace.py --pace --chain --pace-frames 25 --pace-swipes --summary-json`,
+     `nami-cpu.py`, `prof/bb-frame.py`, and `realuse-bench.py --no-run --klog`, printing
      a unified report covering all five GPU-24 blind spots:
        - BS1: active gaps >= 100 ms (never dropped into pauses)
        - BS2: 2v (45 Hz), late>=2v, hitch3+, and 1v<->2v+ judder cadence flips
@@ -53,9 +53,9 @@ def newest_netlog():
 
 def read_sysctls():
     names = [
-        'kern.uuid', 'kern.sweet_clpc', 'kern.sweet_pmap_refmod_range',
-        'kern.sweet_gpu_dcvs_floor', 'kern.sweet_gpu_preempt',
-        'kern.sweet_bg_gpu_pace_ms', 'kern.sweet_idle', 'kern.sweet_frame_info',
+        'kern.uuid', 'nami.sched.clpc', 'nami.debug.pmap_refmod_range',
+        'nami.gpu.dcvs_floor', 'nami.gpu.preempt',
+        'nami.gpu.bg_gpu_pace_ms', 'nami.sched.idle', 'nami.display.frame_info',
     ]
     cmd = '; '.join(f'/var/local/bin/sctl {n} 2>/dev/null || echo "{n}: n/a"' for n in names)
     r = run_pa('sh', cmd, timeout=20)
@@ -136,8 +136,8 @@ def cmd_start(a):
 
     print(f"READY: hand-trace '{label}' recording (pid {pid}, max {a.max_secs}s, app={a.app})")
     print(f"  out_dir: {out_dir}")
-    print(f"  sysctls: clpc={sysctls.get('kern.sweet_clpc')} pmap_range={sysctls.get('kern.sweet_pmap_refmod_range')} "
-          f"gpu_floor={sysctls.get('kern.sweet_gpu_dcvs_floor')} preempt={sysctls.get('kern.sweet_gpu_preempt')}")
+    print(f"  sysctls: clpc={sysctls.get('nami.sched.clpc')} pmap_range={sysctls.get('nami.debug.pmap_refmod_range')} "
+          f"gpu_floor={sysctls.get('nami.gpu.dcvs_floor')} preempt={sysctls.get('nami.gpu.preempt')}")
     return 0
 
 
@@ -235,7 +235,7 @@ def cmd_stop(a):
     report_path = os.path.join(out_dir, 'report.txt')
     summary_json = os.path.join(out_dir, 'summary.json')
     st_args = [
-        sys.executable, os.path.join(HERE, 'sweet-trace.py'), local_swtr,
+        sys.executable, os.path.join(HERE, 'nami-trace.py'), local_swtr,
         '--app', app, '--pace', '--chain', '--pace-frames', '25', '--pace-swipes',
         '--summary-json', summary_json,
     ]
@@ -248,11 +248,11 @@ def cmd_stop(a):
     perf_json = os.path.join(out_dir, 'perfetto.json')
     if a.perfetto:
         subprocess.run([
-            sys.executable, os.path.join(HERE, 'sweet-trace.py'), local_swtr,
+            sys.executable, os.path.join(HERE, 'nami-trace.py'), local_swtr,
             '--perfetto', perf_json, '--procs', a.procs,
         ], capture_output=True, text=True, timeout=180)
 
-    cpu_script = os.path.join(HERE, 'sweet-cpu.py')
+    cpu_script = os.path.join(HERE, 'nami-cpu.py')
     if os.path.exists(cpu_script):
         rcpu = subprocess.run([sys.executable, cpu_script, local_swtr], capture_output=True, text=True, timeout=120)
         with open(os.path.join(out_dir, 'cpu.txt'), 'w') as f:

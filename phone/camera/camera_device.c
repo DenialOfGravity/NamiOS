@@ -236,7 +236,7 @@ static volatile uint32_t camera_antiband;       /* redfin: /private/var/local/ca
 static volatile bool camera_awb2;       /* redfin: /private/var/local/camera-awb2 (camera_isp.c's isp.awb2) */
 static volatile double camera_min_fps;  /* redfin (ws-cam-smooth): /private/var/local/camera-minfps, AE's frame rate floor */
 static volatile uint32_t camera_ae_settle;      /* redfin (ws-cam-smooth): /private/var/local/camera-aesettle */
-static volatile bool camera_afdone;     /* redfin (ws-cam-af): kern.sweet_cam_afdone / camera-afdone */
+static volatile bool camera_afdone;     /* redfin (ws-cam-af): nami.cam.afdone / camera-afdone */
 
 static uint32_t cam_flag_warned;
 
@@ -328,7 +328,7 @@ camera_settings_check(void)
 	camera_ae_target = target;
 	camera_ae_unshaded = unshaded;
 	{
-		bool awb2 = cam_flag_bool("kern.sweet_cam_awb2", "/private/var/local/camera-awb2", false, 0);
+		bool awb2 = cam_flag_bool("nami.cam.awb2", "/private/var/local/camera-awb2", false, 0);
 
 		if (awb2 != camera_awb2) {
 			say("AWB: %s", awb2 ? "the brightest 30 % of the cells, their middle half (camera-awb2)" : "grey world of the near-grey cells");
@@ -336,7 +336,7 @@ camera_settings_check(void)
 		camera_awb2 = awb2;
 	}
 	{
-		uint32_t hz = cam_flag_u32("kern.sweet_cam_antiband", "/private/var/local/camera-antiband", 0, 1);
+		uint32_t hz = cam_flag_u32("nami.cam.antiband", "/private/var/local/camera-antiband", 0, 1);
 
 		hz = hz == 50 || hz == 60 ? hz : 0;
 		if (hz != camera_antiband) {
@@ -346,7 +346,7 @@ camera_settings_check(void)
 		camera_antiband = hz;
 	}
 	{
-		double fps = cam_flag_dbl("kern.sweet_cam_minfps", "/private/var/local/camera-minfps", 0, 2);
+		double fps = cam_flag_dbl("nami.cam.minfps", "/private/var/local/camera-minfps", 0, 2);
 
 		fps = fps >= 5 && fps <= 60 ? fps : 0;
 		if (fps != camera_min_fps) {
@@ -355,7 +355,7 @@ camera_settings_check(void)
 		camera_min_fps = fps;
 	}
 	{
-		uint32_t settle = cam_flag_u32("kern.sweet_cam_aesettle", "/private/var/local/camera-aesettle", 0, 3);
+		uint32_t settle = cam_flag_u32("nami.cam.aesettle", "/private/var/local/camera-aesettle", 0, 3);
 
 		settle = settle <= 8 ? settle : 0;
 		if (settle != camera_ae_settle) {
@@ -364,7 +364,7 @@ camera_settings_check(void)
 		camera_ae_settle = settle;
 	}
 	{
-		bool afdone = cam_flag_bool("kern.sweet_cam_afdone", "/private/var/local/camera-afdone", true, 4);
+		bool afdone = cam_flag_bool("nami.cam.afdone", "/private/var/local/camera-afdone", true, 4);
 
 		if (afdone != camera_afdone) {
 			say("focus: %s", afdone ? "AFOperationCompleted posted when a focus asked for is done (camera-afdone)" :
@@ -1199,11 +1199,11 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel")) {
-		/* redfin (B6): the flashlight's level as the kernel has it (kern.sweet_torch, thousandths) */
+		/* redfin (B6): the flashlight's level as the kernel has it (nami.cam.torch, thousandths) */
 		int level = 0;
 		size_t size = sizeof(level);
 
-		value = number_f(sysctlbyname("kern.sweet_torch", &level, &size, NULL, 0) == 0 && level > 0 ? level / 1000.0 : 0);
+		value = number_f(sysctlbyname("nami.cam.torch", &level, &size, NULL, 0) == 0 && level > 0 ? level / 1000.0 : 0);
 	} else if (key_is(key, "ExposureBias")) {
 		value = number_i((int)lrint(exp2(s->ae_bias) * 256));   /* (8.8 linear gain, as set) */
 	} else if (key_is(key, "FlashMode")) {
@@ -2098,7 +2098,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 #define TORCH_REARM_S   100             /* < sweettorch_secs (120) */
 #define TORCH_POLL_S    2               /* the kernel's level looked at this often while lit (its own off seen soon) */
 #define TORCH_MAX_S     1800            /* half an hour at most, then off */
-#define TORCH_HOT_DC    750             /* kern.sweet_temp_camera, deci-degC: off (redfin 2026-11-18: was 600, off within 2 s of a warm phone) */
+#define TORCH_HOT_DC    750             /* nami.power.temp_camera, deci-degC: off (redfin 2026-11-18: was 600, off within 2 s of a warm phone) */
 #define TORCH_WARM_DC   650             /* ... above this, at most TORCH_WARM_LEVEL (back to the level asked below TORCH_COOL_DC) */
 #define TORCH_COOL_DC   620
 #define TORCH_WARM_LEVEL 500            /* thousandths */
@@ -2163,7 +2163,7 @@ torch_write(unsigned thousandths)
 {
 	int kernel_level = (int)thousandths;
 
-	return sysctlbyname("kern.sweet_torch", NULL, NULL, &kernel_level, sizeof(kernel_level));
+	return sysctlbyname("nami.cam.torch", NULL, NULL, &kernel_level, sizeof(kernel_level));
 }
 
 /*
@@ -2361,10 +2361,10 @@ torch_keep(void *arg)
 		double lit_s = (double)(mach_absolute_time() - since) * tb.numer / tb.denom / 1e9;
 		const char *why = NULL;
 
-		if (sysctl_int("kern.sweet_torch", &kernel) != 0 || kernel == 0) {
+		if (sysctl_int("nami.cam.torch", &kernel) != 0 || kernel == 0) {
 			why = "the kernel no longer has it lit (fault, time limit or another program)";
 
-		} else if (sysctl_int("kern.sweet_temp_camera", &camera) == 0 && camera >= TORCH_HOT_DC) {
+		} else if (sysctl_int("nami.power.temp_camera", &camera) == 0 && camera >= TORCH_HOT_DC) {
 			why = "the camera block is hot";
 		} else if (lit_s >= TORCH_MAX_S) {
 			why = "on for the longest time allowed";
@@ -2426,11 +2426,11 @@ torch_set(struct stream *s, CFTypeRef value)
 	}
 	level = level < 0 ? 0 : level > 1 ? 1 : level;
 	thousandths = (uint32_t)(level * 1000 + 0.5f);
-	/* redfin: the kernel's flashlight is sysctl kern.sweet_torch (xnu 0918, sweettorch=2), thousandths as here */
+	/* redfin: the kernel's flashlight is sysctl nami.cam.torch (xnu 0918, sweettorch=2), thousandths as here */
 	if (torch_write(thousandths) != 0) {
 		int e = errno;
 
-		say("the flashlight at %u of 1000 NOT TAKEN (kern.sweet_torch: %s)", thousandths, strerror(e));
+		say("the flashlight at %u of 1000 NOT TAKEN (nami.cam.torch: %s)", thousandths, strerror(e));
 		if (ui) {
 			torch_log("%s: TorchLevel %.3f -> %u of 1000 NOT TAKEN (%s)", s->camera->name, level, thousandths, strerror(e));
 		}
@@ -3839,7 +3839,7 @@ sensor_exposure(const struct isp *isp, const struct redwood_camera_frame *f)
 
 /*
  * ws-cam-ife: /private/var/local/camera-ife (looked for at each opening of the kernel's camera): the back camera's moving
- * picture from the kernel's IFE pixel path (kernel 1257 with kern.sweet_ife >= 1): FORMAT NV12 is asked for and the
+ * picture from the kernel's IFE pixel path (nami.cam.ife = 1): FORMAT NV12 is asked for and the
  * binned mode (camera-binned's, else 8) streams; the hardware demosaics, white balances (the gains AWB sends each
  * frame, with the processor's digital gain), applies the colour matrix (the tuning's, sent when it moves) and the gamma
  * (sRGB's, sent once), and the plug-in only crops and scales the NV12 into the graph's buffers. AE, AWB and AF measure
@@ -3852,7 +3852,7 @@ sensor_exposure(const struct isp *isp, const struct redwood_camera_frame *f)
  * ws-cam-ife2 (kernel 1257 r4): /private/var/local/camera-ife-still: the photograph's full mode (4032x3024) also through
  * the IFE (FORMAT's b asks for it; without the flag, or a kernel before r4, the full mode comes as RAW10 and the
  * processor makes the photograph as before). /private/var/local/camera-ife-noshade: the tuning's lens shading is not sent
- * to the kernel (REDWOOD_CAMERA_COLOUR a 3; also kern.sweet_ife_lsc 0). Both looked for at each opening.
+ * to the kernel (REDWOOD_CAMERA_COLOUR a 3). Both looked for at each opening.
  */
 #define IFE_STILL_FLAG  "/private/var/local/camera-ife-still"
 #define IFE_NOSHADE_FLAG "/private/var/local/camera-ife-noshade"
@@ -3878,7 +3878,7 @@ ife_start(int device, struct ife_link *l)
 		uint16_t        k[65];
 	} g = { { .command = REDWOOD_CAMERA_COLOUR, .bytes = sizeof(g.k), .a = 2 } };
 	struct redwood_camera_command fmt = { .command = REDWOOD_CAMERA_FORMAT, .a = REDWOOD_CAMERA_FORMAT_NV12 };
-	bool still = cam_flag_bool("kern.sweet_cam_ife_still", IFE_STILL_FLAG, false, 5), shade = access(IFE_NOSHADE_FLAG, F_OK) != 0;
+	bool still = cam_flag_bool("nami.cam.ife_still", IFE_STILL_FLAG, false, 5), shade = access(IFE_NOSHADE_FLAG, F_OK) != 0;
 
 	size_t gn = sizeof(g.c) + sizeof(g.k);  /* (the command and its 65 knots: not the structure's padding) */
 	ssize_t wg = 0;
@@ -4060,7 +4060,7 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 	bool bin_exp_pending = false;
 	struct ife_link ife = { 0 };
 
-	if (s->camera->sensor == 1 && cam_flag_bool("kern.sweet_cam_ife", IFE_FLAG, false, 6)) {
+	if (s->camera->sensor == 1 && cam_flag_bool("nami.cam.ife", IFE_FLAG, false, 6)) {
 		ife_start(device, &ife);        /* (ws-cam-ife) */
 		bin_mode = ife.on && bin_mode == ~0u ? 8 : bin_mode;
 	}
@@ -4073,7 +4073,7 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 	 * mediaserverd ~600 % CPU, the recording's software encoder starved). The picture is the 16:9 middle of the 4:3 frame
 	 * (the NV12 render crops to the output's proportions), as the 16:9 mode's own field of view is.
 	 */
-	bool vid_bin = bin != BIN_OFF && ife.on && s->camera->sensor == 1 && cam_flag_bool("kern.sweet_cam_vid_binned", "/private/var/local/camera-vid-binned", false, 7);
+	bool vid_bin = bin != BIN_OFF && ife.on && s->camera->sensor == 1 && cam_flag_bool("nami.cam.vid_binned", "/private/var/local/camera-vid-binned", false, 7);
 
 	if (vid_bin) {
 		say("video formats from the binned mode %u through the IFE (camera-vid-binned)", bin_mode);
@@ -4435,7 +4435,7 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 				 * exposure; the kernel's 100 ms flash still lights a whole frame of that) when the analog gain is not
 				 * enough at 1/60 s, then the sensor's digital gain as AE uses it, then the processor's.
 				 */
-				bool flashae2 = cam_flag_bool("kern.sweet_cam_flashae2", "/private/var/local/camera-flashae2", false, 8);
+				bool flashae2 = cam_flag_bool("nami.cam.flashae2", "/private/var/local/camera-flashae2", false, 8);
 				uint32_t dg_unity = f->reserved[REDWOOD_CAMERA_R_DGAIN] & 0xffff, dg_top = f->reserved[REDWOOD_CAMERA_R_DGAIN] >> 16;
 				double dg_max = dg_unity != 0 && dg_top > dg_unity ? (double)dg_top / dg_unity : 1;
 

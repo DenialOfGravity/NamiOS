@@ -126,9 +126,9 @@
 #include <pexpert/pexpert.h>
 #if defined(SWEET)
 #include <arm64/sweet_early.h>
-extern void sweet_ufs_crash_flush(const char *reason);
+extern void nami_log_crash_flush(const char *reason);
 extern void sweet_log_append(const char *c, int size);
-extern void sweet_netlog_panic_flush(void);
+extern void nami_log_netlog_panic_flush(void);
 #endif /* For gPanicBase */
 #include <arm/caches_internal.h>
 #include <arm/misc_protos.h>
@@ -163,10 +163,10 @@ sweet_panic_flush(const char *fmt, va_list *args)
 		va_end(copy);
 		(void)strlcat(text, "\n", sizeof(text));
 		sweet_log_append(text, (int)strlen(text));
-		sweet_ufs_crash_flush("panic");
-		sweet_netlog_panic_flush();
+		nami_log_crash_flush("panic");
+		nami_log_netlog_panic_flush();
 	} else {
-		sweet_ufs_crash_flush("panic");
+		nami_log_crash_flush("panic");
 	}
 }
 #endif

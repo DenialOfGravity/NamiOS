@@ -375,8 +375,8 @@ CYCPID=/tmp/phone-agent-cycle.pid CYCLOG=/tmp/phone-agent-cycle.log CYCSTOP=/tmp
 cycle_running() { [ -f $CYCPID ] && kill -0 "$(cat $CYCPID)" 2>/dev/null; }
 phone_up() { ping -c 1 -W 2 192.168.7.2 >/dev/null 2>&1; }
 # iOS -> fastboot. With USB: the kernel command server (flame-cmd reboot). Without USB (a normal boot from the flashed
-# boot slot: ABL leaves the DWC3 off, so iOS is on Wi-Fi only): `sweetctl reboot` over ssh, which lands in fastboot
-# while kern.sweet_reboot_fastboot=1 (1640, default).
+# boot slot: ABL leaves the DWC3 off, so iOS is on Wi-Fi only): `namictl reboot` over ssh, which lands in fastboot
+# while nami.power.reboot_fastboot=1 (1640, default).
 to_fastboot_any() {
 	date +%s > /tmp/pa-intentional-fb
 	if phone_up; then (cd "$REPO" && timeout 20 python3 -I tools/flame-cmd.py --wait 2 reboot) 2>&1 | tail -3; return 0; fi
@@ -384,16 +384,16 @@ to_fastboot_any() {
 	w=${w:-${WIFI_HOST:?set WIFI_HOST in ~/.config/ios27-redfin/env}}
 	ping -c 1 -W 2 "$w" >/dev/null 2>&1 || { echo "to-fastboot: no USB and no answer on Wi-Fi $w"; return 1; }
 	# USB-01: a wedged USB link (bulk IN stuck) comes back with a soft reattach; then the USB kernel reboot works.
-	# `sweetctl reboot` over Wi-Fi stalled twice on iOS 27 (tooling learning), so it is the last resort.
+	# `namictl reboot` over Wi-Fi stalled twice on iOS 27 (tooling learning), so it is the last resort.
 	# (On a flashed-slot boot the controller is off: the sysctl fails at once and we fall through.)
 	echo "to-fastboot: no USB: soft reattach over Wi-Fi $w, then the USB kernel reboot"
 	timeout 25 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-		-o LogLevel=ERROR -o BatchMode=yes "root@$w" /var/local/bin/sctl kern.sweet_usb_reattach 1 >/dev/null 2>&1
+		-o LogLevel=ERROR -o BatchMode=yes "root@$w" /var/local/bin/sctl nami.usb.reattach 1 >/dev/null 2>&1
 	local i; for i in $(seq 1 15); do phone_up && break; sleep 2; done
 	if phone_up; then (cd "$REPO" && timeout 20 python3 -I tools/flame-cmd.py --wait 2 reboot) 2>&1 | tail -3; return 0; fi
-	echo "to-fastboot: USB still down (boot from the flashed slot?): sweetctl reboot over Wi-Fi $w"
+	echo "to-fastboot: USB still down (boot from the flashed slot?): namictl reboot over Wi-Fi $w"
 	timeout 20 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-		-o LogLevel=ERROR -o BatchMode=yes "root@$w" /var/local/bin/sweetctl reboot >/dev/null 2>&1
+		-o LogLevel=ERROR -o BatchMode=yes "root@$w" /var/local/bin/namictl reboot >/dev/null 2>&1
 	return 0
 }
 fb_here() { [ -n "$FB" ] && timeout 10 "$FB" devices 2>/dev/null | grep -q fastboot; }
@@ -909,7 +909,7 @@ run_action() {	# one request line
 		lb_bg setup "$rest";;
 	build)
 		read -r tgt ref <<<"$rest"
-		[[ $tgt =~ ^(shim|userland|metal2|hmetal|hmesa|hmetal-mesa|xnu|xnu-tree|ios27-userland)$ ]] || { echo "TARGET: shim userland metal2 hmetal hmesa hmetal-mesa xnu xnu-tree ios27-userland"; return 1; }
+		[[ $tgt =~ ^(shim|userland|metal|hmetal|hmesa|metal-mesa|hmetal-mesa|xnu|xnu-tree|ios27-userland)$ ]] || { echo "TARGET: shim userland metal hmetal hmesa metal-mesa hmetal-mesa xnu xnu-tree ios27-userland"; return 1; }
 		[[ ${ref:-x} =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad ref"; return 1; }
 		local dref=main
 		lb_bg build "$tgt" ${ref:-$dref};;

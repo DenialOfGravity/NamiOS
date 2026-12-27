@@ -4,14 +4,14 @@
   hm-passes.py TRACE.swtr [--proc backboardd] [--from MS] [--to MS] [--top N] [--cbs N] [--ctr overview|NAME,...]
                [--slow N] [--labels FILE] [--json OUT]
 
-Events (class 0x21 subclass 0xA6, code << 2; phone/hmetal/upstream/include/hakios-metal/perf.hpp, src/command.cpp):
+Events (class 0x21 subclass 0xA6, code << 2; metal/include/hakios-metal/perf.hpp, src/command.cpp):
   HM_ENC  (1) a1 GPU start tick, a2 GPU end tick (CP_ALWAYS_ON 19.2 MHz; the end after a WFI), a3 kind<<56 | seq<<16 | i
               (kind 1 render 2 compute 3 blit), a4 FNV-1a 32 of the encoder label (0 none)
   HM_LABEL(2) a1 hash, a2..a4 first 24 bytes of the label (only the first time a process sees it)
   HM_CB   (3) a1/a2 the command buffer's GPU start/end ticks, a3 seq, a4 fence
   HM_PASS (4) a1 seq<<16 | enc, a2 gmem | bins<<8 | samples<<28, a3 w<<16 | h,
               a4 colours | depth<<8 | stencil<<9 | (load0 | store0<<2 | dload<<3 | dstore<<5) << 16
-  HM_CTR  (6) a1 seq<<16 | enc, a2..a4 idx<<56 | delta (idx 0xff none); idx = position in kern.sweet_gpuperf_regs
+  HM_CTR  (6) a1 seq<<16 | enc, a2..a4 idx<<56 | delta (idx 0xff none); idx = position in nami.gpu.gpuperf_regs
   HM_CAL  (7) GPU tick / mach pairs
 Note: with HM_PERF bit 1 every encoder ends with a wait for idle, so encoder times are serialised (no overlap) and the
 sum per command buffer is a little higher than without HM_PERF.
@@ -22,7 +22,7 @@ time and counter-derived rates; the encoder sequence of the most common CB shape
 import argparse, collections, importlib.util, json, os, statistics, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'sweet-trace.py'))
+_spec = importlib.util.spec_from_file_location('sweet_trace', os.path.join(HERE, 'nami-trace.py'))
 st = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(st)
 

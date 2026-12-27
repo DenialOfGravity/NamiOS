@@ -188,13 +188,54 @@ gotit:
 	return arg_found;
 }
 
+#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+#include <pexpert/arm64/nami_board.h>
+
+static boolean_t
+nami_parse_boot_arg_dual(
+	char            *args,
+	const char      *arg_string,
+	void            *arg_ptr,
+	int             max_len,
+	boolean_t       is_str)
+{
+	char alias_buf[64];
+	const char *alias = nami_bootarg_alias(arg_string, alias_buf, sizeof(alias_buf));
+	if (alias != NULL && arg_string[0] == 's') {
+		/* Prefer canonical "nami*" spelling if both appear in the same args string. */
+		if (PE_parse_boot_argn_internal(args, alias, arg_ptr, max_len, is_str)) {
+			return TRUE;
+		}
+		return PE_parse_boot_argn_internal(args, arg_string, arg_ptr, max_len, is_str);
+	}
+	if (PE_parse_boot_argn_internal(args, arg_string, arg_ptr, max_len, is_str)) {
+		return TRUE;
+	}
+	if (alias != NULL) {
+		return PE_parse_boot_argn_internal(args, alias, arg_ptr, max_len, is_str);
+	}
+	return FALSE;
+}
+#endif
+
 boolean_t
 PE_parse_boot_argn(
 	const char      *arg_string,
 	void            *arg_ptr,
 	int                     max_len)
 {
+#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+	if (nami_parse_boot_arg_dual(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
+		return TRUE;
+	}
+	if (!PE_parse_boot_argn_internal(PE_boot_args(), "nami.nodefaults", NULL, 0, FALSE)) {
+		return nami_parse_boot_arg_dual(
+			(char *)(uintptr_t)nami_board_default_bootargs(), arg_string, arg_ptr, max_len, FALSE);
+	}
+	return FALSE;
+#else
 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
+#endif
 }
 
 boolean_t
@@ -214,7 +255,18 @@ PE_parse_boot_arg_str(
 	char            *arg_ptr,
 	int                     strlen)
 {
+#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
+	if (nami_parse_boot_arg_dual(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
+		return TRUE;
+	}
+	if (!PE_parse_boot_argn_internal(PE_boot_args(), "nami.nodefaults", NULL, 0, FALSE)) {
+		return nami_parse_boot_arg_dual(
+			(char *)(uintptr_t)nami_board_default_bootargs(), arg_string, arg_ptr, strlen, TRUE);
+	}
+	return FALSE;
+#else
 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
+#endif
 }
 
 #if defined(CONFIG_XNUPOST)

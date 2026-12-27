@@ -145,11 +145,25 @@ def commit_to_main(path, message, write, also=()):
 
 
 # ------------------------------------------------------------------------------------------- tasks
+def _all_task_files():
+    out = []
+    for sub in ('', 'archive'):
+        d = os.path.join(REPO, 'tasks', sub) if sub else os.path.join(REPO, 'tasks')
+        for p in sorted(glob.glob(os.path.join(d, '*.md'))):
+            tid = os.path.basename(p)[:-3]
+            if tid in ('README', 'INDEX'):
+                continue
+            rel = f'{sub}/{tid}.md' if sub else f'{tid}.md'
+            out.append((tid, p, rel))
+    return sorted(out, key=lambda x: x[0])
+
+
 def task_file(tid):
-    p = os.path.join(REPO, 'tasks', f'{tid}.md')
-    if not os.path.isfile(p):
-        sys.exit(f'track: no tasks/{tid}.md on main')
-    return p
+    for p in (os.path.join(REPO, 'tasks', f'{tid}.md'),
+              os.path.join(REPO, 'tasks', 'archive', f'{tid}.md')):
+        if os.path.isfile(p):
+            return p
+    sys.exit(f'track: no tasks/{tid}.md (or tasks/archive/{tid}.md) on main')
 
 
 def header(text, key):
@@ -188,10 +202,7 @@ def task_activity(tid, text):
 
 def cmd_tasks(a):
     rows = []
-    for p in sorted(glob.glob(os.path.join(REPO, 'tasks', '*.md'))):
-        tid = os.path.basename(p)[:-3]
-        if tid in ('README', 'INDEX'):
-            continue
+    for tid, p, _rel in _all_task_files():
         text = open(p, errors='replace').read()
         state, owner = header(text, 'State') or '?', header(text, 'Owner') or '?'
         if state == 'done' and not a.all:
@@ -289,21 +300,26 @@ def merge_check(tid, ref=None):
 
 def check_hmetal_seed_key(sha):
     """Warn if $PF/hmetal-cache-seed.key does not match the format/Mesa key at sha (GPU-23)."""
-    rc, cc = git_rc('show', f'{sha}:phone/hmetal/upstream/src/compiler_cache.cpp')
+    rc, cc = git_rc('show', f'{sha}:metal/core/compiler_cache.cpp')
+    cdir = 'metal/compiler'
+    if rc != 0:
+        rc, cc = git_rc('show', f'{sha}:phone/hmetal/upstream/src/compiler_cache.cpp')
+        cdir = 'phone/hmetal/mesa'
     if rc != 0:
         return None
     m = re.search(r'^#define\s+HAKIOS_METAL_CACHE_FORMAT\s+(\d+)', cc, re.M)
     if not m:
         return None
     fmt = m.group(1)
-    # Match phone/hmetal/build.sh:91: (cd phone/hmetal/mesa && cat *.patch air/*.c air/*.h air/meson.build | sha256sum | cut -c1-12)
-    rc, tree = git_rc('ls-tree', '-r', '--name-only', sha, '--', 'phone/hmetal/mesa')
+    # Match metal/build.sh: (cd compiler && cat *.patch air/*.c air/*.h air/meson.build | sha256sum | cut -c1-12)
+    rc, tree = git_rc('ls-tree', '-r', '--name-only', sha, '--', cdir)
     if rc != 0:
         return None
     import hashlib
     pats = []
+    prefix = cdir + '/'
     for p in tree.splitlines():
-        rel = p[len('phone/hmetal/mesa/'):]
+        rel = p[len(prefix):]
         if ('/' not in rel and rel.endswith('.patch')) or (
             rel.startswith('air/') and '/' not in rel[4:] and (rel.endswith('.c') or rel.endswith('.h') or rel == 'air/meson.build')
         ):
@@ -371,6 +387,7 @@ def cmd_checkpoint(a):
         if not n:
             text += f' [no new learnings: {a.no_new_learnings}]'
     verification_hints(text)
+    old_name_note(text)
     line = f"- {stamp()} {actor()} [{running()}]: {text}\n"
 
     def write():
@@ -446,15 +463,12 @@ ORDER = {'doing': 0, 'blocked': 1, 'paused': 2, 'todo': 3, 'done': 4}
 def write_index():
     """tasks/INDEX.md: one table row per task, grouped by state. No times in it, so it only changes when a task does."""
     rows = []
-    for p in sorted(glob.glob(os.path.join(REPO, 'tasks', '*.md'))):
-        tid = os.path.basename(p)[:-3]
-        if tid in ('README', 'INDEX'):
-            continue
+    for tid, p, rel in _all_task_files():
         t = open(p, errors='replace').read()
         title = t.splitlines()[0].lstrip('# ').split(':', 1)[-1].strip()
         pr = header(t, 'Priority')
         rows.append((ORDER.get(header(t, 'State'), 9), pr.split(' of ')[0] if pr.startswith('tier') else 'tier ?', tid,
-                     f"| [{tid}]({tid}.md) | {title} | {header(t, 'Owner')} | {pr.split(' (')[0] or '-'} | "
+                     f"| [{tid}]({rel}) | {title} | {header(t, 'Owner')} | {pr.split(' (')[0] or '-'} | "
                      f"{header(t, 'Value / complexity') or '-'} | {header(t, 'Phone use') or '-'} | "
                      f"{header(t, 'Owner needed') or '-'} | {header(t, 'Depends on') or '-'} |", header(t, 'State')))
     out = ['# Task index', '',
@@ -489,7 +503,7 @@ TEMPLATE = '''# {id}: {title}
 | Related | - |
 | Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task {id}` shows them) |
 | Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/{id}` in `xnu/src` |
+| Kernel changes | commits on `task/{id}` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{{core,qcom,periph}}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
 
@@ -517,8 +531,8 @@ def cmd_newtask(a):
     if not re.fullmatch(r'[A-Z]{2,4}-\d{2}[a-z]?', a.id):
         sys.exit('track: ID = area + number, e.g. TEL-12, PWR-07, SYS-07 (see tasks/INDEX.md for the next free one)')
     p = os.path.join(REPO, 'tasks', f'{a.id}.md')
-    if os.path.exists(p):
-        sys.exit(f'track: tasks/{a.id}.md exists')
+    if os.path.exists(p) or os.path.exists(os.path.join(REPO, 'tasks', 'archive', f'{a.id}.md')):
+        sys.exit(f'track: tasks/{a.id}.md exists (or archived)')
 
     def write():
         open(p, 'w').write(TEMPLATE.format(id=a.id, title=' '.join(a.title)))
@@ -526,6 +540,13 @@ def cmd_newtask(a):
 
     commit_to_main(p, f'{a.id}: new task: {" ".join(a.title)[:60]}', write, also=(INDEX,))
     print(f'tasks/{a.id}.md created (committed to main): fill in the brief, then pa27 checkpoint {a.id} ... --state doing')
+
+
+def warn_before_nami(wt, tid):
+    """a branch cut before the NamiOS rename has the old layout and switches"""
+    if not os.path.exists(os.path.join(wt, 'xnu', 'src', 'bsd', 'dev', 'nami')):
+        print(f'NAMES: task/{tid} is from before the NamiOS rename (old folders, kern.sweet_*): merge main into it before '
+              'you go on, then pa27 names --rewrite the files it changed (AGENTS.md "NamiOS names and architecture")')
 
 
 def cmd_worktree(a):
@@ -536,6 +557,7 @@ def cmd_worktree(a):
     if os.path.isdir(wt):
         head = subprocess.run(['git', '-C', wt, 'rev-parse', '--abbrev-ref', 'HEAD'], capture_output=True, text=True).stdout.strip()
         print(f'worktree: {wt} (already there, on {head or "?"})')
+        warn_before_nami(wt, a.id)
         return
     git = ['git', '-C', REPO]
     has = subprocess.run(git + ['rev-parse', '-q', '--verify', f'refs/heads/{branch}'], capture_output=True).returncode == 0
@@ -544,6 +566,7 @@ def cmd_worktree(a):
         print(f'worktree: NOT made: {(r.stderr or r.stdout).strip().splitlines()[-1][:200]}')
     else:
         print(f'worktree: {wt} made on {branch} ({"the existing branch" if has else "new, from main"}): cd there')
+        warn_before_nami(wt, a.id)
 
 
 def cmd_resume(a):
@@ -573,6 +596,35 @@ def cmd_resume(a):
 
 
 # ------------------------------------------------------------------------------------------- learnings
+def nami():
+    """the old -> NamiOS name table (None if it cannot be read: it only decorates output)"""
+    global _NAMI
+    if _NAMI is None:
+        try:
+            import nami_names
+            _NAMI = nami_names.Names()
+        except (ImportError, OSError, ValueError, re.error):
+            _NAMI = False
+    return _NAMI or None
+
+
+_NAMI = None
+
+
+def now(text):
+    n = nami()
+    return n.now(text) if n else text
+
+
+def old_name_note(text):
+    """never blocks: new records should use today's names (AGENTS.md "NamiOS names and architecture")"""
+    n = nami()
+    seen = dict((o, w) for _, o, w in n.left(text)) if n else {}
+    if seen:
+        print('note: old names in this text: ' + ', '.join(f'{o} is now {w}' for o, w in list(seen.items())[:6])
+              + ' (pa27 names NAME)', file=sys.stderr)
+
+
 LHEAD = ('# Learnings: {topic}\n\nHints from working sessions, not verified documentation: each entry says what was seen, on '
          'which image, how (evidence) and how sure. Check before relying on one; add `confirmed` or `CONTRADICTED` under it '
          '(`pa27 learn {topic} --confirm N` / `--contradict N WHY`) instead of editing it.\n')
@@ -602,6 +654,7 @@ def cmd_learn(a):
     p = topic_file(a.topic)
     os.makedirs(LDIR, exist_ok=True)
     who, img = actor(), running()
+    old_name_note(' '.join(a.text or []) + '\n' + (a.evidence or ''))
 
     def write():
         s = open(p).read() if os.path.exists(p) else LHEAD.format(topic=a.topic)
@@ -761,9 +814,10 @@ def cmd_learnings(a):
                     if topic in ('README', 'INDEX'):
                         continue
                     for n, h, body in entries(open(f, errors='replace').read()):
-                        if re.search(a.grep, topic + ' ' + h + '\n' + '\n'.join(body), re.I):
+                        hay = topic + ' ' + h + '\n' + '\n'.join(body)
+                        if re.search(a.grep, hay, re.I) or re.search(a.grep, now(hay), re.I):
                             hits16 += bool(tag)
-                            print(f'{tag}{topic} L{n}: ' + (body[0] if body else '')[:150])
+                            print(f'{tag}{topic} L{n}: ' + now((body[0] if body else '')[:150]))
             if hits16:
                 print(f'{IOS16} = the iOS 16.7 mirror: a lead, less certain on iOS 27.3 (docs/learnings/ios16/README.md)')
             return
@@ -792,7 +846,7 @@ def cmd_learnings(a):
             print(f"ios16/{a.topic} L{n} {h.split(' ', 2)[2]}")
             for l in body:
                 if l.strip():
-                    print('   ' + l[:220])
+                    print('   ' + now(l[:220]))
         return
     if not os.path.exists(p):
         print(f'no iOS 27 learnings on {a.topic} yet')
@@ -814,7 +868,7 @@ def cmd_learnings(a):
         print(f"L{n} {h.split(' ', 2)[2]}{'  [' + '; '.join(flags) + ']' if flags else ''}")
         for l in body:
             if l.strip():
-                print('   ' + l[:220])
+                print('   ' + now(l[:220]))
     if os.path.exists(p16):
         es = entries(open(p16, errors='replace').read())
         print(f'{IOS16} {len(es)} iOS 16.7 entries on {a.topic} (less certain on iOS 27.3; full: pa27 learnings {a.topic} --ios16):')

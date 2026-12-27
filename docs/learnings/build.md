@@ -18,3 +18,51 @@ Evidence: builds/xnu/task_KRN-05-83b5daba0c/tail.txt (sed: can't read sweet_{tas
 ### L4 · 2026-12-23 07:58 · GPU-32/claude · r27-gpu32-3 (AF98B793) · observed
 Incremental xnu builds ignore a change of config/MASTER.arm64.sweet.MacOSX: the build reports ok but links objects compiled with the old options, or a mix that fails at link. A config change needs a clean build (XNU_CLEAN=1 in the systemd user environment before pa27 build, unset after).
 Evidence: GPU-32: first lean build still called recount_enter_user; clean build dropped it and shrank the kernel 22.7 -> 20.5 MB
+
+### L5 · 2026-12-26 16:47 · SYS-10/antigravity · r27-sys10-1 (5BE4EE67) · observed
+xnu/src/bsd/sweet_hfs (options SWEET_HFS, 78 files) is unused on iOS 27.3 APFS roots and can be omitted cleanly via XNU_CLEAN=1 (build L4); removing it shrinks kernel.development.sweet.gz from 7.2 MB to 7.0 MB and brings bsd/conf/files from 128 down to 88 modified lines under xnu-diff-audit.py.
+Evidence: task/SYS-10 62dc04f9; builds/xnu/task_SYS-10-3a8bcb725c booted verified as r27-sys10-1 (5BE4EE67, APFS root, panic 0, CRASH 0)
+
+### L6 · 2026-12-26 17:00 · SYS-10/antigravity · r27-sys10-2 (CBA65576) · observed
+options CONFIG_NAMI_BRINGUP_DEBUG (enabled in BSD_DEV/BSD_DEBUG, off in BSD_RELEASE) gates the bring-up debug servers sweet_files.c, sweet_poke.c, and sweet_pmem.c; sweet_mem.c must stay standard because it provides live GPU/IOSurface coherency switches (kern.sweet_surf_coh, sweet_ui90_on), not debug tools. Also pexpert/pexpert/arm64/nami_board_gen.h wraps C-only string and ULL macros in #ifndef ASSEMBLER because SWEET.h is included from assembly.
+Evidence: task/SYS-10 4c55fdf5; XNU_CLEAN=1 build builds/xnu/task_SYS-10-4c55fdf5d1 ok in 145s; xnu-diff-audit.py --check PASS
+
+### L7 · 2026-12-26 17:14 · SYS-10/antigravity · r27-sys10-3 (AE0905D9) · observed
+MACHINE_CONFIG=NAMI (MASTER.arm64.nami.MacOSX, pexpert/arm64/NAMI.h, output kernel.<cfg>.nami) defines -DARM64_BOARD_CONFIG_NAMI -DARM64_BOARD_CONFIG_SWEET -DCONFIG_NAMI=1 in makedefs/MakeInc.def; libkern/conf/Makefile.template also checks CURRENT_MACHINE_CONFIG for BearSSL include paths. Custom XNU drivers now live under bsd/dev/nami/{core,qcom,periph}/, osfmk/platform/nami/, and iokit/Kernel/arm/nami/ with shared -I paths in {bsd,iokit,osfmk}/conf/Makefile.template.
+Evidence: task/SYS-10 aa309d04..e7d1af8f; builds/xnu/task_SYS-10-e7d1af8f27/kernel.development.nami.gz (ISA check ok) booted verified as r27-sys10-3 (AE0905D9, panic 0, CRASH 0, minimal 8-flag cmdline); xnu-diff-audit.py --check PASS
+
+### L8 · 2026-12-26 18:58 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+build.sh ios27-userland needs two things outside the repo or it fails after compiling: the stock launchd.plist from a mounted 24C69 system DMG (apfs-fuse ~/redfin27-work/pwr25-sys/141-81209-101.dmg ~/redfin27-work/mnt-sys, gone after a WSL restart) and six pinned bootstrap binaries under IOS27_BOOTSTRAP_HOME. The same pinned files are in var/local/bin of any earlier builds/ios27-userland/*/ whose build was ok, laid out by the ORIGIN column of ios27-bootstrap.sha256.
+Evidence: SYS-10 2026-12-26: builds a6faa2327c FAILED twice (no stock launchd.plist, missing pinned dash), then ok with copies from task_SYS-04-a52fbe4bfd
+
+### L9 · 2026-12-27 01:52 · SYS-12/claude · r27-gpu57-1 (8CA14EF0) · observed
+Apple's kext export lists (xnu/src/config/*.exports) are a much steadier interface than kernel-internal functions: of 209 Apple symbols the qcom/ and periph/ drivers use, 154 are in the public lists (BSDKernel, IOKit, Libkern, Mach) and 17 in Private/Unsupported, and all 171 were already exported in xnu-8796.141.3 (iOS 16 era), 10063, 11215, 11417 and 12377.1.9. Same name does not prove same behaviour or struct layout. Our drivers compile with XNU_KERNEL_PRIVATE, so SYSCTL_*, LCK_*_DECLARE and kalloc_type macros expand to unexported functions (_sysctl_register_oid_early, _lck_mtx_startup_init, _kalloc_ext): that comes from the build mode, not from the driver's code.
+Evidence: SYS-12: llvm-nm on xnu-slot-0 objects against config/*.exports of the public apple-oss-distributions/xnu tags; tools/layer-audit.py --list kpi
+
+### L10 · 2026-12-27 03:42 · SYS-12/antigravity · r27-sys12-s24b (19F77229) · observed
+Moving or adding files in xnu/src/bsd/conf/files on an incremental build slot (~/redfin27-build/work/xnu-slot-*) leaves stale build/xnu.obj/DEVELOPMENT_ARM64_NAMI/bsd/DEVELOPMENT/Makefile, Makedep, and per-file .d/.o depfiles pointing at the old paths, failing make with 'No rule to make target ...'. Removing only bsd/DEVELOPMENT/Makefile, Makedep, and the moved files' .o/.d fixes the build in ~30 s without needing XNU_CLEAN=1.
+Evidence: SYS-12 step 2 incremental build in xnu-slot-0 (f8889459) failed with No rule to make target bsd/dev/nami/core/flame_sta.c; removing bsd/DEVELOPMENT/{Makefile,Makedep} and moved .o/.d rebuilt cleanly in 29 s
+
+### L11 · 2026-12-27 04:42 · SYS-12/antigravity · r27-sys14-3 (8619A0AA) · observed
+XNU's iokit/ build emits C++ dependency files as <Name>.cpd (not <Name>.d) alongside <Name>.cpo, so moving .cpp files in iokit/conf/files.arm64 leaves stale iokit/DEVELOPMENT/{Makefile,Makedep,<Name>.cpd,<Name>.cpo} rules that fail incremental slot builds with 'No rule to make target' (extending build L10). Also iokit/IOKit/IOLib.h expands the public exported kext macros IOMallocData/IOMallocZeroData to _IOMalloc_internal under XNU_KERNEL_PRIVATE (like kalloc_data -> _kalloc_ext), and on XNU_TARGET_OS_OSX ifnet_allocate_extended() in bsd/net/kpi_interface.c automatically promotes exported init.framer = ether_frameout to ether_frameout_extended.
+Evidence: task/SYS-12 66855eec..cb3bc767: task_SYS-12-0463f5ebdd failed on stale Sweet{Framebuffer,Accelerator,M2Scaler,Venus}.cpd until removed; IOLib.h:299-303; kpi_interface.c:398; task_SYS-12-f7b795d139 ok in 27s
+
+### L12 · 2026-12-27 05:06 · SYS-12/antigravity · r27-sys12-final2 (358130A0) · observed
+pa27 mkimage NAME KERNEL_DIR without a BASE argument defaults to the boot-slot flashed fallback (currently pre-SYS-13 r27-pwr27-1), whose shim does not pass live FDT (NAMIFDT) to XNU. On post-SYS-16 kernels, booting without NAMIFDT leaves sweet_gpool.c with 0 MB GPU pool below 4 GiB, causing scanout/FastRPC/sound allocs to fail and devicerecoverytool to trigger a userspace restart (~72s); pass an FDT-shim base (e.g. r27-sys14-3 or r27-sys12-final2) until an FDT-shim build is flashed.
+Evidence: r27-sys12-final (base r27-pwr27-1: 0 MB GPU pool, devicerecoverytool restart at 72s in netlog-20261227-045751.txt) vs r27-sys12-final2 (same kernel e74d94ae on base r27-sys14-3: 7 scanout slots, 0 panics/CRASH, full UI/net/audio/TouchID)
+
+### L13 · 2026-12-27 12:13 · SYS-22/antigravity · r27-sys19-1 (439F8EA9) · observed
+NAMI_NO_DRIVERS=1 tools/agent/localbuild/build.sh xnu REF compiles into $WORK/xnu-nodrivers while taking xnu-slot-0.lock, and writes its output to the same $PF27/builds/xnu/<REF>-<sha>/ directory as a normal build—overwriting the full kernel.development.nami.gz (~7.35 MB) with the driverless one (~6.26 MB). Always re-run a normal build.sh xnu REF afterwards before pa27 mkimage or layer-audit.py --check so the bootable artifact and newest build slot contain all drivers.
+Evidence: task/SYS-22 978f3b56: NAMI_NO_DRIVERS=1 build overwrote builds/xnu/task_SYS-22-978f3b5655/kernel.development.nami.gz (6257022 B, sha 61d5e291) after normal build (7349912 B, sha a8646f5e); re-running normal build.sh restored 7349912 B (a8646f5e) in 14 s and layer-audit passed.
+
+### L14 · 2026-12-27 16:05 · SYS-30/antigravity · r27-sys30-1 (8BFE1FF2) · observed
+XNU builds each component (bsd, osfmk, iokit) into a flat per-component object directory (build/xnu.obj/*/<comp>/DEVELOPMENT/<stem>.o), so distinct subdirectories under xnu/src/bsd/dev/nami/ (e.g. core/ vs qcom/ or periph/) cannot share the same file stem; drivers whose subsystem already has a core/nami_<subsys>.c must use layer-qualified basenames (qcom/nami_qcom_*.c, periph/nami_periph_*.c) and a clean build (XNU_CLEAN=1) after renames so stale old .o/.cpo files do not remain for tools/layer-audit.py
+Evidence: task/SYS-30 222e9d4e..0457f707: 6 collisions (qcom/nami_qcom_{cpufreq,gpu,pmu,sensors}.c, periph/nami_periph_{haptic,nfc}.c); XNU_CLEAN=1 build ok in 51s and layer-audit.py --check call:0 kpi:0 hw:5/0
+
+### L15 · 2026-12-27 18:54 · SYS-33/antigravity · r27-sys32-1 (BCCC7018) · observed
+Each XNU component Makefile (bsd/conf/Makefile, iokit/conf/Makefile, libkern/conf/Makefile) invokes SETUP/config/doconf separately, so  (-nami-no-drivers under NAMI_NO_DRIVERS=1) must be forwarded in every component Makefile whose conf/files uses optional config_nami_* options; omitting it in libkern/conf/Makefile silently linked config_nami_corecrypto objects into xnu-nodrivers while bsd/ and iokit/ omitted theirs, causing a duplicate register_crypto_functions() panic when NamiCoreCrypto.kext loaded.
+Evidence: task/SYS-33 d7035258: xnu-nodrivers libkern/DEVELOPMENT/config.DEVELOPMENT_ARM64 had options CONFIG_NAMI_CORECRYPTO and llvm-nm showed _nami_corecrypto_startup/_br_aes_ct_* until  was added to xnu/src/libkern/conf/Makefile:26, after which xnu-nodrivers had 0 crypto/AMFI symbols
+
+### L16 · 2026-12-27 19:35 · SYS-33/antigravity · r27-sys33-1 (F4D37094) · observed
+Passing LB_SUFFIX=-nodrivers alongside NAMI_NO_DRIVERS=1 to tools/agent/localbuild/build.sh xnu REF writes the driverless kernel to builds/xnu/<SAFE>-<sha>-nodrivers/ while compiling in $WORK/xnu-nodrivers, leaving builds/xnu/<SAFE>-<sha>/ and xnu-slot-0 (full-driver objects needed by layer-audit.py) untouched and preserving a stable kernel UUID for merge-check. After FS-07 moved iOS 27 rootfs from ios27 to userdata (flashed r27-pwr27-userdata still carries the pre-SYS-13 non-FDT shim), repacking post-SYS-13 kernels with pa27 mkimage requires a post-SYS-13 FDT-shim BASE (e.g. r27-sys32-1 or r27-sys33-1) plus a ufsroot=userdata cmdline file (r27-pwr27-userdata/r27-pwr27-userdata.cmdline, or r27-sys33-1 as BASE going forward).
+Evidence: r27-sys33-1 (F4D37094, builds/xnu/task_SYS-33-d7035258ab-nodrivers, base r27-sys32-1 + r27-pwr27-userdata.cmdline) booted verified on Pixel 5 with 4 drop-in kexts and ufsroot=userdata while xnu-slot-0 kept task_SYS-33-d7035258ab clean for layer-audit.py --check; refines build L12 and L13

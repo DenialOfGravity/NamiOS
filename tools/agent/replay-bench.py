@@ -2,9 +2,9 @@
 """replay-bench.py LABEL --replay FILE [--runs N] [--trace] [--temp-max C] [--no-reset] [--hz 90]
 
 A benchmark made of a real person's session (GPU-28): the touch stream recorded by `pa session` (touch-replay.py
-extract) is played back sample for sample by the kernel (bsd/dev/sweet_usb.c "replay", from a priority-92 kernel
+extract) is played back sample for sample by the kernel (bsd/dev/nami/qcom/sweet_usb.c "replay", from a priority-92 kernel
 thread at each sample's own time), so every run repeats the same flings, swipes, taps and app launches at the same
-speeds, and two variants (a HakiosMetal switch, a kernel branch) can be compared on what the owner actually does.
+speeds, and two variants (a NamiMetal switch, a kernel branch) can be compared on what the owner actually does.
 
 Per run (RUN = LABEL-HHMMSS):
   1. temperature gate: sweetmon's temp.max <= --temp-max (default 45 C; waits up to 180 s): a hot phone caps the CPUs;
@@ -12,7 +12,7 @@ Per run (RUN = LABEL-HHMMSS):
      dropped, so how the phone lies does not matter; the replay's orientation rows take over), the apps the session
      cold-launched killed (psx -k), the apps it used warm launched (openapp), home twice -> SpringBoard home page 1,
      checked with `pa ui` (refuses to run elsewhere);
-  3. the kernel's per-frame pacing ring on (kern.sweet_pace_trace 13), "fpsbench-start RUN", the replay uploaded and
+  3. the kernel's per-frame pacing ring on (nami.display.pace_trace 13), "fpsbench-start RUN", the replay uploaded and
      started; one phase per app segment of the session ("SWEET PHASE: homescreen|mobilesafari|spotify|..."), sent between
      gestures, and a ring dump at least every 15 s (the ring holds 2048 frames, ~23 s at 90 Hz) in the idle gaps;
      Popups: an alert the session answered (touch-replay.py marks the tap the session gave it as a prompt and leaves it
@@ -343,9 +343,9 @@ def run_once(a, label):
     pos0 = kl.pos
     # 3. upload first (takes ~1 s), then markers + ring, then go
     tr.upload(a.replay, kl)
-    pace0 = (sh('/var/local/bin/sctl kern.sweet_pace_trace').split() or ['0'])[-1]
-    sh('/var/local/bin/sctl kern.sweet_pace_dump 1')
-    sh('/var/local/bin/sctl kern.sweet_pace_trace 13')
+    pace0 = (sh('/var/local/bin/sctl nami.display.pace_trace').split() or ['0'])[-1]
+    sh('/var/local/bin/sctl nami.display.pace_dump 1')
+    sh('/var/local/bin/sctl nami.display.pace_trace 13')
     tr.send(f'fpsbench-start {run}')
     trace_out = None
     if a.trace:
@@ -379,7 +379,7 @@ def run_once(a, label):
                 if n != 'homescreen' and not any(abs(t / 1e6 + 2 - pt) < 25 for pt in prompt_t):
                     threading.Timer(2.0, stray_alert, (spans, host_t0, events, n)).start()
             else:
-                sh('/var/local/bin/sctl kern.sweet_pace_dump 1')
+                sh('/var/local/bin/sctl nami.display.pace_dump 1')
     th = threading.Thread(target=worker, daemon=True)
     th.start()
     pw = threading.Thread(target=prompt_watch, args=(h, spans, host_t0, stop, events), daemon=True)
@@ -392,9 +392,9 @@ def run_once(a, label):
         log(e)
     open(os.path.join(rdir, 'popups.txt'), 'w').write(''.join(e + '\n' for e in events) or 'none\n')
     time.sleep(1.8)             # the last animation (WIN 1.6 s after the last lift)
-    sh('/var/local/bin/sctl kern.sweet_pace_dump 1')
+    sh('/var/local/bin/sctl nami.display.pace_dump 1')
     time.sleep(1)
-    sh(f'/var/local/bin/sctl kern.sweet_pace_trace {pace0}')
+    sh(f'/var/local/bin/sctl nami.display.pace_trace {pace0}')
     tr.send(f'fpsbench-end {run}')
     kl.wait(rf'fpsbench-end {re.escape(run)}', 20)
     time.sleep(1.5)             # the dump lines behind it

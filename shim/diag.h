@@ -1,4 +1,4 @@
 #pragma once
+#include <stdint.h>
 
-/* PMIC PON dump and a seconds counter on screen (diag.c). */
-void diag_run(int spmi_ok);
+void diag_run(int spmi_ok, uintptr_t wdt_base);

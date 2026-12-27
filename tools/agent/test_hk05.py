@@ -177,7 +177,7 @@ class Phase1LocksAndPhonelogTests(unittest.TestCase, SandboxMixin):
         u_bytes = _uuid.UUID('11223344-5566-7788-99AA-BBCCDDEEFF00').bytes
         lc = struct.pack('<II', 0x1B, 24) + u_bytes
         hdr = struct.pack('<IiiIIIII', 0xFEEDFACF, 0x0100000C, 0, 2, 1, len(lc), 0, 0) + lc
-        Path(kdir, 'kernel.development.sweet').write_bytes(hdr)
+        Path(kdir, 'kernel.development.nami').write_bytes(hdr)
         Path(kdir, 'KLOG_PA.txt').write_text('klog PA 0x101d99000\n')
         tman = {
             'train_id': 'rtr-0001',
@@ -190,7 +190,7 @@ class Phase1LocksAndPhonelogTests(unittest.TestCase, SandboxMixin):
         Path(kdir, 'TRAIN-MANIFEST.json').write_text(json.dumps(tman))
         img_dir = os.path.join(self.pf, 'rtr-0001')
         os.makedirs(img_dir, exist_ok=True)
-        Path(img_dir, 'README.txt').write_text('kernel builds/xnu/train-abc1234567/kernel.development.sweet\n')
+        Path(img_dir, 'README.txt').write_text('kernel builds/xnu/train-abc1234567/kernel.development.nami\n')
 
         self.assertEqual(self.run_tool('phonelog.py', 'boot-request', 'rtr-0001', '--rc', '0').returncode, 0)
         bt_epoch = int(time.time())
@@ -227,7 +227,7 @@ class Phase2OverlayAndCtxTests(unittest.TestCase, SandboxMixin):
         open(os.path.join(self.phone_root, 'var/local/bin/sweettool'), 'wb').write(b_sipa)
         open(os.path.join(self.phone_root, 'var/local/bin/wland'), 'wb').write(b_wland)
         open(os.path.join(self.phone_root, 'var/local/hmetal/env'), 'w').write('HM_BASE=1\n')
-        json.dump({'kern.sweet_a': 0, 'kern.sweet_b': 0}, open(os.path.join(self.phone_root, '.mock-sysctls.json'), 'w'))
+        json.dump({'nami.debug.a': 0, 'nami.debug.b': 0}, open(os.path.join(self.phone_root, '.mock-sysctls.json'), 'w'))
 
         base_toml = f'''[meta]
 schema = 1
@@ -235,11 +235,11 @@ schema = 1
 roots = ["/var/local"]
 firmware = ["/var/local/fw/*"]
 [sysctl]
-"kern.sweet_a" = 0
-"kern.sweet_b" = 0
+"nami.debug.a" = 0
+"nami.debug.b" = 0
 [[process]]
 name = "sweettoold"
-restart = "/var/local/bin/sweetctl kill sweettoold"
+restart = "/var/local/bin/namictl kill sweettoold"
 [[process]]
 name = "wland"
 restart = "/var/local/bin/psx -k wland"
@@ -271,7 +271,7 @@ mode = "644"
         self.cleanup_sandbox()
 
     def test_composable_overlays_kv_merge_conflicts_suspend_and_drop(self):
-        # Task TST-12 modifies sweettool + HM_FOO=10 + kern.sweet_a=1
+        # Task TST-12 modifies sweettool + HM_FOO=10 + nami.debug.a=1
         os.makedirs(os.path.join(self.pf, 'builds/userland/task_TST-12-2222222222'), exist_ok=True)
         b_sipa2 = b'sweettool-tst12-v2'
         p_sipa2 = os.path.join(self.pf, 'builds/userland/task_TST-12-2222222222/sweettool')
@@ -282,11 +282,11 @@ mode = "644"
         txt_a = (txt
                  .replace('builds/userland/main-1111111111/sweettool', 'builds/userland/task_TST-12-2222222222/sweettool')
                  .replace(sha256_bytes(b'sweettool-main-v1'), sha256_bytes(b_sipa2))
-                 .replace('"kern.sweet_a" = 0', '"kern.sweet_a" = 1')
+                 .replace('"nami.debug.a" = 0', '"nami.debug.a" = 1')
                  .replace('HM_BASE=1\\n', 'HM_BASE=1\\nHM_FOO=10\\n'))
         open(m_tst12, 'w').write(txt_a)
 
-        # Task NET-01 modifies wland + HM_BAR=20 + kern.sweet_b=2 (disjoint!)
+        # Task NET-01 modifies wland + HM_BAR=20 + nami.debug.b=2 (disjoint!)
         os.makedirs(os.path.join(self.pf, 'builds/userland/task_NET-01-3333333333'), exist_ok=True)
         b_wland2 = b'wland-net01-v2'
         open(os.path.join(self.pf, 'builds/userland/task_NET-01-3333333333/wland'), 'wb').write(b_wland2)
@@ -294,7 +294,7 @@ mode = "644"
         txt_b = (txt
                  .replace('builds/userland/main-1111111111/wland', 'builds/userland/task_NET-01-3333333333/wland')
                  .replace(sha256_bytes(b'wland-main-v1'), sha256_bytes(b_wland2))
-                 .replace('"kern.sweet_b" = 0', '"kern.sweet_b" = 2')
+                 .replace('"nami.debug.b" = 0', '"nami.debug.b" = 2')
                  .replace('HM_BASE=1\\n', 'HM_BASE=1\\nHM_BAR=20\\n'))
         open(m_net01, 'w').write(txt_b)
 
@@ -311,11 +311,11 @@ mode = "644"
         self.assertIn('HM_FOO=10', env_txt)
         self.assertIn('HM_BAR=20', env_txt)
         sc_conf = open(os.path.join(self.phone_root, 'var/local/sweet-sysctl.conf')).read()
-        self.assertIn('kern.sweet_a 1', sc_conf)
-        self.assertIn('kern.sweet_b 2', sc_conf)
+        self.assertIn('nami.debug.a 1', sc_conf)
+        self.assertIn('nami.debug.b 2', sc_conf)
         # Intent-safe restart command from [[process]] was used (`sweetctl kill sweettoold`)
         rlog = open(os.path.join(self.phone_root, '.mock-restarts.log')).read()
-        self.assertIn('sweetctl kill sweettoold', rlog)
+        self.assertIn('namictl kill sweettoold', rlog)
 
         # Conflicting 3rd task touching HM_FOO must fail with exit 75!
         r_conf = self.run_tool('state.py', 'overlay', 'set', 'BAD-99', '/var/local/hmetal/env:HM_FOO', '99')

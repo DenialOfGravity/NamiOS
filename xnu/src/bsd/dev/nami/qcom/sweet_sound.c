@@ -447,8 +447,9 @@ afe_off(void)
 /* ---- the DSP's view of our memory: stream 0x1401 through a bank with translation off ------------------------ */
 
 static uint64_t snd_smmu_pa;
-#define AUDIO_SID               0x1401u
-#define AUDIO_SID_BITS          (1ull << 32)    /* 0x1401 & 0xf (qcom,smmu-sid-mask 0xf) at bit 32 */
+static uint32_t snd_audio_sid, snd_audio_mask;
+static uint64_t snd_audio_sid_bits;
+static bool snd_audio_sid_ready;
 #define CB_CBAR                 0x0001f000u     /* stage 1 context, stage 2 bypass (radio.c, as ABL's banks) */
 #define CB_CBA2R                0x00000001u     /* AArch64 */
 #define CB_SCTLR                0x000000e0u     /* CFCFG | CFIE | CFRE, M = 0: no translation */
@@ -506,6 +507,16 @@ smmu_on(void)
 		SAY("SMMU: page size %#x / 16-bit stream IDs: not handled\n", sm.psize);
 		return false;
 	}
+	if (!snd_audio_sid_ready) {
+		if (!nami_soc_stream(NAMI_STREAM_AUDIO, &snd_audio_sid, &snd_audio_mask) ||
+		    !nami_audio_sid_bits(&snd_audio_sid_bits)) {
+			SAY("SMMU: missing audio board stream ID, skipping DMA\n");
+			return false;
+		}
+		snd_audio_sid &= 0x7fffu;
+		snd_audio_mask &= 0x7fffu;
+		snd_audio_sid_ready = true;
+	}
 	if (sm.gr1 == 0) {
 		sm.gr1 = ml_io_map((vm_offset_t)(snd_smmu_pa + sm.psize), 0x1000);
 	}
@@ -521,12 +532,12 @@ smmu_on(void)
 		if (((s2cr >> 16) & 3) == 0) {
 			used[(s2cr & 0xff) / 64] |= 1ull << ((s2cr & 0xff) % 64);
 		}
-		if (sid_match(smr, AUDIO_SID)) {
+		if (sid_match(smr, snd_audio_sid)) {
 			uint32_t type = (s2cr >> 16) & 3, c = s2cr & 0xff;
 
-			SAY("SMMU: SMR%u %#x already matches %#x: S2CR %#x\n", i, smr, AUDIO_SID, s2cr);
+			SAY("SMMU: SMR%u %#x already matches %#x: S2CR %#x\n", i, smr, snd_audio_sid, s2cr);
 			if (type == 1) {
-				SAY("SMMU: stream %#x bypasses the SMMU already: addresses are physical\n", AUDIO_SID);
+				SAY("SMMU: stream %#x bypasses the SMMU already: addresses are physical\n", snd_audio_sid);
 				sm.found_ready = sm.on = true;
 				return true;
 			}
@@ -540,7 +551,7 @@ smmu_on(void)
 					return true;
 				}
 			}
-			SAY("SMMU: stream %#x is translated by somebody else's bank: not touched\n", AUDIO_SID);
+			SAY("SMMU: stream %#x is translated by somebody else's bank: not touched\n", snd_audio_sid);
 			return false;
 		}
 	}
@@ -565,8 +576,8 @@ smmu_on(void)
 	sm.smr_n = free_smr;
 	sm.smr_old = rd(sm.g0 + 0x800 + 4 * free_smr);
 	sm.s2cr_old = rd(sm.g0 + 0xc00 + 4 * free_smr);
-	SAY("SMMU: stream %#x -> CB%u via SMR%u, translation off (SMR was %#x, S2CR %#x)\n", AUDIO_SID, sm.cb_n, sm.smr_n,
-	    sm.smr_old, sm.s2cr_old);
+	SAY("SMMU: stream %#x/%#x -> CB%u via SMR%u, translation off (SMR was %#x, S2CR %#x)\n", snd_audio_sid, snd_audio_mask,
+	    sm.cb_n, sm.smr_n, sm.smr_old, sm.s2cr_old);
 	wr(sm.cb + 0x58, 0xffffffffu);          /* FSR */
 	wr(sm.cb + 0x20, 0);                    /* TTBR0 */
 	wr(sm.cb + 0x24, 0);
@@ -578,7 +589,7 @@ smmu_on(void)
 	wr(sm.gr1 + 4 * sm.cb_n, CB_CBAR);
 	wr(sm.cb, CB_SCTLR);
 	wr(sm.g0 + 0xc00 + 4 * sm.smr_n, sm.cb_n);
-	wr(sm.g0 + 0x800 + 4 * sm.smr_n, (1u << 31) | AUDIO_SID);
+	wr(sm.g0 + 0x800 + 4 * sm.smr_n, (1u << 31) | (snd_audio_mask << 16) | snd_audio_sid);
 	wr(sm.g0 + 0x70, 0);                    /* sTLBGSYNC */
 	for (unsigned i = 0; i < 1000 && (rd(sm.g0 + 0x74) & 1); i++) {
 		sleep_ms(1);
@@ -634,8 +645,9 @@ space_get(unsigned user)
 			ok = buffer != 0;
 			if (ok) {
 				bzero((void *)buffer, SHARED_BYTES);
+				(void)nami_audio_sid_bits(&snd_audio_sid_bits);
 				SAY("DSP buffers: %u KB at PA %#llx (DSP address %#llx)\n", SHARED_BYTES / 1024, buffer_pa,
-				    buffer_pa | AUDIO_SID_BITS);
+				    buffer_pa | snd_audio_sid_bits);
 			}
 		}
 	}
@@ -669,7 +681,7 @@ redwood_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byt
 		return false;
 	}
 	*memory = buffer + PLAY_BYTES;
-	*dsp_address = (buffer_pa + PLAY_BYTES) | AUDIO_SID_BITS;
+	*dsp_address = (buffer_pa + PLAY_BYTES) | snd_audio_sid_bits;
 	*bytes = MIC_BYTES;
 	return true;
 }
@@ -762,7 +774,7 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 static bool
 stream_on(void)
 {
-	uint64_t address = buffer_pa | AUDIO_SID_BITS;
+	uint64_t address = buffer_pa | snd_audio_sid_bits;
 	struct {
 		uint16_t pool, regions;
 		uint32_t property;
@@ -1021,7 +1033,7 @@ period_fill(unsigned period, uint32_t frames)
 static bool
 period_write(unsigned period, uint32_t frames)
 {
-	uint64_t address = (buffer_pa + 4096 * period) | AUDIO_SID_BITS;
+	uint64_t address = (buffer_pa + 4096 * period) | snd_audio_sid_bits;
 	uint32_t write[8] = { (uint32_t)address, (uint32_t)(address >> 32), map_handle, frames * 4, period, 0, 0, 0 };
 
 	return redwood_adsp_apr(APR_SVC_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_DATA_CMD_WRITE_V2, write, sizeof(write), 0, NULL);

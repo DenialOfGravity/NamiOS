@@ -44,6 +44,9 @@ jobs:
       - name: Versioned nami_*_ops & nami_kpi ABI audit
         run: python3 tools/check-nami-abi.py --check
 
+      - name: Kext manifest & XNU source sync check
+        run: python3 tools/build-device-kexts.py --device redfin --check-sync
+
       - name: XNU diff hygiene & rebaseability audit
         run: python3 tools/xnu-diff-audit.py --check
 

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/TEL-08` (worktree `~/wt27/TEL-08`) |
 | Priority | tier 3 of 4 |
@@ -39,3 +39,4 @@ Enable `nami.net.locd_qmi = 1` by default, persist `/private/var/local/loc.on` (
 - Default-on `nami.net.locd_qmi=1` introduces `locationd` boot crashes/CPU spins or interferes with `CommCenter` cellular registration/VoLTE.
 
 ## Result log
+- 2026-12-27 21:15 TEL-08/claude [r27-tel08-1 (44737499)]: merged: task/TEL-08 (28be44bc), merge f442a0ba. Read cellular L31 L35, userland L11 L12 L82. verified (userland) on cold boot r27-tel08-1 (44737499, driverless base + 17 kexts, base image r27-sys34-1): locd_qmi 1 by default, klog 'patched gnss-qmi', Maps started the session, first good fix 74 s after the first request, then 19-20 satellites used of 29-33 tracked, 4 m; locationd's CLLocationController::onGpsNotification took it (acc 12.5) into the fused position. locationd idle 0.43 s CPU in 61 s = 0.7 %, session stopped by itself. IMS registration 2 / voice 2 / sms 2 as before the boot, pdp_ip0 up, no calls placed. Wi-Fi HTTP 200 over en0, touch and UI ok, 5+ min, panic 0, CRASH 0. Built on SYS-35's profiles, nothing for it to carry over. Left on the phone: r27-tel08-1 (RAM only; any reboot returns to the flashed image) and /var/local/loc.on, now in the manifest; undo: nami.net.locd_qmi 0 or sweetlocdqmi=0, remove loc.on. Not done: automatic XTRA refresh (optional; loc.on has no xtra=PATH), owner's outdoor Maps check (optional)

@@ -812,6 +812,15 @@ MercuryPosterExtension:HM_GMEM=0
 """
 mode = "644"
 
+# TEL-08: the kernel GNSS bridge (qcom/nami_loc.c) serves locationd's PDS requests from the modem's QMI_LOC engine
+# (pds=1), releases the engine lock left by Android while it runs (unlock=mi) and sends the clock (time=1).
+[[flag]]
+path = "/var/local/loc.on"
+content = """
+pds=1 unlock=mi time=1
+"""
+mode = "644"
+
 # SYS-03 mic: iOS 27 VirtualAudio (RoutingHandler_Record_N51) throws "could not get input device" (AudioQueueStart
 # -66628) when the built-in mic is Codec-owned and the record route's translated sub-ports outnumber
 # Device_Codec_Aspen's fixed 2 input channels (real D421 mics go through AOP). RunTimeDefaults' BuiltInMicSelection

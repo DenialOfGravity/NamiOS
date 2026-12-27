@@ -189,6 +189,7 @@ bsd/dev/nami/core/nami_passcode.c		standard
 bsd/dev/nami/periph/nami_periph_nfc.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_abp.c			standard
 bsd/dev/nami/core/nami_dsc.c			standard
+bsd/dev/nami/core/nami_ios_profile.c		standard
 bsd/dev/nami/core/nami_iotrace.c			standard
 bsd/dev/nami/core/nami_pdp.c			standard
 bsd/dev/nami/qcom/nami_bb.c			optional config_nami_drivers

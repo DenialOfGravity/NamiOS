@@ -281,6 +281,15 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
         if note:
             changed = True
             edits.append(note)
+        # SYS-35: where the kernel's in-memory patches of iOS userland go in this iOS build
+        import ios_profile
+        try:
+            note = ios_profile.apply_nami_ios(root, dev_data, repo_dir=repo_dir, git_sha=kernel_sha)
+        except ValueError as e:
+            die(f'adt nami-ios: {e}')
+        if note:
+            changed = True
+            edits.append(note)
 
     if eff_flash == '1':
         prod = next((c for c in root.children if c.name == 'product'), None)

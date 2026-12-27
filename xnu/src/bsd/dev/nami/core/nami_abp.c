@@ -32,11 +32,10 @@
  * kernel: CommCenter's writes never wait.
  *
  * The fake-boot patch (bit 2): from shared_region_check_np() (dyld asks for the shared cache address as
- * one of the first things a process does), for a process named "CommCenter": compute the cache slide from
- * the mapped cache header, read the 10 instructions of shouldBoot() at cache VA 0x1ae1df4a8 (iOS 16.7
- * 20H392 iPhone10,3 cache) and compare them with the expected bytes (refuse and log on any difference),
+ * one of the first things a process does), for a process named "CommCenter": find shouldBoot() in the build's
+ * profile (nami_ios_profile.h), compare it with the expected words (refuse and log on any difference),
  * then do what a debugger does to set a breakpoint: cs_allow_invalid() (CS_DEBUGGED), a private
- * copy-on-write copy of that one page (vm_protect VM_PROT_COPY), write "mov w0,#0" over "mov w0,#1",
+ * copy-on-write copy of that one page (vm_protect VM_PROT_COPY), write "mov w0,#0; ret" over its start,
  * back to r-x, I-cache sync, read back. Only that process's map changes; no file is touched.
  * Log lines "SWEET ABP:".
  *
@@ -77,11 +76,11 @@
 #include <vm/vm_map_xnu.h>
 #include <libkern/libkern.h>
 #include "nami_baseband.h"
+#include "nami_ios_profile.h"
 
 void sweet_abp_init(void);
 void sweet_abp_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len);
 void sweet_abp_dyld_hook(void *p, uint64_t cache_start);
-void sweet_cc_datacap_hook(void *p);    /* 1156: CommCenter data-capable (vf438) in the main executable */
 
 /* SweetABP.cpp */
 extern void SweetABPStart(void);
@@ -103,12 +102,6 @@ extern int SweetABPPublished(void);
 extern int SweetBBVPublish(bool on, const char *why);   /* 1092: SweetABP.cpp */
 extern int SweetBBVPublished(void);
 
-extern kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, mach_vm_size_t size,
-    vm_machine_attribute_t attribute, vm_machine_attribute_val_t *value);
-extern kern_return_t vm_map_protect(vm_map_t map, vm_map_offset_t start, vm_map_offset_t end,
-    boolean_t set_max, vm_prot_t new_prot);
-extern uint64_t sweet_current_task_main_macho(void);    /* 1156: current task's main Mach-O base (osfmk/kern/task.c) */
-
 #define ABP_BIT_SERVICES        1u
 #define ABP_BIT_FAKEBOOT        2u
 #define ABP_BIT_TRACE           4u
@@ -123,9 +116,8 @@ extern uint64_t sweet_current_task_main_macho(void);    /* 1156: current task's 
 #define ABP_NPIPES              2u
 
 uint32_t sweet_abp_flags;
-int sweet_cc_datacap = 0;               /* TEL-12: default 0 (off); 0x3cb48c is uncalled DataAPNSettings +0x460, not vf438 (0x100b3a82c). Opt-in via sweetccdatacap=1 / kern.sweet_cc_datacap=1 */
-static int sweet_locd_noice = 1;        /* USR-07: default 1 (on); patch locationd isIceModem (0x1882e8) -> 0 */
-static int sweet_locd_qmi = 0;          /* TEL-04: default 0 (opt-in); patch locationd isQmiModem (0x23d910) -> 1 */
+static int sweet_locd_noice = 1;        /* USR-07: default 1 (on); patch locationd isIceModem -> 0 */
+static int sweet_locd_qmi = 1;          /* TEL-08: default 1 (on); patch locationd isQmiModem -> 1; sweetlocdqmi=0 turns it off */
 uint32_t sweet_abp_bootstage = 2;       /* AppleBasebandPCIControl "bootstage": < 2 = "boot stage down" for ABM */
 
 struct abpb_hdr {
@@ -481,7 +473,6 @@ sweet_abp_init(void)
 	PE_parse_boot_argn("sweetabp", &on, sizeof(on));
 	PE_parse_boot_argn("sweetabmfake", &fake, sizeof(fake));
 	PE_parse_boot_argn("sweetabpstage", &sweet_abp_bootstage, sizeof(sweet_abp_bootstage));
-	PE_parse_boot_argn("sweetccdatacap", &sweet_cc_datacap, sizeof(sweet_cc_datacap));       /* 1156 */
 	PE_parse_boot_argn("sweetlocdnoice", &sweet_locd_noice, sizeof(sweet_locd_noice));       /* USR-07 */
 	PE_parse_boot_argn("sweetlocdqmi", &sweet_locd_qmi, sizeof(sweet_locd_qmi));             /* TEL-04 */
 	if (fake) {
@@ -503,55 +494,28 @@ sweet_abp_init(void)
 	sweet_abp_apply(on);
 }
 
-/* ---- SYS-02 / 1061 / TEL-01: iOS 27.3 (24C69 iPhone12,3) dyld shared cache baseband patches ----
+/* ---- SYS-02 / 1061 / TEL-01: what the kernel changes in iOS's telephony, location and battery code ----
+ *
+ * Where each place is in a given iOS build is not in here: it comes from the build's profile (nami_ios_profile.h).
  *
  * iPhone12,3 (D421AP) ships Intel ICE19 (ARI) in libTelephonyUtilDynamic's hardcoded model table,
  * while keeping full Qualcomm QMI support in libBasebandManager.dylib, libBasebandCommandDriversQMI.dylib,
  * and libCommCenterMCommandDrivers.dylib. For CommCenter, CommCenterMobileHelper, abm-helper
  * (PWR-25: without it, it waits for an Intel modem server for ever and CommCenter's trace property requests hang), and locationd:
- *   1. _TelephonyRadiosGetRadio       (0x1a7e84964) -> mov w0, #5; ret     (Mav17)
- *   2. _TelephonyRadiosGetRadioVendor (0x1a7e849ac) -> mov w0, #1; ret     (Qualcomm / Maverick)
+ *   1. _TelephonyRadiosGetRadio       -> 5 (Mav17)
+ *   2. _TelephonyRadiosGetRadioVendor -> 1 (Qualcomm / Maverick)
  * Leave _TelephonyRadiosGetProduct unpatched (native D421AP): patching it to D22AP (0x40) makes iOS 27.3
  * libTelephonyCapabilities.dylib return false for sSupportsCellRadio/sSupportsCarrierSpace and Unknown for
  * sGetCarrierBundleBaseDir, which leaves CommCenter in wifiOnlyDevice mode without com.apple.commcenter.carrierspace.xpc
  * and deadlocks Settings -> Cellular in -[PSUICarrierSpaceManager capabilities].
  * And for CommCenter:
- *   3. capabilities::radio::QMuxPendingRequestLimitCount (0x1cfca3f00) -> mov w0, #0x32; ret (50; Mav17=5 returns 0!)
- *   4. capabilities::ct::supportsGemini (0x1cfc7cb74) -> mov w0, #0; ret (single physical SIM P1; prevents D421AP Dual-SIM
+ *   3. capabilities::radio::QMuxPendingRequestLimitCount -> 50 (Mav17=5 returns 0!)
+ *   4. capabilities::ct::supportsGemini -> 0 (single physical SIM P1; prevents D421AP Dual-SIM
  *      MSIM reconfiguration from forcing DMS SetOperatingMode=1/Airplane Mode + 16 NAS clients on Mav17)
- *   5. capabilities::ct::supportsDataSubscriptionController (0x1cfc7d7ac) -> mov w0, #0; ret (matches single-SIM Mav17)
- *   6. capabilities::abs::shouldBoot  (0x1cfc873b0) -> mov w0, #0; ret     (skip .bbfw download when sweetabp & 2)
+ *   5. capabilities::ct::supportsDataSubscriptionController -> 0 (matches single-SIM Mav17)
+ *   6. capabilities::abs::shouldBoot -> 0 (skip .bbfw download when sweetabp & 2)
  */
-
-#define DSC27_GETRADIO_VA       0x1a7e84964ULL
-#define DSC27_GETVENDOR_VA      0x1a7e849acULL
-#define DSC27_QMUXLIMIT_VA      0x1cfca3f00ULL
-#define DSC27_SUPPORTS_GEMINI_VA  0x1cfc7cb74ULL
-#define DSC27_SUPPORTS_DATASUB_VA 0x1cfc7d7acULL
-#define DSC27_SHOULDBOOT_VA     0x1cfc873b0ULL
-
-static const uint32_t dsc27_getradio_expect[6] = {
-	0x9021f3e8, 0xf9451108, 0xb100051f, 0x54000081, 0x9021f3e8, 0xb9480500
-};
-static const uint32_t dsc27_getradio_patch[2] = { 0x528000a0u, 0xd65f03c0u };   /* mov w0, #5; ret (Mav17) */
-
-static const uint32_t dsc27_getvendor_expect[6] = {
-	0x9021f3e8, 0xf9451108, 0xb100051f, 0x54000081, 0x9021f3e8, 0xb9480d00
-};
-static const uint32_t dsc27_getvendor_patch[2] = { 0x52800020u, 0xd65f03c0u };  /* mov w0, #1; ret */
-
-static const uint32_t dsc27_qmuxlimit_expect[6] = {
-	0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0x900f23c8, 0x912a2108
-};
-static const uint32_t dsc27_qmuxlimit_patch[2] = { 0x52800640u, 0xd65f03c0u };  /* mov w0, #50; ret */
-
-static const uint32_t dsc27_gemini_expect[6] = {
-	0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xf00f24e8, 0x91114108
-};
-static const uint32_t dsc27_datasub_expect[6] = {
-	0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xd00f24e8, 0x9103a108
-};
-static const uint32_t dsc27_ret0_patch[2] = { 0x52800000u, 0xd65f03c0u };       /* mov w0, #0; ret */
+#define IOS_RETURN(n)   (const uint32_t[2]){ 0x52800000u | (uint32_t)(n) << 5, 0xd65f03c0u }    /* mov w0, #n; ret */
 
 static int
 sysctl_abp_bool(struct sysctl_req *req, int *var)
@@ -581,19 +545,15 @@ SYSCTL_PROC(_nami_net, OID_AUTO, abp_single_sim, CTLTYPE_INT | CTLFLAG_RW | CTLF
     sysctl_abp_single_sim, "I",
     "TEL-02: 1 (default) = patch CommCenter supportsGemini/supportsDataSubscriptionController=0 for single physical SIM P1 on Mav17");
 
-/* USR-07: locationd (24C69 D421AP) chooses Intel ICE/ARI vs Qualcomm QMI via its own
- * MGIsDeviceOfType() product-enum helper sub_1001882e8 (isIceModem), not libTelephonyUtilDynamic.
+/* USR-07: locationd (D421AP) chooses Intel ICE/ARI vs Qualcomm QMI via its own
+ * MGIsDeviceOfType() product-enum helper (isIceModem), not libTelephonyUtilDynamic.
  * With CommCenter on Mav17/QMI, nobody serves com.apple.commcenter.ari.rt.xpc, so
  * ice::Client::start -> AriHost::RegisterClient -> AriClientXpc::registerClient blocks forever
  * on a semaphore, deadlocking locationd's main/XPC queues (hanging Settings -> Date & Time in
  * CLClientIsLocationServicesEnabled) and occasionally triggering a 99% _pthread_yield_to_enqueuer spin.
- * Patching sub_1001882e8 -> mov w0, #0; ret makes locationd construct CLGnssUnknownDevice cleanly
- * (isQmiModem sub_10023d910 is already 0 on D421AP) without touching CommCenter.
+ * isIceModem -> 0 makes locationd construct CLGnssUnknownDevice cleanly
+ * (isQmiModem is already 0 on D421AP) without touching CommCenter.
  */
-#define LOCD27_IS_ICE_OFF       0x1882e8ULL
-static const uint32_t locd27_is_ice_expect[6] = {
-	0xd503237f, 0xa9bf7bfd, 0x910003fd, 0x97fb2dd8, 0x370000e0, 0x97fb2d1d
-};
 static int
 sysctl_locd_noice SYSCTL_HANDLER_ARGS
 {
@@ -602,17 +562,13 @@ sysctl_locd_noice SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, locd_noice, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_locd_noice, "I",
-    "USR-07: 1 (default) = patch locationd isIceModem (0x1882e8) -> 0 so it skips dead com.apple.commcenter.ari.rt.xpc");
+    "USR-07: 1 (default) = patch locationd isIceModem -> 0 so it skips dead com.apple.commcenter.ari.rt.xpc");
 
 /*
- * TEL-04: With isIceModem=0, patching locationd isQmiModem (0x23d910) -> 1 makes GNSS factory
- * (0x1017b2808) instantiate CLEurekaController (CLGnssQmiDevice), which talks QMI_PDS (0x06)
+ * TEL-04: With isIceModem=0, patching locationd isQmiModem -> 1 makes the GNSS factory
+ * instantiate CLEurekaController (CLGnssQmiDevice), which talks QMI_PDS (0x06)
  * over com.apple.commcenter.atcs.xpc -> CommCenter -> qmux1 -> sweet_qmux.c -> sweet_loc.c.
  */
-#define LOCD27_IS_QMI_OFF       0x23d910ULL
-static const uint32_t locd27_is_qmi_expect[6] = {
-	0xd503237f, 0xa9bf7bfd, 0x910003fd, 0x97f8572d, 0x34000060, 0x97f857c8
-};
 static int
 sysctl_locd_qmi SYSCTL_HANDLER_ARGS
 {
@@ -621,50 +577,7 @@ sysctl_locd_qmi SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, locd_qmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_locd_qmi, "I",
-    "TEL-04: 1 = patch locationd isQmiModem (0x23d910) -> 1 to instantiate CLEurekaController (CLGnssQmiDevice)");
-
-static const uint32_t dsc27_shouldboot_expect[6] = {
-	0xf00f2488, 0x91142108, 0x08dffd08, 0x36000088, 0xf00f2488, 0x39514900 /* pacstrip: ldaprb -> ldarb */
-};
-static const uint32_t dsc27_shouldboot_patch[2] = { 0x52800000u, 0xd65f03c0u }; /* mov w0, #0; ret */
-
-/*
- * SYS-05: the same six functions in the iPhone14,6 cache of 24C69 (boot-arg sweetdsc=1, bsd/dev/sweet_dsc.c), found by
- * symbol. Same code, other addresses and ADRP pages; which set applies is decided by the mapped cache's UUID.
- */
-struct dsc27_site {
-	uint64_t va;
-	const uint32_t *expect;
-};
-enum { DSC27_GETRADIO, DSC27_GETVENDOR, DSC27_QMUXLIMIT, DSC27_GEMINI, DSC27_DATASUB, DSC27_SHOULDBOOT, DSC27_NSITES };
-
-static const uint8_t dsc27_se_uuid[16] = {
-	0x36, 0x3a, 0x4f, 0x31, 0x4b, 0xed, 0x3c, 0x92, 0x85, 0x01, 0x4b, 0x70, 0xb4, 0xbb, 0x37, 0x75
-};
-static const uint32_t dsc27_se_expect[DSC27_NSITES][6] = {
-	[DSC27_GETRADIO] = { 0xf0218a68, 0xf9429d08, 0xb100051f, 0x54000081, 0xf0218a68, 0xb9431d00 },
-	[DSC27_GETVENDOR] = { 0xf0218a68, 0xf9429d08, 0xb100051f, 0x54000081, 0xf0218a68, 0xb9432500 },
-	[DSC27_QMUXLIMIT] = { 0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0x900f4ca8, 0x91042108 },
-	[DSC27_GEMINI] = { 0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xd00f4dc8, 0x912b4108 },
-	[DSC27_DATASUB] = { 0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xb00f4dc8, 0x911da108 },
-	[DSC27_SHOULDBOOT] = { 0xd00f4d68, 0x912e2108, 0x08dffd08, 0x36000088, 0xd00f4d68, 0x396b4900 },
-};
-static const struct dsc27_site dsc27_se_sites[DSC27_NSITES] = {
-	[DSC27_GETRADIO] = { 0x1a8c94964ULL, dsc27_se_expect[DSC27_GETRADIO] },
-	[DSC27_GETVENDOR] = { 0x1a8c949acULL, dsc27_se_expect[DSC27_GETVENDOR] },
-	[DSC27_QMUXLIMIT] = { 0x1cf851f00ULL, dsc27_se_expect[DSC27_QMUXLIMIT] },
-	[DSC27_GEMINI] = { 0x1cf82ab74ULL, dsc27_se_expect[DSC27_GEMINI] },
-	[DSC27_DATASUB] = { 0x1cf82b7acULL, dsc27_se_expect[DSC27_DATASUB] },
-	[DSC27_SHOULDBOOT] = { 0x1cf8353b0ULL, dsc27_se_expect[DSC27_SHOULDBOOT] },
-};
-static const struct dsc27_site dsc27_d421_sites[DSC27_NSITES] = {
-	[DSC27_GETRADIO] = { DSC27_GETRADIO_VA, dsc27_getradio_expect },
-	[DSC27_GETVENDOR] = { DSC27_GETVENDOR_VA, dsc27_getvendor_expect },
-	[DSC27_QMUXLIMIT] = { DSC27_QMUXLIMIT_VA, dsc27_qmuxlimit_expect },
-	[DSC27_GEMINI] = { DSC27_SUPPORTS_GEMINI_VA, dsc27_gemini_expect },
-	[DSC27_DATASUB] = { DSC27_SUPPORTS_DATASUB_VA, dsc27_datasub_expect },
-	[DSC27_SHOULDBOOT] = { DSC27_SHOULDBOOT_VA, dsc27_shouldboot_expect },
-};
+    "TEL-08: 1 (default) = patch locationd isQmiModem -> 1 to instantiate CLEurekaController (CLGnssQmiDevice)");
 
 /*
  * PWR-25: this phone's battery has no authentication chip. MobileGestalt DeviceSupportsBatteryModuleAuthentication
@@ -675,164 +588,43 @@ static const struct dsc27_site dsc27_d421_sites[DSC27_NSITES] = {
 TUNABLE_WRITEABLE(int, sweet_batt_noauth, "sweetbattnoauth", 1);
 SYSCTL_INT(_nami_net, OID_AUTO, batt_noauth, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_batt_noauth, 0,
     "PWR-25: powerd and Settings are told that the device has no battery authentication (read at their start)");
-static const uint32_t mg27_battauth_d421[6] = { 0xd503237f, 0xd10383ff, 0xa90d7bfd, 0x910343fd, 0xf0181568, 0xf9464108 };
-static const uint32_t mg27_battauth_se[6] = { 0xd503237f, 0xd10383ff, 0xa90d7bfd, 0x910343fd, 0xf0180f28, 0xf944b508 };
-#define MG27_BATTAUTH_D421      0x1afe95cb8ULL
-#define MG27_BATTAUTH_SE        0x1aff71cb8ULL
 /*
- * The same key's row in libMobileGestalt's table (__AUTH_CONST, 0x48 bytes): +0x08 the function above, +0x38 flags (u16),
- * +0x3a slot in com.apple.MobileGestalt.plist CacheData (s16, 185), +0x3c type (u32, 11 = bool). A valid slot is answered
- * from the file and the function is never called; slot -1 is "not cached" (sub_1aff3ccdc refuses > 0x2cf).
- */
-#define MG27_BATTAUTH_ROW_D421  0x1e5469738ULL
-#define MG27_BATTAUTH_ROW_SE    0x1e5537bc0ULL
-/*
+ * The same key's row in libMobileGestalt's table (0x48 bytes) also has, at +0x38, flags (u16) and a slot (s16) in
+ * com.apple.MobileGestalt.plist CacheData. A valid slot is answered from the file and the function is never called; slot
+ * -1 is "not cached".
+ *
  * Settings shows no battery health at all, only a spinner, while its "performance management state" is 0. On this model
  * that state is +[CPMSAgent isCPMSSupported] (ApplePPM, which this phone does not have); thermalmonitord posts none. In
  * Settings alone the answer is yes. It is used there for this gate and for which help page the links open; the text it
  * would add under Peak Performance does not show, because powerd says it cannot rate this pack (service state 5: no
  * WeightedRa, and we do not make one up).
- */
-/*
- * powerd (24C69, main Mach-O): "is this a model whose battery Apple recalibrates" (the iPhone 11 programme, by model
+ *
+ * powerd's main executable asks "is this a model whose battery Apple recalibrates" (the iPhone 11 programme, by model
  * alone). While that runs, powerd hides the capacity it computed behind the value from the start of the programme; here
  * there is none and Settings shows 0 %. It never ends without data only Apple's gauge has. A Pixel 5 is not in it.
  */
-#define POWERD27_RECALIBRATES   0xd0e0ULL
-static const uint32_t powerd27_recalibrates[6] = { 0xd503237f, 0xa9be6ffc, 0xa9017bfd, 0x910043fd, 0xd11183ff, 0xd0000528 };
-#define CPMS27_SUPPORTED_D421   0x25fccbe70ULL
-#define CPMS27_SUPPORTED_SE     0x25fe77e70ULL
-static const uint32_t cpms27_supported_d421[6] = { 0xd2800002, 0x140fd257, 0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd };
-static const uint32_t cpms27_supported_se[6] = { 0xd2800002, 0x14091c4b, 0xd503237f, 0xa9be4ff4, 0xa9017bfd, 0x910043fd };
-static const uint32_t dsc27_ret1_words[2] = { 0x52800020, 0xd65f03c0 }; /* mov w0, #1; ret */
 
 static int abm_state;                   /* 0 never tried, 1 patched, 2 already patched, 3 skipped (1071 real boot), < 0 failed step */
 static uint32_t abm_skipped;
 static int abm_pid;
 static uint32_t abm_count;
 
-static int
-abp_patch_dsc2(proc_t p, const char *who, uint64_t slide, uint64_t unslid_va,
-    const uint32_t expect[6], const uint32_t patch[2], const char *label)
-{
-	int pid = proc_selfpid();
-	uint64_t fn = unslid_va + slide;
-	uint32_t w[6], back[2] = { 0, 0 };
-
-	if (copyin((user_addr_t)fn, w, sizeof(w))) {
-		printf("SWEET ABP: %s pid %d: cannot read %s at 0x%llx: refused\n", who, pid, label, fn);
-		return -3;
-	}
-	bool already = (w[0] == patch[0] && w[1] == patch[1]);
-	bool matched = true;
-	for (int i = 0; i < 6; i++) {
-		if (w[i] != expect[i] && !(i < 2 && already)) {
-			matched = false;
-		}
-	}
-	if (!matched) {
-		printf("SWEET ABP: %s pid %d: %s at 0x%llx differs (%08x %08x %08x %08x): refused\n",
-		    who, pid, label, fn, w[0], w[1], w[2], w[3]);
-		return -4;
-	}
-	if (already) {
-		return 2;
-	}
-	if (!cs_allow_invalid(p)) {
-		printf("SWEET ABP: %s pid %d: %s cs_allow_invalid refused\n", who, pid, label);
-		return -5;
-	}
-	vm_map_t map = current_map();
-	uint64_t pmask = (uint64_t)vm_map_page_mask(map);
-	uint64_t pg = fn & ~pmask;
-	uint64_t pend = ((fn + 8 - 1) & ~pmask) + pmask + 1;
-	kern_return_t kr = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-	if (kr != KERN_SUCCESS) {
-		printf("SWEET ABP: %s pid %d: %s vm_protect(COPY|rw) 0x%llx failed (%d)\n", who, pid, label, pg, kr);
-		return -6;
-	}
-	int ce = copyout(patch, (user_addr_t)fn, 8);
-	kr = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-	if (kr != KERN_SUCCESS) {
-		kr = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-	}
-	if (kr != KERN_SUCCESS) {
-		kern_return_t kr_ro = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ);
-		printf("SWEET ABP: CRITICAL %s pid %d: %s W^X restore r-x failed (%d, ro fallback %d) at 0x%llx\n",
-		    who, pid, label, kr, kr_ro, pg);
-		return -7;
-	}
-	if (ce) {
-		printf("SWEET ABP: %s pid %d: %s write %d failed\n", who, pid, label, ce);
-		return -7;
-	}
-	vm_machine_attribute_val_t v = MATTR_VAL_CACHE_SYNC;
-	kr = mach_vm_machine_attribute(map, fn, 8, MATTR_CACHE, &v);
-	if (copyin((user_addr_t)fn, back, sizeof(back)) || back[0] != patch[0] || back[1] != patch[1]) {
-		printf("SWEET ABP: %s pid %d: %s read-back %08x %08x mismatch\n", who, pid, label, back[0], back[1]);
-		return -8;
-	}
-	printf("SWEET ABP: %s pid %d: patched %s at 0x%llx (%08x %08x, cache sync %d)\n",
-	    who, pid, label, fn, back[0], back[1], kr);
-	return 1;
-}
-
-/* This process only: take the key's cache slot away, so that the (patched) function answers. */
-static void
-sweet_batt_noauth_uncache(const char *name, uint64_t row)
-{
-	static const uint32_t expect[2] = { 0x00b90019, 0x0000000b };
-	const uint32_t uncached = 0xffff0019;
-	uint64_t at = row + 0x38;
-	uint32_t w[2] = { 0, 0 };
-	int pid = proc_selfpid();
-
-	if (copyin((user_addr_t)at, w, sizeof(w)) || w[0] != expect[0] || w[1] != expect[1]) {
-		if (w[0] != uncached) {
-			printf("SWEET ABP: %s pid %d: battery authentication row differs (%08x %08x): refused\n", name, pid, w[0], w[1]);
-		}
-		return;
-	}
-	vm_map_t map = current_map();
-	uint64_t pmask = (uint64_t)vm_map_page_mask(map);
-	uint64_t pg = at & ~pmask;
-	kern_return_t kr = vm_map_protect(map, pg, pg + pmask + 1, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-	if (kr != KERN_SUCCESS) {
-		printf("SWEET ABP: %s pid %d: battery authentication row not writable (%d)\n", name, pid, kr);
-		return;
-	}
-	int ce = copyout(&uncached, (user_addr_t)at, sizeof(uncached));
-	kr = vm_map_protect(map, pg, pg + pmask + 1, FALSE, VM_PROT_READ);
-	printf("SWEET ABP: %s pid %d: battery authentication slot off (write %d, protect %d)\n", name, pid, ce, kr);
-}
-
 static void
 sweet_batt_noauth_apply(proc_t p, const char *name, uint64_t cache_start)
 {
-	uint8_t hdr[0x68];      /* dyld_cache_header up to the uuid (0x58) */
-	uint64_t map0 = 0;
-	uint32_t moff;
+	struct nami_ios_image cache, exe;
 
-	if (cache_start == 0 || copyin((user_addr_t)cache_start, hdr, sizeof(hdr)) || memcmp(hdr, "dyld_v1", 7) != 0) {
+	if (!nami_ios_image_cache(cache_start, &cache)) {
 		return;
 	}
-	memcpy(&moff, hdr + 0x10, sizeof(moff));
-	if (moff < 0x18 || moff > 0x1000 || copyin((user_addr_t)(cache_start + moff), &map0, sizeof(map0)) || cache_start < map0) {
-		return;
-	}
-	bool se = memcmp(hdr + 0x58, dsc27_se_uuid, sizeof(dsc27_se_uuid)) == 0;
-	if (abp_patch_dsc2(p, name, cache_start - map0, se ? MG27_BATTAUTH_SE : MG27_BATTAUTH_D421,
-	    se ? mg27_battauth_se : mg27_battauth_d421, dsc27_ret0_patch, "battery authentication=no") > 0) {
-		sweet_batt_noauth_uncache(name, cache_start - map0 + (se ? MG27_BATTAUTH_ROW_SE : MG27_BATTAUTH_ROW_D421));
+	if (nami_ios_patch(p, &cache, NAMI_IOS_BATTERY_AUTH, IOS_RETURN(0), 2) > 0) {
+		/* this process only: take the key's cache slot away, so that the (patched) function answers */
+		nami_ios_patch_data(p, &cache, NAMI_IOS_BATTERY_AUTH_SLOT, 0x0000ffff, 0xffff0000);
 	}
 	if (strcmp(name, "Preferences") == 0) {
-		abp_patch_dsc2(p, name, cache_start - map0, se ? CPMS27_SUPPORTED_SE : CPMS27_SUPPORTED_D421,
-		    se ? cpms27_supported_se : cpms27_supported_d421, dsc27_ret1_words, "battery page on");
-	} else {
-		uint64_t mh = sweet_current_task_main_macho();
-		if (mh != 0) {
-			abp_patch_dsc2(p, name, mh, POWERD27_RECALIBRATES, powerd27_recalibrates, dsc27_ret0_patch, "recalibration=no");
-		}
+		nami_ios_patch(p, &cache, NAMI_IOS_BATTERY_PAGE, IOS_RETURN(1), 2);
+	} else if (nami_ios_image_main(p, &exe)) {
+		nami_ios_patch(p, &exe, NAMI_IOS_BATTERY_RECALIBRATION, IOS_RETURN(0), 2);
 	}
 }
 
@@ -840,6 +632,7 @@ void
 sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 {
 	proc_t p = (proc_t)pv;
+	struct nami_ios_image cache, exe;
 	char name[32];
 	proc_selfname(name, (int)sizeof(name));
 	if (sweet_batt_noauth && (strcmp(name, "powerd") == 0 || strcmp(name, "Preferences") == 0)) {
@@ -853,64 +646,35 @@ sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 	if (!is_telephony) {
 		return;
 	}
-	if (is_locd && sweet_locd_noice) {
-		uint64_t mh = sweet_current_task_main_macho();
-		if (mh != 0) {
-			abp_patch_dsc2(p, name, mh, LOCD27_IS_ICE_OFF, locd27_is_ice_expect, dsc27_ret0_patch, "isIceModem=0");
-			if (sweet_locd_qmi && (sweet_abp_flags & ABP_BIT_SERVICES)) {
-				abp_patch_dsc2(p, name, mh, LOCD27_IS_QMI_OFF, locd27_is_qmi_expect, dsc27_ret1_words, "isQmiModem=1");
-			}
-		} else {
-			printf("SWEET ABP: locationd pid %d: no main Mach-O base for isIceModem=0: refused\n", proc_selfpid());
+	if (is_locd && sweet_locd_noice && nami_ios_image_main(p, &exe)) {
+		nami_ios_patch(p, &exe, NAMI_IOS_GNSS_ICE, IOS_RETURN(0), 2);
+		if (sweet_locd_qmi && (sweet_abp_flags & ABP_BIT_SERVICES)) {
+			nami_ios_patch(p, &exe, NAMI_IOS_GNSS_QMI, IOS_RETURN(1), 2);
 		}
 	}
 	if (!(sweet_abp_flags & (ABP_BIT_SERVICES | ABP_BIT_FAKEBOOT)) || cache_start == 0) {
 		return;
 	}
 	int pid = proc_selfpid();
-	uint8_t hdr[0x20];
-	uint64_t map0 = 0;
-	if (copyin((user_addr_t)cache_start, hdr, sizeof(hdr)) || memcmp(hdr, "dyld_v1", 7) != 0) {
-		printf("SWEET ABP: %s pid %d: no dyld cache header at 0x%llx: refused\n", name, pid, cache_start);
+	if (!nami_ios_image_cache(cache_start, &cache)) {
 		if (is_cc) {
 			abm_state = -1;
 			abm_pid = pid;
 		}
 		return;
 	}
-	uint32_t moff;
-	memcpy(&moff, hdr + 0x10, sizeof(moff));
-	if (moff < 0x18 || moff > 0x1000 || copyin((user_addr_t)(cache_start + moff), &map0, sizeof(map0))) {
-		printf("SWEET ABP: %s pid %d: bad mapping offset 0x%x: refused\n", name, pid, moff);
-		if (is_cc) {
-			abm_state = -2;
-			abm_pid = pid;
-		}
-		return;
-	}
-	if (cache_start < map0) {
-		printf("SWEET ABP: %s pid %d: cache_start 0x%llx < map0 0x%llx: refused\n", name, pid, cache_start, map0);
-		return;
-	}
-	uint64_t slide = cache_start - map0;
-	const struct dsc27_site *site = dsc27_d421_sites;
-	uint8_t uuid[16];       /* dyld_cache_header.uuid */
-	if (copyin((user_addr_t)(cache_start + 0x58), uuid, sizeof(uuid)) == 0 &&
-	    memcmp(uuid, dsc27_se_uuid, sizeof(uuid)) == 0) {
-		site = dsc27_se_sites;
-	}
 
 	/* Select Qualcomm Mav17 (radio=5, vendor=1) while keeping native D421AP product capabilities. */
-	abp_patch_dsc2(p, name, slide, site[DSC27_GETRADIO].va, site[DSC27_GETRADIO].expect, dsc27_getradio_patch, "GetRadio=Mav17");
-	abp_patch_dsc2(p, name, slide, site[DSC27_GETVENDOR].va, site[DSC27_GETVENDOR].expect, dsc27_getvendor_patch, "GetVendor=QMI");
+	nami_ios_patch(p, &cache, NAMI_IOS_RADIO_TYPE, IOS_RETURN(5), 2);
+	nami_ios_patch(p, &cache, NAMI_IOS_RADIO_VENDOR, IOS_RETURN(1), 2);
 
 	if (!is_cc) {
 		return;
 	}
-	abp_patch_dsc2(p, name, slide, site[DSC27_QMUXLIMIT].va, site[DSC27_QMUXLIMIT].expect, dsc27_qmuxlimit_patch, "QMuxLimit=50");
+	nami_ios_patch(p, &cache, NAMI_IOS_QMUX_LIMIT, IOS_RETURN(50), 2);
 	if (sweet_abp_single_sim) {
-		abp_patch_dsc2(p, name, slide, site[DSC27_GEMINI].va, site[DSC27_GEMINI].expect, dsc27_ret0_patch, "supportsGemini=0");
-		abp_patch_dsc2(p, name, slide, site[DSC27_DATASUB].va, site[DSC27_DATASUB].expect, dsc27_ret0_patch, "supportsDataSub=0");
+		nami_ios_patch(p, &cache, NAMI_IOS_GEMINI, IOS_RETURN(0), 2);
+		nami_ios_patch(p, &cache, NAMI_IOS_DATA_SUBSCRIPTION, IOS_RETURN(0), 2);
 	}
 	if (!(sweet_abp_flags & ABP_BIT_FAKEBOOT)) {
 		return;
@@ -924,86 +688,8 @@ sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 		abm_pid = pid;
 		return;
 	}
-	abm_state = abp_patch_dsc2(p, name, slide, site[DSC27_SHOULDBOOT].va, site[DSC27_SHOULDBOOT].expect, dsc27_shouldboot_patch, "shouldBoot=0");
+	abm_state = nami_ios_patch(p, &cache, NAMI_IOS_ABM_SHOULD_BOOT, IOS_RETURN(0), 2);
 	abm_pid = pid;
-}
-
-/* ---- 1156: CommCenter data-capable (vf438) in the MAIN executable ---- */
-
-#define CC_DATACAP_OFF          0x3cb48cULL     /* file off == unslid VA 0x1003cb48c - 0x100000000 */
-#define CC_INSN_MOVW0_0         0x52800000u     /* mov w0, #0  -> not data-capable */
-#define CC_INSN_MOVW0_1         0x52800020u     /* mov w0, #1  -> data-capable */
-
-void
-sweet_cc_datacap_hook(void *pv)
-{
-	proc_t p = (proc_t)pv;
-	char name[32];
-	if (!sweet_cc_datacap) {
-		return;
-	}
-	proc_selfname(name, (int)sizeof(name));
-	if (strcmp(name, "CommCenter") != 0) {
-		return;
-	}
-	int pid = proc_selfpid();
-	uint64_t mh = sweet_current_task_main_macho();
-	if (mh == 0) {
-		printf("SWEET CC: data-capable: pid %d: no main Mach-O base: refused\n", pid);
-		return;
-	}
-	uint64_t fn = mh + CC_DATACAP_OFF;
-	uint32_t cur = 0, back = 0;
-	kern_return_t kr;
-	if (copyin((user_addr_t)fn, &cur, sizeof(cur))) {
-		printf("SWEET CC: data-capable: pid %d: cannot read vf438 at 0x%llx (mh 0x%llx): refused\n", pid, fn, mh);
-		return;
-	}
-	if (cur == CC_INSN_MOVW0_1) {
-		printf("SWEET CC: data-capable: pid %d: vf438 at 0x%llx already mov w0,#1\n", pid, fn);
-		return;
-	}
-	if (cur != CC_INSN_MOVW0_0) {
-		printf("SWEET CC: data-capable: pid %d: vf438 at 0x%llx is 0x%08x (expected 0x%08x): refused\n",
-		    pid, fn, cur, CC_INSN_MOVW0_0);
-		return;
-	}
-	if (!cs_allow_invalid(p)) {
-		printf("SWEET CC: data-capable: pid %d: cs_allow_invalid refused: refused\n", pid);
-		return;
-	}
-	vm_map_t map = current_map();
-	uint64_t pmask = (uint64_t)vm_map_page_mask(map);
-	uint64_t pg = fn & ~pmask;
-	uint64_t pend = (fn + 4 + pmask) & ~pmask;
-	kr = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-	if (kr != KERN_SUCCESS) {
-		printf("SWEET CC: data-capable: pid %d: vm_protect(COPY|rw) of 0x%llx failed (%d)\n", pid, pg, kr);
-		return;
-	}
-	uint32_t v = CC_INSN_MOVW0_1;
-	int ce = copyout(&v, (user_addr_t)fn, sizeof(v));
-	kr = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-	if (kr != KERN_SUCCESS) {
-		kr = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-	}
-	if (kr != KERN_SUCCESS) {
-		kern_return_t kr_ro = vm_map_protect(map, pg, pend, FALSE, VM_PROT_READ);
-		printf("SWEET CC: CRITICAL data-capable pid %d: W^X restore r-x failed (%d, ro fallback %d) at 0x%llx\n",
-		    pid, kr, kr_ro, pg);
-		return;
-	}
-	if (ce) {
-		printf("SWEET CC: data-capable: pid %d: write %d failed\n", pid, ce);
-		return;
-	}
-	vm_machine_attribute_val_t mv = MATTR_VAL_CACHE_SYNC;
-	mach_vm_machine_attribute(map, fn, 4, MATTR_CACHE, &mv);
-	if (copyin((user_addr_t)fn, &back, sizeof(back)) || back != CC_INSN_MOVW0_1) {
-		printf("SWEET CC: data-capable: pid %d: read-back 0x%08x: patch not in place\n", pid, back);
-		return;
-	}
-	printf("SWEET CC: data-capable: pid %d CommCenter vf438 at 0x%llx now mov w0,#1 (mh 0x%llx)\n", pid, fn, mh);
 }
 
 /* ---- sysctls ---- */
@@ -1025,23 +711,6 @@ sysctl_abp(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int a
 SYSCTL_PROC(_nami_net, OID_AUTO, abp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_abp, "I",
     "redfin 1061/1063: AppleBasebandPCI stand-in (1 services + /dev/abpbridge, 2 fake ABM boot, 4 trace, 8 publish on wland ready, "
     "0x10 no PDPManagerBase, 0x20 un-publish on bridge close); only adds bits");
-
-static int
-sysctl_cc_datacap(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-{
-	int v = sweet_cc_datacap, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
-	if (e == 0 && changed) {
-		if (proc_suser(req->p) != 0) {
-			return EPERM;
-		}
-		printf("SWEET CC: kern.sweet_cc_datacap %d -> %d\n", sweet_cc_datacap, v ? 1 : 0);
-		sweet_cc_datacap = v ? 1 : 0;
-	}
-	return e;
-}
-SYSCTL_PROC(_nami_net, OID_AUTO, cc_datacap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_cc_datacap, "I",
-    "redfin 1156: CommCenter data-capable gate (vf438 mov w0,#1 in the main executable); 0 off (default), 1 on");
 
 static int
 sysctl_abp_publish(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)

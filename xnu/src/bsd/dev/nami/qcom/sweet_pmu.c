@@ -197,6 +197,8 @@ pmu_xcall_set(void *arg)
 	}
 }
 
+#include "nami_pmu.h"
+
 static int
 sysctl_sweet_pmu SYSCTL_HANDLER_ARGS
 {
@@ -210,11 +212,13 @@ sysctl_sweet_pmu SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	sweet_pmu_on = 0;
+	nami_pmu_set_active(0);
 	cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, NULL);
 	if (value) {
 		cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, (void *)(intptr_t)value);
 		pmu_t0 = mach_absolute_time();
 		sweet_pmu_on = value;
+		nami_pmu_set_active(value);
 	}
 	return 0;
 }
@@ -313,3 +317,17 @@ sysctl_sweet_pmu_stats SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_power, OID_AUTO, pmu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_pmu_stats, "A", "GPU-32: counts per CPU and per process since kern.sweet_pmu was set");
+
+#include "nami_startup.h"
+static const struct nami_pmu_ops sweet_pmu_ops = {
+	.on_switch = sweet_pmu_switch,
+	.on_idle   = sweet_pmu_idle,
+	.on_resume = sweet_pmu_resume,
+};
+
+static void
+sweet_pmu_startup(void)
+{
+	nami_pmu_register(&sweet_pmu_ops);
+}
+NAMI_STARTUP_ENTRY(15, "pmu", sweet_pmu_startup);

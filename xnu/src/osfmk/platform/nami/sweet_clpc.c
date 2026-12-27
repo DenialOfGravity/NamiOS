@@ -55,8 +55,7 @@ extern void sweet_thread_group_foreach(void (*fn)(struct thread_group *, void *)
 extern struct thread_group *sweet_thread_group_from_machine_data(void *machine_data);           /* thread_group.c */
 extern struct thread_group *task_coalition_get_thread_group(task_t task);                       /* coalition.c */
 extern uint32_t task_coalition_focal_count(task_t task);                                        /* coalition.c */
-extern uint32_t sweet_cpufreq_cur_khz(unsigned dom);    /* bsd/dev/sweet_cpufreq.c */
-extern void sweet_cpufreq_kick(void);
+#include "nami_cpufreq.h"
 extern void proc_selfname(char *buf, int size);
 extern pset_id_t sweet_edge_default_pset_for(struct thread_group *tg, sched_bucket_t bucket);  /* sched_clutch.c */
 
@@ -251,7 +250,7 @@ clpc_frame(uint32_t t, uint64_t start, uint64_t finish, uint64_t deadline)
 	/* SM7250 frequency domains: silver CPU0-5, gold CPU6, prime CPU7 */
 	int cpu = cpu_number();
 	unsigned dom = cpu >= 7 ? 2 : (cpu >= 6 ? 1 : 0);
-	uint32_t cur = sweet_cpufreq_cur_khz(dom);
+	uint32_t cur = nami_cpufreq_cur_khz(dom);
 	if (cur == 0) {
 		return;
 	}
@@ -274,7 +273,7 @@ clpc_frame(uint32_t t, uint64_t start, uint64_t finish, uint64_t deadline)
 	os_atomic_inc(&clpc_c.gov_req, relaxed);
 	if (need > cur) {
 		os_atomic_inc(&clpc_c.gov_kick, relaxed);
-		sweet_cpufreq_kick();
+		nami_cpufreq_kick();
 	}
 }
 

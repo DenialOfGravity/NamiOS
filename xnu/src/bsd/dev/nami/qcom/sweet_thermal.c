@@ -603,8 +603,9 @@ ts_discover_fdt(void)
 		return false;
 	}
 	ts_nctl = 0;
+	int depth = 0;
 	nami_fdt_node_t n = NAMI_FDT_NODE_INVALID;
-	while ((n = nami_fdt_next_node(n, NULL)) != NAMI_FDT_NODE_INVALID && ts_nctl < TS_MAX_CTL) {
+	while ((n = nami_fdt_next_node(n, &depth)) != NAMI_FDT_NODE_INVALID && ts_nctl < TS_MAX_CTL) {
 		if (!nami_fdt_node_enabled(n) || !nami_fdt_node_compatible_has_prefix(n, "qcom,tsens")) {
 			continue;
 		}

@@ -138,8 +138,9 @@ llcc_map(void)
 		uint64_t llcc_pa = 0, bcast_pa = 0;
 		uint64_t llcc_sz = 0, bcast_sz = 0;
 		if (nami_fdt_available()) {
+			int depth = 0;
 			nami_fdt_node_t n = NAMI_FDT_NODE_INVALID;
-			while ((n = nami_fdt_next_node(n, NULL)) != NAMI_FDT_NODE_INVALID) {
+			while ((n = nami_fdt_next_node(n, &depth)) != NAMI_FDT_NODE_INVALID) {
 				if (!nami_fdt_node_enabled(n)) {
 					continue;
 				}

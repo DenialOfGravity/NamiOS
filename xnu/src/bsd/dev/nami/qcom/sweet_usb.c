@@ -44,7 +44,6 @@
 #include "sweet_stall.h"    /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
 extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 extern int sweet_spmi_init(void);
 extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
@@ -57,6 +56,7 @@ extern uint32_t sweet_pm_idle_flags;
 /* DWC3 IRQ INTID loaded from NAMI_IRQ_USB_DWC3 */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 static uint64_t usb_dwc3_pa;
 #define GCC_SIZE                        0x00090000
 #define GCC_USB30_PRIM_BCR              0x0f000
@@ -511,7 +511,7 @@ sysctl_sweet_usb_txbatch SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, ud_txbatch, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, ud_txbatch, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -533,7 +533,7 @@ sysctl_sweet_usb_poll_us SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, ud_poll_us, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, ud_poll_us, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -583,7 +583,7 @@ sysctl_sweet_usb_recover SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, ud_recover, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, ud_recover, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -633,7 +633,7 @@ sysctl_ud_bounded_int SYSCTL_HANDLER_ARGS
 	int hi = (int)(((uintptr_t)arg2 >> 16) & 0xffff);
 	int val = __atomic_load_n(var, __ATOMIC_RELAXED);
 	int changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -690,7 +690,7 @@ sysctl_sweet_usb_rxring SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, ud_rxring, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, ud_rxring, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -709,7 +709,7 @@ sysctl_sweet_usb_ss SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, ud_superspeed, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, ud_superspeed, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -765,7 +765,7 @@ sysctl_sweet_usb_reattach SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
 	int cur = (int)ud_reattach_count;
-	int error = sysctl_io_number(req, cur, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, cur, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -819,7 +819,7 @@ sysctl_sweet_usb_state SYSCTL_HANDLER_ARGS
 		    dctl, run, ud.rx_frames, ud.tx_frames, ud_resets, ud_rearms, ud_stuck,
 		    ud_suspends, ud_resumes, ud_reattach_count, ud_last_disc_reason, ud_last_disc_dsts);
 	}
-	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 SYSCTL_PROC(_nami_usb, OID_AUTO, state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_usb_state, "A", "SYS-08: DWC3 link/controller state and disconnect diagnostics");
@@ -865,7 +865,7 @@ ud_sleep_irq_ms(unsigned ms)
 		__asm__ volatile ("dsb sy" ::: "memory");
 		if ((dwc_rd(GEVNTCOUNT) & 0xffff) != 0) {
 			dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			return;
 		}
 		thread_block(THREAD_CONTINUE_NULL);
@@ -1804,7 +1804,7 @@ sysctl_sweet_netlog SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_netlog, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_netlog, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1859,9 +1859,7 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
 static void
 ud_link_event(bool up)
 {
-	if (ud.ifp != NULL) {
-		dlil_post_msg(ud.ifp, KEV_DL_SUBCLASS, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF, NULL, 0, FALSE);
-	}
+	nami_kpi_dlil_post_link_event(ud.ifp, up);
 }
 
 static errno_t
@@ -1929,10 +1927,11 @@ ud_if_create(void)
 	init.add_proto = ether_add_proto;
 	init.del_proto = ether_del_proto;
 	init.check_multi = ether_check_multi;
-	init.framer_extended = ether_frameout_extended;
+	static const uint8_t ud_bcast[ETHER_ADDR_LEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	init.framer = ether_frameout;
 	init.ioctl = ud_if_ioctl;
 	init.detach = ud_if_detach;
-	init.broadcast_addr = etherbroadcastaddr;
+	init.broadcast_addr = ud_bcast;
 	init.broadcast_len = ETHER_ADDR_LEN;
 	if (ifnet_allocate_extended(&init, &ud.ifp) != 0) {
 		printf("SWEET USB: ifnet_allocate failed\n");
@@ -1951,7 +1950,7 @@ ud_if_create(void)
 	}
 	ifnet_set_lladdr(ud.ifp, ud_phone_mac, ETHER_ADDR_LEN);
 
-	errno_t err = proto_plumb(PF_INET, ud.ifp);
+	errno_t err = nami_kpi_proto_plumb(PF_INET, ud.ifp);
 	socket_t so = NULL;
 	if (err == 0) {
 		err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
@@ -2454,8 +2453,6 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
  */
 /* KRN-02 stubbed this out; KRN-04 ported bsd/dev/sweet_poke.c, which is the real runner (r/w/m/p lines, p prof, p fs) */
 extern void sweet_poke_run(const char *text, unsigned len);
-struct sync_args;
-extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
 extern kern_return_t thread_terminate(thread_t thread);
 
 /* SYS-12: bound SWEET CMD sync() so a wedged VFS/HFS lock can never deafen UDP 5141 */
@@ -2469,8 +2466,7 @@ static uint32_t ud_sync_done;
 static void
 ud_sync_worker(void *arg __unused, wait_result_t wr __unused)
 {
-	int32_t rv = 0;
-	(void)sync(kernproc, NULL, &rv);
+	nami_kpi_vfs_sync();
 	__atomic_store_n(&ud_sync_done, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&ud_sync_busy, 0u, __ATOMIC_RELEASE);
 	thread_terminate(current_thread());
@@ -2612,8 +2608,6 @@ ud_touch_cmd(const char *cmd)
  * Log: "SWEET REPLAY: start N samples T0 ABS SPAN us" (ABS = mach absolute time of T 0, the trace/klog clock) and
  * "SWEET REPLAY: done|stopped K/N late p50/p99/max US" (how late each sample went out against its deadline).
  */
-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
-    integer_t priority, thread_t *new_thread);
 
 #define UD_RP_MAX       262144u         /* ~24 min of one finger at 180 Hz */
 #define UD_RP_LATE_BINS 512u            /* 50 us bins up to 25.6 ms; the last one: later */
@@ -2823,7 +2817,7 @@ ud_replay_cmd(const char *a)
 		__atomic_store_n(&ud_rp_stop, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&ud_rp_busy, 1u, __ATOMIC_RELEASE);
 		/* 92: the touchscreen thread's priority (sweet_sects.c), so samples go out as a real finger's would */
-		if (kernel_thread_start_priority(ud_rp_thread, NULL, 92, &th) != KERN_SUCCESS) {
+		if (nami_kpi_kernel_thread_start_priority(ud_rp_thread, NULL, 92, &th) != KERN_SUCCESS) {
 			__atomic_store_n(&ud_rp_busy, 0u, __ATOMIC_RELEASE);
 			printf("SWEET CMD: replay go: no thread\n");
 			return;
@@ -3176,14 +3170,14 @@ ud_smmu_setup(uint64_t dma_pa)
 	 * the tables are cleaned to the point of coherency.
 	 */
 	vm_offset_t pt = 0;
-	if (kmem_alloc_contig(kernel_map, &pt, 0x2000, PAGE_MASK, 0, 0,
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &pt, 0x2000, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		return -1;
 	}
 	ppnum_t pt_pn = pmap_find_phys(kernel_pmap, (addr64_t)pt);
 	ppnum_t pt2_pn = pmap_find_phys(kernel_pmap, (addr64_t)(pt + 0x1000));
 	if (!pt_pn || !pt2_pn) {
-		kmem_free(kernel_map, pt, 0x2000);
+		nami_kpi_kmem_free(kernel_map, pt, 0x2000);
 		return -1;
 	}
 	uint64_t pt_pa = ptoa_64(pt_pn) + (pt & PAGE_MASK);
@@ -3532,7 +3526,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	uint64_t lowpa = 0;
 	PE_parse_boot_argn("sweetusbdma", &lowpa, sizeof(lowpa));
 	if (lowpa) {
-		ud.dma = ml_io_map_wcomb((vm_offset_t)lowpa, UD_SIZE);
+		ud.dma = nami_kpi_io_map_wcomb((vm_offset_t)lowpa, UD_SIZE);
 		if (!ud.dma) {
 			printf("SWEET USB: low DMA map failed\n");
 			return;
@@ -3541,14 +3535,14 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 		ud.dma_pa = lowpa;
 		ud_dma_uncached = true;
 	} else {
-		if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
 		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			printf("SWEET USB: no DMA memory\n");
 			return;
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
 		if (!pn) {
-			kmem_free(kernel_map, ud.dma, UD_SIZE);
+			nami_kpi_kmem_free(kernel_map, ud.dma, UD_SIZE);
 			ud.dma = 0;
 			return;
 		}
@@ -3568,25 +3562,25 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	ud_recover = ud_recover ? 1 : 0;
 	if (!ud_dma_uncached && smmu_mode == 0) {
 		vm_offset_t va = 0;
-		if (kmem_alloc_contig(kernel_map, &va, UD_TXB_SIZE, PAGE_MASK, 0, 0,
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &va, UD_TXB_SIZE, PAGE_MASK, 0, 0,
 		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
 			ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
 			if (pn) {
 				ud_txb_pa = ptoa_64(pn);
 				ud_txb_va = va;
 			} else {
-				kmem_free(kernel_map, va, UD_TXB_SIZE);
+				nami_kpi_kmem_free(kernel_map, va, UD_TXB_SIZE);
 			}
 		}
 		vm_offset_t rva = 0;
-		if (kmem_alloc_contig(kernel_map, &rva, UD_RXB_SIZE, PAGE_MASK, 0, 0,
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &rva, UD_RXB_SIZE, PAGE_MASK, 0, 0,
 		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
 			ppnum_t rpn = pmap_find_phys(kernel_pmap, (addr64_t)rva);
 			if (rpn) {
 				ud_rxb_pa = ptoa_64(rpn);
 				ud_rxb_va = rva;
 			} else {
-				kmem_free(kernel_map, rva, UD_RXB_SIZE);
+				nami_kpi_kmem_free(kernel_map, rva, UD_RXB_SIZE);
 			}
 		}
 	}

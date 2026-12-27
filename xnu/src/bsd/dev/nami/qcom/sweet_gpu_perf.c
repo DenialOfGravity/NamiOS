@@ -7,6 +7,7 @@
 #include "nami_sysctl.h"
 #include <kern/kalloc.h>
 #include <libkern/libkern.h>
+#include "nami_kpi.h"
 
 /*
  * ---- redfin 1160: Adreno performance counters for sweetmon and hakios-metal ----
@@ -187,7 +188,7 @@ sysctl_sweet_gpuperf_sel SYSCTL_HANDLER_ARGS
 		    gperf_sel[i].countable);
 	}
 	lck_mtx_unlock(&sweet_gpu_lock);
-	int e = sysctl_io_string(req, s, sizeof(s), 0, &changed);
+	int e = nami_kpi_sysctl_io_string(req, s, sizeof(s), 0, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -287,8 +288,8 @@ hang_read(uint64_t pa, void *buf, size_t len)   /* len within one 4K page */
 	if (sweet_gpu_in_pool(pa, len)) {
 		return a6_read(pa, buf, len) == 0;
 	}
-	if (pmap_valid_address(pa) && pmap_valid_address(pa + len - 1)) {
-		memcpy(buf, (const void *)phystokv(pa), len);
+	if (nami_kpi_pmap_valid_address(pa) && nami_kpi_pmap_valid_address(pa + len - 1)) {
+		memcpy(buf, (const void *)nami_kpi_phystokv(pa), len);
 		return true;
 	}
 	return false;
@@ -392,7 +393,7 @@ sysctl_sweet_gpuhang_dump SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, gpuhang_dump, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, gpuhang_dump, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}

@@ -55,7 +55,6 @@
 #include <sys/redwood_audio.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -86,6 +85,7 @@ now_us(void)
 #include <pexpert/arm64/nami_board.h>
 #include "nami_tlmm.h"
 #include "nami_geni.h"
+#include "nami_kpi.h"
 #define CODEC_ADDR              0x57
 #define MIC_PIN_RESET           91u
 #define MIC_PIN_TDM_FIRST       49u
@@ -1049,7 +1049,7 @@ sweet_mic_cmd(uint32_t seconds)
 	if (rec_va == 0) {
 		rec_bytes = 10 * MIC_RATE * 2;
 		if (sweet_gpu_pool_alloc(rec_bytes, &rec_pa) != 0 || rec_pa + rec_bytes > 0x100000000ull ||
-		    (rec_va = ml_io_map_unmappable(rec_pa, rec_bytes, VM_WIMG_WCOMB)) == 0) {
+		    (rec_va = nami_kpi_io_map_unmappable(rec_pa, rec_bytes, VM_WIMG_WCOMB)) == 0) {
 			SAY("mic: no memory for the recording\n");
 			rec_va = 0;
 			return -1;
@@ -1152,4 +1152,20 @@ redwood_mic_dsp_down(void)
 		path_down();
 	}
 }
+
+#include "nami_startup.h"
+#include "nami_audio.h"
+
+static const struct nami_mic_ops sweet_mic_ops = {
+	.start = sweet_mic_kernel_start,
+	.stop  = sweet_mic_kernel_stop,
+	.read  = sweet_mic_kernel_read,
+};
+
+static void
+sweet_mic_register_hooks(void)
+{
+	nami_audio_register_mic(&sweet_mic_ops);
+}
+NAMI_STARTUP_ENTRY(125, "mic_hooks", sweet_mic_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

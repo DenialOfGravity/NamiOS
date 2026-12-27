@@ -53,6 +53,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "sweet_stall.h"                /* 1311 */
+#include "nami_kpi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern uint64_t sweet_cpu_idle_abs(int cpu);    /* osfmk/kern/sched_prim.c (0961) */
@@ -249,7 +250,7 @@ sysctl_sweet_gov_framehold SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, cf_framehold, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, cf_framehold, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -280,7 +281,7 @@ sysctl_sweet_ui_bigcore SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_ui_bigcore, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_ui_bigcore, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -416,7 +417,7 @@ sysctl_sweet_ui_rebal SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_ui_rebal, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_ui_rebal, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -431,7 +432,7 @@ sysctl_sweet_ui_app_pull_us SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_ui_app_pull_us, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_ui_app_pull_us, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -468,7 +469,7 @@ sysctl_sweet_silver_floor SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = (int)cf_silver_floor_khz, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -487,7 +488,7 @@ sysctl_sweet_silver_sleep SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = (int)cf_silver_sleep_khz, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -506,7 +507,7 @@ sysctl_sweet_idle SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = sweet_idle_mode_get(), changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -545,7 +546,7 @@ sysctl_sweet_syssleep SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = sweet_syssleep_mode_get(), changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -561,7 +562,7 @@ sysctl_sweet_syssleep_wake SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	uint32_t val = sweet_syssleep_wake_get();
 	int changed = 0;
-	int err = sysctl_io_number(req, (int)val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, (int)val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -576,7 +577,7 @@ sysctl_sweet_syssleep_poll_ms SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = sweet_syssleep_poll_ms_get(), changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -591,7 +592,7 @@ sysctl_sweet_syssleep_alarm_s SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = (int)sweet_syssleep_alarm_rel_get(), changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -648,7 +649,7 @@ sysctl_sweet_syssleep_now SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = 0, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed || val == 0) {
 		return err;
 	}
@@ -1136,7 +1137,7 @@ cf_gov_thread_fn(void *arg __unused, wait_result_t wr __unused)
 			if (!cf_gov_on) {
 				thread_block(THREAD_CONTINUE_NULL);
 			} else {
-				clear_wait(current_thread(), THREAD_AWAKENED);
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			}
 			ld.t = 0;
 			continue;
@@ -1514,6 +1515,7 @@ static const struct nami_cpufreq_ops sweet_cpufreq_ops = {
 	.kick    = sweet_cpufreq_kick,
 	.ndom    = sweet_cpufreq_ndom,
 	.cpu_dom = sweet_cpufreq_cpu_dom,
+	.boost   = sweet_cpufreq_boost,
 };
 
 static void

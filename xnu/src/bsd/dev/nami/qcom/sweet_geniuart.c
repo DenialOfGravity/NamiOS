@@ -81,6 +81,7 @@ struct btuart_stats {
 #include <pexpert/arm64/nami_board.h>
 #include "nami_tlmm.h"
 #include "nami_geni.h"
+#include "nami_kpi.h"
 #define GU_GCC17_OFF    0x17000u        /* GCC + 0x17000: SE5 RCG for dynamic baud changes */
 #define GU_PIN_FIRST    38u             /* GPIO 38 CTS, 39 RTS, 40 TX, 41 RX (qup05 func 1) */
 #define GU_PIN_SWCTRL   73u             /* WCN3998 SW_CTRL */
@@ -584,7 +585,7 @@ gu_take_mode(uint8_t *buf, unsigned cap, unsigned *n, unsigned ms, bool nonblock
 			bool ready = (gu.ring_head != gu.ring_tail) || gu.abort_rx;
 			gu_unlock(st);
 			if (ready) {
-				(void)clear_wait(current_thread(), THREAD_AWAKENED);
+				(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 				continue;
 			}
 			if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {
@@ -643,7 +644,7 @@ gu_wait_tx(unsigned us, enum gu_tx_wait_mode mode)
 	}
 	gu_unlock(st);
 	if (ready) {
-		(void)clear_wait(current_thread(), THREAD_AWAKENED);
+		(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		return;
 	}
 	(void)thread_block(THREAD_CONTINUE_NULL);

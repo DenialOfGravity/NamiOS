@@ -8,9 +8,10 @@
   tools/layer-audit.py --prune         drop allow-list entries that are gone (it never adds any)
 
 Three checks:
-  call  general code (core/, osfmk/platform/nami, Apple's files) uses a symbol of a driver in qcom/ or periph/
-  kpi   a driver in qcom/ or periph/ uses an Apple symbol that no config/*.exports file offers to kexts
-        (not counted: what XNU's own macros such as SYSCTL_INT and LCK_GRP_DECLARE pull in)
+  call  general code (core/, osfmk/platform/nami, general iokit/Kernel/arm/nami/, Apple's files) uses a symbol of a
+        driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/
+  kpi   a driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/ uses an Apple symbol that no config/*.exports file
+        offers to kexts (not counted: what XNU's own macros such as SYSCTL_INT and LCK_GRP_DECLARE pull in)
   hw    a hardware address or interrupt number written in a source file instead of devices/<codename>/device.toml
 
 call and kpi read the object files of the newest local xnu build (~/redfin27-build/work/xnu-slot-*, or --slot DIR)
@@ -18,8 +19,7 @@ with llvm-nm, so they describe that build. When its nami sources differ from thi
 (exit 2): run `pa27 build xnu` first, or pass --stale-ok to look anyway.
 
 The allow-list holds what was there when the rules were made. It should only shrink. A new entry is a decision: fix
-the code, or add the printed line by hand with a "# why". iokit/Kernel/arm/nami is counted but not checked until
-SYS-12 step 6 has decided which of its files are drivers.
+the code, or add the printed line by hand with a "# why".
 """
 import argparse
 import collections
@@ -43,9 +43,10 @@ LAYERS = {
     'periph': 'bsd/dev/nami/periph',
     'osfmk': 'osfmk/platform/nami',
     'iokit': 'iokit/Kernel/arm/nami',
+    'iokit_qcom': 'iokit/Kernel/arm/nami/qcom',
 }
-DRIVERS = ('qcom', 'periph')
-GENERAL = ('core', 'osfmk', 'apple')
+DRIVERS = ('qcom', 'periph', 'iokit_qcom')
+GENERAL = ('core', 'osfmk', 'iokit', 'ours', 'apple')
 TOPS = ('bsd', 'osfmk', 'iokit', 'pexpert', 'libkern', 'security', 'libsa', 'san')
 SOURCES = ('.c', '.cpp', '.s')
 
@@ -56,11 +57,12 @@ HW_MAP = re.compile(r'\b(ml_io_map\w*)\s*\(\s*(?:\(\w+\)\s*)?(0x[0-9a-fA-F]+)')
 NUMBER = re.compile(r'\b(0x[0-9a-fA-F]+|\d+)[uUlL]*\b')
 MIN_ADDRESS = 0x100000      # smaller numbers are offsets inside a block
 
-# Put there by XNU's own macros (SYSCTL_*, LCK_*_DECLARE, TUNABLE, kalloc) because our drivers are compiled as part of
-# the kernel (XNU_KERNEL_PRIVATE). The macros are fine to use: built as a kext they expand to other functions.
+# Put there by XNU's own macros (SYSCTL_*, LCK_*_DECLARE, TUNABLE, kalloc, IOMallocData) because our drivers are
+# compiled as part of the kernel (XNU_KERNEL_PRIVATE). The macros are fine to use: built as a kext they expand to
+# exported functions (_IOMallocData_external, _kalloc_data, ...).
 FROM_MACROS = {'_sysctl_register_oid_early', '_lck_grp_startup_init', '_lck_attr_startup_init', '_lck_mtx_startup_init',
                '_lck_rw_startup_init', '_lck_spin_startup_init', '_kernel_startup_tunable_init', '_kalloc_ext',
-               '_kfree_ext', '___zone_site_register', '_KHEAP_DATA_PRIVATE', '_KHEAP_DEFAULT'}
+               '_kfree_ext', '_IOMalloc_internal', '___zone_site_register', '_KHEAP_DATA_PRIVATE', '_KHEAP_DEFAULT'}
 
 
 def die(text, code=2):
@@ -110,7 +112,8 @@ def stale_files(slot):
     out = []
     for d in LAYERS.values():
         a, b = os.path.join(slot, 'xnu', d), os.path.join(SRC, d)
-        names = {n for x in (a, b) if os.path.isdir(x) for n in os.listdir(x)}
+        names = {n for x in (a, b) if os.path.isdir(x) for n in os.listdir(x)
+                 if os.path.isfile(os.path.join(x, n))}
         for n in sorted(names):
             pa, pb = os.path.join(a, n), os.path.join(b, n)
             if not (os.path.isfile(pa) and os.path.isfile(pb)) or open(pa, 'rb').read() != open(pb, 'rb').read():
@@ -287,9 +290,9 @@ def main():
     if build and not a.check:
         t, cols = build.table(), list(LAYERS)
         print(f'{build.objects} objects in {objdir}\nsymbols used across layers:')
-        print('  from \\ to  ' + ''.join(f'{c:>8}' for c in cols))
+        print('  from \\ to  ' + ''.join(f'{c:>11}' for c in cols))
         for r in [*cols, 'apple']:
-            print(f'  {r:<10}  ' + ''.join(f'{"-" if r == c else len(t[r, c]):>8}' for c in cols))
+            print(f'  {r:<10}  ' + ''.join(f'{"-" if r == c else len(t[r, c]):>11}' for c in cols))
     new = []
     for kind, entries in sorted(now.items()):
         fresh = sorted(e for e in entries if key(e) not in allow)

@@ -79,6 +79,7 @@
 #include "sweet_bb.h"
 #include "sweet_ipa.h"
 #include "sweet_pdp.h"
+#include "nami_kpi.h"
 
 extern int SweetABPDeliver(unsigned pipe, uint32_t sess, const void *data, uint32_t len);
 extern void SweetABPBasebandMessage(uint32_t code);
@@ -7170,7 +7171,7 @@ sysctl_qint SYSCTL_HANDLER_ARGS
 {
 #pragma unused(arg2)
 	int *p = (int *)arg1, v = *p, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -7209,7 +7210,7 @@ sysctl_repub SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = repub_mode, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -7234,7 +7235,7 @@ sysctl_vauto SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = voice_auto, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -7277,7 +7278,7 @@ sysctl_dump SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = 0, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed && v) {
 		dump_req = 1;
 		sbb_wake();
@@ -7362,7 +7363,7 @@ sysctl_data_fwd SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = data_fwd, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -7436,7 +7437,7 @@ sysctl_wds_ack SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = pb_state == 4, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -7461,7 +7462,7 @@ sysctl_wds_autoack SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = sweet_wds_autoack, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -7484,7 +7485,7 @@ sysctl_wds_bindfix SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = sweet_wds_bindfix, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -7508,7 +7509,7 @@ sysctl_uim_pin_hold SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = sweet_uim_pin_hold_ms, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -7531,7 +7532,7 @@ sysctl_uim_p1_slot SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = sweet_uim_p1_slot, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}

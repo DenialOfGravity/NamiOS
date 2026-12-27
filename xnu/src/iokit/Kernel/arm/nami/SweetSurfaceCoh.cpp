@@ -20,14 +20,12 @@
 #include <kern/clock.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
+#include "nami_gpu.h"
 #include "SweetSurface.h"
 
 extern "C" {
 void FlushPoC_DcacheRegion(vm_offset_t va, unsigned length);
-bool sweet_gpu_fence_done(uint32_t fence);
-int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
 int sweet_surf_coh_stats(char *buf, size_t len);
-unsigned sweet_gpu_submit_ring(void);
 void proc_selfname(char *buf, int size);
 }
 
@@ -197,7 +195,7 @@ sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t
 	if (mode == 0) {
 		return;
 	}
-	uint32_t my_ring = sweet_gpu_submit_ring();
+	uint32_t my_ring = nami_gpu_submit_ring();
 	uint32_t other = my_ring ^ 1u, fence = 0, w = 0, h = 0;
 	bool any_write = false;
 	for (uint32_t i = 0; i < n; i++) {
@@ -225,12 +223,12 @@ sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t
 			sweet_surface_xring_sample(s, other, wait_pending, pend_dl, &gwf, &u);
 			uint32_t cwf = __atomic_load_n(&s->cohWriteFence[other], __ATOMIC_ACQUIRE);
 			uint32_t f = coh_newer_fence(cwf, gwf);
-			if (f != 0 && !sweet_gpu_fence_done(f) && (fence == 0 || (int32_t)((f - fence) << 1) > 0)) {
+			if (f != 0 && !nami_gpu_fence_done(f) && (fence == 0 || (int32_t)((f - fence) << 1) > 0)) {
 				fence = f;
 				w = s->width;
 				h = s->height;
 			}
-			if (writes[i] && u != 0 && u != f && !sweet_gpu_fence_done(u)) {
+			if (writes[i] && u != 0 && u != f && !nami_gpu_fence_done(u)) {
 				__atomic_fetch_add(&xring_st.overwrites, 1, __ATOMIC_RELAXED);
 				/* GPU-48 B8: wait for cross-ring WAR (other ring's active read) so we don't overwrite in-use pixels. */
 				if (fence == 0 || (int32_t)((u - fence) << 1) > 0) {
@@ -254,7 +252,7 @@ sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t
 		return;
 	}
 	uint64_t t0 = mach_absolute_time(), ns = 0;
-	if (sweet_gpu_wait_fence_ns(fence, SWEET_XRING_WAIT_NS) != 0) {
+	if (nami_gpu_wait_fence_ns(fence, SWEET_XRING_WAIT_NS) != 0) {
 		__atomic_fetch_add(&xring_st.late, 1, __ATOMIC_RELAXED);
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -324,7 +322,7 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 		}
 		/* GPU-19: two-pass check-before-clear so an early return on a busy Ring 1 fence never drops Ring 0 (or vice versa) */
 		for (uint32_t r = 0; r < 2; r++) {
-			if (f[r] == 0 || sweet_gpu_fence_done(f[r])) {
+			if (f[r] == 0 || nami_gpu_fence_done(f[r])) {
 				continue;
 			}
 			if (sweet_surf_coh_get() != 2 || (options & kSweetLockAvoidSync) != 0) {
@@ -333,7 +331,7 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 				return;         /* the job is still running: no wait, the invalidates stay for a lock after it */
 			}
 			uint64_t t0 = mach_absolute_time(), ns = 0;
-			bool late = sweet_gpu_wait_fence_ns(f[r], 1000000000ULL) != 0;
+			bool late = nami_gpu_wait_fence_ns(f[r], 1000000000ULL) != 0;
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 			__atomic_fetch_add(&coh_st.lockWaits, 1, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&coh_st.lockWaitNs, ns, __ATOMIC_RELAXED);
@@ -368,7 +366,7 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 		}
 		bool newer_busy = false;
 		for (uint32_t r = 0; r < 2; r++) {
-			if (cur[r] != 0 && cur[r] != f[r] && !sweet_gpu_fence_done(cur[r])) {
+			if (cur[r] != 0 && cur[r] != f[r] && !nami_gpu_fence_done(cur[r])) {
 				newer_busy = true;
 			}
 		}

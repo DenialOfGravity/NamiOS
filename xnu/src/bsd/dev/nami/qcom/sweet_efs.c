@@ -26,10 +26,10 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include "sweet_bb.h"
+#include "nami_kpi.h"
 
 extern void sweet_smc(uint64_t x[8]);
 extern int sweet_vfs_mkdir(const char *path, int mode);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -491,7 +491,7 @@ rmtfs_prepare(void)
 		}
 	}
 	if (rmtfs_va == 0) {
-		rmtfs_va = ml_io_map_unmappable((vm_offset_t)rmtfs_pa, RMTFS_SIZE, VM_WIMG_WCOMB);
+		rmtfs_va = nami_kpi_io_map_unmappable((vm_offset_t)rmtfs_pa, RMTFS_SIZE, VM_WIMG_WCOMB);
 		if (rmtfs_va == 0) {
 			EFS_SAY("rmtfs: ml_io_map_unmappable(%#llx, %#x) failed\n", (unsigned long long)rmtfs_pa, RMTFS_SIZE);
 			return false;
@@ -501,14 +501,14 @@ rmtfs_prepare(void)
 		return true;
 	}
 	vm_offset_t scratch_va = 0;
-	if (kmem_alloc_contig(kernel_map, &scratch_va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &scratch_va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		EFS_SAY("rmtfs: scratch page alloc failed\n");
 		return false;
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)scratch_va);
 	if (pn == 0) {
-		kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+		nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
 		return false;
 	}
 	uint64_t t = ptoa_64(pn);
@@ -538,7 +538,7 @@ rmtfs_prepare(void)
 		t, sizeof(mem), t + 64, t + 512, 0, 0,
 	};
 	sweet_smc(x);
-	kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+	nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
 	EFS_SAY("rmtfs: hyp_assign %#llx+%#x -> %lld\n", (unsigned long long)rmtfs_pa, (unsigned)RMTFS_SIZE, (long long)x[0]);
 	if (x[0] != 0) {
 		return false;
@@ -910,7 +910,7 @@ tftp_open_path(const char *path, bool write, off_t *sz_out)
 			if (vnode_open(mapped, O_CREAT | O_TRUNC | O_NOFOLLOW | FWRITE, 0644, 0, &vp, ctx) != 0) {
 				return NULLVP;
 			}
-			(void)vnode_setsize(vp, 0, 0, ctx);
+			(void)nami_kpi_vnode_setsize(vp, 0, 0, ctx);
 		} else {
 			if (vnode_open(mapped, O_NOFOLLOW | FREAD, 0, 0, &vp, ctx) != 0) {
 				return NULLVP;
@@ -920,7 +920,7 @@ tftp_open_path(const char *path, bool write, off_t *sz_out)
 		return NULLVP;
 	}
 	*sz_out = 0;
-	(void)vnode_size(vp, sz_out, ctx);
+	(void)nami_kpi_vnode_size(vp, sz_out, ctx);
 	return vp;
 }
 

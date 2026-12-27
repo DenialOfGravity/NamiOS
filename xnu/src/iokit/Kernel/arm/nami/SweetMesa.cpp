@@ -160,15 +160,12 @@ extern "C" {
 #include <kern/thread_call.h>
 }
 
+#include "nami_touchid.h"
+
 #define SAY(fmt, ...) IOLog("SWEET MESA: " fmt, ##__VA_ARGS__)
 
 extern "C" void sweet_touchid_init(void);
-extern "C" void sweet_fpcd_boot_start(void);
-extern "C" int sweet_fpcd_is_active(void);
 extern "C" int sweet_pc_locked(void);
-extern "C" int sweet_qsee_read_file(const char *path, uint8_t **buf_out, size_t *len_out, size_t max_len);
-extern "C" int sweet_qsee_write_file(const char *dir, const char *tmp, const char *path, const uint8_t *data,
-    size_t len);
 
 /* ---- bridge interface (phone/fpc/sweetmesa_bridge.h, part 1) ---- */
 #define SMB_DATA_MAX            16376
@@ -2183,7 +2180,7 @@ mesa_pcfg_load(void)
 	gPcfgLoaded = true;
 	uint8_t *b = NULL;
 	size_t n = 0;
-	if (sweet_qsee_read_file(MESA_PCFG_FILE, &b, &n, 64) != 0) {
+	if (nami_qsee_read_file(MESA_PCFG_FILE, &b, &n, 64) != 0) {
 		return;
 	}
 	if (n >= 7 && memcmp(b, "SWPF1 ", 6) == 0) {
@@ -2229,7 +2226,7 @@ mesa_set_pcfg(const uint8_t *p, uint32_t plen, const char **how)
 	}
 	if (v != old) {
 		char line[8] = { 'S', 'W', 'P', 'F', '1', ' ', "0123456789abcdef"[v & 15], '\n' };
-		int e = sweet_qsee_write_file(MESA_PCFG_DIR, MESA_PCFG_FILE ".tmp", MESA_PCFG_FILE, (const uint8_t *)line,
+		int e = nami_qsee_write_file(MESA_PCFG_DIR, MESA_PCFG_FILE ".tmp", MESA_PCFG_FILE, (const uint8_t *)line,
 		    sizeof(line));
 		if (e != 0) {
 			SAY("protected config: cannot store it (error %d)\n", e);
@@ -2815,7 +2812,7 @@ NamiMesaBridgeUserClient::initWithTask(task_t owningTask, void *securityID, UInt
 		return false;
 	}
 	proc_selfname(pn, (int)sizeof(pn));
-	if (sweet_fpcd_is_active()) {
+	if (nami_fpcd_is_active()) {
 		SAY("%s bridge open refused (kern.sweet_qsee_kernel=1)\n", pn);
 		return false;
 	}
@@ -4345,12 +4342,10 @@ SYSCTL_PROC(_nami_input, OID_AUTO, mesa_prematch_ms, CTLTYPE_INT | CTLFLAG_RW | 
  * write from inside the kernel to an OID without CTLFLAG_KERN (none of the sweet_* OIDs has it). Now each value goes
  * straight to the owning subsystem's setter (<name>_kset: the same checks and side effects as the sysctl handler,
  * which now calls it too), so no sysctl permission path is involved at all. */
-extern "C" int sweet_fpc_kset(int v);                  /* bsd/dev/sweet_fpc.c */
 extern "C" int sweet_passcode_kset(int v);             /* bsd/dev/sweet_passcode.c */
 extern "C" int sweet_passcode_biostate_kset(int v);
 extern "C" int sweet_passcode_bio_buzz_kset(int v);
-extern "C" int sweet_rpmb_kset(int v);                 /* bsd/dev/sweet_ufs.c */
-extern "C" uint32_t sweet_fb_sleep_blank;              /* SweetFramebuffer.cpp (a plain RW variable) */
+extern "C" uint32_t sweet_fb_sleep_blank;              /* core/nami_display.c (a plain RW variable) */
 
 #define TID_WAKE_DEFAULT        (MESA_WAKE_ARM | MESA_WAKE_MATCH)      /* 12: match before wake (1255), owner's pick */
 
@@ -4428,7 +4423,7 @@ tid_boot_tc(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	gTidState = 2;
 	SAY("sweettouchid=%#x: applying the Touch ID set through the subsystems' setters (1256; wake %d%s)\n", gTidBoot,
 	    w, w < 0 ? " = left alone" : "");
-	tid_set("kern.sweet_fpc", sweet_fpc_kset, 3);
+	tid_set("kern.sweet_fpc", nami_touchid_fpc_kset, 3);
 	if (!PE_parse_boot_argn("sweetpasscode", &pc, sizeof(pc))) {
 		tid_set("kern.sweet_passcode", sweet_passcode_kset, (gTidBoot & 4) ? 3 : 1);
 	} else {
@@ -4439,7 +4434,7 @@ tid_boot_tc(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	} else {
 		tid_skip("kern.sweet_fb_sleep_blank", "boot-arg sweetfbslp given");
 	}
-	tid_set("kern.sweet_rpmb", sweet_rpmb_kset, 1);
+	tid_set("kern.sweet_rpmb", nami_touchid_rpmb_kset, 1);
 	tid_set("kern.sweet_mesa_match", sweet_mesa_match_kset, 2);
 	tid_set("kern.sweet_mesa_catacomb", sweet_mesa_catacomb_kset, 7);
 	tid_set("kern.sweet_mesa_offline", sweet_mesa_offline_kset, 1);
@@ -4455,7 +4450,7 @@ tid_boot_tc(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	tid_set("kern.sweet_mesa_fwd_wait_ms", sweet_mesa_fwd_wait_ms_kset, 15000);
 	tid_set("kern.sweet_mesa_reload", sweet_mesa_reload_kset, 1);
 	tid_set("kern.sweet_mesa", sweet_mesa_kset, 3);        /* last: publishes the persona; launchd starts biometrickitd on it */
-	sweet_fpcd_boot_start();                                /* KMV-02: start in-kernel QSEECOM/FPC backend */
+	nami_fpcd_boot_start();                                 /* KMV-02: start in-kernel QSEECOM/FPC backend */
 	gTidState = 3;
 	SAY("sweettouchid: done: %d ok, %d FAILED, %d skipped (%s)\n", gTidOk, gTidFail, gTidSkip, gTidBootLog);
 }

@@ -30,6 +30,7 @@
 #include <machine/machine_routines.h>
 #include <vm/pmap.h>
 #include <pexpert/pexpert.h>
+#include "nami_kpi.h"
 
 #define GB_SHIFT        14                      /* 16 KB units (GPOOL_UNIT) */
 #define GB_UNIT         (1ULL << GB_SHIFT)
@@ -45,10 +46,6 @@
  * per-piece maps used up the submap (and ml_io_unmap kmem_frees from kernel_map: the wrong map). ui90 never booted
  * with pool v2 on. ml_io_map_unmappable maps in kernel_map (KMA_DATA), which ml_io_unmap gives back.
  */
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
-    thread_t *new_thread);
 #if __AMP__
 extern void thread_bind_cluster_type(thread_t, char cluster_type, bool soft_bind);
 #endif
@@ -230,13 +227,13 @@ gb_dirty_for(uint32_t u, uint32_t n, int owner)
 static bool
 gb_zero_pa(uint64_t pa, uint64_t len)
 {
-	vm_offset_t va = ml_io_map_unmappable((vm_offset_t)pa, (vm_size_t)len, VM_WIMG_WCOMB);
+	vm_offset_t va = nami_kpi_io_map_unmappable((vm_offset_t)pa, (vm_size_t)len, VM_WIMG_WCOMB);
 	if (va == 0) {
 		return false;
 	}
 	bzero((void *)va, (size_t)len);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	ml_io_unmap(va, (vm_size_t)len);
+	nami_kpi_io_unmap(va, (vm_size_t)len);
 	return true;
 }
 
@@ -685,7 +682,7 @@ gb_kick(void)
 {
 	if (!__atomic_load_n(&gb_zthread, __ATOMIC_ACQUIRE) && !__atomic_exchange_n(&gb_zthread, true, __ATOMIC_ACQ_REL)) {
 		thread_t th;
-		if (kernel_thread_start_priority(gb_zero_thread, NULL, 4 /* MAXPRI_THROTTLE */, &th) == KERN_SUCCESS) {
+		if (nami_kpi_kernel_thread_start_priority(gb_zero_thread, NULL, 4 /* MAXPRI_THROTTLE */, &th) == KERN_SUCCESS) {
 			thread_deallocate(th);
 		} else {
 			__atomic_store_n(&gb_zthread, false, __ATOMIC_RELEASE);

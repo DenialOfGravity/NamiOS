@@ -89,6 +89,7 @@ void sweet_cam_smmu_unlock(void);
  * TLMM 128 KB), when SpringBoard's first frames needed mappings of their own (io_map is KMA_NOFAIL).
  */
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 #define GCC_CAM_OFF     0x0000b000ULL   /* GCC page with the camera AHB and XO branches */
 #define CAMCC_MCLK_OFF  0x00005000ULL   /* camcc page with MCLK0-4 */
 #define CAMCC_TOP_OFF   0x0000c000ULL   /* camcc page with the GDSC clock and the titan top GDSC */
@@ -167,7 +168,6 @@ static LCK_GRP_DECLARE(sweet_cam_grp, "sweet_cam");
 static LCK_MTX_DECLARE(sweet_cam_lock, &sweet_cam_grp);
 static LCK_MTX_DECLARE(sweet_cam_common_lock, &sweet_cam_grp);
 static LCK_MTX_DECLARE(sweet_cam_smmu_mtx, &sweet_cam_grp);
-static int cam_sleep_chan;
 static vm_offset_t cam_common_gcc, cam_common_camcc, cam_common_smmu;
 static unsigned cam_titan_refs, cam_bus_refs;
 static bool cam_titan_gdsc_sw, cam_titan_gclk_sw;
@@ -197,16 +197,15 @@ wr(vm_offset_t base, uint32_t off, uint32_t val)
 	sweet_mmio_exit();
 }
 
+extern void IOSleep(unsigned milliseconds);
+
 static void
 sleep_ms(unsigned ms)
 {
 	if (ms == 0) {
 		return;
 	}
-	uint64_t deadline;
-	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
-	(void)assert_wait_deadline(&cam_sleep_chan, THREAD_UNINT, deadline);
-	thread_block(THREAD_CONTINUE_NULL);
+	IOSleep(ms);
 }
 
 static bool
@@ -535,7 +534,6 @@ ldo_set(unsigned n, unsigned mv, bool on)
  * idle: r16a 0x80000003) and XO (r16a: 0x80000000, off; gcc-lito.c marks both critical, so Linux keeps them on).
  * (The resets of r16a-r16e were the full I/O map, not these: 0920.)
  */
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 
 static bool
 cam_common_maps_locked(void)
@@ -550,13 +548,13 @@ cam_common_maps_locked(void)
 		}
 		cam_smmu_pa = smmu_pa;
 		if (!cam_common_gcc) {
-			cam_common_gcc = ml_io_map_unmappable((vm_offset_t)(gcc_pa + GCC_CAM_OFF), 0x1000, VM_WIMG_IO);
+			cam_common_gcc = nami_kpi_io_map_unmappable((vm_offset_t)(gcc_pa + GCC_CAM_OFF), 0x1000, VM_WIMG_IO);
 		}
 		if (!cam_common_camcc) {
-			cam_common_camcc = ml_io_map_unmappable((vm_offset_t)camcc_pa, 0x10000, VM_WIMG_IO);
+			cam_common_camcc = nami_kpi_io_map_unmappable((vm_offset_t)camcc_pa, 0x10000, VM_WIMG_IO);
 		}
 		if (!cam_common_smmu) {
-			cam_common_smmu = ml_io_map_unmappable((vm_offset_t)smmu_pa, 0x100000, VM_WIMG_IO);
+			cam_common_smmu = nami_kpi_io_map_unmappable((vm_offset_t)smmu_pa, 0x100000, VM_WIMG_IO);
 		}
 	}
 	return cam_common_gcc && cam_common_camcc && cam_common_smmu;
@@ -1446,7 +1444,7 @@ cap_smmu_up_locked(void)
 		give_up("missing apps_smmu board address");
 		return false;
 	}
-	cap.smmu_cb = ml_io_map_unmappable((vm_offset_t)(cam_smmu_pa + (npage + cb) * psize), 0x1000, VM_WIMG_IO);
+	cap.smmu_cb = nami_kpi_io_map_unmappable((vm_offset_t)(cam_smmu_pa + (npage + cb) * psize), 0x1000, VM_WIMG_IO);
 	if (!cap.smmu_cb) {
 		return false;
 	}
@@ -1814,7 +1812,7 @@ cap_frames(void)
 			give_up("no frame memory below 4 GB (GPU pool)");
 			return false;
 		}
-		cap.frames_va = ml_io_map_unmappable(cap.frames_pa, CAP_POOL_BYTES, VM_WIMG_WCOMB);
+		cap.frames_va = nami_kpi_io_map_unmappable(cap.frames_pa, CAP_POOL_BYTES, VM_WIMG_WCOMB);
 		printf("SWEET CAM: %u MB for frames at %#llx (GPU pool)\n", CAP_POOL_BYTES >> 20, (unsigned long long)cap.frames_pa);
 	}
 	return cap.frames_va != 0;
@@ -1850,8 +1848,8 @@ cap_up(unsigned phy)
 			give_up("missing board address");
 			return false;
 		}
-		cap.csid = ml_io_map_unmappable((vm_offset_t)csid_pa, 0x1000, VM_WIMG_IO);
-		cap.ife = ml_io_map_unmappable((vm_offset_t)ife_pa, 0x4000, VM_WIMG_IO);
+		cap.csid = nami_kpi_io_map_unmappable((vm_offset_t)csid_pa, 0x1000, VM_WIMG_IO);
+		cap.ife = nami_kpi_io_map_unmappable((vm_offset_t)ife_pa, 0x4000, VM_WIMG_IO);
 	}
 	if (!cap.csid || !cap.ife) {
 		give_up("mappings");
@@ -2251,7 +2249,7 @@ refgen_on(void)
 			give_up("missing board address");
 			return false;
 		}
-		sc.refgen = ml_io_map_unmappable((vm_offset_t)refgen_pa, 0x1000, VM_WIMG_IO);
+		sc.refgen = nami_kpi_io_map_unmappable((vm_offset_t)refgen_pa, 0x1000, VM_WIMG_IO);
 	}
 	if (!sc.refgen) {
 		give_up("mappings");
@@ -2313,7 +2311,7 @@ csiphy_up(unsigned phy, unsigned lanes, uint32_t lane_assign, unsigned settle)
 			give_up("missing board address");
 			return false;
 		}
-		sc.csiphy_map[phy & 3] = ml_io_map_unmappable((vm_offset_t)(csiphy0_pa + 0x2000ULL * (phy & 3)), 0x1000, VM_WIMG_IO);
+		sc.csiphy_map[phy & 3] = nami_kpi_io_map_unmappable((vm_offset_t)(csiphy0_pa + 0x2000ULL * (phy & 3)), 0x1000, VM_WIMG_IO);
 	}
 	sc.csiphy = sc.csiphy_map[phy & 3];
 	if (!sc.csiphy) {
@@ -3051,7 +3049,6 @@ capture_sensor(unsigned si, unsigned mode_n, uint64_t options)
 #include <miscfs/devfs/devfs.h>
 
 extern void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);     /* (not exported to bsd/ by its header) */
 
 #define REDWOOD_CAMERA_MAGIC            "RWFRAME1"
 struct redwood_camera_frame {
@@ -3259,7 +3256,7 @@ ring_alloc(uint32_t bytes)
 			printf("SWEET CAM: /dev/redwood-camera: a read still copies a frame: the places are kept\n");
 			return false;
 		}
-		ml_io_unmap(ring_va, ring_bytes);
+		nami_kpi_io_unmap(ring_va, ring_bytes);
 		sweet_gpu_pool_free(ring_pa, ring_bytes);
 		ring_va = 0;
 		ring_pa = 0;
@@ -3272,7 +3269,7 @@ ring_alloc(uint32_t bytes)
 		ring_pa = 0;
 		return false;
 	}
-	ring_va = ml_io_map_unmappable(ring_pa, want, VM_WIMG_DEFAULT);     /* (cached: see camdev_read()) */
+	ring_va = nami_kpi_io_map_unmappable(ring_pa, want, VM_WIMG_DEFAULT);     /* (cached: see camdev_read()) */
 	if (!ring_va) {
 		sweet_gpu_pool_free(ring_pa, want);
 		ring_pa = 0;

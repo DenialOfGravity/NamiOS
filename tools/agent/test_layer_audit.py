@@ -32,19 +32,24 @@ class Hardware(unittest.TestCase):
 class Build(unittest.TestCase):
     def make(self):
         b = la.Build.__new__(la.Build)
-        b.owner = {'_sweet_haptic': ('periph', 'sweet_haptic'), '_nami_x': ('core', 'nami_x'), '_br_sha1': ('ours', 'sha')}
+        b.owner = {'_sweet_haptic': ('periph', 'sweet_haptic'), '_sweet_fb_go': ('iokit_qcom', 'SweetFramebuffer'),
+                   '_nami_x': ('core', 'nami_x'), '_br_sha1': ('ours', 'sha')}
         b.apple = {'_kvtophys', '_IOSleep', '_sysctl_register_oid_early', '_sweet_spi_mask'}
         b.uses = {('core', 'sweet_passcode'): {'_sweet_haptic', '_kvtophys'}, ('apple', 'debug'): {'_sweet_haptic'},
-                  ('iokit', 'SweetNFC'): {'_sweet_haptic'},
+                  ('iokit', 'SweetNFC'): {'_sweet_haptic', '_sweet_fb_go'},
+                  ('iokit_qcom', 'SweetFramebuffer'): {'_kvtophys', '_IOSleep'},
                   ('qcom', 'sweet_adsp'): {'_sweet_haptic', '_nami_x', '_br_sha1', *b.apple}}
         return b
 
     def test_only_general_code_calling_a_driver_counts(self):
         self.assertEqual(self.make().calls(), {'call core/sweet_passcode _sweet_haptic (sweet_haptic)',
-                                               'call apple/debug _sweet_haptic (sweet_haptic)'})
+                                               'call apple/debug _sweet_haptic (sweet_haptic)',
+                                               'call iokit/SweetNFC _sweet_haptic (sweet_haptic)',
+                                               'call iokit/SweetNFC _sweet_fb_go (SweetFramebuffer)'})
 
     def test_only_unexported_apple_symbols_in_drivers_count(self):
-        self.assertEqual(self.make().kpi(lambda s: s == '_IOSleep'), {'kpi qcom/sweet_adsp _kvtophys'})
+        self.assertEqual(self.make().kpi(lambda s: s == '_IOSleep'),
+                         {'kpi qcom/sweet_adsp _kvtophys', 'kpi iokit_qcom/SweetFramebuffer _kvtophys'})
 
 
 class Check(unittest.TestCase):

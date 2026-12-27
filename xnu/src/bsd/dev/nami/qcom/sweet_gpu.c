@@ -45,9 +45,6 @@ void sweet_llcc_gpu_program(uint64_t cb);
 int sweet_llcc_info(char *buf, size_t len);
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern boolean_t pmap_valid_address(uint64_t pa);
-extern vm_map_address_t phystokv(uint64_t pa);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 int sweet_gpu_pool_alloc_owned_quiet(uint64_t bytes, uint64_t *pa, int owner, int *zeroed, bool quiet);
 void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
@@ -63,6 +60,7 @@ extern void sweet_smc(uint64_t x[8]);
 
 void sweet_gpu_init(void);
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 #define GPU_TRAIL_SIZE	0x10000u
 bool sweet_gpu_ready(void);
 int sweet_gpu_surface_slot(uint64_t key);
@@ -74,7 +72,7 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
 void sweet_gpu_panel_stride(uint32_t stride);
 
 /* Panel mapping for touch (SweetHID.cpp): zero extents = CPU crop, otherwise the GPU's fitted rectangle. */
-int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+#include "nami_display.h"
 
 struct a6_gpu sweet_gpu_dev;
 #define gpu sweet_gpu_dev
@@ -176,7 +174,7 @@ gpu_io(uint64_t pa)
 			return (volatile uint32_t *)(gpu_map[i].va + (pa - win));
 		}
 		if (!gpu_map[i].va) {
-			gpu_map[i].va = ml_io_map_unmappable((vm_offset_t)win, GPU_WIN, VM_WIMG_IO);
+			gpu_map[i].va = nami_kpi_io_map_unmappable((vm_offset_t)win, GPU_WIN, VM_WIMG_IO);
 			gpu_map[i].win = win;
 			return gpu_map[i].va ? (volatile uint32_t *)(gpu_map[i].va + (pa - win)) : NULL;
 		}
@@ -271,8 +269,8 @@ a6_write(uint64_t pa, const void *buf, size_t len)
 		}
 		return 0;
 	}
-	if (pmap_valid_address(pa)) {
-		memcpy((void *)phystokv(pa), buf, len);
+	if (nami_kpi_pmap_valid_address(pa)) {
+		memcpy((void *)nami_kpi_phystokv(pa), buf, len);
 		flush_dcache64((addr64_t)pa, (unsigned)len, TRUE);
 		return 0;
 	}
@@ -356,7 +354,7 @@ a6_log(const char *fmt, ...)
 			trail_tried = true;
 		}
 		if (trail_pa != 0) {
-			trail = (volatile char *)ml_io_map_unmappable((vm_offset_t)trail_pa, GPU_TRAIL_SIZE, VM_WIMG_WCOMB);
+			trail = (volatile char *)nami_kpi_io_map_unmappable((vm_offset_t)trail_pa, GPU_TRAIL_SIZE, VM_WIMG_WCOMB);
 		}
 		if (trail != NULL) {
 			const char m[8] = "A6TRAIL";
@@ -673,7 +671,7 @@ sweet_gpu_init(void)
 			if (tail > 0) {
 				sweet_gpu_pool_free(aligned + A6_POOL_SIZE, tail);
 			}
-			vm_offset_t wc = ml_io_map_unmappable((vm_offset_t)aligned, A6_POOL_SIZE, VM_WIMG_WCOMB);
+			vm_offset_t wc = nami_kpi_io_map_unmappable((vm_offset_t)aligned, A6_POOL_SIZE, VM_WIMG_WCOMB);
 			if (wc != 0) {
 				bzero((void *)wc, A6_POOL_SIZE);
 				__asm__ volatile ("dsb sy" ::: "memory");
@@ -686,7 +684,7 @@ sweet_gpu_init(void)
 		}
 	}
 	if (pool_kva == 0) {
-		if (kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK, 0, (ppnum_t)(atop_64(A6_POOL_ALIGN) - 1),
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK, 0, (ppnum_t)(atop_64(A6_POOL_ALIGN) - 1),
 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			a6_log("no contiguous pool\n");
 			return;
@@ -708,7 +706,7 @@ sweet_gpu_init(void)
 			if (tail > 0) {
 				sweet_gpu_pool_free(aligned + A6_PREEMPT_POOL_SIZE, tail);
 			}
-			vm_offset_t wc = ml_io_map_unmappable((vm_offset_t)aligned, A6_PREEMPT_POOL_SIZE, VM_WIMG_WCOMB);
+			vm_offset_t wc = nami_kpi_io_map_unmappable((vm_offset_t)aligned, A6_PREEMPT_POOL_SIZE, VM_WIMG_WCOMB);
 			if (wc != 0) {
 				bzero((void *)wc, A6_PREEMPT_POOL_SIZE);
 				__asm__ volatile ("dsb sy" ::: "memory");
@@ -739,7 +737,7 @@ sweet_gpu_init(void)
 	{
 		uint64_t p_pa = 0;
 		if (sweet_gpu_pool_alloc_owned_quiet(PT_EXTRA_SIZE, &p_pa, -2, NULL, true) == 0) {
-			vm_offset_t pwc = ml_io_map_unmappable((vm_offset_t)p_pa, PT_EXTRA_SIZE, VM_WIMG_WCOMB);
+			vm_offset_t pwc = nami_kpi_io_map_unmappable((vm_offset_t)p_pa, PT_EXTRA_SIZE, VM_WIMG_WCOMB);
 			if (pwc != 0) {
 				bzero((void *)pwc, PT_EXTRA_SIZE);
 				__asm__ volatile ("dsb sy" ::: "memory");
@@ -753,7 +751,7 @@ sweet_gpu_init(void)
 	}
 	if (pt_kva == 0) {
 		vm_offset_t pva = 0;
-		if (kmem_alloc_contig(kernel_map, &pva, PT_EXTRA_SIZE, PAGE_MASK, 0, 0,
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &pva, PT_EXTRA_SIZE, PAGE_MASK, 0, 0,
 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
 			pt_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)pva));
 			pt_kva = pva;
@@ -947,7 +945,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			if (!(dcvs_on & 1) || !gpu_ready) {
 				thread_block(THREAD_CONTINUE_NULL);
 			} else {
-				clear_wait(current_thread(), THREAD_AWAKENED);  /* switched on meanwhile */
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);  /* switched on meanwhile */
 			}
 			continue;
 		}
@@ -1230,7 +1228,7 @@ sysctl_sweet_gpu_dcvs SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, dcvs_on, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, dcvs_on, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1268,7 +1266,7 @@ sysctl_sweet_gpu_dcvs_floor SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, dcvs_floor_mhz, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, dcvs_floor_mhz, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1287,7 +1285,7 @@ sysctl_sweet_gpu_dcvs_boost_ms SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, dcvs_boost_ms, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, dcvs_boost_ms, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1308,7 +1306,7 @@ sysctl_sweet_gpu_off_level SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, gpu_off_level, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, gpu_off_level, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1341,7 +1339,7 @@ sysctl_sweet_gpu_mhz SYSCTL_HANDLER_ARGS
 	}
 	int mhz = (int)(a6_level_khz(lvl) / 1000);
 	gpu_mhz_now = mhz;
-	return sysctl_io_number(req, mhz, sizeof(mhz), NULL, NULL);
+	return nami_kpi_sysctl_io_number(req, mhz, sizeof(mhz), NULL, NULL);
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, mhz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_gpu_mhz, "I",
     "SWEET GPU: level voted now, MHz (1043: the sweetgpufreq level from boot, DCVS's level while it runs)");
@@ -1362,7 +1360,7 @@ sysctl_sweet_gpu_hwcg SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = a6_hwcg, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -1384,7 +1382,7 @@ sysctl_sweet_gpu_protect SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = a6_cp_protect, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -1407,7 +1405,7 @@ sysctl_sweet_gpu_preempt SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = a6_preempt_mode, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
@@ -1805,7 +1803,7 @@ sysctl_sweet_gpu_tlb SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, tlb_mode, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, tlb_mode, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -2401,7 +2399,7 @@ sweet_gpu_fence_wait_soft(uint32_t fence, unsigned ms)
 		}
 		(void)assert_wait_deadline((event_t)&gpu_irq_chan, THREAD_UNINT, wake);
 		if (a6_fence_done(&gpu, fence)) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			return 0;
 		}
 		thread_block(THREAD_CONTINUE_NULL);
@@ -2580,7 +2578,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
 	}
 	uint64_t t0 = mach_absolute_time();
 	if (kva) {
-		clean_dcache64((addr64_t)kva, (unsigned)((uint64_t)pitch * h + offset), FALSE);
+		nami_kpi_clean_dcache64((addr64_t)kva, (unsigned)((uint64_t)pitch * h + offset), FALSE);
 	}
 	uint64_t t1 = mach_absolute_time();
 
@@ -2755,7 +2753,7 @@ sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t
 	uint64_t t0 = mach_absolute_time();
 	for (uint32_t i = 0; i < nl; i++) {
 		if (ly[i].kva) {
-			clean_dcache64((addr64_t)ly[i].kva, (unsigned)((uint64_t)ly[i].pitch * ly[i].h + ly[i].offset), FALSE);
+			nami_kpi_clean_dcache64((addr64_t)ly[i].kva, (unsigned)((uint64_t)ly[i].pitch * ly[i].h + ly[i].offset), FALSE);
 		}
 	}
 	uint64_t t1 = mach_absolute_time();
@@ -3621,7 +3619,7 @@ sysctl_sweet_gpu_cap_mb SYSCTL_HANDLER_ARGS
 	sweet_gpu_pool_limits(&cap, &reserve);
 	bool is_cap = arg1 != NULL;
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)(is_cap ? cap : reserve), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)(is_cap ? cap : reserve), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -3662,7 +3660,7 @@ sysctl_sweet_gpu_pool_fit SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)gpool_fit_mode(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)gpool_fit_mode(), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -3684,7 +3682,7 @@ sysctl_sweet_gpu_pool_dump SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, 0, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, 0, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -3760,7 +3758,7 @@ sysctl_sweet_gpu_pool_v2 SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
 	int cur = gpool_v2() ? 1 : 0;
-	int error = sysctl_io_number(req, cur, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, cur, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -4081,7 +4079,7 @@ sysctl_sweet_gpu_tlbva SYSCTL_HANDLER_ARGS
 	lck_mtx_lock(&sweet_gpu_lock);
 	ui90_switches_locked();
 	lck_mtx_unlock(&sweet_gpu_lock);
-	int error = sysctl_io_number(req, *var, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, *var, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -4124,7 +4122,7 @@ sysctl_sweet_gpu_llcc SYSCTL_HANDLER_ARGS
 	if (sweet_gpu_llcc < 0) {
 		sweet_gpu_llcc = sweet_ui90_on(16);     /* 1318 */
 	}
-	int error = sysctl_io_number(req, sweet_gpu_llcc, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_gpu_llcc, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -4169,7 +4167,7 @@ sysctl_sweet_gpu_slumber SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, gpu_slumber_cfg, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, gpu_slumber_cfg, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -4365,7 +4363,7 @@ sysctl_sweet_gpu_ibmax SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)a6_submit_max, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)a6_submit_max, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -4685,7 +4683,7 @@ sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
 			}
 			(void)assert_wait_deadline((event_t)&gpu_irq_chan, THREAD_UNINT, dl);
 			if (sweet_gpu_fence_done(fence) || !gpu_irq_on) {
-				clear_wait(current_thread(), THREAD_AWAKENED);  /* landed before the wait was armed */
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);  /* landed before the wait was armed */
 				continue;
 			}
 			gpu_irq_sleeps++;
@@ -4837,7 +4835,7 @@ gpustats_thread(void *arg, wait_result_t wr)
 			if (!gpustats_on) {
 				thread_block(THREAD_CONTINUE_NULL);
 			} else {
-				clear_wait(current_thread(), THREAD_AWAKENED);
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			}
 			continue;
 		}
@@ -4874,7 +4872,7 @@ sysctl_sweet_gpustats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, gpustats_on, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, gpustats_on, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -4898,6 +4896,28 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, gpustats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
     0, 0, sysctl_sweet_gpustats, "I", "SWEET GPU: publish IOAccelerator PerformanceStatistics every 1 s (1159)");
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(40, "gpu", sweet_gpu_init);
+#include "nami_gpu.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+#endif
+
+static const struct nami_gpu_surface_ops sweet_gpu_surf_ops = {
+	.fence_done    = sweet_gpu_fence_done,
+	.wait_fence_ns = sweet_gpu_wait_fence_ns,
+	.submit_ring   = sweet_gpu_submit_ring,
+	.pool_alloc    = sweet_gpu_pool_alloc,
+	.prewake       = sweet_gpu_prewake,
+};
+
+static void
+sweet_gpu_startup(void)
+{
+	nami_gpu_surface_register(&sweet_gpu_surf_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
+	nami_poke_register_p_cmd("gpuirq", sweet_gpu_irq_cmd);
+#endif
+	sweet_gpu_init();
+}
+NAMI_STARTUP_ENTRY(40, "gpu", sweet_gpu_startup);
 
 #endif

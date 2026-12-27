@@ -49,6 +49,7 @@
 extern "C" {
 #include "sweet_audio_abi.h"
 }
+#include "nami_audio.h"
 
 #define SA2_LOG(...)  IOLog("SWEET IOAUDIO2: " __VA_ARGS__)
 #define SA2_DBG(...)  do { if (sweet_ioaudio2_debug) IOLog("SWEET IOAUDIO2: " __VA_ARGS__); } while (0)
@@ -986,7 +987,7 @@ IOAudio2Device::startIO(void)
 			fMicFrames = fMicHeard = 0;
 			fMicPeak = 0;
 			fRxFrames = fRxPlayed = fRxDropped = 0;
-			sweet_mic_kernel_start();
+			nami_mic_kernel_start();
 		} else if (fRole == kRoleSpeaker) {
 			fSpkYielded = 0;
 			sweet_audio_speaker_io(true);
@@ -1037,7 +1038,7 @@ IOAudio2Device::stopIO(void)
 				    hap.felt * 1000ULL / 48000ULL, hap.muted * 1000ULL / 48000ULL, hap.peak);
 			}
 		} else if (fRole == kRoleCodec) {
-			sweet_mic_kernel_stop();
+			nami_mic_kernel_stop();
 			SA2_LOG("Codec stop: mic %llu/%llu frames (peak %d), rx %llu frames (%llu played, %llu muted)\n",
 			    fMicHeard, fMicFrames, fMicPeak, fRxFrames, fRxPlayed, fRxDropped);
 		} else if (fRole == kRoleBasebandVoice) {
@@ -1399,7 +1400,7 @@ IOAudio2Device::doIO(bool isInput, uint32_t numFrames, uint64_t sampleTime, uint
 		}
 		if (fRole == kRoleCodec) {
 			int16_t *p1 = fInBuf + startFrame;
-			uint32_t got1 = sweet_mic_kernel_read(p1, first);
+			uint32_t got1 = nami_mic_kernel_read(p1, first);
 			if (got1 < first) {
 				bzero(p1 + got1, (size_t)(first - got1) * sizeof(int16_t));
 			}
@@ -1412,7 +1413,7 @@ IOAudio2Device::doIO(bool isInput, uint32_t numFrames, uint64_t sampleTime, uint
 			uint32_t got2 = 0;
 			if (second > 0) {
 				int16_t *p2 = fInBuf;
-				got2 = sweet_mic_kernel_read(p2, second);
+				got2 = nami_mic_kernel_read(p2, second);
 				if (got2 < second) {
 					bzero(p2 + got2, (size_t)(second - got2) * sizeof(int16_t));
 				}

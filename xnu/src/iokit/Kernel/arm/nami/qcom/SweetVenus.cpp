@@ -208,4 +208,7 @@ sweet_venus_publish(void)
 	}
 	IOLog("NAMI VENUS: NamiVenus IOService published\n");
 }
+
+#include "nami_startup.h"
+NAMI_IOKIT_PUBLISH_ENTRY("venus", sweet_venus_publish);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -65,20 +65,16 @@
 #include <libkern/crypto/aes.h>
 #include "sweet_fp_imports.h"
 #include "sweet_fp_fixups.h"
+#include "nami_fw.h"
 
 extern "C" {
 #include <sys/errno.h>
-/* USR-13: kern.sweet_fp_debug (defined in bsd/dev/sweet_adsp.c): 1 = log every
- * performAES call, 0 (default) = quiet rate-limited logging. */
-extern int sweet_fp_debug;
 /* The owner's 16-byte PIK fixed shared key (getEncryptedSeedSegment /
  * PIKDecryptWithFixedSharedKey), staged on the phone at
  * /private/var/local/fairplay.key.  NOT hardcoded here (key bytes stay out of
  * git): supplied at boot as sweetfpkey=<32 hex> on the kernel command line. */
 uint8_t sweet_fp_pik_key[16];
 
-const uint8_t *redwood_adsp_fw_file(const char *name, uint64_t *size);
-void redwood_adsp_fw_free(const uint8_t *data, uint64_t size);
 pmap_paddr_t kvtophys(vm_offset_t va);
 /* vm/pmap.h hides pmap_enter_options_addr + pmap_mapping_type_t behind
  * MACH_KERNEL_PRIVATE (not defined in iokit/); pmap_mapping_type_t is a
@@ -125,7 +121,7 @@ sweet_fp_parse_key(void)
 		bzero(sweet_fp_pik_key, sizeof(sweet_fp_pik_key));
 	}
 	uint64_t ksize = 0;
-	const uint8_t *kbuf = redwood_adsp_fw_file("fairplay.key", &ksize);
+	const uint8_t *kbuf = nami_fw_read_file("fairplay.key", &ksize);
 	if (kbuf == NULL) {
 		return;
 	}
@@ -134,7 +130,7 @@ sweet_fp_parse_key(void)
 	} else if (ksize >= 32) {
 		sweet_fp_parse_hex_key((const char *)kbuf);
 	}
-	redwood_adsp_fw_free(kbuf, ksize);
+	nami_fw_free_file(kbuf, ksize);
 }
 
 /* Synthesised GID/UID for the SEP-less Pixel.  Stable per build; the iOS 16
@@ -594,13 +590,13 @@ sweet_fp_load(void)
 		return;
 	}
 	uint64_t fsize = 0;
-	const uint8_t *img = redwood_adsp_fw_file("fairplay27.bin", &fsize);
+	const uint8_t *img = nami_fw_read_file("fairplay27.bin", &fsize);
 	if (img == NULL) {
 		IOLog("[FP-LOADER] no /private/var/local/fw/fairplay27.bin\n");
 		return;
 	}
 	if (IOService::getResourceService() == NULL) {
-		redwood_adsp_fw_free(img, fsize);
+		nami_fw_free_file(img, fsize);
 		IOLog("[FP-LOADER] no IOService resource service yet\n");
 		return;
 	}
@@ -608,7 +604,7 @@ sweet_fp_load(void)
 	IOLog("[FP-LOADER] fairplay27.bin: %llu bytes at %p\n", fsize, img);
 	if (fsize < 0x2a05b8) {
 		IOLog("[FP-LOADER] image too small (%llu)\n", fsize);
-		redwood_adsp_fw_free(img, fsize);
+		nami_fw_free_file(img, fsize);
 		return;
 	}
 	sweet_fp_parse_key();
@@ -633,7 +629,7 @@ sweet_fp_load(void)
 		    (kma_flags_t)(KMA_ZERO | KMA_DATA | KMA_PERMANENT), VM_KERN_MEMORY_KEXT);
 		if (kr != KERN_SUCCESS) {
 			IOLog("[FP-LOADER] kmem_alloc(%#llx) = %#x\n", (unsigned long long)map_size, kr);
-			redwood_adsp_fw_free(img, fsize);
+			nami_fw_free_file(img, fsize);
 			return;
 		}
 		memcpy((uint8_t *)buf + page_off, img + seg->fileoff, seg->filesize);
@@ -650,7 +646,7 @@ sweet_fp_load(void)
 		    (unsigned long long)seg->va, (unsigned long long)map_size,
 		    (unsigned long long)page_base, (unsigned long long)seg->filesize);
 	}
-	redwood_adsp_fw_free(img, fsize);
+	nami_fw_free_file(img, fsize);
 
 	uint32_t nfix = 0;
 	for (uint32_t i = 0; i < FP_NFIXUPS; i++) {
@@ -763,10 +759,10 @@ sweet_fp_try_load(void)
 		return 1;
 	}
 	uint64_t fsize = 0;
-	const uint8_t *img = redwood_adsp_fw_file("fairplay27.bin", &fsize);
+	const uint8_t *img = nami_fw_read_file("fairplay27.bin", &fsize);
 	bool ready = (img != NULL) && (IOService::getResourceService() != NULL);
 	if (img != NULL) {
-		redwood_adsp_fw_free(img, fsize);
+		nami_fw_free_file(img, fsize);
 	}
 	if (!ready) {
 		return 0;

@@ -10,7 +10,7 @@
  *              The arithmetic is in SweetBatteryModel.h, tested by tools/tests/battery_model_test.cpp.
  *   reboots    a record in 22 QG SDAM bytes Android does not use (0xb1a5..0xb1ba), else Android's own SDAM value if it
  *              is recent, else voltage.
- *   temperature  the battery thermistor (sweet_battery_temperature()).
+ *   temperature  the battery thermistor (nami_battery_temperature()).
  *   cycles     what Android's gauge last stored, and from there on the charge we see going in.
  *   capacity   the percentage uses what Android's gauge learned. Our own measurement (charge moved between two rested
  *              voltages or a full charge, 40 % apart) replaces it for battery health once there is one.
@@ -36,15 +36,11 @@
 static const unsigned kCapacityMah = 4000;
 static const unsigned kPollMs = 5000;
 
-/* bsd/dev/nami/qcom/sweet_spmi.c & periph/sweet_charger.c */
-#include "sweet_spmi.h"
-extern "C" int sweet_charger_get_adapter(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc);
-extern "C" int sweet_battery_temperature(int *c10);
-extern "C" void sweet_charger_set_soc(int centi_percent);
-extern "C" uint32_t sweet_charger_full_count(void);
+/* core/nami_pmic.h & core/nami_battery.h (registered early by sweet_spmi / sweet_charger) */
+#include "nami_pmic.h"
+#include "nami_battery.h"
 extern "C" int sweet_rtc_seconds(uint32_t *secs);       /* SweetPlatformExpert.cpp: PM8150 RTC, runs while off */
 extern "C" void sweet_battery_kick(void);
-extern "C" void sweet_power_external_start(void);
 
 class NamiBattery : public IOPMPowerSource {
 	OSDeclareDefaultStructors(NamiBattery);
@@ -233,7 +229,7 @@ NamiBattery::publish(int percent, unsigned mv, int ma, int instantMa, bool exter
 		const char *desc = "usb";
 		OSDictionary *ad = OSDictionary::withCapacity(6);
 		if (ad) {
-			if (external && measured && sweet_charger_get_adapter(&adMa, &adMv, &family, &desc) == 1) {
+			if (external && measured && nami_charger_get_adapter(&adMa, &adMv, &family, &desc) == 1) {
 				const struct { const char *key; UInt32 value; } num[] = {
 					{ "Watts", (adMv * adMa + 500000u) / 1000000u },
 					{ "Current", adMa }, { "Voltage", adMv }, { "FamilyCode", family },
@@ -301,8 +297,8 @@ NamiBattery::readWord(unsigned address, uint16_t *value)
 	uint16_t previous = 0;
 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
 		uint8_t lo, hi;
-		if (sweet_spmi_read(BATT_SID, address, &lo) ||
-		    sweet_spmi_read(BATT_SID, address + 1, &hi)) {
+		if (nami_pmic_read(BATT_SID, address, &lo) ||
+		    nami_pmic_read(BATT_SID, address + 1, &hi)) {
 			return false;
 		}
 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
@@ -331,11 +327,11 @@ NamiBattery::readGauge(unsigned *fifo, unsigned *n, int64_t *sumI, int64_t *sumV
 {
 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
 		uint8_t f0, f1, b[8], n0;
-		bool ok = !sweet_spmi_read(BATT_SID, 0x480a, &f0) && !sweet_spmi_read(BATT_SID, 0x488e, &n0);
+		bool ok = !nami_pmic_read(BATT_SID, 0x480a, &f0) && !nami_pmic_read(BATT_SID, 0x488e, &n0);
 		for (unsigned i = 0; ok && i < 8; ++i) {
-			ok = !sweet_spmi_read(BATT_SID, 0x4888 + i, &b[i]);
+			ok = !nami_pmic_read(BATT_SID, 0x4888 + i, &b[i]);
 		}
-		if (!ok || sweet_spmi_read(BATT_SID, 0x480a, &f1)) {
+		if (!ok || nami_pmic_read(BATT_SID, 0x480a, &f1)) {
 			return false;
 		}
 		if (f0 != f1 || n0 != b[6]) {
@@ -415,12 +411,12 @@ NamiBattery::readSdamHealth(void)
 	uint8_t valid = 0, b[18], live[18];
 	for (unsigned i = 0; i < sizeof(live); ++i) {
 		live[i] = 0;
-		(void)sweet_spmi_read(BATT_SID, 0xb146 + i, &live[i]);
+		(void)nami_pmic_read(BATT_SID, 0xb146 + i, &live[i]);
 	}
 	fAndroidSig = sweetbatt::crc8(live, sizeof(live), 0xff);
 	valid = live[0];
 	for (unsigned i = 0; i < sizeof(b); ++i) {
-		if (sweet_spmi_read(BATT_SID, 0xb158 + i, &b[i])) {
+		if (nami_pmic_read(BATT_SID, 0xb158 + i, &b[i])) {
 			return;
 		}
 	}
@@ -470,7 +466,7 @@ NamiBattery::save(bool force)
 	sweetbatt::recordPack(&record, rec);
 	unsigned base = kSaveBase + (fSaveSeq & 1) * kSaveLen;
 	for (unsigned i = 0; i < kSaveLen; ++i) {
-		if (nami_spmi_write_quiet(BATT_SID, base + i, rec[i])) {
+		if (nami_pmic_write_quiet(BATT_SID, base + i, rec[i])) {
 			break;
 		}
 	}
@@ -498,7 +494,7 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 		uint8_t b[kSaveLen];
 		bool ok = true;
 		for (unsigned i = 0; i < kSaveLen; ++i) {
-			ok = ok && !sweet_spmi_read(BATT_SID, kSaveBase + slot * kSaveLen + i, &b[i]);
+			ok = ok && !nami_pmic_read(BATT_SID, kSaveBase + slot * kSaveLen + i, &b[i]);
 		}
 		/* the newer one: the sequence runs modulo 4 and the copies are one apart */
 		if (ok && sweetbatt::recordParse(b, now, &r) && (!have || ((r.seq - best.seq) & 3) == 1)) {
@@ -522,9 +518,9 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 	if (soc < 0) {
 		/* Android ran last: its value counts if it is fresh (0xb154..7: the same RTC) */
 		uint8_t a[2] = { 0, 0 }, t[4] = { 0, 0, 0, 0 };
-		bool ok = !sweet_spmi_read(BATT_SID, 0xb146, &a[0]) && !sweet_spmi_read(BATT_SID, 0xb147, &a[1]);
+		bool ok = !nami_pmic_read(BATT_SID, 0xb146, &a[0]) && !nami_pmic_read(BATT_SID, 0xb147, &a[1]);
 		for (unsigned i = 0; i < 4; ++i) {
-			ok = ok && !sweet_spmi_read(BATT_SID, 0xb154 + i, &t[i]);
+			ok = ok && !nami_pmic_read(BATT_SID, 0xb154 + i, &t[i]);
 		}
 		uint32_t then = t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
 		if (ok && a[0] == 1 && a[1] <= 100 && clock && then && now >= then && now - then < 1800) {
@@ -543,7 +539,7 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 		fGauge.set(volt, voltSigma);
 	}
 	fSeeded = true;
-	fFullCount = sweet_charger_full_count();
+	fFullCount = nami_charger_full_count();
 	IOLog("SWEET BATTERY: starts at %d.%02d%% +-%d.%02d%% from %s (record %d, %u s old; voltage says %d.%02d%% +-%d.%02d%% "
 	    "at %d mV %+d mA %d.%d C; %u mAh, %u cycles)\n", fGauge.soc() / 100, fGauge.soc() % 100, fGauge.sigma / 100,
 	    fGauge.sigma % 100, from, soc, age, volt / 100, volt % 100, voltSigma / 100, voltSigma % 100, ocvMv, ma,
@@ -556,17 +552,17 @@ NamiBattery::poll(void)
 	uint8_t type, sub, present, usb, path, charger, error, zone, icl;
 	uint16_t rawVoltage, rawCurrent;
 	bool valid = fReal &&
-	    !sweet_spmi_read(BATT_SID, 0x4804, &type) && type == 0x0d &&
-	    !sweet_spmi_read(BATT_SID, 0x4805, &sub) && sub == 4 &&
-	    !sweet_spmi_read(BATT_SID, 0x4808, &present) && (present & 1u) &&
+	    !nami_pmic_read(BATT_SID, 0x4804, &type) && type == 0x0d &&
+	    !nami_pmic_read(BATT_SID, 0x4805, &sub) && sub == 4 &&
+	    !nami_pmic_read(BATT_SID, 0x4808, &present) && (present & 1u) &&
 	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
 	    readWord(0x48c2, &rawCurrent) && rawCurrent != 0x8000 &&
-	    !sweet_spmi_read(BATT_SID, 0x1310, &usb) &&
-	    !sweet_spmi_read(BATT_SID, 0x110b, &path) &&
-	    !sweet_spmi_read(BATT_SID, 0x1006, &charger) &&
-	    !sweet_spmi_read(BATT_SID, 0x1007, &error) &&
-	    !sweet_spmi_read(BATT_SID, 0x1340, &icl) &&
-	    !sweet_spmi_read(BATT_SID, 0x100d, &zone);
+	    !nami_pmic_read(BATT_SID, 0x1310, &usb) &&
+	    !nami_pmic_read(BATT_SID, 0x110b, &path) &&
+	    !nami_pmic_read(BATT_SID, 0x1006, &charger) &&
+	    !nami_pmic_read(BATT_SID, 0x1007, &error) &&
+	    !nami_pmic_read(BATT_SID, 0x1340, &icl) &&
+	    !nami_pmic_read(BATT_SID, 0x100d, &zone);
 	int mv = valid ? (int)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
 	valid = valid && mv >= 2800 && mv <= 4600;
@@ -581,7 +577,7 @@ NamiBattery::poll(void)
 	bool capable = external && !suspended && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
 	bool terminated = external && !suspended && (charger & 7u) == 5 && !(error & 2u);
 	int c10;
-	if (sweet_battery_temperature(&c10) == 0) {
+	if (nami_battery_temperature(&c10) == 0) {
 		fTempC10 = c10;
 		fTempReal = true;
 	} else if (!fTempReal) {
@@ -635,7 +631,7 @@ NamiBattery::poll(void)
 
 	/* Capacity check, never used for the percentage. A cell that is still settling is no measure. */
 	bool good = fRestSec >= 1800 && voltSigma <= 160 && fPolar.mv(ma) <= 8;
-	uint32_t fulls = sweet_charger_full_count();
+	uint32_t fulls = nami_charger_full_count();
 	bool fullNow = fulls != fFullCount;
 	if (fAnchorSoc >= 0) {
 		fAnchorUah += (int64_t)ma * (int64_t)ms / 3600;
@@ -665,7 +661,7 @@ NamiBattery::poll(void)
 		fGauge.set(10000, 50);
 	}
 	fLastTime = now;
-	sweet_charger_set_soc(fGauge.soc());
+	nami_charger_set_soc(fGauge.soc());
 
 	/* Shown: 1 % per poll, except after a gap (sleep), and never against the current. */
 	fSoc = (fGauge.soc() + 50) / 100;
@@ -737,13 +733,13 @@ NamiBattery::start(IOService *provider)
 	}
 	int real = 0;
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
-	(void)nami_spmi_register_range(BATT_SID, 0x1000u, 0x17ffu, NAMI_SPMI_PERM_READ);
-	(void)nami_spmi_register_range(BATT_SID, 0x3100u, 0x31ffu, NAMI_SPMI_PERM_READ);
-	(void)nami_spmi_register_range(BATT_SID, 0x3142u, 0x3147u, NAMI_SPMI_PERM_WRITE_QUIET);
-	(void)nami_spmi_register_range(BATT_SID, 0x4800u, 0x48ffu, NAMI_SPMI_PERM_READ);
-	(void)nami_spmi_register_range(BATT_SID, 0xb100u, 0xb1ffu, NAMI_SPMI_PERM_READ);
-	(void)nami_spmi_register_range(BATT_SID, 0xb1a5u, 0xb1bbu, NAMI_SPMI_PERM_WRITE_QUIET);
-	fReal = real == 1 && sweet_spmi_init() == 0;
+	(void)nami_pmic_register_range(BATT_SID, 0x1000u, 0x17ffu, NAMI_PMIC_PERM_READ);
+	(void)nami_pmic_register_range(BATT_SID, 0x3100u, 0x31ffu, NAMI_PMIC_PERM_READ);
+	(void)nami_pmic_register_range(BATT_SID, 0x3142u, 0x3147u, NAMI_PMIC_PERM_WRITE_QUIET);
+	(void)nami_pmic_register_range(BATT_SID, 0x4800u, 0x48ffu, NAMI_PMIC_PERM_READ);
+	(void)nami_pmic_register_range(BATT_SID, 0xb100u, 0xb1ffu, NAMI_PMIC_PERM_READ);
+	(void)nami_pmic_register_range(BATT_SID, 0xb1a5u, 0xb1bbu, NAMI_PMIC_PERM_WRITE_QUIET);
+	fReal = real == 1 && nami_pmic_init() == 0;
 	int pack = 1;
 	(void)PE_parse_boot_argn("sweetbattpack", &pack, sizeof(pack));
 	if (fReal && pack) {
@@ -768,7 +764,7 @@ NamiBattery::start(IOService *provider)
 		}
 	}
 	sSweetBattery = this;
-	sweet_power_external_start();
+	nami_charger_external_start();
 	if (fPack) {
 		fPack->publishServices();
 	}

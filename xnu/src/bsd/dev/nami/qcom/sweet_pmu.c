@@ -27,6 +27,7 @@
 #include <machine/machine_routines.h>
 #include <arm/cpu_number.h>
 #include <libkern/libkern.h>
+#include "nami_kpi.h"
 
 #define PMU_NCPU        8u
 #define PMU_NEV         6u
@@ -59,7 +60,6 @@ volatile int sweet_pmu_on;                      /* 0, or SET | flags */
 static struct pmu_cpu pmu[PMU_NCPU];            /* each written only by its own CPU, interrupts off */
 static uint64_t pmu_t0;
 
-extern unsigned int cpu_broadcast_xcall_simple(boolean_t self_xcall, void (*func)(void *), void *parm);
 void sweet_pmu_switch(int old_pid);
 void sweet_pmu_idle(void);
 void sweet_pmu_resume(void);
@@ -204,7 +204,7 @@ sysctl_sweet_pmu SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_pmu_on, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_pmu_on, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -213,9 +213,9 @@ sysctl_sweet_pmu SYSCTL_HANDLER_ARGS
 	}
 	sweet_pmu_on = 0;
 	nami_pmu_set_active(0);
-	cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, NULL);
+	nami_kpi_cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, NULL);
 	if (value) {
-		cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, (void *)(intptr_t)value);
+		nami_kpi_cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, (void *)(intptr_t)value);
 		pmu_t0 = mach_absolute_time();
 		sweet_pmu_on = value;
 		nami_pmu_set_active(value);

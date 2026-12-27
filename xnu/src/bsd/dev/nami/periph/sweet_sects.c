@@ -46,13 +46,12 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_tlmm.h"
 #include "nami_geni.h"
+#include "nami_kpi.h"
 
 extern kern_return_t thread_terminate(thread_t);
 extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
 extern void sweet_hid_touch_at(int finger, int down, int x, int y, uint64_t stamp);
-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
-    integer_t priority, thread_t *new_thread);
 void sweet_sects_init(void);
 
 #define ST_PIN_SPI0     42u             /* EAST 42-45 = qup00 (function 1) */
@@ -676,7 +675,7 @@ sweet_sects_init(void)
 	}
 	printf("SWEET SECTS: sectouchx %#x\n", st_x);
 	kern_return_t kr = (st_x & STX_PRIO) ?
-	    kernel_thread_start_priority(st_thread, NULL, 92, &thread) :
+	    nami_kpi_kernel_thread_start_priority(st_thread, NULL, 92, &thread) :
 	    kernel_thread_start(st_thread, NULL, &thread);
 	if (kr == KERN_SUCCESS) {
 		thread_deallocate(thread);

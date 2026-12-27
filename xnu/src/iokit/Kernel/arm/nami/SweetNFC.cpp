@@ -28,9 +28,8 @@ extern "C" {
 #include <sys/errno.h>
 int SweetNFCPublish(bool on, const char *why);
 bool SweetNFCIs(const void *entry);
-int sweet_nfc_uc_call(uint32_t sel, uint32_t nin, uint64_t v);
-void sweet_nfc_uc_event(int open, uint32_t type);
 }
+#include "nami_nfc.h"
 
 class NamiStockholmNub : public IOService
 {
@@ -63,14 +62,14 @@ AppleStockholmControlUserClient::initWithTask(task_t owningTask, void *securityI
 		return false;
 	}
 	fType = type;
-	sweet_nfc_uc_event(1, type);
+	nami_nfc_uc_event(1, type);
 	return true;
 }
 
 IOReturn
 AppleStockholmControlUserClient::clientClose(void)
 {
-	sweet_nfc_uc_event(0, fType);
+	nami_nfc_uc_event(0, fType);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -80,7 +79,7 @@ AppleStockholmControlUserClient::externalMethod(uint32_t selector, IOExternalMet
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
 {
 	uint64_t v = (args->scalarInputCount && args->scalarInput) ? args->scalarInput[0] : 0;
-	int r = sweet_nfc_uc_call(selector, args->scalarInputCount, v);
+	int r = nami_nfc_uc_call(selector, args->scalarInputCount, v);
 
 	for (uint32_t i = 0; args->scalarOutput && i < args->scalarOutputCount; i++) {
 		args->scalarOutput[i] = 0;

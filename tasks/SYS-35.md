@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | SYS-35/claude |
 | Branch | `task/SYS-35` (worktree `~/wt27/SYS-35`) |
 | Priority | medium |
 | Value / complexity | 4/5 / 3/5 |
@@ -49,3 +49,5 @@ The FairPlayIOKit layout (`NamiFPKext.cpp`, `nami_fp_*.h`) and user-client struc
 installer.
 
 ## Result log
+
+- 2026-12-27 20:25 SYS-35/claude [r27-sys34-1 (049A751A)]: read cellular L1/L4/L5/L8, userland L11 (addresses and why of each patch). Host done on task/SYS-35 (cfd01651): tools/ios_profile.py finds all 21 24C69 sites with the addresses and words nami_abp.c had, 12/12 in 27.3.1 (24C101), and the 3 main-executable ones in 27.0 and 27.2; kernel takes them from /chosen/nami-ios; removed the dead cc_datacap patch. Kernel built, QEMU smoke PASS, layer-audit/tests ok, image r27-sys35-1 made. next: RAM boot when PWR-24 releases the phone, compare the patch list with the baseline

@@ -326,7 +326,15 @@ NamiPlatformExpert::start(IOService *provider)
 		IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 		if (chosen != NULL) {
 			if (chosen->getProperty("board-id") == NULL) {
-				uint32_t v = 0x06; /* D421AP */
+				uint32_t v = 0x06; /* D421AP default fallback */
+				IORegistryEntry *mp = IORegistryEntry::fromPath("/chosen/manifest-properties", gIODTPlane);
+				if (mp != NULL) {
+					OSData *bord = OSDynamicCast(OSData, mp->getProperty("BORD"));
+					if (bord != NULL && bord->getLength() >= sizeof(uint32_t)) {
+						memcpy(&v, bord->getBytesNoCopy(), sizeof(v));
+					}
+					mp->release();
+				}
 				OSData *d = OSData::withBytes(&v, sizeof(v));
 				if (d) { chosen->setProperty("board-id", d); d->release(); }
 			}

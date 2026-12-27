@@ -542,6 +542,98 @@ hm_shown(const char *name)
 	return strstr(args, "metal_apps=0") == NULL && hm_app();
 }
 
+static BOOL
+hm_cf_dict_u64(CFDictionaryRef dict, CFStringRef key, uint64_t *out)
+{
+	CFTypeRef val = CFDictionaryGetValue(dict, key);
+	if (val == NULL || CFGetTypeID(val) != CFNumberGetTypeID()) {
+		return NO;
+	}
+	int64_t s = 0;
+	if (!CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &s) || s < 0) {
+		return NO;
+	}
+	*out = (uint64_t)s;
+	return YES;
+}
+
+static BOOL
+hm_read_gpu_caps_from_service(io_service_t service, struct hm_gpu_caps *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (service == IO_OBJECT_NULL) {
+		return NO;
+	}
+	CFTypeRef prop = IORegistryEntryCreateCFProperty(service, CFSTR("NamiGPUCaps"), kCFAllocatorDefault, 0);
+	if (prop == NULL) {
+		return NO;
+	}
+	if (CFGetTypeID(prop) != CFDictionaryGetTypeID()) {
+		CFRelease(prop);
+		return NO;
+	}
+	CFDictionaryRef dict = (CFDictionaryRef)prop;
+	uint64_t v = 0;
+	if (hm_cf_dict_u64(dict, CFSTR("chip-id"), &v)) {
+		out->chip_id = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_CHIP_ID;
+	}
+	CFTypeRef nameVal = CFDictionaryGetValue(dict, CFSTR("gpu-name"));
+	if (nameVal != NULL && CFGetTypeID(nameVal) == CFStringGetTypeID() &&
+	    CFStringGetCString((CFStringRef)nameVal, out->gpu_name, (CFIndex)sizeof(out->gpu_name), kCFStringEncodingUTF8) &&
+	    out->gpu_name[0] != '\0') {
+		out->present_mask |= HM_GPU_FIELD_GPU_NAME;
+	}
+	if (hm_cf_dict_u64(dict, CFSTR("max-threads-per-threadgroup"), &v)) {
+		out->max_threads_per_threadgroup = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_MAX_THREADS;
+	}
+	if (hm_cf_dict_u64(dict, CFSTR("max-threadgroup-memory"), &v)) {
+		out->max_threadgroup_memory = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_MAX_TG_MEM;
+	}
+	if (hm_cf_dict_u64(dict, CFSTR("min-linear-texture-alignment"), &v)) {
+		out->min_linear_texture_alignment = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_MIN_LINEAR_ALIGN;
+	}
+	if (hm_cf_dict_u64(dict, CFSTR("sample-count-mask"), &v)) {
+		out->sample_count_mask = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_SAMPLE_MASK;
+	}
+	if (hm_cf_dict_u64(dict, CFSTR("max-buffer-length"), &v)) {
+		out->max_buffer_length = v;
+		out->present_mask |= HM_GPU_FIELD_MAX_BUF_LEN;
+	}
+	if (hm_cf_dict_u64(dict, CFSTR("hw-feature-flags"), &v)) {
+		out->feature_flags = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_HW_FLAGS;
+	}
+	if (hm_cf_dict_u64(dict, CFSTR("max-viewport-count"), &v)) {
+		out->max_viewport_count = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_MAX_VIEWPORTS;
+	}
+	CFRelease(prop);
+	return out->present_mask != 0u ? YES : NO;
+}
+
+static const struct hm_gpu_caps *
+hm_device_caps(NamiMetalDevice *dev)
+{
+	if (dev != nil) {
+		const struct hm_gpu_caps *c = [dev hakiosCaps];
+		if (c != NULL && c->feature_profile != 0u) {
+			return c;
+		}
+	}
+	static struct hm_gpu_caps fallback;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		struct hm_gpu_caps drv = hm_gpu_driver_caps();
+		hm_gpu_caps_intersect(NULL, &drv, &fallback);
+	});
+	return &fallback;
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	/* (hakios) Show Metal to backboardd, poster extensions, SBRendererService, HM_SERVICES and apps
@@ -758,9 +850,42 @@ hm_shown(const char *name)
 		[self release];
 		return nil;
 	}
-	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
-	 * The chip id is asked of the kernel (hakios-metal reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno (NamiMetal, chip %#llx)", (unsigned long long)hakios_metal_gpu_id(_gpu)];
+	/* SYS-18: read hardware capabilities from IOAcceleratorES (`NamiGPUCaps`) and intersect with
+	 * NamiMetal's compiled-in driver ceiling (`effective = hw_caps & drv_caps`). Missing keys or an
+	 * absent dictionary fall back conservatively so Pixel 5 stays byte-identical and unknown GPUs stay safe. */
+	{
+		struct hm_gpu_caps drv = hm_gpu_driver_caps();
+		_hasKernelCaps = hm_read_gpu_caps_from_service(_acceleratorService, &_hwCaps);
+		hm_gpu_caps_intersect(_hasKernelCaps ? &_hwCaps : NULL, &drv, &_caps);
+
+		const uint64_t chipId = _caps.chip_id != 0u ? (uint64_t)_caps.chip_id : (uint64_t)hakios_metal_gpu_id(_gpu);
+		const char *gpuName = _caps.gpu_name[0] != '\0' ? _caps.gpu_name : "Adreno";
+		_name = [[NSString alloc] initWithFormat:@"%s (NamiMetal, chip %#llx)", gpuName, (unsigned long long)chipId];
+
+		char hwFl[96], drvFl[96], effFl[96];
+		hm_gpu_caps_flags_str(_hasKernelCaps ? _hwCaps.feature_flags : 0u, hwFl, sizeof(hwFl));
+		hm_gpu_caps_flags_str(drv.feature_flags, drvFl, sizeof(drvFl));
+		hm_gpu_caps_flags_str(_caps.feature_flags, effFl, sizeof(effFl));
+		HM_ONCE("GPU caps (%s, %s): hw[flags=%#x(%s) tg=%u shmem=%u align=%u msaa=%#x buf=%lluMB vp=%u] & "
+			"drv[flags=%#x(%s)] -> effective[flags=%#x(%s) tg=%u shmem=%u align=%u msaa=%#x buf=%lluMB vp=%u fp=%u]\n",
+			[_name UTF8String], _hasKernelCaps ? "NamiGPUCaps" : "fallback",
+			_hasKernelCaps ? _hwCaps.feature_flags : 0u, hwFl,
+			_hasKernelCaps ? _hwCaps.max_threads_per_threadgroup : 0u,
+			_hasKernelCaps ? _hwCaps.max_threadgroup_memory : 0u,
+			_hasKernelCaps ? _hwCaps.min_linear_texture_alignment : 0u,
+			_hasKernelCaps ? _hwCaps.sample_count_mask : 0u,
+			(unsigned long long)(_hasKernelCaps ? (_hwCaps.max_buffer_length >> 20) : 0ull),
+			_hasKernelCaps ? _hwCaps.max_viewport_count : 0u,
+			drv.feature_flags, drvFl,
+			_caps.feature_flags, effFl,
+			_caps.max_threads_per_threadgroup,
+			_caps.max_threadgroup_memory,
+			_caps.min_linear_texture_alignment,
+			_caps.sample_count_mask,
+			(unsigned long long)(_caps.max_buffer_length >> 20),
+			_caps.max_viewport_count,
+			_caps.feature_profile);
+	}
 	{   /* (GPU-11, ref 46fdc91) immortal memory-pressure source: purge idle Volatile resources + trim BO caches/slabs */
 		static dispatch_once_t hmPressureOnce;
 		static dispatch_source_t hmPressureSrc;
@@ -863,6 +988,7 @@ hm_shown(const char *name)
 }
 
 - (hakios_metal_device *)hakiosDevice { return _gpu; }
+- (const struct hm_gpu_caps *)hakiosCaps { return &_caps; }
 
 /* The profile is what -[_MTLDevice initLimits] switches on: measured on the phone, 0, 1 and 4 to 9 fill the limits
  * table and 2, 3 and 10 to 12 abort inside Apple on _limits.maxColorAttachments > 0. 0 claims only Apple1 and Common1
@@ -872,13 +998,15 @@ hm_shown(const char *name)
  * Apple1, Apple2 and Common1 (measured: the line at the first queue), the least that MPS takes; the render test passes
  * as with 0, and SpringBoard then finishes its startup and stays up (logs/203759-run.log). What Apple2 promises beyond
  * Apple1 that is not served -- ASTC, say -- is refused where it is asked for, by name, as everything else is. */
-- (NSUInteger)featureProfile { return 1; }
+- (NSUInteger)featureProfile { return (NSUInteger)hm_device_caps(self)->feature_profile; }
 
-/* Not measured: nothing has asked the kernel what one allocation may be. It only has to be non-zero for initLimits
- * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */
-- (uint64_t)maxBufferLength { return 256ULL << 20; }
-- (NSUInteger)maxThreadgroupMemoryLength { return 32U * 1024U; }   /* (GPU-13) compute.hpp kMaxSharedBytes */
-- (BOOL)supportsSampleCount:(NSUInteger)sampleCount { return sampleCount == 1 || sampleCount == 2 || sampleCount == 4; }   /* (GPU-13) texture.cpp */
+/* Effective limits are the intersection of IOAcceleratorES `NamiGPUCaps` and NamiMetal's compiled-in ceiling. */
+- (uint64_t)maxBufferLength { return hm_device_caps(self)->max_buffer_length; }
+- (NSUInteger)maxThreadgroupMemoryLength { return (NSUInteger)hm_device_caps(self)->max_threadgroup_memory; }
+- (BOOL)supportsSampleCount:(NSUInteger)sampleCount
+{
+	return hm_gpu_caps_supports_sample_count(hm_device_caps(self), (unsigned)sampleCount) ? YES : NO;
+}
 
 /* profile 0's own maxVertexAmplificationCount is 1 */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
@@ -1048,26 +1176,37 @@ hm_print_callers(const char *what)
 	return ((BOOL (*)(struct objc_super *, SEL, MTLGPUFamily))objc_msgSendSuper)(&sup, _cmd, family);
 }
 
-/* (GPU-08) Non-uniform threadgroups */
-- (BOOL)supportsNonUniformThreadgroupSize { return hm_nonuniform_tg_on() ? YES : NO; }
+/* (GPU-08, SYS-18) Non-uniform threadgroups: intersected hw cap gated by HM_NONUNIFORM_TG env override */
+- (BOOL)supportsNonUniformThreadgroupSize
+{
+	return ((hm_device_caps(self)->feature_flags & HM_GPU_CAP_NONUNIFORM_TG) != 0u && hm_nonuniform_tg_on()) ? YES : NO;
+}
 
-/* (GPU-44) what a 3D engine (SceneKit, VFX, CoreRE, MetalKit) asks one by one and Apple's table answers NO to for profile 1. QuartzCore
- * and RenderBox ask none of them. Unaligned vertex fetch is not served, and stays the table's NO. */
-- (BOOL)supportsBaseVertexInstanceDrawing { return hm_3d_caps_on() ? YES : [super supportsBaseVertexInstanceDrawing]; }
-- (BOOL)supportsTextureSwizzle { return hm_3d_caps_on() ? YES : [super supportsTextureSwizzle]; }
-- (BOOL)supportsTextureCubeArray { return hm_3d_caps_on() ? YES : [super supportsTextureCubeArray]; }
-- (BOOL)supportsMSAADepthResolve { return hm_3d_caps_on() ? YES : [super supportsMSAADepthResolve]; }
-- (BOOL)supportsMSAAStencilResolve { return hm_3d_caps_on() ? YES : [super supportsMSAAStencilResolve]; }
-- (BOOL)supportsLayeredRendering { return hm_3d_caps_on() ? YES : [super supportsLayeredRendering]; }
-- (BOOL)supportsViewportAndScissorArray { return hm_3d_caps_on() ? YES : [super supportsViewportAndScissorArray]; }
-- (NSUInteger)maxViewportCount { return hm_3d_caps_on() ? 16 : [super maxViewportCount]; }
+/* (GPU-44, SYS-18) what a 3D engine (SceneKit, VFX, CoreRE, MetalKit) asks one by one and Apple's table answers NO to
+ * for profile 1. Intersected with NamiGPUCaps `HM_GPU_CAP_3D` and gated by HM_3D_CAPS env override. */
+static BOOL
+hm_device_3d_caps_on(NamiMetalDevice *self)
+{
+	return ((hm_device_caps(self)->feature_flags & HM_GPU_CAP_3D) != 0u && hm_3d_caps_on()) ? YES : NO;
+}
+- (BOOL)supportsBaseVertexInstanceDrawing { return hm_device_3d_caps_on(self) ? YES : [super supportsBaseVertexInstanceDrawing]; }
+- (BOOL)supportsTextureSwizzle { return hm_device_3d_caps_on(self) ? YES : [super supportsTextureSwizzle]; }
+- (BOOL)supportsTextureCubeArray { return hm_device_3d_caps_on(self) ? YES : [super supportsTextureCubeArray]; }
+- (BOOL)supportsMSAADepthResolve { return hm_device_3d_caps_on(self) ? YES : [super supportsMSAADepthResolve]; }
+- (BOOL)supportsMSAAStencilResolve { return hm_device_3d_caps_on(self) ? YES : [super supportsMSAAStencilResolve]; }
+- (BOOL)supportsLayeredRendering { return hm_device_3d_caps_on(self) ? YES : [super supportsLayeredRendering]; }
+- (BOOL)supportsViewportAndScissorArray { return hm_device_3d_caps_on(self) ? YES : [super supportsViewportAndScissorArray]; }
+- (NSUInteger)maxViewportCount { return hm_device_3d_caps_on(self) ? (NSUInteger)hm_device_caps(self)->max_viewport_count : [super maxViewportCount]; }
 
-/* (redfin hmv4, GPU-41, GPU-57, iOS 27) extended-range formats (550-555): CAMetalLayer checks supportsExtendedXR */
-- (BOOL)supportsExtendedXR { return hm_xr_ext_on() ? YES : NO; }
+/* (redfin hmv4, GPU-41, GPU-57, SYS-18, iOS 27) extended-range formats (550-555): intersected with HM_GPU_CAP_XR10 */
+- (BOOL)supportsExtendedXR
+{
+	return ((hm_device_caps(self)->feature_flags & HM_GPU_CAP_XR10) != 0u && hm_xr_ext_on()) ? YES : NO;
+}
 
 - (BOOL)supportsExtendedXR10Formats
 {
-	return (hm_xr10_on() || hm_xr10_allow_cametallayer()) ? YES : NO;
+	return ((hm_device_caps(self)->feature_flags & HM_GPU_CAP_XR10) != 0u && (hm_xr10_on() || hm_xr10_allow_cametallayer())) ? YES : NO;
 }
 
 - (uint64_t)registryID
@@ -1093,9 +1232,17 @@ hm_print_callers(const char *what)
 	return sysctlbyname("hw.memsize", &bytes, &size, NULL, 0) == 0 ? (NSUInteger)bytes : 0;
 }
 
-/* (upstream 4de967cd) linear texture over buffer alignment (64 bytes, Texture::overBuffer) */
-- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
-- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
+/* (upstream 4de967cd, SYS-18) linear texture over buffer alignment (max of hw requirement and Texture::overBuffer 64 B) */
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+	(void)format;
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+	(void)format;
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
 
 /* the GPU memory this device has allocated and not given back (hakios-metal counts every buffer it asks the kernel
  * for); Resident Evil 4 sizes what it keeps resident by it */
@@ -1104,9 +1251,13 @@ hm_print_callers(const char *what)
 	return _gpu != NULL ? (NSUInteger)hakios_metal_device_allocated_bytes(_gpu) : 0;
 }
 
-/* 1024 is the A6xx threadgroup limit and the NDRANGE fields' width (hakios-metal's compute::kMaxLocalThreads); each
- * dimension alone may be that large, the product may not, and the dispatch refuses one that is, by name */
-- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
+/* Effective threadgroup limit (min of hw NamiGPUCaps and compute::kMaxLocalThreads); each dimension alone may be that
+ * large, the product may not, and the dispatch refuses one that is, by name */
+- (MTLSize)maxThreadsPerThreadgroup
+{
+	const NSUInteger n = (NSUInteger)hm_device_caps(self)->max_threads_per_threadgroup;
+	return MTLSizeMake(n, n, n);
+}
 
 /* --- command queues --- */
 

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-19` (worktree `~/wt27/SYS-19`) |
 | Priority | tier 3 of 4 |
@@ -76,3 +76,4 @@ extensions (and let drivers probe their own `compatible` nodes directly).
   rather than calling `qcom/` by name from `core/`.
 
 ## Result log
+- 2026-12-27 11:51 SYS-19/antigravity [r27-sys17-1 (5C2A3C8F)]: Steps 1-3 complete on host (task/SYS-19 528ccf87; read learnings: kernel L1-L16, build L1-L12; host-only, Pixel 5 untouched). Split Qualcomm PDC IRQ domain, RPMh regulator naming, and SYS-11 board-schema resolvers out of core/nami_fdt.{c,h} into qcom/nami_qcom_fdt.c (gated by optional config_nami_drivers in bsd/conf/files), using runtime registration hooks (nami_fdt_register_{irq_domain,regulator_resolver,soc_resolver}) plus early linker-section auto-registration (NAMI_FDT_EARLY_RESOLVER in __DATA_CONST,__nami_fdt) so resolvers run in PE_init_platform(FALSE) before nami_board_init_dt() lookups. Verified (host): grep -i qcom core/nami_fdt.{c,h} = 0 (and 0 qcom strings in nami_fdt.o); python3 tools/test_nami_fdt.py -v 5/5 PASS in both generic mode (core/nami_fdt.c only) and Qualcomm mode (exact 122/135 = 72 PA + 24 IRQ + 26 stream parity on merged Pixel 5 DTB, 0 diffs); normal XNU build builds/xnu/task_SYS-19-528ccf8744 ok (27s, ISA ok, __nami_fdt 32B); NAMI_NO_DRIVERS=1 build builds/xnu/task_SYS-19-528ccf8744-nodrivers ok (24s, ISA ok, nami_qcom_fdt.o excluded, __nami_fdt 0B); layer-audit --check call:0 kpi:0 hw:5(0 new); xnu-diff-audit --check PASS. Next: awaiting Pixel 5 access for Step 4 RAM-boot verification (pack with post-SYS-13 NAMIFDT base, confirm nami.board.fdt_counts adt=135 fdt_resolved=122 diff=0, 5 min uptime).

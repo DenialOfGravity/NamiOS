@@ -1,9 +1,12 @@
 /*
- * PWR-21: host test of the redfin battery arithmetic (the same headers the kernel compiles).
- *   c++ -std=c++17 -Wall -Wextra -fsanitize=undefined -I xnu/src tools/tests/battery_model_test.cpp -o /tmp/t && /tmp/t
+ * PWR-21 / SYS-17: host test of the battery & charger arithmetic (the same headers the kernel compiles).
+ *   c++ -std=c++17 -Wall -Wextra -fsanitize=undefined -I xnu/src tools/tests/battery_model_test.cpp -o /tmp/t
+ *   /tmp/t [packed_battery_profile.bin]
+ * Or run via: python3 tools/tests/test_battery_profile.py
  */
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include "iokit/Kernel/arm/nami/SweetBatteryModel.h"
 #include "bsd/dev/nami/periph/sweet_charge_model.h"
@@ -54,18 +57,21 @@ policy(void)
 	sweet_chg_step s;
 	sweet_chg_reset(&s);
 	int t = 2500, mv = 3700;
+	const struct nami_battery_profile *prof = sweet_charge_profile();
 	for (int i = 0; i < 2000000; i++) {
 		if (rand() % 50 == 0) { t = rand() % 8000 - 1000; }
 		if (rand() % 20 == 0) { mv = 3000 + rand() % 1460; }
 		bool ok = rand() % 100 != 0;
-		sweet_chg_want w = sweet_chg_next(&s, ok, t, mv, rand() % 2500 - 300, rand() % 10 == 0, 2000);
-		CHECK(w.fv_mv <= 4450 && w.fv_mv >= 4200 && w.ma <= 2000, "%u %u", w.fv_mv, w.ma);
-		if (ok && (t < 0 || t >= 5500)) { CHECK(!w.enable, "%d", t); }
+		sweet_chg_want w = sweet_chg_next(&s, ok, t, mv, rand() % 2500 - 300, rand() % 10 == 0, prof->fcc_max_ma);
+		CHECK(w.fv_mv <= prof->fv_max_mv && w.fv_mv >= 4200 && w.ma <= prof->fcc_max_ma, "%u %u", w.fv_mv, w.ma);
+		if (ok && (t < prof->chg_temp_c10[0] || t >= prof->chg_temp_c10[prof->chg_rows])) { CHECK(!w.enable, "%d", t); }
 		if (ok && w.enable) {
 			int row = 0;
-			while (row < 5 && t >= sweet_chg_c10[row + 1]) { row++; }
+			while (row < (int)prof->chg_rows - 1 && t >= prof->chg_temp_c10[row + 1]) { row++; }
 			unsigned lim = 0;
-			for (int k = 0; k < 6; k++) { if (sweet_chg_mv[k] == w.fv_mv) { lim = sweet_chg_ma[row][k]; } }
+			for (int k = 0; k < (int)prof->chg_steps; k++) {
+				if (prof->chg_fv_mv[k] == w.fv_mv) { lim = prof->chg_cc_ma[row][k]; }
+			}
 			CHECK(w.ma <= lim, "t %d fv %u: %u > %u", t, w.fv_mv, w.ma, lim);
 		}
 		if (failures > 20) { return; }
@@ -304,22 +310,117 @@ record(void)
 	CHECK(!recordParse(zero, 5, &o), "empty");
 }
 
-int
-main(void)
+static void
+conservative(void)
 {
-	tables();
-	policy();
-	loaded();
-	empty();
-	recorded();
-	record();
-	cell("good", 0, 4148000 / 1000., 0, 1, 0, false);
-	cell("wrong seed (+20 %)", 2000, 4148, 0, 1, 0, false);
-	cell("wrong seed (-20 %)", -2000, 4148, 0, 1, 0, false);
-	cell("worn cell (3500 mAh)", 0, 3500, 0, 1, 0, false);
-	cell("curve +12 mV", 0, 4148, 12, 1, 0, false);
-	cell("resistance +25 %", 0, 4148, 0, 1.25, 0, false);
-	cell("offset 5 mA, reboot every 2 h", 0, 4148, 0, 1, 5, true);
+	/* Verify missing profile -> safe conservative defaults (never over-volt or fast-charge). */
+	setProfile(NULL);
+	sweet_charge_set_profile(NULL);
+	const struct nami_battery_profile *p = activeProfile();
+	CHECK(nami_battery_profile_valid(p), "conservative profile must be valid");
+	CHECK(designCapacityMah() == 3000u, "cap %u", designCapacityMah());
+	CHECK(p->fcc_max_ma == 500u && p->fcc_hot_ma == 500u && p->fv_max_mv == 4200u,
+	    "limits %u/%u/%u", p->fcc_max_ma, p->fcc_hot_ma, p->fv_max_mv);
+	CHECK(p->therm_n == 0u, "therm_n %u", p->therm_n);
+
+	int c10 = 0;
+	for (int mv = 0; mv <= 2000; mv += 100) {
+		CHECK(sweet_therm_c10(mv, &c10) == -1, "conservative therm must fail closed (%d mV)", mv);
+	}
+	for (int t = -500; t <= 6000; t += 500) {
+		CHECK(rbatMohm(t) > 0, "rbat %d", rbatMohm(t));
+		for (int c = 0; c < 2; c++) {
+			int last = -1;
+			for (int mv = 2800; mv <= 4500; mv += 5) {
+				int s = socFromOcv(mv, t, c);
+				CHECK(s >= last && s >= 0 && s <= 10000, "cons t %d mv %d: %d after %d", t, mv, s, last);
+				last = s;
+			}
+			CHECK(last == 10000, "cons top t %d", t);
+		}
+	}
+
+	srand(7);
+	sweet_chg_step st;
+	sweet_chg_reset(&st);
+	int t = 2500, mv = 3700;
+	for (int i = 0; i < 200000; i++) {
+		if (rand() % 50 == 0) { t = rand() % 8000 - 1000; }
+		if (rand() % 20 == 0) { mv = 3000 + rand() % 1500; }
+		bool ok = rand() % 10 != 0;
+		/* Even if caller passes a 2000 mA cap, conservative profile caps at 500 mA and 4200 mV. */
+		sweet_chg_want w = sweet_chg_next(&st, ok, t, mv, rand() % 1000 - 300, rand() % 10 == 0, 2000);
+		CHECK(w.fv_mv <= 4200u && w.ma <= 500u, "cons breach fv=%u ma=%u", w.fv_mv, w.ma);
+		if (ok && (t < 1000 || t >= 4000)) {
+			CHECK(!w.enable, "cons must disable outside 10..40C (t=%d)", t);
+		}
+		if (failures > 20) { return; }
+	}
+
+	/* Malformed profile must be rejected and fall back to conservative defaults. */
+	struct nami_battery_profile bad = *p;
+	bad.magic = 0xdeadbeefu;
+	CHECK(!nami_battery_profile_valid(&bad), "bad magic accepted");
+	setProfile(&bad);
+	sweet_charge_set_profile(&bad);
+	CHECK(activeProfile() == nami_battery_profile_conservative(), "bad magic did not fall back");
+
+	bad = *p;
+	bad.fv_max_mv = 5000u;
+	CHECK(!nami_battery_profile_valid(&bad), "unsafe fv_max accepted");
+	bad = *p;
+	bad.ocv_discharge_mv[5][0] = bad.ocv_discharge_mv[4][0] - 10u;
+	CHECK(!nami_battery_profile_valid(&bad), "non-monotonic OCV accepted");
+	printf("conservative fallback: cap=%umAh fcc=%umA fv=%umV ok\n",
+	    designCapacityMah(), p->fcc_max_ma, p->fv_max_mv);
+}
+
+int
+main(int argc, char **argv)
+{
+	struct nami_battery_profile loaded_prof = {};
+	bool have_profile = false;
+	if (argc >= 2) {
+		FILE *f = fopen(argv[1], "rb");
+		if (!f) {
+			fprintf(stderr, "cannot open profile: %s\n", argv[1]);
+			return 2;
+		}
+		size_t n = fread(&loaded_prof, 1, sizeof(loaded_prof), f);
+		int extra = fgetc(f);
+		fclose(f);
+		if (n != sizeof(loaded_prof) || extra != EOF) {
+			fprintf(stderr, "bad profile size: got %zu (expected %zu)\n", n, sizeof(loaded_prof));
+			return 2;
+		}
+		if (!nami_battery_profile_valid(&loaded_prof)) {
+			fprintf(stderr, "loaded profile failed validation\n");
+			return 2;
+		}
+		setProfile(&loaded_prof);
+		sweet_charge_set_profile(&loaded_prof);
+		have_profile = true;
+		printf("loaded profile: cap=%umAh fcc=%u/%umA fv=%umV ocv=%u therm=%u chg=%ux%u\n",
+		    designCapacityMah(), loaded_prof.fcc_max_ma, loaded_prof.fcc_hot_ma,
+		    loaded_prof.fv_max_mv, loaded_prof.ocv_rows, loaded_prof.therm_n,
+		    loaded_prof.chg_rows, loaded_prof.chg_steps);
+	}
+	if (have_profile) {
+		tables();
+		policy();
+		loaded();
+		empty();
+		recorded();
+		record();
+		cell("good", 0, 4148000 / 1000., 0, 1, 0, false);
+		cell("wrong seed (+20 %)", 2000, 4148, 0, 1, 0, false);
+		cell("wrong seed (-20 %)", -2000, 4148, 0, 1, 0, false);
+		cell("worn cell (3500 mAh)", 0, 3500, 0, 1, 0, false);
+		cell("curve +12 mV", 0, 4148, 12, 1, 0, false);
+		cell("resistance +25 %", 0, 4148, 0, 1.25, 0, false);
+		cell("offset 5 mA, reboot every 2 h", 0, 4148, 0, 1, 5, true);
+	}
+	conservative();
 	printf("%s\n", failures ? "FAILED" : "ok");
 	return failures != 0;
 }

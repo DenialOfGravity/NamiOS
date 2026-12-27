@@ -34,6 +34,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_bt.h"
+#include "nami_bt_vsc.h"
 #include "nami_geni.h"
 #include "nami_tlmm.h"
 
@@ -1345,22 +1346,12 @@ bt_trigger_recover_locked(const char *why)
 static void
 bt_fake_cc(uint16_t op, bool has_sub, uint8_t sub)
 {
-	uint8_t e[16];
-	memset(e, 0, sizeof(e));
-	e[0] = H4_EVT;
-	e[1] = EV_CMD_COMPLETE;
-	e[2] = 4;
-	e[3] = 1;
-	e[4] = (uint8_t)op;
-	e[5] = (uint8_t)(op >> 8);
-	e[6] = 0x00;
-	unsigned n = 7;
 	if (bt_compat_mode) {
-		e[2] = 13;
-		e[7] = has_sub ? sub : 0;
-		n = 16;
+		uint8_t e[NAMI_BT_VSC_EVT_MAX];
+		sweet_btbridge_to_host(e, nami_bt_vsc_success(e, op, 1, has_sub ? sub : 0));
+	} else {
+		bt_local_cc(op, 0x00);
 	}
-	sweet_btbridge_to_host(e, n);
 	bt.fake_cnt++;
 }
 
@@ -1818,16 +1809,8 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			 * bytes of stats payload; status=0x01 fails LE scan start (reason 701 -> exit 1),
 			 * and a short status=0x00 reply hits AssertFail bcm_vsc.c:1019.
 			 */
-			uint8_t e[3 + 4 + 0xd4];
-			memset(e, 0, sizeof(e));
-			e[0] = H4_EVT;
-			e[1] = EV_CMD_COMPLETE;
-			e[2] = 4 + 0xd4;
-			e[3] = 1;
-			e[4] = (uint8_t)op;
-			e[5] = (uint8_t)(op >> 8);
-			e[6] = 0x00;
-			sweet_btbridge_to_host(e, sizeof(e));
+			uint8_t e[NAMI_BT_VSC_EVT_MAX];
+			sweet_btbridge_to_host(e, nami_bt_vsc_success(e, op, 1, 0));
 			bt.fake_cnt++;
 			return;
 		}
@@ -2051,19 +2034,10 @@ bt_handle_ctrl_pkt(uint8_t type, const uint8_t *data, uint16_t len)
 		uint16_t op = le16(data + 3);
 		uint8_t st = data[5];
 		if (st == 0x01 || (st == 0x0c && le_disallowed_ok(op))) {
-			uint8_t e[64];
+			uint8_t e[NAMI_BT_VSC_EVT_MAX];
 			unsigned n;
 			if (st == 0x01) {
-				memset(e, 0, 16);
-				e[0] = H4_EVT;
-				e[1] = EV_CMD_COMPLETE;
-				e[2] = 13;
-				e[3] = data[2];
-				e[4] = data[3];
-				e[5] = data[4];
-				e[6] = 0;
-				e[7] = (op == lop && lhas) ? lsub : 0;
-				n = 16;
+				n = nami_bt_vsc_success(e, op, data[2], (op == lop && lhas) ? lsub : 0);
 			} else {
 				unsigned cp = MIN((unsigned)len, (unsigned)(sizeof(e) - 1));
 				e[0] = H4_EVT;

@@ -56,7 +56,8 @@ extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
 #define DWC3_IRQ_INTID  (32u + 240u)
 
-#define GCC_PA                          0x00100000
+#include <pexpert/arm64/nami_board.h>
+static uint64_t usb_dwc3_pa;
 #define GCC_SIZE                        0x00090000
 #define GCC_USB30_PRIM_BCR              0x0f000
 #define GCC_USB30_PRIM_GDSCR            0x0f004 /* bit 0: SW_COLLAPSE, bit 31: PWR_ON (lito) */
@@ -67,7 +68,6 @@ extern uint32_t sweet_pm_idle_flags;
 #define GCC_QUSB2PHY_PRIM_BCR           0x12000 /* lito HS femto PHY block reset (gcc-lito.c) */
 #define GCC_USB3_PHY_PRIM_BCR           0x50000 /* lito QMP SS PHY block reset */
 #define GCC_USB3_DP_PHY_PRIM_BCR        0x50008 /* lito QMP USB3-DP combo PHY global reset */
-#define QMP_PA                          0x088e8000
 #define QMP_SIZE                        0x00003000
 /* DWC3 stream ID in the apps SMMU: redfin DT iommus = <&apps_smmu 0xe0 0x0> (flame/sunfish 0x140) */
 #define USB_SID                 0xe0u
@@ -89,9 +89,7 @@ static const struct {
 	{ "clkref", 0x8c010 },
 };
 
-#define DWC3_PA                 0x0a600000
 #define DWC3_SIZE               0x0000d000
-#define QUSB2_PA                0x088e2000
 #define QUSB2_SIZE              0x00000400
 
 static uint32_t
@@ -215,7 +213,12 @@ sweet_usb_probe(void)
 	if (!enabled) {
 		return;
 	}
-	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
+	uint64_t gcc_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) || !nami_soc_pa(NAMI_PA_USB_DWC3, &usb_dwc3_pa)) {
+		printf("SWEET USB: missing gcc/usb_dwc3 board address, skipping\n");
+		return;
+	}
+	vm_offset_t gcc = ml_io_map((vm_offset_t)gcc_pa, GCC_SIZE);
 	if (gcc == 0) {
 		printf("SWEET USB: GCC map failed\n");
 		return;
@@ -237,7 +240,7 @@ sweet_usb_probe(void)
 	 */
 	bool untouched = false;
 	if (clocks_on && enabled >= 2) {
-		vm_offset_t regs = ml_io_map(DWC3_PA, DWC3_SIZE);
+		vm_offset_t regs = ml_io_map((vm_offset_t)usb_dwc3_pa, DWC3_SIZE);
 		untouched = regs != 0 && usb_rd(regs, 0xc400) == 0 && usb_rd(regs, 0xc404) == 0 && usb_rd(regs, 0xc708) == 0;
 	}
 	if ((enabled >= 3 || untouched) && clocks_on) {
@@ -267,7 +270,7 @@ sweet_usb_probe(void)
 		cold_boot = true;
 		ud_cold_boot = true;
 	}
-	vm_offset_t dwc = ml_io_map(DWC3_PA, DWC3_SIZE);
+	vm_offset_t dwc = ml_io_map((vm_offset_t)usb_dwc3_pa, DWC3_SIZE);
 	if (dwc == 0) {
 		printf("SWEET USB: DWC3 map failed\n");
 		return;
@@ -291,7 +294,11 @@ sweet_usb_probe(void)
 	if (1) {
 		return;
 	}
-	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
+	uint64_t qusb2_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_USB_QUSB2, &qusb2_pa)) {
+		return;
+	}
+	vm_offset_t phy = ml_io_map((vm_offset_t)qusb2_pa, QUSB2_SIZE);
 	if (phy == 0) {
 		return;
 	}
@@ -340,7 +347,7 @@ sweet_usb_probe(void)
  * session; Linux dwc3-qcom forces that in software when the charger
  * reports a cable (dwc3_qcom_vbus_override_enable).
  */
-#define QSCRATCH_PA             0x0a6f8800
+#define QSCRATCH_OFF            0xf8800ULL
 #define QSCRATCH_GENERAL_CFG    0x08
 #define   PIPE_UTMI_CLK_SEL     (1u << 0)
 #define   PIPE3_PHYSTATUS_SW    (1u << 3)
@@ -429,7 +436,7 @@ static struct {
 static inline void
 dwc_wr(uint32_t off, uint32_t v)
 {
-	sweet_mmio_enter("dwc_wr", (uint64_t)DWC3_PA + off);
+	sweet_mmio_enter("dwc_wr", usb_dwc3_pa + off);
 	*(volatile uint32_t *)(ud.dwc + off) = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	sweet_mmio_exit();
@@ -438,7 +445,7 @@ dwc_wr(uint32_t off, uint32_t v)
 static inline uint32_t
 dwc_rd(uint32_t off)
 {
-	sweet_mmio_enter("dwc_rd", (uint64_t)DWC3_PA + off);
+	sweet_mmio_enter("dwc_rd", usb_dwc3_pa + off);
 	uint32_t v = usb_rd(ud.dwc, off);
 	sweet_mmio_exit();
 	return v;
@@ -3078,14 +3085,18 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  * context bank: our tables identity-map the 2 MB block holding the DMA
  * buffers (below 4 GB, see sweetusbdma), as Normal non-cacheable.
  */
-#define AS_PA           NAMI_SOC_APPS_SMMU
 #define AS_SIZE         0x100000
 #define UD_PT_OFF       0x100000        /* page tables 1 MB above the DMA buffers */
 
 static int
 ud_smmu_setup(uint64_t dma_pa)
 {
-	vm_offset_t as = ml_io_map(AS_PA, AS_SIZE);
+	uint64_t as_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &as_pa)) {
+		printf("SWEET USB: missing apps_smmu board address\n");
+		return -1;
+	}
+	vm_offset_t as = ml_io_map((vm_offset_t)as_pa, AS_SIZE);
 	if (!as) {
 		return -1;
 	}
@@ -3237,7 +3248,7 @@ ud_smmu_setup(uint64_t dma_pa)
  */
 /* redfin (lito): the primary port's femto PHY is hsphy@88e3000; 0x088e2000 is the
  * EUD enable register there, never written. */
-#define HSPHY_PA        0x088e3000
+/* HS PHY register offsets (base from NAMI_PA_USB_HSPHY) */
 #define HP_UTMI_CTRL0   0x3c
 #define HP_UTMI_CTRL5   0x50
 #define HP_COMMON0      0x54
@@ -3271,7 +3282,12 @@ ud_hsphy_init(void)
 	int doinit = 1;
 	PE_parse_boot_argn("sweethsphy", &doinit, sizeof(doinit));
 	if (!ud.hsphy) {
-		ud.hsphy = ml_io_map(HSPHY_PA, 0x1000);
+		uint64_t hsphy_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_USB_HSPHY, &hsphy_pa)) {
+			printf("SWEET USB: missing usb_hsphy board address\n");
+			return;
+		}
+		ud.hsphy = ml_io_map((vm_offset_t)hsphy_pa, 0x1000);
 	}
 	vm_offset_t p = ud.hsphy;
 	if (!p) {
@@ -3309,7 +3325,7 @@ ud_hsphy_init(void)
  * qusb2_phy_init for qusb2_v2_phy_cfg: GCC_QUSB2PHY_PRIM_BCR pulse (clears what a warm reset leaves),
  * power down, the v2 table, power up, PLL ready check. Boot-arg sweetqusb=0: the old femto path.
  */
-#define GCC_QUSB2PHY_PRIM_BCR_PA        0x00126000
+#define GCC_QUSB2PHY_PRIM_BCR_OFF       0x26000ULL
 static const struct { uint16_t off; uint8_t val; } qusb2_v2_tbl[] = {
 	{ 0x004, 0x03 }, { 0x18c, 0x7c }, { 0x02c, 0x80 }, { 0x184, 0x0a }, { 0x0b4, 0x19 }, { 0x194, 0x40 },
 	{ 0x198, 0x20 }, { 0x214, 0x21 }, { 0x220, 0x00 }, { 0x224, 0x58 },
@@ -3327,8 +3343,12 @@ ud_qusb2_init(void)
 	if (!doinit) {
 		return 0;
 	}
-	vm_offset_t p = ml_io_map(QUSB2_PA, QUSB2_SIZE);
-	vm_offset_t bcr = ml_io_map(GCC_QUSB2PHY_PRIM_BCR_PA, 0x1000);
+	uint64_t qusb2_pa = 0, gcc_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_USB_QUSB2, &qusb2_pa) || !nami_soc_pa(NAMI_PA_GCC, &gcc_pa)) {
+		return 0;
+	}
+	vm_offset_t p = ml_io_map((vm_offset_t)qusb2_pa, QUSB2_SIZE);
+	vm_offset_t bcr = ml_io_map((vm_offset_t)(gcc_pa + GCC_QUSB2PHY_PRIM_BCR_OFF), 0x1000);
 	if (!p || !bcr) {
 		return 0;
 	}
@@ -3405,7 +3425,12 @@ ud_qmp_init(void)
 	usb_wr(ud_gcc_base, GCC_USB3_PRIM_PHY_PIPE_CBCR, usb_rd(ud_gcc_base, GCC_USB3_PRIM_PHY_PIPE_CBCR) | 1u);
 
 	if (!ud.qmp) {
-		ud.qmp = ml_io_map(QMP_PA, QMP_SIZE);
+		uint64_t qmp_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_USB_QMP, &qmp_pa)) {
+			printf("SWEET USB: missing usb_qmp board address\n");
+			return false;
+		}
+		ud.qmp = ml_io_map((vm_offset_t)qmp_pa, QMP_SIZE);
 	}
 	if (!ud.qmp) {
 		return false;
@@ -3490,7 +3515,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	thread_t thread;
 
 	ud.dwc = dwc;
-	ud.qs = ml_io_map(QSCRATCH_PA, 0x100);
+	ud.qs = ml_io_map((vm_offset_t)(usb_dwc3_pa + QSCRATCH_OFF), 0x100);
 	/*
 	 * flame: DMA buffers at a fixed physical address below 4 GB (RAM XNU
 	 * does not manage; ABL's own USB buffers were at 0xfd34c000), mapped

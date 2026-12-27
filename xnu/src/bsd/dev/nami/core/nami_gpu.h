@@ -18,6 +18,7 @@ extern "C" {
 #endif
 
 #define NAMI_GPU_SURFACE_OPS_ABI_VERSION 1u
+#define NAMI_GPU_PM_OPS_ABI_VERSION      1u
 #define NAMI_GPU_CAPS_ABI_VERSION        1u
 
 struct nami_gpu_surface_ops {
@@ -32,6 +33,21 @@ struct nami_gpu_surface_ops {
 extern const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 
 int nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops);
+
+/* Optional GPU power-management / thermal cap / DMA-pool free ops (SYS-34). */
+struct nami_gpu_pm_ops {
+	NAMI_ABI_HEADER;
+	void (*bus_pm_tick)(void);
+	void (*dcvs_boost)(int why);
+	int  (*level_cap)(unsigned max_lvl);
+	void (*pool_free)(uint64_t pa, uint64_t bytes);
+};
+
+int  nami_gpu_pm_register(const struct nami_gpu_pm_ops *ops);
+void nami_gpu_bus_pm_tick(void);
+void nami_gpu_dcvs_boost(int why);
+int  nami_gpu_level_cap(unsigned max_lvl);
+void nami_gpu_pool_free(uint64_t pa, uint64_t bytes);
 
 /*
  * Vendor-neutral hardware GPU capabilities (SYS-18).

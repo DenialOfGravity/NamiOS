@@ -583,8 +583,24 @@ sweet_fpc_wait_edge_kern(int ms)
 	return result;
 }
 
+#include <kern/startup.h>
 #include "nami_startup.h"
 #include "nami_touchid.h"
+
+static const struct nami_fpc_irq_ops sweet_fpc_irq_ops = {
+	NAMI_OPS_INIT(NAMI_FPC_IRQ_OPS_ABI_VERSION, struct nami_fpc_irq_ops),
+	.irq_count = sweet_fpc_irq_count_kern,
+	.level     = sweet_fpc_level_kern,
+	.wait      = sweet_fpc_wait_kern,
+	.wait_edge = sweet_fpc_wait_edge_kern,
+};
+
+static void
+sweet_fpc_register_early(void)
+{
+	nami_fpc_irq_register(&sweet_fpc_irq_ops);
+}
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_fpc_register_early);
 
 static void
 sweet_fpc_register_hooks(void)

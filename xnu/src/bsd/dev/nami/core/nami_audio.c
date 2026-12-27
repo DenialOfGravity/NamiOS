@@ -43,6 +43,7 @@ static void (*_Atomic sa_speaker_io_cb)(bool active);
 static int (*_Atomic sa_voice_route_cb)(int route);
 static const struct nami_mic_ops *_Atomic sa_mic_ops;
 static const struct nami_mic_codec_ops *_Atomic sa_mic_codec_ops;
+static const struct nami_amp_ops *_Atomic sa_amp_ops;
 
 void
 nami_audio_register_speaker_io(void (*fn)(bool active))
@@ -74,6 +75,108 @@ nami_audio_register_mic_codec(const struct nami_mic_codec_ops *ops)
 	}
 	os_atomic_store(&sa_mic_codec_ops, ops, release);
 	return 0;
+}
+
+int
+nami_audio_register_amp(const struct nami_amp_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_amp_ops", ops, NAMI_AMP_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	os_atomic_store(&sa_amp_ops, ops, release);
+	return 0;
+}
+
+bool
+nami_amp_prepare(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->prepare != NULL) ? ops->prepare() : false;
+}
+
+bool
+nami_amp_start(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->start != NULL) ? ops->start() : false;
+}
+
+void
+nami_amp_stop(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	if (ops != NULL && ops->stop != NULL) {
+		ops->stop();
+	}
+}
+
+bool
+nami_amp_volume(uint32_t below)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->volume != NULL) ? ops->volume(below) : false;
+}
+
+bool
+nami_amp_healthy(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->healthy != NULL) ? ops->healthy() : false;
+}
+
+bool
+nami_amp_ready(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->ready != NULL) ? ops->ready() : false;
+}
+
+void
+nami_amp_status(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	if (ops != NULL && ops->status != NULL) {
+		ops->status();
+	}
+}
+
+void
+nami_amp_reprobe(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	if (ops != NULL && ops->reprobe != NULL) {
+		ops->reprobe();
+	}
+}
+
+void
+nami_amp_select(uint32_t mask)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	if (ops != NULL && ops->select != NULL) {
+		ops->select(mask);
+	}
+}
+
+bool
+nami_amp_dsp_active(void)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->dsp_active != NULL) ? ops->dsp_active() : false;
+}
+
+int
+nami_amp_set_dsp(int on)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->set_dsp != NULL) ? ops->set_dsp(on) : ENODEV;
+}
+
+int
+nami_amp_pmic_gpio(unsigned sid, unsigned peripheral, int high)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->pmic_gpio != NULL) ? ops->pmic_gpio(sid, peripheral, high) : ENODEV;
 }
 
 const struct nami_mic_codec_ops *

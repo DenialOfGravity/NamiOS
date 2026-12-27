@@ -633,6 +633,101 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                 text_va, text_sz = parsed["entries"][1]["text_rx"]
                 self.assertTrue(text_va <= ctor_va < text_va + text_sz)
 
+    def test_granular_redfin_kexts_subsets_and_zero_qcom_to_periph(self):
+        """SYS-34: Verify redfin's 15 granular kexts: 0 qcom->periph imports, minimal/UI subsets, and full prelink."""
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not DEFAULT_NODRIVERS_KERNEL.is_file():
+            self.skipTest("NAMI_NO_DRIVERS=1 base kernel not built locally")
+        xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4] / "build"
+        if not xnu_build.is_dir():
+            self.skipTest("NAMI_NO_DRIVERS=1 build headers not present")
+
+        # Skip if the local NAMI_NO_DRIVERS kernel predates SYS-34 core ops exports.
+        ksyms = nkl.read_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_audio_register_amp" not in ksyms:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
+
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sys34-") as td:
+            out_dir = Path(td)
+            summary = bdk.build_device_kexts(
+                "redfin",
+                out_dir,
+                kernel_path=DEFAULT_NODRIVERS_KERNEL,
+                xnu_build_dir=xnu_build,
+                repo_root=REPO_ROOT,
+                verify_sync=True,
+            )
+            kext_map = {Path(p).stem: Path(p) for p in summary["kexts"]}
+            # Must have at least the 7 Qcom* + 8 Nami* hardware kexts (17 once SYS-33 merges)
+            qcom_names = [n for n in kext_map if n.startswith("Qcom")]
+            periph_names = [
+                n for n in kext_map
+                if n.startswith("Nami") and n not in ("NamiCoreCrypto", "NamiAMFI")
+            ]
+            self.assertEqual(len(qcom_names), 7, f"expected 7 Qcom* kexts, got {qcom_names}")
+            self.assertEqual(len(periph_names), 8, f"expected 8 Nami* peripheral kexts, got {periph_names}")
+
+            # (a) Minimal QcomSoC-only prelink -> 0 unresolved symbols, 0 peer imports
+            _, soc_info = nkl.prelink_kexts(
+                DEFAULT_NODRIVERS_KERNEL,
+                [kext_map["QcomSoC"]],
+                base_va=0xFFFFFE0008000000,
+            )
+            self.assertEqual(soc_info["count"], 1)
+            self.assertEqual(soc_info["kexts"][0]["peer_imports"], 0)
+
+            # (b) UI-only subset -> 0 unresolved symbols
+            ui_subset = [
+                kext_map["QcomSoC"],
+                kext_map["QcomAdrenoA6xx"],
+                kext_map["QcomDisplayMDSS"],
+                kext_map["NamiPanelS6E3HC2"],
+            ]
+            _, ui_info = nkl.prelink_kexts(
+                DEFAULT_NODRIVERS_KERNEL,
+                ui_subset,
+                base_va=0xFFFFFE0008000000,
+            )
+            self.assertEqual(ui_info["count"], 4)
+
+            # (c) Zero qcom -> periph direct symbol imports (and zero periph -> periph)
+            periph_defs: dict[str, str] = {}
+            for pname in periph_names:
+                pk = nkl.parse_kext(kext_map[pname])
+                for s in pk.symbols:
+                    if (s.n_type & nkl.N_EXT) and (s.n_type & nkl.N_TYPE) == nkl.N_SECT:
+                        periph_defs[s.name] = pname
+
+            qcom_to_periph: list[tuple[str, str, str]] = []
+            for qname in qcom_names:
+                qk = nkl.parse_kext(kext_map[qname])
+                for s in qk.symbols:
+                    if (s.n_type & nkl.N_TYPE) == nkl.N_UNDF and s.name in periph_defs:
+                        qcom_to_periph.append((qname, periph_defs[s.name], s.name))
+            self.assertEqual(
+                qcom_to_periph,
+                [],
+                f"found forbidden qcom -> periph direct symbol imports: {qcom_to_periph}",
+            )
+
+            # Also verify every individual peripheral IC kext prelinks cleanly with QcomSoC alone
+            for pname in periph_names:
+                pair = [kext_map["QcomSoC"], kext_map[pname]]
+                _, pinfo = nkl.prelink_kexts(
+                    DEFAULT_NODRIVERS_KERNEL,
+                    pair,
+                    base_va=0xFFFFFE0008000000,
+                )
+                self.assertEqual(pinfo["count"], 2)
+
+            # (d) Full pack already verified by build_device_kexts above
+            self.assertIsNotNone(summary["prelink_check"])
+            self.assertEqual(summary["prelink_check"]["count"], len(kext_map))
+
 
 if __name__ == "__main__":
     unittest.main()

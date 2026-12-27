@@ -1725,6 +1725,10 @@ static const struct nami_charger_ops sweet_charger_ops = {
 	.set_soc        = sweet_charger_set_soc,
 	.full_count     = sweet_charger_full_count,
 	.external_start = sweet_power_external_start,
+	.tick           = sweet_charger_tick,
+	.bcl_tick       = sweet_bcl_tick,
+	.dump           = sweet_charger_dump,
+	.apsd           = sweet_charger_apsd,
 };
 
 static void

@@ -10,6 +10,7 @@
 
 static const struct nami_fpcd_ops *_Atomic nami_fpcd_cur;
 static const struct nami_qsee_fs_ops *_Atomic nami_qsee_fs_cur;
+static const struct nami_fpc_irq_ops *_Atomic nami_fpc_irq_cur;
 static int (*_Atomic nami_rpmb_kset_cb)(int value);
 static int (*_Atomic nami_fpc_kset_cb)(int value);
 
@@ -30,6 +31,16 @@ nami_qsee_fs_register(const struct nami_qsee_fs_ops *ops)
 		return EINVAL;
 	}
 	os_atomic_store(&nami_qsee_fs_cur, ops, release);
+	return 0;
+}
+
+int
+nami_fpc_irq_register(const struct nami_fpc_irq_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_fpc_irq_ops", ops, NAMI_FPC_IRQ_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	os_atomic_store(&nami_fpc_irq_cur, ops, release);
 	return 0;
 }
 
@@ -93,6 +104,34 @@ nami_touchid_fpc_kset(int value)
 {
 	int (*fn)(int) = os_atomic_load(&nami_fpc_kset_cb, acquire);
 	return fn != NULL ? fn(value) : ENODEV;
+}
+
+uint32_t
+nami_fpc_irq_count(void)
+{
+	const struct nami_fpc_irq_ops *ops = os_atomic_load(&nami_fpc_irq_cur, acquire);
+	return (ops != NULL && ops->irq_count != NULL) ? ops->irq_count() : 0u;
+}
+
+int
+nami_fpc_level(void)
+{
+	const struct nami_fpc_irq_ops *ops = os_atomic_load(&nami_fpc_irq_cur, acquire);
+	return (ops != NULL && ops->level != NULL) ? ops->level() : 0;
+}
+
+int
+nami_fpc_wait(int ms)
+{
+	const struct nami_fpc_irq_ops *ops = os_atomic_load(&nami_fpc_irq_cur, acquire);
+	return (ops != NULL && ops->wait != NULL) ? ops->wait(ms) : -1;
+}
+
+int
+nami_fpc_wait_edge(int ms)
+{
+	const struct nami_fpc_irq_ops *ops = os_atomic_load(&nami_fpc_irq_cur, acquire);
+	return (ops != NULL && ops->wait_edge != NULL) ? ops->wait_edge(ms) : -1;
 }
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

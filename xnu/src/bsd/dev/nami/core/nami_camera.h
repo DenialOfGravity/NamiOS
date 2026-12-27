@@ -242,6 +242,7 @@ struct nami_camera_control {
 
 #define NAMI_CAMERA_OPS_ABI_VERSION     1u
 #define NAMI_CAMERA_ISP_OPS_ABI_VERSION 1u
+#define NAMI_TORCH_OPS_ABI_VERSION      1u
 
 struct nami_camera_ops {
 	NAMI_ABI_HEADER;
@@ -275,6 +276,13 @@ struct nami_camera_isp_ops {
 	int  (*get_status)(void *ctx, char *buf, size_t len);
 };
 
+/* Optional camera flash/torch LED ops (periph/nami_torch.c -> qcom/nami_cam.c via core; SYS-34). */
+struct nami_torch_ops {
+	NAMI_ABI_HEADER;
+	int  (*flash)(unsigned ma, unsigned *ms, bool pre);
+	void (*flash_off)(void);
+};
+
 /* --- Registration --- */
 int         nami_camera_register_ops(const struct nami_camera_ops *ops, void *ctx);
 void        nami_camera_unregister_ops(const struct nami_camera_ops *ops);
@@ -284,6 +292,10 @@ const char *nami_camera_driver_name(void);
 int         nami_camera_register_isp(const struct nami_camera_isp_ops *ops, void *ctx);
 void        nami_camera_unregister_isp(const struct nami_camera_isp_ops *ops);
 const char *nami_camera_isp_name(void);
+
+int         nami_torch_register(const struct nami_torch_ops *ops);
+int         nami_torch_flash(unsigned ma, unsigned *ms, bool pre);
+void        nami_torch_flash_off(void);
 
 /* --- Core -> camera backend dispatch (fail-closed ENODEV when unattached) --- */
 int  nami_camera_enumerate(struct nami_camera_sensor_info *out, uint32_t max_count, uint32_t *count_out);

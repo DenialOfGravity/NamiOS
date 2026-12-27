@@ -12,6 +12,7 @@
 #include "nami_gpu.h"
 
 const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
+static const struct nami_gpu_pm_ops *nami_gpu_pm_ops_ptr;
 
 int
 nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
@@ -21,6 +22,50 @@ nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
 	}
 	__atomic_store_n(&nami_gpu_surf_ops_ptr, ops, __ATOMIC_RELEASE);
 	return 0;
+}
+
+int
+nami_gpu_pm_register(const struct nami_gpu_pm_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_gpu_pm_ops", ops, NAMI_GPU_PM_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&nami_gpu_pm_ops_ptr, ops, __ATOMIC_RELEASE);
+	return 0;
+}
+
+void
+nami_gpu_bus_pm_tick(void)
+{
+	const struct nami_gpu_pm_ops *ops = __atomic_load_n(&nami_gpu_pm_ops_ptr, __ATOMIC_ACQUIRE);
+	if (ops != NULL && ops->bus_pm_tick != NULL) {
+		ops->bus_pm_tick();
+	}
+}
+
+void
+nami_gpu_dcvs_boost(int why)
+{
+	const struct nami_gpu_pm_ops *ops = __atomic_load_n(&nami_gpu_pm_ops_ptr, __ATOMIC_ACQUIRE);
+	if (ops != NULL && ops->dcvs_boost != NULL) {
+		ops->dcvs_boost(why);
+	}
+}
+
+int
+nami_gpu_level_cap(unsigned max_lvl)
+{
+	const struct nami_gpu_pm_ops *ops = __atomic_load_n(&nami_gpu_pm_ops_ptr, __ATOMIC_ACQUIRE);
+	return (ops != NULL && ops->level_cap != NULL) ? ops->level_cap(max_lvl) : ENODEV;
+}
+
+void
+nami_gpu_pool_free(uint64_t pa, uint64_t bytes)
+{
+	const struct nami_gpu_pm_ops *ops = __atomic_load_n(&nami_gpu_pm_ops_ptr, __ATOMIC_ACQUIRE);
+	if (ops != NULL && ops->pool_free != NULL) {
+		ops->pool_free(pa, bytes);
+	}
 }
 
 LCK_GRP_DECLARE(nami_gpu_caps_lck_grp, "nami_gpu_caps");

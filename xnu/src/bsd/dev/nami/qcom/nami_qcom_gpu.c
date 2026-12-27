@@ -4910,10 +4910,19 @@ static const struct nami_gpu_surface_ops sweet_gpu_surf_ops = {
 	.prewake       = sweet_gpu_prewake,
 };
 
+static const struct nami_gpu_pm_ops sweet_gpu_pm_ops = {
+	NAMI_OPS_INIT(NAMI_GPU_PM_OPS_ABI_VERSION, struct nami_gpu_pm_ops),
+	.bus_pm_tick = sweet_gpu_bus_pm_tick,
+	.dcvs_boost  = sweet_gpu_dcvs_boost,
+	.level_cap   = sweet_gpu_level_cap,
+	.pool_free   = sweet_gpu_pool_free,
+};
+
 static void
 sweet_gpu_startup(void)
 {
 	nami_gpu_surface_register(&sweet_gpu_surf_ops);
+	nami_gpu_pm_register(&sweet_gpu_pm_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_p_cmd("gpuirq", sweet_gpu_irq_cmd);
 #endif

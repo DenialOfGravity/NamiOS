@@ -151,10 +151,10 @@ void sweet_qmux_server_gone(uint32_t node, uint32_t port);
 void sweet_qmux_qrtr(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
 int sweet_qmux_stats(char *buf, size_t len);
 
-/* sweet_wlan.c (1308: kernel WCN3990 Wi-Fi driver) */
+/* sweet_wlan.c (1308: kernel WCN3990 Wi-Fi driver; optional callback hook for QcomModemIPA, SYS-34) */
 void sweet_wlan_init(void);
-void sweet_wlan_wake(void);
-void sweet_wlan_qrtr_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
+void sbb_register_wlan_qrtr(void (*enqueue_fn)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n),
+    void (*wake_fn)(void));
 bool sbb_srv_lookup(uint32_t svc, uint32_t *node_out, uint32_t *port_out);
 
 /* sweet_abp.c */

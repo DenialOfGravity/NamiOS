@@ -66,4 +66,40 @@ nami_charger_external_start(void)
 	}
 }
 
+void
+nami_charger_tick(void)
+{
+	const struct nami_charger_ops *ops = os_atomic_load(&nami_charger_cur, acquire);
+	if (ops != NULL && ops->tick != NULL) {
+		ops->tick();
+	}
+}
+
+void
+nami_bcl_tick(void)
+{
+	const struct nami_charger_ops *ops = os_atomic_load(&nami_charger_cur, acquire);
+	if (ops != NULL && ops->bcl_tick != NULL) {
+		ops->bcl_tick();
+	}
+}
+
+void
+nami_charger_dump(void)
+{
+	const struct nami_charger_ops *ops = os_atomic_load(&nami_charger_cur, acquire);
+	if (ops != NULL && ops->dump != NULL) {
+		ops->dump();
+	}
+}
+
+void
+nami_charger_apsd(void)
+{
+	const struct nami_charger_ops *ops = os_atomic_load(&nami_charger_cur, acquire);
+	if (ops != NULL && ops->apsd != NULL) {
+		ops->apsd();
+	}
+}
+
 #endif /* ARM64_BOARD_CONFIG_NAMI */

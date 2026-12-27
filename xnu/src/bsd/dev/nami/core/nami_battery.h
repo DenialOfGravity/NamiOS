@@ -23,6 +23,10 @@ struct nami_charger_ops {
 	void     (*set_soc)(int centi_percent);
 	uint32_t (*full_count)(void);
 	void     (*external_start)(void);
+	void     (*tick)(void);
+	void     (*bcl_tick)(void);
+	void     (*dump)(void);
+	void     (*apsd)(void);
 };
 
 int      nami_charger_register(const struct nami_charger_ops *ops);
@@ -31,6 +35,10 @@ int      nami_battery_temperature(int *c10);
 void     nami_charger_set_soc(int centi_percent);
 uint32_t nami_charger_full_count(void);
 void     nami_charger_external_start(void);
+void     nami_charger_tick(void);
+void     nami_bcl_tick(void);
+void     nami_charger_dump(void);
+void     nami_charger_apsd(void);
 
 #ifdef __cplusplus
 }

@@ -64,6 +64,7 @@ def build_device_kexts(
     xnu_build_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
     verify_sync: bool = True,
+    only: list[str] | None = None,
     jobs: int = 0,
     verbose: bool = False,
 ) -> dict:
@@ -91,6 +92,14 @@ def build_device_kexts(
                 f"{manifest_path} out of sync with config_nami_drivers: "
                 f"missing={missing} extra={extra}"
             )
+
+    if only:
+        want = set(only)
+        known = {kd["name"] for kd in kext_defs}
+        unknown = sorted(want - known)
+        if unknown:
+            raise RuntimeError(f"unknown kext name(s) in --only: {unknown} (known: {sorted(known)})")
+        kext_defs = [kd for kd in kext_defs if kd["name"] in want]
 
     out_dir.mkdir(parents=True, exist_ok=True)
     built_paths: list[Path] = []
@@ -147,6 +156,7 @@ def build_device_kexts(
         "manifest": str(manifest_path),
         "elapsed_s": round(time.monotonic() - t0, 2),
         "kexts": [str(p) for p in built_paths],
+        "depends": {kd["name"]: list(kd.get("depends", [])) for kd in kext_defs},
         "kernel_verified": str(kpath) if kpath else None,
         "prelink_check": link_info,
     }
@@ -161,9 +171,12 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=None, help="NAMI_NO_DRIVERS=1 base kernel for strict check")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS")
     ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_drivers")
+    ap.add_argument("--only", default="", help="comma-separated subset of [[kext]] names to build & verify")
     ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel compile workers (0 = auto)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+
+    only_list = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
 
     try:
         build_device_kexts(
@@ -172,6 +185,7 @@ def main() -> int:
             kernel_path=args.kernel.expanduser().resolve() if args.kernel else None,
             xnu_build_dir=args.xnu_build_dir.expanduser().resolve() if args.xnu_build_dir else None,
             verify_sync=not args.no_sync_check,
+            only=only_list,
             jobs=args.jobs,
             verbose=args.verbose,
         )

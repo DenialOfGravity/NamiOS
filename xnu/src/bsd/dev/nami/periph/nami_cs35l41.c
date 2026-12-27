@@ -41,7 +41,10 @@
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
 
+#include <kern/startup.h>
+#include "nami_audio.h"
 #include "nami_fdt.h"
+#include "nami_fw.h"
 #include "nami_tlmm.h"
 #include "nami_geni.h"
 
@@ -731,12 +734,12 @@ halo_load(struct amp *a)
 	unsigned n_algs = 0;
 	int err = 0;
 
-	wmfw = redwood_adsp_fw_file(wmfw_name, &wmfw_sz);
+	wmfw = nami_fw_read_file(wmfw_name, &wmfw_sz);
 	if (wmfw == NULL || wmfw_sz < 48 || memcmp(wmfw, "WMFW", 4) != 0) {
 		SAY("%s: Halo fw %s missing or invalid (%llu B): staying in ASP bypass\n", a->name, wmfw_name, wmfw_sz);
 		goto fail;
 	}
-	bin = redwood_adsp_fw_file(bin_name, &bin_sz);
+	bin = nami_fw_read_file(bin_name, &bin_sz);
 	if (bin == NULL || bin_sz < 36 || memcmp(bin, "WMDR", 4) != 0) {
 		SAY("%s: Halo tuning %s missing or invalid (%llu B): staying in ASP bypass\n", a->name, bin_name, bin_sz);
 		goto fail;
@@ -847,7 +850,7 @@ halo_load(struct amp *a)
 	/* 3b. Inject per-unit factory calibration from /private/var/local/fw/cs35l41-audio.cal (2 x 24 B from persist) */
 	if (a->cspl_xm != 0) {
 		uint64_t cal_sz = 0;
-		const uint8_t *cal = redwood_adsp_fw_file("cs35l41-audio.cal", &cal_sz);
+		const uint8_t *cal = nami_fw_read_file("cs35l41-audio.cal", &cal_sz);
 
 		if (cal != NULL && cal_sz >= 48) {
 			const uint8_t *e = cal + (a->is_left ? 0 : 24);
@@ -862,7 +865,7 @@ halo_load(struct amp *a)
 			}
 		}
 		if (cal != NULL) {
-			redwood_adsp_fw_free(cal, cal_sz);
+			nami_fw_free_file(cal, cal_sz);
 		}
 	}
 	/* 4. Apply CS35L41 FS errata (DSP1 RX/TX rates = 1), lock MPU, and route ASP + IV/VP/VBST/TEMP -> DSP1 -> DAC */
@@ -882,15 +885,15 @@ halo_load(struct amp *a)
 	a->dsp_running = false;
 	SAY("%s: Halo DSP loaded (%s + %s: fw %#x v%u.%u.%u, %u algs, %u coeff blks, DAC<-DSP1TX1)\n", a->name, wmfw_name, bin_name,
 	    fw_id, (fw_ver >> 16) & 0xff, (fw_ver >> 8) & 0xff, fw_ver & 0xff, alg_cnt, cblks);
-	redwood_adsp_fw_free(wmfw, wmfw_sz);
-	redwood_adsp_fw_free(bin, bin_sz);
+	nami_fw_free_file(wmfw, wmfw_sz);
+	nami_fw_free_file(bin, bin_sz);
 	return true;
 fail:
 	if (wmfw != NULL) {
-		redwood_adsp_fw_free(wmfw, wmfw_sz);
+		nami_fw_free_file(wmfw, wmfw_sz);
 	}
 	if (bin != NULL) {
-		redwood_adsp_fw_free(bin, bin_sz);
+		nami_fw_free_file(bin, bin_sz);
 	}
 	a->dsp_loaded = false;
 	a->dsp_running = false;
@@ -1570,4 +1573,27 @@ sysctl_sweet_amp_top_gain SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_audio, OID_AUTO, amp_top_gain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_amp_top_gain, "I",
     "CS35L41 0x40 (top) ASP bypass analog PCM gain (0..20, 1 dB steps, default 5)");
+
+static const struct nami_amp_ops cs35l41_amp_ops = {
+	NAMI_OPS_INIT(NAMI_AMP_OPS_ABI_VERSION, struct nami_amp_ops),
+	.prepare    = sweet_amp_prepare,
+	.start      = sweet_amp_start,
+	.stop       = sweet_amp_stop,
+	.volume     = sweet_amp_volume,
+	.healthy    = sweet_amp_healthy,
+	.ready      = sweet_amp_ready,
+	.status     = sweet_amp_status,
+	.reprobe    = sweet_amp_reprobe,
+	.select     = sweet_amp_select,
+	.dsp_active = sweet_amp_dsp_active,
+	.set_dsp    = sweet_amp_set_dsp,
+	.pmic_gpio  = sweet_audio_pmic_gpio,
+};
+
+static void
+cs35l41_register_early(void)
+{
+	nami_audio_register_amp(&cs35l41_amp_ops);
+}
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, cs35l41_register_early);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

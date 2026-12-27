@@ -52,6 +52,8 @@
 #include "nami_fdt.h"
 #include "nami_cpufreq.h"
 #include "nami_spmi.h"
+#include "nami_battery.h"
+#include "nami_gpu.h"
 #include "nami_stall.h"    /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -62,11 +64,6 @@ extern void sweet_cpufreq_table_log(unsigned dom);
 extern int sweet_cpufreq_gov(int on, unsigned period_ms);
 extern void sweet_cpufreq_manual(unsigned dom);
 extern int sweet_cpufreq_cap(unsigned dom, uint32_t max_khz);
-extern int sweet_gpu_level_cap(unsigned max_lvl);
-extern void sweet_charger_tick(void);
-extern void sweet_bcl_tick(void);
-extern void sweet_charger_dump(void);
-extern void sweet_charger_apsd(void);
 void sweet_power_cmd(const char *s, const char *end);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -326,7 +323,7 @@ ts_apply_level(int level, int hot)
 		}
 	}
 	if (ts_tcap & 2) {
-		int rc = sweet_gpu_level_cap(ts_levels[level].gpu);
+		int rc = nami_gpu_level_cap(ts_levels[level].gpu);
 		if (rc) {
 			printf("SWEET THERMAL: gpu cap %u -> %d\n", ts_levels[level].gpu, rc);
 		}
@@ -369,7 +366,7 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 		lck_mtx_unlock(&ts_lock);
 		/* KRN-18: run PM7250B BCL brownout polling at 1 s cadence independently of charger/boot-dump gates */
 		SWEET_WHERE(SWEET_STALL_TS, "ts:bcl_tick");
-		sweet_bcl_tick();
+		nami_bcl_tick();
 		if ((ticks++ % 5) != 0) {
 			goto next_tick;
 		}
@@ -386,7 +383,7 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		if (dumped && ts_chg) {
 			SWEET_WHERE(SWEET_STALL_TS, "ts:charger_tick");
-			sweet_charger_tick();   /* 0968, after the boot register dump */
+			nami_charger_tick();   /* 0968, after the boot register dump */
 		}
 next_tick:;
 		SWEET_WHERE(SWEET_STALL_TS, "ts:sleep");
@@ -544,7 +541,7 @@ sweet_power_cmd(const char *s, const char *end)
 	} else if (pc_is(w, "gpu")) {
 		unsigned n = 0;
 		(void)pc_num(&s, end, &n);
-		printf("SWEET POWER: gpu level cap %u -> %d\n", n, sweet_gpu_level_cap(n));
+		printf("SWEET POWER: gpu level cap %u -> %d\n", n, nami_gpu_level_cap(n));
 	} else if (pc_is(w, "chg")) {
 		char sub[8];
 		if (pc_word(&s, end, sub, sizeof(sub)) && pc_is(sub, "wr")) {
@@ -558,7 +555,7 @@ sweet_power_cmd(const char *s, const char *end)
 			return;
 		}
 		if (pc_is(sub, "apsd")) {
-			sweet_charger_apsd();
+			nami_charger_apsd();
 			return;
 		}
 		if (pc_is(sub, "pol")) {
@@ -568,7 +565,7 @@ sweet_power_cmd(const char *s, const char *end)
 			printf("SWEET POWER: charger policy %s\n", n ? "on" : "off");
 			return;
 		}
-		sweet_charger_dump();
+		nami_charger_dump();
 	} else {
 		printf("SWEET POWER: unknown \"w %s\" (stat, freq, table, gov, boost, cap, gpu, chg)\n", w);
 	}

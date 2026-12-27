@@ -6493,6 +6493,7 @@ sweet_wlan_startup(void)
 	nami_wlan_ap_register(&sweet_wlan_ap_ops);
 	nami_wlan_register_ps_state(sweet_wlan_ps_state);
 	nami_sleep_register_driver(&sweet_wlan_sleep_ops);
+	sbb_register_wlan_qrtr(sweet_wlan_qrtr_enqueue, sweet_wlan_wake);
 	sweet_wlan_init();
 }
 NAMI_STARTUP_ENTRY(180, "wlan", sweet_wlan_startup);

@@ -81,7 +81,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
+#include "nami_audio.h"
+#include "nami_gpu.h"
 int sweet_sound_cmd(const char *s, const char *end);
 
 #define SAY(...)                printf("SWEET SOUND: " __VA_ARGS__)
@@ -96,18 +97,7 @@ static uint32_t guard_gain = 0;         /* MED-06: 0 dB pre-gain (sndgain; avoid
 static bool guard_hpf = false;          /* MED-06: 200 Hz HPF off (preserves bottom speaker bass) */
 static volatile bool guard_on = true;   /* MED-06: kern.sweet_snd_guard (0 allowed only with Halo DSP) */
 
-/* bsd/dev/sweet_cs35l41.c */
-extern bool sweet_amp_prepare(void);
-extern bool sweet_amp_start(void);
-extern bool sweet_amp_volume(uint32_t below);
-extern bool sweet_amp_healthy(void);
-extern void sweet_amp_stop(void);
-extern bool sweet_amp_ready(void);
-extern void sweet_amp_status(void);
-extern void sweet_amp_reprobe(void);
-extern void sweet_amp_select(uint32_t mask);
-extern bool sweet_amp_dsp_active(void);
-extern int sweet_amp_set_dsp(int on);
+/* External speaker amp ops registered via core/nami_audio.h (SYS-34). */
 /* bsd/dev/sweet_mic.c */
 extern int sweet_mic_cmd(uint32_t seconds);
 extern void sweet_mic_status(void);
@@ -720,7 +710,7 @@ space_get(unsigned user)
 
 	lck_mtx_lock(&space_lock);
 	if (buffer == 0) {
-		if (sweet_gpu_pool_alloc(SHARED_BYTES, &buffer_pa) != 0 || buffer_pa + SHARED_BYTES > 0x100000000ull) {
+		if (nami_gpu_pool_alloc(SHARED_BYTES, &buffer_pa) != 0 || buffer_pa + SHARED_BYTES > 0x100000000ull) {
 			SAY("no GPU-pool memory below 4 GB for the DSP's buffers\n");
 			ok = false;
 		} else {
@@ -1107,7 +1097,7 @@ period_fill(unsigned period, uint32_t frames)
 	} else {
 		silent_periods++;
 	}
-	if (level >= 3 && (guard_on || !sweet_amp_dsp_active())) {
+	if (level >= 3 && (guard_on || !nami_amp_dsp_active())) {
 		/* every period, silence too: its filter and its averages go on (sweet_guard.c) */
 		redwood_guard_process(samples, frames);
 		guard_frames += frames;
@@ -1326,7 +1316,7 @@ tone_for(uint32_t ms)
 	tone_until_us = now_us() + 1000ull * ms;
 	thread_wakeup(&feeder_wake);
 	thread_wakeup(&watch_wake);
-	SAY("tone: 1 kHz at -30 dBFS for %u ms into the DSP%s\n", ms, level >= 3 && sweet_amp_ready() ?
+	SAY("tone: 1 kHz at -30 dBFS for %u ms into the DSP%s\n", ms, level >= 3 && nami_amp_ready() ?
 	    " (AUDIBLE: the amplifiers follow)" : " (amplifiers off: nothing to hear)");
 	sleep_ms(ms + 200);
 	SAY("tone over: %u periods came back meanwhile (%u errors, %u underflows): the DSP took %u frames/s\n", written_done - done,
@@ -1375,8 +1365,8 @@ amps_off(const char *why)
 	if (!amps_on) {
 		return;
 	}
-	(void)sweet_amp_volume(0xffffffffu);
-	sweet_amp_stop();
+	(void)nami_amp_volume(0xffffffffu);
+	nami_amp_stop();
 	amps_on = false;
 	SAY("amplifiers OFF (%s); they were at %s dB under Android's level\n", why, db(t, below));
 	guard_say("while they were on");
@@ -1413,17 +1403,17 @@ watch(void)
 		if (vmask != voice_applied || (vmask != 0 && vbelow != voice_below_applied)) {
 			/* 1065: a call began, changed amplifier or level, or ended */
 			if (vmask != 0) {
-				sweet_amp_select(vmask);
+				nami_amp_select(vmask);
 				redwood_guard_attenuation(vbelow);
 				if (amps_on) {
-					(void)sweet_amp_volume(vbelow);
-					(void)sweet_amp_start();        /* (the one the call wants, if it was not on) */
+					(void)nami_amp_volume(vbelow);
+					(void)nami_amp_start();        /* (the one the call wants, if it was not on) */
 				}
 				SAY("voice: the call holds amplifier%s %s at %s dB under Android's level\n", vmask == 3 ? "s" : "",
 				    vmask == 1 ? "0x40 (earpiece)" : vmask == 2 ? "0x41 (speaker)" : "0x40 and 0x41", db(t, vbelow));
 			} else {
 				amps_off("the call ended");
-				sweet_amp_select(3);
+				nami_amp_select(3);
 				redwood_guard_attenuation(below + ios_below);
 				SAY("voice: the call let the amplifiers go\n");
 			}
@@ -1437,21 +1427,21 @@ watch(void)
 			effective = below + ios_below;
 			redwood_guard_attenuation(voice_applied ? voice_below_applied : effective);
 			if (amps_on) {
-				(void)sweet_amp_volume(voice_applied ? voice_below_applied : effective);
+				(void)nami_amp_volume(voice_applied ? voice_below_applied : effective);
 			}
 			SAY("amplifiers' level: %s dB under Android's (sndbelow/gain %s + iOS %s)\n", db(t, effective), db(t2, below),
 			    db(t3, ios_below));
 		}
-		if (wanted && !amps_on && !amps_held_off && !amps_given_up && sweet_amp_ready()) {
+		if (wanted && !amps_on && !amps_held_off && !amps_given_up && nami_amp_ready()) {
 			uint32_t at = voice_applied ? voice_below_applied : below + ios_below;      /* 1065: a call's level */
 
 			/* the guard is armed at the level they will play at before they are started */
 			redwood_guard_attenuation(at);
 			guard_say("(silence before)");
-			if (!sweet_amp_start()) {
+			if (!nami_amp_start()) {
 				SAY("THE AMPLIFIERS DID NOT START: given up\n");
 				amps_given_up = true;
-				sweet_amp_stop();
+				nami_amp_stop();
 			} else {
 				amps_on = true;
 				amp_starts++;
@@ -1459,11 +1449,11 @@ watch(void)
 				uint32_t fade = snd_fade_ms;
 				if (fade > 0) {
 					for (uint32_t extra = 240; extra > 0; extra -= 48) {
-						(void)sweet_amp_volume(at + extra);
+						(void)nami_amp_volume(at + extra);
 						sleep_ms(fade);
 					}
 				}
-				(void)sweet_amp_volume(at);
+				(void)nami_amp_volume(at);
 				last_look = now_us();
 				ios_peak = 0;
 				SAY("amplifiers ON at %s dB under Android's level (start %u%s)\n", db(t, at), amp_starts,
@@ -1477,7 +1467,7 @@ watch(void)
 			    "quiet timeout");
 		} else if (amps_on && now - last_look >= 200000) {
 			last_look = now;
-			if (!sweet_amp_healthy()) {
+			if (!nami_amp_healthy()) {
 				amps_on = false;
 				amps_given_up = true;
 				SAY("an amplifier reported an error: given up for this boot\n");
@@ -1514,7 +1504,7 @@ take_down(void)
 	if (running && !taken_down) {
 		taken_down = true;
 		if (amps_on) {
-			sweet_amp_stop();
+			nami_amp_stop();
 			amps_on = false;
 		}
 		stream_off();
@@ -1591,7 +1581,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		below_wanted = below;
 		SAY("guard armed: high-pass 200 Hz, gain %s dB, limits reckoned at %s dB under Android's level\n",
 		    db(t, level >= 4 ? guard_gain : 0), db(t2, below));
-		if (!sweet_amp_prepare()) {
+		if (!nami_amp_prepare()) {
 			SAY("no amplifier: the tone goes into the DSP unheard\n");
 		}
 	}
@@ -1739,12 +1729,12 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 		}
 	}
 	if (amps != 0) {
-		if (!sweet_amp_prepare()) {
+		if (!nami_amp_prepare()) {
 			SAY("voice: no amplifier ready: the call is not heard\n");
 		} else {
-			sweet_amp_select(amps);
-			(void)sweet_amp_volume(level_below);
-			if (!sweet_amp_start()) {
+			nami_amp_select(amps);
+			(void)nami_amp_volume(level_below);
+			if (!nami_amp_start()) {
 				SAY("voice: THE AMPLIFIER DID NOT START\n");
 			} else {
 				voice_direct_amps = true;
@@ -1754,8 +1744,8 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 		}
 	} else {
 		if (voice_direct_amps) {
-			sweet_amp_stop();
-			sweet_amp_select(3);
+			nami_amp_stop();
+			nami_amp_select(3);
 			voice_direct_amps = false;
 		}
 		if (voice_own_port) {
@@ -1834,7 +1824,7 @@ sweet_sound_cmd(const char *s, const char *end)
 		    amps_on ? "ON" : "off", amps_held_off ? " (held off)" : "", amps_given_up ? " (GIVEN UP)" : "", amp_starts);
 		smmu_faults("(status)");
 		if (level >= 3) {
-			sweet_amp_status();
+			nami_amp_status();
 		}
 		sweet_mic_status();
 		return 0;
@@ -1850,7 +1840,7 @@ sweet_sound_cmd(const char *s, const char *end)
 		tone_until_us = now_us() + 1000ull * ms;
 	thread_wakeup(&feeder_wake);
 	thread_wakeup(&watch_wake);
-		SAY("tone: 1 kHz -30 dBFS for %u ms%s\n", ms, level >= 3 && !amps_held_off && !amps_given_up && sweet_amp_ready() ?
+		SAY("tone: 1 kHz -30 dBFS for %u ms%s\n", ms, level >= 3 && !amps_held_off && !amps_given_up && nami_amp_ready() ?
 		    " (AUDIBLE)" : " (amplifiers off)");
 		return 0;
 	}
@@ -1894,7 +1884,7 @@ sweet_sound_cmd(const char *s, const char *end)
 			SAY("probe: the amplifiers are not in use (sound=%u, path %s)\n", level, path_up ? "up" : "down");
 			return -1;
 		}
-		sweet_amp_reprobe();    /* (the amplifiers that did not answer: reset, DEVID, configure; they join at the next ON) */
+		nami_amp_reprobe();    /* (the amplifiers that did not answer: reset, DEVID, configure; they join at the next ON) */
 		return 0;
 	}
 	if (is(w, len, "mic")) {
@@ -1908,7 +1898,7 @@ sweet_sound_cmd(const char *s, const char *end)
 	if (is(w, len, "dsp")) {
 		uint32_t on = number(&s, end, 1);
 
-		(void)sweet_amp_set_dsp(on != 0 ? 1 : 0);
+		(void)nami_amp_set_dsp(on != 0 ? 1 : 0);
 		return 0;
 	}
 	SAY("poke a: unknown command (status, tone [MS], gain DB, off, on, probe, mic SECS)\n");
@@ -1961,7 +1951,7 @@ sysctl_sweet_snd_below SYSCTL_HANDLER_ARGS
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 
 	if (err == 0 && req->newptr != USER_ADDR_NULL) {
-		uint32_t min_b = sweet_amp_dsp_active() ? 0u : below_min;
+		uint32_t min_b = nami_amp_dsp_active() ? 0u : below_min;
 
 		if (val < (int)min_b) {
 			val = (int)min_b;
@@ -1983,7 +1973,7 @@ sysctl_sweet_snd_guard SYSCTL_HANDLER_ARGS
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 
 	if (err == 0 && req->newptr != USER_ADDR_NULL) {
-		guard_on = (val != 0) || !sweet_amp_dsp_active();
+		guard_on = (val != 0) || !nami_amp_dsp_active();
 		SAY("software guard %s\n", guard_on ? "ON" : "BYPASSED (Halo DSP active)");
 	}
 	return err;

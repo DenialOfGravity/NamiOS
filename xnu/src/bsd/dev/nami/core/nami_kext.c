@@ -44,7 +44,7 @@
 
 #define NAMI_KEXT_PAGE_SIZE      0x4000ULL
 #define NAMI_KEXT_PAGE_MASK      (NAMI_KEXT_PAGE_SIZE - 1ULL)
-#define NAMI_KEXT_SUMMARY_MAX    1024u
+#define NAMI_KEXT_SUMMARY_MAX    4096u
 #define NAMI_KEXT_MAX_XNU_INIT   2048u
 
 _Static_assert(sizeof(struct startup_entry) == 24, "startup_entry size mismatch");

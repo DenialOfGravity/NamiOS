@@ -65,6 +65,7 @@ static struct nami_camera_binding    *cam_cur;
 static struct nami_camera_isp_binding isp_slots[NAMI_CAM_REG_SLOTS];
 static uint32_t                       isp_slot_next;
 static struct nami_camera_isp_binding *isp_cur;
+static const struct nami_torch_ops   *torch_cur;
 
 static uint32_t cam_nodrv_logged;
 static uint32_t cam_nodrv_log_total;
@@ -205,6 +206,38 @@ nami_camera_isp_name(void)
 		return "none";
 	}
 	return b->ops->name;
+}
+
+int
+nami_torch_register(const struct nami_torch_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_torch_ops", ops, NAMI_TORCH_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&torch_cur, ops, __ATOMIC_RELEASE);
+	return 0;
+}
+
+int
+nami_torch_flash(unsigned ma, unsigned *ms, bool pre)
+{
+	const struct nami_torch_ops *ops = __atomic_load_n(&torch_cur, __ATOMIC_ACQUIRE);
+	if (ops == NULL || ops->flash == NULL) {
+		if (ms != NULL) {
+			*ms = 0;
+		}
+		return ENODEV;
+	}
+	return ops->flash(ma, ms, pre);
+}
+
+void
+nami_torch_flash_off(void)
+{
+	const struct nami_torch_ops *ops = __atomic_load_n(&torch_cur, __ATOMIC_ACQUIRE);
+	if (ops != NULL && ops->flash_off != NULL) {
+		ops->flash_off();
+	}
 }
 
 /* --------------------------------------------------------------------------
@@ -768,6 +801,7 @@ nami_camera_reset_for_test(void)
 {
 	__atomic_store_n(&cam_cur, (struct nami_camera_binding *)NULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&isp_cur, (struct nami_camera_isp_binding *)NULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&torch_cur, (const struct nami_torch_ops *)NULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&cam_nodrv_logged, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&cam_nodrv_log_total, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&cam_dev_created, 0u, __ATOMIC_RELEASE);

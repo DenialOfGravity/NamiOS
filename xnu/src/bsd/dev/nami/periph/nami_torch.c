@@ -847,7 +847,23 @@ sweet_torch_init(void)
 	}
 }
 
+#include <kern/startup.h>
+#include "nami_camera.h"
 #include "nami_startup.h"
+
+static const struct nami_torch_ops sweet_torch_ops = {
+	NAMI_OPS_INIT(NAMI_TORCH_OPS_ABI_VERSION, struct nami_torch_ops),
+	.flash     = sweet_torch_flash,
+	.flash_off = sweet_torch_flash_off,
+};
+
+static void
+sweet_torch_register_early(void)
+{
+	nami_torch_register(&sweet_torch_ops);
+}
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_torch_register_early);
+
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
 static void

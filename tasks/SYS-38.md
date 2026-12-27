@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | SYS-38/antigravity |
 | Branch | `task/SYS-38` (worktree `~/wt27/SYS-38`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (replaces duplicated per-device source lists with a single canonical `kexts/` registry organized by base / SoC family / peripheral IC category plus thin ~15-line `devices/<codename>/kexts.toml` selection manifests for `redfin`, `bramble`, `barbet`, `sunfish`, and `flame`, eliminating copy-paste drift and cross-device PR conflicts before external device ports arrive) / 2/5 |
@@ -152,3 +152,4 @@ If each new device copies 220 lines of `[[kext]]` definitions into `devices/<cod
 - Never move `xnu/src/` files in this task, never flash the phone, and never push to GitHub without owner approval.
 
 ## Result log
+- 2026-12-27 22:21 SYS-38/antigravity [r27-sys04-6 (1E01442F)]: started host-only work in ~/wt27/SYS-38 (SYS-04 holds exclusive phone lease, so worktree created without phone lease); read learnings tooling L73/L74/L75 and build L9; auditing all kexts.toml callers and docs next

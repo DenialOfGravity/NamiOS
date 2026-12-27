@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | paused |
 | Owner | SYS-33/antigravity |
 | Branch | `task/SYS-33` (worktree `~/wt27/SYS-33`) |
 | Priority | tier 2 of 4 |
@@ -135,3 +135,4 @@ itself ships as loadable/prelinked kexts on stock iOS:
 
 ## Result log
 - 2026-12-27 18:35 SYS-33/antigravity [r27-sys32-1 (BCCC7018)]: audit done: read kernel L14/L17/L19/L20/L22/L23, build L4/L7/L9/L10/L11/L12/L13/L14, tooling L71-L74, userland L1/L3; baseline crypto +439/-9 (6 Apple files) can drop to 0 lines via NamiCoreCrypto.kext + STARTUP(EARLY_BOOT, RANK_FIRST) kext dispatch before vm_map_store_crypto_init(); NamiAMFI.kext needs only 2 small core/nami_kpi wrappers + bsd_init policy hook; FS-07 holds exclusive phone lease so doing all host+QEMU work first
+- 2026-12-27 18:54 SYS-33/antigravity [r27-sys32-1 (BCCC7018)]: host+QEMU complete on task/SYS-33 (d7035258); paused awaiting Pixel 5 (FS-07 holds exclusive lease). Verified (host+QEMU): Apple crypto topic 6 files +439/-9 -> 0 files +0/-0 (total churn 3692 -> 3213, build +310/-31 -> +276/-32); NamiCoreCrypto.kext (33 KiB, 446 relocs) + NamiAMFI.kext (63 KiB, 1224 relocs) + qcom-sm7250.kext + periph-redfin.kext all compile/prelink clean against NAMI_NO_DRIVERS=1 (0 crypto/AMFI/driver symbols); 4 QEMU virt 4-CPU boots PASS 0 panics (default auto-crypto 2.44s, crypto+AMFI 2.31s, all 4 kexts 2.35s, monolithic 6.36s, KAT selftest + AppleMobileFileIntegrity + MACF policies verified); full-driver xnu-slot-0 restored (builds/xnu/task_SYS-33-d7035258ab); layer-audit call:0 kpi:0 hw:5/0, xnu-diff-audit PASS, check-nami-abi PASS, validate-repo PASS, tools/tests 37/37, test_nami_names 7/7, installer/tests 23/23, mk-release.py 4-kext OSS pack PASS. Next once pa27 holder is idle: RAM-boot r27-sys33-1 (base r27-sys32-1, MKPAYLOAD_DIR=/home/rory/wt27/SYS-33/tools, NAMI_NO_DRIVERS=1 + 4 kexts), verify >=5 min clean uptime + SpringBoard/PosterBoard/lsd/securityd/biometrickitd/Wi-Fi/90Hz Metal + nami.board.kexts, then merge task/SYS-33 into local main.

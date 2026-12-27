@@ -45,7 +45,7 @@
 #                             at every milestone (and WIP commits on task/ID), so a dead session loses little;
 #                             "merged: task/ID (SHA) ..." --state done runs merge-check first (--owner-approved WHY);
 #                             --state done|paused|blocked needs a learning from ID since its last close-out
-#                             (or --no-new-learnings WHY). Say how things were verified (AGENTS.md "Verification levels")
+#                             (or --no-new-learnings WHY). Say how things were verified (MAINTAINER.md "Verification levels")
 #   pa27 merge-check ID [--ref REF]   merge rule (1): an image with the task's current xnu/src files booted verified
 #                             (tools/hooks/pre-merge-commit runs it on git merge task/ID into main)
 #   pa27 learn TOPIC TEXT --evidence E [--status observed|inferred|guess]   how something works, for later sessions,

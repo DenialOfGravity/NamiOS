@@ -54,3 +54,6 @@ __pycache__/
 cli.mjs
 TRACKER_QUEUE.md
 /agent/
+
+# Per-machine agent notes (on the maintainer's machine it imports MAINTAINER.md)
+CLAUDE.local.md

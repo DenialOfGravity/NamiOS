@@ -173,6 +173,7 @@ AUDIT_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 DOCS_MAP: dict[str, Path] = {
     "agents": REPO_ROOT / "AGENTS.md",
+    "maintainer": REPO_ROOT / "MAINTAINER.md",
     "bringup": REPO_ROOT / "docs" / "ios27-bringup.md",
     "index": REPO_ROOT / "tasks" / "INDEX.md",
     "common": REPO_ROOT / "tasks" / "README.md",

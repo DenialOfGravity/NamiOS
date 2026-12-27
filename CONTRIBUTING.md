@@ -63,7 +63,8 @@ Every PR — whether written by hand or with an AI coding agent — must satisfy
 AI coding agents (Claude, Gemini, Codex, Antigravity, etc.) are very welcome here — **when guided to follow NamiOS's
 architecture instead of hacking around it:**
 
-- **Point your agent at these files first:** [`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md),
+- **Point your agent at these files first:** [`AGENTS.md`](AGENTS.md) (most agents load it by themselves; `MAINTAINER.md` is not
+  for you, it describes the maintainer's own machine), [`CONTRIBUTING.md`](CONTRIBUTING.md),
   [`docs/namios-architecture.md`](docs/namios-architecture.md), and either
   [`docs/porting-to-your-device.md`](docs/porting-to-your-device.md) or
   [`docs/building-and-releasing-kexts.md`](docs/building-and-releasing-kexts.md).

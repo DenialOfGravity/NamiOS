@@ -221,7 +221,7 @@ def cmd_tasks(a):
 
 
 # ---------------------------------------------------------------- merge gate (HK-07)
-# AGENTS.md merge rule (1): merge task/<ID> only once its image booted `verified`. PWR-09 was merged at e2af32e5
+# MAINTAINER.md merge rule (1): merge task/<ID> only once its image booted `verified`. PWR-09 was merged at e2af32e5
 # (2026-12-10) although only c97533d9 (rtr-0057) had booted; e2af32e5 changed xnu/src again and never ran.
 
 def git_rc(*args, cwd=None):
@@ -293,7 +293,7 @@ def merge_check(tid, ref=None):
             return True, (f'merge-check {tid}: ok: {img} (built from {src[:8]}) booted verified {ts.replace("T", " ")[:16]} '
                           f'with the kernel files of {sha[:8]} ({len(files)} files)')
     return False, (f'merge-check {tid}: REFUSED: no verified boot of the task\'s kernel files as they are at {sha[:8]} '
-                   f'({len(files)} files under xnu/src; checked {len(imgs)} verified images). AGENTS.md merge rule (1): '
+                   f'({len(files)} files under xnu/src; checked {len(imgs)} verified images). MAINTAINER.md merge rule (1): '
                    f'boot the current task/{tid} (pa27 train enqueue {tid} + pa27 train boot, or pa27 test submit), see it '
                    f'verified, run the smoke test, then merge.')
 
@@ -382,7 +382,7 @@ def cmd_checkpoint(a):
                      f'{"its last close-out (" + stamp(since) + ")" if since else "it started"}.\n'
                      'Close out with what you found out about how something works that the next session would otherwise '
                      'rediscover (a prerequisite, ABI, address, constraint, cause -> effect, dead end):\n'
-                     f'  pa27 learn TOPIC "..." --evidence "..."      (AGENTS.md "Learnings"; not state: that is this checkpoint)\n'
+                     f'  pa27 learn TOPIC "..." --evidence "..."      (MAINTAINER.md "Learnings"; not state: that is this checkpoint)\n'
                      f'If there was genuinely nothing new: --no-new-learnings "WHY"')
         if not n:
             text += f' [no new learnings: {a.no_new_learnings}]'
@@ -443,7 +443,7 @@ def task_learnings_since(tid, since):
 
 
 def verification_hints(text):
-    """AGENTS.md "Verification levels": never blocks, only reminds"""
+    """MAINTAINER.md "Verification levels": never blocks, only reminds"""
     if re.search(r'human[- ]verified', text, re.I) and not re.search(r'\bowner\b', text, re.I):
         print('note: "human-verified" is only for what the owner confirmed: say so (e.g. "owner confirmed haptic feel")',
               file=sys.stderr)
@@ -452,7 +452,7 @@ def verification_hints(text):
         if not re.search(r'userland|driver|host|owner|human|from iOS|in iOS|screenshot|shot|oslog|klog|sysctl|probe|'
                          r'test|bench|app|UI|\.png', ctx, re.I):
             print('note: say how it was verified: (userland) seen from iOS, (driver) probe/sysctl/klog only, or '
-                  'human-verified (owner). AGENTS.md "Verification levels"', file=sys.stderr)
+                  'human-verified (owner). MAINTAINER.md "Verification levels"', file=sys.stderr)
             break
 
 
@@ -502,7 +502,7 @@ TEMPLATE = '''# {id}: {title}
 | Depends on | nothing |
 | Related | - |
 | Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task {id}` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
+| Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
 | Kernel changes | commits on `task/{id}` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{{core,qcom,periph}}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
@@ -518,7 +518,7 @@ TEMPLATE = '''# {id}: {title}
 ## Done when
 
 (say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
 
 ## Stop and report if
 
@@ -546,7 +546,7 @@ def warn_before_nami(wt, tid):
     """a branch cut before the NamiOS rename has the old layout and switches"""
     if not os.path.exists(os.path.join(wt, 'xnu', 'src', 'bsd', 'dev', 'nami')):
         print(f'NAMES: task/{tid} is from before the NamiOS rename (old folders, kern.sweet_*): merge main into it before '
-              'you go on, then pa27 names --rewrite the files it changed (AGENTS.md "NamiOS names and architecture")')
+              'you go on, then pa27 names --rewrite the files it changed (MAINTAINER.md "A branch from before the rename")')
 
 
 def cmd_worktree(a):
@@ -794,7 +794,7 @@ def learnings_for_task(tid):
               + ' '.join(names))
     if visual.lower().startswith('yes'):
         print(f'{tid}: Visual check = yes: turn UBWC scanout off for the checks and back on when done '
-              '(AGENTS.md "Visual checks"); never benchmark with it off')
+              '(MAINTAINER.md "Visual checks"); never benchmark with it off')
     print('Before guessing how something works: pa27 learnings --grep RE (iOS 27 + iOS 16). '
           'Name the entries you read (or "none relevant") in your first checkpoint.')
 

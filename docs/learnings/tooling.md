@@ -310,3 +310,11 @@ Evidence: task/SYS-34 c81dbce1: tools/tests/test_nami_kext.py (17 kexts, 0 qcom-
 ### L76 · 2026-12-27 20:25 · SYS-35/claude · r27-sys34-1 (049A751A) · observed
 ipsw extract --remote --files --ranged reads single files out of a remote IPSW's encrypted DMGs: locationd + powerd took 5 s and 28 MB. The dyld cache is on the SystemOS image, so it needs --ranged-dmg sys and an unanchored pattern (com.apple.dyld/dyld_shared_cache_arm64e, about 7 GB); the default image is fs. Run tools/pacstrip on them before comparing instruction words with the phone (ldaprb becomes ldarb).
 Evidence: ~/redfin27-work/ipsw-27.3.1/dsc.log
+
+### L77 · 2026-12-27 22:19 · GPU-50/claude · r27-tel08-1 (44737499) · observed
+pa27 merge-check compares only the paths named in the task's own commits. When main later renamed the file (SYS-10: SweetFramebuffer.cpp -> qcom/NamiFramebuffer.cpp), the old path is missing in both the image's source and the branch, git diff --quiet finds no difference and the gate prints ok for a kernel change that never booted. Compare the branch with the image's source commit over all of xnu/src, or build the kext from both and cmp the files.
+Evidence: GPU-47 at 47036846 vs 773dbd70: git diff -- xnu shows NamiFramebuffer.cpp changed while merge-check says ok; QcomDisplayMDSS.kext from both is byte-identical (comment change only)
+
+### L78 · 2026-12-27 22:19 · GPU-50/claude · r27-tel08-1 (44737499) · inferred
+pa27 shot --panel copies the scanout buffer without stopping the display, so on a screen that keeps moving it reports 'FLIPPED during the read': the buffer was reused and partly redrawn during the copy. One such Home capture had a strip of about 4 rows where the icons were missing and the wallpaper showed; the retake 10 s later and six more were whole. Retake a FLIPPED capture before calling it a rendering fault. A layer at an address below 0x80000000 (Maps' own drawable) is a display IOVA the tool cannot read and is drawn hatched: use an iOS shot for that layer.
+Evidence: logs/shots/ls47-1227-220933.png vs ls47b, st1..st6; tools/agent/mdp-layers.py RAM window; m-sat-1227-215036 layers

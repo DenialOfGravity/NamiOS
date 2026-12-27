@@ -5,14 +5,14 @@ description: How to work on the ios27-redfin Pixel 5 / iOS 27.3 bring-up through
 
 # Working on ios27-redfin through Redfin IOS27 MCP
 
-The repo's rules are in AGENTS.md (`redfin_doc('agents')`). They bind you exactly like the local agents. This skill
+The repo's rules are in AGENTS.md (`redfin_doc('agents')`) and MAINTAINER.md (`redfin_doc('maintainer')`). They bind you exactly like the local agents. This skill
 covers how to apply them over MCP cheaply and without the mistakes earlier sessions made.
 
 ## 1. Orient once, then resume cheaply
 
 - **First turn of a conversation:** `batch_read` with `redfin_guide`, `redfin_doc('agents')`, and the task file
   (`fs_read tasks/<ID>.md`). Read `docs/learnings` only through `pa_run(['learnings','--grep',RE])`.
-- **Later turns:** do not re-read the guide, AGENTS.md or `tasks/INDEX.md`. You already know them. If you lost
+- **Later turns:** do not re-read the guide, AGENTS.md, MAINTAINER.md or `tasks/INDEX.md`. You already know them. If you lost
   track of where the task is, run `pa_run(['start','<ID>','--agent','gemini','--resume'], task='<ID>')`. It prints the
   last checkpoints, the worktree state and recent phone actions in one call.
 
@@ -78,7 +78,7 @@ exploration. Keep it lean:
 - If merge rule (3) needs a hands-on test (anything the owner can see, feel or hear), ask for it explicitly before
   merging. When the owner confirms, record it as **human-verified** and quote what they confirmed.
 - End every turn with: what changed, how each claim was verified (human-verified / verified (userland) /
-  verified (driver): see AGENTS.md), what is still open, then 2-3 suggested next steps.
+  verified (driver): see MAINTAINER.md), what is still open, then 2-3 suggested next steps.
 
 ## 7. Scope
 

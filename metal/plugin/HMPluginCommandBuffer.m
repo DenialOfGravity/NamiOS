@@ -2566,6 +2566,8 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	[self release];
 }
 
+#define HM_EVENT_WAIT_S 5   /* (GPU-49) the longest a wait encoded after a signal of the same buffer is waited for */
+
 - (void)hmCommitBody
 {
 	BOOL met = YES;
@@ -2608,7 +2610,18 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		[self retain];
 		[_queue hakiosDefer:^{
 			for (NSArray *w in waits) {
-				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+				NamiMetalEvent *event = [w objectAtIndex:0];
+				const uint64_t value = [[w objectAtIndex:1] unsignedLongLongValue];
+
+				if (![[w objectAtIndex:2] boolValue]) {
+					[event hakiosWaitFor:value];
+				} else if (![event hakiosWaitFor:value seconds:HM_EVENT_WAIT_S]) {
+					hm_print("refused: a command buffer that signals an event and then waits for another: value %llu had not come "
+						 "after %d s (it is at %llu); the command buffer is failed\n", (unsigned long long)value, HM_EVENT_WAIT_S,
+						 (unsigned long long)[event signaledValue]);
+					hakios_metal_cb_fail(_cb, "a wait for an event after a signal in the same command buffer was not met");
+					break;
+				}
 			}
 			[waits release];
 			hmt_commit_call(self->_hmt, _cb, hm_completed, self);   /* (redfin hm-trace) */
@@ -2964,8 +2977,14 @@ hm_sched_complete(void)
 		hakios_metal_cb_refuse(_cb, "a wait for an event that is not this device's");
 		return;
 	}
+	/* (GPU-49, davinci ac107c6d) The whole buffer waits, and its signals are applied when it completes. A wait an earlier
+	 * signal of the same buffer meets is met by the order of its commands: waited for, the queue would stop for good. Any
+	 * other wait after a signal may be for a buffer that waits for that signal, so it is given HM_EVENT_WAIT_S seconds. */
+	for (NSArray *sg in _signals) {
+		if ([sg objectAtIndex:0] == event && [[sg objectAtIndex:1] unsignedLongLongValue] >= value) return;
+	}
 	if (_waits == nil) _waits = [[NSMutableArray alloc] init];
-	[_waits addObject:@[ event, @(value) ]];
+	[_waits addObject:@[ event, @(value), @([_signals count] != 0) ]];
 }
 
 /* Sent by the window server to every command buffer it makes (78 unrecognized-selector aborts in one boot): declared on

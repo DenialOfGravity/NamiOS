@@ -120,6 +120,18 @@ hm_msaa_fallback(void)
 	}
 	[_lock unlock];
 }
+- (BOOL)hakiosWaitFor:(uint64_t)value seconds:(double)seconds
+{
+	NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
+	BOOL reached;
+
+	[_lock lock];
+	while (_value < value && [_lock waitUntilDate:until]) {
+	}
+	reached = _value >= value;
+	[_lock unlock];
+	return reached;
+}
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
 {
 	BOOL now;
@@ -936,6 +948,7 @@ HM_REFUSES_OUT_LOUD
 		[_heap hakiosReleaseCounted:_heapBytes];
 		[_heap release];
 	}
+	free(_callerBase);
 	if (_deallocator != nil) {
 		_deallocator(_callerBytes, _callerLength);
 		[_deallocator release];
@@ -982,48 +995,83 @@ HM_REFUSES_OUT_LOUD
 	os_unfair_lock_unlock(&_syncLock);
 }
 
+/* (GPU-49 B10) A no-copy buffer the kernel would not map is a copy, and command buffers using it overlap: the caller
+ * writes its bytes for the next one while the GPU still writes this one's. So neither side's bytes are copied whole over
+ * the other's: against the bytes both last agreed on, what the caller changed goes in, what the GPU changed comes out.
+ * (Both under _syncLock.) */
+- (void)hakiosTakeCallerBytes
+{
+	uint8_t *g = (uint8_t *)hakios_metal_buffer_contents(_buffer);
+	const uint8_t *from = (const uint8_t *)_callerBytes;
+
+	if (g == NULL) return;
+	if (_callerBase == NULL) {
+		_callerBase = malloc(_callerLength);
+		if (_callerBase != NULL) memcpy(_callerBase, from, _callerLength);
+		if (_callerBase != NULL || _gpuInflight <= 1) memcpy(g, from, _callerLength);
+		return;
+	}
+	for (NSUInteger at = 0; at < _callerLength; at += 4096) {
+		const NSUInteger n = MIN(_callerLength - at, (NSUInteger)4096);
+
+		if (memcmp(from + at, _callerBase + at, n) == 0) continue;
+		for (NSUInteger i = at; i < at + n; i++) {
+			const uint8_t v = from[i];
+
+			if (v != _callerBase[i]) g[i] = _callerBase[i] = v;
+		}
+	}
+}
+
+- (void)hakiosGiveCallerBytes
+{
+	const uint8_t *g = (const uint8_t *)hakios_metal_buffer_contents(_buffer);
+	uint8_t *to = (uint8_t *)_callerBytes;
+	uint8_t now[4096];
+
+	if (g == NULL) return;
+	if (_callerBase == NULL) {
+		if (_gpuInflight == 0) memcpy(to, g, _callerLength);
+		return;
+	}
+	for (NSUInteger at = 0; at < _callerLength; at += sizeof(now)) {
+		const NSUInteger n = MIN(_callerLength - at, (NSUInteger)sizeof(now));
+
+		memcpy(now, g + at, n);   /* (one read of write-combined memory) */
+		if (memcmp(now, _callerBase + at, n) == 0) continue;
+		for (NSUInteger i = 0; i < n; i++) {
+			if (now[i] != _callerBase[at + i]) to[at + i] = _callerBase[at + i] = now[i];
+		}
+	}
+}
+
 - (void)hakiosBeginUseOn:(id)commandBuffer
 {
-	if (_zeroCopy || !_callerWritable || _callerBytes == NULL || _callerLength == 0 || _buffer == NULL ||
-	    commandBuffer == nil || ![commandBuffer isKindOfClass:[NamiMetalCommandBuffer class]]) {
+	if (![self hakiosHasCallerBytes] || _buffer == NULL || ![commandBuffer isKindOfClass:[NamiMetalCommandBuffer class]]) {
 		return;
 	}
 	if (![(NamiMetalCommandBuffer *)commandBuffer hakiosTrackBufferWriteBack:self]) {
 		return;
 	}
 	os_unfair_lock_lock(&_syncLock);
-	void *g = hakios_metal_buffer_contents(_buffer);
-	if (g != NULL) memcpy(g, _callerBytes, _callerLength);
+	[self hakiosTakeCallerBytes];
 	os_unfair_lock_unlock(&_syncLock);
 }
 
+/* a command buffer that used it is done: what the GPU wrote goes to the caller now, whatever else still uses it */
 - (void)hakiosEndUse
 {
 	os_unfair_lock_lock(&_syncLock);
 	if (_gpuInflight > 0) _gpuInflight--;
-	if (_gpuInflight == 0) {
-		_gpuDirty = NO;
-		if (_callerWritable && _callerBytes != NULL && _callerLength != 0 && _buffer != NULL) {
-			void *g = hakios_metal_buffer_contents(_buffer);
-			if (g != NULL) memcpy(_callerBytes, g, _callerLength);
-		}
-	} else {
-		_gpuDirty = YES;
-	}
+	if ([self hakiosHasCallerBytes] && _buffer != NULL) [self hakiosGiveCallerBytes];
 	os_unfair_lock_unlock(&_syncLock);
 }
 
+/* one that used it was let go without a commit */
 - (void)hakiosCancelUse
 {
 	os_unfair_lock_lock(&_syncLock);
 	if (_gpuInflight > 0) _gpuInflight--;
-	if (_gpuInflight == 0 && _gpuDirty) {
-		_gpuDirty = NO;
-		if (_callerWritable && _callerBytes != NULL && _callerLength != 0 && _buffer != NULL) {
-			void *g = hakios_metal_buffer_contents(_buffer);
-			if (g != NULL) memcpy(_callerBytes, g, _callerLength);
-		}
-	}
 	os_unfair_lock_unlock(&_syncLock);
 }
 
@@ -1074,8 +1122,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	if ([self hakiosHasCallerBytes]) {
 		os_unfair_lock_lock(&_syncLock);
-		void *g = hakios_metal_buffer_contents(_buffer);
-		if (g != NULL) memcpy(g, _callerBytes, _callerLength);
+		[self hakiosTakeCallerBytes];
 		os_unfair_lock_unlock(&_syncLock);
 	}
 	usage = [descriptor usage] == MTLTextureUsageUnknown ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)
@@ -2340,6 +2387,8 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 		return;
 	}
 	pthread_mutex_lock(&root->_shadowLock);
+	const BOOL current = IOSurfaceGetSeed(s) == root->_shadowSeed;
+
 	if (IOSurfaceLock(s, 0, NULL) != kIOReturnSuccess) {
 		pthread_mutex_unlock(&root->_shadowLock);
 		return;
@@ -2357,7 +2406,8 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 		}
 	}
 	IOSurfaceUnlock(s, 0, NULL);
-	root->_shadowSeed = IOSurfaceGetSeed(s);
+	/* (GPU-49) a copy that was behind its surface stays behind: the next use takes the rest of it in, these rows with it */
+	if (current) root->_shadowSeed = IOSurfaceGetSeed(s);
 	pthread_mutex_unlock(&root->_shadowLock);
 	__sync_fetch_and_add(&hm_wb_put, 1);
 }

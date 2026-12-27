@@ -225,7 +225,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	BOOL _zeroCopy;
 	os_unfair_lock _syncLock;
 	int _gpuInflight;
-	BOOL _gpuDirty;
+	uint8_t *_callerBase;   /* (GPU-49 B10) a fallback copy's bytes as both sides last agreed: whose change a byte is */
 	NamiMetalHeap *_heap;
 	NSUInteger _heapBytes;
 }
@@ -434,6 +434,7 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 - (void)hakiosSignal:(uint64_t)value;
 - (BOOL)hakiosReached:(uint64_t)value;
 - (void)hakiosWaitFor:(uint64_t)value;
+- (BOOL)hakiosWaitFor:(uint64_t)value seconds:(double)seconds;   /* NO: the value had not come by then */
 @end
 
 @interface NamiMetalTextureLayout : NSObject {

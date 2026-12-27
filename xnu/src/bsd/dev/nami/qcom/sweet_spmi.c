@@ -117,18 +117,92 @@ SYSCTL_UINT(_nami_power, OID_AUTO, spmi_lock_waits, CTLFLAG_RD | CTLFLAG_LOCKED,
     "1062: SPMI transfers that waited for another driver's");
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
-#define SP_NO_APID 0xffffu
+#define SP_NO_APID    0xffffu
+#define SP_MAX_APIDS  1024u
+#define SP_MAX_RANGES 64u
+
+struct sp_range {
+	uint16_t start;
+	uint16_t end;
+	uint8_t  sid;
+	uint8_t  perms;
+};
+
+static struct sp_range sp_ranges[SP_MAX_RANGES];
+static unsigned sp_range_n;
+static unsigned sp_range_lock;
+
+int
+nami_spmi_register_range(unsigned sid, unsigned start_addr, unsigned end_addr, unsigned perms)
+{
+	if (sid > 15u || start_addr > end_addr || end_addr > 0xffffu || (perms & 0x07u) == 0) {
+		return -1;
+	}
+	while (__atomic_exchange_n(&sp_range_lock, 1u, __ATOMIC_ACQUIRE)) {
+		delay(1);
+	}
+	unsigned n = __atomic_load_n(&sp_range_n, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < n; ++i) {
+		if (sp_ranges[i].sid == (uint8_t)sid &&
+		    sp_ranges[i].start == (uint16_t)start_addr &&
+		    sp_ranges[i].end == (uint16_t)end_addr) {
+			uint8_t merged = (uint8_t)(sp_ranges[i].perms | (perms & 0x07u));
+			__atomic_store_n(&sp_ranges[i].perms, merged, __ATOMIC_RELEASE);
+			__atomic_store_n(&sp_range_lock, 0u, __ATOMIC_RELEASE);
+			return 0;
+		}
+	}
+	if (n >= SP_MAX_RANGES) {
+		__atomic_store_n(&sp_range_lock, 0u, __ATOMIC_RELEASE);
+		printf("SWEET SPMI: range table full (%u); cannot register %u:%04x-%04x\n",
+		    SP_MAX_RANGES, sid, start_addr, end_addr);
+		return -1;
+	}
+	sp_ranges[n].sid = (uint8_t)sid;
+	sp_ranges[n].start = (uint16_t)start_addr;
+	sp_ranges[n].end = (uint16_t)end_addr;
+	sp_ranges[n].perms = (uint8_t)(perms & 0x07u);
+	__atomic_store_n(&sp_range_n, n + 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&sp_range_lock, 0u, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static bool
+sp_range_allowed(unsigned sid, unsigned addr, unsigned perm)
+{
+	if (sid > 15u || addr > 0xffffu) {
+		return false;
+	}
+	unsigned n = __atomic_load_n(&sp_range_n, __ATOMIC_ACQUIRE);
+	for (unsigned i = 0; i < n; ++i) {
+		if (sp_ranges[i].sid == (uint8_t)sid &&
+		    addr >= sp_ranges[i].start && addr <= sp_ranges[i].end &&
+		    (__atomic_load_n(&sp_ranges[i].perms, __ATOMIC_ACQUIRE) & perm) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static uint64_t sp_obs_pa, sp_chnl_pa;
 
 static vm_offset_t sp_core, sp_obs, sp_cfg;
 static IOLock *sp_lock;
 static unsigned sp_count;
+static unsigned sp_ee;
+/* Arbiter register geometry selected by PMIC_ARB_VERSION (v5 vs v7). */
+static uint32_t sp_chnl_tbl_off = 0x900u;
+static uint32_t sp_owner_tbl_off = 0x700u;
+static uint32_t sp_obs_ee_stride = 0x10000u;
+static uint32_t sp_obs_apid_stride = 0x80u;
+static uint32_t sp_chnl_apid_stride = 0x10000u;
 static volatile uint32_t sp_init_state; /* 0=uninit, 1=initing, 2=done */
 static bool sp_ready;
 /* A timed-out command may complete late: never reuse that lane this boot. */
-static bool sp_poisoned[512];
+static bool sp_poisoned[SP_MAX_APIDS];
 
 static uint32_t
 sp_rd(vm_offset_t base, unsigned off)
@@ -143,12 +217,12 @@ sp_find_apid(unsigned ppid)
 {
 	uint16_t found = SP_NO_APID;
 	for (unsigned i = 0; i < sp_count; ++i) {
-		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
+		uint32_t map = sp_rd(sp_core, sp_chnl_tbl_off + 4u * i);
 		if (!map || ((map >> 8) & 0xfffu) != ppid) {
 			continue;
 		}
-		unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
-		if (found == SP_NO_APID || owner == 0) {
+		unsigned owner = sp_rd(sp_cfg, sp_owner_tbl_off + 4u * i) & 7u;
+		if (found == SP_NO_APID || owner == sp_ee) {
 			found = (uint16_t)i;
 		}
 	}
@@ -184,27 +258,67 @@ sweet_spmi_init(void)
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
-	sp_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
-	sp_cfg = ml_io_map((vm_offset_t)cfg_pa, 0x1000);
-	sp_obs = ml_io_map((vm_offset_t)sp_obs_pa, 0x10000); /* EE 0, 512 * 0x80 */
-	if (!sp_core || !sp_cfg || !sp_obs) {
-		printf("SWEET BATTERY: SPMI mapping failed\n");
+	sp_ee = 0;
+	if (nami_fdt_available()) {
+		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,spmi-pmic-arb");
+		uint32_t ee = 0;
+		if (n != NAMI_FDT_NODE_INVALID && nami_fdt_get_u32(n, "qcom,ee", &ee) && ee < 16u) {
+			sp_ee = ee;
+		}
+	}
+	sp_core = ml_io_map((vm_offset_t)core_pa, 0x4000);
+	if (!sp_core) {
+		printf("SWEET BATTERY: SPMI core mapping failed\n");
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
 	uint32_t arb_version = sp_rd(sp_core, 0);
 	sp_count = sp_rd(sp_core, 4) & 0x7ffu;
-	if (arb_version < 0x50000000u || arb_version >= 0x70000000u ||
-	    !sp_count || sp_count > 512) {
+	unsigned max_apids = 0;
+	if (arb_version >= 0x50000000u && arb_version < 0x70000000u) {
+		/* PMIC Arbiter v5 (SM7250 / SM8150 / SM8250 / SM8350). */
+		max_apids = 512u;
+		sp_chnl_tbl_off = 0x900u;
+		sp_owner_tbl_off = 0x700u;
+		sp_obs_ee_stride = 0x10000u;
+		sp_obs_apid_stride = 0x80u;
+		sp_chnl_apid_stride = 0x10000u;
+	} else if (arb_version >= 0x70000000u) {
+		/* PMIC Arbiter v7 (SM8450+ / SM8550+). */
+		max_apids = SP_MAX_APIDS;
+		sp_chnl_tbl_off = 0x2000u;
+		sp_owner_tbl_off = 0x4000u;
+		sp_obs_ee_stride = 0x8000u;
+		sp_obs_apid_stride = 0x20u;
+		sp_chnl_apid_stride = 0x1000u;
+	}
+	if (!max_apids || !sp_count || sp_count > max_apids) {
 		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
 		    arb_version, sp_count);
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
+	vm_size_t cfg_sz = ((sp_owner_tbl_off + 4u * sp_count + 0xfffu) & ~0xfffu);
+	vm_size_t obs_sz = ((sp_obs_ee_stride * sp_ee + sp_obs_apid_stride * sp_count + 0xfffu) & ~0xfffu);
+	if (cfg_sz < 0x1000u) {
+		cfg_sz = 0x1000u;
+	}
+	if (obs_sz < 0x10000u) {
+		obs_sz = 0x10000u;
+	}
+	sp_cfg = ml_io_map((vm_offset_t)cfg_pa, cfg_sz);
+	sp_obs = ml_io_map((vm_offset_t)sp_obs_pa, obs_sz);
+	if (!sp_cfg || !sp_obs) {
+		printf("SWEET BATTERY: SPMI mapping failed\n");
+		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
+		return -1;
+	}
+	/* PON peripheral (SID 0, 0x0800..0x08ff) is standard across PMIC5/PMIC7 for reset forensics. */
+	(void)nami_spmi_register_range(0, 0x0800u, 0x08ffu, NAMI_SPMI_PERM_READ);
 	sp_ready = true;
 	__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
-	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
-	    arb_version, sp_count);
+	printf("SWEET BATTERY: SPMI arb=%#x (%s) ee=%u APIDs=%u\n",
+	    arb_version, arb_version >= 0x70000000u ? "v7" : "v5", sp_ee, sp_count);
 	sp_pon_boot();          /* 1129 */
 	sp_crumb_boot();        /* 1130 */
 	return 0;
@@ -356,18 +470,8 @@ sp_pon_boot(void)
 int
 sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 {
-	/* Restrict access to the battery blocks and the RTC (0x60); keys retain their own lanes. */
 	unsigned peripheral = addr >> 8;
-	/* redfin: battery blocks on PM7250B (SID 2), RTC on PM8150 (SID 0). */
-	bool batt = sid == 2 && (peripheral == 0x10 || peripheral == 0x11 ||
-	    peripheral == 0x12 || peripheral == 0x13 || peripheral == 0x48 ||
-	    /* 0960/PWR-08: Type-C (0x15), SMB misc/watchdog (0x16), BCL (0x1d), QG SDAM (0xb1): read only */
-	    peripheral == 0x15 || peripheral == 0x16 || peripheral == 0x1d || peripheral == 0xb1 ||
-	    /* PWR-21: DC input (0x14), ADC5 (0x31); PWR-26: PDPHY (0x17, read only) */
-	    peripheral == 0x14 || peripheral == 0x17 || peripheral == 0x31);
-	bool rtc = sid == 0 && peripheral == 0x60;
-	bool pon = sid == 0 && peripheral == 0x08;  /* 1129: PM8150 PON block, read only (reset forensics) */
-	if (!sp_ready || !out || addr > 0xffffu || !(batt || rtc || pon)) {
+	if (!sp_ready || !out || addr > 0xffffu || !sp_range_allowed(sid, addr, NAMI_SPMI_PERM_READ)) {
 		return -1;
 	}
 	IOLockLock(sp_lock);
@@ -376,7 +480,7 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 		IOLockUnlock(sp_lock);
 		return -1;
 	}
-	unsigned off = 0x80u * apid;
+	unsigned off = sp_obs_ee_stride * sp_ee + sp_obs_apid_stride * apid;
 	uint32_t cmd = (1u << 27) | ((addr & 0xffu) << 4);
 	int bus = sweet_spmi_bus_lock();        /* 1062 (lock order: sp_lock, then the bus lock) */
 	sweet_mmio_enter("spmi_rd", sp_obs_pa + off);    /* 1311: command + status poll + data */
@@ -408,24 +512,21 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 	IOLockUnlock(sp_lock);
 	return -1;
 }
-/* ---- 0967: the charger write path ---- */
-static const uint16_t sp_write_ok[] = { 0x1061, 0x1070, 0x1341, 0x1342, 0x1365, 0x1366, 0x1370,
-	                                0x1042, 0x1067, 0x1068, /* PWR-21: charge enable, termination current */
-	                                0x1340 /* PWR-21: bounded discharge test only */ };
+/* ---- Driver-registered SPMI write path ---- */
 static int sp_wr_enabled = -1;
 static struct {
 	uint16_t apid;
 	vm_offset_t va;
-} sp_chnl[8];
+} sp_chnl[16];
 
-/* 1123: kern.sweet_chg=1 opens the same allow-listed path at run time (sweet_charger.c); 0 closes it again. */
+/* 1123: nami.power.chg=1 opens the driver-registered write path at run time; 0 closes it again. */
 static int sp_wr_runtime;
 
 void
 sweet_spmi_write_runtime(int on)
 {
 	sp_wr_runtime = on != 0;
-	printf("SWEET CHG: SPMI charger writes %s at run time (kern.sweet_chg)\n", sp_wr_runtime ? "ENABLED" : "off");
+	printf("SWEET CHG: SPMI charger writes %s at run time (nami.power.chg)\n", sp_wr_runtime ? "ENABLED" : "off");
 }
 
 int
@@ -450,7 +551,7 @@ sp_chnl_va(uint16_t apid)
 	}
 	for (unsigned i = 0; i < sizeof(sp_chnl) / sizeof(sp_chnl[0]); ++i) {
 		if (!sp_chnl[i].va) {
-			sp_chnl[i].va = ml_io_map((vm_offset_t)(sp_chnl_pa + 0x10000ULL * apid), 0x1000);
+			sp_chnl[i].va = ml_io_map((vm_offset_t)(sp_chnl_pa + (uint64_t)sp_chnl_apid_stride * apid), 0x1000);
 			sp_chnl[i].apid = apid;
 			return sp_chnl[i].va;
 		}
@@ -468,18 +569,18 @@ sp_write_byte(unsigned sid, unsigned addr, uint8_t val)
 	}
 	IOLockLock(sp_lock);
 	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
-	unsigned owner = apid == SP_NO_APID ? 7 : (sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u);
-	vm_offset_t ch = (apid == SP_NO_APID || owner != 0 || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
+	unsigned owner = apid == SP_NO_APID ? 7u : (sp_rd(sp_cfg, sp_owner_tbl_off + 4u * apid) & 7u);
+	vm_offset_t ch = (apid == SP_NO_APID || owner != sp_ee || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
 	if (!ch) {
 		IOLockUnlock(sp_lock);
-		printf("SWEET CHG: write %u:%04x refused: APID %u owner EE %u%s\n", sid, addr, apid, owner,
-		    apid != SP_NO_APID && sp_poisoned[apid] ? " (poisoned)" : "");
+		printf("SWEET CHG: write %u:%04x refused: APID %u owner EE %u (want %u)%s\n", sid, addr, apid, owner,
+		    sp_ee, apid != SP_NO_APID && sp_poisoned[apid] ? " (poisoned)" : "");
 		return -1;
 	}
 	uint32_t status = 0;
 	unsigned t;
 	int bus = sweet_spmi_bus_lock();        /* 1062 */
-	sweet_mmio_enter("spmi_wr", sp_chnl_pa + 0x10000ULL * apid);    /* 1311 */
+	sweet_mmio_enter("spmi_wr", sp_chnl_pa + (uint64_t)sp_chnl_apid_stride * apid);    /* 1311 */
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(ch + 0x10u) = val;                       /* WDATA0 */
 	__asm__ volatile ("dmb oshst" ::: "memory");
@@ -509,13 +610,9 @@ sp_write_byte(unsigned sid, unsigned addr, uint8_t val)
 int
 sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val)
 {
-	bool listed = false;
-	for (unsigned i = 0; i < sizeof(sp_write_ok) / sizeof(sp_write_ok[0]); ++i) {
-		listed = listed || addr == sp_write_ok[i];
-	}
-	if (!sweet_spmi_write_enabled() || sid != 2 || !listed) {
+	if (!sweet_spmi_write_enabled() || !sp_range_allowed(sid, addr, NAMI_SPMI_PERM_WRITE)) {
 		printf("SWEET CHG: write %u:%04x = %02x refused (%s)\n", sid, addr, val,
-		    (sp_wr_enabled > 0 || sp_wr_runtime) ? "not on the allow-list" : "sweetchg=0, kern.sweet_chg=0");
+		    (sp_wr_enabled > 0 || sp_wr_runtime) ? "not registered by a driver" : "sweetchg=0, nami.power.chg=0");
 		return -1;
 	}
 	uint8_t before = 0, after = 0;
@@ -533,18 +630,13 @@ sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val)
 	return same ? 0 : -2;
 }
 
-/*
- * PWR-21: writes the fuel gauge needs, not tied to kern.sweet_chg and not logged one by one:
- * the PM7250B ADC5 conversion set-up (0x3142-0x3147, measuring only) and the SDAM bytes 0xb1a5-0xb1bb, which
- * qg-reg.h leaves unused (Android's QG data ends at 0xb1a4, its PON OCV is at 0xb1bc).
- */
 int
-sweet_spmi_write_gauge(unsigned addr, uint8_t val)
+nami_spmi_write_quiet(unsigned sid, unsigned addr, uint8_t val)
 {
-	if (!((addr >= 0x3142 && addr <= 0x3147) || (addr >= 0xb1a5 && addr <= 0xb1bb))) {
+	if (!sp_range_allowed(sid, addr, NAMI_SPMI_PERM_WRITE_QUIET)) {
 		return -1;
 	}
-	return sp_write_byte(2, addr, val);
+	return sp_write_byte(sid, addr, val);
 }
 /*
  * 1640 (PWR-06): PM8150 PON helpers for clean UI Shutdown (kPEHaltCPU) and Restart (kPERestartCPU).
@@ -573,8 +665,8 @@ sp_pon_write_reg(unsigned addr, uint8_t val)
 		return -1;
 	}
 	uint16_t apid = sp_find_apid(0x0008u); /* SID 0, peripheral 0x08 (PON) */
-	unsigned owner = apid == SP_NO_APID ? 7 : (sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u);
-	vm_offset_t ch = (apid == SP_NO_APID || owner != 0 || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
+	unsigned owner = apid == SP_NO_APID ? 7u : (sp_rd(sp_cfg, sp_owner_tbl_off + 4u * apid) & 7u);
+	vm_offset_t ch = (apid == SP_NO_APID || owner != sp_ee || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
 	if (!ch) {
 		return -1;
 	}

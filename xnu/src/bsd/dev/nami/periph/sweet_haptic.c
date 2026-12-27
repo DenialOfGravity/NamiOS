@@ -52,46 +52,11 @@ int sweet_haptic_request(unsigned ms, unsigned strength);
 int sweet_haptic_drive(unsigned ms, unsigned strength);
 
 #include <pexpert/arm64/nami_board.h>
-#define HAP_PIN_SDA     46
-#define HAP_PIN_SCL     47
-#define HAP_GCC_VOTE    0x52008u        /* APCS_CLOCK_BRANCH_ENA_VOTE_1 */
-#define HAP_GCC_BITS    ((0xfu << 18) | (1u << 25))     /* wrap1 core_2x, core, m_ahb, s_ahb; s3 */
-#define HAP_RCG         0x183a0u
+#include "nami_geni.h"
 #define HAP_ADDR        0x5au
 
 /* SPMI (PMIC arbiter v5, as shim/spmi.c): PM7250B is SID 2, GPIO1 = peripheral 0xc0 */
 static uint64_t hap_spmi_chnls_pa, hap_spmi_obs_pa;
-
-/* GENI */
-#define SE_STATUS       0x040u
-#define SE_MCLK         0x048u
-#define SE_FW           0x068u
-#define SE_CLK_SEL      0x07cu
-#define SE_DMA          0x258u
-#define SE_TX_LEN       0x26cu
-#define SE_RX_LEN       0x270u
-#define SE_SCL          0x278u
-#define SE_CMD          0x600u
-#define SE_CTRL         0x604u
-#define SE_IRQ          0x610u
-#define SE_IRQ_EN       0x614u
-#define SE_IRQ_CLR      0x618u
-#define SE_TX           0x700u
-#define SE_RX           0x780u
-#define SE_TX_COUNT     0x800u
-#define SE_RX_COUNT     0x804u
-#define SE_TX_WM        0x80cu
-#define SE_HW_TX        0xe24u
-#define SE_HW_RX        0xe28u
-#define SE_RX_WM_IRQ    (1u << 26)
-#define SE_RX_LAST      (1u << 27)
-#define SE_TX_WM_IRQ    (1u << 30)
-#define SE_DONE         (1u << 0)
-#define SE_NACK         (1u << 10)
-#define SE_ERRORS       (0x3eu | (1u << 9) | (1u << 10) | (1u << 12) | (1u << 13) | (3u << 24) | (3u << 28))
-#define SE_EVENTS       (SE_DONE | SE_ERRORS | SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)
-#define SE_PACK0        0x0007f8feu
-#define SE_PACK1        0x000ffefeu
 
 /* DRV2624 */
 #define DRV_ID          0x00
@@ -115,10 +80,9 @@ static uint64_t hap_spmi_chnls_pa, hap_spmi_obs_pa;
 #define DRV_OL_PERIOD_L 0x2f
 
 static struct {
-	vm_offset_t se, gcc, tlmm, sp_core, sp_cnfg;
+	struct nami_geni_bus *bus;
+	vm_offset_t sp_core, sp_cnfg;
 	bool ready, dead;
-	uint32_t irq_last;
-	unsigned sent, got;
 } hp;
 static uint32_t hap_se9_khz = 400;      /* SYS-08: 400 kHz Fast Mode (fallback: 100 via se9khz=100 or kern.sweet_se9_khz) */
 static bool hap_drv_rtp;                /* SYS-08: DRV_MODE[1:0] already 0 (RTP); skip redundant read-modify-write per tap */
@@ -153,18 +117,6 @@ hap_sleep(unsigned ms)
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&hap_sleep_chan, THREAD_UNINT, deadline);
 	thread_block(THREAD_CONTINUE_NULL);
-}
-
-static bool
-hap_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
-{
-	for (unsigned i = 0; i < 5000; ++i) {
-		if (!(hap_rd(base, off) & mask)) {
-			return true;
-		}
-		delay(1);
-	}
-	return false;
 }
 
 /* ---- PM7250B GPIO1 through the APPS EE's SPMI channel (shim/spmi.c) ---- */
@@ -245,225 +197,17 @@ hap_enable_line(void)
 	return true;
 }
 
-/* ---- SE9 clocks, pins, FIFO mode (sweet_touch.c) ---- */
-
-static bool
-hap_clocks(void)
-{
-	hap_wr(hp.gcc, HAP_GCC_VOTE, hap_rd(hp.gcc, HAP_GCC_VOTE) | HAP_GCC_BITS);
-	uint32_t cfg = hap_rd(hp.gcc, HAP_RCG + 4u), dfs = hap_rd(hp.gcc, HAP_RCG + 0x14u);
-	printf("SWEET HAPTIC: gcc vote %#x rcg %#x cfg %#x dfs %#x\n", hap_rd(hp.gcc, HAP_GCC_VOTE),
-	    hap_rd(hp.gcc, HAP_RCG), cfg, dfs);
-	if (dfs & 1u) {
-		cfg = hap_rd(hp.gcc, HAP_RCG + 0x1cu);
-		if ((cfg & 0x371fu) != 1u) {
-			printf("SWEET HAPTIC: DFS level 0 %#x is not XO/1\n", cfg);
-			return false;
-		}
-	} else {
-		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;      /* XO, divider 1: 19.2 MHz */
-		hap_wr(hp.gcc, HAP_RCG + 4u, cfg);
-		hap_wr(hp.gcc, HAP_RCG, hap_rd(hp.gcc, HAP_RCG) | 1u);
-		if (!hap_wait_clear(hp.gcc, HAP_RCG, 1u)) {
-			printf("SWEET HAPTIC: RCG update timeout\n");
-			return false;
-		}
-	}
-	/*
-	 * 0909: s_ahb (0x18008) is hardware clock gated (gcc-lito hwcg_reg 0x18008, HW_CTL bit 1 set): its
-	 * CLK_OFF reads 1 while idle (r9: 0x80000002), so only the other branches must report running.
-	 */
-	uint32_t sahb = hap_rd(hp.gcc, 0x18008);
-	if (sahb & 2u) {
-		printf("SWEET HAPTIC: s_ahb %#x is hardware gated: not checked\n", sahb);
-	}
-	static const uint32_t branches[] = { 0x18004, 0x18008, 0x23138, 0x23140, 0x1839c };
-	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
-		if (branches[i] == 0x18008 && (sahb & 2u)) {
-			continue;
-		}
-		if (!hap_wait_clear(hp.gcc, branches[i], 1u << 31)) {
-			printf("SWEET HAPTIC: GCC branch %#x halted (%#x)\n", branches[i], hap_rd(hp.gcc, branches[i]));
-			return false;
-		}
-	}
-	return true;
-}
-
-static void
-hap_pins(void)
-{
-	for (unsigned pin = HAP_PIN_SDA; pin <= HAP_PIN_SCL; pin++) {
-		uint32_t off = 0x1000u * pin;           /* pinctrl-lito: tile base + 0x1000 * gpio */
-		uint32_t cfg = hap_rd(hp.tlmm, off);
-		cfg = (cfg & ~0x3ffu) | (1u << 2);      /* function 1 (qup13), no pull, 2 mA, input */
-		hap_wr(hp.tlmm, off, cfg);
-	}
-}
-
-static void
-hap_set_scl_khz(unsigned khz)
-{
-	/* Linux drivers/i2c/busses/i2c-qcom-geni.c timing table for 19.2 MHz SE clock */
-	if (khz >= 400u) {
-		hap_wr(hp.se, SE_MCLK, (2u << 4) | 1u);
-		hap_wr(hp.se, SE_SCL, (5u << 20) | (12u << 10) | 24u);  /* 400 kHz from 19.2 MHz */
-		hap_se9_khz = 400u;
-	} else {
-		hap_wr(hp.se, SE_MCLK, (7u << 4) | 1u);
-		hap_wr(hp.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz from 19.2 MHz */
-		hap_se9_khz = 100u;
-	}
-}
-
-static bool
-hap_se_init(void)
-{
-	uint32_t fw = hap_rd(hp.se, SE_FW), tx = hap_rd(hp.se, SE_HW_TX), rx = hap_rd(hp.se, SE_HW_RX);
-	printf("SWEET HAPTIC: se9 fw %#x proto %u status %#x tx %#x rx %#x\n", fw, (fw >> 8) & 0xffu,
-	    hap_rd(hp.se, SE_STATUS), tx, rx);
-	if (((fw >> 8) & 0xffu) != 3u || (hap_rd(hp.se, 0x64) & 1u) ||
-	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
-	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
-		printf("SWEET HAPTIC: SE9 has no I2C firmware with 32-bit FIFOs (proto %u)\n", (fw >> 8) & 0xffu);
-		return false;
-	}
-	if (hap_rd(hp.se, SE_STATUS) & 0x1001u) {
-		printf("SWEET HAPTIC: SE9 busy (shared with another EE?)\n");
-		return false;
-	}
-	hap_wr(hp.se, 0xe18, 0);
-	hap_wr(hp.se, 0xe1c, 0);
-	hap_wr(hp.se, 0x644, 0);
-	hap_wr(hp.se, SE_IRQ_CLR, 0xffffffffu);
-	hap_wr(hp.se, 0x648, 0xffffffffu);
-	hap_wr(hp.se, SE_DMA, 0);
-	hap_wr(hp.se, 0x28, hap_rd(hp.se, 0x28) | 0x7fu);
-	hap_wr(hp.se, 0xe30, hap_rd(hp.se, 0xe30) | 0x0fu);
-	hap_wr(hp.se, 0x24, 0x7f);
-	hap_wr(hp.se, 0x20, 1);
-	hap_wr(hp.se, SE_CLK_SEL, 0);
-	{
-		uint32_t khz = hap_se9_khz;
-		(void)PE_parse_boot_argn("se9khz", &khz, sizeof(khz));
-		hap_set_scl_khz(khz);
-	}
-	hap_wr(hp.se, 0x254, 0);
-	hap_wr(hp.se, 0x260, SE_PACK0);
-	hap_wr(hp.se, 0x264, SE_PACK1);
-	hap_wr(hp.se, 0x284, SE_PACK0);
-	hap_wr(hp.se, 0x288, SE_PACK1);
-	hap_wr(hp.se, SE_TX_WM, 0);
-	hap_wr(hp.se, 0x810, 0);
-	hap_wr(hp.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
-	hap_wr(hp.se, SE_IRQ_EN, SE_EVENTS);
-	return hap_rd(hp.se, 0x260) == SE_PACK0 && hap_rd(hp.se, 0x284) == SE_PACK0 &&
-	       !(hap_rd(hp.se, SE_TX_COUNT) & 0xfffffffu) && !(hap_rd(hp.se, SE_RX_COUNT) & 0x1ffffffu);
-}
-
-static void
-hap_abort(void)
-{
-	hap_wr(hp.se, SE_CTRL, 2);
-	for (unsigned i = 0; i < 5000 && !(hap_rd(hp.se, SE_IRQ) & (1u << 5)); ++i) {
-		delay(1);
-	}
-	for (unsigned i = 0; i < 64 && (hap_rd(hp.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
-		(void)hap_rd(hp.se, SE_RX);
-	}
-	hap_wr(hp.se, SE_IRQ_CLR, 0xffffffffu);
-	if (!hap_wait_clear(hp.se, SE_STATUS, 1u)) {
-		hp.dead = true;
-		printf("SWEET HAPTIC: abort failed; stopping\n");
-	}
-}
-
-/* One FIFO message: TX at most 8 bytes or RX at most 8 bytes (sweet_touch.c touch_msg_run). */
-static int
-hap_msg_to(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool stretch)
-{
-	if (hp.dead || nt > 64 || nr > 8 || (nt && nr) || (!nt && !nr)) {
-		return EIO;
-	}
-	if (!hap_wait_clear(hp.se, SE_STATUS, 1u)) {
-		hp.dead = true;
-		return EBUSY;
-	}
-	hp.sent = hp.got = 0;
-	hap_wr(hp.se, SE_IRQ_CLR, 0xffffffffu);
-	hap_wr(hp.se, SE_TX_WM, nt ? 1u : 0u);
-	hap_wr(hp.se, nr ? SE_RX_LEN : SE_TX_LEN, nr ? nr : nt);
-	hap_wr(hp.se, SE_CMD, ((nr ? 2u : 1u) << 27) | ((uint32_t)addr << 9) | (stretch ? 4u : 0u));
-	int err = ETIMEDOUT;
-	for (unsigned i = 0; i < 20000; ++i) {
-		uint32_t irq = hp.irq_last = hap_rd(hp.se, SE_IRQ);
-		if (irq & SE_ERRORS) {
-			err = (irq & SE_NACK) ? ENXIO : EIO;
-			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
-				delay(1);
-				irq = hap_rd(hp.se, SE_IRQ);
-			}
-			if ((irq & SE_DONE) && !(hap_rd(hp.se, SE_STATUS) & 1u)) {
-				hap_wr(hp.se, SE_IRQ_CLR, irq);
-				return err;
-			}
-			break;
-		}
-		if (nt && !hp.sent && (irq & SE_TX_WM_IRQ)) {
-			for (unsigned w = 0; w * 4u < nt; ++w) {
-				uint32_t word = 0;
-				for (unsigned j = 0; j < 4 && w * 4u + j < nt; ++j) {
-					word |= (uint32_t)tx[w * 4u + j] << (8u * j);
-				}
-				hap_wr(hp.se, SE_TX, word);
-			}
-			hp.sent = nt;
-			hap_wr(hp.se, SE_TX_WM, 0);
-		}
-		uint32_t count = hap_rd(hp.se, SE_RX_COUNT) & 0x1ffffffu;
-		if (count > 4) {
-			err = EIO;
-			break;
-		}
-		while (count--) {
-			uint32_t word = hap_rd(hp.se, SE_RX);
-			for (unsigned j = 0; j < 4 && hp.got < nr; ++j) {
-				rx[hp.got++] = (uint8_t)(word >> (8u * j));
-			}
-		}
-		if (irq & SE_DONE) {
-			irq = hap_rd(hp.se, SE_IRQ);
-			if (irq & SE_ERRORS) {
-				continue;
-			}
-			hap_wr(hp.se, SE_IRQ_CLR, irq);
-			return hp.got == nr && hp.sent == nt ? 0 : EIO;
-		}
-		hap_wr(hp.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
-		delay(1);
-	}
-	hap_abort();
-	return err;
-}
-
-static int
-hap_msg(const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool stretch)
-{
-	return hap_msg_to(HAP_ADDR, tx, nt, rx, nr, stretch);
-}
-
 static int
 drv_read(uint8_t reg, uint8_t *val)
 {
-	int err = hap_msg(&reg, 1, NULL, 0, true);
-	return err ? err : hap_msg(NULL, 0, val, 1, false);
+	return nami_geni_i2c_xfer(hp.bus, HAP_ADDR, &reg, 1, val, 1);
 }
 
 static int
 drv_write(uint8_t reg, uint8_t val)
 {
 	uint8_t b[2] = { reg, val };
-	return hap_msg(b, 2, NULL, 0, false);
+	return nami_geni_i2c_xfer(hp.bus, HAP_ADDR, b, 2, NULL, 0);
 }
 
 static int
@@ -544,41 +288,40 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 	uint32_t mode = 0;
 	PE_parse_boot_argn("sweethaptic", &mode, sizeof(mode));
 	hap_sleep(8000);
-	uint64_t gcc_pa = 0, se_pa = 0, tlmm_pa = 0, sp_core_pa = 0, sp_cnfg_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
-	    !nami_soc_pa(NAMI_PA_HAPTICS_SE, &se_pa) ||
-	    !nami_soc_pa(NAMI_PA_TLMM_WEST, &tlmm_pa) ||
-	    !nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
+	uint64_t sp_core_pa = 0, sp_cnfg_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &sp_cnfg_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &hap_spmi_chnls_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_OBS, &hap_spmi_obs_pa)) {
-		printf("SWEET HAPTIC: missing board address, skipping\n");
+		printf("SWEET HAPTIC: missing spmi board address, skipping\n");
 		goto out;
 	}
-	hp.gcc = ml_io_map((vm_offset_t)gcc_pa, 0x60000);
-	hp.se = ml_io_map((vm_offset_t)se_pa, 0x4000);
-	hp.tlmm = ml_io_map((vm_offset_t)tlmm_pa, 0x40000);
 	hp.sp_core = ml_io_map((vm_offset_t)sp_core_pa, 0x2000);
 	hp.sp_cnfg = ml_io_map((vm_offset_t)sp_cnfg_pa, 0x1000);
-	if (!hp.gcc || !hp.se || !hp.tlmm || !hp.sp_core || !hp.sp_cnfg) {
-		printf("SWEET HAPTIC: mapping failed\n");
+	if (!hp.sp_core || !hp.sp_cnfg) {
+		printf("SWEET HAPTIC: SPMI mapping failed\n");
 		goto out;
 	}
 	if (!hap_enable_line()) {
 		goto out;
 	}
 	hap_sleep(5);
-	if (!hap_clocks()) {
+	uint32_t khz = hap_se9_khz;
+	(void)PE_parse_boot_argn("se9khz", &khz, sizeof(khz));
+	hp.bus = nami_geni_i2c_open_se(NAMI_PA_HAPTICS_SE, khz, true);
+	if (!hp.bus) {
+		printf("SWEET HAPTIC: SE9 I2C open failed\n");
 		goto out;
 	}
-	hap_pins();
-	if (!hap_se_init()) {
-		goto out;
+	if (khz != nami_geni_i2c_get_khz(hp.bus)) {
+		(void)nami_geni_i2c_set_khz(hp.bus, khz);
 	}
+	hap_se9_khz = nami_geni_i2c_get_khz(hp.bus);
 	uint8_t id = 0xff, st = 0xff;
 	int err = drv_read(DRV_ID, &id);
 	(void)drv_read(DRV_STATUS, &st);
-	printf("SWEET HAPTIC: drv2624 id %#x status %#x (err %d, irq %#x)\n", id, st, err, hp.irq_last);
+	printf("SWEET HAPTIC: drv2624 id %#x status %#x (err %d, irq %#x)\n", id, st, err,
+	    nami_geni_bus_last_irq(hp.bus));
 	if (err || (id & 0xf0) != 0x00) {
 		printf("SWEET HAPTIC: no DRV2624 at 0x5a\n");
 		goto out;
@@ -667,26 +410,6 @@ out:
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-/*
- * 0919: another device on SE9 (the SLG51000 camera PMIC at 0x75, bsd/dev/sweet_cam.c): write nt bytes,
- * then (with a repeated start) read nr bytes, under the motor's lock. Only once the bus is up.
- */
-int sweet_se9_xfer(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr);
-int
-sweet_se9_xfer(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr)
-{
-	if (!hp.ready || hp.dead || addr == HAP_ADDR || nt == 0 || nt > 64 || nr > 8) {
-		return ENXIO;
-	}
-	lck_mtx_lock(&sweet_haptic_lock);
-	int err = hap_msg_to(addr, tx, nt, NULL, 0, nr != 0);
-	if (!err && nr) {
-		err = hap_msg_to(addr, NULL, 0, rx, nr, false);
-	}
-	lck_mtx_unlock(&sweet_haptic_lock);
-	return err;
-}
-
 /* The motor on at strength (1..127) for at least ms more, from the driver's thread; newest wins. */
 int
 sweet_haptic_drive(unsigned ms, unsigned strength)
@@ -747,8 +470,9 @@ sysctl_sweet_se9_khz SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	lck_mtx_lock(&sweet_haptic_lock);
-	if (hp.ready && !hp.dead && hp.se != 0 && hap_wait_clear(hp.se, SE_STATUS, 1u)) {
-		hap_set_scl_khz((unsigned)value);
+	if (hp.bus != NULL) {
+		(void)nami_geni_i2c_set_khz(hp.bus, (unsigned)value);
+		hap_se9_khz = nami_geni_i2c_get_khz(hp.bus);
 		printf("SWEET HAPTIC: SE9 I2C clock set to %u kHz\n", hap_se9_khz);
 	} else {
 		hap_se9_khz = (unsigned)value;

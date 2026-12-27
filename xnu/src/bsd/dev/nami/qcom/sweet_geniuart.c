@@ -79,81 +79,82 @@ struct btuart_stats {
 #define BTUART_SET_OS   _IOW('B', 7, uint32_t)
 
 #include <pexpert/arm64/nami_board.h>
-#define GU_VOTE_OFF     0x52000u        /* GCC + 0x52000: APCS_CLOCK_BRANCH_ENA_VOTE_1 at +8 */
-#define GU_GCC17_OFF    0x17000u        /* GCC + 0x17000: wrap0 AHB branches, SE5 branch + RCG */
-#define GU_TLMM_OFF     0x26000u        /* TLMM EAST + GPIO 38 * 0x1000 */
-#define GU_SWCTRL_OFF   0x49000u        /* TLMM EAST + GPIO 73 * 0x1000 */
+#include "nami_tlmm.h"
+#include "nami_geni.h"
+#define GU_GCC17_OFF    0x17000u        /* GCC + 0x17000: SE5 RCG for dynamic baud changes */
+#define GU_PIN_FIRST    38u             /* GPIO 38 CTS, 39 RTS, 40 TX, 41 RX (qup05 func 1) */
+#define GU_PIN_SWCTRL   73u             /* WCN3998 SW_CTRL */
 static uint32_t gu_intid;
 #define GU_VOTE_BITS    ((1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 15))
 #define GU_RCG          0x600u          /* in the GCC17 page: 0x17600 */
 #define GU_CBCR_S5      0x5fcu
 #define GU_RING         16384u
 
-/* SE registers */
-#define FORCE_DEFAULT   0x020u
-#define OUTPUT_CTRL     0x024u
-#define CGC_CTRL        0x028u
-#define GENI_STATUS     0x040u
-#define M_CLK_CFG       0x048u
-#define S_CLK_CFG       0x04cu
-#define IF_DISABLE_RO   0x064u
-#define FW_REVISION     0x068u
-#define CLK_SEL         0x07cu
-#define UART_LOOPBACK   0x22cu
-#define BYTE_GRAN       0x254u
-#define DMA_MODE_EN     0x258u
-#define TX_TRANS_CFG    0x25cu
-#define TX_PACK0        0x260u
-#define TX_PACK1        0x264u
-#define TX_WORD_LEN     0x268u
-#define TX_STOP_LEN     0x26cu
-#define TX_TRANS_LEN    0x270u
-#define RX_TRANS_CFG    0x280u
-#define RX_PACK0        0x284u
-#define RX_PACK1        0x288u
-#define RX_WORD_LEN     0x28cu
+/* SE registers (aliases to shared nami_geni.h definitions) */
+#define FORCE_DEFAULT   NAMI_GENI_FORCE_DEFAULT
+#define OUTPUT_CTRL     NAMI_GENI_OUTPUT_CTRL
+#define CGC_CTRL        NAMI_GENI_CGC_CTRL
+#define GENI_STATUS     NAMI_GENI_STATUS
+#define M_CLK_CFG       NAMI_GENI_M_CLK_CFG
+#define S_CLK_CFG       NAMI_GENI_S_CLK_CFG
+#define IF_DISABLE_RO   NAMI_GENI_IF_DISABLE_RO
+#define FW_REVISION     NAMI_GENI_FW_REVISION
+#define CLK_SEL         NAMI_GENI_CLK_SEL
+#define UART_LOOPBACK   NAMI_GENI_LOOPBACK
+#define BYTE_GRAN       NAMI_GENI_BYTE_GRAN
+#define DMA_MODE_EN     NAMI_GENI_DMA_MODE_EN
+#define TX_TRANS_CFG    NAMI_GENI_TX_TRANS_CFG
+#define TX_PACK0        NAMI_GENI_TX_PACK0
+#define TX_PACK1        NAMI_GENI_TX_PACK1
+#define TX_WORD_LEN     NAMI_GENI_TX_WORD_LEN
+#define TX_STOP_LEN     NAMI_GENI_TX_LEN
+#define TX_TRANS_LEN    NAMI_GENI_RX_LEN
+#define RX_TRANS_CFG    NAMI_GENI_RX_TRANS_CFG
+#define RX_PACK0        NAMI_GENI_RX_PACK0
+#define RX_PACK1        NAMI_GENI_RX_PACK1
+#define RX_WORD_LEN     NAMI_GENI_RX_WORD_LEN
 #define RX_STALE_CNT    0x294u
 #define TX_PARITY       0x2a4u
 #define RX_PARITY       0x2a8u
 #define MANUAL_RFR      0x2acu
-#define M_CMD0          0x600u
-#define M_CMD_CTRL      0x604u
-#define M_IRQ_STATUS    0x610u
-#define M_IRQ_EN        0x614u
-#define M_IRQ_CLEAR     0x618u
-#define S_CMD0          0x630u
-#define S_CMD_CTRL      0x634u
-#define S_IRQ_STATUS    0x640u
-#define S_IRQ_EN        0x644u
-#define S_IRQ_CLEAR     0x648u
-#define TX_FIFO         0x700u
-#define RX_FIFO         0x780u
-#define TX_FIFO_STATUS  0x800u
-#define RX_FIFO_STATUS  0x804u
-#define TX_WM           0x80cu
-#define RX_WM           0x810u
-#define RX_RFR_WM       0x814u
-#define GENI_IOS        0x908u
-#define DMA_TX_IRQ_STAT 0xc40u
-#define DMA_TX_IRQ_CLR  0xc44u
-#define DMA_RX_IRQ_STAT 0xd40u
-#define DMA_RX_IRQ_CLR  0xd44u
-#define GSI_EVENT_EN    0xe18u
-#define SE_IRQ_EN       0xe1cu
-#define HW_PARAM_0      0xe24u
-#define HW_PARAM_1      0xe28u
-#define DMA_GEN_CFG     0xe30u
+#define M_CMD0          NAMI_GENI_M_CMD0
+#define M_CMD_CTRL      NAMI_GENI_M_CMD_CTRL
+#define M_IRQ_STATUS    NAMI_GENI_M_IRQ_STATUS
+#define M_IRQ_EN        NAMI_GENI_M_IRQ_EN
+#define M_IRQ_CLEAR     NAMI_GENI_M_IRQ_CLEAR
+#define S_CMD0          NAMI_GENI_S_CMD0
+#define S_CMD_CTRL      NAMI_GENI_S_CMD_CTRL
+#define S_IRQ_STATUS    NAMI_GENI_S_IRQ_STATUS
+#define S_IRQ_EN        NAMI_GENI_S_IRQ_EN
+#define S_IRQ_CLEAR     NAMI_GENI_S_IRQ_CLEAR
+#define TX_FIFO         NAMI_GENI_TX_FIFO
+#define RX_FIFO         NAMI_GENI_RX_FIFO
+#define TX_FIFO_STATUS  NAMI_GENI_TX_FIFO_STATUS
+#define RX_FIFO_STATUS  NAMI_GENI_RX_FIFO_STATUS
+#define TX_WM           NAMI_GENI_TX_WM
+#define RX_WM           NAMI_GENI_RX_WM
+#define RX_RFR_WM       NAMI_GENI_RX_RFR_WM
+#define GENI_IOS        NAMI_GENI_IOS
+#define DMA_TX_IRQ_STAT NAMI_GENI_DMA_TX_IRQ_STAT
+#define DMA_TX_IRQ_CLR  NAMI_GENI_DMA_TX_IRQ_CLR
+#define DMA_RX_IRQ_STAT NAMI_GENI_DMA_RX_IRQ_STAT
+#define DMA_RX_IRQ_CLR  NAMI_GENI_DMA_RX_IRQ_CLR
+#define GSI_EVENT_EN    NAMI_GENI_GSI_EVENT_EN
+#define SE_IRQ_EN       NAMI_GENI_SE_IRQ_EN
+#define HW_PARAM_0      NAMI_GENI_HW_PARAM_0
+#define HW_PARAM_1      NAMI_GENI_HW_PARAM_1
+#define DMA_GEN_CFG     NAMI_GENI_DMA_GEN_CFG
 
-#define M_ACTIVE        (1u << 0)
-#define S_ACTIVE        (1u << 12)
-#define CMD_DONE        (1u << 0)
-#define CMD_CANCEL      (1u << 4)
-#define CMD_ABORT       (1u << 5)
+#define M_ACTIVE        NAMI_GENI_M_ACTIVE
+#define S_ACTIVE        NAMI_GENI_S_ACTIVE
+#define CMD_DONE        NAMI_GENI_CMD_DONE
+#define CMD_CANCEL      NAMI_GENI_CMD_CANCEL
+#define CMD_ABORT       NAMI_GENI_CMD_ABORT
 #define S_RX_WR_ERR     (1u << 25)
-#define S_RX_WM_IRQ     (1u << 26)
-#define S_RX_LAST_IRQ   (1u << 27)
+#define S_RX_WM_IRQ     NAMI_GENI_RX_WM_IRQ
+#define S_RX_LAST_IRQ   NAMI_GENI_RX_LAST_IRQ
 #define S_GP_IRQS       (0xfu << 9)
-#define M_TX_WM_IRQ     (1u << 30)
+#define M_TX_WM_IRQ     NAMI_GENI_TX_WM_IRQ
 #define M_COMMON_EN     (0x7eu | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29))
 #define S_COMMON_EN     (0x3eu | (0x1fu << 9) | (1u << 24) | (1u << 25))
 #define S_RX_EN         (S_RX_WM_IRQ | S_RX_LAST_IRQ)
@@ -183,8 +184,8 @@ static LCK_SPIN_DECLARE(gu_spin, &gu_grp);
 static LCK_MTX_DECLARE(gu_mtx, &gu_grp);
 
 static struct {
-	vm_offset_t se, wrap, vote, gcc, tlmm[4], sw_ctrl;
-	bool mapped, hw_ok, irq_attached, open, rx_masked, abort_rx;
+	vm_offset_t se, wrap, gcc;
+	bool mapped, hw_ok, irq_attached, open, rx_masked, abort_rx, sw_ctrl_ok;
 	unsigned depth, os;
 	uint32_t timeout_ms;
 	uint32_t ring_head, ring_tail;
@@ -194,24 +195,10 @@ static struct {
 } gu;
 static uint8_t gu_ring[GU_RING];
 
-static uint32_t
-gu_rd(vm_offset_t base, uint32_t off)
-{
-	uint32_t v = *(volatile uint32_t *)(base + off);
-	__asm__ volatile ("dmb oshld" ::: "memory");
-	return v;
-}
-
-static void
-gu_wr(vm_offset_t base, uint32_t off, uint32_t val)
-{
-	__asm__ volatile ("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(base + off) = val;
-	__asm__ volatile ("dsb osh" ::: "memory");
-}
-
-#define SE_RD(o)        gu_rd(gu.se, (o))
-#define SE_WR(o, v)     gu_wr(gu.se, (o), (v))
+#define gu_rd(b, o)     nami_geni_rd((b), (o))
+#define gu_wr(b, o, v)  nami_geni_wr((b), (o), (v))
+#define SE_RD(o)        nami_geni_rd(gu.se, (o))
+#define SE_WR(o, v)     nami_geni_wr(gu.se, (o), (v))
 
 static boolean_t
 gu_lock(void)
@@ -239,42 +226,29 @@ gu_sleep(void *chan, unsigned us, bool interruptible)
 }
 
 static bool
-gu_wait_se(uint32_t off, uint32_t mask, bool set, unsigned us)
-{
-	for (unsigned i = 0; i <= us; i += 10) {
-		if (!!(SE_RD(off) & mask) == set) {
-			return true;
-		}
-		delay(10);
-	}
-	return false;
-}
-
-static bool
 gu_map(void)
 {
 	if (gu.mapped) {
 		return true;
 	}
-	uint64_t se_pa = 0, wrap_pa = 0, gcc_pa = 0, east_pa = 0;
+	uint64_t se_pa = 0, wrap_pa = 0, gcc_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_BT_UART_SE, &se_pa) ||
 	    !nami_soc_pa(NAMI_PA_QUP0_WRAPPER, &wrap_pa) ||
-	    !nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
-	    !nami_soc_pa(NAMI_PA_TLMM_EAST, &east_pa)) {
+	    !nami_soc_pa(NAMI_PA_GCC, &gcc_pa)) {
 		printf("SWEET BTUART: missing board address, skipping\n");
 		return false;
 	}
 	gu.se = ml_io_map((vm_offset_t)se_pa, 0x1000);
 	gu.wrap = ml_io_map((vm_offset_t)wrap_pa, 0x1000);
-	gu.vote = ml_io_map((vm_offset_t)(gcc_pa + GU_VOTE_OFF), 0x1000);
 	gu.gcc = ml_io_map((vm_offset_t)(gcc_pa + GU_GCC17_OFF), 0x1000);
+	bool pins_ok = true;
 	for (unsigned i = 0; i < 4; i++) {
-		gu.tlmm[i] = ml_io_map((vm_offset_t)(east_pa + GU_TLMM_OFF + 0x1000ULL * i), 0x1000);
+		pins_ok = pins_ok && nami_tlmm_pin_ready(GU_PIN_FIRST + i);
 	}
-	gu.sw_ctrl = ml_io_map((vm_offset_t)(east_pa + GU_SWCTRL_OFF), 0x1000);
-	gu.mapped = gu.se && gu.wrap && gu.vote && gu.gcc && gu.tlmm[0] && gu.tlmm[1] && gu.tlmm[2] && gu.tlmm[3];
+	gu.sw_ctrl_ok = nami_tlmm_pin_ready(GU_PIN_SWCTRL);
+	gu.mapped = gu.se && gu.wrap && gu.gcc && pins_ok;
 	if (!gu.mapped) {
-		printf("SWEET BTUART: ml_io_map failed\n");
+		printf("SWEET BTUART: mapping failed\n");
 	}
 	return gu.mapped;
 }
@@ -282,24 +256,14 @@ gu_map(void)
 static bool
 gu_clocks(void)
 {
-	gu_wr(gu.vote, 0x8, gu_rd(gu.vote, 0x8) | GU_VOTE_BITS);
-	static const uint32_t br[] = { 0x004, 0x008, GU_CBCR_S5 };      /* m_ahb, s_ahb, s5 */
-	for (unsigned i = 0; i < 3; i++) {
-		uint32_t c = 0;
-		bool ok = false;
-		for (unsigned t = 0; t < 500 && !ok; t++) {
-			c = gu_rd(gu.gcc, br[i]);
-			ok = (c & 2u) || !(c & (1u << 31));     /* hardware-gated: reads halted while idle */
-			if (!ok) {
-				delay(10);
-			}
-		}
-		if (!ok) {
-			printf("SWEET BTUART: GCC branch 0x17%03x halted (%#x); not touching SE5\n", br[i], c);
-			return false;
-		}
-	}
-	return true;
+	static const struct nami_geni_clk_desc clk = {
+		.vote_off  = 0x52008u,
+		.vote_bits = GU_VOTE_BITS,
+		.rcg_off   = 0, /* baud-dependent RCG programmed by gu_set_clock() */
+		.branches  = { 0x17004u, 0x17008u, 0x17000u + GU_CBCR_S5 },
+		.nbranches = 3u,
+	};
+	return nami_geni_clocks_enable(&clk, "se5-btuart");
 }
 
 /* source clock for baud * oversampling: a table row (RCG programmed) or a DFS level (CLK_SEL) */
@@ -459,14 +423,7 @@ gu_isr(__unused void *arg)
 static void
 gu_stop_rx(void)
 {
-	if (SE_RD(GENI_STATUS) & S_ACTIVE) {
-		SE_WR(S_CMD_CTRL, 1u << 2);
-		if (!gu_wait_se(S_IRQ_STATUS, CMD_CANCEL, true, 2000)) {
-			SE_WR(S_CMD_CTRL, 1u << 1);
-			(void)gu_wait_se(S_CMD_CTRL, 1u << 1, false, 2000);
-			SE_WR(FORCE_DEFAULT, 1);
-		}
-	}
+	nami_geni_se_cancel_abort_s(gu.se);
 	boolean_t st = gu_lock();
 	(void)gu_drain_locked();
 	SE_WR(S_IRQ_CLEAR, 0xffffffffu);
@@ -476,12 +433,7 @@ gu_stop_rx(void)
 static void
 gu_cancel_tx(void)
 {
-	SE_WR(M_CMD_CTRL, 1u << 2);
-	if (!gu_wait_se(M_IRQ_STATUS, CMD_CANCEL, true, 2000)) {
-		SE_WR(M_CMD_CTRL, 1u << 1);
-		(void)gu_wait_se(M_IRQ_STATUS, CMD_ABORT, true, 2000);
-	}
-	SE_WR(M_IRQ_CLEAR, 0xffffffffu);
+	nami_geni_se_cancel_abort_m(gu.se);
 }
 
 static void
@@ -522,32 +474,24 @@ gu_hw_init(void)
 	}
 	gu.os = os;
 	gu.st.oversampling = os;
-	/* pins: [1:0] pull (CTS none, RTS down, TX up, RX none as the DT), [5:2] function 1 = qup05, 2 mA */
-	static const uint32_t pull[4] = { 0, 1, 3, 0 };
+	/* pins: CTS none, RTS down, TX up, RX none as the DT; function 1 = qup05, 2 mA */
+	static const unsigned pull[4] = {
+		NAMI_GPIO_PULL_NONE, NAMI_GPIO_PULL_DOWN, NAMI_GPIO_PULL_UP, NAMI_GPIO_PULL_NONE
+	};
 	for (unsigned i = 0; i < 4; i++) {
-		gu_wr(gu.tlmm[i], 0, (gu_rd(gu.tlmm[i], 0) & ~0x3ffu) | (1u << 2) | pull[i]);
+		(void)nami_gpio_cfg(GU_PIN_FIRST + i, 1u, pull[i], NAMI_GPIO_DRV_2MA, false, false);
 	}
 	if (status & (M_ACTIVE | S_ACTIVE)) {
 		gu_cancel_tx();
 		gu_stop_rx();
 	}
-	SE_WR(SE_IRQ_EN, 0);
+	nami_geni_se_fifo_common_init(gu.se);
 	SE_WR(RX_STALE_CNT, 10 * 16);
 	SE_WR(TX_PACK0, PACK0);
 	SE_WR(TX_PACK1, PACK1);
 	SE_WR(RX_PACK0, PACK0);
 	SE_WR(RX_PACK1, PACK1);
 	SE_WR(BYTE_GRAN, 0);
-	SE_WR(GSI_EVENT_EN, 0);
-	SE_WR(M_IRQ_CLEAR, 0xffffffffu);
-	SE_WR(S_IRQ_CLEAR, 0xffffffffu);
-	SE_WR(DMA_TX_IRQ_CLR, 0xffffffffu);
-	SE_WR(DMA_RX_IRQ_CLR, 0xffffffffu);
-	SE_WR(CGC_CTRL, SE_RD(CGC_CTRL) | 0x7fu);
-	SE_WR(DMA_GEN_CFG, SE_RD(DMA_GEN_CFG) | 0xfu);
-	SE_WR(OUTPUT_CTRL, 0x7f);
-	SE_WR(FORCE_DEFAULT, 1);
-	SE_WR(DMA_MODE_EN, SE_RD(DMA_MODE_EN) & ~1u);
 	SE_WR(RX_WM, gu.depth / 2);
 	SE_WR(RX_RFR_WM, ((p1 >> 16) & 0x3fu) - 2);
 	SE_WR(M_IRQ_EN, M_COMMON_EN | CMD_DONE);
@@ -1139,10 +1083,10 @@ sweet_btuart_baud_k(void)
 int
 sweet_btuart_sw_ctrl_k(void)
 {
-	if (!gu.sw_ctrl) {
+	if (!gu.sw_ctrl_ok) {
 		return -1;
 	}
-	return (int)(gu_rd(gu.sw_ctrl, 4) & 1u);
+	return (int)nami_gpio_read(GU_PIN_SWCTRL);
 }
 
 #include "nami_startup.h"

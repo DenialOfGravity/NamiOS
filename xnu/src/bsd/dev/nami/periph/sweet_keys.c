@@ -688,6 +688,10 @@ sweet_keys_init(void)
 		return;
 	}
 	uint64_t core_pa = 0, cnfg_pa = 0, obs_pa = 0;
+	(void)nami_spmi_register_range(0u, 0x0800u, 0x08ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(KEYS_GPIO_SID, KEYS_GPIO_BASE, KEYS_GPIO_BASE | 0xffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(2u, 0x1300u, 0x13ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(0u, 0x6100u, 0x61ffu, NAMI_SPMI_PERM_READ);
 	if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cnfg_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_OBS, &obs_pa)) {

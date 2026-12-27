@@ -49,6 +49,8 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
+#include "nami_cpufreq.h"
 #include "sweet_spmi.h"
 #include "sweet_stall.h"    /* 1311 */
 
@@ -74,27 +76,50 @@ void sweet_thermal_start(void);
 #define TS_TRDY         0xe4u
 #define TS_VALID        (1u << 21)
 #define TS_NONE         (-9999)
+#define TS_MAX_CTL      4u
+#define TS_MAX_GRP_SENS 8u
 
-static uint64_t ts_tm_pa[2];
-static vm_offset_t ts_tm[2];
+enum ts_grp_id {
+	TS_GRP_AOSS = 0,
+	TS_GRP_SILVER,
+	TS_GRP_GOLD,
+	TS_GRP_PRIME,
+	TS_GRP_CPUSS,
+	TS_GRP_GPU,
+	TS_GRP_DDR,
+	TS_GRP_NPU,
+	TS_GRP_CAMERA,
+	TS_GRP_COUNT
+};
+
+struct ts_sensor_ref {
+	uint8_t ctl;
+	uint8_t id;
+};
+
+static uint64_t ts_tm_pa[TS_MAX_CTL];
+static vm_offset_t ts_tm[TS_MAX_CTL];
+static uint32_t ts_ctl_phandle[TS_MAX_CTL];
+static unsigned ts_nctl;
+static struct ts_sensor_ref ts_grp[TS_GRP_COUNT][TS_MAX_GRP_SENS];
+static unsigned ts_grp_n[TS_GRP_COUNT];
 static unsigned ts_period_ms = 1000;    /* sample (0964 caps); log every 5th */
 static unsigned ts_tcap = 1;            /* sweettcap */
 static int ts_level;                    /* 0964/GPU-30 thermal level 0-4 */
 static int ts_forced = -1;              /* "w cap N" */
-static LCK_GRP_DECLARE(ts_grp, "sweet_thermal");
-static LCK_MTX_DECLARE(ts_lock, &ts_grp);       /* sampling + policy: thread vs "w" commands */
+static LCK_GRP_DECLARE(ts_grp_lck, "sweet_thermal");
+static LCK_MTX_DECLARE(ts_lock, &ts_grp_lck);   /* sampling + policy: thread vs "w" commands */
 static unsigned ts_chg = 1;             /* 0968 charger policy (sweetchgpol=0: off; writes need sweetchg=1) */
 
 /* Published values, deci-degC (TS_NONE = not read). */
 static int t_aoss = TS_NONE, t_silver = TS_NONE, t_gold = TS_NONE, t_prime = TS_NONE;
 static int t_cpuss = TS_NONE, t_gpu = TS_NONE, t_ddr = TS_NONE, t_npu = TS_NONE;
 static int t_camera = TS_NONE, t_max = TS_NONE;
-static int t_cpu[8] = { TS_NONE, TS_NONE, TS_NONE, TS_NONE, TS_NONE, TS_NONE, TS_NONE, TS_NONE };
 
 SYSCTL_INT(_nami_power, OID_AUTO, temp_aoss, CTLFLAG_RD | CTLFLAG_LOCKED, &t_aoss, 0, "aoss, deci-degC");
 SYSCTL_INT(_nami_power, OID_AUTO, temp_silver, CTLFLAG_RD | CTLFLAG_LOCKED, &t_silver, 0, "hottest A55, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_gold, CTLFLAG_RD | CTLFLAG_LOCKED, &t_gold, 0, "CPU6 A76, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_prime, CTLFLAG_RD | CTLFLAG_LOCKED, &t_prime, 0, "CPU7 A76, deci-degC");
+SYSCTL_INT(_nami_power, OID_AUTO, temp_gold, CTLFLAG_RD | CTLFLAG_LOCKED, &t_gold, 0, "gold cluster, deci-degC");
+SYSCTL_INT(_nami_power, OID_AUTO, temp_prime, CTLFLAG_RD | CTLFLAG_LOCKED, &t_prime, 0, "prime cluster, deci-degC");
 SYSCTL_INT(_nami_power, OID_AUTO, temp_cpuss, CTLFLAG_RD | CTLFLAG_LOCKED, &t_cpuss, 0, "CPU subsystem, deci-degC");
 SYSCTL_INT(_nami_power, OID_AUTO, temp_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &t_gpu, 0, "GPU, deci-degC");
 SYSCTL_INT(_nami_power, OID_AUTO, temp_ddr, CTLFLAG_RD | CTLFLAG_LOCKED, &t_ddr, 0, "DDR, deci-degC");
@@ -103,10 +128,10 @@ SYSCTL_INT(_nami_power, OID_AUTO, temp_camera, CTLFLAG_RD | CTLFLAG_LOCKED, &t_c
 SYSCTL_INT(_nami_power, OID_AUTO, temp_max, CTLFLAG_RD | CTLFLAG_LOCKED, &t_max, 0, "hottest sensor, deci-degC");
 
 static uint32_t
-ts_rd(vm_offset_t base, unsigned off)
+ts_rd(unsigned ctl, unsigned off)
 {
-	sweet_mmio_enter("tsens", (base == ts_tm[0] ? ts_tm_pa[0] : ts_tm_pa[1]) + off);     /* 1311 */
-	uint32_t v = *(volatile uint32_t *)(base + off);
+	sweet_mmio_enter("tsens", ts_tm_pa[ctl] + off);     /* 1311 */
+	uint32_t v = *(volatile uint32_t *)(ts_tm[ctl] + off);
 	__asm__ volatile ("dmb oshld" ::: "memory");
 	sweet_mmio_exit();
 	return v;
@@ -116,13 +141,12 @@ ts_rd(vm_offset_t base, unsigned off)
 static int
 ts_read(unsigned ctl, unsigned n)
 {
-	vm_offset_t tm = ts_tm[ctl];
-	if (!tm || !(ts_rd(tm, TS_TRDY) & (1u << 3))) {
+	if (ctl >= ts_nctl || !ts_tm[ctl] || !(ts_rd(ctl, TS_TRDY) & (1u << 3))) {
 		return TS_NONE;
 	}
 	uint32_t code = 0, prev = 0xffffffffu;
 	for (unsigned i = 0; i < 3; i++) {
-		code = ts_rd(tm, TS_SN_STATUS + 4u * n);
+		code = ts_rd(ctl, TS_SN_STATUS + 4u * n);
 		if (code & TS_VALID) {
 			break;
 		}
@@ -145,29 +169,29 @@ ts_max2(int a, int b)
 	return a > b ? a : b;
 }
 
+static int
+ts_read_grp(enum ts_grp_id g)
+{
+	int m = TS_NONE;
+	for (unsigned i = 0; i < ts_grp_n[g]; i++) {
+		int v = ts_read(ts_grp[g][i].ctl, ts_grp[g][i].id);
+		m = ts_max2(m, v);
+	}
+	return m;
+}
+
 static void
 ts_sample(void)
 {
-	int s[15];
-	for (unsigned i = 0; i < 15; i++) {
-		s[i] = ts_read(0, i);
-	}
-	int silver = TS_NONE;
-	for (unsigned i = 1; i <= 6; i++) {
-		t_cpu[i - 1] = s[i];
-		silver = ts_max2(silver, s[i]);
-	}
-	t_cpu[6] = ts_max2(s[9], s[11]);
-	t_cpu[7] = ts_max2(s[10], s[12]);
-	t_aoss = s[0];
-	t_silver = silver;
-	t_gold = t_cpu[6];
-	t_prime = t_cpu[7];
-	t_cpuss = ts_max2(s[7], s[8]);
-	t_gpu = ts_max2(s[13], s[14]);
-	t_ddr = ts_read(1, 3);
-	t_npu = ts_read(1, 6);
-	t_camera = ts_read(1, 7);
+	t_aoss   = ts_read_grp(TS_GRP_AOSS);
+	t_silver = ts_read_grp(TS_GRP_SILVER);
+	t_gold   = ts_read_grp(TS_GRP_GOLD);
+	t_prime  = ts_read_grp(TS_GRP_PRIME);
+	t_cpuss  = ts_read_grp(TS_GRP_CPUSS);
+	t_gpu    = ts_read_grp(TS_GRP_GPU);
+	t_ddr    = ts_read_grp(TS_GRP_DDR);
+	t_npu    = ts_read_grp(TS_GRP_NPU);
+	t_camera = ts_read_grp(TS_GRP_CAMERA);
 	int m = TS_NONE;
 	const int all[] = { t_aoss, t_silver, t_gold, t_prime, t_cpuss, t_gpu, t_ddr, t_npu, t_camera };
 	for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
@@ -292,8 +316,13 @@ ts_apply_level(int level, int hot)
 	    ts_levels[level].gpu, (ts_tcap & 1) ? "" : " (sweettcap=0: not applied)");
 	ts_level = level;
 	if (ts_tcap & 1) {
-		for (unsigned d = 0; d < 3; d++) {
-			(void)sweet_cpufreq_cap(d, ts_levels[level].khz[d]);
+		unsigned ndom = nami_cpufreq_ndom();
+		if (ndom == 0) {
+			ndom = 3;
+		}
+		for (unsigned d = 0; d < ndom; d++) {
+			unsigned k = d < 3 ? d : 2;
+			(void)sweet_cpufreq_cap(d, ts_levels[level].khz[k]);
 		}
 	}
 	if (ts_tcap & 2) {
@@ -473,7 +502,11 @@ sweet_power_cmd(const char *s, const char *end)
 		if (pc_dom(&s, end, &dom)) {
 			sweet_cpufreq_table_log(dom);
 		} else {
-			for (unsigned d = 0; d < 3; d++) {
+			unsigned ndom = nami_cpufreq_ndom();
+			if (ndom == 0) {
+				ndom = 3;
+			}
+			for (unsigned d = 0; d < ndom; d++) {
 				sweet_cpufreq_table_log(d);
 			}
 		}
@@ -541,6 +574,161 @@ sweet_power_cmd(const char *s, const char *end)
 	}
 }
 
+static void
+ts_grp_add(enum ts_grp_id g, uint8_t ctl, uint8_t id)
+{
+	for (unsigned i = 0; i < ts_grp_n[g]; i++) {
+		if (ts_grp[g][i].ctl == ctl && ts_grp[g][i].id == id) {
+			return;
+		}
+	}
+	if (ts_grp_n[g] < TS_MAX_GRP_SENS) {
+		ts_grp[g][ts_grp_n[g]].ctl = ctl;
+		ts_grp[g][ts_grp_n[g]].id = id;
+		ts_grp_n[g]++;
+	}
+}
+
+static bool
+ts_ends_with(const char *s, const char *suf)
+{
+	size_t sl = strlen(s), fl = strlen(suf);
+	return sl >= fl && strcmp(s + sl - fl, suf) == 0;
+}
+
+static bool
+ts_discover_fdt(void)
+{
+	if (!nami_fdt_available()) {
+		return false;
+	}
+	ts_nctl = 0;
+	int depth = 0;
+	nami_fdt_node_t n = NAMI_FDT_NODE_INVALID;
+	while ((n = nami_fdt_next_node(n, &depth)) != NAMI_FDT_NODE_INVALID && ts_nctl < TS_MAX_CTL) {
+		if (!nami_fdt_node_enabled(n) || !nami_fdt_node_compatible_has_prefix(n, "qcom,tsens")) {
+			continue;
+		}
+		uint64_t pa = 0;
+		if (!nami_fdt_get_reg_by_name(n, "tsens_tm_physical", &pa, NULL) &&
+		    !nami_fdt_get_reg_by_name(n, "tm", &pa, NULL) &&
+		    !nami_fdt_get_reg(n, 1, &pa, NULL)) {
+			continue;
+		}
+		uint32_t ph = 0;
+		(void)nami_fdt_get_u32(n, "phandle", &ph);
+		ts_tm_pa[ts_nctl] = pa;
+		ts_ctl_phandle[ts_nctl] = ph;
+		ts_nctl++;
+	}
+	if (ts_nctl == 0) {
+		return false;
+	}
+	nami_fdt_node_t tz = nami_fdt_find_path("/thermal-zones");
+	if (tz == NAMI_FDT_NODE_INVALID) {
+		tz = nami_fdt_find_path("/soc/thermal-zones");
+	}
+	if (tz == NAMI_FDT_NODE_INVALID) {
+		return false;
+	}
+	/* First pass: check whether cpu-2-* zones exist (distinguishes 3-name vs SM7250 even/odd cpu-1-* layout). */
+	bool has_cpu2 = false;
+	for (nami_fdt_node_t z = nami_fdt_first_child(tz); z != NAMI_FDT_NODE_INVALID; z = nami_fdt_next_sibling(z)) {
+		const char *nm = nami_fdt_node_name(z);
+		if (nm && strncmp(nm, "cpu-2-", 6) == 0) {
+			has_cpu2 = true;
+			break;
+		}
+	}
+	unsigned mapped = 0;
+	for (nami_fdt_node_t z = nami_fdt_first_child(tz); z != NAMI_FDT_NODE_INVALID; z = nami_fdt_next_sibling(z)) {
+		const char *nm = nami_fdt_node_name(z);
+		if (!nm || ts_ends_with(nm, "-step") || ts_ends_with(nm, "-lowf") ||
+		    ts_ends_with(nm, "-lowc") || ts_ends_with(nm, "-pop")) {
+			continue;
+		}
+		if (nami_fdt_u32_count(z, "thermal-sensors") < 2) {
+			continue;
+		}
+		uint32_t ph = 0, sid = 0;
+		if (!nami_fdt_get_u32_index(z, "thermal-sensors", 0, &ph) ||
+		    !nami_fdt_get_u32_index(z, "thermal-sensors", 1, &sid) || sid >= 16u) {
+			continue;
+		}
+		int ctl = -1;
+		for (unsigned c = 0; c < ts_nctl; c++) {
+			if (ts_ctl_phandle[c] != 0 && ts_ctl_phandle[c] == ph) {
+				ctl = (int)c;
+				break;
+			}
+		}
+		if (ctl < 0) {
+			continue;
+		}
+		enum ts_grp_id g = TS_GRP_COUNT;
+		if (strncmp(nm, "aoss0", 5) == 0 || strncmp(nm, "aoss-0", 6) == 0) {
+			g = TS_GRP_AOSS;
+		} else if (strncmp(nm, "cpu-0-", 6) == 0) {
+			g = TS_GRP_SILVER;
+		} else if (strncmp(nm, "cpu-2-", 6) == 0) {
+			g = TS_GRP_PRIME;
+		} else if (strncmp(nm, "cpu-1-", 6) == 0) {
+			if (has_cpu2) {
+				g = TS_GRP_GOLD;
+			} else {
+				unsigned idx = (nm[6] >= '0' && nm[6] <= '9') ? (unsigned)(nm[6] - '0') : 0u;
+				g = (idx & 1u) ? TS_GRP_PRIME : TS_GRP_GOLD;
+			}
+		} else if (strncmp(nm, "cpuss", 5) == 0) {
+			g = TS_GRP_CPUSS;
+		} else if (strncmp(nm, "gpuss", 5) == 0 || strncmp(nm, "gpu-", 4) == 0) {
+			g = TS_GRP_GPU;
+		} else if (strncmp(nm, "ddr", 3) == 0) {
+			g = TS_GRP_DDR;
+		} else if (strncmp(nm, "npu", 3) == 0 || strncmp(nm, "nsp", 3) == 0) {
+			g = TS_GRP_NPU;
+		} else if (strncmp(nm, "camera", 6) == 0 || strncmp(nm, "cam-", 4) == 0) {
+			g = TS_GRP_CAMERA;
+		}
+		if (g != TS_GRP_COUNT) {
+			ts_grp_add(g, (uint8_t)ctl, (uint8_t)sid);
+			mapped++;
+		}
+	}
+	return mapped > 0;
+}
+
+static bool
+ts_discover_board_fallback(void)
+{
+	ts_nctl = 0;
+	if (!nami_soc_pa(NAMI_PA_TSENS0_TM, &ts_tm_pa[0])) {
+		return false;
+	}
+	ts_nctl = 1;
+	if (nami_soc_pa(NAMI_PA_TSENS1_TM, &ts_tm_pa[1])) {
+		ts_nctl = 2;
+	}
+	ts_grp_add(TS_GRP_AOSS, 0, 0);
+	for (uint8_t i = 1; i <= 6; i++) {
+		ts_grp_add(TS_GRP_SILVER, 0, i);
+	}
+	ts_grp_add(TS_GRP_CPUSS, 0, 7);
+	ts_grp_add(TS_GRP_CPUSS, 0, 8);
+	ts_grp_add(TS_GRP_GOLD, 0, 9);
+	ts_grp_add(TS_GRP_GOLD, 0, 11);
+	ts_grp_add(TS_GRP_PRIME, 0, 10);
+	ts_grp_add(TS_GRP_PRIME, 0, 12);
+	ts_grp_add(TS_GRP_GPU, 0, 13);
+	ts_grp_add(TS_GRP_GPU, 0, 14);
+	if (ts_nctl > 1) {
+		ts_grp_add(TS_GRP_DDR, 1, 3);
+		ts_grp_add(TS_GRP_NPU, 1, 6);
+		ts_grp_add(TS_GRP_CAMERA, 1, 7);
+	}
+	return true;
+}
+
 void
 sweet_thermal_start(void)
 {
@@ -552,20 +740,27 @@ sweet_thermal_start(void)
 		printf("SWEET THERMAL: off (sweettherm=0)\n");
 		return;
 	}
-	if (!nami_soc_pa(NAMI_PA_TSENS0_TM, &ts_tm_pa[0]) ||
-	    !nami_soc_pa(NAMI_PA_TSENS1_TM, &ts_tm_pa[1])) {
-		printf("SWEET THERMAL: missing tsens board address, skipping\n");
+	bool from_fdt = ts_discover_fdt();
+	if (!from_fdt && !ts_discover_board_fallback()) {
+		printf("SWEET THERMAL: no TSENS controllers discovered (FDT/board), skipping\n");
 		return;
 	}
-	ts_tm[0] = ml_io_map((vm_offset_t)ts_tm_pa[0], 0x1000);
-	ts_tm[1] = ml_io_map((vm_offset_t)ts_tm_pa[1], 0x1000);
-	if (!ts_tm[0] || !ts_tm[1]) {
+	unsigned mapped_ctl = 0;
+	for (unsigned c = 0; c < ts_nctl; c++) {
+		ts_tm[c] = ml_io_map((vm_offset_t)ts_tm_pa[c], 0x1000);
+		if (ts_tm[c]) {
+			mapped_ctl++;
+		}
+	}
+	if (mapped_ctl == 0) {
 		printf("SWEET THERMAL: map failed\n");
 		return;
 	}
-	printf("SWEET THERMAL: tsens0 trdy %08x s1 %08x, tsens1 trdy %08x s3 %08x\n",
-	    ts_rd(ts_tm[0], TS_TRDY), ts_rd(ts_tm[0], TS_SN_STATUS + 4), ts_rd(ts_tm[1], TS_TRDY),
-	    ts_rd(ts_tm[1], TS_SN_STATUS + 12));
+	printf("SWEET THERMAL: %u/%u controllers from %s (groups: aoss=%u sil=%u gld=%u prm=%u cpuss=%u gpu=%u ddr=%u npu=%u cam=%u)\n",
+	    mapped_ctl, ts_nctl, from_fdt ? "fdt" : "board",
+	    ts_grp_n[TS_GRP_AOSS], ts_grp_n[TS_GRP_SILVER], ts_grp_n[TS_GRP_GOLD], ts_grp_n[TS_GRP_PRIME],
+	    ts_grp_n[TS_GRP_CPUSS], ts_grp_n[TS_GRP_GPU], ts_grp_n[TS_GRP_DDR], ts_grp_n[TS_GRP_NPU],
+	    ts_grp_n[TS_GRP_CAMERA]);
 	thread_t t;
 	if (kernel_thread_start(ts_thread, NULL, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);

@@ -65,7 +65,16 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern int sweet_se9_xfer(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr);
+#include "nami_geni.h"
+static struct nami_geni_bus *cam_se9;
+static struct nami_geni_bus *
+cam_se9_bus(void)
+{
+	if (cam_se9 == NULL) {
+		cam_se9 = nami_geni_i2c_open_se(NAMI_PA_HAPTICS_SE, 400u, false);
+	}
+	return cam_se9;
+}
 void sweet_cam_init(void);
 int sweet_cam_cmd(unsigned what);
 /* MED-04b: refcounted Titan top + PLL0/bus + SMMU lock shared with sweet_icp.c */
@@ -379,15 +388,23 @@ pgpio_set(unsigned n, bool high)
 static int
 slg_read(uint16_t reg, uint8_t *val)
 {
+	struct nami_geni_bus *bus = cam_se9_bus();
+	if (!bus) {
+		return ENXIO;
+	}
 	uint8_t a[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
-	return sweet_se9_xfer(SLG_ADDR, a, 2, val, 1);
+	return nami_geni_i2c_xfer(bus, SLG_ADDR, a, 2, val, 1);
 }
 
 static int
 slg_write(uint16_t reg, uint8_t val, bool check)
 {
+	struct nami_geni_bus *bus = cam_se9_bus();
+	if (!bus) {
+		return ENXIO;
+	}
 	uint8_t a[3] = { (uint8_t)(reg >> 8), (uint8_t)reg, val }, back = 0;
-	int err = sweet_se9_xfer(SLG_ADDR, a, 3, NULL, 0);
+	int err = nami_geni_i2c_xfer(bus, SLG_ADDR, a, 3, NULL, 0);
 	if (!err && check && (err = slg_read(reg, &back)) == 0 && back != val) {
 		printf("SWEET CAM: SLG51000 %#x <- %#x reads %#x\n", reg, val, back);
 		err = EIO;

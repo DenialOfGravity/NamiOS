@@ -41,8 +41,18 @@
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
 
+#include "nami_geni.h"
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern int sweet_se9_xfer(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr);
+static struct nami_geni_bus *amp_se9;
+
+static struct nami_geni_bus *
+amp_se9_bus(void)
+{
+	if (amp_se9 == NULL) {
+		amp_se9 = nami_geni_i2c_open_se(NAMI_PA_HAPTICS_SE, 400u, false);
+	}
+	return amp_se9;
+}
 
 bool sweet_amp_prepare(void);
 bool sweet_amp_start(void);
@@ -351,8 +361,12 @@ static bool gave_up, warned_temp;
 static int
 cs_read(struct amp *a, uint32_t reg, uint32_t *val)
 {
+	struct nami_geni_bus *bus = amp_se9_bus();
+	if (!bus) {
+		return ENXIO;
+	}
 	uint8_t tx[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg }, rx[4] = { 0 };
-	int err = sweet_se9_xfer(a->addr, tx, 4, rx, 4);
+	int err = nami_geni_i2c_xfer(bus, a->addr, tx, 4, rx, 4);
 
 	if (err == 0) {
 		*val = (uint32_t)rx[0] << 24 | (uint32_t)rx[1] << 16 | (uint32_t)rx[2] << 8 | rx[3];
@@ -363,9 +377,13 @@ cs_read(struct amp *a, uint32_t reg, uint32_t *val)
 static int
 cs_write(struct amp *a, uint32_t reg, uint32_t val)
 {
+	struct nami_geni_bus *bus = amp_se9_bus();
+	if (!bus) {
+		return ENXIO;
+	}
 	uint8_t tx[8] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg,
 		          (uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val };
-	int err = sweet_se9_xfer(a->addr, tx, 8, NULL, 0);
+	int err = nami_geni_i2c_xfer(bus, a->addr, tx, 8, NULL, 0);
 
 	if (err) {
 		SAY("%s: write %#x <- %#x FAILED (%d)\n", a->name, reg, val, err);
@@ -397,7 +415,11 @@ cs_write_raw(struct amp *a, uint32_t reg, const uint8_t *buf, uint32_t len)
 		tx[2] = (uint8_t)(reg >> 8);
 		tx[3] = (uint8_t)reg;
 		memcpy(tx + 4, buf, chunk);
-		err = sweet_se9_xfer(a->addr, tx, 4 + chunk, NULL, 0);
+		struct nami_geni_bus *bus = amp_se9_bus();
+		if (!bus) {
+			return ENXIO;
+		}
+		err = nami_geni_i2c_xfer(bus, a->addr, tx, 4 + chunk, NULL, 0);
 		if (err != 0) {
 			return err;
 		}

@@ -243,6 +243,32 @@ test_primitives(void)
 	fb_prop_u32s(&fb, "reset-gpios", gpios, 6);
 	uint32_t opp_ph[] = { 10 };
 	fb_prop_u32s(&fb, "operating-points-v2", opp_ph, 1);
+	uint32_t vdd_ph[] = { 20 }, vdd2_ph[] = { 21 };
+	fb_prop_u32s(&fb, "vdd-supply", vdd_ph, 1);
+	fb_prop_u32s(&fb, "vdd2-supply", vdd2_ph, 1);
+	fb_end(&fb);
+
+	/* Downstream Android RPMh regulator (qcom,resource-name on parent) */
+	fb_begin(&fb, "rpmh-regulator-ldoa5");
+	fb_prop_str(&fb, "compatible", "qcom,rpmh-vrm-regulator");
+	fb_prop_str(&fb, "qcom,resource-name", "ldoa5");
+	fb_begin(&fb, "regulator-pm8150-l5");
+	fb_prop_u32s(&fb, "phandle", vdd_ph, 1);
+	uint32_t l5_min[] = { 720000 }, l5_max[] = { 1056000 };
+	fb_prop_u32s(&fb, "regulator-min-microvolt", l5_min, 1);
+	fb_prop_u32s(&fb, "regulator-max-microvolt", l5_max, 1);
+	fb_end(&fb);
+	fb_end(&fb);
+
+	/* Upstream Linux RPMh regulator (qcom,pmic-id on parent + smps4 child) */
+	fb_begin(&fb, "pm8150-rpmh-regulators");
+	fb_prop_str(&fb, "qcom,pmic-id", "a");
+	fb_begin(&fb, "smps4");
+	fb_prop_u32s(&fb, "phandle", vdd2_ph, 1);
+	uint32_t s4_uv[] = { 1800000 };
+	fb_prop_u32s(&fb, "regulator-min-microvolt", s4_uv, 1);
+	fb_prop_u32s(&fb, "regulator-max-microvolt", s4_uv, 1);
+	fb_end(&fb);
 	fb_end(&fb);
 
 	/* I2C bus with child slave address */
@@ -332,6 +358,18 @@ test_primitives(void)
 	assert(nopps == 2U);
 	assert(opps[0].hz == 300000000ULL && opps[0].microvolt == 650000U && opps[0].level == 64U);
 	assert(opps[1].hz == 1804800000ULL && opps[1].microvolt == 920000U && opps[1].level == 256U);
+
+	/* Regulators (downstream qcom,resource-name + upstream qcom,pmic-id) */
+	char rname[32];
+	uint32_t rmin = 0, rmax = 0;
+	assert(nami_fdt_get_regulator(u, "vdd-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "ldoa5") == 0 && rmin == 720000U && rmax == 1056000U);
+	assert(nami_fdt_get_regulator(u, "vdd2-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(strcmp(rname, "smpa4") == 0 && rmin == 1800000U && rmax == 1800000U);
+	assert(!nami_fdt_get_regulator(u, "missing-supply", rname, sizeof(rname), &rmin, &rmax));
+	assert(nami_fdt_find_regulator("ldoa5", &rmin, &rmax) && rmin == 720000U && rmax == 1056000U);
+	assert(nami_fdt_find_regulator("smpa4", &rmin, &rmax) && rmin == 1800000U && rmax == 1800000U);
+	assert(!nami_fdt_find_regulator("ldoz99", &rmin, &rmax));
 
 	/* Negative / malformed FDT tests */
 	assert(!nami_fdt_init_blob(NULL, 0));

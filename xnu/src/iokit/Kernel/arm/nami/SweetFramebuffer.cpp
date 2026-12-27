@@ -3971,7 +3971,7 @@ sweet_fb_vsync_lock(int on)
 #define MDP_INTF1_TEAR_INTR_CLEAR       0x6e808u
 #define MDP_TEAR_INTR_RD_PTR            (1u << 2)
 #define MDSS_HW_INTR_STATUS             0x10u
-#define SWEET_MDSS_INTID                115u
+static uint32_t sweet_mdss_intid;
 #define INTF_TEAR_RD_PTR_IRQ            0x2a4
 extern "C" bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern "C" bool sweet_spi_route_any(uint32_t intid);
@@ -4068,7 +4068,7 @@ sweet_virq_handler(__unused void *arg)
 		if (++sweet_virq_empty_run > 1000) {
 			/* the line stays up with nothing of ours to clear: not our source, give up */
 			sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, 0);
-			sweet_spi_mask(SWEET_MDSS_INTID, true);
+			sweet_spi_mask(sweet_mdss_intid, true);
 			sweet_vsync_irq = 0;
 		}
 		return;
@@ -4165,7 +4165,7 @@ AppleCLCD::vsyncIrqAction(OSObject *target, void *arg0 __unused, void *arg1 __un
 	uint64_t now = mach_absolute_time(), per = fb->fVsyncAbs;
 	if (timerOwns || per == 0) {
 		/* off / fade / pause / idle: the timer's, as before; quiet the line until a timer tick sees the panel on */
-		sweet_spi_mask(SWEET_MDSS_INTID, true);
+		sweet_spi_mask(sweet_mdss_intid, true);
 		sweet_virq_masked = true;
 		sweet_virq_masks++;
 		return kIOReturnSuccess;
@@ -4199,14 +4199,18 @@ sweet_fb_vsync_irq(int mode)
 		return 19;      /* ENODEV */
 	}
 	if (mode != 0 && !sweet_virq_attached) {
+		if (sweet_mdss_intid == 0 && !nami_soc_irq(NAMI_IRQ_MDSS, &sweet_mdss_intid)) {
+			IOLog("SWEET VIRQ: missing mdss board IRQ, staying on poll\n");
+			return 19;      /* ENODEV */
+		}
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, 0);
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);
-		sweet_virq_attached = sweet_spi_attach(SWEET_MDSS_INTID, false, sweet_virq_handler, NULL);
+		sweet_virq_attached = sweet_spi_attach(sweet_mdss_intid, false, sweet_virq_handler, NULL);
 		if (!sweet_virq_attached) {
-			IOLog("SWEET VIRQ: INTID %u not attached\n", SWEET_MDSS_INTID);
+			IOLog("SWEET VIRQ: INTID %u not attached\n", sweet_mdss_intid);
 			return 5;       /* EIO */
 		}
-		sweet_virq_any = sweet_spi_route_any(SWEET_MDSS_INTID);
+		sweet_virq_any = sweet_spi_route_any(sweet_mdss_intid);
 	}
 	if (mode == 1 && !sweet_virq_thread_on) {
 		thread_t th = THREAD_NULL;
@@ -4244,17 +4248,17 @@ sweet_fb_vsync_irq(int mode)
 		sweet_vsync_irq = (uint32_t)mode;
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, MDP_TEAR_INTR_RD_PTR);
-		sweet_spi_mask(SWEET_MDSS_INTID, false);
+		sweet_spi_mask(sweet_mdss_intid, false);
 	} else {
 		sweet_vsync_irq = 0;
 		if (sweet_virq_attached) {
-			sweet_spi_mask(SWEET_MDSS_INTID, true);
+			sweet_spi_mask(sweet_mdss_intid, true);
 		}
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, 0);
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);
 	}
 	IOLog("SWEET VIRQ: mode %d (DSP-08: 0 off, 1 IRQ tick, 2 count only), INTID %u %s, irqs %llu so far, INTF1 frame "
-	    "count %u, rd_ptr irq line %u (lead %u us)\n", mode, SWEET_MDSS_INTID,
+	    "count %u, rd_ptr irq line %u (lead %u us)\n", mode, sweet_mdss_intid,
 	    sweet_virq_attached ? (sweet_virq_any ? "attached (1-of-N)" : "attached") : "not attached",
 	    sweet_virq_n, sweet_mdp_rd(SWEET_INTF1 + INTF_FRAME_COUNT), sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_RD_PTR_IRQ),
 	    sweet_vsync_irq_lead);
@@ -4276,7 +4280,7 @@ sweet_virq_tick(uint64_t now, uint64_t period, bool panelOn)
 				sweet_virq_masked = false;
 				sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);   /* no stale edge from the off time */
 				sweet_virq_last = 0;                            /* nor an interval across it */
-				sweet_spi_mask(SWEET_MDSS_INTID, false);
+				sweet_spi_mask(sweet_mdss_intid, false);
 			}
 		}
 	}

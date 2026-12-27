@@ -34,6 +34,7 @@
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
 #include <mach/mach_time.h>
+#include "nami_kpi.h"
 
 /*
  * 1129 (port of Yofuness/ios-flame xnu 0197 + 0201, MIT, "Copyright (c) 2026 dipa-studio"; sunfish PM6150 ->
@@ -118,7 +119,6 @@ SYSCTL_UINT(_nami_power, OID_AUTO, spmi_lock_waits, CTLFLAG_RD | CTLFLAG_LOCKED,
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "nami_kpi.h"
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 #define SP_NO_APID    0xffffu

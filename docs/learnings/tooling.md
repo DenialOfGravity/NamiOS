@@ -334,3 +334,7 @@ Evidence: r27-sys04-6 and r27-tel08-1: no output from pa27 poke commands; mk-nam
 ### L82 · 2026-12-27 23:09 · SYS-04/claude · r27-sys04-9 (1E01442F) · observed
 flock LOCK command leaves the lock file descriptor open in the command's children: an adb server started by a build kept ~/redfin27-build/heavy-build.lock for minutes after the build ended, blocking every session's heavy builds. Use flock -o (close the descriptor before running the command); fuser LOCK shows who holds it
 Evidence: 2026-12-27 22:55: fuser heavy-build.lock -> adb fork-server, cwd ~/wt27/SYS-04; free again after ending it
+
+### L83 · 2026-12-27 23:24 · SYS-04/claude · r27-sys07-2 (1E01442F) · observed
+Merging main into a branch from before the SYS-10 rename keeps files that main has deleted since, when they sit in a directory main moved away: git reports no conflict, and merging the branch back then adds them to main again. phone/hmetal/redfin/tests/out (22 compiled test files, 225 MB, removed by 3a8bcb72) came back that way, unseen by the hooks. Before merging such a branch run git diff --diff-filter=A --name-only main...task/ID and look for paths under old directories; task/SYS-06, task/FS-07, task/GPU-44 and task/SYS-07 still carry these files.
+Evidence: merge de9ec82c brought them in, ab41a650 removed them; git ls-tree of the branches on 2026-12-27

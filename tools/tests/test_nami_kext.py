@@ -942,6 +942,173 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                 self.assertIsNotNone(summary["prelink_check"])
                 self.assertEqual(summary["prelink_check"]["count"], expected_count)
 
+    def test_build_device_kexts_dirty_detection_and_sibling_preservation(self):
+        """SYS-39: Verify per-kext dirty detection and tamper-checked sibling entry preservation."""
+        import json
+
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        kd = {
+            "name": "NamiPanelS6E3HC2",
+            "in_tree": True,
+            "_manifest_path": str(REPO_ROOT / "kexts" / "periph" / "panel" / "NamiPanelS6E3HC2" / "kext.toml"),
+            "_repo_rel_sources": ["xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c"],
+            "_resolved_include_dirs": [],
+        }
+        dev_mf = REPO_ROOT / "devices" / "redfin" / "kexts.toml"
+        sha = "a" * 40
+
+        # Clean tree -> not dirty
+        self.assertFalse(bdk._is_kext_dirty(kd, manifest_path=dev_mf, repo_root=REPO_ROOT, git_sha=sha, dirty_paths=set()))
+        # Unrelated .c edit -> not dirty
+        self.assertFalse(
+            bdk._is_kext_dirty(
+                kd,
+                manifest_path=dev_mf,
+                repo_root=REPO_ROOT,
+                git_sha=sha,
+                dirty_paths={"xnu/src/bsd/dev/nami/qcom/nami_geni.c", "tools/validate-repo.py"},
+            )
+        )
+        # Direct source edit -> dirty
+        self.assertTrue(
+            bdk._is_kext_dirty(
+                kd,
+                manifest_path=dev_mf,
+                repo_root=REPO_ROOT,
+                git_sha=sha,
+                dirty_paths={"xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c"},
+            )
+        )
+        # Shared core header edit -> dirty
+        self.assertTrue(
+            bdk._is_kext_dirty(
+                kd,
+                manifest_path=dev_mf,
+                repo_root=REPO_ROOT,
+                git_sha=sha,
+                dirty_paths={"xnu/src/bsd/dev/nami/core/nami_panel.h"},
+            )
+        )
+        # No git SHA -> dirty
+        self.assertTrue(bdk._is_kext_dirty(kd, manifest_path=dev_mf, repo_root=REPO_ROOT, git_sha=None, dirty_paths=set()))
+
+        # Sibling preservation drops tampered .kexts and preserves intact siblings
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sib-") as td:
+            out = Path(td)
+            f_ok = out / "QcomSoC.kext"
+            f_bad = out / "NamiTouchSecTS.kext"
+            f_ok.write_bytes(b"intact-qcom-soc")
+            f_bad.write_bytes(b"tampered-touch")
+            (out / "kexts-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "device": "redfin",
+                        "kext_entries": [
+                            {
+                                "name": "QcomSoC",
+                                "filename": "QcomSoC.kext",
+                                "sha256": bdk._sha256_file(f_ok),
+                                "git_sha": sha,
+                                "dirty": False,
+                                "sources": ["xnu/src/bsd/dev/nami/qcom/nami_geni.c"],
+                            },
+                            {
+                                "name": "NamiTouchSecTS",
+                                "filename": "NamiTouchSecTS.kext",
+                                "sha256": "0" * 64,
+                                "git_sha": sha,
+                                "dirty": False,
+                                "sources": ["xnu/src/bsd/dev/nami/periph/nami_sects.c"],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            preserved = bdk._load_existing_kext_entries(out, "redfin", {"QcomSoC", "NamiTouchSecTS"})
+            self.assertEqual(sorted(preserved), ["QcomSoC"])
+            self.assertEqual(preserved["QcomSoC"]["git_sha"], sha)
+
+    def test_incremental_only_preserves_siblings_and_passes_layer_audit_kexts(self):
+        """SYS-39: Real build_device_kexts provenance + --only preservation + layer-audit --check --kexts."""
+        import json
+
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not DEFAULT_NODRIVERS_KERNEL.is_file():
+            self.skipTest("NAMI_NO_DRIVERS=1 base kernel not built locally")
+        xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
+        if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
+            self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
+        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_audio_register_amp" not in ksyms:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
+
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sys39-") as td:
+            out_dir = Path(td)
+            # Step 1: build QcomSoC + NamiPanelS6E3HC2 together
+            s1 = bdk.build_device_kexts(
+                "redfin",
+                out_dir,
+                kernel_path=DEFAULT_NODRIVERS_KERNEL,
+                xnu_build_dir=xnu_build,
+                repo_root=REPO_ROOT,
+                only=["QcomSoC", "NamiPanelS6E3HC2"],
+            )
+            self.assertEqual(s1["schema_version"], 2)
+            self.assertEqual(len(s1["git_sha"]), 40)
+            self.assertFalse(s1["dirty"])
+            e1 = {e["name"]: e for e in s1["kext_entries"]}
+            self.assertEqual(sorted(e1), ["NamiPanelS6E3HC2", "QcomSoC"])
+            qcom_sha = e1["QcomSoC"]["sha256"]
+
+            # Stamp QcomSoC entry with a synthetic earlier commit SHA to verify --only preserves it verbatim
+            mpath = out_dir / "kexts-manifest.json"
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            for ent in mdata["kext_entries"]:
+                if ent["name"] == "QcomSoC":
+                    ent["git_sha"] = "1" * 40
+            mpath.write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
+
+            # Step 2: incremental --only NamiPanelS6E3HC2 into same out_dir must preserve QcomSoC and prelink both
+            s2 = bdk.build_device_kexts(
+                "redfin",
+                out_dir,
+                kernel_path=DEFAULT_NODRIVERS_KERNEL,
+                xnu_build_dir=xnu_build,
+                repo_root=REPO_ROOT,
+                only=["NamiPanelS6E3HC2"],
+            )
+            e2 = {e["name"]: e for e in s2["kext_entries"]}
+            self.assertEqual(sorted(e2), ["NamiPanelS6E3HC2", "QcomSoC"])
+            self.assertEqual(e2["QcomSoC"]["sha256"], qcom_sha)
+            self.assertEqual(e2["QcomSoC"]["git_sha"], "1" * 40)
+            self.assertEqual(e2["NamiPanelS6E3HC2"]["git_sha"], s1["git_sha"])
+            self.assertFalse(e2["NamiPanelS6E3HC2"]["dirty"])
+            self.assertEqual(s2["prelink_check"]["count"], 2)
+
+            # Step 3: layer-audit.py --check --kexts on out_dir must pass with 0 violations and prelink-verified
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "layer-audit.py"),
+                    "--check",
+                    "--kexts",
+                    str(out_dir),
+                    "--kernel",
+                    str(DEFAULT_NODRIVERS_KERNEL),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("prelink-verified", r.stdout)
+            self.assertIn("layer-audit: ok", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

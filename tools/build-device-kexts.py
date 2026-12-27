@@ -11,8 +11,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
+import subprocess
 import sys
 import time
 import tomllib
@@ -428,6 +430,149 @@ def check_all_devices_kexts_sync(*, repo_root: Path = REPO_ROOT) -> dict:
     }
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_repo_state(repo_root: Path) -> tuple[str | None, set[str]]:
+    """Return `(head_sha_40_or_None, dirty_repo_rel_paths)` for `repo_root`."""
+    rev = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if rev.returncode != 0:
+        return None, set()
+    git_sha = rev.stdout.strip().lower()
+    if len(git_sha) != 40 or any(c not in "0123456789abcdef" for c in git_sha):
+        return None, set()
+
+    st = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all", "-z"],
+        capture_output=True,
+    )
+    if st.returncode != 0:
+        return git_sha, set()
+
+    dirty_paths: set[str] = set()
+    tokens = st.stdout.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2].decode("ascii", "replace")
+        path_a = entry[3:].decode("utf-8", "surrogateescape")
+        if path_a:
+            dirty_paths.add(path_a)
+        if ("R" in xy or "C" in xy) and i < len(tokens):
+            path_b = tokens[i].decode("utf-8", "surrogateescape")
+            i += 1
+            if path_b:
+                dirty_paths.add(path_b)
+    return git_sha, dirty_paths
+
+
+def _is_kext_dirty(
+    kd: dict,
+    *,
+    manifest_path: Path,
+    repo_root: Path,
+    git_sha: str | None,
+    dirty_paths: set[str],
+) -> bool:
+    """Return True if any source, header, or manifest affecting `kd` has uncommitted edits."""
+    if git_sha is None:
+        return True
+    if not dirty_paths:
+        return False
+
+    rel_sources = set(kd["_repo_rel_sources"])
+    kext_manifest_rel = _normalize_repo_rel(Path(kd["_manifest_path"]), repo_root)
+    dev_manifest_rel = _normalize_repo_rel(manifest_path, repo_root)
+    src_parent_dirs = {Path(r).parent.as_posix() for r in rel_sources}
+    inc_dirs = {_normalize_repo_rel(p, repo_root) for p in kd["_resolved_include_dirs"]}
+    in_tree = bool(kd.get("in_tree", True))
+    header_exts = (".h", ".hpp", ".hh", ".inc", ".def")
+
+    for dp in dirty_paths:
+        if dp in rel_sources or dp == kext_manifest_rel or dp == dev_manifest_rel:
+            return True
+        if dp.endswith(header_exts):
+            parent = Path(dp).parent.as_posix()
+            if parent in src_parent_dirs or parent in inc_dirs:
+                return True
+            if in_tree and parent == "xnu/src/bsd/dev/nami/core":
+                return True
+            for d in inc_dirs:
+                if d not in ("", ".") and dp.startswith(d + "/"):
+                    return True
+    return False
+
+
+def _load_existing_kext_entries(
+    out_dir: Path,
+    device: str,
+    valid_names: set[str],
+) -> dict[str, dict]:
+    """Load unmodified sibling kext provenance entries from an existing `kexts-manifest.json`."""
+    mpath = out_dir / "kexts-manifest.json"
+    if not mpath.is_file():
+        return {}
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("device") != device:
+        return {}
+    raw_entries = data.get("kext_entries")
+    if not isinstance(raw_entries, list):
+        return {}
+
+    preserved: dict[str, dict] = {}
+    for ent in raw_entries:
+        if not isinstance(ent, dict):
+            continue
+        name = ent.get("name")
+        filename = ent.get("filename")
+        sha = ent.get("sha256")
+        sources = ent.get("sources")
+        dirty = ent.get("dirty")
+        git_sha = ent.get("git_sha")
+        if (
+            not isinstance(name, str)
+            or name not in valid_names
+            or not isinstance(filename, str)
+            or not filename
+            or not isinstance(sha, str)
+            or len(sha) != 64
+            or not isinstance(sources, list)
+            or not all(isinstance(s, str) for s in sources)
+            or not isinstance(dirty, bool)
+            or (git_sha is not None and not isinstance(git_sha, str))
+        ):
+            continue
+        kfile = out_dir / filename
+        if not kfile.is_file():
+            continue
+        if _sha256_file(kfile) != sha:
+            continue
+        preserved[name] = {
+            "name": name,
+            "filename": filename,
+            "sha256": sha,
+            "git_sha": git_sha,
+            "dirty": dirty,
+            "sources": list(sources),
+        }
+    return preserved
+
+
 def build_device_kexts(
     device: str,
     out_dir: Path,
@@ -445,25 +590,34 @@ def build_device_kexts(
 
     registry = load_kext_registry(repo_root) if (repo_root / "kexts").is_dir() else None
     manifest_path = repo_root / "devices" / device / "kexts.toml"
-    pack, kext_defs = resolve_device_kexts(device, repo_root=repo_root, registry=registry)
+    pack, all_kext_defs = resolve_device_kexts(device, repo_root=repo_root, registry=registry)
+    all_kext_by_name = {kd["name"]: kd for kd in all_kext_defs}
 
     if verify_sync and device == "redfin":
-        declared_sources = {rel for kd in kext_defs for rel in kd["_repo_rel_sources"]}
+        declared_sources = {rel for kd in all_kext_defs for rel in kd["_repo_rel_sources"]}
         _check_xnu_sync(declared_sources, str(manifest_path), repo_root=repo_root)
 
     if only:
         wanted = set(only)
-        selected = [kd for kd in kext_defs if kd["name"] in wanted]
+        selected = [kd for kd in all_kext_defs if kd["name"] in wanted]
         unknown = sorted(wanted - {kd["name"] for kd in selected})
         if unknown:
             raise RuntimeError(
                 f"{manifest_path}: unknown --only kext(s): {', '.join(unknown)} "
-                f"(known: {', '.join(sorted(kd['name'] for kd in kext_defs))})"
+                f"(known: {', '.join(sorted(kd['name'] for kd in all_kext_defs))})"
             )
         kext_defs = selected
+    else:
+        kext_defs = list(all_kext_defs)
 
+    git_sha, dirty_paths = _git_repo_state(repo_root)
     out_dir.mkdir(parents=True, exist_ok=True)
-    built_paths: list[Path] = []
+    preserved_entries = (
+        _load_existing_kext_entries(out_dir, device, set(all_kext_by_name))
+        if only
+        else {}
+    )
+    new_entries: dict[str, dict] = {}
     t0 = time.monotonic()
 
     for kd in kext_defs:
@@ -490,11 +644,34 @@ def build_device_kexts(
             jobs=jobs,
             verbose=verbose,
         )
-        built_paths.append(out_kext)
+        kext_dirty = _is_kext_dirty(
+            kd,
+            manifest_path=manifest_path,
+            repo_root=repo_root,
+            git_sha=git_sha,
+            dirty_paths=dirty_paths,
+        )
+        new_entries[name] = {
+            "name": name,
+            "filename": out_kext.name,
+            "sha256": _sha256_file(out_kext),
+            "git_sha": git_sha,
+            "dirty": kext_dirty,
+            "sources": list(kd["_repo_rel_sources"]),
+        }
         print(
             f"[build-device-kexts] built {name}@{version} "
             f"({info['objects'] - 1} sources, {info['size'] // 1024} KiB, {time.monotonic() - t_k:.1f}s) -> {out_kext}"
         )
+
+    merged_entries: list[dict] = []
+    for kd in all_kext_defs:
+        name = kd["name"]
+        if name in new_entries:
+            merged_entries.append(new_entries[name])
+        elif name in preserved_entries:
+            merged_entries.append(preserved_entries[name])
+    final_paths = [out_dir / ent["filename"] for ent in merged_entries]
 
     kpath = kernel_path
     if kpath is None and DEFAULT_NODRIVERS_KERNEL.is_file():
@@ -504,7 +681,7 @@ def build_device_kexts(
     if kpath is not None:
         _, link_info = nkl.prelink_kexts(
             kpath,
-            built_paths,
+            final_paths,
             base_va=0xFFFFFE0008000000,
         )
         for k in link_info["kexts"]:
@@ -517,12 +694,20 @@ def build_device_kexts(
             )
 
     summary = {
+        "schema_version": 2,
         "device": device,
         "manifest": str(manifest_path),
         "pack": {k: v for k, v in pack.items() if k != "kexts"},
+        "git_sha": git_sha,
+        "dirty": any(bool(ent.get("dirty", True)) for ent in merged_entries),
         "elapsed_s": round(time.monotonic() - t0, 2),
-        "kexts": [str(p) for p in built_paths],
-        "depends": {kd["name"]: list(kd.get("depends", [])) for kd in kext_defs},
+        "kexts": [str(p) for p in final_paths],
+        "kext_entries": merged_entries,
+        "kext_sources": {ent["name"]: list(ent["sources"]) for ent in merged_entries},
+        "depends": {
+            ent["name"]: list(all_kext_by_name[ent["name"]].get("depends", []))
+            for ent in merged_entries
+        },
         "kernel_verified": str(kpath) if kpath else None,
         "prelink_check": link_info,
     }

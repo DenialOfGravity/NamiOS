@@ -153,7 +153,9 @@ parse_dec_u32(const char **sp, bool *ok)
 
 /* ---- MMIO & DMA Pool Mapping ---- */
 
-#define SMMU_PA         NAMI_SOC_APPS_SMMU
+#include <pexpert/arm64/nami_board.h>
+static uint64_t wl_smmu_pa, wl_wlan_pa, wl_pool_pa, wl_msa_pa;
+#define SMMU_PA         wl_smmu_pa
 #define SMMU_SIZE       0x00100000U
 #define WLAN_SID        0xc0U
 #define WLAN_SID_MASK   0x1U
@@ -161,18 +163,18 @@ parse_dec_u32(const char **sp, bool *ok)
 #define CB_CBA2R        0x00000001U
 #define CB_SCTLR        0x000000e0U
 
-#define WLAN_PA         NAMI_SOC_WLAN_WCSS
+#define WLAN_PA         wl_wlan_pa
 #define WLAN_MAP_SIZE   0x00280000U
 #define CE_PA           (WLAN_PA + 0x240000ULL)
 #define SHADOW_PA       (WLAN_PA + 0x32000ULL)
 
-#define POOL_PA         0xE0000000ULL
+#define POOL_PA         wl_pool_pa
 #define POOL_SIZE       0x01000000ULL
 
 static vm_offset_t smmu_va;
 static vm_offset_t wlan_va;
 static vm_offset_t pool_va;
-static uint64_t pool_next = POOL_PA;
+static uint64_t pool_next;
 
 static volatile uint32_t *
 pa_ptr32(uint64_t pa)
@@ -845,7 +847,7 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 #define WLFW_FW_INIT_IND    0x38U
 
 #define WLFW_CLIENT_ID      0x4b4e454cU
-#define MSA_PA              NAMI_SOC_WLAN_MSA
+#define MSA_PA              wl_msa_pa
 #define MSA_SIZE            0x00200000U
 #define BDF_PATH            "/private/var/local/fw/modem/bdwlan-redfin.bin"
 
@@ -6247,6 +6249,15 @@ sweet_wlan_init(void)
 		WLOG("disabled by sweetwlank=0 (userland wland mode)");
 		return;
 	}
+	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &wl_smmu_pa) ||
+	    !nami_soc_pa(NAMI_PA_WLAN_WCSS, &wl_wlan_pa) ||
+	    !nami_soc_pa(NAMI_PA_WLAN_POOL, &wl_pool_pa) ||
+	    !nami_soc_pa(NAMI_PA_WLAN_MSA, &wl_msa_pa)) {
+		WLOG("missing wlan board address, skipping");
+		sw_enabled = 0;
+		return;
+	}
+	pool_next = wl_pool_pa;
 	smmu_va = ml_io_map_unmappable((vm_offset_t)SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
 	wlan_va = ml_io_map_unmappable((vm_offset_t)WLAN_PA, WLAN_MAP_SIZE, VM_WIMG_IO);
 	pool_va = ml_io_map_unmappable((vm_offset_t)POOL_PA, POOL_SIZE, VM_WIMG_IO);

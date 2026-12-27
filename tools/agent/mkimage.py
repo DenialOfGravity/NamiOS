@@ -471,8 +471,9 @@ def main():
             else os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
         )
         kernel_sha = None
-        if os.path.exists(btxt):
-            m_src = re.search(r'^source\s+([0-9a-fA-F]{7,40})\b', open(btxt).read(), re.M)
+        build_txt = os.path.join(kdir, 'BUILD.txt')
+        if os.path.exists(build_txt):
+            m_src = re.search(r'^source\s+([0-9a-fA-F]{7,40})\b', open(build_txt).read(), re.M)
             if m_src:
                 kernel_sha = m_src.group(1)
         adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir, kernel_sha=kernel_sha)

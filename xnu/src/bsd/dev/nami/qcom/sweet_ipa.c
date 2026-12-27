@@ -70,6 +70,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* ---- addresses (wland ipa.c / ipagsi.c) ---- */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 static uint64_t ipa_reg_pa, gsi_base_pa;
 #define IPA_REG_SIZE            0x1000u
 #define IPA_SHARED_OFF          0x10000u        /* local memory window offset from ipa-reg */
@@ -403,7 +404,7 @@ arena_init(void)
 		return true;
 	}
 	vm_offset_t va = 0;
-	if (kmem_alloc_contig(kernel_map, &va, ARENA_SIZE, PAGE_MASK, 0, (ppnum_t)(atop_64(65536) - 1),
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &va, ARENA_SIZE, PAGE_MASK, 0, (ppnum_t)(atop_64(65536) - 1),
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		SAY("no contiguous DMA memory (%u KiB)\n", ARENA_SIZE / 1024);
 		return false;
@@ -2153,7 +2154,7 @@ sysctl_ipa_up SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ipa_state, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -2190,7 +2191,7 @@ sysctl_ipa_arm SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = dp_stage, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -2228,7 +2229,7 @@ sysctl_pdp_irq SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = 0, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed || v == 0) {
 		return e;
 	}
@@ -2246,7 +2247,7 @@ sysctl_pdp_gw SYSCTL_HANDLER_ARGS
 	const uint8_t *g = (const uint8_t *)&gw_sysctl;
 	int changed = 0;
 	snprintf(s, sizeof(s), "%u.%u.%u.%u", g[0], g[1], g[2], g[3]);
-	int e = sysctl_io_string(req, s, sizeof(s), 0, &changed);
+	int e = nami_kpi_sysctl_io_string(req, s, sizeof(s), 0, &changed);
 	if (e || !changed) {
 		return e;
 	}

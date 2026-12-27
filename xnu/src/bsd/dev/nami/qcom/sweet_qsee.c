@@ -38,6 +38,7 @@
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
 #include "sweet_qsee.h"
+#include "nami_kpi.h"
 
 extern void sweet_smc(uint64_t x[8]);
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -197,15 +198,12 @@ sweet_qsee_get_stats(uint32_t *smcs, uint32_t *lsnr_served, uint32_t *errors)
 	if (errors) *errors = os_atomic_load(&qsee_stat_errs, relaxed);
 }
 
-static int qsee_slp_chan;
+extern void IOSleep(unsigned milliseconds);
 
 static void
 qsee_sleep_ms(uint32_t ms)
 {
-	uint64_t dl;
-	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
-	(void)assert_wait_deadline(&qsee_slp_chan, THREAD_UNINT, dl);
-	(void)thread_block(THREAD_CONTINUE_NULL);
+	IOSleep(ms);
 }
 
 static uint64_t
@@ -232,10 +230,10 @@ qbuf_alloc(struct qbuf *b, vm_size_t size, vm_offset_t align)
 	}
 	vm_size_t rsz = (size + PAGE_MASK) & ~(vm_size_t)PAGE_MASK;
 	vm_offset_t mask = align > PAGE_SIZE ? (align - 1) : PAGE_MASK;
-	kern_return_t kr = kmem_alloc_contig(kernel_map, &b->va, rsz, mask, 0, 0,
+	kern_return_t kr = nami_kpi_kmem_alloc_contig(kernel_map, &b->va, rsz, mask, 0, 0,
 	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
 	if (kr != KERN_SUCCESS && mask != PAGE_MASK) {
-		kr = kmem_alloc_contig(kernel_map, &b->va, rsz, PAGE_MASK, 0, 0,
+		kr = nami_kpi_kmem_alloc_contig(kernel_map, &b->va, rsz, PAGE_MASK, 0, 0,
 		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
 	}
 	if (kr != KERN_SUCCESS) {
@@ -244,7 +242,7 @@ qbuf_alloc(struct qbuf *b, vm_size_t size, vm_offset_t align)
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)b->va);
 	if (pn == 0) {
-		kmem_free(kernel_map, b->va, rsz);
+		nami_kpi_kmem_free(kernel_map, b->va, rsz);
 		bzero(b, sizeof(*b));
 		return EIO;
 	}
@@ -260,7 +258,7 @@ qbuf_free(struct qbuf *b)
 	if (b->va && b->size) {
 		bzero((void *)b->va, b->size);
 		flush_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
-		kmem_free(kernel_map, b->va, b->size);
+		nami_kpi_kmem_free(kernel_map, b->va, b->size);
 	}
 	bzero(b, sizeof(*b));
 }
@@ -1561,7 +1559,7 @@ sweet_qsee_write_file(const char *dir, const char *tmp, const char *path, const 
 	VATTR_SET(&va, va_gid, 0);
 	err = vnode_setattr(vp, &va, ctx);
 	if (!err) {
-		err = vnode_setsize(vp, 0, 0, ctx);
+		err = nami_kpi_vnode_setsize(vp, 0, 0, ctx);
 	}
 	if (!err) {
 		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE, IO_UNIT | IO_SYNC,
@@ -1692,7 +1690,7 @@ sysctl_sweet_gk_provision SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, 0, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, 0, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}

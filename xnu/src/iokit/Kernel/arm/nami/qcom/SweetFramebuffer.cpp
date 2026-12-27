@@ -120,10 +120,10 @@ uint32_t sweet_gpu_fence_submitted(void);       /* 0949: CPU present after the G
 int sweet_gpu_fence_wait_soft(uint32_t fence, unsigned ms);
 bool sweet_gpu_fence_done(uint32_t fence);      /* 1113: look once */
 struct processor;                               /* 0946: the present thread on a big core (osfmk/kern/sched_prim.h) */
-struct processor *thread_bind(struct processor *processor);
 struct processor *cpu_to_processor(int cpu);
 extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
 }
+#include "nami_kpi.h"
 #define SWEET_FB_GPU_ROWBYTES           4352    /* the 2D engine writes 64-byte multiples */
 
 #if defined(SWEET)
@@ -2061,7 +2061,7 @@ AppleCLCD::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	PE_current_console(&video);
+	nami_kpi_pe_current_console(&video);
 	fPhys = video.v_baseAddr;
 	fWidth = (uint32_t)video.v_width;
 	fHeight = (uint32_t)video.v_height;
@@ -2145,7 +2145,7 @@ AppleCLCD::start(IOService *provider)
 	if (2 * fCornerExt >= fWidth || 2 * fCornerExt >= fHeight) {
 		fCornerExt = 0;
 	}
-	fCornerCov = fCornerExt ? (uint8_t *)IOMalloc((vm_size_t)fCornerExt * fCornerExt) : NULL;
+	fCornerCov = fCornerExt ? (uint8_t *)IOMallocData((vm_size_t)fCornerExt * fCornerExt) : NULL;
 	if (fCornerCov != NULL) {
 		uint32_t seg = 0;
 		for (uint32_t cy = 0; cy < fCornerExt; cy++) {
@@ -2861,7 +2861,7 @@ AppleCLCD::presentLoop(void *arg)
 			PE_parse_boot_argn("sweetfbcpu", &cpu, sizeof(cpu));
 			struct processor *p = want ? cpu_to_processor((int)cpu) : NULL;
 			if (!want || p != NULL) {
-				thread_bind(p);
+				nami_kpi_thread_bind(p);
 				IOLog("SWEET FB: present thread %s CPU%u\n", want ? "bound to" : "unbound from", cpu);
 			}
 			bound = want;
@@ -4032,8 +4032,6 @@ static uint64_t sweet_fi_fp_ring[32];
 static uint32_t sweet_fi_fp_pos, sweet_fi_fp_n, sweet_fi_fp_step;
 static uint64_t sweet_fi_fp_lead, sweet_fi_fp_last_now;
 static uint64_t sweet_fi_te_anchor, sweet_fi_te_per, sweet_fi_te_last_raw; /* DSP-18 bit 256: PLL-smoothed TE anchor */
-extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
-    thread_t *new_thread);
 
 /* DSP-18: lock-free consistent snapshot of (sweet_virq_last, sweet_virq_last_fc) against RD_PTR IRQ. */
 static bool
@@ -4139,7 +4137,7 @@ sweet_virq_thread(__unused void *arg, __unused wait_result_t wr)
 		if (sweet_virq_posted == sweet_virq_taken) {
 			thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		}
 		sweet_virq_taken = sweet_virq_posted;
 		AppleCLCD *fb = sweet_fb_instance;
@@ -4213,7 +4211,7 @@ sweet_fb_vsync_irq(int mode)
 	}
 	if (mode == 1 && !sweet_virq_thread_on) {
 		thread_t th = THREAD_NULL;
-		if (kernel_thread_start_priority(sweet_virq_thread, NULL, 93, &th) != KERN_SUCCESS) {
+		if (nami_kpi_kernel_thread_start_priority(sweet_virq_thread, NULL, 93, &th) != KERN_SUCCESS) {
 			IOLog("SWEET VIRQ: no thread\n");
 			return 12;      /* ENOMEM */
 		}
@@ -7831,7 +7829,7 @@ sweet_hw_corners_build(AppleCLCD *fb, uint32_t fw, uint32_t fh)
 		sweet_hw_corners.map = map;
 		sweet_hw_corners.pa = (uint32_t)pa;
 	}
-	uint8_t *cov = (uint8_t *)IOMalloc((vm_size_t)ext);
+	uint8_t *cov = (uint8_t *)IOMallocData((vm_size_t)ext);
 	if (cov == NULL) {
 		return false;
 	}
@@ -7858,7 +7856,7 @@ sweet_hw_corners_build(AppleCLCD *fb, uint32_t fw, uint32_t fh)
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	IOFree(cov, (vm_size_t)ext);
+	IOFreeData(cov, (vm_size_t)ext);
 	sweet_hw_corners.w = fw;
 	sweet_hw_corners.h = fh;
 	sweet_hw_corners.ext = ext;
@@ -10551,7 +10549,9 @@ sweet_scan_auto(AppleCLCD *fb, const uint8_t *rec)
 	bool slot = s->scanSlot != 0 && s->width == lw && s->height == lh;
 	uint32_t sid = s->id, n = s->scanSlot;
 	s->release();
-	if (!slot || !OSCompareAndSwap8(1, 0, (volatile UInt8 *)&sweet_scan_auto_armed)) {
+	uint8_t armed_exp = 1;
+	if (!slot || !__atomic_compare_exchange_n(&sweet_scan_auto_armed, &armed_exp, 0, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 		return;
 	}
 	char name[32];

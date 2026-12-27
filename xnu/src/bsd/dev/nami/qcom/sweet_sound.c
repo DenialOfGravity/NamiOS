@@ -75,14 +75,11 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
+#include "nami_kpi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
-    integer_t priority, thread_t *new_thread);
 extern void thread_deallocate(thread_t);
 extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 int sweet_sound_cmd(const char *s, const char *end);
@@ -563,7 +560,7 @@ smmu_on(void)
 		}
 		cbp = ml_io_map((vm_offset_t)(snd_smmu_pa + (sm.npage + c) * sm.psize), 0x1000);
 		if (rd(cbp) & 1) {
-			ml_io_unmap(cbp, 0x1000);
+			nami_kpi_io_unmap(cbp, 0x1000);
 			continue;
 		}
 		sm.cb_n = c;
@@ -641,7 +638,7 @@ space_get(unsigned user)
 			SAY("no GPU-pool memory below 4 GB for the DSP's buffers\n");
 			ok = false;
 		} else {
-			buffer = ml_io_map_unmappable(buffer_pa, SHARED_BYTES, VM_WIMG_WCOMB);
+			buffer = nami_kpi_io_map_unmappable(buffer_pa, SHARED_BYTES, VM_WIMG_WCOMB);
 			ok = buffer != 0;
 			if (ok) {
 				bzero((void *)buffer, SHARED_BYTES);
@@ -1140,10 +1137,10 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 			assert_wait_timeout((event_t)&feeder_wake, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
 			if (pause_sleep && (ring_head != ring_tail || speaker_io_active || now_us() < tone_until_us ||
 			    (last_sound_us != 0 && now_us() - last_sound_us <= quiet_us + 500000ull))) {
-				clear_wait(current_thread(), THREAD_AWAKENED);
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 				feeder_idle = false;
 			} else if (returned != 0) {
-				clear_wait(current_thread(), THREAD_AWAKENED);
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
 			}
@@ -1486,7 +1483,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	feeder_runs = true;
-	if (kernel_thread_start_priority(feeder_thread, NULL, 92, &feeder) != KERN_SUCCESS) {
+	if (nami_kpi_kernel_thread_start_priority(feeder_thread, NULL, 92, &feeder) != KERN_SUCCESS) {
 		feeder_runs = false;
 		SAY("no feeder thread\n");
 		goto out;

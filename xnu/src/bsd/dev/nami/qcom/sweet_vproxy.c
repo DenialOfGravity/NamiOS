@@ -66,7 +66,6 @@
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
 
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -107,6 +106,7 @@ extern uint32_t sweet_voicedev_rate_wanted(void);
 #define ADSP_MEMORY_MAP_SHMEM8_4K_POOL                  3
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 #define PORT_RX                 0x2000          /* RT_PROXY_PORT_001_RX: the DSP renders, the AP reads (downlink) */
 #define PORT_TX                 0x2001          /* RT_PROXY_PORT_001_TX: the AP writes, the DSP captures (uplink) */
 static uint64_t vp_audio_sid_bits;
@@ -372,7 +372,7 @@ sweet_vproxy_prepare(int mode, uint32_t opts)
 			SAY("FALLBACK: no GPU-pool memory below 4 GB for the proxy's buffers\n");
 			return false;
 		}
-		px.va = ml_io_map_unmappable(px.pa, MEM_BYTES, VM_WIMG_WCOMB);
+		px.va = nami_kpi_io_map_unmappable(px.pa, MEM_BYTES, VM_WIMG_WCOMB);
 		if (px.va == 0) {
 			SAY("FALLBACK: the proxy's buffers cannot be mapped\n");
 			return false;
@@ -1148,7 +1148,7 @@ px_thread(__unused void *parameter, __unused wait_result_t result)
 		assert_wait_timeout((event_t)&px_wake, THREAD_UNINT, 10, NSEC_PER_MSEC);
 		if (__atomic_load_n(&dl_done, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&ul_done, __ATOMIC_ACQUIRE) != 0 ||
 		    __atomic_load_n(&stop_req, __ATOMIC_ACQUIRE)) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);
 		}
@@ -1324,7 +1324,7 @@ px_thread_paced(__unused void *parameter, __unused wait_result_t result)
 		assert_wait_deadline((event_t)&px_wake, THREAD_UNINT, next);
 		if (__atomic_load_n(&stop_req, __ATOMIC_ACQUIRE) || __atomic_load_n(&dl_done, __ATOMIC_ACQUIRE) != 0 ||
 		    __atomic_load_n(&ul_done, __ATOMIC_ACQUIRE) != 0 || mach_absolute_time() >= next) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);
 		}

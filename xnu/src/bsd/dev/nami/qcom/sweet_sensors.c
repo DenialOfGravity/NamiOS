@@ -25,6 +25,7 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include "SweetMotion.h"
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -216,7 +217,7 @@ sysctl_gyro_deg SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ss_gyro_deg, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -234,7 +235,7 @@ sysctl_sensors_cal SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ss_cal_mask, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -252,7 +253,7 @@ sysctl_sensors_dm SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ss_devmotion_en, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -278,7 +279,7 @@ sysctl_mag_zflip SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ss_mag_zflip, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -299,7 +300,7 @@ sysctl_sweet_spu SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ss_spu_en, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -317,7 +318,7 @@ sysctl_sensors_demand SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ss_demand_strict, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -356,7 +357,7 @@ sysctl_als_sync SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = sweet_als_sync, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -377,7 +378,7 @@ sysctl_als_sync_state SYSCTL_HANDLER_ARGS
 	snprintf(buf, sizeof(buf), "panel status %u level %u hz %u | told %u %u %u | sends %u acks %u",
 	    ss.disp_status, ss.disp_level, ss.disp_hz, ss.sent_status, ss.sent_level, ss.sent_hz,
 	    ss.disp_sends, ss.disp_acks);
-	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 SYSCTL_PROC(_nami_input, OID_AUTO, als_sync_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_als_sync_state, "A", "DSP-22: display info for the ALS: current, last sent, counters");
@@ -1635,7 +1636,7 @@ ss_request_ex(struct sns_stream *s, uint32_t msg_id, const uint8_t *pl, size_t p
 		if (!more) {
 			(void)thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			(void)clear_wait(current_thread(), THREAD_AWAKENED);
+			(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		}
 	}
 }
@@ -1670,7 +1671,7 @@ ss_wait_flag(struct sns_stream *s, volatile int *flag)
 		if (!more) {
 			(void)thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			(void)clear_wait(current_thread(), THREAD_AWAKENED);
+			(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		}
 	}
 	return 0;
@@ -2051,7 +2052,7 @@ ss_thread(__unused void *param, __unused wait_result_t wr)
 			if (!redwood_qrtr_connected(NULL) || !redwood_qrtr_server(SNS_QMI_SERVICE, 0, &node, &port, &ver)) {
 				(void)thread_block(THREAD_CONTINUE_NULL);
 			} else {
-				(void)clear_wait(current_thread(), THREAD_AWAKENED);
+				(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			}
 			continue;
 		}

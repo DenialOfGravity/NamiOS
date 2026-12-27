@@ -49,6 +49,7 @@
 #include <mach/mach_types.h>
 #include "sweet_bb.h"
 #include "sweet_ssr.h"
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -612,7 +613,7 @@ sysctl_mdm_crash SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = sweet_mdm_crash, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}
@@ -641,7 +642,7 @@ sysctl_ssr_notify SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = sweet_ssr_notify, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e || !changed) {
 		return e;
 	}

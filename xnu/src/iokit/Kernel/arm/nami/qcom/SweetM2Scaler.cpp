@@ -48,10 +48,9 @@ void sweet_mdpmmu_release(int slot);
 uint32_t sweet_mdpmmu_faults(void);
 bool sweet_gpu_fence_done(uint32_t fence);
 int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
-void CleanPoC_DcacheRegion(vm_offset_t va, unsigned length);
-void FlushPoC_DcacheRegion(vm_offset_t va, unsigned length);
 void proc_selfname(char *buf, int size);
 }
+#include "nami_kpi.h"
 
 /* ---- SM7250 DPU 6.2 Register Offsets (from MDSS base 0x0ae00000) ---- */
 #define M2_INTR_EN              0x01010u
@@ -407,7 +406,7 @@ m2_clean_surface_poc(NamiSurface *s)
 	}
 	for (uint64_t off = 0; off < len;) {
 		uint64_t n = (len - off > (1ULL << 30)) ? (1ULL << 30) : (len - off);
-		CleanPoC_DcacheRegion((vm_offset_t)(va + off), (unsigned)n);
+		nami_kpi_clean_poc_dcache((vm_offset_t)(va + off), (size_t)n);
 		off += n;
 	}
 }
@@ -422,7 +421,7 @@ m2_flush_surface_poc(NamiSurface *s)
 	}
 	for (uint64_t off = 0; off < len;) {
 		uint64_t n = (len - off > (1ULL << 30)) ? (1ULL << 30) : (len - off);
-		FlushPoC_DcacheRegion((vm_offset_t)(va + off), (unsigned)n);
+		nami_kpi_flush_poc_dcache((vm_offset_t)(va + off), (size_t)n);
 		off += n;
 	}
 }

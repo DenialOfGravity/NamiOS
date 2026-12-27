@@ -42,10 +42,10 @@
 #include "sweet_stall.h"    /* 1311 */
 #include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_block.h"
 #include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_hash.h"
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
@@ -784,13 +784,13 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 		return -1;
 	}
 	vm_offset_t scratch_va = 0;
-	if (kmem_alloc_contig(kernel_map, &scratch_va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &scratch_va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		return -1;
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)scratch_va);
 	if (pn == 0) {
-		kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+		nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
 		return -1;
 	}
 	uint64_t t = ptoa_64(pn);
@@ -823,7 +823,7 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 		t, sizeof(mem), t + 64, t + 512, 0, 0,
 	};
 	sweet_smc(x);
-	kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+	nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
 	return x[0] == 0 ? 0 : -1;
 }
 
@@ -873,7 +873,7 @@ sw_wait_ms(uint32_t sl_ms)
 		clock_interval_to_deadline(sl_ms, NSEC_PER_MSEC, &dl);
 		if (assert_wait_deadline(&sw_wake_tok, THREAD_UNINT, dl) == THREAD_WAITING) {
 			if (os_atomic_xchg(&sw_woken, 0u, acq_rel) != 0) {
-				clear_wait(current_thread(), THREAD_AWAKENED);
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 				kicked = true;
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -6266,9 +6266,9 @@ sweet_wlan_init(void)
 		return;
 	}
 	pool_next = wl_pool_pa;
-	smmu_va = ml_io_map_unmappable((vm_offset_t)SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
-	wlan_va = ml_io_map_unmappable((vm_offset_t)WLAN_PA, WLAN_MAP_SIZE, VM_WIMG_IO);
-	pool_va = ml_io_map_unmappable((vm_offset_t)POOL_PA, POOL_SIZE, VM_WIMG_IO);
+	smmu_va = nami_kpi_io_map_unmappable((vm_offset_t)SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
+	wlan_va = nami_kpi_io_map_unmappable((vm_offset_t)WLAN_PA, WLAN_MAP_SIZE, VM_WIMG_IO);
+	pool_va = nami_kpi_io_map_unmappable((vm_offset_t)POOL_PA, POOL_SIZE, VM_WIMG_IO);
 	if (!smmu_va || !wlan_va || !pool_va) {
 		WLOG("ml_io_map failed (%p %p %p)", (void *)smmu_va, (void *)wlan_va, (void *)pool_va);
 		sw_enabled = 0;

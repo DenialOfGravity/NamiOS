@@ -53,9 +53,6 @@
 #include <libkern/libkern.h>
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern boolean_t pmap_valid_address(uint64_t pa);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 /* iokit/Kernel/arm/SweetVideoMMU.cpp */
 extern void *sweet_vmmu_pin_user(task_t task, uint64_t addr, uint64_t len, int *err);
 extern void *sweet_vmmu_pin_phys(uint64_t pa, uint64_t len, int *err);
@@ -101,6 +98,7 @@ struct vmmu_status {
 #define VMMU_DETACH     _IO('V', 6)
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 static uint64_t vmu_smmu_pa;
 #define MDP_SMMU_CB     2u
 #define VM_IOVA_LO      0x01000000ULL   /* fixed maps from here (the CP non-pixel range included: CVP test) */
@@ -160,17 +158,17 @@ vmu_table(vm_offset_t *va, uint64_t *pa)
 {
 	if (vmu_pool_used >= 16) {
 		vm_offset_t v = 0;
-		if (kmem_alloc_contig(kernel_map, &v, 0x10000, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &v, 0x10000, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			return ENOMEM;
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)v);
 		if (!pn) {
-			kmem_free(kernel_map, v, 0x10000);
+			nami_kpi_kmem_free(kernel_map, v, 0x10000);
 			return ENOMEM;
 		}
 		vmu_pool_va = v;
 		vmu_pool_pa = ptoa_64(pn) + (v & PAGE_MASK);
-		clean_dcache(v, 0x10000, FALSE);
+		nami_kpi_clean_dcache(v, 0x10000, FALSE);
 		vmu_pool_used = 0;
 	}
 	*va = vmu_pool_va + 0x1000ULL * vmu_pool_used;
@@ -227,11 +225,11 @@ vmu_fault_check(struct vmmu_status *st)
 static int
 vmu_l1_fix(void)
 {
-	if (vmu_l1 == 0 || (vmu_l1 & 0xfffULL) != 0 || pmap_valid_address(vmu_l1)) {
+	if (vmu_l1 == 0 || (vmu_l1 & 0xfffULL) != 0 || nami_kpi_pmap_valid_address(vmu_l1)) {
 		printf("SWEET VMMU: refusing invalid L1 table PA 0x%llx\n", vmu_l1);
 		return EINVAL;
 	}
-	vm_offset_t m = ml_io_map_unmappable((vm_offset_t)(vmu_l1 & ~0x3fffULL), 0x4000, VM_WIMG_IO);
+	vm_offset_t m = nami_kpi_io_map_unmappable((vm_offset_t)(vmu_l1 & ~0x3fffULL), 0x4000, VM_WIMG_IO);
 	if (!m) {
 		return ENOMEM;
 	}
@@ -245,7 +243,7 @@ vmu_l1_fix(void)
 		}
 	}
 	__builtin_arm_dsb(0xf);
-	ml_io_unmap(m, 0x4000);
+	nami_kpi_io_unmap(m, 0x4000);
 	if (fixed & 2) {
 		printf("SWEET VMMU: L1 slots 0-1 at 0x%llx held other entries: replaced\n", vmu_l1);
 	}
@@ -267,7 +265,7 @@ vmu_attach(struct vmmu_attach *a)
 			printf("SWEET VMMU: missing apps_smmu board address, skipping\n");
 			return ENODEV;
 		}
-		vmu_smmu = ml_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
+		vmu_smmu = nami_kpi_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
 		if (!vmu_smmu) {
 			return ENOMEM;
 		}
@@ -286,7 +284,7 @@ vmu_attach(struct vmmu_attach *a)
 	    ((uint64_t)*(volatile uint32_t *)(vmu_smmu + cbp + 0x24) << 32);
 	uint32_t tcr = *(volatile uint32_t *)(vmu_smmu + cbp + 0x30), sctlr = *(volatile uint32_t *)(vmu_smmu + cbp);
 	uint64_t l1 = ttbr & 0xfffffffff000ULL;
-	if (l1 == 0 || pmap_valid_address(l1)) {
+	if (l1 == 0 || nami_kpi_pmap_valid_address(l1)) {
 		printf("SWEET VMMU: CB%u TTBR0 L1 0x%llx is invalid or in XNU RAM: refused\n", a->cb, l1);
 		return EINVAL;
 	}
@@ -336,7 +334,7 @@ vmu_pte(uint64_t iova, int alloc)
 		uint64_t *l2 = (uint64_t *)vmu_l2[iova >> 30].va;
 		uint64_t *d = &l2[(iova >> 21) & 511];
 		*d = vmu_l3[i3].pa | VM_PTE_TABLE;
-		clean_dcache((vm_offset_t)d, 8, FALSE);
+		nami_kpi_clean_dcache((vm_offset_t)d, 8, FALSE);
 	}
 	return &((uint64_t *)vmu_l3[i3].va)[(iova >> 12) & 511];
 }
@@ -406,7 +404,7 @@ vmu_set_ptes(uint64_t iova, uint64_t len, void *pin, uint64_t flags)
 				p[k >> 12] = 0;
 			}
 		}
-		clean_dcache((vm_offset_t)p, (unsigned)((run >> 12) * 8), FALSE);
+		nami_kpi_clean_dcache((vm_offset_t)p, (unsigned)((run >> 12) * 8), FALSE);
 		o += run;
 	}
 	return 0;
@@ -449,7 +447,7 @@ vmu_map(int client, struct vmmu_map *m)
 			return EINVAL;
 		}
 		for (uint64_t o = 0; o < len; o += 0x1000) {
-			if (pmap_valid_address(m->addr + o)) {
+			if (nami_kpi_pmap_valid_address(m->addr + o)) {
 				printf("SWEET VMMU: physical map of 0x%llx refused: XNU RAM\n", m->addr + o);
 				return EPERM;
 			}
@@ -570,12 +568,12 @@ vmu_sync(int client, struct vmmu_sync *s)
 	uint64_t end = off + len;
 	for (uint64_t o = off & ~0xfffULL; o < end; o += 0x1000) {
 		uint64_t pa = sweet_vmmu_pa(e->pin, o);
-		if (!pa || !pmap_valid_address(pa)) {
+		if (!pa || !nami_kpi_pmap_valid_address(pa)) {
 			continue;       /* not XNU RAM (a physical surface: mapped uncached anyway) */
 		}
 		uint64_t a = o < off ? off : o, b = o + 0x1000 < end ? o + 0x1000 : end;
 		if (s->op == 1) {
-			clean_dcache64(pa + (a - o), (unsigned)(b - a), TRUE);
+			nami_kpi_clean_dcache64(pa + (a - o), (unsigned)(b - a), TRUE);
 		} else {
 			flush_dcache64(pa + (a - o), (unsigned)(b - a), TRUE);
 		}
@@ -772,7 +770,7 @@ sysctl_sweet_vmmu SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, vmu_enabled, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, vmu_enabled, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1059,17 +1057,17 @@ mdp_table(vm_offset_t *va, uint64_t *pa)
 {
 	if (mdp_pool_used >= 16) {
 		vm_offset_t v = 0;
-		if (kmem_alloc_contig(kernel_map, &v, 0x10000, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &v, 0x10000, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			return ENOMEM;
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)v);
 		if (!pn) {
-			kmem_free(kernel_map, v, 0x10000);
+			nami_kpi_kmem_free(kernel_map, v, 0x10000);
 			return ENOMEM;
 		}
 		mdp_pool_va = v;
 		mdp_pool_pa = ptoa_64(pn) + (v & PAGE_MASK);
-		clean_dcache(v, 0x10000, FALSE);
+		nami_kpi_clean_dcache(v, 0x10000, FALSE);
 		mdp_pool_used = 0;
 	}
 	*va = mdp_pool_va + 0x1000ULL * mdp_pool_used;
@@ -1132,7 +1130,7 @@ mdp_pte_locked(uint64_t iova, bool alloc)
 		}
 		uint64_t *l2 = (uint64_t *)mdp_l2_dyn.va;
 		l2[l2i] = mdp_l3[idx].pa | VM_PTE_TABLE;
-		clean_dcache((vm_offset_t)&l2[l2i], 8, FALSE);
+		nami_kpi_clean_dcache((vm_offset_t)&l2[l2i], 8, FALSE);
 	}
 	return &((uint64_t *)mdp_l3[idx].va)[(iova >> 12) & 511];
 }
@@ -1166,7 +1164,7 @@ mdp_set_ptes_locked(uint64_t iova, uint64_t len, void *pin, bool writable)
 				p[k >> 12] = 0;
 			}
 		}
-		clean_dcache((vm_offset_t)p, (unsigned)((run >> 12) * 8), FALSE);
+		nami_kpi_clean_dcache((vm_offset_t)p, (unsigned)((run >> 12) * 8), FALSE);
 		o += run;
 	}
 	return 0;
@@ -1209,7 +1207,7 @@ sweet_mdpmmu_enable(void)
 			lck_mtx_unlock(&sweet_mdpmmu_lock);
 			return ENODEV;
 		}
-		mdp_smmu = ml_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
+		mdp_smmu = nami_kpi_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
 		if (!mdp_smmu) {
 			lck_mtx_unlock(&sweet_mdpmmu_lock);
 			return ENOMEM;
@@ -1249,10 +1247,10 @@ sweet_mdpmmu_enable(void)
 		l1[1] = mdp_l2_dyn.pa | VM_PTE_TABLE;
 		l1[2] = mdp_l2_id2.pa | VM_PTE_TABLE;
 		l1[3] = mdp_l2_id3.pa | VM_PTE_TABLE;
-		clean_dcache(mdp_l2_id2.va, 0x1000, FALSE);
-		clean_dcache(mdp_l2_id3.va, 0x1000, FALSE);
-		clean_dcache(mdp_l2_dyn.va, 0x1000, FALSE);
-		clean_dcache(mdp_l1.va, 0x1000, FALSE);
+		nami_kpi_clean_dcache(mdp_l2_id2.va, 0x1000, FALSE);
+		nami_kpi_clean_dcache(mdp_l2_id3.va, 0x1000, FALSE);
+		nami_kpi_clean_dcache(mdp_l2_dyn.va, 0x1000, FALSE);
+		nami_kpi_clean_dcache(mdp_l1.va, 0x1000, FALSE);
 	}
 	__builtin_arm_dsb(0xb);
 	mdp_old_sctlr = sctlr;

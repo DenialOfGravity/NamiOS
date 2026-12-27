@@ -39,6 +39,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include "sweet_bb.h"
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -574,7 +575,7 @@ loc_write_file(const char *path, const char *str, size_t len)
 	if (err) {
 		return err;
 	}
-	(void)vnode_setsize(vp, 0, 0, ctx);
+	(void)nami_kpi_vnode_setsize(vp, 0, 0, ctx);
 	int resid = 0;
 	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)__DECONST(char *, str), (int)len, 0, UIO_SYSSPACE, IO_UNIT,
 	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
@@ -3047,7 +3048,7 @@ sysctl_loc_kernel SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = loc_active ? 1 : 0;
-	return sysctl_io_number(req, v, sizeof(v), &v, NULL);
+	return nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, NULL);
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, loc_kernel, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_loc_kernel, "I",
     "redfin 1307: 1 = kernel QMI LOC + PDS bridge owns GNSS (sweetlocd unnecessary)");
@@ -3057,7 +3058,7 @@ sysctl_loc_reload SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = 0, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed && v) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;

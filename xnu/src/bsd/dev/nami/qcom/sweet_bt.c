@@ -205,13 +205,12 @@ bt_now_ms(void)
 	return ns / 1000000ULL;
 }
 
+extern void IOSleep(unsigned milliseconds);
+
 static void
 bt_sleep_ms(unsigned ms)
 {
-	uint64_t dl;
-	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
-	(void)assert_wait_deadline(&bt.ver, THREAD_UNINT, dl);
-	(void)thread_block(THREAD_CONTINUE_NULL);
+	IOSleep(ms);
 }
 
 /* ---- sysctls ---- */

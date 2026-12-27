@@ -12,6 +12,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include "sweet_gpu_internal.h"
+#include "nami_kpi.h"
 
 /*
  * redfin 1258: kern.sweet_surfkeep 0|1 (default 0 = as before; boot-arg sweetsurfkeep=1): surfaces from a recorded key
@@ -25,7 +26,7 @@ sysctl_sweet_surfkeep SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)sweet_surface_keep_row(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)sweet_surface_keep_row(), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -48,7 +49,7 @@ sysctl_sweet_surfpad SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)sweet_surface_pad(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)sweet_surface_pad(), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -73,7 +74,7 @@ sysctl_sweet_surfalign_limits SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
 	(void)sweet_surface_limits_mask();     /* reads the boot-arg once */
-	int error = sysctl_io_number(req, (int)sweet_surfalign_limits, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)sweet_surfalign_limits, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -106,7 +107,7 @@ sysctl_sweet_fb_early_retire SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_fb_early_retire, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_fb_early_retire, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -137,7 +138,7 @@ sysctl_sweet_fb_knob SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1)
 	int k = arg2;
 	int value = (int)sweet_fb_knob_get(k), changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -169,7 +170,7 @@ sysctl_sweet_vsync_lock SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_vsync_lock, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_vsync_lock, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -199,7 +200,7 @@ sysctl_sweet_vsync_irq SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)sweet_vsync_irq, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)sweet_vsync_irq, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -244,7 +245,7 @@ sysctl_sweet_vsyncphase SYSCTL_HANDLER_ARGS
 #pragma unused(arg2)
 	uint32_t *var = (uint32_t *)arg1;
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)*var, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)*var, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -286,7 +287,7 @@ sysctl_sweet_bl_fix SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = (int)sweet_bl_fix, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error == 0 && changed) {
 		sweet_bl_fix = (uint32_t)value;
 		sweet_bl_fix_changed();
@@ -336,7 +337,7 @@ sysctl_sweet_fps SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_fps_get(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_fps_get(), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -364,7 +365,7 @@ sysctl_sweet_surf_inuse SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_surface_inuse_mode(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_surface_inuse_mode(), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -405,7 +406,7 @@ sysctl_sweet_pace_trace SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = (int)sweet_pace_trace, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -429,7 +430,7 @@ sysctl_sweet_pace_dump SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, 0, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, 0, sizeof(value), &value, &changed);
 	if (error || !changed || value <= 0) {
 		return error;
 	}
@@ -466,7 +467,7 @@ sysctl_sweet_cm_trace SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = (int)sweet_cm_trace, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -488,7 +489,7 @@ sysctl_sweet_cm SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = (int)sweet_cm, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -558,7 +559,7 @@ sysctl_sweet_scangate SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg2)
 	int what = (int)(uintptr_t)arg1;
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_scan_gate_get(what), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_scan_gate_get(what), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}

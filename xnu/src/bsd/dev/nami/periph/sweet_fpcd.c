@@ -179,27 +179,21 @@ now_ms(void)
 	return ns / 1000000ULL;
 }
 
+#include <libkern/crc.h>
+#include "nami_kpi.h"
+
+extern void IOSleep(unsigned milliseconds);
+
 static void
 sleep_ms(uint32_t ms)
 {
-	uint64_t dl;
-	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
-	static int slp_chan;
-	(void)assert_wait_deadline(&slp_chan, THREAD_UNINT, dl);
-	(void)thread_block(THREAD_CONTINUE_NULL);
+	IOSleep(ms);
 }
 
 static uint32_t
 crc32_le(const uint8_t *p, size_t n)
 {
-	uint32_t c = 0xffffffffu;
-	while (n--) {
-		c ^= *p++;
-		for (int k = 0; k < 8; k++) {
-			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
-		}
-	}
-	return ~c;
+	return crc32(0, p, n);
 }
 
 /* ---- State ---- */
@@ -1416,7 +1410,7 @@ sysctl_sweet_qsee_kernel SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = g_qsee_kernel, changed = 0;
-	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int err = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (err || !changed) return err;
 	if (g_qsee_pinned) return EPERM;
 	g_qsee_kernel = v != 0;

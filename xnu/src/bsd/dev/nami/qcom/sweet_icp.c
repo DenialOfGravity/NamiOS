@@ -50,7 +50,6 @@
 
 /* External XNU / SWEET helpers */
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern int sweet_cam_common_get(vm_offset_t *camcc_out, vm_offset_t *gcc_out, vm_offset_t *smmu_out);
 extern void sweet_cam_common_put(void);
@@ -71,6 +70,7 @@ void sweet_icp_init(void);
 
 /* ---- Hardware addresses & registers (lito-camera.dtsi, camcc-lito.c, hfi_reg.h) ---- */
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 #define ICP_TBU_SF0_GCC_OFF     0x0007d000ULL
 #define ICP_TBU_SF0_OFF         0x054u
 /* ICP GIC INTID loaded from NAMI_IRQ_CAM_ICP */
@@ -557,13 +557,13 @@ icp_power_up(void)
 			return ENODEV;
 		}
 		if (!icp.tbu_sf0) {
-			icp.tbu_sf0 = ml_io_map_unmappable((vm_offset_t)(gcc_pa + ICP_TBU_SF0_GCC_OFF), 0x1000, VM_WIMG_IO);
+			icp.tbu_sf0 = nami_kpi_io_map_unmappable((vm_offset_t)(gcc_pa + ICP_TBU_SF0_GCC_OFF), 0x1000, VM_WIMG_IO);
 		}
 		if (!icp.sierra) {
-			icp.sierra = ml_io_map_unmappable((vm_offset_t)sierra_pa, 0x1000, VM_WIMG_IO);
+			icp.sierra = nami_kpi_io_map_unmappable((vm_offset_t)sierra_pa, 0x1000, VM_WIMG_IO);
 		}
 		if (!icp.cpas) {
-			icp.cpas = ml_io_map_unmappable((vm_offset_t)cpas_pa, 0x1000, VM_WIMG_IO);
+			icp.cpas = nami_kpi_io_map_unmappable((vm_offset_t)cpas_pa, 0x1000, VM_WIMG_IO);
 		}
 	}
 	if (!icp.tbu_sf0 || !icp.sierra || !icp.cpas) {
@@ -693,18 +693,18 @@ icp_smmu_alloc_tbl(vm_offset_t *va_out, uint64_t *pa_out)
 			return ENOMEM;
 		}
 		vm_offset_t tva = 0;
-		if (kmem_alloc_contig(kernel_map, &tva, 0x10000u, PAGE_MASK, 0, 0,
+		if (nami_kpi_kmem_alloc_contig(kernel_map, &tva, 0x10000u, PAGE_MASK, 0, 0,
 		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			return ENOMEM;
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)tva);
 		if (!pn) {
-			kmem_free(kernel_map, tva, 0x10000u);
+			nami_kpi_kmem_free(kernel_map, tva, 0x10000u);
 			return ENOMEM;
 		}
 		icp.tbl_chunks[icp.tbl_nchunks].va = tva;
 		icp.tbl_chunks[icp.tbl_nchunks].pa = ptoa_64(pn) + (tva & PAGE_MASK);
-		clean_dcache(tva, 0x10000u, FALSE);
+		nami_kpi_clean_dcache(tva, 0x10000u, FALSE);
 		icp.tbl_nchunks++;
 		icp.tbl_chunk_used = 0;
 	}
@@ -720,7 +720,7 @@ icp_smmu_free_tbls(void)
 {
 	for (unsigned i = 0; i < icp.tbl_nchunks; i++) {
 		if (icp.tbl_chunks[i].va) {
-			kmem_free(kernel_map, icp.tbl_chunks[i].va, 0x10000u);
+			nami_kpi_kmem_free(kernel_map, icp.tbl_chunks[i].va, 0x10000u);
 			icp.tbl_chunks[i].va = 0;
 			icp.tbl_chunks[i].pa = 0;
 		}
@@ -770,7 +770,7 @@ icp_smmu_map_pin(uint32_t iova, void *pin, uint32_t len, bool priv)
 				return err;
 			}
 			l2[i2] = icp.l3_tbl[i2].pa | 3ULL;
-			clean_dcache((vm_offset_t)&l2[i2], 8u, FALSE);
+			nami_kpi_clean_dcache((vm_offset_t)&l2[i2], 8u, FALSE);
 		}
 		uint64_t *l3 = (uint64_t *)icp.l3_tbl[i2].va;
 		uint32_t first = (a >> 12) & 0x1ffu;
@@ -782,7 +782,7 @@ icp_smmu_map_pin(uint32_t iova, void *pin, uint32_t len, bool priv)
 			}
 			l3[first + k] = pa | attr;
 		}
-		clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
+		nami_kpi_clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
 		o += run;
 	}
 	__builtin_arm_dsb(0xb);
@@ -813,7 +813,7 @@ icp_smmu_unmap_range(uint32_t iova, uint32_t len)
 			for (uint32_t k = 0; k < npg; k++) {
 				l3[first + k] = 0ULL;
 			}
-			clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
+			nami_kpi_clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
 		}
 		o += run;
 	}
@@ -846,7 +846,7 @@ icp_smmu_map_phys(uint32_t iova, uint64_t pa, uint32_t len, bool priv)
 				return err;
 			}
 			l2[i2] = icp.l3_tbl[i2].pa | 3ULL;
-			clean_dcache((vm_offset_t)&l2[i2], 8u, FALSE);
+			nami_kpi_clean_dcache((vm_offset_t)&l2[i2], 8u, FALSE);
 		}
 		uint64_t *l3 = (uint64_t *)icp.l3_tbl[i2].va;
 		uint32_t first = (a >> 12) & 0x1ffu;
@@ -854,7 +854,7 @@ icp_smmu_map_phys(uint32_t iova, uint64_t pa, uint32_t len, bool priv)
 		for (uint32_t k = 0; k < npg; k++) {
 			l3[first + k] = (pa + (uint64_t)o + ((uint64_t)k << 12)) | attr;
 		}
-		clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
+		nami_kpi_clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
 		o += run;
 	}
 	__builtin_arm_dsb(0xb);
@@ -931,7 +931,7 @@ icp_smmu_up(void)
 		return err;
 	}
 	*(uint64_t *)icp.l1_tbl.va = icp.l2_tbl.pa | 3ULL;
-	clean_dcache(icp.l1_tbl.va, 8u, FALSE);
+	nami_kpi_clean_dcache(icp.l1_tbl.va, 8u, FALSE);
 
 	if ((err = icp_smmu_map_kbuf(ICP_IOVA_FW, &icp.fw, true)) != 0 ||
 	    (err = icp_smmu_map_kbuf(ICP_IOVA_SHARED, &icp.hfi, false)) != 0 ||
@@ -1817,7 +1817,7 @@ sysctl_sweet_icp SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int val = icp_mode;
 	int changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err != 0 || !changed) {
 		return err;
 	}
@@ -1879,7 +1879,7 @@ sysctl_sweet_icp_m2 SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = 0, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err != 0 || !changed) {
 		return err;
 	}
@@ -1979,7 +1979,7 @@ sysctl_sweet_icp_pipe SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = icp_pipe_mode, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err != 0 || !changed) {
 		return err;
 	}

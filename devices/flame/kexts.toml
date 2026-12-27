@@ -1,0 +1,37 @@
+# Experimental drop-in `.kext` selection manifest for Google Pixel 4 (flame, SM8150 / msmnile).
+#
+# STATUS: experimental / unverified on hardware.
+# Kext definitions live in the central `kexts/` registry (SYS-38).
+# Selects shared Qualcomm Snapdragon A6xx IP kexts plus confirmed shared peripherals, omitting:
+#   - NamiPanelS6E3HC2: flame uses a 90 Hz 1080x2280 nt37280 OLED panel (uses bootloader splash /
+#     FDT simple-fb until a dedicated panel kext is added).
+#   - NamiTouchSecTS: flame uses an STMicro FTS touchscreen rather than Samsung SecTS.
+#   - NamiNFCST54J: flame uses ST21NFC/ST54H rather than ST54J.
+#   - NamiFPC: Pixel 4 has no fingerprint sensor (`touchid = false`).
+#   - NamiRT5514: Pixel 5-specific mic DSP codec.
+
+[pack]
+device = "flame"
+soc = "sm8150"
+kpi_abi_version = 1
+status = "experimental"
+
+kexts = [
+  # Generic OSS platform kexts (2)
+  "NamiCoreCrypto",
+  "NamiAMFI",
+
+  # Qualcomm Snapdragon IP subsystem kexts (7)
+  "QcomSoC",
+  "QcomAdrenoA6xx",
+  "QcomDisplayMDSS",
+  "QcomWCN399x",
+  "QcomAudioADSP",
+  "QcomModemIPA",
+  "QcomCameraVenus",
+
+  # Shared board peripheral IC kexts (3; panel, touch, NFC, FPC & RT5514 intentionally omitted)
+  "NamiAmpCS35L41",
+  "NamiHapticDRV2624",
+  "NamiPMICQcom",
+]

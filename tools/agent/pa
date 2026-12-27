@@ -54,8 +54,8 @@
 #   pa27 learnings [TOPIC] [--grep RE] [--ios16]   read them before guessing: hints, not facts (flags: confirmed,
 #                             CONTRADICTED, other kernel); includes the iOS 16.7 mirror tagged [iOS 16] (less certain)
 #   pa27 names NAME...|--check [FILE...]|--rewrite FILE...   old names <-> NamiOS names (AGENTS.md "NamiOS names")
-#   pa27 kexts [--check-sync] [--device redfin] [--only KEXT] [--out DIR] [--kernel PATH]
-#                             build & prelink-verify drop-in .kext packs from the current worktree's devices/<dev>/kexts.toml
+#   pa27 kexts [--check-sync] [--all-devices] [--device redfin] [--only KEXT] [--out DIR] [--kernel PATH]
+#                             build & prelink-verify drop-in .kext packs from kexts/ + devices/<dev>/kexts.toml
 #                             (use with MKIMAGE_KEXTS=DIR pa27 mkimage ... for NAMI_NO_DRIVERS=1 drop-in kext images)
 #   pa27 learnings --task ID    the topics in ID's Learnings row with their newest entries (pa27 start prints it too)
 #                             The holder's lease ends after 20 min without its pa27 calls (PA_ACTOR=TASK/agent renews it):

@@ -3022,53 +3022,33 @@ capture_sensor(unsigned si, unsigned mode_n, uint64_t options)
 	return result;
 }
 
-/* ==== 0923: /dev/redwood-camera, the cameras' frames for iOS ==== */
+/* ==== 0923 / SYS-25: SM7250 Spectra 355 backend plugged into core/nami_camera ==== */
 
 /*
- * HackiOS redwood_camera.c's cam=5 (bsd/sys/redwood_camera.h, copied below; the program on the other side is its
- * userland camera_device.c, inside mediaserverd), on top of stream_up()/stream_down():
- *   open()   marks the device open; the first read starts a session (the sensor powered up and streaming)
- *   read()   the newest frame not given yet: struct redwood_camera_frame, then its bytes (RAW10 as the IFE wrote
- *            them); waits for one (3 s while streaming, 15 s while the sensor starts)
- *   write()  struct redwood_camera_command: EXPOSURE (lines, gain, frame lines), SENSOR (another camera, its mode),
- *            FOCUS (taken, ignored: no lens motor driver yet), KEEP (not here: ENOTSUP)
- *   close()  (the last) ends the session; so does a second without a read, and any fault
+ * Pixel 5 / SM7250 camera streaming backend registered into core/nami_camera.c
+ * (which owns /dev/redwood-camera, wire-frame serialization, command parsing,
+ * and ENODEV fail-closed handling when no backend is present).
+ *
  * The frames go into RING places of GPU-pool memory below 4 GB (the write master's addresses are 32 bits), mapped
- * write-combined (nothing of them in the processor's caches, so a read copies them as they are): at each start of
- * frame (IFE-lite RDI 0 SOF, polled every millisecond) the write master gets the address of the place for the frame
- * after it, taken at the next start of frame.
- * The sensors as HackiOS numbers them (camera_device.c asks by these): 1 the wide (back) camera = IMX363, 2 the front
- * = IMX355, 3 the ultra-wide = IMX481; 0 (HackiOS's macro) has none here.
+ * cached and invalidated by core/nami_camera before uiomove: at each start of frame (IFE-lite RDI 0 SOF, polled
+ * every millisecond) the write master gets the address of the place for the frame after it, taken at the next SOF.
+ * The sensors as iOS/userland numbers them: 1 the wide (back) camera = IMX363, 2 the front = IMX355, 3 the
+ * ultra-wide = IMX481; 0 has none here.
  * Gain: linear for the program (256 = 1x, at most gain_max), each sensor's code written (Sony: IMX363 512 - 512/g,
  * IMX355 and IMX481 1024 - 1024/g, as the module files' realToRegGain).
- * The mode: the one asked for (SENSOR's b), else HackiOS's choice: the most pixels at 4:3, at most 31 frames a second
- * and 13 megapixels (IMX363 4032x3024, IMX355 3280x2464, IMX481 2328x1746).
+ * The mode: the one asked for (SENSOR's b), else the class's choice: the most pixels at 4:3, at most 31 frames a
+ * second and 13 megapixels (IMX363 4032x3024, IMX355 3280x2464, IMX481 2328x1746).
  */
-#include <sys/conf.h>
-#include <sys/uio.h>
-#include <miscfs/devfs/devfs.h>
+#include "nami_camera.h"
 
 extern void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
 
-#define REDWOOD_CAMERA_MAGIC            "RWFRAME1"
-struct redwood_camera_frame {
-	char            magic[8];
-	uint32_t        header_bytes, width, height, stride, format, bayer, black;
-	uint64_t        sequence, time;
-	uint32_t        exposure_lines, line_ns, gain, gain_unity, gain_max, frame_lines, frame_lines_min, frame_lines_max,
-	    margin, sensor, focus, reserved[5];
-};
-#define REDWOOD_CAMERA_NO_FOCUS         0xffffffffu
-enum { REDWOOD_CAMERA_EXPOSURE = 1, REDWOOD_CAMERA_KEEP = 2, REDWOOD_CAMERA_SENSOR = 3, REDWOOD_CAMERA_FOCUS = 4,
-       REDWOOD_CAMERA_FLASH = 5 };
-/* 0929-0933 (the shared contract with phone/audio/redwood_camera.h): reserved[0] flags, [1]/[2] start of frame (mach
- * time, low/high 32 bits), [3] digital gain (unity | max << 16; 0 none), [4] the mode's frames a second x 1000 */
-#define REDWOOD_CAMERA_FLAG_FLASH_LIT           (1u << 0)
-#define REDWOOD_CAMERA_FLAG_LENS_MOVING         (1u << 1)
-#define REDWOOD_CAMERA_FLAG_MODE_CHANGED        (1u << 2)
-#define REDWOOD_CAMERA_FOCUS_MOVE               0
-#define REDWOOD_CAMERA_FOCUS_PARK               1
-struct redwood_camera_command { uint32_t command, bytes, a, b, c, d; };
+#define REDWOOD_CAMERA_NO_FOCUS         NAMI_CAM_NO_FOCUS
+#define REDWOOD_CAMERA_FLAG_FLASH_LIT   NAMI_CAM_FLAG_FLASH_LIT
+#define REDWOOD_CAMERA_FLAG_LENS_MOVING NAMI_CAM_FLAG_LENS_MOVING
+#define REDWOOD_CAMERA_FLAG_MODE_CHANGED NAMI_CAM_FLAG_MODE_CHANGED
+#define REDWOOD_CAMERA_FOCUS_MOVE       NAMI_CAM_FOCUS_MOVE
+#define REDWOOD_CAMERA_FOCUS_PARK       NAMI_CAM_FOCUS_PARK
 
 #define RING                    3
 #define PLACE_SPARE             (256u << 10)    /* room after each frame */
@@ -3899,7 +3879,40 @@ ios_thread(void *arg __unused, wait_result_t w __unused)
 }
 
 static int
-camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+sweet_cam_ops_enumerate(void *ctx __unused, struct nami_camera_sensor_info *out,
+    uint32_t max_count, uint32_t *count_out)
+{
+	static const struct {
+		unsigned si;
+		uint32_t facing, max_w, max_h, max_fps_milli, caps;
+	} desc[] = {
+		{ 0, NAMI_CAM_FACING_BACK,  4032u, 3024u, 30000u,
+		  NAMI_CAM_CAP_AF | NAMI_CAM_CAP_FLASH | NAMI_CAM_CAP_DGAIN | NAMI_CAM_CAP_WARM_MODE },
+		{ 1, NAMI_CAM_FACING_BACK,  4656u, 3492u, 30000u,
+		  NAMI_CAM_CAP_FLASH | NAMI_CAM_CAP_DGAIN | NAMI_CAM_CAP_WARM_MODE },
+		{ 2, NAMI_CAM_FACING_FRONT, 3280u, 2464u, 30000u,
+		  NAMI_CAM_CAP_DGAIN | NAMI_CAM_CAP_WARM_MODE },
+	};
+	uint32_t total = (uint32_t)(sizeof(desc) / sizeof(desc[0]));
+	uint32_t n = out != NULL ? (total < max_count ? total : max_count) : 0u;
+	for (uint32_t i = 0; i < n; i++) {
+		bzero(&out[i], sizeof(out[i]));
+		out[i].id = ours_to_ios[desc[i].si];
+		out[i].facing = desc[i].facing;
+		out[i].max_width = desc[i].max_w;
+		out[i].max_height = desc[i].max_h;
+		out[i].max_fps_milli = desc[i].max_fps_milli;
+		out[i].caps = desc[i].caps;
+		strlcpy(out[i].name, sensors[desc[i].si].name, sizeof(out[i].name));
+	}
+	if (count_out != NULL) {
+		*count_out = total;
+	}
+	return 0;
+}
+
+static int
+sweet_cam_ops_open(void *ctx __unused)
 {
 	if (ios_broken) {
 		return EIO;
@@ -3909,7 +3922,7 @@ camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused 
 }
 
 static int
-camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+sweet_cam_ops_close(void *ctx __unused)
 {
 	ios_open = false;
 	ios_wanted = false;
@@ -3920,10 +3933,52 @@ camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused
 }
 
 static int
-camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+sweet_cam_ops_start_stream(void *ctx __unused, const struct nami_camera_stream_cfg *cfg)
 {
-	struct redwood_camera_frame f;
+	if (ios_broken) {
+		return EIO;
+	}
+	if (cfg != NULL && cfg->sensor_id != 0u) {
+		if (cfg->sensor_id >= 4u || ios_to_ours[cfg->sensor_id] == ~0u ||
+		    cfg->mode_class > CLASS_VIDEO60) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&ios_lock);
+		ios_switch_mode = cfg->mode;
+		ios_switch_class = cfg->mode_class;
+		ios_epoch++;
+		ios_switch_to = ios_to_ours[cfg->sensor_id] + 1u;
+		ios_open = true;
+		ios_wanted = true;
+		lck_mtx_unlock(&ios_lock);
+	} else {
+		lck_mtx_lock(&ios_lock);
+		ios_open = true;
+		ios_wanted = true;
+		lck_mtx_unlock(&ios_lock);
+	}
+	wakeup(&ios_open);
+	wakeup(&ios_frames_done);
+	return 0;
+}
+
+static int
+sweet_cam_ops_stop_stream(void *ctx __unused)
+{
+	lck_mtx_lock(&ios_lock);
+	ios_wanted = false;
+	ios_epoch++;
+	lck_mtx_unlock(&ios_lock);
+	wakeup(&ios_open);
+	wakeup(&ios_frames_done);
+	return 0;
+}
+
+static int
+sweet_cam_ops_dequeue_frame(void *ctx __unused, struct nami_camera_frame *frame_out, uint32_t timeout_ms)
+{
 	uint64_t since = ios_ms();
+	uint64_t wait_limit = timeout_ms ? (uint64_t)timeout_ms : READ_WAIT_MS;
 	uint32_t epoch = ios_epoch;
 	int b = -1, error = 0;
 
@@ -3950,10 +4005,10 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			break;
 		}
 		/*
-		 * 0934: a reader waits at most READ_WAIT_MS (and not past a close or SENSOR): the program's stream stop joins
+		 * 0934: a reader waits at most wait_limit (and not past a close or SENSOR): the program's stream stop joins
 		 * the thread that reads, which r18g kept 3-15 s; it reads again on EAGAIN, and a start in progress goes on
 		 */
-		if (ios_ms() - since > READ_WAIT_MS || ios_epoch != epoch) {
+		if (ios_ms() - since > wait_limit || ios_epoch != epoch) {
 			lck_mtx_unlock(&ios_lock);
 			return EAGAIN;
 		}
@@ -3971,153 +4026,166 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	place[b].state = PLACE_READING;
 	ios_given = place[b].sequence;
-	bzero(&f, sizeof(f));
-	memcpy(f.magic, REDWOOD_CAMERA_MAGIC, 8);
-	f.header_bytes = sizeof(f);
-	f.width = ios_mode->width;
-	f.height = ios_mode->height;
-	f.stride = ios_stride;
-	f.format = 1;
-	f.bayer = ios_mode->cfa == 0 ? 3 : ios_mode->cfa == 1 ? 2 : ios_mode->cfa == 2 ? 1 : 0;      /* CamX's order -> the header's */
-	f.black = ios_black;                            /* 0931 */
-	f.sequence = place[b].sequence;
-	f.time = place[b].time;
-	f.exposure_lines = place[b].exposure_lines;
-	f.line_ns = ios_line_ns;
-	f.gain = place[b].gain;
-	f.gain_unity = GAIN_UNITY;
-	f.gain_max = ios_gain_max;
-	f.frame_lines = place[b].frame_lines;
-	f.frame_lines_min = ios_mode->frame_length;
-	f.frame_lines_max = FRAME_LINES_MAX;
-	f.margin = ios_margin;                          /* 0931 */
-	f.reserved[1] = (uint32_t)place[b].sof;        /* 0933: the start of frame, mach time */
-	f.reserved[2] = (uint32_t)(place[b].sof >> 32);
-	f.reserved[3] = ios_dgain_max ? ios_dgain_max << 16 | GAIN_UNITY : 0;
-	f.reserved[4] = ios_mode->fps_milli;
-	f.sensor = ours_to_ios[ios_sensor];
-	f.focus = place[b].focus;                       /* 0929 */
-	f.reserved[0] = place[b].flags;
+
+	bzero(frame_out, sizeof(*frame_out));
+	struct nami_camera_frame_meta *m = &frame_out->meta;
+	m->width = ios_mode->width;
+	m->height = ios_mode->height;
+	m->stride = ios_stride;
+	m->format = NAMI_CAM_FMT_RAW10;
+	m->bayer = ios_mode->cfa == 0 ? 3u : ios_mode->cfa == 1 ? 2u : ios_mode->cfa == 2 ? 1u : 0u;
+	m->black = ios_black;                           /* 0931 */
+	m->sequence = place[b].sequence;
+	m->timestamp = place[b].time;
+	m->sof_timestamp = place[b].sof;                /* 0933: start of frame, mach time */
+	m->exposure_lines = place[b].exposure_lines;
+	m->line_ns = ios_line_ns;
+	m->gain = place[b].gain;
+	m->gain_unity = GAIN_UNITY;
+	m->gain_max = ios_gain_max;
+	m->dgain_unity = ios_dgain_max ? GAIN_UNITY : 0u;
+	m->dgain_max = ios_dgain_max;
+	m->frame_lines = place[b].frame_lines;
+	m->frame_lines_min = ios_mode->frame_length;
+	m->frame_lines_max = FRAME_LINES_MAX;
+	m->margin = ios_margin;                         /* 0931 */
+	m->sensor_id = ours_to_ios[ios_sensor];
+	m->focus = place[b].focus;                      /* 0929 */
+	m->flags = place[b].flags;
+	m->fps_milli = ios_mode->fps_milli;
 	if (place[b].gen != ios_gen_given) {            /* 0932 */
-		f.reserved[0] |= REDWOOD_CAMERA_FLAG_MODE_CHANGED;
+		m->flags |= REDWOOD_CAMERA_FLAG_MODE_CHANGED;
 		ios_gen_given = place[b].gen;
 	}
-	vm_offset_t at = ring_va + (uint64_t)b * place_bytes;
-	uint32_t frame_bytes = ring_frame_bytes;
+	frame_out->data = (const void *)(uintptr_t)(ring_va + (uint64_t)b * place_bytes);
+	frame_out->data_bytes = ring_frame_bytes;
+	frame_out->needs_cache_inv = true;
+	frame_out->cookie = (uint64_t)b;
 	ios_copying++;          /* 0932: the places are not given back while it copies */
 	lck_mtx_unlock(&ios_lock);
+	return 0;
+}
 
-	error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
-	if (error == 0 && uio_resid(uio) > 0) {
-		uint32_t n = (uint32_t)MIN((uint64_t)frame_bytes, (uint64_t)uio_resid(uio));
-		uint64_t t0 = mach_absolute_time(), t1, t2, ns1, ns2;
-		/*
-		 * r18a: write-combined (uncached) places read at ~120 MB/s (a 15 MB frame in 120 ms): they are cached now,
-		 * and what the IFE wrote past the caches is made visible by forgetting the frame's lines first (HackiOS's way)
-		 */
-		for (vm_offset_t line = at & ~63ul; line < at + n; line += 64) {
-			__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
-		}
-		__asm__ volatile ("dsb sy" ::: "memory");
-		t1 = mach_absolute_time();
-		error = uiomove((caddr_t)at, (int)n, uio);
-		t2 = mach_absolute_time();
-		if (f.sequence <= 3 || f.sequence % 300 == 0) {
-			absolutetime_to_nanoseconds(t1 - t0, &ns1);
-			absolutetime_to_nanoseconds(t2 - t1, &ns2);
-			printf("SWEET CAM: /dev/redwood-camera: frame %llu read: %u bytes, caches %llu us, copy %llu us\n", f.sequence, n,
-			    ns1 / 1000, ns2 / 1000);
-		}
+static void
+sweet_cam_ops_release_frame(void *ctx __unused, uint64_t cookie)
+{
+	if (cookie >= RING) {
+		return;
 	}
 	lck_mtx_lock(&ios_lock);
-	ios_copying--;
-	if (place[b].state == PLACE_READING) {
-		place[b].state = PLACE_READY;
+	if (ios_copying > 0) {
+		ios_copying--;
+	}
+	if (place[cookie].state == PLACE_READING) {
+		place[cookie].state = PLACE_READY;
 	}
 	ios_last_read = ios_ms();
 	lck_mtx_unlock(&ios_lock);
-	return error;
 }
 
 static int
-camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+sweet_cam_ops_set_control(void *ctx __unused, const struct nami_camera_control *ctrl)
 {
-	struct redwood_camera_command c;
-	int error;
-
-	if (uio_resid(uio) < (user_ssize_t)sizeof(c) || (error = uiomove((caddr_t)&c, sizeof(c), uio)) != 0) {
-		return EINVAL;
-	}
-	switch (c.command) {
-	case REDWOOD_CAMERA_EXPOSURE:
+	switch (ctrl->id) {
+	case NAMI_CAM_CTRL_EXPOSURE:
 		lck_mtx_lock(&ios_lock);
-		ios_ask.lines = c.a;
-		ios_ask.gain = c.b;
-		ios_ask.frame_lines = c.c;
-		ios_ask.dgain = c.d;    /* 0931: digital gain, 256 = 1x, 0 = as it is */
+		ios_ask.lines = ctrl->u.exposure.lines;
+		ios_ask.gain = ctrl->u.exposure.gain;
+		ios_ask.frame_lines = ctrl->u.exposure.frame_lines;
+		ios_ask.dgain = ctrl->u.exposure.dgain; /* 0931: digital gain, 256 = 1x, 0 = as it is */
 		ios_ask.pending = true;
 		lck_mtx_unlock(&ios_lock);
 		return 0;
-	case REDWOOD_CAMERA_FOCUS:
-		/* 0929: a position 0 (infinity) .. 1023 (macro), b = 1 park; taken at the next frame's end (the frames say
-		 * REDWOOD_CAMERA_NO_FOCUS where there is no lens motor, and then this does nothing) */
-		if (c.b > REDWOOD_CAMERA_FOCUS_PARK) {
+	case NAMI_CAM_CTRL_GAIN:
+		lck_mtx_lock(&ios_lock);
+		ios_ask.gain = ctrl->u.gain.gain;
+		ios_ask.dgain = ctrl->u.gain.dgain;
+		ios_ask.pending = true;
+		lck_mtx_unlock(&ios_lock);
+		return 0;
+	case NAMI_CAM_CTRL_FPS: {
+		if (ctrl->u.fps.fps_milli == 0u || ios_line_ns == 0u) {
+			return EINVAL;
+		}
+		uint64_t fl_calc = 1000000000000ull / ((uint64_t)ctrl->u.fps.fps_milli * ios_line_ns);
+		if (fl_calc > FRAME_LINES_MAX) {
+			fl_calc = FRAME_LINES_MAX;
+		}
+		lck_mtx_lock(&ios_lock);
+		ios_ask.frame_lines = (uint32_t)fl_calc;
+		ios_ask.pending = true;
+		lck_mtx_unlock(&ios_lock);
+		return 0;
+	}
+	case NAMI_CAM_CTRL_FOCUS:
+		/* 0929: a position 0 (infinity) .. 1023 (macro), mode = 1 park; taken at the next frame's end */
+		if (ctrl->u.focus.mode > REDWOOD_CAMERA_FOCUS_PARK) {
 			return EINVAL;
 		}
 		lck_mtx_lock(&ios_lock);
-		ios_focus.pos = c.a > LENS_MAX ? LENS_MAX : c.a;
-		ios_focus.park = c.b == REDWOOD_CAMERA_FOCUS_PARK;
+		ios_focus.pos = ctrl->u.focus.pos > LENS_MAX ? LENS_MAX : ctrl->u.focus.pos;
+		ios_focus.park = ctrl->u.focus.mode == REDWOOD_CAMERA_FOCUS_PARK;
 		ios_focus.pending = true;
 		lck_mtx_unlock(&ios_lock);
 		return 0;
-	case REDWOOD_CAMERA_SENSOR:
-		if (c.a >= 4 || ios_to_ours[c.a] == ~0u || c.c > CLASS_VIDEO60) {
+	case NAMI_CAM_CTRL_SENSOR_MODE:
+		if (ctrl->u.sensor_mode.sensor_id >= 4u ||
+		    ios_to_ours[ctrl->u.sensor_mode.sensor_id] == ~0u ||
+		    ctrl->u.sensor_mode.mode_class > CLASS_VIDEO60) {
 			return EINVAL;
 		}
 		lck_mtx_lock(&ios_lock);
-		ios_switch_mode = c.b;
-		ios_switch_class = c.c;         /* 0932: the mode's class when b is ~0 */
-		ios_epoch++;                    /* 0934 */
-		ios_switch_to = ios_to_ours[c.a] + 1;
+		ios_switch_mode = ctrl->u.sensor_mode.mode;
+		ios_switch_class = ctrl->u.sensor_mode.mode_class; /* 0932: the mode's class when mode is ~0 */
+		ios_epoch++;                                       /* 0934 */
+		ios_switch_to = ios_to_ours[ctrl->u.sensor_mode.sensor_id] + 1u;
 		lck_mtx_unlock(&ios_lock);
 		wakeup(&ios_open);
 		wakeup(&ios_frames_done);
 		return 0;
-	case REDWOOD_CAMERA_FLASH:
-		/* 0933: a mA per channel (0 = off; the torch driver caps it), b frames (0 = 1), c = 1 metering pre-flash */
-		if (c.c > 1) {
-			return EINVAL;
-		}
-		lck_mtx_lock(&ios_lock);
-		ios_flash_ask.ma = c.a;
-		ios_flash_ask.frames = c.b == 0 ? 1 : c.b > FLASH_FRAMES_MAX ? FLASH_FRAMES_MAX : c.b;
-		ios_flash_ask.pre = c.c == 1;
-		ios_flash_ask.pending = true;
-		lck_mtx_unlock(&ios_lock);
-		return 0;
-	case REDWOOD_CAMERA_KEEP:
+	case NAMI_CAM_CTRL_RESOLUTION:
 		return ENOTSUP;
+	default:
+		return EINVAL;
 	}
-	return EINVAL;
 }
 
-static const struct cdevsw camdev_cdevsw = {
-	.d_open = camdev_open, .d_close = camdev_close, .d_read = camdev_read, .d_write = camdev_write,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
-	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = 0
-};
-
-/* sweetcam=3 and up: the device (made at once: mediaserverd looks for it when it starts) and its server thread */
-static void
-camdev_make(void)
+static int
+sweet_cam_ops_flash_strobe(void *ctx __unused, uint32_t ma, uint32_t frames, bool pre)
 {
-	int major = cdevsw_add(-1, &camdev_cdevsw);
-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-camera") == NULL) {
-		printf("SWEET CAM: /dev/redwood-camera cannot be made (%d)\n", major);
-		return;
-	}
-	printf("SWEET CAM: /dev/redwood-camera made\n");
+	uint32_t clamped = frames == 0u ? 1u : (frames > FLASH_FRAMES_MAX ? FLASH_FRAMES_MAX : frames);
+	lck_mtx_lock(&ios_lock);
+	ios_flash_ask.ma = ma;
+	ios_flash_ask.frames = clamped;
+	ios_flash_ask.pre = pre;
+	ios_flash_ask.pending = true;
+	lck_mtx_unlock(&ios_lock);
+	return 0;
 }
+
+int sweet_cam_cmd_args(unsigned what, uint64_t a, uint64_t b, uint64_t c);
+
+static int
+sweet_cam_ops_debug_cmd(void *ctx __unused, uint32_t what, uint64_t a, uint64_t b, uint64_t c)
+{
+	return sweet_cam_cmd_args(what, a, b, c);
+}
+
+static struct nami_camera_ops sweet_cam_ops = {
+	.name            = "qcom-spectra355",
+	.flags           = 0,
+	.enumerate       = sweet_cam_ops_enumerate,
+	.open            = sweet_cam_ops_open,
+	.close           = sweet_cam_ops_close,
+	.start_stream    = sweet_cam_ops_start_stream,
+	.stop_stream     = sweet_cam_ops_stop_stream,
+	.enqueue_surface = NULL, /* Spectra backend manages its own low-4GB DMA ring */
+	.dequeue_frame   = sweet_cam_ops_dequeue_frame,
+	.release_frame   = sweet_cam_ops_release_frame,
+	.set_control     = sweet_cam_ops_set_control,
+	.flash_strobe    = sweet_cam_ops_flash_strobe,
+	.debug_cmd       = sweet_cam_ops_debug_cmd,
+};
 
 /*
  * r17b: "c 20" took the phone down again with not one of its lines in the log, the stages' 300 ms apart
@@ -4211,9 +4279,6 @@ static uint32_t camdev;                 /* boot-arg sweetcamdev=1 (0923): /dev/r
 static void
 cam_thread(void *arg __unused, wait_result_t wr __unused)
 {
-	if (camdev && cm.mode >= 2) {
-		camdev_make();  /* (at once: mediaserverd looks for it when it starts; reads wait for the server thread) */
-	}
 	sleep_ms(12000);        /* after the haptic driver has SE9 up (8 s) */
 	uint64_t gcc_pa = 0, camcc_pa = 0, east_pa = 0, sp_core_pa = 0, sp_cnfg_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
@@ -4222,6 +4287,7 @@ cam_thread(void *arg __unused, wait_result_t wr __unused)
 	    !nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &sp_cnfg_pa)) {
 		printf("SWEET CAM: missing board address, skipping\n");
+		nami_camera_unregister_ops(&sweet_cam_ops);
 		goto out;
 	}
 	cm.gcc = ml_io_map((vm_offset_t)(gcc_pa + GCC_CAM_OFF), 0x40);
@@ -4233,6 +4299,7 @@ cam_thread(void *arg __unused, wait_result_t wr __unused)
 	if (!cm.gcc || !cm.camcc || !cm.mclk || !cm.tlmm || !cm.sp_core || !cm.sp_cnfg) {
 		printf("SWEET CAM: mapping failed\n");
 		cm.tlmm = 0;
+		nami_camera_unregister_ops(&sweet_cam_ops);
 		goto out;
 	}
 	/*
@@ -4309,6 +4376,17 @@ sweet_cam_init(void)
 	if (!cm.mode) {
 		return;
 	}
+	uint64_t gcc_pa = 0, camcc_pa = 0, east_pa = 0, sp_core_pa = 0, sp_cnfg_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_CAMCC, &camcc_pa) ||
+	    !nami_soc_pa(NAMI_PA_TLMM_EAST, &east_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &sp_cnfg_pa)) {
+		printf("SWEET CAM: missing board address, skipping\n");
+		return;
+	}
+	sweet_cam_ops.flags = (camdev && cm.mode >= 2) ? 0u : NAMI_CAM_OPS_F_NO_DEV;
+	(void)nami_camera_register_ops(&sweet_cam_ops, NULL);
 	thread_t t;
 	if (kernel_thread_start(cam_thread, NULL, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
@@ -4316,26 +4394,5 @@ sweet_cam_init(void)
 }
 
 #include "nami_startup.h"
-#if CONFIG_NAMI_BRINGUP_DEBUG
-#include "nami_poke.h"
-static void
-sweet_cam_poke_c(const char *s, const char *end)
-{
-	uint64_t a = 0, b = 0, c = 0, d = 0;
-	(void)nami_poke_num(&s, end, &a);
-	(void)nami_poke_num(&s, end, &b);
-	(void)nami_poke_num(&s, end, &c);
-	(void)nami_poke_num(&s, end, &d);
-	printf("POKE: c %llu -> %d\n", a, sweet_cam_cmd_args((unsigned)a, b, c, d));
-}
-static void
-sweet_cam_startup(void)
-{
-	nami_poke_register_op('c', false, sweet_cam_poke_c);
-	sweet_cam_init();
-}
-NAMI_STARTUP_ENTRY(240, "cam", sweet_cam_startup);
-#else
 NAMI_STARTUP_ENTRY(240, "cam", sweet_cam_init);
-#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

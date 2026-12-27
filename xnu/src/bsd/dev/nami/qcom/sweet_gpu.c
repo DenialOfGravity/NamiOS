@@ -61,7 +61,7 @@ extern int vprintf(const char *fmt, va_list ap);
 extern void sweet_smc(uint64_t x[8]);
 
 void sweet_gpu_init(void);
-#define GPU_TRAIL_PA	0xE2000000ull	/* sunfish/redfin: low RAM outside XNU (a6_log mirror; the GPU pool skips it) */
+#include <pexpert/arm64/nami_board.h>
 #define GPU_TRAIL_SIZE	0x10000u
 bool sweet_gpu_ready(void);
 int sweet_gpu_surface_slot(uint64_t key);
@@ -323,8 +323,13 @@ a6_log(const char *fmt, ...)
 	 * Layout: "A6TRAIL\0" | u32 bytes | text.
 	 */
 	static volatile char *trail;
-	if (trail == NULL) {
-		trail = (volatile char *)ml_io_map(GPU_TRAIL_PA, GPU_TRAIL_SIZE);
+	static bool trail_tried;
+	if (!trail_tried) {
+		trail_tried = true;
+		uint64_t trail_pa = 0;
+		if (nami_soc_pa(NAMI_PA_GPU_TRAIL, &trail_pa)) {
+			trail = (volatile char *)ml_io_map((vm_offset_t)trail_pa, GPU_TRAIL_SIZE);
+		}
 		if (trail != NULL) {
 			const char m[8] = "A6TRAIL";
 			for (int i = 0; i < 8; i++) {
@@ -607,6 +612,9 @@ sweet_gpu_init(void)
 	uint32_t on = 0;
 	PE_parse_boot_argn("sweetgpu", &on, sizeof(on));
 	if (!on) {
+		return;
+	}
+	if (!a6_board_addrs_init()) {
 		return;
 	}
 	/* GPU-36: allocate pool + PT_EXTRA from unmanaged HLOS gpool and map WC in kernel_map via

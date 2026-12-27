@@ -115,26 +115,31 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_bus, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_bus_
 SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_hevc10_on, 0,
     "DSP-10: Venus 10-bit HEVC Main10 P010 decode (0/1, default 1)");
 
-/* ---- Hardware addresses & constants (SM7250 lito / IRIS1) ---- */
-#define SV_GCC_PA         0x00100000ULL
-#define SV_GCC_SZ         0x00180000ULL /* covers 0x10b004..0x17d054 */
-#define SV_GCC_AHB        0x0010b004u
-#define SV_GCC_XO         0x0010b038u
-#define SV_GCC_AXI        0x0010b080u
-#define SV_GCC_TBU_VOTE   0x0017d054u
+/* ---- Hardware addresses & constants (loaded from nami_soc_pa() in sv_map_mmio) ---- */
+#include <pexpert/arm64/nami_board.h>
+static uint64_t sv_pa_gcc, sv_pa_efuse, sv_pa_core, sv_pa_vcc;
+static uint64_t sv_pa_smmu, sv_pa_tbu, sv_pa_cmddb, sv_pa_fw;
+static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
+
+#define SV_GCC_PA         sv_pa_gcc
+#define SV_GCC_SZ         0x00180000ULL /* covers +0x0b004..+0x7d054 */
+#define SV_GCC_AHB        ((uint32_t)(SV_GCC_PA + 0x0000b004ULL))
+#define SV_GCC_XO         ((uint32_t)(SV_GCC_PA + 0x0000b038ULL))
+#define SV_GCC_AXI        ((uint32_t)(SV_GCC_PA + 0x0000b080ULL))
+#define SV_GCC_TBU_VOTE   ((uint32_t)(SV_GCC_PA + 0x0007d054ULL))
 #define SV_GCC_HW_CTL     (1u << 1)
 #define SV_TBU_COLLAPSE   (1u << 0)
 
-#define SV_EFUSE_PA       0x00786000ULL
+#define SV_EFUSE_PA       sv_pa_efuse
 #define SV_EFUSE_SZ       0x00004000ULL
-#define SV_EFUSE_VIDEO    0x00786008u
+#define SV_EFUSE_VIDEO    ((uint32_t)(SV_EFUSE_PA + 0x0008ULL))
 #define SV_EFUSE_NO_MPIPE (1u << 21)
 #define SV_EFUSE_NO_FMAX  (1u << 27)
 
-#define SV_CORE_PA        0x0aa00000ULL
+#define SV_CORE_PA        sv_pa_core
 #define SV_CORE_SZ        0x000e4000ULL
-#define SV_CORE_BASE      0x0aa00000u
-#define SV_CORE_END       0x0aae4000u
+#define SV_CORE_BASE      ((uint32_t)SV_CORE_PA)
+#define SV_CORE_END       (SV_CORE_BASE + 0xe4000u)
 #define SV_CS             (SV_CORE_BASE + 0xd2000u)
 #define SV_CS_VMIMSG      (SV_CS + 0x34u)
 #define SV_CS_VMIMSGAG0   (SV_CS + 0x38u)
@@ -149,7 +154,7 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_h
 #define SV_UC_SIZE        (SV_CS + 0x68u)
 #define SV_IC_SOFTINT     (SV_CORE_BASE + 0xdf018u)
 #define SV_SOFTINT_H2A    (1u << 15)
-#define SV_WRAP_HW_VER    0x0aae0000u
+#define SV_WRAP_HW_VER    (SV_CORE_BASE + 0xe0000u)
 #define SV_WRAP_INTR_ST   (SV_CORE_BASE + 0xe000cu)
 #define SV_WRAP_CLKCFG    (SV_CORE_BASE + 0xe2000u)
 #define SV_WRAP_CGCDIS    (SV_CORE_BASE + 0xe2010u)
@@ -162,9 +167,9 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_h
 #define SV_ST_IDLE        (1u << 30)
 #define SV_CPU_WFI        1u
 
-#define SV_VCC_PA         0x0ab00000ULL
+#define SV_VCC_PA         sv_pa_vcc
 #define SV_VCC_SZ         0x00004000ULL
-#define SV_VCC_BASE       0x0ab00000u
+#define SV_VCC_BASE       ((uint32_t)SV_VCC_PA)
 #define SV_VCC_END        (SV_VCC_BASE + 0xb94u)
 #define SV_PLL0           (SV_VCC_BASE + 0x42cu)
 #define SV_PLL_MODE       (SV_PLL0 + 0x00u)
@@ -198,22 +203,22 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_h
 #define SV_CBCR_EN        (1u << 0)
 #define SV_CLK_OFF        (1u << 31)
 
-#define SV_SMMU_PA        NAMI_SOC_APPS_SMMU
+#define SV_SMMU_PA        sv_pa_smmu
 #define SV_SMMU_SZ        0x00100000ULL
-#define SV_TBU_PA         0x15182000ULL
+#define SV_TBU_PA         sv_pa_tbu
 #define SV_TBU_SZ         0x00004000ULL
-#define SV_TBU_STATUS     0x15182220u
-#define SV_CMDDB_PA       0x80860000ULL
+#define SV_TBU_STATUS     ((uint32_t)(SV_TBU_PA + 0x0220ULL))
+#define SV_CMDDB_PA       sv_pa_cmddb
 #define SV_CMDDB_SZ       0x00040000ULL
 
-#define SV_FW_PA          0x86a00000ULL
+#define SV_FW_PA          sv_pa_fw
 #define SV_FW_SZ          0x00500000ULL
-#define SV_QBLK_PA        0xa2600000ULL
+#define SV_QBLK_PA        sv_pa_qblk
 #define SV_QBLK_SZ        0x00400000ULL /* 3 MB queues + SFR + SMMU L1/L2 at +0x3fe000 */
-#define SV_FIXED_LO       0xa2600000ULL
-#define SV_FIXED_HI       0xa2a00000ULL /* SYS-06: 4 MB queue/SFR block only; buffers use sweet_vmmu */
-#define SV_SMMU_TBL_PA    0xa29fe000ULL
-#define SV_NP_SLOT_PA     0xa2a00000ULL /* SYS-06: 1 MB in 2 MB-aligned 0xa2a00000..0xa2c00000 slot */
+#define SV_FIXED_LO       SV_QBLK_PA
+#define SV_FIXED_HI       (SV_QBLK_PA + SV_QBLK_SZ) /* SYS-06: 4 MB queue/SFR block only; buffers use sweet_vmmu */
+#define SV_SMMU_TBL_PA    sv_pa_smmu_tbl
+#define SV_NP_SLOT_PA     sv_pa_np_slot /* SYS-06: 1 MB in 2 MB-aligned slot */
 #define SV_NP_SLOT_SZ     0x00100000ULL
 
 #define SV_QSHARED        0x300000u
@@ -367,17 +372,17 @@ static const uint16_t sv_venus_sids[] = { 0x1380, 0x13a0, 0x13c0, 0x13e0, 0x1360
 
 struct sv_branch {
 	const char *name;
-	uint32_t    pa;
+	uint32_t    off;
 	int         voted;
 };
 static const struct sv_branch sv_branches[] = {
-	{ "mvsc_ctl_axi", SV_VCC_BASE + 0x9ccu, 0 },
-	{ "mvs0_axi",     SV_VCC_BASE + 0x9ecu, 0 },
-	{ "mvs1_axi",     SV_VCC_BASE + 0xa0cu, 0 },
-	{ "mvsc_core",    SV_VCC_BASE + 0x850u, 0 },
-	{ "mvs0_core",    SV_VCC_BASE + 0x890u, 1 },
-	{ "mvs1_core",    SV_VCC_BASE + 0x8d0u, 1 },
-	{ "venus_ahb",    SV_VCC_BASE + 0xa6cu, 0 },
+	{ "mvsc_ctl_axi", 0x9ccu, 0 },
+	{ "mvs0_axi",     0x9ecu, 0 },
+	{ "mvs1_axi",     0xa0cu, 0 },
+	{ "mvsc_core",    0x850u, 0 },
+	{ "mvs0_core",    0x890u, 1 },
+	{ "mvs1_core",    0x8d0u, 1 },
+	{ "venus_ahb",    0xa6cu, 0 },
 };
 #define SV_NBR (sizeof(sv_branches) / sizeof(sv_branches[0]))
 
@@ -583,6 +588,20 @@ sv_map_mmio(void)
 	if (sv.mapped) {
 		return 0;
 	}
+	if (!nami_soc_pa(NAMI_PA_GCC, &sv_pa_gcc) ||
+	    !nami_soc_pa(NAMI_PA_EFUSE, &sv_pa_efuse) ||
+	    !nami_soc_pa(NAMI_PA_VENUS_CORE, &sv_pa_core) ||
+	    !nami_soc_pa(NAMI_PA_VENUS_VCC, &sv_pa_vcc) ||
+	    !nami_soc_pa(NAMI_PA_APPS_SMMU, &sv_pa_smmu) ||
+	    !nami_soc_pa(NAMI_PA_VENUS_TBU, &sv_pa_tbu) ||
+	    !nami_soc_pa(NAMI_PA_CMD_DB, &sv_pa_cmddb) ||
+	    !nami_soc_pa(NAMI_PA_VENUS_FW_MEM, &sv_pa_fw) ||
+	    !nami_soc_pa(NAMI_PA_VENUS_QBLK, &sv_pa_qblk) ||
+	    !nami_soc_pa(NAMI_PA_VENUS_SMMU_TBL, &sv_pa_smmu_tbl) ||
+	    !nami_soc_pa(NAMI_PA_VENUS_NP_SLOT, &sv_pa_np_slot)) {
+		SV_SAY("missing venus board address, skipping\n");
+		return ENODEV;
+	}
 	sv.gcc   = ml_io_map_unmappable((vm_offset_t)SV_GCC_PA,   SV_GCC_SZ,   VM_WIMG_IO);
 	sv.efuse = ml_io_map_unmappable((vm_offset_t)SV_EFUSE_PA, SV_EFUSE_SZ, VM_WIMG_IO);
 	sv.core  = ml_io_map_unmappable((vm_offset_t)SV_CORE_PA,  SV_CORE_SZ,  VM_WIMG_IO);
@@ -730,7 +749,7 @@ sv_core_ok(void)
 		return false;
 	}
 	for (unsigned i = 0; i < SV_NBR; i++) {
-		if (sv_rd32(sv_branches[i].pa) & SV_CLK_OFF) {
+		if (sv_rd32(SV_VCC_BASE + sv_branches[i].off) & SV_CLK_OFF) {
 			return false;
 		}
 	}
@@ -1596,7 +1615,7 @@ sv_hw_power_off(bool allow_with_pas)
 	}
 	if (sv_ahb_on()) {
 		for (unsigned i = (unsigned)SV_NBR; i-- > 0;) {
-			sv_branch_off(sv_branches[i].pa, sv_branches[i].name, sv_branches[i].voted);
+			sv_branch_off(SV_VCC_BASE + sv_branches[i].off, sv_branches[i].name, sv_branches[i].voted);
 		}
 		if (sv_vrd(SV_GDSC_MVS1) & SV_HW_CONTROL)
 			(void)sv_upd(SV_GDSC_MVS1, SV_HW_CONTROL, 0, "mvs1 SW");
@@ -1653,7 +1672,7 @@ sv_hw_power_on(void)
 		goto fail;
 	}
 	for (unsigned i = 0; i < SV_NBR; i++) {
-		if (sv_branch_on(sv_branches[i].pa, sv_branches[i].name) != 0) {
+		if (sv_branch_on(SV_VCC_BASE + sv_branches[i].off, sv_branches[i].name) != 0) {
 			goto fail;
 		}
 	}

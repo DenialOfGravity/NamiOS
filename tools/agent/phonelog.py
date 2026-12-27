@@ -357,6 +357,7 @@ def cmd_start(a):
     others = [f"{v['task']}/{v.get('agent', '?')}" for k, v in active_sessions().items() if k != a.task]
     co = f" (co-active sessions: {', '.join(others)})" if others else ''
     print(f"session registered: {me} [{detail}]{co}. Set PA_ACTOR={me}; end with: pa27 end {a.task}")
+    print('rules on this machine: AGENTS.md and MAINTAINER.md (phone, approvals, flashing, sessions, learnings). Read both if you have not.')
 
 
 def cmd_end(a):

@@ -45,27 +45,27 @@ code did before the folding and is always right.
 +/* Whether `(c + x) >> shift` and `(x >> shift) + (c >> shift)` are the same
 + * number for every x, which is what moving the shift inside the add assumes.
 + *
-+ * They are not, twice over. A constant whose low `shift` bits are set loses
-+ * them to `c >> shift`, so the offset comes out short. Worse, a negative
-+ * constant -- a struct field reached through `buf[i - 1]`, which is ordinary
-+ * code -- is a subtraction, and `(x - 4) >> 2` borrows from the bits above
-+ * while `(x >> 2) + (0xfffffffc >> 2)` adds 0x3fffffff and does not: the two
-+ * differ by 2^30 and the SSBO read lands outside the buffer, where a6xx
-+ * returns zero without saying so.
++ * They are not, three times over. A constant whose low `shift` bits are set
++ * loses them to `c >> shift`, so the offset comes out short. A negative
++ * constant -- a struct field reached through `buf[i - 1]` -- borrows from the
++ * bits above while `(x >> shift) + (c >> shift)` does not. And even a small
++ * positive constant `c` fails when runtime `x` is negative (e.g. `x = -4`,
++ * `c = 4`, `shift = 2`: `(4 + 0xfffffffc) >> 2 == 0` while `(0xfffffffc >> 2)
++ * + (4 >> 2) == 0x40000000`) because 32-bit unsigned addition wraps with a
++ * carry out of bit 31.
 + *
-+ * That was measured: fbs_bistochastize_iter reads grid_buf[id - 1].n with
-+ * exactly this shape, and on an Adreno 7c+ Gen 3 it read 0 for every thread,
-+ * which turned 1/sqrt(3) in all four of its outputs into 1/sqrt(3), 1/sqrt(4),
-+ * 1/sqrt(5), 1/sqrt(6) (docs/air.md section 5).
-+ *
-+ * So split only a constant that is a whole number of elements and cannot be a
-+ * subtraction. Everything else keeps the shift outside the add, which is what
-+ * the code did before the folding was added and is always right.
++ * So split only when `c == 0` or `shift == 0`, or when the add is explicitly
++ * `no_unsigned_wrap` (no carry out of bit 31) with `c` aligned to `shift`.
++ * Everything else keeps the shift outside the add, which is always right.
 + */
 +static bool
-+shift_splits_over_iadd(uint32_t c, int shift)
++shift_splits_over_iadd(const nir_alu_instr *add, uint32_t c, int shift)
 +{
-+   return (c & BITFIELD_MASK(shift)) == 0 && c < (1u << 31);
++   if (shift == 0 || c == 0)
++      return true;
++   if ((c & BITFIELD_MASK(shift)) != 0 || c >= (1u << 31))
++      return false;
++   return add->no_unsigned_wrap;
 +}
 +
  static nir_def *
@@ -78,7 +78,7 @@ code did before the folding and is always right.
 -          nir_src_is_const(offset_instr->src[0].src)) {
 +          nir_src_is_const(offset_instr->src[0].src) &&
 +          shift_splits_over_iadd(
-+             nir_src_as_const_value(offset_instr->src[0].src)->u32, shift)) {
++             offset_instr, nir_src_as_const_value(offset_instr->src[0].src)->u32, shift)) {
           nir_def *new_shift = ir3_nir_try_propagate_bit_shift(
              b, offset_instr->src[1].src.ssa, -shift);
  

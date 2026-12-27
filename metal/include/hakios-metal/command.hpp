@@ -87,6 +87,7 @@ struct PassCullNote {
     uint8_t reads = 0;                // (GPU-33) attachments it reads via fbRead / [[color(n)]] / attachment texture binding
     uint8_t readsFull = 0;            // (GPU-33) attachments sampled as a texture (arbitrary UVs: whole target live)
     bool victim = false;              // may be culled: no side effect, its area known, its draw packets found
+    bool nonColorEffect = false;      // (GPU-50 B31) writes SSBO/image/depth/stencil/visibility or other non-color side effects
     bool geomKnown = false;           // (GPU-35) caGeometry succeeded: r[0..3] is exact pixel bounds
     bool cover = false, full = false; // a cover (CA's opaque rectangle), over the whole window
     bool fetch = false;               // reads attachments where it draws (fetch, [[color(n)]], an attachment sampled)
@@ -97,9 +98,10 @@ struct PassCullNote {
     int32_t progLoader = -1, texLoader = -1;
     uint32_t inv = 0;
     bool hasInv = false;
-    // (GPU-33) HM_CLEAR_DCE: stream words of GRAS_SC_SCREEN_SCISSOR_TL and _BR for in-place scissor shrinking
+    // (GPU-33 / GPU-50 B28) stream words of GRAS_SC_SCREEN_SCISSOR_TL and _BR (tracked independently for 1-reg dedup)
     uint32_t scTl = 0, scBr = 0;
     bool hasSc = false;
+    bool hasScTl = false, hasScBr = false;
     int32_t r[4] = {0, 0, 0, 0};      // pixels it may touch, X0 Y0 X1 Y1 (X1 Y1 past the last)
     int32_t c[4] = {0, 0, 0, 0};      // a cover's pixels written for certain, the same form
     std::string name;                 // its label (HM_DD only)
@@ -623,6 +625,18 @@ public:
             snapped_ = false;
             log_.clear();
         }
+        // (GPU-50 B28) read the shadowed value of REG if currently held
+        bool lookup(uint32_t reg, uint32_t* value) const {
+            if (slots_.empty()) return false;
+            const size_t mask = slots_.size() - 1;
+            for (size_t i = (reg * 2654435761u) & mask; slots_[i].key != kEmpty; i = (i + 1) & mask) {
+                if (slots_[i].key == reg) {
+                    if (value != nullptr) *value = slots_[i].value;
+                    return true;
+                }
+            }
+            return false;
+        }
         // (GPU-33) drop REG from the shadow so the next write to REG is always emitted (rollback-safe when marked)
         void forget(uint32_t reg) {
             if (slots_.empty()) return;
@@ -694,7 +708,7 @@ public:
     // (ws-hm-int13) what decided a draw's program-and-pass state (render.cpp: draw), in place: was a std::vector<uint8_t>
     // built by five inserts and copied twice a draw (three allocations); the same bytes, compared the same way
     struct StaticKey {
-        static constexpr size_t kBytes = 2 * sizeof(const void*) + 3 * sizeof(uint32_t) + sizeof(ColorBlend) + sizeof(Program::moreBlend) +
+        static constexpr size_t kBytes = 2 * sizeof(const void*) + 4 * sizeof(uint32_t) + sizeof(ColorBlend) + sizeof(Program::moreBlend) +
                                          sizeof(render::Options);
         size_t n = 0;
         uint8_t bytes[kBytes];
@@ -793,6 +807,8 @@ private:
         int cullLevel = 0;
         bool cullOk = false;
         bool dceOk = false;   // (GPU-33) HM_CLEAR_DCE active on this sysmem pass
+        uint32_t initScTl = 0, initScBr = 0;   // (GPU-50 B28) carried GRAS_SC_SCREEN_SCISSOR_TL/BR at pass open
+        bool hasInitScTl = false, hasInitScBr = false;
         std::vector<PassCullNote> cull;
         int32_t reuse = -1;   // (GPU-33) HM_REUSE: its place in reusePasses_ (-1: not followed)
         // (GPU-33) HM_CLEAR_DCE: stream word span [start, end) of each attachment's initial sysmem clearStream in head

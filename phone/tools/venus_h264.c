@@ -2,21 +2,27 @@
  * venus_h264: venusctl's H.264 Annex B helpers (venus_h264.h). Moved out of venusctl.c for venusd/venusc (video 4a):
  * the SPS now fills a struct h264_sps instead of venusctl's decoder state, nothing else changed.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include "venus_h264.h"
 
 static uint32_t crc_tab[256];
+static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
+
+static void crc_init(void)
+{
+	for (uint32_t i = 0; i < 256; i++) {
+		uint32_t c = i;
+		for (int k = 0; k < 8; k++)
+			c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+		crc_tab[i] = c;
+	}
+}
 
 uint32_t crc32_buf(const uint8_t *p, size_t n)	/* zlib crc32: what tools/sunfish-venus-yuvcmp.py prints */
 {
-	if (!crc_tab[1])
-		for (uint32_t i = 0; i < 256; i++) {
-			uint32_t c = i;
-			for (int k = 0; k < 8; k++)
-				c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
-			crc_tab[i] = c;
-		}
+	pthread_once(&crc_once, crc_init);
 	uint32_t c = 0xffffffffu;
 	while (n--)
 		c = crc_tab[(c ^ *p++) & 0xff] ^ (c >> 8);
@@ -51,6 +57,9 @@ static int32_t se(struct bits *b)
 	uint32_t k = ue(b);
 	return k & 1 ? (int32_t)((k + 1) / 2) : -(int32_t)(k / 2);
 }
+
+#define SPS_MAX_W 4096u
+#define SPS_MAX_H 2304u
 
 /* coded size and crop from the first SPS: the FRAME_SIZE the client knows before streaming (msm_vdec_s_fmt) */
 int sps_parse(const uint8_t *nal, size_t len, struct h264_sps *sp)
@@ -101,6 +110,9 @@ int sps_parse(const uint8_t *nal, size_t len, struct h264_sps *sp)
 	if (!fmo)
 		gb(&b, 1);
 	gb(&b, 1);
+	/* bounds before the products below: the values are up to 2^32 - 1 from the stream */
+	if (wmb < 1 || wmb > SPS_MAX_W / 16 || hmu < 1 || (2 - fmo) * hmu > SPS_MAX_H / 16 || hmu > SPS_MAX_H / 16)
+		return -1;
 	sp->w = (int)wmb * 16;
 	sp->h = (int)((2 - fmo) * hmu * 16);
 	sp->cx = sp->cy = 0;
@@ -109,6 +121,8 @@ int sps_parse(const uint8_t *nal, size_t len, struct h264_sps *sp)
 	if (gb(&b, 1)) {	/* frame_cropping: units 2 x 2(2 - frame_mbs_only) for 4:2:0 */
 		uint32_t ux = cfi ? 2 : 1, uy = (cfi ? 2 : 1) * (2 - fmo);
 		uint32_t l = ue(&b), rr = ue(&b), t = ue(&b), bt = ue(&b);
+		if ((uint64_t)l + rr >= SPS_MAX_W || (uint64_t)t + bt >= SPS_MAX_H)
+			return -1;
 		sp->cx = (int)(l * ux);
 		sp->cy = (int)(t * uy);
 		sp->cw = sp->w - (int)((l + rr) * ux);
@@ -116,7 +130,7 @@ int sps_parse(const uint8_t *nal, size_t len, struct h264_sps *sp)
 	}
 	printf("venus: SPS profile %u: coded %dx%d, visible %dx%d at %d,%d\n", profile, sp->w, sp->h, sp->cw, sp->ch, sp->cx,
 	       sp->cy);
-	return sp->w > 0 && sp->h > 0 && sp->w <= 4096 && sp->h <= 2304 && sp->cw > 0 && sp->ch > 0 ? 0 : -1;
+	return sp->cw > 0 && sp->ch > 0 && sp->cx + sp->cw <= sp->w && sp->cy + sp->ch <= sp->h ? 0 : -1;
 }
 
 /* Annex B access units: a new AU starts at an AUD/SEI/SPS/PPS or at a slice with first_mb_in_slice 0, once the
@@ -125,6 +139,8 @@ int split_aus(const uint8_t *s, size_t len, uint32_t *off, uint32_t *alen, int n
 {
 	int nau = 0, vcl = 0, sps = 0;
 	size_t i = 0;
+	if (len > UINT32_MAX)	/* offsets and lengths are 32-bit */
+		return -1;
 	while (i + 3 <= len) {
 		if (!(s[i] == 0 && s[i + 1] == 0 && s[i + 2] == 1)) {
 			i++;

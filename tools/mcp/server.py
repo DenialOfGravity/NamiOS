@@ -180,7 +180,7 @@ mcp = MCPServer(
         "read-only batches (fs_read/fs_search/fs_list/ctx_run/redfin_doc) and batch(calls=[...]) when mixing writes/pa_run/run_shell. Prefer ctx_run(args, root='repo'|'TASK'|'redfin27-build') "
         "over chunked fs_read, and fs_search before fs_read. Pass task='TASK' on pa_run/pa_start_job/pa_shot for "
         "multi-agent attribution, and use job('status', job_id, wait_s=90) to wait on builds/jobs (never short polls or shell sleep loops). "
-        "Project rules bind you like every local agent: read redfin_doc('agents') (AGENTS.md) before your first task, "
+        "Project rules bind you like every local agent: read redfin_doc('agents') (AGENTS.md) and redfin_doc('maintainer') (MAINTAINER.md) before your first task, "
         "especially 'Learnings: what to record' and 'Verification levels'. Before working out how something behaves, "
         "pa_run(['learnings','--grep',RE]) (iOS 27 entries plus the read-only iOS 16 mirror). Close every session with "
         "pa_run(['learn',TOPIC,TEXT,'--evidence',E]) about how something works (never state like 'X works now'); "
@@ -1025,7 +1025,7 @@ def redfin_guide() -> str:
             "  Userland env: source ~/ios27-redfin/tools/agent/localbuild/env.sh && export PATH=\"$LBIN:$PATH\"",
             "  Scratch: use root='scratch' (fast ext4), not /tmp or git worktrees.",
             "  Logs: avoid recursive grep over logs/; use pa_run(['klog'|'digest',...]) or fs_search on one file.",
-            "Rules (redfin_doc('agents') = AGENTS.md; same for every agent):",
+            "Rules (redfin_doc('agents') = AGENTS.md + redfin_doc('maintainer') = MAINTAINER.md; both bind every agent):",
             "  Read before you guess: pa_run(['learnings','--grep',RE]) searches iOS 27 + the [iOS 16] mirror (leads, less certain).",
             "  Names: use the NamiOS ones (nami.<sub>.*, Nami*, metal/): pa_run(['names', OLD]) translates; AGENTS.md 'NamiOS names and architecture'.",
             "  Learnings explain how things work (prerequisites, ABIs, addresses, cause -> effect), never state; close-out needs one.",

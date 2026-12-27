@@ -35,7 +35,7 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // bundle swap no longer empties it. A forgotten bump is what HM_CACHE_VERIFY=N is for. HM_CACHE_KEY=build: the old
 // key, the hash of this file, the headers and the Mesa archives (HAKIOS_METAL_CACHE_BUILD), empty after any core change.
 #ifndef HAKIOS_METAL_CACHE_FORMAT
-#define HAKIOS_METAL_CACHE_FORMAT 9   // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches)
+#define HAKIOS_METAL_CACHE_FORMAT 10  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default)
 #endif
 #ifndef HAKIOS_METAL_MESA_ID
 #define HAKIOS_METAL_MESA_ID "unknown-mesa"
@@ -106,7 +106,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
         h.mix(&rotation, 1);
     }
     if (ycbcr != nullptr && ycbcr->any()) {
-        static const char kYcTag[] = "yc1";
+        static const char kYcTag[] = "yc2";
         h.mix(kYcTag, sizeof(kYcTag));
         h.mix(ycbcr->slots, sizeof(ycbcr->slots));
         h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));
@@ -426,6 +426,36 @@ bool readFile(const std::string& path, std::string* data) {
     return true;
 }
 
+// (GPU-50 B32, davinci be608ee6) A cache file ends in a checksum of all before it. The files are written without fsync, so
+// a panic can leave one of the right size with other bytes in it, and one whose tables still parse would run as a wrong
+// shader. Checked by whatever parses a blob; a wrong one is a miss, compiled again and written over.
+uint64_t cacheChecksum(const char* p, size_t n) {
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
+    while (n >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        h = (h ^ v) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+        p += 8, n -= 8;
+    }
+    uint64_t v = 0;
+    if (n != 0) memcpy(&v, p, n);
+    h = (h ^ v) * 0xc4ceb9fe1a85ec53ull;
+    return h ^ (h >> 29);
+}
+std::string cacheSealed(std::string blob) {
+    const uint64_t sum = cacheChecksum(blob.data(), blob.size());
+    blob.append(reinterpret_cast<const char*>(&sum), sizeof(sum));
+    return blob;
+}
+size_t cacheSealedSize(const std::string& blob) {
+    uint64_t sum = 0;
+    if (blob.size() < sizeof(sum)) return 0;
+    const size_t n = blob.size() - sizeof(sum);
+    memcpy(&sum, blob.data() + n, sizeof(sum));
+    return sum == cacheChecksum(blob.data(), n) ? n : 0;
+}
+
 // the stage as the cache file holds it
 std::string stageCacheBlob(const CompiledStage& s) {
     CacheWriter w;
@@ -461,7 +491,7 @@ std::string stageCacheBlob(const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
-    return w.out;
+    return cacheSealed(std::move(w.out));
 }
 
 // What HM_CACHE_VERIFY compares: the code and the tables a draw reads, not the Stage's bytes as they lie in memory
@@ -500,7 +530,7 @@ bool stageWithinLimits(const CompiledStage& c) {
 }
 
 std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + cacheSealedSize(data)};
     auto s = std::make_unique<CompiledStage>();
     if (r.u32() != kCacheMagic || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
     s->words.resize(r.count(4));

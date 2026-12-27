@@ -221,7 +221,7 @@ def cmd_tasks(a):
 
 
 # ---------------------------------------------------------------- merge gate (HK-07)
-# AGENTS.md merge rule (1): merge task/<ID> only once its image booted `verified`. PWR-09 was merged at e2af32e5
+# MAINTAINER.md merge rule (1): merge task/<ID> only once its image booted `verified`. PWR-09 was merged at e2af32e5
 # (2026-12-10) although only c97533d9 (rtr-0057) had booted; e2af32e5 changed xnu/src again and never ran.
 
 def git_rc(*args, cwd=None):
@@ -241,8 +241,67 @@ def task_kernel_files(tid, ref):
     return sorted(files)
 
 
+def load_image_kexts_manifest(img_dir):
+    """Read and minimally validate `KEXTS-MANIFEST.json` inside an image directory.
+
+    Returns None when the image has no `KEXTS-MANIFEST.json` (monolithic kernel image),
+    `{'_invalid': True}` if the file exists but is unreadable/malformed, or the parsed dict.
+    """
+    kp = os.path.join(img_dir, 'KEXTS-MANIFEST.json')
+    if not os.path.exists(kp):
+        return None
+    try:
+        with open(kp, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {'_invalid': True}
+    if not isinstance(data, dict) or not isinstance(data.get('kexts'), list):
+        return {'_invalid': True}
+    return data
+
+
+def _external_kext_sources_in_repo():
+    """Return external kext source paths tagged config_nami_{drivers,corecrypto,amfi} in REPO (empty set if absent)."""
+    opts = {'config_nami_drivers', 'config_nami_corecrypto', 'config_nami_amfi'}
+    out = set()
+    for rel_conf in (
+        'xnu/src/bsd/conf/files',
+        'xnu/src/iokit/conf/files.arm64',
+        'xnu/src/libkern/conf/files',
+    ):
+        p = os.path.join(REPO, rel_conf)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s or s.startswith('#'):
+                        continue
+                    toks = s.split()
+                    if any(o in opts for o in toks[1:]):
+                        out.add(f'xnu/src/{toks[0]}')
+        except OSError:
+            pass
+    return out
+
+
+def _git_diff_files(rev_a, rev_b, paths):
+    """Return list of files in `paths` that differ between `rev_a` and `rev_b` (None on git error)."""
+    if not paths:
+        return []
+    r = subprocess.run(
+        ['git', '-C', REPO, 'diff', '--name-only', rev_a, rev_b, '--', *paths],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return None
+    return [ln for ln in r.stdout.splitlines() if ln]
+
+
 def verified_images():
-    """[(image, source sha, when)] for every image the journal saw boot `verified`, newest first."""
+    """[(image, source sha, when, kexts_manifest)] for every image the journal saw boot `verified`, newest first."""
     seen = {}
     for jp in sorted(glob.glob(os.path.join(PF, 'logs', 'journal*.jsonl'))):
         with open(jp, errors='replace') as f:
@@ -258,20 +317,129 @@ def verified_images():
                     seen[m.group(1)] = r.get('ts', '')
     out = []
     for img, ts in sorted(seen.items(), key=lambda kv: kv[1], reverse=True):
+        img_dir = os.path.join(PF, img)
         src = ''
         try:
-            m = re.search(r'^\s*(?:build\s+)?source\s+([0-9a-f]{7,40})\b', open(os.path.join(PF, img, 'README.txt')).read(), re.M)
+            with open(os.path.join(img_dir, 'README.txt'), encoding='utf-8', errors='replace') as fh:
+                m = re.search(r'^\s*(?:build\s+)?source\s+([0-9a-f]{7,40})\b', fh.read(), re.M)
             src = m.group(1) if m else ''
         except OSError:
             pass
         if not src:
             try:
-                src = json.load(open(os.path.join(PF, img, 'TRAIN-MANIFEST.json'))).get('train_sha', '')
+                with open(os.path.join(img_dir, 'TRAIN-MANIFEST.json'), encoding='utf-8') as fh:
+                    src = json.load(fh).get('train_sha', '')
             except (OSError, ValueError):
                 pass
         if src:
-            out.append((img, src, ts))
+            km = load_image_kexts_manifest(img_dir)
+            out.append((img, src, ts, km))
     return out
+
+
+def _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources):
+    """Evaluate one verified image against `files` at `sha`.
+
+    Returns `(ok, pass_message, fail_reason)`.
+    """
+    if git_rc('cat-file', '-e', f'{src}^{{commit}}')[0] != 0:
+        return False, None, f'{img}: base commit {src[:8]} not present in repo'
+
+    when = ts.replace('T', ' ')[:16]
+    if km is None:
+        diff = _git_diff_files(src, sha, files)
+        if diff == []:
+            return True, (
+                f'merge-check {tid}: ok: {img} (built from {src[:8]}) booted verified {when} '
+                f'with the kernel files of {sha[:8]} ({len(files)} files)'
+            ), None
+        shown = ', '.join((diff or files)[:4])
+        return False, None, f'{img} (monolithic {src[:8]}): differs in {len(diff or files)} file(s): {shown}'
+
+    if km.get('_invalid'):
+        return False, None, f'{img}: corrupt or invalid KEXTS-MANIFEST.json'
+
+    source_to_entries = {}
+    for ent in km.get('kexts', []):
+        if not isinstance(ent, dict):
+            continue
+        for sp in ent.get('sources') or []:
+            if isinstance(sp, str) and sp:
+                source_to_entries.setdefault(sp, []).append(ent)
+
+    base_files = []
+    unbundled_kext_files = []
+    kext_groups = {}  # kext_name -> (entry, [files])
+    reasons = []
+
+    for f in files:
+        owners = source_to_entries.get(f)
+        if not owners:
+            if f in ext_kext_sources:
+                unbundled_kext_files.append(f)
+            else:
+                base_files.append(f)
+            continue
+        if len(owners) > 1:
+            reasons.append(f'duplicate kext ownership for {f}')
+            continue
+        ent = owners[0]
+        kname = ent.get('name') or ent.get('filename') or '?'
+        kext_groups.setdefault(kname, (ent, []))[1].append(f)
+
+    if unbundled_kext_files:
+        shown = ', '.join(unbundled_kext_files[:4])
+        reasons.append(f'external kext source(s) not bundled in KEXTS-MANIFEST.json: {shown}')
+
+    if base_files:
+        bdiff = _git_diff_files(src, sha, base_files)
+        if bdiff != []:
+            shown = ', '.join((bdiff or base_files)[:4])
+            reasons.append(f'base-kernel file(s) differ from booted base {src[:8]}: {shown}')
+
+    verified_kexts = []
+    kext_file_count = 0
+    for kname, (ent, kfiles) in sorted(kext_groups.items()):
+        kext_file_count += len(kfiles)
+        if ent.get('dirty') is not False:
+            reasons.append(f'kext {kname} was built dirty (dirty={ent.get("dirty")!r}); commit and rebuild cleanly')
+            continue
+        ksha = ent.get('git_sha')
+        khash = ent.get('sha256')
+        if (
+            not isinstance(khash, str)
+            or not re.fullmatch(r'[0-9a-f]{64}', khash)
+            or not isinstance(ksha, str)
+            or not re.fullmatch(r'[0-9a-f]{7,40}', ksha)
+            or git_rc('cat-file', '-e', f'{ksha}^{{commit}}')[0] != 0
+        ):
+            reasons.append(f'kext {kname} lacks valid provenance/commit ({ksha!r})')
+            continue
+        kdiff = _git_diff_files(ksha, sha, kfiles)
+        if kdiff != []:
+            shown = ', '.join((kdiff or kfiles)[:4])
+            reasons.append(f'kext {kname} (built from {ksha[:8]}) differs from {sha[:8]} in: {shown}')
+            continue
+        verified_kexts.append((kname, ksha[:8], len(kfiles)))
+
+    if reasons:
+        return False, None, f'{img} (base {src[:8]}): ' + '; '.join(reasons)
+
+    if verified_kexts:
+        kdesc = ', '.join(f'{kn}@{ks}' for kn, ks, _ in verified_kexts)
+        if base_files:
+            scope = f'{len(base_files)} base, {kext_file_count} kext files'
+        else:
+            scope = f'{kext_file_count} kext file{"s" if kext_file_count != 1 else ""}'
+        return True, (
+            f'merge-check {tid}: ok: {img} (base {src[:8]}, kexts: {kdesc}) booted verified {when} '
+            f'with the files of {sha[:8]} ({scope})'
+        ), None
+
+    return True, (
+        f'merge-check {tid}: ok: {img} (built from {src[:8]}) booted verified {when} '
+        f'with the kernel files of {sha[:8]} ({len(base_files)} base files)'
+    ), None
 
 
 def merge_check(tid, ref=None):
@@ -286,16 +454,24 @@ def merge_check(tid, ref=None):
     if not files:
         return True, f'merge-check {tid}: no xnu/src commits of its own at {sha[:8]}; rule (1) is the boot of whatever it changed'
     imgs = verified_images()
-    for img, src, ts in imgs:
-        if git_rc('cat-file', '-e', f'{src}^{{commit}}')[0] != 0:
-            continue
-        if subprocess.run(['git', '-C', REPO, 'diff', '--quiet', src, sha, '--', *files]).returncode == 0:
-            return True, (f'merge-check {tid}: ok: {img} (built from {src[:8]}) booted verified {ts.replace("T", " ")[:16]} '
-                          f'with the kernel files of {sha[:8]} ({len(files)} files)')
-    return False, (f'merge-check {tid}: REFUSED: no verified boot of the task\'s kernel files as they are at {sha[:8]} '
-                   f'({len(files)} files under xnu/src; checked {len(imgs)} verified images). AGENTS.md merge rule (1): '
-                   f'boot the current task/{tid} (pa27 train enqueue {tid} + pa27 train boot, or pa27 test submit), see it '
-                   f'verified, run the smoke test, then merge.')
+    ext_kext_sources = _external_kext_sources_in_repo()
+    fail_notes = []
+    for entry in imgs:
+        img, src, ts = entry[0], entry[1], entry[2]
+        km = entry[3] if len(entry) > 3 else None
+        ok, msg, reason = _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources)
+        if ok:
+            return True, msg
+        if reason and len(fail_notes) < 3:
+            fail_notes.append(reason)
+    detail = (' Latest checked: ' + ' | '.join(fail_notes) + '.') if fail_notes else ''
+    return False, (
+        f'merge-check {tid}: REFUSED: no verified boot of the task\'s kernel/kext files as they are at {sha[:8]} '
+        f'({len(files)} files under xnu/src; checked {len(imgs)} verified images).{detail} '
+        f'MAINTAINER.md merge rule (1): boot the current task/{tid} (for kext-only edits: pa27 kexts --only <Kext> '
+        f'+ MKIMAGE_KEXTS=... pa27 mkimage ... + pa27 boot; for base-kernel edits: pa27 train enqueue {tid} + '
+        f'pa27 train boot), see it verified, run the smoke test, then merge.'
+    )
 
 
 def check_hmetal_seed_key(sha):
@@ -382,7 +558,7 @@ def cmd_checkpoint(a):
                      f'{"its last close-out (" + stamp(since) + ")" if since else "it started"}.\n'
                      'Close out with what you found out about how something works that the next session would otherwise '
                      'rediscover (a prerequisite, ABI, address, constraint, cause -> effect, dead end):\n'
-                     f'  pa27 learn TOPIC "..." --evidence "..."      (AGENTS.md "Learnings"; not state: that is this checkpoint)\n'
+                     f'  pa27 learn TOPIC "..." --evidence "..."      (MAINTAINER.md "Learnings"; not state: that is this checkpoint)\n'
                      f'If there was genuinely nothing new: --no-new-learnings "WHY"')
         if not n:
             text += f' [no new learnings: {a.no_new_learnings}]'
@@ -443,7 +619,7 @@ def task_learnings_since(tid, since):
 
 
 def verification_hints(text):
-    """AGENTS.md "Verification levels": never blocks, only reminds"""
+    """MAINTAINER.md "Verification levels": never blocks, only reminds"""
     if re.search(r'human[- ]verified', text, re.I) and not re.search(r'\bowner\b', text, re.I):
         print('note: "human-verified" is only for what the owner confirmed: say so (e.g. "owner confirmed haptic feel")',
               file=sys.stderr)
@@ -452,7 +628,7 @@ def verification_hints(text):
         if not re.search(r'userland|driver|host|owner|human|from iOS|in iOS|screenshot|shot|oslog|klog|sysctl|probe|'
                          r'test|bench|app|UI|\.png', ctx, re.I):
             print('note: say how it was verified: (userland) seen from iOS, (driver) probe/sysctl/klog only, or '
-                  'human-verified (owner). AGENTS.md "Verification levels"', file=sys.stderr)
+                  'human-verified (owner). MAINTAINER.md "Verification levels"', file=sys.stderr)
             break
 
 
@@ -502,7 +678,7 @@ TEMPLATE = '''# {id}: {title}
 | Depends on | nothing |
 | Related | - |
 | Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task {id}` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
+| Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
 | Kernel changes | commits on `task/{id}` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{{core,qcom,periph}}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
@@ -518,7 +694,7 @@ TEMPLATE = '''# {id}: {title}
 ## Done when
 
 (say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
 
 ## Stop and report if
 
@@ -546,7 +722,7 @@ def warn_before_nami(wt, tid):
     """a branch cut before the NamiOS rename has the old layout and switches"""
     if not os.path.exists(os.path.join(wt, 'xnu', 'src', 'bsd', 'dev', 'nami')):
         print(f'NAMES: task/{tid} is from before the NamiOS rename (old folders, kern.sweet_*): merge main into it before '
-              'you go on, then pa27 names --rewrite the files it changed (AGENTS.md "NamiOS names and architecture")')
+              'you go on, then pa27 names --rewrite the files it changed (MAINTAINER.md "A branch from before the rename")')
 
 
 def cmd_worktree(a):
@@ -794,7 +970,7 @@ def learnings_for_task(tid):
               + ' '.join(names))
     if visual.lower().startswith('yes'):
         print(f'{tid}: Visual check = yes: turn UBWC scanout off for the checks and back on when done '
-              '(AGENTS.md "Visual checks"); never benchmark with it off')
+              '(MAINTAINER.md "Visual checks"); never benchmark with it off')
     print('Before guessing how something works: pa27 learnings --grep RE (iOS 27 + iOS 16). '
           'Name the entries you read (or "none relevant") in your first checkpoint.')
 

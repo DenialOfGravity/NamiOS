@@ -45,7 +45,7 @@
 #                             at every milestone (and WIP commits on task/ID), so a dead session loses little;
 #                             "merged: task/ID (SHA) ..." --state done runs merge-check first (--owner-approved WHY);
 #                             --state done|paused|blocked needs a learning from ID since its last close-out
-#                             (or --no-new-learnings WHY). Say how things were verified (AGENTS.md "Verification levels")
+#                             (or --no-new-learnings WHY). Say how things were verified (MAINTAINER.md "Verification levels")
 #   pa27 merge-check ID [--ref REF]   merge rule (1): an image with the task's current xnu/src files booted verified
 #                             (tools/hooks/pre-merge-commit runs it on git merge task/ID into main)
 #   pa27 learn TOPIC TEXT --evidence E [--status observed|inferred|guess]   how something works, for later sessions,
@@ -54,8 +54,8 @@
 #   pa27 learnings [TOPIC] [--grep RE] [--ios16]   read them before guessing: hints, not facts (flags: confirmed,
 #                             CONTRADICTED, other kernel); includes the iOS 16.7 mirror tagged [iOS 16] (less certain)
 #   pa27 names NAME...|--check [FILE...]|--rewrite FILE...   old names <-> NamiOS names (AGENTS.md "NamiOS names")
-#   pa27 kexts [--check-sync] [--device redfin] [--only KEXT] [--out DIR] [--kernel PATH]
-#                             build & prelink-verify drop-in .kext packs from the current worktree's devices/<dev>/kexts.toml
+#   pa27 kexts [--check-sync] [--all-devices] [--device redfin] [--only KEXT] [--out DIR] [--kernel PATH]
+#                             build & prelink-verify drop-in .kext packs from kexts/ + devices/<dev>/kexts.toml
 #                             (use with MKIMAGE_KEXTS=DIR pa27 mkimage ... for NAMI_NO_DRIVERS=1 drop-in kext images)
 #   pa27 learnings --task ID    the topics in ID's Learnings row with their newest entries (pa27 start prints it too)
 #                             The holder's lease ends after 20 min without its pa27 calls (PA_ACTOR=TASK/agent renews it):

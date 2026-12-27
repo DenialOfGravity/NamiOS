@@ -89,6 +89,8 @@
 	X(DSI_PKT_MEM, "dsi_pkt_mem", 0ULL) \
 	X(CAM_IFE_LITE, "cam_ife_lite", 0ULL) \
 	X(CAM_CSID_LITE, "cam_csid_lite", 0ULL) \
+	X(CAM_IFE0, "cam_ife0", 0ULL) \
+	X(CAM_CSID0, "cam_csid0", 0ULL) \
 	X(CAM_CSIPHY0, "cam_csiphy0", 0ULL) \
 	X(CAM_REFGEN, "cam_refgen", 0ULL) \
 	X(CAM_ICP_SIERRA, "cam_icp_sierra", 0ULL) \

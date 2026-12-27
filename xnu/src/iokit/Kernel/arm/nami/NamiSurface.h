@@ -47,6 +47,7 @@ public:
 	volatile SInt32           displayUse;   /* 0976: frames of it the display holds (queued, flipping, shown) */
 	volatile SInt32           clientUse;    /* 0976: IOSurfaceIncrementUseCount - Decrement from userland */
 	volatile SInt32           clientUse1;   /* 0983: ... category 1 */
+	volatile SInt32           portUse;      /* SYS-04: mach ports that name it (SweetSurfaceSendRight) */
 	/*
 	 * 1111: UBWC display surface (kern.sweet_ubwc_disp, boot-arg sweetubwc). ubwcReady: a scanout-slot surface
 	 * created while the switch was on, sized for the compressed layout below (offsets from the surface's base = its

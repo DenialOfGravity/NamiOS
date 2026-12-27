@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/GPU-47` (worktree `~/wt27/GPU-47`) |
 | Priority | tier 1 of 4 |
@@ -74,3 +74,5 @@ Reconcile `/var/local/hmetal/env` between `state/redfin.toml` and `metal/bench/h
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Perf #1–#2, Bug B17 header linkage, learnings audit).
 - 2026-12-25 11:18 GPU-47/antigravity [rtr-0003 (4C7FCC71)]: Read: hmetal L3/L10/L14-16/L48-49/L77/L81-82/L87, display L10/L15/L21/L23/L28, power L1/L5, perf L4/L27/L50/L55-56, surface L4; commit 1a1b920 on task/GPU-47: reconciled state/redfin.toml <-> hm-env.default (exact match), enabled HM_SCALAR_ALU=1 default + compiler_test coverage, fixed B17 hm_prewarm_active extern linkage (verified single symbol via llvm-nm), fixed stale comments (SweetFramebuffer.cpp:2179 type 7, c_api_resources.cpp:1029), applied all 23 validated pa27 learn --contradict/--confirm updates on main; host tests pass (a620 497/497, transport 18/18, e2e 249/249, hm_env_test 0 fails, m2shim_test 0 fails), MESA=1 HakiosMetal.bundle built cleanly, xnu-diff-audit & secret-scan clean; pending phone verification
+- 2026-12-27 22:20 GPU-47/claude [r27-sys04-6 (1E01442F)]: merged: task/GPU-47 (43e85260) as bb6ae003. Env template, manifest and phone are equal; HM_SCALAR_ALU on by default; seed key format 10 mesa c2782613b665 matches the build. Found and fixed on the way: P010 chroma read as zero (HDR video green under controls and Control Center, there since GPU-26) and swizzled in-place YCbCr textures losing their swizzle. host tests: 525 core, 22 transport, 259 e2e, 0 failed. verified (driver): hm3dtest 75/0 on r27-tel08-1 with NamiMetal a968245c. verified (userland): HDR stream in Safari has right colours in iOS shots; UBWC-off panel shots of Lock Screen, Home, Control Center clean (one FLIPPED capture had a strip missing, retakes whole). Same-boot transition-bench, all on vs scalar ALU + CA_DISABLE_THROTTLE + RB_* off, 2 x 2 rounds: hitch3+ 2.2/2.1 % vs 2.2/1.9 %, 2v 12.2/12.3 % vs 11.9/12.2 %: equal within noise, no gain shown. realuse-bench not run. xnu: one comment; QcomDisplayMDSS.kext built from the branch is byte-identical to the booted one, so no new image. ir3sweep not rerun after the last compiler fix. DSP-18 looks superseded by GPU-26 + CA_DISABLE_THROTTLE: left for the owner to close. Owner has not yet looked at controls over an HDR video with this build
+- 2026-12-27 22:25 GPU-47/claude [r27-sys04-6 (1E01442F)]: human-verified: owner, 2026-12-27, on the HDR video with player controls: 'not greeen anymore at least'. Controls look too bright against the video and PiP has shaded corners: followed up in DSP-23

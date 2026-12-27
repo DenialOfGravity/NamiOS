@@ -49,6 +49,8 @@ roots = [
   "/System/Library/Extensions/NamiMetal.bundle",
   "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
   "/System/Library/xpc",
+  "/System/Library/VideoDecoders/ExampleIPB.videodecoder",
+  "/System/Library/VideoEncoders/ExampleIPB.videoencoder",
   "/Applications/SweetControl.app",
   "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches",
   "/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist",
@@ -198,6 +200,38 @@ note = "ssh: never restarted by state.py"
 
 
 # Single files. source = PF-relative path of the build output (builds/<target>/<ref>-<sha10>/NAME), agent/stage/..., "stock" (Apple, untouched) or "unknown" (provenance not found: resolve or retire).
+# SYS-04: the VideoToolbox plug-ins for the Venus video hardware (source: phone/video)
+[[file]]
+path = "/System/Library/VideoDecoders/ExampleIPB.videodecoder"
+source = "builds/ios27-userland/task_SYS-04-e517c31964/System/Library/VideoDecoders/ExampleIPB.videodecoder"
+sha256 = "df74622bf85c2020ff2ed57bf70ddb4367da00347f1ead1b458e51b5020213a1"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/SYS-04"
+sha = "e517c31964"
+
+[[file]]
+path = "/System/Library/VideoEncoders/ExampleIPB.videoencoder"
+source = "builds/ios27-userland/task_SYS-04-e517c31964/System/Library/VideoEncoders/ExampleIPB.videoencoder"
+sha256 = "d78985904dc5e26e17b58b024f445d9ca11f194789f9a5a902a50e6e446749f7"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/SYS-04"
+sha = "e517c31964"
+
+# SYS-04: the camera device and capture hooks, loaded into cameracaptured by nami.sec.exec_inject (source: phone/camera)
+[[file]]
+path = "/var/local/lib/NamiCamera.dylib"
+source = "builds/ios27-userland/task_SYS-04-e517c31964/var/local/lib/NamiCamera.dylib"
+sha256 = "5724b532923add59df6cca4a1219e02d526ec8d89c6356bfa09f8536b4bd59f9"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/SYS-04"
+sha = "e517c31964"
+
 [[file]]
 path = "/System/Library/xpc/launchd.plist"
 source = "builds/ios27-userland/task_PWR-02-079de8eb75/System/Library/xpc/launchd.plist"
@@ -394,7 +428,7 @@ restart = "SpringBoard"
 [[file]]
 path = "/var/local/hmetal/cache-seed.key"
 source = "hmetal-cache-seed.key"
-sha256 = "64d9f8a511ad841e376b582680888b7f2e9cdb3aae6bc27c6908a4e7db083730"
+sha256 = "cbfdbb8abcc8a8327d9ab3962f705a1ead765f81b9a8cb1b4ee5b9d15bcb0557"
 mode = "644"
 owner = "0:0"
 
@@ -544,14 +578,14 @@ files = { "Info.plist" = "8737f502b722742a6a37bce8c512220fabc18add88717f4eb8fae5
 
 [[bundle]]
 path = "/System/Library/Extensions/NamiMetal.bundle"
-source = "builds/hmetal-mesa/task_SYS-10-9a0620e342/bench/NamiMetal.bundle"
-target = "hmetal-mesa"
-ref = "task/SYS-10"
-sha = "9a0620e342"
+source = "builds/metal-mesa/4703684602a05593c5dd9e66d997cdeb4c39b59d-4703684602/bench/NamiMetal.bundle"
+target = "metal-mesa"
+ref = "task/GPU-47"
+sha = "4703684602"
 restart = "backboardd"
 CFBundleIdentifier = "org.namios.metal"
 CFBundleVersion = "1"
-files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "4332ff3db9d06653a612cc1ab0ec6393685ecfda3211bf9299bfa9110af35515", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
+files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "a968245c6608964442dc67919128f4ffc470935bfacf85508c81651046f36366", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
 
 
 # Symlinks.
@@ -744,14 +778,15 @@ target = "/var/local/bin/toybox"
 [[flag]]
 path = "/var/local/hmetal/env"
 content = """
-# /var/local/hmetal/env (GPU-36 / GPU-04): read by HakiosMetal.bundle (HMPluginEnv) in every HakiosMetal process.
+# /var/local/hmetal/env (GPU-36 / GPU-04): read by NamiMetal.bundle (HMPluginEnv) in every NamiMetal process.
 # KEY=V             backboardd only
-# *:KEY=V           every HakiosMetal process (backboardd too)
+# *:KEY=V           every NamiMetal process (backboardd too)
 # NAME[,NAME2]:KEY=V process NAME (getprogname)
 # Proven global features are compiled defaults since GPU-36 (HM_CULL=2, HM_DEADFILL=2, HM_PLUG_FAST=1,
 # HM_DRAW_SKIP=all, HM_NOUC=1, HM_XR_REUSE=1, HM_BLEND_OPT=1, HM_PASS_FLUSH=lazy, HM_PASS_STATIC=1,
 # HM_PASS_MERGE=1, HM_FETCH_ORDER=1, HM_GMEM=auto, HM_MEMLESS=1, HM_UBWC_MEMLESS=1, HM_SCRATCH_FOLD=1,
-# HM_ZERO_UNBOUND=1, HM_CA_B3A8=1, HM_CB_PAD=2, HM_FS_WAVE64_NOTEX=1, HAKIOS_METAL_LISTING=0, HM_XR_CHECK=0).
+# HM_ZERO_UNBOUND=1, HM_CA_B3A8=1, HM_CB_PAD=2, HM_FS_WAVE64_NOTEX=1, HAKIOS_METAL_LISTING=0, HM_XR_CHECK=0,
+# HM_SCALAR_ALU=1 since GPU-47).
 
 # Global CoreAnimation prefs & telemetry
 *:HM_CA_DEEP_FB=0
@@ -809,6 +844,10 @@ MercuryPosterExtension:HM_MSAA_FALLBACK=2
 MercuryPosterExtension:HM_UBWC_RT=1
 MercuryPosterExtension:HM_RT_CACHE=32
 MercuryPosterExtension:HM_GMEM=0
+
+# RenderBox (GPU-27: keep large 3x-Retina glyphs cached instead of render_glyph_paths; enable bit-1 draw reordering)
+SpringBoard,WidgetRenderer_Default:RB_MAX_GLYPH_MASK_AREA=262144
+SpringBoard,WidgetRenderer_Default:RB_SCHEDULER=7
 """
 mode = "644"
 

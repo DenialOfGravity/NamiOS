@@ -157,17 +157,38 @@ uint64_t unixNowNs() {
 
 }  // namespace
 
+struct CbData {
+    uint32_t cbId = 0;
+    uint32_t frameIdx = 0;
+    uint32_t flags = 0;
+    std::string label;
+    uint64_t cpuCreateNs = 0;
+    uint64_t cpuSubmitNs = 0;
+    uint64_t cpuCompleteNs = 0;
+    uint64_t gpuStartTicks = 0;
+    uint64_t gpuEndTicks = 0;
+    uint64_t preGpuTicks = 0;
+    uint32_t status = 0;
+    uint32_t passCount = 0;
+    uint32_t drawCount = 0;
+    uint32_t dispatchCount = 0;
+    uint32_t refusedCount = 0;
+    std::mutex mu;
+    std::vector<CallRecord> calls;
+    bool finished = false;
+};
+
 class Session : public std::enable_shared_from_this<Session> {
 public:
     Session(uint32_t sessionSeq, uint32_t targetFrames, std::string outPath, Config cfg)
-        : framesRemaining_(targetFrames),
+        : sessionSeq_(sessionSeq),
+          framesRemaining_(targetFrames),
           outPath_(std::move(outPath)),
           cfg_(std::move(cfg)),
           proc_(processName()),
           pid_(uint32_t(getpid())),
           startUnixNs_(unixNowNs()),
           frameStartNs_(nowNs()) {
-        (void)sessionSeq;
         for (const perf::CounterSpec& sp : perf::counterSpecs(true)) {
             counters_.push_back(CounterDesc{sp.reg, sp.name});
         }
@@ -199,13 +220,18 @@ public:
         const uint32_t id = ++nextCbId_;
         const uint32_t frame = curFrameIdx_;
         pendingCbs_++;
-        auto col = std::make_shared<CbCollector>(shared_from_this(), id, frame, label);
-        cbs_.push_back(col);
-        return col;
+        auto data = std::make_shared<CbData>();
+        data->cbId = id;
+        data->frameIdx = frame;
+        data->label = label != nullptr ? label : "";
+        data->cpuCreateNs = nowNs();
+        cbs_.push_back(data);
+        return std::make_shared<CbCollector>(shared_from_this(), std::move(data), counters_, wfiOnCounters());
     }
 
     void onCbFinished(const CbCollector* col) {
         (void)col;
+        std::shared_ptr<Session> keep;
         bool doFlush = false;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -213,12 +239,14 @@ public:
             if (sealed_ && pendingCbs_ == 0 && !flushed_) {
                 flushed_ = true;
                 doFlush = true;
+                keep = shared_from_this();
             }
         }
         if (doFlush) writeFile();
     }
 
     void markFrameEnd(bool fromCommitFallback) {
+        std::shared_ptr<Session> keep;
         bool doFlush = false;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -237,6 +265,7 @@ public:
                 if (pendingCbs_ == 0 && !flushed_) {
                     flushed_ = true;
                     doFlush = true;
+                    keep = shared_from_this();
                 }
             } else {
                 curFrameIdx_++;
@@ -247,6 +276,7 @@ public:
     }
 
     void forceSealAndFlush() {
+        std::shared_ptr<Session> keep;
         bool doFlush = false;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -259,6 +289,7 @@ public:
             if (!flushed_) {
                 flushed_ = true;
                 doFlush = true;
+                keep = shared_from_this();
             }
         }
         if (doFlush) writeFile();
@@ -277,6 +308,7 @@ private:
 
     void writeFile();
 
+    uint32_t sessionSeq_ = 0;
     uint32_t framesRemaining_ = 1;
     uint32_t framesCaptured_ = 0;
     uint32_t curFrameIdx_ = 0;
@@ -299,7 +331,7 @@ private:
     std::vector<PipelineInfo> pipelines_;
     std::vector<FrameBegin> frameBegins_;
     std::vector<FrameEnd> frameEnds_;
-    std::vector<std::shared_ptr<CbCollector>> cbs_;
+    std::vector<std::shared_ptr<CbData>> cbs_;
 };
 
 namespace {
@@ -314,6 +346,7 @@ struct Manager {
     std::shared_ptr<Session> activeSession;
     std::string lastOut;
     bool writeInProgress = false;
+    uint32_t writesInProgress = 0;
     std::atomic<int64_t> nextPollNs{0};
     struct TriggerSig {
         bool valid = false;
@@ -437,6 +470,14 @@ bool parseTriggerContent(const std::string& content, const std::string& proc, ui
 }  // namespace
 
 void Session::writeFile() {
+    {
+        // (GPU-50 B25) Track active writes so flushWaitForTesting waits for completion and concurrent writers don't race
+        Manager& m = mgr();
+        std::lock_guard<std::mutex> mg(m.mu);
+        m.writesInProgress++;
+        m.writeInProgress = true;
+    }
+
     BinaryWriter w;
     // Header (64 bytes fixed + variable proc name & counters)
     w.raw(kMagic, 4);
@@ -463,13 +504,14 @@ void Session::writeFile() {
     std::vector<FrameBegin> fBegins;
     std::vector<FrameEnd> fEnds;
     std::vector<PipelineInfo> pipes;
-    std::vector<std::shared_ptr<CbCollector>> cbs;
+    std::vector<std::shared_ptr<CbData>> cbs;
     {
         std::lock_guard<std::mutex> g(mu_);
-        fBegins = frameBegins_;
-        fEnds = frameEnds_;
-        pipes = pipelines_;
-        cbs = cbs_;
+        fBegins = std::move(frameBegins_);
+        fEnds = std::move(frameEnds_);
+        pipes = std::move(pipelines_);
+        cbs = std::move(cbs_);
+        seenPipelines_.clear();
     }
 
     for (const PipelineInfo& p : pipes) {
@@ -505,18 +547,18 @@ void Session::writeFile() {
     }
 
     uint32_t totalCalls = 0;
-    for (const std::shared_ptr<CbCollector>& cb : cbs) {
-        std::lock_guard<std::mutex> cg(cb->mu_);
+    for (const std::shared_ptr<CbData>& cb : cbs) {
+        std::lock_guard<std::mutex> cg(cb->mu);
         {
             BinaryWriter pw;
-            pw.u32(cb->cbId_);
-            pw.u32(cb->frameIdx_);
-            pw.u64(cb->cpuCreateNs_);
-            pw.u32(cb->flags_);
-            pw.str16(cb->label_);
+            pw.u32(cb->cbId);
+            pw.u32(cb->frameIdx);
+            pw.u64(cb->cpuCreateNs);
+            pw.u32(cb->flags);
+            pw.str16(cb->label);
             w.record(kRecCbBegin, pw.buf);
         }
-        for (const CallRecord& r : cb->calls_) {
+        for (const CallRecord& r : cb->calls) {
             BinaryWriter pw;
             pw.u32(r.cbId);
             pw.u32(r.frameIdx);
@@ -540,17 +582,17 @@ void Session::writeFile() {
         }
         {
             BinaryWriter pw;
-            pw.u32(cb->cbId_);
-            pw.u32(cb->status_);
-            pw.u64(cb->cpuSubmitNs_);
-            pw.u64(cb->cpuCompleteNs_);
-            pw.u64(cb->gpuStartTicks_);
-            pw.u64(cb->gpuEndTicks_);
-            pw.u64(cb->preGpuTicks_);
-            pw.u32(cb->drawCount_);
-            pw.u32(cb->dispatchCount_);
-            pw.u32(cb->passCount_);
-            pw.u32(cb->refusedCount_);
+            pw.u32(cb->cbId);
+            pw.u32(cb->status);
+            pw.u64(cb->cpuSubmitNs);
+            pw.u64(cb->cpuCompleteNs);
+            pw.u64(cb->gpuStartTicks);
+            pw.u64(cb->gpuEndTicks);
+            pw.u64(cb->preGpuTicks);
+            pw.u32(cb->drawCount);
+            pw.u32(cb->dispatchCount);
+            pw.u32(cb->passCount);
+            pw.u32(cb->refusedCount);
             w.record(kRecCbEnd, pw.buf);
         }
     }
@@ -563,7 +605,7 @@ void Session::writeFile() {
         w.record(kRecFrameEnd, pw.buf);
     }
 
-    const std::string tmpPath = outPath_ + ".tmp";
+    const std::string tmpPath = outPath_ + ".tmp." + std::to_string(pid_) + "." + std::to_string(sessionSeq_);
     FILE* f = fopen(tmpPath.c_str(), "wb");
     bool ok = false;
     if (f != nullptr) {
@@ -586,7 +628,8 @@ void Session::writeFile() {
         std::lock_guard<std::mutex> mg(m.mu);
         if (ok) m.lastOut = outPath_;
         if (m.activeSession.get() == this && sealed_) m.activeSession.reset();
-        m.writeInProgress = false;
+        if (m.writesInProgress > 0) m.writesInProgress--;
+        m.writeInProgress = (m.writesInProgress > 0);
         m.cv.notify_all();
     }
 
@@ -599,57 +642,56 @@ void Session::writeFile() {
     }
 }
 
-CbCollector::CbCollector(std::shared_ptr<Session> session, uint32_t cbId, uint32_t frameIdx, const char* label)
+CbCollector::CbCollector(std::shared_ptr<Session> session, std::shared_ptr<CbData> data, std::vector<CounterDesc> counters,
+                         bool wfiOnCounters)
     : session_(std::move(session)),
-      cbId_(cbId),
-      frameIdx_(frameIdx),
-      label_(label != nullptr ? label : ""),
-      cpuCreateNs_(nowNs()) {}
+      data_(std::move(data)),
+      counters_(std::move(counters)),
+      wfiOnCounters_(wfiOnCounters) {}
 
 CbCollector::~CbCollector() {
-    if (!finished_ && session_ != nullptr) {
-        finish(0, nowNs(), 0, 0, 0, 0, 0, 0, 0);
-    }
+    finish(0, nowNs(), 0, 0, 0, 0, 0, 0, 0);
 }
 
-const std::vector<CounterDesc>& CbCollector::counters() const { return session_->counters(); }
-bool CbCollector::wfiOnCounters() const { return session_->wfiOnCounters(); }
+uint32_t CbCollector::cbId() const { return data_->cbId; }
+uint32_t CbCollector::frameIdx() const { return data_->frameIdx; }
 
 void CbCollector::setLabel(const char* label) {
     if (label == nullptr) return;
-    std::lock_guard<std::mutex> g(mu_);
-    label_ = label;
+    std::lock_guard<std::mutex> g(data_->mu);
+    data_->label = label;
 }
 
 void CbCollector::definePipeline(const PipelineInfo& info) {
-    if (session_ != nullptr) session_->definePipelineLocked(info);
+    if (auto s = session_.lock()) s->definePipelineLocked(info);
 }
 
 uint32_t CbCollector::addCall(CallRecord r) {
-    if (session_ == nullptr) return 0xffffffffu;
-    r.cbId = cbId_;
-    r.frameIdx = frameIdx_;
-    r.seq = session_->nextCallSeq();
+    auto s = session_.lock();
+    if (!s) return 0xffffffffu;
+    r.cbId = data_->cbId;
+    r.frameIdx = data_->frameIdx;
+    r.seq = s->nextCallSeq();
     if (r.cpuStartNs == 0) r.cpuStartNs = nowNs();
-    std::lock_guard<std::mutex> g(mu_);
-    if (calls_.size() >= session_->maxCalls()) {
-        session_->noteDroppedCall();
+    std::lock_guard<std::mutex> g(data_->mu);
+    if (data_->calls.size() >= s->maxCalls()) {
+        s->noteDroppedCall();
         return 0xffffffffu;
     }
-    const uint32_t idx = uint32_t(calls_.size());
-    calls_.push_back(std::move(r));
+    const uint32_t idx = uint32_t(data_->calls.size());
+    data_->calls.push_back(std::move(r));
     return idx;
 }
 
 void CbCollector::patchCallCpuDur(uint32_t callIdx, uint64_t durNs) {
-    std::lock_guard<std::mutex> g(mu_);
-    if (callIdx < calls_.size()) calls_[callIdx].cpuDurNs = durNs;
+    std::lock_guard<std::mutex> g(data_->mu);
+    if (callIdx < data_->calls.size()) data_->calls[callIdx].cpuDurNs = durNs;
 }
 
 void CbCollector::patchDrawLowering(uint32_t callIdx, uint16_t lowerFlags, uint32_t passIdx, uint32_t stampSlot, const char* detail) {
-    std::lock_guard<std::mutex> g(mu_);
-    if (callIdx >= calls_.size()) return;
-    CallRecord& r = calls_[callIdx];
+    std::lock_guard<std::mutex> g(data_->mu);
+    if (callIdx >= data_->calls.size()) return;
+    CallRecord& r = data_->calls[callIdx];
     r.lowerFlags |= lowerFlags;
     r.passIdx = passIdx;
     r.stampSlot = stampSlot;
@@ -660,8 +702,8 @@ void CbCollector::patchDrawLowering(uint32_t callIdx, uint16_t lowerFlags, uint3
 }
 
 void CbCollector::setPassLowering(uint32_t passIdx, uint16_t addFlags, uint32_t binCount, uint32_t sampleCount, const char* why) {
-    std::lock_guard<std::mutex> g(mu_);
-    for (CallRecord& r : calls_) {
+    std::lock_guard<std::mutex> g(data_->mu);
+    for (CallRecord& r : data_->calls) {
         if (r.passIdx != passIdx) continue;
         if (r.kind == CallKind::kDraw || r.kind == CallKind::kDrawIndexed || r.kind == CallKind::kDrawIndirect || r.kind == CallKind::kRenderBegin) {
             r.lowerFlags |= addFlags;
@@ -678,13 +720,13 @@ void CbCollector::setPassLowering(uint32_t passIdx, uint16_t addFlags, uint32_t 
 }
 
 void CbCollector::noteCommit(uint64_t cpuSubmitNs) {
-    std::lock_guard<std::mutex> g(mu_);
-    cpuSubmitNs_ = cpuSubmitNs;
+    std::lock_guard<std::mutex> g(data_->mu);
+    data_->cpuSubmitNs = cpuSubmitNs;
 }
 
 void CbCollector::resolveStamp(uint32_t stampSlot, uint64_t gpuTicks, const uint64_t* deltas, size_t count) {
-    std::lock_guard<std::mutex> g(mu_);
-    for (CallRecord& r : calls_) {
+    std::lock_guard<std::mutex> g(data_->mu);
+    for (CallRecord& r : data_->calls) {
         if (r.stampSlot != stampSlot) continue;
         r.gpuTicks = gpuTicks;
         if (deltas != nullptr && count != 0) {
@@ -696,20 +738,20 @@ void CbCollector::resolveStamp(uint32_t stampSlot, uint64_t gpuTicks, const uint
 void CbCollector::finish(uint32_t status, uint64_t cpuCompleteNs, uint64_t gpuStartTicks, uint64_t gpuEndTicks, uint64_t preGpuTicks,
                          uint32_t passes, uint32_t draws, uint32_t dispatches, uint32_t refused) {
     {
-        std::lock_guard<std::mutex> g(mu_);
-        if (finished_) return;
-        finished_ = true;
-        status_ = status;
-        cpuCompleteNs_ = cpuCompleteNs;
-        gpuStartTicks_ = gpuStartTicks;
-        gpuEndTicks_ = gpuEndTicks;
-        preGpuTicks_ = preGpuTicks;
-        passCount_ = passes;
-        drawCount_ = draws;
-        dispatchCount_ = dispatches;
-        refusedCount_ = refused;
+        std::lock_guard<std::mutex> g(data_->mu);
+        if (data_->finished) return;
+        data_->finished = true;
+        data_->status = status;
+        data_->cpuCompleteNs = cpuCompleteNs;
+        data_->gpuStartTicks = gpuStartTicks;
+        data_->gpuEndTicks = gpuEndTicks;
+        data_->preGpuTicks = preGpuTicks;
+        data_->passCount = passes;
+        data_->drawCount = draws;
+        data_->dispatchCount = dispatches;
+        data_->refusedCount = refused;
     }
-    if (session_ != nullptr) session_->onCbFinished(this);
+    if (auto s = session_.lock()) s->onCbFinished(this);
 }
 
 uint64_t nowNs() {

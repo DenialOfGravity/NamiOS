@@ -1,0 +1,21 @@
+# QcomAudioADSP — Qualcomm ADSP/LPASS audio, microphone, SSC sensors, and voice drop-in kext (SYS-34).
+
+[kext]
+name = "QcomAudioADSP"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC", "QcomModemIPA"]
+description = "Qualcomm ADSP/LPASS audio, microphone, SSC sensors, voice, and voice proxy"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_sound.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_mic.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_adsp.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_sensors.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_voice.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_vproxy.c",
+]

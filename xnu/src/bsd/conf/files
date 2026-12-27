@@ -202,6 +202,7 @@ bsd/dev/nami/qcom/nami_loc.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_mpss.c			optional config_nami_drivers
 bsd/dev/nami/periph/nami_torch.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_cam.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_ife.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_icp.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_vmmu.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_venus.c			optional config_nami_drivers

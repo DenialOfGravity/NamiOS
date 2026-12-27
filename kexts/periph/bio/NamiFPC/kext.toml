@@ -1,0 +1,17 @@
+# NamiFPC — FPC1020/FPC1540 Touch ID fingerprint sensor & daemon bridge drop-in kext (SYS-34).
+
+[kext]
+name = "NamiFPC"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "periph/bio"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+description = "FPC1020/FPC1540 Touch ID fingerprint sensor & daemon bridge"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_fpc.c",
+  "xnu/src/bsd/dev/nami/periph/nami_fpcd.c",
+]

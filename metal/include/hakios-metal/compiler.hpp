@@ -284,6 +284,7 @@ struct StageManifest {
     // bitcode read from the manifest's bc/ by stageManifestRead (stageCacheName hashes them: compile under a LinkedScope)
     std::vector<LinkedFunction> linked;
     std::vector<std::string> linkedBitcodeNames;
+    std::vector<uint32_t> linkedBitcodeSizes;   // (GPU-50 B32) expected bc/ file lengths without pre-allocating
 };
 bool stageManifestRead(const std::string& path, StageManifest* m);
 // (redfin hm-cache) the pre-warm (compiler.cpp stageCacheRewarm): the manifests' stages missing under this key compiled

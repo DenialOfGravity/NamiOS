@@ -1,0 +1,16 @@
+# NamiRT5514 — Realtek RT5514/ALC5513 microphone DSP codec drop-in kext (SYS-34).
+
+[kext]
+name = "NamiRT5514"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "periph/audio"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+description = "Realtek RT5514/ALC5513 microphone DSP codec driver"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_rt5514.c",
+]

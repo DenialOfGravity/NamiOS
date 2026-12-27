@@ -90,6 +90,8 @@ CODE = [
     ('lmh_gold', 0x18350800, 'xnu sweet_cpufreq lmh gold', ('cdev', r'^lmh_cpu6_cdev$', r'^qcom,lmh-cpu-vdd$', 1)),
     ('cam_ife_lite', 0xacc4000, 'xnu sweet_cam IFE_LITE_PA', ('any', ('compat', r'^qcom,vfe-lite', 0), ('name', r'^qcom,ife-lite@', 0))),
     ('cam_csid_lite', 0xacc8000, 'xnu sweet_cam CSID_LITE_PA', ('any', ('compat', r'^qcom,csid-lite', 0), ('name', r'^qcom,csid-lite@', 0))),
+    ('cam_ife0', 0xacaf000, 'xnu nami_ife IFE0', ('compat', r'^qcom,vfe175_130$', 0)),
+    ('cam_csid0', 0xacb3000, 'xnu nami_ife CSID0', ('compat', r'^qcom,csid175_200$', 0)),
     ('cam_csiphy0', 0xace0000, 'xnu sweet_cam CSIPHY_PA(0)', ('any', ('compat', r'^qcom,csiphy$', 0), ('name', r'^qcom,csiphy@', 0))),
     ('cam_refgen', 0xff1000, 'xnu sweet_cam REFGEN_PA', ('any', ('compat', r'refgen', 0), ('name', r'^qcom,refgen@', 0))),
     ('cam_icp_sierra', 0xac10000, 'xnu sweet_icp ICP_A5_SIERRA_PA', ('any', ('regname', r'^qcom,cam-a5$', 'a5_sierra'), ('name', r'^qcom,a5@', 0))),

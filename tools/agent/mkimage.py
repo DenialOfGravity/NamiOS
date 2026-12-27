@@ -21,8 +21,10 @@ KLOG_PA, compiler, tool versions). Written to P/.NAME.tmp first and renamed at t
 Tools: ~/redfin-build/tools/{mkbootimg,avb} (cloned there once, --depth 1), else tools/agent/vendor/{mkbootimg,avb}
 (vendored copies, Apache-2.0). mkpayload.py + adt.py: $MKPAYLOAD_DIR, else $REPO/tools (REPO default ~/ios27-redfin).
 """
+import glob
 import gzip
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -375,6 +377,151 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
     return adt_bytes, ''
 
 
+def _load_dir_kext_manifest(dir_path):
+    """Load and validate `dir_path/kexts-manifest.json` if present, else return None."""
+    mpath = os.path.join(dir_path, 'kexts-manifest.json')
+    if not os.path.isfile(mpath):
+        return None
+    try:
+        with open(mpath, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'MKIMAGE_KEXTS {mpath}: unreadable JSON ({exc})')
+    if not isinstance(data, dict):
+        raise ValueError(f'MKIMAGE_KEXTS {mpath}: expected a JSON object')
+    raw_entries = data.get('kext_entries')
+    if not isinstance(raw_entries, list):
+        raise ValueError(
+            f'MKIMAGE_KEXTS {mpath}: missing per-kext provenance (kext_entries); '
+            'rebuild kexts with tools/build-device-kexts.py'
+        )
+    by_filename = {}
+    for ent in raw_entries:
+        if not isinstance(ent, dict):
+            raise ValueError(f'MKIMAGE_KEXTS {mpath}: malformed kext_entries item')
+        name = ent.get('name')
+        filename = ent.get('filename')
+        want_sha = ent.get('sha256')
+        dirty = ent.get('dirty')
+        sources = ent.get('sources')
+        git_sha = ent.get('git_sha')
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(filename, str)
+            or not filename.strip()
+            or not isinstance(want_sha, str)
+            or not re.fullmatch(r'[0-9a-f]{64}', want_sha)
+            or not isinstance(dirty, bool)
+            or not isinstance(sources, list)
+            or not all(isinstance(s, str) for s in sources)
+            or (git_sha is not None and not isinstance(git_sha, str))
+        ):
+            raise ValueError(f'MKIMAGE_KEXTS {mpath}: invalid kext_entries record for {name or filename!r}')
+        if filename in by_filename:
+            raise ValueError(f'MKIMAGE_KEXTS {mpath}: duplicate filename {filename!r} in kext_entries')
+        by_filename[filename] = ent
+    return {
+        'path': mpath,
+        'device': data.get('device'),
+        'by_filename': by_filename,
+    }
+
+
+def collect_and_verify_kexts(kexts_env, image_name=None):
+    """Expand `MKIMAGE_KEXTS`, verify every packed `.kext` SHA-256 against its manifest, and build KEXTS-MANIFEST data.
+
+    Returns `(mp_kext_args, image_manifest, readme_note)`. Raises `ValueError` on missing entries,
+    unlisted `.kext` files when a manifest is present, or any SHA-256 mismatch.
+    """
+    kitems = [x.strip() for x in re.split(r'[:,]', kexts_env) if x.strip()]
+    if not kitems:
+        return [], None, ''
+
+    mp_kext_args = []
+    packed_files = []
+    for item in kitems:
+        kp = os.path.expanduser(item)
+        if os.path.isdir(kp):
+            mp_kext_args += ['--kext-dir', kp]
+            found = sorted(f for f in glob.glob(os.path.join(kp, '*.kext')) if os.path.isfile(f))
+            if not found:
+                raise ValueError(f'MKIMAGE_KEXTS directory contains no *.kext files: {kp}')
+            packed_files.extend(found)
+        elif os.path.isfile(kp):
+            mp_kext_args += ['--kext', kp]
+            packed_files.append(kp)
+        else:
+            raise ValueError(f'MKIMAGE_KEXTS entry not found: {kp}')
+
+    manifest_cache = {}
+    records = []
+    devices = set()
+    for kfile in packed_files:
+        parent = os.path.dirname(os.path.abspath(kfile))
+        if parent not in manifest_cache:
+            manifest_cache[parent] = _load_dir_kext_manifest(parent)
+        mdata = manifest_cache[parent]
+        actual_sha = sha256(kfile)
+        fname = os.path.basename(kfile)
+        if mdata is not None:
+            ent = mdata['by_filename'].get(fname)
+            if ent is None:
+                raise ValueError(
+                    f'MKIMAGE_KEXTS {kfile}: not listed in {mdata["path"]} '
+                    '(stale directory or manifest; rebuild kexts)'
+                )
+            if actual_sha != ent['sha256']:
+                raise ValueError(
+                    f'MKIMAGE_KEXTS {kfile}: sha256 {actual_sha} != manifest {ent["sha256"]} '
+                    f'in {mdata["path"]} (stale or tampered .kext)'
+                )
+            if isinstance(mdata.get('device'), str) and mdata['device']:
+                devices.add(mdata['device'])
+            records.append({
+                'name': ent['name'],
+                'filename': fname,
+                'sha256': actual_sha,
+                'git_sha': ent.get('git_sha'),
+                'dirty': bool(ent['dirty']),
+                'sources': list(ent['sources']),
+            })
+        else:
+            records.append({
+                'name': os.path.splitext(fname)[0],
+                'filename': fname,
+                'sha256': actual_sha,
+                'git_sha': None,
+                'dirty': True,
+                'sources': [],
+                'manifest_missing': True,
+            })
+
+    unique_shas = list(dict.fromkeys(r['git_sha'] for r in records if r.get('git_sha')))
+    dirty_names = [r['name'] for r in records if r.get('dirty', True)]
+    image_manifest = {
+        'schema_version': 1,
+        'image': image_name,
+        'device': next(iter(devices)) if len(devices) == 1 else None,
+        'kext_count': len(records),
+        'dirty': bool(dirty_names),
+        'git_shas': unique_shas,
+        'kexts': records,
+    }
+
+    if dirty_names:
+        shown = ', '.join(dirty_names[:4]) + ('...' if len(dirty_names) > 4 else '')
+        status = f'DIRTY: {shown}'
+    else:
+        sha_summary = ','.join(s[:10] for s in unique_shas) if unique_shas else 'unknown'
+        status = f'clean, git {sha_summary}'
+    readme_note = (
+        f'kexts          {len(records)} kexts ({status}; KEXTS-MANIFEST.json) '
+        f'from {", ".join(kitems)}\n'
+    )
+    return mp_kext_args, image_manifest, readme_note
+
+
 def default_base_from_manifest():
     """Pick the newest valid base image from state/redfin.toml ([flashed] vs [boot], preferring [flashed] on tie)."""
     repo = os.path.expanduser(os.environ.get('REPO', '~/ios27-redfin'))
@@ -539,20 +686,20 @@ def main():
         pay = os.path.join(t, 'payload')
         mp_cmd = [sys.executable, mkpayload, kern, os.path.join(t, 'adt.bin'), pay, '--cmdline', cl]
         kext_note = ''
+        kext_manifest = None
         kexts_env = os.environ.get('MKIMAGE_KEXTS', '').strip()
         if kexts_env:
-            kitems = [x.strip() for x in re.split(r'[:,]', kexts_env) if x.strip()]
-            for item in kitems:
-                kp = os.path.expanduser(item)
-                if os.path.isdir(kp):
-                    mp_cmd += ['--kext-dir', kp]
-                elif os.path.isfile(kp):
-                    mp_cmd += ['--kext', kp]
-                else:
-                    die(f'MKIMAGE_KEXTS entry not found: {kp}')
-            kext_note = 'kexts          ' + ', '.join(kitems) + '\n'
+            try:
+                mp_kext_args, kext_manifest, kext_note = collect_and_verify_kexts(kexts_env, image_name=name)
+            except ValueError as e:
+                die(str(e))
+            mp_cmd += mp_kext_args
         log = run(mp_cmd, env=env)
         open(os.path.join(tmp_out, 'mkpayload.log'), 'w').write(log)
+        if kext_manifest is not None:
+            open(os.path.join(tmp_out, 'KEXTS-MANIFEST.json'), 'w', encoding='utf-8').write(
+                json.dumps(kext_manifest, indent=2) + '\n'
+            )
         npay = open(pay, 'rb').read()
         if npay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
             die('!mkpayload output is not a payload')

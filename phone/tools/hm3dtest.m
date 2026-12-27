@@ -82,6 +82,7 @@ static NSString *const kSource = @""
 "  float2 q = i.v.xy * f.k + f.o; float4 t = f.m[0] * q.x + f.m[1] * q.y + f.m[3]; V o; o.p = view.m * float4(t.xy, i.v.z * 2 - 1, 1); o.c = f.color; return o; } }\n"
 "fragment float4 costly(V v [[stage_in]]) { float4 a = v.p * 0.001; for (int k = 0; k < 40; k++) a = fma(a, v.c, a.yzwx * 0.5); return float4(fract(a.xyz), 1); }\n"
 "fragment float4 tex(V v [[stage_in]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(v.p.xy)); }\n"
+"fragment half4 texh(V v [[stage_in]], texture2d<half> t [[texture(0)]]) { constexpr sampler s(filter::linear); return t.sample(s, v.p.xy / 64); }\n"
 "fragment float4 lod(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, float2(0.5), level(8)); }\n"
 "fragment float4 deptht(V v [[stage_in]], depth2d<float> t [[texture(0)]]) { return float4(t.read(uint2(v.p.xy)), 0, 0, 1); }\n"
 "fragment float4 count(V v [[stage_in]], device atomic_uint *n [[buffer(1)]]) { atomic_fetch_add_explicit(n, 1, memory_order_relaxed); return v.c; }\n"
@@ -91,6 +92,18 @@ static NSString *const kSource = @""
 "vertex void vstore(uint i [[vertex_id]], device uint *o [[buffer(1)]]) { o[i] = i * 3 + 7; }\n"
 "kernel void args(device uint *a [[buffer(0)]]) { a[0] = 4; a[1] = 1; a[2] = 0; a[3] = 0; }\n"
 "kernel void dargs(device uint *a [[buffer(0)]]) { a[0] = 5; a[1] = 3; a[2] = 2; }\n"
+/* (GPU-50) one flat component between two smooth floats; the fine derivative of a checkerboard; the levels a lookup would take */
+"struct VS { float4 p [[position]]; float a; float3 f [[flat]]; float b; };\n"
+"vertex VS vsparse(uint i [[vertex_id]]) { float2 k = float2(i == 1 ? 2 : 0, i == 2 ? 2 : 0); VS o; o.p = float4(k * 2 - 1, 0.5, 1); o.a = k.x; o.b = k.y; o.f = float3(9, 9, 0.2 + 0.4 * i); return o; }\n"
+"struct FS { float4 p [[position]]; float a; float3 f [[flat]]; float b; };\n"
+"fragment float4 fsparse(FS v [[stage_in]]) { return float4(v.a, v.f.z, v.b, 1); }\n"
+"fragment float4 fderiv(V v [[stage_in]]) { uint2 q = uint2(v.p.xy) & 1; float f = q.x & q.y; return float4(abs(dfdx(f)), abs(dfdy(f)), fwidth(f) * 0.5, 1); }\n"
+"fragment float2 ftwo(V v [[stage_in]]) { return float2(0.2, 0.4); }\n"
+"fragment float4 flods(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float &k [[buffer(1)]]) {\n"
+"  float2 uv = v.p.xy * k / 64; return float4(t.calculate_unclamped_lod(s, uv) + 4, t.calculate_clamped_lod(s, uv) + 4, 0, 16) / 16; }\n"
+"fragment float4 foffs(V v [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::nearest);\n"
+"  float2 uv = v.p.xy / 64; return float4(t.sample(s, uv, int2(-3, 2)).rg, t.gather(s, uv + 0.5 / 64, int2(-2, 1)).x, 1); }\n"
+"fragment float4 fholes(V v [[stage_in]]) { if ((uint(v.p.x) ^ uint(v.p.y)) & 1) discard_fragment(); return v.c; }\n"
 "struct Who { uint3 g, group, local, size, groups, grid; uint index; };\n"
 "kernel void who(device Who *o [[buffer(0)]], device atomic_uint *n [[buffer(1)]], uint3 g [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]],\n"
 "  uint3 local [[thread_position_in_threadgroup]], uint3 size [[threads_per_threadgroup]], uint3 groups [[threadgroups_per_grid]], uint3 grid [[threads_per_grid]],\n"
@@ -1597,6 +1610,263 @@ static void t_batch(void)
 	result("batch", share && dargs && !err && !wrong && !wrongIndirect, @"%u threads wrong, %u by a dispatch's own arguments, %@", wrong, wrongIndirect, err);
 }
 
+/* (GPU-50) a fragment function that reads the third component alone of a flat float3 between two smooth floats */
+static void t_flatvary(void)
+{
+	id<MTLTexture> t = target();
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+	unsigned bad = 0;
+	uint32_t p[64 * 64];
+
+	[e setRenderPipelineState:pipeline(@"vsparse", @"fsparse", MTLPixelFormatInvalid, nil)];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	NSString *err = finish(cb);
+	[t getBytes:p bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	for (int y = 0; y < 64; y++) {
+		for (int x = 0; x < 64; x++) {
+			const uint32_t v = p[y * 64 + x];
+			bad += abs((int)(v & 0xff) - (int)((x + 0.5f) / 64 * 255 + 0.5f)) > 1 || abs((int)(v >> 8 & 0xff) - 51) > 1 ||
+			    abs((int)(v >> 16 & 0xff) - (int)((63.5f - y) / 64 * 255 + 0.5f)) > 1;
+		}
+	}
+	result("flat-varying", !err && !bad, @"%u pixels wrong, the middle one %08x, %@", bad, p[32 * 64 + 32], err);
+}
+
+/* (GPU-50) derivatives a pixel pair each, not one a quad; and the components a colour output does not write */
+static void t_deriv(void)
+{
+	id<MTLTexture> t = target(), t2 = target();
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+	unsigned bad = 0, badTwo = 0;
+	uint32_t p[64 * 64], q[64 * 64];
+
+	draw(e, pipeline(@"vquad", @"fderiv", MTLPixelFormatInvalid, nil), kFull);
+	[e endEncoding];
+	e = [cb renderCommandEncoderWithDescriptor:pass(t2, nil)];
+	draw(e, pipeline(@"vquad", @"ftwo", MTLPixelFormatInvalid, nil), kFull);
+	[e endEncoding];
+	NSString *err = finish(cb);
+	[t getBytes:p bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	[t2 getBytes:q bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	for (int y = 0; y < 64; y++) {
+		for (int x = 0; x < 64; x++) {
+			const uint32_t v = p[y * 64 + x], dx = y & 1 ? 255 : 0, dy = x & 1 ? 255 : 0;
+			bad += (v & 0xff) != dx || (v >> 8 & 0xff) != dy || abs((int)(v >> 16 & 0xff) - (int)(dx + dy) / 2) > 1;
+			badTwo += (q[y * 64 + x] & 0xffff) != 0x6633;	/* Metal leaves the others undefined; ours are (0, 1) */
+		}
+	}
+	result("derivatives", !err && !bad, @"%u pixels not fine, %@", bad, err);
+	result("two-components", !err && !badTwo, @"%u pixels wrong, one %08x (ff006633), %@", badTwo, q[0], err);
+}
+
+/* (GPU-50) calculate_(un)clamped_lod, and lookups with negative offsets */
+static void t_lodquery(void)
+{
+	static const struct { float k; int unclamped, clamped; } c[] = { { 1, 0, 0 }, { 4, 2, 2 }, { 0.5f, -1, 0 }, { 64, 6, 3 } };
+	id<MTLTexture> s = texture(MTLPixelFormatRGBA8Unorm, 64, 64, MTLTextureUsageShaderRead, ^(MTLTextureDescriptor *d) { d.mipmapLevelCount = 4; }), t = target();
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	id<MTLRenderPipelineState> ps = pipeline(@"vquad", @"flods", MTLPixelFormatInvalid, nil);
+	NSMutableString *text = [NSMutableString string];
+	uint32_t texels[64 * 64], p[64 * 64];
+	NSString *err = nil;
+	BOOL ok = ps != nil;
+	unsigned bad = 0;
+
+	for (unsigned i = 0; i < 64 * 64; i++) texels[i] = 0xff000000 | (i % 64) | (i / 64) << 8;
+	[s replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:texels bytesPerRow:256];
+	sd.mipFilter = MTLSamplerMipFilterNearest;
+	sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+	sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeRepeat;
+	id<MTLSamplerState> ss = [dev newSamplerStateWithDescriptor:sd];
+	for (int i = 0; i < 4 && ps; i++) {
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+		[e setFragmentTexture:s atIndex:0];
+		[e setFragmentSamplerState:ss atIndex:0];
+		[e setFragmentBytes:&c[i].k length:4 atIndex:1];
+		draw(e, ps, kFull);
+		[e endEncoding];
+		err = finish(cb) ?: err;
+		const uint32_t v = pixel(t, 21, 34, 0);
+		const float u = (v & 0xff) * 16 / 255.0f - 4, l = (v >> 8 & 0xff) * 16 / 255.0f - 4;
+		ok &= fabsf(u - c[i].unclamped) < 0.1f && fabsf(l - c[i].clamped) < 0.1f;
+		[text appendFormat:@"%.2f/%.2f (%d/%d) ", u, l, c[i].unclamped, c[i].clamped];
+	}
+	result("lod-query", ok && !err, @"%@%@", text, err);
+
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+	[e setFragmentTexture:s atIndex:0];
+	draw(e, pipeline(@"vquad", @"foffs", MTLPixelFormatInvalid, nil), kFull);
+	[e endEncoding];
+	err = finish(cb);
+	[t getBytes:p bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	/* gather's x is the texel at (0, 1) of the 2 x 2 at the pixel's own corner: x of the pixel, less two */
+	for (int y = 4; y < 60; y++) {
+		for (int x = 4; x < 60; x++) {
+			const uint32_t v = p[y * 64 + x];
+			bad += (int)(v & 0xff) != x - 3 || (int)(v >> 8 & 0xff) != y + 2 || (int)(v >> 16 & 0xff) != x - 2;
+		}
+	}
+	result("offsets", !err && !bad, @"%u pixels wrong, (20,20) %08x (ff121611), %@", bad, p[20 * 64 + 20], err);
+}
+
+/* (GPU-50) random rectangles, each pixel worked out here too: with depth (what LRZ may reject wrongly) and without (what the
+ * cull of overdrawn draws and its scissors may drop wrongly). Every depth and colour is exact in its format. */
+static void overdraw(const char *name, BOOL depth)
+{
+	enum { W = 512, H = 768 };
+	static const MTLCompareFunction kFn[] = { MTLCompareFunctionLess, MTLCompareFunctionLessEqual, MTLCompareFunctionGreater, MTLCompareFunctionAlways, MTLCompareFunctionEqual };
+	id<MTLRenderPipelineState> opaque = pipeline(@"vquad", @"flat", depth ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid, nil),
+				   holes = pipeline(@"vquad", @"fholes", depth ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid, nil),
+				   add = pipeline(@"vquad", @"flat", depth ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+		d.colorAttachments[0].blendingEnabled = YES;
+		d.colorAttachments[0].sourceRGBBlendFactor = d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+		d.colorAttachments[0].sourceAlphaBlendFactor = d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+	}), green = pipeline(@"vquad", @"flat", depth ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+		d.colorAttachments[0].writeMask = MTLColorWriteMaskGreen;
+	}), unseen = pipeline(@"vquad", depth ? nil : @"flat", depth ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+		d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+	});
+	id<MTLDepthStencilState> ds[5][2];
+	uint32_t *want = malloc(W * H * 4), *got = malloc(W * H * 4), seed = 12345;
+	float *z = malloc(W * H * 4);
+	unsigned wrong = 0, wrongRounds = 0;
+	NSString *err = nil, *first = nil;
+	const double t0 = CFAbsoluteTimeGetCurrent();
+
+	for (int f = 0; f < 5; f++) for (int w = 0; w < 2; w++) ds[f][w] = depthState(kFn[f], w);
+#define RND(n) ((seed = seed * 1664525u + 1013904223u) >> 8) % (n)
+	for (int round = 0; round < 40; round++) {
+		id<MTLTexture> t = texture(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, nil), zt = nil;
+		if (depth) {
+			zt = texture(MTLPixelFormatDepth32Float, W, H, MTLTextureUsageRenderTarget, ^(MTLTextureDescriptor *d) {
+				d.storageMode = round & 1 ? MTLStorageModeMemoryless : MTLStorageModePrivate; });
+		}
+		MTLRenderPassDescriptor *d = pass(t, zt);
+		if (round & 1) d.depthAttachment.storeAction = MTLStoreActionDontCare;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+		const int phase = round % 4;	/* less alone; less and equal; the direction changes; anything */
+
+		for (unsigned i = 0; i < W * H; i++) { want[i] = 0xff000000; z[i] = 1; }
+		int sx = 0, sy = 0, sw = W, sh = H;
+		for (int n = 0; n < 150; n++) {
+			const int big = RND(4) == 0, w = big ? W : 1 + RND(W), h = big ? H : 1 + RND(H), x0 = big ? 0 : RND(W - w + 1), y0 = big ? 0 : RND(H - h + 1);
+			const int fn = !depth ? 3 : phase == 0 ? 0 : phase == 1 ? RND(2) : phase == 2 ? (n / 50) % 3 : RND(5), write = depth && RND(4) != 0, any = RND(8);
+			/* most rounds keep LRZ to the end: only what covers all writes depth */
+			const int kind = round % 5 < 3 && write && any != 1 ? 4 : any;
+			const float dz = (1 + RND(1022)) / 1024.0f;
+			const uint32_t c = 0xff000000 | RND(1u << 24), small = c & 0xff0f0f0f;
+			const uint32_t color = kind == 0 ? small : c;
+			struct U u = { { 2.0f * x0 / W - 1, 1 - 2.0f * y0 / H, 2.0f * (x0 + w) / W - 1, 1 - 2.0f * (y0 + h) / H },
+				{ (color & 0xff) / 255.0f, (color >> 8 & 0xff) / 255.0f, (color >> 16 & 0xff) / 255.0f, 1 }, dz, { 0 } };
+
+			if (RND(3) == 0) {
+				sx = RND(W - 1); sy = RND(H - 1); sw = 1 + RND(W - sx); sh = 1 + RND(H - sy);
+				if (RND(3) == 0) { sx = sy = 0; sw = W; sh = H; }
+				[e setScissorRect:(MTLScissorRect){ sx, sy, sw, sh }];
+			}
+			if (depth) [e setDepthStencilState:ds[fn][write]];
+			draw(e, kind == 0 ? add : kind == 1 ? holes : kind == 2 ? green : kind == 3 ? unseen : opaque, u);
+			for (int y = MAX(y0, sy); y < MIN(y0 + h, sy + sh); y++) {
+				for (int x = MAX(x0, sx); x < MIN(x0 + w, sx + sw); x++) {
+					const unsigned i = y * W + x;
+					const BOOL in = fn == 0 ? dz < z[i] : fn == 1 ? dz <= z[i] : fn == 2 ? dz > z[i] : fn == 3 ? YES : dz == z[i];
+					if (!in || (kind == 1 && ((x ^ y) & 1))) continue;
+					if (write) z[i] = dz;
+					if (kind == 3) continue;
+					if (kind != 0) { want[i] = kind == 2 ? (want[i] & 0xffff00ff) | (color & 0xff00) : color; continue; }
+					uint32_t o = 0xff000000;
+					for (int k = 0; k < 24; k += 8) o |= MIN(255u, (want[i] >> k & 0xff) + (color >> k & 0xff)) << k;
+					want[i] = o;
+				}
+			}
+		}
+		[e endEncoding];
+		err = finish(cb) ?: err;
+		[t getBytes:got bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+		unsigned bad = 0;
+		for (unsigned i = 0; i < W * H; i++) {
+			if (got[i] == want[i]) continue;
+			if (!first) first = [NSString stringWithFormat:@"round %d (%u,%u) %08x wants %08x", round, i % W, i / W, got[i], want[i]];
+			bad++;
+		}
+		wrong += bad;
+		wrongRounds += bad != 0;
+	}
+#undef RND
+	result(name, opaque && holes && add && green && unseen && !err && !wrong, @"%u pixels wrong in %u of 40 rounds of 150 draws, %.1f s, %@ %@", wrong, wrongRounds,
+	    CFAbsoluteTimeGetCurrent() - t0, first, err);
+	free(want); free(got); free(z);
+}
+static void t_lrz(void) { overdraw("lrz", YES); }
+static void t_cull(void) { overdraw("scissor-cull", NO); }
+
+/* (GPU-50) the integer functions by width, against the same worked out here */
+static uint32_t rev(uint32_t v, int n) { uint32_t r = 0; for (int i = 0; i < n; i++) r |= (v >> i & 1) << (n - 1 - i); return r; }
+static uint32_t lead(uint64_t v, int n) { int i = 0; while (i < n && !(v >> (n - 1 - i) & 1)) i++; return i; }
+static uint32_t trail(uint64_t v, int n) { int i = 0; while (i < n && !(v >> i & 1)) i++; return i; }
+static void t_bits(void)
+{
+	enum { N = 4096, K = 24 };
+	static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+	"kernel void bits(const device uint2 *in [[buffer(0)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+	"  uint a = in[i].x, b = in[i].y; device uint *r = out + 24 * i; uint o = b & 15, n = 1 + (b >> 4 & 15), so = b & 7, sn = 1 + (b >> 4 & 7);\n"
+	"  r[0] = absdiff(int(a), int(b)); r[1] = absdiff(a, b); r[2] = ushort(absdiff(short(a), short(b))); r[3] = absdiff(ushort(a), ushort(b));\n"
+	"  r[4] = uchar(absdiff(char(a), char(b))); r[5] = absdiff(uchar(a), uchar(b)); r[6] = ctz(a); r[7] = clz(a); r[8] = ctz(ushort(a)); r[9] = clz(ushort(a));\n"
+	"  r[10] = ctz(uchar(a)); r[11] = clz(uchar(a)); r[12] = popcount(a); r[13] = popcount(ushort(a)); r[14] = reverse_bits(a); r[15] = reverse_bits(ushort(a));\n"
+	"  r[16] = reverse_bits(uchar(a)); r[17] = extract_bits(a, o, n); r[18] = uint(extract_bits(int(a), o, n)); r[19] = extract_bits(ushort(a), so, sn);\n"
+	"  r[20] = uint(int(extract_bits(short(a), so, sn))); r[21] = insert_bits(a, b, o, n); r[22] = insert_bits(ushort(a), ushort(b), so, sn); r[23] = uint(int(short(a)) >> (b & 15)); }\n";
+	NSError *e = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e];
+	id<MTLComputePipelineState> ps = l ? [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"bits"] error:&e] : nil;
+
+	if (!ps) { result("bits", NO, @"%@", e.localizedDescription); return; }
+	id<MTLBuffer> in = [dev newBufferWithLength:N * 8 options:0], out = [dev newBufferWithLength:N * K * 4 options:0];
+	uint32_t *v = in.contents, seed = 99;
+	unsigned bad[K] = { 0 }, total = 0;
+
+	for (int i = 0; i < N * 2; i++) {
+		seed = seed * 1664525u + 1013904223u;
+		const uint32_t r = seed ^ seed >> 16;
+		v[i] = (i >> 1) % 8 == 0 ? r & 1 ? 0 : 0xffffffff : (i >> 1) % 8 == 1 ? 1u << (r & 31) : (i >> 1) % 8 == 2 ? 0x80000000u >> (r & 1 ? 0 : 16) : r;
+	}
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	[c setComputePipelineState:ps];
+	[c setBuffer:in offset:0 atIndex:0];
+	[c setBuffer:out offset:0 atIndex:1];
+	[c dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[c endEncoding];
+	NSString *err = finish(cb);
+	const uint32_t *g = out.contents;
+	NSMutableString *text = [NSMutableString string];
+	for (int i = 0; i < N; i++) {
+		const uint32_t a = v[2 * i], b = v[2 * i + 1], o = b & 15, n = 1 + (b >> 4 & 15), so = b & 7, sn = 1 + (b >> 4 & 7);
+		const uint32_t m = (1u << n) - 1, sm = (1u << sn) - 1;
+		const int32_t ia = a, ib = b;
+		const int16_t ha = a, hb = b;
+		const int8_t ca = a, cb8 = b;
+		const uint32_t want[K] = {
+			ia > ib ? a - b : b - a, a > b ? a - b : b - a, (uint16_t)abs(ha - hb), (uint16_t)abs((uint16_t)a - (uint16_t)b),
+			(uint8_t)abs(ca - cb8), (uint8_t)abs((uint8_t)a - (uint8_t)b), trail(a, 32), lead(a, 32), trail((uint16_t)a, 16), lead((uint16_t)a, 16),
+			trail((uint8_t)a, 8), lead((uint8_t)a, 8), __builtin_popcount(a), __builtin_popcount((uint16_t)a), rev(a, 32), rev((uint16_t)a, 16),
+			rev((uint8_t)a, 8), a >> o & m, (uint32_t)((int32_t)(a << (32 - o - n)) >> (32 - n)), (uint16_t)a >> so & sm,
+			(uint32_t)((int32_t)((uint32_t)(uint16_t)a << (32 - so - sn)) >> (32 - sn)), (a & ~(m << o)) | (b & m) << o,
+			(uint16_t)((a & ~(sm << so)) | (b & sm) << so), (uint32_t)(ha >> (b & 15)) };
+		for (int k = 0; k < K; k++) {
+			if (g[i * K + k] == want[k]) continue;
+			if (!bad[k]++) [text appendFormat:@"[%d] %08x,%08x: %08x wants %08x; ", k, a, b, g[i * K + k], want[k]];
+			total++;
+		}
+	}
+	result("bits", !err && !total, @"%u answers wrong %@ %@", total, text, err);
+}
+
 /* a scene whose shadow pass was refused still draws: only the floor's dark part tells, against the same scene without */
 static void scene_with(SCNLightType type, const char *name)
 {
@@ -1627,6 +1897,57 @@ static id dumped(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, NSError **e)
 	return pipelineWas(self, _cmd, d, e);
 }
 
+/* (GPU-50) a decoder's 10-bit picture ('x420', two planes) under Metal's private format 543, which reads as (Cr, Y, Cb): what
+ * QuartzCore samples an HDR video through once something is drawn over it. As it is, and through descriptor swizzles. */
+static void t_p010(void)
+{
+	enum { W = 64, H = 64, Row = 128 };
+	static const uint16_t kY = 0x8000, kCb = 0x4000, kCr = 0xc000;
+	static const struct { const char *name; uint8_t s[4]; uint32_t want; } c[] = {
+		{ "p010-raw", { 2, 3, 4, 5 }, 0xff4080bf }, { "p010-ycbcr", { 3, 4, 2, 5 }, 0xffbf4080 }, { "p010-ycrcb", { 3, 2, 4, 1 }, 0xff40bf80 },
+	};
+	NSArray *planes = @[ @{ (id)kIOSurfacePlaneWidth: @(W), (id)kIOSurfacePlaneHeight: @(H), (id)kIOSurfacePlaneBytesPerRow: @(Row), (id)kIOSurfacePlaneBytesPerElement: @2,
+				(id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(Row * H) },
+			     @{ (id)kIOSurfacePlaneWidth: @(W / 2), (id)kIOSurfacePlaneHeight: @(H / 2), (id)kIOSurfacePlaneBytesPerRow: @(Row), (id)kIOSurfacePlaneBytesPerElement: @4,
+				(id)kIOSurfacePlaneOffset: @(Row * H), (id)kIOSurfacePlaneSize: @(Row * H / 2) } ];
+	IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfacePixelFormat: @(0x78343230),
+		(id)kIOSurfaceAllocSize: @(Row * H * 3 / 2), (id)kIOSurfacePlaneInfo: planes });
+	id<MTLRenderPipelineState> ps = pipeline(@"vquad", @"tex", MTLPixelFormatInvalid, nil), half = pipeline(@"vquad", @"texh", MTLPixelFormatInvalid, nil);
+
+	if (!surface) {
+		result("p010-raw", NO, @"no surface");
+		return;
+	}
+	IOSurfaceLock(surface, 0, NULL);
+	uint16_t *y = IOSurfaceGetBaseAddressOfPlane(surface, 0), *uv = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+	for (unsigned i = 0; i < W * H; i++) y[i] = kY;
+	for (unsigned i = 0; i < W * H / 4; i++) uv[2 * i] = kCb, uv[2 * i + 1] = kCr;
+	IOSurfaceUnlock(surface, 0, NULL);
+	for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+		uint32_t got[2] = { 0, 0 };
+		NSString *err = nil;
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)543 width:W height:H mipmapped:NO];
+		d.usage = MTLTextureUsageShaderRead;
+		d.swizzle = MTLTextureSwizzleChannelsMake(c[i].s[0], c[i].s[1], c[i].s[2], c[i].s[3]);
+		id<MTLTexture> src = [dev newTextureWithDescriptor:d iosurface:surface plane:0];
+		for (int h = 0; h < 2 && src; h++) {
+			id<MTLTexture> t = target();
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+			[e setFragmentTexture:src atIndex:0];
+			draw(e, h ? half : ps, kFull);
+			[e endEncoding];
+			err = finish(cb) ?: err;
+			got[h] = pixel(t, 20, 20, 0);
+		}
+		BOOL ok = src != nil && !err;
+		for (int h = 0; h < 2; h++)
+			for (int b = 0; b < 32; b += 8) ok &= abs((int)(got[h] >> b & 0xff) - (int)(c[i].want >> b & 0xff)) <= 1;
+		result(c[i].name, ok, @"%08x, as half %08x (%08x), %@", got[0], got[1], c[i].want, src ? err : @"no texture");
+	}
+	CFRelease(surface);
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1636,6 +1957,7 @@ int main(int argc, char **argv)
 			{ "layers", t_layers }, { "viewports", t_viewports }, { "stencil", t_stencil }, { "stage-in", t_stagein }, { "levels", t_levels }, { "groups", t_groups }, { "morph", t_morph },
 			{ "indirect", t_indirect }, { "reflection", t_reflection }, { "scene", t_scene }, { "omni", t_omni },
 			{ "events", t_events }, { "nocopy", t_nocopy }, { "batch", t_batch },
+			{ "flatvary", t_flatvary }, { "deriv", t_deriv }, { "lodquery", t_lodquery }, { "lrz", t_lrz }, { "cull", t_cull }, { "bits", t_bits }, { "p010", t_p010 },
 		};
 		setenv("HAKIOS_METAL_ALL", "1", 1);   /* the plug-in shows itself to the processes it lists alone */
 		NSString *path = @(getenv("HM3D_BUNDLE") ?: "/System/Library/Extensions/NamiMetal.bundle");

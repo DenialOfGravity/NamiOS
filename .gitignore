@@ -28,6 +28,7 @@ metal/out/
 xnu/out/
 xnu/out-*/
 phone/*/out/
+phone/hmetal/redfin/
 phone/metal/pipelines/
 tools/pacstrip/pacstrip
 installer/inputs/
@@ -54,3 +55,6 @@ __pycache__/
 cli.mjs
 TRACKER_QUEUE.md
 /agent/
+
+# Per-machine agent notes (on the maintainer's machine it imports MAINTAINER.md)
+CLAUDE.local.md

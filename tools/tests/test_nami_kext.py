@@ -634,12 +634,11 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                 self.assertTrue(text_va <= ctor_va < text_va + text_sz)
 
     def test_build_and_prelink_corecrypto_and_amfi_kexts(self):
-        """SYS-33: Compile & prelink generic NamiCoreCrypto.kext + NamiAMFI.kext against NAMI_NO_DRIVERS=1."""
+        """SYS-33/SYS-38: Compile & prelink generic NamiCoreCrypto.kext + NamiAMFI.kext against NAMI_NO_DRIVERS=1."""
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
-        # Always verify kexts.toml <-> XNU config_nami_{drivers,corecrypto,amfi} sync (even without toolchain)
-        import tomllib
-        cfg = tomllib.loads((REPO_ROOT / "devices" / "redfin" / "kexts.toml").read_text(encoding="utf-8"))
-        declared = {s for kd in cfg.get("kext", []) for s in kd.get("sources", [])}
+        # Always verify kexts/ + devices/redfin/kexts.toml <-> XNU config_nami_{drivers,corecrypto,amfi} sync
+        _, resolved = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
+        declared = {s for kd in resolved for s in kd["_repo_rel_sources"]}
         xnu_ext = bdk.list_xnu_config_nami_drivers(REPO_ROOT)
         self.assertEqual(declared, xnu_ext)
 
@@ -774,6 +773,341 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             # (d) Full 17-kext pack already verified by build_device_kexts above
             self.assertIsNotNone(summary["prelink_check"])
             self.assertEqual(summary["prelink_check"]["count"], 17)
+
+    def test_central_kext_registry_and_all_devices_sync(self):
+        """SYS-38: Verify central kexts/ registry (17 canonical kexts) and --all-devices --check-sync across all 5 packs."""
+        import tomllib
+
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        reg = bdk.load_kext_registry(REPO_ROOT)
+        self.assertEqual(len(reg), 17, f"expected 17 canonical registry kexts, got {sorted(reg)}")
+        self.assertEqual(
+            sorted(k for k, v in reg.items() if v.get("category") == "base"),
+            ["NamiAMFI", "NamiCoreCrypto"],
+        )
+        self.assertEqual(
+            len([k for k, v in reg.items() if v.get("category") == "soc/qcom"]),
+            7,
+        )
+        self.assertEqual(
+            len([k for k, v in reg.items() if str(v.get("category", "")).startswith("periph/")]),
+            8,
+        )
+
+        # Verify all 5 device packs are thin name-only manifests with zero inline [[kext]] blocks
+        expected_devices = {"redfin": 17, "bramble": 15, "barbet": 15, "sunfish": 13, "flame": 12}
+        sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
+        self.assertEqual(sync["registry_count"], 17)
+        by_dev = {d["device"]: d for d in sync["devices"]}
+        self.assertTrue(set(expected_devices).issubset(by_dev), f"missing expected devices: {set(expected_devices) - set(by_dev)}")
+        for dev, count in expected_devices.items():
+            self.assertEqual(by_dev[dev]["kext_count"], count, f"{dev} kext count mismatch")
+            cfg = tomllib.loads((REPO_ROOT / "devices" / dev / "kexts.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("kext", cfg, f"devices/{dev}/kexts.toml should not inline [[kext]] blocks")
+            self.assertEqual(len(cfg["pack"]["kexts"]), count)
+
+        # Sibling devices must not claim Pixel 5-only panel/RT5514 ICs, and flame has no fingerprint sensor
+        for dev in ("bramble", "barbet", "sunfish", "flame"):
+            self.assertNotIn("NamiPanelS6E3HC2", by_dev[dev]["kexts"])
+            self.assertNotIn("NamiRT5514", by_dev[dev]["kexts"])
+        self.assertNotIn("NamiFPC", by_dev["flame"]["kexts"])
+
+    def test_registry_validation_errors_and_relative_paths(self):
+        """SYS-38: Verify kext-dir-relative path resolution, duplicate-name rejection, and missing-dependency rejection."""
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        with tempfile.TemporaryDirectory(prefix="nami-kext-reg-") as td:
+            root = Path(td)
+            # 1. Valid registry using both kext-dir-relative and repo-root-relative paths
+            k_base = root / "kexts" / "base" / "KextA"
+            (k_base / "src").mkdir(parents=True)
+            (k_base / "inc").mkdir(parents=True)
+            (k_base / "src" / "a.c").write_text("int a(void) { return 1; }\n", encoding="utf-8")
+            (k_base / "kext.toml").write_text(
+                '[kext]\nname = "KextA"\nversion = "1.0.0"\nkpi_abi_version = 1\n'
+                'in_tree = false\ndepends = []\ninclude_dirs = ["inc"]\nsources = ["src/a.c"]\n',
+                encoding="utf-8",
+            )
+            (root / "shared").mkdir(parents=True)
+            (root / "shared" / "b.c").write_text("int b(void) { return 2; }\n", encoding="utf-8")
+            k_dep = root / "kexts" / "periph" / "demo" / "KextB"
+            k_dep.mkdir(parents=True)
+            (k_dep / "kext.toml").write_text(
+                '[kext]\nname = "KextB"\nversion = "1.0.0"\nkpi_abi_version = 1\n'
+                'in_tree = false\ndepends = ["KextA"]\nsources = ["shared/b.c"]\n',
+                encoding="utf-8",
+            )
+
+            reg = bdk.load_kext_registry(root)
+            self.assertEqual(sorted(reg), ["KextA", "KextB"])
+            self.assertEqual(reg["KextA"]["_resolved_sources"], [k_base / "src" / "a.c"])
+            self.assertEqual(reg["KextA"]["_resolved_include_dirs"], [k_base / "inc"])
+            self.assertEqual(reg["KextB"]["_resolved_sources"], [root / "shared" / "b.c"])
+
+            # 2. Valid device manifest satisfying dependency closure
+            dev_dir = root / "devices" / "demo"
+            dev_dir.mkdir(parents=True)
+            (dev_dir / "kexts.toml").write_text(
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 1\nkexts = ["KextA", "KextB"]\n',
+                encoding="utf-8",
+            )
+            _, resolved = bdk.resolve_device_kexts("demo", repo_root=root, registry=reg)
+            self.assertEqual([k["name"] for k in resolved], ["KextA", "KextB"])
+
+            # 3. Missing dependency in device manifest must fail closed
+            (dev_dir / "kexts.toml").write_text(
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 1\nkexts = ["KextB"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                bdk.resolve_device_kexts("demo", repo_root=root, registry=reg)
+            self.assertIn("not selected in device pack", str(cm.exception))
+            self.assertIn("KextA", str(cm.exception))
+
+            # 4. Unknown kext name in device manifest must fail closed
+            (dev_dir / "kexts.toml").write_text(
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 1\nkexts = ["KextA", "NoSuchKext"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                bdk.resolve_device_kexts("demo", repo_root=root, registry=reg)
+            self.assertIn("unknown kext", str(cm.exception))
+
+            # 5. KPI ABI mismatch between [pack] and kext must fail closed
+            (dev_dir / "kexts.toml").write_text(
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 2\nkexts = ["KextA"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                bdk.resolve_device_kexts("demo", repo_root=root, registry=reg)
+            self.assertIn("kpi_abi_version", str(cm.exception))
+
+            # 6. Duplicate kext name across two registry kext.toml files must fail closed
+            k_dup = root / "kexts" / "periph" / "dup" / "KextA"
+            (k_dup / "src").mkdir(parents=True)
+            (k_dup / "src" / "dup.c").write_text("int d(void) { return 3; }\n", encoding="utf-8")
+            (k_dup / "kext.toml").write_text(
+                '[kext]\nname = "KextA"\nversion = "1.0.0"\nsources = ["src/dup.c"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                bdk.load_kext_registry(root)
+            self.assertIn("duplicate kext name", str(cm.exception))
+            shutil.rmtree(k_dup.parent)
+
+            # 7. Unknown dependency inside registry must fail closed
+            k_baddep = root / "kexts" / "periph" / "bad" / "KextBadDep"
+            (k_baddep / "src").mkdir(parents=True)
+            (k_baddep / "src" / "bd.c").write_text("int bd(void) { return 4; }\n", encoding="utf-8")
+            (k_baddep / "kext.toml").write_text(
+                '[kext]\nname = "KextBadDep"\nversion = "1.0.0"\ndepends = ["GhostKext"]\nsources = ["src/bd.c"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                bdk.load_kext_registry(root)
+            self.assertIn("unknown registry kext", str(cm.exception))
+
+    def test_build_and_prelink_sibling_device_packs_sunfish_and_flame(self):
+        """SYS-38: Build & prelink-verify experimental thin device packs (sunfish 13 kexts, flame 12 kexts)."""
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not DEFAULT_NODRIVERS_KERNEL.is_file():
+            self.skipTest("NAMI_NO_DRIVERS=1 base kernel not built locally")
+        xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
+        if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
+            self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
+        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_audio_register_amp" not in ksyms:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
+
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        for dev, expected_count, forbidden in (
+            ("sunfish", 13, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J", "NamiRT5514")),
+            ("flame", 12, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J", "NamiFPC", "NamiRT5514")),
+        ):
+            with tempfile.TemporaryDirectory(prefix=f"nami-kext-{dev}-") as td:
+                summary = bdk.build_device_kexts(
+                    dev,
+                    Path(td),
+                    kernel_path=DEFAULT_NODRIVERS_KERNEL,
+                    xnu_build_dir=xnu_build,
+                    repo_root=REPO_ROOT,
+                    verify_sync=True,
+                )
+                built_names = [Path(p).stem for p in summary["kexts"]]
+                self.assertEqual(len(built_names), expected_count)
+                for bad in forbidden:
+                    self.assertNotIn(bad, built_names)
+                self.assertIsNotNone(summary["prelink_check"])
+                self.assertEqual(summary["prelink_check"]["count"], expected_count)
+
+    def test_build_device_kexts_dirty_detection_and_sibling_preservation(self):
+        """SYS-39: Verify per-kext dirty detection and tamper-checked sibling entry preservation."""
+        import json
+
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        kd = {
+            "name": "NamiPanelS6E3HC2",
+            "in_tree": True,
+            "_manifest_path": str(REPO_ROOT / "kexts" / "periph" / "panel" / "NamiPanelS6E3HC2" / "kext.toml"),
+            "_repo_rel_sources": ["xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c"],
+            "_resolved_include_dirs": [],
+        }
+        dev_mf = REPO_ROOT / "devices" / "redfin" / "kexts.toml"
+        sha = "a" * 40
+
+        # Clean tree -> not dirty
+        self.assertFalse(bdk._is_kext_dirty(kd, manifest_path=dev_mf, repo_root=REPO_ROOT, git_sha=sha, dirty_paths=set()))
+        # Unrelated .c edit -> not dirty
+        self.assertFalse(
+            bdk._is_kext_dirty(
+                kd,
+                manifest_path=dev_mf,
+                repo_root=REPO_ROOT,
+                git_sha=sha,
+                dirty_paths={"xnu/src/bsd/dev/nami/qcom/nami_geni.c", "tools/validate-repo.py"},
+            )
+        )
+        # Direct source edit -> dirty
+        self.assertTrue(
+            bdk._is_kext_dirty(
+                kd,
+                manifest_path=dev_mf,
+                repo_root=REPO_ROOT,
+                git_sha=sha,
+                dirty_paths={"xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c"},
+            )
+        )
+        # Shared core header edit -> dirty
+        self.assertTrue(
+            bdk._is_kext_dirty(
+                kd,
+                manifest_path=dev_mf,
+                repo_root=REPO_ROOT,
+                git_sha=sha,
+                dirty_paths={"xnu/src/bsd/dev/nami/core/nami_panel.h"},
+            )
+        )
+        # No git SHA -> dirty
+        self.assertTrue(bdk._is_kext_dirty(kd, manifest_path=dev_mf, repo_root=REPO_ROOT, git_sha=None, dirty_paths=set()))
+
+        # Sibling preservation drops tampered .kexts and preserves intact siblings
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sib-") as td:
+            out = Path(td)
+            f_ok = out / "QcomSoC.kext"
+            f_bad = out / "NamiTouchSecTS.kext"
+            f_ok.write_bytes(b"intact-qcom-soc")
+            f_bad.write_bytes(b"tampered-touch")
+            (out / "kexts-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "device": "redfin",
+                        "kext_entries": [
+                            {
+                                "name": "QcomSoC",
+                                "filename": "QcomSoC.kext",
+                                "sha256": bdk._sha256_file(f_ok),
+                                "git_sha": sha,
+                                "dirty": False,
+                                "sources": ["xnu/src/bsd/dev/nami/qcom/nami_geni.c"],
+                            },
+                            {
+                                "name": "NamiTouchSecTS",
+                                "filename": "NamiTouchSecTS.kext",
+                                "sha256": "0" * 64,
+                                "git_sha": sha,
+                                "dirty": False,
+                                "sources": ["xnu/src/bsd/dev/nami/periph/nami_sects.c"],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            preserved = bdk._load_existing_kext_entries(out, "redfin", {"QcomSoC", "NamiTouchSecTS"})
+            self.assertEqual(sorted(preserved), ["QcomSoC"])
+            self.assertEqual(preserved["QcomSoC"]["git_sha"], sha)
+
+    def test_incremental_only_preserves_siblings_and_passes_layer_audit_kexts(self):
+        """SYS-39: Real build_device_kexts provenance + --only preservation + layer-audit --check --kexts."""
+        import json
+
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not DEFAULT_NODRIVERS_KERNEL.is_file():
+            self.skipTest("NAMI_NO_DRIVERS=1 base kernel not built locally")
+        xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
+        if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
+            self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
+        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_audio_register_amp" not in ksyms:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
+
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sys39-") as td:
+            out_dir = Path(td)
+            # Step 1: build QcomSoC + NamiPanelS6E3HC2 together
+            s1 = bdk.build_device_kexts(
+                "redfin",
+                out_dir,
+                kernel_path=DEFAULT_NODRIVERS_KERNEL,
+                xnu_build_dir=xnu_build,
+                repo_root=REPO_ROOT,
+                only=["QcomSoC", "NamiPanelS6E3HC2"],
+            )
+            self.assertEqual(s1["schema_version"], 2)
+            self.assertEqual(len(s1["git_sha"]), 40)
+            self.assertFalse(s1["dirty"])
+            e1 = {e["name"]: e for e in s1["kext_entries"]}
+            self.assertEqual(sorted(e1), ["NamiPanelS6E3HC2", "QcomSoC"])
+            qcom_sha = e1["QcomSoC"]["sha256"]
+
+            # Stamp QcomSoC entry with a synthetic earlier commit SHA to verify --only preserves it verbatim
+            mpath = out_dir / "kexts-manifest.json"
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            for ent in mdata["kext_entries"]:
+                if ent["name"] == "QcomSoC":
+                    ent["git_sha"] = "1" * 40
+            mpath.write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
+
+            # Step 2: incremental --only NamiPanelS6E3HC2 into same out_dir must preserve QcomSoC and prelink both
+            s2 = bdk.build_device_kexts(
+                "redfin",
+                out_dir,
+                kernel_path=DEFAULT_NODRIVERS_KERNEL,
+                xnu_build_dir=xnu_build,
+                repo_root=REPO_ROOT,
+                only=["NamiPanelS6E3HC2"],
+            )
+            e2 = {e["name"]: e for e in s2["kext_entries"]}
+            self.assertEqual(sorted(e2), ["NamiPanelS6E3HC2", "QcomSoC"])
+            self.assertEqual(e2["QcomSoC"]["sha256"], qcom_sha)
+            self.assertEqual(e2["QcomSoC"]["git_sha"], "1" * 40)
+            self.assertEqual(e2["NamiPanelS6E3HC2"]["git_sha"], s1["git_sha"])
+            self.assertFalse(e2["NamiPanelS6E3HC2"]["dirty"])
+            self.assertEqual(s2["prelink_check"]["count"], 2)
+
+            # Step 3: layer-audit.py --check --kexts on out_dir must pass with 0 violations and prelink-verified
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "layer-audit.py"),
+                    "--check",
+                    "--kexts",
+                    str(out_dir),
+                    "--kernel",
+                    str(DEFAULT_NODRIVERS_KERNEL),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("prelink-verified", r.stdout)
+            self.assertIn("layer-audit: ok", r.stdout)
 
 
 if __name__ == "__main__":

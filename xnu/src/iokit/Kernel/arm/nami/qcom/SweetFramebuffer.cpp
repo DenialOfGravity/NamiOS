@@ -35,6 +35,7 @@
  * the first swap on (it still reaches the persistent log; panics draw).
  */
 #include "SweetSurface.h"
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOSharedDataQueue.h>
 #ifndef kIOTimeOptionsSweetCritical
 #define kIOTimeOptionsSweetCritical 0

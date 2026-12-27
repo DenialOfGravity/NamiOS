@@ -40,6 +40,7 @@
 #include <sys/proc.h>
 #include <sys/uio.h>
 #include <sys/sysctl.h>
+#include <pexpert/arm64/nami_board.h>
 #include "nami_sysctl.h"
 #include <kern/kalloc.h>
 #include <miscfs/devfs/devfs.h>
@@ -1648,7 +1649,6 @@ extern int sweet_rpmh_tcs_peek(unsigned t, uint32_t *enable, uint32_t *addr, uin
 extern int sweet_rpmh_name(uint32_t address, char *out, unsigned len);
 extern int sweet_rpmh_find(const char *res, uint32_t *address);
 
-#include <pexpert/arm64/nami_board.h>
 #define UDX_OFF_GCC_UFS  0x77000ull     /* GCC + 0x77000 (UFS PHY block, ufs_phy_gdsc at +4) */
 #define UDX_OFF_GCC_REF  0x8c000ull     /* GCC + 0x8c000 (clkref gates) */
 #define UDX_OFF_TLMM_RST 0x5bc000ull    /* TLMM + 0x5bc000, ufs_reset */

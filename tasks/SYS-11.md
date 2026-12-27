@@ -85,6 +85,19 @@ Commit and RAM-boot after each step. Every step leaves a working phone.
    initialisers and `switch` cases: those cannot take a runtime value as they are. Files open on other branches when this
    was written: `sweet_cam.c`, `sweet_venus.c` (SYS-04), `sweet_nfc.c` (SYS-06), `sweet_gpu.c`, `sweet_a6xx.*` (GPU-48, GPU-57).
    Do those after the merges, or agree with their sessions.
+   Build and RAM-boot after every few files, and once more just before `sweet_ufs.c` and `sweet_rpmh.c`.
+6b. **Move the interrupt numbers too** (added 2026-12-27, owner agreed; a gap in the first version of this brief). Do it
+   after the addresses work on the phone.
+   - What: the `*_INTID` defines in `sweet_ufs.c`, `sweet_usb.c`, `sweet_ipa.c`, `sweet_bb.c`, `sweet_icp.c`,
+     `sweet_geniuart.c`, `sweet_sects.c`, `sweet_keys.c`, `sweet_power.c`, `sweet_stall.c` and `SweetFramebuffer.cpp`, plus
+     `gpu_irq_intid` in `sweet_gpu.c` and the `ce_intid[]` list in `sweet_wlan.c`. Check every `sweet_spi_attach()` caller.
+     513 (PMIC) is defined twice, in `sweet_keys.c` and `sweet_power.c`: keep one key.
+   - How: a `[soc.irqs]` table in `device.toml`, next to `[soc.addrs]`, in the same ADT node, read by
+     `nami_soc_irq(ID, &intid)` with the same rules as `nami_soc_pa()`. Store GIC INTIDs (SPI number + 32) everywhere and
+     say so in `device.toml`. Edge or level stays in the driver.
+   - Missing number: the driver polls if it already can, otherwise it logs one line and does not start.
+   - `NAMI_IPI_SGI` stays compiled in; the virtual timer already comes from the ADT.
+   - Check against the phone's Linux device tree with `tools/soc-args.py`, as for the addresses. UFS last.
 7. **Prove it.** Give `gen-board.py` a `--generic` output with no board facts, build that, and boot the Pixel 5 with it.
    Make it the normal build and remove the fallback. An image without the node must stop with a clear panic on the
    early console.
@@ -95,6 +108,8 @@ Commit and RAM-boot after each step. Every step leaves a working phone.
 
 - **Host:** the `--generic` kernel contains no `redfin`, `sm7250` or Pixel 5 framebuffer constant from the generated header;
   `gen-board.py --check`, `test_soc_args.py`, the installer tests and `xnu-diff-audit.py --check` pass.
+- **Host:** no driver holds a fixed interrupt number, and an image whose ADT lacks an address or interrupt that the kernel
+  needs is refused when it is built, with the missing names.
 - **Host:** images from `pa27 mkimage` and from the installer hold the same `/chosen/nami-board`.
 - **verified (driver):** that kernel boots the Pixel 5 with `nami.board.source` = `adt`, 8 CPUs as 6 E + 2 P, and the same
   effective defaults as before.

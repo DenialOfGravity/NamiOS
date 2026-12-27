@@ -1668,3 +1668,27 @@ TEST(texture_in_a_heap_is_laid_out_as_its_own_would_be) {
     CHECK(Texture::inHeap(heap, 0, d, nullptr, &why) == nullptr);
     CHECK(has(why, "not a render target"));
 }
+
+TEST(gpu57_a008_and_l10r_iosurface_fourccs_are_accepted) {
+    auto fgPtr = std::make_unique<FakeGpu>();
+    FakeGpu& fg = *fgPtr;
+    Gpu gpu(std::move(fgPtr));
+    std::string why;
+    fg.addSurface(71, 64, 32, 64, 0x41303038u, 0, 0);   // 'A008', 1 bpp
+    fg.addSurface(72, 64, 32, 256, 0x6c313072u, 0, 0);  // 'l10r', 4 bpp
+    TextureDesc d;
+    d.width = 64;
+    d.height = 32;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    d.format = PixelFormat::kR8Unorm;
+    auto a_r8 = Texture::wrapSurface(gpu, 71, d, &why);
+    CHECK(a_r8 != nullptr);
+    d.format = PixelFormat::kA8Unorm;
+    d.usage = kTextureUsageRead;
+    auto a_a8 = Texture::wrapSurface(gpu, 71, d, &why);
+    CHECK(a_a8 != nullptr);
+    d.format = PixelFormat::kBGR10A2Unorm;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    auto l10 = Texture::wrapSurface(gpu, 72, d, &why);
+    CHECK(l10 != nullptr);
+}

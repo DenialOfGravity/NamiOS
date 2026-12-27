@@ -2304,8 +2304,29 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // consecutive framebuffer-fetching draws in sysmem (caused CC slider striping and dock flicker under both
     // HM_UBWC_RT=1 and HM_UBWC_DISPLAY=1 with HM_FETCH_ORDER=1): keep the full CCU flush + invalidate barrier
     // whenever any colour attachment of the pass is UBWC-compressed.
-    bool ubwcTarget = pass.color0 != nullptr && pass.color0->compressed();
-    for (const ColorAttachment& a : pass.more) ubwcTarget = ubwcTarget || (a.texture != nullptr && a.texture->compressed());
+    // (GPU-57) Per-attachment feedback analysis: compute exact fetched attachments (fbTarget) and written colour
+    // attachments. A read-only attachment fetch (e.g. AegirPoster clouds reading [[color(1)]] R8Unorm while writing
+    // only color(0)) has selfFeedback=false: it needs neither FLUSH_PER_OVERLAP_AND_OVERWRITE nor a barrier from
+    // UBWC compression on an unfetched attachment (color(0)).
+    uint8_t fbReadMask = 0;
+    for (uint32_t i = 0; i < fs.k.numTextureSlots && i < kMaxTextureSlots; i++) {
+        const uint8_t ft = fs.k.textures[i].fbTarget;
+        if (ft != 0 && ft <= kMaxColorOutputs) fbReadMask |= uint8_t(1u << (ft - 1u));
+    }
+    if (fs.fbRead && fbReadMask == 0) fbReadMask = 0xff;
+    uint8_t fbWrittenMask = 0;
+    for (uint32_t i = 0; i < fs.numColorOutputs && i < kMaxColorOutputs; i++) {
+        if (fs.colorRegid[i] == kRegidNone || attachmentOf(pass, i).texture == nullptr) continue;
+        const ColorBlend& b = i == 0 ? program.blend : program.moreBlend[i - 1];
+        if (b.writeMask != 0) fbWrittenMask |= uint8_t(1u << i);
+    }
+    const bool selfFeedback = (fbReadMask & fbWrittenMask) != 0;
+    bool ubwcTarget = false;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (((fbReadMask >> i) & 1u) == 0) continue;
+        const Texture* at = attachmentOf(pass, i).texture;
+        if (at != nullptr && at->compressed()) ubwcTarget = true;
+    }
     const bool sysOrdered = fs.fbRead && o.fbReadOrdered && gmem == nullptr && fetchOrderModeEnv() > 0 && !ubwcTarget;
     const bool ordered = (fs.fbRead && o.fbReadOrdered && gmem != nullptr) || sysOrdered;
     const bool barrier = fs.fbRead && o.fbReadBarrier && !skipFbBarrier && (!ordered || !afterFetch);
@@ -2957,10 +2978,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const uint32_t rk[GroupKeys::kRastWords] = {
             grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0, halfWidth, RECTANGULAR, bias),
             bias ? fui(draw.depthBias.slope) : 0u, bias ? fui(draw.depthBias.constant) : 0u, bias ? fui(draw.depthBias.clamp) : 0u,
-            ordered && gmem == nullptr   // (ws-hm-sbar) HM_FETCH_ORDER in sysmem
+            ordered && gmem == nullptr && selfFeedback   // (ws-hm-sbar / GPU-57) HM_FETCH_ORDER in sysmem (self-feedback only)
                 ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
-            : ordered ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
-            : sysmemFetchFlush(fs.fbRead != 0 && gmem == nullptr, pass, draw.primitive)
+            : ordered && selfFeedback ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
+            : (selfFeedback && sysmemFetchFlush(fs.fbRead != 0 && gmem == nullptr, pass, draw.primitive))
                 ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
                 : grasScCntlSysmem(),
             draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u,

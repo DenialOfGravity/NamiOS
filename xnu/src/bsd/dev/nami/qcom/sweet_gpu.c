@@ -763,8 +763,11 @@ sweet_gpu_level_cap(unsigned max_lvl)
  * 0 again: back to sweetgpufreq's level (capped as 0964 says).
  */
 static int dcvs_floor_mhz = 275, dcvs_boost_ms = 250;  /* PWR-02: floor 275 MHz by default (touch/SwapEnd boost to 625); PWR-27: 250 ms, was 1000: flowing frames renew it, the rest was an idle tail at 625 */
+static int dcvs_adapt = 1;                             /* GPU-57: workload-adaptive DCVS (wake from 500 ms idle on submit, scale on job duration & dual-ring contention) */
 static volatile uint64_t dcvs_boost_until;
 static bool dcvs_thread_up;
+static bool dcvs_asleep_idle, dcvs_submit_wake, dcvs_contention;
+static uint64_t dcvs_max_job_ticks, dcvs_inflight_since;
 static int dcvs_chan;
 static uint64_t dcvs_cp_busy;           /* fallback source: CP stamp ticks of the submits summed (gpu_stats_locked) */
 static int gpu_mhz_now;
@@ -917,11 +920,21 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		uint64_t now = mach_absolute_time(), busy = a6_busy_counter(), cp = dcvs_cp_busy, ns = 0;
 		SWEET_WHERE(SWEET_STALL_GPU, "dcvs:policy");
 		uint32_t nl = a6_nlevels(), cur = gpu.perf_level >= 1 && gpu.perf_level <= nl ? gpu.perf_level : nl;
+		bool submit_wake = dcvs_submit_wake;
+		bool cont = dcvs_contention;
+		uint64_t job_ticks = dcvs_max_job_ticks;
+		dcvs_submit_wake = false;
+		dcvs_contention = false;
+		dcvs_max_job_ticks = 0;
 		asleep_idle = false;
-		if (last_abs == 0) {
+		dcvs_asleep_idle = false;
+		if (last_abs == 0 || (dcvs_adapt && submit_wake && !cont && job_ticks == 0 && !(now < dcvs_boost_until))) {
 			last_abs = now;
 			last_busy = busy;
 			last_cp = cp;
+			if (submit_wake) {
+				idle_ms = 0;
+			}
 			lck_mtx_unlock(&sweet_gpu_lock);
 			goto sleep;
 		}
@@ -930,6 +943,14 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		last_abs = now;
 		last_busy = busy;
 		last_cp = cp;
+		if (dcvs_adapt && submit_wake) {
+			/* Woke from 500 ms idle sleep on a fresh submit with boost/contention: don't dilute busy % over prior sleep. */
+			db = 0;
+			dc = 0;
+			ns = 0;
+			ticks = 1;
+			idle_ms = 0;
+		}
 		/* the GMU counter: no count for 2 s while the CP stamps show work: the stamps instead (logged once) */
 		if (!use_cp && db == 0 && dc != 0 && ++stuck >= 125) {
 			use_cp = true;
@@ -971,8 +992,22 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 				    disp_off_pin ? "off" : "on", floor, top, a6_level_khz(top) / 1000);
 			}
 		}
+		bool gpu_active = !a6_all_fences_done(&gpu);
+		uint64_t inflight_ms = 0;
+		if (gpu_active) {
+			if (dcvs_inflight_since == 0) {
+				dcvs_inflight_since = now;
+			} else if (now > dcvs_inflight_since) {
+				uint64_t ins = 0;
+				absolutetime_to_nanoseconds(now - dcvs_inflight_since, &ins);
+				inflight_ms = ins / NSEC_PER_MSEC;
+			}
+		} else {
+			dcvs_inflight_since = 0;
+		}
+		uint64_t job_us = (job_ticks * 10u) / 192u;
 		busy_ms = pct >= 95 ? busy_ms + win_ms : 0;
-		idle_ms = pct < 3 ? idle_ms + win_ms : 0;
+		idle_ms = (pct < 3 && !gpu_active) ? idle_ms + win_ms : 0;
 		uint64_t need = (uint64_t)a6_level_khz(cur) * pct / 50 * 11 / 10;
 		uint32_t want = floor;
 		while (want < top && a6_level_khz(want) < need) {
@@ -984,9 +1019,15 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		boosting = boost;
 		uint32_t lvl = cur;
-		if (boost || pct > 85 || busy_ms >= 50) {
+		if (boost || pct > 85 || busy_ms >= 50 ||
+		    (dcvs_adapt && !disp_off_pin && (job_us >= 9000 || inflight_ms >= 8))) {
 			lvl = top;
 			quiet = 0;
+			idle_ms = 0;
+		} else if (dcvs_adapt && !disp_off_pin && (job_us >= 5500 || cont) && cur < top) {
+			lvl = want > cur + 1 ? want : cur + 1;
+			quiet = 0;
+			idle_ms = 0;
 		} else if (want > cur) {
 			lvl = want;
 			quiet = 0;
@@ -999,6 +1040,10 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 				quiet = 0;
 			}
 		} else {
+			quiet = 0;
+		}
+		if (dcvs_adapt && !disp_off_pin && gpu_active && lvl < cur) {
+			lvl = cur;
 			quiet = 0;
 		}
 		if (lvl > top) {
@@ -1018,7 +1063,8 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		/* GPU-36: when awake with floor >= top == cur, DCVS is a no-op; sleep 500 ms instead of 16 ms to avoid 62.5 Hz sweet_gpu_lock grabs */
 		bool pinned_top = (!sweet_display_off && floor >= top && gpu.perf_level == top);
 		asleep_idle = pinned_top || (((sweet_display_off && (sweet_pm_idle_flags & 1u)) || (sweet_wake_opt & 8u)) && !boost &&
-		    lvl == floor && idle_ms >= 160);
+		    !gpu_active && lvl == floor && idle_ms >= 160);
+		dcvs_asleep_idle = asleep_idle && !pinned_top;
 		gpu_mhz_now = (int)(a6_level_khz(gpu.perf_level) / 1000);
 		if (!gpu_slumbering && gpu.preempt_ready) {
 			a6_preempt_kick(&gpu);
@@ -1178,6 +1224,8 @@ sysctl_sweet_gpu_dcvs_boost_ms SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, dcvs_boost_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_gpu_dcvs_boost_ms, "I", "SWEET GPU: DCVS touch/SwapEnd boost at the top, ms (0 none)");
+SYSCTL_INT(_nami_gpu, OID_AUTO, dcvs_adapt, CTLFLAG_RW | CTLFLAG_LOCKED, &dcvs_adapt, 0,
+    "SWEET GPU: GPU-57 workload-adaptive DCVS (1=wake on submit from idle + scale on job duration/contention, 0=legacy)");
 
 static int
 sysctl_sweet_gpu_off_level SYSCTL_HANDLER_ARGS
@@ -1404,6 +1452,9 @@ gpu_stats_locked(void)
 			gstat_n++;
 			gstat_busy += t;
 			dcvs_cp_busy += t;      /* 1036: DCVS fallback source */
+			if (t > dcvs_max_job_ticks) {
+				dcvs_max_job_ticks = t;
+			}
 			if (t > gstat_longest) {
 				gstat_longest = t;
 			}
@@ -3799,6 +3850,16 @@ SYSCTL_INT(_nami_gpu, OID_AUTO, bg_gpu_calm_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sw
 static int sweet_bg_gpu_swipe_ms = 1500;
 SYSCTL_INT(_nami_gpu, OID_AUTO, bg_gpu_swipe_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_bg_gpu_swipe_ms, 0,
     "SWEET GPU: GPU-42 ms after a finger last moved that still count as a swipe");
+/*
+ * GPU-57: Poster extensions (AegirPoster, MercuryPosterExtension, etc.) are interactive foreground 3D renderers in
+ * PosterBoard's wallpaper customizer. With hardware dual-ring preemption (a6_preempt_mode >= 2) protecting backboardd
+ * on Ring 0, holding posters for 200-500 ms freezes interactive 3D wallpapers at ~5 fps. Default 0 keeps own-fence
+ * depth-1 + yield-to-active-bb-frame (yield & 1) for posters while WidgetRenderer keeps full 200-500 ms pacing.
+ * Set -1 for legacy poster throttling.
+ */
+static int sweet_bg_poster_pace_ms = 0;
+SYSCTL_INT(_nami_gpu, OID_AUTO, bg_poster_pace_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_bg_poster_pace_ms, 0,
+    "SWEET GPU: GPU-57 min ms between poster submits with preempt>=2 (0=yield+depth1 only, -1=legacy bg_gpu_pace_ms+defer)");
 extern volatile uint32_t sweet_hid_touch_down;  /* GPU-24: iokit/Kernel/arm/hid/SweetHID.cpp */
 extern volatile uint64_t sweet_hid_swipe_abs;   /* GPU-42: same file */
 
@@ -3832,8 +3893,13 @@ sweet_gpu_bg_slot(int pid)
 	char name[33];
 	proc_selfname(name, sizeof(name));
 	bg_pid[slot].pid = pid;
-	bg_pid[slot].bg = (strnstr(name, "Poster", sizeof(name)) != NULL ||
-	    strncmp(name, "WidgetRenderer", 14) == 0) ? 1 : 0;
+	if (strncmp(name, "WidgetRenderer", 14) == 0) {
+		bg_pid[slot].bg = 2;
+	} else if (strnstr(name, "Poster", sizeof(name)) != NULL) {
+		bg_pid[slot].bg = 1;
+	} else {
+		bg_pid[slot].bg = 0;
+	}
 	bg_pid[slot].last_abs = 0;
 	return (int)slot;
 }
@@ -3966,16 +4032,18 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		uint64_t now_bb = mach_absolute_time();
 		bb_prev_submit_abs = bb_last_submit_abs;
 		bb_last_submit_abs = now_bb;
-	} else if (sweet_bg_gpu_pace_ms > 0 && !(gf & 2u)) {    /* GPU-07 / GPU-22 */
+	} else if (sweet_bg_gpu_pace_ms > 0 && !(gf & 2u)) {    /* GPU-07 / GPU-22 / GPU-57 */
 		lck_mtx_lock(&sweet_gpu_lock);
 		int bs = sweet_gpu_bg_slot(pid);
-		bool is_bg = bg_pid[bs].bg != 0;
+		int8_t bg_kind = bg_pid[bs].bg;
 		uint64_t last = bg_pid[bs].last_abs;
 		lck_mtx_unlock(&sweet_gpu_lock);
-		if (is_bg) {
+		if (bg_kind != 0) {
+			bool poster_fast = (bg_kind == 1 && sweet_bg_poster_pace_ms >= 0 &&
+			    a6_preempt_mode >= 2 && gpu.preempt_ready && gpu_irq_on);
 			uint64_t now = mach_absolute_time(), active, anim_gap, pace, cap;
-			uint64_t pace_ms = (uint64_t)sweet_bg_gpu_pace_ms;
-			if (!sweet_gpu_swiping()) {
+			uint64_t pace_ms = poster_fast ? (uint64_t)sweet_bg_poster_pace_ms : (uint64_t)sweet_bg_gpu_pace_ms;
+			if (!poster_fast && !sweet_gpu_swiping()) {
 				pace_ms = MIN(pace_ms, (uint64_t)sweet_bg_gpu_calm_ms);
 			}
 			uint64_t cap_ms = pace_ms > 500u ? 500u : pace_ms;
@@ -3992,7 +4060,7 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 					sweet_gpu_fence_wait_soft(own, 50);
 				}
 				uint64_t t = mach_absolute_time();
-				if (last != 0 && t - last < pace) {
+				if (pace_ms > 0 && last != 0 && t - last < pace) {
 					uint64_t w = pace - (t - last);
 					if (w > cap) {
 						w = cap;
@@ -4003,9 +4071,8 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 					thread_block(THREAD_CONTINUE_NULL);
 				}
 				/* GPU-25: while a finger is down or backboardd is actively animating (<45 ms gap),
-				 * hold background poster/widget submits (up to 500 ms total) so 18-90 ms Ring-1 IBs
-				 * cannot stall backboardd preemption mid-flick/drag. */
-				if (sweet_bg_gpu_yield & 2) {
+				 * hold background widget (or legacy poster) submits (up to 500 ms total). */
+				if (!poster_fast && (sweet_bg_gpu_yield & 2)) {
 					uint64_t quiet, step, defer_cap, end_dl;
 					nanoseconds_to_absolutetime(80 * NSEC_PER_MSEC, &quiet);
 					nanoseconds_to_absolutetime(40 * NSEC_PER_MSEC, &step);
@@ -4119,6 +4186,32 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		pid_fence[slot].seq = ++pid_fence_seq;
 		if ((gf & 1u)) {
 			present_disp_fences[present_disp_idx++ & 3] = fence;
+		}
+		if (dcvs_adapt && (dcvs_on & 1) && !sweet_display_off) {
+			bool wake_dcvs = false;
+			if (dcvs_inflight_since == 0) {
+				dcvs_inflight_since = mach_absolute_time();
+			}
+			if (dcvs_asleep_idle) {
+				dcvs_asleep_idle = false;
+				dcvs_submit_wake = true;
+				wake_dcvs = true;
+			}
+			uint32_t nl = a6_nlevels();
+			uint32_t top = gpu_tcap && gpu_tcap < nl ? gpu_tcap : nl;
+			if (gpu.perf_level < top) {
+				unsigned other = ring ^ 1u;
+				bool other_busy = gpu.rb[other].fence != 0 && !a6_fence_done(&gpu, gpu.rb[other].fence);
+				uint32_t prev_same = pid_fence[slot].prev;
+				bool same_busy = prev_same != 0 && !a6_fence_done(&gpu, prev_same);
+				if (other_busy || same_busy) {
+					dcvs_contention = true;
+					wake_dcvs = true;
+				}
+			}
+			if (wake_dcvs) {
+				thread_wakeup((event_t)&dcvs_chan);
+			}
 		}
 	}
 	lck_mtx_unlock(&sweet_gpu_lock);

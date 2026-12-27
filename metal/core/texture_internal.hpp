@@ -25,7 +25,7 @@ extern std::mutex gIdLock;
 extern std::unordered_map<uint64_t, std::weak_ptr<Texture>> gTextures;
 uint64_t decodedCopyCacheBudgetBytes();
 int xrMode();
-std::shared_ptr<Texture> takeYcCopyFromPool(const Gpu& gpu, PixelFormat fmt, uint32_t w, uint32_t h);
+std::shared_ptr<Texture> takeYcCopyFromPool(const Gpu& gpu, PixelFormat fmt, uint32_t w, uint32_t h, bool compressed = false);
 uint64_t purgeYcCopyPool(uint64_t maxBytes);
 void forgetYcCopyPool(const Gpu* gpu);
 

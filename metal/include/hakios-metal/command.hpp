@@ -767,6 +767,7 @@ private:
             render::DrawCache cache;   // (ws-hm-drawcpu)
             render::GroupKeys groups;   // (redfin hm-perf) HM_GROUP_SKIP
             bool lastFetched = false;
+            uint8_t fbDirtyColor = 0;   // (GPU-57)
             uint32_t area[4] = {~0u, ~0u, 0, 0};   // (GPU-16) pre-draw GMEM tracking for HM_DEADFILL rollback
             uint32_t written = 0, read = 0, fetches = 0;
             std::vector<uint8_t> key;
@@ -774,6 +775,7 @@ private:
         render::GroupKeys groups;   // (redfin hm-perf) HM_GROUP_SKIP: the register groups the pass's last draw wrote (render::GroupKeys)
         render::DrawCache cache;   // (ws-hm-drawcpu) HM_DRAW_SKIP: what the pass's last draw left loaded (render::DrawCache)
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
+        uint8_t fbDirtyColor = 0;   // (GPU-57) colour attachments written since the last sysmem fbRead barrier
         // (GPU-35) HM_FETCH_ORDER=3: dirty screen rects written since the last sysmem fbRead barrier (padded to UBWC granule)
         bool fetchDirtyFull = true;
         uint32_t fetchDirtyCount = 0;

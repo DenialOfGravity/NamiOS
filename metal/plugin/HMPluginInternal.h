@@ -934,6 +934,8 @@ int
 hm_wb_sync(void);
 int
 hm_xr10_on(void);
+int
+hm_xr_ext_on(void);
 BOOL
 hm_xr10_allow_cametallayer(void);
 int

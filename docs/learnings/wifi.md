@@ -43,3 +43,7 @@ Evidence: Pixel 5 wlan.ko disassembly (~/redfin27-work/re/wlan-ko/ANALYSIS.md) +
 ### L10 · 2026-12-26 16:47 · SYS-10/antigravity · r27-sys10-1 (5BE4EE67) · observed
 xnu/src/bsd/dev/flame_wlan.c and flame_sta.c are live on iOS 27.3 despite their legacy ios-flame filenames: in-kernel sweet_wlan.c calls flame_wlan_kern_{hello,bss_begin,bss,scan_done,join_done,left,link,rssi,rx} directly to feed en0 and redwood_apple80211.c, so they must be renamed rather than deleted during namespace cleanups.
 Evidence: xnu/src/bsd/dev/sweet_wlan.c:57-66,5309-5342; verified en0 active (192.168.1.90) on r27-sys10-1
+
+### L11 · 2026-12-27 20:55 · PWR-24/claude · r27-sys35-1 (5DF10C8E) · observed
+WMI_HW_DATA_FILTER bits 1 and 2 (nami.net.wlan_sleep_filter 3 or 7) do stop mDNS, IGMP and UDP-broadcast frames from ending AP sleep on WCN3990, while broadcast ARP requests and ICMPv6 neighbour discovery still get through and are then the largest remaining wake kinds. The beacon bit (4) reduces but does not remove management-frame wakes (m/b/0008). On a quiet home network the Wi-Fi wakes cost little: the phone was asleep 98-99 % of the window with every value, each wake lasting some 20-40 ms, so compare wakes per hour, not the asleep share.
+Evidence: sleep-ab.py runs pwr24-filter-1 (r27-sys34-1, 8x30 s) and pwr24-filter-2 (r27-sys35-1, 8x60 s): mDNS+IGMP+UDP broadcast wakes 42 in 6 min with filter 0, 1 in 6 min with 3 or 7; run 2 wakes per 60 s: 0 = 18,18,26,14, 7 = 10,7

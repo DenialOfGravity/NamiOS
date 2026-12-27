@@ -112,13 +112,13 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
     prelinking against `NAMI_NO_DRIVERS=1` (`NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu <ref>`
     builds a separate driverless kernel without clobbering full-driver `xnu-slot-0`; pack with `MKIMAGE_KEXTS=DIR pa27 mkimage ...`).
 
-Enforced automatically: `tools/hooks/agent-check.py` runs `python3 tools/layer-audit.py --check --source-only` (and
-`check-nami-abi.py --check` / `build-device-kexts.py --check-sync` once added to hooks) on Stop whenever `xnu/src/`
-changes, and `tools/hooks/pre-merge-commit` runs the full `python3 tools/layer-audit.py --check` (`hw`, `call`, `kpi`,
-about 1 s against the newest full-driver `xnu` build) before any merge into `main` touching `xnu/src/`. Run
-`layer-audit.py --check`, `check-nami-abi.py --check`, and `pa27 kexts --check-sync` yourself after a kernel build to
-catch violations early. `layer-audit.py` fails only on uses not in `tools/layer-audit.allow`; if one has to stay, for
-example in a hot path, add its line with a "# why".
+Enforced automatically: `tools/hooks/agent-check.py` runs `layer-audit.py --check --source-only`,
+`check-nami-abi.py --check`, and `build-device-kexts.py --device redfin --check-sync` on Stop whenever `xnu/src/` or
+`devices/*/kexts.toml` changes, and `tools/hooks/pre-merge-commit` runs the full `layer-audit.py --check` (`hw`,
+`call`, `kpi`, about 1 s against the newest full-driver `xnu` build), `check-nami-abi.py --check`, and
+`build-device-kexts.py --device redfin --check-sync` before any merge into `main`. Run them yourself after a kernel
+build to catch violations early. `layer-audit.py` fails only on uses not in `tools/layer-audit.allow`; if one has to
+stay, for example in a hot path, add its line with a "# why".
 
 **Old names that are still right — and how to retire them gradually** (owner, 2026-12-27; do not copy old names into
 new code, and do not launch unrelated repo-wide renames inside feature branches):

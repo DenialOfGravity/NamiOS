@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | PWR-24/claude |
 | Branch | `task/PWR-24` (worktree `~/wt27/PWR-24`) |
 | Priority | tier 2 of 4 |
@@ -95,3 +95,5 @@ phone (the owner cannot get a call right now).
 
 ## Result log
 - 2026-12-27 20:31 PWR-24/claude [r27-sys35-1 (5DF10C8E)]: read wifi L5-L10, power L7/L17/L20, tooling L43. Run 1 of sleep-ab on r27-sys34-1 (049A751A, 17 kexts), order 07300370, 30 s windows, mask 31, all 8 windows slept 98-99 %, filter err 0: Wi-Fi wakes per window 0 = 2,2,6,9; 3 = 5,5; 7 = 4,5. Level overall; with 0 the wakes include mDNS/IGMP/broadcast (12 of 19), with 3/7 mostly neighbour solicitations to us. verified (driver). Earlier windows 20:13-20:18 void (phone used at 20:13, ssh traffic). next: run 2 (order 70300730, 60 s windows) when SYS-35 releases the phone, then default
+- 2026-12-27 20:55 PWR-24/claude [r27-sys35-1 (5DF10C8E)]: run 2 done on r27-sys35-1 (5DF10C8E, full-driver kernel, so not pooled with run 1), order 70300730, 60 s windows, mask 31, all slept 98-99 %, filter err 0. Wi-Fi wakes per window: 0 = 18,18,26,14 (1140/h); 3 = 5,27 (960/h); 7 = 10,7 (510/h). Run 1 (30 s, r27-sys34-1): 0 = 2,2,6,9 (570/h); 3 = 5,5 (600/h); 7 = 4,5 (540/h). mDNS/IGMP/UDP-broadcast wakes: 42 with 0, 1 with 3 or 7 (6 min each); management-frame wakes 9 with 3, 3 with 7 (3 min each). Packets per window run 1: 0 = 12,12,279,27; 3 = 44,14; 7 = 18,234; run 2: 0 = 115,38,60,244; 3 = 166,226; 7 = 220,19. Decision: default stays 7 (already on main, no kernel change); time asleep barely differs. verified (driver). next: 60 s sleep with ping and rejoin check at 7, then close
+- 2026-12-27 21:08 PWR-24/claude [r27-sys35-1 (5DF10C8E)]: done, nothing to merge (task/PWR-24 has no commits of its own): the default stays 7, already on main and running on r27-sys35-1 (5DF10C8E). verified (userland) at 7: 55 of 55 pings to the Wi-Fi address answered during system sleep (30 more sleeps, 12 ended by ICMP), en0 stayed active, no disassociate/rejoin in klog, broadcast ARP still arrives (20 wakes), then nettest HTTP 200 with en0 as default route and its packet counters rising. Not done: the optional unplugged night (owner). Left on the phone: nothing, both keys back at 7 and 31, 0 err

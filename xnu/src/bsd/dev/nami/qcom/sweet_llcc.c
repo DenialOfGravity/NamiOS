@@ -26,13 +26,12 @@
 #include <kern/clock.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include "sweet_a6xx.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
-#define LLCC_BASE               0x09200000ULL
 #define LLCC_BANK_STRIDE        0x80000ULL
-#define LLCC_BCAST              0x09600000ULL
 #define LLCC_BCAST_SIZE         0x50000ULL
 #define LLCC_ACT_CTRL(n)        (0x1000ULL * (n))
 #define LLCC_STATUS(n)          (4 + 0x1000ULL * (n))
@@ -44,8 +43,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define LLCC_OP_DEACTIVATE      2u
 #define LLCC_ST_ACTIVE          1u
 #define LLCC_ST_DEACTIVE        2u
-#include <pexpert/arm64/nami_board_gen.h>
-#define GPU_GBIF_SCACHE_CNTL1   (NAMI_SOC_GPU + 4 * 0x3c02)
+#define GPU_GBIF_SCACHE_OFF     (4ULL * 0x3c02ULL)
 
 static const struct { uint32_t sid, kb, prio, fixed, bonus, res; } llcc_gpu_slices[] = {
 	{ 11, 256, 1, 1, 0xfff, 0 },    /* GPUHTW */
@@ -67,8 +65,14 @@ static bool
 llcc_map(void)
 {
 	if (llcc_va == 0) {
-		llcc_va = ml_io_map((vm_offset_t)LLCC_BASE, (vm_size_t)(2 * LLCC_BANK_STRIDE));
-		llcc_bva = ml_io_map((vm_offset_t)LLCC_BCAST, (vm_size_t)LLCC_BCAST_SIZE);
+		uint64_t llcc_pa = 0, bcast_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_LLCC, &llcc_pa) ||
+		    !nami_soc_pa(NAMI_PA_LLCC_BCAST, &bcast_pa)) {
+			printf("SWEET LLCC: missing llcc board address, skipping\n");
+			return false;
+		}
+		llcc_va = ml_io_map((vm_offset_t)llcc_pa, (vm_size_t)(2 * LLCC_BANK_STRIDE));
+		llcc_bva = ml_io_map((vm_offset_t)bcast_pa, (vm_size_t)LLCC_BCAST_SIZE);
 		if (llcc_va != 0) {
 			llcc_banks = llcc_rd(llcc_va, LLCC_COMMON_STATUS0) >> 28;
 			if (llcc_banks == 0 || llcc_banks > 2) {
@@ -132,11 +136,17 @@ void sweet_llcc_gpu_program(uint64_t cb);
 void
 sweet_llcc_gpu_program(uint64_t cb)
 {
+	uint64_t gpu_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_GPU, &gpu_pa)) {
+		printf("SWEET LLCC: missing gpu board address, skipping\n");
+		return;
+	}
+	uint64_t gbif_pa = gpu_pa + GPU_GBIF_SCACHE_OFF;
 	if (sweet_gpu_llcc < 0) {
 		sweet_gpu_llcc = sweet_ui90_on(16);
 	}
 	if (!llcc_saved) {
-		llcc_gbif0 = a6_rd(GPU_GBIF_SCACHE_CNTL1);
+		llcc_gbif0 = a6_rd(gbif_pa);
 		llcc_mair0 = a6_rd(cb + 0x38);
 		llcc_saved = true;
 	}
@@ -144,13 +154,13 @@ sweet_llcc_gpu_program(uint64_t cb)
 		llcc_slices(true);
 		uint32_t s = LLCC_GPU_SCID & 0x1f;
 		uint32_t v = s | (s << 5) | (s << 10) | (s << 15) | (s << 20);
-		a6_wr(GPU_GBIF_SCACHE_CNTL1, (a6_rd(GPU_GBIF_SCACHE_CNTL1) & ~0x1ffffffu) | v);
+		a6_wr(gbif_pa, (a6_rd(gbif_pa) & ~0x1ffffffu) | v);
 		a6_wr(cb + 0x38, (a6_rd(cb + 0x38) & ~0xff0000u) | 0xf40000u);
 		a6_map_attridx = 2;
 	} else {
 		a6_map_attridx = 0;
 		if (llcc_saved) {
-			a6_wr(GPU_GBIF_SCACHE_CNTL1, llcc_gbif0);
+			a6_wr(gbif_pa, llcc_gbif0);
 		}
 		llcc_slices(false);
 	}
@@ -161,7 +171,9 @@ int sweet_llcc_info(char *buf, size_t len);
 int
 sweet_llcc_info(char *buf, size_t len)
 {
+	uint64_t gpu_pa = 0;
+	uint32_t gbif_now = nami_soc_pa(NAMI_PA_GPU, &gpu_pa) ? a6_rd(gpu_pa + GPU_GBIF_SCACHE_OFF) : 0;
 	return snprintf(buf, len, "llcc %d: slices %s (status %x %x, %u banks), GBIF_SCACHE_CNTL1 %x (was %x), MAIR0 was %x, "
 	           "map attr %d, programmed %u times", sweet_gpu_llcc, llcc_slices_on ? "on" : "off", llcc_status[0], llcc_status[1],
-	           llcc_banks, a6_rd(GPU_GBIF_SCACHE_CNTL1), llcc_gbif0, llcc_mair0, a6_map_attridx, llcc_programs);
+	           llcc_banks, gbif_now, llcc_gbif0, llcc_mair0, a6_map_attridx, llcc_programs);
 }

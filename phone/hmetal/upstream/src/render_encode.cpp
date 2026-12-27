@@ -2418,7 +2418,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         uint32_t flagMrts = 0;
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
         const uint32_t flagDepth = pass.depth != nullptr && pass.depth->depthFlags() ? A6XX_RB_RENDER_CNTL_FLAG_DEPTH : 0u;   // (GPU-46)
-        reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts) | flagDepth);
+        const uint32_t cntl = o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts) | flagDepth;
+        // (GPU-50 B34) On A620 (hasCpRegWrite), draw bodies replay in both BINNING_PASS and tile RENDERING_PASS:
+        // guard the non-binning RB_RENDER_CNTL write on GMEM|SYSMEM and emit via CP_REG_WRITE(TRACK_RENDER_CNTL)
+        // matching Turnip tu6_emit_render_cntl (tu_cmd_buffer.cc:633-693).
+        if (gmem != nullptr && chip().hasCpRegWrite) {
+            const uint32_t cond[2] = {CP_COND_REG_EXEC_0_MODE_RENDER_MODE | CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM, 4u};
+            stream.packet(CP_COND_REG_EXEC, cond, 2);
+            const uint32_t rw[3] = {CP_REG_WRITE_0_TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, cntl};
+            stream.packet(CP_REG_WRITE, rw, 3);
+        } else {
+            reg(stream, REG_A6XX_RB_RENDER_CNTL, cntl);
+        }
     }
     // 8. LRZ (GPU-39: hardware LRZ for A620 GMEM depth+clear passes matching Turnip tu_lrz.cc:760-932;
     // otherwise off as before with zeroed LRZ buffer registers)
@@ -2455,7 +2466,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         if (lrz->valid && !tempDisable && drawDir != 0) {
             const bool lrzWrite = draw.depth.write && !fs.hasKill && blendMask == 0 && !stencilOn;
-            const uint32_t cntl = A6XX_GRAS_LRZ_CNTL_ENABLE | A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE |
+            // (GPU-50 B29) Turnip tu_lrz.cc:750: Z_TEST_ENABLE tracks z_write_enable (draw.depth.write), not unconditional
+            const uint32_t cntl = A6XX_GRAS_LRZ_CNTL_ENABLE |
+                                  (draw.depth.write ? A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE : 0u) |
                                   (lrzWrite ? A6XX_GRAS_LRZ_CNTL_LRZ_WRITE : 0u) |
                                   (drawDir == 2 ? A6XX_GRAS_LRZ_CNTL_GREATER : 0u);
             reg(stream, REG_A6XX_GRAS_LRZ_CNTL, cntl);
@@ -3050,9 +3063,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (redfin hm-perf) HM_GROUP_SKIP: by the words themselves (cheap to make; writing them through the deduplication is not)
         const StencilFace &stf = st.front, &stb = st.back;
         const bool stencilWrites = stencilOn && (stf.writeMask != 0 || stb.writeMask != 0);
-        // (GPU-44: alpha to coverage can behave like a discard; a stage that writes memory writes it for a hidden fragment
-        // too unless it says [[early_fragment_tests]], which goes before everything: tu6_build_depth_plane_z_mode)
-        const bool a2c = program.alphaToCoverage && program.samples > 1;
+        // (GPU-44 / GPU-50 B34: alpha to coverage/one depend on actual pass sample count, not program.samples under HM_MSAA_FALLBACK)
+        const bool a2c = program.alphaToCoverage && samples > 1;
         const a6xx_ztest_mode zmode = (pass.depth == nullptr && pass.stencil == nullptr) || (fs.pad2[0] == Stage::kZEarly && (depthOn || stencilOn)) ? A6XX_EARLY_Z
                                       : (!depthOn && !stencilOn) || ((fs.hasKill || a2c) && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone ||
                                               fs.pad2[0] == Stage::kZLate
@@ -3069,7 +3081,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                                  (a2c ? A6XX_SP_BLEND_CNTL_ALPHA_TO_COVERAGE : 0u);
         const uint32_t rbBlend = rbBlendCntl(true) | A6XX_RB_BLEND_CNTL_ENABLE_BLEND(blendMask) | (dual ? A6XX_RB_BLEND_CNTL_DUAL_COLOR_IN_ENABLE : 0u) |
                                  (a2c ? A6XX_RB_BLEND_CNTL_ALPHA_TO_COVERAGE : 0u) |
-                                 (program.alphaToOne && program.samples > 1 ? A6XX_RB_BLEND_CNTL_ALPHA_TO_ONE : 0u);
+                                 (program.alphaToOne && samples > 1 ? A6XX_RB_BLEND_CNTL_ALPHA_TO_ONE : 0u);
         bz[nbz++] = spBlend;
         bz[nbz++] = rbBlend;
         bz[nbz++] = numRt;
@@ -3723,7 +3735,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
               0, 0});
     };
     if (hasLrz) {
-        // (GPU-39) Turnip tu6_clear_lrz for A620 gen1: 2D CP_BLIT clear of LRZ buffer as Z16_UNORM (R2D_FLOAT32)
+        // (GPU-39 / GPU-50 B29) Turnip tu6_clear_lrz: LRZ writes go through UCHE, so flush UCHE before clearing LRZ via
+        // 2D CP_BLIT (CCU) so dirty UCHE evictions cannot overwrite the cleared LRZ buffer.
+        eventTimestamp(stream, CACHE_FLUSH_TS, table + kTableClearFlushAt, kClearFlushValue, false);
+        stream.waitForIdle();
         const uint32_t blit = rb2dBlitCntlClear(FMT6_16_UNORM, R2D_FLOAT32);
         reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
         reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
@@ -3821,11 +3836,19 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         command1(stream, CP_SET_MODE, 1);
         stream.waitForIdle();
         reg(stream, REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_RENDER_MODE(BINNING_PASS));
+        // (GPU-50 B29) Turnip tu_cmd_buffer.cc:2208-2216: do NOT set FORCE_LRZ_WRITE_DIS in BINNING_PASS so A620
+        // (!hasLrzFeedback) populates LRZ during binning (FORCE_LRZ_WRITE_DIS stays set in tile RENDERING_PASS).
         const uint32_t binning = binControl(BINNING_PASS, BUFFERS_IN_GMEM, lrzFeedback ? LRZ_FEEDBACK_EARLY_LRZ_LATE_Z : LRZ_FEEDBACK_NONE,
-                                            plan.binW, plan.binH) | (lrzFeedback ? 0u : A6XX_GRAS_BIN_CONTROL_FORCE_LRZ_WRITE_DIS);
+                                            plan.binW, plan.binH);
         reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binning);
         reg(stream, REG_A6XX_RB_BIN_CONTROL, binning);
         reg(stream, REG_A6XX_RB_BIN_CONTROL2, A6XX_RB_BIN_CONTROL2_BINW(plan.binW) | A6XX_RB_BIN_CONTROL2_BINH(plan.binH));
+        // (GPU-50 B34) Turnip tu6_emit_render_cntl(binning=true) for chips with hasCpRegWrite (A620 gen1)
+        if (chip().hasCpRegWrite) {
+            const uint32_t rw[3] = {CP_REG_WRITE_0_TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL,
+                                    rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_BINNING};
+            stream.packet(CP_REG_WRITE, rw, 3);
+        }
         reg(stream, REG_A6XX_VSC_BIN_SIZE, vscBinSize(plan.binW, plan.binH));
         reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
         reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(plan.cols, plan.rows));

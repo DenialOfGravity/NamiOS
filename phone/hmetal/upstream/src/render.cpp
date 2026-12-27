@@ -113,6 +113,7 @@ static bool dedupKeeps(uint32_t opcode) {
     case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
     case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
     case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
+    case CP_COND_REG_EXEC: case CP_REG_WRITE:
     case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
         return true;
     case CP_SET_DRAW_STATE:
@@ -144,7 +145,7 @@ struct DirectDedup {
     uint8_t nAt = 0;
     bool tooManyDraws = false;
     uint32_t inv = 0, scTl = 0, scBr = 0;
-    bool hasInv = false, hasSc = false;
+    bool hasInv = false, hasSc = false, hasScTl = false, hasScBr = false;
     static bool hold(void* c, uint32_t reg, uint32_t value) {
         DirectDedup* d = static_cast<DirectDedup*>(c);
         return d->regs->hold(reg, value) && reg != a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD;
@@ -162,11 +163,16 @@ struct DirectDedup {
             d->inv = uint32_t(firstValWord + (a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD - reg));
             d->hasInv = true;
         }
-        if (reg <= d->scReg && d->scReg + 1 < reg + count) {
+        // (GPU-50 B28) Track TL and BR independently so 1-reg dedup updates curTl/curBr accurately
+        if (reg <= d->scReg && d->scReg < reg + count) {
             d->scTl = uint32_t(firstValWord + (d->scReg - reg));
-            d->scBr = d->scTl + 1;
-            d->hasSc = true;
+            d->hasScTl = true;
         }
+        if (reg <= d->scReg + 1 && d->scReg + 1 < reg + count) {
+            d->scBr = uint32_t(firstValWord + (d->scReg + 1 - reg));
+            d->hasScBr = true;
+        }
+        d->hasSc = d->hasScTl && d->hasScBr;
     }
     static void onPacketAt(void* c, uint32_t opcode, size_t hdrWord) {
         DirectDedup* d = static_cast<DirectDedup*>(c);
@@ -1520,7 +1526,8 @@ PassCullNote cullNote(const Program& program, const RenderPass& pass, const Draw
         if (n.r[0] >= n.r[2] || n.r[1] >= n.r[3]) n.r[0] = n.r[1] = n.r[2] = n.r[3] = 0;   // (nothing drawn)
     }
     const bool fx = sideEffects(program, d) || (pass.depth != nullptr && d.depth.compare != 7);   // (GPU-46: a cover the depth test may hide)
-    n.victim = areaOk && !writesElsewhere(program, d) && keepsDepthStencil(d) && n.writes != 0 && (program.samples == 1 || (pass.color0 != nullptr && pass.color0->samples() == 1));
+    n.nonColorEffect = writesElsewhere(program, d) || !keepsDepthStencil(d);   // (GPU-50 B31)
+    n.victim = areaOk && !n.nonColorEffect && n.writes != 0 && (program.samples == 1 || (pass.color0 != nullptr && pass.color0->samples() == 1));
     // (GPU-46) drawn whatever its cull mode: MTLWinding's front (0 clockwise) faces the eye and backs are culled, or the reverse
     const bool front = facing != 0 && (facing == 1) == (d.winding == 0);
     const bool drawn = d.cullMode == 0 || (facing != 0 && front == (d.cullMode == 2));
@@ -1569,6 +1576,8 @@ bool cullFindDraws(const pm4::Stream& s, size_t from, PassCullNote* n) {
     n->nAt = 0;
     n->hasInv = false;
     n->hasSc = false;
+    n->hasScTl = false;
+    n->hasScBr = false;
     for (size_t i = from; i < w.size();) {
         const pm4::Header h = pm4::decode(w[i]);
         if (h.kind == pm4::Header::kBad) return false;
@@ -1577,12 +1586,16 @@ bool cullFindDraws(const pm4::Stream& s, size_t from, PassCullNote* n) {
             n->inv = uint32_t(i + 1 + (a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD - h.reg));
             n->hasInv = true;
         }
-        // (GPU-33) HM_CLEAR_DCE: the screen scissor's TL and BR words
-        if (h.kind == pm4::Header::kRegisters && h.reg <= scReg && scReg + 1 < h.reg + h.count) {
+        // (GPU-33 / GPU-50 B28) screen scissor TL and BR words (tracked independently for 1-reg dedup)
+        if (h.kind == pm4::Header::kRegisters && h.reg <= scReg && scReg < h.reg + h.count) {
             n->scTl = uint32_t(i + 1 + (scReg - h.reg));
-            n->scBr = n->scTl + 1;
-            n->hasSc = true;
+            n->hasScTl = true;
         }
+        if (h.kind == pm4::Header::kRegisters && h.reg <= scReg + 1 && scReg + 1 < h.reg + h.count) {
+            n->scBr = uint32_t(i + 1 + (scReg + 1 - h.reg));
+            n->hasScBr = true;
+        }
+        n->hasSc = n->hasScTl && n->hasScBr;
         if (h.kind == pm4::Header::kCommand && (h.opcode == a6xx::CP_DRAW_INDX_OFFSET || h.opcode == a6xx::CP_DRAW_INDIRECT_MULTI)) {
             if (n->nAt >= 2) return false;
             n->at[n->nAt++] = uint32_t(i);
@@ -2372,7 +2385,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
     bool staticSame = false;   // (ws-hm-drawcpu)
     if (options.dedupRegs) {
         const void* ptrs[2] = {program.vs.k.words, program.fs.k.words};
-        const uint32_t sizes[3] = {program.vs.k.numWords, program.fs.k.numWords, program.samples};
+        // (GPU-50 B34) Include multi-viewport flag because encodeDraw's o.vpc programs VPC/PC/GRAS viewLoc from it
+        const uint32_t multiView = (program.vs.writesViewport && d.viewports != nullptr && d.viewports->count > 1) ? 1u : 0u;
+        const uint32_t sizes[4] = {program.vs.k.numWords, program.fs.k.numWords, program.samples, multiView};
         auto add = [&](const void* p, size_t n) { staticKey.add(p, n); };
         add(ptrs, sizeof ptrs);
         add(sizes, sizeof sizes);
@@ -2682,6 +2697,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         if (carried) {
             open_->regs = std::move(carryRegs_);
             open_->regs.unmark();   // (ws-hm-int13)
+            // (GPU-50 B28) Snapshot carried hardware screen scissor for HM_CULL_SPLIT seed
+            open_->hasInitScTl = open_->regs.lookup(scTlReg, &open_->initScTl);
+            open_->hasInitScBr = open_->regs.lookup(scBrReg, &open_->initScBr);
             counts_.headsCarried++;
         }
         carryOk_ = false;
@@ -2929,6 +2947,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
             cn.scTl = directDedup.scTl;
             cn.scBr = directDedup.scBr;
             cn.hasSc = directDedup.hasSc;
+            cn.hasScTl = directDedup.hasScTl;
+            cn.hasScBr = directDedup.hasScBr;
             if (directDedup.tooManyDraws || cn.nAt == 0) cn.victim = false;
         } else {
             if (!cullFindDraws(into, cullStart, &cn)) cn.victim = false;
@@ -4020,6 +4040,7 @@ std::shared_ptr<CommandBuffer> CommandBuffer::ycbcrDecodeDeferred() {
         const Texture& src = *l.source;
         const Texture& dst = *l.copy;
         const Texture::Ycbcr& yc = src.ycbcr();
+        if (yc.planes == 3) continue;   // (GPU-49 B24 companion) 3-plane P010 RGB falls through to CPU ycbcrDecodeInto
         const bool isP010 = (yc.planes == 2);
         if (src.buffer() == nullptr || dst.buffer() == nullptr || dst.compressed() || dst.width() < src.width() ||
             dst.height() < src.height() || yc.matrix == 0) {
@@ -4351,12 +4372,19 @@ void CommandBuffer::cullResolve() {
             PassCullNote& f = v[ei];
             if (f.dead || !f.victim || (f.writes & ~o.over) != 0 || f.r[0] >= f.r[2] || f.r[1] >= f.r[3]) continue;
             if (f.r[0] < o.c[0] || f.r[1] < o.c[1] || f.r[2] > o.c[2] || f.r[3] > o.c[3]) continue;
-            // a surviving draw in between that may read what F drew and writes an attachment the cover leaves keeps F
-            // (level 1: wherever it draws; 2-3: where its area meets F's)
+            // a surviving draw in between that may read what F drew and writes an attachment the cover leaves
+            // (or has non-color side effects / no color writes, or samples F as a texture at arbitrary UVs) keeps F
+            // (level 1: wherever it draws; 2-3: where its area meets F's; readsFull: unconditionally) (GPU-50 B31)
             bool keep = false;
             for (size_t m = ei + 1; m < di && !keep; m++) {
                 const PassCullNote& q = v[m];
-                if (q.dead || !(q.fetch || (level < 3 && q.blends)) || (q.writes & ~o.over) == 0) continue;
+                if (q.dead) continue;
+                if ((q.readsFull & f.writes) != 0) {
+                    keep = true;
+                    break;
+                }
+                if (!(q.fetch || (level < 3 && q.blends))) continue;
+                if ((q.writes & ~o.over) == 0 && !q.nonColorEffect && q.writes != 0) continue;
                 keep = level == 1 || (q.r[0] < f.r[2] && f.r[0] < q.r[2] && q.r[1] < f.r[3] && f.r[1] < q.r[3]);
             }
             if (keep) {
@@ -4395,15 +4423,13 @@ void CommandBuffer::cullResolve() {
         constexpr size_t kMaxSplitRects = 8;
         const uint32_t scReg = a6xx::regGrasScScreenScissor(a6xx::REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL, 0);
         // Track exact hardware GRAS_SC_SCREEN_SCISSOR_TL/BR active at each draw (including dead draws whose register
-        // writes still executed before their CP_NOP'd draw packet).
+        // writes still executed before their CP_NOP'd draw packet, 1-reg dedup, and HM_PASS_STATIC carried scissor) (GPU-50 B28).
         std::vector<uint32_t> curTl(v.size()), curBr(v.size());
-        uint32_t runTl = a6xx::scissorXY(0u, 0u);
-        uint32_t runBr = a6xx::scissorXY(dceW > 0 ? dceW - 1u : 0u, dceH > 0 ? dceH - 1u : 0u);
+        uint32_t runTl = open_->hasInitScTl ? open_->initScTl : a6xx::scissorXY(0u, 0u);
+        uint32_t runBr = open_->hasInitScBr ? open_->initScBr : a6xx::scissorXY(dceW > 0 ? dceW - 1u : 0u, dceH > 0 ? dceH - 1u : 0u);
         for (size_t i = 0; i < v.size(); i++) {
-            if (v[i].hasSc && v[i].scBr < dst.size()) {
-                runTl = dst.words()[v[i].scTl];
-                runBr = dst.words()[v[i].scBr];
-            }
+            if (v[i].hasScTl && v[i].scTl < dst.size()) runTl = dst.words()[v[i].scTl];
+            if (v[i].hasScBr && v[i].scBr < dst.size()) runBr = dst.words()[v[i].scBr];
             curTl[i] = runTl;
             curBr[i] = runBr;
         }
@@ -4441,7 +4467,8 @@ void CommandBuffer::cullResolve() {
                         keep = true;
                         break;
                     }
-                    if (!(q.fetch || (level < 3 && q.blends)) || (q.writes & ~o.over) == 0) continue;
+                    if (!(q.fetch || (level < 3 && q.blends))) continue;
+                    if ((q.writes & ~o.over) == 0 && !q.nonColorEffect && q.writes != 0) continue;
                     keep = q.r[0] < ix1 && ix0 < q.r[2] && q.r[1] < iy1 && iy0 < q.r[3];
                 }
                 if (keep) continue;

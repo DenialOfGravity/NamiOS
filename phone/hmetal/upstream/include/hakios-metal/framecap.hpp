@@ -146,16 +146,17 @@ struct CallRecord {
 };
 
 class Session;
+struct CbData;
 
 class CbCollector {
 public:
-    CbCollector(std::shared_ptr<Session> session, uint32_t cbId, uint32_t frameIdx, const char* label);
+    CbCollector(std::shared_ptr<Session> session, std::shared_ptr<CbData> data, std::vector<CounterDesc> counters, bool wfiOnCounters);
     ~CbCollector();
 
-    uint32_t cbId() const { return cbId_; }
-    uint32_t frameIdx() const { return frameIdx_; }
-    const std::vector<CounterDesc>& counters() const;
-    bool wfiOnCounters() const;
+    uint32_t cbId() const;
+    uint32_t frameIdx() const;
+    const std::vector<CounterDesc>& counters() const { return counters_; }
+    bool wfiOnCounters() const { return wfiOnCounters_; }
 
     void setLabel(const char* label);
     void definePipeline(const PipelineInfo& info);
@@ -170,25 +171,10 @@ public:
 
 private:
     friend class Session;
-    std::shared_ptr<Session> session_;
-    uint32_t cbId_ = 0;
-    uint32_t frameIdx_ = 0;
-    uint32_t flags_ = 0;
-    std::string label_;
-    uint64_t cpuCreateNs_ = 0;
-    uint64_t cpuSubmitNs_ = 0;
-    uint64_t cpuCompleteNs_ = 0;
-    uint64_t gpuStartTicks_ = 0;
-    uint64_t gpuEndTicks_ = 0;
-    uint64_t preGpuTicks_ = 0;
-    uint32_t status_ = 0;
-    uint32_t passCount_ = 0;
-    uint32_t drawCount_ = 0;
-    uint32_t dispatchCount_ = 0;
-    uint32_t refusedCount_ = 0;
-    std::mutex mu_;
-    std::vector<CallRecord> calls_;
-    bool finished_ = false;
+    std::weak_ptr<Session> session_;   // (GPU-50 B25) weak_ptr breaks Session <-> CbCollector cycle
+    std::shared_ptr<CbData> data_;     // (GPU-50 B25) shared payload; ~CbCollector fires when uncommitted CB drops
+    std::vector<CounterDesc> counters_;
+    bool wfiOnCounters_ = false;
 };
 
 uint64_t nowNs();

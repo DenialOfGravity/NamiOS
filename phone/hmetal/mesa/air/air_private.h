@@ -262,6 +262,8 @@ struct air_ctx {
       struct air_val *val;
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
+      const struct air_block *store_block; /* (GPU-50 B43) block of last store */
+      bool multi_block_store;              /* (GPU-50 B43) written in >1 block */
    } *slots;
    unsigned num_slots;
 

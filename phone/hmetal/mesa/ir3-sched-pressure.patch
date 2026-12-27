@@ -43,7 +43,7 @@ in-flight sy/ss producers at 2.
  #define foreach_sched_node(__n, __list)                                        \
     list_for_each_entry (struct ir3_sched_node, __n, __list, dag.link)
  
-+static int live_delta(struct ir3_instruction *instr);
++static int live_delta(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr);
  static void sched_node_init(struct ir3_sched_ctx *ctx,
                              struct ir3_instruction *instr);
  static void sched_node_add_dep(struct ir3_sched_ctx *ctx,
@@ -51,12 +51,12 @@ in-flight sy/ss producers at 2.
        ctx->remaining_kills--;
     }
  
-+   ctx->live_regs += live_delta(instr);
++   ctx->live_regs = MAX2(0, ctx->live_regs + live_delta(ctx, instr));
 +
     struct ir3_sched_node *n = instr->data;
  
     /* If this instruction is a meta:collect src, mark the remaining
-@@ -549,6 +558,34 @@
+@@ -549,6 +558,63 @@
     return regs;
  }
  
@@ -75,15 +75,44 @@ in-flight sy/ss producers at 2.
 +   return regs;
 +}
 +
++static bool
++is_last_use_in_block(struct ir3_instruction *src, struct ir3_instruction *use)
++{
++   foreach_ssa_use (other_use, src) {
++      if (other_use != use && other_use->block == use->block && !is_scheduled(other_use))
++         return false;
++   }
++   return true;
++}
++
 +static int
-+live_delta(struct ir3_instruction *instr)
++live_delta(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
 +{
 +   int delta = (!instr->uses || instr->uses->entries == 0) ? 0 : (int)reg_units(instr);
 +   foreach_ssa_src_n (src, n, instr) {
-+      if (__is_false_dep(instr, n) || instr->block != src->block)
++      if (__is_false_dep(instr, n))
 +         continue;
-+      if (is_only_nonscheduled_use(src, instr))
++      /* Deduplicate repeated SSA sources (e.g. mul x, x) so src is decremented at most once. */
++      bool dup = false;
++      foreach_ssa_src_n (prev, k, instr) {
++         if (k >= n)
++            break;
++         if (!__is_false_dep(instr, k) && prev == src) {
++            dup = true;
++            break;
++         }
++      }
++      if (dup)
++         continue;
++      if (instr->block == src->block) {
++         if (is_only_nonscheduled_use(src, instr))
++            delta -= (int)reg_units(src);
++      } else if (ctx->live && src->dsts_count > 0 &&
++                 src->dsts[0]->name < ctx->live->definitions_count &&
++                 !BITSET_TEST(ctx->live->live_out[instr->block->index], src->dsts[0]->name) &&
++                 is_last_use_in_block(src, instr)) {
 +         delta -= (int)reg_units(src);
++      }
 +   }
 +   return delta;
 +}
@@ -91,7 +120,7 @@ in-flight sy/ss producers at 2.
  /* find net change to live values if instruction were scheduled: */
  static int
  live_effect(struct ir3_instruction *instr)
-@@ -610,10 +647,11 @@
+@@ -610,10 +676,11 @@
      * and prevents unacceptably large increases in register pressure from too
      * many outstanding texture instructions.
      */
@@ -105,7 +134,7 @@ in-flight sy/ss producers at 2.
        return true;
  
     return false;
-@@ -719,7 +757,10 @@
+@@ -719,7 +786,10 @@
        return chosen;
     }
  
@@ -117,7 +146,7 @@ in-flight sy/ss producers at 2.
  }
  
  enum choose_instr_inc_rank {
-@@ -867,6 +908,16 @@
+@@ -867,6 +937,16 @@
     if (chosen)
        return chosen->instr;
  
@@ -134,7 +163,7 @@ in-flight sy/ss producers at 2.
     chosen = choose_instr_inc(ctx, notes, false, false);
     if (chosen)
        return chosen->instr;
-@@ -1114,6 +1165,17 @@
+@@ -1114,6 +1194,17 @@
     ctx->ss_delay = 0;
     ctx->sy_index = ctx->first_outstanding_sy_index = 0;
     ctx->ss_index = ctx->first_outstanding_ss_index = 0;
@@ -152,7 +181,7 @@ in-flight sy/ss producers at 2.
  
     /* The terminator has to stay at the end. Instead of trying to set up
      * dependencies to achieve this, it's easier to just remove it now and add it
-@@ -1227,6 +1289,8 @@
+@@ -1227,6 +1318,8 @@
     struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
  
     ctx->compiler = ir->compiler;

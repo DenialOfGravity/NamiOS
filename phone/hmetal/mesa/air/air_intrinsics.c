@@ -616,7 +616,9 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "abs")) {
       r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
    } else if (!strcmp(op, "abs_diff")) {
-      r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
+      /* (GPU-50 B40) max(a, b) - min(a, b) avoids signed N-bit subtraction/iabs overflow */
+      r = is_signed ? nir_isub(&c->b, nir_imax(&c->b, a[0], a[1]),
+                               nir_imin(&c->b, a[0], a[1]))
                     : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
                                nir_umin(&c->b, a[0], a[1]));
    } else if (!strcmp(op, "add_sat")) {
@@ -628,30 +630,97 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "popcount")) {
       r = nir_u2uN(&c->b, nir_bit_count(&c->b, a[0]), a[0]->bit_size);
    } else if (!strcmp(op, "clz")) {
+      /* (GPU-50 B40) nir_uclz is 32-bit only: widen <32 and split 64-bit */
       if (a[0]->bit_size < 32) {
          nir_def *lz = nir_uclz(&c->b, nir_u2u32(&c->b, a[0]));
          r = nir_u2uN(&c->b, nir_iadd_imm(&c->b, lz, -(int)(32 - a[0]->bit_size)),
                       a[0]->bit_size);
+      } else if (a[0]->bit_size == 64) {
+         nir_def *lo = nir_unpack_64_2x32_split_x(&c->b, a[0]);
+         nir_def *hi = nir_unpack_64_2x32_split_y(&c->b, a[0]);
+         nir_def *res = nir_bcsel(&c->b, nir_ieq_imm(&c->b, hi, 0),
+                                  nir_iadd_imm(&c->b, nir_uclz(&c->b, lo), 32),
+                                  nir_uclz(&c->b, hi));
+         r = nir_u2u64(&c->b, res);
       } else {
          r = nir_uclz(&c->b, a[0]);
       }
    } else if (!strcmp(op, "ctz")) {
-      /* Metal's ctz returns the type's width when the value is zero */
-      nir_def *lsb = nir_u2uN(&c->b, nir_find_lsb(&c->b, a[0]), a[0]->bit_size);
-      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
-                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+      /* Metal's ctz returns the type's width when the value is zero; lower via 32-bit find_lsb (GPU-50 B40) */
+      if (a[0]->bit_size < 32) {
+         nir_def *v32 = nir_u2u32(&c->b, a[0]);
+         nir_def *lsb = nir_u2uN(&c->b, nir_find_lsb(&c->b, v32), a[0]->bit_size);
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
+                       nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+      } else if (a[0]->bit_size == 64) {
+         nir_def *lo = nir_unpack_64_2x32_split_x(&c->b, a[0]);
+         nir_def *hi = nir_unpack_64_2x32_split_y(&c->b, a[0]);
+         nir_def *hi_ctz = nir_bcsel(&c->b, nir_ieq_imm(&c->b, hi, 0),
+                                     nir_imm_int(&c->b, 64),
+                                     nir_iadd_imm(&c->b, nir_find_lsb(&c->b, hi), 32));
+         nir_def *res = nir_bcsel(&c->b, nir_ieq_imm(&c->b, lo, 0),
+                                  hi_ctz, nir_find_lsb(&c->b, lo));
+         r = nir_u2u64(&c->b, res);
+      } else {
+         nir_def *lsb = nir_find_lsb(&c->b, a[0]);
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
+                       nir_imm_int(&c->b, 32), lsb);
+      }
    } else if (!strcmp(op, "reverse_bits")) {
-      r = nir_bitfield_reverse(&c->b, a[0]);
+      /* (GPU-50 B40) nir_bitfield_reverse is 32-bit only */
+      if (a[0]->bit_size < 32) {
+         nir_def *rev = nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a[0]));
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, rev, 32 - a[0]->bit_size), a[0]->bit_size);
+      } else if (a[0]->bit_size == 64) {
+         nir_def *lo = nir_unpack_64_2x32_split_x(&c->b, a[0]);
+         nir_def *hi = nir_unpack_64_2x32_split_y(&c->b, a[0]);
+         r = nir_pack_64_2x32_split(&c->b, nir_bitfield_reverse(&c->b, hi),
+                                    nir_bitfield_reverse(&c->b, lo));
+      } else {
+         r = nir_bitfield_reverse(&c->b, a[0]);
+      }
    } else if (!strcmp(op, "rotate")) {
       r = nir_urol(&c->b, a[0], nir_u2u32(&c->b, a[1]));
    } else if (!strcmp(op, "extract_bits")) {
-      r = is_signed ? nir_ibitfield_extract(&c->b, a[0], nir_u2u32(&c->b, a[1]),
-                                            nir_u2u32(&c->b, a[2]))
-                    : nir_ubitfield_extract(&c->b, a[0], nir_u2u32(&c->b, a[1]),
-                                            nir_u2u32(&c->b, a[2]));
+      /* (GPU-50 B40) nir_{i,u}bitfield_extract are 32-bit only */
+      nir_def *off = nir_u2u32(&c->b, a[1]);
+      nir_def *cnt = nir_u2u32(&c->b, a[2]);
+      if (a[0]->bit_size < 32) {
+         nir_def *v32 = is_signed ? nir_i2i32(&c->b, a[0]) : nir_u2u32(&c->b, a[0]);
+         nir_def *ex = is_signed ? nir_ibitfield_extract(&c->b, v32, off, cnt)
+                                 : nir_ubitfield_extract(&c->b, v32, off, cnt);
+         r = is_signed ? nir_i2iN(&c->b, ex, a[0]->bit_size)
+                       : nir_u2uN(&c->b, ex, a[0]->bit_size);
+      } else if (a[0]->bit_size == 64) {
+         nir_def *shl = nir_isub(&c->b, nir_imm_int(&c->b, 64), nir_iadd(&c->b, off, cnt));
+         nir_def *shr = nir_isub(&c->b, nir_imm_int(&c->b, 64), cnt);
+         nir_def *shifted = nir_ishl(&c->b, a[0], shl);
+         nir_def *ex = is_signed ? nir_ishr(&c->b, shifted, shr)
+                                 : nir_ushr(&c->b, shifted, shr);
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, cnt, 0), nir_imm_int64(&c->b, 0), ex);
+      } else {
+         r = is_signed ? nir_ibitfield_extract(&c->b, a[0], off, cnt)
+                       : nir_ubitfield_extract(&c->b, a[0], off, cnt);
+      }
    } else if (!strcmp(op, "insert_bits")) {
-      r = nir_bitfield_insert(&c->b, a[0], a[1], nir_u2u32(&c->b, a[2]),
-                              nir_u2u32(&c->b, a[3]));
+      /* (GPU-50 B40) nir_bitfield_insert is 32-bit only */
+      nir_def *off = nir_u2u32(&c->b, a[2]);
+      nir_def *cnt = nir_u2u32(&c->b, a[3]);
+      if (a[0]->bit_size < 32) {
+         nir_def *ins = nir_bitfield_insert(&c->b, nir_u2u32(&c->b, a[0]),
+                                            nir_u2u32(&c->b, a[1]), off, cnt);
+         r = nir_u2uN(&c->b, ins, a[0]->bit_size);
+      } else if (a[0]->bit_size == 64) {
+         nir_def *low_mask = nir_iadd_imm(&c->b, nir_ishl(&c->b, nir_imm_int64(&c->b, 1), cnt), -1);
+         nir_def *mask = nir_bcsel(&c->b, nir_ieq_imm(&c->b, cnt, 0), nir_imm_int64(&c->b, 0),
+                                   nir_bcsel(&c->b, nir_uge_imm(&c->b, cnt, 64),
+                                             nir_imm_int64(&c->b, ~0ull), low_mask));
+         nir_def *smask = nir_ishl(&c->b, mask, off);
+         r = nir_ior(&c->b, nir_iand(&c->b, a[0], nir_inot(&c->b, smask)),
+                     nir_iand(&c->b, nir_ishl(&c->b, a[1], off), smask));
+      } else {
+         r = nir_bitfield_insert(&c->b, a[0], a[1], off, cnt);
+      }
    } else if (!strcmp(op, "dfdx")) {
       r = nir_ddx(&c->b, a[0]);
    } else if (!strcmp(op, "dfdy")) {
@@ -1045,6 +1114,13 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return v && air_store_ptr(c, p, v, 0);
    }
 
+   /* (GPU-50 B40) Refuse floating-point atomic arithmetic cleanly instead of silently
+    * miscompiling atomic<float> add/min/max as integer iadd/imin/imax (CAS-loop FP32
+    * atomics are tracked in GPU-55). Bitwise xchg remains valid on raw 32-bit words. */
+   if (in->operands[2] && air_type_is_float(in->operands[2]->type) && strcmp(op, "xchg") != 0)
+      return air_error(c, "intrinsic: floating-point air.atomic.%s.%s is not supported yet",
+                       where, op);
+
    nir_atomic_op aop;
    if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
@@ -1374,8 +1450,11 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    if (!strcmp(op, "is_uniform")) {
       if (!a0)
          return air_error(c, "intrinsic: air.is_uniform with no value");
-      const bool fl = n->num > 1 && n->part[1][0] == 'f';
-      nir_def *v = a0->bit_size < 32 ? (fl ? nir_f2f32(&c->b, a0) : nir_u2u32(&c->b, a0)) : a0;
+      /* (GPU-50 B43) Check operand's scalar type (handles float vectors like v4f32) and convert i1 via b2i32 */
+      const bool fl = in->num_operands > 1 && air_type_is_float(air_type_scalar(in->operands[1]->type));
+      nir_def *v = a0->bit_size == 1 ? nir_b2i32(&c->b, a0)
+                 : a0->bit_size < 32 ? (fl ? nir_f2f32(&c->b, a0) : nir_u2u32(&c->b, a0))
+                                     : a0;
       air_set(c, &in->base, air_val_ssa(c, fl ? nir_vote_feq(&c->b, 1, v) : nir_vote_ieq(&c->b, 1, v)));
       return true;
    }
@@ -1912,6 +1991,7 @@ struct air_tex_name {
    bool is_array, is_ms, is_buffer;
    bool grad;             /* the _grad form: explicit dPdx and dPdy */
    bool no_offset;        /* this dimensionality takes no offset argument */
+   bool lod_unclamped;    /* (GPU-50 B35) calculate_unclamped_lod vs calculate_clamped_lod */
 };
 
 static bool
@@ -1945,8 +2025,11 @@ parse_tex_name(const char *name, struct air_tex_name *t)
       t->op = "read";
    } else if (eat(&s, "write_")) {
       t->op = "write";
-   } else if (eat(&s, "calculate_clamped_lod_") || eat(&s, "calculate_unclamped_lod_")) {
+   } else if (eat(&s, "calculate_clamped_lod_")) {
       t->op = "lod";
+   } else if (eat(&s, "calculate_unclamped_lod_")) {
+      t->op = "lod";
+      t->lod_unclamped = true;
    } else if (eat(&s, "get_")) {
       t->op = "get";
       static const char *queries[] = {
@@ -2025,7 +2108,8 @@ coord_components_of(const struct air_tex_name *t)
                 t->dim == GLSL_SAMPLER_DIM_3D ? 3 :
                 t->dim == GLSL_SAMPLER_DIM_CUBE ? 3 :
                 t->dim == GLSL_SAMPLER_DIM_BUF ? 1 : 2;
-   return n + (t->is_array ? 1 : 0);
+   /* (GPU-50 B35) calculate_*_lod_* takes only spatial coords (no array layer) */
+   return n + (t->is_array && strcmp(t->op, "lod") != 0 ? 1 : 0);
 }
 
 /* the result type of a texture operation, from the LLVM type it returns */
@@ -2054,6 +2138,9 @@ static bool
 tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
            enum air_ptr_class want, struct air_ptr *out)
 {
+   if (operand >= in->num_operands)
+      return air_error(c, "intrinsic: missing %s argument %u",
+                       want == AIR_PTR_TEXTURE ? "texture" : "sampler", operand - 1);
    struct air_val *v = air_get(c, in->operands[operand]);
    if (!v)
       return false;
@@ -2068,6 +2155,8 @@ tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
 static bool
 tex_flag(struct air_ctx *c, const struct air_inst *in, unsigned operand, uint64_t *out)
 {
+   if (operand >= in->num_operands)
+      return air_error(c, "intrinsic: missing flag argument %u", operand - 1);
    if (!air_const_uint(in->operands[operand], out))
       return air_error(c, "intrinsic: argument %u is not a constant", operand - 1);
    return true;
@@ -2210,7 +2299,7 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
       if (!face)
          return NULL;
       face = nir_u2u32(&c->b, face);
-      if (t->is_array) {
+      if (t->is_array && strcmp(t->op, "lod") != 0) {
          if (in->num_operands <= *arg) {
             air_error(c, "intrinsic: air.%s without the array index its signature has",
                       n->part[0]);
@@ -2230,7 +2319,7 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
       return coord;
    }
 
-   if (t->is_array) {
+   if (t->is_array && strcmp(t->op, "lod") != 0) {
       if (in->num_operands <= *arg) {
          air_error(c, "intrinsic: air.%s without the array index its signature has",
                    n->part[0]);
@@ -2272,6 +2361,8 @@ static nir_def *
 image_index_at_level(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex_name *t,
                      const struct air_inst *in, unsigned arg, bool read, bool write)
 {
+   if (arg >= in->num_operands)
+      return air_error(c, "intrinsic: missing mip level argument"), NULL;
    uint64_t lod;
    if (air_const_uint(in->operands[arg], &lod) && lod == 0)
       return nir_imm_int(&c->b, tex->binding);
@@ -2562,6 +2653,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
        * half bit patterns in an RGBA16Float image on 29 October (hakios
        * logs/012127-run.log). Signedness still comes from the name (.u/.s). */
       unsigned value_arg = arg;
+      if (arg >= in->num_operands)
+         return air_error(c, "intrinsic: air.%s missing value argument", n->part[0]);
       nir_def *value = air_get_ssa(c, in->operands[arg++]);
       if (!value)
          return false;
@@ -2586,10 +2679,15 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (!coord)
       return false;
 
+   /* (GPU-50 B43) 1D read_with_sampler passes a scalar i32 offset before lod; 2D/3D pass a vector offset */
    if (read_with_sampler && in->num_operands > arg &&
-       in->operands[arg]->type->kind == AIR_TYPE_VECTOR) {
+       (in->operands[arg]->type->kind == AIR_TYPE_VECTOR ||
+        (t.dim == GLSL_SAMPLER_DIM_1D && in->operands[arg]->type->kind == AIR_TYPE_INT &&
+         in->num_operands > arg + 1))) {
       const struct air_constant *off = air_value_as_constant(in->operands[arg]);
       bool zero = off && off->ckind == AIR_CONST_NULL;
+      if (off && off->ckind == AIR_CONST_INT)
+         zero = off->u == 0;
       if (off && off->ckind == AIR_CONST_DATA) {
          zero = true;
          for (unsigned i = 0; i < off->num_elems; i++)
@@ -2620,6 +2718,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                                     nir_imm_int(&c->b, 0),
                                     .image_dim = t.dim, .image_array = t.is_array,
                                     .dest_type = dest_type);
+      /* (GPU-50 B43) Trim 4-component image load to the shader's declared return width */
+      const struct air_type *value_type = in->base.type;
+      if (value_type->kind == AIR_TYPE_STRUCT && value_type->num_members)
+         value_type = value_type->members[0];
+      unsigned want = air_nir_components(value_type);
+      if (want < 4)
+         res = nir_trim_vector(&c->b, res, want);
       set_tex_result(c, in, res);
       return true;
    }
@@ -2691,6 +2796,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       nir_def *offset = NULL, *ddx = NULL, *ddy = NULL, *min_lod = NULL, *level = NULL;
 
       if (t.grad) {
+         if (arg + 3 > in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing gradient/min_lod arguments", n->part[0]);
          ddx = air_get_ssa(c, in->operands[arg++]);
          ddy = air_get_ssa(c, in->operands[arg++]);
          min_lod = air_get_ssa(c, in->operands[arg++]);
@@ -2700,6 +2807,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
             if (!tex_flag(c, in, arg, &has_offset))
                return false;
             arg++;
+            if (arg >= in->num_operands)
+               return air_error(c, "intrinsic: air.%s missing offset argument", n->part[0]);
             if (!(offset = air_get_ssa(c, in->operands[arg++])))
                return false;
          }
@@ -2708,21 +2817,26 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
             if (!tex_flag(c, in, arg, &has_offset))
                return false;
             arg++;
+            if (arg >= in->num_operands)
+               return air_error(c, "intrinsic: air.%s missing offset argument", n->part[0]);
             if (!(offset = air_get_ssa(c, in->operands[arg++])))
                return false;
          }
          if (!tex_flag(c, in, arg, &is_level))
             return false;
          arg++;
+         if (arg + 2 > in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing level/min_lod arguments", n->part[0]);
          level = air_get_ssa(c, in->operands[arg++]);
          min_lod = air_get_ssa(c, in->operands[arg++]);
          if (!level || !min_lod)
             return false;
       }
 
+      /* (GPU-50 B43) Metal texture offsets are signed [-8, 7]: sign-extend narrow offsets */
       if (offset && has_offset && !all_zero(offset))
          srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_offset,
-                                       .src = nir_src_for_ssa(nir_u2u32(&c->b, offset)) };
+                                       .src = nir_src_for_ssa(nir_i2i32(&c->b, offset)) };
 
       if (t.grad) {
          /* An explicit pair of derivatives of the coordinate, which is what
@@ -2772,18 +2886,27 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          if (!tex_flag(c, in, arg, &has_offset))
             return false;
          arg++;
+         if (arg >= in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing offset argument", n->part[0]);
          if (!(offset = air_get_ssa(c, in->operands[arg++])))
             return false;
       }
+      /* (GPU-50 B43) Metal gather offsets are signed [-8, 7]: sign-extend narrow offsets */
       if (offset && has_offset && !all_zero(offset))
          srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_offset,
-                                       .src = nir_src_for_ssa(nir_u2u32(&c->b, offset)) };
+                                       .src = nir_src_for_ssa(nir_i2i32(&c->b, offset)) };
       op = nir_texop_tg4;
+   } else if (!strcmp(t.op, "lod")) {
+      /* (GPU-50 B35) air.calculate_{clamped,unclamped}_lod_* lowers to nir_texop_lod
+       * (ch 0 = clamped, ch 1 = unclamped) instead of falling through to txf + OOB operand read */
+      op = nir_texop_lod;
    } else {
       /* read: a fetch by integer coordinate, with a level or a sample. Neither
        * has to be a constant -- read_texture_2d_ms is called with a computed
        * sample index throughout AppleMetalGLRenderer.
        */
+      if (arg >= in->num_operands)
+         return air_error(c, "intrinsic: air.%s missing level/sample argument", n->part[0]);
       nir_def *which = air_get_ssa(c, in->operands[arg++]);
       if (!which)
          return false;
@@ -2835,6 +2958,11 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    nir_builder_instr_insert(&c->b, &tex_instr->instr);
 
    nir_def *res = &tex_instr->def;
+   if (op == nir_texop_lod) {
+      /* nir_texop_lod yields vec2(clamped_lod, unclamped_lod) */
+      res = nir_channel(&c->b, res, t.lod_unclamped ? 1 : 0);
+      nir_comps = 1;
+   }
    unsigned want = air_nir_components(value_type);
    if (want < nir_comps)
       res = nir_trim_vector(&c->b, res, want);

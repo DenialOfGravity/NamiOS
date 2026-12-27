@@ -291,7 +291,7 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 
 
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
-    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'default-boot-args',
+    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'wlan-board-data', 'default-boot-args',
 })
 
 
@@ -439,6 +439,9 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
     ]
     if dev.get('gpu'):
         props.append(('gpu-model', cstr(str(dev['gpu']))))
+    fw = device_data.get('firmware') or {}
+    if fw.get('wlan_board_data'):
+        props.append(('wlan-board-data', cstr(str(fw['wlan_board_data']))))
     props.append(('default-boot-args', cstr(default_args)))
 
     for k, v in addrs.items():

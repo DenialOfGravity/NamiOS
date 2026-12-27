@@ -106,16 +106,21 @@ whenever `xnu/src/` changes, and `tools/hooks/pre-merge-commit` runs the full `p
 yourself after a kernel build to catch violations early. It fails only on uses not in `tools/layer-audit.allow`; if one
 has to stay, for example in a hot path, add its line with a "# why".
 
-**Old names that are still right** (do not "fix" them, and do not copy them into new names):
-- internal C symbols (`sweet_*()`) in existing drivers, klog tags (`SWEET ...`, `HakiosMetal[...]`, which tools parse),
-  legacy boot-arg aliases (`sweetmtl=`, `sweetdsc=`; `nami*=` is also accepted), on-phone userland shims
-  (`sweet_*_shim.dylib`), the on-phone tools `sweetmon`, `sweettrace` and `sweetstate`, and the phone folder
-  `/var/local/sweetctl/`;
-- `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class symbol (inside `NamiVenus.cpp`), until
-  `SYS-04` merges: its video plug-ins read them;
-- the Metal core's `hakios-metal` library, `HAKIOS_METAL_*` and `HM_*` settings, and attribution in `CREDITS.md` and `metal/NOTICE`;
-- this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`, `~/wt27/`, `pa27`,
-  `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.
+**Old names that are still right — and how to retire them gradually** (owner, 2026-12-27; do not copy old names into
+new code, and do not launch unrelated repo-wide renames inside feature branches):
+- **Opportunistic touch-driven cleanup (boy-scout rule):** whenever a task edits a file, feel free to migrate legacy
+  internal `sweet_*()` symbols, comments/docstrings, sysctl help strings, and `sweet*=` boot-args (`nami*=` is already
+  dual-accepted alongside `sweet*=`) in the code you touch, updating all in-repo callers in the same task.
+- **Only migrate together with every parser/caller in the same commit:** klog tags (`SWEET ...`, `HakiosMetal[...]`,
+  which `pa27` and trace/bench scripts parse — update regexes to match `(?:NAMI|SWEET)` or `NAMI` alongside any tag
+  change) and on-phone userland paths (`sweet_*_shim.dylib`, `sweetmon`/`sweettrace`/`sweetstate`, `/var/local/sweetctl/`
+  — migrate when redeploying that tool/shim, leaving a symlink/fallback during transition).
+- **Keep as-is for now:**
+  - `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class symbol (inside `NamiVenus.cpp`), until
+    `SYS-04` merges: its video plug-ins read them;
+  - the Metal core's `hakios-metal` library, `HAKIOS_METAL_*` and `HM_*` settings, and attribution in `CREDITS.md` and `metal/NOTICE`;
+  - this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`, `~/wt27/`, `pa27`,
+    `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.
 
 **Records keep the names of their day:** learnings, result logs, `tasks/archive/` and dated reports. Translate what you
 take from them with `pa27 names`. Line numbers in a brief belong to the commit it names, not to `main`.

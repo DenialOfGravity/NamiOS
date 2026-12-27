@@ -189,6 +189,34 @@ def inspect_zip_file(path: Path) -> DetectedArtifact | None:
             details={"contains_vendor_img": True},
         )
 
+    # Standalone NamiOS kext pack zip?
+    kext_entries = sorted(n for n in names if not n.endswith("/") and n.lower().endswith(".kext"))
+    manifest_entry = next(
+        (n for n in names if n == "kexts-pack-manifest.json" or n.endswith("/kexts-pack-manifest.json")),
+        None,
+    )
+    if manifest_entry or kext_entries:
+        pack_meta: dict[str, Any] = {}
+        if manifest_entry:
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    pack_meta = json.loads(zf.read(manifest_entry).decode("utf-8"))
+            except Exception:
+                pack_meta = {}
+        return DetectedArtifact(
+            slot="kexts",
+            kind="kext_pack_zip",
+            path=str(path),
+            size_bytes=path.stat().st_size,
+            details={
+                "device": pack_meta.get("device", ""),
+                "tag": pack_meta.get("tag", ""),
+                "kpi_abi_version": pack_meta.get("kpi_abi_version"),
+                "kext_files": [Path(n).name for n in kext_entries],
+                "kexts": pack_meta.get("kexts", []),
+            },
+        )
+
     return None
 
 
@@ -213,6 +241,30 @@ def inspect_tar_file(path: Path) -> DetectedArtifact | None:
                             "components": sorted(manifest.get("files", {}).keys()),
                         },
                     )
+            manifest_member = next(
+                (m for m in members[:50] if m.lstrip("./") == "kexts-pack-manifest.json" or m.endswith("/kexts-pack-manifest.json")),
+                None,
+            )
+            kext_members = sorted(m for m in members if m.lower().endswith(".kext"))
+            if manifest_member or kext_members:
+                pack_meta: dict[str, Any] = {}
+                if manifest_member:
+                    mf = tf.extractfile(manifest_member)
+                    if mf:
+                        pack_meta = json.loads(mf.read().decode("utf-8"))
+                return DetectedArtifact(
+                    slot="kexts",
+                    kind="kext_pack_tar",
+                    path=str(path),
+                    size_bytes=path.stat().st_size,
+                    details={
+                        "device": pack_meta.get("device", ""),
+                        "tag": pack_meta.get("tag", ""),
+                        "kpi_abi_version": pack_meta.get("kpi_abi_version"),
+                        "kext_files": [Path(m).name for m in kext_members],
+                        "kexts": pack_meta.get("kexts", []),
+                    },
+                )
     except Exception:
         return None
 
@@ -707,11 +759,19 @@ def scan_inputs(
                 elif spec.id == "twrp_img":
                     note = f"TWRP image ready ({Path(items[0].path).name})"
                 elif spec.id == "kexts":
-                    labels = [
-                        f"{x.details.get('name', Path(x.path).stem)}@{x.details.get('version', '?')} (abi={x.details.get('kpi_abi_version', '?')})"
-                        for x in items
-                    ]
-                    note = f"{len(items)} drop-in kext(s): " + ", ".join(labels)
+                    labels = []
+                    for x in items:
+                        if x.kind in ("kext_pack_tar", "kext_pack_zip"):
+                            kfiles = x.details.get("kext_files") or []
+                            dev = x.details.get("device") or Path(x.path).name
+                            tag = x.details.get("tag")
+                            hdr = f"pack {dev}@{tag}" if tag else f"pack {dev}"
+                            labels.append(f"{hdr} ({len(kfiles)} kext(s): {', '.join(kfiles)})")
+                        else:
+                            labels.append(
+                                f"{x.details.get('name', Path(x.path).stem)}@{x.details.get('version', '?')} (abi={x.details.get('kpi_abi_version', '?')})"
+                            )
+                    note = f"{len(items)} drop-in kext source(s): " + ", ".join(labels)
 
         if spec.required and status not in ("ready", "warning"):
             required_missing.append(spec.id)

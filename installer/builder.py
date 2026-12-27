@@ -20,8 +20,10 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -97,42 +99,142 @@ def _load_kext_linker(repo_root: Path = REPO_ROOT):
     return mod
 
 
+def _is_kext_archive(path: Path) -> bool:
+    lname = path.name.lower()
+    return path.is_file() and (
+        lname.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar", ".zip"))
+    )
+
+
+def _unpack_kext_archive(archive_path: Path, dest_dir: Path) -> list[Path]:
+    """Safely extract `*.kext` modules from a kext pack archive (.tar.gz/.tgz/.tar/.zip), verifying manifest SHA-256 if present."""
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    lname = archive_path.name.lower()
+    if lname.endswith(".zip"):
+        if not zipfile.is_zipfile(archive_path):
+            raise InstallerError(f"Not a valid kext pack zip archive: {archive_path}")
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                parts = Path(info.filename).parts
+                if info.filename.startswith("/") or ".." in parts:
+                    raise InstallerError(f"Refusing unsafe path in kext archive {archive_path.name}: {info.filename}")
+                out = dest_dir / info.filename
+                out.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(out, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    else:
+        try:
+            with tarfile.open(archive_path, "r:*") as tf:
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    parts = Path(m.name).parts
+                    if m.name.startswith("/") or ".." in parts:
+                        raise InstallerError(f"Refusing unsafe path in kext archive {archive_path.name}: {m.name}")
+                    fobj = tf.extractfile(m)
+                    if fobj is None:
+                        continue
+                    out = dest_dir / m.name
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with open(out, "wb") as dst:
+                        shutil.copyfileobj(fobj, dst)
+        except InstallerError:
+            raise
+        except Exception as exc:
+            raise InstallerError(f"Failed to unpack kext archive {archive_path}: {exc}") from exc
+
+    extracted = sorted(p for p in dest_dir.rglob("*.kext") if p.is_file())
+    if not extracted:
+        raise InstallerError(f"No *.kext modules found inside archive: {archive_path}")
+
+    # Verify kexts-pack-manifest.json SHA-256 digests when present
+    manifests = sorted(dest_dir.rglob("kexts-pack-manifest.json"))
+    if manifests:
+        mf_path = manifests[0]
+        try:
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise InstallerError(f"Invalid kexts-pack-manifest.json in {archive_path.name}: {exc}") from exc
+        by_fname = {p.name: p for p in extracted}
+        for rec in mf.get("kexts", []):
+            fn = rec.get("filename")
+            want_sha = rec.get("sha256")
+            if not fn:
+                continue
+            fp = by_fname.get(fn)
+            if fp is None:
+                raise InstallerError(f"Kext pack {archive_path.name} missing declared kext: {fn}")
+            if want_sha:
+                got_sha = sha256_file(fp)
+                if got_sha != want_sha:
+                    raise InstallerError(
+                        f"Kext pack {archive_path.name} SHA-256 mismatch for {fn}: {got_sha} != {want_sha}"
+                    )
+    return extracted
+
+
 def collect_dropin_kexts(
     oss_root: Path | None = None,
     slot_artifacts: list[dict[str, Any]] | None = None,
     kexts_dir: Path | None = None,
     kext_paths: list[Path] | None = None,
+    work_dir: Path | None = None,
 ) -> list[Path]:
-    """Collect and deduplicate drop-in `.kext` files from OSS pack, inputs slot, `--kexts DIR`, and `--kext`."""
+    """Collect and deduplicate drop-in `.kext` files from OSS pack, inputs slot, `--kexts`, and `--kext`.
+
+    Accepts individual `.kext` files, folders of `*.kext` files, or release kext pack archives
+    (`namios-kexts-*.tar.gz` / `.tgz` / `.tar` / `.zip`). Later explicit sources override staged
+    OSS kexts with the same filename cleanly.
+    """
+    unpack_base = (work_dir / "kexts-unpack") if work_dir is not None else None
+    unpack_idx = 0
+
+    def _expand_archive(arch: Path) -> list[Path]:
+        nonlocal unpack_idx, unpack_base
+        if unpack_base is None:
+            unpack_base = Path(tempfile.mkdtemp(prefix="namios-kexts-unpack-"))
+        unpack_idx += 1
+        stem = arch.name.replace("/", "_")
+        return _unpack_kext_archive(arch, unpack_base / f"{unpack_idx:02d}-{stem}")
+
     raw: list[Path] = []
     if oss_root is not None:
         raw.extend(find_staged_kexts(oss_root))
     for art in slot_artifacts or []:
         p = Path(art["path"])
-        if p.is_file() and p.suffix.lower() == ".kext":
+        kind = art.get("kind", "")
+        if kind in ("kext_pack_tar", "kext_pack_zip") or _is_kext_archive(p):
+            raw.extend(_expand_archive(p))
+        elif p.is_file() and p.suffix.lower() == ".kext":
             raw.append(p)
     if kexts_dir is not None:
         kd = Path(kexts_dir)
-        if not kd.is_dir():
-            raise InstallerError(f"Drop-in kexts directory not found: {kd}")
-        raw.extend(sorted(p for p in kd.glob("*.kext") if p.is_file()))
+        if _is_kext_archive(kd):
+            raw.extend(_expand_archive(kd))
+        elif kd.is_dir():
+            raw.extend(sorted(p for p in kd.glob("*.kext") if p.is_file()))
+        else:
+            raise InstallerError(f"Drop-in kexts directory or archive not found: {kd}")
     for kp in kext_paths or []:
         p = Path(kp)
-        if p.is_dir():
+        if _is_kext_archive(p):
+            raw.extend(_expand_archive(p))
+        elif p.is_dir():
             raw.extend(sorted(f for f in p.glob("*.kext") if f.is_file()))
         elif p.is_file():
             raw.append(p)
         else:
             raise InstallerError(f"Drop-in kext path not found: {p}")
 
-    seen: set[str] = set()
-    out: list[Path] = []
+    # Deduplicate by basename so explicit user kexts cleanly override staged OSS kexts of the same name
+    by_name: dict[str, Path] = {}
     for p in raw:
-        rp = os.path.realpath(p)
-        if rp not in seen:
-            seen.add(rp)
-            out.append(p)
-    return out
+        by_name[p.name] = p
+    return [by_name[k] for k in sorted(by_name)]
 
 
 def validate_kexts_for_kernel(
@@ -913,6 +1015,7 @@ def run_build(
         slot_artifacts=slots.get("kexts", {}).get("artifacts", []),
         kexts_dir=cfg.kexts_dir,
         kext_paths=cfg.kext_paths,
+        work_dir=cfg.work_dir,
     )
     validated_kexts: list[dict[str, Any]] = []
     if all_kexts:

@@ -196,15 +196,15 @@ supporting early FDT / storage / display drivers before rootfs mount:
       --include-kext-sdk \
       --output dist/namios-oss.tar.gz
   ```
-- **Build a complete `boot.img` + TWRP ZIP with user-dropped `.kext`s (CLI):**
+- **Build a complete `boot.img` + TWRP ZIP with user-dropped `.kext`s or a `namios-kexts-*.tar.gz` pack (CLI):**
   ```bash
   ./installer/ios27-installer build \
       --inputs ~/ios27-redfin-installer/inputs \
-      --kexts ./my-device-kexts \
+      --kexts ./namios-kexts-redfin-v27.3.tar.gz \
       --output ~/ios27-redfin-installer/out
   ```
-- **Or drag & drop `*.kext` files directly into the Web UI** (`./installer/ios27-installer ui`) or set the
-  **Drop-In Kexts Folder** under *Advanced options*.
+- **Or drag & drop `namios-kexts-*.tar.gz` / `*.kext` files directly into the Web UI** (`./installer/ios27-installer ui`) or set the
+  **Drop-In Kexts Folder or Archive** under *Advanced options*.
 - **At boot (`core/nami_kext.c`):** XNU validates the CRC32-protected `NAMIKEXT` manifest and each kext's
   `__nami_kext_meta` (`NAMI_KPI_ABI_VERSION`), applies strict 16 KiB W^X page permissions (`__TEXT` ROX,
   `__DATA_CONST`+GOT RNX, `__DATA` RWNX; rejected kexts are never executable), runs `__nami_fdt`, `__init_entry_set`,

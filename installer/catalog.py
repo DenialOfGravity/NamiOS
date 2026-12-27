@@ -362,9 +362,14 @@ INPUT_SLOTS: tuple[InputSlotSpec, ...] = (
         ),
         where_to_get=(
             "Build custom drivers with `python3 tools/mk-nami-kext.py` or drop a community "
-            "device driver `.kext` pack folder here (or pass `--kexts DIR` on the CLI)."
+            "device driver `.kext` pack (`namios-kexts-*.tar.gz` / `.zip` or folder) here "
+            "(or pass `--kexts DIR_OR_TARBALL` on the CLI)."
         ),
-        accepted_formats=("*.kext (relocatable ARM64 Mach-O with NAMI_KEXT_META)", "Folder containing *.kext files"),
+        accepted_formats=(
+            "namios-kexts-*.tar.gz / .zip (release kext pack archive)",
+            "*.kext (relocatable ARM64 Mach-O with NAMI_KEXT_META)",
+            "Folder containing *.kext files",
+        ),
         enables="Drop-in hardware drivers on top of a generic NamiOS base kernel without recompiling XNU",
     ),
 )

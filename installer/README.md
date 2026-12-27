@@ -37,10 +37,10 @@ This starts a local server on `http://127.0.0.1:8766` and opens the installer in
 ./installer/ios27-installer pull-device --out ~/ios27-redfin-installer/inputs/pixel5-pulled
 
 # 4. Run the complete rootless build -> TWRP ZIP + boot.img + APFS rootfs
-#    (optionally pass --kexts DIR to bundle drop-in *.kext driver packs without compiling XNU)
+#    (optionally pass --kexts DIR_OR_TARBALL to bundle drop-in *.kext driver packs without compiling XNU)
 ./installer/ios27-installer build --inputs ~/ios27-redfin-installer/inputs --output ~/ios27-redfin-installer/out
-# With drop-in kexts:
-./installer/ios27-installer build --inputs ~/ios27-redfin-installer/inputs --kexts ./my-device-kexts --output ~/ios27-redfin-installer/out
+# With drop-in kexts (folder or namios-kexts-*.tar.gz release tarball directly):
+./installer/ios27-installer build --inputs ~/ios27-redfin-installer/inputs --kexts ./namios-kexts-redfin-v27.3.tar.gz --output ~/ios27-redfin-installer/out
 
 # 5. Safe RAM-only test boot (writes NOTHING to flash)
 ./installer/ios27-installer flash --mode ram-boot --output ~/ios27-redfin-installer/out

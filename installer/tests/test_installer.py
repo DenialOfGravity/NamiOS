@@ -1230,3 +1230,85 @@ def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
     assert rargs.tag == "v27.3-test"
     assert rargs.device == "redfin"
 
+
+def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path):
+    """installer accepts namios-kexts-*.tar.gz directly via dropzone/inputs and --kexts, verifies SHA-256, and deduplicates overrides."""
+    import shutil
+    import tarfile
+    from installer.builder import collect_dropin_kexts
+    from installer.oss_pack import pack_oss_release
+
+    pf = tmp_path / "pf27"
+    (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=1)
+    (pf / "builds" / "shim" / "s1").mkdir(parents=True)
+    (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 512)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle" / "NamiMetal").write_bytes(b"HM")
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver").mkdir(parents=True)
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver" / "RedwoodAudio").write_bytes(b"RA")
+
+    kdir = tmp_path / "redfin-kexts"
+    kdir.mkdir()
+    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
+    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="1.0.0", kpi_abi=1)
+
+    rel_dir = tmp_path / "rel"
+    pack_oss_release(
+        release_dir=rel_dir,
+        tag="v27.3-drop",
+        device="redfin",
+        repo_root=REPO_ROOT,
+        pf27_dir=pf,
+        generic_kernel=kern,
+        kexts_dir=kdir,
+        include_host_pacstrip=False,
+        verify_driverless=True,
+        log=lambda _: None,
+    )
+    kexts_tar = rel_dir / "namios-kexts-redfin-v27.3-drop.tar.gz"
+    oss_tar = rel_dir / "namios-oss-v27.3-drop.tar.gz"
+
+    # 1. Scanner classifies dropped namios-kexts-*.tar.gz into the kexts slot
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    shutil.copy2(kexts_tar, inputs / kexts_tar.name)
+    report = scan_inputs(input_dir=inputs, repo_root=REPO_ROOT, pf27_dir=pf, work_dir=tmp_path / "work")
+    kexts_slot = next(s for s in report["slots"] if s["id"] == "kexts")
+    assert kexts_slot["status"] == "ready"
+    assert len(kexts_slot["artifacts"]) == 1
+    assert kexts_slot["artifacts"][0]["kind"] == "kext_pack_tar"
+    assert kexts_slot["artifacts"][0]["details"]["device"] == "redfin"
+    assert set(kexts_slot["artifacts"][0]["details"]["kext_files"]) == {"periph-redfin.kext", "qcom-sm7250.kext"}
+
+    # 2. collect_dropin_kexts unpacks tarball from both --kexts and slot_artifacts and deduplicates against oss_root
+    oss_stage = resolve_oss_bundle(
+        [{"kind": "oss_tar", "path": str(oss_tar)}],
+        work_dir=tmp_path / "stage",
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    collected_cli = collect_dropin_kexts(oss_root=oss_stage, kexts_dir=kexts_tar, work_dir=tmp_path / "work-cli")
+    assert [p.name for p in collected_cli] == ["periph-redfin.kext", "qcom-sm7250.kext"]
+    assert all("kexts-unpack" in str(p) for p in collected_cli)  # explicit archive overrides staged OSS copies
+
+    collected_slot = collect_dropin_kexts(
+        oss_root=oss_stage,
+        slot_artifacts=kexts_slot["artifacts"],
+        work_dir=tmp_path / "work-slot",
+    )
+    assert [p.name for p in collected_slot] == ["periph-redfin.kext", "qcom-sm7250.kext"]
+
+    # 3. Tampered kext inside tarball fails SHA-256 manifest verification cleanly
+    tamper_dir = tmp_path / "tamper"
+    with tarfile.open(kexts_tar, "r:gz") as tf:
+        tf.extractall(tamper_dir)
+    target_k = next(tamper_dir.rglob("periph-redfin.kext"))
+    target_k.write_bytes(target_k.read_bytes() + b"\x00")
+    bad_tar = tmp_path / "namios-kexts-bad.tar.gz"
+    with tarfile.open(bad_tar, "w:gz") as tf:
+        for child in tamper_dir.iterdir():
+            tf.add(child, arcname=child.name)
+    with pytest.raises(InstallerError, match="SHA-256 mismatch"):
+        collect_dropin_kexts(kexts_dir=bad_tar, work_dir=tmp_path / "work-bad")
+

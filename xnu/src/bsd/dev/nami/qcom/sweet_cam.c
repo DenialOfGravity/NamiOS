@@ -1082,8 +1082,7 @@ extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 #define GCC_CAMERA_SF_AXI       0x02cu
 
 #define CAP_POOL_BYTES          (32u << 20)     /* two of the largest frames (IMX363 4032x3024 RAW10: 15.3 MB) */
-#define IFE_STREAM              0x800u
-#define IFE_STREAM_MASK         0x5e0u
+/* IFE stream ID and mask loaded from NAMI_STREAM_CAM_IFE */
 
 static struct {
 	vm_offset_t camcc, csid, ife, smmu, smmu_gr1, smmu_cb, frames_va;
@@ -1374,6 +1373,14 @@ cap_clocks_down(void)
 static bool
 cap_smmu_up_locked(void)
 {
+	uint32_t ife_sid = 0, ife_mask = 0;
+	if (!nami_soc_stream(NAMI_STREAM_CAM_IFE, &ife_sid, &ife_mask)) {
+		printf("SWEET CAM: missing cam_ife board stream ID, skipping capture DMA\n");
+		give_up("missing cam_ife stream ID");
+		return false;
+	}
+	ife_sid &= 0x7fffu;
+	ife_mask &= 0x7fffu;
 	uint32_t id0 = rd(cap.smmu, 0x20), id1 = rd(cap.smmu, 0x24);
 	uint32_t nsmr = id0 & 0xff, ncb = id1 & 0xff, psize = (id1 >> 31) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
 	uint64_t used[4] = { 0 };
@@ -1394,7 +1401,7 @@ cap_smmu_up_locked(void)
 			used[(s2cr & 0xff) / 64] |= 1ull << ((s2cr & 0xff) % 64);
 		}
 		uint32_t id = smr & 0x7fff, m = (smr >> 16) & 0x7fff;
-		if (((id ^ IFE_STREAM) & ~(m | IFE_STREAM_MASK) & 0x7fff) == 0) {
+		if (((id ^ ife_sid) & ~(m | ife_mask) & 0x7fffu) == 0) {
 			printf("SWEET CAM: SMR%u %#x (S2CR %#x) already takes the IFE streams: left alone\n", i, smr, s2cr);
 			give_up("the IFE streams are somebody's");
 			return false;
@@ -1444,14 +1451,14 @@ cap_smmu_up_locked(void)
 	wr(cap.smmu, psize + 4 * cb, 0x1f000);          /* CBAR: S1, S2 bypass, as ABL's banks */
 	wr(cap.smmu_cb, 0, 0xe0);                       /* SCTLR: fault config, M = 0 (no translation) */
 	wr(cap.smmu, 0xc00 + 4 * free_smr, cb);         /* S2CR: translate through it */
-	wr(cap.smmu, 0x800 + 4 * free_smr, 1u << 31 | IFE_STREAM_MASK << 16 | IFE_STREAM);
+	wr(cap.smmu, 0x800 + 4 * free_smr, 1u << 31 | ife_mask << 16 | ife_sid);
 	wr(cap.smmu, 0x70, 0);                          /* sTLBGSYNC */
 	for (int i = 0; i < 1000 && (rd(cap.smmu, 0x74) & 1u); i++) {
 		delay(10);
 	}
 	cap.smmu_set = true;
-	printf("SWEET CAM: SMMU: IFE streams %#x/%#x -> CB%u (translation off) via SMR%u: SMR %#x S2CR %#x\n", IFE_STREAM,
-	    IFE_STREAM_MASK, cb, free_smr, rd(cap.smmu, 0x800 + 4 * free_smr), rd(cap.smmu, 0xc00 + 4 * free_smr));
+	printf("SWEET CAM: SMMU: IFE streams %#x/%#x -> CB%u (translation off) via SMR%u: SMR %#x S2CR %#x\n", ife_sid,
+	    ife_mask, cb, free_smr, rd(cap.smmu, 0x800 + 4 * free_smr), rd(cap.smmu, 0xc00 + 4 * free_smr));
 	return true;
 }
 

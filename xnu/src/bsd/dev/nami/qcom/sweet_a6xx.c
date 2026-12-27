@@ -1671,9 +1671,10 @@ int a6_map_replaced;
 
 /* 4K entries for [iova, iova + n * 4K) taking the physical address of each 4K page from pa_of. */
 static int map_4k(struct a6_gpu *g, uint64_t iova, uint32_t n4k, uint64_t (*pa_of)(const void *, uint32_t),
-		  const void *arg)
+		  const void *arg, bool ro)
 {
 	static uint64_t pte[512], old[512];
+	const uint64_t ap = ro ? (3u << 6) : (1u << 6);	/* GPU-48 B6: AP=11 (RO) vs AP=01 (RW) */
 	uint64_t l1 = a6_pool_pa(g, A6_OFF_GT_L1);
 	a6_map_replaced = 0;
 	for (uint32_t i = 0; i < n4k;) {
@@ -1686,7 +1687,7 @@ static int map_4k(struct a6_gpu *g, uint64_t iova, uint32_t n4k, uint64_t (*pa_o
 		}
 		unsigned first = (va >> 12) & 0x1ff, k = 0;
 		while (first + k < 512 && i < n4k)
-			pte[k++] = pa_of(arg, i++) | (1u << 10) | (3u << 8) | (1u << 6) | 3u;
+			pte[k++] = pa_of(arg, i++) | (1u << 10) | (3u << 8) | ap | 3u;
 		if (a6_map_check && !a6_map_replaced) {
 			/* 1039: an entry valid before may be in the SMMU's TLB: the caller must invalidate */
 			a6_read(l3 + 8ull * first, old, 8ull * k);
@@ -1708,7 +1709,7 @@ static uint64_t linear_pa(const void *arg, uint32_t i)
 
 int a6_map(struct a6_gpu *g, uint64_t iova, uint64_t pa, uint64_t size)
 {
-	return map_4k(g, iova, (uint32_t)((size + 0xfff) >> 12), linear_pa, &pa);
+	return map_4k(g, iova, (uint32_t)((size + 0xfff) >> 12), linear_pa, &pa, false);
 }
 
 struct page_list {
@@ -1722,12 +1723,17 @@ static uint64_t list_pa(const void *arg, uint32_t i)
 	return l->pages[i >> l->shift] + 0x1000ull * (i & ((1u << l->shift) - 1));
 }
 
-int a6_map_pages(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t page_size)
+int a6_map_pages_prot(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t page_size, bool ro)
 {
 	struct page_list l = { pages, 0 };
 	while ((0x1000u << l.shift) < page_size)
 		l.shift++;
-	return map_4k(g, iova, npages << l.shift, list_pa, &l);
+	return map_4k(g, iova, npages << l.shift, list_pa, &l, ro);
+}
+
+int a6_map_pages(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t page_size)
+{
+	return a6_map_pages_prot(g, iova, pages, npages, page_size, false);
 }
 
 /* 1316: the 2 MB blocks the last a6_unmap cleared (their VAs, the first A6_UNMAP_BLOCKS_MAX), for per-VA TLB invalidates */
@@ -1798,10 +1804,11 @@ void a6_unmap(struct a6_gpu *g, uint64_t iova, uint64_t size)
  */
 uint32_t a6_map_big_blocks, a6_map_big_contig;
 int a6_map_attridx;	/* 1317: MAIR index of the v2 mappings made here (2 = system cache, kern.sweet_gpu_llcc) */
-int a6_map_pages_big(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages)
+int a6_map_pages_big_prot(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages, bool ro)
 {
 	static uint64_t pte[512], old[512];
-	const uint64_t attrs = (1u << 10) | (3u << 8) | (1u << 6) | ((uint64_t)(a6_map_attridx & 7) << 2);
+	const uint64_t ap = ro ? (3u << 6) : (1u << 6);	/* GPU-48 B6: AP=11 (RO) vs AP=01 (RW) */
+	const uint64_t attrs = (1u << 10) | (3u << 8) | ap | ((uint64_t)(a6_map_attridx & 7) << 2);
 	uint64_t l1 = a6_pool_pa(g, A6_OFF_GT_L1);
 	a6_map_replaced = 0;
 	for (uint32_t i = 0; i < npages;) {
@@ -1860,6 +1867,11 @@ int a6_map_pages_big(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uin
 		i += k;
 	}
 	return 0;
+}
+
+int a6_map_pages_big(struct a6_gpu *g, uint64_t iova, const uint64_t *pages, uint32_t npages)
+{
+	return a6_map_pages_big_prot(g, iova, pages, npages, false);
 }
 
 void a6_unmap_high(struct a6_gpu *g)

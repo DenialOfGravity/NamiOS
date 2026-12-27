@@ -108,6 +108,29 @@ a6_preempt_unlock(unsigned long flags)
 volatile bool sweet_gpu_is_ready;
 #define gpu_ready sweet_gpu_is_ready
 static volatile bool gpu_slumbering;
+/* GPU-48 B2: lock-free reader gate preventing uncached GREG(0x0980/0x0981) reads during a6_slumber()/a6_recover().
+ * Bit 31 (GPU_TS_BLOCKED) blocks new readers; bits 0..30 count active in-flight a6_timestamp() readers.
+ * Starts blocked until gpu_ready becomes true; transitions are serialized under sweet_gpu_lock. */
+#define GPU_TS_BLOCKED  0x80000000u
+static volatile uint32_t gpu_ts_gate = GPU_TS_BLOCKED;
+
+static void
+gpu_ts_block_locked(void)
+{
+	__atomic_fetch_or(&gpu_ts_gate, GPU_TS_BLOCKED, __ATOMIC_ACQ_REL);
+	while ((__atomic_load_n(&gpu_ts_gate, __ATOMIC_ACQUIRE) & ~GPU_TS_BLOCKED) != 0) {
+		delay(1);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+gpu_ts_unblock_locked(void)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+	__atomic_fetch_and(&gpu_ts_gate, ~GPU_TS_BLOCKED, __ATOMIC_RELEASE);
+}
+
 static int gpu_slumber_cfg = 1;        /* KMV-08: kern.sweet_gpu_slumber default 1 */
 static uint32_t gpu_slumber_cnt, gpu_wake_cnt, gpu_slumber_err, gpu_last_wake_ms;
 /*
@@ -557,6 +580,7 @@ gpu_thread(void *arg __unused, wait_result_t wr __unused)
 		gpu_ready = true;
 		gpuperf_program_locked("power-up");     /* 1160: nothing unless kern.sweet_gpuperf_sel is set */
 		sweet_llcc_gpu_program(A6_SMMU_CB(gpu.gpu_cb));        /* 1317 */
+		gpu_ts_unblock_locked();
 	}
 	lck_mtx_unlock(&sweet_gpu_lock);
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -1074,12 +1098,16 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			if (gpu_irq_attached && gpu_irq_on) {
 				sweet_spi_mask(gpu_irq_intid, true);
 			}
+			/* GPU-48 B2: mark slumbering and drain any lock-free MMIO timestamp readers BEFORE collapsing GX/CX. */
+			__atomic_store_n(&gpu_slumbering, true, __ATOMIC_RELEASE);
+			gpu_ts_block_locked();
 			if (a6_slumber(&gpu) == 0) {
-				gpu_slumbering = true;
-				gpu_slumber_cnt++;
+				__atomic_fetch_add(&gpu_slumber_cnt, 1, __ATOMIC_RELAXED);
 				counter_on = false;
 				last_abs = 0;
 			} else {
+				__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
+				gpu_ts_unblock_locked();
 				gpu_slumber_err++;
 				if (gpu_irq_attached && gpu_irq_on) {
 					sweet_spi_mask(gpu_irq_intid, false);
@@ -1525,12 +1553,13 @@ sweet_gpu_ensure_awake_locked(void)
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	gpu_last_wake_ms = (uint32_t)(ns / NSEC_PER_MSEC);
 	if (rc == 0) {
-		gpu_slumbering = false;
 		gpu_wake_cnt++;
 		tlbva_cpre = -1;
 		gpuperf_program_locked("wake");
 		sweet_llcc_gpu_program(A6_SMMU_CB(gpu.gpu_cb));
 		a6_tlb_flush(&gpu);
+		__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
+		gpu_ts_unblock_locked();
 		if (gpu_irq_attached && gpu_irq_on) {
 			sweet_spi_mask(gpu_irq_intid, false);
 		}
@@ -1631,12 +1660,14 @@ gpu_recover_locked(const char *why)
 	a6_log("%s: the job of pid %d (ring %u) hung or faulted\n", why, lost[slot_idx].culprit, cur);
 	gpuhang_dump_locked(why);       /* 1161: kern.sweet_gpuhang_dump */
 	recoveries++;
+	gpu_ts_block_locked();
 	if (a6_recover(&gpu)) {
 		a6_log("%s: GPU not recovered\n", why);
 		gpu_ready = false;
 	} else {
 		gpuperf_program_locked("recovery");     /* 1160: the soft reset lost the selects */
 		sweet_llcc_gpu_program(A6_SMMU_CB(gpu.gpu_cb));        /* 1317: GBIF and the bank's MAIR again */
+		gpu_ts_unblock_locked();
 	}
 	a6_fence_force(&gpu);
 	sweet_surface_gpu_kick();       /* GPU-19: kick after a6_recover/a6_fence_force so forced fences are visible */
@@ -3612,12 +3643,14 @@ tlbva_after_unmap_locked(uint64_t iova, uint64_t size)
 }
 
 /* 4K pages at iova (inside the caller's window), then a TLB flush (1316: per-VA maintenance, big descriptors). */
+int sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions);
 int
-sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages)
+sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions)
 {
 	if (!gpu_ready || npages == 0 || iova < WIN_BASE) {
 		return -1;
 	}
+	bool ro = (permissions & 2u) == 0;
 	lck_mtx_lock(&sweet_gpu_lock);
 	ui90_switches_locked();
 	int saved_check = a6_map_check;
@@ -3625,7 +3658,8 @@ sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages)
 		a6_map_check = 1;
 		tlbva_cpre_locked();
 	}
-	int rc = sweet_gpu_bigmap ? a6_map_pages_big(&gpu, iova, pages, npages) : a6_map_pages(&gpu, iova, pages, npages, 0x1000);
+	int rc = sweet_gpu_bigmap ? a6_map_pages_big_prot(&gpu, iova, pages, npages, ro) :
+	    a6_map_pages_prot(&gpu, iova, pages, npages, 0x1000, ro);
 	if (rc) {
 		a6_unmap(&gpu, iova, (uint64_t)npages << 12);
 	}
@@ -3637,6 +3671,12 @@ sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages)
 	}
 	lck_mtx_unlock(&sweet_gpu_lock);
 	return rc;
+}
+
+int
+sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages)
+{
+	return sweet_gpu_map_at_prot(iova, pages, npages, 3u);
 }
 
 void
@@ -4353,13 +4393,41 @@ sweet_gpu_lost_spare(uint64_t *epoch, uint32_t last_fence, int self_pid, uint32_
 uint64_t
 sweet_gpu_recoveries(void)
 {
-	return recoveries;
+	return __atomic_load_n(&recoveries, __ATOMIC_RELAXED);
+}
+
+uint64_t sweet_gpu_suspends(void);
+uint64_t
+sweet_gpu_suspends(void)
+{
+	return (uint64_t)__atomic_load_n(&gpu_slumber_cnt, __ATOMIC_RELAXED) +
+	    __atomic_load_n(&recoveries, __ATOMIC_RELAXED);
 }
 
 uint64_t
 sweet_gpu_timestamp(void)
 {
-	return (gpu_ready && !gpu_slumbering) ? a6_timestamp(&gpu) : 0;
+	if (!__atomic_load_n(&gpu_ready, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	/* GPU-48 B2: lock-free reader acquisition against GPU_TS_BLOCKED. Disabling local interrupts across
+	 * the 3-4 MMIO reads guarantees gpu_ts_block_locked() drains in <1 us with zero sweet_gpu_lock contention. */
+	boolean_t ie = ml_set_interrupts_enabled(FALSE);
+	uint32_t st = __atomic_load_n(&gpu_ts_gate, __ATOMIC_ACQUIRE);
+	for (;;) {
+		if (st & GPU_TS_BLOCKED) {
+			ml_set_interrupts_enabled(ie);
+			return 0;
+		}
+		if (__atomic_compare_exchange_n(&gpu_ts_gate, &st, st + 1u, false,
+		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			break;
+		}
+	}
+	uint64_t ts = a6_timestamp(&gpu);
+	__atomic_fetch_sub(&gpu_ts_gate, 1u, __ATOMIC_RELEASE);
+	ml_set_interrupts_enabled(ie);
+	return ts;
 }
 
 /*

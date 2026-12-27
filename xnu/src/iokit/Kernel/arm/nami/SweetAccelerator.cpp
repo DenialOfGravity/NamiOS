@@ -59,6 +59,7 @@ void flush_dcache64(addr64_t addr, unsigned count, int phys);
 int sweet_gpu_window_alloc(uint64_t *base, uint64_t *size);
 void sweet_gpu_window_free(uint64_t base);
 int sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
+int sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions);
 void sweet_gpu_unmap_at(uint64_t iova, uint64_t len);
 uint32_t sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, uint32_t flags, bool *busy);  /* 1104: flags */
 void sweet_scan_wait_surfaces(const uint32_t *ids, const uint8_t *writes, uint32_t n);
@@ -67,6 +68,7 @@ int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
 bool sweet_gpu_lost(uint64_t *epoch, uint32_t last_fence);
 bool sweet_gpu_lost_spare(uint64_t *epoch, uint32_t last_fence, int self_pid, uint32_t *spared);
 uint64_t sweet_gpu_recoveries(void);
+uint64_t sweet_gpu_suspends(void);
 uint64_t sweet_gpu_timestamp(void);
 int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 int sweet_gpu_pool_alloc_owned(uint64_t bytes, uint64_t *pa, int owner, int *zeroed);
@@ -102,7 +104,10 @@ struct SweetV2BO {
 	uint64_t pool_pa;               /* allocated (contiguous): its memory in the GPU pool */
 	IOAddressRange *sg_ranges;      /* GPU-16: non-NULL when allocated via SG (sg_count chunks) */
 	uint32_t sg_count;              /* GPU-16: 0 = contiguous pool_pa, >0 = sg_ranges[sg_count] */
+	uint32_t permissions;           /* GPU-48 B6: mapped permissions (1=RO, 3=RW) */
+	uint32_t align_log2;            /* GPU-48 B6: requested alignment log2 (12..24) */
 	bool imported;                  /* the client's own pages (no CPU-map token) */
+	bool readOnly;                  /* GPU-48 B6: imported pages could only be pinned read-only */
 	bool evicted;                   /* GPU-23: imported volatile IOSurface emptied while handle live; iova, bytes and
 	                                 * evictToken stay (GPU-43: sweet_mtl_reback_surface maps the new pages there) */
 	uint64_t evictToken;            /* which emptying took the pages (surface ids are reused) */
@@ -191,7 +196,7 @@ class NamiAcceleratorUserClient : public IOUserClient {
 	SweetV2BO *v2Find(uint64_t handle);
 	IOReturn v2NewSlot(IOMemoryDescriptor *md, uint64_t bytes, bool imported, uint64_t *handle);
 	void v2Release(SweetV2BO *bo);
-	IOReturn v2MapPages(SweetV2BO *bo, uint64_t iova);      /* GPU-43: was inline in BoMap */
+	IOReturn v2MapPages(SweetV2BO *bo, uint64_t iova, uint32_t permissions); /* GPU-43/GPU-48 B6 */
 	bool v2BoSurface(SweetV2BO *bo);         /* 1258 */
 	uint32_t v2CollectSurfaces(const NativeAdrenoAbiSubmitBo *list, uint32_t count, bool listed, uint32_t *ids,
 	    uint64_t *pas, uint8_t *writes);     /* 1258 */
@@ -348,10 +353,15 @@ sweet_mtl_evict_surface(uint32_t surf_id, uint64_t surf_pa, uint64_t token)
 			if ((bo->surfId == surf_id && (surf_pa == 0 || bo->surfPA == surf_pa)) ||
 			    (surf_pa != 0 && bo->surfPA == surf_pa)) {
 				const uint64_t iova = bo->iova, bytes = bo->bytes;
+				const uint32_t perms = bo->permissions, align = bo->align_log2;
+				const bool ro = bo->readOnly;
 				c->v2Release(bo);
 				bo->evicted = true;
 				bo->iova = iova;
 				bo->bytes = bytes;
+				bo->permissions = perms;
+				bo->align_log2 = align;
+				bo->readOnly = ro;
 				bo->evictToken = token;
 				evicted++;
 			}
@@ -389,10 +399,11 @@ sweet_mtl_reback_surface(uint32_t surf_id, IOMemoryDescriptor *mem, uint64_t sur
 				continue;
 			}
 			const uint64_t iova = bo->iova;
+			const uint32_t perms = bo->readOnly ? 1u : (bo->permissions != 0 ? bo->permissions : 3u);
 			mem->retain();
 			bo->md = mem;
 			bo->iova = 0;
-			if (iova != 0 && c->v2MapPages(bo, iova) != kIOReturnSuccess) {
+			if (iova != 0 && c->v2MapPages(bo, iova, perms) != kIOReturnSuccess) {
 				bo->md = NULL;
 				bo->iova = iova;
 				mem->complete();
@@ -461,17 +472,25 @@ NamiAcceleratorUserClient::v2PoolAllowed(uint64_t len)
 	if (fSystem) {
 		return true;
 	}
+	const uint64_t cap = (uint64_t)cap_mb << 20;
 	const uint64_t reserve = ((uint64_t)reserve_mb << 20) / (len < (1ULL << 20) ? 4 : len <= (4ULL << 20) ? 2 : 1);
 	const char *why = NULL;
-	if (cap_mb != 0 && fPoolBytes + fReuseBytes + len > ((uint64_t)cap_mb << 20)) {
+
+	/* GPU-48 B1: protect fPoolBytes, fReuseBytes, and v2ReuseDrain() with fLock, then unlock BEFORE
+	 * calling sweet_mtl_reuse_drain_all() to preserve strict lock order sweet_mtl_reg_lock -> c->fLock. */
+	IOLockLock(fLock);
+	if (cap_mb != 0 && fPoolBytes + fReuseBytes + len > cap) {
 		/* GPU-36: charge fReuseBytes against cap_mb; drain own reuse cache first before refusing */
-		if (fReuseBytes != 0 && fPoolBytes + len <= ((uint64_t)cap_mb << 20)) {
+		if (fReuseBytes != 0 && fPoolBytes + len <= cap) {
 			v2ReuseDrain();
 		}
 	}
-	if (cap_mb != 0 && fPoolBytes + fReuseBytes + len > ((uint64_t)cap_mb << 20)) {
-		why = "its cap (kern.sweet_gpu_cap_mb)";
-	} else if (sweet_gpu_pool_avail() < len + reserve) {
+	if (cap_mb != 0 && fPoolBytes + fReuseBytes + len > cap) {
+		why = "its cap (nami.gpu.cap_mb)";
+	}
+	IOLockUnlock(fLock);
+
+	if (why == NULL && sweet_gpu_pool_avail() < len + reserve) {
 		/* 1097: other clients' reuse caches count as used; give them back before refusing */
 		if (sweet_mtl_drainall != 0 && sweet_mtl_reuse_drain_all() != 0 &&
 		    sweet_gpu_pool_avail() >= len + reserve) {
@@ -480,12 +499,22 @@ NamiAcceleratorUserClient::v2PoolAllowed(uint64_t len)
 		why = "the compositor's reserve (kern.sweet_gpu_reserve_mb)";
 	}
 	if (why != NULL) {
+		uint32_t refused = 0;
+		uint64_t pool_bytes = 0;
+		bool log_it = false;
+		IOLockLock(fLock);
 		fRefused++;
+		refused = fRefused;
+		pool_bytes = fPoolBytes;
 		/* GPU-16: first 4, powers of 2 up to 4096, then every 65536th (prevents klog floods) */
-		if (!fCapLogged || fRefused <= 4 || (fRefused <= 4096 && (fRefused & (fRefused - 1)) == 0) || (fRefused % 65536) == 0) {
+		if (!fCapLogged || refused <= 4 || (refused <= 4096 && (refused & (refused - 1)) == 0) || (refused % 65536) == 0) {
 			fCapLogged = true;
+			log_it = true;
+		}
+		IOLockUnlock(fLock);
+		if (log_it) {
 			IOLog("SWEET MTL: v2 %s: %llu MB buffer refused #%u (holds %llu MB, %llu MB of the pool free, largest block %llu KB): %s\n",
-			    fName, len >> 20, fRefused, fPoolBytes >> 20, sweet_gpu_pool_avail() >> 20, sweet_gpu_pool_largest() >> 10, why);
+			    fName, len >> 20, refused, pool_bytes >> 20, sweet_gpu_pool_avail() >> 20, sweet_gpu_pool_largest() >> 10, why);
 		}
 	}
 	return why == NULL;
@@ -572,11 +601,14 @@ NamiAcceleratorUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 	} else {
 		r = v2Method(selector, isz ? args->structureInput : NULL, isz, o, &osz);
 	}
-	SWEET_TRACE_END(SWT_ACCEL_SEL, m, r, fLastFence, 0);
+	SWEET_TRACE_END(SWT_ACCEL_SEL, m, r, __atomic_load_n(&fLastFence, __ATOMIC_RELAXED), 0);
 	/* 0928: every refused v2 call, the first 40 of each client (Turnip loses its device over most of them) */
-	if (r != kIOReturnSuccess && fV2Errors++ < 40) {
-		IOLog("SWEET MTL: v2 %s: method %u refused: 0x%x (#%u)\n", fName,
-		    isz >= 8 && w[0] == SWEET_V2_TUNNEL ? w[1] : selector, r, fV2Errors);
+	if (r != kIOReturnSuccess) {
+		uint32_t errn = __atomic_fetch_add(&fV2Errors, 1, __ATOMIC_RELAXED);
+		if (errn < 40) {
+			IOLog("SWEET MTL: v2 %s: method %u refused: 0x%x (#%u)\n", fName,
+			    isz >= 8 && w[0] == SWEET_V2_TUNNEL ? w[1] : selector, r, errn + 1);
+		}
 	}
 	if (o != NULL) {
 		args->structureOutputSize = r == kIOReturnSuccess ? osz : 0;
@@ -616,7 +648,10 @@ NamiAcceleratorUserClient::v2NewSlot(IOMemoryDescriptor *md, uint64_t bytes, boo
 	fBO[i].md = md;
 	fBO[i].bytes = bytes;
 	fBO[i].iova = 0;
+	fBO[i].permissions = 0;
+	fBO[i].align_log2 = 12;
 	fBO[i].imported = imported;
+	fBO[i].readOnly = false;
 	*handle = i + 1;
 	return kIOReturnSuccess;
 }
@@ -789,7 +824,7 @@ NamiAcceleratorUserClient::v2Release(SweetV2BO *bo)
 
 /* With fLock held: BO's pages at IOVA, in 4K steps (16K VM pages, any 4K-aligned import), mapped in pieces; all or none */
 IOReturn
-NamiAcceleratorUserClient::v2MapPages(SweetV2BO *bo, uint64_t iova)
+NamiAcceleratorUserClient::v2MapPages(SweetV2BO *bo, uint64_t iova, uint32_t permissions)
 {
 	IOReturn r = kIOReturnSuccess;
 	for (uint64_t off = 0; r == kIOReturnSuccess && off < bo->bytes;) {
@@ -807,12 +842,13 @@ NamiAcceleratorUserClient::v2MapPages(SweetV2BO *bo, uint64_t iova)
 				fPageBuf[n] = pa;
 			}
 		}
-		if (r == kIOReturnSuccess && sweet_gpu_map_at(iova + start, fPageBuf, n)) {
+		if (r == kIOReturnSuccess && sweet_gpu_map_at_prot(iova + start, fPageBuf, n, permissions)) {
 			r = kIOReturnNoResources;
 		}
 	}
 	if (r == kIOReturnSuccess) {
 		bo->iova = iova;
+		bo->permissions = permissions;
 	} else {
 		sweet_gpu_unmap_at(iova, bo->bytes);
 	}
@@ -937,13 +973,15 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		/* memory XNU does not manage (sweet_gpu.c: no cacheable alias), zeroed through a WC kernel view */
 		sweet_zombie_sweep();
 		uint64_t len = round_page_64(rq->bytes), pa = 0;
+		const uint64_t align_mask = (1ULL << rq->align_log2) - 1;
 		if (!v2PoolAllowed(len)) {
 			return kIOReturnNoMemory;
 		}
 		IOMemoryDescriptor *md = NULL;
 		IOLockLock(fLock);
 		for (unsigned i = 0; len >= (1u << 20) && i < 16; i++) {
-			if (fReuse[i].md != NULL && fReuse[i].len == len) {
+			if (fReuse[i].md != NULL && fReuse[i].len == len &&
+			    (rq->contiguous == 0 || (fReuse[i].pa & align_mask) == 0)) {
 				md = fReuse[i].md;
 				pa = fReuse[i].pa;
 				fReuse[i].md = NULL;
@@ -973,10 +1011,14 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 							if (allow_sg && back == 0) {
 								/* already logged by sweet_gpu_pool_alloc_sg */
 							}
+							IOLockLock(fLock);
 							fRefused++;
-							if (fRefused <= 4 || (fRefused <= 4096 && (fRefused & (fRefused - 1)) == 0) || (fRefused % 65536) == 0) {
+							uint32_t refused = fRefused;
+							uint64_t pool_bytes = fPoolBytes;
+							IOLockUnlock(fLock);
+							if (refused <= 4 || (refused <= 4096 && (refused & (refused - 1)) == 0) || (refused % 65536) == 0) {
 								IOLog("SWEET MTL: v2 %s: no pool block of %llu bytes #%u (holds %llu MB, %llu MB of the pool free, "
-								    "largest block %llu KB, %llu MB of caches given back)\n", fName, len, fRefused, fPoolBytes >> 20,
+								    "largest block %llu KB, %llu MB of caches given back)\n", fName, len, refused, pool_bytes >> 20,
 								    sweet_gpu_pool_avail() >> 20, sweet_gpu_pool_largest() >> 10, back >> 20);
 							}
 							return kIOReturnNoMemory;
@@ -994,14 +1036,19 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 								sg_ranges[i].length = lens[i];
 							}
 							sg_count = nseg;
-							fSgAllocs++;
-							if (fSgAllocs <= 8 || (fSgAllocs & 63) == 0) {
+							uint32_t sga = __atomic_fetch_add(&fSgAllocs, 1, __ATOMIC_RELAXED) + 1;
+							if (sga <= 8 || (sga & 63) == 0) {
 								IOLog("SWEET MTL: v2 %s: SG alloc %llu KB in %u chunks #%u (%llu MB free)\n",
-								    fName, len >> 10, nseg, fSgAllocs, sweet_gpu_pool_avail() >> 20);
+								    fName, len >> 10, nseg, sga, sweet_gpu_pool_avail() >> 20);
 							}
 						}
 					}
 				}
+			}
+			/* GPU-48 B6: enforce requested contiguous physical alignment (> 16 KB pool granule) rather than silently ignoring it. */
+			if (rq->contiguous != 0 && sg_count == 0 && (pa & align_mask) != 0) {
+				sweet_gpu_pool_free(pa, len);
+				return kIOReturnNoMemory;
 			}
 			if (sg_count > 0) {
 				/*
@@ -1047,6 +1094,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			fBO[h - 1].pool_pa = pa;
 			fBO[h - 1].sg_ranges = sg_ranges;
 			fBO[h - 1].sg_count = sg_count;
+			fBO[h - 1].align_log2 = rq->align_log2;
 			fPoolBytes += len;
 			if (fPoolBytes > fPoolPeak) {
 				fPoolPeak = fPoolBytes;
@@ -1088,9 +1136,14 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		    rq->bytes > (1ULL << NativeAdrenoAbiMaxBoBytesShift)) {
 			return kIOReturnBadArgument;
 		}
-		if (!fSystem && fImportBytes + rq->bytes > (512ULL << 20)) {
-			v2_err_log("import", "client wired-import cap (512 MB) reached");
-			return kIOReturnNoMemory;
+		if (!fSystem) {
+			IOLockLock(fLock);
+			bool over = fImportBytes + rq->bytes > (512ULL << 20);
+			IOLockUnlock(fLock);
+			if (over) {
+				v2_err_log("import", "client wired-import cap (512 MB) reached");
+				return kIOReturnNoMemory;
+			}
 		}
 		/*
 		 * 0941: the render server's imports (CA's surfaces, the camera's pictures) are tried again, up to 4 times
@@ -1099,11 +1152,13 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		 * layer. The prepare() results are logged with the refusal.
 		 */
 		IOMemoryDescriptor *md = NULL;
+		bool pinned_ro = false;
 		IOReturn pin_rw = kIOReturnSuccess, pin_ro = kIOReturnSuccess;
 		for (uint32_t attempt = 0; md == NULL && attempt < (fSystem ? 4u : 1u); attempt++) {
 			if (attempt) {
 				IOSleep(2u << attempt);
 			}
+			pinned_ro = false;
 			md = IOMemoryDescriptor::withAddressRange(rq->address, rq->bytes, kIODirectionInOut, fTask);
 			if (md != NULL && (pin_rw = md->prepare()) != kIOReturnSuccess) {
 				md->release();  /* read-only pages: pinned for reading */
@@ -1111,12 +1166,14 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 				if (md != NULL && (pin_ro = md->prepare()) != kIOReturnSuccess) {
 					md->release();
 					md = NULL;
+				} else if (md != NULL) {
+					pinned_ro = true;
 				}
 			}
 			if (md != NULL && attempt) {
-				fImportRetries++;
+				uint32_t retries = __atomic_fetch_add(&fImportRetries, 1, __ATOMIC_RELAXED) + 1;
 				IOLog("SWEET MTL: v2 %s: import of %llu KB pinned on try %u (%u so far)\n", fName, rq->bytes >> 10,
-				    attempt + 1, fImportRetries);
+				    attempt + 1, retries);
 			}
 		}
 		if (md == NULL) {
@@ -1127,8 +1184,10 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		}
 		IOLockLock(fLock);
 		uint64_t h = 0;
-		IOReturn r = v2NewSlot(md, rq->bytes, true, &h);
+		IOReturn r = (!fSystem && fImportBytes + rq->bytes > (512ULL << 20)) ? kIOReturnNoMemory :
+		    v2NewSlot(md, rq->bytes, true, &h);
 		if (r == kIOReturnSuccess) {
+			fBO[h - 1].readOnly = pinned_ro;
 			fImports++;
 			fImportBytes += rq->bytes;
 		}
@@ -1155,11 +1214,14 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			r = kIOReturnBadArgument;
 		} else if (bo->iova != 0) {
 			r = kIOReturnBusy;
-		} else if (rq->iova < fWinBase || rq->iova + bo->bytes > fWinBase + fWinSize || rq->iova + bo->bytes < rq->iova) {
+		} else if (rq->iova < fWinBase || bo->bytes > fWinSize || rq->iova - fWinBase > fWinSize - bo->bytes ||
+		    (bo->align_log2 > 12 && (rq->iova & ((1ULL << bo->align_log2) - 1)) != 0)) {
 			r = kIOReturnBadArgument;
 		}
 		if (r == kIOReturnSuccess) {
-			r = v2MapPages(bo, rq->iova);
+			/* GPU-48 B6: honor rq->permissions (1 = RO -> SMMU AP=11) and enforce RO if pages were pinned RO. */
+			uint32_t perms = bo->readOnly ? 1u : rq->permissions;
+			r = v2MapPages(bo, rq->iova, perms);
 		}
 		if (r == kIOReturnSuccess) {
 			rp->iova = rq->iova;
@@ -1225,12 +1287,15 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			nmax = SWEET_V2_IB_HW;
 		}
 		uint32_t nbuf = rq->buffer_count;
+		if (nbuf == 0 || nbuf > nmax || nbuf > SWEET_V2_IB_HW) {
+			return kIOReturnBadArgument;
+		}
 		uint32_t extra = nbuf > NativeAdrenoAbiMaxBuffers ? nbuf - NativeAdrenoAbiMaxBuffers : 0;
 		/* 1104: flags bit 0 (NativeAdrenoAbiSubmitWritesDisplay) accepted, any other bit refused as before */
 		uint32_t base = (uint32_t)(sizeof(NativeAdrenoAbiSubmit) + extra * sizeof(NativeAdrenoAbiSubmitBuffer));
 		const NativeAdrenoAbiSubmitBoList *bl = NULL;
 		const NativeAdrenoAbiSubmitBo *bos = NULL;
-		if ((rq->flags & NativeAdrenoAbiSubmitBoListFlag) != 0 && extra <= SWEET_V2_IB_HW &&
+		if ((rq->flags & NativeAdrenoAbiSubmitBoListFlag) != 0 &&
 		    inSize >= base + sizeof(NativeAdrenoAbiSubmitBoList)) {
 			/* 1258: the BOs the job uses follow the buffers */
 			bl = (const NativeAdrenoAbiSubmitBoList *)((const uint8_t *)in + base);
@@ -1242,7 +1307,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		} else if ((rq->flags & NativeAdrenoAbiSubmitBoListFlag) != 0) {
 			return kIOReturnBadArgument;
 		}
-		if (nbuf == 0 || nbuf > nmax || nbuf > SWEET_V2_IB_HW || (rq->flags & ~SWEET_V2_SUBMIT_FLAGS) ||
+		if ((rq->flags & ~SWEET_V2_SUBMIT_FLAGS) ||
 		    inSize != base || ((rq->flags & NativeAdrenoAbiSubmitKernelCoherent) != 0 && bl == NULL)) {
 			return kIOReturnBadArgument;
 		}
@@ -1252,8 +1317,9 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		uint32_t dw[SWEET_V2_IB_HW];
 		for (uint32_t i = 0; i < nbuf; i++) {
 			const NativeAdrenoAbiSubmitBuffer *b = &rq->buffers[0] + i;    /* 1038: past [15] = the appended ones */
-			if ((b->bytes & 3) || b->bytes == 0 || b->bytes / 4 > 0xfffff || b->iova < fWinBase ||
-			    b->iova + b->bytes > fWinBase + fWinSize) {
+			/* GPU-48 B5: overflow-safe window bounds check (prevents 64-bit iova + bytes wraparound) + 4-byte IB align. */
+			if ((b->iova & 3) || (b->bytes & 3) || b->bytes == 0 || b->bytes / 4 > 0xfffff ||
+			    b->iova < fWinBase || b->bytes > fWinSize || b->iova - fWinBase > fWinSize - b->bytes) {
 				return kIOReturnBadArgument;
 			}
 			iova[i] = b->iova;
@@ -1297,7 +1363,13 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			v2_err_log("submit", busy ? "busy (ring full)" : "not ready (GPU down)");
 			return busy ? kIOReturnBusy : kIOReturnNotReady;
 		}
-		fLastFence = fence;
+		/* GPU-48 B8: protect fLastFence with fLock using monotonic max per ring (or ring switch). */
+		IOLockLock(fLock);
+		if (fLastFence == 0 || ((fence ^ fLastFence) & 0x80000000u) != 0 ||
+		    (int32_t)((fence - fLastFence) << 1) > 0) {
+			__atomic_store_n(&fLastFence, fence, __ATOMIC_RELAXED);
+		}
+		IOLockUnlock(fLock);
 		rp->fence = fence;
 		if (coh) {
 			sweet_surface_coh_after(hids, hpas, hwr, nhold, fence);   /* 1314: the next IOSurfaceLock invalidates */
@@ -1325,11 +1397,19 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 	}
 	case NativeAdrenoMethodGetStatus: {
 		V2_OUT(NativeAdrenoAbiStatus);
+		/* GPU-48 B8/B6: guard fEpoch, fFaults, fSpared, fLastFence under fLock (order: fLock -> sweet_gpu_lock). */
+		bool lost = false;
+		IOLockLock(fLock);
 		if (fSystem ? sweet_gpu_lost_spare(&fEpoch, fLastFence, fPid, &fSpared) : sweet_gpu_lost(&fEpoch, fLastFence)) {
 			fFaults++;
-			v2_err_log("status", "work lost in a GPU reset: device lost for this client");
+			lost = true;
 		}
 		rp->faults = fFaults;
+		rp->suspends = sweet_gpu_suspends();
+		IOLockUnlock(fLock);
+		if (lost) {
+			v2_err_log("status", "work lost in a GPU reset: device lost for this client");
+		}
 		return kIOReturnSuccess;
 	}
 	case NativeAdrenoMethodSetMetadata:

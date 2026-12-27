@@ -81,364 +81,24 @@ now_us(void)
 	return ns / 1000;
 }
 
-static uint32_t
-mrd(vm_offset_t base, uint32_t off)
-{
-	uint32_t v = *(volatile uint32_t *)(base + off);
-
-	__asm__ volatile ("dmb oshld" ::: "memory");
-	return v;
-}
-
-static void
-mwr(vm_offset_t base, uint32_t off, uint32_t v)
-{
-	__asm__ volatile ("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(base + off) = v;
-	__asm__ volatile ("dsb osh" ::: "memory");
-}
-
-static bool
-wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
-{
-	for (unsigned i = 0; i < 5000; ++i) {
-		if (!(mrd(base, off) & mask)) {
-			return true;
-		}
-		delay(1);
-	}
-	return false;
-}
-
-/* ---- QUPv3 SE7 as an I2C master (sweet_haptic.c's SE9 code with SE7's numbers) ------------------------------------ */
+/* ---- QUPv3 SE7 I2C master & TLMM pins via shared nami_geni / nami_tlmm (SYS-14) ---- */
 
 #include <pexpert/arm64/nami_board.h>
-#define GCC_OFF_18              0x18000u        /* wrap1 core 0x18004, s_ahb 0x18008, s1 CBCR 0x1813c, RCG 0x18140 */
-#define GCC_OFF_23              0x23000u        /* wrap1 0x23138 / 0x23140 */
-#define GCC_OFF_52              0x52000u        /* APCS_CLOCK_BRANCH_ENA_VOTE_1 0x52008 */
-#define GCC_VOTE                0x008u
-#define GCC_VOTE_BITS           ((0xfu << 18) | (1u << 23))     /* wrap1 core_2x, core, m_ahb, s_ahb; s1 */
-#define GCC_S1_CBCR             0x13cu
-#define GCC_S1_RCG              0x140u
+#include "nami_tlmm.h"
+#include "nami_geni.h"
 #define CODEC_ADDR              0x57
+#define MIC_PIN_RESET           91u
+#define MIC_PIN_TDM_FIRST       49u
 
-#define SE_STATUS       0x040u
-#define SE_MCLK         0x048u
-#define SE_FW           0x068u
-#define SE_CLK_SEL      0x07cu
-#define SE_DMA          0x258u
-#define SE_TX_LEN       0x26cu
-#define SE_RX_LEN       0x270u
-#define SE_SCL          0x278u
-#define SE_CMD          0x600u
-#define SE_CTRL         0x604u
-#define SE_IRQ          0x610u
-#define SE_IRQ_EN       0x614u
-#define SE_IRQ_CLR      0x618u
-#define SE_TX           0x700u
-#define SE_RX           0x780u
-#define SE_TX_COUNT     0x800u
-#define SE_RX_COUNT     0x804u
-#define SE_TX_WM        0x80cu
-#define SE_HW_TX        0xe24u
-#define SE_HW_RX        0xe28u
-#define SE_RX_WM_IRQ    (1u << 26)
-#define SE_RX_LAST      (1u << 27)
-#define SE_TX_WM_IRQ    (1u << 30)
-#define SE_DONE         (1u << 0)
-#define SE_NACK         (1u << 10)
-#define SE_ERRORS       (0x3eu | (1u << 9) | (1u << 10) | (1u << 12) | (1u << 13) | (3u << 24) | (3u << 28))
-#define SE_EVENTS       (SE_DONE | SE_ERRORS | SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)
-#define SE_PACK0        0x0007f8feu
-#define SE_PACK1        0x000ffefeu
-
-static struct {
-	vm_offset_t se, g18, g23, g52, west6, west49, south91;
-	bool ready, dead;
-	uint32_t irq_last;
-	uint32_t rx_depth;      /* 1115: RX FIFO depth in words (bus_init) */
-} bus;
-
-/*
- * 1115: the bus is shared with the NFC controller (ST54J at 0x08, bsd/dev/sweet_nfc.c; 1117: probed only on
- * kern.sweet_nfc_probe=1 or boot-arg sweetnfc=1).
- * sweet_se7_init() / sweet_se7_xfer() take se7_lock around bus_init() and around each transfer, so the
- * codec's write+read pairs and NFC's packets never interleave. Until an NFC probe runs nobody else takes the lock.
- */
-#define SE7_RX_MAX              64u     /* longest read; reads over 8 bytes drain the FIFO while it fills */
-#define NFC_ADDR_SE7            0x08
-static LCK_GRP_DECLARE(se7_lock_group, "sweet-se7");
-static LCK_MTX_DECLARE(se7_lock, &se7_lock_group);
-extern bool sweet_nfc_tx_allowed(const uint8_t *tx, unsigned nt);
-bool sweet_se7_init(void);
-bool sweet_se7_init_nfc(void);
-int sweet_se7_xfer(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr);
+static struct nami_geni_bus *mic_se7;
 
 static bool
-bus_clocks(void)
+mic_bus_init(void)
 {
-	uint32_t cfg, dfs, sahb;
-	static const struct { vm_offset_t *page; uint32_t off; } branches[] = {
-		{ &bus.g18, 0x004 }, { &bus.g18, 0x008 }, { &bus.g23, 0x138 }, { &bus.g23, 0x140 }, { &bus.g18, GCC_S1_CBCR },
-	};
-
-	mwr(bus.g52, GCC_VOTE, mrd(bus.g52, GCC_VOTE) | GCC_VOTE_BITS);
-	cfg = mrd(bus.g18, GCC_S1_RCG + 4u);
-	dfs = mrd(bus.g18, GCC_S1_RCG + 0x14u);
-	SAY("SE7 clocks: vote %#x rcg %#x cfg %#x dfs %#x\n", mrd(bus.g52, GCC_VOTE), mrd(bus.g18, GCC_S1_RCG), cfg, dfs);
-	if (dfs & 1u) {
-		cfg = mrd(bus.g18, GCC_S1_RCG + 0x1cu);
-		if ((cfg & 0x371fu) != 1u) {
-			SAY("SE7: DFS level 0 %#x is not XO/1\n", cfg);
-			return false;
-		}
-	} else {
-		mwr(bus.g18, GCC_S1_RCG + 4u, (cfg & ~(0x371fu | (1u << 20))) | 1u);     /* XO, divider 1: 19.2 MHz */
-		mwr(bus.g18, GCC_S1_RCG, mrd(bus.g18, GCC_S1_RCG) | 1u);
-		if (!wait_clear(bus.g18, GCC_S1_RCG, 1u)) {
-			SAY("SE7: RCG update timeout\n");
-			return false;
-		}
+	if (!mic_se7) {
+		mic_se7 = nami_geni_i2c_open_se(NAMI_PA_MIC_SE, 100u, true);
 	}
-	sahb = mrd(bus.g18, 0x008);
-	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
-		if (branches[i].off == 0x008 && branches[i].page == &bus.g18 && (sahb & 2u)) {
-			continue;               /* (s_ahb is hardware clock gated: CLK_OFF reads 1 while idle, 0909) */
-		}
-		if (!wait_clear(*branches[i].page, branches[i].off, 1u << 31)) {
-			SAY("SE7: GCC branch %#x halted (%#x)\n", branches[i].off, mrd(*branches[i].page, branches[i].off));
-			return false;
-		}
-	}
-	return true;
-}
-
-static bool
-bus_init(void)
-{
-	uint32_t fw, tx, rx;
-
-	if (bus.ready) {
-		return true;
-	}
-	if (bus.dead) {
-		return false;
-	}
-	/* (1117: map once; a retry after sweet_se7_init_nfc() un-latched a failure reuses the mappings) */
-	uint64_t se_pa = 0, gcc_pa = 0, west_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_MIC_SE, &se_pa) ||
-	    !nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
-	    !nami_soc_pa(NAMI_PA_TLMM_WEST, &west_pa)) {
-		SAY("missing mic_se/gcc/tlmm board address, skipping\n");
-		bus.dead = true;
-		return false;
-	}
-	bus.se = bus.se ? bus.se : ml_io_map((vm_offset_t)se_pa, 0x1000);
-	bus.g18 = bus.g18 ? bus.g18 : ml_io_map((vm_offset_t)(gcc_pa + GCC_OFF_18), 0x1000);
-	bus.g23 = bus.g23 ? bus.g23 : ml_io_map((vm_offset_t)(gcc_pa + GCC_OFF_23), 0x1000);
-	bus.g52 = bus.g52 ? bus.g52 : ml_io_map((vm_offset_t)(gcc_pa + GCC_OFF_52), 0x1000);
-	bus.west6 = bus.west6 ? bus.west6 : ml_io_map((vm_offset_t)(west_pa + 0x6000u), 0x2000);  /* gpio6, gpio7 */
-	if (!bus.se || !bus.g18 || !bus.g23 || !bus.g52 || !bus.west6 || !bus_clocks()) {
-		bus.dead = true;
-		return false;
-	}
-	/* gpio6/7: function 1 (qup11), no pull, 2 mA */
-	for (unsigned i = 0; i < 2; i++) {
-		mwr(bus.west6, 0x1000u * i, (mrd(bus.west6, 0x1000u * i) & ~0x3ffu) | (1u << 2));
-	}
-	fw = mrd(bus.se, SE_FW);
-	tx = mrd(bus.se, SE_HW_TX);
-	rx = mrd(bus.se, SE_HW_RX);
-	SAY("SE7: fw %#x proto %u status %#x tx %#x rx %#x\n", fw, (fw >> 8) & 0xffu, mrd(bus.se, SE_STATUS), tx, rx);
-	if (((fw >> 8) & 0xffu) != 3u || (mrd(bus.se, 0x64) & 1u) || ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
-	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
-		SAY("SE7 has no I2C firmware with 32-bit FIFOs: the codec cannot be reached\n");
-		bus.dead = true;
-		return false;
-	}
-	if (mrd(bus.se, SE_STATUS) & 0x1001u) {
-		SAY("SE7 busy (another EE?)\n");
-		bus.dead = true;
-		return false;
-	}
-	mwr(bus.se, 0xe18, 0);
-	mwr(bus.se, 0xe1c, 0);
-	mwr(bus.se, 0x644, 0);
-	mwr(bus.se, SE_IRQ_CLR, 0xffffffffu);
-	mwr(bus.se, 0x648, 0xffffffffu);
-	mwr(bus.se, SE_DMA, 0);
-	mwr(bus.se, 0x28, mrd(bus.se, 0x28) | 0x7fu);
-	mwr(bus.se, 0xe30, mrd(bus.se, 0xe30) | 0x0fu);
-	mwr(bus.se, 0x24, 0x7f);
-	mwr(bus.se, 0x20, 1);
-	mwr(bus.se, SE_CLK_SEL, 0);
-	mwr(bus.se, SE_MCLK, (7u << 4) | 1u);
-	mwr(bus.se, SE_SCL, (10u << 20) | (11u << 10) | 26u);         /* 100 kHz from 19.2 MHz */
-	mwr(bus.se, 0x254, 0);
-	mwr(bus.se, 0x260, SE_PACK0);
-	mwr(bus.se, 0x264, SE_PACK1);
-	mwr(bus.se, 0x284, SE_PACK0);
-	mwr(bus.se, 0x288, SE_PACK1);
-	mwr(bus.se, SE_TX_WM, 0);
-	mwr(bus.se, 0x810, 0);
-	mwr(bus.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
-	mwr(bus.se, SE_IRQ_EN, SE_EVENTS);
-	bus.rx_depth = (rx >> 16) & 0x3fu;
-	bus.ready = mrd(bus.se, 0x260) == SE_PACK0 && !(mrd(bus.se, SE_TX_COUNT) & 0xfffffffu);
-	SAY("SE7 I2C %s\n", bus.ready ? "ready (100 kHz)" : "NOT READY");
-	bus.dead = !bus.ready;
-	return bus.ready;
-}
-
-static void
-bus_abort(void)
-{
-	mwr(bus.se, SE_CTRL, 2);
-	for (unsigned i = 0; i < 5000 && !(mrd(bus.se, SE_IRQ) & (1u << 5)); ++i) {
-		delay(1);
-	}
-	for (unsigned i = 0; i < 64 && (mrd(bus.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
-		(void)mrd(bus.se, SE_RX);
-	}
-	mwr(bus.se, SE_IRQ_CLR, 0xffffffffu);
-	if (!wait_clear(bus.se, SE_STATUS, 1u)) {
-		bus.dead = true;
-		SAY("SE7: abort failed; the bus is given up\n");
-	}
-}
-
-/* One FIFO message: TX at most 8 bytes or RX at most 8 bytes (sweet_haptic.c hap_msg_to); 1115: RX up to
- * SE7_RX_MAX for the NFC controller (the codec never reads more than 4) */
-static int
-bus_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool stretch)
-{
-	unsigned sent = 0, got = 0;
-	int err = ETIMEDOUT;
-
-	if (!bus.ready || bus.dead || nt > 8 || nr > SE7_RX_MAX || (nt && nr) || (!nt && !nr)) {
-		return EIO;
-	}
-	if (!wait_clear(bus.se, SE_STATUS, 1u)) {
-		bus.dead = true;
-		return EBUSY;
-	}
-	mwr(bus.se, SE_IRQ_CLR, 0xffffffffu);
-	mwr(bus.se, SE_TX_WM, nt ? 1u : 0u);
-	mwr(bus.se, nr ? SE_RX_LEN : SE_TX_LEN, nr ? nr : nt);
-	mwr(bus.se, SE_CMD, ((nr ? 2u : 1u) << 27) | ((uint32_t)addr << 9) | (stretch ? 4u : 0u));
-	for (unsigned i = 0; i < 20000; ++i) {
-		uint32_t irq = bus.irq_last = mrd(bus.se, SE_IRQ), count;
-
-		if (irq & SE_ERRORS) {
-			err = (irq & SE_NACK) ? ENXIO : EIO;
-			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
-				delay(1);
-				irq = mrd(bus.se, SE_IRQ);
-			}
-			if ((irq & SE_DONE) && !(mrd(bus.se, SE_STATUS) & 1u)) {
-				mwr(bus.se, SE_IRQ_CLR, irq);
-				return err;
-			}
-			break;
-		}
-		if (nt && !sent && (irq & SE_TX_WM_IRQ)) {
-			for (unsigned w = 0; w * 4u < nt; ++w) {
-				uint32_t word = 0;
-
-				for (unsigned j = 0; j < 4 && w * 4u + j < nt; ++j) {
-					word |= (uint32_t)tx[w * 4u + j] << (8u * j);
-				}
-				mwr(bus.se, SE_TX, word);
-			}
-			sent = nt;
-			mwr(bus.se, SE_TX_WM, 0);
-		}
-		count = mrd(bus.se, SE_RX_COUNT) & 0x1ffffffu;
-		if (count > (nr > 8 ? bus.rx_depth : 4u)) {    /* (1115: up to 8 bytes as before) */
-			err = EIO;
-			break;
-		}
-		while (count--) {
-			uint32_t word = mrd(bus.se, SE_RX);
-
-			for (unsigned j = 0; j < 4 && got < nr; ++j) {
-				rx[got++] = (uint8_t)(word >> (8u * j));
-			}
-		}
-		if (irq & SE_DONE) {
-			irq = mrd(bus.se, SE_IRQ);
-			if (irq & SE_ERRORS) {
-				continue;
-			}
-			mwr(bus.se, SE_IRQ_CLR, irq);
-			return got == nr && sent == nt ? 0 : EIO;
-		}
-		mwr(bus.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
-		delay(1);
-	}
-	bus_abort();
-	return err;
-}
-
-/* 1115: bring the bus up (as the codec's first use did), under the bus lock. */
-bool
-sweet_se7_init(void)
-{
-	bool ok;
-
-	lck_mtx_lock(&se7_lock);
-	ok = bus_init();
-	lck_mtx_unlock(&se7_lock);
-	return ok;
-}
-
-/*
- * 1117: the NFC probe's lazy bring-up (kern.sweet_nfc_probe=1 may come before the mic's first use). The same
- * bus_init() under the same lock; if the bus was not up and this attempt fails, the failure is not latched
- * (bus.dead cleared), so the mic's own first use still tries the bring-up as it does without NFC. A bus the
- * mic already gave up on stays given up.
- */
-bool
-sweet_se7_init_nfc(void)
-{
-	bool ok, was_dead;
-
-	lck_mtx_lock(&se7_lock);
-	was_dead = bus.dead;
-	ok = bus_init();
-	if (!ok && !was_dead) {
-		bus.dead = false;
-		bus.ready = false;
-		SAY("SE7 bring-up for NFC failed; not latched, the mic will try again on its first use\n");
-	}
-	lck_mtx_unlock(&se7_lock);
-	return ok;
-}
-
-/*
- * 1115: write nt bytes, then (with a repeated start) read nr bytes; or only one of them. Under the bus lock.
- * Writes to the NFC controller's address pass only if bsd/dev/sweet_nfc.c's fixed allow-list has them.
- */
-int
-sweet_se7_xfer(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr)
-{
-	int err = 0;
-
-	if (!nt && !nr) {
-		return EINVAL;
-	}
-	if (addr == NFC_ADDR_SE7 && nt && !sweet_nfc_tx_allowed(tx, nt)) {
-		return EPERM;
-	}
-	lck_mtx_lock(&se7_lock);
-	if (nt) {
-		err = bus_msg(addr, tx, nt, NULL, 0, nr != 0);
-	}
-	if (!err && nr) {
-		err = bus_msg(addr, NULL, 0, rx, nr, false);
-	}
-	lck_mtx_unlock(&se7_lock);
-	return err;
+	return nami_geni_bus_ready(mic_se7);
 }
 
 /* ---- the codec: 32-bit addresses and values, big-endian ---------------------------------------------------------- */
@@ -472,7 +132,7 @@ static int
 rt_raw_read(uint32_t reg, uint32_t *val)
 {
 	uint8_t tx[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg }, rx[4] = { 0 };
-	int err = sweet_se7_xfer(CODEC_ADDR, tx, 4, rx, 4);    /* (1115: the same two messages, under the bus lock) */
+	int err = nami_geni_i2c_xfer(mic_se7, CODEC_ADDR, tx, 4, rx, 4);
 
 	if (!err) {
 		*val = (uint32_t)rx[0] << 24 | (uint32_t)rx[1] << 16 | (uint32_t)rx[2] << 8 | rx[3];
@@ -485,7 +145,7 @@ rt_raw_write(uint32_t reg, uint32_t val)
 {
 	uint8_t tx[8] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg,
 		          (uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val };
-	int err = sweet_se7_xfer(CODEC_ADDR, tx, 8, NULL, 0);
+	int err = nami_geni_i2c_xfer(mic_se7, CODEC_ADDR, tx, 8, NULL, 0);
 
 	if (err) {
 		SAY("codec write %#x <- %#x FAILED (%d)\n", reg, val, err);
@@ -525,19 +185,7 @@ static const uint32_t rt5514_regs_patch[][2] = {
 static bool
 gpio91(bool high)
 {
-	if (bus.south91 == 0) {
-		uint64_t south_pa = 0;
-		if (nami_soc_pa(NAMI_PA_TLMM_SOUTH, &south_pa)) {
-			bus.south91 = ml_io_map((vm_offset_t)(south_pa + 0x5b000u), 0x1000);
-		}
-	}
-	if (bus.south91 == 0) {
-		return false;
-	}
-	/* GPIO function 0, 2 mA, no pull, output enabled (bit 9); the value in the IO register's bit 1 */
-	mwr(bus.south91, 4, high ? 2u : 0u);
-	mwr(bus.south91, 0, (mrd(bus.south91, 0) & ~0x3ffu) | (1u << 9));
-	return true;
+	return nami_gpio_cfg(MIC_PIN_RESET, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, high);
 }
 
 /* Once: the bus, the supply, a reset pulse, the probe, the two patches and the static configuration. */
@@ -550,7 +198,7 @@ codec_init(void)
 	if (codec_found) {
 		return true;
 	}
-	if (!sweet_se7_init()) {
+	if (!mic_bus_init()) {
 		return false;
 	}
 	(void)sweet_audio_pmic_gpio(2, 0xc5, 1);        /* "Audio LDO Mic1" (needs sndgpio=1) */
@@ -566,7 +214,8 @@ codec_init(void)
 		err = rt_raw_read(RT_MAP | RT_VENDOR_ID2, &id2);       /* (the driver gives it a second try) */
 	}
 	(void)rt_raw_read(RT_MAP | RT_VENDOR_ID1, &id1);
-	SAY("codec at 0x57: VENDOR_ID2 %#x VENDOR_ID1 %#x (err %d, SE irq %#x)\n", id2, id1, err, bus.irq_last);
+	SAY("codec at 0x57: VENDOR_ID2 %#x VENDOR_ID1 %#x (err %d, SE irq %#x)\n", id2, id1, err,
+	    nami_geni_bus_last_irq(mic_se7));
 	if (err || id2 != RT_DEVICE_ID) {
 		SAY("NO ALC5513 (rt5514) ANSWERS at 0x57\n");
 		return false;
@@ -655,20 +304,15 @@ static bool pins_taken;
 static void
 pins_on(void)
 {
-	if (bus.west49 == 0) {
-		uint64_t west_pa = 0;
-		if (nami_soc_pa(NAMI_PA_TLMM_WEST, &west_pa)) {
-			bus.west49 = ml_io_map((vm_offset_t)(west_pa + 0x31000u), 0x4000);       /* gpio49..52 */
-		}
-	}
 	for (unsigned i = 0; i < 4; i++) {
-		pins_found[i] = mrd(bus.west49, 0x1000u * i);
+		unsigned pin = MIC_PIN_TDM_FIRST + i;
+		pins_found[i] = nami_gpio_cfg_raw_read(pin);
 		/* function 1 (pri_mi2s / pri_mi2s_ws), 8 mA, no pull */
-		mwr(bus.west49, 0x1000u * i, (pins_found[i] & ~0x3ffu) | (1u << 2) | (3u << 6));
+		(void)nami_gpio_cfg(pin, 1u, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_8MA, false, false);
 	}
 	pins_taken = true;
 	SAY("TLMM 49-52 (PRI TDM): were %#x %#x %#x %#x, now %#x\n", pins_found[0], pins_found[1], pins_found[2], pins_found[3],
-	    mrd(bus.west49, 0));
+	    nami_gpio_cfg_raw_read(MIC_PIN_TDM_FIRST));
 }
 
 static void
@@ -678,7 +322,7 @@ pins_off(void)
 		return;
 	}
 	for (unsigned i = 0; i < 4; i++) {
-		mwr(bus.west49, 0x1000u * i, pins_found[i]);
+		nami_gpio_cfg_raw_write(MIC_PIN_TDM_FIRST + i, pins_found[i]);
 	}
 	pins_taken = false;
 }

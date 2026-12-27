@@ -106,6 +106,8 @@ bsd/dev/memdev.c			standard
 bsd/dev/mem.c				standard
 bsd/dev/nami/qcom/sweet_rpmh.c			standard
 bsd/dev/nami/qcom/sweet_spmi.c			standard
+bsd/dev/nami/qcom/nami_tlmm.c			standard
+bsd/dev/nami/qcom/nami_geni.c			standard
 bsd/dev/nami/qcom/sweet_ufs.c			standard
 bsd/dev/nami/core/nami_sysctl.c		standard
 bsd/dev/nami/core/nami_board.c		standard

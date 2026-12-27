@@ -162,7 +162,7 @@ def collect_adb(st: DeviceStatus, partitions: tuple[str, ...], ev: Evidence, run
     """Recovery (adb is root) or a rooted Android (su). Only reads."""
     adb = [st.adb_path or "adb", *(["-s", st.serial] if st.serial else [])]
     for label, cmd in (
-        ("Phone", "getprop ro.product.device"),
+        ("Phone codename", "getprop ro.product.device"),
         ("Phone model", "getprop ro.product.model"),
         ("Chip", "getprop ro.board.platform"),
         ("Boot loader", "getprop ro.bootloader"),
@@ -194,7 +194,7 @@ def collect_adb(st: DeviceStatus, partitions: tuple[str, ...], ev: Evidence, run
 
 
 FASTBOOT_VARS = {
-    "product": "Phone", "variant": "Phone variant", "hw-revision": "Hardware revision",
+    "product": "Phone codename", "variant": "Phone variant", "hw-revision": "Hardware revision",
     "version-bootloader": "Boot loader", "unlocked": "Boot loader unlocked", "current-slot": "Boot slot",
     "slot-retry-count:a": "Slot a tries left", "slot-retry-count:b": "Slot b tries left",
 }
@@ -243,7 +243,7 @@ def collect_ssh(host: str, key: Path | None, ev: Evidence, runner: RunnerFn) -> 
     info = dict(kv.split("=", 1) for kv in ev.sysctls.get("nami.storage.info", "").split() if "=" in kv)
     if info.get("nblocks", "").isdigit() and info.get("bs", "").isdigit():
         skip = int(info["nblocks"]) * int(info["bs"]) // BLOCK - RING_BLOCKS
-        r = runner([*base, f"PATH=/var/local/bin:$PATH; toybox dd if=/dev/rufsroot0 bs={BLOCK} skip={skip} "
+        r = runner([*base, f"PATH=/var/local/bin:$PATH; dd if=/dev/rufsroot0 bs={BLOCK} skip={skip} "
                            f"count={RING_BLOCKS} 2>/dev/null"], 120)
         for lg in parse_tail(r.stdout or b"", "running NamiOS"):
             if lg.kind == "kernel":
@@ -422,11 +422,17 @@ def _shim_times(shim: Log) -> tuple[float, float] | None:
 
 
 def same_boot(shim: Log, kernel: Log) -> bool:
-    """The kernel repeats when the shim was entered and left, counted from the phone's reset."""
+    """The kernel repeats when the shim was entered and left, counted from the phone's reset.
+
+    shim_main records ticks_enter before scanning the uncached FDT for pl011/psci (~300 ms on a large DTB) and then
+    prints `entered at`; loader_boot prints `loader: jump` right before saving the log and recording t_jump.
+    """
     if shim.boot and shim.boot == kernel.boot:
         return True
     said, ours = SHIM_TIMES.search(kernel.text), _shim_times(shim)
-    return bool(said and ours) and abs(ours[0] - int(said.group(1))) <= 5 and abs(ours[1] - int(said.group(2))) <= 100
+    if not (said and ours):
+        return False
+    return -5 <= ours[0] - int(said.group(1)) <= 500 and -5 <= int(said.group(2)) - ours[1] <= 150
 
 
 def join_crash(ring: list[str], crash: list[str]) -> list[str] | None:
@@ -506,8 +512,9 @@ def analyse(b: Boot, ev: Evidence) -> None:
         b.verdict = "The shim started the kernel, but this boot's kernel log never reached the phone's storage."
         b.advice = [
             "The kernel stopped before its storage driver ran, or that driver does not work on this phone yet.",
-            "Boot the same image once more, let it fail again, then run this command again: the shim may save the first "
-            "attempt's log from RAM.", photo,
+            "Boot the same image twice in a row and let it fail both times, without starting a recovery in between, then run "
+            "this command again: the second start may save the first one's log from RAM. A kernel that stops in its very "
+            "first moments leaves nothing there either.", photo,
         ]
     elif "drivers are starting" in reached and b.drivers_started:
         b.verdict = f"The log ends while the driver '{b.drivers_started[-1]}' was starting."

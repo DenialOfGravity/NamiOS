@@ -155,6 +155,13 @@ def test_a_phone_with_another_clock(tmp_path):
     assert "'gpu' was starting" in report(tmp_path, tail(shim, ring))[0]["verdict"]
 
 
+def test_uncached_fdt_scan_delay_still_matches_the_same_boot(tmp_path):
+    # shim_main saves ticks_enter before scanning a large uncached FDT (~300 ms) and prints ms_now() afterwards
+    shim = SHIM_JUMP.replace("entered at 8123 ms", "entered at 8421 ms")
+    res, _ = report(tmp_path, tail(shim, crash=klog(KERNEL + PANIC)))
+    assert res["verdict"] == "The kernel crashed while starting the driver 'gpu'." and res["crashed"]
+
+
 def test_serial_console_and_netlog(tmp_path):
     res, text = report(tmp_path, "noise\n" + SHIM_JUMP + klog(KERNEL))
     assert "'gpu' was starting" in res["verdict"] and "## Boot shim log" in text
@@ -261,6 +268,7 @@ def test_phone_in_fastboot_goes_through_a_recovery_and_is_only_read(tmp_path, mo
     res = R.make_report(recovery=img, runner=run, out=tmp_path / "x.md", log=lambda _s: None, wait_s=5)
     text = (tmp_path / "x.md").read_text()
     assert "'gpu' was starting" in res["verdict"] and "FAKESERIAL1" not in text and "PVT1.0" in text
+    assert "- Phone codename: redfin" in text
     assert not [c for c in seen if any(w in c for w in (" flash", " erase", "of=", "reboot", " push", " rm "))]
 
 
@@ -285,7 +293,7 @@ def test_running_namios_over_ssh(tmp_path, monkeypatch):
                       "nami.storage.info": f"ready=1 backend=ufs part=userdata bs=4096 sec=512 first=0x1 nblocks={blocks}"}
             out = "".join(f"@@ {n}\n{values.get(n, '')}\n" for n in R.SYSCTLS).encode()
         else:
-            assert f"skip={blocks - R.RING_BLOCKS} " in script
+            assert "toybox dd" not in script and f"dd if=/dev/rufsroot0 bs={R.BLOCK} skip={blocks - R.RING_BLOCKS} " in script
             out = tail(ring=klog(KERNEL_IOS))[-R.RING_BLOCKS * R.BLOCK :]
         return subprocess.CompletedProcess(cmd, 0, out, b"")
 

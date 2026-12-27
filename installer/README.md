@@ -124,7 +124,8 @@ than the Pixel 5, put `NAMI_DEVICE=<codename>` in front, as for the other comman
   Serial numbers, IMEI, network and Bluetooth addresses, Wi-Fi names, e-mail addresses, positions, app names and your own
   user and computer name are taken out. Nothing is sent. Read the file, then attach it to a GitHub issue yourself.
 - **"The kernel log never reached the phone's storage"** means that the kernel stopped before its storage driver ran. Boot
-  the same image once more, then run the command again: the shim may save the first attempt's log from RAM.
+  the same image twice in a row, without starting a recovery in between (it overwrites the RAM), then run the command again: the
+  second start may save the first one's log. A kernel that stops in its very first moments leaves nothing there either.
 - **"No log was found"** means that the shim did not run, or cannot use this phone's storage. Then the screen is the only
   source: see step 5 of [the porting guide](../docs/porting-to-your-device.md).
 

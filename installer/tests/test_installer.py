@@ -481,6 +481,22 @@ def test_device_partition_safety_guards():
             validate_write_partition(bad)
 
 
+def test_probe_asks_the_windows_tools_when_the_linux_ones_see_nothing(monkeypatch):
+    monkeypatch.setattr("installer.device.find_executable", lambda names: f"/mock/{names[0]}")
+    asked = []
+
+    def runner(cmd, timeout=30):
+        asked.append(cmd[0])
+        out = b"List of devices attached\n"
+        if cmd[0] == "/mock/adb.exe":
+            out = b"redfin\nredfin\n_a\n" if "shell" in cmd else out + b"X1 recovery\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr=b"")
+
+    st = probe_device(runner=runner)
+    assert (st.mode, st.adb_path, st.is_redfin) == ("twrp", "/mock/adb.exe", True)
+    assert asked[:2] == ["/mock/adb", "/mock/fastboot"]
+
+
 def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("installer.device.find_executable", lambda names: f"/mock/{names[0]}")
 

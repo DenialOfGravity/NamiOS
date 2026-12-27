@@ -1102,3 +1102,131 @@ def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path):
     pargs = build_parser().parse_args(["pack-oss", "--generic-kernel", str(kern), "--kexts-dir", str(kdir), "--include-kext-sdk"])
     assert pargs.include_kext_sdk is True
     assert pargs.kexts_dir == str(kdir)
+
+
+def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
+    """SYS-31: reproducible OSS release pack -> SHA256SUMS + manifest -> installer --kexts consumption."""
+    import tarfile
+    from installer.oss_pack import (
+        find_staged_kernel,
+        find_staged_kexts,
+        pack_oss_release,
+        sha256_file,
+    )
+
+    pf = tmp_path / "pf27"
+    (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=1)
+    (pf / "builds" / "shim" / "s1").mkdir(parents=True)
+    (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 512)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
+    (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle" / "NamiMetal").write_bytes(b"HM")
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver").mkdir(parents=True)
+    (pf / "builds" / "ios27-userland" / "u1" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver" / "RedwoodAudio").write_bytes(b"RA")
+
+    kdir = tmp_path / "redfin-kexts"
+    kdir.mkdir()
+    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
+    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="1.0.0", kpi_abi=1)
+
+    rel_dir = tmp_path / "release-v27.3"
+    manifest = pack_oss_release(
+        release_dir=rel_dir,
+        tag="v27.3-test",
+        device="redfin",
+        repo_root=REPO_ROOT,
+        pf27_dir=pf,
+        generic_kernel=kern,
+        kexts_dir=kdir,
+        include_host_pacstrip=False,
+        verify_driverless=True,
+        log=lambda _: None,
+    )
+    assert manifest["proprietary_files_included"] is False
+    assert manifest["secret_scan_clean"] is True
+    assert manifest["generic_kernel_driverless"] is True
+    assert [k["name"] for k in manifest["kexts"]] == ["periph-redfin", "qcom-sm7250"]
+
+    expected_artifacts = {
+        "namios-oss-v27.3-test.tar.gz",
+        "nami-kext-sdk-v27.3-test.tar.gz",
+        "namios-kexts-redfin-v27.3-test.tar.gz",
+        "shim-Image.lz4",
+        "kernel.development.nami.gz",
+    }
+    assert set(manifest["artifacts"].keys()) == expected_artifacts
+    assert (rel_dir / "release-manifest.json").is_file()
+    assert (rel_dir / "SHA256SUMS").is_file()
+
+    # Verify every line in SHA256SUMS matches actual file digest
+    for line in (rel_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, fname = line.split("  ", 1)
+        assert sha256_file(rel_dir / fname) == digest
+
+    # Verify installer consumes the generated release pack + extracted kexts end-to-end
+    oss_tar = rel_dir / "namios-oss-v27.3-test.tar.gz"
+    stage = resolve_oss_bundle(
+        [{"kind": "oss_tar", "path": str(oss_tar)}],
+        work_dir=tmp_path / "inst-work",
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    staged_kern = find_staged_kernel(stage)
+    assert staged_kern is not None
+    staged_kexts = find_staged_kexts(stage)
+    assert len(staged_kexts) == 2
+
+    # Unpack standalone kexts tarball and build boot.img with it
+    kexts_unpacked = tmp_path / "kexts-unpacked"
+    with tarfile.open(rel_dir / "namios-kexts-redfin-v27.3-test.tar.gz", "r:gz") as tf:
+        tf.extractall(kexts_unpacked)
+    ext_kexts = sorted((kexts_unpacked / "namios-kexts-redfin-v27.3-test" / "kexts").glob("*.kext"))
+    assert len(ext_kexts) == 2
+
+    d421_adt = _make_minimal_d421ap_adt(tmp_path / "d421ap.adt")
+    gpufw = tmp_path / "gpufw"
+    gpufw.mkdir()
+    for fn in GPU_BOOT_FW_FILES:
+        (gpufw / fn).write_bytes(b"FW" + fn.encode() + b"\x00" * 64)
+
+    boot_img = tmp_path / "redfin-boot.img"
+    binfo = build_boot_image(
+        kernel_path=staged_kern,
+        shim_lz4_path=stage / "shim" / "shim-Image.lz4",
+        d421ap_adt_path=d421_adt,
+        gpufw_dir=gpufw,
+        output_boot_img=boot_img,
+        cmdline=build_cmdline("userdata", enable_touchid=False),
+        enable_touchid=False,
+        kext_paths=ext_kexts,
+        repo_root=REPO_ROOT,
+        log=lambda _: None,
+    )
+    assert boot_img.is_file()
+    assert len(binfo["kexts"]) == 2
+
+    # ABI mismatch against staged generic kernel must still be rejected
+    bad_abi = _make_synthetic_kext(tmp_path / "bad_abi.kext", name="bad_abi", version="9.0.0", kpi_abi=42)
+    with pytest.raises(InstallerError, match="KPI ABI mismatch"):
+        build_boot_image(
+            kernel_path=staged_kern,
+            shim_lz4_path=stage / "shim" / "shim-Image.lz4",
+            d421ap_adt_path=d421_adt,
+            gpufw_dir=gpufw,
+            output_boot_img=tmp_path / "redfin-boot-bad.img",
+            cmdline=build_cmdline("userdata", enable_touchid=False),
+            enable_touchid=False,
+            kext_paths=[bad_abi],
+            repo_root=REPO_ROOT,
+            log=lambda _: None,
+        )
+
+    # Verify CLI --release-pack flags parse cleanly
+    rargs = build_parser().parse_args([
+        "pack-oss", "--release-pack", "--tag", "v27.3-test", "--device", "redfin",
+        "--generic-kernel", str(kern), "--kexts-dir", str(kdir), "--output", str(rel_dir),
+    ])
+    assert rargs.release_pack is True
+    assert rargs.tag == "v27.3-test"
+    assert rargs.device == "redfin"
+

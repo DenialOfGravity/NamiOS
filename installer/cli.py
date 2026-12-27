@@ -23,7 +23,7 @@ from . import InstallerError, REPO_ROOT, __version__, default_data_dir, default_
 from .builder import BuildConfig, clean_work_dir, run_build
 from .catalog import ACTIVE_DEVICE, INPUT_SLOTS, IOS_BUILD, IOS_VERSION, PIXEL_MODEL, list_device_profiles
 from .device import boot_twrp_ram, flash_device, probe_device, pull_from_device
-from .oss_pack import pack_oss_bundle
+from .oss_pack import pack_oss_bundle, pack_oss_release
 from .scanner import scan_inputs
 
 USE_COLOR = sys.stdout.isatty()
@@ -284,6 +284,26 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
 def cmd_pack_oss(args: argparse.Namespace) -> int:
     data = default_data_dir()
+    if getattr(args, "release_pack", False):
+        out_dir = (
+            Path(args.output).expanduser().resolve()
+            if args.output
+            else (data / "dist" / f"release-{args.tag or time.strftime('%Y%m%d')}")
+        )
+        res = pack_oss_release(
+            release_dir=out_dir,
+            tag=args.tag,
+            device=args.device,
+            repo_root=REPO_ROOT,
+            pf27_dir=Path(args.pf27).expanduser() if args.pf27 else default_pf27_dir(),
+            generic_kernel=Path(args.generic_kernel).expanduser().resolve() if args.generic_kernel else None,
+            kexts_dir=Path(args.kexts_dir).expanduser().resolve() if args.kexts_dir else None,
+            include_host_pacstrip=not args.no_pacstrip,
+            verify_driverless=not args.allow_drivers,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        return 0
     out_path = (
         Path(args.output).expanduser().resolve()
         if args.output
@@ -408,11 +428,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     # pack-oss
     sp = sub.add_parser("pack-oss", help="Maintainer: bundle open-source binaries (zero proprietary files)")
-    sp.add_argument("--output", "-o", help="Output .tar.gz path")
+    sp.add_argument("--output", "-o", help="Output .tar.gz path (or release directory when --release-pack is set)")
     sp.add_argument("--pf27", help="Local PF27 builds directory")
     sp.add_argument("--generic-kernel", help="Optional generic base kernel Mach-O (e.g. NAMI_NO_DRIVERS=1)")
     sp.add_argument("--kexts-dir", help="Optional folder of open-source *.kext files to pack under kexts/")
     sp.add_argument("--include-kext-sdk", action="store_true", help="Include open-source nami-kext-sdk headers & KPI export list")
+    sp.add_argument("--release-pack", action="store_true", help="Emit complete reproducible GitHub Release dir (tarballs + SDK + kexts + SHA256SUMS + release-manifest.json)")
+    sp.add_argument("--tag", default=None, help="Release tag name for --release-pack (e.g. v27.3-sys31)")
+    sp.add_argument("--device", default="redfin", help="Target device codename for --release-pack (default: redfin)")
+    sp.add_argument("--allow-drivers", action="store_true", help="Skip NAMI_NO_DRIVERS=1 check on base kernel (testing only)")
     sp.add_argument("--no-pacstrip", action="store_true", help="Omit host pacstrip binary from bundle")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_pack_oss)

@@ -146,7 +146,10 @@ InitIOKit(void *dtTop)
 	IOLibInit();
 	OSlibkernInit();
 #if defined(ARM64_BOARD_CONFIG_NAMI)
-	nami_kext_run_mod_init();
+	if (void *namiMetaHandle = OSMetaClass::preModLoad("__kernel__")) {
+		nami_kext_run_mod_init();
+		(void)OSMetaClass::postModLoad(namiMetaHandle);
+	}
 #endif
 	IOMachPortInitialize();
 

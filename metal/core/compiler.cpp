@@ -124,8 +124,8 @@ uint64_t monoNs() { return uint64_t(std::chrono::duration_cast<std::chrono::nano
 // one compiler for the chip, as the kernel names it: Mesa's table resolves 0x06030500 to the Adreno 7c+ Gen 3 row and
 // (redfin) 0x06020000 to FD620 through its 0x060200ff wildcard. The chip is the device's own (a6xx::chip(), selected
 // when the Gpu was made), so a Gpu must exist before the first compile; one GPU per process
-// (GPU-17) Default-off A620 scalar ALU opt-in (HM_SCALAR_ALU=1; verified clean on A620 silicon; early_preamble is NO-GO on A620)
-bool scalarAluOn() { return comp::envOn("HM_SCALAR_ALU", false); }
+// (GPU-17 / GPU-47) Default-on A620 scalar ALU (HM_SCALAR_ALU=0 disables; verified clean on A620 silicon; early_preamble is NO-GO on A620)
+bool scalarAluOn() { return comp::envOn("HM_SCALAR_ALU", true); }
 
 ir3_compiler* makeCompiler(struct ::fd_dev_info* infoStorage) {
     fd_dev_id id{};
@@ -800,8 +800,8 @@ uint32_t fsTexBurstFor(const std::string& name) {
 }
 
 uint32_t codegenFlags() { return (scratchFoldOn() ? 1u : 0u) | (fcOutputFoldOn() ? 0u : 2u) | (lutTexOn() ? 0u : 8u); }
-// (GPU-09/GPU-11/GPU-17) the stage cache's key: codegenFlags plus bit 6 (64u) for HM_SCRATCH_PROMOTE,
-// plus optional default-off bit 8 (256u) for HM_SCALAR_ALU, and bit 9 (512u) for an HM_FS_TEX_BURST that is not the
+// (GPU-09/GPU-11/GPU-17/GPU-47) the stage cache's key: codegenFlags plus bit 6 (64u) for HM_SCRATCH_PROMOTE,
+// plus bit 8 (256u) for HM_SCALAR_ALU (default on since GPU-47), and bit 9 (512u) for an HM_FS_TEX_BURST that is not the
 // default (GPU-32: an A/B needs a cache directory for each such value, they share the bit).
 // Not in codegenFlags: the front-end memo and read/control masks come before lowering and stay valid.
 uint32_t stageCodegenFlags() {
@@ -2930,6 +2930,9 @@ bool lowerYcbcrTex(Translation& t, const YcbcrLowering& yc, std::string* why) {
                 }
                 nir_def_init(&ctex->instr, &ctex->def, origComps, origBits);
                 nir_builder_instr_insert(&b, &ctex->instr);
+                // (GPU-50) ir3 counts NTEX from here, and gather_info does not: a texture past NTEX reads as zero without
+                // an error (an HDR video under the player's controls came out green: no Cb, no Cr)
+                BITSET_SET(nir->info.textures_used, slot.auxSlot);
                 nir_def* y = nir_channel(&b, &tex->def, 0);
                 nir_def* cb = nir_channel(&b, &ctex->def, 0);
                 nir_def* cr = nir_channel(&b, &ctex->def, 1);
@@ -3576,7 +3579,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
             h.mix(&rotation, 1);
         }
         if (ycbcr != nullptr && ycbcr->any()) {
-            static const char kYcTag[] = "yc1";
+            static const char kYcTag[] = "yc2";
             h.mix(kYcTag, sizeof(kYcTag));
             h.mix(ycbcr->slots, sizeof(ycbcr->slots));
             h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));
@@ -3901,7 +3904,7 @@ std::unique_ptr<CompiledKernel> compileAirImpl(const void* bitcode, size_t size,
             }
         }
         if (ycbcr != nullptr && ycbcr->any()) {
-            static const char kYcTag[] = "yc1";
+            static const char kYcTag[] = "yc2";
             h.mix(kYcTag, sizeof(kYcTag));
             h.mix(ycbcr->slots, sizeof(ycbcr->slots));
             h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));

@@ -106,7 +106,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
         h.mix(&rotation, 1);
     }
     if (ycbcr != nullptr && ycbcr->any()) {
-        static const char kYcTag[] = "yc1";
+        static const char kYcTag[] = "yc2";
         h.mix(kYcTag, sizeof(kYcTag));
         h.mix(ycbcr->slots, sizeof(ycbcr->slots));
         h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));

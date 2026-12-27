@@ -131,9 +131,30 @@ void compareKernelFields(const char* name, const Kernel& a, const Kernel& b, boo
     CHECK_EQ(a.samplerMask, b.samplerMask);
 }
 
+// (GPU-47) Standalone ir3_compiler fixtures (tests/fixtures/a620/) are generated with stock fd_dev_info (has_scalar_alu=false),
+// whereas the driver defaults HM_SCALAR_ALU=1. Temporarily force HM_SCALAR_ALU=0 during exact fixture comparisons.
+struct ScopedEnvOverride {
+    const char* name;
+    bool had = false;
+    std::string prev;
+    ScopedEnvOverride(const char* n, const char* val) : name(n) {
+        if (const char* e = getenv(name)) {
+            had = true;
+            prev = e;
+        }
+        if (val != nullptr) setenv(name, val, 1);
+        else unsetenv(name);
+    }
+    ~ScopedEnvOverride() {
+        if (had) setenv(name, prev.c_str(), 1);
+        else unsetenv(name);
+    }
+};
+
 // NAME.ll compiled here against its fixture B: every field of the Kernel, the words, and what the compiler reported
 // about the resources; NEEDLE is an instruction the listing must carry. Returns the compiled kernel for more checks.
 std::unique_ptr<CompiledKernel> compareWithFixture(const char* name, const Kernel& b, const char* entry, const char* needle) {
+    ScopedEnvOverride noScalarAlu("HM_SCALAR_ALU", "0");
     std::vector<uint8_t> bc = bitcodeOf(name);
     // a build with the compiler and no bitcode is a broken build, not a pass
     CHECK(!bc.empty());
@@ -450,6 +471,7 @@ namespace {
 // NAME.ll compiled here as a Stage against its fixture B (tools/mesa/ir3-dump.patch's emit_stage_fields): the Kernel part
 // field for field as above, then every field of render.hpp's Stage. Returns the compiled stage, shared, for the link tests.
 std::shared_ptr<CompiledStage> compareStageWithFixture(const char* name, const Stage& b, const char* entry, const char* needle) {
+    ScopedEnvOverride noScalarAlu("HM_SCALAR_ALU", "0");
     std::vector<uint8_t> bc = bitcodeOf(name);
     CHECK(!bc.empty());
     if (bc.empty()) {
@@ -2459,6 +2481,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (fs543 != nullptr) {
         CHECK_EQ(fs543->stage.k.textures[0].kind, kTexSampled);
         CHECK_EQ(fs543->stage.k.textures[1].kind, kTexSampled);
+        CHECK_EQ(fs543->stage.k.numSamp, 2u);   // (GPU-50) SP_FS_CONFIG's NTEX: a texture past it reads as zero, no error
     } else {
         std::printf("       P010 543 fs failed: %s\n", why.c_str());
     }
@@ -2473,6 +2496,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (fs505 != nullptr) {
         CHECK_EQ(fs505->stage.k.textures[0].kind, kTexSampled);
         CHECK_EQ(fs505->stage.k.textures[2].kind, kTexSampled);
+        CHECK_EQ(fs505->stage.k.numSamp, 3u);
     } else {
         std::printf("       P010 505 fs failed: %s\n", why.c_str());
     }
@@ -2496,6 +2520,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (k543 != nullptr) {
         CHECK_EQ(k543->kernel.textures[0].kind, kTexSampled);
         CHECK_EQ(k543->kernel.textures[2].kind, kTexSampled);
+        CHECK(k543->kernel.numSamp >= 3u);
     } else {
         std::printf("       P010 543 cs failed: %s\n", why.c_str());
     }
@@ -2750,6 +2775,81 @@ TEST(gpu19_fbread_sink_rejects_derivative_alu) {
         CHECK_EQ(on->words.size(), off->words.size());
         CHECK(on->words == off->words);
     }
+}
+
+// (GPU-47) HM_SCALAR_ALU defaults ON for A620, reduces register pressure on uniform ALU, honors HM_SCALAR_ALU=0,
+// and writes distinct stage cache entries (stageCodegenFlags bit 256) so on/off builds never collide.
+TEST(scalar_alu_defaults_on_and_can_be_disabled_by_env) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: scalar ALU default check did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tex_copy");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+
+    std::string why;
+    std::unique_ptr<CompiledKernel> kDef, kOn, kOff;
+    {
+        ScopedEnvOverride unsetScalar("HM_SCALAR_ALU", nullptr);
+        kDef = compileAir(bc.data(), bc.size(), &why);
+        CHECK(kDef != nullptr);
+    }
+    {
+        ScopedEnvOverride onScalar("HM_SCALAR_ALU", "1");
+        kOn = compileAir(bc.data(), bc.size(), &why);
+        CHECK(kOn != nullptr);
+    }
+    {
+        ScopedEnvOverride offScalar("HM_SCALAR_ALU", "0");
+        kOff = compileAir(bc.data(), bc.size(), &why);
+        CHECK(kOff != nullptr);
+    }
+    if (kDef != nullptr && kOn != nullptr && kOff != nullptr) {
+        CHECK_EQ(kDef->kernel.numWords, kOn->kernel.numWords);
+        CHECK(memcmp(kDef->kernel.words, kOn->kernel.words, 4 * std::min(kDef->kernel.numWords, kOn->kernel.numWords)) == 0);
+        CHECK_EQ(kDef->kernel.maxReg, kOn->kernel.maxReg);
+        CHECK(kDef->kernel.maxReg < kOff->kernel.maxReg);
+        compareKernelFields("tex_copy_scalar_off", kOff->kernel, FIX(tex_copy_air));
+    }
+
+    // Verify stage cache separation (bit 256 in stageCodegenFlags): compiling the same stage under default (on)
+    // and HM_SCALAR_ALU=0 must produce two distinct .stage files in the cache directory.
+    std::vector<uint8_t> fsBc = bitcodeOf("tri_cflat_fs");
+    CHECK(!fsBc.empty());
+    if (fsBc.empty()) return;
+    char tpl[] = "/tmp/hm-scalar-cache-XXXXXX";
+    char* dir = mkdtemp(tpl);
+    CHECK(dir != nullptr);
+    if (dir == nullptr) return;
+    {
+        ScopedEnvOverride cdir("HAKIOS_METAL_CACHE", dir);
+        ScopedEnvOverride cseed("HAKIOS_METAL_CACHE_SEED", nullptr);
+        ScopedEnvOverride cmemo("HM_STAGE_MEMO", "0");
+        ScopedEnvOverride casync("HM_CACHE_WRITE_ASYNC", "0");
+        ScopedEnvOverride cman("HM_CACHE_MANIFEST", "0");
+        {
+            ScopedEnvOverride unsetScalar("HM_SCALAR_ALU", nullptr);
+            CHECK(compileStage(fsBc.data(), fsBc.size(), &why) != nullptr);
+        }
+        {
+            ScopedEnvOverride offScalar("HM_SCALAR_ALU", "0");
+            CHECK(compileStage(fsBc.data(), fsBc.size(), &why) != nullptr);
+        }
+    }
+    unsigned stageFiles = 0;
+    if (DIR* d = opendir(dir)) {
+        while (dirent* e = readdir(d)) {
+            const size_t len = strlen(e->d_name);
+            if (len > 6 && strcmp(e->d_name + len - 6, ".stage") == 0) {
+                stageFiles++;
+                unlink((std::string(dir) + "/" + e->d_name).c_str());
+            }
+        }
+        closedir(d);
+    }
+    rmdir(dir);
+    CHECK_EQ(stageFiles, 2u);
 }
 
 // (GPU-56) packed mmap read-only seed (cache-seed.pack: stages, masks, and specialized .fn blobs),

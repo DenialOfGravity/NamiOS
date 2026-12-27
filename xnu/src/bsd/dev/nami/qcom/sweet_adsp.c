@@ -136,6 +136,7 @@ extern void sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt);
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"                 /* (0956: kern.sweet_adsp_services) */
 #include "sweet_ssr.h"                  /* 1070 */
+#include "nami_kpi.h"
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern int sweet_vfs_mkdir(const char *path, int mode);
 extern int sweet_vfs_unlink(const char *path);
@@ -171,9 +172,6 @@ extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets
 #endif
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
-extern uint64_t kvtophys(vm_offset_t va);
 extern kern_return_t thread_terminate(thread_t thread);
 
 static LCK_GRP_DECLARE(adsp_lock_group, "redwood-adsp");
@@ -445,7 +443,7 @@ smem_peek(uint64_t offset, void *to, uint32_t size)
 			printf("adsp: missing smem board address, skipping\n");
 			return false;
 		}
-		smem = (const volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)adsp_smem_pa, (vm_size_t)adsp_smem_size, VM_WIMG_WCOMB);
+		smem = (const volatile uint8_t *)nami_kpi_io_map_unmappable((vm_offset_t)adsp_smem_pa, (vm_size_t)adsp_smem_size, VM_WIMG_WCOMB);
 		if (smem == NULL) {
 			return false;
 		}
@@ -951,7 +949,7 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 			printf("adsp: missing cmd_db board address\n");
 			return -1;
 		}
-		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable((vm_offset_t)cmddb_pa, CMD_DB_SIZE, VM_WIMG_WCOMB);
+		cmd_db = (const struct cmd_db_header *)nami_kpi_io_map_unmappable((vm_offset_t)cmddb_pa, CMD_DB_SIZE, VM_WIMG_WCOMB);
 		if (cmd_db == NULL) {
 			return -1;
 		}
@@ -1512,7 +1510,7 @@ step_header(void)
 	}
 
 	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("adsp: %u: no memory\n", step);
 		return false;
 	}
@@ -1521,7 +1519,7 @@ step_header(void)
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	settle();
-	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
+	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, nami_kpi_kvtophys(page), 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
@@ -1572,7 +1570,7 @@ step_image(void)
 	}
 	announce("put the image's segments into the audio DSP's memory (0x89200000, 40 MB: memory of nobody's until TrustZone "
 	    "starts the DSP), with zeroes where a segment is longer than its file, and read them back");
-	dsp_memory = (volatile uint32_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	dsp_memory = (volatile uint32_t *)nami_kpi_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
 	if (dsp_memory == NULL) {
 		printf("adsp: %u: failed to map ADSP memory\n", step);
 		return false;
@@ -1583,7 +1581,7 @@ step_image(void)
 
 		if ((image.segment[s].at | image.segment[s].memory_size) & 3) {
 			printf("adsp: %u: a segment that does not begin and end at a multiple of four bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
+			nami_kpi_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
 			return false;
 		}
 		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 4) {
@@ -1603,7 +1601,7 @@ step_image(void)
 	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of four bytes differ\n", step,
 	    image.segments, written, cleared, wrong);
 	settle();
-	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
+	nami_kpi_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
 	image_written = wrong == 0;
 	image_forget();                         /* (it is in the DSP's memory now: what was read of the root, given back) */
 	return image_written;
@@ -3707,7 +3705,7 @@ fastrpc_smmu_identity(uint32_t sid)
 			if ((used[c / 64] & (1ull << (c % 64))) || rd(fastrpc.gr1 + 4 * c) != 0) {
 				continue;
 			}
-			page = ml_io_map_unmappable(SMMU_PA + (fastrpc.npage + c) * fastrpc.psize, 0x1000, VM_WIMG_IO);
+			page = nami_kpi_io_map_unmappable(SMMU_PA + (fastrpc.npage + c) * fastrpc.psize, 0x1000, VM_WIMG_IO);
 			if (page != 0 && !(rd(page) & 1u)) {
 				cb = c;
 				break;
@@ -3770,8 +3768,6 @@ fastrpc_smmu_faults(void)
 }
 
 extern int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);       /* bsd/dev/sweet_gpu.c */
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 
 /* Zero pool RAM (XNU has no mapping of it): through a device mapping, 2 MB at a time, 64-bit stores. */
 static bool
@@ -3781,7 +3777,7 @@ fastrpc_zero(uint64_t pa, uint64_t size)
 
 	for (uint64_t at = 0; at < size; at += win) {
 		uint64_t n = MIN(win, size - at);
-		vm_offset_t va = ml_io_map_unmappable((vm_offset_t)(pa + at), (vm_size_t)n, VM_WIMG_IO);
+		vm_offset_t va = nami_kpi_io_map_unmappable((vm_offset_t)(pa + at), (vm_size_t)n, VM_WIMG_IO);
 		volatile uint64_t *w = (volatile uint64_t *)va;
 
 		if (va == 0) {
@@ -3791,7 +3787,7 @@ fastrpc_zero(uint64_t pa, uint64_t size)
 			w[i] = 0;
 		}
 		__asm__ volatile ("dsb sy" ::: "memory");
-		ml_io_unmap(va, (vm_size_t)n);
+		nami_kpi_io_unmap(va, (vm_size_t)n);
 	}
 	return true;
 }
@@ -4226,17 +4222,17 @@ kfrpc_ensure_dma(size_t min_bytes)
 	if (!fastrpc_zero(npa, ncap)) {
 		return ENOMEM;
 	}
-	vm_offset_t nva = ml_io_map_unmappable((vm_offset_t)npa, ncap, VM_WIMG_IO);
+	vm_offset_t nva = nami_kpi_io_map_unmappable((vm_offset_t)npa, ncap, VM_WIMG_IO);
 	if (nva == 0) {
 		return ENOMEM;
 	}
 	uint8_t *nstage = kalloc_data(ncap, Z_WAITOK | Z_ZERO);
 	if (nstage == NULL) {
-		ml_io_unmap(nva, ncap);
+		nami_kpi_io_unmap(nva, ncap);
 		return ENOMEM;
 	}
 	if (kfrpc.dma_va != 0) {
-		ml_io_unmap(kfrpc.dma_va, kfrpc.dma_cap);
+		nami_kpi_io_unmap(kfrpc.dma_va, kfrpc.dma_cap);
 	}
 	if (kfrpc.stage != NULL) {
 		kfree_data(kfrpc.stage, kfrpc.dma_cap);
@@ -4598,7 +4594,7 @@ kfrpc_file_open(const char *dsp_name, const char *mode, bool probing, uint32_t *
 		return (uint32_t)EISDIR;
 	}
 	if (trunc) {
-		(void)vnode_setsize(vp, 0, 0, ctx);
+		(void)nami_kpi_vnode_setsize(vp, 0, 0, ctx);
 	}
 
 	kfrpc_files[slot].vp = vp;
@@ -4692,7 +4688,7 @@ kfrpc_opendir(const char *dsp_name, uint64_t *hdl_out)
 		int eofflag = 0, nent = 0;
 		uio_reset(auio, dir_off, UIO_SYSSPACE, UIO_READ);
 		uio_addiov(auio, CAST_USER_ADDR_T(rbuf), rbuf_sz);
-		err = vnode_readdir64(dvp, auio, VNODE_READDIR_EXTENDED, &eofflag, &nent, ctx);
+		err = nami_kpi_vnode_readdir64(dvp, auio, VNODE_READDIR_EXTENDED, &eofflag, &nent, ctx);
 		size_t used = rbuf_sz - (size_t)uio_resid(auio);
 		dir_off = uio_offset(auio);
 		if (err != 0 || used == 0) {
@@ -5357,7 +5353,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL || !(f->fmode & FWRITE)) {
 			return KFRPC_AEE_EBADPARM;
 		}
-		int err = vnode_setsize(f->vp, (off_t)nlen, 0, ctx);
+		int err = nami_kpi_vnode_setsize(f->vp, (off_t)nlen, 0, ctx);
 		return err == 0 ? 0 : kfrpc_err(err, true);
 	}
 	case 33: { /* frename(from, to) */
@@ -5690,7 +5686,7 @@ sysctl_sweet_fastrpc_kernel SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int val = sweet_fastrpc_kernel;
 	int changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err != 0 || !changed) {
 		return err;
 	}
@@ -5753,7 +5749,7 @@ sysctl_sweet_fp_load SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int val = 0;
 	int changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err != 0 || !changed) {
 		return err;
 	}
@@ -5765,15 +5761,6 @@ sysctl_sweet_fp_load SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_audio, OID_AUTO, fp_load, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_sweet_fp_load, "I",
     "USR-13: runtime-load the 24C69 FairPlayIOKit kext (write 1 to load now)");
-
-/* USR-13: debug switch read by SweetFPKext.cpp's IOAESAccelerator::performAES.
- * Global (not static) so the iokit/ loader can extern it; 0 = quiet rate-limited
- * logging, 1 = log every performAES call. */
-int sweet_fp_debug = 0;
-
-SYSCTL_INT(_nami_audio, OID_AUTO, fp_debug, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sweet_fp_debug, 0,
-    "USR-13: log every FairPlayIOKit performAES call (0=rate-limited first calls + errors, 1=all)");
 
 static void
 fastrpc_init(void)
@@ -6241,7 +6228,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				if (assert_wait_deadline(&adsp_link_chan, THREAD_UNINT, dl) == THREAD_WAITING) {
 					sweet_ipcc_drain();
 					if (os_atomic_xchg(&adsp_link_wake, 0u, acq_rel) || (long_wait && !sweet_ipcc_irq_live())) {
-						clear_wait(current_thread(), THREAD_AWAKENED);
+						nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 					} else {
 						thread_block(THREAD_CONTINUE_NULL);
 						os_atomic_store(&adsp_link_wake, 0u, relaxed);
@@ -6709,6 +6696,7 @@ fastrpc_start_dsp(void)
 }
 
 #include "nami_startup.h"
+#include "nami_fw.h"
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
 static void
@@ -6720,14 +6708,21 @@ sweet_adsp_poke_f(const char *s, const char *end)
 	(void)nami_poke_num(&s, end, &c);
 	printf("POKE: f %llu -> %d\n", a, sweet_adsp_poke((unsigned)a, b, c));
 }
+#endif
+
+static const struct nami_fw_ops sweet_adsp_fw_ops = {
+	.read_file = redwood_adsp_fw_file,
+	.free_file = redwood_adsp_fw_free,
+};
+
 static void
 redwood_adsp_startup(void)
 {
+	nami_fw_register(&sweet_adsp_fw_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_op('f', false, sweet_adsp_poke_f);
+#endif
 	redwood_adsp_init();
 }
 NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_startup);
-#else
-NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_init);
-#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

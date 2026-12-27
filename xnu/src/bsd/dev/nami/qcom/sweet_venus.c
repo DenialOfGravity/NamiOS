@@ -46,8 +46,6 @@
 /* External XNU / SWEET helpers */
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void sweet_smc(uint64_t x[8]);
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
@@ -117,6 +115,7 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_h
 
 /* ---- Hardware addresses & constants (loaded from nami_soc_pa() in sv_map_mmio) ---- */
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 static uint64_t sv_pa_gcc, sv_pa_efuse, sv_pa_core, sv_pa_vcc;
 static uint64_t sv_pa_smmu, sv_pa_tbu, sv_pa_cmddb, sv_pa_fw;
 static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
@@ -606,15 +605,15 @@ sv_map_mmio(void)
 		SV_SAY("missing venus board address, skipping\n");
 		return ENODEV;
 	}
-	sv.gcc   = ml_io_map_unmappable((vm_offset_t)SV_GCC_PA,   SV_GCC_SZ,   VM_WIMG_IO);
-	sv.efuse = ml_io_map_unmappable((vm_offset_t)SV_EFUSE_PA, SV_EFUSE_SZ, VM_WIMG_IO);
-	sv.core  = ml_io_map_unmappable((vm_offset_t)SV_CORE_PA,  SV_CORE_SZ,  VM_WIMG_IO);
-	sv.vcc   = ml_io_map_unmappable((vm_offset_t)SV_VCC_PA,   SV_VCC_SZ,   VM_WIMG_IO);
-	sv.smmu  = ml_io_map_unmappable((vm_offset_t)SV_SMMU_PA,  SV_SMMU_SZ,  VM_WIMG_IO);
-	sv.tbu   = ml_io_map_unmappable((vm_offset_t)SV_TBU_PA,   SV_TBU_SZ,   VM_WIMG_IO);
-	sv.cmddb = ml_io_map_unmappable((vm_offset_t)SV_CMDDB_PA, SV_CMDDB_SZ, VM_WIMG_IO);
-	sv.fw    = ml_io_map_unmappable((vm_offset_t)SV_FW_PA,    SV_FW_SZ,    VM_WIMG_IO);
-	sv.qblk  = ml_io_map_unmappable((vm_offset_t)SV_QBLK_PA,  SV_QBLK_SZ,  VM_WIMG_IO);
+	sv.gcc   = nami_kpi_io_map_unmappable((vm_offset_t)SV_GCC_PA,   SV_GCC_SZ,   VM_WIMG_IO);
+	sv.efuse = nami_kpi_io_map_unmappable((vm_offset_t)SV_EFUSE_PA, SV_EFUSE_SZ, VM_WIMG_IO);
+	sv.core  = nami_kpi_io_map_unmappable((vm_offset_t)SV_CORE_PA,  SV_CORE_SZ,  VM_WIMG_IO);
+	sv.vcc   = nami_kpi_io_map_unmappable((vm_offset_t)SV_VCC_PA,   SV_VCC_SZ,   VM_WIMG_IO);
+	sv.smmu  = nami_kpi_io_map_unmappable((vm_offset_t)SV_SMMU_PA,  SV_SMMU_SZ,  VM_WIMG_IO);
+	sv.tbu   = nami_kpi_io_map_unmappable((vm_offset_t)SV_TBU_PA,   SV_TBU_SZ,   VM_WIMG_IO);
+	sv.cmddb = nami_kpi_io_map_unmappable((vm_offset_t)SV_CMDDB_PA, SV_CMDDB_SZ, VM_WIMG_IO);
+	sv.fw    = nami_kpi_io_map_unmappable((vm_offset_t)SV_FW_PA,    SV_FW_SZ,    VM_WIMG_IO);
+	sv.qblk  = nami_kpi_io_map_unmappable((vm_offset_t)SV_QBLK_PA,  SV_QBLK_SZ,  VM_WIMG_IO);
 	if (!sv.gcc || !sv.efuse || !sv.core || !sv.vcc || !sv.smmu || !sv.tbu ||
 	    !sv.cmddb || !sv.fw || !sv.qblk) {
 		SV_SAY("MMIO mapping failed\n");
@@ -1256,13 +1255,13 @@ sv_hyp_assign_vm(uint64_t pa, uint64_t len, const uint32_t *src, int nsrc,
 		return -EINVAL;
 	}
 	vm_offset_t sva = 0;
-	if (kmem_alloc_contig(kernel_map, &sva, PAGE_SIZE, PAGE_MASK, 0, 0,
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &sva, PAGE_SIZE, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		return -ENOMEM;
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)sva);
 	if (!pn) {
-		kmem_free(kernel_map, sva, PAGE_SIZE);
+		nami_kpi_kmem_free(kernel_map, sva, PAGE_SIZE);
 		return -ENOMEM;
 	}
 	uint64_t t = ptoa_64(pn);
@@ -1282,7 +1281,7 @@ sv_hyp_assign_vm(uint64_t pa, uint64_t len, const uint32_t *src, int nsrc,
 	flush_dcache64((addr64_t)t, PAGE_SIZE, TRUE);
 	uint64_t x[8] = { SV_SCM_HYP_ASSIGN, 0x1117ULL, t, sizeof(mem), t + 64ULL, t + 512ULL, 0, 0 };
 	sweet_smc(x);
-	kmem_free(kernel_map, sva, PAGE_SIZE);
+	nami_kpi_kmem_free(kernel_map, sva, PAGE_SIZE);
 	return x[0] == 0 ? 0 : -EIO;
 }
 
@@ -1312,7 +1311,7 @@ sv_np_unassign(void)
 		}
 	}
 	if (sv.np_tbl_va && !sv.np_tbl_assigned) {
-		kmem_free(kernel_map, sv.np_tbl_va, PAGE_SIZE);
+		nami_kpi_kmem_free(kernel_map, sv.np_tbl_va, PAGE_SIZE);
 		sv.np_tbl_va = 0;
 		sv.np_tbl_pa = 0;
 	}
@@ -1331,7 +1330,7 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	uint64_t pa = SV_NP_SLOT_PA;
 	(void)sv_hyp_assign(pa, len, SV_VMID_CP_NP, SV_VMID_HLOS, 7);
 
-	vm_offset_t tmp = ml_io_map_unmappable((vm_offset_t)pa, (vm_size_t)len, VM_WIMG_IO);
+	vm_offset_t tmp = nami_kpi_io_map_unmappable((vm_offset_t)pa, (vm_size_t)len, VM_WIMG_IO);
 	if (!tmp) {
 		return 0;
 	}
@@ -1340,7 +1339,7 @@ sv_np_persist(uint32_t size, uint32_t iova)
 		z[i] = 0;
 	}
 	__builtin_arm_dsb(0xf);
-	ml_io_unmap(tmp, (vm_size_t)len);
+	nami_kpi_io_unmap(tmp, (vm_size_t)len);
 
 	if (sv_hyp_assign(pa, len, SV_VMID_HLOS, SV_VMID_CP_NP, 6) != 0) {
 		return 0;
@@ -1350,14 +1349,14 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	sv.np_assigned = true;
 
 	vm_offset_t tva = 0;
-	if (kmem_alloc_contig(kernel_map, &tva, PAGE_SIZE, PAGE_MASK, 0, 0,
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &tva, PAGE_SIZE, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		sv_np_unassign();
 		return 0;
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)tva);
 	if (!pn) {
-		kmem_free(kernel_map, tva, PAGE_SIZE);
+		nami_kpi_kmem_free(kernel_map, tva, PAGE_SIZE);
 		sv_np_unassign();
 		return 0;
 	}
@@ -1891,7 +1890,7 @@ sv_fw_boot(void)
 	size_t meta_len = hdr_sz + hash_sz;
 	size_t meta_alloc = (meta_len + PAGE_MASK) & ~(size_t)PAGE_MASK;
 	vm_offset_t meta_va = 0;
-	if (kmem_alloc_contig(kernel_map, &meta_va, meta_alloc, PAGE_MASK, 0, 0,
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &meta_va, meta_alloc, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		if (hseg) kfree_data(hseg, hseg_len);
 		kfree_data(mdt, mdt_len);
@@ -1907,20 +1906,20 @@ sv_fw_boot(void)
 
 	/* SMMU window bank before auth_and_reset */
 	if (sv_smmu_window_setup() != 0) {
-		kmem_free(kernel_map, meta_va, meta_alloc);
+		nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
 		return -EIO;
 	}
 	/* clock_config_on_enable_vpu5 */
 	if (sv_wr(SV_WRAP_CGCDIS, 0, "CPU_CGC_DIS") != 0 ||
 	    sv_wr(SV_WRAP_CLKCFG, 0, "CPU_CLOCK_CONFIG") != 0) {
-		kmem_free(kernel_map, meta_va, meta_alloc);
+		nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
 		return -EIO;
 	}
 
 	uint64_t r1 = 0;
 	(void)sv_scm_pil(7, 1, SV_PAS_VENUS, 0, 0, &r1);
 	int64_t rc = sv_scm_pil(1, 2 | (2ULL << 6), SV_PAS_VENUS, meta_pa, 0, &r1);
-	kmem_free(kernel_map, meta_va, meta_alloc);
+	nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
 	if (rc || r1) {
 		SV_SAY("PAS init_image failed (%lld/0x%llx)\n", (long long)rc, r1);
 		return -EIO;
@@ -4584,7 +4583,7 @@ sysctl_sweet_venus_kernel SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = 0, changed = 0;
-	int err = sysctl_io_number(req, sv_kernel_on, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, sv_kernel_on, sizeof(val), &val, &changed);
 	if (err || !changed) return err;
 	if (val < 0 || val > 1) return EINVAL;
 	lck_mtx_lock(&sv_lock);

@@ -65,11 +65,11 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern int get_preemption_level(void);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 extern void thread_set_thread_name(thread_t, const char *);
 extern int hz;
 #include "nami_startup.h"
 #include "nami_log.h"
+#include "nami_kpi.h"
 static void sweet_log_start(void);
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
@@ -173,7 +173,7 @@ sysctl_sweet_ufs_guard SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_ufs_guard, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_ufs_guard, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -283,7 +283,7 @@ dma_sync(uint32_t off, uint32_t len)
 static void
 dma_clean(uint32_t off, uint32_t len)
 {
-	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+	nami_kpi_clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
 }
 
 /*
@@ -594,7 +594,7 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 				uint64_t cur_irqs = os_atomic_load(&ufs_irq_irqs, seq_cst);
 				if (!(ufs_rd(REG_UTRLDBR) & 1) || cur_irqs != irq_gen) {
 					os_atomic_store(&ufs_irq_waiting, 0u, release);
-					(void)clear_wait(current_thread(), THREAD_AWAKENED);
+					(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 					irq_gen = cur_irqs;
 					if (!(ufs_rd(REG_UTRLDBR) & 1)) {
 						os_atomic_inc(&ufs_irq_early_done, relaxed);
@@ -1190,7 +1190,7 @@ sysctl_sweet_rpmb SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_rpmb, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_rpmb, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1543,7 +1543,7 @@ sysctl_sweet_ufs_recover SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_ufs_recover, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_ufs_recover, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -1568,7 +1568,7 @@ sysctl_sweet_ufs_recover_test SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, 0, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, 0, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -2061,7 +2061,7 @@ sysctl_sweet_ufs_diag SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, sweet_ufs_diag, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, sweet_ufs_diag, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -2575,7 +2575,7 @@ ufs_async_start(void)
 	if (pri < 4 || pri > 81) {      /* MAXPRI_THROTTLE .. BASEPRI_KERNEL */
 		pri = 47;
 	}
-	if (kernel_thread_start_priority(ufs_async_worker, NULL, (integer_t)pri, &thread) == KERN_SUCCESS) {
+	if (nami_kpi_kernel_thread_start_priority(ufs_async_worker, NULL, (integer_t)pri, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 		ufs_q_running = true;
 	} else {
@@ -2829,7 +2829,7 @@ sweet_ufs_init(void)
 
 	su.regs_pa = (uint64_t)reg[0];
 	su.regs = ml_io_map(reg[0], reg[1]);
-	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+	if (nami_kpi_kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("SWEET UFS: no contiguous DMA memory\n");
 		return ENOMEM;
@@ -3048,8 +3048,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
 				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
 			};
-			extern char kernel_uuid_string[];
-			strlcpy(h.uuid, kernel_uuid_string, sizeof(h.uuid));
+			strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
 			bzero(bounce, UFS_BLOCK);
 			memcpy(bounce, &h, sizeof(h));
 			error = ufs_write_blocks(base, 1, UFS_W_LOG);
@@ -3092,18 +3091,12 @@ static uint32_t sweet_crash_prev_len;
 static uint32_t sweet_crash_seq;
 static uint32_t _Atomic sweet_crash_busy;
 
+#include <libkern/crc.h>
+
 static uint32_t
 sweet_crc32(const void *buf, uint32_t len)
 {
-	const uint8_t *p = (const uint8_t *)buf;
-	uint32_t c = 0xffffffffu;
-	for (uint32_t i = 0; i < len; i++) {
-		c ^= p[i];
-		for (int b = 0; b < 8; b++) {
-			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
-		}
-	}
-	return ~c;
+	return crc32(0, buf, len);
 }
 
 static uint64_t
@@ -3155,10 +3148,7 @@ ufs_crash_flush(const char *reason)
 	h.seq = ++sweet_crash_seq;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &h.uptime_ns);
 	strlcpy(h.reason, reason ? reason : "unknown", sizeof(h.reason));
-	{
-		extern char kernel_uuid_string[];
-		strlcpy(h.uuid, kernel_uuid_string, sizeof(h.uuid));
-	}
+	strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
 	memcpy(bounce, &h, sizeof(h));
 	uint64_t lba = sweet_crash_lba();
 	if (ufs_write_blocks(lba, SWEET_CRASH_BLOCKS, UFS_W_LOG) == 0) {
@@ -3226,7 +3216,7 @@ sysctl_sweet_crash_flush SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = 0, changed = 0;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err == 0 && changed && val == 1) {
 		ufs_crash_flush("manual");
 	}
@@ -3241,6 +3231,8 @@ static const struct nami_log_sink_ops ufs_log_sink = {
 	.crash_flush = ufs_crash_flush,
 };
 
+#include "nami_touchid.h"
+
 static void
 sweet_log_start(void)
 {
@@ -3248,6 +3240,7 @@ sweet_log_start(void)
 	thread_t thread;
 
 	nami_log_register_sink(&ufs_log_sink);
+	nami_touchid_register_rpmb_kset(sweet_rpmb_kset);
 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
 	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
 		return;

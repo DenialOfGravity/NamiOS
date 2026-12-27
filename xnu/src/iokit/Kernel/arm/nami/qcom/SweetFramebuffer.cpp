@@ -41,15 +41,14 @@
 #endif
 #include "SweetDisplayMask.h"
 #include "SweetTrace.h"     /* 0994 */
-#include "../hid/SweetMotion.h"
+#include "../../hid/SweetMotion.h"
 #include "sweet_stall.h"      /* 1311 */
+#include "nami_display.h"
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void sweet_bootfish_stop(void);  /* bsd/dev/sweet_bootfish.c */
 extern "C" {
-volatile int sweet_display_off;
 void sweet_wake_stage(int stage);       /* PWR-20: osfmk/arm64/sweet_power.c */
-uint32_t sweet_pm_idle_flags = 0xff;
 void sweet_cpufreq_display_changed(void);
 void sweet_pm_notify_display_changed(bool off);
 /* 1310 (bsd/dev/sweet_wakeprof.c): kern.sweet_wake_opt 0x4 = the vsync timer stops after kern.sweet_vsync_idle_ms idle */
@@ -121,10 +120,10 @@ uint32_t sweet_gpu_fence_submitted(void);       /* 0949: CPU present after the G
 int sweet_gpu_fence_wait_soft(uint32_t fence, unsigned ms);
 bool sweet_gpu_fence_done(uint32_t fence);      /* 1113: look once */
 struct processor;                               /* 0946: the present thread on a big core (osfmk/kern/sched_prim.h) */
-struct processor *thread_bind(struct processor *processor);
 struct processor *cpu_to_processor(int cpu);
 extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
 }
+#include "nami_kpi.h"
 #define SWEET_FB_GPU_ROWBYTES           4352    /* the 2D engine writes 64-byte multiples */
 
 #if defined(SWEET)
@@ -729,8 +728,8 @@ sweet_fb_board_pa(nami_pa_id_t id)
  */
 extern "C" {
 uint32_t sweet_bl_trace = 0;
-uint32_t sweet_bl_fix = 59;     /* 1 + 2 + 8 + 16 (wake cached ALS) + 32 (True Tone); bit 4 keep-alive off */
-uint32_t sweet_bl_nits = 1;     /* 1520 (SEN-01): new-backlight-architecture + brightness-nits writes */
+/* sweet_bl_fix is defined in bsd/dev/nami/core/nami_display.c */
+/* sweet_bl_nits (default 1) lives in core/nami_display.c (SYS-12 step 6) */
 uint32_t sweet_bl_min = SWEET_BL_MIN;   /* USR-03: optional DCS 0x51 panel floor (boot-arg sweetblmin=) */
 }
 static IOSimpleLock *sweet_blt_lock;
@@ -1053,7 +1052,7 @@ AppleCLCD::te2Update(uint32_t hz)
  * for the redraw to reach the panel RAM, DCS 0x29, then the stored level (0x51). klog "SWEET FB sleep-blank on|off".
  */
 extern "C" {
-uint32_t sweet_fb_sleep_blank = 1;
+/* sweet_fb_sleep_blank (default 1) lives in core/nami_display.c (SYS-12 step 6) */
 }
 
 /*
@@ -2062,7 +2061,7 @@ AppleCLCD::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	PE_current_console(&video);
+	nami_kpi_pe_current_console(&video);
 	fPhys = video.v_baseAddr;
 	fWidth = (uint32_t)video.v_width;
 	fHeight = (uint32_t)video.v_height;
@@ -2146,7 +2145,7 @@ AppleCLCD::start(IOService *provider)
 	if (2 * fCornerExt >= fWidth || 2 * fCornerExt >= fHeight) {
 		fCornerExt = 0;
 	}
-	fCornerCov = fCornerExt ? (uint8_t *)IOMalloc((vm_size_t)fCornerExt * fCornerExt) : NULL;
+	fCornerCov = fCornerExt ? (uint8_t *)IOMallocData((vm_size_t)fCornerExt * fCornerExt) : NULL;
 	if (fCornerCov != NULL) {
 		uint32_t seg = 0;
 		for (uint32_t cy = 0; cy < fCornerExt; cy++) {
@@ -2862,7 +2861,7 @@ AppleCLCD::presentLoop(void *arg)
 			PE_parse_boot_argn("sweetfbcpu", &cpu, sizeof(cpu));
 			struct processor *p = want ? cpu_to_processor((int)cpu) : NULL;
 			if (!want || p != NULL) {
-				thread_bind(p);
+				nami_kpi_thread_bind(p);
 				IOLog("SWEET FB: present thread %s CPU%u\n", want ? "bound to" : "unbound from", cpu);
 			}
 			bound = want;
@@ -4033,8 +4032,6 @@ static uint64_t sweet_fi_fp_ring[32];
 static uint32_t sweet_fi_fp_pos, sweet_fi_fp_n, sweet_fi_fp_step;
 static uint64_t sweet_fi_fp_lead, sweet_fi_fp_last_now;
 static uint64_t sweet_fi_te_anchor, sweet_fi_te_per, sweet_fi_te_last_raw; /* DSP-18 bit 256: PLL-smoothed TE anchor */
-extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
-    thread_t *new_thread);
 
 /* DSP-18: lock-free consistent snapshot of (sweet_virq_last, sweet_virq_last_fc) against RD_PTR IRQ. */
 static bool
@@ -4140,7 +4137,7 @@ sweet_virq_thread(__unused void *arg, __unused wait_result_t wr)
 		if (sweet_virq_posted == sweet_virq_taken) {
 			thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			clear_wait(current_thread(), THREAD_AWAKENED);
+			nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 		}
 		sweet_virq_taken = sweet_virq_posted;
 		AppleCLCD *fb = sweet_fb_instance;
@@ -4214,7 +4211,7 @@ sweet_fb_vsync_irq(int mode)
 	}
 	if (mode == 1 && !sweet_virq_thread_on) {
 		thread_t th = THREAD_NULL;
-		if (kernel_thread_start_priority(sweet_virq_thread, NULL, 93, &th) != KERN_SUCCESS) {
+		if (nami_kpi_kernel_thread_start_priority(sweet_virq_thread, NULL, 93, &th) != KERN_SUCCESS) {
 			IOLog("SWEET VIRQ: no thread\n");
 			return 12;      /* ENOMEM */
 		}
@@ -7832,7 +7829,7 @@ sweet_hw_corners_build(AppleCLCD *fb, uint32_t fw, uint32_t fh)
 		sweet_hw_corners.map = map;
 		sweet_hw_corners.pa = (uint32_t)pa;
 	}
-	uint8_t *cov = (uint8_t *)IOMalloc((vm_size_t)ext);
+	uint8_t *cov = (uint8_t *)IOMallocData((vm_size_t)ext);
 	if (cov == NULL) {
 		return false;
 	}
@@ -7859,7 +7856,7 @@ sweet_hw_corners_build(AppleCLCD *fb, uint32_t fw, uint32_t fh)
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	IOFree(cov, (vm_size_t)ext);
+	IOFreeData(cov, (vm_size_t)ext);
 	sweet_hw_corners.w = fw;
 	sweet_hw_corners.h = fh;
 	sweet_hw_corners.ext = ext;
@@ -9298,8 +9295,7 @@ sweet_tt_line(void)
  * kept in a buffer and printed with the 5 s line, never from the latch path). No locks: a try-lock word as 1107; the
  * vsync tick is 1107's sweet_tt.tick (stored on every tick already). 0 = one load per hook.
  */
-extern "C" uint32_t sweet_pace_trace;
-uint32_t sweet_pace_trace = 0;
+/* sweet_pace_trace is defined in bsd/dev/nami/core/nami_display.c */
 #define SWEET_PT_BINS   256             /* 0.5 ms bins to 128 ms */
 #define SWEET_PT_ST     8               /* idle, swap->sub, gate, sub->gpudone, gpudone->latch, wait (done->flip), flip->latch, swap->swapend */
 #define SWEET_PT_SLOW   16
@@ -10552,7 +10548,9 @@ sweet_scan_auto(AppleCLCD *fb, const uint8_t *rec)
 	bool slot = s->scanSlot != 0 && s->width == lw && s->height == lh;
 	uint32_t sid = s->id, n = s->scanSlot;
 	s->release();
-	if (!slot || !OSCompareAndSwap8(1, 0, (volatile UInt8 *)&sweet_scan_auto_armed)) {
+	bool armed_exp = true;
+	if (!slot || !__atomic_compare_exchange_n(&sweet_scan_auto_armed, &armed_exp, false, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 		return;
 	}
 	char name[32];
@@ -13253,4 +13251,24 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	}
 	return ret;
 }
+
+#include "nami_startup.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+#endif
+static const struct nami_display_ops sweet_fb_display_ops = {
+	.logical_size      = sweet_fb_logical_size,
+	.pace_trace_touch  = sweet_pace_trace_touch,
+	.touch_trace_event = sweet_touch_trace_event,
+};
+
+static void
+sweet_fb_register_hooks(void)
+{
+	nami_display_register(&sweet_fb_display_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
+	nami_poke_register_p_fallback(sweet_fb_cmd);
+#endif
+}
+NAMI_STARTUP_ENTRY(45, "fb_hooks", sweet_fb_register_hooks);
 #endif /* SWEET */

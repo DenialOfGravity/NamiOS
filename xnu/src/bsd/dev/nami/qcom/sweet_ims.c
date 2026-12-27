@@ -37,6 +37,7 @@
 #include <libkern/libkern.h>
 #include "sweet_bb.h"
 #include "sweet_ipa.h"
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -729,7 +730,7 @@ sysctl_ims_on SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = ims_on, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;

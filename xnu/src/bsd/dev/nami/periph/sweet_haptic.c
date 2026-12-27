@@ -43,8 +43,6 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
-    integer_t priority, thread_t *new_thread);
 extern void thread_deallocate(thread_t);
 void sweet_haptic_init(void);
 int sweet_haptic_buzz(unsigned ms, unsigned strength);
@@ -53,6 +51,7 @@ int sweet_haptic_drive(unsigned ms, unsigned strength);
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_geni.h"
+#include "nami_kpi.h"
 #define HAP_ADDR        0x5au
 
 /* SPMI (PMIC arbiter v5, as shim/spmi.c): PM7250B is SID 2, GPIO1 = peripheral 0xc0 */
@@ -350,7 +349,7 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			(void)assert_wait_deadline(&hap_req_chan, THREAD_UNINT, deadline);
 			if (hap_req != 0 || (on && now >= until)) {
-				clear_wait(current_thread(), THREAD_AWAKENED);
+				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
 			}
@@ -447,7 +446,7 @@ sysctl_sweet_haptic SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int value = 0;
 	int changed = 0;
-	int error = sysctl_io_number(req, (int)hap_reqs, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)hap_reqs, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -462,7 +461,7 @@ sysctl_sweet_se9_khz SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int value = (int)hap_se9_khz;
 	int changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
@@ -492,7 +491,7 @@ sweet_haptic_init(void)
 		return;
 	}
 	thread_t t;
-	if (kernel_thread_start_priority(hap_thread, NULL, 92, &t) == KERN_SUCCESS) {
+	if (nami_kpi_kernel_thread_start_priority(hap_thread, NULL, 92, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
 	}
 }

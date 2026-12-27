@@ -179,27 +179,21 @@ now_ms(void)
 	return ns / 1000000ULL;
 }
 
+#include <libkern/crc.h>
+#include "nami_kpi.h"
+
+extern void IOSleep(unsigned milliseconds);
+
 static void
 sleep_ms(uint32_t ms)
 {
-	uint64_t dl;
-	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
-	static int slp_chan;
-	(void)assert_wait_deadline(&slp_chan, THREAD_UNINT, dl);
-	(void)thread_block(THREAD_CONTINUE_NULL);
+	IOSleep(ms);
 }
 
 static uint32_t
 crc32_le(const uint8_t *p, size_t n)
 {
-	uint32_t c = 0xffffffffu;
-	while (n--) {
-		c ^= *p++;
-		for (int k = 0; k < 8; k++) {
-			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
-		}
-	}
-	return ~c;
+	return crc32(0, p, n);
 }
 
 /* ---- State ---- */
@@ -1416,7 +1410,7 @@ sysctl_sweet_qsee_kernel SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = g_qsee_kernel, changed = 0;
-	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int err = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (err || !changed) return err;
 	if (g_qsee_pinned) return EPERM;
 	g_qsee_kernel = v != 0;
@@ -1466,5 +1460,20 @@ sysctl_sweet_qsee_state SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_input, OID_AUTO, qsee_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_qsee_state, "A", "KMV-02: in-kernel QSEECOM + FPC backend status and counters");
+
+#include "nami_startup.h"
+#include "nami_touchid.h"
+
+static const struct nami_fpcd_ops sweet_fpcd_ops = {
+	.boot_start = sweet_fpcd_boot_start,
+	.is_active  = sweet_fpcd_is_active,
+};
+
+static void
+sweet_fpcd_startup(void)
+{
+	nami_fpcd_register(&sweet_fpcd_ops);
+}
+NAMI_STARTUP_ENTRY(165, "fpcd_hooks", sweet_fpcd_startup);
 
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-15` (worktree `~/wt27/SYS-15`) |
 | Priority | tier 3 of 4 |
@@ -107,3 +107,4 @@ Commit and RAM-boot after each numbered step. Keep USB-Ethernet working first so
   own SE7 first).
 
 ## Result log
+- 2026-12-27 05:02 SYS-15/antigravity [r27-sys12-final2 (358130A0)]: Read learnings: cellular L37/L30, wifi L10, bluetooth L3, audio L4, usb L4/L7-L9, kernel L7-L9/L12, build L10-L11. Completed Steps 1-3 host-side on task/SYS-15 (421c723d, 9c946067, 6526cedd), conflict-free with SYS-12 (did not touch sweet_mic.c, sweet_geniuart.c, or layer-audit.allow; zero phone contact). Step 1: added nami_fdt_get_regulator()/nami_fdt_find_regulator() (tested via tools/test_nami_fdt.py), FDT-backed bounds in sweet_rpmh_vreg_enable(), separated SM7250 GCC/PHY glue into struct usb_soc_glue in sweet_usb.c with FDT HS/SS regulators + param-override-seq + warm-attach path for unfamiliar SoCs. Step 2: extracted IPA 4.7/GSI 4.5 constants into version-keyed struct nami_ipa_data in sweet_ipa.{h,c} (clean fail-closed on unknown COMP_HW_VERSION + nami.net.ipa_hw_ver + nami_ipa_test_ver override) and moved PAS IDs, SMP2P items/doorbell, ARC rails, and IPA FW memory config to FDT in sweet_mpss.c. Step 3: packed [firmware].wlan_board_data into /chosen/nami-board (mkadt.py + nami_board_dt.c + nami.board.wlan_bdf), moved sweet_wlan.c BDF/rails/MSA size to board/FDT, moved sweet_bt.c rails/SW_CTRL GPIO to FDT, and bound BT UART through nami_geni_uart_get() in nami_geni.{h,c}. Verified host-only: pa27 build xnu task/SYS-15 -> builds/xnu/task_SYS-15-6526ceddd4/kernel.development.nami.gz ok (26 s, ISA ok), full layer-audit.py --check ok (0 new call/hw/kpi), xnu-diff-audit.py --check PASS, test_nami_fdt.py ok. Pausing cleanly because SYS-12 still holds exclusive lease on Pixel 5 and has not merged to main yet. Next: once SYS-12 merges, rebase/merge main into task/SYS-15, RAM-boot and verify Steps 1-3 on Pixel 5 (USB-Ethernet + cold/warm, MPSS/IPA + pdp_ip0 + synthetic unknown version fail-closed, WCN399x Wi-Fi/BT), then implement and verify Step 4 (ADSP audio/voice + periph/nami_rt5514.c extraction).

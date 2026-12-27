@@ -75,6 +75,7 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -896,7 +897,7 @@ static int
 sysctl_voice(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	int v = voice_target, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 
 	if (e != 0 || !changed) {
 		return e;
@@ -1002,7 +1003,7 @@ sysctl_voice_number(__unused struct sysctl_oid *oidp, void *arg1, int arg2, stru
 {
 	uint32_t *p = arg1;
 	int v = (int)*p, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 
 	if (e == 0 && changed) {
 		*p = (uint32_t)v;
@@ -1027,7 +1028,7 @@ static int
 sysctl_voice_proxy(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	int v = voice_proxy, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 
 	if (e != 0 || !changed) {
 		return e;
@@ -1048,7 +1049,7 @@ static int
 sysctl_voice_proxy_opts(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	int v = (int)proxy_opts, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 
 	if (e == 0 && changed) {
 		proxy_opts = (uint32_t)v & 15u;   /* 1095: + 8 = the old switch after START_VOICE */
@@ -1094,7 +1095,7 @@ static int
 sysctl_voice_route(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	int v = voice_route, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 
 	if (e != 0 || !changed) {
 		return e;
@@ -1114,7 +1115,7 @@ sysctl_voice_gain(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct
 {
 	int *p = arg1;
 	int v = *p, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 
 	if (e != 0 || !changed) {
 		return e;

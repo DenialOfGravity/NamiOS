@@ -48,9 +48,6 @@
 #include <kern/sched_prim.h>
 #include <kern/thread_call.h>               /* 1140: deferred persona NTF */
 #include <kern/task.h>                      /* 1141: current_task() */
-#include <vm/vm_shared_region.h>
-#include <vm/vm_shared_region_xnu.h>
-extern kern_return_t vm_shared_region_start_address(vm_shared_region_t, mach_vm_offset_t *);            /* 1141: nfcd's dyld shared region (slide) */
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -79,6 +76,7 @@ static void nfc_p1_boot_thread(void *arg, wait_result_t wr);
 #include <pexpert/arm64/nami_board.h>
 #include "nami_tlmm.h"
 #include "nami_geni.h"
+#include "nami_kpi.h"
 #define NFC_ADDR                0x08
 #define NFC_CHUNK               64u
 #define NFC_WAIT_MS             100u
@@ -528,7 +526,7 @@ sysctl_nfc_probe SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)nfc_probes, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nfc_probes, sizeof(value), &value, &changed);
 
 	if (error || !changed) {
 		return error;
@@ -1278,7 +1276,6 @@ mwlog_run(void)
 	uint32_t lv = nfc_mwlog > 4 ? 4 : nfc_mwlog < 1 ? 1 : nfc_mwlog, v[16];
 	char who[32] = "?";
 	task_t task = current_task();
-	vm_shared_region_t sr;
 	mach_vm_offset_t start = 0;
 	struct { char magic[16]; uint32_t moff, mcnt; } hdr;
 	struct { uint64_t addr, size, foff; uint32_t maxp, initp; } m;
@@ -1291,16 +1288,9 @@ mwlog_run(void)
 		SAY("nfc-hci: 1141: mwlog: CORE_RESET written by %s (pid %d), not nfcd: skipped\n", who, proc_selfpid());
 		return;
 	}
-	sr = vm_shared_region_get(task);
-	if (sr == NULL) {
-		SAY("nfc-hci: 1141: mwlog: nfcd (pid %d) has no shared region: not done, no retry\n", proc_selfpid());
-		mwlog_failed = true;
-		return;
-	}
-	kr = vm_shared_region_start_address(sr, &start);
-	vm_shared_region_deallocate(sr);                /* drop the reference vm_shared_region_get took */
+	kr = nami_kpi_task_shared_region_start(task, &start);
 	if (kr != KERN_SUCCESS) {
-		SAY("nfc-hci: 1141: mwlog: vm_shared_region_start_address -> %d: not done, no retry\n", kr);
+		SAY("nfc-hci: 1141: mwlog: shared region start -> %d: not done, no retry\n", kr);
 		mwlog_failed = true;
 		return;
 	}
@@ -3469,7 +3459,7 @@ sysctl_nfc_reader SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)nfc_reader, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nfc_reader, sizeof(value), &value, &changed);
 
 	if (error || !changed) {
 		return error;
@@ -4237,7 +4227,7 @@ sysctl_nfc_p1 SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)nfc_p1, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nfc_p1, sizeof(value), &value, &changed);
 
 	if (error || !changed) {
 		return error;
@@ -4255,7 +4245,7 @@ sysctl_nfc_gw SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, (int)nfc_gw_mode, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nfc_gw_mode, sizeof(value), &value, &changed);
 
 	if (error || !changed) {
 		return error;
@@ -4435,5 +4425,18 @@ SYSCTL_PROC(_nami_input, OID_AUTO, nfc_refused, CTLTYPE_STRING | CTLFLAG_RD | CT
     "redfin 1119: refused / stripped host traffic by reason (bus = writes the SE7 bus check refused)");
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(160, "nfc", sweet_nfc_init);
+#include "nami_nfc.h"
+
+static const struct nami_nfc_ops sweet_nfc_ops = {
+	.uc_call  = sweet_nfc_uc_call,
+	.uc_event = sweet_nfc_uc_event,
+};
+
+static void
+sweet_nfc_startup(void)
+{
+	nami_nfc_register(&sweet_nfc_ops);
+	sweet_nfc_init();
+}
+NAMI_STARTUP_ENTRY(160, "nfc", sweet_nfc_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

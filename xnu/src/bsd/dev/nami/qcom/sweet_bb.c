@@ -88,6 +88,7 @@ sleep_us(uint32_t us)
 /* ---- registers: SMEM (carve-out, device mapping: 32-bit accesses only), TCSR mutex, IPCC ---- */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_kpi.h"
 static uint64_t sbb_smem_pa, sbb_smem_size, sbb_tcsr_pa, sbb_ipcc_pa;
 #define SMEM_HOST_APPS          0u
 #define SMEM_HOST_MODEM         1u
@@ -1896,7 +1897,7 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 				sweet_ipcc_drain();
 				if (os_atomic_load(&sbb_woken, acquire) || (us >= 250000 && !sweet_ipcc_irq_live())) {
 					/* 1310: the drain left the IRQ masked (a client nobody takes): not a long wait, loop again */
-					clear_wait(current_thread(), THREAD_AWAKENED);
+					nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 				} else {
 					thread_block(THREAD_CONTINUE_NULL);
 				}
@@ -2733,7 +2734,7 @@ sysctl_mdm_up SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int v = gl.state, changed = 0;
-	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int e = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (e == 0 && changed) {
 		if (proc_suser(req->p) != 0) {
 			return EPERM;
@@ -3036,8 +3037,9 @@ sbb_get_flags(void)
 }
 
 static const struct nami_bb_ops sweet_bb_ops = {
-	.flags = sbb_get_flags,
-	.c2w   = sweet_qmux_c2w,
+	.flags      = sbb_get_flags,
+	.c2w        = sweet_qmux_c2w,
+	.link_state = sbb_link_state,
 };
 
 static int

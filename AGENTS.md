@@ -85,8 +85,10 @@ tasks, checkpoints and learnings. Design and layers: `docs/namios-architecture.m
 
 **Keep layers separable** (owner, 2026-12-27; new or changed kernel code. Do not refactor old code only for this: `SYS-12`
 does that in order). It keeps drivers swappable, portable to a new XNU base, and buildable as kexts later:
-- **Calls go one way.** `qcom/` and `periph/` may call `core/`. `core/`, `osfmk/platform/nami` and Apple's files must not add
-  calls to a driver by name: let the driver register a callback, and handle "no driver present".
+- **Calls go one way.** `qcom/`, `periph/`, and `iokit/Kernel/arm/nami/qcom/` may call `core/` and general `iokit/`.
+  `core/`, `osfmk/platform/nami`, general `iokit/`, and Apple's files must not call a driver by name: let the driver
+  register a callback (or `NAMI_STARTUP_ENTRY` / `NAMI_IOKIT_PUBLISH_ENTRY`), and handle "no driver present"
+  (guide: `docs/namios-architecture.md` §2.1).
 - **Place code by what it knows.** Code that speaks a Qualcomm protocol (QMI, QRTR, APR) or touches a chip's registers goes
   in `qcom/` or `periph/`, even if it serves a general iOS feature.
 - **New hardware addresses, interrupt numbers and SMMU stream IDs go in `device.toml`,** not in a driver (queried via

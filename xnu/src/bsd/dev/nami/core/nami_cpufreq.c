@@ -12,12 +12,12 @@
 #include "nami_sysctl.h"
 #include "nami_cpufreq.h"
 
-const struct nami_cpufreq_ops *_Atomic nami_cpufreq_ops_ptr;
+const struct nami_cpufreq_ops *nami_cpufreq_ops_ptr;
 
 void
 nami_cpufreq_register(const struct nami_cpufreq_ops *ops)
 {
-	os_atomic_store(&nami_cpufreq_ops_ptr, ops, release);
+	__atomic_store_n(&nami_cpufreq_ops_ptr, ops, __ATOMIC_RELEASE);
 }
 
 /* PWR-20: IOPMrootDomain.cpp and sweet_power.c read these; a change re-evaluates sleep policy at once. */

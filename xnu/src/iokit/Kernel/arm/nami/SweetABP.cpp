@@ -83,8 +83,7 @@ void SweetABPBasebandMessage(uint32_t code);
 bool SweetABPIs(const void *entry);
 void sweet_abp_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len);
 int SweetABMStats(char *buf, size_t len);
-extern uint32_t sweet_bb;               /* 1071: sweet_bb.c */
-int sbb_link_state(void);
+#include "nami_baseband.h"
 extern uint32_t sweet_abm_upwait_ms, sweet_abm_img, sweet_abm_imglen, sweet_abm_chipid, sweet_abm_snum;
 extern uint32_t sweet_abp_bootstage;
 extern uint32_t sweet_abp_flags;
@@ -104,7 +103,6 @@ void sweet_pdp_unblock_all(void);
 #define ABP_PIPE_SAHARA 3u      /* 1071: emulated Sahara target */
 #define ABP_PIPE_REFS   4u      /* TEL-12: idle REFS (RemoteFS) pipe for rfs.mod.client (real EFS is in sweet_efs.c) */
 #define ABP_NPIPES      5u
-#define SBB_REALBOOT    0x40u   /* sweet_bb.h */
 #define ABP_MAXREADS    32u
 #define ABP_RXQ         128u
 #define ABP_MAXFRAME    65536u
@@ -418,7 +416,7 @@ abp_log_call(const char *who, uint32_t selector, IOExternalMethodArguments *args
 /* ---------------- 1071: real ABM boot emulation (BHI + Sahara target), forward ---------------- */
 
 static IOLock *abm_lock;
-static bool abm_on(void) { return (sweet_bb & SBB_REALBOOT) != 0; }
+static bool abm_on(void) { return (nami_bb_flags() & NAMI_BB_REALBOOT) != 0; }
 static void abm_on_open(unsigned pipe, uint32_t sess);
 static void abm_on_close(unsigned pipe, uint32_t sess);
 static void abm_on_write(unsigned pipe, uint32_t sess, const uint8_t *buf, uint32_t len);
@@ -558,7 +556,7 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		break;
 	case 0x01:      /* power on modem: 1071 answers when the real modem is up */
 		if (abm_on()) {
-			IOLog("SWEET ABM: power on (AppleBaseband sel 1): modem link state %d\n", sbb_link_state());
+			IOLog("SWEET ABM: power on (AppleBaseband sel 1): modem link state %d\n", nami_bb_link_state());
 			abm_wait_up(sweet_abm_upwait_ms, "power on");
 		}
 		out = 0;
@@ -1099,18 +1097,18 @@ abm_push_active(void)
 static bool
 abm_wait_up(uint32_t ms, const char *why)
 {
-	if (!(sweet_bb & 1)) {
+	if (!(nami_bb_flags() & NAMI_BB_LINK)) {
 		ABMLOG("%s: modem state not tracked (sweetbb & 1 off, wland owns the link): not waiting", why);
 		return true;
 	}
 	uint64_t t0 = abm_ms();
-	int st = sbb_link_state();
+	int st = nami_bb_link_state();
 	if (st == 2) {
 		return true;
 	}
 	abm.upwaits++;
 	ABMLOG("%s: modem not up yet (kern.sweet_mdm_up = %d): waiting up to %u ms", why, st, ms);
-	while ((st = sbb_link_state()) != 2 && abm_ms() - t0 < ms) {
+	while ((st = nami_bb_link_state()) != 2 && abm_ms() - t0 < ms) {
 		IOSleep(50);
 	}
 	if (st == 2) {
@@ -1152,7 +1150,7 @@ abm_on_open(unsigned pipe, uint32_t sess)
 	abm_mark_active();
 	if (pipe == ABP_PIPE_PBL) {
 		ABMLOG("BHI stage: pbl/%u opened by the EUR13 loader (power on, reset detect: modem link state %d)", sess,
-		    sbb_link_state());
+		    nami_bb_link_state());
 		return;
 	}
 	uint32_t img = sweet_abm_img, want = sweet_abm_imglen;
@@ -1282,7 +1280,7 @@ abm_booted(void)
 		clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(tc, deadline);
 	}
-	ABMLOG("booted: 'alive' (0xe3ff8001) to AppleBaseband clients in %u ms; modem link state %d", ms, sbb_link_state());
+	ABMLOG("booted: 'alive' (0xe3ff8001) to AppleBaseband clients in %u ms; modem link state %d", ms, nami_bb_link_state());
 }
 
 IOReturn
@@ -1337,7 +1335,7 @@ SweetABMStats(char *buf, size_t len)
 	    abm_on() ? "on" : "off", abm_state_names[abm.state < 5 ? abm.state : 0], abm.img, abm.want, abm.got,
 	    abm_push_active() ? "running" : "idle", abm.regreads, abm.images, abm.image_bytes, abm.opens, abm.hellos,
 	    abm.hello_resps, abm.reads, abm.ends, abm.dones, abm.completes, abm.resets, abm.odd, abm.data_bytes,
-	    sbb_link_state(), abm.upwaits, abm.uptimeouts);
+	    nami_bb_link_state(), abm.upwaits, abm.uptimeouts);
 	return n < (int)len ? n : (int)len - 1;
 }
 

@@ -19,6 +19,29 @@ extern const struct nami_rootdev_entry nami_rootdev_start[]
 extern const struct nami_rootdev_entry nami_rootdev_end[]
     __SECTION_END_SYM(NAMI_ROOTDEV_SEGMENT, NAMI_ROOTDEV_SECTION);
 
+extern const struct nami_iokit_pub_entry nami_iokit_pub_start[]
+    __SECTION_START_SYM(NAMI_IOKIT_PUB_SEGMENT, NAMI_IOKIT_PUB_SECTION);
+extern const struct nami_iokit_pub_entry nami_iokit_pub_end[]
+    __SECTION_END_SYM(NAMI_IOKIT_PUB_SEGMENT, NAMI_IOKIT_PUB_SECTION);
+
+static int _Atomic nami_iokit_pub_done;
+
+void
+nami_iokit_publish_run(void)
+{
+	if (os_atomic_xchg(&nami_iokit_pub_done, 1, acq_rel) != 0) {
+		return;
+	}
+	uintptr_t bytes = (uintptr_t)nami_iokit_pub_end - (uintptr_t)nami_iokit_pub_start;
+	size_t n = bytes / sizeof(struct nami_iokit_pub_entry);
+	for (size_t i = 0; i < n; i++) {
+		const struct nami_iokit_pub_entry *e = &nami_iokit_pub_start[i];
+		if (e->publish != NULL) {
+			e->publish();
+		}
+	}
+}
+
 int
 nami_rootdev_open(const char *rd_name, int *dev_out)
 {

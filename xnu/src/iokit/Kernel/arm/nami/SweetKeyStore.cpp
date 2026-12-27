@@ -124,8 +124,7 @@ public:
 
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
 
-extern "C" void sweet_m2scaler_publish(void);
-extern "C" void sweet_venus_publish(void);
+#include "nami_startup.h"
 
 bool
 AppleKeyStore::start(IOService *provider)
@@ -144,8 +143,7 @@ AppleKeyStore::start(IOService *provider)
 		sweet_acm_publish();    /* 1195: boot-arg sweetpasscode=1..3 */
 	}
 	SweetIOAudio2Init();
-	sweet_m2scaler_publish();
-	sweet_venus_publish();
+	nami_iokit_publish_run();
 	return true;
 }
 

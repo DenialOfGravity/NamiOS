@@ -351,3 +351,7 @@ Evidence: r27-sys36-1 (6C3DAD8C) and r27-sys36-panic crash #34: shim logged ente
 ### L86 · 2026-12-28 00:20 · SYS-36/antigravity · r27-sys07-2 (1E01442F) · observed
 On iOS 27.3 NamiOS userland, /var/local/bin/toybox does not include the dd applet ('toybox: Unknown command dd', exit 127); /var/local/bin/dd is a symlink to /var/local/bin/toybox-full. Remote SSH scripts reading /dev/rufsroot0 or other devices must call dd with PATH=/var/local/bin:$PATH rather than 'toybox dd'.
 Evidence: r27-sys36-1 SSH check: 'toybox dd' returned exit 127, while 'dd if=/dev/rufsroot0 bs=4096 skip=28601338 count=1' read SWEETLOG in 1 ms (installer/report.py 66d5ae64)
+
+### L87 · 2026-12-28 00:34 · SYS-07/antigravity · r27-sys07-4 (2699075C) · observed
+pa27 mkimage NAME KERNEL_DIR defaults its 3rd argument (BASE) to pa27 flashed. When pa27 flashed predates the FDT-handover shim (e.g. r27-pwr27-userdata from 12-27 19:24), repacking a newer kernel without an explicit BASE inherits the old shim with no ABL FDT: nami_wlan fails ('no WCN399x regulators found in FDT') and SpringBoard segfaults 3x triggering a userspace reboot that kills dropbear. Always pass a post-SYS-34 base such as r27-tel08-1 (or update pa27 flashed) when running pa27 mkimage.
+Evidence: r27-sys07-3 (same kernel 97316238 on default base r27-pwr27-userdata) hit WLAN FDT failure + SpringBoard signal 11 + userspace reboot; r27-sys07-4 (identical kernel 97316238 on base r27-tel08-1) booted clean with 5 WCN399x rails on (fdt), BT UP, SpringBoard normal, 0 panics/CRASH

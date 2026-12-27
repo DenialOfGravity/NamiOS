@@ -1,0 +1,99 @@
+# How to find every place in iOS userland that the kernel patches in memory, whatever the iOS build.
+#
+# tools/ios_profile.py reads this file and the user's own copies of the images, and writes what it finds to
+# profiles/ios-<version>-<build>/profile.toml. The kernel decides WHAT to patch (core/nami_ios_profile.h has the same
+# feature names); this file and the profiles only say WHERE.
+#
+# image     path on the phone; "cache:" means the library is inside the dyld shared cache
+# symbol    exported symbol                         objc     Objective-C method, from the cache's .symbols file
+# table_key C string whose pointer starts a table row; the site is the row (+ offset), or with deref the function the
+#           pointer at row + offset leads to
+# caller    pattern of the code that calls the site (must match once) and call = index of the bl word in it: for small
+#           functions that have identical twins
+# pattern   instruction words. Alone it is the search and must match exactly once; with another key it is a check.
+#           One word each: 8 hex digits, ? = any digit; bl, adrp = that instruction with any target; ret = ret or retab
+# words     words stored in the profile and compared by the kernel before it writes (1 to 6)
+
+[[site]]
+feature = "radio-type"
+image = "cache:/usr/lib/libTelephonyUtilDynamic.dylib"
+symbol = "_TelephonyRadiosGetRadio"
+words = 6
+
+[[site]]
+feature = "radio-vendor"
+image = "cache:/usr/lib/libTelephonyUtilDynamic.dylib"
+symbol = "_TelephonyRadiosGetRadioVendor"
+words = 6
+
+[[site]]
+feature = "qmux-limit"
+image = "cache:/usr/lib/libTelephonyCapabilities.dylib"
+symbol = "__ZN12capabilities5radio28QMuxPendingRequestLimitCountEv"
+words = 6
+
+[[site]]
+feature = "gemini"
+image = "cache:/usr/lib/libTelephonyCapabilities.dylib"
+symbol = "__ZN12capabilities2ct14supportsGeminiEv"
+words = 6
+
+[[site]]
+feature = "data-subscription"
+image = "cache:/usr/lib/libTelephonyCapabilities.dylib"
+symbol = "__ZN12capabilities2ct34supportsDataSubscriptionControllerEv"
+words = 6
+
+[[site]]
+feature = "abm-should-boot"
+image = "cache:/usr/lib/libTelephonyCapabilities.dylib"
+symbol = "__ZN12capabilities3abs10shouldBootEv"
+words = 6
+
+# MobileGestalt DeviceSupportsBatteryModuleAuthentication: row +0x08 is the function, +0x38 flags (u16) and the slot in
+# com.apple.MobileGestalt.plist CacheData (s16), +0x3c the type (11 = bool).
+[[site]]
+feature = "battery-auth"
+image = "cache:/usr/lib/libMobileGestalt.dylib"
+table_key = "D6/BMDrlb8V3WSiqL8gL+w"
+offset = 0x08
+deref = true
+words = 6
+
+[[site]]
+feature = "battery-auth-slot"
+image = "cache:/usr/lib/libMobileGestalt.dylib"
+table_key = "D6/BMDrlb8V3WSiqL8gL+w"
+offset = 0x38
+pattern = "????0019 0000000b"
+words = 2
+
+[[site]]
+feature = "battery-page"
+image = "cache:/System/Library/PrivateFrameworks/CPMS.framework/CPMS"
+objc = "+[CPMSAgent isCPMSSupported]"
+words = 6
+
+# The GNSS device factory: if isIceModem() make the Intel device, else if isQmiModem() the Qualcomm one, else none.
+[[site]]
+feature = "gnss-ice"
+image = "/usr/libexec/locationd"
+caller = "bl 34000220 91011be8 f90013e8 91011fe8 a90123f3 9100c3e8 910123e0 a90057fc aa1b03e1 aa1a03e2 aa1903e3 aa1803e4 aa1703e5 aa1603e6 f94017e7 bl 14000012 bl 34000260"
+call = 0
+pattern = "d503237f a9bf7bfd 910003fd bl 370000e0 bl 370000a0 bl 37000060 bl 36000080 52800020 a8c17bfd ret"
+words = 6
+
+[[site]]
+feature = "gnss-qmi"
+image = "/usr/libexec/locationd"
+caller = "bl 34000220 91011be8 f90013e8 91011fe8 a90123f3 9100c3e8 910123e0 a90057fc aa1b03e1 aa1a03e2 aa1903e3 aa1803e4 aa1703e5 aa1603e6 f94017e7 bl 14000012 bl 34000260"
+call = 18
+pattern = "d503237f a9bf7bfd 910003fd bl 34000060 bl 52000000 a8c17bfd ret"
+words = 6
+
+# "a model whose battery Apple recalibrates": identified by the first model hash it loads.
+[[site]]
+feature = "battery-recalibration"
+image = "/System/Library/CoreServices/powerd.bundle/powerd"
+pattern = "d503237f a9be6ffc a9017bfd 910043fd d11????? adrp f9????08 f9400108 f81e83a8 52831568 72bf8ba8"
+words = 6

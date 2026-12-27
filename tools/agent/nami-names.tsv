@@ -75,7 +75,6 @@ sysctl	kern.sweet_cam_sof3a	nami.cam.sof3a
 sysctl	kern.sweet_cam_tsfix	nami.cam.tsfix
 sysctl	kern.sweet_cam_vid_binned	nami.cam.vid_binned
 sysctl	kern.sweet_canary	nami.ufs.canary
-sysctl	kern.sweet_cc_datacap	nami.net.cc_datacap
 sysctl	kern.sweet_chg	nami.power.chg
 sysctl	kern.sweet_chg_dump	nami.power.chg_dump
 sysctl	kern.sweet_chg_pause_s	nami.power.chg_pause_s

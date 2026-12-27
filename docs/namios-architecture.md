@@ -74,6 +74,17 @@ and activated in-kernel with strict 16 KiB W^X page permissions (`core/nami_kext
   (compile & prelink-verify kexts from the current worktree), `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (bundle into a RAM-boot
   image), and `python3 tools/mk-release.py --out DIR --tag TAG --build-kexts` (reproducible zero-proprietary GitHub Release pack).
 
+### 2.2 iOS Build Profiles (`SYS-35`)
+
+A few features need a function in iOS userland to answer differently (radio type, GNSS, battery health). The kernel does
+that in memory, one process at a time. **What** to change is code (`core/nami_abp.c`, through `core/nami_ios_profile.c`);
+**where** is data for one iOS build, in [`profiles/`](../profiles/README.md), packed into `/chosen/nami-ios` when the boot
+image is made. These patches never take an address from the kernel source, and a build or cache without a profile entry
+leaves the feature off (`sysctl nami.board.ios_profile`, klog `NAMI IOS:`).
+
+Still tied to `24C69` in code: the FairPlayIOKit layout (`NamiFPKext.cpp`, `nami_fp_{imports,fixups}.h`) and the struct
+sizes of a few user clients.
+
 ## 3. Cutover Policy
 
 The cutover is finished: the boot slot has held a NamiOS image since 26 December 2026 and the repository is `NamiOS`.

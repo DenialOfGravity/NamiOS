@@ -1,5 +1,6 @@
 # NamiOS Documentation
 
+- [../CONTRIBUTING.md](../CONTRIBUTING.md) — upstream contribution guide and PR standards (for both human contributors and AI coding agents)
 - [namios-architecture.md](namios-architecture.md) — NamiOS layering, naming, board data, and modular design
 - [porting-to-your-device.md](porting-to-your-device.md) — step-by-step guide to porting NamiOS to a new ARM64 device (FDT pull, `device.toml`, bootfish, QEMU smoke test, RAM-boot bring-up)
 - [building-and-releasing-kexts.md](building-and-releasing-kexts.md) — writing, auditing, packaging, and releasing NamiOS drivers/kexts and the planned drop-in kext installer pipeline

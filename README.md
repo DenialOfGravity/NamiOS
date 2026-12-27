@@ -4,7 +4,7 @@
 
 <h3>NamiOS — Generic, Kext-Based Native iOS 27.3 for Qualcomm Snapdragon</h3>
 
-[Status](#status) · [Modular & kext design](#modular--kext-design) · [Porting to your device](#porting-to-your-device) · [Building & releasing kexts](#building-creating-and-releasing-kexts) · [How it works](#how-it-works) · [Architecture](docs/namios-architecture.md) · [Tasks](tasks/INDEX.md) · [Layout](#layout)
+[Status](#status) · [Modular & kext design](#modular--kext-design) · [Porting to your device](#porting-to-your-device) · [Building & releasing kexts](#building-creating-and-releasing-kexts) · [Contributing](CONTRIBUTING.md) · [How it works](#how-it-works) · [Architecture](docs/namios-architecture.md) · [Tasks](tasks/INDEX.md) · [Layout](#layout)
 
 <img src="docs/assets/hero.webp" alt="NamiOS running native iOS 27.3: App Library, Home Screen and Control Centre" width="900">
 
@@ -132,7 +132,9 @@ discovery and the default wave-blue NamiOS bootfish.
 3. Verify generic kernel health on QEMU (`python3 tools/qemu-smoke.py`), then pack a RAM-only `fastboot boot` image
    with `NAMI_DEVICE=<codename> bash shim/build.sh ...` or `NAMI_DEVICE=<codename> ./installer/ios27-installer ...`.
 
-Full guide: **[docs/porting-to-your-device.md](docs/porting-to-your-device.md)**.
+Full guide: **[docs/porting-to-your-device.md](docs/porting-to-your-device.md)**. Ready to share your device pack or
+driver upstream (human or AI-assisted)? Follow **[CONTRIBUTING.md](CONTRIBUTING.md)** so your port stays generic and
+never diverges in a dead-end fork.
 
 ## Building, creating, and releasing kexts
 

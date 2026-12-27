@@ -196,3 +196,6 @@ When publishing a NamiOS driver pack or future `.kext` release:
       `human-verified`, and note which base NamiOS commit / release tag was tested.
 - [ ] **Pass all NamiOS host audits:** `tools/layer-audit.py --check`, `tools/check-nami-abi.py --check`, and
       `tools/xnu-diff-audit.py --check` (if modifying `xnu/src/`).
+- [ ] **Upstream reusable drivers & catalog entries:** if your driver targets a Qualcomm block, panel IC, PMIC, or
+      generic ARM64 subsystem that other devices can reuse, open an upstream PR against `main` instead of maintaining a
+      private fork — see **[CONTRIBUTING.md](../CONTRIBUTING.md)**.

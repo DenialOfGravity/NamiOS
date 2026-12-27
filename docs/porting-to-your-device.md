@@ -143,3 +143,18 @@ NAMI_DEVICE=<codename> ./installer/ios27-installer build --inputs ~/namios-input
 ```
 
 See [`installer/README.md`](../installer/README.md) for required user-supplied inputs (IPSW + device firmware).
+
+### Step 7 — Upstream your device pack (don't fork and forget!)
+
+Once your device pack builds cleanly (even as an `experimental` starter pack or partial bring-up), **open an upstream
+PR** instead of keeping a diverging fork:
+
+- Keep all board facts in `devices/<codename>/device.toml` (`[device]`, `[memory]`, `[display]`, `[ios]`, `[boot]`,
+  `[soc]`) — never add per-device `#ifdef`s to `core/`, `shim/`, or `installer/`.
+- If you added a new panel driver, IPA version row, Adreno `ChipInfo` row, or peripheral backend, put it behind the
+  appropriate `core/nami_*.h` interface so every other device using the same chip benefits automatically.
+- Mark your device pack's `status` and verification level honestly (`host-only` / `verified (driver)` /
+  `verified (userland)` / `human-verified`), run all pre-PR audits, and never commit raw DTBs or proprietary firmware.
+
+See **[CONTRIBUTING.md](../CONTRIBUTING.md)** for the full upstream PR checklist (including instructions for AI-assisted
+porting sessions).

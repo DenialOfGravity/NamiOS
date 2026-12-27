@@ -53,6 +53,7 @@ class Log:
     kind: str           # "shim", "kernel", "panic" or "rescue"
     origin: str         # where it was found, for the reader
     text: str
+    boot: str = ""      # logs with the same non-empty value are known to be of one boot
 
 
 @dataclass
@@ -123,9 +124,9 @@ def parse_text(text: str, origin: str) -> list[Log]:
     if shim_at >= 0:
         shim_at = text.rfind("\n", 0, shim_at) + 1
         kernel_at = next((s for s in starts if s > shim_at), None)
-        logs.append(Log("shim", f"{origin}: boot loader log", text[shim_at:kernel_at]))
+        logs.append(Log("shim", f"{origin}: boot loader log", text[shim_at:kernel_at], origin))
         if kernel_at is not None:
-            logs.append(Log("kernel", f"{origin}: kernel log", text[kernel_at:]))
+            logs.append(Log("kernel", f"{origin}: kernel log", text[kernel_at:], origin))
     elif starts:
         logs.append(Log("kernel", f"{origin}: kernel log", text[starts[-1] :]))
     elif re.search(r"^\[\s*\d+\.\d+\] (?:NAMI|SWEET) ", text, re.M):
@@ -238,13 +239,16 @@ def collect_ssh(host: str, key: Path | None, ev: Evidence, runner: RunnerFn) -> 
     ev.running = True
     ev.notes.append("NamiOS is running and answered over SSH")
     if shim := ev.sysctls.pop("nami.debug.shimlog", ""):
-        ev.logs.append(Log("shim", "running NamiOS: boot loader log", shim))
+        ev.logs.append(Log("shim", "running NamiOS: boot loader log", shim, "running"))
     info = dict(kv.split("=", 1) for kv in ev.sysctls.get("nami.storage.info", "").split() if "=" in kv)
     if info.get("nblocks", "").isdigit() and info.get("bs", "").isdigit():
         skip = int(info["nblocks"]) * int(info["bs"]) // BLOCK - RING_BLOCKS
         r = runner([*base, f"PATH=/var/local/bin:$PATH; toybox dd if=/dev/rufsroot0 bs={BLOCK} skip={skip} "
                            f"count={RING_BLOCKS} 2>/dev/null"], 120)
-        ev.logs += [lg for lg in parse_tail(r.stdout or b"", "running NamiOS") if lg.kind == "kernel"]
+        for lg in parse_tail(r.stdout or b"", "running NamiOS"):
+            if lg.kind == "kernel":
+                lg.boot = "running"
+                ev.logs.append(lg)
     if not any(lg.kind == "kernel" for lg in ev.logs):
         ev.notes.append("the running kernel's log could not be read from storage")
     return True
@@ -406,19 +410,23 @@ class Boot:
     advice: list[str] = field(default_factory=list)
 
 
-def _shim_times(shim: Log) -> tuple[int, int] | None:
+def _shim_times(shim: Log) -> tuple[float, float] | None:
+    """In the kernel's milliseconds: it always counts 19200 ticks for one (core/nami_shimlog.c)."""
     enter = re.search(r"NamiOS shim v\S+ .*entered at (\d+) ms", shim.text)
     jump = re.search(r"loader: jump \S+ at (\d+) ms|--- saved \(jumping to xnu\) at (\d+) ms", shim.text)
-    return (int(enter.group(1)), int(jump.group(1) or jump.group(2))) if enter and jump else None
-
-
-def same_boot(shim: Log, kernel: Log) -> bool | None:
-    """The kernel repeats when the shim was entered and left, counted from the phone's reset. None: it does not say."""
-    said = SHIM_TIMES.search(kernel.text)
-    if not said:
+    if not enter or not jump:
         return None
-    ours = _shim_times(shim)
-    return ours is not None and abs(ours[0] - int(said.group(1))) <= 2 and abs(ours[1] - int(said.group(2))) <= 100
+    freq = re.search(r"\bcntfrq (\d+)", shim.text)
+    scale = int(freq.group(1)) / 19_200_000 if freq and int(freq.group(1)) else 1.0
+    return int(enter.group(1)) * scale, int(jump.group(1) or jump.group(2)) * scale
+
+
+def same_boot(shim: Log, kernel: Log) -> bool:
+    """The kernel repeats when the shim was entered and left, counted from the phone's reset."""
+    if shim.boot and shim.boot == kernel.boot:
+        return True
+    said, ours = SHIM_TIMES.search(kernel.text), _shim_times(shim)
+    return bool(said and ours) and abs(ours[0] - int(said.group(1))) <= 5 and abs(ours[1] - int(said.group(2))) <= 100
 
 
 def join_crash(ring: list[str], crash: list[str]) -> list[str] | None:
@@ -434,13 +442,7 @@ def assemble(ev: Evidence) -> Boot:
     b = Boot(shim=next((lg for lg in ev.logs if lg.kind == "shim"), None))
     kernels = [lg for lg in ev.logs if lg.kind == "kernel"]
     crashes = [lg for lg in ev.logs if lg.kind == "panic"]
-    one_file = b.shim is not None and [lg.origin.split(":")[0] for lg in ev.logs] == [b.shim.origin.split(":")[0]] * 2 \
-        and b.shim.origin.split(":")[0] not in DEFAULT_PARTITIONS
-    for lg in kernels + crashes:
-        same = same_boot(b.shim, lg) if b.shim else True
-        if same or (same is None and (one_file or ev.running)):
-            b.kernel = lg
-            break
+    b.kernel = next((lg for lg in kernels + crashes if b.shim is None or same_boot(b.shim, lg)), None)
     if b.kernel is None:
         # Before it starts a kernel, the shim copies what the last one left in RAM: the attempt before the shim's own log.
         rescue = next((lg for lg in ev.logs if lg.kind == "rescue"), None)
@@ -509,6 +511,10 @@ def analyse(b: Boot, ev: Evidence) -> None:
         ]
     elif "drivers are starting" in reached and b.drivers_started:
         b.verdict = f"The log ends while the driver '{b.drivers_started[-1]}' was starting."
+    elif reached == "All hardware drivers were started":
+        b.verdict = "The hardware drivers were started, but the kernel did not find the iOS storage volume."
+        b.advice = ["Either the storage driver does not work on this phone yet, or NamiOS is not on the partition the boot "
+                    "image asks for (`ufsroot=`)."]
     elif any(re.match(r"(?:NAMI|SWEET) CMD: rebooting", s) for s in bodies[-40:]):
         b.verdict = "The phone was told to restart. It had got as far as: " + reached + "."
     elif b.stages[-1][1]:
@@ -589,7 +595,7 @@ def render(ev: Evidence, b: Boot, screen: str = "") -> str:
         "Boot shim": _first(shim.split("\n"), r"(NamiOS shim v\S+ \(\S+\))") if shim else "",
         **ev.facts,
     }
-    out += [f"- {k}: {'kern.uuid ' if k == 'Kernel UUID' else ''}{v}" for k, v in versions.items() if v] + [""]
+    out += [f"- {k}: {v}" for k, v in versions.items() if v] + [""]
 
     out += ["## Where this came from", "", *(f"- {n}" for n in ev.notes)]
     if b.kernel:

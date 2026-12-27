@@ -148,6 +148,13 @@ def test_shim_failures(tmp_path, shim, verdict):
     assert report(tmp_path, tail(shim))[0]["verdict"] == verdict
 
 
+def test_a_phone_with_another_clock(tmp_path):
+    # the shim uses the real frequency, the kernel always counts 19200 ticks for a millisecond
+    shim = SHIM_JUMP.replace("boot: dtb", "cpu: sctlr 30d00800 ctr 84448004 cntfrq 38400000 vbar 80080800\nboot: dtb")
+    ring = klog([ln.replace("8123 ms", "16246 ms").replace("9457 ms", "18913 ms") for ln in KERNEL])
+    assert "'gpu' was starting" in report(tmp_path, tail(shim, ring))[0]["verdict"]
+
+
 def test_serial_console_and_netlog(tmp_path):
     res, text = report(tmp_path, "noise\n" + SHIM_JUMP + klog(KERNEL))
     assert "'gpu' was starting" in res["verdict"] and "## Boot shim log" in text

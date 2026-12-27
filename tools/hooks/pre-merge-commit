@@ -30,19 +30,30 @@ else
 fi
 
 rc=0
+merge_ids=()
 for h in ${heads[@]+"${heads[@]}"}; do
 	sha=$(git rev-parse --verify --quiet "$h^{commit}") || continue
 	ids=()
 	case $h in task/*) ids+=("${h#task/}");; esac
 	for b in $(git branch --points-at "$sha" --format='%(refname:short)' --list 'task/*'); do ids+=("${b#task/}"); done
 	for id in $(printf '%s\n' ${ids[@]+"${ids[@]}"} | sort -u); do
+		merge_ids+=("$id")
 		if ! REPO_MAIN="$REPO_ROOT" python3 -I "$REPO_ROOT/tools/agent/track.py" merge-check "$id" --ref "$sha" >&2; then
 			rc=1
 		fi
 	done
 done
 if [ $rc = 0 ] && git diff --cached --name-only | grep -q '^xnu/src/' && [ -f "$REPO_ROOT/tools/layer-audit.py" ]; then
-	if ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check >&2; then
+	_kdir="${NAMI_KEXTS_DIR:-}"
+	if [ -z "$_kdir" ] && [ ${#merge_ids[@]} -eq 1 ]; then
+		_pf=$(. "$REPO_ROOT/tools/agent/pf-env.sh" >/dev/null 2>&1; printf '%s' "${PF:-$HOME/ios27-redfin-data}")
+		[ -d "$_pf/builds/kexts/task_${merge_ids[0]}" ] && _kdir="$_pf/builds/kexts/task_${merge_ids[0]}"
+	fi
+	if [ -n "$_kdir" ] && python3 -I "$REPO_ROOT/tools/layer-audit.py" --is-kext-only --staged >/dev/null 2>&1; then
+		if ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check --kexts "$_kdir" --staged >&2; then
+			rc=1
+		fi
+	elif ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check >&2; then
 		rc=1
 	fi
 fi

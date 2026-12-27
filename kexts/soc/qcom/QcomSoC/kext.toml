@@ -1,0 +1,28 @@
+# QcomSoC — Qualcomm Snapdragon SoC foundation drop-in kext (SYS-34).
+
+[kext]
+name = "QcomSoC"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin", "qemu-virt"]
+in_tree = true
+generic = false
+depends = []
+description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU)"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_rpmh.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_spmi.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_tlmm.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_geni.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_geniuart.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_fdt.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_ufs.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_usb.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_cpufreq.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_thermal.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qsee.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_pmu.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_vmmu.c",
+]

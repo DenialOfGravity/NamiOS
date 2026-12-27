@@ -481,3 +481,42 @@ TEST(framecap_late_env_and_commit_trigger) {
     unlink(out1.c_str());
     unlink(out2.c_str());
 }
+
+// (GPU-50 B25) a command buffer attached and never committed: the capture is written once it is let go, and says how it
+// ended; the ones that outlive the capture finish into nothing
+TEST(gpu50_b25_a_capture_is_written_when_an_uncommitted_buffer_is_let_go) {
+    const std::string pidStr = std::to_string(unsigned(getpid()));
+    const std::string trigPath = "/tmp/hm-fc-b25-trig-" + pidStr, out = "/tmp/hm-fc-b25-out-" + pidStr + ".hmcap";
+    unlink(trigPath.c_str());
+    unlink(out.c_str());
+    EnvGuard e1("HM_FRAMECAP", "1");
+    EnvGuard e2("HM_FRAMECAP_TRIGGER", trigPath.c_str());
+    EnvGuard e3("HM_FRAMECAP_OUT", out.c_str());
+    EnvGuard e4("HM_FRAMECAP_FRAME_ON_COMMIT", nullptr);
+    framecap::reloadEnvForTesting();
+    FILE* tf = fopen(trigPath.c_str(), "w");
+    CHECK(tf != nullptr);
+    fprintf(tf, "*:1:nonce-b25:commit\n");
+    fclose(tf);
+    CapRig rig;
+    std::string why;
+    auto buf = newBuffer(*rig.gpu, 1024, &why);
+    CHECK(buf != nullptr);
+    framecap::pollTriggerOnCommit();
+    CHECK(framecap::active());
+    auto never = rig.queue->commandBuffer();
+    CHECK(never->capEnsureAttached("never_committed"));
+    auto cb = rig.queue->commandBuffer();
+    CHECK(cb->capEnsureAttached("committed"));
+    CHECK(cb->fill(*buf, 0, 128, 0x11));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(access(out.c_str(), F_OK) != 0);   // (one of its buffers is still open)
+    never.reset();
+    CHECK(framecap::flushWaitForTesting(5000));
+    CHECK(framecap::lastOutputPath() == out);
+    CHECK(access(out.c_str(), R_OK) == 0);
+    CHECK(!framecap::active());
+    unlink(trigPath.c_str());
+    unlink(out.c_str());
+}

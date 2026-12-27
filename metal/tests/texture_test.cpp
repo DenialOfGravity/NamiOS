@@ -1525,9 +1525,25 @@ TEST(gpu26_native_500_and_p010_surface_wrap) {
         const TexConst sc = t500->sampledDescriptor();
         CHECK((sc.dword[0] & A6XX_TEX_CONST_0_CHROMA_MIDPOINT_X) == 0);
         CHECK((sc.dword[0] & A6XX_TEX_CONST_0_CHROMA_MIDPOINT_Y) != 0);
-        // Non-identity swizzle is refused on in-place YCbCr (falls back cleanly)
-        const uint8_t sw[4] = {4, 2, 3, 1};
-        CHECK(Texture::swizzled(t500, sw, &why) == nullptr);
+        // a swizzle cannot lie in the planes' descriptors: the swizzled texture is the decoded copy's, and its copy reads
+        // through the swizzle; the identity stays in place
+        const uint8_t sw[4] = {4, 2, 3, 1}, same[4] = {2, 3, 4, 5};
+        const std::shared_ptr<Texture> z = Texture::swizzled(t500, sw, &why);
+        CHECK(z != nullptr);
+        if (z != nullptr) {
+            CHECK(z->ycbcrDecoded());
+            CHECK_EQ(z->ycbcr().planes, 0u);
+            bool decode = false;
+            uint64_t gen = 0;
+            const std::shared_ptr<Texture> c = z->ycbcrCopyFor(gpu, &decode, &gen, &why);
+            CHECK(c != nullptr && decode);
+            if (c != nullptr) {
+                CHECK_EQ((c->sampledDescriptor().dword[0] & A6XX_TEX_CONST_0_SWIZ_X__MASK) >> A6XX_TEX_CONST_0_SWIZ_X__SHIFT, uint32_t(A6XX_TEX_Z));
+                CHECK_EQ((c->sampledDescriptor().dword[0] & A6XX_TEX_CONST_0_SWIZ_W__MASK) >> A6XX_TEX_CONST_0_SWIZ_W__SHIFT, uint32_t(A6XX_TEX_ONE));
+            }
+        }
+        const std::shared_ptr<Texture> i = Texture::swizzled(t500, same, &why);
+        CHECK(i != nullptr && i->ycbcrLowerMode() == 1);
     }
 
     // 2. P010 ('x420') surface (64x64: luma 128 B/row at 0 = 8192 B, chroma 128 B/row at 8192 = 4096 B)
@@ -1553,6 +1569,9 @@ TEST(gpu26_native_500_and_p010_surface_wrap) {
             CHECK_EQ(t543->p010Chroma()->width(), 32u);
             CHECK_EQ(t543->p010Chroma()->height(), 32u);
         }
+        const uint8_t sw[4] = {3, 4, 2, 5};
+        const std::shared_ptr<Texture> z = Texture::swizzled(t543, sw, &why);
+        CHECK(z != nullptr && z->ycbcrDecoded() && z->ycbcr().planes == 2 && z->ycbcr().chromaOffset == 8192);
     }
 
     // 3. Fallback switch (setYcbcrTpModeForTesting(0) disables native TP mode)

@@ -1309,8 +1309,10 @@ std::shared_ptr<Texture> Texture::swizzled(const std::shared_ptr<Texture>& textu
         }
     }
     if (p.ycbcrLowerMode_ != 0 && !(swizzle[0] == 2 && swizzle[1] == 3 && swizzle[2] == 4 && swizzle[3] == 5)) {
-        refuse(why, "a non-identity swizzle on an in-place YCbCr texture is not served (falls back to decoded copy)");
-        return nullptr;
+        // the lowered shader makes the colour out of the planes, so a swizzle in the planes' descriptors would move Y, Cb
+        // and Cr instead of its channels: this texture is the decoded copy's, whose own descriptor takes the swizzle
+        std::shared_ptr<Texture> d = wrapSurfaceYcbcr(p.buffer_->bo().gpu(), p.surface_, p.desc_.width, p.desc_.height, p.yc_, why);
+        return d == nullptr ? nullptr : swizzled(d, swizzle, why);
     }
     std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, p.desc_, p.info_, p.pitch_, p.offset_, p.pitchAlign_, p.surface_));
     t->chroma_ = p.chroma_;

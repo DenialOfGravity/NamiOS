@@ -124,8 +124,8 @@ uint64_t monoNs() { return uint64_t(std::chrono::duration_cast<std::chrono::nano
 // one compiler for the chip, as the kernel names it: Mesa's table resolves 0x06030500 to the Adreno 7c+ Gen 3 row and
 // (redfin) 0x06020000 to FD620 through its 0x060200ff wildcard. The chip is the device's own (a6xx::chip(), selected
 // when the Gpu was made), so a Gpu must exist before the first compile; one GPU per process
-// (GPU-17) Default-off A620 scalar ALU opt-in (HM_SCALAR_ALU=1; verified clean on A620 silicon; early_preamble is NO-GO on A620)
-bool scalarAluOn() { return comp::envOn("HM_SCALAR_ALU", false); }
+// (GPU-17 / GPU-47) Default-on A620 scalar ALU (HM_SCALAR_ALU=0 disables; verified clean on A620 silicon; early_preamble is NO-GO on A620)
+bool scalarAluOn() { return comp::envOn("HM_SCALAR_ALU", true); }
 
 ir3_compiler* makeCompiler(struct ::fd_dev_info* infoStorage) {
     fd_dev_id id{};
@@ -290,8 +290,10 @@ uint32_t levelImageOf(nir_src src, const air_shader_info& info) {
     return found;
 }
 
-// LEVELS: the front end's resources, for a kernel whose image slots may be mip levels; null where they are not served
-bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::string* why, const air_shader_info* levels = nullptr) {
+// LEVELS: the front end's resources, for a kernel whose image slots may be mip levels; null where they are not served.
+// TEXMAP: when compactTextures remapped Metal indices >= 16 into slots 0..15, maps HW slot -> original Metal index (GPU-50 B34).
+bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::string* why, const air_shader_info* levels = nullptr,
+                  const uint8_t* texMap = nullptr) {
     const std::string name = nir->info.name ? nir->info.name : "the kernel";
     *highestSampler = 0;
     bool anySampler = false;
@@ -378,9 +380,10 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                             t->bits = uint8_t(in->def.bit_size);
                             t->read = 1;
                         }
+                        const uint32_t metalIdx = (texMap != nullptr && index < kMaxTextureSlots) ? texMap[index] : index;
                         for (unsigned i = 0; levels != nullptr && i < levels->num_resources; i++) {
                             const air_resource& r = levels->resources[i];
-                            if (r.kind != AIR_RESOURCE_IMAGE || r.level_of_plus1 == 0 || r.index != index) continue;
+                            if (r.kind != AIR_RESOURCE_IMAGE || r.level_of_plus1 == 0 || r.index != metalIdx) continue;
                             t->levelOf = uint8_t(r.level_of_plus1);
                             t->level = r.level == ~0u ? kLevelHole : uint8_t(r.level);
                         }
@@ -392,7 +395,15 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                     }
                     for (unsigned i = 0; i < levels->num_resources; i++) {   // any of the texture's levels
                         const air_resource& r = levels->resources[i];
-                        if (r.kind == AIR_RESOURCE_IMAGE && r.level_of_plus1 == levelOf && !image(r.index)) return false;
+                        if (r.kind != AIR_RESOURCE_IMAGE || r.level_of_plus1 != levelOf) continue;
+                        uint32_t hwIdx = r.index;
+                        if (texMap != nullptr) {
+                            hwIdx = kMaxTextureSlots;
+                            for (uint32_t s = 0; s < kMaxTextureSlots; s++) {
+                                if (texMap[s] == r.index) { hwIdx = s; break; }
+                            }
+                        }
+                        if (!image(hwIdx)) return false;
                     }
                 }
             }
@@ -789,8 +800,8 @@ uint32_t fsTexBurstFor(const std::string& name) {
 }
 
 uint32_t codegenFlags() { return (scratchFoldOn() ? 1u : 0u) | (fcOutputFoldOn() ? 0u : 2u) | (lutTexOn() ? 0u : 8u); }
-// (GPU-09/GPU-11/GPU-17) the stage cache's key: codegenFlags plus bit 6 (64u) for HM_SCRATCH_PROMOTE,
-// plus optional default-off bit 8 (256u) for HM_SCALAR_ALU, and bit 9 (512u) for an HM_FS_TEX_BURST that is not the
+// (GPU-09/GPU-11/GPU-17/GPU-47) the stage cache's key: codegenFlags plus bit 6 (64u) for HM_SCRATCH_PROMOTE,
+// plus bit 8 (256u) for HM_SCALAR_ALU (default on since GPU-47), and bit 9 (512u) for an HM_FS_TEX_BURST that is not the
 // default (GPU-32: an A/B needs a cache directory for each such value, they share the bit).
 // Not in codegenFlags: the front-end memo and read/control masks come before lowering and stay valid.
 uint32_t stageCodegenFlags() {
@@ -1113,7 +1124,9 @@ bool nullTextures(const Translation& t, Kernel& k, bool served, std::string* why
             return refuse(why, std::string(t.name()) + " asks for Metal's null texture at index " + std::to_string(r.index) + ": not served in a dispatch yet");
         }
         // (a slot no instruction samples stays kTexNone: nothing is bound there, as for any declared and unread texture)
-        if (r.index < kMaxTextureSlots && k.textures[r.index].kind == kTexSampled) k.textures[r.index].isNull = 1;
+        // (GPU-50 B34) Look up compacted HW slot via t.textureSlot(r.index) when compactTextures remapped indices >= 16
+        const uint32_t slot = t.textureSlot(r.index);
+        if (slot < kMaxTextureSlots && k.textures[slot].kind == kTexSampled) k.textures[slot].isNull = 1;
     }
     return true;
 }
@@ -2917,6 +2930,9 @@ bool lowerYcbcrTex(Translation& t, const YcbcrLowering& yc, std::string* why) {
                 }
                 nir_def_init(&ctex->instr, &ctex->def, origComps, origBits);
                 nir_builder_instr_insert(&b, &ctex->instr);
+                // (GPU-50) ir3 counts NTEX from here, and gather_info does not: a texture past NTEX reads as zero without
+                // an error (an HDR video under the player's controls came out green: no Cb, no Cr)
+                BITSET_SET(nir->info.textures_used, slot.auxSlot);
                 nir_def* y = nir_channel(&b, &tex->def, 0);
                 nir_def* cb = nir_channel(&b, &ctex->def, 0);
                 nir_def* cr = nir_channel(&b, &ctex->def, 1);
@@ -3033,7 +3049,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     auto out = std::make_unique<CompiledKernel>();
     uint32_t highestSampler = 0;
     compactTextures(t);
-    if (!walkTextures(t.nir, out->kernel, &highestSampler, why, &t.info)) return nullptr;
+    if (!walkTextures(t.nir, out->kernel, &highestSampler, why, &t.info, t.texMapped ? t.texMap : nullptr)) return nullptr;
     if (!nullTextures(t, out->kernel, false, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why, nonUniform)) return nullptr;
@@ -3118,11 +3134,14 @@ void verifyLater(const std::string& name, const std::string& where, const Compil
     auto bc = std::make_shared<std::string>(static_cast<const char*>(bitcode), size);
     auto kb = known != nullptr ? std::make_shared<KnownBuffer>(*known) : nullptr;
     auto yc = (ycbcr != nullptr && ycbcr->any()) ? std::make_shared<YcbcrLowering>(*ycbcr) : nullptr;
+    auto lk = std::make_shared<std::vector<LinkedFunction>>(tLinked);   // (GPU-50 B33) preserve LinkedScope on detached verify thread
     auto digest = std::make_shared<std::string>(stageCacheDigest(cached));
     const uint32_t words = uint32_t(cached.words.size());
     const std::string writable = stageCacheWritable(name);
     runDetached([=] {
         tBackground = true;
+        std::optional<LinkedScope> lscope;
+        if (!lk->empty()) lscope.emplace(*lk);
         std::string why;
         std::unique_ptr<CompiledStage> fresh = compileStageFresh(bc->data(), bc->size(), &why, constants, iboBase, kb.get(), rotation, yc.get());
         const unsigned checked = gVerifyChecked.fetch_add(1) + 1;
@@ -3560,7 +3579,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
             h.mix(&rotation, 1);
         }
         if (ycbcr != nullptr && ycbcr->any()) {
-            static const char kYcTag[] = "yc1";
+            static const char kYcTag[] = "yc2";
             h.mix(kYcTag, sizeof(kYcTag));
             h.mix(ycbcr->slots, sizeof(ycbcr->slots));
             h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));
@@ -3700,7 +3719,7 @@ std::string kernelCacheBlob(const CompiledKernel& k) {
     w.u32(k.threadgroupArgBase);
     w.str(k.name);
     w.str(k.listing);
-    return w.out;
+    return cacheSealed(std::move(w.out));
 }
 // what HM_CACHE_VERIFY compares for a kernel (as stageCacheDigest: code and tables, not pointers or the listing)
 std::string kernelCacheDigest(const CompiledKernel& k) {
@@ -3721,15 +3740,23 @@ std::string kernelCacheDigest(const CompiledKernel& k) {
     w.raw(shape, sizeof(shape));
     return w.out;
 }
+// (GPU-50 B32) validate cached kernel limits before trusting table counts/offsets (mirrors stageWithinLimits)
+bool kernelWithinLimits(const CompiledKernel& c) {
+    const Kernel& k = c.kernel;
+    const uint64_t bytes = 4ull * c.words.size();
+    return k.numUboRanges <= kMaxUboRanges && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs &&
+           128ull * k.instrlen <= bytes && k.constantDataOffset % 4 == 0 &&
+           uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
+}
 std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + cacheSealedSize(data)};
     auto k = std::make_unique<CompiledKernel>();
     if (r.u32() != kKernelBlobMagic || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
-    k->words.resize(r.u32());
+    k->words.resize(r.count(4));
     r.raw(k->words.data(), k->words.size() * 4);
-    k->immediates.resize(r.u32());
+    k->immediates.resize(r.count(4));
     r.raw(k->immediates.data(), k->immediates.size() * 4);
-    k->resources.resize(r.u32());
+    k->resources.resize(r.count(4 * 3 + 8 + 4 + 4 * 3));
     for (Resource& res : k->resources) {
         res.kind = Resource::Kind(r.u32());
         res.index = r.u32();
@@ -3743,7 +3770,7 @@ std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
         res.argbufOffset = r.u32();
         res.readEnd = r.u32();
     }
-    k->inlineSamplers.resize(r.u32());
+    k->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
     for (auto& is : k->inlineSamplers) {
         is.first = r.u32();
         r.raw(&is.second, sizeof(is.second));
@@ -3760,11 +3787,25 @@ std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
     k->kernel.numImmediates = uint32_t(k->immediates.size());
     k->kernel.name = k->name.c_str();
     k->kernel.source = "";
+    if (!kernelWithinLimits(*k)) return nullptr;
     return k;
 }
-std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, std::string* blob) {
+std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, std::string* blob, bool trusted = false) {
     std::string data;
-    if (!cachePendingFind(path, &data) && !readFile(path, &data)) return nullptr;
+    if (!cachePendingFind(path, &data)) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f == nullptr) return nullptr;
+        struct stat st;
+        // (GPU-50 B32) as stageCacheLoad: a cache file another user could have written is not run
+        if (!trusted && (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
+                         (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
+            fclose(f);
+            return nullptr;
+        }
+        char chunk[65536];
+        for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data.append(chunk, n);
+        fclose(f);
+    }
     std::unique_ptr<CompiledKernel> k = kernelCacheParse(data);
     if (k != nullptr && blob != nullptr) *blob = std::move(data);
     return k;
@@ -3803,12 +3844,15 @@ void verifyKernelLater(const std::string& name, const std::string& where, const 
     if (every == 0 || gVerifyHits.fetch_add(1) % every != 0) return;
     auto bc = std::make_shared<std::string>(static_cast<const char*>(bitcode), size);
     auto yc = (ycbcr != nullptr && ycbcr->any()) ? std::make_shared<YcbcrLowering>(*ycbcr) : nullptr;
+    auto lk = std::make_shared<std::vector<LinkedFunction>>(tLinked);   // (GPU-50 B33) preserve LinkedScope on detached verify thread
     auto digest = std::make_shared<std::string>(kernelCacheDigest(cached));
     const uint32_t words = uint32_t(cached.words.size());
     const std::string writable = stageCacheWritable(name);
     const std::string shown = name.empty() ? "kernel " + cached.name : name.substr(1);
     runDetached([=] {
         tBackground = true;
+        std::optional<LinkedScope> lscope;
+        if (!lk->empty()) lscope.emplace(*lk);
         std::string why;
         std::unique_ptr<CompiledKernel> fresh = compileAirFresh(bc->data(), bc->size(), &why, constants, nonUniform, yc.get());
         const unsigned checked = gVerifyChecked.fetch_add(1) + 1;
@@ -3860,7 +3904,7 @@ std::unique_ptr<CompiledKernel> compileAirImpl(const void* bitcode, size_t size,
             }
         }
         if (ycbcr != nullptr && ycbcr->any()) {
-            static const char kYcTag[] = "yc1";
+            static const char kYcTag[] = "yc2";
             h.mix(kYcTag, sizeof(kYcTag));
             h.mix(ycbcr->slots, sizeof(ycbcr->slots));
             h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));
@@ -3921,7 +3965,7 @@ std::unique_ptr<CompiledKernel> compileAirImpl(const void* bitcode, size_t size,
             p = colon != nullptr ? colon + 1 : nullptr;
             if (dir.empty()) continue;
             std::string blob;
-            if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(dir + name, &blob)) {
+            if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(dir + name, &blob, true)) {
                 tStats.hits++;
                 tStats.seedHits++;
                 const int64_t d = hakios::trace::nowNs() - trT0;   // (redfin hm-trace)
@@ -3970,7 +4014,10 @@ bool stageManifestRead(const std::string& path, StageManifest* m) {
     const std::string bcDir = path.substr(0, at) + "/bc/";
     for (size_t i = 0; i < m->linked.size(); i++) {
         std::string b;
-        if (!readFile(bcDir + m->linkedBitcodeNames[i], &b) || b.size() != m->linked[i].bitcode.size()) return false;
+        if (i >= m->linkedBitcodeSizes.size() || !readFile(bcDir + m->linkedBitcodeNames[i], &b) ||
+            b.size() != m->linkedBitcodeSizes[i]) {
+            return false;
+        }
         m->linked[i].bitcode.assign(b.begin(), b.end());
     }
     return true;
@@ -3983,7 +4030,9 @@ bool comp::stageManifestParse(const std::string& data, StageManifest* m) {
     m->bitcodeName = r.str();
     m->bitcodeSize = r.u32();
     m->iboBase = r.u32();
-    m->constants.resize(r.u32() & 0xffff);
+    const uint32_t nConst = r.count(12);
+    if (!r.ok || nConst > 0xffffu) return false;
+    m->constants.resize(nConst);
     for (FunctionConstant& c : m->constants) {
         c.index = r.u32();
         r.raw(&c.bits, sizeof(c.bits));
@@ -3994,6 +4043,9 @@ bool comp::stageManifestParse(const std::string& data, StageManifest* m) {
         const std::string b = r.str();
         m->known.bytes.assign(b.begin(), b.end());
     }
+    m->linked.clear();
+    m->linkedBitcodeNames.clear();
+    m->linkedBitcodeSizes.clear();
     // (GPU-09) tagged additions: FOLD (the known buffer's fold mask), LNK1 (linked functions), MOR1 (wide constants)
     while (r.ok && r.p != r.end) {
         const uint32_t tag = r.u32();
@@ -4006,7 +4058,7 @@ bool comp::stageManifestParse(const std::string& data, StageManifest* m) {
                 LinkedFunction l;
                 l.name = r.str();
                 m->linkedBitcodeNames.push_back(r.str());
-                l.bitcode.resize(r.u32());   // (sized here; stageManifestRead fills it from bc/)
+                m->linkedBitcodeSizes.push_back(r.u32());   // (GPU-50 B32) validated when stageManifestRead loads bc/
                 m->linked.push_back(std::move(l));
             }
         } else if (tag == kManifestMoreTag) {
@@ -4261,12 +4313,16 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         refuse(why, "pixel format " + std::to_string(uint32_t(color0)) + " is not served");
         return nullptr;
     }
+    bool writesColor0 = false;
     uint8_t fsClass = kElemFloat;
     for (uint32_t i = 0; i < F.numOutputs; i++) {
-        if (F.outputs[i].slot == FRAG_RESULT_DATA0) fsClass = F.outputs[i].pad;
+        if (F.outputs[i].slot == FRAG_RESULT_DATA0) {
+            writesColor0 = true;
+            fsClass = F.outputs[i].pad;
+        }
     }
     const uint8_t formatClass = format == nullptr || format->element == kElemFloat ? kElemFloat : kElemUint;
-    if (format != nullptr && fsClass != formatClass) {
+    if (format != nullptr && writesColor0 && fsClass != formatClass) {
         refuse(why, stageName(*fs) + " returns " + (fsClass == kElemFloat ? "floats" : "integers") + " into " + format->name + ", which holds " +
                         className(formatClass));
         return nullptr;

@@ -1,0 +1,16 @@
+# NamiTouchSecTS — Samsung SecTS SPI touchscreen drop-in kext (SYS-34).
+
+[kext]
+name = "NamiTouchSecTS"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "periph/touch"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+description = "Samsung SecTS SPI touchscreen driver"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_sects.c",
+]

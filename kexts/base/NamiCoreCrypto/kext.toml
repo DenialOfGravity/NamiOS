@@ -1,0 +1,32 @@
+# NamiCoreCrypto — generic OSS CoreCrypto / PRNG drop-in kext (SYS-33).
+
+[kext]
+name = "NamiCoreCrypto"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "base"
+status = "verified"
+verified_on = ["redfin", "qemu-virt"]
+in_tree = true
+generic = true
+depends = []
+description = "Generic BearSSL AES/MD5/SHA-1 + FIPS 180-4 SHA-256/384/512 + HMAC-SHA256 DRBG CoreCrypto/PRNG provider"
+include_dirs = [
+  "xnu/src/libkern/crypto/sweet_bearssl/inc",
+  "xnu/src/libkern/crypto/sweet_bearssl/src",
+]
+extra_cflags = ["-mgeneral-regs-only"]
+sources = [
+  "xnu/src/libkern/crypto/nami_corecrypto.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_enc.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_dec.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_cbcenc.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_cbcdec.c",
+  "xnu/src/libkern/crypto/sweet_md5.c",
+  "xnu/src/libkern/crypto/sweet_dec32le.c",
+  "xnu/src/libkern/crypto/sweet_enc32le.c",
+  "xnu/src/libkern/crypto/sweet_sha1.c",
+  "xnu/src/libkern/crypto/sweet_dec32be.c",
+  "xnu/src/libkern/crypto/sweet_enc32be.c",
+]

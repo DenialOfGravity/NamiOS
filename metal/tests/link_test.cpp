@@ -206,6 +206,21 @@ TEST(link_tri_color_puts_the_varying_first_and_the_position_at_4) {
     CHECK_EQ(l.cnt, 1u);
 }
 
+// (GPU-50 B30) the locations of a flat input's components are counted, not indexed: one with a hole in its mask holds as
+// many locations as bits (tu6_vpc_varying_mode), and the next varying's stay smooth. ir3 25.0.7 makes no such mask itself.
+TEST(gpu50_b30_a_flat_input_with_a_hole_takes_as_many_locations_as_components) {
+    Linkage l{};
+    std::string why;
+    Stage fs = kernels::tri_color_fs_air;
+    fs.inputs[0].flat = 1;
+    fs.inputs[0].compmask = 0xd;
+    fs.inputs[0].inloc = 2;
+    fs.totalIn = 8;
+    CHECK(render::link(kernels::tri_color_vs_air, fs, &l, &why));
+    CHECK_EQ(l.interpMode[0], 0x15u << 4);
+    CHECK(allZero(l.interpMode + 1, 7));
+}
+
 // an unused varying is fine (the VS writes VAR0, the FS reads nothing); a varying the VS does not write is not
 TEST(link_refuses_a_varying_the_vertex_stage_does_not_write) {
     Linkage l{};

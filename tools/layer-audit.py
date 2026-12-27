@@ -4,6 +4,11 @@
   tools/layer-audit.py                 summary table and the counts of each check
   tools/layer-audit.py --check         exit 1 if anything is new since tools/layer-audit.allow
   tools/layer-audit.py --check --source-only    only the check that needs no build (hw)
+  tools/layer-audit.py --check --kexts DIR [--kernel K] [--staged|--base REF]
+                                       fast kext-only audit: source hw + .kext Mach-O kpi/prelink
+                                       + zero qcom->periph imports (refuses base-kernel changes)
+  tools/layer-audit.py --is-kext-only [--staged|--base REF]
+                                       exit 0 iff changed xnu/src/ files are 100% external kext sources
   tools/layer-audit.py --list KIND     every entry of KIND now in the tree (call, kpi, hw)
   tools/layer-audit.py --prune         drop allow-list entries that are gone (it never adds any)
 
@@ -27,6 +32,9 @@ import concurrent.futures
 import fcntl
 import fnmatch
 import glob
+import hashlib
+import importlib.util
+import json
 import os
 import re
 import shutil
@@ -37,6 +45,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(REPO, 'xnu/src')
 ALLOW = os.path.join(REPO, 'tools/layer-audit.allow')
 WORK = os.path.expanduser(os.environ.get('REDFIN27_WORK', '~/redfin27-build/work'))
+DEFAULT_NODRIVERS_KERNEL = os.path.join(
+    WORK, 'xnu-nodrivers', 'dst', 'System', 'Library', 'Kernels', 'kernel.development.nami'
+)
+EXTERNAL_KEXT_OPTIONS = ('config_nami_drivers', 'config_nami_corecrypto', 'config_nami_amfi')
 LAYERS = {
     'core': 'bsd/dev/nami/core',
     'qcom': 'bsd/dev/nami/qcom',
@@ -244,6 +256,260 @@ def hw():
             for name in hw_in(open(os.path.join(SRC, d, f), errors='replace').read())}
 
 
+# ---------------------------------------------------------------------------------- kext-only audit (SYS-39)
+def _load_nami_kext_link():
+    path = os.path.join(REPO, 'tools', 'nami-kext-link.py')
+    spec = importlib.util.spec_from_file_location('nami_kext_link_audit', path)
+    if not spec or not spec.loader:
+        die(f'cannot load {path}')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['nami_kext_link_audit'] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def external_kext_sources(repo_root=None):
+    """Return all repo-relative xnu/src/... paths tagged config_nami_{drivers,corecrypto,amfi}."""
+    root = repo_root or REPO
+    opts = set(EXTERNAL_KEXT_OPTIONS)
+    out = set()
+    for rel_conf in (
+        'xnu/src/bsd/conf/files',
+        'xnu/src/iokit/conf/files.arm64',
+        'xnu/src/libkern/conf/files',
+    ):
+        p = os.path.join(root, rel_conf)
+        if not os.path.isfile(p):
+            continue
+        with open(p, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith('#'):
+                    continue
+                toks = s.split()
+                if any(o in opts for o in toks[1:]):
+                    out.add(f'xnu/src/{toks[0]}')
+    return out
+
+
+def changed_files_from_git(*, staged=False, base_ref=None, repo_root=None):
+    """Return list of changed repo-relative paths from staged index or `base_ref...HEAD`."""
+    root = repo_root or REPO
+    if staged:
+        cmd = ['git', '-C', root, 'diff', '--cached', '--name-only']
+    elif base_ref:
+        cmd = ['git', '-C', root, 'diff', '--name-only', f'{base_ref}...HEAD']
+    else:
+        return None
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f'git diff failed: {(r.stderr or r.stdout).strip()}')
+    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def classify_xnu_changes(changed_paths, ext_sources):
+    """Split changed `xnu/src/` paths into `(base_kernel_files, external_kext_files)`."""
+    base_files, kext_files = [], []
+    for p in sorted(set(changed_paths or [])):
+        if not p.startswith('xnu/src/'):
+            continue
+        if p in ext_sources:
+            kext_files.append(p)
+        else:
+            base_files.append(p)
+    return base_files, kext_files
+
+
+def _classify_kext_layer(name, sources):
+    for s in sources or ():
+        if '/qcom/' in s:
+            return 'qcom'
+        if '/periph/' in s:
+            return 'periph'
+    if name.startswith('Qcom'):
+        return 'qcom'
+    if name in ('NamiCoreCrypto', 'NamiAMFI'):
+        return 'base'
+    if name.startswith('Nami'):
+        return 'periph'
+    return 'other'
+
+
+def audit_kexts_dir(
+    kexts_dir,
+    *,
+    kernel_path=None,
+    changed_files=None,
+    stale_ok=False,
+    repo_root=None,
+    exports_dir=None,
+):
+    """Audit compiled `.kext` Mach-Os in `kexts_dir` for KPI compliance, prelink, and zero qcom->periph imports."""
+    root = repo_root or REPO
+    exp_dir = exports_dir or os.path.join(root, 'xnu', 'src', 'config')
+    nkl = _load_nami_kext_link()
+
+    if not os.path.isdir(kexts_dir):
+        die(f'--kexts directory not found: {kexts_dir}')
+
+    if changed_files is not None:
+        ext_sources = external_kext_sources(root)
+        base_files, kext_files = classify_xnu_changes(changed_files, ext_sources)
+        if base_files:
+            shown = ', '.join(base_files[:4])
+            die(
+                f'--kexts cannot audit base-kernel changes ({len(base_files)} file(s): {shown}): '
+                'run full `python3 tools/layer-audit.py --check` after `pa27 build xnu`',
+                code=2,
+            )
+    else:
+        kext_files = []
+
+    try:
+        kext_paths = nkl.collect_kext_paths(kext_dirs=[kexts_dir])
+    except nkl.KextLinkError as exc:
+        die(str(exc), code=2)
+    if not kext_paths:
+        die(f'no *.kext files found in {kexts_dir}', code=2)
+
+    manifest = None
+    manifest_sources_by_name = {}
+    covered_sources = set()
+    mpath = os.path.join(kexts_dir, 'kexts-manifest.json')
+    if os.path.isfile(mpath):
+        try:
+            with open(mpath, encoding='utf-8') as fh:
+                manifest = json.load(fh)
+        except (OSError, ValueError) as exc:
+            die(f'unreadable {mpath}: {exc}', code=2)
+        entries = manifest.get('kext_entries') if isinstance(manifest, dict) else None
+        if isinstance(entries, list):
+            by_fname = {e.get('filename'): e for e in entries if isinstance(e, dict) and e.get('filename')}
+            for kp in kext_paths:
+                fname = os.path.basename(kp)
+                ent = by_fname.get(fname)
+                if ent is None:
+                    continue
+                want_sha = ent.get('sha256')
+                if isinstance(want_sha, str) and len(want_sha) == 64:
+                    got_sha = _sha256_file(kp)
+                    if got_sha != want_sha:
+                        die(f'{kp}: sha256 {got_sha} != {want_sha} in {mpath} (rebuild kexts)', code=2)
+                srcs = [s for s in (ent.get('sources') or []) if isinstance(s, str)]
+                if ent.get('name'):
+                    manifest_sources_by_name[ent['name']] = srcs
+                covered_sources.update(srcs)
+                if not stale_ok and srcs:
+                    kmtime = os.path.getmtime(kp)
+                    stale_srcs = []
+                    for rel in srcs:
+                        sp = os.path.join(root, rel)
+                        if os.path.isfile(sp) and os.path.getmtime(sp) > kmtime + 1e-6:
+                            stale_srcs.append(rel)
+                    if stale_srcs:
+                        die(
+                            f'{kp} is older than modified source(s) ({", ".join(stale_srcs[:3])}): '
+                            'rebuild kexts or pass --stale-ok',
+                            code=2,
+                        )
+
+    if kext_files and covered_sources:
+        missing = [f for f in kext_files if f not in covered_sources]
+        if missing:
+            die(
+                f'changed kext source(s) not covered by any .kext in {kexts_dir}: {", ".join(missing[:4])} '
+                '(rebuild kexts)',
+                code=2,
+            )
+
+    parsed = []
+    for kp in kext_paths:
+        try:
+            parsed.append(nkl.parse_kext(kp))
+        except nkl.KextLinkError as exc:
+            die(f'failed to parse {kp}: {exc}', code=2)
+
+    # Collect peer external definitions and periph-only external definitions directly from Mach-O symtabs.
+    peer_defs = set()
+    periph_defs = {}
+    layers_by_name = {}
+    for k in parsed:
+        layer = _classify_kext_layer(k.meta_name, manifest_sources_by_name.get(k.meta_name))
+        layers_by_name[k.meta_name] = layer
+        for sym in k.symbols:
+            if not (sym.is_ext and sym.name):
+                continue
+            if sym.is_defined or sym.is_common:
+                peer_defs.add(sym.name)
+                if layer == 'periph':
+                    periph_defs[sym.name] = k.meta_name
+
+    # 1. Zero qcom -> periph direct cross-imports
+    call_entries = set()
+    for k in parsed:
+        if layers_by_name[k.meta_name] != 'qcom':
+            continue
+        for sym in k.symbols:
+            if sym.is_undef and sym.name and sym.name in periph_defs:
+                call_entries.add(f'call qcom/{k.meta_name} {sym.name} ({periph_defs[sym.name]})')
+
+    # 2. Strict KPI allowlist check on all non-peer undefined symbols
+    try:
+        allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir)
+    except nkl.KextLinkError as exc:
+        die(str(exc), code=2)
+    kpi_entries = set()
+    for k in parsed:
+        layer = layers_by_name[k.meta_name]
+        for sym in k.symbols:
+            if sym.is_undef and sym.name and sym.name not in peer_defs:
+                if not allow_fn(sym.name):
+                    kpi_entries.add(f'kpi {layer}/{k.meta_name} {sym.name}')
+
+    # 3. Full nami-kext-link.py prelink verification when a NAMI_NO_DRIVERS=1 kernel is available
+    kpath = kernel_path
+    if kpath:
+        kpath = os.path.expanduser(kpath)
+        if not os.path.isfile(kpath):
+            die(f'--kernel not found: {kpath}', code=2)
+    else:
+        cand = manifest.get('kernel_verified') if isinstance(manifest, dict) else None
+        if isinstance(cand, str) and os.path.isfile(cand):
+            kpath = cand
+        elif os.path.isfile(DEFAULT_NODRIVERS_KERNEL):
+            kpath = DEFAULT_NODRIVERS_KERNEL
+
+    prelink_info = None
+    prelink_error = None
+    if kpath is not None:
+        try:
+            _, prelink_info = nkl.prelink_kexts(
+                kpath,
+                kext_paths,
+                base_va=0xFFFFFE0008000000,
+                exports_dir=exp_dir,
+            )
+        except nkl.KextLinkError as exc:
+            prelink_error = str(exc)
+
+    return {
+        'call': call_entries,
+        'kpi': kpi_entries,
+        'kext_count': len(parsed),
+        'kernel_checked': kpath,
+        'prelink_info': prelink_info,
+        'prelink_error': prelink_error,
+    }
+
+
 # ---------------------------------------------------------------------------------- allow-list
 def key(entry):
     return ' '.join(entry.split('#')[0].split()[:3])
@@ -259,14 +525,48 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--source-only', action='store_true')
+    ap.add_argument('--kexts', metavar='DIR', help='audit compiled .kext Mach-Os in DIR instead of monolithic xnu-slot-*')
+    ap.add_argument('--kernel', metavar='PATH', help='NAMI_NO_DRIVERS=1 base kernel for --kexts prelink validation')
+    ap.add_argument('--staged', action='store_true', help='check staged git changes for kext-only scope')
+    ap.add_argument('--base', metavar='REF', help='check git diff REF...HEAD for kext-only scope')
+    ap.add_argument('--is-kext-only', action='store_true', help='exit 0 iff changed xnu/src/ files are 100%% external kext sources')
     ap.add_argument('--stale-ok', action='store_true')
     ap.add_argument('--list', choices=('call', 'kpi', 'hw'))
     ap.add_argument('--prune', action='store_true')
     ap.add_argument('--slot', help='build slot directory (default: the newest finished NAMI build)')
     a = ap.parse_args()
 
-    now, build = {'hw': hw()}, None
-    if not a.source_only:
+    if a.staged and a.base:
+        die('use either --staged or --base, not both')
+    if a.source_only and a.kexts:
+        die('use either --source-only or --kexts, not both')
+
+    if a.is_kext_only:
+        if not (a.staged or a.base):
+            die('--is-kext-only requires --staged or --base REF')
+        changed = changed_files_from_git(staged=a.staged, base_ref=a.base)
+        base_files, kext_files = classify_xnu_changes(changed, external_kext_sources())
+        if kext_files and not base_files:
+            print(f'layer-audit: kext-only ({len(kext_files)} kext source(s), 0 base-kernel files)')
+            return 0
+        if base_files:
+            print(f'layer-audit: includes base-kernel change(s) ({len(base_files)} base, {len(kext_files)} kext)')
+        else:
+            print('layer-audit: no xnu/src/ changes')
+        return 1
+
+    now, build, kext_res = {'hw': hw()}, None, None
+    if a.kexts:
+        changed = changed_files_from_git(staged=a.staged, base_ref=a.base) if (a.staged or a.base) else None
+        kext_res = audit_kexts_dir(
+            os.path.expanduser(a.kexts),
+            kernel_path=a.kernel,
+            changed_files=changed,
+            stale_ok=a.stale_ok,
+        )
+        now['call'] = kext_res['call']
+        now['kpi'] = kext_res['kpi']
+    elif not a.source_only:
         slot, objdir = pick_slot(a.slot)
         lock = lock_slot(slot)
         stale = stale_files(slot)
@@ -303,12 +603,24 @@ def main():
         if a.prune and gone:
             keep = [x for x in open(ALLOW) if x.startswith('#') or not x.strip() or key(x) not in gone]
             open(ALLOW, 'w').writelines(keep)
+    if kext_res is not None:
+        if kext_res['prelink_info'] is not None:
+            print(
+                f"kexts {kext_res['kext_count']} Mach-O(s) prelink-verified against "
+                f"{os.path.basename(kext_res['kernel_checked'])}"
+            )
+        elif kext_res['prelink_error'] is not None:
+            print(f"\nkext-prelink error: {kext_res['prelink_error']}")
+        else:
+            print(f"kexts {kext_res['kext_count']} Mach-O(s) checked (no NAMI_NO_DRIVERS kernel found for prelink)")
     if new:
         print('\nnew (AGENTS.md "Keep layers separable"):')
         print('\n'.join('  ' + e for e in new))
         print('\ncall: let the driver register a callback in core/. kpi: use an exported function, or go through nami_kpi in\n'
               'core/. hw: put it in devices/<codename>/device.toml. If it must stay, add the line to\n'
               'tools/layer-audit.allow with a "# why".')
+        return 1 if a.check else 0
+    if kext_res is not None and kext_res['prelink_error'] is not None:
         return 1 if a.check else 0
     print('layer-audit: ok')
     return 0

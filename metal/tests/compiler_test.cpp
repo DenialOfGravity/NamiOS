@@ -54,6 +54,11 @@ namespace { struct EnableListingsForTest { EnableListingsForTest() { setenv("HAK
 // (redfin) A620 compiler fixtures (tests/fixtures/a620/, metal/compiler/gen-fixtures.sh)
 #define FIX(n) (::hakios::metal::kernels::a620::n)
 
+namespace hakios::metal::comp {   // (compiler_internal.hpp)
+std::string cacheSealed(std::string blob);
+size_t cacheSealedSize(const std::string& blob);
+}  // namespace hakios::metal::comp
+
 using namespace hakios::metal;
 
 namespace {
@@ -126,9 +131,30 @@ void compareKernelFields(const char* name, const Kernel& a, const Kernel& b, boo
     CHECK_EQ(a.samplerMask, b.samplerMask);
 }
 
+// (GPU-47) Standalone ir3_compiler fixtures (tests/fixtures/a620/) are generated with stock fd_dev_info (has_scalar_alu=false),
+// whereas the driver defaults HM_SCALAR_ALU=1. Temporarily force HM_SCALAR_ALU=0 during exact fixture comparisons.
+struct ScopedEnvOverride {
+    const char* name;
+    bool had = false;
+    std::string prev;
+    ScopedEnvOverride(const char* n, const char* val) : name(n) {
+        if (const char* e = getenv(name)) {
+            had = true;
+            prev = e;
+        }
+        if (val != nullptr) setenv(name, val, 1);
+        else unsetenv(name);
+    }
+    ~ScopedEnvOverride() {
+        if (had) setenv(name, prev.c_str(), 1);
+        else unsetenv(name);
+    }
+};
+
 // NAME.ll compiled here against its fixture B: every field of the Kernel, the words, and what the compiler reported
 // about the resources; NEEDLE is an instruction the listing must carry. Returns the compiled kernel for more checks.
 std::unique_ptr<CompiledKernel> compareWithFixture(const char* name, const Kernel& b, const char* entry, const char* needle) {
+    ScopedEnvOverride noScalarAlu("HM_SCALAR_ALU", "0");
     std::vector<uint8_t> bc = bitcodeOf(name);
     // a build with the compiler and no bitcode is a broken build, not a pass
     CHECK(!bc.empty());
@@ -445,6 +471,7 @@ namespace {
 // NAME.ll compiled here as a Stage against its fixture B (tools/mesa/ir3-dump.patch's emit_stage_fields): the Kernel part
 // field for field as above, then every field of render.hpp's Stage. Returns the compiled stage, shared, for the link tests.
 std::shared_ptr<CompiledStage> compareStageWithFixture(const char* name, const Stage& b, const char* entry, const char* needle) {
+    ScopedEnvOverride noScalarAlu("HM_SCALAR_ALU", "0");
     std::vector<uint8_t> bc = bitcodeOf(name);
     CHECK(!bc.empty());
     if (bc.empty()) {
@@ -1955,11 +1982,27 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         CHECK(c != nullptr && c->name == first->name);
         struct stat st;
         CHECK(stat(file.c_str(), &st) == 0);
-        const long at = long(st.st_size) - long(first->listing.size()) - 4 - long(first->name.size());
+        const long at = long(st.st_size) - 8 - long(first->listing.size()) - 4 - long(first->name.size());
         CHECK(!first->name.empty());
         if (!first->name.empty()) {
             const char other = first->name[0] == 'x' ? 'y' : 'x';
+            // (GPU-50 B32) a byte changed that every table still parses with: the checksum refuses the file
             patched(at, &other, 1);
+            auto damaged = compileStage(bc.data(), bc.size(), &why);
+            CHECK(damaged != nullptr && damaged->name == first->name && damaged->words == first->words);
+            // the same byte in a file that says so is a file of this process's own, and is taken
+            std::string all;
+            if (FILE* f = fopen(file.c_str(), "rb")) {
+                char chunk[4096];
+                for (size_t n; (n = fread(chunk, 1, sizeof chunk, f)) > 0;) all.append(chunk, n);
+                fclose(f);
+            }
+            CHECK_EQ(all.size(), size_t(st.st_size));
+            CHECK_EQ(comp::cacheSealedSize(all), all.size() - 8);
+            all.resize(all.size() - 8);
+            all[size_t(at)] = other;
+            all = comp::cacheSealed(std::move(all));
+            patched(0, all.data(), all.size());
             auto mine = compileStage(bc.data(), bc.size(), &why);
             CHECK(mine != nullptr && mine->name != first->name);
             CHECK(chmod(file.c_str(), 0666) == 0);
@@ -1977,6 +2020,117 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         closedir(dir);
     }
     rmdir(base);
+}
+
+// (GPU-50 B32) a kernel's cache file cut short, with a count past its end, or with a byte changed: compiled again, never run
+TEST(gpu50_b32_a_damaged_kernel_file_is_compiled_again) {
+    if (!hasCompiler()) return;
+    const uint8_t* bc = kernels::ycbcr_decode_bc;
+    const size_t size = sizeof kernels::ycbcr_decode_bc;
+    char base[] = "/tmp/hakios-metal-kcache-b32-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    setenv("HM_STAGE_MEMO", "0", 1);
+    setenv("HM_CACHE_WRITE_ASYNC", "0", 1);
+    setenv("HM_CACHE_MANIFEST", "0", 1);
+    std::string why;
+    auto first = compileAir(bc, size, &why);
+    CHECK(first != nullptr);
+    const std::string file = std::string(base) + stageCacheFileName(bc, size, {}, kKernelCacheTag, nullptr);
+    std::string good;
+    if (FILE* f = fopen(file.c_str(), "rb")) {
+        char chunk[4096];
+        for (size_t n; (n = fread(chunk, 1, sizeof chunk, f)) > 0;) good.append(chunk, n);
+        fclose(f);
+    }
+    CHECK(good.size() > 4 + sizeof(Kernel) + 8);
+    if (first != nullptr && good.size() > 4 + sizeof(Kernel) + 8) {
+        std::vector<std::string> bad;
+        bad.push_back(good.substr(0, good.size() / 2));
+        bad.push_back(good);
+        bad.back()[4 + sizeof(Kernel) + 4 + 9] ^= 1;   // a bit of an instruction
+        std::string huge = good.substr(0, good.size() - 8);
+        const uint32_t many = 0xfffffff0u;
+        memcpy(&huge[4 + sizeof(Kernel)], &many, 4);
+        bad.push_back(comp::cacheSealed(huge));   // (sealed: the count itself has to be refused)
+        bad.push_back(std::string());
+        for (const std::string& b : bad) {
+            FILE* f = fopen(file.c_str(), "wb");
+            CHECK(f != nullptr);
+            if (f == nullptr) break;
+            fwrite(b.data(), 1, b.size(), f);
+            fclose(f);
+            const CompileStats s0 = compileStats();
+            auto again = compileAir(bc, size, &why);
+            CHECK(again != nullptr && again->words == first->words);
+            CHECK_EQ(compileStats().misses - s0.misses, 1u);
+        }
+    }
+    unsetenv("HM_CACHE_MANIFEST");
+    unsetenv("HM_CACHE_WRITE_ASYNC");
+    unsetenv("HM_STAGE_MEMO");
+    unsetenv("HAKIOS_METAL_CACHE");
+    remove(file.c_str());
+    rmdir(base);
+}
+// (GPU-50 B37-B40, B43) operations on constants, each compared in the kernel with Metal's own answer: it folds to one number
+TEST(gpu50_air_operations_give_metals_answers) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("gpu50_const_id");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    const uint32_t kBase = 0x47500000u, kAll = 14;
+    uint32_t right = ~0u;
+    for (const std::vector<uint32_t>& v : {k->words, k->immediates}) {
+        for (uint32_t w : v) {
+            if (w >= kBase && w <= kBase + kAll) right = w - kBase;
+        }
+    }
+    CHECK_EQ(right, kAll);
+    if (right != kAll) std::printf("%s\n", k->listing.c_str());
+}
+
+// (GPU-50 B43) a local struct with a pointer in it: a member written in several blocks says nothing about the pointer
+// beside it (SceneKit's lights). What the path does decide is refused by name, not answered with the last store translated.
+TEST(gpu50_b43_a_member_of_a_pointer_local_reads_the_store_that_reaches_it) {
+    if (!hasCompiler()) return;
+    struct { const char* name; const char* refusal; } cases[] = {
+        {"gpu50_slot_member_id", nullptr},
+        {"gpu50_slot_path_id", "depends on the path"},
+        {"gpu50_slot_loop_id", "next turn of a loop"},
+    };
+    for (const auto& c : cases) {
+        std::vector<uint8_t> bc = bitcodeOf(c.name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {});
+        const bool right = c.refusal == nullptr ? k != nullptr
+                                                : k == nullptr && why.find(c.refusal) != std::string::npos;
+        CHECK(right);
+        if (!right) std::printf("       %s: %s\n", c.name, k != nullptr ? "compiled" : why.c_str());
+    }
+}
+
+// (GPU-50 B40) an atomic<float>'s add is not an integer's: refused by name
+TEST(gpu50_a_float_atomic_is_refused_by_name) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("gpu50_fatomic_id");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k == nullptr);
+    CHECK(why.find("floating-point air.atomic") != std::string::npos);
+    if (k != nullptr || why.find("floating-point air.atomic") == std::string::npos) std::printf("       %s\n", why.c_str());
 }
 TEST(compiler_int_fbfetch) {
     if (!hasCompiler()) return;
@@ -2327,6 +2481,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (fs543 != nullptr) {
         CHECK_EQ(fs543->stage.k.textures[0].kind, kTexSampled);
         CHECK_EQ(fs543->stage.k.textures[1].kind, kTexSampled);
+        CHECK_EQ(fs543->stage.k.numSamp, 2u);   // (GPU-50) SP_FS_CONFIG's NTEX: a texture past it reads as zero, no error
     } else {
         std::printf("       P010 543 fs failed: %s\n", why.c_str());
     }
@@ -2341,6 +2496,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (fs505 != nullptr) {
         CHECK_EQ(fs505->stage.k.textures[0].kind, kTexSampled);
         CHECK_EQ(fs505->stage.k.textures[2].kind, kTexSampled);
+        CHECK_EQ(fs505->stage.k.numSamp, 3u);
     } else {
         std::printf("       P010 505 fs failed: %s\n", why.c_str());
     }
@@ -2364,6 +2520,7 @@ TEST(gpu26_ycbcr_500_and_p010_lowering_and_math_parity) {
     if (k543 != nullptr) {
         CHECK_EQ(k543->kernel.textures[0].kind, kTexSampled);
         CHECK_EQ(k543->kernel.textures[2].kind, kTexSampled);
+        CHECK(k543->kernel.numSamp >= 3u);
     } else {
         std::printf("       P010 543 cs failed: %s\n", why.c_str());
     }
@@ -2618,6 +2775,81 @@ TEST(gpu19_fbread_sink_rejects_derivative_alu) {
         CHECK_EQ(on->words.size(), off->words.size());
         CHECK(on->words == off->words);
     }
+}
+
+// (GPU-47) HM_SCALAR_ALU defaults ON for A620, reduces register pressure on uniform ALU, honors HM_SCALAR_ALU=0,
+// and writes distinct stage cache entries (stageCodegenFlags bit 256) so on/off builds never collide.
+TEST(scalar_alu_defaults_on_and_can_be_disabled_by_env) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: scalar ALU default check did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tex_copy");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+
+    std::string why;
+    std::unique_ptr<CompiledKernel> kDef, kOn, kOff;
+    {
+        ScopedEnvOverride unsetScalar("HM_SCALAR_ALU", nullptr);
+        kDef = compileAir(bc.data(), bc.size(), &why);
+        CHECK(kDef != nullptr);
+    }
+    {
+        ScopedEnvOverride onScalar("HM_SCALAR_ALU", "1");
+        kOn = compileAir(bc.data(), bc.size(), &why);
+        CHECK(kOn != nullptr);
+    }
+    {
+        ScopedEnvOverride offScalar("HM_SCALAR_ALU", "0");
+        kOff = compileAir(bc.data(), bc.size(), &why);
+        CHECK(kOff != nullptr);
+    }
+    if (kDef != nullptr && kOn != nullptr && kOff != nullptr) {
+        CHECK_EQ(kDef->kernel.numWords, kOn->kernel.numWords);
+        CHECK(memcmp(kDef->kernel.words, kOn->kernel.words, 4 * std::min(kDef->kernel.numWords, kOn->kernel.numWords)) == 0);
+        CHECK_EQ(kDef->kernel.maxReg, kOn->kernel.maxReg);
+        CHECK(kDef->kernel.maxReg < kOff->kernel.maxReg);
+        compareKernelFields("tex_copy_scalar_off", kOff->kernel, FIX(tex_copy_air));
+    }
+
+    // Verify stage cache separation (bit 256 in stageCodegenFlags): compiling the same stage under default (on)
+    // and HM_SCALAR_ALU=0 must produce two distinct .stage files in the cache directory.
+    std::vector<uint8_t> fsBc = bitcodeOf("tri_cflat_fs");
+    CHECK(!fsBc.empty());
+    if (fsBc.empty()) return;
+    char tpl[] = "/tmp/hm-scalar-cache-XXXXXX";
+    char* dir = mkdtemp(tpl);
+    CHECK(dir != nullptr);
+    if (dir == nullptr) return;
+    {
+        ScopedEnvOverride cdir("HAKIOS_METAL_CACHE", dir);
+        ScopedEnvOverride cseed("HAKIOS_METAL_CACHE_SEED", nullptr);
+        ScopedEnvOverride cmemo("HM_STAGE_MEMO", "0");
+        ScopedEnvOverride casync("HM_CACHE_WRITE_ASYNC", "0");
+        ScopedEnvOverride cman("HM_CACHE_MANIFEST", "0");
+        {
+            ScopedEnvOverride unsetScalar("HM_SCALAR_ALU", nullptr);
+            CHECK(compileStage(fsBc.data(), fsBc.size(), &why) != nullptr);
+        }
+        {
+            ScopedEnvOverride offScalar("HM_SCALAR_ALU", "0");
+            CHECK(compileStage(fsBc.data(), fsBc.size(), &why) != nullptr);
+        }
+    }
+    unsigned stageFiles = 0;
+    if (DIR* d = opendir(dir)) {
+        while (dirent* e = readdir(d)) {
+            const size_t len = strlen(e->d_name);
+            if (len > 6 && strcmp(e->d_name + len - 6, ".stage") == 0) {
+                stageFiles++;
+                unlink((std::string(dir) + "/" + e->d_name).c_str());
+            }
+        }
+        closedir(d);
+    }
+    rmdir(dir);
+    CHECK_EQ(stageFiles, 2u);
 }
 
 // (GPU-56) packed mmap read-only seed (cache-seed.pack: stages, masks, and specialized .fn blobs),

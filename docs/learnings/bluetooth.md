@@ -13,3 +13,7 @@ Evidence: r27-65 (d093e62): bluetoothd[91] stayed up 70+ s, 373 HCI packets exch
 ### L3 · 2026-12-26 12:26 · SYS-07/antigravity · r27-staged-1 (F6541C6D) · observed
 sweet_geniuart.c gu_tx()/gu_drain_tx() previously dropped gu_lock() before sleeping on gu.tx_chan, causing lost-wakeup 1-2 ms UART TX stalls; arming assert_wait_deadline() before gu_lock() with hardware recheck, M_TX_WM_IRQ re-arm, and wall-clock ms CTS timeout closes the race.
 Evidence: xnu/src/bsd/dev/sweet_geniuart.c + r27-staged-1 (1d91c32): kern.sweet_bt_ready=1, junk=0, jam=0
+
+### L4 · 2026-12-27 21:46 · SYS-07/claude · r27-tel08-1 (44737499) · observed
+bluetoothd's Broadcom vendor-command reply parsers abort the daemon (SIGABRT, bcm_vsc.c) when a Command Complete with status 0 is shorter than what they read; with a non-zero status they read nothing. The WCN399x answers these commands with 0x01, and nami_bt.c (bt_compat) rewrites that to status 0 with 9 zero bytes, too short for 0xfdf0 (enhanced profiling statistics, up to 197), 0xfe5a (170), 0xfe61 (20), 0xfe10 (16) and 0xfe5d (12). 0xfdf0 is requested by another iOS service through bluetoothd, so the aborts repeat about every 33 s while it asks. Any new made-up reply must be as long as its parser reads: qcom/nami_bt_vsc.h.
+Evidence: 27 Dec klogs: EXITBT bluetoothd offset 0x14ec18 = _BCM_EnhancedProfilingStatsEventParser bcm_vsc.c:195; disassembly of 24C69 bluetoothd, ~/redfin27-work/re/bluetoothd/ANALYSIS.md; fix ceed689d not yet run on a phone

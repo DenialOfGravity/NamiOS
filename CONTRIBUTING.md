@@ -15,8 +15,8 @@ Keep each PR focused on **one** of these clean scopes:
 
 | PR Type | What goes in the PR | Key Guides |
 |---|---|---|
-| **A. New Device Pack** | `devices/<codename>/{device.toml,device.conf,pull-soc.sh}` (plus optional custom bootfish entry in `xnu/src/bsd/dev/nami/core/nami_bootfish_art.h`) | [Porting to Your Device](docs/porting-to-your-device.md) |
-| **B. Pluggable Driver / Kext / Catalog Entry** | A panel driver (`periph/nami_panel_*.c`), peripheral IC driver, IPA version row (`qcom/nami_ipa.c`), Adreno `ChipInfo` row (`metal/include/hakios-metal/a6xx_compute.hpp`), or non-Qualcomm backend behind `core/nami_*.h` | [Building, Creating & Releasing Kexts](docs/building-and-releasing-kexts.md) |
+| **A. New Device Pack** | `devices/<codename>/{device.toml,kexts.toml,device.conf,pull-soc.sh}` selecting existing kexts from `kexts/` (plus optional custom bootfish entry in `xnu/src/bsd/dev/nami/core/nami_bootfish_art.h`) | [Porting to Your Device](docs/porting-to-your-device.md) |
+| **B. Pluggable Driver / Kext / Catalog Entry** | A new kext in `kexts/{base,soc/<vendor>,periph/<type>}/<Name>/kext.toml` (panel driver, peripheral IC driver, non-Qualcomm backend behind `core/nami_*.h`), IPA version row (`qcom/nami_ipa.c`), or Adreno `ChipInfo` row (`metal/include/hakios-metal/a6xx_compute.hpp`) | [Building, Creating & Releasing Kexts](docs/building-and-releasing-kexts.md), [`kexts/README.md`](kexts/README.md) |
 | **C. Generic Core / Shim / Installer / Tooling Fix** | Improvements to `core/`, `osfmk/platform/nami/`, `shim/`, `installer/`, or `tools/` that work across all devices without breaking existing packs | [NamiOS Architecture](docs/namios-architecture.md) |
 
 ---
@@ -63,7 +63,8 @@ Every PR — whether written by hand or with an AI coding agent — must satisfy
 AI coding agents (Claude, Gemini, Codex, Antigravity, etc.) are very welcome here — **when guided to follow NamiOS's
 architecture instead of hacking around it:**
 
-- **Point your agent at these files first:** [`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md),
+- **Point your agent at these files first:** [`AGENTS.md`](AGENTS.md) (most agents load it by themselves; `MAINTAINER.md` is not
+  for you, it describes the maintainer's own machine), [`CONTRIBUTING.md`](CONTRIBUTING.md),
   [`docs/namios-architecture.md`](docs/namios-architecture.md), and either
   [`docs/porting-to-your-device.md`](docs/porting-to-your-device.md) or
   [`docs/building-and-releasing-kexts.md`](docs/building-and-releasing-kexts.md).
@@ -82,9 +83,10 @@ architecture instead of hacking around it:**
 Run the applicable checks from the repo root before opening your PR:
 
 ```bash
-# Always run (security, repo integrity, naming, installer, host tests)
+# Always run (security, repo integrity, kext registry sync, installer, host tests)
 python3 tools/agent/secret-scan.py --staged
 python3 tools/validate-repo.py
+python3 tools/build-device-kexts.py --all-devices --check-sync
 python3 -m pytest -q installer/tests
 python3 -m unittest discover -s tools/tests -p 'test_*.py'
 

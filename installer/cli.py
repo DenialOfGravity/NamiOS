@@ -1,4 +1,4 @@
-"""Unified CLI for the ios27-redfin installer (shares 100% of backend logic with the Web UI).
+"""Unified CLI for the NamiOS installer (shares 100% of backend logic with the Web UI).
 
 Subcommands:
   guide         Show exactly which proprietary files to obtain and where to place them
@@ -21,7 +21,7 @@ from typing import Any
 
 from . import InstallerError, REPO_ROOT, __version__, default_data_dir, default_pf27_dir
 from .builder import BuildConfig, clean_work_dir, run_build
-from .catalog import INPUT_SLOTS, IOS_BUILD, IOS_VERSION, PIXEL_MODEL
+from .catalog import ACTIVE_DEVICE, INPUT_SLOTS, IOS_BUILD, IOS_VERSION, PIXEL_MODEL, list_device_profiles
 from .device import boot_twrp_ram, flash_device, probe_device, pull_from_device
 from .oss_pack import pack_oss_bundle
 from .scanner import scan_inputs
@@ -69,8 +69,12 @@ def _fmt_size(n: int) -> str:
 
 def cmd_guide(_args: argparse.Namespace) -> int:
     base = default_data_dir()
-    print(_bold(f"=== ios27-redfin Installer v{__version__} — Required User-Supplied Files ==="))
-    print(f"Target: {PIXEL_MODEL} (redfin) running iOS {IOS_VERSION} ({IOS_BUILD}, iPhone12,3 / D421AP)")
+    print(_bold(f"=== NamiOS Installer v{__version__} — Required User-Supplied Files ==="))
+    print(
+        f"Target: {PIXEL_MODEL} ({ACTIVE_DEVICE.codename}, {ACTIVE_DEVICE.soc}) running iOS {IOS_VERSION} "
+        f"({IOS_BUILD}, {ACTIVE_DEVICE.ios_product_main} / {ACTIVE_DEVICE.ios_device_class_main.upper()})"
+    )
+    print(f"Available device packs: {', '.join(list_device_profiles()) or ACTIVE_DEVICE.codename}")
     print("Zero proprietary Apple, Google, or Qualcomm files are bundled with this tool.\n")
     print(f"Put your files into a single folder (default: {_cyan(str(base / 'inputs'))})")
     print("or launch the drag-and-drop Web UI with: " + _bold("ios27-installer ui") + "\n")
@@ -108,7 +112,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["can_build"] else 1
 
-    print(_bold(f"=== ios27-redfin Input & Environment Check ==="))
+    print(_bold(f"=== NamiOS Input & Environment Check ==="))
     print(f"Inputs folder: {inputs_dir} {'(exists)' if inputs_dir.is_dir() else '(not created yet)'}")
     disk = report["disk"]
     disk_badge = _green("OK") if disk["ok"] else _yellow("LOW")
@@ -275,7 +279,7 @@ def cmd_pack_oss(args: argparse.Namespace) -> int:
     out_path = (
         Path(args.output).expanduser().resolve()
         if args.output
-        else (data / "dist" / f"ios27-redfin-oss-{time.strftime('%Y%m%d')}.tar.gz")
+        else (data / "dist" / f"namios-oss-{time.strftime('%Y%m%d')}.tar.gz")
     )
     res = pack_oss_bundle(
         output_path=out_path,
@@ -404,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ui
     sp = sub.add_parser("ui", help="Launch the user-friendly local Web UI")
     sp.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
-    sp.add_argument("--port", type=int, default=8765, help="Port (default: 8765; 0 = auto)")
+    sp.add_argument("--port", type=int, default=8766, help="Port (default: 8766; 0 = auto)")
     sp.add_argument("--inputs", "-i", help="Folder for dropped proprietary files")
     sp.add_argument("--output", "-o", help="Output folder for TWRP ZIP & boot.img")
     sp.add_argument("--work", "-w", help="Work/cache folder")

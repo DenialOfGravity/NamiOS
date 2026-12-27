@@ -13,6 +13,9 @@ log, commit or image) and how sure the author was (`observed`, `inferred`, `gues
   include them tagged `[iOS 16]`; `pa27 learnings TOPIC --ios16` prints a topic in full. They are leads, less certain
   here. Check one on iOS 27, then record the iOS 27 result as a new entry citing `ios16/TOPIC L<n>`.
 
+- Entries from before 26 December 2026 use the old names (`kern.sweet_*`, `Sweet*`, `HakiosMetal`, `phone/hmetal/`).
+  `pa27 learnings` prints `[now NEW]` after them; `--grep` finds an entry by its old or its new name.
+
 ## What a learning is
 
 It explains **how something works**, so a later session can reason with it instead of rediscovering it:

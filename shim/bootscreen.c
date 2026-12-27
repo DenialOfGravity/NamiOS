@@ -1,6 +1,6 @@
 /*
  * Boot screen: a still picture. Loading takes under a second; what follows is XNU starting, which keeps its
- * text off the screen (kBootFlagsSweetQuiet) and makes the fish swim (xnu/src/bsd/dev/sweet_bootfish.c, same place
+ * text off the screen (kBootFlagsSweetQuiet) and makes the fish swim (xnu/src/bsd/dev/nami/core/sweet_bootfish.c, same place
  * and glyphs) until iOS draws its first frame.
  */
 #include "bootscreen.h"
@@ -53,7 +53,7 @@ void bs_start(void)
 {
 	con_clear(BG);
 	fish(0);
-	centred("ios27-redfin", TEXT_Y, TEXT_S, WHITE);
+	centred("NamiOS", TEXT_Y, TEXT_S, WHITE);
 	on = 1;
 }
 
@@ -63,7 +63,7 @@ void bs_error(const char *why)
 		return;
 	con_clear(BG);
 	fish(1);
-	centred("ios27-redfin could not boot", TEXT_Y, TEXT_S, WHITE);
+	centred("NamiOS could not boot", TEXT_Y, TEXT_S, WHITE);
 	centred(why, WHY_Y, WHY_S, YELLOW);
 	/* The last lines of the log. */
 	unsigned start = log_len, lines = 0;

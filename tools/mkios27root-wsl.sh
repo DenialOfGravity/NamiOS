@@ -12,7 +12,7 @@
 #   SIZE_GB         36 for apfs / 30 for hfs (<= 44 GiB max so >= 1 GiB tail headroom stays free on sda20)
 #   IPSW_DIR        ~/redfin-work/ipsw-27.3/24C69__iPhone12,3
 #   OUT_IMG         ~/redfin27-work/ios27-root.apfs.img (apfs) or ~/redfin27-work/ios27-root.img (hfs)
-#   OVERLAY_DIR     optional directory overlaid onto rootfs before packing (e.g. HakiosMetal, /var/local)
+#   OVERLAY_DIR     optional directory overlaid onto rootfs before packing (e.g. NamiMetal, /var/local)
 #   OVERLAY_TAR     optional .tar/.tar.gz overlay archive (preserves tar uid/gid/mode rootlessly)
 #   PACSTRIP        ~/redfin27-build/tools/pacstrip
 #   PRESTRIPPED_DSC ~/redfin27-work/pac01-test/dsc-out (optional: skips 47s DSC re-strip if present)
@@ -514,14 +514,14 @@ inst_dir 0 0 0755 \
 	"$db/timezone"
 inst_dir 501 501 0700 "$R/private/var/mobile/tmp"
 inst_dir 0 0 1777 "$db/hakios-metal-cache"
-# HakiosMetal persistent cache (01777 so mobile/uid 501 backboardd can write), read-only seed, and env (GPU-08)
+# NamiMetal persistent cache (01777 so mobile/uid 501 backboardd can write), read-only seed, and env (GPU-08)
 inst_dir 0 0 0755 "$R/private/var/local/hmetal" "$R/private/var/local/hmetal/cache-seed"
 inst_dir 0 0 1777 "$R/private/var/local/hmetal/cache"
-if [ -f "$REPO/phone/hmetal/bench/hm-env.default" ]; then
-	inst_file 0 0 0644 "$REPO/phone/hmetal/bench/hm-env.default" "$R/private/var/local/hmetal/env"
+if [ -f "$REPO/metal/bench/hm-env.default" ]; then
+	inst_file 0 0 0644 "$REPO/metal/bench/hm-env.default" "$R/private/var/local/hmetal/env"
 fi
 if [ -n "$HMETAL_SEED_TGZ" ] && [ -f "$HMETAL_SEED_TGZ" ]; then
-	say "12a. Unpacking HakiosMetal cache-seed from $HMETAL_SEED_TGZ"
+	say "12a. Unpacking NamiMetal cache-seed from $HMETAL_SEED_TGZ"
 	python3 - "$HMETAL_SEED_TGZ" "$R" "$MANIFEST" <<'PYEOF'
 import os, stat, sys, tarfile
 

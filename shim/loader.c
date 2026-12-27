@@ -57,7 +57,7 @@ _Static_assert(sizeof(struct boot_args) == 736, "boot_args layout");
 #define BOOTFLAG_QUIET	(1UL << 40)	/* kBootFlagsSweetQuiet, pexpert/arm64/boot.h */
 
 /*
- * The shim's log for XNU (bsd/dev/sweet_shimlog.c): the last SHIMLOG_SIZE bytes
+ * The shim's log for XNU (bsd/dev/nami/core/sweet_shimlog.c): the last SHIMLOG_SIZE bytes
  * below topOfKernelData, which XNU never gives to the VM. A kernel that does not
  * know it wastes 64 KB; a kernel booted by an older shim finds no magic there.
  */
@@ -68,7 +68,7 @@ struct shimlog {
 	uint64_t t_enter, t_jump;	/* cntpct */
 	char text[];
 };
-_Static_assert(sizeof(struct shimlog) == 32, "bsd/dev/sweet_shimlog.c layout");
+_Static_assert(sizeof(struct shimlog) == 32, "bsd/dev/nami/core/sweet_shimlog.c layout");
 
 static int magic_ok(const volatile char *m, const char *want)
 {

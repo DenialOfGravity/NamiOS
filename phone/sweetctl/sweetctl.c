@@ -1,33 +1,33 @@
 /*
- * sweetctl (ws-n-ctl): the root helper behind SweetControl.app. Installed setuid root:
- *   files put out/sweetctl /var/local/bin/sweetctl 755, then on the phone: toybox chown root:wheel ... && chmod 4755 ...
- * The app runs as mobile; every write goes through here. `sweetctl id` shows whether setuid took (euid 0).
+ * namictl (ws-n-ctl): the root helper behind SweetControl.app. Installed setuid root:
+ *   files put out/namictl /var/local/bin/namictl 755, then on the phone: toybox chown root:wheel ... && chmod 4755 ...
+ * The app runs as mobile; every write goes through here. `namictl id` shows whether setuid took (euid 0).
  *
- *   sweetctl id                          uid/euid (setuid check)
- *   sweetctl get NAME                    any sysctl (int, quad or string)
- *   sweetctl set NAME VALUE              kern.sweet_* only
- *   sweetctl kv-get FILE KEY             KEY=VALUE files (mtl2-env, mtl2-live, wland.conf, sweethud, ...)
- *   sweetctl kv-set FILE KEY VALUE       replaces the KEY= line or appends one
- *   sweetctl kv-del FILE KEY             removes the KEY= line(s)
- *   sweetctl flag FILE 0|1               1 = create (empty, kept if present), 0 = remove
- *   sweetctl size FILE N                 a file of N zero bytes (SweetSB's size flags); N < 0 removes it
- *   sweetctl write FILE TEXT             whole file = TEXT + newline ("" = empty file)
- *   sweetctl cat FILE                    print a file
- *   sweetctl kill NAME [SIG]             signal every process whose p_comm is NAME (default 9); launchd restarts jobs.
+ *   namictl id                          uid/euid (setuid check)
+ *   namictl get NAME                    any sysctl (int, quad or string)
+ *   namictl set NAME VALUE              nami.* only
+ *   namictl kv-get FILE KEY             KEY=VALUE files (mtl2-env, mtl2-live, wland.conf, sweethud, ...)
+ *   namictl kv-set FILE KEY VALUE       replaces the KEY= line or appends one
+ *   namictl kv-del FILE KEY             removes the KEY= line(s)
+ *   namictl flag FILE 0|1               1 = create (empty, kept if present), 0 = remove
+ *   namictl size FILE N                 a file of N zero bytes (SweetSB's size flags); N < 0 removes it
+ *   namictl write FILE TEXT             whole file = TEXT + newline ("" = empty file)
+ *   namictl cat FILE                    print a file
+ *   namictl kill NAME [SIG]             signal every process whose p_comm is NAME (default 9); launchd restarts jobs.
  *                                        Notes the kill in /var/local/hmetal/intent/NAME first: a restart on purpose,
  *                                        not counted by the Metal dispatcher's crash trip (ws-hm-fallback)
- *   sweetctl respring                    kill -9 SpringBoard
- *   sweetctl render                      kill -9 backboardd (render server: Metal env, CA env; SpringBoard and apps follow)
- *   sweetctl userspace-reboot            reboot3(RB2_USERREBOOT): all of userland again, same kernel, live sysctls kept
- *   sweetctl reboot                      full reboot (the RAM-booted image is gone: fastboot boot it again)
- *   sweetctl boot-set NAME VALUE         remember a kern.sweet_* value in /var/local/sweetctl/boot.conf
- *   sweetctl boot-del NAME | boot-list
- *   sweetctl boot-apply [--once]         set every boot.conf value now (--once: only once per kernel boot;
- *                                        SweetFPS.dylib runs it from SpringBoard at every SpringBoard start)
- *   sweetctl canvas [320|360|375|390 | W H] [--render]
+ *   namictl respring                    kill -9 SpringBoard
+ *   namictl render                      kill -9 backboardd (render server: Metal env, CA env; SpringBoard and apps follow)
+ *   namictl userspace-reboot            reboot3(RB2_USERREBOOT): all of userland again, same kernel, live sysctls kept
+ *   namictl reboot                      full reboot (the RAM-booted image is gone: fastboot boot it again)
+ *   namictl boot-set NAME VALUE         remember a nami.* value in /var/local/sweetctl/boot.conf
+ *   namictl boot-del NAME | boot-list
+ *   namictl boot-apply [--once]         set every boot.conf value now (--once: only once per kernel boot;
+ *                                        NamiFPS.dylib runs it from SpringBoard at every SpringBoard start)
+ *   namictl canvas [320|360|375|390 | W H] [--render]
  *                                        read or set logical canvas via IOMobileFramebufferSetCanvasSize (sel 53);
  *                                        --render atomically restarts backboardd right after applying
- *   sweetctl corners [0|1]               read or set DMA2 SmartDMA hardware rounded corners (p scanout corners 0|1)
+ *   namictl corners [0|1]               read or set DMA2 SmartDMA hardware rounded corners (p scanout corners 0|1)
  *
  * FILE must be under /var/local/ (no ".."). The first change to a file copies it to FILE.pre-sweetctl (or makes
  * FILE.pre-sweetctl-absent when it did not exist); every change is one line in /var/local/sweetctl/changes.log.
@@ -70,7 +70,7 @@
 static int
 die(const char *fmt, const char *a)
 {
-	fprintf(stderr, "sweetctl: ");
+	fprintf(stderr, "namictl: ");
 	fprintf(stderr, fmt, a ? a : "");
 	fprintf(stderr, "\n");
 	return 1;
@@ -313,7 +313,7 @@ open_local_parent(const char *p, char *leaf, size_t leaf_sz, int create_dirs)
 	}
 }
 
-/* the whole file, NUL-terminated (NULL + *len 0 if absent/non-regular/symlink) */
+/* the whole file, NUL-terminated (NULL + *len 0 if absent/non-regular/symlink/too large; errno set) */
 static char *
 slurp_at(int dfd, const char *name, size_t *len)
 {
@@ -323,26 +323,47 @@ slurp_at(int dfd, const char *name, size_t *len)
 		return NULL;
 	}
 	struct stat st;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+	if (fstat(fd, &st) != 0) {
+		int e = errno;
 		close(fd);
+		errno = e;
 		return NULL;
 	}
-	char *b = malloc(MAXF + 1);
+	if (!S_ISREG(st.st_mode)) {
+		close(fd);
+		errno = EINVAL;
+		return NULL;
+	}
+	if (st.st_size > (off_t)MAXF) {
+		close(fd);
+		errno = EFBIG;
+		return NULL;
+	}
+	char *b = malloc(MAXF + 2);
 	if (b == NULL) {
 		close(fd);
+		errno = ENOMEM;
 		return NULL;
 	}
 	ssize_t n = 0, tot = 0;
-	while (tot < MAXF && (n = read(fd, b + tot, MAXF - tot)) > 0) {
+	while (tot <= MAXF && (n = read(fd, b + tot, (size_t)(MAXF + 1 - tot))) > 0) {
 		tot += n;
 	}
+	int re = errno;
 	close(fd);
 	if (n < 0) {
 		free(b);
+		errno = re;
+		return NULL;
+	}
+	if (tot > MAXF) {
+		free(b);
+		errno = EFBIG;
 		return NULL;
 	}
 	b[tot] = 0;
 	*len = (size_t)tot;
+	errno = 0;
 	return b;
 }
 
@@ -518,8 +539,8 @@ cmd_get(const char *name)
 static int
 sysctl_set(const char *name, const char *val)
 {
-	if (strncmp(name, "kern.sweet_", 11) != 0) {
-		return die("set: only kern.sweet_* (%s)", name);
+	if (strncmp(name, "nami.", 5) != 0) {
+		return die("set: only nami.* (%s)", name);
 	}
 	int kind = CTLTYPE_INT;
 	if (sysctl_kind(name, &kind) != 0) {
@@ -546,7 +567,7 @@ sysctl_set(const char *name, const char *val)
 		r = sysctlbyname(name, NULL, NULL, &i, sizeof(i));
 	}
 	if (r != 0) {
-		fprintf(stderr, "sweetctl: set %s=%s: %s\n", name, val, strerror(errno));
+		fprintf(stderr, "namictl: set %s=%s: %s\n", name, val, strerror(errno));
 		return 1;
 	}
 	return 0;
@@ -583,7 +604,13 @@ kv(const char *path, const char *key, const char *val, int op)	/* op 0 get, 1 se
 		return die("bad key or value%s", "");
 	}
 	size_t n;
+	errno = 0;
 	char *b = slurp_at(dfd, leaf, &n);
+	if (b == NULL && errno != ENOENT) {
+		int e = errno;
+		close(dfd);
+		return e == EFBIG ? die("file too large (>256 KiB): %s", path) : die("cannot read %s", path);
+	}
 	size_t out_sz = n + strlen(key) + (val ? strlen(val) : 0) + 4;
 	char *out = malloc(out_sz);
 	if (out == NULL) {
@@ -638,7 +665,7 @@ kv(const char *path, const char *key, const char *val, int op)	/* op 0 get, 1 se
 
 /* ---- processes ---- */
 
-/* (ws-hm-fallback) a kill on purpose: the Metal dispatcher (phone/hmetal/bench/m2shim.m) does not count the killed
+/* (ws-hm-fallback) a kill on purpose: the Metal dispatcher (m2shim.m, removed with SYS-10) does not count the killed
  * instance's start toward its crash trip. Before signalling: HM_INTENT/NAME gets one "TIME PID SIG" line for each process
  * signalled; a kill of backboardd or SpringBoard also HM_INTENT/_ui ("TIME": the processes that go down with the render
  * server or SpringBoard: SpringBoard, posters, apps).
@@ -722,7 +749,7 @@ do_reboot(int user)
 			return die("reboot3 not found%s", "");
 		}
 		int r = r3(0x2000000000000000ULL);	/* RB2_USERREBOOT */
-		fprintf(stderr, "sweetctl: reboot3: %d %s\n", r, strerror(errno));
+		fprintf(stderr, "namictl: reboot3: %d %s\n", r, strerror(errno));
 		return 1;
 	}
 	int (*rb)(int) = (int (*)(int))dlsym(RTLD_DEFAULT, "reboot");
@@ -1045,9 +1072,14 @@ main(int argc, char **argv)
 			return die("bad path under /var/local: %s", argv[2]);
 		}
 		size_t n;
+		errno = 0;
 		char *b = slurp_at(dfd, leaf, &n);
+		int e = errno;
 		close(dfd);
 		if (b == NULL) {
+			if (e != ENOENT) {
+				return e == EFBIG ? die("file too large (>256 KiB): %s", argv[2]) : die("cannot read %s", argv[2]);
+			}
 			return 2;
 		}
 		fwrite(b, 1, n, stdout);
@@ -1169,8 +1201,8 @@ main(int argc, char **argv)
 		return do_reboot(0);
 	}
 	if (!strcmp(c, "boot-set") && argc == 4) {
-		if (strncmp(argv[2], "kern.sweet_", 11) != 0) {
-			return die("boot-set: only kern.sweet_* (%s)", argv[2]);
+		if (strncmp(argv[2], "nami.", 5) != 0) {
+			return die("boot-set: only nami.* (%s)", argv[2]);
 		}
 		int dfd = ensure_local_dir("sweetctl", 0755);
 		if (dfd >= 0) {

@@ -138,3 +138,15 @@ Evidence: Decompiled vendor.img libcne.so (CneQmiDsd 0xb9ef8..0xbb310), libril-q
 ### L34 · 2026-12-25 10:34 · TEL-07/antigravity · r27-usr13-fp5 (5D1D5F68) · observed
 On Pixel 5 (SM7250), netmgrd's nm_mdmprxy uses a global QMI DFS (0x30) client (DFS 0x0036 GET_CAPABILITY, 0x0003 INDICATION_REGISTER TLV 0x13=1) to reserve AP-side TCP/UDP ports on behalf of the modem's WLAN proxy and IKEv2 stack: the modem requests ports via DFS IND 0x0032, the AP binds and returns handles/ports via DFS REQ 0x0033, releases them on DFS IND 0x0034, and enables UDP_ENCAP_ESPINUDP on the NAT-T socket on DFS IND 0x0035. Per-reverse-link DFS clients (0x0021 bind + 0x0030/0x0031) separately deliver reverse-IP filter rules (including proto 50 ESP SPI rules).
 Evidence: Decompiled vendor netmgrd (0x2292d8..0x22d094, 0x2ca240..0x2d4bd8, 0x2f5378) and libqmiservices.so DFS IDL (0x257f8); ~/redfin27-work/re/netmgrd/ANALYSIS.md
+
+### L35 · 2026-12-26 05:06 · TEL-04/antigravity · r27-usr15-1 (0AF8F1BE) · observed
+On iOS 27.3 (24C69), enabling kern.sweet_locd_qmi=1 with /private/var/local/loc.on (pds=1 unlock=mi time=1) and xtrafetch XTRA3 ephemeris brings SM7250 QMI_LOC/PDS to a full 3D GNSS fix inside locationd (24 tracked SVs across GPS/Galileo/GLONASS/BeiDou, 5 m accuracy, 1.0 s TTFF, 29 live PDS fixes, 0 errors, CommCenter untouched).
+Evidence: Host investigation agents thread 635865ef (2026-12-25 10:16) on rtr-0003 (4C7FCC71) with task/TEL-04 6a4ba10
+
+### L36 · 2026-12-26 12:26 · TEL-07/antigravity · r27-staged-1 (F6541C6D) · observed
+On 24C69 D421AP, CommCenter QMIDataCommandDriver::updateWiFiInfo_sync is a ret no-op and EurekaCallCommandDriver treats QMI_VOICE mode=0x0c (WLAN) identically to 0x09 (LTE), so SM7250 Wi-Fi calling has zero QMI DSD/DFS collision with CommCenter and requires IPA IPv6 TX + reverse-mux 18..21 hook + dual-RAT sweet_ims (WDS 0x0020 TLV 0x34 = 0x8021).
+Evidence: 24C69 CommCenter + Pixel 5 netmgrd RE (~/redfin27-work/re/tel07-wfc/ANALYSIS.md) + r27-staged-1 (1d91c32)
+
+### L37 · 2026-12-26 12:26 · TEL-09/antigravity · r27-staged-1 (F6541C6D) · observed
+sweet_pdp.c already plumbs PF_INET6 on pdp_ip0; enabling cellular IPv6 TX/RX through IPA requires accepting IPv6 (ver==6, len>=40) in sweet_ipa.c:tx_pump() (guarding IPv4 keep-alive state on ver==4) and recognizing WDS 0x002d IPv6 TLVs 0x25/0x26 for gw_state=3 in sweet_qmux.c.
+Evidence: r27-staged-1 (1d91c32): pdp_ip0 fe80:: up, kern.sweet_ipa_stats tx pkts 76 (v6 5), rx pkts 38 (v6 12), drops af 0

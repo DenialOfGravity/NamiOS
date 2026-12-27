@@ -7,7 +7,7 @@
   touch-replay.py play FILE [--delay MS] [--no-wait]                upload, then play it and wait for the end
   touch-replay.py stop | status
 
-The kernel command server (bsd/dev/sweet_usb.c, "replay ...", GPU-28) holds the samples and plays them from a
+The kernel command server (bsd/dev/nami/qcom/sweet_usb.c, "replay ...", GPU-28) holds the samples and plays them from a
 priority-92 kernel thread at each sample's absolute deadline, through sweet_hid_touch, the path a real finger takes:
 neither UDP nor this PC's timing reaches the replay. Replayed touches are TOUCH events in a sweettrace like real ones,
 so session-analyse.py / bench-pace.py read a replayed run as they read the original.

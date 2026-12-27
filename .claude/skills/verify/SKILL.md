@@ -1,6 +1,6 @@
 ---
 name: verify
-description: How to check a change in ios27-redfin quickly - picking the cheapest check that proves it, from host checks through one targeted look on the phone to the merge smoke test, and how to run A/B benchmarks in fewer minutes. Use when deciding whether a change works, before writing "verified" in a checkpoint, when benchmarking, and before merging a task.
+description: How to check a change in NamiOS (ios27-redfin) quickly - picking the cheapest check that proves it, from host checks through one targeted look on the phone to the merge smoke test, and how to run A/B benchmarks in fewer minutes. Use when deciding whether a change works, before writing "verified" in a checkpoint, when benchmarking, and before merging a task.
 ---
 
 # Verifying a change, fast
@@ -52,7 +52,7 @@ warm-up round ~40 s; `pa27 fpsbench` ~4-5 min.
 - **Start small, add rounds only when the answer is unclear.** Run 2-3 rounds of each side. If the difference is
   bigger than the spread between the rounds, you have the answer. Add rounds only when it is within that spread.
 - **Warm up only after a cache reset.** A warm-up run is needed after a shader-key change (HM_* env, a new
-  HakiosMetal build: hmetal L18, about 6 transitions to recompile) or right after a boot; not between two runs on a
+  NamiMetal build: hmetal L18, about 6 transitions to recompile) or right after a boot; not between two runs on a
   warm phone.
 - **Re-read instead of re-running.** `transition-bench.py LABEL --no-run --from T0 --to T1` re-analyses a window you
   already recorded; a `pa27 trace` folder can be re-read by `session-analyse.py` and `sweet-cpu.py` as often as needed.

@@ -28,8 +28,10 @@ The one place that says what is being worked on, what is done and what is next. 
   the branch: a session can stop at any moment, and the next one continues from the log.
 - Waiting on the owner (test call, tag, unplugged run): finish everything else, then
   `pa27 checkpoint <ID> "OWNER ACTION: exactly what to do, how long, what to watch" --state blocked`.
-- Switches: a `kern.sweet_*` sysctl only for risky behaviour or an A/B test; it defaults on once verified.
-- Finish: the last checkpoint is the result. It says what changed (branch, commits, `kern.sweet_*` switches and
+- Names: use the NamiOS names (AGENTS.md "NamiOS names and architecture"; `pa27 names NAME` translates an old one). `INDEX.md`
+  and the briefs of open tasks use them; result logs and `archive/` keep the names of their day.
+- Switches: a `nami.<sub>.<leaf>` sysctl only for risky behaviour or an A/B test; it defaults on once verified.
+- Finish: the last checkpoint is the result. It says what changed (branch, commits, `nami.*` switches and
   defaults, phone files), how it was verified (commands and the numbers they gave), what is left on the phone (temp
   overrides, files, or "none") and what is still open. Then merge `task/<ID>` into main once the check in AGENTS.md
   ("Merging into main") passed, and `pa27 checkpoint <ID> "merged: evidence" --state done`.

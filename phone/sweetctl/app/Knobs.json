@@ -3,7 +3,7 @@
  "sections": [
   {
    "title": "FPS overlay",
-   "footer": "Drawn by SweetFPS.dylib. Changes show at once. FPS 'fb' = frames that reached the panel (kernel 1060); 'dl' = an estimate from a display link on older kernels.",
+   "footer": "Drawn by NamiFPS.dylib. Changes show at once. FPS 'fb' = frames that reached the panel (kernel 1060); 'dl' = an estimate from a display link on older kernels.",
    "knobs": [
     {
      "id": "hud.on",
@@ -202,7 +202,7 @@
      "id": "ubwcmdss",
      "title": "MDSS UBWC_STATIC",
      "kind": "sysctl",
-     "name": "kern.sweet_ubwc_mdss",
+     "name": "nami.display.ubwc_mdss",
      "type": "enum",
      "default": 0,
      "effect": "live",
@@ -230,7 +230,7 @@
      "id": "cm",
      "title": "Night Shift hardware (PCC)",
      "kind": "sysctl",
-     "name": "kern.sweet_cm",
+     "name": "nami.display.cm",
      "type": "bits",
      "default": 3,
      "effect": "live",
@@ -256,7 +256,7 @@
      "id": "surfkeep",
      "title": "Surface keep-row (1048)",
      "kind": "sysctl",
-     "name": "kern.sweet_surfkeep",
+     "name": "nami.display.surfkeep",
      "type": "bool",
      "default": 1,
      "effect": "live",
@@ -266,7 +266,7 @@
      "id": "vsyncphase",
      "title": "Vsync phase, µs (1049)",
      "kind": "sysctl",
-     "name": "kern.sweet_vsyncphase",
+     "name": "nami.display.vsyncphase",
      "type": "int",
      "min": 0,
      "max": 11000,
@@ -279,7 +279,7 @@
      "id": "vsyncgrid",
      "title": "Vsync phase grid",
      "kind": "sysctl",
-     "name": "kern.sweet_vsyncphase_grid",
+     "name": "nami.display.vsyncphase_grid",
      "type": "int",
      "min": 0,
      "max": 100000000,
@@ -292,7 +292,7 @@
      "id": "vsynclock",
      "title": "Vsync lock to measured panel period",
      "kind": "sysctl",
-     "name": "kern.sweet_vsync_lock",
+     "name": "nami.display.vsync_lock",
      "type": "bool",
      "default": 1,
      "effect": "live",
@@ -302,7 +302,7 @@
      "id": "earlyretire",
      "title": "Early swap retire",
      "kind": "sysctl",
-     "name": "kern.sweet_fb_early_retire",
+     "name": "nami.display.fb_early_retire",
      "type": "bits",
      "effect": "live",
      "bits": [
@@ -324,7 +324,7 @@
      "id": "bigcore",
      "title": "CA threads on big cores (1041)",
      "kind": "sysctl",
-     "name": "kern.sweet_ui_bigcore",
+     "name": "nami.sched.ui_bigcore",
      "type": "bits",
      "effect": "live",
      "bits": [
@@ -342,7 +342,7 @@
      "id": "framehold",
      "title": "Governor frame hold, % (1037)",
      "kind": "sysctl",
-     "name": "kern.sweet_gov_framehold",
+     "name": "nami.sched.gov_framehold",
      "type": "int",
      "min": 0,
      "max": 100,
@@ -360,7 +360,7 @@
      "id": "swapdone",
      "title": "Swap-done mask (1126)",
      "kind": "sysctl",
-     "name": "kern.sweet_swapdone",
+     "name": "nami.display.swapdone",
      "type": "bits",
      "default": 0,
      "effect": "live",
@@ -380,7 +380,7 @@
      "id": "pace",
      "title": "Swap pacing mode (1126)",
      "kind": "sysctl",
-     "name": "kern.sweet_pace",
+     "name": "nami.display.pace",
      "type": "int",
      "default": 0,
      "effect": "live",
@@ -393,7 +393,7 @@
      "id": "pacemin",
      "title": "Pacing minimum, us (1126)",
      "kind": "sysctl",
-     "name": "kern.sweet_pace_min",
+     "name": "nami.display.pace_min",
      "type": "int",
      "min": 1000,
      "max": 20000,
@@ -411,7 +411,7 @@
      "id": "dcvs",
      "title": "GPU DCVS",
      "kind": "sysctl",
-     "name": "kern.sweet_gpu_dcvs",
+     "name": "nami.gpu.dcvs",
      "type": "bits",
      "effect": "live",
      "desc": "0 = fixed level.",
@@ -434,7 +434,7 @@
      "id": "dcvsfloor",
      "title": "DCVS floor, MHz",
      "kind": "sysctl",
-     "name": "kern.sweet_gpu_dcvs_floor",
+     "name": "nami.gpu.dcvs_floor",
      "type": "int",
      "min": 0,
      "max": 750,
@@ -446,7 +446,7 @@
      "id": "dcvsboost",
      "title": "DCVS boost, ms",
      "kind": "sysctl",
-     "name": "kern.sweet_gpu_dcvs_boost_ms",
+     "name": "nami.gpu.dcvs_boost_ms",
      "type": "int",
      "min": 0,
      "max": 2000,
@@ -458,7 +458,7 @@
      "id": "ibmax",
      "title": "IBs per submit",
      "kind": "sysctl",
-     "name": "kern.sweet_gpu_ibmax",
+     "name": "nami.gpu.ibmax",
      "type": "int",
      "min": 1,
      "max": 128,
@@ -470,7 +470,7 @@
      "id": "tlb",
      "title": "GPU TLB maintenance",
      "kind": "sysctl",
-     "name": "kern.sweet_gpu_tlb",
+     "name": "nami.gpu.tlb",
      "type": "enum",
      "effect": "live",
      "options": [
@@ -501,7 +501,7 @@
      "id": "wifisig",
      "title": "Wi-Fi signal to wifid (1051)",
      "kind": "sysctl",
-     "name": "kern.sweet_wifi_sig",
+     "name": "nami.net.wifi_sig",
      "type": "bits",
      "default": 35,
      "effect": "live",
@@ -532,7 +532,7 @@
      "id": "usbpoll",
      "title": "USB poll while busy, µs",
      "kind": "sysctl",
-     "name": "kern.sweet_usb_poll_us",
+     "name": "nami.usb.poll_us",
      "type": "int",
      "min": 0,
      "max": 1000,
@@ -544,7 +544,7 @@
      "id": "usbtx",
      "title": "USB frames per bulk IN",
      "kind": "sysctl",
-     "name": "kern.sweet_usb_txbatch",
+     "name": "nami.usb.txbatch",
      "type": "int",
      "min": 0,
      "max": 16,
@@ -555,7 +555,7 @@
      "id": "usbrecover",
      "title": "USB recover (1045)",
      "kind": "sysctl",
-     "name": "kern.sweet_usb_recover",
+     "name": "nami.usb.recover",
      "type": "bool",
      "effect": "live",
      "desc": "Reset endpoints on bus reset/reconfig, plus the stuck watchdog."
@@ -564,7 +564,7 @@
      "id": "ufsguard",
      "title": "UFS write guard (1032)",
      "kind": "sysctl",
-     "name": "kern.sweet_ufs_guard",
+     "name": "nami.ufs.guard",
      "type": "enum",
      "effect": "live",
      "options": [
@@ -586,7 +586,7 @@
      "id": "venus",
      "title": "Venus /dev/pmem window (1057)",
      "kind": "sysctl",
-     "name": "kern.sweet_venus",
+     "name": "nami.debug.venus",
      "type": "enum",
      "effect": "live",
      "options": [
@@ -608,7 +608,7 @@
   },
   {
    "title": "Metal, live (legacy iOS 16 mtl2-live)",
-   "footer": "Legacy SweetMetal2 (sweetmtl=2) only; unused on iOS 27 HakiosMetal (sweetmtl=3). 'Unset' falls back to mtl2-env / built-in default.",
+   "footer": "Legacy SweetMetal2 (sweetmtl=2) only; unused on iOS 27 (NamiMetal). 'Unset' falls back to mtl2-env / built-in default.",
    "knobs": [
     {
      "id": "deadfill",
@@ -996,7 +996,7 @@
      "id": "torch",
      "title": "Torch level",
      "kind": "sysctl",
-     "name": "kern.sweet_torch",
+     "name": "nami.cam.torch",
      "type": "int",
      "min": 0,
      "max": 1000,
@@ -1008,7 +1008,7 @@
      "id": "haptic",
      "title": "Test vibration (ms)",
      "kind": "sysctl",
-     "name": "kern.sweet_haptic",
+     "name": "nami.audio.haptic",
      "type": "int",
      "min": 0,
      "max": 2000,
@@ -1028,7 +1028,7 @@
      "id": "chg",
      "title": "USB charging control (1123)",
      "kind": "sysctl",
-     "name": "kern.sweet_chg",
+     "name": "nami.power.chg",
      "type": "bool",
      "default": 1,
      "effect": "live",
@@ -1038,7 +1038,7 @@
      "id": "chgsdp",
      "title": "USB 3 port (900 mA)",
      "kind": "sysctl",
-     "name": "kern.sweet_chg_sdp_ma",
+     "name": "nami.power.chg_sdp_ma",
      "type": "enum",
      "default": 900,
      "effect": "live",
@@ -1058,19 +1058,19 @@
      "id": "i.chg",
      "title": "Charging control now",
      "kind": "info",
-     "name": "kern.sweet_chg"
+     "name": "nami.power.chg"
     },
     {
      "id": "i.chgsdp",
      "title": "PC-port limit now, mA",
      "kind": "info",
-     "name": "kern.sweet_chg_sdp_ma"
+     "name": "nami.power.chg_sdp_ma"
     }
    ]
   },
   {
    "title": "Metal (hakios-metal)",
-   "footer": "ws-hm-int10 switches in /var/local/hmetal/env (sweetctl writes a new file then renames it; first change backs it up to env.pre-sweetctl). 'Reset/unset' = the build's compiled default. Nothing applies until 'Apply (restart backboardd)'. Test one group at a time.",
+   "footer": "ws-hm-int10 switches in /var/local/hmetal/env (namictl writes a new file then renames it; first change backs it up to env.pre-sweetctl). 'Reset/unset' = the build's compiled default. Nothing applies until 'Apply (restart backboardd)'. Test one group at a time.",
    "knobs": [
     {
      "id": "hm.cull",
@@ -1232,7 +1232,7 @@
      "id": "i.nfc",
      "title": "NFC state",
      "kind": "info",
-     "name": "kern.sweet_nfc_state"
+     "name": "nami.input.nfc_state"
     }
    ]
   },
@@ -1243,79 +1243,79 @@
      "id": "i.fps",
      "title": "Panel frames",
      "kind": "info",
-     "name": "kern.sweet_fb_frames"
+     "name": "nami.display.fb_frames"
     },
     {
      "id": "i.hz",
      "title": "Panel Hz",
      "kind": "info",
-     "name": "kern.sweet_fb_hz"
+     "name": "nami.display.fb_hz"
     },
     {
      "id": "i.gpu",
      "title": "GPU MHz",
      "kind": "info",
-     "name": "kern.sweet_gpu_mhz"
+     "name": "nami.gpu.mhz"
     },
     {
      "id": "i.tmax",
      "title": "Hottest, °C",
      "kind": "info",
-     "name": "kern.sweet_temp_max",
+     "name": "nami.power.temp_max",
      "div": 10
     },
     {
      "id": "i.tprime",
      "title": "CPU7 prime, °C",
      "kind": "info",
-     "name": "kern.sweet_temp_prime",
+     "name": "nami.power.temp_prime",
      "div": 10
     },
     {
      "id": "i.tgold",
      "title": "CPU6 gold, °C",
      "kind": "info",
-     "name": "kern.sweet_temp_gold",
+     "name": "nami.power.temp_gold",
      "div": 10
     },
     {
      "id": "i.tsilver",
      "title": "A55 hottest, °C",
      "kind": "info",
-     "name": "kern.sweet_temp_silver",
+     "name": "nami.power.temp_silver",
      "div": 10
     },
     {
      "id": "i.tgpu",
      "title": "GPU, °C",
      "kind": "info",
-     "name": "kern.sweet_temp_gpu",
+     "name": "nami.power.temp_gpu",
      "div": 10
     },
     {
      "id": "i.tddr",
      "title": "DDR, °C",
      "kind": "info",
-     "name": "kern.sweet_temp_ddr",
+     "name": "nami.power.temp_ddr",
      "div": 10
     },
     {
      "id": "i.rssi",
      "title": "Wi-Fi dBm",
      "kind": "info",
-     "name": "kern.sweet_wifi_live_rssi"
+     "name": "nami.net.wifi_live_rssi"
     },
     {
      "id": "i.ufsh",
      "title": "UFS guard hits",
      "kind": "info",
-     "name": "kern.sweet_ufs_guard_hits"
+     "name": "nami.ufs.guard_hits"
     },
     {
      "id": "i.usbr",
      "title": "USB resets / stuck",
      "kind": "info",
-     "name": "kern.sweet_usb_resets"
+     "name": "nami.usb.resets"
     },
     {
      "id": "i.mem",
@@ -1416,17 +1416,17 @@
    "title": "NFC: Run read-only probe",
    "cmd": [
     "set",
-    "kern.sweet_nfc_probe",
+    "nami.input.nfc_probe",
     "1"
    ],
-   "desc": "kern.sweet_nfc_probe=1. Never after loader mode."
+   "desc": "nami.input.nfc_probe=1. Never after loader mode."
   },
   {
    "id": "chg.dump",
    "title": "Charger: dump registers to klog",
    "cmd": [
     "set",
-    "kern.sweet_chg_dump",
+    "nami.power.chg_dump",
     "1"
    ],
    "desc": "Read-only SMB5 register dump (1123)."

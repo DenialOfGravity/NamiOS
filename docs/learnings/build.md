@@ -18,3 +18,19 @@ Evidence: builds/xnu/task_KRN-05-83b5daba0c/tail.txt (sed: can't read sweet_{tas
 ### L4 · 2026-12-23 07:58 · GPU-32/claude · r27-gpu32-3 (AF98B793) · observed
 Incremental xnu builds ignore a change of config/MASTER.arm64.sweet.MacOSX: the build reports ok but links objects compiled with the old options, or a mix that fails at link. A config change needs a clean build (XNU_CLEAN=1 in the systemd user environment before pa27 build, unset after).
 Evidence: GPU-32: first lean build still called recount_enter_user; clean build dropped it and shrank the kernel 22.7 -> 20.5 MB
+
+### L5 · 2026-12-26 16:47 · SYS-10/antigravity · r27-sys10-1 (5BE4EE67) · observed
+xnu/src/bsd/sweet_hfs (options SWEET_HFS, 78 files) is unused on iOS 27.3 APFS roots and can be omitted cleanly via XNU_CLEAN=1 (build L4); removing it shrinks kernel.development.sweet.gz from 7.2 MB to 7.0 MB and brings bsd/conf/files from 128 down to 88 modified lines under xnu-diff-audit.py.
+Evidence: task/SYS-10 62dc04f9; builds/xnu/task_SYS-10-3a8bcb725c booted verified as r27-sys10-1 (5BE4EE67, APFS root, panic 0, CRASH 0)
+
+### L6 · 2026-12-26 17:00 · SYS-10/antigravity · r27-sys10-2 (CBA65576) · observed
+options CONFIG_NAMI_BRINGUP_DEBUG (enabled in BSD_DEV/BSD_DEBUG, off in BSD_RELEASE) gates the bring-up debug servers sweet_files.c, sweet_poke.c, and sweet_pmem.c; sweet_mem.c must stay standard because it provides live GPU/IOSurface coherency switches (kern.sweet_surf_coh, sweet_ui90_on), not debug tools. Also pexpert/pexpert/arm64/nami_board_gen.h wraps C-only string and ULL macros in #ifndef ASSEMBLER because SWEET.h is included from assembly.
+Evidence: task/SYS-10 4c55fdf5; XNU_CLEAN=1 build builds/xnu/task_SYS-10-4c55fdf5d1 ok in 145s; xnu-diff-audit.py --check PASS
+
+### L7 · 2026-12-26 17:14 · SYS-10/antigravity · r27-sys10-3 (AE0905D9) · observed
+MACHINE_CONFIG=NAMI (MASTER.arm64.nami.MacOSX, pexpert/arm64/NAMI.h, output kernel.<cfg>.nami) defines -DARM64_BOARD_CONFIG_NAMI -DARM64_BOARD_CONFIG_SWEET -DCONFIG_NAMI=1 in makedefs/MakeInc.def; libkern/conf/Makefile.template also checks CURRENT_MACHINE_CONFIG for BearSSL include paths. Custom XNU drivers now live under bsd/dev/nami/{core,qcom,periph}/, osfmk/platform/nami/, and iokit/Kernel/arm/nami/ with shared -I paths in {bsd,iokit,osfmk}/conf/Makefile.template.
+Evidence: task/SYS-10 aa309d04..e7d1af8f; builds/xnu/task_SYS-10-e7d1af8f27/kernel.development.nami.gz (ISA check ok) booted verified as r27-sys10-3 (AE0905D9, panic 0, CRASH 0, minimal 8-flag cmdline); xnu-diff-audit.py --check PASS
+
+### L8 · 2026-12-26 18:58 · SYS-10/claude · r27-sys10-7 (94AF8382) · observed
+build.sh ios27-userland needs two things outside the repo or it fails after compiling: the stock launchd.plist from a mounted 24C69 system DMG (apfs-fuse ~/redfin27-work/pwr25-sys/141-81209-101.dmg ~/redfin27-work/mnt-sys, gone after a WSL restart) and six pinned bootstrap binaries under IOS27_BOOTSTRAP_HOME. The same pinned files are in var/local/bin of any earlier builds/ios27-userland/*/ whose build was ok, laid out by the ORIGIN column of ios27-bootstrap.sha256.
+Evidence: SYS-10 2026-12-26: builds a6faa2327c FAILED twice (no stock launchd.plist, missing pinned dash), then ok with copies from task_SYS-04-a52fbe4bfd

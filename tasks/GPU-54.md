@@ -13,22 +13,22 @@
 | Related | `docs/gpu-driver-audit-2026-12.md`, `GPU-48`, `GPU-43`, `GPU-44`, `SYS-04` |
 | Learnings | `hmetal`, `surface`, `perf`, `power`, `camera`, `stability` |
 | Visual check | yes (UBWC-off `pa27 shot --panel` for cross-process compositor handoff and Camera/CoreImage output; restore UBWC afterward) |
-| Kernel changes | commits on `task/GPU-54` in `xnu/src` (`bsd/dev/sweet_gpu.c`, `bsd/dev/sweet_a6xx.c`, `bsd/dev/sweet_thermal.c`, `iokit/Kernel/arm/SweetAccelerator.cpp`, `SweetGPUABI.h`, `SweetSurface.cpp`, `SweetSurfaceCoh.cpp`) plus `phone/hmetal/` |
+| Kernel changes | commits on `task/GPU-54` in `xnu/src` (`bsd/dev/nami/qcom/sweet_gpu.c`, `bsd/dev/nami/qcom/sweet_a6xx.c`, `bsd/dev/nami/qcom/sweet_thermal.c`, `iokit/Kernel/arm/nami/SweetAccelerator.cpp`, `SweetGPUABI.h`, `SweetSurface.cpp`, `SweetSurfaceCoh.cpp`) plus `metal/` |
 
 ## Problem
 
 Six kernel-level GPU scheduling, cross-process sync, memory-reclaim, thermal/bus, and process-allowlist gaps separate Pixel 5 from Apple's `IOGPUFamily` / `AGX` architecture (`docs/gpu-driver-audit-2026-12.md`):
 
 1. **Per-queue GPU priority ignored (`G4.1` / `Perf #11`):**
-   - `phone/hmetal/bench/plugin/HMPluginCommandBuffer.m:336-365` stores `setGPUPriority:` / `setBackgroundGPUPriority:` in ObjC ivars only; `SweetAccelerator.cpp:1428-1432` (`CreateQueue`) always returns `1`; `sweet_gpu.c:3939, 4101` routes only `backboardd` to Ring 0 and lumps foreground apps (`Maps`/`Safari`/`SpringBoard`) together with background posters/widgets/ML daemons on Ring 1, even though Adreno 620 CP supports 4 hardware priority rings.
+   - `metal/plugin/HMPluginCommandBuffer.m:336-365` stores `setGPUPriority:` / `setBackgroundGPUPriority:` in ObjC ivars only; `SweetAccelerator.cpp:1428-1432` (`CreateQueue`) always returns `1`; `sweet_gpu.c:3939, 4101` routes only `backboardd` to Ring 0 and lumps foreground apps (`Maps`/`Safari`/`SpringBoard`) together with background posters/widgets/ML daemons on Ring 1, even though Adreno 620 CP supports 4 hardware priority rings.
 2. **Cross-process `MTLSharedEvent` & `IOSurfaceSharedEvent` GPU sync missing (`G1.4`):**
-   - `HMPluginResources.m:53-155` and `HMPluginDevice.m:3139-3144` implement `HakiosMetalEvent` purely with in-process `NSCondition` CPU wait/signal; `newSharedEventHandle` returns `nil`, and `newSharedEventWithHandle:` / `WithMachPort:` / `WithOptions:` are missing. Kernel `SweetSurface.cpp:89-98, 1282-1476` already has `SweetSharedEvent` plumbing, unbridged to GPU rings.
+   - `HMPluginResources.m:53-155` and `HMPluginDevice.m:3139-3144` implement `NamiMetalEvent` purely with in-process `NSCondition` CPU wait/signal; `newSharedEventHandle` returns `nil`, and `newSharedEventWithHandle:` / `WithMachPort:` / `WithOptions:` are missing. Kernel `SweetSurface.cpp:89-98, 1282-1476` already has `NamiSharedEvent` plumbing, unbridged to GPU rings.
 3. **No kernel-side idle GPU memory unwiring / reclaim (`G4.2`):**
    - `SweetAccelerator.cpp:945-1055`, `HMPluginDevice.m:657-695`: BOs stay wired in SMMU + GPU pool until `BoFree` or userland's 5s `HM_PURGE` timer, which cannot run in suspended apps or throttled background daemons (`mediaanalysisd`, `photoanalysisd`, `WebKit.GPU`).
 4. **No per-PID GPU restart / hang isolation accounting (`G4.3`):**
    - `SweetAccelerator.cpp:1382-1388`, `sweet_gpu.c:4227-4252`: only a global `gpu.recoveries` counter exists; misbehaving apps/WebGL pages repeatedly hanging Ring 1 are not blamed or throttled per PID (unlike Apple `IOGPUFamily`'s per-app restart tracking).
 5. **L3/DDR bus voting, CLPC GPU reporting, and thermal policy blind spot (`G4.4`, `Perf #13`):**
-   - L3 frequency stays fixed (1209.6/1516.8 MHz) while CA/`SpringBoard` are L3-latency bound at 0.3–0.67 IPC (`perf` L51); `gpu_bus_vote_level` (`sweet_gpu.c:372-406`) pins DDR high whenever display is on; `sweet_gpu.c:870-1040` does not report GPU deadlines to `CLPC` (`IOPerfControlClient`); `xnu/src/bsd/dev/sweet_thermal.c:258-296` leaves `sweettcap` bit 1 (GPU thermal cap) OFF (`ts_tcap = 1`) and omits `t_gpu` from `hot = max(t_gold, t_prime, t_cpuss, t_camera)` while throttling Gold/Prime CPU early at 75/80 C.
+   - L3 frequency stays fixed (1209.6/1516.8 MHz) while CA/`SpringBoard` are L3-latency bound at 0.3–0.67 IPC (`perf` L51); `gpu_bus_vote_level` (`sweet_gpu.c:372-406`) pins DDR high whenever display is on; `sweet_gpu.c:870-1040` does not report GPU deadlines to `CLPC` (`IOPerfControlClient`); `xnu/src/bsd/dev/nami/qcom/sweet_thermal.c:258-296` leaves `sweettcap` bit 1 (GPU thermal cap) OFF (`ts_tcap = 1`) and omits `t_gpu` from `hot = max(t_gold, t_prime, t_cpuss, t_camera)` while throttling Gold/Prime CPU early at 75/80 C.
 6. **`HM_SHOWN` excludes `Camera`, `cameracaptured`, `chronod`, `routined` (`G1.3`):**
    - `HMPluginDevice.m:317-379` returns `nil` device for these processes (`chronod` 98 MB jetsam, `routined` 40 MB jetsam, `Camera`/`cameracaptured` untested), causing CoreImage to produce black images silently (`hmetal` L80).
 
@@ -40,12 +40,12 @@ Bring kernel GPU scheduling, cross-process event synchronization, idle memory re
 
 1. **4-ring per-queue GPU priority (`G4.1` / `Perf #11`):**
    - Pass queue priority in `NativeAdrenoAbiSubmit` / `CreateQueue` (`SweetGPUABI.h`, `SweetAccelerator.cpp:1428-1432`, `HMPluginCommandBuffer.m:336-365`).
-   - Enable all 4 Adreno 620 hardware priority rings in `sweet_a6xx.c` / `sweet_gpu.c:3939, 4101` (Ring 0 `backboardd`, Ring 1 foreground app / `SpringBoard` / high-priority, Ring 2 normal/app-default, Ring 3 background/poster/widget/snapshot) behind a `kern.sweet_*` switch for A/B.
+   - Enable all 4 Adreno 620 hardware priority rings in `sweet_a6xx.c` / `sweet_gpu.c:3939, 4101` (Ring 0 `backboardd`, Ring 1 foreground app / `SpringBoard` / high-priority, Ring 2 normal/app-default, Ring 3 background/poster/widget/snapshot) behind a `nami.*` switch for A/B.
    - Extend fence encoding (`ring` bits) and `SweetSurfaceCoh` / `SweetM2Scaler` `cohWriteFence[]` / `gpuWriteFence[]` arrays from 2 rings to 4 rings!
-2. **Cross-process `MTLSharedEvent` <-> `SweetSharedEvent` GPU sync (`G1.4`):**
-   - Implement `newSharedEventHandle`, `newSharedEventWithHandle:`, `newSharedEventWithMachPort:`, and `IOSurfaceSharedEvent` interop in `HMPluginResources.m` / `HMPluginDevice.m`, backed by kernel `SweetSharedEvent` and GPU-ring wait/signal fences in `SweetAccelerator`.
+2. **Cross-process `MTLSharedEvent` <-> `NamiSharedEvent` GPU sync (`G1.4`):**
+   - Implement `newSharedEventHandle`, `newSharedEventWithHandle:`, `newSharedEventWithMachPort:`, and `IOSurfaceSharedEvent` interop in `HMPluginResources.m` / `HMPluginDevice.m`, backed by kernel `NamiSharedEvent` and GPU-ring wait/signal fences in `NamiAccelerator`.
 3. **Idle BO reclaim & per-PID hang tracking (`G4.2`, `G4.3`):**
-   - Add purgeable/evictable BO state + idle reclaim sweep in `SweetAccelerator` under pool pressure (unmapping SMMU & freeing pages cleanly, failing or re-backing cleanly on next use).
+   - Add purgeable/evictable BO state + idle reclaim sweep in `NamiAccelerator` under pool pressure (unmapping SMMU & freeing pages cleanly, failing or re-backing cleanly on next use).
    - Track per-PID GPU hang/fault attribution on non-Ring-0 timeouts in `sweet_gpu.c:4227-4252`, exposing counts via sysctl and throttling repeat offenders.
 4. **L3 boost prototype, CLPC hints, and thermal policy balance (`G4.4`, `Perf #13`):**
    - Prototype dynamic L3 boost during active UI/render bursts (`perf` L51) and measure `transition-bench.py` / `realuse-bench.py` + power/temperature A/B.

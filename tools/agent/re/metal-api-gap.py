@@ -1,35 +1,35 @@
 #!/usr/bin/env python3
-"""Metal selectors Apple's driver has and HakiosMetal does not, with who calls them on iOS 27.3.
+"""Metal selectors Apple's driver has and NamiMetal does not, with who calls them on iOS 27.3.
 
 Reads the saved decompiles (~/redfin27-work/re/NAME/{index.tsv,NAME-all.c}, made by its scripts/sweep.sh and
-symbolicate.py) and phone/hmetal/bench/plugin/*.m. For each driver class it prints the selectors that Apple's class
+symbolicate.py) and metal/plugin/*.m. For each driver class it prints the selectors that Apple's class
 (AGX + IOGPU) or Metal's debug wrapper has and ours lacks: what answers instead (the size of _MTL*'s own method, or
 nothing) and the frameworks that send it. A selector name is all that is matched: a caller may mean another class.
 """
 import collections, glob, os, re, sys
 RE = os.path.expanduser('~/redfin27-work/re')
 HERE = os.path.dirname(os.path.abspath(__file__))
-PLUG = os.path.join(HERE, '../../../phone/hmetal/bench/plugin')
+PLUG = os.path.join(HERE, '../../../metal/plugin')
 USERS = ['quartzcore', 'renderbox', 'coreimage', 'vfx', 'corere', 'realitycorerenderer', 'scenekit', 'spritekit',
          'metalfx', 'metalkit', 'mpscore', 'mpsneuralnetwork', 'webgpu', 'libangle', 'applemetalglrenderer', 'shadergraph',
          'mtl3on4', 'shellscenekit']
 # ours: (Apple's classes, Metal's base classes, Metal's wrapper)
 MAP = {
- 'HakiosMetalDevice': (['AGXA13FamilyDevice', 'IOGPUMetalDevice'], ['_MTLDevice'], 'MTLToolsDevice'),
- 'HakiosMetalCommandQueue': (['AGXA13FamilyCommandQueue', 'IOGPUMetalCommandQueue'], ['_MTLCommandQueue'], 'MTLToolsCommandQueue'),
- 'HakiosMetalCommandBuffer': (['AGXA13FamilyCommandBuffer', 'IOGPUMetalCommandBuffer'], ['_MTLCommandBuffer'], 'MTLToolsCommandBuffer'),
- 'HakiosMetalRenderCommandEncoder': (['AGXA13FamilyRenderContext', 'IOGPUMetalRenderCommandEncoder', 'IOGPUMetalCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsRenderCommandEncoder'),
- 'HakiosMetalComputeCommandEncoder': (['AGXA13FamilyComputeContext', 'IOGPUMetalComputeCommandEncoder', 'IOGPUMetalCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsComputeCommandEncoder'),
- 'HakiosMetalBlitCommandEncoder': (['AGXA13FamilyBlitContext', 'IOGPUMetalBlitCommandEncoder', 'IOGPUMetalCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsBlitCommandEncoder'),
- 'HakiosMetalParallelRenderCommandEncoder': (['AGXA13FamilyThreadedRenderPass', 'IOGPUMetalParallelRenderCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsParallelRenderCommandEncoder'),
- 'HakiosMetalBuffer': (['AGXA13FamilyBuffer', 'AGXBuffer', 'IOGPUMetalBuffer', 'IOGPUMetalResource'], ['_MTLResource'], 'MTLToolsBuffer'),
- 'HakiosMetalTexture': (['AGXA13FamilyTexture', 'AGXTexture', 'IOGPUMetalTexture', 'IOGPUMetalResource'], ['_MTLTexture', '_MTLResource'], 'MTLToolsTexture'),
- 'HakiosMetalHeap': (['AGXA13FamilyHeap', 'IOGPUMetalHeap'], [], 'MTLToolsHeap'),
- 'HakiosMetalArgumentEncoder': (['AGXA13FamilyIndirectArgumentEncoder', 'IOGPUMetalIndirectArgumentEncoder'], [], 'MTLToolsArgumentEncoder'),
- 'HakiosMetalRenderPipelineState': (['AGXA13FamilyRenderPipeline'], ['_MTLRenderPipelineState'], 'MTLToolsRenderPipelineState'),
- 'HakiosMetalComputePipelineState': (['AGXA13FamilyComputePipeline'], ['_MTLComputePipelineState'], 'MTLToolsComputePipelineState'),
- 'HakiosMetalSamplerState': (['AGXA13FamilySampler'], ['_MTLSamplerState'], 'MTLToolsSamplerState'),
- 'HakiosMetalEvent': (['IOGPUMTLEvent', '_IOGPUMetalMTLEvent'], ['_MTLSharedEvent'], 'MTLToolsSharedEvent'),
+ 'NamiMetalDevice': (['AGXA13FamilyDevice', 'IOGPUMetalDevice'], ['_MTLDevice'], 'MTLToolsDevice'),
+ 'NamiMetalCommandQueue': (['AGXA13FamilyCommandQueue', 'IOGPUMetalCommandQueue'], ['_MTLCommandQueue'], 'MTLToolsCommandQueue'),
+ 'NamiMetalCommandBuffer': (['AGXA13FamilyCommandBuffer', 'IOGPUMetalCommandBuffer'], ['_MTLCommandBuffer'], 'MTLToolsCommandBuffer'),
+ 'NamiMetalRenderCommandEncoder': (['AGXA13FamilyRenderContext', 'IOGPUMetalRenderCommandEncoder', 'IOGPUMetalCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsRenderCommandEncoder'),
+ 'NamiMetalComputeCommandEncoder': (['AGXA13FamilyComputeContext', 'IOGPUMetalComputeCommandEncoder', 'IOGPUMetalCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsComputeCommandEncoder'),
+ 'NamiMetalBlitCommandEncoder': (['AGXA13FamilyBlitContext', 'IOGPUMetalBlitCommandEncoder', 'IOGPUMetalCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsBlitCommandEncoder'),
+ 'NamiMetalParallelRenderCommandEncoder': (['AGXA13FamilyThreadedRenderPass', 'IOGPUMetalParallelRenderCommandEncoder'], ['_MTLCommandEncoder'], 'MTLToolsParallelRenderCommandEncoder'),
+ 'NamiMetalBuffer': (['AGXA13FamilyBuffer', 'AGXBuffer', 'IOGPUMetalBuffer', 'IOGPUMetalResource'], ['_MTLResource'], 'MTLToolsBuffer'),
+ 'NamiMetalTexture': (['AGXA13FamilyTexture', 'AGXTexture', 'IOGPUMetalTexture', 'IOGPUMetalResource'], ['_MTLTexture', '_MTLResource'], 'MTLToolsTexture'),
+ 'NamiMetalHeap': (['AGXA13FamilyHeap', 'IOGPUMetalHeap'], [], 'MTLToolsHeap'),
+ 'NamiMetalArgumentEncoder': (['AGXA13FamilyIndirectArgumentEncoder', 'IOGPUMetalIndirectArgumentEncoder'], [], 'MTLToolsArgumentEncoder'),
+ 'NamiMetalRenderPipelineState': (['AGXA13FamilyRenderPipeline'], ['_MTLRenderPipelineState'], 'MTLToolsRenderPipelineState'),
+ 'NamiMetalComputePipelineState': (['AGXA13FamilyComputePipeline'], ['_MTLComputePipelineState'], 'MTLToolsComputePipelineState'),
+ 'NamiMetalSamplerState': (['AGXA13FamilySampler'], ['_MTLSamplerState'], 'MTLToolsSamplerState'),
+ 'NamiMetalEvent': (['IOGPUMTLEvent', '_IOGPUMetalMTLEvent'], ['_MTLSharedEvent'], 'MTLToolsSharedEvent'),
 }
 meth = collections.defaultdict(dict)      # class -> selector -> lines of its decompiled body
 for lib in ('metal', 'iogpu', 'agxmetala13', 'metaltools'):

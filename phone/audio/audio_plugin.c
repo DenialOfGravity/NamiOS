@@ -63,7 +63,7 @@
  *      experiment: today's speaker port comes from "Speaker", and two of them may upset VirtualAudio)
  * What VirtualAudio does with the mutes is how it picks the port: the receiver unmuted = Receiver, the receiver muted
  * (or element 4 unmuted) = Speaker. Each change goes to the kernel (ioctl REDWOOD_AUDIO_SET_CALL_ROUTE, xnu 1086:
- * kern.sweet_voice_route), which moves a running call between the earpiece and speaker amplifiers. Logged by the
+ * nami.audio.voice_route), which moves a running call between the earpiece and speaker amplifiers. Logged by the
  * kernel as "SWEET VOICE: iOS route: Receiver|Speaker".
  *   3  as 1 (no element 4), and a fifth device, "Baseband Voice" (experiment S1a, research/cc/BBA-design-study.md):
  *      VirtualAudio's call routing (RoutingHandler_Call_GenericConfig2) looks up the device with that UID first and gives
@@ -73,7 +73,7 @@
  *      8000 or 16000 Hz, the system clock (the same as the other devices' clocks), and a clock source control with the one
  *      item 'bb2w' ("Baseband"), which VirtualAudio selects when it is there. Call audio stays in the DSP (xnu 1065/1086);
  *      the stub only lets iOS build the call route. Its I/O, its rate/format/clock-source changes and the mutes are logged.
- *   4  as 3, but "Baseband Voice" carries the call (BBA stage 4; kernel: kern.sweet_voice_proxy 2, xnu 1091 + 1095, and the
+ *   4  as 3, but "Baseband Voice" carries the call (BBA stage 4; kernel: nami.audio.voice_proxy 2, xnu 1091 + 1095, and the
  *      IOService "Baseband Voice" of 1092 so that BasebandVoice.driver stands down). While its I/O runs it holds
  *      /dev/redwood-voice: the downlink (10 ms frames of S16 mono that the kernel takes from AFE RT proxy port 0x2000 once
  *      per 10 ms of the AP clock) goes through a small FIFO into the input stream; what iOS writes on the output stream
@@ -294,7 +294,7 @@ static Boolean bb_first_read, bb_first_write;
 static UInt64 bb_starts;
 
 /*
- * Stage 4 (flags 4, 5): /dev/redwood-voice (xnu 1091, bsd/dev/sweet_voicedev.c; a copy of its interface, which must
+ * Stage 4 (flags 4, 5): /dev/redwood-voice (xnu 1091, bsd/dev/nami/core/sweet_voicedev.c; a copy of its interface, which must
  * stay byte for byte the same). One opener at a time; node uid/gid 501 mode 0660 (mediaserverd runs as mobile; root
  * may open it too). read(): whole 10 ms frames only (a buffer under one frame: EINVAL), O_NONBLOCK: EAGAIN when none,
  * 0 without a call. write(): any even count, never blocks (over 200 ms queued: dropped by the kernel).
@@ -562,9 +562,9 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	{
 		int ioa2 = 0;
 		size_t ioa2_sz = sizeof(ioa2);
-		if (sysctlbyname("kern.sweet_ioaudio2", &ioa2, &ioa2_sz, NULL, 0) == 0 && ioa2 != 0) {
+		if (sysctlbyname("nami.audio.ioaudio2", &ioa2, &ioa2_sz, NULL, 0) == 0 && ioa2 != 0) {
 			devices_present = 0;
-			say("redwood: audio: standing down (kern.sweet_ioaudio2=1: native kernel IOAudio2Device active)\n");
+			say("redwood: audio: standing down (nami.audio.ioaudio2=1: native kernel IOAudio2Device active)\n");
 			return 0;
 		}
 	}
@@ -1814,7 +1814,7 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 /*
  * What iOS plays on the actuator -- the haptics: the system's feedbacks and the ringer's vibration,
  * CoreHaptics' patterns, UIKit's feedbacks, as waveforms of one channel -- goes to the kernel's motor
- * driver (/dev/redwood-haptic, bsd/dev/sweet_audio.c, xnu 0914), which turns each write's peak into a
+ * driver (/dev/redwood-haptic, bsd/dev/nami/core/sweet_audio.c, xnu 0914), which turns each write's peak into a
  * DRV2624 drive level. (iOS plays on this device at all only because the device tree says the phone's
  * haptics are "closed-loop": see mkadt.py.)
  *

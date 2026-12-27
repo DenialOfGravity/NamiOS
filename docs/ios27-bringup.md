@@ -36,15 +36,15 @@
    - Extra syscalls/VFS/Mach: `dup3`, `aio_readv`/`aio_writev` (`ENOTSUP`), `security.mac.lockdown_mode_state_public`,
      `ATTR_CMN_FULLPATH` valid on all volumes, `libxpc` sandbox filter "nothing to check", `exclaves-enabled=0`.
 
-3. **Graphics (`HakiosMetal` + Liquid Glass):**
+3. **Graphics (`NamiMetal` + Liquid Glass):**
    - `QuartzCore.framework/default.metallib` is an 8.71 MB Mach-O FAT (`0xcafebabe`) containing an AIR 2.9 slice
-     (`CPU 0x01000017`). Unwrap the FAT slice, keep `HakiosMetal` on Mesa 25.0.7 with synced MIT AIR 2.9 frontend
+     (`CPU 0x01000017`). Unwrap the FAT slice, keep `NamiMetal` on Mesa 25.0.7 with synced MIT AIR 2.9 frontend
      (matching HakiOS production `graphics/arcturus`; Mesa 26.2.5 was an abandoned Gallium prototype), and do not
      advertise `MTLGPUFamilyApple4+` tile shading so CoreAnimation uses render-pass blurs instead of `air.imageblock`.
 
 4. **IOKit & Daemon Updates:**
-   - `SweetFramebuffer`: `SwapEnd` struct `0x830` (`+0x88` shift on iOS 27.3 `24C69`, vs `+0x48` on Darwin 26 `0x6e0`).
-   - `SweetSurface`: state page `+0x18` use-count atomics (`u32[2]`).
+   - `SweetFramebuffer.cpp`: `SwapEnd` struct `0x830` (`+0x88` shift on iOS 27.3 `24C69`, vs `+0x48` on Darwin 26 `0x6e0`).
+   - `SweetSurface.cpp`: state page `+0x18` use-count atomics (`u32[2]`).
    - `SweetACM` / `SweetKeyStore`: AES-256-GCM / HKDF-SHA256 unwrap for `ACMEncryptDataEx` mode 2.
    - `redwood_apple80211`: 5528 B scan / 656 B assoc (`u32` auth pair) / 540 B `ASSOC_DONE`.
    - `mediaserverd` is split into `audiomxd`, `cameracaptured`, `mediaplaybackd`, `applecamerad`.
@@ -54,7 +54,7 @@
 
 Audited directly against `kernelcache.release.iPhone12,3_5` (`xnu-13432.62.1~10/RELEASE_ARM64_T8030`) and cross-checked with `hakios-xnu-kernel` and `relish-xnu-sm8150` (both of which also run `xnu-12377.121.6` + `libpthread-514.100.2`):
 
-| Area | `xnu-12377.121.6` | `xnu-13432.62.1` (iOS 27.3) | Status on `ios27-redfin` |
+| Area | `xnu-12377.121.6` | `xnu-13432.62.1` (iOS 27.3) | Status in NamiOS |
 |---|---|---|---|
 | `EVFILT_WORKLOOP` (`kern_event.c`, `event_private.h`, `eventvar.h`) | `NOTE_WL_UPDATES_MASK = 0x1f0`, no `0x200` | Adds `NOTE_WL_DISCOVER_HINT` (`0x200`, `NOTE_WL_UPDATES_MASK = 0x3f0`) + `kqwl_owner_hint` bit (`+0xde` bit 0): `FILT_WLTOUCH` returns `-2` (no-op); `FILT_WLATTACH` sets `kqwl_owner` + `kqwl_owner_hint=true` only when unowned & no bound servicer, drops knote (`knote_set_error(kn, 0)`); cleared on `NOTE_WL_THREAD_REQUEST` without `DISCOVER_OWNER`, confirmed by plain `DISCOVER_OWNER`. | **Implemented** (`KRN-06`, matching `xnu-13432.62.1` & HakiOS). Live `r27-121` counter showed only `locationd` hits `0x200` (`touch=1`, 0 in `SpringBoard`/`backboardd`/`CommCenter`). |
 | `work_interval_ctl` (`sys_work_interval.c`, `work_interval.c`) | Ops `2..5, 9..11`; ops `6..8` return `ENOTSUP` | Adds ops `6, 7, 8` (`START`/`UPDATE`/`FINISH`, `0x60`-byte struct, token at `+8`; op 6 zeroes `+8` and copies out with no perf controller, ops 7/8 return `0` when `+8 == 0`). | **Implemented** (`KRN-06`) for `WORK_INTERVAL_TYPE_COREAUDIO` threads (stops 50/s `ENOTSUP` errors from `audiomxd`). |

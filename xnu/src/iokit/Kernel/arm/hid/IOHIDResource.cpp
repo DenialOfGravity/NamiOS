@@ -14,6 +14,7 @@
 #include <libkern/OSAtomic.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
+#include "nami_sysctl.h"
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 
@@ -54,7 +55,7 @@ sysctl_hid_resource_stats SYSCTL_HANDLER_ARGS
 	    (long long)gHidResStats.req_done);
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_kern, OID_AUTO, sweet_hid_resource_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+SYSCTL_PROC(_nami_input, OID_AUTO, hid_resource_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_hid_resource_stats, "A", "NET-07: IOHIDResource / IOHIDUserDevice counters");
 }
 
@@ -1175,15 +1176,18 @@ IOHIDResourceUserClient::start(IOService *provider)
 void
 IOHIDResourceUserClient::terminateOwnedDevice(void)
 {
-	IOLockLock(_reqLock);
-	if (_reqPending) {
-		_reqStatus = kIOReturnAborted;
-		_reqDone = true;
-		thread_wakeup(&_reqDone);
+	IOHIDUserDevice *dev = NULL;
+	if (_reqLock) {
+		IOLockLock(_reqLock);
+		if (_reqPending) {
+			_reqStatus = kIOReturnAborted;
+			_reqDone = true;
+			thread_wakeup(&_reqDone);
+		}
+		dev = _device;
+		_device = NULL;
+		IOLockUnlock(_reqLock);
 	}
-	IOHIDUserDevice *dev = _device;
-	_device = NULL;
-	IOLockUnlock(_reqLock);
 
 	if (dev) {
 		dev->detachUserClient();
@@ -1199,9 +1203,20 @@ IOHIDResourceUserClient::stop(IOService *provider)
 	if (_workLoop && _gate) {
 		_workLoop->removeEventSource(_gate);
 	}
-	if (_notifyPort != MACH_PORT_NULL) {
-		releaseNotificationPort(_notifyPort);
-		_notifyPort = MACH_PORT_NULL;
+	mach_port_t oldPort = MACH_PORT_NULL;
+	if (_reqLock) {
+		IOLockLock(_reqLock);
+	}
+	if (_queue) {
+		_queue->setNotificationPort(MACH_PORT_NULL);
+	}
+	oldPort = _notifyPort;
+	_notifyPort = MACH_PORT_NULL;
+	if (_reqLock) {
+		IOLockUnlock(_reqLock);
+	}
+	if (oldPort != MACH_PORT_NULL) {
+		releaseNotificationPort(oldPort);
 	}
 	super::stop(provider);
 }
@@ -1223,7 +1238,15 @@ IOHIDResourceUserClient::free(void)
 IOService *
 IOHIDResourceUserClient::getService(void)
 {
-	return _device ? (IOService *)_device : (IOService *)_owner;
+	IOService *svc = (IOService *)_owner;
+	if (_reqLock) {
+		IOLockLock(_reqLock);
+		if (_device) {
+			svc = (IOService *)_device;
+		}
+		IOLockUnlock(_reqLock);
+	}
+	return svc;
 }
 
 IOReturn
@@ -1239,18 +1262,40 @@ IOHIDResourceUserClient::clientClose(void)
 IOReturn
 IOHIDResourceUserClient::setProperties(OSObject *properties)
 {
-	return _device ? _device->setProperties(properties) : kIOReturnNotReady;
+	IOHIDUserDevice *dev = NULL;
+	if (_reqLock) {
+		IOLockLock(_reqLock);
+		dev = _device;
+		if (dev) {
+			dev->retain();
+		}
+		IOLockUnlock(_reqLock);
+	}
+	if (!dev) {
+		return kIOReturnNotReady;
+	}
+	IOReturn ret = dev->setProperties(properties);
+	dev->release();
+	return ret;
 }
 
 IOReturn
 IOHIDResourceUserClient::registerNotificationPort(mach_port_t port, UInt32 type __unused, UInt32 refCon __unused)
 {
-	if (_notifyPort != MACH_PORT_NULL) {
-		releaseNotificationPort(_notifyPort);
+	mach_port_t old = MACH_PORT_NULL;
+	if (_reqLock) {
+		IOLockLock(_reqLock);
 	}
+	old = _notifyPort;
 	_notifyPort = port;
 	if (_queue) {
 		_queue->setNotificationPort(port);
+	}
+	if (_reqLock) {
+		IOLockUnlock(_reqLock);
+	}
+	if (old != MACH_PORT_NULL) {
+		releaseNotificationPort(old);
 	}
 	return kIOReturnSuccess;
 }
@@ -1261,11 +1306,11 @@ IOHIDResourceUserClient::clientMemoryForType(UInt32 type __unused, IOOptionBits 
 	if (!_queue) {
 		return kIOReturnNoMemory;
 	}
+	/* IOSharedDataQueue::getMemoryDescriptor() already returns +1 retained. */
 	IOMemoryDescriptor *md = _queue->getMemoryDescriptor();
 	if (!md) {
 		return kIOReturnNoMemory;
 	}
-	md->retain();
 	*options = 0;
 	*memory = md;
 	return kIOReturnSuccess;
@@ -1287,10 +1332,13 @@ IOReturn
 IOHIDResourceUserClient::_createDevice(IOHIDResourceUserClient *target, void *ref __unused,
     IOExternalMethodArguments *args)
 {
-	if (!target || !target->_owner || !args->structureInput || args->structureInputSize == 0) {
+	if (!target || !target->_owner || !target->_reqLock || !args->structureInput || args->structureInputSize == 0) {
 		return kIOReturnBadArgument;
 	}
-	if (target->_device != NULL) {
+	IOLockLock(target->_reqLock);
+	bool already = (target->_device != NULL);
+	IOLockUnlock(target->_reqLock);
+	if (already) {
 		return kIOReturnExclusiveAccess;
 	}
 
@@ -1325,6 +1373,13 @@ IOHIDResourceUserClient::_createDevice(IOHIDResourceUserClient *target, void *re
 	}
 
 	IOLockLock(target->_reqLock);
+	if (target->_device != NULL) {
+		IOLockUnlock(target->_reqLock);
+		dev->detachUserClient();
+		dev->terminate(kIOServiceRequired);
+		dev->release();
+		return kIOReturnExclusiveAccess;
+	}
 	target->_device = dev; /* holds 1 ref owned by user client */
 	IOLockUnlock(target->_reqLock);
 

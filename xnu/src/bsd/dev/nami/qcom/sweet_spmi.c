@@ -116,13 +116,11 @@ SYSCTL_PROC(_nami_power, OID_AUTO, spmi_lock, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 SYSCTL_UINT(_nami_power, OID_AUTO, spmi_lock_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &sp_bus_waits, 0,
     "1062: SPMI transfers that waited for another driver's");
 
+#include <pexpert/arm64/nami_board.h>
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
-#define SP_CORE_PA 0x0c440000u
-#define SP_OBS_PA  0x0e600000u
-#define SP_CFG_PA  0x0c40a000u
 #define SP_NO_APID 0xffffu
-#define SP_CHNL_PA 0x0c600000u
+static uint64_t sp_obs_pa, sp_chnl_pa;
 
 static vm_offset_t sp_core, sp_obs, sp_cfg;
 static IOLock *sp_lock;
@@ -177,9 +175,18 @@ sweet_spmi_init(void)
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
-	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
-	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
-	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
+	uint64_t core_pa = 0, cfg_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cfg_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_OBS, &sp_obs_pa) ||
+	    !nami_soc_pa(NAMI_PA_SPMI_CHNLS, &sp_chnl_pa)) {
+		printf("SWEET BATTERY: missing spmi board address, skipping\n");
+		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
+		return -1;
+	}
+	sp_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
+	sp_cfg = ml_io_map((vm_offset_t)cfg_pa, 0x1000);
+	sp_obs = ml_io_map((vm_offset_t)sp_obs_pa, 0x10000); /* EE 0, 512 * 0x80 */
 	if (!sp_core || !sp_cfg || !sp_obs) {
 		printf("SWEET BATTERY: SPMI mapping failed\n");
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
@@ -372,7 +379,7 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 	unsigned off = 0x80u * apid;
 	uint32_t cmd = (1u << 27) | ((addr & 0xffu) << 4);
 	int bus = sweet_spmi_bus_lock();        /* 1062 (lock order: sp_lock, then the bus lock) */
-	sweet_mmio_enter("spmi_rd", SP_OBS_PA + off);    /* 1311: command + status poll + data */
+	sweet_mmio_enter("spmi_rd", sp_obs_pa + off);    /* 1311: command + status poll + data */
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(sp_obs + off) = cmd; /* EXT_READL, BC=0 */
 	__asm__ volatile("dsb osh" ::: "memory");
@@ -443,7 +450,7 @@ sp_chnl_va(uint16_t apid)
 	}
 	for (unsigned i = 0; i < sizeof(sp_chnl) / sizeof(sp_chnl[0]); ++i) {
 		if (!sp_chnl[i].va) {
-			sp_chnl[i].va = ml_io_map(SP_CHNL_PA + 0x10000u * apid, 0x1000);
+			sp_chnl[i].va = ml_io_map((vm_offset_t)(sp_chnl_pa + 0x10000ULL * apid), 0x1000);
 			sp_chnl[i].apid = apid;
 			return sp_chnl[i].va;
 		}
@@ -472,7 +479,7 @@ sp_write_byte(unsigned sid, unsigned addr, uint8_t val)
 	uint32_t status = 0;
 	unsigned t;
 	int bus = sweet_spmi_bus_lock();        /* 1062 */
-	sweet_mmio_enter("spmi_wr", (uint64_t)SP_CHNL_PA + 0x10000u * apid);    /* 1311 */
+	sweet_mmio_enter("spmi_wr", sp_chnl_pa + 0x10000ULL * apid);    /* 1311 */
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(ch + 0x10u) = val;                       /* WDATA0 */
 	__asm__ volatile ("dmb oshst" ::: "memory");

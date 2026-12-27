@@ -8,8 +8,11 @@
 
 #include <sys/errno.h>
 #include <sys/proc.h>
+#include <sys/proc_internal.h>
 #include <sys/sysctl.h>
+#include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
+#include <kern/task.h>
 #include <net/dlil.h>
 #include <net/kpi_protocol.h>
 #include <pexpert/pexpert.h>
@@ -310,6 +313,64 @@ nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out)
 	kern_return_t kr = vm_shared_region_start_address(sr, start_out);
 	vm_shared_region_deallocate(sr);
 	return kr;
+}
+
+/*
+ * AMFI/Sandbox/Quarantine MACF policy registration bridge (SYS-33): lets
+ * bsd_init() invoke NamiAMFI (built-in or drop-in NamiAMFI.kext) without
+ * calling a kext/driver symbol by name, and copes cleanly if absent.
+ */
+static void (*g_nami_amfi_policy_init_fn)(void);
+
+void
+nami_amfi_register_policy_init(void (*fn)(void))
+{
+	g_nami_amfi_policy_init_fn = fn;
+}
+
+void
+nami_amfi_policy_init(void)
+{
+	if (g_nami_amfi_policy_init_fn != NULL) {
+		g_nami_amfi_policy_init_fn();
+	} else {
+		printf("NAMI AMFI: no AMFI provider registered; MACF policies skipped\n");
+	}
+}
+
+/*
+ * p_responsible_pid / task_get_audit_token: neither is exported in
+ * xnu/src/config/*.exports; used by NamiAMFI.kext's Quarantine responsibility
+ * attribution handler for tccd.
+ */
+pid_t
+nami_kpi_proc_responsible_pid(proc_t p)
+{
+	return p != NULL ? p->p_responsible_pid : 0;
+}
+
+void
+nami_kpi_task_get_audit_token(task_t task, audit_token_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	if (task == NULL) {
+		memset(out, 0, sizeof(*out));
+		return;
+	}
+	task_get_audit_token(task, out);
+}
+
+/*
+ * cs_blob->csb_ro_addr / csb_entitlements: struct cs_blob is defined in private
+ * ubc_internal.h (requiring CONFIG_MAX_CLUSTERS); NamiAMFI.kext checks whether a
+ * newly added signature blob is writable and lacks parsed entitlements yet.
+ */
+bool
+nami_kpi_csblob_is_writable_unattached(struct cs_blob *blob)
+{
+	return blob != NULL && blob != blob->csb_ro_addr && blob->csb_entitlements == NULL;
 }
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

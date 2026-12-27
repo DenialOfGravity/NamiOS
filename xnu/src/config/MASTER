@@ -118,6 +118,8 @@ options		DEVFS		# devfs support			# <devfs>
 options		SWEET_APFS	# Built-in HakiOS R/W APFS (SWEET)	# <sweet_apfs>
 options		CONFIG_NAMI_BRINGUP_DEBUG # NamiOS bring-up debug servers (files/poke/pmem) # <config_nami_bringup_debug>
 options		CONFIG_NAMI_DRIVERS # NamiOS hardware drivers (qcom/, periph/, iokit/nami/qcom/) # <config_nami_drivers>
+options		CONFIG_NAMI_CORECRYPTO # NamiOS CoreCrypto/PRNG provider (or NamiCoreCrypto.kext) # <config_nami_corecrypto>
+options		CONFIG_NAMI_AMFI # NamiOS AMFI/Sandbox/Entitlements provider (or NamiAMFI.kext) # <config_nami_amfi>
 options		ROUTEFS		# routefs support		# <routefs>
 options		NULLFS		# nullfs support 		# <nullfs>
 options		BINDFS		# bindfs support 		# <bindfs>

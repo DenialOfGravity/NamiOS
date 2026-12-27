@@ -36,16 +36,18 @@
 #if XNU_TARGET_OS_OSX
 #include <sys/sysctl.h>
 #endif
-#include <sys/ubc_internal.h>
 #include <sys/vnode.h>
 #include <security/mac_policy.h>
-#include <sys/proc_internal.h>
 #include <sys/proc_private.h>
 #include <sys/kauth.h>
 #include <kern/task.h>
 #include <bsm/audit.h>
+#include <pexpert/pexpert.h>
+#include "nami_kpi.h"
 
-/* iokit/Kernel/arm/SweetEntitlements.cpp */
+extern const char *cs_identity_get(proc_t);
+
+/* iokit/Kernel/arm/nami/NamiEntitlements.cpp */
 void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
 void *sweet_entitlements_copy_dict(const void *ent);
 bool sweet_entitlements_copy_xml(const void *ent, CS_GenericBlob **out);
@@ -53,7 +55,7 @@ bool sweet_entitlements_bool(const void *ent, const char *name);
 bool sweet_entitlements_string(const void *ent, const char *name, const char *value);
 void *sweet_entitlements_copy_object(const void *ent, const char *name);
 unsigned int sweet_entitlements_count(const void *ent);
-extern void osobject_release(void *object);
+void nami_entitlements_release(void *object);
 
 /* boot-arg sweet_amfi_debug=1: log the entitlements attached to each signature. */
 static TUNABLE(uint32_t, sweet_amfi_debug, "sweet_amfi_debug", 0);
@@ -163,7 +165,7 @@ sweet_amfi_attach_entitlements(struct cs_blob *code_signing_blob)
 		    sweet_entitlements_string(ent, "com.apple.private.sweet.test-array", "two"));
 	}
 	csblob_os_entitlements_set(code_signing_blob, ent);    /* takes a reference */
-	osobject_release(ent);
+	nami_entitlements_release(ent);
 }
 
 static kern_return_t
@@ -210,7 +212,7 @@ sweet_amfi_copy_object(const void *os_entitlements,
 	if (entitlement_object) {
 		*entitlement_object = obj;
 	} else if (obj) {
-		osobject_release(obj);
+		nami_entitlements_release(obj);
 	}
 	return obj ? KERN_SUCCESS : KERN_NOT_FOUND;
 }
@@ -247,11 +249,14 @@ static const amfi_t sweet_amfi = {
 	},
 };
 
+static void sweet_amfi_policy_register(void);
+
 __startup_func
 static void
 sweet_amfi_register(void)
 {
 	amfi_interface_register(&sweet_amfi);
+	nami_amfi_register_policy_init(sweet_amfi_policy_register);
 	printf("SWEET AMFI: built-in interface registered (XML entitlements)\n");
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
@@ -276,7 +281,7 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
 		*cs_flags |= CS_PLATFORM_BINARY;
 	}
-	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+	if (nami_kpi_csblob_is_writable_unattached(cs_blob)) {
 		sweet_amfi_attach_entitlements(cs_blob);
 	}
 	return 0;
@@ -574,7 +579,7 @@ sweet_sandboxed_by_entitlement(pid_t pid)
 	for (unsigned i = 0; ent != NULL && !found && i < sizeof(sweet_sb_profile_ents) / sizeof(sweet_sb_profile_ents[0]); i++) {
 		void *obj = sweet_entitlements_copy_object(ent, sweet_sb_profile_ents[i]);
 		if (obj != NULL) {
-			osobject_release(obj);
+			nami_entitlements_release(obj);
 			found = true;
 		}
 	}
@@ -1019,7 +1024,7 @@ sweet_resp_find(pid_t pid, int64_t pidversion, bool check_version)
 		proc_rele(t);
 		return PROC_NULL;
 	}
-	pid_t rp = t->p_responsible_pid;
+	pid_t rp = nami_kpi_proc_responsible_pid(t);
 	if (rp > 0 && rp != proc_pid(t)) {
 		proc_t r = proc_find(rp);
 		if (r != PROC_NULL) {
@@ -1079,7 +1084,8 @@ sweet_resp_attribution(proc_t r, const uint64_t *f)
 		vnode_put(vp);
 	}
 	uint8_t zero32[32] = { 0 };
-	uint32_t csflags = proc_getcsflags(r);
+	uint64_t csflags = 0;
+	(void)proc_csflags(r, &csflags);
 	bool platform = csproc_get_platform_binary(r) != 0;
 	const char *ident = cs_identity_get(r), *team = csproc_get_teamid(r);
 	if (!e) e = sweet_resp_putstr(f[0x18 / 8], f[0x20 / 8], path && path[0] ? path : NULL);    /* binary path */
@@ -1149,7 +1155,7 @@ sweet_quarantine_syscall(struct proc *p, int call, user_addr_t arg)
 				ret = ESRCH;
 			} else if (!ret && token_query) {
 				audit_token_t tok;
-				task_get_audit_token(proc_task(r), &tok);
+				nami_kpi_task_get_audit_token(proc_task(r), &tok);
 				ret = copyout(&tok, (user_addr_t)f[2], sizeof(tok));
 				if (!ret) ret = sweet_resp_put64(f[3], proc_uniqueid(r));
 			} else if (!ret) {
@@ -1182,10 +1188,8 @@ static struct mac_policy_conf sweet_quarantine_mac_conf = {
 static mac_policy_handle_t sweet_quarantine_mac_handle;
 #endif /* XNU_TARGET_OS_OSX */
 
-/* Called from kernel_bootstrap_thread after mac_policy_initmach, before machine_lockdown. */
-void sweet_amfi_policy_register(void);
-
-void
+/* Called from bsd_init via nami_amfi_policy_init() after mac_policy_initmach. */
+static void
 sweet_amfi_policy_register(void)
 {
 	int sb_mode = 0;

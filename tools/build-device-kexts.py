@@ -41,18 +41,31 @@ def _load_mod(name: str, path: Path):
     return mod
 
 
+EXTERNAL_KEXT_OPTIONS = (
+    "config_nami_drivers",
+    "config_nami_corecrypto",
+    "config_nami_amfi",
+)
+
+
 def list_xnu_config_nami_drivers(repo_root: Path = REPO_ROOT) -> set[str]:
-    """Return every source path tagged `config_nami_drivers` in XNU conf/files*."""
+    """Return every source path tagged for external drop-in kext extraction in XNU conf/files*."""
     out: set[str] = set()
-    for rel_conf in ("xnu/src/bsd/conf/files", "xnu/src/iokit/conf/files.arm64"):
+    for rel_conf in (
+        "xnu/src/bsd/conf/files",
+        "xnu/src/iokit/conf/files.arm64",
+        "xnu/src/libkern/conf/files",
+    ):
         p = repo_root / rel_conf
         if not p.is_file():
             continue
         for line in p.read_text(encoding="utf-8").splitlines():
             s = line.strip()
-            if not s or s.startswith("#") or "config_nami_drivers" not in s:
+            if not s or s.startswith("#"):
                 continue
-            out.add(f"xnu/src/{s.split()[0]}")
+            tokens = s.split()
+            if any(opt in tokens[1:] for opt in EXTERNAL_KEXT_OPTIONS):
+                out.add(f"xnu/src/{tokens[0]}")
     return out
 
 
@@ -64,6 +77,7 @@ def build_device_kexts(
     xnu_build_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
     verify_sync: bool = True,
+    only: list[str] | None = None,
     jobs: int = 0,
     verbose: bool = False,
 ) -> dict:
@@ -88,9 +102,17 @@ def build_device_kexts(
         extra = sorted(declared_sources - xnu_drivers)
         if missing or extra:
             raise RuntimeError(
-                f"{manifest_path} out of sync with config_nami_drivers: "
+                f"{manifest_path} out of sync with config_nami_{{drivers,corecrypto,amfi}}: "
                 f"missing={missing} extra={extra}"
             )
+
+    if only:
+        wanted = set(only)
+        selected = [kd for kd in kext_defs if kd["name"] in wanted]
+        unknown = sorted(wanted - {kd["name"] for kd in selected})
+        if unknown:
+            raise RuntimeError(f"{manifest_path}: unknown --only kext(s): {', '.join(unknown)}")
+        kext_defs = selected
 
     out_dir.mkdir(parents=True, exist_ok=True)
     built_paths: list[Path] = []
@@ -101,6 +123,8 @@ def build_device_kexts(
         version = kd.get("version", "1.0.0")
         in_tree = bool(kd.get("in_tree", True))
         sources = [repo_root / s for s in kd["sources"]]
+        include_dirs = [repo_root / d for d in kd.get("include_dirs", [])]
+        extra_cflags = list(kd.get("extra_cflags", []))
         out_kext = out_dir / f"{name}.kext"
         t_k = time.monotonic()
         # Individual packs may reference peer pack symbols (e.g. periph <-> qcom);
@@ -110,6 +134,8 @@ def build_device_kexts(
             out_kext,
             xnu_build_dir=xnu_build_dir,
             bundle_meta=(name, version),
+            include_dirs=include_dirs,
+            extra_cflags=extra_cflags,
             in_tree=in_tree,
             check_meta=True,
             check_kpi=False,
@@ -160,7 +186,8 @@ def main() -> int:
     ap.add_argument("--out", "-o", type=Path, required=True, help="output directory for *.kext bundles")
     ap.add_argument("--kernel", type=Path, default=None, help="NAMI_NO_DRIVERS=1 base kernel for strict check")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS")
-    ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_drivers")
+    ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_*")
+    ap.add_argument("--only", action="append", default=[], help="build only the named kext(s) from kexts.toml (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel compile workers (0 = auto)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
@@ -172,6 +199,7 @@ def main() -> int:
             kernel_path=args.kernel.expanduser().resolve() if args.kernel else None,
             xnu_build_dir=args.xnu_build_dir.expanduser().resolve() if args.xnu_build_dir else None,
             verify_sync=not args.no_sync_check,
+            only=args.only or None,
             jobs=args.jobs,
             verbose=args.verbose,
         )

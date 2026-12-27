@@ -40,6 +40,7 @@ int lockdown_mode_state = 0;
 SYSCTL_DECL(_security_mac);
 SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
 
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 /*
  * iOS 27 libsystem_darwin os_lockdown_mode_enabled() reads security.mac.lockdown_mode_state_public
  * as a 64-bit quad (0/1) and aborts if missing.
@@ -54,6 +55,7 @@ sysctl_lockdown_mode_state_public SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_lockdown_mode_state_public, "Q", "Lockdown Mode state");
+#endif /* ARM64_BOARD_CONFIG_NAMI */
 
 __startup_func
 void

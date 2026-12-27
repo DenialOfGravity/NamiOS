@@ -1885,6 +1885,12 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 {
 	if (_parent != nil) {
 		[_parent hakiosRefreshShadow];   /* the rows a view reads are its parent's, copy included */
+		if (_swizzled) {   /* ...but a swizzled view of a two-plane surface decodes a copy of its own */
+			const NamiMetalTexture *root = _parent;
+
+			while (root->_parent != nil) root = root->_parent;
+			if (root->_ycbcrNative) hakios_metal_texture_ycbcr_touch(_texture, root->_ycbcrSeed);
+		}
 		return;
 	}
 	if (_ycbcrNative && _iosurface != NULL) {   /* (redfin hmyc) the GPU converts again at the next draw if the seed moved */

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-14` (worktree `~/wt27/SYS-14`) |
 | Priority | tier 3 of 4 |
@@ -112,3 +112,4 @@ Commit and RAM-boot after each numbered step.
 
 ## Result log
 - 2026-12-27 04:22 SYS-14/antigravity [r27-sys16-1 (9F250747)]: Read learnings: kernel L3-L10, power L29-L31, bluetooth L3, build L1-L10, ios16/power L1-L11. Implemented Steps 1-4 (9d24ddc9 FDT RPMh/SPMI/cpufreq/thermal/power/LLCC + 09b4282e shared qcom/nami_tlmm and qcom/nami_geni migrating all 7 callers) and merged main (SYS-16 6def2bc9). Source-only layer-audit and xnu-diff-audit PASS. Next: finish XNU build, run full layer-audit, and RAM-boot verify on Pixel 5.
+- 2026-12-27 04:44 SYS-14/antigravity [r27-sys14-3 (8619A0AA)]: merged: task/SYS-14 (2c2e16c4, merge e20e376d). Steps 1-4 complete: FDT-driven RPMh (qcom,rpmh-rsc/cmd-db/BCM lookup), SPMI (v5+v7, driver-registered nami_spmi_register_range), cpufreq/CLPC/ui_sched (FDT 3-dom + topology P-core discovery), TSENS thermal (FDT /soc/thermal-zones 2/2 ctl 18 sensors), power/idle (qcom,lpm-levels PSCI + arm,armv7-timer-mem), LLCC (SoC table + FDT), and shared qcom/nami_tlmm.{c,h} + qcom/nami_geni.{c,h} consolidating all 7 GENI/TLMM callers (fpc, haptic, cs35l41, mic, nfc+filter, sects, geniuart+cam). Host: layer-audit (0 new call/hw/kpi) & xnu-diff-audit pass. Verified (driver+userland) on Pixel 5 RAM boot r27-sys14-3 (0 panics, 0 CRASH, ~4m16s): all FDT probes green, batt_adc fails=0, touch/BT(bluetoothd)/amps/mic/haptic/FPC/NFC/torch/Wi-Fi working, AOSS sleep/wake verified (sleeps=8, total_ms=24276, aoss=12, err=0, frames resumed). Left r27-sys14-3 RAM-booted on phone (undo: reboot to flashed r27-pwr27-1); no userland changes.

@@ -330,3 +330,7 @@ Evidence: task/SYS-39 (2c15a619): tools/agent/test_track_kext_merge.py (11/11), 
 ### L81 · 2026-12-27 23:09 · SYS-04/claude · r27-sys04-9 (1E01442F) · observed
 On every drop-in kext image the kernel poke commands that live in drivers (camera 'c 24' test pattern, 'p prof', ...) do nothing and say nothing: tools/mk-nami-kext.py does not define CONFIG_NAMI_BRINGUP_DEBUG, so nami_usb.c's call to sweet_poke_run is compiled out. Use a sysctl for a test hook that has to work on kext images
 Evidence: r27-sys04-6 and r27-tel08-1: no output from pa27 poke commands; mk-nami-kext.py defines; nami_usb.c #if
+
+### L82 · 2026-12-27 23:09 · SYS-04/claude · r27-sys04-9 (1E01442F) · observed
+flock LOCK command leaves the lock file descriptor open in the command's children: an adb server started by a build kept ~/redfin27-build/heavy-build.lock for minutes after the build ended, blocking every session's heavy builds. Use flock -o (close the descriptor before running the command); fuser LOCK shows who holds it
+Evidence: 2026-12-27 22:55: fuser heavy-build.lock -> adb fork-server, cwd ~/wt27/SYS-04; free again after ending it

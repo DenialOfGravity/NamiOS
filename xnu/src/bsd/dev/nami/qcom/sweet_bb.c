@@ -87,15 +87,13 @@ sleep_us(uint32_t us)
 
 /* ---- registers: SMEM (carve-out, device mapping: 32-bit accesses only), TCSR mutex, IPCC ---- */
 
-#define SMEM_PHYS               ((unsigned long)NAMI_SOC_SMEM)
-#define SMEM_SIZE               ((uint32_t)NAMI_SOC_SMEM_SIZE)
+#include <pexpert/arm64/nami_board.h>
+static uint64_t sbb_smem_pa, sbb_smem_size, sbb_tcsr_pa, sbb_ipcc_pa;
 #define SMEM_HOST_APPS          0u
 #define SMEM_HOST_MODEM         1u
 #define SMEM_HOST_GLOBAL        0xfffeu
 #define SMEM_CANARY             0xa5a5u
-#define TCSR_MUTEX3_PHYS        ((unsigned long)NAMI_SOC_SMEM_LOCK)
 #define APPS_PROC_ID            1u
-#define IPCC_PHYS               ((unsigned long)NAMI_SOC_IPCC)
 #define IPCC_SEND_ID            0x0c
 #define IPCC_RECEIVED           0x10
 #define IPCC_ENABLE             0x14
@@ -163,7 +161,7 @@ wr32(vm_offset_t va, uint32_t v)
 static inline uint32_t
 ipcc_rd(uint32_t off)
 {
-	sweet_mmio_enter("ipcc_rd", (uint64_t)IPCC_PHYS + off);
+	sweet_mmio_enter("ipcc_rd", sbb_ipcc_pa + off);
 	uint32_t v = rd32(ipcc_va + off);
 	sweet_mmio_exit();
 	return v;
@@ -172,7 +170,7 @@ ipcc_rd(uint32_t off)
 static inline void
 ipcc_wr(uint32_t off, uint32_t v)
 {
-	sweet_mmio_enter("ipcc_wr", (uint64_t)IPCC_PHYS + off);
+	sweet_mmio_enter("ipcc_wr", sbb_ipcc_pa + off);
 	wr32(ipcc_va + off, v);
 	sweet_mmio_exit();
 }
@@ -180,7 +178,7 @@ ipcc_wr(uint32_t off, uint32_t v)
 static inline uint32_t
 tcsr_rd(void)
 {
-	sweet_mmio_enter("tcsr_rd", (uint64_t)TCSR_MUTEX3_PHYS);
+	sweet_mmio_enter("tcsr_rd", sbb_tcsr_pa);
 	uint32_t v = rd32(tcsr_va);
 	sweet_mmio_exit();
 	return v;
@@ -189,7 +187,7 @@ tcsr_rd(void)
 static inline void
 tcsr_wr(uint32_t v)
 {
-	sweet_mmio_enter("tcsr_wr", (uint64_t)TCSR_MUTEX3_PHYS);
+	sweet_mmio_enter("tcsr_wr", sbb_tcsr_pa);
 	wr32(tcsr_va, v);
 	sweet_mmio_exit();
 }
@@ -210,14 +208,23 @@ settle(void)
 static bool
 regs_map(void)
 {
+	if (sbb_smem_pa == 0) {
+		if (!nami_soc_pa(NAMI_PA_SMEM, &sbb_smem_pa) ||
+		    !nami_soc_pa(NAMI_PA_SMEM_SIZE, &sbb_smem_size) ||
+		    !nami_soc_pa(NAMI_PA_SMEM_LOCK, &sbb_tcsr_pa) ||
+		    !nami_soc_pa(NAMI_PA_IPCC, &sbb_ipcc_pa)) {
+			SAY("missing smem/ipcc board address, skipping\n");
+			return false;
+		}
+	}
 	if (smem_va == 0) {
-		smem_va = ml_io_map(SMEM_PHYS, SMEM_SIZE);
+		smem_va = ml_io_map((vm_offset_t)sbb_smem_pa, (vm_size_t)sbb_smem_size);
 	}
 	if (tcsr_va == 0) {
-		tcsr_va = ml_io_map(TCSR_MUTEX3_PHYS, 0x1000);
+		tcsr_va = ml_io_map((vm_offset_t)sbb_tcsr_pa, 0x1000);
 	}
 	if (ipcc_va == 0) {
-		ipcc_va = ml_io_map(IPCC_PHYS, 0x1000);
+		ipcc_va = ml_io_map((vm_offset_t)sbb_ipcc_pa, 0x1000);
 	}
 	return smem_va && tcsr_va && ipcc_va;
 }
@@ -260,8 +267,12 @@ sweet_ipcc_irq(__unused void *arg)
 void
 sweet_ipcc_init(void)
 {
+	if (sbb_ipcc_pa == 0 && !nami_soc_pa(NAMI_PA_IPCC, &sbb_ipcc_pa)) {
+		SAY("missing ipcc board address, skipping\n");
+		return;
+	}
 	if (ipcc_va == 0) {
-		ipcc_va = ml_io_map(IPCC_PHYS, 0x1000);
+		ipcc_va = ml_io_map((vm_offset_t)sbb_ipcc_pa, 0x1000);
 	}
 	if (ipcc_va && os_atomic_cmpxchg(&ipcc_init_once, 0u, 1u, acq_rel)) {
 		ipcc_irq_on = sweet_spi_attach(IPCC_INTID, false, sweet_ipcc_irq, NULL);
@@ -448,7 +459,7 @@ sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt)
 
 /* ---- SMEM (port of wland smem.c: partitions the apps CPU is part of, or the global one, only) ---- */
 
-#define PTABLE_OFF              (SMEM_SIZE - 0x1000u)
+#define PTABLE_OFF              ((uint32_t)sbb_smem_size - 0x1000u)
 
 struct sbb_part {
 	vm_offset_t va;
@@ -468,7 +479,7 @@ smem_part(unsigned host, struct sbb_part *out)
 		vm_offset_t e = pt + 32 + 48 * (vm_offset_t)i;
 		uint32_t off = rd32(e), size = rd32(e + 4), hosts = rd32(e + 12);
 		uint16_t h0 = (uint16_t)hosts, h1 = (uint16_t)(hosts >> 16);
-		if (!off || !size || off >= SMEM_SIZE || size > SMEM_SIZE - off) {
+		if (!off || !size || off >= sbb_smem_size || size > sbb_smem_size - off) {
 			continue;
 		}
 		bool global = h0 == SMEM_HOST_GLOBAL && h1 == SMEM_HOST_GLOBAL;
@@ -1594,7 +1605,7 @@ link_reinit(uint32_t timeout_ms, const char *why)
 		lck_mtx_unlock(&q_lock);
 	}
 	SAY("link (%s): desc %#lx tx fifo %u, rx fifo %u: VERSION sent, waiting for IPCRTR\n", why, (unsigned long)(gl.desc - smem_va +
-	    SMEM_PHYS), gl.tx_len, gl.rx_len);
+	    (unsigned long)sbb_smem_pa), gl.tx_len, gl.rx_len);
 	sbb_wake();
 	uint64_t end = sbb_ms() + (timeout_ms ? timeout_ms : 5000);
 	while (sbb_ms() < end) {

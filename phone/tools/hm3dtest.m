@@ -90,6 +90,7 @@ static NSString *const kSource = @""
 "fragment float4 load(V v [[stage_in]], const device float4 *o [[buffer(1)]]) { return o[uint(v.p.x) + 64 * uint(v.p.y)]; }\n"
 "vertex void vstore(uint i [[vertex_id]], device uint *o [[buffer(1)]]) { o[i] = i * 3 + 7; }\n"
 "kernel void args(device uint *a [[buffer(0)]]) { a[0] = 4; a[1] = 1; a[2] = 0; a[3] = 0; }\n"
+"kernel void dargs(device uint *a [[buffer(0)]]) { a[0] = 5; a[1] = 3; a[2] = 2; }\n"
 "struct Who { uint3 g, group, local, size, groups, grid; uint index; };\n"
 "kernel void who(device Who *o [[buffer(0)]], device atomic_uint *n [[buffer(1)]], uint3 g [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]],\n"
 "  uint3 local [[thread_position_in_threadgroup]], uint3 size [[threads_per_threadgroup]], uint3 groups [[threadgroups_per_grid]], uint3 grid [[threads_per_grid]],\n"
@@ -1467,6 +1468,135 @@ static unsigned scene_dark(SCNLightType type, BOOL shadows, const char *name, BO
 	return dark;
 }
 
+/* (GPU-49) events between the commands of one buffer, and between two queues: the time it took matters as much as the end */
+static double settled(id<MTLCommandBuffer> cb, double seconds)
+{
+	const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+
+	while (cb.status < MTLCommandBufferStatusCompleted && CFAbsoluteTimeGetCurrent() - t0 < seconds) usleep(2000);
+	return CFAbsoluteTimeGetCurrent() - t0;
+}
+
+static void t_events(void)
+{
+	id<MTLEvent> own = [dev newEvent], a = [dev newEvent], b = [dev newEvent];
+	id<MTLCommandQueue> other = [dev newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer], x, y;
+	double t;
+
+	/* a buffer that waits for what it signalled itself */
+	[cb encodeSignalEvent:own value:3];
+	[cb encodeWaitForEvent:own value:2];
+	[cb commit];
+	t = settled(cb, 3);
+	result("events-own", cb.status == MTLCommandBufferStatusCompleted, @"status %ld after %.3f s", (long)cb.status, t);
+	/* a wait that another queue's later buffer meets */
+	x = [queue commandBuffer];
+	[x encodeWaitForEvent:a value:1];
+	[x commit];
+	usleep(50000);
+	BOOL held = x.status < MTLCommandBufferStatusCompleted;
+	y = [other commandBuffer];
+	[y encodeSignalEvent:a value:1];
+	[y commit];
+	t = settled(x, 3);
+	result("events-order", held && x.status == MTLCommandBufferStatusCompleted, @"held %d, then status %ld after %.3f s", held, (long)x.status, t);
+	/* each waits for the other's signal, encoded before its own wait: a buffer waits as a whole here, so this one may fail, but
+	 * it has to end, and both queues have to go on */
+	x = [queue commandBuffer];
+	y = [other commandBuffer];
+	[x encodeSignalEvent:a value:9]; [x encodeWaitForEvent:b value:9];
+	[y encodeSignalEvent:b value:9]; [y encodeWaitForEvent:a value:9];
+	[x commit]; [y commit];
+	t = settled(x, 15); t += settled(y, 15);
+	id<MTLCommandBuffer> after = [queue commandBuffer], after2 = [other commandBuffer];
+	[after commit]; [after2 commit];
+	settled(after, 3); settled(after2, 3);
+	result("events-cross", x.status >= MTLCommandBufferStatusCompleted && y.status >= MTLCommandBufferStatusCompleted &&
+	       after.status == MTLCommandBufferStatusCompleted && after2.status == MTLCommandBufferStatusCompleted,
+	       @"status %ld and %ld after %.3f s, the queues then %ld and %ld", (long)x.status, (long)y.status, t, (long)after.status, (long)after2.status);
+}
+
+/* (GPU-49 B9/B10) a no-copy buffer at an address no page starts at: written by the GPU, by the processor, and by the GPU again
+ * next to the processor's bytes */
+static void t_nocopy(void)
+{
+	uint8_t *base = NULL;
+	posix_memalign((void **)&base, 16384, 65536);
+	memset(base, 0x11, 65536);
+	uint8_t *mine = base + 64;
+	id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:mine length:4096 options:MTLResourceStorageModeShared deallocator:nil];
+
+	if (buf == nil) { result("nocopy", YES, @"a buffer off a page is refused"); free(base); return; }
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+	[e fillBuffer:buf range:NSMakeRange(0, 256) value:0x22];
+	[e endEncoding];
+	NSString *err = finish(cb);
+	BOOL first = mine[0] == 0x22 && mine[255] == 0x22 && mine[256] == 0x11 && base[63] == 0x11;
+	memset(mine + 256, 0x33, 256);
+	id<MTLBuffer> out = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+	cb = [queue commandBuffer];
+	e = [cb blitCommandEncoder];
+	[e copyFromBuffer:buf sourceOffset:0 toBuffer:out destinationOffset:0 size:1024];
+	[e fillBuffer:buf range:NSMakeRange(512, 256) value:0x44];
+	[e endEncoding];
+	err = finish(cb) ?: err;
+	const uint8_t *o = out.contents;
+	result("nocopy", err == nil && first && o[0] == 0x22 && o[256] == 0x33 && o[512] == 0x11 && mine[256] == 0x33 && mine[512] == 0x44 && mine[768] == 0x11,
+	       @"%@ GPU to caller %d, caller to GPU %02x %02x %02x, both %02x %02x %02x", err, first, o[0], o[256], o[512], mine[256], mine[512], mine[768]);
+	buf = nil;
+	free(base);
+}
+
+/* (GPU-49 B22) dispatches one after another in one encoder, which HM_CS_BATCH sends without a flush between them: shared memory
+ * of a different size each time by the same program, and a dispatch of as many groups as the one before it wrote */
+static void t_batch(void)
+{
+	static const unsigned n[] = { 1, 40, 3, 64, 2, 24 };	/* groups of 8 threads, 1D */
+	id<MTLComputePipelineState> share = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"share"] error:nil],
+				    dargs = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"dargs"] error:nil];
+	unsigned wrong = 0, wrongIndirect = 0;
+	NSString *err = nil;
+
+	for (int round = 0; round < 20; round++) {
+		id<MTLBuffer> o[6], a = [dev newBufferWithLength:64 options:0], io = [dev newBufferWithLength:4096 options:0];
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+		[e setComputePipelineState:share];
+		for (int i = 0; i < 6; i++) {
+			const unsigned t = i & 1 ? 8 : 16;
+			o[i] = [dev newBufferWithLength:n[i] * t * 8 options:0];
+			[e setBuffer:o[i] offset:0 atIndex:0];
+			[e setThreadgroupMemoryLength:t * 4 atIndex:0];
+			[e dispatchThreadgroups:MTLSizeMake(n[i], 1, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)];
+		}
+		[e setComputePipelineState:dargs];
+		[e setBuffer:a offset:0 atIndex:0];
+		[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+		[e setComputePipelineState:share];
+		[e setBuffer:io offset:0 atIndex:0];
+		[e setThreadgroupMemoryLength:32 atIndex:0];
+		[e dispatchThreadgroupsWithIndirectBuffer:a indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+		[e endEncoding];
+		err = finish(cb) ?: err;
+		for (int i = 0; i < 6; i++) {
+			const unsigned t = i & 1 ? 8 : 16;
+			const uint32_t *v = o[i].contents;
+			for (unsigned j = 0; j < n[i] * t; j++) {
+				const unsigned g = j / t * t;
+				wrong += v[2 * j] != t * g + t * (t + 1) / 2 || v[2 * j + 1] != 3 * (t * g + t * (t - 1) / 2);
+			}
+		}
+		const uint32_t *v = io.contents;	/* 40 x 3 x 2 threads in groups of 8 x 1 x 1 */
+		for (unsigned j = 0; j < 40 * 3 * 2; j++) {
+			const unsigned g = j / 8 * 8;
+			wrongIndirect += v[2 * j] != 8 * g + 36 || v[2 * j + 1] != 3 * (8 * g + 28);
+		}
+	}
+	result("batch", share && dargs && !err && !wrong && !wrongIndirect, @"%u threads wrong, %u by a dispatch's own arguments, %@", wrong, wrongIndirect, err);
+}
+
 /* a scene whose shadow pass was refused still draws: only the floor's dark part tells, against the same scene without */
 static void scene_with(SCNLightType type, const char *name)
 {
@@ -1505,6 +1635,7 @@ int main(int argc, char **argv)
 			{ "swizzle", t_swizzle }, { "lod", t_lod }, { "storage", t_storage }, { "early", t_early }, { "noraster", t_noraster }, { "clipdist", t_clipdist }, { "discard", t_discard },
 			{ "layers", t_layers }, { "viewports", t_viewports }, { "stencil", t_stencil }, { "stage-in", t_stagein }, { "levels", t_levels }, { "groups", t_groups }, { "morph", t_morph },
 			{ "indirect", t_indirect }, { "reflection", t_reflection }, { "scene", t_scene }, { "omni", t_omni },
+			{ "events", t_events }, { "nocopy", t_nocopy }, { "batch", t_batch },
 		};
 		setenv("HAKIOS_METAL_ALL", "1", 1);   /* the plug-in shows itself to the processes it lists alone */
 		NSString *path = @(getenv("HM3D_BUNDLE") ?: "/System/Library/Extensions/NamiMetal.bundle");

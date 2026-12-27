@@ -24,6 +24,7 @@ research/
 
 # Build outputs, work directories, logs, and external reference checkouts
 shim/out/
+metal/out/
 xnu/out/
 xnu/out-*/
 phone/*/out/

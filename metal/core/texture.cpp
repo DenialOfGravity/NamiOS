@@ -602,10 +602,15 @@ std::shared_ptr<Texture> Texture::adopt(Texture* t) {
         id = gNextId++;
     }
     t->id_ = id;
-    std::shared_ptr<Texture> s(t, [id](Texture* x) {
+    std::shared_ptr<Texture> s(t, [](Texture* x) {
         {
             std::lock_guard<std::mutex> g2(gIdLock);
-            gTextures.erase(id);
+            auto it = gTextures.find(x->id_);
+            if (it != gTextures.end() && it->second.expired()) gTextures.erase(it);
+            if (x->aliasId_ != 0) {
+                auto ait = gTextures.find(x->aliasId_);
+                if (ait != gTextures.end() && ait->second.expired()) gTextures.erase(ait);
+            }
         }
         for (int i = 0; i < kYcSlots; i++) {
             if (x->ycCopy_[i] != nullptr) Texture::recycleYcCopy(std::move(x->ycCopy_[i]));
@@ -620,6 +625,13 @@ std::shared_ptr<Texture> Texture::adopt(Texture* t) {
         gTextures[id] = s;
     }
     return s;
+}
+
+void Texture::registerResourceId(uint64_t aliasId, const std::shared_ptr<Texture>& tex) {
+    if (aliasId == 0 || tex == nullptr || tex->id_ == aliasId) return;
+    std::lock_guard<std::mutex> g(gIdLock);
+    tex->aliasId_ = aliasId;
+    gTextures[aliasId] = tex;
 }
 
 std::shared_ptr<Texture> Texture::byResourceId(uint64_t id) {
@@ -920,8 +932,12 @@ void pvrtcColours(uint32_t c, int a[4], int b[4]) {
 void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* rgba) {
     const uint32_t bw = bpp == 2 ? 8 : 4, bh = 4;
     const uint32_t wb = std::max<uint32_t>((w + bw - 1) / bw, 2), hb = std::max<uint32_t>((h + bh - 1) / bh, 2);
+    const uint64_t totalBlocks = uint64_t(wb) * hb;
     auto word = [&](uint32_t bx, uint32_t by, int half) {
-        const uint8_t* p = data + 8ull * pvrtcTwiddle(bx % wb, by % hb, wb, hb) + 4 * half;
+        // (GPU-49 B26) Bound block index on non-PoT wb/hb so pvrtcTwiddle never reads past pvrtcBytes(w, h, bpp).
+        uint64_t idx = pvrtcTwiddle(bx % wb, by % hb, wb, hb);
+        if (idx >= totalBlocks) idx %= totalBlocks;
+        const uint8_t* p = data + 8ull * idx + 4 * half;
         return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
     };
     for (uint32_t y = 0; y < h; y++) {
@@ -1088,12 +1104,19 @@ bool slicesFit(const Texture& t, uint32_t x, uint32_t y, uint32_t z, uint32_t w,
         t.type() != TextureType::kCubeArray) {
         return refuse(why, "slices of a texture that is not 3D, a 2D array or a cube");
     }
+    // (GPU-49 B27) Disallow linear CPU slice access on tiled (TILE6_3 depth/UBWC), multisample, two-plane, or block-compressed layouts.
+    if (t.compressed()) return refuse(why, "a compressed render target: its pixels are the GPU's alone, in a layout this processor does not address");
+    if (t.samples() != 1) return refuse(why, "a multisample texture's samples are the GPU's alone");
+    if (t.info().depth) return refuse(why, std::string("a ") + t.info().name + " texture is tiled (TILE6_3): its bytes are not rows the CPU can address");
+    if (t.info().twoPlane || t.info().xr >= 5) return refuse(why, std::string("a ") + t.info().name + " texture is two planes of different sizes");
+    if (t.info().blockW > 1 || t.info().pvrtcBpp != 0) return refuse(why, std::string("a ") + t.info().name + " texture's slices are block-compressed");
     if (t.contents() == nullptr) return refuse(why, "the texture's memory is mapped nowhere in this process");
     if (uint64_t(z) + d > t.depth() || d == 0) {
         return refuse(why, n(d) + " slices from " + n(z) + " of a " + (t.type() == TextureType::k3D ? "3D texture " : "2D array ") + n(t.depth()) +
                                (t.type() == TextureType::k3D ? " deep" : " layers"));
     }
-    if (d > 1 && bytesPerImage < bytesPerRow * h) {
+    uint64_t minImageBytes = 0;
+    if (d > 1 && (__builtin_mul_overflow(bytesPerRow, uint64_t(h), &minImageBytes) || bytesPerImage < minImageBytes)) {
         return refuse(why, "bytesPerImage " + n(bytesPerImage) + " is shorter than an image of " + n(h) + " rows of " + n(bytesPerRow) + " bytes");
     }
     (void)x, (void)y, (void)w;
@@ -1104,6 +1127,7 @@ bool slicesFit(const Texture& t, uint32_t x, uint32_t y, uint32_t z, uint32_t w,
 bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, const void* bytes,
                             uint64_t bytesPerRow, uint64_t bytesPerImage, std::string* why) {
     if (!slicesFit(*this, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
+    if (surface_ != 0 && buffer_ != nullptr) buffer_->bo().cpuAccess();
     const TextureLevel L = this->level(level);
     const uint64_t row = uint64_t(w) * info_->bytesPerPixel;
     for (uint32_t s = 0; s < d; s++) {
@@ -1151,6 +1175,7 @@ bool Texture::sourceBytes(uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerR
 bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, void* bytes, uint64_t bytesPerRow,
                          uint64_t bytesPerImage, std::string* why) const {
     if (!slicesFit(*this, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
+    if (surface_ != 0 && buffer_ != nullptr) buffer_->bo().cpuAccess();
     const TextureLevel L = this->level(level);
     const uint64_t row = uint64_t(w) * info_->bytesPerPixel;
     for (uint32_t s = 0; s < d; s++) {
@@ -1164,6 +1189,8 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
 
 a6xx::TexConst Texture::sampledDescriptor() const {
     if (sampledDescReady_.load(std::memory_order_acquire)) return sampledDesc_;
+    std::lock_guard<std::mutex> g(sampledDescLock_);
+    if (sampledDescReady_.load(std::memory_order_relaxed)) return sampledDesc_;
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
     // (redfin hm-int5) a Depth16Unorm's layout has fdl6's tiled pitchalign 2 (texturePitch), so its PITCHALIGN is 2
@@ -1400,8 +1427,11 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     // for a draw and written back after one, as over a 'w30r' surface; the alpha plane is not read (alpha 1)
     const bool b3a8 = (s.pixelFormat == 0x62336138u || s.pixelFormat == 0x26623338u) && s.planes == 2 && info->bytesPerPixel == 4 &&
                       (info->xr == 0 || info->xr == 1 || info->xr == 2 || info->xr >= 5);
-    if (info->xr >= 5 && (!b3a8 || chroma == nullptr || chroma->rowBytes < desc.width ||
-                          chroma->offset + uint64_t(chroma->rowBytes) * desc.height > s.size)) {
+    uint64_t b3a8ChromaEnd = 0;
+    const bool b3a8ChromaBad = chroma == nullptr || chroma->rowBytes < desc.width ||
+                               __builtin_add_overflow(chroma->offset, uint64_t(chroma->rowBytes) * desc.height, &b3a8ChromaEnd) ||
+                               b3a8ChromaEnd > s.size;
+    if (info->xr >= 5 && (!b3a8 || b3a8ChromaBad)) {
         refuse(why, std::string("a ") + info->name + " texture over " + name + ": expects a two-plane 'b3a8' surface with a valid A8 plane 1");
         return nullptr;
     }
@@ -1459,8 +1489,10 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     }
     // the rows: RB_MRT_PITCH and TEX_CONST_2's pitch are in 64-byte units and the RB/TP want the start 64-aligned
     // (fd6_layout.c's linear base_align); rows as long as the width
+    uint64_t surfEnd = 0;
+    const bool surfWraps = __builtin_add_overflow(uint64_t(s.offset), uint64_t(s.rowBytes) * desc.height, &surfEnd);
     if (s.rowBytes % 64 != 0 || s.offset % 64 != 0 || uint64_t(s.rowBytes) < uint64_t(desc.width) * info->bytesPerPixel ||
-        uint64_t(s.offset) + uint64_t(s.rowBytes) * desc.height > s.size) {
+        surfWraps || surfEnd > s.size) {
         refuse(why, name + "'s rows of " + n(s.rowBytes) + " bytes from offset " + n(s.offset) + " in its " + n(s.size) +
                         " bytes: the GPU wants a pitch and a start that are multiples of 64 bytes, rows that hold the width, and the rows inside the surface");
         return nullptr;
@@ -1516,7 +1548,9 @@ std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId,
     }
     // the rows where they lie: RB_MRT_PITCH and TEX_CONST_2's pitch in 64-byte units, the start 64-aligned (fd6_layout.c's
     // linear base_align), as for a whole surface (wrapSurface); the plane's rows inside the surface's memory
-    if (p.rowBytes % 64 != 0 || p.offset % 64 != 0 || p.offset + uint64_t(p.rowBytes) * desc.height > s.size) {
+    uint64_t planeEnd = 0;
+    const bool planeWraps = __builtin_add_overflow(p.offset, uint64_t(p.rowBytes) * desc.height, &planeEnd);
+    if (p.rowBytes % 64 != 0 || p.offset % 64 != 0 || planeWraps || planeEnd > s.size) {
         refuse(why, asked + ": rows of " + n(p.rowBytes) + " bytes from offset " + n(p.offset) + " in its " + n(s.size) +
                         " bytes: the GPU wants a pitch and a start that are multiples of 64 bytes, and the rows inside the surface");
         return nullptr;
@@ -1572,9 +1606,15 @@ std::shared_ptr<Texture> Texture::wrapUbwcSurface(Gpu& gpu, std::shared_ptr<Buff
         return nullptr;
     }
     const uint64_t rows = (uint64_t(desc.height) + 15) / 16 * 16;
-    const bool agrees = u.dataPitch == fdl_pitch(&l, 0) && u.metaPitch == fdl_ubwc_pitch(&l, 0) && u.metaSize >= l.ubwc_layer_size &&
-                        u.metaOffset % 4096 == 0 && u.dataOffset % 4096 == 0 && u.dataOffset >= u.metaOffset + l.ubwc_layer_size &&
-                        uint64_t(s.offset) + u.metaOffset + u.metaSize <= s.size && uint64_t(s.offset) + u.dataOffset + uint64_t(u.dataPitch) * rows <= s.size &&
+    uint64_t metaStart = 0, metaEnd = 0, dataStart = 0, dataEnd = 0, metaMinEnd = 0;
+    const bool ubwcNoWrap = !__builtin_add_overflow(uint64_t(s.offset), u.metaOffset, &metaStart) &&
+                            !__builtin_add_overflow(metaStart, u.metaSize, &metaEnd) &&
+                            !__builtin_add_overflow(uint64_t(s.offset), u.dataOffset, &dataStart) &&
+                            !__builtin_add_overflow(dataStart, uint64_t(u.dataPitch) * rows, &dataEnd) &&
+                            !__builtin_add_overflow(u.metaOffset, uint64_t(l.ubwc_layer_size), &metaMinEnd);
+    const bool agrees = ubwcNoWrap && u.dataPitch == fdl_pitch(&l, 0) && u.metaPitch == fdl_ubwc_pitch(&l, 0) && u.metaSize >= l.ubwc_layer_size &&
+                        u.metaOffset % 4096 == 0 && u.dataOffset % 4096 == 0 && u.dataOffset >= metaMinEnd &&
+                        metaEnd <= s.size && dataEnd <= s.size &&
                         s.offset % 4096 == 0 && u.highestBankBit == gpu.ubwc().highestBankBit;
     if (!agrees) {
         refuse(why, name + "'s UBWC layout (meta at " + n(u.metaOffset) + " pitch " + n(u.metaPitch) + " size " + n(u.metaSize) + ", colour at " + n(u.dataOffset) +
@@ -1624,9 +1664,10 @@ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, 
         return nullptr;
     }
     const uint64_t cw = (uint64_t(desc.width) + 1) / 2, ch = (uint64_t(desc.height) + 1) / 2;
-    uint64_t chromaEnd = 0;
+    uint64_t lumaEnd = 0, chromaEnd = 0;
+    const bool lumaWraps = __builtin_add_overflow(uint64_t(s.offset), uint64_t(s.rowBytes) * desc.height, &lumaEnd);
     const bool chromaWraps = __builtin_add_overflow(chroma->offset, uint64_t(chroma->rowBytes) * ch, &chromaEnd);
-    if (s.rowBytes % 64 != 0 || s.offset % 64 != 0 || s.rowBytes < desc.width || uint64_t(s.offset) + uint64_t(s.rowBytes) * desc.height > s.size ||
+    if (s.rowBytes % 64 != 0 || s.offset % 64 != 0 || s.rowBytes < desc.width || lumaWraps || lumaEnd > s.size ||
         chroma->rowBytes % 64 != 0 || chroma->offset % 64 != 0 || chroma->rowBytes < 2 * cw || chromaWraps || chromaEnd > s.size) {
         refuse(why, name + "'s planes, luma rows of " + n(s.rowBytes) + " bytes from " + n(s.offset) + ", chroma rows of " + n(chroma->rowBytes) + " from " +
                         n(chroma->offset) + ", in its " + n(s.size) + " bytes: each plane wants a pitch and a start that are multiples of 64 bytes, rows that "
@@ -1667,8 +1708,11 @@ std::shared_ptr<Texture> Texture::wrapSurfaceYcbcr(Gpu& gpu, uint32_t surfaceId,
     const uint64_t cw = (uint64_t(width) + 1) / 2, ch = (uint64_t(height) + 1) / 2;
     const uint64_t minLuma = p010 ? uint64_t(width) * 2 : uint64_t(width);
     const uint64_t minChroma = p010 ? 4 * cw : 2 * cw;
-    if (yc.lumaRow % 4 != 0 || yc.lumaOffset % 4 != 0 || yc.lumaRow < minLuma || yc.lumaOffset + uint64_t(yc.lumaRow) * height > s.size ||
-        yc.chromaRow % 4 != 0 || yc.chromaOffset % 4 != 0 || yc.chromaRow < minChroma || yc.chromaOffset + uint64_t(yc.chromaRow) * ch > s.size) {
+    uint64_t lumaEnd = 0, chromaEnd = 0;
+    const bool lumaWraps = __builtin_add_overflow(yc.lumaOffset, uint64_t(yc.lumaRow) * height, &lumaEnd);
+    const bool chromaWraps = __builtin_add_overflow(yc.chromaOffset, uint64_t(yc.chromaRow) * ch, &chromaEnd);
+    if (yc.lumaRow % 4 != 0 || yc.lumaOffset % 4 != 0 || yc.lumaRow < minLuma || lumaWraps || lumaEnd > s.size ||
+        yc.chromaRow % 4 != 0 || yc.chromaOffset % 4 != 0 || yc.chromaRow < minChroma || chromaWraps || chromaEnd > s.size) {
         refuse(why, name + "'s planes, luma rows of " + n(yc.lumaRow) + " bytes from " + n(yc.lumaOffset) + ", chroma rows of " + n(yc.chromaRow) +
                         " from " + n(yc.chromaOffset) + ", in its " + n(s.size) + " bytes: each plane wants a pitch and a start that are multiples "
                         "of 4 bytes, rows that hold its width, and its rows inside the surface");
@@ -1724,6 +1768,16 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
                                        uint32_t baseSlice, uint32_t slices, std::string* why) {
     // (a view of a compressed texture is a view of its rows: their layout is the one a view reinterprets)
     if (parent->staging_ != nullptr) return view(parent->staging_, format, type, baseLevel, levels, baseSlice, slices, why);
+    auto inheritView = [&](std::shared_ptr<Texture> t) -> std::shared_ptr<Texture> {
+        if (t != nullptr) {
+            for (int c = 0; c < 4; c++) t->swizzle_[c] = parent->swizzle_[c];
+            if (parent->surface_ != 0) {
+                t->surfaceW_ = parent->surfaceW_;
+                t->surfaceH_ = parent->surfaceH_;
+            }
+        }
+        return t;
+    };
     if (parent->ubwc_) {
         // (redfin hmv2) a compressed render target (HM_UBWC_RT) has no rows to reinterpret: a view of it in a format of the
         // same storage (its sRGB twin), as the whole 2D texture, reads it compressed; any other is refused
@@ -1740,8 +1794,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.format = format;
         std::shared_ptr<Texture> t = adopt(new Texture(parent->buffer_, d, vi, parent->pitch_, parent->offset_, parent->pitchAlign_, parent->surface_));
         t->takeUbwc(*parent);
-        for (int c = 0; c < 4; c++) t->swizzle_[c] = parent->swizzle_[c];
-        return t;
+        return inheritView(std::move(t));
     }
     const Texture& p = *parent;
     const FormatInfo* info = formatInfo(format);
@@ -1770,7 +1823,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.mipLevels = 1;
         std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.stencilPitch(), p.offset_ + p.stencilOffset(), 1));
         t->layerPitch_ = p.stencilPlaneBytes();
-        return t;
+        return inheritView(std::move(t));
     }
     // another format reads the same bytes otherwise: the same size a pixel and a plain colour layout on both sides, as
     // Metal's own rule for views has it (a depth or two-plane layout is not rows of pixels a second format could name)
@@ -1786,7 +1839,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
             t->yc_ = p.yc_;
             t->ycbcrLowerMode_ = p.ycbcrLowerMode_;
             t->p010Chroma_ = p.p010Chroma_;
-            return t;
+            return inheritView(std::move(t));
         }
         // ...or the whole of a single-plane surface's texture in another colour format of as many bytes a pixel, its
         // rows as they are (mediaserverd's MPS reads an RGBA8 surface's texture as R32Uint so)
@@ -1796,7 +1849,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
             d.format = format;
             std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_, p.pitchAlign_, p.surface_));
             if (info->xr >= 5 && p.info().xr >= 5) t->chroma_ = p.chroma_;
-            return t;
+            return inheritView(std::move(t));
         }
         refuse(why, asked + ": a view of an IOSurface's, a two-plane or a multisample texture is served only as the whole of it");
         return nullptr;
@@ -1809,7 +1862,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.mipLevels = levels;
         std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_, p.pitchAlign_));
         t->layerPitch_ = p.layerPitch_ != 0 ? p.layerPitch_ : (layered ? p.sliceBytes() : 0);
-        return t;
+        return inheritView(std::move(t));
     }
     // one level as a 2D texture: level L's rows, at its pitch, are a one-level 2D layout of their own (the TP reads a
     // single level by PITCH alone); of a layered parent that has the one level, slice BASE_SLICE's rows
@@ -1821,7 +1874,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.depth = 1;
         uint32_t pitchAlign = 0;
         while (pitchAlign < log2u(info->bytesPerPixel) && L.pitch % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
-        return adopt(new Texture(p.buffer_, d, info, L.pitch, p.offset_ + L.offset + uint64_t(baseSlice) * p.sliceBytes(), pitchAlign));
+        return inheritView(adopt(new Texture(p.buffer_, d, info, L.pitch, p.offset_ + L.offset + uint64_t(baseSlice) * p.sliceBytes(), pitchAlign)));
     }
     // one layer of a one-level depth array as 2D (Resident Evil 4's shadow cascades: 32 layers of Depth32Float, each
     // drawn and then sampled on its own): a depth texture is tiled, so the linear rows the branch above gives a colour
@@ -1831,7 +1884,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         (p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray)) {
         d.mipLevels = 1;
         d.depth = 1;
-        return adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_ + uint64_t(baseSlice) * p.sliceBytes(), p.pitchAlign_));
+        return inheritView(adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_ + uint64_t(baseSlice) * p.sliceBytes(), p.pitchAlign_)));
     }
     // a 2D texture as a 2D array of that one slice, or a 1D one as a 1D array (Resident Evil 4 makes such views of its
     // targets, depth buffers and 1D tables, to bind them where a shader takes an array): its levels from 0 are the one
@@ -1842,7 +1895,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.mipLevels = levels;
         std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_, p.pitchAlign_));
         t->layerPitch_ = textureBytes(p.info(), p.width(), p.height(), p.levels());
-        return t;
+        return inheritView(std::move(t));
     }
     // ...and one level of it, the level's rows as the 2D view above
     if (type == TextureType::k2DArray && p.type() == TextureType::k2D && levels == 1 && slices == 1 && !p.info().depth) {
@@ -1853,7 +1906,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.depth = 1;
         uint32_t pitchAlign = 0;
         while (pitchAlign < log2u(info->bytesPerPixel) && L.pitch % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
-        return adopt(new Texture(p.buffer_, d, info, L.pitch, p.offset_ + L.offset, pitchAlign));
+        return inheritView(adopt(new Texture(p.buffer_, d, info, L.pitch, p.offset_ + L.offset, pitchAlign)));
     }
     // a run of a one-level layered texture's slices as a 2D array, six as a cube, or sixes as a cube array: the slices
     // sit sliceBytes apart whichever of them names them, so the run starts BASE_SLICE slices in
@@ -1877,7 +1930,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         }
         std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, pitch, p.offset_ + L.offset + uint64_t(baseSlice) * p.sliceBytes(), pitchAlign));
         t->layerPitch_ = p.sliceBytes();
-        return t;
+        return inheritView(std::move(t));
     }
     refuse(why, asked + ": served are every level from 0 in the texture's own type, one level (or one slice of a one-level array or cube) as 2D, "
                         "one level of a 2D texture as a one-slice 2D array, and a run of a one-level array's or cube's slices as a 2D array, six "

@@ -350,27 +350,39 @@ ca_prof_main(__unused void *argument)
 			mach_msg_type_number_t state_count = ARM_THREAD_STATE64_COUNT;
 			uint64_t stack[CA_PROF_DEPTH] = { 0 }, hash = 0;
 
-			if (threads[t] == self || thread_info(threads[t], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &count) != KERN_SUCCESS ||
-			    thread_suspend(threads[t]) != KERN_SUCCESS) {
+			if (threads[t] == self || thread_info(threads[t], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &count) != KERN_SUCCESS) {
+				mach_port_deallocate(mach_task_self(), threads[t]);
+				continue;
+			}
+			/* Resolve pthread stack bounds BEFORE thread_suspend to avoid deadlocking on libpthread's lock. */
+			uint64_t top = 0, bottom = 0;
+			pthread_t pt = pthread_from_mach_thread_np(threads[t]);
+			if (pt != NULL) {
+				top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pt);
+				const size_t sz = pthread_get_stacksize_np(pt);
+				if (top > sz) bottom = top - (uint64_t)sz;
+			}
+			if (thread_suspend(threads[t]) != KERN_SUCCESS) {
 				mach_port_deallocate(mach_task_self(), threads[t]);
 				continue;
 			}
 			kern_return_t got = thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&state, &state_count);
 			if (got == KERN_SUCCESS) {
-				uint64_t sp = arm_thread_state64_get_sp(state), fp = arm_thread_state64_get_fp(state), top = 0;
-				pthread_t pt = pthread_from_mach_thread_np(threads[t]);
+				uint64_t sp = arm_thread_state64_get_sp(state), fp = arm_thread_state64_get_fp(state);
 
 				/* the frame chain is followed only within the thread's own stack (another thread's frame pointer
 				 * read blindly faulted the window server: SIGSEGV, logs/155201-run.log) */
-				if (pt != NULL) top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pt);
 				stack[0] = arm_thread_state64_get_pc(state);
 				stack[1] = arm_thread_state64_get_lr(state);
-				for (unsigned d = 2; d < CA_PROF_DEPTH && top != 0 && fp >= sp && fp + 16 <= top && (fp & 15) == 0; d++) {
-					const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
+				if (top > bottom && bottom != 0 && sp >= bottom && sp < top) {
+					for (unsigned d = 2; d < CA_PROF_DEPTH && fp >= sp && fp >= bottom && top - fp >= 16 && (fp & 15) == 0; d++) {
+						const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
+						const uint64_t next_fp = record[0];
 
-					stack[d] = record[1];
-					if (record[0] <= fp) break;
-					fp = record[0];
+						stack[d] = record[1];
+						if (next_fp <= fp || next_fp >= top) break;
+						fp = next_fp;
+					}
 				}
 			}
 			thread_resume(threads[t]);
@@ -1532,26 +1544,30 @@ static unsigned hm_function_constants_declared(id function, hakios_metal_constan
 static unsigned
 hm_script_constants(const uint8_t *b, size_t size, hakios_metal_constant *out, unsigned max)
 {
-#define HM_FITS(o, n) ((uint64_t)(o) + (n) <= size)
-	uint32_t root, sub, vec, n, count = 0;
+#define HM_FITS(o, n) ((uint64_t)(n) <= (uint64_t)size && (uint64_t)(o) <= (uint64_t)size - (uint64_t)(n))
+	uint32_t root, n, count = 0;
+	uint64_t sub, vec;
 
-	if (size < 8 || memcmp(b + 4, "AIRC", 4) != 0) {
+	if (b == NULL || size < 8 || memcmp(b + 4, "AIRC", 4) != 0) {
 		return 0;
 	}
 	/* field K of the table at T: its absolute position, or 0 when absent */
 	uint64_t (^field)(uint64_t, unsigned) = ^uint64_t(uint64_t t, unsigned k) {
 		int32_t so;
+		int64_t vts;
 		uint64_t vt;
 		uint16_t vlen, off;
 
 		if (!HM_FITS(t, 4)) return 0;
 		memcpy(&so, b + t, 4);
-		vt = t - (int64_t)so;
+		vts = (int64_t)t - (int64_t)so;
+		if (vts < 0) return 0;
+		vt = (uint64_t)vts;
 		if (!HM_FITS(vt, 4)) return 0;
 		memcpy(&vlen, b + vt, 2);
-		if (4 + 2 * k + 2 > vlen || !HM_FITS(vt + 4 + 2 * k, 2)) return 0;
-		memcpy(&off, b + vt + 4 + 2 * k, 2);
-		return off != 0 ? t + off : 0;
+		if (4u + 2u * k + 2u > vlen || !HM_FITS(vt, 4u + 2u * (uint64_t)k + 2u)) return 0;
+		memcpy(&off, b + vt + 4u + 2u * (uint64_t)k, 2);
+		return off != 0 && HM_FITS(t, (uint64_t)off + 1u) ? t + off : 0;
 	};
 	/* the forward offset stored at position P, followed */
 	uint64_t (^follow)(uint64_t) = ^uint64_t(uint64_t p) {
@@ -1559,18 +1575,18 @@ hm_script_constants(const uint8_t *b, size_t size, hakios_metal_constant *out, u
 
 		if (p == 0 || !HM_FITS(p, 4)) return 0;
 		memcpy(&o, b + p, 4);
-		return HM_FITS(p + o, 1) ? p + o : 0;
+		return HM_FITS(p, (uint64_t)o + 1u) ? p + o : 0;
 	};
 	memcpy(&root, b, 4);
-	sub = (uint32_t)follow(field(root, 2));
-	vec = sub != 0 ? (uint32_t)follow(field(sub, 2)) : 0;
+	sub = follow(field(root, 2));
+	vec = sub != 0 ? follow(field(sub, 2)) : 0;
 	if (vec == 0 || !HM_FITS(vec, 4)) {
 		HM_ONCE("a specialization script that does not hold together (%zu bytes): its function is compiled with no constants\n", size);
 		return 0;
 	}
 	memcpy(&n, b + vec, 4);
-	for (uint32_t e = 0; e < n && count < max && HM_FITS(vec + 4 + 4 * e, 4); e++) {
-		uint64_t et = follow(vec + 4 + 4 * e), fi, ft, fv;
+	for (uint32_t e = 0; e < n && count < max && HM_FITS(vec, 4u + 4u * (uint64_t)e + 4u); e++) {
+		uint64_t et = follow(vec + 4u + 4u * (uint64_t)e), fi, ft, fv;
 		uint16_t index = 0;
 		unsigned bytes;
 
@@ -1578,7 +1594,7 @@ hm_script_constants(const uint8_t *b, size_t size, hakios_metal_constant *out, u
 		fi = field(et, 0);
 		ft = field(et, 1);
 		fv = follow(field(et, 2));
-		if (ft == 0 || fv == 0) continue;
+		if (ft == 0 || fv == 0 || !HM_FITS(ft, 1)) continue;
 		if (fi != 0 && HM_FITS(fi, 2)) memcpy(&index, b + fi, 2);
 		bytes = hm_data_type_bytes((MTLDataType)b[ft]);
 		if (bytes == 0 || !HM_FITS(fv, bytes)) continue;
@@ -2322,7 +2338,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 					[descriptor isRasterizationEnabled] ? 1 : 0);   /* (GPU-44) */
 	if (!hm_set_vertex_descriptor(program, [descriptor vertexDescriptor])) {
 		NSString *why2 = [NSString stringWithFormat:@"the vertex descriptor: %s", hakios_metal_error()];
-		hakios_metal_program_free(program);
+		hm_program_free(program);
 		return [self hakiosRefuse:error what:"a render pipeline" why:why2];
 	}
 	{
@@ -2603,6 +2619,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 	if (handler != NULL) {
 		handler(library, error);
 	}
+	[library release];
 }
 
 /* --- textures --- */
@@ -2676,6 +2693,7 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 	MTLTextureUsage usage;
 	MTLTextureSwizzleChannels swizzle;
 
+	__atomic_fetch_add(&hm_textures_made, 1, __ATOMIC_RELAXED);
 	descriptor = hm_xr10_descriptor(descriptor);   /* (redfin hmv4) */
 	if (hm_timeline_on() && descriptor != nil && [descriptor width] * [descriptor height] >= 500000) {
 		hm_print("timeline: a texture of %lux%lu, format %lu, storage %lu, usage %#lx (not a surface)\n", (unsigned long)[descriptor width],

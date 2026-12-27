@@ -323,3 +323,82 @@ TEST(device_trim_releases_queue_pieces_and_command_streams) {
     hakios_metal_queue_free(q);
     hakios_metal_close(d);
 }
+
+namespace hakios::metal {
+hakios_metal_device* openDeviceForTesting(std::unique_ptr<Transport> t);
+}
+
+// (GPU-49 B19 / B27) Re-materializing a purged buffer or texture on GPU pool OOM must NOT self-deadlock on
+// PurgeBuf::m / PurgeTex::m when newBuffer() calls runPoolPurgeHook() -> purgeVolatileOnly(); failed OOM must keep
+// state Empty; liveBuf() while Volatile must not hold use_count == 2; re-materialized textures stay in byResourceId().
+TEST(gpu49_b19_purge_oom_rematerialization_no_deadlock_and_state) {
+    constexpr unsigned kKeep = 1, kNonVol = 2, kVol = 3, kEmpty = 4;
+    // Budget of 192 KiB (3 x 64 KiB buffers)
+    auto t = std::make_unique<Budget>(std::make_unique<FakeGpu>(true), 192ull << 10);
+    Budget* budget = t.get();
+    hakios_metal_device* d = hakios::metal::openDeviceForTesting(std::move(t));
+    hakios_metal_heap_set(d, 0, 0);
+    hakios_metal_rt_cache_set(d, 0, 0, 0);
+
+    hakios_metal_buffer* b1 = hakios_metal_buffer_new(d, 64ull << 10);
+    hakios_metal_buffer* b2 = hakios_metal_buffer_new(d, 64ull << 10);
+    hakios_metal_buffer* b3 = hakios_metal_buffer_new(d, 64ull << 10);
+    CHECK(b1 != nullptr && b2 != nullptr && b3 != nullptr);
+
+    // Repeated Volatile/NonVolatile cycles must not duplicate volatileBufs entries.
+    for (int i = 0; i < 16; i++) {
+        CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, kVol), kNonVol);
+        CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, kVol), kVol);
+        CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, kNonVol), kVol);
+    }
+
+    // Empty b1 (frees 64 KiB), then fill budget again with b4 (64 KiB) so 192/192 KiB are used.
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, kEmpty), kNonVol);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, kKeep), kEmpty);
+    hakios_metal_buffer* b4 = hakios_metal_buffer_new(d, 64ull << 10);
+    CHECK(b4 != nullptr);
+
+    // Mark b2 Volatile (b2 is NOT exposed, so purgeVolatileOnly can reclaim it).
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b2, kVol), kNonVol);
+    // Calling length/use while Volatile must NOT pin b2 with use_count == 2 (B27).
+    CHECK_EQ(hakios_metal_buffer_length(b2), 64ull << 10);
+
+    // Re-materializing b1 triggers ENOMEM -> runPoolPurgeHook -> purgeVolatileOnly -> purges b2 -> retry succeeds!
+    const int refusedBefore = budget->refused;
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, kNonVol), kEmpty);
+    CHECK(budget->refused > refusedBefore);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b1, kKeep), kNonVol);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b2, kKeep), kEmpty);
+    CHECK(hakios_metal_buffer_contents(b1) != nullptr);
+
+    // Now all 3 live buffers (b1, b3, b4) are NonVolatile: re-materializing b2 hits hard OOM and MUST stay Empty (B27).
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b2, kNonVol), kEmpty);
+    CHECK_EQ(hakios_metal_buffer_set_purgeable(b2, kKeep), kEmpty);
+
+    hakios_metal_buffer_free(b1);
+    hakios_metal_buffer_free(b2);
+    hakios_metal_buffer_free(b3);
+    hakios_metal_buffer_free(b4);
+
+    // Texture OOM re-materialization + Texture::byResourceId() preservation (B19 + B27).
+    hakios_metal_texture* t1 = rt(d, 128, 128);   // 64 KiB
+    hakios_metal_texture* t2 = rt(d, 128, 128);   // 64 KiB
+    hakios_metal_texture* t3 = rt(d, 128, 128);   // 64 KiB
+    const uint64_t t1Id = hakios_metal_texture_resource_id(t1);
+    CHECK(Texture::byResourceId(t1Id) != nullptr);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, kEmpty), kNonVol);
+    CHECK(Texture::byResourceId(t1Id) == nullptr);
+    hakios_metal_texture* t4 = rt(d, 128, 128);   // fills 192/192 KiB
+    CHECK(t4 != nullptr);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t2, kVol), kNonVol);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, kNonVol), kEmpty);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t1, kKeep), kNonVol);
+    CHECK_EQ(hakios_metal_texture_set_purgeable(t2, kKeep), kEmpty);
+    CHECK(Texture::byResourceId(t1Id) != nullptr);
+
+    hakios_metal_texture_free(t1);
+    hakios_metal_texture_free(t2);
+    hakios_metal_texture_free(t3);
+    hakios_metal_texture_free(t4);
+    hakios_metal_close(d);
+}

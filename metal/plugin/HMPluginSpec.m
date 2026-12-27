@@ -64,24 +64,28 @@ hm_ca_module(const uint8_t *lib, size_t size)
 	}
 	memcpy(&funcs, lib + 0x18, 8);
 	memcpy(&bc, lib + 0x48, 8);
-	if (funcs + 8 > size) {
+	if (funcs > size || size - funcs < 8) {
 		return nil;
 	}
 	memcpy(&entry, lib + funcs + 4, 4);
-	for (uint64_t q = funcs + 8, end = funcs + 4 + entry, offt = ~0ull, mdsz = 0; q + 6 <= end && q + 6 <= size;) {
+	const uint64_t end = (uint64_t)entry <= size - (funcs + 4) ? funcs + 4 + (uint64_t)entry : (uint64_t)size;
+	for (uint64_t q = funcs + 8, offt = ~0ull, mdsz = 0; q <= end && end - q >= 6 && q <= size && size - q >= 6;) {
 		uint16_t len;
 
 		if (memcmp(lib + q, "ENDT", 4) == 0) {
 			break;
 		}
 		memcpy(&len, lib + q + 4, 2);
-		if (memcmp(lib + q, "OFFT", 4) == 0 && len == 24 && q + 6 + 24 <= size) {
+		if ((uint64_t)len > size - q - 6) {
+			break;
+		}
+		if (memcmp(lib + q, "OFFT", 4) == 0 && len == 24) {
 			memcpy(&offt, lib + q + 6 + 16, 8);
-		} else if (memcmp(lib + q, "MDSZ", 4) == 0 && len == 8 && q + 6 + 8 <= size) {
+		} else if (memcmp(lib + q, "MDSZ", 4) == 0 && len == 8) {
 			memcpy(&mdsz, lib + q + 6, 8);
 		}
-		q += 6 + len;
-		if ((offt != ~0ull && mdsz != 0) && bc + offt + mdsz <= size) {
+		q += 6u + (uint64_t)len;
+		if (offt != ~0ull && mdsz != 0 && bc <= size && offt <= size - bc && mdsz <= size - bc - offt) {
 			return [NSData dataWithBytes:lib + bc + offt length:(NSUInteger)mdsz];
 		}
 	}
@@ -110,21 +114,29 @@ hm_ca_load(void)
 			return;
 		}
 		memcpy(&sections, d, 4);
-		if (sections > 16 || 4 + 4 * sections > dn) {
+		if (sections > 16 || 4u + 4u * (size_t)sections > dn) {
 			return;
 		}
-		memcpy(off, d + 4, 4 * sections);
+		memcpy(off, d + 4, 4u * (size_t)sections);
 		/* section 1: the functions' labels, in the order of the functions file */
-		if (sections > 7 && off[1] + 4 <= dn) {
+		if (sections > 7 && (size_t)off[1] <= dn && dn - (size_t)off[1] >= 4) {
 			memcpy(&n, d + off[1], 4);
-			for (uint32_t i = 0; i < n && off[1] + 8 + 4 * i <= dn; i++) {
+			for (uint32_t i = 0; i < n && (size_t)off[1] + 8u + 4u * (size_t)i <= dn; i++) {
 				uint32_t r;
 
-				memcpy(&r, d + off[1] + 4 + 4 * i, 4);
-				if (off[1] + r + 16 < dn) {
+				memcpy(&r, d + off[1] + 4 + 4 * (size_t)i, 4);
+				if ((size_t)r <= dn - (size_t)off[1] && dn - (size_t)off[1] - (size_t)r > 16) {
 					const char *label = (const char *)d + off[1] + r + 16;
+					const size_t maxLen = dn - (size_t)off[1] - (size_t)r - 16;
+					const size_t slen = strnlen(label, maxLen);
 
-					[labels addObject:[NSString stringWithUTF8String:strnlen(label, dn - off[1] - r - 16) < 200 ? label : ""]];
+					if (slen < maxLen && slen < 200) {
+						NSString *ns = [[NSString alloc] initWithBytes:label length:slen encoding:NSUTF8StringEncoding];
+						[labels addObject:ns != nil ? ns : @""];
+						[ns release];
+					} else {
+						[labels addObject:@""];
+					}
 				}
 			}
 		}
@@ -136,11 +148,11 @@ hm_ca_load(void)
 			uint64_t total;
 			NSData *module;
 
-			if (m == NULL || (size_t)(m - f) + 0x18 > fn) {
+			if (m == NULL || (size_t)(m - f) > fn || fn - (size_t)(m - f) < 0x18) {
 				break;
 			}
 			memcpy(&total, m + 0x10, 8);
-			if ((size_t)(m - f) + total > fn) {
+			if (total < 0x18 || total > (uint64_t)(fn - (size_t)(m - f))) {
 				break;
 			}
 			if ((module = hm_ca_module(m, (size_t)total)) != nil) {
@@ -149,27 +161,35 @@ hm_ca_load(void)
 			at = (size_t)(m - f) + (size_t)total;
 		}
 		/* section 7: each pipeline's label with its functions' (draw, vert, frag), as strings in its entry */
-		if (sections > 8 && off[7] + 4 <= dn) {
+		if (sections > 8 && (size_t)off[7] <= dn && dn - (size_t)off[7] >= 4 && off[8] >= off[7] && (size_t)off[8] <= dn) {
 			memcpy(&n, d + off[7], 4);
-			for (uint32_t i = 0; i < n && off[7] + 8 + 4 * i <= dn; i++) {
+			for (uint32_t i = 0; i < n && (size_t)off[7] + 8u + 4u * (size_t)i <= dn; i++) {
 				uint32_t r, next = i + 1 < n ? 0 : off[8] - off[7];
 				NSString *draw = nil, *vert = nil, *frag = nil;
 
-				memcpy(&r, d + off[7] + 4 + 4 * i, 4);
+				memcpy(&r, d + off[7] + 4 + 4 * (size_t)i, 4);
 				if (i + 1 < n) {
-					memcpy(&next, d + off[7] + 4 + 4 * (i + 1), 4);
+					memcpy(&next, d + off[7] + 4 + 4 * (size_t)(i + 1), 4);
 				}
-				for (uint32_t q = r; q + 24 < next && off[7] + q + 24 < dn; q++) {
+				if (next < r) continue;
+				const size_t secMax = dn - (size_t)off[7];
+				const size_t limit = (size_t)next < secMax ? (size_t)next : secMax;
+				for (size_t q = r; q + 24 < limit; q++) {
 					const char *s = (const char *)d + off[7] + q;
 
 					if (strncmp(s, "com.apple.coreanimation.", 24) != 0) {
 						continue;
 					}
-					NSString *label = [NSString stringWithUTF8String:s];
-					if ([label hasPrefix:@"com.apple.coreanimation.draw."]) draw = label;
-					else if ([label hasPrefix:@"com.apple.coreanimation.vert."]) vert = label;
-					else if ([label hasPrefix:@"com.apple.coreanimation.frag."]) frag = label;
-					q += (uint32_t)strlen(s);
+					const size_t rem = limit - q;
+					const size_t slen = strnlen(s, rem);
+					if (slen >= rem) break;
+					NSString *label = [[[NSString alloc] initWithBytes:s length:slen encoding:NSUTF8StringEncoding] autorelease];
+					if (label != nil) {
+						if ([label hasPrefix:@"com.apple.coreanimation.draw."]) draw = label;
+						else if ([label hasPrefix:@"com.apple.coreanimation.vert."]) vert = label;
+						else if ([label hasPrefix:@"com.apple.coreanimation.frag."]) frag = label;
+					}
+					q += slen;
 				}
 				if (draw != nil && vert != nil) {
 					hm_ca_pipelines[draw] = frag != nil ? @[vert, frag] : @[vert];
@@ -274,6 +294,7 @@ hm_ca_nearest(NSString *frag)
 __thread int hm_ca_force_nearest;          /* the one retry of a pipeline that would not link compiled whole */
 __thread char hm_ca_pick_of[2][192];       /* this thread's last choice: [0] the fragment stage, [1] the vertex */
 static NSMutableDictionary *hm_ca_program_info;   /* program -> "label: vs pick, fs pick" */
+static NSMutableSet *hm_v7_said;
 
 int
 hm_ca_pick_mode(void)
@@ -337,9 +358,24 @@ hm_ca_constants_text(const hakios_metal_constant *c, unsigned n)
 const char *
 hm_ca_info_of(const void *program)
 {
+	static __thread char buf[512];
+
 	@synchronized ([NSMutableArray class]) {
 		NSString *s = [hm_ca_program_info objectForKey:[NSValue valueWithPointer:program]];
-		return s != nil ? [s UTF8String] : "no pipeline line";
+		if (s == nil) return "no pipeline line";
+		strlcpy(buf, [s UTF8String], sizeof(buf));
+		return buf;
+	}
+}
+
+void
+hm_ca_forget_program(const void *program)
+{
+	if (program == NULL) return;
+	@synchronized ([NSMutableArray class]) {
+		NSValue *key = [NSValue valueWithPointer:program];
+		[hm_ca_program_info removeObjectForKey:key];
+		[hm_v7_said removeObject:key];
 	}
 }
 
@@ -786,7 +822,6 @@ hm_v7_denied_text(const char *text)
 int
 hm_v7_wait(hakios_metal_program *program)
 {
-	static NSMutableSet *said;
 	const char *why = NULL;
 	char text[96];
 	const int after = hm_v7_blame_after();
@@ -808,9 +843,9 @@ hm_v7_wait(hakios_metal_program *program)
 	@synchronized ([NSMutableArray class]) {
 		NSValue *key = [NSValue valueWithPointer:program];
 
-		if (said == nil) said = [[NSMutableSet alloc] init];
-		if (![said containsObject:key]) {
-			[said addObject:key];
+		if (hm_v7_said == nil) hm_v7_said = [[NSMutableSet alloc] init];
+		if (![hm_v7_said containsObject:key]) {
+			[hm_v7_said addObject:key];
 			hm_print("blame: %s (%p, %s): %s; from now on drawn only through programs specialised for its configuration\n",
 				 hakios_metal_program_name(program), (void *)program, hm_ca_info_of(program), why);
 		}

@@ -72,6 +72,24 @@ std::shared_ptr<Buffer> addressed(Buffer* raw) {
 }
 }  // namespace
 
+std::shared_ptr<Buffer> wrapUserMemoryBuffer(std::unique_ptr<Bo> bo, uint64_t length, void (*on_free)(void*), void* ctx) {
+    if (bo == nullptr) return nullptr;
+    Buffer* raw = new Buffer(std::move(bo), length);
+    const uint64_t at = raw->gpuAddress();
+    std::shared_ptr<Buffer> b(raw, [at, on_free, ctx](Buffer* x) {
+        {
+            std::lock_guard<std::mutex> g(gAddressLock);
+            auto it = gByAddress.find(at);
+            if (it != gByAddress.end() && it->second.expired()) gByAddress.erase(it);
+        }
+        delete x;   // closeBo -> NativeAdrenoMethodBoFree (SMMU unmap + unwire) BEFORE caller deallocator runs
+        if (on_free != nullptr) on_free(ctx);
+    });
+    std::lock_guard<std::mutex> g(gAddressLock);
+    gByAddress[at] = b;
+    return b;
+}
+
 std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
     std::lock_guard<std::mutex> g(gAddressLock);
     auto it = gByAddress.upper_bound(address);
@@ -564,7 +582,11 @@ namespace {
 // Buffers over it would close it twice. The deleter takes the lock too, so that a handle the kernel hands out again
 // cannot be met by a Buffer still being destroyed.
 std::mutex gSurfaceLock;
-std::map<std::pair<const Gpu*, uint32_t>, std::weak_ptr<Buffer>> gSurfaceBuffers;
+struct SurfaceBufEntry {
+    std::weak_ptr<Buffer> buffer;
+    std::shared_ptr<bool> ownsHandle;   // (GPU-49 B21) cleared when a newer Buffer takes over kernel handle H
+};
+std::map<std::pair<const Gpu*, uint32_t>, SurfaceBufEntry> gSurfaceBuffers;
 // (upstream 3eafdc21d) ... and by (GPU, surface ID), with what the kernel said of the surface: a surface wrapped again
 // while its buffer lives is answered from here, no call to the kernel. The last kRecentSurfaces wrapped are kept past
 // their last user (a kept buffer holds its surface in the kernel, so its ID is not reused meanwhile).
@@ -650,36 +672,40 @@ std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo*
     const auto key = std::make_pair(static_cast<const Gpu*>(&gpu), bo->handle());
     auto live = gSurfaceBuffers.find(key);
     if (live != gSurfaceBuffers.end()) {
-        if (std::shared_ptr<Buffer> b = live->second.lock()) {
+        if (std::shared_ptr<Buffer> b = live->second.buffer.lock()) {
             gpu.disown(std::move(bo));   // the same handle as the live Buffer's Bo: closed once, by that Bo
             gSurfaceIds[id] = SurfaceEntry{b, *info};
             keepRecent(&gpu, b, &dropped);
             return b;
         }
+        // (GPU-49 B21) The prior Buffer expired and is paused before gSurfaceLock: revoke its ownership of handle H
+        // right now so even if this new Buffer also dies and closes H before the prior Buffer enters its deleter,
+        // the prior Buffer will disown its Bo and never double-close H.
+        if (live->second.ownsHandle != nullptr) *live->second.ownsHandle = false;
     }
     const uint64_t length = bo->size();
     Gpu* owner = &gpu;
-    std::shared_ptr<Buffer> b(new Buffer(std::move(bo), length), [key, id, owner](Buffer* x) {
+    auto ownsHandle = std::make_shared<bool>(true);
+    std::shared_ptr<Buffer> b(new Buffer(std::move(bo), length), [key, id, owner, ownsHandle](Buffer* x) {
         if (gSurfaceDeleterHook != nullptr) gSurfaceDeleterHook();
         std::lock_guard<std::mutex> g(gSurfaceLock);
-        auto it = gSurfaceBuffers.find(key);
-        if (it != gSurfaceBuffers.end() && it->second.expired()) {
-            gSurfaceBuffers.erase(it);
-        } else if (it != gSurfaceBuffers.end()) {
-            // (redfin hmv6, unconditional since hm-int2: was HM_SURFACE_HANDOVER) Between this Buffer's last reference going (often the waiter thread, a completed command
-            // buffer letting go) and this lock, surfaceBuffer met the entry expired and made a NEW Buffer over the same
-            // kernel handle (the transport answers the same handle while the BO is open). Closing it here closed the
-            // new Buffer's handle: every later submission naming that surface was refused with ENOENT (hmt7: the
-            // display surfaces 630/631 after turning back to portrait, 'the driver refused the submission: No such file
-            // or directory' from frame 993 until lock/unlock made new ones). The handle is the new Buffer's now.
+        if (!*ownsHandle) {
+            // (redfin hmv6 + GPU-49 B21) Between this Buffer's last reference going and this lock, surfaceBuffer met
+            // the entry expired and handed handle H over to a newer Buffer. Disown our Bo regardless of whether that
+            // newer Buffer is still alive or has already closed H.
             gSurfaceHandovers.fetch_add(1);
             owner->disown(x->takeBo());
+        } else {
+            auto it = gSurfaceBuffers.find(key);
+            if (it != gSurfaceBuffers.end() && it->second.ownsHandle == ownsHandle) {
+                gSurfaceBuffers.erase(it);
+            }
         }
         auto known = gSurfaceIds.find(id);
         if (known != gSurfaceIds.end() && known->second.buffer.expired()) gSurfaceIds.erase(known);
         delete x;
     });
-    gSurfaceBuffers[key] = b;
+    gSurfaceBuffers[key] = SurfaceBufEntry{b, ownsHandle};
     gSurfaceIds[id] = SurfaceEntry{b, *info};
     keepRecent(&gpu, b, &dropped);
     return b;
@@ -1627,7 +1653,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         // yet when this buffer is committed is counted against it too (it was given up with the ring anyway, unless it
         // was committed after the reset and before the waiter's next look).
         prof::Scope t(prof::kFaultsCommit);
-        cb->faultsAtCommit_ = faultsAtCommitAsked() || !faultsKnown_.load() ? gpu_.faults() : faultsSeen_.load();
+        const bool exact = faultsAtCommitAsked() || !faultsKnown_.load();
+        cb->faultsExact_ = exact;
+        cb->faultsAtCommit_ = exact ? gpu_.faults() : faultsSeen_.load();
     }
     int e;
     {
@@ -1675,7 +1703,9 @@ void CommandQueue::recoverAfterReset(CommandBuffer& hung, uint64_t faults) {
     reuseForget();   // (GPU-33)
     size_t behind = 0, after = 0;
     for (size_t i = 1; i < inFlight_.size(); i++) {
-        if (inFlight_[i]->faultsAtCommit_ < faults) behind++; else after++;
+        // (GPU-49 B26) Only resubmit buffers whose commit-time fault count was queried directly from the kernel:
+        // with HM_FAULTS_AT_COMMIT=0 a stale faultsSeen_ cannot prove a buffer did not already run post-reset.
+        if (inFlight_[i]->faultsExact_ && inFlight_[i]->faultsAtCommit_ < faults) behind++; else after++;
     }
     render::notify("reset recovery: 1/3 GPU reset " + std::to_string(faults) + ": the buffer on fence " + std::to_string(hung.fence_) +
                    " failed (it hung, or the GPU was reset under it); " + std::to_string(behind) + " of this queue's buffers given up behind it, " +
@@ -1955,7 +1985,10 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             prof::Scope t(prof::kFinish);   // (ws-hm-perf)
             cb->finish(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);
         }
-        if (poisoned) cb->owner_.reset();
+        // (GPU-49 B20) Keep CommandQueue alive across g.lock()/inFlight_.pop_front()/g.unlock() before releasing
+        // cb->owner_ on a poisoned CB so ~CommandQueue() cannot destroy `this` while waiter() still uses it.
+        std::shared_ptr<CommandQueue> keepQueue;
+        if (poisoned) keepQueue = std::move(cb->owner_);
         prof::buffer();
         g.lock();
         auto doneCb = std::move(inFlight_.front());
@@ -1966,6 +1999,7 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         g.unlock();
         doneCb.reset();
         cb.reset();
+        keepQueue.reset();
         if (*orphaned) return;
         g.lock();
     }

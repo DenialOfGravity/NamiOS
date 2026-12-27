@@ -1640,3 +1640,84 @@ TEST(gpu46_pack_factors) {
         CHECK(same);
     }
 }
+
+// (GPU-49 B22) HM_CS_BATCH must (a) flush UCHE (CACHE_FLUSH_TS) before an indirect dispatch or CP-read UBO hazard,
+// and (b) compare post-pack shared memory size so a larger pack factor re-emits SP_CS_CTRL_REG1.SHARED_SIZE.
+TEST(gpu49_b22_cs_batch_indirect_flush_and_packed_shared_size) {
+    // (a) Batched dispatch 1 writes `args`, dispatch 2 runs dispatchIndirect(args): must flush between them (2 flushes).
+    {
+        Rig r;
+        auto args = buffer(r, 4096, 0);
+        auto out = buffer(r, 4096, 0);
+        auto* aw = static_cast<uint32_t*>(args->contents());
+        aw[0] = 2; aw[1] = 1; aw[2] = 1;
+        auto cb = r.queue->commandBuffer();
+        const uint32_t c[4] = {0x1234, 0, 0, 0};
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{args.get(), 0}}, c));
+        Bindings b2;
+        b2.buffers = {Binding{out.get(), 0}};
+        CHECK(cb->dispatchIndirect(kernels::fill_id, *args, 0, nullptr, b2, c));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const std::vector<uint32_t> w = cb->streamForTesting();
+        uint32_t flushes = 0, execDirect = 0, execIndirect = 0;
+        size_t firstFlush = size_t(-1), indAt = size_t(-1);
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kBad) break;
+            if (h.kind == pm4::Header::kCommand) {
+                if (h.opcode == a6xx::CP_EXEC_CS) execDirect++;
+                if (h.opcode == a6xx::CP_EXEC_CS_INDIRECT) { execIndirect++; indAt = i; }
+                if (h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0xffu) == a6xx::CACHE_FLUSH_TS) {
+                    if (firstFlush == size_t(-1)) firstFlush = i;
+                    flushes++;
+                }
+            }
+            i += 1 + h.count;
+        }
+        CHECK_EQ(execDirect, 1u);
+        CHECK_EQ(execIndirect, 1u);
+        CHECK_EQ(flushes, 2u);
+        CHECK(firstFlush < indAt);
+    }
+    // (b) Consecutive packed dispatches of the same kernel with larger pack factor must re-emit SP_CS_CTRL_REG1.
+    {
+        Rig r;
+        auto out = buffer(r, 4096, 0);
+        Kernel k = kernels::fill_id;
+        k.localSizeVariable = true;
+        k.doubleThreadsize = false;
+        k.hasBarrier = 0;
+        k.sharedSize = 2048;   // stride 2048 -> pack 2x1x1 = 4096, pack 4x1x1 = 8192
+        const uint32_t groups[3] = {16, 1, 1}, local[3] = {4, 1, 1};
+        const uint32_t c[4] = {0x5678, 0, 0, 0};
+        compute::Options o1, o2;
+        o1.packed = true; o1.pack[0] = 2; o1.pack[1] = 1; o1.pack[2] = 1;
+        o2.packed = true; o2.pack[0] = 4; o2.pack[1] = 1; o2.pack[2] = 1;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(k, groups, local, {Binding{out.get(), 0}}, c, o1));
+        CHECK(cb->dispatch(k, groups, local, {Binding{out.get(), 0}}, c, o2));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const std::vector<uint32_t> w = cb->streamForTesting();
+        std::vector<uint32_t> ctrl1Vals;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kBad) break;
+            if (h.kind == pm4::Header::kRegisters) {
+                for (uint32_t k2 = 0; k2 < h.count; k2++) {
+                    if (h.reg + k2 == a6xx::REG_A6XX_SP_CS_CTRL_REG1) ctrl1Vals.push_back(w[i + 1 + k2]);
+                }
+            }
+            i += 1 + h.count;
+        }
+        CHECK_EQ(ctrl1Vals.size(), size_t(2));
+        if (ctrl1Vals.size() == 2) {
+            CHECK(ctrl1Vals[1] != ctrl1Vals[0]);
+        }
+    }
+}

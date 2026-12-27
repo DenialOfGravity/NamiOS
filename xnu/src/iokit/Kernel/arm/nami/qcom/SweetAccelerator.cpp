@@ -46,6 +46,7 @@
 #include "SweetSurface.h"
 #include "SweetGPUABI.h"
 #include "SweetTrace.h"     /* 0994 */
+#include "nami_gpu.h"
 #define SWEET_V2_SUBMIT_FLAGS   (NativeAdrenoAbiSubmitWritesDisplay | NativeAdrenoAbiSubmitSurfaceMask | \
                                  NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent)  /* 1104; 1105: + surface id; 1258: + BO list; 1314 */
 #define SWEET_V2_HOLD_MAX       128     /* 1258: surfaces held per submission (more: counted, not held) */
@@ -135,6 +136,58 @@ OSDefineMetaClassAndStructors(NamiAccelerator, IOAcceleratorES);
 
 static NamiAccelerator *sweet_mtl_service;     /* 1098: the published service, never released */
 
+static void
+sweet_accel_set_num(OSDictionary *d, const char *key, uint64_t v, unsigned bits)
+{
+	OSNumber *n = OSNumber::withNumber(v, bits);
+	if (n != NULL) {
+		d->setObject(key, n);
+		n->release();
+	}
+}
+
+/* SYS-18: publish vendor-neutral GPU hardware capabilities on IOAcceleratorES as `NamiGPUCaps`. */
+static void
+sweet_accel_publish_caps(const struct nami_gpu_caps *caps)
+{
+	if (sweet_mtl_service == NULL || caps == NULL || caps->valid == 0) {
+		return;
+	}
+	OSDictionary *d = OSDictionary::withCapacity(12);
+	if (d == NULL) {
+		return;
+	}
+	sweet_accel_set_num(d, "chip-id", caps->chip_id, 32);
+	if (caps->gpu_name[0] != '\0') {
+		OSString *s = OSString::withCString(caps->gpu_name);
+		if (s != NULL) {
+			d->setObject("gpu-name", s);
+			s->release();
+		}
+		sweet_mtl_service->setProperty("model", caps->gpu_name);
+	}
+	sweet_accel_set_num(d, "max-threads-per-threadgroup", caps->max_threads_per_threadgroup, 32);
+	sweet_accel_set_num(d, "max-threadgroup-memory", caps->max_threadgroup_memory, 32);
+	sweet_accel_set_num(d, "min-linear-texture-alignment", caps->min_linear_texture_alignment, 32);
+	sweet_accel_set_num(d, "sample-count-mask", caps->sample_count_mask, 32);
+	sweet_accel_set_num(d, "max-buffer-length", caps->max_buffer_length, 64);
+	sweet_accel_set_num(d, "hw-feature-flags", caps->hw_feature_flags, 32);
+	sweet_accel_set_num(d, "gmem-bytes", caps->gmem_bytes, 32);
+	sweet_accel_set_num(d, "max-viewport-count", caps->max_viewport_count, 32);
+	sweet_mtl_service->setProperty("NamiGPUCaps", d);
+	d->release();
+	IOLog("NAMI MTL: published NamiGPUCaps (%s chip 0x%08x flags 0x%x tg %u shmem %u align %u msaa 0x%x buf %lluMB vp %u)\n",
+	    caps->gpu_name[0] ? caps->gpu_name : "Adreno",
+	    caps->chip_id,
+	    caps->hw_feature_flags,
+	    caps->max_threads_per_threadgroup,
+	    caps->max_threadgroup_memory,
+	    caps->min_linear_texture_alignment,
+	    caps->sample_count_mask,
+	    (unsigned long long)(caps->max_buffer_length >> 20),
+	    caps->max_viewport_count);
+}
+
 IOService *
 NamiAccelerator::probe(IOService *provider, SInt32 *score)
 {
@@ -157,6 +210,7 @@ NamiAccelerator::start(IOService *provider)
 	setProperty("MetalPluginClassName", "NamiMetalDevice");
 	setProperty("IOGLBundleName", "NamiMetal");
 	sweet_mtl_service = this;
+	nami_gpu_caps_set_observer(sweet_accel_publish_caps);
 	registerService();
 	IOLog("NAMI MTL: IOAcceleratorES published (MetalPluginName NamiMetal)\n");
 	return true;
@@ -952,8 +1006,10 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		 * redfin A620 (0904): chip id 0x06020000 (Mesa FD620), 512 KB GMEM at 0x100000, highest bank bit 14,
 		 * UBWC 3 (DT qcom,ubwc-mode = 3: sweet_a6xx.c programs AMSBC), level 2+3 swizzle as on flame.
 		 */
-		rp->chip_id = 0x06020000;
-		rp->gmem_bytes = 0x80000;
+		struct nami_gpu_caps caps;
+		bool has_caps = nami_gpu_caps_get(&caps);
+		rp->chip_id = (has_caps && caps.chip_id != 0) ? caps.chip_id : 0x06020000u;
+		rp->gmem_bytes = (has_caps && caps.gmem_bytes != 0) ? caps.gmem_bytes : 0x80000u;
 		rp->gmem_base = 0x100000;
 		rp->uche_trap_base = 0x1fffffffff000ULL;
 		rp->va_start = fWinBase;

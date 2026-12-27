@@ -108,7 +108,26 @@ struct a6xx_chip_desc {
 	const uint32_t *fallback_gpu_khz;
 	const uint32_t *fallback_gpu_lvl;
 	uint32_t fallback_gpu_n;
+
+	/* Hardware compute/render capabilities (SYS-18, published to core/nami_gpu.h) */
+	uint32_t max_threads_per_threadgroup;
+	uint32_t max_threadgroup_memory;
+	uint32_t min_linear_texture_alignment;
+	uint32_t sample_count_mask;
+	uint64_t max_buffer_length;
+	uint32_t max_viewport_count;
+	uint32_t hw_feature_flags;
 };
+
+/* Adreno A6xx hardware capability flags (translated to NAMI_GPU_CAP_* in sweet_a6xx.c) */
+#define A6_HW_CAP_UBWC           (1u << 0)
+#define A6_HW_CAP_XR10           (1u << 1)
+#define A6_HW_CAP_ASTC           (1u << 2)
+#define A6_HW_CAP_NONUNIFORM_TG  (1u << 3)
+#define A6_HW_CAP_3D             (1u << 4)
+#define A6_HW_CAP_ALL_A6XX       (A6_HW_CAP_UBWC | A6_HW_CAP_XR10 | A6_HW_CAP_ASTC | \
+                                  A6_HW_CAP_NONUNIFORM_TG | A6_HW_CAP_3D)
+#define A6_SAMPLE_MASK_1_2_4     ((1u << 1) | (1u << 2) | (1u << 4))
 
 #define A6_PROT_RDONLY(r, l)	((((uint32_t)(l) & 0x3fffu) << 18) | ((uint32_t)(r) & 0x3ffffu))
 #define A6_PROT_NORDWR(r, l)	((1u << 31) | A6_PROT_RDONLY((r), (l)))
@@ -233,6 +252,13 @@ static const struct a6xx_chip_desc a6xx_chip_catalog[] = {
 		.fallback_gpu_khz = a620_fallback_khz,
 		.fallback_gpu_lvl = a620_fallback_lvl,
 		.fallback_gpu_n = (uint32_t)(sizeof(a620_fallback_khz) / sizeof(a620_fallback_khz[0])),
+		.max_threads_per_threadgroup = 1024u,
+		.max_threadgroup_memory = 32768u,
+		.min_linear_texture_alignment = 64u,
+		.sample_count_mask = A6_SAMPLE_MASK_1_2_4,
+		.max_buffer_length = 256ull << 20,
+		.max_viewport_count = 16u,
+		.hw_feature_flags = A6_HW_CAP_ALL_A6XX,
 	},
 
 	/* Adreno 618 — Qualcomm SM7150 (Snapdragon 730G, e.g. Pixel 4a sunfish): UNVERIFIED structural slot */
@@ -298,6 +324,13 @@ static const struct a6xx_chip_desc a6xx_chip_catalog[] = {
 		.fallback_gpu_khz = a618_fallback_khz,
 		.fallback_gpu_lvl = a618_fallback_lvl,
 		.fallback_gpu_n = (uint32_t)(sizeof(a618_fallback_khz) / sizeof(a618_fallback_khz[0])),
+		.max_threads_per_threadgroup = 1024u,
+		.max_threadgroup_memory = 32768u,
+		.min_linear_texture_alignment = 64u,
+		.sample_count_mask = A6_SAMPLE_MASK_1_2_4,
+		.max_buffer_length = 256ull << 20,
+		.max_viewport_count = 16u,
+		.hw_feature_flags = A6_HW_CAP_ALL_A6XX,
 	},
 
 	/* Adreno 619 — Qualcomm SM6350/SM7225 (Snapdragon 750G/695): UNVERIFIED structural slot */
@@ -363,6 +396,13 @@ static const struct a6xx_chip_desc a6xx_chip_catalog[] = {
 		.fallback_gpu_khz = a620_fallback_khz,
 		.fallback_gpu_lvl = a620_fallback_lvl,
 		.fallback_gpu_n = (uint32_t)(sizeof(a620_fallback_khz) / sizeof(a620_fallback_khz[0])),
+		.max_threads_per_threadgroup = 1024u,
+		.max_threadgroup_memory = 32768u,
+		.min_linear_texture_alignment = 64u,
+		.sample_count_mask = A6_SAMPLE_MASK_1_2_4,
+		.max_buffer_length = 256ull << 20,
+		.max_viewport_count = 16u,
+		.hw_feature_flags = A6_HW_CAP_ALL_A6XX,
 	},
 
 	/* Adreno 640 — Qualcomm SM8150 (Snapdragon 855, e.g. Pixel 4 flame): UNVERIFIED structural slot */
@@ -428,6 +468,13 @@ static const struct a6xx_chip_desc a6xx_chip_catalog[] = {
 		.fallback_gpu_khz = a640_fallback_khz,
 		.fallback_gpu_lvl = a640_fallback_lvl,
 		.fallback_gpu_n = (uint32_t)(sizeof(a640_fallback_khz) / sizeof(a640_fallback_khz[0])),
+		.max_threads_per_threadgroup = 1024u,
+		.max_threadgroup_memory = 32768u,
+		.min_linear_texture_alignment = 64u,
+		.sample_count_mask = A6_SAMPLE_MASK_1_2_4,
+		.max_buffer_length = 256ull << 20,
+		.max_viewport_count = 16u,
+		.hw_feature_flags = A6_HW_CAP_ALL_A6XX,
 	},
 
 	/* Adreno 650 — Qualcomm SM8250 (Snapdragon 865): UNVERIFIED structural slot */
@@ -493,6 +540,13 @@ static const struct a6xx_chip_desc a6xx_chip_catalog[] = {
 		.fallback_gpu_khz = a650_fallback_khz,
 		.fallback_gpu_lvl = a650_fallback_lvl,
 		.fallback_gpu_n = (uint32_t)(sizeof(a650_fallback_khz) / sizeof(a650_fallback_khz[0])),
+		.max_threads_per_threadgroup = 1024u,
+		.max_threadgroup_memory = 32768u,
+		.min_linear_texture_alignment = 64u,
+		.sample_count_mask = A6_SAMPLE_MASK_1_2_4,
+		.max_buffer_length = 256ull << 20,
+		.max_viewport_count = 16u,
+		.hw_feature_flags = A6_HW_CAP_ALL_A6XX,
 	},
 };
 

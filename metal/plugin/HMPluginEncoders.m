@@ -154,7 +154,10 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 
 	for (NSUInteger z = 0; z < sliceCount; z++) {
 		for (NSUInteger l = 0; l < levelCount; l++) {
-			NSUInteger w = [sourceTexture width] >> (sourceLevel + l), h = [sourceTexture height] >> (sourceLevel + l), d = depth >> (sourceLevel + l);
+			const NSUInteger shift = sourceLevel + l;
+			NSUInteger w = shift < 64 ? ([sourceTexture width] >> shift) : 0;
+			NSUInteger h = shift < 64 ? ([sourceTexture height] >> shift) : 0;
+			NSUInteger d = shift < 64 ? (depth >> shift) : 0;
 
 			[self copyFromTexture:sourceTexture sourceSlice:sourceSlice + z sourceLevel:sourceLevel + l sourceOrigin:MTLOriginMake(0, 0, 0)
 				   sourceSize:MTLSizeMake(w ? w : 1, h ? h : 1, d ? d : 1) toTexture:destinationTexture
@@ -201,9 +204,14 @@ static hakios_metal_texture *
 hm_rows_texture(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal_buffer *buffer, uint64_t offset,
 		uint64_t bytesPerRow, hakios_metal_texture *like, MTLSize size, hakios_metal_buffer **staging, uint64_t *stagedPitch)
 {
+	const uint64_t bpp = hakios_metal_texture_bytes_per_pixel(like);
+	const uint64_t rowBytes = bpp * (uint64_t)size.width;
 	hakios_metal_texture *rows;
 
 	*staging = NULL;
+	if (bpp == 0 || rowBytes == 0 || bytesPerRow < rowBytes) {
+		return NULL;
+	}
 	*stagedPitch = bytesPerRow;
 	if (offset % 64 != 0 || bytesPerRow % 64 != 0) {
 		*stagedPitch = (bytesPerRow + 63) & ~(uint64_t)63;
@@ -225,6 +233,10 @@ static BOOL
 hm_rows_in(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal_buffer *from, uint64_t offset, uint64_t bytesPerRow, MTLSize size,
 	   hakios_metal_texture *to, NSUInteger level, NSUInteger slice, MTLOrigin origin)
 {
+	const uint64_t rowBytes = (uint64_t)hakios_metal_texture_bytes_per_pixel(to) * (uint64_t)size.width;
+	if (bytesPerRow == 0 && size.height == 1 && rowBytes != 0) {
+		bytesPerRow = rowBytes;
+	}
 	hakios_metal_buffer *staging;
 	uint64_t pitch;
 	int failed = 0;
@@ -241,7 +253,7 @@ hm_rows_in(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal_
 
 		for (NSUInteger y = 0; y < size.height && !failed; y++) {
 			uint64_t at = offset + (uint64_t)y * bytesPerRow;
-			uint64_t n = at < length ? MIN(bytesPerRow, length - at) : 0;   /* the last row may end early */
+			uint64_t n = at < length ? MIN(MIN(rowBytes, bytesPerRow), length - at) : 0;   /* the last row may end early */
 
 			failed = hakios_metal_cb_copy(cb, from, at, staging, (uint64_t)y * pitch, n) != 0;
 		}
@@ -264,6 +276,10 @@ static BOOL
 hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal_texture *from, NSUInteger level, NSUInteger slice, MTLOrigin origin,
 	    MTLSize size, hakios_metal_buffer *to, uint64_t offset, uint64_t bytesPerRow)
 {
+	const uint64_t rowBytes = (uint64_t)hakios_metal_texture_bytes_per_pixel(from) * (uint64_t)size.width;
+	if (bytesPerRow == 0 && size.height == 1 && rowBytes != 0) {
+		bytesPerRow = rowBytes;
+	}
 	hakios_metal_buffer *staging;
 	uint64_t pitch;
 	int failed;
@@ -279,9 +295,6 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 					    (unsigned)size.height, rows, 0, 0, 0, 0, (unsigned)size.width, (unsigned)size.height, 0) != 0;
 	if (staging != NULL) {
 		uint64_t length = hakios_metal_buffer_length(to);
-
-		/* only the row's own bytes: what lies between rows in the destination is the caller's and is not written */
-		uint64_t rowBytes = (uint64_t)hakios_metal_texture_bytes_per_pixel(from) * size.width;
 
 		for (NSUInteger y = 0; y < size.height && !failed; y++) {
 			uint64_t at = offset + (uint64_t)y * bytesPerRow;
@@ -352,12 +365,19 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 		 * commands before it write into the buffer */
 		if ((format < 130 || format > 236) && (format < 550 || format > 555) && (planes || sourceSize.depth == 1)) {
 			BOOL done = YES;
+			NSUInteger queued = 0;
 
 			for (NSUInteger z = 0; z < sourceSize.depth && done; z++) {
 				done = hm_rows_in(self, cb, from, sourceOffset + (uint64_t)z * sourceBytesPerImage, sourceBytesPerRow, sourceSize, to,
 						  destinationLevel, planes ? destinationOrigin.z + z : destinationSlice, destinationOrigin);
+				if (done) queued++;
 			}
 			if (done) return;
+			if (queued > 0) {
+				/* Earlier slices were already encoded on the GPU CB; never fall back to out-of-order CPU replace_3d. */
+				hakios_metal_cb_refuse(cb, "a multi-slice buffer-to-texture copy failed mid-slice");
+				return;
+			}
 		}
 		/* (upstream d7170b7f) check source bytes against the buffer before reading */
 		if (base == NULL || (!planes && sourceSize.depth != 1) ||
@@ -448,6 +468,40 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 		hm_print("refused: %s\n", why);
 		hakios_metal_cb_refuse(cb, why);
 		return;
+	}
+	{
+		const unsigned format = hakios_metal_texture_format(from);
+		if (format >= 130 && format <= 236) {
+			uint8_t *base = (uint8_t *)hakios_metal_buffer_contents(to);
+			const BOOL multi = planes || hm_layered(hakios_metal_texture_type(from));
+			int rc;
+
+			if (base == NULL ||
+			    hakios_metal_buffer_holds_region(to, destinationOffset, from, (unsigned)sourceSize.width, (unsigned)sourceSize.height,
+							     multi ? (unsigned)sourceSize.depth : 0, destinationBytesPerRow,
+							     multi ? destinationBytesPerImage : 0) != 0) {
+				hm_print("refused: a texture-to-buffer copy of %lux%lux%lu from block format %u: %s\n",
+					 (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth, format,
+					 base == NULL ? "the buffer is mapped nowhere" : hakios_metal_error());
+				hakios_metal_cb_refuse(cb, "a texture-to-buffer copy from a block-compressed texture");
+				return;
+			}
+			rc = multi
+				? hakios_metal_texture_read_3d(from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+							       (unsigned)(planes ? sourceOrigin.z : sourceSlice), (unsigned)sourceSize.width,
+							       (unsigned)sourceSize.height, (unsigned)sourceSize.depth, base + destinationOffset,
+							       destinationBytesPerRow, destinationBytesPerImage)
+				: hakios_metal_texture_read_level(from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+								  (unsigned)sourceSize.width, (unsigned)sourceSize.height, base + destinationOffset,
+								  destinationBytesPerRow);
+			if (rc != 0) {
+				hm_print("refused: a texture-to-buffer copy of %lux%lux%lu from block format %u: %s\n",
+					 (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth, format,
+					 hakios_metal_error());
+				hakios_metal_cb_refuse(cb, "a texture-to-buffer copy from a block-compressed texture");
+			}
+			return;
+		}
 	}
 	for (NSUInteger z = 0; z < sourceSize.depth; z++) {
 		if (!hm_rows_out(self, cb, from, sourceLevel, planes ? sourceOrigin.z + z : sourceSlice, sourceOrigin, sourceSize, to,
@@ -668,12 +722,11 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 		if (hm_wb_sync()) {   /* (ws-hm-alib) HM_WB_SYNC */
 			[(NamiMetalCommandBuffer *)_commandBuffer hakiosAddWriteBack:texture blit:NO];
 		} else {
-		NamiMetalTexture *written = [(NamiMetalTexture *)texture retain];
-		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-			(void)cb;
-			[written hakiosWriteBackShadowFrom:cb];   /* (redfin hmv12) */
-			[written release];
-		}];
+			/* Block_copy retains written automatically under MRC; no manual retain/release so uncommitted CBs cannot leak. */
+			NamiMetalTexture *written = (NamiMetalTexture *)texture;
+			[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+				[written hakiosWriteBackShadowFrom:cb];   /* (redfin hmv12) */
+			}];
 		}
 	}
 	if (texture != nil && index + 1 > _highestTexture) {
@@ -827,10 +880,13 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 	 * buffer then ends in error with that sentence, and it is printed here as well. The arrays go up to their
 	 * watermarks: an entry past what the kernel declares is ignored there, as Metal ignores it. */
 	hakios_metal_cb_set_threadgroup_length(cb, (unsigned)_threadgroupLength);
-	if (args != nil && ![args respondsToSelector:@selector(hakiosBuffer)]) {
+	if (args != nil && ![args isKindOfClass:[NamiMetalBuffer class]]) {
 		hm_print("refused: an indirect dispatch whose argument buffer is not this device's; the command buffer is failed\n");
 		hakios_metal_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
 		return;
+	}
+	if (args != nil && [(NamiMetalBuffer *)args hakiosHasCallerBytes]) {
+		[(NamiMetalBuffer *)args hakiosBeginUseOn:_commandBuffer];
 	}
 	if (args != nil ? hakios_metal_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(NamiMetalBuffer *)args hakiosBuffer], (uint64_t)offset, t,
 							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
@@ -1144,6 +1200,13 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 	}
 }
 
+- (void)hakiosSetVisibilityBuffer:(NamiMetalBuffer *)buffer
+{
+	[buffer retain];
+	[_visibilityBuffer release];
+	_visibilityBuffer = buffer;
+}
+
 - (void)dealloc
 {
 	for (unsigned i = 0; i < 8; i++) {
@@ -1155,6 +1218,7 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 	[_stencilResolveFrom release];
 	[_stencilResolveTo release];
 	[_colorTexture release];
+	[_visibilityBuffer release];
 	[_pipeline release];
 	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
 		[_vsBuffers[i] release];
@@ -1304,6 +1368,11 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 	offsets[index] = offset;
 	if (_hmFast) {   /* (ws-hm-plugcpu) */
 		(table == _vsBuffers ? _hmVsH : _hmFsH)[index] = buffer != nil ? [(NamiMetalBuffer *)buffer hakiosBuffer] : NULL;
+	}
+	{
+		uint32_t *mask = (table == _vsBuffers) ? &_vsCallerMask : &_fsCallerMask;
+		if (buffer != nil && [(NamiMetalBuffer *)buffer hakiosHasCallerBytes]) *mask |= (1u << index);
+		else *mask &= ~(1u << index);
 	}
 	if (buffer != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
@@ -1817,12 +1886,21 @@ hm_note_constants(const void *program, NSString *constants)
 	}
 }
 
+void
+hm_forget_constants(const void *program)
+{
+	if (program == NULL) return;
+	@synchronized ([NSMutableDictionary class]) {
+		[hm_program_constants removeObjectForKey:[NSValue valueWithPointer:program]];
+	}
+}
+
 static NSString *
 hm_constants_of(const void *program)
 {
 	@synchronized ([NSMutableDictionary class]) {
 		NSString *c = [hm_program_constants objectForKey:[NSValue valueWithPointer:program]];
-		return c != nil ? c : @"";
+		return c != nil ? [[c retain] autorelease] : @"";
 	}
 }
 
@@ -1873,23 +1951,23 @@ void
 hm_dump_config(const char *program, hakios_metal_buffer *const *buffers, const uint64_t *offsets, unsigned count)
 {
 	static char name[64];
-	static int state = -1;
+	static int state;
 	static NSMutableSet *seen;
+	static dispatch_once_t once;
 
-	if (state < 0) {
+	dispatch_once(&once, ^{
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		state = 0;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_dump=cfg:")) != NULL) {
 			at += strlen("metal_dump=cfg:");
 			for (size_t i = 0; i + 1 < sizeof(name) && at[i] != '\0' && at[i] != ' '; i++) name[i] = at[i];
 			state = name[0] != '\0';
-			seen = [[NSMutableSet alloc] init];
+			if (state) seen = [[NSMutableSet alloc] init];
 		}
-	}
-	if (state != 1 || program == NULL || strstr(program, name) == NULL || [seen count] >= 40) return;
+	});
+	if (state != 1 || program == NULL || strstr(program, name) == NULL) return;
 	for (unsigned i = 0; i < count; i++) {
 		if (buffers[i] == NULL) continue;
 		const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[i]);
@@ -1899,8 +1977,14 @@ hm_dump_config(const char *program, hakios_metal_buffer *const *buffers, const u
 		char hex[2 * 128 + 1];
 		for (uint64_t k = 0; k < n; k++) snprintf(hex + 2 * k, 3, "%02x", bytes[offsets[i] + k]);
 		NSString *key = [NSString stringWithFormat:@"%u:%s", i, hex];
-		if ([seen containsObject:key]) continue;
-		[seen addObject:key];
+		BOOL emit = NO;
+		@synchronized (seen) {
+			if ([seen count] < 40 && ![seen containsObject:key]) {
+				[seen addObject:key];
+				emit = YES;
+			}
+		}
+		if (!emit) continue;
 		hm_print("cfg: %s fragment buffer %u (%llu bytes from %llu): %s\n", program, i, (unsigned long long)(length - offsets[i]),
 			 (unsigned long long)offsets[i], hex);
 	}
@@ -1933,19 +2017,7 @@ hm_luma_boost_left_out(const char *program)
 		HM_ONCE("luma_boost: drawn (the luma-boost knob is on)\n");
 		return NO;
 	}
-	{   /* (redfin hm-int2) the dispatcher's knob, its value now */
-		static volatile int *knob = (volatile int *)-1;
-
-		if (knob == (volatile int *)-1) {
-			const char *a = getenv("HM_LUMA_KNOB");
-
-			knob = a != NULL ? (volatile int *)(uintptr_t)strtoull(a, NULL, 16) : NULL;
-		}
-		if (knob != NULL && *knob) {
-			HM_ONCE("luma_boost: drawn (the luma-boost knob is on)\n");
-			return NO;
-		}
-	}
+	/* Note (B12): legacy HM_LUMA_KNOB raw pointer dereference removed. */
 	return !keep;
 }
 
@@ -1995,20 +2067,19 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	uint64_t tpidr = 0;
 
 	if (began != 0) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */
+	BOOL hmSampled = NO;
 	if (began != 0 && hm_sampling()) {
 		static dispatch_once_t once;
 		dispatch_once(&once, ^{
 			pthread_t th;
 			pthread_create(&th, NULL, hm_sampler, NULL);
 		});
-		hm_sample_thread = mach_thread_self();
+		hmSampled = hm_sample_enter();
 	}
 	[self hakiosDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:indexType
 		 indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance];
-	if (began != 0 && hm_sampling()) {
-		const mach_port_t me = hm_sample_thread;
-		hm_sample_thread = 0;
-		mach_port_deallocate(mach_task_self(), me);
+	if (hmSampled) {
+		hm_sample_leave(YES);
 	}
 	if (began != 0) hm_fps_drew(hm_now() - began, (unsigned)(tpidr & 0xfff));
 	if (began != 0) hm_fps_set_last_tpidr(tpidr);
@@ -2071,6 +2142,18 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
 	}
 	}   /* (ws-hm-plugcpu) */
+	if (__builtin_expect(_vsCallerMask != 0, 0)) {
+		for (uint32_t m = _vsCallerMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _vsHighest && _vsBuffers[i] != nil) [_vsBuffers[i] hakiosBeginUseOn:_commandBuffer];
+		}
+	}
+	if (__builtin_expect(_fsCallerMask != 0, 0)) {
+		for (uint32_t m = _fsCallerMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _fsHighest && _fsBuffers[i] != nil) [_fsBuffers[i] hakiosBeginUseOn:_commandBuffer];
+		}
+	}
 	if (__builtin_expect(_vsHighestTexture != 0 || _vsHighestSampler != 0 || _vsTexSent, 0)) {
 		_vsTexSent = (_vsHighestTexture != 0 || _vsHighestSampler != 0);
 		hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
@@ -2109,8 +2192,14 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse(cb, "an indexed draw from a buffer that is not this device's");
 		return;
 	}
+	if (indexBuffer != nil && [(NamiMetalBuffer *)indexBuffer hakiosHasCallerBytes]) {
+		[(NamiMetalBuffer *)indexBuffer hakiosBeginUseOn:_commandBuffer];
+	}
 	/* a word this encoder has not counted into yet starts from zero: Metal's result is the pass's count */
 	if (_pass.visibility_mode != 0) {
+		if (_visibilityBuffer != nil && [_visibilityBuffer hakiosHasCallerBytes]) {
+			[_visibilityBuffer hakiosBeginUseOn:_commandBuffer];
+		}
 		if (_visibilityCounted == nil) _visibilityCounted = [[NSMutableIndexSet alloc] init];
 		_pass.visibility_reset = ![_visibilityCounted containsIndex:(NSUInteger)(_pass.visibility_offset / 8)];
 	}
@@ -2121,11 +2210,34 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 			hakios_metal_cb_refuse(cb, "an indirect draw's arguments in a buffer that is not this device's");
 			return;
 		}
+		if ([(NamiMetalBuffer *)indirectArgs hakiosHasCallerBytes]) {
+			[(NamiMetalBuffer *)indirectArgs hakiosBeginUseOn:_commandBuffer];
+		}
 		hakios_metal_cb_set_indirect(cb, [(NamiMetalBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
 	}
-	if (__builtin_expect(_viewportCount > 1, 0)) {   /* (GPU-44) for a vertex function that names one of them */
-		hakios_metal_cb_set_viewports(cb, _viewports, _viewportCount, _scissorCount > 1 ? _scissors : _hasScissor ? &_scissor : NULL,
-					      _scissorCount > 1 ? _scissorCount : _hasScissor ? 1 : 0);
+	if (__builtin_expect(_viewportCount > 1 || _scissorCount > 1, 0)) {   /* (GPU-44) for a vertex function that names one of them */
+		if (_viewportCount > 1) {
+			hakios_metal_cb_set_viewports(cb, _viewports, _viewportCount, _scissorCount > 1 ? _scissors : _hasScissor ? &_scissor : NULL,
+						      _scissorCount > 1 ? _scissorCount : _hasScissor ? 1 : 0);
+		} else {
+			/* _scissorCount > 1 with 0 or 1 viewport: replicate the single/default viewport across _scissorCount slots. */
+			struct hakios_metal_viewport vp[16];
+			struct hakios_metal_viewport base;
+			if (_hasViewport) {
+				base = _viewport;
+			} else {
+				hakios_metal_texture *ref = _pass.color0 != NULL ? _pass.color0 : _pass.depth != NULL ? _pass.depth : _pass.stencil;
+				const double rw = ref != NULL ? (double)hakios_metal_texture_width(ref) : 0.0;
+				const double rh = ref != NULL ? (double)hakios_metal_texture_height(ref) : 0.0;
+				base = (struct hakios_metal_viewport){ 0.0, 0.0, rw, rh, 0.0, 1.0 };
+			}
+			for (unsigned i = 0; i < _scissorCount && i < 16; i++) vp[i] = base;
+			hakios_metal_cb_set_viewports(cb, vp, _scissorCount, _scissors, _scissorCount);
+		}
+		_viewportsSent = YES;
+	} else if (__builtin_expect(_viewportsSent, 0)) {
+		hakios_metal_cb_set_viewports(cb, NULL, 0, NULL, 0);
+		_viewportsSent = NO;
 	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
 	if (indexBuffer != nil) {
@@ -2448,7 +2560,10 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
-	for (NSValue *v in _subs) hakios_metal_cb_free((hakios_metal_cb *)[v pointerValue]);
+	for (NSValue *v in _subs) {
+		hakios_metal_cb *sub = (hakios_metal_cb *)[v pointerValue];
+		if (sub != NULL) hakios_metal_cb_free(sub);
+	}
 	[_subs release];
 	[_lock release];
 	[_descriptor release];
@@ -2464,13 +2579,16 @@ HM_REFUSES_OUT_LOUD
 {
 	struct hakios_metal_render_pass pass = _pass;
 	hakios_metal_cb *sub = hakios_metal_cb_new([(NamiMetalCommandQueue *)[_commandBuffer commandQueue] hakiosQueue]);
-	if (sub != NULL) {
-		hakios_metal_cb_skip_refused(sub, !hm_strict());
+	if (sub == NULL) {
+		hm_print("refused: a parallel render sub-encoder: %s; returning nil\n", hakios_metal_error());
+		return nil;
 	}
+	hakios_metal_cb_skip_refused(sub, !hm_strict());
+	NSValue *val = [NSValue valueWithPointer:sub];
 
 	[_lock lock];
 	const BOOL first = [_subs count] == 0;
-	[_subs addObject:[NSValue valueWithPointer:sub]];
+	[_subs addObject:val];
 	[_lock unlock];
 	if (!first) {
 		pass.load_action = MTLLoadActionLoad;
@@ -2482,19 +2600,44 @@ HM_REFUSES_OUT_LOUD
 	pass.depth_store_action = MTLStoreActionStore;
 	pass.stencil_store_action = MTLStoreActionStore;
 	for (unsigned i = 0; i < 7; i++) pass.more[i].store_action = MTLStoreActionStore;
-	return [[[NamiMetalRenderCommandEncoder alloc] initWithHakiosCommandBuffer:_commandBuffer pass:&pass colorTexture:_colorTexture
-										  sub:sub] autorelease];
+	NamiMetalRenderCommandEncoder *enc = [[NamiMetalRenderCommandEncoder alloc] initWithHakiosCommandBuffer:_commandBuffer pass:&pass
+												       colorTexture:_colorTexture sub:sub];
+	if (enc == nil) {
+		[_lock lock];
+		[_subs removeObjectIdenticalTo:val];
+		[_lock unlock];
+		hakios_metal_cb_free(sub);
+		return nil;
+	}
+	if ([[_descriptor visibilityResultBuffer] isKindOfClass:[NamiMetalBuffer class]]) {
+		[enc hakiosSetVisibilityBuffer:(NamiMetalBuffer *)[_descriptor visibilityResultBuffer]];
+	}
+	return [enc autorelease];
 }
 
 /* every sub-encoder stores (above); a resolve asked for here is read from the descriptor's store action at the end */
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index
 {
-	if (index < 8) [[[_descriptor colorAttachments] objectAtIndexedSubscript:index] setStoreAction:action];
+	if (index < 8) {
+		[_lock lock];
+		[[[_descriptor colorAttachments] objectAtIndexedSubscript:index] setStoreAction:action];
+		[_lock unlock];
+	}
 }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index { (void)options; (void)index; }
-- (void)setDepthStoreAction:(MTLStoreAction)action { [[_descriptor depthAttachment] setStoreAction:action]; }
+- (void)setDepthStoreAction:(MTLStoreAction)action
+{
+	[_lock lock];
+	[[_descriptor depthAttachment] setStoreAction:action];
+	[_lock unlock];
+}
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
-- (void)setStencilStoreAction:(MTLStoreAction)action { (void)action; }
+- (void)setStencilStoreAction:(MTLStoreAction)action
+{
+	[_lock lock];
+	[[_descriptor stencilAttachment] setStoreAction:action];
+	[_lock unlock];
+}
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
 
 - (void)endEncoding
@@ -2505,6 +2648,7 @@ HM_REFUSES_OUT_LOUD
 	for (NSValue *v in _subs) {
 		hakios_metal_cb *sub = (hakios_metal_cb *)[v pointerValue];
 
+		if (sub == NULL) continue;
 		if (hakios_metal_cb_append(cb, sub) != 0) {
 			hm_print("refused: a parallel render pass's sub-encoder: %s\n", hakios_metal_error());
 		}

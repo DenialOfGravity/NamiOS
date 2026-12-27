@@ -4184,6 +4184,7 @@ std::shared_ptr<CommandBuffer> CommandBuffer::ycbcrDecodeDeferred() {
         const Texture& src = *l.source;
         const Texture& dst = *l.copy;
         const Texture::Ycbcr& yc = src.ycbcr();
+        if (yc.planes == 3) continue;   // (GPU-49 B24) P010 asked for as RGB: neither GPU path knows it, the processor's does
         const bool isP010 = (yc.planes == 2);
         if (src.buffer() == nullptr || dst.buffer() == nullptr || dst.compressed() || dst.width() < src.width() ||
             dst.height() < src.height() || yc.matrix == 0) {

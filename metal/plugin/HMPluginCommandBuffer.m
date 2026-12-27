@@ -10,16 +10,15 @@ static dispatch_semaphore_t
 hm_queue_semaphore(id queue)
 {
 	static Ivar ivar;
-	static BOOL looked;
+	static dispatch_once_t once;
 
-	if (!looked) {
-		looked = YES;
+	dispatch_once(&once, ^{
 		ivar = hm_ivar("_MTLCommandQueue", "_commandBufferSemaphore");
 		if (ivar == NULL) {
 			hm_print("_MTLCommandQueue has no _commandBufferSemaphore in this Metal: the slot every command buffer "
 				 "takes cannot be given back, and a queue will block on its maxCommandBufferCount'th buffer\n");
 		}
-	}
+	});
 	return ivar != NULL ? (dispatch_semaphore_t)object_getIvar(queue, ivar) : nil;
 }
 
@@ -29,15 +28,14 @@ static Ivar
 hm_completion_ivar(void)
 {
 	static Ivar ivar;
-	static BOOL looked;
+	static dispatch_once_t once;
 
-	if (!looked) {
-		looked = YES;
+	dispatch_once(&once, ^{
 		ivar = hm_ivar("_MTLCommandQueue", "_completionQueue");
 		if (ivar == NULL) {
 			hm_print("_MTLCommandQueue has no _completionQueue in this Metal; -setCompletionQueue: keeps it in the plug-in's own field\n");
 		}
-	}
+	});
 	return ivar;
 }
 
@@ -478,15 +476,17 @@ hm_arenas_give(NSArray *arenas)
 
 - (NamiMetalBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset
 {
+	if (!hm_arena_on() || bytes == NULL || length == 0 || length > HM_ARENA_BYTES) return nil;
 	const NSUInteger room = (length + HM_ARENA_ALIGN - 1) & ~(NSUInteger)(HM_ARENA_ALIGN - 1);
 	NamiMetalBuffer *arena;
 
-	if (!hm_arena_on() || bytes == NULL || length == 0 || room > HM_ARENA_BYTES) return nil;
+	if (room > HM_ARENA_BYTES) return nil;
 	os_unfair_lock_lock(&_arenaLock);
 	arena = [_arenas lastObject];
 	if (arena == nil || _arenaUsed + room > HM_ARENA_BYTES) {
 		arena = hm_arena_take([self device]);
-		if (arena == nil) {
+		if (arena == nil || [arena contents] == NULL) {
+			[arena release];
 			os_unfair_lock_unlock(&_arenaLock);
 			return nil;
 		}
@@ -526,31 +526,34 @@ HM_REFUSES_OUT_LOUD
 		return nil;
 	}
 	_queue = [queue retain];
+	_owesSlot = YES;
 	_cb = hakios_metal_cb_new([queue hakiosQueue]);
-	_hmDeferred = _cb != NULL && hakios_metal_cb_deferred(_cb);   /* (ws-hm-defer) */
+	if (_cb == NULL) {
+		hm_print("refused: a command buffer: %s\n", hakios_metal_error());
+		[self release];
+		return nil;
+	}
+	_hmDeferred = hakios_metal_cb_deferred(_cb);   /* (ws-hm-defer) */
 	_createdAt = hm_now();
 	hm_tr_made();   /* (redfin hmv4) */
-	if (_cb != NULL) {
-		hakios_metal_cb_skip_refused(_cb, !hm_strict());
-		hakios_metal_cb_set_profile(_cb, hm_fps_on() || hmt_level() >= 1);   /* (redfin hm-trace) pass stamps for HM_TRACE too */
-		self->_hmt = hmt_new(_cb, hmPfBegan, hmtMade);
-		if (hmt_level() >= 2) hakios_metal_cb_set_trace_draws(_cb, hmt_env_int("HM_TRACE_DRAW_TS", 0) ? 2 : 1);
-		{   /* (redfin hmv3) HM_GMEM: 0 sysmem (default), 1 upstream's rule, N GMEM from N draws; ,T at most T tiles */
-			unsigned tiles = 0;
-			const int mode = hm_gmem_mode(&tiles);
+	hakios_metal_cb_skip_refused(_cb, !hm_strict());
+	hakios_metal_cb_set_profile(_cb, hm_fps_on() || hmt_level() >= 1);   /* (redfin hm-trace) pass stamps for HM_TRACE too */
+	self->_hmt = hmt_new(_cb, hmPfBegan, hmtMade);
+	if (hmt_level() >= 2) hakios_metal_cb_set_trace_draws(_cb, hmt_env_int("HM_TRACE_DRAW_TS", 0) ? 2 : 1);
+	{   /* (redfin hmv3) HM_GMEM: 0 sysmem (default), 1 upstream's rule, N GMEM from N draws; ,T at most T tiles */
+		unsigned tiles = 0;
+		const int mode = hm_gmem_mode(&tiles);
 
-			hakios_metal_cb_set_gmem(_cb, mode == 1 ? (hm_gmem_on() || hm_gmem_draws() != 0) : mode >= 2);
-			hakios_metal_cb_set_gmem_min_draws(_cb, mode == 1 ? hm_gmem_draws() : mode >= 2 && mode != HM_GMEM_AUTO ? (unsigned)mode : 0);
-			hakios_metal_cb_set_gmem_max_tiles(_cb, tiles);
-			hakios_metal_cb_set_gmem_auto(_cb, mode == HM_GMEM_AUTO);   /* (redfin ws-hm-ubwc) */
-		}
-		hakios_metal_cb_set_gmem_binning(_cb, (hm_gmem_off() & 16) == 0);   /* metal_gmem_off's 16: every draw in every tile */
-		hakios_metal_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
-		hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off());
-		hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
-		hakios_metal_cb_set_profile_draws(_cb, hm_fps_draws() || hm_prof_level() >= 3);   /* (ws-hm-sbar) HM_PROF=3 */
+		hakios_metal_cb_set_gmem(_cb, mode == 1 ? (hm_gmem_on() || hm_gmem_draws() != 0) : mode >= 2);
+		hakios_metal_cb_set_gmem_min_draws(_cb, mode == 1 ? hm_gmem_draws() : mode >= 2 && mode != HM_GMEM_AUTO ? (unsigned)mode : 0);
+		hakios_metal_cb_set_gmem_max_tiles(_cb, tiles);
+		hakios_metal_cb_set_gmem_auto(_cb, mode == HM_GMEM_AUTO);   /* (redfin ws-hm-ubwc) */
 	}
-	_owesSlot = YES;
+	hakios_metal_cb_set_gmem_binning(_cb, (hm_gmem_off() & 16) == 0);   /* metal_gmem_off's 16: every draw in every tile */
+	hakios_metal_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
+	hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off());
+	hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
+	hakios_metal_cb_set_profile_draws(_cb, hm_fps_draws() || hm_prof_level() >= 3);   /* (ws-hm-sbar) HM_PROF=3 */
 	return self;
 }
 
@@ -562,17 +565,15 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosPaySlot
 {
 	static Ivar flag;
-	static BOOL looked;
+	static dispatch_once_t once;
 	dispatch_semaphore_t semaphore;
 
-	if (!_owesSlot) {
+	if (!__atomic_exchange_n(&_owesSlot, NO, __ATOMIC_ACQ_REL)) {
 		return;
 	}
-	_owesSlot = NO;
-	if (!looked) {
-		looked = YES;
+	dispatch_once(&once, ^{
 		flag = hm_ivar("_MTLCommandBuffer", "_needsCommandBufferSemaphoreSignal");
-	}
+	});
 	if (flag != NULL) {
 		*(unsigned char *)((char *)self + ivar_getOffset(flag)) = 0;
 	}
@@ -588,9 +589,23 @@ HM_REFUSES_OUT_LOUD
 	hmt_free(self->_hmt);   /* (redfin hm-trace) */
 	self->_hmt = NULL;
 	if (_cb != NULL) {
-		BOOL recyc = hakios_metal_cb_status(_cb) != HAKIOS_METAL_ERROR;
-		hakios_metal_cb_free(_cb);   /* one in flight is waited for inside; one completed is not */
+		enum hakios_metal_status st = hakios_metal_cb_status(_cb);
+		if (st == HAKIOS_METAL_COMMITTED || st == HAKIOS_METAL_SCHEDULED) {
+			hakios_metal_cb_wait(_cb);
+			st = hakios_metal_cb_status(_cb);
+		}
+		BOOL recyc = (st != HAKIOS_METAL_ERROR);
+		hakios_metal_cb_free(_cb);   /* one in flight was waited for above; one completed is not */
 		if (recyc) hm_arenas_give(_arenas);   /* never recycle arenas of a hung/quarantined CB */
+	}
+	if (_writeBacks != nil) {
+		/* Uncommitted CB: release any fallback no-copy buffer inflight holds so _gpuInflight never wedges > 0. */
+		for (NSArray *e in _writeBacks) {
+			id obj = [e objectAtIndex:0];
+			if ([obj isKindOfClass:[NamiMetalBuffer class]]) {
+				[(NamiMetalBuffer *)obj hakiosCancelUse];
+			}
+		}
 	}
 	[_arenas release];
 	[_scheduled release];
@@ -599,6 +614,7 @@ HM_REFUSES_OUT_LOUD
 	[_turned release];
 	[_waits release];
 	[_writeBacks release];   /* (ws-hm-alib) */
+	[_planeWritten release];
 	if (_sent != NULL) {
 		dispatch_release(_sent);
 	}
@@ -629,10 +645,9 @@ HM_REFUSES_OUT_LOUD
  * completed handlers are taken (asking the core would wait for the deferred thread) */
 - (BOOL)hmdCompleted
 {
-	if (_hmDeferred) return __atomic_load_n(&_hmDone, __ATOMIC_ACQUIRE) != 0;
-	return hakios_metal_cb_status(_cb) >= HAKIOS_METAL_COMPLETED;
+	return __atomic_load_n(&_hmDone, __ATOMIC_ACQUIRE) != 0;
 }
-- (BOOL)hakiosCommitted { return _committed; }   /* (redfin hmv12) a held commit too, before its send */
+- (BOOL)hakiosCommitted { return __atomic_load_n(&_committed, __ATOMIC_ACQUIRE); }   /* (redfin hmv12) a held commit too, before its send */
 
 /* (ws-hm-alib) HM_BLIT_WB / HM_WB_SYNC: a SHADOW copy's write-back into its surface, run on the completing thread before
  * this buffer's shared events are signalled and before its completed handlers are delivered (on the daemon's completion
@@ -643,7 +658,7 @@ HM_REFUSES_OUT_LOUD
 	NSArray *entry = [NSArray arrayWithObjects:texture, [NSNumber numberWithBool:blit], nil];
 
 	os_unfair_lock_lock(&_cbLock);
-	if (_hmDeferred ? !__atomic_load_n(&_hmWbDone, __ATOMIC_ACQUIRE) : hakios_metal_cb_status(_cb) < HAKIOS_METAL_COMPLETED) {   /* (ws-hm-defer) */
+	if (!__atomic_load_n(&_hmWbDone, __ATOMIC_ACQUIRE)) {
 		if (_writeBacks == nil) _writeBacks = [[NSMutableArray alloc] init];
 		if (blit) {
 			for (NSArray *e in _writeBacks) {
@@ -659,6 +674,41 @@ HM_REFUSES_OUT_LOUD
 	}
 	os_unfair_lock_unlock(&_cbLock);
 	[self hakiosRunWriteBack:entry];   /* (completed already: at once, as a late completed handler is) */
+	return YES;
+}
+
+/* Fallback no-copy buffer tracking: register buffer on this CB under _cbLock and increment _gpuInflight atomically before
+ * unlocking so hakiosCompletedNow can never drain _writeBacks before _gpuInflight is incremented. Returns NO if already done. */
+- (BOOL)hakiosTrackBufferWriteBack:(NamiMetalBuffer *)buffer
+{
+	os_unfair_lock_lock(&_cbLock);
+	if (__atomic_load_n(&_hmWbDone, __ATOMIC_ACQUIRE)) {
+		os_unfair_lock_unlock(&_cbLock);
+		return NO;
+	}
+	if (_writeBacks == nil) _writeBacks = [[NSMutableArray alloc] init];
+	for (NSArray *e in _writeBacks) {
+		if ([e objectAtIndex:0] == buffer && [[e objectAtIndex:1] boolValue]) {
+			os_unfair_lock_unlock(&_cbLock);
+			return YES;   /* already registered on this CB; caller still refreshes CPU->GPU copy */
+		}
+	}
+	[_writeBacks addObject:[NSArray arrayWithObjects:buffer, @YES, nil]];
+	[buffer hakiosIncInflight];
+	os_unfair_lock_unlock(&_cbLock);
+	return YES;
+}
+
+- (BOOL)hakiosTrackPlaneWritten:(NamiMetalTexture *)texture
+{
+	os_unfair_lock_lock(&_cbLock);
+	if (_planeWritten == nil) _planeWritten = [[NSMutableArray alloc] init];
+	if ([_planeWritten indexOfObjectIdenticalTo:texture] != NSNotFound) {
+		os_unfair_lock_unlock(&_cbLock);
+		return NO;
+	}
+	[_planeWritten addObject:texture];
+	os_unfair_lock_unlock(&_cbLock);
 	return YES;
 }
 
@@ -801,9 +851,11 @@ hm_store_of(MTLRenderPassColorAttachmentDescriptor *c, NSUInteger i, unsigned *s
 
 	if (resolves || (r != nil && a == MTLStoreActionUnknown)) {
 		const NSUInteger level = [c resolveLevel];
+		const NSUInteger rw = level < 64 ? MAX([r width] >> level, (NSUInteger)1) : 1;
+		const NSUInteger rh = level < 64 ? MAX([r height] >> level, (NSUInteger)1) : 1;
 
 		if (r == nil || ![r isKindOfClass:[NamiMetalTexture class]] || [r sampleCount] != 1 || [t sampleCount] < 2 ||
-		    MAX([r width] >> level, 1) != [t width] || MAX([r height] >> level, 1) != [t height]) {
+		    rw != [t width] || rh != [t height]) {
 			snprintf(why, size, "colour attachment %lu asks for a resolve (store action %lu) %s; a multisample attachment resolved into a "
 				 "texture of this device of one sample, a level of its size, is what is served", (unsigned long)i, (unsigned long)a,
 				 r == nil ? "with no resolveTexture" : "of an attachment or into a texture that does not fit");
@@ -959,7 +1011,11 @@ hm_msaa_pass(MTLRenderPassDescriptor *d, unsigned *subst)
 			MTLRenderPassStencilAttachmentDescriptor *nsa = [n stencilAttachment];
 			const BOOL into = [sr isKindOfClass:[NamiMetalTexture class]] && hakios_metal_texture_samples([(NamiMetalTexture *)sr hakiosTexture]) == 1;
 
-			if (into) [nsa setTexture:sr];
+			if (into) {
+				[nsa setTexture:sr];
+				[nsa setLevel:[sa resolveLevel]];
+				[nsa setSlice:[sa resolveSlice]];
+			}
 			[nsa setResolveTexture:nil];
 			[nsa setStoreAction:into || a == MTLStoreActionStoreAndMultisampleResolve ? MTLStoreActionStore : MTLStoreActionDontCare];
 		}
@@ -1269,41 +1325,77 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
 	}
 }
 
-/* A surface drawn into through a copy of its rows (-hakiosShadow:): the copy as the surface is now, for a Load, and
- * what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
+/* A surface drawn into or resolved into through a copy of its rows (-hakiosShadow:): the copy as the surface is now,
+ * for a Load, and what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
+static void
+hm_track_target(id t, BOOL isLoad, BOOL isResolve, id<MTLCommandBuffer> cb)
+{
+	if (t == nil || ![t isKindOfClass:[NamiMetalTexture class]]) {
+		return;
+	}
+	NamiMetalTexture *ht = (NamiMetalTexture *)t;
+	if ([ht hakiosIsTurned]) {
+		if (isLoad && !isResolve) {   /* (redfin hmv4) HM_ROTFIX */
+			[ht hakiosRefreshTurned:[(NamiMetalCommandBuffer *)cb hakiosCommandBuffer]];
+		} else {
+			[ht hakiosMarkTurnedCurrent];   /* (DSP-14) */
+		}
+		[(NamiMetalCommandBuffer *)cb hakiosTurnAtCommit:ht];
+		return;
+	}
+	if ([ht iosurface] != NULL) {
+		hm_surface_gen(IOSurfaceGetID([ht iosurface]), 1);   /* (redfin hmv4) a pass straight into a surface */
+		[ht hmPlaneWritten:(id)cb];   /* (ws-hm-planes) */
+	}
+	if (![ht hakiosIsShadow]) {
+		return;
+	}
+	if (isResolve) {
+		[ht hakiosMarkBlitWritten];
+	}
+	[ht hakiosRefreshShadow];
+	[ht hakiosShadowUse:(id)cb writer:YES];   /* (redfin hmv12) HM_SHADOW_WAIT */
+	if (hm_wb_sync()) {   /* (ws-hm-alib) HM_WB_SYNC */
+		[(NamiMetalCommandBuffer *)cb hakiosAddWriteBack:ht blit:isResolve];
+	} else {
+		/* Block_copy retains drawn automatically under MRC; no manual retain/release so uncommitted CBs cannot leak. */
+		NamiMetalTexture *drawn = ht;
+
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+			[drawn hakiosWriteBackShadowFrom:(id)done];   /* (redfin hmv12) */
+		}];
+	}
+}
+
 static void
 hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
 	for (NSUInteger i = 0; i < 8; i++) {
-		id t = [[[d colorAttachments] objectAtIndexedSubscript:i] texture];
-
-		if (t != nil && [t isKindOfClass:[NamiMetalTexture class]] && [(NamiMetalTexture *)t hakiosIsTurned]) {
-			if ([[[d colorAttachments] objectAtIndexedSubscript:i] loadAction] == MTLLoadActionLoad) {   /* (redfin hmv4) HM_ROTFIX */
-				[(NamiMetalTexture *)t hakiosRefreshTurned:[(NamiMetalCommandBuffer *)cb hakiosCommandBuffer]];
-			} else {
-				[(NamiMetalTexture *)t hakiosMarkTurnedCurrent];   /* (DSP-14) */
-			}
-			[(NamiMetalCommandBuffer *)cb hakiosTurnAtCommit:t];
-			continue;
+		MTLRenderPassColorAttachmentDescriptor *c = [[d colorAttachments] objectAtIndexedSubscript:i];
+		if (c == nil) continue;
+		hm_track_target([c texture], [c loadAction] == MTLLoadActionLoad, NO, cb);
+		const MTLStoreAction a = [c storeAction];
+		if ([c resolveTexture] != nil &&
+		    (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve || a == MTLStoreActionUnknown)) {
+			hm_track_target([c resolveTexture], NO, YES, cb);
 		}
-		if (t != nil && [t isKindOfClass:[NamiMetalTexture class]] && [(NamiMetalTexture *)t iosurface] != NULL) {
-			hm_surface_gen(IOSurfaceGetID([(NamiMetalTexture *)t iosurface]), 1);   /* (redfin hmv4) a pass straight into a surface */
-			[(NamiMetalTexture *)t hmPlaneWritten:(id)cb];   /* (ws-hm-planes) */
+	}
+	MTLRenderPassDepthAttachmentDescriptor *da = [d depthAttachment];
+	if (da != nil) {
+		hm_track_target([da texture], [da loadAction] == MTLLoadActionLoad, NO, cb);
+		const MTLStoreAction a = [da storeAction];
+		if ([da resolveTexture] != nil &&
+		    (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve || a == MTLStoreActionUnknown)) {
+			hm_track_target([da resolveTexture], NO, YES, cb);
 		}
-		if (t == nil || ![t isKindOfClass:[NamiMetalTexture class]] || ![(NamiMetalTexture *)t hakiosIsShadow]) {
-			continue;
-		}
-		[(NamiMetalTexture *)t hakiosRefreshShadow];
-		[(NamiMetalTexture *)t hakiosShadowUse:(id)cb writer:YES];   /* (redfin hmv12) HM_SHADOW_WAIT */
-		if (hm_wb_sync()) {   /* (ws-hm-alib) HM_WB_SYNC */
-			[(NamiMetalCommandBuffer *)cb hakiosAddWriteBack:t blit:NO];
-		} else {
-			NamiMetalTexture *drawn = [(NamiMetalTexture *)t retain];
-
-			[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-				[drawn hakiosWriteBackShadowFrom:(id)done];   /* (redfin hmv12) */
-				[drawn release];
-			}];
+	}
+	MTLRenderPassStencilAttachmentDescriptor *sa = [d stencilAttachment];
+	if (sa != nil) {
+		hm_track_target([sa texture], [sa loadAction] == MTLLoadActionLoad, NO, cb);
+		const MTLStoreAction a = [sa storeAction];
+		if ([sa resolveTexture] != nil &&
+		    (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve || a == MTLStoreActionUnknown)) {
+			hm_track_target([sa resolveTexture], NO, YES, cb);
 		}
 	}
 }
@@ -1332,9 +1424,14 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 													     colorTexture:texture] autorelease];
 
 		hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
-		if (hm_frame_target(texture)) _hmFrame = YES;   /* (redfin hmv3) */
+		if (hm_frame_target(texture) || hm_frame_target([[[descriptor colorAttachments] objectAtIndexedSubscript:0] resolveTexture])) {
+			_hmFrame = YES;   /* (redfin hmv3) */
+		}
 
 		[encoder hakiosTakeResolves:descriptor];   /* hm_read_render_pass judged them */
+		if ([[descriptor visibilityResultBuffer] isKindOfClass:[NamiMetalBuffer class]]) {
+			[encoder hakiosSetVisibilityBuffer:(NamiMetalBuffer *)[descriptor visibilityResultBuffer]];
+		}
 		if ([[[descriptor colorAttachments] objectAtIndexedSubscript:0] resolveTexture] == nil) {   /* (GPU-46) HM_UBWC_STANDIN */
 			uint64_t key = 0;
 			NamiMetalTexture *standin = [_queue hakiosStandinFor:texture pass:&pass key:&key in:self];
@@ -1584,6 +1681,13 @@ hm_pool_note(double now, int force)
 	hm_print("pool: %.1f MB: app %.1f, textures %.1f, pieces %.1f (free %.1f), programs %.1f, private %.1f, tables %.1f, command streams %.1f\n",
 		 s[7] / 1048576.0, s[0] / 1048576.0, s[1] / 1048576.0, s[2] / 1048576.0, s[6] / 1048576.0, s[3] / 1048576.0, s[4] / 1048576.0,
 		 s[5] / 1048576.0, s[7] > known ? (s[7] - known) / 1048576.0 : 0.0);
+	{   /* (GPU-49 B13) running totals: every texture made, against what heaps were asked for */
+		unsigned long long h[3];
+		const int reuse = hm_heap_counted(h);
+
+		hm_print("pool: heaps: %llu textures made in all; from heaps %llu made, %llu refused (full), %llu sizes given back (HM_HEAP_REUSE=%d)\n",
+			 __atomic_load_n(&hm_textures_made, __ATOMIC_RELAXED), h[0], h[1], h[2], reuse);
+	}
 }
 
 static void
@@ -1901,6 +2005,8 @@ hm_fps_shadow(BOOL in, double seconds)
  * this phone took 40 on a fast core, so the difference is something the host does not show.
  */
 volatile mach_port_t hm_sample_thread;   /* the thread inside a draw call, or 0 */
+static os_unfair_lock hm_sample_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t hm_sample_stack_bot, hm_sample_stack_top;
 static uint64_t hm_samples[16384], hm_samplesBy[16384], hm_samplesBy2[16384];   /* the PC, and the first caller outside the system's libraries */
 static volatile unsigned hm_sampled;
 
@@ -1918,40 +2024,90 @@ hm_sampling(void)
 	return on != 0;
 }
 
+BOOL
+hm_sample_enter(void)
+{
+	pthread_t self = pthread_self();
+	const mach_port_t me = pthread_mach_thread_np(self);
+	const uint64_t top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(self);
+	const size_t sz = pthread_get_stacksize_np(self);
+	const uint64_t bot = top > sz ? top - (uint64_t)sz : 0;
+	BOOL entered = NO;
+
+	os_unfair_lock_lock(&hm_sample_lock);
+	if (hm_sample_thread == 0) {
+		hm_sample_stack_bot = bot;
+		hm_sample_stack_top = top;
+		hm_sample_thread = me;
+		entered = YES;
+	}
+	os_unfair_lock_unlock(&hm_sample_lock);
+	return entered;
+}
+
+void
+hm_sample_leave(BOOL entered)
+{
+	if (!entered) return;
+	os_unfair_lock_lock(&hm_sample_lock);
+	hm_sample_thread = 0;
+	hm_sample_stack_bot = 0;
+	hm_sample_stack_top = 0;
+	os_unfair_lock_unlock(&hm_sample_lock);
+}
+
 void *
 hm_sampler(void *unused)
 {
 	(void)unused;
+	/* Resolve our own image range ONCE before suspending any thread (never call dladdr under thread_suspend). */
+	uintptr_t lo = 0, hi = 0;
+	{
+		Dl_info me;
+		if (dladdr((const void *)hm_sampler, &me)) {
+			lo = (uintptr_t)me.dli_fbase;
+			hi = lo + (64u << 20);
+		}
+	}
 	for (;;) {
 		usleep(200);
+		os_unfair_lock_lock(&hm_sample_lock);
 		const mach_port_t t = hm_sample_thread;
-		if (t == 0 || hm_sampled >= sizeof(hm_samples) / sizeof(hm_samples[0])) continue;
-		if (thread_suspend(t) != KERN_SUCCESS) continue;
-		arm_thread_state64_t st;
-		mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
-		if (thread_get_state(t, ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS && hm_sample_thread == t) {
-			/* (the frame chain, for the first return address in this plug-in: who called into the system) */
-			static uintptr_t lo, hi;
-			if (hi == 0) {
-				Dl_info me;
-				if (dladdr((const void *)hm_sampler, &me)) lo = (uintptr_t)me.dli_fbase, hi = lo + (64u << 20);
-			}
-			uint64_t by = 0, by2 = 0, fp = __darwin_arm_thread_state64_get_fp(st), lr = __darwin_arm_thread_state64_get_lr(st);
-			if (lr >= lo && lr < hi) by = lr;
-			for (int d = 0; d < 24 && by2 == 0 && fp != 0 && (fp & 7) == 0; d++) {
-				const uint64_t *f = (const uint64_t *)fp;
-				const uint64_t ret = f[1] & 0x0000007fffffffffull;
-				if (ret >= lo && ret < hi && ret != by) {
-					if (by == 0) by = ret;
-					else by2 = ret;
-				}
-				fp = f[0];
-			}
-			hm_samplesBy[hm_sampled] = by;
-			hm_samplesBy2[hm_sampled] = by2;
-			hm_samples[hm_sampled++] = __darwin_arm_thread_state64_get_pc(st);
+		const uint64_t bot = hm_sample_stack_bot;
+		const uint64_t top = hm_sample_stack_top;
+		if (t == 0 || hm_sampled >= sizeof(hm_samples) / sizeof(hm_samples[0])) {
+			os_unfair_lock_unlock(&hm_sample_lock);
+			continue;
 		}
-		thread_resume(t);
+		if (thread_suspend(t) == KERN_SUCCESS) {
+			arm_thread_state64_t st;
+			mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+			if (thread_get_state(t, ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+				uint64_t by = 0, by2 = 0;
+				uint64_t sp = __darwin_arm_thread_state64_get_sp(st);
+				uint64_t fp = __darwin_arm_thread_state64_get_fp(st);
+				uint64_t lr = __darwin_arm_thread_state64_get_lr(st) & 0x0000007fffffffffull;
+				if (hi != 0 && lr >= lo && lr < hi) by = lr;
+				if (top > bot && bot != 0 && sp >= bot && sp < top) {
+					for (int d = 0; d < 24 && by2 == 0 && fp >= sp && fp >= bot && top - fp >= 16 && (fp & 7) == 0; d++) {
+						const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
+						const uint64_t next_fp = f[0];
+						const uint64_t ret = f[1] & 0x0000007fffffffffull;
+						if (hi != 0 && ret >= lo && ret < hi && ret != by) {
+							if (by == 0) by = ret;
+							else by2 = ret;
+						}
+						if (next_fp <= fp || next_fp >= top) break;
+						fp = next_fp;
+					}
+				}
+				hm_samplesBy[hm_sampled] = by;
+				hm_samplesBy2[hm_sampled] = by2;
+				hm_samples[hm_sampled++] = __darwin_arm_thread_state64_get_pc(st) & 0x0000007fffffffffull;
+			}
+			thread_resume(t);
+		}
+		os_unfair_lock_unlock(&hm_sample_lock);
 	}
 	return NULL;
 }
@@ -1961,20 +2117,31 @@ static void
 hm_sample_report(void)
 {
 	static struct { const char *name; unsigned count; } by[256];
-	unsigned kinds = 0, total = hm_sampled;
+	static uint64_t copyPc[16384], copyBy[16384], copyBy2[16384];
+	unsigned kinds = 0, total = 0;
+
+	os_unfair_lock_lock(&hm_sample_lock);
+	total = hm_sampled;
+	if (total > 0) {
+		memcpy(copyPc, hm_samples, total * sizeof(copyPc[0]));
+		memcpy(copyBy, hm_samplesBy, total * sizeof(copyBy[0]));
+		memcpy(copyBy2, hm_samplesBy2, total * sizeof(copyBy2[0]));
+		hm_sampled = 0;
+	}
+	os_unfair_lock_unlock(&hm_sample_lock);
 
 	if (total == 0) return;
 	for (unsigned i = 0; i < total; i++) {
 		Dl_info info;
-		const char *name = dladdr((const void *)hm_samples[i], &info) && info.dli_sname ? info.dli_sname : "?";
+		const char *name = dladdr((const void *)(uintptr_t)copyPc[i], &info) && info.dli_sname ? info.dli_sname : "?";
 		/* (in the system's code: named by the caller of ours it was reached from) */
 		static char named[256][160];
 		Dl_info caller;
-		if (hm_samplesBy[i] != 0 && (strcmp(name, "<redacted>") == 0 || strncmp(name, "mach_", 5) == 0 || strncmp(name, "_kernelrpc", 10) == 0) &&
-		    dladdr((const void *)hm_samplesBy[i], &caller) && caller.dli_sname) {
+		if (copyBy[i] != 0 && (strcmp(name, "<redacted>") == 0 || strncmp(name, "mach_", 5) == 0 || strncmp(name, "_kernelrpc", 10) == 0) &&
+		    dladdr((const void *)(uintptr_t)copyBy[i], &caller) && caller.dli_sname) {
 			char buf[160];
 			Dl_info caller2;
-			const char *n2 = hm_samplesBy2[i] != 0 && dladdr((const void *)hm_samplesBy2[i], &caller2) && caller2.dli_sname ? caller2.dli_sname : "";
+			const char *n2 = copyBy2[i] != 0 && dladdr((const void *)(uintptr_t)copyBy2[i], &caller2) && caller2.dli_sname ? caller2.dli_sname : "";
 			snprintf(buf, sizeof(buf), "%.24s <- %.60s <- %.60s", name, caller.dli_sname, n2);
 			unsigned k = 0;
 			while (k < 256 && named[k][0] != 0 && strcmp(named[k], buf) != 0) k++;
@@ -1997,7 +2164,6 @@ hm_sample_report(void)
 		const typeof(by[0]) t = by[r]; by[r] = by[best]; by[best] = t;
 		hm_print("fps: ... sampled in draw calls: %4.1f%% %s\n", 100.0 * by[r].count / total, by[r].name);
 	}
-	hm_sampled = 0;
 }
 
 /* the driver's own time in a draw call (the plug-in's and the core's encoding), of the caller's thread */
@@ -2400,15 +2566,28 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	[self release];
 }
 
+#define HM_EVENT_WAIT_S 5   /* (GPU-49) the longest a wait encoded after a signal of the same buffer is waited for */
+
 - (void)hmCommitBody
 {
 	BOOL met = YES;
+	BOOL held = NO;
 
+	for (NSArray *w in _waits) {
+		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
+	}
+	os_unfair_lock_lock(&_cbLock);
 	if (_committed) {
+		os_unfair_lock_unlock(&_cbLock);
 		HM_ONCE("a command buffer was committed twice; Metal asserts on that, this plug-in does nothing the second time\n");
 		return;
 	}
-	_committed = YES;
+	held = !met || [_queue hakiosDeferring];
+	if (held || _hmDeferred) {
+		_sent = dispatch_semaphore_create(0);
+	}
+	__atomic_store_n(&_committed, YES, __ATOMIC_RELEASE);
+	os_unfair_lock_unlock(&_cbLock);
 	_committedAt = hm_now();
 	hm_tr_committed(_committedAt - _createdAt);   /* (redfin hmv4) */
 	hmt_committed(self->_hmt, _hmFrame);   /* (redfin hm-trace) */
@@ -2422,20 +2601,27 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		}
 		[t hakiosTurnInto:_cb];
 	}
-	for (NSArray *w in _waits) {
-		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
-	}
-	hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
-	if (!met || [_queue hakiosDeferring]) {
+	hm_fps_encoded(_committedAt - _createdAt, held);
+	if (held) {
 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
 		NSArray *waits = [_waits copy];
 
-		_sent = dispatch_semaphore_create(0);
 		__sync_fetch_and_add(&hm_held_commits, 1);   /* (redfin hmv10) */
 		[self retain];
 		[_queue hakiosDefer:^{
 			for (NSArray *w in waits) {
-				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+				NamiMetalEvent *event = [w objectAtIndex:0];
+				const uint64_t value = [[w objectAtIndex:1] unsignedLongLongValue];
+
+				if (![[w objectAtIndex:2] boolValue]) {
+					[event hakiosWaitFor:value];
+				} else if (![event hakiosWaitFor:value seconds:HM_EVENT_WAIT_S]) {
+					hm_print("refused: a command buffer that signals an event and then waits for another: value %llu had not come "
+						 "after %d s (it is at %llu); the command buffer is failed\n", (unsigned long long)value, HM_EVENT_WAIT_S,
+						 (unsigned long long)[event signaledValue]);
+					hakios_metal_cb_fail(_cb, "a wait for an event after a signal in the same command buffer was not met");
+					break;
+				}
 			}
 			[waits release];
 			hmt_commit_call(self->_hmt, _cb, hm_completed, self);   /* (redfin hm-trace) */
@@ -2446,7 +2632,6 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (_hmDeferred) {   /* (ws-hm-defer) the commit goes to the thread: "sent" (and the scheduled handlers) once it is done */
 		const double began = hm_now();
 
-		_sent = dispatch_semaphore_create(0);
 		[self retain];   /* (hmd_sent's) */
 		hmt_commit_call(self->_hmt, _cb, hm_completed, self);   /* (redfin hm-trace) */
 		if (__builtin_expect(hakios_metal_framecap_active(), 0) && (self->_hmFrame || self->_hmHasPresent)) {
@@ -2531,20 +2716,24 @@ hm_sched_complete(void)
 - (void)waitUntilScheduled
 {
 	HMT(HMT_WAIT, self);   /* (redfin hm-trace) */
-	if (!_committed) {
+	os_unfair_lock_lock(&_cbLock);
+	const BOOL committed = _committed;
+	dispatch_semaphore_t sent = _sent;
+	os_unfair_lock_unlock(&_cbLock);
+	if (!committed) {
 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; Metal would wait for ever, "
 			"this plug-in returns\n");
 	}
 	/* committed: hakios_metal_cb_commit returned with it scheduled, so there is nothing left to wait for -- (redfin hmv10)
 	 * unless it was held: then until it has been sent (HM_SCHED_WAIT) */
-	if (_committed && _sent != NULL) {   /* always since hm-int2 (was HM_SCHED_WAIT) */
+	if (committed && sent != NULL) {   /* always since hm-int2 (was HM_SCHED_WAIT) */
 		const double hmPfW = hm_now();   /* (redfin hm-int8) */
 		__sync_fetch_and_add(&hm_sched_waits, 1);
-		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
+		dispatch_semaphore_wait(sent, DISPATCH_TIME_FOREVER);
 		hm_pf_wait(hm_now() - hmPfW);
-		dispatch_semaphore_signal(_sent);
+		dispatch_semaphore_signal(sent);
 	}
-	if (_committed && hm_sched_complete()) {
+	if (committed && hm_sched_complete()) {
 		const double began = hm_now();
 
 		hakios_metal_cb_wait(_cb);
@@ -2563,14 +2752,18 @@ hm_sched_complete(void)
 - (void)waitUntilCompleted
 {
 	HMT(HMT_WAIT, self);   /* (redfin hm-trace) */
-	if (!_committed) {
+	os_unfair_lock_lock(&_cbLock);
+	const BOOL committed = _committed;
+	dispatch_semaphore_t sent = _sent;
+	os_unfair_lock_unlock(&_cbLock);
+	if (!committed) {
 		HM_ONCE("a command buffer was waited on before it was committed; Metal would wait for ever, this plug-in returns\n");
 		return;
 	}
-	if (_sent != NULL) {
+	if (sent != NULL) {
 		/* a held commit: first that it has reached the GPU (passed on to the next waiter) */
-		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
-		dispatch_semaphore_signal(_sent);
+		dispatch_semaphore_wait(sent, DISPATCH_TIME_FOREVER);
+		dispatch_semaphore_signal(sent);
 	}
 	{
 		const double began = hm_now();
@@ -2600,6 +2793,7 @@ hm_sched_complete(void)
 	NSArray *scheduled;
 
 	os_unfair_lock_lock(&_cbLock);
+	_hmScheduled = YES;
 	scheduled = _scheduled;
 	_scheduled = nil;
 	os_unfair_lock_unlock(&_cbLock);
@@ -2613,6 +2807,8 @@ hm_sched_complete(void)
 {
 	NSArray *completed, *wbs;
 
+	/* Ensure scheduled handlers always fire before completed handlers (even on synchronous error completion). */
+	[self hakiosDeliverScheduled];
 	/* (GPU-36) skip error lock on the 99.999% non-error path */
 	if (__builtin_expect(_error == nil && hakios_metal_cb_status(_cb) == HAKIOS_METAL_ERROR, 0)) {
 		[self error];
@@ -2664,7 +2860,7 @@ hm_sched_complete(void)
 		return;
 	}
 	os_unfair_lock_lock(&_cbLock);
-	if (!_committed) {
+	if (!_hmScheduled) {
 		if (_scheduled == nil) {
 			_scheduled = [[NSMutableArray alloc] init];
 		}
@@ -2682,7 +2878,7 @@ hm_sched_complete(void)
 		return;
 	}
 	os_unfair_lock_lock(&_cbLock);
-	if (_hmDeferred ? !__atomic_load_n(&_hmDone, __ATOMIC_ACQUIRE) : hakios_metal_cb_status(_cb) < HAKIOS_METAL_COMPLETED) {   /* (ws-hm-defer) */
+	if (!__atomic_load_n(&_hmDone, __ATOMIC_ACQUIRE)) {
 		if (_completed == nil) {
 			_completed = [[NSMutableArray alloc] init];
 		}
@@ -2716,11 +2912,10 @@ hm_sched_complete(void)
 	if (__builtin_expect(hakios_metal_framecap_active(), 0)) {
 		hakios_metal_framecap_cb_event(_cb, 3, 0, 0, 0, 0, NULL, "presentDrawable", NULL, NULL, 0);
 	}
-	[drawable retain];
+	/* Block_copy retains drawable automatically under MRC; no manual retain/release so uncommitted CBs cannot leak. */
 	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 		(void)cb;
 		present(drawable);
-		[drawable release];
 		hm_presents_seen = 1;   /* (redfin hmv3) */
 		hm_fps_note(YES, 0, 0, NULL);
 	}];
@@ -2782,8 +2977,14 @@ hm_sched_complete(void)
 		hakios_metal_cb_refuse(_cb, "a wait for an event that is not this device's");
 		return;
 	}
+	/* (GPU-49, davinci ac107c6d) The whole buffer waits, and its signals are applied when it completes. A wait an earlier
+	 * signal of the same buffer meets is met by the order of its commands: waited for, the queue would stop for good. Any
+	 * other wait after a signal may be for a buffer that waits for that signal, so it is given HM_EVENT_WAIT_S seconds. */
+	for (NSArray *sg in _signals) {
+		if ([sg objectAtIndex:0] == event && [[sg objectAtIndex:1] unsignedLongLongValue] >= value) return;
+	}
 	if (_waits == nil) _waits = [[NSMutableArray alloc] init];
-	[_waits addObject:@[ event, @(value) ]];
+	[_waits addObject:@[ event, @(value), @([_signals count] != 0) ]];
 }
 
 /* Sent by the window server to every command buffer it makes (78 unrecognized-selector aborts in one boot): declared on

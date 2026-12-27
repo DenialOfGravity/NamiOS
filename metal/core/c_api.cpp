@@ -94,7 +94,7 @@ public:
     ~Deferrer() {
         {
             std::lock_guard<std::mutex> g(st_->m);
-            st_->quit = true;
+            st_->quit.store(true, std::memory_order_release);
         }
         st_->more.notify_all();
         if (thread_.get_id() == std::this_thread::get_id()) thread_.detach();   // let go on its own thread: it ends by itself
@@ -180,7 +180,8 @@ private:
         std::vector<Job> q;
         std::atomic<uint32_t> qCount{0};
         std::atomic<int> activeCbs{0};
-        bool busy = false, waiting = false, quit = false;
+        bool busy = false, waiting = false;
+        std::atomic<bool> quit{false};   // (GPU-49 B26) read lock-free in spin loop
         std::string name;
         Sched want, have;
         std::atomic<bool> schedSeen{false};
@@ -244,7 +245,7 @@ private:
         deferRecycle.reserve(512);
         std::unique_lock<std::mutex> g(st.m);
         for (;;) {
-            if (st.q.empty() && !st.quit) {
+            if (st.q.empty() && !st.quit.load(std::memory_order_acquire)) {
                 // Flush deferred DrawPost teardown while idle (or before spinning) so drain() sees all refs dropped.
                 if (!deferRecycle.empty()) {
                     st.busy = true;
@@ -254,13 +255,13 @@ private:
                     st.busy = false;
                     st.done.notify_all();
                     if (!st.q.empty()) goto have_work;
-                    if (st.quit) return;
+                    if (st.quit.load(std::memory_order_acquire)) return;
                 }
                 const int64_t spinBudget = deferSpinNs();
                 if (spinBudget > 0 && st.activeCbs.load(std::memory_order_relaxed) > 0) {
                     g.unlock();
                     const int64_t spinStart = deferNowNs();
-                    for (uint32_t iter = 0; st.qCount.load(std::memory_order_acquire) == 0 && !st.quit &&
+                    for (uint32_t iter = 0; st.qCount.load(std::memory_order_acquire) == 0 && !st.quit.load(std::memory_order_acquire) &&
                                             st.activeCbs.load(std::memory_order_relaxed) > 0;
                          iter++) {
                         for (int k = 0; k < 16; k++) cpuYield();
@@ -269,9 +270,9 @@ private:
                     if (prof::on()) prof::add(prof::kDeferSpin, uint64_t(deferNowNs() - spinStart));
                     g.lock();
                 }
-                if (st.q.empty() && !st.quit) {
+                if (st.q.empty() && !st.quit.load(std::memory_order_acquire)) {
                     st.waiting = true;
-                    st.more.wait(g, [&] { return st.quit || !st.q.empty(); });
+                    st.more.wait(g, [&] { return st.quit.load(std::memory_order_acquire) || !st.q.empty(); });
                     st.waiting = false;
                 }
             }
@@ -693,6 +694,7 @@ int hakios_metal_cb_copy(hakios_metal_cb* cb, hakios_metal_buffer* from, uint64_
                          uint64_t toOffset, uint64_t length) {
     if (deferring(cb) && from != nullptr && to != nullptr) {
         std::shared_ptr<Buffer> f = liveBuf(from), t = liveBuf(to);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [cb, f = std::move(f), fromOffset, t = std::move(t), toOffset, length] {
             hakios_metal_buffer fh{f}, th{t};
             refusedThere(cb, hakios_metal_cb_copy(cb, &fh, fromOffset, &th, toOffset, length));
@@ -701,6 +703,10 @@ int hakios_metal_cb_copy(hakios_metal_cb* cb, hakios_metal_buffer* from, uint64_
     }
     syncAll(cb);
     auto fl = liveBuf(from), tl = liveBuf(to);
+    if (fl == nullptr || tl == nullptr) {
+        failed("a copy with a null or unmaterialized buffer");
+        return -1;
+    }
     if (!cb->cb->copy(*fl, fromOffset, *tl, toOffset, length)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -714,6 +720,7 @@ int hakios_metal_cb_copy(hakios_metal_cb* cb, hakios_metal_buffer* from, uint64_
 int hakios_metal_cb_fill(hakios_metal_cb* cb, hakios_metal_buffer* b, uint64_t offset, uint64_t length, uint8_t value) {
     if (deferring(cb) && b != nullptr) {
         std::shared_ptr<Buffer> buf = liveBuf(b);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [cb, buf = std::move(buf), offset, length, value] {
             hakios_metal_buffer bh{buf};
             refusedThere(cb, hakios_metal_cb_fill(cb, &bh, offset, length, value));
@@ -722,6 +729,10 @@ int hakios_metal_cb_fill(hakios_metal_cb* cb, hakios_metal_buffer* b, uint64_t o
     }
     syncAll(cb);
     auto bl = liveBuf(b);
+    if (bl == nullptr) {
+        failed("a fill with a null or unmaterialized buffer");
+        return -1;
+    }
     if (!cb->cb->fill(*bl, offset, length, value)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -741,6 +752,7 @@ int hakios_metal_cb_blit_slice(hakios_metal_cb* cb, hakios_metal_texture* from, 
     const render::BlitRect s{sx, sy, sw, sh, fromSlice}, d{dx, dy, dw, dh, toSlice};
     if (deferring(cb) && from != nullptr && to != nullptr) {
         std::shared_ptr<Texture> f = liveTex(from), t = liveTex(to);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [cb, f = std::move(f), fromLevel, s, t = std::move(t), toLevel, d, linear] {
             hakios_metal_texture fh{f}, th{t};
             refusedThere(cb, hakios_metal_cb_blit_slice(cb, &fh, fromLevel, s.slice, s.x, s.y, s.w, s.h, &th, toLevel, d.slice, d.x, d.y, d.w, d.h, linear));
@@ -749,6 +761,10 @@ int hakios_metal_cb_blit_slice(hakios_metal_cb* cb, hakios_metal_texture* from, 
     }
     syncAll(cb);
     auto fl = liveTex(from), tl = liveTex(to);
+    if (fl == nullptr || tl == nullptr) {
+        failed("a blit with a null or unmaterialized texture");
+        return -1;
+    }
     if (!cb->cb->blit(*fl, fromLevel, s, *tl, toLevel, d, linear != 0)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -764,8 +780,12 @@ int hakios_metal_cb_resolve_stencil(hakios_metal_cb* cb, hakios_metal_texture* f
         return -1;
     }
     std::string why;
-    auto plane = [&](hakios_metal_texture* t) {
+    auto plane = [&](hakios_metal_texture* t) -> std::shared_ptr<Texture> {
         std::shared_ptr<Texture> p = liveTex(t);
+        if (p == nullptr) {
+            why = "unmaterialized stencil resolve texture";
+            return nullptr;
+        }
         return Texture::view(p, PixelFormat::kX32Stencil8, p->samples() > 1 ? TextureType::k2DMultisample : TextureType::k2D, 0, 1, 0, 1, &why);
     };
     hakios_metal_texture f{plane(from)}, t{plane(to)};
@@ -780,6 +800,7 @@ int hakios_metal_cb_resolve_stencil(hakios_metal_cb* cb, hakios_metal_texture* f
 int hakios_metal_cb_blit_rotated(hakios_metal_cb* cb, hakios_metal_texture* from, hakios_metal_texture* to, unsigned rotation) {
     if (deferring(cb) && from != nullptr && to != nullptr) {
         std::shared_ptr<Texture> f = liveTex(from), t = liveTex(to);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [cb, f = std::move(f), t = std::move(t), rotation] {
             hakios_metal_texture fh{f}, th{t};
             refusedThere(cb, hakios_metal_cb_blit_rotated(cb, &fh, &th, rotation));
@@ -790,6 +811,10 @@ int hakios_metal_cb_blit_rotated(hakios_metal_cb* cb, hakios_metal_texture* from
     render::Options o;
     o.rotate2d = uint8_t(rotation > 5 ? 6 : rotation);   // (a value past 5 still refused by encodeBlit, not wrapped into range)
     auto fl = liveTex(from), tl = liveTex(to);
+    if (fl == nullptr || tl == nullptr) {
+        failed("a rotated blit with a null or unmaterialized texture");
+        return -1;
+    }
     const Texture &f = *fl, &t = *tl;
     if (!cb->cb->blit(f, 0, render::BlitRect{0, 0, f.width(), f.height()}, t, 0, render::BlitRect{0, 0, t.width(), t.height()}, false, o)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
@@ -878,7 +903,7 @@ void hakios_metal_cb_set_trace_draws(hakios_metal_cb* cb, int mode) {   // (redf
 }
 
 void hakios_metal_cb_trace_draw_cpu(hakios_metal_cb* cb, double us) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, us] { cb->cb->traceDrawCpu(us); });
+    if (deferring(cb)) { markPosted(cb); return cb->deferrer->post(cb->pending, [cb, us] { cb->cb->traceDrawCpu(us); }); }
     cb->cb->traceDrawCpu(us);
 }
 
@@ -973,6 +998,7 @@ int hakios_metal_cb_pass_tiles(hakios_metal_cb* cb, unsigned i) {
 int hakios_metal_cb_refuse(hakios_metal_cb* cb, const char* why) {
     if (deferring(cb)) {
         std::string w = why != nullptr ? why : "refused";
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [cb, w] { cb->cb->refuseWork(w); });
         return -1;
     }
@@ -989,6 +1015,7 @@ unsigned hakios_metal_cb_skipped(hakios_metal_cb* cb, const char** last) {
 int hakios_metal_cb_generate_mipmaps(hakios_metal_cb* cb, hakios_metal_texture* t) {
     if (deferring(cb) && t != nullptr) {
         std::shared_ptr<Texture> tex = liveTex(t);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [cb, tex = std::move(tex)] {
             hakios_metal_texture th{tex};
             refusedThere(cb, hakios_metal_cb_generate_mipmaps(cb, &th));
@@ -997,6 +1024,10 @@ int hakios_metal_cb_generate_mipmaps(hakios_metal_cb* cb, hakios_metal_texture* 
     }
     syncAll(cb);
     auto tl = liveTex(t);
+    if (tl == nullptr) {
+        failed("generateMipmaps on a null or unmaterialized texture");
+        return -1;
+    }
     if (!cb->cb->generateMipmaps(*tl)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -1131,11 +1162,16 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* hk, std::shared_ptr<C
     YcbcrLowering yc{};
     std::string whyYc;
     if (prepareYcbcrBindings(ck->kernel, &b, cb->cb.get(), &yc, &whyYc)) {
+        std::shared_ptr<CompiledKernel> oldCk = ck;
         ck = kernelForYcbcr(hk, nonUniform, yc, &whyYc);
         if (ck == nullptr) {
             failed(whyYc);
             cb->cb->refuse(whyYc);
             return -1;
+        }
+        // (GPU-49 B27) Clear old inline sampler pointers before binding the swapped kernel's inline samplers.
+        for (const auto& [index, _] : oldCk->inlineSamplers) {
+            if (index < b.samplers.size()) b.samplers[index] = nullptr;
         }
         for (const auto& [index, sampler] : ck->inlineSamplers) {
             if (b.samplers.size() <= index) b.samplers.resize(index + 1, nullptr);
@@ -1175,16 +1211,24 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* hk, std::shared_ptr<C
 static std::shared_ptr<CompiledKernel> packedKernel(hakios_metal_kernel* k, const uint32_t groups[3], const uint32_t threads[3], uint32_t argBytes, compute::Options* opts) {
     static const bool on = [] { const char* e = getenv("HM_CS_PACK"); return e == nullptr || e[0] == 0 || atoi(e) != 0; }();
     const CompiledKernel& plain = *k->kernel;
-    if (!on || k->bitcode.empty()) return nullptr;
+    if (!on || k->bitcode.empty() || plain.kernel.hasBarrier) return nullptr;
     const uint32_t shared = std::max(plain.kernel.sharedSize, plain.hasThreadgroupArg ? plain.threadgroupArgBase + argBytes : 0);
     if (!compute::packFactors(groups, threads, shared, opts->pack)) return nullptr;
     std::lock_guard<std::mutex> lg(k->nuLock);
     if (k->packed == nullptr && !k->packRefused) {
         std::string why;
         k->packed = compileAir(k->bitcode.data(), k->bitcode.size(), &why, k->constants, kKernelPacked);
+        // (GPU-49 B26) encodeAny refuses packed dispatches with doubleThreadsize or hasBarrier; reject here so callers fall back unpacked.
+        if (k->packed != nullptr && (k->packed->kernel.doubleThreadsize || k->packed->kernel.hasBarrier)) {
+            k->packed.reset();
+        }
         k->packRefused = k->packed == nullptr;
     }
-    opts->packed = k->packed != nullptr;
+    if (k->packed == nullptr || k->packed->kernel.doubleThreadsize || k->packed->kernel.hasBarrier) {
+        opts->packed = false;
+        return nullptr;
+    }
+    opts->packed = true;
     return k->packed;
 }
 
@@ -1256,20 +1300,30 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
                                       hakios_metal_texture* const* textures, unsigned textureCount,
                                       hakios_metal_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
+    auto al = liveBuf(args);
+    if (al == nullptr) {
+        failed("an indirect dispatch with a null or unmaterialized args buffer");
+        return -1;
+    }
     const uint32_t t[3] = {threads[0], threads[1], threads[2]};
     const int r = dispatchWith(cb, k, k->kernel, false, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                               [&](const CompiledKernel& active, const Bindings& b) { return cb->cb->dispatchIndirect(active.kernel, *args->buffer, argsOffset, t, b); });
-    if (r == 0) cb->cb->keep(args->buffer);   // the GPU reads the counts out of it as it runs
+                               [&](const CompiledKernel& active, const Bindings& b) { return cb->cb->dispatchIndirect(active.kernel, *al, argsOffset, t, b); });
+    if (r == 0) cb->cb->keep(al);   // the GPU reads the counts out of it as it runs
     return r;
 }
 
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb* cb, unsigned length) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, length] { cb->threadgroupLength = length; });
+    if (deferring(cb)) { markPosted(cb); return cb->deferrer->post(cb->pending, [cb, length] { cb->threadgroupLength = length; }); }
     cb->threadgroupLength = length;
 }
 
 int hakios_metal_cb_append(hakios_metal_cb* cb, hakios_metal_cb* other) {
+    if (cb == nullptr || other == nullptr) {
+        failed("append with null command buffer");
+        return -1;
+    }
     syncAll(cb);
+    syncAll(other);
     if (!cb->cb->append(*other->cb)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -1279,10 +1333,11 @@ int hakios_metal_cb_append(hakios_metal_cb* cb, hakios_metal_cb* other) {
 
 void hakios_metal_cb_set_indirect(hakios_metal_cb* cb, hakios_metal_buffer* args, uint64_t offset) {
     if (deferring(cb)) {
-        std::shared_ptr<Buffer> b = args != nullptr ? args->buffer : nullptr;
+        std::shared_ptr<Buffer> b = liveBuf(args);
+        markPosted(cb);
         return cb->deferrer->post(cb->pending, [cb, b, offset] { cb->indirect = b; cb->indirectOffset = offset; });
     }
-    cb->indirect = args != nullptr ? args->buffer : nullptr;
+    cb->indirect = liveBuf(args);
     cb->indirectOffset = offset;
 }
 
@@ -1846,6 +1901,7 @@ static std::shared_ptr<CompiledProgram> programForYcbcr(hakios_metal_program* p,
 // the pass's texture objects, alive until the GPU is done with them, whatever the caller frees meanwhile
 // (ws-hm-plugcpu) HM_PLUG_FAST: the same, each object once a command buffer
 static void keepPassAliveOnce(hakios_metal_cb* cb, const struct hakios_metal_render_pass* pass) {
+    if (pass == nullptr) return;
     std::shared_ptr<Texture> tTmp;
     std::shared_ptr<Buffer> bTmp;
     if (pass->color0 != nullptr) cb->cb->keepAliveOnce(fastTexRef(pass->color0, tTmp));
@@ -1853,15 +1909,18 @@ static void keepPassAliveOnce(hakios_metal_cb* cb, const struct hakios_metal_ren
         if (m.texture != nullptr) cb->cb->keepAliveOnce(fastTexRef(m.texture, tTmp));
     }
     if (pass->depth != nullptr) cb->cb->keepAliveOnce(fastTexRef(pass->depth, tTmp));
+    if (pass->stencil != nullptr) cb->cb->keepAliveOnce(fastTexRef(pass->stencil, tTmp));
     if (pass->visibility != nullptr) cb->cb->keepOnce(fastBufRef(pass->visibility, bTmp));
 }
 
 static void keepPassAlive(hakios_metal_cb* cb, const struct hakios_metal_render_pass* pass) {
+    if (pass == nullptr) return;
     if (pass->color0 != nullptr) cb->cb->keepAlive(liveTex(pass->color0));
     for (const auto& m : pass->more) {
         if (m.texture != nullptr) cb->cb->keepAlive(liveTex(m.texture));
     }
     if (pass->depth != nullptr) cb->cb->keepAlive(liveTex(pass->depth));
+    if (pass->stencil != nullptr) cb->cb->keepAlive(liveTex(pass->stencil));
     if (pass->visibility != nullptr) cb->cb->keep(liveBuf(pass->visibility));   // the result words the draws write
 }
 
@@ -1965,6 +2024,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
     YcbcrLowering yc{};
     std::string whyYc;
     if (prepareYcbcrBindings((*progRef)->fs->stage.k, &fsb, cb->cb.get(), &yc, &whyYc)) {
+        std::shared_ptr<CompiledProgram> oldProg = *progRef;
         progOwned = programForYcbcr(p, rp.rotation, yc, &whyYc);
         if (progOwned == nullptr) {
             failed(whyYc);
@@ -1972,6 +2032,17 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
             return -1;
         }
         progRef = &progOwned;
+        // (GPU-49 B27) Clear old inline sampler pointers before binding the swapped program's inline samplers.
+        for (const auto& [index, _] : oldProg->vs->inlineSamplers) {
+            if (index < vsb.samplers.size()) vsb.samplers[index] = nullptr;
+        }
+        for (const auto& [index, _] : oldProg->fs->inlineSamplers) {
+            if (index < fsb.samplers.size()) fsb.samplers[index] = nullptr;
+        }
+        for (const auto& [index, sampler] : (*progRef)->vs->inlineSamplers) {
+            if (vsb.samplers.size() <= index) vsb.samplers.resize(index + 1, nullptr);
+            vsb.samplers[index] = &sampler;
+        }
         for (const auto& [index, sampler] : (*progRef)->fs->inlineSamplers) {
             if (fsb.samplers.size() <= index) fsb.samplers.resize(index + 1, nullptr);
             fsb.samplers[index] = &sampler;
@@ -2112,7 +2183,7 @@ void hakios_metal_cb_set_viewports(hakios_metal_cb* cb, const struct hakios_meta
         }
         for (uint32_t i = 0; i < v->scissors; i++) v->scissor[i] = Scissor{scissors[i].x, scissors[i].y, scissors[i].width, scissors[i].height};
     }
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, v] { cb->viewports = v; });
+    if (deferring(cb)) { markPosted(cb); return cb->deferrer->post(cb->pending, [cb, v] { cb->viewports = v; }); }
     cb->viewports = v;
 }
 void hakios_metal_cb_set_vertex_textures(hakios_metal_cb* cb, hakios_metal_texture* const* textures, unsigned textureCount,
@@ -2239,6 +2310,7 @@ int hakios_metal_cb_draw2(hakios_metal_cb* cb, hakios_metal_program* p, const st
     if (deferring(cb)) {
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount,
@@ -2267,6 +2339,7 @@ int hakios_metal_cb_draw3(hakios_metal_cb* cb, hakios_metal_program* p, const st
     if (deferring(cb)) {
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    baseInstance, c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(),
@@ -2287,6 +2360,7 @@ int hakios_metal_cb_draw_indexed(hakios_metal_cb* cb, hakios_metal_program* p, c
     if (deferring(cb) && indexBuffer == nullptr) {
         // (upstream d7170b7f) refused on the recording thread, in its place among the jobs: here it would write the
         // command buffer's error while that thread records into the same buffer
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [cb] { cb->cb->refuse("an indexed draw with no index buffer"); });
         failed("an indexed draw with no index buffer");
         return -1;
@@ -2304,6 +2378,7 @@ int hakios_metal_cb_draw_indexed(hakios_metal_cb* cb, hakios_metal_program* p, c
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         c->index = snapshotBuf(indexBuffer);
+        markPosted(cb);
         cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw_indexed(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, indexCount, indexType, &c->index,
                                                           indexOffset, instanceCount, baseVertex, baseInstance, c->vs.get(), c->vso(), vsCount,
@@ -2352,13 +2427,14 @@ void hakios_metal_cb_encoder_end(hakios_metal_cb* cb) {   // (redfin memless)
 
 void hakios_metal_cb_memory_barrier(hakios_metal_cb* cb) {   // (GPU-44)
     if (cb == nullptr) return;
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->memoryBarrier(); });
+    if (deferring(cb)) { markPosted(cb); return cb->deferrer->post(cb->pending, [cb] { cb->cb->memoryBarrier(); }); }
     cb->cb->memoryBarrier();
 }
 
 void hakios_metal_cb_fail(hakios_metal_cb* cb, const char* why) {
     if (deferring(cb)) {
         std::string w = why != nullptr ? why : "refused";
+        markPosted(cb);
         return cb->deferrer->post(cb->pending, [cb, w] { cb->cb->refuse(w); });
     }
     cb->cb->refuse(why != nullptr ? why : "refused");
@@ -2457,7 +2533,7 @@ unsigned hakios_metal_perf(void) { return hakios::metal::perf::bits(); }
 void hakios_metal_cb_perf_begin(hakios_metal_cb* cb, unsigned kind) {
     namespace perf = hakios::metal::perf;
     if (cb == nullptr || !perf::on(perf::kTimestamps | perf::kPasses | perf::kCounters)) return;
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, kind] { cb->cb->perfBegin(kind); });
+    if (deferring(cb)) { markPosted(cb); return cb->deferrer->post(cb->pending, [cb, kind] { cb->cb->perfBegin(kind); }); }
     cb->cb->perfBegin(kind);
 }
 void hakios_metal_cb_perf_end(hakios_metal_cb* cb, const char* label) {
@@ -2465,6 +2541,7 @@ void hakios_metal_cb_perf_end(hakios_metal_cb* cb, const char* label) {
     if (cb == nullptr || !perf::on(perf::kTimestamps | perf::kPasses | perf::kCounters)) return;
     if (deferring(cb)) {
         std::string l = label != nullptr ? label : "";
+        markPosted(cb);
         return cb->deferrer->post(cb->pending, [cb, l] { cb->cb->perfEnd(l.c_str()); });
     }
     cb->cb->perfEnd(label);
@@ -2513,7 +2590,7 @@ void hakios_metal_framecap_cb_event(hakios_metal_cb* cb, unsigned kind, unsigned
         r.constBytes = std::move(cBytes);
         cb->cb->capCollector()->addCall(std::move(r));
     };
-    if (deferring(cb)) cb->deferrer->post(cb->pending, std::move(post));
+    if (deferring(cb)) { markPosted(cb); cb->deferrer->post(cb->pending, std::move(post)); }
     else post();
 }
 
@@ -2561,7 +2638,7 @@ void hakios_metal_framecap_cb_pipeline(hakios_metal_cb* cb, uint64_t pipeline_id
         if (!cb->cb->capEnsureAttached()) return;
         cb->cb->capCollector()->definePipeline(pi);
     };
-    if (deferring(cb)) cb->deferrer->post(cb->pending, std::move(post));
+    if (deferring(cb)) { markPosted(cb); cb->deferrer->post(cb->pending, std::move(post)); }
     else post();
 }
 

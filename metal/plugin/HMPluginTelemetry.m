@@ -134,6 +134,7 @@ hm_caller(char *out, size_t size)
 void
 hm_refusal(id self, SEL sel, const char *how)
 {
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	static struct {
 		Class cls;
 		SEL sel;
@@ -142,9 +143,12 @@ hm_refusal(id self, SEL sel, const char *how)
 	static unsigned nseen;
 	static unsigned long beyond;
 	Class cls = object_getClass(self);
-	unsigned long *times = NULL;
+	unsigned long count = 0;
+	BOOL isBeyond = NO;
 	char caller[256];
 
+	pthread_mutex_lock(&lock);
+	unsigned long *times = NULL;
 	for (unsigned i = 0; i < nseen; i++) {
 		if (seen[i].cls == cls && seen[i].sel == sel) {
 			times = &seen[i].times;
@@ -154,20 +158,24 @@ hm_refusal(id self, SEL sel, const char *how)
 	if (times == NULL && nseen < sizeof(seen) / sizeof(seen[0])) {
 		seen[nseen].cls = cls;
 		seen[nseen].sel = sel;
+		seen[nseen].times = 0;
 		times = &seen[nseen].times;
 		nseen++;
 	}
 	if (times == NULL) {
 		times = &beyond;
+		isBeyond = YES;
 	}
-	if ((++*times & (*times - 1)) != 0) {
+	count = ++*times;
+	pthread_mutex_unlock(&lock);
+	if ((count & (count - 1)) != 0) {
 		return;
 	}
 	hm_caller(caller, sizeof(caller));
 	hm_print("refused: -[%s %s] %s; asked by %s\n", class_getName(cls), sel_getName(sel), how, caller);
-	if (*times > 1) {
-		hm_print("  ... and that is the %lu'th time%s\n", *times,
-			 times == &beyond ? ", counting every pair past the 64 this keeps apart" : "");
+	if (count > 1) {
+		hm_print("  ... and that is the %lu'th time%s\n", count,
+			 isBeyond ? ", counting every pair past the 64 this keeps apart" : "");
 	}
 }
 
@@ -1089,6 +1097,8 @@ hmt_flush(int trigger)
 	unsigned long long dropped;
 	unsigned seq;
 
+	dispatch_queue_t writer;
+
 	pthread_mutex_lock(&hmt_ring.lock);
 	a = hmt_ring.prev, an = hmt_ring.prevN;
 	b = hmt_ring.cur, bn = hmt_ring.curN;
@@ -1098,12 +1108,13 @@ hmt_flush(int trigger)
 	hmt_ring.dropped = 0;
 	seq = trigger ? ++hmt_ring.seq : 0;
 	if (hmt_ring.writer == NULL) hmt_ring.writer = dispatch_queue_create("hakios.trace.writer", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+	writer = hmt_ring.writer;
 	pthread_mutex_unlock(&hmt_ring.lock);
 	const int64_t clockNs = hmt_now();
 	struct timeval tv;
 
 	gettimeofday(&tv, NULL);
-	dispatch_async(hmt_ring.writer, ^{
+	dispatch_async(writer, ^{
 		char dir[PATH_MAX], path[PATH_MAX];
 		int fd;
 
@@ -1136,11 +1147,16 @@ hmt_maybe_flush(void)
 {
 	const int64_t now = hmt_now();
 	struct stat st;
-	int go = 0;
+	int doFlush = -1;
 	long m = 0;
 
-	if (now - hmt_ring.lastCheck < 250000000ll) return;
+	pthread_mutex_lock(&hmt_ring.lock);
+	if (now - hmt_ring.lastCheck < 250000000ll) {
+		pthread_mutex_unlock(&hmt_ring.lock);
+		return;
+	}
 	hmt_ring.lastCheck = now;
+	pthread_mutex_unlock(&hmt_ring.lock);
 	{
 		const char *tr = getenv("HM_TRACE_TRIGGER");
 
@@ -1148,22 +1164,23 @@ hmt_maybe_flush(void)
 			m = (long)st.st_mtime * 1000 + (long)(st.st_mtimespec.tv_nsec / 1000000);
 		}
 	}
+	const int every = hmt_env_int("HM_TRACE_FLUSH_S", 0);
+	pthread_mutex_lock(&hmt_ring.lock);
 	if (!hmt_ring.trigSeen) {
 		hmt_ring.trigSeen = 1;
 		hmt_ring.trigMtime = m;
 	} else if (m != hmt_ring.trigMtime) {
 		hmt_ring.trigMtime = m;
-		go = 1;
-	}
-	if (go) {
-		hmt_flush(1);
 		hmt_ring.lastFlush = now;
-		return;
+		doFlush = 1;
 	}
-	const int every = hmt_env_int("HM_TRACE_FLUSH_S", 0);
-	if (every > 0 && now - hmt_ring.lastFlush >= (int64_t)every * 1000000000ll) {
+	if (doFlush < 0 && every > 0 && now - hmt_ring.lastFlush >= (int64_t)every * 1000000000ll) {
 		hmt_ring.lastFlush = now;
-		hmt_flush(0);
+		doFlush = 0;
+	}
+	pthread_mutex_unlock(&hmt_ring.lock);
+	if (doFlush >= 0) {
+		hmt_flush(doFlush);
 	}
 }
 
@@ -1311,10 +1328,15 @@ hmt_emit(struct hmt_cb *r)
 		hmt_buf_add(&h, "\n");
 		hmt_buf_add(&b, "%.*s", (int)h.n, h.p);
 		{
+			static pthread_mutex_t hitchLock = PTHREAD_MUTEX_INITIALIZER;
 			const int64_t now = hmt_now();
+			BOOL printIt = NO;
 
+			pthread_mutex_lock(&hitchLock);
 			if (now - since > 10000000000ll) since = now, said = 0;
-			if (said++ < 20) hm_print("trace: hitch %.*s", (int)h.n - 2, h.p + 2);
+			if (said++ < 20) printIt = YES;
+			pthread_mutex_unlock(&hitchLock);
+			if (printIt) hm_print("trace: hitch %.*s", (int)h.n - 2, h.p + 2);
 		}
 		free(h.p);
 	}
@@ -1390,7 +1412,7 @@ hmt_done(void *rp, hakios_metal_cb *cb)
 		for (int i = 0; i < n; i++) {
 			if (i > 0 && hakios_metal_cb_pass_time(cb, (unsigned)i, &kind, &w, &h, &draws, &us) < 0) break;
 			hmt_buf_add(&r->tail, "P %llu %d %s %ux%u draws=%u gpu=%.1f\n", r->id, i,
-				    kind == 0 ? "draw" : kind == 1 ? "dispatch" : kind == 2 ? "copy" : "other", w, h, draws, us);
+				    kind == 0 ? "draw" : kind == 1 ? "copy" : kind == 2 ? "clear" : kind == 3 ? "dispatch" : "other", w, h, draws, us);
 		}
 	}
 	if (hmt_level() >= 2) {
@@ -1872,20 +1894,30 @@ hm_tr_watch(__unused void *argument)
 			char line[1400];
 			int at;
 
+			/* Resolve pthread stack bounds BEFORE thread_suspend to avoid deadlocking on libpthread's lock. */
+			if (t == pthread_mach_thread_np(pthread_self())) continue;
+			uint64_t top = 0, bottom = 0;
+			pthread_t pt = pthread_from_mach_thread_np(t);
+			if (pt != NULL) {
+				top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pt);
+				const size_t sz = pthread_get_stacksize_np(pt);
+				if (top > sz) bottom = top - (uint64_t)sz;
+			}
 			if (thread_suspend(t) != KERN_SUCCESS) continue;
 			if (thread_get_state(t, ARM_THREAD_STATE64, (thread_state_t)&st, &count) == KERN_SUCCESS) {
-				uint64_t sp = arm_thread_state64_get_sp(st), fp = arm_thread_state64_get_fp(st), top = 0;
-				pthread_t pt = pthread_from_mach_thread_np(t);
+				uint64_t sp = arm_thread_state64_get_sp(st), fp = arm_thread_state64_get_fp(st);
 
-				if (pt != NULL) top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pt);
 				frames[depth++] = arm_thread_state64_get_pc(st);
 				frames[depth++] = arm_thread_state64_get_lr(st);
-				while (depth < 12 && top != 0 && fp >= sp && fp + 16 <= top && (fp & 15) == 0) {
-					const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
+				if (top > bottom && bottom != 0 && sp >= bottom && sp < top) {
+					while (depth < 12 && fp >= sp && fp >= bottom && top - fp >= 16 && (fp & 15) == 0) {
+						const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
+						const uint64_t next_fp = record[0];
 
-					frames[depth++] = record[1];
-					if (record[0] <= fp) break;
-					fp = record[0];
+						frames[depth++] = record[1];
+						if (next_fp <= fp || next_fp >= top) break;
+						fp = next_fp;
+					}
 				}
 			}
 			thread_resume(t);

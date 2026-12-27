@@ -167,6 +167,9 @@ private:
 // RECYCLABLE (ws-hm-pool): memory whose old contents nobody may read (a render target's, undefined when made, as
 // Metal's are): taken from the Gpu's reuse cache when it holds one of the size, and given back to it when the Buffer goes
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, PoolKind kind = kPoolApp, bool recyclable = false);
+// (GPU-49 B27) wrap a user-memory BO in a Buffer registered in gByAddress so bufferAt() finds it in argument buffers;
+// closes/unmaps the BO BEFORE invoking on_free(ctx).
+std::shared_ptr<Buffer> wrapUserMemoryBuffer(std::unique_ptr<Bo> bo, uint64_t length, void (*on_free)(void*), void* ctx);
 // (ws-hm-pool) HM_POOL_KEEP_MB=N (default 0): an idle trim keeps up to N MB of a queue's free pieces and its current
 // private buffer (a forced trim, the kernel's pool short, still lets all of it go); HM_RT_CACHE_IDLE_S=S (default 0:
 // never) the reuse cache's entries older than S s let go with the idle trims
@@ -461,7 +464,8 @@ private:
     bool skipRefused_ = false;
     bool csOpen_ = false;                  // (GPU-37) HM_CS_BATCH: batched compute encoder open
     uint64_t csLastProg_ = 0;              // (GPU-37) last batched compute program GPU address
-    uint32_t csLastShared_ = 0;            // (GPU-37) last batched compute shared memory size
+    uint32_t csLastShared_ = 0;            // (GPU-37) last batched compute shared memory size (post-pack)
+    std::vector<const Buffer*> csWritten_; // (GPU-49 B22) buffers written by open compute batch (for CP-read hazard flush)
     std::vector<std::shared_ptr<CommandBuffer>> chainedPre_;   // (GPU-37) HM_CHAIN_PRE: deferred pre-CBs chained into this submit
     Counts counts_;
     bool profile_ = false;
@@ -808,7 +812,7 @@ private:
         const Buffer* target = nullptr;
         uint64_t targetShape = 0, state = 0, px = 0;
         uint64_t before = 0, left = 0;   // (reuseResolve) the content ids of its target before and after it
-        bool keyed = false, clear = false, opaque = true, full = false, coverFirst = false, droppable = false, dropped = false;
+        bool keyed = false, clear = false, opaque = true, full = false, coverFirst = false, fetches = false, droppable = false, dropped = false;
         const char* refused = nullptr;
         std::vector<ReuseSource> sources;
         std::vector<ReuseBytes> bytes;
@@ -1045,6 +1049,7 @@ private:
     bool finished_ = false;                             // (under lock_) the handlers have run: waitUntilCompleted returns
     uint32_t fence_ = 0;
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
+    bool faultsExact_ = false;                          // (GPU-49 B26) true when faultsAtCommit_ came from gpu_.faults(), not cached faultsSeen_
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
     int64_t kernelInAt_ = 0, kernelOutAt_ = 0;   // (redfin hm-int8) gpu_.submit's entry and return

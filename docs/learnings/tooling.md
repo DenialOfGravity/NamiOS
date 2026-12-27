@@ -359,3 +359,7 @@ Evidence: r27-sys07-3 (same kernel 97316238 on default base r27-pwr27-userdata) 
 ### L88 · 2026-12-28 00:58 · SYS-41/antigravity · r27-sys40-1 (2699075C) · observed
 tools/mkpayload.py previously relied on host 'nm' for _sweet_log_ring/_sweet_log_total, which failed on Linux and forced mkimage.py and installer/builder.py to inject no-op nm stubs (leaving ramlog VAs 0 and disabling early-boot RAM log rescue). Parsing the 64-bit Mach-O LC_SYMTAB directly in pure Python resolves both symbols deterministically on Linux and macOS (and falls back to _nami_log_{ring,total}), arming shim/ramlog.c on every image.
 Evidence: tools/tests/test_mkpayload_ramlog.py (4/4 OK) and real task_SYS-07-bfb84fe864 kernel: ring=0xfffffe0007efee98, total=0xfffffe0007efee90 matching KLOG_PA.txt
+
+### L89 · 2026-12-28 00:58 · SYS-41/antigravity · r27-sys40-1 (2699075C) · observed
+AOSP mkbootimg.py with --header_version 2 (used by Pixel 4 flame / Pixel 4a sunfish and other SM8150/SM7150 devices) strictly requires --dtb FILE ('ValueError: DTB image must not be empty') and --pagesize 4096, unlike header_version 3 devices (redfin/bramble). installer/builder.py build_boot_image() accepts --dtb and refuses header_version 2 builds cleanly when no DTB is provided.
+Evidence: installer/tests/test_installer.py::test_sys41_bringup_build_end_to_end_zero_proprietary_files[flame-67108864] (70/70 pytest OK)

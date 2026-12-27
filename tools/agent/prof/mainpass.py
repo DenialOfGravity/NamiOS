@@ -1,3 +1,5 @@
+"""mainpass.py FILE.hmt...: per HM_TRACE dump, GPU time per frame (p50, p90) and of the full-screen passes with 8 or more
+draws, split by GMEM and direct (sysmem) rendering."""
 import re,sys,collections
 KV=re.compile(r'(\w+)=([^\s]+)')
 for f in sys.argv[1:]:

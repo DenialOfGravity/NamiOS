@@ -1,3 +1,5 @@
+"""frame.py FILE.hmt Q [draws]: one frame of a HM_TRACE dump, the one at GPU-time quantile Q (0.5 median, 1 slowest): its
+passes with their GPU times, and with a third argument every draw."""
 import re,sys,collections
 KV=re.compile(r'(\w+)=([^\s]+)')
 path=sys.argv[1]; q=float(sys.argv[2])

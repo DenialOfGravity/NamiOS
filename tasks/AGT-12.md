@@ -6,9 +6,9 @@
 | Owner | unassigned |
 | Branch | `task/AGT-12` (worktree `~/wt27/AGT-12`) |
 | Priority | - |
-| Value / complexity | 3/5 (agents and contributors find the right tool; about 2,900 dead lines gone) / 2/5 |
+| Value / complexity | 3/5 (agents and contributors find the right tool; dead scripts gone) / 2/5 |
 | Phone use | none |
-| Owner needed | yes (approves the removal list before anything is deleted) |
+| Owner needed | yes (approved the removal, 27 December) |
 | Depends on | nothing |
 | Related | AGT-07, AGT-11 |
 | Learnings | `tooling` |
@@ -20,34 +20,32 @@
 `tools/` and `phone/` hold about 300 scripts and small programs. Many came over from the iOS 16 project and no longer apply, and
 `docs/tools.md`, the page meant to list them, does not exist (`tools/agent/README-pa.md` points to it).
 
-## A: remove (24 files, 2,931 lines; git keeps them)
+## Rule (owner, 27 December)
 
-Nothing that stays uses them, except the mentions named in step 1.
+Keep anything other people might need for their own diagnostics and debugging; remove the rest. Git keeps what is removed.
 
-- `tools/agent/nami-trace-rs.py`: an older copy of `nami-trace.py` with two extra debug prints; no caller.
-- `tools/agent/bench/` (all 9 files): the benchmark set for iOS 16's `SweetMetal2.bundle`, which `SYS-10` removed.
-- `tools/agent/quickwins-launchd.py`, `test_quickwins_launchd.py`, `bt-launchd.py`: hand edits of the phone's launchd.plist.
-  `tools/ios27root/gen-launchd-plist.py` does the Bluetooth part; the other tweaks break the kernel-only rule.
-- `tools/agent/tid-bringup.sh`: starts the old fingerprint daemon `sweetfpcd`.
-- `tools/agent/klog-r9.py`: works with one old kernel only (fixed addresses); `klog.py` replaced it.
-- `tools/agent/xnu-tree-convert.sh`, `hfsgrow-backup.sh`: one-off jobs of the iOS 16 project.
-- `tools/agent/gpu-owners.py`: compares with Turnip, for one test of 15 November.
-- `tools/agent/nfc-oslog.sh`: needs a program and notes that are not on this PC.
-- `tools/agent/token-ledger.py`: counts tokens of the retired phone-agent outbox workflow.
-- `tools/agent/localbuild/hmv7-sweep.sh`: its own header says to use `prof/ir3sweep.sh`.
-- `tools/redfin-boot.sh`, `redfin-ram-base.py`, `unpack_bootv2.py`: the old way to make and boot images, now `pa27 mkimage` / `pa27 boot`.
+## Removed (20 files)
 
-## B: the owner decides (13 files, 1,555 lines)
+- `tools/agent/nami-trace-rs.py`: an older copy of `nami-trace.py` with two extra debug prints.
+- `tools/agent/bench/` (8 files): scripts for iOS 16's Metal bundle; `prof/` and `pa27 trace|session|shot` do these jobs.
+- `tools/agent/quickwins-launchd.py` with its test, `bt-launchd.py`: hand edits of the startup list, which
+  `tools/ios27root/gen-launchd-plist.py` makes now; the other tweaks break the kernel-only rule.
+- `tools/agent/tid-bringup.sh` (starts the old fingerprint daemon), `klog-r9.py` (one old kernel's fixed addresses),
+  `xnu-tree-convert.sh`, `hfsgrow-backup.sh` (one-off jobs), `token-ledger.py` (a retired workflow),
+  `localbuild/hmv7-sweep.sh` (`prof/ir3sweep.sh` replaced it).
+- `tools/redfin-boot.sh`, `redfin-ram-base.py`: the old way to make and boot images, now `pa27 mkimage` / `pa27 boot`.
 
-They may still work, but no code uses them and few notes name them.
+## Kept under the rule
 
-- GPU analysis: `rd-summary.py`, `prof/prof-an.py`, `prof/mainpass.py`, `prof/abshots-ctl.sh`, `exp-agg.py`, `anim-settle.py`
-- Finished bring-up work: `bt-spike.sh`, `usb-wedge-repro.sh`, `nfc-on.sh` (NFC is still open: SYS-06), `install-modem-rfc.sh`, `fatx.py`
-- Patching a root that is already installed: `tools/ios27root/gen-usr02-patch.py`, `tools/launchd-add-job.py`
+All GPU analysis and bring-up scripts of the first list B, plus `gpu-owners.py`, `nfc-oslog.sh`, `unpack_bootv2.py`,
+`launchd-add-job.py`, and `bench/p5-agg.py` as `tools/agent/scanout-agg.py` (it reads lines the kernel still prints).
+
+Open: `tools/ios27root/gen-usr02-patch.py`. It is out of date (its list still switches off Bluetooth, cellular and the camera
+daemon); the owner decides whether it goes.
 
 ## Steps
 
-1. Remove A and what the owner picks from B; take their names out of `nami_names.py`, `test_agt07.py` and `phone/bt/bluetool.c`.
+1. Remove the files above; take their names out of `nami_names.py`, `test_agt07.py` and `phone/bt/bluetool.c`.
 2. Make `docs/tools.md` with `tools-doc.py`, group it by purpose, and have a check fail when it is out of date.
 3. Give a first-line description to the tools that lack one.
 

@@ -1,7 +1,7 @@
 # pa (tools/agent/pa)
 
-The phone agent as a direct command. `pa27 help` lists everything; `pa27 help ACTION` shows one action. The one-line list of
-every command is in docs/tools.md; this file has the details that don't fit there.
+The phone agent as a direct command. `pa27 help` lists everything, `pa27 help --brief` one line per command, `pa27 help ACTION`
+one action; this file has the details that don't fit there. All scripts of the repo are listed in docs/tools.md.
 
     pa27 status | pa27 snap | pa27 sh CMD | pa27 put LOCAL REMOTE [MODE] [--kg NOTE] | pa27 get REMOTE LOCAL
     pa27 klog [--tail N] [--grep RE] [--count RE] | pa27 holder | pa27 q ACTION | pa27 <any phone-agent action>

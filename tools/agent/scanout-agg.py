@@ -1,5 +1,7 @@
+#!/usr/bin/env python3
+"""scanout-agg.py KLOG T0 T1: frame timing between two klog times (seconds): vsyncs per frame, p50/p95, jitter,
+touch-to-latch delay, big-core use and vsync lock. Adds up the display driver's 5 s lines; works on any saved klog."""
 import re,sys
-# p5-agg.py KLOG T0 T1 : aggregate SCANOUT 5s frames + bigcore + vsync lock lines in [T0,T1]
 k,t0,t1=sys.argv[1],float(sys.argv[2]),float(sys.argv[3])
 v=[0]*4;p50=[];p95=[];mx=0;jit=[];tl50=[];tl95=[];rep=0;big=[0,0,0,0];lock=[]
 for l in open(k,errors='ignore'):

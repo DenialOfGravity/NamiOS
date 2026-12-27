@@ -1,3 +1,4 @@
+# diag.sh: scratch commands that the agent action build-diag runs in the build environment; edit it for the question at hand.
 echo "=== hmmesa diag"
 f=$SRC/dl/mesa-25.0.7.tar.xz; [ -s $f ] || curl -fsSL -o $f https://archive.mesa3d.org/mesa-25.0.7.tar.xz
 echo "592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  $f" | sha256sum -c

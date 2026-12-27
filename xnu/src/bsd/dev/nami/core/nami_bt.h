@@ -25,6 +25,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,13 +42,16 @@ enum nami_bt_transport {
 
 #define NAMI_BT_NAME_MAX           64
 
+#define NAMI_BT_DRIVER_INFO_ABI_VERSION 1u
+
 struct nami_bt_driver_info {
+	NAMI_ABI_HEADER;
 	const char *driver_name;         /* e.g. "qcom-wcn399x", "hci-usb" */
 	uint32_t    transport;           /* enum nami_bt_transport */
 	uint32_t    max_frame;           /* max H4 frame size in bytes (0 = unspecified) */
 };
 
-void nami_bt_register_driver(const struct nami_bt_driver_info *info);
+int  nami_bt_register_driver(const struct nami_bt_driver_info *info);
 void nami_bt_unregister_driver(void);
 
 bool sweet_btbridge_kernel_on(void);

@@ -5,6 +5,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
@@ -13,10 +14,14 @@
 
 static const struct nami_bb_ops *_Atomic nami_bb_cur;
 
-void
+int
 nami_bb_register(const struct nami_bb_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_bb_ops", ops, NAMI_BB_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_bb_cur, ops, release);
+	return 0;
 }
 
 uint32_t

@@ -1942,6 +1942,7 @@ sweet_qsee_fpc_capture_hal(uint32_t appid, long deadline_ms, const struct fpc_ha
 #include "nami_touchid.h"
 
 static const struct nami_qsee_fs_ops sweet_qsee_fs_ops = {
+	NAMI_OPS_INIT(NAMI_QSEE_FS_OPS_ABI_VERSION, struct nami_qsee_fs_ops),
 	.read_file  = sweet_qsee_read_file,
 	.write_file = sweet_qsee_write_file,
 };

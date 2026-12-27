@@ -1019,6 +1019,7 @@ sweet_keys_init(void)
 #include "nami_sleep.h"
 #include "nami_startup.h"
 static const struct nami_wake_keys_ops sweet_keys_ops = {
+	NAMI_OPS_INIT(NAMI_WAKE_KEYS_OPS_ABI_VERSION, struct nami_wake_keys_ops),
 	.consume_rd_wake       = sweet_keys_consume_rd_wake,
 	.power_pressed_nosleep = sweet_keys_power_pressed_nosleep,
 	.mark_wake_pending     = sweet_keys_mark_wake_pending,

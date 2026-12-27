@@ -337,6 +337,7 @@ mock_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 {
 	(void)ctx;
 	memset(out, 0, sizeof(*out));
+	NAMI_ABI_SET(out, NAMI_DISPLAY_CAPS_ABI_VERSION);
 	strcpy(out->driver_name, "mock-afbc-dpu");
 	out->panel_width    = 1440u;
 	out->panel_height   = 3120u;
@@ -349,6 +350,7 @@ mock_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 }
 
 static const struct nami_dpu_ops mock_dpu_ops = {
+	NAMI_OPS_INIT(NAMI_DPU_OPS_ABI_VERSION, struct nami_dpu_ops),
 	.name            = "mock-afbc-dpu",
 	.present_surface = mock_dpu_present,
 	.wait_vsync      = mock_dpu_wait_vsync,

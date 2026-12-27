@@ -7,6 +7,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -40,16 +41,24 @@ __asm__(
 static const struct nami_log_sink_ops *_Atomic nami_log_sink;
 static const struct nami_netlog_ops *_Atomic nami_netlog_cur;
 
-void
+int
 nami_log_register_sink(const struct nami_log_sink_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_log_sink_ops", ops, NAMI_LOG_SINK_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_log_sink, ops, release);
+	return 0;
 }
 
-void
+int
 nami_log_register_netlog(const struct nami_netlog_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_netlog_ops", ops, NAMI_NETLOG_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_netlog_cur, ops, release);
+	return 0;
 }
 
 void

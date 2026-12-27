@@ -50,16 +50,8 @@ nami_video_load_active(void)
 int
 nami_video_register_ops(const struct nami_video_ops *ops, void *ctx)
 {
-	if (ops == NULL) {
-#ifdef KERNEL
-		lck_mtx_lock(&nami_video_lck);
-#endif
-		__atomic_store_n(&g_video_active, (const struct nami_video_binding *)NULL,
-		    __ATOMIC_RELEASE);
-#ifdef KERNEL
-		lck_mtx_unlock(&nami_video_lck);
-#endif
-		return 0;
+	if (!NAMI_ABI_CHECK("nami_video_ops", ops, NAMI_VIDEO_OPS_ABI_VERSION)) {
+		return EINVAL;
 	}
 
 	if (ops->name == NULL || ops->name[0] == '\0' ||
@@ -90,7 +82,14 @@ nami_video_register_ops(const struct nami_video_ops *ops, void *ctx)
 void
 nami_video_unregister_ops(void)
 {
-	(void)nami_video_register_ops(NULL, NULL);
+#ifdef KERNEL
+	lck_mtx_lock(&nami_video_lck);
+#endif
+	__atomic_store_n(&g_video_active, (const struct nami_video_binding *)NULL,
+	    __ATOMIC_RELEASE);
+#ifdef KERNEL
+	lck_mtx_unlock(&nami_video_lck);
+#endif
 }
 
 bool

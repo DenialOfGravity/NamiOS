@@ -8,12 +8,16 @@
 #define _NAMI_BATTERY_H_
 
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define NAMI_CHARGER_OPS_ABI_VERSION 1u
+
 struct nami_charger_ops {
+	NAMI_ABI_HEADER;
 	int      (*get_adapter)(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc);
 	int      (*temperature)(int *c10);
 	void     (*set_soc)(int centi_percent);
@@ -21,7 +25,7 @@ struct nami_charger_ops {
 	void     (*external_start)(void);
 };
 
-void     nami_charger_register(const struct nami_charger_ops *ops);
+int      nami_charger_register(const struct nami_charger_ops *ops);
 int      nami_charger_get_adapter(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc);
 int      nami_battery_temperature(int *c10);
 void     nami_charger_set_soc(int centi_percent);

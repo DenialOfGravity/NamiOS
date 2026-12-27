@@ -271,6 +271,7 @@ rt5514_variant(void)
 }
 
 static const struct nami_mic_codec_ops nami_rt5514_ops = {
+	NAMI_OPS_INIT(NAMI_MIC_CODEC_OPS_ABI_VERSION, struct nami_mic_codec_ops),
 	.name      = "rt5514",
 	.init      = rt5514_init,
 	.power_on  = rt5514_power_on,

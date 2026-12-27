@@ -1511,6 +1511,7 @@ sweet_cpufreq_init(void)
 #include "nami_cpufreq.h"
 #include "nami_startup.h"
 static const struct nami_cpufreq_ops sweet_cpufreq_ops = {
+	NAMI_OPS_INIT(NAMI_CPUFREQ_OPS_ABI_VERSION, struct nami_cpufreq_ops),
 	.cur_khz = sweet_cpufreq_cur_khz,
 	.kick    = sweet_cpufreq_kick,
 	.ndom    = sweet_cpufreq_ndom,

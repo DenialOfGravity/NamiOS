@@ -12,21 +12,31 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "nami_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define SWEET_LOG_SIZE  (4u << 20)
 
+#define NAMI_LOG_SINK_OPS_ABI_VERSION 1u
+#define NAMI_NETLOG_OPS_ABI_VERSION   1u
+
 struct nami_log_sink_ops {
+	NAMI_ABI_HEADER;
 	void (*kick)(void);                     /* wake periodic disk flusher (IRQ-safe) */
 	void (*crash_flush)(const char *reason);/* polled synchronous crash flush (no locks/alloc) */
 };
 
 struct nami_netlog_ops {
+	NAMI_ABI_HEADER;
 	void (*panic_flush)(void);              /* polled panic flush over USB/network (no locks/alloc) */
 	void (*polled)(void);                   /* polled stall/bark flush (IRQ-safe) */
 };
 
-void     nami_log_register_sink(const struct nami_log_sink_ops *ops);
-void     nami_log_register_netlog(const struct nami_netlog_ops *ops);
+int      nami_log_register_sink(const struct nami_log_sink_ops *ops);
+int      nami_log_register_netlog(const struct nami_netlog_ops *ops);
 void     nami_log_crash_flush(const char *reason);
 void     nami_log_netlog_panic_flush(void);
 void     nami_log_netlog_polled(void);
@@ -39,5 +49,9 @@ void     sweet_log_kick(void);
 void     sweet_log_mirror_start(void);
 uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
 uint64_t sweet_log_position(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _NAMI_LOG_H_ */

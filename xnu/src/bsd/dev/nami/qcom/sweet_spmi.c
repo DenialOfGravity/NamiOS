@@ -715,6 +715,7 @@ sweet_pon_set_ps_hold_shutdown(void)
 #include "nami_pmic.h"
 
 static const struct nami_pmic_ops sweet_spmi_pmic_ops = {
+	NAMI_OPS_INIT(NAMI_PMIC_OPS_ABI_VERSION, struct nami_pmic_ops),
 	.init                 = sweet_spmi_init,
 	.register_range       = nami_spmi_register_range,
 	.read                 = sweet_spmi_read,

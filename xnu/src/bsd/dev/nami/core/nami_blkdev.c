@@ -76,7 +76,10 @@ int
 nami_blkdev_register(const struct nami_blkdev_ops *ops, void *ctx,
     const struct nami_blkdev_info *initial_info)
 {
-	if (ops == NULL || ops->name == NULL || ops->read_blocks == NULL || ops->write_blocks == NULL) {
+	if (!NAMI_ABI_CHECK("nami_blkdev_ops", ops, NAMI_BLKDEV_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	if (ops->name == NULL || ops->read_blocks == NULL || ops->write_blocks == NULL) {
 		return EINVAL;
 	}
 	if (ops->probe == NULL) {
@@ -1412,6 +1415,7 @@ SYSCTL_PROC(_nami_ufs, OID_AUTO, crash_flush, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
     "1400 (SYS-01): write 1 to flush last 64 KiB of klog to crash slot now");
 
 static const struct nami_log_sink_ops blkdev_log_sink = {
+	NAMI_OPS_INIT(NAMI_LOG_SINK_OPS_ABI_VERSION, struct nami_log_sink_ops),
 	.kick        = nami_blk_log_kick,
 	.crash_flush = nami_blk_crash_flush,
 };

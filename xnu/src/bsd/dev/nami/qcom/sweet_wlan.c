@@ -6431,6 +6431,7 @@ sweet_wlan_after_wake(void)
 }
 
 static const struct nami_syssleep_ops sweet_wlan_sleep_ops = {
+	NAMI_OPS_INIT(NAMI_SYSSLEEP_OPS_ABI_VERSION, struct nami_syssleep_ops),
 	.before_sleep = sweet_wlan_before_sleep,
 	.after_wake   = sweet_wlan_after_wake,
 };
@@ -6465,6 +6466,7 @@ sw_ap_sta_ctl_op(const uint8_t mac[6], int op, uint16_t reason)
 }
 
 static const struct nami_wlan_ap_ops sweet_wlan_ap_ops = {
+	NAMI_OPS_INIT(NAMI_WLAN_AP_OPS_ABI_VERSION, struct nami_wlan_ap_ops),
 	.enabled      = sweet_wlan_ap_enabled,
 	.vif          = sw_ap_vif_op,
 	.run          = sw_ap_run_op,
@@ -6478,6 +6480,7 @@ static const struct nami_wlan_ap_ops sweet_wlan_ap_ops = {
 };
 
 static const struct nami_wlan_info sweet_wlan_info = {
+	NAMI_OPS_INIT(NAMI_WLAN_INFO_ABI_VERSION, struct nami_wlan_info),
 	.driver_version   = "nami-qcom-wlan",
 	.hardware_version = "Qualcomm WCN399x",
 	.phy_supported    = NAMI_WLAN_PHY_DEFAULT,

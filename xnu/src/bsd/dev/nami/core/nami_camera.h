@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -239,7 +240,11 @@ struct nami_camera_control {
 	} u;
 };
 
+#define NAMI_CAMERA_OPS_ABI_VERSION     1u
+#define NAMI_CAMERA_ISP_OPS_ABI_VERSION 1u
+
 struct nami_camera_ops {
+	NAMI_ABI_HEADER;
 	const char *name;  /* short driver name, e.g. "isp-primary", "mock" */
 	uint32_t    flags; /* NAMI_CAM_OPS_F_* */
 
@@ -259,6 +264,7 @@ struct nami_camera_ops {
 
 /* Optional vendor-neutral ISP post-processing backend ops (e.g. hardware IPE/DSP). */
 struct nami_camera_isp_ops {
+	NAMI_ABI_HEADER;
 	const char *name;
 	int  (*pipe_enabled)(void *ctx);
 	int  (*pipe_process)(void *ctx, uint64_t in_pa, uint32_t width, uint32_t height,

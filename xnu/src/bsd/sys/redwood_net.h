@@ -24,6 +24,7 @@
 #ifdef KERNEL
 #include <stdbool.h>
 #include <sys/kpi_mbuf.h>
+#include "../dev/nami/core/nami_abi.h"
 
 #define REDWOOD_NET_FRAME_MAX   1514
 
@@ -100,7 +101,10 @@ void redwood_ap_net_input(const uint8_t *frame, size_t length);
 #define NAMI_AP_STA_DISASSOC 3
 #define NAMI_AP_STA_DEAUTH   4
 
+#define NAMI_WLAN_AP_OPS_ABI_VERSION 1u
+
 struct nami_wlan_ap_ops {
+	NAMI_ABI_HEADER;
 	bool     (*enabled)(void);
 	int      (*vif)(bool create, const char *ifname, uint8_t mac_inout[6]);
 	int      (*run)(const struct sweet_ap_start_cfg *cfg);  /* non-NULL: start, NULL: stop */
@@ -114,7 +118,7 @@ struct nami_wlan_ap_ops {
 	bool     (*tx_ether)(const uint8_t *frame, size_t length);
 };
 
-void     nami_wlan_ap_register(const struct nami_wlan_ap_ops *ops);
+int      nami_wlan_ap_register(const struct nami_wlan_ap_ops *ops);
 void     nami_wlan_register_ps_state(int (*fn)(void));
 
 bool     nami_wlan_ap_enabled(void);

@@ -595,6 +595,7 @@ sweet_haptic_poke_v(const char *s, const char *end)
 }
 #endif
 static const struct nami_haptic_ops sweet_haptic_ops = {
+	NAMI_OPS_INIT(NAMI_HAPTIC_OPS_ABI_VERSION, struct nami_haptic_ops),
 	.drive   = sweet_haptic_drive,
 	.request = sweet_haptic_request,
 };

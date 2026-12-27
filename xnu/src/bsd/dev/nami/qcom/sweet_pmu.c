@@ -320,6 +320,7 @@ SYSCTL_PROC(_nami_power, OID_AUTO, pmu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 
 #include "nami_startup.h"
 static const struct nami_pmu_ops sweet_pmu_ops = {
+	NAMI_OPS_INIT(NAMI_PMU_OPS_ABI_VERSION, struct nami_pmu_ops),
 	.on_switch = sweet_pmu_switch,
 	.on_idle   = sweet_pmu_idle,
 	.on_resume = sweet_pmu_resume,

@@ -211,6 +211,7 @@ mock_debug_cmd(void *ctx, uint32_t what, uint64_t a, uint64_t b, uint64_t c)
 }
 
 static const struct nami_camera_ops mock_ops = {
+	NAMI_OPS_INIT(NAMI_CAMERA_OPS_ABI_VERSION, struct nami_camera_ops),
 	.name            = "mock-isp",
 	.flags           = 0,
 	.enumerate       = mock_enumerate,
@@ -227,6 +228,7 @@ static const struct nami_camera_ops mock_ops = {
 };
 
 static const struct nami_camera_ops minimal_ops = {
+	NAMI_OPS_INIT(NAMI_CAMERA_OPS_ABI_VERSION, struct nami_camera_ops),
 	.name = "minimal-cam",
 };
 
@@ -286,6 +288,7 @@ mock_isp_status(void *ctx, char *buf, size_t len)
 }
 
 static const struct nami_camera_isp_ops mock_isp_ops = {
+	NAMI_OPS_INIT(NAMI_CAMERA_ISP_OPS_ABI_VERSION, struct nami_camera_isp_ops),
 	.name         = "mock-isp-pipe",
 	.pipe_enabled = mock_isp_enabled,
 	.pipe_process = mock_isp_process,

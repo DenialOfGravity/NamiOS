@@ -4902,6 +4902,7 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, gpustats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
 #endif
 
 static const struct nami_gpu_surface_ops sweet_gpu_surf_ops = {
+	NAMI_OPS_INIT(NAMI_GPU_SURFACE_OPS_ABI_VERSION, struct nami_gpu_surface_ops),
 	.fence_done    = sweet_gpu_fence_done,
 	.wait_fence_ns = sweet_gpu_wait_fence_ns,
 	.submit_ring   = sweet_gpu_submit_ring,

@@ -5,6 +5,8 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <stddef.h>
+#include <sys/errno.h>
+#include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_sleep.h"
 
@@ -15,29 +17,39 @@ static const struct nami_wake_keys_ops *_Atomic nami_wk_ops;
 static const struct nami_syssleep_ops *nami_slp_drivers[NAMI_SLEEP_MAX_DRIVERS];
 static unsigned _Atomic nami_slp_count;
 
-void
+int
 nami_power_supply_register(const struct nami_power_supply_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_power_supply_ops", ops, NAMI_POWER_SUPPLY_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_ps_ops, ops, release);
+	return 0;
 }
 
-void
+int
 nami_wake_keys_register(const struct nami_wake_keys_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_wake_keys_ops", ops, NAMI_WAKE_KEYS_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_wk_ops, ops, release);
+	return 0;
 }
 
-void
+int
 nami_sleep_register_driver(const struct nami_syssleep_ops *ops)
 {
-	if (ops == NULL) {
-		return;
+	if (!NAMI_ABI_CHECK("nami_syssleep_ops", ops, NAMI_SYSSLEEP_OPS_ABI_VERSION)) {
+		return EINVAL;
 	}
 	unsigned n = os_atomic_load(&nami_slp_count, relaxed);
-	if (n < NAMI_SLEEP_MAX_DRIVERS) {
-		nami_slp_drivers[n] = ops;
-		os_atomic_store(&nami_slp_count, n + 1, release);
+	if (n >= NAMI_SLEEP_MAX_DRIVERS) {
+		return ENOSPC;
 	}
+	nami_slp_drivers[n] = ops;
+	os_atomic_store(&nami_slp_count, n + 1, release);
+	return 0;
 }
 
 int

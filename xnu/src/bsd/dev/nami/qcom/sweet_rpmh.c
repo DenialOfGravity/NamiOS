@@ -1610,6 +1610,7 @@ SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_sw_state, CTLTYPE_STRING | CTLFLAG_RD | 
 #include "nami_startup.h"
 
 static const struct nami_syssleep_ops sweet_rpmh_sleep_ops = {
+	NAMI_OPS_INIT(NAMI_SYSSLEEP_OPS_ABI_VERSION, struct nami_syssleep_ops),
 	.pre_collapse   = sweet_rpmh_sw_pre_collapse,
 	.syssleep_flush = sweet_rpmh_sw_syssleep_flush,
 };

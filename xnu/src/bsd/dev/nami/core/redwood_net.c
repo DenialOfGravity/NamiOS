@@ -627,10 +627,14 @@ redwood_net_init(void)
 static const struct nami_wlan_ap_ops *_Atomic nami_ap_ops_ptr;
 static int (*_Atomic nami_ps_state_cb)(void);
 
-void
+int
 nami_wlan_ap_register(const struct nami_wlan_ap_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_wlan_ap_ops", ops, NAMI_WLAN_AP_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&nami_ap_ops_ptr, ops, release);
+	return 0;
 }
 
 void

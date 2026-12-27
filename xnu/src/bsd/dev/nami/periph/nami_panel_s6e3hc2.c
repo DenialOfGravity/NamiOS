@@ -494,6 +494,7 @@ s6e3hc2_get_backlight_caps(struct nami_panel_backlight_caps *out)
 }
 
 static const struct nami_panel_ops nami_panel_s6e3hc2_ops = {
+	NAMI_OPS_INIT(NAMI_PANEL_OPS_ABI_VERSION, struct nami_panel_ops),
 	.name               = "s6e3hc2",
 	.compatible         = "google,dsi_s6e3hc2_gamma",
 	.probe              = s6e3hc2_probe,

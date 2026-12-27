@@ -1465,6 +1465,7 @@ SYSCTL_PROC(_nami_input, OID_AUTO, qsee_state, CTLTYPE_STRING | CTLFLAG_RD | CTL
 #include "nami_touchid.h"
 
 static const struct nami_fpcd_ops sweet_fpcd_ops = {
+	NAMI_OPS_INIT(NAMI_FPCD_OPS_ABI_VERSION, struct nami_fpcd_ops),
 	.boot_start = sweet_fpcd_boot_start,
 	.is_active  = sweet_fpcd_is_active,
 };

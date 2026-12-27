@@ -2349,6 +2349,7 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 }
 
 static const struct nami_bt_driver_info sweet_bt_drv_info = {
+	NAMI_OPS_INIT(NAMI_BT_DRIVER_INFO_ABI_VERSION, struct nami_bt_driver_info),
 	.driver_name = "qcom-wcn399x",
 	.transport   = NAMI_BT_TRANSPORT_UART,
 	.max_frame   = H4_MAX,

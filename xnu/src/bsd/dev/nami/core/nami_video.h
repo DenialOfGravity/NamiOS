@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -208,11 +209,14 @@ struct nami_video_status {
 	uint32_t height;
 };
 
+#define NAMI_VIDEO_OPS_ABI_VERSION 1u
+
 /*
  * Vendor-neutral hardware video codec backend operations table.
  * All callbacks except query_status are required when registering.
  */
 struct nami_video_ops {
+	NAMI_ABI_HEADER;
 	const char *name;
 	int  (*query_caps)(void *ctx, struct nami_video_caps *caps_out);
 	int  (*session_open)(void *ctx, int *session_out);

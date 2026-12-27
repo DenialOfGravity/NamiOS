@@ -56,16 +56,24 @@ nami_audio_register_voice_route(int (*fn)(int route))
 	os_atomic_store(&sa_voice_route_cb, fn, release);
 }
 
-void
+int
 nami_audio_register_mic(const struct nami_mic_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_mic_ops", ops, NAMI_MIC_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&sa_mic_ops, ops, release);
+	return 0;
 }
 
-void
+int
 nami_audio_register_mic_codec(const struct nami_mic_codec_ops *ops)
 {
+	if (!NAMI_ABI_CHECK("nami_mic_codec_ops", ops, NAMI_MIC_CODEC_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
 	os_atomic_store(&sa_mic_codec_ops, ops, release);
+	return 0;
 }
 
 const struct nami_mic_codec_ops *

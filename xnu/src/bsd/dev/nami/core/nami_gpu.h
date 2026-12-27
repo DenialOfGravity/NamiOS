@@ -11,12 +11,17 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <sys/errno.h>
+#include "nami_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define NAMI_GPU_SURFACE_OPS_ABI_VERSION 1u
+#define NAMI_GPU_CAPS_ABI_VERSION        1u
+
 struct nami_gpu_surface_ops {
+	NAMI_ABI_HEADER;
 	bool     (*fence_done)(uint32_t fence);
 	int      (*wait_fence_ns)(uint32_t fence, uint64_t timeout_ns);
 	unsigned (*submit_ring)(void);
@@ -26,7 +31,7 @@ struct nami_gpu_surface_ops {
 
 extern const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 
-void nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops);
+int nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops);
 
 /*
  * Vendor-neutral hardware GPU capabilities (SYS-18).
@@ -45,6 +50,7 @@ void nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops);
 #define NAMI_GPU_NAME_MAX               64
 
 struct nami_gpu_caps {
+	NAMI_ABI_HEADER;
 	uint32_t valid;                         /* non-zero once populated by an active GPU driver */
 	uint32_t chip_id;                       /* vendor chip ID (e.g. 0x06020000 for Adreno 620) */
 	char     gpu_name[NAMI_GPU_NAME_MAX];   /* human-readable GPU model name */
@@ -60,7 +66,7 @@ struct nami_gpu_caps {
 
 typedef void (*nami_gpu_caps_observer_t)(const struct nami_gpu_caps *caps);
 
-void nami_gpu_caps_register(const struct nami_gpu_caps *caps);
+int  nami_gpu_caps_register(const struct nami_gpu_caps *caps);
 bool nami_gpu_caps_get(struct nami_gpu_caps *out);
 void nami_gpu_caps_set_observer(nami_gpu_caps_observer_t fn);
 void nami_gpu_caps_format(const struct nami_gpu_caps *caps, char *buf, size_t len);

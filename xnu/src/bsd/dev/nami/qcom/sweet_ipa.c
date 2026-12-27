@@ -2440,6 +2440,7 @@ ipa_check_modem_wake(void)
 }
 
 static const struct nami_syssleep_ops sweet_ipa_sleep_ops = {
+	NAMI_OPS_INIT(NAMI_SYSSLEEP_OPS_ABI_VERSION, struct nami_syssleep_ops),
 	.exit_locked      = sweet_ipa_syssleep_exit,
 	.check_modem_wake = ipa_check_modem_wake,
 };

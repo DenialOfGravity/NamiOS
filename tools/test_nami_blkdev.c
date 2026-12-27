@@ -115,6 +115,7 @@ mock_flush(void *ctx)
 }
 
 static const struct nami_blkdev_ops mock_ops = {
+	NAMI_OPS_INIT(NAMI_BLKDEV_OPS_ABI_VERSION, struct nami_blkdev_ops),
 	.name         = "mock",
 	.read_blocks  = mock_read_blocks,
 	.write_blocks = mock_write_blocks,

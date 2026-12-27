@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-25` (worktree `~/wt27/SYS-25`) |
 | Priority | tier 3 of 4 |
@@ -73,3 +73,4 @@ kernel and iOS userland bridge untouched.
 ## Result log
 - 2026-12-27 13:38 SYS-25/antigravity [r27-sys21-1 (90EE4F30)]: Step 1 audit complete: mapped /dev/redwood-camera RWFRAME1 wire ABI (120B frame + 24B cmd, open/close/read/write), sweet_cam.c, sweet_icp.c, core/sweet_flags.c, and SweetCamera.dylib ABI; learnings read: camera L1-L4 (ios16/camera L3-L5), kernel L1-L18, build L1-L13. Next: implement core/nami_camera.{h,c}, adapt qcom/sweet_cam.c & sweet_icp.c, and add host unit test.
 - 2026-12-27 13:44 SYS-25/antigravity [r27-sys21-1 (90EE4F30)]: Step 2-3 host complete (e7836208): core/nami_camera.{h,c} + qcom/sweet_cam.c + qcom/sweet_icp.c + tools/test_nami_camera.c (ALL PASSED), NAMI_NO_DRIVERS=1 link ok (nami_camera.o in, sweet_cam.o/sweet_icp.o omitted), full XNU build task_SYS-25-e783620857 ok, layer-audit.py --check PASS (call: 0, kpi: 0, hw: 0 new), xnu-diff-audit.py --check PASS. Next: mkimage r27-sys25-1 (base r27-sys21-1) and RAM-boot verification on Pixel 5.
+- 2026-12-27 13:51 SYS-25/antigravity [r27-sys25-1 (05D0D488)]: merged: task/SYS-25 (f48042fa, impl e7836208) into main. Host-verified: tools/test_nami_camera.c (5/5 pass), NAMI_NO_DRIVERS=1 link (nami_camera.o linked, sweet_cam.o/sweet_icp.o omitted), full XNU build task_SYS-25-e783620857, layer-audit.py --check (call: 0, kpi: 0, hw: 0 new), xnu-diff-audit.py --check PASS, zero vendor refs in core/nami_camera.{h,c}. Verified (driver + userland) on Pixel 5 RAM-boot r27-sys25-1 (05D0D488, base r27-sys21-1, left RAM-running, undo: pa27 to-fastboot && pa27 boot r27-sys21-1): nami.cam.driver=qcom-spectra355 isp=qcom-titan175-icp dev=1 sensors=3, IMX363/IMX481/IMX355 poke probes ok, ICP M1 probe_ok (102 ms), Camera.app live preview (sys25-camera-live2-ios-1227-134924.png, 300+ frames, 0 ecc/crc/violation, lc898129 AF up=1 exp_applies=4 focus_applies=5, warm mode 8->0->8 still switch 420/507 ms), PM8150L torch on/off ok, Wi-Fi active, 90 Hz display, 5+ min uptime (325 s) with 0 panics / 0 CRASH. Temp nami.sec.exec_inject override reverted and lease released.

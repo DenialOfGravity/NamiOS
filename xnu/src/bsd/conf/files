@@ -104,11 +104,11 @@ bsd/dev/random/randomdev.c		standard
 
 bsd/dev/memdev.c			standard
 bsd/dev/mem.c				standard
-bsd/dev/nami/qcom/sweet_rpmh.c			standard
-bsd/dev/nami/qcom/sweet_spmi.c			standard
-bsd/dev/nami/qcom/nami_tlmm.c			standard
-bsd/dev/nami/qcom/nami_geni.c			standard
-bsd/dev/nami/qcom/sweet_ufs.c			standard
+bsd/dev/nami/qcom/sweet_rpmh.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_spmi.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_tlmm.c			optional config_nami_drivers
+bsd/dev/nami/qcom/nami_geni.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_ufs.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_sysctl.c		standard
 bsd/dev/nami/core/nami_board.c		standard
 bsd/dev/nami/core/nami_fdt.c		standard
@@ -128,74 +128,74 @@ bsd/dev/nami/core/nami_sensors.c		standard
 bsd/dev/nami/core/nami_nfc.c			standard
 bsd/dev/nami/core/nami_pmic.c			standard
 bsd/dev/nami/core/nami_battery.c		standard
-bsd/dev/nami/qcom/sweet_usb.c			standard
+bsd/dev/nami/qcom/sweet_usb.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_sample.c			standard
-bsd/dev/nami/qcom/sweet_cpufreq.c			standard
+bsd/dev/nami/qcom/sweet_cpufreq.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_flags.c			standard
 bsd/dev/nami/core/sweet_stall_ctl.c		standard
-bsd/dev/nami/qcom/sweet_thermal.c			standard
+bsd/dev/nami/qcom/sweet_thermal.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_poke.c			optional config_nami_bringup_debug
 bsd/dev/nami/core/sweet_shimlog.c		standard
 bsd/dev/nami/core/sweet_bootfish.c		standard
 bsd/dev/nami/core/sweet_pmem.c			optional config_nami_bringup_debug
-bsd/dev/nami/qcom/sweet_gpu.c			standard
-bsd/dev/nami/qcom/sweet_gpu_perf.c		standard
-bsd/dev/nami/qcom/sweet_a6xx.c			standard
-bsd/dev/nami/qcom/sweet_gpool.c			standard
-bsd/dev/nami/qcom/sweet_llcc.c			standard
+bsd/dev/nami/qcom/sweet_gpu.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_gpu_perf.c		optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_a6xx.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_gpool.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_llcc.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_mem.c			standard
-bsd/dev/nami/qcom/sweet_pmu.c			standard
-bsd/dev/nami/qcom/sweet_fb_sysctl.c		standard
-bsd/dev/nami/periph/sweet_sects.c			standard
-bsd/dev/nami/periph/sweet_keys.c			standard
+bsd/dev/nami/qcom/sweet_pmu.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_fb_sysctl.c		optional config_nami_drivers
+bsd/dev/nami/periph/sweet_sects.c			optional config_nami_drivers
+bsd/dev/nami/periph/sweet_keys.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_vfs_compat.c		standard
 bsd/dev/nami/core/sweet_exec_inject.c		standard
-bsd/dev/nami/periph/sweet_charger.c			standard
+bsd/dev/nami/periph/sweet_charger.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_files.c			optional config_nami_bringup_debug
 bsd/dev/nami/core/sweet_wakeprof.c		standard
-bsd/dev/nami/periph/sweet_haptic.c			standard
+bsd/dev/nami/periph/sweet_haptic.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_motion.c			standard
-bsd/dev/nami/qcom/sweet_geniuart.c		standard
+bsd/dev/nami/qcom/sweet_geniuart.c		optional config_nami_drivers
 bsd/dev/nami/core/sweet_btbridge.c		standard
-bsd/dev/nami/qcom/sweet_bt.c			standard
+bsd/dev/nami/qcom/sweet_bt.c			optional config_nami_drivers
 bsd/dev/nami/core/redwood_net.c			standard
 bsd/dev/nami/core/redwood_sta.c			standard
 bsd/dev/nami/core/redwood_apple80211.c		standard
-bsd/dev/nami/qcom/flame_sta.c			standard
-bsd/dev/nami/qcom/flame_wlan.c			standard
-bsd/dev/nami/qcom/sweet_wlan.c			standard
+bsd/dev/nami/qcom/flame_sta.c			optional config_nami_drivers
+bsd/dev/nami/qcom/flame_wlan.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_wlan.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_audio.c			standard
-bsd/dev/nami/qcom/sweet_sound.c			standard
-bsd/dev/nami/periph/sweet_cs35l41.c			standard
+bsd/dev/nami/qcom/sweet_sound.c			optional config_nami_drivers
+bsd/dev/nami/periph/sweet_cs35l41.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_guard.c			standard
-bsd/dev/nami/qcom/sweet_mic.c			standard
-bsd/dev/nami/qcom/sweet_adsp.c			standard
-bsd/dev/nami/qcom/sweet_sensors.c			standard
-bsd/dev/nami/qcom/sweet_voice.c			standard
+bsd/dev/nami/qcom/sweet_mic.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_adsp.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_sensors.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_voice.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_voicedev.c		standard
-bsd/dev/nami/qcom/sweet_vproxy.c			standard
-bsd/dev/nami/periph/sweet_fpc.c			standard
-bsd/dev/nami/qcom/sweet_qsee.c			standard
-bsd/dev/nami/periph/sweet_fpcd.c			standard
+bsd/dev/nami/qcom/sweet_vproxy.c			optional config_nami_drivers
+bsd/dev/nami/periph/sweet_fpc.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_qsee.c			optional config_nami_drivers
+bsd/dev/nami/periph/sweet_fpcd.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_passcode.c		standard
-bsd/dev/nami/periph/sweet_nfc.c			standard
+bsd/dev/nami/periph/sweet_nfc.c			optional config_nami_drivers
 bsd/dev/nami/core/sweet_abp.c			standard
 bsd/dev/nami/core/sweet_dsc.c			standard
 bsd/dev/nami/core/sweet_iotrace.c			standard
 bsd/dev/nami/core/sweet_pdp.c			standard
-bsd/dev/nami/qcom/sweet_bb.c			standard
-bsd/dev/nami/qcom/sweet_qmux.c			standard
-bsd/dev/nami/qcom/sweet_ssr.c			standard
-bsd/dev/nami/qcom/sweet_ipa.c			standard
-bsd/dev/nami/qcom/sweet_efs.c			standard
-bsd/dev/nami/qcom/sweet_ims.c			standard
-bsd/dev/nami/qcom/sweet_loc.c			standard
-bsd/dev/nami/qcom/sweet_mpss.c			standard
-bsd/dev/nami/periph/sweet_torch.c			standard
-bsd/dev/nami/qcom/sweet_cam.c			standard
-bsd/dev/nami/qcom/sweet_icp.c			standard
-bsd/dev/nami/qcom/sweet_vmmu.c			standard
-bsd/dev/nami/qcom/sweet_venus.c			standard
+bsd/dev/nami/qcom/sweet_bb.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_qmux.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_ssr.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_ipa.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_efs.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_ims.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_loc.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_mpss.c			optional config_nami_drivers
+bsd/dev/nami/periph/sweet_torch.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_cam.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_icp.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_vmmu.c			optional config_nami_drivers
+bsd/dev/nami/qcom/sweet_venus.c			optional config_nami_drivers
 bsd/kern/sweet_amfi.c			standard
 bsd/miscfs/apfs/apfs_deflate.c		optional sweet_apfs
 bsd/miscfs/apfs/apfs_zbitmap.c		optional sweet_apfs

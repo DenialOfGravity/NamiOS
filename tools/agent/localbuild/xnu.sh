@@ -9,6 +9,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 R=$1 OUT=$2
 X=${XNU_SLOT_DIR:-$WORK/xnu}
+[ "${NAMI_NO_DRIVERS:-0}" = 1 ] && X=$WORK/xnu-nodrivers
 SDK=${XNU_SDK_DIR:-$WORK/xnu-sdk}
 DST=$X/dst
 FR=$SDK
@@ -213,6 +214,7 @@ rm -rf "$X"/build/xnu.obj/kernel.* "$DST"/System/Library/Kernels/kernel.*
 
 # Compiler or flags changed since the last build -> make does not notice: rebuild every object and the two libraries
 FLAGS_ID="$(sha1sum < "$XNU_CLANG" | cut -c1-12) $DARWIN_TRIPLE $CROSS_EXTRA_FLAGS $(sha1sum < "$CLT/bin/clang" | cut -c1-12)"
+[ "${NAMI_NO_DRIVERS:-0}" = 1 ] && FLAGS_ID="$FLAGS_ID nodrv=1"
 if [ "$(cat "$X/build/.lb-flags" 2>/dev/null)" != "$FLAGS_ID" ]; then
 	say "compiler/flags changed in slot: full slot rebuild ($FLAGS_ID)"
 	rm -rf "$X/build/xnu.obj" "$X/build/xnu.sym" "$DST"
@@ -321,6 +323,7 @@ KEEP=-k; [ "${XNU_KEEP_GOING:-1}" = 0 ] && KEEP=
 say "make install ($JOBS jobs, slot ${XNU_SLOT_IDX:-legacy}) -> $X/build/build.log"
 ( cd "$X/xnu" && make install -j"$JOBS" -Otarget $KEEP VERBOSE=YES SDKROOT=macosx \
 	TARGET_CONFIGS="$KERNEL_CONFIG $ARCH_CONFIG $MACHINE_CONFIG" CONCISE=0 LOGCOLORS=n BUILD_WERROR=0 BUILD_LTO=0 \
+	NAMI_NO_DRIVERS="${NAMI_NO_DRIVERS:-0}" \
 	SRCROOT="$X/xnu" OBJROOT="$X/build/xnu.obj" SYMROOT="$X/build/xnu.sym" DSTROOT="$DST" \
 	LD_KERNEL_LIBS="$DST/usr/local/lib/kernel/libcc_kext.a" "${LINUX_ARGS[@]}" ) > "$X/build/build.log" 2>&1
 rc=$?

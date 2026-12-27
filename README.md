@@ -10,18 +10,19 @@
 
 </div>
 
-**NamiOS** is a modular, multi-device native port of iOS 27.3 (`24C69`) to Qualcomm Snapdragon hardware, using the
-Google Pixel 5 (`redfin`) as its primary reference device. It boots a single **device-agnostic XNU kernel**
-(`MACHINE_CONFIG=NAMI`, zero hardcoded board facts) directly on Snapdragon silicon — discovering hardware from the
-bootloader's live Linux FDT and declarative per-device packs (`devices/<codename>/device.toml`) on top of strictly
-layered `core/` → `qcom/` / `periph/` drivers and a standalone Adreno Metal driver (`NamiMetal.bundle`).
+**NamiOS** is a modular, multi-device native port of iOS 27.3 (`24C69`) to ARM64 Android hardware, using the
+Google Pixel 5 (`redfin`, Qualcomm Snapdragon 765G) as its primary reference device. It boots a single **board-agnostic
+ARM64 boot shim and device-agnostic XNU kernel** (`MACHINE_CONFIG=NAMI`, zero hardcoded board facts, proven booting
+with `0/52` hardware drivers on QEMU `virt`) — discovering hardware from the bootloader's live Linux FDT and
+declarative per-device packs (`devices/<codename>/device.toml`) across versioned, strictly one-way
+`core/` ← `qcom/` / `periph/` driver interconnects and a standalone Adreno Metal driver (`NamiMetal.bundle`).
 
 | | |
 |---|---|
 | **Reference device** | Google Pixel 5 (`redfin`) — Snapdragon 765G (SM7250), Adreno 620, 8 GB RAM |
-| **iOS build** | iOS 27.3 (`24C69`), iPhone 11 Pro (`iPhone12,3` / `D421AP`) |
-| **Kernel** | Generic XNU `xnu-12377.121.6` + NamiOS (`MACHINE_CONFIG=NAMI`, live FDT + `/chosen/nami-board`, `nami.*` sysctls, `Nami*` IOKit) |
-| **GPU** | **NamiMetal** (`metal/` → `NamiMetal.bundle`, standalone Adreno Metal driver on Mesa 25.0.7) + runtime Adreno A6xx kernel catalog |
+| **iOS build** | iOS 27.3 (`24C69`), declarative iOS persona & ADT overrides (Pixel 5 default: `iPhone12,3` / `D421AP`) |
+| **Kernel** | Generic XNU `xnu-12377.121.6` + NamiOS (`MACHINE_CONFIG=NAMI`, live FDT + `/chosen/nami-board`, 31/31 versioned `nami_*_ops` ABIs, `nami.*` sysctls, `Nami*` IOKit) |
+| **GPU** | **NamiMetal** (`metal/` → `NamiMetal.bundle`, standalone Adreno Metal driver on Mesa 25.0.7) + runtime Adreno A6xx catalog & dynamic `NamiGPUCaps` handshake |
 
 > [!WARNING]
 > Work in progress, not a daily driver. No prebuilt images are provided; flashing the wrong partition can brick the
@@ -65,45 +66,61 @@ As of 27 December 2026. Live work and priorities live in [tasks/INDEX.md](tasks/
 
 ### Open work
 
-- **Multi-device portability & kext readiness** — finishing kernel layer separation ([SYS-12](tasks/SYS-12.md)), FDT-driven Qualcomm SoC infra & shared GENI/TLMM ([SYS-14](tasks/SYS-14.md)), generic connectivity/audio/USB ([SYS-15](tasks/SYS-15.md)), and FDT-bound peripheral IC drivers ([SYS-17](tasks/SYS-17.md))
-- **Camera capture & Venus video decode userland** ([SYS-04](tasks/SYS-04.md))
-- **Wi-Fi calling** ([TEL-07](tasks/TEL-07.md))
+- **Camera capture & Venus video decode userland packaging/polish** ([SYS-04](tasks/SYS-04.md))
+- **NFC userland (`nfcd` / CoreNFC)** ([SYS-06](tasks/SYS-06.md))
+- **Bluetooth A2DP glitch fixes & HFP/BLE polish** ([SYS-07](tasks/SYS-07.md))
+- **Wi-Fi calling** ([TEL-07](tasks/TEL-07.md)) and **cellular IPv6 / Dual-SIM** ([TEL-09](tasks/TEL-09.md))
 - **Standby battery life** — cutting Wi-Fi wakeups during AOSS sleep ([PWR-03](tasks/PWR-03.md), [PWR-24](tasks/PWR-24.md))
 - **GPU stability, 4x MSAA, and Metal 3/4 gaps** ([GPU-47](tasks/GPU-47.md)–[GPU-55](tasks/GPU-55.md))
 - **CoreAnimation frame pacing** with hardware presentation timestamps ([DSP-18](tasks/DSP-18.md))
 
 ## Modular design
 
-NamiOS is engineered so one generic kernel binary and reusable driver families can target multiple Snapdragon devices
-without forking XNU or hardcoding per-phone constants:
+NamiOS is engineered so one generic boot shim, one generic XNU kernel binary, and pluggable driver families can target
+multiple ARM64 devices without forking XNU or hardcoding per-phone constants (`SYS-11`–`SYS-28`):
 
-- **One device-agnostic kernel binary (`SYS-11`):** The default `--generic` build compiles **zero** Pixel 5 / SM7250
-  facts into the kernel (`tools/gen-board.py` emits only the schema in `nami_board_gen.h`). All 85 SoC MMIO/memory
-  addresses, 24 GIC INTIDs, 26 SMMU stream IDs, CPU cluster types (`E`/`P`), and boot defaults are read at runtime via
-  `nami_soc_{pa,irq,stream}()`, and image-build validation refuses any boot image missing a key the kernel expects.
-- **Boot-time live Linux FDT discovery (`SYS-13`):** The boot shim passes the Android bootloader's live FDT to XNU
-  alongside the Apple Device Tree (ADT). A zero-allocation read-only parser (`core/nami_fdt`) resolves hardware
-  addresses, interrupts (including Qualcomm PDC translation), SMMU `iommus`, reserved memory, and OPPs directly from
-  the phone's own FDT — with `device.toml` acting only as explicit overrides and board-only carve-outs (verified
-  booting Pixel 5 with all 122 FDT-discoverable keys omitted from the ADT).
-- **One-way kernel layering & kext-KPI hygiene (`SYS-12`):** Kernel code is split into `core/` (generic Darwin/iOS
-  compat, ranked `__nami_init` startup, `nami_log`, `nami_fdt`, ops registries), `qcom/` (Qualcomm SoC blocks), and
-  `periph/` (discrete board ICs). Calls go strictly one way (`qcom/`/`periph/` → `core/`); general code never calls a
-  hardware driver by name, and drivers stick to Apple's exported kext KPIs. Enforced automatically by
-  [`tools/layer-audit.py`](tools/layer-audit.py) in both Stop and `pre-merge-commit` hooks.
-- **Runtime hardware catalogs (`SYS-16`):** Subsystem drivers select hardware variants at boot rather than `#ifdef`ing
-  per phone — starting with the Adreno A6xx GPU driver (`qcom/nami_a6xx_catalog.h`), which detects `chip_id`, loads
-  `qcom,gpu-pwrlevels` OPPs from FDT, and derives its GPU memory pool and framebuffer alias from FDT `/memory` and
-  `boot_args.Video`.
+- **Device-agnostic kernel & declarative board packs (`SYS-11`, `SYS-18`, `SYS-21`):** The default `--generic` build
+  compiles **zero** Pixel 5 / SM7250 facts into the kernel (`tools/gen-board.py` emits only the key schema in
+  `nami_board_gen.h`). SoC addresses, GIC INTIDs, SMMU stream IDs, 1/2/3-tier CPU topology (`core/nami_cpu_topo`),
+  runtime `ID_AA64ISAR1_EL1` PAC detection, declarative iOS persona & ADT hardware overrides (`devices/<codename>/device.toml`
+  → `tools/mkadt.py`), and GPU → Metal capability negotiation (`NamiGPUCaps` / `nami.gpu.caps`) are all resolved at boot.
+- **Boot-time live Linux FDT discovery (`SYS-13`, `SYS-19`):** The generic boot shim hands the Android bootloader's live
+  Linux FDT (`NAMIFDT`) to XNU alongside the Apple Device Tree (ADT). Vendor-neutral `core/nami_fdt` parses standard
+  FDT properties while Qualcomm-specific resolvers (`qcom/nami_qcom_fdt.c`) self-register via `__DATA_CONST,__nami_fdt`
+  (zero Qualcomm strings in `core/`), resolving 122/135 Pixel 5 hardware resources (`diff=0`) directly from the phone's FDT.
+- **Strict one-way layering, kext-KPI hygiene & versioned ABIs (`SYS-12`, `SYS-23`):** Kernel code is split into `core/`
+  (generic Darwin/iOS compat, ranked `__nami_init` startup, `nami_log`, `nami_fdt`, ops registries), `qcom/` (Qualcomm
+  SoC blocks), and `periph/` (discrete board ICs). Calls go strictly one way (`qcom/`/`periph/` → `core/`, **`call: 0`,
+  `kpi: 0`** enforced by [`tools/layer-audit.py`](tools/layer-audit.py) in Stop and `pre-merge-commit` hooks). All
+  **31/31** `core/nami_*.h` ops/registration structs embed `NAMI_ABI_HEADER` (`abi_version` + `struct_size`, plus
+  `nami_kpi_abi_version()`), verified by [`tools/check-nami-abi.py`](tools/check-nami-abi.py) so future drop-in kexts
+  fail closed on ABI mismatch.
+- **Pluggable subsystem interconnects & reusable driver families (`SYS-14`–`SYS-17`, `SYS-20`, `SYS-22`, `SYS-25`–`SYS-27`):**
+  Vendor-neutral core boundaries decouple iOS services from hardware backends — block storage (`core/nami_blkdev`),
+  display scanout modifiers & OLED panel/DPU ops (`core/nami_display`, `core/nami_panel`), camera (`core/nami_camera`),
+  hardware video codecs (`core/nami_video`), Wi-Fi (`core/nami_wlan`), Bluetooth (`core/nami_bt`), and baseband
+  (`core/nami_baseband`) — paired with runtime-catalog / FDT-bound drivers for Qualcomm SoC infra (`rpmh`, SPMI v5/v7,
+  `nami_geni`, `nami_tlmm`, `tsens`, `cpufreq`), Adreno A6xx (`qcom/nami_a6xx_catalog.h`), DWC3 USB, version-keyed
+  IPA/MPSS, WCN399x Wi-Fi/BT, ADSP audio, and 9 peripheral ICs/PMICs.
+- **Board-agnostic ARM64 boot shim & per-device bootfish (`SYS-28`):** One compiled `shim/out/Image` binary (zero
+  `R_AARCH64_ABS64` relocations) discovers RAM, `simple-framebuffer` / `cont_splash_region`, and optional Qualcomm
+  peripherals from live FDT with `cntfrq_el0` timing. A shared bootfish catalog
+  ([`nami_bootfish_art.h`](xnu/src/bsd/dev/nami/core/nami_bootfish_art.h)) drives both the shim splash and XNU's
+  swimming animation scaled to any resolution — preserving Pixel 5's `redfin` fish pixel-identical, giving sibling
+  NamiOS models their own species, and falling back to a wave-blue `default` NamiOS fish on unrecognized devices.
+- **Proven zero-driver ARM64 boot on QEMU (`SYS-24`):** [`tools/qemu-smoke.py`](tools/qemu-smoke.py) boots a real
+  `NAMI_NO_DRIVERS=1` (`0/52` hardware drivers) kernel + generic shim on `qemu-system-aarch64 -M virt,gic-version=3`
+  through SMP `CPU_ON`, `IOKit`, `AMFI`, `APFS`, and BSD root-wait in ~2.2 s with **0 panics**.
 - **Clean XNU rebaseability & untouched iOS userland:** Changes to Apple's kernel files are kept to minimal hooks
   audited by [`tools/xnu-diff-audit.py`](tools/xnu-diff-audit.py) against `xnu-12377.121.6-base`, while stock iOS
   userland binaries stay unmodified on disk.
 
 ## How it works
 
-- **Boot shim (`shim/`):** Loaded by Android's bootloader in place of a Linux kernel; hands ABL's live FDT, the Apple
-  Device Tree (ADT), `boot_args.Video`, and shim log to XNU. Development builds boot from RAM so the flashed boot slot
-  stays as a fallback.
+- **Boot shim (`shim/`):** Board-agnostic ARM64 loader run by Android's bootloader in place of a Linux kernel; discovers
+  hardware from live FDT, renders the device's bootfish splash, and hands ABL's live FDT (`NAMIFDT`), the Apple Device
+  Tree (ADT), `boot_args.Video`, and shim log (`SWEETSHL`) to XNU. Development builds boot from RAM so the flashed boot
+  slot stays as a fallback.
 - **Kernel (`xnu/src/`):** Generic Apple XNU (`MACHINE_CONFIG=NAMI`) organized into `bsd/dev/nami/{core,qcom,periph}/`,
   `osfmk/platform/nami/`, and `iokit/Kernel/arm/nami/`, configured at boot from live FDT + `/chosen/nami-board`
   (`devices/<dev>/device.toml`) with a structured top-level `nami.*` sysctl tree. Diff against stock Apple source via
@@ -121,12 +138,12 @@ More technical detail is in [docs/namios-architecture.md](docs/namios-architectu
 | Path | Contents |
 |---|---|
 | [`xnu/`](xnu/README.md) | Generic XNU kernel source (`MACHINE_CONFIG=NAMI`) and strictly layered `nami/{core,qcom,periph}` drivers |
-| [`shim/`](shim) | Boot shim, live FDT hand-off, and boot splash |
+| [`shim/`](shim) | Board-agnostic FDT-driven ARM64 boot shim, live FDT hand-off, and per-device bootfish splash |
 | [`metal/`](metal/README.md) | Standalone Adreno Metal driver (`NamiMetal.bundle`: `core/`, `plugin/`, `compiler/`, `transport/`, `tests/`, `bench/`) |
 | [`phone/`](phone) | Audio HAL, Bluetooth, `NamiHaptics.dylib`, `NamiFPS.dylib`, `namictl`, `namifpcd`, iOS 27 shims, on-device tools |
 | [`devices/redfin/`](devices/redfin) | Declarative Pixel 5 device pack (`device.toml`, `device.conf`, firmware pull scripts) |
 | [`installer/`](installer/README.md) | Device-pack-driven local installer (Web UI + CLI) to package TWRP-flashable ZIPs from your own IPSW/firmware |
-| [`tools/`](tools) | Generic board schema generator (`gen-board.py`), `layer-audit.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
+| [`tools/`](tools) | Board schema generator (`gen-board.py`), `layer-audit.py`, `check-nami-abi.py`, `qemu-smoke.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
 | [`state/`](state/README.md) | Tracked device manifest (`redfin.toml`) |
 | [`tasks/`](tasks/INDEX.md) | Active tasks (`tasks/`) and archived completed tasks (`tasks/archive/`) |
 | [`docs/`](docs/README.md) | [NamiOS architecture](docs/namios-architecture.md), bring-up notes, [device status](docs/devices/redfin.md), [learnings](docs/learnings/INDEX.md) |

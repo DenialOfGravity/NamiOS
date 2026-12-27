@@ -204,7 +204,7 @@ bsd/dev/nami/qcom/nami_cam.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_icp.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_vmmu.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_venus.c			optional config_nami_drivers
-bsd/kern/sweet_amfi.c			standard
+bsd/kern/nami_amfi.c			optional config_nami_amfi
 bsd/miscfs/apfs/apfs_deflate.c		optional sweet_apfs
 bsd/miscfs/apfs/apfs_zbitmap.c		optional sweet_apfs
 bsd/miscfs/apfs/apfs_lib.c		optional sweet_apfs

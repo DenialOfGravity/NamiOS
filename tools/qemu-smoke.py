@@ -131,6 +131,31 @@ def prepare_kernel(src: Path, work_dir: Path) -> Path:
     return src
 
 
+def kernel_has_symbol(kernel_path: Path, sym_name: str) -> bool:
+    nm = shutil.which("llvm-nm") or shutil.which("nm")
+    if not nm:
+        return False
+    r = subprocess.run([nm, str(kernel_path)], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        return False
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == sym_name:
+            return True
+    return False
+
+
+def kext_bundle_provides(kext_paths: list[str], kext_dirs: list[str], target_name: str) -> bool:
+    want = f"{target_name}.kext"
+    for kp in kext_paths:
+        if Path(kp).name == want:
+            return True
+    for kd in kext_dirs:
+        if (Path(kd) / want).is_file():
+            return True
+    return False
+
+
 def verify_driverless_binary(kernel_path: Path) -> None:
     nm = shutil.which("llvm-nm") or shutil.which("nm")
     if not nm:
@@ -278,6 +303,7 @@ def main() -> int:
     ap.add_argument("--cmdline", default="", help="override kernel boot-args")
     ap.add_argument("--kext", action="append", default=[], help="bundle drop-in .kext into QEMU payload (repeatable)")
     ap.add_argument("--kext-dir", action="append", default=[], help="bundle all *.kext in DIR into QEMU payload")
+    ap.add_argument("--no-auto-corecrypto", action="store_true", help="do not auto-build/bundle NamiCoreCrypto.kext when kernel lacks built-in crypto")
     ap.add_argument("--allow-abi-mismatch", action="store_true", help="test-only: pass --allow-abi-mismatch to mkpayload.py")
     ap.add_argument("--expect", action="append", default=[], help="additional regex milestone required in serial log")
     ap.add_argument("--forbid", action="append", default=[], help="regex pattern forbidden in serial log")
@@ -328,12 +354,41 @@ def main() -> int:
             print(r_adt.stderr or r_adt.stdout, file=sys.stderr)
             return 1
 
+        kext_list = list(args.kext)
+        if (
+            not args.no_auto_corecrypto
+            and not kernel_has_symbol(kernel_bin, "_nami_corecrypto_startup")
+            and not kext_bundle_provides(kext_list, args.kext_dir, "NamiCoreCrypto")
+        ):
+            auto_kdir = tmp / "auto-kexts"
+            r_cc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "build-device-kexts.py"),
+                    "--device",
+                    "redfin",
+                    "--only",
+                    "NamiCoreCrypto",
+                    "--out",
+                    str(auto_kdir),
+                    "--kernel",
+                    str(kernel_bin),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_cc.returncode != 0:
+                print(r_cc.stderr or r_cc.stdout, file=sys.stderr)
+                return 1
+            kext_list.insert(0, str(auto_kdir / "NamiCoreCrypto.kext"))
+
         pay_cmd = [
             sys.executable, str(REPO_ROOT / "tools" / "mkpayload.py"),
             str(kernel_bin), str(adt_path), str(payload_path),
             "--cmdline", cmdline,
         ]
-        for kp in args.kext:
+        for kp in kext_list:
             pay_cmd += ["--kext", str(Path(kp).expanduser().resolve())]
         for kd in args.kext_dir:
             pay_cmd += ["--kext-dir", str(Path(kd).expanduser().resolve())]

@@ -633,6 +633,46 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                 text_va, text_sz = parsed["entries"][1]["text_rx"]
                 self.assertTrue(text_va <= ctor_va < text_va + text_sz)
 
+    def test_build_and_prelink_corecrypto_and_amfi_kexts(self):
+        """SYS-33: Compile & prelink generic NamiCoreCrypto.kext + NamiAMFI.kext against NAMI_NO_DRIVERS=1."""
+        bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
+        # Always verify kexts.toml <-> XNU config_nami_{drivers,corecrypto,amfi} sync (even without toolchain)
+        import tomllib
+        cfg = tomllib.loads((REPO_ROOT / "devices" / "redfin" / "kexts.toml").read_text(encoding="utf-8"))
+        declared = {s for kd in cfg.get("kext", []) for s in kd.get("sources", [])}
+        xnu_ext = bdk.list_xnu_config_nami_drivers(REPO_ROOT)
+        self.assertEqual(declared, xnu_ext)
+
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not DEFAULT_NODRIVERS_KERNEL.is_file():
+            self.skipTest("xnu-nodrivers kernel not built")
+
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sys33-") as td:
+            out_dir = Path(td)
+            summary = bdk.build_device_kexts(
+                "redfin",
+                out_dir,
+                kernel_path=DEFAULT_NODRIVERS_KERNEL,
+                only=["NamiCoreCrypto", "NamiAMFI"],
+            )
+            self.assertEqual(len(summary["kexts"]), 2)
+            pre = summary["prelink_check"]
+            self.assertIsNotNone(pre)
+            self.assertEqual(pre["count"], 2)
+            by_name = {k["name"]: k for k in pre["kexts"]}
+            self.assertIn("NamiCoreCrypto", by_name)
+            self.assertIn("NamiAMFI", by_name)
+            # NamiCoreCrypto registers via STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST)
+            self.assertGreater(by_name["NamiCoreCrypto"]["sections"]["xnu_init"], 0)
+            self.assertGreater(by_name["NamiCoreCrypto"]["relocs"], 0)
+            # NamiAMFI registers via STARTUP(EARLY_BOOT) + C++ OSMetaClass (__mod_init_func)
+            self.assertGreater(by_name["NamiAMFI"]["sections"]["xnu_init"], 0)
+            self.assertGreater(by_name["NamiAMFI"]["sections"]["mod_init"], 0)
+            self.assertGreater(by_name["NamiAMFI"]["relocs"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

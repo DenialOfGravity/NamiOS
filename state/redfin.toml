@@ -203,23 +203,34 @@ note = "ssh: never restarted by state.py"
 # SYS-04: the VideoToolbox plug-ins for the Venus video hardware (source: phone/video)
 [[file]]
 path = "/System/Library/VideoDecoders/ExampleIPB.videodecoder"
-source = "builds/ios27-userland/task_SYS-04-a52fbe4bfd/System/Library/VideoDecoders/ExampleIPB.videodecoder"
-sha256 = "2d1eac6a0b3cb36c2a5fc1ee5ac7354bed5c5f960e1229ca8eeaa6db3d23cf2a"
+source = "builds/ios27-userland/task_SYS-04-e517c31964/System/Library/VideoDecoders/ExampleIPB.videodecoder"
+sha256 = "df74622bf85c2020ff2ed57bf70ddb4367da00347f1ead1b458e51b5020213a1"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-04"
-sha = "a52fbe4bfd"
+sha = "e517c31964"
 
 [[file]]
 path = "/System/Library/VideoEncoders/ExampleIPB.videoencoder"
-source = "builds/ios27-userland/task_SYS-04-a52fbe4bfd/System/Library/VideoEncoders/ExampleIPB.videoencoder"
+source = "builds/ios27-userland/task_SYS-04-e517c31964/System/Library/VideoEncoders/ExampleIPB.videoencoder"
 sha256 = "d78985904dc5e26e17b58b024f445d9ca11f194789f9a5a902a50e6e446749f7"
 mode = "755"
 owner = "0:0"
 target = "ios27-userland"
 ref = "task/SYS-04"
-sha = "a52fbe4bfd"
+sha = "e517c31964"
+
+# SYS-04: the camera device and capture hooks, loaded into cameracaptured by nami.sec.exec_inject (source: phone/camera)
+[[file]]
+path = "/var/local/lib/NamiCamera.dylib"
+source = "builds/ios27-userland/task_SYS-04-e517c31964/var/local/lib/NamiCamera.dylib"
+sha256 = "5724b532923add59df6cca4a1219e02d526ec8d89c6356bfa09f8536b4bd59f9"
+mode = "755"
+owner = "0:0"
+target = "ios27-userland"
+ref = "task/SYS-04"
+sha = "e517c31964"
 
 [[file]]
 path = "/System/Library/xpc/launchd.plist"

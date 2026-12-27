@@ -62,13 +62,13 @@ As of 27 December 2026 (verified on the `redfin` / SM7250 reference hardware). L
 |---|---|---|
 | **Apple Account & App Store** | Apple Account in Settings (with device list), App Store sign-in, search, downloading/installing apps (`STDRDL` redownloads and free `STDQ` Get), and running downloaded App Store apps via `sapd` + exec-time shim (no modified Apple binaries on disk) | iCloud sync/menus (requires FairPlay Absinthe/SEP) |
 | **Bluetooth** | Pairing and A2DP audio playback | Audio was glitchy in the last hands-on test |
-| **Camera** | Camera ISP/clocks/torch come up; test build detected sensors | Working preview and photo capture ([SYS-04](tasks/SYS-04.md)) |
-| **Hardware video** | Venus driver up; H.264/HEVC hardware decode verified in test builds | Decoder plugin source in this repo; encoder verification ([SYS-04](tasks/SYS-04.md)) |
+| **Camera** | Torch; preview, photos (HEIC) and 1080p video with sound from the back (0.5x, 1x, 2x) and front cameras in test builds | Faster preview (now 10-19 fps, processor-rendered) through the hardware image path; heat while filming; hands-on check ([SYS-04](tasks/SYS-04.md)) |
+| **Hardware video** | H.264 and HEVC (8/10-bit) decoding and H.264/HEVC encoding through VideoToolbox, video in Safari, in test builds; source in `phone/video` | Hands-on check ([SYS-04](tasks/SYS-04.md)) |
 | **NFC** | ST54J controller probes and initializes over I2C | `nfcd` / CoreNFC tag reading in iOS ([SYS-06](tasks/SYS-06.md)) |
 
 ### Open work
 
-- **Camera capture & Venus video decode userland packaging/polish** ([SYS-04](tasks/SYS-04.md))
+- **Camera frame rate (hardware NV12 path) and the hands-on check of camera and video** ([SYS-04](tasks/SYS-04.md))
 - **NFC userland (`nfcd` / CoreNFC)** ([SYS-06](tasks/SYS-06.md))
 - **Bluetooth A2DP glitch fixes & HFP/BLE polish** ([SYS-07](tasks/SYS-07.md))
 - **Wi-Fi calling** ([TEL-07](tasks/TEL-07.md)) and **cellular IPv6 / Dual-SIM** ([TEL-09](tasks/TEL-09.md))

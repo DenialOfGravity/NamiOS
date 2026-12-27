@@ -58,8 +58,7 @@ extern lck_mtx_t redwood_aop_mailbox_lock;
 #define IPA_FW_SIZE             0x10000ULL
 
 #define IPA_COMP_HW_VERSION     0x030u
-#define IPA_SID_AP              0x520u
-#define IPA_SID_UC              0x522u
+/* IPA AP / uC stream IDs loaded from NAMI_STREAM_IPA_AP / NAMI_STREAM_IPA_UC */
 
 #define SMMU_SIZE               0x100000ULL
 #define CB_CBAR                 0x0001f000u
@@ -863,8 +862,15 @@ ipa_smmu_setup(void)
 	if (smmu_va == 0) {
 		return -1;
 	}
-	int rc = (smmu_stream_identity(smmu_va, IPA_SID_AP, 0u, "IPA-AP") == 0 &&
-	          smmu_stream_identity(smmu_va, IPA_SID_UC, 0u, "IPA-uC") == 0) ? 0 : -1;
+	uint32_t ap_sid = 0, ap_mask = 0, uc_sid = 0, uc_mask = 0;
+	if (!nami_soc_stream(NAMI_STREAM_IPA_AP, &ap_sid, &ap_mask) ||
+	    !nami_soc_stream(NAMI_STREAM_IPA_UC, &uc_sid, &uc_mask)) {
+		MPSS_SAY("missing ipa_ap/ipa_uc board stream ID, skipping IPA SMMU\n");
+		ml_io_unmap(smmu_va, SMMU_SIZE);
+		return -1;
+	}
+	int rc = (smmu_stream_identity(smmu_va, ap_sid, ap_mask, "IPA-AP") == 0 &&
+	          smmu_stream_identity(smmu_va, uc_sid, uc_mask, "IPA-uC") == 0) ? 0 : -1;
 	ml_io_unmap(smmu_va, SMMU_SIZE);
 	return rc;
 }

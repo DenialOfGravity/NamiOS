@@ -11,13 +11,9 @@ call apple/IOPMrootDomain _sweet_power_external_refresh (sweet_charger)
 call apple/IOPMrootDomain _sweet_sleep_on_ac (sweet_cpufreq)
 call apple/IOPMrootDomain _sweet_sleep_on_ac_end (sweet_cpufreq)
 call apple/IOPMrootDomain _sweet_wlan_syssleep (sweet_wlan)
-call apple/debug _sweet_log_append (sweet_ufs)
 call apple/debug _sweet_netlog_panic_flush (sweet_usb)
-call apple/debug _sweet_ufs_crash_flush (sweet_ufs)
 call apple/pcb _sweet_pmu_on (sweet_pmu)
 call apple/pcb _sweet_pmu_switch (sweet_pmu)
-call apple/printf _sweet_log_append (sweet_ufs)
-call apple/serial_console _sweet_log_append (sweet_ufs)
 call core/redwood_apple80211 _sweet_wlan_ap_create (sweet_wlan)
 call core/redwood_apple80211 _sweet_wlan_ap_delete (sweet_wlan)
 call core/redwood_apple80211 _sweet_wlan_ap_enabled (sweet_wlan)
@@ -43,7 +39,6 @@ call core/sweet_audio _sweet_voice_route_from_ios (sweet_voice) # SYS-12 step 2:
 call core/sweet_btbridge _sweet_bt_start (sweet_bt)
 call core/sweet_passcode _sweet_haptic_request (sweet_haptic)
 call core/sweet_pdp _sweet_bb (sweet_bb)
-call core/sweet_pmem _sweet_log_kick (sweet_ufs)
 call core/sweet_pmem _sweet_rpmh_vote (sweet_rpmh)
 call core/sweet_poke _sweet_adsp_poke (sweet_adsp)
 call core/sweet_poke _sweet_cam_cmd_args (sweet_cam)
@@ -72,10 +67,7 @@ call osfmk/sweet_power _sweet_pmu_resume (sweet_pmu)
 call osfmk/sweet_power _sweet_rpmh_sw_pre_collapse (sweet_rpmh)
 call osfmk/sweet_power _sweet_rpmh_sw_syssleep_flush (sweet_rpmh)
 call osfmk/sweet_power _sweet_sleep_on_ac_end (sweet_cpufreq)
-call osfmk/sweet_stall _sweet_log_append (sweet_ufs)
-call osfmk/sweet_stall _sweet_log_kick (sweet_ufs)
 call osfmk/sweet_stall _sweet_netlog_polled (sweet_usb)
-call osfmk/sweet_stall _sweet_ufs_crash_flush (sweet_ufs)
 
 # kpi
 kpi periph/sweet_charger _sysctl_io_number
@@ -168,7 +160,6 @@ kpi qcom/sweet_ufs _clear_wait
 kpi qcom/sweet_ufs _kernel_thread_start_priority
 kpi qcom/sweet_ufs _kernel_uuid_string
 kpi qcom/sweet_ufs _kmem_alloc_contig_guard
-kpi qcom/sweet_ufs _ml_io_map_wcomb
 kpi qcom/sweet_ufs _sysctl_io_number
 kpi qcom/sweet_usb _clear_wait
 kpi qcom/sweet_usb _dlil_post_msg

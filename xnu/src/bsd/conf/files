@@ -110,6 +110,7 @@ bsd/dev/nami/qcom/sweet_ufs.c			standard
 bsd/dev/nami/core/nami_sysctl.c		standard
 bsd/dev/nami/core/nami_board.c		standard
 bsd/dev/nami/core/nami_startup.c		standard
+bsd/dev/nami/core/nami_log.c		standard
 bsd/dev/nami/qcom/sweet_usb.c			standard
 bsd/dev/nami/core/sweet_sample.c			standard
 bsd/dev/nami/qcom/sweet_cpufreq.c			standard

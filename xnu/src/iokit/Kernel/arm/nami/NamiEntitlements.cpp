@@ -180,5 +180,14 @@ sweet_entitlements_copy_object(const void *obj, const char *name)
 	}
 	return v;
 }
+
+/* Release an OSObject returned by sweet_entitlements_* without private C osobject_release. */
+void
+nami_entitlements_release(void *obj)
+{
+	if (obj != NULL) {
+		((OSObject *)obj)->release();
+	}
+}
 }
 #endif /* SWEET */

@@ -9,25 +9,25 @@ note = "bootstrapped by state.py adopt; USR-05 resolved every source = \"unknown
 
 # What runs: image/kernel/cmdline. Never applied by state.py (no reboots): `cycle` / `boot` do that; diff checks kern.uuid and kern.bootargs.
 [boot]
-image = "r27-pwr27-1"
-base = "r27-usr19-1"
+image = "r27-pwr27-userdata"
+base = "r27-pwr27-1"
 kernel_dir = "builds/xnu/task_PWR-27-ac64775756"
 kernel_branch = "task/PWR-27"
 kernel_sha = "ac64775756b7e38d2ae2ebceb2573e7991234a5c"
 kernel_uuid = "D881C646-197F-3A52-BFB0-1778262794D4"
-cmdline_file = "r27-pwr27-1/r27-pwr27-1.cmdline"
-bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=ios27 sweettouchid=1 sweetdsc=6"
+cmdline_file = "r27-pwr27-userdata/r27-pwr27-userdata.cmdline"
+bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=userdata sweettouchid=1 sweetdsc=6"
 
 [flashed]
 # The boot slot (what a power press or a reset boots): set with `pa27 flashed NAME --manifest FILE` after the
 # owner flashes an image; [boot] above is the baseline that should be running. state diff reports them apart.
-image = "r27-pwr27-1"
+image = "r27-pwr27-userdata"
 kernel_dir = "builds/xnu/task_PWR-27-ac64775756"
 kernel_branch = "task/PWR-27"
 kernel_sha = "ac64775756"
 kernel_uuid = "D881C646-197F-3A52-BFB0-1778262794D4"
-cmdline_file = "r27-pwr27-1/r27-pwr27-1.cmdline"
-flashed = "2026-12-26"
+cmdline_file = "r27-pwr27-userdata/r27-pwr27-userdata.cmdline"
+flashed = "2026-12-27"
 
 # Canonical ADT properties enforced idempotently by tools/agent/mkimage.py on every image repack.
 # Env vars (MKIMAGE_ADT_FLASH/BB/BUTTONS/MESA) override individual keys for one-off experiments (0/off disables).

@@ -3,7 +3,8 @@
 # Built against the zero-driver `NAMI_NO_DRIVERS=1` base kernel via:
 #   python3 tools/build-device-kexts.py --device redfin --out OUT_DIR
 #
-# Granular Hackintosh-style split (SYS-34):
+# Granular Hackintosh-style split (SYS-33 + SYS-34, 17 modular kexts):
+#   - 2 generic OSS platform kexts (`NamiCoreCrypto`, `NamiAMFI`)
 #   - 7 Qualcomm SM7250 IP subsystem kexts (`Qcom*`)
 #   - 8 individual board peripheral-IC kexts (`Nami*`)
 #
@@ -13,6 +14,8 @@
 # or optional subsystem can be swapped or omitted without recompiling.
 #
 # Inter-kext dependency graph:
+#   NamiCoreCrypto   -> (base kernel only; generic)
+#   NamiAMFI         -> (base kernel only; generic)
 #   QcomSoC          -> (base kernel only)
 #   QcomAdrenoA6xx  <-> QcomDisplayMDSS (paired UI/GPU; both depend on QcomSoC)
 #   QcomCameraVenus  -> QcomSoC
@@ -25,6 +28,50 @@
 device = "redfin"
 soc = "sm7250"
 kpi_abi_version = 1
+
+# ---------------------------------------------------------------------------
+# Generic OSS platform kexts (2 — device-independent, SYS-33)
+# ---------------------------------------------------------------------------
+
+[[kext]]
+name = "NamiCoreCrypto"
+version = "1.0.0"
+in_tree = true
+generic = true
+depends = []
+description = "Generic BearSSL AES/MD5/SHA-1 + FIPS 180-4 SHA-256/384/512 + HMAC-SHA256 DRBG CoreCrypto/PRNG provider"
+include_dirs = [
+  "xnu/src/libkern/crypto/sweet_bearssl/inc",
+  "xnu/src/libkern/crypto/sweet_bearssl/src",
+]
+extra_cflags = ["-mgeneral-regs-only"]
+sources = [
+  "xnu/src/libkern/crypto/nami_corecrypto.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_enc.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_dec.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_cbcenc.c",
+  "xnu/src/libkern/crypto/sweet_aes_ct_cbcdec.c",
+  "xnu/src/libkern/crypto/sweet_md5.c",
+  "xnu/src/libkern/crypto/sweet_dec32le.c",
+  "xnu/src/libkern/crypto/sweet_enc32le.c",
+  "xnu/src/libkern/crypto/sweet_sha1.c",
+  "xnu/src/libkern/crypto/sweet_dec32be.c",
+  "xnu/src/libkern/crypto/sweet_enc32be.c",
+]
+
+[[kext]]
+name = "NamiAMFI"
+version = "1.0.0"
+in_tree = true
+generic = true
+depends = []
+description = "Generic AMFI/Sandbox/Quarantine MACF policies, XML entitlements parser, and AppleMobileFileIntegrity IOService"
+sources = [
+  "xnu/src/bsd/kern/nami_amfi.c",
+  "xnu/src/iokit/Kernel/arm/nami/NamiAMFI.cpp",
+  "xnu/src/iokit/Kernel/arm/nami/NamiEntitlements.cpp",
+]
 
 # ---------------------------------------------------------------------------
 # Qualcomm SM7250 IP subsystem kexts (7)

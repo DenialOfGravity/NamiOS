@@ -449,7 +449,8 @@ nami_kext_run_fdt_resolvers(void)
 }
 
 static void
-nami_kext_run_xnu_init_phase(uint32_t min_sub_excl, uint32_t max_sub_incl)
+nami_kext_run_xnu_init_phase_ranked(uint32_t min_sub_excl, uint32_t max_sub_incl,
+    uint32_t min_rank_incl, uint32_t max_rank_incl)
 {
 	const struct startup_entry **list = g_xnu_init_scratch;
 	size_t n = 0;
@@ -468,7 +469,12 @@ nami_kext_run_xnu_init_phase(uint32_t min_sub_excl, uint32_t max_sub_incl)
 		size_t cnt = (size_t)(sec->vmsize / sizeof(struct startup_entry));
 		for (size_t j = 0; j < cnt; j++) {
 			uint32_t sub = (uint32_t)arr[j].subsystem;
+			uint32_t rank = (uint32_t)arr[j].rank;
 			if (sub > min_sub_excl && sub <= max_sub_incl && arr[j].func != NULL) {
+				if (sub == max_sub_incl &&
+				    (rank < min_rank_incl || rank > max_rank_incl)) {
+					continue;
+				}
 				if (n < NAMI_KEXT_MAX_XNU_INIT) {
 					list[n++] = &arr[j];
 				} else {
@@ -502,6 +508,13 @@ nami_kext_run_xnu_init_phase(uint32_t min_sub_excl, uint32_t max_sub_incl)
 }
 
 static void
+nami_kext_run_xnu_init_phase(uint32_t min_sub_excl, uint32_t max_sub_incl)
+{
+	nami_kext_run_xnu_init_phase_ranked(min_sub_excl, max_sub_incl,
+	    0u, 0xffffffffu);
+}
+
+static void
 nami_kext_startup_tunables(void)
 {
 	nami_kext_run_xnu_init_phase(STARTUP_SUB_NONE, STARTUP_SUB_TUNABLES);
@@ -528,6 +541,19 @@ nami_kext_startup_sysctl(void)
 	nami_kext_run_xnu_init_phase(STARTUP_SUB_ZALLOC, STARTUP_SUB_SYSCTL);
 }
 STARTUP(SYSCTL, STARTUP_RANK_LAST, nami_kext_startup_sysctl);
+
+/*
+ * Run pre-MIDDLE EARLY_BOOT kext hooks (e.g. NamiCoreCrypto registering
+ * g_crypto_funcs and cckprng) before vm_map_store_crypto_init() at
+ * STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE).
+ */
+static void
+nami_kext_startup_early_boot_first(void)
+{
+	nami_kext_run_xnu_init_phase_ranked(STARTUP_SUB_SYSCTL, STARTUP_SUB_EARLY_BOOT,
+	    0u, (uint32_t)STARTUP_RANK_MIDDLE - 1u);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, nami_kext_startup_early_boot_first);
 
 static void
 nami_kext_startup_early_boot(void)
@@ -585,7 +611,8 @@ nami_kext_startup_early_boot(void)
 			off += chunk;
 		}
 	}
-	nami_kext_run_xnu_init_phase(STARTUP_SUB_SYSCTL, STARTUP_SUB_EARLY_BOOT);
+	nami_kext_run_xnu_init_phase_ranked(STARTUP_SUB_EARLY_BOOT - 1u, STARTUP_SUB_EARLY_BOOT,
+	    (uint32_t)STARTUP_RANK_MIDDLE, 0xffffffffu);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, nami_kext_startup_early_boot);
 

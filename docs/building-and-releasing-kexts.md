@@ -171,13 +171,14 @@ supporting early FDT / storage / display drivers before rootfs mount:
 ### Live commands
 
 - **Compile the granular device driver stack into standalone drop-in `.kext` bundles (`devices/<device>/kexts.toml`):**
-  On Pixel 5 (`redfin`), `devices/redfin/kexts.toml` splits the 55 hardware drivers into 7 Qualcomm SM7250 IP subsystem
-  kexts (`QcomSoC`, `QcomAdrenoA6xx`, `QcomDisplayMDSS`, `QcomWCN399x`, `QcomAudioADSP`, `QcomModemIPA`,
-  `QcomCameraVenus`) and 8 independently optional peripheral-IC kexts (`NamiPanelS6E3HC2`, `NamiTouchSecTS`,
-  `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiFPC`, `NamiPMICQcom`, `NamiRT5514`) with **zero**
-  `qcom -> periph` direct imports (`SYS-34`).
+  On Pixel 5 (`redfin`), `devices/redfin/kexts.toml` builds **17** modular drop-in kexts: 2 generic OSS platform kexts
+  (`NamiCoreCrypto`, `NamiAMFI`), 7 Qualcomm SM7250 IP subsystem kexts (`QcomSoC`, `QcomAdrenoA6xx`, `QcomDisplayMDSS`,
+  `QcomWCN399x`, `QcomAudioADSP`, `QcomModemIPA`, `QcomCameraVenus`), and 8 independently optional peripheral-IC kexts
+  (`NamiPanelS6E3HC2`, `NamiTouchSecTS`, `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiFPC`,
+  `NamiPMICQcom`, `NamiRT5514`) with **zero** `qcom -> periph` direct imports (`SYS-33`, `SYS-34`).
 
   **Inter-kext dependency graph:**
+  - `NamiCoreCrypto`, `NamiAMFI` → base kernel only (device-independent OSS CoreCrypto/PRNG & AMFI/Sandbox/Entitlements)
   - `QcomSoC` → base kernel only (minimal bootable SoC foundation)
   - `QcomAdrenoA6xx` ↔ `QcomDisplayMDSS` → `QcomSoC` (paired UI/GPU subset; `QcomSoC + QcomAdrenoA6xx + QcomDisplayMDSS + NamiPanelS6E3HC2` prelinks & boots standalone)
   - `QcomCameraVenus` → `QcomSoC`

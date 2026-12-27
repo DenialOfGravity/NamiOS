@@ -41,8 +41,8 @@
 #include "nami_bb.h"
 #include "nami_stall.h"    /* 1311 */
 #include "nami_wlan.h"
-#include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_block.h"
-#include "../../../../libkern/crypto/sweet_bearssl/inc/bearssl_hash.h"
+#include <libkern/crypto/aes.h>
+#include <libkern/crypto/sha1.h>
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -684,15 +684,15 @@ wlan_power_up(void)
 	return 0;
 }
 
-/* ---- BearSSL SHA-1, HMAC-SHA1, PRF, PBKDF2-HMAC-SHA1, AES-128 Key Unwrap ---- */
+/* ---- XNU corecrypto SHA-1, HMAC-SHA1, PRF, PBKDF2-HMAC-SHA1, AES-128 Key Unwrap ---- */
 
 static void
 sha1_oneshot(const void *d, size_t len, uint8_t out[20])
 {
-	br_sha1_context ctx;
-	br_sha1_init(&ctx);
-	br_sha1_update(&ctx, d, len);
-	br_sha1_out(&ctx, out);
+	SHA1_CTX ctx;
+	SHA1Init(&ctx);
+	SHA1Update(&ctx, d, len);
+	SHA1Final(out, &ctx);
 }
 
 static void
@@ -708,21 +708,21 @@ hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *d, size_t dlen, uint8_
 	for (size_t i = 0; i < klen; i++) {
 		kpad[i] ^= key[i];
 	}
-	br_sha1_context ctx;
-	br_sha1_init(&ctx);
-	br_sha1_update(&ctx, kpad, 64);
-	br_sha1_update(&ctx, d, dlen);
+	SHA1_CTX ctx;
+	SHA1Init(&ctx);
+	SHA1Update(&ctx, kpad, 64);
+	SHA1Update(&ctx, d, dlen);
 	uint8_t inner[20];
-	br_sha1_out(&ctx, inner);
+	SHA1Final(inner, &ctx);
 
 	memset(kpad, 0x5c, 64);
 	for (size_t i = 0; i < klen; i++) {
 		kpad[i] ^= key[i];
 	}
-	br_sha1_init(&ctx);
-	br_sha1_update(&ctx, kpad, 64);
-	br_sha1_update(&ctx, inner, 20);
-	br_sha1_out(&ctx, out);
+	SHA1Init(&ctx);
+	SHA1Update(&ctx, kpad, 64);
+	SHA1Update(&ctx, inner, 20);
+	SHA1Final(out, &ctx);
 }
 
 static void
@@ -763,11 +763,11 @@ pbkdf2_pmk(const char *pass, size_t plen, const uint8_t *ssid, size_t slen, uint
 		ipad[i] ^= k[i];
 		opad[i] ^= k[i];
 	}
-	br_sha1_context base_in, base_out;
-	br_sha1_init(&base_in);
-	br_sha1_update(&base_in, ipad, 64);
-	br_sha1_init(&base_out);
-	br_sha1_update(&base_out, opad, 64);
+	SHA1_CTX base_in, base_out;
+	SHA1Init(&base_in);
+	SHA1Update(&base_in, ipad, 64);
+	SHA1Init(&base_out);
+	SHA1Update(&base_out, opad, 64);
 
 	for (uint32_t blk = 1; blk <= 2; blk++) {
 		uint8_t sbuf[36], u[20], t[20];
@@ -780,20 +780,20 @@ pbkdf2_pmk(const char *pass, size_t plen, const uint8_t *ssid, size_t slen, uint
 		sbuf[slen + 2] = 0;
 		sbuf[slen + 3] = (uint8_t)blk;
 
-		br_sha1_context ci = base_in, co = base_out;
-		br_sha1_update(&ci, sbuf, slen + 4);
-		br_sha1_out(&ci, u);
-		br_sha1_update(&co, u, 20);
-		br_sha1_out(&co, u);
+		SHA1_CTX ci = base_in, co = base_out;
+		SHA1Update(&ci, sbuf, slen + 4);
+		SHA1Final(u, &ci);
+		SHA1Update(&co, u, 20);
+		SHA1Final(u, &co);
 		memcpy(t, u, 20);
 
 		for (uint32_t c = 1; c < 4096; c++) {
 			ci = base_in;
 			co = base_out;
-			br_sha1_update(&ci, u, 20);
-			br_sha1_out(&ci, u);
-			br_sha1_update(&co, u, 20);
-			br_sha1_out(&co, u);
+			SHA1Update(&ci, u, 20);
+			SHA1Final(u, &ci);
+			SHA1Update(&co, u, 20);
+			SHA1Final(u, &co);
 			for (int j = 0; j < 20; j++) {
 				t[j] ^= u[j];
 			}
@@ -814,8 +814,10 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t len, uint8_t *out)
 	if (n > 64) {
 		return 0;
 	}
-	br_aes_ct_cbcdec_keys dk;
-	br_aes_ct_cbcdec_init(&dk, kek, 16);
+	aes_decrypt_ctx dk[1];
+	if (aes_decrypt_key128(kek, dk) != 0) {
+		return 0;
+	}
 
 	uint8_t a[8];
 	memcpy(a, in, 8);
@@ -824,15 +826,16 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t len, uint8_t *out)
 	for (int j = 5; j >= 0; j--) {
 		for (int i = (int)n; i >= 1; i--) {
 			uint64_t t = (uint64_t)n * (uint64_t)j + (uint64_t)i;
-			uint8_t blk[16], iv[16];
+			uint8_t blk[16];
 			memcpy(blk, a, 8);
 			for (int k = 0; k < 8; k++) {
 				blk[7 - k] ^= (uint8_t)(t & 0xffU);
 				t >>= 8;
 			}
 			memcpy(blk + 8, out + (size_t)(i - 1) * 8, 8);
-			memset(iv, 0, sizeof(iv));
-			br_aes_ct_cbcdec_run(&dk, iv, blk, 16);
+			if (aes_decrypt_cbc(blk, NULL, 1, blk, dk) != 0) {
+				return 0;
+			}
 			memcpy(a, blk, 8);
 			memcpy(out + (size_t)(i - 1) * 8, blk + 8, 8);
 		}

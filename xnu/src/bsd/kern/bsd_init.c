@@ -701,9 +701,9 @@ bsd_init(void)
 	bsd_init_kprintf("calling vfsinit\n");
 	vfsinit();
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	extern void sweet_amfi_policy_register(void);
-	sweet_amfi_policy_register();
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	extern void nami_amfi_policy_init(void);
+	nami_amfi_policy_init();
 #endif
 
 #if SWEET_APFS

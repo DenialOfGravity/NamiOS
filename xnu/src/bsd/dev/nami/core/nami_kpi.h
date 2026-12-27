@@ -64,6 +64,8 @@ uint64_t    nami_kpi_hwclock(void);
 const char *nami_kpi_kernel_uuid_string(void);
 
 #ifdef BSD_KERNEL_PRIVATE
+#include <mach/message.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
 #include <net/kpi_interface.h>
@@ -101,6 +103,14 @@ void    nami_kpi_vfs_sync(void);
 
 /* Shared region slide lookup (vm_shared_region_* are private VM KPIs, not exported). */
 kern_return_t nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out);
+
+/* AMFI/Quarantine MACF policy hooks & private proc/task/cs_blob accessors (not in config/*.exports). */
+struct cs_blob;
+void  nami_amfi_register_policy_init(void (*fn)(void));
+void  nami_amfi_policy_init(void);
+pid_t nami_kpi_proc_responsible_pid(proc_t p);
+void  nami_kpi_task_get_audit_token(task_t task, audit_token_t *out);
+bool  nami_kpi_csblob_is_writable_unattached(struct cs_blob *blob);
 #endif /* BSD_KERNEL_PRIVATE */
 
 #ifdef __cplusplus

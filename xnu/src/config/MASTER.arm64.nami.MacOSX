@@ -22,7 +22,7 @@
 #if MASTER_CONFIG_NAMI_NO_DRIVERS
 #  NAMI_DRIVERS =   [ ]
 #else
-#  NAMI_DRIVERS =   [ config_nami_drivers ]
+#  NAMI_DRIVERS =   [ config_nami_drivers config_nami_corecrypto config_nami_amfi ]
 #endif /* MASTER_CONFIG_NAMI_NO_DRIVERS */
 #  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm config_netboot config_imageboot psynch config_proc_uuid_policy config_coredump config_ucoredump pgo config_personas NAMI_DRIVERS ]
 #  BSD_RELEASE =    [ BSD_BASE ]

@@ -692,8 +692,13 @@ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  * (0..1023 here). The service is opt-in (sweetbl=1): with it CoreBrightness also runs digital dimming
  * over every frame, which the CPU renderer could not afford on topaz (<1 fps); with the GPU it is fine.
  */
-#define SWEET_BL_DSI0_PA        0x0ae94000ULL
-#define SWEET_BL_PKT_PA         0xa2200000ULL
+#include <pexpert/arm64/nami_board.h>
+static inline uint64_t
+sweet_fb_board_pa(nami_pa_id_t id)
+{
+	uint64_t pa = 0;
+	return nami_soc_pa(id, &pa) ? pa : 0;
+}
 #define SWEET_BL_MIN            0x4u
 #define SWEET_BL_MAX            0x3ffu
 #define SWEET_BL_MAX_NITS       500u    /* IOMFBBrightnessLevel that maps to SWEET_BL_MAX */
@@ -910,7 +915,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 static inline uint32_t
 dsi_rd(volatile uint8_t *b, uint32_t o)
 {
-	sweet_mmio_enter("dsi_rd", SWEET_BL_DSI0_PA + o);
+	sweet_mmio_enter("dsi_rd", sweet_fb_board_pa(NAMI_PA_DSI0) + o);
 	uint32_t v = *(volatile uint32_t *)(b + o);
 	sweet_mmio_exit();
 	return v;
@@ -919,7 +924,7 @@ dsi_rd(volatile uint8_t *b, uint32_t o)
 static inline void
 dsi_wr(volatile uint8_t *b, uint32_t o, uint32_t v)
 {
-	sweet_mmio_enter("dsi_wr", SWEET_BL_DSI0_PA + o);
+	sweet_mmio_enter("dsi_wr", sweet_fb_board_pa(NAMI_PA_DSI0) + o);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	*(volatile uint32_t *)(b + o) = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -968,7 +973,11 @@ AppleCLCD::dsiSend(const uint8_t *pkt, uint32_t size)
 	}
 	dsi_wr(fDsi, DSI_CTRL, ctrl | 4 | 1);                   /* CMD_MODE_EN | DSI_EN (both on already) */
 	dsi_wr(fDsi, DSI_INT_CTRL, dsi_rd(fDsi, DSI_INT_CTRL) | 1);
-	dsi_wr(fDsi, DSI_DMA_CMD_OFFSET, (uint32_t)SWEET_BL_PKT_PA);
+	uint64_t bl_pkt_pa = sweet_fb_board_pa(NAMI_PA_DSI_PKT_MEM);
+	if (bl_pkt_pa == 0) {
+		return false;
+	}
+	dsi_wr(fDsi, DSI_DMA_CMD_OFFSET, (uint32_t)bl_pkt_pa);
 	dsi_wr(fDsi, DSI_DMA_CMD_LENGTH, size);
 	dsi_wr(fDsi, DSI_CMD_DMA_CTRL, dma & ~(1u << 26));      /* high speed */
 	for (int i = 0; i < 200 && (dsi_rd(fDsi, DSI_STATUS0) & 4); i++) {
@@ -1491,8 +1500,13 @@ AppleCLCD::blStart(void)
 	if (!on) {
 		return false;
 	}
-	fDsi = (volatile uint8_t *)ml_io_map(SWEET_BL_DSI0_PA, 0x1000);
-	fBlPkt = (volatile uint32_t *)ml_io_map(SWEET_BL_PKT_PA, 0x1000);
+	uint64_t dsi0_pa = 0, bl_pkt_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_DSI0, &dsi0_pa) || !nami_soc_pa(NAMI_PA_DSI_PKT_MEM, &bl_pkt_pa)) {
+		IOLog("SWEET BL: missing dsi0/dsi_pkt_mem board address, skipping\n");
+		return false;
+	}
+	fDsi = (volatile uint8_t *)ml_io_map((vm_offset_t)dsi0_pa, 0x1000);
+	fBlPkt = (volatile uint32_t *)ml_io_map((vm_offset_t)bl_pkt_pa, 0x1000);
 	fBlLock = IOLockAlloc();
 	if (fDsi == NULL || fBlPkt == NULL || fBlLock == NULL || IOCreateThread(&AppleCLCD::blLoop, this) == NULL) {
 		IOLog("SWEET BL: setup failed\n");
@@ -4455,10 +4469,20 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 		return false;
 	}
 	if (fDsi == NULL) {
-		fDsi = (volatile uint8_t *)ml_io_map(SWEET_BL_DSI0_PA, 0x1000);
+		uint64_t dsi0_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_DSI0, &dsi0_pa)) {
+			IOLog("SWEET FB: missing dsi0 board address\n");
+			return false;
+		}
+		fDsi = (volatile uint8_t *)ml_io_map((vm_offset_t)dsi0_pa, 0x1000);
 	}
 	if (fBlPkt == NULL) {
-		fBlPkt = (volatile uint32_t *)ml_io_map(SWEET_BL_PKT_PA, 0x1000);
+		uint64_t bl_pkt_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_DSI_PKT_MEM, &bl_pkt_pa)) {
+			IOLog("SWEET FB: missing dsi_pkt_mem board address\n");
+			return false;
+		}
+		fBlPkt = (volatile uint32_t *)ml_io_map((vm_offset_t)bl_pkt_pa, 0x1000);
 	}
 	const uint8_t pkt[4] = { 0x53, (uint8_t)(hz == 90 ? 0x38 : 0x28), 0x15, 0x80 };   /* short write, last */
 	bool ok = dsiSend(pkt, sizeof(pkt));
@@ -4660,12 +4684,9 @@ static inline bool sweet_is_yuv420_fmt(uint32_t fmt) {
 #define MDP_DS_TOP_HW_VERSION   0x010u
 #define MDP_DS(n)               (0x61800u + 0x800u * (n))
 #define DS_QS(r)                ((r) - QSEED)   /* a VIG QS_* register's offset inside a DS block */
-#define SWEET_SPLASH_PA         0xa0000000ULL   /* redfin cont_splash_region */
 #define SWEET_SPLASH_LEN        0x2300000ULL
-#define SWEET_MDP_TEST_PA       0xa1400000ULL   /* above A6_FB_SIZE (0905's buffers), below the backlight packet */
 #define SWEET_MDP_TEST_LEN      0xab8000ULL     /* 4608 x 2436 in 16 KB pages: ends 0xa1eb8000 < 0xa2200000 */
 #define SWEET_MDP_SURF_STRIDE   4608u
-#define SWEET_SMMU_PA           0x15000000ULL
 #define SWEET_MDP_SID           0xb40u
 #define SWEET_MDP_SID_MASK      0x402u
 
@@ -4844,7 +4865,11 @@ sweet_smmu_walk(uint64_t cb, uint64_t iova)
 static void
 sweet_mdp_smmu(bool walk)
 {
-	uint64_t g0 = SWEET_SMMU_PA;
+	uint64_t g0 = sweet_fb_board_pa(NAMI_PA_APPS_SMMU);
+	if (g0 == 0) {
+		IOLog("SWEET MDP: missing apps_smmu board address\n");
+		return;
+	}
 	uint32_t id0 = sweet_smmu_rd(g0 + 0x20), id1 = sweet_smmu_rd(g0 + 0x24);
 	uint32_t nsmr = id0 & 0xff, ncb = id1 & 0xff, psize = (id1 >> 31) ? 0x10000 : 0x1000;
 	uint32_t npage = 1u << (((id1 >> 28) & 7) + 1), valid = 0, hits = 0;
@@ -4875,7 +4900,7 @@ sweet_mdp_smmu(bool walk)
 		    sweet_smmu_rd(b + 0x20), sweet_smmu_rd(b + 0x38), sweet_smmu_rd(b + 0x58), sweet_smmu_rd(b + 0x64),
 		    sweet_smmu_rd(b + 0x60));
 		if (walk && (sctlr & 1)) {
-			sweet_smmu_walk(b, SWEET_SPLASH_PA);
+			sweet_smmu_walk(b, sweet_fb_board_pa(NAMI_PA_SPLASH_FB));
 		}
 	}
 	IOLog("SWEET MDP: smmu: %u valid SMRs, %u take MDP streams\n", valid, hits);
@@ -4903,7 +4928,8 @@ sweet_mdp_pattern(uint32_t w, uint32_t h, uint32_t stride, uint32_t seam, IOMemo
 		if (md != NULL) {
 			md->retain();
 		} else {
-			md = IOMemoryDescriptor::withPhysicalAddress(SWEET_MDP_TEST_PA, len, kIODirectionInOut);
+			uint64_t test_pa = sweet_fb_board_pa(NAMI_PA_MDSS_CARVE);
+			md = test_pa ? IOMemoryDescriptor::withPhysicalAddress(test_pa, len, kIODirectionInOut) : NULL;
 		}
 		map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
 		OSSafeReleaseNULL(md);
@@ -5355,14 +5381,16 @@ sweet_mdp_take(AppleCLCD *fb, const char *what)
 		IOLog("SWEET MDP: %s: a test still owns the pipes (p mdp restore)\n", what);
 		return false;
 	}
-	if (fb->fPhys != SWEET_SPLASH_PA) {
-		IOLog("SWEET MDP: %s: panel memory %#llx is not redfin's splash region\n", what, fb->fPhys);
+	uint64_t splash_pa = sweet_fb_board_pa(NAMI_PA_SPLASH_FB);
+	if (splash_pa == 0 || fb->fPhys != splash_pa) {
+		IOLog("SWEET MDP: %s: panel memory %#llx is not board splash region (%#llx)\n", what, fb->fPhys,
+		    (unsigned long long)splash_pa);
 		return false;
 	}
 	if (sweet_mdp.panel_dma) {
 		/* DSP-07 A.1: panel fallback is already on DMA0 Source Split; never touch VIG0/VIG1 */
 		uint32_t a = sweet_mdp_rd(MDP_DMA(0) + SSPP_SRC0), out = sweet_mdp_rd(MDP_DMA(0) + SSPP_OUT_SIZE);
-		if (((a < SWEET_SPLASH_PA || a >= SWEET_SPLASH_PA + SWEET_SPLASH_LEN) && !sweet_gpu_is_fb_pa(a)) ||
+		if (((a < splash_pa || a >= splash_pa + SWEET_SPLASH_LEN) && !sweet_gpu_is_fb_pa(a)) ||
 		    (out & 0xffff) == 0 || (out >> 16) == 0 || sweet_mdp_rd(MDP_DMA(0) + SSPP_SRC_SIZE) == 0) {
 			IOLog("SWEET MDP: %s: dma0 (addr %x out %x) unexpected: left alone\n", what, a, out);
 			return false;
@@ -5379,7 +5407,7 @@ sweet_mdp_take(AppleCLCD *fb, const char *what)
 	} else {
 		for (uint32_t p = 0; p < 2; p++) {
 			uint32_t a = sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC0), out = sweet_mdp_rd(MDP_VIG(p) + SSPP_OUT_SIZE);
-			if (((a < SWEET_SPLASH_PA || a >= SWEET_SPLASH_PA + SWEET_SPLASH_LEN) && !sweet_gpu_is_fb_pa(a)) || (out & 0xffff) == 0 || (out >> 16) == 0 ||
+			if (((a < splash_pa || a >= splash_pa + SWEET_SPLASH_LEN) && !sweet_gpu_is_fb_pa(a)) || (out & 0xffff) == 0 || (out >> 16) == 0 ||
 			    sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC_SIZE) == 0) {
 				IOLog("SWEET MDP: %s: vig%u (addr %x out %x) is not ABL's set-up: left alone\n", what, p, a, out);
 				return false;
@@ -5639,7 +5667,11 @@ sweet_mdp_test(void)
 	}
 	uint32_t base = sweet_mdp.old[0][MR_SRC0];
 	for (uint32_t p = 0; p < 2; p++) {
-		sweet_mdp_wr(MDP_VIG(p) + SSPP_SRC0, (uint32_t)SWEET_MDP_TEST_PA + (sweet_mdp.old[p][MR_SRC0] - base));
+		uint64_t test_pa = sweet_fb_board_pa(NAMI_PA_MDSS_CARVE);
+		if (test_pa == 0) {
+			return false;
+		}
+		sweet_mdp_wr(MDP_VIG(p) + SSPP_SRC0, (uint32_t)test_pa + (sweet_mdp.old[p][MR_SRC0] - base));
 	}
 	sweet_mdp_flush("test");
 	sweet_mdp_pipes("test");
@@ -5729,7 +5761,8 @@ sweet_mdp_scale(void)
 		IOLog("SWEET MDP: scale: no pattern\n");
 		return false;
 	}
-	if (!sweet_mdp_scale_regs((uint32_t)SWEET_MDP_TEST_PA, SWEET_MDP_SURF_STRIDE, false)) {
+	uint64_t test_pa = sweet_fb_board_pa(NAMI_PA_MDSS_CARVE);
+	if (test_pa == 0 || !sweet_mdp_scale_regs((uint32_t)test_pa, SWEET_MDP_SURF_STRIDE, false)) {
 		return false;
 	}
 	sweet_mdp_flush("scale");
@@ -6232,7 +6265,11 @@ sweet_mdp_ssplit_test(void)
 	uint32_t sw = SWEET_FB_LOGICAL_W, sh = SWEET_FB_LOGICAL_H;
 	uint32_t b = MDP_VIG(0);
 	uint32_t src = (sh << 16) | sw, dst = (dh << 16) | dw;
-	sweet_mdp_wr(b + SSPP_SRC0, (uint32_t)SWEET_MDP_TEST_PA);
+	uint64_t test_pa = sweet_fb_board_pa(NAMI_PA_MDSS_CARVE);
+	if (test_pa == 0) {
+		return false;
+	}
+	sweet_mdp_wr(b + SSPP_SRC0, (uint32_t)test_pa);
 	sweet_mdp_wr(b + SSPP_YSTRIDE0, (sweet_mdp.old[0][MR_YSTRIDE0] & 0xffff0000u) | SWEET_MDP_SURF_STRIDE);
 	sweet_mdp_wr(b + SSPP_SRC_IMG, src);
 	sweet_mdp_wr(b + SSPP_SRC_XY, 0);

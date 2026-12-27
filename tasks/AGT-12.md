@@ -58,3 +58,4 @@ A removed script turns out to be used by the phone agent, a service or another s
 
 ## Result log
 - 2026-12-27 23:03 AGT-12/claude [r27-sys04-9 (1E01442F)]: merged: task/AGT-12 (85690278, merge f18415c5); host-only verified: agent-check, tools/tests, installer tests, kext sync pass. 20 dead scripts removed, diagnostics kept (owner's rule), docs/tools.md grouped by purpose and checked by validate-repo. Learnings read: none relevant. Open: owner decides whether tools/ios27root/gen-usr02-patch.py goes (out of date: its list switches Bluetooth and cellular off). [no new learnings: script clean-up and a generated docs page; how it works is in tools-doc.py's header]
+- 2026-12-27 23:11 AGT-12/claude [r27-sys04-9 (1E01442F)]: merged: task/AGT-12 (removed tools/ios27root/gen-usr02-patch.py on the owner's word; merge 1d4dda7d); host-only verified. Nothing open. [no new learnings: one file removed]

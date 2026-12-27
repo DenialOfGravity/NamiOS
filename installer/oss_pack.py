@@ -599,7 +599,7 @@ def pack_oss_bundle(
             "proprietary_files_included": False,
             "kexts_included": bundled_kexts,
             "kext_sdk": sdk_manifest,
-            "license_note": "MIT (original port/drivers/tools/Mesa) and APSL-2.0 (XNU kernel). Zero Apple/Google/Qualcomm proprietary files.",
+            "license_note": "MIT (original port/drivers/tools/Mesa), APSL-2.0 (XNU kernel) and GPL-3.0 (namifpcd). Zero Apple/Google/Qualcomm proprietary files.",
             "files": file_hashes,
         }
         (stage / OSS_MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

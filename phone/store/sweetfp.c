@@ -1,9 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
 /*
  * sweetfpdecrypt — App Store FairPlay binary decryptor for ios27-redfin.
  *
- * The key-derivation and page-decryption method is based on Ethan Arbuckle's
- * fairplay-decrypt (https://github.com/EthanArbuckle/fairplay-decrypt, see
- * CREDITS.md); this is a separate C implementation.
+ * The key derivation and page decryption are translated to C from Ethan Arbuckle's
+ * fairplay-decrypt (https://github.com/EthanArbuckle/fairplay-decrypt, GPL-3.0, see
+ * CREDITS.md and LICENSE.GPL-3.0), December 2026.
  *
  * Port of our own iOS 16 redfin `sweetfpdecrypt`, recreated from the staged arm64
  * binary ($P/usr13-fp/private/var/local/bin/sweetfpdecrypt) function by

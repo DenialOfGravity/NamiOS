@@ -5,32 +5,69 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-25` (worktree `~/wt27/SYS-25`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
-| Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-25` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-25` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Priority | tier 3 of 4 |
+| Value / complexity | 4/5 (gives the base kernel a clean, vendor-neutral iOS camera interconnect so any phone/SoC drops in its own ISP+sensor kext without touching `core/` or iOS userland) / 3/5 |
+| Phone use | light (one RAM boot verifying camera sensor probe, live preview/capture parity, and torch/flash sync; boot slot untouched) |
+| Owner needed | optional (quick Camera.app preview/capture look if desired) |
+| Depends on | `SYS-12`, `SYS-13` (all done) |
+| Related | `SYS-12`, `SYS-23`, `SYS-26`, `SYS-27` |
+| Learnings | `camera`, `kernel`, `build` |
+| Visual check | yes (verify Camera.app preview/capture matches Pixel 5 baseline; if touching display/GPU paths, check `pa27 shot --panel`) |
+| Kernel changes | commits on `task/SYS-25` in new `xnu/src/bsd/dev/nami/core/nami_camera.{h,c}`, `xnu/src/bsd/dev/nami/qcom/sweet_cam.c`, `xnu/src/bsd/dev/nami/qcom/sweet_icp.c`, `xnu/src/bsd/conf/files` (AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+Camera ISPs and image sensors cannot be made generic with a single `device.toml` — sensor init tables, power-up
+sequencing, CSI-PHY lane routing, AF/OIS calibration, and ISP pipelines differ wildly across phones and SoCs. Today
+`qcom/sweet_cam.c` and `qcom/sweet_icp.c` bundle both the Qualcomm SM7250 Spectra 355 + IMX363/IMX355/IMX481 hardware
+control and the kernel-to-userland camera interface (`cdev`/ioctl/frame-queue/control knobs).
+
+A port to another phone should be able to supply its own camera driver/kext (e.g. for SM8550, MediaTek, or Tensor ISP
+and its own sensors) that plugs into a single stable **camera core interconnect** in `core/`, while leaving the base
+kernel and iOS userland bridge untouched.
 
 ## Goal
 
+1. Introduce `xnu/src/bsd/dev/nami/core/nami_camera.{h,c}` (always compiled in the base kernel):
+   - Defines a vendor-neutral `struct nami_camera_ops` interface (`enumerate`, `open`/`close`, `start_stream` /
+     `stop_stream`, `enqueue_surface`/`dequeue_frame`, `set_control` for exposure/gain/focus/fps/resolution,
+     `flash_strobe`, and optional `debug_cmd`).
+   - Owns the iOS-facing device node / control sysctls (`nami.cam.*`), generic frame-buffer handoff/lifecycle, and
+     clean "no camera driver registered" fail-closed behaviour (returns `ENODEV`, logs once, never panics — including
+     under `NAMI_NO_DRIVERS=1`).
+2. Adapt `qcom/sweet_cam.c` and `qcom/sweet_icp.c` (keeping all Spectra 355 + SLG51000 + IMX363/IMX355/IMX481 hardware
+   details strictly inside `qcom/`) to register themselves into `core/nami_camera` via `nami_camera_register_ops()`.
+3. Keep any existing userland `/dev/` or ioctl ABI used by our camera stack 100% backwards-compatible on Pixel 5.
+
+**Honest scope boundary:**
+- Do *not* try to turn `sweet_cam.c` into a universal multi-ISP camera driver — its job is to cleanly isolate Pixel 5's
+  SM7250 camera backend behind `core/nami_camera` so another phone can swap in its own camera kext.
+
 ## Steps
 
-1. 
+1. **Audit current camera userland <-> kernel contract.** Inspect `qcom/sweet_cam.c`, `qcom/sweet_icp.c`,
+   `core/sweet_flags.c`, and any camera userland bridge/shim to map every ioctl, sysctl, `IOSurface` handoff, and
+   `poke` command.
+2. **Create `core/nami_camera.{h,c}` & refactor `qcom/sweet_cam.c` / `qcom/sweet_icp.c`.** Move generic
+   registration, char-dev/control plumbing, and `ENODEV` fail-closed handling into `core/nami_camera.{h,c}`; register
+   the SM7250 Spectra backend from `qcom/` via `nami_camera_register_ops()`.
+3. **Host unit test & audits.** Add a host test exercising `nami_camera` registration, unattached `ENODEV` fail-closed,
+   and mock backend dispatch; verify `pa27 build xnu`, `NAMI_NO_DRIVERS=1` link (`nami_camera.o` linked,
+   `sweet_cam.o`/`sweet_icp.o` omitted), `layer-audit.py --check` (`call: 0, kpi: 0`), and `xnu-diff-audit.py --check`.
+4. **Pixel 5 RAM-boot verification.** Pack with a post-`SYS-13` base (`NAMIFDT` preserved), RAM-boot on Pixel 5, verify
+   sensor probe (`IMX363`, `IMX481`, `IMX355`), Camera.app preview / capture, torch sync, and 5 min stability with
+   0 panics / 0 CRASH.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+- **Host:** `nami_camera` host test passes; `layer-audit.py --check` (`call: 0, kpi: 0`), `xnu-diff-audit.py --check`,
+  and `NAMI_NO_DRIVERS=1` link pass; `core/nami_camera.{h,c}` contains zero Qualcomm/Spectra/IMX references.
+- **verified (driver + userland):** Pixel 5 sensors probe cleanly, Camera.app preview/capture works as before, 0 panics
+  / 0 CRASH in 5 min.
 
 ## Stop and report if
 
-## Result log
+- Separating userland device plumbing from `sweet_cam.c` changes an ioctl struct layout or breaks live preview/capture
+  in `Camera.app` / `cameracaptured`.
 
+## Result log

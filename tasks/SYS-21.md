@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-21` (worktree `~/wt27/SYS-21`) |
 | Priority | tier 3 of 4 |
@@ -76,3 +76,4 @@ Three ARM64 / Pixel 5 assumptions still sit in our early-boot and platform layer
   Pixel 5: compare against `r27-sys12-final2` baseline and fix before merging.
 
 ## Result log
+- 2026-12-27 12:17 SYS-21/antigravity [r27-sys20-1 (6D945E52)]: Host-side complete on task/SYS-21 (b1f571b2, merged main 40814549 incl. SYS-19). Learnings read: kernel L17/L16/L15/L14, power L33/L32/L3/L2, build L13/L11/L10/L4. Done: (1) audited osfmk/platform/nami/ & pexpert/arm/ and replaced hardcoded Pixel 5 core counts/masks (6/8/0xFF, phys_id>>8, MPIDR 0) in sweet_ui_sched.c, sweet_clpc.c, sweet_power.c, sweet_gic_sleep.c, and machine_routines.c; (2) added dual-compiled core/nami_cpu_topo.{c,h} parsing FDT /cpus capacity-dmips-mhz + clock-frequency + cpu-map for 1/2/3-cluster topologies, wired into nami_board_dt.c + machine_routines.c, exposed read-only nami.sched.cpu_topology, and added [device].cpu_clusters support in tools/mkadt.py (keeping amp_first_p backwards-compatible); (3) added early ID_AA64ISAR1_EL1.{APA,API,GPA,GPI} PAC probe + nami.sec.hw_pac / nami.sec.nopac_compat sysctls (with nami.sec.force_nopac=1 override) gating sweet_emulate.c FEAT_PAuth emulation (Pixel 5 hw_pac=0 behaviour unchanged). Host-verified: test_sys21_cpu_topo.py 9/9 (1-cluster, 2-cluster synthetic+real Pixel 5 DTB, 3-cluster 4E+3M+1P, big-first, clock-fallback, mkadt cpu_clusters, PAC decode), test_nami_fdt.py 5/5, test_sys11_board_adt.py 3/3, test_sys18_persona_adt.py, gen-board.py --check, NAMI_NO_DRIVERS=1 build ok (6.25 MB, ISA ok), normal build ok (builds/xnu/task_SYS-21-b1f571b2a7, 7.35 MB, ISA ok), layer-audit.py --check ok (call:0, kpi:0, hw:5/0 new), xnu-diff-audit.py --check PASS. Next: Pixel 5 RAM-boot verification (6E+2P topology, nami.sched.cpu_topology, nami.sec.hw_pac=0, nami.sec.nopac_compat=1, sleep/wake, 5 min soak) once phone is free.

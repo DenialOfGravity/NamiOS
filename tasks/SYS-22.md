@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-22` (worktree `~/wt27/SYS-22`) |
 | Priority | tier 3 of 4 |
@@ -66,3 +66,4 @@ Audit and refine the `core/` display and connectivity contracts so they sit clea
   Pixel 5: revert that piece and document why it belongs at the boundary.
 
 ## Result log
+- 2026-12-27 12:13 SYS-22/antigravity [r27-sys19-1 (439F8EA9)]: Host implementation complete on task/SYS-22 (978f3b56, base 9c72715a). Learnings read: display L3, wifi L10, bluetooth L1-L3, cellular L37, kernel L15-L17, build L10-L12. Added vendor-neutral nami_display_caps + scanout modifier mask (NAMI_DISP_MOD_LINEAR baseline + optional QCOM_UBWC/ARM_AFBC/NV_BLOCK, nami.display.caps sysctl, nami.display.ubwc_disp byte-identical on Pixel 5) wired from SweetFramebuffer.cpp; cleaned Wi-Fi/BT/baseband/PDP core boundaries (new core/nami_wlan.h & core/nami_bt.h, replaced hardcoded WCN6750/ath11k strings with nami_wlan_set_info(), added nami.net.bt_transport & nami.net.bb_transport, replaced hardcoded 0x10 with NAMI_BB_DATA + sweet_pdp_enable(), removed ad-hoc qcom/ externs). Host checks pass: full XNU build ok (builds/xnu/task_SYS-22-978f3b5655/kernel.development.nami.gz, 7349912 B, sha a8646f5e, ISA ok), NAMI_NO_DRIVERS=1 link ok (6257022 B, sha 61d5e291), layer-audit.py --check ok (call: 0, kpi: 0, hw: 5/0 new), xnu-diff-audit.py --check PASS (0 stock Apple files touched). Phone untouched. Next: await Pixel 5 access for RAM-boot verification (display linear pa27 shot --panel + UBWC, Wi-Fi nettest, BT ready, cellular pdp_ip0, 5 min 0 panics/CRASH).

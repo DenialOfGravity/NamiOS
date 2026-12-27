@@ -152,3 +152,75 @@ bt_uart_se = 0x894000
 haptics_se = 0x98c000
 gcc = 0x100000
 camcc = 0xad00000
+# SPMI PMIC arbiter
+spmi_core = 0xc440000
+spmi_chnls = 0xc600000
+spmi_obs = 0xe600000
+spmi_intr = 0xe700000
+spmi_cnfg = 0xc40a000
+# TLMM GPIO controller and SM7250 tiles
+tlmm = 0xf000000
+tlmm_south = 0xf100000
+tlmm_west = 0xf500000
+tlmm_east = 0xf900000
+# RPMh, cmd-db, and PDC
+cmd_db = 0x80860000
+rpmh_rsc = 0x18220000
+rpmh_dict = 0xc3f000c
+pdc = 0xb220000
+# CPUfreq HW and LMh DCVSh
+cpufreq_silver = 0x18323000
+cpufreq_gold = 0x18325800
+cpufreq_prime = 0x18327800
+lmh_silver = 0x18358800
+lmh_gold = 0x18350800
+# UFS PHY and reset-surviving klog carve-outs
+ufs_phy = 0x1d87000
+klog_mirror = 0x27f200000
+klog_ll = 0xb8241000
+# USB DWC3 and PHYs
+usb_dwc3 = 0xa600000
+usb_qusb2 = 0x88e2000
+usb_hsphy = 0x88e3000
+usb_qmp = 0x88e8000
+# IPA, GSI, and RMTFS
+ipa_reg = 0x1e40000
+ipa_gsi = 0x1e04000
+ipa_fw_mem = 0x8bc00000
+rmtfs_mem = 0xe1001000
+# LLCC system cache
+llcc = 0x9200000
+llcc_bcast = 0x9600000
+# Audio LPI/I2C and Touch SPI SEs
+lpi_tlmm = 0x33c0000
+mic_se = 0x984000
+touch_se = 0x880000
+# Platform WDT, PS_HOLD, IMEM reboot reason, and broadcast timer
+apss_wdt = 0x17c10000
+ps_hold = 0xc264000
+imem_reason = 0x146ab65c
+bc_timer_ctl = 0x17c20000
+# Display splash, DSI0, and scanout/packet carve-outs
+splash_fb = 0xa0000000
+dsi0 = 0xae94000
+mdss_carve = 0xa1400000
+dsi_pkt_mem = 0xa2200000
+# Camera and ICP
+cam_ife_lite = 0xacc4000
+cam_csid_lite = 0xacc8000
+cam_csiphy0 = 0xace0000
+cam_refgen = 0xff1000
+cam_icp_sierra = 0xac10000
+cam_icp_cpas = 0xac40000
+# Venus video and QFPROM efuse
+venus_core = 0xaa00000
+venus_vcc = 0xab00000
+venus_tbu = 0x15182000
+venus_fw_mem = 0x86a00000
+venus_qblk = 0xa2600000
+venus_smmu_tbl = 0xa29fe000
+venus_np_slot = 0xa2a00000
+efuse = 0x786000
+# GPU / WLAN low-RAM pools
+gpu_trail = 0xe2000000
+wlan_pool = 0xe0000000

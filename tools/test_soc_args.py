@@ -68,6 +68,10 @@ def redfin_like(soc_ranges=b'', smem=0x80900000):
         ('modem_wlan_region@8c000000', [('reg', u32(0, 0x8c000000, 0, 0x11800000)), ('phandle', u32(0x13))], []),
         ('pil_gpu_region@8bc15400', [('reg', u32(0, 0x8bc15400, 0, 0x2000))], []),
         ('kregistry_mem@C8000000', [('reg', u32(0, 0xc8000000, 0, 0x10000))], []),
+        ('cmd_db@80860000', [('reg', u32(0, 0x80860000, 0, 0x20000))], []),
+        ('alt_ramoops_region@b8241000', [('reg', u32(0, 0xb8241000, 0, 0x400000))], []),
+        ('pil_ipa_fw_mem@8bc00000', [('reg', u32(0, 0x8bc00000, 0, 0x10000))], []),
+        ('cont_splash_region@a0000000', [('reg', u32(0, 0xa0000000, 0, 0x2300000))], []),
     ])
     kids = [
         ('syscon@1f40000', [('compatible', s('syscon')), ('reg', u32(0x1f40000, 0x20000)), ('phandle', u32(0x20))], []),
@@ -95,6 +99,17 @@ def redfin_like(soc_ranges=b'', smem=0x80900000):
             ('drv2624@5a', [('compatible', s('ti,drv2624')), ('reg', u32(0x5a))], [])]),
         ('qcom,gcc@100000', [('compatible', s('qcom,gcc-lito', 'syscon')), ('reg', u32(0x100000, 0x1f0000))], []),
         ('qcom,camcc@ad00000', [('compatible', s('qcom,lito-camcc', 'syscon')), ('reg', u32(0xad00000, 0x10000))], []),
+        ('qcom,spmi@c440000', [('compatible', s('qcom,spmi-pmic-arb')),
+                               ('reg', u32(0xc440000, 0x1100, 0xc600000, 0x2000000, 0xe600000, 0x100000, 0xe700000, 0xa0000, 0xc40a000, 0x26000)),
+                               ('reg-names', s('core', 'chnls', 'obsrvr', 'intr', 'cnfg'))], []),
+        ('pinctrl@f000000', [('compatible', s('qcom,lito-pinctrl')), ('reg', u32(0xf000000, 0xc00000))], []),
+        ('qcom,rpmh-rsc@18220000', [('compatible', s('qcom,rpmh-rsc')), ('reg', u32(0x18220000, 0x10000))], []),
+        ('interrupt-controller@b220000', [('compatible', s('qcom,lito-pdc', 'qcom,pdc')), ('reg', u32(0xb220000, 0x30000))], []),
+        ('ufsphy_mem@1d87000', [('compatible', s('qcom,ufs-phy-qmp-v4')), ('reg', u32(0x1d87000, 0xe00))], []),
+        ('system-cache-controller@9200000', [('compatible', s('qcom,llcc-v1')), ('reg', u32(0x9200000, 0x50000, 0x9600000, 0x50000))], []),
+        ('qcom,wdt@17c10000', [('compatible', s('qcom,kpss-wdt')), ('reg', u32(0x17c10000, 0x1000))], []),
+        ('qcom,pshold@c264000', [('compatible', s('qcom,pshold')), ('reg', u32(0xc264000, 0x1000))], []),
+        ('timer@17c20000', [('compatible', s('arm,armv7-timer-mem')), ('reg', u32(0x17c20000, 0x1000))], []),
     ]
     soc = ('soc', [('#address-cells', u32(1)), ('#size-cells', u32(1)), ('ranges', soc_ranges)], kids)
     return fdt(('', [('model', s('test redfin')), ('compatible', s('google,redfin-sm7250', 'qcom,sm7250')),

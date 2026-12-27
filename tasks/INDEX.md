@@ -26,7 +26,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [TEL-07](TEL-07.md) | Wi-Fi calling: give the modem's own IMS the phone's Wi-Fi | unassigned | tier 3 of 4 | 3/5 (calls where there is Wi-Fi but no mobile signal) / 5/5 (guess: a packet forwarder between the modem and Wi-Fi, IPsec perhaps) | light for steps 1-3, medium after that | yes: SIM PIN, airplane mode with Wi-Fi on, test calls | TEL-06 (VoLTE, merged 2026-12-25) |
 | [TEL-09](TEL-09.md) | Enable cellular IPv6 on pdp_ip0 and stage Dual-SIM / eSIM (P2 eUICC + P1 DSDS) bring-up | unassigned | tier 3 of 4 | 4/5 (unlocks native IPv6 / IPv4v6 / CLAT46 cellular data on `pdp_ip0` with a small kernel patch, and lays out the staged roadmap for P2 eSIM and P1+P2 DSDS) / 2/5 for Part A (IPv6), 4/5 for Part B (Dual-SIM/eSIM) | light for Part A (1 `pa27 cycle` RAM boot, `ifconfig pdp_ip0` + IPv6 curl/ping over cellular with Wi-Fi off); heavy for Part B (SIM/eSIM provisioning, QMI_NAS muxing) | yes (SIM PIN unlock + cellular IPv6 check with Wi-Fi off; eSIM profile / Dual-SIM testing if Part B is pursued) | TEL-02 (done), TEL-03 (done); **shares `sweet_ipa.c:1510` IPv6 TX fix with `TEL-07`** |
 
-## todo (16)
+## todo (17)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -46,6 +46,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [SYS-13](SYS-13.md) | Boot-time Linux FDT: pass ABL's live device tree to XNU and populate board/SoC facts automatically | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [SYS-14](SYS-14.md) | Generic Qualcomm SoC infrastructure and shared GENI/TLMM bus drivers | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [SYS-15](SYS-15.md) | Generic Qualcomm modem/IPA, WCN399x Wi-Fi/BT, ADSP audio routing, and DWC3 USB drivers | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
+| [SYS-16](SYS-16.md) | Generic Adreno A6xx kernel GPU driver: runtime chip catalog, FDT OPPs, and memory discovery | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 
 ## done (128)
 

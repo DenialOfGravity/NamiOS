@@ -146,6 +146,23 @@ int loader_has_payload(uintptr_t dtb)
 	return find_payload(dtb) != 0;
 }
 
+int loader_peek_memory(uintptr_t dtb, uint64_t *phys_base, uint64_t *mem_size)
+{
+	uintptr_t pa = find_payload(dtb);
+	if (!pa)
+		return 0;
+	static uint64_t hdr[(sizeof(struct payload) + 15) / 16 * 2] __attribute__((aligned(16)));
+	copy_wide((uintptr_t)hdr, pa, sizeof(hdr));
+	const struct payload *p = (const struct payload *)hdr;
+	if (p->version != 1 || p->nsegs > MAX_SEGS || !p->mem_size)
+		return 0;
+	if (phys_base)
+		*phys_base = p->phys_base;
+	if (mem_size)
+		*mem_size = p->mem_size;
+	return 1;
+}
+
 /* Last, so that the log is complete; its newest part when it does not fit. */
 static void shimlog_hand_over(uintptr_t at)
 {

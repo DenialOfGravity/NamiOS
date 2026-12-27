@@ -126,6 +126,7 @@ const char *nami_board_codename(void);
 const char *nami_board_model(void);
 const char *nami_board_soc(void);
 const char *nami_board_gpu_model(void);
+const char *nami_board_boot_fish(void);
 const char *nami_board_wlan_bdf(void);
 const char *nami_board_default_bootargs(void);
 const char *nami_board_source(void);

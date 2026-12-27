@@ -1,5 +1,5 @@
 /*
- * Milestone 3: EL1 stage-1 MMU with the 16K granule XNU uses.
+ * EL1 stage-1 MMU with the 16K granule XNU uses.
  *
  * T0SZ=28 gives a 36-bit VA whose walk starts at level 2: one 16K table of
  * 2048 x 32MB blocks covers 64GB, identity mapped (VA == PA).
@@ -9,7 +9,8 @@
  *   - default: Device-nGnRnE, execute-never (same as MMU off)
  *   - the 32MB block(s) holding the image get an L3 table: image pages are
  *     Normal write-back, the rest of the block stays Device
- *   - the splash framebuffer block is Normal non-cacheable (write-combining)
+ *   - the runtime-discovered framebuffer block(s), if any, are Normal
+ *     non-cacheable (write-combining)
  */
 #include <stdint.h>
 #include "mmu.h"
@@ -72,7 +73,7 @@ static void zero_table(uint64_t *t)
 		t[i] = 0;
 }
 
-int mmu_enable(struct mmu_info *info)
+int mmu_enable(struct mmu_info *info, uintptr_t fb_base, uint64_t fb_size)
 {
 	uintptr_t img_lo = (uintptr_t)_head & ~(PG_SIZE - 1);
 	uintptr_t img_hi = ((uintptr_t)_end + PG_SIZE - 1) & ~(PG_SIZE - 1);
@@ -86,11 +87,29 @@ int mmu_enable(struct mmu_info *info)
 	if (((img_hi - 1) >> BLK_SHIFT) - (img_lo >> BLK_SHIFT) > 1)
 		return -1;	/* only room for two L3 tables */
 
-	/* L2: Device everywhere RAM or MMIO can be (first 8GB), rest unmapped */
+	/* L2: Device everywhere RAM or MMIO can be (at least 8GB, up to 64GB), rest unmapped */
+	uint64_t max_blk = (8UL << 30) >> BLK_SHIFT;
+	if ((img_hi >> BLK_SHIFT) + 1 > max_blk)
+		max_blk = (img_hi >> BLK_SHIFT) + 1;
+	if (fb_base && fb_size) {
+		uint64_t fb_end_blk = ((fb_base + fb_size - 1) >> BLK_SHIFT) + 1;
+		if (fb_end_blk > max_blk)
+			max_blk = fb_end_blk;
+	}
+	if (max_blk > NENT)
+		max_blk = NENT;
+
 	zero_table(l2);
-	for (uint64_t i = 0; i < (8UL << 30) >> BLK_SHIFT; i++)
+	for (uint64_t i = 0; i < max_blk; i++)
 		l2[i] = (i << BLK_SHIFT) | DEV_FLAGS | D_BLOCK;
-	l2[FB_PHYS >> BLK_SHIFT] = (FB_PHYS & ~(BLK_SIZE - 1)) | NC_FLAGS | D_BLOCK;
+
+	/* Map discovered framebuffer blocks as Normal NC (write-combining). */
+	if (fb_base && fb_size) {
+		uint64_t b0 = fb_base >> BLK_SHIFT;
+		uint64_t b1 = (fb_base + fb_size - 1) >> BLK_SHIFT;
+		for (uint64_t b = b0; b <= b1 && b < NENT; b++)
+			l2[b] = (b << BLK_SHIFT) | NC_FLAGS | D_BLOCK;
+	}
 
 	/* L3 for each block that holds part of the image */
 	for (uint64_t blk = img_lo >> BLK_SHIFT; blk <= (img_hi - 1) >> BLK_SHIFT; blk++) {

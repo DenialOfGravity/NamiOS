@@ -31,7 +31,7 @@ static void dump_block(uint32_t sid, uint32_t base)
 	}
 }
 
-void diag_run(int spmi_ok)
+void diag_run(int spmi_ok, uintptr_t wdt_base)
 {
 	con_clear(0xff300030);
 	con_text("DIAG pon sid0 / sid2", 20, YELLOW);
@@ -48,11 +48,11 @@ void diag_run(int spmi_ok)
 		dump_block(2, 0x800);
 	int r = con_rows() - 2;
 	(void)r;
-	uint64_t t0 = ticks_now(), hz = rsr("cntfrq_el0");
+	uint64_t t0 = ticks_now(), hz = cntfrq_hz();
 	for (unsigned s = 0; s < DIAG_SECS; s++) {
 		char line[48];
-		unsigned n = fmt_snprintf(line, sizeof(line), "ALIVE %u s  wdt en %x", s,
-					  rd32(0x17c10008UL));
+		uint32_t wdt_en = wdt_base ? rd32(wdt_base + 0x08) : 0;
+		unsigned n = fmt_snprintf(line, sizeof(line), "ALIVE %u s  wdt en %x", s, wdt_en);
 		con_text(line, n, GREEN);
 		while (ticks_now() - t0 < (s + 1) * hz)
 			;

@@ -70,13 +70,97 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* ---- addresses (wland ipa.c / ipagsi.c) ---- */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
 static uint64_t ipa_reg_pa, gsi_base_pa;
-#define IPA_REG_SIZE            0x1000u
-#define IPA_SHARED_OFF          0x10000u        /* local memory window offset from ipa-reg */
-#define IPA_SHARED_SIZE         0x4b20u
-#define GSI_EE0_LO              0xf000u         /* EE0 channel contexts .. EE0 command/irq block: PA 0x1e13000 */
-#define GSI_EE0_HI              0x13000u        /* .. PA 0x1e16fff */
-#define GSI_EE1_CH7_CTX0        0x13380u        /* EE1 (modem) ch 7 CNTXT_0: the opt-in join read, nothing else */
+static uint32_t ipa_hw_ver_probed;
+static const struct nami_ipa_data *ipa_cfg;
+
+#define IPA_PROBE_REG_SIZE      0x1000u
+#define IPA_MAX_EV              16u
+#define IPA_MAX_CH              16u
+
+/* IPA v4.7 (SM7250 / lito) SRAM canary offsets */
+static const uint32_t ipa_v4_7_canaries[] = {
+	0x280, 0x284, 0x300, 0x304, 0x380, 0x384, 0x400, 0x404, 0x480, 0x484, 0x500, 0x504,
+	0x580, 0x584, 0x600, 0x604, 0x680, 0x684, 0xac8, 0xacc, 0x1790, 0x24f0, 0x27d0, 0x27d4,
+	0x2ffc,
+};
+
+/*
+ * Supported IPA hardware-version table keyed by COMP_HW_VERSION (0x030).
+ * Adding another IPA generation is a pure data entry here.
+ */
+static const struct nami_ipa_data nami_ipa_table[] = {
+	{
+		.hw_version                = 0x40070000u,
+		.ver_name                  = "v4.7",
+		.reg_size                  = 0x1000u,
+		.shared_off                = 0x10000u,
+		.shared_map_size           = 0x5000u,
+		.shared_window_size        = 0x4b20u,
+		.smem_expect_base          = 0u,
+		.smem_expect_size          = 0x3000u,
+		.gsi_ee0_lo                = 0xf000u,
+		.gsi_ee0_hi                = 0x13000u,
+		.gsi_ee1_ch_base           = 0x13000u,
+		.gsi_ch_stride             = 0x80u,
+		.ep_base                   = 0x0800u,
+		.ep_stride                 = 0x70u,
+		.ch_mdm_tx                 = 2u,
+		.ch_mdm_rx                 = 7u,
+		.ev_shared                 = 2u,
+		.ep_mdm_tx                 = 2u,
+		.ep_mdm_rx                 = 16u,
+		.ep_modem_ap_rx            = 14u,
+		.tlv_mdm_tx                = 16u,
+		.tlv_mdm_rx                = 9u,
+		.ev_cnt                    = 128u,
+		.tx_tre_cnt                = 512u,
+		.rx_tre_cnt                = 256u,
+		.flt_ep_bitmap             = ((1u << 2 | 1u << 5 | 1u << 8) << 1),
+		.flt_slots                 = 15u,
+		.rt_slots                  = 15u,
+		.flt_rt_tbl_bytes          = 0x78u,
+		.route_max_idx             = 7u,
+		.sram_zero_start           = 0x280u,
+		.sram_zero_end             = 0x3000u,
+		.v4_flt_hash               = 0x288u,
+		.v4_flt_nhash              = 0x308u,
+		.v6_flt_hash               = 0x388u,
+		.v6_flt_nhash              = 0x408u,
+		.v4_rt_hash                = 0x488u,
+		.v4_rt_nhash               = 0x508u,
+		.v6_rt_hash                = 0x588u,
+		.v6_rt_nhash               = 0x608u,
+		.hdr_off                   = 0x688u,
+		.hdr_size                  = 0x440u,
+		.mdm_hdr_size              = 0x240u,
+		.proc_ctx_off              = 0xad0u,
+		.proc_ctx_size             = 0xac0u,
+		.stats_quota_off           = 0x2500u,
+		.stats_quota_size          = 0x30u,
+		.stats_drop_off            = 0x27b0u,
+		.stats_drop_size           = 0x20u,
+		.modem_mem_off             = 0x27d8u,
+		.modem_mem_size            = 0x800u,
+		.canaries                  = ipa_v4_7_canaries,
+		.ncanaries                 = (uint32_t)(sizeof(ipa_v4_7_canaries) / sizeof(ipa_v4_7_canaries[0])),
+		.qtime_ts_cfg              = 0x00180e8eu,
+		.qtime_pulse_gran          = 0x00000123u,
+		.filt_rout_hash_flush_mask = 0x1111u,
+	},
+};
+
+const struct nami_ipa_data *
+nami_ipa_lookup(uint32_t hw_version)
+{
+	for (unsigned i = 0; i < sizeof(nami_ipa_table) / sizeof(nami_ipa_table[0]); i++) {
+		if (nami_ipa_table[i].hw_version == hw_version) {
+			return &nami_ipa_table[i];
+		}
+	}
+	return NULL;
+}
 
 /* IPA registers */
 #define COMP_HW_VERSION         0x030
@@ -87,7 +171,7 @@ static uint64_t ipa_reg_pa, gsi_base_pa;
 #define QTIME_TIMESTAMP_CFG     0x24c
 #define TIMERS_XO_CLK_DIV_CFG   0x250
 #define TIMERS_PULSE_GRAN_CFG   0x254
-#define EP_BASE(ep)             (0x0800u + 0x70u * (ep))
+#define EP_BASE(ep)             ((ipa_cfg ? ipa_cfg->ep_base : 0x0800u) + (ipa_cfg ? ipa_cfg->ep_stride : 0x70u) * (uint32_t)(ep))
 #define EP_CTRL                 0x00
 #define EP_CFG                  0x08
 #define EP_NAT                  0x0c
@@ -108,12 +192,12 @@ static uint64_t ipa_reg_pa, gsi_base_pa;
 #define GSI_EV_CH_CMD           0x12010u
 #define GSI_HW_PARAM_2          0x12040u
 #define GSI_ERROR_LOG           0x12200u
-#define CH_CTX(ch)              (0x0f000u + (ch) * 0x80u)
-#define CH_QOS(ch)              (0x0f05cu + (ch) * 0x80u)
-#define CH_SCR(ch, i)           (0x0f060u + (ch) * 0x80u + 4u * (i))
-#define CH_DB(ch)               (0x11000u + (ch) * 8u)
-#define EV_CTX(ev)              (0x10000u + (ev) * 0x80u)
-#define EV_DB(ev)               (0x11100u + (ev) * 8u)
+#define CH_CTX(ch)              (0x0f000u + (uint32_t)(ch) * 0x80u)
+#define CH_QOS(ch)              (0x0f05cu + (uint32_t)(ch) * 0x80u)
+#define CH_SCR(ch, i)           (0x0f060u + (uint32_t)(ch) * 0x80u + 4u * (uint32_t)(i))
+#define CH_DB(ch)               (0x11000u + (uint32_t)(ch) * 8u)
+#define EV_CTX(ev)              (0x10000u + (uint32_t)(ev) * 0x80u)
+#define EV_DB(ev)               (0x11100u + (uint32_t)(ev) * 8u)
 
 #define CH_CHTYPE_GPI           2u
 #define CH_DIR                  (1u << 3)
@@ -138,17 +222,6 @@ enum { EV_CMD_ALLOCATE = 0x0 };
 #define EVT_CBCM                0x00
 #define EVT_XFER                0x22
 
-#define CH_MDM_TX               2       /* AP_MODEM_TX, endpoint 2 */
-#define CH_MDM_RX               7       /* AP_MODEM_RX, endpoint 16 */
-#define EV_SHARED               2       /* the one event ring of ch 2 and ch 7 (p2late) */
-#define EP_MDM_TX               2
-#define EP_MDM_RX               16
-#define EP_MODEM_AP_RX          14
-#define EV_CNT                  128u
-#define TX_TRE_CNT              512u
-#define RX_TRE_CNT              256u
-#define TLV_MDM_TX              16u
-#define TLV_MDM_RX              9u
 #define RX_BUFS                 32u
 #define RX_BUF_SZ               8192u
 #define TX_BUFS                 32u
@@ -210,7 +283,7 @@ static int up_req, up_res, up_done, arm_req;
 static vm_offset_t arena_va;
 static uint64_t arena_pa, arena_next;
 
-static struct ring ev[EV_SHARED + 1], ch[CH_MDM_RX + 1];
+static struct ring ev[IPA_MAX_EV], ch[IPA_MAX_CH];
 
 /* QMI */
 static uint16_t txn = 1;
@@ -302,7 +375,8 @@ mmio_refused(const char *what, uint32_t off)
 static uint32_t
 ipa_rd(uint32_t off)
 {
-	if (!ipa_va || off >= IPA_REG_SIZE || (off & 3)) {
+	uint32_t rsz = ipa_cfg ? ipa_cfg->reg_size : IPA_PROBE_REG_SIZE;
+	if (!ipa_va || off >= rsz || (off & 3)) {
 		mmio_refused("ipa", off);
 		return 0xffffffffu;
 	}
@@ -315,7 +389,8 @@ ipa_rd(uint32_t off)
 static void
 ipa_wr(uint32_t off, uint32_t v)
 {
-	if (!ipa_va || off >= IPA_REG_SIZE || (off & 3)) {
+	uint32_t rsz = ipa_cfg ? ipa_cfg->reg_size : 0u;
+	if (!ipa_va || off >= rsz || (off & 3)) {
 		mmio_refused("ipa", off);
 		return;
 	}
@@ -328,7 +403,7 @@ ipa_wr(uint32_t off, uint32_t v)
 static uint32_t
 sh_rd(uint32_t off)
 {
-	if (!sh_va || off + 4 > IPA_SHARED_SIZE || (off & 3)) {
+	if (!sh_va || !ipa_cfg || off + 4 > ipa_cfg->shared_window_size || (off & 3)) {
 		mmio_refused("ipa shared", off);
 		return 0;
 	}
@@ -338,23 +413,23 @@ sh_rd(uint32_t off)
 static void
 sh_wr(uint32_t off, uint32_t v)
 {
-	if (!sh_va || off + 4 > IPA_SHARED_SIZE || (off & 3)) {
+	if (!sh_va || !ipa_cfg || off + 4 > ipa_cfg->shared_window_size || (off & 3)) {
 		mmio_refused("ipa shared", off);
 		return;
 	}
 	*(volatile uint32_t *)(sh_va + off) = v;
 }
 
-/* EE0 only: GSI base + 0xf000 .. 0x12fffc (PA 0x1e13000..0x1e16ffc). The inter-EE block (+0xc000) cannot be reached. */
+/* EE0 only: GSI base + gsi_ee0_lo .. gsi_ee0_hi. The inter-EE block cannot be reached. */
 static uint32_t
 gsi_rd(uint32_t off)
 {
-	if (!gsi_va || off < GSI_EE0_LO || off >= GSI_EE0_HI || (off & 3)) {
+	if (!gsi_va || !ipa_cfg || off < ipa_cfg->gsi_ee0_lo || off >= ipa_cfg->gsi_ee0_hi || (off & 3)) {
 		mmio_refused("gsi", off);
 		return 0xffffffffu;
 	}
 	sweet_mmio_enter("gsi_rd", gsi_base_pa + off);
-	uint32_t v = *(volatile uint32_t *)(gsi_va + (off - GSI_EE0_LO));
+	uint32_t v = *(volatile uint32_t *)(gsi_va + (off - ipa_cfg->gsi_ee0_lo));
 	sweet_mmio_exit();
 	return v;
 }
@@ -362,34 +437,35 @@ gsi_rd(uint32_t off)
 static void
 gsi_wr(uint32_t off, uint32_t v)
 {
-	if (!gsi_va || off < GSI_EE0_LO || off >= GSI_EE0_HI || (off & 3)) {
+	if (!gsi_va || !ipa_cfg || off < ipa_cfg->gsi_ee0_lo || off >= ipa_cfg->gsi_ee0_hi || (off & 3)) {
 		mmio_refused("gsi", off);
 		return;
 	}
 	sweet_mmio_enter("gsi_wr", gsi_base_pa + off);
 	__asm__ volatile ("dsb sy" ::: "memory");      /* ring/TRE memory written before any command or doorbell */
-	*(volatile uint32_t *)(gsi_va + (off - GSI_EE0_LO)) = v;
+	*(volatile uint32_t *)(gsi_va + (off - ipa_cfg->gsi_ee0_lo)) = v;
 	sweet_mmio_exit();
 }
 
-/* the one other-EE register: the modem's EE1 ch 7 state (read only, kern.sweet_ipa_ee1=1, as wland's join wait) */
+/* the one other-EE register: the modem's EE1 RX channel state (read only, nami.net.ipa_ee1=1) */
 static unsigned
 ee1_ch7_state(void)
 {
-	if (!use_ee1) {
+	if (!use_ee1 || !ipa_cfg) {
 		return 0;
 	}
+	uint32_t ee1_off = ipa_cfg->gsi_ee1_ch_base + ipa_cfg->ch_mdm_rx * ipa_cfg->gsi_ch_stride;
 	if (!ee1_va) {
 		if (gsi_base_pa == 0 && !nami_soc_pa(NAMI_PA_IPA_GSI, &gsi_base_pa)) {
 			return 0;
 		}
-		ee1_va = ml_io_map((vm_offset_t)(gsi_base_pa + (GSI_EE1_CH7_CTX0 & ~0xfffu)), 0x1000);
+		ee1_va = ml_io_map((vm_offset_t)(gsi_base_pa + (ee1_off & ~0xfffu)), 0x1000);
 		if (!ee1_va) {
 			return 0;
 		}
 	}
-	sweet_mmio_enter("gsi_ee1", gsi_base_pa + GSI_EE1_CH7_CTX0);
-	uint32_t v = *(volatile uint32_t *)(ee1_va + (GSI_EE1_CH7_CTX0 & 0xfffu));
+	sweet_mmio_enter("gsi_ee1", gsi_base_pa + ee1_off);
+	uint32_t v = *(volatile uint32_t *)(ee1_va + (ee1_off & 0xfffu));
 	sweet_mmio_exit();
 	return (v >> CH_STATE_SHIFT) & 0xf;
 }
@@ -682,7 +758,10 @@ gsi_irq_attach(void)
 static bool
 ev_waiting(void)
 {
-	struct ring *r = &ev[EV_SHARED];
+	if (!ipa_cfg) {
+		return false;
+	}
+	struct ring *r = &ev[ipa_cfg->ev_shared];
 	uint64_t at = r->pa + (uint64_t)(r->rp % r->cnt) * RING_ELEM;
 	dma_sync(at, RING_ELEM);
 	const uint8_t *b = (const uint8_t *)dva(at);
@@ -698,13 +777,13 @@ bool sweet_ipa_syssleep_enter(void);
 bool
 sweet_ipa_syssleep_enter(void)
 {
-	if (dp_stage != 2 || !gsi_spi_ok) {
+	if (dp_stage != 2 || !gsi_spi_ok || !ipa_cfg) {
 		return false;
 	}
 	keep_slept = true;
 	gsi_slp_type = gsi_rd(GSI_TYPE_IRQ_MSK);
-	gsi_wr(GSI_IEOB_IRQ_CLR, 1u << EV_SHARED);
-	gsi_wr(GSI_IEOB_IRQ_MSK, 1u << EV_SHARED);
+	gsi_wr(GSI_IEOB_IRQ_CLR, 1u << ipa_cfg->ev_shared);
+	gsi_wr(GSI_IEOB_IRQ_MSK, 1u << ipa_cfg->ev_shared);
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type | 1u << 3);       /* IEOB */
 	(void)gsi_rd(GSI_TYPE_IRQ_MSK);
 	gsi_slp_armed = true;
@@ -716,7 +795,7 @@ void sweet_ipa_syssleep_exit(void);
 void
 sweet_ipa_syssleep_exit(void)
 {
-	if (!gsi_slp_armed) {
+	if (!gsi_slp_armed || !ipa_cfg) {
 		return;
 	}
 	gsi_slp_armed = false;
@@ -725,7 +804,7 @@ sweet_ipa_syssleep_exit(void)
 	}
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type);
 	gsi_wr(GSI_IEOB_IRQ_MSK, 0);
-	gsi_wr(GSI_IEOB_IRQ_CLR, 1u << EV_SHARED);
+	gsi_wr(GSI_IEOB_IRQ_CLR, 1u << ipa_cfg->ev_shared);
 	sweet_spi_mask(gsi_intid, true);
 }
 
@@ -739,7 +818,7 @@ gsi_check(void)
 		SAY("gsi: not enabled: not touching it\n");
 		return -1;
 	}
-	if (nch <= CH_MDM_RX || nev <= 3) {
+	if (!ipa_cfg || nch <= ipa_cfg->ch_mdm_rx || nev <= ipa_cfg->ev_shared) {
 		SAY("gsi: EE0 has too few rings\n");
 		return -1;
 	}
@@ -789,11 +868,11 @@ static void
 ep_program(int ep)
 {
 	uint32_t b = EP_BASE(ep), cfg, hdr, ext, mmask = 0, st = 0;
-	if (ep == EP_MDM_TX) {
+	if ((uint32_t)ep == ipa_cfg->ep_mdm_tx) {
 		cfg = 1u << 1 | 1u << 3;                /* csum offload inline, csum header at word 1 */
 		hdr = 8 | 1u << 6;                      /* header 8 (QMAP + v5 csum), metadata valid at offset 0 */
 		ext = 1;                                /* big endian */
-		st = 1u | (uint32_t)EP_MODEM_AP_RX << 1;
+		st = 1u | ipa_cfg->ep_modem_ap_rx << 1;
 		ipa_wr(b + EP_CFG, cfg);
 		ipa_wr(b + EP_NAT, 0);
 		ipa_wr(b + EP_HDR, hdr);
@@ -823,9 +902,7 @@ ep_program(int ep)
 	    (rh != hdr || re != ext || rs != st) ? "  <- READBACK DIFFERS" : "");
 }
 
-/* ---- ipa_meminit + ipatbl=1 (wland ipa.c) ---- */
-
-#define FLT_EP_BITMAP           ((1u << 2 | 1u << 5 | 1u << 8) << 1)
+/* ---- ipa_meminit + ipatbl=1 (version-table driven via struct nami_ipa_data) ---- */
 
 static int
 hw_up(void)
@@ -835,21 +912,48 @@ hw_up(void)
 		SAY("hw: missing ipa_reg/ipa_gsi board address, skipping\n");
 		return -1;
 	}
-	ipa_va = ml_io_map((vm_offset_t)ipa_reg_pa, IPA_REG_SIZE);
-	sh_va = ml_io_map((vm_offset_t)(ipa_reg_pa + IPA_SHARED_OFF), 0x5000);
-	gsi_va = ml_io_map((vm_offset_t)(gsi_base_pa + GSI_EE0_LO), GSI_EE0_HI - GSI_EE0_LO);
-	if (!ipa_va || !sh_va || !gsi_va) {
-		SAY("hw: cannot map the IPA/GSI windows\n");
+	ipa_va = ml_io_map((vm_offset_t)ipa_reg_pa, IPA_PROBE_REG_SIZE);
+	if (!ipa_va) {
+		SAY("hw: cannot map IPA register window\n");
 		return -1;
 	}
 	uint32_t v = ipa_rd(COMP_HW_VERSION);
-	if (v != 0x40070000u) {
-		SAY("hw: COMP_HW_VERSION %#010x, not 0x40070000 (IP0 not voted?): nothing done\n", v);
+	uint32_t test_ver = 0;
+	if (PE_parse_boot_argn("nami_ipa_test_ver", &test_ver, sizeof(test_ver)) && test_ver != 0) {
+		SAY("hw: synthetic test override COMP_HW_VERSION %#010x -> %#010x\n", v, test_ver);
+		v = test_ver;
+	}
+	ipa_hw_ver_probed = v;
+	const struct nami_ipa_data *d = nami_ipa_lookup(v);
+	if (d == NULL) {
+		SAY("hw: unsupported IPA COMP_HW_VERSION %#010x; declining to start mobile data (no IPA/GSI registers written)\n", v);
+		return -1;
+	}
+	if (d->ev_shared >= IPA_MAX_EV || d->ch_mdm_tx >= IPA_MAX_CH || d->ch_mdm_rx >= IPA_MAX_CH) {
+		SAY("hw: IPA %s channel/event index exceeds static bounds\n", d->ver_name);
+		return -1;
+	}
+	ipa_cfg = d;
+
+	/* Optional FDT override for ipa-shared MMIO base (upstream Linux DT puts it in reg-names). */
+	uint64_t sh_pa = ipa_reg_pa + d->shared_off;
+	if (nami_fdt_available()) {
+		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,ipa");
+		uint64_t fdt_sh = 0;
+		if (n != NAMI_FDT_NODE_INVALID && nami_fdt_get_reg_by_name(n, "ipa-shared", &fdt_sh, NULL) && fdt_sh != 0) {
+			sh_pa = fdt_sh;
+		}
+	}
+	sh_va = ml_io_map((vm_offset_t)sh_pa, d->shared_map_size);
+	gsi_va = ml_io_map((vm_offset_t)(gsi_base_pa + d->gsi_ee0_lo), d->gsi_ee0_hi - d->gsi_ee0_lo);
+	if (!sh_va || !gsi_va) {
+		SAY("hw: cannot map IPA shared/GSI windows\n");
 		return -1;
 	}
 	uint32_t sm = ipa_rd(SHARED_MEM_SIZE), size = 8 * (sm & 0xffff), base = 8 * (sm >> 16);
-	if (size != 0x3000 || base != 0) {
-		SAY("hw: local memory base %#x size %#x: not the proven layout (base 0, size 0x3000): nothing done\n", base, size);
+	if (size != d->smem_expect_size || base != d->smem_expect_base) {
+		SAY("hw: IPA %s local memory base %#x size %#x != expected (%#x, %#x): declining\n",
+		    d->ver_name, base, size, d->smem_expect_base, d->smem_expect_size);
 		return -1;
 	}
 	if (!arena_init()) {
@@ -859,38 +963,38 @@ hw_up(void)
 	if (!zero_rule) {
 		return -1;
 	}
-	for (uint32_t o = 0x280; o < 0x3000; o += 4) {
+	for (uint32_t o = d->sram_zero_start; o < d->sram_zero_end; o += 4) {
 		sh_wr(o, 0);
 	}
-	static const uint32_t can[] = { 0x280, 0x284, 0x300, 0x304, 0x380, 0x384, 0x400, 0x404, 0x480, 0x484, 0x500, 0x504,
-		                        0x580, 0x584, 0x600, 0x604, 0x680, 0x684, 0xac8, 0xacc, 0x1790, 0x24f0, 0x27d0, 0x27d4,
-		                        0x2ffc };
-	for (unsigned i = 0; i < sizeof(can) / sizeof(can[0]); i++) {
-		sh_wr(can[i], 0xdeadbeefu);
+	for (uint32_t i = 0; i < d->ncanaries; i++) {
+		sh_wr(d->canaries[i], 0xdeadbeefu);
 	}
 	uint32_t was = ipa_rd(LOCAL_PKT_PROC_CNTXT);
-	ipa_wr(LOCAL_PKT_PROC_CNTXT, base + 0xad0);
-	/* ipatbl=1: filter bitmap ep2/5/8 in slot 0, every other filter and route slot -> the zero rule (64-bit slots) */
-	static const uint32_t flt[] = { 0x288, 0x308, 0x388, 0x408 }, rt[] = { 0x488, 0x508, 0x588, 0x608 };
+	ipa_wr(LOCAL_PKT_PROC_CNTXT, base + d->proc_ctx_off);
+	/* ipatbl=1: filter bitmap in slot 0, every other filter and route slot -> the zero rule (64-bit slots) */
+	const uint32_t flt[4] = { d->v4_flt_hash, d->v4_flt_nhash, d->v6_flt_hash, d->v6_flt_nhash };
+	const uint32_t rt[4]  = { d->v4_rt_hash,  d->v4_rt_nhash,  d->v6_rt_hash,  d->v6_rt_nhash };
 	for (unsigned t = 0; t < 4; t++) {
-		sh_wr(flt[t], FLT_EP_BITMAP);
+		sh_wr(flt[t], d->flt_ep_bitmap);
 		sh_wr(flt[t] + 4, 0);
-		for (unsigned i = 1; i < 15; i++) {
+		for (uint32_t i = 1; i < d->flt_slots; i++) {
 			sh_wr(flt[t] + 8 * i, (uint32_t)zero_rule);
 			sh_wr(flt[t] + 8 * i + 4, (uint32_t)(zero_rule >> 32));
 		}
-		for (unsigned i = 0; i < 15; i++) {
+		for (uint32_t i = 0; i < d->rt_slots; i++) {
 			sh_wr(rt[t] + 8 * i, (uint32_t)zero_rule);
 			sh_wr(rt[t] + 8 * i + 4, (uint32_t)(zero_rule >> 32));
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	SAY("hw up: IPA v4.7, local memory zeroed 0x280..0x3000, 25 canaries, LOCAL_PKT_PROC_CNTXT %#x (was %#x), "
-	    "filter bitmap %#x, all filter/route slots -> zero rule %#llx\n", base + 0xad0, was, FLT_EP_BITMAP, zero_rule);
+	SAY("hw up: IPA %s (%#010x), local memory zeroed %#x..%#x, %u canaries, LOCAL_PKT_PROC_CNTXT %#x (was %#x), "
+	    "filter bitmap %#x, all filter/route slots -> zero rule %#llx\n",
+	    d->ver_name, d->hw_version, d->sram_zero_start, d->sram_zero_end, d->ncanaries,
+	    base + d->proc_ctx_off, was, d->flt_ep_bitmap, zero_rule);
 	if (ipa_qtime_en) {
 		uint32_t xo_was = ipa_rd(TIMERS_XO_CLK_DIV_CFG);
-		ipa_wr(QTIME_TIMESTAMP_CFG, 0x00180e8eu);
-		ipa_wr(TIMERS_PULSE_GRAN_CFG, 0x00000123u);
+		ipa_wr(QTIME_TIMESTAMP_CFG, d->qtime_ts_cfg);
+		ipa_wr(TIMERS_PULSE_GRAN_CFG, d->qtime_pulse_gran);
 		if (xo_was & (1u << 31)) {
 			ipa_wr(TIMERS_XO_CLK_DIV_CFG, xo_was & ~(1u << 31));
 		}
@@ -907,7 +1011,7 @@ hw_up(void)
 static void
 post_immd(uint64_t payload, uint16_t op)
 {
-	struct ring *r = &ch[CH_MDM_TX];
+	struct ring *r = &ch[ipa_cfg->ch_mdm_tx];
 	struct gsi_tre t = { payload, op, 0, TRE_IMMD_CMD | TRE_IEOT };
 	dma_wr(r->pa + (uint64_t)(r->wp % r->cnt) * RING_ELEM, &t, sizeof(t));
 	r->wp++;
@@ -916,32 +1020,42 @@ post_immd(uint64_t payload, uint16_t op)
 static int
 p2early(void)
 {
-	SAY("p2early: before INIT_DRIVER: ev2 + ch2 + table/header init\n");
-	p2_irq_setup();
-	if (ev_alloc_program(EV_SHARED, EV_CNT) || ch_alloc_program(CH_MDM_TX, EV_SHARED, TX_TRE_CNT, 1, TLV_MDM_TX)) {
+	const struct nami_ipa_data *d = ipa_cfg;
+	if (!d) {
 		return -1;
 	}
-	ep_program(EP_MDM_TX);
-	if (ch_start(CH_MDM_TX)) {
+	SAY("p2early: before INIT_DRIVER: ev%u + ch%u + table/header init (IPA %s)\n",
+	    d->ev_shared, d->ch_mdm_tx, d->ver_name);
+	p2_irq_setup();
+	if (ev_alloc_program((int)d->ev_shared, d->ev_cnt) ||
+	    ch_alloc_program((int)d->ch_mdm_tx, (int)d->ev_shared, d->tx_tre_cnt, 1, d->tlv_mdm_tx)) {
+		return -1;
+	}
+	ep_program((int)d->ep_mdm_tx);
+	if (ch_start((int)d->ch_mdm_tx)) {
 		return -1;
 	}
 	uint64_t blk = dma_alloc(4096, 4096), hb = dma_alloc(4096, 4096);
 	if (!blk || !hb) {
 		return -1;
 	}
-	/* HDR_INIT_LOCAL (9): the header table 0x688 + 0x440, image = the current local memory */
-	for (uint32_t o = 0; o < 0x440; o += 4) {
-		uint32_t w = sh_rd(0x688 + o);
+	/* HDR_INIT_LOCAL (9): header table from descriptor */
+	for (uint32_t o = 0; o < d->hdr_size; o += 4) {
+		uint32_t w = sh_rd(d->hdr_off + o);
 		memcpy(dva(hb) + o, &w, 4);
 	}
-	dma_sync(hb, 0x440);
-	uint64_t pay[3] = { hb, (uint64_t)(0x440u | 0x688u << 12), 0 };
+	dma_sync(hb, d->hdr_size);
+	uint64_t pay[3] = { hb, (uint64_t)(d->hdr_size | (d->hdr_off << 12)), 0 };
 	dma_wr(blk + 0xf00, pay, 16);
 	post_immd(blk + 0xf00, 9);
 	/* IP_V4/V6_FILTER_INIT (3/4), IP_V4/V6_ROUTING_INIT (7/8): images = the current SRAM tables */
-	static const struct { uint16_t op, h, n; } t[4] = { { 3, 0x288, 0x308 }, { 4, 0x388, 0x408 }, { 7, 0x488, 0x508 },
-		                                            { 8, 0x588, 0x608 } };
-	const uint32_t sz = 0x78;
+	const struct { uint16_t op; uint32_t h, n; } t[4] = {
+		{ 3, d->v4_flt_hash, d->v4_flt_nhash },
+		{ 4, d->v6_flt_hash, d->v6_flt_nhash },
+		{ 7, d->v4_rt_hash,  d->v4_rt_nhash },
+		{ 8, d->v6_rt_hash,  d->v6_rt_nhash },
+	};
+	const uint32_t sz = d->flt_rt_tbl_bytes;
 	for (int i = 0; i < 4; i++) {
 		uint64_t hi = blk + 0x100u * i, ni = hi + 0x80, pl = blk + 0x800 + 0x20u * i;
 		for (uint32_t o = 0; o < sz; o += 4) {
@@ -956,14 +1070,14 @@ p2early(void)
 		dma_wr(pl, pay, sizeof(pay));
 		post_immd(pl, t[i].op);
 	}
-	ch_doorbell(CH_MDM_TX);
+	ch_doorbell((int)d->ch_mdm_tx);
 	sleep_ms(50);
-	ipa_wr(FILT_ROUT_HASH_FLUSH, 0x1111);
+	ipa_wr(FILT_ROUT_HASH_FLUSH, d->filt_rout_hash_flush_mask);
 	unsigned n = 0;
 	uint64_t t0 = sbb_ms();
 	while (n < 5 && sbb_ms() - t0 < 1000) {
 		struct gsi_evt e;
-		if (ev_read(EV_SHARED, &e) == 1) {
+		if (ev_read((int)d->ev_shared, &e) == 1) {
 			n++;
 			SAY("p2early: completion %u type %02x code %02x ch %u\n", n, e.type, e.code, e.chid);
 		} else {
@@ -1112,32 +1226,36 @@ announce(void)
 	SAY("qmi: serving service 0x31 instance 1 at 1:%x%s\n", SWEET_IPA_SRV_PORT, e ? " (link send failed)" : "");
 }
 
-/* INIT_DRIVER: ipa_4_7_mem_part (redbull), smem base 0, field order as downstream (wland ipaqmi_encode_init_driver) */
+/* INIT_DRIVER: SRAM partition map from struct nami_ipa_data */
 static int
 send_init_driver(void)
 {
+	const struct nami_ipa_data *d = ipa_cfg;
+	if (!d) {
+		return EINVAL;
+	}
 	struct qb q;
 	drv_txn = next_txn();
 	q_start(&q, QMI_REQ, drv_txn, MSG_INIT_DRIVER);
-	q_u32(&q, 0x10, 3);                             /* platform MSM_ANDROID */
-	q_pair(&q, 0x11, 0x0688, 0x0688 + 0x0240 - 1);  /* modem header table */
-	q_pair(&q, 0x12, 0x0508, 7);                    /* v4 route nhash, max index */
-	q_pair(&q, 0x13, 0x0608, 7);
-	q_u32(&q, 0x14, 0x0308);                        /* v4 filter nhash */
-	q_u32(&q, 0x15, 0x0408);
-	q_pair(&q, 0x16, 0x27d8, 0x0800);               /* modem memory */
-	q_u32(&q, 0x17, 16);                            /* ctrl_comm_dest_end_pt: APPS_WAN_CONS ep 16 */
-	q_pair(&q, 0x19, 0x0ad0, 0x0ad0 + 0x0ac0 - 1);  /* modem hdr proc ctx */
-	q_pair(&q, 0x1b, 0x0488, 7);
-	q_pair(&q, 0x1c, 0x0588, 7);
-	q_u32(&q, 0x1d, 0x0288);
-	q_u32(&q, 0x1e, 0x0388);
-	q_u32(&q, 0x1f, 0x2500);                        /* hw stats quota */
-	q_u32(&q, 0x20, 0x30);
-	q_u32(&q, 0x21, 0x27b0);                        /* drop stats */
-	q_u32(&q, 0x22, 0x20);
-	SAY("qmi: > INIT_DRIVER txn %u to %u:%x (%u bytes, ipa_4_7_mem_part, smem base 0)\n", drv_txn, m_node, m_port,
-	    q.n);
+	q_u32(&q, 0x10, 3);                                                       /* platform MSM_ANDROID */
+	q_pair(&q, 0x11, d->hdr_off, d->hdr_off + d->mdm_hdr_size - 1);           /* modem header table */
+	q_pair(&q, 0x12, d->v4_rt_nhash, d->route_max_idx);                       /* v4 route nhash, max index */
+	q_pair(&q, 0x13, d->v6_rt_nhash, d->route_max_idx);
+	q_u32(&q, 0x14, d->v4_flt_nhash);                                         /* v4 filter nhash */
+	q_u32(&q, 0x15, d->v6_flt_nhash);
+	q_pair(&q, 0x16, d->modem_mem_off, d->modem_mem_size);                    /* modem memory */
+	q_u32(&q, 0x17, d->ep_mdm_rx);                                            /* ctrl_comm_dest_end_pt: APPS_WAN_CONS */
+	q_pair(&q, 0x19, d->proc_ctx_off, d->proc_ctx_off + d->proc_ctx_size - 1);/* modem hdr proc ctx */
+	q_pair(&q, 0x1b, d->v4_rt_hash, d->route_max_idx);
+	q_pair(&q, 0x1c, d->v6_rt_hash, d->route_max_idx);
+	q_u32(&q, 0x1d, d->v4_flt_hash);
+	q_u32(&q, 0x1e, d->v6_flt_hash);
+	q_u32(&q, 0x1f, d->stats_quota_off);                                      /* hw stats quota */
+	q_u32(&q, 0x20, d->stats_quota_size);
+	q_u32(&q, 0x21, d->stats_drop_off);                                       /* drop stats */
+	q_u32(&q, 0x22, d->stats_drop_size);
+	SAY("qmi: > INIT_DRIVER txn %u to %u:%x (%u bytes, IPA %s, smem base %#x)\n", drv_txn, m_node, m_port,
+	    q.n, d->ver_name, d->smem_expect_base);
 	return q_send(SWEET_IPA_CLI_PORT, m_node, m_port, &q);
 }
 
@@ -1187,12 +1305,13 @@ on_install_filter(const struct qpkt *p, uint16_t t)
 		uint8_t st[2] = { 0, 0 }, empty = 0;
 		notif_txn = next_txn();
 		q_start(&q, QMI_REQ, notif_txn, MSG_FILTER_INSTALLED_NOTIF);
-		q_u32(&q, 0x01, 2);
+		q_u32(&q, 0x01, ipa_cfg ? ipa_cfg->ep_mdm_tx : 2u);
 		q_tlv(&q, 0x02, st, 2);
 		q_tlv(&q, 0x03, &empty, 1);
 		q_tlv(&q, 0x17, ids, (uint16_t)(1 + 4 * k));
 		int e = q_send(SWEET_IPA_CLI_PORT, m_node, m_port, &q);
-		SAY("qmi: > FILTER_INSTALLED_NOTIF txn %u: source pipe 2, %u rule ids%s\n", notif_txn, k, e ? " (send failed)" : "");
+		SAY("qmi: > FILTER_INSTALLED_NOTIF txn %u: source pipe %u, %u rule ids%s\n",
+		    notif_txn, ipa_cfg ? ipa_cfg->ep_mdm_tx : 2u, k, e ? " (send failed)" : "");
 	}
 }
 
@@ -1299,14 +1418,15 @@ send_dpm_open(uint32_t node, uint32_t port)
 {
 	struct qb q;
 	uint8_t pl[1 + 16];
-	uint32_t v[4] = { 4, 1, EP_MDM_TX, EP_MDM_RX };        /* embedded, iface 1, modem rx = our tx ep 2, modem tx = ep 16 */
+	uint32_t v[4] = { 4, 1, ipa_cfg->ep_mdm_tx, ipa_cfg->ep_mdm_rx }; /* embedded, iface 1, modem rx = tx ep, modem tx = rx ep */
 	pl[0] = 1;
 	memcpy(pl + 1, v, 16);
 	dpm_txn = next_txn();
 	dpm_res = 0;
 	q_start(&q, QMI_REQ, dpm_txn, MSG_DPM_OPEN_PORT);
 	q_tlv(&q, 0x11, pl, sizeof(pl));
-	SAY("dpm: > Open Port txn %u to %u:%x: {ep type 4, iface 1, rx ep 2, tx ep 16}\n", dpm_txn, node, port);
+	SAY("dpm: > Open Port txn %u to %u:%x: {ep type 4, iface 1, rx ep %u, tx ep %u}\n",
+	    dpm_txn, node, port, ipa_cfg->ep_mdm_tx, ipa_cfg->ep_mdm_rx);
 	return q_send(SWEET_IPA_CLI_PORT, node, port, &q);
 }
 
@@ -1321,7 +1441,7 @@ links(int up)
 	SAY("pdp_ip0..%u link %s\n", SWEET_PDP_NUNITS - 1, up ? "up" : "down");
 }
 
-/* wland ipagsi_start (gsi_check, ERROR_LOG) + p2_setup with p2route=16, p2early reused ev2/ch2 */
+/* wland ipagsi_start (gsi_check, ERROR_LOG) + p2_setup, p2early reused ev/ch */
 static int
 dp_arm(const char *why)
 {
@@ -1332,21 +1452,22 @@ dp_arm(const char *why)
 	gsi_wr(GSI_ERROR_LOG, 0);
 	uint32_t r = ipa_rd(ROUTE);
 	SAY("dp: IPA ROUTE reg %08x (def pipe %u frag pipe %u)\n", r, (r >> 1) & 31, (r >> 17) & 31);
-	ipa_wr(ROUTE, 16u << 1 | 16u << 17 | 1u << 24);
-	SAY("dp: p2route=16: ROUTE -> %08x\n", ipa_rd(ROUTE));
-	ep_program(EP_MDM_TX);
+	ipa_wr(ROUTE, (ipa_cfg->ep_mdm_rx << 1) | (ipa_cfg->ep_mdm_rx << 17) | (1u << 24));
+	SAY("dp: p2route=%u: ROUTE -> %08x\n", ipa_cfg->ep_mdm_rx, ipa_rd(ROUTE));
+	ep_program((int)ipa_cfg->ep_mdm_tx);
 	dp_t0 = sbb_ms();
 	ee1_seen = 0;
 	dp_stage = 1;
-	SAY("dp: tx ch up (p2early ev2 + ch2 reused); join in %u s%s\n", join_soon && join_s > 2 ? 2 : join_s,
-	    use_ee1 ? " or when the modem's EE1 ch 7 has been started for 5 s" : "");
+	SAY("dp: tx ch up (p2early ev%u + ch%u reused); join in %u s%s\n",
+	    ipa_cfg->ev_shared, ipa_cfg->ch_mdm_tx, join_soon && join_s > 2 ? 2 : join_s,
+	    use_ee1 ? " or when the modem's EE1 RX ch has been started for 5 s" : "");
 	return 0;
 }
 
 static int
 rx_post(uint32_t idx)
 {
-	ch_post(CH_MDM_RX, rx_buf_pa + (uint64_t)idx * RX_BUF_SZ, (uint16_t)RX_BUF_SZ, TRE_XFER | TRE_IEOT);
+	ch_post((int)ipa_cfg->ch_mdm_rx, rx_buf_pa + (uint64_t)idx * RX_BUF_SZ, (uint16_t)RX_BUF_SZ, TRE_XFER | TRE_IEOT);
 	return 0;
 }
 
@@ -1359,14 +1480,16 @@ dp_join(const char *why)
 	if (!rx_buf_pa || !tx_buf_pa) {
 		return -1;
 	}
-	if (ch_alloc_program(CH_MDM_RX, EV_SHARED, RX_TRE_CNT, 0, TLV_MDM_RX)) {
+	if (ch_alloc_program((int)ipa_cfg->ch_mdm_rx, (int)ipa_cfg->ev_shared, ipa_cfg->rx_tre_cnt, 0, ipa_cfg->tlv_mdm_rx)) {
 		return -1;
 	}
-	ep_program(EP_MDM_RX);
-	if (ch_start(CH_MDM_RX)) {
+	ep_program((int)ipa_cfg->ep_mdm_rx);
+	if (ch_start((int)ipa_cfg->ch_mdm_rx)) {
 		return -1;
 	}
-	for (int ep = EP_MDM_TX; ep <= EP_MDM_RX; ep += EP_MDM_RX - EP_MDM_TX) {      /* read only, as ipagsi_endpoints */
+	const uint32_t eps[2] = { ipa_cfg->ep_mdm_tx, ipa_cfg->ep_mdm_rx };
+	for (unsigned k = 0; k < 2; k++) {
+		int ep = (int)eps[k];
 		uint32_t c = ipa_rd(EP_BASE(ep) + EP_CTRL);
 		SAY("dp: ep%d ctrl %08x cfg %08x hdr %08x aggr %08x seq %08x status %08x%s\n", ep, c, ipa_rd(EP_BASE(ep) + EP_CFG),
 		    ipa_rd(EP_BASE(ep) + EP_HDR), ipa_rd(EP_BASE(ep) + EP_AGGR), ipa_rd(EP_BASE(ep) + EP_SEQ),
@@ -1375,11 +1498,12 @@ dp_join(const char *why)
 	for (uint32_t i = 0; i < RX_BUFS; i++) {
 		rx_post(i);
 	}
-	ch_doorbell(CH_MDM_RX);
+	ch_doorbell((int)ipa_cfg->ch_mdm_rx);
 	rx_done = tx_wp = tx_done = 0;
 	gsi_irq_attach();               /* PWR-22 */
 	dp_stage = 2;
-	SAY("dp: up: %u rx buffers (%u bytes) posted, ch 2 + ch 7 on evt ring 2\n", RX_BUFS, RX_BUF_SZ);
+	SAY("dp: up: %u rx buffers (%u bytes) posted, ch %u + ch %u on evt ring %u\n",
+	    RX_BUFS, RX_BUF_SZ, ipa_cfg->ch_mdm_tx, ipa_cfg->ch_mdm_rx, ipa_cfg->ev_shared);
 	return 0;
 }
 
@@ -1481,18 +1605,18 @@ rx_event(const struct gsi_evt *e)
 	} else if (e->len) {
 		dma_sync(pa, e->len);
 		const uint8_t *b = dva(pa);
-		if (e->len == 32 && b[0] == 0x01 && (b[6] & 0x1f) == EP_MDM_TX) {
-			sx.status_msgs++;               /* an ep2 status message, not a QMAP frame */
+		if (e->len == 32 && b[0] == 0x01 && (b[6] & 0x1f) == ipa_cfg->ep_mdm_tx) {
+			sx.status_msgs++;               /* TX ep status message, not a QMAP frame */
 		} else {
 			qmap_deagg(b, e->len);
 		}
 		last_traffic = sbb_ms();
 	}
 	rx_post(idx);
-	ch_doorbell(CH_MDM_RX);
+	ch_doorbell((int)ipa_cfg->ch_mdm_rx);
 }
 
-/* one IPv4/IPv6 packet (already in a TX buffer behind room for the 8-byte header) to ch 2 as QMAP v5 + csum header */
+/* one IPv4/IPv6 packet (already in a TX buffer behind room for the 8-byte header) to TX ch as QMAP v5 + csum header */
 static void
 tx_post_frame(uint32_t idx, uint8_t mux, uint32_t len)
 {
@@ -1505,9 +1629,9 @@ tx_post_frame(uint32_t idx, uint8_t mux, uint32_t len)
 	f[4] = 2u << 1;                         /* CSUM_OFFLOAD header type, no checksum asked */
 	f[5] = f[6] = f[7] = 0;
 	dma_sync(pa, len + QMAP_HDR + QMAP5_CSUM_HDR);
-	ch_post(CH_MDM_TX, pa, (uint16_t)(len + QMAP_HDR + QMAP5_CSUM_HDR), TRE_XFER | TRE_IEOT);
+	ch_post((int)ipa_cfg->ch_mdm_tx, pa, (uint16_t)(len + QMAP_HDR + QMAP5_CSUM_HDR), TRE_XFER | TRE_IEOT);
 	tx_wp++;
-	ch_doorbell(CH_MDM_TX);
+	ch_doorbell((int)ipa_cfg->ch_mdm_tx);
 	sx.tx_pkts++;
 	sx.tx_bytes += len;
 	last_traffic = sbb_ms();
@@ -1605,7 +1729,7 @@ keep_poll(uint64_t now)
 	uint16_t s = (uint16_t)(0x4000 + (seq++ & 0x3fff));
 	l4[6] = (uint8_t)(s >> 8);
 	l4[7] = (uint8_t)s;
-	memcpy(l4 + 8, "redfin-ipaprobe-echo-request...", 31);
+	memcpy(l4 + 8, "namios-ipaprobe-echo-request...", 31);
 	uint16_t c = csum16(l4, pl);
 	l4[2] = (uint8_t)(c >> 8);
 	l4[3] = (uint8_t)c;
@@ -1635,14 +1759,14 @@ dp_poll(uint64_t now)
 	unsigned k = 0;
 	const bool slp = slp_seen;
 	const uint32_t rx0 = sx.rx_evts, kr0 = sx.keep_replies;
-	while (k++ < 256 && ev_read(EV_SHARED, &e) == 1) {
-		if (e.chid == CH_MDM_TX) {
+	while (k++ < 256 && ev_read((int)ipa_cfg->ev_shared, &e) == 1) {
+		if (e.chid == ipa_cfg->ch_mdm_tx) {
 			tx_done++;
 			sx.tx_evts++;
 			if (last_ul_ms && now - last_ul_ms < 2000) {
 				last_traffic = now;
 			}
-		} else if (e.chid == CH_MDM_RX) {
+		} else if (e.chid == ipa_cfg->ch_mdm_rx) {
 			rx_event(&e);
 		} else {
 			sx.unk_evts++;
@@ -2302,6 +2426,8 @@ SYSCTL_PROC(_nami_net, OID_AUTO, ipa_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
     "redfin 1076: kernel IPA data path state and counters");
 SYSCTL_INT(_nami_net, OID_AUTO, ipa_qtime, CTLFLAG_RW | CTLFLAG_LOCKED, &ipa_qtime_en, 0,
     "redfin 1430: 1 (default) = run downstream ipa_cfg_qtime() at IPA hw init so WDS Stop Network / airplane LPM survive (boot-arg sweetipaqtime=0 disables)");
+SYSCTL_UINT(_nami_net, OID_AUTO, ipa_hw_ver, CTLFLAG_RD | CTLFLAG_LOCKED, &ipa_hw_ver_probed, 0,
+    "SYS-15: probed IPA COMP_HW_VERSION register value");
 
 #include "nami_sleep.h"
 #include "nami_startup.h"

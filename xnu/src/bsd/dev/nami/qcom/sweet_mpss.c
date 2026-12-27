@@ -53,9 +53,10 @@ extern lck_mtx_t redwood_aop_mailbox_lock;
 #define MPSS_OFF_FLAG           "/private/var/local/mpss.off"
 
 #include <pexpert/arm64/nami_board.h>
-#define PAS_MODEM               4u
-#define PAS_IPA                 15u
-#define IPA_FW_SIZE             0x10000ULL
+#include "nami_fdt.h"
+#define PAS_MODEM_DEF           4u
+#define PAS_IPA_DEF             15u
+#define IPA_FW_SIZE_DEF         0x10000ULL
 
 #define IPA_COMP_HW_VERSION     0x030u
 /* IPA AP / uC stream IDs loaded from NAMI_STREAM_IPA_AP / NAMI_STREAM_IPA_UC */
@@ -66,11 +67,172 @@ extern lck_mtx_t redwood_aop_mailbox_lock;
 #define CB_SCTLR                0x000000e0u
 
 #define DB_AOSS                 ((0u << 16) | 0u)
-#define DB_MODEM_SMP2P          ((2u << 16) | 2u)
+#define DB_MODEM_SMP2P_DEF      ((2u << 16) | 2u)
 
-#define SMP2P_OUT               428u
-#define SMP2P_IN                435u
+#define SMP2P_OUT_DEF           428u
+#define SMP2P_IN_DEF            435u
 #define SMP2P_MAGIC             0x504d5324u
+
+static struct {
+	bool     probed;
+	uint32_t pas_modem;
+	uint32_t pas_ipa;
+	uint32_t smp2p_in;
+	uint32_t smp2p_out;
+	uint32_t local_pid;
+	uint32_t remote_pid;
+	uint32_t db_smp2p;
+	uint64_t fdt_mpss_pa;
+	uint64_t fdt_mpss_size;
+	uint64_t fdt_ipa_fw_pa;
+	uint64_t fdt_ipa_fw_size;
+	char     modem_fw[32];
+	char     ipa_fw[32];
+	char     res_cx[24];
+	char     res_mss[24];
+} mpss_cfg = {
+	.pas_modem       = PAS_MODEM_DEF,
+	.pas_ipa         = PAS_IPA_DEF,
+	.smp2p_in        = SMP2P_IN_DEF,
+	.smp2p_out       = SMP2P_OUT_DEF,
+	.local_pid       = 0u,
+	.remote_pid      = 1u,
+	.db_smp2p        = DB_MODEM_SMP2P_DEF,
+	.fdt_ipa_fw_size = IPA_FW_SIZE_DEF,
+	.modem_fw        = "modem",
+	.ipa_fw          = "ipa_fws",
+	.res_cx          = "cx.lvl",
+	.res_mss         = "mss.lvl",
+};
+
+static void
+mpss_probe_fdt(void)
+{
+	if (mpss_cfg.probed) {
+		return;
+	}
+	mpss_cfg.probed = true;
+	if (!nami_fdt_available()) {
+		return;
+	}
+
+	/* 1. Locate MPSS PIL node (qcom,pil-tz-generic with firmware-name "modem", or qcom,mss@). */
+	nami_fdt_node_t mss = NAMI_FDT_NODE_INVALID;
+	for (nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pil-tz-generic");
+	     n != NAMI_FDT_NODE_INVALID; n = nami_fdt_find_compatible(n, "qcom,pil-tz-generic")) {
+		const char *fw = nami_fdt_get_string(n, "qcom,firmware-name");
+		if (fw != NULL && strcmp(fw, "modem") == 0) {
+			mss = n;
+			break;
+		}
+	}
+	if (mss == NAMI_FDT_NODE_INVALID) {
+		mss = nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "qcom,mss@");
+	}
+	if (mss == NAMI_FDT_NODE_INVALID) {
+		mss = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,mss");
+	}
+
+	nami_fdt_node_t smp2p = NAMI_FDT_NODE_INVALID;
+	if (mss != NAMI_FDT_NODE_INVALID) {
+		uint32_t pas = 0;
+		if (nami_fdt_get_u32(mss, "qcom,pas-id", &pas)) {
+			mpss_cfg.pas_modem = pas;
+		}
+		const char *fw = nami_fdt_get_string(mss, "qcom,firmware-name");
+		if (fw != NULL && fw[0] != '\0') {
+			strlcpy(mpss_cfg.modem_fw, fw, sizeof(mpss_cfg.modem_fw));
+		}
+		(void)nami_fdt_get_memory_region(mss, "memory-region", 0u,
+		    &mpss_cfg.fdt_mpss_pa, &mpss_cfg.fdt_mpss_size);
+		char rbuf[24];
+		if (nami_fdt_get_regulator(mss, "vdd_cx-supply", rbuf, sizeof(rbuf), NULL, NULL) ||
+		    nami_fdt_get_regulator(mss, "cx-supply", rbuf, sizeof(rbuf), NULL, NULL)) {
+			strlcpy(mpss_cfg.res_cx, rbuf, sizeof(mpss_cfg.res_cx));
+		}
+		if (nami_fdt_get_regulator(mss, "vdd_mss-supply", rbuf, sizeof(rbuf), NULL, NULL) ||
+		    nami_fdt_get_regulator(mss, "mss-supply", rbuf, sizeof(rbuf), NULL, NULL)) {
+			strlcpy(mpss_cfg.res_mss, rbuf, sizeof(mpss_cfg.res_mss));
+		}
+		/* Follow qcom,smem-states phandle -> SMP2P entry child -> parent qcom,smp2p node. */
+		uint32_t sph = 0;
+		if (nami_fdt_get_u32_index(mss, "qcom,smem-states", 0u, &sph)) {
+			nami_fdt_node_t entry = nami_fdt_find_phandle(sph);
+			if (entry != NAMI_FDT_NODE_INVALID) {
+				nami_fdt_node_t par = nami_fdt_parent(entry);
+				if (par != NAMI_FDT_NODE_INVALID && nami_fdt_node_is_compatible(par, "qcom,smp2p")) {
+					smp2p = par;
+				}
+			}
+		}
+	}
+
+	/* 2. Fallback: find qcom,smp2p node for modem (remote-pid == 1). */
+	if (smp2p == NAMI_FDT_NODE_INVALID) {
+		for (nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,smp2p");
+		     n != NAMI_FDT_NODE_INVALID; n = nami_fdt_find_compatible(n, "qcom,smp2p")) {
+			uint32_t rpid = 0;
+			if (nami_fdt_get_u32(n, "qcom,remote-pid", &rpid) && rpid == 1u) {
+				smp2p = n;
+				break;
+			}
+		}
+	}
+	if (smp2p != NAMI_FDT_NODE_INVALID) {
+		/* Linux smp2p binding: qcom,smem = <inbound_item outbound_item>. */
+		uint32_t sm_in = 0, sm_out = 0;
+		if (nami_fdt_get_u32_index(smp2p, "qcom,smem", 0u, &sm_in) &&
+		    nami_fdt_get_u32_index(smp2p, "qcom,smem", 1u, &sm_out)) {
+			mpss_cfg.smp2p_in = sm_in;
+			mpss_cfg.smp2p_out = sm_out;
+		}
+		(void)nami_fdt_get_u32(smp2p, "qcom,local-pid", &mpss_cfg.local_pid);
+		(void)nami_fdt_get_u32(smp2p, "qcom,remote-pid", &mpss_cfg.remote_pid);
+		uint32_t mb_client = 0, mb_sig = 0;
+		if (nami_fdt_u32_count(smp2p, "mboxes") >= 3u &&
+		    nami_fdt_get_u32_index(smp2p, "mboxes", 1u, &mb_client) &&
+		    nami_fdt_get_u32_index(smp2p, "mboxes", 2u, &mb_sig)) {
+			mpss_cfg.db_smp2p = (mb_client << 16) | (mb_sig & 0xffffu);
+		}
+	}
+
+	/* 3. Locate IPA firmware PIL node (qcom,ipa_fws). */
+	nami_fdt_node_t ipa_fw = NAMI_FDT_NODE_INVALID;
+	for (nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pil-tz-generic");
+	     n != NAMI_FDT_NODE_INVALID; n = nami_fdt_find_compatible(n, "qcom,pil-tz-generic")) {
+		const char *fw = nami_fdt_get_string(n, "qcom,firmware-name");
+		if (fw != NULL && strcmp(fw, "ipa_fws") == 0) {
+			ipa_fw = n;
+			break;
+		}
+	}
+	if (ipa_fw == NAMI_FDT_NODE_INVALID) {
+		ipa_fw = nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "qcom,ipa_fws");
+	}
+	if (ipa_fw != NAMI_FDT_NODE_INVALID) {
+		uint32_t pas = 0;
+		if (nami_fdt_get_u32(ipa_fw, "qcom,pas-id", &pas)) {
+			mpss_cfg.pas_ipa = pas;
+		}
+		const char *fw = nami_fdt_get_string(ipa_fw, "qcom,firmware-name");
+		if (fw != NULL && fw[0] != '\0') {
+			strlcpy(mpss_cfg.ipa_fw, fw, sizeof(mpss_cfg.ipa_fw));
+		}
+		uint64_t pa = 0, sz = 0;
+		if (nami_fdt_get_memory_region(ipa_fw, "memory-region", 0u, &pa, &sz)) {
+			mpss_cfg.fdt_ipa_fw_pa = pa;
+			if (sz != 0) {
+				mpss_cfg.fdt_ipa_fw_size = sz;
+			}
+		}
+	}
+
+	MPSS_SAY("fdt: pas modem=%u(%s) ipa=%u(%s) smp2p in=%u out=%u pid=%u->%u db=%#x rails=%s/%s ipa_fw=%#llx+%#llx\n",
+	    mpss_cfg.pas_modem, mpss_cfg.modem_fw, mpss_cfg.pas_ipa, mpss_cfg.ipa_fw,
+	    mpss_cfg.smp2p_in, mpss_cfg.smp2p_out, mpss_cfg.local_pid, mpss_cfg.remote_pid,
+	    mpss_cfg.db_smp2p, mpss_cfg.res_cx, mpss_cfg.res_mss,
+	    (unsigned long long)mpss_cfg.fdt_ipa_fw_pa, (unsigned long long)mpss_cfg.fdt_ipa_fw_size);
+}
 
 #define QMP_UP                  0x0000ffffu
 
@@ -241,12 +403,12 @@ static int
 smp2p_create(void)
 {
 	vm_offset_t pa = 0;
-	if (sbb_smem_alloc(SMP2P_OUT, 20u + 16u * 20u, &pa) != 0) {
-		MPSS_SAY("smp2p: cannot allocate item %u\n", SMP2P_OUT);
+	if (sbb_smem_alloc(mpss_cfg.smp2p_out, 20u + 16u * 20u, &pa) != 0) {
+		MPSS_SAY("smp2p: cannot allocate item %u\n", mpss_cfg.smp2p_out);
 		return -1;
 	}
 	if (rd32(pa) != SMP2P_MAGIC) {
-		wr32(pa + 8, 0u | (1u << 16));          /* local pid 0 (APPS), remote pid 1 (MODEM) */
+		wr32(pa + 8, (mpss_cfg.local_pid & 0xffffu) | ((mpss_cfg.remote_pid & 0xffffu) << 16));
 		wr32(pa + 12, 16u | (1u << 16));        /* total 16 entries, 1 valid */
 		wr32(pa + 16, 0u);                      /* flags */
 		wr_name(pa + 20, "master-kernel");
@@ -256,8 +418,8 @@ smp2p_create(void)
 		wr32(pa + 4, 1u | (1u << 8));           /* version 1 last, features: SSR ack */
 		settle();
 	}
-	sbb_ipcc_send(DB_MODEM_SMP2P);
-	MPSS_SAY("smp2p: outbound item %u ready, modem kicked\n", SMP2P_OUT);
+	sbb_ipcc_send(mpss_cfg.db_smp2p);
+	MPSS_SAY("smp2p: outbound item %u ready, modem kicked\n", mpss_cfg.smp2p_out);
 	return 0;
 }
 
@@ -266,8 +428,8 @@ smp2p_set_out(const char *name, uint32_t val)
 {
 	vm_offset_t pa = 0;
 	uint32_t sz = 0;
-	if (sbb_smem_get_va(SMP2P_OUT, &pa, &sz) != 0 || sz < 20u || rd32(pa) != SMP2P_MAGIC) {
-		MPSS_SAY("smp2p: no outbound item %u\n", SMP2P_OUT);
+	if (sbb_smem_get_va(mpss_cfg.smp2p_out, &pa, &sz) != 0 || sz < 20u || rd32(pa) != SMP2P_MAGIC) {
+		MPSS_SAY("smp2p: no outbound item %u\n", mpss_cfg.smp2p_out);
 		return -1;
 	}
 	uint32_t w = rd32(pa + 12), tot = w & 0xffffu, valid = w >> 16;
@@ -291,13 +453,13 @@ smp2p_set_out(const char *name, uint32_t val)
 		settle();
 		wr32(pa + 12, tot | ((valid + 1u) << 16));
 		settle();
-		sbb_ipcc_send(DB_MODEM_SMP2P);
+		sbb_ipcc_send(mpss_cfg.db_smp2p);
 	}
 	vm_offset_t va = pa + 20u + 20u * (uint32_t)idx + 16u;
 	uint32_t prev = rd32(va);
 	wr32(va, val);
 	settle();
-	sbb_ipcc_send(DB_MODEM_SMP2P);
+	sbb_ipcc_send(mpss_cfg.db_smp2p);
 	MPSS_SAY("smp2p: out \"%s\" %#x -> %#x\n", name, prev, val);
 	return 0;
 }
@@ -307,7 +469,7 @@ smp2p_in_entry(const char *name, vm_offset_t *va)
 {
 	vm_offset_t pa = 0;
 	uint32_t sz = 0;
-	if (sbb_smem_get_va(SMP2P_IN, &pa, &sz) != 0 || sz < 20u) {
+	if (sbb_smem_get_va(mpss_cfg.smp2p_in, &pa, &sz) != 0 || sz < 20u) {
 		return -1;
 	}
 	uint32_t n = rd32(pa + 12) >> 16;
@@ -339,16 +501,16 @@ smp2p_service(void)
 {
 	vm_offset_t out_pa = 0, in_pa = 0;
 	uint32_t sz = 0, v = 0;
-	if (sbb_smem_get_va(SMP2P_OUT, &out_pa, &sz) != 0 || sz < 20u) {
+	if (sbb_smem_get_va(mpss_cfg.smp2p_out, &out_pa, &sz) != 0 || sz < 20u) {
 		return;
 	}
-	if (sbb_smem_get_va(SMP2P_IN, &in_pa, &sz) == 0 && sz >= 20u) {
+	if (sbb_smem_get_va(mpss_cfg.smp2p_in, &in_pa, &sz) == 0 && sz >= 20u) {
 		uint32_t want = (rd32(in_pa + 16) & 1u) ? 2u : 0u;
 		uint32_t cur = rd32(out_pa + 16);
 		if ((cur & 2u) != want) {
 			wr32(out_pa + 16, (cur & ~2u) | want);
 			settle();
-			sbb_ipcc_send(DB_MODEM_SMP2P);
+			sbb_ipcc_send(mpss_cfg.db_smp2p);
 			MPSS_SAY("smp2p: restart %s\n", want ? "acked" : "ack cleared");
 		}
 	}
@@ -836,8 +998,11 @@ smmu_stream_identity(vm_offset_t gr0, uint32_t sid, uint32_t smask, const char *
 }
 
 static int
-ipa_smmu_setup(void)
+ipa_smmu_setup(bool *unsupported_out)
 {
+	if (unsupported_out != NULL) {
+		*unsupported_out = false;
+	}
 	uint64_t ipa_reg_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_IPA_REG, &ipa_reg_pa)) {
 		MPSS_SAY("missing ipa_reg board address\n");
@@ -849,10 +1014,20 @@ ipa_smmu_setup(void)
 	}
 	uint32_t hwv = rd32(ipa_va + IPA_COMP_HW_VERSION);
 	ml_io_unmap(ipa_va, PAGE_SIZE);
-	if (hwv != 0x40070000u) {
-		MPSS_SAY("ipa_smmu: COMP_HW_VERSION %#010x != 0x40070000\n", hwv);
+	uint32_t test_ver = 0;
+	if (PE_parse_boot_argn("nami_ipa_test_ver", &test_ver, sizeof(test_ver)) && test_ver != 0) {
+		MPSS_SAY("ipa_smmu: synthetic test override COMP_HW_VERSION %#010x -> %#010x\n", hwv, test_ver);
+		hwv = test_ver;
+	}
+	const struct nami_ipa_data *ipa_d = nami_ipa_lookup(hwv);
+	if (ipa_d == NULL) {
+		MPSS_SAY("ipa_smmu: unsupported IPA COMP_HW_VERSION %#010x; declining mobile data cleanly\n", hwv);
+		if (unsupported_out != NULL) {
+			*unsupported_out = true;
+		}
 		return -1;
 	}
+	MPSS_SAY("ipa_smmu: matched IPA %s (%#010x)\n", ipa_d->ver_name, hwv);
 	uint64_t smmu_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &smmu_pa)) {
 		MPSS_SAY("missing apps_smmu board address\n");
@@ -881,35 +1056,43 @@ static int
 boot_sequence(void)
 {
 	uint64_t t0 = sbb_ms();
+	mpss_probe_fdt();
 
-	/* 1. Outbound SMP2P item 428 ("master-kernel") */
+	/* 1. Outbound SMP2P ("master-kernel") */
 	if (smp2p_create() != 0) {
 		return -1;
 	}
 
-	/* 2. Power votes: top levels of cx.lvl and mss.lvl */
+	/* 2. Power votes: top levels of cx.lvl and mss.lvl (from FDT) */
 	uint32_t top_cx = 0, top_mss = 0;
-	if (sweet_rpmh_arc_top("cx.lvl", &top_cx) != 0 || sweet_rpmh_arc_top("mss.lvl", &top_mss) != 0) {
-		MPSS_SAY("cmd-db lookup failed for cx.lvl/mss.lvl\n");
+	if (sweet_rpmh_arc_top(mpss_cfg.res_cx, &top_cx) != 0 ||
+	    sweet_rpmh_arc_top(mpss_cfg.res_mss, &top_mss) != 0) {
+		MPSS_SAY("cmd-db lookup failed for %s/%s\n", mpss_cfg.res_cx, mpss_cfg.res_mss);
 		return -2;
 	}
 	vote_cx = top_cx;
 	vote_mss = top_mss;
 	uint32_t off0 = 0;
-	if (rpmh_write_retry("cx.lvl", 1, &off0, &top_cx) != 0 ||
-	    rpmh_write_retry("mss.lvl", 1, &off0, &top_mss) != 0) {
-		MPSS_SAY("RPMh cx.lvl/mss.lvl vote failed\n");
+	if (rpmh_write_retry(mpss_cfg.res_cx, 1, &off0, &top_cx) != 0 ||
+	    rpmh_write_retry(mpss_cfg.res_mss, 1, &off0, &top_mss) != 0) {
+		MPSS_SAY("RPMh %s/%s vote failed\n", mpss_cfg.res_cx, mpss_cfg.res_mss);
 		return -2;
 	}
-	MPSS_SAY("voted cx.lvl[%u] mss.lvl[%u]\n", top_cx, top_mss);
+	MPSS_SAY("voted %s[%u] %s[%u]\n", mpss_cfg.res_cx, top_cx, mpss_cfg.res_mss, top_mss);
 
 	/* 3. PAS load MPSS */
 	uint64_t mpss_pa = 0, mpss_size = 0;
-	if (!nami_soc_pa(NAMI_PA_MPSS_MEM, &mpss_pa) || !nami_soc_pa(NAMI_PA_MPSS_MEM_SIZE, &mpss_size)) {
-		MPSS_SAY("missing mpss_mem board address, skipping\n");
+	if (!nami_soc_pa(NAMI_PA_MPSS_MEM, &mpss_pa)) {
+		mpss_pa = mpss_cfg.fdt_mpss_pa;
+	}
+	if (!nami_soc_pa(NAMI_PA_MPSS_MEM_SIZE, &mpss_size)) {
+		mpss_size = mpss_cfg.fdt_mpss_size;
+	}
+	if (mpss_pa == 0 || mpss_size == 0) {
+		MPSS_SAY("missing mpss_mem board/FDT address, skipping\n");
 		return -1;
 	}
-	if (pas_load(PAS_MODEM, FW_MODEM_DIR, "modem", mpss_pa, mpss_size, true, &mpss_bytes) != 0) {
+	if (pas_load(mpss_cfg.pas_modem, FW_MODEM_DIR, mpss_cfg.modem_fw, mpss_pa, mpss_size, true, &mpss_bytes) != 0) {
 		return -3;
 	}
 
@@ -945,10 +1128,10 @@ boot_sequence(void)
 		return -5;
 	}
 
-	/* 6. Autonomous IPA v4.7 bring-up when SBB_DATA (0x10) is set */
+	/* 6. Autonomous IPA bring-up when SBB_DATA (0x10) is set */
 	if (sweet_bb & SBB_DATA) {
 		char ipa_mdt[96];
-		snprintf(ipa_mdt, sizeof(ipa_mdt), "%s/ipa_fws.mdt", FW_IPA_DIR);
+		snprintf(ipa_mdt, sizeof(ipa_mdt), "%s/%s.mdt", FW_IPA_DIR, mpss_cfg.ipa_fw);
 		if (!vfs_exists(ipa_mdt)) {
 			MPSS_SAY("no %s: skipping autonomous IPA bring-up\n", ipa_mdt);
 			goto done;
@@ -959,13 +1142,22 @@ boot_sequence(void)
 			return -6;
 		}
 		uint64_t ipa_fw_pa = 0;
-		if (!nami_soc_pa(NAMI_PA_IPA_FW_MEM, &ipa_fw_pa) ||
-		    pas_load(PAS_IPA, FW_IPA_DIR, "ipa_fws", ipa_fw_pa, IPA_FW_SIZE, false, &ipa_bytes) != 0) {
+		if (!nami_soc_pa(NAMI_PA_IPA_FW_MEM, &ipa_fw_pa)) {
+			ipa_fw_pa = mpss_cfg.fdt_ipa_fw_pa;
+		}
+		if (ipa_fw_pa == 0 ||
+		    pas_load(mpss_cfg.pas_ipa, FW_IPA_DIR, mpss_cfg.ipa_fw, ipa_fw_pa, mpss_cfg.fdt_ipa_fw_size, false, &ipa_bytes) != 0) {
 			MPSS_SAY("ipa_fws PAS load failed\n");
 			return -6;
 		}
 		ipa_fws_ok = true;
-		if (ipa_smmu_setup() != 0) {
+		bool ipa_unsupported = false;
+		if (ipa_smmu_setup(&ipa_unsupported) != 0) {
+			if (ipa_unsupported) {
+				/* Keep modem voice/control running; decline mobile data cleanly. */
+				(void)sweet_ipa_boot(1);
+				goto done;
+			}
 			MPSS_SAY("IPA SMMU setup failed\n");
 			return -6;
 		}
@@ -1015,8 +1207,9 @@ done:
 static void
 mpss_thread(__unused void *param, __unused wait_result_t wr)
 {
+	mpss_probe_fdt();
 	char mdt_path[96];
-	snprintf(mdt_path, sizeof(mdt_path), "%s/modem.mdt", FW_MODEM_DIR);
+	snprintf(mdt_path, sizeof(mdt_path), "%s/%s.mdt", FW_MODEM_DIR, mpss_cfg.modem_fw);
 	MPSS_SAY("thread up: waiting for %s\n", mdt_path);
 	mdm_boot_state = 1;
 

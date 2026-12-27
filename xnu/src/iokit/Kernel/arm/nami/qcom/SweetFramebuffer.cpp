@@ -41,15 +41,14 @@
 #endif
 #include "SweetDisplayMask.h"
 #include "SweetTrace.h"     /* 0994 */
-#include "../hid/SweetMotion.h"
+#include "../../hid/SweetMotion.h"
 #include "sweet_stall.h"      /* 1311 */
+#include "nami_display.h"
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void sweet_bootfish_stop(void);  /* bsd/dev/sweet_bootfish.c */
 extern "C" {
-volatile int sweet_display_off;
 void sweet_wake_stage(int stage);       /* PWR-20: osfmk/arm64/sweet_power.c */
-uint32_t sweet_pm_idle_flags = 0xff;
 void sweet_cpufreq_display_changed(void);
 void sweet_pm_notify_display_changed(bool off);
 /* 1310 (bsd/dev/sweet_wakeprof.c): kern.sweet_wake_opt 0x4 = the vsync timer stops after kern.sweet_vsync_idle_ms idle */
@@ -730,7 +729,7 @@ sweet_fb_board_pa(nami_pa_id_t id)
 extern "C" {
 uint32_t sweet_bl_trace = 0;
 uint32_t sweet_bl_fix = 59;     /* 1 + 2 + 8 + 16 (wake cached ALS) + 32 (True Tone); bit 4 keep-alive off */
-uint32_t sweet_bl_nits = 1;     /* 1520 (SEN-01): new-backlight-architecture + brightness-nits writes */
+/* sweet_bl_nits (default 1) lives in core/nami_display.c (SYS-12 step 6) */
 uint32_t sweet_bl_min = SWEET_BL_MIN;   /* USR-03: optional DCS 0x51 panel floor (boot-arg sweetblmin=) */
 }
 static IOSimpleLock *sweet_blt_lock;
@@ -1053,7 +1052,7 @@ AppleCLCD::te2Update(uint32_t hz)
  * for the redraw to reach the panel RAM, DCS 0x29, then the stored level (0x51). klog "SWEET FB sleep-blank on|off".
  */
 extern "C" {
-uint32_t sweet_fb_sleep_blank = 1;
+/* sweet_fb_sleep_blank (default 1) lives in core/nami_display.c (SYS-12 step 6) */
 }
 
 /*
@@ -13253,4 +13252,22 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	}
 	return ret;
 }
+
+#include "nami_startup.h"
+#if CONFIG_NAMI_BRINGUP_DEBUG
+#include "nami_poke.h"
+#endif
+static const struct nami_display_ops sweet_fb_display_ops = {
+	.logical_size = sweet_fb_logical_size,
+};
+
+static void
+sweet_fb_register_hooks(void)
+{
+	nami_display_register(&sweet_fb_display_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
+	nami_poke_register_p_fallback(sweet_fb_cmd);
+#endif
+}
+NAMI_STARTUP_ENTRY(45, "fb_hooks", sweet_fb_register_hooks);
 #endif /* SWEET */

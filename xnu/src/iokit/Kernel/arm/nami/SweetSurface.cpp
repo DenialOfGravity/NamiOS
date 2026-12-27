@@ -2585,7 +2585,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	ret = sweet_surface_layout(s, props);
 	const char *notSlot = "-";
 	uint32_t logW = 1125, logH = 2436;
-	sweet_fb_logical_size(&logW, &logH);
+	nami_display_logical_size(&logW, &logH);
 	bool panelSized = ret == kIOReturnSuccess && s->width == logW && s->height == logH;
 	if (panelSized) {
 		notSlot = sweet_scan_claim(s);

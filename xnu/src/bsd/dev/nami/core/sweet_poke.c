@@ -49,6 +49,13 @@ static struct {
 	nami_poke_fn fn;
 } poke_pcmds[POKE_MAX_PCMDS];
 static unsigned poke_npcmds;
+static nami_poke_fn poke_p_fallback;
+
+void
+nami_poke_register_p_fallback(nami_poke_fn fn)
+{
+	poke_p_fallback = fn;
+}
 
 void
 nami_poke_register_op(char op, bool word_only, nami_poke_fn fn)
@@ -246,8 +253,9 @@ poke_line(const char *s, const char *end, unsigned lineno)
 			return;
 		}
 		if (q < end && *q >= 'a' && *q <= 'z') {
-			extern void sweet_fb_cmd(const char *s, const char *end);
-			sweet_fb_cmd(q, end);
+			if (poke_p_fallback != NULL) {
+				poke_p_fallback(q, end);
+			}
 			return;
 		}
 	}

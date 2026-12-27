@@ -80,6 +80,33 @@ _Static_assert(sizeof(struct nami_rootdev_entry) == 32, "nami_rootdev_entry must
 /* Returns 0 on success, ENOENT if no registered rootdev matches rd_name, or driver errno. */
 int nami_rootdev_open(const char *rd_name, int *dev_out);
 
+#define NAMI_IOKIT_PUB_SEGMENT "__DATA_CONST"
+#define NAMI_IOKIT_PUB_SECTION "__nami_iokit_pub"
+
+struct nami_iokit_pub_entry {
+	const char *name;
+	void      (*publish)(void);
+	uint64_t    pad[2];
+} __attribute__((aligned(32)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_iokit_pub_entry) == 32, "nami_iokit_pub_entry must be 32 bytes");
+#else
+_Static_assert(sizeof(struct nami_iokit_pub_entry) == 32, "nami_iokit_pub_entry must be 32 bytes");
+#endif
+
+#define NAMI_IOKIT_PUBLISH_ENTRY(name_v, fn_v) \
+	static const struct nami_iokit_pub_entry \
+	__PLACE_IN_SECTION(NAMI_IOKIT_PUB_SEGMENT "," NAMI_IOKIT_PUB_SECTION) \
+	__attribute__((aligned(32))) \
+	__nami_iokit_pub_entry_ ## fn_v = { \
+		.name    = (name_v), \
+		.publish = (fn_v), \
+		.pad     = { 0, 0 }, \
+	}
+
+void nami_iokit_publish_run(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2209,4 +2209,7 @@ SYSCTL_PROC(_nami_display, OID_AUTO, m2scaler_stats, CTLTYPE_STRING | CTLFLAG_RD
     0, 0, sysctl_sweet_m2scaler_stats, "A",
     "DSP-06: AppleM2ScalerCSCDriver HW/CPU stats");
 
+#include "nami_startup.h"
+NAMI_IOKIT_PUBLISH_ENTRY("m2scaler", sweet_m2scaler_publish);
+
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -215,7 +215,7 @@ st_irq_asserted(void)
  * not delivered, e.g. routed elsewhere), or the summary storms for another
  * pin, the driver goes back to 8 ms polling. sectouchirq=0 keeps polling.
  */
-#define ST_IRQ_INTID            240u
+static uint32_t st_irq_intid;
 #define ST_INTR_CFG(n)          (ST_GPIO_CFG(n) + 0x8u)
 #define ST_INTR_STATUS(n)       (ST_GPIO_CFG(n) + 0xcu)
 #define ST_INTR_CFG_ON          ((3u << 5) | (1u << 4))        /* apps, raw status, level low; | 1 enables */
@@ -238,7 +238,7 @@ st_irq(__unused void *arg)
 	} else if (sweet_fpc_tlmm_irq()) {
 		/* 1190: the fingerprint sensor's gpio112 shares the TLMM summary interrupt */
 	} else if (++st_irq_others > 1000) {
-		sweet_spi_mask(ST_IRQ_INTID, true);     /* another pin holds the summary line */
+		sweet_spi_mask(st_irq_intid, true);     /* another pin holds the summary line */
 		st_irq_on = false;
 		thread_wakeup(&st_sleep_chan);
 	}
@@ -863,11 +863,15 @@ st_thread(void *arg, wait_result_t result)
 	int irq = 1;
 	(void)PE_parse_boot_argn("sectouchirq", &irq, sizeof(irq));
 	if (irq) {
-		st_wr(st.west, ST_INTR_CFG(ST_PIN_IRQ), ST_INTR_CFG_ON);
-		st_wr(st.west, ST_INTR_STATUS(ST_PIN_IRQ), 0);
-		st_irq_on = sweet_spi_attach(ST_IRQ_INTID, false, st_irq, NULL);
+		if (!nami_soc_irq(NAMI_IRQ_TOUCH, &st_irq_intid)) {
+			printf("SWEET SECTS: missing touch board IRQ, polling every 8 ms\n");
+		} else {
+			st_wr(st.west, ST_INTR_CFG(ST_PIN_IRQ), ST_INTR_CFG_ON);
+			st_wr(st.west, ST_INTR_STATUS(ST_PIN_IRQ), 0);
+			st_irq_on = sweet_spi_attach(st_irq_intid, false, st_irq, NULL);
+		}
 	}
-	printf("SWEET SECTS: sense on; %s\n", st_irq_on ? "interrupt (TLMM gpio9, INTID 240)" : "polling every 8 ms");
+	printf("SWEET SECTS: sense on; %s\n", st_irq_on ? "interrupt (TLMM gpio9)" : "polling every 8 ms");
 	unsigned errors = 0, events = 0, ticks = 0, missed = 0;
 	uint32_t seen = 0;
 	while (!st.dead) {
@@ -937,7 +941,7 @@ st_thread(void *arg, wait_result_t result)
 		st_irq_wait(500);
 		/* Timed out with the line low and no interrupt: it is not reaching us. */
 		if (st_irq_on && st_irqs == seen && st_irq_asserted() && ++missed >= 3) {
-			sweet_spi_mask(ST_IRQ_INTID, true);
+			sweet_spi_mask(st_irq_intid, true);
 			st_irq_on = false;
 			printf("SWEET SECTS: attention low but no interrupt (%u taken): polling every 8 ms\n", st_irqs);
 		}
@@ -946,7 +950,7 @@ st_thread(void *arg, wait_result_t result)
 		}
 	}
 	if (st_irq_on) {
-		sweet_spi_mask(ST_IRQ_INTID, true);
+		sweet_spi_mask(st_irq_intid, true);
 		st_wr(st.west, ST_INTR_CFG(ST_PIN_IRQ), ST_INTR_CFG_ON);
 	}
 	st_release_all();

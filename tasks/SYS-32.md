@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-32` (worktree `~/wt27/SYS-32`) |
 | Priority | tier 3 of 4 |
@@ -85,3 +85,4 @@ share SM7250 / Adreno 620 / IPA v4.7 with `redfin`, two concrete gaps still bloc
 - Never flash the boot slot or push to GitHub without explicit owner approval.
 
 ## Result log
+- 2026-12-27 17:22 SYS-32/antigravity [r27-sys29-2 (8BAF278E)]: host-side complete; waiting for xnu-slot-0 and Pixel 5 from SYS-31. Read learnings: gpu L1-L3, kernel L20-L22, cellular L25-L37, build L11-L14. Committed 3b30ba4c on task/SYS-32: added kChipA618 (SM7150/sunfish, Mesa 25.0.7 FD618 __info7, 512K GMEM, 32x32 tiles) and kChipA640 (SM8150/flame, Mesa 25.0.7 FD640 __info11, 1M GMEM, 32x16 tiles) to NamiMetal (a6xx_compute.hpp, a6xx_render_helpers.hpp, c_api_resources.cpp, a6xx_test.cpp, c_api_test.cpp) with kChipA620/kChipA635 unchanged; added structural IPA v4.1 (0x40010000, SM8150) and IPA v4.2 (0x40020000, SM7150, no-hash/no-drop) rows grounded in upstream Linux ipa_data-v4.{1,2}.c + GSI v4.0 EE0 base rebasing + unverified-silicon logging to qcom/nami_ipa.{h,c} and qcom/nami_mpss.c with IPA v4.7 100% identical; added tools/tests/test_sys32_catalogs.py. Host-verified: metal make test 503/503 pass, tools/tests 34/34 pass (incl. test_sys32_catalogs.py 3/3), layer-audit.py --check --source-only ok (hw 5/0 new), check-nami-abi.py --check PASS, xnu-diff-audit.py --check PASS, validate-repo.py PASS, pa27 names --check clean. No XNU build or Pixel 5 contact made because SYS-31/antigravity is still active in pa27 holder. Next: once SYS-31 hands over xnu-slot-0 and Pixel 5, merge main if SYS-31 merged, run NAMI_NO_DRIVERS=1 + full XNU build, full layer-audit.py --check, tools/qemu-smoke.py, and Pixel 5 RAM-boot regression check (post-SYS-13 base).

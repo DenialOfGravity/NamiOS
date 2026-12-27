@@ -1,52 +1,37 @@
 /*
- * SWEET internal UFS root device.
+ * SWEET internal UFS transport driver (Qualcomm UFSHCI 2.1).
  *
  * The Qualcomm UFS host (UFSHCI 2.1) is left enabled with the link up by the
  * bootloader, which loaded our boot image from it. This driver reuses that
  * state: it points the transfer request list at its own memory (verifying the
- * host took it before ringing any doorbell) and issues polled SCSI commands,
- * one at a time, to LUN 0. It finds one GPT partition by name (boot-arg
- * ufsroot=, default "userdata") and exposes it as the BSD disk ufsroot0
- * (rufsroot0), with 512-byte logical sectors over the device's 4 KiB blocks.
- * Root on it with rd=ufsroot0.
+ * host took it before ringing any doorbell) and issues SCSI commands, one at a
+ * time, to LUN 0, registering with core/nami_blkdev for GPT discovery, 512 B
+ * logical framing, BSD root-disk plumbing, write-guard, and persistent logs.
  *
  * All DMA goes through one physically contiguous allocation (descriptors and
  * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
  * cleaned/invalidated around each command.
  *
- * Writes are refused unless boot-arg ufsrw=1 is set. Every write is checked
- * against the partition bounds again right before it is issued, so nothing
- * outside the named partition can be written.
- *
- * Write guard (1032, idea from HakiOS hakios.ufs.c): inside the partition a
- * file system / raw-device write must also lie inside the HFS+ volume (size
- * from its volume header, re-read whenever block 0 is written), and only the
- * kernel's own SWEETLOG thread may write the reserved tail (shim rescue +
- * scratch + console ring, the last UFS_TAIL_BLOCKS blocks). sysctl
- * kern.sweet_ufs_guard: 0 off, 1 log only (default), 2 refuse with EPERM.
- * kern.sweet_ufs_guard_hits counts violations.
- *
- * /dev/rufsroot0 read/write copy through a kernel buffer with uiomove (no
- * physio: its B_PHYS buffers map to the USER address, which the strategy
- * routine must not memcpy to -> PAN fault).
+ * Defense-in-depth: in addition to core/nami_blkdev's generic write-guard,
+ * ufs_blk_write* latches the discovered partition bounds on ready and refuses
+ * any write outside [guard_first, guard_first + guard_nblocks) right before
+ * issuing SCSI WRITE(10).
  */
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <sys/param.h>
 #include <sys/systm.h>
-#include <sys/buf.h>
-#include <sys/conf.h>
-#include <sys/disk.h>
 #include <sys/errno.h>
 #include <sys/proc.h>
-#include <sys/uio.h>
 #include <sys/sysctl.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_sysctl.h"
+#include "nami_blkdev.h"
+#include "nami_touchid.h"
 #include <kern/kalloc.h>
-#include <miscfs/devfs/devfs.h>
 #include <kern/locks.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include <kern/startup.h>
 #include <machine/machine_routines.h>
 #include <arm/caches_internal.h>
 #include <vm/pmap.h>
@@ -65,12 +50,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern int get_preemption_level(void);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern void thread_set_thread_name(thread_t, const char *);
 extern int hz;
-#include "nami_startup.h"
-#include "nami_log.h"
 #include "nami_kpi.h"
-static void sweet_log_start(void);
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
 
@@ -145,114 +126,15 @@ static struct {
 	uint64_t dma_pa;
 	uint8_t lun;
 	uint8_t tag;
-	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
-	uint32_t secsize;                       /* logical sector size for the BSD layer */
-	bool writable;                          /* boot-arg ufsrw=1 */
 	bool cache;                             /* boot-arg ufscache=1 */
 	bool wait;                              /* boot-arg ufswait=1 */
-	int bmajor, cmajor;
-	dev_t bdev;
-	bool ready;
-	uint64_t vol_blocks;                    /* HFS+ volume size in device blocks, 0 = unknown */
+	bool hw_ready;                          /* UFSHCI host handoff complete (reads allowed) */
+	bool ready;                             /* root partition attached (IRQs/RPMB/writes allowed) */
+	/* Defense-in-depth hardware write bounds latched from core/nami_blkdev on ready. */
+	uint64_t guard_first;
+	uint64_t guard_nblocks;
+	bool guard_writable;
 } su;
-
-/*
- * Reserved tail of the partition, in 4 KiB blocks: shim rescue (64) +
- * scratch (64) + SWEETLOG console ring (1 + 1024, see sweet_log_thread).
- */
-#define UFS_TAIL_BLOCKS         (64u + 64u + 1025u)
-#define UFS_LOG_TAIL_BLOCKS     1025u
-
-enum { UFS_W_FS, UFS_W_LOG };           /* who issues a write */
-
-static int sweet_ufs_guard = 1;         /* 0 off, 1 log, 2 enforce */
-static uint32_t sweet_ufs_guard_hits;
-
-static int
-sysctl_sweet_ufs_guard SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	int value = 0, changed = 0;
-	int error = nami_kpi_sysctl_io_number(req, sweet_ufs_guard, sizeof(value), &value, &changed);
-	if (error || !changed) {
-		return error;
-	}
-	if (value < 0 || value > 2) {
-		return EINVAL;
-	}
-	sweet_ufs_guard = value;
-	printf("SWEET UFS GUARD: mode %d (%s)\n", value,
-	    value == 2 ? "enforce" : value == 1 ? "log" : "off");
-	return 0;
-}
-SYSCTL_PROC(_nami_ufs, OID_AUTO, guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_ufs_guard, "I", "SWEET UFS write guard: 0 off, 1 log, 2 enforce");
-SYSCTL_UINT(_nami_ufs, OID_AUTO, guard_hits, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &sweet_ufs_guard_hits, 0, "SWEET UFS write guard violations since boot");
-
-/* HFS+/HFSX volume header (byte 1024, BE) or APFS NXSB superblock (byte 32, LE). */
-static uint64_t
-ufs_hfs_blocks(const uint8_t *blk0)
-{
-	const uint8_t *h = blk0 + 1024;
-	if ((h[0] == 'H' && h[1] == '+') || (h[0] == 'H' && h[1] == 'X')) {
-		uint32_t bsz = (uint32_t)h[40] << 24 | (uint32_t)h[41] << 16 | (uint32_t)h[42] << 8 | h[43];
-		uint32_t tot = (uint32_t)h[44] << 24 | (uint32_t)h[45] << 16 | (uint32_t)h[46] << 8 | h[47];
-		if (bsz < 512 || (bsz & (bsz - 1)) || tot == 0) {
-			return 0;
-		}
-		return ((uint64_t)bsz * tot + UFS_BLOCK - 1) / UFS_BLOCK;
-	}
-	if (blk0[32] == 'N' && blk0[33] == 'X' && blk0[34] == 'S' && blk0[35] == 'B') {
-		uint32_t bsz = (uint32_t)blk0[36] | ((uint32_t)blk0[37] << 8) |
-		    ((uint32_t)blk0[38] << 16) | ((uint32_t)blk0[39] << 24);
-		uint64_t tot = 0;
-		for (int i = 0; i < 8; i++) {
-			tot |= (uint64_t)blk0[40 + i] << (8 * i);
-		}
-		if (bsz < UFS_BLOCK || bsz > 65536 || (bsz & (bsz - 1)) || tot == 0 ||
-		    tot > (UINT64_MAX - UFS_BLOCK) / bsz) {
-			return 0;
-		}
-		return (tot * (uint64_t)bsz + UFS_BLOCK - 1) / UFS_BLOCK;
-	}
-	return 0;
-}
-
-/*
- * Range rule for a write of count blocks at partition-relative block rel
- * (already known to be inside the partition). Returns 0 or EPERM.
- */
-static int
-ufs_guard_check(uint64_t lba, uint64_t rel, uint32_t count, int who)
-{
-	if (sweet_ufs_guard == 0 || su.nblocks <= UFS_TAIL_BLOCKS) {
-		return 0;
-	}
-	uint64_t end = rel + count, lo, hi;
-	if (who == UFS_W_LOG) {
-		lo = su.nblocks - UFS_LOG_TAIL_BLOCKS - 17u; /* 1400: 17-block UFS crash slot right below SWEETLOG */
-		hi = su.nblocks;
-	} else {
-		lo = 0;
-		hi = su.nblocks - UFS_TAIL_BLOCKS;
-		if (su.vol_blocks && su.vol_blocks < hi) {
-			hi = su.vol_blocks;
-		}
-	}
-	if (rel >= lo && end <= hi) {
-		return 0;
-	}
-	sweet_ufs_guard_hits++;
-	if (sweet_ufs_guard_hits <= 50 || (sweet_ufs_guard_hits % 1000) == 0) {
-		char name[32] = "?";
-		proc_selfname(name, sizeof(name));
-		printf("SWEET UFS GUARD: %s write lun %u lba 0x%llx n %u from %s%s (allowed rel 0x%llx-0x%llx, hit %u)\n",
-		    sweet_ufs_guard == 2 ? "refused" : "would refuse", su.lun, lba, count, name,
-		    who == UFS_W_LOG ? " [sweetlog]" : "", lo, hi, sweet_ufs_guard_hits);
-	}
-	return sweet_ufs_guard == 2 ? EPERM : 0;
-}
 
 static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
 static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
@@ -314,6 +196,7 @@ static int _Atomic ufs_irq_on;
 static int _Atomic sweet_ufs_irq_spin_us = 25;
 static bool ufs_irq_attached;
 static bool ufs_in_reset;
+static bool ufs_crash_polled;
 static int ufs_irq_chan;
 static uint32_t _Atomic ufs_irq_waiting;
 static uint32_t ufs_irq_empty_run;
@@ -526,7 +409,7 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		goto out;
 	}
 	bool irq_mode = (os_atomic_load(&ufs_irq_on, acquire) != 0) && !ufs_in_reset &&
-	    su.ready && ml_get_interrupts_enabled() &&
+	    !ufs_crash_polled && su.ready && ml_get_interrupts_enabled() &&
 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
 	uint64_t irq_gen = irq_mode ? os_atomic_load(&ufs_irq_irqs, acquire) : 0;
 	if (irq_mode) {
@@ -537,7 +420,8 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 	uint64_t deadline;
 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
 	deadline += t_start;
-	bool sleepable = !irq_mode && su.wait && su.ready && ml_get_interrupts_enabled() &&
+	bool sleepable = !irq_mode && !ufs_crash_polled && su.wait && su.ready &&
+	    ml_get_interrupts_enabled() &&
 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
 	uint64_t spin_until = t_start, sleep_interval = 0, spin_step = 0;
 	nanoseconds_to_absolutetime(NSEC_PER_USEC, &spin_step);
@@ -2209,11 +2093,12 @@ ufs_bootbits(void)
 	return 0;
 }
 
-/* READ(10) of count device blocks at lba into the bounce buffer. */
+/* READ(10) of count device blocks at lba into the bounce buffer (sweet_ufs_lock held). */
 static int
-ufs_read_blocks(uint64_t lba, uint32_t count)
+ufs_read_blocks_locked(uint64_t lba, uint32_t count)
 {
-	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
+	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+	    lba > UINT32_MAX || count - 1u > UINT32_MAX - lba) {
 		return EINVAL;
 	}
 	uint8_t cdb[10] = {
@@ -2225,29 +2110,19 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
 }
 
 /*
- * WRITE(10) of count device blocks from the bounce buffer to lba. The range
- * must lie inside the partition: this is the only place data goes out.
+ * WRITE(10) of count device blocks from the bounce buffer to lba (sweet_ufs_lock held).
+ * Defense-in-depth hardware partition-bounds check in addition to core/nami_blkdev.
  */
 static int
-ufs_write_blocks(uint64_t lba, uint32_t count, int who)
+ufs_write_blocks_locked(uint64_t lba, uint32_t count)
 {
-	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
-	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
-	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+	if (!su.ready || !su.guard_writable || !su.guard_nblocks ||
+	    count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+	    lba < su.guard_first || lba - su.guard_first >= su.guard_nblocks ||
+	    count > su.guard_nblocks - (lba - su.guard_first) ||
+	    lba > UINT32_MAX || count - 1u > UINT32_MAX - lba) {
 		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
 		return EPERM;
-	}
-	uint64_t rel = lba - su.first_block;
-	if (ufs_guard_check(lba, rel, count, who)) {
-		return EPERM;
-	}
-	/* The HFS+ volume header or APFS NXSB superblock lives in block 0: follow a resize. */
-	if (who == UFS_W_FS && rel == 0) {
-		uint64_t vb = ufs_hfs_blocks((const uint8_t *)(su.dma + DMA_BOUNCE));
-		if (vb && vb != su.vol_blocks) {
-			printf("SWEET UFS GUARD: volume now %llu blocks\n", vb);
-			su.vol_blocks = vb;
-		}
 	}
 	uint8_t cdb[10] = {
 		0x2a, 0,
@@ -2258,64 +2133,10 @@ ufs_write_blocks(uint64_t lba, uint32_t count, int who)
 }
 
 static int
-ufs_sync_cache(void)
+ufs_sync_cache_locked(void)
 {
 	static const uint8_t cdb[10] = { 0x35 };       /* SYNCHRONIZE CACHE(10), whole LUN */
 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
-}
-
-static int
-ufs_find_partition(const char *want)
-{
-	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
-	int error = ufs_read_blocks(1, 1);
-	if (error) {
-		return error;
-	}
-	if (memcmp(b, "EFI PART", 8) != 0) {
-		printf("SWEET UFS: LUN %u has no GPT\n", su.lun);
-		return ENXIO;
-	}
-	uint64_t entry_lba;
-	uint32_t nent, esz;
-	memcpy(&entry_lba, b + 72, 8);
-	memcpy(&nent, b + 80, 4);
-	memcpy(&esz, b + 84, 4);
-	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
-		printf("SWEET UFS: unsupported GPT entries %u x %u\n", nent, esz);
-		return ENXIO;
-	}
-	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
-	if (error) {
-		return error;
-	}
-	for (uint32_t i = 0; i < nent; i++) {
-		const uint8_t *e = b + i * esz;
-		char name[37];
-		unsigned c;
-		for (c = 0; c < 36; c++) {
-			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
-			if (ch == 0 || ch > 0x7f) {
-				break;
-			}
-			name[c] = (char)ch;
-		}
-		name[c] = 0;
-		if (strcmp(name, want) != 0) {
-			continue;
-		}
-		uint64_t first, last;
-		memcpy(&first, e + 32, 8);
-		memcpy(&last, e + 40, 8);
-		if (last < first) {
-			return ENXIO;
-		}
-		su.first_block = first;
-		su.nblocks = last - first + 1;
-		return 0;
-	}
-	printf("SWEET UFS: no GPT partition named \"%s\"\n", want);
-	return ENOENT;
 }
 
 static int
@@ -2352,464 +2173,16 @@ ufs_take_over_host(void)
 	return 0;
 }
 
-static int
-sweet_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
-{
-	if (!su.ready) {
-		return ENXIO;
-	}
-	return ((flags & FWRITE) && !su.writable) ? EROFS : 0;
-}
+/* --------------------------------------------------------------------------
+ * core/nami_blkdev backend callbacks (SYS-20)
+ * -------------------------------------------------------------------------- */
 
 static int
-sweet_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
-{
-	return 0;
-}
-
-/*
- * Copy count bytes at partition byte offset off to/from the KERNEL buffer
- * kaddr through the DMA bounce buffer. *donep = bytes transferred.
- */
-static int
-sweet_ufs_xfer(uint64_t off, uint32_t count, caddr_t kaddr, bool rd, uint32_t *donep)
-{
-	int error = 0;
-	uint32_t done = 0;
-
-	lck_mtx_lock(&sweet_ufs_lock);
-	while (done < count) {
-		uint64_t pos = off + done;
-		uint64_t lba = pos / UFS_BLOCK;
-		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
-		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
-		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
-		void *bounce = (void *)(su.dma + DMA_BOUNCE);
-		if (rd) {
-			error = ufs_read_blocks(su.first_block + lba, blocks);
-			if (!error) {
-				memcpy(kaddr + done, (const char *)bounce + skip, want);
-			}
-		} else {
-			/* Partial device blocks at either end: read, merge, write back. */
-			if (skip || (want % UFS_BLOCK)) {
-				error = ufs_read_blocks(su.first_block + lba, blocks);
-			}
-			if (!error) {
-				memcpy((char *)bounce + skip, kaddr + done, want);
-				error = ufs_write_blocks(su.first_block + lba, blocks, UFS_W_FS);
-			}
-		}
-		if (error) {
-			break;
-		}
-		done += want;
-	}
-	lck_mtx_unlock(&sweet_ufs_lock);
-	*donep = done;
-	return error;
-}
-
-static void
-sweet_ufs_serve(buf_t bp)
-{
-	int error = 0;
-	caddr_t vaddr = NULL;
-	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
-	uint32_t count = buf_count(bp), done = 0;
-	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
-
-	bool rd = buf_flags(bp) & B_READ;
-
-	buf_setresid(bp, count);
-	if (!rd && !su.writable) {
-		error = EROFS;
-		goto done;
-	}
-	if (off > part_bytes || count > part_bytes - off) {
-		error = EINVAL;
-		goto done;
-	}
-	if (count == 0) {
-		goto done;
-	}
-	/*
-	 * A physio buffer (B_PHYS without a UPL) maps to the USER address,
-	 * which must not be memcpy'd to (PAN); the character device no longer
-	 * uses physio, so refuse rather than fault.
-	 */
-	if ((buf_flags(bp) & (B_PHYS | B_CLUSTER)) == B_PHYS) {
-		printf("SWEET UFS: B_PHYS buffer refused\n");
-		error = ENOTSUP;
-		goto done;
-	}
-	/*
-	 * (DSP-05) A write maps the pages READ-only. The arm pmap marks every page it maps writable into
-	 * kernel_pmap as modified (pmap_construct_pte: PP_ATTR_MODIFIED), so a writable buf_map() of a
-	 * page-out's UPL re-dirtied each page just after vm_object_upl_request cleared its modify bit: every
-	 * written-back page stayed dirty forever, and APFS's committer (rw_push_cb's ubc_msync on every file)
-	 * wrote all of them again on every commit -- ~80 MB/s of writes at idle. Reads still map writable.
-	 *
-	 * (FS-03) Reads map only this request's range too, not the whole UPL: the cluster layer splits one
-	 * UPL (up to several MB) into many requests, and buf_map() entered and removed the WHOLE UPL in
-	 * kernel_map for each of them. A legacy whole-UPL map can also exist only once per UPL, so two
-	 * requests of one UPL served concurrently (FS-04) would fail the second with EIO.
-	 */
-	if (buf_map_range_with_prot(bp, &vaddr, rd ? VM_PROT_DEFAULT : VM_PROT_READ)) {
-		error = EIO;
-		goto done;
-	}
-	error = sweet_ufs_xfer(off, count, vaddr, rd, &done);
-	buf_setresid(bp, count - done);
-	buf_unmap_range(bp);
-
-done:
-	if (error) {
-		buf_seterror(bp, error);
-	}
-	buf_biodone(bp);
-}
-
-/*
- * (FS-04) Requests that do not wait (B_ASYNC: the cluster layer's read-ahead, async write-behind) are
- * served by a driver thread of our own, so the thread that issued them goes on instead of spinning in
- * ufs_scsi_once() for the whole transfer. Requests that wait are still served in the caller's thread.
- * One worker: the controller has one slot (0) and one bounce buffer, both under sweet_ufs_lock, so a
- * second worker would only queue on the mutex. Completion (buf_biodone) runs in the worker.
- *
- * kern.sweet_ufs_async (boot-arg ufsasync, default 3): 1 queue async reads, 2 queue async writes,
- * 0 serve everything in the caller's thread as before. Runtime-settable: A/B inside one boot.
- * boot-arg ufsasyncpri: the worker's priority (default 47, BASEPRI_FOREGROUND). Not kernel priority:
- * the worker busy-spins on the controller (su.wait=0) and must not preempt UI threads for read-ahead;
- * not much lower either: a UI thread that faults on a page being read ahead waits for the worker.
- * A full queue serves the request inline.
- */
-#define UFS_QUEUE       128
-static buf_t ufs_q[UFS_QUEUE];
-static uint64_t ufs_q_t0[UFS_QUEUE];            /* mach_absolute_time() when queued */
-static uint64_t ufs_ms10, ufs_ms100;            /* 10 ms / 100 ms in absolute time */
-static uint32_t ufs_q_head, ufs_q_tail;         /* (ufs_q_lock) */
-static LCK_MTX_DECLARE(ufs_q_lock, &sweet_ufs_grp);
-static int sweet_ufs_async = 3;
-static bool ufs_q_running;
-static struct {
-	uint64_t queued_rd, queued_wr, inline_full, served;
-	uint32_t deepest;
-	uint64_t wait_max_abs[2], wait_sum_abs[2], served_rw[2];   /* [0] reads, [1] writes */
-	uint64_t over10ms[2], over100ms[2];
-} ufs_qs;
-
-static void
-ufs_async_worker(__unused void *arg, __unused wait_result_t wr)
-{
-	thread_set_thread_name(current_thread(), "sweet_ufs_async");
-	for (;;) {
-		lck_mtx_lock(&ufs_q_lock);
-		while (ufs_q_head == ufs_q_tail) {
-			msleep(&ufs_q_head, &ufs_q_lock, PRIBIO, "ufsq", NULL);
-		}
-		uint32_t i = ufs_q_head++ % UFS_QUEUE;
-		buf_t bp = ufs_q[i];
-		uint64_t waited = mach_absolute_time() - ufs_q_t0[i];
-		int w = (buf_flags(bp) & B_READ) ? 0 : 1;
-		ufs_qs.served++;
-		ufs_qs.served_rw[w]++;
-		ufs_qs.wait_sum_abs[w] += waited;
-		if (waited > ufs_qs.wait_max_abs[w]) {
-			ufs_qs.wait_max_abs[w] = waited;
-		}
-		ufs_qs.over10ms[w] += (waited > ufs_ms10);
-		ufs_qs.over100ms[w] += (waited > ufs_ms100);
-		lck_mtx_unlock(&ufs_q_lock);
-		sweet_ufs_serve(bp);
-	}
-}
-
-static void
-sweet_ufs_strategy(buf_t bp)
-{
-	int flags = buf_flags(bp);
-	int want = (flags & B_READ) ? 1 : 2;
-
-	if ((flags & B_ASYNC) && (sweet_ufs_async & want) && ufs_q_running) {
-		bool queued = false;
-		lck_mtx_lock(&ufs_q_lock);
-		uint32_t depth = ufs_q_tail - ufs_q_head;
-		if (depth < UFS_QUEUE) {
-			uint32_t i = ufs_q_tail++ % UFS_QUEUE;
-			ufs_q[i] = bp;
-			ufs_q_t0[i] = mach_absolute_time();
-			if (want == 1) {
-				ufs_qs.queued_rd++;
-			} else {
-				ufs_qs.queued_wr++;
-			}
-			if (depth + 1 > ufs_qs.deepest) {
-				ufs_qs.deepest = depth + 1;
-			}
-			queued = true;
-			wakeup_one((caddr_t)&ufs_q_head);
-		} else {
-			ufs_qs.inline_full++;
-		}
-		lck_mtx_unlock(&ufs_q_lock);
-		if (queued) {
-			return;
-		}
-	}
-	sweet_ufs_serve(bp);
-}
-
-static void
-ufs_async_start(void)
-{
-	uint32_t on = 3, pri = 47;     /* BASEPRI_FOREGROUND (osfmk/kern/sched.h, not exported to BSD) */
-	thread_t thread;
-
-	if (PE_parse_boot_argn("ufsasync", &on, sizeof(on))) {
-		sweet_ufs_async = (int)(on & 3);
-	}
-	nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &ufs_ms10);
-	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &ufs_ms100);
-	PE_parse_boot_argn("ufsasyncpri", &pri, sizeof(pri));
-	if (pri < 4 || pri > 81) {      /* MAXPRI_THROTTLE .. BASEPRI_KERNEL */
-		pri = 47;
-	}
-	if (nami_kpi_kernel_thread_start_priority(ufs_async_worker, NULL, (integer_t)pri, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
-		ufs_q_running = true;
-	} else {
-		printf("SWEET UFS: no async worker thread: every request served inline\n");
-	}
-	printf("SWEET UFS: async worker %s, kern.sweet_ufs_async=%d, priority %u\n",
-	    ufs_q_running ? "on" : "off", sweet_ufs_async, pri);
-}
-
-static int
-sysctl_sweet_ufs_async SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	int val = os_atomic_load(&sweet_ufs_async, relaxed);
-	int err = sysctl_handle_int(oidp, &val, 0, req);
-	if (err == 0 && req->newptr != USER_ADDR_NULL) {
-		if (val < 0 || val > 3) {
-			return EINVAL;
-		}
-		os_atomic_store(&sweet_ufs_async, val, relaxed);
-	}
-	return err;
-}
-
-SYSCTL_PROC(_nami_ufs, OID_AUTO, async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_ufs_async, "I",
-    "FS-04: B_ASYNC requests served by the driver worker: 1 reads, 2 writes, 0 none");
-
-static int
-sysctl_sweet_ufs_async_stats SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	char s[384];
-	uint64_t mx[2], sm[2];
-
-	lck_mtx_lock(&ufs_q_lock);
-	uint32_t depth = ufs_q_tail - ufs_q_head;
-	for (int w = 0; w < 2; w++) {
-		absolutetime_to_nanoseconds(ufs_qs.wait_max_abs[w], &mx[w]);
-		absolutetime_to_nanoseconds(ufs_qs.wait_sum_abs[w], &sm[w]);
-	}
-	int n = snprintf(s, sizeof(s),
-	    "mode %d worker %d queued_rd %llu queued_wr %llu served %llu inline_full %llu depth %u deepest %u | "
-	    "rd wait avg_us %llu max_us %llu >10ms %llu >100ms %llu | "
-	    "wr wait avg_us %llu max_us %llu >10ms %llu >100ms %llu",
-	    sweet_ufs_async, ufs_q_running, ufs_qs.queued_rd, ufs_qs.queued_wr, ufs_qs.served,
-	    ufs_qs.inline_full, depth, ufs_qs.deepest,
-	    ufs_qs.served_rw[0] ? sm[0] / ufs_qs.served_rw[0] / 1000 : 0, mx[0] / 1000,
-	    ufs_qs.over10ms[0], ufs_qs.over100ms[0],
-	    ufs_qs.served_rw[1] ? sm[1] / ufs_qs.served_rw[1] / 1000 : 0, mx[1] / 1000,
-	    ufs_qs.over10ms[1], ufs_qs.over100ms[1]);
-	lck_mtx_unlock(&ufs_q_lock);
-	return SYSCTL_OUT(req, s, (size_t)MIN(n, (int)sizeof(s) - 1) + 1);
-}
-SYSCTL_PROC(_nami_ufs, OID_AUTO, async_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_ufs_async_stats, "A", "FS-04: async worker counters");
-
-static int
-sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
-    __unused struct proc *p, int is_char)
-{
-	uint32_t *f = (uint32_t *)data;
-	uint64_t *o = (uint64_t *)data;
-
-	switch (cmd) {
-	case DKIOCGETBLOCKSIZE:
-		*f = su.secsize;
-		return 0;
-	case DKIOCSETBLOCKSIZE:
-		if (is_char) {
-			return ENODEV;
-		}
-		if (*f < DEV_BSIZE || *f > UFS_BLOCK || (*f & (*f - 1))) {
-			return EINVAL;
-		}
-		su.secsize = *f;
-		return 0;
-	case DKIOCGETPHYSICALBLOCKSIZE:
-		*f = UFS_BLOCK;
-		return 0;
-	case DKIOCGETBLOCKCOUNT:
-		*o = su.nblocks * UFS_BLOCK / su.secsize;
-		return 0;
-	case DKIOCISWRITABLE:
-		*f = su.writable;
-		return 0;
-	case DKIOCSYNCHRONIZE:
-	case DKIOCSYNCHRONIZECACHE: {
-		if (!su.writable) {
-			return 0;
-		}
-		lck_mtx_lock(&sweet_ufs_lock);
-		int error = ufs_sync_cache();
-		lck_mtx_unlock(&sweet_ufs_lock);
-		return error;
-	}
-	case DKIOCGETMAXBLOCKCOUNTREAD:
-		*o = BOUNCE_SIZE / su.secsize;
-		return 0;
-	case DKIOCGETMAXBLOCKCOUNTWRITE:
-		*o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
-		return 0;
-	case DKIOCGETMAXSEGMENTCOUNTREAD:
-	case DKIOCGETMAXSEGMENTCOUNTWRITE:
-		*o = 1;
-		return 0;
-	default:
-		return ENOTTY;
-	}
-}
-
-static int
-sweet_ufs_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
-{
-	return sweet_ufs_ioctl(dev, cmd, data, flag, p, 0);
-}
-
-static int
-sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
-{
-	return sweet_ufs_ioctl(dev, cmd, data, flag, p, 1);
-}
-
-static int
-sweet_ufs_psize(__unused dev_t dev)
-{
-	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
-}
-
-/*
- * Raw (character device) I/O: through a kernel buffer with uiomove, so the
- * user (or kernel) address in the uio is only touched by copyin/copyout.
- */
-#define RAW_CHUNK       (128u << 10)
-
-static int
-sweet_ufs_rw(struct uio *uio, bool rd)
-{
-	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
-	int error = 0;
-
-	if (!su.ready) {
-		return ENXIO;
-	}
-	if (!rd && !su.writable) {
-		return EROFS;
-	}
-	if (uio_offset(uio) < 0 || (uio_offset(uio) % su.secsize) || (uio_resid(uio) % su.secsize)) {
-		return EINVAL;
-	}
-	char *kbuf = kalloc_data(RAW_CHUNK, Z_WAITOK);
-	if (kbuf == NULL) {
-		return ENOMEM;
-	}
-	while (uio_resid(uio) > 0) {
-		uint64_t off = (uint64_t)uio_offset(uio);
-		if (off >= part_bytes) {
-			error = rd ? 0 : ENOSPC;
-			break;
-		}
-		uint32_t n = (uint32_t)MIN(MIN((uint64_t)uio_resid(uio), (uint64_t)RAW_CHUNK), part_bytes - off);
-		uint32_t done = 0;
-		if (rd) {
-			error = sweet_ufs_xfer(off, n, kbuf, true, &done);
-			if (done) {
-				int e2 = uiomove(kbuf, (int)done, uio);
-				error = error ? error : e2;
-			}
-		} else {
-			error = uiomove(kbuf, (int)n, uio);
-			if (error) {
-				break;
-			}
-			error = sweet_ufs_xfer(off, n, kbuf, false, &done);
-			if (done < n) {
-				/* Give back what was not written. */
-				uio_setresid(uio, uio_resid(uio) + (n - done));
-				uio_setoffset(uio, (off_t)(off + done));
-			}
-		}
-		if (error) {
-			break;
-		}
-	}
-	kfree_data(kbuf, RAW_CHUNK);
-	return error;
-}
-
-static int
-sweet_ufs_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
-{
-	return sweet_ufs_rw(uio, true);
-}
-
-static int
-sweet_ufs_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
-{
-	return sweet_ufs_rw(uio, false);
-}
-
-static const struct bdevsw sweet_ufs_bdevsw = {
-	.d_open     = sweet_ufs_open,
-	.d_close    = sweet_ufs_close,
-	.d_strategy = sweet_ufs_strategy,
-	.d_ioctl    = sweet_ufs_bioctl,
-	.d_dump     = eno_dump,
-	.d_psize    = sweet_ufs_psize,
-	.d_type     = D_DISK,
-};
-
-static const struct cdevsw sweet_ufs_cdevsw = {
-	.d_open       = sweet_ufs_open,
-	.d_close      = sweet_ufs_close,
-	.d_read       = sweet_ufs_read,
-	.d_write      = sweet_ufs_write,
-	.d_ioctl      = sweet_ufs_cioctl,
-	.d_stop       = eno_stop,
-	.d_reset      = eno_reset,
-	.d_ttys       = NULL,
-	.d_select     = eno_select,
-	.d_mmap       = eno_mmap,
-	.d_strategy   = eno_strat,
-	.d_reserved_1 = eno_getc,
-	.d_reserved_2 = eno_putc,
-	.d_type       = D_DISK,
-};
-
-static int
-sweet_ufs_init(void)
+ufs_blk_probe(__unused void *ctx, struct nami_blkdev_info *info_out)
 {
 	DTEntry node;
 	uintptr_t const *reg = NULL;
 	unsigned int size = 0;
-	char want[64] = "userdata";
 	int error;
 
 	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
@@ -2818,9 +2191,6 @@ sweet_ufs_init(void)
 		printf("SWEET UFS: no /sweet-ufs node in the device tree\n");
 		return ENXIO;
 	}
-	PE_parse_boot_argn("ufsroot", want, sizeof(want));
-	uint32_t rw = 0;
-	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
 	uint32_t cache = 0, wait = 0;
 	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
 	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
@@ -2829,6 +2199,10 @@ sweet_ufs_init(void)
 
 	su.regs_pa = (uint64_t)reg[0];
 	su.regs = ml_io_map(reg[0], reg[1]);
+	if (!su.regs) {
+		printf("SWEET UFS: ml_io_map(0x%llx) failed\n", su.regs_pa);
+		return ENXIO;
+	}
 	if (nami_kpi_kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("SWEET UFS: no contiguous DMA memory\n");
@@ -2840,7 +2214,6 @@ sweet_ufs_init(void)
 	}
 	su.dma_pa = ptoa_64(pn);
 	su.lun = 0;
-	su.secsize = DEV_BSIZE;
 
 	uint32_t rec = 0;
 	PE_parse_boot_argn("sweetufsrec", &rec, sizeof(rec));
@@ -2865,411 +2238,182 @@ sweet_ufs_init(void)
 		}
 	}
 	if (!error) {
-		error = ufs_find_partition(want);
-	}
-	if (!error && ufs_read_blocks(su.first_block, 1) == 0) {
-		su.vol_blocks = ufs_hfs_blocks((const uint8_t *)(su.dma + DMA_BOUNCE));
+		su.hw_ready = true;
 	}
 	lck_mtx_unlock(&sweet_ufs_lock);
 	if (error) {
 		return error;
 	}
 
-	su.bmajor = bdevsw_add(-1, &sweet_ufs_bdevsw);
-	if (su.bmajor < 0) {
-		return ENXIO;
-	}
-	su.cmajor = cdevsw_add_with_bdev(-1, &sweet_ufs_cdevsw, su.bmajor);
-	if (su.cmajor < 0) {
-		return ENXIO;
-	}
-	su.bdev = makedev(su.bmajor, 0);
-	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
-	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
-	/* Only now, with the partition bounds known, can writes be allowed. */
-	su.writable = (rw != 0);
-	su.ready = true;
-	{
-		uint32_t irq_want = 1, irq_id = 0, irq_spin = 25;
-		(void)nami_soc_irq(NAMI_IRQ_UFS, &irq_id);
-		PE_parse_boot_argn("sweetufsirq", &irq_want, sizeof(irq_want));
-		PE_parse_boot_argn("sweetufsirqid", &irq_id, sizeof(irq_id));
-		if (PE_parse_boot_argn("sweetufsirqspin", &irq_spin, sizeof(irq_spin)) && irq_spin <= 5000) {
-			os_atomic_store(&sweet_ufs_irq_spin_us, (int)irq_spin, relaxed);
-		}
-		ufs_irq_intid = irq_id;
-		if (irq_want) {
-			lck_mtx_lock(&sweet_ufs_lock);
-			int ie = ufs_irq_set_locked(true);
-			lck_mtx_unlock(&sweet_ufs_lock);
-			printf("SWEET UFS IRQ: on (INTID %u, spin %d us) -> %d\n",
-			    ufs_irq_intid, os_atomic_load(&sweet_ufs_irq_spin_us, relaxed), ie);
-		} else {
-			printf("SWEET UFS IRQ: off (boot-arg sweetufsirq=0; INTID %u, spin %d us, kern.sweet_ufs_irq=1 to enable)\n",
-			    ufs_irq_intid, os_atomic_load(&sweet_ufs_irq_spin_us, relaxed));
-		}
-	}
-	ufs_async_start();
-	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
-	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
-	    su.writable ? "read-write" : "read-only", su.dma_pa);
-	printf("SWEET UFS GUARD: mode %d, volume %llu of %llu blocks, tail %u blocks\n",
-	    sweet_ufs_guard, su.vol_blocks, su.nblocks, UFS_TAIL_BLOCKS);
-	sweet_log_start();
-	nami_startup_run();
+	info_out->block_size = UFS_BLOCK;
+	info_out->max_xfer_bytes = BOUNCE_SIZE;
+	info_out->total_blocks = 0;
+	info_out->flags = NAMI_BLKDEV_F_POLL_CRASH;
+	info_out->lun = su.lun;
 	return 0;
 }
 
-/*
- * Persistent console log flusher ("sweetlog"): the 4 MiB ring, uncached
- * mirrors, and sweet_log_append() live in core/nami_log.c (SYS-12 step 4).
- * Once the UFS partition is known and writable, sweet_log_thread() flushes
- * new ring blocks to the last 4 MiB + 4 KiB of the partition and registers
- * kick + polled crash_flush callbacks with core/nami_log.c.
- */
-#define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
-#define SWEET_LOG_SECS          10u
-
-static int sweet_log_chan;
-static uint32_t sweet_log_secs = SWEET_LOG_SECS;
-
-static void
-ufs_log_kick(void)
-{
-	wakeup(&sweet_log_chan);
-}
-
-struct sweet_log_header {
-	char magic[8];
-	uint32_t version, size;
-	uint64_t total, seq;
-	char uuid[40];          /* KRN-15: which kernel wrote it (zeros from older kernels) */
-};
-
-/*
- * KRN-15: a boot that TrustZone or the PMIC resets without a panic leaves no crash record, and RAM does not survive
- * the way through fastboot (kern.sweet_canary says "lost" every time). What does survive is the SWEETLOG area, until
- * the next boot's first flush: so read its last 64 KiB before that. kern.sweet_prevlog says what it is,
- * kern.sweet_prevlog_text is the text. While booting (SWEET_LOG_EARLY_S) the area is written every second.
- */
-#define SWEET_PREVLOG_MAX       (64u << 10)
-#define SWEET_LOG_EARLY_S       120u
-static char sweet_prevlog_text[SWEET_PREVLOG_MAX + 1];
-static uint32_t sweet_prevlog_len;
-static char sweet_prevlog[160] = "no log of the previous boot";
-SYSCTL_STRING(_nami_ufs, OID_AUTO, prevlog, CTLFLAG_RD | CTLFLAG_LOCKED, sweet_prevlog, sizeof(sweet_prevlog),
-    "KRN-15: the previous boot's console log on UFS, as it was last flushed (text: kern.sweet_prevlog_text)");
-
 static int
-sysctl_sweet_prevlog_text SYSCTL_HANDLER_ARGS
+ufs_blk_read(__unused void *ctx, uint64_t lba, uint32_t count, void *buf)
 {
-#pragma unused(oidp, arg1, arg2)
-	return SYSCTL_OUT(req, sweet_prevlog_text, sweet_prevlog_len + 1);
-}
-SYSCTL_PROC(_nami_ufs, OID_AUTO, prevlog_text, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_prevlog_text, "A", "KRN-15: the last 64 KiB of the previous boot's console log");
-
-static void
-sweet_prevlog_read(void)
-{
-	const uint8_t *bounce = (const uint8_t *)(su.dma + DMA_BOUNCE);
-	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
-	struct sweet_log_header h;
-
+	if (!su.hw_ready) {
+		return ENXIO;
+	}
+	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
+		return EINVAL;
+	}
 	lck_mtx_lock(&sweet_ufs_lock);
-	int error = ufs_read_blocks(base, 1);
-	if (!error) {
-		memcpy(&h, bounce, sizeof(h));
-		if (memcmp(h.magic, "SWEETLOG", 8) != 0 || h.version != 1 || h.size != SWEET_LOG_SIZE || h.total == 0) {
-			lck_mtx_unlock(&sweet_ufs_lock);
-			return;
-		}
-		uint64_t pos = h.total > SWEET_PREVLOG_MAX ? h.total - SWEET_PREVLOG_MAX : 0;
-		while (pos < h.total && !error) {
-			uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE), in = off % UFS_BLOCK;
-			uint32_t n = (uint32_t)MIN((uint64_t)(UFS_BLOCK - in), h.total - pos);
-
-			error = ufs_read_blocks(base + 1 + off / UFS_BLOCK, 1);
-			if (!error) {
-				memcpy(sweet_prevlog_text + sweet_prevlog_len, bounce + in, n);
-				sweet_prevlog_len += n;
-				pos += n;
-			}
-		}
+	int error = ufs_read_blocks_locked(lba, count);
+	if (error == 0) {
+		memcpy(buf, (const void *)(su.dma + DMA_BOUNCE), (size_t)count * UFS_BLOCK);
 	}
 	lck_mtx_unlock(&sweet_ufs_lock);
-	if (error) {
-		printf("SWEET LOG: reading the previous boot's log failed (%d)\n", error);
-		return;
-	}
-	for (uint32_t i = 0; i < sweet_prevlog_len; i++) {
-		if (sweet_prevlog_text[i] == 0) {
-			sweet_prevlog_text[i] = ' ';    /* it is read as one string */
-		}
-	}
-	h.uuid[sizeof(h.uuid) - 1] = 0;
-	snprintf(sweet_prevlog, sizeof(sweet_prevlog), "%llu bytes, %llu flushes, uuid %s", h.total, h.seq,
-	    h.uuid[0] ? h.uuid : "?");
-	printf("SWEET LOG: previous boot's log: %s\n", sweet_prevlog);
+	return error;
 }
 
-static void
-sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+static int
+ufs_blk_write(__unused void *ctx, uint64_t lba, uint32_t count, const void *buf)
 {
-	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
-	uint64_t flushed = 0, seq = 0;
-	void *bounce = (void *)(su.dma + DMA_BOUNCE);
-
-	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
-	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
-	for (;;) {
-		bool early = nami_log_abs_to_ms(mach_absolute_time()) < SWEET_LOG_EARLY_S * 1000ull;
-		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (early ? 1 : (int)sweet_log_secs));
-		uint64_t total = sweet_log_position();
-		if (total == flushed) {
-			continue;
-		}
-		uint64_t pos = total - flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : flushed;
-		int error = 0;
-
-		lck_mtx_lock(&sweet_ufs_lock);
-		while (pos < total && !error) {
-			uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
-			uint32_t blk = off / UFS_BLOCK;
-			uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
-			uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
-			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
-			nami_log_read_ring((uint64_t)blk * UFS_BLOCK, bounce, n * UFS_BLOCK);
-			error = ufs_write_blocks(base + 1 + blk, n, UFS_W_LOG);
-			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
-		}
-		if (!error) {
-			struct sweet_log_header h = {
-				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
-				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
-			};
-			strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
-			bzero(bounce, UFS_BLOCK);
-			memcpy(bounce, &h, sizeof(h));
-			error = ufs_write_blocks(base, 1, UFS_W_LOG);
-		}
-		if (!error) {
-			error = ufs_sync_cache();
-		}
-		lck_mtx_unlock(&sweet_ufs_lock);
-		if (error) {
-			printf("SWEET LOG: write failed (%d), stopping\n", error);
-			return;
-		}
-		flushed = total;
+	if (!su.ready) {
+		return ENXIO;
 	}
+	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	memcpy((void *)(su.dma + DMA_BOUNCE), buf, (size_t)count * UFS_BLOCK);
+	int error = ufs_write_blocks_locked(lba, count);
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return error;
 }
 
-/*
- * 1400 (SYS-01): UFS-backed crash record ("SWEETCR1") in the last 17 blocks of the
- * reserved scratch region right below SWEETLOG (1 header block + 16 data blocks = 64 KiB).
- * Survives TZ/XBL hard resets and WDT bites where RAM (alt_ramoops) is wiped.
- * Synchronous polled UFS write callable from panic() and WDT bark IRQ without taking mutexes.
- */
-#define SWEET_CRASH_DATA_BLOCKS 16u
-#define SWEET_CRASH_BLOCKS      (1u + SWEET_CRASH_DATA_BLOCKS)
-#define SWEET_CRASH_MAX         (SWEET_CRASH_DATA_BLOCKS * UFS_BLOCK)
-
-struct sweet_crash_header {
-	char     magic[8];      /* "SWEETCR1" */
-	uint32_t version;       /* 1 */
-	uint32_t len;           /* bytes of text in blocks 1..16 (<= 65536) */
-	uint32_t crc32;         /* CRC32 over text[0..len-1] */
-	uint32_t seq;           /* monotonic crash sequence */
-	uint64_t uptime_ns;     /* mach_absolute_time() in ns */
-	char     reason[32];    /* "panic", "wdt-bark", "manual" */
-	char     uuid[40];      /* kern.uuid */
-};
-
-static char sweet_crash_prev_text[SWEET_CRASH_MAX + 1];
-static uint32_t sweet_crash_prev_len;
-static uint32_t sweet_crash_seq;
-static uint32_t _Atomic sweet_crash_busy;
-
-#include <libkern/crc.h>
-
-static uint32_t
-sweet_crc32(const void *buf, uint32_t len)
+static int
+ufs_blk_flush(__unused void *ctx)
 {
-	return crc32(0, buf, len);
+	if (!su.ready) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	int error = ufs_sync_cache_locked();
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return error;
 }
 
-static uint64_t
-sweet_crash_lba(void)
+static bool
+ufs_crash_try_acquire(bool *locked_out)
 {
-	return su.first_block + su.nblocks - UFS_LOG_TAIL_BLOCKS - SWEET_CRASH_BLOCKS;
-}
-
-static void
-ufs_crash_flush(const char *reason)
-{
-	if (!su.ready || !su.writable || su.nblocks < UFS_TAIL_BLOCKS) {
-		return;
-	}
-	if (!os_atomic_cmpxchg(&sweet_crash_busy, 0u, 1u, acquire)) {
-		return;
-	}
 	bool locked = lck_mtx_try_lock(&sweet_ufs_lock);
 	/* Wait up to 200 ms to acquire sweet_ufs_lock and let in-flight UFS DMA settle. */
 	for (int i = 0; i < 2000; i++) {
 		if (!locked) {
 			locked = lck_mtx_try_lock(&sweet_ufs_lock);
 		}
-		if (locked && os_atomic_load(&ufs_dma_inflight, acquire) == 0 && ufs_rd(REG_UTRLDBR) == 0) {
+		if (locked && os_atomic_load(&ufs_dma_inflight, acquire) == 0 &&
+		    ufs_rd(REG_UTRLDBR) == 0) {
 			break;
 		}
 		delay(100);
 	}
+	*locked_out = locked;
 	if (os_atomic_load(&ufs_dma_inflight, acquire) != 0 || ufs_rd(REG_UTRLDBR) != 0) {
 		if (locked) {
 			lck_mtx_unlock(&sweet_ufs_lock);
+			*locked_out = false;
 		}
-		os_atomic_store(&sweet_crash_busy, 0u, release);
-		return;
+		return false;
 	}
-	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
-	uint8_t *dst = bounce + UFS_BLOCK;
-	uint64_t total = sweet_log_position();
-	uint32_t len = total > SWEET_CRASH_MAX ? SWEET_CRASH_MAX : (uint32_t)total;
-	uint64_t from = total - len;
-	bzero(bounce, SWEET_CRASH_BLOCKS * UFS_BLOCK);
-	nami_log_read_ring(from, dst, len);
-	struct sweet_crash_header h;
-	bzero(&h, sizeof(h));
-	memcpy(h.magic, "SWEETCR1", 8);
-	h.version = 1;
-	h.len = len;
-	h.crc32 = sweet_crc32(dst, len);
-	h.seq = ++sweet_crash_seq;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &h.uptime_ns);
-	strlcpy(h.reason, reason ? reason : "unknown", sizeof(h.reason));
-	strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
-	memcpy(bounce, &h, sizeof(h));
-	uint64_t lba = sweet_crash_lba();
-	if (ufs_write_blocks(lba, SWEET_CRASH_BLOCKS, UFS_W_LOG) == 0) {
-		(void)ufs_sync_cache();
+	return true;
+}
+
+static int
+ufs_blk_write_polled(__unused void *ctx, uint64_t lba, uint32_t count, const void *buf)
+{
+	if (!su.ready || !su.guard_writable) {
+		return EPERM;
 	}
+	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
+		return EINVAL;
+	}
+	bool locked = false;
+	if (!ufs_crash_try_acquire(&locked)) {
+		return EBUSY;
+	}
+	ufs_crash_polled = true;
+	memcpy((void *)(su.dma + DMA_BOUNCE), buf, (size_t)count * UFS_BLOCK);
+	int error = ufs_write_blocks_locked(lba, count);
+	ufs_crash_polled = false;
 	if (locked) {
 		lck_mtx_unlock(&sweet_ufs_lock);
 	}
-	os_atomic_store(&sweet_crash_busy, 0u, release);
+	return error;
+}
+
+static int
+ufs_blk_flush_polled(__unused void *ctx)
+{
+	if (!su.ready || !su.guard_writable) {
+		return EPERM;
+	}
+	bool locked = false;
+	if (!ufs_crash_try_acquire(&locked)) {
+		return EBUSY;
+	}
+	ufs_crash_polled = true;
+	int error = ufs_sync_cache_locked();
+	ufs_crash_polled = false;
+	if (locked) {
+		lck_mtx_unlock(&sweet_ufs_lock);
+	}
+	return error;
 }
 
 static void
-sweet_crash_read_boot(void)
+ufs_blk_on_ready(__unused void *ctx, uint64_t first_block, uint64_t nblocks, bool writable)
 {
-	if (!su.ready || su.nblocks < UFS_TAIL_BLOCKS) {
-		return;
+	su.guard_first = first_block;
+	su.guard_nblocks = nblocks;
+	su.guard_writable = writable;
+	su.ready = true;
+
+	uint32_t irq_want = 1, irq_id = 0, irq_spin = 25;
+	(void)nami_soc_irq(NAMI_IRQ_UFS, &irq_id);
+	PE_parse_boot_argn("sweetufsirq", &irq_want, sizeof(irq_want));
+	PE_parse_boot_argn("sweetufsirqid", &irq_id, sizeof(irq_id));
+	if (PE_parse_boot_argn("sweetufsirqspin", &irq_spin, sizeof(irq_spin)) && irq_spin <= 5000) {
+		os_atomic_store(&sweet_ufs_irq_spin_us, (int)irq_spin, relaxed);
 	}
-	uint64_t lba = sweet_crash_lba();
-	lck_mtx_lock(&sweet_ufs_lock);
-	int err = ufs_read_blocks(lba, SWEET_CRASH_BLOCKS);
-	if (err == 0) {
-		const uint8_t *bounce = (const uint8_t *)(su.dma + DMA_BOUNCE);
-		struct sweet_crash_header h;
-		memcpy(&h, bounce, sizeof(h));
-		if (memcmp(h.magic, "SWEETCR1", 8) == 0 && h.version == 1 && h.len <= SWEET_CRASH_MAX) {
-			uint32_t calc = sweet_crc32(bounce + UFS_BLOCK, h.len);
-			if (calc == h.crc32) {
-				sweet_crash_seq = h.seq;
-				sweet_crash_prev_len = h.len;
-				memcpy(sweet_crash_prev_text, bounce + UFS_BLOCK, h.len);
-				sweet_crash_prev_text[h.len] = '\0';
-				h.reason[sizeof(h.reason) - 1] = '\0';
-				h.uuid[sizeof(h.uuid) - 1] = '\0';
-				char summary[256];
-				snprintf(summary, sizeof(summary),
-				    "ufs crash #%u (%s), %u bytes, uptime %llu.%03llu s, uuid %s",
-				    h.seq, h.reason, h.len,
-				    h.uptime_ns / NSEC_PER_SEC, (h.uptime_ns % NSEC_PER_SEC) / NSEC_PER_MSEC,
-				    h.uuid);
-				nami_log_set_lastlog(summary);
-				printf("SWEET LASTLOG: %s\n", summary);
-			} else {
-				printf("SWEET LASTLOG: UFS crash CRC mismatch (got 0x%x want 0x%x)\n", calc, h.crc32);
-			}
-		}
+	ufs_irq_intid = irq_id;
+	if (irq_want) {
+		lck_mtx_lock(&sweet_ufs_lock);
+		int ie = ufs_irq_set_locked(true);
+		lck_mtx_unlock(&sweet_ufs_lock);
+		printf("SWEET UFS IRQ: on (INTID %u, spin %d us) -> %d\n",
+		    ufs_irq_intid, os_atomic_load(&sweet_ufs_irq_spin_us, relaxed), ie);
+	} else {
+		printf("SWEET UFS IRQ: off (boot-arg sweetufsirq=0; INTID %u, spin %d us, nami.ufs.irq=1 to enable)\n",
+		    ufs_irq_intid, os_atomic_load(&sweet_ufs_irq_spin_us, relaxed));
 	}
-	lck_mtx_unlock(&sweet_ufs_lock);
+	printf("SWEET UFS: LUN %u ready, first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+	    su.lun, first_block, (nblocks * UFS_BLOCK) >> 20,
+	    writable ? "read-write" : "read-only", su.dma_pa);
+	nami_touchid_register_rpmb_kset(sweet_rpmb_kset);
 }
 
-static int
-sysctl_sweet_lastlog_text SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	if (sweet_crash_prev_len == 0) {
-		return SYSCTL_OUT(req, "", 1);
-	}
-	return SYSCTL_OUT(req, sweet_crash_prev_text, sweet_crash_prev_len + 1);
-}
-SYSCTL_PROC(_nami_ufs, OID_AUTO, lastlog_text, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_lastlog_text, "A",
-    "1400 (SYS-01): previous boot's UFS crash record text (up to 64 KiB)");
-
-static int
-sysctl_sweet_crash_flush SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	int val = 0, changed = 0;
-	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
-	if (err == 0 && changed && val == 1) {
-		ufs_crash_flush("manual");
-	}
-	return err;
-}
-SYSCTL_PROC(_nami_ufs, OID_AUTO, crash_flush, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_crash_flush, "I",
-    "1400 (SYS-01): write 1 to flush last 64 KiB of klog to UFS crash slot now");
-
-static const struct nami_log_sink_ops ufs_log_sink = {
-	.kick        = ufs_log_kick,
-	.crash_flush = ufs_crash_flush,
+static const struct nami_blkdev_ops ufs_blkdev_ops = {
+	.name                = "ufs",
+	.probe               = ufs_blk_probe,
+	.read_blocks         = ufs_blk_read,
+	.write_blocks        = ufs_blk_write,
+	.flush               = ufs_blk_flush,
+	.write_blocks_polled = ufs_blk_write_polled,
+	.flush_polled        = ufs_blk_flush_polled,
+	.on_ready            = ufs_blk_on_ready,
 };
 
-#include "nami_touchid.h"
-
 static void
-sweet_log_start(void)
+sweet_ufs_register_blkdev(void)
 {
-	uint32_t on = 1;
-	thread_t thread;
-
-	nami_log_register_sink(&ufs_log_sink);
-	nami_touchid_register_rpmb_kset(sweet_rpmb_kset);
-	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
-	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
-		return;
-	}
-	PE_parse_boot_argn("ufslogsecs", &sweet_log_secs, sizeof(sweet_log_secs));
-	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
-		sweet_log_secs = SWEET_LOG_SECS;
-	}
-	sweet_crash_read_boot();        /* 1400 (SYS-01): read previous UFS crash record if present */
-	sweet_prevlog_read();           /* KRN-15: before the first flush writes over it */
-	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
-	}
+	(void)nami_blkdev_register(&ufs_blkdev_ops, NULL, NULL);
 }
-
-/* Root device for rd=ufsroot0 (IOFindBSDRoot). */
-int sweet_ufs_rootdev(dev_t *dev);
-
-int
-sweet_ufs_rootdev(dev_t *dev)
-{
-	if (!su.ready) {
-		int error = sweet_ufs_init();
-		if (error) {
-			return error;
-		}
-	}
-	*dev = su.bdev;
-	return 0;
-}
-NAMI_ROOTDEV_ENTRY("ufsroot0", sweet_ufs_rootdev);
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_ufs_register_blkdev);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

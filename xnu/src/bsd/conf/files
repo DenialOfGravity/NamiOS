@@ -114,6 +114,7 @@ bsd/dev/nami/core/nami_board.c		standard
 bsd/dev/nami/core/nami_fdt.c		standard
 bsd/dev/nami/core/nami_startup.c		standard
 bsd/dev/nami/core/nami_log.c		standard
+bsd/dev/nami/core/nami_blkdev.c		standard
 bsd/dev/nami/core/nami_haptic.c		standard
 bsd/dev/nami/core/nami_baseband.c		standard
 bsd/dev/nami/core/nami_pmu.c		standard

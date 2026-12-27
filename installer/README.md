@@ -114,6 +114,14 @@ End users shouldn't have to install Xcode SDKs or compile LLVM/XNU/Mesa from scr
     --kexts-dir ./my-device-kexts \
     --include-kext-sdk \
     --output ~/ios27-redfin-installer/dist/namios-oss-generic.tar.gz
+# One-command reproducible GitHub Release pack (tarballs + SDK + kexts + SHA256SUMS + release-manifest.json):
+python3 tools/mk-release.py --out ~/ios27-redfin-installer/dist/release-v27.3 --tag v27.3 --build-kexts
+# Equivalent installer CLI mode:
+./installer/ios27-installer pack-oss --release-pack \
+    --tag v27.3 --device redfin \
+    --generic-kernel path/to/kernel.development.nami \
+    --kexts-dir ./my-device-kexts \
+    --output ~/ios27-redfin-installer/dist/release-v27.3
 ```
 
 `pack-oss` includes **only** compiled MIT/APSL-2.0 code from this repository (`kernel.development.nami`, `shim-Image.lz4`, `NamiMetal.bundle`, `RedwoodAudio.driver`, `NamiHaptics.dylib`, `NamiFPS.dylib`, `ios27-shims/*.dylib`, allowlisted open-source `/var/local/bin` tools, `hm-env.default`, and `pacstrip`) plus a SHA-256 `ios27-oss-manifest.json`, and enforces a strict proprietary-file denylist so no Apple, Google, Qualcomm, or device-private file can ever enter the archive.

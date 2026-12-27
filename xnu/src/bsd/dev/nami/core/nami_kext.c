@@ -45,7 +45,7 @@
 #define NAMI_KEXT_PAGE_SIZE      0x4000ULL
 #define NAMI_KEXT_PAGE_MASK      (NAMI_KEXT_PAGE_SIZE - 1ULL)
 #define NAMI_KEXT_SUMMARY_MAX    1024u
-#define NAMI_KEXT_MAX_XNU_INIT   256u
+#define NAMI_KEXT_MAX_XNU_INIT   2048u
 
 _Static_assert(sizeof(struct startup_entry) == 24, "startup_entry size mismatch");
 
@@ -73,6 +73,7 @@ static char                    g_kext_summary[NAMI_KEXT_SUMMARY_MAX];
 
 static int _Atomic             g_mod_init_done;
 static bool                    g_fdt_resolvers_done;
+static const struct startup_entry *g_xnu_init_scratch[NAMI_KEXT_MAX_XNU_INIT];
 
 static uint32_t
 nami_kext_crc32_update(uint32_t crc, const uint8_t *buf, size_t len)
@@ -450,8 +451,9 @@ nami_kext_run_fdt_resolvers(void)
 static void
 nami_kext_run_xnu_init_phase(uint32_t min_sub_excl, uint32_t max_sub_incl)
 {
-	const struct startup_entry *list[NAMI_KEXT_MAX_XNU_INIT];
+	const struct startup_entry **list = g_xnu_init_scratch;
 	size_t n = 0;
+	size_t dropped = 0;
 
 	for (uint32_t i = 0; i < g_kext_total; i++) {
 		if (!g_kexts[i].accepted) {
@@ -469,9 +471,16 @@ nami_kext_run_xnu_init_phase(uint32_t min_sub_excl, uint32_t max_sub_incl)
 			if (sub > min_sub_excl && sub <= max_sub_incl && arr[j].func != NULL) {
 				if (n < NAMI_KEXT_MAX_XNU_INIT) {
 					list[n++] = &arr[j];
+				} else {
+					dropped++;
 				}
 			}
 		}
+	}
+
+	if (dropped > 0 && max_sub_incl >= STARTUP_SUB_KPRINTF) {
+		printf("NAMI KEXT: WARNING: dropped %zu __init_entry_set entries in phase (%u..%u] (cap=%u)\n",
+		    dropped, (unsigned)min_sub_excl, (unsigned)max_sub_incl, (unsigned)NAMI_KEXT_MAX_XNU_INIT);
 	}
 
 	/* Insertion sort by (subsystem, rank) matching XNU kernel_startup_bootstrap(). */
@@ -507,9 +516,16 @@ nami_kext_startup_locks(void)
 STARTUP(LOCKS, STARTUP_RANK_LAST, nami_kext_startup_locks);
 
 static void
+nami_kext_startup_zalloc(void)
+{
+	nami_kext_run_xnu_init_phase(STARTUP_SUB_LOCKS, STARTUP_SUB_ZALLOC);
+}
+STARTUP(ZALLOC, STARTUP_RANK_LAST, nami_kext_startup_zalloc);
+
+static void
 nami_kext_startup_sysctl(void)
 {
-	nami_kext_run_xnu_init_phase(STARTUP_SUB_LOCKS, STARTUP_SUB_SYSCTL);
+	nami_kext_run_xnu_init_phase(STARTUP_SUB_ZALLOC, STARTUP_SUB_SYSCTL);
 }
 STARTUP(SYSCTL, STARTUP_RANK_LAST, nami_kext_startup_sysctl);
 

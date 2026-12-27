@@ -497,6 +497,142 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
                 self.assertEqual(pa, int(pinfo["kexts"]["region_pa"], 16))
                 self.assertEqual(sz, int(pinfo["kexts"]["region_vmsize"], 16))
 
+    def test_inter_kext_symbol_resolution_and_duplicate_checks(self):
+        """Prelinker resolves inter-kext symbols, coalesces N_WEAK_DEF, and rejects duplicate non-weak defs."""
+        # kext_a exports _peer_helper_fn (section 1 __TEXT,__text + 0)
+        obj_a = _make_synthetic_macho_object(
+            meta_name="peer_a",
+            meta_ver="1.0.0",
+            kpi_abi=1,
+            text_bytes=struct.pack("<I", 0xD65F03C0),  # ret
+            symbols=[
+                ("_peer_helper_fn", nkl.N_EXT | nkl.N_SECT, 1, 0, 0),
+                ("_weak_shared_fn", nkl.N_EXT | nkl.N_SECT, 1, nkl.N_WEAK_DEF, 0),
+            ],
+        )
+        # kext_b calls _peer_helper_fn (undefined in kext_b, defined in kext_a) and also defines _weak_shared_fn
+        obj_b = _make_synthetic_macho_object(
+            meta_name="peer_b",
+            meta_ver="1.0.0",
+            kpi_abi=1,
+            text_bytes=struct.pack("<2I", 0x94000000, 0xD65F03C0),  # bl _peer_helper_fn; ret
+            text_relocs=[(0x00, 0, 1, 2, 1, nkl.ARM64_RELOC_BRANCH26)],
+            symbols=[
+                ("_peer_helper_fn", nkl.N_EXT | nkl.N_UNDF, 0, 0, 0),
+                ("_weak_shared_fn", nkl.N_EXT | nkl.N_SECT, 1, nkl.N_WEAK_DEF, 4),
+            ],
+        )
+        base_va = 0xFFFFFE0008000000
+        with tempfile.TemporaryDirectory(prefix="nami-kext-peer-") as td:
+            pa = Path(td) / "peer_a.kext"
+            pb = Path(td) / "peer_b.kext"
+            pa.write_bytes(obj_a)
+            pb.write_bytes(obj_b)
+            blob, info = nkl.prelink_kexts(
+                kernel_path=Path("/dev/null"),
+                kext_paths=[pa, pb],
+                base_va=base_va,
+                expected_abi=1,
+                kernel_syms={},
+            )
+            self.assertEqual(info["count"], 2)
+            self.assertEqual(info["kexts"][0]["peer_imports"], 0)
+            self.assertEqual(info["kexts"][1]["peer_imports"], 1)
+            parsed = nkl.verify_manifest(blob, expected_base_va=base_va)
+            va_a = parsed["entries"][0]["text_rx"][0]
+            va_b = parsed["entries"][1]["text_rx"][0]
+            insn = struct.unpack_from("<I", blob, va_b - base_va)[0]
+            imm26 = insn & 0x03FFFFFF
+            if imm26 & 0x02000000:
+                imm26 -= 0x04000000
+            self.assertEqual(va_b + (imm26 << 2), va_a)
+
+            # Duplicate non-weak symbol across two kexts must fail closed
+            obj_dup = _make_synthetic_macho_object(
+                meta_name="peer_dup",
+                meta_ver="1.0.0",
+                kpi_abi=1,
+                text_bytes=struct.pack("<I", 0xD65F03C0),
+                symbols=[("_peer_helper_fn", nkl.N_EXT | nkl.N_SECT, 1, 0, 0)],
+            )
+            pdup = Path(td) / "peer_dup.kext"
+            pdup.write_bytes(obj_dup)
+            with self.assertRaises(nkl.KextLinkError) as cm:
+                nkl.prelink_kexts(
+                    kernel_path=Path("/dev/null"),
+                    kext_paths=[pa, pdup],
+                    base_va=base_va,
+                    expected_abi=1,
+                    kernel_syms={},
+                )
+            self.assertIn("duplicate external symbol", str(cm.exception))
+
+    def test_compile_cpp_iokit_and_inter_kext_bundle(self):
+        """Compile real C++ IOKit OSMetaClass + inter-kext C/C++ pair and verify __mod_init_func relocation."""
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not mk_kext.default_xnu_sdk().is_dir():
+            self.skipTest("xnu-sdk not built")
+
+        with tempfile.TemporaryDirectory(prefix="nami-kext-cpp-") as td:
+            tmp = Path(td)
+            provider_c = tmp / "provider.c"
+            provider_c.write_text(
+                '''
+#include <stdint.h>
+#include "nami_kext.h"
+NAMI_KEXT_META("test_provider", "1.0.0");
+uint32_t test_provider_magic(void) { return 0x4E414D49u; }
+''',
+                encoding="utf-8",
+            )
+            consumer_cpp = tmp / "consumer.cpp"
+            consumer_cpp.write_text(
+                '''
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include "nami_kext.h"
+extern "C" uint32_t test_provider_magic(void);
+NAMI_KEXT_META("test_cpp_consumer", "1.0.0");
+
+class NamiTestKextService : public IOService {
+    OSDeclareDefaultStructors(NamiTestKextService);
+public:
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (!IOService::start(provider)) return false;
+        IOLog("NAMI TEST CPP: magic=0x%x\\n", test_provider_magic());
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
+''',
+                encoding="utf-8",
+            )
+            prov_kext = tmp / "provider.kext"
+            cons_kext = tmp / "consumer.kext"
+            mk_kext.compile_kext([provider_c], prov_kext)
+            cons_info = mk_kext.compile_kext([consumer_cpp], cons_kext, dep_kexts=[prov_kext])
+            sec_map = {(seg, sect): sz for seg, sect, sz in cons_info["meta"]["sections"]}
+            self.assertGreater(sec_map.get(("__DATA", "__mod_init_func"), 0), 0)
+
+            if DEFAULT_NODRIVERS_KERNEL.is_file():
+                blob, pinfo = nkl.prelink_kexts(
+                    DEFAULT_NODRIVERS_KERNEL,
+                    [prov_kext, cons_kext],
+                    base_va=0xFFFFFE0008000000,
+                )
+                self.assertEqual(pinfo["count"], 2)
+                self.assertEqual(pinfo["kexts"][1]["peer_imports"], 1)
+                self.assertGreater(pinfo["kexts"][1]["sections"]["mod_init"], 0)
+                parsed = nkl.verify_manifest(blob, expected_base_va=0xFFFFFE0008000000)
+                mod_va, mod_sz = parsed["entries"][1]["sec_mod_init"]
+                self.assertEqual(mod_sz, 8)
+                ctor_va = struct.unpack_from("<Q", blob, mod_va - 0xFFFFFE0008000000)[0]
+                text_va, text_sz = parsed["entries"][1]["text_rx"]
+                self.assertTrue(text_va <= ctor_va < text_va + text_sz)
+
 
 if __name__ == "__main__":
     unittest.main()

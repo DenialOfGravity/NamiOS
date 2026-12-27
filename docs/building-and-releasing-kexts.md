@@ -170,11 +170,29 @@ supporting early FDT / storage / display drivers before rootfs mount:
 
 ### Live commands
 
-- **Package an open-source release with generic kernel, kexts, and `nami-kext-sdk`:**
+- **Compile the full device driver stack into standalone drop-in `.kext` packs (`devices/<device>/kexts.toml`):**
+  ```bash
+  python3 tools/build-device-kexts.py --device redfin --out ./dist/redfin-kexts
+  python3 tools/nami-kext-link.py check \
+      --kernel ~/redfin27-build/work/xnu-nodrivers/dst/System/Library/Kernels/kernel.development.nami \
+      ./dist/redfin-kexts/qcom-sm7250.kext ./dist/redfin-kexts/periph-redfin.kext
+  ```
+- **Build a complete, reproducible GitHub Release pack (generic `NAMI_NO_DRIVERS=1` kernel + `shim-Image.lz4` + `nami-kext-sdk.tar.gz` + prebuilt `.kext` pack + `NamiMetal.bundle` + OSS phone tools + `SHA256SUMS` + `release-manifest.json`):**
+  ```bash
+  python3 tools/mk-release.py --out dist/release-v27.3 --tag v27.3 --build-kexts
+  # Or via the installer CLI directly (with prebuilt kexts):
+  ./installer/ios27-installer pack-oss --release-pack \
+      --tag v27.3 \
+      --device redfin \
+      --generic-kernel path/to/kernel.development.nami \
+      --kexts-dir ./dist/redfin-kexts \
+      --output dist/release-v27.3
+  ```
+- **Package a single open-source tarball with generic kernel, kexts, and `nami-kext-sdk`:**
   ```bash
   ./installer/ios27-installer pack-oss \
       --generic-kernel path/to/kernel.development.nami \
-      --kexts-dir ./my-device-kexts \
+      --kexts-dir ./dist/redfin-kexts \
       --include-kext-sdk \
       --output dist/namios-oss.tar.gz
   ```

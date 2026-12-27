@@ -29,6 +29,7 @@ from typing import Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXPORTS_DIR = REPO_ROOT / "xnu" / "src" / "config"
+DEFAULT_CORE_EXPORTS = REPO_ROOT / "tools" / "nami-core.exports"
 
 PAGE_SIZE = 0x4000  # 16 KiB ARM64 granule
 PAGE_MASK = PAGE_SIZE - 1
@@ -73,6 +74,7 @@ N_UNDF = 0x0
 N_ABS = 0x2
 N_INDR = 0xA
 N_SECT = 0xE
+N_WEAK_DEF = 0x0080
 
 # ARM64 Mach-O relocation types (<mach-o/arm64/reloc.h>)
 ARM64_RELOC_UNSIGNED = 0
@@ -188,6 +190,10 @@ class MachOSymbol:
     @property
     def is_defined(self) -> bool:
         return (not self.is_stab) and self.kind in (N_SECT, N_ABS)
+
+    @property
+    def is_weak_def(self) -> bool:
+        return (self.n_desc & N_WEAK_DEF) != 0
 
 
 @dataclass
@@ -383,6 +389,8 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
     symoff, nsyms, stroff, strsize = symtab_info
     strtab = buf[stroff : stroff + strsize]
     syms: dict[str, int] = {}
+    local_syms: dict[str, int] = {}
+    local_counts: dict[str, int] = {}
     for idx in range(nsyms):
         n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + idx * 16)
         if n_type & N_STAB:
@@ -390,14 +398,24 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
         kind = n_type & N_TYPE
         if kind not in (N_SECT, N_ABS):
             continue
-        if not (n_type & N_EXT):
-            continue
         if n_strx >= len(strtab):
             continue
         end = strtab.find(b"\x00", n_strx)
         name = strtab[n_strx : end if end != -1 else len(strtab)].decode("utf-8", "replace")
-        if name:
+        if not name:
+            continue
+        if n_type & N_EXT:
             syms[name] = n_value
+        else:
+            local_counts[name] = local_counts.get(name, 0) + 1
+            local_syms[name] = n_value
+
+    # Include uniquely-named private-extern/hidden kernel symbols (e.g., XNU's
+    # __exported_push_hidden startup helpers ___zone_site_register, _lck_*_startup_init,
+    # _sysctl_register_oid_early, and _sysctl__nami_*_children) without shadowing globals.
+    for name, val in local_syms.items():
+        if name not in syms and local_counts.get(name) == 1:
+            syms[name] = val
 
     # Read embedded `nami_kext_kernel_kpi_abi_version` uint32 if present in the kernel binary.
     kpi_ver: int | None = None
@@ -455,6 +473,8 @@ def load_kpi_allowlist(
                 f for f in exp_files
                 if not re.search(r"\.x86_64|^Unused|^Kasan|^Kcov", f.name)
             ]
+            if exp_path.resolve() == DEFAULT_EXPORTS_DIR.resolve() and DEFAULT_CORE_EXPORTS.is_file():
+                files.append(DEFAULT_CORE_EXPORTS)
         elif txt.is_file():
             files = [txt]
 
@@ -489,12 +509,16 @@ def load_kpi_allowlist(
 
 
 def dump_kpi_export_list(exports_dir: str | os.PathLike[str] | None = None) -> list[str]:
-    """Return sorted deduplicated export patterns from `xnu/src/config/*.exports` for SDK packaging."""
+    """Return sorted deduplicated export patterns from `xnu/src/config/*.exports` + `nami-core.exports`."""
     exp_path = Path(exports_dir) if exports_dir else DEFAULT_EXPORTS_DIR
     entries: set[str] = set()
-    for f in sorted(exp_path.glob("*.exports")):
-        if re.search(r"\.x86_64|^Unused|^Kasan|^Kcov", f.name):
-            continue
+    files = [
+        f for f in sorted(exp_path.glob("*.exports"))
+        if not re.search(r"\.x86_64|^Unused|^Kasan|^Kcov", f.name)
+    ]
+    if exp_path.resolve() == DEFAULT_EXPORTS_DIR.resolve() and DEFAULT_CORE_EXPORTS.is_file():
+        files.append(DEFAULT_CORE_EXPORTS)
+    for f in files:
         for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
             clean = line.split("#", 1)[0].strip()
             if not clean:
@@ -831,19 +855,39 @@ def prelink_kexts(
         layouts = [_prepare_layout(k, reserve_veneers=reserve_veneers[i]) for i, k in enumerate(parsed)]
         end_va = _assign_vas(layouts, payload_start_va)
 
-        # Build inter-kext external defined symbol table
+        # Build inter-kext external defined symbol table (with weak coalescing & conflict check)
         peer_syms: dict[str, int] = {}
+        peer_owners: dict[str, tuple[str, bool]] = {}  # sym -> (kext_name, is_weak)
         for lay in layouts:
             for sym in lay.kext.symbols:
-                if sym.is_ext and sym.is_defined and sym.name:
+                if not (sym.is_ext and sym.name):
+                    continue
+                va: int | None = None
+                if sym.is_defined:
                     if sym.kind == N_ABS:
-                        peer_syms[sym.name] = sym.n_value
+                        va = sym.n_value
                     elif sym.kind == N_SECT:
                         sec = lay.kext.sections[sym.n_sect - 1]
                         if sec.bucket:
-                            peer_syms[sym.name] = sec.new_va + (sym.n_value - sec.orig_addr)
-                elif sym.is_ext and sym.is_common and sym.name:
-                    peer_syms[sym.name] = lay.common_va[sym.index]
+                            va = sec.new_va + (sym.n_value - sec.orig_addr)
+                elif sym.is_common:
+                    va = lay.common_va[sym.index]
+                if va is None:
+                    continue
+                prev = peer_owners.get(sym.name)
+                if prev is not None:
+                    prev_owner, prev_weak = prev
+                    if (not prev_weak) and (not sym.is_weak_def) and prev_owner != lay.kext.meta_name:
+                        raise KextLinkError(
+                            f"duplicate external symbol '{sym.name}' defined by both "
+                            f"'{prev_owner}' and '{lay.kext.meta_name}'"
+                        )
+                    if prev_weak and not sym.is_weak_def:
+                        peer_syms[sym.name] = va
+                        peer_owners[sym.name] = (lay.kext.meta_name, False)
+                else:
+                    peer_syms[sym.name] = va
+                    peer_owners[sym.name] = (lay.kext.meta_name, sym.is_weak_def)
 
         # Check all symbols and determine if any BRANCH26 exceeds ±128 MiB
         need_retry = False
@@ -1108,6 +1152,14 @@ def prelink_kexts(
             *sec_meta,
         )
 
+        # Count inter-kext symbol imports resolved from peer kexts in this bundle
+        peer_imports = sorted(
+            {
+                s.name for s in lay.kext.symbols
+                if s.is_undef and s.name and s.name in peer_syms
+            }
+        )
+
         kext_summaries.append({
             "name": lay.kext.meta_name,
             "version": lay.kext.meta_version,
@@ -1118,6 +1170,7 @@ def prelink_kexts(
             "relocs": reloc_count,
             "got_slots": len(lay.got_syms),
             "veneers": len(veneer_map),
+            "peer_imports": len(peer_imports),
             "sections": {
                 "fdt": sec_fdt[1],
                 "mod_init": sec_mod_init[1],
@@ -1278,7 +1331,13 @@ def main() -> int:
         if args.cmd == "check":
             _, info = prelink_kexts(args.kernel, args.kexts, base_va=0xFFFFFE0008000000, exports_dir=args.exports_dir)
             for k in info["kexts"]:
-                print(f"OK: {k['name']}@{k['version']} abi={k['kpi_abi_version']} relocs={k['relocs']} got={k['got_slots']}")
+                secs = k["sections"]
+                print(
+                    f"OK: {k['name']}@{k['version']} abi={k['kpi_abi_version']} "
+                    f"relocs={k['relocs']} got={k['got_slots']} peer_imports={k['peer_imports']} "
+                    f"(fdt={secs['fdt']} mod_init={secs['mod_init']} iokit_pub={secs['iokit_pub']} "
+                    f"startup={secs['startup']} xnu_init={secs['xnu_init']})"
+                )
             return 0
         if args.cmd == "prelink":
             base_va = int(args.base_va, 0)

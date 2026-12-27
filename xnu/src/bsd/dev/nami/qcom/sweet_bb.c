@@ -3024,4 +3024,26 @@ sweet_bb_init(void)
 		SAY("no thread: nothing will move\n");
 	}
 }
+
+#include "nami_baseband.h"
+#include "nami_startup.h"
+
+static uint32_t
+sbb_get_flags(void)
+{
+	return sweet_bb;
+}
+
+static const struct nami_bb_ops sweet_bb_ops = {
+	.flags = sbb_get_flags,
+	.c2w   = sweet_qmux_c2w,
+};
+
+static void
+sweet_bb_startup(void)
+{
+	nami_bb_register(&sweet_bb_ops);
+	sweet_bb_init();
+}
+NAMI_STARTUP_ENTRY(185, "bb", sweet_bb_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

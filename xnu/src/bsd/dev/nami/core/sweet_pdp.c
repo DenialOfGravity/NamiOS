@@ -46,10 +46,9 @@
 #include <net/dlil.h>
 #include <netinet/in.h>
 #include "sweet_pdp.h"
+#include "nami_baseband.h"
 
 #define SAY(fmt, ...)   printf("SWEET PDP: " fmt, ##__VA_ARGS__)
-
-extern uint32_t sweet_bb;               /* sweet_bb.c (RO kern.sweet_bb) */
 
 struct pdp_unit {
 	ifnet_t         ifp;
@@ -83,7 +82,7 @@ sweet_pdp_enabled(void)
 	if (pdp_on < 0) {
 		uint32_t v = 0;
 		PE_parse_boot_argn("sweetbb", &v, sizeof(v));
-		pdp_on = ((v | sweet_bb) & SWEET_PDP_SBB_BIT) ? 1 : 0;
+		pdp_on = ((v | nami_bb_flags()) & SWEET_PDP_SBB_BIT) ? 1 : 0;
 	}
 	return pdp_on == 1;
 }

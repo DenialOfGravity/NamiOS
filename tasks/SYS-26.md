@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-26` (worktree `~/wt27/SYS-26`) |
 | Priority | tier 3 of 4 |
@@ -72,3 +72,4 @@ Because those three layers live together, porting a phone with a different OLED 
   paths cached/atomic and benchmark before merging.
 
 ## Result log
+- 2026-12-27 13:48 SYS-26/antigravity [r27-sys25-1 (05D0D488)]: Host implementation complete on task/SYS-26 (d344f157, base 373b347b). Learnings read: display L33-L40, kernel L16-L18, power L31-L33, build L1-L13. Extracted Pixel 5 S6E3HC2 OLED DCS sequences (brightness 0x51, 60/90 Hz 0x53, TE2 scanlines, DSP-17 sleep/wake blank/unblank, DSP-20 AAB curves, 101-entry marketing table) into periph/nami_panel_s6e3hc2.c (gated by optional config_nami_drivers) registering via new core/nami_panel.h at STARTUP(TUNABLES). Added struct nami_dpu_ops + warm linear framebuffer fallback ('warm-linear-fb', NAMI_DISP_MOD_LINEAR) + nami.display.panel sysctl in core/nami_display.{h,c}, and wired SweetFramebuffer.cpp to cached fPanel/fDsiHost/fBlCaps and qcom-sde-dpu registration with zero hot-path overhead. Host checks pass: tools/tests/test_sys26_panel_dpu.py (3/3 ok, incl. real Pixel 5 merged DTB), full XNU build ok (builds/xnu/task_SYS-26-d344f15703/kernel.development.nami.gz, 7367069 B, sha 4b935895, ISA ok), NAMI_NO_DRIVERS=1 link ok (builds/xnu/task_SYS-26-d344f15703-nodrivers, 6272067 B, sha 76814e7f, nami_panel_s6e3hc2.o confirmed excluded), layer-audit.py --check ok (call: 0, kpi: 0, hw: 5/0 new), xnu-diff-audit.py --check PASS. Phone untouched. Next: await Pixel 5 access (after SYS-25 merges) for RAM-boot verification (90/60 Hz, brightness/AAB, sleep/wake blanking, UBWC-off pa27 shot --panel + restore UBWC, short transition-bench.py, 0 panics/CRASH).

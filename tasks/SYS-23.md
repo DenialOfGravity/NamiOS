@@ -63,3 +63,4 @@ function pointers and panic.
 
 ## Result log
 - 2026-12-27 14:20 SYS-23/antigravity [r27-sys28-1 (A8628D51)]: Started SYS-23 in ~/wt27/SYS-23; read learnings kernel L10-L18 and build L1-L13 (notably build L9/L12/L13 and kernel L14/L17); auditing all core/nami_*.h ops structs and registrants.
+- 2026-12-27 14:30 SYS-23/antigravity [r27-sys28-1 (A8628D51)]: Host Steps 1-3 complete (560343e0): core/nami_abi.h + nami_kpi_abi_version(), 31/31 ops/registration structs & 32 registrants versioned, check-nami-abi.py + test_nami_abi.py + all existing host tests pass, NAMI_NO_DRIVERS=1 + full XNU build ok (builds/xnu/task_SYS-23-560343e0d8), layer-audit call:0 kpi:0; packing r27-sys23-1 on base r27-sys28-1 and RAM-booting.

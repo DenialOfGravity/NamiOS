@@ -62,3 +62,4 @@ function pointers and panic.
   `*_register*()` call, never on the per-frame or per-interrupt hot path!
 
 ## Result log
+- 2026-12-27 14:20 SYS-23/antigravity [r27-sys28-1 (A8628D51)]: Started SYS-23 in ~/wt27/SYS-23; read learnings kernel L10-L18 and build L1-L13 (notably build L9/L12/L13 and kernel L14/L17); auditing all core/nami_*.h ops structs and registrants.

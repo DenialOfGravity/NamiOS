@@ -70,6 +70,19 @@ struct shimlog {
 };
 _Static_assert(sizeof(struct shimlog) == 32, "bsd/dev/nami/core/sweet_shimlog.c layout");
 
+/*
+ * ABL's live Linux FDT handed to XNU (bsd/dev/nami/core/nami_fdt.{c,h}): copied right
+ * behind boot_args (page-aligned), with this 32-byte trailer placed immediately below
+ * shimlog (topOfKernelData - SHIMLOG_SIZE - 32). Leaves boot_args and SWEETSHL intact.
+ */
+#define NAMI_FDT_MAX_SIZE	(2UL * 1024UL * 1024UL)
+struct nami_fdt_handoff {
+	char magic[8];			/* "NAMIFDT\0" */
+	uint32_t version, fdt_size;	/* 1; totalsize */
+	uint64_t fdt_pa, orig_fdt_pa;	/* copied PA; original ABL x0 PA */
+};
+_Static_assert(sizeof(struct nami_fdt_handoff) == 32, "bsd/dev/nami/core/nami_fdt.h layout");
+
 static int magic_ok(const volatile char *m, const char *want)
 {
 	for (int i = 0; i < 8; i++)
@@ -195,14 +208,48 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	log_printf("loader: %u segments, end %lx, %lu bytes in %lu ms\n", p->nsegs,
 		   p->kernel_end + pa_of_va_base, total_bytes, ms_now() - t0);
 
-	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
+	/* ADT, boot_args, optional ABL FDT + trailer, then shimlog; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
 	copy_wide(adt_pa, pa + p->adt_off, p->adt_size);
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
-	uintptr_t shl_pa = ba_pa + PAGE_16K;
+	uintptr_t fdt_pa = ba_pa + PAGE_16K;
+	uint32_t fdt_size = fdt_totalsize(dtb, NAMI_FDT_MAX_SIZE);
+	uintptr_t fdt_region = 0;
+	if (fdt_size) {
+		uintptr_t need = (fdt_size + sizeof(struct nami_fdt_handoff) + PAGE_16K - 1) & ~(PAGE_16K - 1);
+		uintptr_t cand_top = fdt_pa + need + SHIMLOG_SIZE;
+		int overlaps_src = (dtb + fdt_size > p->phys_base && dtb < cand_top);
+		if (!overlaps_src && cand_top <= p->phys_base + p->mem_size) {
+			fdt_region = need;
+		} else {
+			log_printf("loader: fdt skipped (dtb %lx size %u overlap=%d)\n",
+				   (uint64_t)dtb, fdt_size, overlaps_src);
+			fdt_size = 0;
+		}
+	}
+	uintptr_t shl_pa = fdt_pa + fdt_region;
 	uintptr_t top = shl_pa + SHIMLOG_SIZE;
 
-	fill_wide(ba_pa, 0, PAGE_16K + SHIMLOG_SIZE);
+	fill_wide(ba_pa, 0, PAGE_16K);
+	fill_wide(shl_pa, 0, SHIMLOG_SIZE);
+	if (fdt_size) {
+		uint64_t tfdt = ms_now();
+		copy_wide(fdt_pa, dtb, fdt_size);
+		uintptr_t pad_start = (fdt_pa + fdt_size + 15UL) & ~15UL;
+		if (pad_start < shl_pa)
+			fill_wide(pad_start, 0, shl_pa - pad_start);
+		volatile struct nami_fdt_handoff *fh =
+			(volatile struct nami_fdt_handoff *)(shl_pa - sizeof(struct nami_fdt_handoff));
+		const char *fm = "NAMIFDT";
+		for (int i = 0; i < 8; i++)
+			fh->magic[i] = fm[i];
+		fh->version = 1;
+		fh->fdt_size = fdt_size;
+		fh->fdt_pa = fdt_pa;
+		fh->orig_fdt_pa = dtb;
+		log_printf("loader: fdt %lx -> %lx (%u bytes) in %lu ms\n",
+			   (uint64_t)dtb, (uint64_t)fdt_pa, fdt_size, ms_now() - tfdt);
+	}
 	volatile struct boot_args *ba = (volatile struct boot_args *)ba_pa;
 	ba->Revision = 2;
 	ba->Version = 2;

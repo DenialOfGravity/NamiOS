@@ -1,12 +1,15 @@
 /*
- * nami_board_dt.c — Runtime board metadata & SoC address/IRQ/stream table (SYS-11).
+ * nami_board_dt.c — Runtime board metadata & SoC address/IRQ/stream table (SYS-11 + SYS-13).
  *
- * Reads /chosen/nami-board once in PE_init_platform(FALSE, ...) right after
- * SecureDTInit() (before arm_vm_init()) and copies all strings, 64-bit PAs,
- * 32-bit GIC INTIDs, and (sid, mask) SMMU stream tuples into static kernel
- * buffers. No pointers into the ADT are kept, and there is no compiled-in
- * board fallback: a missing /chosen/nami-board panics clearly on the early
- * framebuffer console.
+ * Reads /chosen/nami-board (ADT) and ABL's live Linux FDT (handed off via the
+ * NAMIFDT trailer below shimlog) once in PE_init_platform(FALSE, ...) right
+ * after SecureDTInit() (before arm_vm_init()), copying all values into static
+ * kernel buffers.
+ *
+ * Precedence: /chosen/nami-board (device.toml) always wins over live FDT.
+ * Live FDT fills every SoC PA, IRQ, and SMMU stream key not explicitly set in
+ * /chosen/nami-board, and cross-checks keys present in both (recording any
+ * disagreement in nami.board.fdt_diff).
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI) || defined(ARM64_BOARD_CONFIG_SWEET)
 
@@ -15,6 +18,7 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/nami_board.h>
 #include <pexpert/arm64/nami_board_gen.h>
+#include "../../bsd/dev/nami/core/nami_fdt.h"
 
 #define NAMI_BOARD_STR_MAX      128
 #define NAMI_BOARD_DEFAULTS_MAX 1024
@@ -24,9 +28,13 @@ static char nami_dt_model[NAMI_BOARD_STR_MAX];
 static char nami_dt_soc[64];
 static char nami_dt_gpu_model[64];
 static char nami_dt_defaults[NAMI_BOARD_DEFAULTS_MAX];
-static char nami_dt_source[16] = "uninit";
+static char nami_dt_source[32] = "uninit";
 static char nami_dt_missing[1024];
 static bool nami_dt_missing_trunc = false;
+
+static char nami_dt_fdt_counts[128];
+static char nami_dt_fdt_diff[1024];
+static bool nami_dt_fdt_diff_trunc = false;
 
 static uint64_t nami_dt_pa[NAMI_PA_COUNT];
 static bool nami_dt_pa_valid[NAMI_PA_COUNT];
@@ -100,27 +108,116 @@ nami_copy_dt_str(DTEntry entry, const char *prop_name, char *dst, size_t dst_len
 }
 
 static void
-nami_append_missing(const char *key)
+nami_buf_append_token(char *buf, size_t cap, bool *trunc, const char *tok)
 {
-	if (nami_dt_missing_trunc) {
+	if (*trunc || tok == NULL) {
 		return;
 	}
-	size_t cur = strlen(nami_dt_missing);
-	size_t klen = strlen(key);
-	size_t need = (cur ? 1 : 0) + klen;
-	/* Reserve 5 bytes for " ...\0" if we have to truncate. */
-	if (cur + need + 5 >= sizeof(nami_dt_missing)) {
-		if (cur + 5 <= sizeof(nami_dt_missing)) {
-			memcpy(nami_dt_missing + cur, " ...", 5);
+	size_t cur = strlen(buf);
+	size_t tlen = strlen(tok);
+	size_t need = (cur ? 1 : 0) + tlen;
+	if (cur + need + 5 >= cap) {
+		if (cur + 5 <= cap) {
+			memcpy(buf + cur, " ...", 5);
 		}
-		nami_dt_missing_trunc = true;
+		*trunc = true;
 		return;
 	}
 	if (cur) {
-		nami_dt_missing[cur++] = ' ';
+		buf[cur++] = ' ';
 	}
-	memcpy(nami_dt_missing + cur, key, klen);
-	nami_dt_missing[cur + klen] = '\0';
+	memcpy(buf + cur, tok, tlen);
+	buf[cur + tlen] = '\0';
+}
+
+static void
+nami_append_missing(const char *key)
+{
+	nami_buf_append_token(nami_dt_missing, sizeof(nami_dt_missing),
+	    &nami_dt_missing_trunc, key);
+}
+
+static char *
+nami_fmt_u64(char *p, char *end, uint64_t val, bool hex)
+{
+	char tmp[24];
+	int n = 0;
+	if (hex) {
+		if (p + 2 < end) {
+			*p++ = '0';
+			*p++ = 'x';
+		}
+		if (val == 0) {
+			tmp[n++] = '0';
+		} else {
+			while (val != 0 && n < (int)sizeof(tmp)) {
+				unsigned d = (unsigned)(val & 0xfULL);
+				tmp[n++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+				val >>= 4;
+			}
+		}
+	} else {
+		if (val == 0) {
+			tmp[n++] = '0';
+		} else {
+			while (val != 0 && n < (int)sizeof(tmp)) {
+				tmp[n++] = (char)('0' + (val % 10ULL));
+				val /= 10ULL;
+			}
+		}
+	}
+	while (n > 0 && p + 1 < end) {
+		*p++ = tmp[--n];
+	}
+	*p = '\0';
+	return p;
+}
+
+static char *
+nami_fmt_str(char *p, char *end, const char *s)
+{
+	while (*s && p + 1 < end) {
+		*p++ = *s++;
+	}
+	*p = '\0';
+	return p;
+}
+
+static void
+nami_append_fdt_diff_u64(const char *key, uint64_t adt_val, uint64_t fdt_val, bool hex)
+{
+	char item[128];
+	char *p = item;
+	char *end = item + sizeof(item);
+	p = nami_fmt_str(p, end, key);
+	p = nami_fmt_str(p, end, "(adt=");
+	p = nami_fmt_u64(p, end, adt_val, hex);
+	p = nami_fmt_str(p, end, ",fdt=");
+	p = nami_fmt_u64(p, end, fdt_val, hex);
+	p = nami_fmt_str(p, end, ")");
+	nami_buf_append_token(nami_dt_fdt_diff, sizeof(nami_dt_fdt_diff),
+	    &nami_dt_fdt_diff_trunc, item);
+}
+
+static void
+nami_append_fdt_diff_stream(const char *key, uint32_t asid, uint32_t amask,
+    uint32_t fsid, uint32_t fmask)
+{
+	char item[160];
+	char *p = item;
+	char *end = item + sizeof(item);
+	p = nami_fmt_str(p, end, key);
+	p = nami_fmt_str(p, end, "(adt=");
+	p = nami_fmt_u64(p, end, asid, true);
+	p = nami_fmt_str(p, end, "/");
+	p = nami_fmt_u64(p, end, amask, true);
+	p = nami_fmt_str(p, end, ",fdt=");
+	p = nami_fmt_u64(p, end, fsid, true);
+	p = nami_fmt_str(p, end, "/");
+	p = nami_fmt_u64(p, end, fmask, true);
+	p = nami_fmt_str(p, end, ")");
+	nami_buf_append_token(nami_dt_fdt_diff, sizeof(nami_dt_fdt_diff),
+	    &nami_dt_fdt_diff_trunc, item);
 }
 
 void
@@ -134,6 +231,9 @@ nami_board_init_dt(void)
 	nami_dt_initialized = true;
 	nami_dt_missing[0] = '\0';
 	nami_dt_missing_trunc = false;
+	nami_dt_fdt_diff[0] = '\0';
+	nami_dt_fdt_diff_trunc = false;
+	nami_dt_fdt_counts[0] = '\0';
 
 	for (unsigned int i = 0; i < NAMI_PA_COUNT; i++) {
 		nami_dt_pa[i] = 0;
@@ -149,6 +249,9 @@ nami_board_init_dt(void)
 		nami_dt_stream_valid[i] = false;
 	}
 
+	/* Parse ABL's live Linux FDT if the boot shim handed it over below shimlog. */
+	bool has_fdt = nami_fdt_init_from_boot_args(PE_state.bootArgs, false);
+
 	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &entry) != kSuccess ||
 	    entry == NULL) {
 		nami_copy_cstr(nami_dt_source, sizeof(nami_dt_source), "missing");
@@ -156,6 +259,10 @@ nami_board_init_dt(void)
 	}
 
 	bool had_missing = false;
+	uint32_t adt_count = 0;
+	uint32_t fdt_count = 0;
+	uint32_t fdt_resolved = 0;
+	uint32_t fdt_diffs = 0;
 
 	nami_copy_dt_str(entry, "codename", nami_dt_codename, sizeof(nami_dt_codename));
 	nami_copy_dt_str(entry, "model", nami_dt_model, sizeof(nami_dt_model));
@@ -168,8 +275,12 @@ nami_board_init_dt(void)
 		had_missing = true;
 	}
 	if (nami_dt_model[0] == '\0') {
-		nami_append_missing("model");
-		had_missing = true;
+		if (has_fdt && nami_fdt_model()[0] != '\0') {
+			nami_copy_cstr(nami_dt_model, sizeof(nami_dt_model), nami_fdt_model());
+		} else {
+			nami_append_missing("model");
+			had_missing = true;
+		}
 	}
 	if (nami_dt_soc[0] == '\0') {
 		nami_append_missing("soc");
@@ -187,18 +298,35 @@ nami_board_init_dt(void)
 		if (name == NULL) {
 			continue;
 		}
+		bool adt_ok = false;
+		uint64_t adt_val = 0;
 		if (SecureDTGetProperty(entry, name, &prop, &size) == kSuccess &&
 		    prop != NULL && size == sizeof(uint64_t)) {
-			uint64_t val = 0;
-			memcpy(&val, prop, sizeof(val));
-			if (val != 0) {
-				nami_dt_pa[i] = val;
-				nami_dt_pa_valid[i] = true;
-				continue;
-			}
+			memcpy(&adt_val, prop, sizeof(adt_val));
+			adt_ok = (adt_val != 0);
 		}
-		nami_append_missing(name);
-		had_missing = true;
+		bool fdt_ok = false;
+		uint64_t fdt_val = 0;
+		if (has_fdt && nami_fdt_resolve_pa((nami_pa_id_t)i, &fdt_val)) {
+			fdt_ok = true;
+			fdt_resolved++;
+		}
+		if (adt_ok) {
+			nami_dt_pa[i] = adt_val;
+			nami_dt_pa_valid[i] = true;
+			adt_count++;
+			if (fdt_ok && fdt_val != adt_val) {
+				nami_append_fdt_diff_u64(name, adt_val, fdt_val, true);
+				fdt_diffs++;
+			}
+		} else if (fdt_ok) {
+			nami_dt_pa[i] = fdt_val;
+			nami_dt_pa_valid[i] = true;
+			fdt_count++;
+		} else {
+			nami_append_missing(name);
+			had_missing = true;
+		}
 	}
 
 	for (unsigned int i = 0; i < NAMI_IRQ_COUNT; i++) {
@@ -208,18 +336,35 @@ nami_board_init_dt(void)
 		if (name == NULL) {
 			continue;
 		}
+		bool adt_ok = false;
+		uint32_t adt_val = 0;
 		if (SecureDTGetProperty(entry, name, &prop, &size) == kSuccess &&
 		    prop != NULL && size == sizeof(uint32_t)) {
-			uint32_t val = 0;
-			memcpy(&val, prop, sizeof(val));
-			if (val != 0) {
-				nami_dt_irq[i] = val;
-				nami_dt_irq_valid[i] = true;
-				continue;
-			}
+			memcpy(&adt_val, prop, sizeof(adt_val));
+			adt_ok = (adt_val != 0);
 		}
-		nami_append_missing(name);
-		had_missing = true;
+		bool fdt_ok = false;
+		uint32_t fdt_val = 0;
+		if (has_fdt && nami_fdt_resolve_irq((nami_irq_id_t)i, &fdt_val)) {
+			fdt_ok = true;
+			fdt_resolved++;
+		}
+		if (adt_ok) {
+			nami_dt_irq[i] = adt_val;
+			nami_dt_irq_valid[i] = true;
+			adt_count++;
+			if (fdt_ok && fdt_val != adt_val) {
+				nami_append_fdt_diff_u64(name, adt_val, fdt_val, false);
+				fdt_diffs++;
+			}
+		} else if (fdt_ok) {
+			nami_dt_irq[i] = fdt_val;
+			nami_dt_irq_valid[i] = true;
+			fdt_count++;
+		} else {
+			nami_append_missing(name);
+			had_missing = true;
+		}
 	}
 
 	for (unsigned int i = 0; i < NAMI_STREAM_COUNT; i++) {
@@ -231,23 +376,63 @@ nami_board_init_dt(void)
 		}
 		/*
 		 * 0 is a valid stream ID (e.g. GPU gfx3d_user = 0):
-		 * presence is determined solely by the ADT property existing
-		 * with the exact 8-byte (u32 sid, u32 mask) layout.
+		 * presence is determined solely by the property existing.
 		 */
+		bool adt_ok = false;
+		uint32_t pair[2] = { 0, 0 };
 		if (SecureDTGetProperty(entry, name, &prop, &size) == kSuccess &&
 		    prop != NULL && size == 2 * sizeof(uint32_t)) {
-			uint32_t pair[2] = { 0, 0 };
 			memcpy(pair, prop, sizeof(pair));
+			adt_ok = true;
+		}
+		bool fdt_ok = false;
+		uint32_t fsid = 0, fmask = 0;
+		if (has_fdt && nami_fdt_resolve_stream((nami_stream_id_t)i, &fsid, &fmask)) {
+			fdt_ok = true;
+			fdt_resolved++;
+		}
+		if (adt_ok) {
 			nami_dt_stream_sid[i] = pair[0];
 			nami_dt_stream_mask[i] = pair[1];
 			nami_dt_stream_valid[i] = true;
-			continue;
+			adt_count++;
+			if (fdt_ok && (fsid != pair[0] || fmask != pair[1])) {
+				nami_append_fdt_diff_stream(name, pair[0], pair[1], fsid, fmask);
+				fdt_diffs++;
+			}
+		} else if (fdt_ok) {
+			nami_dt_stream_sid[i] = fsid;
+			nami_dt_stream_mask[i] = fmask;
+			nami_dt_stream_valid[i] = true;
+			fdt_count++;
+		} else {
+			nami_append_missing(name);
+			had_missing = true;
 		}
-		nami_append_missing(name);
-		had_missing = true;
 	}
 
-	nami_copy_cstr(nami_dt_source, sizeof(nami_dt_source), had_missing ? "adt-partial" : "adt");
+	{
+		char *p = nami_dt_fdt_counts;
+		char *end = nami_dt_fdt_counts + sizeof(nami_dt_fdt_counts);
+		p = nami_fmt_str(p, end, "adt=");
+		p = nami_fmt_u64(p, end, adt_count, false);
+		p = nami_fmt_str(p, end, " fdt=");
+		p = nami_fmt_u64(p, end, fdt_count, false);
+		p = nami_fmt_str(p, end, " fdt_resolved=");
+		p = nami_fmt_u64(p, end, fdt_resolved, false);
+		p = nami_fmt_str(p, end, " diff=");
+		p = nami_fmt_u64(p, end, fdt_diffs, false);
+	}
+
+	const char *src = "adt";
+	if (fdt_count > 0 && adt_count > 0) {
+		src = had_missing ? "adt+fdt-partial" : "adt+fdt";
+	} else if (fdt_count > 0) {
+		src = had_missing ? "fdt-partial" : "fdt";
+	} else {
+		src = had_missing ? "adt-partial" : "adt";
+	}
+	nami_copy_cstr(nami_dt_source, sizeof(nami_dt_source), src);
 }
 
 bool
@@ -332,6 +517,36 @@ const char *
 nami_board_missing(void)
 {
 	return nami_dt_missing;
+}
+
+uint32_t
+nami_board_fdt_size(void)
+{
+	return nami_fdt_size();
+}
+
+const char *
+nami_board_fdt_model(void)
+{
+	return nami_fdt_model();
+}
+
+const char *
+nami_board_fdt_compat(void)
+{
+	return nami_fdt_compatible();
+}
+
+const char *
+nami_board_fdt_counts(void)
+{
+	return nami_dt_fdt_counts;
+}
+
+const char *
+nami_board_fdt_diff(void)
+{
+	return nami_dt_fdt_diff;
 }
 
 #endif /* ARM64_BOARD_CONFIG_NAMI || ARM64_BOARD_CONFIG_SWEET */

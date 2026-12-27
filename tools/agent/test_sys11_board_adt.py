@@ -294,6 +294,42 @@ class TestSys11BoardAdt(unittest.TestCase):
             self.assertIn("irq-ufs", imsg)
             self.assertIn("stream-gpu_user", imsg)
 
+    def test_fdt_only_mode_omits_fdt_discoverable_keys(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sys13-fdt-only-") as td:
+            t = Path(td)
+            d421 = _make_minimal_d421ap_adt(t / "d421ap.adt")
+            base_root = mkadt.build(seed=b"\x33" * 256, highmem=True, flash=True, adt_path=str(d421))
+            base_bytes = adt.serialize(base_root)
+
+            old_env = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("MKIMAGE_ADT_")}
+            try:
+                os.environ["MKIMAGE_ADT_FDT_ONLY"] = "1"
+                edited_bytes, note = mkimage.apply_adt_edits(base_bytes, str(TOOLS), str(REPO))
+                self.assertIn("fdt-only:", note)
+                nb = _find_nami_board(edited_bytes)
+                self.assertIsNotNone(nb)
+                props = _board_prop_map(nb)
+
+                # Metadata and board-only carve-outs remain
+                for meta in ("codename", "model", "soc", "default-boot-args"):
+                    self.assertIn(meta, props)
+                dev_data = mkadt.load_device_toml(repo_dir=REPO, codename="redfin")
+                board_only = set(dev_data["soc"]["board_only_addrs"])
+                for k in board_only:
+                    self.assertIn(k, props, f"board-only addr {k} must stay in ADT")
+
+                # Every FDT-discoverable addr, IRQ, and stream must be omitted from ADT
+                for k in dev_data["soc"]["addrs"]:
+                    if k not in board_only:
+                        self.assertNotIn(k, props, f"FDT-discoverable addr {k} should be omitted in fdt-only mode")
+                for k in dev_data["soc"]["irqs"]:
+                    self.assertNotIn(f"irq-{k}", props)
+                for k in dev_data["soc"]["streams"]:
+                    self.assertNotIn(f"stream-{k}", props)
+            finally:
+                os.environ.pop("MKIMAGE_ADT_FDT_ONLY", None)
+                os.environ.update(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()

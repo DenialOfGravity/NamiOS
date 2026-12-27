@@ -36,6 +36,19 @@ static uintptr_t skip_str(uintptr_t p)
 	return p + 1;
 }
 
+uint32_t fdt_totalsize(uintptr_t fdt, uint32_t max_size)
+{
+	if (!fdt || (fdt & 3UL) || be32(fdt) != FDT_MAGIC)
+		return 0;
+	uint32_t total = be32(fdt + 4);
+	uint32_t off_struct = be32(fdt + 8);
+	uint32_t off_strings = be32(fdt + 12);
+	if (total < 40 || total > max_size || off_struct < 40 || off_struct >= total ||
+	    off_strings < 40 || off_strings > total)
+		return 0;
+	return total;
+}
+
 int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 {
 	if (!fdt || be32(fdt) != FDT_MAGIC)

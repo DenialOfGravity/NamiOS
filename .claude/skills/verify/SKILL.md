@@ -7,7 +7,7 @@ description: How to check a change in NamiOS (ios27-redfin) quickly - picking th
 
 The owner wants short edit-test loops. Each iteration needs one check that would fail if the change were wrong, not
 every check there is. Pick the cheapest tier that can show it, stop there, and say in the checkpoint which level you
-reached (AGENTS.md "Verification levels"): "driver-verified, iOS side unchecked" is a fine place to iterate from, as
+reached (MAINTAINER.md "Verification levels"): "driver-verified, iOS side unchecked" is a fine place to iterate from, as
 long as it is written that way. Never wait just to check something later.
 
 Any agent can read this file; Claude Code also loads it as the `verify` skill.
@@ -60,7 +60,7 @@ warm-up round ~40 s; `pa27 fpsbench` ~4-5 min.
 - **Use the cheapest bench that sees the effect**: transition-bench for transition hitches and GPU time; fpsbench only
   for what transition-bench cannot see; `pa27 trace` (holds the screen lock: drive gestures from the same shell,
   tooling L11) for CPU/scheduling causes.
-- **Don't benchmark with UBWC scanout off** (AGENTS.md "Visual checks"), and take the lease first
+- **Don't benchmark with UBWC scanout off** (MAINTAINER.md "Visual checks"), and take the lease first
   (`pa27 lease acquire ID --class perf`) so nobody boots under you.
 
 ## What not to repeat each iteration

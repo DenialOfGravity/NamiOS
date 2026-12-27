@@ -79,11 +79,9 @@
 #include "sweet_bb.h"
 #include "sweet_ipa.h"
 #include "sweet_pdp.h"
+#include "nami_baseband.h"
 #include "nami_kpi.h"
 
-extern int SweetABPDeliver(unsigned pipe, uint32_t sess, const void *data, uint32_t len);
-extern void SweetABPBasebandMessage(uint32_t code);
-extern int SweetABPPublish(bool on, const char *why);
 extern int sweet_voice_auto(int target, const char *why);      /* sweet_voice.c (1074) */
 extern uint32_t sweet_vproxy_rate(void);                        /* sweet_vproxy.c (1090): the proxy's rate, 0 = not running */
 extern void sweet_vproxy_ul_dtmf(uint32_t msg, const char *digits, uint32_t ndigits); /* 1450 (TEL-04) */

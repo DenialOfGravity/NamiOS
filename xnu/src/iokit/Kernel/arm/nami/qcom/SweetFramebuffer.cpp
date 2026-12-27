@@ -2377,6 +2377,20 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("sweetwakefix", &sweet_wakefix, sizeof(sweet_wakefix));  /* 1264 */
 	sweet_surface_scan_reserve();   /* 0979: the scanout slots' memory before userland (sweetscanout) */
 	{
+		/* SYS-22: advertise vendor-neutral display caps & supported scanout modifiers (linear + Qualcomm UBWC). */
+		struct nami_display_caps dcaps;
+		bzero(&dcaps, sizeof(dcaps));
+		strlcpy(dcaps.driver_name, "qcom-dpu", sizeof(dcaps.driver_name));
+		dcaps.panel_width    = fWidth;
+		dcaps.panel_height   = fHeight;
+		dcaps.logical_width  = fLogicalW;
+		dcaps.logical_height = fLogicalH;
+		dcaps.max_refresh_hz = fHz;
+		dcaps.supported_mods = NAMI_DISP_MOD_LINEAR | NAMI_DISP_MOD_QCOM_UBWC;
+		dcaps.enabled_mods   = NAMI_DISP_MOD_LINEAR | (sweet_ubwc_disp ? NAMI_DISP_MOD_QCOM_UBWC : 0u);
+		nami_display_caps_register(&dcaps);
+	}
+	{
 		uint32_t sc = 0;
 		PE_parse_boot_argn("sweetcorners", &sc, sizeof(sc));
 		if (sc != 0) {

@@ -120,16 +120,19 @@ decode H.264/HEVC on Venus, with the torch still working.
 
 ## Steps
 
-1. The owner has no copy of the 2026-12-20 camera source for now (2026-12-25). Rebuild it from ios-redfin 96c45b3 plus the
-   27 functions listed under "How hard is rebuilding", until the comparison with the phone's binary shows no difference that
-   is not explained. Before that, try preview and a photo with the old binary.
-2. With source in git: add `SweetCamera.dylib cameracaptured` to the default of `nami.sec.exec_inject`
-   (`xnu/src/bsd/dev/nami/core/nami_exec_inject.c`). To try it before that, set the sysctl through `pa27 sh` and restart
-   `cameracaptured`; `pa27 state set` refuses the `;` in the value.
-3. Camera app: preview and photo on both cameras, then video recording (needs the encoder), torch still working.
-4. Check the encoder built from this branch with `vtenc_test`.
-5. Replace the binaries on the phone with ones built from git, add both plug-in folders to the managed roots and the
-   files to `state/redfin.toml` (0 drift), update `devices/redfin/device.conf`.
+Rewritten 2026-12-27, after merging `main` (NamiOS names, camera core, drop-in kexts). The camera source was rebuilt on
+25 December (`phone/camera/`, 8c577472 and later), so the rebuild plan above is history.
+
+1. Image: driverless kernel + kexts from this branch, on top of the newest kext image. The camera and Venus drivers are in
+   `QcomCameraVenus.kext`, the scaler in `QcomDisplayMDSS.kext`; the camera wire format, the library injection list and the
+   IOSurface use count are in the base kernel.
+2. Library: `phone/camera` builds `/var/local/lib/NamiCamera.dylib`, which the kernel's default `nami.sec.exec_inject` list
+   loads into `cameracaptured`. A missing file is skipped, so removing it turns the camera off.
+3. On the phone: preview (1x, 0.5x, 2x, front), still, recording, torch; then the hardware NV12 path (`nami.cam.ife`, off by
+   default) against its test pattern before a live sensor.
+4. Video: `vtdecode --crc`, `--lockstep`, `--sync` and `vtenc_test` through `videocodecd`, then Safari.
+5. `state/redfin.toml` and `devices/redfin/device.conf` say what is really installed.
+6. The owner's hands-on check, then merge.
 
 ## Done when
 

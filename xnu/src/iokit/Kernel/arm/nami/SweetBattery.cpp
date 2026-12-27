@@ -24,13 +24,13 @@
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include "SweetBatteryModel.h"
 #include "SweetBatteryPack.h"
 
-/* redfin (0966): 4000 mAh cell (moved to device.toml once SYS-15 merges), poll every 5 s */
-static const unsigned kCapacityMah = 4000;
+/* Poll every 5 s; cell capacity & OCV/ESR tables come from /chosen/nami-board/battery-profile (SYS-17). */
 static const unsigned kPollMs = 5000;
 
 /* core/nami_fdt.h, core/nami_pmic.h & core/nami_battery.h (registered early by sweet_spmi / sweet_charger) */
@@ -89,6 +89,7 @@ private:
 	uint32_t fFullCount;
 	int fTempC10;
 	bool fTempReal;
+	unsigned fDesignCapMah;         /* cell design capacity from /chosen/nami-board/battery-profile */
 	unsigned fNominalCapMah;        /* Android's learned capacity, or the design capacity */
 	unsigned fCycleCount;
 	bool fHealthKnown;
@@ -171,7 +172,10 @@ NamiBattery::init(OSDictionary *dictionary)
 	fPolar.reset();
 	fZeroUa = 15000;        /* measured on this phone in the terminated state, 13..24 mA; refined there */
 	fTempC10 = 2500;
-	fNominalCapMah = kCapacityMah;
+	const struct nami_battery_profile *bp = nami_board_battery_profile();
+	sweetbatt::setProfile(bp);
+	fDesignCapMah = sweetbatt::designCapacityMah();
+	fNominalCapMah = fDesignCapMah;
 	fSavedSoc = fAnchorSoc = -1;
 	return true;
 }
@@ -223,7 +227,7 @@ NamiBattery::publish(int percent, unsigned mv, int ma, int instantMa, bool exter
 	if (healthMah()) {
 		putNumber("NominalChargeCapacity", healthMah());
 	}
-	putNumber("DesignCapacity", kCapacityMah);
+	putNumber("DesignCapacity", fDesignCapMah);
 	putNumber("InstantAmperage", (UInt32)instantMa);
 	putNumber("Temperature", (UInt32)fTempC10);     /* centi-degrees C */
 	putBool("SweetBatteryHardwareSampleValid", measured);
@@ -290,7 +294,7 @@ NamiBattery::publish(int percent, unsigned mv, int ma, int instantMa, bool exter
 		legacy->release();
 	}
 	if (fPack && measured) {
-		const SweetPackData data = { percent, (int)mv, ma, instantMa, fTempC10, rawMah, kCapacityMah, healthMah(),
+		const SweetPackData data = { percent, (int)mv, ma, instantMa, fTempC10, rawMah, fDesignCapMah, healthMah(),
 			fHealthKnown ? (int)fCycleCount : -1, full, fTempReal };
 		fPack->update(data);
 	}
@@ -849,6 +853,14 @@ NamiBattery::start(IOService *provider)
 {
 	if (!IOPMPowerSource::start(provider)) {
 		return false;
+	}
+	const struct nami_battery_profile *bp = nami_board_battery_profile();
+	if (bp == NULL) {
+		IOLog("SWEET BATTERY: no /chosen/nami-board/battery-profile; using conservative %u mAh defaults\n",
+		    fDesignCapMah);
+	} else {
+		IOLog("SWEET BATTERY: board profile loaded (%u mAh, %u OCV rows, FV max %u mV)\n",
+		    bp->design_capacity_mah, bp->ocv_rows, bp->fv_max_mv);
 	}
 	int real = 0;
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));

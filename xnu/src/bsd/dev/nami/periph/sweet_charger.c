@@ -38,16 +38,33 @@ extern void IOSleep(unsigned milliseconds);
 #include "sweet_charge_model.h"
 #include "nami_fdt.h"
 #include "nami_kpi.h"
+#include <pexpert/arm64/nami_board.h>
 
 void sweet_charger_tick(void);
 void sweet_bcl_tick(void);
 void sweet_charger_dump(void);
 void sweet_charger_apsd(void);
 
-#define CHG_FCC_MA      2000u
-#define CHG_FCC_HOT_MA  1000u
-#define CHG_FV_MAX      85u     /* 3600 + 85 * 10 = 4450 mV */
 #define CHG_WRITES_MAX  200u
+
+static inline unsigned
+chg_fcc_max_ma(void)
+{
+	return sweet_charge_profile()->fcc_max_ma;
+}
+
+static inline unsigned
+chg_fcc_hot_ma(void)
+{
+	return sweet_charge_profile()->fcc_hot_ma;
+}
+
+static inline unsigned
+chg_fv_max_reg(void)
+{
+	unsigned fv = sweet_charge_profile()->fv_max_mv;
+	return fv > 3600u ? (fv - 3600u) / 10u : 0u;
+}
 
 /* FDT-discovered PMIC charger / BCL / ADC5 / QG bindings (zero hardcoded SIDs or bases). */
 static struct {
@@ -260,14 +277,22 @@ chg_probe_fdt_once(void)
 		}
 	}
 
+	const struct nami_battery_profile *bp = nami_board_battery_profile();
+	sweet_charge_set_profile(bp);
+	if (bp == NULL) {
+		printf("SWEET CHG: no board battery-profile, using conservative limits (fcc=%umA fv=%umV)\n",
+		    chg_fcc_max_ma(), sweet_charge_profile()->fv_max_mv);
+	}
+
 	chg_hw.ok = true;
 	__atomic_store_n(&chg_hw.probed, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&chg_probe_lock, 0u, __ATOMIC_RELEASE);
-	printf("SWEET CHG: FDT bound smb5=%u:%#x/%#x bcl=%u:%#x adc=%u:%#x(therm=%#x) qg=%u:%#x\n",
+	printf("SWEET CHG: FDT bound smb5=%u:%#x/%#x bcl=%u:%#x adc=%u:%#x(therm=%#x) qg=%u:%#x (fcc=%umA fv=%umV)\n",
 	    chg_hw.smb_sid, chg_hw.chgr_base, chg_hw.usb_base,
 	    chg_hw.bcl_sid, chg_hw.bcl_base,
 	    chg_hw.adc_sid, chg_hw.adc_base, chg_hw.adc_therm_ch,
-	    chg_hw.qg_sid, chg_hw.qg_base);
+	    chg_hw.qg_sid, chg_hw.qg_base,
+	    chg_fcc_max_ma(), sweet_charge_profile()->fv_max_mv);
 	return true;
 }
 
@@ -734,8 +759,9 @@ sweet_charger_tick(void)
 		icl = 2000;             /* Rp 3.0 A, capped at 2 A */
 	}
 	bool hot = (st7 & 0x30) || (die & 0x0e) || (range & 0x18);
-	unsigned fcc = hot ? CHG_FCC_HOT_MA : CHG_FCC_MA;
-	unsigned fv_want = fv > CHG_FV_MAX ? CHG_FV_MAX : fv;
+	unsigned fcc = hot ? chg_fcc_hot_ma() : chg_fcc_max_ma();
+	unsigned fv_max = chg_fv_max_reg();
+	unsigned fv_want = fv > fv_max ? fv_max : fv;
 	bool changed = !chg.plugged || icl != chg.icl || fcc != chg.fcc || fv_want != chg.fv;
 	chg.plugged = true;
 	chg.icl = icl;
@@ -965,7 +991,7 @@ k9_cell(bool hot)
 	bool terminated = state == 5;
 	int row = k9.step.row, step = k9.step.step;
 	struct sweet_chg_want w = sweet_chg_next(&k9.step, temp_ok, c10, mv, ma, terminated,
-	    hot ? CHG_FCC_HOT_MA : CHG_FCC_MA);
+	    hot ? chg_fcc_hot_ma() : chg_fcc_max_ma());
 	bool pause = chg_test.addr == 0x1042;
 	bool ok = true;
 	if (!w.enable) {
@@ -992,7 +1018,8 @@ k9_cell(bool hot)
 		    k9.step.row, k9.step.step, w.enable ? "charging allowed" : "CHARGING OFF (temperature)", w.fv_mv, w.ma,
 		    mv, ma, temp_ok ? "" : "no reading, last ", c10 / 100, (c10 < 0 ? -c10 : c10) % 100 / 10);
 	}
-	if (terminated && k9.state != 5 && k9.state != 0xff && w.final && k9.want.final && mv >= 4400) {
+	if (terminated && k9.state != 5 && k9.state != 0xff && w.final && k9.want.final &&
+	    mv >= (int)sweet_charge_profile()->fv_max_mv - 50) {
 		__atomic_add_fetch(&chg_full_count, 1, __ATOMIC_RELAXED);
 		printf("SWEET CHG: battery full (terminated at %d mV %+d mA)\n", mv, ma);
 	}
@@ -1123,7 +1150,7 @@ k9_tick(void)
 		k9.icl = k9.fcc = 0;
 		k9_heal();
 		printf("SWEET CHG: 1123 kern.sweet_chg=1 (default; SDP %d mA, FCC cap %u mA, watchdog untouched)\n",
-		    k9_sdp_ma, CHG_FCC_MA);
+		    k9_sdp_ma, chg_fcc_max_ma());
 	}
 	uint8_t usbin, apsd_st, apsd, snk, st7, die, range;
 	if (!chg_rd(0x1310, &usbin) || !chg_rd(0x1307, &apsd_st) || !chg_rd(0x1308, &apsd) ||
@@ -1138,7 +1165,7 @@ k9_tick(void)
 			printf("SWEET CHG: 1123 unplugged\n");
 			k9_restore(false, "unplugged");
 			/* the next cable starts gently until the first tick has seen the cell */
-			(void)chg_set(0x1061, 1000 / 50);
+			(void)chg_set(0x1061, (uint8_t)(chg_fcc_hot_ma() / 50u));
 			if (chg_test.addr != 0x1042) {
 				(void)chg_enable(true);
 			}
@@ -1187,7 +1214,7 @@ k9_tick(void)
 	if (changed || (!ok && (k9_ticks % 12) == 1)) {
 		printf("SWEET CHG: 1123 %s (APSD %02x) %s (snk %02x)%s -> ICL %s%u mA, FCC %u mA (cap %u), FV %u mV: %s\n",
 		    chg_apsd_name(apsd), apsd, chg_rp_name(snk), snk, hot ? " HOT" : "", icl ? "" : "hardware ",
-		    icl ? icl : 500, fcc, CHG_FCC_MA, k9.want.fv_mv, ok ? "applied" : "NOT all applied");
+		    icl ? icl : 500, fcc, chg_fcc_max_ma(), k9.want.fv_mv, ok ? "applied" : "NOT all applied");
 	}
 	k9.plugged = true;
 	k9.icl = icl;
@@ -1229,7 +1256,7 @@ sysctl_sweet_chg SYSCTL_HANDLER_ARGS
 		k9.icl = k9.fcc = 0;
 		k9_heal();
 		printf("SWEET CHG: 1123 kern.sweet_chg=1 (SDP %d mA, FCC cap %u mA, watchdog untouched)\n",
-		    k9_sdp_ma, CHG_FCC_MA);
+		    k9_sdp_ma, chg_fcc_max_ma());
 	} else if (!value && k9_on) {
 		if (chg_test.addr && !chg_test_end("kern.sweet_chg=0")) {
 			lck_mtx_unlock(&k9_mtx);

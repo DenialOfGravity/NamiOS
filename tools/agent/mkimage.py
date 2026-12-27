@@ -264,10 +264,17 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
             env_overrode = True
         try:
             dev_data = mkadt.load_device_toml(repo_dir=repo_dir, codename=codename, git_sha=kernel_sha)
+            board_only = (dev_data.get('soc') or {}).get('board_only_addrs') or ()
+            if fdt_only and not board_only:
+                wt_data = mkadt.load_device_toml(repo_dir=repo_dir, codename=codename, git_sha=None)
+                board_only = (wt_data.get('soc') or {}).get('board_only_addrs') or ()
+                if board_only:
+                    dev_data.setdefault('soc', {})['board_only_addrs'] = list(board_only)
+            if fdt_only and not board_only:
+                raise ValueError('MKIMAGE_ADT_FDT_ONLY=1 requires [soc].board_only_addrs in device.toml')
             note = mkadt.apply_nami_board(root, repo_dir=repo_dir, codename=codename, device_data=dev_data,
                                           git_sha=kernel_sha, fdt_only=fdt_only)
             required_keys = mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha)
-            board_only = (dev_data.get('soc') or {}).get('board_only_addrs') or ()
             mkadt.validate_nami_board_node(root, required_keys, fdt_only=fdt_only, board_only_addrs=board_only)
         except (FileNotFoundError, ValueError) as e:
             die(f'adt nami-board: {e}')

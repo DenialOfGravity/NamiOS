@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-31` (worktree `~/wt27/SYS-31`) |
 | Priority | tier 2 of 4 |
@@ -117,3 +117,4 @@ To finish the end-to-end **Hackintosh-style drop-in kext & community release loo
 
 ## Result log
 - 2026-12-27 17:11 SYS-31/antigravity [r27-sys29-2 (8BAF278E)]: Started SYS-31; read learnings kernel L14-L22 (L22 W^X arm_vm_physmap_init, L17 early FDT resolvers, L19 ABI headers), build L12-L14 (L12 post-SYS-13 base, L13 NAMI_NO_DRIVERS xnu-slot-0 overwrite, L14 flat .o dir), tooling L71-L73 (L71 MKPAYLOAD_DIR, L72 QEMU -display none, L73 host kext prelinker). Audited 55 config_nami_drivers files (40 qcom, 11 periph, 4 C++ IOKit) and spotted NAMI_KEXT_MAX_XNU_INIT=256 vs ~435 STARTUP/SYSCTL/LCK declarations plus unconditional NAMI_KEXT_META in nami_panel_s6e3hc2.c. Next: test-compile C++ IOKit + qcom/periph objects and inspect relocations, symbols, and sections.
+- 2026-12-27 17:33 SYS-31/antigravity [r27-sys31-1 (6A7ACE94)]: merged: task/SYS-31 (63a5db1d, commits 0be0054a + 4312d755). Full Pixel 5/SM7250 driver stack (55 sources: qcom-sm7250.kext 81695 relocs + periph-redfin.kext 12409 relocs, incl. 4 C++ IOKit OSMetaClass drivers) built & verified (driver + userland) on QEMU virt (2.34s, 0 panics) and live Pixel 5 RAM-boot r27-sys31-1 (kern.uuid 6A7ACE94, NAMI_NO_DRIVERS=1 base kernel, nami.board.kexts=periph-redfin@1.0.0,qcom-sm7250@1.0.0, fdt_resolved=122 diff=0, 90 Hz display, Adreno 620 Metal hakios-metal-probe 625 MHz 0 faults, UFS APFS rootfs, touch, Wi-Fi HTTP 200, BT, ADSP/audio, haptics, battery/charger, NFC id=4, Touch ID, 331s+ / 5.5 min uptime, 0 panics, 0 CRASH). Reproducible one-command OSS release packager (tools/mk-release.py + installer pack-oss --release-pack) verified bit-for-bit reproducible with SHA256SUMS, release-manifest.json, PROPRIETARY_DENY_RE, and secret-scan clean. All host audits & tests pass (layer-audit call:0 kpi:0, check-nami-abi 31/31, xnu-diff-audit, validate-repo, 33/33 tools/tests, 22/22 installer/tests); xnu-slot-0 restored to full-driver build. Left r27-sys31-1 RAM-running on Pixel 5 (boot slot untouched; undo via 'pa27 to-fastboot && pa27 boot r27-sys29-2'), lease released, commits left local on main (not pushed).

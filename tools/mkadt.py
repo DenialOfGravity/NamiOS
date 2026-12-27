@@ -6,7 +6,7 @@ Target identity is iPhone 11 Pro (iPhone12,3 / D421AP, A13 t8030), matching the 
 xiaomi,sweet / google,flame compat strings are kept for NamiPlatformExpert matching.
 Usage:  mkadt.py OUT.adt [--adt D421AP.adt] [--dump] [--qemu] [--highmem] [--camera] [--flash] [--backlight] [--gamut] [--mesa] [--pixel5-buttons]
 """
-import hashlib, os, struct, sys, tomllib
+import hashlib, os, re, struct, subprocess, sys, tomllib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -295,15 +295,104 @@ _NAMI_BOARD_RESERVED_KEYS = frozenset({
 })
 
 
-def load_device_toml(repo_dir=None, codename=None):
-    """Load devices/<codename>/device.toml (defaults: repo root of this script, NAMI_DEVICE or 'redfin')."""
+def _git_show_text(repo_dir, git_sha, rel_path):
+    """Read rel_path at git_sha from repo_dir, or return None if unavailable."""
+    if not git_sha:
+        return None
+    r = subprocess.run(
+        ['git', '-C', str(repo_dir), 'show', f'{git_sha}:{rel_path}'],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def load_device_toml(repo_dir=None, codename=None, git_sha=None):
+    """Load devices/<codename>/device.toml (prefers git_sha if given, else filesystem)."""
     root_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
     dev_name = (codename or os.environ.get('NAMI_DEVICE') or 'redfin').strip() or 'redfin'
-    path = root_dir / 'devices' / dev_name / 'device.toml'
+    rel = f'devices/{dev_name}/device.toml'
+    if git_sha:
+        txt = _git_show_text(root_dir, git_sha, rel)
+        if txt is not None:
+            return tomllib.loads(txt)
+    path = root_dir / rel
     if not path.is_file():
         raise FileNotFoundError(f'missing device pack: {path}')
     with path.open('rb') as f:
         return tomllib.load(f)
+
+
+_NAMI_BOARD_GEN_REL = 'xnu/src/pexpert/pexpert/arm64/nami_board_gen.h'
+
+
+def _extract_xmacro_props(header_text, macro_name):
+    """Extract ADT property names (2nd arg string literal) from a #define MACRO(X) block."""
+    m = re.search(rf'#define\s+{re.escape(macro_name)}\s*\(\s*X\s*\)\s*\\(.*?)(?:\n\s*\n|\Z)', header_text, re.S)
+    if not m:
+        return []
+    body = m.group(1)
+    return re.findall(r'X\s*\(\s*[A-Z0-9_]+\s*,\s*"([^"]+)"', body)
+
+
+def parse_required_board_keys(header_text):
+    """Return {'addrs': [...], 'irqs': [...], 'streams': [...]} required by nami_board_gen.h."""
+    return {
+        'addrs': _extract_xmacro_props(header_text, 'NAMI_PA_LIST'),
+        'irqs': _extract_xmacro_props(header_text, 'NAMI_IRQ_LIST'),
+        'streams': _extract_xmacro_props(header_text, 'NAMI_STREAM_LIST'),
+    }
+
+
+def load_required_board_keys(repo_dir=None, git_sha=None):
+    """Load required /chosen/nami-board property names from the kernel's nami_board_gen.h."""
+    root_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    txt = _git_show_text(root_dir, git_sha, _NAMI_BOARD_GEN_REL) if git_sha else None
+    if txt is None:
+        path = root_dir / _NAMI_BOARD_GEN_REL
+        if not path.is_file():
+            raise FileNotFoundError(f'missing kernel board header: {path}')
+        txt = path.read_text(encoding='utf-8')
+    keys = parse_required_board_keys(txt)
+    if not keys['addrs'] and not keys['irqs'] and not keys['streams']:
+        raise ValueError(f'{_NAMI_BOARD_GEN_REL} defines no NAMI_{{PA,IRQ,STREAM}}_LIST keys')
+    return keys
+
+
+def validate_nami_board_node(root, required_keys):
+    """Validate that root's /chosen/nami-board has all metadata, addrs, irqs, and streams required by the kernel.
+
+    Raises ValueError naming every missing or malformed property.
+    """
+    chosen = next((c for c in root.children if c.name == 'chosen'), None)
+    if chosen is None:
+        raise ValueError('ADT has no /chosen node')
+    board = next((c for c in chosen.children if c.name == 'nami-board'), None)
+    if board is None:
+        raise ValueError('ADT is missing /chosen/nami-board node')
+
+    missing = []
+    for meta in ('codename', 'model', 'soc', 'default-boot-args'):
+        v = board.prop(meta)
+        if v is None or len(v.rstrip(b'\0')) == 0:
+            missing.append(meta)
+    for k in required_keys.get('addrs') or ():
+        v = board.prop(k)
+        if v is None or len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
+            missing.append(k)
+    for k in required_keys.get('irqs') or ():
+        v = board.prop(k)
+        if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+            missing.append(k)
+    for k in required_keys.get('streams') or ():
+        v = board.prop(k)
+        # 0 is a valid stream ID (e.g. GPU gfx3d_user = [0, 0x401]): check property presence and 8-byte layout only.
+        if v is None or len(v) != 8:
+            missing.append(k)
+    if missing:
+        raise ValueError(f"/chosen/nami-board missing {len(missing)} required key(s): {', '.join(missing)}")
 
 
 def _max_phandle(root):
@@ -401,7 +490,7 @@ def apply_cpu_cluster_types(root, device_data):
     return updated
 
 
-def apply_nami_board(root, repo_dir=None, codename=None, device_data=None):
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None):
     """Idempotently install or update /chosen/nami-board and /cpus cluster-type from device.toml.
 
     Returns a short summary string if anything was added or updated, or None if already identical.
@@ -409,7 +498,9 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None):
     chosen = next((c for c in root.children if c.name == 'chosen'), None)
     if chosen is None:
         raise ValueError('ADT has no /chosen node')
-    data = device_data if device_data is not None else load_device_toml(repo_dir=repo_dir, codename=codename)
+    data = device_data if device_data is not None else load_device_toml(
+        repo_dir=repo_dir, codename=codename, git_sha=git_sha
+    )
 
     existing_idx = next((i for i, c in enumerate(chosen.children) if c.name == 'nami-board'), None)
     if existing_idx is not None:

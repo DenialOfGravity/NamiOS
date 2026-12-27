@@ -465,6 +465,10 @@ def build_boot_image(
                 ("osenvironment", 0, bytes(int(DEFAULT_ADT_CONFIG["osenvironment"])))
             ]
         mkadt_mod.apply_nami_board(root, repo_dir=repo_root, codename=ACTIVE_DEVICE.codename)
+        try:
+            mkadt_mod.validate_nami_board_node(root, mkadt_mod.load_required_board_keys(repo_dir=repo_root))
+        except (FileNotFoundError, ValueError) as exc:
+            raise InstallerError(f"Boot image ADT board validation failed: {exc}") from exc
         if enable_touchid:
             mkadt_mod.apply_touchid_label(root)
         adt_bin.write_bytes(adt_mod.serialize(root))

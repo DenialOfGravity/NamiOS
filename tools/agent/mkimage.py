@@ -176,7 +176,7 @@ def _next_phandle(root):
     return struct.pack('<I', mx + 1)
 
 
-def apply_adt_edits(adt_bytes, mp_dir, repo_dir):
+def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
     """Idempotently enforce [adt] from state/redfin.toml plus MKIMAGE_ADT_* env overrides.
 
     Returns (new_adt_bytes, note_line).
@@ -262,7 +262,9 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir):
         if board_env:
             env_overrode = True
         try:
-            note = mkadt.apply_nami_board(root, repo_dir=repo_dir, codename=codename)
+            note = mkadt.apply_nami_board(root, repo_dir=repo_dir, codename=codename, git_sha=kernel_sha)
+            required_keys = mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha)
+            mkadt.validate_nami_board_node(root, required_keys)
         except (FileNotFoundError, ValueError) as e:
             die(f'adt nami-board: {e}')
         if note:
@@ -468,13 +470,30 @@ def main():
             if os.environ.get('REPO')
             else os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
         )
-        adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir)
+        kernel_sha = None
+        if os.path.exists(btxt):
+            m_src = re.search(r'^source\s+([0-9a-fA-F]{7,40})\b', open(btxt).read(), re.M)
+            if m_src:
+                kernel_sha = m_src.group(1)
+        adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir, kernel_sha=kernel_sha)
         adt_override = os.environ.get('MKIMAGE_ADT', '').strip()
         if adt_override:
             adt_p = os.path.expanduser(adt_override)
             if not os.path.isfile(adt_p):
                 die(f'MKIMAGE_ADT not found: {adt_p}')
             adt = open(adt_p, 'rb').read()
+            if not _adt_off(os.environ.get('MKIMAGE_ADT_BOARD', '1')):
+                sys.path.insert(0, mp_dir)
+                import adt as adtlib
+                import mkadt
+                try:
+                    ov_root, _ = adtlib.parse(adt)
+                    mkadt.validate_nami_board_node(
+                        ov_root,
+                        mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha),
+                    )
+                except (FileNotFoundError, ValueError) as e:
+                    die(f'MKIMAGE_ADT {adt_p}: {e}')
             adt_note = f'ADT override {adt_p} ({len(adt)} bytes)'
         open(os.path.join(t, 'adt.bin'), 'wb').write(adt)
         bcl = bpay[CMDLINE_OFF:CMDLINE_OFF + BOOT_LINE_LENGTH - 16].split(b'\0', 1)[0].decode()

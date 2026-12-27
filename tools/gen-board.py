@@ -2,8 +2,9 @@
 """Generate (or verify) xnu/src/pexpert/pexpert/arm64/nami_board_gen.h from devices/<codename>/device.toml.
 
 Usage:
-  python3 tools/gen-board.py [CODENAME]          Generate header for CODENAME (default: redfin)
-  python3 tools/gen-board.py [CODENAME] --check  Verify committed header matches device.toml (+ soc.args)
+  python3 tools/gen-board.py [--generic]         Generate board-agnostic header (default since SYS-11)
+  python3 tools/gen-board.py --board CODENAME    Generate board-pinned header with compiled-in constants
+  python3 tools/gen-board.py --check             Verify committed header matches schema (+ soc.args)
   python3 tools/gen-board.py --list              List available device packs under devices/
 
 Pure Python 3.11+ stdlib (tomllib), zero external dependencies.
@@ -172,9 +173,10 @@ def render_header(codename: str, data: dict, generic: bool = False) -> str:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Generate or check NamiOS board header from devices/<name>/device.toml")
-    ap.add_argument("codename", nargs="?", default="redfin", help="Device codename under devices/ (default: redfin)")
+    ap.add_argument("codename", nargs="?", default="redfin", help="Schema source device pack under devices/ (default: redfin)")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output header path")
-    ap.add_argument("--generic", action="store_true", help="Emit board-agnostic schema with zero compiled-in board facts")
+    ap.add_argument("--generic", action="store_true", help="Emit board-agnostic schema with zero compiled-in board facts (default)")
+    ap.add_argument("--board", action="store_true", help="Emit board-pinned header with compiled-in device.toml constants")
     ap.add_argument("--check", action="store_true", help="Check that output header and soc.args match device.toml")
     ap.add_argument("--list", action="store_true", help="List available device packs")
     args = ap.parse_args(argv)
@@ -184,6 +186,7 @@ def main(argv: list[str]) -> int:
             print(name)
         return 0
 
+    generic = not args.board
     data = load_device(args.codename)
     soc_errs = check_soc_args_sync(args.codename, data)
     if soc_errs:
@@ -191,17 +194,18 @@ def main(argv: list[str]) -> int:
             print(f"gen-board: ERROR: {e}", file=sys.stderr)
         return 1
 
-    rendered = render_header(args.codename, data, generic=args.generic)
+    rendered = render_header(args.codename, data, generic=generic)
     soc = data.get("soc", {})
     counts = f"{len(soc.get('addrs', {}))} addrs, {len(soc.get('irqs', {}))} irqs, {len(soc.get('streams', {}))} streams"
-    mode_tag = "generic" if args.generic else args.codename
+    mode_tag = "generic" if generic else args.codename
+    regen_hint = "python3 tools/gen-board.py" if generic else f"python3 tools/gen-board.py --board {args.codename}"
     if args.check:
         if not args.out.is_file():
-            print(f"gen-board: MISSING {args.out} (run: python3 tools/gen-board.py {args.codename})", file=sys.stderr)
+            print(f"gen-board: MISSING {args.out} (run: {regen_hint})", file=sys.stderr)
             return 1
         existing = args.out.read_text(encoding="utf-8")
         if existing != rendered:
-            print(f"gen-board: OUT OF DATE {args.out} (run: python3 tools/gen-board.py {args.codename})", file=sys.stderr)
+            print(f"gen-board: OUT OF DATE {args.out} (run: {regen_hint})", file=sys.stderr)
             return 1
         print(f"gen-board: ok ({mode_tag} -> {args.out.relative_to(REPO)}, {counts})")
         return 0

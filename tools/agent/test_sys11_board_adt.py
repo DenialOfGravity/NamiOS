@@ -216,6 +216,84 @@ class TestSys11BoardAdt(unittest.TestCase):
             # 0 is a valid stream ID (GPU gfx3d_user)
             self.assertEqual(struct.unpack("<II", mk_props["stream-gpu_user"]), (0, 0x401))
 
+    def test_missing_keys_refused_in_mkimage_and_installer(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sys11-missing-") as td:
+            t = Path(td)
+            d421 = _make_minimal_d421ap_adt(t / "d421ap.adt")
+            base_root = mkadt.build(seed=b"\x22" * 256, highmem=True, flash=True, adt_path=str(d421))
+            base_bytes = adt.serialize(base_root)
+
+            # Build a fake repo tree whose device.toml omits one address, one IRQ, and one stream ID
+            fake_repo = t / "repo"
+            (fake_repo / "devices" / "redfin").mkdir(parents=True)
+            (fake_repo / "xnu" / "src" / "pexpert" / "pexpert" / "arm64").mkdir(parents=True)
+            (fake_repo / "tools" / "agent").mkdir(parents=True)
+            for fn in ("adt.py", "mkadt.py", "mkpayload.py", "adt-mesa.py"):
+                src = TOOLS / fn
+                if src.is_file():
+                    (fake_repo / "tools" / fn).write_bytes(src.read_bytes())
+            os.symlink(TOOLS / "agent" / "vendor", fake_repo / "tools" / "agent" / "vendor")
+            # Copy the kernel's nami_board_gen.h schema
+            gen_h = REPO / "xnu" / "src" / "pexpert" / "pexpert" / "arm64" / "nami_board_gen.h"
+            (fake_repo / "xnu" / "src" / "pexpert" / "pexpert" / "arm64" / "nami_board_gen.h").write_bytes(
+                gen_h.read_bytes()
+            )
+            # Strip smem, irq ufs, and stream gpu_user from device.toml
+            raw_toml = (REPO / "devices" / "redfin" / "device.toml").read_text(encoding="utf-8")
+            bad_lines = []
+            for line in raw_toml.splitlines():
+                s = line.strip()
+                if s.startswith("smem = ") or s.startswith("ufs = ") or s.startswith("gpu_user = "):
+                    continue
+                bad_lines.append(line)
+            (fake_repo / "devices" / "redfin" / "device.toml").write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
+
+            # 1. Direct validator check
+            parsed_root, _ = adt.parse(base_bytes)
+            mkadt.apply_nami_board(parsed_root, repo_dir=fake_repo, codename="redfin")
+            req = mkadt.load_required_board_keys(repo_dir=fake_repo)
+            with self.assertRaises(ValueError) as cm:
+                mkadt.validate_nami_board_node(parsed_root, req)
+            msg = str(cm.exception)
+            self.assertIn("smem", msg)
+            self.assertIn("irq-ufs", msg)
+            self.assertIn("stream-gpu_user", msg)
+
+            # 2. mkimage.apply_adt_edits must refuse via SystemExit naming the missing keys
+            old_env = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("MKIMAGE_ADT_")}
+            try:
+                with self.assertRaises(SystemExit) as syscm:
+                    mkimage.apply_adt_edits(base_bytes, str(TOOLS), str(fake_repo))
+                self.assertEqual(syscm.exception.code, 1)
+            finally:
+                os.environ.update(old_env)
+
+            # 3. installer.builder.build_boot_image must refuse with InstallerError naming the missing keys
+            kern = _make_minimal_macho_kernel(t / "kernel.development.nami")
+            shim = t / "shim-Image.lz4"
+            shim.write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 1024)
+            gpufw = t / "gpufw"
+            gpufw.mkdir()
+            for fn in GPU_BOOT_FW_FILES:
+                (gpufw / fn).write_bytes(b"FW" + fn.encode() + b"\x00" * 64)
+            from installer.builder import InstallerError
+            with self.assertRaises(InstallerError) as icm:
+                build_boot_image(
+                    kernel_path=kern,
+                    shim_lz4_path=shim,
+                    d421ap_adt_path=d421,
+                    gpufw_dir=gpufw,
+                    output_boot_img=t / "bad-boot.img",
+                    cmdline=build_cmdline("userdata", enable_touchid=True),
+                    enable_touchid=True,
+                    repo_root=fake_repo,
+                    log=lambda _: None,
+                )
+            imsg = str(icm.exception)
+            self.assertIn("smem", imsg)
+            self.assertIn("irq-ufs", imsg)
+            self.assertIn("stream-gpu_user", imsg)
+
 
 if __name__ == "__main__":
     unittest.main()

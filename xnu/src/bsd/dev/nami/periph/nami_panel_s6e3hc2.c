@@ -23,7 +23,9 @@
 
 #ifdef KERNEL
 #include <kern/clock.h>
+#ifndef NAMI_BUILD_KEXT
 #include <kern/startup.h>
+#endif
 #include <libkern/libkern.h>
 #include <pexpert/arm64/nami_board.h>
 #include <sys/systm.h>
@@ -34,6 +36,10 @@
 
 #include "nami_fdt.h"
 #include "nami_panel.h"
+#ifdef NAMI_BUILD_KEXT
+#include "nami_kext.h"
+NAMI_KEXT_META("nami_panel_s6e3hc2", "1.0.0");
+#endif
 
 #define S6E3HC2_WIDTH               1080u
 #define S6E3HC2_HEIGHT              2340u
@@ -514,12 +520,21 @@ nami_panel_s6e3hc2_register(void)
 }
 
 #ifdef KERNEL
+#ifdef NAMI_BUILD_KEXT
+__attribute__((constructor))
+static void
+nami_panel_s6e3hc2_register_early(void)
+{
+	(void)nami_panel_s6e3hc2_register();
+}
+#else
 static void
 nami_panel_s6e3hc2_register_early(void)
 {
 	(void)nami_panel_s6e3hc2_register();
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, nami_panel_s6e3hc2_register_early);
+#endif
 #endif
 
 #endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

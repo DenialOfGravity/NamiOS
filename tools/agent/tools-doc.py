@@ -60,7 +60,7 @@ GROUPS = [
     ('Build a kernel, kexts and a boot image', '', '''
         tools/agent/localbuild/: setup.sh build.sh lb.sh xnu.sh env.sh tc.py diag.sh
         tools/: build-device-kexts.py mk-nami-kext.py nami-kext-link.py mk-release.py mkadt.py mkpayload.py lz4py.py
-        gen-board.py adt.py adt-mesa.py unpack_bootv2.py qemu-smoke.py
+        gen-board.py fdt-to-device.py adt.py adt-mesa.py unpack_bootv2.py qemu-smoke.py
         tools/agent/: mkimage.py'''),
     ('Build the iOS root', '', '''
         tools/: mkios27root-wsl.sh mkapfs.py apfs-grow.py remotezip.py ios_profile.py dsc_reader.py dsc-relink.py

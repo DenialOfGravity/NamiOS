@@ -10,8 +10,8 @@ MKIMAGE_SHIM=FILE (a build.sh shim shim-Image.lz4, checked against the SHA256SUM
 made so passes its shim on when it is a BASE.
 New: KERNEL_DIR/kernel.development.sweet(.gz) through the repo's tools/mkpayload.py (chained fixups resolved, segment
 table), then mkbootimg (AOSP, LineageOS android_system_tools_mkbootimg) and avbtool add_hash_footer (android_external_avb).
-mkpayload's ramlog VAs come from `nm`, which cannot read the Mach-O on Linux: they stay 0, as in every image so far
-(r47a); an nm stub that prints nothing makes that independent of what nm the host has.
+mkpayload reads the ramlog symbol VAs directly from the kernel's Mach-O LC_SYMTAB (pure Python, no host `nm` needed),
+arming the shim's early-boot RAM log rescue (shim/ramlog.c) deterministically on Linux and macOS.
 
 Refused: NAME exists (P/NAME), KERNEL_DIR without COMPILER.txt, with DO-NOT-BOOT.txt, or whose build.log lacks
 "ISA check ok"; a kernel whose sha256 differs from KERNEL_DIR/SHA256SUMS; a BASE whose payload carries a ramdisk.
@@ -676,13 +676,7 @@ def main():
         rtc_note = f'sweetrtcoff    {rtcoff} (from {rtc_src})' if rtcoff is not None else f'sweetrtcoff    none ({rtc_src})'
         if len(cl.encode()) >= BOOT_LINE_LENGTH - 16:
             die(f'cmdline {len(cl.encode())} bytes: at most {BOOT_LINE_LENGTH - 17}')
-        # --- payload (nm stub: ramlog VAs 0, as in r47a)
-        stub = os.path.join(t, 'bin')
-        os.makedirs(stub)
-        with open(os.path.join(stub, 'nm'), 'w') as f:
-            f.write('#!/bin/sh\nexit 0\n')
-        os.chmod(os.path.join(stub, 'nm'), 0o755)
-        env = dict(os.environ, PATH=stub + os.pathsep + os.environ.get('PATH', ''))
+        # --- payload (mkpayload reads ramlog VAs directly from Mach-O LC_SYMTAB)
         pay = os.path.join(t, 'payload')
         mp_cmd = [sys.executable, mkpayload, kern, os.path.join(t, 'adt.bin'), pay, '--cmdline', cl]
         kext_note = ''
@@ -694,7 +688,7 @@ def main():
             except ValueError as e:
                 die(str(e))
             mp_cmd += mp_kext_args
-        log = run(mp_cmd, env=env)
+        log = run(mp_cmd)
         open(os.path.join(tmp_out, 'mkpayload.log'), 'w').write(log)
         if kext_manifest is not None:
             open(os.path.join(tmp_out, 'KEXTS-MANIFEST.json'), 'w', encoding='utf-8').write(
@@ -703,8 +697,12 @@ def main():
         npay = open(pay, 'rb').read()
         if npay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
             die('!mkpayload output is not a payload')
-        if (ring_va, total_va) != (0, 0):
-            print(f'mkimage: note: {base} had ramlog VAs {ring_va:#x} {total_va:#x}; this image has 0 (nm stub)')
+        new_ring_va, new_total_va = struct.unpack_from('<2Q', npay, RAMLOG_OFF)
+        ramlog_note = (
+            f'ring {new_ring_va:#x} total {new_total_va:#x} (Mach-O LC_SYMTAB)'
+            if new_ring_va and new_total_va
+            else '0 (ramlog symbols absent from kernel Mach-O)'
+        )
         # --- boot image: BASE's header arguments, the new payload as the ramdisk
         rd = margs.index('--ramdisk')
         margs[rd + 1] = pay
@@ -780,7 +778,7 @@ kernel         {os.path.relpath(kdir, P)}/{kname}  sha256 {ksha}
 compiler       {open(os.path.join(kdir, 'COMPILER.txt')).read().strip()}
 {('build          ' + build.replace(chr(10), chr(10) + '               ')) if build else ''}
 cmdline        {name}.cmdline ({len(cl)} bytes){' (differs from the base)' if cl != bcl else ' (= base)'}
-ramlog VAs     0 (mkpayload's nm cannot read the Mach-O on Linux; as r47a)
+ramlog VAs     {ramlog_note}
 tools          mkpayload.py {mp_ver}; mkbootimg {mkb_ver}; avbtool {avb_ver}
 boot           {('RAM only: phone agent `boot ' + name + '` (fastboot boot; checked against the .sha256)') if name.startswith('r') else 'test name (the agent boot action takes r* names only)'}
 """

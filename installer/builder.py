@@ -38,10 +38,13 @@ from .catalog import (
     BOOT_OS_VERSION,
     BOOT_PARTITION_SIZE,
     DEFAULT_ADT_CONFIG,
+    DeviceProfile,
     IOS_BUILD,
     IOS_VERSION,
+    build_bringup_cmdline,
     build_cmdline,
     find_executable,
+    load_device_profile,
 )
 from .extract import extract_ipsw_main, extract_ipsw_touchid_sources, extract_pixel_firmware
 from .oss_pack import (
@@ -66,6 +69,8 @@ class BuildConfig:
     input_dir: Path
     output_dir: Path
     work_dir: Path
+    device: str = ACTIVE_DEVICE.codename
+    bringup: bool = False          # True: build RAM-bootable bring-up boot.img only (zero proprietary files required)
     partition_name: str = "userdata"  # "userdata" (single-boot default) or "ios27"
     apfs_size_gb: int = 36
     enable_touchid: bool = True  # auto-downgraded to False if Touch ID IPSW/files not provided
@@ -78,6 +83,7 @@ class BuildConfig:
     extra_input_paths: list[Path] = field(default_factory=list)
     kexts_dir: Path | None = None
     kext_paths: list[Path] = field(default_factory=list)
+    dtb_path: Path | None = None   # required for Android boot header v2 devices (e.g. flame, sunfish)
     repo_root: Path = REPO_ROOT
     pf27_dir: Path | None = None
     keep_stage: bool = False
@@ -592,8 +598,8 @@ def _prepare_touchid_files(
 def build_boot_image(
     kernel_path: Path,
     shim_lz4_path: Path,
-    d421ap_adt_path: Path,
-    gpufw_dir: Path,
+    d421ap_adt_path: Path | None,
+    gpufw_dir: Path | None,
     output_boot_img: Path,
     cmdline: str,
     enable_touchid: bool = False,
@@ -601,16 +607,15 @@ def build_boot_image(
     exports_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
     log: LogFn = print,
+    device: DeviceProfile | None = None,
+    dtb_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Build a complete AVB-signed v3 Pixel 5 boot.img from scratch (no base image required).
+    """Build a complete AVB-signed Android boot.img for `device` from scratch (no base image required).
 
-    Pipeline:
-      1. tools/mkadt.py (base SM7250 + D421AP /product + Pixel 5 buttons + flash + optional mesa)
-      2. Enforce canonical [adt] properties (H12, exclaves=0, osenvironment=32, mav17, optional Touch ID label)
-      3. tools/mkpayload.py (resolve chained fixups, embed GPU fw in /chosen/gpufw,*, cmdline -> SWEETXNU)
-      4. tools/agent/vendor/mkbootimg/mkbootimg.py (header_version 3, shim-Image.lz4 + SWEETXNU ramdisk)
-      5. tools/agent/vendor/avb/avbtool.py (add_hash_footer, 96 MiB boot partition, algorithm NONE)
+    When `d421ap_adt_path` and `gpufw_dir` are None (e.g. `--bringup` mode), builds a minimal
+    RAM-bootable bring-up boot image using only open-source inputs and `devices/<codename>/device.toml`.
     """
+    prof = device or ACTIVE_DEVICE
     tools_dir = repo_root / "tools"
     mkb_py = tools_dir / "agent" / "vendor" / "mkbootimg" / "mkbootimg.py"
     avb_py = tools_dir / "agent" / "vendor" / "avb" / "avbtool.py"
@@ -626,28 +631,30 @@ def build_boot_image(
     output_boot_img.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ios27-boot-") as td:
         t = Path(td)
-        adt_bin = t / "redfin.adt"
+        adt_bin = t / f"{prof.codename}.adt"
 
-        # 1. Build base ADT with tools/mkadt.py
+        # 1. Build base ADT with tools/mkadt.py for the target device pack
         adt_cmd = [
             sys.executable,
             "-I",
             str(mkadt_py),
             str(adt_bin),
+            "--device",
+            prof.codename,
             "--highmem",
             "--flash",
             "--backlight",
-            "--adt",
-            str(d421ap_adt_path),
-            "--pixel5-buttons",
-            str(DEFAULT_ADT_CONFIG["buttons"]),
         ]
+        if d421ap_adt_path is not None and d421ap_adt_path.is_file():
+            adt_cmd += ["--adt", str(d421ap_adt_path)]
+        if prof.adt_config.get("buttons"):
+            adt_cmd += ["--pixel5-buttons", str(prof.adt_config["buttons"])]
         if enable_touchid:
             adt_cmd.append("--mesa")
-        log("  building Pixel 5 Apple DeviceTree (mkadt.py)...")
+        log(f"  building {prof.model} ({prof.codename}) Apple DeviceTree (mkadt.py)...")
         _run(adt_cmd, log)
 
-        # 2. Enforce canonical [adt] properties (osenvironment, Touch ID label, soc-gen, exclaves, mav17)
+        # 2. Enforce canonical [adt] properties (osenvironment, Touch ID label, nami-board, nami-ios)
         if str(tools_dir) not in sys.path:
             sys.path.insert(0, str(tools_dir))
         adt_mod = importlib.import_module("adt")
@@ -658,21 +665,29 @@ def build_boot_image(
             adt_bytes, _ = adt_mesa.edit(adt_bytes)
         root, _ = adt_mod.parse(adt_bytes)
         chosen = next((c for c in root.children if c.name == "chosen"), None)
+        osenvironment_len = int(prof.adt_config.get("osenvironment", DEFAULT_ADT_CONFIG.get("osenvironment", 32)))
         if chosen is not None:
             chosen.props = [p for p in chosen.props if p[0] != "osenvironment"] + [
-                ("osenvironment", 0, bytes(int(DEFAULT_ADT_CONFIG["osenvironment"])))
+                ("osenvironment", 0, bytes(osenvironment_len))
             ]
-        mkadt_mod.apply_nami_board(root, repo_dir=repo_root, codename=ACTIVE_DEVICE.codename)
+        dev_data = mkadt_mod.load_device_toml(repo_dir=repo_root, codename=prof.codename)
+        board_only = (dev_data.get("soc") or {}).get("board_only_addrs") or ()
+        mkadt_mod.apply_nami_board(
+            root, repo_dir=repo_root, codename=prof.codename, device_data=dev_data, fdt_only=prof.fdt_first
+        )
         try:
-            mkadt_mod.validate_nami_board_node(root, mkadt_mod.load_required_board_keys(repo_dir=repo_root))
+            mkadt_mod.validate_nami_board_node(
+                root,
+                mkadt_mod.load_required_board_keys(repo_dir=repo_root),
+                fdt_only=prof.fdt_first,
+                board_only_addrs=board_only,
+            )
         except (FileNotFoundError, ValueError) as exc:
             raise InstallerError(f"Boot image ADT board validation failed: {exc}") from exc
         # SYS-35: where the kernel's in-memory patches of iOS userland go in this iOS build
         ios_profile_mod = importlib.import_module("ios_profile")
         try:
-            ios_note = ios_profile_mod.apply_nami_ios(
-                root, mkadt_mod.load_device_toml(repo_dir=repo_root, codename=ACTIVE_DEVICE.codename), repo_dir=repo_root
-            )
+            ios_note = ios_profile_mod.apply_nami_ios(root, dev_data, repo_dir=repo_root)
         except ValueError as exc:
             raise InstallerError(f"iOS build profile is not usable: {exc}") from exc
         if ios_note:
@@ -681,15 +696,8 @@ def build_boot_image(
             mkadt_mod.apply_touchid_label(root)
         adt_bin.write_bytes(adt_mod.serialize(root))
 
-        # 3. Build SWEETXNU payload with GPU firmware embedded
-        # Provide a no-op nm stub (same as tools/agent/mkimage.py on Linux)
-        stub_bin = t / "bin"
-        stub_bin.mkdir()
-        nm_stub = stub_bin / "nm"
-        nm_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        os.chmod(nm_stub, 0o755)
-        env = dict(os.environ, PATH=str(stub_bin) + os.pathsep + os.environ.get("PATH", ""))
-
+        # 3. Build SWEETXNU payload with optional GPU firmware embedded
+        # (mkpayload.py reads ramlog VAs directly from Mach-O LC_SYMTAB; no external nm needed)
         payload_bin = t / "sweet.payload"
         validated_kexts: list[dict[str, Any]] = []
         mp_cmd = [
@@ -701,9 +709,10 @@ def build_boot_image(
             str(payload_bin),
             "--cmdline",
             cmdline,
-            "--gpufw",
-            str(gpufw_dir),
         ]
+        has_gpufw = bool(gpufw_dir is not None and gpufw_dir.is_dir() and any(gpufw_dir.iterdir()))
+        if has_gpufw and gpufw_dir is not None:
+            mp_cmd += ["--gpufw", str(gpufw_dir)]
         if kext_paths:
             validated_kexts = validate_kexts_for_kernel(
                 kernel_path=kernel_path,
@@ -716,38 +725,57 @@ def build_boot_image(
                 mp_cmd += ["--kext", str(kp)]
             if exports_dir is not None:
                 mp_cmd += ["--exports-dir", str(exports_dir)]
-            log(f"  packing XNU + {len(kext_paths)} drop-in kext(s) + ADT + Adreno 620 GPU firmware (mkpayload.py)...")
+            log(
+                f"  packing XNU + {len(kext_paths)} drop-in kext(s) + ADT"
+                + (f" + {prof.gpu} firmware" if has_gpufw else " (bring-up, no GPU fw)")
+                + " (mkpayload.py)..."
+            )
         else:
-            log("  packing XNU + ADT + Adreno 620 GPU firmware (mkpayload.py)...")
-        mp_out = _run(mp_cmd, log, env=env)
+            log(
+                "  packing XNU + ADT"
+                + (f" + {prof.gpu} firmware" if has_gpufw else " (bring-up, no GPU fw)")
+                + " (mkpayload.py)..."
+            )
+        mp_out = _run(mp_cmd, log)
 
-        # 4. Wrap shim + payload in Android v3 boot image
+        # 4. Wrap shim + payload in Android boot image
         tmp_img = t / "boot.img"
-        log("  assembling Android v3 boot image (mkbootimg.py)...")
-        _run(
-            [
-                sys.executable,
-                str(mkb_py),
-                "--header_version",
-                BOOT_HEADER_VERSION,
-                "--kernel",
-                str(shim_lz4_path),
-                "--ramdisk",
-                str(payload_bin),
-                "--os_version",
-                BOOT_OS_VERSION,
-                "--os_patch_level",
-                BOOT_OS_PATCH_LEVEL,
-                "--cmdline",
-                BOOT_HEADER_CMDLINE,
-                "--output",
-                str(tmp_img),
-            ],
-            log,
-        )
+        hdr_ver = str(prof.boot_header_version)
+        log(f"  assembling Android v{hdr_ver} boot image (mkbootimg.py)...")
+        mkb_cmd = [
+            sys.executable,
+            str(mkb_py),
+            "--header_version",
+            hdr_ver,
+            "--kernel",
+            str(shim_lz4_path),
+            "--ramdisk",
+            str(payload_bin),
+            "--os_version",
+            prof.boot_os_version,
+            "--os_patch_level",
+            prof.boot_os_patch_level,
+            "--cmdline",
+            prof.boot_header_cmdline,
+            "--output",
+            str(tmp_img),
+        ]
+        if hdr_ver.isdigit() and int(hdr_ver) < 3:
+            mkb_cmd += ["--pagesize", "4096"]
+        if hdr_ver == "2":
+            if dtb_path is None or not dtb_path.is_file():
+                raise InstallerError(
+                    f"Device '{prof.codename}' uses Android boot header v2, which requires a Linux DTB. "
+                    f"Pass --dtb <path-to-fdt.dtb> (pulled from /sys/firmware/fdt or unpacked from stock boot.img)."
+                )
+            mkb_cmd += ["--dtb", str(dtb_path)]
+        elif dtb_path is not None and dtb_path.is_file():
+            mkb_cmd += ["--dtb", str(dtb_path)]
+        _run(mkb_cmd, log)
 
-        # 5. Add Pixel 5 AVB hash footer (96 MiB, algorithm NONE, deterministic salt)
-        log("  signing AVB hash footer (96 MiB boot partition)...")
+        # 5. Add AVB hash footer (algorithm NONE, deterministic salt from device.toml)
+        part_mib = prof.boot_partition_size // (1024 * 1024)
+        log(f"  signing AVB hash footer ({part_mib} MiB boot partition)...")
         _run(
             [
                 sys.executable,
@@ -756,11 +784,11 @@ def build_boot_image(
                 "--image",
                 str(tmp_img),
                 "--partition_size",
-                str(BOOT_PARTITION_SIZE),
+                str(prof.boot_partition_size),
                 "--partition_name",
                 "boot",
                 "--salt",
-                BOOT_AVB_SALT,
+                prof.boot_avb_salt,
                 "--hash_algorithm",
                 "sha256",
             ],
@@ -775,6 +803,7 @@ def build_boot_image(
     log(f"  boot.img ready: {output_boot_img.name} ({output_boot_img.stat().st_size // (1024 * 1024)} MiB, sha256 {bsha[:16]}...)")
     return {
         "path": str(output_boot_img),
+        "device": prof.codename,
         "size_bytes": output_boot_img.stat().st_size,
         "sha256": bsha,
         "cmdline": cmdline,
@@ -977,8 +1006,12 @@ def run_build(
     log: LogFn = print,
     on_stage: StageFn | None = None,
 ) -> dict[str, Any]:
-    """Execute the complete end-to-end NamiOS build pipeline."""
+    """Execute the end-to-end NamiOS build pipeline (or minimal RAM-boot bring-up build)."""
     t0 = time.time()
+    try:
+        prof = load_device_profile(cfg.device, devices_dir=cfg.repo_root / "devices")
+    except FileNotFoundError as exc:
+        raise InstallerError(str(exc)) from exc
 
     def stage(sid: str, pct: int, msg: str) -> None:
         log(f"[{pct:3d}%] {msg}")
@@ -989,21 +1022,29 @@ def run_build(
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
 
     # ---- Stage 1: Validate inputs & resolve OSS pack ----
-    stage("validate", 2, "Scanning supplied inputs and host tools...")
+    stage(
+        "validate",
+        2,
+        f"Scanning supplied inputs for {prof.model} ({prof.codename})"
+        + (" [bring-up mode]" if cfg.bringup else "")
+        + "...",
+    )
     report = scan_inputs(
         input_dir=cfg.input_dir,
         extra_paths=cfg.extra_input_paths,
         repo_root=cfg.repo_root,
         pf27_dir=cfg.pf27_dir,
         work_dir=cfg.work_dir,
+        device=prof,
+        bringup=cfg.bringup,
     )
     if not report["can_build"]:
         raise InstallerError(
             "Missing required inputs: " + ", ".join(report["required_missing"]) + ". Run 'ios27-installer guide' for details."
         )
     slots = {s["id"]: s for s in report["slots"]}
-    use_touchid = cfg.enable_touchid and slots["ipsw_touchid"]["status"] == "ready"
-    if cfg.enable_touchid and not use_touchid:
+    use_touchid = (not cfg.bringup) and cfg.enable_touchid and slots["ipsw_touchid"]["status"] == "ready"
+    if not cfg.bringup and cfg.enable_touchid and not use_touchid:
         log("  note: Touch ID IPSW not provided -> building without Touch ID (passcode still works).")
 
     oss_root = resolve_oss_bundle(
@@ -1037,6 +1078,62 @@ def run_build(
             exports_dir=kext_exports_dir,
             log=log,
         )
+
+    # Fast minimal bring-up mode: builds a RAM-bootable boot.img with zero proprietary vendor/Apple files
+    if cfg.bringup:
+        stage("build_boot", 50, f"Building minimal bring-up boot.img for {prof.model} ({prof.codename})...")
+        cmdline = build_bringup_cmdline(
+            partition_name=cfg.partition_name,
+            extra_args=cfg.extra_bootargs,
+            device=prof,
+        )
+        boot_img = cfg.output_dir / f"namios-{prof.codename}-bringup-boot.img"
+        boot_info = build_boot_image(
+            kernel_path=kernel_path,
+            shim_lz4_path=oss_root / "shim" / "shim-Image.lz4",
+            d421ap_adt_path=None,
+            gpufw_dir=None,
+            output_boot_img=boot_img,
+            cmdline=cmdline,
+            enable_touchid=False,
+            kext_paths=all_kexts or None,
+            exports_dir=kext_exports_dir,
+            repo_root=cfg.repo_root,
+            log=log,
+            device=prof,
+            dtb_path=cfg.dtb_path,
+        )
+        (cfg.output_dir / f"namios-{prof.codename}-bringup.cmdline").write_text(cmdline + "\n", encoding="utf-8")
+        (cfg.output_dir / f"namios-{prof.codename}-bringup-boot.sha256").write_text(
+            f"{boot_info['sha256']}  {boot_img.name}\n", encoding="utf-8"
+        )
+        if cfg.auto_clean:
+            stage("cleanup", 95, "Cleaning up temporary work files...")
+            clean_work_dir(cfg.work_dir, log=log)
+        elapsed = round(time.time() - t0, 1)
+        summary = {
+            "installer_version": __version__,
+            "device": prof.codename,
+            "device_model": prof.model,
+            "bringup": True,
+            "ios_version": prof.ios_version,
+            "ios_build": prof.ios_build,
+            "partition": cfg.partition_name,
+            "touchid_enabled": False,
+            "kexts": validated_kexts,
+            "cmdline": cmdline,
+            "elapsed_seconds": elapsed,
+            "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "outputs": {"boot_img": boot_info},
+        }
+        (cfg.output_dir / "build-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        stage(
+            "done",
+            100,
+            f"Bring-up boot.img ready in {elapsed}s! Test safely from RAM with: "
+            f"ios27-installer --device {prof.codename} flash --mode ram-boot --output {cfg.output_dir}",
+        )
+        return summary
 
     pacstrip = ensure_pacstrip(cfg.work_dir, oss_root, cfg.repo_root, log)
 
@@ -1291,7 +1388,7 @@ def run_build(
 
     # ---- Stage 5: Pack native APFS rootfs image ----
     stage("pack_apfs", 68, f"Packing {cfg.apfs_size_gb} GiB native APFS rootfs (tools/mkapfs.py)...")
-    rootfs_img = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.apfs.img"
+    rootfs_img = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.apfs.img"
     _run(
         [
             sys.executable,
@@ -1311,14 +1408,15 @@ def run_build(
     if not cfg.keep_stage:
         shutil.rmtree(rootfs_stage, ignore_errors=True)
 
-    # ---- Stage 6: Build AVB-signed v3 boot.img ----
-    stage("build_boot", 80, "Building AVB-signed Pixel 5 v3 boot.img (shim + XNU + ADT + GPU fw)...")
+    # ---- Stage 6: Build AVB-signed boot.img ----
+    stage("build_boot", 80, f"Building AVB-signed {prof.model} boot.img (shim + XNU + ADT + GPU fw)...")
     cmdline = build_cmdline(
         partition_name=cfg.partition_name,
         enable_touchid=use_touchid,
         extra_args=cfg.extra_bootargs,
+        device=prof,
     )
-    boot_img = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}-boot.img"
+    boot_img = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}-boot.img"
     boot_info = build_boot_image(
         kernel_path=kernel_path,
         shim_lz4_path=oss_root / "shim" / "shim-Image.lz4",
@@ -1331,8 +1429,10 @@ def run_build(
         exports_dir=kext_exports_dir,
         repo_root=cfg.repo_root,
         log=log,
+        device=prof,
+        dtb_path=cfg.dtb_path,
     )
-    (cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
+    (cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
 
     # ---- Stage 7: Package TWRP ZIP & optional Android sparse image ----
     outputs: dict[str, Any] = {
@@ -1342,7 +1442,7 @@ def run_build(
 
     if cfg.make_twrp_zip:
         stage("package_twrp", 86, "Creating TWRP flashable ZIP archive...")
-        twrp_zip = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}-twrp.zip"
+        twrp_zip = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}-twrp.zip"
         outputs["twrp_zip"] = build_twrp_zip(
             boot_img=boot_img,
             rootfs_img=rootfs_img,
@@ -1356,7 +1456,7 @@ def run_build(
 
     if cfg.make_sparse_img:
         stage("package_sparse", 95, "Encoding Android sparse rootfs image (.simg) for direct fastboot...")
-        simg_path = cfg.output_dir / f"namios-{ACTIVE_DEVICE.codename}-{IOS_BUILD}-{cfg.partition_name}.simg"
+        simg_path = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.simg"
         stats = raw_to_sparse(rootfs_img, simg_path)
         outputs["sparse_img"] = {"path": str(simg_path), **stats}
 
@@ -1374,8 +1474,11 @@ def run_build(
     elapsed = round(time.time() - t0, 1)
     summary = {
         "installer_version": __version__,
-        "ios_version": IOS_VERSION,
-        "ios_build": IOS_BUILD,
+        "device": prof.codename,
+        "device_model": prof.model,
+        "bringup": False,
+        "ios_version": prof.ios_version,
+        "ios_build": prof.ios_build,
         "partition": cfg.partition_name,
         "apfs_size_gb": cfg.apfs_size_gb,
         "touchid_enabled": use_touchid,

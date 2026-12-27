@@ -22,7 +22,17 @@ from typing import Any
 
 from . import InstallerError, REPO_ROOT, __version__, default_data_dir, default_pf27_dir
 from .builder import BuildConfig, clean_work_dir, run_build
-from .catalog import ACTIVE_DEVICE, INPUT_SLOTS, IOS_BUILD, IOS_VERSION, PIXEL_MODEL, list_device_profiles
+from .catalog import (
+    ACTIVE_DEVICE,
+    DeviceProfile,
+    INPUT_SLOTS,
+    IOS_BUILD,
+    IOS_VERSION,
+    PIXEL_MODEL,
+    build_input_slots,
+    list_device_profiles,
+    load_device_profile,
+)
 from .device import boot_twrp_ram, flash_device, probe_device, pull_from_device
 from .oss_pack import pack_oss_bundle, pack_oss_release
 from .report import DEFAULT_PARTITIONS, SSH_HOST, make_report
@@ -69,35 +79,50 @@ def _fmt_size(n: int) -> str:
     return f"{n} B"
 
 
-def cmd_guide(_args: argparse.Namespace) -> int:
+def _resolve_device(args: argparse.Namespace) -> DeviceProfile:
+    codename = getattr(args, "sub_device", None) or getattr(args, "device", None) or ACTIVE_DEVICE.codename
+    try:
+        return load_device_profile(codename, devices_dir=REPO_ROOT / "devices")
+    except FileNotFoundError as exc:
+        raise InstallerError(str(exc)) from exc
+
+
+def cmd_guide(args: argparse.Namespace) -> int:
+    prof = _resolve_device(args)
+    bringup = bool(getattr(args, "bringup", False))
+    slots = build_input_slots(prof, bringup=bringup)
     base = default_data_dir()
     print(_bold(f"=== NamiOS Installer v{__version__} — Required User-Supplied Files ==="))
     print(
-        f"Target: {PIXEL_MODEL} ({ACTIVE_DEVICE.codename}, {ACTIVE_DEVICE.soc}) running iOS {IOS_VERSION} "
-        f"({IOS_BUILD}, {ACTIVE_DEVICE.ios_product_main} / {ACTIVE_DEVICE.ios_device_class_main.upper()})"
+        f"Target: {prof.model} ({prof.codename}, {prof.soc}) running iOS {prof.ios_version} "
+        f"({prof.ios_build}, {prof.ios_product_main} / {prof.ios_device_class_main.upper()})"
+        + (" [bring-up mode]" if bringup else "")
     )
-    print(f"Available device packs: {', '.join(list_device_profiles()) or ACTIVE_DEVICE.codename}")
+    print(f"Available device packs: {', '.join(list_device_profiles()) or prof.codename}")
     print("Zero proprietary Apple, Google, or Qualcomm files are bundled with this tool.\n")
     print(f"Put your files into a single folder (default: {_cyan(str(base / 'inputs'))})")
     print("or launch the drag-and-drop Web UI with: " + _bold("ios27-installer ui") + "\n")
 
-    for idx, slot in enumerate(INPUT_SLOTS, 1):
+    for idx, slot in enumerate(slots, 1):
         req_tag = _red("[REQUIRED]") if slot.required else _cyan("[OPTIONAL]")
         print(f"{idx}. {req_tag} {_bold(slot.title)}")
         print(f"   What it does : {slot.enables}")
         print(f"   Where to get : {slot.where_to_get}")
         print(f"   Drop any of  : {' | '.join(slot.accepted_formats)}\n")
 
+    dev_flag = f"--device {prof.codename} " if prof.codename != "redfin" else ""
     print(_bold("Quickstart (CLI):"))
-    print(f"  1. ios27-installer check --inputs {base / 'inputs'}")
-    print(f"  2. (Optional, phone in TWRP) ios27-installer pull-device --out {base / 'inputs' / 'pixel5-pulled'}")
-    print(f"  3. ios27-installer build --inputs {base / 'inputs'} --output {base / 'out'}")
-    print(f"  4. ios27-installer flash --mode ram-boot --output {base / 'out'}   # safe RAM test")
-    print(f"     ios27-installer flash --mode push-twrp-zip --output {base / 'out'}  # copy TWRP ZIP to phone")
+    print(f"  1. ios27-installer {dev_flag}check --inputs {base / 'inputs'}")
+    print(f"  2. (New device bring-up, zero proprietary files) ios27-installer {dev_flag}build --bringup --output {base / 'out'}")
+    print(f"  3. (Optional, phone in TWRP) ios27-installer {dev_flag}pull-device --out {base / 'inputs' / f'{prof.codename}-pulled'}")
+    print(f"  4. ios27-installer {dev_flag}build --inputs {base / 'inputs'} --output {base / 'out'}")
+    print(f"  5. ios27-installer {dev_flag}flash --mode ram-boot --output {base / 'out'}   # safe RAM test")
     return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
+    prof = _resolve_device(args)
+    bringup = bool(getattr(args, "bringup", False))
     data = default_data_dir()
     inputs_dir = Path(args.inputs).expanduser().resolve() if args.inputs else (data / "inputs")
     work_dir = Path(args.work).expanduser().resolve() if args.work else (data / "work")
@@ -113,6 +138,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         repo_root=REPO_ROOT,
         pf27_dir=Path(args.pf27).expanduser() if args.pf27 else None,
         work_dir=work_dir,
+        device=prof,
+        bringup=bringup,
     )
     if args.json:
         print(json.dumps(report, indent=2))
@@ -163,26 +190,28 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_pull_device(args: argparse.Namespace) -> int:
+    prof = _resolve_device(args)
     data = default_data_dir()
-    out_dir = Path(args.out).expanduser().resolve() if args.out else (data / "inputs" / "pixel5-pulled")
+    out_dir = Path(args.out).expanduser().resolve() if args.out else (data / "inputs" / f"{prof.codename}-pulled")
 
     if args.boot_twrp:
-        boot_twrp_ram(Path(args.boot_twrp).expanduser().resolve(), dry_run=args.dry_run)
+        boot_twrp_ram(Path(args.boot_twrp).expanduser().resolve(), dry_run=args.dry_run, expected_device=prof.codename)
         if not args.dry_run:
             # Wait up to 45s for TWRP ADB to appear
             for _ in range(15):
-                st = probe_device()
+                st = probe_device(expected_device=prof.codename)
                 if st.connected and st.mode == "twrp":
                     break
                 time.sleep(3)
 
-    res = pull_from_device(out_dir, dry_run=args.dry_run)
+    res = pull_from_device(out_dir, dry_run=args.dry_run, expected_device=prof.codename)
     if args.json:
         print(json.dumps(res, indent=2))
     return 0
 
 
 def cmd_build(args: argparse.Namespace) -> int:
+    prof = _resolve_device(args)
     data = default_data_dir()
     inputs_dir = Path(args.inputs).expanduser().resolve() if args.inputs else (data / "inputs")
     output_dir = Path(args.output).expanduser().resolve() if args.output else (data / "out")
@@ -195,6 +224,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         input_dir=inputs_dir,
         output_dir=output_dir,
         work_dir=work_dir,
+        device=prof.codename,
+        bringup=bool(getattr(args, "bringup", False)),
         partition_name=args.partition,
         apfs_size_gb=args.size_gb,
         enable_touchid=not args.no_touchid,
@@ -207,6 +238,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         extra_input_paths=extra,
         kexts_dir=kexts_dir,
         kext_paths=kext_files,
+        dtb_path=Path(args.dtb).expanduser().resolve() if getattr(args, "dtb", None) else None,
         repo_root=REPO_ROOT,
         pf27_dir=Path(args.pf27).expanduser() if args.pf27 else None,
         keep_stage=args.keep_stage,
@@ -228,6 +260,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 def cmd_flash(args: argparse.Namespace) -> int:
+    explicit_dev = getattr(args, "sub_device", None) or getattr(args, "device", None)
     data = default_data_dir()
     out_dir = Path(args.output).expanduser().resolve() if args.output else (data / "out")
 
@@ -236,12 +269,15 @@ def cmd_flash(args: argparse.Namespace) -> int:
     twrp_zip = Path(args.twrp_zip).expanduser().resolve() if args.twrp_zip else None
     sparse_img = Path(args.sparse).expanduser().resolve() if args.sparse else None
     partition = args.partition
+    target_device = explicit_dev
 
     # Auto-resolve from build-summary.json if --output was given
     summary_file = out_dir / "build-summary.json"
     if summary_file.is_file():
         s = json.loads(summary_file.read_text(encoding="utf-8"))
         outs = s.get("outputs", {})
+        if not target_device and s.get("device"):
+            target_device = str(s["device"])
         if not partition:
             partition = s.get("partition", "userdata")
         if boot_img is None and "boot_img" in outs:
@@ -253,16 +289,17 @@ def cmd_flash(args: argparse.Namespace) -> int:
         if sparse_img is None and "sparse_img" in outs:
             sparse_img = Path(outs["sparse_img"]["path"])
 
+    target_device = target_device or ACTIVE_DEVICE.codename
     partition = partition or "userdata"
 
     if args.boot_twrp:
-        boot_twrp_ram(Path(args.boot_twrp).expanduser().resolve(), dry_run=args.dry_run)
+        boot_twrp_ram(Path(args.boot_twrp).expanduser().resolve(), dry_run=args.dry_run, expected_device=target_device)
 
     confirmed = bool(args.yes)
     if args.mode == "flash-full" and not confirmed and not args.dry_run:
         if not sys.stdin.isatty():
             raise InstallerError("Non-interactive flash-full requires --yes to confirm overwriting device storage.")
-        print(_yellow(f"\nWARNING: This will overwrite partition '{partition}' and the active boot slot on your Pixel 5!"))
+        print(_yellow(f"\nWARNING: This will overwrite partition '{partition}' and the active boot slot on '{target_device}'!"))
         ans = input(f"Type 'FLASH {partition}' to proceed: ").strip()
         if ans != f"FLASH {partition}":
             print("Aborted.")
@@ -278,6 +315,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
         partition_name=partition,
         confirmed=confirmed,
         dry_run=args.dry_run,
+        expected_device=target_device,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -285,6 +323,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
+    target_device = getattr(args, "sub_device", None) or getattr(args, "device", None) or ACTIVE_DEVICE.codename
     res = make_report(
         from_paths=[Path(p).expanduser().resolve() for p in args.from_paths or []],
         recovery=Path(args.recovery).expanduser().resolve() if args.recovery else None,
@@ -294,6 +333,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         screen=args.screen or "",
         out=Path(args.out).expanduser().resolve() if args.out else None,
         log=(lambda _s: None) if args.json else print,
+        device=target_device,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -381,17 +421,22 @@ def cmd_ui(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ios27-installer",
-        description="Build TWRP-flashable iOS 27.3 images for Google Pixel 5 from your own proprietary files.",
+        description="Build TWRP-flashable and RAM-bootable NamiOS (iOS 27.3) images from your own proprietary files.",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--device", "-d", default=None, help=f"Target device pack codename (default: {ACTIVE_DEVICE.codename})")
     sub = p.add_subparsers(dest="command")
 
     # guide
     sp = sub.add_parser("guide", help="Show what proprietary files you need and how to get them")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
+    sp.add_argument("--bringup", action="store_true", help="Show requirements for minimal bring-up boot.img mode")
     sp.set_defaults(func=cmd_guide)
 
     # check
     sp = sub.add_parser("check", help="Scan inputs folder, host tools, and disk space")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
+    sp.add_argument("--bringup", action="store_true", help="Check readiness for minimal bring-up boot.img (OSS pack only)")
     sp.add_argument("--inputs", "-i", help="Folder containing your dropped proprietary files")
     sp.add_argument("--extra", "-e", action="append", help="Additional file or folder path to inspect (repeatable)")
     sp.add_argument("--kexts", help="Optional folder or archive (.tar.gz/.zip) of drop-in *.kext driver modules")
@@ -402,19 +447,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_check)
 
     # pull-device
-    sp = sub.add_parser("pull-device", help="Read-only pull of firmware & calibration from connected Pixel 5")
+    sp = sub.add_parser("pull-device", help="Read-only pull of firmware & calibration from connected target phone")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
     sp.add_argument("--out", "-o", help="Destination folder inside your inputs directory")
-    sp.add_argument("--boot-twrp", help="Optional twrp-*-redfin.img to RAM-boot first if phone is in Fastboot")
+    sp.add_argument("--boot-twrp", help="Optional twrp-*.img to RAM-boot first if phone is in Fastboot")
     sp.add_argument("--dry-run", action="store_true", help="Print plan without touching device")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_pull_device)
 
     # build
-    sp = sub.add_parser("build", help="Build APFS rootfs, boot.img, and TWRP flashable ZIP")
+    sp = sub.add_parser("build", help="Build APFS rootfs, boot.img, and TWRP flashable ZIP (or --bringup boot.img)")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
+    sp.add_argument(
+        "--bringup",
+        action="store_true",
+        help="Build only a RAM-bootable minimal bring-up boot.img (framebuffer + USB console; zero proprietary files required)",
+    )
     sp.add_argument("--inputs", "-i", help="Folder containing your proprietary files")
     sp.add_argument("--extra", "-e", action="append", help="Additional file or folder path (repeatable)")
     sp.add_argument("--kexts", help="Folder or archive (.tar.gz/.zip) of drop-in *.kext driver modules to bundle into boot.img")
     sp.add_argument("--kext", action="append", help="Individual drop-in .kext module or pack archive to bundle (repeatable)")
+    sp.add_argument("--dtb", help="Linux DTB file (required for Android boot header v2 devices such as flame/sunfish)")
     sp.add_argument("--output", "-o", help="Output folder for TWRP ZIP, boot.img, and rootfs")
     sp.add_argument("--work", "-w", help="Temporary/cached extraction & staging folder")
     sp.add_argument("--partition", choices=("userdata", "ios27"), default="userdata", help="Target UFS partition (default: userdata)")
@@ -432,7 +485,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_build)
 
     # flash
-    sp = sub.add_parser("flash", help="Flash built images to Pixel 5 (or safely RAM-boot test)")
+    sp = sub.add_parser("flash", help="Flash built images to target device (or safely RAM-boot test)")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
     sp.add_argument(
         "--mode",
         choices=("ram-boot", "push-twrp-zip", "flash-full"),
@@ -453,6 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # report
     sp = sub.add_parser("report", help="Explain a failed boot: one file with how far it got, private data removed")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
     sp.add_argument("--recovery", help="Recovery image (twrp.img) to start from memory when the phone is in fastboot mode")
     sp.add_argument("--from", dest="from_paths", action="append", metavar="PATH",
                     help="Use logs you already have (file or folder, repeatable) instead of a phone")

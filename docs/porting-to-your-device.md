@@ -57,9 +57,17 @@ Inspect `/memory` and `/reserved-memory` in your DTB (`dtc -I dtb -O dts /tmp/fd
 
 ### Step 2 — Create `devices/<codename>/device.toml`
 
-Copy [`devices/bramble/device.toml`](../devices/bramble/device.toml) (for an FDT-first starter pack) or
-[`devices/redfin/device.toml`](../devices/redfin/device.toml) (for a full pack) to `devices/<codename>/device.toml`
-and fill in:
+### Step 2 — Generate `devices/<codename>/` from your DTB
+
+Generate a complete starter pack (`device.toml`, `kexts.toml`, `device.conf`, `pull-soc.sh`) directly from the DTB you
+pulled in Step 1, and validate it against `tools/mkadt.py` and `installer.catalog`:
+
+```bash
+python3 tools/fdt-to-device.py /tmp/<codename>.dtb --codename <codename> --write --check-adt
+```
+
+Review the generated `devices/<codename>/device.toml` (or copy [`devices/bramble/device.toml`](../devices/bramble/device.toml)
+by hand) and verify:
 
 - **`[device]`**: `codename`, `model`, `vendor`, `status = "experimental"`, `soc`, `gpu`, `gpu_chip_id`, `cpus`,
   `amp`, `amp_first_p` (or explicit `cpu_clusters = ["E", ..., "M", ..., "P"]` for 3-tier SoCs), `vtimer_intid`.
@@ -75,12 +83,13 @@ and fill in:
   (`core/nami_fdt`) rather than requiring all 85+ `[soc.addrs]` upfront; add verified `[soc.addrs]` / `board_only_addrs`
   as you bring up each subsystem.
 
-### Step 2b — Create `devices/<codename>/kexts.toml`
+### Step 2b — Review `devices/<codename>/kexts.toml`
 
-Add a thin selection manifest naming only the kexts from the central [`kexts/`](../kexts/README.md) registry that match
-your phone's SoC and board ICs (see [`devices/sunfish/kexts.toml`](../devices/sunfish/kexts.toml) or
-[`devices/flame/kexts.toml`](../devices/flame/kexts.toml) for examples). Omit panel or peripheral ICs that differ from
-Pixel 5 so FDT / `simple-framebuffer` or a future `kexts/periph/<type>/<Name>/` kext can plug in cleanly.
+`tools/fdt-to-device.py` selects matching kexts from the central [`kexts/`](../kexts/README.md) registry based on
+enabled DTB nodes. Review `devices/<codename>/kexts.toml` (compare with
+[`devices/sunfish/kexts.toml`](../devices/sunfish/kexts.toml) or [`devices/flame/kexts.toml`](../devices/flame/kexts.toml))
+and omit panel or peripheral ICs that differ from Pixel 5 so FDT / `simple-framebuffer` or a future
+`kexts/periph/<type>/<Name>/` kext can plug in cleanly.
 
 Verify your pack and kext selection parse cleanly, satisfy dependency closure, and build a valid ADT:
 
@@ -120,13 +129,17 @@ python3 tools/qemu-smoke.py
 
 ### Step 5 — First RAM-only boot on the target phone
 
-1. Build the generic boot shim and wrap it for your device:
+1. Build a minimal bring-up `boot.img` with zero proprietary Apple or Android vendor files required (pass `--dtb` for
+   Android boot header v2 devices like `flame`/`sunfish`, and optionally `--kexts` for your device's kext pack):
    ```bash
-   NAMI_DEVICE=<codename> bash shim/build.sh /tmp/<codename>.payload /tmp/<codename>-boot.img
+   ./installer/ios27-installer --device <codename> build --bringup --output /tmp/bringup-<codename>
+   # Header v2 devices (e.g. Pixel 4 flame):
+   ./installer/ios27-installer --device <codename> build --bringup --dtb /tmp/<codename>.dtb --output /tmp/bringup-<codename>
    ```
+   *(Or wrap a raw payload directly via `NAMI_DEVICE=<codename> bash shim/build.sh /tmp/<codename>.payload /tmp/<codename>-boot.img`.)*
 2. Boot from RAM only (never flashes storage):
    ```bash
-   fastboot boot /tmp/<codename>-boot.img
+   ./installer/ios27-installer --device <codename> flash --mode ram-boot --output /tmp/bringup-<codename>
    ```
 3. Start minimal (`-v` on cmdline so the shim renders its log to the framebuffer, or capture `SWEETSHL` + `NAMIFDT`
    once USB Ethernet `ue0` comes up).

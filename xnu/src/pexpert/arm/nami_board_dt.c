@@ -57,6 +57,9 @@ static uint32_t nami_boot_video_stride;
 static uint64_t nami_boot_dram_base;
 static uint64_t nami_boot_dram_size;
 
+static struct nami_audio_cfg nami_dt_audio;
+static bool nami_dt_audio_valid = false;
+
 static const char *const nami_pa_dt_names[NAMI_PA_COUNT] = {
 #define NAMI_PA_NAME(name, prop, val) [NAMI_PA_##name] = prop,
 	NAMI_PA_LIST(NAMI_PA_NAME)
@@ -290,6 +293,53 @@ nami_board_init_dt(void)
 	nami_copy_dt_str(entry, "gpu-model", nami_dt_gpu_model, sizeof(nami_dt_gpu_model));
 	nami_copy_dt_str(entry, "wlan-board-data", nami_dt_wlan_bdf, sizeof(nami_dt_wlan_bdf));
 	nami_copy_dt_str(entry, "default-boot-args", nami_dt_defaults, sizeof(nami_dt_defaults));
+
+	/* Optional [audio] board config packed by tools/mkadt.py (SYS-15). */
+	nami_dt_audio_valid = false;
+	memset(&nami_dt_audio, 0, sizeof(nami_dt_audio));
+	{
+		void const *aprop = NULL;
+		unsigned int asz = 0;
+		if (SecureDTGetProperty(entry, "audio-cfg", &aprop, &asz) == kSuccess &&
+		    aprop != NULL && asz == NAMI_AUDIO_CFG_WORDS * sizeof(uint32_t)) {
+			uint32_t w[NAMI_AUDIO_CFG_WORDS];
+			memcpy(w, aprop, sizeof(w));
+			if (w[0] == NAMI_AUDIO_CFG_MAGIC) {
+				struct nami_audio_port_cfg *ports[2] = { &nami_dt_audio.rx, &nami_dt_audio.tx };
+				for (unsigned p = 0; p < 2u; p++) {
+					const uint32_t *pw = &w[1u + p * NAMI_AUDIO_PORT_WORDS];
+					ports[p]->port_id         = (uint16_t)pw[0];
+					ports[p]->group_id        = (uint16_t)pw[1];
+					ports[p]->group_enable    = pw[2];
+					ports[p]->group_slot_mask = pw[3];
+					ports[p]->clk_id          = pw[4];
+					ports[p]->rate            = pw[5];
+					ports[p]->channels        = (uint16_t)pw[6];
+					ports[p]->bits            = (uint16_t)pw[7];
+					ports[p]->slots           = (uint16_t)pw[8];
+					ports[p]->slot_bits       = (uint16_t)pw[9];
+					ports[p]->slot_mask       = pw[10];
+					ports[p]->pin_bus         = (uint8_t)pw[11];
+					ports[p]->pin_first       = (uint8_t)pw[12];
+					ports[p]->pin_count       = (uint8_t)pw[13];
+					ports[p]->pin_func        = (uint8_t)pw[14];
+					ports[p]->pin_drive       = (uint8_t)pw[15];
+					ports[p]->pin_pull        = (uint8_t)pw[16];
+					for (unsigned k = 0; k < NAMI_AUDIO_MAX_SLOTS_OFF; k++) {
+						ports[p]->slot_offsets[k] = (uint16_t)pw[17u + k];
+					}
+				}
+				const uint32_t *mw = &w[1u + 2u * NAMI_AUDIO_PORT_WORDS];
+				nami_dt_audio.mic_codec_addr       = mw[0];
+				nami_dt_audio.mic_codec_reset_pin  = mw[1];
+				nami_dt_audio.mic_codec_ldo_sid    = mw[2];
+				nami_dt_audio.mic_codec_ldo_periph = mw[3];
+				nami_copy_dt_str(entry, "audio-mic-codec",
+				    nami_dt_audio.mic_codec, sizeof(nami_dt_audio.mic_codec));
+				nami_dt_audio_valid = true;
+			}
+		}
+	}
 
 	if (nami_dt_codename[0] == '\0') {
 		nami_append_missing("codename");
@@ -527,6 +577,18 @@ nami_board_dram(uint64_t *out_phys_base, uint64_t *out_mem_size)
 	}
 	if (out_mem_size != NULL) {
 		*out_mem_size = nami_boot_dram_size;
+	}
+	return true;
+}
+
+bool
+nami_board_audio_cfg(struct nami_audio_cfg *out)
+{
+	if (!nami_dt_audio_valid) {
+		return false;
+	}
+	if (out != NULL) {
+		*out = nami_dt_audio;
 	}
 	return true;
 }

@@ -127,6 +127,52 @@ gpu_boot_files = [
 wlan_board_data = "bdwlan-redfin.bin"
 modem_rfc = "549_38_0.mbn"
 
+# ADSP Q6 AFE RX/TX port, TDM format/slot masks, LPI/APPS pin mux, and external mic codec (SYS-15).
+[audio]
+rx_port = 0x9040         # QUIN_TDM_RX_0 (dual CS35L41 amps)
+rx_group = 0x9140
+rx_group_enable = false
+rx_group_slot_mask = 0xf
+rx_clk_id = 0x208        # CLOCK_QUIN_TDM_IBIT
+rx_rate = 48000
+rx_channels = 2
+rx_bits = 32
+rx_slots = 4
+rx_slot_bits = 32
+rx_slot_mask = 0x3
+rx_slot_offsets = [0, 4]
+rx_pin_bus = "lpi"       # "lpi", "apps", or "none"
+rx_pin_first = 6
+rx_pin_count = 4
+rx_pin_func = 2
+rx_pin_drive = 7         # 16 mA
+rx_pin_pull = 0          # none
+
+tx_port = 0x9001         # PRI_TDM_TX_0 (Realtek ALC5513 / RT5514 DMIC1)
+tx_group = 0x9101
+tx_group_enable = true
+tx_group_slot_mask = 0xff
+tx_clk_id = 0x200        # CLOCK_PRI_TDM_IBIT
+tx_rate = 48000
+tx_channels = 1
+tx_bits = 16
+tx_slots = 8
+tx_slot_bits = 32
+tx_slot_mask = 0x1
+tx_slot_offsets = [0]
+tx_pin_bus = "apps"      # "lpi", "apps", or "none"
+tx_pin_first = 49
+tx_pin_count = 4
+tx_pin_func = 1
+tx_pin_drive = 3         # 8 mA (NAMI_GPIO_DRV_8MA)
+tx_pin_pull = 0          # none
+
+mic_codec = "rt5514"
+mic_codec_addr = 0x57
+mic_codec_reset_pin = 91
+mic_codec_ldo_sid = 2
+mic_codec_ldo_periph = 0xc5
+
 # Keys that are NamiOS RAM carve-outs or SoC-internal constants absent from ABL's Linux FDT.
 # In FDT-only test images (MKIMAGE_ADT_FDT_ONLY=1), only these [soc.addrs] remain in /chosen/nami-board;
 # all other 72 addrs, 24 IRQs, and 26 SMMU streams are discovered at boot from ABL's live FDT.

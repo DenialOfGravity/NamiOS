@@ -70,10 +70,9 @@ void sweet_icp_init(void);
 #define ICP_SAY(fmt, ...) printf("SWEET ICP: " fmt, ##__VA_ARGS__)
 
 /* ---- Hardware addresses & registers (lito-camera.dtsi, camcc-lito.c, hfi_reg.h) ---- */
-#define ICP_TBU_SF0_PAGE        0x0017d000ULL
+#include <pexpert/arm64/nami_board.h>
+#define ICP_TBU_SF0_GCC_OFF     0x0007d000ULL
 #define ICP_TBU_SF0_OFF         0x054u
-#define ICP_A5_SIERRA_PA        0x0ac10000ULL
-#define ICP_CPAS_TOP_PA         0x0ac40000ULL
 #define ICP_GIC_INTID           495u            /* GIC SPI 463 (edge) -> 32 + 463 */
 
 #define CC_PLL1                 0x1000u         /* Lucid, 600 MHz: even /2 = 300 MHz (IPE) */
@@ -548,14 +547,23 @@ icp_power_down(void)
 static int
 icp_power_up(void)
 {
-	if (!icp.tbu_sf0) {
-		icp.tbu_sf0 = ml_io_map_unmappable(ICP_TBU_SF0_PAGE, 0x1000, VM_WIMG_IO);
-	}
-	if (!icp.sierra) {
-		icp.sierra = ml_io_map_unmappable(ICP_A5_SIERRA_PA, 0x1000, VM_WIMG_IO);
-	}
-	if (!icp.cpas) {
-		icp.cpas = ml_io_map_unmappable(ICP_CPAS_TOP_PA, 0x1000, VM_WIMG_IO);
+	if (!icp.tbu_sf0 || !icp.sierra || !icp.cpas) {
+		uint64_t gcc_pa = 0, sierra_pa = 0, cpas_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
+		    !nami_soc_pa(NAMI_PA_CAM_ICP_SIERRA, &sierra_pa) ||
+		    !nami_soc_pa(NAMI_PA_CAM_ICP_CPAS, &cpas_pa)) {
+			ICP_SAY("missing icp/gcc board address, skipping\n");
+			return ENODEV;
+		}
+		if (!icp.tbu_sf0) {
+			icp.tbu_sf0 = ml_io_map_unmappable((vm_offset_t)(gcc_pa + ICP_TBU_SF0_GCC_OFF), 0x1000, VM_WIMG_IO);
+		}
+		if (!icp.sierra) {
+			icp.sierra = ml_io_map_unmappable((vm_offset_t)sierra_pa, 0x1000, VM_WIMG_IO);
+		}
+		if (!icp.cpas) {
+			icp.cpas = ml_io_map_unmappable((vm_offset_t)cpas_pa, 0x1000, VM_WIMG_IO);
+		}
 	}
 	if (!icp.tbu_sf0 || !icp.sierra || !icp.cpas) {
 		ICP_SAY("MMIO mapping failed\n");

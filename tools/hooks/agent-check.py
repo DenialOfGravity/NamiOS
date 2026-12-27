@@ -108,6 +108,8 @@ def plan(paths, everything=False):
         steps.append(('installer tests', [PY, '-m', 'pytest', '-q', 'installer/tests']))
     if has(r'^xnu/src/'):
         steps.append(('xnu-diff-audit --check', [PY, '-I', 'tools/xnu-diff-audit.py', '--check']))
+        if os.path.isfile('tools/layer-audit.py'):
+            steps.append(('layer-audit --source-only', [PY, '-I', 'tools/layer-audit.py', '--check', '--source-only']))
     if (paths or everything) and os.path.isfile('tools/validate-repo.py'):
         steps.append(('validate-repo', [PY, '-I', 'tools/validate-repo.py']))
     return steps

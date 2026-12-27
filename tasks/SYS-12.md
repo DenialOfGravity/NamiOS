@@ -93,7 +93,8 @@ Commit after each numbered step, and after each area in step 5. RAM-boot wheneve
    and the per-driver `sleep_ms()` copies (`IOSleep()`, where sleeping is allowed; not in panic or spin-lock paths). Then
    `core/nami_kpi.{c,h}` for the rest. Keep direct calls in measured hot paths, with a "# why".
 8. **Prove it.** Add a build option that leaves out all hardware files. That kernel must link; it is not meant to boot.
-   Make `layer-audit.py --check` part of the pre-merge checks (a change in `tools/hooks/` needs the owner).
+   (`layer-audit.py --check` is already wired into `tools/hooks/pre-merge-commit` and `--source-only` into
+   `tools/hooks/agent-check.py`, 2026-12-27.)
 9. **Write it down.** Put the allowed directions and "how to add an interface" in `docs/namios-architecture.md`, and one
    line in `AGENTS.md`.
 
@@ -122,3 +123,4 @@ Steps 1-4 are useful alone and can be merged as a first part.
 
 ## Result log
 - 2026-12-27 01:52 SYS-12/claude [r27-gpu57-1 (8CA14EF0)]: Step 1 done: read build L5-L7, kernel L1 L5, tooling L49. Rules in AGENTS.md (owner approved the six rules in chat 2026-12-27) and tools/layer-audit.py on main (7685c14d). Baseline: call 134 uses/105 names, kpi 107/28, hw 122/107. Host-checked only: 7 tests, --check passes on a build of main and fails on each kind of new entry. No kernel source change, nothing on the phone. Not wired into tools/hooks (needs the owner). Next: step 2, moving the modem/DSP files out of core/
+- 2026-12-27 03:23 SYS-12/antigravity [r27-sys11-generic (64E8669C)]: Read learnings (kernel L4-L7, build L7-L9, stability L6-L8, power L29-L31, cellular L35-L37, audio L2-L4, perf L65-L67, tooling L50/L65-L70). Fast-forwarded task/SYS-12 to main (50c18265). Audited Step 2 moves (11 .c + sweet_ssr.h from core/ to qcom/, incl. flame_sta.c) and verified klog.py +8 layout requirement. Next: execute Step 2 move, build, and run layer-audit.

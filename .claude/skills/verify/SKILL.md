@@ -16,9 +16,10 @@ Any agent can read this file; Claude Code also loads it as the `verify` skill.
 
 **0. Host (seconds, automatic).** In Claude Code the Stop hook runs `tools/hooks/agent-check.py` on every checkout you
 edited: syntax of changed Python/shell/JSON, the guard and agent test suites when `tools/` changed,
-`xnu-diff-audit.py --check` when `xnu/src/` changed, `validate-repo.py`. ~6 s, skipped when nothing changed since the
-last pass. Other agents run it by hand: `python3 -I tools/hooks/agent-check.py` from the worktree (`--all` for all).
-A kernel change also has to build; nothing on the phone is worth doing before that.
+`xnu-diff-audit.py --check` and `layer-audit.py --check --source-only` when `xnu/src/` changed, `validate-repo.py`.
+~6 s, skipped when nothing changed since the last pass. Other agents run it by hand: `python3 -I tools/hooks/agent-check.py`
+from the worktree (`--all` for all). `pre-merge-commit` also runs the full `layer-audit.py --check` (`hw`, `call`, `kpi`)
+before merging `xnu/src/` into `main`. A kernel change also has to build; nothing on the phone is worth doing before that.
 
 **1. Boot (one `pa27 cycle`, ~1-2 min).** `pa27 cycle` / `pa27 boot` already check `kern.uuid` against the image, so a
 `boot-seen ... verified` line is the boot check: do not add `pa27 snap` just to see the uuid again. Read

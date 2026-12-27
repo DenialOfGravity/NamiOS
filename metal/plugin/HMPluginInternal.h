@@ -209,6 +209,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 }
 - (hakios_metal_device *)hakiosDevice;
 - (const struct hm_gpu_caps *)hakiosCaps;
+- (BOOL)supportsNonUniformThreadgroupSize;
 @end
 
 @interface NamiMetalBuffer : _MTLResource {

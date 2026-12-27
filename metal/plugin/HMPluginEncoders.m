@@ -904,7 +904,7 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 		[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
 		return;
 	}
-	if (![(id<MTLDevice>)[_commandBuffer device] supportsNonUniformThreadgroupSize]) {
+	if (![(NamiMetalDevice *)[_commandBuffer device] supportsNonUniformThreadgroupSize]) {
 		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
 			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
 			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);

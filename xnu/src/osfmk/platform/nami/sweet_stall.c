@@ -732,8 +732,9 @@ sweet_stall_dump_req(int how)
  * heartbeat, every CPU with breadcrumbs and a 50 ms ping) into the klog (and so into the lastlog slot), masks the
  * SPI (a level interrupt that stays up until a pet) and returns; the bite still comes at 30 s as before.
  */
+#include <pexpert/arm64/nami_board.h>
 #define SS_WDT_HZ       32765u
-#define SS_WDT_INTID    32u
+static uint32_t ss_wdt_intid;
 extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
 extern void sweet_spi_mask(uint32_t intid, bool masked);
 extern bool sweet_spi_route_any(uint32_t intid);
@@ -743,7 +744,7 @@ static uint32_t ss_barks;
 static void
 ss_bark_irq(__unused void *arg)
 {
-	sweet_spi_mask(SS_WDT_INTID, true);
+	sweet_spi_mask(ss_wdt_intid, true);
 	uint64_t now = mach_absolute_time();
 	int me = cpu_number();
 	ss_barks++;
@@ -766,7 +767,7 @@ ss_bark_irq(__unused void *arg)
 	ss_dump(now, me, mask, false);
 	ss_force_all = false;
 	ss_bark_why = NULL;
-	ss_emitf("SWEET STALL: WDT BARK dump done on cpu %d (SPI %u masked; bite unchanged)", me, SS_WDT_INTID);
+	ss_emitf("SWEET STALL: WDT BARK dump done on cpu %d (SPI %u masked; bite unchanged)", me, ss_wdt_intid);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	sweet_netlog_polled();          /* 1313 */
 	{ extern void sweet_ufs_crash_flush(const char *reason); sweet_ufs_crash_flush("wdt-bark"); }
@@ -788,18 +789,22 @@ sweet_stall_wdt_setup(volatile uint32_t *wdt)
 		printf("SWEET STALL: WDT bark not set up (en %#x bark %#x bite %#x)\n", en, bark, bite);
 		return;
 	}
+	if (!nami_soc_irq(NAMI_IRQ_APSS_WDT, &ss_wdt_intid)) {
+		printf("SWEET STALL: missing apss_wdt board IRQ, WDT bark off\n");
+		return;
+	}
 	ss_wdt = wdt;
-	if (!sweet_spi_attach(SS_WDT_INTID, false, ss_bark_irq, NULL)) {
-		printf("SWEET STALL: WDT bark: SPI %u not attached\n", SS_WDT_INTID);
+	if (!sweet_spi_attach(ss_wdt_intid, false, ss_bark_irq, NULL)) {
+		printf("SWEET STALL: WDT bark: SPI %u not attached\n", ss_wdt_intid);
 		ss_wdt = NULL;
 		return;
 	}
-	bool any = sweet_spi_route_any(SS_WDT_INTID);
+	bool any = sweet_spi_route_any(ss_wdt_intid);
 	wdt[0x10 / 4] = nb;             /* BARK_TIME; BITE_TIME untouched */
 	wdt[0x08 / 4] = en | 2;         /* bark interrupt on; enable bit kept */
 	__asm__ volatile ("dsb sy" ::: "memory");
 	printf("SWEET STALL: WDT bark at %u s (was %u s, interrupt off), bite %u s unchanged; en %#x -> %#x; SPI %u %s\n",
-	    nb / SS_WDT_HZ, bark / SS_WDT_HZ, bite / SS_WDT_HZ, en, wdt[0x08 / 4], SS_WDT_INTID,
+	    nb / SS_WDT_HZ, bark / SS_WDT_HZ, bite / SS_WDT_HZ, en, wdt[0x08 / 4], ss_wdt_intid,
 	    any ? "routed 1-of-N" : "routed to the pet thread's CPU (no 1-of-N)");
 }
 

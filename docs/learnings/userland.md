@@ -327,3 +327,7 @@ Evidence: r27-sys10-6 (3A680E37, two of four names): vtvenus.log 'refused, softw
 ### L80 · 2026-12-26 19:30 · USR-19/antigravity · r27-usr19-1 (94AF8382) · observed
 On iOS 27.3 (24C69) AccountsDaemon, -[ACDAccountStore renewCredentialsForAccount:options:completion:] takes an XPC completion block typed (NSNumber *result, NSError *error), not raw (NSInteger, NSError *). Invoking it from a hook with raw NSInteger (0/1/2) crashes accountsd with SIGSEGV (EXC_BAD_ACCESS sub=0x1) when the XPC reply block calls objc_retain on the boxed result; always pass @(ACAccountCredentialRenewResult).
 Evidence: USR-19 klog EXITBT accountsd[824/977/980/985/992] pc=0x18c75d528 sub=0x1 in sweet_icloud_shim.dylib hook_acd_renew; fixed in commit ed9488b8
+
+### L81 · 2026-12-27 20:25 · SYS-35/claude · r27-sys34-1 (049A751A) · observed
+An iOS point update moves data, not code, in the dyld cache: in 27.3.1 (24C101) all nine patched functions sit at the 24C69 addresses, but the ldr/add offset words inside the six telephony ones (_TelephonyRadiosGetRadio, capabilities::*) differ, so a fixed word compare refuses every one of them; locationd and powerd are byte-identical (same LC_UUID). 27.0 and 27.2 move the main-executable functions too. Find sites by export name, .symbols (ObjC names are kept there, C ones are not) or MobileGestalt key row, never by address.
+Evidence: tools/ios_profile.py resolve on 24C69, 24C101, 24B119, 24A437; profiles/ios-27.3*/profile.toml

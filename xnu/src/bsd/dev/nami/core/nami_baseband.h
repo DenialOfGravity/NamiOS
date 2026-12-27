@@ -12,6 +12,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define NAMI_BB_LINK      0x01u
 #define NAMI_BB_QMUX      0x02u
 #define NAMI_BB_SVC       0x04u
@@ -22,10 +26,16 @@
 struct nami_bb_ops {
 	uint32_t (*flags)(void);
 	void     (*c2w)(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len);
+	int      (*link_state)(void);
 };
 
 void     nami_bb_register(const struct nami_bb_ops *ops);
 uint32_t nami_bb_flags(void);
 void     nami_bb_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len);
+int      nami_bb_link_state(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _NAMI_BASEBAND_H_ */

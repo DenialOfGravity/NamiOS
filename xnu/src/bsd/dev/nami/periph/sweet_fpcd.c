@@ -1467,4 +1467,19 @@ sysctl_sweet_qsee_state SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_input, OID_AUTO, qsee_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_qsee_state, "A", "KMV-02: in-kernel QSEECOM + FPC backend status and counters");
 
+#include "nami_startup.h"
+#include "nami_touchid.h"
+
+static const struct nami_fpcd_ops sweet_fpcd_ops = {
+	.boot_start = sweet_fpcd_boot_start,
+	.is_active  = sweet_fpcd_is_active,
+};
+
+static void
+sweet_fpcd_startup(void)
+{
+	nami_fpcd_register(&sweet_fpcd_ops);
+}
+NAMI_STARTUP_ENTRY(165, "fpcd_hooks", sweet_fpcd_startup);
+
 #endif /* ARM64_BOARD_CONFIG_SWEET */

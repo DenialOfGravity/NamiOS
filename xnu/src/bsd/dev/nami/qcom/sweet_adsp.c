@@ -5766,15 +5766,6 @@ SYSCTL_PROC(_nami_audio, OID_AUTO, fp_load, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
     NULL, 0, sysctl_sweet_fp_load, "I",
     "USR-13: runtime-load the 24C69 FairPlayIOKit kext (write 1 to load now)");
 
-/* USR-13: debug switch read by SweetFPKext.cpp's IOAESAccelerator::performAES.
- * Global (not static) so the iokit/ loader can extern it; 0 = quiet rate-limited
- * logging, 1 = log every performAES call. */
-int sweet_fp_debug = 0;
-
-SYSCTL_INT(_nami_audio, OID_AUTO, fp_debug, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sweet_fp_debug, 0,
-    "USR-13: log every FairPlayIOKit performAES call (0=rate-limited first calls + errors, 1=all)");
-
 static void
 fastrpc_init(void)
 {
@@ -6709,6 +6700,7 @@ fastrpc_start_dsp(void)
 }
 
 #include "nami_startup.h"
+#include "nami_fw.h"
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
 static void
@@ -6720,14 +6712,21 @@ sweet_adsp_poke_f(const char *s, const char *end)
 	(void)nami_poke_num(&s, end, &c);
 	printf("POKE: f %llu -> %d\n", a, sweet_adsp_poke((unsigned)a, b, c));
 }
+#endif
+
+static const struct nami_fw_ops sweet_adsp_fw_ops = {
+	.read_file = redwood_adsp_fw_file,
+	.free_file = redwood_adsp_fw_free,
+};
+
 static void
 redwood_adsp_startup(void)
 {
+	nami_fw_register(&sweet_adsp_fw_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_op('f', false, sweet_adsp_poke_f);
+#endif
 	redwood_adsp_init();
 }
 NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_startup);
-#else
-NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_init);
-#endif
 #endif /* ARM64_BOARD_CONFIG_SWEET */

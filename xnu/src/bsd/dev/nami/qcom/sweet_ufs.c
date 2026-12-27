@@ -3241,6 +3241,8 @@ static const struct nami_log_sink_ops ufs_log_sink = {
 	.crash_flush = ufs_crash_flush,
 };
 
+#include "nami_touchid.h"
+
 static void
 sweet_log_start(void)
 {
@@ -3248,6 +3250,7 @@ sweet_log_start(void)
 	thread_t thread;
 
 	nami_log_register_sink(&ufs_log_sink);
+	nami_touchid_register_rpmb_kset(sweet_rpmb_kset);
 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
 	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
 		return;

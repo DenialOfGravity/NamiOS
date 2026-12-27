@@ -4898,17 +4898,27 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, gpustats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
     0, 0, sysctl_sweet_gpustats, "I", "SWEET GPU: publish IOAccelerator PerformanceStatistics every 1 s (1159)");
 
 #include "nami_startup.h"
+#include "nami_gpu.h"
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
+#endif
+
+static const struct nami_gpu_surface_ops sweet_gpu_surf_ops = {
+	.fence_done    = sweet_gpu_fence_done,
+	.wait_fence_ns = sweet_gpu_wait_fence_ns,
+	.submit_ring   = sweet_gpu_submit_ring,
+	.pool_alloc    = sweet_gpu_pool_alloc,
+};
+
 static void
 sweet_gpu_startup(void)
 {
+	nami_gpu_surface_register(&sweet_gpu_surf_ops);
+#if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_p_cmd("gpuirq", sweet_gpu_irq_cmd);
+#endif
 	sweet_gpu_init();
 }
 NAMI_STARTUP_ENTRY(40, "gpu", sweet_gpu_startup);
-#else
-NAMI_STARTUP_ENTRY(40, "gpu", sweet_gpu_init);
-#endif
 
 #endif

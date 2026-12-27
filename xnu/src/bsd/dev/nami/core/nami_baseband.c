@@ -33,4 +33,14 @@ nami_bb_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint3
 	}
 }
 
+int
+nami_bb_link_state(void)
+{
+	const struct nami_bb_ops *ops = os_atomic_load(&nami_bb_cur, acquire);
+	if (ops == NULL || ops->link_state == NULL) {
+		return 0;
+	}
+	return ops->link_state();
+}
+
 #endif /* ARM64_BOARD_CONFIG_NAMI */

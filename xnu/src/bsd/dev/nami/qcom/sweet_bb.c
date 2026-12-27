@@ -3036,8 +3036,9 @@ sbb_get_flags(void)
 }
 
 static const struct nami_bb_ops sweet_bb_ops = {
-	.flags = sbb_get_flags,
-	.c2w   = sweet_qmux_c2w,
+	.flags      = sbb_get_flags,
+	.c2w        = sweet_qmux_c2w,
+	.link_state = sbb_link_state,
 };
 
 static int

@@ -118,6 +118,9 @@ bsd/dev/nami/core/nami_pmu.c		standard
 bsd/dev/nami/core/nami_cpufreq.c		standard
 bsd/dev/nami/core/nami_sleep.c		standard
 bsd/dev/nami/core/nami_display.c		standard
+bsd/dev/nami/core/nami_gpu.c		standard
+bsd/dev/nami/core/nami_fw.c		standard
+bsd/dev/nami/core/nami_touchid.c		standard
 bsd/dev/nami/qcom/sweet_usb.c			standard
 bsd/dev/nami/core/sweet_sample.c			standard
 bsd/dev/nami/qcom/sweet_cpufreq.c			standard

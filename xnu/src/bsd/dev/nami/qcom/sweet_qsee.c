@@ -1939,4 +1939,19 @@ sweet_qsee_fpc_capture_hal(uint32_t appid, long deadline_ms, const struct fpc_ha
 		if (deadline_ms && (long)(qsee_now_ms() - t0) >= deadline_ms) return FPC_HAL_TIMEOUT;
 	}
 }
+
+#include "nami_startup.h"
+#include "nami_touchid.h"
+
+static const struct nami_qsee_fs_ops sweet_qsee_fs_ops = {
+	.read_file  = sweet_qsee_read_file,
+	.write_file = sweet_qsee_write_file,
+};
+
+static void
+sweet_qsee_startup(void)
+{
+	nami_qsee_fs_register(&sweet_qsee_fs_ops);
+}
+NAMI_STARTUP_ENTRY(164, "qsee_fs_hooks", sweet_qsee_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

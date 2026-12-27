@@ -69,7 +69,7 @@ __BEGIN_DECLS
 extern kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t *addr,
     mach_vm_size_t size, int flags, vm_tag_t tag);
 extern void sweet_surf_ledger_adjust(task_t task, int ledger_tag, int no_footprint, int64_t delta_bytes);
-extern unsigned sweet_gpu_submit_ring(void);
+#include "nami_gpu.h"
 extern kern_return_t sweet_surf_resolve_owner(mach_port_name_t port_name, int is_id_token, task_t *out_task);
 extern int sweet_surf_task_alive(task_t t);
 __END_DECLS
@@ -337,7 +337,6 @@ sweet_scan_release(NamiSurface *s)
  * none: on redfin XNU's RAM starts at 4 GB (mkadt.py --highmem), and SRC0_ADDR is 32 bits with the MDP's SMMU bank
  * not translating. Pool memory is unmanaged like the carve-out: mapped write-combined, no cache maintenance.
  */
-extern "C" int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 static bool
 sweet_scan_make_locked(uint32_t n)
 {
@@ -353,7 +352,7 @@ sweet_scan_make_locked(uint32_t n)
 			return false;
 		}
 		pa = 0;
-		if (sweet_gpu_pool_alloc(sweet_surface_scan_len(), &pa) != 0 || pa == 0 || pa + sweet_surface_scan_len() > (1ULL << 32)) {
+		if (nami_gpu_pool_alloc(sweet_surface_scan_len(), &pa) != 0 || pa == 0 || pa + sweet_surface_scan_len() > (1ULL << 32)) {
 			IOLog("SWEET SURF: scanout slot %u: no %#llx bytes in the GPU pool below 4 GB (%#llx): no more RAM slots\n", n,
 			    sweet_surface_scan_len(), pa);
 			sweet_scan_ram_failed = true;   /* (a pool block above 4 GB would leak: the ranges are all below) */
@@ -3705,8 +3704,6 @@ static struct {
 	volatile uint32_t subListed, subAll, subNamed, subHeld, subOverflow, cancel, lockWait, lockWaitLate;
 	volatile uint64_t lockWaitNs;
 } sweet_inuse_st;
-extern "C" bool sweet_gpu_fence_done(uint32_t fence);
-extern "C" int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
 
 extern "C" int
 sweet_surface_inuse_mode(void)
@@ -3918,8 +3915,8 @@ sweet_inuse_loop(void *arg __unused)
 			bool late = now - s->gpuHoldAbs > two_s;
 			bool cancelled = s->gpuPending == 0 && sweet_inuse_no_fence(s);
 			bool done = s->gpuPending == 0 && !cancelled &&
-			    (s->gpuFence[0] == 0 || sweet_gpu_fence_done(s->gpuFence[0])) &&
-			    (s->gpuFence[1] == 0 || sweet_gpu_fence_done(s->gpuFence[1]));
+			    (s->gpuFence[0] == 0 || nami_gpu_fence_done(s->gpuFence[0])) &&
+			    (s->gpuFence[1] == 0 || nami_gpu_fence_done(s->gpuFence[1]));
 			if (done || cancelled || late || mode == 0 || (mode & 4) != 0) {
 				bool had_pend = s->gpuPending != 0 || s->gpuWritePending != 0;
 				__atomic_store_n(&s->gpuHold, 0, __ATOMIC_RELAXED);
@@ -4113,7 +4110,7 @@ sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *
 				pend[i] = 0;
 			}
 		} else if (fence == SWEET_SURF_FENCE_PENDING) {
-			uint32_t pring = sweet_gpu_submit_ring() & 1u;
+			uint32_t pring = nami_gpu_submit_ring() & 1u;
 			uint8_t pbit = (writes != NULL && writes[i]) ? 2 : 1;
 			uint8_t penc = (uint8_t)((pring << 2) | pbit);
 			if (s->gpuHold == 0) {
@@ -4326,14 +4323,14 @@ sweet_inuse_lock_wait(NamiSurface *s, bool readOnly)
 	IOLockUnlock(sweet_inuse_lock);
 	bool waited = false, late = false;
 	for (uint32_t r = 0; r < 2; r++) {
-		if (f[r] == 0 || sweet_gpu_fence_done(f[r])) {
+		if (f[r] == 0 || nami_gpu_fence_done(f[r])) {
 			continue;
 		}
 		uint64_t elapsed_ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &elapsed_ns);
 		uint64_t rem_ns = elapsed_ns < budget_ns ? budget_ns - elapsed_ns : 1;
 		waited = true;
-		late |= sweet_gpu_wait_fence_ns(f[r], rem_ns) != 0;
+		late |= nami_gpu_wait_fence_ns(f[r], rem_ns) != 0;
 	}
 	if (!waited) {
 		return;

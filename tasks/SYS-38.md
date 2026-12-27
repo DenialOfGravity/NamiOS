@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | SYS-38/antigravity |
 | Branch | `task/SYS-38` (worktree `~/wt27/SYS-38`) |
 | Priority | tier 2 of 4 |
@@ -153,3 +153,4 @@ If each new device copies 220 lines of `[[kext]]` definitions into `devices/<cod
 
 ## Result log
 - 2026-12-27 22:21 SYS-38/antigravity [r27-sys04-6 (1E01442F)]: started host-only work in ~/wt27/SYS-38 (SYS-04 holds exclusive phone lease, so worktree created without phone lease); read learnings tooling L73/L74/L75 and build L9; auditing all kexts.toml callers and docs next
+- 2026-12-27 22:30 SYS-38/antigravity [r27-sys04-6 (1E01442F)]: merged: task/SYS-38 (f22e7e54, merge c921b1e8); host-only verified: central kexts/ registry (17 canonical kext.toml files across base/, soc/qcom/, periph/*/), thin name-only devices/{redfin,bramble,barbet,sunfish,flame}/kexts.toml manifests, build-device-kexts.py load_kext_registry() + --all-devices --check-sync (dep closure + XNU config_nami_* sync), CI & docs updated; passed --all-devices --check-sync, validate-repo.py, check-nami-abi.py, layer-audit.py --source-only, xnu-diff-audit.py, pa27 names --check, installer/tests (24/24), tools/tests (50/50 incl. redfin 17 / sunfish 13 / flame 12 prelink against NAMI_NO_DRIVERS=1), and mk-release.py dry build into /tmp/ (6 artifacts, excluding pre-existing UNLICENSED_BINS)

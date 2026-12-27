@@ -140,6 +140,9 @@ python3 tools/qemu-smoke.py
    4. **Touch & buttons (`SweetHID`)**, then **GPU (`qcom/nami_a6xx_catalog.h` + `metal/` `ChipInfo`)**, then
       **Wi-Fi, Bluetooth, audio, cellular (IPA), haptics, sensors, camera (`core/nami_camera.h`), and video (`core/nami_video.h`)**.
 
+> **Something doesn't come up?** [tools.md](tools.md) lists the diagnostic scripts and on-phone programs by purpose: log and trace
+> readers, register and memory peeks, screenshots, benchmarks.
+
 ### Step 6 — Package with the local installer
 
 Once RAM-boot is working, the installer reads `devices/<codename>/device.toml` (including the TWRP device guard and

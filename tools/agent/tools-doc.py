@@ -1,113 +1,211 @@
 #!/usr/bin/env python3
-"""Make docs/tools.md from the tools' own help text, so the list of tools is never out of date.
+"""Make docs/tools.md: every script and phone program of the repo, grouped by what it is for.
 
   python3 -I tools/agent/tools-doc.py [--check]
 
-Sources: `pa help --brief`, `ctx help`, the MCP server's tool functions (tools/mcp/server.py), and the first line of
-every script's docstring or header comment in tools/agent/ and tools/. Nothing is written by hand in docs/tools.md:
-to change a line, change the tool's help or header. --check writes nothing and exits 1 when the committed page differs.
+The descriptions come from the first sentence of each file's docstring or header comment: to change one, change the
+file. The groups are the GROUPS table below: add a new tool there. --check writes nothing and exits 1 when a tool has no
+group or no description, a group names a file that is gone, or the committed page differs (validate-repo.py runs it).
+Only files in the checkout are read, so every clone makes the same page.
 """
 import ast
 import os
 import re
-import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(ROOT, 'docs', 'tools.md')
-SKIP_EXT = ('.txt', '.json', '.html', '.md', '.toml', '.tsv', '.plist', '.pyc')
+
+# (title, what the group is, files). A folder prefix ending in ':' applies to the names after it.
+GROUPS = [
+    ('Read a saved log, trace or dump', 'They read files you already have, so they work without `pa27` and without a phone.', '''
+        tools/agent/: logdigest.py scanout-agg.py fps-parse.py gpu-owners.py pace-k5.py nfc-oslog.sh spindump-sym.py
+        nami-trace.py nami-cpu.py irq-pc.py io-attrib.py wake-lat.py swtr-syscalls.py swtr-reduce.py swtr_perfetto.py
+        frame-causes.py frames-export.py anim-settle.py session-analyse.py fatx.py
+        tools/agent/prof/: bb-frame.py tsample-sym.py tsample-top.py
+        tools/: soc-args.py fdt.py hfsx.c'''),
+    ('Look at a running phone', 'They reach the phone through `pa27` or the command server.', '''
+        tools/agent/: klog.py klog-tail.py lastlog.sh netlog-rx.py crashdump.py pstk.py wake-top.sh pmu.py nami-prof.py
+        mdp-layers.py fb-shot.py hand-trace.py labtrace.sh pa-session.sh touch-replay.py twrp-hfs.py pwr-drain.sh
+        namistate.sh sym-setup.sh bt-spike.sh usb-wedge-repro.sh nfc-on.sh install-modem-rfc.sh
+        tools/agent/sweetmon/: collector.py fakephone.py e2e-test.sh
+        tools/agent/prof/: boot-count.sh
+        tools/: flame-cmd.py redfin-recon.sh redfin-backup.ps1'''),
+    ('Benchmarks and A/B experiments', 'They drive the phone through a fixed script and compare results.', '''
+        tools/agent/: redfin-fpsbench.sh bench-pace.py realuse-bench.py replay-bench.py transition-bench.py leg-ab.py
+        sleep-ab.py exp-run.py exp-agg.py'''),
+    ('GPU and shaders', '', '''
+        tools/agent/: hm-trace.py hm-passes.py rd-summary.py
+        tools/agent/prof/: prof.sh prof-an.py mainpass.py frame.py drawcost.py framecap.py repeats.py perfrun.sh
+        texmatrix.sh mosaic.sh smoke.sh abshots.sh abshots-ctl.sh abshots-diff.py ir3sweep.sh ir3sweep.cpp
+        ir3sweep-diff.py stagedis.cpp
+        tools/: metallib.py
+        tools/agent/re/: metal-api-gap.py'''),
+    ('Programs that run on the phone: diagnostics', 'Built by `phone/tools/build.sh`.', '''
+        phone/tools/: build.sh a2s.c dirtyprobe.c imgdump.c membw.c memlat.c memwarn.c mgask.c pdcread.c pdptest.c pimg.c
+        pmem.c pmemsnap.c pstack.c psx.c pvm.c qmilisten.c sctl.c simpin.c surfinuse.c sweetmon.c sweetstate.c
+        sweettrace.c tprobe.c tsample.c autolock.m avplay.m dylibtest.m esptest.m hm3dtest.m icostress.m lsreg.m
+        mic_test.m mpstest.m nettest.m openapp.m oslog.m oslogshow.m prefs.m scaletest.m scap.m scapburst.m uiprobe.m
+        visiontest.m vtdecode.m'''),
+    ('Programs that run on the phone: parts of the port', '', '''
+        phone/tools/: imsdcm.c netsvc.m xtrafetch.m
+        phone/namictl/: namictl.c build.sh
+        phone/audio/: audio_plugin.c build.sh
+        phone/bt/: bluetool.c build.sh
+        phone/haptics/: SweetHaptics.m build.sh
+        phone/fps/: SweetFPS.m heic_vt.c build.sh
+        phone/ios27-shims/: sweet_backlight_shim.c sweet_cb_barrier.c sweet_mad_shim.c sweet_poster_shim.c build.sh
+        phone/store/: runmobile.c sapd-wrap.c sweetfp.c sweetfpcd.c appleid-construct.m sweet_icloud_shim.m
+        sweet_mescal_shim.m build.sh build-nac-deps.sh build-sap-deps.sh mkfpfixture.py'''),
+    ('Build a kernel, kexts and a boot image', '', '''
+        tools/agent/localbuild/: setup.sh build.sh lb.sh xnu.sh env.sh tc.py diag.sh
+        tools/: build-device-kexts.py mk-nami-kext.py nami-kext-link.py mk-release.py mkadt.py mkpayload.py lz4py.py
+        gen-board.py adt.py adt-mesa.py unpack_bootv2.py qemu-smoke.py
+        tools/agent/: mkimage.py'''),
+    ('Build the iOS root', '', '''
+        tools/: mkios27root-wsl.sh mkapfs.py apfs-grow.py remotezip.py ios_profile.py dsc_reader.py dsc-relink.py
+        fix-ios27-macho.py launchd-add-job.py launchd-fips-noverify.py
+        tools/ios27root/: gen-launchd-plist.py gen-usr02-patch.py
+        tools/pacstrip/: pacstrip.c fips26.py'''),
+    ('Check the repository', '', '''
+        tools/: validate-repo.py layer-audit.py check-nami-abi.py xnu-diff-audit.py docs-gen.py
+        tools/agent/: secret-scan.py nami_names.py tools-doc.py'''),
+    ('The maintainer\'s setup', 'Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors do not need them. '
+     '`pa27 help` and `ctx27 help` list the commands.', '''
+        tools/agent/: pa phone-agent.sh ctx.py palock.py phonelog.py state.py track.py train.py testrunner.py pa-cap.py
+        pa-tidy.py pf-env.sh pf_env.py mirror-ios16-learnings.py gemini-watch.py'''),
+]
+FOLDERS = ('tools', 'tools/agent', 'tools/agent/prof', 'tools/agent/re', 'tools/agent/sweetmon', 'tools/agent/localbuild',
+           'tools/ios27root', 'tools/pacstrip', 'phone/tools', 'phone/namictl', 'phone/audio', 'phone/bt', 'phone/haptics',
+           'phone/fps', 'phone/ios27-shims', 'phone/store')
+EXT = ('.py', '.sh', '.ps1', '.c', '.m', '.cpp')
+SKIP = {'phone/tools/venus_h264.c', 'tools/agent/sweetmon/lz4py.py'}    # a library file; a copy of tools/lz4py.py
+ARG = re.compile(r"""\s*(\[(?:[^\[\]]|\[[^\]]*\])*\]|\([^)]*\)|"[^"]*"|<[^>]*>|\.{2,3}|\||[a-z]+(?=\s\|)|(?<=\|\s)[a-z]+|--?[A-Za-z]\S*|0x\w+|[\d,]+
+                     |\S*\.(json|swtr|hmt|hmcap|txt|plist|png|tsv)\b|[A-Z][A-Z0-9_]*(=[A-Z]\w*)?(?=[\s:.|\[]|$))""", re.X)
+KEEP_CASE = ('xnu', 'pa', 'pa27', 'iOS', 'sweetmon', 'hmbench5')
 
 
-def first_line(path):
-    """The first sentence-like line of a script's docstring or header comment ('' if none)."""
-    try:
-        text = open(path, encoding='utf-8', errors='replace').read()
-    except (IsADirectoryError, PermissionError):
-        return ''
-    if path.endswith('.py') or text.startswith('#!/usr/bin/env python'):
-        try:
-            doc = ast.get_docstring(ast.parse(text)) or ''
-        except SyntaxError:
-            doc = ''
-        for line in doc.splitlines():
-            if line.strip():
-                return line.strip()
-    for line in text.splitlines()[:12]:
-        if line.startswith('#!') or not line.lstrip().startswith(('#', '//', '/*', '*')):
+def grouped():
+    """[(title, intro, [path, ...]), ...]"""
+    out = []
+    for title, intro, names in GROUPS:
+        folder, paths = '', []
+        for w in names.split():
+            if w.endswith(':'):
+                folder = w[:-1]
+            else:
+                paths.append(folder + w)
+        out.append((title, intro, paths))
+    return out
+
+
+def tools():
+    """Every script and program in FOLDERS (tests, build output and data files are left out)."""
+    found = []
+    for d in FOLDERS:
+        for name in sorted(os.listdir(os.path.join(ROOT, d))):
+            rel = f'{d}/{name}'
+            if (name.endswith(EXT) or rel == 'tools/agent/pa') and rel not in SKIP and not name.startswith(('test_', '.')):
+                found.append(rel)
+    return found
+
+
+def header(path):
+    """The lines of a file's docstring or first comment block, without comment marks."""
+    with open(path, encoding='utf-8', errors='replace') as f:
+        text = f.read()
+    if path.endswith('.py'):
+        doc = ast.get_docstring(ast.parse(text))
+        if doc:
+            return doc.splitlines()
+    out = []
+    for line in text.splitlines()[:40]:
+        s = line.strip()
+        if s.startswith(('#!', '#include', '#import')) or re.match(r'^(/\*)?\W*(SPDX|Copyright)', s) or 'see CREDITS.md' in s:
             continue
-        s = line.strip().lstrip('#/*').strip()
-        if s and not re.fullmatch(r'[-=#* ]*', s):
-            return s
+        if s.startswith(('#', '//', '/*', '*')):
+            out.append(re.sub(r'\*/$', '', re.sub(r'^(#+|//+|/\*+|\*+)', '', s)).strip())
+        elif out and any(out):
+            break
+    return out
+
+
+def describe(path):
+    """The first sentence of a file's header, without the file name and its arguments."""
+    lines = [l.strip() for l in header(path)]
+    lines = [('' if re.fullmatch(r'[-=#* ]*', l) else l) for l in lines]
+    base = os.path.basename(path)
+    stem = os.path.splitext(base)[0]
+    paras = [p.split('\n') for p in re.split(r'\n{2,}', '\n'.join(lines).strip('\n')) if p.strip()]
+    for para in paras:
+        # "name.py ARGS: what it does", "name - what", or a usage line on its own
+        while para:
+            m = re.match(rf'(python3 )?(\S*/)?({re.escape(base)}|{re.escape(stem)})(\.\w+)?(?=[:\s]|$)', para[0])
+            if not m:
+                break
+            rest = para[0][m.end():]
+            while (m := ARG.match(rest)):
+                rest = rest[m.end():]
+            rest = re.sub(r'^\s*(:|->|--?|—)\s*', '', rest).strip()
+            if rest:
+                para[0] = rest
+                break
+            para.pop(0)
+        text = ' '.join(para).strip()
+        if not text or re.match(r'(?i)usage\b', text):
+            continue
+        m = re.match(r'(.{25,}?(?<!\s\d)[.?])(\s|$)', re.sub(r'\b(e\.g|i\.e|vs|incl)\.', r'\1\0', text))
+        text = (m[1] if m else text).replace('\0', '.')
+        text = re.sub(r':? 1\. .*', '', text)     # a numbered list follows
+        if len(text) > 200:
+            cut = max([m.start() for m in re.finditer(r'[;:] | \(', text[:200])
+                       if m.start() > 60 and text[:m.start()].count('(') == text[:m.start()].count(')')], default=0)
+            text = text[:cut] if cut > 0 else text[:200].rsplit(' ', 1)[0].rstrip(',;(') + ' ...'
+        first = text.split()[0].rstrip(',')
+        return text if first in KEEP_CASE or not re.fullmatch(r"[a-z][a-z'-]*", first) else text[0].upper() + text[1:]
     return ''
 
 
-def scripts(folder):
-    rows = []
-    for name in sorted(os.listdir(folder)):
-        p = os.path.join(folder, name)
-        if name.startswith(('.', '__', 'test_')) or name.endswith(SKIP_EXT) or '.pre-' in name or name.endswith('.bak'):
-            continue
-        if os.path.isdir(p):
-            readme = next((os.path.join(p, r) for r in ('README.md', 'README.txt') if os.path.exists(os.path.join(p, r))), '')
-            desc = ''
-            if readme:
-                desc = next((l.lstrip('# ').strip() for l in open(readme, errors='replace') if l.strip()), '')
-            else:
-                files = sorted(f for f in os.listdir(p) if not f.startswith(('.', '__')))
-                desc = 'files: ' + ', '.join(files[:8]) + (', ...' if len(files) > 8 else '')
-            rows.append((name + '/', desc))
-            continue
-        rows.append((name, first_line(p)))
-    return rows
+def escape(text):
+    """Table and Markdown characters outside `code`."""
+    parts = text.replace('|', '/').split('`')
+    parts[::2] = [re.sub(r'([*_<])', r'\\\1', t) for t in parts[::2]]
+    return '`'.join(parts)
 
 
-def run(cmd):
-    env = dict(os.environ, PA_FULL='1', CTX_FULL='1')
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=ROOT, timeout=60)
-    return r.stdout.rstrip('\n')
-
-
-def mcp_tools():
-    tree = ast.parse(open(os.path.join(ROOT, 'tools', 'mcp', 'server.py')).read())
-    rows = []
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-                'tool' in ast.unparse(d) for d in node.decorator_list):
-            doc = (ast.get_docstring(node) or '').split('\n\n')[0].replace('\n', ' ')
-            rows.append((node.name, doc))
-    return rows
-
-
-def table(rows, head=('Tool', 'What')):
-    out = [f'| {head[0]} | {head[1]} |', '|---|---|']
-    out += [f'| `{n}` | {d.replace("|", "/")} |' for n, d in rows]
+def problems():
+    have, listed = set(tools()), [p for _, _, ps in grouped() for p in ps]
+    out = [f'{p}: listed in GROUPS but gone' for p in listed if not os.path.exists(os.path.join(ROOT, p))]
+    out += [f'{p}: in no group (add it to GROUPS in tools/agent/tools-doc.py)' for p in sorted(have - set(listed))]
+    out += [f'{p}: in two groups' for p in sorted({p for p in listed if listed.count(p) > 1})]
+    out += [f'{p}: no description in its header' for p in listed
+            if os.path.exists(os.path.join(ROOT, p)) and not describe(os.path.join(ROOT, p))]
     return out
 
 
 def make():
     out = ['# Tools', '',
-           'Made by `tools/agent/tools-doc.py` from the tools\' own help and header lines: do not edit this page, change',
-           'the tool and run `python3 -I tools/agent/tools-doc.py`. These are the only current tools; Pixel 4/4a scripts',
-           'are in `tools/legacy/`.', '',
-           '## pa: the phone', '',
-           'Every phone action goes through `pa` (tools/agent/pa + phone-agent.sh). `pa help ACTION` shows one action.', '',
-           '```', run([os.path.join(ROOT, 'tools/agent/pa'), 'help', '--brief']), '```', '',
-           '## ctx: reading the code', '',
-           '```', run([sys.executable, '-I', os.path.join(ROOT, 'tools/agent/ctx.py'), 'help']), '```', '',
-           '## MCP server (tools/mcp): what Gemini web and other MCP clients get', '']
-    out += table(mcp_tools()) + ['',
-           '## tools/agent: the phone agent\'s helpers (most are called by pa)', '']
-    out += table(scripts(os.path.join(ROOT, 'tools', 'agent'))) + ['',
-           '## tools/: image, device tree, install and analysis scripts', '']
-    out += table([r for r in scripts(os.path.join(ROOT, 'tools')) if r[0] not in ('agent/', 'mcp/', 'legacy/')])
-    return '\n'.join(out) + '\n'
+           'Made by `tools/agent/tools-doc.py` from each file\'s own header: change the file, not this page, then run',
+           '`python3 -I tools/agent/tools-doc.py`. Run a tool with `--help`, or read its header, for how to use it.', '']
+    for title, intro, paths in grouped():
+        out += [f'## {title}', '']
+        out += [intro, ''] if intro else []
+        out += ['| Tool | What it does |', '|---|---|']
+        for p in paths:
+            d = escape(describe(os.path.join(ROOT, p)))
+            out.append(f'| [`{p}`](../{p}) | {d} |')
+        out.append('')
+    return '\n'.join(out)
 
 
 def main():
+    bad = problems()
+    if bad:
+        sys.exit('tools-doc: ' + '\n           '.join(bad))
     text = make()
     if '--check' in sys.argv:
         old = open(OUT).read() if os.path.exists(OUT) else ''
-        sys.exit(0 if old == text else 'tools-doc: docs/tools.md is out of date (run tools/agent/tools-doc.py)')
+        sys.exit(0 if old == text else 'tools-doc: docs/tools.md is out of date (run python3 -I tools/agent/tools-doc.py)')
     tmp = OUT + '.new'
     open(tmp, 'w').write(text)
     os.replace(tmp, OUT)

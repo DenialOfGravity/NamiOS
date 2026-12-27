@@ -47,16 +47,15 @@ ALLOWED = {
     'tools/agent/nami-names.tsv', 'tools/agent/nami_names.py', 'tools/agent/test_nami_names.py',
     'docs/namios-architecture.md',          # the before/after table and the cutover history
     'docs/gpu-driver-audit-2026-12.md',     # a dated report
+    'docs/tools.md',                        # made from the tools' own headers (tools-doc.py)
     'tools/agent/state.py', 'tools/agent/namistate.sh',         # recognise old files still on the phone
     'tools/agent/subsystems.toml', 'tools/agent/secret-scan.py', 'tools/agent/ctx.py',  # branches from before the rename
     'tools/agent/localbuild/build.sh', 'tools/agent/track.py',
     'tools/agent/mkimage.py', 'tools/agent/irq-pc.py', 'tools/agent/pwr-drain.sh',      # kernel builds from before it
     'tools/agent/spindump-sym.py', 'tools/agent/wake-top.sh', 'tools/agent/phone-agent.sh', 'tools/agent/nami-prof.py',
-    'tools/agent/bench/g10-test.sh', 'tools/agent/xnu-tree-convert.sh',                 # iOS 16 only
     'tools/agent/session-analyse.py', 'tools/agent/hand-trace.py',      # the driver's klog tag is still HakiosMetal[
     'metal/core/c_api.cpp', 'tools/agent/prof/tsample-sym.py',
     'metal/compiler/air/nir_air.h',         # part of the shader-cache key: an edit makes every phone recompile
-    'tools/agent/tid-bringup.sh',           # its sweetfpcd is the old fingerprint daemon, not the FairPlay one
     'CREDITS.md',                           # HakiOS's own HakiosMetal
     'tasks/SYS-04.md',                      # its branch has rewritten the brief: an edit here only makes a conflict
     'tools/agent/test_hk05.py', 'tools/agent/test_agt07.py', 'tools/agent/test_agt09.py',

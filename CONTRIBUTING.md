@@ -85,7 +85,7 @@ Run the applicable checks from the repo root before opening your PR:
 ```bash
 # Always run (security, repo integrity, kext registry sync, installer, host tests)
 python3 tools/agent/secret-scan.py --staged
-python3 tools/validate-repo.py
+python3 tools/validate-repo.py    # a new script also needs a line in GROUPS of tools/agent/tools-doc.py, then run that file
 python3 tools/build-device-kexts.py --all-devices --check-sync
 python3 -m pytest -q installer/tests
 python3 -m unittest discover -s tools/tests -p 'test_*.py'

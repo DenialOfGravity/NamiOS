@@ -83,6 +83,25 @@ tasks, checkpoints and learnings. Design and layers: `docs/namios-architecture.m
 `qcom/` = a block of the Qualcomm chip; `periph/` = a separate chip on the board (charger, amplifier, NFC, touch);
 `devices/<codename>/` = data only. Pixel 5 numbers in `core/` are a bug.
 
+**Keep layers separable** (owner, 2026-12-27; new or changed kernel code. Do not refactor old code only for this: `SYS-12`
+does that in order). It keeps drivers swappable, portable to a new XNU base, and buildable as kexts later:
+- **Calls go one way.** `qcom/` and `periph/` may call `core/`. `core/`, `osfmk/platform/nami` and Apple's files must not add
+  calls to a driver by name: let the driver register a callback, and handle "no driver present".
+- **Place code by what it knows.** Code that speaks a Qualcomm protocol (QMI, QRTR, APR) or touches a chip's registers goes
+  in `qcom/` or `periph/`, even if it serves a general iOS feature.
+- **New hardware addresses and interrupt numbers go in `device.toml`,** not in a driver. Register offsets inside a block
+  may stay in the driver.
+- **A driver copes with missing hardware:** it logs one line and does not start. It does not panic.
+- **Keep changes to Apple's files to a small hook,** with the logic in our own files.
+- **Drivers use functions Apple exports to kexts** (`xnu/src/config/*.exports`), the public lists (`BSDKernel`, `IOKit`,
+  `Libkern`, `Mach`) before `Private` and `Unsupported`. Look there before writing a helper. For anything else, add a real
+  function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why; the first user creates the files.
+  XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`, `kalloc_type`) are fine.
+
+Check with `python3 tools/layer-audit.py --check` after a kernel build (about 1 s; `--source-only` needs no build). It fails
+only on uses that are not in `tools/layer-audit.allow`. If one has to stay, for example in a hot path, add its line with a
+"# why".
+
 **Old names that are still right** (do not "fix" them, and do not copy them into new names):
 - existing source files and C symbols (`sweet_gpu.c`, `SweetSurface.cpp`, `phone/sweetctl/sweetctl.c`, `sweet_*()`), klog tags
   (`SWEET ...`, `HakiosMetal[...]`, which tools parse), boot-args (`sweetmtl=`, `sweetdsc=`), shims (`sweet_*_shim.dylib`), the

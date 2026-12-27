@@ -412,6 +412,111 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
 }
 
 
+/* (GPU-50 B43) WHICH STORE A LOAD FROM A SLOT READS.
+ *
+ * A slot holds one value per cell, the last one translated, and blocks are translated in reverse post-order. That value
+ * is the one a load reads as long as no other store of the cell can run after it and before the load. Asked per cell and
+ * per path, not per slot: SceneKit's commonprofile_frag keeps a reference to the surface in a SCNShaderLightingContribution
+ * and writes the colours beside it in other blocks, which says nothing about the reference.
+ */
+
+/* Can control leave FROM and enter TO without going through AVOID? */
+static bool
+block_reaches(struct air_ctx *c, const struct air_block *from, const struct air_block *to,
+              const struct air_block *avoid)
+{
+   const struct air_function *f = c->cur_body;
+   bool *seen = rzalloc_array(NULL, bool, MAX2(f->num_blocks, 1));
+   unsigned *todo = ralloc_array(seen, unsigned, MAX2(f->num_blocks, 1));
+   unsigned n = 0;
+   bool found = false;
+   todo[n++] = from->index;   /* not marked seen: a loop may come back to it */
+   while (n && !found) {
+      const struct air_block *blk = &f->blocks[todo[--n]];
+      const struct air_inst *term = blk->insts[blk->num_insts - 1];
+      for (unsigned t = 0; t < term->num_targets && !found; t++) {
+         const struct air_block *next = term->targets[t];
+         if (c->cur_taken_succ[blk->index] >= 0 && c->cur_taken_succ[blk->index] != (int)next->index)
+            continue;
+         if (next == avoid || seen[next->index])
+            continue;
+         seen[next->index] = true;
+         found = next == to;
+         todo[n++] = next->index;
+      }
+   }
+   ralloc_free(seen);
+   return found;
+}
+
+static void
+slot_note(struct air_ctx *c, struct air_slot_access **list, unsigned *num, struct air_slot_access a)
+{
+   *list = reralloc(c->mem_ctx, *list, struct air_slot_access, *num + 1);
+   (*list)[(*num)++] = a;
+}
+
+static bool
+slot_overlap(const struct air_slot_access *a, uint64_t off, uint64_t size)
+{
+   return a->off < off + size && off < a->off + a->size;
+}
+
+/* A load of type T at OFF of slot S: false when the path decides which store it reads. */
+static bool
+slot_read(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *t)
+{
+   struct air_slot *slot = &c->slots[s];
+   if (!c->cur_block || !slot->num_stores || !t)
+      return true;
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         if (!slot_read(c, s, off + air_struct_member_offset(c->m, t, i), t->members[i]))
+            return false;
+      return true;
+   }
+   if (t->kind == AIR_TYPE_ARRAY) {
+      const uint64_t es = air_type_alloc_size(c->m, t->elem);
+      for (uint64_t i = 0; i < t->count; i++)
+         if (!slot_read(c, s, off + i * es, t->elem))
+            return false;
+      return true;
+   }
+   struct air_slot_access me = { .off = off, .size = air_type_alloc_size(c->m, t), .block = c->cur_block };
+   for (unsigned i = slot->num_stores; i-- > 0;) {
+      const struct air_slot_access *st = &slot->stores[i];
+      if (!slot_overlap(st, off, me.size))
+         continue;
+      if (!me.from) {
+         me.from = st->block;   /* the last one: the value the slot holds */
+         me.val = st->val;
+      } else if (st->block != me.from && st->val != me.val &&
+                 c->cur_block != me.from && block_reaches(c, st->block, c->cur_block, me.from)) {
+         return false;
+      }
+   }
+   slot_note(c, &slot->loads, &slot->num_loads, me);
+   return true;
+}
+
+/* V stored at [OFF, OFF + SIZE) of slot S: false when a load already translated reads it, around a loop. */
+static bool
+slot_wrote(struct air_ctx *c, unsigned s, uint64_t off, uint64_t size, const struct air_val *v)
+{
+   struct air_slot *slot = &c->slots[s];
+   if (!c->cur_block)
+      return true;
+   for (unsigned i = 0; i < slot->num_loads; i++) {
+      const struct air_slot_access *ld = &slot->loads[i];
+      if (slot_overlap(ld, off, size) && ld->val != v &&
+          block_reaches(c, c->cur_block, ld->block, ld->from))
+         return false;
+   }
+   slot_note(c, &slot->stores, &slot->num_stores,
+             (struct air_slot_access) { .off = off, .size = size, .block = c->cur_block, .val = v });
+   return true;
+}
+
 /* -- values ------------------------------------------------------------- */
 
 struct air_val *
@@ -4968,7 +5073,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return false;
       unsigned slot;
       if (slot_base(c, p, &slot)) {
-         if (c->slots[slot].multi_block_store && c->slots[slot].store_block != in->parent)
+         if (!slot_read(c, slot, 0, in->base.type))
             return air_error(c, "instruction: a load from a local holding a pointer stored in "
                                 "multiple blocks: which value it reads depends on the path");
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
@@ -4986,7 +5091,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        */
       uint64_t soff;
       if (slot_at_const(c, p, &slot, &soff)) {
-         if (c->slots[slot].multi_block_store && c->slots[slot].store_block != in->parent)
+         if (!slot_read(c, slot, soff, in->base.type))
             return air_error(c, "instruction: a load from a member of a local holding a pointer "
                                 "stored in multiple blocks: which value it reads depends on the path");
          struct air_val **cell = slot_cell(c, slot, soff, in->base.type);
@@ -5089,9 +5194,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (c->slots[sslot].init)
             return air_error(c, "instruction: a store into a read-only global, which is "
                                 "where its own initialiser lives");
-         if (c->slots[sslot].store_block && c->slots[sslot].store_block != in->parent)
-            c->slots[sslot].multi_block_store = true;
-         c->slots[sslot].store_block = in->parent;
+         if (!slot_wrote(c, sslot, 0, air_type_alloc_size(c->m, in->operands[0]->type), sv))
+            return air_error(c, "instruction: a store into a local holding a pointer that a load "
+                                "before it reads on the next turn of a loop");
          c->slots[sslot].val = sv;
          return true;
       }
@@ -5108,9 +5213,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          struct air_val **cell = slot_cell(c, sslot, soff,
                                            in->operands[0]->type);
          if (cell) {
-            if (c->slots[sslot].store_block && c->slots[sslot].store_block != in->parent)
-               c->slots[sslot].multi_block_store = true;
-            c->slots[sslot].store_block = in->parent;
+            if (!slot_wrote(c, sslot, soff, air_type_alloc_size(c->m, in->operands[0]->type), sv))
+               return air_error(c, "instruction: a store into a local holding a pointer that a load "
+                                   "before it reads on the next turn of a loop");
             *cell = sv;
             return true;
          }
@@ -6024,6 +6129,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
           * shape and the source is passed unconverted, so the two match by
           * construction rather than by a width this would have to choose.
           */
+         const struct air_val *pa = argv ? argv[i] : NULL;
+         if (pa && pa->kind == AIR_VAL_PTR && pa->ptr.class == AIR_PTR_SLOT && pa->ptr.binding < c->num_slots &&
+             !slot_read(c, pa->ptr.binding, 0, c->slots[pa->ptr.binding].type)) {
+            air_error(c, "intrinsic: a call passing a local that holds a pointer as argument %u, stored in "
+                         "multiple blocks: which value it reads depends on the path", i);
+            return NULL;
+         }
          nir_def *sv[AIR_MAX_SLOT_LEAVES];
          unsigned ns = 0;
          if (!slot_arg_leaves(c, argv ? argv[i] : NULL, sv, &ns))
@@ -7338,7 +7450,7 @@ agg_phi_store(struct air_ctx *c, const struct air_type *t, const struct air_val 
 }
 
 static bool
-translate_body(struct air_ctx *c)
+translate_blocks(struct air_ctx *c)
 {
    const struct air_function *f = c->fn;
 
@@ -7437,12 +7549,23 @@ translate_body(struct air_ctx *c)
    int *taken_succ = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
+   c->cur_body = f;
+   c->cur_taken_succ = taken_succ;
+   c->cur_block = &f->blocks[0];
+   for (unsigned i = 0; i < f->num_args; i++) {   /* a slot argument came in filled (translate_callee) */
+      struct hash_entry *e = _mesa_hash_table_search(c->values, &f->args[i]);
+      unsigned s;
+      uint64_t off;
+      if (e && slot_at_const(c, e->data, &s, &off) && !c->slots[s].init && !c->slots[s].num_stores)
+         (void)slot_wrote(c, s, 0, air_type_alloc_size(c->m, c->slots[s].type), c->slots[s].val);
+   }
 
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
       if (!live[bi])
          continue;
       const struct air_block *blk = &f->blocks[bi];
+      c->cur_block = blk;
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
 
@@ -7731,6 +7854,21 @@ translate_body(struct air_ctx *c)
       }
    }
    return true;
+}
+
+/* One body, with the block it stands in kept for slot_read and slot_wrote. A callee is translated in the middle of its
+ * caller's, so what was there is put back. */
+static bool
+translate_body(struct air_ctx *c)
+{
+   const struct air_function *saved_body = c->cur_body;
+   const struct air_block *saved_block = c->cur_block;
+   const int *saved_taken = c->cur_taken_succ;
+   const bool ok = translate_blocks(c);
+   c->cur_body = saved_body;
+   c->cur_block = saved_block;
+   c->cur_taken_succ = saved_taken;
+   return ok;
 }
 
 /* -- module-scope variables --------------------------------------------- */

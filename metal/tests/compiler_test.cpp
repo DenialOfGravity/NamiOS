@@ -2076,6 +2076,28 @@ TEST(gpu50_air_operations_give_metals_answers) {
     if (right != kAll) std::printf("%s\n", k->listing.c_str());
 }
 
+// (GPU-50 B43) a local struct with a pointer in it: a member written in several blocks says nothing about the pointer
+// beside it (SceneKit's lights). What the path does decide is refused by name, not answered with the last store translated.
+TEST(gpu50_b43_a_member_of_a_pointer_local_reads_the_store_that_reaches_it) {
+    if (!hasCompiler()) return;
+    struct { const char* name; const char* refusal; } cases[] = {
+        {"gpu50_slot_member_id", nullptr},
+        {"gpu50_slot_path_id", "depends on the path"},
+        {"gpu50_slot_loop_id", "next turn of a loop"},
+    };
+    for (const auto& c : cases) {
+        std::vector<uint8_t> bc = bitcodeOf(c.name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {});
+        const bool right = c.refusal == nullptr ? k != nullptr
+                                                : k == nullptr && why.find(c.refusal) != std::string::npos;
+        CHECK(right);
+        if (!right) std::printf("       %s: %s\n", c.name, k != nullptr ? "compiled" : why.c_str());
+    }
+}
+
 // (GPU-50 B40) an atomic<float>'s add is not an integer's: refused by name
 TEST(gpu50_a_float_atomic_is_refused_by_name) {
     if (!hasCompiler()) return;

@@ -83,7 +83,7 @@ struct btuart_stats {
 #define GU_GCC17_OFF    0x17000u        /* GCC + 0x17000: wrap0 AHB branches, SE5 branch + RCG */
 #define GU_TLMM_OFF     0x26000u        /* TLMM EAST + GPIO 38 * 0x1000 */
 #define GU_SWCTRL_OFF   0x49000u        /* TLMM EAST + GPIO 73 * 0x1000 */
-#define GU_INTID        638u            /* GIC SPI 606 */
+static uint32_t gu_intid;
 #define GU_VOTE_BITS    ((1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 15))
 #define GU_RCG          0x600u          /* in the GCC17 page: 0x17600 */
 #define GU_CBCR_S5      0x5fcu
@@ -444,7 +444,7 @@ gu_isr(__unused void *arg)
 		SE_WR(M_IRQ_EN, SE_RD(M_IRQ_EN) & ~M_TX_WM_IRQ);        /* level: the writer re-arms it */
 	}
 	if (!m && !s && !dt && !dr && !got && ++gu.spurious > 100000) {
-		sweet_spi_mask(GU_INTID, true);                         /* storm with nothing to show: polling only */
+		sweet_spi_mask(gu_intid, true);                         /* storm with nothing to show: polling only */
 		gu.irq_attached = false;
 	}
 	lck_spin_unlock(&gu_spin);
@@ -584,12 +584,16 @@ gu_irq_on(bool on)
 	SE_WR(SE_IRQ_EN, on ? SE_IRQ_GENI : 0);
 	gu_unlock(st);
 	if (on && !gu.irq_attached) {
-		gu.irq_attached = sweet_spi_attach(GU_INTID, false, gu_isr, NULL);
-		if (!gu.irq_attached) {
-			printf("SWEET BTUART: SPI %u not attached: polling only\n", GU_INTID - 32);
+		if (gu_intid == 0 && !nami_soc_irq(NAMI_IRQ_BT_UART, &gu_intid)) {
+			printf("SWEET BTUART: missing bt_uart board IRQ: polling only\n");
+		} else {
+			gu.irq_attached = sweet_spi_attach(gu_intid, false, gu_isr, NULL);
+			if (!gu.irq_attached) {
+				printf("SWEET BTUART: INTID %u not attached: polling only\n", gu_intid);
+			}
 		}
 	} else if (gu.irq_attached) {
-		sweet_spi_mask(GU_INTID, !on);
+		sweet_spi_mask(gu_intid, !on);
 	}
 }
 

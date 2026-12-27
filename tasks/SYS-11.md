@@ -5,32 +5,113 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-11` (worktree `~/wt27/SYS-11`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
+| Priority | tier 3 of 4 |
+| Value / complexity | 4/5 (one kernel image can serve several related Snapdragon phones; a close relative becomes mostly data) / 3/5 |
+| Phone use | medium (about one RAM boot per step, then one A/B smoke; the boot slot is not touched) |
+| Owner needed | no (yes only to flash the result) |
 | Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-11` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
+| Related | `SYS-10` (made `device.toml` and `gen-board.py`), `SYS-12` (either order; do not run both at once in `qcom/`), `KRN-20`, `SYS-04`, `SYS-06`, `GPU-48`, `GPU-57` |
+| Learnings | `kernel`, `tooling`, `build`, `display`, `userland` |
+| Visual check | no (the early boot console is checked by eye or by the shim/klog; no pixel checks) |
 | Kernel changes | commits on `task/SYS-11` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+The kernel is built for one phone. `tools/gen-board.py` turns `devices/redfin/device.toml` into
+`pexpert/arm64/nami_board_gen.h`, and those values are compiled in. Another phone needs another kernel build, even
+where only numbers differ. What is fixed at build time (main `c13e8ef6`):
+
+| What | Where | Already flexible? |
+|---|---|---|
+| Early framebuffer address, size, stride | `osfmk/arm64/start.s:548,718`, `osfmk/arm64/arm_vm_init.c:1824,2202`, `osfmk/platform/nami/sweet_early.c:16-20` | The shim already passes them in `boot_args.Video` (`shim/loader.c`); the kernel ignores them here |
+| Default boot-args (38 args, 480 characters) | `pexpert/gen/bootargs.c:207,236` | No. They do not fit the command line: its field is 608 bytes, shared with the real arguments |
+| Performance cores (`NAMI_AMP_FIRST_P`) | `osfmk/arm64/machine_routines.c:1192,1272` | Partly: it honours `cluster-type` per CPU, but `tools/mkadt.py:393` writes 0 for every core |
+| Virtual timer interrupt | `pexpert/arm/pe_fiq.c:22` | Yes: `virtual-timer-intid` in the ADT wins |
+| Interrupt controller address | `pexpert/arm/pe_fiq.c:264` | Yes: ADT `gic` node |
+| 26 SoC addresses (`NAMI_SOC_*`) | `qcom/` (31 uses), `periph/` (2) | No |
+| About 100 more address `#define`s | `qcom/` about 70, `periph/` about 30, and some in `core/`, `iokit/`, `osfmk/platform/nami` | No, and `device.toml` does not list them |
+
+The last count is a grep for `_PA`, `_PHYS`, `_BASE` and `_MEM` defines; some are duplicates (`SP_CORE_PA` is defined
+more than once) and some are offsets inside a block. Step 5 sorts them.
 
 ## Goal
 
+The kernel binary holds no Pixel 5 facts. It reads them from the Apple device tree (ADT) in the boot image, which is
+generated from `device.toml`. The Pixel 5 behaves exactly as before.
+
+**Not in this task:**
+- Drivers for hardware the Pixel 5 does not have.
+- Choosing the Adreno generation at boot. `sweet_a6xx.h` picks 618, 620 or 640 with `#if A6_GPU_ID`; a phone with
+  another GPU needs a follow-up task.
+- The boot shim's fixed addresses (`shim/ufs.c`, `shim/shim.c`, `shim/sde.c`). The shim is built per device and may
+  stay so.
+- Reading the bootloader's live Linux device tree. `tools/soc-args.py` keeps doing that offline.
+
+## Design
+
+- **Where the data goes:** one node, `/chosen/nami-board`: `codename`, `model`, `soc`, `default-boot-args`, and one
+  64-bit property per `[soc.addrs]` key. Not under `/product`, which MobileGestalt reads.
+- **Where it is read:** once, in `PE_init_platform(FALSE, ...)` directly after `SecureDTInit()` (`pe_init.c:468`), into
+  a static table. That is before `arm_vm_init()`. Copy the strings; do not keep pointers into the ADT.
+- **Exception:** `start.s` and the console code before that point use only `boot_args.Video`, because the ADT is not
+  readable yet.
+- **How drivers use it:** `nami_soc_pa(NAMI_PA_APPS_SMMU, &pa)` returns false when the key is missing. A driver whose
+  address is missing logs one line and does not start. It never maps address 0.
+- **What stays compiled in:** `MAX_CPUS` 8 and `MAX_CPU_CLUSTERS` 2 as upper limits, `NAMI_IPI_SGI` (our own choice, not
+  a board fact), register offsets inside a block, and 16 KB pages.
+
 ## Steps
 
-1. 
+Commit and RAM-boot after each step. Every step leaves a working phone.
+
+1. **Get the node into images first.** A property added to `tools/mkadt.py` alone never reaches an image: `pa27 mkimage`
+   takes the ADT from the base image (tooling L49). Write one function that builds the node from `device.toml`, and
+   call it from both `apply_adt_edits` in `tools/agent/mkimage.py` and the ADT step in `installer/builder.py` (about
+   line 451). Test it with the worktree's `mkimage.py` and `REPO` set to the worktree. Add a host test for both paths.
+2. **Read the node in the kernel.** Add the table and point `nami.board.*` at it. Add read-only `nami.board.source`: `adt`
+   or `builtin`. Keep the compiled values as a fallback until step 7, so an old image still boots.
+3. **Default boot-args.** Let both functions in `bootargs.c` use the ADT string. An explicit argument still wins, and
+   `nami.nodefaults=1` still ignores all defaults. Compare the effective value of all 38 before and after.
+4. **Early framebuffer and cores.**
+   - Take base, size and stride from `boot_args.Video`; add its offsets to `genassym.c`. Handle no display
+     (`v_baseAddr` 0), a base that is not 32 MB aligned, and a framebuffer that crosses a 32 MB block.
+   - Have the ADT give `cluster-type` `E` or `P` per CPU from `device.toml`. Fix the stale "MAX_CPU_CLUSTERS 1" comment in
+     `mkadt.py`. `sweetamp=` and `sweetampp=` keep working.
+5. **Sort the remaining address defines.** Make a table: SoC or board address (move to `device.toml`), offset in a block
+   (stays), duplicate (delete), unused (delete). Check the moved ones with `tools/soc-args.py DTB --check`, and extend its
+   table where it does not know a key.
+6. **Move the drivers to `nami_soc_pa()`,** one file per commit. Start with a small one (`sweet_thermal.c`), then the rest;
+   leave `sweet_ufs.c` and `sweet_rpmh.c` for last, because a mistake there stops the boot. Look for addresses used in static
+   initialisers and `switch` cases: those cannot take a runtime value as they are. Files open on other branches when this
+   was written: `sweet_cam.c`, `sweet_venus.c` (SYS-04), `sweet_nfc.c` (SYS-06), `sweet_gpu.c`, `sweet_a6xx.*` (GPU-48, GPU-57).
+   Do those after the merges, or agree with their sessions.
+7. **Prove it.** Give `gen-board.py` a `--generic` output with no board facts, build that, and boot the Pixel 5 with it.
+   Make it the normal build and remove the fallback. An image without the node must stop with a clear panic on the
+   early console.
+8. **Write it down.** Update `docs/namios-architecture.md` section 2 (it says these are build-time constants), the
+   "Device facts" row in `AGENTS.md`, and the porting steps at the top of `device.toml`.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+- **Host:** the `--generic` kernel contains no `redfin`, `sm7250` or Pixel 5 framebuffer constant from the generated header;
+  `gen-board.py --check`, `test_soc_args.py`, the installer tests and `xnu-diff-audit.py --check` pass.
+- **Host:** images from `pa27 mkimage` and from the installer hold the same `/chosen/nami-board`.
+- **verified (driver):** that kernel boots the Pixel 5 with `nami.board.source` = `adt`, 8 CPUs as 6 E + 2 P, and the same
+  effective defaults as before.
+- **verified (userland):** display, touch, Wi-Fi, sound, camera or torch, Bluetooth, cellular registration and one
+  sleep/wake work as on the image before; no panic or new CRASH lines in the first 5 minutes.
+- **Boot time** is within normal run-to-run variation of the old image.
+
+Booting a second phone model is not part of "done": this proves the kernel is generic, not that a port works.
 
 ## Stop and report if
+
+- The ADT cannot be read before `arm_vm_init()` for one of these values: say which one, and do not add a second
+  early parser in assembly.
+- A driver needs more than addresses to be generic (other register layout, other firmware protocol). List it for a
+  follow-up instead of adding `if (codename == ...)`.
+- A step makes the phone fail before the klog works. Go back to the last good RAM boot and bisect that step.
+- The base image's ADT and `device.toml` disagree about a value that works today. Report both; do not pick one silently.
 
 ## Result log
 

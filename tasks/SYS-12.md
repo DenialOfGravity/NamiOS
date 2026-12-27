@@ -5,32 +5,116 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-12` (worktree `~/wt27/SYS-12`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
-| Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-12` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
+| Priority | tier 3 of 4 |
+| Value / complexity | 3/5 (drivers can be swapped, left out or later shipped as a kext; no visible change for the user) / 4/5 |
+| Phone use | medium (one RAM boot per subsystem, plus a call, sleep and panic test at the end) |
+| Owner needed | yes, once at the end: a phone call (audio both ways) and a feel/listen check of haptics and speaker |
+| Depends on | nothing (`SYS-11` first is easier: it settles how a driver learns that its hardware is absent) |
+| Related | `SYS-10`, `SYS-11`, `SYS-04`, `SYS-06`, `GPU-47`, `GPU-48`, `GPU-57`, `KRN-20` |
+| Learnings | `kernel`, `build`, `stability`, `power`, `cellular`, `audio`, `perf` |
+| Visual check | no |
 | Kernel changes | commits on `task/SYS-12` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+The folders `core/`, `qcom/` and `periph/` look like layers, but the code does not respect them. Files call functions
+in the other folders by name, in both directions, so the kernel cannot link without the Pixel 5 drivers.
+
+Distinct symbols used across folders, from `llvm-nm` on the build objects of 27 December 2026:
+
+| Caller | to `qcom` | to `periph` | to `core` | to `iokit` | to `osfmk` |
+|---|---|---|---|---|---|
+| `core` | **68** | **6** | - | 73 | 17 |
+| `osfmk/platform/nami` | **17** | **6** | 1 | 1 | - |
+| `iokit/.../nami` | **91** | **10** | 71 | - | 25 |
+| `qcom` | - | 26 | 81 | 27 | 36 |
+| `periph` | 31 | - | 7 | 10 | 2 |
+
+Bold means general code calling hardware code: the wrong direction. Apple's own files also call 13 `qcom`/`periph`
+symbols directly, in `IOPMrootDomain.cpp`, `debug.c`, `printf.c`, `serial_console.c`, `pcb.c` and `IOKitBSDInit.cpp`.
+
+Three causes:
+1. **Qualcomm code sits in `core/`.** `sweet_qmux.c`, `sweet_efs.c`, `sweet_ims.c`, `sweet_loc.c`, `sweet_ssr.c`, `sweet_sensors.c`,
+   `sweet_mic.c`, `sweet_voice.c` and `sweet_vproxy.c` speak the Qualcomm modem's and audio DSP's protocols;
+   `flame_wlan.c` drives the WCN3990 radio.
+2. **Missing interfaces.** For example, `sweet_passcode.c` calls the haptics driver and `redwood_apple80211.c` calls 13
+   functions of `sweet_wlan.c`.
+3. **The storage driver starts everything.** `sweet_ufs_init()` (`qcom/sweet_ufs.c:2915-2964`) makes 27 start calls in a
+   fixed order, nearly all for other subsystems.
 
 ## Goal
 
+General code never names a hardware driver. Drivers register with it, and the kernel links with `qcom/` and `periph/` left
+out. The Pixel 5 behaves exactly as before.
+
+**Not in this task:** loading kexts, a stable binary interface for other people's kexts, moving `iokit/` files into a kext,
+splitting `qcom` from `periph` (they may keep calling each other), and renaming files or symbols for style.
+
+## Design
+
+- **Allowed directions:** `qcom` and `periph` may call `core`, `iokit` helpers, `osfmk` and XNU. Never the reverse.
+- **Interfaces:** one small `struct nami_<area>_ops` per area in `core/`, for example Wi-Fi radio, haptics, cpufreq, sleep,
+  crash log. The driver registers its struct once at start. Callers go through a helper that gives a defined "not
+  present" result when nothing is registered.
+- **Shape them by need, not by driver:** the caller asks for "play this haptic", not `sweet_haptic_request()`. Aim for few
+  functions; do not copy all 74 symbols into structs.
+- **Hot paths:** `pcb.c` (every context switch), `sweet_clpc.c` and the frame path must not gain a lock or a lookup. Publish the
+  pointer once (release), read it plainly (acquire), and keep the existing "is it on" flag test in front.
+- **Panic and sleep paths** (`debug.c`, `sweet_stall.c`, `sweet_power.c`): no allocation, no locks, and safe when nothing is
+  registered.
+- **The log ring moves to `core/`.** `sweet_log_append()` takes lines from the first `printf`, long before UFS starts. A hook would
+  lose them. Move the ring and its writer; only flushing to disk is the UFS driver's operation. Keep the symbols
+  `sweet_log_ring` and `sweet_log_total`: `tools/mkpayload.py:233` looks them up for the shim's log rescue.
+- **Start order:** each driver declares itself in a linker section with a rank, like XNU's own `STARTUP()`. General code runs
+  the list once, after the root disk is up. The ranks reproduce today's order exactly.
+
 ## Steps
 
-1. 
+Commit after each numbered step, and after each area in step 5. RAM-boot whenever behaviour could have changed.
+
+1. **Measure automatically.** Add `tools/layer-audit.py`: it reads the build's object files with `llvm-nm`, prints the table
+   above, and with `--check` fails when a wrong-direction symbol is not in a committed allow-list. Match objects by folder,
+   not by file name alone, since names can repeat. The list may only shrink. It should run in seconds.
+2. **Move Qualcomm code out of `core/`** with `git mv` and no other edits, updating `bsd/conf/files`: the nine modem and DSP files
+   and `flame_wlan.c`. Rerun the audit: some moved files are used by files that stay (`sweet_abp.c`, `sweet_pdp.c`,
+   `redwood_apple80211.c`), so new wrong-direction edges will appear. Decide each: move that file too, or give it an interface.
+3. **Fix the start order.** Replace the block in `sweet_ufs_init()` with the ranked list. Log every start with its rank, and
+   compare the order with the klog of the image before.
+4. **Move the log ring** as described above, and check it with a deliberate panic (`debug.panic_test` 4, tooling L50).
+5. **Add interfaces, one area per commit,** easiest first: haptics (`sweet_passcode.c`, `sweet_audio.c`), Bluetooth, Wi-Fi, bring-up
+   debug (`sweet_poke.c`: let drivers register their own commands), power and sleep (`sweet_power.c`,
+   `IOPMrootDomain.cpp`), cpufreq and CPU counters (`sweet_clpc.c`, `pcb.c`), root disk (`IOKitBSDInit.cpp`).
+6. **`iokit/`, last.** Of its 101 hardware symbols, `SweetFramebuffer.cpp` uses 47 and `SweetAccelerator.cpp` 21. First decide per
+   file whether it is a general Apple-facing class or hardware code. Hardware code moves to a `qcom` folder under `iokit/` and
+   needs no interface. Write the decision in the log before you change GPU or display files: GPU-47, GPU-48, GPU-57 and
+   SYS-04 have open work there.
+7. **Prove it.** Add a build option that leaves out all hardware files. That kernel must link; it is not meant to boot.
+   Make `layer-audit.py --check` part of the pre-merge checks (a change in `tools/hooks/` needs the owner).
+8. **Write it down.** Put the allowed directions and "how to add an interface" in `docs/namios-architecture.md`, and one
+   line in `AGENTS.md`.
+
+Steps 1-4 are useful alone and can be merged as a first part.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+- **Host:** `layer-audit.py --check` reports 0 calls from `core`, `osfmk/platform/nami`, general `iokit` files or Apple's files into
+  `qcom` or `periph`, with an empty allow-list.
+- **Host:** the kernel links without the hardware files, and `xnu-diff-audit.py --check` passes.
+- **verified (driver):** same drivers started in the same order; a deliberate panic still leaves its text for the next boot
+  and on the USB log; early klog lines are still there.
+- **verified (userland):** Wi-Fi join and scan, Bluetooth, cellular data, location, sensors, camera or torch, Touch ID, and
+  sleep/wake over a few cycles; no panic or new CRASH lines in the first 5 minutes.
+- **Performance:** no measurable regression in the scroll benchmark and idle CPU against the image before
+  (`.claude/skills/verify/SKILL.md` says how to A/B it).
+- **human-verified:** a phone call with audio both ways, and haptics and speaker feel and sound the same.
 
 ## Stop and report if
+
+- An interface needs more than about ten functions, or passes a driver's private structs. The split is in the wrong place:
+  describe it before going on.
+- The start order must change to make something work. That is a hidden dependency: record it as a learning first.
+- A hot path gets measurably slower and one direct pointer read does not fix it.
+- A move conflicts with an open branch. Let that branch merge first, or agree with its session.
 
 ## Result log
 

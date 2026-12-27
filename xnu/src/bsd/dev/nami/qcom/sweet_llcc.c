@@ -87,6 +87,21 @@ static uint32_t llcc_programs;
 static uint32_t llcc_rd(vm_offset_t va, uint64_t off) { return *(volatile uint32_t *)(va + off); }
 static void llcc_wr(vm_offset_t va, uint64_t off, uint32_t v) { *(volatile uint32_t *)(va + off) = v; __asm__ volatile ("dsb sy" ::: "memory"); }
 
+static bool
+llcc_str_contains(const char *hay, const char *needle)
+{
+	if (!hay || !needle || !*needle) {
+		return false;
+	}
+	size_t nlen = strlen(needle);
+	for (const char *p = hay; *p; p++) {
+		if (strncmp(p, needle, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static const struct llcc_soc_cfg *
 llcc_find_cfg(void)
 {
@@ -99,7 +114,7 @@ llcc_find_cfg(void)
 	for (unsigned i = 0; i < sizeof(llcc_soc_table) / sizeof(llcc_soc_table[0]); i++) {
 		const struct llcc_soc_cfg *c = &llcc_soc_table[i];
 		if ((soc && !strcmp(soc, c->soc)) ||
-		    (compat && (strstr(compat, c->soc) != NULL || strstr(compat, c->fdt_substr) != NULL))) {
+		    (compat && (llcc_str_contains(compat, c->soc) || llcc_str_contains(compat, c->fdt_substr)))) {
 			llcc_cfg = c;
 			return llcc_cfg;
 		}

@@ -466,6 +466,21 @@ sweet_idle_resume(cpu_data_t *cdp)
 	timer_resync_deadlines();
 }
 
+static bool
+sweet_power_str_contains(const char *hay, const char *needle)
+{
+	if (!hay || !needle || !*needle) {
+		return false;
+	}
+	size_t nlen = strlen(needle);
+	for (const char *p = hay; *p; p++) {
+		if (strncmp(p, needle, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 sweet_power_probe_fdt(void)
 {
@@ -601,7 +616,7 @@ sweet_power_probe_fdt(void)
 						(void)nami_fdt_get_u32(lv, "qcom,min-residency-us", &min_res);
 						(void)nami_fdt_get_u32(lv, "qcom,exit-latency-us", &exit_lat);
 						const char *lbl = nami_fdt_get_string(lv, "label");
-						bool is_rail = (lbl && strstr(lbl, "rail") != NULL) ||
+						bool is_rail = sweet_power_str_contains(lbl, "rail") ||
 						    (cpu_pc_raw != 0 && mode != cpu_pc_raw);
 						if (!is_rail) {
 							cpu_pc_raw = mode;
@@ -642,7 +657,7 @@ sweet_power_probe_fdt(void)
 						continue;
 					}
 					const char *lbl = nami_fdt_get_string(ch, "label");
-					if ((lbl && strstr(lbl, "llcc") != NULL) || cl_cx_raw != 0) {
+					if (sweet_power_str_contains(lbl, "llcc") || cl_cx_raw != 0) {
 						cl_aoss_raw = mode;
 					} else {
 						cl_cx_raw = mode;

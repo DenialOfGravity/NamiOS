@@ -230,7 +230,7 @@ sweet_fpc_kset(int value)
 	}
 	lck_mtx_lock(&fpc_lock);
 	fpc_map();
-	if (!fpc_rst || !fpc_irqp) {
+	if (!fpc_pins_ok) {
 		lck_mtx_unlock(&fpc_lock);
 		return ENXIO;
 	}
@@ -281,7 +281,7 @@ sysctl_sweet_fpc_wait SYSCTL_HANDLER_ARGS
 	fpc_map();
 	fpc_storm_unmask();     /* 1193 */
 	lck_mtx_unlock(&fpc_lock);
-	if (!fpc_irqp) {
+	if (!fpc_pins_ok) {
 		return ENXIO;
 	}
 	uint64_t deadline, now;
@@ -357,7 +357,7 @@ sysctl_sweet_fpc_wait_edge SYSCTL_HANDLER_ARGS
 	fpc_map();
 	fpc_storm_unmask();
 	lck_mtx_unlock(&fpc_lock);
-	if (!fpc_irqp) {
+	if (!fpc_pins_ok) {
 		return ENXIO;
 	}
 	uint32_t irq0 = fpc_irqs;
@@ -441,7 +441,7 @@ sweet_fpc_level_kern(void)
 	lck_mtx_lock(&fpc_lock);
 	fpc_map();
 	lck_mtx_unlock(&fpc_lock);
-	if (!fpc_irqp) {
+	if (!fpc_pins_ok) {
 		return 0;
 	}
 	return (int)fpc_level();
@@ -460,7 +460,7 @@ sweet_fpc_wait_kern(int ms)
 	fpc_map();
 	fpc_storm_unmask();
 	lck_mtx_unlock(&fpc_lock);
-	if (!fpc_irqp) {
+	if (!fpc_pins_ok) {
 		return -1;
 	}
 	uint64_t deadline;
@@ -514,7 +514,7 @@ sweet_fpc_wait_edge_kern(int ms)
 	fpc_map();
 	fpc_storm_unmask();
 	lck_mtx_unlock(&fpc_lock);
-	if (!fpc_irqp) {
+	if (!fpc_pins_ok) {
 		return -1;
 	}
 	uint32_t irq0 = fpc_irqs;

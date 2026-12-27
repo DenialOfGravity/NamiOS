@@ -633,10 +633,6 @@ st_thread(void *arg, wait_result_t result)
 		}
 		st_stat_report(mach_absolute_time());
 		if (!st_irq_on) {
-			if (irq && st_irq_others > 1000 && st_irq_others < 2000) {
-				st_irq_others = 2000;
-				printf("SWEET SECTS: summary interrupt held by another pin (%u ours): polling\n", st_irqs);
-			}
 			st_wait(8);
 			continue;
 		}

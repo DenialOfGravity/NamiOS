@@ -1976,4 +1976,13 @@ sysctl_sweet_snd_quiet_ms SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_audio, OID_AUTO, snd_quiet_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_quiet_ms, "I",
     "SYS-08: silence hold before powering CS35L41 amps off in ms (500..30000, default 5000)");
+
+#include "nami_audio.h"
+#include "nami_startup.h"
+static void
+sweet_sound_register_hooks(void)
+{
+	nami_audio_register_speaker_io(redwood_sound_speaker_io);
+}
+NAMI_STARTUP_ENTRY(105, "sound_hooks", sweet_sound_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

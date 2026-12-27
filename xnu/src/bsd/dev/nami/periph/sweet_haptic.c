@@ -773,6 +773,19 @@ sweet_haptic_init(void)
 	}
 }
 
+#include "nami_haptic.h"
+static const struct nami_haptic_ops sweet_haptic_ops = {
+	.drive   = sweet_haptic_drive,
+	.request = sweet_haptic_request,
+};
+
+static void
+sweet_haptic_startup(void)
+{
+	nami_haptic_register(&sweet_haptic_ops);
+	sweet_haptic_init();
+}
+
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(90, "haptic", sweet_haptic_init);
+NAMI_STARTUP_ENTRY(90, "haptic", sweet_haptic_startup);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

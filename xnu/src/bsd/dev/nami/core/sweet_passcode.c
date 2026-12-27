@@ -108,7 +108,7 @@ static uint32_t pc_bio_fails, pc_n_bio_unlock, pc_n_bio_refused;
  * motor, kern.sweet_passcode_bio_buzz = ms | strength << 16 (ms 1..2000, strength 1..127; 0 = off, the default)
  * makes the kernel play one pulse itself (sweet_haptic.c, needs boot-arg sweethaptic) when Touch ID unlocks the keybag.
  */
-extern int sweet_haptic_request(unsigned ms, unsigned strength);
+#include "nami_haptic.h"
 static int pc_bio_buzz;
 static int pc_biostate;
 static clock_sec_t pc_bio_pending_at;
@@ -947,7 +947,7 @@ sweet_pc_bio_unlock(int *did_unlock, const char **why)
 		pc_notify("unlocked (Touch ID)");
 		int bz = pc_bio_buzz;
 		if (bz != 0) {
-			int he = sweet_haptic_request((unsigned)bz & 0xffffu, ((unsigned)bz >> 16) & 0xffu);
+			int he = nami_haptic_request((unsigned)bz & 0xffffu, ((unsigned)bz >> 16) & 0xffu);
 			SAY("Touch ID unlock buzz (non-native, kern.sweet_passcode_bio_buzz 0x%x) -> %d\n", bz, he);
 		}
 	}

@@ -1137,4 +1137,13 @@ SYSCTL_PROC(_nami_audio, OID_AUTO, voice_gain_rx, CTLTYPE_INT | CTLFLAG_RW | CTL
     sysctl_voice_gain, "I", "redfin 1086: call amplifier level, dB relative to below_ear/below_spk (default 0, -30..24; cap 6 dB under Android's)");
 SYSCTL_PROC(_nami_audio, OID_AUTO, voice_gain_tx, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gain_tx_db, 1,
     sysctl_voice_gain, "I", "redfin 1086: call mic ADC gain, dB relative to boot-arg micgain (default 0, -12..24)");
+
+#include "nami_audio.h"
+#include "nami_startup.h"
+static void
+sweet_voice_register_hooks(void)
+{
+	nami_audio_register_voice_route(sweet_voice_route_from_ios);
+}
+NAMI_STARTUP_ENTRY(115, "voice_hooks", sweet_voice_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_SWEET */

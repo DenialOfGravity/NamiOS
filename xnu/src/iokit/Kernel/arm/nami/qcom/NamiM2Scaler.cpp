@@ -1836,12 +1836,6 @@ AppleM2ScalerCSCDriver::start(IOService *provider)
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorFormatInLumaOnlyL008", 1);
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorFormatOutLumaOnlyL008", 1);
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesIdentityCSC", 1);
-		/*
-		 * SYS-04: source rectangles arrive as 16.16 and may be odd or fractional. Without this key VideoToolbox
-		 * refuses an NV12 crop of odd width or height with -12914 before it calls us (vt_Rotate_Celeste), and
-		 * Camera's back-lens recordings came out empty.
-		 */
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesFractionalDimensions", 1);
 
 		/* Explicitly NOT advertised (prevents QuartzCore HDR brk #1 and VT 10/12/16-bit/compressed paths) */
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesHDR", 0);

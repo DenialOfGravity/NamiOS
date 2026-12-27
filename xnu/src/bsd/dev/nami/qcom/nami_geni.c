@@ -246,6 +246,9 @@ geni_bus_find_or_alloc(uint64_t se_pa, const char *name, unsigned proto)
 	for (unsigned i = 0; i < geni_bus_n; ++i) {
 		if (geni_buses[i].se_pa == se_pa) {
 			struct nami_geni_bus *b = &geni_buses[i];
+			if (name && (!b->name || !strcmp(b->name, "geni") || !strcmp(b->name, "i2c"))) {
+				b->name = name;
+			}
 			lck_mtx_unlock(&geni_pool_mtx);
 			return b;
 		}

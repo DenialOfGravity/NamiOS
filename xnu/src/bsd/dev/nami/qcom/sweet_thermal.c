@@ -625,6 +625,9 @@ ts_discover_fdt(void)
 	}
 	nami_fdt_node_t tz = nami_fdt_find_path("/thermal-zones");
 	if (tz == NAMI_FDT_NODE_INVALID) {
+		tz = nami_fdt_find_path("/soc/thermal-zones");
+	}
+	if (tz == NAMI_FDT_NODE_INVALID) {
 		return false;
 	}
 	/* First pass: check whether cpu-2-* zones exist (distinguishes 3-name vs SM7250 even/odd cpu-1-* layout). */

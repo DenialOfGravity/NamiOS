@@ -738,6 +738,8 @@ NamiBattery::start(IOService *provider)
 	int real = 0;
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
 	(void)nami_spmi_register_range(BATT_SID, 0x1000u, 0x17ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(BATT_SID, 0x3100u, 0x31ffu, NAMI_SPMI_PERM_READ);
+	(void)nami_spmi_register_range(BATT_SID, 0x3142u, 0x3147u, NAMI_SPMI_PERM_WRITE_QUIET);
 	(void)nami_spmi_register_range(BATT_SID, 0x4800u, 0x48ffu, NAMI_SPMI_PERM_READ);
 	(void)nami_spmi_register_range(BATT_SID, 0xb100u, 0xb1ffu, NAMI_SPMI_PERM_READ);
 	(void)nami_spmi_register_range(BATT_SID, 0xb1a5u, 0xb1bbu, NAMI_SPMI_PERM_WRITE_QUIET);

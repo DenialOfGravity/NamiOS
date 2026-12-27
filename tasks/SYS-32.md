@@ -5,32 +5,83 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-32` (worktree `~/wt27/SYS-32`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
+| Priority | tier 3 of 4 |
+| Value / complexity | 4/5 (unblocks `sunfish` / Pixel 4a and `flame` / Pixel 4 testers on both `NamiMetal.bundle` GPU acceleration and Qualcomm IPA cellular data without touching `redfin`'s verified A620 / IPA 4.7 paths) / 2/5 |
+| Phone use | light (host Metal + kernel unit tests first, then one quick Pixel 5 regression sanity check to confirm A620 + IPA v4.7 are 100% unchanged; boot slot untouched) |
 | Owner needed | no |
-| Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-32` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; AGENTS.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-32` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Depends on | `SYS-15` (done — version-keyed `nami_ipa_table[]`), `SYS-16` (done — `nami_a6xx_catalog.h` already has A618 & A640 rows) |
+| Related | `SYS-15`, `SYS-16`, `SYS-18`, `SYS-31` |
+| Learnings | `gpu`, `kernel`, `cellular`, `build` |
+| Visual check | no |
+| Kernel changes | commits on `task/SYS-32` in `metal/include/hakios-metal/a6xx_compute.hpp` (plus `metal/tests/`), `xnu/src/bsd/dev/nami/qcom/nami_ipa.c`, and host tests (`tools/tests/`) (`AGENTS.md` "NamiOS names and architecture") |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+We just added FDT-first experimental starter device packs for sibling Snapdragon Pixels (`devices/bramble`,
+`devices/barbet`, `devices/sunfish`, `devices/flame`) and solicited community testers. While `bramble` and `barbet`
+share SM7250 / Adreno 620 / IPA v4.7 with `redfin`, two concrete gaps still block `sunfish` (Pixel 4a, SM7150 / Adreno
+618 / IPA v4.2) and `flame` (Pixel 4, SM8150 / Adreno 640 / IPA v4.1):
+
+1. **`NamiMetal` (`metal/include/hakios-metal/a6xx_compute.hpp`):** While the kernel's `qcom/nami_a6xx_catalog.h`
+   already includes structural rows for **A618, A619, A620, A640, and A650**, `NamiMetal`'s `kChips[]` table only
+   defines `kChipA635` and `kChipA620`. Any `sunfish` (`0x06010800`) or `flame` (`0x06040001`) device fails `chipFor()`.
+2. **Qualcomm IPA cellular data (`xnu/src/bsd/dev/nami/qcom/nami_ipa.c`):** `nami_ipa_table[]` currently contains only
+   the `IPA v4.7` (`0x40070000`, SM7250) SRAM layout row, so IPA v4.1 (SM8150 / `flame`) and IPA v4.2 (SM7150 /
+   `sunfish`) bail out on version lookup.
 
 ## Goal
 
+1. **Add `kChipA618` and `kChipA640` to `NamiMetal` (`metal/include/hakios-metal/a6xx_compute.hpp`):**
+   - Ground every hardware field (chip ID / mask, GMEM size, SP/cluster count, max waves/fibers, CCU color/depth
+     offsets, UBWC bank/bit layout, register differences) directly in upstream Mesa 25.0.7 Freedreno `fd_dev_info`
+     already present in this workspace (or `metal/`'s Mesa sources — cite exact source in comments!).
+   - Keep `kChipA620` and `kChipA635` **100% bit-for-bit identical** (preserve all existing `static_assert`s and add new
+     `static_assert`s verifying `chipFor(0x06010800)` -> `&kChipA618` and `chipFor(0x06040001)` -> `&kChipA640`, plus
+     honest `silicon_verified` comment noting A618/A640 await real hardware testing).
+2. **Add IPA v4.1 and IPA v4.2 rows to `nami_ipa_table[]` (`xnu/src/bsd/dev/nami/qcom/nami_ipa.c`):**
+   - Add structural `struct nami_ipa_data` entries for IPA v4.1 (`0x40010000`, SM8150 / `flame`) and IPA v4.2
+     (`0x40020000`, SM7150 / `sunfish`) grounded in upstream Linux `drivers/net/ipa/data/ipa_data-v4.{1,2}.c` (SRAM
+     memory regions, canary offsets, channel/event indices, `smem_expect_base`/`size`), logging clearly when an
+     unverified-on-silicon IPA version is matched, while keeping `IPA v4.7` **100% identical**.
+   - Add a small host unit test (`tools/tests/test_sys32_catalogs.py` or C/C++ test) verifying `nami_ipa_lookup()` for
+     v4.1 / v4.2 / v4.7 / unknown and verifying `NamiMetal`'s `chipFor()` / `rbCcuCntl*()` for A618 / A620 / A635 /
+     A640.
+3. **Verify zero regressions on Pixel 5 & all host audits:**
+   - Run Metal host tests, kernel `NAMI_NO_DRIVERS=1` + full-driver build, `layer-audit.py --check` (`call: 0, kpi: 0`),
+     `check-nami-abi.py --check`, `xnu-diff-audit.py --check`, `tools/qemu-smoke.py`, and one quick Pixel 5 RAM-boot
+     sanity check confirming Adreno 620 + IPA v4.7 work identically (0 panics / 0 CRASH).
+
 ## Steps
 
-1. 
+1. **Inspect Mesa 25.0.7 Freedreno `a6xx` device tables & `a6xx_compute.hpp` / `a6xx_render_helpers.hpp`.**
+   - Extract exact verified A618 (SM7150) and A640 (SM8150) geometry (GMEM size, CCU offsets, UBWC highest_bank_bit,
+     SP/fiber/register limits, static state diffs) from the local Mesa 25.0.7 tree (never guess hardware constants!).
+   - Add `kChipA618` and `kChipA640` to `kChips[]`, add `static_assert`s and host tests, and verify `metal/` builds
+     and passes all Metal host tests.
+2. **Add IPA v4.1 (SM8150) and IPA v4.2 (SM7150) rows to `qcom/nami_ipa.c`.**
+   - Verify exact upstream Linux IPA v4.1/v4.2 SRAM offsets and channel counts (check `~/ref/` or upstream Linux IPA
+     definitions); add rows to `nami_ipa_table[]` with clear `silicon_verified` logging and zero changes to `v4.7`.
+   - Add host unit test verifying IPA table bounds, non-overlapping SRAM regions, and lookup behavior.
+3. **Full host verification & Pixel 5 regression check.**
+   - Coordinate with `SYS-31` if both are active (`pgrep -af build.sh`, `pa27 holder`) so `xnu-slot-0` and Pixel 5
+     leases never collide! If `SYS-31` currently holds the Pixel 5, checkpoint `--state paused` once host-side passes
+     and wait for the coordinator to hand over the phone.
+   - Once Pixel 5 is free: refresh full-driver build in `xnu-slot-0` (`40814549`), verify all host audits +
+     `tools/qemu-smoke.py`, RAM-boot on Pixel 5 (post-`SYS-13` base), confirm Adreno 620 + IPA v4.7 + 5-min clean
+     uptime (0 panics / 0 CRASH), release lease, merge into local `main`, and close `SYS-32`.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. AGENTS.md "Verification levels")
+- **Host:** `metal/` compiles and passes all Metal host tests (`kChipA618` & `kChipA640` `static_assert`s passing,
+  `kChipA620` & `kChipA635` unchanged); new IPA + Metal catalog host test passes; `layer-audit.py --check`
+  (`call: 0, kpi: 0`), `check-nami-abi.py --check`, `xnu-diff-audit.py --check`, and `tools/qemu-smoke.py` all pass.
+- **verified (driver + userland):** Pixel 5 RAM-boot confirms zero regression on Adreno 620 (`NamiMetal`) and IPA v4.7
+  with 0 panics / 0 CRASH over 5 min uptime (boot slot untouched).
 
 ## Stop and report if
 
-## Result log
+- Exact upstream IPA v4.1/v4.2 SRAM region offsets cannot be verified from local reference trees or reliable upstream
+  sources: never fabricate SRAM offsets — keep `v4.1`/`v4.2` gated or ask the owner before guessing.
+- Never flash the boot slot or push to GitHub without explicit owner approval.
 
+## Result log

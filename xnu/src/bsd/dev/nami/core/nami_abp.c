@@ -125,7 +125,7 @@ extern uint64_t sweet_current_task_main_macho(void);    /* 1156: current task's 
 uint32_t sweet_abp_flags;
 int sweet_cc_datacap = 0;               /* TEL-12: default 0 (off); 0x3cb48c is uncalled DataAPNSettings +0x460, not vf438 (0x100b3a82c). Opt-in via sweetccdatacap=1 / kern.sweet_cc_datacap=1 */
 static int sweet_locd_noice = 1;        /* USR-07: default 1 (on); patch locationd isIceModem (0x1882e8) -> 0 */
-static int sweet_locd_qmi = 0;          /* TEL-04: default 0 (opt-in); patch locationd isQmiModem (0x23d910) -> 1 */
+static int sweet_locd_qmi = 1;          /* TEL-08: default 1 (on); patch locationd isQmiModem (0x23d910) -> 1; sweetlocdqmi=0 turns it off */
 uint32_t sweet_abp_bootstage = 2;       /* AppleBasebandPCIControl "bootstage": < 2 = "boot stage down" for ABM */
 
 struct abpb_hdr {
@@ -621,7 +621,7 @@ sysctl_locd_qmi SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, locd_qmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_locd_qmi, "I",
-    "TEL-04: 1 = patch locationd isQmiModem (0x23d910) -> 1 to instantiate CLEurekaController (CLGnssQmiDevice)");
+    "TEL-08: 1 (default) = patch locationd isQmiModem (0x23d910) -> 1 to instantiate CLEurekaController (CLGnssQmiDevice)");
 
 static const uint32_t dsc27_shouldboot_expect[6] = {
 	0xf00f2488, 0x91142108, 0x08dffd08, 0x36000088, 0xf00f2488, 0x39514900 /* pacstrip: ldaprb -> ldarb */

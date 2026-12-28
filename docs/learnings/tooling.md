@@ -387,3 +387,7 @@ Evidence: SYS-49 2026-12-28: pa27 keep file:/System/Library/Extensions/NamiMetal
 ### L95 · 2026-12-28 11:57 · INS-05/claude · r27-krn22-2 (0CF33956) · observed
 A web page cannot fetch() NamiOS release files or Apple's IPSW: GitHub's release-assets host, updates.cdn-apple.com and the AEA key host fcs-keys-pub-prod.cdn-apple.com send no Access-Control-Allow-Origin. Plain download links work; anything page code must read has to be served from the site itself or picked from disk by the user. GitHub's release event runs a workflow on the tag, which the github-pages environment refuses by default, so pages.yml starts itself again on main.
 Evidence: curl -H Origin on 2026-12-28 against all three hosts; the Pages environment rule is GitHub's default and not tried here yet
+
+### L96 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
+A linked kext in a boot image cannot be recognised by its version or by the NAMIKEXT manifest: every kext is 1.0.0 in every release, and manifest_crc32 covers only names and addresses. Data kexts (kexts/data) have next to no code either. installer/kexts.py _same() compares each section at the offset nami-kext-link.py _prepare_layout() gives it, with the relocated spots blanked on both sides; files whose hash differs can still be the same kext, because __COUNTER__ values leak into local symbol names.
+Evidence: 18/18 identified in r27-sys53-1; QcomWCN399x of builds sys53-redfin and task_SYS-52 differ only in symbol names

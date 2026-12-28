@@ -17,6 +17,7 @@ import struct
 import sys
 import tempfile
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -227,11 +228,11 @@ class BootImage:
 
     # ---- a new one
 
-    def link(self, kexts: list[Path], exports: Path | None = None) -> tuple[bytes, dict]:
+    def link(self, kexts: list[Path], exports: Path | None = None, after: int | None = None) -> tuple[bytes, dict]:
         """Link kext files against this image's kernel; InstallerError says which one does not fit and why."""
         nkl = _linker()
         syms, abi = self.symbols()
-        end = max(va + size for va, size, _d in self.kernel_segments)
+        end = after or max(va + size for va, size, _d in self.kernel_segments)
         try:
             return nkl.prelink_kexts(
                 self.path, [str(k) for k in kexts], base_va=(end + PAGE - 1) & ~(PAGE - 1),
@@ -240,16 +241,63 @@ class BootImage:
         except nkl.KextLinkError as exc:
             raise InstallerError(str(exc)) from exc
 
-    def with_kexts(self, kexts: list[Path], out: Path, exports: Path | None = None) -> dict:
-        """Write a copy of the image whose kexts are exactly `kexts`; the linker's account of them."""
+    def keep_and_link(self, keep: Collection[str], kexts: list[Path], exports: Path | None = None) -> tuple[bytes, dict]:
+        """Like `link`, but the linked kexts named in `keep` stay as and where they are, so their files are not needed.
+
+        The others' pages are cleared; the kernel maps pages no kext claims as plain data, never as code. New kexts come after the
+        old region. Nothing that stays may use a kext that goes: linked code holds plain addresses.
+        """
+        nkl = _linker()
+        base, _size, old = self.payload.segments[self.kext_index]
+        blob, table, gone = bytearray(old), {}, {}
+        for i, e in enumerate(self.manifest["entries"]):
+            at = nkl.MANIFEST_SIZE + i * nkl.ENTRY_SIZE
+            if e["name"] in keep:
+                table[e["name"]] = bytes(old[at:at + nkl.ENTRY_SIZE])
+                continue
+            gone[e["name"]] = [e[r] for r in ("text_rx", "data_const_ro", "data_rw")]
+            for va, n in gone[e["name"]]:
+                if n:
+                    blob[va - base:va - base + n] = bytes(n)
+        for e, parts in zip(self.manifest["entries"], self.kext_parts()):
+            if e["name"] not in keep:
+                continue
+            if used := _uses(e["text_rx"][0], parts, gone):
+                name = min(used)
+                raise InstallerError(f"{e['name']} calls {name} directly, so {name} cannot be left out or replaced on its own. "
+                                     f"Add the files of both kexts, or leave out {e['name']} too.")
+        info: dict = {}
+        if kexts:
+            try:
+                more, info = self.link(kexts, exports, after=base + len(blob))
+            except InstallerError as exc:
+                if "unresolved external symbol" not in str(exc):
+                    raise
+                raise InstallerError(f"{exc}. If another kext in this image provides it, add that kext's file too.") from exc
+            for i, e in enumerate(nkl.verify_manifest(more)["entries"]):
+                at = nkl.MANIFEST_SIZE + i * nkl.ENTRY_SIZE
+                table[e["name"]] = more[at:at + nkl.ENTRY_SIZE]
+            first = min(e["text_rx"][0] or e["data_const_ro"][0] or e["data_rw"][0] for e in nkl.verify_manifest(more)["entries"])
+            blob += bytes(first - base - len(blob)) + more[first - int(info["region_vmaddr"], 16):]
+        if len(table) > nkl.NAMI_KEXT_MAX_BUNDLED:
+            raise InstallerError(f"An image can hold at most {nkl.NAMI_KEXT_MAX_BUNDLED} kexts.")
+        entries = b"".join(table[n] for n in sorted(table))
+        head, crc = nkl.pack_manifest(self.manifest["kpi_abi_version"], base, len(blob), entries)
+        blob[:PAGE] = head.ljust(PAGE, b"\0")
+        nkl.verify_manifest(bytes(blob), base)
+        return bytes(blob), {**info, "region_vmaddr": hex(base), "region_vmsize": hex(len(blob)), "manifest_crc32": hex(crc),
+                             "count": len(table)}
+
+    def with_kexts(self, kexts: list[Path], out: Path, exports: Path | None = None, keep: Collection[str] = ()) -> dict:
+        """Write a copy of the image whose kexts are exactly `kexts` and the linked ones named in `keep`; the linker's account."""
         if self.kext_index is not None and self.kext_index != len(self.payload.segments) - 1:
             raise InstallerError(f"{self.path.name} has a RAM disk after its kexts; the installer cannot change it.")
         if self.drivers_built_in:
             raise InstallerError(f"The kernel in {self.path.name} has its drivers built in. Build a new system to use kexts.")
         segments, adt = list(self.kernel_segments), self.payload.adt
         info: dict = {"kexts": [], "manifest_crc32": "0x0"}
-        if kexts:
-            blob, info = self.link(kexts, exports)
+        if kexts or keep:
+            blob, info = self.keep_and_link(keep, kexts, exports) if keep else self.link(kexts, exports)
             va = int(info["region_vmaddr"], 16)
             virt_base, phys_base = (struct.unpack_from("<Q", self.payload.head, o)[0] for o in (0x10, 0x38))
             segments.append((va, len(blob), blob))
@@ -299,6 +347,35 @@ class BootImage:
             os.replace(part, out)
         finally:
             part.unlink(missing_ok=True)
+
+
+def _uses(rx_va: int, parts: dict[str, bytes], others: dict[str, list[tuple[int, int]]]) -> set[str]:
+    """Which of `others` (name: address ranges, its code first) a linked kext refers to: in branches, page addresses and pointers.
+
+    Constants among the code can look like instructions. A branch counts only if it lands in code, which rules out most of them;
+    the rest err on the side of a use.
+    """
+    spans = [(va, va + n, name, not i) for name, ranges in others.items() for i, (va, n) in enumerate(ranges) if n]
+    if not spans:
+        return set()
+    low, high = min(s[0] for s in spans), max(s[1] for s in spans)
+    found = set()
+
+    def seen(va: int, branch: bool = False) -> None:
+        if low <= va < high:
+            found.update(name for a, b, name, code in spans if a <= va < b and (code or not branch))
+
+    for at, (op,) in enumerate(struct.iter_unpack("<I", parts["rx"])):
+        pc = rx_va + 4 * at
+        if op & 0x7C000000 == 0x14000000:               # b, bl
+            seen(pc + (((op & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4, branch=True)
+        elif op & 0x9F000000 == 0x90000000:             # adrp
+            pages = (op >> 5 & 0x7FFFF) << 2 | op >> 29 & 3
+            seen((pc & ~0xFFF) + ((pages ^ 0x100000) - 0x100000) * 4096)
+    for part in parts.values():
+        for (value,) in struct.iter_unpack("<Q", part):
+            seen(value)
+    return found
 
 
 def _without_kexts(adt_blob: bytes) -> bytes:

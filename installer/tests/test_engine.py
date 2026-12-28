@@ -23,6 +23,7 @@ import pytest
 
 from installer import InstallerError, REPO_ROOT, adhoc, aea, native, net, phone, platform_tools, releases
 from installer import selftest as selftest_mod
+from installer import bootimg
 from installer.bootimg import BootImage
 from installer.builder import build_boot_image
 from installer.device import flash_boot_image, read_boot_image
@@ -212,6 +213,51 @@ def test_kexts_can_be_left_out_and_put_back(system):
     newer = manager.add([kext("touch", version="2.0.0")])[0]
     swapped = manager.save(img, [ids["panel"], newer.id], log=quiet, out=img.with_name("new.img"))
     assert {k["name"]: k["version"] for k in swapped["kexts"]} == {"panel": "1.2.3", "touch": "2.0.0"}
+
+
+def test_an_image_whose_kext_files_are_elsewhere(system, monkeypatch):
+    """An image read from a phone comes without them: its other kexts stay as they are, byte for byte."""
+    manager, img, kext = system
+    shutil.rmtree(img.parent / "kexts")
+    assert [k["file"] for k in manager.describe(img)["kexts"]] == [None, None]
+    parts = lambda path: dict(zip((k["name"] for k in BootImage.open(Path(path)).kexts), BootImage.open(Path(path)).kext_parts()))  # noqa: E731
+    before, spans = parts(img), {e["name"]: e["text_rx"] for e in BootImage.open(img).manifest["entries"]}
+
+    less = manager.save(img, [], keep=["touch"], log=quiet, out=img.with_name("less.img"))
+    assert parts(less["path"]) == {"touch": before["touch"]}
+    inside = BootImage.open(Path(less["path"]))
+    base, _size, blob = inside.payload.segments[inside.kext_index]
+    at, n = spans["panel"]
+    assert inside.manifest["entries"][0]["text_rx"] == spans["touch"] and not any(blob[at - base:at - base + n])
+
+    newer = manager.add([kext("panel", version="2.0.0", undef_symbol="_printf")])[0]
+    swapped = manager.save(img, [newer.id], keep=["touch"], log=quiet, out=img.with_name("swapped.img"))
+    assert [(k["name"], k["version"], bool(k["file"])) for k in swapped["kexts"]] == [("panel", "2.0.0", True), ("touch", "1.2.3", False)]
+    assert parts(swapped["path"])["touch"] == before["touch"]
+    again = manager.save(Path(swapped["path"]), [newer.id], keep=["touch"], log=quiet, out=img.with_name("again.img"))
+    assert parts(again["path"]) == parts(swapped["path"])
+
+    for ids, keep, why in (([newer.id], ["panel"], "twice"), ([], ["nothing"], "nothing is not in")):
+        with pytest.raises(InstallerError, match=why):
+            manager.save(img, ids, keep=keep, log=quiet)
+    monkeypatch.setattr(bootimg, "_uses", lambda _va, _parts, others: set(others))
+    with pytest.raises(InstallerError, match="touch calls panel directly"):
+        manager.save(img, [], keep=["touch"], log=quiet)
+
+
+def test_direct_calls_between_kexts_are_found():
+    """Branches both ways, page addresses and pointers; not what only looks close."""
+    va, others = 0xfffffe0008800000, {"up": [(0xfffffe0008810000, 0x4000), (0xfffffe0008820000, 0x4000)], "down": [(0xfffffe00087f0000, 0x4000)]}
+    code = lambda *ops: struct.pack(f"<{len(ops)}I", *ops)  # noqa: E731
+    uses = lambda rx=b"", ro=b"": bootimg._uses(va, {"rx": rx, "ro": ro, "rw": b""}, others)  # noqa: E731
+    nop = 0xD503201F
+    assert uses(code(0x94000000 | 0x10000 >> 2, nop)) == {"up"}                         # bl +0x10000
+    assert uses(code(nop, 0x14000000 | (-0x10004 >> 2) & 0x3FFFFFF)) == {"down"}        # b -0x10004
+    assert uses(code(0x90000000 | (0x10 >> 2) << 5, nop)) == {"up"}                     # adrp +0x10 pages
+    assert uses(code(0x90000000 | ((-0x10 >> 2) & 0x7FFFF) << 5, nop)) == {"down"}
+    assert uses(ro=struct.pack("<2Q", 1, 0xfffffe0008823ff8)) == {"up"}
+    assert uses(code(0x94000000 | 0x20000 >> 2, nop)) == set()                          # a branch into data is no branch
+    assert uses(code(0x94000000 | 0x14000 >> 2, 0x94000001), struct.pack("<Q", 0xfffffe0008814000)) == set()
 
 
 def test_two_builds_of_a_kext_are_told_apart(system):

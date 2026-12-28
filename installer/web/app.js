@@ -260,14 +260,14 @@ function detail() {
   const bits = [h('h3', {}, picked), h('p', {}, a.description || 'Not one of the kexts NamiOS brings along.'),
     h('p', { class: 'small' }, `Version ${k.version}, for kernel interface ${k.abi}.` + (a.depends && a.depends.length ? ` Needs ${a.depends.join(', ')}.` : ''))];
   if (img && k.abi !== img.abi) bits.push(h('p', { class: 'warn' }, `This image's kernel has interface ${img.abi}, so it cannot use this kext.`));
-  if (was && !was.file) bits.push(h('p', { class: 'warn' }, 'The file this kext was linked from is not here. To save the image, use another build of it below, get the release\'s kexts, or leave it out.'));
-  if (mine.length > 1 || (mine.length && chosen.has(picked) && !now))
-    bits.push(h('label', { class: 'field' }, 'Use ', h('select', { onchange: e => set(e.target.value) },
-      !now && h('option', { value: '', selected: true, disabled: true }, 'choose a build'),
+  const inside = was && !was.file;                      // no file of it here: it can stay as it is in the image
+  if (chosen.has(picked) && mine.length > (inside ? 0 : 1))
+    bits.push(h('label', { class: 'field' }, 'Use ', h('select', { onchange: e => set(e.target.value || null) },
+      inside && h('option', { value: '', selected: !now }, `${was.version} (in the image)`),
       mine.map(f => h('option', { value: f.id, selected: f.id === now }, version(f) + (was && f.id === was.file ? ' (in the image)' : ''))))));
   if (img) bits.push(h('p', { class: 'actions gap' }, chosen.has(picked)
     ? button(was ? 'Leave it out' : 'Do not add it', () => { chosen.delete(picked); render(); }, 'btn quiet')
-    : button(was ? 'Put it back' : 'Add to the image', () => set((was && was.file) || (mine[0] && mine[0].id) || null), 'btn', { disabled: !was && !mine.length })));
+    : button(was ? 'Put it back' : 'Add to the image', () => set(was ? was.file : mine[0].id), 'btn', { disabled: !was && !mine.length })));
   el.replaceChildren(...bits);
 }
 const signature = () => JSON.stringify([...chosen].sort((a, b) => a[0] < b[0] ? -1 : 1));
@@ -289,17 +289,16 @@ function changes() {
   }
   const out = img.kexts.filter(k => !chosen.has(k.name)).map(k => k.name), fresh = [...chosen.keys()].filter(n => !original(n));
   const other = img.kexts.filter(k => chosen.has(k.name) && chosen.get(k.name) !== k.file).map(k => k.name);
-  const lost = [...chosen].filter(([, id]) => !id).map(([n]) => n);
   const without = new Map();
   for (const n of chosen.keys()) for (const d of about(n).depends || []) if (!chosen.has(d)) without.set(d, [...(without.get(d) || []), n]);
   const needs = [...without].map(([d, who]) => `Without ${d}, ${who.length > 1 ? 'these will' : 'this will'} not work: ${who.join(', ')}`);
   el.replaceChildren(h('h2', {}, 'Your changes'), h('ul', { class: 'notes' },
     out.length > 0 && h('li', {}, 'Left out: ' + out.join(', ')), fresh.length > 0 && h('li', {}, 'Added: ' + fresh.join(', ')), other.length > 0 && h('li', {}, 'Another build: ' + other.join(', ')),
-    needs.map(n => h('li', { class: 'warn' }, n)), lost.length > 0 && h('li', { class: 'warn' }, 'No file here for: ' + lost.join(', '))),
+    needs.map(n => h('li', { class: 'warn' }, n))),
   h('p', { class: 'actions' }, button('Save as a new image', act(async () => {
-    const r = await api('kexts/save', { image: img.path, files: [...chosen.values()] });
+    const r = await api('kexts/save', { image: img.path, files: [...chosen.values()].filter(Boolean), keep: [...chosen].filter(([, id]) => !id).map(([n]) => n) });
     await loadKexts(r.image.path);
-  }), 'btn', { disabled: lost.length > 0 || busy() }), button('Undo', () => loadKexts(img.path), 'btn quiet')));
+  }), 'btn', { disabled: busy() }), button('Undo', () => loadKexts(img.path), 'btn quiet')));
 }
 function phonePart() {
   const el = $('on-phone'), s = onPhone && onPhone.state;

@@ -290,6 +290,8 @@ def run_qemu(
     extra_expect: list[str] | None = None,
     forbid_patterns: list[str] | None = None,
     el2: bool = False,
+    its: bool = False,
+    pci_devices: list[str] | None = None,
     cpu_model: str = "cortex-a76",
     dtb_path: Path | None = None,
 ) -> tuple[bool, list[str], str, float, str | None]:
@@ -299,7 +301,11 @@ def run_qemu(
     panic_line: str | None = None
     lines: list[str] = []
 
-    machine = "virt,gic-version=3,virtualization=on" if el2 else "virt,gic-version=3"
+    machine = "virt,gic-version=3"
+    if its:
+        machine += ",its=on"
+    if el2:
+        machine += ",virtualization=on"
     cmd = [
         qemu_bin,
         "-M", machine,
@@ -312,6 +318,8 @@ def run_qemu(
         "-kernel", str(shim_image),
         "-initrd", str(payload),
     ]
+    for dev in (pci_devices or []):
+        cmd += ["-device", dev]
     if dtb_path is not None:
         cmd += ["-dtb", str(dtb_path)]
 
@@ -404,6 +412,8 @@ def main() -> int:
     ap.add_argument("--cpus", type=int, default=4, help="number of SMP vCPUs (1..16, default: 4)")
     ap.add_argument("--cpu", default="cortex-a76", help="QEMU -cpu model (default: cortex-a76; e.g. max for ARMv9)")
     ap.add_argument("--el2", action="store_true", help="enable QEMU virtualization=on so shim enters at EL2")
+    ap.add_argument("--its", action="store_true", help="explicitly pass its=on to QEMU virt GICv3 machine")
+    ap.add_argument("--pci-device", action="append", default=[], help="attach a virtual PCIe device (e.g. edu, virtio-net-pci)")
     ap.add_argument("--top-carveout-mb", type=int, default=0, help="inject synthetic top-of-DRAM /reserved-memory carveout (MiB)")
     ap.add_argument("--memreserve-mb", type=int, default=0, help="inject synthetic top-of-DRAM /memreserve/ block (MiB)")
     ap.add_argument("--no-ramlog-space", action="store_true", help="reserve all non-XNU DRAM to test graceful ramlog disable")
@@ -511,7 +521,11 @@ def main() -> int:
 
         dtb_path: Path | None = None
         if args.top_carveout_mb > 0 or args.memreserve_mb > 0 or args.no_ramlog_space:
-            machine = "virt,gic-version=3,virtualization=on" if args.el2 else "virt,gic-version=3"
+            machine = "virt,gic-version=3"
+            if args.its:
+                machine += ",its=on"
+            if args.el2:
+                machine += ",virtualization=on"
             dtb_path = build_patched_qemu_dtb(
                 qemu_bin=qemu_bin,
                 machine=machine,
@@ -536,6 +550,8 @@ def main() -> int:
             extra_expect=args.expect,
             forbid_patterns=args.forbid,
             el2=args.el2,
+            its=args.its,
+            pci_devices=args.pci_device,
             cpu_model=args.cpu,
             dtb_path=dtb_path,
         )

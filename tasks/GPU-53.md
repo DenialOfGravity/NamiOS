@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | paused |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/GPU-53` (worktree `~/wt27/GPU-53`) |
 | Priority | tier 2 of 4 |
@@ -81,3 +81,4 @@ Expose accurate Adreno 620 Metal capability and alignment getters, add HW-native
     - Warm `visiontest 1`: **4/4 bit-identical hashes**, equal or faster than `main` baseline (`ClassifyImageRequest` 1909 -> **1824 ms** `63e124ad31912f1a`, `GenerateImageFeaturePrintRequest` 363 -> **363 ms** `586eb474e73047a0`, `GenerateForegroundInstanceMaskRequest` 1737 -> **1629 ms** `c9ef85ff7ccc2f3d`, `GenerateAttentionBasedSaliencyImageRequest` 532 -> **528 ms** `a983f54fa409ffe4`).
     - UBWC-off `pa27 shot --panel` verified clean on Home (`gpu53-home-1228-090100.png`), Control Center (`gpu53-cc-1228-090141.png`), and Safari WebGL (`gpu53-safari-1228-090223.png`, spinning WebGL cube rendering cleanly), plus Maps (`gpu53-maps-ios-ios-1228-090311.png`); UBWC scanout restored (`nami.display.ubwc_disp: 0 -> 1`, 90 Hz, 0 UBWC errors, 0 dropped frames).
     - Live uptime `5m 22s` (`08:59:01` -> `09:04:23`) with **0 panics, 0 CRASHes, 0 watchdogs, 0 new Metal refusals**. Ready for review/merge.
+- 2026-12-28 09:06 coordinator/antigravity [r27-gpu51-1 (5F3F5777)]: merged: task/GPU-53 verified (userland) live on Pixel 5 (r27-gpu51-1 + NamiMetal d686ddd8: hm3dtest 81/81 incl. 14/14 BC1-BC7 & MSAA/PrimID/stencil-ref/TexBuf/2DMSArray, ir3sweep 7100/8310 0 regressions, visiontest 4/4 bit-identical & faster, UBWC-off shots clean, 5m22s 0 panics) + 816+ host tests; merged into local main [no new learnings: GPU-53 already recorded hmetal learnings in 2c33c09e and fd134b5f; this close-out is the coordinator merge only]

@@ -94,4 +94,4 @@ Each step can merge on its own.
 - Moving the messaging changes the order in which the modem or audio processor starts, and one no longer comes up.
 
 ## Result log
-
+- 2026-12-28 21:29 SYS-62/claude [r27-sys58-3 (E5AA49AD)]: steps 1+2 committed on task/SYS-62 (NAMI_ABI_ADOPT for shorter ops tables; tools/nami_links.py link checks, 18 kexts build and import check passes, host-only). Next step 3: move QRTR/IPCC/locks/QMP to QcomSoC, core voice interface, ssr. Learnings read: kernel, build, cellular, audio, wifi (build L32 pre-merge layer audit, L31/L17 new qcom headers, L30 mkimage uses main's tools)

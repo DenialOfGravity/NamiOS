@@ -221,6 +221,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/mk-nami-kext.py`](../tools/mk-nami-kext.py) | Compile one or more C/C++ NamiOS driver sources into a standalone relocatable ARM64 Mach-O `.kext` binary |
 | [`tools/nami-kext-link.py`](../tools/nami-kext-link.py) | Host-side drop-in kext prelinker & validator for NamiOS (SYS-29). |
 | [`tools/mk-release.py`](../tools/mk-release.py) | One-command reproducible NamiOS OSS Release Packager (SYS-31). |
+| [`tools/build-site.py`](../tools/build-site.py) | Build the project website (GitHub Pages) from site/, the device packs, the kext registry and the GitHub releases. |
 | [`tools/mkadt.py`](../tools/mkadt.py) | Build the minimal Apple Device Tree that SWEET xnu-12377 needs to boot iOS 27.3 on redfin (Pixel 5). |
 | [`tools/mkpayload.py`](../tools/mkpayload.py) | Pack an xnu kernel Mach-O + ADT into the payload the sweet shim boots. |
 | [`tools/lz4py.py`](../tools/lz4py.py) | Pure-Python LZ4 frame (de)compression for the shim slot of boot images (no lz4 module or binary needed). |

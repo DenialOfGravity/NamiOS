@@ -5,6 +5,8 @@ kexts it needs by name in a short `devices/<codename>/kexts.toml`.
 
 How to write, build, pack and release kexts: [docs/building-and-releasing-kexts.md](../docs/building-and-releasing-kexts.md).
 
+Kexts that other people build and host are listed in [community/](community/README.md) and on the project website.
+
 ## The kexts
 
 All 17 are `verified` on the Pixel 5 (`redfin`). `NamiCoreCrypto`, `NamiAMFI` and `QcomSoC` have also run in QEMU.

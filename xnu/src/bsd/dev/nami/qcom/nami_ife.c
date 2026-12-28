@@ -237,8 +237,8 @@ ife_lookup_hw(uint32_t hw_ver)
 
 #define IFE_DMI_CFG             0x0c24u
 #define IFE_DMI_ADDR            0x0c28u
-#define IFE_DMI_DATA_LO         0x0c2cu
-#define IFE_DMI_DATA_HI         0x0c30u
+#define IFE_DMI_DATA_HI         0x0c2cu
+#define IFE_DMI_DATA_LO         0x0c30u
 #define DMI_AUTO_INC            (1u << 8)
 #define DMI_BANK_GAMMA_R0       0x1au   /* ping-pong 0x1a / 0x1b */
 #define DMI_BANK_GAMMA_G0       0x1cu   /* ping-pong 0x1c / 0x1d */
@@ -757,9 +757,14 @@ ife0_dmi_write_bank(uint32_t bank, const uint32_t *words, uint32_t count)
 	iwr(ife.ife0, IFE_DMI_CFG, DMI_AUTO_INC | (bank & 0xffu));
 	iwr(ife.ife0, IFE_DMI_ADDR, 0);
 	for (uint32_t i = 0; i < count; i++) {
+		iwr(ife.ife0, IFE_DMI_DATA_HI, 0);
 		iwr(ife.ife0, IFE_DMI_DATA_LO, words[i]);
 	}
+	uint32_t end_addr = ird(ife.ife0, IFE_DMI_ADDR);
 	iwr(ife.ife0, IFE_DMI_CFG, 0);
+	if (nami_ife_dbg && bank <= (DMI_BANK_GAMMA_R0 + 1u)) {
+		printf("NAMI IFE: dmi bank %#x wrote %u words -> addr %#x\n", bank, count, end_addr);
+	}
 }
 
 static void
@@ -972,15 +977,15 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, ife.hw->full_c_clamp, 0x0ff00000u);
 	iwr(f, ife.hw->full_c_round, 0x17u);    /* [5:3]=2 (10b->8b shift), [2:0]=7 (round C) */
 
-	if (nami_ife_flags & 0x02) {
-		iwr(f, IFE_DEMUX_BASE + 0x00u, 0x1u);
-		iwr(f, IFE_DEMUX_BASE + 0x04u, 0x04000400u);
-		iwr(f, IFE_DEMUX_BASE + 0x08u, 0x04000400u);
-		iwr(f, IFE_DEMUX_BASE + 0x0cu, 0x04000400u);
-		iwr(f, IFE_DEMUX_BASE + 0x10u, 0x04000400u);
-		iwr(f, IFE_DEMUX_BASE + 0x14u, 0xc9u);
-		iwr(f, IFE_DEMUX_BASE + 0x18u, 0xacu);
-	}
+	/* DEMUX (0x560..0x578): mandatory pixel-path input gate on Titan 175 (vfe175_130).
+	 * Unity Q10 gains (0x0400 = 1.0); even/odd cfg defaults from Titan 175. */
+	iwr(f, IFE_DEMUX_BASE + 0x00u, 0x1u);
+	iwr(f, IFE_DEMUX_BASE + 0x04u, 0x04000400u);
+	iwr(f, IFE_DEMUX_BASE + 0x08u, 0x04000400u);
+	iwr(f, IFE_DEMUX_BASE + 0x0cu, 0x04000400u);
+	iwr(f, IFE_DEMUX_BASE + 0x10u, 0x04000400u);
+	iwr(f, IFE_DEMUX_BASE + 0x14u, (nami_ife_flags & 0x100) ? 0xacu : 0xc9u);
+	iwr(f, IFE_DEMUX_BASE + 0x18u, (nami_ife_flags & 0x100) ? 0xc9u : 0xacu);
 
 	/* Apply WB, CCM, Gamma (marks all dirty on first start) */
 	if (params) {
@@ -994,34 +999,16 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 		ife0_apply_dirty_params(&defp);
 	}
 
-	/* Enable active pixel pipeline blocks */
-	uint32_t lens_en = LENS_EN_BLS | LENS_EN_DEMOSAIC | ((nami_ife_flags & 0x02) ? LENS_EN_DEMUX : 0u);
-	uint32_t color_en = COLOR_EN_CC | COLOR_EN_GAMMA;
-	uint32_t zoom_en = ZOOM_EN_CST | ((nami_ife_flags & 0x04) ? 0u : ZOOM_EN_MNDS_FULL_Y) | ZOOM_EN_MNDS_FULL_C;
-	uint32_t rcc_en = RCC_EN_ROUND | RCC_EN_CLAMP | ((nami_ife_flags & 0x01) ? RCC_EN_CROP : 0u);
-	if (nami_ife_flags & 0x08) {
-		lens_en = 0;
-		color_en = 0;
-		zoom_en = ZOOM_EN_CST;
-	}
-	if (nami_ife_flags & 0x100) {
-		zoom_en |= (1u << 16) | (1u << 17);
-	}
+	/* Enable active pixel pipeline blocks (flags bits 2..5 allow bypassing individual stages for IQ bisect) */
+	uint32_t lens_en = LENS_EN_DEMUX |
+	    ((nami_ife_flags & 0x10) ? 0u : LENS_EN_BLS) |
+	    ((nami_ife_flags & 0x20) ? 0u : LENS_EN_DEMOSAIC);
+	uint32_t color_en =
+	    ((nami_ife_flags & 0x08) ? 0u : COLOR_EN_CC) |
+	    ((nami_ife_flags & 0x04) ? 0u : COLOR_EN_GAMMA);
+	uint32_t zoom_en = ZOOM_EN_CST | ZOOM_EN_MNDS_FULL_Y | ZOOM_EN_MNDS_FULL_C;
+	uint32_t rcc_en = RCC_EN_ROUND | RCC_EN_CLAMP;
 	uint32_t wm_y = ife.hw->wm_full_y, wm_c = ife.hw->wm_full_c;
-	if (nami_ife_flags & 0x200) {
-		ife0_write_mnds_plane(IFE_MNDS_DISP_Y, width, height, width, height);
-		ife0_write_mnds_plane(IFE_MNDS_DISP_C, width, height, width / 2u, height / 2u);
-		iwr(f, IFE_DISP_Y_CLAMP, 0x0ff00000u);
-		iwr(f, IFE_DISP_Y_ROUND, 0x16u);
-		iwr(f, IFE_DISP_C_CLAMP, 0x0ff00000u);
-		iwr(f, IFE_DISP_C_ROUND, 0x17u);
-		iwr(f, IFE_DISP_Y_RCC_EN, rcc_en);
-		iwr(f, IFE_DISP_C_RCC_EN, rcc_en);
-		iwr(f, IFE_DISP_EN, 0x3u);
-		zoom_en |= (1u << 7) | (1u << 8);
-		wm_y = 20u;
-		wm_c = 21u;
-	}
 	iwr(f, IFE_MODULE_LENS_EN, lens_en);
 	iwr(f, IFE_MODULE_STATS_EN, 0);
 	iwr(f, IFE_MODULE_COLOR_EN, color_en);
@@ -1344,9 +1331,10 @@ nami_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 	for (uint32_t i = 0; i < (stride * (h / 2u)) / 4u; i++) {
 		if (uv[i] != 0x5a5a5a5au) uv_changed++;
 	}
-	printf("NAMI IFE: TPG %ux%u NV12: sof=%d done=%d y_words=%u/%u uv_words=%u/%u\n",
+	printf("NAMI IFE: TPG %ux%u NV12: sof=%d done=%d y_words=%u/%u uv_words=%u/%u y0=%#x/%#x uv0=%#x/%#x\n",
 	    w, h, got_sof ? 1 : 0, got_done ? 1 : 0,
-	    y_changed, (stride * h) / 4u, uv_changed, (stride * (h / 2u)) / 4u);
+	    y_changed, (stride * h) / 4u, uv_changed, (stride * (h / 2u)) / 4u,
+	    y[0], y[80], uv[0], uv[80]);
 	return got_done ? 0 : ETIMEDOUT;
 }
 

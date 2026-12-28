@@ -1,8 +1,10 @@
 """The kext manager: which kexts a NamiOS boot image holds, and the same image with others.
 
-Kexts are linked onto the kernel inside the boot image, so changing one means linking all of them again, from their
-`.kext` files. Those come from the build that made the image, a release's kext pack or the user. Most have the
-same version number in every release, so a file only counts as the one in an image if its content is the same (`_same`).
+Kexts are linked onto the kernel inside the boot image. When the `.kext` files of all of them are at hand, a change links
+them all again. In an image from elsewhere, such as one read from a phone, the kexts without a file stay as they are linked and
+only the others change (`BootImage.keep_and_link`). Files come from the build that made the image, a release's kext pack or the
+user. Most have the same version number in every release, so a file only counts as the one in an image if its content is the
+same (`_same`).
 """
 
 from __future__ import annotations
@@ -160,15 +162,20 @@ class KextManager:
             self._opened[key] = BootImage.open(path)
         return self._opened[key]
 
+    def _files_in(self, img: BootImage) -> dict[str, str | None]:
+        """The file each kext in an image was linked from, where it is at hand."""
+        files, out = self.files(), {}
+        for k, parts in zip(img.kexts, img.kext_parts()):
+            mine = next((f for f in files if f.name == k["name"] and f.version == k["version"] and _same(f, parts)), None)
+            out[str(k["name"])] = mine.id if mine else None
+        return out
+
     def describe(self, path: Path) -> dict[str, Any]:
         """What the kext manager shows about an image."""
         img = self.open(path)
         built_in = img.drivers_built_in
-        files = self.files()
-        kexts = []
-        for k, parts in zip(img.kexts, img.kext_parts()):
-            mine = next((f for f in files if f.name == k["name"] and f.version == k["version"] and _same(f, parts)), None)
-            kexts.append({**k, "file": mine.id if mine else None})
+        files = self._files_in(img)
+        kexts = [{**k, "file": files[str(k["name"])]} for k in img.kexts]
         why = ""
         if built_in:
             why = ("The drivers are part of the kernel in this image, as in all NamiOS builds before kexts. "
@@ -190,15 +197,22 @@ class KextManager:
                 return p
         return None
 
-    def save(self, path: Path, ids: list[str], log: LogFn = print, out: Path | None = None) -> dict[str, Any]:
-        """Write the image again with exactly these kext files; the original stays."""
+    def save(self, path: Path, ids: list[str], log: LogFn = print, out: Path | None = None, keep: Iterable[str] = ()) -> dict[str, Any]:
+        """Write the image again with exactly these kext files, and the kexts named in `keep` as they are in it; the original stays."""
         img = self.open(path)
+        keep = set(keep)
+        if strange := keep - {str(k["name"]) for k in img.kexts}:
+            raise InstallerError(f"{min(strange)} is not in {img.path.name}.")
+        if keep:                                        # then those whose file is the one in the image can stay as well
+            inside = {i: name for name, i in self._files_in(img).items() if i and name not in keep}
+            keep |= {inside[i] for i in ids if i in inside}
+            ids = [i for i in ids if i not in inside]
         by_id = {f.id: f for f in self.files()}
         missing = [i for i in ids if i not in by_id]
         if missing:
             raise InstallerError("A kext file is gone from the installer's folder. Add it again.")
         chosen = sorted((by_id[i] for i in ids), key=lambda k: k.name)
-        names = [k.name for k in chosen]
+        names = [*keep, *(k.name for k in chosen)]
         twice = sorted({n for n in names if names.count(n) > 1})
         if twice:
             raise InstallerError(f"{twice[0]} is chosen twice.")
@@ -209,8 +223,8 @@ class KextManager:
         if out is None:
             stem = re.sub(r"-kexts-\d{8}-\d{6}$", "", img.path.stem)
             out = self.output_dir / f"{stem}-kexts-{datetime.datetime.now():%Y%m%d-%H%M%S}.img"
-        log(f"Linking {len(chosen)} kexts to the kernel in {img.path.name}...")
-        img.with_kexts([k.path for k in chosen], out)
+        log(f"Linking {len(chosen)} kexts to the kernel in {img.path.name}" + (f"; {len(keep)} stay as they are..." if keep else "..."))
+        img.with_kexts([k.path for k in chosen], out, keep=keep)
         for k in chosen:                                # so that the new image can be changed again later
             if self.folder not in k.path.parents:
                 self._keep(k)

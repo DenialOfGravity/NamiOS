@@ -558,9 +558,10 @@ def make_handler(state: InstallerAppState):
 
                 if path == "/api/kexts/save":
                     ids = body.get("files")
-                    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                    keep = body.get("keep", [])
+                    if not all(isinstance(v, list) and all(isinstance(i, str) for i in v) for v in (ids, keep)):
                         raise InstallerError("No kexts were chosen.")
-                    saved = state.kexts.save(Path(str(body.get("image", ""))), ids, log=state.jobs.append_log)
+                    saved = state.kexts.save(Path(str(body.get("image", ""))), ids, log=state.jobs.append_log, keep=keep)
                     self._send_json({"ok": True, "image": saved})
                     return
 

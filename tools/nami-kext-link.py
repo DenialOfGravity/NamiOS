@@ -1187,37 +1187,8 @@ def prelink_kexts(
             },
         })
 
-    hdr_zero_crc = struct.pack(
-        MANIFEST_FMT,
-        NAMI_KEXT_MAGIC,
-        NAMI_KEXT_MANIFEST_VERSION,
-        expected_abi,
-        len(parsed),
-        MANIFEST_SIZE,
-        ENTRY_SIZE,
-        0,
-        base_va,
-        region_size,
-        0,
-        0,
-    )
-    crc32 = compute_manifest_crc32(hdr_zero_crc, bytes(entries_bytes))
-    hdr = struct.pack(
-        MANIFEST_FMT,
-        NAMI_KEXT_MAGIC,
-        NAMI_KEXT_MANIFEST_VERSION,
-        expected_abi,
-        len(parsed),
-        MANIFEST_SIZE,
-        ENTRY_SIZE,
-        0,
-        base_va,
-        region_size,
-        crc32,
-        0,
-    )
-    blob[0:MANIFEST_SIZE] = hdr
-    blob[MANIFEST_SIZE : MANIFEST_SIZE + len(entries_bytes)] = entries_bytes
+    manifest, crc32 = pack_manifest(expected_abi, base_va, region_size, bytes(entries_bytes))
+    blob[0:len(manifest)] = manifest
 
     info = {
         "region_vmaddr": hex(base_va),
@@ -1228,6 +1199,14 @@ def prelink_kexts(
         "kexts": kext_summaries,
     }
     return bytes(blob), info
+
+
+def pack_manifest(abi: int, region_va: int, region_size: int, entries: bytes) -> tuple[bytes, int]:
+    """The header and entry table at the start of a kext region, and their CRC32."""
+    head = [NAMI_KEXT_MAGIC, NAMI_KEXT_MANIFEST_VERSION, abi, len(entries) // ENTRY_SIZE, MANIFEST_SIZE, ENTRY_SIZE, 0,
+            region_va, region_size, 0, 0]
+    head[9] = compute_manifest_crc32(struct.pack(MANIFEST_FMT, *head), entries)
+    return struct.pack(MANIFEST_FMT, *head) + entries, head[9]
 
 
 def verify_manifest(blob: bytes, expected_base_va: int | None = None) -> dict:

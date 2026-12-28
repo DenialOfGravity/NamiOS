@@ -24,7 +24,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [INS-06](INS-06.md) | Self-contained installer program for Windows, macOS and Linux with a kext manager | claude | high | 5/5 / 4/5 | light (one start of an image it built; not done yet) | yes: merge and push, GitHub Pages setting, a test on the phone | INS-05 (the website; this branch contains it) |
 | [SYS-54](SYS-54.md) | Tell a computer over USB which kernel and kexts run, and make the USB network work without setup | unassigned | after INS-06 is merged | 4/5 (the installer's kext manager can then show what a connected phone runs) / 2/5 for step 1, 2/5 for step 2, 4/5 for step 3 | light (RAM boots; step 3 needs a Windows computer on the cable) | no for steps 1 and 2; yes for the Windows check of step 3 | INS-06 (the installer side, already written and tested against a pretend phone) |
 
-## todo (11)
+## todo (12)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -39,6 +39,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [SYS-61](SYS-61.md) | Limits of KPI v2: calls between kexts have no version, and kexts are not tied to the kernel build they need | unassigned | tier 3 of 4 | 4/5 (a mismatched kext is refused with a clear message, not a crash) / 2/5 for the build check, 4/5 for versioned calls between kexts | light (one or two RAM boots) | yes: agree the policy after step 1 | SYS-58 (both change `tools/nami-kext-link.py`) |
 | [USR-17](USR-17.md) | Boot-stability follow-ups — early query_displays race, boot widget watchdog kills, and post-KRN-15 silent-death verification | unassigned | tier 3 of 4 | 3/5 (cleans up early-boot `chronod`/`replicatord`/`contextstored` `SIGABRT`s and widget watchdog kills so widgets load cleanly on the first try after boot, and closes the `PWR-25` <80 s silent-death question post-`KRN-15`) / 3/5 | medium (repeat RAM boots to verify post-`KRN-15` boot reliability + `pa27 trace` / `klog` profiling of t=40–130 s boot CPU/thermal/backboardd startup) | no (optional visual check that widgets populate on first try after boot) | KRN-15 (done), USR-12 (done), PWR-25 (done) |
 | [USR-21](USR-21.md) | Faster digital zoom on the CPU camera path (integer code from CowiOS) | unassigned | tier 4 of 4 | 2/5 (zoomed preview and video on the CPU path only) / 1/5 | light (Camera at 2x, before and after) | optional (a look at the zoomed picture) | SYS-40 (decide after it: the hardware path may make this unnecessary) |
+| [SYS-62](SYS-62.md) | Kexts talk through the core: remove the direct links between driver kexts, except one-way calls to QcomSoC | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 
 ## done (191)
 

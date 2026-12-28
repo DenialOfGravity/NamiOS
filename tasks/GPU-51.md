@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | GPU-51/gemini |
 | Branch | `task/GPU-51` (worktree `~/wt27/GPU-51`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (eliminates 256 KiB WC slab `memset`, `tb24` EL1 clock traps, per-CB/BO IOKit round-trips, 5x kernel IOSurface lock churn, full-surface flushes, and unconditional compute WFI serialization) / 3/5 |
@@ -75,3 +75,4 @@ Cut NamiMetal CPU encoding, transport/IOKit round-trip, kernel submit-path, and 
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Perf #5, #7–#10; Gap `G1.5`; line citations corrected per `#18`).
+- 2026-12-28 07:15 GPU-51/gemini [r27-usr18-1 (4F42FF28)]: Started GPU-51 on task/GPU-51 (from main 33f9298f, phone on r27-usr18-1). Read learnings: hmetal L28, L66, L82, L85-L87, L99-L107; perf L35, L46, L48, L51, L53, L66-L68; surface L1-L10. Next: inspect Metal core/transport/plugin and kernel NamiAccelerator/NamiSurfaceCoh/nami_surface code.

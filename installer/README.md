@@ -39,9 +39,9 @@ helper [`tools/namitool`](../tools/namitool).
   phone, or start it from memory first. In TWRP the installer saves the phone's old boot image before it writes.
 - **Help:** make a report after a failed boot.
 
-A phone that runs NamiOS can tell the installer over USB which kernel and kexts it runs, once its kernel answers that question
-([SYS-54](../tasks/SYS-54.md)). Until then the Kexts page starts from an image on your computer, or from the one it reads from the phone in
-TWRP.
+A phone that runs NamiOS tells the installer over USB which kernel and kexts it runs, and gives the computer its address on that network by
+itself ([SYS-54](../tasks/SYS-54.md)). Two limits: a NamiOS from before SYS-54 cannot answer, and Windows has no driver of its own for the phone's
+USB network yet. In both cases the Kexts page starts from an image on your computer, or from the one it reads from the phone in TWRP.
 
 ## Command line
 

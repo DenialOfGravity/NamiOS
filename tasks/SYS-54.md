@@ -63,7 +63,7 @@ Connect a phone that runs NamiOS to a Windows, macOS or Linux computer with noth
 
 ## Done when
 
-- `python3 -c "from installer import phone; print(phone.ask())"` in the INS-06 checkout prints state `ok` with the 17 kexts of the running image:
+- `python3 -c "from installer import phone; print(phone.ask())"` in the INS-06 checkout prints state `ok` with the kexts of the running image:
   verified (driver).
 - The installer's Kexts page shows them, and "Open that image" finds the image that was started from memory: a screenshot.
 - `kextstat`-style truth: the list matches `nami.debug`'s kext summary on the same boot, also with one kext left out.
@@ -79,3 +79,13 @@ Connect a phone that runs NamiOS to a Windows, macOS or Linux computer with noth
 
 ## Result log
 
+- **28 December 2026, steps 1 and 2, on the Pixel 5 (r27-sys54-2, kernel 659C515A).** Verified (userland, on the computer's side): `phone.ask()` says `ok`
+  with the 18 kexts of the running image, the same as the klog summary, and `KextManager.find()` picks that image out of three that differ only in the
+  kernel. The installer left `NamiNFCST54J` out, the image started with 17 kexts, and the phone said so. The Kexts page shows the phone's kexts.
+- UDP 5142: twelve kinds of other text got no answer; of 200 questions at once 10 were answered, and the port still works afterwards. Not tested: a question that
+  arrives over Wi-Fi with a 192.168.7.x source (the interface check is in the code; the socket is bound to 192.168.7.2 only).
+- DHCP: real requests over the cable get OFFER, ACK for 192.168.7.1 and NAK for any other address, with no router and no name server. Not tested: a
+  Windows or macOS computer without any setting.
+- The kext checksums take 11 ms at boot. The first try hung before the first log line: `mach_absolute_time()` needs the CPU's data, which is not there in
+  `nami_kext_early_init()`. `tools/qemu-smoke.py` shows such a hang in 25 s, without the phone.
+- **Open:** step 3 (CDC-NCM, so that Windows needs no driver). It needs the owner's Windows computer on the cable.

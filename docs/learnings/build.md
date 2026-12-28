@@ -86,3 +86,7 @@ Evidence: SYS-43 (f5b47471): all 17 kexts + NAMI_NO_DRIVERS=1 + full xnu-slot-0 
 ### L21 · 2026-12-28 10:31 · SYS-47/claude · r27-ins03-1 (5F3F5777) · observed
 nami-kext-sdk (tools/mk-nami-kext.py --export-sdk, shipped in releases) holds only the headers of bsd/dev/nami/core, nami_board*.h and kpi-exports.txt. mk-nami-kext.py --sdk DIR then compiles with -nostdinc and only those folders, so every kext stops at the first system header ('stdbool.h' file not found): the SDK alone cannot build a kext. Kernel.framework headers come only from a local kernel build (~/redfin27-build/work/xnu-sdk), which is the default when --sdk is left out.
 Evidence: main d7bcd086: --sdk on an exported SDK fails for tools/tests/sample_kext/nami_sample_kext.c; without --sdk a panel kext compiles and nami-kext-link.py check passes; include_flags_for_tree() in tools/mk-nami-kext.py
+
+### L22 · 2026-12-28 10:31 · SYS-47/claude · r27-ins03-1 (5F3F5777) · observed
+make -C metal test without MESA=1 does not link: metal/tests/compiler_test.cpp calls comp::cacheSealed, which metal/core/compiler_cache.cpp defines only under HAKIOS_METAL_MESA. metal/build.sh runs that suite with MESA=1, so the metal-mesa target does not show it. The transport suites (make -C metal/transport/tests all) do not need Mesa.
+Evidence: main d7bcd086: undefined reference to hakios::metal::comp::cacheSealed at compiler_test.cpp:2052; transport_test 23 tests and e2e 262 tests with 0 failed checks

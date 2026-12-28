@@ -37,3 +37,7 @@ Evidence: r27-usb02-1 (F2870873) flashed 2026-12-24 17:07: klog 'ABL did not set
 ### L9 · 2026-12-24 17:09 · USB-02/claude · r27-usb02-1 (F2870873) · observed
 L6 holds only for kernels without the untouched-controller check in sweet_usb_probe() (before USB-02): with it, a start from the flashed slot has USB Ethernet about 30 s after the reset, so pa27 to-fastboot goes over USB and does not run into the Wi-Fi shutdown stall (tooling L52).
 Evidence: r27-usb02-1 flashed 2026-12-24 17:07, SSH over USB 17:07:49; compare r27-krn16-6 flashed 16:50
+
+### L10 · 2026-12-28 14:33 · SYS-54/claude · r27-sys54-2 (659C515A) · observed
+A DHCP server for the USB computer must not be a UDP socket on port 67: it would have to bind INADDR_ANY to hear broadcasts, and iOS's bootpd needs that port for the personal hotspot. core/nami_dhcp.c is an interface filter on ue0 instead (iflt_attach, PF_INET; the filter frees the mbuf and returns EJUSTRETURN, the answer goes out with ifnet_output_raw from the input thread). It can only be attached after startup rank 260 ('usb'), which makes ue0. Without router (3) and DNS (6) options the computer keeps its own default route.
+Evidence: r27-sys54-2: AF_PACKET client on enx02005e77ee01 got OFFER/ACK 192.168.7.1, NAK for 192.168.1.20; klog NAMI DHCP

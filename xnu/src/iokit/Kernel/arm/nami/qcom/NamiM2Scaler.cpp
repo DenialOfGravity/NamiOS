@@ -47,7 +47,9 @@ void sweet_mdp_wr(uint32_t off, uint32_t v);
 void proc_selfname(char *buf, int size);
 }
 #include "nami_kpi.h"
-#include "nami_qcom_chip.h"
+#include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
+#include "nami_mdss_profile.h"
 #include "nami_qcom_soc.h"
 #include "nami_gpu.h"
 
@@ -226,6 +228,19 @@ static int sweet_m2_mode = 1;           /* 0=off, 1=hw+cpu, 2=cpu-only; bit2(4)=
 static bool sweet_m2_published = false;
 static IOLock *sweet_m2_hw_lock = NULL;
 static bool m2_cdm_was_active = true;
+static const struct nami_mdss_profile *sweet_m2_mdss_prof = NULL;
+static bool sweet_m2_mdss_probed = false;
+
+static const struct nami_mdss_profile *
+sweet_m2_profile(void)
+{
+	if (!__atomic_load_n(&sweet_m2_mdss_probed, __ATOMIC_ACQUIRE)) {
+		const struct nami_mdss_profile *p = nami_mdss_profile_active(NULL);
+		__atomic_store_n(&sweet_m2_mdss_prof, p, __ATOMIC_RELEASE);
+		__atomic_store_n(&sweet_m2_mdss_probed, true, __ATOMIC_RELEASE);
+	}
+	return __atomic_load_n(&sweet_m2_mdss_prof, __ATOMIC_ACQUIRE);
+}
 
 static struct {
 	volatile uint64_t hw_calls;
@@ -604,9 +619,13 @@ m2_hw_run_stripe(uint32_t srcIova, const struct m2_surf_geom *sg,
 	sweet_mdp_wr(v + M2_QS_INIT_UV_H, (uint32_t)(srcYuv ? (initX >> 1) : initX) & 0xffffffu);
 	sweet_mdp_wr(v + M2_QS_INIT_Y_V, (uint32_t)initY & 0xffffffu);
 	sweet_mdp_wr(v + M2_QS_INIT_UV_V, (uint32_t)(srcYuv ? (initY >> 1) : initY) & 0xffffffu);
-	/* SYS-04: 5 across, 3 down puts output pixel 0 on source pixel 0; 4 across (msm's default) lands one pixel right */
-	uint32_t preH = M2_MODE_PRELOAD_H(sweet_m2_mode) ? M2_MODE_PRELOAD_H(sweet_m2_mode) : 5u;
-	sweet_mdp_wr(v + M2_QS_PRELOAD, 0x03000300u | (preH << 16) | preH);     /* UV v, UV h, Y v, Y h */
+	/* SYS-04 / SYS-60: preload from display.mdss profile (5/3 on SM7250/SM7150 QSEED3LITE, 4/4 on SM8150 QSEED3) */
+	const struct nami_mdss_profile *prof = sweet_m2_profile();
+	uint32_t defPreH = (prof != NULL && prof->m2_preload_h != 0) ? prof->m2_preload_h : 5u;
+	uint32_t defPreV = (prof != NULL && prof->m2_preload_v != 0) ? prof->m2_preload_v : 3u;
+	uint32_t preH = M2_MODE_PRELOAD_H(sweet_m2_mode) ? M2_MODE_PRELOAD_H(sweet_m2_mode) : defPreH;
+	uint32_t preV = defPreV & 0xffu;
+	sweet_mdp_wr(v + M2_QS_PRELOAD, (preV << 24) | (preH << 16) | (preV << 8) | preH); /* UV v, UV h, Y v, Y h */
 	sweet_mdp_wr(v + M2_QS_SRC_SIZE, src_sz);
 	sweet_mdp_wr(v + M2_QS_SRC_SIZE_UV, srcYuv ? uv_sz : src_sz);
 	sweet_mdp_wr(v + M2_QS_DST_SIZE, dst_sz);
@@ -2113,7 +2132,8 @@ static void
 sweet_m2scaler_publish_now(void)
 {
 	/* SYS-60: also the nami.display.m2scaler sysctl's way in */
-	if (sweet_m2_published || !nami_qcom_chip_is_sm7250()) {
+	const struct nami_mdss_profile *prof = sweet_m2_profile();
+	if (sweet_m2_published || prof == NULL || prof->scaler_kind == NAMI_MDSS_SCALER_NONE) {
 		return;
 	}
 	if (sweet_m2_hw_lock == NULL) {
@@ -2141,8 +2161,8 @@ sweet_m2scaler_publish_now(void)
 		return;
 	}
 	sweet_m2_published = true;
-	IOLog("SWEET M2: AppleM2ScalerCSCDriver published (mode=%d, VIG1->LM2->PP2->[CDM0]->CTL1->WB2)\n",
-	    sweet_m2_mode);
+	IOLog("SWEET M2: AppleM2ScalerCSCDriver published (profile '%s', scaler %s, mode=%d, VIG1->LM2->PP2->[CDM0]->CTL1->WB2)\n",
+	    prof->name, prof->scaler_kind == NAMI_MDSS_SCALER_QSEED3LITE ? "qseed3lite" : "qseed3", sweet_m2_mode);
 }
 
 extern "C" void
@@ -2165,8 +2185,9 @@ sweet_m2scaler_hw_unlock(void)
 extern "C" void
 sweet_m2scaler_publish(void)
 {
-	if (!nami_qcom_chip_is_sm7250()) {
-		IOLog("SWEET M2: not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
+	const struct nami_mdss_profile *prof = sweet_m2_profile();
+	if (prof == NULL || prof->scaler_kind == NAMI_MDSS_SCALER_NONE) {
+		IOLog("SWEET M2: no matching display.mdss profile (board soc '%s', FDT '%s'): not starting\n",
 		    nami_board_soc(), nami_fdt_compatible());
 		return;
 	}

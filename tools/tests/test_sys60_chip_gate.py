@@ -44,9 +44,13 @@ HARNESS = r"""
 #include <stdint.h>
 #include <stdbool.h>
 #include "nami_qcom_chip.h"
+#include "nami_mdss_profile.h"
+
+extern void nami_qcom_sm7250_profile_init(void);
 
 static const char *board_soc = "";
 const char *nami_board_soc(void) { return board_soc; }
+const char *nami_board_codename(void) { return ""; }
 bool nami_soc_pa(nami_pa_id_t id, uint64_t *pa) { (void)id; *pa = 0x1000; return true; }
 
 static int logs, registered, threads, reads, writes, published;
@@ -91,9 +95,13 @@ static const int sv_video_ops;
 typedef void IOLock;
 static IOLock *sweet_m2_hw_lock;
 static int sweet_m2_mode = 1;
+static const struct nami_mdss_profile *sweet_m2_mdss_prof;
+static bool sweet_m2_mdss_probed;
 #define IOLockAlloc() ((IOLock *)&sweet_m2_mode)
 static void sweet_m2scaler_publish_now(void) { published++; }
 /* display registers and the table the GPU driver flips through */
+static const struct nami_mdss_profile *sweet_mdss_prof;
+static bool sweet_mdss_prof_probed;
 #define MDP_WINDOW 0x200000u
 #define MDP_DMA(n) 0u
 #define MDP_VIG(n) 0u
@@ -133,6 +141,7 @@ static int fb_flip = -1;
 
 int main(int argc, char **argv)
 {
+	nami_qcom_sm7250_profile_init();
 	board_soc = argv[1];
 	if (argc > 2) {
 		static unsigned char blob[4096];
@@ -160,7 +169,9 @@ COMPILED = [
     (QCOM / "nami_icp.c", "sweet_icp_init"),
     (QCOM / "nami_cam.c", "sweet_cam_init"),
     (QCOM / "nami_venus.c", "sweet_venus_init"),
+    (IOQCOM / "NamiM2Scaler.cpp", "sweet_m2_profile"),
     (IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish"),
+    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdss_profile"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_reg"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_rd"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_wr"),
@@ -206,7 +217,9 @@ class ChipGate(unittest.TestCase):
         cls.exe = d / "gate"
         cc = shutil.which("clang") or shutil.which("cc")
         r = subprocess.run(
-            [cc, "-std=gnu11", "-o", str(cls.exe), str(d / "gate.c"), str(CORE / "nami_fdt.c"),
+            [cc, "-std=gnu11", "-o", str(cls.exe), str(d / "gate.c"),
+             str(CORE / "nami_fdt.c"), str(CORE / "nami_profile.c"),
+             str(QCOM / "nami_qcom_sm7250_profile.c"),
              "-I", str(CORE), "-I", str(QCOM), "-I", str(SRC / "pexpert")],
             capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
@@ -287,14 +300,14 @@ class GateComesFirst(unittest.TestCase):
 
     def test_display(self):
         fb = IOQCOM / "NamiFramebuffer.cpp"
-        self.check(IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish_now")
-        self.check(fb, "AppleCLCD::start")
-        self.check(fb, "sweet_scan_set")
-        self.check(fb, "sweet_fb_vsync_irq")
+        self.check(IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish_now", "sweet_m2_profile")
+        self.check(fb, "AppleCLCD::start", "sweet_mdss_profile")
+        self.check(fb, "sweet_scan_set", "sweet_mdss_profile")
+        self.check(fb, "sweet_fb_vsync_irq", "sweet_mdss_profile")
         for name in ("AppleCLCD::blStart", "AppleCLCD::setHz", "AppleCLCD::mdpCmd"):
             self.check(fb, name, "!fHasQcomDpu")
         start = function(fb, "AppleCLCD::start")
-        self.assertIn("fHasQcomDpu = nami_qcom_chip_is_sm7250() &&", start)
+        self.assertIn("fHasQcomDpu = mdssProf != NULL &&", start)
         self.assertEqual(start.count("fHasQcomDpu ="), 1)
         inner = function(fb, "AppleCLCD::presentInner")
         for call in ("presentCPU(rec)", "presentGPU(rec)"):

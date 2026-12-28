@@ -9,6 +9,8 @@
  *     sequences, HWCG table, CP_PROTECT ranges, GMEM/UBWC/OPP/cap parameters.
  *   - domain "pmic.qcom": PM8150 (SID 0) + PM7250B (SID 2) + PM8150L (SID 4/5)
  *     SPMI peripheral map (PON, RTC, SMB5 charger, BCL, ADC5, QG, flash LED).
+ *   - domain "display.mdss": SM7250 DPU 6.1 UBWC (dec 4.0/enc 3.0, HBB 14),
+ *     MDP SMMU stream (0xb40/0x402), and QSEED3LITE scaler parameters (SYS-60).
  *
  * Dual-compiles in monolithic XNU, QcomSM7250Profile.kext, and host tests.
  */
@@ -21,6 +23,7 @@
 #include "../core/nami_profile.h"
 #include "nami_a6xx_profile.h"
 #include "nami_qcom_pmic_profile.h"
+#include "nami_mdss_profile.h"
 
 /* ---- Adreno 620 (SM7250 / lito) hardware tables ---- */
 
@@ -222,6 +225,37 @@ static const struct nami_qcom_pmic_profile sm7250_pmic_profile = {
 	.pdc_pmic_pin      = 1u,
 };
 
+/* ---- Qualcomm SM7250 MDSS / DPU 6.1 display & QSEED3LITE profile (SYS-60) ---- */
+
+static const struct nami_mdss_profile sm7250_mdss_profile = {
+	.name                 = "SM7250 DPU 6.1",
+	.soc                  = "sm7250",
+	.silicon_verified     = true,
+	.dpu_major            = 6u,
+	.dpu_minor            = 1u,
+	.scaler_kind          = NAMI_MDSS_SCALER_QSEED3LITE,
+	.ubwc_dec_version     = 4u,
+	.ubwc_enc_version     = 3u,
+	.ubwc_hbb             = 14u,
+	.ubwc_swizzle         = 6u,
+	.ubwc_macrotile       = 0u,
+	.ubwc_has_ctrl2       = true,
+	.ubwc_static_force    = true,  /* ABL leaves 0x102e (hbb 15, macrotile 1, enc3.0 0) */
+	.reserved0            = 0u,
+	.mdss_ubwc_static     = 0x41eu,
+	.ubwc_ctrl2           = 1u,
+	.ubwc_pred_mode       = 0u,
+	.mdp_smmu_sid         = 0xb40u,
+	.mdp_smmu_mask        = 0x402u,
+	.max_scaler_linewidth = 2560u,
+	.m2_preload_h         = 5u,
+	.m2_preload_v         = 3u,
+	.num_ctls             = 4u,
+	.num_vigs             = 2u,
+	.num_dmas             = 3u,
+	.has_dest_scaler      = true,
+};
+
 /* ---- Profile descriptors (versioned via NAMI_ABI_HEADER) ---- */
 
 static const struct nami_profile_desc sm7250_gpu_chipid_desc = {
@@ -263,6 +297,45 @@ static const struct nami_profile_desc sm7250_pmic_desc = {
 	.data_size        = sizeof(sm7250_pmic_profile),
 };
 
+static const struct nami_profile_desc sm7250_mdss_soc_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_MDSS_PROFILE_DOMAIN,
+	.key              = "sm7250",
+	.owner            = "QcomSM7250Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_MDSS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7250_mdss_profile,
+	.data_size        = sizeof(sm7250_mdss_profile),
+};
+
+static const struct nami_profile_desc sm7250_mdss_compat_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_MDSS_PROFILE_DOMAIN,
+	.key              = "qcom,sm7250",
+	.owner            = "QcomSM7250Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_MDSS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7250_mdss_profile,
+	.data_size        = sizeof(sm7250_mdss_profile),
+};
+
+static const struct nami_profile_desc sm7250_mdss_lito_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_MDSS_PROFILE_DOMAIN,
+	.key              = "qcom,lito",
+	.owner            = "QcomSM7250Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_MDSS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7250_mdss_profile,
+	.data_size        = sizeof(sm7250_mdss_profile),
+};
+
 #ifndef KERNEL
 void nami_qcom_sm7250_profile_init(void);
 void
@@ -274,6 +347,9 @@ nami_qcom_sm7250_profile_init(void)
 	(void)nami_profile_register(&sm7250_gpu_chipid_desc);
 	(void)nami_profile_register(&sm7250_gpu_model_desc);
 	(void)nami_profile_register(&sm7250_pmic_desc);
+	(void)nami_profile_register(&sm7250_mdss_soc_desc);
+	(void)nami_profile_register(&sm7250_mdss_compat_desc);
+	(void)nami_profile_register(&sm7250_mdss_lito_desc);
 }
 #ifdef KERNEL
 NAMI_PROFILE_INIT_ENTRY("qcom-sm7250-profile", nami_qcom_sm7250_profile_init);

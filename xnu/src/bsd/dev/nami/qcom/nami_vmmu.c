@@ -95,8 +95,12 @@ struct vmmu_status {
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_kpi.h"
+#include "nami_fdt.h"
+#include "nami_mdss_profile.h"
 static uint64_t vmu_smmu_pa;
-#define MDP_SMMU_CB     2u
+static int mdp_cb = -1;
+static int vmu_discover_mdp_cb(vm_offset_t smmu_base, uint32_t *smr_idx_out,
+    uint32_t *sid_out, uint32_t *mask_out);
 #define VM_IOVA_LO      0x01000000ULL   /* fixed maps from here (the CP non-pixel range included: CVP test) */
 #define VM_IOVA_HI      0x80000000ULL   /* L1 slots 0-1; slot 2 holds the window (0xa2600000-) */
 #define VM_POOL_LO      0x40000000ULL   /* allocated IOVAs */
@@ -252,10 +256,6 @@ vmu_l1_fix(void)
 static int
 vmu_attach(struct vmmu_attach *a)
 {
-	if (a->cb == MDP_SMMU_CB) {
-		printf("SWEET VMMU: CB%u is reserved for MDP SMMU: refused\n", a->cb);
-		return EBUSY;
-	}
 	if (!vmu_smmu) {
 		if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &vmu_smmu_pa)) {
 			printf("SWEET VMMU: missing apps_smmu board address, skipping\n");
@@ -271,6 +271,14 @@ vmu_attach(struct vmmu_attach *a)
 	vmu_npage = 1u << (((id1 >> 28) & 7) + 1);
 	if (a->cb >= (id1 & 0xff) || (uint64_t)(vmu_npage + a->cb + 1) * vmu_psize > 0x100000) {
 		return EINVAL;
+	}
+	int reserved_mdp_cb = __atomic_load_n(&mdp_cb, __ATOMIC_ACQUIRE);
+	if (reserved_mdp_cb < 0) {
+		reserved_mdp_cb = vmu_discover_mdp_cb(vmu_smmu, NULL, NULL, NULL);
+	}
+	if (reserved_mdp_cb >= 0 && a->cb == (uint32_t)reserved_mdp_cb) {
+		printf("SWEET VMMU: CB%u is reserved for MDP SMMU: refused\n", a->cb);
+		return EBUSY;
 	}
 	if (vmu_nents && (int)a->cb != vmu_cb) {
 		return EBUSY;   /* live mappings in another bank */
@@ -1049,10 +1057,58 @@ mdp_reg(uint64_t off)
 	return (volatile uint32_t *)(mdp_smmu + off);
 }
 
+/*
+ * Dynamically discover the non-secure MDP SMMU context bank from apps_smmu
+ * GR0 SMR/S2CR registers matching the active chip's MDP stream ID (SYS-60).
+ */
+static int
+vmu_discover_mdp_cb(vm_offset_t smmu_base, uint32_t *smr_idx_out,
+    uint32_t *sid_out, uint32_t *mask_out)
+{
+	if (!smmu_base) {
+		return -1;
+	}
+	const struct nami_mdss_profile *prof = nami_mdss_profile_active(NULL);
+	uint32_t sid = 0, mask = 0;
+	if (!nami_mdss_resolve_mdp_stream(prof, &sid, &mask)) {
+		return -1;
+	}
+	uint32_t id0 = *(volatile uint32_t *)(smmu_base + 0x20);
+	uint32_t id1 = *(volatile uint32_t *)(smmu_base + 0x24);
+	uint32_t nsmr = id0 & 0xffu;
+	uint32_t ncb = id1 & 0xffu;
+	if (nsmr > 128u) {
+		nsmr = 128u;
+	}
+	if (nsmr == 0 || ncb == 0) {
+		return -1;
+	}
+	uint32_t smrs[128];
+	uint32_t s2crs[128];
+	for (uint32_t i = 0; i < nsmr; i++) {
+		smrs[i] = *(volatile uint32_t *)(smmu_base + 0x800 + 4ULL * i);
+		s2crs[i] = *(volatile uint32_t *)(smmu_base + 0xc00 + 4ULL * i);
+	}
+	uint32_t smr_idx = 0;
+	int cb = nami_smmu_find_cb_for_stream(smrs, s2crs, nsmr, ncb, sid, mask, &smr_idx);
+	if (cb >= 0) {
+		if (smr_idx_out != NULL) {
+			*smr_idx_out = smr_idx;
+		}
+		if (sid_out != NULL) {
+			*sid_out = sid;
+		}
+		if (mask_out != NULL) {
+			*mask_out = mask;
+		}
+	}
+	return cb;
+}
+
 static inline uint64_t
 mdp_cbp(void)
 {
-	return (uint64_t)mdp_npage * mdp_psize + (uint64_t)MDP_SMMU_CB * mdp_psize;
+	return (uint64_t)mdp_npage * mdp_psize + (uint64_t)(uint32_t)mdp_cb * mdp_psize;
 }
 
 static int
@@ -1083,35 +1139,40 @@ mdp_table(vm_offset_t *va, uint64_t *pa)
 static void
 mdp_tlb_flush_locked(void)
 {
+	if (mdp_cb < 0) {
+		return;
+	}
+	uint32_t cb = (uint32_t)mdp_cb;
 	uint64_t cbp = mdp_cbp();
 	__builtin_arm_dsb(0xb);
 	sweet_mmio_enter("mdpmmu_tlb", vmu_smmu_pa + cbp + 0x610);
-	*mdp_reg(cbp + 0x610) = MDP_SMMU_CB;    /* TLBIASID */
+	*mdp_reg(cbp + 0x610) = cb;             /* TLBIASID */
 	*mdp_reg(cbp + 0x7f0) = 0;              /* TLBSYNC */
 	for (int i = 0; i < 100000 && (*mdp_reg(cbp + 0x7f4) & 1); i++) {
 		__builtin_arm_dsb(0xf);
 	}
 	sweet_mmio_exit();
 	if (*mdp_reg(cbp + 0x7f4) & 1) {
-		printf("SWEET MDPMMU: CB%u TLBSYNC timeout\n", MDP_SMMU_CB);
+		printf("SWEET MDPMMU: CB%u TLBSYNC timeout\n", cb);
 	}
 }
 
 static uint32_t
 mdp_fault_check_locked(void)
 {
-	if (!mdp_smmu) {
+	if (!mdp_smmu || mdp_cb < 0) {
 		return mdp_faults;
 	}
+	uint32_t cb = (uint32_t)mdp_cb;
 	uint64_t cbp = mdp_cbp();
 	uint32_t fsr = *mdp_reg(cbp + 0x58) & 0xc00001feu;
 	uint32_t fsynr0 = *mdp_reg(cbp + 0x68);
 	uint64_t far = (uint64_t)*mdp_reg(cbp + 0x60) | ((uint64_t)*mdp_reg(cbp + 0x64) << 32);
-	uint32_t sid = *mdp_reg(mdp_psize + 0x400 + 4ULL * MDP_SMMU_CB) & 0xffff;
+	uint32_t sid = *mdp_reg(mdp_psize + 0x400 + 4ULL * cb) & 0xffff;
 	if (fsr && (fsr != mdp_last_fsr || far != mdp_last_far)) {
 		mdp_faults++;
 		printf("SWEET MDPMMU: CB%u FAULT #%u FSR 0x%x FAR 0x%llx FSYNR0 0x%x SID 0x%x\n",
-		    MDP_SMMU_CB, mdp_faults, fsr, far, fsynr0, sid);
+		    cb, mdp_faults, fsr, far, fsynr0, sid);
 		*mdp_reg(cbp + 0x58) = fsr;
 	}
 	mdp_last_fsr = fsr;
@@ -1219,16 +1280,26 @@ sweet_mdpmmu_enable(void)
 	uint32_t id1 = *mdp_reg(0x24);
 	mdp_psize = (id1 >> 31) ? 0x10000 : 0x1000;
 	mdp_npage = 1u << (((id1 >> 28) & 7) + 1);
-	if (MDP_SMMU_CB >= (id1 & 0xff) || (uint64_t)(mdp_npage + MDP_SMMU_CB + 1) * mdp_psize > 0x100000) {
+	uint32_t smr_idx = 0, mdp_sid = 0, mdp_mask = 0;
+	int found_cb = vmu_discover_mdp_cb(mdp_smmu, &smr_idx, &mdp_sid, &mdp_mask);
+	if (found_cb < 0) {
+		printf("SWEET MDPMMU: no matching MDP SMMU context bank (soc '%s'): refused\n",
+		    nami_board_soc());
+		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		return ENODEV;
+	}
+	uint32_t cb = (uint32_t)found_cb;
+	if (cb >= (id1 & 0xffu) || (uint64_t)(mdp_npage + cb + 1u) * mdp_psize > 0x100000) {
 		lck_mtx_unlock(&sweet_mdpmmu_lock);
 		return EINVAL;
 	}
-	uint32_t cba2r = *mdp_reg(mdp_psize + 0x800 + 4ULL * MDP_SMMU_CB);
-	uint32_t cbar = *mdp_reg(mdp_psize + 4ULL * MDP_SMMU_CB);
+	__atomic_store_n(&mdp_cb, found_cb, __ATOMIC_RELEASE);
+	uint32_t cba2r = *mdp_reg(mdp_psize + 0x800 + 4ULL * cb);
+	uint32_t cbar = *mdp_reg(mdp_psize + 4ULL * cb);
 	uint64_t cbp = mdp_cbp();
 	uint32_t sctlr = *mdp_reg(cbp);
 	if (!(cba2r & 1)) {
-		printf("SWEET MDPMMU: CB%u CBA2R 0x%x not AArch64: refused\n", MDP_SMMU_CB, cba2r);
+		printf("SWEET MDPMMU: CB%u CBA2R 0x%x not AArch64: refused\n", cb, cba2r);
 		lck_mtx_unlock(&sweet_mdpmmu_lock);
 		return ENOTSUP;
 	}
@@ -1257,7 +1328,7 @@ sweet_mdpmmu_enable(void)
 	}
 	__builtin_arm_dsb(0xb);
 	mdp_old_sctlr = sctlr;
-	uint64_t ttbr0 = mdp_l1.pa | ((uint64_t)MDP_SMMU_CB << 48);
+	uint64_t ttbr0 = mdp_l1.pa | ((uint64_t)cb << 48);
 	sweet_mmio_enter("mdpmmu_en", vmu_smmu_pa + cbp);
 	*mdp_reg(cbp + 0x58) = 0xffffffffu;                     /* clear FSR */
 	*mdp_reg(cbp + 0x20) = (uint32_t)ttbr0;                 /* TTBR0 lo */
@@ -1268,7 +1339,7 @@ sweet_mdpmmu_enable(void)
 	*mdp_reg(cbp + 0x10) = MDP_R_TCR2;
 	*mdp_reg(cbp + 0x38) = MDP_R_MAIR0;
 	*mdp_reg(cbp + 0x3c) = 0;
-	*mdp_reg(cbp + 0x610) = MDP_SMMU_CB;                    /* TLBIASID */
+	*mdp_reg(cbp + 0x610) = cb;                             /* TLBIASID */
 	*mdp_reg(cbp + 0x618) = 0;                              /* TLBIALL */
 	*mdp_reg(cbp + 0x7f0) = 0;                              /* TLBSYNC */
 	for (int i = 0; i < 100000 && (*mdp_reg(cbp + 0x7f4) & 1); i++) {
@@ -1284,8 +1355,8 @@ sweet_mdpmmu_enable(void)
 	sweet_mmio_exit();
 	__atomic_store_n(&mdp_mmu_on, (rb_sctlr & 1) != 0, __ATOMIC_RELEASE);
 	bool on_now = __atomic_load_n(&mdp_mmu_on, __ATOMIC_ACQUIRE);
-	printf("SWEET MDPMMU: CB%u enabled: L1 0x%llx TTBR0 0x%llx TCR 0x%x SCTLR 0x%x->0x%x CBAR 0x%x FSR 0x%x (%s)\n",
-	    MDP_SMMU_CB, mdp_l1.pa, rb_ttbr, rb_tcr, sctlr, rb_sctlr, cbar, rb_fsr, on_now ? "ok" : "FAILED");
+	printf("SWEET MDPMMU: CB%u (SMR%u sid %#x mask %#x) enabled: L1 0x%llx TTBR0 0x%llx TCR 0x%x SCTLR 0x%x->0x%x CBAR 0x%x FSR 0x%x (%s)\n",
+	    cb, smr_idx, mdp_sid, mdp_mask, mdp_l1.pa, rb_ttbr, rb_tcr, sctlr, rb_sctlr, cbar, rb_fsr, on_now ? "ok" : "FAILED");
 	lck_mtx_unlock(&sweet_mdpmmu_lock);
 	return on_now ? 0 : EIO;
 }
@@ -1295,7 +1366,7 @@ int
 sweet_mdpmmu_disable(void)
 {
 	lck_mtx_lock(&sweet_mdpmmu_lock);
-	if (!mdp_mmu_on) {
+	if (!mdp_mmu_on || mdp_cb < 0) {
 		lck_mtx_unlock(&sweet_mdpmmu_lock);
 		return 0;
 	}
@@ -1315,11 +1386,12 @@ sweet_mdpmmu_disable(void)
 			pins[npins++] = p;
 		}
 	}
+	uint32_t cb = (uint32_t)mdp_cb;
 	uint64_t cbp = mdp_cbp();
 	sweet_mmio_enter("mdpmmu_dis", vmu_smmu_pa + cbp);
 	*mdp_reg(cbp) = mdp_old_sctlr ? mdp_old_sctlr : 0xe0u;
 	__builtin_arm_dsb(0xf);
-	*mdp_reg(cbp + 0x610) = MDP_SMMU_CB;
+	*mdp_reg(cbp + 0x610) = cb;
 	*mdp_reg(cbp + 0x7f0) = 0;
 	for (int i = 0; i < 100000 && (*mdp_reg(cbp + 0x7f4) & 1); i++) {
 		__builtin_arm_dsb(0xf);
@@ -1327,7 +1399,7 @@ sweet_mdpmmu_disable(void)
 	uint32_t rb = *mdp_reg(cbp);
 	sweet_mmio_exit();
 	__atomic_store_n(&mdp_mmu_on, false, __ATOMIC_RELEASE);
-	printf("SWEET MDPMMU: CB%u disabled (SCTLR 0x%x)\n", MDP_SMMU_CB, rb);
+	printf("SWEET MDPMMU: CB%u disabled (SCTLR 0x%x)\n", cb, rb);
 	lck_mtx_unlock(&sweet_mdpmmu_lock);
 	for (uint32_t i = 0; i < npins; i++) {
 		nami_kpi_dma_unpin((nami_dma_pin_t)pins[i]);
@@ -1357,10 +1429,10 @@ sweet_mdpmmu_status(void)
 		}
 	}
 	uint32_t flt = mdp_fault_check_locked();
-	uint32_t sctlr = mdp_smmu ? *mdp_reg(mdp_cbp()) : 0;
-	uint32_t fsr = mdp_smmu ? *mdp_reg(mdp_cbp() + 0x58) : 0;
-	printf("SWEET MDPMMU: %s CB%u SCTLR 0x%x FSR 0x%x | slots %u/%u (held %u) tables %u | hits %u misses %u evicts %u faults %u\n",
-	    mdp_mmu_on ? "ON" : "off", MDP_SMMU_CB, sctlr, fsr, used, MDP_SLOTS, held, mdp_tables,
+	uint32_t sctlr = (mdp_smmu && mdp_cb >= 0) ? *mdp_reg(mdp_cbp()) : 0;
+	uint32_t fsr = (mdp_smmu && mdp_cb >= 0) ? *mdp_reg(mdp_cbp() + 0x58) : 0;
+	printf("SWEET MDPMMU: %s CB%d SCTLR 0x%x FSR 0x%x | slots %u/%u (held %u) tables %u | hits %u misses %u evicts %u faults %u\n",
+	    mdp_mmu_on ? "ON" : "off", mdp_cb, sctlr, fsr, used, MDP_SLOTS, held, mdp_tables,
 	    mdp_st_hits, mdp_st_misses, mdp_st_evicts, flt);
 	lck_mtx_unlock(&sweet_mdpmmu_lock);
 }

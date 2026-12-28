@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | USR-18/antigravity |
 | Branch | `task/USR-18` (worktree `~/wt27/USR-18`) |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (cuts the 2–4 min post-boot 50–73% A55 E-core CPU storm and 80–84 °C thermal level 2 throttling caused by stock daemons retrying missing/stubbed Apple hardware, IOKit, Gestalt, or cloud/FairPlay services, improving early-boot responsiveness and battery life) / 3/5 |
@@ -69,3 +69,4 @@ While part of this wall-clock duration is simply Cortex-A55 E-core IPC relative 
 ## Result log
 
 - 2026-12-26: Created from `r27-sys09-2` cold-boot daemon CPU audit (`nsurlsessiond` 71.5 s, `modelcatalogd` 32.9 s, `mobileassetd` 28.4 s, `chronod` 24.0 s, `dasd` 23.1 s, `locationd` 18.8 s, `amsengagementd` 15.4 s, `searchd` 14.8 s, `biomed` 13.6 s driving 50–73% E-core load and 83.3 °C thermal level 2 for 3–4 min post-boot).
+- 2026-12-28 06:27 USR-18/antigravity [r27-krn19-1 (2E8CF566)]: Started USR-18 on task/USR-18 (from main 64bd6c58, phone on r27-krn19-1). Read learnings: userland L1-L83, swfp L1-L9, stability L6-L8, perf L66-L68, power L32-L34. Next: clean cold-boot baseline capture (t=0..360s) on r27-krn19-1 and oslog/klog/stub audit.

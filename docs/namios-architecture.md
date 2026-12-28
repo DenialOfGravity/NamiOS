@@ -83,6 +83,10 @@ The same sources can also be built into one kernel with all drivers, which is wh
   [`core/nami_pmic.h`](../xnu/src/bsd/dev/nami/core/nami_pmic.h). It calls no Qualcomm function, so the same panel or touch kext
   can work on another vendor's SoC once that has a bus driver. Two exceptions need `QcomSoC`: `NamiFPC` (TrustZone) and
   `NamiPMICQcom` (Qualcomm's own power chip).
+- **Sideways,** two chip drivers talk the same way and neither needs the other. The GPU and display drivers use two tables, one
+  per direction: [`core/nami_gpu.h`](../xnu/src/bsd/dev/nami/core/nami_gpu.h) (`nami_gpu_scanout_ops`: present, composite,
+  fences, surfaces) and [`core/nami_display.h`](../xnu/src/bsd/dev/nami/core/nami_display.h) (`nami_display_gpu_ops`: submit gate,
+  surface waits, page flips). Either side asks for the other's table on each use and does without it when it is not there.
 - `qcom/` does not call `periph/` directly either. `tools/check-nami-abi.py` and `tools/layer-audit.py` check all of this.
 
 #### Board config vs. Data-profile kext vs. Logic driver kext (`core/nami_profile`)

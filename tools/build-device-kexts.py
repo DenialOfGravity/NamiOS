@@ -184,6 +184,7 @@ def _normalize_kext_entry(
     out["kpi_abi_version"] = raw_abi
     out["in_tree"] = bool(kd.get("in_tree", True))
     out["generic"] = bool(kd.get("generic", False))
+    out["platform"] = bool(kd.get("platform", False))
     out["depends"] = list(depends)
     out["sources"] = list(sources_raw)
     out["include_dirs"] = list(include_dirs_raw)
@@ -405,6 +406,18 @@ def _check_xnu_sync(
         )
 
 
+def _check_links(kext_defs: list[dict], label: str, *, repo_root: Path) -> None:
+    """SYS-62: no new direct links between kexts and no loops (tools/nami_links.py), from `depends`."""
+    links = _load_mod("nami_links", TOOLS_DIR / "nami_links.py")
+    errors = links.link_errors(
+        {kd["name"]: set(kd.get("depends", [])) for kd in kext_defs},
+        {kd["name"] for kd in kext_defs if kd.get("platform")},
+        links.read_allowed_links(str(repo_root / "tools" / "layer-audit.allow")),
+    )
+    if errors:
+        raise RuntimeError(f"{label}: kext links:\n  " + "\n  ".join(errors))
+
+
 def check_device_kexts_sync(
     device: str,
     *,
@@ -419,6 +432,8 @@ def check_device_kexts_sync(
     pack, kext_defs = resolve_device_kexts(device, repo_root=repo_root, registry=registry)
     names = [kd["name"] for kd in kext_defs]
     declared_sources = {rel for kd in kext_defs for rel in kd["_repo_rel_sources"]}
+
+    _check_links(kext_defs, str(manifest_path), repo_root=repo_root)
 
     if device == "redfin":
         _check_xnu_sync(declared_sources, str(manifest_path), repo_root=repo_root)
@@ -458,6 +473,7 @@ def check_all_devices_kexts_sync(*, repo_root: Path = REPO_ROOT) -> dict:
         for rel in kd["_repo_rel_sources"]
     }
     _check_xnu_sync(in_tree_sources, str(repo_root / "kexts"), repo_root=repo_root)
+    _check_links(list(registry.values()), str(repo_root / "kexts"), repo_root=repo_root)
 
     results = [
         check_device_kexts_sync(dev, repo_root=repo_root, registry=registry)
@@ -680,6 +696,7 @@ def build_device_kexts(
             out_kext,
             xnu_build_dir=xnu_build_dir,
             bundle_meta=(name, version),
+            platform=bool(kd.get("platform")),
             include_dirs=include_dirs,
             defines=extra_defines,
             extra_cflags=extra_cflags,
@@ -749,6 +766,20 @@ def build_device_kexts(
             final_paths,
             base_va=0xFFFFFE0008000000,
         )
+
+    # SYS-62: what each built .kext really imports from the others must match its `depends`.
+    links = _load_mod("nami_links", TOOLS_DIR / "nami_links.py")
+    parsed = [nkl.parse_kext(p) for p in final_paths]
+    exported = nkl.extract_kernel_symbols(kpath)[0].exported if kpath is not None else frozenset()
+    link_errors = links.import_errors(
+        links.peer_imports(parsed, exported),
+        {name: set(kd.get("depends", [])) for name, kd in all_kext_by_name.items()},
+        {k.meta_name for k in parsed if k.meta_flags & nkl.NAMI_KEXT_F_PLATFORM},
+        links.read_allowed_links(str(repo_root / "tools" / "layer-audit.allow")),
+    )
+    if link_errors:
+        raise RuntimeError("kext imports:\n  " + "\n  ".join(link_errors))
+    if link_info is not None:
         for k in link_info["kexts"]:
             secs = k["sections"]
             print(

@@ -3,16 +3,16 @@
 
   tools/layer-audit.py                 summary table and the counts of each check
   tools/layer-audit.py --check         exit 1 if anything is new since tools/layer-audit.allow
-  tools/layer-audit.py --check --source-only    only the checks that need no build (hw, weak)
+  tools/layer-audit.py --check --source-only    only the checks that need no build (hw, weak, link)
   tools/layer-audit.py --check --kexts DIR [--kernel K] [--staged|--base REF]
                                        fast kext-only audit: source hw + .kext Mach-O kpi/prelink
                                        + zero qcom->periph imports (refuses base-kernel changes)
   tools/layer-audit.py --is-kext-only [--staged|--base REF]
                                        exit 0 iff changed xnu/src/ files are 100% external kext sources
-  tools/layer-audit.py --list KIND     every entry of KIND now in the tree (call, kpi, hw)
+  tools/layer-audit.py --list KIND     every entry of KIND now in the tree (call, kpi, hw, link)
   tools/layer-audit.py --prune         drop allow-list entries that are gone (it never adds any)
 
-Four checks:
+Five checks:
   call  general code (core/, osfmk/platform/nami, general iokit/Kernel/arm/nami/, Apple's files) uses a symbol of a
         driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/
   kpi   a driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/ uses an Apple symbol that no config/*.exports file
@@ -22,6 +22,10 @@ Four checks:
   weak  an explicit weak definition in our own source directories (__attribute__((weak)), __weak, #pragma weak,
         .weak_definition): in a kext build nothing can replace it, or it hides the real function (SYS-58).
         weak_import, a reference without a body, is not flagged: the kext linker refuses one that resolves nowhere
+
+  link  a driver kext that depends on, or imports from, a kext that is not a platform kext (`platform = true` in
+        its kext.toml); also dependency loops, and with --kexts an import `depends` does not name or a `depends`
+        entry nothing uses (tools/nami_links.py, SYS-62). Listed links may only be removed, never added
 
 call and kpi read the object files of the newest local xnu build (~/redfin27-build/work/xnu-slot-*, or --slot DIR)
 with llvm-nm, so they describe that build. When its nami sources differ from this checkout, they are refused
@@ -403,6 +407,38 @@ def _load_nami_kext_link():
     return mod
 
 
+def _load_tool(name, filename):
+    mod_name = f'{name}_layer_audit'
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, os.path.join(REPO, 'tools', filename))
+    if spec is None or spec.loader is None:
+        die(f'cannot load tools/{filename}')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def kext_depends(repo_root=None):
+    """({kext: its `depends`}, {platform kexts}) from the kexts/ registry of this checkout."""
+    from pathlib import Path
+    bdk = _load_tool('build_device_kexts', 'build-device-kexts.py')
+    try:
+        registry = bdk.load_kext_registry(Path(repo_root or REPO))
+    except (OSError, RuntimeError, ValueError) as exc:
+        die(f'kext registry: {exc}')
+    return ({n: set(kd['depends']) for n, kd in registry.items()},
+            {n for n, kd in registry.items() if kd.get('platform')})
+
+
+def link_entries(declared, platform):
+    """Allow-list entries for every direct link between kexts, and the loops the allow-list does not cover."""
+    nl = _load_tool('nami_links', 'nami_links.py')
+    links, loops = nl.links_and_loops(declared, platform, nl.read_allowed_links(ALLOW))
+    return {f'link {a} {b}' for a, b in links}, [f"dependency loop: {' -> '.join(x)}" for x in loops]
+
+
 def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, 'rb') as fh:
@@ -613,6 +649,17 @@ def audit_kexts_dir(
                 if sym.name in dep_syms:
                     dep_entries.add(f'deprecated {layer}/{k.meta_name} {sym.name}')
 
+    # 2b. SYS-62: the real imports between the .kext files against their `depends`.
+    nl = _load_tool('nami_links', 'nami_links.py')
+    declared, platform = kext_depends(root)
+    if isinstance(manifest, dict) and isinstance(manifest.get('depends'), dict):
+        declared.update({n: set(v) for n, v in manifest['depends'].items() if isinstance(v, list)})
+    platform |= {k.meta_name for k in parsed if k.meta_flags & nkl.NAMI_KEXT_F_PLATFORM}
+    imports = nl.peer_imports(parsed)
+    link_errors = nl.import_errors(imports, declared, platform, nl.read_allowed_links(ALLOW))
+    link_found = {f'link {a} {b}' for a, to in imports.items() for key_ in to for b in key_.split('|')
+                  if b not in platform and len(key_.split('|')) == 1}
+
     # 3. Full nami-kext-link.py prelink verification when a NAMI_NO_DRIVERS=1 kernel is available
     kpath = kernel_path
     if kpath:
@@ -643,6 +690,8 @@ def audit_kexts_dir(
         'call': call_entries,
         'kpi': kpi_entries,
         'deprecated': dep_entries,
+        'link': link_found,
+        'link_errors': link_errors,
         'kext_count': len(parsed),
         'kernel_checked': kpath,
         'prelink_info': prelink_info,
@@ -671,7 +720,7 @@ def main():
     ap.add_argument('--base', metavar='REF', help='check git diff REF...HEAD for kext-only scope')
     ap.add_argument('--is-kext-only', action='store_true', help='exit 0 iff changed xnu/src/ files are 100%% external kext sources')
     ap.add_argument('--stale-ok', action='store_true')
-    ap.add_argument('--list', choices=('call', 'kpi', 'hw', 'weak', 'deprecated'))
+    ap.add_argument('--list', choices=('call', 'kpi', 'hw', 'weak', 'link', 'deprecated'))
     ap.add_argument('--prune', action='store_true')
     ap.add_argument('--slot', help='build slot directory (default: the newest finished NAMI build)')
     a = ap.parse_args()
@@ -696,6 +745,7 @@ def main():
         return 1
 
     now, build, kext_res = {'hw': hw(), 'weak': weak()}, None, None
+    now['link'], link_errors = link_entries(*kext_depends())
     if a.kexts:
         changed = changed_files_from_git(staged=a.staged, base_ref=a.base) if (a.staged or a.base) else None
         kext_res = audit_kexts_dir(
@@ -707,6 +757,8 @@ def main():
         now['call'] = kext_res['call']
         now['kpi'] = kext_res['kpi']
         now['deprecated'] = kext_res['deprecated']
+        now['link'] |= kext_res['link']
+        link_errors = kext_res['link_errors']
     elif not a.source_only:
         slot, objdir = pick_slot(a.slot)
         lock = lock_slot(slot)
@@ -742,6 +794,9 @@ def main():
         names = {key(e).split()[2] for e in entries}
         print(f'{kind:<5} {len(entries)} uses of {len(names)} names; {len(fresh)} new, {len(gone)} gone from the allow-list')
         new += fresh
+        if kind == 'link' and gone and not a.prune:
+            link_errors = link_errors + [f'{k} is listed in tools/layer-audit.allow but no longer exists: remove the '
+                                         'line (the list may only shrink)' for k in gone]
         if a.prune and gone:
             keep = [x for x in open(ALLOW) if x.startswith('#') or not x.strip() or key(x) not in gone]
             open(ALLOW, 'w').writelines(keep)
@@ -755,13 +810,18 @@ def main():
             print(f"\nkext-prelink error: {kext_res['prelink_error']}")
         else:
             print(f"kexts {kext_res['kext_count']} Mach-O(s) checked (no NAMI_NO_DRIVERS kernel found for prelink)")
+    if link_errors:
+        print('\nkext links (tools/nami_links.py):')
+        print('\n'.join('  ' + e for e in link_errors))
     if new:
         print('\nnew (AGENTS.md "Keep layers separable"):')
         print('\n'.join('  ' + e for e in new))
         print('\ncall: let the driver register a callback in core/. kpi: use an exported function, or go through nami_kpi in\n'
               'core/. hw: put it in devices/<codename>/device.toml. weak: register through an ops table in core/ instead.\n'
               'If it must stay, add the line to\n'
-              'tools/layer-audit.allow with a "# why".')
+              'tools/layer-audit.allow with a "# why". link lines are never added: use an interface in core/.')
+        return 1 if a.check else 0
+    if link_errors:
         return 1 if a.check else 0
     if kext_res is not None and kext_res['prelink_error'] is not None:
         return 1 if a.check else 0

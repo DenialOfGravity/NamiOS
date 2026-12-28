@@ -31,14 +31,18 @@ They apply to `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/n
    driver) is accepted as a zero-filled copy; a longer one or another version is refused. So a new member goes at the end,
    zero means "absent", every reader tests it, and the driver sets everything before registering. Checked by
    [`tools/check-nami-abi.py`](../tools/check-nami-abi.py).
-3. **Only functions kexts may use.** Take what Apple exports (`xnu/src/config/*.exports`; `BSDKernel`, `IOKit`, `Libkern` and
+3. **Kexts talk through `core/`.** The one exception: a kext may call a platform kext (`platform = true`, today `QcomSoC`)
+   directly and one way. No other direct links, no dependency loops, `depends` names every kext it imports from and no
+   other. [`tools/nami_links.py`](../tools/nami_links.py), run by `layer-audit.py` and `build-device-kexts.py`, reads
+   the built `.kext` files; the links that are left from before SYS-62 are listed in `tools/layer-audit.allow`.
+4. **Only functions kexts may use.** Take what Apple exports (`xnu/src/config/*.exports`; `BSDKernel`, `IOKit`, `Libkern` and
    `Mach` before `Private` and `Unsupported`). For anything else there is
    [`core/nami_kpi.h`](../xnu/src/bsd/dev/nami/core/nami_kpi.h). A new `core/` function that kexts call also needs a line in
    [`tools/nami-core.exports`](../tools/nami-core.exports).
-4. **No board facts in code.** Addresses, interrupts and SMMU stream IDs come from `nami_soc_{pa,irq,stream}()` or the live
+5. **No board facts in code.** Addresses, interrupts and SMMU stream IDs come from `nami_soc_{pa,irq,stream}()` or the live
    Linux device tree (`core/nami_fdt.h`). Register offsets inside a block may stay in the driver.
-5. **Missing hardware is normal.** Log one line and do not start. Never panic.
-6. **Apple's files stay as they are.** Driver logic lives in our own files.
+6. **Missing hardware is normal.** Log one line and do not start. Never panic.
+7. **Apple's files stay as they are.** Driver logic lives in our own files.
 
 ### Kernel functions for drivers on any SoC
 

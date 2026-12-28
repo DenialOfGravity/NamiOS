@@ -48,7 +48,7 @@ struct nami_kext_meta {
 	char     magic[8];                       /* "NAMIKEXT" */
 	uint32_t meta_version;                   /* NAMI_KEXT_META_VERSION (1) */
 	uint32_t kpi_abi_version;                /* NAMI_KPI_ABI_VERSION at build time */
-	uint32_t flags;                          /* reserved, 0 */
+	uint32_t flags;                          /* NAMI_KEXT_F_*; host tools only */
 	uint32_t reserved;                       /* 0 */
 	char     name[NAMI_KEXT_NAME_MAX];       /* NUL-terminated kext identifier */
 	char     version[NAMI_KEXT_VERSION_MAX]; /* NUL-terminated version string */
@@ -60,7 +60,12 @@ static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 by
 _Static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 bytes");
 #endif
 
-#define NAMI_KEXT_META(name_str, ver_str) \
+/* A platform kext: the chip layer that other kexts may call directly, one way (SYS-62). `platform = true` in kext.toml. */
+#define NAMI_KEXT_F_PLATFORM        0x1u
+
+#define NAMI_KEXT_META(name_str, ver_str) NAMI_KEXT_META_FLAGS(name_str, ver_str, 0u)
+
+#define NAMI_KEXT_META_FLAGS(name_str, ver_str, kext_flags) \
 	static const struct nami_kext_meta \
 	__NAMI_KEXT_PLACE_IN_SECTION(NAMI_KEXT_META_SEGMENT "," NAMI_KEXT_META_SECTION) \
 	__attribute__((used, aligned(8))) \
@@ -68,7 +73,7 @@ _Static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 b
 		.magic           = { 'N', 'A', 'M', 'I', 'K', 'E', 'X', 'T' }, \
 		.meta_version    = NAMI_KEXT_META_VERSION, \
 		.kpi_abi_version = NAMI_KPI_ABI_VERSION, \
-		.flags           = 0u, \
+		.flags           = (kext_flags), \
 		.reserved        = 0u, \
 		.name            = name_str, \
 		.version         = ver_str, \

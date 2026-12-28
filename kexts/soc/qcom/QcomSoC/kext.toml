@@ -2,7 +2,7 @@
 
 [kext]
 name = "QcomSoC"
-version = "2.0.0"
+version = "2.0.1"
 kpi_abi_version = 2
 category = "soc/qcom"
 status = "verified"
@@ -10,6 +10,7 @@ verified_on = ["redfin", "qemu-virt"]
 in_tree = true
 generic = false
 depends = []
+platform = true                   # other kexts may call it directly, one way (SYS-62)
 description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU)"
 feature = "power, storage and USB"
 sources = [

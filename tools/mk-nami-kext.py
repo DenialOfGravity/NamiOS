@@ -365,6 +365,7 @@ def load_kext_toml(
         "include_dirs": include_dirs,
         "extra_cflags": list(extra_cflags),
         "in_tree": in_tree_flag,
+        "platform": bool(kd.get("platform", False)),
         "manifest": str(mf),
     }
 
@@ -379,6 +380,7 @@ def compile_kext(
     exports_dir: Path | None = None,
     dep_kexts: list[Path] | None = None,
     bundle_meta: tuple[str, str] | None = None,
+    platform: bool = False,
     include_dirs: list[Path] | None = None,
     defines: list[str] | None = None,
     extra_cflags: list[str] | None = None,
@@ -488,7 +490,7 @@ def compile_kext(
             meta_src = tmp / "__nami_bundle_meta.c"
             meta_src.write_text(
                 '#include "nami_kext.h"\n'
-                f'NAMI_KEXT_META("{bname}", "{bver}");\n',
+                f'NAMI_KEXT_META_FLAGS("{bname}", "{bver}", {"NAMI_KEXT_F_PLATFORM" if platform else "0u"});\n',
                 encoding="utf-8",
             )
             compile_sources.insert(0, meta_src)
@@ -606,6 +608,7 @@ def main() -> int:
         in_tree = bool(args.in_tree)
         out_path = args.output
         bmeta = None
+        platform = False
         expected_toml_abi: int | None = None
 
         if args.kext_toml is not None:
@@ -619,6 +622,7 @@ def main() -> int:
                 in_tree = True
             bmeta = (tinfo["name"], tinfo["version"])
             expected_toml_abi = tinfo["kpi_abi_version"]
+            platform = tinfo["platform"]
             if out_path is None:
                 out_path = Path(f"{tinfo['name']}.kext")
         else:
@@ -639,6 +643,7 @@ def main() -> int:
             exports_dir=args.exports_dir,
             dep_kexts=args.dep_kext,
             bundle_meta=bmeta,
+            platform=platform,
             include_dirs=includes,
             defines=args.defines,
             extra_cflags=extra_cflags,

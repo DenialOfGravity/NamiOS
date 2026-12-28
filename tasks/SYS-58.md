@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | blocked |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-58` (worktree `~/wt27/SYS-58`) |
 | Priority | tier 1 of 4 |
@@ -123,3 +123,4 @@ Expected: the first `SWEET SYSSLEEP` line is `external power 0, sleep_on_ac 0: s
 - 2026-12-28 20:25 SYS-58/claude [r27-sys58-1 (E5AA49AD)]: branch 674d28da. verified (driver) on r27-sys58-1 (E5AA49AD, RAM): gpu_evicted/remapped 0/0 on alpha5 -> 12/10 (34/10 under forced purge), same Vision hashes, no GPU faults/panics; cabled assertion held, 0 sleeps in >3 min screen off (alpha5 idle-slept cabled). verified (userland): Photos/Safari/switcher draw right (iOS redraw shots). Left on phone: r27-sys58-1 RAM-booted (undo: reboot to slot r27-sys54-2, or pa27 boot r27-alpha5-1); test binary removed. UNCHECKED, OWNER ACTION: unplug/replug, steps in tasks/SYS-58.md on the branch. Not merged, not pushed.
 - 2026-12-28 20:27 SYS-58/claude [r27-sys60-1 (F3C4511B)]: branch a0e9d5e7: added the missed QcomAudioADSP 2.0.1 bump; all 18 kexts rebuild and verify, 20 host checks pass, merge-check ok against r27-sys58-1. Cable unplug/replug still OWNER ACTION. [no new learnings: version bump only]
 - 2026-12-28 20:50 SYS-58/claude [r27-sys58-3 (E5AA49AD)]: branch ef71535f (code 6d0407d3: cable-ops fix 2526bce4 + task/SYS-60 merged in). r27-sys58-3 (driverless kernel + 18 kexts from 6d0407d3, RAM): first and only cable line 'external power 1', no SM7250 decline, gpu_evicted 12/remapped 10 (35 forced purge), verified (userland) home, swipe/tap, front preview (rear streams, dark scene), HEVC hardware decode, Wi-Fi; 0 panics. merge-check SYS-58 and SYS-60 ok. tools/tests 156 passed, installer/tests 194 passed, C tests ok. USB net stalled once, reattach fixed. UNCHECKED, OWNER ACTION: unplug/replug and boot on battery, tasks/SYS-58.md on the branch. Not merged, not pushed.
+- 2026-12-28 21:17 SYS-58/coord [r27-sys58-3 (E5AA49AD)]: merged: task/SYS-58 (ef71535f) into main as 7a6ef990, with task/SYS-60 step 1; code 6d0407d3. r27-sys58-3 (E5AA49AD, RAM; slot still r27-sys54-2) verified (driver): gpu_evicted 0->12, gpu_remapped 0->10; owner cable tests A (unplug/replug) and B (boot on battery) done 2026-12-28, klog read by coordinator: first line 'external power 0 ... allowed' on battery, sleeps after unplug, held off on replug. 156 tools + 194 installer tests pass. Undo: reboot to slot. Adreno 2.0.1 needs this kernel: release kernel and kexts together.

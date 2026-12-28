@@ -62,3 +62,4 @@ Expose accurate Adreno 620 Metal capability and alignment getters, add HW-native
 ## Result log
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Gaps `G1.8`, `G2.1` [line `HMPluginDevice.m:751` per `#20`], `G3.1`, `G3.2`, `G3.6`, `G5.3`).
+- 2026-12-28 08:14 GPU-53/antigravity [r27-gpu51-1 (5F3F5777)]: Audited caps/formats/MSAA-PrimID paths (read hmetal L41/L47/L49/L70-L77/L84/L94-L109, metal L1, gpu L4, audit doc, Mesa fd6/tu/ir3). Next: implement Pillar 1 caps/alignment overrides.

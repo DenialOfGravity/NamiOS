@@ -295,7 +295,6 @@ rt_fdt_find_i2c(uint64_t *se_pa, uint8_t *i2c_addr)
 {
 	int depth = 0;
 
-	/* (not nami_fdt_find_compatible(n, ...): continued from a node it does not leave that node's parent) */
 	for (nami_fdt_node_t n = nami_fdt_next_node(NAMI_FDT_NODE_INVALID, &depth);
 	    n != NAMI_FDT_NODE_INVALID; n = nami_fdt_next_node(n, &depth)) {
 		if (!nami_fdt_node_enabled(n) || !nami_fdt_node_is_compatible(n, "realtek,rt5514")) {

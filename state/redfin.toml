@@ -578,12 +578,12 @@ files = { "Info.plist" = "8737f502b722742a6a37bce8c512220fabc18add88717f4eb8fae5
 
 [[bundle]]
 path = "/System/Library/Extensions/NamiMetal.bundle"
-source = "phone-kept/GPU-53/NamiMetal.bundle"
-note = "GPU-53, installed 2026-12-28 from its worktree and copied back from the phone (SYS-49): there is no folder in builds/ for it"
+source = "builds/metal-mesa/task_SYS-48-e787e5687c/bench/NamiMetal.bundle"
+note = "v27.3-alpha4's driver (GPU-51, GPU-53, SYS-48), active since 2026-12-28 (SYS-49); the one before it is kept in phone-kept/GPU-53"
 restart = "backboardd"
 CFBundleIdentifier = "org.namios.metal"
 CFBundleVersion = "1"
-files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "d686ddd819897ec52e9ba80f006822ffee125fdec1dcbcabf9011124fcb34ea9", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
+files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "d2fbbcbd805a9908b5191dd24ce613458ac06f8143294a6ef0ec960f3fd7d1c7", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
 
 
 # Symlinks.

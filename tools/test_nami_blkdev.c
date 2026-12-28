@@ -1039,7 +1039,7 @@ test_krn22_gpt_slot_mark_and_powercut(void)
 	}
 
 	/*
-	 * 6. Step 5 FDT androidboot.bootreason parser tests.
+	 * 6. Step 5 FDT androidboot.bootreason, slot_successful & auto-mark eligibility tests.
 	 */
 	char reason[48];
 	assert(nami_blkdev_bootreason_is_bootloader(
@@ -1059,7 +1059,29 @@ test_krn22_gpt_slot_mark_and_powercut(void)
 	assert(nami_blkdev_bootreason_is_bootloader(NULL, reason, sizeof(reason)) == false);
 	assert(reason[0] == '\0');
 
-	printf("  [PASS] KRN-22 GPT slot inspect/mark, ABL quirk, power-cut atomicity & refusals\n");
+	bool known = false;
+	assert(nami_blkdev_bootargs_slot_successful("androidboot.slot_successful=yes", &known) == true && known);
+	assert(nami_blkdev_bootargs_slot_successful("androidboot.slot_successful=no", &known) == false && known);
+	assert(nami_blkdev_bootargs_slot_successful("androidboot.slot_successful=1", &known) == true && known);
+	assert(nami_blkdev_bootargs_slot_successful("androidboot.slot_successful=0", &known) == false && known);
+	assert(nami_blkdev_bootargs_slot_successful("androidboot.slot_suffix=_a", &known) == false && !known);
+
+	const char *ba_slot_unmarked = "androidboot.slot_suffix=_a androidboot.slot_successful=no androidboot.bootreason=reboot";
+	const char *ba_slot_marked   = "androidboot.slot_suffix=_a androidboot.slot_successful=yes androidboot.bootreason=reboot";
+	const char *ba_ram_unmarked  = "androidboot.slot_suffix=_a androidboot.slot_successful=no androidboot.bootreason=reboot,bootloader";
+	const char *ba_no_br         = "androidboot.slot_suffix=_a androidboot.slot_successful=no";
+
+	assert(nami_blkdev_eval_auto_mark(0, true, true, ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_DISABLED);
+	assert(nami_blkdev_eval_auto_mark(1, false, true, ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_READONLY);
+	assert(nami_blkdev_eval_auto_mark(1, true, false, ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_READONLY);
+	assert(nami_blkdev_eval_auto_mark(1, true, true, NULL, reason, sizeof(reason)) == NAMI_SLOT_AUTO_NO_BOOTREASON);
+	assert(nami_blkdev_eval_auto_mark(1, true, true, ba_no_br, reason, sizeof(reason)) == NAMI_SLOT_AUTO_NO_BOOTREASON);
+	assert(nami_blkdev_eval_auto_mark(1, true, true, ba_ram_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_RAM_BOOT);
+	assert(nami_blkdev_eval_auto_mark(1, true, true, ba_slot_marked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL);
+	assert(nami_blkdev_eval_auto_mark(1, true, true, ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_ARM);
+	assert(strcmp(reason, "reboot") == 0);
+
+	printf("  [PASS] KRN-22 GPT slot inspect/mark, ABL quirk, power-cut atomicity & auto-mark rules\n");
 }
 
 int

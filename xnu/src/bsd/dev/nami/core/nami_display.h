@@ -115,6 +115,8 @@ int      nami_display_register(const struct nami_display_ops *ops);
 void     nami_display_logical_size(uint32_t *w, uint32_t *h);
 void     nami_display_pace_trace_touch(int finger, bool down, bool was, uint64_t now);
 void     nami_display_touch_trace_event(uint64_t irq, uint64_t hid);
+void     nami_display_notify_frame_presented(void);
+uint64_t nami_display_frame_count(void);
 
 int      nami_display_caps_register(const struct nami_display_caps *caps);
 bool     nami_display_caps_get(struct nami_display_caps *out);

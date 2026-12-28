@@ -771,6 +771,23 @@ def flash_device(
     if fr.returncode != 0:
         raise InstallerError(f"Failed flashing boot.img to {boot_part}: {fr.stderr.decode(errors='replace')}")
 
+    # KRN-22 Option A: reset slot tries & clear slot-successful via TWRP bootctl HAL if available
+    slot_num = 1 if slot == "_b" else 0
+    bc = runner(
+        [
+            adb,
+            *serial_args,
+            "shell",
+            f"if command -v bootctl >/dev/null 2>&1; then bootctl set-active-boot-slot {slot_num} && echo BOOTCTL_OK; fi",
+        ],
+        30,
+    )
+    bootctl_reset = bc.returncode == 0 and b"BOOTCTL_OK" in bc.stdout
+    if bootctl_reset:
+        log(f"Reset active slot {slot} (slot {slot_num}) tries via TWRP bootctl.")
+    else:
+        log(f"Note: TWRP bootctl slot reset unavailable or skipped for slot {slot}.")
+
     log("Flashing complete! Rebooting Pixel 5 into iOS 27.3...")
     runner([adb, *serial_args, "reboot"], 30)
     return {
@@ -778,6 +795,7 @@ def flash_device(
         "method": "twrp-stream",
         "partition": partition_name,
         "boot_partition": boot_part,
+        "slot_reset": slot.lstrip("_") if bootctl_reset else None,
         "written_slices": written_slices,
         "total_slices": total_slices,
         "boot_sha256": boot_sha,

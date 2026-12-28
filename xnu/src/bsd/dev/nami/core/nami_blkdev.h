@@ -236,6 +236,26 @@ bool     nami_blkdev_bootreason_is_bootloader(const char *fdt_bootargs,
              char *reason_out, size_t reason_cap);
 
 /*
+ * KRN-22 (Step 5): Parse androidboot.slot_successful=yes|no|1|0 from ABL's FDT
+ * /chosen/bootargs. Sets *known_out = true when present; returns true iff yes/1.
+ */
+bool     nami_blkdev_bootargs_slot_successful(const char *fdt_bootargs, bool *known_out);
+
+/* KRN-22 (Step 5): Fail-closed auto-mark eligibility decision. */
+enum nami_slot_auto_decision {
+	NAMI_SLOT_AUTO_ARM                = 0, /* Real flashed slot boot, unmarked: wait for frame + delay */
+	NAMI_SLOT_AUTO_DISABLED           = 1, /* nami.storage.slot_mark == 0 */
+	NAMI_SLOT_AUTO_READONLY           = 2, /* Root read-only or backend has no write_gpt_block */
+	NAMI_SLOT_AUTO_NO_BOOTREASON      = 3, /* Missing FDT /chosen/bootargs or androidboot.bootreason */
+	NAMI_SLOT_AUTO_RAM_BOOT           = 4, /* Bootloader/fastboot RAM boot (bootreason has bootloader/fastboot) */
+	NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL = 5, /* ABL already reported androidboot.slot_successful=yes */
+};
+
+enum nami_slot_auto_decision
+         nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_gpt,
+             const char *fdt_bootargs, char *reason_out, size_t reason_cap);
+
+/*
  * Check a device-absolute native-block write against:
  *   1. Hard partition bounds (ALWAYS enforced, regardless of guard_mode).
  *   2. Inner volume + reserved-tail guard (controlled by guard_mode: 0 off, 1 log, 2 enforce).

@@ -31,6 +31,7 @@
 #include "nami_log.h"
 #include "nami_kpi.h"
 #include "nami_fdt.h"
+#include "nami_display.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -285,6 +286,85 @@ nami_blkdev_bootreason_is_bootloader(const char *fdt_bootargs,
 		}
 	}
 	return false;
+}
+
+bool
+nami_blkdev_bootargs_slot_successful(const char *fdt_bootargs, bool *known_out)
+{
+	if (known_out != NULL) {
+		*known_out = false;
+	}
+	if (fdt_bootargs == NULL) {
+		return false;
+	}
+	const char *key = "androidboot.slot_successful=";
+	size_t key_len = strlen(key);
+	const char *p = fdt_bootargs;
+	bool result = false;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		const char *tok = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t') {
+			p++;
+		}
+		size_t tok_len = (size_t)(p - tok);
+		if (tok_len > key_len && memcmp(tok, key, key_len) == 0) {
+			const char *val = tok + key_len;
+			size_t vlen = tok_len - key_len;
+			if ((vlen == 3u && memcmp(val, "yes", 3u) == 0) ||
+			    (vlen == 1u && val[0] == '1')) {
+				if (known_out != NULL) {
+					*known_out = true;
+				}
+				result = true;
+			} else if ((vlen == 2u && memcmp(val, "no", 2u) == 0) ||
+			    (vlen == 1u && val[0] == '0')) {
+				if (known_out != NULL) {
+					*known_out = true;
+				}
+				result = false;
+			}
+		}
+	}
+	return result;
+}
+
+enum nami_slot_auto_decision
+nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_gpt,
+    const char *fdt_bootargs, char *reason_out, size_t reason_cap)
+{
+	char br[64];
+	bool is_ram = nami_blkdev_bootreason_is_bootloader(fdt_bootargs, br, sizeof(br));
+	if (reason_out != NULL && reason_cap > 0) {
+		size_t n = strlen(br);
+		if (n >= reason_cap) {
+			n = reason_cap - 1u;
+		}
+		memcpy(reason_out, br, n);
+		reason_out[n] = '\0';
+	}
+	if (slot_mark_enabled == 0) {
+		return NAMI_SLOT_AUTO_DISABLED;
+	}
+	if (!writable || !has_write_gpt) {
+		return NAMI_SLOT_AUTO_READONLY;
+	}
+	if (fdt_bootargs == NULL || br[0] == '\0') {
+		return NAMI_SLOT_AUTO_NO_BOOTREASON;
+	}
+	if (is_ram) {
+		return NAMI_SLOT_AUTO_RAM_BOOT;
+	}
+	bool succ_known = false;
+	if (nami_blkdev_bootargs_slot_successful(fdt_bootargs, &succ_known) && succ_known) {
+		return NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL;
+	}
+	return NAMI_SLOT_AUTO_ARM;
 }
 
 int
@@ -1216,12 +1296,19 @@ SYSCTL_PROC(_nami_storage, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
     0, 0, sysctl_nami_storage_info, "A", "Active NamiOS root block device geometry and status");
 
 /*
- * KRN-22: Narrow GPT boot-slot inspection & marking (OFF by default!).
- *   nami.storage.slot_mark     (RW int, root-only, default 0): 0 = OFF (refuse writes), 1 = armed
- *   nami.storage.slot_info     (RD str): read-only live GPT + FDT bootreason inspection
- *   nami.storage.slot_mark_now (RW int, root-only): 2 = read-only dry-run; 1 = write (requires slot_mark==1)
+ * KRN-22: Narrow GPT boot-slot inspection & post-boot auto-marking (Step 5).
+ *   nami.storage.slot_mark         (RW int, root-only, default 1; boot-arg nami_slot_mark=0|1):
+ *       0 = OFF (refuse all GPT writes & auto-mark), 1 = enabled (default; auto-marks ONLY
+ *       non-RAM flashed slot boots with androidboot.slot_successful=no, after first frame + delay)
+ *   nami.storage.slot_mark_delay_s (RW int, root-only, default 60; boot-arg nami_slot_mark_delay):
+ *       seconds of stable uptime required after the first presented display frame (5..600)
+ *   nami.storage.slot_info         (RD str): read-only live GPT + FDT bootreason + auto-mark status
+ *   nami.storage.slot_mark_now     (RW int, root-only): 2 = read-only dry-run; 1 = write (requires slot_mark==1)
  */
-static int nami_storage_slot_mark; /* 0 = OFF (default); boot-arg nami_slot_mark */
+static int nami_storage_slot_mark = 1; /* 1 = enabled (fail-closed on RAM boots); nami_slot_mark=0 disables */
+static uint32_t nami_storage_slot_mark_delay_s = 60u;
+static int nami_slot_auto_chan;
+static char nami_slot_auto_state[96] = "init";
 
 static void
 nami_blkdev_format_slot_info(char *buf, size_t cap, const struct nami_gpt_slot_status *st,
@@ -1229,13 +1316,14 @@ nami_blkdev_format_slot_info(char *buf, size_t cap, const struct nami_gpt_slot_s
 {
 	uint64_t a = st->boot_a_attrs, b = st->boot_b_attrs;
 	snprintf(buf, cap,
-	    "mark=%d err=%d(%s) lun=%u bs=%u nent=%u pri_ok=%d bak_ok=%d match=%d "
+	    "mark=%d delay=%us auto=%s err=%d(%s) lun=%u bs=%u nent=%u pri_ok=%d bak_ok=%d match=%d "
 	    "pri_crc=0x%08x bak_crc=0x%08x ent_crc=0x%08x bak_ent=%llu(raw=%llu) "
 	    "active=%c(n=%u) "
 	    "boot_a=%s(0x%04llx:p%llu,a%llu,t%llu,s%llu,u%llu) "
 	    "boot_b=%s(0x%04llx:p%llu,a%llu,t%llu,s%llu,u%llu) "
-	    "bootreason=%s ram_boot=%d",
-	    nami_storage_slot_mark, inspect_err,
+	    "bootreason=%s ram_boot=%d frames=%llu",
+	    nami_storage_slot_mark, nami_storage_slot_mark_delay_s, nami_slot_auto_state,
+	    inspect_err,
 	    st->err_reason[0] ? st->err_reason : "ok",
 	    nb.info.lun, st->block_size, st->nent,
 	    st->pri_valid ? 1 : 0, st->bak_valid ? 1 : 0, st->tables_match ? 1 : 0,
@@ -1255,24 +1343,28 @@ nami_blkdev_format_slot_info(char *buf, size_t cap, const struct nami_gpt_slot_s
 	    (unsigned long long)((b & NAMI_GPT_ATTR_SUCCESSFUL) ? 1u : 0u),
 	    (unsigned long long)((b & NAMI_GPT_ATTR_UNBOOTABLE) ? 1u : 0u),
 	    (bootreason != NULL && bootreason[0] != '\0') ? bootreason : "unknown",
-	    is_ram_boot ? 1 : 0);
+	    is_ram_boot ? 1 : 0,
+	    (unsigned long long)nami_display_frame_count());
+}
+
+static const char *
+nami_blkdev_fdt_bootargs(void)
+{
+	if (!nami_fdt_available()) {
+		return NULL;
+	}
+	nami_fdt_node_t chosen = nami_fdt_find_path("/chosen");
+	if (chosen < 0) {
+		return NULL;
+	}
+	return nami_fdt_get_string(chosen, "bootargs");
 }
 
 static bool
 nami_blkdev_query_fdt_bootreason(char *reason_out, size_t reason_cap)
 {
-	if (reason_out != NULL && reason_cap > 0) {
-		reason_out[0] = '\0';
-	}
-	if (!nami_fdt_available()) {
-		return false;
-	}
-	nami_fdt_node_t chosen = nami_fdt_find_path("/chosen");
-	if (chosen < 0) {
-		return false;
-	}
-	const char *ba = nami_fdt_get_string(chosen, "bootargs");
-	return nami_blkdev_bootreason_is_bootloader(ba, reason_out, reason_cap);
+	return nami_blkdev_bootreason_is_bootloader(nami_blkdev_fdt_bootargs(),
+	    reason_out, reason_cap);
 }
 
 static int
@@ -1326,7 +1418,30 @@ sysctl_nami_storage_slot_mark SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_storage, OID_AUTO, slot_mark, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nami_storage_slot_mark, "I",
-    "KRN-22: GPT boot-slot mark enable: 0 off (default), 1 enabled");
+    "KRN-22: GPT boot-slot mark enable: 0 off, 1 enabled (default; auto-marks slot boots only)");
+
+static int
+sysctl_nami_storage_slot_mark_delay SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, changed = 0;
+	int error = nami_kpi_sysctl_io_number(req, (int)nami_storage_slot_mark_delay_s,
+	    sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	if (proc_suser(req->p) != 0) {
+		return EPERM;
+	}
+	if (value < 5 || value > 600) {
+		return EINVAL;
+	}
+	nami_storage_slot_mark_delay_s = (uint32_t)value;
+	return 0;
+}
+SYSCTL_PROC(_nami_storage, OID_AUTO, slot_mark_delay_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_storage_slot_mark_delay, "I",
+    "KRN-22: seconds after first presented display frame before auto-marking boot slot successful");
 
 static int
 sysctl_nami_storage_slot_info SYSCTL_HANDLER_ARGS
@@ -1384,6 +1499,113 @@ sysctl_nami_storage_slot_mark_now SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_storage, OID_AUTO, slot_mark_now, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nami_storage_slot_mark_now, "I",
     "KRN-22: write 2 = read-only dry-run; write 1 = mark active boot slot successful (requires slot_mark=1)");
+
+/*
+ * KRN-22 Step 5: One-shot post-boot stability worker.
+ * Marks the active boot slot successful ONLY on real flashed slot boots (never on
+ * fastboot RAM boots or missing FDT bootreason), and ONLY after iOS has presented
+ * at least one display frame and stayed up cleanly for `nami_storage_slot_mark_delay_s`
+ * seconds (default 60 s).
+ */
+static void
+nami_blk_slot_auto_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	thread_set_thread_name(current_thread(), "nami_slot_mark");
+	const char *fdt_ba = nami_blkdev_fdt_bootargs();
+	char reason[64];
+	enum nami_slot_auto_decision dec = nami_blkdev_eval_auto_mark(
+	    nami_storage_slot_mark, nb.part.writable,
+	    nb.ops != NULL && nb.ops->write_gpt_block != NULL,
+	    fdt_ba, reason, sizeof(reason));
+
+	switch (dec) {
+	case NAMI_SLOT_AUTO_DISABLED:
+		strlcpy(nami_slot_auto_state, "skipped:disabled", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (nami.storage.slot_mark=0)\n");
+		return;
+	case NAMI_SLOT_AUTO_READONLY:
+		strlcpy(nami_slot_auto_state, "skipped:readonly", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (storage read-only or no GPT writer)\n");
+		return;
+	case NAMI_SLOT_AUTO_NO_BOOTREASON:
+		strlcpy(nami_slot_auto_state, "skipped:no-bootreason", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (no FDT androidboot.bootreason; fail-closed)\n");
+		return;
+	case NAMI_SLOT_AUTO_RAM_BOOT:
+		snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+		    "skipped:ram-boot(%s)", reason);
+		printf("NAMI GPT: auto-mark skipped (RAM/bootloader boot: androidboot.bootreason=%s)\n",
+		    reason);
+		return;
+	case NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL:
+		strlcpy(nami_slot_auto_state, "skipped:already-successful", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (ABL already reported androidboot.slot_successful=yes)\n");
+		return;
+	case NAMI_SLOT_AUTO_ARM:
+		break;
+	}
+
+	snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+	    "waiting-frame(br=%s)", reason);
+	printf("NAMI GPT: auto-mark armed (bootreason=%s; waiting for first frame + %u s)\n",
+	    reason, nami_storage_slot_mark_delay_s);
+
+	/* Phase 1: wait for first presented iOS display frame. */
+	while (nami_display_frame_count() == 0) {
+		if (nami_storage_slot_mark == 0) {
+			strlcpy(nami_slot_auto_state, "cancelled:disabled", sizeof(nami_slot_auto_state));
+			printf("NAMI GPT: auto-mark cancelled while waiting for first frame (slot_mark=0)\n");
+			return;
+		}
+		(void)tsleep(&nami_slot_auto_chan, PZERO, "namislotf", hz);
+	}
+
+	uint64_t t_frame_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t_frame_ns);
+	uint32_t delay_s = nami_storage_slot_mark_delay_s;
+	snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+	    "waiting-stable(%us)", delay_s);
+	printf("NAMI GPT: first frame seen at %llu.%03llu s (frames=%llu); waiting %u s before marking\n",
+	    (unsigned long long)(t_frame_ns / NSEC_PER_SEC),
+	    (unsigned long long)((t_frame_ns % NSEC_PER_SEC) / NSEC_PER_MSEC),
+	    (unsigned long long)nami_display_frame_count(), delay_s);
+
+	/* Phase 2: wait for stable post-first-frame uptime. */
+	for (;;) {
+		if (nami_storage_slot_mark == 0) {
+			strlcpy(nami_slot_auto_state, "cancelled:disabled", sizeof(nami_slot_auto_state));
+			printf("NAMI GPT: auto-mark cancelled during stability window (slot_mark=0)\n");
+			return;
+		}
+		uint64_t now_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		uint64_t need_ns = (uint64_t)nami_storage_slot_mark_delay_s * NSEC_PER_SEC;
+		if (now_ns >= t_frame_ns && (now_ns - t_frame_ns) >= need_ns) {
+			break;
+		}
+		(void)tsleep(&nami_slot_auto_chan, PZERO, "namislots", hz);
+	}
+
+	/* Phase 3: one-shot mark active boot slot successful. */
+	struct nami_gpt_slot_status st;
+	int err = nami_blkdev_run_slot_op(true, false, &st);
+	if (err == 0) {
+		snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+		    st.already_marked ? "done:already-marked(boot_%c)" : "done:marked(boot_%c)",
+		    st.active_slot ? st.active_slot : '?');
+		printf("NAMI GPT: auto-marked slot boot_%c: attrs 0x%016llx -> 0x%016llx "
+		    "(already=%d bak=%d pri=%d ent_crc=0x%08x pri_crc=0x%08x bak_crc=0x%08x)\n",
+		    st.active_slot ? st.active_slot : '?',
+		    (unsigned long long)st.old_attrs, (unsigned long long)st.new_attrs,
+		    st.already_marked ? 1 : 0, st.wrote_backup ? 1 : 0, st.wrote_primary ? 1 : 0,
+		    st.new_ent_crc, st.new_pri_hdr_crc, st.new_bak_hdr_crc);
+	} else {
+		snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+		    "failed:err=%d", err);
+		printf("NAMI GPT: auto-mark FAILED (err=%d: %s)\n",
+		    err, st.err_reason[0] ? st.err_reason : "unknown");
+	}
+}
 
 static void
 nami_blkdev_log_guard_violation(uint64_t lba, uint32_t count, enum nami_blkdev_writer who,
@@ -2307,9 +2529,14 @@ nami_blkdev_attach_root(const char *rd_name)
 		    (unsigned long long)nami_blkdev_tail_blocks(nb.part.block_size));
 
 		{
-			uint32_t sm = 0;
-			if (PE_parse_boot_argn("nami_slot_mark", &sm, sizeof(sm)) && sm == 1u) {
-				nami_storage_slot_mark = 1;
+			uint32_t sm = 1u;
+			if (PE_parse_boot_argn("nami_slot_mark", &sm, sizeof(sm))) {
+				nami_storage_slot_mark = (sm != 0) ? 1 : 0;
+			}
+			uint32_t delay_arg = 0;
+			if (PE_parse_boot_argn("nami_slot_mark_delay", &delay_arg, sizeof(delay_arg)) &&
+			    delay_arg >= 5u && delay_arg <= 600u) {
+				nami_storage_slot_mark_delay_s = delay_arg;
 			}
 			struct nami_gpt_slot_status st;
 			int serr = nami_blkdev_run_slot_op(false, true, &st);
@@ -2318,6 +2545,11 @@ nami_blkdev_attach_root(const char *rd_name)
 			char info_line[512];
 			nami_blkdev_format_slot_info(info_line, sizeof(info_line), &st, serr, reason, is_ram);
 			printf("NAMI GPT: %s\n", info_line);
+
+			thread_t slot_th;
+			if (kernel_thread_start(nami_blk_slot_auto_thread, NULL, &slot_th) == KERN_SUCCESS) {
+				thread_deallocate(slot_th);
+			}
 		}
 
 		nami_blk_log_start();

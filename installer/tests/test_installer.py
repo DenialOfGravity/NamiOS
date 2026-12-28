@@ -564,6 +564,9 @@ def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
     # Dry-run flash-full works from twrp_zip alone (without keeping a 36 GiB raw rootfs.apfs.img)
     twrp_zip = tmp_path / "test-twrp.zip"
     build_twrp_zip(boot, rootfs, twrp_zip, partition_name="userdata", chunk_mib=1, log=lambda _: None)
+    with zipfile.ZipFile(twrp_zip, "r") as zf:
+        ub = zf.read("META-INF/com/google/android/update-binary").decode("utf-8")
+        assert 'bootctl set-active-boot-slot "$SLOT_NUM"' in ub
     r2b = flash_device(
         mode="flash-full",
         boot_img=boot,

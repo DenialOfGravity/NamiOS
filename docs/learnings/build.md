@@ -108,3 +108,7 @@ Evidence: Pyodide 314.0.8 in node, v27.3-alpha4 kernel + 17 kexts: mkpayload 1.1
 ### L26 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
 The disk images of an iOS 27.3 IPSW (*.dmg.aea, AEA1 profile 1) carry their key wrapped in their own header: field com.apple.wkms.fcs-response holds enc-request and wrapped-key (HPKE base mode, DHKEM P-256, HKDF-SHA-256, AES-256-GCM, empty info and aad), and com.apple.wkms.fcs-key-url names the PKCS #8 private key that Apple serves to anyone, by a redirect to cdn-apple.com. The members lie uncompressed in the ZIP, so they can be decrypted in place without unpacking the IPSW first.
 Evidence: installer/aea.py, tools/namitool (task/INS-06 0487b33a): same DMG bytes as the ipsw tool for both 24C69 IPSWs
+
+### L27 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · inferred
+Apple's system image has 5,277 groups of hard links (26,733 names; the largest group has 6,208). An rsync without -H, as in the installer before INS-06 and tools/mkios27root-wsl.sh, turns them into separate copies, so images built that way have only 132 groups. bsd/miscfs/apfs reads and writes sibling records, so links can stay links; no image with all of them has started on the phone yet.
+Evidence: comparison of old and new trees, tasks/INS-06.md result log; apfs_fsw.c sib_put/sib_del

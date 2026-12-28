@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | SYS-55/gemini-4-neon |
 | Branch | `task/SYS-55` |
 | Priority | tier 2 of 4 |
@@ -104,3 +104,4 @@ After `SYS-50`–`SYS-53` and `INS-04`, NamiOS's base kernel and installer are n
 
 ## Result log
 - 2026-12-28 18:09 SYS-55/gemini-4-neon [r27-sys55-1 (2745FDFC)]: task/SYS-55 (7202181f) ready for coordinator review/merge (not merged). Implemented all 4 SYS-55 parts (generic tb24 mul/umulh+shift, nami_fuelgauge_ops in NamiPMICQcom.kext, nami_surface_mod_ops in QcomDisplayMDSS, PE/mkadt/poster-shim/android_misc BCB) + all 21 multi-SoC portability audit items (#1-#21). Host-only: tools/tests 136/136 OK (incl. 18 redfin kexts + standalone SDK with -DNAMI_KPI_ABI_V1_COMPAT=0), installer/tests 170/170 OK, layer-audit monolithic & --kexts 0 violations / 0 allow-list, check-nami-abi PASS (51/51 structs, 18 kexts 0 deprecated), build-device-kexts --all-devices --check-sync OK, xnu-diff-audit PASS, sweet_poster_shim cross-compile OK; QEMU virt EL1 (2.59s), EL2 cortex-a76 (3.18s), EL2 cpu=max hw_pac=1 (3.64s) all PASS with NAMI TB24 mode=2 62.5->24 MHz and 0 panics. Verified (userland) on Pixel 5 RAM boot r27-sys55-1 (NAMI_NO_DRIVERS=1 + 18/18 drop-in kexts + SYS-55 shim, pa27 merge-check SYS-55 OK): NAMI TB24 mode=1 (hw.tbfrequency=24000000), live NamiBattery+AppleSmartBatteryPack via NamiPMICQcom.kext (4445mV/31.3C/100%/817 cycles), UBWC display scanout (nami.display.ubwc_disp=1, qcom_ubwc, visual shot + UBWC-off --panel check clean, restored to 1), ab_backend=qcom_gpt fail-closed on ram-boot, Wi-Fi en0 up, 16218 klog lines 0 panics / 0 CRASH. Learnings read: kernel L14/L19/L32, boot L8, build L9/L11/L14/L20/L21, display L3, perf L11/L35/L46/L47, power L5/L6/L8/L13/L15/L32/L33, storage L1/L2, tooling L72-L80. Left Pixel 5 running RAM-booted r27-sys55-1 with UBWC scanout on; zero userland modifications made.
+- 2026-12-28 18:11 coordinator/antigravity [r27-sys55-1 (2745FDFC)]: merged: task/SYS-55 (7202181f) into main; Pixel 5 r27-sys55-1 verified (userland), QEMU EL1/EL2/hw_pac=1 pass, 136/136 tools/tests + 170/170 installer/tests, 0 layer-audit violations/allow-list

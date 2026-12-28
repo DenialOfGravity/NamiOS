@@ -91,6 +91,7 @@ Evidence: main d7bcd086: --sdk on an exported SDK fails for tools/tests/sample_k
 ### L22 · 2026-12-28 10:31 · SYS-47/claude · r27-ins03-1 (5F3F5777) · observed
 make -C metal test without MESA=1 does not link: metal/tests/compiler_test.cpp calls comp::cacheSealed, which metal/core/compiler_cache.cpp defines only under HAKIOS_METAL_MESA. metal/build.sh runs that suite with MESA=1, so the metal-mesa target does not show it. The transport suites (make -C metal/transport/tests all) do not need Mesa.
 Evidence: main d7bcd086: undefined reference to hakios::metal::comp::cacheSealed at compiler_test.cpp:2052; transport_test 23 tests and e2e 262 tests with 0 failed checks
+- CONTRADICTED 2026-12-28 10:52 by SYS-48/claude on r27-ins03-1 (5F3F5777): since SYS-48 cacheSealed is defined outside the HAKIOS_METAL_MESA guard; make -C metal test links and passes (530 tests)
 
 ### L23 · 2026-12-28 10:52 · SYS-48/claude · r27-ins03-1 (5F3F5777) · observed
 The XNU headers a kernel build installs in work/xnu-sdk are not all redistributable, so the kext SDK takes only Kernel.framework from there: usr/include/TargetConditionals.h is copied from Apple's macOS SDK (xnu.sh step_xnu-sdk), and EXTERNAL_HEADERS/corecrypto is under Apple's Internal Use License. A kext needs neither: Kernel.framework, the top level of EXTERNAL_HEADERS and an own TargetConditionals.h compile C and IOKit C++ kexts byte-identically; only headers that include corecrypto (libkern/crypto/*, sys/cprotect.h) are lost.

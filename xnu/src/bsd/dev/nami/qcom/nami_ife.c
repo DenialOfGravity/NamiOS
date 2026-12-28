@@ -297,8 +297,8 @@ ife_lookup_hw(uint32_t hw_ver)
 
 #define WM_FULL_Y               3u
 #define WM_FULL_C               4u
-#define WM_PACKER_PLAIN8        0xeu    /* PLAIN_8 (Y plane) */
-#define WM_PACKER_PLAIN8_SWAP   0xfu    /* PLAIN_8_ODD_EVEN (CbCr = NV12) */
+#define WM_PACKER_PLAIN8        0xeu    /* PLAIN_8 (Y plane and NV12 CbCr plane) */
+#define WM_PACKER_PLAIN8_SWAP   0xfu    /* PLAIN_8_ODD_EVEN (NV21 CrCb plane) */
 #define BUS_IRQ1_WM3_DONE       (1u << WM_FULL_Y)
 #define BUS_IRQ1_WM4_DONE       (1u << WM_FULL_C)
 
@@ -678,18 +678,23 @@ static void
 ife0_write_bls(uint32_t black10)
 {
 	/*
-	 * IFE0 internal pipeline is 14-bit (RAW10 << 4). Subtract black14 per Bayer channel and scale
-	 * so white remains full-scale: scale = round(65536 * 16383 / (16383 - black14)).
+	 * Titan 175 BLS12 (0x6b0..0x6b8): 14-bit pipeline (RAW10 << 4).
+	 *   0x6b0: [13:0] blackLevelOffset, [31:15] Q11 scale = round(2048 * 16384 / (16384 - b14))
+	 *   0x6b4: [13:0] / [29:16] per-channel delta offsets (Gr/Gb)
+	 *   0x6b8: [13:0] / [29:16] per-channel delta offsets (R/B)
+	 * Verified against SM7250 Titan 175 BLS12 scale format (2048 = 1.0 in Q11).
 	 */
 	uint32_t b14 = (black10 & 0x3ffu) << 4;
 	if (b14 > 4096u) b14 = 4096u;
-	uint32_t denom = 16383u - b14;
-	uint32_t scale = (uint32_t)(((uint64_t)16383u * 65536u + (denom / 2u)) / denom);
-	if (scale > 0x1ffffu) scale = 0x1ffffu;
+	uint32_t denom = 16384u - b14;
+	uint32_t scale = (uint32_t)(((uint64_t)16384u * 2048u + (denom / 2u)) / denom);
+	if (scale > 0xffffu) scale = 0xffffu;
 
-	iwr(ife.ife0, IFE_BLS_BASE + 0x0, (b14 & 0x3fffu) | ((scale & 0x1ffffu) << 15));
-	iwr(ife.ife0, IFE_BLS_BASE + 0x4, (b14 & 0x3fffu) | ((b14 & 0x3fffu) << 16));
-	iwr(ife.ife0, IFE_BLS_BASE + 0x8, (b14 & 0x3fffu) | ((b14 & 0x3fffu) << 16));
+	uint32_t global_off = (nami_ife_flags & 0x40) ? 0u : b14;
+	uint32_t ch_off = (nami_ife_flags & 0xc0) ? b14 : 0u;
+	iwr(ife.ife0, IFE_BLS_BASE + 0x0, (global_off & 0x3fffu) | ((scale & 0x1ffffu) << 15));
+	iwr(ife.ife0, IFE_BLS_BASE + 0x4, (ch_off & 0x3fffu) | ((ch_off & 0x3fffu) << 16));
+	iwr(ife.ife0, IFE_BLS_BASE + 0x8, (ch_off & 0x3fffu) | ((ch_off & 0x3fffu) << 16));
 }
 
 static void
@@ -885,7 +890,7 @@ ife0_config_wm(uint32_t wm, uint32_t pa, uint32_t width_bytes, uint32_t height, 
 	iwr(f, WM_IRQ_SUB_PATTERN(wm), 1);
 	iwr(f, WM_IMAGE_ADDR(wm), pa);
 	iwr(f, WM_FRAME_INC(wm), stride * height);
-	iwr(f, WM_CFG(wm), (nami_ife_flags & 0x40) ? 3u : 1u); /* line mode (1) or frame mode test (3) */
+	iwr(f, WM_CFG(wm), 1u); /* line mode */
 }
 
 bool
@@ -1026,7 +1031,7 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, BUS_ADDR_SYNC_NO_SYNC, (nami_ife_flags & 0x20) ? (0xffffffu & ~wm_mask) : 0xffffffu);
 	iwr(f, BUS_COMP_GROUP_0, wm_mask);
 	ife0_config_wm(wm_y, y_pa, width, height, stride, WM_PACKER_PLAIN8);
-	ife0_config_wm(wm_c, uv_pa, width, height / 2u, stride, WM_PACKER_PLAIN8_SWAP);
+	ife0_config_wm(wm_c, uv_pa, width, height / 2u, stride, WM_PACKER_PLAIN8);
 
 	iwr(f, BUS_IRQ_CLEAR0, 0xffffffffu);
 	iwr(f, BUS_IRQ_CLEAR1, 0xffffffffu);
@@ -1280,7 +1285,8 @@ nami_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 	}
 	struct nami_ife_params p;
 	nami_ife_params_init(&p);
-	if (!nami_ife_start(-1, 4, 0x3210, TPG_VC, w, h, 0, 0,
+	uint32_t tpg_black = (nami_ife_flags & 0x01) ? 64u : 0u;
+	if (!nami_ife_start(-1, 4, 0x3210, TPG_VC, w, h, 0, tpg_black,
 	    (uint32_t)frames_pa, (uint32_t)(frames_pa + uv_off), stride, &p)) {
 		nami_ife_clocks_down();
 		return EIO;
@@ -1335,6 +1341,16 @@ nami_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 	    w, h, got_sof ? 1 : 0, got_done ? 1 : 0,
 	    y_changed, (stride * h) / 4u, uv_changed, (stride * (h / 2u)) / 4u,
 	    y[0], y[80], uv[0], uv[80]);
+	if (got_done) {
+		const volatile uint8_t *yb = (const volatile uint8_t *)frames_va + 240u * stride;
+		const volatile uint8_t *uvb = (const volatile uint8_t *)(frames_va + uv_off) + 120u * stride;
+		printf("NAMI IFE: TPG bars(Y/Cb/Cr) blk=%u flags=%#x:", tpg_black, nami_ife_flags);
+		for (uint32_t b = 0; b < 8u; b++) {
+			uint32_t x = b * 80u + 40u;
+			printf(" [%u]=%u/%u/%u", b, yb[x], uvb[x], uvb[x + 1u]);
+		}
+		printf("\n");
+	}
 	return got_done ? 0 : ETIMEDOUT;
 }
 

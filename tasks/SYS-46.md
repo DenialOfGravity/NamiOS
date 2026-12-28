@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-46` (worktree `~/wt27/SYS-46`) |
 | Priority | P2 |
@@ -96,3 +96,4 @@ Sweep `QcomSoC` and the sibling Snapdragon device packs so `QcomSoC` derives eve
     - Built `NAMI_NO_DRIVERS=1` base kernel (`task_SYS-46-6ae3f925a4-nodrivers`) + all 17 clean `.kext`s (`pa27 kexts`), packed `r27-sys46-2` onto `r27-sys45-2` (`MKPAYLOAD_DIR=~/wt27/SYS-46/tools`), RAM-booted via `pa27 boot r27-sys46-2` (`verified`, USB RTT 1.3 ms + Wi-Fi up, 0 panics).
     - Confirmed in live klog: `NAMI KEXT: summary loaded=17 rejected=0`, `SWEET FB: panel 's6e3hc2' ... bound`, `NAMI TLMM: base=0xf000000 layout=sm7250 src=fdt-single summary_irq=240 (S=0xf100000 W=0xf500000 E=0xf900000 N=0)`, `NAMI GENI (i2c@984000): FDT/table resolve clk=fdt-clocks pins=fdt-pinctrl(2)` (`pins=6/7 func=1/1`, NFC ST54J probe 1 ok + RT5514 registered), `NAMI GENI (i2c@98c000): FDT/table resolve clk=fdt-clocks pins=fdt-pinctrl(2)` (`pins=46/47 func=1/1`, DRV2624 id `0x3` + userland haptic drive ok), `NAMI GENI (spi@880000): FDT/table resolve clk=fdt-clocks pins=fdt-pinctrl(4)` (SecTS id `ac 37 91`, `1080x2340`, `sense on`), and `SpringBoard` / `backboardd` / `wifid` / `nfcd` running.
     - `pa27 merge-check SYS-46`: `ok: r27-sys46-2 (base 6ae3f925, kexts: QcomSoC@6ae3f925) booted verified 2026-12-28 05:31`. Ready for review/merge.
+- 2026-12-28 05:34 coordinator/antigravity [r27-sys46-2 (0E1C6067)]: merged: task/SYS-46 (12b2e312) verified (userland) live on Pixel 5 (r27-sys46-2, 17/17 kexts, FDT TLMM+GENI clocks/pinctrl-0 driving SecTS/DRV2624/ST54J/RT5514, 0 panics) + 76/76 tests + 5 device packs synced; merged into local main

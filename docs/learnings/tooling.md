@@ -396,3 +396,7 @@ Evidence: 18/18 identified in r27-sys53-1; QcomWCN399x of builds sys53-redfin an
 ### L97 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
 WSL's disk file on C: grows with every full image build (about 125 GB for one old and one new build side by side) and does not shrink when the files are deleted, although / is mounted with discard: 90 GB freed inside left C: at 13 GB. Later builds reuse the space. Giving it back to Windows needs a WSL shutdown and compacting, which ends every session on the machine.
 Evidence: 2026-12-28: df / 429G to 339G used, df /mnt/c unchanged at 13G; ext4.vhdx 451 GB
+
+### L98 · 2026-12-28 15:05 · INS-06/claude · r27-sys54-2 (659C515A) · observed
+pa27 flash-boot and to-fastboot reach fastboot only from running iOS (USB network or Wi-Fi): with the phone in TWRP they stop with 'no USB and no answer on Wi-Fi'. flash-boot consumes the one-time approval before that step, so the failed try also uses the approval up. From TWRP run pa27 adb-to-fastboot first, wait for fastboot in pa27 status, then flash-boot.
+Evidence: 2026-12-28 14:59 flash-boot r27-sys54-2 from TWRP: rc 1, nothing written; after adb-to-fastboot and a new approval record it flashed at 15:02; phone-agent.sh flash-boot) use-approval precedes to_fastboot_any

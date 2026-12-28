@@ -111,3 +111,4 @@ Standardize the entire repo on the leaner, multi-SoC v2-ready KPI & surface ABI 
 - Consolidating `sweet_surface_*` degrades display/GPU frame submission or creates awkward cross-language glue in `NamiSurface.cpp` — keep only the clean subset and report the trade-off.
 
 ## Result log
+- 2026-12-28 03:17 SYS-43/antigravity [r27-sys42-1 (2B5751E3)]: audited baseline (33 nami_kpi_* decls, 198 nami-core.exports); read learnings kernel L23-L25, build L2/L6/L9/L11/L14-L19, surface L8-L10, tooling L88-L90; next: implement multi-SoC v2-standard KPIs (dcache_op, io_map, smccc_call, irq_*, surface_ops, dma_*)

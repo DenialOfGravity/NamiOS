@@ -73,6 +73,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+#include "nami_audio.h"
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <sys/redwood_audio.h>
@@ -1168,7 +1169,6 @@ SYSCTL_PROC(_nami_audio, OID_AUTO, voice_gain_rx, CTLTYPE_INT | CTLFLAG_RW | CTL
 SYSCTL_PROC(_nami_audio, OID_AUTO, voice_gain_tx, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gain_tx_db, 1,
     sysctl_voice_gain, "I", "redfin 1086: call mic ADC gain, dB relative to boot-arg micgain (default 0, -12..24)");
 
-#include "nami_audio.h"
 #include "nami_startup.h"
 static const struct nami_voice_path_ops sweet_voice_path_ops = {   /* SYS-62: what the modem driver asks of the audio */
 	NAMI_OPS_INIT(NAMI_VOICE_PATH_OPS_ABI_VERSION, struct nami_voice_path_ops),

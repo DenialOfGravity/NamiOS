@@ -58,7 +58,7 @@ class Check(unittest.TestCase):
             allow = os.path.join(d, 'allow')
             open(allow, 'w').write(allow_text)
             code = (f'import importlib.util as u,sys;s=u.spec_from_file_location("m",{TOOL!r});m=u.module_from_spec(s);'
-                    f's.loader.exec_module(m);m.ALLOW={allow!r};m.hw=lambda:{{"hw qcom/a.c A_PA","hw qcom/a.c B_PA"}};'
+                    f's.loader.exec_module(m);m.ALLOW={allow!r};m.link_entries=lambda *a:(set(),[]);m.hw=lambda:{{"hw qcom/a.c A_PA","hw qcom/a.c B_PA"}};'
                     'sys.argv=["x","--check","--source-only"];sys.exit(m.main())')
             return subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
 

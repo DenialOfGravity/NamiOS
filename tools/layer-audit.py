@@ -424,8 +424,11 @@ def kext_depends(repo_root=None):
     """({kext: its `depends`}, {platform kexts}) from the kexts/ registry of this checkout."""
     from pathlib import Path
     bdk = _load_tool('build_device_kexts', 'build-device-kexts.py')
+    root = Path(repo_root or REPO)
+    if not (root / 'kexts').is_dir():   # a source tree without a registry of its own is judged by this checkout's
+        root = Path(REPO)
     try:
-        registry = bdk.load_kext_registry(Path(repo_root or REPO))
+        registry = bdk.load_kext_registry(root)
     except (OSError, RuntimeError, ValueError) as exc:
         die(f'kext registry: {exc}')
     return ({n: set(kd['depends']) for n, kd in registry.items()},

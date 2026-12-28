@@ -118,6 +118,7 @@ bsd/dev/nami/core/nami_startup.c		standard
 bsd/dev/nami/core/nami_kext.c			standard
 bsd/dev/nami/core/nami_log.c		standard
 bsd/dev/nami/core/nami_bus.c		standard
+bsd/dev/nami/core/nami_pcie.c		standard
 bsd/dev/nami/core/nami_blkdev.c		standard
 bsd/dev/nami/core/nami_haptic.c		standard
 bsd/dev/nami/core/nami_baseband.c		standard

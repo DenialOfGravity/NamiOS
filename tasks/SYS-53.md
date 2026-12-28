@@ -57,3 +57,4 @@ Introduce a small, vendor-neutral **`core/nami_profile.{h,c}`** registry in the 
 - Any change breaks `NAMI_KPI_ABI_VERSION = 1u`.
 
 ## Result log
+- 2026-12-28 12:45 SYS-53/antigravity [r27-sys50-1 (54D457B2)]: Implemented generic core/nami_profile registry (NAMI_KPI_ABI_VERSION=1, early STARTUP rank band, nami.board.profiles sysctl), extracted QcomSM7250Profile/QcomSM7150Profile/QcomSM8150Profile (gpu.a6xx + pmic.qcom), wired QcomAdrenoA6xx/QcomSoC/NamiPMICQcom consumers, added host C unit + standalone !in_tree SDK kext tests + docs. Read learnings: build L15-L25, gpu L2-L4, kernel L29-L31, tooling L93-L95. Next: build NAMI_NO_DRIVERS=1 and full-driver XNU kernels + redfin kexts, run full audits, RAM-boot Pixel 5.

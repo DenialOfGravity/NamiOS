@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-47` (worktree `~/wt27/SYS-47`) |
 | Priority | tier 3 of 4 |
@@ -43,4 +43,4 @@ audit) stay as they are. No code changes.
 - A guide can only be made true by changing code.
 
 ## Result log
-
+- 2026-12-28 10:31 SYS-47/claude [r27-ins03-1 (5F3F5777)]: merged: task/SYS-47 (3a2e2114). Read learnings build, tooling. Rewrote README, kext guide, kexts/README, porting guide, localbuild README, architecture, xnu/README, docs/README; updated metal, installer, CONTRIBUTING, AGENTS (venus names), device.conf + redfin.md, smaller docs. host-only: links, validate-repo, kext sync, ABI, layer-audit source-only, xnu-diff-audit, 70 installer and 78 tools tests pass; example kext from the guide compiles, links and boots in QEMU; QEMU --cpus 8, --cpu max, --el2 pass; bramble bring-up image builds. Open, code not docs: kext SDK lacks XNU headers; make -C metal test does not link without Mesa. Phone not used, nothing pushed.

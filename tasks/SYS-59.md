@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-59` (worktree `~/wt27/SYS-59`) |
 | Priority | tier 3 of 4 |
@@ -65,3 +65,4 @@ Each KPI does what its header says, for any aligned or unaligned block and any c
 
 ## Result log
 - 2026-12-28 21:23 SYS-59/claude [r27-sys58-3 (E5AA49AD)]: done: all six items confirmed and fixed (3eb), host tests test_sys59_kpi 4 OK; learnings read: kernel L9/L31, build L17/L19/L30/L31/L32, audio L4. next: build base+kexts under heavy lock, RAM boot
+- 2026-12-28 21:48 SYS-59/claude [r27-sys62-1 (0DFC93F6)]: branch task/SYS-59 1169a61d, ready for coordinator review; NOT merged or pushed. host: full + driverless kernel, 5 device packs, full layer/abi/sync/version/diff audits, tools/tests 160 + installer/tests 194 + C tests passed; 18 alpha5 kexts link and pack on the new kernel (not booted). r27-sys59-1 (265D2B48, RAM, base r27-sys58-3): verified (userland) home, swipe, tap, Wi-Fi HTTPS, ringtone preview, 29 AP sleeps then touch/Wi-Fi/sound again; verified (driver) IRQ rates sane, panic 0, CRASH 0, merge-check ok. Seen: 7 widget-extension watchdog kills in the first 4 min (1-2 on earlier boots), cause not established. Not exercised on the phone: IRQ detach (no redfin caller), coherent flag. Phone: lease released, SYS-62 has booted over it. next: review, merge.

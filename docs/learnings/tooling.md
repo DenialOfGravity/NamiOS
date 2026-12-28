@@ -404,3 +404,7 @@ Evidence: 2026-12-28 14:59 flash-boot r27-sys54-2 from TWRP: rc 1, nothing writt
 ### L99 · 2026-12-28 17:29 · INS-07/claude · r27-sys54-2 (659C515A) · observed
 Windows opens an Explorer window behind the others when a background program (the installer's local web server, a console child) calls os.startfile/ShellExecute: the foreground lock lets only the process that got the last input hand over the foreground. An empty SendInput (one zeroed INPUT_MOUSE, 40 bytes on x64) counts as input for the caller; AllowSetForegroundWindow(-1) right after it then lets Explorer come to the front. Checking the foreground window once, seconds later, misleads on a PC in use: sample it from the moment of the call
 Evidence: INS-07 a54cfbc0 installer/window.py show_folder; packaged exe, 6 of 6 opens had the new Explorer window as GetForegroundWindow within 0.5 s
+
+### L100 · 2026-12-28 18:34 · SYS-56/gemini-neon · r27-sys56-1 (0EC03491) · observed
+tools/agent/mkimage.py invokes mkpayload.py and nami-kext-link.py from ~/ios27-redfin/tools (main) rather than the active worktree unless MKPAYLOAD_DIR=$PWD/tools is set, and repacking from r27-sys54-2/r27-sys55-1 (588-byte cmdline vs 591-byte BOOT_LINE_LENGTH limit) overflows to 610 bytes when sweetrtcoff= is auto-appended unless MKIMAGE_RTCOFF=0 is passed.
+Evidence: tools/agent/mkimage.py --help; r27-sys56-1 repack from r27-sys55-1 on task/SYS-56 (cdda1dec)

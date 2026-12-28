@@ -124,3 +124,7 @@ Evidence: task/SYS-58 2a58a439; llvm-nm -m on release-v27.3-alpha5 kexts and nod
 ### L30 · 2026-12-28 20:24 · SYS-58/claude · r27-sys58-1 (E5AA49AD) · observed
 pa27 mkimage packs with the tools and KPI export lists of ~/ios27-redfin (main), not the task worktree: a branch that adds a symbol to tools/nami-core.exports fails the prelink with 'disallowed private kernel symbol' until run as REPO=$PWD python3 tools/agent/mkimage.py NAME KDIR BASE from the worktree. On a base made with MKIMAGE_RTCOFF=0 set it again, or the appended sweetrtcoff= pushes a long cmdline past 591 bytes.
 Evidence: SYS-58 2026-12-28: pa27 mkimage r27-sys58-1 refused twice; REPO=$PWD MKIMAGE_RTCOFF=0 ok
+
+### L31 · 2026-12-28 20:33 · SYS-60/claude · r27-sys60-1 (F3C4511B) · observed
+pa27 merge-check classes a new header under xnu/src/bsd/dev/nami/qcom/ included only by drop-in kext sources as a base-kernel file, so a change that adds one is refused after a kext-image boot on a cached driverless kernel; it needs a full-kernel image (pa27 train) before merge even though no base-kernel object changes.
+Evidence: pa27 merge-check SYS-60 after booting r27-sys60-1 (verified): 'base-kernel file(s) differ from booted base 51db5926: qcom/nami_qcom_chip.h'

@@ -375,3 +375,7 @@ Evidence: task/SYS-44 (fb1ecbf1): pa27 mkimage r27-sys44-1 failed on _sweet_stal
 ### L92 · 2026-12-28 05:33 · SYS-46/gemini · r27-sys46-2 (0E1C6067) · observed
 Editing headers under xnu/src/bsd/dev/nami/qcom/*.h (not listed in kexts/**/kext.toml sources) makes pa27 merge-check and layer-audit.py --check --kexts classify them as base-kernel changes; rebuild both NAMI_NO_DRIVERS=1 (LB_SUFFIX=-nodrivers) and full-driver xnu-slot-0 (pa27 build xnu <ref>) and RAM-boot with the rebuilt nodrivers base kernel so merge-check and full layer-audit.py --check pass.
 Evidence: SYS-46 r27-sys46-1 merge-check refusal vs r27-sys46-2 pass (commit 6ae3f925)
+
+### L93 · 2026-12-28 05:58 · KRN-21/antigravity · r27-krn21-2 (5F585FA6) · observed
+In tools/agent/mkimage.py, MKIMAGE_RTCOFF=0 suppresses appending sweetrtcoff= from klogs (rtc_offset() returns None), but line 744 only strips/replaces sweetrtcoff= inside 'if rtcoff is not None:'; repacking from a BASE image whose payload cmdline already contains sweetrtcoff= therefore inherits the base's sweetrtcoff= unless an explicit CMDLINE_FILE without sweetrtcoff= is passed.
+Evidence: tools/agent/mkimage.py:743-745; r27-krn21-1 vs r27-krn21-2 .cmdline repacked from r27-sys46-2

@@ -74,4 +74,4 @@ B for clocks and display, with a kext declining when it finds no profile for its
 - A step needs register values that no public source or phone can confirm. Do not guess them.
 
 ## Result log
-
+- 2026-12-28 19:56 SYS-60/claude [r27-alpha5-1 (F3C4511B)]: step 1 gate committed; host test passes; next: audits, pack builds, one Pixel 5 RAM boot. Learnings read: camera L1-L11, display L22-L42, video L1, boot L1-L11 (display L41, boot L5 relevant).

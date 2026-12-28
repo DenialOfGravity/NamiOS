@@ -128,3 +128,7 @@ Evidence: SYS-58 2026-12-28: pa27 mkimage r27-sys58-1 refused twice; REPO=$PWD M
 ### L31 · 2026-12-28 20:33 · SYS-60/claude · r27-sys60-1 (F3C4511B) · observed
 pa27 merge-check classes a new header under xnu/src/bsd/dev/nami/qcom/ included only by drop-in kext sources as a base-kernel file, so a change that adds one is refused after a kext-image boot on a cached driverless kernel; it needs a full-kernel image (pa27 train) before merge even though no base-kernel object changes.
 Evidence: pa27 merge-check SYS-60 after booting r27-sys60-1 (verified): 'base-kernel file(s) differ from booted base 51db5926: qcom/nami_qcom_chip.h'
+
+### L32 · 2026-12-28 21:17 · SYS-58/coord · r27-sys58-3 (E5AA49AD) · observed
+The pre-merge-commit hook's full layer-audit compares ~/redfin27-build/work/xnu-slot-0 (the newest full-driver build) with the merged working tree. When two reviewed branches were verified as one combined image, merging the smaller branch on its own is refused ('has other sources than this checkout'), because the slot holds the combined sources. Merge the branch that contains both, in one merge. 'pa27 build xnu' without a ref builds main, not the worktree's branch, and overwrites that slot: always name the ref.
+Evidence: 2026-12-28: merge of task/SYS-60 refused with 7 differing files (nami_gpu.c from SYS-58); merge of task/SYS-58 containing it passed as 7a6ef990; build-xnu_main-20261228-211526.log

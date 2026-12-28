@@ -1529,6 +1529,8 @@ SYSCTL_PROC(_nami_power, OID_AUTO, batt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_L
  * sweet_power_external_refresh()  the same after reading the register now. Thread context (SPMI, a mutex).
  * sweet_pm_notify_external_changed(external)  called on every change, first reading included, from the thread
  *                                 that saw it (the poll thread or a refresh caller) with no lock held.
+ *                                 The kernel's (NamiRootDomain.cpp): never define it here, a weak stub in a
+ *                                 kext hides the kernel's (SYS-58).
  */
 int sweet_power_external(void);
 int sweet_power_external_refresh(void);
@@ -1542,12 +1544,6 @@ static int ext_notified = -1;           /* ext_mtx */
 static bool ext_notifying;              /* ext_mtx: one thread delivers, so changes arrive in order */
 static int ext_started;
 static uint32_t ext_changes;
-
-/* Replaced by the real one in IOPMrootDomain.cpp (PWR-20). */
-__attribute__((weak, noinline)) void
-sweet_pm_notify_external_changed(__unused int external)
-{
-}
 
 int
 sweet_power_external(void)

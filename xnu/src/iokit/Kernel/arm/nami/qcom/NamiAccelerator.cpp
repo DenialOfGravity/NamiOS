@@ -188,6 +188,8 @@ sweet_accel_publish_caps(const struct nami_gpu_caps *caps)
 	    caps->max_viewport_count);
 }
 
+static void sweet_mtl_surface_mem_register(void);       /* with the functions it registers, below */
+
 IOService *
 NamiAccelerator::probe(IOService *provider, SInt32 *score)
 {
@@ -211,12 +213,16 @@ NamiAccelerator::start(IOService *provider)
 	setProperty("IOGLBundleName", "NamiMetal");
 	sweet_mtl_service = this;
 	nami_gpu_caps_set_observer(sweet_accel_publish_caps);
+	sweet_mtl_surface_mem_register();               /* before registerService(): no client can exist yet */
 	registerService();
 	IOLog("NAMI MTL: IOAcceleratorES published (MetalPluginName NamiMetal)\n");
 	return true;
 }
 
 /* ---- user client ---- */
+
+static uint32_t sweet_mtl_evict_surface(uint32_t surf_id, uint64_t surf_pa, uint64_t token);
+static uint32_t sweet_mtl_reback_surface(uint32_t surf_id, IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token);
 
 class NamiAcceleratorUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(NamiAcceleratorUserClient);
@@ -381,7 +387,7 @@ sweet_mtl_reuse_drain_all(void)
 }
 
 /* GPU-23: unmap and unwire any GPU BO imports backed by an IOSurface whose volatile backing is being emptied. */
-uint32_t
+static uint32_t
 sweet_mtl_evict_surface(uint32_t surf_id, uint64_t surf_pa, uint64_t token)
 {
 	if (surf_id == 0 || sweet_mtl_reg_lock == NULL) {
@@ -437,7 +443,7 @@ sweet_mtl_evict_surface(uint32_t surf_id, uint64_t surf_pa, uint64_t token)
  * surface after a render and refills it for the next, and that render faulted on the hole. The caller has written mem's
  * zeroes out of the CPU caches (the client may believe its lines clean).
  */
-uint32_t
+static uint32_t
 sweet_mtl_reback_surface(uint32_t surf_id, IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token)
 {
 	if (surf_id == 0 || mem == NULL || sweet_mtl_reg_lock == NULL) {
@@ -483,6 +489,17 @@ sweet_mtl_reback_surface(uint32_t surf_id, IOMemoryDescriptor *mem, uint64_t sur
 	}
 	IOLockUnlock(sweet_mtl_reg_lock);
 	return mapped;
+}
+
+static void
+sweet_mtl_surface_mem_register(void)
+{
+	static const struct nami_gpu_surface_mem_ops ops = {
+		NAMI_OPS_INIT(NAMI_GPU_SURFACE_MEM_OPS_ABI_VERSION, struct nami_gpu_surface_mem_ops),
+		.evict = sweet_mtl_evict_surface,
+		.reback = sweet_mtl_reback_surface,
+	};
+	(void)nami_gpu_surface_mem_register(&ops);
 }
 
 bool

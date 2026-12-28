@@ -209,8 +209,6 @@ NamiSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
 mach_port_name_t sweet_surface_port_in_task(NamiSurface *surface, task_t task);
 
 /* GPU-23: purgeable eviction, task exit disown, and stats hooks */
-uint32_t sweet_mtl_evict_surface(uint32_t surf_id, uint64_t surf_pa, uint64_t token);
-uint32_t sweet_mtl_reback_surface(uint32_t surf_id, IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token);
 extern "C" uint64_t sweet_surface_purge_pressure(int pressure_level);
 extern "C" void sweet_surface_task_disown(task_t task);
 extern "C" int sweet_surf_stats(char *buf, size_t len);

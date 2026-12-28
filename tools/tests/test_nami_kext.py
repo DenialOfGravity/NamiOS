@@ -645,6 +645,70 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
                 )
             self.assertIn("duplicate external symbol", str(cm.exception))
 
+    def test_kernel_symbol_collisions_and_shadowing(self):
+        """SYS-58: a kext may not define what the base kernel defines, and cannot shadow it for other kexts."""
+        base_va = 0xFFFFFE0008000000
+        kern_va = base_va - 0x4000
+        defined = nkl.N_EXT | nkl.N_SECT
+        hook = "_sweet_pm_notify_external_changed"
+
+        with tempfile.TemporaryDirectory(prefix="nami-kext-kern-") as td:
+            def kext(name, symbols, version="2.0.1", **kw):
+                p = Path(td) / f"{name}-{version}.kext"
+                p.write_bytes(_make_synthetic_macho_object(meta_name=name, meta_ver=version, symbols=symbols, **kw))
+                return p
+
+            def link(kexts, kernel_syms):
+                return nkl.prelink_kexts(Path("/dev/null"), kexts, base_va=base_va, expected_abi=2,
+                                         kernel_syms=kernel_syms)
+
+            strong = nkl.KernelSymbols({"_nami_thing": kern_va}, exported={"_nami_thing"})
+            weak = nkl.KernelSymbols({"_nami_thing": kern_va}, exported={"_nami_thing"}, weak={"_nami_thing"})
+            for kernel_syms, kern_kind in ((strong, "strong"), (weak, "weak")):
+                for n_desc, kext_kind in ((0, "strong"), (nkl.N_WEAK_DEF, "weak")):
+                    with self.assertRaises(nkl.KextLinkError) as cm:
+                        link([kext("own_copy", [("_nami_thing", defined, 1, n_desc, 0)])], kernel_syms)
+                    text = str(cm.exception)
+                    self.assertIn(f"kext 'own_copy@2.0.1' ({kext_kind})", text)
+                    self.assertIn(f"the base kernel ({kern_kind})", text)
+
+            # A released weak copy still links, with a warning; a third kext's call goes to the kernel, not to it.
+            kernel_syms = nkl.KernelSymbols({hook: kern_va}, exported={hook})
+            released = kext("NamiPMICQcom", [(hook, defined, 1, nkl.N_WEAK_DEF, 0)], version="2.0.0")
+            caller = kext(
+                "caller", [(hook, nkl.N_EXT | nkl.N_UNDF, 0, 0, 0)],
+                text_bytes=struct.pack("<2I", 0x94000000, 0xD65F03C0),  # bl hook; ret
+                text_relocs=[(0x00, 0, 1, 2, 1, nkl.ARM64_RELOC_BRANCH26)],
+            )
+            blob, info = link([released, caller], kernel_syms)
+            self.assertEqual(len(info["warnings"]), 1)
+            self.assertIn("update this kext", info["warnings"][0])
+            va = nkl.verify_manifest(blob, expected_base_va=base_va)["entries"][1]["text_rx"][0]
+            imm26 = struct.unpack_from("<I", blob, va - base_va)[0] & 0x03FFFFFF
+            if imm26 & 0x02000000:
+                imm26 -= 0x04000000
+            self.assertEqual(va + (imm26 << 2), kern_va)
+
+            # The exception is for that version and for a weak copy only.
+            for version, n_desc in (("2.0.1", nkl.N_WEAK_DEF), ("2.0.0", 0)):
+                with self.assertRaises(nkl.KextLinkError):
+                    link([kext("NamiPMICQcom", [(hook, defined, 1, n_desc, 0)], version=version)], kernel_syms)
+
+    def test_kernel_symbol_table_tells_statics_from_definitions(self):
+        """A kext may reuse the name of a file-local static of the kernel, not of a (private) external."""
+        with tempfile.TemporaryDirectory(prefix="nami-kext-symtab-") as td:
+            kernel = Path(td) / "kernel"
+            kernel.write_bytes(_make_synthetic_macho_object(symbols=[
+                ("_strong", nkl.N_EXT | nkl.N_SECT, 1, 0, 0),
+                ("_weak", nkl.N_EXT | nkl.N_SECT, 1, nkl.N_WEAK_DEF, 0),
+                ("_hidden", nkl.N_PEXT | nkl.N_SECT, 1, 0, 0),
+                ("_static", nkl.N_SECT, 1, 0, 0),
+            ]))
+            syms, _abi = nkl.extract_kernel_symbols(kernel)
+        self.assertEqual(set(syms), {"_strong", "_weak", "_hidden", "_static"})
+        self.assertEqual(syms.exported, {"_strong", "_weak", "_hidden"})
+        self.assertEqual(syms.weak, {"_weak"})
+
     def test_compile_cpp_iokit_and_inter_kext_bundle(self):
         """Compile real C++ IOKit OSMetaClass + inter-kext C/C++ pair and verify __mod_init_func relocation."""
         try:

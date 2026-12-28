@@ -42,7 +42,7 @@ NAMI_KEXT_MANIFEST_VERSION = 1
 NAMI_KEXT_MAX_BUNDLED = 64
 NAMI_KEXT_NAME_MAX = 48
 NAMI_KEXT_VERSION_MAX = 24
-NAMI_KPI_ABI_VERSION_DEFAULT = 1
+NAMI_KPI_ABI_VERSION_DEFAULT = 2
 
 # Struct formats matching xnu/src/bsd/dev/nami/core/nami_kext.h (_Static_assert verified)
 META_FMT = "<8sIIII48s24s"

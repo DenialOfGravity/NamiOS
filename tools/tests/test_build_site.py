@@ -15,12 +15,12 @@ _spec.loader.exec_module(bs)
 GOOD = """
 [kext]
 name = "MyTouch"
-version = "1.0.0"
+version = "2.0.0"
 author = "someone"
 description = "Touch </script><script>alert(1)</script>"
 license = "MIT"
 source = "https://example.com/my/kext"
-kpi_abi_version = 1
+kpi_abi_version = 2
 devices = ["bramble"]
 verification = "host-only"
 [download]
@@ -32,7 +32,7 @@ size_bytes = 10
 
 def release(tag, date, *names, commit="", device="redfin", **extra):
     return {"tag_name": tag, "html_url": "https://example.com/" + tag, "published_at": date + "T00:00:00Z", "prerelease": True,
-            "draft": False, "manifest": {"device": device, "git_sha": commit, "kpi_abi_version": 1, "kexts": []},
+            "draft": False, "manifest": {"device": device, "git_sha": commit, "kpi_abi_version": 2, "kexts": []},
             "assets": [{"name": n, "size": 1, "digest": "sha256:00", "browser_download_url": "https://example.com/" + n}
                        for n in names], **extra}
 
@@ -67,7 +67,7 @@ class Community(unittest.TestCase):
                 ('source = "https://example.com/my/kext"', 'source = "javascript:alert(1)"', "source must start with https"),
                 ("a" * 64, "A" * 64, "sha256"), ('["bramble"]', '["pixel9"]', "unknown phones: pixel9"),
                 ('"host-only"', '"works"', "verification"), ('"host-only"', '"human-verified"', "tested_on"),
-                ('license = "MIT"\n', "", "'license' is missing"), ("kpi_abi_version = 1", "kpi_abi_version = true", "kpi_abi_version"),
+                ('license = "MIT"\n', "", "'license' is missing"), ("kpi_abi_version = 2", "kpi_abi_version = true", "kpi_abi_version"),
                 ('license = "MIT"', 'license = "MIT"\nreplaces = "Nope"', "unknown kext: Nope")):
             with self.subTest(want), self.assertRaisesRegex(bs.SiteError, want):
                 self.assertIn(old, GOOD)

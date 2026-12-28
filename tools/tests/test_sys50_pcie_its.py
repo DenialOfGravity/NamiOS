@@ -883,7 +883,7 @@ class TestSys50PcieIts(unittest.TestCase):
             tmp = Path(td)
             sdk_dir = tmp / "nami-kext-sdk"
             sdk_manifest = mk_kext.export_nami_kext_sdk(sdk_dir, repo_root=REPO_ROOT)
-            self.assertEqual(sdk_manifest["kpi_abi_version"], 1)
+            self.assertEqual(sdk_manifest["kpi_abi_version"], 2)
             self.assertTrue((sdk_dir / "include" / "nami" / "core" / "nami_pcie.h").is_file())
 
             src = tmp / "nami_ext_pcie_edu.c"
@@ -894,7 +894,7 @@ class TestSys50PcieIts(unittest.TestCase):
             info = mk_kext.compile_kext([src], out_kext, sdk_dir=sdk_dir, in_tree=False)
             meta = info["meta"]
             self.assertEqual(meta["name"], "nami_ext_pcie_edu")
-            self.assertEqual(meta["kpi_abi_version"], 1)
+            self.assertEqual(meta["kpi_abi_version"], 2)
 
             undefs = set(meta["undef_symbols"])
             for expected in (
@@ -927,10 +927,10 @@ class TestSys50PcieIts(unittest.TestCase):
             )
             self.assertEqual(info_v2["meta"]["name"], "nami_ext_pcie_edu")
 
-            # If NAMI_NO_DRIVERS=1 kernel already includes SYS-50 symbols, verify prelink
+            # If NAMI_NO_DRIVERS=1 kernel already includes SYS-50 symbols and KPI ABI v2, verify prelink
             if DEFAULT_NODRIVERS_KERNEL.is_file():
-                base_syms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-                if "_nami_pcie_register_driver" in base_syms:
+                base_syms, base_abi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+                if "_nami_pcie_register_driver" in base_syms and base_abi == 2:
                     self.assertIn("_nami_kpi_its_alloc_msi", base_syms)
                     adt_path = tmp / "qemu.adt"
                     r_adt = subprocess.run(

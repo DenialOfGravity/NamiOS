@@ -31,7 +31,7 @@
 #define NAMI_KPI_ABI_VERSION NAMI_SAMPLE_ABI_OVERRIDE
 #endif
 
-NAMI_KEXT_META("nami_sample", "1.0.0");
+NAMI_KEXT_META("nami_sample", "2.0.0");
 
 static volatile uint32_t g_sample_fdt_ran;
 static volatile uint32_t g_sample_iokit_pub_ran;

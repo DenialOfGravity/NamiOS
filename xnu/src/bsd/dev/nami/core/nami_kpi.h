@@ -6,12 +6,9 @@
  * helpers that have no public kext export, consolidated multi-SoC wrapper functions live
  * here in core/ so drivers stay decoupled from XNU's private symbol surface.
  *
- * ABI v1 compatibility & v2 cutover (SYS-43):
- *   - NAMI_KPI_ABI_VERSION remains 1u so prebuilt v1 kexts keep prelinking cleanly.
- *   - All in-tree drivers use the active multi-SoC v2-standard KPIs below (0 deprecated imports).
- *   - Superseded v1 shims are isolated inside `#if NAMI_KPI_ABI_V1_COMPAT` with
- *     `__attribute__((deprecated(...)))`. Flipping NAMI_KPI_ABI_V1_COMPAT=0 +
- *     NAMI_KPI_ABI_VERSION=2u drops them in a single commit with zero driver edits.
+ * ABI v2 (SYS-56):
+ *   - NAMI_KPI_ABI_VERSION is 2u; all deprecated v1 compatibility shims have been removed.
+ *   - All in-tree and SDK drivers use the active multi-SoC v2 KPI surface below.
  */
 #ifndef _NAMI_KPI_H_
 #define _NAMI_KPI_H_
@@ -35,22 +32,9 @@ struct processor;
 struct PE_Video;
 
 /*
- * Version of the NamiOS kernel KPI bridge (SYS-23).
- * Kept at 1u while NAMI_KPI_ABI_V1_COMPAT=1 preserves legacy v1 shims.
+ * Version of the NamiOS kernel KPI bridge (SYS-23, bumped to v2 in SYS-56).
  */
-#define NAMI_KPI_ABI_VERSION 1u
-
-#ifndef NAMI_KPI_ABI_V1_COMPAT
-#define NAMI_KPI_ABI_V1_COMPAT 1
-#endif
-
-#if NAMI_KPI_ABI_V1_COMPAT
-#ifndef NAMI_KPI_INTERNAL_IMPL
-#define NAMI_KPI_DEPRECATED(msg) __attribute__((deprecated(msg)))
-#else
-#define NAMI_KPI_DEPRECATED(msg)
-#endif
-#endif
+#define NAMI_KPI_ABI_VERSION 2u
 
 /* ==========================================================================
  * Active multi-SoC v2-standard KPI surface
@@ -162,8 +146,8 @@ int  nami_kpi_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any);
 
 /*
  * GICv3 ITS / MSI-LPI allocation and doorbell helpers (SYS-50).
- * Additive under NAMI_KPI_ABI_VERSION = 1; cleanly return false / -ENODEV
- * on SoCs without an `arm,gic-v3-its` node (e.g. Pixel 5 / SM7250).
+ * Cleanly return false / -ENODEV on SoCs without an `arm,gic-v3-its` node
+ * (e.g. Pixel 5 / SM7250).
  */
 struct nami_msi_msg {
 	uint64_t doorbell_pa; /* Physical address device writes to (GITS_TRANSLATER) */
@@ -259,57 +243,6 @@ pid_t nami_kpi_proc_responsible_pid(proc_t p);
 void  nami_kpi_task_get_audit_token(task_t task, audit_token_t *out);
 bool  nami_kpi_csblob_is_writable_unattached(struct cs_blob *blob);
 #endif /* BSD_KERNEL_PRIVATE */
-
-/* ==========================================================================
- * DEPRECATED v1 compat shims (kept for NAMI_KPI_ABI_VERSION=1; drop on v2)
- * Zero in-tree kexts may reference any symbol in this section.
- * ========================================================================== */
-#if NAMI_KPI_ABI_V1_COMPAT
-
-NAMI_KPI_DEPRECATED("use nami_kpi_io_map(); removed in NAMI_KPI_ABI_VERSION 2")
-vm_offset_t nami_kpi_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
-
-NAMI_KPI_DEPRECATED("use nami_kpi_io_map(..., NAMI_IO_MAP_WCOMB | NAMI_IO_MAP_PERMANENT); removed in NAMI_KPI_ABI_VERSION 2")
-vm_offset_t nami_kpi_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
-
-NAMI_KPI_DEPRECATED("use nami_kpi_dcache_op(); removed in NAMI_KPI_ABI_VERSION 2")
-void nami_kpi_clean_dcache(vm_offset_t addr, unsigned count, int phys);
-
-NAMI_KPI_DEPRECATED("use nami_kpi_dcache_op(); removed in NAMI_KPI_ABI_VERSION 2")
-void nami_kpi_clean_dcache64(addr64_t addr, unsigned count, int phys);
-
-NAMI_KPI_DEPRECATED("use nami_kpi_dcache_op(..., NAMI_DCACHE_CLEAN | NAMI_DCACHE_POC); removed in NAMI_KPI_ABI_VERSION 2")
-void nami_kpi_clean_poc_dcache(vm_offset_t va, size_t length);
-
-NAMI_KPI_DEPRECATED("use nami_kpi_dcache_op(..., NAMI_DCACHE_FLUSH | NAMI_DCACHE_POC); removed in NAMI_KPI_ABI_VERSION 2")
-void nami_kpi_flush_poc_dcache(vm_offset_t va, size_t length);
-
-NAMI_KPI_DEPRECATED("unused by kexts; removed in NAMI_KPI_ABI_VERSION 2")
-const char *nami_kpi_kernel_uuid_string(void);
-
-NAMI_KPI_DEPRECATED("use nami_kpi_smccc_call() or vendor SCM helper; removed in NAMI_KPI_ABI_VERSION 2")
-void sweet_smc(uint64_t x[8]);
-
-#ifdef BSD_KERNEL_PRIVATE
-NAMI_KPI_DEPRECATED("use Apple exported kmem_alloc_external() or nami_kpi_kmem_alloc_contig(); removed in NAMI_KPI_ABI_VERSION 2")
-kern_return_t nami_kpi_kmem_alloc(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
-                  uint32_t flags, vm_tag_t tag);
-
-NAMI_KPI_DEPRECATED("use Apple exported kmem_free_external(); removed in NAMI_KPI_ABI_VERSION 2")
-void          nami_kpi_kmem_free(vm_map_t map, vm_offset_t addr, vm_size_t size);
-
-NAMI_KPI_DEPRECATED("use Apple exported vnode_getattr(); removed in NAMI_KPI_ABI_VERSION 2")
-errno_t nami_kpi_vnode_size(vnode_t vp, off_t *sizep, vfs_context_t ctx);
-
-NAMI_KPI_DEPRECATED("use Apple exported vnode_setattr(); removed in NAMI_KPI_ABI_VERSION 2")
-errno_t nami_kpi_vnode_setsize(vnode_t vp, off_t size, int ioflag, vfs_context_t ctx);
-
-NAMI_KPI_DEPRECATED("use Apple exported cpu_broadcast_xcall(); removed in NAMI_KPI_ABI_VERSION 2")
-unsigned int nami_kpi_cpu_broadcast_xcall_simple(boolean_t self_xcall,
-                 void (*func)(void *), void *parm);
-#endif /* BSD_KERNEL_PRIVATE */
-
-#endif /* NAMI_KPI_ABI_V1_COMPAT */
 
 #ifdef __cplusplus
 }

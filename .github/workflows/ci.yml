@@ -44,7 +44,7 @@ jobs:
       - name: Versioned nami_*_ops & nami_kpi ABI audit
         run: python3 tools/check-nami-abi.py --check
 
-      - name: Kext registry, device manifests & XNU source sync check
+      - name: Kext registry, SemVer/ABI, device manifests & XNU source sync check
         run: python3 tools/build-device-kexts.py --all-devices --check-sync
 
       - name: Website sources & community kext list check
@@ -65,7 +65,7 @@ jobs:
             tools/test_nami_blkdev.c xnu/src/bsd/dev/nami/core/nami_blkdev.c -o /tmp/ci-test-nami-blkdev
           /tmp/ci-test-nami-blkdev
 
-      - name: External kext SDK & -DNAMI_KPI_ABI_V1_COMPAT=0 guard
+      - name: External kext SDK & KPI ABI v2 guard
         run: python3 tools/tests/test_sys52_sdk_v2_guard.py -v
 
       - name: Per-device bootfish render & Pixel 5 parity test

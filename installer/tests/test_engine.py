@@ -181,8 +181,8 @@ def release(tag: str, kexts: dict, device: str = "redfin", date: str = "2026-01-
     asset = lambda name: {"name": name, "browser_download_url": f"https://github.com/x/{name}", "size": 1, "digest": "sha256:0"}  # noqa: E731
     return {"tag_name": tag, "html_url": "https://github.com/x", "published_at": date, "prerelease": True, "draft": False,
             "assets": [asset(f"namios-kexts-{device}-{tag}.tar.gz"), asset(f"namios-oss-{tag}.tar.gz")],
-            "manifest": {"device": device, "kpi_abi_version": 1, "git_sha": "x", "kexts": [
-                {"name": n, "version": v, "size_bytes": 5, "sha256": sha, "kpi_abi_version": 1} for n, (v, sha) in kexts.items()]}}
+            "manifest": {"device": device, "kpi_abi_version": 2, "git_sha": "x", "kexts": [
+                {"name": n, "version": v, "size_bytes": 5, "sha256": sha, "kpi_abi_version": 2} for n, (v, sha) in kexts.items()]}}
 
 
 # ---- boot images and kexts
@@ -208,7 +208,7 @@ def system(tmp_path: Path):
 def test_kexts_can_be_left_out_and_put_back(system):
     manager, img, kext = system
     seen = manager.describe(img)
-    assert seen["device"] == "redfin" and seen["can_change"] and seen["abi"] == 1
+    assert seen["device"] == "redfin" and seen["can_change"] and seen["abi"] == 2
     ids = {k["name"]: k["file"] for k in seen["kexts"]}
     assert set(ids) == {"touch", "panel"} and all(ids.values())
 
@@ -219,9 +219,9 @@ def test_kexts_can_be_left_out_and_put_back(system):
     none = manager.save(img, [], log=quiet, out=img.with_name("none.img"))
     assert none["kexts"] == [] and none["crc"] is None
 
-    newer = manager.add([kext("touch", version="2.0.0")])[0]
+    newer = manager.add([kext("touch", version="2.0.1")])[0]
     swapped = manager.save(img, [ids["panel"], newer.id], log=quiet, out=img.with_name("new.img"))
-    assert {k["name"]: k["version"] for k in swapped["kexts"]} == {"panel": "1.2.3", "touch": "2.0.0"}
+    assert {k["name"]: k["version"] for k in swapped["kexts"]} == {"panel": "2.0.0", "touch": "2.0.1"}
 
 
 def test_an_image_whose_kext_files_are_elsewhere(system, monkeypatch):
@@ -239,9 +239,9 @@ def test_an_image_whose_kext_files_are_elsewhere(system, monkeypatch):
     at, n = spans["panel"]
     assert inside.manifest["entries"][0]["text_rx"] == spans["touch"] and not any(blob[at - base:at - base + n])
 
-    newer = manager.add([kext("panel", version="2.0.0", undef_symbol="_printf")])[0]
+    newer = manager.add([kext("panel", version="2.0.1", undef_symbol="_printf")])[0]
     swapped = manager.save(img, [newer.id], keep=["touch"], log=quiet, out=img.with_name("swapped.img"))
-    assert [(k["name"], k["version"], bool(k["file"])) for k in swapped["kexts"]] == [("panel", "2.0.0", True), ("touch", "1.2.3", False)]
+    assert [(k["name"], k["version"], bool(k["file"])) for k in swapped["kexts"]] == [("panel", "2.0.1", True), ("touch", "2.0.0", False)]
     assert parts(swapped["path"])["touch"] == before["touch"]
     again = manager.save(Path(swapped["path"]), [newer.id], keep=["touch"], log=quiet, out=img.with_name("again.img"))
     assert parts(again["path"]) == parts(swapped["path"])

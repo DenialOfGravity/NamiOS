@@ -34,6 +34,42 @@ CONFIG_DIR = os.path.join(REPO_ROOT, "xnu", "src", "config")
 CORE_EXPORTS = os.path.join(REPO_ROOT, "tools", "nami-core.exports")
 REDWOOD_NET_H = os.path.join(REPO_ROOT, "xnu", "src", "bsd", "sys", "redwood_net.h")
 DEPRECATED_EXPORTS_MARKER = "# --- DEPRECATED v1 compat"
+# Symbols removed in the KPI ABI v2 cutover (SYS-56): must not reappear in nami-core.exports or driver sources.
+REMOVED_V1_KPI_FUNCTIONS = (
+    "nami_kpi_io_map_unmappable",
+    "nami_kpi_io_map_wcomb",
+    "nami_kpi_clean_dcache",
+    "nami_kpi_clean_dcache64",
+    "nami_kpi_clean_poc_dcache",
+    "nami_kpi_flush_poc_dcache",
+    "nami_kpi_kernel_uuid_string",
+    "sweet_smc",
+    "nami_kpi_kmem_alloc",
+    "nami_kpi_kmem_free",
+    "nami_kpi_vnode_size",
+    "nami_kpi_vnode_setsize",
+    "nami_kpi_cpu_broadcast_xcall_simple",
+    "sweet_spi_attach",
+    "sweet_spi_route_any",
+    "sweet_spi_mask",
+    "sweet_vmmu_pin_user",
+    "sweet_vmmu_pin_phys",
+    "sweet_vmmu_pin_surface",
+    "sweet_vmmu_pa",
+    "sweet_vmmu_unpin",
+    "sweet_vmmu_alloc_kbuf",
+    "sweet_venus_surf_acquire",
+    "sweet_venus_surf_lock",
+    "sweet_venus_surf_unlock",
+    "sweet_venus_surf_release",
+)
+V1_COMPAT_FILES = (
+    os.path.join(REPO_ROOT, "xnu", "src", "bsd", "dev", "nami", "core", "nami_kpi.h"),
+    os.path.join(REPO_ROOT, "xnu", "src", "bsd", "dev", "nami", "core", "nami_kpi.c"),
+    os.path.join(REPO_ROOT, "xnu", "src", "osfmk", "arm64", "nami_gic_spi.h"),
+    os.path.join(REPO_ROOT, "xnu", "src", "osfmk", "platform", "nami", "nami_gic_spi.c"),
+    os.path.join(REPO_ROOT, "xnu", "src", "iokit", "Kernel", "arm", "nami", "NamiVideoMMU.cpp"),
+)
 DRIVER_DIRS = [
     os.path.join(REPO_ROOT, "xnu", "src", "bsd", "dev", "nami", "core"),
     os.path.join(REPO_ROOT, "xnu", "src", "bsd", "dev", "nami", "qcom"),
@@ -85,12 +121,14 @@ def check_abi_header(errors: list[str]) -> None:
             errors.append(f"core/nami_abi.h missing required symbol {sym}")
 
 
-def check_kpi_version(errors: list[str]) -> None:
+def check_kpi_version(errors: list[str]) -> int:
     kpi_h = os.path.join(CORE_DIR, "nami_kpi.h")
     kpi_c = os.path.join(CORE_DIR, "nami_kpi.c")
     h_txt = strip_comments(open(kpi_h, encoding="utf-8").read())
     c_txt = strip_comments(open(kpi_c, encoding="utf-8").read())
-    if not re.search(r"#\s*define\s+NAMI_KPI_ABI_VERSION\s+\d+u?\b", h_txt):
+    vm = re.search(r"#\s*define\s+NAMI_KPI_ABI_VERSION\s+(\d+)u?\b", h_txt)
+    kpi_ver = int(vm.group(1)) if vm else 0
+    if not vm:
         errors.append("core/nami_kpi.h missing #define NAMI_KPI_ABI_VERSION")
     if not re.search(r"\buint32_t\s+nami_kpi_abi_version\s*\(\s*void\s*\)\s*;", h_txt):
         errors.append("core/nami_kpi.h missing declaration uint32_t nami_kpi_abi_version(void)")
@@ -101,6 +139,7 @@ def check_kpi_version(errors: list[str]) -> None:
         body = extract_brace_body(c_txt, m.end() - 1) or ""
         if "return NAMI_KPI_ABI_VERSION" not in body:
             errors.append("core/nami_kpi.c nami_kpi_abi_version() does not return NAMI_KPI_ABI_VERSION")
+    return kpi_ver
 
 
 def discover_interfaces(errors: list[str]) -> tuple[dict[str, dict], dict[str, tuple[str, str]]]:
@@ -332,17 +371,39 @@ def parse_deprecated_kpi_header(errors: list[str]) -> list[str]:
 def check_v1_compat_hygiene(
     errors: list[str],
     *,
+    kpi_ver: int = 2,
     kexts_dir: str | None = None,
 ) -> tuple[int, int, int]:
     """
     Verify:
       - active tools/nami-core.exports has 0 overlap with xnu/src/config/*.exports
-      - 0 in-tree driver source files call deprecated v1 symbols from core/nami_kpi.h
-      - when --kexts DIR is given, 0 .kext Mach-Os import any deprecated v1 symbol
+      - under KPI ABI v2+, zero NAMI_KPI_ABI_V1_COMPAT blocks or deprecated v1 shims remain
+      - 0 in-tree driver source files call removed/deprecated v1 symbols
+      - when --kexts DIR is given, 0 .kext Mach-Os import any removed/deprecated v1 symbol
     Returns (active_exports_count, deprecated_exports_count, kext_checked_count).
     """
     active_exp, dep_exp = parse_core_exports(errors)
-    dep_kpi_fns = parse_deprecated_kpi_header(errors)
+    if kpi_ver >= 2:
+        if dep_exp:
+            errors.append(
+                f"tools/nami-core.exports still contains {len(dep_exp)} deprecated v1 compat export(s) under KPI ABI v{kpi_ver}"
+            )
+        for fp in V1_COMPAT_FILES:
+            if os.path.isfile(fp):
+                txt = open(fp, encoding="utf-8", errors="replace").read()
+                if "NAMI_KPI_ABI_V1_COMPAT" in txt:
+                    errors.append(
+                        f"{os.path.relpath(fp, REPO_ROOT)}: leftover NAMI_KPI_ABI_V1_COMPAT under KPI ABI v{kpi_ver}"
+                    )
+        removed_sym_set = {f"_{fn}" for fn in REMOVED_V1_KPI_FUNCTIONS}
+        reintroduced = sorted(set(active_exp) & removed_sym_set)
+        if reintroduced:
+            errors.append(
+                f"tools/nami-core.exports reintroduces removed v1 symbol(s): {reintroduced}"
+            )
+        dep_kpi_fns = list(REMOVED_V1_KPI_FUNCTIONS)
+    else:
+        dep_kpi_fns = parse_deprecated_kpi_header(errors)
 
     # Check active nami-core.exports has zero overlap with Apple's config/*.exports
     apple_syms: set[str] = set()
@@ -419,12 +480,12 @@ def main() -> int:
 
     errors: list[str] = []
     check_abi_header(errors)
-    check_kpi_version(errors)
+    kpi_ver = check_kpi_version(errors)
     target_structs, reg_fns = discover_interfaces(errors)
     check_structs(target_structs, errors)
     fn_locations = check_registrations(target_structs, reg_fns, errors)
     registrant_count = check_in_tree_registrants(target_structs, errors)
-    active_exp_n, dep_exp_n, kext_n = check_v1_compat_hygiene(errors, kexts_dir=args.kexts)
+    active_exp_n, dep_exp_n, kext_n = check_v1_compat_hygiene(errors, kpi_ver=kpi_ver, kexts_dir=args.kexts)
 
     if args.verbose:
         print(f"Audited {len(target_structs)} versioned structs, {len(reg_fns)} registration functions, "

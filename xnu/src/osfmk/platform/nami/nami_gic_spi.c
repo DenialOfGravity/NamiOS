@@ -433,27 +433,6 @@ nami_gic_register_lpi_dispatcher(bool (*fn)(uint32_t intid))
 	os_atomic_store(&nami_lpi_dispatcher, fn, release);
 }
 
-#if NAMI_KPI_ABI_V1_COMPAT
-bool
-sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg)
-{
-	uint32_t flags = edge ? NAMI_GIC_IRQ_EDGE_RISING : NAMI_GIC_IRQ_LEVEL_HIGH;
-	return nami_gic_irq_attach(intid, flags, fn, arg) == 0;
-}
-
-bool
-sweet_spi_route_any(uint32_t intid)
-{
-	return nami_gic_irq_set_affinity(intid, NAMI_GIC_IRQ_AFFINITY_ANY) == 0;
-}
-
-void
-sweet_spi_mask(uint32_t intid, bool masked)
-{
-	nami_gic_irq_set_mask(intid, masked);
-}
-#endif /* NAMI_KPI_ABI_V1_COMPAT */
-
 void
 sweet_gic_cpu_resume(void)
 {

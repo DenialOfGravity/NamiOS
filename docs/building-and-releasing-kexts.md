@@ -53,10 +53,7 @@ They apply to `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/n
 From Apple's own exports, use `vnode_getattr()`/`vnode_setattr()`, `cpu_broadcast_xcall()`, `kmem_alloc_external()` and
 `flush_dcache*`. Display, GPU, video and camera drivers share buffers through `nami_surface_*`
 ([`core/nami_surface.h`](../xnu/src/bsd/dev/nami/core/nami_surface.h)), which describes linear, UBWC, AFBC, AFRC, DCC and
-NVIDIA block layouts.
-
-**Do not use anything under `#if NAMI_KPI_ABI_V1_COMPAT`.** Those are old wrappers, kept so that already built v1 kexts still
-load. The audits fail if a driver in this repository imports one.
+NVIDIA block layouts. All legacy v1 compatibility shims were removed in `NAMI_KPI_ABI_VERSION = 2` (`SYS-56`).
 
 ---
 
@@ -108,7 +105,7 @@ This is a complete panel driver that compiles and links. It accepts only its own
 #include "nami_panel.h"
 #include "nami_startup.h"
 
-NAMI_KEXT_META("NamiPanelMyPanel", "1.0.0");
+NAMI_KEXT_META("NamiPanelMyPanel", "2.0.0");
 
 static bool
 mypanel_probe(const struct nami_panel_probe_info *info)
@@ -161,7 +158,7 @@ Keep **board config** (`devices/<codename>/device.toml`: physical addresses, IRQ
 `kexts/periph/`: state machines and IOKit services) separate.
 
 A data-profile kext needs **zero** vendor kext dependencies (`depends = []`), compiles cleanly against the standalone
-`nami-kext-sdk` with `-DNAMI_KPI_ABI_V1_COMPAT=0`, and registers via `NAMI_PROFILE_INIT_ENTRY` so it always runs at
+KPI ABI v2 `nami-kext-sdk`, and registers via `NAMI_PROFILE_INIT_ENTRY` so it always runs at
 `STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND)` before `InitIOKit()` or any driver probe:
 
 ```c
@@ -169,7 +166,7 @@ A data-profile kext needs **zero** vendor kext dependencies (`depends = []`), co
 #include "nami_kext.h"
 #include "nami_profile.h"
 
-NAMI_KEXT_META("NamiMySensorProfile", "1.0.0");
+NAMI_KEXT_META("NamiMySensorProfile", "2.0.0");
 
 static const struct my_sensor_profile g_sensor_tbl = { /* ... */ };
 
@@ -215,6 +212,8 @@ linker) and XNU's kernel headers. The headers come from either of these:
 > `sys/cprotect.h` needs the kernel build.
 
 ```bash
+python3 tools/mk-nami-kext.py --kext-toml kext.toml -o out/NamiPanelMyPanel.kext
+# or directly from source files (with NAMI_KEXT_META in the source, or --bundle-meta NAME:2.0.0):
 python3 tools/mk-nami-kext.py -o out/NamiPanelMyPanel.kext nami_panel_mypanel.c
 python3 tools/nami-kext-link.py inspect out/NamiPanelMyPanel.kext       # what it defines and imports
 
@@ -336,9 +335,20 @@ constructors, IOKit classes, root disks, startup entries by rank. A rejected kex
 
 | Number | Meaning | Raise it when |
 |---|---|---|
-| `NAMI_KPI_ABI_VERSION`, now `1` | Contract between the base kernel and all kexts | `core/nami_kpi` or the kext list format changes incompatibly |
+| `NAMI_KPI_ABI_VERSION`, now `2` | Contract between the base kernel and all kexts | `core/nami_kpi` or the kext list format changes incompatibly |
 | `*_OPS_ABI_VERSION` | Contract of one ops table | that table changes incompatibly |
-| `version` in `kext.toml` | One kext's own version, `MAJOR.MINOR.PATCH` | that kext changes |
+| `version` in `kext.toml` | One kext's own strict numeric SemVer `MAJOR.MINOR.PATCH` (max 23 chars, no git-SHA suffixes, `MAJOR >= kpi_abi_version`; `2.0.0` baseline on KPI v2) | that kext changes (mandatory before any release) |
+
+**Mandatory release version-bump workflow (`SYS-56`)**
+
+So the installer's Kext Manager detects updated kexts cleanly by SemVer, every kext whose `sources`, `kext.toml`, or `kpi_abi_version` changed since the previous `v*` release tag must increment its `version`:
+
+```bash
+python3 tools/build-device-kexts.py --check-versions            # verify against latest v* tag (or --since REF)
+python3 tools/build-device-kexts.py --bump-versions             # bump X.Y.Z -> X.Y.(Z+1) (or <abi>.0.0 on ABI bump)
+```
+
+`tools/mk-release.py` enforces this check by default against the latest `v*` tag (override with `--since-tag TAG`, or `--no-version-check` for local dry-runs) and verifies every compiled `.kext` binary's embedded `version` and `kpi_abi_version` match `kext.toml` and the release's base kernel. Third-party kext repos receive the same `tools/kext_version.py` helper inside `nami-kext-sdk/tools/`.
 
 **A full release pack:** the driverless kernel, shim, SDK, kexts, Metal driver, open-source phone tools, licence texts, manifest
 and checksums. It uploads nothing.
@@ -355,22 +365,14 @@ stops and names the command that makes it. The SDK takes XNU's headers from your
 
 **Publishing your own kext or pack**
 
-- [ ] State the `NAMI_KPI_ABI_VERSION` and the NamiOS release or commit you built against.
+- [ ] State the `NAMI_KPI_ABI_VERSION` (currently `2`) and the NamiOS release or commit you built against.
+- [ ] Use strict numeric SemVer `MAJOR.MINOR.PATCH` (`MAJOR >= kpi_abi_version`, max 23 chars) and bump `version` on every release.
 - [ ] Include no Apple files, firmware or device dumps. Say which files users pull from their own phone.
 - [ ] Say how each part was tested: `host-only`, `verified (driver)`, `verified (userland)` or `human-verified`, and on which phone.
 - [ ] Keep addresses in `devices/<codename>/device.toml`, not in the code.
 - [ ] Pass the checks in [3.4](#34-before-you-send-it).
 - [ ] To show it on the project website, add an entry: [kexts/community/README.md](../kexts/community/README.md).
 - [ ] Send reusable drivers upstream, so that other phones get them too: [CONTRIBUTING.md](../CONTRIBUTING.md).
-
-### Planned 1-step `NAMI_KPI_ABI_VERSION = 2` cutover checklist
-
-`NAMI_KPI_ABI_VERSION` intentionally remains `1u` while v1 kext compatibility is preserved. Every in-tree driver already compiles cleanly with `-DNAMI_KPI_ABI_V1_COMPAT=0` and imports `0` deprecated v1 symbols (enforced on every push/PR by [`tools/tests/test_sys52_sdk_v2_guard.py`](../tools/tests/test_sys52_sdk_v2_guard.py)). When the maintainer chooses to execute the intentional breaking v2 cutover, complete these steps in a single commit (zero driver source edits required):
-
-- [ ] Remove the `#if NAMI_KPI_ABI_V1_COMPAT` blocks in `xnu/src/bsd/dev/nami/core/nami_kpi.{h,c}`, `xnu/src/osfmk/arm64/nami_gic_spi.h`, `xnu/src/osfmk/platform/nami/nami_gic_spi.c`, and `xnu/src/iokit/Kernel/arm/nami/NamiVideoMMU.cpp`.
-- [ ] Delete everything below `# --- DEPRECATED v1 compat` in [`tools/nami-core.exports`](../tools/nami-core.exports).
-- [ ] Bump `#define NAMI_KPI_ABI_VERSION 2u` in [`xnu/src/bsd/dev/nami/core/nami_kpi.h`](../xnu/src/bsd/dev/nami/core/nami_kpi.h) and `kpi_abi_version = 2` in every `kexts/**/kext.toml` and `devices/*/kexts.toml` (plus update the expected ABI version in `tools/tests/test_nami_kext.py` and `tools/tests/test_sys52_sdk_v2_guard.py`).
-- [ ] Rebuild the `NAMI_NO_DRIVERS=1` base kernel, full-driver kernel, and all device `.kext` bundles (`pa27 kexts --device redfin`), then verify `check-nami-abi.py --check`, `layer-audit.py --check`, `test_nami_kext.py`, `test_sys52_sdk_v2_guard.py`, and a Pixel 5 RAM-boot before tagging a release with `tools/mk-release.py`.
 
 ---
 

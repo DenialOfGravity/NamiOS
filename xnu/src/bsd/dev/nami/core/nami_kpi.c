@@ -6,8 +6,6 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
-#define NAMI_KPI_INTERNAL_IMPL 1
-
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/proc_internal.h>
@@ -36,18 +34,13 @@ extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
 extern struct processor *thread_bind(struct processor *processor);
 extern vm_offset_t io_map(vm_offset_t phys_addr, vm_size_t size, unsigned int flags,
     vm_prot_t prot, bool unmappable);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
-extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern vm_map_address_t phystokv(uint64_t pa);
 extern boolean_t pmap_valid_address(uint64_t pa);
 extern uint64_t ml_get_hwclock(void);
-extern char kernel_uuid_string[];
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
     void *parameter, integer_t priority, thread_t *new_thread);
-extern unsigned int cpu_broadcast_xcall_simple(boolean_t self_xcall,
-    void (*func)(void *), void *parm);
 extern kern_return_t vm_shared_region_start_address(vm_shared_region_t, mach_vm_offset_t *);
 struct sync_args;
 extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
@@ -312,7 +305,7 @@ nami_kpi_smccc_call(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 }
 
 /*
- * Vendor SCM/TEE hook registration for /dev/pmem PMEM_SMC and v1 compat sweet_smc.
+ * Vendor SCM/TEE hook registration for /dev/pmem PMEM_SMC.
  */
 static const struct nami_scm_ops * _Atomic g_nami_scm_ops;
 
@@ -589,92 +582,5 @@ nami_kpi_csblob_is_writable_unattached(struct cs_blob *blob)
 {
 	return blob != NULL && blob != blob->csb_ro_addr && blob->csb_entitlements == NULL;
 }
-
-/* ==========================================================================
- * DEPRECATED v1 compat shims (kept for NAMI_KPI_ABI_VERSION=1; drop on v2)
- * ========================================================================== */
-#if NAMI_KPI_ABI_V1_COMPAT
-
-vm_offset_t
-nami_kpi_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags)
-{
-	return ml_io_map_unmappable(phys_addr, size, flags);
-}
-
-vm_offset_t
-nami_kpi_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size)
-{
-	return ml_io_map_wcomb(phys_addr, size);
-}
-
-void
-nami_kpi_clean_dcache(vm_offset_t addr, unsigned count, int phys)
-{
-	clean_dcache(addr, count, phys);
-}
-
-void
-nami_kpi_clean_dcache64(addr64_t addr, unsigned count, int phys)
-{
-	clean_dcache64(addr, count, phys);
-}
-
-void
-nami_kpi_clean_poc_dcache(vm_offset_t va, size_t length)
-{
-	CleanPoC_DcacheRegion(va, length);
-}
-
-void
-nami_kpi_flush_poc_dcache(vm_offset_t va, size_t length)
-{
-	FlushPoC_DcacheRegion(va, length);
-}
-
-const char *
-nami_kpi_kernel_uuid_string(void)
-{
-	return kernel_uuid_string;
-}
-
-void
-sweet_smc(uint64_t x[8])
-{
-	nami_scm_dispatch(x);
-}
-
-kern_return_t
-nami_kpi_kmem_alloc(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
-    uint32_t flags, vm_tag_t tag)
-{
-	return kmem_alloc(map, addrp, size, (kma_flags_t)flags, tag);
-}
-
-void
-nami_kpi_kmem_free(vm_map_t map, vm_offset_t addr, vm_size_t size)
-{
-	kmem_free(map, addr, size);
-}
-
-errno_t
-nami_kpi_vnode_size(vnode_t vp, off_t *sizep, vfs_context_t ctx)
-{
-	return vnode_size(vp, sizep, ctx);
-}
-
-errno_t
-nami_kpi_vnode_setsize(vnode_t vp, off_t size, int ioflag, vfs_context_t ctx)
-{
-	return vnode_setsize(vp, size, ioflag, ctx);
-}
-
-unsigned int
-nami_kpi_cpu_broadcast_xcall_simple(boolean_t self_xcall,
-    void (*func)(void *), void *parm)
-{
-	return cpu_broadcast_xcall_simple(self_xcall, func, parm);
-}
-
-#endif /* NAMI_KPI_ABI_V1_COMPAT */
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -872,7 +872,7 @@ def pack_oss_release(
             kstage = tmp / "kexts-pack"
             (kstage / "kexts").mkdir(parents=True)
             for kf in staged_kexts:
-                meta = nkl.read_kext_meta(kf) if nkl is not None else {"name": kf.stem, "version": "0.0.0", "kpi_abi_version": 1}
+                meta = nkl.read_kext_meta(kf) if nkl is not None else {"name": kf.stem, "version": "0.0.0", "kpi_abi_version": 2}
                 shutil.copy2(kf, kstage / "kexts" / kf.name)
                 kext_records.append({
                     "filename": kf.name,

@@ -5,6 +5,7 @@ and enforcing the strict NamiOS KPI export allowlist (SYS-29).
 
 Usage:
   python3 tools/mk-nami-kext.py -o OUT.kext [options] SRC1.c [SRC2.cpp ...]
+  python3 tools/mk-nami-kext.py --kext-toml path/to/kext.toml [-o OUT.kext] [options]
   python3 tools/mk-nami-kext.py --export-sdk OUT_SDK_DIR
 """
 from __future__ import annotations
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +39,10 @@ def _load_module(name: str, path: Path):
 
 def _load_linker():
     return _load_module("nami_kext_link", TOOLS_DIR / "nami-kext-link.py")
+
+
+def _load_kext_version():
+    return _load_module("kext_version", TOOLS_DIR / "kext_version.py")
 
 
 def find_toolchain() -> tuple[Path, Path]:
@@ -242,10 +248,10 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     exports = nkl.dump_kpi_export_list(xnu_src / "config")
     (dest_dir / "kpi-exports.txt").write_text("\n".join(exports) + "\n", encoding="utf-8")
 
-    # Host kext tools, so that kexts can be built and checked with the SDK alone
+    # Host kext tools, so that kexts can be built, checked, and versioned with the SDK alone
     tools_dst = dest_dir / "tools"
     tools_dst.mkdir()
-    for tname in ("mk-nami-kext.py", "nami-kext-link.py"):
+    for tname in ("mk-nami-kext.py", "nami-kext-link.py", "kext_version.py"):
         shutil.copy2(repo_root / "tools" / tname, tools_dst / tname)
 
     shutil.copyfile(sdk_files / "README.md", dest_dir / "README.md")
@@ -263,6 +269,104 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     }
     (dest_dir / "nami-kext-sdk.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
+
+
+def load_kext_toml(
+    toml_path: Path,
+    *,
+    sdk_dir: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict:
+    """Parse and validate a `kext.toml` manifest for standalone or in-tree building."""
+    kv = _load_kext_version()
+    nkl = _load_linker()
+    mf = toml_path.expanduser().resolve()
+    if not mf.is_file():
+        raise FileNotFoundError(f"kext.toml not found: {mf}")
+
+    cfg = tomllib.loads(mf.read_text(encoding="utf-8"))
+    kd = cfg.get("kext") if isinstance(cfg.get("kext"), dict) else cfg
+    if not isinstance(kd, dict):
+        raise RuntimeError(f"{mf}: invalid kext.toml structure")
+
+    name = kd.get("name", "")
+    if not isinstance(name, str) or not name.strip():
+        raise RuntimeError(f"{mf}: missing valid 'name'")
+
+    version = kd.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise RuntimeError(f"{mf}: kext '{name}' missing valid string 'version'")
+
+    effective_sdk = sdk_dir if sdk_dir is not None else default_xnu_sdk()
+    if is_nami_kext_sdk(effective_sdk):
+        expected_abi = kv.read_expected_kpi_abi(effective_sdk, default=nkl.NAMI_KPI_ABI_VERSION_DEFAULT)
+    else:
+        expected_abi = kv.read_expected_kpi_abi(repo_root, default=nkl.read_header_kpi_abi_version(repo_root))
+
+    raw_abi = kd.get("kpi_abi_version")
+    if raw_abi is None:
+        raise RuntimeError(f"{mf}: kext '{name}' missing required 'kpi_abi_version'")
+    kv.validate_kext_version(
+        version,
+        kpi_abi_version=raw_abi,
+        expected_kpi_abi=expected_abi,
+        name=name,
+        manifest_path=mf,
+    )
+
+    sources_raw = kd.get("sources", [])
+    if not isinstance(sources_raw, list) or not sources_raw:
+        raise RuntimeError(f"{mf}: kext '{name}' defines no sources")
+
+    def _resolve_rel(raw: str, *, expect_dir: bool = False) -> Path:
+        p = Path(raw)
+        if p.is_absolute():
+            return p
+        cand = mf.parent / p
+        if cand.is_dir() if expect_dir else cand.is_file():
+            return cand
+        if not is_nami_kext_sdk(effective_sdk):
+            repo_cand = repo_root / p
+            if repo_cand.is_dir() if expect_dir else repo_cand.is_file():
+                return repo_cand
+        return cand
+
+    sources: list[Path] = []
+    for raw in sources_raw:
+        if not isinstance(raw, str) or not raw.strip():
+            raise RuntimeError(f"{mf}: kext '{name}' has empty source entry")
+        rp = _resolve_rel(raw, expect_dir=False)
+        if not rp.is_file():
+            raise FileNotFoundError(f"{mf}: kext '{name}' source not found: {raw} (resolved: {rp})")
+        sources.append(rp)
+
+    include_dirs: list[Path] = []
+    for raw in kd.get("include_dirs", []):
+        if not isinstance(raw, str) or not raw.strip():
+            raise RuntimeError(f"{mf}: kext '{name}' has empty include_dirs entry")
+        rp = _resolve_rel(raw, expect_dir=True)
+        if not rp.is_dir():
+            raise FileNotFoundError(f"{mf}: kext '{name}' include_dir not found: {raw} (resolved: {rp})")
+        include_dirs.append(rp)
+
+    extra_cflags = kd.get("extra_cflags", [])
+    if not isinstance(extra_cflags, list) or not all(isinstance(x, str) for x in extra_cflags):
+        raise RuntimeError(f"{mf}: kext '{name}' has invalid 'extra_cflags'")
+
+    in_tree_flag = bool(kd.get("in_tree", False))
+    if is_nami_kext_sdk(effective_sdk):
+        in_tree_flag = False
+
+    return {
+        "name": name,
+        "version": version,
+        "kpi_abi_version": int(raw_abi),
+        "sources": sources,
+        "include_dirs": include_dirs,
+        "extra_cflags": list(extra_cflags),
+        "in_tree": in_tree_flag,
+        "manifest": str(mf),
+    }
 
 
 def compile_kext(
@@ -379,6 +483,8 @@ def compile_kext(
         compile_sources = list(sources)
         if bundle_meta is not None:
             bname, bver = bundle_meta
+            kv = _load_kext_version()
+            kv.parse_semver(bver, context=f"bundle_meta '{bname}'")
             meta_src = tmp / "__nami_bundle_meta.c"
             meta_src.write_text(
                 '#include "nami_kext.h"\n'
@@ -472,6 +578,7 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=None, help="base kernel Mach-O for immediate KPI/ABI check")
     ap.add_argument("--exports-dir", type=Path, default=None, help="KPI export directory or kpi-exports.txt")
     ap.add_argument("--dep-kext", action="append", type=Path, default=[], help="peer .kext providing inter-kext imports (repeatable)")
+    ap.add_argument("--kext-toml", type=Path, default=None, help="build from kext.toml (validates SemVer & KPI ABI, stamps NAMI_KEXT_META)")
     ap.add_argument("--bundle-meta", default=None, help="auto-emit NAMI_KEXT_META(name, version) as NAME:VERSION")
     ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel compile workers (0 = auto)")
     ap.add_argument("-I", dest="includes", action="append", type=Path, default=[], help="extra include dir")
@@ -493,40 +600,74 @@ def main() -> int:
                 f"(abi={manifest['kpi_abi_version']}, headers={manifest['headers']}, exports={manifest['kpi_exports']})"
             )
             return 0
-        if not args.output or not args.sources:
-            ap.error("-o/--output and at least one source file are required")
+        sources = list(args.sources)
+        includes = list(args.includes)
+        extra_cflags = list(args.extra_cflag)
+        in_tree = bool(args.in_tree)
+        out_path = args.output
         bmeta = None
-        if args.bundle_meta:
-            if ":" not in args.bundle_meta:
-                ap.error("--bundle-meta must be NAME:VERSION")
-            bname, bver = args.bundle_meta.split(":", 1)
-            bmeta = (bname, bver)
+        expected_toml_abi: int | None = None
+
+        if args.kext_toml is not None:
+            if args.bundle_meta:
+                ap.error("use either --kext-toml or --bundle-meta, not both")
+            tinfo = load_kext_toml(args.kext_toml, sdk_dir=args.sdk, repo_root=REPO_ROOT)
+            sources = list(tinfo["sources"]) + sources
+            includes = list(tinfo["include_dirs"]) + includes
+            extra_cflags = list(tinfo["extra_cflags"]) + extra_cflags
+            if tinfo["in_tree"]:
+                in_tree = True
+            bmeta = (tinfo["name"], tinfo["version"])
+            expected_toml_abi = tinfo["kpi_abi_version"]
+            if out_path is None:
+                out_path = Path(f"{tinfo['name']}.kext")
+        else:
+            if not out_path or not sources:
+                ap.error("-o/--output and at least one source file are required (or pass --kext-toml)")
+            if args.bundle_meta:
+                if ":" not in args.bundle_meta:
+                    ap.error("--bundle-meta must be NAME:VERSION")
+                bname, bver = args.bundle_meta.split(":", 1)
+                bmeta = (bname, bver)
+
         info = compile_kext(
-            args.sources,
-            args.output,
+            sources,
+            out_path,
             sdk_dir=args.sdk,
             xnu_build_dir=args.xnu_build_dir,
             kernel_path=args.kernel,
             exports_dir=args.exports_dir,
             dep_kexts=args.dep_kext,
             bundle_meta=bmeta,
-            include_dirs=args.includes,
+            include_dirs=includes,
             defines=args.defines,
-            extra_cflags=args.extra_cflag,
-            in_tree=args.in_tree,
+            extra_cflags=extra_cflags,
+            in_tree=in_tree,
             check_meta=not args.no_abi_check,
             check_kpi=not args.allow_private,
             jobs=args.jobs,
             verbose=args.verbose,
         )
         meta = info.get("meta")
+        if meta and expected_toml_abi is not None and bmeta is not None:
+            if (
+                meta["name"] != bmeta[0]
+                or meta["version"] != bmeta[1]
+                or meta["kpi_abi_version"] != expected_toml_abi
+            ):
+                out_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"{out_path}: embedded metadata {meta['name']}@{meta['version']} "
+                    f"(abi={meta['kpi_abi_version']}) does not match {args.kext_toml} "
+                    f"({bmeta[0]}@{bmeta[1]}, abi={expected_toml_abi})"
+                )
         if meta:
             print(
                 f"built {meta['name']}@{meta['version']} (abi={meta['kpi_abi_version']}, "
-                f"{info['size']} bytes, {len(meta['undef_symbols'])} KPI imports) -> {args.output}"
+                f"{info['size']} bytes, {len(meta['undef_symbols'])} KPI imports) -> {out_path}"
             )
         else:
-            print(f"built {args.output} ({info['size']} bytes)")
+            print(f"built {out_path} ({info['size']} bytes)")
         return 0
     except Exception as exc:
         print(f"mk-nami-kext: ERROR: {exc}", file=sys.stderr)

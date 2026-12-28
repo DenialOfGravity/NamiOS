@@ -20,8 +20,8 @@ from installer.tests.test_installer import _make_synthetic_kext
 
 quiet = lambda *_a: None  # noqa: E731
 OLD, NEW = "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"
-COMMUNITY = {"name": "MyTouch", "version": "1.1.0", "author": "someone", "description": "Touch", "license": "MIT", "source": "https://example.com/s",
-             "kpi_abi_version": 1, "devices": ["bramble"], "verification": "host-only", "replaces": "", "tested_on": [], "category": "periph/touch",
+COMMUNITY = {"name": "MyTouch", "version": "2.1.0", "author": "someone", "description": "Touch", "license": "MIT", "source": "https://example.com/s",
+             "kpi_abi_version": 2, "devices": ["bramble"], "verification": "host-only", "replaces": "", "tested_on": [], "category": "periph/touch",
              "download": {"url": "https://example.com/k", "sha256": "f" * 64, "size_bytes": 9}}
 
 
@@ -40,7 +40,7 @@ def app(tmp_path: Path, monkeypatch):
     httpd.server_close()
 
 
-def _file(state, tmp_path: Path, name: str, version: str = "1.0.0", mark: str = ""):
+def _file(state, tmp_path: Path, name: str, version: str = "2.0.0", mark: str = ""):
     """A kext in the library. `mark`: another build of the same version."""
     path = _make_synthetic_kext(tmp_path / f"{name}{version}{mark}.kext", name=name, version=version)
     if mark:
@@ -51,10 +51,10 @@ def _file(state, tmp_path: Path, name: str, version: str = "1.0.0", mark: str = 
 def test_what_counts_as_an_update(app, tmp_path: Path, monkeypatch):
     state, call = app
     old, new = _file(state, tmp_path, "NamiAMFI", mark="old"), hashlib.sha256(b"new").hexdigest()       # the same version in both releases
-    same, mine, less = _file(state, tmp_path, "NamiFPC"), _file(state, tmp_path, "QcomSoC", mark="mine"), _file(state, tmp_path, "NamiRT5514", "0.9.0")
+    same, mine, less = _file(state, tmp_path, "NamiFPC"), _file(state, tmp_path, "QcomSoC", mark="mine"), _file(state, tmp_path, "NamiRT5514", "2.0.0")
     other = _file(state, tmp_path, "Homemade")
-    now = {"NamiAMFI": ("1.0.0", new), "NamiFPC": ("1.0.0", same.id), "QcomSoC": ("1.0.0", "a" * 64), "NamiRT5514": ("1.0.0", "b" * 64), "QcomAdrenoA6xx": ("1.0.0", "c" * 64)}
-    monkeypatch.setattr(releases, "recent", lambda: [release("v2", now, date=NEW), release("v1", {"NamiAMFI": ("1.0.0", old.id), "NamiFPC": ("1.0.0", same.id)}, date=OLD)])
+    now = {"NamiAMFI": ("2.0.0", new), "NamiFPC": ("2.0.0", same.id), "QcomSoC": ("2.0.0", "a" * 64), "NamiRT5514": ("2.0.1", "b" * 64), "QcomAdrenoA6xx": ("2.0.0", "c" * 64)}
+    monkeypatch.setattr(releases, "recent", lambda: [release("v2", now, date=NEW), release("v1", {"NamiAMFI": ("2.0.0", old.id), "NamiFPC": ("2.0.0", same.id)}, date=OLD)])
     (state.inputs_dir / "NamiOS release").mkdir()
     (state.inputs_dir / "NamiOS release" / "namios-oss-v1.tar.gz").write_bytes(b"x")
     status, got = call("library")
@@ -65,7 +65,7 @@ def test_what_counts_as_an_update(app, tmp_path: Path, monkeypatch):
         "Homemade": "local", "QcomSM7150Profile": "unavailable", "MyTouch": "available"}
     assert [f["tag"] for f in rows["NamiAMFI"]["files"]] == ["v1"] and rows["NamiFPC"]["files"][0]["tag"] == "v2" and rows["QcomSoC"]["files"][0]["tag"] == ""
     gpu, touch = rows["QcomAdrenoA6xx"], rows["MyTouch"]
-    assert gpu["depends"] == ["QcomSoC", "QcomDisplayMDSS"] and "redfin" in gpu["phones"] and gpu["tested"] == ["redfin"] and gpu["latest"]["abi"] == 1 and not gpu["any"]
+    assert gpu["depends"] == ["QcomSoC", "QcomDisplayMDSS"] and "redfin" in gpu["phones"] and gpu["tested"] == ["redfin"] and gpu["latest"]["abi"] == 2 and not gpu["any"]
     assert rows["NamiAMFI"]["any"] and touch["phones"] == ["bramble"] and touch["community"]["author"] == "someone" and touch["depends"] is None
     # What the Kexts tab offers is what is downloaded here
     assert {f["name"] for f in call("kexts")[1]["files"]} == {n for n, k in rows.items() if k["files"]}
@@ -108,7 +108,7 @@ def test_releases_are_read_with_their_manifests(monkeypatch):
     releases._manifest.cache_clear()
     rels = releases.recent()
     assert [r["tag_name"] for r in rels] == ["v2", "v1"]
-    assert releases.pick_for(rels, "redfin", ["bramble"])["tag"] == "v1" and releases.pick_for(rels, "flame", ["bramble", "redfin"])["kexts"][0]["abi"] == 1
+    assert releases.pick_for(rels, "redfin", ["bramble"])["tag"] == "v1" and releases.pick_for(rels, "flame", ["bramble", "redfin"])["kexts"][0]["abi"] == 2
     assert releases.kext_builds(rels) == {"2" * 64: {"tag": "v2", "at": 0}, "1" * 64: {"tag": "v1", "at": 1}}
     first["assets"][-1]["digest"] = "sha256:" + "0" * 64
     sent["https://api.github.com/repos/DenialOfGravity/NamiOS/releases?per_page=30"] = json.dumps([first]).encode()

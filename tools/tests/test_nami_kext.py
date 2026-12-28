@@ -41,6 +41,8 @@ DEFAULT_NODRIVERS_KERNEL = (
 
 
 def _load_module(name: str, path: Path):
+    if name in sys.modules:
+        return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -58,8 +60,8 @@ adt = _load_module("adt", TOOLS_DIR / "adt.py")
 def _make_synthetic_macho_object(
     *,
     meta_name: str = "synth",
-    meta_ver: str = "1.0.0",
-    kpi_abi: int = 1,
+    meta_ver: str = "2.0.0",
+    kpi_abi: int = 2,
     text_bytes: bytes = b"\xc0\x03\x5f\xd6",  # ret
     text_relocs: list[tuple[int, int, int, int, int, int]] | None = None,
     data_const_extra: bytes = b"",
@@ -267,7 +269,7 @@ int main(void) {{
         obj = _make_synthetic_macho_object(
             meta_name="reloc_test",
             meta_ver="2.1.0",
-            kpi_abi=1,
+            kpi_abi=2,
             text_bytes=text_code,
             text_relocs=text_relocs,
             data_const_extra=const_data,
@@ -289,7 +291,7 @@ int main(void) {{
                 kernel_path=Path("/dev/null"),
                 kext_paths=[kp],
                 base_va=base_va,
-                expected_abi=1,
+                expected_abi=2,
                 kernel_syms=kernel_syms,
             )
 
@@ -340,27 +342,31 @@ int main(void) {{
         self.assertEqual(got_val, kernel_syms["_nami_kpi_abi_version"])
 
     def test_abi_mismatch_rejection(self):
-        """Host prelinker must fail closed on KPI ABI version mismatch unless override requested."""
-        obj = _make_synthetic_macho_object(meta_name="bad_abi", meta_ver="0.9.0", kpi_abi=99)
+        """Host prelinker must fail closed on KPI ABI version mismatch (including legacy v1) unless override requested."""
+        obj_bad = _make_synthetic_macho_object(meta_name="bad_abi", meta_ver="99.0.0", kpi_abi=99)
+        obj_v1 = _make_synthetic_macho_object(meta_name="legacy_v1", meta_ver="1.0.0", kpi_abi=1)
         with tempfile.TemporaryDirectory(prefix="nami-kext-abi-") as td:
             kp = Path(td) / "bad_abi.kext"
-            kp.write_bytes(obj)
-            with self.assertRaises(nkl.KextLinkError) as cm:
-                nkl.prelink_kexts(
-                    kernel_path=Path("/dev/null"),
-                    kext_paths=[kp],
-                    base_va=0xFFFFFE0008000000,
-                    expected_abi=1,
-                    kernel_syms={},
-                )
-            self.assertIn("KPI ABI mismatch", str(cm.exception))
+            kp.write_bytes(obj_bad)
+            kp_v1 = Path(td) / "legacy_v1.kext"
+            kp_v1.write_bytes(obj_v1)
+            for cand in (kp, kp_v1):
+                with self.assertRaises(nkl.KextLinkError) as cm:
+                    nkl.prelink_kexts(
+                        kernel_path=Path("/dev/null"),
+                        kext_paths=[cand],
+                        base_va=0xFFFFFE0008000000,
+                        expected_abi=2,
+                        kernel_syms={},
+                    )
+                self.assertIn("KPI ABI mismatch", str(cm.exception))
 
             # Negative-test passthrough embeds kpi_abi=99 so the kernel rejects it cleanly at boot
             blob, _ = nkl.prelink_kexts(
                 kernel_path=Path("/dev/null"),
                 kext_paths=[kp],
                 base_va=0xFFFFFE0008000000,
-                expected_abi=1,
+                expected_abi=2,
                 kernel_syms={},
                 allow_abi_mismatch=True,
             )
@@ -372,8 +378,8 @@ int main(void) {{
         text_code = struct.pack("<2I", 0x94000000, 0xD65F03C0)
         obj = _make_synthetic_macho_object(
             meta_name="priv_test",
-            meta_ver="1.0.0",
-            kpi_abi=1,
+            meta_ver="2.0.0",
+            kpi_abi=2,
             text_bytes=text_code,
             text_relocs=[(0x00, 0, 1, 2, 1, nkl.ARM64_RELOC_BRANCH26)],
             symbols=[("_ml_io_map_unmappable", nkl.N_EXT | nkl.N_UNDF, 0, 0, 0)],
@@ -386,14 +392,14 @@ int main(void) {{
                     kernel_path=Path("/dev/null"),
                     kext_paths=[kp],
                     base_va=0xFFFFFE0008000000,
-                    expected_abi=1,
+                    expected_abi=2,
                     kernel_syms={"_ml_io_map_unmappable": 0xFFFFFE0007200000},
                 )
             self.assertIn("disallowed private kernel symbol", str(cm.exception))
 
     def test_corrupt_manifest_rejection(self):
         """verify_manifest must reject bad magic, bad version, bit-flipped CRC32, and truncation."""
-        obj = _make_synthetic_macho_object(meta_name="crc_test", meta_ver="1.0.0", kpi_abi=1)
+        obj = _make_synthetic_macho_object(meta_name="crc_test", meta_ver="2.0.0", kpi_abi=2)
         base_va = 0xFFFFFE0008000000
         with tempfile.TemporaryDirectory(prefix="nami-kext-crc-") as td:
             kp = Path(td) / "crc_test.kext"
@@ -402,7 +408,7 @@ int main(void) {{
                 kernel_path=Path("/dev/null"),
                 kext_paths=[kp],
                 base_va=base_va,
-                expected_abi=1,
+                expected_abi=2,
                 kernel_syms={},
             )
 
@@ -478,7 +484,7 @@ int main(void) {{
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include "nami_kext.h"
-NAMI_KEXT_META("sdkprobe", "1.0.0");
+NAMI_KEXT_META("sdkprobe", "2.0.0");
 class NamiSdkProbe : public IOService {
 	OSDeclareDefaultStructors(NamiSdkProbe)
 public:
@@ -515,8 +521,8 @@ bool NamiSdkProbe::start(IOService *provider) { return IOService::start(provider
             info = mk_kext.compile_kext([SAMPLE_KEXT_SRC], out_kext)
             meta = info["meta"]
             self.assertEqual(meta["name"], "nami_sample")
-            self.assertEqual(meta["version"], "1.0.0")
-            self.assertEqual(meta["kpi_abi_version"], 1)
+            self.assertEqual(meta["version"], "2.0.0")
+            self.assertEqual(meta["kpi_abi_version"], 2)
             sec_names = {(seg, sect) for seg, sect, _ in meta["sections"]}
             self.assertIn(("__DATA_CONST", "__nami_kext_meta"), sec_names)
             self.assertIn(("__DATA_CONST", "__nami_fdt"), sec_names)
@@ -530,7 +536,7 @@ bool NamiSdkProbe::start(IOService *provider) { return IOService::start(provider
 #include <stdint.h>
 #include "nami_kext.h"
 extern void ml_io_map_unmappable(uint64_t a, uint64_t b, uint32_t c);
-NAMI_KEXT_META("bad_priv", "1.0.0");
+NAMI_KEXT_META("bad_priv", "2.0.0");
 void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
 ''',
                 encoding="utf-8",
@@ -539,41 +545,43 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
                 mk_kext.compile_kext([bad_src], tmp / "bad_priv.kext")
             self.assertIn("disallowed private kernel symbol", str(cm.exception))
 
-            # If NAMI_NO_DRIVERS kernel exists locally, also test mkpayload.py --kext end-to-end!
+            # If NAMI_NO_DRIVERS KPI v2 kernel exists locally, also test mkpayload.py --kext end-to-end!
             if DEFAULT_NODRIVERS_KERNEL.is_file():
-                adt_path = tmp / "qemu.adt"
-                r_adt = subprocess.run(
-                    [sys.executable, str(TOOLS_DIR / "mkadt.py"), str(adt_path), "--qemu", "--cpus", "2"],
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(r_adt.returncode, 0, r_adt.stderr)
-                payload_bytes, pinfo = mkpayload.build(
-                    str(DEFAULT_NODRIVERS_KERNEL),
-                    str(adt_path),
-                    "debug=0x8 serial=3 -v cpus=2",
-                    kext_paths=[str(out_kext)],
-                )
-                self.assertIsNotNone(pinfo["kexts"])
-                self.assertEqual(pinfo["kexts"]["count"], 1)
-                self.assertEqual(pinfo["kexts"]["kexts"][0]["name"], "nami_sample")
-                # Check /chosen/memory-map/NamiKexts was added to ADT inside payload
-                adt_off, adt_sz = struct.unpack_from("<2Q", payload_bytes, 0x20)
-                root, _ = adt.parse(payload_bytes[adt_off : adt_off + adt_sz])
-                chosen = next(c for c in root.children if c.name == "chosen")
-                mmap = next(c for c in chosen.children if c.name == "memory-map")
-                prop = mmap.prop("NamiKexts")
-                self.assertIsNotNone(prop)
-                pa, sz = struct.unpack("<2Q", prop)
-                self.assertEqual(pa, int(pinfo["kexts"]["region_pa"], 16))
-                self.assertEqual(sz, int(pinfo["kexts"]["region_vmsize"], 16))
+                _, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+                if kabi == 2:
+                    adt_path = tmp / "qemu.adt"
+                    r_adt = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "mkadt.py"), str(adt_path), "--qemu", "--cpus", "2"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(r_adt.returncode, 0, r_adt.stderr)
+                    payload_bytes, pinfo = mkpayload.build(
+                        str(DEFAULT_NODRIVERS_KERNEL),
+                        str(adt_path),
+                        "debug=0x8 serial=3 -v cpus=2",
+                        kext_paths=[str(out_kext)],
+                    )
+                    self.assertIsNotNone(pinfo["kexts"])
+                    self.assertEqual(pinfo["kexts"]["count"], 1)
+                    self.assertEqual(pinfo["kexts"]["kexts"][0]["name"], "nami_sample")
+                    # Check /chosen/memory-map/NamiKexts was added to ADT inside payload
+                    adt_off, adt_sz = struct.unpack_from("<2Q", payload_bytes, 0x20)
+                    root, _ = adt.parse(payload_bytes[adt_off : adt_off + adt_sz])
+                    chosen = next(c for c in root.children if c.name == "chosen")
+                    mmap = next(c for c in chosen.children if c.name == "memory-map")
+                    prop = mmap.prop("NamiKexts")
+                    self.assertIsNotNone(prop)
+                    pa, sz = struct.unpack("<2Q", prop)
+                    self.assertEqual(pa, int(pinfo["kexts"]["region_pa"], 16))
+                    self.assertEqual(sz, int(pinfo["kexts"]["region_vmsize"], 16))
 
     def test_inter_kext_symbol_resolution_and_duplicate_checks(self):
         """Prelinker resolves inter-kext symbols, coalesces N_WEAK_DEF, and rejects duplicate non-weak defs."""
         # kext_a exports _peer_helper_fn (section 1 __TEXT,__text + 0)
         obj_a = _make_synthetic_macho_object(
             meta_name="peer_a",
-            meta_ver="1.0.0",
-            kpi_abi=1,
+            meta_ver="2.0.0",
+            kpi_abi=2,
             text_bytes=struct.pack("<I", 0xD65F03C0),  # ret
             symbols=[
                 ("_peer_helper_fn", nkl.N_EXT | nkl.N_SECT, 1, 0, 0),
@@ -583,8 +591,8 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
         # kext_b calls _peer_helper_fn (undefined in kext_b, defined in kext_a) and also defines _weak_shared_fn
         obj_b = _make_synthetic_macho_object(
             meta_name="peer_b",
-            meta_ver="1.0.0",
-            kpi_abi=1,
+            meta_ver="2.0.0",
+            kpi_abi=2,
             text_bytes=struct.pack("<2I", 0x94000000, 0xD65F03C0),  # bl _peer_helper_fn; ret
             text_relocs=[(0x00, 0, 1, 2, 1, nkl.ARM64_RELOC_BRANCH26)],
             symbols=[
@@ -602,7 +610,7 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
                 kernel_path=Path("/dev/null"),
                 kext_paths=[pa, pb],
                 base_va=base_va,
-                expected_abi=1,
+                expected_abi=2,
                 kernel_syms={},
             )
             self.assertEqual(info["count"], 2)
@@ -620,8 +628,8 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
             # Duplicate non-weak symbol across two kexts must fail closed
             obj_dup = _make_synthetic_macho_object(
                 meta_name="peer_dup",
-                meta_ver="1.0.0",
-                kpi_abi=1,
+                meta_ver="2.0.0",
+                kpi_abi=2,
                 text_bytes=struct.pack("<I", 0xD65F03C0),
                 symbols=[("_peer_helper_fn", nkl.N_EXT | nkl.N_SECT, 1, 0, 0)],
             )
@@ -632,7 +640,7 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
                     kernel_path=Path("/dev/null"),
                     kext_paths=[pa, pdup],
                     base_va=base_va,
-                    expected_abi=1,
+                    expected_abi=2,
                     kernel_syms={},
                 )
             self.assertIn("duplicate external symbol", str(cm.exception))
@@ -653,7 +661,7 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
                 '''
 #include <stdint.h>
 #include "nami_kext.h"
-NAMI_KEXT_META("test_provider", "1.0.0");
+NAMI_KEXT_META("test_provider", "2.0.0");
 uint32_t test_provider_magic(void) { return 0x4E414D49u; }
 ''',
                 encoding="utf-8",
@@ -665,7 +673,7 @@ uint32_t test_provider_magic(void) { return 0x4E414D49u; }
 #include <IOKit/IOLib.h>
 #include "nami_kext.h"
 extern "C" uint32_t test_provider_magic(void);
-NAMI_KEXT_META("test_cpp_consumer", "1.0.0");
+NAMI_KEXT_META("test_cpp_consumer", "2.0.0");
 
 class NamiTestKextService : public IOService {
     OSDeclareDefaultStructors(NamiTestKextService);
@@ -688,20 +696,22 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertGreater(sec_map.get(("__DATA", "__mod_init_func"), 0), 0)
 
             if DEFAULT_NODRIVERS_KERNEL.is_file():
-                blob, pinfo = nkl.prelink_kexts(
-                    DEFAULT_NODRIVERS_KERNEL,
-                    [prov_kext, cons_kext],
-                    base_va=0xFFFFFE0008000000,
-                )
-                self.assertEqual(pinfo["count"], 2)
-                self.assertEqual(pinfo["kexts"][1]["peer_imports"], 1)
-                self.assertGreater(pinfo["kexts"][1]["sections"]["mod_init"], 0)
-                parsed = nkl.verify_manifest(blob, expected_base_va=0xFFFFFE0008000000)
-                mod_va, mod_sz = parsed["entries"][1]["sec_mod_init"]
-                self.assertEqual(mod_sz, 8)
-                ctor_va = struct.unpack_from("<Q", blob, mod_va - 0xFFFFFE0008000000)[0]
-                text_va, text_sz = parsed["entries"][1]["text_rx"]
-                self.assertTrue(text_va <= ctor_va < text_va + text_sz)
+                _, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+                if kabi == 2:
+                    blob, pinfo = nkl.prelink_kexts(
+                        DEFAULT_NODRIVERS_KERNEL,
+                        [prov_kext, cons_kext],
+                        base_va=0xFFFFFE0008000000,
+                    )
+                    self.assertEqual(pinfo["count"], 2)
+                    self.assertEqual(pinfo["kexts"][1]["peer_imports"], 1)
+                    self.assertGreater(pinfo["kexts"][1]["sections"]["mod_init"], 0)
+                    parsed = nkl.verify_manifest(blob, expected_base_va=0xFFFFFE0008000000)
+                    mod_va, mod_sz = parsed["entries"][1]["sec_mod_init"]
+                    self.assertEqual(mod_sz, 8)
+                    ctor_va = struct.unpack_from("<Q", blob, mod_va - 0xFFFFFE0008000000)[0]
+                    text_va, text_sz = parsed["entries"][1]["text_rx"]
+                    self.assertTrue(text_va <= ctor_va < text_va + text_sz)
 
     def test_build_and_prelink_corecrypto_and_amfi_kexts(self):
         """SYS-33/SYS-38: Compile & prelink generic NamiCoreCrypto.kext + NamiAMFI.kext against NAMI_NO_DRIVERS=1."""
@@ -721,6 +731,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
         if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
             self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
+        _, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if kabi != 2:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates KPI ABI v2")
 
         with tempfile.TemporaryDirectory(prefix="nami-kext-sys33-") as td:
             out_dir = Path(td)
@@ -760,9 +773,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
 
         # Skip if the local NAMI_NO_DRIVERS kernel predates SYS-34 core ops exports.
-        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms:
-            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-53 core/nami_profile")
+        ksyms, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms or kabi != 2:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates KPI ABI v2")
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         with tempfile.TemporaryDirectory(prefix="nami-kext-sys34-") as td:
@@ -902,7 +915,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             (k_base / "inc").mkdir(parents=True)
             (k_base / "src" / "a.c").write_text("int a(void) { return 1; }\n", encoding="utf-8")
             (k_base / "kext.toml").write_text(
-                '[kext]\nname = "KextA"\nversion = "1.0.0"\nkpi_abi_version = 1\n'
+                '[kext]\nname = "KextA"\nversion = "2.0.0"\nkpi_abi_version = 2\n'
                 'in_tree = false\ndepends = []\ninclude_dirs = ["inc"]\nsources = ["src/a.c"]\n',
                 encoding="utf-8",
             )
@@ -911,7 +924,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             k_dep = root / "kexts" / "periph" / "demo" / "KextB"
             k_dep.mkdir(parents=True)
             (k_dep / "kext.toml").write_text(
-                '[kext]\nname = "KextB"\nversion = "1.0.0"\nkpi_abi_version = 1\n'
+                '[kext]\nname = "KextB"\nversion = "2.0.0"\nkpi_abi_version = 2\n'
                 'in_tree = false\ndepends = ["KextA"]\nsources = ["shared/b.c"]\n',
                 encoding="utf-8",
             )
@@ -926,7 +939,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             dev_dir = root / "devices" / "demo"
             dev_dir.mkdir(parents=True)
             (dev_dir / "kexts.toml").write_text(
-                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 1\nkexts = ["KextA", "KextB"]\n',
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 2\nkexts = ["KextA", "KextB"]\n',
                 encoding="utf-8",
             )
             _, resolved = bdk.resolve_device_kexts("demo", repo_root=root, registry=reg)
@@ -934,7 +947,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
 
             # 3. Missing dependency in device manifest must fail closed
             (dev_dir / "kexts.toml").write_text(
-                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 1\nkexts = ["KextB"]\n',
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 2\nkexts = ["KextB"]\n',
                 encoding="utf-8",
             )
             with self.assertRaises(RuntimeError) as cm:
@@ -944,7 +957,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
 
             # 4. Unknown kext name in device manifest must fail closed
             (dev_dir / "kexts.toml").write_text(
-                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 1\nkexts = ["KextA", "NoSuchKext"]\n',
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 2\nkexts = ["KextA", "NoSuchKext"]\n',
                 encoding="utf-8",
             )
             with self.assertRaises(RuntimeError) as cm:
@@ -953,7 +966,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
 
             # 5. KPI ABI mismatch between [pack] and kext must fail closed
             (dev_dir / "kexts.toml").write_text(
-                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 2\nkexts = ["KextA"]\n',
+                '[pack]\ndevice = "demo"\nsoc = "test"\nkpi_abi_version = 3\nkexts = ["KextA"]\n',
                 encoding="utf-8",
             )
             with self.assertRaises(RuntimeError) as cm:
@@ -965,7 +978,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             (k_dup / "src").mkdir(parents=True)
             (k_dup / "src" / "dup.c").write_text("int d(void) { return 3; }\n", encoding="utf-8")
             (k_dup / "kext.toml").write_text(
-                '[kext]\nname = "KextA"\nversion = "1.0.0"\nsources = ["src/dup.c"]\n',
+                '[kext]\nname = "KextA"\nversion = "2.0.0"\nkpi_abi_version = 2\nsources = ["src/dup.c"]\n',
                 encoding="utf-8",
             )
             with self.assertRaises(RuntimeError) as cm:
@@ -978,7 +991,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             (k_baddep / "src").mkdir(parents=True)
             (k_baddep / "src" / "bd.c").write_text("int bd(void) { return 4; }\n", encoding="utf-8")
             (k_baddep / "kext.toml").write_text(
-                '[kext]\nname = "KextBadDep"\nversion = "1.0.0"\ndepends = ["GhostKext"]\nsources = ["src/bd.c"]\n',
+                '[kext]\nname = "KextBadDep"\nversion = "2.0.0"\nkpi_abi_version = 2\ndepends = ["GhostKext"]\nsources = ["src/bd.c"]\n',
                 encoding="utf-8",
             )
             with self.assertRaises(RuntimeError) as cm:
@@ -996,9 +1009,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
         if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
             self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
-        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms:
-            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-53 core/nami_profile")
+        ksyms, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms or kabi != 2:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates KPI ABI v2")
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         for dev, expected_count, forbidden in (
@@ -1087,6 +1100,8 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                             {
                                 "name": "QcomSoC",
                                 "filename": "QcomSoC.kext",
+                                "version": "2.0.0",
+                                "kpi_abi_version": 2,
                                 "sha256": bdk._sha256_file(f_ok),
                                 "git_sha": sha,
                                 "dirty": False,
@@ -1095,6 +1110,8 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                             {
                                 "name": "NamiTouchSecTS",
                                 "filename": "NamiTouchSecTS.kext",
+                                "version": "2.0.0",
+                                "kpi_abi_version": 2,
                                 "sha256": "0" * 64,
                                 "git_sha": sha,
                                 "dirty": False,
@@ -1108,6 +1125,8 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             preserved = bdk._load_existing_kext_entries(out, "redfin", {"QcomSoC", "NamiTouchSecTS"})
             self.assertEqual(sorted(preserved), ["QcomSoC"])
             self.assertEqual(preserved["QcomSoC"]["git_sha"], sha)
+            self.assertEqual(preserved["QcomSoC"]["version"], "2.0.0")
+            self.assertEqual(preserved["QcomSoC"]["kpi_abi_version"], 2)
 
     def test_incremental_only_preserves_siblings_and_passes_layer_audit_kexts(self):
         """SYS-39: Real build_device_kexts provenance + --only preservation + layer-audit --check --kexts."""
@@ -1122,9 +1141,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
         if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
             self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
-        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms:
-            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-53 core/nami_profile")
+        ksyms, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms or kabi != 2:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates KPI ABI v2")
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         with tempfile.TemporaryDirectory(prefix="nami-kext-sys39-") as td:
@@ -1166,7 +1185,11 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertEqual(sorted(e2), ["NamiPanelS6E3HC2", "QcomSoC"])
             self.assertEqual(e2["QcomSoC"]["sha256"], qcom_sha)
             self.assertEqual(e2["QcomSoC"]["git_sha"], "1" * 40)
+            self.assertEqual(e2["QcomSoC"]["version"], "2.0.0")
+            self.assertEqual(e2["QcomSoC"]["kpi_abi_version"], 2)
             self.assertEqual(e2["NamiPanelS6E3HC2"]["git_sha"], s1["git_sha"])
+            self.assertEqual(e2["NamiPanelS6E3HC2"]["version"], "2.0.0")
+            self.assertEqual(e2["NamiPanelS6E3HC2"]["kpi_abi_version"], 2)
             self.assertFalse(e2["NamiPanelS6E3HC2"]["dirty"])
             self.assertEqual(s2["prelink_check"]["count"], 2)
 

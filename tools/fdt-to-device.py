@@ -705,7 +705,7 @@ def generate_device_pack(
         "[pack]",
         f'device = "{ident["codename"]}"',
         f'soc = "{ident["soc"]}"',
-        "kpi_abi_version = 1",
+        "kpi_abi_version = 2",
         'status = "experimental"',
         "",
         "kexts = [",

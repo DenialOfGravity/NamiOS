@@ -692,7 +692,7 @@ class TestSys45BusBroker(unittest.TestCase):
         for manifest in pure_bus_periphs:
             data = tomllib.loads(manifest.read_text(encoding="utf-8"))
             kd = data["kext"]
-            self.assertEqual(kd["kpi_abi_version"], 1, f"{manifest}: must keep kpi_abi_version=1")
+            self.assertEqual(kd["kpi_abi_version"], 2, f"{manifest}: must target kpi_abi_version=2")
             self.assertEqual(kd["depends"], [], f"{manifest}: expected zero QcomSoC dependency")
 
     def test_out_of_tree_periph_kext_sdk_smoke(self):
@@ -713,7 +713,7 @@ class TestSys45BusBroker(unittest.TestCase):
             info = mk_kext.compile_kext([src], out_kext)
             meta = info["meta"]
             self.assertEqual(meta["name"], "nami_ext_bus_periph")
-            self.assertEqual(meta["kpi_abi_version"], 1)
+            self.assertEqual(meta["kpi_abi_version"], 2)
 
             undefs = set(meta["undef_symbols"])
             # Must use core/nami_bus.h symbols directly
@@ -748,28 +748,29 @@ class TestSys45BusBroker(unittest.TestCase):
             bad = sorted(s for s in undefs if s.startswith(forbidden_prefixes))
             self.assertEqual(bad, [], f"unexpected vendor/QcomSoC imports: {bad}")
 
-            # Prelink onto NAMI_NO_DRIVERS=1 kernel with ZERO QcomSoC kext present!
+            # Prelink onto KPI v2 NAMI_NO_DRIVERS=1 kernel with ZERO QcomSoC kext present!
             if DEFAULT_NODRIVERS_KERNEL.is_file():
-                base_syms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-                self.assertIn("_nami_i2c_xfer", base_syms)
-                self.assertIn("_nami_spi_xfer", base_syms)
-                self.assertIn("_nami_gpio_irq_attach", base_syms)
-                self.assertIn("_nami_vreg_enable", base_syms)
-                adt_path = tmp / "qemu.adt"
-                r_adt = subprocess.run(
-                    [sys.executable, str(TOOLS_DIR / "mkadt.py"), str(adt_path), "--qemu", "--cpus", "2"],
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(r_adt.returncode, 0, r_adt.stderr)
-                _, pinfo = mkpayload.build(
-                    str(DEFAULT_NODRIVERS_KERNEL),
-                    str(adt_path),
-                    "debug=0x8 serial=3 -v cpus=2",
-                    kext_paths=[str(out_kext)],
-                )
-                self.assertIsNotNone(pinfo["kexts"])
-                self.assertEqual(pinfo["kexts"]["count"], 1)
-                self.assertEqual(pinfo["kexts"]["kexts"][0]["name"], "nami_ext_bus_periph")
+                base_syms, base_abi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+                if base_abi == 2:
+                    self.assertIn("_nami_i2c_xfer", base_syms)
+                    self.assertIn("_nami_spi_xfer", base_syms)
+                    self.assertIn("_nami_gpio_irq_attach", base_syms)
+                    self.assertIn("_nami_vreg_enable", base_syms)
+                    adt_path = tmp / "qemu.adt"
+                    r_adt = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "mkadt.py"), str(adt_path), "--qemu", "--cpus", "2"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(r_adt.returncode, 0, r_adt.stderr)
+                    _, pinfo = mkpayload.build(
+                        str(DEFAULT_NODRIVERS_KERNEL),
+                        str(adt_path),
+                        "debug=0x8 serial=3 -v cpus=2",
+                        kext_paths=[str(out_kext)],
+                    )
+                    self.assertIsNotNone(pinfo["kexts"])
+                    self.assertEqual(pinfo["kexts"]["count"], 1)
+                    self.assertEqual(pinfo["kexts"]["kexts"][0]["name"], "nami_ext_bus_periph")
 
 
 if __name__ == "__main__":

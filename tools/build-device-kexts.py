@@ -6,6 +6,8 @@ zero-driver `NAMI_NO_DRIVERS=1` base kernel (SYS-31/SYS-34/SYS-38).
 Usage:
   python3 tools/build-device-kexts.py --all-devices --check-sync
   python3 tools/build-device-kexts.py --device redfin --check-sync
+  python3 tools/build-device-kexts.py --check-versions [--since REF]
+  python3 tools/build-device-kexts.py --bump-versions [--since REF]
   python3 tools/build-device-kexts.py --device redfin --out OUT_DIR [--kernel KERNEL] [--only KEXT]
 """
 from __future__ import annotations
@@ -94,17 +96,40 @@ def _normalize_repo_rel(path: Path, repo_root: Path) -> str:
         return path.as_posix()
 
 
+def _load_kext_version():
+    return _load_mod("kext_version", TOOLS_DIR / "kext_version.py")
+
+
 def _normalize_kext_entry(
     kd: dict,
     *,
     manifest_path: Path,
     kext_dir: Path | None,
     repo_root: Path,
+    expected_kpi_abi: int | None = None,
 ) -> dict:
     """Validate and resolve a single kext definition dict."""
+    kv = _load_kext_version()
     name = kd.get("name", "")
     if not isinstance(name, str) or not name.strip():
         raise RuntimeError(f"{manifest_path}: kext entry missing valid 'name'")
+
+    if "version" not in kd or not isinstance(kd.get("version"), str):
+        raise RuntimeError(f"{manifest_path}: kext '{name}' missing valid string 'version'")
+    version = kd["version"]
+
+    raw_abi = kd.get("kpi_abi_version")
+    if raw_abi is None:
+        raw_abi = expected_kpi_abi if expected_kpi_abi is not None else kv.NAMI_KPI_ABI_VERSION_DEFAULT
+    if isinstance(raw_abi, bool) or not isinstance(raw_abi, int):
+        raise RuntimeError(f"{manifest_path}: kext '{name}' has invalid 'kpi_abi_version': {raw_abi!r}")
+    kv.validate_kext_version(
+        version,
+        kpi_abi_version=raw_abi,
+        expected_kpi_abi=expected_kpi_abi,
+        name=name,
+        manifest_path=manifest_path,
+    )
 
     sources_raw = kd.get("sources", [])
     if not isinstance(sources_raw, list) or not sources_raw:
@@ -155,8 +180,8 @@ def _normalize_kext_entry(
 
     out = dict(kd)
     out["name"] = name
-    out["version"] = str(kd.get("version", "1.0.0"))
-    out["kpi_abi_version"] = int(kd.get("kpi_abi_version", 1))
+    out["version"] = version
+    out["kpi_abi_version"] = raw_abi
     out["in_tree"] = bool(kd.get("in_tree", True))
     out["generic"] = bool(kd.get("generic", False))
     out["depends"] = list(depends)
@@ -185,6 +210,9 @@ def load_kext_registry(
     if not toml_files:
         raise RuntimeError(f"central kext registry contains no kext.toml files: {reg_root}")
 
+    kv = _load_kext_version()
+    expected_kpi_abi = kv.read_expected_kpi_abi(repo_root, default=None)
+
     registry: dict[str, dict] = {}
     claimed_sources: dict[str, str] = {}
 
@@ -196,6 +224,7 @@ def load_kext_registry(
             manifest_path=mf,
             kext_dir=mf.parent,
             repo_root=repo_root,
+            expected_kpi_abi=expected_kpi_abi,
         )
         name = kd["name"]
         if name in registry:
@@ -296,6 +325,9 @@ def resolve_device_kexts(
         resolved_by_name[name] = dict(registry[name])
         ordered_names.append(name)
 
+    kv = _load_kext_version()
+    expected_kpi_abi = kv.read_expected_kpi_abi(repo_root, default=None)
+
     seen_inline: set[str] = set()
     for raw_kd in inline_defs:
         kd = _normalize_kext_entry(
@@ -303,6 +335,7 @@ def resolve_device_kexts(
             manifest_path=manifest_path,
             kext_dir=manifest_path.parent,
             repo_root=repo_root,
+            expected_kpi_abi=expected_kpi_abi,
         )
         name = kd["name"]
         if name in seen_inline:
@@ -335,10 +368,17 @@ def resolve_device_kexts(
                 f"{missing_deps}"
             )
 
-    # Enforce KPI ABI consistency with [pack]
+    # Enforce KPI ABI consistency with [pack] and NAMI_KPI_ABI_VERSION
     pack_abi = pack.get("kpi_abi_version")
     if pack_abi is not None:
+        if isinstance(pack_abi, bool) or not isinstance(pack_abi, int):
+            raise RuntimeError(f"{manifest_path}: [pack].kpi_abi_version must be an integer (got {pack_abi!r})")
         pack_abi_int = int(pack_abi)
+        if expected_kpi_abi is not None and pack_abi_int != expected_kpi_abi:
+            raise RuntimeError(
+                f"{manifest_path}: [pack].kpi_abi_version={pack_abi_int} does not match "
+                f"NAMI_KPI_ABI_VERSION={expected_kpi_abi}"
+            )
         for kd in resolved:
             if kd["kpi_abi_version"] != pack_abi_int:
                 raise RuntimeError(
@@ -565,6 +605,8 @@ def _load_existing_kext_entries(
         preserved[name] = {
             "name": name,
             "filename": filename,
+            "version": ent.get("version"),
+            "kpi_abi_version": ent.get("kpi_abi_version"),
             "sha256": sha,
             "git_sha": git_sha,
             "dirty": dirty,
@@ -623,7 +665,8 @@ def build_device_kexts(
 
     for kd in kext_defs:
         name = kd["name"]
-        version = kd.get("version", "1.0.0")
+        version = kd["version"]
+        kpi_abi = int(kd["kpi_abi_version"])
         in_tree = bool(kd.get("in_tree", True))
         sources = list(kd["_resolved_sources"])
         include_dirs = list(kd["_resolved_include_dirs"])
@@ -646,6 +689,19 @@ def build_device_kexts(
             jobs=jobs,
             verbose=verbose,
         )
+        # Verify the compiled .kext binary's embedded __nami_kext_meta matches kext.toml
+        bin_meta = nkl.read_kext_meta(out_kext)
+        if (
+            bin_meta["name"] != name
+            or bin_meta["version"] != version
+            or bin_meta["kpi_abi_version"] != kpi_abi
+        ):
+            out_kext.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"{out_kext}: embedded __nami_kext_meta mismatch: "
+                f"got {bin_meta['name']}@{bin_meta['version']} (abi={bin_meta['kpi_abi_version']}), "
+                f"expected {name}@{version} (abi={kpi_abi})"
+            )
         kext_dirty = _is_kext_dirty(
             kd,
             manifest_path=manifest_path,
@@ -656,6 +712,8 @@ def build_device_kexts(
         new_entries[name] = {
             "name": name,
             "filename": out_kext.name,
+            "version": version,
+            "kpi_abi_version": kpi_abi,
             "sha256": _sha256_file(out_kext),
             "git_sha": git_sha,
             "dirty": kext_dirty,
@@ -663,7 +721,7 @@ def build_device_kexts(
         }
         print(
             f"[build-device-kexts] built {name}@{version} "
-            f"({info['objects'] - 1} sources, {info['size'] // 1024} KiB, {time.monotonic() - t_k:.1f}s) -> {out_kext}"
+            f"(abi={kpi_abi}, {info['objects'] - 1} sources, {info['size'] // 1024} KiB, {time.monotonic() - t_k:.1f}s) -> {out_kext}"
         )
 
     merged_entries: list[dict] = []
@@ -672,7 +730,12 @@ def build_device_kexts(
         if name in new_entries:
             merged_entries.append(new_entries[name])
         elif name in preserved_entries:
-            merged_entries.append(preserved_entries[name])
+            pent = dict(preserved_entries[name])
+            if pent.get("version") is None or pent.get("kpi_abi_version") is None:
+                pmeta = nkl.read_kext_meta(out_dir / pent["filename"])
+                pent["version"] = pmeta["version"]
+                pent["kpi_abi_version"] = pmeta["kpi_abi_version"]
+            merged_entries.append(pent)
     final_paths = [out_dir / ent["filename"] for ent in merged_entries]
 
     kpath = kernel_path
@@ -735,8 +798,24 @@ def main() -> int:
     ap.add_argument(
         "--check-sync",
         action="store_true",
-        help="fast source-only check that kexts/ registry, kexts.toml dep closure, paths, and XNU conf/files* are in sync",
+        help="fast source-only check that kexts/ registry, kexts.toml dep closure, SemVer/ABI, paths, and XNU conf/files* are in sync",
     )
+    ap.add_argument(
+        "--check-versions",
+        action="store_true",
+        help="fail closed if any kext modified since --since (default: latest v* tag) did not increment its SemVer version",
+    )
+    ap.add_argument(
+        "--bump-versions",
+        action="store_true",
+        help="bump version in-place in kexts/**/kext.toml for every modified unbumped kext since --since",
+    )
+    ap.add_argument(
+        "--since",
+        default=None,
+        help="base git tag or commit ref for --check-versions / --bump-versions (default: latest v* tag)",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="preview --bump-versions without editing files")
     ap.add_argument("--kernel", type=Path, default=None, help="NAMI_NO_DRIVERS=1 base kernel for strict check")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS")
     ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_*")
@@ -753,6 +832,25 @@ def main() -> int:
     only_list = [x.strip() for item in args.only for x in item.split(",") if x.strip()] or None
 
     try:
+        if args.check_versions and args.bump_versions:
+            ap.error("use either --check-versions or --bump-versions, not both")
+        if args.check_versions:
+            kv = _load_kext_version()
+            res = kv.check_kext_versions(REPO_ROOT, since=args.since)
+            counts = {
+                s: sum(1 for it in res["items"] if it["status"] == s)
+                for s in ("unchanged", "bumped", "new")
+            }
+            print(
+                f"build-device-kexts: versions ok since {res['since']} "
+                f"({res['total']} kexts: {counts['bumped']} bumped, {counts['new']} new, {counts['unchanged']} unchanged)"
+            )
+            return 0
+        if args.bump_versions:
+            kv = _load_kext_version()
+            res = kv.bump_kext_versions(REPO_ROOT, since=args.since, dry_run=args.dry_run)
+            print(kv.format_bump_table(res["bumped"], since=res["since"], dry_run=args.dry_run))
+            return 0
         if args.check_sync:
             if args.all_devices:
                 res = check_all_devices_kexts_sync(repo_root=REPO_ROOT)

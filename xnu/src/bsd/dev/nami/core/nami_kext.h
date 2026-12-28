@@ -19,7 +19,7 @@
 #define __NAMI_KEXT_PLACE_IN_SECTION(segsect) __PLACE_IN_SECTION(segsect)
 #else
 #ifndef NAMI_KPI_ABI_VERSION
-#define NAMI_KPI_ABI_VERSION 1u
+#define NAMI_KPI_ABI_VERSION 2u
 #endif
 #define __NAMI_KEXT_PLACE_IN_SECTION(segsect) __attribute__((used, section(segsect)))
 #endif

@@ -61,6 +61,11 @@ B for clocks and display, with a kext declining when it finds no profile for its
 4. After the owner's choice, do it for one block as a proof, starting with the display, since a phone without a screen is
    of little use. Make new tasks for the rest.
 
+5. **Boot shim** (added in review of step 1, 2026-12-28). `shim/sde.c` also touches the display block and runs before the kernel, so
+   the kernel's gate does not cover it. Check what it does on an SM7150 and SM8150, and gate it if it writes registers there.
+6. **Sister phones.** No device tree dump of a 4a 5G or 5a was available, so only the image's `soc` value was checked for them. Get the
+   root `compatible` from a tester; `nami_qcom_chip.h` accepts exactly `qcom,sm7250` or `qcom,lito`.
+
 ## Done when
 
 - Host: a test shows that each block declines for an unknown chip and starts for the SM7250; all device packs build.

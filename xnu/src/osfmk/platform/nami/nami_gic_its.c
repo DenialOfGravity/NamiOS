@@ -595,24 +595,24 @@ its_init_redistributors(void)
 	uint64_t gicr_phys = 0;
 
 	if (gicd_base == 0 || !nami_gic_get_gicr_info(&gicr_va, &gicr_phys, &gicr_size, &gicr_stride)) {
-		kprintf("NAMI ITS: GICD/GICR info unavailable\n");
+		printf("NAMI ITS: GICD/GICR info unavailable\n");
 		return false;
 	}
 	uint32_t gicd_typer = its_rd32(gicd_base + GICD_TYPER_OFF);
 	if ((gicd_typer & GICD_TYPER_LPIS) == 0u) {
-		kprintf("NAMI ITS: GICD_TYPER.LPIS=0; LPIs unsupported\n");
+		printf("NAMI ITS: GICD_TYPER.LPIS=0; LPIs unsupported\n");
 		return false;
 	}
 	uint32_t max_id_bits = GICD_TYPER_IDBITS(gicd_typer);
 	if (max_id_bits < 14u) {
-		kprintf("NAMI ITS: GICD IDbits=%u < 14\n", max_id_bits);
+		printf("NAMI ITS: GICD IDbits=%u < 14\n", max_id_bits);
 		return false;
 	}
 	/* 14-bit INTID space = LPIs 8192..16383 (8192 LPIs; property table 8 KiB <= 16 KiB alloc). */
 	g_lpi_id_bits = 14u;
 
 	if (!its_alloc_dma(NAMI_ITS_PROP_SIZE, PAGE_SIZE, &g_prop_va, &g_prop_pa)) {
-		kprintf("NAMI ITS: failed to allocate LPI property table\n");
+		printf("NAMI ITS: failed to allocate LPI property table\n");
 		return false;
 	}
 	uint8_t *prop_bytes = (uint8_t *)g_prop_va;
@@ -635,7 +635,7 @@ its_init_redistributors(void)
 			rd->proc_num = GICR_TYPER_PROC_NUM(typer);
 
 			if (!its_alloc_dma(NAMI_ITS_PEND_SIZE, 65536u, &rd->pend_va, &rd->pend_pa)) {
-				kprintf("NAMI ITS: failed to allocate pending table for rdist %u\n", g_rdist_count);
+				printf("NAMI ITS: failed to allocate pending table for rdist %u\n", g_rdist_count);
 				break;
 			}
 
@@ -770,7 +770,7 @@ its_setup_baser(struct nami_its_ctrl *its, uint32_t reg_idx, uint32_t want_type,
 	vm_offset_t va = 0;
 	uint64_t pa = 0;
 	if (!its_alloc_dma(alloc_bytes, page_bytes, &va, &pa)) {
-		kprintf("NAMI ITS: failed to alloc BASER%u type=%u (%zu B)\n",
+		printf("NAMI ITS: failed to alloc BASER%u type=%u (%zu B)\n",
 		    reg_idx, want_type, alloc_bytes);
 		return false;
 	}
@@ -847,7 +847,7 @@ its_init_one(nami_fdt_node_t node)
 
 	vm_offset_t va = ml_io_map((vm_offset_t)pa, (vm_size_t)sz);
 	if (va == 0) {
-		kprintf("NAMI ITS: failed to map ITS @%#llx (%#llx)\n",
+		printf("NAMI ITS: failed to map ITS @%#llx (%#llx)\n",
 		    (unsigned long long)pa, (unsigned long long)sz);
 		return false;
 	}
@@ -868,7 +868,7 @@ its_init_one(nami_fdt_node_t node)
 
 	uint64_t typer = its_rd64(va + GITS_TYPER_OFF);
 	if ((typer & GITS_TYPER_PHYSICAL) == 0ULL) {
-		kprintf("NAMI ITS: @%#llx does not support physical LPIs\n", (unsigned long long)pa);
+		printf("NAMI ITS: @%#llx does not support physical LPIs\n", (unsigned long long)pa);
 		return false;
 	}
 	its->itt_entry_size = GITS_TYPER_ITT_ESZ(typer);
@@ -888,13 +888,13 @@ its_init_one(nami_fdt_node_t node)
 		}
 	}
 	if (!have_dev) {
-		kprintf("NAMI ITS: @%#llx missing/failed Device BASER table\n", (unsigned long long)pa);
+		printf("NAMI ITS: @%#llx missing/failed Device BASER table\n", (unsigned long long)pa);
 		return false;
 	}
 
 	/* Allocate and program 64 KiB command queue */
 	if (!its_alloc_dma(NAMI_ITS_CMDQ_SIZE, 65536u, &its->cmdq_va, &its->cmdq_pa)) {
-		kprintf("NAMI ITS: @%#llx failed to allocate command queue\n", (unsigned long long)pa);
+		printf("NAMI ITS: @%#llx failed to allocate command queue\n", (unsigned long long)pa);
 		return false;
 	}
 	nami_its_cmdq_init(&its->cmdq, (struct nami_its_cmd *)its->cmdq_va, NAMI_ITS_CMDQ_SIZE);
@@ -933,7 +933,7 @@ its_init_one(nami_fdt_node_t node)
 		int rc = its_submit_cmds_locked(its, cmds, 3u);
 		if (rc != 0) {
 			its_unlock_irqrestore(ie);
-			kprintf("NAMI ITS: @%#llx MAPC rdist=%u failed (%d)\n",
+			printf("NAMI ITS: @%#llx MAPC rdist=%u failed (%d)\n",
 			    (unsigned long long)pa, r, rc);
 			its->ready = false;
 			return false;
@@ -941,7 +941,7 @@ its_init_one(nami_fdt_node_t node)
 	}
 	its_unlock_irqrestore(ie);
 
-	kprintf("NAMI ITS: ready @%#llx phandle=%#x devbits=%u idbits=%u itt_esz=%u pta=%u rdists=%u dev_tbl=%zuB(%s)\n",
+	printf("NAMI ITS: ready @%#llx phandle=%#x devbits=%u idbits=%u itt_esz=%u pta=%u rdists=%u dev_tbl=%zuB(%s)\n",
 	    (unsigned long long)pa, phandle, its->dev_bits, its->id_bits, its->itt_entry_size,
 	    its->pta ? 1u : 0u, g_rdist_count, its->dev_tbl.bytes,
 	    its->dev_tbl.indirect ? "2-level" : "flat");
@@ -971,7 +971,7 @@ nami_gic_its_init(void)
 		return;
 	}
 	if (!nami_fdt_available()) {
-		kprintf("NAMI ITS: no FDT available (disabled)\n");
+		printf("NAMI ITS: no FDT available (disabled)\n");
 		return;
 	}
 
@@ -991,7 +991,7 @@ nami_gic_its_init(void)
 	}
 
 	if (first == NAMI_FDT_NODE_INVALID) {
-		kprintf("NAMI ITS: no arm,gic-v3-its node in FDT (disabled)\n");
+		printf("NAMI ITS: no arm,gic-v3-its node in FDT (disabled)\n");
 		return;
 	}
 

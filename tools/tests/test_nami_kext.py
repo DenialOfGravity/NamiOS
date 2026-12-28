@@ -795,7 +795,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         )
 
         # Verify all 5 device packs are thin name-only manifests with zero inline [[kext]] blocks
-        expected_devices = {"redfin": 17, "bramble": 15, "barbet": 15, "sunfish": 13, "flame": 12}
+        expected_devices = {"redfin": 17, "bramble": 15, "barbet": 14, "sunfish": 14, "flame": 10}
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
         self.assertEqual(sync["registry_count"], 17)
         by_dev = {d["device"]: d for d in sync["devices"]}
@@ -806,11 +806,16 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertNotIn("kext", cfg, f"devices/{dev}/kexts.toml should not inline [[kext]] blocks")
             self.assertEqual(len(cfg["pack"]["kexts"]), count)
 
-        # Sibling devices must not claim Pixel 5-only panel/RT5514 ICs, and flame has no fingerprint sensor
+        # Sibling devices use SOFEF01/NT37280 panels and STMicro FTM5 touch (not S6E3HC2/SecTS);
+        # bramble/barbet/sunfish carry RT5514; barbet uses TAS2562; flame uses CS40L25A/CS35L36 and has no FPC/RT5514.
         for dev in ("bramble", "barbet", "sunfish", "flame"):
             self.assertNotIn("NamiPanelS6E3HC2", by_dev[dev]["kexts"])
-            self.assertNotIn("NamiRT5514", by_dev[dev]["kexts"])
-        self.assertNotIn("NamiFPC", by_dev["flame"]["kexts"])
+            self.assertNotIn("NamiTouchSecTS", by_dev[dev]["kexts"])
+        for dev in ("bramble", "barbet", "sunfish"):
+            self.assertIn("NamiRT5514", by_dev[dev]["kexts"])
+        self.assertNotIn("NamiAmpCS35L41", by_dev["barbet"]["kexts"])
+        for absent in ("NamiFPC", "NamiRT5514", "NamiHapticDRV2624", "NamiAmpCS35L41"):
+            self.assertNotIn(absent, by_dev["flame"]["kexts"])
 
     def test_registry_validation_errors_and_relative_paths(self):
         """SYS-38: Verify kext-dir-relative path resolution, duplicate-name rejection, and missing-dependency rejection."""
@@ -923,8 +928,8 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         for dev, expected_count, forbidden in (
-            ("sunfish", 13, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J", "NamiRT5514")),
-            ("flame", 12, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J", "NamiFPC", "NamiRT5514")),
+            ("sunfish", 14, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J")),
+            ("flame", 10, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiHapticDRV2624", "NamiAmpCS35L41", "NamiNFCST54J", "NamiFPC", "NamiRT5514")),
         ):
             with tempfile.TemporaryDirectory(prefix=f"nami-kext-{dev}-") as td:
                 summary = bdk.build_device_kexts(

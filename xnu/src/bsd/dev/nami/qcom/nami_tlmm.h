@@ -39,6 +39,9 @@ bool     nami_tlmm_pin_ready(unsigned pin);
 /* Physical MMIO address of `pin`'s 4 KiB register page (0 if unavailable). */
 uint64_t nami_tlmm_pin_pa(unsigned pin);
 
+/* Resolve a Qualcomm DT pinmux function string (e.g. "qup00", "gpio", "func2") for `pin`. */
+bool     nami_tlmm_resolve_func(unsigned pin, const char *func_name, unsigned *out_func);
+
 /* Raw CFG (+0x0), IO (+0x4), and INTR_CFG (+0x8) accessors. */
 uint32_t nami_gpio_cfg_raw_read(unsigned pin);
 void     nami_gpio_cfg_raw_write(unsigned pin, uint32_t cfg);

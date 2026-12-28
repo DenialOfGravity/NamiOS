@@ -410,6 +410,12 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_selftest(_args: argparse.Namespace) -> int:
+    from .selftest import run
+
+    return 0 if run() else 1
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     from .server import serve_ui
 
@@ -550,8 +556,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_clean)
 
+    # selftest
+    sp = sub.add_parser("selftest", help="Check that the installer works on this computer (no phone, network or files needed)")
+    sp.set_defaults(func=cmd_selftest)
+
     # ui
-    sp = sub.add_parser("ui", help="Launch the user-friendly local Web UI")
+    sp = sub.add_parser("ui", help="Open the installer's window")
     sp.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     sp.add_argument("--port", type=int, default=8766, help="Port (default: 8766; 0 = auto)")
     sp.add_argument("--inputs", "-i", help="Folder for dropped proprietary files")

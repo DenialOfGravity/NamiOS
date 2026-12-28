@@ -50,8 +50,10 @@ extern void thread_deallocate(thread_t);
 
 static LCK_GRP_DECLARE(fpc_grp, "sweet-fpc");
 static LCK_MTX_DECLARE(fpc_lock, &fpc_grp);
-static bool fpc_probed;
+static bool fpc_fdt_done;
+static bool fpc_fdt_ok;
 static bool fpc_pins_ok;
+static bool fpc_wait_logged;
 static unsigned fpc_pin_rst;
 static unsigned fpc_pin_irq;
 static int fpc_mode;                    /* kern.sweet_fpc */
@@ -68,38 +70,61 @@ static int fpc_wait_chan, fpc_log_chan;
 extern uint32_t sweet_pm_idle_flags;
 static int fpc_wait_last;
 
-/* Under fpc_lock. Probe fpc,fpc1020 from live FDT once; fail closed if absent/disabled. */
+/*
+ * Under fpc_lock. Bind fpc,fpc1020 from live FDT and check GPIO provider
+ * readiness.  Never latch a transient "no GPIO provider yet" as permanent:
+ * retry binding on later calls if the GPIO controller registers after us.
+ */
 static void
 fpc_map(void)
 {
-	if (fpc_probed) {
+	if (fpc_pins_ok) {
 		return;
 	}
-	fpc_probed = true;
-	if (!nami_fdt_available()) {
-		printf("SWEET FPC: no live FDT, skipping\n");
+	if (!fpc_fdt_done) {
+		if (!nami_fdt_available()) {
+			if (!fpc_wait_logged) {
+				fpc_wait_logged = true;
+				printf("SWEET FPC: no live FDT yet, waiting\n");
+			}
+			return;
+		}
+		fpc_fdt_done = true;
+		nami_fdt_node_t node = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "fpc,fpc1020");
+		if (node == NAMI_FDT_NODE_INVALID) {
+			printf("SWEET FPC: no fpc,fpc1020 in FDT, skipping\n");
+			return;
+		}
+		uint32_t rst = 0, irq = 0;
+		bool has_rst = nami_fdt_get_gpio(node, "fpc,gpio_rst", 0, NULL, &rst, NULL) ||
+		    nami_fdt_get_gpio(node, "reset-gpios", 0, NULL, &rst, NULL);
+		bool has_irq = nami_fdt_get_gpio(node, "fpc,gpio_irq", 0, NULL, &irq, NULL) ||
+		    nami_fdt_get_gpio(node, "irq-gpios", 0, NULL, &irq, NULL);
+		if (!has_rst || !has_irq) {
+			printf("SWEET FPC: fpc,fpc1020 missing rst/irq gpios in FDT, skipping\n");
+			return;
+		}
+		fpc_pin_rst = rst;
+		fpc_pin_irq = irq;
+		fpc_fdt_ok = true;
+	}
+	if (!fpc_fdt_ok) {
 		return;
 	}
-	nami_fdt_node_t node = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "fpc,fpc1020");
-	if (node == NAMI_FDT_NODE_INVALID) {
-		printf("SWEET FPC: no fpc,fpc1020 in FDT, skipping\n");
+	if (!nami_gpio_ready()) {
+		if (!fpc_wait_logged) {
+			fpc_wait_logged = true;
+			printf("SWEET FPC: GPIO provider not registered yet, waiting\n");
+		}
 		return;
 	}
-	uint32_t rst = 0, irq = 0;
-	bool has_rst = nami_fdt_get_gpio(node, "fpc,gpio_rst", 0, NULL, &rst, NULL) ||
-	    nami_fdt_get_gpio(node, "reset-gpios", 0, NULL, &rst, NULL);
-	bool has_irq = nami_fdt_get_gpio(node, "fpc,gpio_irq", 0, NULL, &irq, NULL) ||
-	    nami_fdt_get_gpio(node, "irq-gpios", 0, NULL, &irq, NULL);
-	if (!has_rst || !has_irq) {
-		printf("SWEET FPC: fpc,fpc1020 missing rst/irq gpios in FDT, skipping\n");
-		return;
-	}
-	fpc_pin_rst = rst;
-	fpc_pin_irq = irq;
 	fpc_pins_ok = nami_gpio_pin_ready(fpc_pin_rst) && nami_gpio_pin_ready(fpc_pin_irq);
 	if (!fpc_pins_ok) {
-		printf("SWEET FPC: GPIO pins gpio%u/gpio%u unavailable, skipping\n",
-		    fpc_pin_rst, fpc_pin_irq);
+		if (!fpc_wait_logged) {
+			fpc_wait_logged = true;
+			printf("SWEET FPC: GPIO pins gpio%u/gpio%u unavailable\n",
+			    fpc_pin_rst, fpc_pin_irq);
+		}
 		return;
 	}
 	printf("SWEET FPC: FDT bound rst=gpio%u irq=gpio%u\n", fpc_pin_rst, fpc_pin_irq);

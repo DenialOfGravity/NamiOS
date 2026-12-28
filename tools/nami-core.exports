@@ -126,6 +126,15 @@ _nami_spi_xfer
 _nami_stall_wdt_bark_enabled
 _nami_stall_wdt_bark_irq
 _nami_surface_mod_register
+_nami_ta_available
+_nami_ta_get_stats
+_nami_ta_load
+_nami_ta_lookup
+_nami_ta_register
+_nami_ta_send
+_nami_ta_unload
+_nami_ta_wait_provider
+_nami_ta_wake_waiters
 _nami_vreg_disable
 _nami_vreg_enable
 _nami_vreg_register

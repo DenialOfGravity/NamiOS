@@ -1,16 +1,28 @@
 /*
- * NamiOS Touch ID / QSEE / RPMB driver registries (SYS-12 step 6).
+ * NamiOS Touch ID / TEE trusted-app & secure-storage / RPMB driver registries
+ * (SYS-12 step 6, SYS-64).
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
+#include <sys/param.h>
+#include <sys/systm.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_touchid.h"
 
+static LCK_GRP_DECLARE(nami_ta_grp, "nami_ta");
+static LCK_MTX_DECLARE(nami_ta_wait_mtx, &nami_ta_grp);
+static int nami_ta_wait_chan;
+static uint32_t nami_ta_wake_gen;
+
 static const struct nami_fpcd_ops *_Atomic nami_fpcd_cur;
+static bool _Atomic nami_fpcd_boot_pending;
 static const struct nami_qsee_fs_ops *_Atomic nami_qsee_fs_cur;
 static const struct nami_fpc_irq_ops *_Atomic nami_fpc_irq_cur;
+static const struct nami_ta_ops *_Atomic nami_ta_cur;
 static int (*_Atomic nami_rpmb_kset_cb)(int value);
 static int (*_Atomic nami_fpc_kset_cb)(int value);
 
@@ -22,6 +34,9 @@ nami_fpcd_register(const struct nami_fpcd_ops *ops)
 		return EINVAL;
 	}
 	os_atomic_store(&nami_fpcd_cur, ops, release);
+	if (os_atomic_xchg(&nami_fpcd_boot_pending, false, acq_rel) && ops->boot_start != NULL) {
+		ops->boot_start();
+	}
 	return 0;
 }
 
@@ -47,6 +62,21 @@ nami_fpc_irq_register(const struct nami_fpc_irq_ops *ops)
 	return 0;
 }
 
+int
+nami_ta_register(const struct nami_ta_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_ta_ops", ops, NAMI_TA_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&nami_ta_cur, ops, release);
+	lck_mtx_lock(&nami_ta_wait_mtx);
+	nami_ta_wake_gen++;
+	wakeup(&nami_ta_wait_chan);
+	lck_mtx_unlock(&nami_ta_wait_mtx);
+	return 0;
+}
+
 void
 nami_touchid_register_rpmb_kset(int (*fn)(int value))
 {
@@ -64,6 +94,18 @@ nami_fpcd_boot_start(void)
 {
 	const struct nami_fpcd_ops *ops = os_atomic_load(&nami_fpcd_cur, acquire);
 	if (ops != NULL && ops->boot_start != NULL) {
+		ops->boot_start();
+		return;
+	}
+	/*
+	 * Start-order safety: if NamiMesa triggers boot_start before NamiFPC
+	 * registers nami_fpcd_ops, record the pending request and re-check so
+	 * a concurrent registration cannot miss it.
+	 */
+	os_atomic_store(&nami_fpcd_boot_pending, true, release);
+	ops = os_atomic_load(&nami_fpcd_cur, acquire);
+	if (ops != NULL && ops->boot_start != NULL &&
+	    os_atomic_xchg(&nami_fpcd_boot_pending, false, acq_rel)) {
 		ops->boot_start();
 	}
 }
@@ -135,6 +177,130 @@ nami_fpc_wait_edge(int ms)
 {
 	const struct nami_fpc_irq_ops *ops = os_atomic_load(&nami_fpc_irq_cur, acquire);
 	return (ops != NULL && ops->wait_edge != NULL) ? ops->wait_edge(ms) : -1;
+}
+
+bool
+nami_ta_available(void)
+{
+	return os_atomic_load(&nami_ta_cur, acquire) != NULL;
+}
+
+int
+nami_ta_wait_provider(uint32_t timeout_ms)
+{
+	if (os_atomic_load(&nami_ta_cur, acquire) != NULL) {
+		return 0;
+	}
+	lck_mtx_lock(&nami_ta_wait_mtx);
+	if (os_atomic_load(&nami_ta_cur, acquire) != NULL) {
+		lck_mtx_unlock(&nami_ta_wait_mtx);
+		return 0;
+	}
+	uint32_t gen0 = nami_ta_wake_gen;
+	struct timespec ts = {
+		.tv_sec  = (long)(timeout_ms / 1000u),
+		.tv_nsec = (long)((timeout_ms % 1000u) * 1000000u),
+	};
+	int err = msleep(&nami_ta_wait_chan, &nami_ta_wait_mtx, PZERO | PCATCH, "nami_ta_prov",
+	    timeout_ms > 0u ? &ts : NULL);
+	bool ready = os_atomic_load(&nami_ta_cur, acquire) != NULL;
+	bool woken = (nami_ta_wake_gen != gen0);
+	lck_mtx_unlock(&nami_ta_wait_mtx);
+	if (ready) {
+		return 0;
+	}
+	if (woken) {
+		return EINTR;
+	}
+	return err == EWOULDBLOCK ? ETIMEDOUT : EINTR;
+}
+
+void
+nami_ta_wake_waiters(void)
+{
+	lck_mtx_lock(&nami_ta_wait_mtx);
+	nami_ta_wake_gen++;
+	wakeup(&nami_ta_wait_chan);
+	lck_mtx_unlock(&nami_ta_wait_mtx);
+}
+
+int
+nami_ta_lookup(const char *name, uint32_t *app_id_out)
+{
+	if (name == NULL || name[0] == '\0') {
+		return EINVAL;
+	}
+	const struct nami_ta_ops *ops = os_atomic_load(&nami_ta_cur, acquire);
+	if (ops == NULL || ops->lookup == NULL) {
+		return ENODEV;
+	}
+	return ops->lookup(name, app_id_out);
+}
+
+int
+nami_ta_load(const char *dir, const char *name, uint32_t *app_id_out)
+{
+	if (dir == NULL || dir[0] == '\0' || name == NULL || name[0] == '\0') {
+		return EINVAL;
+	}
+	const struct nami_ta_ops *ops = os_atomic_load(&nami_ta_cur, acquire);
+	if (ops == NULL || ops->load == NULL) {
+		return ENODEV;
+	}
+	return ops->load(dir, name, app_id_out);
+}
+
+int
+nami_ta_unload(uint32_t app_id)
+{
+	const struct nami_ta_ops *ops = os_atomic_load(&nami_ta_cur, acquire);
+	if (ops == NULL || ops->unload == NULL) {
+		return ENODEV;
+	}
+	return ops->unload(app_id);
+}
+
+int
+nami_ta_send(uint32_t app_id, struct nami_ta_cmd *cmd)
+{
+	if (cmd == NULL || cmd->reserved != 0u || cmd->req == NULL || cmd->resp == NULL ||
+	    cmd->req_len == 0u || cmd->resp_len == 0u) {
+		return EINVAL;
+	}
+	if ((cmd->flags & NAMI_TA_CMD_INPLACE) != 0u &&
+	    (cmd->req != cmd->resp || cmd->req_len != cmd->resp_len)) {
+		return EINVAL;
+	}
+	const struct nami_ta_fs_cb *adopted_fs = NULL;
+	if (cmd->fs != NULL) {
+		adopted_fs = NAMI_ABI_ADOPT("nami_ta_fs", cmd->fs, NAMI_TA_FS_CB_ABI_VERSION);
+		if (adopted_fs == NULL) {
+			return EINVAL;
+		}
+	}
+	const struct nami_ta_ops *ops = os_atomic_load(&nami_ta_cur, acquire);
+	if (ops == NULL || ops->send == NULL) {
+		return ENODEV;
+	}
+	struct nami_ta_cmd local = *cmd;
+	local.fs = adopted_fs;
+	local.resp_actual = 0u;
+	int rc = ops->send(app_id, &local);
+	cmd->resp_actual = local.resp_actual;
+	return rc;
+}
+
+void
+nami_ta_get_stats(struct nami_ta_stats *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	bzero(out, sizeof(*out));
+	const struct nami_ta_ops *ops = os_atomic_load(&nami_ta_cur, acquire);
+	if (ops != NULL && ops->get_stats != NULL) {
+		ops->get_stats(out);
+	}
 }
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -4154,7 +4154,9 @@ kfrpc_reset_handles(void)
 	}
 	for (unsigned i = 0; i < KFRPC_MAX_FILES; i++) {
 		if (kfrpc_files[i].vp != NULLVP) {
-			(void)vnode_close(kfrpc_files[i].vp, kfrpc_files[i].fmode, ctx);
+			if (vnode_getwithref(kfrpc_files[i].vp) == 0) {
+				(void)vnode_close(kfrpc_files[i].vp, kfrpc_files[i].fmode, ctx);
+			}
 			kfrpc_files[i].vp = NULLVP;
 		}
 	}
@@ -4600,6 +4602,7 @@ kfrpc_file_open(const char *dsp_name, const char *mode, bool probing, uint32_t *
 		VATTR_SET(&tva, va_data_size, 0);
 		(void)vnode_setattr(vp, &tva, ctx);
 	}
+	vnode_put(vp);  /* retain usecount only; do not hold iocount across unmount */
 
 	kfrpc_files[slot].vp = vp;
 	kfrpc_files[slot].fmode = close_mode;
@@ -4867,7 +4870,9 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		}
 		struct kfrpc_file *oldf = kfrpc_get_file(old_h);
 		if (oldf != NULL) {
-			(void)vnode_close(oldf->vp, oldf->fmode, ctx);
+			if (vnode_getwithref(oldf->vp) == 0) {
+				(void)vnode_close(oldf->vp, oldf->fmode, ctx);
+			}
 			oldf->vp = NULLVP;
 		}
 		uint32_t hdl = 0;
@@ -4892,7 +4897,9 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL) {
 			return KFRPC_AEE_EBADPARM;
 		}
-		(void)vnode_close(f->vp, f->fmode, ctx);
+		if (vnode_getwithref(f->vp) == 0) {
+			(void)vnode_close(f->vp, f->fmode, ctx);
+		}
 		f->vp = NULLVP;
 		return 0;
 	}
@@ -4913,8 +4920,13 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		uint32_t got = 0;
 		if (cap > 0) {
 			int resid = 0;
-			int err = vn_rdwr(UIO_READ, f->vp, (caddr_t)(kfrpc.rsp_buf + 24u), (int)cap, f->off,
+			if (vnode_getwithref(f->vp) != 0) {
+				return (uint32_t)EIO;
+			}
+			int err = vnode_isrecycled(f->vp) ? EIO :
+			    vn_rdwr(UIO_READ, f->vp, (caddr_t)(kfrpc.rsp_buf + 24u), (int)cap, f->off,
 			    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+			vnode_put(f->vp);
 			if (err != 0) {
 				return kfrpc_err(err, false);
 			}
@@ -4945,6 +4957,13 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL || !(f->fmode & FWRITE) || in[1].s != blen) {
 			return KFRPC_AEE_EBADPARM;
 		}
+		if (vnode_getwithref(f->vp) != 0) {
+			return (uint32_t)EIO;
+		}
+		if (vnode_isrecycled(f->vp)) {
+			vnode_put(f->vp);
+			return (uint32_t)EIO;
+		}
 		if (f->append) {
 			struct vnode_attr va;
 			VATTR_INIT(&va);
@@ -4958,10 +4977,12 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			int err = vn_rdwr(UIO_WRITE, f->vp, (caddr_t)in[1].p, (int)blen, f->off,
 			    UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 			if (err != 0 || resid != 0) {
+				vnode_put(f->vp);
 				return err != 0 ? kfrpc_err(err, true) : (uint32_t)EIO;
 			}
 			f->off += (off_t)blen;
 		}
+		vnode_put(f->vp);
 		kfrpc.writes++;
 		struct { uint32_t written, eof; } ret_w = { blen, 0 };
 		struct kfrpc_slice outs[1] = { { (uint8_t *)&ret_w, sizeof(ret_w) } };
@@ -4993,10 +5014,14 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (whence == 1) {
 			base = f->off;
 		} else if (whence == 2) {
+			if (vnode_getwithref(f->vp) != 0) {
+				return (uint32_t)EIO;
+			}
 			struct vnode_attr va;
 			VATTR_INIT(&va);
 			VATTR_WANTED(&va, va_data_size);
-			int err = vnode_getattr(f->vp, &va, ctx);
+			int err = vnode_isrecycled(f->vp) ? EIO : vnode_getattr(f->vp, &va, ctx);
+			vnode_put(f->vp);
 			if (err != 0) {
 				return kfrpc_err(err, false);
 			}
@@ -5017,10 +5042,14 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL) {
 			return KFRPC_AEE_EBADPARM;
 		}
+		if (vnode_getwithref(f->vp) != 0) {
+			return (uint32_t)EIO;
+		}
 		struct vnode_attr va;
 		VATTR_INIT(&va);
 		VATTR_WANTED(&va, va_data_size);
-		int err = vnode_getattr(f->vp, &va, ctx);
+		int err = vnode_isrecycled(f->vp) ? EIO : vnode_getattr(f->vp, &va, ctx);
+		vnode_put(f->vp);
 		if (err != 0) {
 			return kfrpc_err(err, false);
 		}
@@ -5170,7 +5199,12 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL) {
 			return KFRPC_AEE_EBADPARM;
 		}
-		(void)VNOP_FSYNC(f->vp, MNT_WAIT, ctx);
+		if (vnode_getwithref(f->vp) == 0) {
+			if (!vnode_isrecycled(f->vp)) {
+				(void)VNOP_FSYNC(f->vp, MNT_WAIT, ctx);
+			}
+			vnode_put(f->vp);
+		}
 		return 0;
 	}
 	case 24: { /* fremove(name) */
@@ -5357,10 +5391,14 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL || !(f->fmode & FWRITE)) {
 			return KFRPC_AEE_EBADPARM;
 		}
+		if (vnode_getwithref(f->vp) != 0) {
+			return (uint32_t)EIO;
+		}
 		struct vnode_attr tva;
 		VATTR_INIT(&tva);
 		VATTR_SET(&tva, va_data_size, (off_t)nlen);
-		int err = vnode_setattr(f->vp, &tva, ctx);
+		int err = vnode_isrecycled(f->vp) ? EIO : vnode_setattr(f->vp, &tva, ctx);
+		vnode_put(f->vp);
 		return err == 0 ? 0 : kfrpc_err(err, true);
 	}
 	case 33: { /* frename(from, to) */

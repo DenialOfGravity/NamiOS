@@ -2233,6 +2233,11 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 	out->max_refresh_hz = fb->fHz;
 	out->supported_mods = NAMI_DISP_MOD_LINEAR | NAMI_DISP_MOD_QCOM_UBWC;
 	out->enabled_mods   = NAMI_DISP_MOD_LINEAR | (sweet_ubwc_disp ? NAMI_DISP_MOD_QCOM_UBWC : 0u);
+	/* Qualcomm SM7250 MDP bypass SMMU bank requires scanout buffers below 4 GiB + splash carve-out slot 0. */
+	out->scanout_max_pa   = (1ULL << 32);
+	out->scanout_slot_len = (nami_surface_scan_mod_boot() != 0) ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
+	out->scanout_align    = 64u;
+	(void)nami_soc_pa(NAMI_PA_MDSS_CARVE, &out->scanout_carve_pa);
 	return true;
 }
 
@@ -2570,9 +2575,9 @@ AppleCLCD::start(IOService *provider)
 	sweet_fb_instance = this;
 	PE_parse_boot_argn("sweetwakefix", &sweet_wakefix, sizeof(sweet_wakefix));  /* 1264 */
 	if (fHasQcomDpu) {
-		nami_surface_scan_reserve();    /* 0979: the scanout slots' memory before userland (sweetscanout) */
-		/* SYS-22 / SYS-26: register Qualcomm SDE/DPU backend and linear+UBWC caps. */
+		/* SYS-22 / SYS-26 / SYS-44: register Qualcomm SDE/DPU backend + scanout policy before reserving slots. */
 		nami_dpu_register(&sweet_qcom_dpu_ops, this);
+		nami_surface_scan_reserve();    /* 0979: the scanout slots' memory before userland (sweetscanout) */
 		{
 			uint32_t sc = 0;
 			PE_parse_boot_argn("sweetcorners", &sc, sizeof(sc));

@@ -61,6 +61,11 @@ struct nami_display_caps {
 	uint32_t max_refresh_hz;                  /* peak panel refresh rate */
 	uint32_t supported_mods;                  /* NAMI_DISP_MOD_* bitmask supported by DPU (LINEAR always set) */
 	uint32_t enabled_mods;                    /* NAMI_DISP_MOD_* bitmask currently enabled by runtime policy */
+	/* Optional scanout memory policy advertised by DPU driver (SYS-44; 0 = platform default / unbounded). */
+	uint64_t scanout_max_pa;                  /* max physical DMA address (0 = IOMMU / unbounded; 1ULL<<32 for 32-bit bypass) */
+	uint64_t scanout_slot_len;                /* bytes per scanout slot (0 = auto-sized from logical/panel geometry) */
+	uint64_t scanout_carve_pa;                /* optional bootloader carve-out PA for slot 0 (0 = none) */
+	uint32_t scanout_align;                   /* required row stride alignment in bytes (0 = default 64 B) */
 };
 
 /* Linear / modifier-tagged frame descriptor for nami_dpu_ops.present_surface() (SYS-26). */

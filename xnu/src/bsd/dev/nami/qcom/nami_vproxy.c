@@ -69,6 +69,7 @@
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
+#include "nami_qcom_audio.h"
 #include "nami_gpu.h"
 
 bool sweet_vproxy_prepare(int mode, uint32_t opts);

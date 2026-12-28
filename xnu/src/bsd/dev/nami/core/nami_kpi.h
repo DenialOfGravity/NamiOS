@@ -142,6 +142,14 @@ void nami_kpi_smccc_call(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 #define NAMI_IRQ_ROUTE_ANY       (1u << 1)  /* GICv3 1-of-N routing (IROUTER.IRM=1) if supported */
 #define NAMI_IRQ_WAKE_SOURCE     (1u << 2)  /* Register INTID as AP sleep wake source */
 #define NAMI_IRQ_START_MASKED    (1u << 3)  /* Attach handler without unmasking in distributor */
+/* Optional wake-source classification bits [7:4] paired with NAMI_IRQ_WAKE_SOURCE (SYS-44). */
+#define NAMI_IRQ_WAKE_CLASS_MASK 0xF0u
+#define NAMI_IRQ_WAKE_GENERIC    (0u << 4)  /* Generic / broadcast timer wake source */
+#define NAMI_IRQ_WAKE_PWRKEY     (1u << 4)  /* PMIC / power-key wake source */
+#define NAMI_IRQ_WAKE_MODEM      (2u << 4)  /* Baseband control/IPC wake source */
+#define NAMI_IRQ_WAKE_DATA       (3u << 4)  /* Cellular data-plane wake source */
+#define NAMI_IRQ_WAKE_USB        (4u << 4)  /* USB controller wake source */
+#define NAMI_IRQ_WAKE_WLAN       (5u << 4)  /* WLAN wake source */
 #define NAMI_IRQ_AFFINITY_ANY    (~0ULL)    /* Pass to nami_kpi_irq_set_affinity() for 1-of-N */
 
 typedef void (*nami_irq_handler_t)(void *arg);

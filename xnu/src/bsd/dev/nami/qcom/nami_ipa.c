@@ -907,7 +907,8 @@ gsi_irq_attach(void)
 			printf("SWEET IPA: missing ipa_gsi board IRQ, sleep wake off\n");
 			return;
 		}
-		gsi_spi_ok = (nami_kpi_irq_attach(gsi_intid, NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_START_MASKED, gsi_irq, NULL) == 0);
+		gsi_spi_ok = (nami_kpi_irq_attach(gsi_intid,
+		    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_START_MASKED | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_DATA, gsi_irq, NULL) == 0);
 	}
 }
 

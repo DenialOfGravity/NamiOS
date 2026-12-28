@@ -64,4 +64,4 @@ Each KPI does what its header says, for any aligned or unaligned block and any c
 - Waiting in detach can deadlock with a caller in the tree.
 
 ## Result log
-
+- 2026-12-28 21:23 SYS-59/claude [r27-sys58-3 (E5AA49AD)]: done: all six items confirmed and fixed (3eb), host tests test_sys59_kpi 4 OK; learnings read: kernel L9/L31, build L17/L19/L30/L31/L32, audio L4. next: build base+kexts under heavy lock, RAM boot

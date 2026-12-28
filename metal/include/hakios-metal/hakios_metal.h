@@ -164,6 +164,8 @@ void hakios_metal_ycbcr_convert(const void *luma, uint64_t luma_row_bytes, const
 void hakios_metal_set_notice(void (*fn)(const char *text));
 
 hakios_metal_buffer *hakios_metal_buffer_new(hakios_metal_device *device, uint64_t length);
+/* (GPU-53) zero-copy IOSurface-backed MTLBuffer via kernel BoImport (surfaceBuffer) */
+hakios_metal_buffer *hakios_metal_buffer_new_iosurface(hakios_metal_device *device, uint32_t surface_id);
 /* (GPU-25) zero-copy SMMU-mapped user memory buffer (flags bit 0 = read-only). on_free(ctx) runs only after GPU BoFree. */
 hakios_metal_buffer *hakios_metal_buffer_new_user_memory(hakios_metal_device *device, void *bytes, uint64_t length,
     unsigned flags, void (*on_free)(void *), void *ctx);
@@ -265,6 +267,8 @@ unsigned hakios_metal_texture_levels(hakios_metal_texture *texture);
  * into a texture of one sample, pixel for pixel */
 hakios_metal_texture *hakios_metal_texture_new_multisample(hakios_metal_device *device, unsigned pixel_format, unsigned width,
     unsigned height, unsigned samples, unsigned usage);
+hakios_metal_texture *hakios_metal_texture_new_multisample_array(hakios_metal_device *device, unsigned pixel_format, unsigned width,
+    unsigned height, unsigned layers, unsigned samples, unsigned usage);
 unsigned hakios_metal_texture_samples(hakios_metal_texture *texture);   /* 1, or a multisample texture's count */
 /* -newTextureWithDescriptor:iosurface:plane: -- the texture's rows are IOSurface SURFACE_ID's pixels (the kernel's
  * surface buffer: drawing into it draws into what the display or another program reads), PIXEL_FORMAT, WIDTH, HEIGHT

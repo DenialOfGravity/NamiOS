@@ -2241,6 +2241,51 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 	return true;
 }
 
+/* SM7250 Adreno 620 / MDSS SDE UBWC 3 parameters (moved from generic NamiSurface.h in SYS-55). */
+#define SWEET_UBWC_VERSION 3u
+#define SWEET_UBWC_HBB     14u
+
+/*
+ * 1111 / SYS-55: Qualcomm UBWC RGBA8888 layout callback (TILE6_3 / COLOR_FMT_RGBA8888_UBWC):
+ * 16x4-pixel blocks, one meta byte each; meta pitch align(ceil(W/16), 64),
+ * meta rows align(ceil(H/4), 16), meta plane 4 KiB aligned; colour pitch align(W*4, 256),
+ * colour rows align(H, 16), colour plane 4 KiB aligned. Meta at 0, colour after it.
+ */
+static int
+sweet_qcom_ubwc_compute_layout(void *ctx __unused, uint32_t width, uint32_t height,
+    uint32_t pixel_format, uint64_t max_bytes, struct nami_display_mod_layout *out)
+{
+	if (nami_surface_scan_mod_boot() == 0 || pixel_format != 0x42475241u /* 'BGRA' */) {
+		return ENOTSUP;
+	}
+	uint32_t mp  = (((width + 15u) / 16u) + 63u) & ~63u;
+	uint32_t mr  = (((height + 3u) / 4u) + 15u) & ~15u;
+	uint32_t msz = (mp * mr + 4095u) & ~4095u;
+	uint32_t dp  = (width * 4u + 255u) & ~255u;
+	uint32_t dr  = (height + 15u) & ~15u;
+	uint64_t total = (uint64_t)msz + (((uint64_t)dp * dr + 4095ULL) & ~4095ULL);
+	if (dp > 0xffffu || dp < width * 4u || (max_bytes != 0 && total > max_bytes)) {
+		return EOVERFLOW;
+	}
+	out->modifier     = NAMI_DISP_MOD_QCOM_UBWC;
+	out->version      = SWEET_UBWC_VERSION;
+	out->meta_offset  = 0;
+	out->meta_pitch   = mp;
+	out->meta_size    = msz;
+	out->data_offset  = msz;
+	out->data_pitch   = dp;
+	out->vendor_param = SWEET_UBWC_HBB;
+	out->total_size   = total;
+	return 0;
+}
+
+static const struct nami_surface_mod_ops sweet_qcom_ubwc_mod_ops = {
+	NAMI_OPS_INIT(NAMI_SURFACE_MOD_OPS_ABI_VERSION, struct nami_surface_mod_ops),
+	.name           = "qcom-ubwc",
+	.modifier       = NAMI_DISP_MOD_QCOM_UBWC,
+	.compute_layout = sweet_qcom_ubwc_compute_layout,
+};
+
 static const struct nami_dpu_ops sweet_qcom_dpu_ops = {
 	NAMI_OPS_INIT(NAMI_DPU_OPS_ABI_VERSION, struct nami_dpu_ops),
 	.name            = "qcom-sde-dpu",
@@ -2575,7 +2620,8 @@ AppleCLCD::start(IOService *provider)
 	sweet_fb_instance = this;
 	PE_parse_boot_argn("sweetwakefix", &sweet_wakefix, sizeof(sweet_wakefix));  /* 1264 */
 	if (fHasQcomDpu) {
-		/* SYS-22 / SYS-26 / SYS-44: register Qualcomm SDE/DPU backend + scanout policy before reserving slots. */
+		/* SYS-22 / SYS-26 / SYS-44 / SYS-55: register Qualcomm SDE/DPU backend + UBWC modifier callback + scanout policy before reserving slots. */
+		nami_surface_mod_register(&sweet_qcom_ubwc_mod_ops, this);
 		nami_dpu_register(&sweet_qcom_dpu_ops, this);
 		nami_surface_scan_reserve();    /* 0979: the scanout slots' memory before userland (sweetscanout) */
 		{

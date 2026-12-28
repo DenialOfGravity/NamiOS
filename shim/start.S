@@ -28,8 +28,17 @@ _head:
 	mrs	x1, CurrentEL
 	cmp	x1, #0x8
 	b.ne	\el1_label
-	mov	x1, #(1 << 31)		/* HCR_EL2.RW = 1 (AArch64 EL1), no stage-2 */
+	/*
+	 * HCR_EL2: RW (31) | APK (40) | API (41) | EnSCXT (53) | ATA (56) = 0x0120030080000000.
+	 * Clears E2H/TGE/stage-2 and prevents EL2 traps on ARMv8.3+ PAC/MTE/SCXT
+	 * (RES0 bits are ignored on ARMv8.2). ISB immediately so CPTR_EL2/CNTHCTL_EL2
+	 * use non-VHE layout even if firmware entered with HCR_EL2.E2H=1.
+	 */
+	movz	x1, #0x8000, lsl #16
+	movk	x1, #0x0300, lsl #32
+	movk	x1, #0x0120, lsl #48
 	msr	hcr_el2, x1
+	isb
 	msr	vttbr_el2, xzr
 	msr	cptr_el2, xzr		/* no FP/SIMD/trace traps; SVE trapped until enabled */
 	msr	mdcr_el2, xzr
@@ -46,10 +55,21 @@ _head:
 	msr	s3_4_c12_c9_5, x1
 	isb
 90:
-	/* Known ARMv8/v9 SCTLR_EL1 RES1 bits (0x30d00800), M/C/I/BTI/MTE off. */
+	/* Known ARMv8/v9 SCTLR_EL1 RES1 bits (0x30d00800), M/C/I/BTI/MTE/EnIA..DB off. */
 	movz	x1, #0x0800
 	movk	x1, #0x30d0, lsl #16
 	msr	sctlr_el1, x1
+	/* If HW generic PAC (GPA/GPI/GPA3) is present, zero APGAKey for deterministic PACGA. */
+	mrs	x1, id_aa64isar1_el1
+	tst	x1, #(0xff << 24)	/* GPA[27:24] | GPI[31:28] */
+	b.ne	91f
+	mrs	x1, s3_0_c0_c6_2	/* ID_AA64ISAR2_EL1 (RAZ on ARMv8.2) */
+	tst	x1, #(0xf << 8)		/* GPA3[11:8] */
+	b.eq	92f
+91:
+	msr	s3_0_c2_c3_0, xzr	/* APGAKeyLo_EL1 */
+	msr	s3_0_c2_c3_1, xzr	/* APGAKeyHi_EL1 */
+92:
 	mov	x1, #(3 << 20)		/* CPACR_EL1.FPEN=0b11, ZEN=0b00 (SVE off) */
 	msr	cpacr_el1, x1
 	isb

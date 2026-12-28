@@ -23,6 +23,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSArray.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 
 #include "IOHIDEventService.h"
 #include "IOHIDEventServiceUserClient.h"
@@ -367,9 +368,9 @@ OSDefineMetaClassAndStructors(NamiHIDButtons, IOHIDEventService);
 #define SWEET_TOUCH_EDGE_PX 48
 /* sweet_display_fit_* provided by nami_display.h */
 
-/* Touch reports panel pixels; sunfish's panel is 1080x2340 (SWEET.h). */
-#define SWEET_PANEL_W 1080
-#define SWEET_PANEL_H 2340
+/* Fallback panel dimensions when neither nami_display_caps nor boot_video is populated. */
+#define SWEET_PANEL_W_DEFAULT 1080
+#define SWEET_PANEL_H_DEFAULT 2340
 class NamiHIDTouch : public IOHIDEventService {
 	OSDeclareDefaultStructors(NamiHIDTouch);
 public:
@@ -380,7 +381,9 @@ protected:
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 2; }
 private:
+	void resolvePanelSize(int *outW, int *outH) const;
 	IOLock *fLock;
+	int fPanelW, fPanelH;
 	int fLogicalW, fLogicalH, fOffX, fOffY;
 	uint32_t fCornerRadius;
 	bool fDown[SWEET_TOUCH_FINGERS];
@@ -445,6 +448,26 @@ NamiHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
 
 /* nami_display_logical_size provided by nami_display.h */
 
+void
+NamiHIDTouch::resolvePanelSize(int *outW, int *outH) const
+{
+	struct nami_display_caps dcaps;
+	if (nami_display_caps_get(&dcaps) && dcaps.panel_width >= 320u && dcaps.panel_height >= 480u) {
+		*outW = (int)dcaps.panel_width;
+		*outH = (int)dcaps.panel_height;
+		return;
+	}
+	uint64_t bpa = 0;
+	uint32_t bw = 0, bh = 0, bstride = 0;
+	if (nami_board_boot_video(&bpa, &bw, &bh, &bstride) && bw >= 320u && bh >= 480u) {
+		*outW = (int)bw;
+		*outH = (int)bh;
+		return;
+	}
+	*outW = fPanelW >= 320 ? fPanelW : SWEET_PANEL_W_DEFAULT;
+	*outH = fPanelH >= 480 ? fPanelH : SWEET_PANEL_H_DEFAULT;
+}
+
 bool
 NamiHIDTouch::start(IOService *provider)
 {
@@ -452,6 +475,10 @@ NamiHIDTouch::start(IOService *provider)
 	if (!fLock || !IOHIDEventService::start(provider)) {
 		return false;
 	}
+	fPanelW = SWEET_PANEL_W_DEFAULT;
+	fPanelH = SWEET_PANEL_H_DEFAULT;
+	resolvePanelSize(&fPanelW, &fPanelH);
+
 	int native = 0;
 	uint32_t fbx0 = 0;
 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -459,22 +486,38 @@ NamiHIDTouch::start(IOService *provider)
 	if (fbx0 & 0x200u) {
 		native = 1;
 	}
-	fLogicalW = native ? 1080 : 1125;
-	fLogicalH = native ? SWEET_PANEL_H : 2436;
-	fOffX = (fLogicalW - SWEET_PANEL_W) / 2;
-	fOffY = (fLogicalH - SWEET_PANEL_H) / 2;
+	struct nami_display_caps dcaps;
+	if (!native && nami_display_caps_get(&dcaps) && dcaps.logical_width >= 320u && dcaps.logical_height >= 480u) {
+		fLogicalW = (int)dcaps.logical_width;
+		fLogicalH = (int)dcaps.logical_height;
+	} else {
+		fLogicalW = native ? fPanelW : 1125;
+		fLogicalH = native ? fPanelH : 2436;
+	}
+	fOffX = (fLogicalW - fPanelW) / 2;
+	fOffY = (fLogicalH - fPanelH) / 2;
 	fCornerRadius = SWEET_DISPLAY_CORNER_DEFAULT;
 	PE_parse_boot_argn("sweetfb_corner_radius", &fCornerRadius, sizeof(fCornerRadius));
 	if (fCornerRadius > SWEET_DISPLAY_CORNER_MAX) {
 		fCornerRadius = SWEET_DISPLAY_CORNER_MAX;
 	}
+	uint32_t surfWmm = (fPanelW == 1080 && fPanelH == 2340) ? 68u : (uint32_t)((fPanelW * 254u) / 4000u);
+	uint32_t surfHmm = (fPanelW == 1080 && fPanelH == 2340) ? 151u : (uint32_t)((fPanelH * 254u) / 4000u);
+	(void)nami_board_prop_u32("panel-width-mm", &surfWmm);
+	(void)nami_board_prop_u32("panel-height-mm", &surfHmm);
+	if (surfWmm < 30u) {
+		surfWmm = 68u;
+	}
+	if (surfHmm < 30u) {
+		surfHmm = 151u;
+	}
 	/* The digitizer covers the main display (backboardd maps it 1:1). */
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
-	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
-	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+	setProperty("SurfaceWidth", (unsigned long long)(surfWmm << 16), 32);	/* mm, 16.16 */
+	setProperty("SurfaceHeight", (unsigned long long)(surfHmm << 16), 32);
 	gSweetTouch = this;
 	registerService();
-	IOLog("SWEET HID: touch registered\n");
+	IOLog("SWEET HID: touch registered (panel=%dx%d surface=%ux%umm)\n", fPanelW, fPanelH, surfWmm, surfHmm);
 	return true;
 }
 
@@ -606,8 +649,10 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
 		return;
 	}
-	x = x < 0 ? 0 : (x > SWEET_PANEL_W - 1 ? SWEET_PANEL_W - 1 : x);
-	y = y < 0 ? 0 : (y > SWEET_PANEL_H - 1 ? SWEET_PANEL_H - 1 : y);
+	int panelW = fPanelW, panelH = fPanelH;
+	resolvePanelSize(&panelW, &panelH);
+	x = x < 0 ? 0 : (x > panelW - 1 ? panelW - 1 : x);
+	y = y < 0 ? 0 : (y > panelH - 1 ? panelH - 1 : y);
 
 	IOLockLock(fLock);
 	bool was = fDown[finger];
@@ -615,8 +660,8 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	int fitW = sweet_display_fit_w, fitH = sweet_display_fit_h;
 	if (fitW <= 0 || fitH <= 0) {
 		fitX = fitY = 0;
-		fitW = SWEET_PANEL_W;
-		fitH = SWEET_PANEL_H;
+		fitW = panelW;
+		fitH = panelH;
 	}
 	/*
 	 * No contact starts in a masked corner of the image (SweetDisplayMask.h);
@@ -631,7 +676,7 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 		return;
 	}
 	/*
-	 * Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp):
+	 * Panel pixels -> the presented logical display (NamiFramebuffer):
 	 * the centre crop of the CPU copy, or the GPU's fit (sweet_display_fit_*).
 	 */
 	IOFixed nx, ny;
@@ -645,8 +690,8 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 		nami_display_logical_size(&lw, &lh);
 		int effW = lw >= 320u ? (int)lw : fLogicalW;
 		int effH = lh >= 480u ? (int)lh : fLogicalH;
-		int effOffX = (effW - SWEET_PANEL_W) / 2;
-		int effOffY = (effH - SWEET_PANEL_H) / 2;
+		int effOffX = (effW - panelW) / 2;
+		int effOffY = (effH - panelH) / 2;
 		nx = (IOFixed)(((int64_t)(x + effOffX) << 16) / effW);
 		ny = (IOFixed)(((int64_t)(y + effOffY) << 16) / effH);
 	}
@@ -662,8 +707,8 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 		}
 	}
 	if (!was && down) {
-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > SWEET_PANEL_W - 1 - SWEET_TOUCH_EDGE_PX ||
-		    y < SWEET_TOUCH_EDGE_PX || y > SWEET_PANEL_H - 1 - SWEET_TOUCH_EDGE_PX;
+		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > panelW - 1 - SWEET_TOUCH_EDGE_PX ||
+		    y < SWEET_TOUCH_EDGE_PX || y > panelH - 1 - SWEET_TOUCH_EDGE_PX;
 	}
 
 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);

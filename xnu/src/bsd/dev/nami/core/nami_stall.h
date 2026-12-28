@@ -9,6 +9,7 @@
  */
 #ifndef SWEET_STALL_H
 #define SWEET_STALL_H
+#include <stdbool.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -42,8 +43,9 @@ void sweet_stall_beat(unsigned id, const char *where);
 void sweet_stall_idle(unsigned id, const char *where);
 #define SWEET_WHERE(id, tag)    (sweet_stall_hb[(id)].where = (tag))
 
-/* 1311: APSS watchdog bark (osfmk/arm64/sweet_stall.c); the pet thread calls it right after a pet */
-void sweet_stall_wdt_setup(volatile uint32_t *wdt);
+/* 1311 / SYS-55: vendor-neutral watchdog bark dump callback (invoked by SoC WDT IRQ handler) */
+bool nami_stall_wdt_bark_enabled(void);
+void nami_stall_wdt_bark_irq(uint32_t intid, uint32_t bark_s, uint32_t bite_s, uint32_t status);
 
 void sweet_mmio_enter(const char *tag, uint64_t pa);
 void sweet_mmio_exit(void);

@@ -126,27 +126,39 @@ nami_fbcon_probe(void)
 	uint64_t const *reg;
 	uint32_t const *val;
 	unsigned int size;
+	uint64_t fb_pa = 0, fb_size = 0;
 
-	if ((SecureDTFindEntry("name", "nami-fbcon", &entry) != kSuccess &&
-	    SecureDTFindEntry("name", "sweet-fbcon", &entry) != kSuccess) ||
-	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
+	if ((SecureDTFindEntry("name", "nami-fbcon", &entry) == kSuccess ||
+	    SecureDTFindEntry("name", "sweet-fbcon", &entry) == kSuccess) &&
+	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) == kSuccess && size >= 16) {
+		fb_pa = reg[0];
+		fb_size = reg[1];
+		if (SecureDTGetProperty(entry, "width", (void const **)&val, &size) == kSuccess && size >= sizeof(uint32_t)) {
+			fbcon_width = *val;
+		}
+		if (SecureDTGetProperty(entry, "height", (void const **)&val, &size) == kSuccess && size >= sizeof(uint32_t)) {
+			fbcon_height = *val;
+		}
+		if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess && size >= sizeof(uint32_t)) {
+			fbcon_stride = *val;
+		}
+	} else if (PE_state.video.v_baseAddr != 0 && PE_state.video.v_width != 0 &&
+	    PE_state.video.v_height != 0 && PE_state.video.v_rowBytes != 0) {
+		/* SYS-55: fall back cleanly to boot_args / PE_state.video when ADT omits nami-fbcon. */
+		fb_pa = PE_state.video.v_baseAddr;
+		fbcon_width = (uint32_t)PE_state.video.v_width;
+		fbcon_height = (uint32_t)PE_state.video.v_height;
+		fbcon_stride = (uint32_t)PE_state.video.v_rowBytes;
+		fb_size = (uint64_t)fbcon_height * (uint64_t)fbcon_stride;
+	} else {
 		return false;
 	}
-	if (SecureDTGetProperty(entry, "width", (void const **)&val, &size) == kSuccess && size >= sizeof(uint32_t)) {
-		fbcon_width = *val;
-	}
-	if (SecureDTGetProperty(entry, "height", (void const **)&val, &size) == kSuccess && size >= sizeof(uint32_t)) {
-		fbcon_height = *val;
-	}
-	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess && size >= sizeof(uint32_t)) {
-		fbcon_stride = *val;
-	}
-	if (fbcon_width < 8 * FBCON_SCALE || fbcon_height < 16 * FBCON_SCALE ||
-	    fbcon_stride < (uint64_t)fbcon_width * 4 || (uint64_t)fbcon_height * fbcon_stride > reg[1]) {
+	if (fb_pa == 0 || fbcon_width < 8 * FBCON_SCALE || fbcon_height < 16 * FBCON_SCALE ||
+	    fbcon_stride < (uint64_t)fbcon_width * 4 || (uint64_t)fbcon_height * fbcon_stride > fb_size) {
 		return false;
 	}
 	sweet_early_mark(17, "fbcon config read; mapping");
-	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
+	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(fb_pa, fb_size);
 	sweet_early_mark(18, "fbcon mapping returned");
 	return fbcon_base != NULL;
 }

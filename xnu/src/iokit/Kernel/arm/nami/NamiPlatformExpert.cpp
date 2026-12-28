@@ -13,6 +13,9 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
+
+extern "C" int sweet_tb24;
 
 extern "C" void sweet_syssleep_set_alarm_rel(uint32_t secs);
 extern "C" void sweet_syssleep_set_alarm_delta(uint32_t delta_s);
@@ -86,7 +89,10 @@ sweet_halt_restart(unsigned int type)
 			__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(freq));
 			__asm__ volatile ("mrs %0, cntvct_el0" : "=r"(start));
 			if (freq == 0) {
-				freq = 19200000ULL;
+				freq = gPEClockFrequencyInfo.dec_clock_rate_hz;
+				if (freq == 0) {
+					freq = 24000000ULL;
+				}
 			}
 			uint64_t end = start + freq * 12ULL;
 			do {
@@ -110,48 +116,66 @@ NamiPlatformExpert::start(IOService *provider)
 	sweet_stall_start();            /* kernel stall detector: osfmk/arm64/sweet_stall.c */
 	IOLog("SWEET: starting device-tree platform expert (board=%s source=%s)\n",
 	    nami_board_codename(), nami_board_source());
+	IOLog("NAMI TB24: mode=%d hw_hz=%llu timebase_hz=%lu\n",
+	    sweet_tb24,
+	    (unsigned long long)gPEClockFrequencyInfo.dec_clock_rate_hz,
+	    (unsigned long)gPEClockFrequencyInfo.timebase_frequency_hz);
 	if (nami_board_missing()[0] != '\0') {
 		IOLog("NAMI BOARD: keys missing from /chosen/nami-board (fell back to builtin): %s\n",
 		    nami_board_missing());
 	}
-	/* USR-13: iBoot normally fills syscfg identity properties on IODeviceTree:/
-	 * and hardware identity keys on /chosen. Without serial-number / IOPlatformSerialNumber,
-	 * MGCopyAnswer("SerialNumber") returns NULL (blocking absd/Absinthe init). */
+	/* USR-13 / SYS-55: iBoot normally fills syscfg identity properties on IODeviceTree:/
+	 * and hardware identity keys on /chosen. Read optional /chosen/nami-board overrides first,
+	 * falling back to generic NamiOS defaults (preserving existing redfin identity). */
 	if (provider != NULL) {
-		static const char kSweetSerial[] = "F2L0000SWEET";
+		bool isRedfin = (strcmp(nami_board_codename(), "redfin") == 0);
+		char propBuf[64];
+		const char *serial = isRedfin ? "F2L0000SWEET" : "F2L0000NAMI0";
+		if (nami_board_prop_str("serial-number", propBuf, sizeof(propBuf)) && propBuf[0] != '\0') {
+			serial = propBuf;
+		}
 		if (provider->getProperty("serial-number") == NULL) {
-			OSData *d = OSData::withBytes(kSweetSerial, sizeof(kSweetSerial));
+			OSData *d = OSData::withBytes(serial, (unsigned int)strlen(serial) + 1u);
 			if (d) {
 				provider->setProperty("serial-number", d);
 				d->release();
 			}
 		}
 		if (provider->getProperty("IOPlatformSerialNumber") == NULL) {
-			OSString *s = OSString::withCString(kSweetSerial);
+			OSString *s = OSString::withCString(serial);
 			if (s) {
 				provider->setProperty("IOPlatformSerialNumber", s);
 				s->release();
 			}
 		}
-		static const char kSweetMlb[] = "F2L00000000SWEET0";
+		const char *mlb = isRedfin ? "F2L00000000SWEET0" : "F2L00000000NAMIOS";
+		if (nami_board_prop_str("mlb-serial-number", propBuf, sizeof(propBuf)) && propBuf[0] != '\0') {
+			mlb = propBuf;
+		}
 		if (provider->getProperty("mlb-serial-number") == NULL) {
-			OSData *d = OSData::withBytes(kSweetMlb, sizeof(kSweetMlb));
+			OSData *d = OSData::withBytes(mlb, (unsigned int)strlen(mlb) + 1u);
 			if (d) {
 				provider->setProperty("mlb-serial-number", d);
 				d->release();
 			}
 		}
-		static const char kSweetMod[] = "MWC22";
+		const char *mod = "MWC22";
+		if (nami_board_prop_str("model-number", propBuf, sizeof(propBuf)) && propBuf[0] != '\0') {
+			mod = propBuf;
+		}
 		if (provider->getProperty("model-number") == NULL) {
-			OSData *d = OSData::withBytes(kSweetMod, sizeof(kSweetMod));
+			OSData *d = OSData::withBytes(mod, (unsigned int)strlen(mod) + 1u);
 			if (d) {
 				provider->setProperty("model-number", d);
 				d->release();
 			}
 		}
-		static const char kSweetReg[] = "LL/A";
+		const char *reg = "LL/A";
+		if (nami_board_prop_str("region-info", propBuf, sizeof(propBuf)) && propBuf[0] != '\0') {
+			reg = propBuf;
+		}
 		if (provider->getProperty("region-info") == NULL) {
-			OSData *d = OSData::withBytes(kSweetReg, sizeof(kSweetReg));
+			OSData *d = OSData::withBytes(reg, (unsigned int)strlen(reg) + 1u);
 			if (d) {
 				provider->setProperty("region-info", d);
 				d->release();
@@ -160,7 +184,8 @@ NamiPlatformExpert::start(IOService *provider)
 		IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 		if (chosen != NULL) {
 			if (chosen->getProperty("board-id") == NULL) {
-				uint32_t v = 0x06; /* D421AP default fallback */
+				uint32_t v = 0x06; /* generic default fallback */
+				(void)nami_board_prop_u32("board-id", &v);
 				IORegistryEntry *mp = IORegistryEntry::fromPath("/chosen/manifest-properties", gIODTPlane);
 				if (mp != NULL) {
 					OSData *bord = OSDynamicCast(OSData, mp->getProperty("BORD"));
@@ -173,16 +198,22 @@ NamiPlatformExpert::start(IOService *provider)
 				if (d) { chosen->setProperty("board-id", d); d->release(); }
 			}
 			if (chosen->getProperty("die-id") == NULL) {
-				uint64_t v = 0x5357454554000001ULL;
+				uint64_t v = isRedfin ? 0x5357454554000001ULL : 0x4e414d4900000001ULL;
+				(void)nami_board_prop_u64("die-id", &v);
 				OSData *d = OSData::withBytes(&v, sizeof(v));
 				if (d) { chosen->setProperty("die-id", d); d->release(); }
 			}
 			if (chosen->getProperty("unique-device-id") == NULL) {
-				static const uint8_t udid[16] = {
+				static const uint8_t udidRedfin[16] = {
 					0x00, 0x00, 0x80, 0x30, 0x53, 0x57, 0x45, 0x45,
 					0x54, 0x00, 0x00, 0x01, 0x44, 0x34, 0x32, 0x31
 				};
-				OSData *d = OSData::withBytes(udid, sizeof(udid));
+				static const uint8_t udidGeneric[16] = {
+					0x00, 0x00, 0x80, 0x30, 0x4e, 0x41, 0x4d, 0x49,
+					0x4f, 0x53, 0x00, 0x01, 0x4e, 0x41, 0x4d, 0x49
+				};
+				const uint8_t *udid = isRedfin ? udidRedfin : udidGeneric;
+				OSData *d = OSData::withBytes(udid, 16u);
 				if (d) { chosen->setProperty("unique-device-id", d); d->release(); }
 			}
 			if (chosen->getProperty("gid-aes-key") == NULL) {

@@ -170,6 +170,7 @@ bsd/dev/nami/periph/nami_keys.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_vfs_compat.c		standard
 bsd/dev/nami/core/nami_exec_inject.c		standard
 bsd/dev/nami/periph/nami_charger.c			optional config_nami_drivers
+bsd/dev/nami/periph/nami_qcom_qg.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_files.c			optional config_nami_bringup_debug
 bsd/dev/nami/core/nami_wakeprof.c		standard
 bsd/dev/nami/periph/nami_periph_haptic.c			optional config_nami_drivers

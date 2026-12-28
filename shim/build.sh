@@ -138,6 +138,9 @@ MKBOOTIMG=$(find_tool MKBOOTIMG mkbootimg \
 KERNEL_BIN="out/Image.lz4"
 if [ "$BOOT_COMPRESS" = "none" ] || [ "$BOOT_COMPRESS" = "raw" ]; then
 	KERNEL_BIN="out/Image"
+elif [ "$BOOT_COMPRESS" = "gzip" ]; then
+	gzip -9 -c out/Image > out/Image.gz
+	KERNEL_BIN="out/Image.gz"
 fi
 
 OUT=${2:-out/shim-boot.img}
@@ -150,13 +153,15 @@ MK_ARGS=(
 	--cmdline "$BOOT_CMDLINE"
 	-o "$OUT"
 )
-if [ "$BOOT_HDR_VER" = "2" ]; then
+if [ "$BOOT_HDR_VER" = "0" ] || [ "$BOOT_HDR_VER" = "1" ] || [ "$BOOT_HDR_VER" = "2" ]; then
 	[ -n "$BOOT_BASE" ]        && MK_ARGS+=(--base "$BOOT_BASE")
 	[ -n "$BOOT_PAGESIZE" ]    && MK_ARGS+=(--pagesize "$BOOT_PAGESIZE")
 	[ -n "$BOOT_KERNEL_OFF" ]  && MK_ARGS+=(--kernel_offset "$BOOT_KERNEL_OFF")
 	[ -n "$BOOT_RAMDISK_OFF" ] && MK_ARGS+=(--ramdisk_offset "$BOOT_RAMDISK_OFF")
 	[ -n "$BOOT_TAGS_OFF" ]    && MK_ARGS+=(--tags_offset "$BOOT_TAGS_OFF")
-	[ -n "${SHIM_DTB:-}" ]     && MK_ARGS+=(--dtb "$SHIM_DTB")
+	if [ "$BOOT_HDR_VER" = "2" ] && [ -n "${SHIM_DTB:-}" ]; then
+		MK_ARGS+=(--dtb "$SHIM_DTB")
+	fi
 fi
 $MKBOOTIMG "${MK_ARGS[@]}"
 

@@ -12,6 +12,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <os/atomic_private.h>
+#include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_sysctl.h"
 #include "nami_log.h"
@@ -200,12 +201,12 @@ static char sweet_canary_line[300] = "SWEET CANARY: not run";
 SYSCTL_STRING(_nami_ufs, OID_AUTO, canary, CTLFLAG_RD | CTLFLAG_LOCKED, sweet_canary_line, sizeof(sweet_canary_line),
     "1313: which boot-time canaries of the previous boot survived the reset");
 
-extern int sweet_tb24;
-
 uint64_t
 nami_log_abs_to_ms(uint64_t abs)
 {
-	return abs / (sweet_tb24 ? 24000ULL : 19200ULL);
+	uint64_t hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+	uint64_t tpm = hz >= 1000ULL ? (hz / 1000ULL) : 24000ULL;
+	return abs / tpm;
 }
 
 static int

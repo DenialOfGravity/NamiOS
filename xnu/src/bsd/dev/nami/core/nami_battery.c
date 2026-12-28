@@ -9,7 +9,99 @@
 #include <os/atomic_private.h>
 #include "nami_battery.h"
 
-static const struct nami_charger_ops *_Atomic nami_charger_cur;
+static const struct nami_charger_ops   *_Atomic nami_charger_cur;
+static const struct nami_fuelgauge_ops *_Atomic nami_fuelgauge_cur;
+
+int
+nami_fuelgauge_register(const struct nami_fuelgauge_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_fuelgauge_ops", ops, NAMI_FUELGAUGE_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	if (ops->probe == NULL || ops->sample == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&nami_fuelgauge_cur, ops, release);
+	return 0;
+}
+
+bool
+nami_fuelgauge_available(void)
+{
+	return os_atomic_load(&nami_fuelgauge_cur, acquire) != NULL;
+}
+
+const char *
+nami_fuelgauge_name(void)
+{
+	const struct nami_fuelgauge_ops *ops = os_atomic_load(&nami_fuelgauge_cur, acquire);
+	if (ops != NULL && ops->name != NULL && ops->name[0] != '\0') {
+		return ops->name;
+	}
+	return "fuel-gauge";
+}
+
+int
+nami_fuelgauge_probe(void)
+{
+	const struct nami_fuelgauge_ops *ops = os_atomic_load(&nami_fuelgauge_cur, acquire);
+	if (ops == NULL || ops->probe == NULL) {
+		return ENODEV;
+	}
+	return ops->probe();
+}
+
+int
+nami_fuelgauge_sample(uint64_t interval_ms, struct nami_fuelgauge_sample *out)
+{
+	if (out == NULL) {
+		return EINVAL;
+	}
+	const struct nami_fuelgauge_ops *ops = os_atomic_load(&nami_fuelgauge_cur, acquire);
+	if (ops == NULL || ops->sample == NULL) {
+		return ENODEV;
+	}
+	return ops->sample(interval_ms, out);
+}
+
+int
+nami_fuelgauge_read_health(struct nami_fuelgauge_health *out)
+{
+	if (out == NULL) {
+		return EINVAL;
+	}
+	const struct nami_fuelgauge_ops *ops = os_atomic_load(&nami_fuelgauge_cur, acquire);
+	if (ops == NULL || ops->read_health == NULL) {
+		return ENOTSUP;
+	}
+	return ops->read_health(out);
+}
+
+int
+nami_fuelgauge_read_record(uint32_t slot, uint8_t *buf, size_t len)
+{
+	if (buf == NULL || len == 0) {
+		return EINVAL;
+	}
+	const struct nami_fuelgauge_ops *ops = os_atomic_load(&nami_fuelgauge_cur, acquire);
+	if (ops == NULL || ops->read_record == NULL) {
+		return ENOTSUP;
+	}
+	return ops->read_record(slot, buf, len);
+}
+
+int
+nami_fuelgauge_write_record(uint32_t slot, const uint8_t *buf, size_t len)
+{
+	if (buf == NULL || len == 0) {
+		return EINVAL;
+	}
+	const struct nami_fuelgauge_ops *ops = os_atomic_load(&nami_fuelgauge_cur, acquire);
+	if (ops == NULL || ops->write_record == NULL) {
+		return ENOTSUP;
+	}
+	return ops->write_record(slot, buf, len);
+}
 
 int
 nami_charger_register(const struct nami_charger_ops *ops)

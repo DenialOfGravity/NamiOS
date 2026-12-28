@@ -1356,8 +1356,8 @@ decode_irq_spec(nami_fdt_node_t ic, const uint8_t *raw_cells, uint32_t icells, u
 		}
 	}
 
-	/* Standard ARM GIC 3-cell specifier: <type num flags>. */
-	if (icells == 3U) {
+	/* Standard ARM GIC 3-cell / GICv3 4-cell specifier: <type num flags [affinity]>. */
+	if (icells == 3U || icells == 4U) {
 		uint32_t type = cells[0];
 		uint32_t num  = cells[1];
 		if (type == 0U) {
@@ -1368,6 +1368,16 @@ decode_irq_spec(nami_fdt_node_t ic, const uint8_t *raw_cells, uint32_t icells, u
 		if (type == 1U) {
 			/* GIC PPI -> GIC INTID = 16 + PPI */
 			*out_intid = 16U + num;
+			return true;
+		}
+		if (type == 2U && num < 1024U) {
+			/* GICv3.1 Extended SPI (GIC_ESPI) -> GIC INTID = 4096 + ESPI */
+			*out_intid = 4096U + num;
+			return true;
+		}
+		if (type == 3U && num < 64U) {
+			/* GICv3.1 Extended PPI (GIC_EPPI) -> GIC INTID = 1056 + EPPI */
+			*out_intid = 1056U + num;
 			return true;
 		}
 		return false;

@@ -1009,11 +1009,40 @@ Lsweet_fast_time_ok:
 	cbz		w0, Lsweet_fast_time_out
 	adrp		x0, EXT(sweet_tb24)@page
 	add		x0, x0, EXT(sweet_tb24)@pageoff
-	ldr		w0, [x0]
-	cbz		w0, Lsweet_fast_time_out
+	ldr		w1, [x0]
+	cbz		w1, Lsweet_fast_time_out
 	isb							// non-speculative, as nonspeculative_timebase()
 	mrs		x0, CNTVCT_EL0
+	cmp		w1, #1
+	b.ne		Lsweet_fast_time_gen
 	add		x0, x0, x0, lsr #2				// floor(hw * 5 / 4), matches sweet_tb_up()
+	b		Lsweet_fast_time_base
+Lsweet_fast_time_gen:
+	/* SYS-55: sweet_tb24 == 2 generic CNTFRQ fixed-point scaling, matching nami_tb24_scale_up_raw(). */
+	stp		x2, x3, [sp, #-16]!
+	adrp		x1, EXT(nami_tb24_up_mult)@page
+	add		x1, x1, EXT(nami_tb24_up_mult)@pageoff
+	ldr		x2, [x1]
+	adrp		x1, EXT(nami_tb24_up_shift)@page
+	add		x1, x1, EXT(nami_tb24_up_shift)@pageoff
+	ldr		w3, [x1]
+	cmp		w3, #64
+	b.lo		Lsweet_fast_time_gen_lo
+	umulh		x0, x0, x2
+	sub		w3, w3, #64
+	lsr		x0, x0, x3
+	b		Lsweet_fast_time_gen_done
+Lsweet_fast_time_gen_lo:
+	mul		x1, x0, x2
+	umulh		x0, x0, x2
+	lsr		x1, x1, x3
+	mov		w2, #64
+	sub		w2, w2, w3
+	lsl		x0, x0, x2
+	orr		x0, x0, x1
+Lsweet_fast_time_gen_done:
+	ldp		x2, x3, [sp], #16
+Lsweet_fast_time_base:
 	adrp		x1, EXT(sweet_rtclock_base)@page
 	add		x1, x1, EXT(sweet_rtclock_base)@pageoff
 	ldr		x1, [x1]

@@ -123,12 +123,14 @@ int mmu_select_tcr_params(uint64_t mmfr0, uint64_t max_pa,
 		t0sz = 20U;	/* 44-bit VA (starts at L1) */
 		ips_enc = 4U;
 		pa_bits = 44U;
-	} else {
+	} else if (max_pa <= (1ULL << 47)) {
 		if (hw_bits < 48U)
 			return -3;
-		t0sz = 16U;	/* 48-bit VA (starts at L1) */
+		t0sz = 17U;	/* 47-bit VA (128 TiB, max 16 KiB granule L1-rooted walk; T0SZ=16 starts at L0) */
 		ips_enc = 5U;
 		pa_bits = 48U;
+	} else {
+		return -3;
 	}
 
 	if (out_t0sz)

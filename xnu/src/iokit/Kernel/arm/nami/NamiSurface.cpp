@@ -275,41 +275,33 @@ sweet_surface_scan_len(void)
 }
 
 /*
- * 1111: the UBWC layout of a W x H RGBA8 surface, as fdl6_layout (TILE6_3, ubwc, one level) and msm_media_info's
- * COLOR_FMT_RGBA8888_UBWC both give it: 16x4-pixel blocks, one meta byte each; meta pitch align(ceil(W/16), 64),
- * meta rows align(ceil(H/4), 16), the plane 4 KB aligned; colour pitch align(W x 4, 256), rows align(H, 16).
- * Meta at 0, colour after it. Returns the total bytes.
+ * SYS-55: vendor-neutral compressed/tiled display surface layout via the active
+ * display driver's nami_surface_mod_ops callback (core/nami_display.h). When no
+ * modifier callback is registered or enabled, scanout surfaces remain linear.
  */
-static uint64_t
-sweet_ubwc_layout(NamiSurface *s)
-{
-	uint32_t W = s->width, H = s->height;
-	uint32_t mp = (((W + 15) / 16) + 63) & ~63u, mr = (((H + 3) / 4) + 15) & ~15u;
-	uint32_t msz = (mp * mr + 4095) & ~4095u;
-	uint32_t dp = (W * 4 + 255) & ~255u, dr = (H + 15) & ~15u;
-	s->ubwcMeta = 0;
-	s->ubwcMetaPitch = mp;
-	s->ubwcMetaSize = msz;
-	s->ubwcData = msz;
-	s->ubwcDataPitch = dp;
-	return (uint64_t)msz + (((uint64_t)dp * dr + 4095) & ~4095ULL);
-}
-
-/* 1111: (with the slot claimed) a UBWC-ready layout when kern.sweet_ubwc_disp is 1; NULL or why not */
 static const char *
-sweet_ubwc_ready(NamiSurface *s)
+sweet_mod_ready(NamiSurface *s)
 {
-	if (sweet_surface_ubwc_boot() == 0 || !sweet_ubwc_disp) {
+	struct nami_display_mod_layout ml;
+	int err = nami_display_compute_mod_layout(s->width, s->height, s->pixelFormat,
+	    sweet_surface_scan_len(), &ml);
+	if (err != 0) {
+		if (err == EOVERFLOW) {
+			return "modifier layout larger than the slot";
+		}
 		return NULL;
 	}
-	uint64_t total = sweet_ubwc_layout(s);
-	if (total > sweet_surface_scan_len() || s->ubwcDataPitch > 0xffff || s->ubwcDataPitch < s->width * 4) {
-		s->ubwcMeta = s->ubwcMetaPitch = s->ubwcMetaSize = s->ubwcData = s->ubwcDataPitch = 0;
-		return "UBWC layout larger than the slot";
-	}
-	s->ubwcReady = 1;
-	if (total > s->allocSize) {
-		s->allocSize = (uint32_t)total;         /* the client's IOSurfaceGetAllocSize covers both planes */
+	s->modModifier    = ml.modifier;
+	s->modVersion     = ml.version;
+	s->modVendorParam = ml.vendor_param;
+	s->modMeta        = ml.meta_offset;
+	s->modMetaPitch   = ml.meta_pitch;
+	s->modMetaSize    = ml.meta_size;
+	s->modData        = ml.data_offset;
+	s->modDataPitch   = ml.data_pitch;
+	s->modReady       = 1;
+	if (ml.total_size > s->allocSize) {
+		s->allocSize = (uint32_t)ml.total_size;         /* IOSurfaceGetAllocSize covers all planes */
 	}
 	return NULL;
 }
@@ -422,12 +414,15 @@ sweet_surface_scan_reserve(void)
 		return;
 	}
 	PE_parse_boot_argn("sweetscanslots", &want, sizeof(want));
-	if (sweet_surface_ubwc_boot() != 0) {
-		if (sweet_surface_ubwc_boot() == 2) {
-			sweet_ubwc_disp = 1;
+	if (sweet_surface_ubwc_boot() != 0 && nami_display_has_mod_ops()) {
+		uint32_t mod = nami_display_mod_ops_modifier();
+		if (sweet_surface_ubwc_boot() == 2 && mod != 0 &&
+		    (nami_display_supported_mods() & mod) == mod) {
+			(void)nami_display_mod_set(mod, true);
 		}
-		IOLog("SWEET SURF: ubwc: boot-arg sweetubwc=%u: slots %#llx bytes, kern.sweet_ubwc_disp %d\n",
-		    sweet_surface_ubwc_boot(), sweet_surface_scan_len(), sweet_ubwc_disp);
+		IOLog("SWEET SURF: mod: boot-arg sweetubwc=%u: slots %#llx bytes, mods=0x%x (ubwc_disp=%d)\n",
+		    sweet_surface_ubwc_boot(), sweet_surface_scan_len(),
+		    nami_display_enabled_mods(), sweet_ubwc_disp);
 	}
 	if (want > SWEET_SCAN_SLOTS - 1) {
 		want = SWEET_SCAN_SLOTS - 1;
@@ -512,11 +507,13 @@ sweet_scan_claim(NamiSurface *s)
 	s->scanSlot = n + 1;
 	s->scanPA = sweet_scan_slot[n].pa;
 	IOLockUnlock(sweet_scan_lock);
-	const char *notUbwc = sweet_ubwc_ready(s);      /* 1111 */
-	if (sweet_surface_ubwc_boot() != 0) {
-		IOLog("SWEET SURF: ubwc: %ux%u surface in slot %u: %s (meta %#x pitch %u size %#x, colour %#x pitch %u, alloc %#x, "
-		    "kern.sweet_ubwc_disp %d)\n", s->width, s->height, n, s->ubwcReady ? "UBWC-ready" : notUbwc != NULL ? notUbwc : "linear",
-		    s->ubwcMeta, s->ubwcMetaPitch, s->ubwcMetaSize, s->ubwcData, s->ubwcDataPitch, s->allocSize, sweet_ubwc_disp);
+	const char *notMod = sweet_mod_ready(s);        /* 1111 / SYS-55 */
+	if (nami_display_has_mod_ops()) {
+		IOLog("SWEET SURF: mod: %ux%u surface in slot %u: %s (mod %#x meta %#x pitch %u size %#x, data %#x pitch %u, alloc %#x, "
+		    "enabled %#x)\n", s->width, s->height, n,
+		    s->modReady ? "mod-ready" : notMod != NULL ? notMod : "linear",
+		    s->modModifier, s->modMeta, s->modMetaPitch, s->modMetaSize,
+		    s->modData, s->modDataPitch, s->allocSize, nami_display_enabled_mods());
 	}
 	IOBufferMemoryDescriptor *b = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
 	if (b != NULL) {
@@ -5104,17 +5101,17 @@ nami_surf_get_mod_layout_cb(void *surf, struct nami_surface_mod_layout *out)
 		return false;
 	}
 	bzero(out, sizeof(*out));
-	if (s->ubwcReady) {
-		out->modifier     = NAMI_DISP_MOD_QCOM_UBWC;
-		out->version      = SWEET_UBWC_VERSION;
-		out->meta_offset  = s->ubwcMeta;
-		out->meta_pitch   = s->ubwcMetaPitch;
-		out->meta_size    = s->ubwcMetaSize;
-		out->data_offset  = s->ubwcData;
-		out->data_pitch   = s->ubwcDataPitch;
-		out->vendor_param = SWEET_UBWC_HBB;
-		out->ready        = s->ubwcReady;
-		out->active       = __atomic_load_n(&s->ubwcLive, __ATOMIC_ACQUIRE);
+	if (s->modReady) {
+		out->modifier     = s->modModifier;
+		out->version      = s->modVersion;
+		out->meta_offset  = s->modMeta;
+		out->meta_pitch   = s->modMetaPitch;
+		out->meta_size    = s->modMetaSize;
+		out->data_offset  = s->modData;
+		out->data_pitch   = s->modDataPitch;
+		out->vendor_param = s->modVendorParam;
+		out->ready        = s->modReady;
+		out->active       = __atomic_load_n(&s->modLive, __ATOMIC_ACQUIRE);
 		return true;
 	}
 	out->modifier   = NAMI_DISP_MOD_LINEAR;
@@ -5131,8 +5128,8 @@ nami_surf_activate_mod_cb(void *surf, uint32_t modifier)
 	if (s == NULL) {
 		return false;
 	}
-	if (modifier == NAMI_DISP_MOD_QCOM_UBWC && s->ubwcReady) {
-		uint8_t prev = __atomic_exchange_n(&s->ubwcLive, 1, __ATOMIC_ACQ_REL);
+	if (s->modReady && modifier != 0 && modifier == s->modModifier) {
+		uint8_t prev = __atomic_exchange_n(&s->modLive, 1, __ATOMIC_ACQ_REL);
 		return prev == 0;
 	}
 	return false;

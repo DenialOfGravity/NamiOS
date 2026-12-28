@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime
+import gzip
 import importlib
 import json
 import os
@@ -551,7 +552,7 @@ def build_boot_image(
             )
         mp_out = run_tool("tools/mkpayload.py", mp_cmd, repo_root)
 
-        # 4. Wrap shim + payload in Android boot image (supports v2, v3, and v4 with boot/init_boot/vendor_boot)
+        # 4. Wrap shim + payload in Android boot image (supports v0, v1, v2, v3, and v4 with boot/init_boot/vendor_boot)
         tmp_img = t / "boot.img"
         hdr_ver = str(prof.boot_header_version)
         placement = (ramdisk_placement or prof.boot_ramdisk_partition or "boot").strip().lower()
@@ -560,12 +561,42 @@ def build_boot_image(
         if placement != "boot" and hdr_ver != "4":
             raise InstallerError(f"ramdisk_partition={placement!r} requires Android boot header v4 (got v{hdr_ver})")
 
-        log(f"  assembling Android v{hdr_ver} boot image (ramdisk={placement}, mkbootimg.py)...")
+        # Honor [boot].kernel_compression (lz4, gzip, none/raw)
+        comp = (prof.boot_kernel_compression or "lz4").strip().lower()
+        if comp not in ("lz4", "gzip", "none", "raw"):
+            raise InstallerError(f"Unsupported [boot].kernel_compression={comp!r} (expected lz4, gzip, or none)")
+        kernel_img_path = shim_lz4_path
+        if comp in ("none", "raw", "gzip"):
+            raw_cand = shim_lz4_path.with_name("Image") if shim_lz4_path.name == "Image.lz4" else None
+            raw_path: Path | None = raw_cand if (raw_cand is not None and raw_cand.is_file()) else None
+            if raw_path is None:
+                if shim_lz4_path.suffix == ".lz4":
+                    lz4_bin = shutil.which("lz4")
+                    if lz4_bin is None:
+                        raise InstallerError(
+                            f"Device '{prof.codename}' requires kernel_compression={comp!r}, "
+                            f"but raw shim Image is missing and 'lz4' is not installed to decompress {shim_lz4_path.name}."
+                        )
+                    raw_path = t / "Image"
+                    dr = subprocess.run([lz4_bin, "-d", "-f", str(shim_lz4_path), str(raw_path)], capture_output=True, text=True)
+                    if dr.returncode != 0 or not raw_path.is_file():
+                        raise InstallerError(f"Failed decompressing {shim_lz4_path.name}: {dr.stderr.strip()}")
+                else:
+                    raw_path = shim_lz4_path
+            if comp == "gzip":
+                gz_path = t / "Image.gz"
+                with raw_path.open("rb") as fin, gzip.open(gz_path, "wb", compresslevel=9) as fout:
+                    shutil.copyfileobj(fin, fout)
+                kernel_img_path = gz_path
+            else:
+                kernel_img_path = raw_path
+
+        log(f"  assembling Android v{hdr_ver} boot image (ramdisk={placement}, kernel={comp}, mkbootimg.py)...")
         mkb_cmd = [
             "--header_version",
             hdr_ver,
             "--kernel",
-            str(shim_lz4_path),
+            str(kernel_img_path),
             "--os_version",
             prof.boot_os_version,
             "--os_patch_level",
@@ -577,8 +608,17 @@ def build_boot_image(
         ]
         if placement == "boot":
             mkb_cmd += ["--ramdisk", str(payload_bin)]
-        if hdr_ver.isdigit() and int(hdr_ver) < 3:
-            mkb_cmd += ["--pagesize", "4096"]
+        hdr_num = int(hdr_ver) if hdr_ver.isdigit() else 3
+        if hdr_num < 3:
+            mkb_cmd += ["--pagesize", str(prof.boot_pagesize)]
+            if prof.boot_base is not None:
+                mkb_cmd += ["--base", hex(prof.boot_base)]
+            if prof.boot_kernel_offset is not None:
+                mkb_cmd += ["--kernel_offset", hex(prof.boot_kernel_offset)]
+            if prof.boot_ramdisk_offset is not None:
+                mkb_cmd += ["--ramdisk_offset", hex(prof.boot_ramdisk_offset)]
+            if prof.boot_tags_offset is not None:
+                mkb_cmd += ["--tags_offset", hex(prof.boot_tags_offset)]
         if hdr_ver == "2":
             if dtb_path is None or not dtb_path.is_file():
                 raise InstallerError(
@@ -586,11 +626,13 @@ def build_boot_image(
                     f"Add the phone's factory image, which has it, or pass --dtb <path-to-fdt.dtb> (from /sys/firmware/fdt or the stock boot.img)."
                 )
             mkb_cmd += ["--dtb", str(dtb_path)]
-        elif dtb_path is not None and dtb_path.is_file() and placement != "vendor_boot":
+        elif hdr_num >= 3 and dtb_path is not None and dtb_path.is_file() and placement != "vendor_boot":
             mkb_cmd += ["--dtb", str(dtb_path)]
         run_tool(mkbootimg, mkb_cmd, repo_root)
 
         def _avb_sign(img_path: Path, part_name: str, part_size: int) -> None:
+            if not prof.boot_avb_footer:
+                return
             min_size = ((img_path.stat().st_size + 65536 + 0x100000 - 1) // 0x100000) * 0x100000
             if min_size > part_size:
                 what = f"The {part_name} image needs {min_size >> 20} MiB, and the {prof.model}'s partition has {part_size >> 20} MiB."
@@ -616,10 +658,13 @@ def build_boot_image(
                 repo_root,
             )
 
-        # 5. Add AVB hash footer (algorithm NONE, deterministic salt from device.toml)
-        part_mib = prof.boot_partition_size // (1024 * 1024)
-        log(f"  signing AVB hash footer ({part_mib} MiB boot partition)...")
-        _avb_sign(tmp_img, "boot", prof.boot_partition_size)
+        # 5. Add AVB hash footer (algorithm NONE, deterministic salt from device.toml) when enabled
+        if prof.boot_avb_footer:
+            part_mib = prof.boot_partition_size // (1024 * 1024)
+            log(f"  signing AVB hash footer ({part_mib} MiB boot partition)...")
+            _avb_sign(tmp_img, "boot", prof.boot_partition_size)
+        else:
+            log("  skipping AVB hash footer ([boot].avb_footer = false)...")
 
         extra_outputs: dict[str, Any] = {}
         if hdr_ver == "4" and placement == "init_boot":

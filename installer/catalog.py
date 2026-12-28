@@ -65,6 +65,14 @@ class DeviceProfile:
     vendor_boot_partition_size: int = 64 * 1024 * 1024
     ab_backend: str = "none"
     metal_bundle: str = DEFAULT_METAL_BUNDLE
+    soc_vendor: str = ""
+    boot_kernel_compression: str = "lz4"
+    boot_avb_footer: bool = True
+    boot_pagesize: int = 4096
+    boot_base: int | None = None
+    boot_kernel_offset: int | None = None
+    boot_ramdisk_offset: int | None = None
+    boot_tags_offset: int | None = None
     firmware: FirmwareRules = FirmwareRules()
 
     @property
@@ -207,7 +215,22 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         vendor_boot_partition_size=int(boot.get("vendor_boot_partition_size", 64 * 1024 * 1024)),
         ab_backend=str(raw.get("storage", {}).get("ab_backend", "none")),
         metal_bundle=metal,
-        firmware=load_firmware_rules(str(dev["codename"]), gpu_files, toml_path.parent, (root, _DEVICES_DIR)),
+        soc_vendor=str(dev.get("soc_vendor", "")),
+        boot_kernel_compression=str(boot.get("kernel_compression", "lz4")).strip().lower() or "lz4",
+        boot_avb_footer=bool(boot.get("avb_footer", True)),
+        boot_pagesize=int(boot.get("pagesize", 4096)),
+        boot_base=int(boot["base"]) if "base" in boot else None,
+        boot_kernel_offset=int(boot["kernel_offset"]) if "kernel_offset" in boot else None,
+        boot_ramdisk_offset=int(boot["ramdisk_offset"]) if "ramdisk_offset" in boot else None,
+        boot_tags_offset=int(boot["tags_offset"]) if "tags_offset" in boot else None,
+        firmware=load_firmware_rules(
+            str(dev["codename"]),
+            gpu_files,
+            toml_path.parent,
+            (root, _DEVICES_DIR),
+            soc=str(dev["soc"]),
+            soc_vendor=str(dev.get("soc_vendor", "")),
+        ),
     )
 
 

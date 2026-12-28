@@ -32,9 +32,18 @@ LEXT(sweet_syssleep_psci_suspend)
 	mov		x9, sp
 	mrs		x10, TPIDR_EL1
 	stp		x9, x10, [x3, #96]
-	dc		cvac, x3
-	add		x9, x3, #64
+	/* Clean sweet_syssleep_ctx (112 bytes) to PoC using runtime CTR_EL0.DminLine stride. */
+	mrs		x9, CTR_EL0
+	ubfx		x9, x9, #16, #4
+	mov		x10, #4
+	lsl		x10, x10, x9
+	mov		x9, x3
+	add		x11, x3, #112
+0:
 	dc		cvac, x9
+	add		x9, x9, x10
+	cmp		x9, x11
+	b.lo		0b
 	dsb		sy
 	mov		x9, x0
 	mov		x10, x1

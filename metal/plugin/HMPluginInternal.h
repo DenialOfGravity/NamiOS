@@ -657,6 +657,8 @@ struct hm_standin_kind {
 	int _hmDone, _hmWbDone;                  /* (ws-hm-defer) its completed handlers / write-backs taken (atomic) */
 	int64_t _hmCallerNs;                     /* (ws-hm-defer) hm's time on the caller's thread for it (HM_PROF>=2, atomic) */
 	int32_t _hmSpecSyncMs;                   /* (GPU-23) atomic ms spent in offscreen-RT sync specialisations in this CB */
+	BOOL _hmComputeCoalesceOpen;             /* (GPU-51 G1.5) prior encoder was compute; next compatible compute coalesces */
+	unsigned _hmComputeCoalesced;            /* (GPU-51 G1.5) count of coalesced back-to-back compute encoders in this CB */
 }
 - (instancetype)initWithHakiosQueue:(NamiMetalCommandQueue *)queue;
 - (NamiMetalBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
@@ -670,6 +672,8 @@ struct hm_standin_kind {
 - (BOOL)hakiosAddWriteBack:(id)texture blit:(BOOL)blit;   /* (ws-hm-alib) HM_BLIT_WB */
 - (BOOL)hakiosTrackBufferWriteBack:(NamiMetalBuffer *)buffer;
 - (BOOL)hakiosTrackPlaneWritten:(NamiMetalTexture *)texture;
+- (void)hakiosComputeEncoderEnded;       /* (GPU-51 G1.5) */
+- (void)hakiosCloseComputeCoalesce;      /* (GPU-51 G1.5) */
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and

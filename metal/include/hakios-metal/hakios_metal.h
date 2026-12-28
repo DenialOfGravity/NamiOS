@@ -857,6 +857,10 @@ void hakios_metal_cb_gpu_split(hakios_metal_cb *cb, int64_t *queued, int64_t *ru
 /* (redfin) the GPU's own start and end of a completed buffer (CP_ALWAYS_ON_COUNTER stamps), as nanoseconds after its
  * commit (*start_ns may be negative by the calibration's error): 0, or -1 when there are none (not completed, HM_GPU_STAMPS=0) */
 int hakios_metal_cb_gpu_times(hakios_metal_cb *cb, int64_t *start_ns, int64_t *end_ns);
+/* (GPU-51 Perf #9) Request CP_ALWAYS_ON_COUNTER GPU timestamps on CB (used by HM_UBWC_STANDIN trials & profilers). */
+void hakios_metal_cb_set_gpu_stamps(hakios_metal_cb *cb, int on);
+/* (GPU-51 Perf #5) Explicit compute barrier (WFI + CACHE_INVALIDATE) before next compute dispatch in CB. */
+void hakios_metal_cb_compute_barrier(hakios_metal_cb *cb);
 /* (ws-hm-perf) HM_PERF's bits (include/hakios-metal/perf.hpp; 0 off), and a Metal encoder's start (KIND 1 render,
  * 2 compute, 3 blit) and end (LABEL: its label, NULL none) in CB: stamps and kdebug events, nothing with HM_PERF 0 */
 unsigned hakios_metal_perf(void);

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-42` (worktree `~/wt27/SYS-42`) |
 | Priority | P2 |
@@ -80,3 +80,4 @@ Move the inline NamiOS implementations out of the 5 stock Apple XNU files above 
 - Pixel 5 is continuously held by another active session (`SYS-40`) when you reach Step 8 — complete all host/QEMU verification and pause cleanly rather than stealing the phone lease.
 
 ## Result log
+- 2026-12-28 01:18 SYS-42/antigravity [r27-sys40-1 (517243E1)]: read kernel L23-L25, build L16-L18, power L32-L34, tooling L85-L87; extracted inline NamiOS logic from all 5 Apple XNU files on task/SYS-42 (8d26df24): vfs_syscalls.c 247->54 (+39/-15), IOPMrootDomain.cpp 196->45 (+40/-5), pe_fiq.c 180->17 (+17/-0), pe_serial.c 161->23 (+21/-2), KernelConfigTables.cpp 100->3 (+3/-0) (5-file diff 884->142, -742 lines; total modified Apple XNU 107 files +3093/-122=3215 -> +2363/-115=2478, -737 net lines); host-only verified: NAMI_NO_DRIVERS=1 build ok (16s), QEMU virt smoke PASS (all 11 milestones, 0 panics, 2.48s), all 17 redfin kexts built & prelink-VERIFIED (abi=1), full-driver xnu-slot-0 build ok (26s), layer-audit.py --check PASS (call:0, kpi:0, hw:5 allowlisted), xnu-diff-audit.py --check PASS, check-nami-abi.py --check PASS, build-device-kexts.py --all-devices --check-sync PASS; packed RAM-boot image r27-sys42-1 (NAMI_NO_DRIVERS=1 8d26df2429 + 17 kexts onto r27-sys34-1, ufsroot=userdata, sha256 6231a1bc); paused before Step 8 because SYS-40 continuously holds exclusive Pixel 5 lease (renewed to 535s) / next: once SYS-40 releases Pixel 5, run pa27 start SYS-42, pa27 boot r27-sys42-1, verify SpringBoard+SSH+17 kexts+GICv3 SPIs+VFS compat+IOPMrootDomain sleep/wake hooks, then pa27 merge-check SYS-42

@@ -62,13 +62,13 @@ const start = (path, body = {}) => act(async () => { await api(path, body); });
 const NAMES = {
   build: 'Building', release: 'Downloading NamiOS', 'platform-tools': 'Downloading adb and fastboot', 'pull-device': 'Copying files from the phone',
   'boot-twrp': 'Booting TWRP', 'read-phone': 'Reading the boot image', 'write-boot': 'Flashing the boot image', 'ram-boot': 'Booting from RAM', 'to-fastboot': 'Rebooting to fastboot',
-  report: 'Creating the report', 'get-kexts': 'Downloading kexts', 'flash:ram-boot': 'Booting from RAM',
+  report: 'Creating the report', 'device-pack': 'Creating a device pack', 'get-kexts': 'Downloading kexts', 'flash:ram-boot': 'Booting from RAM',
   'flash:push-twrp-zip': 'Copying the ZIP', 'flash:flash-full': 'Installing', 'pack-oss': 'Packing',
 };
 const FINISHED = {
   build: 'Build finished', release: 'NamiOS downloaded', 'platform-tools': 'adb and fastboot installed', 'pull-device': 'Files copied from the phone',
   'boot-twrp': 'TWRP is booting', 'read-phone': 'Boot image read', 'write-boot': 'Boot image flashed', 'ram-boot': 'The phone is booting', 'to-fastboot': 'The phone is in fastboot',
-  report: 'Report created', 'get-kexts': 'Kexts downloaded', 'flash:ram-boot': 'The phone is booting',
+  report: 'Report created', 'device-pack': 'Device pack created', 'get-kexts': 'Kexts downloaded', 'flash:ram-boot': 'The phone is booting',
   'flash:push-twrp-zip': 'ZIP copied to the phone', 'flash:flash-full': 'Installation finished',
 };
 function sea() {
@@ -85,6 +85,8 @@ function sea() {
     sub = job.job_kind === 'build' ? 'Next: install it on the phone.' : '';
   } else if (page === 'kexts') {
     head = 'Kexts'; sub = 'Add, remove or replace the drivers in a NamiOS boot image.';
+  } else if (page === 'library') {
+    head = 'Library'; sub = 'Kexts and base kernels on this computer and in the latest release.';
   } else if (page === 'help') {
     head = 'Help'; sub = 'Boot reports, tools and folders';
   } else if (scan) {
@@ -99,7 +101,7 @@ function sea() {
     }
   } else head = 'Checking files';
   el.classList.toggle('busy', running);
-  el.classList.toggle('low', page === 'kexts');
+  el.classList.toggle('low', page === 'kexts' || page === 'library');
   el.style.setProperty('--p', Math.max(2, Math.min(100, p)) + '%');
   $('headline').textContent = head;
   $('subline').textContent = running && p > 0 && p < 100 ? `${sub} (${Math.round(p)}%)` : sub;
@@ -114,19 +116,46 @@ const selectPhone = code => act(async () => {
   release = null;
   device = await api('device');
   if (kx) await loadKexts(); else render();
+  if (page === 'library') loadLibrary();
   release = (await api('release')).release;
   render();
 })();
-/* Choosing the model, and a button for it when the connected phone is another one. */
+/* The tested phones, and "Other": the untested ones, packs the user added, and any other phone. */
+let other = '';                         // '' | 'pick': "Other" was chosen, but no model yet | 'new': a phone that is not listed
+const tested = d => d.status === 'reference' || d.status === 'verified';
+const GUIDE = 'https://github.com/DenialOfGravity/NamiOS/blob/main/docs/porting-to-your-device.md';
 function modelField() {
   const it = scan.devices.find(d => d.selected), there = device && device.connected ? device.product : onPhone && (onPhone.kernel || {}).device || '';     // over adb or fastboot, or as iOS reports it
-  const other = there !== scan.device && scan.devices.find(d => d.codename === there);
-  return [h('label', { class: 'field' }, 'Phone model ', h('select', { disabled: busy(), onchange: e => selectPhone(e.target.value) },
-      scan.devices.map(d => h('option', { value: d.codename, selected: d.selected }, d.model)))),
-    it && it.status !== 'reference' && h('p', { class: 'warn gap-s' }, `Untested: NamiOS has not been booted on the ${it.model}.`),
-    other && h('p', { class: 'actions gap-s' }, h('span', {}, `Connected phone: ${other.model}.`),
-      button(`Select ${other.model}`, () => selectPhone(there), 'btn quiet', { disabled: busy() }))].filter(Boolean);
+  const known = scan.devices.find(d => d.codename === there), strange = there && !known, more = other || (tested(it) ? '' : it.codename);
+  const option = d => h('option', { value: d.codename, selected: !other && d.selected }, d.model);
+  const set = act(async v => { other = ''; if (v === 'pick' || v === 'new') { other = v; render(); } else await selectPhone(v); });
+  const own = scan.devices.filter(d => d.added), rest = scan.devices.filter(d => !tested(d) && !d.added);
+  return [h('div', { class: 'fields' }, h('label', { class: 'field' }, 'Phone model ', h('select', { disabled: busy(), onchange: e => set(e.target.value) },
+      scan.devices.filter(tested).map(option), h('option', { value: 'pick', selected: !!more }, 'Other'))),
+    more && h('label', { class: 'field' }, 'Other model ', h('select', { disabled: busy(), onchange: e => set(e.target.value) },
+      other === 'pick' && h('option', { value: 'pick', selected: true }, 'Select a model'),
+      h('optgroup', { label: 'Untested' }, rest.map(option)), own.length > 0 && h('optgroup', { label: 'Added by you' }, own.map(option)),
+      h('option', { value: 'new', selected: other === 'new' }, 'Not listed')))),
+    !other && !tested(it) && h('p', { class: 'warn gap-s' }, `Untested: NamiOS has not been booted on the ${it.model}.`),
+    !other && it.added && h('p', { class: 'gap-s' }, button('Remove device pack', act(async () => {
+      if (await ask(`Remove the device pack for the ${it.model}?`, 'Saved images are not deleted.', 'Remove')) take((await api('devices/remove', { codename: it.codename })).scan);
+    }), 'linkish', { disabled: busy() })),
+    known && known !== it && h('p', { class: 'actions gap-s' }, h('span', {}, `Connected phone: ${known.model}.`),
+      button(`Select ${known.model}`, () => set(there), 'btn quiet', { disabled: busy() })),
+    (other === 'new' || strange) && h('div', { class: 'gap-s' }, h('p', {}, strange ? `Connected phone: ${there}. It is not in the list and needs a device pack.` : 'Phones that are not listed need a device pack.'),
+      h('p', { class: 'actions' }, button('Create from connected phone', start('devices/create'), 'btn quiet', { disabled: busy() || !strange || !['twrp', 'android'].includes(device.mode) }),
+        button('Add device pack', addPack, 'btn quiet', { disabled: busy() }), h('a', { class: 'btn quiet', href: GUIDE, target: '_blank', rel: 'noopener' }, 'Porting guide')),
+      h('p', { class: 'small' }, 'Creating a pack requires TWRP, or Android with root. It only reads from the phone. A pack is a folder with device.toml and kexts.toml.'))].filter(Boolean);
 }
+const addPack = act(async () => {
+  let path = '';
+  if (!scan.file_window) {
+    const field = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false' });
+    if (!await ask('Add device pack', h('label', { class: 'field' }, 'Folder ', field), 'Add') || !(path = field.value.trim())) return;
+  }
+  const r = await api('devices/add', { path });
+  if (r.added) { other = ''; take(r.scan); }
+});
 
 /* ---- Install: files ---- */
 function fileRow(s) {
@@ -291,6 +320,7 @@ async function loadNow(image, fresh) {
 }
 async function added(list) {
   await loadKexts();
+  if (page === 'library') return loadLibrary();
   if (list.length === 1 && benches.pc.img) picked = { side: 'pc', name: list[0].name };
   render();
 }
@@ -361,6 +391,7 @@ function editor(b) {
   const fresh = names.filter(n => !original(b, n)), other = img.kexts.filter(k => b.chosen.has(k.name) && b.chosen.get(k.name) !== k.file).map(k => k.name);
   return [h('div', { class: 'bricks' }, names.map(n => brick(b, n)), gone.map(n => brick(b, n, 'gone'))),
     spare.length > 0 && [h('p', { class: 'small' }, 'Available to add:'), h('div', { class: 'bricks out' }, spare.map(n => brick(b, n)))],
+    h('p', { class: 'small' }, h('a', { href: '#library' }, 'Get more kexts in the Library')),
     detail(b),
     changed(b) && h('ul', { class: 'notes' }, gone.length > 0 && h('li', {}, 'Removed: ' + gone.join(', ')), fresh.length > 0 && h('li', {}, 'Added: ' + fresh.join(', ')),
       other.length > 0 && h('li', {}, 'Replaced: ' + other.join(', '))),
@@ -465,30 +496,73 @@ function writePart() {
     !busy() && !ready('fastboot', 'twrp') && h('p', { class: 'small gap-s' }, m === 'none' ? 'No phone connected.' : 'Flashing requires fastboot or TWRP.'),
     !inRam(it) && h('p', { class: 'small gap-s' }, 'This image cannot be booted from RAM.')].filter(Boolean));
 }
-function sourcesPart() {
-  const code = myPhone(), p = kx.phones[code] || {}, connected = device && device.known || onPhone && onPhone.state === 'ok';
-  $('sources').replaceChildren(...[h('h2', {}, 'Get kexts'),
-    ...(connected ? [h('p', {}, `Connected phone: ${p.model}`), p.status && p.status !== 'verified' && h('p', { class: 'warn gap-s' }, `Untested: NamiOS has not been booted on the ${p.model}.`)] : modelField()),
-    h('p', { class: 'actions gap-s' }, button('Get the kexts for my phone', start('kexts/get', { device: code }), 'btn', { disabled: busy() }),
-      button('Add kext files', act(async () => { if (!scan.file_window) return browse(); await added((await api('choose', { use: 'kexts', title: 'Choose kexts or a kext pack' })).added); }), 'btn quiet', { disabled: busy() }),
-      h('a', { class: 'btn quiet', href: REPO, target: '_blank', rel: 'noopener' }, 'Browse for kexts')),
-    gotKexts && gotKexts.device === code && h('p', { class: 'gap-s' }, `${plural(gotKexts.added.length, 'kext')} downloaded for the ${gotKexts.model} (release ${gotKexts.tag}). Add them to an image above.`
-      + (gotKexts.not_there.length ? ` Not in this release: ${gotKexts.not_there.join(', ')}.` : '')),
-    (p.missing || []).length > 0 && h('p', { class: 'warn gap-s' }, lacking(p.kexts, code)[0] || '')].filter(Boolean));
-}
 function kextsPage() {
   if (!kx || !scan) return;
-  phoneBar($('phone-bar')); trialPart(); computerPart(); phonePart(); writePart(); sourcesPart(); communityPart();
+  phoneBar($('phone-bar')); trialPart(); computerPart(); phonePart(); writePart();
 }
-function communityPart() {
-  const el = $('community');
-  if (!community || !community.length) return el.replaceChildren(h('p', {}, community ? 'None available.' : 'Loading…'));
-  const code = myPhone(), fit = community.filter(k => k.devices.includes('any') || k.devices.includes(code));
-  if (!fit.length) return el.replaceChildren(h('p', {}, `None available for the ${(kx.phones[code] || {}).model || 'phone'}.`));
-  el.replaceChildren(h('ul', { class: 'files' }, fit.map(k => h('li', {}, h('div', {},
-    h('h3', {}, `${k.name} ${k.version}`), h('p', {}, k.description),
-    h('p', { class: 'small' }, `By ${k.author}. ${k.license}. Tested: ${k.verification}.` + (k.replaces ? ` Replaces ${k.replaces}. ` : ' '), link(k.source, 'Source code'))),
-  h('div', { class: 'actions' }, button('Download', start('kexts/get', { community: k.name }), 'btn quiet', { disabled: busy() }))))));
+/* ---- Library ---- */
+let lib = null, checking = false, show = 'phone';        // show: phone | here | updates | all
+const loadLibrary = act(async (check = false) => {
+  checking = check; render();
+  try { lib = await api('library' + (check ? '?check=1' : '')); } finally { checking = false; }
+  render();
+});
+const STATE = { current: 'Downloaded', update: 'Update available', local: 'Not from a release', available: 'Not downloaded', unavailable: 'Not in the latest release' };
+const stateOf = k => lib.error && k.state === 'local' ? 'Downloaded' : lib.error && k.state === 'unavailable' ? 'Not downloaded' : STATE[k.state];
+const getKexts = names => start('kexts/get', { device: scan.device, names });
+const get = k => button(k.state === 'update' ? 'Update' : 'Download', k.community ? start('kexts/get', { community: k.name }) : getKexts([k.name]), k.state === 'update' ? 'btn' : 'btn quiet',
+  { disabled: busy(), 'aria-label': `${k.state === 'update' ? 'Update' : 'Download'} ${k.name}` });
+const short = code => modelOf(code).replace(/^Google /, '');
+function platforms(k) {
+  if (k.any) return 'All phones';
+  if (!k.phones.length) return 'Unknown';
+  const chips = [...new Set(k.phones.map(c => (kx.phones[c] || {}).chip).filter(Boolean))];
+  return `${k.phones.map(short).join(', ')}${chips.length ? ` (${chips.join(', ')})` : ''}`;
+}
+function kextRow(k) {
+  const now = k.files[0] || k.latest, removable = k.files.filter(f => f.removable);
+  const fact = (name, value) => h('div', {}, h('dt', {}, name), h('dd', {}, value));
+  return h('li', {}, h('div', {},
+    h('h3', { class: 'kext-name' }, h('span', { class: 'chip ' + (['base', 'soc', 'periph', 'data'].includes(k.kind) ? 'k-' + k.kind : 'k-other') }), k.name),
+    h('p', {}, k.description || 'No description available.'),
+    h('dl', { class: 'kext-facts' }, fact('Version', now ? now.version : '–'), fact('KPI version', now ? String(now.abi ?? '–') : '–'),
+      fact('Requires', k.depends ? k.depends.join(', ') || 'None' : 'Not stated'), fact('Tested on', k.tested.map(short).join(', ') || 'None'), fact('Supported phones', platforms(k))),
+    k.community && h('p', { class: 'small' }, `By ${k.community.author}. ${k.community.license}.` + (k.community.replaces ? ` Replaces ${k.community.replaces}. ` : ' '), link(k.community.source, 'Source code')),
+    k.files.length > 0 && h('details', { 'data-key': k.name }, h('summary', {}, plural(k.files.length, 'file')), h('ul', { class: 'copies' }, k.files.map(f => h('li', {},
+      h('code', { title: f.path }, base(f.path)), ` ${f.version}, KPI ${f.abi}, ${size(f.size)}${f.tag ? `, release ${f.tag}` : ''} `,
+      f.removable && button('Delete', act(async () => {
+        if (!await ask(`Delete ${f.name}?`, `${base(f.path)} is removed from the library. Saved images are not changed.`, 'Delete')) return;
+        await api('kexts/delete', { id: f.id });
+        await Promise.all([loadKexts(), loadLibrary()]);
+      }), 'linkish', { disabled: busy(), 'aria-label': 'Delete ' + base(f.path) })))))),
+  h('div', { class: 'actions' }, h('span', { class: 'lib-state s-' + k.state }, stateOf(k)), k.latest && k.state !== 'current' && get(k)));
+}
+function libraryPage() {
+  if (!scan || !kx) return;
+  $('library-model').replaceChildren(...modelField());
+  const wait = lib ? '' : 'Loading…', all = lib ? lib.kexts : [], mine = k => k.any || k.phones.includes(scan.device) || !k.phones.length && k.files.length > 0, own = all.filter(k => !k.community);
+  const updates = own.filter(k => k.state === 'update'), missing = own.filter(k => mine(k) && k.state === 'available');
+  const n = lib && lib.kernel, latest = n && n.latest;
+  $('updates').replaceChildren(...[h('h2', {}, 'Updates'), wait && h('p', {}, wait),
+    n && h('dl', { class: 'facts' }, h('dt', {}, 'Base kernel'), h('dd', {}, n.have ? `Downloaded: ${n.have}. ` : 'Not downloaded. ', latest ? n.have === latest.tag ? 'Up to date.' : `Latest: ${latest.tag} (${latest.date}, KPI version ${latest.abi}).` : ''),
+      h('dt', {}, 'Kexts'), h('dd', {}, updates.length ? `${plural(updates.length, 'update')} available: ${updates.map(k => k.name).join(', ')}` : lib.error ? 'Unknown' : 'Up to date.')),
+    lib && lib.error && h('p', { class: 'warn' }, `Could not check for updates. ${lib.error}`),
+    lib && h('p', { class: 'actions gap-s' }, button(checking ? 'Checking' : 'Check for updates', () => loadLibrary(true), 'btn', { disabled: busy() || checking }),
+      latest && n.have !== latest.tag && button(`Download kernel ${latest.tag}`, start('release/get'), 'btn quiet', { disabled: busy() }),
+      updates.length > 0 && button('Update all kexts', getKexts(updates.map(k => k.name)), 'btn quiet', { disabled: busy() })),
+    lib && h('p', { class: 'small' }, [lib.checked && `Last checked ${when(lib.checked)}.`, 'A new base kernel is used the next time you build.'].filter(Boolean).join(' '))].filter(Boolean));
+  const views = [['phone', `For the ${scan.device_model}`, mine], ['here', 'Downloaded', k => k.files.length], ['updates', 'Updates', k => k.state === 'update'], ['all', 'All kexts', () => true]];
+  const rows = own.filter((views.find(v => v[0] === show) || views[0])[2]).sort((a, b) => !!b.files.length - !!a.files.length);     // downloaded ones first
+  $('library').replaceChildren(...[h('h2', {}, 'Kexts'), h('p', {}, 'Downloaded kexts can be added to an image under Kexts.'),
+    h('p', { class: 'actions' }, button('Get the kexts for my phone', start('kexts/get', { device: scan.device }), 'btn', { disabled: busy() || !!lib && !missing.length && !updates.some(mine) }),
+      button('Add kext files', act(async () => { if (!scan.file_window) return browse(); await added((await api('choose', { use: 'kexts', title: 'Choose kexts or a kext pack' })).added); }), 'btn quiet', { disabled: busy() }),
+      button('Show in file browser', start('show-folder', { which: 'kexts' }), 'btn quiet'),
+      h('a', { class: 'btn quiet', href: REPO, target: '_blank', rel: 'noopener' }, 'Browse for kexts')),
+    gotKexts && gotKexts.device === scan.device && gotKexts.not_there.length > 0 && h('p', { class: 'warn gap-s' }, `Not in release ${gotKexts.tag}: ${gotKexts.not_there.join(', ')}.`),
+    lib && h('label', { class: 'field gap-s' }, 'Show ', h('select', { onchange: e => { show = e.target.value; render(); } }, views.map(([v, t, f]) => h('option', { value: v, selected: v === show }, `${t} (${own.filter(f).length})`)))),
+    wait ? h('p', {}, wait) : rows.length ? h('ul', { class: 'files kexts' }, rows.map(kextRow)) : h('p', { class: 'gap-s' }, 'No kexts.')].filter(Boolean));
+  const others = all.filter(k => k.community);
+  $('community').replaceChildren(wait ? h('p', {}, wait) : others.length ? h('ul', { class: 'files kexts' }, others.map(kextRow)) : h('p', {}, 'None available.'));
 }
 
 /* ---- Help ---- */
@@ -506,13 +580,15 @@ function helpPage() {
 
 /* ---- everything ---- */
 function render() {
-  page = ['kexts', 'help'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'install';
-  for (const p of ['install', 'kexts', 'help']) $('page-' + p).hidden = p !== page;
+  page = ['library', 'kexts', 'help'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'install';
+  for (const p of ['install', 'library', 'kexts', 'help']) $('page-' + p).hidden = p !== page;
   for (const a of document.querySelectorAll('.nav a')) a.toggleAttribute('aria-current', a.hash.slice(1) === page);
   sea();
+  const open = [...document.querySelectorAll('details[data-key][open]')].map(d => d.dataset.key);
   // Rebuilding the page must not take the keyboard focus away from a button that is still there
   const at = document.activeElement, caret = at && at.type === 'text' && [at.selectionStart, at.selectionEnd], key = at && at !== document.body && !at.id ? [at.tagName, at.textContent, at.getAttribute('aria-label')].join('|') : '';
-  ({ install: installPage, kexts: kextsPage, help: helpPage })[page]();
+  ({ install: installPage, library: libraryPage, kexts: kextsPage, help: helpPage })[page]();
+  for (const d of document.querySelectorAll('details[data-key]')) d.open = open.includes(d.dataset.key);
   if (key && !document.body.contains(at)) for (const b of document.querySelectorAll('button, select')) if ([b.tagName, b.textContent, b.getAttribute('aria-label')].join('|') === key) { b.focus(); break; }
   if (caret && document.activeElement !== at && document.body.contains(at)) { at.focus({ preventScroll: true }); at.setSelectionRange(...caret); }
   if (key && document.activeElement === document.body && page === 'kexts') { const b = document.querySelector('.bricks [aria-pressed=true]'); if (b) b.focus(); }
@@ -531,9 +607,10 @@ async function askDevice() {
 }
 async function openPage() {
   render();
-  if (page !== 'kexts') return;
+  if (page !== 'kexts' && page !== 'library') return;
   if (!kx) await loadKexts();
   askDevice();
+  if (page === 'library') return loadLibrary();
   if (!community) { community = (await api('community')).community; render(); }
 }
 
@@ -554,7 +631,7 @@ async function filesIn(items) {
   return out;
 }
 async function copyIn(list, asInput = false) {
-  const total = list.reduce((n, [, f]) => n + f.size, 0) || 1, toKexts = page === 'kexts' && !asInput, got = [];
+  const total = list.reduce((n, [, f]) => n + f.size, 0) || 1, toKexts = ['library', 'kexts'].includes(page) && !asInput, got = [];
   let before = 0;
   try {
     for (const [name, f] of list) {
@@ -597,6 +674,8 @@ async function finished() {
   scan = await api('status');
   device = await api('device').catch(() => device);
   if (job.stage === 'done' && job.job_kind === 'get-kexts') { if (job.result.model) gotKexts = job.result; return added(job.result.added); }
+  if (job.stage === 'done' && job.job_kind === 'device-pack') { other = ''; return selectPhone(job.result.device); }
+  if (page === 'library') return loadLibrary();
   if (kx && ['build', 'read-phone', 'write-boot', 'ram-boot'].includes(job.job_kind)) return loadKexts();
   render();
 }

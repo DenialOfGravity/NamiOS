@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 import time
@@ -616,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "command", None):
         parser.print_help()
         return 0
+    os.environ.setdefault("NAMI_DEVICES_DIR", str(default_data_dir() / "devices"))        # packs added in the window
     try:
         return int(args.func(args))
     except InstallerError as e:

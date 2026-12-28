@@ -25,12 +25,13 @@ from typing import Any
 from . import INSTALLER_DIR, InstallerError, REPO_ROOT, __version__
 from . import default_data_dir, dialog, is_packaged, phone, platform_tools, releases, window
 from .builder import BuildConfig, clean_work_dir, dir_size_bytes, payload_image, run_build
-from .catalog import ACTIVE_DEVICE, DeviceProfile, list_device_profiles, load_device_profile
+from .catalog import ACTIVE_DEVICE, DeviceProfile, add_device_pack, list_device_profiles, load_device_profile, remove_device_pack
 from .device import (
     boot_checksum,
     boot_twrp_ram,
     flash_boot_image,
     flash_device,
+    pack_from_phone,
     probe_device,
     pull_from_device,
     read_boot_image,
@@ -189,9 +190,10 @@ class InstallerAppState:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._load_links()
+        os.environ["NAMI_DEVICES_DIR"] = str(self.inputs_dir.parent / "devices")       # catalog.py and tools/mkadt.py read it
         self.profile = self._first_profile(device)      # the phone the user works on
         self.kexts = KextManager(self.inputs_dir.parent / "kexts", self.output_dir, repo_root)
-        self._release: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        self._asked: dict[str, tuple[float, Any]] = {}  # what the internet said, and when
         self._checked: tuple[str, str] | None = None    # (phone, slot) whose boot image was compared since it came into TWRP
 
     # ---- the phone model
@@ -221,7 +223,7 @@ class InstallerAppState:
         """Every phone NamiOS knows, the one it was made on first."""
         found = [load_device_profile(c, self.repo_root / "devices") for c in self.codenames()]
         return [{"codename": p.codename, "model": p.model, "status": p.status, "payload_partition": p.payload_partition,
-                 "selected": p.codename == self.profile.codename} for p in sorted(found, key=lambda p: (p.status != "reference", p.model))]
+                 "added": not (self.repo_root / "devices" / p.codename).is_dir(), "selected": p.codename == self.profile.codename} for p in sorted(found, key=lambda p: (p.status != "reference", p.model))]
 
     def select(self, codename: str) -> None:
         if codename not in self.codenames():
@@ -240,29 +242,53 @@ class InstallerAppState:
 
     def release(self) -> dict[str, Any] | None:
         """The newest release for the phone; GitHub is asked at most every ten minutes. Releases fit every phone of a chip family."""
-        code = self.profile.codename
-        return self._newest(code, lambda: releases.newest_for(code, [c for c in self.codenames() if c != code]))
+        return self._release_for(self.profile.codename)
 
-    def _newest(self, key: str, ask) -> dict[str, Any] | None:
-        if key not in self._release or time.monotonic() - self._release[key][0] > 600:
-            self._release[key] = (time.monotonic(), ask())
-        return self._release[key][1]
+    def _release_for(self, code: str) -> dict[str, Any] | None:
+        return releases.pick_for(self._cached("releases", releases.recent), code, [c for c in self.codenames() if c != code])
 
-    def get_kexts_for(self, codename: str, log, on_stage) -> dict[str, Any]:
-        """The kexts one phone uses, from the newest release that has them."""
+    def _cached(self, key: str, ask, again: bool = False) -> Any:
+        if again or key not in self._asked or time.monotonic() - self._asked[key][0] > 600:
+            self._asked[key] = (time.monotonic(), ask())
+        return self._asked[key][1]
+
+    def community(self, again: bool = False) -> list[dict[str, Any]]:
+        return self._cached("community", lambda: releases.community(self.repo_root), again)
+
+    def library(self, check: bool = False) -> dict[str, Any]:
+        """The kexts on this computer and those to be had, and the newest base kernel. Without internet: what is here."""
+        error, rels = "", []
+        try:
+            rels = self._cached("releases", releases.recent, check)
+        except (InstallerError, OSError, ValueError, KeyError) as exc:
+            error = str(exc) if isinstance(exc, InstallerError) else "GitHub could not be reached."
+        rel = self._release_for(self.profile.codename) if rels else None
+        folder = self.inputs_dir / "NamiOS release"
+        have = {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+        mine = next((r for r in rels if any(a["name"].startswith("namios-oss-") and a["name"] in have for a in r["assets"])), None)
+        name = next((n for n in sorted(have, reverse=True) if n.startswith("namios-oss-")), "")
+        return {
+            "kexts": self.kexts.library({k["name"]: k for k in rel["kexts"]} if rel else {}, releases.kext_builds(rels), self.community(check)),
+            "kernel": {"have": mine["tag_name"] if mine else name.removeprefix("namios-oss-").removesuffix(".tar.gz"),
+                       "latest": rel and {k: rel[k] for k in ("tag", "date", "abi", "url")}},
+            "folder": str(self.kexts.folder), "error": error, "checked": int(time.time() - (time.monotonic() - self._asked["releases"][0])) if rels else 0,
+        }
+
+    def get_kexts_for(self, codename: str, log, on_stage, names: list[str] | None = None) -> dict[str, Any]:
+        """The kexts one phone uses, or the named ones, from the newest release that has them."""
         phones = self.kexts.phones()
         if codename not in phones:
             raise InstallerError("This phone is not supported.")
         mine = phones[codename]
-        rel = self._newest("kexts " + codename, lambda: releases.newest_for(codename, [c for c in phones if c != codename]))
+        rel, wanted = self._release_for(codename), names or mine["kexts"]
         if rel is None:
             raise InstallerError("No release with kexts is available.")
         want = rel["files"]["kexts"]
         got = releases.fetch(want, self.kexts.folder / "downloads", log, lambda done, total: on_stage(
-            "download", 100 * done // max(total, 1), f"Downloading the kexts for the {mine['model']}"))
-        added = self.kexts.add([got], only=mine["kexts"])
+            "download", 100 * done // max(total, 1), "Downloading kexts"))
+        added = self.kexts.add([got], only=wanted)
         have = {k.name for k in added}
-        return {"added": [k.to_dict() for k in added], "device": codename, "model": mine["model"], "tag": rel["tag"], "not_there": [n for n in mine["kexts"] if n not in have]}
+        return {"added": [k.to_dict() for k in added], "device": codename, "model": mine["model"], "tag": rel["tag"], "not_there": [n for n in wanted if n not in have]}
 
     def device(self) -> dict[str, Any]:
         """The connected phone. In TWRP its boot image is compared once with the ones on this computer; that only reads."""
@@ -506,8 +532,12 @@ def make_handler(state: InstallerAppState):
                 self._send_json(state.kext_state(*((query.get(k) or [""])[0] for k in ("image", "phone", "running"))))
                 return
 
+            if path == "/api/library":
+                self._send_json(state.library(query.get("check") == ["1"]))
+                return
+
             if path == "/api/community":
-                self._send_json({"community": releases.community(state.repo_root)})
+                self._send_json({"community": state.community()})
                 return
 
             if path == "/api/phone":
@@ -609,6 +639,33 @@ def make_handler(state: InstallerAppState):
                     self._send_json({"ok": True, "scan": state.current_scan()})
                     return
 
+                if path == "/api/devices/add":
+                    given = str(body.get("path", "")).strip().strip('"')
+                    picked = [Path(given).expanduser()] if given else dialog.choose(folder=True, title="Choose a device pack")
+                    if picked:
+                        state.select(add_device_pack(picked[0]))
+                    self._send_json({"ok": True, "added": bool(picked), "scan": state.current_scan()})
+                    return
+
+                if path == "/api/devices/create":
+                    def create_pack(log, on_stage):
+                        on_stage("read", 20, "Reading the phone's device tree")
+                        return {"device": pack_from_phone(log)}
+
+                    state.jobs.start("device-pack", create_pack)
+                    self._send_json({"ok": True, "started": "device-pack"})
+                    return
+
+                if path == "/api/devices/remove":
+                    code = str(body.get("codename", ""))
+                    if state.jobs.running:
+                        raise InstallerError("Wait until the current task has finished.")
+                    remove_device_pack(code)
+                    if state.profile.codename == code:
+                        state.select(ACTIVE_DEVICE.codename)
+                    self._send_json({"ok": True, "scan": state.current_scan()})
+                    return
+
                 if path == "/api/add-path":
                     raw_p = str(body.get("path", "")).strip().strip('"')
                     if not raw_p:
@@ -630,7 +687,7 @@ def make_handler(state: InstallerAppState):
                     return
 
                 if path == "/api/show-folder":
-                    window.show_folder(state.inputs_dir if body.get("which") == "inputs" else state.output_dir)
+                    window.show_folder({"inputs": state.inputs_dir, "kexts": state.kexts.folder}.get(str(body.get("which")), state.output_dir))
                     self._send_json({"ok": True})
                     return
 
@@ -652,14 +709,19 @@ def make_handler(state: InstallerAppState):
                     self._send_json({"ok": True, "added": [k.to_dict() for k in added]})
                     return
 
+                if path == "/api/kexts/delete":
+                    state.kexts.delete(str(body.get("id", "")))
+                    self._send_json({"ok": True})
+                    return
+
                 if path == "/api/kexts/get":
                     name = str(body.get("community", ""))
                     if not name:
-                        code = str(body.get("device", "")) or state.profile.codename
-                        state.jobs.start("get-kexts", lambda log, on_stage: state.get_kexts_for(code, log, on_stage))
+                        code, names = str(body.get("device", "")) or state.profile.codename, [str(n) for n in body.get("names") or []]
+                        state.jobs.start("get-kexts", lambda log, on_stage: state.get_kexts_for(code, log, on_stage, names))
                         self._send_json({"ok": True, "started": "get-kexts"})
                         return
-                    entry = next((k for k in releases.community(state.repo_root) if k["name"] == name), None)
+                    entry = next((k for k in state.community() if k["name"] == name), None)
                     if entry is None:
                         raise InstallerError(f"Community kext not found: {name}.")
                     dl = entry["download"]

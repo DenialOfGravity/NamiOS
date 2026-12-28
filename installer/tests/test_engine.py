@@ -176,6 +176,15 @@ def test_twrp_zip_slices(tmp_path: Path):
     assert got == {i: s for i, s in enumerate(slices) if any(s)}
 
 
+def release(tag: str, kexts: dict, device: str = "redfin", date: str = "2026-01-01T00:00:00Z") -> dict:
+    """A release as releases.recent() gives it. kexts: name -> (version, sha256)."""
+    asset = lambda name: {"name": name, "browser_download_url": f"https://github.com/x/{name}", "size": 1, "digest": "sha256:0"}  # noqa: E731
+    return {"tag_name": tag, "html_url": "https://github.com/x", "published_at": date, "prerelease": True, "draft": False,
+            "assets": [asset(f"namios-kexts-{device}-{tag}.tar.gz"), asset(f"namios-oss-{tag}.tar.gz")],
+            "manifest": {"device": device, "kpi_abi_version": 1, "git_sha": "x", "kexts": [
+                {"name": n, "version": v, "size_bytes": 5, "sha256": sha, "kpi_abi_version": 1} for n, (v, sha) in kexts.items()]}}
+
+
 # ---- boot images and kexts
 
 @pytest.fixture
@@ -643,7 +652,7 @@ def test_kexts_for_a_phone_without_a_pack_of_its_own(tmp_path: Path, system, mon
     for p in (kext("panel"), kext("touch")):
         shutil.copy(p, pack)
     monkeypatch.setattr(state.kexts, "phones", lambda: {"flame": {"model": "Pixel 4", "kexts": ["touch", "nfc"]}, "redfin": {"model": "Pixel 5", "kexts": []}})
-    monkeypatch.setattr(releases, "newest", lambda code: {"tag": "v1", "files": {"kexts": {}}} if code == "redfin" else None)
+    monkeypatch.setattr(releases, "recent", lambda: [release("v1", {})])
     monkeypatch.setattr(releases, "fetch", lambda *_a, **_k: pack)
     got = state.get_kexts_for("flame", quiet, quiet)
     assert ([k["name"] for k in got["added"]], got["not_there"], got["device"], got["tag"]) == (["touch"], ["nfc"], "flame", "v1")

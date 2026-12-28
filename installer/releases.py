@@ -7,6 +7,8 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Iterable
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,35 +39,46 @@ def pick_release(releases: list[dict], codename: str) -> dict | None:
             "prerelease": rel["prerelease"], "abi": man.get("kpi_abi_version"), "commit": man.get("git_sha", ""),
             "files": {"oss": entry(oss), "kexts": entry(kexts), "kernel": entry(files.get("kernel.development.nami.gz"))},
             "kexts_in_oss": man.get("device") == codename,
-            "kexts": [{"name": k["name"], "version": k["version"], "size": k["size_bytes"], "sha256": k["sha256"]}
+            "kexts": [{"name": k["name"], "version": k["version"], "size": k["size_bytes"], "sha256": k["sha256"],
+                       "abi": k.get("kpi_abi_version", man.get("kpi_abi_version"))}
                       for k in man.get("kexts", [])] if man.get("device") == codename else [],
         }
     return None
 
 
-def newest(codename: str) -> dict | None:
-    """The newest release for a phone, asked from GitHub now."""
+@lru_cache(maxsize=64)
+def _manifest(url: str, digest: str | None) -> dict[str, Any]:
+    with net.open_url(url, HOSTS) as r:
+        raw = r.read()
+    if digest not in (None, "sha256:" + hashlib.sha256(raw).hexdigest()):
+        raise InstallerError("The manifest of a release does not match GitHub's checksum.")
+    return json.loads(raw)
+
+
+def recent(count: int = 10) -> list[dict[str, Any]]:
+    """The last releases, newest first, each with its release-manifest.json as `manifest`; asked from GitHub now."""
     with net.open_url(f"https://api.github.com/repos/{REPO}/releases?per_page=30", HOSTS,
                       headers={"Accept": "application/vnd.github+json"}) as r:
-        rels = json.loads(r.read())
-    rel = pick_release(rels, codename)
-    if rel is None:
-        return None
-    assets = next(x for x in rels if x["tag_name"] == rel["tag"])["assets"]
-    man = next((a for a in assets if a["name"] == "release-manifest.json"), None)
-    if man:
-        with net.open_url(man["browser_download_url"], HOSTS) as r:
-            raw = r.read()
-        if man.get("digest") not in (None, "sha256:" + hashlib.sha256(raw).hexdigest()):
-            raise InstallerError(f"{rel['tag']}: the release's manifest does not match GitHub's checksum.")
-        next(x for x in rels if x["tag_name"] == rel["tag"])["manifest"] = json.loads(raw)
-        rel = pick_release(rels, codename)
-    return rel
+        rels = [x for x in json.loads(r.read()) if not x.get("draft")]
+    rels = sorted(rels, key=lambda x: x["published_at"] or "", reverse=True)[:count]
+    for rel in rels:
+        if man := next((a for a in rel["assets"] if a["name"] == "release-manifest.json"), None):
+            rel["manifest"] = _manifest(man["browser_download_url"], man.get("digest"))
+    return rels
 
 
-def newest_for(codename: str, others: list[str]) -> dict | None:
+def pick_for(rels: list[dict], codename: str, others: Iterable[str]) -> dict | None:
     """The newest release with a kext pack for this phone, or for another one: kexts are built per chip, not per phone."""
-    return next((rel for c in [codename, *others] if (rel := newest(c))), None)
+    return next((rel for c in [codename, *others] if (rel := pick_release(rels, c))), None)
+
+
+def kext_builds(rels: list[dict]) -> dict[str, dict[str, Any]]:
+    """SHA-256 -> {tag, at} of every kext in these releases, with the newest release that has it."""
+    out: dict[str, dict[str, Any]] = {}
+    for at, rel in enumerate(rels):
+        for k in rel.get("manifest", {}).get("kexts", []):
+            out.setdefault(k["sha256"], {"tag": rel["tag_name"], "at": at})
+    return out
 
 
 def fetch(file: dict[str, Any], folder: Path, log: LogFn = print, progress: net.ProgressFn | None = None,

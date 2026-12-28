@@ -11,12 +11,13 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import default_data_dir
+from . import InstallerError, default_data_dir
 from .firmware import FirmwareRules, load_firmware_rules
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -82,19 +83,79 @@ class DeviceProfile:
         return [*self.minimal_cmdline, *(f"{k}={v}" for k, v in self.boot_defaults.items())]
 
 
+def added_devices_dir() -> Path | None:
+    """The folder of device packs the user added; tools/mkadt.py looks there too."""
+    path = os.environ.get("NAMI_DEVICES_DIR", "")
+    return Path(path) if path else None
+
+
+def _pack_dirs(devices_dir: Path | None) -> dict[str, Path]:
+    """Codename -> folder. A pack that comes with the program wins over an added one."""
+    out: dict[str, Path] = {}
+    for root in (devices_dir or _DEVICES_DIR, added_devices_dir()):
+        for p in root.iterdir() if root and root.is_dir() else ():
+            if (p / "device.toml").is_file():
+                out.setdefault(p.name, p)
+    return out
+
+
 def list_device_profiles(devices_dir: Path | None = None) -> list[str]:
+    return sorted(_pack_dirs(devices_dir))
+
+
+def device_dir(codename: str, devices_dir: Path | None = None) -> Path:
     root = devices_dir or _DEVICES_DIR
-    if not root.is_dir():
-        return []
-    return sorted(
-        p.name for p in root.iterdir()
-        if p.is_dir() and (p / "device.toml").is_file()
-    )
+    return _pack_dirs(root).get(codename, root / codename)
+
+
+def known_codename(product: str) -> str:
+    """How the packs write the name a phone gives itself ("OnePlus8" is `oneplus8`), or that name."""
+    return next((c for c in _pack_dirs(None) if c.lower() == product.lower()), product)
+
+
+def add_device_pack(src: Path) -> str:
+    """Copy a pack (device.toml, kexts.toml, maybe firmware.toml) into the user's folder, after checking that it can be used."""
+    dst, src = added_devices_dir(), src.parent if src.is_file() else src
+    if dst is None:
+        raise InstallerError("There is no folder for added device packs.")
+    if not (src / "device.toml").is_file() or not (src / "kexts.toml").is_file():
+        raise InstallerError(f"{src.name} is not a device pack. It needs device.toml and kexts.toml.")
+    try:
+        code = str(tomllib.loads((src / "device.toml").read_text(encoding="utf-8"))["device"]["codename"])
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,31}", code):
+            raise InstallerError(f"The codename {code!r} is not valid. Use lower-case letters, digits, - and _.")
+        if (_DEVICES_DIR / code).is_dir():
+            raise InstallerError(f"{code} is already included in the installer.")
+        with tempfile.TemporaryDirectory(prefix="nami-device-") as td:      # under its codename, as the tools want it
+            new = Path(td) / code
+            new.mkdir()
+            for name in ("device.toml", "kexts.toml", "firmware.toml"):
+                if (src / name).is_file():
+                    shutil.copyfile(src / name, new / name)
+            prof = load_device_profile(code, Path(td))
+            for text in (prof.model, prof.vendor):      # they end up in the script TWRP runs
+                if not re.fullmatch(r"[\w .()+,/-]{1,60}", text):
+                    raise InstallerError(f"The name {text!r} is not valid.")
+            if not all(re.fullmatch(r"[A-Za-z0-9.]{1,16}", t) for t in (prof.ios_version, prof.ios_build)):
+                raise InstallerError("The iOS version is not valid.")
+            phone_kexts(code, Path(td))
+            shutil.rmtree(dst / code, ignore_errors=True)
+            shutil.copytree(new, dst / code)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise InstallerError(f"The device pack in {src.name} cannot be used: {type(exc).__name__}: {exc}") from exc
+    return code
+
+
+def remove_device_pack(codename: str) -> None:
+    dst = added_devices_dir()
+    if dst is None or codename not in list_device_profiles(dst) or (_DEVICES_DIR / codename).is_dir():
+        raise InstallerError("Only added device packs can be removed.")
+    shutil.rmtree(dst / codename)
 
 
 def load_device_profile(codename: str = "redfin", devices_dir: Path | None = None) -> DeviceProfile:
     root = devices_dir or _DEVICES_DIR
-    toml_path = root / codename / "device.toml"
+    toml_path = device_dir(codename, root) / "device.toml"
     if not toml_path.is_file():
         raise FileNotFoundError(f"Unknown NamiOS device pack '{codename}' (missing {toml_path})")
     with toml_path.open("rb") as f:
@@ -152,7 +213,7 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
 
 def phone_kexts(codename: str, devices_dir: Path | None = None) -> set[str]:
     """The kexts a phone uses, by its kexts.toml."""
-    path = (devices_dir or _DEVICES_DIR) / codename / "kexts.toml"
+    path = device_dir(codename, devices_dir) / "kexts.toml"
     doc = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     return {str(k) for k in doc.get("pack", {}).get("kexts") or doc.get("kexts", [])}
 

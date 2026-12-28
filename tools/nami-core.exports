@@ -109,6 +109,11 @@ _nami_pcie_set_master
 _nami_pcie_set_power_state
 _nami_pcie_unmap_bar
 _nami_pcie_unregister_driver
+_nami_profile_find
+_nami_profile_find_ex
+_nami_profile_format_summary
+_nami_profile_list
+_nami_profile_register
 _nami_spi_close
 _nami_spi_max_xfer_bytes
 _nami_spi_open_by_fdt_pa

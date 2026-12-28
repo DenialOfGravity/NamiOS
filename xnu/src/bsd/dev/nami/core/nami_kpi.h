@@ -25,6 +25,7 @@
 #include <mach/vm_types.h>
 #include <kern/thread.h>
 #include <kern/waitq.h>
+#include "nami_profile.h"
 
 #ifdef __cplusplus
 extern "C" {

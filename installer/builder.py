@@ -892,6 +892,16 @@ def _seed_ios27_var_and_prefs(tree: Rootfs, repo_root: Path, ssh_pubkey: Path | 
         log(f"  installed SSH authorized_keys from {ssh_pubkey.name}")
 
 
+def _keep_kexts(kexts: list[Path], output_dir: Path) -> None:
+    """Keep the kext files next to the boot image: changing one kext later needs them all (kexts.py)."""
+    folder = output_dir / "kexts"
+    shutil.rmtree(folder, ignore_errors=True)
+    if kexts:
+        folder.mkdir(parents=True)
+        for k in kexts:
+            shutil.copyfile(k, folder / k.name)
+
+
 def run_build(
     cfg: BuildConfig,
     log: LogFn = print,
@@ -994,6 +1004,7 @@ def run_build(
             device=prof,
             dtb_path=cfg.dtb_path,
         )
+        _keep_kexts(all_kexts, cfg.output_dir)
         (cfg.output_dir / f"namios-{prof.codename}-bringup.cmdline").write_text(cmdline + "\n", encoding="utf-8")
         (cfg.output_dir / f"namios-{prof.codename}-bringup-boot.sha256").write_text(
             f"{boot_info['sha256']}  {boot_img.name}\n", encoding="utf-8"
@@ -1029,14 +1040,14 @@ def run_build(
     native.namitool(log)
 
     # ---- Stage 2: Extract Apple IPSWs ----
-    stage("extract_ipsw", 10, "Unpacking iOS 27.3 (24C69) IPSW & DeviceTree...")
+    stage("extract_ipsw", 10, "Decrypting iOS's disk images...")
     ipsw_main = extract_ipsw_main(slots["ipsw_main"]["artifacts"], cfg.work_dir, log)
     touchid_sources = (
         extract_ipsw_touchid_sources(slots["ipsw_touchid"]["artifacts"], cfg.work_dir, log) if use_touchid else {}
     )
 
     # ---- Stage 3: Extract Pixel 5 firmware & calibration ----
-    stage("extract_firmware", 24, "Extracting Pixel 5 hardware firmware & calibration...")
+    stage("extract_firmware", 24, "Unpacking the phone's firmware...")
     fw_stage = extract_pixel_firmware(
         slots["pixel_factory"]["artifacts"],
         slots["pixel_device_unique"]["artifacts"],
@@ -1081,7 +1092,7 @@ def run_build(
             log(f"  moved {len(moved)} staged system apps into /Applications/")
 
         # Patch /sbin/launchd & /System/Library/xpc/launchd.plist
-        stage("patch_system", 58, "Patching launchd, generating launchd.plist, and overlaying NamiOS drivers...")
+        stage("patch_system", 58, "Adding NamiOS to the system...")
         launchd_in, launchd_out = cfg.work_dir / "launchd.stock", cfg.work_dir / "launchd.patched"
         launchd_in.write_bytes(tree.read("sbin/launchd"))
         run_tool("tools/launchd-fips-noverify.py", [launchd_in, launchd_out, "--no-reboot-task", "sysstatuscheck"], cfg.repo_root)
@@ -1131,7 +1142,7 @@ def run_build(
                 tree.copy_in(fw_stage / sub, f"private/var/local/{sub}", mode=lambda _path, _mode: 0o644)
 
         # ---- Stage 5: Pack native APFS rootfs image ----
-        stage("pack_apfs", 62, f"Packing {cfg.apfs_size_gb} GiB native APFS rootfs (tools/mkapfs.py)...")
+        stage("pack_apfs", 62, "Packing the iOS system...")
         rootfs_img = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.apfs.img"
         shown = [0]
 
@@ -1149,7 +1160,7 @@ def run_build(
         log("  removed the decrypted Apple disk images from the work folder")
 
     # ---- Stage 6: Build AVB-signed boot.img ----
-    stage("build_boot", 80, f"Building AVB-signed {prof.model} boot.img (shim + XNU + ADT + GPU fw)...")
+    stage("build_boot", 80, "Building the boot image...")
     cmdline = build_cmdline(
         partition_name=cfg.partition_name,
         enable_touchid=use_touchid,
@@ -1172,6 +1183,7 @@ def run_build(
         device=prof,
         dtb_path=cfg.dtb_path,
     )
+    _keep_kexts(all_kexts, cfg.output_dir)
     (cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
 
     # ---- Stage 7: Package TWRP ZIP & optional Android sparse image ----
@@ -1181,7 +1193,7 @@ def run_build(
     }
 
     if cfg.make_twrp_zip:
-        stage("package_twrp", 86, "Creating TWRP flashable ZIP archive...")
+        stage("package_twrp", 86, "Packing the ZIP for TWRP...")
         twrp_zip = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}-twrp.zip"
         outputs["twrp_zip"] = build_twrp_zip(
             boot_img=boot_img,
@@ -1192,6 +1204,8 @@ def run_build(
             cmdline=cmdline,
             gzip_level=cfg.gzip_level,
             log=log,
+            progress=lambda n, total: on_stage and on_stage("package_twrp", 86 + 9 * n // total, "Packing the ZIP for TWRP..."),
+            device=prof,
         )
 
     if cfg.make_sparse_img:
@@ -1229,5 +1243,5 @@ def run_build(
         "outputs": outputs,
     }
     (cfg.output_dir / "build-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    stage("done", 100, f"Build complete in {elapsed}s! Ready to flash via TWRP or USB.")
+    stage("done", 100, f"Built in {elapsed / 60:.0f} minutes.")
     return summary

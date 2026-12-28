@@ -31,6 +31,9 @@ REPO_SLUG = "DenialOfGravity/NamiOS"
 PAGES = ("index.html", "download.html", "kexts.html")
 DATA_MARK = "__SITE_DATA__"
 
+sys.path.insert(0, str(REPO_ROOT))
+from installer.releases import pick_release  # noqa: E402  the installer offers the same release as the website
+
 # All that ios27-installer opens in a checkout. Without the last two, packing a boot image fails.
 INSTALLER_PATHS = (
     "installer", "tools", "devices", "profiles", "xnu/src/config", "LICENSE", "CREDITS.md", "README.md",
@@ -173,30 +176,6 @@ def fetch_releases(slug: str) -> list[dict]:
                     raise SiteError(f"{rel['tag_name']}: release-manifest.json does not match GitHub's checksum")
                 rel["manifest"] = json.loads(raw)
     return releases
-
-
-def pick_release(releases: list[dict], codename: str) -> dict | None:
-    """The newest release with a kext pack for this phone. Kernel and kexts always come from the same release."""
-    for rel in sorted(releases, key=lambda r: r["published_at"] or "", reverse=True):
-        files = {a["name"]: a for a in rel["assets"]}
-        kexts = next((a for n, a in files.items() if n.startswith(f"namios-kexts-{codename}-")), None)
-        oss = next((a for n, a in files.items() if n.startswith("namios-oss-")), None)
-        if rel.get("draft") or not kexts or not oss:
-            continue
-
-        def entry(asset: dict | None) -> dict | None:
-            return asset and {"name": asset["name"], "url": asset["browser_download_url"], "size": asset["size"],
-                              "sha256": (asset.get("digest") or "").removeprefix("sha256:")}
-        man = rel.get("manifest", {})
-        return {
-            "tag": rel["tag_name"], "url": rel["html_url"], "date": rel["published_at"][:10],
-            "prerelease": rel["prerelease"], "abi": man.get("kpi_abi_version"), "commit": man.get("git_sha", ""),
-            "files": {"oss": entry(oss), "kexts": entry(kexts), "kernel": entry(files.get("kernel.development.nami.gz"))},
-            "kexts_in_oss": man.get("device") == codename,
-            "kexts": [{"name": k["name"], "version": k["version"], "size": k["size_bytes"], "sha256": k["sha256"]}
-                      for k in man.get("kexts", [])] if man.get("device") == codename else [],
-        }
-    return None
 
 
 def pack_installer(root: Path, tag: str, commit: str, out_dir: Path) -> dict:

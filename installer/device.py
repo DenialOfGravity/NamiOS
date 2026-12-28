@@ -14,12 +14,10 @@ import gzip
 import hashlib
 import io
 import json
-import os
 import re
 import shutil
 import subprocess
 import tarfile
-import time
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -28,6 +26,7 @@ from typing import Any, Callable
 
 from . import InstallerError
 from .catalog import PIXEL_CODENAME, find_executable
+from .native import NO_WINDOW
 
 LogFn = Callable[[str], None]
 RunnerFn = Callable[[list[str], int], subprocess.CompletedProcess[bytes]]
@@ -41,7 +40,7 @@ FORBIDDEN_PARTITION_RE = re.compile(
 
 
 def _default_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(cmd, capture_output=True, timeout=timeout)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, **NO_WINDOW)
 
 
 def _winpath_if_exe(exe: str, path: Path) -> str:
@@ -243,7 +242,7 @@ def boot_twrp_ram(
 
     fb = find_executable(("fastboot", "fastboot.exe"))
     if not fb:
-        raise InstallerError("Missing 'fastboot' binary on PATH.")
+        raise InstallerError("fastboot is missing. Get Android platform-tools first.")
 
     want = expected_device or PIXEL_CODENAME
     if not dry_run:
@@ -284,7 +283,7 @@ def pull_from_device(
     """
     adb = find_executable(("adb", "adb.exe"))
     if not adb:
-        raise InstallerError("Missing 'adb' binary on PATH.")
+        raise InstallerError("adb is missing. Get Android platform-tools first.")
 
     want = expected_device or PIXEL_CODENAME
     st = probe_device(runner=runner, expected_device=want)
@@ -505,6 +504,107 @@ def _twrp_gzip_dd_cmd(target_dev: str, off_mib_s: str) -> str:
     )
 
 
+def _write_boot_in_twrp(adb: str, serial_args: list[str], boot_img: Path, slot: str, log: LogFn, runner: RunnerFn) -> tuple[str, bool]:
+    """Push boot.img, check it there, write it to the boot partition of `slot`; (its SHA-256, slot tries reset)."""
+    boot_part = f"boot{slot}"
+    validate_write_partition(boot_part)
+    boot_sha = hashlib.sha256(boot_img.read_bytes()).hexdigest()
+    log(f"Pushing and verifying {boot_img.name} -> /dev/block/by-name/{boot_part}...")
+    r = runner([adb, *serial_args, "push", _winpath_if_exe(adb, boot_img), "/tmp/ios27-boot.img"], 120)
+    if r.returncode != 0:
+        raise InstallerError(f"Failed to push boot.img to TWRP: {r.stderr.decode(errors='replace')}")
+    vr = runner([adb, *serial_args, "shell", "sha256sum /tmp/ios27-boot.img"], 30)
+    got_sha = vr.stdout.decode(errors="replace").strip().split()[0] if vr.stdout else ""
+    if got_sha != boot_sha:
+        raise InstallerError(f"boot.img SHA-256 mismatch in TWRP ({got_sha} != {boot_sha}); aborting before flash!")
+    fr = runner(
+        [
+            adb,
+            *serial_args,
+            "shell",
+            f"dd if=/tmp/ios27-boot.img of=/dev/block/by-name/{boot_part} bs=1048576 conv=fsync && sync && rm -f /tmp/ios27-boot.img",
+        ],
+        120,
+    )
+    if fr.returncode != 0:
+        raise InstallerError(f"Failed flashing boot.img to {boot_part}: {fr.stderr.decode(errors='replace')}")
+
+    # KRN-22 Option A: reset slot tries & clear slot-successful via TWRP bootctl HAL if available
+    slot_num = 1 if slot == "_b" else 0
+    bc = runner(
+        [
+            adb,
+            *serial_args,
+            "shell",
+            f"if command -v bootctl >/dev/null 2>&1; then bootctl set-active-boot-slot {slot_num} && echo BOOTCTL_OK; fi",
+        ],
+        30,
+    )
+    reset = bc.returncode == 0 and b"BOOTCTL_OK" in bc.stdout
+    if reset:
+        log(f"Reset active slot {slot} (slot {slot_num}) tries via TWRP bootctl.")
+    else:
+        log(f"Note: TWRP bootctl slot reset unavailable or skipped for slot {slot}.")
+    return boot_sha, reset
+
+
+def _ready(st: DeviceStatus, want: str, modes: tuple[str, ...]) -> None:
+    """Refuse unless the right phone is connected in one of these modes, with a known boot slot."""
+    if not st.connected or st.mode not in modes:
+        raise InstallerError(f"Connect the phone in {' or '.join({'twrp': 'TWRP', 'fastboot': 'fastboot mode'}[m] for m in modes)}.")
+    if not st.matches_device:
+        raise InstallerError(f"This is for '{want}', and the connected phone is '{st.product or 'unknown'}'.")
+    if st.slot not in ("_a", "_b"):
+        raise InstallerError("The phone does not say which boot slot it uses.")
+
+
+def read_boot_image(folder: Path, expected_device: str, log: LogFn = print, runner: RunnerFn = _default_runner) -> Path:
+    """Copy the boot image the phone starts from, in TWRP. Only reads."""
+    st = probe_device(runner=runner, expected_device=expected_device)
+    _ready(st, expected_device, ("twrp",))
+    assert st.adb_path
+    log(f"Reading boot{st.slot} from the phone...")
+    r = runner([st.adb_path, "-s", st.serial, "exec-out", f"cat /dev/block/by-name/boot{st.slot}"], 180)
+    vr = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/boot{st.slot}"], 60)
+    sha = hashlib.sha256(r.stdout).hexdigest()
+    if r.returncode != 0 or not vr.stdout.startswith(sha.encode()):
+        raise InstallerError("The copy of the phone's boot image is not complete. Check the cable and try again.")
+    folder.mkdir(parents=True, exist_ok=True)
+    out = folder / f"{expected_device}-boot{st.slot}-{sha[:8]}.img"
+    out.write_bytes(r.stdout)
+    log(f"Saved {out}")
+    return out
+
+
+def flash_boot_image(boot_img: Path, expected_device: str, confirmed: bool, backup_dir: Path, log: LogFn = print,
+                     runner: RunnerFn = _default_runner) -> dict[str, Any]:
+    """Write one boot image to the slot the phone uses, and nothing else. In TWRP it saves the old one first."""
+    if not confirmed:
+        raise InstallerError("Refusing to write to the phone without your confirmation.")
+    st = probe_device(runner=runner, expected_device=expected_device)
+    _ready(st, expected_device, ("fastboot", "twrp"))
+    part, backup = f"boot{st.slot}", None
+    validate_write_partition(part)
+    if st.mode == "twrp":
+        assert st.adb_path
+        backup = read_boot_image(backup_dir, expected_device, log=log, runner=runner)
+        serial = ["-s", st.serial]
+        _write_boot_in_twrp(st.adb_path, serial, boot_img, st.slot, log, runner)
+        runner([st.adb_path, *serial, "reboot"], 30)
+    else:
+        assert st.fastboot_path
+        fb = [st.fastboot_path, "-s", st.serial]
+        if st.unlocked is False:
+            raise InstallerError("The phone's bootloader is locked.")
+        for args in (["flash", part, _winpath_if_exe(st.fastboot_path, boot_img)], [f"--set-active={st.slot[1:]}"], ["reboot"]):
+            log(f"fastboot {' '.join(args)}")
+            r = runner([*fb, *args], 300)
+            if r.returncode != 0:
+                raise InstallerError(f"fastboot {args[0]} failed: {(r.stderr + r.stdout).decode(errors='replace').strip()}")
+    log("Written. The phone restarts now.")
+    return {"boot_partition": part, "boot_img": str(boot_img), "backup": str(backup) if backup else None}
+
+
 def flash_device(
     mode: str,
     boot_img: Path | None = None,
@@ -539,7 +639,7 @@ def flash_device(
         if not boot_img or not boot_img.is_file():
             raise InstallerError("Missing boot.img for RAM boot.")
         if not fb:
-            raise InstallerError("Missing 'fastboot' binary on PATH.")
+            raise InstallerError("fastboot is missing. Get Android platform-tools first.")
         if not dry_run:
             if not st.connected or st.mode != "fastboot":
                 raise InstallerError(f"Connect '{want}' in Fastboot mode for RAM boot (current: {st.mode}).")
@@ -559,7 +659,7 @@ def flash_device(
         if not twrp_zip or not twrp_zip.is_file():
             raise InstallerError("Missing TWRP flashable ZIP to push.")
         if not adb:
-            raise InstallerError("Missing 'adb' binary on PATH.")
+            raise InstallerError("adb is missing. Get Android platform-tools first.")
         if not dry_run:
             if not st.connected or st.mode not in ("twrp", "android"):
                 raise InstallerError(f"Connect '{want}' in TWRP or Android ADB to push ZIP (current: {st.mode}).")
@@ -588,7 +688,7 @@ def flash_device(
     # Path A: Fastboot full flash when sparse_img (.simg) is available and device is in fastboot
     if sparse_img and sparse_img.is_file() and (dry_run or st.mode == "fastboot"):
         if not fb:
-            raise InstallerError("Missing 'fastboot' binary on PATH.")
+            raise InstallerError("fastboot is missing. Get Android platform-tools first.")
         if not dry_run:
             if not st.connected or st.mode != "fastboot":
                 raise InstallerError(f"Connect '{want}' in Fastboot mode (current: {st.mode}).")
@@ -635,7 +735,7 @@ def flash_device(
             "Missing TWRP ZIP, raw APFS rootfs image, or sparse .simg for direct flash."
         )
     if not adb:
-        raise InstallerError("Missing 'adb' binary on PATH.")
+        raise InstallerError("adb is missing. Get Android platform-tools first.")
     want_sz = 0
     if use_zip_stream and twrp_zip:
         with zipfile.ZipFile(twrp_zip, "r") as zf:
@@ -712,6 +812,7 @@ def flash_device(
                     input=gz_bytes,
                     capture_output=True,
                     timeout=300,
+                    **NO_WINDOW,
                 )
                 if p.returncode != 0:
                     raise InstallerError(
@@ -745,50 +846,14 @@ def flash_device(
                     input=buf,
                     capture_output=True,
                     timeout=300,
+                    **NO_WINDOW,
                 )
                 if p.returncode != 0:
                     raise InstallerError(f"Failed streaming slice {idx} to {partition_name}: {p.stderr.decode(errors='replace')}")
 
-    # Push, verify SHA-256, and flash boot.img
-    boot_sha = hashlib.sha256(boot_img.read_bytes()).hexdigest()
-    log(f"Pushing and verifying {boot_img.name} -> /dev/block/by-name/{boot_part}...")
-    r = runner([adb, *serial_args, "push", _winpath_if_exe(adb, boot_img), "/tmp/ios27-boot.img"], 120)
-    if r.returncode != 0:
-        raise InstallerError(f"Failed to push boot.img to TWRP: {r.stderr.decode(errors='replace')}")
-    vr = runner([adb, *serial_args, "shell", "sha256sum /tmp/ios27-boot.img"], 30)
-    got_sha = vr.stdout.decode(errors="replace").strip().split()[0] if vr.stdout else ""
-    if got_sha != boot_sha:
-        raise InstallerError(f"boot.img SHA-256 mismatch in TWRP ({got_sha} != {boot_sha}); aborting before flash!")
-    fr = runner(
-        [
-            adb,
-            *serial_args,
-            "shell",
-            f"dd if=/tmp/ios27-boot.img of=/dev/block/by-name/{boot_part} bs=1048576 conv=fsync && sync && rm -f /tmp/ios27-boot.img",
-        ],
-        120,
-    )
-    if fr.returncode != 0:
-        raise InstallerError(f"Failed flashing boot.img to {boot_part}: {fr.stderr.decode(errors='replace')}")
+    boot_sha, bootctl_reset = _write_boot_in_twrp(adb, serial_args, boot_img, slot, log, runner)
 
-    # KRN-22 Option A: reset slot tries & clear slot-successful via TWRP bootctl HAL if available
-    slot_num = 1 if slot == "_b" else 0
-    bc = runner(
-        [
-            adb,
-            *serial_args,
-            "shell",
-            f"if command -v bootctl >/dev/null 2>&1; then bootctl set-active-boot-slot {slot_num} && echo BOOTCTL_OK; fi",
-        ],
-        30,
-    )
-    bootctl_reset = bc.returncode == 0 and b"BOOTCTL_OK" in bc.stdout
-    if bootctl_reset:
-        log(f"Reset active slot {slot} (slot {slot_num}) tries via TWRP bootctl.")
-    else:
-        log(f"Note: TWRP bootctl slot reset unavailable or skipped for slot {slot}.")
-
-    log("Flashing complete! Rebooting Pixel 5 into iOS 27.3...")
+    log("Installed. Restarting the phone...")
     runner([adb, *serial_args, "reboot"], 30)
     return {
         "mode": mode,

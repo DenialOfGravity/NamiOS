@@ -216,6 +216,13 @@ class BootImage:
             for e in self.manifest.get("entries", [])
         ]
 
+    def kext_code(self) -> list[bytes]:
+        """The read-only part of each linked kext, in the order of `kexts`."""
+        if self.kext_index is None:
+            return []
+        base, _size, blob = self.payload.segments[self.kext_index]
+        return [blob[e["text_rx"][0] - base:][:e["text_rx"][1]] for e in self.manifest["entries"]]
+
     # ---- a new one
 
     def link(self, kexts: list[Path], exports: Path | None = None) -> tuple[bytes, dict]:

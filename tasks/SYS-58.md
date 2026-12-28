@@ -91,19 +91,32 @@ The linker refuses every kext/kernel pair, except the exact released ones, liste
 
 A new `QcomAdrenoA6xx` 2.0.1 needs a kernel with `nami_gpu_surface_mem_register`: on an alpha5 kernel it does not link.
 
-## OWNER ACTION: unplug and replug (about 5 minutes)
+## OWNER ACTION: cable tests (about 10 minutes)
 
-The phone runs `r27-sys58-1` from RAM. If it was rebooted: `pa27 to-fastboot`, then `pa27 boot r27-sys58-1`.
+Use `r27-sys58-3` (this branch plus SYS-60's chip gate, commit 6d0407d3). The phone was left running it from RAM.
+If it was rebooted: `pa27 to-fastboot`, then `pa27 boot r27-sys58-3`.
+
+**A. Unplug and replug.**
 
 1. Press the power key so the screen is off, then unplug the USB cable.
 2. Leave it alone for 3 minutes (the first system sleep takes about 60 s to start).
 3. Plug the cable back in, wait 30 s.
-4. Run (or ask an agent to run):
-   `pa27 klog --grep 'external power|Sleep Reason'` and `pa27 sh '/var/local/bin/sctl nami.sched.syssleep_stats'`
+4. Read (or ask an agent to): `pa27 klog --grep 'external power|Sleep Reason'` and
+   `pa27 sh '/var/local/bin/sctl nami.sched.syssleep_stats'`
 
-Expected: `SWEET CHG: external power gone`, then `SWEET SYSSLEEP: external power 0, sleep_on_ac 0: system sleep allowed`,
-then `Sleep Reason ... Idle Sleep` with `sleeps=` above 0; after replugging `external power present` and
-`external power 1 ... system sleep held off`. Before the fix no `SWEET SYSSLEEP` line appeared at unplug or replug.
+Expected: at boot `external power 1, sleep_on_ac 0: system sleep held off`; at unplug `SWEET CHG: external power
+gone` and `external power 0 ... system sleep allowed`; then `Sleep Reason ... Idle Sleep` and `sleeps=` above 0;
+after replugging `external power present` and `external power 1 ... held off`.
+
+**B. Boot on battery** (the closest possible with a RAM-booted image, which needs the cable to be sent).
+
+1. `pa27 to-fastboot`, then `pa27 boot r27-sys58-3`. As soon as it prints `Booting ... OKAY`, pull the cable (the
+   first cable reading is about 25 s later). The command may then fail to verify the boot: expected.
+2. Wait until the lock screen is up, press the power key so the screen is off, leave it 3 minutes.
+3. Plug in, run `pa27 snap`, then the two commands from A4.
+
+Expected: the first `SWEET SYSSLEEP` line is `external power 0, sleep_on_ac 0: system sleep allowed` (no `-1`, no
+`held off` before the replug), `sleeps=` above 0, then `external power 1 ... held off`.
 
 ## Result log
 - 2026-12-28 20:09 SYS-58/claude [r27-alpha5-1 (F3C4511B)]: host done (2a58a439): linker refuses kext/kernel and weak/strong kext pairs, layer-audit 'weak' check, GPU mem ops table, cable import; kernels+18 kexts build, full layer audit and 25 tests OK. Released pairs warn (decision in result log). Next: RAM boot of kext image, gpu_evicted before/after. Learnings read: surface, power, build, kernel (build L17 shared nodrivers headers).

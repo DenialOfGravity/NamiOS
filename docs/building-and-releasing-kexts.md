@@ -363,10 +363,14 @@ stops and names the command that makes it. The SDK takes XNU's headers from your
 - [ ] To show it on the project website, add an entry: [kexts/community/README.md](../kexts/community/README.md).
 - [ ] Send reusable drivers upstream, so that other phones get them too: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-**When the kext ABI moves to version 2,** no driver needs an edit: remove the `NAMI_KPI_ABI_V1_COMPAT` blocks (`core/nami_kpi.{h,c}`,
-`osfmk/arm64/nami_gic_spi.h`, `osfmk/platform/nami/nami_gic_spi.c`, `iokit/Kernel/arm/nami/NamiVideoMMU.cpp`) and everything
-below `DEPRECATED v1 compat` in `tools/nami-core.exports`; set the version to `2u` in `core/nami_kpi.h` and to `2` in every
-`kext.toml` and `kexts.toml`; rebuild the kernel and all kexts.
+### Planned 1-step `NAMI_KPI_ABI_VERSION = 2` cutover checklist
+
+`NAMI_KPI_ABI_VERSION` intentionally remains `1u` while v1 kext compatibility is preserved. Every in-tree driver already compiles cleanly with `-DNAMI_KPI_ABI_V1_COMPAT=0` and imports `0` deprecated v1 symbols (enforced on every push/PR by [`tools/tests/test_sys52_sdk_v2_guard.py`](../tools/tests/test_sys52_sdk_v2_guard.py)). When the maintainer chooses to execute the intentional breaking v2 cutover, complete these steps in a single commit (zero driver source edits required):
+
+- [ ] Remove the `#if NAMI_KPI_ABI_V1_COMPAT` blocks in `xnu/src/bsd/dev/nami/core/nami_kpi.{h,c}`, `xnu/src/osfmk/arm64/nami_gic_spi.h`, `xnu/src/osfmk/platform/nami/nami_gic_spi.c`, and `xnu/src/iokit/Kernel/arm/nami/NamiVideoMMU.cpp`.
+- [ ] Delete everything below `# --- DEPRECATED v1 compat` in [`tools/nami-core.exports`](../tools/nami-core.exports).
+- [ ] Bump `#define NAMI_KPI_ABI_VERSION 2u` in [`xnu/src/bsd/dev/nami/core/nami_kpi.h`](../xnu/src/bsd/dev/nami/core/nami_kpi.h) and `kpi_abi_version = 2` in every `kexts/**/kext.toml` and `devices/*/kexts.toml` (plus update the expected ABI version in `tools/tests/test_nami_kext.py` and `tools/tests/test_sys52_sdk_v2_guard.py`).
+- [ ] Rebuild the `NAMI_NO_DRIVERS=1` base kernel, full-driver kernel, and all device `.kext` bundles (`pa27 kexts --device redfin`), then verify `check-nami-abi.py --check`, `layer-audit.py --check`, `test_nami_kext.py`, `test_sys52_sdk_v2_guard.py`, and a Pixel 5 RAM-boot before tagging a release with `tools/mk-release.py`.
 
 ---
 

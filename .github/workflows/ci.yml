@@ -59,6 +59,15 @@ jobs:
       - name: Host tools unit tests
         run: python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
 
+      - name: Block device & A/B backend unit tests (test_nami_blkdev.c)
+        run: |
+          cc -O2 -Wall -Wextra -Werror -Ixnu/src/bsd/dev/nami/core \
+            tools/test_nami_blkdev.c xnu/src/bsd/dev/nami/core/nami_blkdev.c -o /tmp/ci-test-nami-blkdev
+          /tmp/ci-test-nami-blkdev
+
+      - name: External kext SDK & -DNAMI_KPI_ABI_V1_COMPAT=0 guard
+        run: python3 tools/tests/test_sys52_sdk_v2_guard.py -v
+
       - name: Per-device bootfish render & Pixel 5 parity test
         run: |
           mkdir -p /tmp/ci-bootfish

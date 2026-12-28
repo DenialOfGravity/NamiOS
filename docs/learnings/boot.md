@@ -37,3 +37,7 @@ Evidence: r27-sys54-1 (01a16f6e) dead, qemu-smoke FAIL; r27-sys54-2 (d76b0e8c) P
 ### L9 · 2026-12-28 15:18 · INS-06/claude · r27-ins06-2 (659C515A) · observed
 One kext can be taken out of a linked NAMIKEXT region without relinking: drop its 240-byte entry, rewrite count and CRC32, zero its pages. arm_vm_physmap_init maps the whole region RWNX before nami_kext_apply_protections, so pages no entry claims are never executable. Only valid if no other kext refers to it: linked code holds plain addresses, so scan the others for b/bl into its text, adrp and 8-byte pointers. On redfin QcomSoC, QcomAdrenoA6xx, QcomDisplayMDSS, QcomAudioADSP and QcomModemIPA are called directly by others and cannot go alone.
 Evidence: r27-ins06-2 (r27-sys54-2 without QcomCameraVenus, kernel 659C515A) from RAM 2026-12-28 15:12: summary loaded=17 rejected=0, 0 panics; installer/bootimg.py keep_and_link/_uses; result equals the peer symbol imports of the .kext files
+
+### L10 · 2026-12-28 16:52 · INS-04/claude · r27-sys54-2 (659C515A) · inferred
+On an Android v4 phone with NamiOS in init_boot or vendor_boot, boot.img holds only the shim and the payload is found in the other partition's ramdisk. 'fastboot boot' takes one boot.img and reads the other partitions from flash, so such an image cannot be tried from RAM: bring-up needs [boot].ramdisk_partition = boot. When both are written, the payload image has to go first, or a new shim can start an old payload.
+Evidence: installer/device.py flash_device/_payload_for and installer/tests/test_devices.py; no v4 phone here to observe it

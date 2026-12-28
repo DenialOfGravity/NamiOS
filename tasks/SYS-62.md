@@ -5,32 +5,89 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-62` (worktree `~/wt27/SYS-62`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
-| Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-62` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-62` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Priority | tier 2 of 4 |
+| Value / complexity | 5/5 (any driver kext can be replaced or left out without its neighbours, and links cannot creep back) / 4/5 |
+| Phone use | medium (a RAM boot per step, a display/GPU benchmark before and after, one test call) |
+| Owner needed | yes: a test call for the modem/audio step, and a finger for the fingerprint step |
+| Depends on | SYS-58 (both change `tools/nami-kext-link.py` and the GPU/core boundary) |
+| Related | SYS-61 (do it after this one), SYS-60 (also changes the display code: do its gate any time, its full support after step 4 here), SYS-12, SYS-34, SYS-56 |
+| Learnings | `kernel`, `build`, `display`, `gpu`, `cellular`, `audio`, `wifi` |
+| Visual check | yes for step 4 (MAINTAINER.md "Visual checks") |
+| Kernel changes | `core/` (new versioned ops tables, `nami_abi.h`), `qcom/nami_{adsp,bb,mpss,voice,vproxy,qmux,ssr,qcom_gpu,qsee}.c`, `iokit/Kernel/arm/nami/qcom/{NamiFramebuffer,NamiAccelerator}.cpp`, `periph/nami_fpc*.c`; `kexts/**/kext.toml`, `tools/{layer-audit,build-device-kexts,nami-kext-link}.py` |
+
+Based on `main` at `51db5926` (v27.3-alpha5) and the imports of the 18 kexts in `release-v27.3-alpha5`.
+
+## The rule (owner agreed, 2026-12-28)
+
+Driver kexts talk to each other through versioned interfaces in `core/`. The one exception: a kext may call the platform kext
+beneath it, `QcomSoC`, directly and one way. Two kexts never need each other.
+
+The core holds contracts that make sense on any phone ("show this frame", "is this GPU work finished?"). Qualcomm protocols
+stay out of it (`AGENTS.md`, "Place code by what it knows"): shared Qualcomm code moves down into `QcomSoC` instead.
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+Earlier work removed every call from `qcom/` to `periph/`, and a check enforces that. The panel, touch, amp, haptic, NFC and
+mic kexts depend on nothing. Links among the Qualcomm kexts were only declared (`depends` in `kext.toml`). 13 links with 139
+symbols are left, all by plain name and without a version:
 
-## Goal
+| From | To | Symbols | Plan |
+|---|---|---|---|
+| `QcomDisplayMDSS` | `QcomAdrenoA6xx` | 34 | remove (step 4) |
+| `QcomAdrenoA6xx` | `QcomDisplayMDSS` | 11 | remove (step 4) |
+| `QcomModemIPA` | `QcomAudioADSP` | 7 | remove (step 3) |
+| `QcomAudioADSP` | `QcomModemIPA` | 6 | remove (step 3) |
+| `QcomWCN399x` | `QcomModemIPA` | 4 | remove (step 3) |
+| `NamiFPC` | `QcomSoC` | 18 | through a core interface (step 5) |
+| `QcomCameraVenus` | `QcomSoC` | 18 | keep, add a version (step 6) |
+| `NamiPMICQcom` | `QcomSoC` | 12 | keep, add a version |
+| `QcomDisplayMDSS` | `QcomSoC` | 12 | keep, add a version |
+| `QcomAudioADSP` | `QcomSoC` | 5 | keep, add a version |
+| `QcomAdrenoA6xx`, `QcomModemIPA`, `QcomWCN399x` | `QcomSoC` | 4 each | keep, add a version |
+
+If a function keeps its name but changes its arguments, everything links and then fails on the phone.
 
 ## Steps
 
-1. 
+Each step can merge on its own.
+
+1. **Let ops tables grow** (moved here from SYS-61, because the steps below add several). `NAMI_ABI_CHECK`
+   (`core/nami_abi.h:95`) wants the exact `struct_size`, so one new callback makes a new kernel reject every released kext
+   with the old table. Decide whether the kernel accepts a shorter table of the same version. Safest: copy it into a
+   full-size table filled with zeros, so readers only test for NULL. Keep rejecting a longer table or another version.
+2. **Stop new links.** Extend `layer-audit.py` and `build-device-kexts.py --check-sync`: fail on a dependency loop, and on any
+   direct link between kexts that does not point to `QcomSoC`. List today's links as exceptions; the list may only shrink.
+3. **Modem, Audio, Wi-Fi/BT.** Move the shared messaging down into `QcomSoC`: QRTR send and lookup (`redwood_qrtr_*` in
+   `nami_adsp.c`, `sbb_qrtr_send`, `sbb_srv_lookup` and `sbb_register_wlan_qrtr` in `nami_bb.c`), IPCC (`sweet_ipcc_*`,
+   `nami_bb.c`), the shared-memory and mailbox locks, and `sweet_qmp_send` (`nami_mpss.c`). There are two QRTR send paths:
+   check whether one can go. The voice-call functions (`sweet_voice_auto`, `sweet_vproxy_*`, `sweet_qmux_vocoder_note`)
+   become a small core interface; look at `nami_audio.h` and `nami_baseband.h` first. Decide where `sweet_ssr_qrtr_in` goes.
+4. **Display and GPU.** First move what is misplaced: `sweet_mdp_rd`, `sweet_mdp_wr` and `sweet_gpu_mdp_own` are display
+   register code inside `nami_qcom_gpu.c`; the trace functions (`sweet_swaptrace`, `sweet_*_trace_submit`) can be
+   optional hooks. Group what is left into two tables, one per direction, extending `nami_gpu.h` and `nami_display.h`.
+   Aim for few calls that mean something, not 34 copied one by one. This is the per-frame path: measure it.
+5. **Fingerprint.** Add a chip-neutral interface in `core/` for trusted apps (load, send a command, file callbacks), which
+   `QcomSoC` registers. The FPC driver then has no Qualcomm calls. Keep fingerprint data out of logs.
+6. **`QcomSoC` interface.** Give the calls that stay (SCM, RPMh, SPMI, TLMM, GENI, SMMU) one header and a version that the
+   linker compares. Do not put them in `core/`.
+7. Update `depends` in each `kext.toml`, `docs/namios-architecture.md` section 2.1, the kext guide and the SDK. Bump the
+   versions of the kexts that changed.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
+- Host: the audit finds no loop and no direct link except to `QcomSoC`, and the exception list is empty. The pack links with
+  any one of Display, Adreno, Modem, Audio or Wi-Fi/BT left out. Table tests cover shorter, equal and longer tables.
+- verified (userland) on a Pixel 5: screen, touch, Wi-Fi, Bluetooth, mobile data, sound and fingerprint unlock work as before.
+- Display/GPU frame times are no worse than before, outside the run-to-run noise.
+- verified (driver): the phone boots with the modem kext left out, and Wi-Fi and sound still work.
+- human-verified: one phone call with sound both ways.
 
 ## Stop and report if
+
+- A step makes frames slower and grouping the calls does not fix it.
+- A change needs `NAMI_KPI_ABI_VERSION` = 3. Kexts released for alpha5 import names that this task moves: say which of them
+  stop linking, so that the owner can decide how the release handles it.
+- Moving the messaging changes the order in which the modem or audio processor starts, and one no longer comes up.
 
 ## Result log
 

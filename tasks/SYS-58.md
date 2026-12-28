@@ -10,7 +10,7 @@
 | Phone use | light (one RAM boot of a kext image, then two short checks) |
 | Owner needed | yes, briefly: unplug and replug the USB cable once (or a tester who can) |
 | Depends on | nothing |
-| Related | SYS-59, SYS-60, SYS-61 (same review), GPU-23, GPU-43, SYS-12, SYS-56 |
+| Related | SYS-59, SYS-60, SYS-61, SYS-62 (same review), GPU-23, GPU-43, SYS-12, SYS-56 |
 | Learnings | `surface`, `power`, `build`, `kernel` |
 | Visual check | no |
 | Kernel changes | `core/nami_gpu.{h,c}`, `iokit/Kernel/arm/nami/NamiSurface.cpp`, `iokit/Kernel/arm/nami/qcom/NamiAccelerator.cpp`, `qcom/nami_qcom_gpu.c`, `periph/nami_charger.c`; tools: `tools/nami-kext-link.py`, `tools/nami-core.exports`, `tools/tests/test_nami_kext.py` |
@@ -53,7 +53,7 @@ Both features work in kext images as they do in a monolithic build, and the link
 2. **GPU.** Add a new, separate ops table for evict and reback in `core/nami_gpu.{h,c}`. The GPU driver registers it,
    `NamiSurface.cpp` calls it, and both weak stubs go. No table registered means return 0, as now. Do not add members to
    `struct nami_gpu_surface_ops`: `NAMI_ABI_CHECK` wants the exact struct size, so a new kernel would then reject
-   the whole table of the released alpha5 GPU kext (see SYS-61).
+   the whole table of the released alpha5 GPU kext (see SYS-62, step 1).
 3. **Cable.** Remove the weak stub, declare the function `extern`, and add `_sweet_pm_notify_external_changed` to
    `tools/nami-core.exports`, next to `_sweet_pm_notify_display_changed`, which already works this way.
 4. Look at the other weak stubs, `redwood_sound_*` and `redwood_mic_*` (`nami_adsp.c:164-170`). They do not collide today;

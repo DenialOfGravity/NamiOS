@@ -10,7 +10,7 @@
 | Phone use | light (one Pixel 5 RAM boot to check for regressions; no other phone is available for tests unless a tester helps) |
 | Owner needed | yes: choose the direction after step 3 |
 | Depends on | nothing |
-| Related | SYS-58, SYS-59, SYS-61 (same review), SYS-53 (profile registry), SYS-40 (camera hardware path, paused), INS-04 |
+| Related | SYS-58, SYS-59, SYS-61 (same review), SYS-62 (also changes the display code: step 4 here after its step 4), SYS-53 (profile registry), SYS-40 (camera hardware path, paused), INS-04 |
 | Learnings | `camera`, `display`, `video`, `boot` |
 | Visual check | yes for display changes on the Pixel 5 (MAINTAINER.md "Visual checks") |
 | Kernel changes | `qcom/nami_{icp,cam,ife,venus}.c`, `iokit/Kernel/arm/nami/qcom/{NamiFramebuffer,NamiM2Scaler}.cpp`; perhaps `kexts/data/qcom/*Profile` and `devices/{flame,sunfish}/kexts.toml` |
@@ -44,7 +44,7 @@ chips.
 |---|---|---|
 | A. Per-chip kexts: name the SM7250, drop it from other packs | honest and quick; no guesses about other chips | driver logic is copied for each new chip |
 | B. One general driver with per-chip data in the `Qcom*Profile` kexts | one driver to maintain; `nami_profile` (SYS-53) already does this for the GPU and PMIC | needs correct tables for each chip and a phone to test them on |
-| C. Split: general driver logic, plus separate kexts for blocks that differ too much | fits blocks that change between chips | more kexts and more calls between them (see SYS-61) |
+| C. Split: general driver logic, plus separate kexts for blocks that differ too much | fits blocks that change between chips | more kexts and more calls between them (see SYS-62) |
 
 The answer may differ per block: ICP, IFE, Venus, display and scaler. Suggested starting point, to be tested by step 2:
 B for clocks and display, with a kext declining when it finds no profile for its chip.

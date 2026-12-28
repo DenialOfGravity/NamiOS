@@ -408,3 +408,7 @@ Evidence: INS-07 a54cfbc0 installer/window.py show_folder; packaged exe, 6 of 6 
 ### L100 · 2026-12-28 18:34 · SYS-56/gemini-neon · r27-sys56-1 (0EC03491) · observed
 tools/agent/mkimage.py invokes mkpayload.py and nami-kext-link.py from ~/ios27-redfin/tools (main) rather than the active worktree unless MKPAYLOAD_DIR=$PWD/tools is set, and repacking from r27-sys54-2/r27-sys55-1 (588-byte cmdline vs 591-byte BOOT_LINE_LENGTH limit) overflows to 610 bytes when sweetrtcoff= is auto-appended unless MKIMAGE_RTCOFF=0 is passed.
 Evidence: tools/agent/mkimage.py --help; r27-sys56-1 repack from r27-sys55-1 on task/SYS-56 (cdda1dec)
+
+### L101 · 2026-12-28 21:46 · SYS-59/claude · r27-sys59-1 (265D2B48) · observed
+Per-INTID interrupt counts: sctl nami.power.wake_prof 1, wait, sctl nami.power.irq_top, then wake_prof 0 (sctl takes NAME VALUE, no -w). Redfin, screen on and mostly idle: a few hundred to about 800/s, led by INTID 1 (IPI), 19 (vtimer) and 40.
+Evidence: SYS-59 on r27-sys58-3 (830/s) and r27-sys59-1 (635/s), 20 s samples

@@ -241,12 +241,71 @@ bool     nami_blkdev_bootreason_is_bootloader(const char *fdt_bootargs,
  */
 bool     nami_blkdev_bootargs_slot_successful(const char *fdt_bootargs, bool *known_out);
 
-/* Board-configured A/B boot-slot metadata backend (/chosen/nami-board/ab-backend, SYS-52). */
+/* Board-configured A/B boot-slot metadata backend (/chosen/nami-board/ab-backend, SYS-52/SYS-55). */
 enum nami_ab_backend {
-	NAMI_AB_BACKEND_NONE        = 0, /* Disabled / absent (safe default for unknown boards) */
-	NAMI_AB_BACKEND_QCOM_GPT    = 1, /* Qualcomm ABL GPT partition attribute bits (boot_a/boot_b) */
-	NAMI_AB_BACKEND_UNSUPPORTED = 2, /* Declared backend not implemented yet (e.g. aosp_misc) */
+	NAMI_AB_BACKEND_NONE         = 0, /* Disabled / absent (safe default for unknown boards) */
+	NAMI_AB_BACKEND_QCOM_GPT     = 1, /* Qualcomm ABL GPT partition attribute bits (boot_a/boot_b) */
+	NAMI_AB_BACKEND_UNSUPPORTED  = 2, /* Declared backend not implemented */
+	NAMI_AB_BACKEND_ANDROID_MISC = 3, /* Standard AOSP misc partition BCB (bootloader_control at +2048) */
 };
+
+/* Standard AOSP misc partition bootloader_control (BCB) constants (SYS-55). */
+#define NAMI_BCB_OFFSET             2048u        /* byte offset in "misc" partition */
+#define NAMI_BCB_SIZE               32u          /* sizeof(struct bootloader_control) */
+#define NAMI_BCB_MAGIC              0x42414342u  /* "BCAB" little-endian */
+#define NAMI_BCB_VERSION            1u
+#define NAMI_BCB_MAX_SLOTS          4u
+#define NAMI_BCB_SLOT_INFO_OFF      12u
+#define NAMI_BCB_CRC_OFF            28u
+
+struct nami_misc_slot_info {
+	uint8_t priority;         /* 0..15 (0 = unbootable) */
+	uint8_t tries_remaining;  /* 0..7 */
+	bool    successful_boot;
+	bool    verity_corrupted;
+};
+
+/* Read-only inspection and mark result for AOSP misc BCB A/B boot slots (SYS-55). */
+struct nami_misc_slot_status {
+	uint32_t block_size;
+	uint64_t misc_first_lba;
+	uint64_t misc_nblocks;
+	uint64_t bcb_lba;
+	uint32_t bcb_off;
+	uint32_t magic;
+	uint8_t  version;
+	uint8_t  nb_slot;
+	uint32_t crc32;
+	uint32_t new_crc32;
+	char     slot_suffix[5];
+	char     active_slot;          /* 'a'..'d', or '\0' if invalid */
+	uint32_t active_idx;
+	struct nami_misc_slot_info slots[NAMI_BCB_MAX_SLOTS];
+	bool     valid;
+	bool     already_marked;
+	bool     dry_run;
+	bool     wrote_bcb;
+	char     err_reason[96];
+};
+
+/*
+ * SYS-55: Strictly read-only inspection of AOSP misc partition BCB (offset 2048).
+ * Validates Primary GPT, locates unique "misc" partition, verifies magic/version/CRC32.
+ * `scratch` must be at least 2 * info->block_size bytes.
+ */
+int      nami_blkdev_inspect_misc_slots(const struct nami_blkdev_ops *ops, void *ctx,
+             const struct nami_blkdev_info *info, struct nami_misc_slot_status *out,
+             void *scratch, size_t scratch_len);
+
+/*
+ * SYS-55: Narrow single-block AOSP misc BCB slot-mark path.
+ * Refuses missing/corrupt/unbootable BCB or NULL write_gpt_block, writes ONLY the
+ * single misc block containing bootloader_control, flushes, and verifies read-back.
+ * `scratch` must be at least 3 * info->block_size bytes.
+ */
+int      nami_blkdev_mark_misc_slot_successful(const struct nami_blkdev_ops *ops, void *ctx,
+             const struct nami_blkdev_info *info, bool dry_run,
+             struct nami_misc_slot_status *out, void *scratch, size_t scratch_len);
 
 enum nami_ab_backend nami_blkdev_parse_ab_backend(const char *name);
 const char          *nami_blkdev_ab_backend_name(enum nami_ab_backend backend);

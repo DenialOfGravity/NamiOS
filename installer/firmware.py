@@ -86,11 +86,39 @@ def _gpu_patterns(files: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def load_firmware_rules(codename: str, gpu_files: Iterable[str], device_dir: Path, shared_dirs: Iterable[Path]) -> FirmwareRules:
+_QCOM_SOC_PREFIXES = ("sm", "sdm", "msm", "apq", "qcm", "qcs", "sc")
+
+
+def _is_qcom_soc(soc: str, soc_vendor: str = "") -> bool:
+    v = soc_vendor.strip().lower()
+    if v:
+        return v in ("qcom", "qualcomm")
+    s = soc.strip().lower()
+    if not s:
+        return True
+    return s.startswith(_QCOM_SOC_PREFIXES) or "qcom" in s or "qualcomm" in s or "snapdragon" in s
+
+
+def load_firmware_rules(
+    codename: str,
+    gpu_files: Iterable[str],
+    device_dir: Path,
+    shared_dirs: Iterable[Path],
+    *,
+    soc: str = "",
+    soc_vendor: str = "",
+) -> FirmwareRules:
     """The rules for one phone. `shared_dirs` is where firmware-<base>.toml may be."""
     own = device_dir / "firmware.toml"
-    doc: dict[str, Any] = tomllib.loads(own.read_text(encoding="utf-8")) if own.is_file() else {"base": "qcom"}
-    where = str(own) if own.is_file() else "firmware-qcom.toml"
+    if own.is_file():
+        doc: dict[str, Any] = tomllib.loads(own.read_text(encoding="utf-8"))
+        where = str(own)
+    elif _is_qcom_soc(soc, soc_vendor):
+        doc = {"base": "qcom"}
+        where = "firmware-qcom.toml"
+    else:
+        doc = {}
+        where = f"{codename} (no firmware.toml)"
     if base := doc.get("base"):
         path = next((d / f"firmware-{base}.toml" for d in shared_dirs if (d / f"firmware-{base}.toml").is_file()), None)
         if path is None:
@@ -138,7 +166,7 @@ def load_firmware_rules(codename: str, gpu_files: Iterable[str], device_dir: Pat
 
     return FirmwareRules(
         source=str(stock.get("source", "")), url=fill(stock.get("url", "")), archive=fill(stock.get("archive", "")),
-        image_zip=fill(stock.get("image_zip", "")), vendor=fill(stock.get("vendor", "vendor.img")), modem=fill(stock.get("modem", "")),
+        image_zip=fill(stock.get("image_zip", "")), vendor=fill(stock.get("vendor", "vendor.img" if doc else "")), modem=fill(stock.get("modem", "")),
         modem_partition=partition(on_phone.get("modem")), persist_partition=partition(on_phone.get("persist")),
         persist_folders={check(k, _FOLDER, "the folder"): stage(v) for k, v in on_phone.get("persist_folders", {}).items()},
         unique=tuple(partition(p) for p in on_phone.get("unique", ())),

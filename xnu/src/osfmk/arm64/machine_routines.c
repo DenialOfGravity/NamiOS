@@ -479,7 +479,8 @@ ml_feature_supported(uint64_t feature_bit)
  * as a continuous time source (e.g. from mach_continuous_time)
  */
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-/* 1 = virtualize 19.2 MHz QTimer at 24 MHz (5/4 read, 4/5 decrementer, USER_TIMEBASE_NONE) */
+#include "../platform/nami/nami_tb24.h"
+/* 0 = native 24 MHz, 1 = 19.2 MHz fast path (5/4), 2 = generic CNTFRQ fixed-point (SYS-55) */
 int sweet_tb24 = 0;
 /* GPU-26: 1 = answer EL0 mach_absolute_time / mach_continuous_time traps in locore.s */
 int sweet_fast_abstime = 1;
@@ -489,7 +490,7 @@ uint64_t sweet_rtclock_base = 0;
 static inline uint64_t
 sweet_tb_up(uint64_t hw)
 {
-	return __probable(sweet_tb24) ? hw + (hw >> 2) : hw;
+	return nami_tb24_up(hw);
 }
 #endif
 
@@ -1478,7 +1479,11 @@ ml_get_boot_cluster_type(void)
 int
 ml_get_cpu_number(uint32_t phys_id)
 {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+#else
 	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+#endif
 
 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
 		if (topology_info.cpus[i].phys_id == phys_id) {
@@ -2541,9 +2546,9 @@ ml_set_decrementer(uint32_t dec_value)
 	cdp->cpu_decrementer = dec_value;
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-	/* Convert 24 MHz kernel ticks to 19.2 MHz hardware decrementer ticks (round up: never early). */
+	/* Convert 24 MHz kernel ticks to hardware decrementer ticks (round up: never early). */
 	if (sweet_tb24) {
-		dec_value = (uint32_t)(((uint64_t)dec_value * 4 + 4) / 5);
+		dec_value = nami_tb24_dec_to_hw(dec_value);
 	}
 #endif
 
@@ -2699,9 +2704,9 @@ ml_get_decrementer(void)
 	}
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-	/* Convert remaining positive 19.2 MHz ticks back to 24 MHz kernel ticks. */
+	/* Convert remaining positive hardware ticks back to 24 MHz kernel ticks. */
 	if (sweet_tb24 && (int32_t)dec > 0) {
-		dec += dec / 4;
+		dec = nami_tb24_dec_from_hw(dec);
 	}
 #endif
 

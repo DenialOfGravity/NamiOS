@@ -100,16 +100,34 @@ boot_arg_given(const char *word)
 	return false;
 }
 
-/* Detect active NamiMetal stack without forcing early Metal framework init. */
+/*
+ * Detect active Metal stack without forcing early Metal framework init (SYS-55):
+ * inspects MetalPluginName on the matched IOAcceleratorES service so any vendor
+ * Metal plugin bundle (NamiMetal, MaliMetal, ExynosMetal, ArcturusEngine, etc.)
+ * is detected dynamically before falling back to known default bundle names.
+ */
+static bool
+metal_bundle_installed(const char *plugin_name)
+{
+	char path[256];
+
+	if (plugin_name == NULL || plugin_name[0] == '\0' ||
+	    strchr(plugin_name, '/') != NULL || strstr(plugin_name, "..") != NULL) {
+		return false;
+	}
+	int n = snprintf(path, sizeof(path),
+	    "/System/Library/Extensions/%s.bundle/%s", plugin_name, plugin_name);
+	if (n <= 0 || (size_t)n >= sizeof(path)) {
+		return false;
+	}
+	return access(path, F_OK) == 0;
+}
+
 static bool
 metal_is_active(void)
 {
 	if (boot_arg_given("metal=1")) {
 		return true;
-	}
-	if (access("/System/Library/Extensions/NamiMetal.bundle/NamiMetal", F_OK) != 0 &&
-	    access("/System/Library/Extensions/ArcturusEngine.bundle/ArcturusEngine", F_OK) != 0) {
-		return false;
 	}
 	void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
 	if (iokit == NULL) {
@@ -117,10 +135,12 @@ metal_is_active(void)
 	}
 	typedef CFMutableDictionaryRef (*matching_fn)(const char *);
 	typedef uint32_t (*get_svc_fn)(uint32_t, CFDictionaryRef);
+	typedef CFTypeRef (*create_prop_fn)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
 	typedef int (*release_fn)(uint32_t);
 
 	matching_fn io_matching = (matching_fn)dlsym(iokit, "IOServiceMatching");
 	get_svc_fn io_get = (get_svc_fn)dlsym(iokit, "IOServiceGetMatchingService");
+	create_prop_fn io_prop = (create_prop_fn)dlsym(iokit, "IORegistryEntryCreateCFProperty");
 	release_fn io_release = (release_fn)dlsym(iokit, "IOObjectRelease");
 	if (io_matching == NULL || io_get == NULL || io_release == NULL) {
 		return false;
@@ -130,11 +150,29 @@ metal_is_active(void)
 		return false;
 	}
 	uint32_t svc = io_get(0 /* kIOMainPortDefault */, match);
-	if (svc != 0) {
-		io_release(svc);
+	if (svc == 0) {
+		return false;
+	}
+
+	bool active = false;
+	if (io_prop != NULL) {
+		CFTypeRef prop = io_prop(svc, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+		if (prop != NULL) {
+			if (CFGetTypeID(prop) == CFStringGetTypeID()) {
+				char name[96];
+				if (CFStringGetCString((CFStringRef)prop, name, (CFIndex)sizeof(name),
+				    kCFStringEncodingUTF8) && metal_bundle_installed(name)) {
+					active = true;
+				}
+			}
+			CFRelease(prop);
+		}
+	}
+	io_release(svc);
+	if (active) {
 		return true;
 	}
-	return false;
+	return metal_bundle_installed("NamiMetal") || metal_bundle_installed("ArcturusEngine");
 }
 
 static bool

@@ -33,7 +33,7 @@ void *memcpy(void *dst, const void *src, unsigned long n)
 uint64_t cntfrq_hz(void)
 {
 	uint64_t hz = rsr("cntfrq_el0");
-	return hz ? hz : 19200000ULL;
+	return hz ? hz : 24000000ULL;
 }
 
 uint64_t ticks_now(void)

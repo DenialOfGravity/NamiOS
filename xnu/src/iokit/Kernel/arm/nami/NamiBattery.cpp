@@ -1,20 +1,21 @@
 /*
- * The battery iOS sees (IOPMPowerSource) on redfin. sweetbattery=1: live PM7250B values; otherwise a static 100 %.
+ * Vendor-neutral battery service iOS sees (IOPMPowerSource).
+ * sweetbattery=1 with a registered nami_fuelgauge_ops backend: live counted SOC;
+ * otherwise a clean static 100 % fallback without hardware dependencies.
  *
- * PWR-21. Every 5 s, and at once when a cable comes or goes:
- *   charge     counted by the QG hardware (0.3 s samples: running sum 0x4888..0x488f, and a ring of 8 x 76.8 s
- *              averages at 0x48a0 that keeps filling while the APs sleep), times continuous time, minus the QG's
- *              zero error, which is measured while the charger is terminated and the cell carries nothing.
- *   correction from the resting voltage (stock v1/v2 OCV tables) when that is the better of the two; 100 % only when
- *              the charger is seen to finish at its last voltage step; the empty end from 3420 to 3300 mV.
- *              The arithmetic is in SweetBatteryModel.h, tested by tools/tests/battery_model_test.cpp.
- *   reboots    a record in 22 QG SDAM bytes Android does not use (0xb1a5..0xb1ba), else Android's own SDAM value if it
- *              is recent, else voltage.
- *   temperature  the battery thermistor (nami_battery_temperature()).
- *   cycles     what Android's gauge last stored, and from there on the charge we see going in.
- *   capacity   the percentage uses what Android's gauge learned. Our own measurement (charge moved between two rested
- *              voltages or a full charge, 40 % apart) replaces it for battery health once there is one.
- * The battery-pack service iOS's battery clients look for (PWR-23) gets its values from here: SweetBatteryPack.cpp.
+ * PWR-21 / SYS-55. Every 5 s, and at once when a cable comes or goes:
+ *   charge     counted via the registered hardware fuel-gauge backend (core/nami_battery.h),
+ *              times continuous time, minus zero-current offset when NAMI_FG_F_ZERO_CAL is set.
+ *   correction from the resting voltage (board OCV tables in /chosen/nami-board/battery-profile)
+ *              when that is the better of the two; 100 % only when the charger is seen to finish
+ *              at its last voltage step; the empty end from fvss to cutoff mV.
+ *              The arithmetic is in NamiBatteryModel.h, tested by tools/tests/battery_model_test.cpp.
+ *   reboots    a 2-slot 11-byte record stored via nami_fuelgauge_{read,write}_record(), else the
+ *              vendor/Android last SOC if recent, else OCV voltage.
+ *   temperature  the battery thermistor (nami_battery_temperature()), else backend fallback.
+ *   cycles     learned cycles from nami_fuelgauge_read_health(), plus charge counted in NamiOS.
+ *   capacity   board design capacity or learned health; replaced for health once measured over >=40 %.
+ * The battery-pack service iOS's battery clients look for (PWR-23) gets its values from here: NamiBatteryPack.cpp.
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
@@ -33,11 +34,9 @@
 /* Poll every 5 s; cell capacity & OCV/ESR tables come from /chosen/nami-board/battery-profile (SYS-17). */
 static const unsigned kPollMs = 5000;
 
-/* core/nami_fdt.h, core/nami_pmic.h & core/nami_battery.h (registered early by sweet_spmi / sweet_charger) */
-#include "nami_fdt.h"
-#include "nami_pmic.h"
+/* Vendor-neutral core battery/charger/fuel-gauge & RTC interfaces (SYS-55). */
 #include "nami_battery.h"
-extern "C" int sweet_rtc_seconds(uint32_t *secs);       /* SweetPlatformExpert.cpp: PM8150 RTC, runs while off */
+extern "C" int sweet_rtc_seconds(uint32_t *secs);
 extern "C" void sweet_battery_kick(void);
 
 class NamiBattery : public IOPMPowerSource {
@@ -57,19 +56,6 @@ private:
 	IOTimerEventSource *fTimer;
 	AppleSmartBatteryPack *fPack;
 	bool fTimerAdded, fRunning, fReal;
-	/* FDT-discovered SPMI SIDs and peripheral bases (qcom,qpnp-qg + qcom,qpnp-smb5). */
-	unsigned fBattSid;
-	unsigned fQgBase;
-	unsigned fSdamBase;
-	unsigned fSaveBase;
-	unsigned fChgSid;
-	unsigned fChgrBase;
-	unsigned fDcdcBase;
-	unsigned fUsbBase;
-	bool     fHasChg;
-	bool     fHasAdc;
-	unsigned fAdcSid;
-	unsigned fAdcBase;
 	int fLastMode;
 	unsigned fPolls;
 	int fShown;             /* % shown to iOS, -1 until the first reading */
@@ -79,10 +65,8 @@ private:
 	sweetbatt::Polar fPolar;
 	bool fSeeded;
 	uint64_t fLastTime;     /* continuous time of the last poll */
-	unsigned fLastFifo, fLastN;     /* QG ring position and samples in the running sum at the last poll */
-	int64_t fLastSumI, fLastSumV;
 	int fMa;                /* mean current since the last poll, offset removed, + = charging */
-	int fZeroUa;            /* QG zero error, uA, + = reads as charging */
+	int fZeroUa;            /* gauge zero error, uA, + = reads as charging */
 	bool fZeroKnown;
 	unsigned fRestSec;      /* seconds the cell has carried less than 100 mA */
 	bool fWasCharging;      /* direction of the last real current: picks the OCV table */
@@ -90,10 +74,10 @@ private:
 	int fTempC10;
 	bool fTempReal;
 	unsigned fDesignCapMah;         /* cell design capacity from /chosen/nami-board/battery-profile */
-	unsigned fNominalCapMah;        /* Android's learned capacity, or the design capacity */
+	unsigned fNominalCapMah;        /* learned capacity, or the design capacity */
 	unsigned fCycleCount;
 	bool fHealthKnown;
-	uint8_t fAndroidSig;    /* checksum of Android's SDAM state: changes when Android has run */
+	uint8_t fVendorSig;     /* checksum of vendor/Android gauge live state */
 	uint8_t fSaveSeq;
 	unsigned fAndroidCycles, fOurCycles;    /* charge taken in, percent of a full one */
 	int64_t fCycleUah;      /* part of the next percent */
@@ -103,7 +87,9 @@ private:
 	int fAnchorSoc;
 	int64_t fAnchorUah;
 	unsigned fMeasuredCapMah;
-	unsigned fLearnedCapMah;        /* what Android's gauge learned, 0 = nothing in the SDAM (not the design value) */
+	unsigned fLearnedCapMah;        /* learned capacity from backend, 0 = none */
+	struct nami_fuelgauge_health fHealth;
+	bool fHasHealth;
 	unsigned healthMah(void) const { return fMeasuredCapMah ? fMeasuredCapMah : fLearnedCapMah; }
 
 	void putNumber(const char *key, UInt32 value);
@@ -111,15 +97,9 @@ private:
 	void publish(int percent, unsigned mv, int ma, int instantMa, bool external, bool capable, bool charging, bool full,
 	    bool measured);
 	void poll(void);
-	void readSdamHealth(void);
+	void readBackendHealth(void);
 	void seed(int ocvMv, int ma, bool charging);
 	void save(bool force);
-	bool readGauge(unsigned *fifo, unsigned *n, int64_t *sumI, int64_t *sumV);
-	int ringMean(unsigned fifo, unsigned entries, int *ua);
-	int rawToUa(int64_t raw) const;
-	void sampleQg(uint64_t ms, int *meanMa, int *meanMv);
-	bool probeFdt(void);
-	bool readWord(unsigned address, uint16_t *value);
 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
 	static IOReturn kicked(OSObject *owner, void *, void *, void *, void *);
@@ -143,10 +123,8 @@ NamiBattery::init(OSDictionary *dictionary)
 	fTimer = NULL;
 	fPack = NULL;
 	fTimerAdded = fRunning = fReal = false;
-	fBattSid = fQgBase = fSdamBase = fSaveBase = 0;
-	fChgSid = fChgrBase = fDcdcBase = fUsbBase = 0;
-	fHasChg = fHasAdc = false;
-	fAdcSid = fAdcBase = 0;
+	fHasHealth = false;
+	bzero(&fHealth, sizeof(fHealth));
 	if (dictionary) {
 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
 		if (!it) {
@@ -170,7 +148,7 @@ NamiBattery::init(OSDictionary *dictionary)
 	fShown = -1;
 	fEmpty.reset();
 	fPolar.reset();
-	fZeroUa = 15000;        /* measured on this phone in the terminated state, 13..24 mA; refined there */
+	fZeroUa = 15000;        /* initial offset estimate for NAMI_FG_F_ZERO_CAL gauges; refined while idle */
 	fTempC10 = 2500;
 	const struct nami_battery_profile *bp = nami_board_battery_profile();
 	sweetbatt::setProfile(bp);
@@ -302,170 +280,28 @@ NamiBattery::publish(int percent, unsigned mv, int ma, int instantMa, bool exter
 	int mode = measured ? 1 : 0;
 	if (mode != fLastMode) {
 		IOLog("SWEET BATTERY: %s, %d%% %umV external=%d charging=%d\n",
-		    measured ? "PM7250B / counted SOC" : "static fallback",
+		    measured ? nami_fuelgauge_name() : "static fallback",
 		    percent, mv, external, charging);
 		fLastMode = mode;
 	}
 }
 
-/* Keep the proven single-byte observer command. Read two matching whole
- * words to reject most torn ADC samples without writing the QG HOLD bit.
- * This is a bounded consistency check, not a hardware snapshot guarantee. */
-bool
-NamiBattery::readWord(unsigned address, uint16_t *value)
-{
-	uint16_t previous = 0;
-	for (unsigned attempt = 0; attempt < 4; ++attempt) {
-		uint8_t lo, hi;
-		if (nami_pmic_read(fBattSid, address, &lo) ||
-		    nami_pmic_read(fBattSid, address + 1, &hi)) {
-			return false;
-		}
-		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
-		if (attempt && next == previous) {
-			*value = next;
-			return true;
-		}
-		previous = next;
-	}
-	return false;
-}
-
-/* Raw QG current (negative = charging) -> uA, positive = charging, zero error not removed. LSB by QG subtype. */
-int
-NamiBattery::rawToUa(int64_t raw) const
-{
-	return (int)(-(raw * 305176) / 1000);
-}
-
-/*
- * The running sums: 24-bit signed current, 24-bit voltage, and how many 0.3 s samples they hold (0..255), with the
- * position of the ring. Read twice until position and count agree around the sums.
- */
-bool
-NamiBattery::readGauge(unsigned *fifo, unsigned *n, int64_t *sumI, int64_t *sumV)
-{
-	for (unsigned attempt = 0; attempt < 4; ++attempt) {
-		uint8_t f0, f1, b[8], n0;
-		bool ok = !nami_pmic_read(fBattSid, fQgBase + 0x0au, &f0) &&
-		    !nami_pmic_read(fBattSid, fQgBase + 0x8eu, &n0);
-		for (unsigned i = 0; ok && i < 8; ++i) {
-			ok = !nami_pmic_read(fBattSid, fQgBase + 0x88u + i, &b[i]);
-		}
-		if (!ok || nami_pmic_read(fBattSid, fQgBase + 0x0au, &f1)) {
-			return false;
-		}
-		if (f0 != f1 || n0 != b[6]) {
-			continue;
-		}
-		*fifo = f0 & 0x0f;
-		*n = b[6] | ((unsigned)b[7] << 8);
-		*sumV = b[0] | ((int64_t)b[1] << 8) | ((int64_t)b[2] << 16);
-		int64_t i = b[3] | ((int64_t)b[4] << 8) | ((int64_t)b[5] << 16);
-		*sumI = i & 0x800000 ? i - 0x1000000 : i;
-		return true;
-	}
-	return false;
-}
-
-/* Mean of the last `entries` 76.8 s averages of the ring, uA; returns how many were usable. */
-int
-NamiBattery::ringMean(unsigned fifo, unsigned entries, int *ua)
-{
-	int64_t sum = 0;
-	int used = 0;
-	for (unsigned i = 0; i < entries && i < 8; ++i) {
-		uint16_t raw;
-		unsigned slot = (fifo + 15u - i) % 8u;
-		if (readWord(fQgBase + 0xa0u + slot * 2u, &raw) && raw != 0x8000) {
-			sum += (int16_t)raw;
-			used++;
-		}
-	}
-	if (used) {
-		*ua = rawToUa(sum) / used;
-	}
-	return used;
-}
-
-/* Mean current and voltage since the last poll, `ms` ago. Zero error removed from the current. */
 void
-NamiBattery::sampleQg(uint64_t ms, int *meanMa, int *meanMv)
+NamiBattery::readBackendHealth(void)
 {
-	unsigned fifo, n;
-	int64_t sumI, sumV;
-	if (!readGauge(&fifo, &n, &sumI, &sumV)) {
-		fLastN = ~0u;
+	bzero(&fHealth, sizeof(fHealth));
+	fHasHealth = (nami_fuelgauge_read_health(&fHealth) == 0);
+	if (!fHasHealth) {
 		return;
 	}
-	int ua = 0;
-	bool have = false;
-	if (fLastTime && ms > 60000) {
-		/* a long gap: the ring holds it up to 10 minutes, and stands for the rest beyond that */
-		unsigned entries = (unsigned)((ms + 76800 - 1) / 76800);
-		have = ringMean(fifo, entries > 8 ? 8 : entries, &ua) > 0;
-	} else {
-		bool same = fLastN != ~0u && fifo == fLastFifo && n > fLastN;
-		unsigned dn = same ? n - fLastN : n;
-		if (dn >= 4) {
-			ua = rawToUa(same ? sumI - fLastSumI : sumI) / (int)dn;
-			int mv = (int)((same ? sumV - fLastSumV : sumV) * 194637 / 1000000 / (int)dn);
-			if (mv >= 2500 && mv <= 4700) {
-				*meanMv = mv;
-				have = true;
-			}
-		}
+	fVendorSig = fHealth.vendor_sig;
+	if (fHealth.learned_cap_mah >= 2000u && fHealth.learned_cap_mah <= 4500u) {
+		fNominalCapMah = fLearnedCapMah = fHealth.learned_cap_mah;
 	}
-	fLastFifo = fifo;
-	fLastN = n;
-	fLastSumI = sumI;
-	fLastSumV = sumV;
-	if (have && ua > -12000000 && ua < 8000000) {
-		*meanMa = (ua - fZeroUa) / 1000;
+	if (fHealth.health_known) {
+		fAndroidCycles = fHealth.android_cycles;
+		fHealthKnown = true;
 	}
-}
-
-/* What Android's gauge left in the QG SDAM: learned capacity, cycle buckets, and a checksum of its live state. */
-void
-NamiBattery::readSdamHealth(void)
-{
-	if (fSdamBase == 0) {
-		return;
-	}
-	uint8_t valid = 0, b[18], live[18];
-	for (unsigned i = 0; i < sizeof(live); ++i) {
-		live[i] = 0;
-		(void)nami_pmic_read(fBattSid, fSdamBase + 0x46u + i, &live[i]);
-	}
-	fAndroidSig = sweetbatt::crc8(live, sizeof(live), 0xff);
-	valid = live[0];
-	for (unsigned i = 0; i < sizeof(b); ++i) {
-		if (nami_pmic_read(fBattSid, fSdamBase + 0x58u + i, &b[i])) {
-			return;
-		}
-	}
-	if (valid != 1) {
-		return;
-	}
-	/* SDAM+0x68: learned capacity, mAh */
-	unsigned learned = b[16] | ((unsigned)b[17] << 8);
-	if (learned >= 2000 && learned <= 4500) {
-		fNominalCapMah = fLearnedCapMah = learned;
-	}
-	/*
-	 * SDAM+0x58..0x67: 8 buckets, one per 12.5 % of charge. google_bms.c counts each rise of 1 % in its bucket, and
-	 * the cycle count is the sum / 100: 0xffff = never written.
-	 */
-	unsigned sum = 0;
-	for (unsigned i = 0; i < 8; ++i) {
-		unsigned v = b[2 * i] | ((unsigned)b[2 * i + 1] << 8);
-		if (v == 0xffff) {
-			return;
-		}
-		sum += v;
-	}
-	fAndroidCycles = sum;
-	fHealthKnown = true;
 }
 
 /* Our record, two copies written in turn, so a reset in the middle of a write leaves the other one. */
@@ -474,9 +310,6 @@ static const unsigned kSaveLen = sweetbatt::kRecordLen;
 void
 NamiBattery::save(bool force)
 {
-	if (fSaveBase == 0) {
-		return;
-	}
 	int soc = fGauge.soc();
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_continuous_time() - fSavedTime, &ns);
@@ -488,15 +321,10 @@ NamiBattery::save(bool force)
 	(void)sweet_rtc_seconds(&rtc);
 	fSaveSeq = (fSaveSeq + 1) & 3;
 	const sweetbatt::Record record = { (unsigned)soc, (unsigned)fGauge.sigma, rtc, fOurCycles, fMeasuredCapMah,
-		fSaveSeq, fAndroidSig };
+		fSaveSeq, fVendorSig };
 	uint8_t rec[kSaveLen];
 	sweetbatt::recordPack(&record, rec);
-	unsigned base = fSaveBase + (fSaveSeq & 1) * kSaveLen;
-	for (unsigned i = 0; i < kSaveLen; ++i) {
-		if (nami_pmic_write_quiet(fBattSid, base + i, rec[i])) {
-			break;
-		}
-	}
+	(void)nami_fuelgauge_write_record((uint32_t)(fSaveSeq & 1u), rec, kSaveLen);
 	fSavedSoc = soc;
 	fSavedTime = mach_continuous_time();
 }
@@ -505,7 +333,7 @@ NamiBattery::save(bool force)
 void
 NamiBattery::seed(int ocvMv, int ma, bool charging)
 {
-	readSdamHealth();
+	readBackendHealth();
 	fGauge.capUah = (int64_t)fNominalCapMah * 1000;
 	int volt = sweetbatt::socFromOcv(ocvMv, fTempC10, charging);
 	int voltSigma = sweetbatt::ocvSigma(ocvMv, ma, fPolar.mv(ma), 0, fTempC10, charging);
@@ -517,14 +345,11 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 	const char *from = "voltage";
 	sweetbatt::Record best = {}, r = {};
 	bool have = false;
-	for (unsigned slot = 0; fSaveBase != 0 && slot < 2; ++slot) {
+	for (uint32_t slot = 0; slot < 2u; ++slot) {
 		uint8_t b[kSaveLen];
-		bool ok = true;
-		for (unsigned i = 0; i < kSaveLen; ++i) {
-			ok = ok && !nami_pmic_read(fBattSid, fSaveBase + slot * kSaveLen + i, &b[i]);
-		}
-		/* the newer one: the sequence runs modulo 4 and the copies are one apart */
-		if (ok && sweetbatt::recordParse(b, now, &r) && (!have || ((r.seq - best.seq) & 3) == 1)) {
+		if (nami_fuelgauge_read_record(slot, b, kSaveLen) == 0 &&
+		    sweetbatt::recordParse(b, now, &r) &&
+		    (!have || ((r.seq - best.seq) & 3) == 1)) {
 			best = r;
 			have = true;
 		}
@@ -535,24 +360,18 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 		fOurCycles = best.cycles;
 		fMeasuredCapMah = best.capMah;
 	}
-	if (have && best.android == fAndroidSig) {
+	if (have && best.android == fVendorSig) {
 		soc = (int)best.soc;
 		sigma = (int)best.sigma;
 		age = clock && best.rtc && now >= best.rtc ? now - best.rtc : 3600;
 		from = "our record";
 	}
 	fCycleCount = (fAndroidCycles + fOurCycles) / 100;
-	if (soc < 0 && fSdamBase != 0) {
-		/* Android ran last: its value counts if it is fresh (SDAM+0x54..0x57: the same RTC) */
-		uint8_t a[2] = { 0, 0 }, t[4] = { 0, 0, 0, 0 };
-		bool ok = !nami_pmic_read(fBattSid, fSdamBase + 0x46u, &a[0]) &&
-		    !nami_pmic_read(fBattSid, fSdamBase + 0x47u, &a[1]);
-		for (unsigned i = 0; i < 4; ++i) {
-			ok = ok && !nami_pmic_read(fBattSid, fSdamBase + 0x54u + i, &t[i]);
-		}
-		uint32_t then = t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
-		if (ok && a[0] == 1 && a[1] <= 100 && clock && then && now >= then && now - then < 1800) {
-			soc = a[1] * 100;
+	if (soc < 0 && fHasHealth && fHealth.has_vendor_soc && fHealth.vendor_soc_pct <= 100u) {
+		/* Android ran last: its value counts if it is fresh on the same RTC. */
+		uint32_t then = fHealth.vendor_rtc;
+		if (clock && then && now >= then && now - then < 1800) {
+			soc = (int)fHealth.vendor_soc_pct * 100;
 			sigma = 200;
 			age = now - then;
 			from = "Android's record";
@@ -577,55 +396,49 @@ NamiBattery::seed(int ocvMv, int ma, bool charging)
 void
 NamiBattery::poll(void)
 {
-	uint8_t type = 0, sub = 0, present = 0, usb = 0, path = 0, charger = 0, error = 0, zone = 0, icl = 0;
-	uint16_t rawVoltage = 0, rawCurrent = 0;
-	bool valid = fReal && fQgBase != 0 && fHasChg &&
-	    !nami_pmic_read(fBattSid, fQgBase + 0x04u, &type) && type == 0x0d &&
-	    !nami_pmic_read(fBattSid, fQgBase + 0x05u, &sub) && sub == 4 &&
-	    !nami_pmic_read(fBattSid, fQgBase + 0x08u, &present) && (present & 1u) &&
-	    readWord(fQgBase + 0xc0u, &rawVoltage) && rawVoltage != 0x8000 &&
-	    readWord(fQgBase + 0xc2u, &rawCurrent) && rawCurrent != 0x8000 &&
-	    !nami_pmic_read(fChgSid, fUsbBase + 0x10u, &usb) &&
-	    !nami_pmic_read(fChgSid, fDcdcBase + 0x0bu, &path) &&
-	    !nami_pmic_read(fChgSid, fChgrBase + 0x06u, &charger) &&
-	    !nami_pmic_read(fChgSid, fChgrBase + 0x07u, &error) &&
-	    !nami_pmic_read(fChgSid, fUsbBase + 0x40u, &icl) &&
-	    !nami_pmic_read(fChgSid, fChgrBase + 0x0du, &zone);
-	int mv = valid ? (int)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
-	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
-	valid = valid && mv >= 2800 && mv <= 4600;
+	uint64_t now = mach_continuous_time(), ns = 0;
+	absolutetime_to_nanoseconds(now - fLastTime, &ns);
+	uint64_t ms = fLastTime ? ns / 1000000 : 0;
+
+	struct nami_fuelgauge_sample samp;
+	bzero(&samp, sizeof(samp));
+	bool valid = fReal && (nami_fuelgauge_sample(ms, &samp) == 0) &&
+	    samp.mv >= 2800 && samp.mv <= 4600;
 	if (!valid) {
 		if (fShown < 0) {
 			publish(100, 4200, 0, 0, true, true, false, true, false);
 		}
 		return;         /* one bad read: keep the last values; the next poll counts the time it missed */
 	}
-	bool external = (usb & 0x10u) != 0;
-	bool suspended = (icl & 1u) != 0;
-	bool capable = external && !suspended && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
-	bool terminated = external && !suspended && (charger & 7u) == 5 && !(error & 2u);
-	int c10;
+	int mv = samp.mv;
+	bool external = samp.external;
+	bool suspended = samp.suspended;
+	bool capable = samp.capable;
+	bool terminated = samp.terminated;
+	int c10 = 0;
 	if (nami_battery_temperature(&c10) == 0) {
 		fTempC10 = c10;
 		fTempReal = true;
 	} else if (!fTempReal) {
-		/* never measured: the charger's JEITA zone (smb5-reg.h BAT_TEMP_STATUS: hard 3:2, soft 5:4) */
-		fTempC10 = (zone & 0x08u) ? 5500 : (zone & 0x04u) ? 0 : (zone & 0x20u) ? 5000 : (zone & 0x10u) ? 500 : 2500;
+		fTempC10 = samp.fallback_temp_c10 ? samp.fallback_temp_c10 : 2500;
 	}
 
-	uint64_t now = mach_continuous_time(), ns = 0;
-	absolutetime_to_nanoseconds(now - fLastTime, &ns);
-	uint64_t ms = fLastTime ? ns / 1000000 : 0;
-	int instant = (rawToUa((int16_t)rawCurrent) - fZeroUa) / 1000;
-	int ma = instant, vMean = mv;
-	sampleQg(ms, &ma, &vMean);
+	bool useZeroCal = (samp.flags & NAMI_FG_F_ZERO_CAL) != 0;
+	int zeroUa = useZeroCal ? fZeroUa : 0;
+	int instant = (samp.instant_ua - zeroUa) / 1000;
+	int ma = samp.has_mean_ua ? (samp.mean_ua - zeroUa) / 1000 : instant;
+	int vMean = samp.has_mean_mv ? samp.mean_mv : mv;
 
-	/* Terminated: the cell is disconnected, so what the QG reads is its own zero error. */
+	/* Terminated: the cell is disconnected, so what the gauge reads is its own zero error. */
 	bool idle = terminated && sweetbatt::absi(ma) < 40;
 	if (idle) {
-		int reading = ma * 1000 + fZeroUa;
-		fZeroUa = sweetbatt::clampi((fZeroUa * 15 + reading) / 16, -40000, 40000);
-		fZeroKnown = fRestSec > 120;
+		if (useZeroCal) {
+			int reading = ma * 1000 + fZeroUa;
+			fZeroUa = sweetbatt::clampi((fZeroUa * 15 + reading) / 16, -40000, 40000);
+			fZeroKnown = fRestSec > 120;
+		} else {
+			fZeroKnown = true;
+		}
 		ma = 0;
 	}
 	if (ma > 100 || ma < -100) {
@@ -640,7 +453,7 @@ NamiBattery::poll(void)
 		seed(ocv, ma, fWasCharging);
 	} else {
 		fGauge.count(ma, ms);
-		/* Cycles as google_bms.c counts them, from the charge that went in: 100 % of it is one. */
+		/* Cycles counted from the charge that went in: 100 % of it is one. */
 		if (ma > 0 && !idle) {
 			fCycleUah += (int64_t)ma * (int64_t)ms / 3600;
 			fOurCycles += (unsigned)(fCycleUah / (fGauge.capUah / 100));
@@ -708,8 +521,8 @@ NamiBattery::poll(void)
 		IOLog("SWEET BATTERY: %dmV %+dmA ocv %d (%d.%02d%% +-%d.%02d) count %d.%02d%% +-%d.%02d (%lld mAh) shown %d%% ext=%d "
 		    "chg=%d hw=%u temp %d.%dC zero %d uA%s rest %us gap %llums\n", vMean, ma, ocv, volt / 100, volt % 100,
 		    voltSigma / 100, voltSigma % 100, fGauge.soc() / 100, fGauge.soc() % 100, fGauge.sigma / 100,
-		    fGauge.sigma % 100, fGauge.uah / 1000, fShown, external, charging, charger & 7u, fTempC10 / 100,
-		    sweetbatt::absi(fTempC10) % 100 / 10, fZeroUa, fZeroKnown ? "" : " (assumed)", fRestSec, ms);
+		    fGauge.sigma % 100, fGauge.uah / 1000, fShown, external, charging, samp.hw_state, fTempC10 / 100,
+		    sweetbatt::absi(fTempC10) % 100 / 10, zeroUa, fZeroKnown ? "" : " (assumed)", fRestSec, ms);
 	}
 	save(fullNow);
 	publish(fShown, (unsigned)mv, ma, instant, external, capable, charging, full, true);
@@ -753,101 +566,6 @@ NamiBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 }
 
-static bool
-batt_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
-{
-	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
-		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
-			uint32_t sid = 0;
-			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
-				*out_sid = sid;
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-bool
-NamiBattery::probeFdt(void)
-{
-	if (!nami_fdt_available()) {
-		IOLog("SWEET BATTERY: no live FDT; static fallback\n");
-		return false;
-	}
-	nami_fdt_node_t qg = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-qg");
-	if (qg == NAMI_FDT_NODE_INVALID) {
-		IOLog("SWEET BATTERY: no qcom,qpnp-qg in FDT; static fallback\n");
-		return false;
-	}
-	unsigned sid = 0;
-	if (!batt_fdt_pmic_sid(qg, &sid)) {
-		IOLog("SWEET BATTERY: qcom,qpnp-qg missing SPMI SID in FDT; static fallback\n");
-		return false;
-	}
-	fBattSid = sid;
-	for (nami_fdt_node_t ch = nami_fdt_first_child(qg); ch != NAMI_FDT_NODE_INVALID;
-	    ch = nami_fdt_next_sibling(ch)) {
-		if (!nami_fdt_node_enabled(ch)) {
-			continue;
-		}
-		uint32_t base = 0;
-		if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
-			continue;
-		}
-		if (nami_fdt_node_name_has_prefix(ch, "qcom,qgauge@")) {
-			fQgBase = base;
-		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,qg-sdam@")) {
-			fSdamBase = base;
-			fSaveBase = base + 0xa5u;
-		}
-	}
-	if (fQgBase == 0) {
-		IOLog("SWEET BATTERY: qcom,qpnp-qg missing qgauge child in FDT; static fallback\n");
-		return false;
-	}
-
-	/* Optional batt-therm ADC5 controller from qg io-channels. */
-	int tidx = nami_fdt_stringlist_index(qg, "io-channel-names", "batt-therm");
-	if (tidx >= 0) {
-		uint32_t adc_ph = 0;
-		if (nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u, &adc_ph)) {
-			nami_fdt_node_t adcn = nami_fdt_find_phandle(adc_ph);
-			unsigned asid = 0;
-			uint32_t abase = 0;
-			if (adcn != NAMI_FDT_NODE_INVALID && batt_fdt_pmic_sid(adcn, &asid) &&
-			    nami_fdt_get_u32_index(adcn, "reg", 0, &abase) && abase <= 0xff00u) {
-				fHasAdc = true;
-				fAdcSid = asid;
-				fAdcBase = abase;
-			}
-		}
-	}
-
-	/* SMB5 charger bases for external/capable/terminated/zone reads. */
-	nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
-	if (smb != NAMI_FDT_NODE_INVALID && batt_fdt_pmic_sid(smb, &fChgSid)) {
-		for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
-		    ch = nami_fdt_next_sibling(ch)) {
-			uint32_t base = 0;
-			if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
-				continue;
-			}
-			if (nami_fdt_node_name_has_prefix(ch, "qcom,chgr@")) {
-				fChgrBase = base;
-			} else if (nami_fdt_node_name_has_prefix(ch, "qcom,dcdc@")) {
-				fDcdcBase = base;
-			} else if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@")) {
-				fUsbBase = base;
-			}
-		}
-		fHasChg = (fChgrBase != 0 && fDcdcBase != 0 && fUsbBase != 0);
-	}
-	IOLog("SWEET BATTERY: FDT bound qg=%u:%#x sdam=%#x chg=%u:%#x/%#x/%#x adc=%u:%#x\n",
-	    fBattSid, fQgBase, fSdamBase, fChgSid, fChgrBase, fDcdcBase, fUsbBase, fAdcSid, fAdcBase);
-	return true;
-}
-
 bool
 NamiBattery::start(IOService *provider)
 {
@@ -864,24 +582,8 @@ NamiBattery::start(IOService *provider)
 	}
 	int real = 0;
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
-	if (real == 1 && probeFdt()) {
-		(void)nami_pmic_register_range(fBattSid, fQgBase, fQgBase | 0xffu, NAMI_PMIC_PERM_READ);
-		if (fSdamBase != 0) {
-			(void)nami_pmic_register_range(fBattSid, fSdamBase, fSdamBase | 0xffu, NAMI_PMIC_PERM_READ);
-			(void)nami_pmic_register_range(fBattSid, fSaveBase, fSaveBase + 2u * kSaveLen - 1u,
-			    NAMI_PMIC_PERM_WRITE_QUIET);
-		}
-		if (fHasChg) {
-			(void)nami_pmic_register_range(fChgSid, fChgrBase, fChgrBase | 0xffu, NAMI_PMIC_PERM_READ);
-			(void)nami_pmic_register_range(fChgSid, fDcdcBase, fDcdcBase | 0xffu, NAMI_PMIC_PERM_READ);
-			(void)nami_pmic_register_range(fChgSid, fUsbBase, fUsbBase | 0xffu, NAMI_PMIC_PERM_READ);
-		}
-		if (fHasAdc) {
-			(void)nami_pmic_register_range(fAdcSid, fAdcBase, fAdcBase | 0xffu, NAMI_PMIC_PERM_READ);
-			(void)nami_pmic_register_range(fAdcSid, fAdcBase + 0x42u, fAdcBase + 0x47u,
-			    NAMI_PMIC_PERM_WRITE_QUIET);
-		}
-		fReal = nami_pmic_init() == 0;
+	if (real == 1 && nami_fuelgauge_available()) {
+		fReal = (nami_fuelgauge_probe() == 0);
 	}
 	int pack = 1;
 	(void)PE_parse_boot_argn("sweetbattpack", &pack, sizeof(pack));

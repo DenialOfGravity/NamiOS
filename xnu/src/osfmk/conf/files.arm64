@@ -47,6 +47,7 @@ osfmk/platform/nami/nami_gic_spi.c	standard
 osfmk/platform/nami/nami_gic_its.c	standard
 osfmk/platform/nami/nami_apfs_mach.c	standard
 osfmk/platform/nami/nami_emulate.c	standard
+osfmk/platform/nami/nami_tb24.c		standard
 osfmk/platform/nami/nami_prof.c	standard
 osfmk/platform/nami/nami_stall.c	standard
 osfmk/platform/nami/nami_power.c	standard

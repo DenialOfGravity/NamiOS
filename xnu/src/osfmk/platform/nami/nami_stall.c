@@ -725,29 +725,38 @@ sweet_stall_dump_req(int how)
 }
 
 /*
- * APSS watchdog bark (1311). The shim arms qcom,wdt@17c10000 with the bite at 30 s (bark 28 s, its interrupt off);
- * SweetPlatformExpert's thread pets it every 5 s. Right after its first pet: BARK_TIME = 20 s, the bark interrupt
- * enabled (WDT_EN bit 1; bit 0 and BITE_TIME untouched), bark SPI 0 (INTID 32, level, stock DT
- * interrupts = <0 0 4>) attached and routed 1-of-N. No pet for 20 s: the CPU that takes it writes a full dump (every
- * heartbeat, every CPU with breadcrumbs and a 50 ms ping) into the klog (and so into the lastlog slot), masks the
- * SPI (a level interrupt that stays up until a pet) and returns; the bite still comes at 30 s as before.
+ * Watchdog bark dump handler (1311 / SYS-55).
+ * Hardware watchdog register setup and IRQ attachment live in the SoC WDT driver
+ * (e.g. qcom/nami_qcom_platform.c); when a bark fires, the driver masks its IRQ
+ * and calls nami_stall_wdt_bark_irq() to emit the stall dump and flush crash log.
  */
 #include <pexpert/arm64/nami_board.h>
-#include <arm64/nami_gic_spi.h>
-#define SS_WDT_HZ       32765u
-static uint32_t ss_wdt_intid;
-static volatile uint32_t *ss_wdt;
 static uint32_t ss_barks;
 
-static void
-ss_bark_irq(__unused void *arg)
+bool
+nami_stall_wdt_bark_enabled(void)
 {
-	nami_gic_irq_set_mask(ss_wdt_intid, true);
+	int v = 1;
+	if (PE_parse_boot_argn("sweetstallbark", &v, sizeof(v)) && v == 0) {
+		return false;
+	}
+	if (ss_period_abs == 0) {
+		nanoseconds_to_absolutetime(NSEC_PER_SEC, &ss_period_abs);
+	}
+	return true;
+}
+
+void
+nami_stall_wdt_bark_irq(uint32_t intid, uint32_t bark_s, uint32_t bite_s, uint32_t status)
+{
+	if (ss_period_abs == 0) {
+		nanoseconds_to_absolutetime(NSEC_PER_SEC, &ss_period_abs);
+	}
 	uint64_t now = mach_absolute_time();
 	int me = cpu_number();
 	ss_barks++;
 	ss_emitf("SWEET STALL: WDT BARK on cpu %d: no pet for %u s, bite at %u s (sts %#x)", me,
-	    ss_wdt ? ss_wdt[0x10 / 4] / SS_WDT_HZ : 0, ss_wdt ? ss_wdt[0x14 / 4] / SS_WDT_HZ : 0, ss_wdt ? ss_wdt[0x0c / 4] : 0);
+	    bark_s, bite_s, status);
 	/* the 1 s detector may be mid-dump on another CPU: wait up to 50 ms for it, then go anyway */
 	uint64_t until = now + ss_period_abs / 20;
 	while (!os_atomic_cmpxchg(&ss_dumping, 0u, 1u, acquire) && mach_absolute_time() < until) {
@@ -765,45 +774,11 @@ ss_bark_irq(__unused void *arg)
 	ss_dump(now, me, mask, false);
 	ss_force_all = false;
 	ss_bark_why = NULL;
-	ss_emitf("SWEET STALL: WDT BARK dump done on cpu %d (SPI %u masked; bite unchanged)", me, ss_wdt_intid);
+	ss_emitf("SWEET STALL: WDT BARK dump done on cpu %d (SPI %u masked; bite unchanged)", me, intid);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	nami_log_netlog_polled();       /* 1313 */
 	{ extern void nami_log_crash_flush(const char *reason); nami_log_crash_flush("wdt-bark"); }
 	os_atomic_store(&ss_dumping, 0u, release);
-}
-
-void
-sweet_stall_wdt_setup(volatile uint32_t *wdt)
-{
-	int v = 1;
-	if (wdt == NULL || ss_wdt != NULL || (PE_parse_boot_argn("sweetstallbark", &v, sizeof(v)) && v == 0)) {
-		return;
-	}
-	if (ss_period_abs == 0) {
-		nanoseconds_to_absolutetime(NSEC_PER_SEC, &ss_period_abs);
-	}
-	uint32_t en = wdt[0x08 / 4], bark = wdt[0x10 / 4], bite = wdt[0x14 / 4], nb = 20 * SS_WDT_HZ;
-	if (!(en & 1) || bite <= nb + 2 * SS_WDT_HZ) {
-		printf("SWEET STALL: WDT bark not set up (en %#x bark %#x bite %#x)\n", en, bark, bite);
-		return;
-	}
-	if (!nami_soc_irq(NAMI_IRQ_APSS_WDT, &ss_wdt_intid)) {
-		printf("SWEET STALL: missing apss_wdt board IRQ, WDT bark off\n");
-		return;
-	}
-	ss_wdt = wdt;
-	if (nami_gic_irq_attach(ss_wdt_intid, NAMI_GIC_IRQ_LEVEL_HIGH, ss_bark_irq, NULL) != 0) {
-		printf("SWEET STALL: WDT bark: SPI %u not attached\n", ss_wdt_intid);
-		ss_wdt = NULL;
-		return;
-	}
-	bool any = nami_gic_irq_set_affinity(ss_wdt_intid, NAMI_GIC_IRQ_AFFINITY_ANY) == 0;
-	wdt[0x10 / 4] = nb;             /* BARK_TIME; BITE_TIME untouched */
-	wdt[0x08 / 4] = en | 2;         /* bark interrupt on; enable bit kept */
-	__asm__ volatile ("dsb sy" ::: "memory");
-	printf("SWEET STALL: WDT bark at %u s (was %u s, interrupt off), bite %u s unchanged; en %#x -> %#x; SPI %u %s\n",
-	    nb / SS_WDT_HZ, bark / SS_WDT_HZ, bite / SS_WDT_HZ, en, wdt[0x08 / 4], ss_wdt_intid,
-	    any ? "routed 1-of-N" : "routed to the pet thread's CPU (no 1-of-N)");
 }
 
 int
@@ -853,7 +828,7 @@ sweet_stall_stats(char *buf, size_t len)
 	    "cpu_det %d probes %u stalls %u | max overdue %llu ms | wdt bark %s, barks %u | watched",
 	    ss_checks, ss_episodes, ss_dumps, SS_MAX_DUMPS, ss_test_dumps,
 	    ss_pings, ss_pings_busy, sweet_stall_cpu, ss_cpu_probes, ss_cpu_stalls,
-	    ss_max_overdue_ms, ss_wdt ? "20 s" : "off", ss_barks);
+	    ss_max_overdue_ms, nami_stall_wdt_bark_enabled() ? "20 s" : "off", ss_barks);
 	for (unsigned id = 0; id < SWEET_STALL_N && n < (int)len - 40; id++) {
 		struct sweet_stall_hb *h = &sweet_stall_hb[id];
 		if (h->name != NULL && h->last != 0 && h->last <= now) {

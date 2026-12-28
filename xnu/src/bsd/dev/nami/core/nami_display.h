@@ -46,9 +46,10 @@ extern "C" {
 
 #define NAMI_DISP_NAME_MAX       64
 
-#define NAMI_DISPLAY_CAPS_ABI_VERSION 1u
-#define NAMI_DPU_OPS_ABI_VERSION      1u
-#define NAMI_DISPLAY_OPS_ABI_VERSION  1u
+#define NAMI_DISPLAY_CAPS_ABI_VERSION    1u
+#define NAMI_DPU_OPS_ABI_VERSION         1u
+#define NAMI_DISPLAY_OPS_ABI_VERSION     1u
+#define NAMI_SURFACE_MOD_OPS_ABI_VERSION 1u
 
 struct nami_display_caps {
 	NAMI_ABI_HEADER;
@@ -90,6 +91,33 @@ struct nami_dpu_ops {
 	int  (*set_power)(void *ctx, bool on);
 	int  (*send_dsi_cmd)(void *ctx, const struct nami_dsi_cmd *cmd);
 	bool (*get_caps)(void *ctx, struct nami_display_caps *out);
+};
+
+/* Computed compressed/tiled scanout modifier layout (SYS-55). */
+struct nami_display_mod_layout {
+	uint32_t modifier;     /* NAMI_DISP_MOD_* (QCOM_UBWC, ARM_AFBC, ARM_AFRC, AMD_DCC, NV_BLOCK) */
+	uint32_t version;      /* Vendor modifier version (e.g. UBWC 3, AFBC 1.2) */
+	uint32_t meta_offset;  /* Metadata/aux plane byte offset from surface base */
+	uint32_t meta_pitch;   /* Metadata/aux plane stride in bytes */
+	uint32_t meta_size;    /* Metadata/aux plane size in bytes */
+	uint32_t data_offset;  /* Primary pixel plane byte offset from surface base */
+	uint32_t data_pitch;   /* Primary pixel plane stride in bytes */
+	uint32_t vendor_param; /* Vendor-specific tiling param (e.g. UBWC HBB, AFBC superblock) */
+	uint64_t total_size;   /* Total bytes required for all planes */
+};
+
+/*
+ * Pluggable display surface-modifier layout backend (SYS-55).
+ * Hardware display kexts register this callback so generic NamiSurface never
+ * hardcodes vendor compression/tiling arithmetic (UBWC, AFBC, AFRC, DCC, etc.).
+ */
+struct nami_surface_mod_ops {
+	NAMI_ABI_HEADER;
+	const char *name;
+	uint32_t    modifier;  /* NAMI_DISP_MOD_* handled by this backend */
+	int (*compute_layout)(void *ctx, uint32_t width, uint32_t height,
+	                      uint32_t pixel_format, uint64_t max_bytes,
+	                      struct nami_display_mod_layout *out);
 };
 
 extern volatile int sweet_display_off;
@@ -137,6 +165,14 @@ int         nami_dpu_wait_vsync(uint64_t *ts_abs_out, uint64_t *seq_out);
 int         nami_dpu_set_power(bool on);
 int         nami_dpu_send_dsi_cmd(const struct nami_dsi_cmd *cmd);
 bool        nami_dpu_get_caps(struct nami_display_caps *out);
+
+/* Vendor-neutral surface-modifier layout callback registry (SYS-55). */
+int         nami_surface_mod_register(const struct nami_surface_mod_ops *ops, void *ctx);
+bool        nami_display_has_mod_ops(void);
+uint32_t    nami_display_mod_ops_modifier(void);
+int         nami_display_compute_mod_layout(uint32_t width, uint32_t height,
+                                            uint32_t pixel_format, uint64_t max_bytes,
+                                            struct nami_display_mod_layout *out);
 
 #ifndef KERNEL
 void        nami_display_reset_for_test(void);

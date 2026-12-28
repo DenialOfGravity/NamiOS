@@ -94,6 +94,7 @@ def include_flags_for_tree(
             raise FileNotFoundError(f"{xnu_sdk} has no XNU headers (exported before SYS-48): use a newer nami-kext-sdk")
         for sub in (
             "nami/core",
+            "nami/iokit",
             "nami/qcom",
             "nami/periph",
             "pexpert",
@@ -168,6 +169,16 @@ NO_REDISTRIBUTION = b"Internal Use License"
 SKIPPED_HEADERS = ("fairplay",)
 
 
+def _copy_header_file(src_h: Path, dst_h: Path, rules: dict) -> int:
+    data = src_h.read_bytes()
+    if src_h.name.startswith(SKIPPED_HEADERS) or NO_REDISTRIBUTION in data:
+        return 0
+    dst_h.parent.mkdir(parents=True, exist_ok=True)
+    text = rules["personal-email"].sub("address removed", data.decode("latin-1"))
+    dst_h.write_bytes(text.encode("latin-1"))
+    return 1
+
+
 def _copy_headers(src_dir: Path, dst_dir: Path, *, recurse: bool) -> int:
     """Copy the redistributable headers of src_dir (symlinks as files) and return how many.
 
@@ -176,14 +187,7 @@ def _copy_headers(src_dir: Path, dst_dir: Path, *, recurse: bool) -> int:
     rules = dict(_load_module("nami_secret_scan", TOOLS_DIR / "agent" / "secret-scan.py").TEXT_RULES)
     n = 0
     for h in sorted(src_dir.rglob("*.h") if recurse else src_dir.glob("*.h")):
-        data = h.read_bytes()
-        if h.name.startswith(SKIPPED_HEADERS) or NO_REDISTRIBUTION in data:
-            continue
-        dst = dst_dir / h.relative_to(src_dir)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        text = rules["personal-email"].sub("address removed", data.decode("latin-1"))
-        dst.write_bytes(text.encode("latin-1"))
-        n += 1
+        n += _copy_header_file(h, dst_dir / h.relative_to(src_dir), rules)
     return n
 
 
@@ -208,8 +212,17 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     inc = dest_dir / "include"
     xnu_src = repo_root / "xnu" / "src"
 
-    # NamiOS core headers and board schema, laid out as include_flags_for_tree() searches them
+    # NamiOS core headers, general IOKit surface/trace/motion headers (SYS-55), and board schema
+    rules = dict(_load_module("nami_secret_scan", TOOLS_DIR / "agent" / "secret-scan.py").TEXT_RULES)
     nami_headers = _copy_headers(xnu_src / "bsd" / "dev" / "nami" / "core", inc / "nami" / "core", recurse=False)
+    iokit_dst = inc / "nami" / "iokit"
+    for src_h in (
+        xnu_src / "iokit" / "Kernel" / "arm" / "nami" / "NamiSurface.h",
+        xnu_src / "iokit" / "Kernel" / "arm" / "nami" / "NamiTrace.h",
+        xnu_src / "iokit" / "Kernel" / "arm" / "hid" / "SweetMotion.h",
+    ):
+        if src_h.is_file():
+            nami_headers += _copy_header_file(src_h, iokit_dst / src_h.name, rules)
     pexp_dst = inc / "pexpert" / "pexpert" / "arm64"
     pexp_dst.mkdir(parents=True)
     for h in sorted((xnu_src / "pexpert" / "pexpert" / "arm64").glob("nami_board*.h")):

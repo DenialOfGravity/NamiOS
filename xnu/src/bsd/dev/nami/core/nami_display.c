@@ -315,6 +315,15 @@ static struct nami_dpu_binding nami_dpu_slots[2];
 static uint32_t nami_dpu_gen;
 static const struct nami_dpu_binding *NAMI_ATOMIC_QUAL nami_dpu_cur;
 
+struct nami_surf_mod_binding {
+	const struct nami_surface_mod_ops *ops;
+	void                              *ctx;
+};
+
+static struct nami_surf_mod_binding nami_surf_mod_slots[2];
+static uint32_t nami_surf_mod_gen;
+static const struct nami_surf_mod_binding *NAMI_ATOMIC_QUAL nami_surf_mod_cur;
+
 struct nami_warm_fb {
 	bool     valid;
 	void    *kva;
@@ -712,6 +721,70 @@ nami_display_mod_set(uint32_t mod, bool on)
 	return 0;
 }
 
+int
+nami_surface_mod_register(const struct nami_surface_mod_ops *ops, void *ctx)
+{
+	if (!NAMI_ABI_CHECK("nami_surface_mod_ops", ops, NAMI_SURFACE_MOD_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	if (ops->modifier == 0 || ops->modifier == NAMI_DISP_MOD_LINEAR ||
+	    ops->compute_layout == NULL) {
+		return EINVAL;
+	}
+	NAMI_DISP_LOCK();
+	uint32_t slot = ++nami_surf_mod_gen & 1u;
+	nami_surf_mod_slots[slot].ops = ops;
+	nami_surf_mod_slots[slot].ctx = ctx;
+	NAMI_ATOMIC_STORE_REL(&nami_surf_mod_cur, &nami_surf_mod_slots[slot]);
+	NAMI_DISP_UNLOCK();
+	return 0;
+}
+
+bool
+nami_display_has_mod_ops(void)
+{
+	const struct nami_surf_mod_binding *b = NAMI_ATOMIC_LOAD_ACQ(&nami_surf_mod_cur);
+	return b != NULL && b->ops != NULL && b->ops->compute_layout != NULL;
+}
+
+uint32_t
+nami_display_mod_ops_modifier(void)
+{
+	const struct nami_surf_mod_binding *b = NAMI_ATOMIC_LOAD_ACQ(&nami_surf_mod_cur);
+	return (b != NULL && b->ops != NULL) ? b->ops->modifier : 0u;
+}
+
+int
+nami_display_compute_mod_layout(uint32_t width, uint32_t height,
+    uint32_t pixel_format, uint64_t max_bytes, struct nami_display_mod_layout *out)
+{
+	if (out == NULL || width == 0 || height == 0) {
+		return EINVAL;
+	}
+	memset(out, 0, sizeof(*out));
+	const struct nami_surf_mod_binding *b = NAMI_ATOMIC_LOAD_ACQ(&nami_surf_mod_cur);
+	if (b == NULL || b->ops == NULL || b->ops->compute_layout == NULL) {
+		return ENOTSUP;
+	}
+	if (!nami_display_mod_enabled(b->ops->modifier)) {
+		return ENOTSUP;
+	}
+	int err = b->ops->compute_layout(b->ctx, width, height, pixel_format, max_bytes, out);
+	if (err != 0) {
+		memset(out, 0, sizeof(*out));
+		return err;
+	}
+	if (out->modifier == 0) {
+		out->modifier = b->ops->modifier;
+	}
+	if (out->modifier != b->ops->modifier || out->total_size == 0 ||
+	    (max_bytes != 0 && out->total_size > max_bytes)) {
+		memset(out, 0, sizeof(*out));
+		return EOVERFLOW;
+	}
+	return 0;
+}
+
 void
 nami_display_caps_format(const struct nami_display_caps *caps, char *buf, size_t len)
 {
@@ -920,11 +993,14 @@ nami_display_reset_for_test(void)
 	nami_panel_reset_for_test();
 	NAMI_ATOMIC_STORE_REL(&nami_disp_ops, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_dpu_cur, NULL);
+	NAMI_ATOMIC_STORE_REL(&nami_surf_mod_cur, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_disp_frames_presented, 0ULL);
 	memset(&nami_disp_caps_cur, 0, sizeof(nami_disp_caps_cur));
 	memset(&nami_warm_fb_state, 0, sizeof(nami_warm_fb_state));
 	memset(nami_dpu_slots, 0, sizeof(nami_dpu_slots));
+	memset(nami_surf_mod_slots, 0, sizeof(nami_surf_mod_slots));
 	nami_dpu_gen = 0;
+	nami_surf_mod_gen = 0;
 	sweet_display_off = 0;
 	sweet_ubwc_disp = 0;
 }

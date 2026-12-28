@@ -29,9 +29,58 @@
 /* --- Qualcomm APSS Watchdog (qcom,wdt) --- */
 #define QCOM_WDT_RST            0x04u
 #define QCOM_WDT_EN             0x08u
+#define QCOM_WDT_STS            0x0cu
+#define QCOM_WDT_BARK_TIME      0x10u
+#define QCOM_WDT_BITE_TIME      0x14u
+#define QCOM_WDT_HZ             32765u
 #define QCOM_WDT_PET_S          5
 
 static volatile uint32_t *qcom_wdt_va;
+static uint32_t qcom_wdt_bark_intid;
+static bool qcom_wdt_bark_inited;
+
+static void
+qcom_wdt_bark_isr(__unused void *arg)
+{
+	nami_kpi_irq_set_mask(qcom_wdt_bark_intid, true);
+	volatile uint32_t *wdt = qcom_wdt_va;
+	uint32_t bark_s = wdt ? (wdt[QCOM_WDT_BARK_TIME / 4] / QCOM_WDT_HZ) : 0;
+	uint32_t bite_s = wdt ? (wdt[QCOM_WDT_BITE_TIME / 4] / QCOM_WDT_HZ) : 0;
+	uint32_t sts    = wdt ? wdt[QCOM_WDT_STS / 4] : 0;
+	nami_stall_wdt_bark_irq(qcom_wdt_bark_intid, bark_s, bite_s, sts);
+}
+
+static void
+qcom_wdt_bark_setup(volatile uint32_t *wdt)
+{
+	if (wdt == NULL || qcom_wdt_bark_inited || !nami_stall_wdt_bark_enabled()) {
+		return;
+	}
+	uint32_t en = wdt[QCOM_WDT_EN / 4];
+	uint32_t bark = wdt[QCOM_WDT_BARK_TIME / 4];
+	uint32_t bite = wdt[QCOM_WDT_BITE_TIME / 4];
+	uint32_t nb = 20u * QCOM_WDT_HZ;
+	if (!(en & 1u) || bite <= nb + 2u * QCOM_WDT_HZ) {
+		printf("SWEET STALL: WDT bark not set up (en %#x bark %#x bite %#x)\n", en, bark, bite);
+		return;
+	}
+	if (!nami_soc_irq(NAMI_IRQ_APSS_WDT, &qcom_wdt_bark_intid)) {
+		printf("SWEET STALL: missing apss_wdt board IRQ, WDT bark off\n");
+		return;
+	}
+	if (nami_kpi_irq_attach(qcom_wdt_bark_intid, NAMI_IRQ_LEVEL_HIGH, qcom_wdt_bark_isr, NULL) != 0) {
+		printf("SWEET STALL: WDT bark: SPI %u not attached\n", qcom_wdt_bark_intid);
+		return;
+	}
+	qcom_wdt_bark_inited = true;
+	bool any = (nami_kpi_irq_set_affinity(qcom_wdt_bark_intid, NAMI_IRQ_AFFINITY_ANY) == 0);
+	wdt[QCOM_WDT_BARK_TIME / 4] = nb;   /* BARK_TIME; BITE_TIME untouched */
+	wdt[QCOM_WDT_EN / 4] = en | 2u;     /* bark interrupt on; enable bit kept */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	printf("SWEET STALL: WDT bark at %u s (was %u s, interrupt off), bite %u s unchanged; en %#x -> %#x; SPI %u %s\n",
+	    nb / QCOM_WDT_HZ, bark / QCOM_WDT_HZ, bite / QCOM_WDT_HZ, en, wdt[QCOM_WDT_EN / 4],
+	    qcom_wdt_bark_intid, any ? "routed 1-of-N" : "routed to the pet thread's CPU (no 1-of-N)");
+}
 
 static void
 qcom_wdt_thread(void *arg, wait_result_t wr __unused)
@@ -42,7 +91,7 @@ qcom_wdt_thread(void *arg, wait_result_t wr __unused)
 	for (int t = 0; reboot_s <= 0 || t < reboot_s; t += QCOM_WDT_PET_S) {
 		wdt[QCOM_WDT_RST / 4] = 1;
 		if (t == 0) {
-			sweet_stall_wdt_setup(wdt); /* bark at 20 s -> SWEET STALL dump (bite unchanged) */
+			qcom_wdt_bark_setup(wdt); /* bark at 20 s -> SWEET STALL dump (bite unchanged) */
 		}
 		delay_for_interval((uint32_t)QCOM_WDT_PET_S * 1000u, NSEC_PER_MSEC);
 	}

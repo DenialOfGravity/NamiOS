@@ -51,13 +51,13 @@ sweet_early_init(const boot_args *args)
 	uint64_t width = args->Video.v_width;
 	uint64_t height = args->Video.v_height;
 	uint64_t rowbytes = args->Video.v_rowBytes;
+	uint64_t fb_bytes = rowbytes * height;
 	if (base == 0 || width < EARLY_CELL_W || height < (32u + EARLY_CELL_H) ||
-	    rowbytes < width * 4u || (rowbytes & 3u) != 0) {
+	    rowbytes < width * 4u || (rowbytes & 3u) != 0 || fb_bytes / rowbytes != height) {
 		early_fb = NULL;
 		early_disabled = 1;
 		return;
 	}
-	early_fb = (volatile uint32_t *)(uintptr_t)base;
 	early_width = (unsigned int)width;
 	early_height = (unsigned int)height;
 	early_stride_px = (unsigned int)(rowbytes / 4u);
@@ -66,7 +66,19 @@ sweet_early_init(const boot_args *args)
 	if (early_rows == 0 || early_cols == 0) {
 		early_fb = NULL;
 		early_disabled = 1;
+		return;
 	}
+	/*
+	 * SYS-55: start.s maps the V=P splash FB into L1 slot 0 only when both
+	 * physBase and [base, base + fb_bytes) are strictly below 64 GiB. Keep
+	 * early_fb NULL until sweet_early_relocate() installs a KVA alias.
+	 */
+	if (args->physBase >= (1ULL << 36) ||
+	    base >= (1ULL << 36) || fb_bytes > (1ULL << 36) - base) {
+		early_fb = NULL;
+		return;
+	}
+	early_fb = (volatile uint32_t *)(uintptr_t)base;
 }
 
 static void
@@ -171,10 +183,12 @@ sweet_early_panic(const char *fmt, va_list *args)
 void
 sweet_early_relocate(uint64_t base)
 {
-	if (early_disabled || early_fb == NULL || base == 0) {
+	if (early_disabled || early_rows == 0 || early_cols == 0 || base == 0) {
 		return;
 	}
-	sweet_early_mark(8, "leaving bootstrap TTBR0");
+	if (early_fb != NULL) {
+		sweet_early_mark(8, "leaving bootstrap TTBR0");
+	}
 	early_fb = (volatile uint32_t *)(uintptr_t)base;
 	__asm__ volatile("dsb sy" ::: "memory");
 	sweet_early_mark(9, "kernel framebuffer VA live");

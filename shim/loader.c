@@ -12,6 +12,7 @@
 #include "copy.h"
 #include "fdt.h"
 #include "loader.h"
+#include "loader_plan.h"
 #include "ramlog.h"
 #include "log.h"
 #include "util.h"
@@ -244,12 +245,49 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
 		return "ramdisk overlaps kernel memory";
 
+	/*
+	 * SYS-55: Validate phys_base against live FDT /memory and relocate the
+	 * live DTB BEFORE copying kernel segments if [dtb, dtb + fdt_size)
+	 * overlaps [phys_base, dest_top).
+	 */
+	uintptr_t orig_dtb = dtb;
+	uint32_t fdt_size = fdt_totalsize(dtb, NAMI_FDT_MAX_SIZE);
+	if (fdt_size) {
+		struct fdt_mem_region mem_regions[FDT_MAX_MEM_REGIONS];
+		int nmem = fdt_memory_ranges(dtb, mem_regions, FDT_MAX_MEM_REGIONS);
+		if (!loader_validate_phys_in_dram(p->phys_base, p->mem_size, mem_regions, nmem))
+			return "kernel phys_base outside FDT /memory";
+	}
+
 	uint64_t total_bytes = 0;
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		if (((p->segs[i].vmaddr | p->segs[i].vmsize) & 15) || p->segs[i].file_size > p->segs[i].vmsize)
 			return "bad segment in the payload";
 		total_bytes += p->segs[i].vmsize;
 	}
+
+	if (fdt_size) {
+		uintptr_t est_adt_pa = p->kernel_end + pa_of_va_base;
+		uint64_t est_adt_max = p->adt_size + (4ULL << 20);
+		uint64_t est_fdt_need = ((uint64_t)fdt_size + sizeof(struct nami_fdt_handoff) + PAGE_16K - 1ULL) &
+			~(PAGE_16K - 1ULL);
+		uint64_t est_top = ((est_adt_pa + est_adt_max + PAGE_16K - 1ULL) & ~(PAGE_16K - 1ULL)) +
+			PAGE_16K + est_fdt_need + SHIMLOG_SIZE;
+		uint64_t reloc_pa = 0;
+		int rrc = loader_plan_dtb_reloc(dtb, fdt_size, p->phys_base, p->mem_size, est_top,
+						rd_start, rd_end, &reloc_pa);
+		if (rrc == 1) {
+			copy_wide((uintptr_t)reloc_pa, dtb, fdt_size);
+			log_printf("loader: relocated overlapping dtb %lx -> %lx (%u bytes)\n",
+				   (uint64_t)dtb, reloc_pa, fdt_size);
+			dtb = (uintptr_t)reloc_pa;
+		} else if (rrc < 0) {
+			log_printf("loader: fdt overlaps kernel and no reloc slot (dtb %lx size %u)\n",
+				   (uint64_t)dtb, fdt_size);
+			fdt_size = 0;
+		}
+	}
+
 	uint64_t t0 = ms_now();
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
@@ -280,7 +318,6 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	}
 	uintptr_t ba_pa = (adt_pa + adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t fdt_pa = ba_pa + PAGE_16K;
-	uint32_t fdt_size = fdt_totalsize(dtb, NAMI_FDT_MAX_SIZE);
 	uintptr_t fdt_region = 0;
 	if (fdt_size) {
 		uintptr_t need = (fdt_size + sizeof(struct nami_fdt_handoff) + PAGE_16K - 1) & ~(PAGE_16K - 1);
@@ -313,7 +350,7 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 		fh->version = 1;
 		fh->fdt_size = fdt_size;
 		fh->fdt_pa = fdt_pa;
-		fh->orig_fdt_pa = dtb;
+		fh->orig_fdt_pa = orig_dtb;
 		log_printf("loader: fdt %lx -> %lx (%u bytes) in %lu ms\n",
 			   (uint64_t)dtb, (uint64_t)fdt_pa, fdt_size, ms_now() - tfdt);
 	}

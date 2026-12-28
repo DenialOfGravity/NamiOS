@@ -569,8 +569,17 @@ def _fits(prof: DeviceProfile, image: Path) -> None:
 
 
 def _slot_note(prof: DeviceProfile, log: LogFn) -> None:
-    if prof.ab_backend != "qcom_gpt":
+    if prof.ab_backend not in ("qcom_gpt", "android_misc"):
         log("Note: NamiOS cannot mark a boot slot as working on this phone yet. After several boots the phone may change to the other slot.")
+
+
+def _effective_slot_suffix(st: DeviceStatus, prof: DeviceProfile) -> str:
+    """Return '_a'/'_b' for A/B devices, or '' for A-only phones (ab_backend=='none' or unsuffixed boot partition)."""
+    if st.slot in ("_a", "_b"):
+        return st.slot
+    if prof.ab_backend == "none" or ("boot" in st.partitions and "boot_a" not in st.partitions):
+        return ""
+    return "_a"
 
 
 def _write_image_in_twrp(adb: str, serial_args: list[str], image: Path, part: str, prof: DeviceProfile, log: LogFn, runner: RunnerFn) -> None:
@@ -597,6 +606,9 @@ def _write_image_in_twrp(adb: str, serial_args: list[str], image: Path, part: st
 
 def _reset_slot_in_twrp(adb: str, serial_args: list[str], slot: str, prof: DeviceProfile, log: LogFn, runner: RunnerFn) -> bool:
     """KRN-22 Option A: reset slot tries & clear slot-successful, if this TWRP has bootctl."""
+    if not slot:
+        log("A-only device (no boot slot suffix); skipping TWRP bootctl slot reset.")
+        return False
     slot_num = 1 if slot == "_b" else 0
     bc = runner(
         [
@@ -616,23 +628,30 @@ def _reset_slot_in_twrp(adb: str, serial_args: list[str], slot: str, prof: Devic
     return reset
 
 
-def _ready(st: DeviceStatus, want: str, modes: tuple[str, ...]) -> None:
-    """Refuse unless the right phone is connected in one of these modes, with a known boot slot."""
+def _ready(st: DeviceStatus, want: str, modes: tuple[str, ...], prof: DeviceProfile | None = None) -> None:
+    """Refuse unless the right phone is connected in one of these modes, with a known boot slot (or A-only)."""
     if not st.connected or st.mode not in modes:
         raise InstallerError(f"Connect the phone in {' or '.join({'twrp': 'TWRP', 'fastboot': 'fastboot mode'}[m] for m in modes)}.")
     if not st.matches_device:
         raise InstallerError(f"Expected '{want}', but the connected phone is '{st.product or 'unknown'}'.")
-    if st.slot not in ("_a", "_b"):
+    is_a_only = (
+        prof is not None
+        and st.slot not in ("_a", "_b")
+        and (prof.ab_backend == "none" or ("boot" in st.partitions and "boot_a" not in st.partitions))
+    )
+    if st.slot not in ("_a", "_b") and not is_a_only:
         raise InstallerError("Could not determine the active boot slot.")
 
 
 def read_boot_image(folder: Path, expected_device: Device, log: LogFn = print, runner: RunnerFn = _default_runner) -> Path:
     """Copy the image NamiOS starts from (boot, or on some v4 phones init_boot or vendor_boot), in TWRP. Only reads."""
     want = _codename(expected_device)
+    prof = profile(expected_device)
     st = probe_device(runner=runner, expected_device=want)
-    _ready(st, want, ("twrp",))
+    _ready(st, want, ("twrp",), prof)
     assert st.adb_path
-    part = f"{profile(expected_device).payload_partition}{st.slot}"
+    slot = _effective_slot_suffix(st, prof)
+    part = f"{prof.payload_partition}{slot}"
     log(f"Reading {part} from the phone...")
     r = runner([st.adb_path, "-s", st.serial, "exec-out", f"cat /dev/block/by-name/{part}"], 180)
     vr = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/{part}"], 60)
@@ -654,29 +673,35 @@ def flash_boot_image(boot_img: Path, expected_device: Device, confirmed: bool, b
     prof = profile(expected_device)
     _fits(prof, boot_img)
     st = probe_device(runner=runner, expected_device=prof.codename)
-    _ready(st, prof.codename, ("fastboot", "twrp"))
-    part, backup = f"{prof.payload_partition}{st.slot}", None
+    _ready(st, prof.codename, ("fastboot", "twrp"), prof)
+    slot = _effective_slot_suffix(st, prof)
+    part, backup = f"{prof.payload_partition}{slot}", None
     validate_write_partition(part, prof)
     if st.mode == "twrp":
         assert st.adb_path
         backup = read_boot_image(backup_dir, prof, log=log, runner=runner)
         serial = ["-s", st.serial]
         _write_image_in_twrp(st.adb_path, serial, boot_img, part, prof, log, runner)
-        _reset_slot_in_twrp(st.adb_path, serial, st.slot, prof, log, runner)
+        _reset_slot_in_twrp(st.adb_path, serial, slot, prof, log, runner)
         runner([st.adb_path, *serial, "reboot"], 30)
     else:
         assert st.fastboot_path
         fb = [st.fastboot_path, "-s", st.serial]
         if st.unlocked is False:
             raise InstallerError("The phone's bootloader is locked.")
-        for args in (["flash", part, _winpath_if_exe(st.fastboot_path, boot_img)], [f"--set-active={st.slot[1:]}"], ["reboot"]):
+        fb_steps = [["flash", part, _winpath_if_exe(st.fastboot_path, boot_img)]]
+        if slot:
+            fb_steps.append([f"--set-active={slot[1:]}"])
+        fb_steps.append(["reboot"])
+        for args in fb_steps:
             log(f"fastboot {' '.join(args)}")
             r = runner([*fb, *args], 300)
             if r.returncode != 0:
                 raise InstallerError(f"fastboot {args[0]} failed: {(r.stderr + r.stdout).decode(errors='replace').strip()}")
-        _slot_note(prof, log)
+        if slot:
+            _slot_note(prof, log)
     log("Flashed. Rebooting the phone.")
-    return {"serial": st.serial, "slot": st.slot, "boot_partition": part, "boot_img": str(boot_img), "backup": str(backup) if backup else None}
+    return {"serial": st.serial, "slot": slot, "boot_partition": part, "boot_img": str(boot_img), "backup": str(backup) if backup else None}
 
 
 def flash_device(
@@ -836,7 +861,7 @@ def flash_device(
                 f"Device partition '{partition_name}' ({part_sz // (1024**2)} MiB) is smaller than rootfs ({want_sz // (1024**2)} MiB)."
             )
 
-    slot = st.slot if st.slot in ("_a", "_b") else "_a"
+    slot = _effective_slot_suffix(st, prof)
     boot_part, payload_part = f"boot{slot}", f"{prof.payload_partition}{slot}"
     for part in (boot_part, payload_part):
         validate_write_partition(part, prof)

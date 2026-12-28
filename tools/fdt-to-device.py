@@ -333,14 +333,27 @@ def _detect_cpus(root) -> dict[str, Any]:
     }
 
 
-def _detect_timer_intid(root) -> int:
+def _is_qcom_dtb(root, identity: dict[str, Any]) -> bool:
+    soc = str(identity.get("soc") or "").strip().lower()
+    if soc.startswith(("sm", "sdm", "msm", "apq", "qcm", "qcs", "sc")):
+        return True
+    if any(k in soc for k in ("qcom", "qualcomm", "snapdragon")):
+        return True
+    for n in root.walk():
+        for c in n.strs("compatible"):
+            if c.lower().startswith("qcom,"):
+                return True
+    return False
+
+
+def _detect_timer_intid(root, *, is_qcom: bool = True) -> int:
     for n in root.walk():
         if any("armv8-timer" in c or "armv7-timer" in c for c in n.strs("compatible")):
             irqs = n.cells("interrupts")
             # GIC 3-cell tuples: (type, num, flags) x 4: sec-phys, nonsec-phys, virt, hyp
             if irqs and len(irqs) >= 9 and irqs[6] == 1:
                 return 16 + irqs[7]
-    return 19
+    return 19 if is_qcom else 27
 
 
 def _detect_memory(root) -> dict[str, Any]:
@@ -371,19 +384,21 @@ def _detect_memory(root) -> dict[str, Any]:
         else:
             merged.append((base, size))
 
-    high_phys_base = 0x100000000
-    high_mem_size = 0xF8C00000
+    has_high_mem = False
+    high_phys_base = 0
+    high_mem_size = 0
     for base, size in merged:
         top = base + size
         if top > 0x100000000:
             start = max(base, 0x100000000)
             avail = top - start
             if avail > TOP_STASH_RESERVE + 0x20000000:
+                has_high_mem = True
                 high_phys_base = start
                 high_mem_size = avail - TOP_STASH_RESERVE
                 break
 
-    panic_log_pa = high_phys_base + high_mem_size + PRAM_OFFSET_ABOVE_XNU
+    panic_log_pa = (high_phys_base + high_mem_size + PRAM_OFFSET_ABOVE_XNU) if has_high_mem else 0
 
     splash_pa = 0
     splash_size = 0x2300000
@@ -408,6 +423,7 @@ def _detect_memory(root) -> dict[str, Any]:
 
     return {
         "banks": merged,
+        "has_high_mem": has_high_mem,
         "high_phys_base": high_phys_base,
         "high_mem_size": high_mem_size,
         "panic_log_pa": panic_log_pa,
@@ -416,7 +432,7 @@ def _detect_memory(root) -> dict[str, Any]:
     }
 
 
-def _detect_kexts(root, identity: dict[str, Any], hints: dict[str, Any]) -> tuple[list[str], list[str]]:
+def _detect_kexts(root, identity: dict[str, Any], hints: dict[str, Any], *, is_qcom: bool = True) -> tuple[list[str], list[str]]:
     """Select matching kexts from the central kexts/ registry based on enabled DTB nodes."""
     soc_args = _load_soc_args()
     enabled_compats: set[str] = set()
@@ -436,7 +452,9 @@ def _detect_kexts(root, identity: dict[str, Any], hints: dict[str, Any]) -> tupl
         rx = re.compile(pattern)
         return any(rx.search(nm) for nm in enabled_names)
 
-    selected: list[str] = ["NamiCoreCrypto", "NamiAMFI", "QcomSoC"]
+    selected: list[str] = ["NamiCoreCrypto", "NamiAMFI"]
+    if is_qcom:
+        selected.append("QcomSoC")
     notes: list[str] = []
 
     chip_id = identity.get("gpu_chip_id", 0)
@@ -501,14 +519,15 @@ def generate_device_pack(
     if partition_size:
         ident["partition_size"] = int(partition_size)
 
+    is_qcom = _is_qcom_dtb(root, ident)
     cpu = _detect_cpus(root)
-    vtimer = _detect_timer_intid(root)
+    vtimer = _detect_timer_intid(root, is_qcom=is_qcom)
     mem = _detect_memory(root)
     hints = soc_args.recommend_device_hints(root)
     addr_rows = soc_args.resolve(root)
     irq_rows = soc_args.resolve_irqs(root)
     stream_rows = soc_args.resolve_streams(root)
-    kexts, kext_notes = _detect_kexts(root, ident, hints)
+    kexts, kext_notes = _detect_kexts(root, ident, hints, is_qcom=is_qcom)
 
     disp = hints["display"]
     ios = hints["ios"]
@@ -550,9 +569,14 @@ def generate_device_pack(
         "ipi_sgi = 1",
         "",
         "[memory]",
-        f'high_phys_base = {mem["high_phys_base"]:#x}',
-        f'high_mem_size = {mem["high_mem_size"]:#x}',
-        f'panic_log_pa = {mem["panic_log_pa"]:#x}',
+    ]
+    if mem["has_high_mem"]:
+        lines += [
+            f'high_phys_base = {mem["high_phys_base"]:#x}',
+            f'high_mem_size = {mem["high_mem_size"]:#x}',
+            f'panic_log_pa = {mem["panic_log_pa"]:#x}',
+        ]
+    lines += [
         f'splash_fb_size = {mem["splash_fb_size"]:#x}',
         "",
         "[display]",
@@ -613,19 +637,18 @@ def generate_device_pack(
         '    "serial=1",',
         f'    "cpus={cpu["cpus"]}",',
         '    "keepsyms=1",',
-        '    "rd=ufsroot0",',
+        '    "rd=ufsroot0",' if is_qcom else '    "rd=namiroot0",',
         "]",
         "touchid_cmdline = [" + ('"sweettouchid=1", "sweetdsc=6"' if feat["touchid"] else "") + "]",
         "",
         "[boot.defaults]",
-        'ufsrw = "1"',
+        *(['ufsrw = "1"'] if is_qcom else ['blkdev_rw = "1"']),
         'rootrw = "1"',
         'unentitled_ios_sim_launch = "1"',
         'ignition_level = "1"',
         'launchd_unsecure_cache = "1"',
         'wdt = "-1"',
-        'sweetusb = "2"',
-        'sweetufs = "15"',
+        *(['sweetusb = "2"', 'sweetufs = "15"'] if is_qcom else []),
         'tb24 = "1"',
         'sweetfb_noconsole = "1"',
         "",
@@ -642,7 +665,7 @@ def generate_device_pack(
         "gpu_boot_files = [",
         *(f'    "{f}",' for f in ident["gpu_boot_files"]),
         "]",
-        f'wlan_board_data = "bdwlan-{ident["codename"]}.bin"',
+        f'wlan_board_data = "bdwlan-{ident["codename"]}.bin"' if is_qcom else 'wlan_board_data = ""',
         'modem_rfc = ""',
         "",
         "# FDT-first: ABL's live FDT resolves SoC resources at boot; entries below are verified overrides from the pulled DTB.",

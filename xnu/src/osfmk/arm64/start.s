@@ -318,23 +318,44 @@ LEXT(sweet_secondary_entry)
 	adrp	x1, EXT(LowExceptionVectorBase)@page
 	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
 	msr		VBAR_EL2, x1
-	/* No stage 2, AArch64 EL1, no EL2 interrupt or FP/debug traps. */
-	mov		x1, #(1 << 31)
+	/*
+	 * No stage 2, AArch64 EL1, no EL2 traps on ARMv8.3+ PAC/MTE/SCXT:
+	 * HCR_EL2 = RW(31) | APK(40) | API(41) | EnSCXT(53) | ATA(56).
+	 * ISB immediately so CPTR_EL2/CNTHCTL_EL2 use non-VHE layout if E2H was 1.
+	 */
+	MOV64	x1, 0x0120030080000000
 	msr		HCR_EL2, x1
+	isb
 	msr		VTTBR_EL2, xzr
 	msr		CPTR_EL2, xzr
 	msr		MDCR_EL2, xzr
 	mov		x1, #3
 	msr		CNTHCTL_EL2, x1
 	msr		CNTVOFF_EL2, xzr
-	/* Permit ICC_SRE_EL1 and GIC CPU interface system-register access. */
+	/* Permit ICC_SRE_EL1 and GICv3/v4 system-register access when GIC CPU interface exists. */
+	mrs		x1, ID_AA64PFR0_EL1
+	ubfx	x1, x1, #24, #4
+	cbz		x1, Lsweet_secondary_nogic
 	mrs		x1, ICC_SRE_EL2
 	orr		x1, x1, #1
 	orr		x1, x1, #8
 	msr		ICC_SRE_EL2, x1
-	/* Known Armv8/v9 SCTLR RES1 bits, M/C/I/BTI/MTE off, little endian; FP on, SVE/SME off. */
+	isb
+Lsweet_secondary_nogic:
+	/* Known Armv8/v9 SCTLR RES1 bits, M/C/I/BTI/MTE/EnIA..DB off, little endian; FP on, SVE/SME off. */
 	MOV64	x1, 0x30d00800
 	msr		SCTLR_EL1, x1
+	/* Zero APGAKey when HW generic PAC (GPA/GPI/GPA3) is advertised so PACGA is deterministic. */
+	mrs		x1, ID_AA64ISAR1_EL1
+	tst		x1, #(0xff << 24)
+	b.ne	Lsweet_secondary_zero_apga
+	mrs		x1, S3_0_C0_C6_2
+	tst		x1, #(0xf << 8)
+	b.eq	Lsweet_secondary_no_apga
+Lsweet_secondary_zero_apga:
+	msr		S3_0_C2_C3_0, xzr
+	msr		S3_0_C2_C3_1, xzr
+Lsweet_secondary_no_apga:
 	mov		x1, #(3 << 20)
 	msr		CPACR_EL1, x1
 	isb
@@ -730,9 +751,12 @@ Lkernelcache_base_found:
 	/*
 	 * Splash framebuffer: map all 32MB Device-GRE L2 blocks covering
 	 * [v_baseAddr, v_baseAddr + v_rowBytes * v_height) in the EXISTING V=P
-	 * L2 table (L1 index 0). Handles v_baseAddr == 0, non-32MB-aligned base,
-	 * and framebuffers crossing a 32MB block boundary.
+	 * L2 table ONLY when both phys_base (x23) and the framebuffer live in
+	 * L1 slot 0 (< 64 GiB). High-PA kernels (>= 64 GiB) defer early_fb until
+	 * sweet_early_relocate() so bootstrap L2 entries are never corrupted.
 	 */
+	lsr		x6, x23, #(ARM_TT_L1_SHIFT)
+	cbnz	x6, Lsweet_fb_map_done
 	ldr		x10, [x20, BA_VIDEO_BASE]
 	cbz		x10, Lsweet_fb_map_done
 	ldr		x11, [x20, BA_VIDEO_ROWBYTES]

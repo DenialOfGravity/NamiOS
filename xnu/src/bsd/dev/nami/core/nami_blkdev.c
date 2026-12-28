@@ -344,6 +344,9 @@ nami_blkdev_parse_ab_backend(const char *name)
 	if (strcmp(name, "qcom_gpt") == 0) {
 		return NAMI_AB_BACKEND_QCOM_GPT;
 	}
+	if (strcmp(name, "android_misc") == 0) {
+		return NAMI_AB_BACKEND_ANDROID_MISC;
+	}
 	return NAMI_AB_BACKEND_UNSUPPORTED;
 }
 
@@ -353,6 +356,8 @@ nami_blkdev_ab_backend_name(enum nami_ab_backend backend)
 	switch (backend) {
 	case NAMI_AB_BACKEND_QCOM_GPT:
 		return "qcom_gpt";
+	case NAMI_AB_BACKEND_ANDROID_MISC:
+		return "android_misc";
 	case NAMI_AB_BACKEND_NONE:
 		return "none";
 	default:
@@ -375,7 +380,8 @@ nami_blkdev_eval_auto_mark_for_backend(enum nami_ab_backend ab_backend,
 		memcpy(reason_out, br, n);
 		reason_out[n] = '\0';
 	}
-	if (ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
+	if (ab_backend != NAMI_AB_BACKEND_QCOM_GPT &&
+	    ab_backend != NAMI_AB_BACKEND_ANDROID_MISC) {
 		return NAMI_SLOT_AUTO_UNSUPPORTED_BACKEND;
 	}
 	if (slot_mark_enabled == 0) {
@@ -814,6 +820,289 @@ nami_blkdev_mark_boot_slot_successful(const struct nami_blkdev_ops *ops, void *c
 		return err;
 	}
 	out->wrote_primary = true;
+	return 0;
+}
+
+static void
+misc_set_reason(struct nami_misc_slot_status *st, const char *reason)
+{
+	if (st == NULL || reason == NULL) {
+		return;
+	}
+	size_t n = strlen(reason);
+	if (n >= sizeof(st->err_reason)) {
+		n = sizeof(st->err_reason) - 1u;
+	}
+	memcpy(st->err_reason, reason, n);
+	st->err_reason[n] = '\0';
+}
+
+/*
+ * Locate the unique "misc" GPT partition after verifying Primary GPT header CRC32
+ * and entry-array CRC32. Uses scratch[0..2*bs-1].
+ */
+static int
+misc_find_partition(const struct nami_blkdev_ops *ops, void *ctx,
+    const struct nami_blkdev_info *info, struct nami_misc_slot_status *out,
+    uint8_t *scratch)
+{
+	uint32_t bs = info->block_size;
+	uint8_t *hdr = scratch;
+	uint8_t *blk = scratch + bs;
+
+	int err = ops->read_blocks(ctx, 1u, 1u, hdr);
+	if (err != 0) {
+		misc_set_reason(out, "failed reading primary GPT header");
+		return err;
+	}
+	struct nami_gpt_header_info ph;
+	err = nami_blkdev_parse_gpt_header(hdr, bs, &ph);
+	if (err != 0) {
+		misc_set_reason(out, "invalid primary GPT header");
+		return err;
+	}
+	uint32_t hsz  = blk_le32(hdr + 12u);
+	uint32_t hcrc = blk_le32(hdr + 16u);
+	uint32_t ecrc = blk_le32(hdr + 88u);
+	if (gpt_header_crc32(hdr, hsz) != hcrc) {
+		misc_set_reason(out, "primary GPT header CRC mismatch");
+		return ENXIO;
+	}
+	uint64_t ent_bytes64  = (uint64_t)ph.nent * (uint64_t)ph.esz;
+	uint64_t ent_blocks64 = (ent_bytes64 + bs - 1u) / bs;
+	if (ent_blocks64 == 0 || ent_blocks64 > UINT32_MAX ||
+	    ph.entry_lba + ent_blocks64 > ph.first_usable_lba) {
+		misc_set_reason(out, "invalid primary GPT LBA layout");
+		return ENXIO;
+	}
+
+	uint32_t ents_per_blk = bs / ph.esz;
+	uint32_t crc = 0u;
+	size_t rem_bytes = (size_t)ent_bytes64;
+	uint32_t ent_idx = 0;
+	bool found = false;
+	uint64_t first = 0, last = 0;
+
+	for (uint32_t b = 0; b < (uint32_t)ent_blocks64; b++) {
+		err = ops->read_blocks(ctx, ph.entry_lba + b, 1u, blk);
+		if (err != 0) {
+			misc_set_reason(out, "failed reading GPT entry block");
+			return err;
+		}
+		size_t chunk = MIN(rem_bytes, (size_t)bs);
+		crc = nami_blkdev_crc32(crc, blk, chunk);
+		rem_bytes -= chunk;
+
+		for (uint32_t j = 0; j < ents_per_blk && ent_idx < ph.nent; j++, ent_idx++) {
+			const uint8_t *e = blk + (size_t)j * ph.esz;
+			if (gpt_entry_name_equals(e, "misc")) {
+				if (found) {
+					misc_set_reason(out, "duplicate misc GPT entry");
+					return ENXIO;
+				}
+				found = true;
+				first = blk_le64(e + 32u);
+				last  = blk_le64(e + 40u);
+			}
+		}
+	}
+	if (crc != ecrc) {
+		misc_set_reason(out, "primary GPT entry-array CRC mismatch");
+		return ENXIO;
+	}
+	if (!found) {
+		misc_set_reason(out, "misc partition not found in GPT");
+		return ENOENT;
+	}
+	if (first < ph.first_usable_lba || last < first || last > ph.last_usable_lba) {
+		misc_set_reason(out, "misc partition LBA bounds invalid");
+		return ENXIO;
+	}
+	uint64_t nblocks = last - first + 1u;
+	if (nblocks * (uint64_t)bs < (uint64_t)NAMI_BCB_OFFSET + NAMI_BCB_SIZE) {
+		misc_set_reason(out, "misc partition too small for BCB");
+		return ENXIO;
+	}
+	out->misc_first_lba = first;
+	out->misc_nblocks   = nblocks;
+	out->bcb_lba        = first + ((uint64_t)NAMI_BCB_OFFSET / bs);
+	out->bcb_off        = NAMI_BCB_OFFSET % bs;
+	return 0;
+}
+
+static int
+misc_parse_bcb(const uint8_t *bcb, struct nami_misc_slot_status *out)
+{
+	uint32_t magic = blk_le32(bcb + 4u);
+	uint8_t  ver   = bcb[8u];
+	uint8_t  nbs   = bcb[9u] & 0x07u;
+	uint32_t crc   = blk_le32(bcb + NAMI_BCB_CRC_OFF);
+
+	out->magic   = magic;
+	out->version = ver;
+	out->nb_slot = nbs;
+	out->crc32   = crc;
+	memcpy(out->slot_suffix, bcb, 4u);
+	out->slot_suffix[4] = '\0';
+
+	if (magic != NAMI_BCB_MAGIC) {
+		misc_set_reason(out, "BCB magic mismatch");
+		return ENXIO;
+	}
+	if (ver != NAMI_BCB_VERSION) {
+		misc_set_reason(out, "unsupported BCB version");
+		return ENXIO;
+	}
+	uint32_t calc = nami_blkdev_crc32(0u, bcb, NAMI_BCB_CRC_OFF);
+	if (calc != crc) {
+		misc_set_reason(out, "BCB CRC32 mismatch");
+		return ENXIO;
+	}
+	if (nbs < 2u || nbs > NAMI_BCB_MAX_SLOTS) {
+		misc_set_reason(out, "invalid BCB nb_slot");
+		return ENXIO;
+	}
+	for (uint32_t i = 0; i < nbs; i++) {
+		uint8_t b0 = bcb[NAMI_BCB_SLOT_INFO_OFF + 2u * i];
+		uint8_t b1 = bcb[NAMI_BCB_SLOT_INFO_OFF + 2u * i + 1u];
+		out->slots[i].priority         = b0 & 0x0fu;
+		out->slots[i].tries_remaining  = (b0 >> 4) & 0x07u;
+		out->slots[i].successful_boot  = (b0 & 0x80u) != 0;
+		out->slots[i].verity_corrupted = (b1 & 0x01u) != 0;
+	}
+
+	if (bcb[0] == '_' && bcb[1] >= 'a' && bcb[1] < (char)('a' + nbs) && bcb[2] == '\0') {
+		out->active_slot = (char)bcb[1];
+		out->active_idx  = (uint32_t)(bcb[1] - 'a');
+	} else {
+		misc_set_reason(out, "invalid or unrecognized BCB slot_suffix");
+		return ENOENT;
+	}
+	out->valid = true;
+	return 0;
+}
+
+int
+nami_blkdev_inspect_misc_slots(const struct nami_blkdev_ops *ops, void *ctx,
+    const struct nami_blkdev_info *info, struct nami_misc_slot_status *out,
+    void *scratch, size_t scratch_len)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (ops == NULL || ops->read_blocks == NULL || info == NULL || out == NULL || scratch == NULL) {
+		misc_set_reason(out, "invalid arguments");
+		return EINVAL;
+	}
+	uint32_t bs = info->block_size;
+	if (!nami_blkdev_valid_block_size(bs) || info->max_xfer_bytes < bs ||
+	    scratch_len < (size_t)bs * 2u) {
+		misc_set_reason(out, "invalid block geometry or scratch too small");
+		return EINVAL;
+	}
+	out->block_size = bs;
+
+	uint8_t *sbuf = (uint8_t *)scratch;
+	int err = misc_find_partition(ops, ctx, info, out, sbuf);
+	if (err != 0) {
+		return err;
+	}
+	if (out->bcb_off + NAMI_BCB_SIZE > bs) {
+		misc_set_reason(out, "BCB crosses block boundary");
+		return ENXIO;
+	}
+	err = ops->read_blocks(ctx, out->bcb_lba, 1u, sbuf);
+	if (err != 0) {
+		misc_set_reason(out, "failed reading misc BCB block");
+		return err;
+	}
+	return misc_parse_bcb(sbuf + out->bcb_off, out);
+}
+
+int
+nami_blkdev_mark_misc_slot_successful(const struct nami_blkdev_ops *ops, void *ctx,
+    const struct nami_blkdev_info *info, bool dry_run,
+    struct nami_misc_slot_status *out, void *scratch, size_t scratch_len)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (ops == NULL || ops->read_blocks == NULL || info == NULL || out == NULL || scratch == NULL) {
+		misc_set_reason(out, "invalid arguments");
+		return EINVAL;
+	}
+	uint32_t bs = info->block_size;
+	if (!nami_blkdev_valid_block_size(bs) || info->max_xfer_bytes < bs ||
+	    scratch_len < (size_t)bs * 3u) {
+		misc_set_reason(out, "invalid block geometry or scratch too small");
+		return EINVAL;
+	}
+
+	int err = nami_blkdev_inspect_misc_slots(ops, ctx, info, out, scratch, scratch_len);
+	if (err != 0) {
+		return err;
+	}
+	out->dry_run = dry_run;
+
+	const struct nami_misc_slot_info *act = &out->slots[out->active_idx];
+	if (act->priority == 0) {
+		misc_set_reason(out, "active BCB slot has priority 0 (unbootable)");
+		return EPERM;
+	}
+	if (act->verity_corrupted) {
+		misc_set_reason(out, "active BCB slot has verity_corrupted set");
+		return EPERM;
+	}
+	if (act->successful_boot) {
+		out->already_marked = true;
+		out->new_crc32 = out->crc32;
+		return 0;
+	}
+
+	/* scratch[0..bs-1] holds the freshly read misc BCB block from inspect(). */
+	uint8_t *mod_blk = (uint8_t *)scratch + bs;
+	uint8_t *vrf_blk = mod_blk + bs;
+	memcpy(mod_blk, scratch, bs);
+
+	uint8_t *bcb = mod_blk + out->bcb_off;
+	bcb[NAMI_BCB_SLOT_INFO_OFF + 2u * out->active_idx] |= 0x80u; /* successful_boot = 1 */
+	uint32_t new_crc = nami_blkdev_crc32(0u, bcb, NAMI_BCB_CRC_OFF);
+	blk_put_le32(bcb + NAMI_BCB_CRC_OFF, new_crc);
+	out->new_crc32 = new_crc;
+	out->slots[out->active_idx].successful_boot = true;
+
+	if (dry_run) {
+		return 0;
+	}
+	if (ops->write_gpt_block == NULL) {
+		misc_set_reason(out, "backend does not support narrow metadata block writes");
+		return ENOTSUP;
+	}
+
+	err = ops->write_gpt_block(ctx, out->bcb_lba, mod_blk, bs);
+	if (err != 0) {
+		misc_set_reason(out, "failed writing misc BCB block");
+		return err;
+	}
+	if (ops->flush != NULL) {
+		err = ops->flush(ctx);
+		if (err != 0) {
+			misc_set_reason(out, "failed flushing misc BCB block");
+			return err;
+		}
+	}
+	err = ops->read_blocks(ctx, out->bcb_lba, 1u, vrf_blk);
+	if (err != 0 || memcmp(vrf_blk, mod_blk, bs) != 0) {
+		misc_set_reason(out, "misc BCB block read-back mismatch");
+		return err != 0 ? err : EIO;
+	}
+	const uint8_t *vbcb = vrf_blk + out->bcb_off;
+	if (blk_le32(vbcb + 4u) != NAMI_BCB_MAGIC ||
+	    nami_blkdev_crc32(0u, vbcb, NAMI_BCB_CRC_OFF) != new_crc) {
+		misc_set_reason(out, "misc BCB verification failed after write");
+		return EIO;
+	}
+	out->wrote_bcb = true;
 	return 0;
 }
 
@@ -1409,6 +1698,68 @@ nami_blkdev_query_fdt_bootreason(char *reason_out, size_t reason_cap)
 }
 
 static int
+nami_blkdev_run_misc_op(bool do_mark, bool dry_run, struct nami_misc_slot_status *st_out)
+{
+	if (nb_ab_backend != NAMI_AB_BACKEND_ANDROID_MISC) {
+		memset(st_out, 0, sizeof(*st_out));
+		misc_set_reason(st_out, "ab_backend not android_misc");
+		return ENOTSUP;
+	}
+	if (!nb.ready || nb.ops == NULL) {
+		memset(st_out, 0, sizeof(*st_out));
+		misc_set_reason(st_out, "block device not ready");
+		return ENXIO;
+	}
+	size_t scratch_sz = (size_t)nb.info.block_size * 3u;
+	uint8_t *scratch = kalloc_data(scratch_sz, Z_WAITOK);
+	if (scratch == NULL) {
+		memset(st_out, 0, sizeof(*st_out));
+		misc_set_reason(st_out, "out of memory");
+		return ENOMEM;
+	}
+	lck_mtx_lock(&nami_blkdev_lock);
+	int err;
+	if (do_mark) {
+		err = nami_blkdev_mark_misc_slot_successful(nb.ops, nb.ctx, &nb.info, dry_run,
+		    st_out, scratch, scratch_sz);
+	} else {
+		err = nami_blkdev_inspect_misc_slots(nb.ops, nb.ctx, &nb.info,
+		    st_out, scratch, scratch_sz);
+	}
+	lck_mtx_unlock(&nami_blkdev_lock);
+	kfree_data(scratch, scratch_sz);
+	return err;
+}
+
+static void
+nami_blkdev_format_misc_info(char *buf, size_t cap, const struct nami_misc_slot_status *st,
+    int inspect_err, const char *bootreason, bool is_ram_boot)
+{
+	snprintf(buf, cap,
+	    "ab_backend=%s mark=%d delay=%us auto=%s err=%d(%s) lun=%u bs=%u misc_lba=0x%llx "
+	    "bcb_lba=0x%llx+%u magic=0x%08x ver=%u nb=%u crc=0x%08x suffix=%s active=%c "
+	    "slot_a=(p%u,t%u,s%u,v%u) slot_b=(p%u,t%u,s%u,v%u) "
+	    "bootreason=%s ram_boot=%d frames=%llu",
+	    nb_ab_backend_raw[0] ? nb_ab_backend_raw : "android_misc",
+	    nami_storage_slot_mark, nami_storage_slot_mark_delay_s, nami_slot_auto_state,
+	    inspect_err,
+	    st->err_reason[0] ? st->err_reason : "ok",
+	    nb.info.lun, st->block_size,
+	    (unsigned long long)st->misc_first_lba,
+	    (unsigned long long)st->bcb_lba, st->bcb_off,
+	    st->magic, st->version, st->nb_slot, st->crc32,
+	    st->slot_suffix[0] ? st->slot_suffix : "?",
+	    st->active_slot ? st->active_slot : '?',
+	    st->slots[0].priority, st->slots[0].tries_remaining,
+	    st->slots[0].successful_boot ? 1u : 0u, st->slots[0].verity_corrupted ? 1u : 0u,
+	    st->slots[1].priority, st->slots[1].tries_remaining,
+	    st->slots[1].successful_boot ? 1u : 0u, st->slots[1].verity_corrupted ? 1u : 0u,
+	    (bootreason != NULL && bootreason[0] != '\0') ? bootreason : "unknown",
+	    is_ram_boot ? 1 : 0,
+	    (unsigned long long)nami_display_frame_count());
+}
+
+static int
 nami_blkdev_run_slot_op(bool do_mark, bool dry_run, struct nami_gpt_slot_status *st_out)
 {
 	if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
@@ -1493,12 +1844,18 @@ static int
 sysctl_nami_storage_slot_info SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	struct nami_gpt_slot_status st;
-	int err = nami_blkdev_run_slot_op(false, true, &st);
 	char reason[48];
 	bool is_ram = nami_blkdev_query_fdt_bootreason(reason, sizeof(reason));
 	char s[512];
-	nami_blkdev_format_slot_info(s, sizeof(s), &st, err, reason, is_ram);
+	if (nb_ab_backend == NAMI_AB_BACKEND_ANDROID_MISC) {
+		struct nami_misc_slot_status mst;
+		int err = nami_blkdev_run_misc_op(false, true, &mst);
+		nami_blkdev_format_misc_info(s, sizeof(s), &mst, err, reason, is_ram);
+	} else {
+		struct nami_gpt_slot_status st;
+		int err = nami_blkdev_run_slot_op(false, true, &st);
+		nami_blkdev_format_slot_info(s, sizeof(s), &st, err, reason, is_ram);
+	}
 	return SYSCTL_OUT(req, s, strlen(s) + 1u);
 }
 SYSCTL_PROC(_nami_storage, OID_AUTO, slot_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -1521,7 +1878,8 @@ sysctl_nami_storage_slot_mark_now SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	bool dry_run = (value == 2);
-	if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
+	if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT &&
+	    nb_ab_backend != NAMI_AB_BACKEND_ANDROID_MISC) {
 		printf("NAMI GPT: refusing slot_mark_now=%d: board ab_backend=\"%s\" unsupported/disabled\n",
 		    value, nb_ab_backend_raw[0] ? nb_ab_backend_raw : "none");
 		return ENOTSUP;
@@ -1529,6 +1887,22 @@ sysctl_nami_storage_slot_mark_now SYSCTL_HANDLER_ARGS
 	if (!dry_run && nami_storage_slot_mark == 0) {
 		printf("NAMI GPT: refusing slot_mark_now=1 while nami.storage.slot_mark=0\n");
 		return EPERM;
+	}
+	if (nb_ab_backend == NAMI_AB_BACKEND_ANDROID_MISC) {
+		struct nami_misc_slot_status mst;
+		int err = nami_blkdev_run_misc_op(true, dry_run, &mst);
+		if (err == 0) {
+			printf("NAMI BCB: %s slot _%c: crc 0x%08x -> 0x%08x (already=%d wrote=%d)\n",
+			    dry_run ? "dry-run" : "marked",
+			    mst.active_slot ? mst.active_slot : '?',
+			    mst.crc32, mst.new_crc32,
+			    mst.already_marked ? 1 : 0, mst.wrote_bcb ? 1 : 0);
+		} else {
+			printf("NAMI BCB: %s FAILED (err=%d: %s)\n",
+			    dry_run ? "dry-run" : "mark", err,
+			    mst.err_reason[0] ? mst.err_reason : "unknown");
+		}
+		return err;
 	}
 	struct nami_gpt_slot_status st;
 	int err = nami_blkdev_run_slot_op(true, dry_run, &st);
@@ -1644,6 +2018,25 @@ nami_blk_slot_auto_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 
 	/* Phase 3: one-shot mark active boot slot successful. */
+	if (nb_ab_backend == NAMI_AB_BACKEND_ANDROID_MISC) {
+		struct nami_misc_slot_status mst;
+		int err = nami_blkdev_run_misc_op(true, false, &mst);
+		if (err == 0) {
+			snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+			    mst.already_marked ? "done:already-marked(slot_%c)" : "done:marked(slot_%c)",
+			    mst.active_slot ? mst.active_slot : '?');
+			printf("NAMI BCB: auto-marked slot _%c: crc 0x%08x -> 0x%08x (already=%d wrote=%d)\n",
+			    mst.active_slot ? mst.active_slot : '?',
+			    mst.crc32, mst.new_crc32,
+			    mst.already_marked ? 1 : 0, mst.wrote_bcb ? 1 : 0);
+		} else {
+			snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+			    "failed:err=%d", err);
+			printf("NAMI BCB: auto-mark FAILED (err=%d: %s)\n",
+			    err, mst.err_reason[0] ? mst.err_reason : "unknown");
+		}
+		return;
+	}
 	struct nami_gpt_slot_status st;
 	int err = nami_blkdev_run_slot_op(true, false, &st);
 	if (err == 0) {
@@ -2601,11 +2994,25 @@ nami_blkdev_attach_root(const char *rd_name)
 			    delay_arg >= 5u && delay_arg <= 600u) {
 				nami_storage_slot_mark_delay_s = delay_arg;
 			}
-			if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
+			if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT &&
+			    nb_ab_backend != NAMI_AB_BACKEND_ANDROID_MISC) {
 				snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
 				    "skipped:ab-backend(%s)", nb_ab_backend_raw);
 				printf("NAMI GPT: A/B slot backend \"%s\" unsupported/disabled on this board; "
 				    "slot inspection and marking disabled\n", nb_ab_backend_raw);
+			} else if (nb_ab_backend == NAMI_AB_BACKEND_ANDROID_MISC) {
+				struct nami_misc_slot_status mst;
+				int serr = nami_blkdev_run_misc_op(false, true, &mst);
+				char reason[48];
+				bool is_ram = nami_blkdev_query_fdt_bootreason(reason, sizeof(reason));
+				char info_line[512];
+				nami_blkdev_format_misc_info(info_line, sizeof(info_line), &mst, serr, reason, is_ram);
+				printf("NAMI BCB: %s\n", info_line);
+
+				thread_t slot_th;
+				if (kernel_thread_start(nami_blk_slot_auto_thread, NULL, &slot_th) == KERN_SUCCESS) {
+					thread_deallocate(slot_th);
+				}
 			} else {
 				struct nami_gpt_slot_status st;
 				int serr = nami_blkdev_run_slot_op(false, true, &st);

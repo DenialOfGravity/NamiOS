@@ -16,6 +16,8 @@ _SweetABPDeliver
 _SweetABPPublish
 _SweetBTNubStart
 _SweetNFCPublish
+_nami_display_compute_mod_layout
+_nami_fuelgauge_register
 _nami_gpio_config
 _nami_gpio_ctrl_config
 _nami_gpio_ctrl_get_info
@@ -120,6 +122,9 @@ _nami_spi_open_by_fdt_pa
 _nami_spi_ready
 _nami_spi_register
 _nami_spi_xfer
+_nami_stall_wdt_bark_enabled
+_nami_stall_wdt_bark_irq
+_nami_surface_mod_register
 _nami_vreg_disable
 _nami_vreg_enable
 _nami_vreg_register
@@ -232,7 +237,6 @@ _sweet_stall_beat
 _sweet_stall_hb
 _sweet_stall_idle
 _sweet_stall_start
-_sweet_stall_wdt_setup
 _sweet_syssleep_alarm_rel_get
 _sweet_syssleep_clear_alarm
 _sweet_syssleep_last_wake

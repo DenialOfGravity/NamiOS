@@ -99,10 +99,19 @@ esac
 
 SLOT="$(getprop ro.boot.slot_suffix)"
 case "$SLOT" in
-    _a|_b) ;;
-    *) SLOT="_a" ;;
+    _a|_b)
+        BOOT_DEV="/dev/block/by-name/boot${SLOT}"
+        ;;
+    *)
+        if [ -e "/dev/block/by-name/boot" ] && [ ! -e "/dev/block/by-name/boot_a" ]; then
+            SLOT=""
+            BOOT_DEV="/dev/block/by-name/boot"
+        else
+            SLOT="_a"
+            BOOT_DEV="/dev/block/by-name/boot_a"
+        fi
+        ;;
 esac
-BOOT_DEV="/dev/block/by-name/boot${SLOT}"
 [ -e "$BOOT_DEV" ] || abort "Active boot partition $BOOT_DEV not found."
 
 # 3. Check target partition capacity
@@ -207,16 +216,20 @@ sync
 
 # 8. KRN-22 Option A: reset slot retry count & clear slot-successful via IBootControl HAL
 #    so a newly installed build starts with full tries and earns its mark on a healthy boot.
-SLOT_NUM=0
-[ "$SLOT" = "_b" ] && SLOT_NUM=1
-if command -v bootctl >/dev/null 2>&1; then
-    if bootctl set-active-boot-slot "$SLOT_NUM" >/dev/null 2>&1; then
-        ui_print "- Reset active slot $SLOT (slot $SLOT_NUM) retry count via bootctl."
+if [ -n "$SLOT" ]; then
+    SLOT_NUM=0
+    [ "$SLOT" = "_b" ] && SLOT_NUM=1
+    if command -v bootctl >/dev/null 2>&1; then
+        if bootctl set-active-boot-slot "$SLOT_NUM" >/dev/null 2>&1; then
+            ui_print "- Reset active slot $SLOT (slot $SLOT_NUM) retry count via bootctl."
+        else
+            ui_print "- Note: bootctl set-active-boot-slot $SLOT_NUM returned non-zero (continuing)."
+        fi
     else
-        ui_print "- Note: bootctl set-active-boot-slot $SLOT_NUM returned non-zero (continuing)."
+        ui_print "- Note: bootctl not present in recovery; slot retry count unchanged."
     fi
 else
-    ui_print "- Note: bootctl not present in recovery; slot retry count unchanged."
+    ui_print "- A-only device (no slot suffix); skipping bootctl slot reset."
 fi
 
 rm -rf "$TMPDIR"

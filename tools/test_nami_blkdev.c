@@ -1082,15 +1082,17 @@ test_krn22_gpt_slot_mark_and_powercut(void)
 	assert(strcmp(reason, "reboot") == 0);
 
 	/*
-	 * 7. SYS-52: device.toml [storage].ab_backend gating (fail-closed for none / unknown backends).
+	 * 7. SYS-52 / SYS-55: device.toml [storage].ab_backend gating (qcom_gpt, android_misc, fail-closed none).
 	 */
 	assert(nami_blkdev_parse_ab_backend("qcom_gpt") == NAMI_AB_BACKEND_QCOM_GPT);
+	assert(nami_blkdev_parse_ab_backend("android_misc") == NAMI_AB_BACKEND_ANDROID_MISC);
 	assert(nami_blkdev_parse_ab_backend("none") == NAMI_AB_BACKEND_NONE);
 	assert(nami_blkdev_parse_ab_backend("") == NAMI_AB_BACKEND_NONE);
 	assert(nami_blkdev_parse_ab_backend(NULL) == NAMI_AB_BACKEND_NONE);
 	assert(nami_blkdev_parse_ab_backend("aosp_misc") == NAMI_AB_BACKEND_UNSUPPORTED);
 	assert(nami_blkdev_parse_ab_backend("emmc_misc") == NAMI_AB_BACKEND_UNSUPPORTED);
 	assert(strcmp(nami_blkdev_ab_backend_name(NAMI_AB_BACKEND_QCOM_GPT), "qcom_gpt") == 0);
+	assert(strcmp(nami_blkdev_ab_backend_name(NAMI_AB_BACKEND_ANDROID_MISC), "android_misc") == 0);
 	assert(strcmp(nami_blkdev_ab_backend_name(NAMI_AB_BACKEND_NONE), "none") == 0);
 	assert(strcmp(nami_blkdev_ab_backend_name(NAMI_AB_BACKEND_UNSUPPORTED), "unsupported") == 0);
 
@@ -1102,8 +1104,218 @@ test_krn22_gpt_slot_mark_and_powercut(void)
 	    ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_ARM);
 	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_QCOM_GPT, 1, true, true,
 	    ba_ram_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_RAM_BOOT);
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_ANDROID_MISC, 1, true, true,
+	    ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_ARM);
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_ANDROID_MISC, 1, true, true,
+	    ba_ram_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_RAM_BOOT);
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_ANDROID_MISC, 0, true, true,
+	    ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_DISABLED);
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_ANDROID_MISC, 1, true, false,
+	    ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_READONLY);
 
 	printf("  [PASS] KRN-22 GPT slot inspect/mark, ABL quirk, power-cut atomicity & ab_backend gating\n");
+}
+
+static void
+build_bcb(uint8_t *bcb, const char *suffix, uint32_t magic, uint8_t ver, uint8_t nb_slot,
+    uint8_t a_prio, uint8_t a_tries, bool a_succ, bool a_verity,
+    uint8_t b_prio, uint8_t b_tries, bool b_succ, bool b_verity, bool corrupt_crc)
+{
+	memset(bcb, 0, NAMI_BCB_SIZE);
+	if (suffix != NULL) {
+		size_t n = strlen(suffix);
+		if (n > 4u) {
+			n = 4u;
+		}
+		memcpy(bcb, suffix, n);
+	}
+	put_le32(bcb + 4u, magic);
+	bcb[8u] = ver;
+	bcb[9u] = nb_slot & 0x07u;
+	bcb[NAMI_BCB_SLOT_INFO_OFF + 0u] = (uint8_t)((a_prio & 0x0fu) | ((a_tries & 0x07u) << 4) | (a_succ ? 0x80u : 0u));
+	bcb[NAMI_BCB_SLOT_INFO_OFF + 1u] = a_verity ? 1u : 0u;
+	bcb[NAMI_BCB_SLOT_INFO_OFF + 2u] = (uint8_t)((b_prio & 0x0fu) | ((b_tries & 0x07u) << 4) | (b_succ ? 0x80u : 0u));
+	bcb[NAMI_BCB_SLOT_INFO_OFF + 3u] = b_verity ? 1u : 0u;
+	uint32_t crc = nami_blkdev_crc32(0u, bcb, NAMI_BCB_CRC_OFF);
+	if (corrupt_crc) {
+		crc ^= 0xdeadbeefu;
+	}
+	put_le32(bcb + NAMI_BCB_CRC_OFF, crc);
+}
+
+static void
+build_misc_gpt_disk(struct mock_disk *d, bool include_misc, uint64_t misc_first, uint64_t misc_last)
+{
+	uint32_t bs = d->block_size;
+	uint32_t nent = 32u;
+	uint32_t esz = 128u;
+	uint32_t ent_bytes = nent * esz;
+	uint32_t ent_blocks = (ent_bytes + bs - 1u) / bs;
+	uint64_t pri_ent_lba = 2u;
+	uint64_t first_usable = pri_ent_lba + ent_blocks;
+	uint64_t last_usable = d->total_blocks - 1u - ent_blocks - 1u;
+
+	memset(d->data + 1u * bs, 0, (1u + ent_blocks) * bs);
+	uint8_t *ents = d->data + pri_ent_lba * bs;
+	uint32_t idx = 0;
+	if (include_misc) {
+		write_gpt_entry(d, pri_ent_lba, idx, esz, "misc", misc_first, misc_last, false);
+		idx++;
+	}
+	write_gpt_entry(d, pri_ent_lba, idx, esz, "userdata", 60u, 200u, false);
+
+	uint32_t ent_crc = nami_blkdev_crc32(0u, ents, ent_bytes);
+	uint8_t *pri = d->data + 1u * bs;
+	memcpy(pri, "EFI PART", 8u);
+	put_le32(pri + 8u, 0x00010000u);
+	put_le32(pri + 12u, 92u);
+	put_le64(pri + 24u, 1u);
+	put_le64(pri + 32u, d->total_blocks - 1u);
+	put_le64(pri + 40u, first_usable);
+	put_le64(pri + 48u, last_usable);
+	put_le64(pri + 72u, pri_ent_lba);
+	put_le32(pri + 80u, nent);
+	put_le32(pri + 84u, esz);
+	put_le32(pri + 88u, ent_crc);
+	put_le32(pri + 16u, 0u);
+	put_le32(pri + 16u, nami_blkdev_crc32(0u, pri, 92u));
+}
+
+static void
+test_sys55_android_misc_bcb_for_bs(uint32_t bs)
+{
+	const uint64_t total_blocks = 256u;
+	struct mock_disk d;
+	memset(&d, 0, sizeof(d));
+	d.block_size = bs;
+	d.max_xfer_bytes = bs * 16u;
+	d.total_blocks = total_blocks;
+	d.data = (uint8_t *)calloc((size_t)total_blocks, bs);
+	assert(d.data != NULL);
+
+	const uint64_t misc_first = 40u;
+	const uint64_t misc_last  = 55u; /* 16 blocks (>= 8 KiB even at 512 B) */
+	build_misc_gpt_disk(&d, true, misc_first, misc_last);
+
+	uint64_t bcb_lba = misc_first + (NAMI_BCB_OFFSET / bs);
+	uint32_t bcb_off = NAMI_BCB_OFFSET % bs;
+	uint8_t *bcb_ptr = d.data + bcb_lba * bs + bcb_off;
+
+	/* Put canary bytes around BCB to confirm untouched bytes stay intact. */
+	d.data[bcb_lba * bs] = 0x5au;
+	d.data[(bcb_lba + 1u) * bs - 1u] = 0xa5u;
+
+	build_bcb(bcb_ptr, "_a", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u,
+	    15u, 6u, false, false,
+	    14u, 7u, true,  false, false);
+
+	struct nami_blkdev_info info = {
+		.block_size = bs,
+		.max_xfer_bytes = d.max_xfer_bytes,
+		.total_blocks = total_blocks,
+	};
+	uint8_t *scratch = (uint8_t *)calloc(3u, bs);
+	assert(scratch != NULL);
+
+	/* 1. Read-only inspect succeeds with 0 writes. */
+	struct nami_misc_slot_status st;
+	int err = nami_blkdev_inspect_misc_slots(&mock_ops, &d, &info, &st, scratch, (size_t)bs * 3u);
+	assert(err == 0);
+	assert(st.valid);
+	assert(st.misc_first_lba == misc_first);
+	assert(st.bcb_lba == bcb_lba);
+	assert(st.bcb_off == bcb_off);
+	assert(st.active_slot == 'a' && st.active_idx == 0u);
+	assert(st.slots[0].priority == 15u && st.slots[0].tries_remaining == 6u && !st.slots[0].successful_boot);
+	assert(st.slots[1].priority == 14u && st.slots[1].tries_remaining == 7u && st.slots[1].successful_boot);
+	assert(d.gpt_write_calls == 0 && d.write_calls == 0);
+
+	/* 2. Dry-run computes new CRC32 and performs 0 writes. */
+	err = nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, true, &st, scratch, (size_t)bs * 3u);
+	assert(err == 0);
+	assert(st.dry_run && !st.wrote_bcb && !st.already_marked);
+	assert(st.new_crc32 != st.crc32);
+	assert(d.gpt_write_calls == 0 && d.write_calls == 0);
+
+	/* 3. NULL write_gpt_block fails closed with ENOTSUP and 0 writes. */
+	{
+		struct nami_blkdev_ops ro_ops = mock_ops;
+		ro_ops.write_gpt_block = NULL;
+		err = nami_blkdev_mark_misc_slot_successful(&ro_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u);
+		assert(err == ENOTSUP);
+		assert(d.gpt_write_calls == 0 && d.write_calls == 0);
+	}
+
+	/* 4. Live mark writes single misc BCB block, flushes, verifies read-back, preserves surrounding bytes. */
+	err = nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u);
+	assert(err == 0);
+	assert(st.wrote_bcb && !st.already_marked);
+	assert(d.gpt_write_calls == 1u && d.write_calls == 0u);
+	assert(d.flush_calls >= 1u);
+	if (bcb_off > 0) {
+		assert(d.data[bcb_lba * bs] == 0x5au);
+	}
+	assert(d.data[(bcb_lba + 1u) * bs - 1u] == 0xa5u);
+
+	/* 5. Re-inspect confirms slot _a is now marked successful and CRC32 is valid. */
+	err = nami_blkdev_inspect_misc_slots(&mock_ops, &d, &info, &st, scratch, (size_t)bs * 3u);
+	assert(err == 0 && st.valid && st.slots[0].successful_boot);
+	assert(st.slots[0].priority == 15u && st.slots[0].tries_remaining == 6u);
+	assert(st.slots[1].priority == 14u && st.slots[1].tries_remaining == 7u && st.slots[1].successful_boot);
+
+	/* 6. Idempotent re-mark does 0 writes. */
+	uint32_t prev_writes = d.gpt_write_calls;
+	err = nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u);
+	assert(err == 0 && st.already_marked && !st.wrote_bcb);
+	assert(d.gpt_write_calls == prev_writes);
+
+	/* 7. Slot _b active mark works cleanly. */
+	build_bcb(bcb_ptr, "_b", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u,
+	    14u, 7u, true,  false,
+	    15u, 5u, false, false, false);
+	err = nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u);
+	assert(err == 0 && st.active_slot == 'b' && st.wrote_bcb);
+	err = nami_blkdev_inspect_misc_slots(&mock_ops, &d, &info, &st, scratch, (size_t)bs * 3u);
+	assert(err == 0 && st.slots[1].successful_boot && st.slots[1].priority == 15u);
+
+	/* 8. Negative safety checks: ZERO writes on CRC mismatch, magic mismatch, bad version, unbootable, verity_corrupted. */
+	prev_writes = d.gpt_write_calls;
+
+	build_bcb(bcb_ptr, "_a", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u, 15u, 6u, false, false, 14u, 7u, true, false, true);
+	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENXIO);
+
+	build_bcb(bcb_ptr, "_a", 0x12345678u, NAMI_BCB_VERSION, 2u, 15u, 6u, false, false, 14u, 7u, true, false, false);
+	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENXIO);
+
+	build_bcb(bcb_ptr, "_a", NAMI_BCB_MAGIC, 2u, 2u, 15u, 6u, false, false, 14u, 7u, true, false, false);
+	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENXIO);
+
+	build_bcb(bcb_ptr, "_a", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u, 0u, 6u, false, false, 14u, 7u, true, false, false);
+	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == EPERM);
+
+	build_bcb(bcb_ptr, "_a", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u, 15u, 6u, false, true, 14u, 7u, true, false, false);
+	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == EPERM);
+
+	build_bcb(bcb_ptr, "bad", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u, 15u, 6u, false, false, 14u, 7u, true, false, false);
+	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENOENT);
+
+	assert(d.gpt_write_calls == prev_writes);
+
+	/* 9. Missing "misc" partition returns ENOENT and performs 0 writes. */
+	build_misc_gpt_disk(&d, false, misc_first, misc_last);
+	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENOENT);
+	assert(d.gpt_write_calls == prev_writes);
+
+	free(scratch);
+	free(d.data);
+}
+
+static void
+test_sys55_android_misc_bcb(void)
+{
+	test_sys55_android_misc_bcb_for_bs(4096u);
+	test_sys55_android_misc_bcb_for_bs(512u);
+	printf("  [PASS] SYS-55 android_misc AOSP BCB inspect/mark/reject (4 KiB + 512 B blocks)\n");
 }
 
 int
@@ -1116,6 +1328,7 @@ main(void)
 	test_write_guard_safety();
 	test_framing_rmw_and_canaries();
 	test_krn22_gpt_slot_mark_and_powercut();
+	test_sys55_android_misc_bcb();
 	printf("ALL nami_blkdev HOST UNIT TESTS PASSED.\n");
 	return 0;
 }

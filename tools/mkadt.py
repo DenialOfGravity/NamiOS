@@ -1231,17 +1231,32 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     ]
     cpu_reg_64 = any(m > 0xffffffff for m in resolved_mpidrs)
     raw_cpu_compat = dev_tbl.get('cpu_compatible') if not qemu else None
+    soc_name = str(dev_tbl.get('soc') or '').strip().lower()
+    use_sm7250_cpu_defaults = (not qemu) and is_qcom and (not declarative or soc_name == 'sm7250')
     if isinstance(raw_cpu_compat, str) and raw_cpu_compat.strip():
         cpu_compat_list = [raw_cpu_compat.strip(), 'ARM,v8']
     elif isinstance(raw_cpu_compat, (list, tuple)) and raw_cpu_compat:
         cpu_compat_list = [str(x).strip() for x in raw_cpu_compat if str(x).strip()]
         if 'ARM,v8' not in cpu_compat_list:
             cpu_compat_list.append('ARM,v8')
-    elif is_qcom or qemu:
+    elif use_sm7250_cpu_defaults:
         cpu_compat_list = ['qcom,kryo470', 'qcom,kryo485', 'ARM,v8']
     else:
         cpu_compat_list = ['arm,armv8', 'ARM,v8']
     cpu_compat_bytes = b''.join(cstr(s) for s in cpu_compat_list)
+
+    raw_cpu_clocks = dev_tbl.get('cpu_clock_hz') if not qemu else None
+    if isinstance(raw_cpu_clocks, (list, tuple)):
+        if len(raw_cpu_clocks) != ncpus:
+            raise ValueError(f'[device].cpu_clock_hz length must equal cpus ({ncpus})')
+        cpu_clocks = [int(x) for x in raw_cpu_clocks]
+    elif raw_cpu_clocks is not None:
+        cpu_clocks = [int(raw_cpu_clocks)] * ncpus
+    elif use_sm7250_cpu_defaults:
+        # redfin/SM7250 cpufreq-hw top rows (0962): silver 1804.8, gold 2208, prime 2400 MHz
+        cpu_clocks = [2400000000 if c == 7 else 2208000000 if c == 6 else 1804800000 for c in range(ncpus)]
+    else:
+        cpu_clocks = [2000000000] * ncpus
 
     cpu_nodes = []
     for core in range(ncpus):
@@ -1261,8 +1276,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
             ('l3-cache-id', u32(0)),     # shared L3
             ('state', cstr('running' if core == 0 else 'stopped')),
             ('timebase-frequency', u32(timebase)),
-            # redfin cpufreq-hw top rows (0962): silver 1804.8, gold 2208, prime 2400 MHz
-            ('clock-frequency', u32(2400000000 if core == 7 else 2208000000 if core == 6 else 1804800000)),
+            ('clock-frequency', u32(cpu_clocks[core])),
             ('bus-frequency', u32(100000000)),
             ('memory-frequency', u32(1866000000)),
             ('peripheral-frequency', u32(timebase)),
@@ -1293,7 +1307,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
             ('reg', u64(QEMU_PL011 - soc_base, QEMU_PL011_SIZE)),
         ]))
     wlan_compat = str(dev_tbl.get('wlan_compatible') or feat_tbl.get('wlan_compatible') or (
-        'flame,wcn3990' if (is_qcom or qemu or not declarative) else 'nami,wlan'
+        'flame,wcn3990' if ((not qemu) and (is_qcom or not declarative)) else 'nami,wlan'
     )).strip()
     arm_io_children += [
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu and

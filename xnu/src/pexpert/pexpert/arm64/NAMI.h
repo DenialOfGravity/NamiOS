@@ -41,6 +41,7 @@
 #define __ARM_V8_CRYPTO_EXTENSIONS__ 1
 #define __ARM_PAN_AVAILABLE__     1
 #define __ARM_16K_PG__            1
+#define __ARM_42BIT_PA_SPACE__    1 /* SYS-55: TCR_IPS=42-bit (clamped to PARange on 40-bit CPUs) */
 
 #define HAS_GIC_V3                1
 #define HAS_CONTINUOUS_HWCLOCK    1 /* SM7250 19.2 MHz QTimer ticks across AP sleep */

@@ -609,9 +609,11 @@ class TestSys44HostCLogic(unittest.TestCase):
                 /* 44-bit PARange (4) with 2 TiB -> T0SZ=20 (L1 walk), IPS=4 */
                 assert(mmu_select_tcr_params((1ULL << 20) | 4ULL, 2ULL << 40, &t0sz, &ips, &bits) == 0);
                 assert(t0sz == 20 && ips == 4 && bits == 44);
-                /* 48-bit PARange (5) with 32 TiB -> T0SZ=16 (L1 walk), IPS=5 */
+                /* 48-bit PARange (5) with 32 TiB -> T0SZ=17 (47-bit VA, max 16K L1 walk), IPS=5 */
                 assert(mmu_select_tcr_params((1ULL << 20) | 5ULL, 32ULL << 40, &t0sz, &ips, &bits) == 0);
-                assert(t0sz == 16 && ips == 5 && bits == 48);
+                assert(t0sz == 17 && ips == 5 && bits == 48);
+                /* >128 TiB exceeds 16K L1-rooted walk (T0SZ=16 would require an L0 table) */
+                assert(mmu_select_tcr_params((1ULL << 20) | 5ULL, 200ULL << 40, &t0sz, &ips, &bits) == -3);
 
                 /* 2. ARMv8.6/v9 QARMA3 PAC decode via ID_AA64ISAR2_EL1.{APA3,GPA3} */
                 assert(nami_pac_has_pac(0, 0) == false);

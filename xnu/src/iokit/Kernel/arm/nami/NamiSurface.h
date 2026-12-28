@@ -49,16 +49,22 @@ public:
 	volatile SInt32           clientUse1;   /* 0983: ... category 1 */
 	volatile SInt32           portUse;      /* SYS-04: mach ports that name it (SweetSurfaceSendRight) */
 	/*
-	 * 1111: UBWC display surface (kern.sweet_ubwc_disp, boot-arg sweetubwc). ubwcReady: a scanout-slot surface
-	 * created while the switch was on, sized for the compressed layout below (offsets from the surface's base = its
-	 * slot PA; meta plane first, then the colour plane, as Mesa's fdl6 and msm_media_info's RGBA8888_UBWC put
-	 * them). Its pixels stay linear (bytesPerRow, offset 0) until a GPU client asks the BO's NativeAdreno metadata
-	 * (hakios-metal under HM_UBWC_DISPLAY=1): from then on ubwcLive = 1 and the display engine scans it
-	 * compressed. All zero = linear, as before 1111.
+	 * 1111 / SYS-55: vendor-neutral compressed/tiled display surface modifier layout
+	 * computed by the active display driver's nami_surface_mod_ops callback (e.g. UBWC,
+	 * AFBC, AFRC, DCC). Pixels stay linear until a GPU client activates the modifier via
+	 * nami_surface_activate_mod(), setting modLive = 1. Anonymous unions preserve thin
+	 * ubwc* field aliases for QcomDisplayMDSS / QcomCameraVenus without vendor math here.
 	 */
-	uint32_t                  ubwcMeta, ubwcMetaPitch, ubwcMetaSize, ubwcData, ubwcDataPitch;
-	uint8_t                   ubwcReady;
-	volatile uint8_t          ubwcLive;
+	uint32_t                  modModifier;    /* active NAMI_DISP_MOD_* (0 = linear) */
+	uint32_t                  modVersion;     /* vendor modifier version */
+	uint32_t                  modVendorParam; /* opaque vendor param (e.g. HBB / superblock) */
+	union { uint32_t modMeta;      uint32_t ubwcMeta; };
+	union { uint32_t modMetaPitch; uint32_t ubwcMetaPitch; };
+	union { uint32_t modMetaSize;  uint32_t ubwcMetaSize; };
+	union { uint32_t modData;      uint32_t ubwcData; };
+	union { uint32_t modDataPitch; uint32_t ubwcDataPitch; };
+	union { uint8_t  modReady;     uint8_t  ubwcReady; };
+	union { volatile uint8_t modLive; volatile uint8_t ubwcLive; };
 	/* 1258 (kern.sweet_surf_inuse, SweetSurface.cpp sweet_inuse_*): GPU holds */
 	uint64_t                  pa0;          /* physical address of byte 0 (GPU imports are matched by it) */
 	volatile SInt32           gpuHold;      /* 1 while a GPU job that uses it has not landed */
@@ -133,8 +139,6 @@ extern "C" int sweet_ubwc_disp;       /* 1111: kern.sweet_ubwc_disp (bsd/dev/swe
  * GetMetadata finds the display surface behind an imported BO this way.
  */
 NamiSurface *sweet_surface_scan_find_pa(uint64_t pa);
-#define SWEET_UBWC_VERSION              3       /* SM7250: Adreno 620 UBWC 3 */
-#define SWEET_UBWC_HBB                  14      /* NamiAccelerator GetDeviceInfo highest_bank_bit */
 uint32_t sweet_surface_scan_mode(void);
 NamiSurface *sweet_surface_scan_copy(uint32_t slot, uint64_t *pa);
 /* 0979: the slots' memory made at boot (AppleCLCD::start, before userland fragments RAM); a slot's memory (retained) */

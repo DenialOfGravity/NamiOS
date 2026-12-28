@@ -634,7 +634,14 @@ sweet_power_probe_fdt(void)
 		}
 	}
 
-	/* 1. Try upstream /cpus/idle-states (arm,psci-suspend-param). */
+	/*
+	 * 1. Try upstream /cpus/idle-states (arm,psci-suspend-param).
+	 * Query PSCI_FEATURES(CPU_SUSPEND) per ARM DEN0022D §5.4.2 to detect
+	 * Extended StateID (bit 1 == 1: powerdown bit 30) vs Original StateID
+	 * (bit 1 == 0: powerdown bit 16, AffinityLevel [25:24]).
+	 */
+	int64_t psci_susp_feat = sweet_psci(0x8400000AULL, 0xC4000001ULL, 0, 0);
+	bool psci_ext_stateid = (psci_susp_feat < 0) || ((psci_susp_feat & 2LL) != 0);
 	nami_fdt_node_t idle_root = nami_fdt_find_path("/cpus/idle-states");
 	if (idle_root != NAMI_FDT_NODE_INVALID) {
 		for (nami_fdt_node_t st = nami_fdt_first_child(idle_root);
@@ -649,7 +656,10 @@ sweet_power_probe_fdt(void)
 			}
 			(void)nami_fdt_get_u32(st, "min-residency-us", &min_res);
 			(void)nami_fdt_get_u32(st, "exit-latency-us", &exit_lat);
-			if ((param & 0x40000000u) == 0) {
+			bool is_powerdown = psci_ext_stateid
+			    ? ((param & 0x40000000u) != 0)
+			    : ((param & 0x00010000u) != 0);
+			if (!is_powerdown) {
 				continue; /* retention / WFI only */
 			}
 			unsigned pwr_lvl = (param >> 24) & 3u;
@@ -684,7 +694,7 @@ sweet_power_probe_fdt(void)
 			}
 		}
 		if (sweet_psci_cpu_pc != 0) {
-			sweet_psci_src = "idle-states";
+			sweet_psci_src = psci_ext_stateid ? "idle-states(ext)" : "idle-states(orig)";
 		}
 	}
 
@@ -1215,7 +1225,7 @@ sweet_syssleep_ack_timer_intid(uint32_t expected_intid)
 	if ((uint32_t)hppir == expected_intid) {
 		uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
 		uint32_t id = (uint32_t)(iar & 0xFFFFFFULL);
-		if (id < 1020) {
+		if (id < 1020 || id >= NAMI_GIC_ESPI_BASE) {
 			__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 			__builtin_arm_isb(ISB_SY);
 		}

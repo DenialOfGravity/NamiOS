@@ -454,9 +454,9 @@ static void log_gic(void)
 	uintptr_t gicd = (uintptr_t)hw.gic.gicd;
 	log_printf("gic: ctlr %x typer %x iidr %x\n", rd32(gicd), rd32(gicd + 4), rd32(gicd + 8));
 	uint64_t stride = hw.gic.gicr_stride ? hw.gic.gicr_stride : 0x20000ULL;
-	uint64_t max_r = hw.gic.gicr_size ? hw.gic.gicr_size / stride : 8;
-	if (max_r > 8)
-		max_r = 8;
+	uint64_t max_r = hw.gic.gicr_size ? hw.gic.gicr_size / stride : 16;
+	if (max_r > 16)
+		max_r = 16;
 	for (uint64_t i = 0; i < max_r; i++) {
 		uintptr_t r = (uintptr_t)(hw.gic.gicr + stride * i);
 		uint32_t lo = rd32(r + 8), hi = rd32(r + 0xc);

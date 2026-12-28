@@ -41,3 +41,7 @@ Evidence: r27-usb02-1 flashed 2026-12-24 17:07, SSH over USB 17:07:49; compare r
 ### L10 · 2026-12-28 14:33 · SYS-54/claude · r27-sys54-2 (659C515A) · observed
 A DHCP server for the USB computer must not be a UDP socket on port 67: it would have to bind INADDR_ANY to hear broadcasts, and iOS's bootpd needs that port for the personal hotspot. core/nami_dhcp.c is an interface filter on ue0 instead (iflt_attach, PF_INET; the filter frees the mbuf and returns EJUSTRETURN, the answer goes out with ifnet_output_raw from the input thread). It can only be attached after startup rank 260 ('usb'), which makes ue0. Without router (3) and DNS (6) options the computer keeps its own default route.
 Evidence: r27-sys54-2: AF_PACKET client on enx02005e77ee01 got OFFER/ACK 192.168.7.1, NAK for 192.168.1.20; klog NAMI DHCP
+
+### L11 · 2026-12-28 20:50 · SYS-58/claude · r27-sys58-3 (E5AA49AD) · observed
+The USB network (ue0) can stall with the cable in: 'SWEET USB: ue0 rx N tx M ... busy 1 ... txq 64' repeats unchanged, pa27 says 'USB down, using Wi-Fi' and ssh/put to 192.168.7.2 fail although nami.power.external is 1. The stuck detector did not reattach it for over two minutes; 'sctl nami.usb.reattach 1' over Wi-Fi brought the link back at once.
+Evidence: r27-sys58-3 klog: counters frozen at rx 518 tx 1904 from 86 s to the manual reattach at 232.9 s; ping answered afterwards

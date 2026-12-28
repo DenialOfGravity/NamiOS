@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | blocked |
 | Owner | unassigned |
 | Branch | `task/SYS-58` (worktree `~/wt27/SYS-58`) |
 | Priority | tier 1 of 4 |
@@ -76,3 +76,4 @@ Both features work in kext images as they do in a monolithic build, and the link
 
 ## Result log
 - 2026-12-28 20:09 SYS-58/claude [r27-alpha5-1 (F3C4511B)]: host done (2a58a439): linker refuses kext/kernel and weak/strong kext pairs, layer-audit 'weak' check, GPU mem ops table, cable import; kernels+18 kexts build, full layer audit and 25 tests OK. Released pairs warn (decision in result log). Next: RAM boot of kext image, gpu_evicted before/after. Learnings read: surface, power, build, kernel (build L17 shared nodrivers headers).
+- 2026-12-28 20:25 SYS-58/claude [r27-sys58-1 (E5AA49AD)]: branch 674d28da. verified (driver) on r27-sys58-1 (E5AA49AD, RAM): gpu_evicted/remapped 0/0 on alpha5 -> 12/10 (34/10 under forced purge), same Vision hashes, no GPU faults/panics; cabled assertion held, 0 sleeps in >3 min screen off (alpha5 idle-slept cabled). verified (userland): Photos/Safari/switcher draw right (iOS redraw shots). Left on phone: r27-sys58-1 RAM-booted (undo: reboot to slot r27-sys54-2, or pa27 boot r27-alpha5-1); test binary removed. UNCHECKED, OWNER ACTION: unplug/replug, steps in tasks/SYS-58.md on the branch. Not merged, not pushed.

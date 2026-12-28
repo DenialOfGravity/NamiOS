@@ -9,6 +9,12 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 |---|---|---|---|---|---|---|---|
 | [FS-07](FS-07.md) | Free space on the iOS 27 volume: old logs, the 5.9 GiB Touch ID cache, and the unused end of its partition | FS-07/claude | tier 1 of 4 | 5/5 (a full volume stops writes and blocks apps, camera and video) / 2/5 to 4/5 by step | light for logs; one boot for the Touch ID library; step 3 needs its own go-ahead | yes: a finger for the Touch ID test; approval before the second cache is deleted and before the volume is grown | nothing |
 
+## blocked (1)
+
+| Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
+|---|---|---|---|---|---|---|---|
+| [SYS-58](SYS-58.md) | Weak-stub overrides that do nothing in kext builds: GPU surface evict/refill, cable events to the sleep policy, and a linker check | unassigned | tier 1 of 4 | 5/5 (two features that work in a monolithic kernel silently do nothing in the shipped kext images) / 2/5 | light (one RAM boot of a kext image, then two short checks) | yes, briefly: unplug and replug the USB cable once (or a tester who can) | nothing |
+
 ## paused (10)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
@@ -24,11 +30,10 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [INS-06](INS-06.md) | Self-contained installer program for Windows, macOS and Linux with a kext manager | claude | high | 5/5 / 4/5 | light (one start of an image it built; not done yet) | yes: merge and push, GitHub Pages setting, a test on the phone | INS-05 (the website; this branch contains it) |
 | [SYS-54](SYS-54.md) | Tell a computer over USB which kernel and kexts run, and make the USB network work without setup | unassigned | after INS-06 is merged | 4/5 (the installer's kext manager can then show what a connected phone runs) / 2/5 for step 1, 2/5 for step 2, 4/5 for step 3 | light (RAM boots; step 3 needs a Windows computer on the cable) | no for steps 1 and 2; yes for the Windows check of step 3 | INS-06 (the installer side, already written and tested against a pretend phone) |
 
-## todo (12)
+## todo (11)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
-| [SYS-58](SYS-58.md) | Weak-stub overrides that do nothing in kext builds: GPU surface evict/refill, cable events to the sleep policy, and a linker check | unassigned | tier 1 of 4 | 5/5 (two features that work in a monolithic kernel silently do nothing in the shipped kext images) / 2/5 | light (one RAM boot of a kext image, then two short checks) | yes, briefly: unplug and replug the USB cable once (or a tester who can) | nothing |
 | [DSP-23](DSP-23.md) | HDR video under controls: controls too bright against the video, and shaded corners around the PiP window | unassigned | tier 2 of 4 | 3/5 (HDR video looks wrong whenever something is drawn over it) / 3/5 for part A, unknown for part B | medium (HDR video in Safari with controls, Control Center and PiP; one or two RAM boots if the kernel changes) | yes (brightness and the PiP corners on the real panel; screenshots do not show panel brightness) | nothing |
 | [GPU-52](GPU-52.md) | 4x MSAA GMEM fbRead, direct UBWC on app IOSurfaces, and Maps/UI GPU headroom (G1.1, G1.7, Perf #3-#4, #6, #12, hmetal L91) | unassigned | tier 2 of 4 | 4/5 (unlocks full-speed 4x MSAA in Maps to drop `Maps:HM_MSAA_FALLBACK=2`, saves ~1.4 ms/fr on app drawables via native UBWC, cuts Maps/App Library GPU time, and verifies Safari WebGL AA) / 4/5 | heavy (RAM-boot kernel for app-surface UBWC, `NamiMetal.bundle` deploy, Maps/AppLib/CC/Safari benchmarks, UBWC-off `pa27 shot --panel`) | yes (hands-on visual look at 4x MSAA Maps and general UI feel before dropping `Maps:HM_MSAA_FALLBACK=2`) | `GPU-47` (clean env baseline), `GPU-50` (LRZ & cull fixes affect Maps/GMEM passes) |
 | [KRN-20](KRN-20.md) | Switch kernel build from DEVELOPMENT to RELEASE configuration | unassigned | tier 2 of 4 | 4/5 (removes `DEVELOPMENT` XNU assertions, `zleaks`, `config_vnguard`, extra lock/zone/telemetry instrumentation, and debug branches across every syscall, trap, and context switch — expected ~10–15% kernel CPU & thermal reduction — while retaining safe bring-up diagnostics, crash logging, and codesigning hooks) / 3/5 | medium (incremental `RELEASE` kernel compile, RAM-boot verification via `pa27 cycle`, A/B cold-boot + UI/syscall/thermal benchmark vs. `DEVELOPMENT`, >=10 min stability soak) | optional (hands-on feel check + explicit approval if/when promoting `RELEASE` to the flashed boot slot) | nothing |

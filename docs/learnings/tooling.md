@@ -391,3 +391,7 @@ Evidence: curl -H Origin on 2026-12-28 against all three hosts; the Pages enviro
 ### L96 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
 A linked kext in a boot image cannot be recognised by its version or by the NAMIKEXT manifest: every kext is 1.0.0 in every release, and manifest_crc32 covers only names and addresses. Data kexts (kexts/data) have next to no code either. installer/kexts.py _same() compares each section at the offset nami-kext-link.py _prepare_layout() gives it, with the relocated spots blanked on both sides; files whose hash differs can still be the same kext, because __COUNTER__ values leak into local symbol names.
 Evidence: 18/18 identified in r27-sys53-1; QcomWCN399x of builds sys53-redfin and task_SYS-52 differ only in symbol names
+
+### L97 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
+WSL's disk file on C: grows with every full image build (about 125 GB for one old and one new build side by side) and does not shrink when the files are deleted, although / is mounted with discard: 90 GB freed inside left C: at 13 GB. Later builds reuse the space. Giving it back to Windows needs a WSL shutdown and compacting, which ends every session on the machine.
+Evidence: 2026-12-28: df / 429G to 339G used, df /mnt/c unchanged at 13G; ext4.vhdx 451 GB

@@ -42,8 +42,8 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [USR-21](USR-21.md) | Faster digital zoom on the CPU camera path (integer code from CowiOS) | unassigned | tier 4 of 4 | 2/5 (zoomed preview and video on the CPU path only) / 1/5 | light (Camera at 2x, before and after) | optional (a look at the zoomed picture) | SYS-40 (decide after it: the hardware path may make this unnecessary) |
 | [SYS-43](SYS-43.md) | Standardize drivers on consolidated multi-SoC nami_kpi & surface ABI (v1-compatible, v2-ready) | unassigned | P2 | 5/5 / 3/5 | light (one live RAM-boot pass at the end with rebuilt 17-kext bundle) | no | SYS-42 |
 | [SYS-44](SYS-44.md) | Multi-SoC boot & platform readiness (Exynos, Tensor, MediaTek: dynamic board keys, boot v4/EL2, GICv4/Aff2, 4-cluster/ARMv9, platform decoupling) | unassigned | P2 | 5/5 / 4/5 | light (one live Pixel 5 regression RAM-boot pass at the end with `ufsroot=userdata` + rebuilt 17-kext bundle) | no | SYS-43 |
-| [SYS-45](SYS-45.md) | Vendor-neutral southbound bus brokers in core/ (nami_i2c_ops, nami_spi_ops, nami_gpio_ops) to decouple peripheral kexts from QcomSoC | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
-| [SYS-46](SYS-46.md) | Data-driven QcomSoC sweep: FDT/device.toml-derived TLMM tiles, QUPv3 GENI clocks/pinmux, full-duplex SPI, and sibling Snapdragon tables (SM7150/SM8150) | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
+| [SYS-45](SYS-45.md) | Vendor-neutral southbound bus brokers in core/ (nami_i2c_ops, nami_spi_ops, nami_gpio_ops) to decouple peripheral kexts from QcomSoC | unassigned | P2 | 5/5 / 3/5 | light (one live Pixel 5 RAM-boot pass at the end with `ufsroot=userdata` + rebuilt 17-kext bundle) | no | SYS-44 |
+| [SYS-46](SYS-46.md) | Data-driven QcomSoC sweep: FDT/device.toml-derived TLMM tiles, QUPv3 GENI clocks/pinmux, full-duplex SPI, and sibling Snapdragon tables (SM7150/SM8150) | unassigned | P2 | 4/5 / 3/5 | light (one live Pixel 5 regression RAM-boot pass at the end with `ufsroot=userdata` + rebuilt 17-kext bundle) | no | SYS-45 |
 
 ## done (167)
 

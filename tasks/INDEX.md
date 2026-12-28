@@ -24,7 +24,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [INS-06](INS-06.md) | Self-contained installer program for Windows, macOS and Linux with a kext manager | claude | high | 5/5 / 4/5 | light (one start of an image it built; not done yet) | yes: merge and push, GitHub Pages setting, a test on the phone | INS-05 (the website; this branch contains it) |
 | [SYS-54](SYS-54.md) | Tell a computer over USB which kernel and kexts run, and make the USB network work without setup | unassigned | after INS-06 is merged | 4/5 (the installer's kext manager can then show what a connected phone runs) / 2/5 for step 1, 2/5 for step 2, 4/5 for step 3 | light (RAM boots; step 3 needs a Windows computer on the cable) | no for steps 1 and 2; yes for the Windows check of step 3 | INS-06 (the installer side, already written and tested against a pretend phone) |
 
-## todo (9)
+## todo (10)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -37,6 +37,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [USR-21](USR-21.md) | Faster digital zoom on the CPU camera path (integer code from CowiOS) | unassigned | tier 4 of 4 | 2/5 (zoomed preview and video on the CPU path only) / 1/5 | light (Camera at 2x, before and after) | optional (a look at the zoomed picture) | SYS-40 (decide after it: the hardware path may make this unnecessary) |
 | [SYS-58](SYS-58.md) | Weak-stub overrides that do nothing in kext builds: GPU surface evict/refill, cable events to the sleep policy, and a linker check | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [SYS-59](SYS-59.md) | Base kernel KPI v2 small fixes: io_unmap offsets, coherent DMA flag, IRQ detach race and IRQ error codes | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
+| [SYS-60](SYS-60.md) | Camera and display kexts on other phones: decide between per-chip kexts and one general kext, and gate them until then | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 
 ## done (191)
 

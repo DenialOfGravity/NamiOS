@@ -14,9 +14,12 @@
 #define _NAMI_GENI_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#ifdef KERNEL
 #include <mach/vm_types.h>
 #include <pexpert/arm64/nami_board.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -112,12 +115,15 @@ struct nami_geni_i2c_cfg {
 	const char *name;
 	struct nami_geni_clk_desc clk;
 	unsigned pin_sda, pin_scl, pin_func;
+	unsigned pin_sda_func, pin_scl_func; /* optional per-pin overrides (0 => use pin_func) */
+	unsigned pin_drive;
 	uint32_t khz;           /* 100 or 400 */
 	bool     latch_fail;    /* false = transient bring-up failure does not permanently kill bus */
 };
 
 typedef bool (*nami_geni_i2c_tx_filter_t)(const uint8_t *tx, unsigned nt);
 
+#ifdef KERNEL
 struct nami_geni_bus *nami_geni_i2c_open(const struct nami_geni_i2c_cfg *cfg);
 /* Open an I2C GENI SE by physical address (e.g. parent node reg from FDT). */
 struct nami_geni_bus *nami_geni_i2c_open_pa(uint64_t se_pa, uint32_t khz, bool latch_fail);
@@ -135,6 +141,7 @@ bool     nami_geni_bus_ready(struct nami_geni_bus *bus);
 /* Write nt bytes, then (with repeated start if nr > 0) read nr bytes; or only one. Mutex-protected. */
 int      nami_geni_i2c_xfer(struct nami_geni_bus *bus, uint8_t addr,
     const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr);
+#endif
 
 /* ---- SPI bus API ---- */
 struct nami_geni_spi_cfg {
@@ -142,6 +149,7 @@ struct nami_geni_spi_cfg {
 	const char *name;
 	struct nami_geni_clk_desc clk;
 	unsigned pins[4];
+	unsigned pin_funcs[4];  /* optional per-pin overrides (0 => use pin_func) */
 	unsigned npins;
 	unsigned pin_func;
 	unsigned pin_drive;
@@ -151,6 +159,7 @@ struct nami_geni_spi_cfg {
 	unsigned word_bits;
 };
 
+#ifdef KERNEL
 struct nami_geni_bus *nami_geni_spi_open(const struct nami_geni_spi_cfg *cfg);
 struct nami_geni_bus *nami_geni_spi_open_pa(uint64_t se_pa, unsigned cs, bool cpol, bool cpha);
 struct nami_geni_bus *nami_geni_spi_open_se(nami_pa_id_t se_id);
@@ -213,6 +222,23 @@ struct nami_geni_uart_ops {
 
 int nami_geni_uart_register(nami_pa_id_t se_id, const struct nami_geni_uart_ops *ops);
 const struct nami_geni_uart_ops *nami_geni_uart_get(nami_pa_id_t se_id);
+#endif /* KERNEL */
+
+/* ---- Data-driven FDT/table/board-override SE configuration resolver (SYS-46) ---- */
+struct nami_geni_resolved_se {
+	char                      name[32];
+	struct nami_geni_clk_desc clk;
+	bool                      clk_found;
+	const char               *clk_src;
+	unsigned                  pins[4];
+	unsigned                  pin_funcs[4];
+	unsigned                  npins;
+	unsigned                  pin_drive;
+	bool                      pins_from_fdt;
+};
+
+bool nami_geni_resolve_se_config(uint64_t se_pa, unsigned proto,
+    struct nami_geni_resolved_se *out);
 
 #ifdef __cplusplus
 }

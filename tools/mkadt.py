@@ -432,7 +432,60 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'cpu-name', 'wlan-board-data',
     'boot-fish', 'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
+    'display-panel', 'tlmm-pin-tiles', 'geni-clk-override',
 })
+
+
+def derive_reserved_memory_carveouts(fdt_source):
+    """Derive NamiOS display/modem /reserved-memory carve-outs from a real device FDT (SYS-46).
+
+    Accepts raw FDT bytes, a Path/str to a DTB file, or a parsed tools/fdt.py Node root.
+    Returns a dict with any discovered keys:
+      - splash_fb / splash_fb_size: base and size of `/reserved-memory/cont_splash_region*`
+      - dsi_pkt_mem: top 4 KiB page of `cont_splash_region` (`(end - 0x1000) & ~0xfff`)
+      - mdss_carve: display scanout carve-out inside `cont_splash_region` (below `dsi_pkt_mem`)
+      - rmtfs_mem: base of `/reserved-memory/rmtfs_mem*` if explicitly present in FDT
+    """
+    import fdt as _fdt  # local tools/fdt.py
+
+    if isinstance(fdt_source, (str, os.PathLike)):
+        root = _fdt.parse(Path(fdt_source).read_bytes())
+    elif isinstance(fdt_source, (bytes, bytearray, memoryview)):
+        root = _fdt.parse(bytes(fdt_source))
+    else:
+        root = fdt_source
+
+    out = {}
+    rsv = root.child('reserved-memory') if hasattr(root, 'child') else None
+    if rsv is None:
+        return out
+
+    for ch in rsv.children:
+        nm = ch.name.lower()
+        lbl = (ch.str('label') or '').lower()
+        regs = ch.reg()
+        if not regs:
+            continue
+        base, size = regs[0]
+        if base == 0 or size == 0:
+            continue
+        if nm.startswith('cont_splash_region') or lbl == 'cont_splash_region':
+            out['splash_fb'] = base
+            out['splash_fb_size'] = size
+            if size >= 0x2000:
+                dsi_pkt = (base + size - 0x1000) & ~0xfff
+                out['dsi_pkt_mem'] = dsi_pkt
+                if size >= 0x1800000:
+                    carve = (base + 0x1400000) & ~0xfffff
+                    if carve < dsi_pkt:
+                        out['mdss_carve'] = carve
+                elif size >= 0x400000:
+                    carve = (base + (size // 2)) & ~0xfffff
+                    if base < carve < dsi_pkt:
+                        out['mdss_carve'] = carve
+        elif nm.startswith('rmtfs_mem') or nm.startswith('rmtfs_region') or lbl == 'rmtfs_mem':
+            out.setdefault('rmtfs_mem', base)
+    return out
 
 _QCOM_SOC_RX = re.compile(r'^(?:qcom|sm\d|sdm\d|msm\d|apq\d|mdm\d|qcs\d|qcm\d|sc\d)', re.I)
 
@@ -737,11 +790,13 @@ def _max_phandle(root):
     return hi
 
 
-def build_nami_board_node(device_data, phandle_val, fdt_only=False):
+def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=None):
     """Build the /chosen/nami-board ADT node from parsed device.toml data.
 
     When fdt_only=True, omit FDT-discoverable [soc.addrs], [soc.irqs], and [soc.streams],
     keeping only metadata, default-boot-args, and [soc].board_only_addrs.
+    When fdt_source is supplied (raw FDT bytes, DTB path, or fdt.Node), auto-derives
+    missing `/reserved-memory` carve-outs such as `dsi_pkt_mem` (`cont_splash_region` end - 0x1000).
     """
     dev = device_data.get('device') or {}
     for req in ('codename', 'model', 'soc'):
@@ -750,10 +805,16 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
     boot_defs = (device_data.get('boot') or {}).get('defaults') or {}
     default_args = ' '.join(f'{k}={v}' for k, v in boot_defs.items())
     soc = device_data.get('soc') or {}
-    addrs = soc.get('addrs') or {}
+    addrs = dict(soc.get('addrs') or {})
     irqs = soc.get('irqs') or {}
     streams = soc.get('streams') or {}
     board_only = set(soc.get('board_only_addrs') or ())
+
+    if fdt_source is not None:
+        carve = derive_reserved_memory_carveouts(fdt_source)
+        if 'dsi_pkt_mem' in carve and 'dsi_pkt_mem' not in addrs:
+            addrs['dsi_pkt_mem'] = carve['dsi_pkt_mem']
+            board_only.add('dsi_pkt_mem')
 
     props = [
         ('AAPL,phandle', u32(phandle_val)),
@@ -765,6 +826,13 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
         props.append(('gpu-model', cstr(str(dev['gpu']))))
     if dev.get('cpu_name'):
         props.append(('cpu-name', cstr(str(dev['cpu_name']))))
+    disp = device_data.get('display') or {}
+    if disp.get('panel'):
+        props.append(('display-panel', cstr(str(disp['panel']).strip())))
+    if soc.get('tlmm_pin_tiles'):
+        props.append(('tlmm-pin-tiles', cstr(str(soc['tlmm_pin_tiles']).strip())))
+    if soc.get('geni_clk_override'):
+        props.append(('geni-clk-override', cstr(str(soc['geni_clk_override']).strip())))
     boot_fish = str((device_data.get('boot') or {}).get('fish') or dev['codename']).strip()
     if boot_fish:
         props.append(('boot-fish', cstr(boot_fish)))
@@ -899,7 +967,7 @@ def apply_cpu_cluster_types(root, device_data):
     return updated
 
 
-def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None, fdt_only=False):
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None, fdt_only=False, fdt_source=None):
     """Idempotently install or update /chosen/nami-board and /cpus cluster-type from device.toml.
 
     Returns a short summary string if anything was added or updated, or None if already identical.
@@ -921,7 +989,7 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_s
         ph_val = _max_phandle(root) + 1
 
     effective_fdt_only = bool(fdt_only or (data.get('soc') or {}).get('fdt_first', False))
-    new_node = build_nami_board_node(data, ph_val, fdt_only=effective_fdt_only)
+    new_node = build_nami_board_node(data, ph_val, fdt_only=effective_fdt_only, fdt_source=fdt_source)
     board_changed = not (old is not None and old.props == new_node.props and old.children == new_node.children)
     if board_changed:
         if existing_idx is not None:

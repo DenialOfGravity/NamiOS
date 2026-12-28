@@ -78,3 +78,7 @@ Evidence: SYS-04 27 Dec 2026: 247cf077 passed pa27 kexts 17/17 VERIFIED with nam
 ### L19 · 2026-12-28 01:18 · SYS-42/antigravity · r27-sys40-1 (517243E1) · observed
 Headers placed in xnu/src/osfmk/arm64/ are not visible to pexpert/arm/*.c compilation units unless explicitly added to EXPORT_MD_LIST in xnu/src/osfmk/arm64/Makefile, because pexpert compiles against staged EXPORT_MD_DIR headers rather than raw osfmk source directories; omitting an entry fails pexpert/arm/{pe_fiq,pe_serial}.o with fatal error: 'arm64/<name>.h' file not found even when osfmk/platform/nami/*.c compiles cleanly.
 Evidence: task/SYS-42 builds/xnu/task_SYS-42-5bec109695-nodrivers/errors.txt vs clean build task_SYS-42-8d26df2429-nodrivers after adding nami_fbcon.h and nami_gic_spi.h to xnu/src/osfmk/arm64/Makefile EXPORT_MD_LIST
+
+### L20 · 2026-12-28 03:58 · SYS-43/antigravity · r27-sys43-1 (1A315FFA) · observed
+Under XNU_KERNEL_PRIVATE=1 (used by monolithic XNU and in-tree kexts), vm_kern_xnu.h redirects kmem_alloc/kmem_free to unexported *_guard helpers, while Apple's xnu/src/config/Unsupported.exports exports _kmem_alloc:_kmem_alloc_external and _kmem_free:_kmem_free_external directly in kernel.development.nami; calling kmem_alloc_external/kmem_free_external avoids custom nami_kpi_kmem_* shims.
+Evidence: SYS-43 (f5b47471): all 17 kexts + NAMI_NO_DRIVERS=1 + full xnu-slot-0 build and prelink cleanly with 0 kpi violations in layer-audit.py

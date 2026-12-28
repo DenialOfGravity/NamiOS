@@ -260,6 +260,7 @@ Built by `phone/tools/build.sh`.
 |---|---|
 | [`tools/validate-repo.py`](../tools/validate-repo.py) | Validate repository integrity, patch sequences, and script syntax. |
 | [`tools/layer-audit.py`](../tools/layer-audit.py) | Keep the NamiOS kernel layers separable (AGENTS.md "Keep layers separable"; task SYS-12). |
+| [`tools/nami_links.py`](../tools/nami_links.py) | Rules for the links between driver kexts (SYS-62), used by layer-audit.py and build-device-kexts.py. |
 | [`tools/check-nami-abi.py`](../tools/check-nami-abi.py) | Static ABI versioning coverage audit for NamiOS driver registration interfaces (SYS-23). |
 | [`tools/xnu-diff-audit.py`](../tools/xnu-diff-audit.py) | Audit XNU kernel diff hygiene and rebaseability against stock Apple XNU. |
 | [`tools/docs-gen.py`](../tools/docs-gen.py) | Make a device's status page out of its device.conf (the HakiOS vayu port's convention), so the status is said in one place. |

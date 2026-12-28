@@ -119,12 +119,13 @@ const selectPhone = code => act(async () => {
 })();
 /* Choosing the model, and a button for it when the connected phone is another one. */
 function modelField() {
-  const it = scan.devices.find(d => d.selected), other = device && device.connected && device.known && !device.matches_device;
+  const it = scan.devices.find(d => d.selected), there = device && device.connected ? device.product : onPhone && (onPhone.kernel || {}).device || '';     // over adb or fastboot, or as iOS reports it
+  const other = there !== scan.device && scan.devices.find(d => d.codename === there);
   return [h('label', { class: 'field' }, 'Phone model ', h('select', { disabled: busy(), onchange: e => selectPhone(e.target.value) },
       scan.devices.map(d => h('option', { value: d.codename, selected: d.selected }, d.model)))),
     it && it.status !== 'reference' && h('p', { class: 'warn gap-s' }, `Untested: NamiOS has not been booted on the ${it.model}.`),
-    other && h('p', { class: 'actions gap-s' }, h('span', {}, `Connected phone: ${device.model}.`),
-      button(`Select ${device.model}`, () => selectPhone(device.product), 'btn quiet', { disabled: busy() }))].filter(Boolean);
+    other && h('p', { class: 'actions gap-s' }, h('span', {}, `Connected phone: ${other.model}.`),
+      button(`Select ${other.model}`, () => selectPhone(there), 'btn quiet', { disabled: busy() }))].filter(Boolean);
 }
 
 /* ---- Install: files ---- */

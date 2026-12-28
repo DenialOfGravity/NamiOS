@@ -47,3 +47,7 @@ Evidence: 24C69 dsc27/IOSurfaceAccelerator zword decomp (0x292c07bb8, 0x292c092d
 ### L11 · 2026-12-28 08:04 · GPU-51/gemini · r27-gpu51-1 (5F3F5777) · observed
 pmap dirty-page coh_flush (nami.gpu.coh_dirty) rarely triggers on Pixel 5 UI workloads: under nami.gpu.surf_coh=2, ~99.7% of submits already skip coh_flush (412 cleans vs 144283 skips across 22 min of UI/Vision/Settings), and remaining CPU-written surfaces are mostly first-use uploads or physical/scanout surfaces lacking pmap_valid_page tracking; keep nami.gpu.coh_dirty=0 by default.
 Evidence: GPU-51: NamiSurfaceCoh.cpp + Pixel 5 sctl nami.gpu.surf_coh_stats under UI swipes, visiontest, hmbench, and Settings scroll
+
+### L12 · 2026-12-28 20:24 · SYS-58/claude · r27-sys58-1 (E5AA49AD) · observed
+To exercise GPU import eviction: visiontest 3 makes Core Image purge and refill GPU-imported IOSurfaces (nami.gpu.surf_stats rebacked=10, and gpu_evicted=12 gpu_remapped=10 when the GPU driver's hook is reached; 0/0 means it is not). sctl nami.gpu.surf_purge_now 4 pressure-purges volatile surfaces and raises gpu_evicted further (no refill, so gpu_remapped stays).
+Evidence: r27-alpha5-1 (F3C4511B) rebacked=10 gpu_evicted=0 gpu_remapped=0 vs r27-sys58-1 (E5AA49AD) 12/10, then 34/10 after surf_purge_now; same Vision result hashes

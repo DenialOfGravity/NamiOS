@@ -9,11 +9,11 @@
 | Value / complexity | 4/5 (installed phones start in January 1970 on every boot: heavy `dasd` load and a wrong clock until there is network) / 3/5 |
 | Phone use | light (two or three RAM boots, one of them without network) |
 | Owner needed | no |
-| Depends on | nothing |
-| Related | DSP-05 (`sweetrtcoff`), USR-18 (post-boot CPU), SYS-44 (plans `nami_rtc_ops`: agree on where this code goes), PWR-21 (battery record) |
+| Depends on | SYS-44 (`core/nami_rtc.{h,c}` and `nami_rtc_ops`) |
+| Related | DSP-05 (`sweetrtcoff`), USR-18 (post-boot CPU), SYS-44 (provides `core/nami_rtc.{h,c}` & `nami_rtc_ops`), PWR-21 (battery record) |
 | Learnings | `perf` (L14), `power`, `apfs`, `kernel` |
 | Visual check | no |
-| Kernel changes | commits on `task/KRN-21` in `xnu/src` (`core/`, `NamiPlatformExpert.cpp`; new switch `nami.power.<leaf>` only if needed for an A/B) |
+| Kernel changes | commits on `task/KRN-21` in `xnu/src` (`core/nami_rtc.c` / `core/nami_rtc_offset.c`; no `NamiPlatformExpert.cpp` or driver changes needed once `SYS-44` lands; new switch `nami.power.<leaf>` only if needed for an A/B) |
 
 ## Problem
 
@@ -36,17 +36,22 @@ After the clock has been right once, every later boot starts with the right time
 ## Steps
 
 1. Read `perf` L14 and `clock.c` (`clock_set_calendar_microtime`, `clock_initialize_calendar`).
-2. Save: when the time is set, keep the offset and the chip value it was taken at in one small file under `/private/var/local/`.
-   `PESetUTCTimeOfDay` is called from `clock.c:828` while the calendar is being set, so do the file write later, from a
+2. Save: hook `core/nami_rtc.c`'s `set` path (called by `NamiPlatformExpert::setGMTTimeOfDay` via `PESetUTCTimeOfDay` from
+   `clock.c:828`). If the registered `nami_rtc_ops` provides a non-NULL `write_seconds` callback (writable RTC on future
+   Exynos/Tensor/MediaTek boards) and it succeeds, hardware holds the time directly; otherwise (read-only RTC such as PM8150
+   with `NAMI_RTC_FLAG_READONLY`, or write error) keep the offset and the chip value it was taken at in one small file under
+   `/private/var/local/`. Because `PESetUTCTimeOfDay` runs while the calendar is being set, do the file write later, from a
    thread call. Write only if the offset moved by more than 2 s; temp file, sync, rename. `core/nami_passcode.c` already writes
    a small file that way.
-3. Restore: once root is mounted read/write and before launchd runs, read the file and set the calendar. Refuse it when the
-   chip now reads less than the saved chip value (it was reset, the offset is worthless), or when the result is before 2026 or
-   absurdly late. Decide and write down how it ranks against `sweetrtcoff` (suggestion: a valid file wins, the boot-arg is the
-   fallback, as it can be older).
+3. Restore: once root is mounted read/write and before launchd runs, read the hardware counter via `core/nami_rtc.c`
+   (`nami_rtc_read_seconds()`), read the file, and set the calendar (skipping the file if the RTC is writable and already
+   reports a valid epoch `>= 2026`). Refuse the file when the chip now reads less than the saved chip value (it was reset,
+   the offset is worthless), or when the result is before 2026 or absurdly late. Decide and write down how it ranks against
+   `sweetrtcoff` (suggestion: a valid file wins, the boot-arg is the fallback, as it can be older).
 4. The spare battery-gauge bytes are not free: PWR-21's record is 2 x 11 bytes and fills 0xb1a5..0xb1ba.
-5. Keep the chip access where it is now or behind SYS-44's `nami_rtc_ops`; the file logic belongs in `core/`. Keep the klog
-   line format `time set to T (RTC r, offset O)`: `mkimage.py` parses it.
+5. Keep all offset persistence purely in `core/nami_rtc.c` (or `core/nami_rtc_offset.c`) on top of `SYS-44`'s `nami_rtc_ops`
+   — zero PMIC/SPMI or `NamiPlatformExpert.cpp` hardware code in this task. Keep the klog line format
+   `time set to T (RTC r, offset O)`: `mkimage.py` parses it.
 
 ## Done when
 

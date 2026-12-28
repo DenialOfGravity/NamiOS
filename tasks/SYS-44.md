@@ -10,7 +10,7 @@
 | Phone use | light (one live Pixel 5 regression RAM-boot pass at the end with `ufsroot=userdata` + rebuilt 17-kext bundle) |
 | Owner needed | no |
 | Depends on | SYS-43 |
-| Related | SYS-13, SYS-19, SYS-21, SYS-29, SYS-34, SYS-42, SYS-43 |
+| Related | SYS-13, SYS-19, SYS-21, SYS-29, SYS-34, SYS-42, SYS-43, KRN-21 (builds RTC offset persistence on `core/nami_rtc.{h,c}`), INS-03 (uses `nami.power.reboot_fastboot`) |
 | Learnings | `kernel`, `power`, `sched`, `surface`, `tooling`, `build` |
 | Visual check | no |
 | Kernel changes | commits on `task/SYS-44` in `xnu/src`, `shim/`, `tools/`, `installer/`, `docs/` (stays `NAMI_KPI_ABI_VERSION = 1`; removes Qualcomm-only boot, GIC, CPU/ARMv9, board-schema, and platform/power assumptions from shared core layers) |
@@ -85,7 +85,7 @@ Keep `SYS-44` focused and cleanly verifiable by deferring larger new-subsystem b
    - Update `xnu/src/bsd/dev/nami/core/nami_cpu_topo.h` and `xnu/src/pexpert/arm/nami_board_dt.c` to read both `ID_AA64ISAR1_EL1` (`APA`/`API`/`GPA`/`GPI`) and **`ID_AA64ISAR2_EL1`** (`APA3` bits `[15:12]`, `GPA3` bits `[11:8]`) for ARMv8.6/v9 QARMA3 PAC detection (and expose `isar2` in the `NAMI SEC:` boot log).
    - Audit `xnu/src/osfmk/arm64/start.s` EL2→EL1 and EL1 init to ensure `CPTR_EL2`, `SCTLR_EL1` (BTI/MTE disabled until explicitly enabled), and `CPACR_EL1` behave cleanly on ARMv9 CPUs with `FEAT_BTI`, `FEAT_MTE`, and `FEAT_SVE`/`SVE2`.
 6. **Platform, power, & surface/GPU decoupling:**
-   - **Platform Expert (`NamiPlatformExpert.cpp`):** introduce versioned `NAMI_ABI_HEADER` ops tables in `core/` for watchdog (`nami_wdt_ops`), RTC (`nami_rtc_ops`), and reboot/shutdown (`nami_reboot_ops`). Move Qualcomm APSS WDT (`0x04`/`0x08`), PM8150 SPMI RTC (`0x6048`), IMEM restart cookie (`0x77665500`), and `PS_HOLD` into `QcomSoC.kext` / `NamiPMICQcom.kext`; fall back cleanly to PSCI `SYSTEM_RESET`/`SYSTEM_OFF` and no-op WDT/RTC when unregistered.
+   - **Platform Expert (`NamiPlatformExpert.cpp`):** introduce versioned `NAMI_ABI_HEADER` ops tables in `core/` for watchdog (`nami_wdt_ops`), RTC (`core/nami_rtc.{h,c}` with `nami_rtc_ops`: `read_seconds(uint64_t *secs)`, optional `write_seconds(uint64_t secs)` for writable Exynos/Tensor/MTK RTCs, and `flags` including `NAMI_RTC_FLAG_READONLY`), and reboot/shutdown (`nami_reboot_ops`, preserving `nami.power.reboot_fastboot` / `sweetrebootfb=0` semantics for `INS-03`). Move Qualcomm APSS WDT (`0x04`/`0x08`), PM8150 SPMI RTC (`0x6048`, registered with `NAMI_RTC_FLAG_READONLY` and `write_seconds = NULL`), IMEM restart cookie (`0x77665500`), and `PS_HOLD` into `QcomSoC.kext` / `NamiPMICQcom.kext`. Route `NamiPlatformExpert::{get,set}GMTTimeOfDay()` and `sweet_rtc_seconds()` through `core/nami_rtc.c` (preserving the exact `time set to T (RTC r, offset O)` klog line that `mkimage.py` parses), so `KRN-21` can add offset persistence purely in `core/nami_rtc.c` afterward with zero `NamiPlatformExpert.cpp` edits. Fall back cleanly to PSCI `SYSTEM_RESET`/`SYSTEM_OFF` and no-op WDT/RTC when unregistered.
    - **Power & Sleep (`nami_power.c`, `nami_power_asm.s`, `sweet_gic_sleep.c`):**
      - Replace the hardcoded 19.2→24 MHz (`4/5`) arithmetic in `sweet_bc_abs_to_hw()` with an overflow-free ratio derived at boot from `CNTFRQ_EL0` and `gPEClockFrequencyInfo.timebase_frequency_hz`.
      - Teach `nami_power_asm.s` to branch on `nami_fdt_psci_is_hvc()` (`hvc #0` vs `smc #0`).

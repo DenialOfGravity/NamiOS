@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/INS-07` (worktree `~/wt27/INS-07`) |
 | Priority | high (owner) |
@@ -42,3 +42,4 @@ A pack from outside could open another partition for writing, or anything needs 
 
 ## Result log
 - 2026-12-28 17:25 INS-07/claude [r27-sys54-2 (659C515A)]: Library tab, Other phones + device packs, folders in front: written, 180 installer tests + repo checks pass, page looked at in Chrome with the real releases and a simulated phone. Learnings read: none relevant to the UI. host-only. next: Windows program, folder test, merge
+- 2026-12-28 17:29 INS-07/claude [r27-sys54-2 (659C515A)]: merged: task/INS-07 (13868509). host-only: 180 installer tests, repo checks, Windows program self-test, folders came to the front 6/6 with the packaged program; device pack from a phone only tested with a simulated phone. Owner's look at the new page is open. No push, flash or release

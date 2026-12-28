@@ -24,3 +24,7 @@ Evidence: r27-sys08-2 (task/SYS-08 54537be): 1998/1998 256-fr periods 0 err/0 un
 ### L5 · 2026-12-28 22:02 · SYS-62/claude · r27-sys62-1 (0DFC93F6) · observed
 The redfin microphone capture stays all-zero when the RT5514 codec init is refused by the GENI layer: 'NAMI GENI (spi@890000): bad FW/FIFO (fw=0x101 proto=1 want=3)' means an I2C probe (want=3) ran against the serial engine whose firmware is SPI (proto=1), then 'SWEET MIC: THE MIC PATH DID NOT COME UP' and mic_test reads exact zeros. Speaker playback is unaffected.
 Evidence: klog of r27-sys60-1, r27-sys58-3 (logs/mon/klog-1798485949.txt, klog-1798486784.txt) and r27-sys62-1; MIC PATH UP with codec=rt5514 on boots of 28 Dec before 03:00
+
+### L6 · 2026-12-28 22:17 · SYS-63/claude · r27-sys62-2 (62C735E9) · observed
+The Pixel 5 device tree lists the RT5514 microphone codec twice, both compatible 'realtek,rt5514': on I2C (i2c@984000, address 0x57, the control bus) and on SPI (spi@890000, chip select 0, its DSP). A driver that takes the parent of the first match opens the SPI engine as I2C, the GENI firmware check refuses it (proto=1 want=3), the codec is never set up and CoreAudio delivers exact zeros without any error. Pick the node without spi-max-frequency and with an address of 1..0x7f.
+Evidence: a5386378 introduced it (v27.3-alpha3..alpha5); fixed by 793531e8; r27-sys62-2 klog: 'registered mic codec (se=0x984000 i2c=0x57', 'MIC PATH UP', mic_test rms -70 dBFS instead of zeros

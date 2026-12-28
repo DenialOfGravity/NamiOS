@@ -159,13 +159,13 @@ st_probe_fdt(void)
 		if (regn != NAMI_FDT_NODE_INVALID) {
 			const char *rname = nami_fdt_get_string(regn, "qcom,resource-name");
 			if (!rname) {
-				rname = nami_fdt_get_string(regn, "regulator-name");
-			}
-			if (!rname) {
 				nami_fdt_node_t rpar = nami_fdt_parent(regn);
 				if (rpar != NAMI_FDT_NODE_INVALID) {
 					rname = nami_fdt_get_string(rpar, "qcom,resource-name");
 				}
+			}
+			if (!rname) {
+				rname = nami_fdt_get_string(regn, "regulator-name");
 			}
 			uint32_t uv = 0;
 			if (!nami_fdt_get_u32(regn, "regulator-max-microvolt", &uv)) {

@@ -642,10 +642,7 @@ nami_geni_spi_open(const struct nami_geni_spi_cfg *cfg)
 	unsigned wbits = cfg->word_bits >= 4u ? cfg->word_bits : 8u;
 	nami_geni_wr(b->se, NAMI_GENI_TX_WORD_LEN,
 	    (nami_geni_rd(b->se, NAMI_GENI_TX_WORD_LEN) & ~0x3ffu) | (wbits - 4u));
-	nami_geni_wr(b->se, NAMI_GENI_RX_WORD_LEN,
-	    (nami_geni_rd(b->se, NAMI_GENI_RX_WORD_LEN) & ~0x3ffu) | (wbits - 4u));
 	nami_geni_wr(b->se, NAMI_GENI_TX_TRANS_CFG, nami_geni_rd(b->se, NAMI_GENI_TX_TRANS_CFG) & ~1u);
-	nami_geni_wr(b->se, NAMI_GENI_RX_TRANS_CFG, nami_geni_rd(b->se, NAMI_GENI_RX_TRANS_CFG) & ~1u);
 	nami_geni_wr(b->se, NAMI_GENI_BYTE_GRAN, 0);
 	nami_geni_wr(b->se, NAMI_GENI_TX_PACK0, GENI_PACK0_BYTE);
 	nami_geni_wr(b->se, NAMI_GENI_TX_PACK1, GENI_PACK1_BYTE);

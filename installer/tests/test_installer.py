@@ -1098,7 +1098,17 @@ def test_sys29_build_boot_image_with_kext_and_abi_rejection(tmp_path: Path):
         )
 
 
-def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path):
+def _make_xnu_sdk(root: Path) -> Path:
+    """The kernel headers a kernel build installs, as far as export_nami_kext_sdk() looks at them."""
+    kfw = root / "System" / "Library" / "Frameworks" / "Kernel.framework" / "Versions" / "A"
+    for sub in ("PrivateHeaders", "Headers"):
+        (kfw / sub / "sys").mkdir(parents=True)
+        (kfw / sub / "sys" / "systm.h").write_text("/* asked for by someone@%s.com */\n" % "gmail")  # the audit refuses it unless the export strips it
+    return root
+
+
+def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("XNU_SDK_DIR", str(_make_xnu_sdk(tmp_path / "xnu-sdk")))
     from installer.oss_pack import find_staged_kext_sdk, find_staged_kexts, pack_oss_bundle
 
     # Synthetic local PF27 tree with minimal OSS builds
@@ -1142,6 +1152,7 @@ def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path):
     assert sdk is not None
     assert (sdk / "kpi-exports.txt").is_file()
     assert (sdk / "include" / "nami" / "core" / "nami_kext.h").is_file()
+    assert (sdk / "include" / "Kernel.framework" / "PrivateHeaders" / "sys" / "systm.h").is_file()
 
     # Verify CLI flags parse cleanly
     args = build_parser().parse_args(["build", "--kexts", str(kdir), "--kext", str(kdir / "sample_drv.kext")])
@@ -1167,8 +1178,9 @@ def test_release_licenses_missing_file_is_refused(tmp_path: Path):
         (repo / rel).write_text("text\n")
 
 
-def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
+def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path, monkeypatch):
     """SYS-31: reproducible OSS release pack -> SHA256SUMS + manifest -> installer --kexts consumption."""
+    monkeypatch.setenv("XNU_SDK_DIR", str(_make_xnu_sdk(tmp_path / "xnu-sdk")))
     import tarfile
     from installer.oss_pack import (
         find_staged_kernel,
@@ -1308,8 +1320,9 @@ def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path):
     assert rargs.device == "redfin"
 
 
-def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path):
+def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path, monkeypatch):
     """installer accepts namios-kexts-*.tar.gz directly via dropzone/inputs and --kexts, verifies SHA-256, and deduplicates overrides."""
+    monkeypatch.setenv("XNU_SDK_DIR", str(_make_xnu_sdk(tmp_path / "xnu-sdk")))
     import shutil
     import tarfile
     from installer.builder import collect_dropin_kexts

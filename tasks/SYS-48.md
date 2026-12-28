@@ -2,35 +2,42 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | claude |
 | Branch | `task/SYS-48` (worktree `~/wt27/SYS-48`) |
 | Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
+| Value / complexity | 3/5 / 2/5 |
+| Phone use | none |
 | Owner needed | no |
 | Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-48` shows them) |
+| Related | SYS-29, SYS-31, SYS-47 |
+| Learnings | `build` |
 | Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-48` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Kernel changes | none |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+Found while rewriting the docs (SYS-47):
+
+- `nami-kext-sdk` (releases up to `v27.3-alpha3`) cannot compile any kext. XNU's headers are missing, and `nami_board.h` lies in a
+  folder that is not searched.
+- `make -C metal test` does not link without `MESA=1`: `compiler_test.cpp` uses `cacheSealed()`, which only the Mesa build defined.
+- The rewritten README hardly mentions kexts, the project's main idea.
 
 ## Goal
 
+The SDK alone builds the same `.kext` as a repository with a kernel build, and contains only files that may be passed on.
+
 ## Steps
 
-1. 
+1. `tools/mk-nami-kext.py --export-sdk`: add XNU's installed `Kernel.framework` headers and the top level of `EXTERNAL_HEADERS`; leave out
+   files under corecrypto's licence and anything from Apple's macOS SDK; refuse to export without a kernel build.
+2. Move the cache checksum in `metal/core/compiler_cache.cpp` out of the Mesa guard.
+3. README, kext guide, `metal/README.md`.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
-
-## Stop and report if
+- a kext built from an unpacked SDK is byte-identical to the normal one (`tools/tests/test_nami_kext.py`), host-only
+- `make -C metal test` passes, and `metal-mesa` still does, host-only
 
 ## Result log
-

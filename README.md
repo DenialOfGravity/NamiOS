@@ -2,9 +2,9 @@
 
 <img src="docs/assets/logo.svg" alt="NamiOS" width="440">
 
-<h3>Native iOS 27.3 on Android phones, with one kernel and drop-in drivers</h3>
+<h3>Native iOS 27.3 on Android phones: one generic kernel, and every driver a drop-in kext</h3>
 
-[Status](#status) · [Install](#install-it) · [Port it to your phone](#port-it-to-your-phone) · [Write a driver](#drivers-are-kexts) · [Build](#build-from-source) · [How it works](#how-it-works) · [All docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
+[Status](#status) · [Install](#install-it) · [Port it to your phone](#port-it-to-your-phone) · [Drivers as kexts](#drivers-are-kexts) · [Build](#build-from-source) · [How it works](#how-it-works) · [All docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 <img src="docs/assets/hero.webp" alt="NamiOS running native iOS 27.3: App Library, Home Screen and Control Centre" width="900">
 
@@ -13,8 +13,12 @@
 **NamiOS runs iOS 27.3 (`24C69`) directly on the phone's hardware,** without an emulator or virtual machine. It is built from Apple's
 open-source XNU kernel, drivers for Qualcomm Snapdragon chips, and a Metal driver for Adreno GPUs.
 
-The reference phone is the **Google Pixel 5** (`redfin`). The boot shim and kernel contain nothing specific to it: they learn the
-hardware at boot from the phone's own device tree and a small data file, and drivers are separate files you can add, swap or leave out.
+**It is kext-based.** The kernel is generic: the same for every phone, and without any drivers. Each driver is a separate **kext** (kernel extension, a
+`.kext` file) that you can add, swap or leave out without rebuilding the kernel. A phone is a list of kexts plus a small data file, and the
+rest of the hardware is read at boot from the phone's own device tree. [How the kexts work](#drivers-are-kexts) ·
+[Write and build one](docs/building-and-releasing-kexts.md)
+
+The reference phone is the **Google Pixel 5** (`redfin`), which uses 17 kexts.
 
 > [!WARNING]
 > Work in progress, not a daily driver. There are no ready-made images: you build one from your own iOS and phone files. Writing to the
@@ -100,12 +104,18 @@ then keep working with every later kernel: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Drivers are kexts
 
-The base kernel contains no drivers. The Pixel 5 adds **17 kexts**: 2 general ones, 7 for blocks of the Qualcomm chip and 8 for single chips such as
-the panel or the amplifier. They are linked onto the kernel when the boot image is packed.
+The base kernel contains no drivers. The Pixel 5 adds **17 kexts**, which are linked onto the kernel when the boot image is packed:
+
+| Kexts | For | Reuse |
+|---|---|---|
+| 2 general | Cryptography, code signing checks | Every phone |
+| 7 `Qcom*` | Blocks of the Snapdragon chip | Phones with a related Snapdragon |
+| 8 `Nami*` | Single chips on the board, such as panel, touch, amplifier or charger | Any phone with that chip |
 
 - **A new driver** needs a source file, a `kext.toml` and a line in the phone's `kexts.toml`. After a change, rebuilding one kext takes seconds.
 - **Drivers do not depend on the phone.** Panel, touch and audio chips reach their bus through a common interface, not through Qualcomm code.
 - **Mismatches are caught.** Every interface has a version, and a kext that does not fit is refused.
+- **No kernel build needed.** `tools/mk-nami-kext.py --export-sdk` makes a kext SDK with all headers and tools; new releases include it.
 
 Full guide: **[docs/building-and-releasing-kexts.md](docs/building-and-releasing-kexts.md)**. List of kexts: [kexts/README.md](kexts/README.md).
 
@@ -126,9 +136,11 @@ Full guide, with the packages and Apple SDKs you need first: **[tools/agent/loca
    swimming fish, and starts the kernel.
 2. **Kernel** ([`xnu/src/`](xnu/README.md)). Apple's `xnu-12377.121.6` with our additions in separate files; 107 of Apple's files have small
    changes. It supplies the services that iOS 27.3 expects from an iPhone.
-3. **Pointer authentication** ([`tools/pacstrip/`](tools/pacstrip)). iOS programs use instructions that the Pixel 5's processor lacks. They are rewritten
+3. **Kexts** ([`kexts/`](kexts/README.md)). The phone's drivers, already linked onto the kernel in the boot image. The kernel checks each one's
+   version, then starts them in order.
+4. **Pointer authentication** ([`tools/pacstrip/`](tools/pacstrip)). iOS programs use instructions that the Pixel 5's processor lacks. They are rewritten
    once, when the image is built.
-4. **Metal** ([`metal/`](metal/README.md)). `NamiMetal.bundle` translates Apple's compiled shaders for Adreno GPUs with Mesa's compiler. It began as a
+5. **Metal** ([`metal/`](metal/README.md)). `NamiMetal.bundle` translates Apple's compiled shaders for Adreno GPUs with Mesa's compiler. It began as a
    fork of HakiOS.
 
 More: [docs/namios-architecture.md](docs/namios-architecture.md) and [docs/ios27-bringup.md](docs/ios27-bringup.md).

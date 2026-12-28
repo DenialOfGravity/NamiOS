@@ -18,11 +18,12 @@ see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 ## Test and build
 
 ```sh
+make -C metal test                       # the driver core
 make -j4 -C metal/transport/tests all    # commands, compute and drawing through the kernel interface, against a fake GPU
 ```
 
-This needs only a C++ compiler, no Apple SDK, and takes a few minutes the first time. The core tests (`make -C metal test`) link only with
-Mesa's compiler (`MESA=1`) at the moment; the `metal-mesa` build below runs them. The driver for the phone is built with
+This needs only a C++ compiler, no Apple SDK, and takes a few minutes the first time. Tests of the shader compiler itself need Mesa and are
+skipped here; the `metal-mesa` build below runs them. The driver for the phone is built with
 [`tools/agent/localbuild/build.sh`](../tools/agent/localbuild/README.md), from committed code:
 
 ```sh

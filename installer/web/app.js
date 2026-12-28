@@ -461,7 +461,8 @@ function writePart() {
     names.length > 0 && !(pc.img && pc.img.path === path) && warned(notes),       // for that one it stands above already
     h('p', { class: 'actions gap-s' }, button('Boot from RAM', start('kexts/start', { image: path }), 'btn', { disabled: !ready(...STARTS) || wrong || !inRam(it) }),
       button('Flash', writeIt, 'btn quiet', { disabled: !ready('fastboot', 'twrp') || wrong })),
-    !busy() && !ready('fastboot', 'twrp') && h('p', { class: 'small gap-s' }, m === 'none' ? 'No phone connected.' : 'Flashing requires fastboot or TWRP.')].filter(Boolean));
+    !busy() && !ready('fastboot', 'twrp') && h('p', { class: 'small gap-s' }, m === 'none' ? 'No phone connected.' : 'Flashing requires fastboot or TWRP.'),
+    !inRam(it) && h('p', { class: 'small gap-s' }, 'This image cannot be booted from RAM.')].filter(Boolean));
 }
 function sourcesPart() {
   const code = myPhone(), p = kx.phones[code] || {}, connected = device && device.known || onPhone && onPhone.state === 'ok';

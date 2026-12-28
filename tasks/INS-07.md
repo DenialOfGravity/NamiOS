@@ -5,32 +5,40 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/INS-07` (worktree `~/wt27/INS-07`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
+| Priority | high (owner) |
+| Value / complexity | 4/5 / 3/5 |
+| Phone use | none (host-only; pretended phones) |
+| Owner needed | yes: a look at the window |
 | Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task INS-07` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/INS-07` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Related | INS-06, INS-04, INS-05 |
+| Learnings | `build`, `tooling` |
+| Visual check | no (the installer's own window) |
+| Kernel changes | none |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+Owner, 28 December 2026: the phone picker needs an "Other" entry for untested phones and any phone not in the list. "Open folder" seems to do
+nothing (Windows opens the folder behind the installer's window). Downloads, community kexts and a list of kexts belong in a "Library" tab.
 
 ## Goal
 
+- Picker: the tested phone, and "Other" with the untested packs, a pack the user adds, or one made from the connected phone's device tree.
+- Folders open in the system's file manager, in front of the installer.
+- Library tab between Install and Kexts: every downloaded or available kext with version, KPI version, supported phones and required kexts; download,
+  update, delete; check for updates of kexts and the base kernel; community kexts; a button that shows the folder. The Kexts tab offers exactly
+  the downloaded ones.
+
 ## Steps
 
-1. 
+1. Folder fix, device packs outside the program, library data in the server. 2. Page. 3. Tests, Windows program, a look with a pretended phone.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
+Installer tests and the Windows program's self-test pass, the folder is the front window on Windows, and the owner has looked at it.
 
 ## Stop and report if
+
+A pack from outside could open another partition for writing, or anything needs a phone.
 
 ## Result log
 

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | paused |
 | Owner | antigravity |
 | Branch | `task/SYS-40` (worktree `~/wt27/SYS-40`) |
 | Priority | tier 2 of 4 |
@@ -100,3 +100,4 @@ loop, SYS-39). `/var/local/camera-ife` overrides the switch: an EMPTY file means
     - Kext pack dir: `~/ios27-redfin-data/builds/kexts/task_SYS-40` (rebuild `QcomCameraVenus` in ~3 s under `flock` + `systemd-run MemoryMax=3G` via `pa27 kexts --only QcomCameraVenus --out ~/ios27-redfin-data/builds/kexts/task_SYS-40 --jobs 3`)
     - Repack onto flashed base `r27-sys07-4`: `MKIMAGE_KEXTS=~/ios27-redfin-data/builds/kexts/task_SYS-40 pa27 mkimage r27-sys40-N builds/xnu/task_SYS-40-c6de7a65b1-nodrivers r27-sys07-4`
   - **Phone state at handover:** Running `r27-sys40-4` (RAM-only, verified, flashed fallback `r27-sys07-4`). Lease released; `nami.cam.ife=0`, `nami.cam.ife_dbg=0`, `nami.cam.ife_flags=0`, `/private/var/local/camera-ife` = `"0"`, `/private/var/local/camera-log` removed. Note: USB Ethernet (`192.168.7.2`) went down after boot and `pa27` fell back to Wi-Fi (`192.168.1.90`); run `pa27 attach && pa27 net` if USB netlog is needed. Nothing pushed or flashed.
+- 2026-12-28 03:03 SYS-40/antigravity [r27-sys40-8 (F8C188F9)]: merged: task/SYS-40 (809b2e4e -> 62c76563) — IFE0 HW NV12 pipeline (DEMUX, Full MNDS 0xa3c/0xa68, DMI HI/LO fix, WM4 0xe, BLS12 Q11, LSC34 17x13 DMI banks, CC12 dual matrix, NAMI_CAM_FLAG_SHADED, default nami.cam.ife=1, width<=3400 guard, nami.cam.ife_still=0, UW/Front enabled). Verified on r27-sys40-8 (F8C188F9, 9+ min uptime, 0 panics/CRASH): driver-verified 8-bar TPG (y=76800/76800, uv=38400/38400, viol=0); userland-verified all 3 cameras (Back 1x IMX363 24.9/30fps 0 skipped render 6.5-6.7ms, 0.5x UW IMX481 0 skipped render 6.6-6.9ms, Front IMX355 render 11.5ms), Photo IMG_0069.HEIC + Video IMG_0070.MOV 1080p HEVC Venus (0 skipped), IQ/color/AWB/LSC match vs CPU RAW10 (Y 84 vs 85, corners/mid 1.421 vs 1.413), same-boot 30s A/B: 27.5% CPU / 65.1 C (peak 68.4 C) vs 70.7% CPU / 72.6 C (peak 79.0 C) on CPU RAW10. Left r27-sys40-8 + rebuilt NamiCamera.dylib (dbafdf328472a43d) live on phone (RAM-only, flashed fallback r27-sys07-4 untouched; undo: reboot to fallback or set nami.cam.ife=0). Awaiting owner hands-on check (human-verified).

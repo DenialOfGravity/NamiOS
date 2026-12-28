@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from .catalog import (
 )
 from .device import boot_twrp_ram, flash_device, probe_device, pull_from_device
 from .oss_pack import pack_oss_bundle, pack_oss_release
+from .release_builds import check_kexts, stage_current_builds
 from .report import DEFAULT_PARTITIONS, SSH_HOST, make_report
 from .scanner import scan_inputs
 
@@ -355,17 +357,27 @@ def cmd_pack_oss(args: argparse.Namespace) -> int:
             if args.output
             else (data / "dist" / f"release-{args.tag or time.strftime('%Y%m%d')}")
         )
-        res = pack_oss_release(
-            release_dir=out_dir,
-            tag=args.tag,
-            device=args.device,
-            repo_root=REPO_ROOT,
-            pf27_dir=Path(args.pf27).expanduser() if args.pf27 else default_pf27_dir(),
-            generic_kernel=Path(args.generic_kernel).expanduser().resolve() if args.generic_kernel else None,
-            kexts_dir=Path(args.kexts_dir).expanduser().resolve() if args.kexts_dir else None,
-            include_host_pacstrip=not args.no_pacstrip,
-            verify_driverless=not args.allow_drivers,
-        )
+        kexts_dir = Path(args.kexts_dir).expanduser().resolve() if args.kexts_dir else None
+        if kexts_dir is not None:
+            check_kexts(REPO_ROOT, kexts_dir, args.device)
+        with tempfile.TemporaryDirectory(prefix="namios-release-") as td:
+            pf27, kernel = stage_current_builds(
+                REPO_ROOT,
+                Path(args.pf27).expanduser() if args.pf27 else default_pf27_dir(),
+                Path(td) / "pf27",
+                generic_kernel=Path(args.generic_kernel).expanduser().resolve() if args.generic_kernel else None,
+            )
+            res = pack_oss_release(
+                release_dir=out_dir,
+                tag=args.tag,
+                device=args.device,
+                repo_root=REPO_ROOT,
+                pf27_dir=pf27,
+                generic_kernel=kernel,
+                kexts_dir=kexts_dir,
+                include_host_pacstrip=not args.no_pacstrip,
+                verify_driverless=not args.allow_drivers,
+            )
         if args.json:
             print(json.dumps(res, indent=2))
         return 0

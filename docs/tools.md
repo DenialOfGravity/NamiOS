@@ -275,6 +275,7 @@ Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors
 | [`tools/agent/palock.py`](../tools/agent/palock.py) | Deadlock-free resource-scoped POSIX locks, crash-safe barriers, and short TTL leases for WSL `pa`. |
 | [`tools/agent/phonelog.py`](../tools/agent/phonelog.py) | What was done to the phone, by whom, and which kernel is really running. |
 | [`tools/agent/state.py`](../tools/agent/state.py) | The redfin phone's desired state (state/redfin.toml, in git) against what is on the phone. |
+| [`tools/agent/record-check.py`](../tools/agent/record-check.py) | Does state/redfin.toml still say what finished tasks left on the phone? |
 | [`tools/agent/track.py`](../tools/agent/track.py) | Task checkpoints and learnings, committed straight to main so every session sees them at once. |
 | [`tools/agent/train.py`](../tools/agent/train.py) | Phase 3 ephemeral multi-patch kernel train packer, coalescer, ctx ref publisher, and bounded auto-bisect. |
 | [`tools/agent/testrunner.py`](../tools/agent/testrunner.py) | Phase 3 declarative multi-agent build + overlay/train + partitioned test runner (`pa test`). |

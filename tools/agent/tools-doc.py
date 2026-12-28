@@ -72,7 +72,7 @@ GROUPS = [
         tools/agent/: secret-scan.py nami_names.py tools-doc.py'''),
     ('The maintainer\'s setup', 'Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors do not need them. '
      '`pa27 help` and `ctx27 help` list the commands.', '''
-        tools/agent/: pa phone-agent.sh ctx.py palock.py phonelog.py state.py track.py train.py testrunner.py pa-cap.py
+        tools/agent/: pa phone-agent.sh ctx.py palock.py phonelog.py state.py record-check.py track.py train.py testrunner.py pa-cap.py
         pa-tidy.py pf-env.sh pf_env.py mirror-ios16-learnings.py gemini-watch.py'''),
 ]
 FOLDERS = ('tools', 'tools/agent', 'tools/agent/prof', 'tools/agent/re', 'tools/agent/sweetmon', 'tools/agent/localbuild',

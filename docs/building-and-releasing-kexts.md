@@ -299,7 +299,8 @@ and checksums. It uploads nothing.
 python3 tools/mk-release.py --out dist/release-v27.3 --tag v27.3 --device redfin --build-kexts
 ```
 
-The SDK in it takes XNU's headers from your last kernel build, and packing stops if there are none.
+Commit first. The pack takes the newest builds whose sources are the same as in your commit. If a part has no such build, packing
+stops and names the command that makes it. The SDK takes XNU's headers from your last kernel build.
 
 **One archive** for the installer: `./installer/ios27-installer pack-oss --generic-kernel KERNEL --kexts-dir DIR
 --include-kext-sdk --output dist/namios-oss.tar.gz`.

@@ -61,16 +61,26 @@ B for clocks and display, with a kext declining when it finds no profile for its
    - **Display / DPU & Scaler → Option B** (one general `QcomDisplayMDSS` driver + per-chip data in `QcomSM*Profile` + dynamic MDP SMMU CB discovery; decline when no profile matches). Low–medium effort (1–2 days after SYS-62 step 4).
    - **Venus → Option B** (one general Venus driver + per-chip data in `QcomSM*Profile` + shared Lucid/Fabia/Trion PLL helper; split `QcomVenus` from Camera so other chips can enable video without Pixel 5 camera code). Medium effort (2–3 days).
    - **Camera (ICP, IFE, `nami_cam.c`) → Option A for now (SM7250-only; drop camera from `sunfish`/`flame` packs), moving to Option C (split board sensor/PMIC/VCM from SoC Titan 175 tables) only when a tester brings up a phone's camera.** Zero risk now; avoids guessing untested PMIC/sensor/ISP registers.
-4. *(Waits for owner's choice + SYS-62 step 4.)* Implement the chosen direction for one block as a proof, starting with the display, since a phone without a screen is of little use. Make new tasks for the rest.
+4. *(Waits for SYS-62 step 4; NOT started yet.)* Implement the owner's chosen direction in stages:
+   - **Proof block (this task, after SYS-62 step 4):** convert `QcomDisplayMDSS` (Display/DPU + `NamiM2Scaler`) to **Option B** — register a `"display.mdss"` profile in `QcomSM{7250,7150,8150}Profile` (UBWC enc/dec/HBB/static, MDP SMMU stream IDs, QSEED kind), replace hardcoded `MDP_SMMU_CB = 2` in `nami_vmmu.c` with dynamic SMR-to-CB lookup, and decline cleanly when no profile matches.
+   - **Follow-up tasks:** (a) split `QcomVenus` out of `QcomCameraVenus` and convert it to **Option B** (`"video.venus"` profile + shared Lucid/Fabia/Trion Alpha-PLL helper); (b) keep Camera (`nami_cam.c`, `nami_ife.c`, `nami_icp.c`) **SM7250-only (Option A)** and drop it from `sunfish`/`flame` packs until a tester brings up a phone's sensors, at which point split board sensor/PMIC/VCM wiring from SoC Titan 175 tables (**Option C**).
 
-5. **Boot shim** (added in review of step 1, 2026-12-28). `shim/sde.c` also touches the display block and runs before the kernel, so
-   the kernel's gate does not cover it. Check what it does on an SM7150 and SM8150, and gate it if it writes registers there.
+5. **Boot shim** (added in review of step 1, 2026-12-28; **analysis done 2026-12-28, host-only, awaiting owner's choice**):
+   - **What `shim/` touches for the display:**
+     - `shim/shim.c:198-199` finds `qcom,sde-kms` / `mdp_phys` (matches `0x0ae00000` on SM7250, SM7150 `sdmmagpie-sde.dtsi:16-23`, and SM8150 `sm8150-sde.dtsi:15-22`).
+     - `shim/sde.c` `sde_probe()` reads `MDSS_HW_VERSION` (`+0x000`), `CTL0..5` (`0x2000+0x200*n`, incl. `CTL_INTF_ACTIVE +0xf4`), `VIG0..3` (`0x5000+0x2000*n`), `DMA0..3` (`0x25000+0x2000*n`), `LM0..1` (`0x45000/46000`), `PP0..1` (`0x71000/71800`), `DSC0` (`0x81000`), active `INTF` (`0x6b000+0x800*k`, `INTF_TEAR_EN +0x284`, `INTF_TEAR_AUTOREFRESH +0x2b4`).
+     - In a normal boot, `shim/sde.c` performs **one register write**: `sde_autorefresh(1)` (`shim/shim.c:696`) writes `(1u << 31) | 1` to `sde.intf + 0x2b4` (`INTF_TEAR_AUTOREFRESH`), guarded by `if (!sde.intf || !sde.tear_en) return;`.
+     - `shim/disptest.c` (only built with `-DSHIM_DISPTEST`) writes `VIG0`/`VIG1`, `CTL_FLUSH`, `CTL_START`, `INTF_TEAR_AUTOREFRESH` assuming dual-pipe `VIG0+VIG1` and `1125x2436`. `shim/console.c`, `shim/bootscreen.c`, and `shim/mmu.c` touch only framebuffer RAM, no display registers.
+   - **SM7150 (DPU 5.2) and SM8150 (DPU 5.0) compatibility (verified in `torvalds/linux v6.14` `dpu_5_{0,2}_*.h`, `dpu_hw_{ctl,intf}.c`, `LOS-msm4.14` `*-sde.dtsi`):** every register `shim/sde.c` reads and writes is at the **exact same offset** on DPU 5.0 (SM8150), DPU 5.2 (SM7150), and DPU 6.1 (SM7250).
+   - **Risk on other chips:** `sde_probe()` reads `MDSS_HW_VERSION` at `+0x000` (`hw >> 28` = major version: `5` on SM7150/SM8150, `6` on SM7250) and **never checks it** (and loops `k < 6` on `CTL_INTF_ACTIVE` instead of `k < 4`). On **DPU >= 7.x** (e.g., SM8350/SM7325), `INTF` moved to `0x35000+0x1000*n`, so `sde_probe()` reads unrelated registers and `sde_autorefresh(1)` could write to the wrong offset if `+0x284` reads non-zero. On **DPU < 5.0** (SDM845), `CTL_INTF_ACTIVE` and `INTF_TEAR_*` do not exist.
+   - **Smallest safe fix (not implemented; awaiting owner's choice):** check `uint32_t major = hw >> 28;` right after `rd32(mdp_base)` in `sde_probe()` — decline with one log line if `major != 5 && major != 6` (or strictly `hw >> 16 != 0x6001` if restricting to SM7250 only), and cap `k < 4`. Test: host unit test on `sde_hw_supported(hw)` + `qemu-smoke.py` + one Pixel 5 RAM boot confirming `hw 6001xxxx`, bootfish, and Home Screen.
 6. **Sister phones.** No device tree dump of a 4a 5G or 5a was available, so only the image's `soc` value was checked for them. Get the
    root `compatible` from a tester; `nami_qcom_chip.h` accepts exactly `qcom,sm7250` or `qcom,lito`.
 
 ## Owner decisions
 
-*(Pending: camera/video/display approach from step 3, and boot shim gate from step 5.)*
+- **2026-12-28 — Camera, video, and display direction (step 3):** Owner chose Option 1: *"Shared + profiles (B) for Display/Scaler & Venus (split Venus from Camera); Camera SM7250-only (A) until ported, then split (C)"*.
+- *(Pending: boot shim gate from step 5.)*
 
 ## Done when
 

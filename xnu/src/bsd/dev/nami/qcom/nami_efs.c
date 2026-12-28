@@ -28,7 +28,7 @@
 #include "nami_bb.h"
 #include "nami_kpi.h"
 
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
 extern int sweet_vfs_mkdir(const char *path, int mode);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -491,9 +491,9 @@ rmtfs_prepare(void)
 		}
 	}
 	if (rmtfs_va == 0) {
-		rmtfs_va = nami_kpi_io_map_unmappable((vm_offset_t)rmtfs_pa, RMTFS_SIZE, VM_WIMG_WCOMB);
+		rmtfs_va = nami_kpi_io_map(rmtfs_pa, RMTFS_SIZE, NAMI_IO_MAP_WCOMB);
 		if (rmtfs_va == 0) {
-			EFS_SAY("rmtfs: ml_io_map_unmappable(%#llx, %#x) failed\n", (unsigned long long)rmtfs_pa, RMTFS_SIZE);
+			EFS_SAY("rmtfs: nami_kpi_io_map(%#llx, %#x) failed\n", (unsigned long long)rmtfs_pa, RMTFS_SIZE);
 			return false;
 		}
 	}
@@ -508,7 +508,7 @@ rmtfs_prepare(void)
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)scratch_va);
 	if (pn == 0) {
-		nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+		kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
 		return false;
 	}
 	uint64_t t = ptoa_64(pn);
@@ -537,8 +537,8 @@ rmtfs_prepare(void)
 		7u | (1u << 4) | (1u << 8) | (1u << 12),
 		t, sizeof(mem), t + 64, t + 512, 0, 0,
 	};
-	sweet_smc(x);
-	nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+	nami_qcom_scm_call(x);
+	kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
 	EFS_SAY("rmtfs: hyp_assign %#llx+%#x -> %lld\n", (unsigned long long)rmtfs_pa, (unsigned)RMTFS_SIZE, (long long)x[0]);
 	if (x[0] != 0) {
 		return false;
@@ -910,7 +910,10 @@ tftp_open_path(const char *path, bool write, off_t *sz_out)
 			if (vnode_open(mapped, O_CREAT | O_TRUNC | O_NOFOLLOW | FWRITE, 0644, 0, &vp, ctx) != 0) {
 				return NULLVP;
 			}
-			(void)nami_kpi_vnode_setsize(vp, 0, 0, ctx);
+			struct vnode_attr tva;
+			VATTR_INIT(&tva);
+			VATTR_SET(&tva, va_data_size, 0);
+			(void)vnode_setattr(vp, &tva, ctx);
 		} else {
 			if (vnode_open(mapped, O_NOFOLLOW | FREAD, 0, 0, &vp, ctx) != 0) {
 				return NULLVP;
@@ -920,7 +923,12 @@ tftp_open_path(const char *path, bool write, off_t *sz_out)
 		return NULLVP;
 	}
 	*sz_out = 0;
-	(void)nami_kpi_vnode_size(vp, sz_out, ctx);
+	struct vnode_attr sva;
+	VATTR_INIT(&sva);
+	VATTR_WANTED(&sva, va_data_size);
+	if (vnode_getattr(vp, &sva, ctx) == 0) {
+		*sz_out = (off_t)sva.va_data_size;
+	}
 	return vp;
 }
 

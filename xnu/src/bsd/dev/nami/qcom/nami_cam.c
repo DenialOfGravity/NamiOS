@@ -549,13 +549,13 @@ cam_common_maps_locked(void)
 		}
 		cam_smmu_pa = smmu_pa;
 		if (!cam_common_gcc) {
-			cam_common_gcc = nami_kpi_io_map_unmappable((vm_offset_t)(gcc_pa + GCC_CAM_OFF), 0x1000, VM_WIMG_IO);
+			cam_common_gcc = nami_kpi_io_map(gcc_pa + GCC_CAM_OFF, 0x1000, NAMI_IO_MAP_DEVICE);
 		}
 		if (!cam_common_camcc) {
-			cam_common_camcc = nami_kpi_io_map_unmappable((vm_offset_t)camcc_pa, 0x10000, VM_WIMG_IO);
+			cam_common_camcc = nami_kpi_io_map(camcc_pa, 0x10000, NAMI_IO_MAP_DEVICE);
 		}
 		if (!cam_common_smmu) {
-			cam_common_smmu = nami_kpi_io_map_unmappable((vm_offset_t)smmu_pa, 0x100000, VM_WIMG_IO);
+			cam_common_smmu = nami_kpi_io_map(smmu_pa, 0x100000, NAMI_IO_MAP_DEVICE);
 		}
 	}
 	return cam_common_gcc && cam_common_camcc && cam_common_smmu;
@@ -1446,7 +1446,7 @@ cap_smmu_up_locked(void)
 		give_up("missing apps_smmu board address");
 		return false;
 	}
-	cap.smmu_cb = nami_kpi_io_map_unmappable((vm_offset_t)(cam_smmu_pa + (npage + cb) * psize), 0x1000, VM_WIMG_IO);
+	cap.smmu_cb = nami_kpi_io_map(cam_smmu_pa + (npage + cb) * psize, 0x1000, NAMI_IO_MAP_DEVICE);
 	if (!cap.smmu_cb) {
 		return false;
 	}
@@ -1814,7 +1814,7 @@ cap_frames(void)
 			give_up("no frame memory below 4 GB (GPU pool)");
 			return false;
 		}
-		cap.frames_va = nami_kpi_io_map_unmappable(cap.frames_pa, CAP_POOL_BYTES, VM_WIMG_WCOMB);
+		cap.frames_va = nami_kpi_io_map(cap.frames_pa, CAP_POOL_BYTES, NAMI_IO_MAP_WCOMB);
 		printf("SWEET CAM: %u MB for frames at %#llx (GPU pool)\n", CAP_POOL_BYTES >> 20, (unsigned long long)cap.frames_pa);
 	}
 	return cap.frames_va != 0;
@@ -1850,8 +1850,8 @@ cap_up(unsigned phy)
 			give_up("missing board address");
 			return false;
 		}
-		cap.csid = nami_kpi_io_map_unmappable((vm_offset_t)csid_pa, 0x1000, VM_WIMG_IO);
-		cap.ife = nami_kpi_io_map_unmappable((vm_offset_t)ife_pa, 0x4000, VM_WIMG_IO);
+		cap.csid = nami_kpi_io_map(csid_pa, 0x1000, NAMI_IO_MAP_DEVICE);
+		cap.ife = nami_kpi_io_map(ife_pa, 0x4000, NAMI_IO_MAP_DEVICE);
 	}
 	if (!cap.csid || !cap.ife) {
 		give_up("mappings");
@@ -2250,7 +2250,7 @@ refgen_on(void)
 			give_up("missing board address");
 			return false;
 		}
-		sc.refgen = nami_kpi_io_map_unmappable((vm_offset_t)refgen_pa, 0x1000, VM_WIMG_IO);
+		sc.refgen = nami_kpi_io_map(refgen_pa, 0x1000, NAMI_IO_MAP_DEVICE);
 	}
 	if (!sc.refgen) {
 		give_up("mappings");
@@ -2312,7 +2312,7 @@ csiphy_up(unsigned phy, unsigned lanes, uint32_t lane_assign, unsigned settle)
 			give_up("missing board address");
 			return false;
 		}
-		sc.csiphy_map[phy & 3] = nami_kpi_io_map_unmappable((vm_offset_t)(csiphy0_pa + 0x2000ULL * (phy & 3)), 0x1000, VM_WIMG_IO);
+		sc.csiphy_map[phy & 3] = nami_kpi_io_map(csiphy0_pa + 0x2000ULL * (phy & 3), 0x1000, NAMI_IO_MAP_DEVICE);
 	}
 	sc.csiphy = sc.csiphy_map[phy & 3];
 	if (!sc.csiphy) {
@@ -3303,7 +3303,7 @@ ring_alloc(uint32_t bytes)
 		ring_pa = 0;
 		return false;
 	}
-	ring_va = nami_kpi_io_map_unmappable(ring_pa, want, VM_WIMG_DEFAULT);     /* (cached: see camdev_read()) */
+	ring_va = nami_kpi_io_map(ring_pa, want, NAMI_IO_MAP_CACHED);     /* (cached: see camdev_read()) */
 	if (!ring_va) {
 		nami_gpu_pool_free(ring_pa, want);
 		ring_pa = 0;

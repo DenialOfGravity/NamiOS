@@ -32,6 +32,44 @@ enforced rules (see [`AGENTS.md`](../AGENTS.md) and [`docs/namios-architecture.m
    **never panic** (verified by `NAMI_NO_DRIVERS=1` on `tools/qemu-smoke.py`).
 6. **Keep Apple files untouched:** driver logic lives exclusively in our own files.
 
+### Multi-SoC v2-Ready KPI & Surface Standard (`SYS-43`)
+
+All in-tree and future drivers target the consolidated, vendor-neutral multi-SoC KPI & surface standard while
+`NAMI_KPI_ABI_VERSION` remains **`1u`** for backwards compatibility with existing v1 kexts:
+
+- **Use Apple's exported kext KPIs first (`xnu/src/config/*.exports`):** call `vnode_getattr()`/`vnode_setattr()`
+  (instead of `vnode_size`/`vnode_setsize`), `cpu_broadcast_xcall()` (instead of `cpu_broadcast_xcall_simple`),
+  `kmem_alloc_external()`/`kmem_free_external()` (prototypes in `core/nami_kpi.h`), `flush_dcache*`, and
+  `mach_absolute_time()`/`mach_continuous_time()`.
+- **Consolidated multi-SoC core KPIs (`core/nami_kpi.h`):**
+  - **Cache maintenance:** `nami_kpi_dcache_op(addr, len, flags)` (`NAMI_DCACHE_{CLEAN,FLUSH,INVALIDATE,ICACHE_INV}`,
+    `NAMI_DCACHE_{POC,POU,PHYS,DMA_COHERENT,FORCE}`) with bounded 256 MiB chunking and `DMB ISH`-only skip for
+    ACE-Lite/CCI/CMN hardware-coherent DMA masters.
+  - **MMIO & carveouts:** `nami_kpi_io_map(phys_addr, size, flags)` (`NAMI_IO_MAP_{DEVICE,WCOMB,POSTED,CACHED,GRE}`,
+    `NAMI_IO_MAP_{READONLY,PERMANENT}`) + `nami_kpi_io_unmap()`.
+  - **ARM SMCCC v1.1+:** `nami_kpi_smccc_call(a0..a7, flags, &res)` (`NAMI_SMCCC_CONDUIT_{AUTO,SMC,HVC}`, zero vendor
+    retry loops; Qualcomm's `QCOM_SCM_INTERRUPTED` retry loop lives in `qcom/nami_qcom_scm.c`).
+  - **Interrupts:** `nami_kpi_irq_{attach,detach,set_mask,set_affinity}` (`NAMI_IRQ_{LEVEL_HIGH,EDGE_RISING,ROUTE_ANY,WAKE_SOURCE,START_MASKED}`,
+    `NAMI_IRQ_AFFINITY_ANY`).
+  - **DMA pinning:** `nami_kpi_dma_{pin_user,pin_phys,pin_surface,alloc_kbuf,get_segment,unpin}` (including scatter-gather
+    segment iteration via `nami_kpi_dma_get_segment(pin, off, &pa, &len)`).
+- **Vendor-neutral surface ABI (`core/nami_surface.h`, `core/nami_display.h`):**
+  - All display, GPU, video, and M2M drivers use `nami_surface_*` (`struct nami_surface_ops` with `NAMI_ABI_HEADER`,
+    `struct nami_surface_mod_layout` covering `LINEAR`, `QCOM_UBWC`, `ARM_AFBC`, `NV_BLOCK`, `ARM_AFRC`, `AMD_DCC`,
+    multi-queue `queue_id` + 64-bit `fence`, `NAMI_SURF_COH_HW_COHERENT`, and `nami_surface_cpu_*` views).
+- **Never use `#if NAMI_KPI_ABI_V1_COMPAT` symbols in new or modified kexts:** legacy v1 wrappers are isolated under
+  `#if NAMI_KPI_ABI_V1_COMPAT` with `__attribute__((deprecated(...)))` and grouped under
+  `# --- DEPRECATED v1 compat` in `tools/nami-core.exports`. Both `tools/check-nami-abi.py` and `tools/layer-audit.py`
+  enforce **0** deprecated-v1 imports across all in-tree drivers and `.kext` bundles.
+
+#### Checklist for future `NAMI_KPI_ABI_VERSION = 2` cutover (2 steps, zero driver edits)
+
+1. Remove the `#if NAMI_KPI_ABI_V1_COMPAT` blocks in `core/nami_kpi.{h,c}`, `osfmk/arm64/nami_gic_spi.h`,
+   `osfmk/platform/nami/nami_gic_spi.c`, and `iokit/Kernel/arm/nami/NamiVideoMMU.cpp`, and delete everything below
+   `# --- DEPRECATED v1 compat` in `tools/nami-core.exports`.
+2. Bump `NAMI_KPI_ABI_VERSION` from `1u` to `2u` in `core/nami_kpi.h` and update `kpi_abi_version = 2` in
+   `kexts/**/kext.toml` and `devices/*/kexts.toml`, then rebuild the base kernel and `.kext` packs.
+
 ---
 
 ## 2. Available Pluggable Core Interconnects

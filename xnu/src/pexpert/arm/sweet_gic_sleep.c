@@ -34,7 +34,8 @@ extern uint32_t sweet_vtimer_intid;
 extern vm_offset_t sweet_gic_gicd_base(void);
 extern vm_offset_t sweet_gic_pe_base(void);
 extern void sweet_gicd_rwp_wait(void);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+extern void nami_gic_irq_set_mask(uint32_t intid, bool masked);
+extern bool nami_gic_irq_is_wake(uint32_t intid);
 extern void sweet_gic_cpu_resume(void);
 
 static const nami_irq_id_t sweet_syssleep_wlan_irq_ids[] = {
@@ -118,14 +119,14 @@ sweet_gic_syssleep_enter(uint32_t wake_mask)
 				 * AOSS sleep. When USB is not a wake source, off until the wake (level: nothing is lost).
 				 */
 				if (!arm && (*(volatile uint32_t *)(gicd_base + GICD_ISENABLER(id / 32)) & (1u << (id % 32)))) {
-					sweet_spi_mask(id, true);
+					nami_gic_irq_set_mask(id, true);
 					sweet_syssleep_usb_off = true;
 					sweet_syssleep_usb_intid = id;
 				}
 			} else {
 				arm = (wake_mask & SWEET_SYSSLEEP_WAKE_WLAN) != 0;
 			}
-			if (arm) {
+			if (arm || (kind != NAMI_IRQ_USB_DWC3 && nami_gic_irq_is_wake(id))) {
 				*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(id)) = 0x40;
 				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = boot_mpidr;
 			}
@@ -165,7 +166,7 @@ sweet_gic_syssleep_exit(void)
 		if (sweet_syssleep_usb_off) {
 			sweet_syssleep_usb_off = false;
 			if (sweet_syssleep_usb_intid != 0) {
-				sweet_spi_mask(sweet_syssleep_usb_intid, false);
+				nami_gic_irq_set_mask(sweet_syssleep_usb_intid, false);
 			}
 		}
 		sweet_gicd_rwp_wait();

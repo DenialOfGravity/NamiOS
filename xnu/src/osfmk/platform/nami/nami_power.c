@@ -100,8 +100,7 @@ extern void sweet_gic_syssleep_enter(uint32_t wake_mask);
 extern void sweet_gic_syssleep_cpu0_reinit(void);
 extern void sweet_gic_syssleep_exit(void);
 extern bool sweet_gic_is_wlan_intid(uint32_t intid);
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+#include <arm64/nami_gic_spi.h>
 extern bool sweet_wdt_pet_nosleep(void);
 extern void sweet_pm_notify_syssleep_changed(void);
 extern uint32_t sweet_vtimer_intid;
@@ -812,7 +811,8 @@ sweet_idle_setup(void)
 	(void)nami_soc_irq(NAMI_IRQ_IPCC, &sweet_ipcc_intid);
 	(void)nami_soc_irq(NAMI_IRQ_IPA_GSI, &sweet_ipa_gsi_intid);
 	(void)nami_soc_irq(NAMI_IRQ_USB_DWC3, &sweet_usb_intid);
-	if (!sweet_spi_attach(sweet_bc_intid, false, sweet_bc_fire, NULL)) {
+	if (nami_gic_irq_attach(sweet_bc_intid, NAMI_GIC_IRQ_LEVEL_HIGH | NAMI_GIC_IRQ_WAKE_SOURCE,
+	    sweet_bc_fire, NULL) != 0) {
 		printf("SWEET IDLE: SPI %u attach failed\n", sweet_bc_intid);
 		sweet_bc = 0;
 		goto out;
@@ -1144,7 +1144,7 @@ sweet_syssleep_pmic_wake(uint32_t hppir, uint32_t wake_mask)
 		return SWEET_WAKE_USB;
 	}
 	if (sweet_pmic_intid != 0 && hppir == sweet_pmic_intid) {
-		sweet_spi_mask(sweet_pmic_intid, true); /* not a wake source: quiet until keys_thread sorts it out */
+		nami_gic_irq_set_mask(sweet_pmic_intid, true); /* not a wake source: quiet until keys_thread sorts it out */
 	}
 	return SWEET_WAKE_NONE;
 }

@@ -714,7 +714,7 @@ space_get(unsigned user)
 			SAY("no GPU-pool memory below 4 GB for the DSP's buffers\n");
 			ok = false;
 		} else {
-			buffer = nami_kpi_io_map_unmappable(buffer_pa, SHARED_BYTES, VM_WIMG_WCOMB);
+			buffer = nami_kpi_io_map(buffer_pa, SHARED_BYTES, NAMI_IO_MAP_WCOMB);
 			ok = buffer != 0;
 			if (ok) {
 				bzero((void *)buffer, SHARED_BYTES);

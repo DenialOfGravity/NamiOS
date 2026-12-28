@@ -40,6 +40,7 @@
 #include <vm/vm_kern_xnu.h>
 #include "nami_fdt.h"
 #include "nami_gic_its.h"
+#include "nami_irq_sync.h"
 #else
 #include <string.h>
 #include "nami_gic_its.h"
@@ -407,8 +408,7 @@ struct nami_its_dev {
 };
 
 struct nami_lpi_slot {
-	void      (* _Atomic fn)(void *arg);
-	void       *arg;
+	struct nami_irq_pair pair;
 	uint32_t    its_idx;
 	uint32_t    dev_id;
 	uint32_t    event_id;
@@ -956,11 +956,12 @@ nami_gic_its_dispatch(uint32_t intid)
 		return false;
 	}
 	struct nami_lpi_slot *s = &g_lpi_slots[intid - NAMI_ITS_LPI_BASE];
-	void (*fn)(void *) = os_atomic_load(&s->fn, acquire);
+	void *arg;
+	nami_irq_fn_t fn = nami_irq_pair_read(&s->pair, &arg);
 	if (fn == NULL) {
 		return false;
 	}
-	fn(s->arg);
+	fn(arg);
 	return true;
 }
 
@@ -1212,8 +1213,7 @@ nami_gic_its_alloc_msi(uint32_t its_phandle, uint32_t device_id,
 		CleanPoC_DcacheRegion(g_prop_va + slot_idx, 1u);
 
 		struct nami_lpi_slot *s = &g_lpi_slots[slot_idx];
-		os_atomic_store(&s->fn, NULL, release);
-		s->arg = NULL;
+		nami_irq_pair_write(&s->pair, NULL, NULL);
 		s->its_idx = (uint32_t)its_idx;
 		s->dev_id = device_id;
 		s->event_id = ev;
@@ -1300,9 +1300,8 @@ nami_gic_its_msi_attach(uint32_t intid, void (*handler)(void *arg), void *arg)
 		its_unlock_irqrestore(ie);
 		return -NAMI_ITS_EINVAL;
 	}
-	s->arg = arg;
-	__builtin_arm_dmb(DMB_ISH);
-	os_atomic_store(&s->fn, handler, release);
+	nami_irq_pair_write(&s->pair, handler, arg);
+	__builtin_arm_dmb(DMB_OSH); /* before the LPI is enabled */
 	its_set_lpi_enable_locked(s, intid, true);
 	its_unlock_irqrestore(ie);
 	return 0;
@@ -1324,10 +1323,9 @@ nami_gic_its_msi_detach(uint32_t intid)
 		return -NAMI_ITS_EINVAL;
 	}
 	its_set_lpi_enable_locked(s, intid, false);
-	os_atomic_store(&s->fn, NULL, release);
-	s->arg = NULL;
+	nami_irq_pair_write(&s->pair, NULL, NULL);
 	its_unlock_irqrestore(ie);
-	return 0;
+	return nami_gic_irq_synchronize(intid) ? 0 : -NAMI_ITS_ETIMEDOUT;
 }
 
 void
@@ -1375,8 +1373,7 @@ nami_gic_its_free_msi(uint32_t its_phandle, uint32_t device_id,
 			continue;
 		}
 		its_set_lpi_enable_locked(s, lpi, false);
-		os_atomic_store(&s->fn, NULL, release);
-		s->arg = NULL;
+		nami_irq_pair_write(&s->pair, NULL, NULL);
 
 		struct nami_its_cmd dcmds[2];
 		nami_its_cmd_discard(&dcmds[0], device_id, s->event_id);
@@ -1400,6 +1397,11 @@ nami_gic_its_free_msi(uint32_t its_phandle, uint32_t device_id,
 		bzero(dev, sizeof(*dev));
 	}
 	its_unlock_irqrestore(ie);
+
+	/* A caller may free its handler arguments after this. */
+	for (uint32_t i = 0; i < count; i++) {
+		(void)nami_gic_irq_synchronize(msgs[i].intid);
+	}
 
 	if (free_itt_va != 0) {
 		kmem_free(kernel_map, free_itt_va, free_itt_bytes);

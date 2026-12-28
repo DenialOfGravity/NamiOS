@@ -138,10 +138,20 @@ nami_kpi_io_map(uint64_t phys_addr, vm_size_t size, uint32_t flags)
 	return io_map((vm_offset_t)phys_addr, size, wimg, prot, unmappable);
 }
 
+/*
+ * io_map() maps whole pages, [trunc_page(pa), +round_page(size + offset)), and returns the
+ * address at pa's offset in the first one. ml_io_unmap() passes what it gets to pmap_remove
+ * and kmem_free as is, so give it the pages back (SYS-59). Only for mappings without
+ * NAMI_IO_MAP_PERMANENT, made after the VM is up: see nami_kpi.h.
+ */
 void
 nami_kpi_io_unmap(vm_offset_t addr, vm_size_t size)
 {
-	ml_io_unmap(addr, size);
+	if (addr == 0 || size == 0) {
+		return;
+	}
+	vm_offset_t start_offset = addr - trunc_page(addr);
+	ml_io_unmap(trunc_page(addr), round_page(size + start_offset));
 }
 
 /*
@@ -171,7 +181,7 @@ nami_kpi_pmap_valid_address(uint64_t pa)
  * nami_kpi_dcache_op: consolidated multi-SoC cache maintenance (SYS-43).
  * Replaces 4 separate dcache wrappers with bounded 256 MiB chunking so XNU's
  * unsigned count never truncates size_t len, and supports hardware-coherent
- * DMA masters (ACE-Lite/CCI/CMN) via NAMI_DCACHE_DMA_COHERENT (DMB ISH only).
+ * DMA masters (ACE-Lite/CCI/CMN) via NAMI_DCACHE_DMA_COHERENT.
  */
 #define NAMI_DCACHE_MAX_CHUNK (256ULL << 20)
 
@@ -181,11 +191,26 @@ nami_kpi_dcache_op(uint64_t addr, size_t len, uint32_t flags)
 	if (len == 0) {
 		return;
 	}
-	if ((flags & NAMI_DCACHE_DMA_COHERENT) != 0) {
-		__builtin_arm_dmb(DMB_ISH);
-		return;
-	}
 	uint32_t op = flags & NAMI_DCACHE_OP_MASK;
+	if ((flags & NAMI_DCACHE_DMA_COHERENT) != 0) {
+		/*
+		 * No data maintenance, only ordering against the device. A bus master is not one
+		 * of the CPUs, so it need not be in their Inner Shareable domain; the Arm ARM
+		 * (DDI 0487, "Data Memory Barrier") orders accesses only for observers in the
+		 * barrier's shareability domain, so DMB ISH may not reach it. DMB OSH takes in the
+		 * Outer Shareable domain (the inner one included), in both directions, and also
+		 * orders against the Device-memory doorbell write that follows.
+		 */
+		__builtin_arm_dmb(DMB_OSH);
+		if (op != NAMI_DCACHE_ICACHE_INV) {
+			return;
+		}
+		/*
+		 * Coherent DMA says nothing about instruction fetch: the I-cache still holds the
+		 * old code, and new lines may sit dirty in a D-cache above the point of
+		 * unification. Fall through to clean to PoU and invalidate.
+		 */
+	}
 	bool is_phys = (flags & NAMI_DCACHE_PHYS) != 0;
 	bool is_pou = (flags & NAMI_DCACHE_POU) != 0;
 	bool is_force = (flags & NAMI_DCACHE_FORCE) != 0;
@@ -331,10 +356,15 @@ nami_scm_dispatch(uint64_t x[8])
 	struct nami_smccc_res res;
 	nami_kpi_smccc_call(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
 	    NAMI_SMCCC_CONDUIT_AUTO, &res);
+	/* All eight: unused ones come back as they went in (SMCCC 1.1) or as the callee's results. */
 	x[0] = res.a0;
 	x[1] = res.a1;
 	x[2] = res.a2;
 	x[3] = res.a3;
+	x[4] = res.a4;
+	x[5] = res.a5;
+	x[6] = res.a6;
+	x[7] = res.a7;
 }
 
 /*

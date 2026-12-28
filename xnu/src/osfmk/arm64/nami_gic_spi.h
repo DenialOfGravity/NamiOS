@@ -58,6 +58,8 @@ struct nami_gic_wake_irq {
 extern uint32_t sweet_vtimer_intid;
 int  nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void *arg), void *arg);
 int  nami_gic_irq_detach(uint32_t intid);
+/* Waits for running dispatches of intid; see nami_kpi_irq_detach(). false: gave up. */
+bool nami_gic_irq_synchronize(uint32_t intid);
 void nami_gic_irq_set_mask(uint32_t intid, bool masked);
 int  nami_gic_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any);
 bool nami_gic_irq_is_wake(uint32_t intid);

@@ -132,3 +132,7 @@ Evidence: pa27 merge-check SYS-60 after booting r27-sys60-1 (verified): 'base-ke
 ### L32 · 2026-12-28 21:17 · SYS-58/coord · r27-sys58-3 (E5AA49AD) · observed
 The pre-merge-commit hook's full layer-audit compares ~/redfin27-build/work/xnu-slot-0 (the newest full-driver build) with the merged working tree. When two reviewed branches were verified as one combined image, merging the smaller branch on its own is refused ('has other sources than this checkout'), because the slot holds the combined sources. Merge the branch that contains both, in one merge. 'pa27 build xnu' without a ref builds main, not the worktree's branch, and overwrites that slot: always name the ref.
 Evidence: 2026-12-28: merge of task/SYS-60 refused with 7 differing files (nami_gpu.c from SYS-58); merge of task/SYS-58 containing it passed as 7a6ef990; build-xnu_main-20261228-211526.log
+
+### L33 · 2026-12-28 21:46 · SYS-59/claude · r27-sys59-1 (265D2B48) · observed
+Boot-image packing traps: pa27 mkimage with a base whose cmdline is near 591 bytes refuses 'cmdline 610 bytes' because it appends sweetrtcoff=; MKIMAGE_RTCOFF=0 packs it. build-device-kexts.py --kernel wants the unpacked Mach-O (gunzip the builds/xnu/*/kernel.*.nami.gz first), and its error goes to stderr, so piping 2>&1 through tail can hide it behind buffered 'built' lines.
+Evidence: SYS-59 2026-12-28, r27-sys59-1 build logs

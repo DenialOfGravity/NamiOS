@@ -2,7 +2,7 @@
 
 [kext]
 name = "NamiRT5514"
-version = "2.0.0"
+version = "2.0.1"
 kpi_abi_version = 2
 category = "periph/audio"
 status = "verified"

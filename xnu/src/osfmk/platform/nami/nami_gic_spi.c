@@ -10,13 +10,17 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI) && HAS_GIC_V3
 
 #include <libkern/section_keywords.h>
+#include <arm/cpu_data_internal.h>
 #include <arm64/proc_reg.h>
 #include <arm64/nami_gic_spi.h>
+#include <kern/clock.h>
+#include <kern/cpu_number.h>
 #include <kern/debug.h>
 #include <machine/atomic.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
+#include "nami_irq_sync.h"
 
 /* Overwritten from /arm-io/gic virtual-timer-intid in pe_init_fiq(); 27 is the ARMv8 default. */
 SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = 27;
@@ -45,6 +49,14 @@ SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = 27;
 #define NAMI_IRQ_ENODEV         19
 #define NAMI_IRQ_EINVAL         22
 #define NAMI_IRQ_ENOTSUP        45
+#define NAMI_IRQ_ETIMEDOUT      60
+
+/*
+ * How long detach waits for a running handler. Handlers take microseconds; one that is
+ * still running after this long is waiting for something the caller holds (or its CPU
+ * stopped), and waiting on would hang.
+ */
+#define NAMI_IRQ_DETACH_WAIT_MS 20
 
 static inline uint32_t
 nami_gic_read32(vm_offset_t addr)
@@ -59,14 +71,14 @@ nami_gic_write32(vm_offset_t addr, uint32_t value)
 }
 
 struct nami_irq_slot {
-	void   (*fn)(void *arg);
-	void    *arg;
+	struct nami_irq_pair pair;
 	bool     wake;
 	uint8_t  wake_class;
 };
 
 static struct nami_irq_slot nami_spi[NAMI_SPI_MAX];
 static struct nami_irq_slot nami_espi[NAMI_ESPI_COUNT];
+static struct nami_irq_cpu nami_irq_cpus[MAX_CPUS];
 static bool (*_Atomic nami_lpi_dispatcher)(uint32_t intid);
 static void (*_Atomic nami_gic_cpu_resume_hook)(vm_offset_t gicr_pe_base);
 static uint32_t _Atomic nami_spi_lock;
@@ -271,11 +283,10 @@ nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void *arg), void 
 		uint32_t n = intid - NAMI_GIC_ESPI_BASE;
 		nami_gic_write32(gicd_base + GICD_ICENABLERE(n / 32u), 1u << (n % 32u));
 		nami_gicd_rwp(gicd_base);
-		slot->arg = arg;
-		slot->fn = fn;
+		nami_irq_pair_write(&slot->pair, fn, arg);
 		slot->wake = wake;
 		slot->wake_class = wake_class;
-		__builtin_arm_dmb(DMB_ISH);
+		__builtin_arm_dmb(DMB_OSH); /* before the Device writes that let it fire */
 		uint32_t grp = nami_gic_read32(gicd_base + GICD_IGROUPRE(n / 32u));
 		nami_gic_write32(gicd_base + GICD_IGROUPRE(n / 32u), grp | (1u << (n % 32u)));
 		uint32_t cfg = nami_gic_read32(gicd_base + GICD_ICFGRE(n / 16u));
@@ -289,11 +300,10 @@ nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void *arg), void 
 	} else {
 		nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32u), 1u << (intid % 32u));
 		nami_gicd_rwp(gicd_base);
-		slot->arg = arg;
-		slot->fn = fn;
+		nami_irq_pair_write(&slot->pair, fn, arg);
 		slot->wake = wake;
 		slot->wake_class = wake_class;
-		__builtin_arm_dmb(DMB_ISH);
+		__builtin_arm_dmb(DMB_OSH); /* before the Device writes that let it fire */
 		uint32_t cfg = nami_gic_read32(gicd_base + GICD_ICFGR(intid / 16u));
 		uint32_t bit = 2u << (2u * (intid % 16u));
 		nami_gic_write32(gicd_base + GICD_ICFGR(intid / 16u), edge ? (cfg | bit) : (cfg & ~bit));
@@ -330,13 +340,38 @@ nami_gic_irq_detach(uint32_t intid)
 		nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32u), 1u << (intid % 32u));
 	}
 	nami_gicd_rwp(gicd_base);
-	slot->fn = NULL;
-	slot->arg = NULL;
+	nami_irq_pair_write(&slot->pair, NULL, NULL);
 	slot->wake = false;
 	slot->wake_class = 0;
-	__builtin_arm_dmb(DMB_ISH);
 	nami_spi_unlock_irqrestore(ie);
-	return 0;
+	/* Not under nami_spi_lock: the running handler may take it (mask, affinity). */
+	return nami_gic_irq_synchronize(intid) ? 0 : -NAMI_IRQ_ETIMEDOUT;
+}
+
+static bool
+nami_irq_wait_expired(void *ctx)
+{
+	return mach_absolute_time() >= *(const uint64_t *)ctx;
+}
+
+bool
+nami_gic_irq_synchronize(uint32_t intid)
+{
+	/*
+	 * An interrupt handler (of this INTID or another) or a timer callback does not wait:
+	 * it would wait for itself, or two handlers for each other.
+	 */
+	if (ml_at_interrupt_context()) {
+		return true;
+	}
+	uint64_t interval = 0;
+	nanoseconds_to_absolutetime((uint64_t)NAMI_IRQ_DETACH_WAIT_MS * NSEC_PER_MSEC, &interval);
+	uint64_t deadline = mach_absolute_time() + interval;
+	if (nami_irq_cpus_wait(nami_irq_cpus, MAX_CPUS, intid, nami_irq_wait_expired, &deadline)) {
+		return true;
+	}
+	kprintf("SWEET GIC: intid %u handler still running %d ms after detach\n", intid, NAMI_IRQ_DETACH_WAIT_MS);
+	return false;
 }
 
 void
@@ -411,14 +446,14 @@ nami_gic_collect_wake_irqs(struct nami_gic_wake_irq *out, uint32_t max_count)
 		return 0;
 	}
 	for (uint32_t id = 32u; id < NAMI_SPI_MAX && n < max_count; id++) {
-		if (nami_spi[id].wake && nami_spi[id].fn != NULL) {
+		if (nami_spi[id].wake && nami_spi[id].pair.fn != NULL) {
 			out[n].intid = id;
 			out[n].wake_class = nami_spi[id].wake_class;
 			n++;
 		}
 	}
 	for (uint32_t i = 0; i < NAMI_ESPI_COUNT && n < max_count; i++) {
-		if (nami_espi[i].wake && nami_espi[i].fn != NULL) {
+		if (nami_espi[i].wake && nami_espi[i].pair.fn != NULL) {
 			out[n].intid = NAMI_GIC_ESPI_BASE + i;
 			out[n].wake_class = nami_espi[i].wake_class;
 			n++;
@@ -468,19 +503,44 @@ sweet_gic_cpu_resume(void)
 	__builtin_arm_isb(ISB_SY);
 }
 
+/*
+ * The only caller is sleh_irq() (interrupts off, before EOI). The CPU's mark is up from
+ * before the slot is read until the handler returned; see nami_irq_sync.h.
+ */
 bool
 sweet_spi_dispatch(uint32_t intid)
 {
+	bool (*lpi_fn)(uint32_t) = NULL;
+	struct nami_irq_slot *slot = NULL;
+
 	if (intid >= NAMI_GIC_LPI_BASE) {
-		bool (*lpi_fn)(uint32_t) = os_atomic_load(&nami_lpi_dispatcher, acquire);
-		return (lpi_fn != NULL) ? lpi_fn(intid) : false;
+		lpi_fn = os_atomic_load(&nami_lpi_dispatcher, acquire);
+		if (lpi_fn == NULL) {
+			return false;
+		}
+	} else {
+		slot = nami_gic_slot(intid);
+		if (slot == NULL) {
+			return false; /* SGI or PPI: nothing can be attached there */
+		}
 	}
-	struct nami_irq_slot *slot = nami_gic_slot(intid);
-	if (slot == NULL || slot->fn == NULL) {
-		return false;
+
+	struct nami_irq_cpu *cpu = &nami_irq_cpus[cpu_number()];
+	bool handled = false;
+
+	nami_irq_cpu_enter(cpu, intid);
+	if (lpi_fn != NULL) {
+		handled = lpi_fn(intid);
+	} else {
+		void *arg;
+		nami_irq_fn_t fn = nami_irq_pair_read(&slot->pair, &arg);
+		if (fn != NULL) {
+			fn(arg);
+			handled = true;
+		}
 	}
-	slot->fn(slot->arg);
-	return true;
+	nami_irq_cpu_exit(cpu);
+	return handled;
 }
 
 void

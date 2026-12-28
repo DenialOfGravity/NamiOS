@@ -18,7 +18,7 @@ bool nami_pm_sleep_disabled(void);
 bool nami_pm_prevent_idle_sleep(void);
 bool nami_pm_display_is_on(void);
 
-/* Exported/external ABI entry points (NAMI_KPI_ABI_VERSION = 1) */
+/* Exported/external ABI entry points (part of the KPI ABI, NAMI_KPI_ABI_VERSION) */
 void sweet_pm_notify_syssleep_changed(void);
 void sweet_pm_notify_display_changed(bool off);
 void sweet_pm_ac_eval(void);

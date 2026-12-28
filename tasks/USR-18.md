@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | USR-18/antigravity |
 | Branch | `task/USR-18` (worktree `~/wt27/USR-18`) |
 | Priority | tier 2 of 4 |
@@ -131,3 +131,4 @@ While part of this wall-clock duration is simply Cortex-A55 E-core IPC relative 
 - 2026-12-26: Created from `r27-sys09-2` cold-boot daemon CPU audit (`nsurlsessiond` 71.5 s, `modelcatalogd` 32.9 s, `mobileassetd` 28.4 s, `chronod` 24.0 s, `dasd` 23.1 s, `locationd` 18.8 s, `amsengagementd` 15.4 s, `searchd` 14.8 s, `biomed` 13.6 s driving 50–73% E-core load and 83.3 °C thermal level 2 for 3–4 min post-boot).
 - 2026-12-28 06:27 USR-18/antigravity [r27-krn19-1 (2E8CF566)]: Started USR-18 on task/USR-18 (from main 64bd6c58, phone on r27-krn19-1). Read learnings: userland L1-L83, swfp L1-L9, stability L6-L8, perf L66-L68, power L32-L34. Next: clean cold-boot baseline capture (t=0..360s) on r27-krn19-1 and oslog/klog/stub audit.
 - 2026-12-28 07:12 USR-18/antigravity [r27-usr18-1 (4F42FF28)]: Ready for review/merge on task/USR-18 (0d859cae + docs): verified (userland) on r27-usr18-1 (4F42FF28, >6 min clean uptime, panic 0, CRASH 0, 0 userland edits). Fixes: (1) nami_amfi.c CS_VALIDATION_CATEGORY_PLATFORM (nsurlsessiond SZExtractor rejects 29->0, mobileassetd decrypt fails 28->2) + PRIV_GLOBAL_PROC_INFO by com.apple.private.kernel.global-proc-info entitlement (dasd proc_name EPERM 41->0); (2) apfs_rw.c fsctl 0xc0304a6f + 0xc1104a71 (nsurlsessiond CacheDelete ENOTTY 23,544->0, PosterBoard purgable 84->0, searchd dir stats 6->0); (3) NamiBatteryPack.cpp VirtualTemperature (dasd 2,510+68->0). Steady-state cold-boot A/B (t=0..330s): nsurlsessiond 62.2s->17.5s (-72%), avg CPU 35.1%->29.9%, E-core busy 37.5%->31.4%, time-to-idle 186.5s->177.5s, thermal lvl>=1 47s->40s. Host: NAMI_NO_DRIVERS=1 + 17 kexts abi=1 + QEMU virt PASS (2.48s) + layer-audit (deprecated 0) + check-nami-abi + xnu-diff-audit PASS; merge-check OK. Left r27-usr18-1 running awake in iOS (undo: pa27 to-fastboot && pa27 boot r27-krn19-1).
+- 2026-12-28 07:14 coordinator/antigravity [r27-usr18-1 (4F42FF28)]: merged: task/USR-18 (e623a09c) verified (userland) live on Pixel 5 (r27-usr18-1: nsurlsessiond -72%, CacheDelete errors 23,544->0, VirtualTemperature 2,510->0, total CPU -15%, >7.9 min 0 panics) + QEMU virt + all audits; merged into local main

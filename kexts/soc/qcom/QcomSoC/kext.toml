@@ -2,7 +2,7 @@
 
 [kext]
 name = "QcomSoC"
-version = "2.0.1"
+version = "2.0.2"
 kpi_abi_version = 2
 category = "soc/qcom"
 status = "verified"
@@ -11,6 +11,8 @@ in_tree = true
 generic = false
 depends = []
 platform = true                   # other kexts may call it directly, one way (SYS-62)
+platform_abi_version = 1          # matches NAMI_QCOM_SOC_ABI_VERSION in qcom/nami_qcom_soc.h (SYS-64)
+extra_cflags = ["-DNAMI_QCOM_SOC_PROVIDER=1"]
 description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU) and the modem processor's link (bring-up, IPCC/GLINK/QRTR, SMEM, file service, restart notices)"
 feature = "power, storage and USB"
 sources = [

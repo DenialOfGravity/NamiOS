@@ -2,13 +2,14 @@
 
 Everything needed to compile, version, and check a drop-in kext (`.kext`) for NamiOS without building the kernel first, except the compiler:
 
-- `include/nami/core/`, `include/nami/iokit/`, `include/pexpert/`: NamiOS's KPI ABI v2 interface (`NAMI_KPI_ABI_VERSION = 2u`, including `NamiSurface.h`, `NamiTrace.h`, and `SweetMotion.h`)
+- `include/nami/core/`, `include/nami/qcom/`, `include/nami/iokit/`, `include/pexpert/`: NamiOS's KPI ABI v2 interface (`NAMI_KPI_ABI_VERSION = 2u`, including `NamiSurface.h`, `NamiTrace.h`, `SweetMotion.h`, and the versioned `QcomSoC` platform header `nami_qcom_soc.h`)
 - `include/Kernel.framework/`, `include/EXTERNAL_HEADERS/`: the headers of the open-source XNU kernel this release is built from
 - `kpi-exports.txt`: the kernel functions a kext may call (KPI v2 only; v1 compat shims were removed)
 - `nami-kext-sdk.json`: SDK manifest (`kpi_abi_version = 2`)
 - `tools/`:
-  - `mk-nami-kext.py`: compiles a kext (`--kext-toml` or `--bundle-meta` stamps `NAMI_KEXT_META` and validates SemVer & ABI)
-  - `nami-kext-link.py`: inspects and prelink-checks a kext against a base kernel
+  - `mk-nami-kext.py`: compiles a kext (`--kext-toml` or `--bundle-meta` stamps `NAMI_KEXT_META` and validates SemVer, KPI ABI, and platform ABI)
+  - `nami-kext-link.py`: inspects and prelink-checks a kext against a base kernel (including versioned platform kext interfaces)
+  - `nami_links.py`: inter-kext link, loop, and platform ABI rules
   - `kext_version.py`: validates SemVer and checks/bumps `version` in `kext.toml` across releases
 
 You need Python 3, a clang that accepts `-mkernel` and `-fapple-kext` for arm64 iOS, and Apple's open-source linker

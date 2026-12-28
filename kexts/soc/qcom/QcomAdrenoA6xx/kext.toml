@@ -2,7 +2,7 @@
 
 [kext]
 name = "QcomAdrenoA6xx"
-version = "2.0.1"
+version = "2.0.2"
 kpi_abi_version = 2
 category = "soc/qcom"
 status = "verified"
@@ -12,6 +12,8 @@ generic = false
 depends = ["QcomSoC", "QcomDisplayMDSS"]
 description = "Qualcomm Adreno A6xx GPU, GMU, LLCC, memory pool, and IOAcceleratorES"
 feature = "graphics"
+# SYS-64 temporary until SYS-62 step 4 merges and nami_qcom_gpu.c includes nami_qcom_soc.h directly.
+extra_cflags = ["-include", "nami_qcom_soc.h"]
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_gpu.c",
   "xnu/src/bsd/dev/nami/qcom/nami_gpu_perf.c",

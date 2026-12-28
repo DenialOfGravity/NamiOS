@@ -35,12 +35,13 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `NamiHapticDRV2624` | TI haptics driver | – |
 | `NamiNFCST54J` | ST NFC controller | – |
 | `NamiRT5514` | Realtek microphone DSP | – |
-| `NamiFPC` | FPC fingerprint sensor | `QcomSoC` (its TrustZone calls) |
+| `NamiFPC` | FPC fingerprint sensor | – |
 | `NamiPMICQcom` | Qualcomm charger, buttons, torch | `QcomSoC` |
 
 A dash means that the kext needs only the base kernel. The GPU and display kexts need each other, so always pack both.
-Audio, modem and Wi-Fi/Bluetooth do not need one another: they meet through `core/` and `QcomSoC`, and each can be left
-out. Chips with a dash reach their bus through `core/nami_bus.h`, so they are not tied to Qualcomm. Leaving out or swapping a
+Audio, modem, Wi-Fi/Bluetooth and camera do not need one another: they meet through `core/` and `QcomSoC` (through its
+versioned interface header `qcom/nami_qcom_soc.h`), and each can be left out. Chips with a dash reach their bus through
+`core/nami_bus.h` and trusted apps through `core/nami_touchid.h`, so they are not tied to Qualcomm. Leaving out or swapping a
 `periph/` kext does not affect the others.
 
 ## Which phone uses which
@@ -70,6 +71,7 @@ in_tree = false                   # true if the sources are in xnu/src/
 generic = false                   # true only if it needs no particular hardware
 depends = []                      # other kexts that must be in the same pack: only platform kexts (below), each one used
 platform = false                  # true only for a chip layer other kexts may call directly (today QcomSoC)
+# platform_abi_version = 1        # optional, only with platform = true; verified against NAMI_KEXT_PLATFORM_PROVIDE
 description = "One-line summary"
 feature = "screen"                # what stops working without it; the installer shows this in its "Missing kexts" warning
 include_dirs = []                 # optional

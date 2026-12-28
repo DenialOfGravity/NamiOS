@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -244,6 +245,31 @@ def _probe_with(
     return st
 
 
+def _to_fastboot(st: DeviceStatus, want: str, log: LogFn, runner: RunnerFn, wait_s: float = 90) -> DeviceStatus:
+    """The phone in fastboot mode, the only one that starts an image from memory; from TWRP or Android it restarts into it."""
+    if st.connected and not st.matches_device:
+        raise InstallerError(f"Refusing to boot on mismatched device '{st.product}' (expected '{want}').")
+    if st.mode in ("twrp", "android"):
+        assert st.adb_path
+        log("Restarting the phone into fastboot mode...")
+        r = runner([st.adb_path, "-s", st.serial, "reboot", "bootloader"], 30)
+        if r.returncode != 0:
+            raise InstallerError(f"The phone did not restart into fastboot mode: {(r.stderr + r.stdout).decode(errors='replace').strip()}")
+        until = time.monotonic() + wait_s
+        while st.mode != "fastboot":
+            if time.monotonic() > until:
+                raise InstallerError("The phone restarted into fastboot mode, but this computer does not see it there. Check the cable. " + st.hint)
+            time.sleep(1)
+            st = probe_device(runner=runner, expected_device=want)
+        if not st.matches_device:
+            raise InstallerError(f"Refusing to boot on mismatched device '{st.product}' (expected '{want}').")
+    if not st.connected or st.mode != "fastboot":
+        raise InstallerError(f"Connect '{want}' in fastboot mode or TWRP.")
+    if st.unlocked is False:
+        raise InstallerError(f"The bootloader of '{want}' is locked. Unlock it first.")
+    return st
+
+
 def boot_twrp_ram(
     twrp_img: Path,
     log: LogFn = print,
@@ -251,7 +277,7 @@ def boot_twrp_ram(
     runner: RunnerFn = _default_runner,
     expected_device: str | None = None,
 ) -> None:
-    """RAM-boot TWRP over fastboot (never writes flash). Requires target device in Fastboot."""
+    """RAM-boot TWRP over fastboot (never writes flash). A phone in Android restarts into fastboot mode for it."""
     if not twrp_img.is_file():
         raise InstallerError(f"TWRP image not found: {twrp_img}")
     if twrp_img.read_bytes()[:8] != b"ANDROID!":
@@ -264,12 +290,7 @@ def boot_twrp_ram(
     want = expected_device or PIXEL_CODENAME
     if not dry_run:
         st = probe_device(runner=runner, expected_device=want)
-        if not st.connected or st.mode != "fastboot":
-            raise InstallerError(f"Phone must be in Fastboot mode to RAM-boot TWRP (current mode: {st.mode}).")
-        if not st.matches_device:
-            raise InstallerError(f"Refusing to boot TWRP on mismatched device '{st.product}' (expected '{want}').")
-        if st.unlocked is False:
-            raise InstallerError(f"Bootloader on '{want}' is LOCKED. Unlock the bootloader before booting TWRP.")
+        fb = _to_fastboot(st, want, log, runner).fastboot_path or fb
 
     cmd = [fb, "boot", _winpath_if_exe(fb, twrp_img)]
     log(f"RAM-booting TWRP: {' '.join(cmd)}")
@@ -639,6 +660,7 @@ def flash_device(
 
     Modes:
       - 'ram-boot'      : Safe RAM-only test boot (`fastboot boot boot.img`). Writes NOTHING to flash.
+                          From TWRP or Android the phone restarts into fastboot mode first.
       - 'push-twrp-zip' : Pushes the TWRP flashable ZIP to /sdcard/Download/ (or /tmp/) in TWRP.
       - 'flash-full'    : Direct USB install (streams rootfs to userdata/ios27 + flashes active boot slot).
                           Requires confirmed=True and verified unlocked target device!
@@ -658,12 +680,7 @@ def flash_device(
         if not fb:
             raise InstallerError("fastboot is missing. Get Android platform-tools first.")
         if not dry_run:
-            if not st.connected or st.mode != "fastboot":
-                raise InstallerError(f"Connect '{want}' in Fastboot mode for RAM boot (current: {st.mode}).")
-            if not st.matches_device:
-                raise InstallerError(f"Refusing to boot on mismatched device '{st.product}' (expected '{want}').")
-            if st.unlocked is False:
-                raise InstallerError(f"Bootloader on '{want}' is LOCKED.")
+            fb = _to_fastboot(st, want, log, runner).fastboot_path or fb
         cmd = [fb, "boot", _winpath_if_exe(fb, boot_img)]
         log(f"{'[dry-run] ' if dry_run else ''}RAM-booting (no flash writes): {' '.join(cmd)}")
         if not dry_run:

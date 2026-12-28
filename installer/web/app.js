@@ -168,6 +168,7 @@ function phoneSays() {
   return `${scan.device_model}, ${{ fastboot: 'in fastboot mode', twrp: 'in TWRP', android: 'running Android' }[device.mode]}.`;
 }
 const usable = mode => device && device.connected && device.matches_device && device.mode === mode && device.unlocked !== false && !busy();
+const startable = () => ['fastboot', 'twrp', 'android'].some(usable);   // the installer restarts the phone into fastboot mode itself
 
 function getTools() {
   return button('Get adb and fastboot', act(async () => {
@@ -185,9 +186,9 @@ function phoneSteps() {
   const install = usable('twrp') && (outs.twrp_zip || outs.rootfs_img) || usable('fastboot') && outs.sparse_img;
   $('phone-steps').replaceChildren(h('ol', { class: 'steps' },
     h('li', {}, h('p', {}, h('b', {}, 'Test the kernel. '), 'The phone starts it from memory, and nothing is written. You should see the swimming fish and then the kernel\'s text. iOS itself starts only after step 3.'),
-      button('Start from memory', start('flash', { mode: 'ram-boot' }), 'btn quiet', { disabled: !usable('fastboot') })),
-    h('li', {}, h('p', {}, h('b', {}, 'Start TWRP. '), twrp ? 'It also runs from memory. Go back to fastboot mode first.' : 'Add a TWRP image to your optional files, or start TWRP yourself.'),
-      button('Start TWRP', start('boot-twrp'), 'btn quiet', { disabled: !usable('fastboot') || !twrp })),
+      button('Start from memory', start('flash', { mode: 'ram-boot' }), 'btn quiet', { disabled: !startable() })),
+    h('li', {}, h('p', {}, h('b', {}, 'Start TWRP. '), twrp ? 'It also runs from memory. After the test, go back to fastboot mode first.' : 'Add a TWRP image to your optional files, or start TWRP yourself.'),
+      button('Start TWRP', start('boot-twrp'), 'btn quiet', { disabled: !startable() || usable('twrp') || !twrp })),
     h('li', {}, h('p', {}, h('b', {}, 'Install. '), `Writes iOS to ${part} and NamiOS to the boot partition. `, h('b', {}, 'Everything on that partition is erased.')),
       h('p', { class: 'actions' }, button('Install', act(async () => {
         const yes = await ask(`Erase ${part} and install?`, [`This erases the partition ${part} on the connected ${scan.device_model}` + (part === 'userdata' ? ', with all of Android\'s apps, photos and settings.' : '.'),
@@ -283,8 +284,9 @@ function changes() {
     if (yes) await api('kexts/start', { image: img.path, write: true, confirmed: true });
   };
   if (!changed()) {
-    return el.replaceChildren(h('h2', {}, 'Use this image'), h('p', {}, h('b', {}, 'Start it from memory first. '), 'Then nothing is written, and a restart brings back what is installed. ' + phoneSays()),
-      h('p', { class: 'actions' }, device && !device.fastboot_available ? getTools() : button('Start from memory', start('kexts/start', { image: img.path }), 'btn', { disabled: !usable('fastboot') }),
+    return el.replaceChildren(h('h2', {}, 'Use this image'), h('p', {}, h('b', {}, 'Start it from memory first. '), 'Then nothing is written, and a restart brings back what is installed. ' + phoneSays()
+        + (usable('twrp') || usable('android') ? ' To start the image, it restarts into fastboot mode first.' : '')),
+      h('p', { class: 'actions' }, device && !device.fastboot_available ? getTools() : button('Start from memory', start('kexts/start', { image: img.path }), 'btn', { disabled: !startable() }),
         button('Write to the phone', act(writeIt), 'btn quiet', { disabled: !usable('fastboot') && !usable('twrp') })));
   }
   const out = img.kexts.filter(k => !chosen.has(k.name)).map(k => k.name), fresh = [...chosen.keys()].filter(n => !original(n));

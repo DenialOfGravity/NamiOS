@@ -3,11 +3,13 @@
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from test_periph_fdt import CORE_INC, NAMI_FDT_C, build_dtb, cstr, u32s
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_periph_fdt import CORE_INC, NAMI_FDT_C, build_dtb, cstr, u32s  # noqa: E402
 
 DRIVER = Path(CORE_INC).parent / "periph" / "nami_rt5514.c"
 MAIN = r"""

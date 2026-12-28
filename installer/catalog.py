@@ -188,9 +188,18 @@ def build_cmdline(
     args.insert(rd_idx + 1, f"ufsroot={partition_name}")
     if enable_touchid:
         args.extend(prof.touchid_cmdline)
+    if not minimal:
+        # INS-03: normal installer images restart into the boot slot instead of stopping in fastboot.
+        # Kept out of devices/*/device.toml [boot.defaults] so pa27 RAM boots and bring-up images stay at 1.
+        if not any(a.split("=", 1)[0] in ("sweetrebootfb", "namirebootfb") for a in args):
+            args.append("sweetrebootfb=0")
     if extra_args:
         # Replace matching key=val args cleanly (XNU honors the first occurrence)
         extra_keys = {a.split("=", 1)[0] for a in extra_args if a.strip()}
+        if "namirebootfb" in extra_keys:
+            extra_keys.add("sweetrebootfb")
+        elif "sweetrebootfb" in extra_keys:
+            extra_keys.add("namirebootfb")
         args = [a for a in args if a.split("=", 1)[0] not in extra_keys]
         args.extend([a.strip() for a in extra_args if a.strip()])
     return " ".join(args)

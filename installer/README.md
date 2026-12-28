@@ -52,6 +52,8 @@ This starts a local server on `http://127.0.0.1:8766` and opens the installer in
 ./installer/ios27-installer build --inputs ~/ios27-redfin-installer/inputs --kexts ./namios-kexts-redfin-v27.3.tar.gz --output ~/ios27-redfin-installer/out
 
 # 5. Safe RAM-only test boot (writes NOTHING to flash)
+#    Note: the same boot.img sets sweetrebootfb=0 for normal installs, so Restart after a RAM test
+#    boots whatever OS is currently in the phone's boot slot (not fastboot).
 ./installer/ios27-installer flash --mode ram-boot --output ~/ios27-redfin-installer/out
 
 # 6. Copy the TWRP ZIP to your Pixel 5 in TWRP, or flash directly over USB
@@ -105,7 +107,7 @@ Run `./installer/ios27-installer check` to verify every tool and check disk spac
 
 A build for the Pixel 5 makes (other phones have their own codename in the names):
 - `namios-redfin-24C69-<partition>-twrp.zip` — Standard TWRP-flashable ZIP containing `META-INF/com/google/android/update-binary`, AVB-signed `boot.img`, and chunked gzip APFS slices (streams directly to UFS without filling `/tmp` RAM and skips empty zero regions).
-- `namios-redfin-24C69-<partition>-boot.img` — AVB-signed v3 Pixel 5 boot image (for safe RAM-only `fastboot boot` testing or direct flashing).
+- `namios-redfin-24C69-<partition>-boot.img` — AVB-signed v3 Pixel 5 boot image (for safe RAM-only `fastboot boot` testing or direct flashing). Normal installer builds pass `sweetrebootfb=0` so Restart on an installed NamiOS boots NamiOS again instead of stopping in fastboot. Because the same `boot.img` is used by `--mode ram-boot`, choosing Restart after a RAM-only test boots whatever is currently in the boot slot (use `namictl reboot-fastboot`, `--extra-bootarg sweetrebootfb=1`, or `--bringup` if you want Restart to return to fastboot).
 - `namios-redfin-24C69-<partition>.apfs.img` — Native R/W APFS rootfs image (`iOSRoot27`).
 - *(Optional `--sparse`)* `namios-redfin-24C69-<partition>.simg` — Android sparse image for direct `fastboot flash`.
 

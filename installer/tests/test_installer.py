@@ -290,15 +290,45 @@ def test_fbpk_parse_and_extract(tmp_path: Path):
 # ---- 2. Catalog, cmdline & proprietary exclusion tests ----
 
 def test_build_cmdline_variants():
+    from installer.catalog import build_bringup_cmdline, list_device_profiles, load_device_profile
+
     cl_default = build_cmdline(partition_name="userdata", enable_touchid=False)
     assert "rd=ufsroot0 ufsroot=userdata " in cl_default
     assert "sweettouchid=1" not in cl_default
     assert "sweetdsc=6" not in cl_default
+    assert "sweetrebootfb=0" in cl_default.split()
+    assert len(cl_default.encode("utf-8")) <= 591
 
     cl_tid = build_cmdline(partition_name="ios27", enable_touchid=True, extra_args=["sweetfb_hz=60"])
     assert "rd=ufsroot0 ufsroot=ios27 " in cl_tid
     assert "sweettouchid=1 sweetdsc=6" in cl_tid
     assert "sweetfb_hz=60" in cl_tid
+    assert "sweetrebootfb=0" in cl_tid.split()
+
+    # INS-03: normal installer cmdline sets sweetrebootfb=0 and stays under the 591-byte limit
+    # across all device packs (including redfin with Touch ID enabled), while bring-up omits it
+    # and extra_args overrides win.
+    for codename in list_device_profiles():
+        prof = load_device_profile(codename)
+        assert "sweetrebootfb" not in prof.boot_defaults
+        assert "namirebootfb" not in prof.boot_defaults
+        for tid in (False, True):
+            cl = build_cmdline(partition_name="userdata", enable_touchid=tid, device=prof)
+            assert "sweetrebootfb=0" in cl.split(), f"{codename} tid={tid} missing sweetrebootfb=0"
+            assert len(cl.encode("utf-8")) <= 591, f"{codename} tid={tid} cmdline too long: {len(cl)}"
+        cl_bringup = build_bringup_cmdline(partition_name="userdata", device=prof)
+        assert "sweetrebootfb=0" not in cl_bringup.split()
+        assert "namirebootfb=0" not in cl_bringup.split()
+
+    cl_override = build_cmdline(partition_name="userdata", enable_touchid=True, extra_args=["sweetrebootfb=1"])
+    assert "sweetrebootfb=1" in cl_override.split()
+    assert "sweetrebootfb=0" not in cl_override.split()
+    assert len(cl_override.encode("utf-8")) <= 591
+
+    cl_override_nami = build_cmdline(partition_name="userdata", enable_touchid=True, extra_args=["namirebootfb=1"])
+    assert "namirebootfb=1" in cl_override_nami.split()
+    assert "sweetrebootfb=0" not in cl_override_nami.split()
+    assert len(cl_override_nami.encode("utf-8")) <= 591
 
 
 def test_proprietary_denylist_blocks_apple_and_firmware():

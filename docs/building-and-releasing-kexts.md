@@ -155,10 +155,17 @@ NAMI_STARTUP_ENTRY(20, "mypanel", mypanel_init);
 ### 3.2 Compile and check it
 
 You need the toolchain from [`tools/agent/localbuild/`](../tools/agent/localbuild/README.md) (its patched clang and Apple's
-linker) and one kernel build, which also installs XNU's kernel headers.
+linker) and XNU's kernel headers. The headers come from either of these:
 
-> The `nami-kext-sdk-*.tar.gz` in a release holds only NamiOS's own headers and the list of exported functions. It does not
-> contain XNU's headers, so it cannot replace that kernel build yet.
+- **one kernel build** in this repository, which installs them, or
+- **the kext SDK**, `nami-kext-sdk-*.tar.gz` from a release, without any kernel build. Run the commands below in the unpacked
+  folder. It gives the same `.kext`, byte for byte. In a repository, name it with `--sdk DIR`.
+
+> The SDK in `v27.3-alpha3` and older lacks XNU's headers and cannot compile a kext. Use a newer one, or make one from a repository
+> that has built a kernel: `python3 tools/mk-nami-kext.py --export-sdk DIR`.
+>
+> The SDK leaves out Apple's `corecrypto` headers, which must not be passed on. A kext that uses `libkern/crypto/*` or
+> `sys/cprotect.h` needs the kernel build.
 
 ```bash
 python3 tools/mk-nami-kext.py -o out/NamiPanelMyPanel.kext nami_panel_mypanel.c
@@ -291,6 +298,8 @@ and checksums. It uploads nothing.
 ```bash
 python3 tools/mk-release.py --out dist/release-v27.3 --tag v27.3 --device redfin --build-kexts
 ```
+
+The SDK in it takes XNU's headers from your last kernel build, and packing stops if there are none.
 
 **One archive** for the installer: `./installer/ios27-installer pack-oss --generic-kernel KERNEL --kexts-dir DIR
 --include-kext-sdk --output dist/namios-oss.tar.gz`.

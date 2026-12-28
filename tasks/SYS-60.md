@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-60` (worktree `~/wt27/SYS-60`) |
 | Priority | tier 2 of 4 |
@@ -75,3 +75,4 @@ B for clocks and display, with a kext declining when it finds no profile for its
 
 ## Result log
 - 2026-12-28 19:56 SYS-60/claude [r27-alpha5-1 (F3C4511B)]: step 1 gate committed; host test passes; next: audits, pack builds, one Pixel 5 RAM boot. Learnings read: camera L1-L11, display L22-L42, video L1, boot L1-L11 (display L41, boot L5 relevant).
+- 2026-12-28 20:33 SYS-60/claude [r27-sys60-1 (F3C4511B)]: step 1 (gate) done, not merged: task/SYS-60 d4f543c2. Host: chip-gate test, layer/ABI/sync audits, full kernel+layer audit, 5 device packs verified. RAM boot r27-sys60-1 (alpha5 nodrivers kernel 51db5926 + these kexts, F3C4511B): no gate declined, no panic; verified (userland) home screen (panel shot, ubwc_disp 0 then restored), injected touch, Camera rear stream + front preview, VideoToolbox HW decode h264+hevc. Left: phone RAM-running r27-sys60-1, free for SYS-58; slot fallback untouched. Unchecked: finger touch, on-screen video, bramble/barbet live FDT strings, sunfish/flame. merge-check refuses (new qcom header counts as base file): needs a full-kernel boot before merge. Next: coordinator review; steps 2-4 open. Learnings read: camera, display, kernel, build entries named by pa27 start.

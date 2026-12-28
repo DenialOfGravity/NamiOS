@@ -34,7 +34,7 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 extern void IOSleep(unsigned milliseconds);
-#include "nami_spmi.h"
+#include "nami_qcom_soc.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_charge_model.h"
 #include "nami_fdt.h"
@@ -583,7 +583,6 @@ sweet_charger_full_count(void)
  * Reads VBAT/IBAT once per second in ts_thread and caps silver/gold/prime via
  * sweet_cpufreq_bcl_cap() (orthogonal to thermal cap) with hysteresis.
  */
-extern int sweet_cpufreq_bcl_cap(unsigned dom, uint32_t max_khz);
 extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 
 static const uint32_t bcl_cap_khz[3][3] = {

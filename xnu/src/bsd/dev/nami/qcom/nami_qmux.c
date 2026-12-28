@@ -76,7 +76,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include "nami_bb.h"
+#include "nami_qcom_soc.h"
 #include "nami_audio.h"
 #include "nami_ipa.h"
 #include "nami_pdp.h"

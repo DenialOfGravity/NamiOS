@@ -58,7 +58,7 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include "nami_spmi.h"
+#include "nami_qcom_soc.h"
 #include "nami_ife.h"
 #include "nami_qcom_chip.h"
 #include <vm/memory_types.h>

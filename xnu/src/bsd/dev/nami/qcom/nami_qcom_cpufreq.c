@@ -54,6 +54,7 @@
 #include "nami_fdt.h"
 #include "nami_stall.h"                /* 1311 */
 #include "nami_kpi.h"
+#include "nami_qcom_soc.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern uint64_t sweet_cpu_idle_abs(int cpu);    /* osfmk/kern/sched_prim.c (0961) */

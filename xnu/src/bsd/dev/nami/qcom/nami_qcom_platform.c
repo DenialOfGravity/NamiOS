@@ -21,10 +21,15 @@
 #include "nami_kpi.h"
 #include "nami_pmic.h"
 #include "nami_qcom_pmic_profile.h"
+#include "nami_qcom_soc.h"
 #include "nami_reboot.h"
 #include "nami_rtc.h"
 #include "nami_stall.h"
 #include "nami_wdt.h"
+
+#ifdef NAMI_KEXT_BUILD
+NAMI_KEXT_PLATFORM_PROVIDE("QcomSoC", NAMI_QCOM_SOC_ABI_VERSION);
+#endif
 
 /* --- Qualcomm APSS Watchdog (qcom,wdt) --- */
 #define QCOM_WDT_RST            0x04u

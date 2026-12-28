@@ -38,7 +38,7 @@
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
-#include "nami_bb.h"
+#include "nami_qcom_soc.h"
 #include "nami_stall.h"    /* 1311 */
 #include "nami_wlan.h"
 #include <libkern/crypto/aes.h>
@@ -49,9 +49,6 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
-extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-#include "nami_qcom_scm.h"
-extern int sweet_qmp_send(const char *msg);
 extern volatile int sweet_display_off;
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
@@ -65,9 +62,6 @@ extern void flame_wlan_kern_left(int32_t status);
 extern void flame_wlan_kern_link(bool up, const struct fw_link *info);
 extern void flame_wlan_kern_rssi(int16_t rssi, uint16_t tx_rate, const uint8_t bssid[6]);
 extern void flame_wlan_kern_rx(const uint8_t *frame, size_t len);
-
-/* Exported by sweet_bb.c */
-extern bool sbb_srv_lookup(uint32_t svc, uint32_t *node_out, uint32_t *port_out);
 
 #define WLOG(fmt, ...)  printf("SWEET WLAN: " fmt "\n", ##__VA_ARGS__)
 #ifndef MIN

@@ -7,8 +7,16 @@
 #define _SWEET_BB_H_
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
+#ifdef KERNEL
+#include <mach/vm_types.h>
 #include <sys/ioccom.h>
+#endif
 #include "nami_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define SBB_LINK                0x01u   /* kernel GLINK/QRTR to the modem + /dev/sweet-mqrtr (wland's link backend) */
 #define SBB_DATA                0x10u   /* 1075 pdp_ip0..7 + 1076 kernel IPA data path (sweet_ipa.c; implies SBB_LINK) */
@@ -148,11 +156,13 @@ struct sbb_modem_ops {
 int sbb_register_modem_ops(const struct sbb_modem_ops *ops);
 const struct sbb_modem_ops *sbb_modem(void);    /* never NULL: an empty table when no modem driver is there */
 
+#ifdef KERNEL
 /* sweet_bb.c helpers for sweet_mpss.c */
 int sbb_smem_alloc(unsigned item, uint32_t size, vm_offset_t *va);
 int sbb_smem_get_va(unsigned item, vm_offset_t *va, uint32_t *size);
 void sbb_ipcc_send(uint32_t id);
 int sbb_link_up_now(uint32_t timeout_ms, const char *why);
+#endif
 
 /* sweet_mpss.c */
 void sweet_mpss_init(void);
@@ -197,4 +207,8 @@ bool sbb_srv_lookup(uint32_t svc, uint32_t *node_out, uint32_t *port_out);
 
 /* sweet_abp.c */
 void sweet_abp_set_ready(bool ready, const char *why);
+
+#ifdef __cplusplus
+}
+#endif
 #endif

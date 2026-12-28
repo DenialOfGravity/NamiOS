@@ -35,12 +35,10 @@
 #include "nami_fdt.h"
 #include "nami_bt.h"
 #include "nami_bt_vsc.h"
-#include "nami_geni.h"
-#include "nami_tlmm.h"
+#include "nami_qcom_soc.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 
 void sweet_bt_start(void);
 

@@ -8,6 +8,10 @@
 #include <stdbool.h>
 #include "nami_abi.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define SWEET_SSR_MODEM         0u
 #define SWEET_SSR_ADSP          1u
 #define SWEET_SSR_MDM_PORT      0x4500u /* our SSCTL client port on the kernel's modem QRTR (wland may not write from it) */
@@ -35,4 +39,8 @@ struct sweet_ssr_adsp_ops {
 int sweet_ssr_register_adsp_ops(const struct sweet_ssr_adsp_ops *ops);
 /* sweet_ufs.c */
 extern int sweet_ufs_recover;
+
+#ifdef __cplusplus
+}
+#endif
 #endif

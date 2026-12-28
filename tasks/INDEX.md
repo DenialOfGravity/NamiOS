@@ -24,7 +24,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [TEL-09](TEL-09.md) | Enable cellular IPv6 on pdp_ip0 and stage Dual-SIM / eSIM (P2 eUICC + P1 DSDS) bring-up | unassigned | tier 3 of 4 | 4/5 (unlocks native IPv6 / IPv4v6 / CLAT46 cellular data on `pdp_ip0` with a small kernel patch, and lays out the staged roadmap for P2 eSIM and P1+P2 DSDS) / 2/5 for Part A (IPv6), 4/5 for Part B (Dual-SIM/eSIM) | light for Part A (1 `pa27 cycle` RAM boot, `ifconfig pdp_ip0` + IPv6 curl/ping over cellular with Wi-Fi off); heavy for Part B (SIM/eSIM provisioning, QMI_NAS muxing) | yes (SIM PIN unlock + cellular IPv6 check with Wi-Fi off; eSIM profile / Dual-SIM testing if Part B is pursued) | TEL-02 (done), TEL-03 (done); **shares `sweet_ipa.c:1510` IPv6 TX fix with `TEL-07`** |
 | [SYS-49](SYS-49.md) | Releases take only builds that match main; no push while redfin.toml misses what done tasks installed | claude | - | 4/5 / 2/5 | none | no | nothing |
 
-## todo (8)
+## todo (9)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -36,6 +36,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [USR-17](USR-17.md) | Boot-stability follow-ups — early query_displays race, boot widget watchdog kills, and post-KRN-15 silent-death verification | unassigned | tier 3 of 4 | 3/5 (cleans up early-boot `chronod`/`replicatord`/`contextstored` `SIGABRT`s and widget watchdog kills so widgets load cleanly on the first try after boot, and closes the `PWR-25` <80 s silent-death question post-`KRN-15`) / 3/5 | medium (repeat RAM boots to verify post-`KRN-15` boot reliability + `pa27 trace` / `klog` profiling of t=40–130 s boot CPU/thermal/backboardd startup) | no (optional visual check that widgets populate on first try after boot) | KRN-15 (done), USR-12 (done), PWR-25 (done) |
 | [USR-21](USR-21.md) | Faster digital zoom on the CPU camera path (integer code from CowiOS) | unassigned | tier 4 of 4 | 2/5 (zoomed preview and video on the CPU path only) / 1/5 | light (Camera at 2x, before and after) | optional (a look at the zoomed picture) | SYS-40 (decide after it: the hardware path may make this unnecessary) |
 | [INS-04](INS-04.md) | Generalize installer for multi-device builds, firmware extraction, and boot v2/v3/v4 flashing | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
+| [SYS-50](SYS-50.md) | Vendor-neutral PCIe root-complex and GICv3 ITS/MSI bus broker in core/ | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 
 ## done (179)
 

@@ -448,3 +448,7 @@ Evidence: metal/core/render_encode.cpp (GPU-50 B29); hm3dtest LRZ random scenes 
 ### L107 · 2026-12-27 22:19 · GPU-50/claude · r27-tel08-1 (44737499) · observed
 When the AIR translator keeps a pointer (texture, buffer) in a local struct, one 'was this local stored in more than one block' flag is too coarse: SceneKit's commonprofile_frag keeps a surface reference beside colours written under branches and would be refused. The rule that is both safe and accepts it: record every store and load by byte range and block, and refuse a load only when a different overlapping store can reach it after the store it is given, including around a loop.
 Evidence: commit 38fa7caa (air_to_nir.c slot_note/slot_overlap/block_reaches); tests gpu50_slot_{member,path,loop}; seed rebuild 99 batches, SceneKit manifests compile
+
+### L108 · 2026-12-28 08:04 · GPU-51/gemini · r27-gpu51-1 (5F3F5777) · observed
+WaitFence inline fault status must be gated on NativeAdrenoParamsWaitFenceStatus (params.flags bit 1): NamiAcceleratorUserClient::externalMethod leaves structureOutputSize unchanged when a v2 method writes no output, so older kernels return stale zero bytes on WaitFence; userspace must check params.flags before skipping GetStatus (cuts waiter faultsDone from 23-26 us/CB to 0.3 us/CB on new kernels while staying safe on old ones).
+Evidence: GPU-51: NamiAccelerator.cpp WaitFence + transport_gpu51_fast_abi_and_fallback + Pixel 5 HM_PROF=30 (23.2-26.1 us -> 0.3-0.4 us/buffer)

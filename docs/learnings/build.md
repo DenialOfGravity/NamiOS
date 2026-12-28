@@ -112,3 +112,7 @@ Evidence: installer/aea.py, tools/namitool (task/INS-06 0487b33a): same DMG byte
 ### L27 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · inferred
 Apple's system image has 5,277 groups of hard links (26,733 names; the largest group has 6,208). An rsync without -H, as in the installer before INS-06 and tools/mkios27root-wsl.sh, turns them into separate copies, so images built that way have only 132 groups. bsd/miscfs/apfs reads and writes sibling records, so links can stay links; no image with all of them has started on the phone yet.
 Evidence: comparison of old and new trees, tasks/INS-06.md result log; apfs_fsw.c sib_put/sib_del
+
+### L28 · 2026-12-28 16:52 · INS-04/claude · r27-sys54-2 (659C515A) · observed
+The TWRP/fastboot boot image of one kernel, shim and kext set still differs from build to build: tools/mkadt.py puts os.urandom(256) into /chosen random-seed. To compare what two versions of the installer or tools make, replace os.urandom with a constant first; then boot.img and the TWRP update-binary are byte-identical when nothing else changed.
+Evidence: INS-04: installer at 5a46fac6 against task/INS-04, redfin and bramble images, 287 different bytes with the seed, 0 without

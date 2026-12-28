@@ -5,32 +5,42 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-47` (worktree `~/wt27/SYS-47`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
+| Priority | tier 3 of 4 |
+| Value / complexity | 4/5 (first thing contributors read) / 2/5 |
+| Phone use | none |
 | Owner needed | no |
 | Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-47` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-47` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Related | SYS-29, SYS-38, SYS-39, SYS-41 to SYS-46 |
+| Learnings | `build`, `tooling` |
+| Visual check | no |
+| Kernel changes | none |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+The guides describe the code as it was before SYS-39 to SYS-46 and the merges of 27 and 28 December: old file names, wrong kext
+dependencies, an example driver that does not compile, a local build guide from the iOS 16 project, and a README that lists finished work as
+open.
 
 ## Goal
 
+Every maintained Markdown file agrees with `main` of 28 December 2026 and is easy to follow. Dated records (learnings, result logs, the GPU
+audit) stay as they are. No code changes.
+
 ## Steps
 
-1. 
+1. Rewrite: `README.md`, the kext guide, `kexts/README.md`, the porting guide, the local build guide, the architecture, `xnu/README.md`,
+   `docs/README.md`.
+2. Update: `metal/README.md`, `installer/README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `devices/redfin/device.conf`, and smaller files with dead paths.
+3. Run the commands the guides show, as far as they need no phone.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
+- host-only: links and file names resolve; `validate-repo.py`, kext sync, ABI and layer audits and the tests pass; the example kext
+  compiles from the text of the guide, links against the base kernel, and QEMU boots with it.
 
 ## Stop and report if
+
+- A guide can only be made true by changing code.
 
 ## Result log
 

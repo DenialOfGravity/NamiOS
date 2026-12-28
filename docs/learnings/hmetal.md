@@ -452,3 +452,7 @@ Evidence: commit 38fa7caa (air_to_nir.c slot_note/slot_overlap/block_reaches); t
 ### L108 · 2026-12-28 08:04 · GPU-51/gemini · r27-gpu51-1 (5F3F5777) · observed
 WaitFence inline fault status must be gated on NativeAdrenoParamsWaitFenceStatus (params.flags bit 1): NamiAcceleratorUserClient::externalMethod leaves structureOutputSize unchanged when a v2 method writes no output, so older kernels return stale zero bytes on WaitFence; userspace must check params.flags before skipping GetStatus (cuts waiter faultsDone from 23-26 us/CB to 0.3 us/CB on new kernels while staying safe on old ones).
 Evidence: GPU-51: NamiAccelerator.cpp WaitFence + transport_gpu51_fast_abi_and_fallback + Pixel 5 HM_PROF=30 (23.2-26.1 us -> 0.3-0.4 us/buffer)
+
+### L109 · 2026-12-28 08:04 · GPU-51/gemini · r27-gpu51-1 (5F3F5777) · observed
+Hazard-driven compute WFI (HM_CS_HAZARD=1) tracks GPU VA intervals [lo, hi) using t->buffer()->gpuAddress()..+length() for textures: under HM_HEAP_ALIAS, Vision/Espresso aliases multiple MTLTextures into one NamiMetalHeap backing Buffer, so tracking the backing Buffer interval conservatively serializes aliased heap textures (bit-identical Vision hashes) while disjoint buffers/heaps overlap without per-dispatch WFI; CP-read UBOs/indirect args flush via closeCompute().
+Evidence: GPU-51: metal/core/compute.cpp + compute_test gpu51_compute_hazard_wfi_and_compact_table + Pixel 5 visiontest (4/4 networks bit-identical)

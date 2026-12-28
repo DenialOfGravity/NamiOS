@@ -82,3 +82,7 @@ Evidence: task/SYS-42 builds/xnu/task_SYS-42-5bec109695-nodrivers/errors.txt vs 
 ### L20 · 2026-12-28 03:58 · SYS-43/antigravity · r27-sys43-1 (1A315FFA) · observed
 Under XNU_KERNEL_PRIVATE=1 (used by monolithic XNU and in-tree kexts), vm_kern_xnu.h redirects kmem_alloc/kmem_free to unexported *_guard helpers, while Apple's xnu/src/config/Unsupported.exports exports _kmem_alloc:_kmem_alloc_external and _kmem_free:_kmem_free_external directly in kernel.development.nami; calling kmem_alloc_external/kmem_free_external avoids custom nami_kpi_kmem_* shims.
 Evidence: SYS-43 (f5b47471): all 17 kexts + NAMI_NO_DRIVERS=1 + full xnu-slot-0 build and prelink cleanly with 0 kpi violations in layer-audit.py
+
+### L21 · 2026-12-28 10:31 · SYS-47/claude · r27-ins03-1 (5F3F5777) · observed
+nami-kext-sdk (tools/mk-nami-kext.py --export-sdk, shipped in releases) holds only the headers of bsd/dev/nami/core, nami_board*.h and kpi-exports.txt. mk-nami-kext.py --sdk DIR then compiles with -nostdinc and only those folders, so every kext stops at the first system header ('stdbool.h' file not found): the SDK alone cannot build a kext. Kernel.framework headers come only from a local kernel build (~/redfin27-build/work/xnu-sdk), which is the default when --sdk is left out.
+Evidence: main d7bcd086: --sdk on an exported SDK fails for tools/tests/sample_kext/nami_sample_kext.c; without --sdk a panel kext compiles and nami-kext-link.py check passes; include_flags_for_tree() in tools/mk-nami-kext.py

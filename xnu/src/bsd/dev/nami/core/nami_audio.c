@@ -60,7 +60,8 @@ nami_audio_register_voice_route(int (*fn)(int route))
 int
 nami_audio_register_mic(const struct nami_mic_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_mic_ops", ops, NAMI_MIC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_mic_ops", ops, NAMI_MIC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&sa_mic_ops, ops, release);
@@ -70,7 +71,8 @@ nami_audio_register_mic(const struct nami_mic_ops *ops)
 int
 nami_audio_register_mic_codec(const struct nami_mic_codec_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_mic_codec_ops", ops, NAMI_MIC_CODEC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_mic_codec_ops", ops, NAMI_MIC_CODEC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&sa_mic_codec_ops, ops, release);
@@ -80,7 +82,8 @@ nami_audio_register_mic_codec(const struct nami_mic_codec_ops *ops)
 int
 nami_audio_register_amp(const struct nami_amp_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_amp_ops", ops, NAMI_AMP_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_amp_ops", ops, NAMI_AMP_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&sa_amp_ops, ops, release);

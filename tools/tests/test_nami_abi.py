@@ -11,9 +11,12 @@ Verifies:
        - NULL pointers rejected (EINVAL / false) without clobbering active ops,
        - mismatched `abi_version` (0, ver+1, UINT32_MAX) rejected with diagnostic
          log line on stderr (`-DNAMI_ABI_HOST_LOG`) and active ops untouched,
-       - mismatched `struct_size` (0, sizeof-4, sizeof+8) rejected with diagnostic
+       - mismatched `struct_size` (0, below the header, mid-member, longer) rejected with diagnostic
          log line on stderr and active ops untouched,
        - `offsetof(abi_version) == 0` and `offsetof(struct_size) == 4` verified.
+  2b. Growing tables (SYS-62): shorter tables are zero-extended into a copy the
+      core keeps, full-size ones are used in place, unregister works with the
+      caller's own pointer.
   3. C++20 (`-std=gnu++20`) compilation of `nami_abi.h` and C++-safe core ops
      headers using `NAMI_OPS_INIT(...)` and `NAMI_ABI_SET(...)`.
 """
@@ -156,7 +159,7 @@ test_camera_and_isp_abi(void)
 	bad_isp.abi_version = 0u;
 	assert(nami_camera_register_isp(&bad_isp, NULL) == EINVAL);
 	bad_isp = good_isp;
-	bad_isp.struct_size -= 8u;
+	bad_isp.struct_size -= 4u;
 	assert(nami_camera_register_isp(&bad_isp, NULL) == EINVAL);
 	assert(strcmp(nami_camera_isp_name(), "none") == 0);
 	assert(nami_camera_register_isp(&good_isp, NULL) == 0);
@@ -197,7 +200,7 @@ test_display_panel_dpu_abi(void)
 	bad_disp.abi_version = 2u;
 	assert(nami_display_register(&bad_disp) == EINVAL);
 	bad_disp = good_disp;
-	bad_disp.struct_size = 8u;
+	bad_disp.struct_size = 4u;
 	assert(nami_display_register(&bad_disp) == EINVAL);
 	assert(nami_display_register(&good_disp) == 0);
 	uint32_t w = 0, h = 0;
@@ -241,7 +244,7 @@ test_display_panel_dpu_abi(void)
 	bad_panel.abi_version = 0xffffffffu;
 	assert(nami_panel_register_ops(&bad_panel) == EINVAL);
 	bad_panel = good_panel;
-	bad_panel.struct_size -= 8u;
+	bad_panel.struct_size -= 4u;
 	assert(nami_panel_register_ops(&bad_panel) == EINVAL);
 	assert(nami_panel_registered_count() == 0);
 	assert(nami_panel_register_ops(&good_panel) == 0);
@@ -306,9 +309,115 @@ test_fdt_resolver_abi(void)
 	assert(nami_fdt_register_soc_resolver(&good));
 }
 
+static int short_reads;
+static bool stub_short_start(void) { short_reads++; return true; }
+
+/* A driver built before the table had its later members (SYS-62). */
+static void
+test_growing_tables(void)
+{
+	struct nami_demo_ops {
+		NAMI_ABI_HEADER;
+		bool (*start)(void);
+		bool (*pet)(void);
+		uint64_t late_value;
+		void (*late_fn)(void);
+	};
+	const uint32_t older = (uint32_t)offsetof(struct nami_demo_ops, pet);
+	struct nami_demo_ops full = {
+		NAMI_OPS_INIT(1, struct nami_demo_ops),
+		.start = stub_short_start,
+		.late_value = 7,
+	};
+	struct nami_demo_ops t = full;
+	const struct nami_demo_ops *in = &full, *got;
+
+	got = NAMI_ABI_ADOPT("demo", in, 1u);
+	assert(got == &full);                             /* equal: used in place */
+
+	/* Shorter: copied, later members read as zero although the caller's storage is not. */
+	t.struct_size = older;
+	t.late_value = 0x55;
+	in = &t;
+	for (int i = 0; i < 20; i++) {                    /* one call site, one slot per content */
+		got = NAMI_ABI_ADOPT("demo", in, 1u);
+		assert(got != NULL && got != &t);
+		assert(got->struct_size == older && got->start == stub_short_start);
+		assert(got->pet == NULL && got->late_value == 0 && got->late_fn == NULL);
+	}
+
+	/* Header only: everything absent. */
+	t.struct_size = 8u;
+	got = NAMI_ABI_ADOPT("demo", in, 1u);
+	assert(got != NULL && got->start == NULL);
+
+	t.struct_size = 0u;
+	assert(NAMI_ABI_ADOPT("demo", in, 1u) == NULL);
+	t.struct_size = 4u;                               /* shorter than the header */
+	assert(NAMI_ABI_ADOPT("demo", in, 1u) == NULL);
+	t.struct_size = older + 4u;                       /* cuts a member in half */
+	assert(NAMI_ABI_ADOPT("demo", in, 1u) == NULL);
+	t.struct_size = (uint32_t)sizeof(t) + 8u;         /* longer */
+	assert(NAMI_ABI_ADOPT("demo", in, 1u) == NULL);
+	t.struct_size = older;
+	t.abi_version = 2u;                               /* other version, even if shorter */
+	assert(NAMI_ABI_ADOPT("demo", in, 1u) == NULL);
+	in = NULL;
+	assert(NAMI_ABI_ADOPT("demo", in, 1u) == NULL);
+}
+
+static void
+test_growing_registrations(void)
+{
+	/* A shorter table still registers, and unregisters with the driver's own pointer. */
+	nami_camera_reset_for_test();
+	static struct nami_camera_ops cam = {
+		NAMI_OPS_INIT(NAMI_CAMERA_OPS_ABI_VERSION, struct nami_camera_ops),
+		.name = "old-cam",
+		.flags = NAMI_CAM_OPS_F_NO_DEV,
+	};
+	cam.struct_size = (uint32_t)offsetof(struct nami_camera_ops, debug_cmd);
+	assert(nami_camera_register_ops(&cam, NULL) == 0);
+	assert(strcmp(nami_camera_driver_name(), "old-cam") == 0);
+	nami_camera_unregister_ops(&cam);
+	assert(!nami_camera_is_registered());
+
+	/* Too short to carry flags: zero would mean "make a device node". */
+	struct nami_camera_ops noflags = cam;
+	noflags.struct_size = (uint32_t)offsetof(struct nami_camera_ops, flags);
+	assert(nami_camera_register_ops(&noflags, NULL) == EINVAL);
+
+	static struct nami_camera_isp_ops isp = {
+		NAMI_OPS_INIT(NAMI_CAMERA_ISP_OPS_ABI_VERSION, struct nami_camera_isp_ops),
+		.name = "old-isp",
+	};
+	isp.struct_size = (uint32_t)offsetof(struct nami_camera_isp_ops, get_status);
+	assert(nami_camera_register_isp(&isp, NULL) == 0);
+	assert(strcmp(nami_camera_isp_name(), "old-isp") == 0);
+	nami_camera_unregister_isp(&isp);
+	assert(strcmp(nami_camera_isp_name(), "none") == 0);
+
+	/* Required members are still required from a shorter table. */
+	nami_blkdev_reset_for_test();
+	struct nami_blkdev_info info = { .block_size = 4096, .max_xfer_bytes = 65536 };
+	struct nami_blkdev_ops blk = {
+		NAMI_OPS_INIT(NAMI_BLKDEV_OPS_ABI_VERSION, struct nami_blkdev_ops),
+		.name = "old-blk",
+		.read_blocks = stub_blk_read,
+		.write_blocks = stub_blk_write,
+	};
+	blk.struct_size = (uint32_t)offsetof(struct nami_blkdev_ops, write_blocks);
+	assert(nami_blkdev_register(&blk, NULL, &info) == EINVAL);
+	blk.struct_size = (uint32_t)offsetof(struct nami_blkdev_ops, flush);
+	assert(nami_blkdev_register(&blk, NULL, &info) == 0);
+	(void)stub_short_start;
+}
+
 int
 main(void)
 {
+	test_growing_tables();
+	test_growing_registrations();
 	test_blkdev_abi();
 	test_camera_and_isp_abi();
 	test_display_panel_dpu_abi();
@@ -406,7 +515,7 @@ main()
 	struct nami_display_caps dcaps{};
 	NAMI_ABI_SET(&dcaps, NAMI_DISPLAY_CAPS_ABI_VERSION);
 	assert(nami_abi_valid(&dcaps, dcaps.abi_version, dcaps.struct_size,
-	    NAMI_DISPLAY_CAPS_ABI_VERSION, sizeof(dcaps)));
+	    NAMI_DISPLAY_CAPS_ABI_VERSION, sizeof(dcaps), alignof(struct nami_display_caps)));
 	std::printf("CPP20 NAMI ABI TEST PASSED\n");
 	return 0;
 }

@@ -5,7 +5,7 @@ driver registration interfaces (SYS-23).
 
 Verifies:
   1. core/nami_abi.h defines NAMI_ABI_HEADER, NAMI_OPS_INIT, NAMI_ABI_SET,
-     nami_abi_valid(), and NAMI_ABI_CHECK.
+     nami_abi_valid(), and NAMI_ABI_ADOPT.
   2. core/nami_kpi.{h,c} define NAMI_KPI_ABI_VERSION and implement
      nami_kpi_abi_version().
   3. 100% of ops/registration structs in core/nami_*.h and bsd/sys/redwood_net.h
@@ -13,9 +13,10 @@ Verifies:
      any `nami_*_register*` / `nami_wlan_set_info` function):
        - begin with `NAMI_ABI_HEADER;` as their very first member,
        - define a `NAMI_*_ABI_VERSION` constant in their header,
-       - are validated with `NAMI_ABI_CHECK(..., <expected_ver>)` inside every
-         registration function body in core/*.c.
-  4. Zero hot-path inline helpers in core/nami_*.h invoke NAMI_ABI_CHECK.
+       - take their table from `NAMI_ABI_ADOPT(..., <expected_ver>)` (which extends a
+         shorter table, SYS-62) inside every registration function in core/*.c,
+         assigned back so the caller's pointer is not what gets stored.
+  4. Zero hot-path inline helpers in core/nami_*.h invoke NAMI_ABI_ADOPT.
   5. Every in-tree static ops table initializer in core/, qcom/, periph/, and
      iokit/Kernel/arm/nami/ uses NAMI_OPS_INIT(...) with the matching version
      macro and struct type.
@@ -116,7 +117,7 @@ def check_abi_header(errors: list[str]) -> None:
         errors.append(f"missing {os.path.relpath(abi_h, REPO_ROOT)}")
         return
     txt = open(abi_h, encoding="utf-8").read()
-    for sym in ("NAMI_ABI_HEADER", "NAMI_OPS_INIT", "NAMI_ABI_SET", "nami_abi_valid", "NAMI_ABI_CHECK"):
+    for sym in ("NAMI_ABI_HEADER", "NAMI_OPS_INIT", "NAMI_ABI_SET", "nami_abi_valid", "NAMI_ABI_ADOPT"):
         if sym not in txt:
             errors.append(f"core/nami_abi.h missing required symbol {sym}")
 
@@ -160,10 +161,10 @@ def discover_interfaces(errors: list[str]) -> tuple[dict[str, dict], dict[str, t
         raw = open(hpath, encoding="utf-8").read()
         clean = strip_comments(raw)
 
-        # Ensure no hot-path inline helper in headers runs NAMI_ABI_CHECK.
+        # Ensure no hot-path inline helper in headers runs NAMI_ABI_ADOPT.
         if os.path.basename(hpath) != "nami_abi.h":
-            if "NAMI_ABI_CHECK" in clean:
-                errors.append(f"{rel}: NAMI_ABI_CHECK must not appear in header/hot-path code")
+            if "NAMI_ABI_ADOPT" in clean:
+                errors.append(f"{rel}: NAMI_ABI_ADOPT must not appear in header/hot-path code")
 
         # Collect all struct nami_* definitions in this header.
         for m in re.finditer(r"\bstruct\s+(nami_[a-z0-9_]+)\s*\{", clean):
@@ -247,11 +248,11 @@ def check_registrations(
             fn_locations[fn_name] = crel
             body = extract_brace_body(csrc, m.end() - 1) or ""
             check_re = re.compile(
-                rf"NAMI_ABI_CHECK\s*\([^,]+,\s*[a-zA-Z_][a-zA-Z0-9_]*\s*,\s*{re.escape(ver_macro)}\s*\)"
+                rf"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*NAMI_ABI_ADOPT\s*\([^,]+,\s*\1\s*,\s*{re.escape(ver_macro)}\s*\)"
             )
             if not check_re.search(body):
                 errors.append(
-                    f"{crel}: {fn_name}() must validate struct {sname} via NAMI_ABI_CHECK(..., {ver_macro})"
+                    f"{crel}: {fn_name}() must take struct {sname} via `p = NAMI_ABI_ADOPT(..., p, {ver_macro})`"
                 )
             break
         if not found:

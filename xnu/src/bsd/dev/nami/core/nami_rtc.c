@@ -379,7 +379,8 @@ static uint64_t      rtc_pending_utc;
 int
 nami_rtc_register(const struct nami_rtc_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_rtc_ops", ops, NAMI_RTC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_rtc_ops", ops, NAMI_RTC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_rtc_cur, ops, release);

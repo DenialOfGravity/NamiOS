@@ -18,7 +18,8 @@ static const struct nami_gpu_surface_mem_ops *nami_gpu_surf_mem_ops_ptr;
 int
 nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_gpu_surface_ops", ops, NAMI_GPU_SURFACE_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_gpu_surface_ops", ops, NAMI_GPU_SURFACE_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	__atomic_store_n(&nami_gpu_surf_ops_ptr, ops, __ATOMIC_RELEASE);
@@ -28,7 +29,8 @@ nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
 int
 nami_gpu_surface_mem_register(const struct nami_gpu_surface_mem_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_gpu_surface_mem_ops", ops, NAMI_GPU_SURFACE_MEM_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_gpu_surface_mem_ops", ops, NAMI_GPU_SURFACE_MEM_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	__atomic_store_n(&nami_gpu_surf_mem_ops_ptr, ops, __ATOMIC_RELEASE);
@@ -52,7 +54,8 @@ nami_gpu_surface_reback(uint32_t surf_id, nami_gpu_iomd_t *mem, uint64_t surf_pa
 int
 nami_gpu_pm_register(const struct nami_gpu_pm_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_gpu_pm_ops", ops, NAMI_GPU_PM_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_gpu_pm_ops", ops, NAMI_GPU_PM_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	__atomic_store_n(&nami_gpu_pm_ops_ptr, ops, __ATOMIC_RELEASE);
@@ -102,7 +105,8 @@ static nami_gpu_caps_observer_t nami_gpu_caps_obs;
 int
 nami_gpu_caps_register(const struct nami_gpu_caps *caps)
 {
-	if (!NAMI_ABI_CHECK("nami_gpu_caps", caps, NAMI_GPU_CAPS_ABI_VERSION)) {
+	caps = NAMI_ABI_ADOPT("nami_gpu_caps", caps, NAMI_GPU_CAPS_ABI_VERSION);
+	if (caps == NULL) {
 		return EINVAL;
 	}
 	struct nami_gpu_caps snap = *caps;

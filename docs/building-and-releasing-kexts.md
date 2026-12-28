@@ -27,7 +27,9 @@ They apply to `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/n
    `qcom/` never calls `periph/` directly either. Checked by [`tools/layer-audit.py`](../tools/layer-audit.py).
 2. **Every ops table is versioned.** Its struct starts with `NAMI_ABI_HEADER`
    ([`core/nami_abi.h`](../xnu/src/bsd/dev/nami/core/nami_abi.h)), the driver fills it with `NAMI_OPS_INIT(VERSION, type)`, and
-   the registration function returns an error on a mismatch. Checked by
+   the registration function takes it through `NAMI_ABI_ADOPT`. A table of the same version that is shorter (an older
+   driver) is accepted as a zero-filled copy; a longer one or another version is refused. So a new member goes at the end,
+   zero means "absent", every reader tests it, and the driver sets everything before registering. Checked by
    [`tools/check-nami-abi.py`](../tools/check-nami-abi.py).
 3. **Only functions kexts may use.** Take what Apple exports (`xnu/src/config/*.exports`; `BSDKernel`, `IOKit`, `Libkern` and
    `Mach` before `Private` and `Unsupported`). For anything else there is
@@ -336,7 +338,7 @@ constructors, IOKit classes, root disks, startup entries by rank. A rejected kex
 | Number | Meaning | Raise it when |
 |---|---|---|
 | `NAMI_KPI_ABI_VERSION`, now `2` | Contract between the base kernel and all kexts | `core/nami_kpi` or the kext list format changes incompatibly |
-| `*_OPS_ABI_VERSION` | Contract of one ops table | that table changes incompatibly |
+| `*_OPS_ABI_VERSION` | Contract of one ops table | that table changes incompatibly (appending a member is compatible: rule 2 above) |
 | `version` in `kext.toml` | One kext's own strict numeric SemVer `MAJOR.MINOR.PATCH` (max 23 chars, no git-SHA suffixes, `MAJOR >= kpi_abi_version`; `2.0.0` baseline on KPI v2) | that kext changes (mandatory before any release) |
 
 **Mandatory release version-bump workflow (`SYS-56`)**

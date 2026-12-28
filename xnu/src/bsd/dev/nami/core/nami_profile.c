@@ -104,7 +104,8 @@ copy_cstr(char *dst, size_t cap, const char *src)
 int
 nami_profile_register(const struct nami_profile_desc *desc)
 {
-	if (!NAMI_ABI_CHECK("nami_profile_desc", desc, NAMI_PROFILE_DESC_ABI_VERSION)) {
+	desc = NAMI_ABI_ADOPT("nami_profile_desc", desc, NAMI_PROFILE_DESC_ABI_VERSION);
+	if (desc == NULL) {
 		return EINVAL;
 	}
 

@@ -22,7 +22,8 @@ static const struct nami_fw_ops *_Atomic nami_fw_cur;
 int
 nami_fw_register(const struct nami_fw_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_fw_ops", ops, NAMI_FW_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_fw_ops", ops, NAMI_FW_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_fw_cur, ops, release);

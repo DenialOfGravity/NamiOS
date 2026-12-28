@@ -13,7 +13,8 @@ const struct nami_pmu_ops *_Atomic nami_pmu_ops_ptr;
 int
 nami_pmu_register(const struct nami_pmu_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_pmu_ops", ops, NAMI_PMU_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_pmu_ops", ops, NAMI_PMU_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_pmu_ops_ptr, ops, release);

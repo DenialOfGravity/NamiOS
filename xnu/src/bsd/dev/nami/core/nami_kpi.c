@@ -312,7 +312,8 @@ static const struct nami_scm_ops * _Atomic g_nami_scm_ops;
 int
 nami_scm_register(const struct nami_scm_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_scm_ops", ops, NAMI_SCM_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_scm_ops", ops, NAMI_SCM_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&g_nami_scm_ops, ops, release);

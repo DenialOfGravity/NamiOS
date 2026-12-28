@@ -7,7 +7,7 @@ subsystem (osfmk/platform/nami/nami_gic_its.{h,c}).
 Covers:
   1. Pure C11 execution of core/nami_pcie.{h,c}:
        - absent-controller / invalid-handle fail-closed behavior
-       - NAMI_ABI_CHECK rejection on bad abi_version / struct_size for both
+       - NAMI_ABI_ADOPT rejection on bad abi_version / struct_size for both
          struct nami_pcie_rc_ops and struct nami_pcie_driver
        - Multi-controller routing (Domain 0 & Domain 1)
        - Config-space 8/16/32 read & write + alignment validation
@@ -383,7 +383,7 @@ main(void)
 	bad_rc.abi_version = 42u;
 	assert(nami_pcie_register_controller(&bad_rc, &rc0, &cfg0, NULL) == EINVAL);
 	bad_rc = good_rc_ops;
-	bad_rc.struct_size -= 8u;
+	bad_rc.struct_size -= 4u;
 	assert(nami_pcie_register_controller(&bad_rc, &rc0, &cfg0, NULL) == EINVAL);
 
 	static const struct nami_pcie_id edu_ids[] = {

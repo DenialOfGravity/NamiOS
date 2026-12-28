@@ -45,7 +45,8 @@ static const struct nami_netlog_ops *_Atomic nami_netlog_cur;
 int
 nami_log_register_sink(const struct nami_log_sink_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_log_sink_ops", ops, NAMI_LOG_SINK_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_log_sink_ops", ops, NAMI_LOG_SINK_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_log_sink, ops, release);
@@ -55,7 +56,8 @@ nami_log_register_sink(const struct nami_log_sink_ops *ops)
 int
 nami_log_register_netlog(const struct nami_netlog_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_netlog_ops", ops, NAMI_NETLOG_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_netlog_ops", ops, NAMI_NETLOG_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_netlog_cur, ops, release);

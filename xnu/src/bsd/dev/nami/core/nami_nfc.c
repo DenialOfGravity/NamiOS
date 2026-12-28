@@ -13,7 +13,8 @@ static const struct nami_nfc_ops *_Atomic nami_nfc_cur;
 int
 nami_nfc_register(const struct nami_nfc_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_nfc_ops", ops, NAMI_NFC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_nfc_ops", ops, NAMI_NFC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_nfc_cur, ops, release);

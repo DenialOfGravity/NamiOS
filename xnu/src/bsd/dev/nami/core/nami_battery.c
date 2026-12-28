@@ -15,7 +15,8 @@ static const struct nami_fuelgauge_ops *_Atomic nami_fuelgauge_cur;
 int
 nami_fuelgauge_register(const struct nami_fuelgauge_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_fuelgauge_ops", ops, NAMI_FUELGAUGE_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_fuelgauge_ops", ops, NAMI_FUELGAUGE_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->probe == NULL || ops->sample == NULL) {
@@ -106,7 +107,8 @@ nami_fuelgauge_write_record(uint32_t slot, const uint8_t *buf, size_t len)
 int
 nami_charger_register(const struct nami_charger_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_charger_ops", ops, NAMI_CHARGER_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_charger_ops", ops, NAMI_CHARGER_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_charger_cur, ops, release);

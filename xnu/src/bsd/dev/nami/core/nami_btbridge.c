@@ -123,7 +123,8 @@ br_transport_name(uint32_t t)
 int
 nami_bt_register_driver(const struct nami_bt_driver_info *info)
 {
-	if (!NAMI_ABI_CHECK("nami_bt_driver_info", info, NAMI_BT_DRIVER_INFO_ABI_VERSION)) {
+	info = NAMI_ABI_ADOPT("nami_bt_driver_info", info, NAMI_BT_DRIVER_INFO_ABI_VERSION);
+	if (info == NULL) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&br_lock);

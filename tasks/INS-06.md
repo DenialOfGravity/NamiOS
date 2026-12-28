@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | in progress |
+| State | paused |
 | Owner | claude |
 | Branch | `task/INS-06` (worktree `~/wt27/INS-06`) |
 | Priority | high |
@@ -48,7 +48,8 @@ One file per system (Windows, macOS arm64 and x64, Linux) that builds, installs 
 ## Result log
 
 - **28 December 2026, host-only.** Old and new code built the same system from the same IPSWs: 254,261 files, one content difference
-  (`libBKDM1.dylib`, only its ad-hoc signature), same owners; modes differ for 17 directories the old code made 0775 and 96 firmware files.
+  (`libBKDM1.dylib`, only its ad-hoc signature), same owners; modes differ for 15 directories, 2 links and 96 firmware files.
   The old image also had 14,459 empty folders left in `private/var/staged_system_apps`. The finished APFS image reads back with 517,719 of 517,719
   entries equal, and all 88 pieces of the TWRP ZIP match it. 33 minutes on a busy PC, 2.2 GB of memory at most.
 - The Linux (12.4 MB) and Windows (10.4 MB) programs build a bring-up image from the v27.3-alpha4 pack. Not tried: macOS, the phone.
+- 2026-12-28 13:23 INS-06/claude [r27-sys52-3 (A98E20A7)]: Packaged installer done on task/INS-06 (4221bf10), contains INS-05 and main up to fce4c6a7. Host-only: old and new code build the same iOS tree (254,261 files, 1 differs by its ad-hoc signature only), APFS image and TWRP ZIP read back equal; Windows 11 program: selftest, bring-up build, window, file dialogs, quit; Linux program: selftest. Learnings read: build, tooling, apfs. Side effects on shared things: one UDP datagram to phone port 5142 (refused) from an early UI run, a few read-only adb/fastboot 'devices' calls from Windows; no pa27 lease used. Name check test_nami_names fails on main as well (.gitignore:31, test_report.py:30). C: is at 13 GB free after the comparison builds. NEXT: owner: merge+push, Pages setting, run installer.yml with the release tag; then an image built this way on the phone (not started yet), macOS untested, workflow never run, SYS-54 phone side.

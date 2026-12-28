@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/GPU-53` (worktree `~/wt27/GPU-53`) |
 | Priority | tier 2 of 4 |
@@ -63,3 +63,4 @@ Expose accurate Adreno 620 Metal capability and alignment getters, add HW-native
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Gaps `G1.8`, `G2.1` [line `HMPluginDevice.m:751` per `#20`], `G3.1`, `G3.2`, `G3.6`, `G5.3`).
 - 2026-12-28 08:14 GPU-53/antigravity [r27-gpu51-1 (5F3F5777)]: Audited caps/formats/MSAA-PrimID paths (read hmetal L41/L47/L49/L70-L77/L84/L94-L109, metal L1, gpu L4, audit doc, Mesa fd6/tu/ir3). Next: implement Pillar 1 caps/alignment overrides.
+- 2026-12-28 09:05 GPU-53/antigravity [r27-gpu51-1 (5F3F5777)]: Implemented & verified GPU-53 (zero kernel changes): capability/64B-alignment overrides + newBufferWithIOSurface:, all 14 BC1-BC7 + RGB9E5/RGB10A2Uint/R8-RG8sRGB/ABGR4/A1BGR5 + 2DMultisampleArray + TextureBuffer, and fragment MSAA/PrimID/stencil-ref/get_sample_position/get_num_samples wiring. Host tests green (531/531 upstream MESA=1, 23/23 transport, 262/262 e2e, hm_caps_test, hm_env_test), ir3sweep 7100/8310 (0 regressions), hm3dtest 81/81 on Pixel 5 Adreno 620, warm visiontest 4/4 bit-identical & equal/faster, UBWC-off --panel shots clean (Home/CC/Safari WebGL + Maps, UBWC restored), 5m22s clean uptime (0 panics/CRASHes/new refusals). Ready for review/merge.

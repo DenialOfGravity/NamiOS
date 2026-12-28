@@ -40,8 +40,8 @@ int nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops);
 
 /*
  * GPU imports of an IOSurface whose purgeable backing is emptied and refilled (GPU-23, GPU-43; SYS-58).
- * A table of its own: NAMI_ABI_CHECK wants the exact struct size, so a new member in nami_gpu_surface_ops
- * would reject every released GPU kext's table.
+ * A table of its own since SYS-58, when a new member in nami_gpu_surface_ops would have had every released GPU
+ * kext's table refused (tables may grow since SYS-62).
  */
 struct nami_gpu_surface_mem_ops {
 	NAMI_ABI_HEADER;

@@ -101,7 +101,8 @@ static const struct nami_panel_ops *NAMI_ATOMIC_QUAL nami_panel_cur;
 int
 nami_panel_register_ops(const struct nami_panel_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_panel_ops", ops, NAMI_PANEL_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_panel_ops", ops, NAMI_PANEL_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->name == NULL || ops->name[0] == '\0') {
@@ -379,7 +380,8 @@ nami_dpu_warm_fb_configure(void *fb_kva, uint64_t fb_pa,
 int
 nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
 {
-	if (!NAMI_ABI_CHECK("nami_dpu_ops", ops, NAMI_DPU_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_dpu_ops", ops, NAMI_DPU_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	NAMI_DISP_LOCK();
@@ -633,7 +635,8 @@ nami_disp_fmt_mods(uint32_t mask, char *buf, size_t len)
 int
 nami_display_caps_register(const struct nami_display_caps *caps)
 {
-	if (!NAMI_ABI_CHECK("nami_display_caps", caps, NAMI_DISPLAY_CAPS_ABI_VERSION)) {
+	caps = NAMI_ABI_ADOPT("nami_display_caps", caps, NAMI_DISPLAY_CAPS_ABI_VERSION);
+	if (caps == NULL) {
 		return EINVAL;
 	}
 	struct nami_display_caps snap = *caps;
@@ -724,7 +727,8 @@ nami_display_mod_set(uint32_t mod, bool on)
 int
 nami_surface_mod_register(const struct nami_surface_mod_ops *ops, void *ctx)
 {
-	if (!NAMI_ABI_CHECK("nami_surface_mod_ops", ops, NAMI_SURFACE_MOD_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_surface_mod_ops", ops, NAMI_SURFACE_MOD_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->modifier == 0 || ops->modifier == NAMI_DISP_MOD_LINEAR ||
@@ -911,7 +915,8 @@ SYSCTL_PROC(_nami_display, OID_AUTO, panel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
 int
 nami_display_register(const struct nami_display_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_display_ops", ops, NAMI_DISPLAY_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_display_ops", ops, NAMI_DISPLAY_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	NAMI_ATOMIC_STORE_REL(&nami_disp_ops, ops);

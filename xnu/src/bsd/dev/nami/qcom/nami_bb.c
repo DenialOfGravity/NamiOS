@@ -57,7 +57,8 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern lck_mtx_t redwood_smem_alloc_lock;      /* sweet_adsp.c: our side's SMEM allocations, under the TCSR mutex too */
+static LCK_GRP_DECLARE(smem_grp, "redwood-smem");
+LCK_MTX_DECLARE(redwood_smem_alloc_lock, &smem_grp);   /* our side's SMEM allocations, under the TCSR mutex too (nami_adsp.c) */
 
 void sweet_bb_init(void);
 
@@ -68,6 +69,88 @@ uint32_t sweet_bb;
 static LCK_GRP_DECLARE(sbb_grp, "sweet-bb");
 static LCK_MTX_DECLARE(ml_lock, &sbb_grp);      /* the GLINK FIFOs, intents, channel state */
 static LCK_MTX_DECLARE(q_lock, &sbb_grp);       /* the packet queues (taken inside ml_lock, never the other way) */
+
+static const struct sbb_modem_ops sbb_no_modem;
+static const struct sbb_modem_ops *_Atomic sbb_modem_cur;
+
+int
+sbb_register_modem_ops(const struct sbb_modem_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("sbb_modem_ops", ops, SBB_MODEM_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&sbb_modem_cur, ops, release);
+	return 0;
+}
+
+const struct sbb_modem_ops *
+sbb_modem(void)
+{
+	const struct sbb_modem_ops *ops = os_atomic_load(&sbb_modem_cur, acquire);
+	return ops != NULL ? ops : &sbb_no_modem;
+}
+
+static bool
+sbb_ims_port(uint32_t port)
+{
+	const struct sbb_modem_ops *m = sbb_modem();
+	return m->ims_port != NULL && m->ims_port(port);
+}
+
+static void
+sbb_ims_wake(void)
+{
+	const struct sbb_modem_ops *m = sbb_modem();
+	if (m->ims_wake != NULL) {
+		m->ims_wake();
+	}
+}
+
+static void
+sbb_ims_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
+{
+	const struct sbb_modem_ops *m = sbb_modem();
+	if (m->ims_enqueue != NULL) {
+		m->ims_enqueue(h, d, n);
+	}
+}
+
+static void
+sbb_loc_wake(void)
+{
+	const struct sbb_modem_ops *m = sbb_modem();
+	if (m->loc_wake != NULL) {
+		m->loc_wake();
+	}
+}
+
+static void
+sbb_loc_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
+{
+	const struct sbb_modem_ops *m = sbb_modem();
+	if (m->loc_qrtr_enqueue != NULL) {
+		m->loc_qrtr_enqueue(h, d, n);
+	}
+}
+
+static void
+sbb_qmux_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len)
+{
+	const struct sbb_modem_ops *m = sbb_modem();
+	if (m->qmux_c2w != NULL) {
+		m->qmux_c2w(pipe, sess, type, data, len);
+	}
+}
+
+static void
+sbb_qmux_server_gone(uint32_t node, uint32_t port)
+{
+	const struct sbb_modem_ops *m = sbb_modem();
+	if (m->qmux_server_gone != NULL) {
+		m->qmux_server_gone(node, port);
+	}
+}
 
 static void (*_Atomic sbb_wlan_qrtr_enqueue_cb)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
 static void (*_Atomic sbb_wlan_wake_cb)(void);
@@ -1113,7 +1196,7 @@ port_kernel_reserved(uint32_t port)
 {
 	return router_port(port) || port == SWEET_SSR_MDM_PORT || ((sweet_bb & SBB_DATA) && sweet_ipa_port(port)) ||
 	    efs_port(port) || port == SBB_LOC_PORT || port == SBB_WLFW_PORT || aux_port(port) || qr_port(port) ||
-	    sweet_ims_port(port);
+	    sbb_ims_port(port);
 }
 
 static void
@@ -1274,7 +1357,10 @@ qrtr_in(const uint8_t *d, uint32_t n)
 	mw_note(GLINK_CMD_TX_DATA, &h, p, pl);
 	if (h.type == SBB_QRTR_DATA) {
 		if ((sweet_bb & SBB_DATA) && sweet_ipa_port(h.dst_port)) {  /* 1076: the kernel IPA QMI ports (sweet_ipa.c) */
-			sweet_ipa_qrtr_in(h.type, h.src_node, h.src_port, h.dst_port, h.confirm_rx, p, pl);
+			const struct sbb_modem_ops *m = sbb_modem();
+			if (m->ipa_qrtr_in != NULL) {
+				m->ipa_qrtr_in(h.type, h.src_node, h.src_port, h.dst_port, h.confirm_rx, p, pl);
+			}
 			return;
 		}
 		if (h.dst_port == SWEET_SSR_MDM_PORT) {     /* 1070: the kernel's SSCTL client port (sweet_ssr.c) */
@@ -1286,15 +1372,15 @@ qrtr_in(const uint8_t *d, uint32_t n)
 			return;
 		}
 		if (h.dst_port == SBB_LOC_PORT) {
-			sweet_loc_qrtr_enqueue(&h, p, pl);
+			sbb_loc_enqueue(&h, p, pl);
 			return;
 		}
 		if (h.dst_port == SBB_WLFW_PORT) {
 			sbb_wlan_qrtr_dispatch(&h, p, pl);
 			return;
 		}
-		if (sweet_ims_port(h.dst_port)) {
-			sweet_ims_enqueue(&h, p, pl);
+		if (sbb_ims_port(h.dst_port)) {
+			sbb_ims_enqueue(&h, p, pl);
 			return;
 		}
 		if (aux_port(h.dst_port)) {                 /* 1124: sweetlocd's ports: only its device */
@@ -1331,7 +1417,7 @@ qrtr_in(const uint8_t *d, uint32_t n)
 		break;
 	case SBB_QRTR_RESUME_TX:
 		if (router_port(h.dst_port) || efs_port(h.dst_port) || h.dst_port == SBB_LOC_PORT || h.dst_port == SBB_WLFW_PORT ||
-		    sweet_ims_port(h.dst_port)) {
+		    sbb_ims_port(h.dst_port)) {
 			return;                         /* the router/efs/loc do not flow-control their sends */
 		}
 		if (aux_port(h.dst_port)) {
@@ -1353,10 +1439,10 @@ qrtr_in(const uint8_t *d, uint32_t n)
 	if (h.type == SBB_QRTR_NEW_SERVER || h.type == SBB_QRTR_DEL_SERVER || h.type == SBB_QRTR_BYE ||
 	    h.type == SBB_QRTR_DEL_CLIENT) {
 		if (h.type != SBB_QRTR_DEL_CLIENT) {
-			sweet_loc_qrtr_enqueue(&h, p, pl);
+			sbb_loc_enqueue(&h, p, pl);
 			sbb_wlan_qrtr_dispatch(&h, p, pl);
 		}
-		sweet_ims_enqueue(&h, p, pl);
+		sbb_ims_enqueue(&h, p, pl);
 		chan_broadcast_ctrl(&h, p, pl, -1);
 		return;
 	}
@@ -1658,9 +1744,9 @@ link_reinit(uint32_t timeout_ms, const char *why)
 			if (sweet_bb & SBB_SVC) {
 				sweet_efs_wake();
 			}
-			sweet_loc_wake();
+			sbb_loc_wake();
 			sbb_wlan_wake_dispatch();
-			sweet_ims_wake();
+			sbb_ims_wake();
 			return 0;
 		}
 		sleep_us(2000);
@@ -1872,9 +1958,9 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 			if (sweet_bb & SBB_SVC) {
 				sweet_efs_wake();
 			}
-			sweet_loc_wake();
+			sbb_loc_wake();
 			sbb_wlan_wake_dispatch();
-			sweet_ims_wake();
+			sbb_ims_wake();
 		}
 		if (sweet_bb & SBB_QMUX) {
 			struct sbb_pkt *p;
@@ -1885,21 +1971,27 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 						uint32_t rt[5] = { SBB_QRTR_RESUME_TX, SBB_NODE_APPS, p->h.dst_port, 0, 0 };
 						sbb_qrtr_send(SBB_QRTR_RESUME_TX, p->h.dst_port, p->h.src_node, p->h.src_port, rt, sizeof(rt));
 					}
-					sweet_qmux_qrtr(&p->h, p->d, p->n);
+					if (sbb_modem()->qmux_qrtr != NULL) {
+						sbb_modem()->qmux_qrtr(&p->h, p->d, p->n);
+					}
 				} else {
 					uint32_t w[5] = { 0, 0, 0, 0, 0 };
 					memcpy(w, p->d, p->n < sizeof(w) ? p->n : sizeof(w));
 					if (p->h.type == SBB_QRTR_NEW_SERVER) {
-						sweet_qmux_server(w[1], w[2], w[3], w[4]);
+						if (sbb_modem()->qmux_server != NULL) {
+							sbb_modem()->qmux_server(w[1], w[2], w[3], w[4]);
+						}
 					} else if (p->h.type == SBB_QRTR_DEL_SERVER) {
-						sweet_qmux_server_gone(w[3], w[4]);
+						sbb_qmux_server_gone(w[3], w[4]);
 					} else if (p->h.type == SBB_QRTR_BYE) {
-						sweet_qmux_server_gone(p->h.src_node, 0xffffffffu);
+						sbb_qmux_server_gone(p->h.src_node, 0xffffffffu);
 					}
 				}
 				pkt_free(p);
 			}
-			sweet_qmux_poll();
+			if (sbb_modem()->qmux_poll != NULL) {
+				sbb_modem()->qmux_poll();
+			}
 		}
 		uint64_t now = sbb_ms(), idle_ms = now >= gl.last_traffic ? now - gl.last_traffic : 0;
 		uint32_t us;
@@ -2096,7 +2188,7 @@ mq_write(__unused dev_t d, struct uio *uio, __unused int ioflag)
 	}
 	if (e == 0 && (sweet_bb & SBB_QMUX) && h.type == SBB_QRTR_DATA && h.dst_node == SBB_NODE_APPS &&
 	    h.dst_port == SBB_PDSR_PORT) {
-		sweet_qmux_c2w(0, h.src_port, SBB_PDSR_C2W, b, len);    /* 1122: wland's PDS relay records, kept in the kernel */
+		sbb_qmux_c2w(0, h.src_port, SBB_PDSR_C2W, b, len);    /* 1122: wland's PDS relay records, kept in the kernel */
 	} else if (e == 0 && (h.type == SBB_QRTR_DATA || h.type == SBB_QRTR_RESUME_TX) && h.dst_node == SBB_NODE_APPS) {
 		int dst = qr_owner_port(h.dst_port);
 		if (dst >= 0) {
@@ -2229,7 +2321,7 @@ ax_write(__unused dev_t d, struct uio *uio, __unused int ioflag)
 		e = uiomove((caddr_t)b, (int)rest, uio);
 	}
 	if (e == 0 && pdsr) {
-		sweet_qmux_c2w(SBB_DEV_AUX, h.src_port, SBB_PDSR_C2W, b, len);  /* the PDS relay: never to the modem */
+		sbb_qmux_c2w(SBB_DEV_AUX, h.src_port, SBB_PDSR_C2W, b, len);  /* the PDS relay: never to the modem */
 	} else if (e == 0) {
 		e = qrtr_send_hdr(&h, b, len);
 		if (e == 0 && h.type == SBB_QRTR_DATA) {
@@ -2524,7 +2616,7 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 			sl->chan.refused++;
 			e = EPERM;
 		} else {
-			sweet_qmux_c2w(SBB_DEV_QR_BASE + s, h.src_port, SBB_PDSR_C2W, b, len);
+			sbb_qmux_c2w(SBB_DEV_QR_BASE + s, h.src_port, SBB_PDSR_C2W, b, len);
 		}
 	} else if (h.dst_node == SBB_NODE_APPS) {
 		struct sbb_qrtr_hdr lh = { 1, h.type, SBB_NODE_APPS, h.src_port, h.confirm_rx, len, SBB_NODE_APPS, h.dst_port };
@@ -2835,7 +2927,7 @@ sysctl_bb_stats SYSCTL_HANDLER_ARGS
 	if (s == NULL) {
 		return ENOMEM;
 	}
-	int o = sweet_qmux_stats(s, cap);
+	int o = (sbb_modem()->qmux_stats != NULL ? sbb_modem()->qmux_stats(s, cap) : 0);
 	int e = SYSCTL_OUT(req, s, (size_t)o + 1);
 	kfree_data(s, cap);
 	return e;
@@ -3010,6 +3102,11 @@ sweet_bb_init(void)
 	} else {
 		v &= ~SBB_REALBOOT;
 	}
+	if (sbb_modem() == &sbb_no_modem && (v & (SBB_QMUX | SBB_DATA | SBB_REALBOOT))) {
+		SAY("no modem driver: no telephony or mobile data (sweetbb bits %#x dropped)\n",
+		    v & (SBB_QMUX | SBB_DATA | SBB_REALBOOT));
+		v &= ~(uint32_t)(SBB_QMUX | SBB_DATA | SBB_REALBOOT);
+	}
 	sweet_bb = v;
 	if (!v) {
 		return;
@@ -3035,7 +3132,9 @@ sweet_bb_init(void)
 		SAY("sweetbb & 0x40: real ABM baseband boot (emulated Mav17 BHI/Sahara on pipes pbl/sahara, images discarded)\n");
 	}
 	if (v & SBB_QMUX) {
-		sweet_qmux_start();
+		if (sbb_modem()->qmux_start != NULL) {
+			sbb_modem()->qmux_start();
+		}
 	}
 	if (kernel_thread_start(sbb_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
@@ -3043,9 +3142,13 @@ sweet_bb_init(void)
 			sweet_efs_init();       /* Phase 3: pd-mapper, rmtfs and tftp services on sweetefs thread */
 		}
 		if (v & SBB_DATA) {
-			sweet_ipa_init();       /* 1076: kernel IPA data path (its own thread) */
+			if (sbb_modem()->ipa_init != NULL) {
+				sbb_modem()->ipa_init();        /* 1076: kernel IPA data path (its own thread) */
+			}
 			if (v & SBB_QMUX) {
-				sweet_ims_init();       /* TEL-06: the data connection of the modem's VoLTE */
+				if (sbb_modem()->ims_init != NULL) {
+					sbb_modem()->ims_init();        /* TEL-06: the data connection of the modem's VoLTE */
+				}
 			}
 		}
 		if (v & SBB_BOOT) {
@@ -3071,7 +3174,7 @@ static const struct nami_bb_ops sweet_bb_ops = {
 	.name       = "qcom-mpss-qrtr",
 	.proto      = NAMI_BB_PROTO_QMI_QMUX,
 	.flags      = sbb_get_flags,
-	.c2w        = sweet_qmux_c2w,
+	.c2w        = sbb_qmux_c2w,
 	.link_state = sbb_link_state,
 };
 

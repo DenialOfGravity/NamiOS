@@ -286,6 +286,36 @@ static const struct nami_mic_codec_ops nami_rt5514_ops = {
 	.variant   = rt5514_variant,
 };
 
+/*
+ * The chip's I2C node. A board may list the chip twice, on I2C (control) and on SPI (its DSP), both "realtek,rt5514"
+ * (SYS-63: Pixel 5). An SPI device has the required "spi-max-frequency" and a chip select where I2C has its address.
+ */
+static nami_fdt_node_t
+rt_fdt_find_i2c(uint64_t *se_pa, uint8_t *i2c_addr)
+{
+	int depth = 0;
+
+	/* (not nami_fdt_find_compatible(n, ...): continued from a node it does not leave that node's parent) */
+	for (nami_fdt_node_t n = nami_fdt_next_node(NAMI_FDT_NODE_INVALID, &depth);
+	    n != NAMI_FDT_NODE_INVALID; n = nami_fdt_next_node(n, &depth)) {
+		if (!nami_fdt_node_enabled(n) || !nami_fdt_node_is_compatible(n, "realtek,rt5514")) {
+			continue;
+		}
+		nami_fdt_node_t parent = nami_fdt_parent(n);
+		uint64_t pa = 0, addr = 0;
+		if (parent == NAMI_FDT_NODE_INVALID || !nami_fdt_node_enabled(parent) ||
+		    nami_fdt_get_prop(n, "spi-max-frequency", NULL) != NULL ||
+		    !nami_fdt_get_child_addr(n, 0u, &addr) || addr == 0 || addr > 0x7fu ||
+		    !nami_fdt_get_reg(parent, 0, &pa, NULL) || pa == 0) {
+			continue;
+		}
+		*se_pa = pa;
+		*i2c_addr = (uint8_t)addr;
+		return n;
+	}
+	return NAMI_FDT_NODE_INVALID;
+}
+
 static void
 nami_rt5514_startup(void)
 {
@@ -306,20 +336,13 @@ nami_rt5514_startup(void)
 		}
 	}
 	if (nami_fdt_available()) {
-		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "realtek,rt5514");
-		if (n != NAMI_FDT_NODE_INVALID && nami_fdt_node_enabled(n)) {
+		uint64_t se_pa = 0;
+		uint8_t addr = 0;
+		nami_fdt_node_t n = rt_fdt_find_i2c(&se_pa, &addr);
+		if (n != NAMI_FDT_NODE_INVALID) {
 			fdt_present = true;
-			nami_fdt_node_t parent = nami_fdt_parent(n);
-			if (parent != NAMI_FDT_NODE_INVALID) {
-				uint64_t pa = 0;
-				if (nami_fdt_get_reg(parent, 0, &pa, NULL) && pa != 0) {
-					rt_se_pa = pa;
-				}
-			}
-			uint64_t addr = 0;
-			if (nami_fdt_get_child_addr(n, 0u, &addr) && addr > 0 && addr <= 0x7fu) {
-				rt_i2c_addr = (uint8_t)addr;
-			}
+			rt_se_pa = se_pa;
+			rt_i2c_addr = addr;
 			uint32_t pin = 0, flags = 0;
 			if (nami_fdt_get_gpio(n, "reset-gpio", 0u, NULL, &pin, &flags) ||
 			    nami_fdt_get_gpio(n, "reset-gpios", 0u, NULL, &pin, &flags)) {
@@ -337,8 +360,8 @@ nami_rt5514_startup(void)
 		return;
 	}
 	nami_audio_register_mic_codec(&nami_rt5514_ops);
-	RT_SAY("registered mic codec (i2c=%#x reset_gpio=%s(%u) ldo=%u:%#x)\n",
-	    rt_i2c_addr, rt_has_reset_pin ? "yes" : "none", rt_reset_pin, rt_ldo_sid, rt_ldo_periph);
+	RT_SAY("registered mic codec (se=%#llx i2c=%#x reset_gpio=%s(%u) ldo=%u:%#x)\n",
+	    (unsigned long long)rt_se_pa, rt_i2c_addr, rt_has_reset_pin ? "yes" : "none", rt_reset_pin, rt_ldo_sid, rt_ldo_periph);
 }
 NAMI_STARTUP_ENTRY(120, "rt5514", nami_rt5514_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

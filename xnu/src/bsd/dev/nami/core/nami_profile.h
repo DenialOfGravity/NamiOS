@@ -81,7 +81,7 @@ struct nami_profile_info {
  * Register a versioned hardware data profile.
  *
  * Thread-safe and safe to call at early boot before STARTUP(LOCKS) or at any
- * later point. Validates `NAMI_ABI_HEADER` via NAMI_ABI_CHECK(), rejects NULL
+ * later point. Validates `NAMI_ABI_HEADER` via NAMI_ABI_ADOPT(), rejects NULL
  * or invalid fields, and fails closed without panicking.
  *
  * Returns:

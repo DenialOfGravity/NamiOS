@@ -80,6 +80,10 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
   - Every driver source tagged `config_nami_{drivers,corecrypto,amfi}` in `xnu/src/{bsd,iokit,libkern}/conf/files*` MUST
     also be listed in `kexts/**/kext.toml` and `devices/redfin/kexts.toml` under its matching kext (verified by `python3 tools/build-device-kexts.py --all-devices --check-sync`).
   - **Strict SemVer & KPI ABI v2 (`2.0.0` baseline):** every `kexts/**/kext.toml` must declare `kpi_abi_version = 2` (matching `NAMI_KPI_ABI_VERSION` in `core/nami_kpi.h`) and clean numeric SemVer `MAJOR.MINOR.PATCH` (max 23 chars, no git-SHA suffixes, `MAJOR >= kpi_abi_version`), enforced by `--all-devices --check-sync`. Before packing any release, every kext modified since the previous `v*` tag MUST increment its version (`python3 tools/build-device-kexts.py --bump-versions`, checked automatically by `tools/mk-release.py` and `python3 tools/build-device-kexts.py --check-versions`).
+  - **Kexts talk through `core/` (`SYS-62`):** no direct link to a kext that is not a platform kext
+    (`platform = true` in `kext.toml`, today `QcomSoC`), no dependency loop, and `depends` matches what the built `.kext`
+    imports (`tools/nami_links.py`, run by `layer-audit.py` and `build-device-kexts.py`). The `link` lines in
+    `tools/layer-audit.allow` are what is left from before; never add one.
   - Zero `qcom -> periph` direct calls: route peripheral callbacks through versioned `NAMI_ABI_HEADER` ops tables in
     `core/` (`NAMI_OPS_INIT`, checked by `python3 tools/check-nami-abi.py --check`) so every peripheral IC kext stays
     independently optional and swappable.

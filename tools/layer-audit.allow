@@ -7,3 +7,8 @@
 # kpi
 
 # hw
+
+# link
+# Direct links between driver kexts from before SYS-62. This list may only shrink: never add a line.
+link QcomAdrenoA6xx QcomDisplayMDSS   # step 4: display/GPU tables
+link QcomDisplayMDSS QcomAdrenoA6xx   # step 4

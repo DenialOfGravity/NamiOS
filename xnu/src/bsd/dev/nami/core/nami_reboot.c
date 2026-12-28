@@ -14,7 +14,8 @@ static const struct nami_reboot_ops *_Atomic nami_reboot_cur;
 int
 nami_reboot_register(const struct nami_reboot_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_reboot_ops", ops, NAMI_REBOOT_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_reboot_ops", ops, NAMI_REBOOT_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_reboot_cur, ops, release);

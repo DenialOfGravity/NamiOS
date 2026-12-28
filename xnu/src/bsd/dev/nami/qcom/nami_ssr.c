@@ -46,6 +46,7 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
+#include <os/atomic_private.h>
 #include <mach/mach_types.h>
 #include "nami_bb.h"
 #include "nami_ssr.h"
@@ -98,6 +99,33 @@ static unsigned rx_head, rx_count;
 static uint32_t rx_dropped;
 
 static thread_t ssr_thread_ref;
+
+static const struct sweet_ssr_adsp_ops *_Atomic ssr_adsp_ops;   /* SYS-62: the audio DSP's link, if its driver is there */
+
+int
+sweet_ssr_register_adsp_ops(const struct sweet_ssr_adsp_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("sweet_ssr_adsp_ops", ops, SWEET_SSR_ADSP_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&ssr_adsp_ops, ops, release);
+	return 0;
+}
+
+static int
+ssr_adsp_send(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
+{
+	const struct sweet_ssr_adsp_ops *ops = os_atomic_load(&ssr_adsp_ops, acquire);
+	return (ops != NULL && ops->qrtr_send != NULL) ? ops->qrtr_send(type, from_port, to_node, to_port, data, length) : ENODEV;
+}
+
+static bool
+ssr_adsp_server(uint32_t service, uint32_t instance, uint32_t *node, uint32_t *port, uint32_t *version)
+{
+	const struct sweet_ssr_adsp_ops *ops = os_atomic_load(&ssr_adsp_ops, acquire);
+	return ops != NULL && ops->qrtr_server != NULL && ops->qrtr_server(service, instance, node, port, version);
+}
 static bool ssr_started;
 
 static struct {
@@ -294,7 +322,7 @@ target_server(unsigned to, uint32_t *node, uint32_t *port, uint32_t *version)
 	if (to == SWEET_SSR_MODEM) {
 		return (sweet_bb & SBB_LINK) && sbb_server(SSCTL_SERVICE, SSCTL_INST_MODEM, node, port, version);
 	}
-	return redwood_qrtr_server(SSCTL_SERVICE, SSCTL_INST_ADSP, node, port, version);
+	return ssr_adsp_server(SSCTL_SERVICE, SSCTL_INST_ADSP, node, port, version);
 }
 
 static int
@@ -303,7 +331,7 @@ qrtr_send(unsigned to, uint32_t type, uint32_t node, uint32_t port, const void *
 	if (to == SWEET_SSR_MODEM) {
 		return sbb_qrtr_send(type, SWEET_SSR_MDM_PORT, node, port, d, n);
 	}
-	return redwood_qrtr_send(type, SWEET_SSR_ADSP_PORT, node, port, d, n);
+	return ssr_adsp_send(type, SWEET_SSR_ADSP_PORT, node, port, d, n);
 }
 
 static void
@@ -512,7 +540,7 @@ track(uint64_t t)
 		}
 	}
 	bool mdm = mdm_master_kernel(&mk) && (mk & MK_READY) && !(mk & MK_FATAL);
-	bool adsp = redwood_qrtr_server(SSCTL_SERVICE, SSCTL_INST_ADSP, &node, &port, &ver);
+	bool adsp = ssr_adsp_server(SSCTL_SERVICE, SSCTL_INST_ADSP, &node, &port, &ver);
 	bool now[2] = { mdm, adsp };
 	for (unsigned p = 0; p < 2; p++) {
 		if (now[p] && !st.up[p]) {

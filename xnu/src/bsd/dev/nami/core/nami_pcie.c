@@ -123,6 +123,7 @@ static uint32_t                    g_rc_count;
 static struct nami_pcie_dev        g_devs[NAMI_PCIE_MAX_DEVS];
 static uint32_t                    g_dev_count;
 static const struct nami_pcie_driver *g_drvs[NAMI_PCIE_MAX_DRVS];
+static const struct nami_pcie_driver *g_drv_keys[NAMI_PCIE_MAX_DRVS];  /* the drivers' own tables */
 static uint32_t                    g_drv_count;
 
 #ifdef KERNEL
@@ -503,7 +504,8 @@ int
 nami_pcie_register_controller(const struct nami_pcie_rc_ops *ops, void *ctx,
     const struct nami_pcie_rc_config *cfg, nami_pcie_rc_t **rc_out)
 {
-	if (!NAMI_ABI_CHECK("nami_pcie_rc_ops", ops, NAMI_PCIE_RC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_pcie_rc_ops", ops, NAMI_PCIE_RC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->cfg_read == NULL || ops->cfg_write == NULL || cfg == NULL) {
@@ -574,7 +576,9 @@ nami_pcie_rc_find_by_domain(uint16_t domain)
 int
 nami_pcie_register_driver(const struct nami_pcie_driver *drv)
 {
-	if (!NAMI_ABI_CHECK("nami_pcie_driver", drv, NAMI_PCIE_DRIVER_ABI_VERSION)) {
+	const struct nami_pcie_driver *key = drv;
+	drv = NAMI_ABI_ADOPT("nami_pcie_driver", drv, NAMI_PCIE_DRIVER_ABI_VERSION);
+	if (drv == NULL) {
 		return EINVAL;
 	}
 	if (drv->id_table == NULL || drv->probe == NULL) {
@@ -592,6 +596,7 @@ nami_pcie_register_driver(const struct nami_pcie_driver *drv)
 		PCIE_UNLOCK();
 		return ENOSPC;
 	}
+	g_drv_keys[g_drv_count] = key;
 	g_drvs[g_drv_count++] = drv;
 	uint32_t ndevs = g_dev_count;
 	PCIE_UNLOCK();
@@ -610,6 +615,15 @@ nami_pcie_unregister_driver(const struct nami_pcie_driver *drv)
 	if (drv == NULL) {
 		return;
 	}
+	/* Devices hold the adopted table: translate the caller's pointer first. */
+	PCIE_LOCK();
+	for (uint32_t i = 0; i < g_drv_count; i++) {
+		if (g_drv_keys[i] == drv) {
+			drv = g_drvs[i];
+			break;
+		}
+	}
+	PCIE_UNLOCK();
 	for (uint32_t i = 0; i < g_dev_count; i++) {
 		if (g_devs[i].used && g_devs[i].driver == drv) {
 			if (drv->remove != NULL) {
@@ -626,6 +640,7 @@ nami_pcie_unregister_driver(const struct nami_pcie_driver *drv)
 		if (g_drvs[i] == drv) {
 			for (uint32_t j = i + 1u; j < g_drv_count; j++) {
 				g_drvs[j - 1u] = g_drvs[j];
+				g_drv_keys[j - 1u] = g_drv_keys[j];
 			}
 			g_drv_count--;
 			break;
@@ -1442,6 +1457,7 @@ nami_pcie_reset_for_test(void)
 	memset(g_devs, 0, sizeof(g_devs));
 	g_dev_count = 0u;
 	memset(g_drvs, 0, sizeof(g_drvs));
+	memset(g_drv_keys, 0, sizeof(g_drv_keys));
 	g_drv_count = 0u;
 }
 #endif

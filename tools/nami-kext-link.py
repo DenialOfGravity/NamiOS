@@ -38,6 +38,7 @@ PAGE_MASK = PAGE_SIZE - 1
 
 NAMI_KEXT_MAGIC = b"NAMIKEXT"
 NAMI_KEXT_META_VERSION = 1
+NAMI_KEXT_F_PLATFORM = 0x1  # meta flags: a chip layer other kexts may call directly (core/nami_kext.h)
 NAMI_KEXT_MANIFEST_VERSION = 1
 NAMI_KEXT_MAX_BUNDLED = 64
 NAMI_KEXT_NAME_MAX = 48

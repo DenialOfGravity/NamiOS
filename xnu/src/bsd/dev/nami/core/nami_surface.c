@@ -13,7 +13,8 @@ static const struct nami_surface_ops * _Atomic g_nami_surface_ops;
 int
 nami_surface_register(const struct nami_surface_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_surface_ops", ops, NAMI_SURFACE_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_surface_ops", ops, NAMI_SURFACE_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&g_nami_surface_ops, ops, release);

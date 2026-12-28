@@ -7,7 +7,7 @@ nami_gpio_ops, nami_vreg_ops).
 Covers:
   1. Pure C11 execution of core/nami_bus.{h,c}:
        - absent-provider fail-closed behavior (NULL/ENODEV/false, never crash)
-       - NAMI_ABI_CHECK rejection on NULL, bad abi_version, bad struct_size
+       - NAMI_ABI_ADOPT rejection on NULL, bad abi_version, bad struct_size
        - I2C broker: open_by_fdt_pa, refcounted handle reuse, write/read/repeated-START,
          khz get/set, last_status, and hard TX allow-list filter enforcement
          both before and after provider registration

@@ -6,6 +6,7 @@
 #define _SWEET_SSR_H_
 #include <stdint.h>
 #include <stdbool.h>
+#include "nami_abi.h"
 
 #define SWEET_SSR_MODEM         0u
 #define SWEET_SSR_ADSP          1u
@@ -20,9 +21,18 @@ void sweet_ssr_qrtr_in(unsigned from, uint32_t type, uint32_t node, uint32_t por
 /* sweet_bb.c */
 int sbb_smem_copy(unsigned item, void *buf, uint32_t max, uint32_t *size);
 bool sbb_server(uint32_t svc, uint32_t inst, uint32_t *node, uint32_t *port, uint32_t *version);
-/* sweet_adsp.c */
-int redwood_qrtr_send(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length);
-bool redwood_qrtr_server(uint32_t service, uint32_t instance, uint32_t *node, uint32_t *port, uint32_t *version);
+/*
+ * SYS-62: the audio DSP's own QRTR link, registered by its driver (sweet_adsp.c, another kext). With none the DSP
+ * reads as never up and nothing is sent to it.
+ */
+#define SWEET_SSR_ADSP_OPS_ABI_VERSION 1u
+struct sweet_ssr_adsp_ops {
+	NAMI_ABI_HEADER;
+	int  (*qrtr_send)(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data,
+	    uint32_t length);
+	bool (*qrtr_server)(uint32_t service, uint32_t instance, uint32_t *node, uint32_t *port, uint32_t *version);
+};
+int sweet_ssr_register_adsp_ops(const struct sweet_ssr_adsp_ops *ops);
 /* sweet_ufs.c */
 extern int sweet_ufs_recover;
 #endif

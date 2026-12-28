@@ -80,7 +80,8 @@ int
 nami_blkdev_register(const struct nami_blkdev_ops *ops, void *ctx,
     const struct nami_blkdev_info *initial_info)
 {
-	if (!NAMI_ABI_CHECK("nami_blkdev_ops", ops, NAMI_BLKDEV_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_blkdev_ops", ops, NAMI_BLKDEV_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->name == NULL || ops->read_blocks == NULL || ops->write_blocks == NULL) {

@@ -15,7 +15,8 @@ static void (*_Atomic nami_sensors_wake_fn)(void);
 int
 nami_sensors_register(const struct nami_sensor_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_sensor_ops", ops, NAMI_SENSOR_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_sensor_ops", ops, NAMI_SENSOR_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_sensor_cur, ops, release);

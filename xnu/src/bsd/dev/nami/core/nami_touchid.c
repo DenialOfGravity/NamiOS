@@ -17,7 +17,8 @@ static int (*_Atomic nami_fpc_kset_cb)(int value);
 int
 nami_fpcd_register(const struct nami_fpcd_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_fpcd_ops", ops, NAMI_FPCD_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_fpcd_ops", ops, NAMI_FPCD_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_fpcd_cur, ops, release);
@@ -27,7 +28,8 @@ nami_fpcd_register(const struct nami_fpcd_ops *ops)
 int
 nami_qsee_fs_register(const struct nami_qsee_fs_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_qsee_fs_ops", ops, NAMI_QSEE_FS_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_qsee_fs_ops", ops, NAMI_QSEE_FS_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_qsee_fs_cur, ops, release);
@@ -37,7 +39,8 @@ nami_qsee_fs_register(const struct nami_qsee_fs_ops *ops)
 int
 nami_fpc_irq_register(const struct nami_fpc_irq_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_fpc_irq_ops", ops, NAMI_FPC_IRQ_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_fpc_irq_ops", ops, NAMI_FPC_IRQ_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_fpc_irq_cur, ops, release);

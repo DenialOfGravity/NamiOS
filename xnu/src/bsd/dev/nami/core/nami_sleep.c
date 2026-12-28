@@ -21,7 +21,8 @@ static unsigned _Atomic nami_slp_count;
 int
 nami_power_supply_register(const struct nami_power_supply_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_power_supply_ops", ops, NAMI_POWER_SUPPLY_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_power_supply_ops", ops, NAMI_POWER_SUPPLY_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_ps_ops, ops, release);
@@ -31,7 +32,8 @@ nami_power_supply_register(const struct nami_power_supply_ops *ops)
 int
 nami_wake_keys_register(const struct nami_wake_keys_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_wake_keys_ops", ops, NAMI_WAKE_KEYS_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_wake_keys_ops", ops, NAMI_WAKE_KEYS_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_wk_ops, ops, release);
@@ -41,7 +43,8 @@ nami_wake_keys_register(const struct nami_wake_keys_ops *ops)
 int
 nami_sleep_register_driver(const struct nami_syssleep_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_syssleep_ops", ops, NAMI_SYSSLEEP_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_syssleep_ops", ops, NAMI_SYSSLEEP_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	unsigned n = os_atomic_load(&nami_slp_count, relaxed);
@@ -56,8 +59,12 @@ nami_sleep_register_driver(const struct nami_syssleep_ops *ops)
 int
 nami_broadcast_timer_register(const struct nami_broadcast_timer_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_broadcast_timer_ops", ops, NAMI_BROADCAST_TIMER_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_broadcast_timer_ops", ops, NAMI_BROADCAST_TIMER_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
+	}
+	if (ops->irq_intid == 0) {
+		return EINVAL;  /* 0 is not an interrupt: a zero-filled member is no timer */
 	}
 	os_atomic_store(&nami_bc_tmr_ops, ops, release);
 	return 0;

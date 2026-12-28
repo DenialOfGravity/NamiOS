@@ -125,8 +125,10 @@ def _write_minimal_xnu_header_stubs(xnu_sdk: Path) -> None:
 
 class TestSys52PortabilityGuards(unittest.TestCase):
     def test_layer_audit_allow_has_zero_entries(self):
-        """SYS-52: tools/layer-audit.allow must remain empty (0 exceptions)."""
-        allow = layer_audit.read_allow()
+        """SYS-52: tools/layer-audit.allow must remain empty (0 exceptions).
+
+        `link` lines are SYS-62's shrinking list of old kext-to-kext links, guarded by test_sys62_links.py."""
+        allow = {k: v for k, v in layer_audit.read_allow().items() if not k.startswith("link ")}
         self.assertEqual(allow, {}, f"layer-audit.allow still has entries: {sorted(allow)}")
 
     def test_ab_backend_device_packs_and_mkadt(self):

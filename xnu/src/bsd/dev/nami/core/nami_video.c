@@ -50,7 +50,8 @@ nami_video_load_active(void)
 int
 nami_video_register_ops(const struct nami_video_ops *ops, void *ctx)
 {
-	if (!NAMI_ABI_CHECK("nami_video_ops", ops, NAMI_VIDEO_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_video_ops", ops, NAMI_VIDEO_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 

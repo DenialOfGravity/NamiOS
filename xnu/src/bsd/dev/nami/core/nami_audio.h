@@ -16,6 +16,27 @@ extern "C" {
 #define NAMI_MIC_OPS_ABI_VERSION       1u
 #define NAMI_MIC_CODEC_OPS_ABI_VERSION 1u
 #define NAMI_AMP_OPS_ABI_VERSION       1u
+#define NAMI_VOICE_PATH_OPS_ABI_VERSION  1u
+#define NAMI_VOICE_MODEM_OPS_ABI_VERSION 1u
+
+/*
+ * Voice calls (SYS-62): the audio driver owns the path between the modem's call and the phone's speaker and
+ * microphone, the modem driver owns the call. Each tells the other through these, so neither links to the other.
+ */
+struct nami_voice_path_ops {            /* registered by the audio driver, called by the modem driver */
+	NAMI_ABI_HEADER;
+	/* A call came up (1 earpiece, 2 speaker) or the last one ended (0): start or stop the voice path. */
+	int      (*auto_route)(int target, const char *why);
+	uint32_t (*proxy_rate)(void);   /* the voice path's proxy sample rate in Hz, 0 = not running */
+	/* DTMF digits of the call, towards the far end (msg is the baseband's request: burst, start or stop). */
+	void     (*ul_dtmf)(uint32_t msg, const char *digits, uint32_t ndigits);
+};
+
+struct nami_voice_modem_ops {           /* registered by the modem driver, called by the audio driver */
+	NAMI_ABI_HEADER;
+	/* The voice path of a call went up (up, at rate_hz or 0) or down. */
+	void     (*vocoder_note)(uint32_t rate_hz, int up);
+};
 
 struct nami_mic_ops {
 	NAMI_ABI_HEADER;
@@ -60,6 +81,13 @@ void     nami_audio_register_voice_route(int (*fn)(int route));
 int      nami_audio_register_mic(const struct nami_mic_ops *ops);
 int      nami_audio_register_mic_codec(const struct nami_mic_codec_ops *ops);
 int      nami_audio_register_amp(const struct nami_amp_ops *ops);
+int      nami_audio_register_voice_path(const struct nami_voice_path_ops *ops);
+int      nami_audio_register_voice_modem(const struct nami_voice_modem_ops *ops);
+/* With no driver on the other side these do nothing: ENODEV, rate 0. */
+int      nami_voice_auto(int target, const char *why);
+uint32_t nami_voice_proxy_rate(void);
+void     nami_voice_ul_dtmf(uint32_t msg, const char *digits, uint32_t ndigits);
+void     nami_voice_vocoder_note(uint32_t rate_hz, int up);
 const struct nami_mic_codec_ops *nami_audio_mic_codec(void);
 void     nami_mic_kernel_start(void);
 void     nami_mic_kernel_stop(void);

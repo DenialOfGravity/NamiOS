@@ -40,7 +40,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern lck_mtx_t redwood_aop_mailbox_lock;
+static LCK_GRP_DECLARE(aop_grp, "redwood-aop");
+LCK_MTX_DECLARE(redwood_aop_mailbox_lock, &aop_grp);   /* the AOSS QMP mailbox (nami_adsp.c takes it too) */
 
 #define MPSS_SAY(fmt, ...)      printf("SWEET MPSS: " fmt, ##__VA_ARGS__)
 
@@ -1018,7 +1019,7 @@ ipa_smmu_setup(bool *unsupported_out)
 		MPSS_SAY("ipa_smmu: synthetic test override COMP_HW_VERSION %#010x -> %#010x\n", hwv, test_ver);
 		hwv = test_ver;
 	}
-	const struct nami_ipa_data *ipa_d = nami_ipa_lookup(hwv);
+	const struct nami_ipa_data *ipa_d = sbb_modem()->ipa_lookup != NULL ? sbb_modem()->ipa_lookup(hwv) : NULL;
 	if (ipa_d == NULL) {
 		MPSS_SAY("ipa_smmu: unsupported IPA COMP_HW_VERSION %#010x; declining mobile data cleanly\n", hwv);
 		if (unsupported_out != NULL) {
@@ -1129,7 +1130,9 @@ boot_sequence(void)
 	}
 
 	/* 6. Autonomous IPA bring-up when SBB_DATA (0x10) is set */
-	if (sweet_bb & SBB_DATA) {
+	/* SBB_DATA is dropped without a modem driver, so its IPA calls are there when this runs */
+	const struct sbb_modem_ops *m = sbb_modem();
+	if ((sweet_bb & SBB_DATA) && m->ipa_boot != NULL && m->ipa_status != NULL) {
 		char ipa_mdt[96];
 		snprintf(ipa_mdt, sizeof(ipa_mdt), "%s/%s.mdt", FW_IPA_DIR, mpss_cfg.ipa_fw);
 		if (!vfs_exists(ipa_mdt)) {
@@ -1155,14 +1158,14 @@ boot_sequence(void)
 		if (ipa_smmu_setup(&ipa_unsupported) != 0) {
 			if (ipa_unsupported) {
 				/* Keep modem voice/control running; decline mobile data cleanly. */
-				(void)sweet_ipa_boot(1);
+				(void)m->ipa_boot(1);
 				goto done;
 			}
 			MPSS_SAY("IPA SMMU setup failed\n");
 			return -6;
 		}
 		ipa_smmu_ok = true;
-		if (sweet_ipa_boot(1) != 0) {
+		if (m->ipa_boot(1) != 0) {
 			MPSS_SAY("sweet_ipa_boot(1) failed\n");
 			return -6;
 		}
@@ -1170,14 +1173,14 @@ boot_sequence(void)
 			MPSS_SAY("SMP2P \"ipa\"=3 failed\n");
 			return -6;
 		}
-		if (sweet_ipa_boot(2) != 0) {
+		if (m->ipa_boot(2) != 0) {
 			MPSS_SAY("sweet_ipa_boot(2) failed\n");
 			return -6;
 		}
 		for (unsigned i = 0; i < 300; i++) {
 			int st = 0, drv = 0;
 			smp2p_service();
-			sweet_ipa_status(&st, &drv);
+			m->ipa_status(&st, &drv);
 			ipa_last_st = st;
 			ipa_last_drv = drv;
 			if (st == 3) {

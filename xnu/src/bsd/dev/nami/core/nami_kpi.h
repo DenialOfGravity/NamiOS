@@ -157,7 +157,8 @@ typedef void (*nami_irq_handler_t)(void *arg);
  * Handlers run in interrupt context on the CPU that took the interrupt. SGIs and PPIs
  * (INTID < 32) cannot be attached.
  *
- * Detach (nami_kpi_irq_detach, nami_kpi_its_msi_detach; its_free_msi likewise):
+ * Detach (nami_kpi_irq_detach, nami_kpi_its_msi_detach; nami_kpi_its_free_msi waits the same way, but returns nothing
+ * and only logs a timeout):
  *   - From thread context it returns 0 once no CPU is in the handler and none will enter
  *     it: the argument may then be freed.
  *   - Do not hold anything the handler waits for (a lock it takes, an event it needs from

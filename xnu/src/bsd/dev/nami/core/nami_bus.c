@@ -70,7 +70,8 @@ static bool                       g_i2c_warned_none;
 int
 nami_i2c_register(const struct nami_i2c_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_i2c_ops", ops, NAMI_I2C_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_i2c_ops", ops, NAMI_I2C_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->open_by_fdt_pa == NULL || ops->xfer == NULL) {
@@ -390,7 +391,8 @@ static bool                       g_spi_warned_none;
 int
 nami_spi_register(const struct nami_spi_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_spi_ops", ops, NAMI_SPI_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_spi_ops", ops, NAMI_SPI_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->open_by_fdt_pa == NULL || ops->xfer == NULL) {
@@ -549,7 +551,8 @@ int
 nami_gpio_register_controller(const struct nami_gpio_ops *ops, void *ctx,
     uint64_t ctrl_pa, uint32_t fdt_phandle)
 {
-	if (!NAMI_ABI_CHECK("nami_gpio_ops", ops, NAMI_GPIO_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_gpio_ops", ops, NAMI_GPIO_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->ready == NULL || ops->config == NULL || ops->read == NULL || ops->write == NULL) {
@@ -590,7 +593,8 @@ nami_gpio_register_controller(const struct nami_gpio_ops *ops, void *ctx,
 int
 nami_gpio_register(const struct nami_gpio_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_gpio_ops", ops, NAMI_GPIO_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_gpio_ops", ops, NAMI_GPIO_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	return nami_gpio_register_controller(ops, NULL, 0ULL, 0u);
@@ -812,7 +816,8 @@ static bool                        g_vreg_warned_none;
 int
 nami_vreg_register(const struct nami_vreg_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_vreg_ops", ops, NAMI_VREG_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_vreg_ops", ops, NAMI_VREG_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->enable == NULL) {

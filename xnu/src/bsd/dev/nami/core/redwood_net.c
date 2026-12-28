@@ -630,7 +630,8 @@ static int (*_Atomic nami_ps_state_cb)(void);
 int
 nami_wlan_ap_register(const struct nami_wlan_ap_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_wlan_ap_ops", ops, NAMI_WLAN_AP_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_wlan_ap_ops", ops, NAMI_WLAN_AP_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_ap_ops_ptr, ops, release);

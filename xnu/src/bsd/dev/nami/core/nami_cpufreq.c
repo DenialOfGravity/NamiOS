@@ -18,7 +18,8 @@ const struct nami_cpufreq_ops *nami_cpufreq_ops_ptr;
 int
 nami_cpufreq_register(const struct nami_cpufreq_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_cpufreq_ops", ops, NAMI_CPUFREQ_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_cpufreq_ops", ops, NAMI_CPUFREQ_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	__atomic_store_n(&nami_cpufreq_ops_ptr, ops, __ATOMIC_RELEASE);

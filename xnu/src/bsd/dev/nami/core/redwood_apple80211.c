@@ -326,7 +326,8 @@ static uint32_t wlan_phy_supported = NAMI_WLAN_PHY_DEFAULT;
 int
 nami_wlan_set_info(const struct nami_wlan_info *info)
 {
-	if (!NAMI_ABI_CHECK("nami_wlan_info", info, NAMI_WLAN_INFO_ABI_VERSION)) {
+	info = NAMI_ABI_ADOPT("nami_wlan_info", info, NAMI_WLAN_INFO_ABI_VERSION);
+	if (info == NULL) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&apple80211_lock);

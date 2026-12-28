@@ -44,6 +44,8 @@ static int (*_Atomic sa_voice_route_cb)(int route);
 static const struct nami_mic_ops *_Atomic sa_mic_ops;
 static const struct nami_mic_codec_ops *_Atomic sa_mic_codec_ops;
 static const struct nami_amp_ops *_Atomic sa_amp_ops;
+static const struct nami_voice_path_ops *_Atomic sa_voice_path_ops;
+static const struct nami_voice_modem_ops *_Atomic sa_voice_modem_ops;
 
 void
 nami_audio_register_speaker_io(void (*fn)(bool active))
@@ -60,7 +62,8 @@ nami_audio_register_voice_route(int (*fn)(int route))
 int
 nami_audio_register_mic(const struct nami_mic_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_mic_ops", ops, NAMI_MIC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_mic_ops", ops, NAMI_MIC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&sa_mic_ops, ops, release);
@@ -70,7 +73,8 @@ nami_audio_register_mic(const struct nami_mic_ops *ops)
 int
 nami_audio_register_mic_codec(const struct nami_mic_codec_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_mic_codec_ops", ops, NAMI_MIC_CODEC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_mic_codec_ops", ops, NAMI_MIC_CODEC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&sa_mic_codec_ops, ops, release);
@@ -80,11 +84,66 @@ nami_audio_register_mic_codec(const struct nami_mic_codec_ops *ops)
 int
 nami_audio_register_amp(const struct nami_amp_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_amp_ops", ops, NAMI_AMP_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_amp_ops", ops, NAMI_AMP_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&sa_amp_ops, ops, release);
 	return 0;
+}
+
+int
+nami_audio_register_voice_path(const struct nami_voice_path_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_voice_path_ops", ops, NAMI_VOICE_PATH_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&sa_voice_path_ops, ops, release);
+	return 0;
+}
+
+int
+nami_audio_register_voice_modem(const struct nami_voice_modem_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_voice_modem_ops", ops, NAMI_VOICE_MODEM_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&sa_voice_modem_ops, ops, release);
+	return 0;
+}
+
+int
+nami_voice_auto(int target, const char *why)
+{
+	const struct nami_voice_path_ops *ops = os_atomic_load(&sa_voice_path_ops, acquire);
+	return (ops != NULL && ops->auto_route != NULL) ? ops->auto_route(target, why) : ENODEV;
+}
+
+uint32_t
+nami_voice_proxy_rate(void)
+{
+	const struct nami_voice_path_ops *ops = os_atomic_load(&sa_voice_path_ops, acquire);
+	return (ops != NULL && ops->proxy_rate != NULL) ? ops->proxy_rate() : 0;
+}
+
+void
+nami_voice_ul_dtmf(uint32_t msg, const char *digits, uint32_t ndigits)
+{
+	const struct nami_voice_path_ops *ops = os_atomic_load(&sa_voice_path_ops, acquire);
+	if (ops != NULL && ops->ul_dtmf != NULL) {
+		ops->ul_dtmf(msg, digits, ndigits);
+	}
+}
+
+void
+nami_voice_vocoder_note(uint32_t rate_hz, int up)
+{
+	const struct nami_voice_modem_ops *ops = os_atomic_load(&sa_voice_modem_ops, acquire);
+	if (ops != NULL && ops->vocoder_note != NULL) {
+		ops->vocoder_note(rate_hz, up);
+	}
 }
 
 bool

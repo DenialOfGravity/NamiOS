@@ -21,7 +21,8 @@ static const struct nami_pmic_ops *_Atomic nami_pmic_cur;
 int
 nami_pmic_register(const struct nami_pmic_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_pmic_ops", ops, NAMI_PMIC_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_pmic_ops", ops, NAMI_PMIC_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	os_atomic_store(&nami_pmic_cur, ops, release);

@@ -50,11 +50,13 @@
 
 struct nami_camera_binding {
 	const struct nami_camera_ops *ops;
+	const struct nami_camera_ops *key;  /* the driver's own table, what it unregisters with */
 	void *ctx;
 };
 
 struct nami_camera_isp_binding {
 	const struct nami_camera_isp_ops *ops;
+	const struct nami_camera_isp_ops *key;  /* the driver's own table, what it unregisters with */
 	void *ctx;
 };
 
@@ -105,10 +107,16 @@ cam_log_nodrv_once(void)
 int
 nami_camera_register_ops(const struct nami_camera_ops *ops, void *ctx)
 {
-	if (!NAMI_ABI_CHECK("nami_camera_ops", ops, NAMI_CAMERA_OPS_ABI_VERSION)) {
+	const struct nami_camera_ops *key = ops;
+	ops = NAMI_ABI_ADOPT("nami_camera_ops", ops, NAMI_CAMERA_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->name == NULL || ops->name[0] == '\0') {
+		return EINVAL;
+	}
+	/* flags == 0 means "create /dev/nami-cam", so a table too short to carry it is not a safe default. */
+	if (ops->struct_size < offsetof(struct nami_camera_ops, flags) + sizeof(ops->flags)) {
 		return EINVAL;
 	}
 #ifdef KERNEL
@@ -117,6 +125,7 @@ nami_camera_register_ops(const struct nami_camera_ops *ops, void *ctx)
 	uint32_t idx = cam_slot_next % NAMI_CAM_REG_SLOTS;
 	cam_slot_next++;
 	cam_slots[idx].ops = ops;
+	cam_slots[idx].key = key;
 	cam_slots[idx].ctx = ctx;
 	__atomic_store_n(&cam_cur, &cam_slots[idx], __ATOMIC_RELEASE);
 	__atomic_store_n(&cam_nodrv_logged, 0u, __ATOMIC_RELEASE);
@@ -136,7 +145,7 @@ nami_camera_unregister_ops(const struct nami_camera_ops *ops)
 	lck_mtx_lock(&nami_cam_reg_lock);
 #endif
 	struct nami_camera_binding *cur = __atomic_load_n(&cam_cur, __ATOMIC_ACQUIRE);
-	if (cur != NULL && (ops == NULL || cur->ops == ops)) {
+	if (cur != NULL && (ops == NULL || cur->key == ops)) {
 		__atomic_store_n(&cam_cur, (struct nami_camera_binding *)NULL, __ATOMIC_RELEASE);
 	}
 #ifdef KERNEL
@@ -163,7 +172,9 @@ nami_camera_driver_name(void)
 int
 nami_camera_register_isp(const struct nami_camera_isp_ops *ops, void *ctx)
 {
-	if (!NAMI_ABI_CHECK("nami_camera_isp_ops", ops, NAMI_CAMERA_ISP_OPS_ABI_VERSION)) {
+	const struct nami_camera_isp_ops *key = ops;
+	ops = NAMI_ABI_ADOPT("nami_camera_isp_ops", ops, NAMI_CAMERA_ISP_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	if (ops->name == NULL || ops->name[0] == '\0') {
@@ -175,6 +186,7 @@ nami_camera_register_isp(const struct nami_camera_isp_ops *ops, void *ctx)
 	uint32_t idx = isp_slot_next % NAMI_CAM_REG_SLOTS;
 	isp_slot_next++;
 	isp_slots[idx].ops = ops;
+	isp_slots[idx].key = key;
 	isp_slots[idx].ctx = ctx;
 	__atomic_store_n(&isp_cur, &isp_slots[idx], __ATOMIC_RELEASE);
 #ifdef KERNEL
@@ -190,7 +202,7 @@ nami_camera_unregister_isp(const struct nami_camera_isp_ops *ops)
 	lck_mtx_lock(&nami_cam_reg_lock);
 #endif
 	struct nami_camera_isp_binding *cur = __atomic_load_n(&isp_cur, __ATOMIC_ACQUIRE);
-	if (cur != NULL && (ops == NULL || cur->ops == ops)) {
+	if (cur != NULL && (ops == NULL || cur->key == ops)) {
 		__atomic_store_n(&isp_cur, (struct nami_camera_isp_binding *)NULL, __ATOMIC_RELEASE);
 	}
 #ifdef KERNEL
@@ -211,7 +223,8 @@ nami_camera_isp_name(void)
 int
 nami_torch_register(const struct nami_torch_ops *ops)
 {
-	if (!NAMI_ABI_CHECK("nami_torch_ops", ops, NAMI_TORCH_OPS_ABI_VERSION)) {
+	ops = NAMI_ABI_ADOPT("nami_torch_ops", ops, NAMI_TORCH_OPS_ABI_VERSION);
+	if (ops == NULL) {
 		return EINVAL;
 	}
 	__atomic_store_n(&torch_cur, ops, __ATOMIC_RELEASE);

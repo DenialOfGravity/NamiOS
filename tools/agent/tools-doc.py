@@ -69,7 +69,7 @@ GROUPS = [
         tools/pacstrip/: pacstrip.c fips26.py
         tools/namitool/: namitool.c build.py'''),
     ('Check the repository', '', '''
-        tools/: validate-repo.py layer-audit.py check-nami-abi.py xnu-diff-audit.py docs-gen.py
+        tools/: validate-repo.py layer-audit.py nami_links.py check-nami-abi.py xnu-diff-audit.py docs-gen.py
         tools/agent/: secret-scan.py nami_names.py tools-doc.py'''),
     ('The maintainer\'s setup', 'Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors do not need them. '
      '`pa27 help` and `ctx27 help` list the commands.', '''

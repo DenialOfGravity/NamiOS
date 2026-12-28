@@ -77,15 +77,13 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include "nami_bb.h"
+#include "nami_audio.h"
 #include "nami_ipa.h"
 #include "nami_pdp.h"
 #include "nami_baseband.h"
 #include "nami_kpi.h"
 
-extern int sweet_voice_auto(int target, const char *why);      /* sweet_voice.c (1074) */
-extern uint32_t sweet_vproxy_rate(void);                        /* sweet_vproxy.c (1090): the proxy's rate, 0 = not running */
-extern void sweet_vproxy_ul_dtmf(uint32_t msg, const char *digits, uint32_t ndigits); /* 1450 (TEL-04) */
-void sweet_qmux_vocoder_note(uint32_t rate_hz, int up);         /* 1093: from sweet_voice.c at a call's start and end */
+static void sweet_qmux_vocoder_note(uint32_t rate_hz, int up);  /* 1093: from the audio driver at a call's start and end */
 static int qmi_vocoder = 1, qmi_voc_type = 0x10, qmi_codec_ind = 0, qmi_codec_tlv = 0x11;   /* 1093, 1450 (TEL-04) */
 static struct { int used; unsigned pipe, cid; uint32_t sess; } e1cl;
 static uint16_t voc_answer(uint8_t *b, size_t bn);
@@ -5653,15 +5651,15 @@ handle(unsigned pipe, uint32_t sess, unsigned type, const uint8_t *d, uint32_t n
 
 		if (msg == 0x0029 && t && tl >= 2) {
 			char d = (char)t[1];
-			sweet_vproxy_ul_dtmf(msg, &d, 1);
+			nami_voice_ul_dtmf(msg, &d, 1);
 		} else if (msg == 0x002a) {
-			sweet_vproxy_ul_dtmf(msg, NULL, 0);
+			nami_voice_ul_dtmf(msg, NULL, 0);
 		} else if (msg == 0x0028 && t && tl >= 2) {
 			uint32_t nd = t[1];
 			if (nd > tl - 2) {
 				nd = tl - 2;
 			}
-			sweet_vproxy_ul_dtmf(msg, (const char *)(t + 2), nd);
+			nami_voice_ul_dtmf(msg, (const char *)(t + 2), nd);
 		}
 	}
 	if (dtmflog && svc == 0xe1) {
@@ -5783,7 +5781,7 @@ codec_khz(uint32_t c)
 static void
 voc_now(uint8_t *type, uint8_t *rate, uint8_t *i2s, char *src, size_t srcn)
 {
-	uint32_t prate = sweet_vproxy_rate();
+	uint32_t prate = nami_voice_proxy_rate();
 	unsigned ck = codec_khz(voc_codec);
 
 	*type = (uint8_t)qmi_voc_type;
@@ -5794,7 +5792,7 @@ voc_now(uint8_t *type, uint8_t *rate, uint8_t *i2s, char *src, size_t srcn)
 	    "16 kHz (no proxy running: the configured proxy rate)");
 }
 
-void
+static void
 sweet_qmux_vocoder_note(uint32_t rate_hz, int up)
 {
 	if (!up) {
@@ -5940,7 +5938,7 @@ static void
 vauto_call(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	int t = vauto_req;
-	(void)sweet_voice_auto(t, t ? "call up (kern.sweet_voice_auto)" : "no call left (kern.sweet_voice_auto)");
+	(void)nami_voice_auto(t, t ? "call up (kern.sweet_voice_auto)" : "no call left (kern.sweet_voice_auto)");
 }
 
 static void
@@ -7622,4 +7620,43 @@ sysctl_gate_ids SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, wds_gate_ids, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_gate_ids, "A",
     "redfin 1080: WDS message ids held until the profile backup is acknowledged (0x0027-0x0029 always; write the extra ids)");
+
+/* SYS-62: what the modem link (QcomSoC) and the audio driver call here, registered instead of linked to by name. */
+#include "nami_ipa.h"
+#include "nami_startup.h"
+
+static const struct sbb_modem_ops sweet_modem_ops = {
+	NAMI_OPS_INIT(SBB_MODEM_OPS_ABI_VERSION, struct sbb_modem_ops),
+	.qmux_start       = sweet_qmux_start,
+	.qmux_c2w         = sweet_qmux_c2w,
+	.qmux_poll        = sweet_qmux_poll,
+	.qmux_server      = sweet_qmux_server,
+	.qmux_server_gone = sweet_qmux_server_gone,
+	.qmux_qrtr        = sweet_qmux_qrtr,
+	.qmux_stats       = sweet_qmux_stats,
+	.ipa_init         = sweet_ipa_init,
+	.ipa_qrtr_in      = sweet_ipa_qrtr_in,
+	.ipa_lookup       = nami_ipa_lookup,
+	.ipa_boot         = sweet_ipa_boot,
+	.ipa_status       = sweet_ipa_status,
+	.ims_init         = sweet_ims_init,
+	.ims_wake         = sweet_ims_wake,
+	.ims_port         = sweet_ims_port,
+	.ims_enqueue      = sweet_ims_enqueue,
+	.loc_wake         = sweet_loc_wake,
+	.loc_qrtr_enqueue = sweet_loc_qrtr_enqueue,
+};
+
+static const struct nami_voice_modem_ops sweet_qmux_voice_ops = {
+	NAMI_OPS_INIT(NAMI_VOICE_MODEM_OPS_ABI_VERSION, struct nami_voice_modem_ops),
+	.vocoder_note = sweet_qmux_vocoder_note,
+};
+
+static void
+sweet_modem_register(void)
+{
+	(void)nami_audio_register_voice_modem(&sweet_qmux_voice_ops);
+	(void)sbb_register_modem_ops(&sweet_modem_ops);
+}
+NAMI_STARTUP_ENTRY(184, "bb_modem", sweet_modem_register);   /* before "bb" (185) starts the link */
 #endif /* ARM64_BOARD_CONFIG_NAMI */

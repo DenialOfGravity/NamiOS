@@ -5,32 +5,37 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/INS-05` (worktree `~/wt27/INS-05`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
+| Priority | tier 3 of 4 |
+| Value / complexity | 3/5 (one place to find the right files for a phone) / 2/5 |
+| Phone use | none |
+| Owner needed | yes: push to GitHub, and once Settings, Pages, Source: "GitHub Actions" |
 | Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task INS-05` shows them) |
+| Related | INS-04 (installer for other phones), SYS-38 (kext registry) |
+| Learnings | `tooling`, `build` |
 | Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/INS-05` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Kernel changes | none |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+A visitor has to read the README, find the newest release, know which of its eight files fit the phone, and clone the whole repository
+to get the installer.
 
 ## Goal
 
+A GitHub Pages site: what NamiOS is, a phone picker with the newest matching kernel, kexts and installer, and a list for community
+kexts.
+
 ## Steps
 
-1. 
+1. `site/` (pages), `tools/build-site.py` (fills them from `devices/`, `kexts/`, README and the GitHub releases, and packs the installer from
+   the release's tag), `kexts/community/` (entry format), `.github/workflows/pages.yml`, a check in `ci.yml`, tests.
+2. Owner: push, then switch Pages to "GitHub Actions". Afterwards add the address to README.md and the repository's About box.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
-
-## Stop and report if
+- **host-only:** `tools/tests/test_build_site.py` and `tools/build-site.py --check` pass; pages looked at on wide and narrow screens, light and
+  dark; the commands shown on the download page start the installer from the packed download.
+- The live site shows the newest release, and a new release updates it without a push.
 
 ## Result log
 

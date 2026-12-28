@@ -4612,6 +4612,20 @@ sysctl_sweet_cam_pdaf SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_cam, OID_AUTO, pdaf, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_sweet_cam_pdaf, "A", "KMV-11: CSID RDI1 PDAF stream diagnostics");
 
+static int
+sysctl_sweet_cam_ife_tpg SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr || !val) {
+		return err;
+	}
+	return sweet_cam_cmd_args(24, 0, 0, 0);
+}
+SYSCTL_PROC(_nami_cam, OID_AUTO, ife_tpg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_cam_ife_tpg, "I", "SYS-40: trigger CSID0 TPG -> IFE0 self-test");
+
 void
 sweet_cam_init(void)
 {

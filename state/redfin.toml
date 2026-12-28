@@ -21,12 +21,12 @@ bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=userdata swe
 [flashed]
 # The boot slot (what a power press or a reset boots): set with `pa27 flashed NAME --manifest FILE` after the
 # owner flashes an image; [boot] above is the baseline that should be running. state diff reports them apart.
-image = "r27-ins03-1"
-kernel_dir = "builds/xnu/task_GPU-51-15de69c84c"
-kernel_branch = "task/GPU-51"
-kernel_sha = "15de69c84c"
-kernel_uuid = "5F3F5777-6E15-3D31-A635-B37A18341C9E"
-cmdline_file = "r27-ins03-1/r27-ins03-1.cmdline"
+image = "r27-krn22-2"
+kernel_dir = "builds/xnu/task_KRN-22-a890826fdf"
+kernel_branch = "task/KRN-22"
+kernel_sha = "a890826fdf"
+kernel_uuid = "0CF33956-C774-38BD-A7A1-E470A838236F"
+cmdline_file = "r27-krn22-2/r27-krn22-2.cmdline"
 flashed = "2026-12-28"
 
 # Canonical ADT properties enforced idempotently by tools/agent/mkimage.py on every image repack.

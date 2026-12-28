@@ -882,8 +882,8 @@ def _make_synthetic_kext(
     path: Path,
     *,
     name: str = "mock_drv",
-    version: str = "1.2.3",
-    kpi_abi: int = 1,
+    version: str = "2.0.0",
+    kpi_abi: int = 2,
     undef_symbol: str | None = None,
 ) -> Path:
     """Create a minimal valid ARM64 Mach-O relocatable .kext with NAMI_KEXT_META."""
@@ -988,7 +988,7 @@ def _make_synthetic_kext(
     return path
 
 
-def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1, more: tuple[str, ...] = ()) -> Path:
+def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 2, more: tuple[str, ...] = ()) -> Path:
     """Minimal ARM64 Mach-O kernel with __TEXT, LC_UNIXTHREAD, and LC_SYMTAB + ABI symbol."""
     page = 0x4000
     vmaddr = 0xFFFFFE0008000000
@@ -1043,7 +1043,7 @@ def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1, more: t
 def test_sys29_scanner_classifies_dropin_kexts(tmp_path: Path):
     inp = tmp_path / "inputs"
     inp.mkdir()
-    _make_synthetic_kext(inp / "mock_panel.kext", name="mock_panel", version="1.0.0", kpi_abi=1)
+    _make_synthetic_kext(inp / "mock_panel.kext", name="mock_panel", version="2.0.0", kpi_abi=2)
     (inp / "corrupt.kext").write_bytes(b"NOT_A_MACHO")
 
     report = scan_inputs(input_dir=inp, pf27_dir=tmp_path / "no-pf27", work_dir=tmp_path)
@@ -1052,12 +1052,12 @@ def test_sys29_scanner_classifies_dropin_kexts(tmp_path: Path):
     assert len(slots["kexts"]["artifacts"]) == 1
     art = slots["kexts"]["artifacts"][0]
     assert art["details"]["name"] == "mock_panel"
-    assert art["details"]["kpi_abi_version"] == 1
+    assert art["details"]["kpi_abi_version"] == 2
     assert any(u["kind"] == "invalid_kext" for u in report["unrecognized"])
 
 
 def test_sys29_build_boot_image_with_kext_and_abi_rejection(tmp_path: Path):
-    kern = _make_minimal_macho_kernel_with_symtab(tmp_path / "kernel.development.nami", kpi_abi=1)
+    kern = _make_minimal_macho_kernel_with_symtab(tmp_path / "kernel.development.nami", kpi_abi=2)
     shim = tmp_path / "shim-Image.lz4"
     shim.write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 1024)
     d421_adt = _make_minimal_d421ap_adt(tmp_path / "d421ap.adt")
@@ -1066,9 +1066,9 @@ def test_sys29_build_boot_image_with_kext_and_abi_rejection(tmp_path: Path):
     for fn in GPU_BOOT_FW_FILES:
         (gpufw / fn).write_bytes(b"FW" + fn.encode() + b"\x00" * 64)
 
-    good_kext = _make_synthetic_kext(tmp_path / "good.kext", name="good_drv", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
-    bad_abi_kext = _make_synthetic_kext(tmp_path / "bad_abi.kext", name="bad_abi", version="2.0.0", kpi_abi=99)
-    priv_kext = _make_synthetic_kext(tmp_path / "priv.kext", name="priv_drv", version="1.0.0", kpi_abi=1, undef_symbol="_ml_io_map_unmappable")
+    good_kext = _make_synthetic_kext(tmp_path / "good.kext", name="good_drv", version="2.0.0", kpi_abi=2, undef_symbol="_printf")
+    bad_abi_kext = _make_synthetic_kext(tmp_path / "bad_abi.kext", name="bad_abi", version="1.0.0", kpi_abi=1)
+    priv_kext = _make_synthetic_kext(tmp_path / "priv.kext", name="priv_drv", version="2.0.0", kpi_abi=2, undef_symbol="_ml_io_map_unmappable")
 
     cmdline = build_cmdline("userdata", enable_touchid=False)
 
@@ -1162,7 +1162,7 @@ def test_sys29_oss_pack_with_kexts_and_sdk_and_cli(tmp_path: Path, monkeypatch):
 
     kdir = tmp_path / "my-kexts"
     kdir.mkdir()
-    _make_synthetic_kext(kdir / "sample_drv.kext", name="sample_drv", version="1.0.0", kpi_abi=1)
+    _make_synthetic_kext(kdir / "sample_drv.kext", name="sample_drv", version="2.0.0", kpi_abi=2)
 
     out_tar = tmp_path / "namios-oss-kexts.tar.gz"
     res = pack_oss_bundle(
@@ -1229,7 +1229,7 @@ def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path, monkeypatch
 
     pf = tmp_path / "pf27"
     (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
-    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=1)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=2)
     (pf / "builds" / "shim" / "s1").mkdir(parents=True)
     (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 512)
     (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
@@ -1239,8 +1239,8 @@ def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path, monkeypatch
 
     kdir = tmp_path / "redfin-kexts"
     kdir.mkdir()
-    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
-    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="1.0.0", kpi_abi=1)
+    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="2.0.0", kpi_abi=2, undef_symbol="_printf")
+    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="2.0.0", kpi_abi=2)
 
     rel_dir = tmp_path / "release-v27.3"
     manifest = pack_oss_release(
@@ -1368,7 +1368,7 @@ def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path, mo
 
     pf = tmp_path / "pf27"
     (pf / "builds" / "xnu" / "generic").mkdir(parents=True)
-    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=1)
+    kern = _make_minimal_macho_kernel_with_symtab(pf / "builds" / "xnu" / "generic" / "kernel.development.nami", kpi_abi=2)
     (pf / "builds" / "shim" / "s1").mkdir(parents=True)
     (pf / "builds" / "shim" / "s1" / "shim-Image.lz4").write_bytes(b"\x04\x22\x4d\x18" + b"\x40\x40\xc0\x00" + b"\x00" * 512)
     (pf / "builds" / "hmetal-mesa" / "m1" / "bench" / "NamiMetal.bundle").mkdir(parents=True)
@@ -1378,8 +1378,8 @@ def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path, mo
 
     kdir = tmp_path / "redfin-kexts"
     kdir.mkdir()
-    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="1.0.0", kpi_abi=1, undef_symbol="_printf")
-    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="1.0.0", kpi_abi=1)
+    _make_synthetic_kext(kdir / "qcom-sm7250.kext", name="qcom-sm7250", version="2.0.0", kpi_abi=2, undef_symbol="_printf")
+    _make_synthetic_kext(kdir / "periph-redfin.kext", name="periph-redfin", version="2.0.0", kpi_abi=2)
 
     rel_dir = tmp_path / "rel"
     pack_oss_release(

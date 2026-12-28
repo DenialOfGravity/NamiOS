@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""SYS-52 CI & local guard:
+"""SYS-52 / SYS-56 CI & local guard:
   1. tools/layer-audit.allow has 0 remaining entries.
   2. All device packs emit expected /chosen/nami-board/ab-backend ("qcom_gpt" vs "none").
-  3. Zero deprecated v1 KPI symbol uses across all 18 in-tree redfin kexts & 20 registry kexts.
-  4. Standalone !in_tree peripheral kext (nami_bus + nami_kpi + nami_profile) compiles cleanly
-     against an exported nami-kext-sdk with -DNAMI_KPI_ABI_V1_COMPAT=0 and zero QcomSoC
-     dependency, while deprecated v1 calls fail closed under -DNAMI_KPI_ABI_V1_COMPAT=0.
-  5. When the local XNU cross-toolchain + xnu-sdk + NAMI_NO_DRIVERS=1 kernel are present,
+  3. Zero removed/deprecated v1 KPI symbol uses across all 18 in-tree redfin kexts & 20 registry kexts,
+     and zero NAMI_KPI_ABI_V1_COMPAT blocks remain under KPI ABI v2.
+  4. Standalone !in_tree peripheral & profile kexts (nami_bus + nami_kpi + nami_profile) compile cleanly
+     against an exported KPI ABI v2 nami-kext-sdk with zero QcomSoC dependency, while removed v1 calls
+     fail closed to compile.
+  5. When the local XNU cross-toolchain + xnu-sdk + KPI v2 NAMI_NO_DRIVERS=1 kernel are present,
      also cross-compiles & prelinks the standalone !in_tree peripheral kext from the exported
-     SDK and compiles all 18 redfin kexts with -DNAMI_KPI_ABI_V1_COMPAT=0 (0 deprecated imports).
+     SDK and compiles all 18 redfin kexts at KPI ABI v2 (0 deprecated imports).
 """
 from __future__ import annotations
 
@@ -186,7 +187,7 @@ class TestSys52PortabilityGuards(unittest.TestCase):
             self.assertEqual(registry[name]["depends"], [], f"{name} must have zero kext dependencies")
 
     def test_standalone_sdk_host_compile_with_v1_compat_0(self):
-        """SYS-52: exported SDK compiles !in_tree peripheral + profile kexts with -DNAMI_KPI_ABI_V1_COMPAT=0."""
+        """SYS-52/SYS-56: exported KPI ABI v2 SDK compiles !in_tree peripheral + profile kexts cleanly; v1 shims are gone."""
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
         if not cc:
             self.skipTest("no host C compiler")
@@ -197,7 +198,7 @@ class TestSys52PortabilityGuards(unittest.TestCase):
             _write_minimal_xnu_header_stubs(stub_xnu)
             sdk = tmp / "nami-kext-sdk"
             manifest = mk_kext.export_nami_kext_sdk(sdk, repo_root=REPO_ROOT, xnu_sdk=stub_xnu)
-            self.assertEqual(manifest["kpi_abi_version"], 1)
+            self.assertEqual(manifest["kpi_abi_version"], 2)
 
             inc_flags = [
                 "-I", str(sdk / "include" / "nami" / "core"),
@@ -208,7 +209,6 @@ class TestSys52PortabilityGuards(unittest.TestCase):
             common_flags = [
                 cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-comment",
                 "-DKERNEL=1", "-DARM64_BOARD_CONFIG_NAMI=1",
-                "-DNAMI_KPI_ABI_V1_COMPAT=0",
                 "-fsyntax-only",
                 *inc_flags,
             ]
@@ -218,9 +218,9 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                     [*common_flags, str(src)],
                     capture_output=True, text=True, check=False,
                 )
-                self.assertEqual(r.returncode, 0, f"{src.name} failed with V1_COMPAT=0:\n{r.stderr}")
+                self.assertEqual(r.returncode, 0, f"{src.name} failed under KPI ABI v2:\n{r.stderr}")
 
-            # Negative check: calling a deprecated v1 shim MUST fail when NAMI_KPI_ABI_V1_COMPAT=0
+            # Negative check: calling a removed v1 shim MUST fail to compile under KPI ABI v2
             bad = tmp / "bad_v1.c"
             bad.write_text(
                 '#include "nami_kpi.h"\n'
@@ -231,10 +231,10 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                 [*common_flags, "-Werror=implicit-function-declaration", str(bad)],
                 capture_output=True, text=True, check=False,
             )
-            self.assertNotEqual(r_bad.returncode, 0, "deprecated v1 call unexpectedly compiled with V1_COMPAT=0")
+            self.assertNotEqual(r_bad.returncode, 0, "removed v1 call unexpectedly compiled under KPI ABI v2")
 
     def test_real_exported_sdk_cross_compile_and_prelink_with_v1_compat_0(self):
-        """Local/full CI: export real SDK, cross-compile !in_tree periph kext with V1_COMPAT=0, zero QcomSoC dep."""
+        """Local/full CI: export real KPI v2 SDK, cross-compile !in_tree periph kext, zero QcomSoC dep."""
         try:
             clang, ld = mk_kext.find_toolchain()
         except FileNotFoundError:
@@ -245,7 +245,8 @@ class TestSys52PortabilityGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nami-sdk-real-") as td:
             tmp = Path(td)
             sdk = tmp / "nami-kext-sdk"
-            mk_kext.export_nami_kext_sdk(sdk, repo_root=REPO_ROOT)
+            manifest = mk_kext.export_nami_kext_sdk(sdk, repo_root=REPO_ROOT)
+            self.assertEqual(manifest["kpi_abi_version"], 2)
 
             env = {
                 "PATH": os.environ["PATH"],
@@ -258,7 +259,6 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                 [
                     sys.executable,
                     str(sdk / "tools" / "mk-nami-kext.py"),
-                    "-D", "NAMI_KPI_ABI_V1_COMPAT=0",
                     "-o", str(out_kext),
                     str(SAMPLE_PERIPH_SRC),
                 ],
@@ -268,15 +268,16 @@ class TestSys52PortabilityGuards(unittest.TestCase):
 
             meta = nkl.read_kext_meta(out_kext)
             self.assertEqual(meta["name"], "NamiSamplePeriph")
-            self.assertEqual(meta["kpi_abi_version"], 1)
+            self.assertEqual(meta["version"], "2.0.0")
+            self.assertEqual(meta["kpi_abi_version"], 2)
             dep_syms = layer_audit.deprecated_v1_symbols(str(REPO_ROOT))
             self.assertEqual(set(meta["undef_symbols"]) & dep_syms, set())
 
-            # Negative check with real cross-compiler: deprecated v1 call must fail under V1_COMPAT=0
+            # Negative check with real cross-compiler: removed v1 call must fail under KPI ABI v2
             bad = tmp / "bad_v1_cross.c"
             bad.write_text(
                 '#include "nami_kext.h"\n#include "nami_kpi.h"\n'
-                'NAMI_KEXT_META("bad_v1", "1.0.0");\n'
+                'NAMI_KEXT_META("bad_v1", "2.0.0");\n'
                 'vm_offset_t probe_old(void) { return nami_kpi_io_map_wcomb(0x1000, 0x1000); }\n',
                 encoding="utf-8",
             )
@@ -284,19 +285,18 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                 [
                     sys.executable,
                     str(sdk / "tools" / "mk-nami-kext.py"),
-                    "-D", "NAMI_KPI_ABI_V1_COMPAT=0",
                     "--extra-cflag=-Werror=implicit-function-declaration",
                     "-o", str(tmp / "bad.kext"),
                     str(bad),
                 ],
                 capture_output=True, text=True, env=env, cwd=tmp, check=False,
             )
-            self.assertNotEqual(r_bad.returncode, 0, "deprecated v1 call compiled with V1_COMPAT=0")
+            self.assertNotEqual(r_bad.returncode, 0, "removed v1 call compiled under KPI ABI v2")
 
-            # Standalone prelink against NAMI_NO_DRIVERS=1 kernel with ZERO --dep-kext (proves zero QcomSoC dep)
+            # Standalone prelink against KPI v2 NAMI_NO_DRIVERS=1 kernel with ZERO --dep-kext (proves zero QcomSoC dep)
             if DEFAULT_NODRIVERS_KERNEL.is_file():
-                ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-                if "_nami_i2c_open_by_fdt_pa" in ksyms and "_nami_profile_find" in ksyms:
+                ksyms, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+                if "_nami_i2c_open_by_fdt_pa" in ksyms and "_nami_profile_find" in ksyms and kabi == 2:
                     _, info = nkl.prelink_kexts(
                         DEFAULT_NODRIVERS_KERNEL,
                         [out_kext],
@@ -306,7 +306,7 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                     self.assertEqual(info["count"], 1)
 
     def test_all_18_redfin_kexts_compile_clean_with_v1_compat_0(self):
-        """Local/full CI: compile all 18 redfin kexts with -DNAMI_KPI_ABI_V1_COMPAT=0 and verify 0 deprecated imports."""
+        """Local/full CI: compile all 18 redfin kexts at KPI ABI v2 (@2.0.0) and verify 0 deprecated imports."""
         try:
             mk_kext.find_toolchain()
         except FileNotFoundError:
@@ -316,11 +316,11 @@ class TestSys52PortabilityGuards(unittest.TestCase):
         xnu_build = DEFAULT_NODRIVERS_KERNEL.parents[4]
         if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
             self.skipTest("NAMI_NO_DRIVERS=1 EXPORT_HDRS not present")
-        ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-        if "_nami_profile_register" not in ksyms:
-            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-53 core/nami_profile")
+        ksyms, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+        if "_nami_profile_register" not in ksyms or kabi != 2:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates KPI ABI v2")
 
-        with tempfile.TemporaryDirectory(prefix="nami-v1compat0-18-") as td:
+        with tempfile.TemporaryDirectory(prefix="nami-kpiv2-18-") as td:
             out_dir = Path(td)
             summary = bdk.build_device_kexts(
                 "redfin",
@@ -328,12 +328,14 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                 kernel_path=DEFAULT_NODRIVERS_KERNEL,
                 xnu_build_dir=xnu_build,
                 repo_root=REPO_ROOT,
-                extra_defines=["NAMI_KPI_ABI_V1_COMPAT=0"],
                 verify_sync=True,
             )
             self.assertEqual(len(summary["kexts"]), 18)
             self.assertIsNotNone(summary["prelink_check"])
             self.assertEqual(summary["prelink_check"]["count"], 18)
+            for ent in summary["kext_entries"]:
+                self.assertEqual(ent["version"], "2.0.0")
+                self.assertEqual(ent["kpi_abi_version"], 2)
 
             audit = layer_audit.audit_kexts_dir(
                 str(out_dir),

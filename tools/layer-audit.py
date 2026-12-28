@@ -215,10 +215,71 @@ class Build:
         return t
 
 
+REMOVED_V1_SYMBOLS = frozenset({
+    '_nami_kpi_io_map_unmappable',
+    '_nami_kpi_io_map_wcomb',
+    '_nami_kpi_clean_dcache',
+    '_nami_kpi_clean_dcache64',
+    '_nami_kpi_clean_poc_dcache',
+    '_nami_kpi_flush_poc_dcache',
+    '_nami_kpi_kernel_uuid_string',
+    '_nami_kpi_kmem_alloc',
+    '_nami_kpi_kmem_free',
+    '_nami_kpi_vnode_size',
+    '_nami_kpi_vnode_setsize',
+    '_nami_kpi_cpu_broadcast_xcall_simple',
+    '_sweet_smc',
+    '_sweet_spi_attach',
+    '_sweet_spi_mask',
+    '_sweet_spi_route_any',
+    '_sweet_vmmu_alloc_kbuf',
+    '_sweet_vmmu_pa',
+    '_sweet_vmmu_pin_phys',
+    '_sweet_vmmu_pin_surface',
+    '_sweet_vmmu_pin_user',
+    '_sweet_vmmu_unpin',
+    '_sweet_venus_surf_acquire',
+    '_sweet_venus_surf_lock',
+    '_sweet_venus_surf_release',
+    '_sweet_venus_surf_unlock',
+    '__Z18sweet_surface_copyj',
+    '__Z21sweet_surface_find_pay',
+    '__Z21sweet_surface_scan_mdjPy',
+    '__Z22sweet_surface_gpu_holdPKjPKyPKhjjPh',
+    '__Z23sweet_surface_coh_afterPKjPKyPKhjj',
+    '__Z23sweet_surface_scan_copyjPy',
+    '__Z23sweet_surface_scan_modev',
+    '__Z23sweet_surface_ubwc_bootv',
+    '__Z24sweet_surface_coh_beforePKjPKyj',
+    '__Z24sweet_surface_pin_memoryP11NamiSurface',
+    '__Z24sweet_surface_xring_waitPKjPKyPKhj',
+    '__Z25sweet_surface_import_statb',
+    '__Z25sweet_surface_publish_useP11NamiSurface',
+    '__Z25sweet_surface_submit_statbjjb',
+    '__Z26sweet_surface_port_in_taskP11NamiSurfaceP4task',
+    '__Z26sweet_surface_scan_find_pay',
+    '__Z26sweet_surface_scan_reservev',
+    '__Z26sweet_surface_unpin_memoryP11NamiSurfaceP18IOMemoryDescriptor',
+    '__Z29sweet_surface_create_physicalyjjjj',
+    '__ZN11NamiSurface13kernelAddressEv',
+    '_sweet_surf_coh_get',
+    '_sweet_surface_gpu_kick',
+    '_sweet_surface_inuse_mode',
+    '_sweet_surface_inuse_set',
+    '_sweet_surface_keep_row',
+    '_sweet_surface_limits_mask',
+    '_sweet_surface_pad',
+    '_sweet_surfalign_limits',
+    '_sweet_surfkeep',
+    '_sweet_surfpad',
+    '_sweet_surfpad_grew',
+})
+
+
 def deprecated_v1_symbols(repo_root=None):
-    """Return Mach-O symbol names in the `# --- DEPRECATED v1 compat` exports block and `#if NAMI_KPI_ABI_V1_COMPAT`."""
+    """Return Mach-O symbol names removed in KPI ABI v2 (plus any `# --- DEPRECATED v1 compat` exports if present)."""
     root = repo_root or REPO
-    syms = set()
+    syms = set(REMOVED_V1_SYMBOLS)
     exp_path = os.path.join(root, 'tools', 'nami-core.exports')
     if os.path.isfile(exp_path):
         in_dep = False

@@ -458,8 +458,8 @@ class TestSys53ProfileRegistry(unittest.TestCase):
 
             meta = nkl.read_kext_meta(out_kext)
             self.assertEqual(meta["name"], "NamiSampleProfile")
-            self.assertEqual(meta["version"], "1.0.0")
-            self.assertEqual(meta["kpi_abi_version"], 1)
+            self.assertEqual(meta["version"], "2.0.0")
+            self.assertEqual(meta["kpi_abi_version"], 2)
             sec_names = {(seg, sect) for seg, sect, _ in meta["sections"]}
             self.assertIn(("__DATA_CONST", "__nami_kext_meta"), sec_names)
             self.assertIn(("__DATA_CONST", "__nami_init"), sec_names)
@@ -473,9 +473,9 @@ class TestSys53ProfileRegistry(unittest.TestCase):
                 )
 
             if DEFAULT_NODRIVERS_KERNEL.is_file():
-                # Verify prelink if the driverless base kernel already exports _nami_profile_register
-                ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-                if "_nami_profile_register" in ksyms:
+                # Verify prelink if the driverless base kernel already exports _nami_profile_register at KPI ABI v2
+                ksyms, kabi = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+                if "_nami_profile_register" in ksyms and kabi == 2:
                     _, link_info = nkl.prelink_kexts(
                         DEFAULT_NODRIVERS_KERNEL,
                         [out_kext],
@@ -501,15 +501,15 @@ class TestSys53ProfileRegistry(unittest.TestCase):
                 info = mk_kext.compile_kext(
                     [src],
                     out,
-                    bundle_meta=(name, "1.0.0"),
-                    defines=["NAMI_KPI_ABI_V1_COMPAT=0"],
+                    bundle_meta=(name, "2.0.0"),
                     in_tree=False,
                     check_meta=True,
                     check_kpi=True,
                 )
                 meta = info["meta"]
                 self.assertEqual(meta["name"], name)
-                self.assertEqual(meta["kpi_abi_version"], 1)
+                self.assertEqual(meta["version"], "2.0.0")
+                self.assertEqual(meta["kpi_abi_version"], 2)
                 self.assertEqual(set(meta["undef_symbols"]), {"_nami_profile_register"})
 
 

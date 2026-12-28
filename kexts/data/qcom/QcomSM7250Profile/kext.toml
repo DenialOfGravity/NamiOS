@@ -5,8 +5,8 @@
 
 [kext]
 name = "QcomSM7250Profile"
-version = "1.0.0"
-kpi_abi_version = 1
+version = "2.0.0"
+kpi_abi_version = 2
 category = "data/qcom"
 status = "verified"
 verified_on = ["redfin"]

@@ -60,8 +60,8 @@ them good first contributions. Each `kexts.toml` says what it leaves out and why
 ```toml
 [kext]
 name = "NamiPanelMyIC"            # unique, and the same as the folder's name
-version = "1.0.0"                 # this kext's own version
-kpi_abi_version = 1               # NAMI_KPI_ABI_VERSION in core/nami_kpi.h
+version = "2.0.0"                 # strict numeric MAJOR.MINOR.PATCH (<= 23 chars, MAJOR >= kpi_abi_version)
+kpi_abi_version = 2               # NAMI_KPI_ABI_VERSION in core/nami_kpi.h
 category = "periph/panel"         # base | soc/<vendor> | periph/<type>
 status = "experimental"           # experimental | verified
 verified_on = []                  # phones (or "qemu-virt") it has run on
@@ -79,14 +79,14 @@ sources = [
 
 Paths in `sources` and `include_dirs` are looked up in the kext's own folder first, then from the root of the repository.
 
-**Version numbers:** raise `PATCH` for a fix, `MINOR` for a new chip ID, device-tree binding or capability, and `MAJOR` when
-something that other kexts or packs rely on changes. `kpi_abi_version` is separate: it changes only when the base kernel's
-interface does.
+**Version numbers:** use strict numeric SemVer `MAJOR.MINOR.PATCH` (max 23 chars, no git-SHA suffixes) with `MAJOR >= kpi_abi_version` (`2.0.0` baseline for KPI ABI v2). Raise `PATCH` for a fix, `MINOR` for a new chip ID, device-tree binding or capability, and `MAJOR` when something that other kexts or packs rely on changes (or when `kpi_abi_version` increases). Before any release, run `--bump-versions` so every modified kext increments its version above the previous `v*` tag (`tools/mk-release.py` enforces this).
 
 ## Check and build
 
 ```bash
-python3 tools/build-device-kexts.py --all-devices --check-sync                        # names, paths, dependencies; no compiler
+python3 tools/build-device-kexts.py --all-devices --check-sync                        # names, paths, SemVer/ABI, deps; no compiler
+python3 tools/build-device-kexts.py --check-versions                                  # verify modified kexts bumped version since latest v* tag
+python3 tools/build-device-kexts.py --bump-versions                                   # auto-bump modified kext versions in-place
 python3 tools/build-device-kexts.py --device redfin --out dist/redfin-kexts           # build a phone's kexts
 python3 tools/build-device-kexts.py --device redfin --out dist/redfin-kexts --only NamiPanelS6E3HC2
 ```

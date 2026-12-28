@@ -51,7 +51,7 @@ tasks, checkpoints and learnings. Design and layers: `docs/namios-architecture.m
 | Metal driver | `NamiMetal.bundle`, class `NamiMetalDevice`; the only driver, with no fallback | `metal/` (`core include plugin compiler transport tests bench tools`) |
 | On the phone | `namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib` | `phone/` |
 | Device facts | addresses, IRQs, SMMU stream IDs, default boot-args, CPU cluster types | `devices/<codename>/device.toml`, packed into `/chosen/nami-board` in the ADT at image build time (`tools/mkadt.py`) and read via `nami_soc_{pa,irq,stream}()` at boot; `tools/gen-board.py` emits only the generic key schema (`nami_board_gen.h`); never hardcoded in a driver |
-| Drop-in kexts | 17 modular `.kext` bundles (2 generic OSS base `NamiCoreCrypto`/`NamiAMFI`, 7 `Qcom*` IP blocks, 8 optional `Nami*` peripheral ICs) | Declared in `devices/<codename>/kexts.toml`, compiled via `tools/build-device-kexts.py` (`pa27 kexts`), prelinked via `tools/nami-kext-link.py`, released via `tools/mk-release.py` |
+| Drop-in kexts | 20 modular `.kext` bundles in `kexts/` (18 on Pixel 5: 2 generic OSS base `NamiCoreCrypto`/`NamiAMFI`, 1 pure-data SoC profile, 7 `Qcom*` IP blocks, 8 optional `Nami*` peripheral ICs; KPI ABI v2, `2.0.0` baseline) | Declared in `kexts/**/kext.toml` & `devices/<codename>/kexts.toml`, compiled via `tools/build-device-kexts.py` (`pa27 kexts`), prelinked via `tools/nami-kext-link.py`, released via `tools/mk-release.py` |
 
 **Which layer new kernel code belongs to:** `core/` = works on any phone (iOS compatibility, APFS, services iOS expects);
 `qcom/` = a block of the Qualcomm chip; `periph/` = a separate chip on the board (charger, amplifier, NFC, touch);
@@ -74,9 +74,10 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
   function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why (and list any new `core/` symbol
   called by kexts in `tools/nami-core.exports`). XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`,
   `kalloc_type`) are fine.
-- **Keep drop-in kext packaging in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`/`SYS-38`/`SYS-39`):**
+- **Keep drop-in kext packaging & KPI ABI v2 versioning in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`/`SYS-38`/`SYS-39`/`SYS-56`):**
   - Every driver source tagged `config_nami_{drivers,corecrypto,amfi}` in `xnu/src/{bsd,iokit,libkern}/conf/files*` MUST
     also be listed in `kexts/**/kext.toml` and `devices/redfin/kexts.toml` under its matching kext (verified by `python3 tools/build-device-kexts.py --all-devices --check-sync`).
+  - **Strict SemVer & KPI ABI v2 (`2.0.0` baseline):** every `kexts/**/kext.toml` must declare `kpi_abi_version = 2` (matching `NAMI_KPI_ABI_VERSION` in `core/nami_kpi.h`) and clean numeric SemVer `MAJOR.MINOR.PATCH` (max 23 chars, no git-SHA suffixes, `MAJOR >= kpi_abi_version`), enforced by `--all-devices --check-sync`. Before packing any release, every kext modified since the previous `v*` tag MUST increment its version (`python3 tools/build-device-kexts.py --bump-versions`, checked automatically by `tools/mk-release.py` and `python3 tools/build-device-kexts.py --check-versions`).
   - Zero `qcom -> periph` direct calls: route peripheral callbacks through versioned `NAMI_ABI_HEADER` ops tables in
     `core/` (`NAMI_OPS_INIT`, checked by `python3 tools/check-nami-abi.py --check`) so every peripheral IC kext stays
     independently optional and swappable.

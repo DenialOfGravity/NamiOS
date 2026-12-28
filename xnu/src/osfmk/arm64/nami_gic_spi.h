@@ -69,17 +69,6 @@ bool sweet_spi_dispatch(uint32_t intid);
 void sweet_gic_cpu_resume(void);
 void sweet_gicd_rwp_wait(void);
 
-#ifndef NAMI_KPI_ABI_V1_COMPAT
-#define NAMI_KPI_ABI_V1_COMPAT 1
-#endif
-
-#if NAMI_KPI_ABI_V1_COMPAT
-/* Deprecated v1 compat shims (kept for NAMI_KPI_ABI_VERSION=1; drop on v2). */
-bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-bool sweet_spi_route_any(uint32_t intid);
-void sweet_spi_mask(uint32_t intid, bool masked);
-#endif
-
 #ifdef __cplusplus
 }
 #endif

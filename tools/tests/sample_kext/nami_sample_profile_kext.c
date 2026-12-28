@@ -2,9 +2,9 @@
  * nami_sample_profile_kext.c — Standalone !in_tree pure-data profile kext (SYS-53).
  *
  * Proves third-party porters can ship pure-data chip/sensor/panel profile kexts
- * built against the exported `nami-kext-sdk` with:
+ * built against the exported `nami-kext-sdk` (KPI ABI v2) with:
  *   - zero QcomSoC / vendor kext dependencies
- *   - -DNAMI_KPI_ABI_V1_COMPAT=0 cleanliness
+ *   - zero deprecated v1 KPI shims
  *   - NAMI_PROFILE_INIT_ENTRY early registration (before logic drivers probe)
  */
 #include <stdbool.h>
@@ -16,7 +16,7 @@
 #include "nami_kpi.h"
 #include "nami_profile.h"
 
-NAMI_KEXT_META("NamiSampleProfile", "1.0.0");
+NAMI_KEXT_META("NamiSampleProfile", "2.0.0");
 
 #define SAMPLE_SENSOR_PROFILE_DOMAIN       "cam.sensor"
 #define SAMPLE_SENSOR_PROFILE_ABI_VERSION  1u

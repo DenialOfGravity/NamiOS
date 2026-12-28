@@ -2,8 +2,8 @@
  * nami_sample_periph_kext.c — Minimal standalone !in_tree peripheral kext (SYS-52).
  *
  * Proves external peripheral drivers compile cleanly against the exported
- * `nami-kext-sdk` with:
- *   - -DNAMI_KPI_ABI_V1_COMPAT=0 (zero deprecated v1 KPI shims)
+ * `nami-kext-sdk` (KPI ABI v2) with:
+ *   - zero deprecated v1 KPI shims
  *   - zero QcomSoC / vendor kext dependencies (uses nami_bus.h + nami_kpi.h + nami_profile.h)
  *   - graceful no-op when hardware is absent (never panics)
  */
@@ -19,7 +19,7 @@
 #include "nami_profile.h"
 #include "nami_startup.h"
 
-NAMI_KEXT_META("NamiSamplePeriph", "1.0.0");
+NAMI_KEXT_META("NamiSamplePeriph", "2.0.0");
 
 struct sample_periph_cfg {
 	uint64_t bus_pa;

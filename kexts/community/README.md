@@ -19,12 +19,12 @@ Then it is built and checked with every release.
 ```toml
 [kext]
 name = "MyTouchFTM5"              # the file's name; not the name of a NamiOS kext
-version = "1.0.0"
+version = "2.0.0"                 # strict numeric MAJOR.MINOR.PATCH (MAJOR >= kpi_abi_version)
 author = "your GitHub name"
 description = "One sentence: what it drives"
 license = "MIT"
 source = "https://github.com/you/my-kext"
-kpi_abi_version = 1               # NAMI_KPI_ABI_VERSION it was built against
+kpi_abi_version = 2               # NAMI_KPI_ABI_VERSION it was built against
 devices = ["bramble", "barbet"]   # codenames from devices/, or ["any"]
 verification = "host-only"        # host-only | verified (driver) | verified (userland) | human-verified
 tested_on = []                    # codenames it ran on; required unless host-only
@@ -32,7 +32,7 @@ replaces = ""                     # optional: the NamiOS kext to leave out when 
 category = "periph/touch"         # optional: what it drives, as in kexts/**/kext.toml. The installer then stops warning that it is missing
 
 [download]
-url = "https://github.com/you/my-kext/releases/download/v1.0.0/MyTouchFTM5.kext"
+url = "https://github.com/you/my-kext/releases/download/v2.0.0/MyTouchFTM5.kext"
 sha256 = "..."                    # sha256sum MyTouchFTM5.kext
 size_bytes = 21836
 ```

@@ -9,13 +9,13 @@ note = "bootstrapped by state.py adopt; USR-05 resolved every source = \"unknown
 
 # What runs: image/kernel/cmdline. Never applied by state.py (no reboots): `cycle` / `boot` do that; diff checks kern.uuid and kern.bootargs.
 [boot]
-image = "r27-sys58-3"
-base = "r27-alpha5-1"
-kernel_dir = "builds/xnu/task_SYS-58-6d0407d37f-nodrivers"
-kernel_branch = "task/SYS-58"
-kernel_sha = "6d0407d3"
-kernel_uuid = "E5AA49AD-752F-3EA3-9421-4F15128C4002"
-cmdline_file = "r27-sys58-3/r27-sys58-3.cmdline"
+image = "r27-sys62-2"
+base = "r27-sys62-1"
+kernel_dir = "builds/xnu/task_SYS-62-b505c95c73-nodrivers"
+kernel_branch = "task/SYS-62"
+kernel_sha = "b505c95c"
+kernel_uuid = "62C735E9-445A-310E-BA60-4F0ADA0EC1E4"
+cmdline_file = "r27-sys62-2/r27-sys62-2.cmdline"
 bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=userdata sweettouchid=1 sweetdsc=6"
 
 [flashed]

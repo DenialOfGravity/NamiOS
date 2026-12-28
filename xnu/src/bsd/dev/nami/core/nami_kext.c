@@ -31,6 +31,7 @@
 #include <sys/systm.h>
 #include <kern/startup.h>
 #include <libkern/libkern.h>
+#include <libkern/zlib.h>
 #include <os/atomic_private.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
@@ -53,6 +54,7 @@ struct nami_kext_state {
 	struct nami_kext_entry entry;
 	bool                   accepted;
 	uint32_t               meta_abi_version;
+	uint32_t               code_crc;
 	const char            *reject_reason;
 };
 
@@ -69,6 +71,8 @@ static uint32_t                g_kext_total;
 static uint32_t                g_kext_loaded;
 static uint32_t                g_kext_rejected;
 static const char             *g_manifest_error;
+static uint32_t                g_manifest_crc;
+static uint64_t                g_code_crc_ticks;
 static char                    g_kext_summary[NAMI_KEXT_SUMMARY_MAX];
 
 static int _Atomic             g_mod_init_done;
@@ -101,6 +105,24 @@ nami_kext_manifest_crc32(const struct nami_kext_manifest *m,
 		    (size_t)count * sizeof(struct nami_kext_entry));
 	}
 	return ~crc;
+}
+
+/*
+ * A kext as it came in the boot image. Only right before anything of it has run: its data changes then. The manifest's own
+ * checksum covers names and addresses only, so two builds of a kext can share it.
+ */
+static uint32_t
+nami_kext_code_crc32(const struct nami_kext_entry *e)
+{
+	const struct nami_kext_range *part[] = { &e->text_rx, &e->data_const_ro, &e->data_rw };
+	unsigned long crc = 0;
+
+	for (unsigned i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
+		if (part[i]->vmsize != 0) {
+			crc = z_crc32(crc, (const void *)(uintptr_t)part[i]->vmaddr, (unsigned int)part[i]->vmsize);
+		}
+	}
+	return (uint32_t)crc;
 }
 
 static bool
@@ -301,6 +323,8 @@ nami_kext_early_init(const void *boot_args_ptr)
 		return;
 	}
 
+	g_manifest_crc = want_crc;
+
 	uint64_t payload_base = manifest_va + manifest_pages;
 	uint64_t payload_size = range->length - manifest_pages;
 	uint32_t kernel_kpi_ver = nami_kpi_abi_version();
@@ -354,11 +378,47 @@ nami_kext_early_init(const void *boot_args_ptr)
 			continue;
 		}
 
+		/* The counter itself: mach_absolute_time() needs this CPU's data, which is not there yet. */
+		uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
+		st->code_crc = nami_kext_code_crc32(e);
+		g_code_crc_ticks += __builtin_arm_rsr64("CNTVCT_EL0") - t0;
 		st->accepted = true;
 		g_kext_loaded++;
 	}
 
 	rebuild_summary();
+}
+
+bool
+nami_kext_manifest_crc(uint32_t *out_crc)
+{
+	if (!g_kext_region_valid || g_manifest_error != NULL) {
+		return false;
+	}
+	*out_crc = g_manifest_crc;
+	return true;
+}
+
+const char *
+nami_kext_manifest_error(void)
+{
+	return g_manifest_error;
+}
+
+bool
+nami_kext_info(uint32_t idx, struct nami_kext_info *out)
+{
+	if (idx >= g_kext_total) {
+		return false;
+	}
+	const struct nami_kext_state *st = &g_kexts[idx];
+	out->name = st->entry.name;
+	out->version = st->entry.version;
+	out->abi = st->entry.kpi_abi_version;
+	out->flags = st->entry.flags;
+	out->code = st->code_crc;
+	out->loaded = st->accepted;
+	return true;
 }
 
 bool
@@ -566,6 +626,9 @@ nami_kext_startup_early_boot(void)
 		return;
 	}
 	uint32_t want_abi = nami_kpi_abi_version();
+	uint64_t hz = __builtin_arm_rsr64("CNTFRQ_EL0");
+	printf("NAMI KEXT: checksums of %u kexts took %llu us\n", (unsigned)g_kext_loaded,
+	    hz ? g_code_crc_ticks * 1000000ull / hz : 0);
 	for (uint32_t i = 0; i < g_kext_total; i++) {
 		const struct nami_kext_state *st = &g_kexts[i];
 		const struct nami_kext_entry *e = &st->entry;

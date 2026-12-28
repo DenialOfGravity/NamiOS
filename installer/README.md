@@ -161,7 +161,8 @@ licence texts, manifest, checksums):
 python3 tools/mk-release.py --out dist/release-v27.3 --tag v27.3 --device redfin --build-kexts
 ```
 
-Or a single archive for the installer:
+It takes only builds that match the committed source, and says what to rebuild if one is older. The single archive below takes the
+builds you installed on your phone instead:
 
 ```bash
 ./installer/ios27-installer pack-oss --output dist/namios-oss.tar.gz

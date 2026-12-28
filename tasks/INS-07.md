@@ -41,4 +41,4 @@ Installer tests and the Windows program's self-test pass, the folder is the fron
 A pack from outside could open another partition for writing, or anything needs a phone.
 
 ## Result log
-
+- 2026-12-28 17:25 INS-07/claude [r27-sys54-2 (659C515A)]: Library tab, Other phones + device packs, folders in front: written, 180 installer tests + repo checks pass, page looked at in Chrome with the real releases and a simulated phone. Learnings read: none relevant to the UI. host-only. next: Windows program, folder test, merge

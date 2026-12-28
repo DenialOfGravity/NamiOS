@@ -21,12 +21,12 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `QcomSM7150Profile` | SM7150 Adreno 618 (`gpu.a6xx`) & PM6150/PM6150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
 | `QcomSM8150Profile` | SM8150 Adreno 640 (`gpu.a6xx`) & PM8150/PM8150B/PM8150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
 | **`soc/qcom/`: Qualcomm Snapdragon** | | |
-| `QcomSoC` | The foundation: power, clocks, pins, I²C/SPI, UFS, USB, CPU frequency, thermal, TrustZone, SMMU | – |
+| `QcomSoC` | The foundation: power, clocks, pins, I²C/SPI, UFS, USB, CPU frequency, thermal, TrustZone, SMMU, the modem processor's bring-up and link | – |
 | `QcomAdrenoA6xx` | Adreno 6xx GPU | `QcomSoC`, `QcomDisplayMDSS` |
 | `QcomDisplayMDSS` | Display controller and scaler | `QcomSoC`, `QcomAdrenoA6xx` |
-| `QcomAudioADSP` | Audio DSP, microphone, motion sensors, call audio | `QcomSoC`, `QcomModemIPA` |
-| `QcomModemIPA` | Modem, mobile data, GNSS | `QcomSoC`, `QcomAudioADSP` |
-| `QcomWCN399x` | Wi-Fi and Bluetooth | `QcomSoC`, `QcomModemIPA` |
+| `QcomAudioADSP` | Audio DSP, microphone, motion sensors, call audio | `QcomSoC` |
+| `QcomModemIPA` | Modem services: mobile data, SIM, calls, GNSS | `QcomSoC` |
+| `QcomWCN399x` | Wi-Fi and Bluetooth | `QcomSoC` |
 | `QcomCameraVenus` | Camera and hardware video | `QcomSoC` |
 | **`periph/`: separate chips on the board** | | |
 | `NamiPanelS6E3HC2` | Samsung 90 Hz OLED panel | – |
@@ -38,8 +38,9 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `NamiFPC` | FPC fingerprint sensor | `QcomSoC` (its TrustZone calls) |
 | `NamiPMICQcom` | Qualcomm charger, buttons, torch | `QcomSoC` |
 
-A dash means that the kext needs only the base kernel. Two pairs need each other (GPU and display, audio and modem), so always
-pack both. Chips with a dash reach their bus through `core/nami_bus.h`, so they are not tied to Qualcomm. Leaving out or swapping a
+A dash means that the kext needs only the base kernel. The GPU and display kexts need each other, so always pack both.
+Audio, modem and Wi-Fi/Bluetooth do not need one another: they meet through `core/` and `QcomSoC`, and each can be left
+out. Chips with a dash reach their bus through `core/nami_bus.h`, so they are not tied to Qualcomm. Leaving out or swapping a
 `periph/` kext does not affect the others.
 
 ## Which phone uses which

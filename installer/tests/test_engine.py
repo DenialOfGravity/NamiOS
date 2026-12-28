@@ -15,6 +15,7 @@ import socket
 import struct
 import subprocess
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -418,6 +419,28 @@ def test_the_page_answers_only_to_its_own_address(tmp_path: Path):
                 assert r.status == status, (host, path)
                 assert status == 200 or b"token" not in body.lower()
                 con.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_closed_window_is_noticed(tmp_path: Path):
+    """The packaged program ends when its last window has been closed for a while, unless a job runs."""
+    httpd, state = create_server("127.0.0.1", 0, tmp_path / "in", tmp_path / "out", tmp_path / "work", pf27_dir=tmp_path / "none")
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        assert not state.jobs.abandoned(0)              # no window yet
+        s = socket.create_connection(httpd.server_address[:2])
+        s.sendall(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert b"snapshot" in s.recv(65536) + s.recv(65536)
+        assert not state.jobs.abandoned(0)
+        s.close()
+        end = time.monotonic() + 8
+        while not state.jobs.abandoned(0) and time.monotonic() < end:
+            time.sleep(0.1)
+        assert state.jobs.abandoned(0) and not state.jobs.abandoned(60)
+        state.jobs.running = True
+        assert not state.jobs.abandoned(0)
     finally:
         httpd.shutdown()
         httpd.server_close()

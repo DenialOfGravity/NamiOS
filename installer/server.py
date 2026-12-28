@@ -415,7 +415,7 @@ def make_handler(state: InstallerAppState):
                     self.wfile.flush()
                     while True:
                         try:
-                            ev = q.get(timeout=15.0)
+                            ev = q.get(timeout=2.0)      # a closed window shows when the next write fails
                             chunk = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
                             self.wfile.write(chunk)
                             self.wfile.flush()
@@ -844,8 +844,8 @@ def serve_ui(
         threading.Timer(0.3, window.open_window, (url, base)).start()
 
     def watch() -> None:
-        while not state.jobs.abandoned(20):
-            time.sleep(2)
+        while not state.jobs.abandoned(10):
+            time.sleep(1)
         httpd.shutdown()
 
     if quit_with_window:

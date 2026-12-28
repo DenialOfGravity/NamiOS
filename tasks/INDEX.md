@@ -23,7 +23,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [TEL-09](TEL-09.md) | Enable cellular IPv6 on pdp_ip0 and stage Dual-SIM / eSIM (P2 eUICC + P1 DSDS) bring-up | unassigned | tier 3 of 4 | 4/5 (unlocks native IPv6 / IPv4v6 / CLAT46 cellular data on `pdp_ip0` with a small kernel patch, and lays out the staged roadmap for P2 eSIM and P1+P2 DSDS) / 2/5 for Part A (IPv6), 4/5 for Part B (Dual-SIM/eSIM) | light for Part A (1 `pa27 cycle` RAM boot, `ifconfig pdp_ip0` + IPv6 curl/ping over cellular with Wi-Fi off); heavy for Part B (SIM/eSIM provisioning, QMI_NAS muxing) | yes (SIM PIN unlock + cellular IPv6 check with Wi-Fi off; eSIM profile / Dual-SIM testing if Part B is pursued) | TEL-02 (done), TEL-03 (done); **shares `sweet_ipa.c:1510` IPv6 TX fix with `TEL-07`** |
 | [SYS-42](SYS-42.md) | Extract inline NamiOS logic out of 5 large Apple XNU files to shrink base diff | unassigned | P2 | 4/5 / 3/5 | light (one live RAM-boot pass at the end to verify both 17-kext and monolithic boots) | no | nothing |
 
-## todo (14)
+## todo (15)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -39,6 +39,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [USR-17](USR-17.md) | Boot-stability follow-ups — early query_displays race, boot widget watchdog kills, and post-KRN-15 silent-death verification | unassigned | tier 3 of 4 | 3/5 (cleans up early-boot `chronod`/`replicatord`/`contextstored` `SIGABRT`s and widget watchdog kills so widgets load cleanly on the first try after boot, and closes the `PWR-25` <80 s silent-death question post-`KRN-15`) / 3/5 | medium (repeat RAM boots to verify post-`KRN-15` boot reliability + `pa27 trace` / `klog` profiling of t=40–130 s boot CPU/thermal/backboardd startup) | no (optional visual check that widgets populate on first try after boot) | KRN-15 (done), USR-12 (done), PWR-25 (done) |
 | [INS-03](INS-03.md) | Restart on an installed NamiOS boots NamiOS again instead of stopping in fastboot | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [KRN-21](KRN-21.md) | Keep the clock across reboots on any phone: save the RTC offset in the kernel | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
+| [KRN-22](KRN-22.md) | Mark the boot slot successful so an installed NamiOS keeps booting without a PC | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 | [SYS-43](SYS-43.md) | Standardize drivers on consolidated multi-SoC nami_kpi & surface ABI (v1-compatible, v2-ready) | unassigned | P2 | 5/5 / 3/5 | light (one live RAM-boot pass at the end with rebuilt 17-kext bundle) | no | SYS-42 |
 | [SYS-44](SYS-44.md) | Multi-SoC boot & platform readiness (Exynos, Tensor, MediaTek: dynamic board keys, boot v4/EL2, GICv4/Aff2, 4-cluster/ARMv9, platform decoupling) | unassigned | P2 | 5/5 / 4/5 | light (one live Pixel 5 regression RAM-boot pass at the end with `ufsroot=userdata` + rebuilt 17-kext bundle) | no | SYS-43 |
 

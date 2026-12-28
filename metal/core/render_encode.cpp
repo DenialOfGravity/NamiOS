@@ -2220,6 +2220,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             table = gpu - lo;
             tableCpu = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(cpu) - lo);
             if (fs.fbRead) memset(tableCpu + kTableFbReadFlushAt, 0, 4);
+            if (draw.visibilityMode != 0) memset(tableCpu + kTableVisibilityAt, 0, 32);
             if (ibos.holeMask != 0) memset(tableCpu + kTableHoleAt, 0, 64);
             memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
             for (uint32_t slot = 0; slot < ibos.count; slot++) {
@@ -2235,6 +2236,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
     } else {
         memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
+        if (draw.visibilityMode != 0) memset(tableCpu + kTableVisibilityAt, 0, 32);
         if (ibos.holeMask != 0) memset(tableCpu + kTableHoleAt, 0, 64);
         memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
         for (uint32_t slot = 0; slot < ibos.count; slot++) {

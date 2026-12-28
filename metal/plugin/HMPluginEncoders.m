@@ -983,10 +983,24 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
  * flushes them after it, one queue runs its command buffers in commit order, and every allocation is resident for its
  * whole life. A barrier, a fence or a residency request asks for an ordering that is already the only one there is.
  */
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
-- (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; }
+/* (GPU-51 Perf #5) Explicit compute barriers/fence waits emit WFI + CACHE_INVALIDATE before the next dispatch. */
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope
+{
+	(void)scope;
+	hakios_metal_cb_compute_barrier([_commandBuffer hakiosCommandBuffer]);
+}
+- (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count
+{
+	(void)resources;
+	(void)count;
+	hakios_metal_cb_compute_barrier([_commandBuffer hakiosCommandBuffer]);
+}
 - (void)updateFence:(id)fence  { (void)fence; }
-- (void)waitForFence:(id)fence { (void)fence; }
+- (void)waitForFence:(id)fence
+{
+	(void)fence;
+	hakios_metal_cb_compute_barrier([_commandBuffer hakiosCommandBuffer]);
+}
 - (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
 - (void)useHeap:(id)heap { (void)heap; }
@@ -1021,7 +1035,8 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 	if (__builtin_expect(hakios_metal_framecap_active(), 0)) {
 		hakios_metal_framecap_cb_event([_commandBuffer hakiosCommandBuffer], 13, 3, 0, 0, 0, NULL, NULL, NULL, NULL, 0);
 	}
-	hm_perf_end([_commandBuffer hakiosCommandBuffer], self);   /* (ws-hm-perf) HM_PERF */
+	/* (GPU-51 G1.5) Defer hm_perf_end until non-compute work/commit so back-to-back compute encoders coalesce cleanly. */
+	[_commandBuffer hakiosComputeEncoderEnded];
 	[super endEncoding];   /* MUST: the base class retains the command buffer and this is what releases it */
 }
 

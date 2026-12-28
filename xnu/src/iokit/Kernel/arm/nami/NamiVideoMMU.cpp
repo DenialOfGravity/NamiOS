@@ -259,7 +259,7 @@ nami_surface_cpu_unlock_impl(void *handle, bool read_only)
 	if (s == NULL) {
 		return;
 	}
-	sweet_surface_coh_unlock(s, read_only);
+	sweet_surface_coh_unlock_kernel(s, read_only);
 	if (!read_only && s->state != NULL) {
 		uint8_t *st = (uint8_t *)s->state->getBytesNoCopy();
 		if (st != NULL) {

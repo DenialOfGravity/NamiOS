@@ -304,4 +304,65 @@ nami_surface_set_param(uint32_t key, uint32_t val)
 	return (ops != NULL && ops->set_param != NULL) ? ops->set_param(key, val) : ENODEV;
 }
 
+uint32_t
+nami_surface_retain_batch(const uint32_t *ids, const uint64_t *pas, uint32_t n, void **handles_out)
+{
+	const struct nami_surface_ops *ops = nami_surface_ops_get();
+	if (ops == NULL || ops->retain_batch == NULL) {
+		if (handles_out != NULL && n > 0) {
+			bzero(handles_out, sizeof(void *) * n);
+		}
+		return 0u;
+	}
+	return ops->retain_batch(ids, pas, n, handles_out);
+}
+
+void
+nami_surface_release_batch(void *const *handles, uint32_t n)
+{
+	const struct nami_surface_ops *ops = nami_surface_ops_get();
+	if (ops != NULL && ops->release_batch != NULL) {
+		ops->release_batch(handles, n);
+	}
+}
+
+void
+nami_surface_gpu_hold_handles(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence, uint8_t *pend)
+{
+	const struct nami_surface_ops *ops = nami_surface_ops_get();
+	if (ops != NULL && ops->gpu_hold_handles != NULL) {
+		ops->gpu_hold_handles(handles, writes, n, queue_id, fence, pend);
+	}
+}
+
+void
+nami_surface_coh_before_handles(void *const *handles, uint32_t n, uint32_t coh_flags)
+{
+	const struct nami_surface_ops *ops = nami_surface_ops_get();
+	if (ops != NULL && ops->coh_before_handles != NULL) {
+		ops->coh_before_handles(handles, n, coh_flags);
+	}
+}
+
+void
+nami_surface_coh_after_handles(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence, uint32_t coh_flags)
+{
+	const struct nami_surface_ops *ops = nami_surface_ops_get();
+	if (ops != NULL && ops->coh_after_handles != NULL) {
+		ops->coh_after_handles(handles, writes, n, queue_id, fence, coh_flags);
+	}
+}
+
+void
+nami_surface_xqueue_wait_handles(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id)
+{
+	const struct nami_surface_ops *ops = nami_surface_ops_get();
+	if (ops != NULL && ops->xqueue_wait_handles != NULL) {
+		ops->xqueue_wait_handles(handles, writes, n, queue_id);
+	}
+}
+
 #endif /* ARM64_BOARD_CONFIG_NAMI */

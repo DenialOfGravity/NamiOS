@@ -126,6 +126,17 @@ struct nami_surface_ops {
 	/* Surface tuning parameter accessors */
 	uint32_t  (*get_param)(uint32_t key);
 	int       (*set_param)(uint32_t key, uint32_t val);
+
+	/* GPU-51: single-retain surface handle batch ops for zero-repeat-lookup GPU submit paths */
+	uint32_t  (*retain_batch)(const uint32_t *ids, const uint64_t *pas, uint32_t n, void **handles_out);
+	void      (*release_batch)(void *const *handles, uint32_t n);
+	void      (*gpu_hold_handles)(void *const *handles, const uint8_t *writes,
+	              uint32_t n, uint32_t queue_id, uint64_t fence, uint8_t *pend);
+	void      (*coh_before_handles)(void *const *handles, uint32_t n, uint32_t coh_flags);
+	void      (*coh_after_handles)(void *const *handles, const uint8_t *writes,
+	              uint32_t n, uint32_t queue_id, uint64_t fence, uint32_t coh_flags);
+	void      (*xqueue_wait_handles)(void *const *handles, const uint8_t *writes,
+	              uint32_t n, uint32_t queue_id);
 };
 
 int       nami_surface_register(const struct nami_surface_ops *ops);
@@ -170,6 +181,16 @@ void      nami_surface_cpu_release(void *handle);
 
 uint32_t  nami_surface_get_param(uint32_t key);
 int       nami_surface_set_param(uint32_t key, uint32_t val);
+
+uint32_t  nami_surface_retain_batch(const uint32_t *ids, const uint64_t *pas, uint32_t n, void **handles_out);
+void      nami_surface_release_batch(void *const *handles, uint32_t n);
+void      nami_surface_gpu_hold_handles(void *const *handles, const uint8_t *writes,
+              uint32_t n, uint32_t queue_id, uint64_t fence, uint8_t *pend);
+void      nami_surface_coh_before_handles(void *const *handles, uint32_t n, uint32_t coh_flags);
+void      nami_surface_coh_after_handles(void *const *handles, const uint8_t *writes,
+              uint32_t n, uint32_t queue_id, uint64_t fence, uint32_t coh_flags);
+void      nami_surface_xqueue_wait_handles(void *const *handles, const uint8_t *writes,
+              uint32_t n, uint32_t queue_id);
 
 #ifdef __cplusplus
 }

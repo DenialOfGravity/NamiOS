@@ -42,3 +42,7 @@ Evidence: klog 2026-12-26 on r27-usr19-1 (0907B69D): 'process namifpcd [1352..13
 ### L10 · 2026-12-29 00:09 · SYS-64/antigravity · r27-sys62-5 (A9AC7C6D) · observed
 Start-order safety in NamiFPC and core/nami_touchid: (1) periph/nami_fpc.c fpc_map() splits one-time FDT node lookup (fpc_fdt_done/fpc_fdt_ok) from nami_gpio_ready() so an early call before TLMM registers does not permanently latch fpc_pins_ok=false for the whole boot; (2) periph/nami_fpcd.c kfpcd_bridge_thread() blocks at 0 Hz in nami_ta_wait_provider(0) whenever nami_ta_available() is false or nami_ta_lookup/load returns ENODEV, waking on nami_ta_register() or nami_ta_wake_waiters(); (3) core/nami_touchid.c nami_fpcd_boot_start() latches nami_fpcd_boot_pending if NamiMesa calls it before NamiFPC registers nami_fpcd_ops, replaying once on nami_fpcd_register().
 Evidence: SYS-64 commit c2574b38: test_sys64_ta.py (7/7 including host-compiled core/nami_touchid.c harness exercising both start orders) and NamiFPC@2.0.1 prelinked with peer_imports=0
+
+### L11 · 2026-12-29 00:45 · SYS-64/antigravity · r27-sys64-1 (11506D06) · observed
+Omitting NamiFPC.kext from a prelinked kext image leaves QcomSoC, display, GPU, Wi-Fi and SpringBoard unaffected: sweettouchid=1 logs fpc=0x3:FAILED(19) (ENODEV) and continues, nami.input.{qsee_state,fpc_state} are absent, and NamiMesa answers honest offline (bridge_clients=0, timeouts=0) with zero hangs or panics.
+Evidence: SYS-64 phone boot r27-sys64-1-nofpc (17/17 kexts, 7 scanout slots, SpringBoard PID 29, Wi-Fi en0 active, 6350 klog lines, panic 0, CRASH 0)

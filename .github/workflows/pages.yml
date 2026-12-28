@@ -10,6 +10,7 @@ on:
       - kexts/**
       - README.md
       - tools/build-site.py
+      - installer/releases.py
       - .github/workflows/pages.yml
   release:
     types: [published, edited, deleted]
@@ -44,10 +45,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - name: Checkout with tags (the installer is packed from the release's tag)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4
 
       - name: Build the site
         run: python3 tools/build-site.py --out "$RUNNER_TEMP/site"

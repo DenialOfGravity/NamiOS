@@ -1,9 +1,8 @@
 """Tests for tools/build-site.py: release choice, community list checks and the finished pages. No network."""
 import importlib.util
 import json
+import re
 import shutil
-import subprocess
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,25 +84,30 @@ class Build(unittest.TestCase):
         self.assertEqual(data["devices"][0]["codename"], "redfin")
         self.assertNotRegex(json.dumps(data["status"]), r"tasks/|\*\*|\]\(")
 
-    def test_pages_and_installer(self):
+    def test_installer_comes_from_the_newest_release_that_has_it(self):
+        exe, mac = "NamiOS-Installer-windows-x64.exe", "NamiOS-Installer-macos-arm64.zip"
+        rels = [release("v1", "2026-01-01", exe), release("v2", "2026-02-01", exe, mac, "NamiOS-Installer-amiga.zip"),
+                release("v3", "2026-03-01", "namios-oss-v3.tar.gz"), release("v4", "2026-04-01", exe, draft=True)]
+        got = bs.pick_installer(rels)
+        self.assertEqual((got["tag"], sorted(got["files"])), ("v2", ["macos-arm64", "windows-x64"]))
+        self.assertEqual(got["files"]["windows-x64"]["url"], "https://example.com/" + exe)
+        self.assertIsNone(bs.pick_installer(rels[2:]))
+
+    def test_the_workflow_builds_what_the_site_offers(self):
+        workflow = (ROOT / ".github/workflows/installer.yml").read_text(encoding="utf-8")
+        self.assertEqual(sorted(re.findall(r"system: ([\w-]+),", workflow)), sorted(bs.SYSTEMS))
+
+    def test_pages(self):
         with tempfile.TemporaryDirectory() as td:
             root, out = Path(td) / "repo", Path(td) / "out"
             for p in ("site", "docs/assets", "devices", "kexts"):
                 shutil.copytree(ROOT / p, root / p)
             shutil.copy(ROOT / "README.md", root)
-            for p in bs.INSTALLER_PATHS:
-                if not (root / p).exists():
-                    (root / p).parent.mkdir(parents=True, exist_ok=True)
-                    (root / p).write_text("x")
             (root / "kexts/community/MyTouch.toml").write_text(GOOD, encoding="utf-8")
-            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
-            for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"], ["tag", "v1"]):
-                subprocess.run(git + cmd, check=True)
             rels = [release("v1", "2026-01-01", "namios-oss-v1.tar.gz", "namios-kexts-redfin-v1.tar.gz")]
             data = bs.build(root, out, rels, "o/r")
-            inst = data["devices"][0]["release"]["files"]["installer"]
-            with tarfile.open(out / inst["url"]) as tar:
-                self.assertIn("namios-installer-v1/xnu/src/pexpert/pexpert/arm64/nami_board_gen.h", tar.getnames())
+            self.assertEqual((data["devices"][0]["release"]["tag"], data["installer"]), ("v1", None))
+            self.assertEqual(json.loads((out / "catalog.json").read_text())["community"][0]["download"]["size_bytes"], 10)
             for page in bs.PAGES:
                 html = (out / page).read_text(encoding="utf-8")
                 self.assertNotIn("alert(1)</script>", html)

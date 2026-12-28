@@ -162,7 +162,7 @@ const build = act(async () => {
 function phoneSays() {
   if (!device) return 'Looking for the phone.';
   if (!device.adb_available && !device.fastboot_available) return 'The installer needs Google\'s adb and fastboot to talk to the phone.';
-  if (!device.connected) return 'No phone found. Hold volume down and power until the phone shows its start menu (fastboot mode), then connect it with a USB cable.';
+  if (!device.connected) return 'No phone found. Hold volume down and power until the phone shows its start menu (fastboot mode), then connect it with a USB cable.' + (device.hint ? ' ' + device.hint : '');
   if (!device.matches_device) return `The connected phone is "${device.product || 'unknown'}", and this installer is for the ${scan.device_model} (${scan.device}).`;
   if (device.mode === 'fastboot' && device.unlocked === false) return 'The phone\'s bootloader is locked. Unlock it first; that erases the phone.';
   return `${scan.device_model}, ${{ fastboot: 'in fastboot mode', twrp: 'in TWRP', android: 'running Android' }[device.mode]}.`;

@@ -250,6 +250,8 @@ Built by `phone/tools/build.sh`.
 | [`tools/ios27root/gen-launchd-plist.py`](../tools/ios27root/gen-launchd-plist.py) | The Pixel 5 iOS 27.3 (24C69) /System/Library/xpc/launchd.plist, from the stock one. |
 | [`tools/pacstrip/pacstrip.c`](../tools/pacstrip/pacstrip.c) | Make arm64e code run on a CPU without pointer authentication or FEAT\_LRCPC |
 | [`tools/pacstrip/fips26.py`](../tools/pacstrip/fips26.py) | Corecrypto's FIPS self test passing again on the rewritten dyld shared cache. |
+| [`tools/namitool/namitool.c`](../tools/namitool/namitool.c) | The part of building an iOS system that is too slow for Python, in one small program with no library behind it, for Linux, macOS and Windows (tools/namitool/build.py builds all of them). |
+| [`tools/namitool/build.py`](../tools/namitool/build.py) | Build namitool, the installer's native helper, for this computer or for every system the installer runs on. |
 
 ## Check the repository
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the installer as one program for the system this runs on, with PyInstaller.
 
-    pip install pyinstaller==6.16.0 certifi pillow ziglang
+    pip install -r installer/packaging/requirements.txt
     python installer/packaging/build.py --out DIR
 
 Windows: one .exe. macOS: an .app in a .zip. Linux: one file. It holds Python, the installer, the repository's build

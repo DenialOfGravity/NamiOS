@@ -17,6 +17,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 import zlib
@@ -60,6 +61,10 @@ def validate_write_partition(partition: str) -> None:
         )
 
 
+NO_USB_RIGHTS = ("The phone is connected, but this user may not use it. Install your system's Android USB rules "
+                 "(Debian and Ubuntu: sudo apt install android-sdk-platform-tools-common), then connect the phone again.")
+
+
 @dataclass
 class DeviceStatus:
     connected: bool = False
@@ -75,6 +80,7 @@ class DeviceStatus:
     adb_path: str | None = None
     fastboot_path: str | None = None
     note: str = ""
+    hint: str = ""      # why a connected phone may not show up
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +97,7 @@ class DeviceStatus:
             "adb_available": self.adb_path is not None,
             "fastboot_available": self.fastboot_path is not None,
             "note": self.note,
+            "hint": self.hint,
         }
 
 
@@ -111,7 +118,8 @@ def probe_device(runner: RunnerFn = _default_runner, expected_device: str | None
         st = _probe_with(*tools, runner, expected_device=want)
         if st.connected:
             return st
-        found = found or st
+        if found is None or (st.hint and not found.hint):
+            found = st
     assert found is not None
     return found
 
@@ -137,6 +145,10 @@ def _probe_with(
                     if len(parts) < 2:
                         continue
                     serial, state = parts[0], parts[1]
+                    if state == "unauthorized":
+                        st.hint = "The phone is connected and asks whether to allow USB debugging. Allow it on the phone's screen."
+                    elif state == "no":     # "no permissions (...)"
+                        st.hint = NO_USB_RIGHTS
                     if state not in ("device", "recovery"):
                         continue
                     st.connected = True
@@ -194,6 +206,8 @@ def _probe_with(
             if r.returncode == 0:
                 for line in r.stdout.decode("utf-8", errors="replace").splitlines():
                     parts = line.strip().split()
+                    if parts[1:2] == ["no"]:
+                        st.hint = NO_USB_RIGHTS
                     if len(parts) >= 2 and parts[1] == "fastboot":
                         st.connected = True
                         st.mode = "fastboot"
@@ -222,6 +236,9 @@ def _probe_with(
         except Exception as e:
             st.note = f"fastboot probe error: {e}"
 
+    if not st.hint and sys.platform == "win32":
+        st.hint = ("If it is connected, Windows may be missing the driver for it: install Google's USB driver "
+                   "(developer.android.com/studio/run/win-usb), then connect the phone again.")
     if not st.note:
         st.note = f"No '{want}' device detected over USB (connect in Android USB Debugging, TWRP, or Fastboot)."
     return st

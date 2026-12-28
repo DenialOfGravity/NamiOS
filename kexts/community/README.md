@@ -1,6 +1,6 @@
 # Community kexts
 
-Kexts that other people build and host. The website lists them next to the NamiOS kexts; none exist yet. A file here is only an
+Kexts that other people build and host. The website and the installer list them next to the NamiOS kexts; none exist yet. A file here is only an
 entry in that list: the code and the `.kext` stay in the author's own repository.
 
 **A kext runs inside the kernel and can read and change everything on the phone.** NamiOS checks an entry's format, not the

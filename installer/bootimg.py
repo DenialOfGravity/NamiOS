@@ -181,7 +181,7 @@ class BootImage:
                 kernel.write_bytes(self.kernel_macho())
                 try:
                     self._symbols = nkl.extract_kernel_symbols(kernel)
-                except nkl.KextLinkError as exc:
+                except (nkl.KextLinkError, struct.error) as exc:
                     raise InstallerError(f"Cannot read the kernel in {self.path.name}: {exc}") from exc
         return self._symbols
 

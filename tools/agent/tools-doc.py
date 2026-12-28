@@ -66,7 +66,8 @@ GROUPS = [
         tools/: mkios27root-wsl.sh mkapfs.py apfs-grow.py remotezip.py ios_profile.py dsc_reader.py dsc-relink.py
         fix-ios27-macho.py launchd-add-job.py launchd-fips-noverify.py
         tools/ios27root/: gen-launchd-plist.py
-        tools/pacstrip/: pacstrip.c fips26.py'''),
+        tools/pacstrip/: pacstrip.c fips26.py
+        tools/namitool/: namitool.c build.py'''),
     ('Check the repository', '', '''
         tools/: validate-repo.py layer-audit.py check-nami-abi.py xnu-diff-audit.py docs-gen.py
         tools/agent/: secret-scan.py nami_names.py tools-doc.py'''),
@@ -76,7 +77,7 @@ GROUPS = [
         pa-tidy.py pf-env.sh pf_env.py mirror-ios16-learnings.py gemini-watch.py'''),
 ]
 FOLDERS = ('tools', 'tools/agent', 'tools/agent/prof', 'tools/agent/re', 'tools/agent/sweetmon', 'tools/agent/localbuild',
-           'tools/ios27root', 'tools/pacstrip', 'phone/tools', 'phone/namictl', 'phone/audio', 'phone/bt', 'phone/haptics',
+           'tools/ios27root', 'tools/pacstrip', 'tools/namitool', 'phone/tools', 'phone/namictl', 'phone/audio', 'phone/bt', 'phone/haptics',
            'phone/fps', 'phone/ios27-shims', 'phone/store')
 EXT = ('.py', '.sh', '.ps1', '.c', '.m', '.cpp')
 SKIP = {'phone/tools/venus_h264.c', 'tools/agent/sweetmon/lz4py.py'}    # a library file; a copy of tools/lz4py.py

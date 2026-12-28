@@ -407,7 +407,7 @@ def _prepare_touchid_files(
          "--target", main_dsc_dir / "dyld_shared_cache_arm64e"],
         repo_root,
     )
-    out_dylib.write_bytes(adhoc.sign(out_dylib.read_bytes(), "libBKDM1"))
+    out_dylib.write_bytes(adhoc.sign(out_dylib.read_bytes(), "libBKDM1.dylib"))
     run_tool("tools/ios27root/gen-launchd-plist.py", ["--add-mesa", deployed_launchd_plist, mesa_job_path, out_plist], repo_root)
     return out_dylib, out_plist
 

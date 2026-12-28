@@ -6,21 +6,19 @@
   python3 tools/build-site.py --check                only check the sources and kexts/community/*.toml; no network
 
 Nothing on the site is typed in twice: phones come from devices/*/, kexts from kexts/**/kext.toml, the status tables from
-README.md, downloads from the release assets. The site is static and loads nothing from other hosts. For the release each
-phone uses, the installer is packed from that release's tag into DIR/downloads/, because a release has no installer file.
+README.md, downloads from the release assets. The site is static and loads nothing from other hosts, and every download is a
+link to GitHub's release files. catalog.json holds the community kexts for the installer (installer/releases.py).
 .github/workflows/pages.yml runs this. Set GITHUB_TOKEN to raise GitHub's request limit.
 """
 from __future__ import annotations
 
 import argparse
 import datetime
-import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tomllib
 import urllib.request
@@ -32,13 +30,9 @@ PAGES = ("index.html", "download.html", "kexts.html")
 DATA_MARK = "__SITE_DATA__"
 
 sys.path.insert(0, str(REPO_ROOT))
-from installer.releases import pick_release  # noqa: E402  the installer offers the same release as the website
+from installer.releases import entry, pick_release  # noqa: E402  the installer offers the same release as the website
 
-# All that ios27-installer opens in a checkout. Without the last two, packing a boot image fails.
-INSTALLER_PATHS = (
-    "installer", "tools", "devices", "profiles", "xnu/src/config", "LICENSE", "CREDITS.md", "README.md",
-    "xnu/src/bsd/dev/nami/core/nami_kpi.h", "xnu/src/pexpert/pexpert/arm64/nami_board_gen.h",
-)
+SYSTEMS = ("windows-x64", "macos-arm64", "macos-x64", "linux-x64")     # .github/workflows/installer.yml builds these
 
 LEVELS = ("host-only", "verified (driver)", "verified (userland)", "human-verified")
 COMMUNITY_KEYS = {
@@ -178,22 +172,13 @@ def fetch_releases(slug: str) -> list[dict]:
     return releases
 
 
-def pack_installer(root: Path, tag: str, commit: str, out_dir: Path) -> dict:
-    """Pack the installer from the release's own tag, so that it fits that release's kernel and kexts."""
-    ref = next((r for r in (f"refs/tags/{tag}", commit) if r and subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "-q", "--verify", r + "^{commit}"], capture_output=True).returncode == 0), None)
-    if ref is None:
-        raise SiteError(f"release {tag}: neither its tag nor commit {commit or '?'} is in this clone (git fetch --tags)")
-    name = f"namios-installer-{tag}"
-    tar = subprocess.run(["git", "-C", str(root), "archive", "--format=tar", f"--prefix={name}/", ref, "--", *INSTALLER_PATHS],
-                         capture_output=True)
-    if tar.returncode:
-        raise SiteError(f"release {tag}: cannot pack the installer: {tar.stderr.decode().strip()}")
-    blob = gzip.compress(tar.stdout, 9, mtime=0)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"{name}.tar.gz").write_bytes(blob)
-    return {"name": f"{name}.tar.gz", "url": f"downloads/{name}.tar.gz", "size": len(blob),
-            "sha256": hashlib.sha256(blob).hexdigest()}
+def pick_installer(releases: list[dict]) -> dict | None:
+    """The newest release that has the installer programs. It need not be the one a phone uses: the installer reads every pack."""
+    for rel in sorted(releases, key=lambda r: r["published_at"] or "", reverse=True):
+        files = {sys_: entry(a) for sys_ in SYSTEMS for a in rel["assets"] if a["name"].split(".")[0] == f"NamiOS-Installer-{sys_}"}
+        if files and not rel.get("draft"):
+            return {"tag": rel["tag_name"], "url": rel["html_url"], "date": rel["published_at"][:10], "files": files}
+    return None
 
 
 def load_sources(root: Path) -> dict:
@@ -214,15 +199,11 @@ def build(root: Path, out: Path, releases: list[dict], slug: str) -> dict:
     shutil.copytree(root / "site", out)
     shutil.copytree(root / "docs" / "assets", out / "assets")
     (out / ".nojekyll").touch()
-    installers: dict[str, dict] = {}
     for dev in data["devices"]:
-        rel = dev["release"] = pick_release(releases, dev["codename"])
-        if rel:
-            if rel["tag"] not in installers:
-                installers[rel["tag"]] = pack_installer(root, rel["tag"], rel["commit"], out / "downloads")
-            rel["files"]["installer"] = installers[rel["tag"]]
-    data |= {"repo": f"https://github.com/{slug}",
+        dev["release"] = pick_release(releases, dev["codename"])
+    data |= {"repo": f"https://github.com/{slug}", "installer": pick_installer(releases),
              "built": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")}
+    (out / "catalog.json").write_text(json.dumps({"built": data["built"], "community": data["community"]}, indent=1), encoding="utf-8")
     blob = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     # A browser may keep an old script or style sheet for a while; a changed file gets a new address.
     versions = {n: hashlib.sha256((out / n).read_bytes()).hexdigest()[:10] for n in ("app.js", "style.css")}
@@ -255,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for d in data["devices"]:
         print(f"{d['codename']:10} {d['status']:13} {d['release']['tag'] if d['release'] else 'no release'}")
+    print("installer ", " ".join([data["installer"]["tag"], *data["installer"]["files"]]) if data["installer"] else "in no release")
     print(f"site written to {a.out}")
     return 0
 

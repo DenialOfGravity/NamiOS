@@ -261,8 +261,9 @@ On the maintainer's machine the same steps are `pa27 kexts --only NAME`, `MKIMAG
 ./installer/ios27-installer build --inputs ~/namios-inputs --kexts ./namios-kexts-redfin-v27.3.tar.gz --output ~/namios-out
 ```
 
-`--kext FILE` adds a single kext and can be repeated. In the Web UI (`./installer/ios27-installer ui`), drop the files on the
-page. For a new phone, `build --bringup --kexts DIR` makes a boot image without any Apple or vendor file.
+`--kext FILE` adds a single kext and can be repeated. In the installer's window, add the files on its page.
+To change the kexts of a boot image you already have, use the window's **Kexts** page: it links the kexts you choose to the kernel in that
+image and saves a new one, which it can start from RAM or write to the phone. For a new phone, `build --bringup --kexts DIR` makes a boot image without any Apple or vendor file.
 
 **By hand:**
 

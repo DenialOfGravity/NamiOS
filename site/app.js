@@ -42,45 +42,50 @@ function fileRow(file, title, text) {
     h('a', { class: 'btn', href: file.url, 'aria-label': 'Download ' + title }, 'Download', h('small', {}, size(file.size))));
 }
 
-function commands(text) {
-  const button = h('button', { type: 'button', onclick: async () => {
-    try { await navigator.clipboard.writeText(text); button.textContent = 'Copied'; }
-    catch { button.textContent = 'Select and copy by hand'; }
-    setTimeout(() => { button.textContent = 'Copy'; }, 2000);
-  } }, 'Copy');
-  return h('div', { class: 'cmd' }, button, h('pre', { tabindex: 0 }, h('code', {}, text)));
+const SYSTEMS = {
+  'windows-x64': ['Windows 10 or 11', 'Windows may warn that it does not know this program. Choose "More info", then "Run anyway".'],
+  'macos-arm64': ['Mac with an Apple chip', 'Open the ZIP, then the program. If macOS blocks it, go to System Settings, Privacy & Security, and choose "Open Anyway".'],
+  'macos-x64': ['Mac with an Intel chip', 'Open the ZIP, then the program. If macOS blocks it, go to System Settings, Privacy & Security, and choose "Open Anyway".'],
+  'linux-x64': ['Linux', 'Allow the file to run (in its properties, or with chmod +x), then open it.'],
+};
+function here() {     // which of them this computer can use; a browser does not tell the two kinds of Mac apart
+  const ua = navigator.userAgent;
+  return /Android|iPhone|iPad/.test(ua) ? '' : /Windows/.test(ua) ? 'windows' : /Mac/.test(ua) ? 'macos' : /Linux/.test(ua) ? 'linux' : '';
+}
+function installer() {
+  const i = D.installer;
+  if (!i) return h('p', {}, 'The installer program is not in a release yet. Until then you can ', link(DOCS + 'installer/README.md', 'run it from the source code'), '.');
+  const mine = here(), all = Object.keys(SYSTEMS).filter(s => i.files[s]);
+  const rows = names => h('ul', { class: 'files' }, names.map(s => fileRow(i.files[s], SYSTEMS[s][0], SYSTEMS[s][1])));
+  const first = all.filter(s => mine && s.startsWith(mine)), rest = all.filter(s => !first.includes(s));
+  return [first.length ? rows(first) : null, first.length && rest.length ? h('details', {}, h('summary', {}, 'Other systems'), rows(rest)) : rows(rest),
+    h('p', { class: 'small' }, 'From ', link(i.url, i.tag), '. The program is not signed, which is why your system asks before the first start. It is built in public from the source on GitHub.')];
 }
 
 function released(d) {
-  const r = d.release, f = r.files, dir = f.installer.name.replace('.tar.gz', '');
+  const r = d.release, f = r.files;
   const community = D.community.filter(k => fits(k, d.codename));
   return [
     h('section', { class: 'band' },
-      h('h2', {}, r.tag),
-      h('p', {}, day(r.date), r.prerelease ? ', test release. ' : '. ', link(r.url, 'What changed and how it was tested')),
-      h('ul', { class: 'files' },
-        fileRow(f.installer, 'Installer', 'Builds the image on your computer and puts it on the phone. For Linux, or Windows with WSL2.'),
-        fileRow(f.oss, 'Kernel and system pack', 'The kernel, boot shim, Metal driver and phone tools' + (r.kexts_in_oss ? ', with the kexts for this phone.' : '.')),
-        fileRow(f.kexts, 'Kexts for the ' + d.model, (r.kexts.length ? r.kexts.length + ' drivers' : 'The drivers') + ' that fit the kernel from this release.'
-          + (r.kexts_in_oss ? ' The pack above already has them; get this one to swap single drivers.' : ''))),
-      f.kernel && h('p', { class: 'small' }, 'Only want the kernel? ', link(f.kernel.url, f.kernel.name), ' (' + size(f.kernel.size) + '). It is already in the pack above.')),
+      h('h2', {}, 'Get the installer'),
+      h('p', {}, 'It downloads the kernel and kexts for your phone, builds the system from your own iOS files and puts it on the phone. It can also show and swap the kexts later.'),
+      installer()),
     h('section', { class: 'band tint' },
       h('h2', {}, 'What you also need'),
       h('ul', { class: 'needs' },
         h('li', {}, h('b', {}, 'An unlocked bootloader. '), 'Unlocking erases the phone, and so does installing. Back it up first.'),
         h('li', {}, h('b', {}, 'iOS 27.3 (24C69) for the iPhone 11 Pro. '), 'The official IPSW, about 11 GB. ', link('https://ipsw.me/download/iPhone12,3/24C69/', 'Find it on ipsw.me')),
         h('li', {}, h('b', {}, 'Your phone\'s stock firmware. '), 'Google\'s factory image. ', link('https://developers.google.com/android/images#' + d.codename, 'Google\'s download page')),
-        h('li', {}, h('b', {}, 'A computer with Linux or WSL2, '), 'Python 3.11 and 55 GB of free space. The installer checks for the other tools it uses.'))),
+        h('li', {}, h('b', {}, 'A computer with 55 GB of free space, '), 'and a USB cable. On Windows the phone may also need ', link('https://developer.android.com/studio/run/win-usb', 'Google\'s USB driver'), '.')),
+      h('p', {}, 'The installer can start the boot image from memory first, without writing it to the phone. ', link(DOCS + 'installer/README.md', 'Installer guide'))),
     h('section', { class: 'band' },
-      h('h2', {}, 'Install it'),
-      h('ol', { class: 'steps' },
-        h('li', {}, h('p', {}, `Download the installer${r.kexts_in_oss ? ' and the system pack' : ', the system pack and the kexts'}, then start the installer's page. It opens in your browser and guides you through the rest. On Windows, copy the files into your WSL2 home folder first and change the first line to match.`),
-          commands(['cd ~/Downloads', 'mkdir -p namios-inputs', `mv ${f.oss.name} ${r.kexts_in_oss ? '' : f.kexts.name + ' '}namios-inputs/`, `tar xzf ${f.installer.name}`,
-            `./${dir}/installer/ios27-installer ui --inputs "$PWD/namios-inputs"`].join('\n'))),
-        h('li', {}, h('p', {}, 'Add your IPSW and firmware on that page and build the image.')),
-        h('li', {}, h('p', {}, h('b', {}, 'Try it from memory first. '), 'The installer can start the boot image without writing it to the phone.')),
-        h('li', {}, h('p', {}, 'Then install it. This erases Android\'s data partition.'))),
-      h('p', {}, link(DOCS + 'installer/README.md', 'Full installer guide'))),
+      h('h2', {}, 'Kernel and kexts: ' + r.tag),
+      h('p', {}, day(r.date), r.prerelease ? ', test release. ' : '. ', link(r.url, 'What changed and how it was tested')),
+      h('p', {}, 'The installer gets these by itself. Here they are for doing it by hand.'),
+      h('ul', { class: 'files' },
+        fileRow(f.oss, 'Kernel and system pack', 'The kernel, boot shim, Metal driver and phone tools' + (r.kexts_in_oss ? ', with the kexts for this phone.' : '.')),
+        fileRow(f.kexts, 'Kexts for the ' + d.model, (r.kexts.length ? r.kexts.length + ' drivers' : 'The drivers') + ' that fit the kernel from this release.')),
+      f.kernel && h('p', { class: 'small' }, 'Only want the kernel? ', link(f.kernel.url, f.kernel.name), ' (' + size(f.kernel.size) + '). It is already in the pack above.')),
     community.length ? h('section', { class: 'band tint' }, h('h2', {}, 'Community kexts for this phone'), communityList(community)) : null,
     r.kexts.length ? h('section', { class: 'band' }, h('h2', {}, 'What is in the kext pack'),
       h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Kext', 'Version', 'Size', 'What it drives'].map(t => h('th', {}, t)))),

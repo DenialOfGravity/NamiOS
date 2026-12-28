@@ -527,6 +527,17 @@ def test_probe_asks_the_windows_tools_when_the_linux_ones_see_nothing(monkeypatc
     assert asked[:2] == ["/mock/adb", "/mock/fastboot"]
 
 
+@pytest.mark.parametrize("adb,fastboot,want", [
+    (b"List of devices attached\n0A1 unauthorized usb:1-1\n", b"", "allow USB debugging"),
+    (b"List of devices attached\n0A1 no permissions (missing udev rules?); see [x] usb:1-1\n", b"", "Android USB rules"),
+    (b"List of devices attached\n", b"0A1\tno permissions; see [x]\n", "Android USB rules"),
+])
+def test_probe_says_why_a_connected_phone_cannot_be_used(monkeypatch, adb, fastboot, want):
+    monkeypatch.setattr("installer.device.find_executable", lambda names: names[0] if not names[0].endswith(".exe") else None)
+    st = probe_device(lambda cmd, timeout=30: subprocess.CompletedProcess(cmd, 0, adb if cmd[0] == "adb" else fastboot, b""))
+    assert not st.connected and want in st.to_dict()["hint"]
+
+
 def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("installer.device.find_executable", lambda names: f"/mock/{names[0]}")
 
@@ -977,7 +988,7 @@ def _make_synthetic_kext(
     return path
 
 
-def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path:
+def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1, more: tuple[str, ...] = ()) -> Path:
     """Minimal ARM64 Mach-O kernel with __TEXT, LC_UNIXTHREAD, and LC_SYMTAB + ABI symbol."""
     page = 0x4000
     vmaddr = 0xFFFFFE0008000000
@@ -988,6 +999,7 @@ def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path
         ("_nami_kext_kernel_kpi_abi_version", 0x0F, 1, 0, abi_va),
         ("_printf", 0x0F, 1, 0, vmaddr + 0x1100),
         ("_ml_io_map_unmappable", 0x0F, 1, 0, vmaddr + 0x1200),
+        *((name, 0x0F, 1, 0, vmaddr + 0x1300) for name in more),
     ]
     strtab = bytearray(b"\x00")
     symtab = bytearray()
@@ -1005,9 +1017,9 @@ def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path
         72,
         b"__TEXT".ljust(16, b"\x00"),
         vmaddr,
-        page,
+        2 * page,       # the symbols too, as a real kernel's __LINKEDIT has them
         0,
-        page,
+        2 * page,
         5,
         5,
         0,
@@ -1024,7 +1036,7 @@ def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path
     blob[: len(mach_hdr)] = mach_hdr
     blob[len(mach_hdr) : len(mach_hdr) + len(cmds)] = cmds
     struct.pack_into("<I", blob, abi_va - vmaddr, kpi_abi)
-    path.write_bytes(bytes(blob) + bytes(symtab) + bytes(strtab))
+    path.write_bytes((bytes(blob) + bytes(symtab) + bytes(strtab)).ljust(2 * page, b"\0"))
     return path
 
 

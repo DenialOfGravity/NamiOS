@@ -92,16 +92,14 @@ dt { font-weight: 700; }
 .files li:last-child { border-bottom: 1px solid var(--line); }
 .files h3, .files p { margin: 0 0 4px; }
 .files .btn { flex: none; }
+.band > details > summary { cursor: pointer; width: fit-content; min-height: 44px; padding: 10px 0; color: var(--link); }
 .sha { font-size: 14px; color: var(--soft); }
 .sha summary { cursor: pointer; width: fit-content; padding: 4px 0; }
 .sha code { overflow-wrap: anywhere; }
 
-.needs, .steps { padding-left: 22px; margin: 0; }
+.needs { padding-left: 22px; margin: 0; }
 .needs li { max-width: 78ch; }
-.needs li, .steps li { margin-bottom: 14px; }
-.cmd { position: relative; max-width: 900px; background: #000; color: #e8f2fc; margin-bottom: 8px; }
-.cmd pre { margin: 0; padding: 52px 16px 16px; overflow-x: auto; font-size: 14px; }
-.cmd button { position: absolute; top: 8px; right: 8px; min-height: 36px; padding: 4px 14px; font: inherit; font-size: 14px; background: #7ce0ff; color: #04203a; border: 0; cursor: pointer; }
+.needs li { margin-bottom: 14px; }
 
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 15px; }

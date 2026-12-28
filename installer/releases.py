@@ -18,6 +18,11 @@ HOSTS = ("github.com", "githubusercontent.com")
 LogFn = Callable[[str], None]
 
 
+def entry(asset: dict | None) -> dict | None:
+    return asset and {"name": asset["name"], "url": asset["browser_download_url"], "size": asset["size"],
+                      "sha256": (asset.get("digest") or "").removeprefix("sha256:")}
+
+
 def pick_release(releases: list[dict], codename: str) -> dict | None:
     """The newest release with a kext pack for this phone. Kernel and kexts always come from the same release."""
     for rel in sorted(releases, key=lambda r: r["published_at"] or "", reverse=True):
@@ -26,10 +31,6 @@ def pick_release(releases: list[dict], codename: str) -> dict | None:
         oss = next((a for n, a in files.items() if n.startswith("namios-oss-")), None)
         if rel.get("draft") or not kexts or not oss:
             continue
-
-        def entry(asset: dict | None) -> dict | None:
-            return asset and {"name": asset["name"], "url": asset["browser_download_url"], "size": asset["size"],
-                              "sha256": (asset.get("digest") or "").removeprefix("sha256:")}
         man = rel.get("manifest", {})
         return {
             "tag": rel["tag_name"], "url": rel["html_url"], "date": rel["published_at"][:10],

@@ -240,6 +240,10 @@ ife_lookup_hw(uint32_t hw_ver)
 #define IFE_DMI_DATA_HI         0x0c2cu
 #define IFE_DMI_DATA_LO         0x0c30u
 #define DMI_AUTO_INC            (1u << 8)
+#define DMI_BANK_LSC_GR0        0x0eu   /* ping-pong 0x0e / 0x12 (221 dwords = 17x13) */
+#define DMI_BANK_LSC_BG0        0x0fu   /* ping-pong 0x0f / 0x13 (221 dwords = 17x13) */
+#define DMI_BANK_LSC_GR1        0x12u
+#define DMI_BANK_LSC_BG1        0x13u
 #define DMI_BANK_GAMMA_R0       0x1au   /* ping-pong 0x1a / 0x1b */
 #define DMI_BANK_GAMMA_G0       0x1cu   /* ping-pong 0x1c / 0x1d */
 #define DMI_BANK_GAMMA_B0       0x1eu   /* ping-pong 0x1e / 0x1f */
@@ -361,6 +365,9 @@ static struct {
 	bool            ife_on;
 	bool            tpg_on;
 	uint32_t        gamma_bank;     /* 0 or 1: active ping-pong bank for Gamma16 */
+	uint32_t        lsc_bank;       /* 0 or 1: active ping-pong bank for LSC34 */
+	bool            lsc_on;         /* true when LSC34 is active in IFE_MODULE_LENS_EN */
+	uint32_t        lens_en;        /* shadow of IFE_MODULE_LENS_EN for live LSC toggle */
 	uint32_t        wm_done_seen;   /* accumulated WM3/WM4 done mask across polls */
 	uint32_t        sof_cnt;        /* CAMIF SOF events observed by poll loop */
 	uint32_t        done_cnt;       /* complete WM3+WM4 frames observed by poll loop */
@@ -748,12 +755,14 @@ ife0_write_ccm(const int32_t ccm_rgb[9])
 		int32_t cval = (int32_t)((scaled >= 0 ? scaled + 2048 : scaled - 2048) / 4096);
 		if (cval > 2047) cval = 2047;
 		if (cval < -2048) cval = -2048;
-		iwr(ife.ife0, IFE_CC_BASE + i * 4u, (uint32_t)cval & 0xfffu);
+		uint32_t u = (uint32_t)cval & 0xfffu;
+		/* CC12 packs dual matrices ([11:0] and [27:16]); populate both identically */
+		iwr(ife.ife0, IFE_CC_BASE + i * 4u, u | (u << 16));
 	}
 	iwr(ife.ife0, IFE_CC_BASE + 0x24u, 0);
 	iwr(ife.ife0, IFE_CC_BASE + 0x28u, 0);
 	iwr(ife.ife0, IFE_CC_BASE + 0x2cu, 0);
-	iwr(ife.ife0, IFE_CC_BASE + 0x30u, q & 3u);
+	iwr(ife.ife0, IFE_CC_BASE + 0x30u, (q & 3u) | ((q & 3u) << 16));
 }
 
 static void
@@ -794,6 +803,116 @@ ife0_write_gamma(const uint16_t knots[NAMI_IFE_GAMMA_KNOTS])
 	ife0_dmi_write_bank(DMI_BANK_GAMMA_B0 + next_bank, lut, 64);
 	ife.gamma_bank = next_bank;
 	iwr(ife.ife0, IFE_GAMMA_CFG, next_bank ? 0x7u : 0x0u);
+}
+
+static void
+ife0_write_lsc(const uint16_t mesh[4][NAMI_IFE_LSC_H][NAMI_IFE_LSC_W])
+{
+	/*
+	 * Titan 175 LSC34 (0x6bc..0x6e4, 11 regs + 2 DMI banks of 221 dwords = 17x13 knots):
+	 *   DMI GR bank (0x0e / 0x12): [12:0] = R,  [25:13] = Gr  (Q10: 1024 = 1.0)
+	 *   DMI BG bank (0x0f / 0x13): [12:0] = B,  [25:13] = Gb  (Q10: 1024 = 1.0)
+	 * Userspace sends R=0, Gr=1, Gb=2, B=3 in Q12 (4096 = 1.0).
+	 */
+	uint32_t half_w = ife.width / 2u;
+	uint32_t half_h = ife.height / 2u;
+	if (half_w < 16u || half_h < 12u) {
+		return;
+	}
+
+	uint32_t mesh_x = NAMI_IFE_LSC_W - 1u;  /* 16 */
+	uint32_t mesh_y = NAMI_IFE_LSC_H - 1u;  /* 12 */
+	uint32_t interp = 4u;
+	uint32_t sub_w = 0, sub_h = 0, blk_w = 0, blk_h = 0, extra_x = 0, extra_y = 0;
+
+	while (true) {
+		if (interp == 0u) {
+			break;
+		}
+		interp--;
+		uint32_t mask = (1u << interp) - 1u;
+		sub_w = (((half_w - 1u) + mesh_x) / mesh_x + mask) >> interp;
+		sub_h = (((half_h - 1u) + mesh_y) / mesh_y + mask) >> interp;
+		blk_w = sub_w << interp;
+		blk_h = sub_h << interp;
+		extra_x = blk_w * mesh_x - half_w;
+		extra_y = blk_h * mesh_y - half_h;
+		if (blk_w < 18u || blk_h < 9u || sub_w < 9u || sub_h < 9u) {
+			continue;
+		}
+		if (extra_x >= blk_w || extra_y >= blk_h) {
+			continue;
+		}
+		uint32_t ox = (extra_x + 1u) / 2u;
+		if (blk_w - ox < 18u || sub_w - (ox % sub_w) < 9u) {
+			continue;
+		}
+		break;
+	}
+	if (sub_w < 9u) sub_w = 9u;
+	if (sub_h < 9u) sub_h = 9u;
+	if (blk_w < 18u) blk_w = 18u;
+	if (blk_h < 9u) blk_h = 9u;
+
+	uint32_t ox = (extra_x + 1u) / 2u;
+	uint32_t oy = (extra_y + 1u) / 2u;
+	uint32_t sub_cnt = 1u << interp;
+	uint32_t init_sub_x = (ox / sub_w) & (sub_cnt - 1u);
+	uint32_t init_sub_y = (oy / sub_h) & (sub_cnt - 1u);
+	uint32_t init_bx = (ox / sub_w) / sub_cnt;
+	uint32_t init_by = (oy / sub_h) / sub_cnt;
+	uint32_t init_dx = ox % sub_w;
+	uint32_t init_dy = oy % sub_h;
+	uint32_t inv_sub_w = (1u << 20) / sub_w;
+	uint32_t inv_sub_h = (1u << 20) / sub_h;
+
+	uint32_t gr_lut[NAMI_IFE_LSC_H * NAMI_IFE_LSC_W];
+	uint32_t bg_lut[NAMI_IFE_LSC_H * NAMI_IFE_LSC_W];
+	for (uint32_t y = 0; y < NAMI_IFE_LSC_H; y++) {
+		for (uint32_t x = 0; x < NAMI_IFE_LSC_W; x++) {
+			uint32_t r  = ((uint32_t)mesh[0][y][x] + 2u) >> 2;
+			uint32_t gr = ((uint32_t)mesh[1][y][x] + 2u) >> 2;
+			uint32_t gb = ((uint32_t)mesh[2][y][x] + 2u) >> 2;
+			uint32_t b  = ((uint32_t)mesh[3][y][x] + 2u) >> 2;
+			if (r  > 0x1fffu) r  = 0x1fffu;
+			if (gr > 0x1fffu) gr = 0x1fffu;
+			if (gb > 0x1fffu) gb = 0x1fffu;
+			if (b  > 0x1fffu) b  = 0x1fffu;
+			uint32_t idx = y * NAMI_IFE_LSC_W + x;
+			gr_lut[idx] = (r & 0x1fffu) | ((gr & 0x1fffu) << 13);
+			bg_lut[idx] = (b & 0x1fffu) | ((gb & 0x1fffu) << 13);
+		}
+	}
+
+	uint32_t next_bank = ife.lsc_bank ^ 1u;
+	uint32_t n = NAMI_IFE_LSC_H * NAMI_IFE_LSC_W;
+	ife0_dmi_write_bank(next_bank ? DMI_BANK_LSC_GR1 : DMI_BANK_LSC_GR0, gr_lut, n);
+	ife0_dmi_write_bank(next_bank ? DMI_BANK_LSC_BG1 : DMI_BANK_LSC_BG0, bg_lut, n);
+	ife.lsc_bank = next_bank;
+
+	uint32_t r0 = ((next_bank & 1u) << 16) | (((mesh_x - 1u) & 0x3fu) << 18) | (((mesh_y - 1u) & 0x3fu) << 24);
+	uint32_t r_blk = ((blk_w - 1u) & 0x7ffu) | (((blk_h - 1u) & 0x3ffu) << 16);
+	uint32_t r_subh = ((sub_h - 1u) & 0x3ffu) | ((inv_sub_h & 0x1ffffu) << 12) | ((interp & 3u) << 30);
+	uint32_t r_subw = ((sub_w - 1u) & 0x7ffu) | ((inv_sub_w & 0x1ffffu) << 12);
+	uint32_t r_init0 = (init_bx & 0x3fu) | ((init_by & 0x3fu) << 6) | (((inv_sub_h * init_dy) & 0xfffffu) << 12);
+	uint32_t r_init1 = (init_dx & 0x7ffu) | ((init_dy & 0x3ffu) << 12) |
+	    ((init_sub_x & 7u) << 24) | ((init_sub_y & 7u) << 28);
+
+	iwr(ife.ife0, IFE_LSC_BASE + 0x00u, r0);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x04u, r_blk);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x08u, r_subh);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x0cu, r_subw);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x10u, r_blk);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x14u, r_subh);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x18u, r_subw);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x1cu, r_init0);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x20u, r_init1);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x24u, r_init0);
+	iwr(ife.ife0, IFE_LSC_BASE + 0x28u, r_init1);
+	if (nami_ife_dbg) {
+		printf("NAMI IFE: LSC34 bank %u (%ux%u blk %ux%u sub %ux%u interp %u init %u/%u)\n",
+		    next_bank, ife.width, ife.height, blk_w, blk_h, sub_w, sub_h, interp, init_dx, init_dy);
+	}
 }
 
 static void
@@ -870,8 +989,31 @@ ife0_apply_dirty_params(struct nami_ife_params *p)
 		ife0_write_gamma(p->gamma);
 		p->gamma_dirty = false;
 	}
-	/* LSC34 mesh hook reserved; kept cleanly bypassed while there is no driver for it */
-	p->lsc_dirty = false;
+	if (p->lsc_dirty) {
+		if (p->lsc_valid && !(nami_ife_flags & 0x200)) {
+			ife0_write_lsc(p->lsc);
+			if (!ife.lsc_on) {
+				ife.lsc_on = true;
+				ife.lens_en |= LENS_EN_LSC;
+				if (ife.ife_on) {
+					iwr(ife.ife0, IFE_MODULE_LENS_EN, ife.lens_en);
+				}
+			}
+		} else if (ife.lsc_on) {
+			ife.lsc_on = false;
+			ife.lens_en &= ~LENS_EN_LSC;
+			if (ife.ife_on) {
+				iwr(ife.ife0, IFE_MODULE_LENS_EN, ife.lens_en);
+			}
+		}
+		p->lsc_dirty = false;
+	}
+}
+
+bool
+nami_ife_lsc_active(void)
+{
+	return ife.ife_on && ife.lsc_on;
 }
 
 /* ---- Bus Ver2 WM configuration for NV12 (WM3 Y + WM4 CbCr) ---- */
@@ -908,6 +1050,9 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	ife.sof_cnt = 0;
 	ife.done_cnt = 0;
 	ife.gamma_bank = 0;
+	ife.lsc_bank = 0;
+	ife.lsc_on = false;
+	ife.lens_en = 0;
 
 	if (!csid0_reset() || !csid0_config(phy, lanes, lane_cfg, vc, width, height)) {
 		return false;
@@ -992,11 +1137,12 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_DEMUX_BASE + 0x14u, (nami_ife_flags & 0x100) ? 0xacu : 0xc9u);
 	iwr(f, IFE_DEMUX_BASE + 0x18u, (nami_ife_flags & 0x100) ? 0xc9u : 0xacu);
 
-	/* Apply WB, CCM, Gamma (marks all dirty on first start) */
+	/* Apply WB, CCM, Gamma, LSC (marks all dirty on first start) */
 	if (params) {
 		params->wb_dirty = true;
 		params->ccm_dirty = true;
 		params->gamma_dirty = true;
+		params->lsc_dirty = true;
 		ife0_apply_dirty_params(params);
 	} else {
 		struct nami_ife_params defp;
@@ -1004,10 +1150,12 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 		ife0_apply_dirty_params(&defp);
 	}
 
-	/* Enable active pixel pipeline blocks (flags bits 2..5 allow bypassing individual stages for IQ bisect) */
+	/* Enable active pixel pipeline blocks (flags bits 2..5,9 allow bypassing individual stages for IQ bisect) */
 	uint32_t lens_en = LENS_EN_DEMUX |
+	    (ife.lsc_on ? LENS_EN_LSC : 0u) |
 	    ((nami_ife_flags & 0x10) ? 0u : LENS_EN_BLS) |
 	    ((nami_ife_flags & 0x20) ? 0u : LENS_EN_DEMOSAIC);
+	ife.lens_en = lens_en;
 	uint32_t color_en =
 	    ((nami_ife_flags & 0x08) ? 0u : COLOR_EN_CC) |
 	    ((nami_ife_flags & 0x04) ? 0u : COLOR_EN_GAMMA);
@@ -1296,8 +1444,8 @@ nami_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 	ife.tpg_on = true;
 
 	bool got_sof = false, got_done = false, requeued = false;
-	uint32_t wm_y = (nami_ife_flags & 0x200) ? 20u : WM_FULL_Y;
-	uint32_t wm_c = (nami_ife_flags & 0x200) ? 21u : WM_FULL_C;
+	uint32_t wm_y = WM_FULL_Y;
+	uint32_t wm_c = WM_FULL_C;
 	for (unsigned ms = 0; ms < 500; ms++) {
 		uint32_t ev = nami_ife_poll_events();
 		if (ev & NAMI_IFE_EVT_SOF) {

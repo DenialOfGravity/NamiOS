@@ -377,10 +377,8 @@ SYSCTL_PROC(_nami_display, OID_AUTO, surf_inuse, CTLTYPE_INT | CTLFLAG_RW | CTLF
     0, 0, sysctl_sweet_surf_inuse, "I", "SWEET SURF: IOSurface use counts (0 slots only, 1 all + GPU holds, +2 log, +4 no GPU, +8 lock waits)");
 
 /* 1107: SweetFramebuffer.cpp (touch -> latch stages); kern.sweet_touch_trace 0|1, default 1 */
-void sweet_touch_trace_submit(int pid, uint64_t now);
 extern uint32_t sweet_touch_trace;
 /* 1113: SweetFramebuffer.cpp, per-frame pacing trace (SWEET PACE lines); 0 off (default), 1 5 s lines, 2 + slow frames */
-void sweet_pace_trace_submit(int pid, uint32_t gf, uint64_t t0, uint64_t t1);
 extern uint32_t sweet_pace_trace;
 /*
  * 1114: kern.sweet_pace_trace bits: 1 5 s lines, 2 one line per 3+ vsync frame (16 per 5 s; 1113), 4 tick classes,
@@ -530,20 +528,6 @@ SYSCTL_INT(_nami_display, OID_AUTO, ubwc_errclr, CTLFLAG_RW | CTLFLAG_LOCKED, &s
     "SWEET MDP: UBWC error clear 0 BIT31 (upstream) 1 BIT31 then 0 2 write-1-to-clear (1120)");
 SYSCTL_INT(_nami_display, OID_AUTO, ubwc_mdss2, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_ubwc_mdss2, 0,
     "SWEET MDP: 0x1XY = MDSS UBWC_CTRL_2 Y, PREDICTION_MODE X at the next UBWC switch (1120, 0 never)");
-
-int sweet_scangate_flag = 1;
-SYSCTL_INT(_nami_display, OID_AUTO, scangate_flag, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_scangate_flag, 0,
-    "SWEET SCANOUT: gate only display-writing submits of processes that flag them (1104, default 1)");
-
-/* 1325: present-path GPU ring gate (0 off, 1..3 max display submits in flight when !sweet_scan_geom_active()) */
-int sweet_present_gate = 1;
-SYSCTL_INT(_nami_display, OID_AUTO, present_gate, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_present_gate, 0,
-    "SWEET GPU: max backboardd display submits in flight on 2D present path (1325, default 1)");
-
-/* 1326: per-app GPU ring backlog gate: 0 off, 1 depth-1, 2 depth-2, 3 adaptive (1 if backboardd busy, else 2) */
-int sweet_app_gpu_gate = 3;
-SYSCTL_INT(_nami_display, OID_AUTO, app_gpu_gate, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_app_gpu_gate, 0,
-    "SWEET GPU: non-backboardd app submit gate (1326: 0 off, 1 depth-1, 2 depth-2, 3 adaptive)");
 
 /*
  * 1105: kern.sweet_scangate_mode 0|1|2|3 (= p scanout gate N; boot default 1 = boot-arg sweetscangate): 0 SwapEnd back

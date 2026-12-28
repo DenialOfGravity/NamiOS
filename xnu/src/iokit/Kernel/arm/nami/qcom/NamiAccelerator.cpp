@@ -47,6 +47,7 @@
 #include "NamiGPUABI.h"
 #include "NamiTrace.h"     /* 0994 */
 #include "nami_gpu.h"
+#include "nami_display.h"
 #define SWEET_V2_SUBMIT_FLAGS   (NativeAdrenoAbiSubmitWritesDisplay | NativeAdrenoAbiSubmitSurfaceMask | \
                                  NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent)  /* 1104; 1105: + surface id; 1258: + BO list; 1314 */
 #define SWEET_V2_HOLD_MAX       128     /* 1258: surfaces held per submission (more: counted, not held) */
@@ -56,7 +57,6 @@ extern "C" {
 void proc_selfname(char *buf, int size);
 int proc_selfpid(void);
 bool sweet_gpu_ready(void);
-void sweet_swaptrace(char ev, uint32_t arg);    /* 0987 */
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 int sweet_gpu_window_alloc(uint64_t *base, uint64_t *size);
 void sweet_gpu_window_free(uint64_t base);
@@ -64,7 +64,6 @@ int sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
 int sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions);
 void sweet_gpu_unmap_at(uint64_t iova, uint64_t len);
 uint32_t sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, uint32_t flags, bool *busy);  /* 1104: flags */
-void sweet_scan_wait_surfaces(const uint32_t *ids, const uint8_t *writes, uint32_t n);
 unsigned sweet_gpu_ibmax(void);         /* 1038: kern.sweet_gpu_ibmax */
 int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
 bool sweet_gpu_lost(uint64_t *epoch, uint32_t last_fence);
@@ -1498,7 +1497,10 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			nami_surface_coh_before_handles(hsurfs, nhold, NAMI_SURF_COH_NONE); /* 1314: CPU-written surfaces cleaned before the job */
 		}
 		if (nhold > 0) {
-			sweet_scan_wait_surfaces(hids, hwr, nhold);     /* gate writes to live detached scanout layers (e.g. Photos DMA0) */
+			const struct nami_display_gpu_ops *disp = nami_display_gpu();
+			if (disp != NULL && disp->surfaces_wait != NULL) {
+				disp->surfaces_wait(hids, hwr, nhold);  /* gate writes to live detached scanout layers (e.g. Photos DMA0) */
+			}
 		}
 		if (nhold > 0) {
 			nami_surface_xqueue_wait_handles(hsurfs, hwr, nhold, submit_ring); /* GPU-42: the other ring still writes one */
@@ -1531,7 +1533,10 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			nami_surface_release_batch(hsurfs, nhold);
 		}
 		if (fSystem && fName[0] == 'b') {
-			sweet_swaptrace('S', fence);    /* 0987: SweetFramebuffer.cpp (p swapdone trace) */
+			const struct nami_display_gpu_ops *disp = nami_display_gpu();
+			if (disp != NULL && disp->swap_trace != NULL) {
+				disp->swap_trace('S', fence);   /* 0987: the framebuffer's p swapdone trace */
+			}
 		}
 		return kIOReturnSuccess;
 	}

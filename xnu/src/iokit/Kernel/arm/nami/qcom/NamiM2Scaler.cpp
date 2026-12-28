@@ -48,12 +48,11 @@ int sweet_mdpmmu_acquire(uint32_t surf_id, uint64_t mem_key, uint32_t *iova_out,
 int sweet_mdpmmu_acquire_rw(uint32_t surf_id, uint64_t mem_key, uint32_t *iova_out, int *slot_out);
 void sweet_mdpmmu_release(int slot);
 uint32_t sweet_mdpmmu_faults(void);
-bool sweet_gpu_fence_done(uint32_t fence);
-int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
 void proc_selfname(char *buf, int size);
 }
 #include "nami_kpi.h"
 #include "nami_qcom_chip.h"
+#include "nami_gpu.h"
 
 /* ---- SM7250 DPU 6.2 Register Offsets (from MDSS base 0x0ae00000) ---- */
 #define M2_INTR_EN              0x01010u
@@ -384,17 +383,17 @@ static void
 m2_wait_gpu_fence(NamiSurface *s)
 {
 	uint32_t f0 = __atomic_load_n(&s->cohWriteFence[0], __ATOMIC_ACQUIRE);
-	if (f0 != 0 && !sweet_gpu_fence_done(f0)) {
-		(void)sweet_gpu_wait_fence_ns(f0, 500000000ULL);
+	if (f0 != 0 && !nami_gpu_fence_done(f0)) {
+		(void)nami_gpu_wait_fence_ns(f0, 500000000ULL);
 	}
 	uint32_t f1 = __atomic_load_n(&s->cohWriteFence[1], __ATOMIC_ACQUIRE);
-	if (f1 != 0 && !sweet_gpu_fence_done(f1)) {
-		(void)sweet_gpu_wait_fence_ns(f1, 500000000ULL);
+	if (f1 != 0 && !nami_gpu_fence_done(f1)) {
+		(void)nami_gpu_wait_fence_ns(f1, 500000000ULL);
 	}
 	for (uint32_t r = 0; r < 2; r++) {      /* GPU-42: per ring */
 		uint32_t gf = __atomic_load_n(&s->gpuWriteFence[r], __ATOMIC_ACQUIRE);
-		if (gf != 0 && gf != f0 && gf != f1 && !sweet_gpu_fence_done(gf)) {
-			(void)sweet_gpu_wait_fence_ns(gf, 500000000ULL);
+		if (gf != 0 && gf != f0 && gf != f1 && !nami_gpu_fence_done(gf)) {
+			(void)nami_gpu_wait_fence_ns(gf, 500000000ULL);
 		}
 	}
 }

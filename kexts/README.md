@@ -22,8 +22,8 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `QcomSM8150Profile` | SM8150 Adreno 640 (`gpu.a6xx`) & PM8150/PM8150B/PM8150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
 | **`soc/qcom/`: Qualcomm Snapdragon** | | |
 | `QcomSoC` | The foundation: power, clocks, pins, I²C/SPI, UFS, USB, CPU frequency, thermal, TrustZone, SMMU, the modem processor's bring-up and link | – |
-| `QcomAdrenoA6xx` | Adreno 6xx GPU | `QcomSoC`, `QcomDisplayMDSS` |
-| `QcomDisplayMDSS` | Display controller and scaler | `QcomSoC`, `QcomAdrenoA6xx` |
+| `QcomAdrenoA6xx` | Adreno 6xx GPU | `QcomSoC` |
+| `QcomDisplayMDSS` | Display controller and scaler | `QcomSoC` |
 | `QcomAudioADSP` | Audio DSP, microphone, motion sensors, call audio | `QcomSoC` |
 | `QcomModemIPA` | Modem services: mobile data, SIM, calls, GNSS | `QcomSoC` |
 | `QcomWCN399x` | Wi-Fi and Bluetooth | `QcomSoC` |

@@ -212,7 +212,9 @@ static struct {
 } sweet_scan_slot[SWEET_SCAN_SLOTS];
 static IOLock *sweet_scan_lock;
 static int sweet_scan_boot = -1;
-static bool sweet_scan_ram_failed;
+static bool sweet_scan_ram_failed;     /* the pool said no: final */
+static bool sweet_scan_no_pool;        /* no driver had brought the pool yet: not final */
+static uint32_t sweet_scan_want;       /* RAM slots asked for at boot */
 
 uint32_t
 sweet_surface_scan_mode(void)
@@ -376,8 +378,12 @@ sweet_scan_make_locked(uint32_t n)
 		if (sweet_scan_ram_failed) {
 			return false;
 		}
-		if (nami_gpu_pool_alloc(len, &pa) != 0 || pa == 0 ||
-		    (max_pa != 0 && pa + len > max_pa)) {
+		int rc = nami_gpu_pool_alloc(len, &pa);
+		if (rc == ENODEV) {
+			sweet_scan_no_pool = true;      /* the GPU driver starts beside the display's */
+			return false;
+		}
+		if (rc != 0 || pa == 0 || (max_pa != 0 && pa + len > max_pa)) {
 			IOLog("SWEET SURF: scanout slot %u: no %#llx bytes in GPU pool (pa=%#llx max_pa=%#llx): no more RAM slots\n",
 			    n, len, pa, max_pa);
 			sweet_scan_ram_failed = true;
@@ -401,15 +407,54 @@ sweet_scan_lock_ready(void)
 	return sweet_scan_lock != NULL;
 }
 
+/* The slots 0..sweet_scan_want that have no memory yet get it, until one cannot. Returns how many have it. */
+static uint32_t
+sweet_scan_fill_locked(void)
+{
+	uint32_t got = 0;
+	sweet_scan_no_pool = false;
+	for (uint32_t n = 0; n <= sweet_scan_want; n++) {
+		if (sweet_scan_slot[n].md != NULL) {
+			got++;                  /* made before, maybe in use: leave its pixels */
+			continue;
+		}
+		if (!sweet_scan_make_locked(n)) {
+			break;
+		}
+		IOMemoryMap *map = n != 0 ? sweet_scan_slot[n].md->map(kIOMapWriteCombineCache) : NULL;
+		if (map != NULL) {
+			bzero((void *)map->getVirtualAddress(), (size_t)sweet_surface_scan_len());     /* black, not old pool data */
+			__asm__ volatile ("dsb sy" ::: "memory");
+			map->release();
+		}
+		IOLog("SWEET SURF: scanout slot %u reserved: %s PA %#llx\n", n, n == 0 ? "carve-out" : "GPU-pool RAM",
+		    sweet_scan_slot[n].pa);
+		got++;
+	}
+	return got;
+}
+
+/* nami_gpu_pool_on_ready: the rest of a reservation that ran before the GPU driver had brought the pool. */
+static void
+sweet_scan_pool_ready(void *ctx __unused)
+{
+	IOLockLock(sweet_scan_lock);
+	uint32_t got = sweet_scan_fill_locked();
+	IOLockUnlock(sweet_scan_lock);
+	IOLog("SWEET SURF: scanout: %u slots at boot (asked 1 + %u): deferred reservation complete\n", got, sweet_scan_want);
+}
+
 /*
  * 0979: the slots' memory at boot. r36a: the first RAM slot, asked for when backboardd created its second surface
  * (68 s), found no contiguous 11 MB below 4 GB any more, so CA's 2-surface chain had one surface in a slot and one not.
  * AppleCLCD::start runs before userland: slot 0 (carve-out) and RAM slots 1..sweetscanslots (default 6) now.
+ * SYS-62: the pool is the GPU driver's, which may not have started yet: then the RAM slots follow from its
+ * registration, still before userland. Without a GPU driver there is slot 0 alone.
  */
 void
 sweet_surface_scan_reserve(void)
 {
-	uint32_t want = SWEET_SCAN_SLOTS - 1, got = 0;
+	uint32_t want = SWEET_SCAN_SLOTS - 1;
 	if (sweet_surface_scan_mode() == 0 || !sweet_scan_lock_ready()) {
 		return;
 	}
@@ -428,21 +473,15 @@ sweet_surface_scan_reserve(void)
 		want = SWEET_SCAN_SLOTS - 1;
 	}
 	IOLockLock(sweet_scan_lock);
-	for (uint32_t n = 0; n <= want; n++) {
-		if (sweet_scan_slot[n].md == NULL && !sweet_scan_make_locked(n)) {
-			break;
-		}
-		IOMemoryMap *map = n != 0 ? sweet_scan_slot[n].md->map(kIOMapWriteCombineCache) : NULL;
-		if (map != NULL) {
-			bzero((void *)map->getVirtualAddress(), (size_t)sweet_surface_scan_len());     /* black, not old pool data */
-			__asm__ volatile ("dsb sy" ::: "memory");
-			map->release();
-		}
-		IOLog("SWEET SURF: scanout slot %u reserved: %s PA %#llx\n", n, n == 0 ? "carve-out" : "GPU-pool RAM",
-		    sweet_scan_slot[n].pa);
-		got++;
-	}
+	sweet_scan_want = want;
+	uint32_t got = sweet_scan_fill_locked();
+	bool deferred = sweet_scan_no_pool;
 	IOLockUnlock(sweet_scan_lock);
+	if (deferred) {
+		IOLog("SWEET SURF: scanout: %u of 1 + %u slots: no GPU pool yet, the rest deferred to its driver\n", got, want);
+		(void)nami_gpu_pool_on_ready(sweet_scan_pool_ready, NULL);     /* no lock held: may run it now */
+		return;
+	}
 	IOLog("SWEET SURF: scanout: %u slots at boot (asked 1 + %u)\n", got, want);
 }
 

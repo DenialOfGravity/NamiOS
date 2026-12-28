@@ -65,7 +65,7 @@ def test_what_counts_as_an_update(app, tmp_path: Path, monkeypatch):
         "Homemade": "local", "QcomSM7150Profile": "unavailable", "MyTouch": "available"}
     assert [f["tag"] for f in rows["NamiAMFI"]["files"]] == ["v1"] and rows["NamiFPC"]["files"][0]["tag"] == "v2" and rows["QcomSoC"]["files"][0]["tag"] == ""
     gpu, touch = rows["QcomAdrenoA6xx"], rows["MyTouch"]
-    assert gpu["depends"] == ["QcomSoC", "QcomDisplayMDSS"] and "redfin" in gpu["phones"] and gpu["tested"] == ["redfin"] and gpu["latest"]["abi"] == 2 and not gpu["any"]
+    assert gpu["depends"] == ["QcomSoC"] and "redfin" in gpu["phones"] and gpu["tested"] == ["redfin"] and gpu["latest"]["abi"] == 2 and not gpu["any"]
     assert rows["NamiAMFI"]["any"] and touch["phones"] == ["bramble"] and touch["community"]["author"] == "someone" and touch["depends"] is None
     # What the Kexts tab offers is what is downloaded here
     assert {f["name"] for f in call("kexts")[1]["files"]} == {n for n, k in rows.items() if k["files"]}

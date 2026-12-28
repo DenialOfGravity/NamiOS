@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-64` (worktree `~/wt27/SYS-64`) |
 | Priority | tier 2 of 4 |
@@ -44,3 +44,4 @@ rule the owner agreed, the reasons and the list of links.
 - Fingerprint enrolment data would have to change.
 
 ## Result log
+- 2026-12-29 00:09 SYS-64/antigravity [r27-sys62-5 (A9AC7C6D)]: Host work done for SYS-64 steps 1-3 on branch task/SYS-64 (commits c2574b38, 9004f324, d4d2b643; read learnings kernel, build, swfp, apfs L14, userland L26/L31, stability L7). Note: pa27 start was blocked by SYS-62 exclusive lease, so worktree was created via track.py worktree without touching the lease or phone. All host checks pass: full xnu + nodrivers xnu + all 5 device kext packs (redfin, bramble, barbet, sunfish, flame), layer-audit --check (slot 0 + --kexts), check-nami-abi --check --kexts, build-device-kexts --all-devices --check-sync/--check-versions, xnu-diff-audit --check, 33/33 tools/tests modules, 194/194 installer/tests, Pixel 5 link without NamiFPC (17/17 OK), and full alpha5 compatibility link matrix. Waiting for SYS-62 step 4 to finish so we can merge it, remove temporary -include flags on QcomDisplayMDSS/QcomAdrenoA6xx, pack and run phone verification.

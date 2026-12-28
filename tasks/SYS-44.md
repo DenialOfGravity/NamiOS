@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-44` (worktree `~/wt27/SYS-44`) |
 | Priority | P2 |
@@ -131,3 +131,4 @@ Keep `SYS-44` focused and cleanly verifiable by deferring larger new-subsystem b
 ## Result log
 - 2026-12-28 04:00 SYS-44/antigravity [r27-sys43-1 (1A315FFA)]: read learnings (sched L1, kernel L18-L26, build L10-L20, power L32-L34, tooling L88-L90) and audited all target files for SYS-44; starting Workstream 1 (dynamic board keys & relaxed ADT validation)
 - 2026-12-28 04:30 SYS-44/antigravity [r27-sys44-1 (9D5A607A)]: ready for review/merge on task/SYS-44 (29109197; xnu fb1ecbf1). Kept NAMI_KPI_ABI_VERSION=1u with 0 deprecated v1 imports. Host-only: shim builds cleanly (EL2->EL1 drop, TGran16 check, dynamic IPS >64GiB, 64KiB v4 bootconfig trailer slack, 0 ABS64 relocs); 67/67 tools/tests (incl. 5/5 test_sys44_multisoc: synthetic Tensor 3-cl/9-core/v4-init_boot/24.576MHz, Exynos 4-cl/10-core/GICv4-0x40000/26MHz/gicd<0x01000000/64-bit-reg, MediaTek 3-cl/8-core/v4-vendor_boot/13MHz, GICv4 VLPIS/Aff3:0, ISAR2 QARMA3 PAC, dynamic CNTFRQ scaling) + 3/3 test_sys11_board_adt + 70/70 installer pytest PASS; QEMU virt NAMI_NO_DRIVERS=1 PASS on 4-CPU EL1 (2.25s, 0 missing keys), 10-CPU EL2 (2.49s), and ARMv9 -cpu max EL2 (2.42s, hw_pac=1 nopac_compat=0); full-driver xnu-slot-0 (builds/xnu/task_SYS-44-291091977f, 80s, ISA check ok) + 17/17 kexts VERIFIED; audits PASS (layer-audit call:0 deprecated:0 kpi:0 hw:5/5; check-nami-abi 42/42; build-device-kexts --all-devices --check-sync 17/5; xnu-diff-audit PASS; gen-board --check ok). Verified (userland) on Pixel 5 r27-sys44-1 (9D5A607A-40DD-33EF-B732-253D1E6998D1, NAMI_NO_DRIVERS=1 + all 17 kexts on r27-sys43-1, ufsroot=userdata): SpringBoard/backboardd/wifid/en0 active (192.168.1.90), 17/17 kexts loaded (rejected=0), FLAME WDT + STALL bark SPI 32 + qcom-pm8150-rtc (core/nami_rtc.c, ro, exact mkimage log line) + nami.power.reboot_fastboot=1, PSCI idle m2 ratio=4/5 (91,436 resumes, 993 bc fires, err=0) + syssleep=3 wake=0x1f, 7/7 scanout slots (90Hz, UBWC, qcom-dpu), cpu_topology clusters=2(hw=3,tiers=2) e_mask=0x3f p_mask=0xc0, isar2=0x0, 0 panics / 0 CRASH in 13,261 klog lines. Left r27-sys44-1 RAM-running on Pixel 5 (no temp overrides added; undo via pa27 boot r27-sys43-1). merge-check SYS-44 PASS.
+- 2026-12-28 04:31 coordinator/antigravity [r27-sys44-1 (9D5A607A)]: merged: task/SYS-44 (29109197) verified (userland) live on Pixel 5 (r27-sys44-1, 17/17 kexts, 0 panics) + 3 QEMU virt configs (4-CPU EL1, 10-CPU EL2, ARMv9 -cpu max EL2 hw_pac=1) + 140/140 unit tests; merged into local main

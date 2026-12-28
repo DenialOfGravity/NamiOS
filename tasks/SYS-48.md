@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | claude |
 | Branch | `task/SYS-48` (worktree `~/wt27/SYS-48`) |
 | Priority | - |
@@ -50,3 +50,4 @@ The SDK alone builds the same `.kext` as a repository with a kernel build, and c
   `sys/kern_memorystatus_freeze.h` needs a private header.
 - `tools/mk-release.py` made a full pack that passed its denylist and secret scan.
 - `make -C metal test`: 530 tests, 0 failed. With Mesa (`metal-mesa`): 531 and 262 tests, 0 failed, and the bundle for the phone builds.
+- 2026-12-28 10:52 SYS-48/claude [r27-ins03-1 (5F3F5777)]: merged: task/SYS-48 (f17ce5f4). Read learnings build. host-only: kexts built from an unpacked kext SDK are byte-identical to normal ones and boot in QEMU; mk-release full pack passes its audits; make -C metal test 530 tests and metal-mesa 531 + 262 tests, 0 failed. README, kext guide and metal/README updated. Nothing on the phone. Releases up to v27.3-alpha3 keep the incomplete SDK until a new one is published

@@ -11,7 +11,7 @@ in_tree = true
 generic = false
 depends = []
 platform = true                   # other kexts may call it directly, one way (SYS-62)
-description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU)"
+description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU) and the modem processor's link (bring-up, IPCC/GLINK/QRTR, SMEM, file service, restart notices)"
 feature = "power, storage and USB"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_scm.c",
@@ -29,4 +29,9 @@ sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qsee.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_pmu.c",
   "xnu/src/bsd/dev/nami/qcom/nami_vmmu.c",
+  # SYS-62: the modem processor's link. Wi-Fi's firmware runs in that processor, so it is not the modem driver's.
+  "xnu/src/bsd/dev/nami/qcom/nami_bb.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_mpss.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_efs.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_ssr.c",
 ]

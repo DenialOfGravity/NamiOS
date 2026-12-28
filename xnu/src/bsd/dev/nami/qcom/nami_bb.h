@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <sys/ioccom.h>
+#include "nami_abi.h"
 
 #define SBB_LINK                0x01u   /* kernel GLINK/QRTR to the modem + /dev/sweet-mqrtr (wland's link backend) */
 #define SBB_DATA                0x10u   /* 1075 pdp_ip0..7 + 1076 kernel IPA data path (sweet_ipa.c; implies SBB_LINK) */
@@ -109,6 +110,43 @@ void sbb_srv_register_local(uint32_t svc, uint32_t inst, uint32_t port);
 void sbb_srv_unregister_local(uint32_t svc, uint32_t inst, uint32_t port);
 int sbb_efs_reply(uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *data, uint32_t len);
 void sbb_efs_resume_tx(uint32_t dst_port, uint32_t peer_node, uint32_t peer_port);
+
+/*
+ * SYS-62: nami_bb.c, nami_mpss.c, nami_efs.c and nami_ssr.c are in QcomSoC: they start the modem processor, which the
+ * Wi-Fi firmware runs on too. What only a telephone needs (QMUX router, IPA data path, IMS, GNSS) is QcomModemIPA, which
+ * registers this table before the link starts (startup rank 184; "bb" is 185). Without it the link, the modem's boot and
+ * its file services still run, and the sweetbb bits that need it are dropped. Members may be NULL.
+ */
+struct nami_ipa_data;
+#define SBB_MODEM_OPS_ABI_VERSION 1u
+struct sbb_modem_ops {
+	NAMI_ABI_HEADER;
+	/* nami_qmux.c */
+	void (*qmux_start)(void);
+	void (*qmux_c2w)(unsigned pipe, uint32_t sess, unsigned type, const void *data, uint32_t len);
+	void (*qmux_poll)(void);
+	void (*qmux_server)(uint32_t service, uint32_t instance, uint32_t node, uint32_t port);
+	void (*qmux_server_gone)(uint32_t node, uint32_t port);
+	void (*qmux_qrtr)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
+	int (*qmux_stats)(char *buf, size_t len);
+	/* nami_ipa.c */
+	void (*ipa_init)(void);
+	void (*ipa_qrtr_in)(uint32_t type, uint32_t src_node, uint32_t src_port, uint32_t dst_port, uint32_t confirm,
+	    const uint8_t *d, uint32_t n);
+	const struct nami_ipa_data *(*ipa_lookup)(uint32_t hw_version);
+	int (*ipa_boot)(int phase);
+	void (*ipa_status)(int *state_out, int *drv_out);
+	/* nami_ims.c */
+	void (*ims_init)(void);
+	void (*ims_wake)(void);
+	bool (*ims_port)(uint32_t port);
+	void (*ims_enqueue)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
+	/* nami_loc.c */
+	void (*loc_wake)(void);
+	void (*loc_qrtr_enqueue)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
+};
+int sbb_register_modem_ops(const struct sbb_modem_ops *ops);
+const struct sbb_modem_ops *sbb_modem(void);    /* never NULL: an empty table when no modem driver is there */
 
 /* sweet_bb.c helpers for sweet_mpss.c */
 int sbb_smem_alloc(unsigned item, uint32_t size, vm_offset_t *va);

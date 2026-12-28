@@ -1,24 +1,21 @@
-# QcomModemIPA — Qualcomm MPSS modem, IPCC/GLINK/QRTR, QMUX, SSR, IPA, EFS, IMS, and GNSS drop-in kext (SYS-34).
+# QcomModemIPA — Qualcomm modem services: QMUX, IPA, IMS and GNSS drop-in kext (SYS-34). The modem processor's own
+# bring-up and QRTR link are QcomSoC's (SYS-62); this kext registers with it.
 
 [kext]
 name = "QcomModemIPA"
-version = "2.0.0"
+version = "2.0.1"
 kpi_abi_version = 2
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-depends = ["QcomSoC", "QcomAudioADSP"]
-description = "Qualcomm MPSS modem, IPCC/GLINK/QRTR, QMUX, SSR, IPA, EFS, IMS, and GNSS"
+depends = ["QcomSoC"]
+description = "Qualcomm modem services: QMUX (mobile data, SIM, calls), IPA, IMS and GNSS"
 feature = "mobile network and GPS"
 sources = [
-  "xnu/src/bsd/dev/nami/qcom/nami_bb.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qmux.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_ssr.c",
   "xnu/src/bsd/dev/nami/qcom/nami_ipa.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_efs.c",
   "xnu/src/bsd/dev/nami/qcom/nami_ims.c",
   "xnu/src/bsd/dev/nami/qcom/nami_loc.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_mpss.c",
 ]

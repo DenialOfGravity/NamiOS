@@ -167,9 +167,9 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 
 static LCK_GRP_DECLARE(adsp_lock_group, "redwood-adsp");
-/* (redwood_wifi.c's locks; on redfin the modem's Wi-Fi runs in userland, phone/wifi, which opens the AOP mailbox once at its start) */
-LCK_MTX_DECLARE(redwood_aop_mailbox_lock, &adsp_lock_group);        /* (Phase 1: sweet_mpss.c uses QMP under it too) */
-LCK_MTX_DECLARE(redwood_smem_alloc_lock, &adsp_lock_group);   /* (1067: sweet_bb.c allocates under it too) */
+/* SYS-62: these two are the chip's, shared with the modem link: defined in QcomSoC (sweet_mpss.c, sweet_bb.c). */
+extern lck_mtx_t redwood_aop_mailbox_lock;
+extern lck_mtx_t redwood_smem_alloc_lock;
 
 #define STEPS                   11
 
@@ -2790,6 +2790,10 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 }
 
 static bool qrtr_deliver(const struct qrtr_header *header, const uint8_t *data, uint32_t length);   /* 0956 */
+
+/* (also the sensor hub's, sweet_qcom_sensors.c) */
+int redwood_qrtr_send(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length);
+bool redwood_qrtr_server(uint32_t service, uint32_t instance, uint32_t *node, uint32_t *port, uint32_t *version);
 
 /* 1070 (sweet_ssr.c): our QRTR on the DSP's link and the servers it told of, for the SSCTL notices */
 int
@@ -6747,6 +6751,13 @@ sweet_adsp_poke_f(const char *s, const char *end)
 }
 #endif
 
+/* 1070: the SSCTL notices of sweet_ssr.c (QcomSoC) go out over our link */
+static const struct sweet_ssr_adsp_ops sweet_adsp_ssr_ops = {
+	NAMI_OPS_INIT(SWEET_SSR_ADSP_OPS_ABI_VERSION, struct sweet_ssr_adsp_ops),
+	.qrtr_send   = redwood_qrtr_send,
+	.qrtr_server = redwood_qrtr_server,
+};
+
 static const struct nami_fw_ops sweet_adsp_fw_ops = {
 	NAMI_OPS_INIT(NAMI_FW_OPS_ABI_VERSION, struct nami_fw_ops),
 	.read_file = redwood_adsp_fw_file,
@@ -6757,6 +6768,7 @@ static void
 redwood_adsp_startup(void)
 {
 	nami_fw_register(&sweet_adsp_fw_ops);
+	(void)sweet_ssr_register_adsp_ops(&sweet_adsp_ssr_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_op('f', false, sweet_adsp_poke_f);
 #endif

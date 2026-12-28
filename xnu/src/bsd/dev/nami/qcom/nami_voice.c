@@ -205,8 +205,8 @@ extern void sweet_vproxy_stop(const char *why);
 extern void sweet_vproxy_dtmf(uint32_t low, uint32_t high);
 extern uint32_t sweet_vproxy_rate(void);
 extern int sweet_vproxy_muted(void);            /* 1450 (TEL-04) */
+extern void sweet_vproxy_ul_dtmf(uint32_t msg, const char *digits, uint32_t ndigits); /* 1450 (TEL-04) */
 void sweet_voice_wake(void);                    /* 1450 (TEL-04) */
-extern void sweet_qmux_vocoder_note(uint32_t rate_hz, int up);  /* 1093: sweet_qmux.c (acts only with kern.sweet_qmi_vocoder 1) */
 #define PROXY_RX_PORT           0x2000          /* RT_PROXY_PORT_001_RX: the downlink, read by the AP */
 #define PROXY_TX_PORT           0x2001          /* RT_PROXY_PORT_001_TX: the uplink, written by the AP */
 #define POPT_CREATE             1u
@@ -593,7 +593,7 @@ voice_down(const char *why)
 	}
 	voice_state = 0;
 	mute_applied = 0;
-	sweet_qmux_vocoder_note(0, 0);  /* 1093 */
+	nami_voice_vocoder_note(0, 0);  /* 1093 */
 	SAY("OFF\n");
 }
 
@@ -854,7 +854,7 @@ voice_up(int target)
 	if (proxy_opts & POPT_HOSTPCM) {
 		hostpcm_probe((proxy_opts & POPT_8K) ? 8000 : 16000);
 	}
-	sweet_qmux_vocoder_note(proxy_up ? sweet_vproxy_rate() : 0, 1);       /* 1093 */
+	nami_voice_vocoder_note(proxy_up ? sweet_vproxy_rate() : 0, 1);       /* 1093 */
 	return true;
 fail:
 	failures++;
@@ -1170,10 +1170,18 @@ SYSCTL_PROC(_nami_audio, OID_AUTO, voice_gain_tx, CTLTYPE_INT | CTLFLAG_RW | CTL
 
 #include "nami_audio.h"
 #include "nami_startup.h"
+static const struct nami_voice_path_ops sweet_voice_path_ops = {   /* SYS-62: what the modem driver asks of the audio */
+	NAMI_OPS_INIT(NAMI_VOICE_PATH_OPS_ABI_VERSION, struct nami_voice_path_ops),
+	.auto_route = sweet_voice_auto,
+	.proxy_rate = sweet_vproxy_rate,
+	.ul_dtmf    = sweet_vproxy_ul_dtmf,
+};
+
 static void
 sweet_voice_register_hooks(void)
 {
 	nami_audio_register_voice_route(sweet_voice_route_from_ios);
+	(void)nami_audio_register_voice_path(&sweet_voice_path_ops);
 }
 NAMI_STARTUP_ENTRY(115, "voice_hooks", sweet_voice_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

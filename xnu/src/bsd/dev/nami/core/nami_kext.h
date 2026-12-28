@@ -159,6 +159,19 @@ size_t   nami_kext_collect_startup_entries(const struct nami_startup_entry **out
 uint32_t nami_kext_loaded_count(void);
 uint32_t nami_kext_rejected_count(void);
 const char *nami_kext_summary_string(void);
+
+/* What the boot image brought, for whoever asks (nami_query.c). */
+struct nami_kext_info {
+	const char *name;
+	const char *version;
+	uint32_t    abi;
+	uint32_t    flags;
+	uint32_t    code;       /* CRC-32 (zlib) of text_rx + data_const_ro + data_rw as they came; only if loaded */
+	bool        loaded;
+};
+bool     nami_kext_manifest_crc(uint32_t *out_crc);     /* false: no manifest, or a rejected one */
+const char *nami_kext_manifest_error(void);             /* NULL: none */
+bool     nami_kext_info(uint32_t idx, struct nami_kext_info *out);
 #endif /* KERNEL */
 
 #ifdef __cplusplus

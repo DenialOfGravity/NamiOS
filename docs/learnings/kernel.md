@@ -161,3 +161,7 @@ Evidence: host test tools/tests/test_sys63_rt5514_bus.py: spi node first, i2c no
 ### L39 · 2026-12-29 00:05 · SYS-61/antigravity · r27-sys62-5 (A9AC7C6D) · observed
 mk-nami-kext.py sets -DXNU_KERNEL_PRIVATE=1 on all 18 in_tree=true kexts and still passes -DKERNEL_PRIVATE=1 -DPRIVATE=1 and -I Kernel.framework/PrivateHeaders even for in_tree=false/SDK kexts; auditing all 20 kext binaries shows 5 are portable now (3 profiles, NamiPanelS6E3HC2, NamiRT5514), 5 peripheral kexts only need lock/sysctl/thread macro cleanups to go portable, and 10 genuinely need private XNU structs/vtables; build-binding can live in a separate __DATA_CONST,__nami_build_id section + flags bit without growing nami_kext_meta past 96 B or bumping KPI v2
 Evidence: audited tools/mk-nami-kext.py:107,412-413, xnu/src/bsd/dev/nami/core/nami_kext.h, 20 kexts/**/kext.toml, and built .kext symbol imports from task_SYS-62-636735829d + task_SYS-60-{sunfish,flame}; cross-checked SYS-64 __nami_plat_abi pattern
+
+### L40 · 2026-12-29 00:06 · SYS-62/claude · r27-sys62-5 (A9AC7C6D) · observed
+Display and GPU drivers start in no fixed order: IOKit's start of AppleCLCD runs beside nami_startup_run. Across the two, ENODEV from a core/ call means 'not yet', never a failure to remember; ask core to call back (nami_gpu_pool_on_ready) or ask the table again on each use. A lock made in a NAMI_STARTUP_ENTRY may be taken by IOKit code before it exists: make it on first use.
+Evidence: SYS-62 step 4: scanout slots, hardware corners and sweet_flip_lock (NamiFramebuffer.cpp)

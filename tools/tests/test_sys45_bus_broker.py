@@ -47,8 +47,8 @@ DEFAULT_NODRIVERS_KERNEL = (
     / "redfin27-build"
     / "work"
     / "xnu-nodrivers"
-    / "BUILD"
-    / "obj"
+    / "build"
+    / "xnu.obj"
     / "DEVELOPMENT_ARM64_NAMI"
     / "kernel.development.nami"
 )
@@ -750,24 +750,26 @@ class TestSys45BusBroker(unittest.TestCase):
 
             # Prelink onto NAMI_NO_DRIVERS=1 kernel with ZERO QcomSoC kext present!
             if DEFAULT_NODRIVERS_KERNEL.is_file():
-                # Verify base kernel defines _nami_i2c_xfer (i.e. post-SYS-45 base kernel)
-                base_syms = nkl.read_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-                if "_nami_i2c_xfer" in base_syms:
-                    adt_path = tmp / "qemu.adt"
-                    r_adt = subprocess.run(
-                        [sys.executable, str(TOOLS_DIR / "mkadt.py"), str(adt_path), "--qemu", "--cpus", "2"],
-                        capture_output=True, text=True, check=False,
-                    )
-                    self.assertEqual(r_adt.returncode, 0, r_adt.stderr)
-                    _, pinfo = mkpayload.build(
-                        str(DEFAULT_NODRIVERS_KERNEL),
-                        str(adt_path),
-                        "debug=0x8 serial=3 -v cpus=2",
-                        kext_paths=[str(out_kext)],
-                    )
-                    self.assertIsNotNone(pinfo["kexts"])
-                    self.assertEqual(pinfo["kexts"]["count"], 1)
-                    self.assertEqual(pinfo["kexts"]["kexts"][0]["name"], "nami_ext_bus_periph")
+                base_syms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
+                self.assertIn("_nami_i2c_xfer", base_syms)
+                self.assertIn("_nami_spi_xfer", base_syms)
+                self.assertIn("_nami_gpio_irq_attach", base_syms)
+                self.assertIn("_nami_vreg_enable", base_syms)
+                adt_path = tmp / "qemu.adt"
+                r_adt = subprocess.run(
+                    [sys.executable, str(TOOLS_DIR / "mkadt.py"), str(adt_path), "--qemu", "--cpus", "2"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(r_adt.returncode, 0, r_adt.stderr)
+                _, pinfo = mkpayload.build(
+                    str(DEFAULT_NODRIVERS_KERNEL),
+                    str(adt_path),
+                    "debug=0x8 serial=3 -v cpus=2",
+                    kext_paths=[str(out_kext)],
+                )
+                self.assertIsNotNone(pinfo["kexts"])
+                self.assertEqual(pinfo["kexts"]["count"], 1)
+                self.assertEqual(pinfo["kexts"]["kexts"][0]["name"], "nami_ext_bus_periph")
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| State | todo |
-| Owner | unassigned |
+| State | doing |
+| Owner | SYS-57/gemini-4-neon |
 | Branch | `task/SYS-57` |
 | Priority | tier 2 of 4 |
 | Value / complexity | 4/5 (closes all 2 HIGH, 5 MEDIUM, and 7 LOW portability gaps surfaced by the post-`SYS-55` verification audit on `main`, completing 100% generic multi-SoC readiness across base kernel, shim, ADT tools, and installer) / 2/5 |
@@ -72,3 +72,6 @@ The post-merge portability verification audit on `main` (`0848698d`, immediately
 - [ ] All 14 items (2 HIGH, 5 MEDIUM, 7 LOW) implemented cleanly with unit test coverage and zero overlap with `SYS-56`'s KPI v2 / kext-versioning files.
 - [ ] All audits and host test suites + QEMU smoke pass.
 - [ ] Pixel 5 RAM-boot reaches `verified (userland)` and `pa27 merge-check SYS-57` passes.
+
+## Result log
+- 2026-12-28 18:42 SYS-57/gemini-4-neon [r27-sys57-1 (56A51525)]: implemented and verified all 14 SYS-57 portability fixes on task/SYS-57 (670cadf1); read learnings kernel L33, boot L10-L11, storage L1-L2, tooling L54/L85; host tests (139/139 tools/tests, 194/194 installer/tests), all audits (layer-audit monolithic + --kexts, check-nami-abi, build-device-kexts --all-devices --check-sync, xnu-diff-audit, secret-scan), QEMU virt EL1+EL2 smoke (CNTFRQ_EL0 62.5MHz -> tb24 mode=2), and Pixel 5 RAM-boot r27-sys57-1 (NAMI_NO_DRIVERS=1 + 18/18 kexts, verified userland, 0 panics, pa27 merge-check SYS-57 ok) all passed; left r27-sys57-1 running on Pixel 5 (RAM-only boot, undo by rebooting); branch clean and ready for coordinator review/merge

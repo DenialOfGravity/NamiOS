@@ -597,13 +597,20 @@ def flash_device(
             if st.unlocked is False:
                 raise InstallerError(f"Bootloader on '{want}' is LOCKED.")
         validate_write_partition(partition_name)
-        boot_part = f"boot{st.slot}" if st.slot in ("_a", "_b") else "boot"
+        slot_letter = st.slot.lstrip("_") if st.slot in ("_a", "_b") else ""
+        boot_part = f"boot_{slot_letter}" if slot_letter else "boot"
         validate_write_partition(boot_part)
 
-        c1 = [fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)]
-        c2 = [fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)]
-        c3 = [fb, "reboot"]
-        for c in (c1, c2, c3):
+        cmds: list[list[str]] = [
+            [fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)],
+            [fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)],
+        ]
+        if slot_letter:
+            # KRN-22: reset slot retry tries back to full on the flashed slot
+            # (clears unbootable/stale mark so a new install starts with all tries).
+            cmds.append([fb, f"--set-active={slot_letter}"])
+        cmds.append([fb, "reboot"])
+        for c in cmds:
             commands_executed.append(c)
             log(f"{'[dry-run] ' if dry_run else ''}Running: {' '.join(c)}")
             if not dry_run:
@@ -616,6 +623,7 @@ def flash_device(
             "method": "fastboot-sparse",
             "partition": partition_name,
             "boot_partition": boot_part,
+            "slot_reset": slot_letter or None,
             "dry_run": dry_run,
             "commands": commands_executed,
         }

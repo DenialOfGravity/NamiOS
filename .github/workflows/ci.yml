@@ -47,6 +47,9 @@ jobs:
       - name: Kext registry, device manifests & XNU source sync check
         run: python3 tools/build-device-kexts.py --all-devices --check-sync
 
+      - name: Website sources & community kext list check
+        run: python3 tools/build-site.py --check
+
       - name: XNU diff hygiene & rebaseability audit
         run: python3 tools/xnu-diff-audit.py --check
 

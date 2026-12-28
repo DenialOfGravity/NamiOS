@@ -312,6 +312,7 @@ stops and names the command that makes it. The SDK takes XNU's headers from your
 - [ ] Say how each part was tested: `host-only`, `verified (driver)`, `verified (userland)` or `human-verified`, and on which phone.
 - [ ] Keep addresses in `devices/<codename>/device.toml`, not in the code.
 - [ ] Pass the checks in [3.4](#34-before-you-send-it).
+- [ ] To show it on the project website, add an entry: [kexts/community/README.md](../kexts/community/README.md).
 - [ ] Send reusable drivers upstream, so that other phones get them too: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 **When the kext ABI moves to version 2,** no driver needs an edit: remove the `NAMI_KPI_ABI_V1_COMPAT` blocks (`core/nami_kpi.{h,c}`,

@@ -57,58 +57,16 @@ void sweet_pm_notify_display_changed(bool off);
 /* 1310 (bsd/dev/sweet_wakeprof.c): kern.sweet_wake_opt 0x4 = the vsync timer stops after kern.sweet_vsync_idle_ms idle */
 extern uint32_t sweet_wake_opt, sweet_vsync_idle_ms;
 extern uint32_t sweet_vsync_idle_pauses, sweet_vsync_idle_resumes, sweet_vsync_idle_held;
-bool sweet_gpu_present_busy(void);
 }
 
-/* bsd/dev/sweet_gpu.c: the Adreno 640's 2D engine scales each frame onto the panel (boot-arg sweetgpu=1). */
+/* display registers, here (the GPU driver draws the frames: nami_gpu_scanout_ops) */
 extern "C" {
-bool sweet_gpu_ready(void);
-bool sweet_gpu_is_fb_pa(uint64_t pa);
-int sweet_gpu_surface_slot(uint64_t key);
-int sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size);
-void sweet_gpu_drop_surface(uint64_t key);
-int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
-	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
-	uint32_t *out_dw, uint32_t *out_dh);
-void sweet_gpu_panel_stride(uint32_t stride);
-/* 1262: one layer of a composited swap (sweet_gpu_present_layers; the same struct in sweet_gpu.c) */
-struct sweet_gpu_layer {
-	int       slot;
-	uintptr_t kva;
-	uint32_t  offset, w, h, pitch;
-	uint32_t  sx, sy, sw, sh;
-	uint32_t  dx, dy, dw, dh;
-	uint32_t  blend;
-	uint32_t  ubwc;
-	uint32_t  ubwc_meta, ubwc_meta_pitch;
-	uint32_t  ubwc_data, ubwc_data_pitch;
-};
-int sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t fb_pitch, uint32_t corner_radius);
-void sweet_gpu_layers_stats(uint32_t *landed, uint32_t *gpu_us, uint32_t *land_us, uint32_t *flipwait, uint32_t *slotbusy,
-    uint32_t *buf3);
-void sweet_gpu_flip_poll(void);         /* 0905: sweetfbflip=1 */
-void sweet_gpu_scanout_front(void);
-void sweet_gpu_panel_reset_front(void); /* DSP-17 */
-uint64_t sweet_gpu_flip_count(void);    /* DSP-17 */
-bool sweet_gpu_present_poll(void);      /* 0943: a present's blit still out (polls its fence) */
-void sweet_gpu_present_landed(uint64_t *sum_abs, uint64_t *n);
 uint32_t sweet_mdp_rd(uint32_t off);    /* 0943: MDP registers, offset from 0x0ae00000 */
 void sweet_mdp_wr(uint32_t off, uint32_t v);
-void sweet_gpu_mdp_own(int on);         /* 0948: p mdp test/scale owns the pipes */
-void sweet_gpu_panel_dma(int on);       /* DSP-07 A.1: CTL0 panel fallback on DMA0 (VIG1 permanently free) */
-uint32_t sweet_gpu_scan_pa(void);
-void sweet_gpu_scan_word(uint32_t v);   /* 0989: the latched-frame word the CP waits on (gate 2) */
-uint32_t sweet_gpu_fence_of(int pid);   /* 0989: a process's last GPU fence */
-int sweet_gpu_cpu_target(uint64_t *pa);         /* 0946 (sweetfbx & 8) */
-void sweet_gpu_cpu_flip(void);
-void sweet_gpu_present_tag(uint64_t swap_abs);
-void sweet_gpu_present_visible(uint64_t *sum_abs, uint64_t *n);
 void sweet_cpufreq_boost(int why);              /* 0970: bsd/dev/sweet_cpufreq.c */
 void sweet_cpufreq_frame(void);                 /* 1037: kern.sweet_gov_framehold */
 extern int sweet_fb_early_retire;               /* 1035: bsd/dev/sweet_gpu.c, kern.sweet_fb_early_retire */
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
-int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
-void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
 /* DSP-01: MDP SMMU bank-2 stage-1 (bsd/dev/sweet_vmmu.c) */
 int sweet_mdpmmu_enable(void);
 int sweet_mdpmmu_disable(void);
@@ -119,14 +77,63 @@ void sweet_mdpmmu_release(int slot);
 void sweet_mdpmmu_reap(bool all_idle);
 void sweet_m2scaler_hw_lock(void);
 void sweet_m2scaler_hw_unlock(void);
-uint32_t sweet_gpu_fence_submitted(void);       /* 0949: CPU present after the GPU has drawn the frame */
-int sweet_gpu_fence_wait_soft(uint32_t fence, unsigned ms);
-bool sweet_gpu_fence_done(uint32_t fence);      /* 1113: look once */
 struct processor;                               /* 0946: the present thread on a big core (osfmk/kern/sched_prim.h) */
 struct processor *cpu_to_processor(int cpu);
 extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
 }
 #include "nami_kpi.h"
+#include "nami_gpu.h"
+
+/* The GPU driver's scanout services (nami_gpu.h). No GPU driver: not ready, nothing queued, the CPU draws. */
+#define FBGPU(member, call, none) \
+	const struct nami_gpu_scanout_ops *g = nami_gpu_scanout(); \
+	return g != NULL && g->member != NULL ? g->call : (none)
+#define FBGPU_VOID(member, call) \
+	const struct nami_gpu_scanout_ops *g = nami_gpu_scanout(); \
+	if (g != NULL && g->member != NULL) { \
+		g->call; \
+	}
+
+static bool fbgpu_ready(void) { FBGPU(ready, ready(), false); }
+static int fbgpu_surface_find(uint64_t key) { FBGPU(surface_find, surface_find(key), -1); }
+static int
+fbgpu_surface_import(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size, uint32_t flags)
+{
+	FBGPU(surface_import, surface_import(key, pages, npages, page_size, flags), -1);
+}
+static void fbgpu_surface_drop(uint64_t key) { FBGPU_VOID(surface_drop, surface_drop(key)); }
+static int
+fbgpu_present(const struct nami_gpu_frame *frame, struct nami_gpu_rect *placed)
+{
+	FBGPU(present, present(frame, placed), -1);
+}
+static int fbgpu_composite(const struct nami_gpu_composite *frame) { FBGPU(composite, composite(frame), -1); }
+static void fbgpu_flip_ready(void) { FBGPU_VOID(flip_ready, flip_ready()); }
+static bool fbgpu_poll(void) { FBGPU(poll, poll(), false); }
+static bool fbgpu_busy(void) { FBGPU(busy, busy(), false); }
+static void
+fbgpu_frame_stats(struct nami_gpu_scanout_stats *out, uint32_t groups)
+{
+	bzero(out, sizeof(*out));
+	FBGPU_VOID(frame_stats, frame_stats(out, groups));
+}
+static uint32_t fbgpu_last_fence(int pid) { FBGPU(last_fence, last_fence(pid), 0u); }
+static int fbgpu_wait_fence_soft(uint32_t fence, unsigned ms) { FBGPU(wait_fence_soft, wait_fence_soft(fence, ms), 0); }
+static void fbgpu_frame_shown(uint32_t seq) { FBGPU_VOID(frame_shown, frame_shown(seq)); }
+static uint64_t fbgpu_front_address(void) { FBGPU(front_address, front_address(), 0ULL); }
+static bool fbgpu_is_scanout_address(uint64_t pa) { FBGPU(is_scanout_address, is_scanout_address(pa), false); }
+static uint64_t fbgpu_flip_count(void) { FBGPU(flip_count, flip_count(), 0ULL); }
+static void fbgpu_show_front(bool blanked) { FBGPU_VOID(show_front, show_front(blanked)); }
+/* without a GPU driver there is one panel buffer, the framebuffer's own (front) */
+static int
+fbgpu_cpu_target(uint64_t *pa, uint64_t front)
+{
+	*pa = front;
+	FBGPU(cpu_target, cpu_target(pa), 0);
+}
+static void fbgpu_cpu_show(void) { FBGPU_VOID(cpu_show, cpu_show()); }
+static void fbgpu_stats_publish(void) { FBGPU_VOID(stats_publish, stats_publish()); }
+
 #define SWEET_FB_GPU_ROWBYTES           4352    /* the 2D engine writes 64-byte multiples */
 
 #if defined(SWEET)
@@ -341,13 +348,13 @@ static uint64_t sweet_vphase_late_abs, sweet_vphase_late_max;
 #define SWEET_ST_N              256
 extern "C" uint64_t thread_tid(thread_t thread);
 extern "C" thread_t current_thread(void);
-extern "C" void sweet_swaptrace(char ev, uint32_t arg);
+static void sweet_swaptrace(char ev, uint32_t arg);
 static struct { uint64_t abs, tid; uint32_t arg; char ev; } sweet_st[SWEET_ST_N];
 static volatile SInt32 sweet_st_n;
 static uint32_t sweet_swapdone_ticks, sweet_swapdone_events, sweet_swapdone_close;
 
 /* 0987: one trace event (any thread, no lock); the one that fills the buffer prints it */
-void
+static void
 sweet_swaptrace(char ev, uint32_t arg)
 {
 	if (!(sweet_swapdone & SWEET_SWAPDONE_TRACE) || sweet_st_n >= SWEET_ST_N) {
@@ -595,7 +602,7 @@ public:
 	uint32_t       fSlpAutoRef;             /* 1624: saved INTF_TEAR_AUTOREFRESH value */
 	volatile bool  fWakeWaitFrame;          /* DSP-17: hold DCS 0x29 on wake until first fresh frame latches */
 	bool           fWakeFrameLatched;       /* DSP-17: first post-wake frame has latched on MDP */
-	uint64_t       fWakeFlipBase;           /* DSP-17: sweet_gpu_flip_count() at wake start */
+	uint64_t       fWakeFlipBase;           /* DSP-17: fbgpu_flip_count() at wake start */
 	void           sleepBlank(bool off, bool waitFrame = false);
 	void           sleepBlankWaitOff(void);
 	void           sleepBlankAllowSlpIn(void);
@@ -1398,7 +1405,7 @@ AppleCLCD::sleepBlank(bool off, bool waitFrame)
 		if (fSlpWant || fSlpHave) {
 			fWakeWaitFrame = waitFrame;
 			fWakeFrameLatched = false;
-			fWakeFlipBase = sweet_gpu_flip_count();
+			fWakeFlipBase = fbgpu_flip_count();
 		}
 		fSlpWant = false;
 		fBlReq = true;
@@ -2784,7 +2791,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		uint64_t idle_abs, last = fb->fStLastSwap > fb->fVidleKickAbs ? fb->fStLastSwap : fb->fVidleKickAbs;
 		nanoseconds_to_absolutetime((uint64_t)sweet_vsync_idle_ms * NSEC_PER_MSEC, &idle_abs);
 		if (last != 0 && now - last >= idle_abs && !fb->fDirty && !fb->fPresentReq && fb->fQn == 0 &&
-		    !fb->fPaceOwed && !sweet_gpu_present_busy()) {
+		    !fb->fPaceOwed && !fbgpu_busy()) {
 			if (fb->vsyncOn()) {
 				sweet_vsync_idle_held++;
 			} else {
@@ -2841,12 +2848,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		sender->wakeAtTime(fb->fNextVsync);
 	}
 	SWEET_WHERE(SWEET_STALL_FB, "fb:flip_poll");    /* 1311 */
-	sweet_gpu_flip_poll();	/* 0905: a finished frame in the back buffer goes on screen at this vsync */
-	if (fb->fWakeWaitFrame && sweet_gpu_flip_count() != fb->fWakeFlipBase) {
+	fbgpu_flip_ready();	/* 0905: a finished frame in the back buffer goes on screen at this vsync */
+	if (fb->fWakeWaitFrame && fbgpu_flip_count() != fb->fWakeFlipBase) {
 		fb->wakeFrameLatched();
 	}
 	SWEET_WHERE(SWEET_STALL_FB, "fb:present_poll");
-	sweet_gpu_present_poll();	/* 0943: blit->fence latency */
+	fbgpu_poll();	/* 0943: blit->fence latency */
 	SWEET_WHERE(SWEET_STALL_FB, "fb:statLine");
 	fb->statLine(now);		/* 0943: every 5 s, the frame statistics */
 	SWEET_WHERE(SWEET_STALL_FB, "fb:wk_tick");
@@ -3162,7 +3169,7 @@ AppleCLCD::presentLoop(void *arg)
 			if (fb->fPresentReq || (queued && mach_absolute_time() >= fb->fQRetry)) {
 				break;
 			}
-			bool out = sweet_gpu_present_poll();
+			bool out = fbgpu_poll();
 			if (blitOut && !out && !(sweet_fb_early_retire & 1)) {
 				fb->swapDone(mach_absolute_time(), 1);  /* 0987: the present blit's fence landed (1035 & 1: at acceptance) */
 			}
@@ -3174,8 +3181,8 @@ AppleCLCD::presentLoop(void *arg)
 			}
 			blitOut = out;
 			if (fb->fSwapQ && out) {
-				sweet_gpu_flip_poll();	/* 0944: a landed frame flips at once, latched by the next TE */
-				if (fb->fWakeWaitFrame && sweet_gpu_flip_count() != fb->fWakeFlipBase) {
+				fbgpu_flip_ready();	/* 0944: a landed frame flips at once, latched by the next TE */
+				if (fb->fWakeWaitFrame && fbgpu_flip_count() != fb->fWakeFlipBase) {
 					fb->wakeFrameLatched();
 				}
 			}
@@ -3351,6 +3358,8 @@ sweet_swap_mask(const uint8_t *rec, bool count = false)
  * layers (sweet_gpu_present_layers: layer 0 copied, the ones above blended source-over, each scaled from its source
  * to its destination rectangle). 1 is the default (2026-11-19); 0 = one layer only, as before 1262. The layer state is kept either way.
  */
+#define SWEET_LAYERS_PREMUL     0x2     /* 1263: nami.display.present_layers bit 1: blend premultiplied (CA's surfaces) */
+#define SWEET_LAYERS_TRIBUF     0x4     /* bit 2: a third panel buffer */
 extern "C" uint32_t sweet_present_layers;
 uint32_t sweet_present_layers = 7;	/* 1263: default 7 since 2026-11-19 (owner): bit 0 composite, bit 1 premultiplied, bit 2 third panel buffer; 3 = two buffers; 1 = 1262's blend; 0 = off */
 extern "C" uint32_t sweet_mdp_layers;
@@ -3463,7 +3472,7 @@ void
 AppleCLCD::swap(const uint8_t *rec)
 {
 	uint64_t now = mach_absolute_time();
-	uint32_t fence = sweet_gpu_fence_submitted();   /* 0949: CA's rendering of this frame is at or before it */
+	uint32_t fence = fbgpu_last_fence(-1);   /* 0949: CA's rendering of this frame is at or before it */
 	SWEET_TRACE_START(SWT_SWAP, get32(rec, 0x50), fence, get32(rec, 0x104), 0);      /* 0994 */
 	if (__improbable(sweet_fb_recdiff != 0)) {
 		sweet_fb_recdiff_log(rec);      /* GPU-23: which swap-record words change (EDR factor hunt) */
@@ -3532,7 +3541,7 @@ AppleCLCD::swap(const uint8_t *rec)
 		IOLockUnlock(fLock);
 		vidleKick();    /* 1310: a frame (fStLastSwap set under the fLock, so a tick that stopped is seen): ticks again */
 		/* 0989: the swapper's own last submit (its frame), not the latest of any client's */
-		uint32_t own = sweet_gpu_fence_of(proc_selfpid());
+		uint32_t own = fbgpu_last_fence(proc_selfpid());
 		if (sweet_scan_swap(this, rec, now, own != 0 && (int32_t)(fence - own) >= 0 ? own : fence)) {
 			SWEET_TRACE_END(SWT_SWAP, get32(rec, 0x50), 1, 0, 0);    /* 0994 */
 			return;
@@ -3672,11 +3681,15 @@ AppleCLCD::statLine(uint64_t now)
 	bzero(fStBucket, sizeof(fStBucket));
 	bzero(fStHist, sizeof(fStHist));
 	IOLockUnlock(fLock);
-	sweet_gpu_present_landed(&fence, &fenceN);
+	struct nami_gpu_scanout_stats gs;
+	fbgpu_frame_stats(&gs, NAMI_GPU_STATS_LATENCY);
+	fence = gs.latency_abs;
+	fenceN = gs.latency_n;
 	absolutetime_to_nanoseconds(fence, &fence);
 	fence = fenceN ? fence / 1000 / fenceN : 0;
 	/* 0946: SwapEnd -> panel-visible (GPU blit landed, or CPU copy done) over both paths; CPU copy time */
-	sweet_gpu_present_visible(&vis, &visN);
+	vis = gs.visible_abs;
+	visN = gs.visible_n;
 	absolutetime_to_nanoseconds(vis, &vis);
 	vis = visN + cvisN ? (vis + cvis) / 1000 / (visN + cvisN) : 0;
 	cpu = cpuN ? cpu / 1000 / cpuN : 0;
@@ -3712,11 +3725,12 @@ AppleCLCD::statLine(uint64_t now)
 		bzero(sweet_lay_st, sizeof(sweet_lay_st));
 		IOLockUnlock(fLock);
 		if (sweet_present_layers || ls[0] + ls[1] + ls[3] + ls[4] != 0) {
-			uint32_t gl, gus, lus, fw, sb, b3;
-			sweet_gpu_layers_stats(&gl, &gus, &lus, &fw, &sb, &b3);       /* 1263 */
+			struct nami_gpu_scanout_stats cs;
+			fbgpu_frame_stats(&cs, NAMI_GPU_STATS_COMPOSITE);       /* 1263 */
 			IOLog("SWEET FB: 5s layers (1262): completed %u | composited %u (layers %u) failed %u busy %u | layers %#x | "
 			    "1263: landed %u gpu %u us fence %u us | busy flip %u slot %u | buf3 %u\n",
-			    ls[0], ls[1], ls[2], ls[3], ls[4], sweet_present_layers, gl, gus, lus, fw, sb, b3);
+			    ls[0], ls[1], ls[2], ls[3], ls[4], sweet_present_layers, cs.comp_landed, cs.comp_gpu_us, cs.comp_land_us,
+			    cs.comp_flip_wait, cs.comp_slot_busy, cs.comp_third_buffer);
 		}
 	}
 	if (sweet_fb_early_retire || erAcc || erBusy || erKick) {
@@ -4858,7 +4872,7 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
  *   p mdp restore       every pipe register written goes back, one CTL0 flush, presents resume
  *
  * Registers only inside the MDP's 2 MB window (sweet_mdp_rd/wr); the SMMU through its own 4 KB pages. While a test
- * owns the pipes, presents are skipped (present()) and 0905's flips leave the pipes alone (sweet_gpu_mdp_own).
+ * owns the pipes, presents are skipped (present()) and 0905's flips leave the pipes alone (sweet_fb_mdp_hold).
  */
 #define MDP_CTL(n)              (0x2000u + 0x200u * (n))
 #define MDP_VIG(n)              (0x5000u + 0x2000u * (n))
@@ -4948,6 +4962,184 @@ static inline bool sweet_is_p010_fmt(uint32_t fmt) { return fmt == SWEET_FB_FORM
 static inline bool sweet_is_w30r_fmt(uint32_t fmt) { return fmt == SWEET_FB_FORMAT_W30R; }
 static inline bool sweet_is_yuv420_fmt(uint32_t fmt) {
 	return fmt == SWEET_FB_FORMAT_420V || fmt == SWEET_FB_FORMAT_420F || sweet_is_p010_fmt(fmt);
+}
+
+/*
+ * The display engine's registers: this driver is the only one that writes them (SYS-62; the GPU driver asks for a page
+ * flip through nami_display_gpu_ops). Only inside the MDP's 2 MB window; INTF1 and its tear check run since ABL
+ * (autorefresh), so they are clocked. First use is from thread context (start, or the startup hook).
+ */
+#define MDP_WINDOW              0x200000u
+static volatile uint8_t *sweet_mdp_window_va;
+static uint64_t sweet_mdp_window_pa;
+
+static volatile uint32_t *
+sweet_mdp_reg(uint32_t off)
+{
+	volatile uint8_t *va = __atomic_load_n(&sweet_mdp_window_va, __ATOMIC_ACQUIRE);
+	if (va == NULL) {
+		uint64_t pa = 0;
+		if (!nami_soc_pa(NAMI_PA_MDSS, &pa) || pa == 0) {
+			return NULL;
+		}
+		va = (volatile uint8_t *)nami_kpi_io_map(pa, MDP_WINDOW, NAMI_IO_MAP_DEVICE);
+		if (va == NULL) {
+			return NULL;
+		}
+		sweet_mdp_window_pa = pa;
+		__atomic_store_n(&sweet_mdp_window_va, va, __ATOMIC_RELEASE);
+	}
+	return (volatile uint32_t *)(uintptr_t)(va + off);
+}
+
+uint32_t
+sweet_mdp_rd(uint32_t off)
+{
+	if (off >= MDP_WINDOW || (off & 3) || !nami_qcom_chip_is_sm7250()) {
+		return 0;
+	}
+	volatile uint32_t *r = sweet_mdp_reg(off);
+	if (r == NULL) {
+		return 0;
+	}
+	sweet_mmio_enter("mdp_rd", sweet_mdp_window_pa + off);  /* 1311 */
+	uint32_t v = *r;
+	__asm__ volatile ("dmb oshld" ::: "memory");
+	sweet_mmio_exit();
+	return v;
+}
+
+void
+sweet_mdp_wr(uint32_t off, uint32_t v)
+{
+	if (off >= MDP_WINDOW || (off & 3) || !nami_qcom_chip_is_sm7250()) {
+		return;
+	}
+	volatile uint32_t *r = sweet_mdp_reg(off);
+	if (r == NULL) {
+		return;
+	}
+	sweet_mmio_enter("mdp_wr", sweet_mdp_window_pa + off);
+	__asm__ volatile ("dmb oshst" ::: "memory");
+	*r = v;
+	__asm__ volatile ("dsb osh" ::: "memory");
+	sweet_mmio_exit();
+}
+
+/* Page-flip state shared with the GPU driver's flips; sweet_flip_lock is made with the table's registration. */
+static IOLock *sweet_flip_lock;
+static bool sweet_flip_held;            /* 0948: the poke p mdp test/scale owns VIG0/VIG1 */
+static bool sweet_flip_on_dma;          /* DSP-07 A.1: the CTL0 panel fallback scans on DMA0 (VIG1 free) */
+static uint64_t sweet_flip_abs;         /* when the last flip was flushed, 0: nothing to wait for */
+
+static void
+sweet_flip_take(void)
+{
+	if (sweet_flip_lock != NULL) {
+		IOLockLock(sweet_flip_lock);
+	}
+}
+
+static void
+sweet_flip_give(void)
+{
+	if (sweet_flip_lock != NULL) {
+		IOLockUnlock(sweet_flip_lock);
+	}
+}
+
+/* 0948: under sweet_flip_lock, so a flip in progress finishes first */
+static void
+sweet_fb_mdp_hold(int on)
+{
+	sweet_flip_take();
+	sweet_flip_held = on != 0;
+	sweet_flip_give();
+}
+
+static void
+sweet_fb_panel_dma(int on)
+{
+	sweet_flip_take();
+	sweet_flip_on_dma = on != 0;
+	sweet_flip_abs = 0;
+	sweet_flip_give();
+}
+
+/* ABL scans out through VIG0 + VIG1 (540 columns each); after DSP-07 A.1 restore uses DMA0 Source Split. */
+static void
+sweet_fb_panel_stride(uint32_t stride)
+{
+	if (!nami_qcom_chip_is_sm7250()) {
+		return;         /* SYS-60: these are SM7250 display registers */
+	}
+	if (sweet_flip_on_dma) {
+		sweet_mdp_wr(MDP_DMA(0) + SSPP_YSTRIDE0, stride);
+		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_DMA0);
+	} else {
+		sweet_mdp_wr(MDP_VIG(0) + SSPP_YSTRIDE0, stride);
+		sweet_mdp_wr(MDP_VIG(1) + SSPP_YSTRIDE0, stride);
+		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_VIG01);
+	}
+	IOLog("SWEET FB: panel stride %u%s\n", stride, sweet_flip_on_dma ? " (dma0)" : "");
+}
+
+/* DSP-17: the panel goes back to the first buffer while blanked (before sweet_scan_leave restores DMA0). */
+static void
+sweet_fb_panel_reset_front(void)
+{
+	fbgpu_show_front(true);
+	sweet_flip_take();
+	sweet_flip_abs = 0;
+	sweet_flip_give();
+}
+
+/*
+ * nami_display_gpu_ops.flip: point the pipes at `to` and flush CTL0; with ABL's autorefresh the next frame start
+ * latches both pipes at once, so the panel never shows a half-drawn frame. The GPU driver holds its lock.
+ */
+static bool
+sweet_fb_flip(uint64_t from, uint64_t to)
+{
+	sweet_flip_take();
+	if (sweet_flip_held) {
+		sweet_flip_give();
+		return false;
+	}
+	if (sweet_flip_on_dma) {
+		sweet_mdp_wr(MDP_DMA(0) + SSPP_SRC0, (uint32_t)to);
+		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_DMA0);
+	} else {
+		for (uint32_t p = 0; p < 2; p++) {
+			uint32_t a = sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC0);
+			sweet_mdp_wr(MDP_VIG(p) + SSPP_SRC0, (uint32_t)(a - (uint32_t)from + (uint32_t)to));
+		}
+		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_VIG01);
+	}
+	sweet_flip_abs = mach_absolute_time();
+	sweet_flip_give();
+	return true;
+}
+
+/* nami_display_gpu_ops.flip_state: CTL0's flush bits read back clear, or two 60 Hz frames passed. */
+static int
+sweet_fb_flip_state(void)
+{
+	int st = NAMI_DISPLAY_FLIP_LATCHED;
+	sweet_flip_take();
+	uint32_t fbit = sweet_flip_on_dma ? MDP_FLUSH_DMA0 : MDP_FLUSH_VIG01;
+	if (sweet_flip_abs != 0 && (sweet_mdp_rd(MDP_CTL(0) + MDP_CTL_FLUSH) & fbit)) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(mach_absolute_time() - sweet_flip_abs, &ns);
+		if (ns <= 34000000ULL) {
+			st = NAMI_DISPLAY_FLIP_PENDING;
+		} else {
+			sweet_flip_abs = 0;
+			st = NAMI_DISPLAY_FLIP_LATE;
+		}
+	}
+	sweet_flip_give();
+	return st;
 }
 #define SSPP_FORMAT             0x030u  /* bit 8: alpha (SRCC3_EN) */
 /* 1111: UBWC fetch (upstream dpu_hw_sspp.c; MDSS offsets from 0x0ae00000 as every other here, msm_mdss.c) */
@@ -5689,12 +5881,12 @@ sweet_mdp_take(AppleCLCD *fb, const char *what)
 	if (sweet_mdp.panel_dma) {
 		/* DSP-07 A.1: panel fallback is already on DMA0 Source Split; never touch VIG0/VIG1 */
 		uint32_t a = sweet_mdp_rd(MDP_DMA(0) + SSPP_SRC0), out = sweet_mdp_rd(MDP_DMA(0) + SSPP_OUT_SIZE);
-		if (((a < splash_pa || a >= splash_pa + SWEET_SPLASH_LEN) && !sweet_gpu_is_fb_pa(a)) ||
+		if (((a < splash_pa || a >= splash_pa + SWEET_SPLASH_LEN) && !fbgpu_is_scanout_address(a)) ||
 		    (out & 0xffff) == 0 || (out >> 16) == 0 || sweet_mdp_rd(MDP_DMA(0) + SSPP_SRC_SIZE) == 0) {
 			IOLog("SWEET MDP: %s: dma0 (addr %x out %x) unexpected: left alone\n", what, a, out);
 			return false;
 		}
-		sweet_gpu_mdp_own(1);
+		sweet_fb_mdp_hold(1);
 		sweet_mdp_busy = true;
 		for (uint32_t i = 0; i < 50 && (sweet_mdp_rd(MDP_CTL(0) + MDP_CTL_FLUSH) & MDP_FLUSH_DMA0); i++) {
 			IOSleep(1);
@@ -5706,14 +5898,14 @@ sweet_mdp_take(AppleCLCD *fb, const char *what)
 	} else {
 		for (uint32_t p = 0; p < 2; p++) {
 			uint32_t a = sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC0), out = sweet_mdp_rd(MDP_VIG(p) + SSPP_OUT_SIZE);
-			if (((a < splash_pa || a >= splash_pa + SWEET_SPLASH_LEN) && !sweet_gpu_is_fb_pa(a)) || (out & 0xffff) == 0 || (out >> 16) == 0 ||
+			if (((a < splash_pa || a >= splash_pa + SWEET_SPLASH_LEN) && !fbgpu_is_scanout_address(a)) || (out & 0xffff) == 0 || (out >> 16) == 0 ||
 			    sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC_SIZE) == 0) {
 				IOLog("SWEET MDP: %s: vig%u (addr %x out %x) is not ABL's set-up: left alone\n", what, p, a, out);
 				return false;
 			}
 		}
 		sweet_ubwc_err_boot();          /* 1120: once, before any UBWC use */
-		sweet_gpu_mdp_own(1);
+		sweet_fb_mdp_hold(1);
 		sweet_mdp_busy = true;
 		for (uint32_t i = 0; i < 50 && (sweet_mdp_rd(MDP_CTL(0) + MDP_CTL_FLUSH) & MDP_FLUSH_VIG01); i++) {
 			IOSleep(1);     /* a flip flushed just before: let it latch */
@@ -5768,7 +5960,7 @@ sweet_mdp_take(AppleCLCD *fb, const char *what)
 		sweet_mdp_ds_mode = 0;
 		sweet_mdp_layers &= ~8u;
 		sweet_mdp_lm_half = 540;
-		sweet_gpu_mdp_own(0);
+		sweet_fb_mdp_hold(0);
 		sweet_mdp_busy = false;
 		return false;
 	}
@@ -5800,7 +5992,7 @@ sweet_mdp_restore_locked(AppleCLCD *fb, const char *why)
 		uint32_t db = MDP_DMA(0);
 		uint32_t src_sz = (dh << 16) | dw;
 		uint32_t stride = sweet_mdp.old[0][MR_YSTRIDE0] & 0xffffu;
-		uint32_t addr = sweet_gpu_scan_pa();
+		uint32_t addr = (uint32_t)fbgpu_front_address();
 		if (addr == 0) {
 			addr = sweet_mdp.old[0][MR_SRC0];
 		}
@@ -5861,7 +6053,7 @@ sweet_mdp_restore_locked(AppleCLCD *fb, const char *why)
 		sweet_mdp.cur_ctl_ext2[0] = 0;
 		sweet_mdp.cur_ctl_ext2[1] = 0;
 		sweet_mdp_flush("restore-dma0", MDP_FLUSH_DMA012 | MDP_FLUSH_LM01_CTL);
-		sweet_gpu_panel_dma(1);
+		sweet_fb_panel_dma(1);
 	} else {
 		sweet_m2scaler_hw_lock();       /* DSP-07 A.1: serialize VIG1 reclaim with AppleM2ScalerCSCDriver */
 		for (uint32_t p = 0; p < 2; p++) {
@@ -5924,7 +6116,7 @@ sweet_mdp_restore_locked(AppleCLCD *fb, const char *why)
 		}
 		sweet_mdp_ubwc_restore();       /* 1111: nothing unless a UBWC surface was scanned */
 		sweet_mdp.panel_dma = false;
-		sweet_gpu_panel_dma(0);
+		sweet_fb_panel_dma(0);
 		sweet_mdp_flush("restore", fmask);
 		sweet_m2scaler_hw_unlock();
 	}
@@ -5932,7 +6124,7 @@ sweet_mdp_restore_locked(AppleCLCD *fb, const char *why)
 	sweet_mdp.active = false;
 	sweet_mdp.scan = false;
 	sweet_mdp_busy = false;
-	sweet_gpu_mdp_own(0);
+	sweet_fb_mdp_hold(0);
 	IOLockLock(fb->fLock);
 	fb->fDirty = true;      /* the latest frame again at the next tick */
 	IOLockUnlock(fb->fLock);
@@ -6921,10 +7113,10 @@ sweet_mdp_wb_proof(void)
 	const size_t bufsz = 65536;
 	const size_t totalsz = bufsz * 2;
 	uint64_t poolPa = 0;
-	if (sweet_gpu_pool_alloc(totalsz, &poolPa) != 0 || poolPa < 0x80000000ULL || poolPa + totalsz > 0x100000000ULL) {
+	if (nami_gpu_pool_alloc(totalsz, &poolPa) != 0 || poolPa < 0x80000000ULL || poolPa + totalsz > 0x100000000ULL) {
 		IOLog("SWEET MDP WB: gpu pool alloc failed (pa=%#llx)\n", poolPa);
 		if (poolPa != 0) {
-			sweet_gpu_pool_free(poolPa, totalsz);
+			nami_gpu_pool_free(poolPa, totalsz);
 		}
 		return;
 	}
@@ -6933,7 +7125,7 @@ sweet_mdp_wb_proof(void)
 	if (map == NULL) {
 		IOLog("SWEET MDP WB: map failed (pa=%#llx)\n", poolPa);
 		OSSafeReleaseNULL(md);
-		sweet_gpu_pool_free(poolPa, totalsz);
+		nami_gpu_pool_free(poolPa, totalsz);
 		return;
 	}
 	uint32_t srcPa = (uint32_t)poolPa, dstPa = (uint32_t)(poolPa + bufsz);
@@ -6945,7 +7137,7 @@ sweet_mdp_wb_proof(void)
 		sweet_m2scaler_hw_unlock();
 		map->release();
 		md->release();
-		sweet_gpu_pool_free(poolPa, totalsz);
+		nami_gpu_pool_free(poolPa, totalsz);
 		IOLog("SWEET MDP WB: VIG1 is staged on CTL0, aborting\n");
 		return;
 	}
@@ -7068,7 +7260,7 @@ sweet_mdp_wb_proof(void)
 
 	map->release();
 	md->release();
-	sweet_gpu_pool_free(poolPa, totalsz);
+	nami_gpu_pool_free(poolPa, totalsz);
 }
 
 void
@@ -7954,7 +8146,7 @@ sweet_scan_word_locked(uint32_t v)
 {
 	if ((int32_t)(v - sweet_scan.word) > 0) {
 		sweet_scan.word = v;
-		sweet_gpu_scan_word(v);
+		fbgpu_frame_shown(v);
 	}
 }
 
@@ -8069,7 +8261,6 @@ sweet_scan_pop_locked(void)
 	sweet_scan_aux_clear(&sweet_scan.later[sweet_scan.laterN].aux);
 }
 
-extern "C" int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 
 #define SWEET_HW_CORNERS_CAP    (2u * 1024u * 1024u)    /* reusable 2 MB WC block below 4 GB for 2x(W x ext) strips */
 static struct {
@@ -8111,7 +8302,7 @@ sweet_hw_corners_build(AppleCLCD *fb, uint32_t fw, uint32_t fh)
 			return false;
 		}
 		uint64_t pa = 0;
-		if (sweet_gpu_pool_alloc(SWEET_HW_CORNERS_CAP, &pa) != 0 || pa < 0x80000000ULL ||
+		if (nami_gpu_pool_alloc(SWEET_HW_CORNERS_CAP, &pa) != 0 || pa < 0x80000000ULL ||
 		    pa + SWEET_HW_CORNERS_CAP > 0x100000000ULL) {
 			sweet_hw_corners.failed = true;
 			IOLog("SWEET SCANOUT: hw-corners pool alloc failed (pa %#llx)\n", pa);
@@ -9059,8 +9250,7 @@ sweet_scan_surf_busy_locked(uint32_t id)
  * flags its display submissions. A bare submission (bit 1 without bit 0) of the swapper is not gated: offscreen passes,
  * compute, pre-buffers. Counted in the 5 s gate line (flag display / bare / unflagged).
  */
-extern "C" bool sweet_scan_geom_active(void);
-bool
+static bool
 sweet_scan_geom_active(void)
 {
 	return sweet_scan.on && sweet_scan.geom;
@@ -9071,8 +9261,7 @@ sweet_scan_geom_active(void)
  * IOSurface currently held on-screen, flipping, or queued in multi-layer direct scanout.
  * Prevents GPU draws from overwriting a live detached scanout layer mid-frame (Photos flicker).
  */
-extern "C" void sweet_scan_wait_surfaces(const uint32_t *ids, const uint8_t *writes, uint32_t n);
-void
+static void
 sweet_scan_wait_surfaces(const uint32_t *ids, const uint8_t *writes, uint32_t n)
 {
 	AppleCLCD *fb = sweet_fb_instance;
@@ -9106,8 +9295,7 @@ sweet_scan_wait_surfaces(const uint32_t *ids, const uint8_t *writes, uint32_t n)
 	IOLockUnlock(fb->fLock);
 }
 
-extern "C" uint32_t sweet_scan_submit_gate(uint32_t gf);
-uint32_t
+static uint32_t
 sweet_scan_submit_gate(uint32_t gf)
 {
 	AppleCLCD *fb = sweet_fb_instance;
@@ -9449,8 +9637,7 @@ sweet_touch_trace_event(uint64_t irq, uint64_t hid)
 	sweet_tt_give();
 }
 
-extern "C" void sweet_touch_trace_submit(int pid, uint64_t now);
-void
+static void
 sweet_touch_trace_submit(int pid, uint64_t now)
 {
 	if (pid != sweet_scan.gatePid || pid == 0 || sweet_touch_trace == 0) {
@@ -9861,8 +10048,7 @@ sweet_pace_trace_touch(int finger, bool down, bool was, uint64_t now)
 }
 
 /* sweet_gpu_submit_v2: entry t0, after the scanout gate t1 */
-extern "C" void sweet_pace_trace_submit(int pid, uint32_t gf, uint64_t t0, uint64_t t1);
-void
+static void
 sweet_pace_trace_submit(int pid, uint32_t gf, uint64_t t0, uint64_t t1)
 {
 	if (pid != sweet_scan.gatePid || pid == 0 || !sweet_pt_take()) {
@@ -9897,7 +10083,7 @@ sweet_pt_swap(uint32_t id, uint64_t now, uint32_t fence, uint32_t ahead)
 	f->end = now;
 	f->fence = fence;
 	f->ahead = ahead | (sweet_pt.pSubN << 8);
-	if (fence == 0 || sweet_gpu_fence_done(fence)) {
+	if (fence == 0 || nami_gpu_fence_done(fence)) {
 		f->done = now;
 		sweet_pt.doneAtEnd++;
 	}
@@ -9915,7 +10101,7 @@ sweet_pt_poll(uint64_t now)
 	}
 	for (int i = 0; i < 8; i++) {
 		auto *f = &sweet_pt.f[i];
-		if (f->end != 0 && f->done == 0 && sweet_gpu_fence_done(f->fence)) {
+		if (f->end != 0 && f->done == 0 && nami_gpu_fence_done(f->fence)) {
 			f->done = now;
 		}
 	}
@@ -10431,7 +10617,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 	if (s == NULL) {
 		return false;
 	}
-	if (sweet_gpu_fence_wait_soft(sweet_scan.nextFence, 0) != 0) {
+	if (fbgpu_wait_fence_soft(sweet_scan.nextFence, 0) != 0) {
 		uint64_t ns;
 		absolutetime_to_nanoseconds(now - sweet_scan.nextAbs, &ns);
 		if (ns > 200 * NSEC_PER_MSEC) {
@@ -10813,8 +10999,7 @@ sweet_scan_thread(void *arg)
  * for 1 ms between looks at its next frame's fence, looks now (GPU done -> flip ~0.6 ms on average without it).
  * Interrupt context: only the wakeup (IOLockWakeup does not take the lock).
  */
-extern "C" void sweet_scan_gpu_kick(void);
-void
+static void
 sweet_scan_gpu_kick(void)
 {
 	AppleCLCD *fb = sweet_fb_instance;
@@ -11105,7 +11290,6 @@ sweet_wk_tick(AppleCLCD *fb, uint64_t now)
  *   p vsync [MASK [LEAD_US]] | p vsync refresh [NS]   0995: tick timer options, IOMFBDisplayRefresh (above)
  *   p vsync vrr N [STEP_NS]                         0998: IOMFBDisplayRefresh max = N periods, step (above)
  */
-extern "C" void sweet_gpu_stats_flush(void);     /* 0991 */
 extern "C" void sweet_prof_cmd(const char *s, const char *end);   /* 0991 */
 
 void
@@ -11227,11 +11411,11 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 				}
 				if (sweet_scan_live()) {
 					if (blanking) {
-						sweet_gpu_panel_reset_front();
+						sweet_fb_panel_reset_front();
 					}
 					sweet_scan_leave(this, "display off");
 				} else if (blanking) {
-					sweet_gpu_scanout_front();
+					fbgpu_show_front(false);
 				}
 			}
 			IOLog("SWEET FB: display %s (p disp set)\n", off ? "off" : "on");
@@ -11275,7 +11459,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 		}
 		sweet_scan.stWin = now;
 		IOLockUnlock(fLock);
-		sweet_gpu_stats_flush();
+		fbgpu_stats_publish();
 		IOLog("SWEET PHASE: %.*s\n", (int)(end - q > 60 ? 60 : end - q), q);
 		char mk[72];
 		snprintf(mk, sizeof(mk), "prof mark %.*s", (int)(end - q > 56 ? 56 : end - q), q);
@@ -11830,7 +12014,7 @@ AppleCLCD::presentCPU(const uint8_t *rec)
 	}
 	sweet_cpufreq_boost(2);         /* 0970: the copy on a boosted core (the gold idles at 650-900 MHz) */
 	uint64_t pa = 0;
-	if (sweet_gpu_cpu_target(&pa) == 1) {
+	if (fbgpu_cpu_target(&pa, fPhys) == 1) {
 		fPresentBusy = true;    /* the last flip has not latched: again soon */
 		s->release();
 		return true;
@@ -11854,10 +12038,10 @@ AppleCLCD::presentCPU(const uint8_t *rec)
 	}
 	IOLockUnlock(fLock);
 	if (fence == 0) {
-		fence = sweet_gpu_fence_submitted();
+		fence = fbgpu_last_fence(-1);
 	}
 	uint64_t w0 = mach_absolute_time();
-	bool late = sweet_gpu_fence_wait_soft(fence, 50) != 0;
+	bool late = fbgpu_wait_fence_soft(fence, 50) != 0;
 	uint64_t t0 = mach_absolute_time();
 	IOLockLock(fLock);
 	fStWaitAbs += t0 - w0;
@@ -11907,7 +12091,7 @@ AppleCLCD::presentCPU(const uint8_t *rec)
 	}
 	fCpuDst = 0;
 	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_gpu_cpu_flip();
+	fbgpu_cpu_show();
 	uint64_t t1 = mach_absolute_time();
 	IOLockLock(fLock);
 	fStCpuAbs += t1 - t0;
@@ -12309,7 +12493,7 @@ static int
 sweet_fb_map_md(uint64_t key, IOMemoryDescriptor *md, int *out_slot, bool *prepared_here)
 {
 	*prepared_here = false;
-	int slot = sweet_gpu_surface_slot(key);
+	int slot = fbgpu_surface_find(key);
 	if (slot >= 0) {
 		*out_slot = slot;
 		return 0;
@@ -12342,7 +12526,7 @@ sweet_fb_map_md(uint64_t key, IOMemoryDescriptor *md, int *out_slot, bool *prepa
 		}
 		pages[n++] = pa;
 	}
-	slot = ok ? sweet_gpu_map_surface(key, pages, n, PAGE_SIZE) : -1;
+	slot = ok ? fbgpu_surface_import(key, pages, n, PAGE_SIZE, sweet_present_layers ? NAMI_GPU_IMPORT_LAYERED : 0u) : -1;
 	IOFreeData(pages, bytes);
 	if (slot < 0) {
 		md->complete();
@@ -12418,8 +12602,8 @@ AppleCLCD::stageYuvLayer(uint32_t idx, NamiSurface *s, uint32_t sx, uint32_t sy,
 	}
 	if (fYuvStage[idx] == NULL || fYuvStageCap[idx] < need) {
 		if (fYuvStage[idx] != NULL) {
-			if (sweet_gpu_surface_slot(fYuvStageKey[idx]) >= 0) {
-				sweet_gpu_drop_surface(fYuvStageKey[idx]);
+			if (fbgpu_surface_find(fYuvStageKey[idx]) >= 0) {
+				fbgpu_surface_drop(fYuvStageKey[idx]);
 			}
 			if (fYuvStagePrep[idx]) {
 				fYuvStage[idx]->complete();
@@ -12552,19 +12736,22 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	}
 	if (!fGPU) {
 		IOLockLock(fLock);
-		sweet_gpu_panel_stride(SWEET_FB_GPU_ROWBYTES);
+		sweet_fb_panel_stride(SWEET_FB_GPU_ROWBYTES);
 		fRowBytes = SWEET_FB_GPU_ROWBYTES;
 		bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
 		fGPU = true;
 		IOLockUnlock(fLock);
 		IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);
 	}
-	uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
 	/* 0943 (sweetfbx & 2): no cache clean of a surface the CPU has not written (locked) since its last present */
 	uintptr_t clean = (sweet_fbx & SWEET_FBX_NOCLEAN) && !cpuWrote(s) ? 0 : nami_surface_kernel_address(s);
-	sweet_gpu_present_tag(fPresentingAbs);	/* 0946: SwapEnd -> landed */
-	int rc = sweet_gpu_present(slot, clean, s->offset, s->width, s->height, s->bytesPerRow,
-	    fRowBytes, fCornerRadius, &dx, &dy, &dw, &dh);
+	const struct nami_gpu_frame frame = {
+		.surface = slot, .kva = clean, .offset = (uint32_t)s->offset, .width = s->width, .height = s->height,
+		.pitch = s->bytesPerRow, .panel_pitch = fRowBytes, .corner_radius = fCornerRadius,
+		.swap_abs = fPresentingAbs,     /* 0946: SwapEnd -> landed */
+	};
+	struct nami_gpu_rect placed = {};
+	int rc = fbgpu_present(&frame, &placed);
 	s->release();
 	if (rc == 1) {
 		fPresentBusy = true;	/* 0158: the GPU still has the present before last: next tick */
@@ -12573,10 +12760,10 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	if (rc) {
 		return gpu_fallback(7, "GPU blit failed");
 	}
-	sweet_display_fit_x = (int)dx;
-	sweet_display_fit_y = (int)dy;
-	sweet_display_fit_w = (int)dw;
-	sweet_display_fit_h = (int)dh;
+	sweet_display_fit_x = (int)placed.x;
+	sweet_display_fit_y = (int)placed.y;
+	sweet_display_fit_w = (int)placed.width;
+	sweet_display_fit_h = (int)placed.height;
 	return true;
 }
 
@@ -12589,7 +12776,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 bool
 AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 {
-	struct sweet_gpu_layer ly[SWEET_FB_LAYERS];
+	struct nami_gpu_layer ly[SWEET_FB_LAYERS];
 	NamiSurface *held[SWEET_FB_LAYERS];
 	uint32_t held_id[SWEET_FB_LAYERS];
 	IOBufferMemoryDescriptor *stage_md[SWEET_FB_LAYERS];
@@ -12615,7 +12802,7 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 		}
 		bool isYuv = ((sweet_is_yuv420_fmt(s->pixelFormat) && s->planeCount >= 2) ||
 		    sweet_is_w30r_fmt(s->pixelFormat)) && s->ubwcLive == 0;
-		if (isYuv && sweet_gpu_present_busy()) {
+		if (isYuv && fbgpu_busy()) {
 			/* DSP-07 B.2: wait for prior GPU present before overwriting fYuvStage */
 			s->release();
 			for (uint32_t i = 0; i < nl; i++) {
@@ -12627,7 +12814,7 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 		held[nl] = s;
 		held_id[nl] = id;
 		uint32_t cur = nl;
-		struct sweet_gpu_layer *g = &ly[nl++];
+		struct nami_gpu_layer *g = &ly[nl++];
 		bzero(g, sizeof(*g));
 		if (!isYuv && (s->pixelFormat != SWEET_FB_FORMAT_BGRA || s->elementWidth != 1 || s->elementHeight != 1 ||
 		    (s->bytesPerRow & 63) || s->width == 0 || s->height == 0 ||
@@ -12699,8 +12886,8 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 				break;
 			}
 			g->offset = 0;
-			g->w = stW;
-			g->h = stH;
+			g->width = stW;
+			g->height = stH;
 			g->pitch = stPitch;
 			g->sx = 0;
 			g->sy = 0;
@@ -12716,8 +12903,8 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 			continue;
 		}
 		g->offset = s->offset;
-		g->w = s->width;
-		g->h = s->height;
+		g->width = s->width;
+		g->height = s->height;
 		g->pitch = s->bytesPerRow;
 		if (s->ubwcLive) {
 			if (s->ubwcDataPitch == 0 || (s->ubwcDataPitch & 63) ||
@@ -12727,11 +12914,11 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 				what = "layers: UBWC geometry";
 				break;
 			}
-			g->ubwc = 1;
-			g->ubwc_meta = s->ubwcMeta;
-			g->ubwc_meta_pitch = s->ubwcMetaPitch;
-			g->ubwc_data = s->ubwcData;
-			g->ubwc_data_pitch = s->ubwcDataPitch;
+			g->compressed = 1;
+			g->meta_offset = s->ubwcMeta;
+			g->meta_pitch = s->ubwcMetaPitch;
+			g->data_offset = s->ubwcData;
+			g->data_pitch = s->ubwcDataPitch;
 			g->kva = 0;
 		} else {
 			g->kva = (sweet_fbx & SWEET_FBX_NOCLEAN) && !cpuWrote(s) ? 0 : nami_surface_kernel_address(s);
@@ -12759,12 +12946,12 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 			what = (mrc == 1) ? "layers: prepare() failed" : "layers: GPU mapping failed";
 			break;
 		}
-		ly[i].slot = slot;
+		ly[i].surface = slot;
 	}
 	/* 1262: every layer's slot is looked up again just before the composite: a later layer's mapping may not evict
 	 * an earlier one's (LRU), checked here rather than assumed */
 	for (uint32_t i = 0; why == 0 && i < nl; i++) {
-		if (sweet_gpu_surface_slot(keys[i]) != ly[i].slot) {
+		if (fbgpu_surface_find(keys[i]) != ly[i].surface) {
 			why = 15;
 			what = "layers: a surface's GPU slot was reused within the frame";
 		}
@@ -12773,15 +12960,20 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 	if (why == 0) {
 		if (!fGPU) {
 			IOLockLock(fLock);
-			sweet_gpu_panel_stride(SWEET_FB_GPU_ROWBYTES);
+			sweet_fb_panel_stride(SWEET_FB_GPU_ROWBYTES);
 			fRowBytes = SWEET_FB_GPU_ROWBYTES;
 			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
 			fGPU = true;
 			IOLockUnlock(fLock);
 			IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);
 		}
-		sweet_gpu_present_tag(fPresentingAbs);
-		rc = sweet_gpu_present_layers(ly, nl, fRowBytes, fCornerRadius);
+		const struct nami_gpu_composite comp = {
+			.layers = ly, .nlayers = nl, .panel_pitch = fRowBytes, .corner_radius = fCornerRadius,
+			.flags = ((sweet_present_layers & SWEET_LAYERS_PREMUL) ? NAMI_GPU_COMPOSITE_PREMUL : 0u) |
+			    ((sweet_present_layers & SWEET_LAYERS_TRIBUF) ? NAMI_GPU_COMPOSITE_TRIPLE : 0u),
+			.swap_abs = fPresentingAbs,
+		};
+		rc = fbgpu_composite(&comp);
 		if (rc < 0) {
 			why = 17;
 			what = "layers: the GPU composite refused (no flip, layer 0 not the whole panel, or a bad rectangle)";
@@ -12789,7 +12981,7 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 	}
 	for (uint32_t i = 0; i < nl; i++) {
 		if (why != 0 && prep_here[i]) {
-			sweet_gpu_drop_surface(keys[i]);
+			fbgpu_surface_drop(keys[i]);
 			if (stage_md[i] != NULL) {
 				stage_md[i]->complete();
 				fYuvStagePrep[i] = false;
@@ -12901,7 +13093,7 @@ AppleCLCD::presentInner(const uint8_t *rec)
 	 * (CPU copy, GPU blit, crop copy) and would put its compressed bytes on the panel. Such a frame is not presented
 	 * (the last one stays); the direct path shows the next.
 	 */
-	if (!fHasQcomDpu || !sweet_gpu_ready()) {
+	if (!fHasQcomDpu || !fbgpu_ready()) {
 		for (uint32_t l = 0; nami_surface_scan_mod_boot() != 0 && mask != 0 && l < SWEET_FB_LAYERS; l++) {
 			uint32_t id = (mask & (1u << l)) ? get32(rec, 0x54 + 4 * l) : 0;
 			NamiSurface *u = id != 0 ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
@@ -12959,7 +13151,7 @@ AppleCLCD::presentInner(const uint8_t *rec)
 	if (fHasQcomDpu && (sweet_fbx & SWEET_FBX_CPUPRESENT) && presentCPU(rec)) {
 		return;         /* 0946 */
 	}
-	if (fHasQcomDpu && sweet_gpu_ready() && presentGPU(rec)) {
+	if (fHasQcomDpu && fbgpu_ready() && presentGPU(rec)) {
 		return;
 	}
 	if (fGPU || fCpuXKey) {
@@ -12972,7 +13164,7 @@ AppleCLCD::presentInner(const uint8_t *rec)
 		fPresentOut = SWEET_PO_NOTFIT;
 		return;
 	}
-	sweet_gpu_scanout_front();	/* 0905: the CPU copy below draws into the first panel buffer */
+	fbgpu_show_front(false);	/* 0905: the CPU copy below draws into the first panel buffer */
 	if (sweet_display_fit_w) {
 		sweet_display_fit_w = 0;        /* touch back to the crop mapping */
 		sweet_display_fit_x = sweet_display_fit_y = sweet_display_fit_h = 0;
@@ -13397,11 +13589,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 							bzero((void *)fFB->fPixels, (size_t)fFB->fRowBytes * fFB->fHeight);
 							__asm__ volatile("dsb sy" ::: "memory");
 						}
-						sweet_gpu_panel_reset_front();
+						sweet_fb_panel_reset_front();
 					}
 					sweet_scan_leave(fFB, "display off");
 				} else if (blanking) {
-					sweet_gpu_scanout_front();
+					fbgpu_show_front(false);
 					if (fFB->fPixels != 0) {
 						bzero((void *)fFB->fPixels, (size_t)fFB->fRowBytes * fFB->fHeight);
 						__asm__ volatile("dsb sy" ::: "memory");
@@ -13568,10 +13760,28 @@ static const struct nami_display_ops sweet_fb_display_ops = {
 	.touch_trace_event = sweet_touch_trace_event,
 };
 
+/* what this driver does for the GPU driver; flip stays NULL on a display whose registers it does not know */
+static struct nami_display_gpu_ops sweet_fb_gpu_ops = {
+	NAMI_OPS_INIT(NAMI_DISPLAY_GPU_OPS_ABI_VERSION, struct nami_display_gpu_ops),
+	.submit_gate        = sweet_scan_submit_gate,
+	.direct_scanout     = sweet_scan_geom_active,
+	.surfaces_wait      = sweet_scan_wait_surfaces,
+	.gpu_progress       = sweet_scan_gpu_kick,
+	.touch_trace_submit = sweet_touch_trace_submit,
+	.pace_trace_submit  = sweet_pace_trace_submit,
+	.swap_trace         = sweet_swaptrace,
+};
+
 static void
 sweet_fb_register_hooks(void)
 {
 	nami_display_register(&sweet_fb_display_ops);
+	sweet_flip_lock = IOLockAlloc();
+	if (nami_qcom_chip_is_sm7250() && sweet_flip_lock != NULL && sweet_mdp_reg(0) != NULL) {
+		sweet_fb_gpu_ops.flip       = sweet_fb_flip;
+		sweet_fb_gpu_ops.flip_state = sweet_fb_flip_state;
+	}
+	nami_display_gpu_register(&sweet_fb_gpu_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_p_fallback(sweet_fb_cmd);
 #endif

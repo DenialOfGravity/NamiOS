@@ -65,16 +65,10 @@ void sweet_gpu_init(void);
 #include "nami_kpi.h"
 #define GPU_TRAIL_SIZE	0x10000u
 bool sweet_gpu_ready(void);
-int sweet_gpu_surface_slot(uint64_t key);
-int sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size);
-void sweet_gpu_drop_surface(uint64_t key);
-int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
-	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
-	uint32_t *out_dw, uint32_t *out_dh);
-void sweet_gpu_panel_stride(uint32_t stride);
 
 /* Panel mapping for touch (SweetHID.cpp): zero extents = CPU crop, otherwise the GPU's fitted rectangle. */
 #include "nami_display.h"
+#include "nami_gpu.h"
 
 struct a6_gpu sweet_gpu_dev;
 #define gpu sweet_gpu_dev
@@ -489,7 +483,6 @@ sweet_gpu_bus_pm_tick(void)
  * idles until the GPU interrupt inside a wait).
  */
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
-extern void sweet_scan_gpu_kick(void);          /* SweetFramebuffer.cpp: the scanout thread looks now */
 /* Uses nami_surface_gpu_kick() from core/nami_surface.h (SYS-43). */
 /*
  * 1040: on by default on redfin (validated on r64u with p gpuirq 1: backboardd wakeups ~5000/s -> ~200/s, 23k IRQs,
@@ -539,7 +532,10 @@ gpu_irq(__unused void *arg)
 	}
 	SWEET_TRACE(SWT_GPU_IRQ, st, a6_fence_read(&gpu), 0, 0);
 	thread_wakeup((event_t)&gpu_irq_chan);
-	sweet_scan_gpu_kick();
+	const struct nami_display_gpu_ops *disp = nami_display_gpu();
+	if (disp != NULL && disp->gpu_progress != NULL) {
+		disp->gpu_progress();   /* the display's scanout thread looks now */
+	}
 	nami_surface_gpu_kick();
 }
 
@@ -1586,8 +1582,7 @@ gpu_stats_locked(void)
 }
 
 /* 0991: p phase (SweetFramebuffer.cpp): the GPU stats line for the phase that ends; the window restarts now */
-void sweet_gpu_stats_flush(void);
-void
+static void
 sweet_gpu_stats_flush(void)
 {
 	if (!gpu_ready) {
@@ -1828,42 +1823,6 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, tlb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 
 /* ---- the panel ---- */
 
-static uint64_t
-gpu_mdp_base(void)
-{
-	static uint64_t pa;
-	if (pa == 0) {
-		(void)nami_soc_pa(NAMI_PA_MDSS, &pa);
-	}
-	return pa;
-}
-#define MDP             gpu_mdp_base()
-#define SSPP_VIG(n)     (MDP + 0x5000 + 0x2000ULL * (n))
-#define SSPP_DMA0       (MDP + 0x25000ULL)
-#define SSPP_YSTRIDE0   0x24
-#define CTL0_FLUSH      (MDP + 0x2000 + 0x18)
-#define CTL0_FLUSH_DMA0 (1u << 11)
-
-static int panel_on_dma;                /* DSP-07 A.1: 1 when CTL0 panel fallback scans on DMA0 (VIG1 permanently free) */
-
-/* ABL scans out through VIG0 + VIG1 (540 columns each); after DSP-07 A.1 restore uses DMA0 Source Split. */
-void
-sweet_gpu_panel_stride(uint32_t stride)
-{
-	if (!nami_qcom_chip_is_sm7250()) {
-		return;         /* SYS-60: these are SM7250 display registers */
-	}
-	if (panel_on_dma) {
-		a6_wr(SSPP_DMA0 + SSPP_YSTRIDE0, stride);
-		a6_wr(CTL0_FLUSH, CTL0_FLUSH_DMA0);
-	} else {
-		a6_wr(SSPP_VIG(0) + SSPP_YSTRIDE0, stride);
-		a6_wr(SSPP_VIG(1) + SSPP_YSTRIDE0, stride);
-		a6_wr(CTL0_FLUSH, 0x3);
-	}
-	a6_log("panel stride %u%s\n", stride, panel_on_dma ? " (dma0)" : "");
-}
-
 /*
  * 0905: double-buffered GPU present (boot-arg sweetfbflip=1; ios-sailfish 0164 does this on the Pixel 1).
  * The GPU blits each frame into the buffer the panel is not scanning (A6_FB_PA or A6_FB_PA + A6_FB_BUF_OFF);
@@ -1873,24 +1832,19 @@ sweet_gpu_panel_stride(uint32_t stride)
  * VIG flush bits read back clear, or two 60 Hz frames passed) nothing is written into the old buffer:
  * the present reports "busy" and the framebuffer retries on its next tick.
  */
-#define SSPP_SRC0_ADDR  0x14
 static int fb_flip = -1;                /* boot-arg sweetfbflip */
 static uint32_t scan_buf;               /* 0 = A6_FB_PA (ABL's), 1 = the second buffer */
 static uint32_t back_fence;             /* latest present queued into the back buffer, 0 = none */
-static uint64_t flip_abs;               /* when the last flip was flushed */
 static uint64_t stat_flips;
 static uint32_t stat_flip_late;         /* flips taken as latched by time, not by CTL0's flush bits */
-static int mdp_owned;                   /* 0948: the poke p mdp test/scale owns VIG0/VIG1 (sweet_gpu_mdp_own) */
 /*
- * 1263: a third panel buffer for 1262's composites (kern.sweet_present_layers bit 2, 0x4). With two buffers a composite
+ * 1263: a third panel buffer for 1262's composites (nami.display.present_layers bit 2, 0x4). With two buffers a composite
  * waits until the last flip has latched (the old front buffer may still be scanned), i.e. up to a panel frame after
  * the previous composite landed; with three it draws into the one that is neither on screen nor the old front, and
  * only the flip waits. Buffer 2 is 10 MB from the GPU pool below 4 GB (the MDP reads it untranslated, as the scanout
  * slots), mapped for the GPU above the two splash buffers; taken the first time the bit is seen, kept for the boot.
  * Only composites (which cover the whole panel) draw into it. Without the bit: exactly the two-buffer rules.
  */
-extern uint32_t sweet_present_layers;
-#define SWEET_LAYERS_TRIBUF     0x4
 #define BUF_GVA(b)              (A6_GVA_FB + (uint64_t)(b) * A6_FB_BUF_OFF)
 static uint32_t prev_buf;               /* the buffer scanned before the last flip: busy until that flip latched */
 static int back_buf = -1;               /* the buffer back_fence's frame is in (-1: none queued) */
@@ -1908,8 +1862,7 @@ buf_pa(uint32_t b)
 	return b < 2 ? A6_FB_PA + b * A6_FB_BUF_OFF : fb3_pa;
 }
 
-bool sweet_gpu_is_fb_pa(uint64_t pa);
-bool
+static bool
 sweet_gpu_is_fb_pa(uint64_t pa)
 {
 	if (fb3_pa != 0 && pa >= fb3_pa && pa < fb3_pa + A6_FB_BUF_OFF) {
@@ -1958,12 +1911,15 @@ static bool
 fb_flip_on(void)
 {
 	if (fb_flip < 0) {
+		const struct nami_display_gpu_ops *disp = nami_display_gpu();
+		if (disp == NULL) {
+			return false;   /* no display driver yet: ask again */
+		}
 		int on = 0;
 		PE_parse_boot_argn("sweetfbflip", &on, sizeof(on));
-		/* SYS-60: a flip writes SM7250 display registers */
-		fb_flip = on && A6_FB_BUF_OFF != 0 && nami_qcom_chip_is_sm7250();
+		fb_flip = on && A6_FB_BUF_OFF != 0 && disp->flip != NULL;
 		if (on) {
-			a6_log("present: double-buffered (%s)\n", fb_flip ? "on" : "no second buffer, or not an SM7250");
+			a6_log("present: double-buffered (%s)\n", fb_flip ? "on" : "no second buffer, or the display cannot flip");
 		}
 	}
 	return fb_flip > 0;
@@ -1972,43 +1928,30 @@ fb_flip_on(void)
 static bool
 flip_latched_locked(void)
 {
-	uint32_t fbit = panel_on_dma ? CTL0_FLUSH_DMA0 : 0x3u;
-	if (!flip_abs || !(a6_rd(CTL0_FLUSH) & fbit)) {
+	const struct nami_display_gpu_ops *disp = nami_display_gpu();
+	if (disp == NULL || disp->flip_state == NULL) {
 		return true;
 	}
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time() - flip_abs, &ns);
-	if (ns <= 34000000ULL) {
-		return false;
+	int st = disp->flip_state();
+	if (st == NAMI_DISPLAY_FLIP_LATE) {
+		stat_flip_late++;
 	}
-	stat_flip_late++;
-	flip_abs = 0;
-	return true;
+	return st != NAMI_DISPLAY_FLIP_PENDING;
 }
 
 static void
 flip_to_locked(uint32_t buf)
 {
-	if (mdp_owned) {
-		return;         /* 0948: the pipes show a test pattern; p mdp restore puts this buffer back */
+	const struct nami_display_gpu_ops *disp = nami_display_gpu();
+	/* 1263: buffer 2 too. false: the display holds the pipes (0948); p mdp restore puts this buffer back */
+	uint64_t to = buf_pa(buf);
+	if (disp == NULL || disp->flip == NULL || !disp->flip(buf_pa(scan_buf), to)) {
+		return;
 	}
-	uint64_t from = buf_pa(scan_buf), to = buf_pa(buf);    /* 1263: buffer 2 too */
-	if (panel_on_dma) {
-		a6_wr(SSPP_DMA0 + SSPP_SRC0_ADDR, (uint32_t)to);
-		a6_wr(CTL0_FLUSH, CTL0_FLUSH_DMA0);
-	} else {
-		for (uint32_t p = 0; p < 2; p++) {
-			uint32_t a = a6_rd(SSPP_VIG(p) + SSPP_SRC0_ADDR);
-			a6_wr(SSPP_VIG(p) + SSPP_SRC0_ADDR, (uint32_t)(a - (uint32_t)from + (uint32_t)to));
-		}
-		a6_wr(CTL0_FLUSH, 0x3);
-	}
-	flip_abs = mach_absolute_time();
 	prev_buf = scan_buf;    /* 1263 */
 	scan_buf = buf;
 	if (stat_flips++ < 3) {
-		a6_log("present: flip %llu to 0x%llx (vig0 %x vig1 %x)\n", stat_flips, to,
-		    a6_rd(SSPP_VIG(0) + SSPP_SRC0_ADDR), a6_rd(SSPP_VIG(1) + SSPP_SRC0_ADDR));
+		a6_log("present: flip %llu to 0x%llx\n", stat_flips, to);
 	}
 }
 
@@ -2027,16 +1970,16 @@ flip_poll_locked(void)
  * 1263: the buffer a present draws into, -1 = none free (busy: the next tick). A frame already queued for the flip:
  * its buffer again (the GPU draws in order; the flip waits for the newest fence). Else a buffer that is not on screen
  * and, while the last flip has not latched, not the old front either. Two buffers: the one not on screen once the
- * last flip latched (as 0905). Three (composite and kern.sweet_present_layers 0x4): also while it has not.
+ * last flip latched (as 0905). Three (NAMI_GPU_COMPOSITE_TRIPLE): also while it has not.
  */
 static int
-back_target_locked(bool composite)
+back_target_locked(bool third)
 {
 	if (back_fence) {
 		return back_buf >= 0 ? back_buf : (int)(scan_buf ^ 1);
 	}
 	bool latched = flip_latched_locked();
-	uint32_t nb = composite && (sweet_present_layers & SWEET_LAYERS_TRIBUF) && fb3_ready_locked() ? 3 : 2;
+	uint32_t nb = third && fb3_ready_locked() ? 3 : 2;
 	for (uint32_t b = 0; b < nb; b++) {
 		if (b != scan_buf && (latched || b != prev_buf)) {
 			return (int)b;
@@ -2046,8 +1989,7 @@ back_target_locked(bool composite)
 }
 
 /* From the framebuffer's vsync tick: a finished frame waiting in the back buffer goes on screen. */
-void sweet_gpu_flip_poll(void);
-void
+static void
 sweet_gpu_flip_poll(void)
 {
 	if (!gpu_ready || fb_flip <= 0 || !back_fence) {
@@ -2060,8 +2002,7 @@ sweet_gpu_flip_poll(void)
 }
 
 /* Before the CPU draws into A6_FB_PA again (framebuffer fallback): scan that buffer out. */
-void sweet_gpu_scanout_front(void);
-void
+static void
 sweet_gpu_scanout_front(void)
 {
 	if (!gpu_ready || fb_flip <= 0 || (scan_buf == 0 && !back_fence)) {
@@ -2078,8 +2019,7 @@ sweet_gpu_scanout_front(void)
 }
 
 /* DSP-17: reset panel buffer selection to buffer 0 while blanked (before sweet_scan_leave restores DMA0). */
-void sweet_gpu_panel_reset_front(void);
-void
+static void
 sweet_gpu_panel_reset_front(void)
 {
 	lck_mtx_lock(&sweet_gpu_lock);
@@ -2087,12 +2027,20 @@ sweet_gpu_panel_reset_front(void)
 	back_buf = -1;
 	prev_buf = 0;
 	scan_buf = 0;
-	flip_abs = 0;
 	lck_mtx_unlock(&sweet_gpu_lock);
 }
 
-uint64_t sweet_gpu_flip_count(void);
-uint64_t
+static void
+show_front(bool blanked)
+{
+	if (blanked) {
+		sweet_gpu_panel_reset_front();
+	} else {
+		sweet_gpu_scanout_front();
+	}
+}
+
+static uint64_t
 sweet_gpu_flip_count(void)
 {
 	return __atomic_load_n(&stat_flips, __ATOMIC_RELAXED);
@@ -2103,8 +2051,7 @@ sweet_gpu_flip_count(void)
  * (physical address): with sweetfbflip=1 the one not on screen, once the last flip has latched (1: busy, try
  * again), else the scanned one; sweet_gpu_cpu_flip() then shows it at the next frame start.
  */
-int sweet_gpu_cpu_target(uint64_t *pa);
-int
+static int
 sweet_gpu_cpu_target(uint64_t *pa)
 {
 	*pa = A6_FB_PA;
@@ -2124,8 +2071,7 @@ sweet_gpu_cpu_target(uint64_t *pa)
 	return 0;
 }
 
-void sweet_gpu_cpu_flip(void);
-void
+static void
 sweet_gpu_cpu_flip(void)
 {
 	if (fb_flip <= 0) {
@@ -2136,59 +2082,10 @@ sweet_gpu_cpu_flip(void)
 	lck_mtx_unlock(&sweet_gpu_lock);
 }
 
-/*
- * 0943: display engine registers for the framebuffer (SweetFramebuffer.cpp: p fc, p hz, the tear-check
- * phase). Only inside the MDP's 2 MB device window, which the panel code above already maps (gpu_io);
- * nothing past it is ever read. INTF1 and its tear check run since ABL (autorefresh), so they are clocked.
- */
-#define MDP_WINDOW      0x200000u
-uint32_t sweet_mdp_rd(uint32_t off);
-void sweet_mdp_wr(uint32_t off, uint32_t v);
-uint32_t
-sweet_mdp_rd(uint32_t off)
+static uint64_t
+sweet_gpu_front_address(void)
 {
-	if (off >= MDP_WINDOW || (off & 3) || !nami_qcom_chip_is_sm7250()) {
-		return 0;
-	}
-	return a6_rd(MDP + off);
-}
-
-void
-sweet_mdp_wr(uint32_t off, uint32_t v)
-{
-	if (off < MDP_WINDOW && !(off & 3) && nami_qcom_chip_is_sm7250()) {
-		a6_wr(MDP + off, v);
-	}
-}
-
-/*
- * 0948: the poke p mdp test/scale (SweetFramebuffer.cpp) takes VIG0/VIG1 over: no flip touches them until it gives
- * them back. Under sweet_gpu_lock, so a flip in progress finishes first.
- */
-void sweet_gpu_panel_dma(int on);
-void
-sweet_gpu_panel_dma(int on)
-{
-	lck_mtx_lock(&sweet_gpu_lock);
-	panel_on_dma = on ? 1 : 0;
-	flip_abs = 0;
-	lck_mtx_unlock(&sweet_gpu_lock);
-}
-
-uint32_t sweet_gpu_scan_pa(void);
-uint32_t
-sweet_gpu_scan_pa(void)
-{
-	return (uint32_t)buf_pa(scan_buf);
-}
-
-void sweet_gpu_mdp_own(int on);
-void
-sweet_gpu_mdp_own(int on)
-{
-	lck_mtx_lock(&sweet_gpu_lock);
-	mdp_owned = on;
-	lck_mtx_unlock(&sweet_gpu_lock);
+	return buf_pa(scan_buf);
 }
 
 /* ---- surfaces ---- */
@@ -2196,12 +2093,9 @@ sweet_gpu_mdp_own(int on)
 
 static int present_wait_locked(uint32_t k, const char *why);
 
-/* 1262: 8 surface slots; with kern.sweet_present_layers 0 only the first 4 are used (as before), with 1 all 8 (two
- * composited rings of 3 surfaces each would otherwise remap every frame) */
+/* 1262: 8 surface slots; a caller that cycles one layer uses only the first 4 (as before), NAMI_GPU_IMPORT_LAYERED all 8
+ * (two composited rings of 3 surfaces each would otherwise remap every frame) */
 #define SLOTS           8
-extern uint32_t sweet_present_layers;
-#define SLOTS_LIVE      (sweet_present_layers ? SLOTS : 4)
-#define SWEET_LAYERS_PREMUL     0x2     /* 1263: kern.sweet_present_layers bit 1: blend premultiplied (CA's surfaces) */
 #define SLOT_IOVA(n)    (0x100000000ULL + 0x1000000ULL * (n))
 #define SLOT_MAX        0x1000000ULL
 #define SLOT_PAGES      1024
@@ -2214,7 +2108,7 @@ static struct {
 } slot[SLOTS];
 static uint64_t slot_clock;
 
-int
+static int
 sweet_gpu_surface_slot(uint64_t key)
 {
 	for (int i = 0; i < SLOTS; i++) {
@@ -2226,14 +2120,15 @@ sweet_gpu_surface_slot(uint64_t key)
 	return -1;
 }
 
-int
-sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size)
+static int
+sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size, uint32_t flags)
 {
 	if (!gpu_ready || npages > SLOT_PAGES || (uint64_t)npages * page_size > SLOT_MAX) {
 		return -1;
 	}
 	int s = 0;
-	for (int i = 1; i < SLOTS_LIVE; i++) {
+	int live = (flags & NAMI_GPU_IMPORT_LAYERED) ? SLOTS : 4;
+	for (int i = 1; i < live; i++) {
 		if (slot[i].used < slot[s].used) {
 			s = i;
 		}
@@ -2257,11 +2152,11 @@ sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint
 	return s;
 }
 
-void
+static void
 sweet_gpu_drop_surface(uint64_t key)
 {
 	lck_mtx_lock(&sweet_gpu_lock);
-	for (int i = 0; i < SLOTS_LIVE; i++) {
+	for (int i = 0; i < SLOTS; i++) {
 		if (slot[i].key == key) {
 			slot[i].npages = 0;
 			slot[i].key = 0;
@@ -2278,7 +2173,7 @@ static uint32_t present_fence[2];      /* of the present last queued from each I
 static uint32_t present_next;
 static uint32_t stat_busy;	/* 0158: presents put off a tick (slot still queued) */
 /*
- * 1263: composite statistics (kern.sweet_present_layers): which present each IB slot holds (1 = a composite), and per
+ * 1263: composite statistics (nami.display.present_layers): which present each IB slot holds (1 = a composite), and per
  * 5 s window the composites landed, their GPU time (a6_submit_time: the IB's own run, not the wait behind CA's render
  * work), queue->fence time, and the composites put off because the last flip had not latched or the IB slot was busy.
  */
@@ -2335,8 +2230,7 @@ present_landed_locked(uint64_t now)
 }
 
 /* True while a present's blit is still out. Never blocks. */
-bool sweet_gpu_present_poll(void);
-bool
+static bool
 sweet_gpu_present_poll(void)
 {
 	if (!gpu_ready || !(present_queued_abs[0] | present_queued_abs[1])) {
@@ -2350,16 +2244,14 @@ sweet_gpu_present_poll(void)
 }
 
 /* 1310: a frame still on its way to the panel (back buffer waiting for its fence, or a present not landed)? No lock. */
-bool sweet_gpu_present_busy(void);
-bool
+static bool
 sweet_gpu_present_busy(void)
 {
 	return gpu_ready && ((fb_flip > 0 && back_fence != 0) || (present_queued_abs[0] | present_queued_abs[1]) != 0);
 }
 
 /* Sum (absolute time) and count of blit->fence latencies since the last call (0 when the GPU lock is busy). */
-void sweet_gpu_present_landed(uint64_t *sum_abs, uint64_t *n);
-void
+static void
 sweet_gpu_present_landed(uint64_t *sum_abs, uint64_t *n)
 {
 	*sum_abs = *n = 0;
@@ -2376,15 +2268,13 @@ sweet_gpu_present_landed(uint64_t *sum_abs, uint64_t *n)
  * drawn it: the GPU blit sits behind that work on the ring by itself, a CPU copy does not. The last fence
  * submitted (at SwapEnd), and a wait for it that sleeps in 100 us steps.
  */
-uint32_t sweet_gpu_fence_submitted(void);
-uint32_t
+static uint32_t
 sweet_gpu_fence_submitted(void)
 {
 	return gpu_ready ? gpu.rb[0].fence : 0;
 }
 
-int sweet_gpu_fence_wait_soft(uint32_t fence, unsigned ms);
-int
+static int
 sweet_gpu_fence_wait_soft(uint32_t fence, unsigned ms)
 {
 	if (!gpu_ready || fence == 0) {
@@ -2412,17 +2302,8 @@ sweet_gpu_fence_wait_soft(uint32_t fence, unsigned ms)
 	return 0;
 }
 
-/* 0946: the next present's SwapEnd time (from the framebuffer, before sweet_gpu_present). */
-void sweet_gpu_present_tag(uint64_t swap_abs);
-void
-sweet_gpu_present_tag(uint64_t swap_abs)
-{
-	present_tag = swap_abs;
-}
-
 /* 0946: sum and count of SwapEnd -> blit landed since the last call (0 when the GPU lock is busy). */
-void sweet_gpu_present_visible(uint64_t *sum_abs, uint64_t *n);
-void
+static void
 sweet_gpu_present_visible(uint64_t *sum_abs, uint64_t *n)
 {
 	*sum_abs = *n = 0;
@@ -2474,7 +2355,7 @@ display_mask_build(uint32_t r, uint32_t ext)
 }
 
 /*
- * 1262: the end of a present, shared by sweet_gpu_present and sweet_gpu_present_layers: with the GPU lock held, puts
+ * 1262: the end of a present, shared by sweet_gpu_present and sweet_gpu_composite: with the GPU lock held, puts
  * the IB (n dwords) on the ring, unlocks, keeps the present statistics. 0 queued, 1 busy (the IB slot two presents
  * back still queued, or put off), -1 failed.
  */
@@ -2571,11 +2452,14 @@ present_submit_unlock(uint32_t *ib, uint32_t n, uint64_t t0, uint64_t t1, uint32
  */
 static uint32_t sweet_present_ib[10 * A6_BLIT_MAX_DW]; /* guarded by sweet_gpu_lock */
 
-int
-sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
-	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
-	uint32_t *out_dw, uint32_t *out_dh)
+static int
+sweet_gpu_present(const struct nami_gpu_frame *f, struct nami_gpu_rect *placed)
 {
+	int s = f->surface;
+	uintptr_t kva = f->kva;
+	uint32_t offset = f->offset, w = f->width, h = f->height, pitch = f->pitch;
+	uint32_t fb_pitch = f->panel_pitch, corner_radius = f->corner_radius;
+	present_tag = f->swap_abs;      /* 0946 */
 	if (!gpu_ready || s < 0 || s >= SLOTS || !slot[s].npages || w == 0 || h == 0 ||
 	    (pitch & 63) || (fb_pitch & 63) || fb_pitch < PANEL_W * 4 ||
 	    DISPLAY_STAGE_OFF + (uint64_t)fb_pitch * PANEL_H > A6_POOL_SIZE) {
@@ -2682,10 +2566,10 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
 	if (rc == 1) {
 		return 1;
 	}
-	*out_dx = frame.dx;
-	*out_dy = frame.dy;
-	*out_dw = frame.dw;
-	*out_dh = frame.dh;
+	placed->x = frame.dx;
+	placed->y = frame.dy;
+	placed->width = frame.dw;
+	placed->height = frame.dh;
 	return rc;
 }
 
@@ -2693,9 +2577,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  * 1263: the composite statistics since the last call (SweetFramebuffer's 5 s layers line): composites landed, their
  * mean GPU time and queue->fence time (us), composites put off for an unlatched flip / a busy IB slot.
  */
-void sweet_gpu_layers_stats(uint32_t *landed, uint32_t *gpu_us, uint32_t *land_us, uint32_t *flipwait, uint32_t *slotbusy,
-    uint32_t *buf3);
-void
+static void
 sweet_gpu_layers_stats(uint32_t *landed, uint32_t *gpu_us, uint32_t *land_us, uint32_t *flipwait, uint32_t *slotbusy,
     uint32_t *buf3)
 {
@@ -2717,38 +2599,29 @@ sweet_gpu_layers_stats(uint32_t *landed, uint32_t *gpu_us, uint32_t *land_us, ui
 }
 
 /*
- * 1262: one swap of several layers (kern.sweet_present_layers, SweetFramebuffer.cpp), composited by the 2D engine into
+ * 1262: one swap of several layers (nami.display.present_layers), composited by the 2D engine into
  * the panel buffer that is not on screen, as Apple's display driver composites a swap's layers in hardware: layer 0
  * first (copied), each layer above blended over it (source-over), every layer scaled from its source rectangle to its
  * panel rectangle; then the corner mattes over the panel's corners. Needs 0905's flip (the back buffer is never
  * scanned out while it is drawn); layer 0 must cover the panel (there is no fill). Same IB slots, fences and statistics
  * as sweet_gpu_present. 0 queued, 1 busy (try again on the next tick), -1 not possible (the caller says why).
  */
-struct sweet_gpu_layer {
-	int       slot;
-	uintptr_t kva;          /* clean through it first (0: no clean) */
-	uint32_t  offset, w, h, pitch;
-	uint32_t  sx, sy, sw, sh;       /* source rectangle, surface pixels */
-	uint32_t  dx, dy, dw, dh;       /* destination rectangle, panel pixels */
-	uint32_t  blend;                /* 0 copy, 1 source-over */
-	uint32_t  ubwc;                 /* 1324: UBWC compressed source */
-	uint32_t  ubwc_meta, ubwc_meta_pitch;
-	uint32_t  ubwc_data, ubwc_data_pitch;
-};
-int sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t fb_pitch, uint32_t corner_radius);
-int
-sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t fb_pitch, uint32_t corner_radius)
+static int
+sweet_gpu_composite(const struct nami_gpu_composite *c)
 {
+	const struct nami_gpu_layer *ly = c->layers;
+	uint32_t nl = c->nlayers, fb_pitch = c->panel_pitch, corner_radius = c->corner_radius;
+	present_tag = c->swap_abs;      /* 0946 */
 	if (!gpu_ready || nl == 0 || nl > 4 || (fb_pitch & 63) || fb_pitch < PANEL_W * 4 || !fb_flip_on()) {
 		return -1;
 	}
 	for (uint32_t i = 0; i < nl; i++) {
-		const struct sweet_gpu_layer *l = &ly[i];
-		if (l->slot < 0 || l->slot >= SLOTS || !slot[l->slot].npages || l->w == 0 || l->h == 0 || (l->pitch & 63) ||
-		    l->sw == 0 || l->sh == 0 || l->sx + l->sw > l->w || l->sy + l->sh > l->h ||
+		const struct nami_gpu_layer *l = &ly[i];
+		if (l->surface < 0 || l->surface >= SLOTS || !slot[l->surface].npages || l->width == 0 || l->height == 0 || (l->pitch & 63) ||
+		    l->sw == 0 || l->sh == 0 || l->sx + l->sw > l->width || l->sy + l->sh > l->height ||
 		    l->dw == 0 || l->dh == 0 || l->dx + l->dw > PANEL_W || l->dy + l->dh > PANEL_H ||
-		    (l->ubwc && (l->ubwc_data_pitch == 0 || (l->ubwc_data_pitch & 63) ||
-		    l->ubwc_meta_pitch == 0 || (l->ubwc_meta_pitch & 63)))) {
+		    (l->compressed && (l->data_pitch == 0 || (l->data_pitch & 63) ||
+		    l->meta_pitch == 0 || (l->meta_pitch & 63)))) {
 			return -1;
 		}
 	}
@@ -2758,7 +2631,7 @@ sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t
 	uint64_t t0 = mach_absolute_time();
 	for (uint32_t i = 0; i < nl; i++) {
 		if (ly[i].kva) {
-			nami_kpi_dcache_op((uint64_t)(uintptr_t)ly[i].kva, (size_t)((uint64_t)ly[i].pitch * ly[i].h + ly[i].offset), NAMI_DCACHE_CLEAN);
+			nami_kpi_dcache_op((uint64_t)(uintptr_t)ly[i].kva, (size_t)((uint64_t)ly[i].pitch * ly[i].height + ly[i].offset), NAMI_DCACHE_CLEAN);
 		}
 	}
 	uint64_t t1 = mach_absolute_time();
@@ -2770,7 +2643,7 @@ sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t
 	uint32_t *ib = sweet_present_ib;
 	present_landed_locked(mach_absolute_time());
 	flip_poll_locked();
-	int bb = back_target_locked(true);      /* 1263: the third buffer with kern.sweet_present_layers 0x4 */
+	int bb = back_target_locked((c->flags & NAMI_GPU_COMPOSITE_TRIPLE) != 0);      /* 1263: the third buffer */
 	if (bb < 0) {
 		stat_busy++;
 		lay_flipwait++;         /* 1263 */
@@ -2782,17 +2655,17 @@ sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t
 	/* 1325: single A2D init + single end flush across all layers and corner mattes */
 	uint32_t n = a6_blit_begin(&gpu, ib);
 	for (uint32_t i = 0; i < nl; i++) {
-		const struct sweet_gpu_layer *l = &ly[i];
+		const struct nami_gpu_layer *l = &ly[i];
 		struct a6_blit b = {
-			.src_iova = SLOT_IOVA(l->slot) + (l->ubwc ? 0 : l->offset), .src_w = l->w, .src_h = l->h, .src_pitch = l->pitch,
+			.src_iova = SLOT_IOVA(l->surface) + (l->compressed ? 0 : l->offset), .src_w = l->width, .src_h = l->height, .src_pitch = l->pitch,
 			.sx = l->sx, .sy = l->sy, .sw = l->sw, .sh = l->sh,
 			.dst_iova = fb_gva, .dst_pitch = fb_pitch,
 			.dx = l->dx, .dy = l->dy, .dw = l->dw, .dh = l->dh,
-			.ubwc = l->ubwc != 0,
-			.ubwc_meta = l->ubwc_meta, .ubwc_meta_pitch = l->ubwc_meta_pitch,
-			.ubwc_data = l->ubwc_data, .ubwc_data_pitch = l->ubwc_data_pitch,
+			.ubwc = l->compressed != 0,
+			.ubwc_meta = l->meta_offset, .ubwc_meta_pitch = l->meta_pitch,
+			.ubwc_data = l->data_offset, .ubwc_data_pitch = l->data_pitch,
 			.filter = (l->sw != l->dw || l->sh != l->dh), .blend = l->blend != 0,
-			.premul = (sweet_present_layers & SWEET_LAYERS_PREMUL) != 0,     /* 1263 */
+			.premul = (c->flags & NAMI_GPU_COMPOSITE_PREMUL) != 0,     /* 1263 */
 		};
 		n += a6_blit_one(&gpu, &b, ib + n, i > 0);
 	}
@@ -4206,8 +4079,19 @@ SYSCTL_INT(_nami_gpu, OID_AUTO, prewake, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_prewa
 SYSCTL_PROC(_nami_gpu, OID_AUTO, tlbva_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_gpu_tlbva_stats, "A", "SWEET GPU: 1316 mapping / TLB counters");
 
-uint32_t sweet_scan_submit_gate(uint32_t gf);  /* 0985: SweetFramebuffer.cpp; 0989: a GPU-side wait's reference; 1104: gf */
-bool sweet_scan_geom_active(void);             /* 1325: SweetFramebuffer.cpp: true when direct scanout is live */
+static int sweet_scangate_flag = 1;
+SYSCTL_INT(_nami_display, OID_AUTO, scangate_flag, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_scangate_flag, 0,
+    "SWEET SCANOUT: gate only display-writing submits of processes that flag them (1104, default 1)");
+
+/* 1325: present-path GPU ring gate (0 off, 1..3 max display submits in flight when the surfaces go through the GPU) */
+static int sweet_present_gate = 1;
+SYSCTL_INT(_nami_display, OID_AUTO, present_gate, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_present_gate, 0,
+    "SWEET GPU: max backboardd display submits in flight on 2D present path (1325, default 1)");
+
+/* 1326: per-app GPU ring backlog gate: 0 off, 1 depth-1, 2 depth-2, 3 adaptive (1 if backboardd busy, else 2) */
+static int sweet_app_gpu_gate = 3;
+SYSCTL_INT(_nami_display, OID_AUTO, app_gpu_gate, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_app_gpu_gate, 0,
+    "SWEET GPU: non-backboardd app submit gate (1326: 0 off, 1 depth-1, 2 depth-2, 3 adaptive)");
 
 /*
  * 1104: kern.sweet_scangate_flag 0|1 (default 1). A v2 submission may carry NativeAdrenoAbiSubmit.flags bit 0
@@ -4229,8 +4113,7 @@ static volatile int scangate_flag_pid = -1;
 static uint32_t present_disp_fences[4];
 static uint32_t present_disp_idx;
 
-void sweet_gpu_scan_word(uint32_t v);
-void
+static void
 sweet_gpu_scan_word(uint32_t v)
 {
 	if (gpu_ready) {
@@ -4334,8 +4217,7 @@ sysctl_sweet_bg_gpu_pace_stats SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_gpu, OID_AUTO, bg_gpu_pace_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_bg_gpu_pace_stats, "A", "SWEET GPU: GPU-07 background renderer pacing counters");
 
-uint32_t sweet_gpu_fence_of(int pid);
-uint32_t
+static uint32_t
 sweet_gpu_fence_of(int pid)
 {
 	for (unsigned i = 0; i < 8; i++) {
@@ -4415,8 +4297,11 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		ring_wait_ms = 2000;
 	/* 0985: CA's next frame waits for its last one on screen (direct scanout): here (gate 1) or in the CP (0989, gate 2) */
 	int pid = proc_selfpid();
+	const struct nami_display_gpu_ops *disp = nami_display_gpu();
 	SWEET_TRACE_START(SWT_GPU_SUBMIT, pid, n, 0, 0);     /* 0994 */
-	sweet_touch_trace_submit(pid, mach_absolute_time());    /* 1107: touch -> first submit, vsync -> submit */
+	if (disp != NULL && disp->touch_trace_submit != NULL) {
+		disp->touch_trace_submit(pid, mach_absolute_time());    /* 1107: touch -> first submit, vsync -> submit */
+	}
 	uint64_t pt_abs = __improbable(sweet_pace_trace) ? mach_absolute_time() : 0;     /* 1113 */
 	/* 1104: gf bit 0 = writes the display (the client's flag), bit 1 = this pid flags its display submits */
 	uint32_t gf = flags & 1u ? flags & 0xffffff01u : 0;   /* 1105: bits 8..31 = the display surface's id (gate 3) */
@@ -4428,7 +4313,7 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 			gf |= 2u;
 		}
 	}
-	uint32_t wait_ref = sweet_scan_submit_gate(gf);
+	uint32_t wait_ref = disp != NULL && disp->submit_gate != NULL ? disp->submit_gate(gf) : 0;
 	if (sweet_app_gpu_gate > 0 && !(gf & 2u)) {
 		uint32_t target = 0;
 		if (sweet_app_gpu_gate == 1) {
@@ -4538,7 +4423,8 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 			lck_mtx_unlock(&sweet_gpu_lock);
 		}
 	}
-	if (sweet_present_gate > 0 && wait_ref == 0 && (gf & 1u) && !sweet_scan_geom_active()) {
+	if (sweet_present_gate > 0 && wait_ref == 0 && (gf & 1u) &&
+	    !(disp != NULL && disp->direct_scanout != NULL && disp->direct_scanout())) {
 		/* 1325: bound backboardd's ring backlog on multi-layer 2D present path (Maps/Photos) */
 		uint32_t depth = (uint32_t)sweet_present_gate;
 		if (depth > 3) {
@@ -4554,8 +4440,8 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 			}
 		}
 	}
-	if (__improbable(pt_abs != 0)) {
-		sweet_pace_trace_submit(pid, gf, pt_abs, mach_absolute_time());       /* 1113: entry, gate released */
+	if (__improbable(pt_abs != 0) && disp != NULL && disp->pace_trace_submit != NULL) {
+		disp->pace_trace_submit(pid, gf, pt_abs, mach_absolute_time());       /* 1113: entry, gate released */
 	}
 	lck_mtx_lock(&sweet_gpu_lock);
 	/* GPU-13/GPU-19: select and re-validate ring under sweet_gpu_lock (backboardd gf & 2 -> Ring 0, apps -> Ring 1) */
@@ -4901,7 +4787,6 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, gpustats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
     0, 0, sysctl_sweet_gpustats, "I", "SWEET GPU: publish IOAccelerator PerformanceStatistics every 1 s (1159)");
 
 #include "nami_startup.h"
-#include "nami_gpu.h"
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
 #endif
@@ -4913,6 +4798,50 @@ static const struct nami_gpu_surface_ops sweet_gpu_surf_ops = {
 	.submit_ring   = sweet_gpu_submit_ring,
 	.pool_alloc    = sweet_gpu_pool_alloc,
 	.prewake       = sweet_gpu_prewake,
+};
+
+static uint32_t
+sweet_gpu_last_fence(int pid)
+{
+	return pid < 0 ? sweet_gpu_fence_submitted() : sweet_gpu_fence_of(pid);
+}
+
+static void
+sweet_gpu_frame_stats(struct nami_gpu_scanout_stats *out, uint32_t groups)
+{
+	bzero(out, sizeof(*out));
+	if (groups & NAMI_GPU_STATS_LATENCY) {
+		sweet_gpu_present_landed(&out->latency_abs, &out->latency_n);
+		sweet_gpu_present_visible(&out->visible_abs, &out->visible_n);
+	}
+	if (groups & NAMI_GPU_STATS_COMPOSITE) {
+		sweet_gpu_layers_stats(&out->comp_landed, &out->comp_gpu_us, &out->comp_land_us, &out->comp_flip_wait,
+		    &out->comp_slot_busy, &out->comp_third_buffer);
+	}
+}
+
+static const struct nami_gpu_scanout_ops sweet_gpu_scanout_ops = {
+	NAMI_OPS_INIT(NAMI_GPU_SCANOUT_OPS_ABI_VERSION, struct nami_gpu_scanout_ops),
+	.ready               = sweet_gpu_ready,
+	.surface_find        = sweet_gpu_surface_slot,
+	.surface_import      = sweet_gpu_map_surface,
+	.surface_drop        = sweet_gpu_drop_surface,
+	.present             = sweet_gpu_present,
+	.composite           = sweet_gpu_composite,
+	.flip_ready          = sweet_gpu_flip_poll,
+	.poll                = sweet_gpu_present_poll,
+	.busy                = sweet_gpu_present_busy,
+	.frame_stats         = sweet_gpu_frame_stats,
+	.last_fence          = sweet_gpu_last_fence,
+	.wait_fence_soft     = sweet_gpu_fence_wait_soft,
+	.frame_shown         = sweet_gpu_scan_word,
+	.front_address       = sweet_gpu_front_address,
+	.is_scanout_address  = sweet_gpu_is_fb_pa,
+	.flip_count          = sweet_gpu_flip_count,
+	.show_front          = show_front,
+	.cpu_target          = sweet_gpu_cpu_target,
+	.cpu_show            = sweet_gpu_cpu_flip,
+	.stats_publish       = sweet_gpu_stats_flush,
 };
 
 static const struct nami_gpu_pm_ops sweet_gpu_pm_ops = {
@@ -4928,6 +4857,7 @@ sweet_gpu_startup(void)
 {
 	nami_gpu_surface_register(&sweet_gpu_surf_ops);
 	nami_gpu_pm_register(&sweet_gpu_pm_ops);
+	nami_gpu_scanout_register(&sweet_gpu_scanout_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_p_cmd("gpuirq", sweet_gpu_irq_cmd);
 #endif

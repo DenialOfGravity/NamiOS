@@ -12,8 +12,20 @@
 #include "nami_gpu.h"
 
 const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
+const struct nami_gpu_scanout_ops *nami_gpu_scanout_ops_ptr;
 static const struct nami_gpu_pm_ops *nami_gpu_pm_ops_ptr;
 static const struct nami_gpu_surface_mem_ops *nami_gpu_surf_mem_ops_ptr;
+
+int
+nami_gpu_scanout_register(const struct nami_gpu_scanout_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_gpu_scanout_ops", ops, NAMI_GPU_SCANOUT_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	__atomic_store_n(&nami_gpu_scanout_ops_ptr, ops, __ATOMIC_RELEASE);
+	return 0;
+}
 
 int
 nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)

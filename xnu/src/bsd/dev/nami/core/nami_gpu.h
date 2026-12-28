@@ -112,6 +112,118 @@ bool nami_gpu_caps_get(struct nami_gpu_caps *out);
 void nami_gpu_caps_set_observer(nami_gpu_caps_observer_t fn);
 void nami_gpu_caps_format(const struct nami_gpu_caps *caps, char *buf, size_t len);
 
+/*
+ * Scanout services of the GPU driver, used by the display driver (SYS-62).
+ *
+ * The GPU driver draws the display's frames (scale, fit, composite) into panel buffers it owns and chooses which
+ * one is scanned out; the display driver does the register writes of a flip (nami_display_gpu_ops in
+ * nami_display.h). Registered once at boot and never replaced. A member that is NULL, or no table at all, means
+ * "no GPU": the caller keeps its CPU path.
+ *
+ * All members are called from thread context. The GPU driver takes its own lock; a caller may hold its own
+ * (display-side) locks only around surface_find, last_fence, wait_fence_soft, frame_shown, front_address,
+ * is_scanout_address and flip_count, which never call back into the display driver.
+ * Pointers are used before the call returns, never kept.
+ */
+#define NAMI_GPU_SCANOUT_OPS_ABI_VERSION 1u
+
+/* surface_import(): the caller cycles through several frames of several layers, so keep more of them mapped */
+#define NAMI_GPU_IMPORT_LAYERED         (1u << 0)
+
+/* composite() flags */
+#define NAMI_GPU_COMPOSITE_PREMUL       (1u << 0)  /* layers above the first are premultiplied */
+#define NAMI_GPU_COMPOSITE_TRIPLE       (1u << 1)  /* a third panel buffer may be used */
+
+/* frame_stats() groups */
+#define NAMI_GPU_STATS_LATENCY          (1u << 0)  /* present -> drawn and SwapEnd -> drawn */
+#define NAMI_GPU_STATS_COMPOSITE        (1u << 1)
+
+/* One imported surface drawn scaled to fit the panel. Pixels, bytes and panel pixels. */
+struct nami_gpu_frame {
+	int       surface;          /* from surface_find()/surface_import() */
+	uintptr_t kva;              /* clean the CPU cache through it first (0: no clean) */
+	uint32_t  offset, width, height, pitch;
+	uint32_t  panel_pitch;
+	uint32_t  corner_radius;    /* 0: square corners */
+	uint64_t  swap_abs;         /* when the frame was handed over (statistics), 0: unknown */
+};
+
+/* Where present() put the frame, panel pixels. */
+struct nami_gpu_rect {
+	uint32_t x, y, width, height;
+};
+
+/* One layer of a composite. */
+struct nami_gpu_layer {
+	int       surface;
+	uintptr_t kva;                  /* clean through it first (0: no clean) */
+	uint32_t  offset, width, height, pitch;
+	uint32_t  sx, sy, sw, sh;       /* source rectangle, surface pixels */
+	uint32_t  dx, dy, dw, dh;       /* destination rectangle, panel pixels */
+	uint32_t  blend;                /* 0 copy, 1 source-over */
+	uint32_t  compressed;           /* the surface is in the display's compressed layout: */
+	uint32_t  meta_offset, meta_pitch;
+	uint32_t  data_offset, data_pitch;
+};
+
+/* One frame of several layers, layer 0 first and covering the panel. */
+struct nami_gpu_composite {
+	const struct nami_gpu_layer *layers;
+	uint32_t nlayers;
+	uint32_t panel_pitch;
+	uint32_t corner_radius;         /* 0: square corners */
+	uint32_t flags;                 /* NAMI_GPU_COMPOSITE_* */
+	uint64_t swap_abs;              /* as nami_gpu_frame.swap_abs */
+};
+
+/* Counters since the last call of their group. All zero when the GPU is busy. */
+struct nami_gpu_scanout_stats {
+	uint64_t latency_abs, latency_n;        /* present queued -> drawn */
+	uint64_t visible_abs, visible_n;        /* swap_abs -> drawn */
+	uint32_t comp_landed, comp_gpu_us, comp_land_us;
+	uint32_t comp_flip_wait, comp_slot_busy, comp_third_buffer;
+};
+
+struct nami_gpu_scanout_ops {
+	NAMI_ABI_HEADER;
+	bool     (*ready)(void);
+	/* The display's surfaces mapped for the GPU, by a key the caller chooses. find/import: a handle, or -1. */
+	int      (*surface_find)(uint64_t key);
+	int      (*surface_import)(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size,
+	    uint32_t flags);
+	void     (*surface_drop)(uint64_t key);
+	/* 0 queued, 1 busy (try again at the next tick), -1 not possible */
+	int      (*present)(const struct nami_gpu_frame *frame, struct nami_gpu_rect *placed);
+	int      (*composite)(const struct nami_gpu_composite *frame);
+	/* Neither blocks (both skip when the GPU is locked). flip_ready: show a finished back buffer now.
+	 * poll: note landed frames; true while one is still out. */
+	void     (*flip_ready)(void);
+	bool     (*poll)(void);
+	bool     (*busy)(void);                                 /* a frame still on its way, no lock */
+	void     (*frame_stats)(struct nami_gpu_scanout_stats *out, uint32_t groups);
+	uint32_t (*last_fence)(int pid);                        /* a process's last fence; pid < 0: anyone's */
+	int      (*wait_fence_soft)(uint32_t fence, unsigned ms);       /* 0 done, -1 not yet; never resets */
+	void     (*frame_shown)(uint32_t seq);                  /* number of the frame now on screen */
+	uint64_t (*front_address)(void);                        /* physical address of the scanned panel buffer */
+	bool     (*is_scanout_address)(uint64_t pa);            /* one of the GPU's panel buffers */
+	uint64_t (*flip_count)(void);
+	/* Back to the first panel buffer for the CPU path. blanked: only forget the state, the panel is off. */
+	void     (*show_front)(bool blanked);
+	int      (*cpu_target)(uint64_t *pa);                   /* panel buffer for a CPU copy; 1: none yet */
+	void     (*cpu_show)(void);                             /* show what cpu_target() named */
+	void     (*stats_publish)(void);                        /* publish GPU statistics now */
+};
+
+extern const struct nami_gpu_scanout_ops *nami_gpu_scanout_ops_ptr;
+
+int nami_gpu_scanout_register(const struct nami_gpu_scanout_ops *ops);
+
+static inline const struct nami_gpu_scanout_ops *
+nami_gpu_scanout(void)
+{
+	return __atomic_load_n(&nami_gpu_scanout_ops_ptr, __ATOMIC_ACQUIRE);
+}
+
 static inline bool
 nami_gpu_fence_done(uint32_t fence)
 {

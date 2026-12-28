@@ -174,6 +174,52 @@ int         nami_display_compute_mod_layout(uint32_t width, uint32_t height,
                                             uint32_t pixel_format, uint64_t max_bytes,
                                             struct nami_display_mod_layout *out);
 
+/*
+ * What the display driver does for the GPU driver (SYS-62): gate submissions on what is on screen, do the register
+ * writes of a page flip (the GPU driver owns the panel buffers, nami_gpu_scanout_ops in nami_gpu.h), and optional
+ * trace hooks. Registered once at boot and never replaced. No table, or a NULL member: no display to wait for.
+ */
+#define NAMI_DISPLAY_GPU_OPS_ABI_VERSION 1u
+
+/* submit_gate() and pace_trace() flags */
+#define NAMI_DISPLAY_SUBMIT_WRITES      (1u << 0)  /* writes a display surface; bits 8..31 = its id */
+#define NAMI_DISPLAY_SUBMIT_FLAGGING    (1u << 1)  /* this process marks its display submissions */
+
+/* flip_state() */
+#define NAMI_DISPLAY_FLIP_PENDING       0
+#define NAMI_DISPLAY_FLIP_LATCHED       1
+#define NAMI_DISPLAY_FLIP_LATE          2          /* taken as latched after a timeout */
+
+struct nami_display_gpu_ops {
+	NAMI_ABI_HEADER;
+	/* May sleep. A submission of the process that swaps waits for the screen; 0, or a frame number to wait for. */
+	uint32_t (*submit_gate)(uint32_t flags);
+	bool     (*direct_scanout)(void);                /* surfaces go to the panel without the GPU */
+	/* May sleep. Before the GPU writes (writes[i] != 0) surfaces that may be on screen. */
+	void     (*surfaces_wait)(const uint32_t *ids, const uint8_t *writes, uint32_t n);
+	void     (*gpu_progress)(void);                  /* interrupt context: a fence may have landed */
+	/*
+	 * Page flip between the GPU's panel buffers, with the GPU driver's lock held: neither may sleep for long or
+	 * call the GPU driver. false: the display driver holds the scanout (or cannot flip); nothing was changed.
+	 */
+	bool     (*flip)(uint64_t from_pa, uint64_t to_pa);
+	int      (*flip_state)(void);                    /* NAMI_DISPLAY_FLIP_* */
+	/* Trace hooks, called only when the matching trace is on or cheap enough to ignore it. */
+	void     (*touch_trace_submit)(int pid, uint64_t now);
+	void     (*pace_trace_submit)(int pid, uint32_t flags, uint64_t entry, uint64_t released);
+	void     (*swap_trace)(char event, uint32_t arg);
+};
+
+extern const struct nami_display_gpu_ops *nami_display_gpu_ops_ptr;
+
+int nami_display_gpu_register(const struct nami_display_gpu_ops *ops);
+
+static inline const struct nami_display_gpu_ops *
+nami_display_gpu(void)
+{
+	return __atomic_load_n(&nami_display_gpu_ops_ptr, __ATOMIC_ACQUIRE);
+}
+
 #ifndef KERNEL
 void        nami_display_reset_for_test(void);
 #endif

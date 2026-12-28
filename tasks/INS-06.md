@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/INS-06` (worktree `~/wt27/INS-06`) |
 | Priority | - |
@@ -33,4 +33,4 @@ verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
 ## Stop and report if
 
 ## Result log
-
+- 2026-12-28 13:23 INS-06/claude [r27-sys52-3 (A98E20A7)]: Packaged installer done on task/INS-06 (4221bf10), contains INS-05 and main up to fce4c6a7. Host-only: old and new code build the same iOS tree (254,261 files, 1 differs by its ad-hoc signature only), APFS image and TWRP ZIP read back equal; Windows 11 program: selftest, bring-up build, window, file dialogs, quit; Linux program: selftest. Learnings read: build, tooling, apfs. Side effects on shared things: one UDP datagram to phone port 5142 (refused) from an early UI run, a few read-only adb/fastboot 'devices' calls from Windows; no pa27 lease used. Name check test_nami_names fails on main as well (.gitignore:31, test_report.py:30). C: is at 13 GB free after the comparison builds. NEXT: owner: merge+push, Pages setting, run installer.yml with the release tag; then an image built this way on the phone (not started yet), macOS untested, workflow never run, SYS-54 phone side.

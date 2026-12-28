@@ -35,9 +35,10 @@ helper [`tools/namitool`](../tools/namitool).
 ## In the window
 
 - **Install:** choose your iOS and firmware files, build the system, start its boot image from memory to try it, then install it.
-- **Kexts:** open a NamiOS boot image, leave out, replace or add kexts, and save it as a new image. The original stays. Then write it to the
-  phone, or start it from memory first. In TWRP the installer saves the phone's old boot image before it writes. You need files only for
-  kexts you add or replace: the others stay as they are in the image. A kext that another one calls directly cannot go on its own.
+- **Kexts:** open a NamiOS boot image, leave out, replace or add kexts, and save it as a new image. The original stays. Then start it from
+  memory (from TWRP, the phone restarts into fastboot mode for that), or write it to the phone; in TWRP the installer saves the phone's old
+  boot image first. You need files only for kexts you add or replace: the others stay as they are in the image. A kext that another one
+  calls directly cannot go on its own.
 - **Help:** make a report after a failed boot.
 
 A phone that runs NamiOS tells the installer over USB which kernel and kexts it runs, and gives the computer its address on that network by

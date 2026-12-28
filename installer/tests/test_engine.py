@@ -26,7 +26,7 @@ from installer import selftest as selftest_mod
 from installer import bootimg
 from installer.bootimg import BootImage
 from installer.builder import build_boot_image
-from installer.device import flash_boot_image, read_boot_image
+from installer.device import boot_twrp_ram, flash_boot_image, flash_device, read_boot_image
 from installer.ext4 import Ext4Image
 from installer.fat import FatImage
 from installer.kexts import KextManager, _same
@@ -364,12 +364,20 @@ class FakePhone:
         monkeypatch.setattr("installer.device.find_executable", lambda names: names[0] if not names[0].endswith(".exe") else None)
         self.mode, self.product, self.slot, self.unlocked = mode, product, slot, unlocked
         self.boot, self.pushed, self.writes = b"old boot image", b"", []
+        self.log, self.away, self.returns = [], 0, True     # how often it is asked in vain while it restarts; whether it comes back
 
     def __call__(self, cmd, timeout=30):
         text = " ".join(cmd)
         out, err = b"", b""
         if text == "adb devices -l":
-            out = b"List\nS1 recovery\n" if self.mode == "twrp" else b"List\n"
+            out = {"twrp": b"List\nS1 recovery\n", "android": b"List\nS1 device\n"}.get(self.mode, b"List\n")
+        elif text.endswith("reboot bootloader"):
+            self.log.append(text)
+            self.mode, self.away = "fastboot" if self.returns else "gone", 2
+        elif text.startswith("fastboot boot "):
+            self.log.append(text)
+        elif text == "fastboot devices" and self.away:
+            self.away -= 1
         elif text == "fastboot devices":
             out = b"S1 fastboot\n" if self.mode == "fastboot" else b""
         elif "getprop ro.product.device" in text:
@@ -415,6 +423,34 @@ def test_no_write_when_something_is_wrong(tmp_path: Path, monkeypatch, phone_is,
     with pytest.raises(InstallerError, match=why):
         flash_boot_image(tmp_path / "new.img", "redfin", confirmed, tmp_path, log=quiet, runner=fake)
     assert not fake.writes
+
+
+@pytest.mark.parametrize("mode", ["fastboot", "twrp", "android"])
+def test_start_from_memory(tmp_path: Path, monkeypatch, mode):
+    """Only fastboot mode can do it; the installer gets the phone there. TWRP itself starts the same way."""
+    monkeypatch.setattr("installer.device.time.sleep", lambda _s: None)
+    img = tmp_path / "new.img"
+    img.write_bytes(b"ANDROID! new")
+    for go in (lambda f: flash_device("ram-boot", boot_img=img, log=quiet, runner=f), lambda f: boot_twrp_ram(img, log=quiet, runner=f)):
+        fake = FakePhone(monkeypatch, mode)
+        go(fake)
+        assert fake.log == [*([] if mode == "fastboot" else ["adb -s S1 reboot bootloader"]), f"fastboot boot {img}"] and not fake.writes
+
+
+@pytest.mark.parametrize("phone_is,returns,why,restarts", [
+    ({"mode": "twrp", "product": "bramble"}, True, "bramble", 0), ({"mode": "none"}, True, "Connect", 0),
+    ({"mode": "twrp", "unlocked": "no"}, True, "locked", 1), ({"mode": "twrp"}, False, "does not see it", 1),
+])
+def test_no_start_from_memory_when_something_is_wrong(tmp_path: Path, monkeypatch, phone_is, returns, why, restarts):
+    clock = iter(range(0, 10000, 10))
+    monkeypatch.setattr("installer.device.time.sleep", lambda _s: None)
+    monkeypatch.setattr("installer.device.time.monotonic", lambda: next(clock))
+    fake = FakePhone(monkeypatch, **phone_is)
+    fake.returns = returns
+    (tmp_path / "new.img").write_bytes(b"ANDROID! new")
+    with pytest.raises(InstallerError, match=why):
+        flash_device("ram-boot", boot_img=tmp_path / "new.img", log=quiet, runner=fake)
+    assert len(fake.log) == restarts
 
 
 def test_a_cut_off_copy_of_the_boot_image_is_refused(tmp_path: Path, monkeypatch):

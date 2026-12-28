@@ -956,14 +956,20 @@ def prelink_kexts(
                 prev = peer_owners.get(sym.name)
                 if prev is not None:
                     prev_owner, prev_weak = prev
-                    if (not prev_weak) and (not sym.is_weak_def) and prev_owner != lay.kext.meta_name:
-                        raise KextLinkError(
-                            f"duplicate external symbol '{sym.name}' defined by both "
-                            f"'{prev_owner}' and '{lay.kext.meta_name}'"
-                        )
-                    if prev_weak and not sym.is_weak_def:
-                        peer_syms[sym.name] = va
-                        peer_owners[sym.name] = (lay.kext.meta_name, False)
+                    if prev_owner != lay.kext.meta_name:
+                        if (not prev_weak) and (not sym.is_weak_def):
+                            raise KextLinkError(
+                                f"duplicate external symbol '{sym.name}' defined by both "
+                                f"'{prev_owner}' and '{lay.kext.meta_name}'"
+                            )
+                        # Each kext's own callers stay on its own copy, so a weak stub would silently stay in
+                        # use beside the real one (SYS-58). Weak in both is vague linkage (C++ inline): allowed.
+                        if prev_weak != sym.is_weak_def:
+                            stub, real = (prev_owner, lay.kext.meta_name) if prev_weak else (lay.kext.meta_name, prev_owner)
+                            raise KextLinkError(
+                                f"external symbol '{sym.name}' is weak in kext '{stub}' and strong in kext '{real}': "
+                                f"'{stub}' would call its own copy; remove the weak definition"
+                            )
                 else:
                     peer_syms[sym.name] = va
                     peer_owners[sym.name] = (lay.kext.meta_name, sym.is_weak_def)

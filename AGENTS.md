@@ -68,6 +68,8 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
 - **New hardware addresses, interrupt numbers and SMMU stream IDs go in `device.toml`,** not in a driver (queried via
   `nami_soc_{pa,irq,stream}()`; `0` is a valid stream ID). Register offsets inside a block may stay in the driver.
 - **A driver copes with missing hardware:** it logs one line and does not start. It does not panic.
+- **No weak stubs** (`SYS-58`): in a kext build a weak definition is never replaced by the real one. Use an ops table in
+  `core/`. `nami-kext-link.py` refuses the pairs it can see; `layer-audit.py` (`weak`) refuses weak definitions in our sources.
 - **Keep changes to Apple's files to a small hook,** with the logic in our own files.
 - **Drivers use functions Apple exports to kexts** (`xnu/src/config/*.exports`), the public lists (`BSDKernel`, `IOKit`,
   `Libkern`, `Mach`) before `Private` and `Unsupported`. Look there before writing a helper. For anything else, add a real

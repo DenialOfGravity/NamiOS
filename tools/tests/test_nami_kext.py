@@ -709,6 +709,78 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
         self.assertEqual(syms.exported, {"_strong", "_weak", "_hidden"})
         self.assertEqual(syms.weak, {"_weak"})
 
+    def test_weak_stub_in_one_kext_and_real_function_in_another(self):
+        """SYS-58: weak in one kext and strong in another is refused; weak in both (C++ inline) links."""
+        defined = nkl.N_EXT | nkl.N_SECT
+        with tempfile.TemporaryDirectory(prefix="nami-kext-weak-") as td:
+            def kext(name, n_desc):
+                p = Path(td) / f"{name}.kext"
+                p.write_bytes(_make_synthetic_macho_object(meta_name=name, symbols=[("_fn", defined, 1, n_desc, 0)]))
+                return p
+
+            def link(*kexts):
+                return nkl.prelink_kexts(Path("/dev/null"), list(kexts), base_va=0xFFFFFE0008000000,
+                                         expected_abi=2, kernel_syms={})
+
+            stub, real = kext("has_stub", nkl.N_WEAK_DEF), kext("has_real", 0)
+            stub2 = kext("has_stub_too", nkl.N_WEAK_DEF)
+            for order in ((stub, real), (real, stub), (stub, stub2, real)):
+                with self.assertRaises(nkl.KextLinkError) as cm:
+                    link(*order)
+                self.assertIn("weak in kext 'has_stub' and strong in kext 'has_real'", str(cm.exception))
+            self.assertEqual(link(stub, stub2)[1]["count"], 2)
+
+    def test_compiled_cpp_inline_and_template_copies_link(self):
+        """Two real C++ kexts with the same inline function and template instance are not a conflict: the build keeps
+        those copies local, so no weak definition leaves a kext."""
+        try:
+            mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not mk_kext.default_xnu_sdk().is_dir():
+            self.skipTest("xnu-sdk not built")
+        source = """
+#include "nami_kext.h"
+NAMI_KEXT_META("%s", "2.0.0");
+struct Shared { __attribute__((noinline)) int twice(int v) { return v * 2; } };
+template <typename T> __attribute__((noinline)) T thrice(T v) { return v * 3; }
+__attribute__((noinline)) inline int plus_one(int v) { return v + 1; }
+int %s(Shared &s, int v) { return s.twice(v) + thrice<int>(v) + plus_one(v); }
+"""
+        with tempfile.TemporaryDirectory(prefix="nami-kext-inline-") as td:
+            kexts = []
+            for name in ("inline_a", "inline_b"):
+                src = Path(td) / f"{name}.cpp"
+                src.write_text(source % (name, f"use_{name}"), encoding="utf-8")
+                out = Path(td) / f"{name}.kext"
+                mk_kext.compile_kext([src], out)
+                kexts.append(out)
+            weak = [{s.name for s in nkl.parse_kext(k).symbols if s.is_ext and s.is_defined and s.is_weak_def}
+                    for k in kexts]
+            self.assertEqual(weak, [set(), set()])
+            _, info = nkl.prelink_kexts(Path("/dev/null"), kexts, base_va=0xFFFFFE0008000000,
+                                        expected_abi=2, kernel_syms={})
+            self.assertEqual(info["count"], 2)
+
+    def test_layer_audit_finds_explicit_weak_definitions(self):
+        """SYS-58: the source check for stubs whose real function is in no linked kext."""
+        audit = _load_module("layer_audit_weak", TOOLS_DIR / "layer-audit.py")
+        text = """
+__attribute__((weak)) void a_stub(void) {}
+__attribute__((weak, noinline)) void
+b_stub(__unused int x)
+{
+}
+int c_stub(void) __attribute__((__weak__));
+__attribute__((visibility("default"), weak)) int d_value = 1;
+#pragma weak e_stub
+static __weak uint32_t f_value;
+extern void a_reference(void) __attribute__((weak_import));
+/* __attribute__((weak)) void in_a_comment(void); */
+IOLog("a weak port");
+"""
+        self.assertEqual(audit.weak_in(text), {"a_stub", "b_stub", "c_stub", "d_value", "e_stub", "f_value"})
+
     def test_compile_cpp_iokit_and_inter_kext_bundle(self):
         """Compile real C++ IOKit OSMetaClass + inter-kext C/C++ pair and verify __mod_init_func relocation."""
         try:

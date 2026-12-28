@@ -14,10 +14,10 @@
 #include "nami_abi.h"
 
 #ifdef __cplusplus
-class IOMemoryDescriptor;
+typedef class IOMemoryDescriptor nami_gpu_iomd_t;
 extern "C" {
 #else
-struct IOMemoryDescriptor;
+typedef struct IOMemoryDescriptor nami_gpu_iomd_t;
 #endif
 
 #define NAMI_GPU_SURFACE_OPS_ABI_VERSION 1u
@@ -48,12 +48,12 @@ struct nami_gpu_surface_mem_ops {
 	/* Unmap the GPU imports of surf_pa before its pages go. Returns how many. */
 	uint32_t (*evict)(uint32_t surf_id, uint64_t surf_pa, uint64_t token);
 	/* Map the imports evicted under token to mem, at their old GPU addresses. Returns how many. */
-	uint32_t (*reback)(uint32_t surf_id, struct IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token);
+	uint32_t (*reback)(uint32_t surf_id, nami_gpu_iomd_t *mem, uint64_t surf_pa, uint64_t token);
 };
 
 int      nami_gpu_surface_mem_register(const struct nami_gpu_surface_mem_ops *ops);
 uint32_t nami_gpu_surface_evict(uint32_t surf_id, uint64_t surf_pa, uint64_t token);
-uint32_t nami_gpu_surface_reback(uint32_t surf_id, struct IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token);
+uint32_t nami_gpu_surface_reback(uint32_t surf_id, nami_gpu_iomd_t *mem, uint64_t surf_pa, uint64_t token);
 
 /* Optional GPU power-management / thermal cap / DMA-pool free ops (SYS-34). */
 struct nami_gpu_pm_ops {

@@ -3,7 +3,7 @@
 
   tools/layer-audit.py                 summary table and the counts of each check
   tools/layer-audit.py --check         exit 1 if anything is new since tools/layer-audit.allow
-  tools/layer-audit.py --check --source-only    only the check that needs no build (hw)
+  tools/layer-audit.py --check --source-only    only the checks that need no build (hw, weak)
   tools/layer-audit.py --check --kexts DIR [--kernel K] [--staged|--base REF]
                                        fast kext-only audit: source hw + .kext Mach-O kpi/prelink
                                        + zero qcom->periph imports (refuses base-kernel changes)
@@ -12,12 +12,16 @@
   tools/layer-audit.py --list KIND     every entry of KIND now in the tree (call, kpi, hw)
   tools/layer-audit.py --prune         drop allow-list entries that are gone (it never adds any)
 
-Three checks:
+Four checks:
   call  general code (core/, osfmk/platform/nami, general iokit/Kernel/arm/nami/, Apple's files) uses a symbol of a
         driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/
   kpi   a driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/ uses an Apple symbol that no config/*.exports file
         offers to kexts (not counted: what XNU's own macros such as SYSCTL_INT and LCK_GRP_DECLARE pull in)
   hw    a hardware address or interrupt number written in a source file instead of devices/<codename>/device.toml
+
+  weak  an explicit weak definition in our own source directories (__attribute__((weak)), __weak, #pragma weak,
+        .weak_definition): in a kext build nothing can replace it, or it hides the real function (SYS-58).
+        weak_import, a reference without a body, is not flagged: the kext linker refuses one that resolves nowhere
 
 call and kpi read the object files of the newest local xnu build (~/redfin27-build/work/xnu-slot-*, or --slot DIR)
 with llvm-nm, so they describe that build. When its nami sources differ from this checkout, they are refused
@@ -349,6 +353,44 @@ def hw():
             for name in hw_in(open(os.path.join(SRC, d, f), errors='replace').read())}
 
 
+OUR_DIRS = (os.path.dirname(LAYERS['core']), LAYERS['iokit'], LAYERS['osfmk'])
+ATTRIBUTE = re.compile(r'__attribute__\s*\(\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\)|\[\[([^\]]*)\]\]')
+WEAK_WORD = re.compile(r'\b(?:weak|__weak__|weakref|__weakref__)\b')
+WEAK_MACRO = re.compile(r'\b(?:__weak|__WEAK|OS_WEAK|__weak_symbol)\b')
+WEAK_PRAGMA = re.compile(r'(?:#\s*pragma\s+weak|\.weak(?:_definition)?)\s+([A-Za-z_]\w*)')
+
+
+def weak_in(text):
+    """Names one source text defines (or declares, which makes the definition) as weak."""
+    text = strip_comments(text)
+    out = set(WEAK_PRAGMA.findall(text))
+    marks = [m.span() for m in ATTRIBUTE.finditer(text) if WEAK_WORD.search(m.group(1) or m.group(2) or '')]
+    marks += [m.span() for m in WEAK_MACRO.finditer(text)
+              if not text[text.rfind('\n', 0, m.start()) + 1:m.start()].lstrip().startswith('#')]
+    for start, end in marks:
+        head = max(text.rfind(c, 0, start) for c in ';{}') + 1
+        tail = re.compile(r'[;{]').search(text, end)
+        statement = text[head:tail.start() if tail else len(text)]
+        statement = ATTRIBUTE.sub(' ', re.sub(r'(?m)^\s*#.*$', ' ', statement))
+        statement = WEAK_MACRO.sub(' ', statement.split('=')[0])
+        function = re.search(r'([A-Za-z_]\w*)\s*\(', statement)
+        words = re.findall(r'[A-Za-z_]\w*', statement)
+        out.add(function.group(1) if function else words[-1] if words else '?')
+    return out
+
+
+def weak():
+    out = set()
+    for top in OUR_DIRS:
+        for folder, _dirs, files in os.walk(os.path.join(SRC, top)):
+            for f in files:
+                if f.endswith(SOURCES + ('.h', '.S', '.hpp', '.inc', '.m', '.mm')):
+                    path = os.path.join(folder, f)
+                    for name in weak_in(open(path, errors='replace').read()):
+                        out.add(f'weak {os.path.relpath(path, SRC)} {name}')
+    return out
+
+
 # ---------------------------------------------------------------------------------- kext-only audit (SYS-39)
 def _load_nami_kext_link():
     path = os.path.join(REPO, 'tools', 'nami-kext-link.py')
@@ -629,7 +671,7 @@ def main():
     ap.add_argument('--base', metavar='REF', help='check git diff REF...HEAD for kext-only scope')
     ap.add_argument('--is-kext-only', action='store_true', help='exit 0 iff changed xnu/src/ files are 100%% external kext sources')
     ap.add_argument('--stale-ok', action='store_true')
-    ap.add_argument('--list', choices=('call', 'kpi', 'hw', 'deprecated'))
+    ap.add_argument('--list', choices=('call', 'kpi', 'hw', 'weak', 'deprecated'))
     ap.add_argument('--prune', action='store_true')
     ap.add_argument('--slot', help='build slot directory (default: the newest finished NAMI build)')
     a = ap.parse_args()
@@ -653,7 +695,7 @@ def main():
             print('layer-audit: no xnu/src/ changes')
         return 1
 
-    now, build, kext_res = {'hw': hw()}, None, None
+    now, build, kext_res = {'hw': hw(), 'weak': weak()}, None, None
     if a.kexts:
         changed = changed_files_from_git(staged=a.staged, base_ref=a.base) if (a.staged or a.base) else None
         kext_res = audit_kexts_dir(
@@ -717,7 +759,8 @@ def main():
         print('\nnew (AGENTS.md "Keep layers separable"):')
         print('\n'.join('  ' + e for e in new))
         print('\ncall: let the driver register a callback in core/. kpi: use an exported function, or go through nami_kpi in\n'
-              'core/. hw: put it in devices/<codename>/device.toml. If it must stay, add the line to\n'
+              'core/. hw: put it in devices/<codename>/device.toml. weak: register through an ops table in core/ instead.\n'
+              'If it must stay, add the line to\n'
               'tools/layer-audit.allow with a "# why".')
         return 1 if a.check else 0
     if kext_res is not None and kext_res['prelink_error'] is not None:

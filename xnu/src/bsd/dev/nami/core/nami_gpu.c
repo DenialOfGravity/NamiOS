@@ -43,7 +43,7 @@ nami_gpu_surface_evict(uint32_t surf_id, uint64_t surf_pa, uint64_t token)
 }
 
 uint32_t
-nami_gpu_surface_reback(uint32_t surf_id, struct IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token)
+nami_gpu_surface_reback(uint32_t surf_id, nami_gpu_iomd_t *mem, uint64_t surf_pa, uint64_t token)
 {
 	const struct nami_gpu_surface_mem_ops *ops = __atomic_load_n(&nami_gpu_surf_mem_ops_ptr, __ATOMIC_ACQUIRE);
 	return (ops != NULL && ops->reback != NULL) ? ops->reback(surf_id, mem, surf_pa, token) : 0;

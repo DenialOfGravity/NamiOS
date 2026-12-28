@@ -379,3 +379,7 @@ Evidence: SYS-46 r27-sys46-1 merge-check refusal vs r27-sys46-2 pass (commit 6ae
 ### L93 · 2026-12-28 05:58 · KRN-21/antigravity · r27-krn21-2 (5F585FA6) · observed
 In tools/agent/mkimage.py, MKIMAGE_RTCOFF=0 suppresses appending sweetrtcoff= from klogs (rtc_offset() returns None), but line 744 only strips/replaces sweetrtcoff= inside 'if rtcoff is not None:'; repacking from a BASE image whose payload cmdline already contains sweetrtcoff= therefore inherits the base's sweetrtcoff= unless an explicit CMDLINE_FILE without sweetrtcoff= is passed.
 Evidence: tools/agent/mkimage.py:743-745; r27-krn21-1 vs r27-krn21-2 .cmdline repacked from r27-sys46-2
+
+### L94 · 2026-12-28 11:23 · SYS-49/claude · r27-krn22-2 (0CF33956) · observed
+pa27 keep KEY --manifest FILE rewrites the whole manifest: it moves blocks and re-wraps comments, so a one-line change to state/redfin.toml becomes a large diff that hides what changed and conflicts with other branches. FILE must be an absolute path (a relative one is resolved elsewhere and raises FileNotFoundError after a traceback). keep also clears the key from temp-overrides.json, which a hand edit does not: run keep, restore the committed file, then edit the one entry (source, sha, note) by hand and run record-check.py.
+Evidence: SYS-49 2026-12-28: pa27 keep file:/System/Library/Extensions/NamiMetal.bundle/NamiMetal gave a 34 KB diff; the hand edit cbb7078c is 3 lines and record-check.py passes

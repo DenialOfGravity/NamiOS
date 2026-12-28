@@ -46,6 +46,7 @@
 #include "../../hid/SweetMotion.h"
 #include "nami_stall.h"      /* 1311 */
 #include "nami_display.h"
+#include "nami_qcom_chip.h"
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void sweet_bootfish_stop(void);  /* bsd/dev/sweet_bootfish.c */
@@ -1533,6 +1534,9 @@ AppleCLCD::blStart(void)
 		IOLog("SWEET BL: no pluggable panel driver matched; keeping warm bootloader panel state\n");
 		return false;
 	}
+	if (!fHasQcomDpu) {
+		return false;   /* SYS-60: DSI0 is part of the display block */
+	}
 	uint64_t dsi0_pa = 0, bl_pkt_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_DSI0, &dsi0_pa) || !nami_soc_pa(NAMI_PA_DSI_PKT_MEM, &bl_pkt_pa)) {
 		IOLog("SWEET BL: missing dsi0/dsi_pkt_mem board address, skipping\n");
@@ -2314,6 +2318,8 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	fProvider = provider;
+	/* SYS-26: Qualcomm MDSS present. SYS-60: and it is the SM7250's, the one this driver knows. */
+	fHasQcomDpu = nami_qcom_chip_is_sm7250() && sweet_fb_board_pa(NAMI_PA_MDSS) != 0;
 	int native = 0;
 	uint32_t fbx0 = 0, canvas_pt = 0;
 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2403,7 +2409,8 @@ AppleCLCD::start(IOService *provider)
 	int gpu = 0;
 	PE_parse_boot_argn("sweetgpu", &gpu, sizeof(gpu));
 	fWantGPU = gpu != 0;
-	uint32_t mapRowBytes = gpu && fRowBytes < SWEET_FB_GPU_ROWBYTES ? SWEET_FB_GPU_ROWBYTES : fRowBytes;
+	/* SYS-60: the GPU's wider rows need the display's stride register */
+	uint32_t mapRowBytes = fHasQcomDpu && gpu && fRowBytes < SWEET_FB_GPU_ROWBYTES ? SWEET_FB_GPU_ROWBYTES : fRowBytes;
 	fSurface = (NamiSurface *)nami_surface_create_physical(fPhys, fWidth, fHeight, mapRowBytes, SWEET_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? nami_surface_kernel_address(fSurface) : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
@@ -2521,8 +2528,7 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("sweetblfix", &sweet_bl_fix, sizeof(sweet_bl_fix));
 	PE_parse_boot_argn("sweetblnits", &sweet_bl_nits, sizeof(sweet_bl_nits));
 	PE_parse_boot_argn("sweetblmin", &sweet_bl_min, sizeof(sweet_bl_min));
-	/* SYS-26: probe Qualcomm MDSS presence and select matching pluggable panel driver. */
-	fHasQcomDpu = (sweet_fb_board_pa(NAMI_PA_MDSS) != 0);
+	/* SYS-26: select the matching pluggable panel driver. */
 	fDsiHost.ctx = this;
 	fDsiHost.send_cmd = sweet_dsi_host_send;
 	fDsiHost.sleep_ms = sweet_dsi_host_sleep_ms;
@@ -2594,7 +2600,7 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(bl);
 	}
 	if (fHz == 90 && !setHz(90, true)) {
-		IOLog("SWEET FB: sweetfb_hz=90: panel did not accept 90 Hz switch: 60 Hz\n");
+		IOLog("SWEET FB: sweetfb_hz=90: no 90 Hz switch: 60 Hz\n");
 		fHz = 60;
 		sweet_fb_hz = 60;      /* 1060 */
 		fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
@@ -2643,9 +2649,10 @@ AppleCLCD::start(IOService *provider)
 		IOLog("SWEET SCANOUT: sweetscanout=%u (1046: 0 off, 1 on at start, 2 = default: on at the first slot swap, "
 		    "3 slots only)%s\n", nami_surface_scan_mode(), sweet_scan_auto_armed ? ": auto armed" : "");
 	} else {
-		/* SYS-26: warm linear framebuffer fallback when no Qualcomm MDSS/DPU is present. */
+		/* SYS-26: warm linear framebuffer fallback when there is no Qualcomm MDSS/DPU this driver knows. */
 		nami_dpu_warm_fb_configure((void *)fPixels, fPhys, fWidth, fHeight, fRowBytes);
-		IOLog("SWEET FB: no Qualcomm MDSS present; using warm linear framebuffer fallback (%ux%u linear)\n",
+		IOLog("SWEET FB: %s; using warm linear framebuffer fallback (%ux%u linear)\n",
+		    nami_qcom_chip_is_sm7250() ? "no Qualcomm MDSS present" : "not an SM7250, display block left alone",
 		    fWidth, fHeight);
 	}
 	IOLog("SWEET FB: sweetfbx %#x, panel %u Hz\n", sweet_fbx, fHz);
@@ -4473,7 +4480,7 @@ sweet_fb_vsync_irq(int mode)
 	if (mode < 0 || mode > 2) {
 		return 22;      /* EINVAL */
 	}
-	if (sweet_fb_instance == NULL) {
+	if (sweet_fb_instance == NULL || !nami_qcom_chip_is_sm7250()) {
 		return 19;      /* ENODEV */
 	}
 	if (mode != 0 && !sweet_virq_attached) {
@@ -4750,7 +4757,7 @@ AppleCLCD::measureFcPeriod(uint32_t edges)
 bool
 AppleCLCD::setHz(uint32_t hz, bool tc)
 {
-	if (fPanel == NULL || fPanel->set_refresh_hz == NULL) {
+	if (!fHasQcomDpu || fPanel == NULL || fPanel->set_refresh_hz == NULL) {
 		return false;
 	}
 	if (fDsi == NULL) {
@@ -7067,6 +7074,10 @@ sweet_mdp_wb_proof(void)
 void
 AppleCLCD::mdpCmd(const char *s, const char *end)
 {
+	if (!fHasQcomDpu) {
+		IOLog("SWEET MDP: not an SM7250 display block: refused\n");
+		return;
+	}
 	const char *q = s;
 	while (q < end && *q == ' ') {
 		q++;
@@ -10961,6 +10972,10 @@ sweet_scan_gate_put(int what, int v)
 static void
 sweet_scan_set(AppleCLCD *fb, bool on, const char *why)
 {
+	if (on && !nami_qcom_chip_is_sm7250()) {
+		IOLog("SWEET SCANOUT: not an SM7250: stays off\n");
+		return;
+	}
 	if (on && nami_surface_scan_mode() == 0) {
 		IOLog("SWEET SCANOUT: no scanout slots (boot-arg sweetscanout=1 or 2): stays off\n");
 		return;
@@ -12886,7 +12901,7 @@ AppleCLCD::presentInner(const uint8_t *rec)
 	 * (CPU copy, GPU blit, crop copy) and would put its compressed bytes on the panel. Such a frame is not presented
 	 * (the last one stays); the direct path shows the next.
 	 */
-	if (!sweet_gpu_ready()) {
+	if (!fHasQcomDpu || !sweet_gpu_ready()) {
 		for (uint32_t l = 0; nami_surface_scan_mod_boot() != 0 && mask != 0 && l < SWEET_FB_LAYERS; l++) {
 			uint32_t id = (mask & (1u << l)) ? get32(rec, 0x54 + 4 * l) : 0;
 			NamiSurface *u = id != 0 ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
@@ -12940,10 +12955,11 @@ AppleCLCD::presentInner(const uint8_t *rec)
 			return;
 		}
 	}
-	if ((sweet_fbx & SWEET_FBX_CPUPRESENT) && presentCPU(rec)) {
+	/* SYS-60: both fit paths program the panel's buffer or stride, so only on a known display */
+	if (fHasQcomDpu && (sweet_fbx & SWEET_FBX_CPUPRESENT) && presentCPU(rec)) {
 		return;         /* 0946 */
 	}
-	if (sweet_gpu_ready() && presentGPU(rec)) {
+	if (fHasQcomDpu && sweet_gpu_ready() && presentGPU(rec)) {
 		return;
 	}
 	if (fGPU || fCpuXKey) {

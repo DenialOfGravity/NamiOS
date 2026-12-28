@@ -104,3 +104,7 @@ Evidence: task/SYS-33 d7035258: QEMU virt aborted in sha1_init <- IOPlatformExpe
 ### L25 · 2026-12-27 19:31 · SYS-34/antigravity · r27-sys33-1 (F4D37094) · observed
 XNU printf() caps a single formatted console call at ~256 bytes (console_printbuf), so logging a long kext list like g_kext_summary in one printf() call silently truncates around byte 255 and drops the trailing newline (splicing into the next kernel log line such as lockdown_mode), even when core/nami_kext.c raises NAMI_KEXT_SUMMARY_MAX to 4096 for sysctl nami.board.kexts. Chunking multi-kext summary printf output at <=160-byte comma boundaries preserves both full serial/klog lines and the untruncated single-string sysctl.
 Evidence: task/SYS-34 4fa097b4 vs 0d5e1320: 15-kext QEMU virt boot truncated summary at QcomCameraVenuslockdown_mode (293B summary); after chunking core/nami_kext.c, QEMU virt (2.67s, 0 panics) logged both NAMI KEXT: summary+ lines completely
+
+### L26 · 2026-12-28 03:58 · SYS-43/antigravity · r27-sys43-1 (1A315FFA) · observed
+nami_kpi_hwclock() (raw CNTVCT_EL0 via ml_get_hwclock()) cannot be replaced by mach_continuous_time() when callers compare timestamps against osfmk/platform/nami/nami_power.c (e.g. keys_test_due_hw), because mach_continuous_time() includes rtclock_base_abstime and sleep offsets while nami_power.c reads raw ml_get_hwclock().
+Evidence: SYS-43 (f5b47471): audited periph/nami_keys.c vs osfmk/platform/nami/nami_power.c; retained nami_kpi_hwclock in active v2-standard nami_kpi.h

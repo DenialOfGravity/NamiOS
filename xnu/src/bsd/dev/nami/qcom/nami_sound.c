@@ -635,7 +635,11 @@ smmu_on(void)
 		if ((used[c / 64] & (1ull << (c % 64))) || rd(sm.gr1 + 4 * c) != 0) {
 			continue;
 		}
-		cbp = ml_io_map((vm_offset_t)(snd_smmu_pa + (sm.npage + c) * sm.psize), 0x1000);
+		/* Unmappable: an ml_io_map() mapping is permanent and unmapping one panics. */
+		cbp = nami_kpi_io_map(snd_smmu_pa + (sm.npage + c) * sm.psize, 0x1000, NAMI_IO_MAP_DEVICE);
+		if (cbp == 0) {
+			continue;
+		}
 		if (rd(cbp) & 1) {
 			nami_kpi_io_unmap(cbp, 0x1000);
 			continue;

@@ -8,7 +8,7 @@
  * rebuilding shared logic drivers.
  *
  * Dual-compiles in XNU (KERNEL), standalone !in_tree SDK kexts (KERNEL), and
- * host C/C++ unit tests (!KERNEL). Additive under NAMI_KPI_ABI_VERSION = 1u.
+ * host C/C++ unit tests (!KERNEL). Part of the KPI (NAMI_KPI_ABI_VERSION, nami_kpi.h).
  */
 #ifndef _NAMI_PROFILE_H_
 #define _NAMI_PROFILE_H_

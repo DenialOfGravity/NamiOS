@@ -308,7 +308,8 @@ sweet_ipcc_init(void)
 		if (!nami_soc_irq(NAMI_IRQ_IPCC, &ipcc_intid)) {
 			SAY("missing ipcc board IRQ, polling only\n");
 		} else {
-			ipcc_irq_on = (nami_kpi_irq_attach(ipcc_intid, NAMI_IRQ_LEVEL_HIGH, sweet_ipcc_irq, NULL) == 0);
+			ipcc_irq_on = (nami_kpi_irq_attach(ipcc_intid,
+			    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_MODEM, sweet_ipcc_irq, NULL) == 0);
 			ipcc_irq_armed = ipcc_irq_on;
 			SAY("IPCC INTID %u %s\n", ipcc_intid, ipcc_irq_on ? "attached" : "unavailable (poll)");
 		}

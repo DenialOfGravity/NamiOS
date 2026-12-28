@@ -70,7 +70,6 @@ _sweet_flag_venus_on
 _sweet_flag_venus_rpmh_soft
 _sweet_fp_load
 _sweet_fp_try_load
-_sweet_gic_is_wlan_intid
 _sweet_hid_als_fix_changed
 _sweet_hid_devmotion_post
 _sweet_hid_devmotion_want
@@ -126,6 +125,7 @@ _sweet_stall_beat
 _sweet_stall_hb
 _sweet_stall_idle
 _sweet_stall_start
+_sweet_stall_wdt_setup
 _sweet_syssleep_alarm_rel_get
 _sweet_syssleep_clear_alarm
 _sweet_syssleep_last_wake

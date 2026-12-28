@@ -1636,7 +1636,8 @@ sw_ce_irq_attach_once(void)
 			WLOG("ce: missing wlan_ce%u board IRQ, polling", c);
 			continue;
 		}
-		if (nami_kpi_irq_attach(ce_intid[c], NAMI_IRQ_LEVEL_HIGH, sw_ce_irq, (void *)(uintptr_t)c) == 0) {
+		if (nami_kpi_irq_attach(ce_intid[c],
+		    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_WLAN, sw_ce_irq, (void *)(uintptr_t)c) == 0) {
 			nami_kpi_irq_set_mask(ce_intid[c], true);
 			mask |= (1u << c);
 		}
@@ -2250,7 +2251,19 @@ static uint32_t sw_my_ip6_n;
 static uint8_t sw_my_ip6_full[2][16];   /* PWR-03: slot 0 = link-local fe80::, slot 1 = global/ULA unicast for NS offload */
 static uint32_t sw_my_ip6_valid;        /* bit 0 = slot 0 valid, bit 1 = slot 1 valid */
 extern uint32_t sweet_syssleep_last_wake(uint32_t *sleep_no);
-extern bool sweet_gic_is_wlan_intid(uint32_t intid);
+static bool
+sw_is_wlan_intid(uint32_t intid)
+{
+	if (intid == 0) {
+		return false;
+	}
+	for (unsigned c = 0; c < sizeof(ce_intid) / sizeof(ce_intid[0]); c++) {
+		if (ce_intid[c] == intid) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void
 wk_count(const struct sw_wk *w)
@@ -5757,7 +5770,7 @@ sweet_wlan_syssleep(bool enter)
 	lck_mtx_lock(&sw_lock);
 	if (!enter) {
 		uint32_t no;
-		bool wl = sweet_gic_is_wlan_intid(sweet_syssleep_last_wake(&no)) && no != sw_wk_no;
+		bool wl = sw_is_wlan_intid(sweet_syssleep_last_wake(&no)) && no != sw_wk_no;
 		sw_slp_in = false;
 		sw_wk_wakes += wl ? 1 : 0;
 		if (wl && sw_wk_have) {

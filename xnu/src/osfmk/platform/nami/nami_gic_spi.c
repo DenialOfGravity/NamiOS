@@ -22,13 +22,24 @@
 SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = 27;
 
 #define GICD_TYPER              0x0004
+#define GICD_TYPER_ESPI         (1u << 8)
 #define GICD_TYPER_NO1N         (1u << 25)
+#define GICD_TYPER_ESPI_RANGE(t) (((t) >> 27) & 0x1fu)
 #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
 #define GICD_ICENABLER(n)       (0x0180 + 4 * (n))
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
 #define GICD_ICFGR(n)           (0x0C00 + 4 * (n))
 #define GICD_IROUTER(n)         (0x6000 + 8 * (n))
-#define NAMI_SPI_MAX            1020
+/* GICv3.1 Extended SPI registers (Arm IHI 0069G §12.9), indexed by n = intid - 4096 */
+#define GICD_IGROUPRE(n)        (0x1000 + 4 * (n))
+#define GICD_ISENABLERE(n)      (0x1200 + 4 * (n))
+#define GICD_ICENABLERE(n)      (0x1400 + 4 * (n))
+#define GICD_IPRIORITYRE(n)     (0x2000 + (n))
+#define GICD_ICFGRE(n)          (0x3000 + 4 * (n))
+#define GICD_IROUTERE(n)        (0x8000 + 8 * (n))
+
+#define NAMI_SPI_MAX            1020u
+#define NAMI_ESPI_COUNT         (NAMI_GIC_ESPI_MAX - NAMI_GIC_ESPI_BASE) /* 1024 */
 
 /* Portable negative errno values (osfmk does not pull in bsd/sys/errno.h). */
 #define NAMI_IRQ_ENODEV         19
@@ -47,12 +58,67 @@ nami_gic_write32(vm_offset_t addr, uint32_t value)
 	*((volatile uint32_t *)addr) = value;
 }
 
-static struct {
-	void (*fn)(void *arg);
-	void *arg;
-	bool  wake;
-} nami_spi[NAMI_SPI_MAX];
+struct nami_irq_slot {
+	void   (*fn)(void *arg);
+	void    *arg;
+	bool     wake;
+	uint8_t  wake_class;
+};
+
+static struct nami_irq_slot nami_spi[NAMI_SPI_MAX];
+static struct nami_irq_slot nami_espi[NAMI_ESPI_COUNT];
+static bool (*_Atomic nami_lpi_dispatcher)(uint32_t intid);
 static uint32_t _Atomic nami_spi_lock;
+
+static uint32_t
+nami_gic_espi_limit(vm_offset_t gicd_base)
+{
+	if (gicd_base == 0) {
+		return 0;
+	}
+	uint32_t typer = nami_gic_read32(gicd_base + GICD_TYPER);
+	if ((typer & GICD_TYPER_ESPI) == 0) {
+		return 0;
+	}
+	uint32_t count = 32u * (GICD_TYPER_ESPI_RANGE(typer) + 1u);
+	if (count > NAMI_ESPI_COUNT) {
+		count = NAMI_ESPI_COUNT;
+	}
+	return NAMI_GIC_ESPI_BASE + count;
+}
+
+static bool
+nami_gic_is_valid_spi(vm_offset_t gicd_base, uint32_t intid, bool *is_espi)
+{
+	if (intid >= 32u && intid < NAMI_SPI_MAX) {
+		if (is_espi != NULL) {
+			*is_espi = false;
+		}
+		return true;
+	}
+	if (intid >= NAMI_GIC_ESPI_BASE && intid < NAMI_GIC_ESPI_MAX) {
+		uint32_t lim = nami_gic_espi_limit(gicd_base);
+		if (intid < lim) {
+			if (is_espi != NULL) {
+				*is_espi = true;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+static struct nami_irq_slot *
+nami_gic_slot(uint32_t intid)
+{
+	if (intid >= 32u && intid < NAMI_SPI_MAX) {
+		return &nami_spi[intid];
+	}
+	if (intid >= NAMI_GIC_ESPI_BASE && intid < NAMI_GIC_ESPI_MAX) {
+		return &nami_espi[intid - NAMI_GIC_ESPI_BASE];
+	}
+	return NULL;
+}
 
 static bool
 nami_spi_lock_irqsave(void)
@@ -143,12 +209,15 @@ nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void *arg), void 
 	if (gicd_base == 0) {
 		return -NAMI_IRQ_ENODEV;
 	}
-	if (intid < 32 || intid >= NAMI_SPI_MAX || fn == NULL) {
+	bool is_espi = false;
+	if (!nami_gic_is_valid_spi(gicd_base, intid, &is_espi) || fn == NULL) {
 		return -NAMI_IRQ_EINVAL;
 	}
+	struct nami_irq_slot *slot = nami_gic_slot(intid);
 	bool edge = (flags & NAMI_GIC_IRQ_EDGE_RISING) != 0;
 	bool route_any = (flags & NAMI_GIC_IRQ_ROUTE_ANY) != 0;
 	bool wake = (flags & NAMI_GIC_IRQ_WAKE_SOURCE) != 0;
+	uint8_t wake_class = wake ? (uint8_t)((flags >> NAMI_GIC_IRQ_WAKE_CLASS_SH) & NAMI_GIC_IRQ_WAKE_CLASS_MSK) : 0u;
 	bool start_masked = (flags & NAMI_GIC_IRQ_START_MASKED) != 0;
 	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1") & 0xFF00FFFFFFULL;
 	uint64_t route = mpidr;
@@ -157,24 +226,46 @@ nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void *arg), void 
 	}
 
 	bool ie = nami_spi_lock_irqsave();
-	nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
-	nami_gicd_rwp(gicd_base);
-	nami_spi[intid].arg = arg;
-	nami_spi[intid].fn = fn;
-	nami_spi[intid].wake = wake;
-	__builtin_arm_dmb(DMB_ISH);
-	uint32_t cfg = nami_gic_read32(gicd_base + GICD_ICFGR(intid / 16));
-	uint32_t bit = 2u << (2 * (intid % 16));
-	nami_gic_write32(gicd_base + GICD_ICFGR(intid / 16), edge ? (cfg | bit) : (cfg & ~bit));
-	*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = 0xA0;
-	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
-	if (!start_masked) {
-		nami_gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+	if (is_espi) {
+		uint32_t n = intid - NAMI_GIC_ESPI_BASE;
+		nami_gic_write32(gicd_base + GICD_ICENABLERE(n / 32u), 1u << (n % 32u));
+		nami_gicd_rwp(gicd_base);
+		slot->arg = arg;
+		slot->fn = fn;
+		slot->wake = wake;
+		slot->wake_class = wake_class;
+		__builtin_arm_dmb(DMB_ISH);
+		uint32_t grp = nami_gic_read32(gicd_base + GICD_IGROUPRE(n / 32u));
+		nami_gic_write32(gicd_base + GICD_IGROUPRE(n / 32u), grp | (1u << (n % 32u)));
+		uint32_t cfg = nami_gic_read32(gicd_base + GICD_ICFGRE(n / 16u));
+		uint32_t bit = 2u << (2u * (n % 16u));
+		nami_gic_write32(gicd_base + GICD_ICFGRE(n / 16u), edge ? (cfg | bit) : (cfg & ~bit));
+		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYRE(n)) = 0xA0;
+		*(volatile uint64_t *)(gicd_base + GICD_IROUTERE(n)) = route;
+		if (!start_masked) {
+			nami_gic_write32(gicd_base + GICD_ISENABLERE(n / 32u), 1u << (n % 32u));
+		}
+	} else {
+		nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32u), 1u << (intid % 32u));
+		nami_gicd_rwp(gicd_base);
+		slot->arg = arg;
+		slot->fn = fn;
+		slot->wake = wake;
+		slot->wake_class = wake_class;
+		__builtin_arm_dmb(DMB_ISH);
+		uint32_t cfg = nami_gic_read32(gicd_base + GICD_ICFGR(intid / 16u));
+		uint32_t bit = 2u << (2u * (intid % 16u));
+		nami_gic_write32(gicd_base + GICD_ICFGR(intid / 16u), edge ? (cfg | bit) : (cfg & ~bit));
+		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = 0xA0;
+		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+		if (!start_masked) {
+			nami_gic_write32(gicd_base + GICD_ISENABLER(intid / 32u), 1u << (intid % 32u));
+		}
 	}
 	nami_gicd_rwp(gicd_base);
 	nami_spi_unlock_irqrestore(ie);
-	kprintf("SWEET GIC: SPI intid %u (%s%s) attached, routed to 0x%llx\n",
-	    intid, edge ? "edge" : "level", wake ? ", wake" : "", route);
+	kprintf("SWEET GIC: %s intid %u (%s%s) attached, routed to 0x%llx\n",
+	    is_espi ? "ESPI" : "SPI", intid, edge ? "edge" : "level", wake ? ", wake" : "", route);
 	return 0;
 }
 
@@ -185,15 +276,23 @@ nami_gic_irq_detach(uint32_t intid)
 	if (gicd_base == 0) {
 		return -NAMI_IRQ_ENODEV;
 	}
-	if (intid < 32 || intid >= NAMI_SPI_MAX) {
+	bool is_espi = false;
+	if (!nami_gic_is_valid_spi(gicd_base, intid, &is_espi)) {
 		return -NAMI_IRQ_EINVAL;
 	}
+	struct nami_irq_slot *slot = nami_gic_slot(intid);
 	bool ie = nami_spi_lock_irqsave();
-	nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+	if (is_espi) {
+		uint32_t n = intid - NAMI_GIC_ESPI_BASE;
+		nami_gic_write32(gicd_base + GICD_ICENABLERE(n / 32u), 1u << (n % 32u));
+	} else {
+		nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32u), 1u << (intid % 32u));
+	}
 	nami_gicd_rwp(gicd_base);
-	nami_spi[intid].fn = NULL;
-	nami_spi[intid].arg = NULL;
-	nami_spi[intid].wake = false;
+	slot->fn = NULL;
+	slot->arg = NULL;
+	slot->wake = false;
+	slot->wake_class = 0;
 	__builtin_arm_dmb(DMB_ISH);
 	nami_spi_unlock_irqrestore(ie);
 	return 0;
@@ -203,9 +302,17 @@ void
 nami_gic_irq_set_mask(uint32_t intid, bool masked)
 {
 	vm_offset_t gicd_base = sweet_gic_gicd_base();
-	if (intid >= 32 && intid < NAMI_SPI_MAX && gicd_base != 0) {
-		nami_gic_write32(gicd_base + (masked ? GICD_ICENABLER(intid / 32) : GICD_ISENABLER(intid / 32)),
-		    1u << (intid % 32));
+	bool is_espi = false;
+	if (gicd_base == 0 || !nami_gic_is_valid_spi(gicd_base, intid, &is_espi)) {
+		return;
+	}
+	if (is_espi) {
+		uint32_t n = intid - NAMI_GIC_ESPI_BASE;
+		nami_gic_write32(gicd_base + (masked ? GICD_ICENABLERE(n / 32u) : GICD_ISENABLERE(n / 32u)),
+		    1u << (n % 32u));
+	} else {
+		nami_gic_write32(gicd_base + (masked ? GICD_ICENABLER(intid / 32u) : GICD_ISENABLER(intid / 32u)),
+		    1u << (intid % 32u));
 	}
 }
 
@@ -216,7 +323,8 @@ nami_gic_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any)
 	if (gicd_base == 0) {
 		return -NAMI_IRQ_ENODEV;
 	}
-	if (intid < 32 || intid >= NAMI_SPI_MAX) {
+	bool is_espi = false;
+	if (!nami_gic_is_valid_spi(gicd_base, intid, &is_espi)) {
 		return -NAMI_IRQ_EINVAL;
 	}
 	uint64_t route;
@@ -229,7 +337,12 @@ nami_gic_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any)
 		route = mpidr_or_any & 0xFF00FFFFFFULL;
 	}
 	bool ie = nami_spi_lock_irqsave();
-	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+	if (is_espi) {
+		uint32_t n = intid - NAMI_GIC_ESPI_BASE;
+		*(volatile uint64_t *)(gicd_base + GICD_IROUTERE(n)) = route;
+	} else {
+		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+	}
 	nami_gicd_rwp(gicd_base);
 	nami_spi_unlock_irqrestore(ie);
 	return 0;
@@ -238,10 +351,45 @@ nami_gic_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any)
 bool
 nami_gic_irq_is_wake(uint32_t intid)
 {
-	if (intid < 32 || intid >= NAMI_SPI_MAX) {
-		return false;
+	struct nami_irq_slot *slot = nami_gic_slot(intid);
+	return (slot != NULL) ? slot->wake : false;
+}
+
+uint8_t
+nami_gic_irq_wake_class(uint32_t intid)
+{
+	struct nami_irq_slot *slot = nami_gic_slot(intid);
+	return (slot != NULL && slot->wake) ? slot->wake_class : 0u;
+}
+
+uint32_t
+nami_gic_collect_wake_irqs(struct nami_gic_wake_irq *out, uint32_t max_count)
+{
+	uint32_t n = 0;
+	if (out == NULL || max_count == 0) {
+		return 0;
 	}
-	return nami_spi[intid].wake;
+	for (uint32_t id = 32u; id < NAMI_SPI_MAX && n < max_count; id++) {
+		if (nami_spi[id].wake && nami_spi[id].fn != NULL) {
+			out[n].intid = id;
+			out[n].wake_class = nami_spi[id].wake_class;
+			n++;
+		}
+	}
+	for (uint32_t i = 0; i < NAMI_ESPI_COUNT && n < max_count; i++) {
+		if (nami_espi[i].wake && nami_espi[i].fn != NULL) {
+			out[n].intid = NAMI_GIC_ESPI_BASE + i;
+			out[n].wake_class = nami_espi[i].wake_class;
+			n++;
+		}
+	}
+	return n;
+}
+
+void
+nami_gic_register_lpi_dispatcher(bool (*fn)(uint32_t intid))
+{
+	os_atomic_store(&nami_lpi_dispatcher, fn, release);
 }
 
 #if NAMI_KPI_ABI_V1_COMPAT
@@ -299,14 +447,15 @@ sweet_gic_cpu_resume(void)
 bool
 sweet_spi_dispatch(uint32_t intid)
 {
-	if (intid >= NAMI_SPI_MAX) {
+	if (intid >= NAMI_GIC_LPI_BASE) {
+		bool (*lpi_fn)(uint32_t) = os_atomic_load(&nami_lpi_dispatcher, acquire);
+		return (lpi_fn != NULL) ? lpi_fn(intid) : false;
+	}
+	struct nami_irq_slot *slot = nami_gic_slot(intid);
+	if (slot == NULL || slot->fn == NULL) {
 		return false;
 	}
-	void (*fn)(void *) = nami_spi[intid].fn;
-	if (fn == NULL) {
-		return false;
-	}
-	fn(nami_spi[intid].arg);
+	slot->fn(slot->arg);
 	return true;
 }
 

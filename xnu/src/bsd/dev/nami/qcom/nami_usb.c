@@ -3968,7 +3968,8 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 		printf("SWEET USB: missing usb_dwc3 board IRQ, polling only\n");
 		ud_irq_on = false;
 	} else {
-		ud_irq_on = (nami_kpi_irq_attach(dwc3_intid, NAMI_IRQ_LEVEL_HIGH, ud_irq, NULL) == 0);
+		ud_irq_on = (nami_kpi_irq_attach(dwc3_intid,
+		    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_USB, ud_irq, NULL) == 0);
 		printf("SWEET USB: event IRQ INTID %u %s\n", dwc3_intid, ud_irq_on ? "attached" : "unavailable (poll)");
 	}
 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {

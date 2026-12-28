@@ -323,7 +323,8 @@ keys_irq_init(void)
 	keys_src[KSRC_USBIN].live = keys_src[KSRC_USBIN].present && keys_src_arm(KSRC_USBIN);
 	keys_wr(keys_pdc, KEYS_PDC_CFG(keys_pdc_pin), (cfg & ~7u) | KEYS_PDC_HIGH);
 	keys_wr(keys_pdc, KEYS_PDC_ENABLE, en | (1u << keys_pdc_pin));
-	keys_irq_live = (nami_kpi_irq_attach(keys_irq_intid, NAMI_IRQ_LEVEL_HIGH, keys_irq, NULL) == 0);
+	keys_irq_live = (nami_kpi_irq_attach(keys_irq_intid,
+	    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_PWRKEY, keys_irq, NULL) == 0);
 	printf("SWEET KEYS: irq: %s intid %u, usbin %d, pdc cfg %#x enable %#x\n", keys_irq_live ? "live" : "NO SPI",
 	    keys_irq_intid, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG(keys_pdc_pin)),
 	    keys_rd(keys_pdc, KEYS_PDC_ENABLE));

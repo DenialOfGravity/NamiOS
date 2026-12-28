@@ -11,7 +11,7 @@
     "   {"
     "     'IOClass'         = NamiCPU;"
     "     'IOProviderClass' = IOPlatformDevice;"
-    "     'IONameMatch'     = 'qcom,kryo470';"
+    "     'IONameMatch'     = ('arm,armv8', 'ARM,v8', 'qcom,kryo470');"
     "     'IOProbeScore'    = 10000:32;"
     "   },"
     "   {"

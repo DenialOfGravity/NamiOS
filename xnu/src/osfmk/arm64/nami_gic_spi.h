@@ -24,21 +24,43 @@ vm_offset_t sweet_gic_pe_base(void);
 void nami_gic_init_vtimer(DTEntry entry);
 void nami_gic_pe_init_tail(vm_offset_t gicd_base, vm_offset_t gicr_pe_base);
 
-/* Multi-SoC IRQ flags matching core/nami_kpi.h NAMI_IRQ_* (SYS-43). */
-#define NAMI_GIC_IRQ_LEVEL_HIGH    0x00u
-#define NAMI_GIC_IRQ_EDGE_RISING   (1u << 0)
-#define NAMI_GIC_IRQ_ROUTE_ANY     (1u << 1)
-#define NAMI_GIC_IRQ_WAKE_SOURCE   (1u << 2)
-#define NAMI_GIC_IRQ_START_MASKED  (1u << 3)
-#define NAMI_GIC_IRQ_AFFINITY_ANY  (~0ULL)
+/* Multi-SoC IRQ flags matching core/nami_kpi.h NAMI_IRQ_* (SYS-43, SYS-44). */
+#define NAMI_GIC_IRQ_LEVEL_HIGH     0x00u
+#define NAMI_GIC_IRQ_EDGE_RISING    (1u << 0)
+#define NAMI_GIC_IRQ_ROUTE_ANY      (1u << 1)
+#define NAMI_GIC_IRQ_WAKE_SOURCE    (1u << 2)
+#define NAMI_GIC_IRQ_START_MASKED   (1u << 3)
+#define NAMI_GIC_IRQ_WAKE_CLASS_SH  4u
+#define NAMI_GIC_IRQ_WAKE_CLASS_MSK 0x0Fu
+#define NAMI_GIC_WAKE_GENERIC       0u
+#define NAMI_GIC_WAKE_PWRKEY        1u
+#define NAMI_GIC_WAKE_MODEM         2u
+#define NAMI_GIC_WAKE_DATA          3u
+#define NAMI_GIC_WAKE_USB           4u
+#define NAMI_GIC_WAKE_WLAN          5u
+#define NAMI_GIC_IRQ_AFFINITY_ANY   (~0ULL)
 
-/* Consolidated GICv3 IRQ backend (backs core/nami_kpi.c nami_kpi_irq_*). */
+struct nami_gic_wake_irq {
+	uint32_t intid;
+	uint8_t  wake_class; /* NAMI_GIC_WAKE_* */
+};
+
+/* Consolidated GICv3/GICv4 IRQ backend (backs core/nami_kpi.c nami_kpi_irq_*).
+ * Supports standard SPIs (32..1019), GICv3.1 Extended SPIs (4096..5119 when
+ * GICD_TYPER.ESPI=1), and an LPI dispatcher hook (>= 8192) for future ITS kexts. */
+#define NAMI_GIC_ESPI_BASE         4096u
+#define NAMI_GIC_ESPI_MAX          5120u
+#define NAMI_GIC_LPI_BASE          8192u
+
 extern uint32_t sweet_vtimer_intid;
 int  nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void *arg), void *arg);
 int  nami_gic_irq_detach(uint32_t intid);
 void nami_gic_irq_set_mask(uint32_t intid, bool masked);
 int  nami_gic_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any);
 bool nami_gic_irq_is_wake(uint32_t intid);
+uint8_t  nami_gic_irq_wake_class(uint32_t intid);
+uint32_t nami_gic_collect_wake_irqs(struct nami_gic_wake_irq *out, uint32_t max_count);
+void nami_gic_register_lpi_dispatcher(bool (*fn)(uint32_t intid));
 
 bool sweet_spi_dispatch(uint32_t intid);
 void sweet_gic_cpu_resume(void);

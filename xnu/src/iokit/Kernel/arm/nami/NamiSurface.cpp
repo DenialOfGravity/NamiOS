@@ -254,7 +254,24 @@ sweet_surface_ubwc_boot(void)
 uint64_t
 sweet_surface_scan_len(void)
 {
-	return sweet_surface_ubwc_boot() != 0 ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
+	struct nami_display_caps dcaps;
+	uint64_t base_len = sweet_surface_ubwc_boot() != 0 ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
+	if (nami_display_caps_get(&dcaps)) {
+		if (dcaps.scanout_slot_len != 0) {
+			return (dcaps.scanout_slot_len + 0x3fffULL) & ~0x3fffULL;
+		}
+		/* Auto-size for high-resolution (e.g. QHD+ 1440x3120) displays + 128 KiB modifier metadata headroom. */
+		uint64_t pw = dcaps.panel_width > dcaps.logical_width ? dcaps.panel_width : dcaps.logical_width;
+		uint64_t ph = dcaps.panel_height > dcaps.logical_height ? dcaps.panel_height : dcaps.logical_height;
+		if (pw > 0 && ph > 0) {
+			uint64_t row = (pw * 4ULL + 255ULL) & ~255ULL;
+			uint64_t need = (row * ((ph + 15ULL) & ~15ULL) + 0x20000ULL + 0x3fffULL) & ~0x3fffULL;
+			if (need > base_len) {
+				return need;
+			}
+		}
+	}
+	return base_len;
 }
 
 /*
@@ -335,34 +352,47 @@ sweet_scan_release(NamiSurface *s)
 }
 
 /*
- * The slot's memory, made on first use: the carve-out (slot 0) or, 0979, the GPU pool: HLOS RAM below 4 GB that XNU
- * does not manage (0xc4000000.., sweet_gpu.c gpool_ranges). r36a asked XNU for contiguous RAM below 4 GB and got
- * none: on redfin XNU's RAM starts at 4 GB (mkadt.py --highmem), and SRC0_ADDR is 32 bits with the MDP's SMMU bank
- * not translating. Pool memory is unmanaged like the carve-out: mapped write-combined, no cache maintenance.
+ * The slot's memory, made on first use: optional bootloader carve-out (slot 0,
+ * advertised via nami_display_caps.scanout_carve_pa) or GPU/DMA pool RAM.
+ * Physical address ceiling (scanout_max_pa) is driven by nami_display_caps so
+ * 32-bit bypass DPUs (e.g. SM7250 MDP) enforce <4 GiB while IOMMU-backed DPUs
+ * (Exynos/Tensor/MediaTek) allow arbitrary 64-bit DMA addresses (SYS-44).
  */
 static bool
 sweet_scan_make_locked(uint32_t n)
 {
-	uint64_t pa = 0;
-	if (n == 0) {
-		if (!nami_soc_pa(NAMI_PA_MDSS_CARVE, &pa)) {
-			IOLog("SWEET SURF: missing mdss_carve board address\n");
-			return false;
+	struct nami_display_caps dcaps;
+	bool has_dcaps = nami_display_caps_get(&dcaps);
+	uint64_t len = sweet_surface_scan_len();
+	uint64_t max_pa = 0;
+	uint64_t carve_pa = 0;
+	if (has_dcaps) {
+		max_pa = dcaps.scanout_max_pa;
+		carve_pa = dcaps.scanout_carve_pa;
+	} else {
+		/* Legacy fallback before DPU registers caps: honor board mdss_carve if present. */
+		if (nami_board_prop_u64("mdss_carve", &carve_pa) && carve_pa != 0) {
+			max_pa = (1ULL << 32);
 		}
 	}
-	if (n != 0) {
+
+	uint64_t pa = 0;
+	bool use_carve = (n == 0 && carve_pa != 0);
+	if (use_carve) {
+		pa = carve_pa;
+	} else {
 		if (sweet_scan_ram_failed) {
 			return false;
 		}
-		pa = 0;
-		if (nami_gpu_pool_alloc(sweet_surface_scan_len(), &pa) != 0 || pa == 0 || pa + sweet_surface_scan_len() > (1ULL << 32)) {
-			IOLog("SWEET SURF: scanout slot %u: no %#llx bytes in the GPU pool below 4 GB (%#llx): no more RAM slots\n", n,
-			    sweet_surface_scan_len(), pa);
-			sweet_scan_ram_failed = true;   /* (a pool block above 4 GB would leak: the ranges are all below) */
+		if (nami_gpu_pool_alloc(len, &pa) != 0 || pa == 0 ||
+		    (max_pa != 0 && pa + len > max_pa)) {
+			IOLog("SWEET SURF: scanout slot %u: no %#llx bytes in GPU pool (pa=%#llx max_pa=%#llx): no more RAM slots\n",
+			    n, len, pa, max_pa);
+			sweet_scan_ram_failed = true;
 			return false;
 		}
 	}
-	sweet_scan_slot[n].md = IOMemoryDescriptor::withPhysicalAddress(pa, sweet_surface_scan_len(), kIODirectionInOut);
+	sweet_scan_slot[n].md = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
 	sweet_scan_slot[n].pa = pa;
 	return sweet_scan_slot[n].md != NULL;
 }
@@ -450,7 +480,12 @@ sweet_scan_claim(NamiSurface *s)
 	    s->elementHeight != 1) {
 		return "not one-plane BGRA";
 	}
-	if (s->offset != 0 || (s->bytesPerRow & 63) != 0 || s->bytesPerRow > 0xffff || s->allocSize > sweet_surface_scan_len()) {
+	struct nami_display_caps dcaps;
+	uint32_t row_align = 64u;
+	if (nami_display_caps_get(&dcaps) && dcaps.scanout_align != 0) {
+		row_align = dcaps.scanout_align;
+	}
+	if (s->offset != 0 || (s->bytesPerRow % row_align) != 0 || s->bytesPerRow > 0xffff || s->allocSize > sweet_surface_scan_len()) {
 		return "offset, rows or size";
 	}
 	proc_selfname(name, sizeof(name));

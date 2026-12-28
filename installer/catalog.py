@@ -51,6 +51,9 @@ class DeviceProfile:
     soc_addrs: dict[str, int]
     status: str = "reference"
     fdt_first: bool = False
+    boot_ramdisk_partition: str = "boot"
+    init_boot_partition_size: int = 8 * 1024 * 1024
+    vendor_boot_partition_size: int = 64 * 1024 * 1024
 
     @property
     def base_bootargs(self) -> list[str]:
@@ -77,8 +80,8 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
     dev = raw["device"]
     ios = raw["ios"]
     boot = raw["boot"]
-    adt = dict(raw["adt"])
-    fw = raw["firmware"]
+    adt = dict(raw.get("adt") or {})
+    fw = raw.get("firmware") or {}
     soc_addrs = {k: int(v) for k, v in raw.get("soc", {}).get("addrs", {}).items()}
     return DeviceProfile(
         codename=str(dev["codename"]),
@@ -87,14 +90,14 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         soc=str(dev["soc"]),
         soc_codename=str(dev.get("soc_codename", "")),
         soc_marketing=str(dev.get("soc_marketing", "")),
-        gpu=str(dev["gpu"]),
-        gpu_chip_id=int(dev["gpu_chip_id"]),
+        gpu=str(dev.get("gpu", "")),
+        gpu_chip_id=int(dev.get("gpu_chip_id", 0)),
         ios_version=str(ios["version"]),
         ios_build=str(ios["build"]),
         ios_product_main=str(ios["product_main"]),
         ios_device_class_main=str(ios["device_class_main"]),
-        ios_product_touchid=str(ios["product_touchid"]),
-        ios_device_class_touchid=str(ios["device_class_touchid"]),
+        ios_product_touchid=str(ios.get("product_touchid", ios["product_main"])),
+        ios_device_class_touchid=str(ios.get("device_class_touchid", ios["device_class_main"])),
         boot_partition_size=int(boot["partition_size"]),
         boot_header_version=str(boot["header_version"]),
         boot_os_version=str(boot["os_version"]),
@@ -105,13 +108,16 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         touchid_cmdline=tuple(str(x) for x in boot.get("touchid_cmdline", ())),
         boot_defaults={str(k): str(v) for k, v in boot.get("defaults", {}).items()},
         adt_config=adt,
-        gpu_boot_fw_files=tuple(str(x) for x in fw["gpu_boot_files"]),
+        gpu_boot_fw_files=tuple(str(x) for x in fw.get("gpu_boot_files", ())),
         wlan_board_data=str(fw.get("wlan_board_data", "")),
         modem_rfc=str(fw.get("modem_rfc", "")),
         factory_hint=str(fw.get("factory_hint", "")),
         soc_addrs=soc_addrs,
         status=str(dev.get("status", "reference")),
         fdt_first=bool(raw.get("soc", {}).get("fdt_first", False)),
+        boot_ramdisk_partition=str(boot.get("ramdisk_partition", "boot")).strip().lower() or "boot",
+        init_boot_partition_size=int(boot.get("init_boot_partition_size", 8 * 1024 * 1024)),
+        vendor_boot_partition_size=int(boot.get("vendor_boot_partition_size", 64 * 1024 * 1024)),
     )
 
 

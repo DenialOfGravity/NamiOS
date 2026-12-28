@@ -609,6 +609,9 @@ def build_boot_image(
     log: LogFn = print,
     device: DeviceProfile | None = None,
     dtb_path: Path | None = None,
+    output_init_boot_img: Path | None = None,
+    output_vendor_boot_img: Path | None = None,
+    ramdisk_placement: str | None = None,
 ) -> dict[str, Any]:
     """Build a complete AVB-signed Android boot.img for `device` from scratch (no base image required).
 
@@ -681,6 +684,7 @@ def build_boot_image(
                 mkadt_mod.load_required_board_keys(repo_dir=repo_root),
                 fdt_only=prof.fdt_first,
                 board_only_addrs=board_only,
+                device_data=dev_data,
             )
         except (FileNotFoundError, ValueError) as exc:
             raise InstallerError(f"Boot image ADT board validation failed: {exc}") from exc
@@ -738,10 +742,16 @@ def build_boot_image(
             )
         mp_out = _run(mp_cmd, log)
 
-        # 4. Wrap shim + payload in Android boot image
+        # 4. Wrap shim + payload in Android boot image (supports v2, v3, and v4 with boot/init_boot/vendor_boot)
         tmp_img = t / "boot.img"
         hdr_ver = str(prof.boot_header_version)
-        log(f"  assembling Android v{hdr_ver} boot image (mkbootimg.py)...")
+        placement = (ramdisk_placement or prof.boot_ramdisk_partition or "boot").strip().lower()
+        if placement not in ("boot", "init_boot", "vendor_boot"):
+            raise InstallerError(f"Unsupported [boot].ramdisk_partition={placement!r} (expected boot, init_boot, or vendor_boot)")
+        if placement != "boot" and hdr_ver != "4":
+            raise InstallerError(f"ramdisk_partition={placement!r} requires Android boot header v4 (got v{hdr_ver})")
+
+        log(f"  assembling Android v{hdr_ver} boot image (ramdisk={placement}, mkbootimg.py)...")
         mkb_cmd = [
             sys.executable,
             str(mkb_py),
@@ -749,8 +759,6 @@ def build_boot_image(
             hdr_ver,
             "--kernel",
             str(shim_lz4_path),
-            "--ramdisk",
-            str(payload_bin),
             "--os_version",
             prof.boot_os_version,
             "--os_patch_level",
@@ -760,6 +768,8 @@ def build_boot_image(
             "--output",
             str(tmp_img),
         ]
+        if placement == "boot":
+            mkb_cmd += ["--ramdisk", str(payload_bin)]
         if hdr_ver.isdigit() and int(hdr_ver) < 3:
             mkb_cmd += ["--pagesize", "4096"]
         if hdr_ver == "2":
@@ -769,31 +779,108 @@ def build_boot_image(
                     f"Pass --dtb <path-to-fdt.dtb> (pulled from /sys/firmware/fdt or unpacked from stock boot.img)."
                 )
             mkb_cmd += ["--dtb", str(dtb_path)]
-        elif dtb_path is not None and dtb_path.is_file():
+        elif dtb_path is not None and dtb_path.is_file() and placement != "vendor_boot":
             mkb_cmd += ["--dtb", str(dtb_path)]
         _run(mkb_cmd, log)
+
+        def _avb_sign(img_path: Path, part_name: str, part_size: int) -> None:
+            min_size = ((img_path.stat().st_size + 65536 + 0x100000 - 1) // 0x100000) * 0x100000
+            eff_size = max(part_size, min_size)
+            _run(
+                [
+                    sys.executable,
+                    str(avb_py),
+                    "add_hash_footer",
+                    "--image",
+                    str(img_path),
+                    "--partition_size",
+                    str(eff_size),
+                    "--partition_name",
+                    part_name,
+                    "--salt",
+                    prof.boot_avb_salt,
+                    "--hash_algorithm",
+                    "sha256",
+                ],
+                log,
+            )
 
         # 5. Add AVB hash footer (algorithm NONE, deterministic salt from device.toml)
         part_mib = prof.boot_partition_size // (1024 * 1024)
         log(f"  signing AVB hash footer ({part_mib} MiB boot partition)...")
-        _run(
-            [
+        _avb_sign(tmp_img, "boot", prof.boot_partition_size)
+
+        extra_outputs: dict[str, Any] = {}
+        if hdr_ver == "4" and placement == "init_boot":
+            tmp_init_boot = t / "init_boot.img"
+            ib_target = output_init_boot_img or (
+                output_boot_img.with_name("init_boot.img")
+                if output_boot_img.name == "boot.img"
+                else output_boot_img.with_name(f"{output_boot_img.stem}-init_boot.img")
+            )
+            log(f"  assembling Android v4 init_boot image ({ib_target.name})...")
+            _run(
+                [
+                    sys.executable,
+                    str(mkb_py),
+                    "--header_version",
+                    "4",
+                    "--ramdisk",
+                    str(payload_bin),
+                    "--os_version",
+                    prof.boot_os_version,
+                    "--os_patch_level",
+                    prof.boot_os_patch_level,
+                    "--output",
+                    str(tmp_init_boot),
+                ],
+                log,
+            )
+            _avb_sign(tmp_init_boot, "init_boot", prof.init_boot_partition_size)
+            ib_target.parent.mkdir(parents=True, exist_ok=True)
+            ib_part = ib_target.with_suffix(".img.part")
+            shutil.copy2(tmp_init_boot, ib_part)
+            os.replace(ib_part, ib_target)
+            extra_outputs["init_boot_path"] = str(ib_target)
+            extra_outputs["init_boot_sha256"] = sha256_file(ib_target)
+            extra_outputs["init_boot_size_bytes"] = ib_target.stat().st_size
+        elif hdr_ver == "4" and placement == "vendor_boot":
+            tmp_vendor_boot = t / "vendor_boot.img"
+            vb_target = output_vendor_boot_img or (
+                output_boot_img.with_name("vendor_boot.img")
+                if output_boot_img.name == "boot.img"
+                else output_boot_img.with_name(f"{output_boot_img.stem}-vendor_boot.img")
+            )
+            log(f"  assembling Android v4 vendor_boot image ({vb_target.name})...")
+            vb_cmd = [
                 sys.executable,
-                str(avb_py),
-                "add_hash_footer",
-                "--image",
-                str(tmp_img),
-                "--partition_size",
-                str(prof.boot_partition_size),
-                "--partition_name",
-                "boot",
-                "--salt",
-                prof.boot_avb_salt,
-                "--hash_algorithm",
-                "sha256",
-            ],
-            log,
-        )
+                str(mkb_py),
+                "--header_version",
+                "4",
+                "--pagesize",
+                "4096",
+                "--vendor_cmdline",
+                prof.boot_header_cmdline,
+                "--ramdisk_type",
+                "platform",
+                "--ramdisk_name",
+                "namios",
+                "--vendor_ramdisk_fragment",
+                str(payload_bin),
+                "--vendor_boot",
+                str(tmp_vendor_boot),
+            ]
+            if dtb_path is not None and dtb_path.is_file():
+                vb_cmd += ["--dtb", str(dtb_path)]
+            _run(vb_cmd, log)
+            _avb_sign(tmp_vendor_boot, "vendor_boot", prof.vendor_boot_partition_size)
+            vb_target.parent.mkdir(parents=True, exist_ok=True)
+            vb_part = vb_target.with_suffix(".img.part")
+            shutil.copy2(tmp_vendor_boot, vb_part)
+            os.replace(vb_part, vb_target)
+            extra_outputs["vendor_boot_path"] = str(vb_target)
+            extra_outputs["vendor_boot_sha256"] = sha256_file(vb_target)
+            extra_outputs["vendor_boot_size_bytes"] = vb_target.stat().st_size
 
         part_out = output_boot_img.with_suffix(".img.part")
         shutil.copy2(tmp_img, part_out)
@@ -804,11 +891,14 @@ def build_boot_image(
     return {
         "path": str(output_boot_img),
         "device": prof.codename,
+        "header_version": hdr_ver,
+        "ramdisk_partition": placement,
         "size_bytes": output_boot_img.stat().st_size,
         "sha256": bsha,
         "cmdline": cmdline,
         "kexts": validated_kexts,
         "mkpayload_log": mp_out.strip(),
+        **extra_outputs,
     }
 
 

@@ -22,6 +22,9 @@ MACHINE_TIMEOUT(gicr_wake_timeout_ns, "gicr-wake-timeout", GICR_WAKE_TIMEOUT_NS,
 static vm_offset_t gicd_base;
 static vm_offset_t gicr_base;
 static vm_offset_t gicr_size;
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+static vm_offset_t gicr_stride;
+#endif
 
 static uint32_t
 _gic_read32(vm_offset_t addr)
@@ -50,6 +53,29 @@ _gic_write32(vm_offset_t addr, uint32_t value)
 static vm_offset_t
 find_gicr_pe_base()
 {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	/* Match full Aff3:Aff2:Aff1:Aff0 against GICR_TYPER[63:32] and handle GICv4 VLPIS stride (SYS-44). */
+	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+	uint32_t mpidr_aff = (uint32_t)((mpidr & 0xFFFFFFULL) | (((mpidr >> 32) & 0xFFULL) << 24));
+
+	for (vm_offset_t offset = 0; offset < gicr_size; ) {
+		vm_offset_t gicr_pe_base = gicr_base + offset;
+		uint64_t gicr_typer = gicr_read64(GICR_TYPER);
+		uint32_t aff_value = (uint32_t)(gicr_typer >> GICR_TYPER_AFFINITY_VALUE_SHIFT);
+
+		if (mpidr_aff == aff_value) {
+			return gicr_pe_base;
+		}
+		if (gicr_typer & GICR_TYPER_LAST) {
+			break;
+		}
+		vm_offset_t step = gicr_stride ? gicr_stride :
+		    ((gicr_typer & GICR_TYPER_VLPIS) ? GICR_PE_SIZE_V4 : GICR_PE_SIZE);
+		offset += step;
+	}
+
+	panic("%s: cannot find GICR base for mpidr 0x%llx (aff 0x%x)", __func__, mpidr, mpidr_aff);
+#else
 	// We only care about aff1 and aff0
 	uint32_t phys_id = __builtin_arm_rsr64("MPIDR_EL1") & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
 
@@ -68,6 +94,7 @@ find_gicr_pe_base()
 	}
 
 	panic("%s: cannot find GICR base for core %u", __func__, ml_get_cpu_number(phys_id));
+#endif
 }
 
 #if defined(ARM64_BOARD_CONFIG_NAMI)
@@ -106,6 +133,17 @@ pe_init_fiq()
 
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 		nami_gic_init_vtimer(entry);
+		{
+			void const *sprop = NULL;
+			unsigned int ssz = 0;
+			if (SecureDTGetProperty(entry, "redistributor-stride", &sprop, &ssz) == kSuccess && sprop != NULL) {
+				if (ssz == sizeof(uint64_t)) {
+					gicr_stride = (vm_offset_t)(*(const uint64_t *)sprop);
+				} else if (ssz == sizeof(uint32_t)) {
+					gicr_stride = (vm_offset_t)(*(const uint32_t *)sprop);
+				}
+			}
+		}
 #endif
 
 		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();

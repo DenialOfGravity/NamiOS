@@ -277,7 +277,9 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
             note = mkadt.apply_nami_board(root, repo_dir=repo_dir, codename=codename, device_data=dev_data,
                                           git_sha=kernel_sha, fdt_only=fdt_only)
             required_keys = mkadt.load_required_board_keys(repo_dir=repo_dir, git_sha=kernel_sha)
-            mkadt.validate_nami_board_node(root, required_keys, fdt_only=fdt_only, board_only_addrs=board_only)
+            mkadt.validate_nami_board_node(
+                root, required_keys, fdt_only=fdt_only, board_only_addrs=board_only, device_data=dev_data
+            )
         except (FileNotFoundError, ValueError) as e:
             die(f'adt nami-board: {e}')
         if note:
@@ -547,6 +549,57 @@ def default_base_from_manifest():
     return 'r47a'
 
 
+def _extract_header_version(margs):
+    """Return the string value after --header_version in unpack_bootimg mkbootimg args, or None."""
+    if '--header_version' not in margs:
+        return None
+    idx = margs.index('--header_version')
+    return margs[idx + 1] if idx + 1 < len(margs) else None
+
+
+def repack_boot_image_args(margs, payload_path, shim_path=None, target_header_version=None,
+                           split_init_boot=False):
+    """Rewrite unpack_bootimg --format=mkbootimg args for header v2, v3, or v4.
+
+    Supports:
+      - v2 / v3 / v4 combined boot.img (kernel + ramdisk in boot.img)
+      - v4 split boot.img (kernel only, ramdisk_size=0) + init_boot.img (ramdisk only)
+
+    Returns (boot_margs, init_boot_margs_or_None).
+    """
+    hdr_ver = str(target_header_version or _extract_header_version(margs) or '3')
+    if hdr_ver not in ('2', '3', '4'):
+        raise ValueError(f'unsupported Android boot header version {hdr_ver!r} (expected 2, 3, or 4)')
+    out = list(margs)
+    if '--header_version' in out:
+        out[out.index('--header_version') + 1] = hdr_ver
+    else:
+        out += ['--header_version', hdr_ver]
+    if shim_path is not None:
+        if '--kernel' in out:
+            out[out.index('--kernel') + 1] = shim_path
+        else:
+            out += ['--kernel', shim_path]
+    if split_init_boot:
+        if hdr_ver != '4':
+            raise ValueError(f'split init_boot requires boot header v4 (got v{hdr_ver})')
+        if '--ramdisk' in out:
+            rd = out.index('--ramdisk')
+            del out[rd:rd + 2]
+        ib_args = ['--header_version', '4', '--ramdisk', payload_path]
+        for flag in ('--os_version', '--os_patch_level'):
+            if flag in out:
+                idx = out.index(flag)
+                if idx + 1 < len(out):
+                    ib_args += [flag, out[idx + 1]]
+        return out, ib_args
+    if '--ramdisk' in out:
+        out[out.index('--ramdisk') + 1] = payload_path
+    else:
+        out += ['--ramdisk', payload_path]
+    return out, None
+
+
 def main():
     a = sys.argv[1:]
     if not 2 <= len(a) <= 4:
@@ -618,14 +671,31 @@ def main():
             want = [l.split()[0] for l in open(sums) if l.strip().endswith(kname)]
             if want and want[0] != ksha:
                 die(f'kernel sha256 {ksha} != SHA256SUMS {want[0]}')
-        # --- unpack BASE
+        # --- unpack BASE (supports boot header v2, v3, and v4 including v4 + init_boot.img)
         u = os.path.join(t, 'u')
         args_text = run([sys.executable, os.path.join(mkb, 'unpack_bootimg.py'), '--boot_img', bimg, '--out', u,
                          '--format=mkbootimg'])
         margs = shlex.split(args_text)
-        if '--header_version' not in margs or margs[margs.index('--header_version') + 1] != '3':
-            die(f'!{base}: not a boot image v3 ({args_text.strip()[:300]})')
-        bpay = open(os.path.join(u, 'ramdisk'), 'rb').read()
+        base_hdr_ver = _extract_header_version(margs)
+        if base_hdr_ver not in ('2', '3', '4'):
+            die(f'!{base}: unsupported boot header version {base_hdr_ver!r} (expected 2, 3, or 4; {args_text.strip()[:300]})')
+        init_boot_base = os.environ.get('MKIMAGE_INIT_BOOT', '').strip()
+        if not init_boot_base:
+            cand_ib = os.path.join(bdir, f'redfin-{base}-init_boot.img')
+            if os.path.isfile(cand_ib):
+                init_boot_base = cand_ib
+        split_init_boot = False
+        bpay_path = os.path.join(u, 'ramdisk')
+        if not os.path.isfile(bpay_path) or os.path.getsize(bpay_path) == 0:
+            if base_hdr_ver == '4' and init_boot_base and os.path.isfile(init_boot_base):
+                u_ib = os.path.join(t, 'u_ib')
+                run([sys.executable, os.path.join(mkb, 'unpack_bootimg.py'), '--boot_img', init_boot_base, '--out', u_ib,
+                     '--format=mkbootimg'])
+                bpay_path = os.path.join(u_ib, 'ramdisk')
+                split_init_boot = True
+            else:
+                die(f'!{base}: boot image has no ramdisk (for v4 split images pass MKIMAGE_INIT_BOOT=init_boot.img)')
+        bpay = open(bpay_path, 'rb').read()
         if bpay[:8] not in (b'SWEETXNU', b'NAMIXNU\0'):
             die(f'!{base}: the ramdisk is not a NAMI/SWEETXNU payload')
         adt_off, adt_size = struct.unpack_from('<2Q', bpay, 0x20)
@@ -703,11 +773,13 @@ def main():
             if new_ring_va and new_total_va
             else '0 (ramlog symbols absent from kernel Mach-O)'
         )
-        # --- boot image: BASE's header arguments, the new payload as the ramdisk
-        rd = margs.index('--ramdisk')
-        margs[rd + 1] = pay
+        # --- boot image: BASE's header arguments (v2/v3/v4), with new payload in boot or init_boot
+        target_hdr_ver = os.environ.get('MKIMAGE_HEADER_VERSION', '').strip() or base_hdr_ver
+        if os.environ.get('MKIMAGE_SPLIT_INIT_BOOT', '').strip() == '1':
+            split_init_boot = True
         shim_img = os.path.join(u, 'kernel')
         shim_note = 'shim           from the base'
+        override_shim = None
         if os.environ.get('MKIMAGE_SHIM', '').strip():
             src = resolve_in_p(os.environ['MKIMAGE_SHIM'].strip())
             ssum = os.path.join(os.path.dirname(src), 'SHA256SUMS')
@@ -718,10 +790,21 @@ def main():
                 die(f'MKIMAGE_SHIM {src}: its sha256 is not in {ssum}')
             shim_img = os.path.join(t, 'shim.lz4')
             shutil.copy(src, shim_img)
-            margs[margs.index('--kernel') + 1] = shim_img
+            override_shim = shim_img
             shim_note = f'shim           {src} sha256 {want[0]} (not the base\'s)'
+        try:
+            margs, ib_margs = repack_boot_image_args(
+                margs, pay, shim_path=override_shim,
+                target_header_version=target_hdr_ver, split_init_boot=split_init_boot
+            )
+        except ValueError as e:
+            die(str(e))
         img = os.path.join(t, 'boot.img')
         run([sys.executable, os.path.join(mkb, 'mkbootimg.py')] + margs + ['--output', img])
+        ib_img = None
+        if ib_margs is not None:
+            ib_img = os.path.join(t, 'init_boot.img')
+            run([sys.executable, os.path.join(mkb, 'mkbootimg.py')] + ib_margs + ['--output', ib_img])
         # --- AVB footer with BASE's parameters
         bi = avb_info(avbtool, bimg)
         if bi['props'] or bi['descriptors'] != 1 or bi['Algorithm'] != 'NONE':
@@ -750,6 +833,12 @@ def main():
             die(f'!header arguments differ from {base}: {norm(args2)} vs {norm(margs)}')
         isha = sha256(img)
         shutil.move(img, os.path.join(tmp_out, f'redfin-{name}.img'))
+        if ib_img is not None and os.path.isfile(ib_img):
+            ib_size = max(8 * 1024 * 1024, ((os.path.getsize(ib_img) + 65536 + 0x100000 - 1) // 0x100000) * 0x100000)
+            run([sys.executable, avbtool, 'add_hash_footer', '--image', ib_img, '--partition_size', str(ib_size),
+                 '--partition_name', 'init_boot', '--salt', bi['Salt'],
+                 '--hash_algorithm', bi['Hash Algorithm'] or 'sha256'])
+            shutil.move(ib_img, os.path.join(tmp_out, f'redfin-{name}-init_boot.img'))
     open(os.path.join(tmp_out, f'redfin-{name}.sha256'), 'w').write(f'{isha}  redfin-{name}.img\n')
     open(os.path.join(tmp_out, f'{name}.cmdline'), 'w').write(cl + '\n')
     klog = open(os.path.join(kdir, 'KLOG_PA.txt')).read().strip() if os.path.join(kdir, 'KLOG_PA.txt') and os.path.exists(os.path.join(kdir, 'KLOG_PA.txt')) \

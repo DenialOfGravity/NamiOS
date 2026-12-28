@@ -378,6 +378,14 @@ stops and names the command that makes it. The SDK takes XNU's headers from your
 
 ## 8. Pitfalls
 
+- **No weak stubs (SYS-58).** The base kernel is linked before the kexts, and each kext keeps calling its own copy of what it
+  defines, so a weak default is never replaced. Use an ops table in `core/` that the real driver registers, and handle
+  "nothing registered". `tools/nami-kext-link.py` refuses a symbol that both a kext and the base kernel define, and one that is
+  weak in one kext and strong in another; this holds for any kext, third-party ones too. It cannot see a stub whose real
+  function is in no kext of the set: `tools/layer-audit.py --check --source-only` finds explicit weak definitions, but only in
+  this repository's `bsd/dev/nami`, `iokit/Kernel/arm/nami` and `osfmk/platform/nami`. For your own sources, check that
+  yourself. A few pairs in released packs (v27.3-alpha1 to alpha5) still link, with a warning.
+
 | What you see | Why |
 |---|---|
 | A kext compiles against headers you did not expect | All worktrees share `~/redfin27-build/work/xnu-nodrivers`. Its headers are from whichever commit was built there last. Rebuild the driverless kernel from your branch |

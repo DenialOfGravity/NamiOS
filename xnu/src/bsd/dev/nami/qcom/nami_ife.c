@@ -25,6 +25,7 @@
 #include "nami_sysctl.h"
 #include "nami_kpi.h"
 #include "nami_ife.h"
+#include "nami_qcom_chip.h"
 
 /* ---- Register windows (the bases are cam_ife0 and cam_csid0 in device.toml) ---- */
 /* IFE0's 0x5200 bytes reach into CSID0's page (0xacb3000): only what is used here is mapped */
@@ -434,6 +435,10 @@ static const struct { const char *name; uint32_t cbcr; } ife0_branches[4] = {
 bool
 nami_ife_clocks_up(vm_offset_t camcc)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		printf("SWEET IFE: not an SM7250: not starting\n");
+		return false;
+	}
 	if (!camcc) {
 		return false;
 	}

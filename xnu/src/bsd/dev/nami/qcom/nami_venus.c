@@ -42,6 +42,7 @@
 #include <arm/caches_internal.h>
 #include "nami_stall.h"
 #include "nami_venus_abi.h"
+#include "nami_qcom_chip.h"
 #include "nami_video.h"
 
 /* External XNU / SWEET helpers */
@@ -589,6 +590,9 @@ sv_map_mmio(void)
 {
 	if (sv.mapped) {
 		return 0;
+	}
+	if (!nami_qcom_chip_is_sm7250()) {
+		return ENODEV;
 	}
 	if (!nami_soc_pa(NAMI_PA_GCC, &sv_pa_gcc) ||
 	    !nami_soc_pa(NAMI_PA_EFUSE, &sv_pa_efuse) ||
@@ -5061,6 +5065,12 @@ sweet_venus_init(void)
 		sv_kernel_on = (boot_on != 0) ? 1 : 0;
 	}
 	sv_initialized = true;
+	if (!nami_qcom_chip_is_sm7250()) {
+		sv_kernel_on = 0;       /* SYS-60: no backend: codecs stay in software */
+		SV_SAY("not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
+		    nami_board_soc(), nami_fdt_compatible());
+		return;
+	}
 	(void)nami_video_register_ops(&sv_video_ops, NULL);
 	SV_SAY("initialized (kern.sweet_venus_kernel=%d, registered with core/nami_video)\n", sv_kernel_on);
 }

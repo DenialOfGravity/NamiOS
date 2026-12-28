@@ -13,6 +13,7 @@
 
 const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 static const struct nami_gpu_pm_ops *nami_gpu_pm_ops_ptr;
+static const struct nami_gpu_surface_mem_ops *nami_gpu_surf_mem_ops_ptr;
 
 int
 nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
@@ -22,6 +23,30 @@ nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
 	}
 	__atomic_store_n(&nami_gpu_surf_ops_ptr, ops, __ATOMIC_RELEASE);
 	return 0;
+}
+
+int
+nami_gpu_surface_mem_register(const struct nami_gpu_surface_mem_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_gpu_surface_mem_ops", ops, NAMI_GPU_SURFACE_MEM_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&nami_gpu_surf_mem_ops_ptr, ops, __ATOMIC_RELEASE);
+	return 0;
+}
+
+uint32_t
+nami_gpu_surface_evict(uint32_t surf_id, uint64_t surf_pa, uint64_t token)
+{
+	const struct nami_gpu_surface_mem_ops *ops = __atomic_load_n(&nami_gpu_surf_mem_ops_ptr, __ATOMIC_ACQUIRE);
+	return (ops != NULL && ops->evict != NULL) ? ops->evict(surf_id, surf_pa, token) : 0;
+}
+
+uint32_t
+nami_gpu_surface_reback(uint32_t surf_id, nami_gpu_iomd_t *mem, uint64_t surf_pa, uint64_t token)
+{
+	const struct nami_gpu_surface_mem_ops *ops = __atomic_load_n(&nami_gpu_surf_mem_ops_ptr, __ATOMIC_ACQUIRE);
+	return (ops != NULL && ops->reback != NULL) ? ops->reback(surf_id, mem, surf_pa, token) : 0;
 }
 
 int

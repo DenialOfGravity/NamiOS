@@ -1529,6 +1529,8 @@ SYSCTL_PROC(_nami_power, OID_AUTO, batt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_L
  * sweet_power_external_refresh()  the same after reading the register now. Thread context (SPMI, a mutex).
  * sweet_pm_notify_external_changed(external)  called on every change, first reading included, from the thread
  *                                 that saw it (the poll thread or a refresh caller) with no lock held.
+ *                                 The kernel's (NamiRootDomain.cpp): never define it here, a weak stub in a
+ *                                 kext hides the kernel's (SYS-58).
  */
 int sweet_power_external(void);
 int sweet_power_external_refresh(void);
@@ -1542,12 +1544,6 @@ static int ext_notified = -1;           /* ext_mtx */
 static bool ext_notifying;              /* ext_mtx: one thread delivers, so changes arrive in order */
 static int ext_started;
 static uint32_t ext_changes;
-
-/* Replaced by the real one in IOPMrootDomain.cpp (PWR-20). */
-__attribute__((weak, noinline)) void
-sweet_pm_notify_external_changed(__unused int external)
-{
-}
 
 int
 sweet_power_external(void)
@@ -1600,6 +1596,14 @@ ext_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 }
 
+#include "nami_sleep.h"
+#include "nami_startup.h"
+static const struct nami_power_supply_ops sweet_charger_ps_ops = {
+	NAMI_OPS_INIT(NAMI_POWER_SUPPLY_OPS_ABI_VERSION, struct nami_power_supply_ops),
+	.external         = sweet_power_external,
+	.external_refresh = sweet_power_external_refresh,
+};
+
 /* Called once from SweetBattery::start(). */
 void
 sweet_power_external_start(void)
@@ -1608,6 +1612,12 @@ sweet_power_external_start(void)
 	if (!chg_probe_fdt_once()) {
 		return;
 	}
+	/*
+	 * SYS-58: before the thread. Its first reading notifies the sleep policy, which asks nami_power_external()
+	 * through this table, and the rank 30 entry below runs only after NamiBattery::start() has called here.
+	 * Without it the answer is -1 (hold sleep off) and no later notification corrects it until the cable changes.
+	 */
+	nami_power_supply_register(&sweet_charger_ps_ops);
 	if (__atomic_exchange_n(&ext_started, 1, __ATOMIC_ACQ_REL)) {
 		return;
 	}
@@ -1739,14 +1749,7 @@ sysctl_sweet_pmic_regs SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_power, OID_AUTO, pmic_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_pmic_regs, "A", "PWR-21: read-only dump of the PM7250B peripheral in kern.sweet_pmic_page");
 
-#include "nami_sleep.h"
-#include "nami_startup.h"
-static const struct nami_power_supply_ops sweet_charger_ps_ops = {
-	NAMI_OPS_INIT(NAMI_POWER_SUPPLY_OPS_ABI_VERSION, struct nami_power_supply_ops),
-	.external         = sweet_power_external,
-	.external_refresh = sweet_power_external_refresh,
-};
-
+/* Also here, so that external_refresh works on a board where nothing starts the poll. */
 static void
 sweet_charger_register_power(void)
 {

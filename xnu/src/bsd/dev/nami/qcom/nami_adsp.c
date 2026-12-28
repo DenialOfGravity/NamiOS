@@ -160,14 +160,6 @@ redwood_battery_report(const struct redwood_battery_state *state)
 		    state->percent_hundredths % 100, state->voltage_uv, state->current_ua);
 	}
 }
-/* The sound's and the microphones' paths (redwood_sound.c, redwood_mic.c): not here yet. */
-__attribute__((weak)) void redwood_sound_dsp_up(void) {}
-__attribute__((weak)) void redwood_sound_dsp_down(void) {}
-__attribute__((weak)) void redwood_sound_quiesce(void) {}
-void redwood_mic_dsp_up(void);
-void redwood_mic_dsp_down(void);
-__attribute__((weak)) void redwood_mic_dsp_up(void) {}
-__attribute__((weak)) void redwood_mic_dsp_down(void) {}
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 #endif
 

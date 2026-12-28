@@ -25,6 +25,7 @@ extern "C" {
 #include "nami_venus_abi.h"
 #include "nami_video.h"
 }
+#include "nami_qcom_chip.h"
 
 /* Thin base class preserved so legacy prebuilt VideoToolbox plug-ins matching "SweetVenus" still match NamiVenus. */
 class SweetVenus : public IOService {
@@ -416,6 +417,9 @@ NamiVenusUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 extern "C" void
 sweet_venus_publish(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {      /* SYS-60: nami_venus.c logs it */
+		return;
+	}
 	IOService *res = IOService::getResourceService();
 	NamiVenus *s = OSTypeAlloc(NamiVenus);
 	if (res == NULL || s == NULL || !s->init()) {

@@ -60,6 +60,7 @@
 #include <pexpert/pexpert.h>
 #include "nami_spmi.h"
 #include "nami_ife.h"
+#include "nami_qcom_chip.h"
 #include <vm/memory_types.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -539,6 +540,9 @@ ldo_set(unsigned n, unsigned mv, bool on)
 static bool
 cam_common_maps_locked(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		return false;
+	}
 	if (!cam_common_gcc || !cam_common_camcc || !cam_common_smmu) {
 		uint64_t gcc_pa = 0, camcc_pa = 0, smmu_pa = 0;
 		if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
@@ -4642,6 +4646,11 @@ sweet_cam_init(void)
 	PE_parse_boot_argn("sweetcam", &cm.mode, sizeof(cm.mode));
 	PE_parse_boot_argn("sweetcamdev", &camdev, sizeof(camdev));
 	if (!cm.mode) {
+		return;
+	}
+	if (!nami_qcom_chip_is_sm7250()) {
+		printf("SWEET CAM: not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
+		    nami_board_soc(), nami_fdt_compatible());
 		return;
 	}
 	uint64_t gcc_pa = 0, camcc_pa = 0, east_pa = 0, sp_core_pa = 0, sp_cnfg_pa = 0;

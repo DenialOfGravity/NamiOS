@@ -72,6 +72,7 @@ S_ATTR_DEBUG = 0x02000000
 N_STAB = 0xE0
 N_TYPE = 0x0E
 N_EXT = 0x01
+N_PEXT = 0x10
 N_UNDF = 0x0
 N_ABS = 0x2
 N_INDR = 0xA
@@ -111,6 +112,32 @@ FROM_MACROS = frozenset({
     "___stack_chk_fail",
     "___bzero",
 })
+
+
+# SYS-58: symbols that a released kext and a released base kernel both define, where one of the two copies is a
+# weak stub. The linker refuses every other such pair; these keep the released sets linkable and get a warning.
+# (kext name, symbol) -> the released kext versions that have it.
+RELEASED_COLLISIONS = {
+    # Weak stub inside the kext; it hides the kernel's sweet_pm_notify_external_changed.
+    ("NamiPMICQcom", "_sweet_pm_notify_external_changed"): ("1.0.0", "2.0.0"),
+    # Real functions in the kext; kernels before SYS-58 have weak stubs that their callers stay bound to.
+    ("QcomAdrenoA6xx", "__Z23sweet_mtl_evict_surfacejyy"): ("1.0.0", "2.0.0"),
+    ("QcomAdrenoA6xx", "__Z24sweet_mtl_reback_surfacejP18IOMemoryDescriptoryy"): ("1.0.0", "2.0.0"),
+    # The same three in v27.3-alpha1, which had two combined kexts.
+    ("periph-redfin", "_sweet_pm_notify_external_changed"): ("1.0.0",),
+    ("qcom-sm7250", "__Z23sweet_mtl_evict_surfacejyy"): ("1.0.0",),
+    ("qcom-sm7250", "__Z24sweet_mtl_reback_surfacejP18IOMemoryDescriptoryy"): ("1.0.0",),
+}
+
+
+class KernelSymbols(dict):
+    """Kernel symbol addresses by name. `exported`: the external and private-external ones, which a kext must not
+    define again (the others are file-local statics). `weak`: the ones that are weak definitions."""
+
+    def __init__(self, symbols=(), exported=(), weak=()):
+        super().__init__(symbols)
+        self.exported = frozenset(exported)
+        self.weak = frozenset(weak)
 
 
 class KextLinkError(RuntimeError):
@@ -393,8 +420,10 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
     syms: dict[str, int] = {}
     local_syms: dict[str, int] = {}
     local_counts: dict[str, int] = {}
+    exported: set[str] = set()
+    weak: set[str] = set()
     for idx in range(nsyms):
-        n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + idx * 16)
+        n_strx, n_type, _n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + idx * 16)
         if n_type & N_STAB:
             continue
         kind = n_type & N_TYPE
@@ -406,6 +435,10 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
         name = strtab[n_strx : end if end != -1 else len(strtab)].decode("utf-8", "replace")
         if not name:
             continue
+        if n_type & (N_EXT | N_PEXT):
+            exported.add(name)
+            if n_desc & N_WEAK_DEF:
+                weak.add(name)
         if n_type & N_EXT:
             syms[name] = n_value
         else:
@@ -428,7 +461,8 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
                 kpi_ver = struct.unpack_from("<I", buf, fileoff + (abi_va - vmaddr))[0]
                 break
 
-    return syms, kpi_ver
+    result = KernelSymbols(syms, exported={n for n in exported if n in syms}, weak=weak)
+    return result, kpi_ver
 
 
 def read_header_kpi_abi_version(repo_root: Path = REPO_ROOT) -> int:
@@ -782,7 +816,8 @@ def _resolve_sym_va(
         return sec.new_va + (sym.n_value - sec.orig_addr)
     if sym.kind == N_UNDF:
         name = sym.name
-        if name in peer_syms:
+        # The base kernel comes first: a kext cannot shadow a kernel symbol for another kext.
+        if name in peer_syms and name not in kernel_syms.exported:
             return peer_syms[name]
         if name not in kernel_syms:
             raise KextLinkError(f"{lay.kext.path}: unresolved external symbol '{name}'")
@@ -793,6 +828,38 @@ def _resolve_sym_va(
             )
         return kernel_syms[name]
     raise KextLinkError(f"{lay.kext.path}: unsupported symbol type {sym.n_type:#x} for '{sym.name}'")
+
+
+def check_kernel_collisions(kexts: list[ParsedKext], kernel_syms: KernelSymbols) -> list[str]:
+    """Refuse an external symbol defined by both a kext and the base kernel (SYS-58).
+
+    The base kernel is linked before any kext is added, so neither copy can replace the other: kernel callers
+    stay on the kernel's, the kext's own callers on the kext's. A weak stub on either side then silently does
+    nothing. Returns one warning for each pair allowed by RELEASED_COLLISIONS.
+    """
+    warnings: list[str] = []
+    errors: list[str] = []
+    for k in kexts:
+        for sym in k.symbols:
+            if not (sym.is_ext and sym.name and (sym.is_defined or sym.is_common)):
+                continue
+            name = sym.name
+            if name not in kernel_syms.exported:
+                continue
+            kext_weak = sym.is_defined and sym.is_weak_def
+            kern_weak = name in kernel_syms.weak
+            text = (
+                f"'{name}' is defined by both kext '{k.meta_name}@{k.meta_version}' "
+                f"({'weak' if kext_weak else 'strong'}) and the base kernel ({'weak' if kern_weak else 'strong'})"
+            )
+            released = k.meta_version in RELEASED_COLLISIONS.get((k.meta_name, name), ())
+            if released and (kext_weak or kern_weak):
+                warnings.append(f"{text}: the kext's and the kernel's callers use different copies; update this kext")
+            else:
+                errors.append(f"{k.path}: {text}; remove one definition, or register it through an ops table in core/")
+    if errors:
+        raise KextLinkError("\n".join(errors))
+    return warnings
 
 
 def _section_range(lay: _KextLayout, segnames: tuple[str, ...], sectname: str) -> tuple[int, int]:
@@ -831,6 +898,8 @@ def prelink_kexts(
         kernel_syms, binary_abi = extract_kernel_symbols(kernel_path)
     else:
         binary_abi = None
+    if not isinstance(kernel_syms, KernelSymbols):
+        kernel_syms = KernelSymbols(kernel_syms, exported=kernel_syms)
 
     if expected_abi is None:
         expected_abi = binary_abi if binary_abi is not None else read_header_kpi_abi_version()
@@ -850,6 +919,10 @@ def prelink_kexts(
                 f"kext={k.meta_kpi_abi}, kernel={expected_abi}"
             )
         parsed.append(k)
+
+    warnings = check_kernel_collisions(parsed, kernel_syms)
+    for w in warnings:
+        print(f"nami-kext-link: WARNING: {w}", file=sys.stderr)
 
     manifest_raw_size = MANIFEST_SIZE + len(parsed) * ENTRY_SIZE
     manifest_pages = align_up(manifest_raw_size, PAGE_SIZE)
@@ -883,14 +956,20 @@ def prelink_kexts(
                 prev = peer_owners.get(sym.name)
                 if prev is not None:
                     prev_owner, prev_weak = prev
-                    if (not prev_weak) and (not sym.is_weak_def) and prev_owner != lay.kext.meta_name:
-                        raise KextLinkError(
-                            f"duplicate external symbol '{sym.name}' defined by both "
-                            f"'{prev_owner}' and '{lay.kext.meta_name}'"
-                        )
-                    if prev_weak and not sym.is_weak_def:
-                        peer_syms[sym.name] = va
-                        peer_owners[sym.name] = (lay.kext.meta_name, False)
+                    if prev_owner != lay.kext.meta_name:
+                        if (not prev_weak) and (not sym.is_weak_def):
+                            raise KextLinkError(
+                                f"duplicate external symbol '{sym.name}' defined by both "
+                                f"'{prev_owner}' and '{lay.kext.meta_name}'"
+                            )
+                        # Each kext's own callers stay on its own copy, so a weak stub would silently stay in
+                        # use beside the real one (SYS-58). Weak in both is vague linkage (C++ inline): allowed.
+                        if prev_weak != sym.is_weak_def:
+                            stub, real = (prev_owner, lay.kext.meta_name) if prev_weak else (lay.kext.meta_name, prev_owner)
+                            raise KextLinkError(
+                                f"external symbol '{sym.name}' is weak in kext '{stub}' and strong in kext '{real}': "
+                                f"'{stub}' would call its own copy; remove the weak definition"
+                            )
                 else:
                     peer_syms[sym.name] = va
                     peer_owners[sym.name] = (lay.kext.meta_name, sym.is_weak_def)
@@ -1197,6 +1276,7 @@ def prelink_kexts(
         "expected_abi": expected_abi,
         "count": len(parsed),
         "kexts": kext_summaries,
+        "warnings": warnings,
     }
     return bytes(blob), info
 

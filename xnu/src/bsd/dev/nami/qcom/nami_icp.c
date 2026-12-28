@@ -69,6 +69,7 @@ void sweet_icp_init(void);
 #include <pexpert/arm64/nami_board.h>
 #include "nami_kpi.h"
 #include "nami_camera.h"
+#include "nami_qcom_chip.h"
 #define ICP_TBU_SF0_GCC_OFF     0x0007d000ULL
 #define ICP_TBU_SF0_OFF         0x054u
 /* ICP GIC INTID loaded from NAMI_IRQ_CAM_ICP */
@@ -1499,6 +1500,11 @@ icp_bringup_locked(bool keep_alive)
 	uint32_t m[64];
 	int err;
 
+	if (!nami_qcom_chip_is_sm7250()) {      /* SYS-60: also the nami.cam.icp* sysctls' way in */
+		strlcpy(icp.status, "state=unsupported_chip", sizeof(icp.status));
+		return ENODEV;
+	}
+
 	if (icp.alive) {
 		if (!keep_alive) {
 			icp_teardown_locked();
@@ -2094,6 +2100,12 @@ static const struct nami_camera_isp_ops sweet_icp_isp_ops = {
 void
 sweet_icp_init(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		strlcpy(icp.status, "state=unsupported_chip", sizeof(icp.status));
+		ICP_SAY("not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
+		    nami_board_soc(), nami_fdt_compatible());
+		return;
+	}
 	uint64_t gcc_pa = 0, sierra_pa = 0, cpas_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa) ||
 	    !nami_soc_pa(NAMI_PA_CAM_ICP_SIERRA, &sierra_pa) ||

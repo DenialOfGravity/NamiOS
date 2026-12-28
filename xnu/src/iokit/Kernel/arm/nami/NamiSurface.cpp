@@ -1964,7 +1964,7 @@ sweet_surface_set_purgeable(NamiSurface *s, uint32_t newState, uint32_t *oldStat
 			}
 			static uint64_t evictions;      /* sweet_owner_lock */
 			s->evictToken = ++evictions;
-			uint32_t ev = sweet_mtl_evict_surface(s->id, curPa, s->evictToken);
+			uint32_t ev = nami_gpu_surface_evict(s->id, curPa, s->evictToken);
 			if (ev > 0) {
 				__atomic_fetch_add(&sweet_surf_st.gpuEvicted, ev, __ATOMIC_RELAXED);
 			}
@@ -2061,7 +2061,7 @@ sweet_surface_set_purgeable(NamiSurface *s, uint32_t newState, uint32_t *oldStat
 				}
 				IOLockUnlock(sweet_clients_lock);
 			}
-			__atomic_fetch_add(&sweet_surf_st.gpuRemapped, sweet_mtl_reback_surface(s->id, newMem, newPa, s->evictToken), __ATOMIC_RELAXED);
+			__atomic_fetch_add(&sweet_surf_st.gpuRemapped, nami_gpu_surface_reback(s->id, newMem, newPa, s->evictToken), __ATOMIC_RELAXED);
 			__atomic_fetch_add(&sweet_surf_st.rebacked, 1, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&sweet_surf_st.rebackedBytes, s->allocSize, __ATOMIC_RELAXED);
 		}
@@ -4971,25 +4971,6 @@ IOSurfaceRootUserClient::trapTransactions(void *id, void *, void *, void *, void
 	NamiSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, NULL, false, false);
 	IOLockUnlock(fLock);
 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
-}
-
-__attribute__((weak)) uint32_t
-sweet_mtl_evict_surface(uint32_t surf_id, uint64_t surf_pa, uint64_t token)
-{
-	(void)surf_id;
-	(void)surf_pa;
-	(void)token;
-	return 0;
-}
-
-__attribute__((weak)) uint32_t
-sweet_mtl_reback_surface(uint32_t surf_id, IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token)
-{
-	(void)token;
-	(void)surf_id;
-	(void)mem;
-	(void)surf_pa;
-	return 0;
 }
 
 static IOExternalTrap sweet_surface_traps[] = {

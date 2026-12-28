@@ -392,6 +392,8 @@ main()
 	static_assert(offsetof(struct nami_torch_ops, struct_size) == 4);
 	static_assert(offsetof(struct nami_gpu_pm_ops, abi_version) == 0);
 	static_assert(offsetof(struct nami_gpu_pm_ops, struct_size) == 4);
+	static_assert(offsetof(struct nami_gpu_surface_mem_ops, abi_version) == 0);
+	static_assert(offsetof(struct nami_gpu_surface_mem_ops, struct_size) == 4);
 	static_assert(offsetof(struct nami_sensor_ops, abi_version) == 0);
 	static_assert(offsetof(struct nami_sensor_ops, struct_size) == 4);
 	assert(cpp_dpu_ops.abi_version == NAMI_DPU_OPS_ABI_VERSION);

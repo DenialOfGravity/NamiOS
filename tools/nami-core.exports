@@ -41,6 +41,7 @@ _nami_gpio_ready
 _nami_gpio_register
 _nami_gpio_register_controller
 _nami_gpio_write
+_nami_gpu_surface_mem_register
 _nami_i2c_close
 _nami_i2c_get_khz
 _nami_i2c_last_status
@@ -228,6 +229,7 @@ _sweet_pdp_set_mux
 _sweet_pdp_set_output
 _sweet_pm_idle_flags
 _sweet_pm_notify_display_changed
+_sweet_pm_notify_external_changed
 _sweet_pm_request_sleep
 _sweet_prof_cmd
 _sweet_prof_find_task

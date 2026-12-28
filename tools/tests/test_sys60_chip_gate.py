@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""SYS-60: the SM7250-only camera, video and display blocks start on an SM7250 and on nothing else.
+
+Compiles the real decision (qcom/nami_qcom_chip.h, on core/nami_fdt.c) and the real init and register
+functions, cut out of the driver sources, against stubs that count hardware maps, registrations, threads and
+register accesses. Blocks too tied to IOKit or to their register code to compile here are checked in the
+source: the chip is asked before the first thing that reaches hardware.
+"""
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+SRC = REPO / "xnu" / "src"
+CORE = SRC / "bsd" / "dev" / "nami" / "core"
+QCOM = SRC / "bsd" / "dev" / "nami" / "qcom"
+IOQCOM = SRC / "iokit" / "Kernel" / "arm" / "nami" / "qcom"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_sys46_qcom_datadriven import build_dtb, cstr_list  # noqa: E402
+
+
+def function(path: Path, name: str) -> str:
+    """The definition of `name`, from its return type to the closing brace in column 0."""
+    text = path.read_text()
+    m = re.search(rf"^{re.escape(name)}\([^;]*?\)\n\{{\n.*?^\}}\n", text, re.M | re.S)
+    assert m, f"{name} not found in {path.name}"
+    head = text[:m.start()].rstrip("\n").rsplit("\n", 1)[-1]
+    return head.replace('extern "C" ', "") + "\n" + m.group(0)
+
+
+HARNESS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "nami_qcom_chip.h"
+
+static const char *board_soc = "";
+const char *nami_board_soc(void) { return board_soc; }
+bool nami_soc_pa(nami_pa_id_t id, uint64_t *pa) { (void)id; *pa = 0x1000; return true; }
+
+static int logs, registered, threads, reads, writes, published;
+#define SAY(...) (logs++)
+#define ICP_SAY SAY
+#define SV_SAY SAY
+#define IOLog SAY
+#define a6_log SAY
+#define printf_gate SAY
+#define strlcpy(d, s, n) snprintf(d, n, "%s", s)
+typedef int kern_return_t; typedef void *thread_t;
+#define KERN_SUCCESS 0
+static int kernel_thread_start(void *f, void *a, thread_t *t) { (void)f; (void)a; *t = 0; threads++; return 0; }
+#define thread_deallocate(t) ((void)(t))
+static bool PE_parse_boot_argn(const char *n, void *v, int sz)
+{
+	(void)sz;
+	if (!strcmp(n, "sweetcam") || !strcmp(n, "sweetfbflip")) { *(uint32_t *)v = strcmp(n, "sweetcam") ? 1 : 2; return true; }
+	return false;
+}
+
+/* camera processor */
+static struct { char status[64]; } icp;
+static int icp_mode = 1;
+static void *icp_boot_thread;
+static const int sweet_icp_isp_ops;
+#define nami_camera_register_isp(o, c) (registered++, 0)
+/* camera */
+static struct { uint32_t mode; } cm;
+static uint32_t camdev = 1;
+static struct { uint32_t flags; } sweet_cam_ops;
+#define NAMI_CAM_OPS_F_NO_DEV 1u
+#define nami_camera_register_ops(o, c) (registered++, 0)
+static void *cam_thread;
+/* video */
+static struct { int owner, win_cb, etag_next; struct { int slot; } np_saved; } sv;
+static bool sv_initialized;
+static int sv_kernel_on = 1;
+static const int sv_video_ops;
+#define nami_video_register_ops(o, c) (registered++, 0)
+/* scaler */
+typedef void IOLock;
+static IOLock *sweet_m2_hw_lock;
+static int sweet_m2_mode = 1;
+#define IOLockAlloc() ((IOLock *)&sweet_m2_mode)
+static void sweet_m2scaler_publish_now(void) { published++; }
+/* GPU's display registers */
+#define MDP_WINDOW 0x200000u
+#define MDP 0u
+#define SSPP_DMA0 0u
+#define SSPP_VIG(n) 0u
+#define SSPP_YSTRIDE0 0x24u
+#define CTL0_FLUSH 0u
+#define CTL0_FLUSH_DMA0 1u
+#define A6_FB_BUF_OFF 0x1000u
+static int panel_on_dma, fb_flip = -1;
+#define a6_rd(a) (reads++, 0u)
+#define a6_wr(a, v) (writes++)
+
+#define printf(...) SAY(__VA_ARGS__)
+@FUNCTIONS@
+#undef printf
+
+int main(int argc, char **argv)
+{
+	board_soc = argv[1];
+	if (argc > 2) {
+		static unsigned char blob[4096];
+		FILE *f = fopen(argv[2], "rb");
+		size_t n = fread(blob, 1, sizeof(blob), f);
+		fclose(f);
+		if (!nami_fdt_init_blob(blob, n)) return 2;
+	}
+	printf("chip=%d\n", nami_qcom_chip_is_sm7250());
+#define RUN(name, call) do { logs = registered = threads = reads = writes = published = 0; call; \
+	printf("%s logs=%d registered=%d threads=%d reads=%d writes=%d published=%d\n", \
+	    name, logs, registered, threads, reads, writes, published); } while (0)
+	RUN("icp", sweet_icp_init());
+	RUN("cam", sweet_cam_init());
+	RUN("venus", sweet_venus_init());
+	RUN("m2scaler", sweet_m2scaler_publish());
+	RUN("mdp", (sweet_mdp_wr(0x100, 1), (void)sweet_mdp_rd(0x100)));
+	RUN("stride", sweet_gpu_panel_stride(4352));
+	RUN("flip", (void)fb_flip_on());
+	return 0;
+}
+"""
+
+COMPILED = [
+    (QCOM / "nami_icp.c", "sweet_icp_init"),
+    (QCOM / "nami_cam.c", "sweet_cam_init"),
+    (QCOM / "nami_venus.c", "sweet_venus_init"),
+    (IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish"),
+    (QCOM / "nami_qcom_gpu.c", "sweet_mdp_rd"),
+    (QCOM / "nami_qcom_gpu.c", "sweet_mdp_wr"),
+    (QCOM / "nami_qcom_gpu.c", "sweet_gpu_panel_stride"),
+    (QCOM / "nami_qcom_gpu.c", "fb_flip_on"),
+]
+
+SM7250 = {
+    "redfin": ("sm7250", ["google,redfin-sm7250", "qcom,sm7250"]),
+    "bramble": ("sm7250", ["google,bramble-sm7250", "qcom,sm7250"]),
+    "barbet": ("sm7250", ["google,barbet-sm7250", "qcom,sm7250"]),
+    "base tree only": ("sm7250", ["qcom,lito-mtp", "qcom,lito", "qcom,mtp"]),
+    "image only": ("sm7250", None),
+    "image and a tree naming no Qualcomm chip": ("sm7250", ["google,redfin"]),
+    "phone tree only": ("", ["google,redfin-sm7250", "qcom,sm7250"]),
+}
+OTHER = {
+    "sunfish": ("sm7150", ["google,sunfish", "qcom,sdmmagpie"]),
+    "sunfish, image only": ("sm7150", None),
+    "sunfish, tree only": ("", ["qcom,sm7150"]),
+    "flame": ("sm8150", ["google,flame", "qcom,sm8150"]),
+    "flame, image only": ("sm8150", None),
+    "flame, tree only": ("", ["qcom,msmnile"]),
+    "unknown chip": ("sm9999", None),
+    "unknown chip, tree": ("", ["qcom,kona"]),
+    "SM7250 image on an SM8150": ("sm7250", ["qcom,sm8150"]),
+    "SM7150 image on an SM7250": ("sm7150", ["qcom,sm7250"]),
+    "nothing to go by": ("", None),
+}
+
+
+@unittest.skipUnless(shutil.which("clang") or shutil.which("cc"), "no host C compiler")
+class ChipGate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = Path(cls.tmp.name)
+        src = HARNESS.replace("@FUNCTIONS@", "\n".join(function(p, n) for p, n in COMPILED))
+        (d / "gate.c").write_text(src)
+        cls.exe = d / "gate"
+        cc = shutil.which("clang") or shutil.which("cc")
+        r = subprocess.run(
+            [cc, "-std=gnu11", "-o", str(cls.exe), str(d / "gate.c"), str(CORE / "nami_fdt.c"),
+             "-I", str(CORE), "-I", str(QCOM), "-I", str(SRC / "pexpert")],
+            capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_chip(self, soc, compat):
+        args = [str(self.exe), soc]
+        if compat is not None:
+            dtb = Path(self.tmp.name) / "t.dtb"
+            dtb.write_bytes(build_dtb(("", [("compatible", cstr_list(*compat))], [])))
+            args.append(str(dtb))
+        out = subprocess.run(args, capture_output=True, text=True, check=True).stdout.splitlines()
+        res = {}
+        for line in out[1:]:
+            name, *kv = line.split()
+            res[name] = {k: int(v) for k, v in (x.split("=") for x in kv)}
+        return out[0] == "chip=1", res
+
+    def test_sm7250_starts(self):
+        for case, (soc, compat) in SM7250.items():
+            with self.subTest(case):
+                known, r = self.run_chip(soc, compat)
+                self.assertTrue(known)
+                self.assertEqual((r["icp"]["registered"], r["icp"]["threads"]), (1, 1))
+                self.assertEqual((r["cam"]["registered"], r["cam"]["threads"]), (1, 1))
+                self.assertEqual(r["venus"]["registered"], 1)
+                self.assertEqual(r["m2scaler"]["published"], 1)
+                self.assertEqual((r["mdp"]["reads"], r["mdp"]["writes"]), (1, 1))
+                self.assertGreater(r["stride"]["writes"], 0)
+
+    def test_others_decline_with_one_line(self):
+        for case, (soc, compat) in OTHER.items():
+            with self.subTest(case):
+                known, r = self.run_chip(soc, compat)
+                self.assertFalse(known)
+                for block, c in r.items():
+                    self.assertEqual(
+                        (c["registered"], c["threads"], c["reads"], c["writes"], c["published"]),
+                        (0, 0, 0, 0, 0), block)
+                for block in ("icp", "cam", "venus", "m2scaler"):
+                    self.assertEqual(r[block]["logs"], 1, block)
+
+    def test_device_packs(self):
+        """What each image says its chip is, from the device.toml mkadt.py packs."""
+        got = {}
+        for toml in sorted((REPO / "devices").glob("*/device.toml")):
+            soc = tomllib.loads(toml.read_text())["device"]["soc"]
+            got[toml.parent.name] = self.run_chip(soc, None)[0]
+        self.assertEqual({k: got[k] for k in ("redfin", "bramble", "barbet", "sunfish", "flame")},
+                         {"redfin": True, "bramble": True, "barbet": True, "sunfish": False, "flame": False})
+
+
+class GateComesFirst(unittest.TestCase):
+    """The blocks not compiled above: the chip question stands before anything that reaches hardware."""
+
+    HARDWARE = re.compile(
+        r"nami_soc_pa|io_map|sweet_fb_board_pa|register_|kernel_thread_start|icp_bufs_alloc|"
+        r"\biwr\(|\bird\(|sweet_mdp_(rd|wr)\b|ml_io_map|sweet_mdp\.lock|icp_power_up")
+
+    def check(self, path: Path, name: str, gate: str = "nami_qcom_chip_is_sm7250"):
+        body = function(path, name)
+        at = body.find(gate)
+        self.assertGreaterEqual(at, 0, f"{name} does not ask")
+        first = self.HARDWARE.search(body)
+        if first:
+            self.assertLess(at, first.start(), f"{name} reaches {first.group(0)} before asking")
+
+    def test_camera_and_video(self):
+        self.check(QCOM / "nami_icp.c", "icp_bringup_locked")
+        self.check(QCOM / "nami_cam.c", "cam_common_maps_locked")
+        self.check(QCOM / "nami_ife.c", "nami_ife_clocks_up")
+        self.check(QCOM / "nami_venus.c", "sv_map_mmio")
+        self.check(IOQCOM / "NamiVenus.cpp", "sweet_venus_publish")
+
+    def test_display(self):
+        fb = IOQCOM / "NamiFramebuffer.cpp"
+        self.check(IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish_now")
+        self.check(fb, "AppleCLCD::start")
+        self.check(fb, "sweet_scan_set")
+        self.check(fb, "sweet_fb_vsync_irq")
+        for name in ("AppleCLCD::blStart", "AppleCLCD::setHz", "AppleCLCD::mdpCmd"):
+            self.check(fb, name, "!fHasQcomDpu")
+        start = function(fb, "AppleCLCD::start")
+        self.assertIn("fHasQcomDpu = nami_qcom_chip_is_sm7250() &&", start)
+        self.assertEqual(start.count("fHasQcomDpu ="), 1)
+        inner = function(fb, "AppleCLCD::presentInner")
+        for call in ("presentCPU(rec)", "presentGPU(rec)"):
+            line = next(ln for ln in inner.splitlines() if call in ln)
+            self.assertIn("fHasQcomDpu &&", line)
+
+
+if __name__ == "__main__":
+    unittest.main()

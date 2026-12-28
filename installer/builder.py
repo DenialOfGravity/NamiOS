@@ -264,6 +264,8 @@ def validate_kexts_for_kernel(
         )
     except Exception as exc:
         raise InstallerError(f"Drop-in kext pre-build validation failed: {exc}") from exc
+    for w in info.get("warnings", []):
+        log(f"  warning: {w}")
     for k in info["kexts"]:
         log(f"  validated kext {k['name']}@{k['version']} (abi={k['kpi_abi_version']}, {k['relocs']} relocs)")
     return list(info["kexts"])

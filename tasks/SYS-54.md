@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-54` (worktree `~/wt27/SYS-54`) |
 | Priority | after INS-06 is merged |
@@ -89,3 +89,4 @@ Connect a phone that runs NamiOS to a Windows, macOS or Linux computer with noth
 - The kext checksums take 11 ms at boot. The first try hung before the first log line: `mach_absolute_time()` needs the CPU's data, which is not there in
   `nami_kext_early_init()`. `tools/qemu-smoke.py` shows such a hang in 25 s, without the phone.
 - **Open:** step 3 (CDC-NCM, so that Windows needs no driver). It needs the owner's Windows computer on the cable.
+- 2026-12-28 14:33 SYS-54/claude [r27-sys54-2 (659C515A)]: Steps 1+2 merged into main locally (c61ad20c), not pushed. Read learnings usb, kernel, tooling. Verified (userland, from the computer): the installer reads the running image's 18 kexts from the phone, finds its image, and a 17-kext image made by the installer (no NFC) booted and reported 17; real DHCP requests answered. Left on the phone: r27-sys54-2 from RAM (r27-sys52 drivers + SYS-54 core; undo: any restart); boot slot untouched. Not tested: Windows/macOS computer without settings, a question arriving over Wi-Fi. Open: step 3 CDC-NCM, needs the owner's Windows PC on the cable.

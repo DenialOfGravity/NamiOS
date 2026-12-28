@@ -30,6 +30,9 @@ extern "C" {
 void FlushPoC_DcacheRegion(vm_offset_t va, unsigned length);
 int sweet_surf_coh_stats(char *buf, size_t len);
 void proc_selfname(char *buf, int size);
+boolean_t pmap_valid_page(ppnum_t pn);
+boolean_t pmap_is_modified(ppnum_t pn);
+void pmap_clear_modify(ppnum_t pn);
 }
 
 /* GPU-51 Perf #10: optional dirty-page range tracking for coh_flush() cleans, gated by nami.gpu.coh_dirty. */

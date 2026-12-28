@@ -12,8 +12,6 @@ generic = false
 depends = ["QcomSoC"]
 description = "Qualcomm MDSS DPU/DSI display scanout (AppleCLCD) and M2Scaler"
 feature = "the display"
-# SYS-64 temporary until SYS-62 step 4 merges and NamiFramebuffer.cpp / NamiM2Scaler.cpp include nami_qcom_soc.h directly.
-extra_cflags = ["-include", "nami_qcom_soc.h"]
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_fb_sysctl.c",
   "xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp",

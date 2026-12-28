@@ -44,14 +44,11 @@
 extern "C" {
 uint32_t sweet_mdp_rd(uint32_t off);
 void sweet_mdp_wr(uint32_t off, uint32_t v);
-int sweet_mdpmmu_acquire(uint32_t surf_id, uint64_t mem_key, uint32_t *iova_out, int *slot_out);
-int sweet_mdpmmu_acquire_rw(uint32_t surf_id, uint64_t mem_key, uint32_t *iova_out, int *slot_out);
-void sweet_mdpmmu_release(int slot);
-uint32_t sweet_mdpmmu_faults(void);
 void proc_selfname(char *buf, int size);
 }
 #include "nami_kpi.h"
 #include "nami_qcom_chip.h"
+#include "nami_qcom_soc.h"
 #include "nami_gpu.h"
 
 /* ---- SM7250 DPU 6.2 Register Offsets (from MDSS base 0x0ae00000) ---- */

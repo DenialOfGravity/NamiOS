@@ -1251,7 +1251,10 @@ nami_blk_log_thread(__unused void *arg, __unused wait_result_t wr)
 				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
 				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
 			};
-			strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
+			{
+				extern char kernel_uuid_string[];
+				strlcpy(h.uuid, kernel_uuid_string, sizeof(h.uuid));
+			}
 			bzero(io_buf, hdr_blks * bs);
 			memcpy(io_buf, &h, sizeof(h));
 			error = nami_blkdev_write_guarded(base, hdr_blks, io_buf,
@@ -1329,7 +1332,10 @@ nami_blk_crash_flush(const char *reason)
 	h.seq = ++sweet_crash_seq;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &h.uptime_ns);
 	strlcpy(h.reason, reason ? reason : "unknown", sizeof(h.reason));
-	strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
+	{
+		extern char kernel_uuid_string[];
+		strlcpy(h.uuid, kernel_uuid_string, sizeof(h.uuid));
+	}
 	memcpy(sweet_crash_stage, &h, sizeof(h));
 
 	uint64_t lba = nami_blk_crash_lba();

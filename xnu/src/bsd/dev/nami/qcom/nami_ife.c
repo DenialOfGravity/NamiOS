@@ -445,10 +445,10 @@ nami_ife_clocks_up(vm_offset_t camcc)
 			return false;
 		}
 		if (!ife.csid0) {
-			ife.csid0 = nami_kpi_io_map_unmappable((vm_offset_t)csid_pa, CSID0_SIZE, VM_WIMG_IO);
+			ife.csid0 = nami_kpi_io_map(csid_pa, CSID0_SIZE, NAMI_IO_MAP_DEVICE);
 		}
 		if (!ife.ife0) {
-			ife.ife0 = nami_kpi_io_map_unmappable((vm_offset_t)ife_pa, IFE0_SIZE, VM_WIMG_IO);
+			ife.ife0 = nami_kpi_io_map(ife_pa, IFE0_SIZE, NAMI_IO_MAP_DEVICE);
 		}
 	}
 	if (!ife.csid0 || !ife.ife0) {

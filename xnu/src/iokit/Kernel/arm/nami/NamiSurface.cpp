@@ -58,6 +58,8 @@ extern "C" {
 #include <sys/proc.h>
 #include <sys/errno.h>
 #include <kern/clock.h>
+#include <kern/startup.h>
+#include "nami_surface.h"
 #include <pexpert/pexpert.h>
 
 __BEGIN_DECLS
@@ -4081,11 +4083,13 @@ sweet_surface_inuse_set(int mode)
 	return 0;
 }
 
-/* 1258: SweetAccelerator.cpp: the surfaces a v2 submission uses, held before it is queued and until its fence lands */
-void
-sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence,
-    uint8_t *pend)
+/* 1258 / SYS-43: vendor-neutral multi-queue surface hold backing nami_surface_ops.gpu_hold */
+static void
+nami_surface_gpu_hold_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence64, uint8_t *pend)
 {
+	uint32_t fence = (fence64 == NAMI_SURF_FENCE_PENDING) ? SWEET_SURF_FENCE_PENDING :
+	    (fence64 == NAMI_SURF_FENCE_CANCEL) ? SWEET_SURF_FENCE_CANCEL : (uint32_t)fence64;
 	int mode = sweet_surface_inuse_mode();
 	if (n == 0) {
 		return;
@@ -4191,7 +4195,7 @@ sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *
 				pend[i] = 0;
 			}
 		} else if (fence == SWEET_SURF_FENCE_PENDING) {
-			uint32_t pring = nami_gpu_submit_ring() & 1u;
+			uint32_t pring = queue_id & 1u;
 			uint8_t pbit = (writes != NULL && writes[i]) ? 2 : 1;
 			uint8_t penc = (uint8_t)((pring << 2) | pbit);
 			if (s->gpuHold == 0) {
@@ -4336,6 +4340,16 @@ sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *
 	if (added) {
 		IOLockWakeup(sweet_inuse_lock, &sweet_inuse_chan, false);
 	}
+}
+
+void
+sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence,
+    uint8_t *pend)
+{
+	uint32_t qid = (fence == SWEET_SURF_FENCE_PENDING) ? nami_gpu_submit_ring() : ((fence >> 31) & 1u);
+	uint64_t f64 = (fence == SWEET_SURF_FENCE_PENDING) ? NAMI_SURF_FENCE_PENDING :
+	    (fence == SWEET_SURF_FENCE_CANCEL) ? NAMI_SURF_FENCE_CANCEL : (uint64_t)fence;
+	nami_surface_gpu_hold_impl(ids, pas, writes, n, qid, f64, pend);
 }
 
 void
@@ -4702,4 +4716,203 @@ IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 in
 	*targetP = this;
 	return &sweet_surface_traps[index];
 }
+
+/* ==========================================================================
+ * SYS-43: Vendor-neutral nami_surface_ops registration (core/nami_surface.h)
+ * ========================================================================== */
+
+extern "C" {
+int  nami_surface_cpu_acquire_impl(uint32_t id, struct nami_surface_cpu_view *out);
+void nami_surface_cpu_lock_impl(void *handle, bool read_only);
+void nami_surface_cpu_unlock_impl(void *handle, bool read_only);
+void nami_surface_cpu_release_impl(void *handle);
+}
+
+static void *
+nami_surf_retain_by_id_cb(uint32_t id)
+{
+	return (void *)sweet_surface_copy(id);
+}
+
+static uintptr_t
+nami_surf_kernel_address_cb(void *surf)
+{
+	NamiSurface *s = (NamiSurface *)surf;
+	return s != NULL ? s->kernelAddress() : 0;
+}
+
+static void *
+nami_surf_pin_memory_cb(void *surf)
+{
+	return (void *)sweet_surface_pin_memory((NamiSurface *)surf);
+}
+
+static void
+nami_surf_unpin_memory_cb(void *surf, void *md)
+{
+	sweet_surface_unpin_memory((NamiSurface *)surf, (IOMemoryDescriptor *)md);
+}
+
+static void *
+nami_surf_create_physical_cb(uint64_t phys, uint32_t width, uint32_t height,
+    uint32_t bytes_per_row, uint32_t pixel_format)
+{
+	return (void *)sweet_surface_create_physical(phys, width, height, bytes_per_row, pixel_format);
+}
+
+static uint32_t
+nami_surf_port_in_task_cb(void *surf, void *task)
+{
+	return (uint32_t)sweet_surface_port_in_task((NamiSurface *)surf, (task_t)task);
+}
+
+static void
+nami_surf_publish_use_cb(void *surf)
+{
+	sweet_surface_publish_use((NamiSurface *)surf);
+}
+
+static void *
+nami_surf_scan_copy_cb(uint32_t slot, uint64_t *pa_out)
+{
+	return (void *)sweet_surface_scan_copy(slot, pa_out);
+}
+
+static void *
+nami_surf_scan_md_cb(uint32_t slot, uint64_t *pa_out)
+{
+	return (void *)sweet_surface_scan_md(slot, pa_out);
+}
+
+static void *
+nami_surf_scan_find_pa_cb(uint64_t pa)
+{
+	return (void *)sweet_surface_scan_find_pa(pa);
+}
+
+static bool
+nami_surf_get_mod_layout_cb(void *surf, struct nami_surface_mod_layout *out)
+{
+	NamiSurface *s = (NamiSurface *)surf;
+	if (s == NULL || out == NULL) {
+		return false;
+	}
+	bzero(out, sizeof(*out));
+	if (s->ubwcReady) {
+		out->modifier     = NAMI_DISP_MOD_QCOM_UBWC;
+		out->version      = SWEET_UBWC_VERSION;
+		out->meta_offset  = s->ubwcMeta;
+		out->meta_pitch   = s->ubwcMetaPitch;
+		out->meta_size    = s->ubwcMetaSize;
+		out->data_offset  = s->ubwcData;
+		out->data_pitch   = s->ubwcDataPitch;
+		out->vendor_param = SWEET_UBWC_HBB;
+		out->ready        = s->ubwcReady;
+		out->active       = __atomic_load_n(&s->ubwcLive, __ATOMIC_ACQUIRE);
+		return true;
+	}
+	out->modifier   = NAMI_DISP_MOD_LINEAR;
+	out->data_pitch = s->bytesPerRow;
+	out->ready      = 1;
+	out->active     = 1;
+	return true;
+}
+
+static bool
+nami_surf_activate_mod_cb(void *surf, uint32_t modifier)
+{
+	NamiSurface *s = (NamiSurface *)surf;
+	if (s == NULL) {
+		return false;
+	}
+	if (modifier == NAMI_DISP_MOD_QCOM_UBWC && s->ubwcReady) {
+		uint8_t prev = __atomic_exchange_n(&s->ubwcLive, 1, __ATOMIC_ACQ_REL);
+		return prev == 0;
+	}
+	return false;
+}
+
+static uint32_t
+nami_surf_get_param_cb(uint32_t key)
+{
+	switch (key) {
+	case NAMI_SURF_PARAM_KEEP_ROW:
+		return sweet_surface_keep_row();
+	case NAMI_SURF_PARAM_PAD_ROWS:
+		return sweet_surface_pad();
+	case NAMI_SURF_PARAM_PAD_GREW:
+		return sweet_surfpad_grew;
+	case NAMI_SURF_PARAM_ALIGN_LIMITS:
+		(void)sweet_surface_limits_mask();
+		return sweet_surfalign_limits;
+	case NAMI_SURF_PARAM_LIMITS_MASK:
+		return sweet_surface_limits_mask();
+	default:
+		return 0u;
+	}
+}
+
+static int
+nami_surf_set_param_cb(uint32_t key, uint32_t val)
+{
+	switch (key) {
+	case NAMI_SURF_PARAM_KEEP_ROW:
+		if (val > 2u) { return EINVAL; }
+		sweet_surfkeep = val;
+		return 0;
+	case NAMI_SURF_PARAM_PAD_ROWS:
+		if (val > 1u) { return EINVAL; }
+		sweet_surfpad = val;
+		return 0;
+	case NAMI_SURF_PARAM_ALIGN_LIMITS:
+		if (val > 1u && (val & (val - 1u)) != 0u) { return EINVAL; }
+		sweet_surfalign_limits = val;
+		return 0;
+	default:
+		return EINVAL;
+	}
+}
+
+static const struct nami_surface_ops nami_surface_backend_ops = {
+	NAMI_OPS_INIT(NAMI_SURFACE_OPS_ABI_VERSION, struct nami_surface_ops),
+	.retain_by_id    = nami_surf_retain_by_id_cb,
+	.find_id_by_pa   = sweet_surface_find_pa,
+	.kernel_address  = nami_surf_kernel_address_cb,
+	.pin_memory      = nami_surf_pin_memory_cb,
+	.unpin_memory    = nami_surf_unpin_memory_cb,
+	.create_physical = nami_surf_create_physical_cb,
+	.port_in_task    = nami_surf_port_in_task_cb,
+	.publish_use     = nami_surf_publish_use_cb,
+	.scan_mode       = sweet_surface_scan_mode,
+	.scan_mod_boot   = sweet_surface_ubwc_boot,
+	.scan_reserve    = sweet_surface_scan_reserve,
+	.scan_copy       = nami_surf_scan_copy_cb,
+	.scan_md         = nami_surf_scan_md_cb,
+	.scan_find_pa    = nami_surf_scan_find_pa_cb,
+	.get_mod_layout  = nami_surf_get_mod_layout_cb,
+	.activate_mod    = nami_surf_activate_mod_cb,
+	.inuse_mode      = sweet_surface_inuse_mode,
+	.inuse_set       = sweet_surface_inuse_set,
+	.coh_mode        = sweet_surf_coh_get,
+	.gpu_hold        = nami_surface_gpu_hold_impl,
+	.gpu_kick        = sweet_surface_gpu_kick,
+	.coh_before      = nami_surface_coh_before_impl,
+	.coh_after       = nami_surface_coh_after_impl,
+	.xqueue_wait     = nami_surface_xqueue_wait_impl,
+	.import_stat     = sweet_surface_import_stat,
+	.submit_stat     = sweet_surface_submit_stat,
+	.cpu_acquire     = nami_surface_cpu_acquire_impl,
+	.cpu_lock        = nami_surface_cpu_lock_impl,
+	.cpu_unlock      = nami_surface_cpu_unlock_impl,
+	.cpu_release     = nami_surface_cpu_release_impl,
+	.get_param       = nami_surf_get_param_cb,
+	.set_param       = nami_surf_set_param_cb,
+};
+
+static void
+nami_surface_register_backend(void)
+{
+	(void)nami_surface_register(&nami_surface_backend_ops);
+}
+STARTUP(LOCKS, STARTUP_RANK_LAST, nami_surface_register_backend);
 #endif /* SWEET */

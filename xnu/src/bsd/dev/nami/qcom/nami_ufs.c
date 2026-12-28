@@ -52,8 +52,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern int hz;
 #include "nami_kpi.h"
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
 #define REG_CAP         0x00
 #define REG_IS          0x20
@@ -165,7 +164,7 @@ dma_sync(uint32_t off, uint32_t len)
 static void
 dma_clean(uint32_t off, uint32_t len)
 {
-	nami_kpi_clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+	nami_kpi_dcache_op(su.dma_pa + off, len, NAMI_DCACHE_CLEAN | NAMI_DCACHE_PHYS);
 }
 
 /*
@@ -218,7 +217,7 @@ ufs_irq(__unused void *arg)
 	if (st == 0) {
 		os_atomic_inc(&ufs_irq_spurious, relaxed);
 		if (++ufs_irq_empty_run > 100000u) {
-			sweet_spi_mask(ufs_irq_intid, true);
+			nami_kpi_irq_set_mask(ufs_irq_intid, true);
 			ufs_wr(REG_IE, 0);
 			os_atomic_store(&ufs_irq_on, 0, release);
 			os_atomic_inc(&ufs_irq_storm_off, relaxed);
@@ -250,9 +249,9 @@ ufs_irq_set_locked(bool on)
 		ufs_wr(REG_IE, 0);
 		ufs_wr(REG_IS, IS_UTRCS);
 		(void)ufs_rd(REG_IS);
-		ufs_irq_attached = sweet_spi_attach(ufs_irq_intid, false, ufs_irq, NULL);
+		ufs_irq_attached = (nami_kpi_irq_attach(ufs_irq_intid, NAMI_IRQ_LEVEL_HIGH, ufs_irq, NULL) == 0);
 		if (!ufs_irq_attached) {
-			printf("SWEET UFS IRQ: sweet_spi_attach(intid %u) failed\n", ufs_irq_intid);
+			printf("SWEET UFS IRQ: nami_kpi_irq_attach(intid %u) failed\n", ufs_irq_intid);
 			return ENXIO;
 		}
 	}
@@ -261,13 +260,13 @@ ufs_irq_set_locked(bool on)
 		ufs_wr(REG_IS, IS_UTRCS);
 		(void)ufs_rd(REG_IS);
 		ufs_wr(REG_IE, IS_UTRCS);
-		sweet_spi_mask(ufs_irq_intid, false);
+		nami_kpi_irq_set_mask(ufs_irq_intid, false);
 		os_atomic_store(&ufs_irq_on, 1, release);
 	} else {
 		os_atomic_store(&ufs_irq_on, 0, release);
 		ufs_wr(REG_IE, 0);
 		if (ufs_irq_attached) {
-			sweet_spi_mask(ufs_irq_intid, true);
+			nami_kpi_irq_set_mask(ufs_irq_intid, true);
 		}
 		ufs_wr(REG_IS, IS_UTRCS);
 	}

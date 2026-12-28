@@ -21,6 +21,7 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include "nami_gpu.h"
+#include "nami_surface.h"
 #include "NamiSurface.h"
 
 extern "C" {
@@ -81,9 +82,13 @@ coh_flush(NamiSurface *s, volatile uint64_t *nops, volatile uint64_t *nbytes)
 	__atomic_fetch_add(nbytes, len, __ATOMIC_RELAXED);
 }
 
-void
-sweet_surface_coh_before(const uint32_t *ids, const uint64_t *pas, uint32_t n)
+extern "C" void
+nami_surface_coh_before_impl(const uint32_t *ids, const uint64_t *pas, uint32_t n, uint32_t coh_flags)
 {
+	if ((coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0) {
+		__asm__ volatile ("dmb ish" ::: "memory");
+		return;
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		NamiSurface *s = sweet_surface_copy(ids[i]);
 		if (s == NULL) {
@@ -134,12 +139,21 @@ sweet_surface_coh_before(const uint32_t *ids, const uint64_t *pas, uint32_t n)
 }
 
 void
-sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence)
+sweet_surface_coh_before(const uint32_t *ids, const uint64_t *pas, uint32_t n)
 {
-	if (fence == 0 || fence == 0xffffffffu) {
+	nami_surface_coh_before_impl(ids, pas, n, NAMI_SURF_COH_NONE);
+}
+
+extern "C" void
+nami_surface_coh_after_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence64, uint32_t coh_flags)
+{
+	if (fence64 == 0 || fence64 == NAMI_SURF_FENCE_CANCEL || (uint32_t)fence64 == 0xffffffffu) {
 		return;
 	}
-	uint32_t ring = (fence >> 31) & 1u;
+	uint32_t fence = (uint32_t)fence64;
+	uint32_t ring = queue_id & 1u;
+	bool hw_coh = (coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0;
 	for (uint32_t i = 0; i < n; i++) {
 		if (!writes[i]) {
 			continue;
@@ -149,6 +163,7 @@ sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t 
 			continue;
 		}
 		if (s->pa0 == pas[i]) {
+			__atomic_store_n(&s->cohHwCoherent, hw_coh ? 1 : 0, __ATOMIC_RELEASE);
 			/* GPU-19: per-ring newest fence (31-bit seq in bits 0..30, ring tag in bit 31) */
 			volatile uint32_t *slot = &s->cohWriteFence[ring];
 			uint32_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
@@ -165,6 +180,12 @@ sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t 
 		}
 		s->release();
 	}
+}
+
+void
+sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence)
+{
+	nami_surface_coh_after_impl(ids, pas, writes, n, (fence >> 31) & 1u, (uint64_t)fence, NAMI_SURF_COH_NONE);
 }
 
 /*
@@ -188,14 +209,15 @@ static struct {
 	uint32_t w, h;
 } xring_st;
 
-void
-sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n)
+extern "C" void
+nami_surface_xqueue_wait_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id)
 {
 	int mode = sweet_gpu_xring;
 	if (mode == 0) {
 		return;
 	}
-	uint32_t my_ring = nami_gpu_submit_ring();
+	uint32_t my_ring = queue_id & 1u;
 	uint32_t other = my_ring ^ 1u, fence = 0, w = 0, h = 0;
 	bool any_write = false;
 	for (uint32_t i = 0; i < n; i++) {
@@ -260,6 +282,12 @@ sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t
 	if (ns > xring_st.maxNs) {
 		xring_st.maxNs = ns;
 	}
+}
+
+void
+sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n)
+{
+	nami_surface_xqueue_wait_impl(ids, pas, writes, n, nami_gpu_submit_ring());
 }
 
 static int
@@ -378,7 +406,11 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 		__atomic_store_n(&s->cohInvalBusy, 1, __ATOMIC_RELEASE);
 		IOLockUnlock(coh_lock);
 
-		coh_flush(s, &coh_st.invals, &coh_st.invalBytes);
+		if (__atomic_load_n(&s->cohHwCoherent, __ATOMIC_ACQUIRE) != 0) {
+			__asm__ volatile ("dmb ish" ::: "memory");
+		} else {
+			coh_flush(s, &coh_st.invals, &coh_st.invalBytes);
+		}
 
 		IOLockLock(coh_lock);
 		for (uint32_t r = 0; r < 2; r++) {

@@ -603,6 +603,8 @@ nami_disp_fmt_mods(uint32_t mask, char *buf, size_t len)
 		{ NAMI_DISP_MOD_QCOM_UBWC, "qcom_ubwc" },
 		{ NAMI_DISP_MOD_ARM_AFBC,  "arm_afbc" },
 		{ NAMI_DISP_MOD_NV_BLOCK,  "nv_block" },
+		{ NAMI_DISP_MOD_ARM_AFRC,  "arm_afrc" },
+		{ NAMI_DISP_MOD_AMD_DCC,   "amd_dcc" },
 	};
 	buf[0] = '\0';
 	for (size_t i = 0; i < sizeof(mod_names) / sizeof(mod_names[0]); i++) {

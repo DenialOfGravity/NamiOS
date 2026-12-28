@@ -275,7 +275,8 @@ public:
 };
 
 OSDefineMetaClassAndStructors(NamiAcceleratorUserClient, IOUserClient);
-extern "C" void sweet_surface_gpu_kick(void);   /* 1258: SweetSurface.cpp */
+#include "nami_surface.h"
+#include "nami_gpu.h"
 
 /*
  * redfin 1097: the open v2 clients (at most one per GPU window), for the pool dump (kern.sweet_gpu_pool_dump: who holds
@@ -594,7 +595,7 @@ NamiAcceleratorUserClient::free(void)
 	if (fLastFence != 0 && sweet_gpu_wait_fence_ns(fLastFence, 2000000000ULL)) {
 		IOLog("SWEET MTL: client freed with fence %u still pending\n", fLastFence);
 	}
-	sweet_surface_gpu_kick();       /* 1258: its jobs have landed (or were reset): their surface holds go now */
+	nami_surface_gpu_kick();        /* 1258: its jobs have landed (or were reset): their surface holds go now */
 	if (fV2) {
 		sweet_mtl_registry_remove(this);        /* 1097: before anything it holds goes */
 	}
@@ -922,8 +923,8 @@ NamiAcceleratorUserClient::v2BoSurface(SweetV2BO *bo)
 		bo->surfChecked = true;
 		IOByteCount seg = 0;
 		bo->surfPA = bo->md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
-		bo->surfId = sweet_surface_find_pa(bo->surfPA);
-		sweet_surface_import_stat(bo->surfId != 0);
+		bo->surfId = nami_surface_find_id_by_pa(bo->surfPA);
+		nami_surface_import_stat(bo->surfId != 0);
 	}
 	return bo->surfId != 0;
 }
@@ -965,7 +966,7 @@ NamiAcceleratorUserClient::v2CollectSurfaces(const NativeAdrenoAbiSubmitBo *list
 		writes[n++] = w;
 	}
 	IOLockUnlock(fLock);
-	sweet_surface_submit_stat(listed, listed ? count : 0, n, overflow);
+	nami_surface_submit_stat(listed, listed ? count : 0, n, overflow);
 	return n;
 }
 
@@ -1288,7 +1289,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 				NativeAdrenoAbiBoMapReply2 *r2 = (NativeAdrenoAbiBoMapReply2 *)out;
 				r2->surface_id = 0;
 				r2->flags = 0;
-				if (bo->imported && sweet_surf_coh_get() != 0 && v2BoSurface(bo)) {
+				if (bo->imported && nami_surface_coh_mode() != 0 && v2BoSurface(bo)) {
 					r2->surface_id = bo->surfId;
 					r2->flags = NativeAdrenoAbiMapKernelCoherent;
 				}
@@ -1396,28 +1397,29 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		uint8_t hwr[SWEET_V2_HOLD_MAX];
 		uint8_t hpend[SWEET_V2_HOLD_MAX];
 		uint32_t nhold = 0;
-		const bool inuse = sweet_surface_inuse_mode() != 0;
+		const bool inuse = nami_surface_inuse_mode() != 0;
+		const uint32_t submit_ring = nami_gpu_submit_ring();
 		bzero(hpend, sizeof(hpend));
 		if (inuse || coh) {
 			nhold = v2CollectSurfaces(bos, bl != NULL ? bl->count : 0, bl != NULL, hids, hpas, hwr);
 		}
 		if (inuse) {
-			sweet_surface_gpu_hold(hids, hpas, hwr, nhold, SWEET_SURF_FENCE_PENDING, hpend);
+			nami_surface_gpu_hold(hids, hpas, hwr, nhold, submit_ring, NAMI_SURF_FENCE_PENDING, hpend);
 		}
 		if (coh) {
-			sweet_surface_coh_before(hids, hpas, nhold);    /* 1314: CPU-written surfaces cleaned before the job */
+			nami_surface_coh_before(hids, hpas, nhold, NAMI_SURF_COH_NONE); /* 1314: CPU-written surfaces cleaned before the job */
 		}
 		if (nhold > 0) {
 			sweet_scan_wait_surfaces(hids, hwr, nhold);     /* gate writes to live detached scanout layers (e.g. Photos DMA0) */
 		}
 		if (nhold > 0) {
-			sweet_surface_xring_wait(hids, hpas, hwr, nhold);      /* GPU-42: the other ring still writes one */
+			nami_surface_xqueue_wait(hids, hpas, hwr, nhold, submit_ring); /* GPU-42: the other ring still writes one */
 		}
 		bool busy = false;
 		uint32_t fence = sweet_gpu_submit_v2(iova, dw, nbuf,
 		    rq->flags & ~(NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent), &busy);
 		if (fence == 0) {
-			sweet_surface_gpu_hold(hids, hpas, hwr, nhold, SWEET_SURF_FENCE_CANCEL, hpend);
+			nami_surface_gpu_hold(hids, hpas, hwr, nhold, submit_ring, NAMI_SURF_FENCE_CANCEL, hpend);
 			v2_err_log("submit", busy ? "busy (ring full)" : "not ready (GPU down)");
 			return busy ? kIOReturnBusy : kIOReturnNotReady;
 		}
@@ -1429,10 +1431,11 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		}
 		IOLockUnlock(fLock);
 		rp->fence = fence;
+		uint32_t fence_ring = (fence >> 31) & 1u;
 		if (coh) {
-			sweet_surface_coh_after(hids, hpas, hwr, nhold, fence);   /* 1314: the next IOSurfaceLock invalidates */
+			nami_surface_coh_after(hids, hpas, hwr, nhold, fence_ring, (uint64_t)fence, NAMI_SURF_COH_NONE);
 		}
-		sweet_surface_gpu_hold(hids, hpas, hwr, nhold, fence, hpend);
+		nami_surface_gpu_hold(hids, hpas, hwr, nhold, fence_ring, (uint64_t)fence, hpend);
 		if (fSystem && fName[0] == 'b') {
 			sweet_swaptrace('S', fence);    /* 0987: SweetFramebuffer.cpp (p swapdone trace) */
 		}
@@ -1483,7 +1486,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		 */
 		const NativeAdrenoAbiMetadata *rq = in != NULL && inSize == sizeof(NativeAdrenoAbiMetadata) ?
 		    (const NativeAdrenoAbiMetadata *)in : NULL;
-		if (rq == NULL || !sweet_ubwc_disp || sweet_surface_ubwc_boot() == 0) {
+		if (rq == NULL || !sweet_ubwc_disp || nami_surface_scan_mod_boot() == 0) {
 			return kIOReturnSuccess;        /* bytes 0 */
 		}
 		uint64_t pa = 0;
@@ -1495,21 +1498,23 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			len = bo->md->getLength();
 		}
 		IOLockUnlock(fLock);
-		NamiSurface *s = pa != 0 ? sweet_surface_scan_find_pa(pa) : NULL;
-		if (s == NULL || !s->ubwcReady || len < (uint64_t)s->ubwcData + (uint64_t)s->ubwcDataPitch * ((s->height + 15) & ~15u)) {
+		NamiSurface *s = pa != 0 ? (NamiSurface *)nami_surface_scan_find_pa(pa) : NULL;
+		struct nami_surface_mod_layout ml;
+		if (s == NULL || !nami_surface_get_mod_layout(s, &ml) ||
+		    ml.modifier != NAMI_DISP_MOD_QCOM_UBWC || !ml.ready ||
+		    len < (uint64_t)ml.data_offset + (uint64_t)ml.data_pitch * ((s->height + 15) & ~15u)) {
 			OSSafeReleaseNULL(s);
 			return kIOReturnSuccess;
 		}
-		uint32_t w[8] = { 0x43574255u /* 'UBWC' */, SWEET_UBWC_VERSION, s->ubwcMeta, s->ubwcMetaPitch, s->ubwcMetaSize,
-			          s->ubwcData, s->ubwcDataPitch, SWEET_UBWC_HBB };
+		uint32_t w[8] = { 0x43574255u /* 'UBWC' */, ml.version, ml.meta_offset, ml.meta_pitch, ml.meta_size,
+			          ml.data_offset, ml.data_pitch, ml.vendor_param };
 		if (rq->bytes >= sizeof(w)) {
 			memcpy(rp->text, w, sizeof(w));
 			rp->bytes = sizeof(w);
 			rp->handle = rq->handle;
-			if (!s->ubwcLive) {
-				s->ubwcLive = 1;
+			if (nami_surface_activate_mod(s, NAMI_DISP_MOD_QCOM_UBWC)) {
 				IOLog("SWEET MTL: v2 %s: ubwc: surface %u (slot %u, PA %#llx) compressed from now on (meta %#x/%u, colour %#x/%u)\n",
-				    fName, s->id, s->scanSlot - 1, s->scanPA, s->ubwcMeta, s->ubwcMetaPitch, s->ubwcData, s->ubwcDataPitch);
+				    fName, s->id, s->scanSlot - 1, s->scanPA, ml.meta_offset, ml.meta_pitch, ml.data_offset, ml.data_pitch);
 			}
 		}
 		s->release();

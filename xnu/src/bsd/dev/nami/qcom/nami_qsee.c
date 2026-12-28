@@ -40,7 +40,7 @@
 #include "nami_qsee.h"
 #include "nami_kpi.h"
 
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
@@ -239,7 +239,7 @@ qbuf_alloc(struct qbuf *b, vm_size_t size, vm_offset_t align)
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)b->va);
 	if (pn == 0) {
-		nami_kpi_kmem_free(kernel_map, b->va, rsz);
+		kmem_free_external(kernel_map, b->va, rsz);
 		bzero(b, sizeof(*b));
 		return EIO;
 	}
@@ -255,7 +255,7 @@ qbuf_free(struct qbuf *b)
 	if (b->va && b->size) {
 		bzero((void *)b->va, b->size);
 		flush_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
-		nami_kpi_kmem_free(kernel_map, b->va, b->size);
+		kmem_free_external(kernel_map, b->va, b->size);
 	}
 	bzero(b, sizeof(*b));
 }
@@ -291,7 +291,7 @@ qsmc(uint64_t x[8])
 	memcpy(in, x, sizeof(in));
 	for (int tries = 0;; tries++) {
 		memcpy(x, in, sizeof(in));
-		sweet_smc(x);
+		nami_qcom_scm_call(x);
 		qsee_stat_smcs++;
 		if ((int64_t)x[0] != SCM_V2_EBUSY || tries >= 33) {
 			break;
@@ -1554,10 +1554,8 @@ sweet_qsee_write_file(const char *dir, const char *tmp, const char *path, const 
 	VATTR_SET(&va, va_mode, 0600);
 	VATTR_SET(&va, va_uid, 0);
 	VATTR_SET(&va, va_gid, 0);
+	VATTR_SET(&va, va_data_size, 0);
 	err = vnode_setattr(vp, &va, ctx);
-	if (!err) {
-		err = nami_kpi_vnode_setsize(vp, 0, 0, ctx);
-	}
 	if (!err) {
 		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE, IO_UNIT | IO_SYNC,
 		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));

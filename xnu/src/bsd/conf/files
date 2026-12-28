@@ -124,6 +124,7 @@ bsd/dev/nami/core/nami_pmu.c		standard
 bsd/dev/nami/core/nami_cpufreq.c		standard
 bsd/dev/nami/core/nami_sleep.c		standard
 bsd/dev/nami/core/nami_display.c		standard
+bsd/dev/nami/core/nami_surface.c		standard
 bsd/dev/nami/core/nami_gpu.c		standard
 bsd/dev/nami/core/nami_video.c		standard
 bsd/dev/nami/core/nami_fw.c		standard
@@ -134,6 +135,7 @@ bsd/dev/nami/core/nami_nfc.c			standard
 bsd/dev/nami/core/nami_pmic.c			standard
 bsd/dev/nami/core/nami_battery.c		standard
 bsd/dev/nami/core/nami_camera.c		standard
+bsd/dev/nami/qcom/nami_qcom_scm.c		optional config_nami_drivers
 bsd/dev/nami/qcom/nami_usb.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_sample.c			standard
 bsd/dev/nami/qcom/nami_qcom_cpufreq.c			optional config_nami_drivers

@@ -22,8 +22,8 @@
 #include "nami_stall.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+#include "nami_kpi.h"
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
 #define TLMM_MAX_PINS   256u
 #define TLMM_PIN_STRIDE 0x1000u
@@ -417,7 +417,7 @@ tlmm_summary_isr(__unused void *arg)
 		}
 	}
 	if (!handled && ++tlmm_unclaimed > 1000u && tlmm_summary_intid != 0) {
-		sweet_spi_mask(tlmm_summary_intid, true);
+		nami_kpi_irq_set_mask(tlmm_summary_intid, true);
 	}
 }
 
@@ -458,8 +458,8 @@ nami_tlmm_summary_attach(void)
 	lck_mtx_lock(&tlmm_mtx);
 	if (!tlmm_summary_attached) {
 		if (tlmm_summary_intid != 0) {
-			tlmm_summary_attached = sweet_spi_attach(tlmm_summary_intid, false,
-			    tlmm_summary_isr, NULL);
+			tlmm_summary_attached = (nami_kpi_irq_attach(tlmm_summary_intid, NAMI_IRQ_LEVEL_HIGH,
+			    tlmm_summary_isr, NULL) == 0);
 		}
 	}
 	bool ok = tlmm_summary_attached;

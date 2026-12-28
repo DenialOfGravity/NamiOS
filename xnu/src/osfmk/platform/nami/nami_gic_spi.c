@@ -1,9 +1,7 @@
 /*
  * nami_gic_spi.c — NamiOS GICv3 SPI dispatch table, routing, CPU resume, and
- * Group 1 pe_init_fiq() setup extracted out of pexpert/arm/pe_fiq.c (SYS-42).
- *
- * Preserves all NAMI_KPI_ABI_VERSION=1 symbol names (sweet_spi_*, sweet_gic_*,
- * sweet_vtimer_intid) used by core, sleep, and drop-in kexts.
+ * Group 1 pe_init_fiq() setup extracted out of pexpert/arm/pe_fiq.c (SYS-42,
+ * generalized for multi-SoC nami_kpi_irq_* in SYS-43).
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -23,12 +21,19 @@
 /* Overwritten from /arm-io/gic virtual-timer-intid in pe_init_fiq(); 27 is the ARMv8 default. */
 SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = 27;
 
+#define GICD_TYPER              0x0004
+#define GICD_TYPER_NO1N         (1u << 25)
 #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
 #define GICD_ICENABLER(n)       (0x0180 + 4 * (n))
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
 #define GICD_ICFGR(n)           (0x0C00 + 4 * (n))
 #define GICD_IROUTER(n)         (0x6000 + 8 * (n))
 #define NAMI_SPI_MAX            1020
+
+/* Portable negative errno values (osfmk does not pull in bsd/sys/errno.h). */
+#define NAMI_IRQ_ENODEV         19
+#define NAMI_IRQ_EINVAL         22
+#define NAMI_IRQ_ENOTSUP        45
 
 static inline uint32_t
 nami_gic_read32(vm_offset_t addr)
@@ -42,7 +47,11 @@ nami_gic_write32(vm_offset_t addr, uint32_t value)
 	*((volatile uint32_t *)addr) = value;
 }
 
-static struct { void (*fn)(void *arg); void *arg; } nami_spi[NAMI_SPI_MAX];
+static struct {
+	void (*fn)(void *arg);
+	void *arg;
+	bool  wake;
+} nami_spi[NAMI_SPI_MAX];
 static uint32_t _Atomic nami_spi_lock;
 
 static bool
@@ -127,48 +136,71 @@ nami_gic_pe_init_tail(vm_offset_t gicd_base, vm_offset_t gicr_pe_base)
 	__builtin_arm_isb(ISB_SY);
 }
 
-bool
-sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg)
+int
+nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void *arg), void *arg)
 {
 	vm_offset_t gicd_base = sweet_gic_gicd_base();
-	if (intid < 32 || intid >= NAMI_SPI_MAX || fn == NULL || gicd_base == 0) {
-		return false;
+	if (gicd_base == 0) {
+		return -NAMI_IRQ_ENODEV;
 	}
+	if (intid < 32 || intid >= NAMI_SPI_MAX || fn == NULL) {
+		return -NAMI_IRQ_EINVAL;
+	}
+	bool edge = (flags & NAMI_GIC_IRQ_EDGE_RISING) != 0;
+	bool route_any = (flags & NAMI_GIC_IRQ_ROUTE_ANY) != 0;
+	bool wake = (flags & NAMI_GIC_IRQ_WAKE_SOURCE) != 0;
+	bool start_masked = (flags & NAMI_GIC_IRQ_START_MASKED) != 0;
 	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1") & 0xFF00FFFFFFULL;
+	uint64_t route = mpidr;
+	if (route_any && (nami_gic_read32(gicd_base + GICD_TYPER) & GICD_TYPER_NO1N) == 0) {
+		route = 1ULL << 31;
+	}
+
 	bool ie = nami_spi_lock_irqsave();
 	nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
 	nami_gicd_rwp(gicd_base);
 	nami_spi[intid].arg = arg;
 	nami_spi[intid].fn = fn;
+	nami_spi[intid].wake = wake;
 	__builtin_arm_dmb(DMB_ISH);
 	uint32_t cfg = nami_gic_read32(gicd_base + GICD_ICFGR(intid / 16));
 	uint32_t bit = 2u << (2 * (intid % 16));
 	nami_gic_write32(gicd_base + GICD_ICFGR(intid / 16), edge ? (cfg | bit) : (cfg & ~bit));
 	*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = 0xA0;
-	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = mpidr;
-	nami_gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+	if (!start_masked) {
+		nami_gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+	}
 	nami_gicd_rwp(gicd_base);
 	nami_spi_unlock_irqrestore(ie);
-	kprintf("SWEET GIC: SPI intid %u (%s) attached, routed to MPIDR 0x%llx\n",
-	    intid, edge ? "edge" : "level", mpidr);
-	return true;
+	kprintf("SWEET GIC: SPI intid %u (%s%s) attached, routed to 0x%llx\n",
+	    intid, edge ? "edge" : "level", wake ? ", wake" : "", route);
+	return 0;
 }
 
-bool
-sweet_spi_route_any(uint32_t intid)
+int
+nami_gic_irq_detach(uint32_t intid)
 {
 	vm_offset_t gicd_base = sweet_gic_gicd_base();
-	if (intid < 32 || intid >= NAMI_SPI_MAX || gicd_base == 0 ||
-	    (nami_gic_read32(gicd_base + 0x0004) & (1u << 25))) {
-		return false;
+	if (gicd_base == 0) {
+		return -NAMI_IRQ_ENODEV;
 	}
-	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = 1ULL << 31;
+	if (intid < 32 || intid >= NAMI_SPI_MAX) {
+		return -NAMI_IRQ_EINVAL;
+	}
+	bool ie = nami_spi_lock_irqsave();
+	nami_gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
 	nami_gicd_rwp(gicd_base);
-	return true;
+	nami_spi[intid].fn = NULL;
+	nami_spi[intid].arg = NULL;
+	nami_spi[intid].wake = false;
+	__builtin_arm_dmb(DMB_ISH);
+	nami_spi_unlock_irqrestore(ie);
+	return 0;
 }
 
 void
-sweet_spi_mask(uint32_t intid, bool masked)
+nami_gic_irq_set_mask(uint32_t intid, bool masked)
 {
 	vm_offset_t gicd_base = sweet_gic_gicd_base();
 	if (intid >= 32 && intid < NAMI_SPI_MAX && gicd_base != 0) {
@@ -176,6 +208,62 @@ sweet_spi_mask(uint32_t intid, bool masked)
 		    1u << (intid % 32));
 	}
 }
+
+int
+nami_gic_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any)
+{
+	vm_offset_t gicd_base = sweet_gic_gicd_base();
+	if (gicd_base == 0) {
+		return -NAMI_IRQ_ENODEV;
+	}
+	if (intid < 32 || intid >= NAMI_SPI_MAX) {
+		return -NAMI_IRQ_EINVAL;
+	}
+	uint64_t route;
+	if (mpidr_or_any == NAMI_GIC_IRQ_AFFINITY_ANY) {
+		if ((nami_gic_read32(gicd_base + GICD_TYPER) & GICD_TYPER_NO1N) != 0) {
+			return -NAMI_IRQ_ENOTSUP;
+		}
+		route = 1ULL << 31;
+	} else {
+		route = mpidr_or_any & 0xFF00FFFFFFULL;
+	}
+	bool ie = nami_spi_lock_irqsave();
+	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+	nami_gicd_rwp(gicd_base);
+	nami_spi_unlock_irqrestore(ie);
+	return 0;
+}
+
+bool
+nami_gic_irq_is_wake(uint32_t intid)
+{
+	if (intid < 32 || intid >= NAMI_SPI_MAX) {
+		return false;
+	}
+	return nami_spi[intid].wake;
+}
+
+#if NAMI_KPI_ABI_V1_COMPAT
+bool
+sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg)
+{
+	uint32_t flags = edge ? NAMI_GIC_IRQ_EDGE_RISING : NAMI_GIC_IRQ_LEVEL_HIGH;
+	return nami_gic_irq_attach(intid, flags, fn, arg) == 0;
+}
+
+bool
+sweet_spi_route_any(uint32_t intid)
+{
+	return nami_gic_irq_set_affinity(intid, NAMI_GIC_IRQ_AFFINITY_ANY) == 0;
+}
+
+void
+sweet_spi_mask(uint32_t intid, bool masked)
+{
+	nami_gic_irq_set_mask(intid, masked);
+}
+#endif /* NAMI_KPI_ABI_V1_COMPAT */
 
 void
 sweet_gic_cpu_resume(void)
@@ -211,10 +299,14 @@ sweet_gic_cpu_resume(void)
 bool
 sweet_spi_dispatch(uint32_t intid)
 {
-	if (intid >= NAMI_SPI_MAX || nami_spi[intid].fn == NULL) {
+	if (intid >= NAMI_SPI_MAX) {
 		return false;
 	}
-	nami_spi[intid].fn(nami_spi[intid].arg);
+	void (*fn)(void *) = nami_spi[intid].fn;
+	if (fn == NULL) {
+		return false;
+	}
+	fn(nami_spi[intid].arg);
 	return true;
 }
 

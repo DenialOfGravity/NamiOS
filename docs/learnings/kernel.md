@@ -157,3 +157,19 @@ Evidence: task/SYS-62 2d062aac: core/nami_abi.h, tools/tests/test_nami_abi.py te
 ### L38 · 2026-12-28 22:17 · SYS-63/claude · r27-sys62-2 (62C735E9) · observed
 nami_fdt_find_compatible(start, ...) and nami_fdt_find_by_name_prefix(start, ...) do not find every later match when start is a node inside the tree: they pass nami_fdt_next_node a depth of 0, so the walk ends as soon as it leaves start's parent, and nodes under other buses are missed. To visit all matches, loop over nami_fdt_next_node from NAMI_FDT_NODE_INVALID with one depth variable and test each node.
 Evidence: host test tools/tests/test_sys63_rt5514_bus.py: spi node first, i2c node second returned none with the find_compatible loop, 0x984000 with next_node; core/nami_fdt.c:693,1162
+
+### L39 · 2026-12-29 00:05 · SYS-61/antigravity · r27-sys62-5 (A9AC7C6D) · observed
+mk-nami-kext.py sets -DXNU_KERNEL_PRIVATE=1 on all 18 in_tree=true kexts and still passes -DKERNEL_PRIVATE=1 -DPRIVATE=1 and -I Kernel.framework/PrivateHeaders even for in_tree=false/SDK kexts; auditing all 20 kext binaries shows 5 are portable now (3 profiles, NamiPanelS6E3HC2, NamiRT5514), 5 peripheral kexts only need lock/sysctl/thread macro cleanups to go portable, and 10 genuinely need private XNU structs/vtables; build-binding can live in a separate __DATA_CONST,__nami_build_id section + flags bit without growing nami_kext_meta past 96 B or bumping KPI v2
+Evidence: audited tools/mk-nami-kext.py:107,412-413, xnu/src/bsd/dev/nami/core/nami_kext.h, 20 kexts/**/kext.toml, and built .kext symbol imports from task_SYS-62-636735829d + task_SYS-60-{sunfish,flame}; cross-checked SYS-64 __nami_plat_abi pattern
+
+### L40 · 2026-12-29 00:06 · SYS-62/claude · r27-sys62-5 (A9AC7C6D) · observed
+Display and GPU drivers start in no fixed order: IOKit's start of AppleCLCD runs beside nami_startup_run. Across the two, ENODEV from a core/ call means 'not yet', never a failure to remember; ask core to call back (nami_gpu_pool_on_ready) or ask the table again on each use. A lock made in a NAMI_STARTUP_ENTRY may be taken by IOKit code before it exists: make it on first use.
+Evidence: SYS-62 step 4: scanout slots, hardware corners and sweet_flip_lock (NamiFramebuffer.cpp)
+
+### L41 · 2026-12-29 00:09 · SYS-64/antigravity · r27-sys62-5 (A9AC7C6D) · observed
+Platform kext interface versioning uses a separate 64-byte __DATA_CONST,__nami_plat_abi section (NAMI_KEXT_PLATFORM_PROVIDE / NAMI_KEXT_PLATFORM_REQUIRE in core/nami_kext.h) rather than growing the 96-byte struct nami_kext_meta, so released tools keep reading __nami_kext_meta unchanged. Any kext compiled against qcom/nami_qcom_soc.h under -DNAMI_KEXT_BUILD=1 (without -DNAMI_QCOM_SOC_PROVIDER=1) stamps REQUIRES automatically; tools/nami-kext-link.py and tools/nami_links.py check PROVIDES vs REQUIRES generically with zero hard-coded names and refuse unversioned consumers importing from a versioned platform (including mixed v27.3-alpha5 Qualcomm consumers) while keeping intact alpha5 packs and standalone peripheral/base/profile kexts linkable.
+Evidence: SYS-64 commits 9004f324..d4d2b643: test_sys64_platform_abi.py (12/12), all 5 device kext packs built+verified, and alpha5 link matrix against task_SYS-64-d4d2b64300-nodrivers
+
+### L42 · 2026-12-29 00:27 · SYS-62/claude · r27-sys62-5 (A9AC7C6D) · observed
+tools/tests/test_nami_kext.py and test_sys52_sdk_v2_guard.py prelink the checkout's kexts against the one driverless kernel in ~/redfin27-build/work/xnu-nodrivers, which holds whichever branch was built last. After another task builds there, they fail with 'unresolved external symbol' for every core function only your branch has; rebuild with NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers build.sh xnu <your ref> before reading such a failure as a code fault.
+Evidence: 2026-12-29: 3 failures on task/SYS-62 (_nami_gpu_scanout_register) while the slot held task/SYS-64; all passed after rebuilding 44a85648

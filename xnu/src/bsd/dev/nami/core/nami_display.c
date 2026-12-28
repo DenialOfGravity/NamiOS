@@ -912,6 +912,19 @@ SYSCTL_PROC(_nami_display, OID_AUTO, panel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
     0, 0, sysctl_nami_display_panel, "A", "SYS-26: active pluggable display panel and DPU backend");
 #endif /* KERNEL */
 
+const struct nami_display_gpu_ops *nami_display_gpu_ops_ptr;
+
+int
+nami_display_gpu_register(const struct nami_display_gpu_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_display_gpu_ops", ops, NAMI_DISPLAY_GPU_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	__atomic_store_n(&nami_display_gpu_ops_ptr, ops, __ATOMIC_RELEASE);
+	return 0;
+}
+
 int
 nami_display_register(const struct nami_display_ops *ops)
 {

@@ -22,8 +22,8 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `QcomSM8150Profile` | SM8150 Adreno 640 (`gpu.a6xx`) & PM8150/PM8150B/PM8150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
 | **`soc/qcom/`: Qualcomm Snapdragon** | | |
 | `QcomSoC` | The foundation: power, clocks, pins, I²C/SPI, UFS, USB, CPU frequency, thermal, TrustZone, SMMU, the modem processor's bring-up and link | – |
-| `QcomAdrenoA6xx` | Adreno 6xx GPU | `QcomSoC`, `QcomDisplayMDSS` |
-| `QcomDisplayMDSS` | Display controller and scaler | `QcomSoC`, `QcomAdrenoA6xx` |
+| `QcomAdrenoA6xx` | Adreno 6xx GPU | `QcomSoC` |
+| `QcomDisplayMDSS` | Display controller and scaler | `QcomSoC` |
 | `QcomAudioADSP` | Audio DSP, microphone, motion sensors, call audio | `QcomSoC` |
 | `QcomModemIPA` | Modem services: mobile data, SIM, calls, GNSS | `QcomSoC` |
 | `QcomWCN399x` | Wi-Fi and Bluetooth | `QcomSoC` |
@@ -38,11 +38,10 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `NamiFPC` | FPC fingerprint sensor | – |
 | `NamiPMICQcom` | Qualcomm charger, buttons, torch | `QcomSoC` |
 
-A dash means that the kext needs only the base kernel. The GPU and display kexts need each other, so always pack both.
-Audio, modem, Wi-Fi/Bluetooth and camera do not need one another: they meet through `core/` and `QcomSoC` (through its
-versioned interface header `qcom/nami_qcom_soc.h`), and each can be left out. Chips with a dash reach their bus through
-`core/nami_bus.h` and trusted apps through `core/nami_touchid.h`, so they are not tied to Qualcomm. Leaving out or swapping a
-`periph/` kext does not affect the others.
+A dash means that the kext needs only the base kernel. GPU, display, audio, modem, Wi-Fi/Bluetooth and camera do not need one
+another: they meet through `core/` and `QcomSoC` (through its versioned interface header `qcom/nami_qcom_soc.h`), and each can
+be left out. Chips with a dash reach their bus through `core/nami_bus.h` and trusted apps through `core/nami_touchid.h`, so
+they are not tied to Qualcomm. Leaving out or swapping a `periph/` kext does not affect the others.
 
 ## Which phone uses which
 

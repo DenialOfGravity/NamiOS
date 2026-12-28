@@ -376,6 +376,15 @@ test_primitives(void)
 	fb_end(&fb);
 
 	fb_end(&fb); /* /soc */
+
+	/* SYS-62: the same compatible and name prefix under two different parents */
+	for (int i = 0; i < 2; i++) {
+		fb_begin(&fb, i == 0 ? "bus-a" : "bus-b");
+		fb_begin(&fb, i == 0 ? "multi@0" : "multi@1");
+		fb_prop_str(&fb, "compatible", "test,multi");
+		fb_end(&fb);
+		fb_end(&fb);
+	}
 	fb_end(&fb); /* / */
 
 	size_t dtb_len = 0;
@@ -459,6 +468,16 @@ test_primitives(void)
 	assert(nami_fdt_get_gpio(u, "reset-gpios", 1, &gctrl, &pin, &flags));
 	assert(pin == 99U && flags == 0U);
 	assert(!nami_fdt_get_gpio(u, "reset-gpios", 2, &gctrl, &pin, &flags));
+
+	/* SYS-62: a search continued from a match goes on under the other parents */
+	nami_fdt_node_t m0 = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "test,multi");
+	assert(m0 >= 0 && strcmp(nami_fdt_node_name(m0), "multi@0") == 0);
+	nami_fdt_node_t m1 = nami_fdt_find_compatible(m0, "test,multi");
+	assert(m1 >= 0 && strcmp(nami_fdt_node_name(m1), "multi@1") == 0);
+	assert(nami_fdt_find_compatible(m1, "test,multi") == NAMI_FDT_NODE_INVALID);
+	assert(nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "multi@") == m0);
+	assert(nami_fdt_find_by_name_prefix(m0, "multi@") == m1);
+	assert(nami_fdt_find_by_name_prefix(m1, "multi@") == NAMI_FDT_NODE_INVALID);
 
 	/* Child bus slave addr */
 	nami_fdt_node_t codec = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "cirrus,cs35l41");

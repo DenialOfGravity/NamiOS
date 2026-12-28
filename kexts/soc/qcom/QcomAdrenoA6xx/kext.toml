@@ -9,7 +9,7 @@ status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-depends = ["QcomSoC", "QcomDisplayMDSS"]
+depends = ["QcomSoC"]
 description = "Qualcomm Adreno A6xx GPU, GMU, LLCC, memory pool, and IOAcceleratorES"
 feature = "graphics"
 # SYS-64 temporary until SYS-62 step 4 merges and nami_qcom_gpu.c includes nami_qcom_soc.h directly.

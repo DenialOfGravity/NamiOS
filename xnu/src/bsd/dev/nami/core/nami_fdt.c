@@ -1165,9 +1165,9 @@ nami_fdt_find_compatible(nami_fdt_node_t start, const char *compat)
 	if (!g_fdt_valid || compat == NULL) {
 		return NAMI_FDT_NODE_INVALID;
 	}
-	int depth = 0;
-	for (nami_fdt_node_t n = nami_fdt_next_node(start, &depth);
-	     n >= 0; n = nami_fdt_next_node(n, &depth)) {
+	/* the whole rest of the tree: a depth counter would stop at the end of start's own subtree */
+	for (nami_fdt_node_t n = nami_fdt_next_node(start, NULL);
+	     n >= 0; n = nami_fdt_next_node(n, NULL)) {
 		if (nami_fdt_node_enabled(n) && nami_fdt_node_is_compatible(n, compat)) {
 			return n;
 		}
@@ -1181,9 +1181,9 @@ nami_fdt_find_by_name_prefix(nami_fdt_node_t start, const char *prefix)
 	if (!g_fdt_valid || prefix == NULL) {
 		return NAMI_FDT_NODE_INVALID;
 	}
-	int depth = 0;
-	for (nami_fdt_node_t n = nami_fdt_next_node(start, &depth);
-	     n >= 0; n = nami_fdt_next_node(n, &depth)) {
+	/* the whole rest of the tree: a depth counter would stop at the end of start's own subtree */
+	for (nami_fdt_node_t n = nami_fdt_next_node(start, NULL);
+	     n >= 0; n = nami_fdt_next_node(n, NULL)) {
 		if (nami_fdt_node_enabled(n) && nami_fdt_node_name_has_prefix(n, prefix)) {
 			return n;
 		}

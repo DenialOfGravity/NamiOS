@@ -84,6 +84,10 @@ The same sources can also be built into one kernel with all drivers, which is wh
   [`core/nami_touchid.h`](../xnu/src/bsd/dev/nami/core/nami_touchid.h). It calls no Qualcomm function, so the same panel, touch or
   fingerprint kext can work on another vendor's SoC once that has a bus or trusted-app driver. One `periph/` exception needs
   `QcomSoC`: `NamiPMICQcom` (Qualcomm's own power chip).
+- **Sideways,** two chip drivers talk the same way and neither needs the other. The GPU and display drivers use two tables, one
+  per direction: [`core/nami_gpu.h`](../xnu/src/bsd/dev/nami/core/nami_gpu.h) (`nami_gpu_scanout_ops`: present, composite,
+  fences, surfaces) and [`core/nami_display.h`](../xnu/src/bsd/dev/nami/core/nami_display.h) (`nami_display_gpu_ops`: submit gate,
+  surface waits, page flips). Either side asks for the other's table on each use and does without it when it is not there.
 - **Direct calls into a platform kext (`platform = true`, today `QcomSoC`) are versioned.** `qcom/nami_qcom_soc.h` collects the
   declarations and `NAMI_QCOM_SOC_ABI_VERSION`, stamping `__DATA_CONST,__nami_plat_abi` (`NAMI_KEXT_PLATFORM_PROVIDE` /
   `NAMI_KEXT_PLATFORM_REQUIRE`) into the `.kext` so both `build-device-kexts.py` and `nami-kext-link.py` catch signature or

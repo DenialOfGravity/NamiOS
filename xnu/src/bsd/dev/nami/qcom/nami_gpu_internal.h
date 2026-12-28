@@ -24,15 +24,10 @@ void gpuperf_program_locked(const char *why);
 void gpuhang_dump_locked(const char *why);
 uint64_t sweet_gpu_recoveries(void);
 
-/* Shared FB/present/pace sysctl globals defined in sweet_fb_sysctl.c */
+/* Shared pace/trace sysctl globals */
 extern int sweet_fb_early_retire;
-extern int sweet_scangate_flag;
-extern int sweet_present_gate;
-extern int sweet_app_gpu_gate;
 extern uint32_t sweet_pace_trace;
 extern uint32_t sweet_touch_trace;
-void sweet_touch_trace_submit(int pid, uint64_t now);
-void sweet_pace_trace_submit(int pid, uint32_t gf, uint64_t t0, uint64_t t1);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */
 #endif /* _SWEET_GPU_INTERNAL_H_ */

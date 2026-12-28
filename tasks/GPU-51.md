@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | paused |
 | Owner | GPU-51/gemini |
 | Branch | `task/GPU-51` (worktree `~/wt27/GPU-51`) |
 | Priority | tier 2 of 4 |
@@ -76,3 +76,4 @@ Cut NamiMetal CPU encoding, transport/IOKit round-trip, kernel submit-path, and 
 
 - 2026-12-25 (audit): Created from `docs/gpu-driver-audit-2026-12.md` (Perf #5, #7–#10; Gap `G1.5`; line citations corrected per `#18`).
 - 2026-12-28 07:15 GPU-51/gemini [r27-usr18-1 (4F42FF28)]: Started GPU-51 on task/GPU-51 (from main 33f9298f, phone on r27-usr18-1). Read learnings: hmetal L28, L66, L82, L85-L87, L99-L107; perf L35, L46, L48, L51, L53, L66-L68; surface L1-L10. Next: inspect Metal core/transport/plugin and kernel NamiAccelerator/NamiSurfaceCoh/nami_surface code.
+- 2026-12-28 08:05 GPU-51/gemini [r27-gpu51-1 (5F3F5777)]: Ready for review/merge on task/GPU-51 (122251b0): Perf #5/#7-#10/G1.5 implemented and verified (host: 527+23+261 tests 0 fail, 17/17 kexts + QEMU virt PASS, layer-audit/abi/xnu-diff-audit PASS; driver: hm3dtest 75/75, visiontest 4/4 bit-identical, hmbench W2-W12 bit-identical & -7..-27% enc / -6..-17% commit, faultsDone 23-26us -> 0.3us -98.6%, gpuSubmit-ioSubmit -60..-66%, csmicro -4.5..-7.1% enc; userland: same-boot ABAB realuse-bench display CPU -3.2..-4.8%, home-flicks 1v +3.0pp / judder -62%, switcher hitch3+ 0.0%; 22+ min uptime panic 0 CRASH 0; merge-check GPU-51 ok). Phone left awake in iOS on r27-gpu51-1 + new NamiMetal (46bf3178). Next: review and merge task/GPU-51 into main.

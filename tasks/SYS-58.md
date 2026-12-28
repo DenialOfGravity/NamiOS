@@ -74,5 +74,36 @@ Both features work in kext images as they do in a monolithic build, and the link
 - `gpu_evicted` already rises on an alpha5 kext image: the analysis above is then wrong.
 - Real eviction causes GPU faults or wrong pictures. The path has not run in kext images before.
 
+## Decision: released kexts that carry the weak copy (step 1)
+
+The linker refuses every kext/kernel pair, except the exact released ones, listed by kext name, symbol and version in
+`RELEASED_COLLISIONS` (`tools/nami-kext-link.py`), and only while one side is weak. Those link with a warning
+("update this kext").
+
+- Refusing instead would stop the installer (which links on users' machines) from installing any released set, or from
+  keeping a released `NamiPMICQcom` on a newer kernel: the phone would lose its charger driver over a missing sleep
+  notification. The warned case behaves exactly as released.
+- The list needs more than the brief said: `QcomAdrenoA6xx` (strong) against the released kernels' weak stubs is the
+  same kind of pair, and v27.3-alpha1 had it under the combined names `qcom-sm7250` and `periph-redfin`.
+- A rebuilt kext has a new version, so a new weak copy is refused.
+- Not chosen: binding a kext's weak copy to the kernel's function. It would repair old `NamiPMICQcom` on new kernels,
+  but changes what released code does, untested.
+
+A new `QcomAdrenoA6xx` 2.0.1 needs a kernel with `nami_gpu_surface_mem_register`: on an alpha5 kernel it does not link.
+
+## OWNER ACTION: unplug and replug (about 5 minutes)
+
+The phone runs `r27-sys58-1` from RAM. If it was rebooted: `pa27 to-fastboot`, then `pa27 boot r27-sys58-1`.
+
+1. Press the power key so the screen is off, then unplug the USB cable.
+2. Leave it alone for 3 minutes (the first system sleep takes about 60 s to start).
+3. Plug the cable back in, wait 30 s.
+4. Run (or ask an agent to run):
+   `pa27 klog --grep 'external power|Sleep Reason'` and `pa27 sh '/var/local/bin/sctl nami.sched.syssleep_stats'`
+
+Expected: `SWEET CHG: external power gone`, then `SWEET SYSSLEEP: external power 0, sleep_on_ac 0: system sleep allowed`,
+then `Sleep Reason ... Idle Sleep` with `sleeps=` above 0; after replugging `external power present` and
+`external power 1 ... system sleep held off`. Before the fix no `SWEET SYSSLEEP` line appeared at unplug or replug.
+
 ## Result log
 - 2026-12-28 20:09 SYS-58/claude [r27-alpha5-1 (F3C4511B)]: host done (2a58a439): linker refuses kext/kernel and weak/strong kext pairs, layer-audit 'weak' check, GPU mem ops table, cable import; kernels+18 kexts build, full layer audit and 25 tests OK. Released pairs warn (decision in result log). Next: RAM boot of kext image, gpu_evicted before/after. Learnings read: surface, power, build, kernel (build L17 shared nodrivers headers).

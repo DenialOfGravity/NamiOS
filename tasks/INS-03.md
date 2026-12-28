@@ -5,32 +5,52 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/INS-03` (worktree `~/wt27/INS-03`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
+| Priority | tier 1 of 4 |
+| Value / complexity | 4/5 (every installed phone stops in fastboot when the user chooses Restart) / 1/5 |
+| Phone use | light (one installer-built image; Restart, shut down) |
+| Owner needed | yes (approval to flash the test image; otherwise RAM boot only) |
 | Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task INS-03` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/INS-03` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Related | KRN-22 (boot slot), KRN-21, KRN-19 (`namictl reboot` unmount stall), INS-01, SYS-44 (moves the reboot code behind an ops table) |
+| Learnings | `tooling`, `boot` (iOS 16: `ios16/boot` L2), `kernel` |
+| Visual check | no |
+| Kernel changes | none expected: installer, `phone/namictl/`, `tools/agent/phone-agent.sh`, docs |
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+`nami.power.reboot_fastboot` defaults to 1 (`core/nami_pmic.c:14`), so `NamiPlatformExpert.cpp` (`sweet_halt_restart`)
+sends every normal restart to the bootloader. That is right for the maintainer's RAM boots and wrong for an installed phone.
+Boot-arg `sweetrebootfb=0` changes it, but nothing sets it: `git grep rebootfb` finds only the kernel, not
+`devices/*/device.toml` or `installer/`. Found by reading the code on 2026-12-28 (host-only, not tried on a phone).
+
+A panic always goes to fastboot, whatever the switch says. Leave that as it is in this task.
 
 ## Goal
 
+Restart on a phone installed with the installer starts NamiOS again. The maintainer's RAM-boot workflow does not change.
+
 ## Steps
 
-1. 
+1. Add `sweetrebootfb=0` to the normal installer build only (`installer/catalog.py` `build_cmdline`, called at
+   `installer/builder.py:1413`). Not in the shared `[boot.defaults]` of `device.toml`: `pa27` images use those and need 1.
+   Keep the bring-up image (`build_bringup_cmdline`) at 1. The user's `extra_bootargs` must still win.
+2. The same `boot.img` serves `--mode ram-boot`: after a RAM test, Restart then boots whatever is in the slot. Say so in
+   `installer/README.md`.
+3. `namictl`: add `reboot-normal`, `reboot-fastboot` (set the sysctl, then reboot) and `poweroff`; keep `reboot` as it is.
+   CowiOS has the same three in `phone/sweetctl/sweetctl.c`, commit `fa4bf29d` (MIT, github.com/mubixbyte/cowios); credit it
+   in `CREDITS.md` if code is copied. Check that iOS 27.3 powers off with `reboot(RB_HALT)`.
+4. The Wi-Fi fallback of `pa27 to-fastboot` (`tools/agent/phone-agent.sh`, about line 396) runs `namictl reboot` and counts on the
+   default. Make it ask for fastboot explicitly, and still work with an older `namictl` on the phone.
+5. Installer unit tests: the normal command line has the argument, the bring-up one does not, an override wins.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
+- **host-only:** installer tests pass; the command line stays under the 591-byte limit.
+- **verified (userland):** with an installer-built image, Settings/`namictl reboot-normal` restarts into the boot slot,
+  `reboot-fastboot` lands in fastboot, `poweroff` turns the phone off. `pa27 to-fastboot` still works over Wi-Fi.
 
 ## Stop and report if
+
+- A normal restart needs the test image in the boot slot: that is a flash, so ask the owner for that image first.
 
 ## Result log
 

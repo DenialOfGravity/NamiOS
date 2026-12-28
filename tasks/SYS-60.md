@@ -51,20 +51,26 @@ B for clocks and display, with a kext declining when it finds no profile for its
 
 ## Steps
 
-1. **Gate first; this can merge on its own.** Each block checks chip or hardware version before its first write, and declines
-   with one log line if it is not known. The Pixel 5, 4a 5G and 5a keep working as now. Until then, consider
-   removing `QcomCameraVenus` from the sunfish and flame packs.
-2. List every SM7250 fact per block (clock offsets, register layout, firmware, stream IDs), and compare it with the public
-   Linux sources for the SM7150 and SM8150. Mark each as the same, different data, or different logic. Licence rules:
-   `AGENTS.md`, `CREDITS.md`.
-3. Write the comparison and a recommendation per block in this file. Then `pa27 checkpoint SYS-60 "OWNER ACTION: ..." --state blocked`.
-4. After the owner's choice, do it for one block as a proof, starting with the display, since a phone without a screen is
-   of little use. Make new tasks for the rest.
+1. **Gate first; this can merge on its own.** *(Done, merged in `7a6ef990`.)* Each block checks chip or hardware version before its first write, and declines
+   with one log line if it is not known. The Pixel 5, 4a 5G and 5a keep working as now.
+2. **Comparison (done 2026-12-28, host-only).** Every SM7250 fact per block (ICP, IFE/Camera, Venus, Display/DPU, Scaler) compared against SM7150 (`sunfish`) and SM8150 (`flame`) from `torvalds/linux` (`v6.14` `38fec10eb60d`, `master` `ec4bfec84a86`) and `LineageOS/android_kernel_google_msm-4.14` (`lineage-20` `fe61ffb52659`). Full verified table and citations: [docs/sys60-soc-comparison.md](../docs/sys60-soc-comparison.md).
+   - **Display / DPU & Scaler (`QcomDisplayMDSS`):** ~95% identical across DPU 5.0 (SM8150), 5.2 (SM7150), and 6.1 (SM7250). Same bases (`MDSS`, `DSI0`, `CTL`, `VIG`, `DMA`, `LM`, `DSPP`, `DS`, `PP`, `PP_DITHER`, `DSC`, `WB2`, `CDM0`, `INTF1`, `INTF1_TEAR_INTR`, `WB2_DONE`, `VIG_CSC_10`, `SmartDMA v2.5`). Differs only in UBWC version/HBB (dec 2.0/HBB14 vs dec 3.0/HBB15 vs dec 4.0/HBB14), MDP SMMU SIDs + ABL CB discovery (`nami_vmmu.c` hardcodes CB2), QSEED3 vs QSEED3LITE (same bilinear register offsets; confirm SM8150 on silicon), and board splash/panel state.
+   - **Venus (`nami_venus.c`):** ~3,800-line HFI v4 / PAS 9 / codec engine is identical across all three chips. Differs in VideoCC PLL0 family (Lucid vs Fabia vs Trion), GCC/VideoCC clock lists (SM8150 moves AXI clocks to GCC), `VIDEO_CC_XO` (`0x980` vs `0x984`), TBU vote (`0x7d054` vs `0x7d044`), efuse, SMMU SID count/values, FW PA, and board RAM carve-outs (TBU PA and RPMh BCM names unknown without live `cmd-db`/FDT).
+   - **Camera (ICP, IFE, `nami_cam.c`):** Mixes SoC differences (4 Alpha-PLL families: Lucid/Zonda vs Fabia/Agera vs Trion/Regera; shifted SM8150 CAMCC offsets; CSIPHY v1.2 vs v1.1 base/stride/tables; `refgen-kona` vs legacy `refgen`; SM8150 `vfe175` internal IQ offsets **unknown** from public sources) with hardcoded Pixel 5 board hardware (IMX363/481/355, Dialog SLG51000 @ SE9, PM8150L GPIOs, LC898129 VCM/OIS).
+3. **Recommendations (written 2026-12-28; awaiting owner's choice):**
+   - **Display / DPU & Scaler → Option B** (one general `QcomDisplayMDSS` driver + per-chip data in `QcomSM*Profile` + dynamic MDP SMMU CB discovery; decline when no profile matches). Low–medium effort (1–2 days after SYS-62 step 4).
+   - **Venus → Option B** (one general Venus driver + per-chip data in `QcomSM*Profile` + shared Lucid/Fabia/Trion PLL helper; split `QcomVenus` from Camera so other chips can enable video without Pixel 5 camera code). Medium effort (2–3 days).
+   - **Camera (ICP, IFE, `nami_cam.c`) → Option A for now (SM7250-only; drop camera from `sunfish`/`flame` packs), moving to Option C (split board sensor/PMIC/VCM from SoC Titan 175 tables) only when a tester brings up a phone's camera.** Zero risk now; avoids guessing untested PMIC/sensor/ISP registers.
+4. *(Waits for owner's choice + SYS-62 step 4.)* Implement the chosen direction for one block as a proof, starting with the display, since a phone without a screen is of little use. Make new tasks for the rest.
 
 5. **Boot shim** (added in review of step 1, 2026-12-28). `shim/sde.c` also touches the display block and runs before the kernel, so
    the kernel's gate does not cover it. Check what it does on an SM7150 and SM8150, and gate it if it writes registers there.
 6. **Sister phones.** No device tree dump of a 4a 5G or 5a was available, so only the image's `soc` value was checked for them. Get the
    root `compatible` from a tester; `nami_qcom_chip.h` accepts exactly `qcom,sm7250` or `qcom,lito`.
+
+## Owner decisions
+
+*(Pending: camera/video/display approach from step 3, and boot shim gate from step 5.)*
 
 ## Done when
 

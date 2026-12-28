@@ -78,6 +78,7 @@ Pick the `core/nami_*.h` interface for your subsystem:
 
 | Subsystem | Core Header | Example Backend |
 |---|---|---|
+| Southbound I²C, SPI (full-duplex), GPIO & regulators (`SYS-45`) | [`core/nami_bus.h`](../xnu/src/bsd/dev/nami/core/nami_bus.h) | `qcom/nami_geni.c`, `qcom/nami_tlmm.c`, `qcom/nami_rpmh.c` |
 | Block storage / rootfs | [`core/nami_blkdev.h`](../xnu/src/bsd/dev/nami/core/nami_blkdev.h) | `qcom/sweet_ufs.c` |
 | Display scanout & DPU | [`core/nami_display.h`](../xnu/src/bsd/dev/nami/core/nami_display.h) | `iokit/Kernel/arm/nami/qcom/SweetFramebuffer.cpp` |
 | Display OLED/LCD panel | [`core/nami_panel.h`](../xnu/src/bsd/dev/nami/core/nami_panel.h) | `periph/nami_panel_s6e3hc2.c` |

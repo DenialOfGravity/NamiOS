@@ -13,11 +13,14 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/errno.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/arm64/nami_board.h>
+#include "nami_bus.h"
 #include "nami_fdt.h"
+#include "nami_startup.h"
 #include "nami_tlmm.h"
 #include "nami_stall.h"
 
@@ -315,7 +318,7 @@ nami_gpio_cfg(unsigned pin, unsigned func, unsigned pull, unsigned drive, bool o
 }
 
 unsigned
-nami_gpio_read(unsigned pin)
+nami_tlmm_gpio_read(unsigned pin)
 {
 	vm_offset_t va = tlmm_pin_va_get(pin, false);
 	if (!va) {
@@ -325,7 +328,7 @@ nami_gpio_read(unsigned pin)
 }
 
 void
-nami_gpio_write(unsigned pin, bool high)
+nami_tlmm_gpio_write(unsigned pin, bool high)
 {
 	vm_offset_t va = tlmm_pin_va_get(pin, false);
 	if (!va) {
@@ -395,9 +398,13 @@ nami_gpio_irq_clear(unsigned pin)
 
 #define TLMM_MAX_HANDLERS 8u
 struct tlmm_irq_slot {
-	unsigned          pin;
+	unsigned           pin;
+	bool               active;
+	bool               has_saved_intr;
+	uint32_t           saved_intr_cfg;
 	nami_tlmm_irq_fn_t fn;
-	void             *arg;
+	nami_gpio_irq_fn_t bus_fn;
+	void              *arg;
 };
 
 static struct tlmm_irq_slot tlmm_handlers[TLMM_MAX_HANDLERS];
@@ -411,6 +418,25 @@ tlmm_summary_isr(__unused void *arg)
 	unsigned n = __atomic_load_n(&tlmm_handler_n, __ATOMIC_ACQUIRE);
 	bool handled = false;
 	for (unsigned i = 0; i < n; i++) {
+		if (!__atomic_load_n(&tlmm_handlers[i].active, __ATOMIC_ACQUIRE)) {
+			continue;
+		}
+		nami_gpio_irq_fn_t bus_fn = tlmm_handlers[i].bus_fn;
+		if (bus_fn != NULL) {
+			unsigned pin = tlmm_handlers[i].pin;
+			if (nami_gpio_irq_status(pin)) {
+				nami_gpio_irq_clear(pin);
+				bus_fn(tlmm_handlers[i].arg);
+				/* If callback masked the pin (e.g. level-low touch or storm guard),
+				 * clear INTR_ST once more so no latched level lingers while masked. */
+				vm_offset_t va = tlmm_pin_va_get(pin, false);
+				if (va != 0 && !(tlmm_rd(va, TLMM_REG_INTR_CFG) & 1u)) {
+					nami_gpio_irq_clear(pin);
+				}
+				handled = true;
+			}
+			continue;
+		}
 		nami_tlmm_irq_fn_t fn = tlmm_handlers[i].fn;
 		if (fn && fn(tlmm_handlers[i].arg)) {
 			handled = true;
@@ -429,22 +455,33 @@ nami_tlmm_irq_register(unsigned pin, nami_tlmm_irq_fn_t fn, void *arg)
 	}
 	lck_mtx_lock(&tlmm_mtx);
 	for (unsigned i = 0; i < tlmm_handler_n; i++) {
-		if (tlmm_handlers[i].pin == pin && tlmm_handlers[i].fn == fn) {
+		if (tlmm_handlers[i].active && tlmm_handlers[i].pin == pin && tlmm_handlers[i].fn == fn) {
 			tlmm_handlers[i].arg = arg;
 			lck_mtx_unlock(&tlmm_mtx);
 			return true;
 		}
 	}
-	if (tlmm_handler_n >= TLMM_MAX_HANDLERS) {
+	unsigned idx = tlmm_handler_n;
+	for (unsigned i = 0; i < tlmm_handler_n; i++) {
+		if (!tlmm_handlers[i].active) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx >= TLMM_MAX_HANDLERS) {
 		lck_mtx_unlock(&tlmm_mtx);
 		printf("NAMI TLMM: IRQ handler table full (%u)\n", TLMM_MAX_HANDLERS);
 		return false;
 	}
-	unsigned idx = tlmm_handler_n;
 	tlmm_handlers[idx].pin = pin;
 	tlmm_handlers[idx].arg = arg;
+	tlmm_handlers[idx].bus_fn = NULL;
 	tlmm_handlers[idx].fn = fn;
-	__atomic_store_n(&tlmm_handler_n, idx + 1u, __ATOMIC_RELEASE);
+	tlmm_handlers[idx].has_saved_intr = false;
+	__atomic_store_n(&tlmm_handlers[idx].active, true, __ATOMIC_RELEASE);
+	if (idx == tlmm_handler_n) {
+		__atomic_store_n(&tlmm_handler_n, idx + 1u, __ATOMIC_RELEASE);
+	}
 	lck_mtx_unlock(&tlmm_mtx);
 	return true;
 }
@@ -466,5 +503,209 @@ nami_tlmm_summary_attach(void)
 	lck_mtx_unlock(&tlmm_mtx);
 	return ok;
 }
+
+/* ---- Vendor-neutral core/nami_bus.h GPIO provider (SYS-45) ---- */
+
+static bool
+tlmm_bus_ready(__unused void *ctx)
+{
+	return nami_tlmm_init();
+}
+
+static bool
+tlmm_bus_pin_ready(__unused void *ctx, uint32_t pin)
+{
+	return nami_tlmm_pin_ready(pin);
+}
+
+static int
+tlmm_bus_config(__unused void *ctx, uint32_t pin, uint32_t dir_flags, uint32_t pull,
+    uint32_t drive_ma, uint32_t func)
+{
+	unsigned drv = NAMI_GPIO_DRV_2MA;
+	if (drive_ma >= 4u) {
+		unsigned steps = (drive_ma - 2u) / 2u;
+		drv = steps > NAMI_GPIO_DRV_16MA ? NAMI_GPIO_DRV_16MA : steps;
+	}
+	bool out = (dir_flags & NAMI_GPIO_DIR_OUT) != 0;
+	bool high = (dir_flags & NAMI_GPIO_OUT_HIGH) != 0;
+	return nami_gpio_cfg(pin, func, pull, drv, out, high) ? 0 : ENODEV;
+}
+
+static int
+tlmm_bus_read(__unused void *ctx, uint32_t pin)
+{
+	vm_offset_t va = tlmm_pin_va_get(pin, false);
+	if (!va) {
+		va = tlmm_pin_va_get(pin, true);
+	}
+	if (!va) {
+		return -ENODEV;
+	}
+	return (int)(tlmm_rd(va, TLMM_REG_IO) & 1u);
+}
+
+static int
+tlmm_bus_write(__unused void *ctx, uint32_t pin, int val)
+{
+	vm_offset_t va = tlmm_pin_va_get(pin, false);
+	if (!va) {
+		va = tlmm_pin_va_get(pin, true);
+	}
+	if (!va) {
+		return ENODEV;
+	}
+	uint32_t io = (tlmm_rd(va, TLMM_REG_IO) & ~2u) | (val ? 2u : 0u);
+	tlmm_wr(va, TLMM_REG_IO, io);
+	return 0;
+}
+
+static int
+tlmm_bus_irq_attach(__unused void *ctx, uint32_t pin, uint32_t trigger_flags,
+    nami_gpio_irq_fn_t fn, void *arg)
+{
+	if (fn == NULL || !nami_tlmm_pin_ready(pin)) {
+		return ENODEV;
+	}
+	if (!nami_tlmm_summary_attach()) {
+		return ENODEV;
+	}
+	uint32_t trig = trigger_flags & NAMI_GPIO_IRQ_TRIGGER_MASK;
+	bool start_masked = (trigger_flags & NAMI_GPIO_IRQ_START_MASKED) != 0;
+
+	lck_mtx_lock(&tlmm_mtx);
+	unsigned idx = tlmm_handler_n;
+	bool found = false;
+	for (unsigned i = 0; i < tlmm_handler_n; i++) {
+		if (tlmm_handlers[i].active && tlmm_handlers[i].pin == pin && tlmm_handlers[i].bus_fn != NULL) {
+			idx = i;
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		for (unsigned i = 0; i < tlmm_handler_n; i++) {
+			if (!tlmm_handlers[i].active) {
+				idx = i;
+				break;
+			}
+		}
+	}
+	if (idx >= TLMM_MAX_HANDLERS) {
+		lck_mtx_unlock(&tlmm_mtx);
+		printf("NAMI TLMM: IRQ handler table full (%u)\n", TLMM_MAX_HANDLERS);
+		return ENOSPC;
+	}
+	if (!found) {
+		tlmm_handlers[idx].saved_intr_cfg = nami_gpio_irq_cfg_raw_read(pin);
+		tlmm_handlers[idx].has_saved_intr = true;
+	}
+	/* Configure trigger masked and clear any stale pending status before publishing handler. */
+	(void)nami_gpio_irq_cfg(pin, trig, false);
+	nami_gpio_irq_clear(pin);
+
+	tlmm_handlers[idx].pin = pin;
+	tlmm_handlers[idx].fn = NULL;
+	tlmm_handlers[idx].arg = arg;
+	tlmm_handlers[idx].bus_fn = fn;
+	__atomic_store_n(&tlmm_handlers[idx].active, true, __ATOMIC_RELEASE);
+	if (idx == tlmm_handler_n) {
+		__atomic_store_n(&tlmm_handler_n, idx + 1u, __ATOMIC_RELEASE);
+	}
+	if (!start_masked) {
+		nami_gpio_irq_enable(pin, true);
+	}
+	lck_mtx_unlock(&tlmm_mtx);
+	return 0;
+}
+
+static int
+tlmm_bus_irq_detach(__unused void *ctx, uint32_t pin)
+{
+	if (!nami_tlmm_pin_ready(pin)) {
+		return ENODEV;
+	}
+	lck_mtx_lock(&tlmm_mtx);
+	bool found = false;
+	for (unsigned i = 0; i < tlmm_handler_n; i++) {
+		if (tlmm_handlers[i].active && tlmm_handlers[i].pin == pin && tlmm_handlers[i].bus_fn != NULL) {
+			uint32_t saved = tlmm_handlers[i].saved_intr_cfg;
+			bool has_saved = tlmm_handlers[i].has_saved_intr;
+			nami_gpio_irq_enable(pin, false);
+			nami_gpio_irq_clear(pin);
+			__atomic_store_n(&tlmm_handlers[i].active, false, __ATOMIC_RELEASE);
+			tlmm_handlers[i].bus_fn = NULL;
+			tlmm_handlers[i].arg = NULL;
+			if (has_saved) {
+				nami_gpio_irq_cfg_raw_write(pin, saved & ~1u);
+				nami_gpio_irq_clear(pin);
+				nami_gpio_irq_cfg_raw_write(pin, saved);
+			}
+			found = true;
+			break;
+		}
+	}
+	lck_mtx_unlock(&tlmm_mtx);
+	return found ? 0 : ENOENT;
+}
+
+static int
+tlmm_bus_irq_set_mask(__unused void *ctx, uint32_t pin, bool masked)
+{
+	vm_offset_t va = tlmm_pin_va_get(pin, false);
+	if (!va) {
+		return ENODEV;
+	}
+	if (masked) {
+		nami_gpio_irq_enable(pin, false);
+		nami_gpio_irq_clear(pin);
+	} else {
+		nami_gpio_irq_clear(pin);
+		nami_gpio_irq_enable(pin, true);
+	}
+	return 0;
+}
+
+static int
+tlmm_bus_get_info(__unused void *ctx, uint32_t pin, struct nami_gpio_info *out)
+{
+	vm_offset_t va = tlmm_pin_va_get(pin, true);
+	if (!va) {
+		return ENODEV;
+	}
+	uint32_t cfg = tlmm_rd(va, TLMM_REG_CFG);
+	uint32_t io = tlmm_rd(va, TLMM_REG_IO);
+	uint32_t intr = tlmm_rd(va, TLMM_REG_INTR_CFG);
+	out->reg_pa = tlmm_pin_pa_cache[pin];
+	out->raw_cfg = cfg;
+	out->raw_io = io;
+	out->raw_irq = intr;
+	out->in_val = (uint8_t)(io & 1u);
+	out->out_val = (uint8_t)((io >> 1) & 1u);
+	out->is_output = (uint8_t)((cfg >> 9) & 1u);
+	out->irq_enabled = (uint8_t)(intr & 1u);
+	return 0;
+}
+
+static const struct nami_gpio_ops qcom_tlmm_gpio_ops = {
+	NAMI_OPS_INIT(NAMI_GPIO_OPS_ABI_VERSION, struct nami_gpio_ops),
+	.name         = "qcom-tlmm",
+	.ready        = tlmm_bus_ready,
+	.pin_ready    = tlmm_bus_pin_ready,
+	.config       = tlmm_bus_config,
+	.read         = tlmm_bus_read,
+	.write        = tlmm_bus_write,
+	.irq_attach   = tlmm_bus_irq_attach,
+	.irq_detach   = tlmm_bus_irq_detach,
+	.irq_set_mask = tlmm_bus_irq_set_mask,
+	.get_info     = tlmm_bus_get_info,
+};
+
+static void
+nami_tlmm_bus_startup(void)
+{
+	(void)nami_gpio_register(&qcom_tlmm_gpio_ops);
+}
+NAMI_STARTUP_ENTRY(5, "qcom-tlmm-bus", nami_tlmm_bus_startup);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

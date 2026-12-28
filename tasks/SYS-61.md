@@ -48,7 +48,8 @@ a stated, checked promise about what stays stable.
      - **5 portable today** (0 private struct uses): `QcomSM7150Profile`, `QcomSM8150Profile`, `QcomSM7250Profile`, `NamiPanelS6E3HC2`, `NamiRT5514`.
      - **5 peripheral kexts convertible to portable with small cleanup** (no private struct derefs; only `LCK_MTX_DECLARE`/`SYSCTL_*`/`sched_prim`/`kalloc_type`): `NamiTouchSecTS`, `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiFPC` (`depends = []` after SYS-64).
      - **10 genuinely build-bound** (private XNU struct/header/vtable deps): `NamiCoreCrypto`, `NamiAMFI`, `NamiPMICQcom`, `QcomSoC`, `QcomAdrenoA6xx`, `QcomDisplayMDSS`, `QcomAudioADSP`, `QcomCameraVenus`, `QcomModemIPA`, `QcomWCN399x`.
-   - **Open owner decisions:** (a) approve the two-class policy and whether to also migrate the 5 convertible peripheral kexts to portable; (b) choose Kernel `LC_UUID` vs. private-header hash (which decides whether users re-download build-bound kexts on every kernel update) and how to handle unstamped `v27.3-alpha5` kexts.
+   - **Owner decision (2026-12-29, kext class policy):** Chose Option 1 — *"Two classes: 5 ready kexts portable now + migrate 5 convertible peripheral kexts to portable (10 portable, 10 build-bound); SDK defaults to portable"*.
+   - **Open owner decision (remaining):** choose Kernel `LC_UUID` vs. private-header hash (which decides whether users re-download build-bound kexts on every kernel update) and how to handle unstamped `v27.3-alpha5` kexts.
 2. *(Waits for owner's choice + SYS-62 & SYS-64; NOT started yet.)* **Build check.** Record the chosen build stamp (kernel UUID or private-header hash) in each build-bound kext's `__nami_build_id` section and manifest entry; compare it in the linker, `mkimage.py` and the installer. Keep the fast loop of SYS-39 working: a kext rebuilt alone must still fit the cached kernel it was built for.
 3. *(Waits for SYS-62 & SYS-64.)* **Export list.** Allow only `_nami_*` symbols that are listed, and list the ones in use.
 4. *(Waits for SYS-62 & SYS-64.)* **Dependencies at boot.** Put each kext's dependencies in the boot manifest. If a kext is refused, do not start the ones that need it, and log one line for each.
@@ -57,7 +58,11 @@ a stated, checked promise about what stays stable.
 
 ## Owner decisions
 
-*(Pending: two-class policy & 20-kext sorting, kernel UUID vs. header hash / kernel-update re-downloads, and alpha5 transition rule.)*
+- **2026-12-29 — Kext class policy & 20-kext sorting:** *"Two classes: 5 ready kexts portable now + migrate 5 convertible peripheral kexts to portable (10 portable, 10 build-bound); SDK defaults to portable"*.
+  - **Portable now (5):** `QcomSM7150Profile`, `QcomSM8150Profile`, `QcomSM7250Profile`, `NamiPanelS6E3HC2`, `NamiRT5514`.
+  - **Migrate to portable in follow-up cleanup (5):** `NamiTouchSecTS`, `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiFPC`.
+  - **Stay build-bound (10):** `NamiCoreCrypto`, `NamiAMFI`, `NamiPMICQcom`, `QcomSoC`, `QcomAdrenoA6xx`, `QcomDisplayMDSS`, `QcomAudioADSP`, `QcomCameraVenus`, `QcomModemIPA`, `QcomWCN399x`.
+- *(Pending: Kernel `LC_UUID` vs. private-header hash / kernel-update re-downloads, and `v27.3-alpha5` transition rule.)*
 
 ## Done when
 

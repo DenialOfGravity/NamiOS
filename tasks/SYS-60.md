@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | blocked |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-60` (worktree `~/wt27/SYS-60`) |
 | Priority | tier 2 of 4 |
@@ -100,3 +100,4 @@ B for clocks and display, with a kext declining when it finds no profile for its
 - 2026-12-28 21:17 SYS-60/coord [r27-sys58-3 (E5AA49AD)]: step 1 merged into main with SYS-58 (7a6ef990); merge-check ok on r27-sys58-3. Coordinator review: no way round the gate found. Next: steps 2-6 (display part after SYS-62 step 4). [no new learnings: coordinator merge only; learnings were recorded at the last close-out]
 - 2026-12-28 23:47 SYS-60/antigravity [r27-sys62-5 (A9AC7C6D)]: steps 2-3 (host-only) committed in b9e52929 (docs/sys60-soc-comparison.md + tasks/SYS-60.md). OWNER ACTION: choose approach (A/B/C) for Display+Scaler, Venus, and Camera on SM7150/SM8150. Learnings read: camera L1-L11, display L22-L43, video L1, boot L1-L11 (camera L10-L11, display L41-L42 relevant). Note: pa27 start deferred because SYS-62 holds an exclusive phone lease; no phone commands run.
 - 2026-12-28 23:59 SYS-60/antigravity [r27-sys62-5 (A9AC7C6D)]: step 3 decision recorded (Option 1: B for Display/Scaler & Venus split, A->C for Camera); step 5 shim/sde.c analysis committed (host-only). OWNER ACTION: decide whether/how to gate shim/sde.c now.
+- 2026-12-29 00:01 SYS-60/antigravity [r27-sys62-5 (A9AC7C6D)]: step 5 decision recorded (Option 1: gate shim/sde.c to DPU 5.x-6.x). Steps 2, 3, 5 analysis and owner choices complete; steps 4 and 5 implementation wait for SYS-62 step 4. [no new learnings: owner decision recorded; shim/sde.c mechanism learning already recorded on previous checkpoint]

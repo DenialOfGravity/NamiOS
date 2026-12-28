@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -29,6 +30,15 @@ from .phone import PhoneSystem
 
 LogFn = Callable[[str], None]
 MAX_KEXT = 32 << 20
+_RESERVED = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.I)      # names Windows keeps for itself
+
+
+def image_name(name: str) -> str:
+    """The file name for an image the user named; it must work on every system."""
+    stem = re.sub(r"\.img$", "", name.strip(), flags=re.I).strip()
+    if not re.fullmatch(r"[^\W_][\w .()+-]{0,99}", stem) or stem.endswith(".") or _RESERVED.fullmatch(stem):
+        raise InstallerError("Invalid name. Use up to 100 letters, digits, spaces and . _ - + ( ), starting with a letter or digit.")
+    return stem + ".img"
 
 
 @dataclass(frozen=True)
@@ -63,6 +73,11 @@ def read_kext(path: Path) -> KextFile:
     return _read(path, st.st_mtime_ns, st.st_size)
 
 
+def phone_key(serial: str) -> str:
+    """Tells phones apart without keeping their serial numbers."""
+    return hashlib.sha256(b"nami-phone " + serial.encode()).hexdigest()[:16]
+
+
 def _same(file: KextFile, linked: dict[str, bytes]) -> bool:
     """Whether the kext `linked` in an image was made from this file: all of it is the same, except where the linker put addresses."""
     nkl = _linker()
@@ -85,7 +100,10 @@ class KextManager:
         self.folder = folder                            # files the user added or downloaded
         self.output_dir = output_dir
         self.repo_root = repo_root
+        self.phone_dir = output_dir / "from the phone"  # copies of what was on it
+        self.trial_dir = output_dir / "not saved"       # an image that was started from memory and not kept yet
         self._opened: dict[tuple[str, int, int], BootImage] = {}
+        self._facts: dict[tuple[str, int, int], dict[str, Any] | None] = {}
 
     # ---- kext files
 
@@ -94,7 +112,17 @@ class KextManager:
         out = {}
         for path in sorted((self.repo_root / "kexts").rglob("kext.toml")):
             k = tomllib.loads(path.read_text(encoding="utf-8"))["kext"]
-            out[k["name"]] = {"description": k["description"], "kind": k["category"].split("/")[0], "depends": k.get("depends", [])}
+            out[k["name"]] = {"description": k["description"], "kind": k["category"].split("/")[0],
+                              "category": k["category"], "feature": k.get("feature", ""), "depends": k.get("depends", [])}
+        return out
+
+    def phones(self) -> dict[str, dict[str, Any]]:
+        """For each phone NamiOS knows: the kexts it uses, and its chips that no kext drives yet."""
+        out = {}
+        for path in sorted((self.repo_root / "devices").glob("*/kexts.toml")):
+            doc = tomllib.loads(path.read_text(encoding="utf-8"))
+            out[path.parent.name] = {"model": self.model(path.parent.name), "status": doc["pack"].get("status", ""),
+                                     "kexts": doc["pack"].get("kexts") or doc.get("kexts", []), "missing": doc.get("missing", [])}
         return out
 
     def files(self) -> list[KextFile]:
@@ -109,8 +137,8 @@ class KextManager:
             found.setdefault(k.id, k)
         return list(found.values())
 
-    def add(self, paths: Iterable[Path]) -> list[KextFile]:
-        """Copy kexts into the installer's folder: `.kext` files, folders of them, or packs from a release."""
+    def add(self, paths: Iterable[Path], only: Iterable[str] | None = None) -> list[KextFile]:
+        """Copy kexts into the installer's folder: `.kext` files, folders of them, or packs from a release; with `only`, just those."""
         from .builder import _is_kext_archive, _unpack_kext_archive
 
         out = []
@@ -124,7 +152,7 @@ class KextManager:
                     files = sorted(p.rglob("*.kext")) if p.is_dir() else [p]
                 if not files:
                     raise InstallerError(f"There are no kexts in {p.name}.")
-                out += [self._keep(read_kext(f)) for f in files]
+                out += [self._keep(k) for k in map(read_kext, files) if only is None or k.name in only]
         return out
 
     def _keep(self, k: KextFile) -> KextFile:
@@ -138,17 +166,53 @@ class KextManager:
 
     # ---- boot images
 
-    def images(self) -> list[Path]:
-        """NamiOS boot images in the output folder, newest first."""
-        found = [p for p in self.output_dir.glob("*.img") if p.is_file() and p.stat().st_size <= 512 << 20]
-        out = []
-        for p in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True):
+    def images(self, folder: Path | None = None) -> list[Path]:
+        """NamiOS boot images in the output folder (the saved ones) or another, newest first."""
+        found = [p for p in (folder or self.output_dir).glob("*.img") if p.is_file() and p.stat().st_size <= 512 << 20]
+        return [p for p in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True) if self.facts(p)]
+
+    def facts(self, path: Path) -> dict[str, Any] | None:
+        """What the list of images shows and compares; None if it is no NamiOS image. Read once per file."""
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        if key not in self._facts:
             try:
-                self.open(p)
+                img = self.open(path)
+                self._facts[key] = {
+                    "path": str(path), "name": path.name, "date": int(st.st_mtime), "device": img.device, "sha256": hashlib.sha256(img.raw).hexdigest(),
+                    "kexts": len(img.kexts), "names": [k["name"] for k in img.kexts], "uuid": img.kernel_uuid, "crc": img.manifest.get("manifest_crc32"),
+                    "codes": {k["name"]: zlib.crc32(b"".join(p.values())) for k, p in zip(img.kexts, img.kext_parts())},
+                }
             except InstallerError:
-                continue
-            out.append(p)
-        return out
+                self._facts[key] = None
+        return self._facts[key]
+
+    def listed(self, folder: Path | None = None) -> list[dict[str, Any]]:
+        return [{k: v for k, v in (self.facts(p) or {}).items() if k in ("path", "name", "date", "device", "sha256", "kexts", "names")} for p in self.images(folder)]
+
+    def with_checksum(self, sha256: str) -> Path | None:
+        """The image with this content, a saved one first."""
+        return next((p for d in (None, self.phone_dir) for p in self.images(d) if (self.facts(p) or {})["sha256"] == sha256), None) if sha256 else None
+
+    # ---- what is on the phone, as far as the installer has seen
+
+    @property
+    def _seen_file(self) -> Path:
+        return self.phone_dir / "seen.json"
+
+    def seen(self) -> dict[str, dict[str, Any]]:
+        """Phone (a hash of its serial number) -> {device, slot, sha256, at}: the boot image last read on it or written to it."""
+        try:
+            got = json.loads(self._seen_file.read_text(encoding="utf-8"))
+            return got if isinstance(got, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def note(self, serial: str, device: str, slot: str, sha256: str) -> None:
+        self.phone_dir.mkdir(parents=True, exist_ok=True)
+        now = int(datetime.datetime.now().timestamp())
+        self._seen_file.write_text(json.dumps({**self.seen(), phone_key(serial): {"device": device, "slot": slot, "sha256": sha256, "at": now}},
+                                              indent=1), encoding="utf-8")
 
     def open(self, path: Path) -> BootImage:
         path = path.expanduser().resolve()
@@ -178,28 +242,29 @@ class KextManager:
         kexts = [{**k, "file": files[str(k["name"])]} for k in img.kexts]
         why = ""
         if built_in:
-            why = ("The drivers are part of the kernel in this image, as in all NamiOS builds before kexts. "
-                   "Build a new system to be able to change them.")
+            why = ("The drivers in this image are built into the kernel. Build a new system to use kexts.")
         return {
-            "path": str(img.path), "name": img.path.name, "device": img.device, "kernel_uuid": img.kernel_uuid,
+            "path": str(img.path), "name": img.path.name, "sha256": (self.facts(img.path) or {})["sha256"], "device": img.device, "kernel_uuid": img.kernel_uuid,
             "abi": img.abi, "crc": img.manifest.get("manifest_crc32"), "can_change": not built_in, "why_not": why, "kexts": kexts,
         }
 
     def find(self, there: PhoneSystem) -> Path | None:
-        """The image in the output folder that a phone runs."""
-        for p in self.images():
-            img = self.open(p)
-            if img.kernel_uuid != there.kernel.get("uuid", "").upper() or img.manifest.get("manifest_crc32") != there.crc:
+        """The image on this computer that a phone runs."""
+        for p in [*self.images(), *self.images(self.phone_dir), *self.images(self.trial_dir)]:
+            f = self.facts(p) or {}
+            if f["uuid"] != there.kernel.get("uuid", "").upper() or f["crc"] != there.crc:
                 continue
             # The manifest's checksum covers names and addresses; two builds of a kext differ only in their content
-            mine = {k["name"]: zlib.crc32(b"".join(parts.values())) for k, parts in zip(img.kexts, img.kext_parts())}
-            if all(mine.get(name) == code for name, code in there.codes.items()):
+            if all(f["codes"].get(name) == code for name, code in there.codes.items()):
                 return p
         return None
 
-    def save(self, path: Path, ids: list[str], log: LogFn = print, out: Path | None = None, keep: Iterable[str] = ()) -> dict[str, Any]:
+    def save(self, path: Path, ids: list[str], log: LogFn = print, out: Path | None = None, keep: Iterable[str] = (),
+             name: str = "") -> dict[str, Any]:
         """Write the image again with exactly these kext files, and the kexts named in `keep` as they are in it; the original stays."""
         img = self.open(path)
+        if name:
+            out = self._free(name)
         keep = set(keep)
         if strange := keep - {str(k["name"]) for k in img.kexts}:
             raise InstallerError(f"{min(strange)} is not in {img.path.name}.")
@@ -210,12 +275,12 @@ class KextManager:
         by_id = {f.id: f for f in self.files()}
         missing = [i for i in ids if i not in by_id]
         if missing:
-            raise InstallerError("A kext file is gone from the installer's folder. Add it again.")
+            raise InstallerError("A selected kext file is missing from the installer's folder. Add it again.")
         chosen = sorted((by_id[i] for i in ids), key=lambda k: k.name)
         names = [*keep, *(k.name for k in chosen)]
         twice = sorted({n for n in names if names.count(n) > 1})
         if twice:
-            raise InstallerError(f"{twice[0]} is chosen twice.")
+            raise InstallerError(f"{twice[0]} is selected twice.")
         for k in chosen:
             if img.abi is not None and k.abi != img.abi:
                 raise InstallerError(f"{k.name} {k.version} is for kernel interface {k.abi}, and this image's kernel has {img.abi}. "
@@ -223,13 +288,52 @@ class KextManager:
         if out is None:
             stem = re.sub(r"-kexts-\d{8}-\d{6}$", "", img.path.stem)
             out = self.output_dir / f"{stem}-kexts-{datetime.datetime.now():%Y%m%d-%H%M%S}.img"
-        log(f"Linking {len(chosen)} kexts to the kernel in {img.path.name}" + (f"; {len(keep)} stay as they are..." if keep else "..."))
+        log(f"Linking {len(chosen)} kexts to the kernel in {img.path.name}" + (f"; {len(keep)} unchanged..." if keep else "..."))
         img.with_kexts([k.path for k in chosen], out, keep=keep)
         for k in chosen:                                # so that the new image can be changed again later
             if self.folder not in k.path.parents:
                 self._keep(k)
         log(f"Saved {out}")
         return self.describe(out)
+
+    def _free(self, name: str) -> Path:
+        out = self.output_dir / image_name(name)
+        if out.exists():
+            raise InstallerError(f"An image named {out.stem} already exists. Choose another name.")
+        return out
+
+    def save_copy(self, path: Path, name: str) -> Path:
+        """Keep an image of the phone's among the saved ones."""
+        self.open(path)
+        out = self._free(name)
+        shutil.copyfile(path, out)
+        return out
+
+    # ---- an image started from memory before it is saved
+
+    def try_out(self, path: Path, ids: list[str], keep: list[str], name: str, log: LogFn = print) -> Path:
+        """Make the changed image, for one start from memory. `keep_trial` saves it, `drop_trial` or the next one removes it."""
+        out = self.trial_dir / image_name(name)
+        self.trial_dir.mkdir(parents=True, exist_ok=True)
+        self.save(path, ids, log=log, out=out, keep=keep)       # `path` may be the last trial, so that goes only now
+        self.drop_trial(but=out)
+        return out
+
+    def trial(self) -> Path | None:
+        return next(iter(self.images(self.trial_dir)), None)
+
+    def keep_trial(self, name: str) -> Path:
+        was = self.trial()
+        if was is None:
+            raise InstallerError("This image no longer exists. Create it again.")
+        out = self._free(name)
+        os.replace(was, out)
+        return out
+
+    def drop_trial(self, but: Path | None = None) -> None:
+        for p in self.trial_dir.glob("*.img"):
+            if p != but:
+                p.unlink()
 
     def problems(self, names: Iterable[str]) -> list[str]:
         """What will not work with only these kexts; for the user to weigh, not to refuse."""

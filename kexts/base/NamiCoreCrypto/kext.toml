@@ -11,6 +11,7 @@ in_tree = true
 generic = true
 depends = []
 description = "Generic BearSSL AES/MD5/SHA-1 + FIPS 180-4 SHA-256/384/512 + HMAC-SHA256 DRBG CoreCrypto/PRNG provider"
+feature = "encryption"
 include_dirs = [
   "xnu/src/libkern/crypto/sweet_bearssl/inc",
   "xnu/src/libkern/crypto/sweet_bearssl/src",

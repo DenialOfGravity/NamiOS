@@ -15,6 +15,7 @@ in_tree = false
 generic = false
 depends = []
 description = "Qualcomm SM7150 (sdmmagpie) Adreno 618 & PM6150/PM6150L data profile"
+feature = "settings for this chip's graphics and charging"
 sources = [
   "src/nami_qcom_sm7150_profile.c",
 ]

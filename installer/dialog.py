@@ -27,9 +27,9 @@ def _linux_tool() -> str | None:
 def choose(folder: bool = False, title: str = "NamiOS Installer") -> list[Path]:
     """What the user picked: files, or one folder. Empty when cancelled."""
     if not available():
-        raise InstallerError("This computer has no file window the installer can open. Paste the path instead.")
+        raise InstallerError("No file dialog is available on this computer. Enter the path instead.")
     if not _one.acquire(blocking=False):
-        raise InstallerError("A file window is open already.")
+        raise InstallerError("A file dialog is already open.")
     try:
         if sys.platform == "win32":
             return _windows(folder, title)

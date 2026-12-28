@@ -11,6 +11,7 @@ in_tree = true
 generic = false
 depends = ["QcomSoC", "QcomModemIPA"]
 description = "Qualcomm ADSP/LPASS audio, microphone, SSC sensors, voice, and voice proxy"
+feature = "sound, microphone and motion sensors"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_sound.c",
   "xnu/src/bsd/dev/nami/qcom/nami_mic.c",

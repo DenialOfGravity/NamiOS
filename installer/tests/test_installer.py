@@ -528,7 +528,7 @@ def test_probe_asks_the_windows_tools_when_the_linux_ones_see_nothing(monkeypatc
 
 
 @pytest.mark.parametrize("adb,fastboot,want", [
-    (b"List of devices attached\n0A1 unauthorized usb:1-1\n", b"", "allow USB debugging"),
+    (b"List of devices attached\n0A1 unauthorized usb:1-1\n", b"", "Allow USB debugging"),
     (b"List of devices attached\n0A1 no permissions (missing udev rules?); see [x] usb:1-1\n", b"", "Android USB rules"),
     (b"List of devices attached\n", b"0A1\tno permissions; see [x]\n", "Android USB rules"),
 ])
@@ -1490,7 +1490,7 @@ def test_sys41_probe_and_flash_honor_expected_device(tmp_path: Path, monkeypatch
     boot_img.write_bytes(b"ANDROID!" + b"\0" * 64)
     res = flash_device(mode="ram-boot", boot_img=boot_img, runner=fake_runner, expected_device="flame", log=lambda _: None)
     assert res["device"] == "flame"
-    with pytest.raises(InstallerError, match="mismatched device"):
+    with pytest.raises(InstallerError, match="connected phone is 'flame'"):
         flash_device(mode="ram-boot", boot_img=boot_img, runner=fake_runner, expected_device="redfin", log=lambda _: None)
 
 

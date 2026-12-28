@@ -11,6 +11,7 @@ in_tree = true
 generic = false
 depends = []
 description = "STMicroelectronics ST54J NFC NCI controller driver"
+feature = "NFC"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_periph_nfc.c",
 ]

@@ -83,6 +83,8 @@ On a Snapdragon without built-in pin or clock tables (they exist for SM7250, SM7
 
 Then look through `kexts.toml`. Leave out kexts for chips your phone does not have; without a panel kext the
 screen keeps running in the mode the bootloader left it in. [kexts/README.md](../kexts/README.md) lists all kexts and their dependencies.
+List each chip that has no kext yet in a `[[missing]]` table (`category`, `feature`, `chip`; see `devices/bramble/kexts.toml`): the installer
+warns about it until someone adds a kext of that category.
 
 ### Step 3: check on the PC
 

@@ -25,16 +25,18 @@ from typing import Any
 from . import INSTALLER_DIR, InstallerError, REPO_ROOT, __version__
 from . import default_data_dir, dialog, is_packaged, phone, platform_tools, releases, window
 from .builder import BuildConfig, clean_work_dir, dir_size_bytes, run_build
-from .catalog import ACTIVE_DEVICE
+from .catalog import ACTIVE_DEVICE, list_device_profiles
 from .device import (
+    boot_checksum,
     boot_twrp_ram,
     flash_boot_image,
     flash_device,
     probe_device,
     pull_from_device,
     read_boot_image,
+    restart_to_fastboot,
 )
-from .kexts import KextManager
+from .kexts import KextManager, phone_key
 from .oss_pack import pack_oss_bundle
 from .report import make_report
 from .scanner import scan_inputs
@@ -187,19 +189,77 @@ class InstallerAppState:
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._load_links()
         self.kexts = KextManager(self.inputs_dir.parent / "kexts", self.output_dir, repo_root)
-        self._release: tuple[float, dict[str, Any] | None] | None = None
+        self._release: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        self._checked: tuple[str, str] | None = None    # (phone, slot) whose boot image was compared since it came into TWRP
 
     def release(self) -> dict[str, Any] | None:
         """The newest release for the phone; GitHub is asked at most every ten minutes."""
-        if self._release is None or time.monotonic() - self._release[0] > 600:
-            self._release = (time.monotonic(), releases.newest(ACTIVE_DEVICE.codename))
-        return self._release[1]
+        return self._newest(ACTIVE_DEVICE.codename, lambda: releases.newest(ACTIVE_DEVICE.codename))
+
+    def _newest(self, key: str, ask) -> dict[str, Any] | None:
+        if key not in self._release or time.monotonic() - self._release[key][0] > 600:
+            self._release[key] = (time.monotonic(), ask())
+        return self._release[key][1]
+
+    def get_kexts_for(self, codename: str, log, on_stage) -> dict[str, Any]:
+        """The kexts one phone uses, from the newest release that has them."""
+        phones = self.kexts.phones()
+        if codename not in phones:
+            raise InstallerError("This phone is not supported.")
+        mine = phones[codename]
+        rel = self._newest("kexts " + codename, lambda: releases.newest_for(codename, [c for c in phones if c != codename]))
+        if rel is None:
+            raise InstallerError("No release with kexts is available.")
+        want = rel["files"]["kexts"]
+        got = releases.fetch(want, self.kexts.folder / "downloads", log, lambda done, total: on_stage(
+            "download", 100 * done // max(total, 1), f"Downloading the kexts for the {mine['model']}"))
+        added = self.kexts.add([got], only=mine["kexts"])
+        have = {k.name for k in added}
+        return {"added": [k.to_dict() for k in added], "device": codename, "model": mine["model"], "tag": rel["tag"], "not_there": [n for n in mine["kexts"] if n not in have]}
+
+    def device(self) -> dict[str, Any]:
+        """The connected phone. In TWRP its boot image is compared once with the ones on this computer; that only reads."""
+        st = probe_device()
+        known = st.product in list_device_profiles(self.repo_root / "devices")
+        if st.mode != "twrp":
+            self._checked = None
+        elif known and not self.jobs.running and self._checked != (st.serial, st.slot):
+            if sha := boot_checksum(st):
+                self.kexts.note(st.serial, st.product, st.slot, sha)
+            self._checked = (st.serial, st.slot)
+        key = phone_key(st.serial) if st.serial else ""
+        return {**st.to_dict(), "known": known, "model": self.kexts.model(st.product) if known else "",
+                "phone": key, "boot_sha256": self.kexts.seen().get(key, {}).get("sha256", "")}
+
+    def seen(self, key: str = "") -> dict[str, Any] | None:
+        """What is in the boot slot of this phone, or of the last one seen."""
+        all_ = self.kexts.seen()
+        got = all_.get(key) if key else max(all_.values(), key=lambda r: r["at"], default=None)
+        return {**got, "path": str(self.kexts.with_checksum(got["sha256"]) or "")} if got else None
+
+    def write_boot(self, image: Path, device: str, confirmed: bool, log, on_stage) -> dict[str, Any]:
+        on_stage("flash", 30, "Flashing the boot image")
+        done = flash_boot_image(image, device, confirmed, self.kexts.phone_dir, log=log)
+        self.kexts.note(done["serial"], device, done["slot"], (self.kexts.facts(image) or {})["sha256"])
+        return done
+
+    def start_changed(self, image: Path, ids: list[str], keep: list[str], name: str, log, on_stage) -> dict[str, Any]:
+        """Start an image with other kexts from memory, before it is saved."""
+        on_stage("link", 20, "Creating the image")
+        device = self.kexts.open(image).device or ACTIVE_DEVICE.codename
+        made = self.kexts.try_out(image, ids, keep, name, log=log)
+        try:
+            on_stage("flash", 60, "Booting the image from RAM")
+            return flash_device("ram-boot", boot_img=made, expected_device=device, log=log)
+        except Exception:
+            self.kexts.drop_trial()
+            raise
 
     def get_release(self, log, on_stage) -> dict[str, Any]:
         """Download the newest release's files into the inputs folder, in place of an older one's."""
         rel = self.release()
         if rel is None:
-            raise InstallerError(f"There is no release for the {ACTIVE_DEVICE.model} yet.")
+            raise InstallerError(f"No release is available for the {ACTIVE_DEVICE.model}.")
         folder = self.inputs_dir / "NamiOS release"
         wanted = [rel["files"]["oss"], *([] if rel["kexts_in_oss"] else [rel["files"]["kexts"]])]
         total, before = sum(f["size"] for f in wanted), 0
@@ -221,14 +281,18 @@ class InstallerAppState:
                 self.extra_paths.append(p)
         self._save_links()
 
-    def kext_state(self, image: str = "") -> dict[str, Any]:
-        """Everything the kext manager shows that needs no network."""
-        images = self.kexts.images()
-        chosen = Path(image) if image else (images[0] if images else None)
-        opened = self.kexts.describe(chosen) if chosen else None
+    def kext_state(self, image: str = "", key: str = "", running: str = "") -> dict[str, Any]:
+        """Everything the kext manager shows that needs no network. `running` is the image the phone runs, or "-" when it is not on this computer."""
+        images = self.kexts.listed()
+        seen = self.seen(key)
+        chosen = image if image and Path(image).is_file() else images[0]["path"] if images else ""
+        on_phone = running or (seen["path"] if seen else "")
+        trial = self.kexts.trial()
         return {
-            "images": [{"path": str(p), "name": p.name} for p in images],
-            "image": opened, "model": self.kexts.model(opened["device"]) if opened else "",
+            "images": images, "backups": self.kexts.listed(self.kexts.phone_dir), "phones": self.kexts.phones(),
+            "image": self.kexts.describe(Path(chosen)) if chosen else None, "seen": seen,
+            "phone_image": self.kexts.describe(Path(on_phone)) if on_phone and Path(on_phone).is_file() else None,
+            "trial": {"path": str(trial), "name": trial.stem} if trial else None,
             "files": [f.to_dict() for f in self.kexts.files()], "about": self.kexts.about(),
         }
 
@@ -372,7 +436,7 @@ def make_handler(state: InstallerAppState):
                 return
 
             if path == "/api/device":
-                self._send_json(probe_device().to_dict())
+                self._send_json(state.device())
                 return
 
             if path == "/api/ping":
@@ -384,7 +448,7 @@ def make_handler(state: InstallerAppState):
                 return
 
             if path == "/api/kexts":
-                self._send_json(state.kext_state((query.get("image") or [""])[0]))
+                self._send_json(state.kext_state(*((query.get(k) or [""])[0] for k in ("image", "phone", "running"))))
                 return
 
             if path == "/api/community":
@@ -394,7 +458,7 @@ def make_handler(state: InstallerAppState):
             if path == "/api/phone":
                 there = phone.ask()
                 hit = state.kexts.find(there) if there.state == "ok" else None
-                self._send_json({**there.to_dict(), "image": str(hit) if hit else None})
+                self._send_json({**there.to_dict(), "image": str(hit) if hit else None, "usb": there.state != "none" or phone.on_usb()})
                 return
 
             if path == "/api/job":
@@ -461,7 +525,7 @@ def make_handler(state: InstallerAppState):
                                 received += len(buf)
                                 rem -= len(buf)
                         if received != length:
-                            raise InstallerError(f"The copy of {dst.name} stopped early. Try again.")
+                            raise InstallerError(f"Copying {dst.name} was interrupted. Try again.")
                         os.replace(tmp, dst)
                     except Exception:
                         tmp.unlink(missing_ok=True)
@@ -530,49 +594,78 @@ def make_handler(state: InstallerAppState):
 
                 if path == "/api/kexts/get":
                     name = str(body.get("community", ""))
-                    if name:
-                        entry = next((k for k in releases.community(state.repo_root) if k["name"] == name), None)
-                        if entry is None:
-                            raise InstallerError(f"There is no community kext called {name}.")
-                        dl = entry["download"]
-                        host = urllib.parse.urlsplit(dl["url"]).hostname or ""
-                        want = {"name": f"{name}.kext", "url": dl["url"], "sha256": dl["sha256"]}
-                        hosts = releases.HOSTS if host == "github.com" else (host,)
-                    else:
-                        rel = state.release()
-                        if rel is None:
-                            raise InstallerError("There is no release for this phone yet.")
-                        want, hosts = rel["files"]["kexts"], releases.HOSTS
+                    if not name:
+                        code = str(body.get("device", "")) or ACTIVE_DEVICE.codename
+                        state.jobs.start("get-kexts", lambda log, on_stage: state.get_kexts_for(code, log, on_stage))
+                        self._send_json({"ok": True, "started": "get-kexts"})
+                        return
+                    entry = next((k for k in releases.community(state.repo_root) if k["name"] == name), None)
+                    if entry is None:
+                        raise InstallerError(f"Community kext not found: {name}.")
+                    dl = entry["download"]
+                    host = urllib.parse.urlsplit(dl["url"]).hostname or ""
+                    want = {"name": f"{name}.kext", "url": dl["url"], "sha256": dl["sha256"]}
+                    hosts = releases.HOSTS if host == "github.com" else (host,)
 
                     def get_kexts(log, on_stage):
                         got = releases.fetch(want, state.kexts.folder / "downloads", log, lambda done, total: on_stage(
                             "download", 100 * done // max(total, 1), f"Downloading {want['name']}"), hosts=hosts)
                         added = state.kexts.add([got])
-                        if name and [k.name for k in added] != [name]:
-                            raise InstallerError(f"The file behind {name} is another kext ({added[0].name}).")
+                        if [k.name for k in added] != [name]:
+                            raise InstallerError(f"The download for {name} contains a different kext ({added[0].name}).")
                         return {"added": [k.to_dict() for k in added]}
 
                     state.jobs.start("get-kexts", get_kexts)
                     self._send_json({"ok": True, "started": "get-kexts"})
                     return
 
-                if path == "/api/kexts/save":
-                    ids = body.get("files")
-                    keep = body.get("keep", [])
+                if path in ("/api/kexts/save", "/api/kexts/try"):
+                    ids, keep, name = body.get("files"), body.get("keep", []), str(body.get("name", ""))
                     if not all(isinstance(v, list) and all(isinstance(i, str) for i in v) for v in (ids, keep)):
-                        raise InstallerError("No kexts were chosen.")
-                    saved = state.kexts.save(Path(str(body.get("image", ""))), ids, log=state.jobs.append_log, keep=keep)
+                        raise InstallerError("No kexts selected.")
+                    source = Path(str(body.get("image", "")))
+                    if path.endswith("try"):
+                        state.jobs.start("ram-boot", lambda log, on_stage: state.start_changed(source, ids, keep, name, log, on_stage))
+                        self._send_json({"ok": True, "started": "ram-boot"})
+                        return
+                    saved = state.kexts.save(source, ids, log=state.jobs.append_log, keep=keep, name=name)
                     self._send_json({"ok": True, "image": saved})
+                    return
+
+                if path == "/api/kexts/copy":
+                    self._send_json({"ok": True, "path": str(state.kexts.save_copy(Path(str(body.get("image", ""))), str(body.get("name", ""))))})
+                    return
+
+                if path == "/api/kexts/trial":
+                    kept = str(state.kexts.keep_trial(str(body.get("name", "")))) if body.get("keep") is True else ""
+                    if not kept:
+                        state.kexts.drop_trial()
+                    self._send_json({"ok": True, "path": kept})
+                    return
+
+                if path == "/api/phone/fastboot":
+                    now = probe_device().product
+                    code = now if now in list_device_profiles(state.repo_root / "devices") else ACTIVE_DEVICE.codename
+
+                    def to_fastboot(log, on_stage):
+                        on_stage("restart", 40, "Rebooting the phone")
+                        restart_to_fastboot(code, log)
+                        return {}
+
+                    state.jobs.start("to-fastboot", to_fastboot)
+                    self._send_json({"ok": True, "started": "to-fastboot"})
                     return
 
                 if path == "/api/kexts/read-phone":
                     def read_phone(log, on_stage):
                         on_stage("read", 20, "Reading the phone's boot image")
-                        got = read_boot_image(state.output_dir, ACTIVE_DEVICE.codename, log=log)
+                        now = probe_device()
+                        got = read_boot_image(state.kexts.phone_dir, now.product or ACTIVE_DEVICE.codename, log=log)
                         try:
                             state.kexts.open(got)
                         except InstallerError as exc:
-                            raise InstallerError(f"The phone's boot slot does not hold NamiOS ({exc})") from exc
+                            raise InstallerError(f"The boot slot does not contain NamiOS ({exc})") from exc
+                        state.kexts.note(now.serial, now.product, now.slot, (state.kexts.facts(got) or {})["sha256"])
                         return {"path": str(got)}
 
                     state.jobs.start("read-phone", read_phone)
@@ -584,12 +677,12 @@ def make_handler(state: InstallerAppState):
                     device = image.device or ACTIVE_DEVICE.codename
                     if body.get("write"):
                         confirmed = body.get("confirmed") is True
-                        state.jobs.start("write-boot", lambda log, on_stage: (
-                            on_stage("flash", 30, "Writing the boot image"),
-                            flash_boot_image(image.path, device, confirmed, state.output_dir / "from the phone", log=log))[1])
+                        if image.path.parent == state.kexts.trial_dir.resolve():
+                            raise InstallerError("Save the image first.")
+                        state.jobs.start("write-boot", lambda log, on_stage: state.write_boot(image.path, device, confirmed, log, on_stage))
                     else:
                         state.jobs.start("ram-boot", lambda log, on_stage: (
-                            on_stage("flash", 50, "Starting the image from memory"),
+                            on_stage("flash", 50, "Booting the image from RAM"),
                             flash_device("ram-boot", boot_img=image.path, expected_device=device, log=log))[1])
                     self._send_json({"ok": True, "started": "kexts"})
                     return
@@ -706,7 +799,7 @@ def make_handler(state: InstallerAppState):
                     state.jobs.start(
                         "boot-twrp",
                         lambda log, on_stage: (
-                            on_stage("boot-twrp", 50, "RAM-booting TWRP via fastboot..."),
+                            on_stage("boot-twrp", 50, "Booting TWRP..."),
                             boot_twrp_ram(Path(twrp_art["path"]), log=log, dry_run=dry_run),
                             {"twrp_img": twrp_art["path"], "dry_run": dry_run},
                         )[2],

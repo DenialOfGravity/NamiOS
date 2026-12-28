@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import InstallerError
+from . import InstallerError, phone
 from .catalog import PIXEL_CODENAME, find_executable
 from .native import NO_WINDOW
 
@@ -147,7 +147,7 @@ def _probe_with(
                         continue
                     serial, state = parts[0], parts[1]
                     if state == "unauthorized":
-                        st.hint = "The phone is connected and asks whether to allow USB debugging. Allow it on the phone's screen."
+                        st.hint = "Allow USB debugging on the phone's screen."
                     elif state == "no":     # "no permissions (...)"
                         st.hint = NO_USB_RIGHTS
                     if state not in ("device", "recovery"):
@@ -245,29 +245,53 @@ def _probe_with(
     return st
 
 
-def _to_fastboot(st: DeviceStatus, want: str, log: LogFn, runner: RunnerFn, wait_s: float = 90) -> DeviceStatus:
-    """The phone in fastboot mode, the only one that starts an image from memory; from TWRP or Android it restarts into it."""
+def restart_to_fastboot(want: str, log: LogFn = print, runner: RunnerFn = _default_runner, wait_s: float = 90) -> DeviceStatus:
+    """Bring the phone into fastboot mode from TWRP, Android or iOS, and wait for it."""
+    st = probe_device(runner=runner, expected_device=want)
     if st.connected and not st.matches_device:
-        raise InstallerError(f"Refusing to boot on mismatched device '{st.product}' (expected '{want}').")
+        raise InstallerError(f"Expected '{want}', but the connected phone is '{st.product or 'unknown'}'.")
+    if st.mode == "fastboot":
+        return st
     if st.mode in ("twrp", "android"):
         assert st.adb_path
-        log("Restarting the phone into fastboot mode...")
+        log("Rebooting the phone to fastboot...")
         r = runner([st.adb_path, "-s", st.serial, "reboot", "bootloader"], 30)
         if r.returncode != 0:
-            raise InstallerError(f"The phone did not restart into fastboot mode: {(r.stderr + r.stdout).decode(errors='replace').strip()}")
-        until = time.monotonic() + wait_s
-        while st.mode != "fastboot":
-            if time.monotonic() > until:
-                raise InstallerError("The phone restarted into fastboot mode, but this computer does not see it there. Check the cable. " + st.hint)
-            time.sleep(1)
-            st = probe_device(runner=runner, expected_device=want)
-        if not st.matches_device:
-            raise InstallerError(f"Refusing to boot on mismatched device '{st.product}' (expected '{want}').")
-    if not st.connected or st.mode != "fastboot":
+            raise InstallerError(f"Rebooting to fastboot failed: {(r.stderr + r.stdout).decode(errors='replace').strip()}")
+    elif runner is _default_runner and phone.ask().state != "none" and phone.restart():      # never from a test
+        log("Rebooting iOS to fastboot...")
+    else:
         raise InstallerError(f"Connect '{want}' in fastboot mode or TWRP.")
+    until = time.monotonic() + wait_s
+    while st.mode != "fastboot":
+        if time.monotonic() > until:
+            raise InstallerError("The phone did not appear in fastboot. Check the cable. " + st.hint)
+        time.sleep(1)
+        st = probe_device(runner=runner, expected_device=want)
+    if not st.matches_device:
+        raise InstallerError(f"Expected '{want}', but the connected phone is '{st.product or 'unknown'}'.")
+    return st
+
+
+def _fastboot_for_boot(want: str, log: LogFn, runner: RunnerFn) -> str:
+    """The fastboot that sees the phone, once it can start an image from memory."""
+    st = restart_to_fastboot(want, log, runner)
     if st.unlocked is False:
         raise InstallerError(f"The bootloader of '{want}' is locked. Unlock it first.")
-    return st
+    assert st.fastboot_path
+    return st.fastboot_path
+
+
+def boot_checksum(st: DeviceStatus, runner: RunnerFn = _default_runner) -> str:
+    """SHA-256 of the boot image in the slot the phone uses, read in TWRP; "" if it cannot be had."""
+    if st.mode != "twrp" or st.slot not in ("_a", "_b") or not st.adb_path:
+        return ""
+    try:
+        r = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/boot{st.slot}"], 60)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.match(rb"([0-9a-f]{64})\s", r.stdout)
+    return m[1].decode() if m else ""
 
 
 def boot_twrp_ram(
@@ -289,8 +313,7 @@ def boot_twrp_ram(
 
     want = expected_device or PIXEL_CODENAME
     if not dry_run:
-        st = probe_device(runner=runner, expected_device=want)
-        fb = _to_fastboot(st, want, log, runner).fastboot_path or fb
+        fb = _fastboot_for_boot(want, log, runner)
 
     cmd = [fb, "boot", _winpath_if_exe(fb, twrp_img)]
     log(f"RAM-booting TWRP: {' '.join(cmd)}")
@@ -591,9 +614,9 @@ def _ready(st: DeviceStatus, want: str, modes: tuple[str, ...]) -> None:
     if not st.connected or st.mode not in modes:
         raise InstallerError(f"Connect the phone in {' or '.join({'twrp': 'TWRP', 'fastboot': 'fastboot mode'}[m] for m in modes)}.")
     if not st.matches_device:
-        raise InstallerError(f"This is for '{want}', and the connected phone is '{st.product or 'unknown'}'.")
+        raise InstallerError(f"Expected '{want}', but the connected phone is '{st.product or 'unknown'}'.")
     if st.slot not in ("_a", "_b"):
-        raise InstallerError("The phone does not say which boot slot it uses.")
+        raise InstallerError("Could not determine the active boot slot.")
 
 
 def read_boot_image(folder: Path, expected_device: str, log: LogFn = print, runner: RunnerFn = _default_runner) -> Path:
@@ -606,7 +629,7 @@ def read_boot_image(folder: Path, expected_device: str, log: LogFn = print, runn
     vr = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/boot{st.slot}"], 60)
     sha = hashlib.sha256(r.stdout).hexdigest()
     if r.returncode != 0 or not vr.stdout.startswith(sha.encode()):
-        raise InstallerError("The copy of the phone's boot image is not complete. Check the cable and try again.")
+        raise InstallerError("The boot image read from the phone is not complete. Check the cable and try again.")
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / f"{expected_device}-boot{st.slot}-{sha[:8]}.img"
     out.write_bytes(r.stdout)
@@ -618,7 +641,7 @@ def flash_boot_image(boot_img: Path, expected_device: str, confirmed: bool, back
                      runner: RunnerFn = _default_runner) -> dict[str, Any]:
     """Write one boot image to the slot the phone uses, and nothing else. In TWRP it saves the old one first."""
     if not confirmed:
-        raise InstallerError("Refusing to write to the phone without your confirmation.")
+        raise InstallerError("Flashing requires confirmation.")
     st = probe_device(runner=runner, expected_device=expected_device)
     _ready(st, expected_device, ("fastboot", "twrp"))
     part, backup = f"boot{st.slot}", None
@@ -639,8 +662,8 @@ def flash_boot_image(boot_img: Path, expected_device: str, confirmed: bool, back
             r = runner([*fb, *args], 300)
             if r.returncode != 0:
                 raise InstallerError(f"fastboot {args[0]} failed: {(r.stderr + r.stdout).decode(errors='replace').strip()}")
-    log("Written. The phone restarts now.")
-    return {"boot_partition": part, "boot_img": str(boot_img), "backup": str(backup) if backup else None}
+    log("Flashed. Rebooting the phone.")
+    return {"serial": st.serial, "slot": st.slot, "boot_partition": part, "boot_img": str(boot_img), "backup": str(backup) if backup else None}
 
 
 def flash_device(
@@ -680,7 +703,7 @@ def flash_device(
         if not fb:
             raise InstallerError("fastboot is missing. Get Android platform-tools first.")
         if not dry_run:
-            fb = _to_fastboot(st, want, log, runner).fastboot_path or fb
+            fb = _fastboot_for_boot(want, log, runner)
         cmd = [fb, "boot", _winpath_if_exe(fb, boot_img)]
         log(f"{'[dry-run] ' if dry_run else ''}RAM-booting (no flash writes): {' '.join(cmd)}")
         if not dry_run:

@@ -38,3 +38,29 @@ kexts = [
   # Shared board peripheral IC kexts (1; panel, FTM5 touch, CS40L25A, CS35L36, NFC, FPC & RT5514 omitted)
   "NamiPMICQcom",
 ]
+
+# Chips on this phone that no kext drives yet. The installer warns about them until a kext of that category is added.
+[[missing]]
+category = "periph/panel"
+feature = "screen"
+chip = "NT37280"
+
+[[missing]]
+category = "periph/touch"
+feature = "touch"
+chip = "STMicro FTM5"
+
+[[missing]]
+category = "periph/haptic"
+feature = "haptics"
+chip = "Cirrus CS40L25A"
+
+[[missing]]
+category = "periph/audio"
+feature = "speakers"
+chip = "Cirrus CS35L36"
+
+[[missing]]
+category = "periph/nfc"
+feature = "NFC"
+chip = "ST21NFC / ST54H"

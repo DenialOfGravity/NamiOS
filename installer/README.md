@@ -35,15 +35,20 @@ helper [`tools/namitool`](../tools/namitool).
 ## In the window
 
 - **Install:** choose your iOS and firmware files, build the system, start its boot image from memory to try it, then install it.
-- **Kexts:** open a NamiOS boot image, leave out, replace or add kexts, and save it as a new image. The original stays. Then start it from
-  memory (from TWRP, the phone restarts into fastboot mode for that), or write it to the phone; in TWRP the installer saves the phone's old
-  boot image first. You need files only for kexts you add or replace: the others stay as they are in the image. A kext that another one
-  calls directly cannot go on its own.
-- **Help:** make a report after a failed boot.
+- **Kexts:** the bar at the top shows the phone's mode (iOS, Android, TWRP, fastboot) and reboots it to fastboot or TWRP.
+  - *On this computer* lists the saved images, marks the one that is on the phone, and saves changed kexts as a new image.
+  - *On the phone* shows the kexts of the phone's image: read from its boot slot in TWRP, or reported by iOS. Remove, replace or add kexts and
+    boot the result from RAM; the installer then asks whether it worked and saves it under a name you choose.
+  - *Flash a saved image* writes one saved image to the boot slot, in fastboot or TWRP. In TWRP the old boot image is backed up first. An
+    image that is not saved cannot be flashed.
+  - *Get the kexts for my phone* downloads the kexts of the connected or selected model from the newest release.
+  - *Missing kexts* lists what the image lacks for its phone: kexts that are not selected, and chips without a kext
+    (`[[missing]]` in `devices/<codename>/kexts.toml`). A community kext with the same `category`, or one that `replaces` the kext, clears it.
+  - Kext files are needed only for kexts you add or replace. A kext that another one calls directly cannot be removed on its own.
+- **Help:** create a report after a failed boot.
 
-A phone that runs NamiOS tells the installer over USB which kernel and kexts it runs, and gives the computer its address on that network by
-itself ([SYS-54](../tasks/SYS-54.md)). Two limits: a NamiOS from before SYS-54 cannot answer, and Windows has no driver of its own for the phone's
-USB network yet. In both cases the Kexts page starts from an image on your computer, or from the one it reads from the phone in TWRP.
+A running NamiOS reports its kernel and kexts over USB ([SYS-54](../tasks/SYS-54.md)). Builds from before SYS-54 do not, and Windows has no driver
+for the phone's USB network yet: there the installer cannot reboot a phone that runs iOS, so hold volume down and power to enter fastboot.
 
 ## Command line
 

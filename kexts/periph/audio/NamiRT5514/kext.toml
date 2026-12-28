@@ -11,6 +11,7 @@ in_tree = true
 generic = false
 depends = []
 description = "Realtek RT5514/ALC5513 microphone DSP codec driver"
+feature = "microphone"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_rt5514.c",
 ]

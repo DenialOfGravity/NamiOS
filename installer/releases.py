@@ -63,6 +63,11 @@ def newest(codename: str) -> dict | None:
     return rel
 
 
+def newest_for(codename: str, others: list[str]) -> dict | None:
+    """The newest release with a kext pack for this phone, or for another one: kexts are built per chip, not per phone."""
+    return next((rel for c in [codename, *others] if (rel := newest(c))), None)
+
+
 def fetch(file: dict[str, Any], folder: Path, log: LogFn = print, progress: net.ProgressFn | None = None,
           hosts: tuple[str, ...] = HOSTS) -> Path:
     """Download one file {name, url, sha256} into a folder, unless the same file is there already."""
@@ -71,9 +76,9 @@ def fetch(file: dict[str, Any], folder: Path, log: LogFn = print, progress: net.
         raise InstallerError(f"Unexpected file name in the release: {file['name']!r}")
     want, out = file.get("sha256") or "", folder / name
     if not want:
-        raise InstallerError(f"GitHub gives no checksum for {name}; download it by hand.")
+        raise InstallerError(f"GitHub has no checksum for {name}. Download it manually.")
     if out.is_file() and _sha256(out) == want:
-        log(f"{name} is already here.")
+        log(f"{name} is already downloaded.")
         return out
     log(f"Downloading {name}...")
     tmp = net.download(file["url"], folder / (name + ".new"), hosts, progress)
@@ -96,7 +101,7 @@ def community(repo_root: Path = REPO_ROOT, online: bool = True) -> list[dict[str
     out = []
     for path in sorted((repo_root / "kexts" / "community").glob("*.toml")):
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
-        out.append({"replaces": "", "tested_on": [], **doc["kext"], "download": doc["download"]})
+        out.append({"replaces": "", "tested_on": [], "category": "", **doc["kext"], "download": doc["download"]})
     return out
 
 

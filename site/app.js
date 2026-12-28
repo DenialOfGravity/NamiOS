@@ -43,7 +43,7 @@ function fileRow(file, title, text) {
 }
 
 const SYSTEMS = {
-  'windows-x64': ['Windows 10 or 11', 'Windows may warn that it does not know this program. Choose "More info", then "Run anyway".'],
+  'windows-x64': ['Windows 10 or 11', 'If Windows shows a warning, select "More info", then "Run anyway".'],
   'macos-arm64': ['Mac with an Apple chip', 'Open the ZIP, then the program. If macOS blocks it, go to System Settings, Privacy & Security, and choose "Open Anyway".'],
   'macos-x64': ['Mac with an Intel chip', 'Open the ZIP, then the program. If macOS blocks it, go to System Settings, Privacy & Security, and choose "Open Anyway".'],
   'linux-x64': ['Linux', 'Allow the file to run (in its properties, or with chmod +x), then open it.'],
@@ -54,7 +54,7 @@ function here() {     // which of them this computer can use; a browser does not
 }
 function installer() {
   const i = D.installer;
-  if (!i) return h('p', {}, 'The installer program is not in a release yet. Until then you can ', link(DOCS + 'installer/README.md', 'run it from the source code'), '.');
+  if (!i) return h('p', {}, 'The installer has not been released yet. You can ', link(DOCS + 'installer/README.md', 'run it from the source code'), '.');
   const mine = here(), all = Object.keys(SYSTEMS).filter(s => i.files[s]);
   const rows = names => h('ul', { class: 'files' }, names.map(s => fileRow(i.files[s], SYSTEMS[s][0], SYSTEMS[s][1])));
   const first = all.filter(s => mine && s.startsWith(mine)), rest = all.filter(s => !first.includes(s));
@@ -67,28 +67,28 @@ function released(d) {
   const community = D.community.filter(k => fits(k, d.codename));
   return [
     h('section', { class: 'band' },
-      h('h2', {}, 'Get the installer'),
-      h('p', {}, 'It downloads the kernel and kexts for your phone, builds the system from your own iOS files and puts it on the phone. It can also show and swap the kexts later.'),
+      h('h2', {}, 'Installer'),
+      h('p', {}, 'Downloads the kernel and kexts for your phone, builds the system from your iOS files and installs it. It also manages kexts.'),
       installer()),
     h('section', { class: 'band tint' },
-      h('h2', {}, 'What you also need'),
+      h('h2', {}, 'Requirements'),
       h('ul', { class: 'needs' },
-        h('li', {}, h('b', {}, 'An unlocked bootloader. '), 'Unlocking erases the phone, and so does installing. Back it up first.'),
+        h('li', {}, h('b', {}, 'An unlocked bootloader. '), 'Unlocking and installing both erase the phone. Back it up first.'),
         h('li', {}, h('b', {}, 'iOS 27.3 (24C69) for the iPhone 11 Pro. '), 'The official IPSW, about 11 GB. ', link('https://ipsw.me/download/iPhone12,3/24C69/', 'Find it on ipsw.me')),
         h('li', {}, h('b', {}, 'Your phone\'s stock firmware. '), 'Google\'s factory image. ', link('https://developers.google.com/android/images#' + d.codename, 'Google\'s download page')),
         h('li', {}, h('b', {}, 'A computer with 55 GB of free space, '), 'and a USB cable. On Windows the phone may also need ', link('https://developer.android.com/studio/run/win-usb', 'Google\'s USB driver'), '.')),
-      h('p', {}, 'The installer can start the boot image from memory first, without writing it to the phone. ', link(DOCS + 'installer/README.md', 'Installer guide'))),
+      h('p', {}, 'The boot image can be tested from RAM before installing. ', link(DOCS + 'installer/README.md', 'Installer guide'))),
     h('section', { class: 'band' },
       h('h2', {}, 'Kernel and kexts: ' + r.tag),
-      h('p', {}, day(r.date), r.prerelease ? ', test release. ' : '. ', link(r.url, 'What changed and how it was tested')),
-      h('p', {}, 'The installer gets these by itself. Here they are for doing it by hand.'),
+      h('p', {}, day(r.date), r.prerelease ? ', test release. ' : '. ', link(r.url, 'Release notes')),
+      h('p', {}, 'The installer downloads these files automatically. Use them for a manual installation.'),
       h('ul', { class: 'files' },
         fileRow(f.oss, 'Kernel and system pack', 'The kernel, boot shim, Metal driver and phone tools' + (r.kexts_in_oss ? ', with the kexts for this phone.' : '.')),
         fileRow(f.kexts, 'Kexts for the ' + d.model, (r.kexts.length ? r.kexts.length + ' drivers' : 'The drivers') + ' that fit the kernel from this release.')),
-      f.kernel && h('p', { class: 'small' }, 'Only want the kernel? ', link(f.kernel.url, f.kernel.name), ' (' + size(f.kernel.size) + '). It is already in the pack above.')),
+      f.kernel && h('p', { class: 'small' }, 'Kernel only: ', link(f.kernel.url, f.kernel.name), ' (' + size(f.kernel.size) + '). Included in the pack above.')),
     community.length ? h('section', { class: 'band tint' }, h('h2', {}, 'Community kexts for this phone'), communityList(community)) : null,
-    r.kexts.length ? h('section', { class: 'band' }, h('h2', {}, 'What is in the kext pack'),
-      h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Kext', 'Version', 'Size', 'What it drives'].map(t => h('th', {}, t)))),
+    r.kexts.length ? h('section', { class: 'band' }, h('h2', {}, 'Kext pack contents'),
+      h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Kext', 'Version', 'Size', 'Hardware'].map(t => h('th', {}, t)))),
         h('tbody', {}, r.kexts.map(k => h('tr', {}, h('td', { class: 'name' }, k.name), h('td', {}, k.version), h('td', { class: 'num' }, size(k.size)),
           h('td', {}, (D.kexts[k.name] || {}).description || ''))))))) : null,
   ];
@@ -97,23 +97,23 @@ function released(d) {
 function unreleased(d) {
   const verified = d.status === 'verified';
   return [h('section', { class: 'band' },
-    h('h2', {}, 'No download for this phone yet'),
-    h('p', {}, verified ? 'There is no release with kexts for this phone right now. You can build them from source.'
-      : `Nobody has started NamiOS on the ${d.model} yet. Its data and ${d.kexts.length} of its drivers are in the repository and build, but `
-        + (d.missing.length ? `the ${d.missing.join(' and ')} ${d.missing.length > 1 ? 'drivers are' : 'driver is'} missing.` : 'they are not tested on the phone.')),
-    h('p', {}, 'If you have this phone and want to help, start with a small test image. It runs from memory, writes nothing to the boot partition and needs no Apple files.'),
+    h('h2', {}, 'No download available'),
+    h('p', {}, verified ? 'There is no release with kexts for this phone. You can build them from source.'
+      : `NamiOS has not been booted on the ${d.model}. The repository has its device data and ${d.kexts.length} of its drivers, but `
+        + (d.missing.length ? `the ${d.missing.join(' and ')} ${d.missing.length > 1 ? 'drivers are' : 'driver is'} missing.` : 'they are untested.')),
+    h('p', {}, 'To help, boot the test image on this phone. It runs from RAM and needs no Apple files.'),
     h('p', { class: 'actions' }, h('a', { class: 'btn', href: DOCS + 'docs/porting-to-your-device.md' }, 'Read the porting guide'),
-      h('a', { class: 'btn quiet', href: 'kexts.html#' + d.codename }, 'See its kexts')))];
+      h('a', { class: 'btn quiet', href: 'kexts.html#' + d.codename }, 'View kexts')))];
 }
 
 function download() {
   const buttons = D.devices.map(d => h('button', { type: 'button', 'data-code': d.codename, onclick: () => { history.replaceState(null, '', '#' + d.codename); show(); } },
-    h('b', {}, d.model), h('span', {}, `${d.chip}, ${d.codename}`), h('span', { class: 'state ' + d.status }, d.status === 'verified' ? 'Runs NamiOS' : 'Never started yet')));
+    h('b', {}, d.model), h('span', {}, `${d.chip}, ${d.codename}`), h('span', { class: 'state ' + d.status }, d.status === 'verified' ? 'Runs NamiOS' : 'Untested')));
   const show = () => {
     const d = D.devices.find(x => x.codename === location.hash.slice(1));
     for (const b of buttons) b.setAttribute('aria-pressed', String(!!d && b.dataset.code === d.codename));
     $('phone').replaceChildren(...(d ? (d.release ? released(d) : unreleased(d)).filter(Boolean) : [
-      h('section', { class: 'band' }, h('p', {}, 'Not in the list? Another Snapdragon phone can get a starter pack made from its own device tree. ',
+      h('section', { class: 'band' }, h('p', {}, 'For other Snapdragon phones, a starter device folder can be generated from the phone\'s device tree. ',
         link(DOCS + 'docs/porting-to-your-device.md', 'Porting guide')))]));
   };
   $('phones').append(...buttons);
@@ -128,14 +128,14 @@ function communityList(list) {
     h('h3', {}, k.name + ' ' + k.version),
     h('p', {}, k.description),
     h('p', { class: 'small' }, `By ${k.author}. ${k.license}. For: ${k.devices.map(c => c === 'any' ? 'any phone' : model(c)).join(', ')}. Tested: ${k.verification}`
-      + (k.tested_on.length ? ` on ${k.tested_on.map(model).join(', ')}.` : '.') + (k.replaces ? ` Use it instead of ${k.replaces}.` : '')),
-    k.kpi_abi_version !== abi && h('p', { class: 'warn' }, `Made for kernel interface ${k.kpi_abi_version}; the current one is ${abi}. The installer will refuse it.`),
+      + (k.tested_on.length ? ` on ${k.tested_on.map(model).join(', ')}.` : '.') + (k.replaces ? ` Replaces ${k.replaces}.` : '')),
+    k.kpi_abi_version !== abi && h('p', { class: 'warn' }, `Made for kernel interface ${k.kpi_abi_version}; the current one is ${abi}. Not compatible.`),
     h('p', { class: 'small' }, link(k.source, 'Source code')), hash(k.download.sha256)),
   h('a', { class: 'btn', href: k.download.url, rel: 'noopener', 'aria-label': 'Download ' + k.name }, 'Download', h('small', {}, size(k.download.size_bytes))))));
 }
 
 function kexts() {
-  const groups = [['base', 'For any phone'], ['soc', 'Snapdragon chips'], ['periph', 'Single chips on the board'], ['data', 'Settings for one kind of chip']];
+  const groups = [['base', 'All phones'], ['soc', 'Snapdragon'], ['periph', 'Board components'], ['data', 'Chipset profiles']];
   const select = $('for');
   select.append(h('option', { value: '' }, 'all phones'), ...D.devices.map(d => h('option', { value: d.codename }, d.model)));
   const show = () => {
@@ -150,10 +150,10 @@ function kexts() {
           h('dd', { class: 'small' }, users.length === D.devices.length ? 'Every phone in the list' : users.map(x => model(x.codename)).join(', '),
             k.depends.length ? '. Needs ' + k.depends.join(', ') : ''));
       }))] : [];
-    }), ...(d && d.missing.length ? [h('p', { class: 'warn' }, `Still missing for this phone: ${d.missing.join(' and ')}.`)] : []));
+    }), ...(d && d.missing.length ? [h('p', { class: 'warn' }, `Missing for this phone: ${d.missing.join(' and ')}.`)] : []));
     const list = D.community.filter(k => !d || fits(k, d.codename));
     $('community-list').replaceChildren(list.length ? communityList(list)
-      : h('p', { class: 'empty' }, D.community.length ? 'None for this phone yet.' : 'None yet. Yours could be the first.'));
+      : h('p', { class: 'empty' }, D.community.length ? 'None available for this phone.' : 'None available.'));
   };
   select.addEventListener('change', () => { history.replaceState(null, '', select.value ? '#' + select.value : location.pathname); show(); });
   addEventListener('hashchange', show);

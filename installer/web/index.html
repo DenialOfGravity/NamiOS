@@ -16,7 +16,7 @@
 
 <section class="sea" id="sea">
   <div class="sea-text">
-    <h1 id="headline" tabindex="-1">Looking at your files</h1>
+    <h1 id="headline" tabindex="-1">Checking files</h1>
     <p id="subline" role="status"></p>
     <p class="actions" id="main-actions"></p>
   </div>
@@ -27,7 +27,7 @@
 <div id="page-install" hidden>
   <section class="band">
     <h2>Files</h2>
-    <p>The installer builds the system on this computer from files you bring. Files you choose are used where they are. Files you drop into this window are copied.</p>
+    <p>Choose the files below, or drop them into this window. Dropped files are copied.</p>
     <ul class="files" id="required"></ul>
     <details id="optional-box"><summary>Optional files <span id="optional-count"></span></summary><ul class="files" id="optional"></ul></details>
     <ul class="notes warn" id="warnings"></ul>
@@ -39,13 +39,13 @@
     <p id="build-note"></p>
     <details><summary>Options</summary>
       <div class="options">
-        <label class="field">Install to <select id="opt-partition"><option value="userdata">Android's data partition (usual)</option><option value="ios27">a partition of its own named ios27</option></select></label>
-        <label class="field">Space for iOS <select id="opt-size"><option>28</option><option selected>36</option><option>48</option><option>64</option><option>80</option><option>96</option></select> GiB</label>
-        <label><input type="checkbox" id="opt-touchid" checked> Touch ID, if its system file is added</label>
-        <label><input type="checkbox" id="opt-zip" checked> Make a ZIP for TWRP</label>
-        <label><input type="checkbox" id="opt-sparse"> Also make an image for fastboot</label>
-        <label><input type="checkbox" id="opt-raw"> Keep the raw system image (the whole size above)</label>
-        <label><input type="checkbox" id="opt-clean" checked> Delete temporary files afterwards</label>
+        <label class="field">Install to <select id="opt-partition"><option value="userdata">Android data partition (default)</option><option value="ios27">Separate partition named ios27</option></select></label>
+        <label class="field">iOS volume size <select id="opt-size"><option>28</option><option selected>36</option><option>48</option><option>64</option><option>80</option><option>96</option></select> GiB</label>
+        <label><input type="checkbox" id="opt-touchid" checked> Touch ID (requires its IPSW)</label>
+        <label><input type="checkbox" id="opt-zip" checked> Create a ZIP for TWRP</label>
+        <label><input type="checkbox" id="opt-sparse"> Create an image for fastboot</label>
+        <label><input type="checkbox" id="opt-raw"> Keep the raw system image</label>
+        <label><input type="checkbox" id="opt-clean" checked> Delete temporary files after the build</label>
         <label class="field">Extra boot arguments <input id="opt-args" type="text" autocomplete="off" spellcheck="false"></label>
       </div>
     </details>
@@ -53,44 +53,37 @@
   </section>
 
   <section class="band">
-    <h2>Put it on the phone</h2>
-    <p id="phone-line" role="status"></p>
+    <h2>Install on the phone</h2>
+    <div id="phone-line"></div>
     <div id="phone-steps"></div>
   </section>
 </div>
 
 <div id="page-kexts" hidden>
+  <section class="band slim" id="phone-bar"></section>
+  <section class="band tint" id="trial" hidden></section>
   <section class="band deep">
-    <div class="split wide-left">
-      <div>
-        <div class="field" id="image-row"></div>
-        <div id="in-image" class="bricks"></div>
-        <p class="key"><span class="k-base">Any phone</span><span class="k-soc">Snapdragon chip</span><span class="k-periph">Single chips on the board</span><span class="k-data">Settings for one kind of chip</span><span class="k-other">Other</span></p>
-        <h2 class="gap">Not in this image</h2>
-        <div id="spare" class="bricks out"></div>
-        <p class="actions gap" id="kext-sources"></p>
-      </div>
-      <div id="kext-detail" class="detail" aria-live="polite"></div>
+    <div class="split">
+      <div id="on-computer"></div>
+      <div id="on-phone"></div>
     </div>
+    <p class="key"><span class="k-base">All phones</span><span class="k-soc">Snapdragon</span><span class="k-periph">Board components</span><span class="k-data">Chipset profile</span><span class="k-other">Other</span></p>
   </section>
-  <section class="band tint" id="changes" hidden></section>
-  <section class="band">
-    <h2>On the phone</h2>
-    <div id="on-phone"></div>
-  </section>
+  <section class="band tint" id="write"></section>
+  <section class="band" id="sources"></section>
   <section class="band tint">
     <h2>Community kexts</h2>
-    <p class="warn">A kext runs inside the kernel and can read and change everything on the phone. Install one only if you trust its author.</p>
+    <p class="warn">Kexts run in the kernel with full access to the phone. Only install kexts from authors you trust.</p>
     <div id="community"></div>
   </section>
 </div>
 
 <div id="page-help" hidden>
   <section class="band">
-    <h2>When a boot fails</h2>
-    <p>The installer can read what the last start left on the phone and explain how far it got. Connect the phone in TWRP, or in fastboot mode with a TWRP image added to your files. It only reads. Serial numbers, addresses, accounts and app names are taken out, and nothing is sent anywhere.</p>
-    <p><label for="screen">What did the phone's screen show?</label><br><textarea id="screen" rows="3"></textarea></p>
-    <p><button class="btn" id="report" type="button">Make a report</button></p>
+    <h2>Boot report</h2>
+    <p>Reads the logs of the last boot and shows where it failed. Connect the phone in TWRP, or in fastboot with a TWRP image added. Serial numbers, addresses, accounts and app names are removed. The report is saved on this computer only.</p>
+    <p><label for="screen">What was on the phone's screen?</label><br><textarea id="screen" rows="3"></textarea></p>
+    <p><button class="btn" id="report" type="button">Create report</button></p>
     <div id="report-result"></div>
   </section>
   <section class="band tint">
@@ -103,10 +96,10 @@
   </section>
 </div>
 
-<section class="band" id="log-box"><details><summary>Details of what the installer does</summary><pre id="log" tabindex="0"></pre></details></section>
+<section class="band" id="log-box"><details><summary>Log</summary><pre id="log" tabindex="0"></pre></details></section>
 </main>
 
-<div class="drop" id="drop" hidden><b>Drop to add</b></div>
+<div class="drop" id="drop" hidden><b>Drop files here</b></div>
 <dialog id="ask"></dialog>
 <footer><p id="footer"></p></footer>
 <script src="/assets/app.js"></script>

@@ -73,6 +73,19 @@ class Community(unittest.TestCase):
                 self.assertIn(old, GOOD)
                 self.load(GOOD.replace(old, new))
 
+    def test_category(self):
+        kexts = {"NamiFPC": {"category": "periph/bio"}}
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / "kexts" / "community"
+            folder.mkdir(parents=True)
+            for category, ok in (("periph/bio", True), ("periph/nothing", False)):
+                (folder / "MyTouch.toml").write_text(GOOD.replace("[download]", f'category = "{category}"\n[download]'), encoding="utf-8")
+                if ok:
+                    self.assertEqual(bs.load_community(Path(td), kexts, {"bramble"})[0]["category"], category)
+                else:
+                    with self.assertRaisesRegex(bs.SiteError, "category must be one of: periph/bio"):
+                        bs.load_community(Path(td), kexts, {"bramble"})
+
     def test_official_name_is_refused(self):
         with self.assertRaisesRegex(bs.SiteError, "name of a NamiOS kext"):
             self.load(GOOD.replace('name = "MyTouch"', 'name = "NamiFPC"'), "NamiFPC")

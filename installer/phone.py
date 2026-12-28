@@ -20,11 +20,15 @@ from __future__ import annotations
 import re
 import secrets
 import socket
+import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 HOST, PORT = "192.168.7.2", 5142
+COMMAND_PORT = 5141
+USB_ID = (0x1209, 0x0001)
 MAX_PARTS = 32
 
 
@@ -83,6 +87,41 @@ def ask(host: str = HOST, port: int = PORT, timeout: float = 1.5, network: str =
         except OSError:                                 # no way to that address
             return PhoneSystem("none")
     return PhoneSystem("silent")
+
+
+def restart(host: str = HOST, port: int = COMMAND_PORT, network: str = "192.168.7.") -> bool:
+    """Tell a running NamiOS to restart into fastboot mode; it writes its files first. False: no way to it over USB."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect((host, port))
+            if not s.getsockname()[0].startswith(network):
+                return False
+            s.send(b"reboot")
+        except OSError:
+            return False
+    return True
+
+
+def on_usb() -> bool:
+    """Whether a phone that runs NamiOS is plugged in, even where this computer has no driver for its USB network."""
+    vid, pid = USB_ID
+    if sys.platform == "win32":
+        import ctypes
+        cfg, size = ctypes.WinDLL("cfgmgr32"), ctypes.c_ulong()
+        flags = 0x1 | 0x100                             # CM_GETIDLIST_FILTER_ENUMERATOR | _PRESENT
+        if cfg.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), "USB", flags):
+            return False
+        buf = ctypes.create_unicode_buffer(size.value)
+        if cfg.CM_Get_Device_ID_ListW("USB", buf, size, flags):
+            return False
+        return f"USB\\VID_{vid:04X}&PID_{pid:04X}\\" in buf[:].upper()
+    for dev in Path("/sys/bus/usb/devices").glob("*/idVendor") if sys.platform == "linux" else ():
+        try:
+            if (int(dev.read_text(), 16), int(dev.with_name("idProduct").read_text(), 16)) == USB_ID:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def _read(lines: list[str]) -> PhoneSystem:

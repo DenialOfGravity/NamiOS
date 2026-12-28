@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | paused |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-63` (worktree `~/wt27/SYS-63`) |
 | Priority | tier 1 of 4 |
@@ -44,3 +44,4 @@ The driver uses only a node that is an I2C device, and the board data (`mic_se`)
 
 ## Result log
 - 2026-12-28 22:17 SYS-63/claude [r27-sys62-2 (62C735E9)]: fixed on task/SYS-63 (793531e8, test import fix after it): NamiRT5514 2.0.1 takes the I2C node. host: new test 3/3 ok. verified (userland) on r27-sys62-2 (with SYS-59 + SYS-62): mic_test records room sound through CoreAudio, not zeros. Also found: nami_fdt_find_compatible cannot continue past its start node's parent (not fixed; learning in kernel). next: owner's call test, then merge
+- 2026-12-28 22:23 SYS-63/claude [r27-sys62-2 (62C735E9)]: merged: task/SYS-63 (5227bc5c) into local main with task/SYS-62 (e1cb7480) on the owner's go; not pushed. human-verified on r27-sys62-2: owner's call test (both directions, speaker and back, keypad tones, sound after the call, own recording): 'all the test points check out'. Released alpha3-alpha5 still have the fault [no new learnings: learnings recorded at the previous checkpoint]

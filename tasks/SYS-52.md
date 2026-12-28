@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-52` (worktree `~/wt27/SYS-52`) |
 | Priority | tier 3 of 4 |
@@ -56,3 +56,4 @@ Close all five portability polish items cleanly without breaking `NAMI_KPI_ABI_V
 - Any change breaks `NAMI_KPI_ABI_VERSION = 1u`.
 
 ## Result log
+- 2026-12-28 13:25 SYS-52/antigravity [r27-sys52-3 (A98E20A7)]: SYS-52 complete on task/SYS-52 (daa6a665) ready for review/merge. Learnings read: kernel L32, build L13/L21/L23, boot L6, tooling L71/L74/L75/L80/L91/L92/L93. Host/CI: layer-audit --check & --kexts 0/0/0/0 (layer-audit.allow has 0 entries), check-nami-abi 49/49, build-device-kexts --all-devices --check-sync 20 kexts/5 devices, xnu-diff-audit PASS (machine_routines.c 97, sched_clutch.c 80), test_nami_blkdev 6/6, installer/tests 70/70, tools/tests 112/112 (incl. test_sys52_sdk_v2_guard: standalone !in_tree SDK + -DNAMI_KPI_ABI_V1_COMPAT=0 across all 18 redfin kexts with 0 deprecated imports). Pixel 5 verified (userland) on RAM-only r27-sys52-3 (NAMI_NO_DRIVERS=1 + 18 kexts, uuid A98E20A7-8257-3794-9244-CFB89421CBC1, merge-check ok): 18/18 kexts loaded, NamiAmpCS35L41 0x40+0x41 ON/OFF OK, Adreno 620 Metal 90Hz frames moving, MDPMMU CB2 + dynamic IOVA 0x50000000 OK, Wi-Fi en0 active 192.168.1.90 100Mbps, nami.board.profiles 3 entries, nami.storage.slot_info ab_backend=qcom_gpt err=0 auto=skipped:ram-boot (0 GPT writes; r27-sys52-1 also confirmed ab_backend=none fail-closed), 0 panics/CRASH. Left r27-sys52-3 RAM-running awake in iOS (no temp overrides touched; undo: reboot or pa27 boot r27-sys53-1).

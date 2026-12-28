@@ -3107,6 +3107,7 @@ static struct {
 	uint32_t        focus, flags;   /* 0929: the lens's position (or REDWOOD_CAMERA_NO_FOCUS), REDWOOD_CAMERA_FLAG_* */
 	uint32_t        gen;            /* 0932: ios_gen when it was written */
 	bool            nv12;           /* IFE0 hardware NV12 frame */
+	bool            shaded;         /* IFE0 applied hardware LSC34 */
 	uint32_t        wb_r, wb_g, wb_b; /* WB gains applied by IFE0 (256 = 1x) */
 } place[RING];
 static uint32_t ios_fmt_want = NAMI_CAM_FMT_RAW10, ios_fmt_modes;
@@ -3124,8 +3125,10 @@ ios_mode_bayer(const struct tab_mode *m)
 static inline bool
 ios_want_ife_for_mode(uint32_t mode_n, const struct tab_mode *m)
 {
+	/* Single-IFE0 line buffer max is <= 3400 px; wider modes (e.g. 4032x3024, 4656x3496) stay RAW10. */
 	return ios_fmt_want == NAMI_CAM_FMT_NV12 &&
 	    mode_n < 32u && ((ios_fmt_modes & (1u << mode_n)) != 0) &&
+	    m->width <= 3400u &&
 	    (m->width & 1u) == 0 && (m->height & 1u) == 0;
 }
 static uint64_t ring_pa, ring_bytes, place_bytes;
@@ -3550,6 +3553,7 @@ ios_warm_switch(uint32_t mode_n)
 	lck_mtx_lock(&ios_lock);
 	place[0].state = PLACE_WRITING;
 	place[0].nv12 = now_ife;
+	place[0].shaded = now_ife && nami_ife_lsc_active();
 	place[0].wb_r = ios_ife_params.wb_r;
 	place[0].wb_g = ios_ife_params.wb_g;
 	place[0].wb_b = ios_ife_params.wb_b;
@@ -3641,6 +3645,7 @@ ios_session(void)
 	ios_use_ife = cap_ife_active;
 	ring_frame_bytes = ios_use_ife ? ios_nv12_bytes : raw_bytes;
 	place[0].nv12 = ios_use_ife;
+	place[0].shaded = ios_use_ife && nami_ife_lsc_active();
 	place[0].wb_r = snap.wb_r;
 	place[0].wb_g = snap.wb_g;
 	place[0].wb_b = snap.wb_b;
@@ -3867,8 +3872,10 @@ ios_session(void)
 					place[next].wb_g = ios_ife_params.wb_g;
 					place[next].wb_b = ios_ife_params.wb_b;
 					nami_ife_queue_frame(next_pa, next_pa + ios_nv12_uv_off, &ios_ife_params);
+					place[next].shaded = nami_ife_lsc_active();
 				} else {
 					place[next].nv12 = false;
+					place[next].shaded = false;
 					wr(cap.ife, WM0_IMAGE_ADDR, next_pa);
 					wr(cap.ife, IFE_REG_UPDATE, 0x2);
 				}
@@ -4228,6 +4235,9 @@ sweet_cam_ops_dequeue_frame(void *ctx __unused, struct nami_camera_frame *frame_
 	m->sensor_id = ours_to_ios[ios_sensor];
 	m->focus = place[b].focus;                      /* 0929 */
 	m->flags = place[b].flags;
+	if (place[b].nv12 && place[b].shaded) {
+		m->flags |= NAMI_CAM_FLAG_SHADED;
+	}
 	m->fps_milli = ios_mode->fps_milli;
 	if (place[b].gen != ios_gen_given) {            /* 0932 */
 		m->flags |= REDWOOD_CAMERA_FLAG_MODE_CHANGED;
@@ -4611,6 +4621,20 @@ sysctl_sweet_cam_pdaf SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_cam, OID_AUTO, pdaf, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_sweet_cam_pdaf, "A", "KMV-11: CSID RDI1 PDAF stream diagnostics");
+
+static int
+sysctl_sweet_cam_ife_tpg SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr || !val) {
+		return err;
+	}
+	return sweet_cam_cmd_args(24, 0, 0, 0);
+}
+SYSCTL_PROC(_nami_cam, OID_AUTO, ife_tpg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_cam_ife_tpg, "I", "SYS-40: trigger CSID0 TPG -> IFE0 self-test");
 
 void
 sweet_cam_init(void)

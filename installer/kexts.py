@@ -2,7 +2,7 @@
 
 Kexts are linked onto the kernel inside the boot image, so changing one means linking all of them again, from their
 `.kext` files. Those come from the build that made the image, a release's kext pack or the user. Most have the
-same version number in every release, so a file only counts as the one in an image if its code is the same (`_same`).
+same version number in every release, so a file only counts as the one in an image if its content is the same (`_same`).
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import shutil
 import tempfile
 import tomllib
 import zlib
-from array import array
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -62,25 +61,21 @@ def read_kext(path: Path) -> KextFile:
     return _read(path, st.st_mtime_ns, st.st_size)
 
 
-def _masked(code: bytes) -> bytes:
-    """ARM64 code without the parts a linker fills in: branch targets, page addresses and offsets."""
-    words = array("I")
-    words.frombytes(code[:len(code) & ~3])
-    for i, w in enumerate(words):
-        if (w >> 26) in (0x05, 0x25):                                   # b, bl
-            words[i] = w & 0xFC000000
-        elif w & 0x9F000000 == 0x90000000:                              # adrp
-            words[i] = w & 0x9F00001F
-        elif w & 0x7F800000 == 0x11000000 or w & 0x3B000000 == 0x39000000:      # add, ldr, str with an offset
-            words[i] = w & 0xFFC003FF
-    return words.tobytes()
-
-
-def _same(file: KextFile, linked: bytes) -> bool:
-    """Whether `linked`, a kext's read-only part in an image, was made from this file."""
-    parts = {s.sectname: s.data for s in _linker().parse_kext(file.path).sections if s.segname == "__TEXT"}
-    code = parts.get("__text", b"")
-    return len(code) <= len(linked) and _masked(linked[:len(code)]) == _masked(code) and parts.get("__cstring", b"") in linked
+def _same(file: KextFile, linked: dict[str, bytes]) -> bool:
+    """Whether the kext `linked` in an image was made from this file: all of it is the same, except where the linker put addresses."""
+    nkl = _linker()
+    kext = nkl.parse_kext(file.path)
+    nkl._prepare_layout(kext)                           # where the linker puts each section
+    for sec in kext.sections:
+        if not sec.bucket or not sec.data:
+            continue
+        mine, there = bytearray(sec.data), bytearray(linked[sec.bucket][sec.bucket_off:][:len(sec.data)])
+        for at, _sym, _pcrel, length, _ext, _type in sec.relocs:
+            for part in (mine, there):
+                part[at:at + (1 << length)] = bytes(len(part[at:at + (1 << length)]))
+        if mine != there:
+            return False
+    return True
 
 
 class KextManager:
@@ -171,8 +166,8 @@ class KextManager:
         built_in = img.drivers_built_in
         files = self.files()
         kexts = []
-        for k, code in zip(img.kexts, img.kext_code()):
-            mine = next((f for f in files if f.name == k["name"] and f.version == k["version"] and _same(f, code)), None)
+        for k, parts in zip(img.kexts, img.kext_parts()):
+            mine = next((f for f in files if f.name == k["name"] and f.version == k["version"] and _same(f, parts)), None)
             kexts.append({**k, "file": mine.id if mine else None})
         why = ""
         if built_in:
@@ -189,8 +184,8 @@ class KextManager:
             img = self.open(p)
             if img.kernel_uuid != there.kernel.get("uuid", "").upper() or img.manifest.get("manifest_crc32") != there.crc:
                 continue
-            # The manifest's checksum covers names and addresses; two builds of a kext differ only in their code
-            mine = {k["name"]: zlib.crc32(code) for k, code in zip(img.kexts, img.kext_code())}
+            # The manifest's checksum covers names and addresses; two builds of a kext differ only in their content
+            mine = {k["name"]: zlib.crc32(b"".join(parts.values())) for k, parts in zip(img.kexts, img.kext_parts())}
             if all(mine.get(name) == code for name, code in there.codes.items()):
                 return p
         return None

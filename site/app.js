@@ -135,7 +135,7 @@ function communityList(list) {
 }
 
 function kexts() {
-  const groups = [['base', 'For any phone'], ['soc', 'Snapdragon chips'], ['periph', 'Single chips on the board']];
+  const groups = [['base', 'For any phone'], ['soc', 'Snapdragon chips'], ['periph', 'Single chips on the board'], ['data', 'Settings for one kind of chip']];
   const select = $('for');
   select.append(h('option', { value: '' }, 'all phones'), ...D.devices.map(d => h('option', { value: d.codename }, d.model)));
   const show = () => {

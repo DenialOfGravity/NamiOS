@@ -28,7 +28,7 @@ from installer.builder import build_boot_image
 from installer.device import flash_boot_image, read_boot_image
 from installer.ext4 import Ext4Image
 from installer.fat import FatImage
-from installer.kexts import KextManager
+from installer.kexts import KextManager, _same
 from installer.phone import PhoneSystem
 from installer.server import create_server
 from installer.twrp import build_twrp_zip
@@ -214,6 +214,18 @@ def test_kexts_can_be_left_out_and_put_back(system):
     assert {k["name"]: k["version"] for k in swapped["kexts"]} == {"panel": "1.2.3", "touch": "2.0.0"}
 
 
+def test_two_builds_of_a_kext_are_told_apart(system):
+    """Name and version are the same in every release, and a data kext has no code of its own that could differ."""
+    manager, img, _kext = system
+    parts = dict(zip((k["name"] for k in BootImage.open(img).kexts), BootImage.open(img).kext_parts()))["panel"]
+    mine = next(f for f in manager.files() if f.name == "panel")
+    assert _same(mine, parts)                           # although the linker filled in the address of _printf
+    for where, at in (("rx", 4), ("ro", 90)):
+        other = bytearray(parts[where])
+        other[at] ^= 1
+        assert not _same(mine, {**parts, where: bytes(other)}), where
+
+
 def test_kexts_that_cannot_work_are_refused(system):
     manager, img, kext = system
     ids = [k["file"] for k in manager.describe(img)["kexts"]]
@@ -291,7 +303,7 @@ def test_find_the_image_the_phone_runs(system):
     import zlib
     manager, img, _kext = system
     b = BootImage.open(img)
-    codes = {k["name"]: zlib.crc32(c) for k, c in zip(b.kexts, b.kext_code())}
+    codes = {k["name"]: zlib.crc32(b"".join(p.values())) for k, p in zip(b.kexts, b.kext_parts())}
     there = PhoneSystem("ok", {"uuid": b.kernel_uuid, "crc": hex(b.manifest["manifest_crc32"])},
                         [{"name": n, "code": f"0x{c:08x}"} for n, c in codes.items()])
     assert manager.find(there) == img

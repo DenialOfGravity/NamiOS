@@ -97,6 +97,15 @@ class Build(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/installer.yml").read_text(encoding="utf-8")
         self.assertEqual(sorted(re.findall(r"system: ([\w-]+),", workflow)), sorted(bs.SYSTEMS))
 
+    def test_every_kind_of_kext_is_shown(self):
+        kinds = {k["category"].split("/")[0] for k in bs.load_kexts(ROOT).values()}
+        site, window = ((ROOT / p / "app.js").read_text(encoding="utf-8") for p in ("site", "installer/web"))
+        for kind in kinds:
+            self.assertIn(f"['{kind}', '", site)
+            self.assertRegex(window, rf"const kind = .*'{kind}'")
+            for css in ("site/style.css", "installer/web/style.css"):
+                self.assertIn(f".k-{kind} {{", (ROOT / css).read_text(encoding="utf-8"))
+
     def test_pages(self):
         with tempfile.TemporaryDirectory() as td:
             root, out = Path(td) / "repo", Path(td) / "out"

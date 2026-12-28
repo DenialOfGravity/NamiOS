@@ -48,8 +48,10 @@ Connect a phone that runs NamiOS to a Windows, macOS or Linux computer with noth
 
    - `uuid`: `kern.uuid`. `crc`: `manifest_crc32`, left out when there is no manifest (an all-in-one kernel: no `kext` lines either, and
      `drivers=builtin` in the kernel line). `device`: the codename in `/chosen/nami-board`.
-   - `state`: `loaded` or `rejected`. `code`: CRC-32 (zlib's) of the kext's `text_rx` range. The manifest's own checksum covers names
-     and addresses only, so two builds of a kext can share it. Compute it once, at the first question.
+   - `state`: `loaded` or `rejected`. `code`: CRC-32 (zlib's) over the kext's `text_rx`, `data_const_ro` and `data_rw` ranges,
+     one after the other, whole (`vmsize`). The manifest's own checksum covers names and addresses only, so two builds of a kext can share it,
+     and data kexts (`kexts/data/`) differ in nothing but their tables. Compute it in `nami_kext_early_init()`, before a kext has run: later
+     its data has changed. About 2.5 MB in all; leave `code` out for a rejected kext.
    - Values have no spaces. The installer skips lines and keys it does not know, so more can be added later.
    - No serial number, IMEI, address or anything else about the phone or its owner, ever. Read-only: the port never changes anything.
    - At most 10 answers a second.

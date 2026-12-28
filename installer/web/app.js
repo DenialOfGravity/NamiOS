@@ -200,7 +200,7 @@ function phoneSteps() {
 
 /* ---- Kexts ---- */
 const about = name => (kx.about[name]) || {};
-const kind = name => 'k-' + (['base', 'soc', 'periph'].includes(about(name).kind) ? about(name).kind : 'other');
+const kind = name => 'k-' + (['base', 'soc', 'periph', 'data'].includes(about(name).kind) ? about(name).kind : 'other');
 const file = id => kx.files.find(f => f.id === id);
 const original = name => kx.image && kx.image.kexts.find(k => k.name === name);
 

@@ -10,7 +10,7 @@ The answer is text, in one or more datagrams, all starting with a line that repe
     kernel uuid=<UUID> version=27.3 abi=1 crc=0x1234abcd device=redfin
     kext name=QcomSoC version=1.0.0 abi=1 flags=0x0 state=loaded code=0x1234abcd
 
-`crc` is the checksum of the linked kexts' manifest and `code` the CRC-32 of a kext's read-only part: they tell the
+`crc` is the checksum of the linked kexts' manifest and `code` the CRC-32 of all of a kext as it came: they tell the
 installer which boot image this is. Values have no spaces; unknown lines and keys are skipped. The phone side is task SYS-54; a NamiOS without it
 has the port closed.
 """

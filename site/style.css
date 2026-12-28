@@ -10,7 +10,7 @@
   --btn-ink: light-dark(#ffffff, #03101f);
   --sea: light-dark(#0062c9, #06305f);
   --warn: light-dark(#8a3b00, #ffc27a);
-  --base: #ffffff; --soc: #7ce0ff; --periph: #38a8ff;
+  --base: #ffffff; --soc: #7ce0ff; --periph: #38a8ff; --data: #ffd23f;
 }
 * { box-sizing: border-box; min-width: 0; }
 html { -webkit-text-size-adjust: 100%; }
@@ -66,7 +66,7 @@ code, pre, .name, .kexts dt, .bricks { font-family: ui-monospace, "SF Mono", "Ca
 .deep a { color: #7ce0ff; }
 .bricks { display: flex; flex-wrap: wrap; gap: 6px; font-size: 14px; }
 .bricks span { padding: 10px 12px; color: #04203a; }
-.k-base { --k: var(--base); } .k-soc { --k: var(--soc); } .k-periph { --k: var(--periph); }
+.k-base { --k: var(--base); } .k-soc { --k: var(--soc); } .k-periph { --k: var(--periph); } .k-data { --k: var(--data); }
 .bricks span { background: var(--k); }
 .key { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 16px 0 0; font-size: 15px; }
 .key span::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 8px; background: var(--k); }

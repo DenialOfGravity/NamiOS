@@ -216,12 +216,14 @@ class BootImage:
             for e in self.manifest.get("entries", [])
         ]
 
-    def kext_code(self) -> list[bytes]:
-        """The read-only part of each linked kext, in the order of `kexts`."""
+    def kext_parts(self) -> list[dict[str, bytes]]:
+        """What each linked kext holds, in the order of `kexts`: code and constants (rx), read-only data (ro), data (rw)."""
         if self.kext_index is None:
             return []
         base, _size, blob = self.payload.segments[self.kext_index]
-        return [blob[e["text_rx"][0] - base:][:e["text_rx"][1]] for e in self.manifest["entries"]]
+        ranges = {"rx": "text_rx", "ro": "data_const_ro", "rw": "data_rw"}
+        return [{k: blob[max(0, e[r][0] - base):][:e[r][1]].ljust(e[r][1], b"\0") if e[r][1] else b"" for k, r in ranges.items()}
+                for e in self.manifest["entries"]]
 
     # ---- a new one
 

@@ -1,0 +1,46 @@
+# SYS-64: Fingerprint through the core, and one versioned QcomSoC interface (SYS-62 steps 5 to 7)
+
+| | |
+|---|---|
+| State | todo |
+| Owner | unassigned |
+| Branch | `task/SYS-64` (worktree `~/wt27/SYS-64`) |
+| Priority | tier 2 of 4 |
+| Value / complexity | 5/5 (finishes the kext separation: no unversioned links are left) / 4/5 |
+| Phone use | light (one or two RAM boots), only after SYS-62 step 4 is finished with the phone |
+| Owner needed | yes: a finger for the fingerprint test |
+| Depends on | SYS-62 step 4 for the phone and for the final build; the code can be written before |
+| Related | SYS-62 (the plan, steps 1-4), SYS-61 (after this) |
+| Learnings | `kernel`, `build`, `swfp` |
+| Visual check | no |
+| Kernel changes | `core/` (trusted app interface), `qcom/nami_qsee.c`, `periph/nami_fpc*.c`, one header for the `QcomSoC` calls; `kexts/**/kext.toml`, `tools/{nami-kext-link,nami_links,build-device-kexts}.py` |
+
+Split from SYS-62 so that it can be written while step 4 (display and GPU) is still being tested. `tasks/SYS-62.md` holds the
+rule the owner agreed, the reasons and the list of links.
+
+## Steps
+
+1. **Fingerprint** (SYS-62 step 5). Add a chip-neutral interface in `core/` for trusted apps (load, send a command, file
+   callbacks), which `QcomSoC` registers. `NamiFPC` then has no Qualcomm calls and no direct link to `QcomSoC`.
+   Keep fingerprint data out of logs. "No provider yet" and "never a provider" are different: neither may be remembered
+   as a permanent failure, nor may the driver need a fixed start order.
+2. **`QcomSoC` interface** (SYS-62 step 6). Give the calls that stay (SCM, RPMh, SPMI, TLMM, GENI, SMMU, modem link) one
+   header and a version that the linker compares. Do not put them in `core/`. A kext built against another version is refused
+   with a message that names both versions. Decide how the linker treats released kexts, which carry no version.
+3. **Finish** (SYS-62 step 7). `depends` in each `kext.toml`, versions of the kexts that changed,
+   `docs/namios-architecture.md` section 2.1, the kext guide and the SDK.
+
+## Done when
+
+- Host: the audits pass; `NamiFPC` imports nothing from `QcomSoC`; tests cover a matching, a different and a missing
+  interface version; the packs of all five phones build; the pack links without `NamiFPC`.
+- verified (userland) on a Pixel 5: screen, touch, Wi-Fi, mobile data, sound and Bluetooth work as before.
+- human-verified: fingerprint unlock works.
+
+## Stop and report if
+
+- A change needs `NAMI_KPI_ABI_VERSION` = 3 or a new layout of the kext metadata.
+- Released kexts would stop linking in a way SYS-62 has not already listed.
+- Fingerprint enrolment data would have to change.
+
+## Result log

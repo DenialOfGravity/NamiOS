@@ -73,6 +73,7 @@ Each step can merge on its own.
    (`core/nami_fdt.c`), continued from an earlier match, stop at the end of that node's parent and miss matches under
    other buses. The panel driver (`periph/nami_panel_s6e3hc2.c`) loops that way. Add a host test with matches under two
    parents, check every caller that passes a start node, and check that the Pixel 5 still picks the same panel node.
+(Steps 5 to 7 are done in [SYS-64](SYS-64.md), split off on 2026-12-28 so that they can run beside step 4.)
 5. **Fingerprint.** Add a chip-neutral interface in `core/` for trusted apps (load, send a command, file callbacks), which
    `QcomSoC` registers. The FPC driver then has no Qualcomm calls. Keep fingerprint data out of logs.
 6. **`QcomSoC` interface.** Give the calls that stay (SCM, RPMh, SPMI, TLMM, GENI, SMMU) one header and a version that the

@@ -4,7 +4,7 @@
 
 <h3>Native iOS 27.3 on Android phones: one generic kernel, and every driver a drop-in kext</h3>
 
-[Status](#status) · [Install](#install-it) · [Port it to your phone](#port-it-to-your-phone) · [Drivers as kexts](#drivers-are-kexts) · [Build](#build-from-source) · [How it works](#how-it-works) · [All docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
+[Website](https://denialofgravity.github.io/NamiOS/index.html) · [Status](#status) · [Install](#install-it) · [Port it to your phone](#port-it-to-your-phone) · [Drivers as kexts](#drivers-are-kexts) · [Build](#build-from-source) · [How it works](#how-it-works) · [All docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 <img src="docs/assets/hero.webp" alt="NamiOS running native iOS 27.3: App Library, Home Screen and Control Centre" width="900">
 
@@ -18,7 +18,7 @@ open-source XNU kernel, drivers for Qualcomm Snapdragon chips, and a Metal drive
 rest of the hardware is read at boot from the phone's own device tree. [How the kexts work](#drivers-are-kexts) ·
 [Write and build one](docs/building-and-releasing-kexts.md)
 
-The reference phone is the **Google Pixel 5** (`redfin`), which uses 17 kexts.
+The reference phone is the **Google Pixel 5** (`redfin`), which uses 18 kexts.
 
 > [!WARNING]
 > Work in progress, not a daily driver. There are no ready-made images: you build one from your own iOS and phone files. Writing to the
@@ -61,7 +61,6 @@ As of 28 December 2026, on the Pixel 5. Details per part: [docs/devices/redfin.m
 
 ### Next
 
-- An installed phone that restarts without a computer ([INS-03](tasks/INS-03.md), [KRN-22](tasks/KRN-22.md))
 - Longer standby: fewer wake-ups from Wi-Fi ([PWR-03](tasks/PWR-03.md))
 - Faster 4x MSAA and more of Metal 3 and 4 ([GPU-52](tasks/GPU-52.md), [GPU-54](tasks/GPU-54.md), [GPU-55](tasks/GPU-55.md))
 - Release build of the kernel, without development checks ([KRN-20](tasks/KRN-20.md))
@@ -100,11 +99,12 @@ then keep working with every later kernel: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Drivers are kexts
 
-The base kernel contains no drivers. The Pixel 5 adds **17 kexts**, which are linked onto the kernel when the boot image is packed:
+The base kernel contains no drivers. The Pixel 5 adds **18 kexts**, which are linked onto the kernel when the boot image is packed:
 
 | Kexts | For | Reuse |
 |---|---|---|
 | 2 general | Cryptography, code signing checks | Every phone |
+| 1 data profile | Static chip tables (GPU/PMIC) | Phones with that Snapdragon |
 | 7 `Qcom*` | Blocks of the Snapdragon chip | Phones with a related Snapdragon |
 | 8 `Nami*` | Single chips on the board, such as panel, touch, amplifier or charger | Any phone with that chip |
 

@@ -63,6 +63,12 @@ static int sweet_fpcd_is_active(void);
 #define FPC_MAX_FINGERS         5
 #define FPC_STORM_IRQS          200
 
+/*
+ * fpc_sensor_cmd(): the TA ran and answered a nonzero status. Not an errno: nami_ta_send() reports a
+ * failed call as EIO, and a failed call must never look like an answer (a capture would count as good).
+ */
+#define FPC_R_TA_STATUS         (-1)
+
 #define FPC_DB_LOAD             0xb
 #define FPC_DB_STORE            0xc
 
@@ -672,7 +678,7 @@ fpc_sensor_cmd(uint32_t appid, uint8_t *d, uint32_t cmd, int32_t *status)
 		if (rc) return rc;
 		*status = (int32_t)rd_u32(d + 8);
 		if (*status != FPC_TA_BUSY || t == 2) {
-			return *status ? 5 : 0;
+			return *status ? FPC_R_TA_STATUS : 0;
 		}
 		sleep_ms(retry_ms[t]);
 	}
@@ -1002,20 +1008,20 @@ fpc_capture_hal(uint32_t appid, long deadline_ms, const struct fpc_hal_cb *cb, i
 		}
 		r = fpc_hal_cmd(cb, appid, d, 1, &st);
 		if (cb && cb->finger_up) cb->finger_up(cb->ctx);
-		if (r && r != 5) { *st4 = st; fpc_hal_cmd(cb, appid, d, 5, &st5); return FPC_HAL_ERR; }
+		if (r && r != FPC_R_TA_STATUS) { *st4 = st; fpc_hal_cmd(cb, appid, d, 5, &st5); return FPC_HAL_ERR; }
 		if (cb && cb->stop && cb->stop(cb->ctx)) { fpc_hal_cmd(cb, appid, d, 5, &st5); return FPC_HAL_CANCEL; }
 		uint64_t t_down = now_ms();
 		int tries, why = 0;
 		for (tries = 1; tries <= 4; tries++) {
 			r = fpc_hal_cmd(cb, appid, d, 3, &st);
-			if (r && r != 5) { why = 3; break; }
+			if (r && r != FPC_R_TA_STATUS) { why = 3; break; }
 			hit = fpc_hal_wait(cb, t0, deadline_ms, cb ? cb->cap3_ms : 0);
 			if (hit <= 0) {
 				why = hit == -3 ? 4 : hit == -2 ? 2 : hit == -1 ? 3 : 1;
 				break;
 			}
 			int r4 = fpc_hal_cmd(cb, appid, d, 4, st4);
-			if (r4 && r4 != 5) { why = 3; break; }
+			if (r4 && r4 != FPC_R_TA_STATUS) { why = 3; break; }
 			if (cb && cb->finger_down) cb->finger_down(cb->ctx);
 			if (*st4 != 3 || (cb && cb->stop && cb->stop(cb->ctx))) break;
 		}
@@ -1149,10 +1155,10 @@ ta_sensor_init(void)
 	uint8_t d[FPC_SENSOR_LEN] = { 0 };
 	int32_t st = 0;
 	int r = fpc_sensor_cmd(g_appid, d, 0, &st);
-	if (r && r != 5) return r;
+	if (r && r != FPC_R_TA_STATUS) return r;
 	bzero(d, sizeof(d));
 	r = fpc_sensor_cmd(g_appid, d, 5, &st);
-	if (r && r != 5) return r;
+	if (r && r != FPC_R_TA_STATUS) return r;
 	g_sensor_ok = 1;
 	return 0;
 }
@@ -2074,7 +2080,7 @@ kfpcd_bridge_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	/*
 	 * Start-order safe: if no TEE trusted-app provider is registered yet,
-	 * wait (0 Hz wakeups) until nami_ta_register() wakes us rather than
+	 * wait until nami_ta_register() wakes us (rechecking every 4 s) rather than
 	 * caching ENODEV as a permanent failure.  Once a provider is present,
 	 * wait up to 45 s for /var/local/fpc/ta to mount (or already-loaded TA).
 	 */
@@ -2087,7 +2093,8 @@ kfpcd_bridge_thread(__unused void *arg, __unused wait_result_t wr)
 				FSAY("no trusted-app provider registered yet; waiting");
 				wait_logged = 1;
 			}
-			(void)nami_ta_wait_provider(0);
+			/* Bounded: a stop whose wakeup lands just before we sleep is then seen on the next pass. */
+			(void)nami_ta_wait_provider(4000);
 			continue;
 		}
 		for (int tries = 0; tries < 180 && !g_stop; tries++) {

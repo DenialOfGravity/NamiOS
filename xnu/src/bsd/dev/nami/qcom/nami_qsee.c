@@ -1263,26 +1263,30 @@ fpc_send64_locked(uint32_t appid, uint8_t *data, size_t len, const char *what, i
 	qbuf_sync_to_tz(&g_fpc_sb, 0, 0x80);
 	qbuf_sync_to_tz(&g_fpc_arg, 0, 0x100);
 
+	int rc = 0;
 	uint64_t x[8] = { QSEE_SMC_SEND_DATA_WL, QSEE_ARGS_SEND_DATA_WL, appid, g_fpc_sb.pa, 0x40, g_fpc_arg.pa };
 	qsmc(x);
 	if (serve_lsnr) {
-		if (serve_loop_locked(x, appid)) return 4;
+		if (serve_loop_locked(x, appid)) rc = 4;
 	} else {
 		unsigned n_seen = 0;
 		abort_listeners(x, appid, what, &n_seen);
-		if (n_seen) return 4;
+		if (n_seen) rc = 4;
 	}
-	if ((int64_t)x[0] || (uint32_t)x[1] != QSEOS_RESULT_SUCCESS) {
+	if (rc == 0 && ((int64_t)x[0] || (uint32_t)x[1] != QSEOS_RESULT_SUCCESS)) {
 		QSAY("%s: TZ err x0 %lld res %#x", what, (long long)x[0], (unsigned)x[1]);
 		qsee_stat_errs++;
-		return 3;
+		rc = 3;
 	}
-	qbuf_sync_from_tz(&g_fpc_sb, 0, 0x80);
-	qbuf_sync_from_tz(&g_fpc_bulk, 0, len);
-	memcpy(data, bulk, len);
+	if (rc == 0) {
+		qbuf_sync_from_tz(&g_fpc_sb, 0, 0x80);
+		qbuf_sync_from_tz(&g_fpc_bulk, 0, len);
+		memcpy(data, bulk, len);
+	}
+	/* Also after a failure: the payload can be a key or an auth token. */
 	bzero(bulk, PAGE_SIZE);
 	qbuf_sync_to_tz(&g_fpc_bulk, 0, PAGE_SIZE);
-	return 0;
+	return rc;
 }
 
 struct qsee_hat_info {

@@ -24,7 +24,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [TEL-07](TEL-07.md) | Wi-Fi calling: give the modem's own IMS the phone's Wi-Fi | unassigned | tier 3 of 4 | 3/5 (calls where there is Wi-Fi but no mobile signal) / 5/5 (guess: a packet forwarder between the modem and Wi-Fi, IPsec perhaps) | light for steps 1-3, medium after that | yes: SIM PIN, airplane mode with Wi-Fi on, test calls | TEL-06 (VoLTE, merged 2026-12-25) |
 | [TEL-09](TEL-09.md) | Enable cellular IPv6 on pdp_ip0 and stage Dual-SIM / eSIM (P2 eUICC + P1 DSDS) bring-up | unassigned | tier 3 of 4 | 4/5 (unlocks native IPv6 / IPv4v6 / CLAT46 cellular data on `pdp_ip0` with a small kernel patch, and lays out the staged roadmap for P2 eSIM and P1+P2 DSDS) / 2/5 for Part A (IPv6), 4/5 for Part B (Dual-SIM/eSIM) | light for Part A (1 `pa27 cycle` RAM boot, `ifconfig pdp_ip0` + IPv6 curl/ping over cellular with Wi-Fi off); heavy for Part B (SIM/eSIM provisioning, QMI_NAS muxing) | yes (SIM PIN unlock + cellular IPv6 check with Wi-Fi off; eSIM profile / Dual-SIM testing if Part B is pursued) | TEL-02 (done), TEL-03 (done); **shares `sweet_ipa.c:1510` IPv6 TX fix with `TEL-07`** |
 
-## todo (15)
+## todo (16)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -43,6 +43,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [SYS-43](SYS-43.md) | Standardize drivers on consolidated multi-SoC nami_kpi & surface ABI (v1-compatible, v2-ready) | unassigned | P2 | 5/5 / 3/5 | light (one live RAM-boot pass at the end with rebuilt 17-kext bundle) | no | SYS-42 |
 | [SYS-44](SYS-44.md) | Multi-SoC boot & platform readiness (Exynos, Tensor, MediaTek: dynamic board keys, boot v4/EL2, GICv4/Aff2, 4-cluster/ARMv9, platform decoupling) | unassigned | P2 | 5/5 / 4/5 | light (one live Pixel 5 regression RAM-boot pass at the end with `ufsroot=userdata` + rebuilt 17-kext bundle) | no | SYS-43 |
 | [SYS-45](SYS-45.md) | Vendor-neutral southbound bus brokers in core/ (nami_i2c_ops, nami_spi_ops, nami_gpio_ops) to decouple peripheral kexts from QcomSoC | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
+| [SYS-46](SYS-46.md) | Data-driven QcomSoC sweep: FDT/device.toml-derived TLMM tiles, QUPv3 GENI clocks/pinmux, full-duplex SPI, and sibling Snapdragon tables (SM7150/SM8150) | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 
 ## done (167)
 

@@ -5,32 +5,74 @@
 | State | todo |
 | Owner | unassigned |
 | Branch | `task/SYS-58` (worktree `~/wt27/SYS-58`) |
-| Priority | - |
-| Value / complexity | ?/5 / ?/5 |
-| Phone use | none / light / heavy |
-| Owner needed | no |
+| Priority | tier 1 of 4 |
+| Value / complexity | 5/5 (two features that work in a monolithic kernel silently do nothing in the shipped kext images) / 2/5 |
+| Phone use | light (one RAM boot of a kext image, then two short checks) |
+| Owner needed | yes, briefly: unplug and replug the USB cable once (or a tester who can) |
 | Depends on | nothing |
-| Related | - |
-| Learnings | - (name the topics this task touches in backticks; `pa27 learnings` lists them, `pa27 learnings --task SYS-58` shows them) |
-| Visual check | no (yes: screenshots / pixel checks are needed; MAINTAINER.md "Visual checks": UBWC scanout off while checking) |
-| Kernel changes | commits on `task/SYS-58` in `xnu/src` (new switches `nami.<sub>.<leaf>`, new classes `Nami*`, new files in `bsd/dev/nami/{core,qcom,periph}/` or `iokit/Kernel/arm/nami/`: AGENTS.md "NamiOS names and architecture") |
+| Related | SYS-59, SYS-60, SYS-61 (same review), GPU-23, GPU-43, SYS-12, SYS-56 |
+| Learnings | `surface`, `power`, `build`, `kernel` |
+| Visual check | no |
+| Kernel changes | `core/nami_gpu.{h,c}`, `iokit/Kernel/arm/nami/NamiSurface.cpp`, `iokit/Kernel/arm/nami/qcom/NamiAccelerator.cpp`, `qcom/nami_qcom_gpu.c`, `periph/nami_charger.c`; tools: `tools/nami-kext-link.py`, `tools/nami-core.exports`, `tools/tests/test_nami_kext.py` |
+
+Line numbers are from `main` at `51db5926` (v27.3-alpha5).
 
 ## Problem
 
-(what is wrong or missing, with the evidence)
+The base kernel is fully linked before any kext is added. A strong definition in a kext therefore cannot replace a weak stub
+in the kernel, and a weak stub inside a kext wins over the kernel's real function. A monolithic build hides both cases.
+The alpha5 kext set (`release-v27.3-alpha5`, all 18 Pixel 5 kexts) links without a warning and has three such symbols.
+
+1. **GPU surface evict/refill is a no-op** (base kernel + `QcomAdrenoA6xx`). `NamiSurface.cpp:4976` and `:4985` hold weak
+   stubs of `sweet_mtl_evict_surface` and `sweet_mtl_reback_surface` that return 0. The callers (`:1967`, `:2064`) branch
+   to those stubs. The real versions, `NamiAccelerator.cpp:385` and `:441`, are never called.
+   Expected effect, not observed: an emptied purgeable IOSurface does not give its memory back, and after a refill the GPU
+   still maps the old pages. That undoes GPU-23 and GPU-43.
+2. **Cable events never reach the sleep policy** (`NamiPMICQcom`). `nami_charger.c:1547` has an empty weak
+   `sweet_pm_notify_external_changed`; its call at `:1576` goes there and not to `NamiRootDomain.cpp:175`.
+   Expected effect, not observed: after boot on a cable the "NAMI external power" assertion is not taken, so the phone may
+   sleep while cabled. After a wake on the cable it is taken, and unplugging does not release it, so system sleep can stay
+   blocked on battery until `nami.sched.sleep_on_ac` is written or the phone reboots.
+3. **The linker lets this through.** `nami-kext-link.py` (`prelink_kexts`, about `:864-896`) reports duplicates between kexts
+   only, never between a kext and the kernel. `_resolve_sym_va` (`:764`) also looks at other kexts before the kernel and
+   before the allow-list, so a kext that exports a kernel symbol's name takes over that import for every other kext.
+
+The disassembly and relocations confirm 1 and 2 in the built binaries. Nothing was checked on a phone.
 
 ## Goal
 
+Both features work in kext images as they do in a monolithic build, and the linker refuses any new case.
+
 ## Steps
 
-1. 
+1. **Linker first**, because it proves the other two. Refuse a kext that defines an external symbol the base kernel also
+   defines, weak or strong, naming both sides. Resolve kernel symbols so that a kext cannot shadow one. Add tests: strong in
+   kext, weak in kext, and shadowing by a third kext. Run it on the alpha5 kexts: it must report exactly these three symbols.
+   The released `NamiPMICQcom` has the weak copy, so a plain refusal also blocks that kext on newer kernels in the installer.
+   Decide between refusing it with "update this kext" and a warning for weak copies, and write the choice here.
+2. **GPU.** Add a new, separate ops table for evict and reback in `core/nami_gpu.{h,c}`. The GPU driver registers it,
+   `NamiSurface.cpp` calls it, and both weak stubs go. No table registered means return 0, as now. Do not add members to
+   `struct nami_gpu_surface_ops`: `NAMI_ABI_CHECK` wants the exact struct size, so a new kernel would then reject
+   the whole table of the released alpha5 GPU kext (see SYS-61).
+3. **Cable.** Remove the weak stub, declare the function `extern`, and add `_sweet_pm_notify_external_changed` to
+   `tools/nami-core.exports`, next to `_sweet_pm_notify_display_changed`, which already works this way.
+4. Look at the other weak stubs, `redwood_sound_*` and `redwood_mic_*` (`nami_adsp.c:164-170`). They do not collide today;
+   remove them if nothing defines a real version.
+5. Raise the version of every kext that changed (`build-device-kexts.py --bump-versions`) and run the kext, ABI and layer audits.
 
 ## Done when
 
-(say how each item is checked: human-verified = the owner confirmed it; verified (userland) = seen working from iOS;
-verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
+- Host: the linker tests pass, the three alpha5 symbols are reported, the new set links without a report, and the monolithic build still links.
+- verified (driver), on a kext image: `gpu_evicted` and `gpu_remapped` in the surface stats rise as surfaces are purged and
+  refilled. First read them on alpha5, where they should stay 0.
+- verified (driver), on a kext image: unplugging releases the "NAMI external power" assertion and plugging in takes it.
+- verified (userland): Photos, Safari and the app switcher show no wrong or stale pictures after memory pressure, and the
+  phone goes to sleep on battery after an unplug.
 
 ## Stop and report if
+
+- `gpu_evicted` already rises on an alpha5 kext image: the analysis above is then wrong.
+- Real eviction causes GPU faults or wrong pictures. The path has not run in kext images before.
 
 ## Result log
 

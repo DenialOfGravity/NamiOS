@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | blocked |
 | Owner | unassigned |
 | Branch | `task/INS-05` (worktree `~/wt27/INS-05`) |
 | Priority | tier 3 of 4 |
@@ -38,4 +38,4 @@ kexts.
 - The live site shows the newest release, and a new release updates it without a push.
 
 ## Result log
-
+- 2026-12-28 11:57 INS-05/claude [r27-krn22-2 (0CF33956)]: Site built and committed on task/INS-05 (site/, tools/build-site.py, kexts/community/, pages.yml, CI check). Read learnings tooling, usb, boot L4. host-only: 6 new tests, 70 installer tests, validate-repo, kext sync, secret scan pass; pages looked at in Chrome (1280 px, 360 px, dark); the commands on the download page start the installer from the packed 1.3 MB download, and it builds a bring-up boot.img from alpha4 files. Not tried: pages.yml on GitHub, a full IPSW build from the packed installer. test_nami_kext has 2 errors, the same on main: the cached driverless kernel (07:38) is older than KRN-22's nami_display_notify_frame_presented. OWNER ACTION: look at the pages, then say yes to merge and push, and set Settings > Pages > Source to GitHub Actions.

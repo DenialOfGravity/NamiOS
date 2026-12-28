@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | done |
 | Owner | SYS-57/gemini-4-neon |
 | Branch | `task/SYS-57` |
 | Priority | tier 2 of 4 |
@@ -75,3 +75,4 @@ The post-merge portability verification audit on `main` (`0848698d`, immediately
 
 ## Result log
 - 2026-12-28 18:42 SYS-57/gemini-4-neon [r27-sys57-1 (56A51525)]: implemented and verified all 14 SYS-57 portability fixes on task/SYS-57 (670cadf1); read learnings kernel L33, boot L10-L11, storage L1-L2, tooling L54/L85; host tests (139/139 tools/tests, 194/194 installer/tests), all audits (layer-audit monolithic + --kexts, check-nami-abi, build-device-kexts --all-devices --check-sync, xnu-diff-audit, secret-scan), QEMU virt EL1+EL2 smoke (CNTFRQ_EL0 62.5MHz -> tb24 mode=2), and Pixel 5 RAM-boot r27-sys57-1 (NAMI_NO_DRIVERS=1 + 18/18 kexts, verified userland, 0 panics, pa27 merge-check SYS-57 ok) all passed; left r27-sys57-1 running on Pixel 5 (RAM-only boot, undo by rebooting); branch clean and ready for coordinator review/merge
+- 2026-12-28 18:43 coordinator/antigravity [r27-sys57-1 (56A51525)]: merged: task/SYS-57 (670cadf1) into main; Pixel 5 r27-sys57-1 verified (userland), QEMU EL1/EL2 pass, 139/139 tools/tests + 194/194 installer/tests, 0 layer-audit violations/allow-list

@@ -9,3 +9,7 @@ Evidence: task/SYS-20 commit be7b9e9b (xnu/src/bsd/dev/nami/core/nami_blkdev.{h,
 ### L2 · 2026-12-28 13:25 · SYS-52/antigravity · r27-sys52-3 (A98E20A7) · observed
 core/nami_blkdev.c gates KRN-22 GPT boot-slot inspection and marking on /chosen/nami-board/ab-backend (packed from devices/<codename>/device.toml [storage].ab_backend by tools/mkadt.py); only ab_backend="qcom_gpt" enables GPT slot ops, while absent, "none", or unrecognized values fail closed with ENOTSUP and skip nami_blk_slot_auto_thread without probing LUN 0 GPT.
 Evidence: task/SYS-52 daa6a665; r27-sys52-1 (ab_backend=none -> err=45) vs r27-sys52-3 (ab_backend=qcom_gpt -> err=0, auto=skipped:ram-boot)
+
+### L3 · 2026-12-28 18:42 · SYS-57/gemini-4-neon · r27-sys57-1 (56A51525) · observed
+struct nami_blkdev_ops keeps narrow A/B metadata writes on two mutually exclusive callbacks: write_gpt_block accepts only primary/backup GPT blocks ([1, first_usable-1] or [last_usable+1, alt_lba]) and refuses LBA 0 and all usable partition blocks with EPERM (used by qcom_gpt), while write_misc_block accepts only the verified AOSP misc partition BCB block at +2048 and refuses LBA 0, GPT metadata, and all other blocks (used by android_misc). nami_blk_slot_auto_thread() selects the required callback by ab_backend so Qcom UFS keeps write_misc_block=NULL without weakening write_gpt_block's range guard.
+Evidence: task/SYS-57 670cadf1, tools/test_nami_blkdev.c (4 KiB + 512 B host tests), r27-sys57-1 verified on Pixel 5

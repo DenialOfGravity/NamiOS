@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/INS-04` (worktree `~/wt27/INS-04`) |
 | Priority | tier 2 of 4 (after `INS-06` merges; coordinates with `SYS-54`) |
@@ -61,3 +61,4 @@ Both the CLI (`./installer/ios27-installer ... --device <codename>`) and the sta
 
 ## Result log
 - 2026-12-28 16:53 INS-04/claude [r27-sys54-2 (659C515A)]: Installer works for every pack in devices/: phone picker (GET /api/devices, POST /api/device/select, --device), firmware rules in devices/firmware-qcom.toml or <codename>/firmware.toml, init_boot/vendor_boot for v4 packs that name them, metal_bundle, probe/pull. FORBIDDEN_PARTITION_RE unchanged. host-only: installer tests, Windows program self-test, page with pretended phones; redfin boot image, TWRP script and the 489 files from the real factory image are byte-identical to main's. Not checked on any phone. Learnings read: build L25, boot L5/L7, storage L10. Next: merge
+- 2026-12-28 16:56 INS-04/claude [r27-sys54-2 (659C515A)]: merged: task/INS-04 (9f2b68b5). host-only; no phone, push, flash or release. Open: a real try with any phone, and a phone that is not a Pixel 5

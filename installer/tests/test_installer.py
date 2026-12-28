@@ -1103,7 +1103,8 @@ def _make_xnu_sdk(root: Path) -> Path:
     kfw = root / "System" / "Library" / "Frameworks" / "Kernel.framework" / "Versions" / "A"
     for sub in ("PrivateHeaders", "Headers"):
         (kfw / sub / "sys").mkdir(parents=True)
-        (kfw / sub / "sys" / "systm.h").write_text("/* asked for by someone@%s.com */\n" % "gmail")  # the audit refuses it unless the export strips it
+        (kfw / sub / "sys" / "systm.h").write_text("/* asked for by someone@%s.com */\n" % "gmail")  # the audit refuses both of these
+        (kfw / sub / "sys" / "fairplayd_notification_server.h").write_text("/* generated */\n")
     return root
 
 

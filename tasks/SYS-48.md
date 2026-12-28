@@ -41,3 +41,12 @@ The SDK alone builds the same `.kext` as a repository with a kernel build, and c
 - `make -C metal test` passes, and `metal-mesa` still does, host-only
 
 ## Result log
+
+2026-12-28, all host-only:
+
+- The SDK holds 1961 headers (3.4 MB packed). C and C++ kexts built from an unpacked SDK, without repository or kernel build, are byte-identical
+  to normal ones, pass `nami-kext-link.py check`, and QEMU boots with them.
+- Of the `Kernel.framework` headers that compile alone after a kernel build, 18 do not with the SDK: 17 need `corecrypto`, and
+  `sys/kern_memorystatus_freeze.h` needs a private header.
+- `tools/mk-release.py` made a full pack that passed its denylist and secret scan.
+- `make -C metal test`: 530 tests, 0 failed. `metal-mesa`: see the checkpoint.

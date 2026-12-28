@@ -164,6 +164,8 @@ def include_flags_for_tree(
 
 # Apple's corecrypto licence forbids passing its files on, so no header under it may enter the SDK.
 NO_REDISTRIBUTION = b"Internal Use License"
+# Refused by name in every release (installer/oss_pack.py PROPRIETARY_DENY_RE); no driver needs them.
+SKIPPED_HEADERS = ("fairplay",)
 
 
 def _copy_headers(src_dir: Path, dst_dir: Path, *, recurse: bool) -> int:
@@ -175,7 +177,7 @@ def _copy_headers(src_dir: Path, dst_dir: Path, *, recurse: bool) -> int:
     n = 0
     for h in sorted(src_dir.rglob("*.h") if recurse else src_dir.glob("*.h")):
         data = h.read_bytes()
-        if NO_REDISTRIBUTION in data:
+        if h.name.startswith(SKIPPED_HEADERS) or NO_REDISTRIBUTION in data:
             continue
         dst = dst_dir / h.relative_to(src_dir)
         dst.parent.mkdir(parents=True, exist_ok=True)

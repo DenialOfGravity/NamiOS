@@ -375,8 +375,8 @@ CYCPID=/tmp/phone-agent-cycle.pid CYCLOG=/tmp/phone-agent-cycle.log CYCSTOP=/tmp
 cycle_running() { [ -f $CYCPID ] && kill -0 "$(cat $CYCPID)" 2>/dev/null; }
 phone_up() { ping -c 1 -W 2 192.168.7.2 >/dev/null 2>&1; }
 # iOS -> fastboot. With USB: the kernel command server (flame-cmd reboot). Without USB (a normal boot from the flashed
-# boot slot: ABL leaves the DWC3 off, so iOS is on Wi-Fi only): `namictl reboot` over ssh, which lands in fastboot
-# while nami.power.reboot_fastboot=1 (1640, default).
+# boot slot: ABL leaves the DWC3 off, so iOS is on Wi-Fi only): `namictl reboot-fastboot` over ssh, with fallback to
+# explicitly setting `nami.power.reboot_fastboot=1` before `namictl reboot` for an older namictl on the phone.
 to_fastboot_any() {
 	date +%s > /tmp/pa-intentional-fb
 	if phone_up; then (cd "$REPO" && timeout 20 python3 -I tools/flame-cmd.py --wait 2 reboot) 2>&1 | tail -3; return 0; fi
@@ -391,9 +391,10 @@ to_fastboot_any() {
 		-o LogLevel=ERROR -o BatchMode=yes "root@$w" /var/local/bin/sctl nami.usb.reattach 1 >/dev/null 2>&1
 	local i; for i in $(seq 1 15); do phone_up && break; sleep 2; done
 	if phone_up; then (cd "$REPO" && timeout 20 python3 -I tools/flame-cmd.py --wait 2 reboot) 2>&1 | tail -3; return 0; fi
-	echo "to-fastboot: USB still down (boot from the flashed slot?): namictl reboot over Wi-Fi $w"
+	echo "to-fastboot: USB still down (boot from the flashed slot?): namictl reboot-fastboot over Wi-Fi $w"
 	timeout 20 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-		-o LogLevel=ERROR -o BatchMode=yes "root@$w" /var/local/bin/namictl reboot >/dev/null 2>&1
+		-o LogLevel=ERROR -o BatchMode=yes "root@$w" \
+		'/var/local/bin/namictl reboot-fastboot || { /var/local/bin/namictl set nami.power.reboot_fastboot 1 || /var/local/bin/sctl nami.power.reboot_fastboot 1 || true; /var/local/bin/namictl reboot; }' >/dev/null 2>&1
 	return 0
 }
 fb_here() { [ -n "$FB" ] && timeout 10 "$FB" devices 2>/dev/null | grep -q fastboot; }

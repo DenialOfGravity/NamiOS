@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/KRN-22` (worktree `~/wt27/KRN-22`) |
 | Priority | tier 2 of 4 |
@@ -65,4 +65,4 @@ build has to prove itself.
 - Anything but the active boot entry's attribute bits and the CRCs would have to change.
 
 ## Result log
-
+- 2026-12-28 10:52 KRN-22/antigravity [r27-ins03-1 (5F3F5777)]: Paused before Step 4 (awaiting owner approval for first on-device GPT write). Read learnings: boot L1-L3, ios16/boot L1-L3, apfs, kernel, tooling. Step 1 (verified on Pixel 5, r27-ins03-1): fastboot --set-active=a resets retry=3; RAM boot decrements 3->2 (T1), TWRP RAM boot 2->1, and normal flashed slot boot via namictl reboot decrements 2->1 (T2 + FDT /chosen/bootargs) without hitting 0. Step 2 (verified read-only via TWRP dd): boot_a (sda6) & boot_b (sda7) are on UFS LUN 0 (4096 B sectors, 31211520 blks, 32x128 B entries); pri/bak headers & entry tables match (pri_crc=0xfb3e5a41, bak_crc=0x09210c45, ent_crc=0xbe1d018c) with Qualcomm ABL quirk bak_hdr.ent_lba=2 while physical backup entries sit at LBA 31211518; boot_a=0x000f000000000000 & boot_b=0x00c2000000000000 match fastboot bit-for-bit. Step 3 (host-only, commit task/KRN-22 90e59521): added OFF-by-default GPT slot-mark path (nami.storage.slot_mark=0 default, slot_info RD, slot_mark_now 2=dry-run/1=write gated on slot_mark=1) via ABI v2 nami_blkdev_ops.write_gpt_block without loosening nami_blkdev_check_write or ufs_write_blocks_locked; backup-first one-copy-at-a-time with flush+read-back verify; host tests PASS including power-cut after every write, real Pixel 5 GPT dump in-memory verify, QcomSoC.kext standalone build (1.9s), check-nami-abi, layer-audit, kext-sync, xnu-diff-audit. Steps 5-6 prep: FDT /chosen/bootargs androidboot.bootreason distinguishes RAM vs slot boot; TWRP has live bootctl + boot@1.1 HAL; added fastboot --set-active=<slot> in installer/device.py + pytest (29 passed). Left Pixel 5 awake on r27-ins03-1 with zero GPT writes and no temp overrides.

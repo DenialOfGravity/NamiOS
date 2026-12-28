@@ -13,6 +13,9 @@ struct sde_state {
 
 extern struct sde_state sde;
 
+/* Return 1 if MDSS_HW_VERSION (`hw`) is a supported DPU major (5.x or 6.x), 0 otherwise. */
+int sde_hw_supported(uint32_t hw);
+
 /* Probe Qualcomm MDSS/SDE at `mdp_base` (from FDT). Returns 0 if active pipe found, -1 otherwise. */
 int sde_probe(uintptr_t mdp_base);
 void sde_sample(const char *what, int n, unsigned ms);

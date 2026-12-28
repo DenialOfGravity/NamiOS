@@ -3125,8 +3125,10 @@ ios_mode_bayer(const struct tab_mode *m)
 static inline bool
 ios_want_ife_for_mode(uint32_t mode_n, const struct tab_mode *m)
 {
+	/* Single-IFE0 line buffer max is <= 3400 px; wider modes (e.g. 4032x3024, 4656x3496) stay RAW10. */
 	return ios_fmt_want == NAMI_CAM_FMT_NV12 &&
 	    mode_n < 32u && ((ios_fmt_modes & (1u << mode_n)) != 0) &&
+	    m->width <= 3400u &&
 	    (m->width & 1u) == 0 && (m->height & 1u) == 0;
 }
 static uint64_t ring_pa, ring_bytes, place_bytes;

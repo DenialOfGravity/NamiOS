@@ -309,12 +309,9 @@ ife_lookup_hw(uint32_t hw_ver)
 /* ---- Runtime sysctls ---- */
 /* No on/off switch here: nami.cam.ife (core/nami_flags.c) tells the camera library to ask for NV12, and asking is the switch */
 static int nami_ife_dbg = 0;
-static int nami_ife_flags = 0;
 
 SYSCTL_INT(_nami_cam, OID_AUTO, ife_dbg, CTLFLAG_RW | CTLFLAG_LOCKED, &nami_ife_dbg, 0,
-    "SYS-04: verbose IFE0 pixel path log");
-SYSCTL_INT(_nami_cam, OID_AUTO, ife_flags, CTLFLAG_RW | CTLFLAG_LOCKED, &nami_ife_flags, 0,
-    "SYS-40: IFE0 bring-up diagnostic flags");
+    "SYS-40: verbose IFE0 pixel path log");
 
 /* ---- Local MMIO helpers ---- */
 static inline uint32_t
@@ -697,11 +694,9 @@ ife0_write_bls(uint32_t black10)
 	uint32_t scale = (uint32_t)(((uint64_t)16384u * 2048u + (denom / 2u)) / denom);
 	if (scale > 0xffffu) scale = 0xffffu;
 
-	uint32_t global_off = (nami_ife_flags & 0x40) ? 0u : b14;
-	uint32_t ch_off = (nami_ife_flags & 0xc0) ? b14 : 0u;
-	iwr(ife.ife0, IFE_BLS_BASE + 0x0, (global_off & 0x3fffu) | ((scale & 0x1ffffu) << 15));
-	iwr(ife.ife0, IFE_BLS_BASE + 0x4, (ch_off & 0x3fffu) | ((ch_off & 0x3fffu) << 16));
-	iwr(ife.ife0, IFE_BLS_BASE + 0x8, (ch_off & 0x3fffu) | ((ch_off & 0x3fffu) << 16));
+	iwr(ife.ife0, IFE_BLS_BASE + 0x0, (b14 & 0x3fffu) | ((scale & 0x1ffffu) << 15));
+	iwr(ife.ife0, IFE_BLS_BASE + 0x4, 0);
+	iwr(ife.ife0, IFE_BLS_BASE + 0x8, 0);
 }
 
 static void
@@ -990,7 +985,7 @@ ife0_apply_dirty_params(struct nami_ife_params *p)
 		p->gamma_dirty = false;
 	}
 	if (p->lsc_dirty) {
-		if (p->lsc_valid && !(nami_ife_flags & 0x200)) {
+		if (p->lsc_valid) {
 			ife0_write_lsc(p->lsc);
 			if (!ife.lsc_on) {
 				ife.lsc_on = true;
@@ -1134,8 +1129,8 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_DEMUX_BASE + 0x08u, 0x04000400u);
 	iwr(f, IFE_DEMUX_BASE + 0x0cu, 0x04000400u);
 	iwr(f, IFE_DEMUX_BASE + 0x10u, 0x04000400u);
-	iwr(f, IFE_DEMUX_BASE + 0x14u, (nami_ife_flags & 0x100) ? 0xacu : 0xc9u);
-	iwr(f, IFE_DEMUX_BASE + 0x18u, (nami_ife_flags & 0x100) ? 0xc9u : 0xacu);
+	iwr(f, IFE_DEMUX_BASE + 0x14u, 0xc9u);
+	iwr(f, IFE_DEMUX_BASE + 0x18u, 0xacu);
 
 	/* Apply WB, CCM, Gamma, LSC (marks all dirty on first start) */
 	if (params) {
@@ -1150,15 +1145,10 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 		ife0_apply_dirty_params(&defp);
 	}
 
-	/* Enable active pixel pipeline blocks (flags bits 2..5,9 allow bypassing individual stages for IQ bisect) */
-	uint32_t lens_en = LENS_EN_DEMUX |
-	    (ife.lsc_on ? LENS_EN_LSC : 0u) |
-	    ((nami_ife_flags & 0x10) ? 0u : LENS_EN_BLS) |
-	    ((nami_ife_flags & 0x20) ? 0u : LENS_EN_DEMOSAIC);
+	/* Enable active pixel pipeline blocks */
+	uint32_t lens_en = LENS_EN_DEMUX | (ife.lsc_on ? LENS_EN_LSC : 0u) | LENS_EN_BLS | LENS_EN_DEMOSAIC;
 	ife.lens_en = lens_en;
-	uint32_t color_en =
-	    ((nami_ife_flags & 0x08) ? 0u : COLOR_EN_CC) |
-	    ((nami_ife_flags & 0x04) ? 0u : COLOR_EN_GAMMA);
+	uint32_t color_en = COLOR_EN_CC | COLOR_EN_GAMMA;
 	uint32_t zoom_en = ZOOM_EN_CST | ZOOM_EN_MNDS_FULL_Y | ZOOM_EN_MNDS_FULL_C;
 	uint32_t rcc_en = RCC_EN_ROUND | RCC_EN_CLAMP;
 	uint32_t wm_y = ife.hw->wm_full_y, wm_c = ife.hw->wm_full_c;
@@ -1170,13 +1160,13 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, ife.hw->full_c_rcc_en, rcc_en);
 	iwr(f, IFE_FLUSH_HALT_CFG, 0xaaaa0001u);
 
-	/* Bus Ver2 setup: WM3/WM4 (or WM20/WM21 in disp probe) */
+	/* Bus Ver2 setup: WM3 (Y) + WM4 (CbCr) in composite group 0 */
 	iwr(f, BUS_PERF_CFG, 0x82u);
 	iwr(f, BUS_ADDR_SYNC_FRAME_HDR, 0);
 	iwr(f, BUS_CGC_OVD, 0xfffffu);
 	iwr(f, BUS_TEST_CTRL, 0);
 	uint32_t wm_mask = (1u << wm_y) | (1u << wm_c);
-	iwr(f, BUS_ADDR_SYNC_NO_SYNC, (nami_ife_flags & 0x20) ? (0xffffffu & ~wm_mask) : 0xffffffu);
+	iwr(f, BUS_ADDR_SYNC_NO_SYNC, 0xffffffu);
 	iwr(f, BUS_COMP_GROUP_0, wm_mask);
 	ife0_config_wm(wm_y, y_pa, width, height, stride, WM_PACKER_PLAIN8);
 	ife0_config_wm(wm_c, uv_pa, width, height / 2u, stride, WM_PACKER_PLAIN8);
@@ -1349,92 +1339,9 @@ nami_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 	if (!nami_ife_clocks_up(camcc)) {
 		return EIO;
 	}
-	if (nami_ife_flags & 0x80) {
-		/* Diagnostic mode 0x80: CSID0 RDI0 -> IFE0 WM0 (tests IFE0 AXI + SMMU + Bus Ver2 without pixel pipe) */
-		vm_offset_t c = ife.csid0, f = ife.ife0;
-		if (!csid0_reset()) {
-			nami_ife_clocks_down();
-			return EIO;
-		}
-		iwr(c, CSID_RX_CFG0, 3u | (0x3210u << 4));
-		iwr(c, CSID_RX_CFG1, (1u << 6) | 1u);
-		iwr(c, CSID_TPG_VC_CFG0, (1u << 10) | TPG_VC);
-		iwr(c, CSID_TPG_VC_CFG1, (0x3ffu << 12) | 0x740u);
-		iwr(c, CSID_TPG_LFSR_SEED, 0x12345678u);
-		iwr(c, CSID_TPG_DT0_CFG0, (w << 16) | h);
-		iwr(c, CSID_TPG_DT0_CFG1, RAW10_DT);
-		iwr(c, CSID_TPG_DT0_CFG2, (2u << 16) | 0x8u);
-		iwr(c, CSID_TPG_COLOR_BARS, 1u << 5);
-		iwr(c, CSID_TPG_COMMON_GEN, 0);
-		uint32_t rdi_cfg0 = (TPG_VC << 22) | (RAW10_DT << 16) | (0xfu << 12) | (1u << 2) | 3u;
-		iwr(c, 0x300u, rdi_cfg0);
-		iwr(c, 0x304u, 2u);
-		iwr(c, 0x30cu, 0u);
-		iwr(c, 0x310u, 1u);
-		iwr(c, 0x314u, 0u);
-		iwr(c, 0x318u, 1u);
-		iwr(c, 0x324u, 0u);
-		iwr(c, 0x328u, 1u);
-		iwr(c, 0x32cu, 0u);
-		iwr(c, 0x330u, 1u);
-		iwr(c, 0x308u, 0u);
-		iwr(c, 0x300u, rdi_cfg0 | (1u << 31));
-		iwr(c, 0x308u, 1u);
-		iwr(c, 0x044u, 0x7eu);
-
-		iwr(f, IFE_IRQ_MASK0, IFE_IRQ0_RESET_ACK);
-		iwr(f, IFE_GLOBAL_RESET, 0x3f9fu);
-		(void)iwait_bits(f, IFE_IRQ_STATUS0, IFE_IRQ0_RESET_ACK, IFE_IRQ0_RESET_ACK, 100000);
-		iwr(f, IFE_IRQ_CLEAR0, 0xffffffffu);
-		iwr(f, IFE_IRQ_CLEAR1, 0xffffffffu);
-		iwr(f, IFE_IRQ_GLOBAL_CLEAR, 1);
-		iwr(f, BUS_PERF_CFG, 0x82u);
-		iwr(f, BUS_ADDR_SYNC_FRAME_HDR, 0);
-		iwr(f, BUS_CGC_OVD, 0xfffffu);
-		iwr(f, BUS_TEST_CTRL, 0);
-		iwr(f, BUS_ADDR_SYNC_NO_SYNC, 0xffffffu);
-		iwr(f, WM_BURST_LIMIT(0), 0xfu);
-		iwr(f, WM_WIDTH(0), 0xff01u);
-		iwr(f, WM_HEIGHT(0), 0u);
-		iwr(f, WM_PACKER(0), 0u);
-		iwr(f, WM_STRIDE(0), 0xff01u);
-		iwr(f, WM_FRAMEDROP_PERIOD(0), 0u);
-		iwr(f, WM_FRAMEDROP_PATTERN(0), 1u);
-		iwr(f, WM_IRQ_SUB_PERIOD(0), 0u);
-		iwr(f, WM_IRQ_SUB_PATTERN(0), 1u);
-		iwr(f, BUS_IRQ_MASK1, 1u);
-		iwr(f, WM_IMAGE_ADDR(0), (uint32_t)frames_pa);
-		iwr(f, WM_FRAME_INC(0), 0u);
-		iwr(f, WM_CFG(0), 3u);
-		iwr(f, IFE_REG_UPDATE, 2u); /* RDI0 reg update */
-		iwr(c, CSID_TPG_CTRL, (4u << 20) | (0x80u << 8) | (3u << 4) | 7u);
-		for (unsigned ms = 0; ms < 300; ms++) {
-			if (ird(f, BUS_IRQ_STATUS1) & 1u) break;
-			IOSleep(1);
-		}
-		printf("NAMI IFE: RDI0_WM0 test: CSID rx %#x rdi0_irq %#x bytes %u/%u; IFE0 irq %#x %#x viol %#x; "
-		    "bus %#x %#x %#x comp %#x; WM0 %#x/%#x\n",
-		    ird(c, CSID_RX_IRQ_STATUS), ird(c, 0x040u), ird(c, 0x354u), ird(c, 0x358u),
-		    ird(f, IFE_IRQ_STATUS0), ird(f, IFE_IRQ_STATUS1), ird(f, IFE_VIOLATION_STATUS),
-		    ird(f, BUS_IRQ_STATUS0), ird(f, BUS_IRQ_STATUS1), ird(f, BUS_IRQ_STATUS2),
-		    ird(f, BUS_COMP_ERROR), ird(f, WM_STATUS0(0)), ird(f, WM_STATUS1(0)));
-		iwr(c, CSID_TPG_CTRL, 0);
-		iwr(f, WM_CFG(0), 0);
-		iwr(f, IFE_REG_UPDATE, 2u);
-		iwr(c, 0x308u, 2u);
-		iwr(c, 0x300u, 0);
-		nami_ife_clocks_down();
-		uint32_t chg = 0;
-		for (uint32_t i = 0; i < total_bytes / 4u; i++) {
-			if (m[i] != 0x5a5a5a5au) chg++;
-		}
-		printf("NAMI IFE: RDI0_WM0 mem changed=%u/%u words\n", chg, total_bytes / 4u);
-		return 0;
-	}
 	struct nami_ife_params p;
 	nami_ife_params_init(&p);
-	uint32_t tpg_black = (nami_ife_flags & 0x01) ? 64u : 0u;
-	if (!nami_ife_start(-1, 4, 0x3210, TPG_VC, w, h, 0, tpg_black,
+	if (!nami_ife_start(-1, 4, 0x3210, TPG_VC, w, h, 0, 0,
 	    (uint32_t)frames_pa, (uint32_t)(frames_pa + uv_off), stride, &p)) {
 		nami_ife_clocks_down();
 		return EIO;
@@ -1443,36 +1350,19 @@ nami_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 	iwr(ife.csid0, CSID_TPG_CTRL, (4u << 20) | (0x80u << 8) | (3u << 4) | 7u);
 	ife.tpg_on = true;
 
-	bool got_sof = false, got_done = false, requeued = false;
-	uint32_t wm_y = WM_FULL_Y;
-	uint32_t wm_c = WM_FULL_C;
+	bool got_sof = false, got_done = false;
 	for (unsigned ms = 0; ms < 500; ms++) {
 		uint32_t ev = nami_ife_poll_events();
 		if (ev & NAMI_IFE_EVT_SOF) {
 			got_sof = true;
-			if ((nami_ife_flags & 0x10) && !requeued) {
-				requeued = true;
-				iwr(ife.ife0, WM_IMAGE_ADDR(wm_y), (uint32_t)frames_pa);
-				iwr(ife.ife0, WM_IMAGE_ADDR(wm_c), (uint32_t)(frames_pa + uv_off));
-				iwr(ife.ife0, IFE_REG_UPDATE, IFE_RUP_CAMIF);
-			}
 		}
-		uint32_t b1 = ird(ife.ife0, BUS_IRQ_STATUS1);
-		if ((ev & NAMI_IFE_EVT_DONE) || (b1 & ((1u << wm_y) | (1u << wm_c)))) {
+		if (ev & NAMI_IFE_EVT_DONE) {
 			got_done = true;
 			break;
 		}
 		IOSleep(1);
 	}
 	nami_ife_show_paths("tpg");
-	if (nami_ife_flags & 0x300) {
-		vm_offset_t f = ife.ife0;
-		printf("NAMI IFE: extra: WM%u st=%#x/%#x addr0c=%#x addr10=%#x pkr=%#x; WM%u st=%#x/%#x addr0c=%#x addr10=%#x pkr=%#x\n",
-		    wm_y, ird(f, WM_STATUS0(wm_y)), ird(f, WM_STATUS1(wm_y)), ird(f, WM_BASE(wm_y) + 0xcu),
-		    ird(f, WM_BASE(wm_y) + 0x10u), ird(f, WM_PACKER(wm_y)),
-		    wm_c, ird(f, WM_STATUS0(wm_c)), ird(f, WM_STATUS1(wm_c)), ird(f, WM_BASE(wm_c) + 0xcu),
-		    ird(f, WM_BASE(wm_c) + 0x10u), ird(f, WM_PACKER(wm_c)));
-	}
 	nami_ife_stop();
 	nami_ife_clocks_down();
 
@@ -1492,7 +1382,7 @@ nami_ife_tpg_test(vm_offset_t camcc, uint64_t frames_pa, vm_offset_t frames_va)
 	if (got_done) {
 		const volatile uint8_t *yb = (const volatile uint8_t *)frames_va + 240u * stride;
 		const volatile uint8_t *uvb = (const volatile uint8_t *)(frames_va + uv_off) + 120u * stride;
-		printf("NAMI IFE: TPG bars(Y/Cb/Cr) blk=%u flags=%#x:", tpg_black, nami_ife_flags);
+		printf("NAMI IFE: TPG bars(Y/Cb/Cr):");
 		for (uint32_t b = 0; b < 8u; b++) {
 			uint32_t x = b * 80u + 40u;
 			printf(" [%u]=%u/%u/%u", b, yb[x], uvb[x], uvb[x + 1u]);

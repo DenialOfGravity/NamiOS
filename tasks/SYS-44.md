@@ -129,3 +129,4 @@ Keep `SYS-44` focused and cleanly verifiable by deferring larger new-subsystem b
 - `boot.img` v4 / `init_boot` packing reveals device-specific AVB or `vendor_boot` constraints that need a real v4 device DTB/image to confirm — keep host-verified v4 layout support and log the hardware-unverified caveat clearly.
 
 ## Result log
+- 2026-12-28 04:00 SYS-44/antigravity [r27-sys43-1 (1A315FFA)]: read learnings (sched L1, kernel L18-L26, build L10-L20, power L32-L34, tooling L88-L90) and audited all target files for SYS-44; starting Workstream 1 (dynamic board keys & relaxed ADT validation)

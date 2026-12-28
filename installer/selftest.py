@@ -29,6 +29,11 @@ def _helper(tmp: Path) -> str:
     native.run(["lzfse", str(tmp / "in"), str(tmp / "out")], "LZFSE")
     if (tmp / "out").read_bytes() != text:
         raise InstallerError("namitool decodes wrongly")
+    size, whole = len(text).to_bytes(3, "little"), (len(text) + 6).to_bytes(3, "little")
+    plain = b"ZBM\x09" + whole + size + text + b"\x06\0\0" + bytes(3)
+    with native.Decoder() as decoder:                   # the system image uses both; an old helper knows only LZFSE
+        if decoder("lzbitmap", plain, len(text)) != text:
+            raise InstallerError("namitool decodes LZBITMAP wrongly")
     return str(native.namitool())
 
 

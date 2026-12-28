@@ -116,3 +116,7 @@ Evidence: comparison of old and new trees, tasks/INS-06.md result log; apfs_fsw.
 ### L28 · 2026-12-28 16:52 · INS-04/claude · r27-sys54-2 (659C515A) · observed
 The TWRP/fastboot boot image of one kernel, shim and kext set still differs from build to build: tools/mkadt.py puts os.urandom(256) into /chosen random-seed. To compare what two versions of the installer or tools make, replace os.urandom with a constant first; then boot.img and the TWRP update-binary are byte-identical when nothing else changed.
 Evidence: INS-04: installer at 5a46fac6 against task/INS-04, redfin and bramble images, 287 different bytes with the seed, 0 without
+
+### L29 · 2026-12-28 20:24 · SYS-58/claude · r27-sys58-1 (E5AA49AD) · observed
+The NAMI base kernel is linked before the drop-in kexts, so a weak stub never yields to a real function across that line: a weak default in the kernel stays the callee of kernel code, and a weak stub in a kext is the callee of that kext's own code; between two kexts each also keeps its own copy. Monolithic builds hide all three. tools/nami-kext-link.py refuses a symbol defined by both a kext and the kernel, and weak-in-one/strong-in-another kexts (weak in both is allowed); released packs alpha1..alpha5 are exempted by exact kext name and version (RELEASED_COLLISIONS). A real C++ kext built by mk-nami-kext keeps inline and template copies local, so they cannot collide.
+Evidence: task/SYS-58 2a58a439; llvm-nm -m on release-v27.3-alpha5 kexts and nodrivers kernel 2ea05a60; tools/tests/test_nami_kext.py

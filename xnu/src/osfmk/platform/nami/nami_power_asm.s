@@ -37,7 +37,8 @@ LEXT(sweet_syssleep_psci_suspend)
 	ubfx		x9, x9, #16, #4
 	mov		x10, #4
 	lsl		x10, x10, x9
-	mov		x9, x3
+	sub		x12, x10, #1
+	bic		x9, x3, x12
 	add		x11, x3, #112
 0:
 	dc		cvac, x9

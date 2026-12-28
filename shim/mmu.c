@@ -117,6 +117,12 @@ int mmu_select_tcr_params(uint64_t mmfr0, uint64_t max_pa,
 		t0sz = 24U;	/* 40-bit VA (starts at L1) */
 		ips_enc = 2U;
 		pa_bits = 40U;
+	} else if (max_pa <= (1ULL << 42)) {
+		if (hw_bits < 42U)
+			return -3;
+		t0sz = 22U;	/* 42-bit VA (starts at L1) */
+		ips_enc = 3U;
+		pa_bits = 42U;
 	} else if (max_pa <= (1ULL << 44)) {
 		if (hw_bits < 44U)
 			return -3;

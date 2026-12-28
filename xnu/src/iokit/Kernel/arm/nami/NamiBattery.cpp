@@ -295,7 +295,7 @@ NamiBattery::readBackendHealth(void)
 		return;
 	}
 	fVendorSig = fHealth.vendor_sig;
-	if (fHealth.learned_cap_mah >= 2000u && fHealth.learned_cap_mah <= 4500u) {
+	if (fHealth.learned_cap_mah >= 2000u && fHealth.learned_cap_mah <= 15000u) {
 		fNominalCapMah = fLearnedCapMah = fHealth.learned_cap_mah;
 	}
 	if (fHealth.health_known) {

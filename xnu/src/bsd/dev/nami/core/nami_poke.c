@@ -98,7 +98,13 @@ nami_poke_register_p_cmd(const char *name, nami_poke_fn fn)
 }
 
 #define POKE_MAPS       32
-#define POKE_TICKS_S    19200000ULL     /* flame timer */
+
+static uint64_t
+poke_ticks_per_sec(void)
+{
+	uint64_t hz = (uint64_t)gPEClockFrequencyInfo.timebase_frequency_hz;
+	return hz != 0 ? hz : 24000000ULL;
+}
 
 static struct {
 	uint64_t page;
@@ -299,11 +305,12 @@ poke_line(const char *s, const char *end, unsigned lineno)
 	}
 	switch (op) {
 	case '@': {
-		if (!ha || a > UINT64_MAX / POKE_TICKS_S) {
+		uint64_t tps = poke_ticks_per_sec();
+		if (!ha || a > UINT64_MAX / tps) {
 			printf("POKE: line %u: bad @%llu\n", lineno, a);
 			break;
 		}
-		uint64_t target = a * POKE_TICKS_S;
+		uint64_t target = a * tps;
 		while (mach_absolute_time() < target) {
 			poke_sleep_ms(10);
 		}

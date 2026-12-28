@@ -44,6 +44,7 @@ FB_W, FB_H, FB_STRIDE = 1080, 2340, 1080 * 4
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
+DEFAULT_NON_QCOM_TIMEBASE = 24000000
 VTIMER_INTID = 19
 # QEMU virt (-M virt,gic-version=3 -cpu cortex-a76 -m 2048): RAM is 0x40000000..0xc0000000.
 # QEMU places DTB, shim Image, and initrd below 0x60000000; XNU takes 0x60000000..0xb0000000
@@ -432,7 +433,8 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'cpu-name', 'wlan-board-data',
     'boot-fish', 'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
-    'display-panel', 'tlmm-pin-tiles', 'geni-clk-override', 'ab-backend',
+    'display-panel', 'panel-width-mm', 'panel-height-mm',
+    'tlmm-pin-tiles', 'geni-clk-override', 'ab-backend',
 })
 
 
@@ -831,6 +833,10 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=N
     disp = device_data.get('display') or {}
     if disp.get('panel'):
         props.append(('display-panel', cstr(str(disp['panel']).strip())))
+    if disp.get('panel_width_mm'):
+        props.append(('panel-width-mm', u32(int(disp['panel_width_mm']))))
+    if disp.get('panel_height_mm'):
+        props.append(('panel-height-mm', u32(int(disp['panel_height_mm']))))
     if soc.get('tlmm_pin_tiles'):
         props.append(('tlmm-pin-tiles', cstr(str(soc['tlmm_pin_tiles']).strip())))
     if soc.get('geni_clk_override'):
@@ -1117,7 +1123,8 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     gic_ver = 3 if qemu else int(dev_tbl.get('gic_version', 3))
     gicr_stride = 0x20000 if qemu else int(dev_tbl.get('gicr_stride', 0x40000 if gic_ver >= 4 else 0x20000))
     gicd_size = GICD_SIZE if qemu else int(dev_tbl.get('gicd_size', GICD_SIZE))
-    timebase = QEMU_TIMEBASE if qemu else int(dev_tbl.get('timebase_hz', TIMEBASE))
+    default_timebase = TIMEBASE if is_qcom else DEFAULT_NON_QCOM_TIMEBASE
+    timebase = QEMU_TIMEBASE if qemu else int(dev_tbl.get('timebase_hz', default_timebase))
     seed = seed if seed is not None else os.urandom(256)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))

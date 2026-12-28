@@ -17,7 +17,13 @@
 extern vm_map_address_t phystokv(uint64_t pa);
 
 #define SHIMLOG_SIZE            0x10000ULL
-#define SHIMLOG_TICKS_MS        19200ULL
+
+static uint64_t
+shimlog_ticks_per_ms(void)
+{
+	uint64_t tpm = (uint64_t)gPEClockFrequencyInfo.dec_clock_rate_hz / 1000ULL;
+	return tpm != 0 ? tpm : 24000ULL;
+}
 
 struct shimlog {
 	char magic[8];                  /* "SWEETSHL" */
@@ -63,7 +69,8 @@ sysctl_sweet_shimlog_times SYSCTL_HANDLER_ARGS
 	const struct shimlog *h = shimlog_get();
 	char buf[64] = "";
 	if (h != NULL) {
-		snprintf(buf, sizeof(buf), "%llu %llu", h->t_enter / SHIMLOG_TICKS_MS, h->t_jump / SHIMLOG_TICKS_MS);
+		uint64_t tpm = shimlog_ticks_per_ms();
+		snprintf(buf, sizeof(buf), "%llu %llu", h->t_enter / tpm, h->t_jump / tpm);
 	}
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
@@ -78,9 +85,10 @@ shimlog_announce(void)
 		printf("SWEET SHIM: no log handed over (older shim)\n");
 		return;
 	}
+	uint64_t tpm = shimlog_ticks_per_ms();
 	printf("SWEET SHIM: entered at %llu ms, started XNU at %llu ms (%llu ms), log %u bytes (kern.sweet_shimlog)\n",
-	    h->t_enter / SHIMLOG_TICKS_MS, h->t_jump / SHIMLOG_TICKS_MS,
-	    (h->t_jump - h->t_enter) / SHIMLOG_TICKS_MS, h->len);
+	    h->t_enter / tpm, h->t_jump / tpm,
+	    (h->t_jump - h->t_enter) / tpm, h->len);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, shimlog_announce);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

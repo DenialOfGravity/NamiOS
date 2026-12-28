@@ -148,6 +148,18 @@ pe_identify_machine(boot_args * bootArgs)
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 	/*
+	 * Prefer hardware CNTFRQ_EL0 when non-zero (ARM64 Generic Timer ground truth)
+	 * so static ADT omissions/mismatches never put tb24 in the wrong scaling mode.
+	 * Fall back to ADT timebase-frequency / default 24 MHz only if CNTFRQ_EL0 == 0.
+	 */
+	{
+		uint64_t hw_cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");
+		if (hw_cntfrq != 0 && hw_cntfrq < 0x100000000ULL) {
+			gPEClockFrequencyInfo.timebase_frequency_hz = hw_cntfrq;
+			gPEClockFrequencyInfo.dec_clock_rate_hz = (uint32_t)hw_cntfrq;
+		}
+	}
+	/*
 	 * iOS 27 assumes an Apple 24 MHz timebase (125/3 ns/tick). Virtualize any
 	 * non-24 MHz ARM64 generic timer (19.2 MHz QTimer fast path, or arbitrary
 	 * CNTFRQ via fixed-point scaling) at 24 MHz (USER_TIMEBASE_NONE + EL0 trap

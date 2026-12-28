@@ -242,8 +242,8 @@ def collect_ssh(host: str, key: Path | None, ev: Evidence, runner: RunnerFn) -> 
     info = dict(kv.split("=", 1) for kv in ev.sysctls.get("nami.storage.info", "").split() if "=" in kv)
     if info.get("nblocks", "").isdigit() and info.get("bs", "").isdigit():
         skip = int(info["nblocks"]) * int(info["bs"]) // BLOCK - RING_BLOCKS
-        r = runner([*base, f"PATH=/var/local/bin:$PATH; dd if=/dev/rufsroot0 bs={BLOCK} skip={skip} "
-                           f"count={RING_BLOCKS} 2>/dev/null"], 120)
+        r = runner([*base, f"PATH=/var/local/bin:$PATH; dev=/dev/rnamiroot0; [ -e \"$dev\" ] || dev=/dev/rufsroot0; "
+                           f"dd if=\"$dev\" bs={BLOCK} skip={skip} count={RING_BLOCKS} 2>/dev/null"], 120)
         for lg in parse_tail(r.stdout or b"", "running NamiOS"):
             if lg.kind == "kernel":
                 lg.boot = "running"
@@ -410,14 +410,12 @@ class Boot:
 
 
 def _shim_times(shim: Log) -> tuple[float, float] | None:
-    """In the kernel's milliseconds: it always counts 19200 ticks for one (core/nami_shimlog.c)."""
+    """Shim enter/jump times in milliseconds since reset (raw shim milliseconds)."""
     enter = re.search(r"NamiOS shim v\S+ .*entered at (\d+) ms", shim.text)
     jump = re.search(r"loader: jump \S+ at (\d+) ms|--- saved \(jumping to xnu\) at (\d+) ms", shim.text)
     if not enter or not jump:
         return None
-    freq = re.search(r"\bcntfrq (\d+)", shim.text)
-    scale = int(freq.group(1)) / 19_200_000 if freq and int(freq.group(1)) else 1.0
-    return int(enter.group(1)) * scale, int(jump.group(1) or jump.group(2)) * scale
+    return float(enter.group(1)), float(jump.group(1) or jump.group(2))
 
 
 def same_boot(shim: Log, kernel: Log) -> bool:
@@ -425,13 +423,24 @@ def same_boot(shim: Log, kernel: Log) -> bool:
 
     shim_main records ticks_enter before scanning the uncached FDT for pl011/psci (~300 ms on a large DTB) and then
     prints `entered at`; loader_boot prints `loader: jump` right before saving the log and recording t_jump.
+    Post-SYS-57 kernels divide cntpct ticks by dec_clock_rate_hz / 1000 (matching shim ms 1:1); legacy kernels
+    divided by 19200 ticks/ms regardless of cntfrq, so we also accept that scaled match when cntfrq != 19.2 MHz.
     """
     if shim.boot and shim.boot == kernel.boot:
         return True
     said, ours = SHIM_TIMES.search(kernel.text), _shim_times(shim)
     if not (said and ours):
         return False
-    return -5 <= ours[0] - int(said.group(1)) <= 500 and -5 <= int(said.group(2)) - ours[1] <= 150
+    k_enter, k_jump = int(said.group(1)), int(said.group(2))
+    if -5 <= ours[0] - k_enter <= 500 and -5 <= k_jump - ours[1] <= 150:
+        return True
+    freq = re.search(r"\bcntfrq (\d+)", shim.text)
+    if freq and int(freq.group(1)) not in (0, 19_200_000):
+        scale = int(freq.group(1)) / 19_200_000
+        s_enter, s_jump = ours[0] * scale, ours[1] * scale
+        if -5 <= s_enter - k_enter <= 500 * max(1.0, scale) and -5 <= k_jump - s_jump <= 150 * max(1.0, scale):
+            return True
+    return False
 
 
 def join_crash(ring: list[str], crash: list[str]) -> list[str] | None:

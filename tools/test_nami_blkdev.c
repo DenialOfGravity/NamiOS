@@ -38,6 +38,7 @@ struct mock_disk {
 	uint32_t read_calls;
 	uint32_t write_calls;
 	uint32_t gpt_write_calls;
+	uint32_t misc_write_calls;
 	uint32_t flush_calls;
 	uint64_t last_write_lba;
 	uint32_t last_write_count;
@@ -125,6 +126,26 @@ mock_write_gpt_block(void *ctx, uint64_t lba, const void *buf, uint32_t len)
 	if (len != d->block_size || lba == 0 || lba >= d->total_blocks) {
 		return EPERM;
 	}
+	/*
+	 * Enforce the write_gpt_block ABI contract (matching ufs_blk_write_gpt_block):
+	 * parse Primary GPT header at LBA 1 and allow ONLY primary/backup GPT metadata
+	 * ([1, first_usable_lba - 1] or [last_usable_lba + 1, alt_lba]), refusing LBA 0
+	 * and every usable partition block (including `misc`).
+	 */
+	const uint8_t *hdr = d->data + 1u * d->block_size;
+	struct nami_gpt_header_info gpt;
+	if (nami_blkdev_parse_gpt_header(hdr, d->block_size, &gpt) != 0) {
+		return EPERM;
+	}
+	uint64_t alt_lba = 0;
+	memcpy(&alt_lba, hdr + 32u, sizeof(alt_lba));
+	bool in_pri = (gpt.first_usable_lba >= 3u && lba >= 1u && lba < gpt.first_usable_lba);
+	bool in_bak = (gpt.last_usable_lba >= gpt.first_usable_lba &&
+	    alt_lba > gpt.last_usable_lba &&
+	    lba > gpt.last_usable_lba && lba <= alt_lba);
+	if (!in_pri && !in_bak) {
+		return EPERM;
+	}
 	if (d->power_cut_armed &&
 	    d->gpt_write_calls >= d->power_cut_after_gpt_writes) {
 		return EIO;
@@ -138,13 +159,50 @@ mock_write_gpt_block(void *ctx, uint64_t lba, const void *buf, uint32_t len)
 	return 0;
 }
 
+static int
+mock_write_misc_block(void *ctx, uint64_t lba, const void *buf, uint32_t len)
+{
+	struct mock_disk *d = (struct mock_disk *)ctx;
+	if (len != d->block_size || lba == 0 || lba >= d->total_blocks) {
+		return EPERM;
+	}
+	/*
+	 * Enforce the write_misc_block ABI contract: independently locate "misc"
+	 * in Primary GPT and allow ONLY the single block holding the BCB at +2048.
+	 */
+	const uint8_t *hdr = d->data + 1u * d->block_size;
+	struct nami_gpt_header_info gpt;
+	if (nami_blkdev_parse_gpt_header(hdr, d->block_size, &gpt) != 0) {
+		return EPERM;
+	}
+	uint64_t ent_bytes = (uint64_t)gpt.nent * (uint64_t)gpt.esz;
+	uint64_t ent_blocks = (ent_bytes + d->block_size - 1u) / d->block_size;
+	if (gpt.entry_lba + ent_blocks > d->total_blocks) {
+		return EPERM;
+	}
+	uint64_t misc_first = 0, misc_nblocks = 0;
+	if (nami_blkdev_find_gpt_entry(d->data + gpt.entry_lba * d->block_size,
+	    gpt.nent, gpt.esz, "misc", &misc_first, &misc_nblocks) != 0) {
+		return EPERM;
+	}
+	uint64_t want_bcb_lba = misc_first + ((uint64_t)NAMI_BCB_OFFSET / d->block_size);
+	if (misc_nblocks * (uint64_t)d->block_size < (uint64_t)NAMI_BCB_OFFSET + NAMI_BCB_SIZE ||
+	    lba != want_bcb_lba) {
+		return EPERM;
+	}
+	d->misc_write_calls++;
+	memcpy(d->data + lba * d->block_size, buf, len);
+	return 0;
+}
+
 static const struct nami_blkdev_ops mock_ops = {
 	NAMI_OPS_INIT(NAMI_BLKDEV_OPS_ABI_VERSION, struct nami_blkdev_ops),
-	.name            = "mock",
-	.read_blocks     = mock_read_blocks,
-	.write_blocks    = mock_write_blocks,
-	.flush           = mock_flush,
-	.write_gpt_block = mock_write_gpt_block,
+	.name             = "mock",
+	.read_blocks      = mock_read_blocks,
+	.write_blocks     = mock_write_blocks,
+	.flush            = mock_flush,
+	.write_gpt_block  = mock_write_gpt_block,
+	.write_misc_block = mock_write_misc_block,
 };
 
 /* --------------------------------------------------------------------------
@@ -1228,29 +1286,42 @@ test_sys55_android_misc_bcb_for_bs(uint32_t bs)
 	assert(st.active_slot == 'a' && st.active_idx == 0u);
 	assert(st.slots[0].priority == 15u && st.slots[0].tries_remaining == 6u && !st.slots[0].successful_boot);
 	assert(st.slots[1].priority == 14u && st.slots[1].tries_remaining == 7u && st.slots[1].successful_boot);
-	assert(d.gpt_write_calls == 0 && d.write_calls == 0);
+	assert(d.gpt_write_calls == 0 && d.misc_write_calls == 0 && d.write_calls == 0);
+
+	/* 1b. SYS-57 ABI contract: write_gpt_block refuses usable/misc LBAs; write_misc_block refuses GPT & non-BCB LBAs. */
+	assert(mock_write_gpt_block(&d, 0u, scratch, bs) == EPERM);
+	assert(mock_write_gpt_block(&d, bcb_lba, scratch, bs) == EPERM);
+	assert(mock_write_gpt_block(&d, 60u, scratch, bs) == EPERM);
+	assert(mock_write_misc_block(&d, 0u, scratch, bs) == EPERM);
+	assert(mock_write_misc_block(&d, 1u, scratch, bs) == EPERM);
+	assert(mock_write_misc_block(&d, 2u, scratch, bs) == EPERM);
+	assert(mock_write_misc_block(&d, total_blocks - 1u, scratch, bs) == EPERM);
+	assert(mock_write_misc_block(&d, misc_last, scratch, bs) == EPERM);
+	assert(mock_write_misc_block(&d, 60u, scratch, bs) == EPERM);
+	assert(d.gpt_write_calls == 0 && d.misc_write_calls == 0);
 
 	/* 2. Dry-run computes new CRC32 and performs 0 writes. */
 	err = nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, true, &st, scratch, (size_t)bs * 3u);
 	assert(err == 0);
 	assert(st.dry_run && !st.wrote_bcb && !st.already_marked);
 	assert(st.new_crc32 != st.crc32);
-	assert(d.gpt_write_calls == 0 && d.write_calls == 0);
+	assert(d.gpt_write_calls == 0 && d.misc_write_calls == 0 && d.write_calls == 0);
 
-	/* 3. NULL write_gpt_block fails closed with ENOTSUP and 0 writes. */
+	/* 3. NULL write_misc_block fails closed with ENOTSUP and 0 writes (even when write_gpt_block is non-NULL!). */
 	{
 		struct nami_blkdev_ops ro_ops = mock_ops;
-		ro_ops.write_gpt_block = NULL;
+		ro_ops.write_misc_block = NULL;
+		assert(ro_ops.write_gpt_block != NULL);
 		err = nami_blkdev_mark_misc_slot_successful(&ro_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u);
 		assert(err == ENOTSUP);
-		assert(d.gpt_write_calls == 0 && d.write_calls == 0);
+		assert(d.gpt_write_calls == 0 && d.misc_write_calls == 0 && d.write_calls == 0);
 	}
 
-	/* 4. Live mark writes single misc BCB block, flushes, verifies read-back, preserves surrounding bytes. */
+	/* 4. Live mark writes single misc BCB block via write_misc_block (never write_gpt_block), flushes, verifies read-back. */
 	err = nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u);
 	assert(err == 0);
 	assert(st.wrote_bcb && !st.already_marked);
-	assert(d.gpt_write_calls == 1u && d.write_calls == 0u);
+	assert(d.misc_write_calls == 1u && d.gpt_write_calls == 0u && d.write_calls == 0u);
 	assert(d.flush_calls >= 1u);
 	if (bcb_off > 0) {
 		assert(d.data[bcb_lba * bs] == 0x5au);
@@ -1264,10 +1335,10 @@ test_sys55_android_misc_bcb_for_bs(uint32_t bs)
 	assert(st.slots[1].priority == 14u && st.slots[1].tries_remaining == 7u && st.slots[1].successful_boot);
 
 	/* 6. Idempotent re-mark does 0 writes. */
-	uint32_t prev_writes = d.gpt_write_calls;
+	uint32_t prev_writes = d.misc_write_calls;
 	err = nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u);
 	assert(err == 0 && st.already_marked && !st.wrote_bcb);
-	assert(d.gpt_write_calls == prev_writes);
+	assert(d.misc_write_calls == prev_writes && d.gpt_write_calls == 0u);
 
 	/* 7. Slot _b active mark works cleanly. */
 	build_bcb(bcb_ptr, "_b", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u,
@@ -1279,7 +1350,7 @@ test_sys55_android_misc_bcb_for_bs(uint32_t bs)
 	assert(err == 0 && st.slots[1].successful_boot && st.slots[1].priority == 15u);
 
 	/* 8. Negative safety checks: ZERO writes on CRC mismatch, magic mismatch, bad version, unbootable, verity_corrupted. */
-	prev_writes = d.gpt_write_calls;
+	prev_writes = d.misc_write_calls;
 
 	build_bcb(bcb_ptr, "_a", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u, 15u, 6u, false, false, 14u, 7u, true, false, true);
 	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENXIO);
@@ -1299,12 +1370,12 @@ test_sys55_android_misc_bcb_for_bs(uint32_t bs)
 	build_bcb(bcb_ptr, "bad", NAMI_BCB_MAGIC, NAMI_BCB_VERSION, 2u, 15u, 6u, false, false, 14u, 7u, true, false, false);
 	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENOENT);
 
-	assert(d.gpt_write_calls == prev_writes);
+	assert(d.misc_write_calls == prev_writes && d.gpt_write_calls == 0u);
 
 	/* 9. Missing "misc" partition returns ENOENT and performs 0 writes. */
 	build_misc_gpt_disk(&d, false, misc_first, misc_last);
 	assert(nami_blkdev_mark_misc_slot_successful(&mock_ops, &d, &info, false, &st, scratch, (size_t)bs * 3u) == ENOENT);
-	assert(d.gpt_write_calls == prev_writes);
+	assert(d.misc_write_calls == prev_writes && d.gpt_write_calls == 0u);
 
 	free(scratch);
 	free(d.data);

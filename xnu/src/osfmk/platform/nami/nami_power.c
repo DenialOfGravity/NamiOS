@@ -112,7 +112,7 @@ extern volatile uint64_t sweet_sleep_on_ac_end;         /* PWR-20: core/nami_cpu
 #include "nami_sleep.h"
 
 /* Saved callee-saved registers + SP + TPIDR_EL1 for PSCI resume in sweet_power_asm.s */
-uint64_t sweet_syssleep_ctx[16] __attribute__((aligned(64)));
+uint64_t sweet_syssleep_ctx[16] __attribute__((aligned(128)));
 static uint8_t sweet_syssleep_tramp_stack[2048] __attribute__((aligned(64)));
 
 static volatile int sweet_idle_on;
@@ -641,7 +641,7 @@ sweet_power_probe_fdt(void)
 	 * (bit 1 == 0: powerdown bit 16, AffinityLevel [25:24]).
 	 */
 	int64_t psci_susp_feat = sweet_psci(0x8400000AULL, 0xC4000001ULL, 0, 0);
-	bool psci_ext_stateid = (psci_susp_feat < 0) || ((psci_susp_feat & 2LL) != 0);
+	bool psci_ext_stateid = (psci_susp_feat >= 0) && ((psci_susp_feat & 2LL) != 0);
 	nami_fdt_node_t idle_root = nami_fdt_find_path("/cpus/idle-states");
 	if (idle_root != NAMI_FDT_NODE_INVALID) {
 		for (nami_fdt_node_t st = nami_fdt_first_child(idle_root);

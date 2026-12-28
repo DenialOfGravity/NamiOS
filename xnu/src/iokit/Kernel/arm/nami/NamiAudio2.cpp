@@ -1921,7 +1921,7 @@ SweetIOAudio2Init(void)
 	}
 	nanoseconds_to_absolutetime(1000000000ULL, &gTicksPerSec);
 	if (gTicksPerSec == 0) {
-		gTicksPerSec = 19200000ULL;
+		gTicksPerSec = 24000000ULL;
 	}
 	gSA2Lock = IOLockAlloc();
 	if (!gSA2Lock) {

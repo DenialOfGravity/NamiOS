@@ -96,3 +96,7 @@ Evidence: main d7bcd086: undefined reference to hakios::metal::comp::cacheSealed
 ### L23 · 2026-12-28 10:52 · SYS-48/claude · r27-ins03-1 (5F3F5777) · observed
 The XNU headers a kernel build installs in work/xnu-sdk are not all redistributable, so the kext SDK takes only Kernel.framework from there: usr/include/TargetConditionals.h is copied from Apple's macOS SDK (xnu.sh step_xnu-sdk), and EXTERNAL_HEADERS/corecrypto is under Apple's Internal Use License. A kext needs neither: Kernel.framework, the top level of EXTERNAL_HEADERS and an own TargetConditionals.h compile C and IOKit C++ kexts byte-identically; only headers that include corecrypto (libkern/crypto/*, sys/cprotect.h) are lost.
 Evidence: SYS-48 537228d6: test_unpacked_sdk_builds_the_same_kext_on_its_own; per-header clang comparison of 1144 headers, 975 compile with both, 18 only with xnu-sdk
+
+### L24 · 2026-12-28 11:03 · SYS-48/claude · r27-ins03-1 (5F3F5777) · observed
+mk-release.py / pack-oss take NamiMetal.bundle and the phone tools from the builds that state/redfin.toml records as installed on the phone, not the newest ones, so a stale record silently ships old binaries. Before a release, compare NamiMetal's sha256 with the current metal-mesa build, or pass --pf27 a folder that holds only the wanted builds (then the packer falls back to the newest match in builds/{shim,hmetal-mesa,ios27-userland}).
+Evidence: v27.3-alpha3's NamiMetal a968245c = builds/metal-mesa/4703684602 (GPU-47), although GPU-51 and GPU-53 were merged; discover_local_oss_sources() in installer/oss_pack.py

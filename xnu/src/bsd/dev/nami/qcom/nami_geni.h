@@ -157,6 +157,9 @@ struct nami_geni_bus *nami_geni_spi_open_se(nami_pa_id_t se_id);
 unsigned nami_geni_spi_fifo_words(struct nami_geni_bus *bus);
 /* Half-duplex TX_ONLY or RX_ONLY transfer bounded by one FIFO fill. Mutex-protected. */
 int      nami_geni_spi_xfer(struct nami_geni_bus *bus, bool is_tx, uint8_t *buf, unsigned len);
+/* Half-duplex or full-duplex (TX+RX with CS held) SPI transfer. Mutex-protected (SYS-45). */
+int      nami_geni_spi_xfer_duplex(struct nami_geni_bus *bus, const uint8_t *tx, uint8_t *rx,
+             size_t len, uint32_t flags);
 
 /* ---- Lightweight SE helpers for interrupt-driven UART drivers ---- */
 struct nami_geni_se_info {

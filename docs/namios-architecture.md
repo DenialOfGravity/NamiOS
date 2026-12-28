@@ -68,8 +68,15 @@ and activated in-kernel with strict 16 KiB W^X page permissions (`core/nami_kext
   `QcomWCN399x.kext`, `QcomAudioADSP.kext`, `QcomModemIPA.kext`, `QcomCameraVenus.kext`.
 - **8 independently optional peripheral-IC kexts (`SYS-34`):** `NamiPanelS6E3HC2.kext` (0 peer imports), `NamiTouchSecTS.kext`,
   `NamiAmpCS35L41.kext`, `NamiHapticDRV2624.kext`, `NamiNFCST54J.kext`, `NamiFPC.kext`, `NamiPMICQcom.kext`, `NamiRT5514.kext`.
-- **Zero `qcom -> periph` direct calls:** every peripheral callback goes through a versioned `NAMI_ABI_HEADER` ops table
-  in `core/` so any peripheral IC kext can be swapped or omitted for another board without recompiling `qcom/`.
+- **Zero `qcom -> periph` direct calls (`SYS-34`) and vendor-neutral southbound buses (`SYS-45`):** northbound
+  peripheral callbacks go through versioned `NAMI_ABI_HEADER` ops tables in `core/`, and southbound I²C, SPI
+  (half-duplex + full-duplex `TX+RX`), single/multi-controller GPIO (+ IRQ attach/detach/mask), and named voltage
+  regulators go through [`core/nami_bus.h`](../xnu/src/bsd/dev/nami/core/nami_bus.h) (`nami_i2c_ops`, `nami_spi_ops`,
+  `nami_gpio_ops`, `nami_vreg_ops`) plus [`core/nami_pmic.h`](../xnu/src/bsd/dev/nami/core/nami_pmic.h). Peripheral IC
+  kexts (`NamiPanelS6E3HC2`, `NamiTouchSecTS`, `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiRT5514`)
+  carry **zero** `QcomSoC` dependency and work across Qualcomm, Exynos, Tensor, and MediaTek SoC kexts (`NamiFPC`'s
+  GPIO driver `nami_fpc.c` also has 0 `QcomSoC` bus imports; `NamiFPC` retains `QcomSoC` solely for `nami_fpcd.c`'s
+  Qualcomm QSEECOM TrustZone TA bridge).
 - **Agent & release commands:** `pa27 kexts --check-sync` (instant manifest sync check), `pa27 kexts [--only NAME]`
   (compile & prelink-verify kexts from the current worktree), `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (bundle into a RAM-boot
   image), and `python3 tools/mk-release.py --out DIR --tag TAG --build-kexts` (reproducible zero-proprietary GitHub Release pack).

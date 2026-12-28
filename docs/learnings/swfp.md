@@ -46,3 +46,7 @@ Evidence: SYS-64 commit c2574b38: test_sys64_ta.py (7/7 including host-compiled 
 ### L11 · 2026-12-29 00:45 · SYS-64/antigravity · r27-sys64-1 (11506D06) · observed
 Omitting NamiFPC.kext from a prelinked kext image leaves QcomSoC, display, GPU, Wi-Fi and SpringBoard unaffected: sweettouchid=1 logs fpc=0x3:FAILED(19) (ENODEV) and continues, nami.input.{qsee_state,fpc_state} are absent, and NamiMesa answers honest offline (bridge_clients=0, timeouts=0) with zero hangs or panics.
 Evidence: SYS-64 phone boot r27-sys64-1-nofpc (17/17 kexts, 7 scanout slots, SpringBoard PID 29, Wi-Fi en0 active, 6350 klog lines, panic 0, CRASH 0)
+
+### L12 · 2026-12-29 00:57 · SYS-64/claude · r27-sys64-2 (11506D06) · observed
+nami_ta_send() returns errnos, so a driver's own result codes must not reuse small positive numbers: a failed TEE call is EIO (5). fpc_sensor_cmd() in periph/nami_fpcd.c returns FPC_R_TA_STATUS (-1) for 'the TA ran and answered nonzero', which the capture loop accepts for the finger-up/down commands 1, 3 and 4. When that code was also 5, a failed cmd 4 left st4 = 0 and fpc_capture_hal() returned FPC_HAL_GOOD.
+Evidence: tools/tests/test_sys64_capture_errors.py fails on 4d842f02 (fail1/3/4) and passes on bd80558d

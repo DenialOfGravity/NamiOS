@@ -57,6 +57,9 @@ Each step can merge on its own.
    full-size table filled with zeros, so readers only test for NULL. Keep rejecting a longer table or another version.
 2. **Stop new links.** Extend `layer-audit.py` and `build-device-kexts.py --check-sync`: fail on a dependency loop, and on any
    direct link between kexts that does not point to `QcomSoC`. List today's links as exceptions; the list may only shrink.
+   Also compare what each built kext really imports from other kexts with its `depends` in `kext.toml`: fail on an import that is
+   not declared, and on a declared dependency that nothing uses. Take the imports from the `.kext` files, so that it also
+   works for third-party kexts. By hand, alpha5 had no undeclared ones.
 3. **Modem, Audio, Wi-Fi/BT.** Move the shared messaging down into `QcomSoC`: QRTR send and lookup (`redwood_qrtr_*` in
    `nami_adsp.c`, `sbb_qrtr_send`, `sbb_srv_lookup` and `sbb_register_wlan_qrtr` in `nami_bb.c`), IPCC (`sweet_ipcc_*`,
    `nami_bb.c`), the shared-memory and mailbox locks, and `sweet_qmp_send` (`nami_mpss.c`). There are two QRTR send paths:
@@ -75,7 +78,8 @@ Each step can merge on its own.
 
 ## Done when
 
-- Host: the audit finds no loop and no direct link except to `QcomSoC`, and the exception list is empty. The pack links with
+- Host: the audit finds no loop and no direct link except to `QcomSoC`, and the exception list is empty. Tests show that
+  an undeclared import and an unused `depends` entry are both refused. The pack links with
   any one of Display, Adreno, Modem, Audio or Wi-Fi/BT left out. Table tests cover shorter, equal and longer tables.
 - verified (userland) on a Pixel 5: screen, touch, Wi-Fi, Bluetooth, mobile data, sound and fingerprint unlock work as before.
 - Display/GPU frame times are no worse than before, outside the run-to-run noise.

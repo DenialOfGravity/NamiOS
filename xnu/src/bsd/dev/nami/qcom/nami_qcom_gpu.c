@@ -4855,8 +4855,8 @@ static const struct nami_gpu_pm_ops sweet_gpu_pm_ops = {
 static void
 sweet_gpu_startup(void)
 {
+	nami_gpu_pm_register(&sweet_gpu_pm_ops);        /* pool_free first: registering pool_alloc wakes its waiters */
 	nami_gpu_surface_register(&sweet_gpu_surf_ops);
-	nami_gpu_pm_register(&sweet_gpu_pm_ops);
 	nami_gpu_scanout_register(&sweet_gpu_scanout_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_p_cmd("gpuirq", sweet_gpu_irq_cmd);

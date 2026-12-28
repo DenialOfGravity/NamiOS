@@ -114,7 +114,7 @@ static uint64_t sweet_mdp_window_pa;
 static void sweet_mmio_enter(const char *what, uint64_t pa) { (void)pa; if (!strcmp(what, "mdp_rd")) reads++; else writes++; }
 #define sweet_mmio_exit() ((void)0)
 static bool sweet_flip_on_dma;
-static IOLock *sweet_flip_lock;
+static IOLock *sweet_flip_lock_get(void) { return IOLockAlloc(); }
 struct nami_display_gpu_ops { bool (*flip)(uint64_t, uint64_t); int (*flip_state)(void); };
 static struct nami_display_gpu_ops sweet_fb_gpu_ops;
 static const struct nami_display_gpu_ops *display_gpu;

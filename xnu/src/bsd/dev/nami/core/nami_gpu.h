@@ -39,6 +39,13 @@ extern const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 int nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops);
 
 /*
+ * For a caller that found no pool yet (nami_gpu_pool_alloc: ENODEV, which is not out of memory). fn(ctx) runs once,
+ * in thread context with no lock held: at once when a pool is there, else from the registration of the driver that
+ * brings it. Never, without such a driver. Asking again with the same fn and ctx adds nothing. 0 or ENOSPC.
+ */
+int nami_gpu_pool_on_ready(void (*fn)(void *), void *ctx);
+
+/*
  * GPU imports of an IOSurface whose purgeable backing is emptied and refilled (GPU-23, GPU-43; SYS-58).
  * A table of its own since SYS-58, when a new member in nami_gpu_surface_ops would have had every released GPU
  * kext's table refused (tables may grow since SYS-62).

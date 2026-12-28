@@ -2127,6 +2127,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
 extern "C" uint32_t sweet_mdp_layers;
 
 static bool sweet_hw_corners_enable_boot(AppleCLCD *fb);
+static void sweet_hw_corners_pool_ready(void *fb);
 
 /* SYS-26: Qualcomm SDE/DPU backend ops registered with core/nami_display.c when MDSS is present. */
 static int
@@ -2641,7 +2642,10 @@ AppleCLCD::start(IOService *provider)
 			uint32_t sc = 0;
 			PE_parse_boot_argn("sweetcorners", &sc, sizeof(sc));
 			if (sc != 0) {
-				(void)sweet_hw_corners_enable_boot(this);
+				if (!sweet_hw_corners_enable_boot(this)) {
+					/* the strips live in the GPU pool: once more when its driver is there */
+					(void)nami_gpu_pool_on_ready(sweet_hw_corners_pool_ready, this);
+				}
 			}
 			uint32_t sd = 2;
 			if (PE_parse_boot_argn("sweetdither", &sd, sizeof(sd)) && sd <= 2) {
@@ -5026,17 +5030,33 @@ sweet_mdp_wr(uint32_t off, uint32_t v)
 	sweet_mmio_exit();
 }
 
-/* Page-flip state shared with the GPU driver's flips; sweet_flip_lock is made with the table's registration. */
+/* Page-flip state shared with the GPU driver's flips, under sweet_flip_lock. */
 static IOLock *sweet_flip_lock;
 static bool sweet_flip_held;            /* 0948: the poke p mdp test/scale owns VIG0/VIG1 */
 static bool sweet_flip_on_dma;          /* DSP-07 A.1: the CTL0 panel fallback scans on DMA0 (VIG1 free) */
 static uint64_t sweet_flip_abs;         /* when the last flip was flushed, 0: nothing to wait for */
 
+/* Made by whoever needs it first: AppleCLCD::start runs beside the startup entry that registers the table. */
+static IOLock *
+sweet_flip_lock_get(void)
+{
+	IOLock *lock = __atomic_load_n(&sweet_flip_lock, __ATOMIC_ACQUIRE);
+	if (lock == NULL) {
+		lock = IOLockAlloc();
+		if (lock != NULL && !OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&sweet_flip_lock)) {
+			IOLockFree(lock);
+		}
+		lock = __atomic_load_n(&sweet_flip_lock, __ATOMIC_ACQUIRE);
+	}
+	return lock;
+}
+
 static void
 sweet_flip_take(void)
 {
-	if (sweet_flip_lock != NULL) {
-		IOLockLock(sweet_flip_lock);
+	IOLock *lock = sweet_flip_lock_get();
+	if (lock != NULL) {
+		IOLockLock(lock);
 	}
 }
 
@@ -8302,7 +8322,11 @@ sweet_hw_corners_build(AppleCLCD *fb, uint32_t fw, uint32_t fh)
 			return false;
 		}
 		uint64_t pa = 0;
-		if (nami_gpu_pool_alloc(SWEET_HW_CORNERS_CAP, &pa) != 0 || pa < 0x80000000ULL ||
+		int rc = nami_gpu_pool_alloc(SWEET_HW_CORNERS_CAP, &pa);
+		if (rc == ENODEV) {
+			return false;           /* no GPU driver yet: not a failure */
+		}
+		if (rc != 0 || pa < 0x80000000ULL ||
 		    pa + SWEET_HW_CORNERS_CAP > 0x100000000ULL) {
 			sweet_hw_corners.failed = true;
 			IOLog("SWEET SCANOUT: hw-corners pool alloc failed (pa %#llx)\n", pa);
@@ -8642,6 +8666,12 @@ sweet_hw_corners_enable_boot(AppleCLCD *fb)
 	}
 	sweet_scan.corners = true;
 	return true;
+}
+
+static void
+sweet_hw_corners_pool_ready(void *fb)
+{
+	(void)sweet_hw_corners_enable_boot((AppleCLCD *)fb);
 }
 
 /*
@@ -13776,8 +13806,7 @@ static void
 sweet_fb_register_hooks(void)
 {
 	nami_display_register(&sweet_fb_display_ops);
-	sweet_flip_lock = IOLockAlloc();
-	if (nami_qcom_chip_is_sm7250() && sweet_flip_lock != NULL && sweet_mdp_reg(0) != NULL) {
+	if (nami_qcom_chip_is_sm7250() && sweet_flip_lock_get() != NULL && sweet_mdp_reg(0) != NULL) {
 		sweet_fb_gpu_ops.flip       = sweet_fb_flip;
 		sweet_fb_gpu_ops.flip_state = sweet_fb_flip_state;
 	}

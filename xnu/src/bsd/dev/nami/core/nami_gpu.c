@@ -27,6 +27,16 @@ nami_gpu_scanout_register(const struct nami_gpu_scanout_ops *ops)
 	return 0;
 }
 
+#define NAMI_GPU_POOL_WAITERS 4
+struct nami_gpu_pool_waiter {
+	void (*fn)(void *);
+	void *ctx;
+};
+static struct nami_gpu_pool_waiter nami_gpu_pool_waiters[NAMI_GPU_POOL_WAITERS];
+/* orders a waiter's arrival against the provider's: whichever comes second calls */
+static LCK_GRP_DECLARE(nami_gpu_pool_lck_grp, "nami_gpu_pool");
+static LCK_MTX_DECLARE(nami_gpu_pool_lck, &nami_gpu_pool_lck_grp);
+
 int
 nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
 {
@@ -34,8 +44,46 @@ nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
 	if (ops == NULL) {
 		return EINVAL;
 	}
+	struct nami_gpu_pool_waiter run[NAMI_GPU_POOL_WAITERS] = {};
+	lck_mtx_lock(&nami_gpu_pool_lck);
 	__atomic_store_n(&nami_gpu_surf_ops_ptr, ops, __ATOMIC_RELEASE);
+	if (ops->pool_alloc != NULL) {
+		for (unsigned i = 0; i < NAMI_GPU_POOL_WAITERS; i++) {
+			run[i] = nami_gpu_pool_waiters[i];
+			nami_gpu_pool_waiters[i].fn = NULL;
+		}
+	}
+	lck_mtx_unlock(&nami_gpu_pool_lck);
+	for (unsigned i = 0; i < NAMI_GPU_POOL_WAITERS; i++) {
+		if (run[i].fn != NULL) {
+			run[i].fn(run[i].ctx);
+		}
+	}
 	return 0;
+}
+
+int
+nami_gpu_pool_on_ready(void (*fn)(void *), void *ctx)
+{
+	int rc = ENOSPC;
+	lck_mtx_lock(&nami_gpu_pool_lck);
+	const struct nami_gpu_surface_ops *ops = __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+	if (ops != NULL && ops->pool_alloc != NULL) {
+		lck_mtx_unlock(&nami_gpu_pool_lck);
+		fn(ctx);
+		return 0;
+	}
+	for (unsigned i = 0; i < NAMI_GPU_POOL_WAITERS; i++) {
+		struct nami_gpu_pool_waiter *w = &nami_gpu_pool_waiters[i];
+		if (w->fn == NULL || (w->fn == fn && w->ctx == ctx)) {
+			w->fn = fn;
+			w->ctx = ctx;
+			rc = 0;
+			break;
+		}
+	}
+	lck_mtx_unlock(&nami_gpu_pool_lck);
+	return rc;
 }
 
 int

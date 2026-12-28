@@ -400,3 +400,7 @@ Evidence: 2026-12-28: df / 429G to 339G used, df /mnt/c unchanged at 13G; ext4.v
 ### L98 · 2026-12-28 15:05 · INS-06/claude · r27-sys54-2 (659C515A) · observed
 pa27 flash-boot and to-fastboot reach fastboot only from running iOS (USB network or Wi-Fi): with the phone in TWRP they stop with 'no USB and no answer on Wi-Fi'. flash-boot consumes the one-time approval before that step, so the failed try also uses the approval up. From TWRP run pa27 adb-to-fastboot first, wait for fastboot in pa27 status, then flash-boot.
 Evidence: 2026-12-28 14:59 flash-boot r27-sys54-2 from TWRP: rc 1, nothing written; after adb-to-fastboot and a new approval record it flashed at 15:02; phone-agent.sh flash-boot) use-approval precedes to_fastboot_any
+
+### L99 · 2026-12-28 17:29 · INS-07/claude · r27-sys54-2 (659C515A) · observed
+Windows opens an Explorer window behind the others when a background program (the installer's local web server, a console child) calls os.startfile/ShellExecute: the foreground lock lets only the process that got the last input hand over the foreground. An empty SendInput (one zeroed INPUT_MOUSE, 40 bytes on x64) counts as input for the caller; AllowSetForegroundWindow(-1) right after it then lets Explorer come to the front. Checking the foreground window once, seconds later, misleads on a PC in use: sample it from the moment of the call
+Evidence: INS-07 a54cfbc0 installer/window.py show_folder; packaged exe, 6 of 6 opens had the new Explorer window as GetForegroundWindow within 0.5 s

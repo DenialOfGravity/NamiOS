@@ -522,14 +522,22 @@ class TestSYS55MultiSoC(unittest.TestCase):
 
     def test_sdk_exports_iokit_headers_clean(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sys55-sdk-") as td:
+            stub_sdk = Path(td) / "xnu-sdk"
+            out_sdk = Path(td) / "out-sdk"
+            kfw = stub_sdk / "System" / "Library" / "Frameworks" / "Kernel.framework" / "Versions" / "A"
+            for sub in ("Headers", "PrivateHeaders"):
+                (kfw / sub / "sys").mkdir(parents=True)
+                (kfw / sub / "sys" / "stub.h").write_text("#pragma once\n", encoding="utf-8")
+            env = {**os.environ, "XNU_SDK_DIR": str(stub_sdk)}
             r = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "tools" / "mk-nami-kext.py"), "--export-sdk", td],
+                [sys.executable, str(REPO_ROOT / "tools" / "mk-nami-kext.py"), "--export-sdk", str(out_sdk)],
                 capture_output=True,
                 text=True,
+                env=env,
                 check=False,
             )
             self.assertEqual(r.returncode, 0, f"export-sdk failed:\n{r.stdout}\n{r.stderr}")
-            iokit_dir = Path(td) / "include" / "nami" / "iokit"
+            iokit_dir = out_sdk / "include" / "nami" / "iokit"
             for hdr in ("NamiSurface.h", "NamiTrace.h", "SweetMotion.h"):
                 p = iokit_dir / hdr
                 self.assertTrue(p.is_file(), f"missing exported SDK header {p}")

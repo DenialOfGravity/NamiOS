@@ -88,3 +88,6 @@
 - [ ] Automated `--check-versions` / `--bump-versions` tooling exists, is wired into `tools/mk-release.py` and CI, is covered by unit tests, and is documented in `AGENTS.md`, `docs/building-and-releasing-kexts.md`, and `kexts/README.md`.
 - [ ] `nami-kext-sdk` exports KPI v2 headers (including `NamiSurface.h`, `NamiTrace.h`, `SweetMotion.h`), `kpi_abi_version = 2`, `--kext-toml` stamping, and version-bump tooling + README docs.
 - [ ] All audits and host tests pass, and Pixel 5 RAM-boot reaches `verified (userland)` with 18/18 KPI v2 `@2.0.0` kexts.
+
+## Result log
+- 2026-12-28 18:26 SYS-56/gemini-neon [r27-sys55-1 (2745FDFC)]: cdda1dec: implemented KPI ABI v2 cutover, kext 2.0.0 SemVer stamping/validation, tools/kext_version.py + mk-release.py gate, and SDK v2 --kext-toml; host tests (185 installer + 142 tools) & audits pass (host-only). Learnings read: build L14-L18/L20-L25, kernel L32, tooling L69, boot L8-L9. Next: build KPI v2 NAMI_NO_DRIVERS=1 + full XNU kernels, build 18/18 @2.0.0 kexts, re-run full tests & audits, and RAM-boot Pixel 5.

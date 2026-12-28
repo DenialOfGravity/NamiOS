@@ -65,6 +65,9 @@ This writes `devices/<codename>/` with four files: `device.toml`, `kexts.toml`, 
 the Snapdragon SDM845, SM7150, SM7250, SM8150, SM8250, SM8350, SM8450 and SM8550. Add `--vendor`, `--model`, `--header-version` or
 `--partition-size` where it guesses wrong. For any other chip, start from its output and fill in the rest by hand.
 
+Without a checkout, the installer does steps 1 and 2: *Phone model* → *Other* → *Not listed* → *Create from connected phone*. To use a pack
+from someone else, choose *Add device pack*. *Help* shows where your input files are; added packs are in `devices/` next to that folder.
+
 **Check these values yourself.** Mistakes here cause most early failures:
 
 | In `device.toml` | What to check |

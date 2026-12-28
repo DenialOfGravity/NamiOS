@@ -11,7 +11,7 @@
 <body>
 <header class="nav">
   <span class="brand"><img src="/assets/fish.svg" alt="" width="92" height="28">NamiOS Installer</span>
-  <nav aria-label="Main"><a href="#install">Install</a><a href="#kexts">Kexts</a><a href="#help">Help</a></nav>
+  <nav aria-label="Main"><a href="#install">Install</a><a href="#library">Library</a><a href="#kexts">Kexts</a><a href="#help">Help</a></nav>
 </header>
 
 <section class="sea" id="sea">
@@ -60,6 +60,17 @@
   </section>
 </div>
 
+<div id="page-library" hidden>
+  <section class="band slim" id="library-model"></section>
+  <section class="band tint" id="updates"></section>
+  <section class="band" id="library"></section>
+  <section class="band tint">
+    <h2>Community kexts</h2>
+    <p class="warn">Kexts run in the kernel with full access to the phone. Only install kexts from authors you trust.</p>
+    <div id="community"></div>
+  </section>
+</div>
+
 <div id="page-kexts" hidden>
   <section class="band slim" id="phone-bar"></section>
   <section class="band tint" id="trial" hidden></section>
@@ -71,12 +82,6 @@
     <p class="key"><span class="k-base">All phones</span><span class="k-soc">Snapdragon</span><span class="k-periph">Board components</span><span class="k-data">Chipset profile</span><span class="k-other">Other</span></p>
   </section>
   <section class="band tint" id="write"></section>
-  <section class="band" id="sources"></section>
-  <section class="band tint">
-    <h2>Community kexts</h2>
-    <p class="warn">Kexts run in the kernel with full access to the phone. Only install kexts from authors you trust.</p>
-    <div id="community"></div>
-  </section>
 </div>
 
 <div id="page-help" hidden>

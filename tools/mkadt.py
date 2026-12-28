@@ -649,8 +649,10 @@ def load_device_toml(repo_dir=None, codename=None, git_sha=None):
         if txt is not None:
             return tomllib.loads(txt)
     path = root_dir / rel
+    if not path.is_file() and os.environ.get('NAMI_DEVICES_DIR'):      # packs the installer's user added
+        path = Path(os.environ['NAMI_DEVICES_DIR']) / dev_name / 'device.toml'
     if not path.is_file():
-        raise FileNotFoundError(f'missing device pack: {path}')
+        raise FileNotFoundError(f'missing device pack: {root_dir / rel}')
     with path.open('rb') as f:
         return tomllib.load(f)
 

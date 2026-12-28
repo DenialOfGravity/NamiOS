@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable
 
 from . import InstallerError, REPO_ROOT
 from .bootimg import BootImage, _linker
-from .catalog import load_device_profile
+from .catalog import device_dir, list_device_profiles, load_device_profile
 from .phone import PhoneSystem
 
 LogFn = Callable[[str], None]
@@ -73,6 +73,10 @@ def read_kext(path: Path) -> KextFile:
     return _read(path, st.st_mtime_ns, st.st_size)
 
 
+def _number(version: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", version))
+
+
 def phone_key(serial: str) -> str:
     """Tells phones apart without keeping their serial numbers."""
     return hashlib.sha256(b"nami-phone " + serial.encode()).hexdigest()[:16]
@@ -113,16 +117,20 @@ class KextManager:
         for path in sorted((self.repo_root / "kexts").rglob("kext.toml")):
             k = tomllib.loads(path.read_text(encoding="utf-8"))["kext"]
             out[k["name"]] = {"description": k["description"], "kind": k["category"].split("/")[0],
-                              "category": k["category"], "feature": k.get("feature", ""), "depends": k.get("depends", [])}
+                              "category": k["category"], "feature": k.get("feature", ""), "depends": k.get("depends", []),
+                              "any": bool(k.get("generic")), "tested": k.get("verified_on", [])}
         return out
 
     def phones(self) -> dict[str, dict[str, Any]]:
         """For each phone NamiOS knows: the kexts it uses, and its chips that no kext drives yet."""
         out = {}
-        for path in sorted((self.repo_root / "devices").glob("*/kexts.toml")):
-            doc = tomllib.loads(path.read_text(encoding="utf-8"))
-            out[path.parent.name] = {"model": self.model(path.parent.name), "status": doc["pack"].get("status", ""),
-                                     "kexts": doc["pack"].get("kexts") or doc.get("kexts", []), "missing": doc.get("missing", [])}
+        packs = self.repo_root / "devices"
+        for code in list_device_profiles(packs):
+            path = device_dir(code, packs) / "kexts.toml"
+            doc = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            pack, prof = doc.get("pack", {}), load_device_profile(code, packs)
+            out[code] = {"model": prof.model, "chip": prof.soc_marketing or prof.soc, "status": pack.get("status", ""),
+                         "kexts": pack.get("kexts") or doc.get("kexts", []), "missing": doc.get("missing", [])}
         return out
 
     def files(self) -> list[KextFile]:
@@ -163,6 +171,48 @@ class KextManager:
         else:
             os.utime(dst)                               # the newest again
         return read_kext(dst)
+
+    def delete(self, ident: str) -> None:
+        """Remove a kext file from the library. Images that use it stay as they are."""
+        mine = [p for p in self.folder.rglob("*.kext") if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == ident] if self.folder.is_dir() else []
+        if not mine:
+            raise InstallerError("This kext is not in the library folder.")
+        for p in mine:
+            p.unlink()
+
+    def library(self, latest: dict[str, dict[str, Any]], builds: dict[str, dict[str, Any]], community: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Every kext on this computer, in the newest release, known to NamiOS or on the community list.
+
+        `latest`: name -> the newest release's kext; `builds`: which release a file is from (releases.kext_builds). Kexts of
+        two releases may have the same version, so a file is told by its content.
+        """
+        about, phones, files = self.about(), self.phones(), self.files()
+        by_others = {k["name"]: k for k in community}
+        out = []
+        for name in sorted({*about, *latest, *by_others, *(f.name for f in files)}, key=str.lower):
+            a, c, new = about.get(name, {}), by_others.get(name), latest.get(name)
+            if c:
+                new = {"version": c["version"], "abi": c["kpi_abi_version"], "size": c["download"]["size_bytes"], "sha256": c["download"]["sha256"]}
+            mine = [f for f in files if f.name == name]
+            if not mine:
+                state = "available" if new else "unavailable"
+            elif not new:
+                state = "local"
+            elif any(f.id == new["sha256"] for f in mine):
+                state = "current"
+            elif any(f.id in builds or _number(f.version) < _number(new["version"]) for f in mine):
+                state = "update"
+            else:
+                state = "local"                         # built here, or from somewhere else
+            wants = c["devices"] if c else [code for code, p in phones.items() if name in p["kexts"]]
+            out.append({
+                "name": name, "state": state, "latest": new, "description": c["description"] if c else a.get("description", ""),
+                "kind": (c or a).get("category", "").split("/")[0], "any": bool(a.get("any")) or "any" in wants, "phones": [w for w in wants if w != "any"],
+                "tested": c["tested_on"] if c else a.get("tested", []), "depends": a.get("depends"),
+                "community": c and {k: c[k] for k in ("author", "license", "source", "verification", "replaces")},
+                "files": [{**f.to_dict(), "tag": builds.get(f.id, {}).get("tag", ""), "removable": self.folder in f.path.parents} for f in mine],
+            })
+        return out
 
     # ---- boot images
 

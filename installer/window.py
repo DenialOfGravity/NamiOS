@@ -9,6 +9,8 @@ import sys
 import webbrowser
 from pathlib import Path
 
+from . import InstallerError
+
 _MAC = ("Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium")
 _LINUX = ("google-chrome-stable", "google-chrome", "microsoft-edge-stable", "microsoft-edge", "brave-browser", "chromium", "chromium-browser")
 _WINDOWS = (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe",
@@ -40,9 +42,28 @@ def open_window(url: str, data_dir: Path) -> None:
 
 
 def show_folder(folder: Path) -> None:
+    """Open a folder in the system's file manager."""
     folder.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-        os.startfile(folder)                            # type: ignore[attr-defined]
-    else:
-        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            # Windows opens what a background program starts behind the other windows. After (empty) input of its own a
+            # program may hand on the right to come to the front.
+            user32 = ctypes.windll.user32               # type: ignore[attr-defined]
+            size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+            user32.SendInput(1, ctypes.create_string_buffer(size), size)
+            user32.AllowSetForegroundWindow(-1)
+            os.startfile(folder)                        # type: ignore[attr-defined]
+            return
+        target, env = str(folder), dict(os.environ)
+        tool = "open" if sys.platform == "darwin" else "xdg-open"
+        if "WSL_DISTRO_NAME" in env and shutil.which("explorer.exe"):
+            tool, target = "explorer.exe", subprocess.run(["wslpath", "-w", target], capture_output=True, text=True).stdout.strip()
+        if "LD_LIBRARY_PATH_ORIG" in env:               # the packaged program's own libraries are not for others
+            env["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH_ORIG"]
+        elif getattr(sys, "frozen", False):
+            env.pop("LD_LIBRARY_PATH", None)
+        subprocess.Popen([tool, target], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        raise InstallerError(f"No file manager could be opened. The folder is {folder}") from exc

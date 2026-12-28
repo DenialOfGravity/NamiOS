@@ -67,8 +67,8 @@ code { overflow-wrap: anywhere; }
 .linkish { font: inherit; color: var(--link); background: none; border: 0; padding: 6px 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 
 .files, .notes { list-style: none; margin: 20px 0; padding: 0; }
-.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 32px; padding: 16px 0; border-top: 1px solid var(--line); }
-.files li:last-child { border-bottom: 1px solid var(--line); }
+.files > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 32px; padding: 16px 0; border-top: 1px solid var(--line); }
+.files > li:last-child { border-bottom: 1px solid var(--line); }
 .files h3, .files p { margin: 0 0 4px; }
 .files .actions { justify-content: flex-end; align-items: center; }
 .tick::before { content: ""; display: inline-block; width: 16px; height: 16px; margin-right: 10px; vertical-align: -1px; background: var(--btn); clip-path: polygon(0 50%, 25% 50%, 25% 62%, 38% 62%, 38% 50%, 50% 50%, 50% 38%, 62% 38%, 62% 25%, 75% 25%, 75% 12%, 100% 12%, 100% 38%, 88% 38%, 88% 50%, 75% 50%, 75% 62%, 62% 62%, 62% 75%, 50% 75%, 50% 88%, 25% 88%, 25% 75%, 12% 75%, 12% 62%, 0 62%); }
@@ -101,7 +101,18 @@ textarea { width: min(100%, 68ch); }
 .bricks span { padding: 11px 12px; color: #04203a; background: var(--k); }
 
 .slim { padding-block: 20px; }
-#model .actions, #sources .actions { align-items: center; }
+#model .actions, #library-model .actions { align-items: center; }
+.fields { display: flex; flex-wrap: wrap; gap: 12px 32px; }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 20px; margin: 8px 0; font-size: 16px; max-width: 80ch; }
+.facts dt { font-weight: 400; color: var(--soft); } .facts dd { margin: 0; overflow-wrap: anywhere; }
+.kext-name { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.chip { display: inline-block; width: 14px; height: 14px; margin-right: 10px; background: var(--k); }
+.kexts > li { align-items: start; }
+.kext-facts { display: flex; flex-wrap: wrap; gap: 2px 28px; margin: 6px 0; font-size: 16px; }
+.kext-facts div { display: flex; gap: 8px; } .kext-facts dt { flex: none; font-weight: 400; color: var(--soft); } .kext-facts dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+.kexts summary { font-weight: 400; font-size: 15px; padding: 4px 0; }
+.copies { list-style: none; margin: 0; padding: 0; font-size: 15px; }
+.lib-state { font-weight: 700; } .s-update { color: var(--warn); } .s-available, .s-unavailable, .s-local { font-weight: 400; color: var(--soft); }
 .phone-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 32px; }
 .phone-bar > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; }
 .phone-name { font-size: 21px; }
@@ -140,6 +151,6 @@ footer { background: #000; color: #b9cbdc; padding-block: 24px; }
 footer p { margin: 0; }
 
 @media (max-width: 640px) {
-  .files li { grid-template-columns: minmax(0, 1fr); }
+  .files > li { grid-template-columns: minmax(0, 1fr); }
   .files .actions { justify-content: flex-start; }
 }

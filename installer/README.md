@@ -34,16 +34,25 @@ helper [`tools/namitool`](../tools/namitool).
 
 ## In the window
 
-- **Phone model:** at the top of *Install*. Files, release, build and kexts are for the selected phone. When another supported phone is
-  connected, a button selects it.
+- **Phone model:** at the top of *Install* and *Library*. Files, release, build and kexts are for the selected phone. When another supported
+  phone is connected, a button selects it. *Other* lists the untested phones and the ones you added. For a phone that is not listed:
+  - *Create from connected phone* makes a device pack from the phone's device tree, in TWRP or a rooted Android. It only reads.
+  - *Add device pack* copies a folder with `device.toml` and `kexts.toml` into `devices/`, next to your input files' folder. A pack that comes with
+    the installer cannot be replaced.
+  - Check a new pack before you boot it: [porting guide](../docs/porting-to-your-device.md), step 2.
 - **Install:** choose your iOS and firmware files, build the system, start its boot image from memory to try it, then install it.
+- **Library:** the kexts on this computer and in the newest release, with version, KPI version, supported phones and the kexts each one requires.
+  - *Check for updates* compares your kexts and base kernel with the newest release. Kexts are compared by content, because two releases can
+    have the same version number.
+  - *Get the kexts for my phone* downloads all kexts of the selected model. *Add kext files* takes your own, and community kexts are listed below.
+  - *Show in file browser* opens the folder with the downloaded kexts.
 - **Kexts:** the bar at the top shows the phone's mode (iOS, Android, TWRP, fastboot) and reboots it to fastboot or TWRP.
   - *On this computer* lists the saved images, marks the one that is on the phone, and saves changed kexts as a new image.
   - *On the phone* shows the kexts of the phone's image: read from its boot slot in TWRP, or reported by iOS. Remove, replace or add kexts and
     boot the result from RAM; the installer then asks whether it worked and saves it under a name you choose.
   - *Flash a saved image* writes one saved image to the boot slot, in fastboot or TWRP. In TWRP the old boot image is backed up first. An
     image that is not saved cannot be flashed.
-  - *Get the kexts for my phone* downloads the kexts of the connected or selected model from the newest release.
+  - *Available to add* lists the downloaded kexts of the Library.
   - *Missing kexts* lists what the image lacks for its phone: kexts that are not selected, and chips without a kext
     (`[[missing]]` in `devices/<codename>/kexts.toml`). A community kext with the same `category`, or one that `replaces` the kext, clears it.
   - Kext files are needed only for kexts you add or replace. A kext that another one calls directly cannot be removed on its own.

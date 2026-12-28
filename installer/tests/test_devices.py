@@ -27,7 +27,7 @@ from installer.kexts import KextManager
 from installer.oss_pack import discover_local_oss_sources, find_staged_metal
 from installer.scanner import scan_inputs
 from installer.server import create_server
-from installer.tests.test_engine import FakePhone, _phone, _tool
+from installer.tests.test_engine import FakePhone, _phone, _tool, release
 from installer.tests.test_installer import _make_minimal_macho_kernel_with_symtab, _make_synthetic_kext
 from installer.twrp import build_twrp_zip
 
@@ -383,7 +383,7 @@ def _server(tmp_path: Path, **kw):
 
 def test_choosing_the_phone(tmp_path: Path, monkeypatch):
     asked = []
-    monkeypatch.setattr(releases, "newest", lambda code: asked.append(code))
+    monkeypatch.setattr(releases, "recent", lambda: asked.append(1) or [release("v1", {}, "bramble"), release("v0", {}, "sunfish")])
     httpd, state, call = _server(tmp_path)
     try:
         got = call("devices")[1]
@@ -397,7 +397,7 @@ def test_choosing_the_phone(tmp_path: Path, monkeypatch):
         assert got["scan"]["last_build"] is None and not got["scan"]["unrecognized"]        # that build is for another phone
         assert any("sunfish" in f for s in got["scan"]["slots"] for f in s["accepted_formats"])
         assert call("flash", {"mode": "flash-full", "confirmed": True})[0] == 400
-        assert call("release")[1]["device"] == "sunfish" and asked[0] == "sunfish"          # its own pack first, then the others'
+        assert call("release")[1]["release"]["tag"] == "v0"                                 # its own pack first, then the others'
 
         for bad in ("walleye", "", "../devices/redfin", None):
             assert call("device/select", {"codename": bad})[0] == 400

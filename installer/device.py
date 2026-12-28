@@ -29,10 +29,11 @@ from typing import Any, Callable
 
 from . import InstallerError, phone
 from .bootimg import dtb_in, partition_of
-from .catalog import ACTIVE_DEVICE, DeviceProfile, find_executable, load_device_profile
+from .catalog import ACTIVE_DEVICE, DeviceProfile, add_device_pack, find_executable, known_codename, list_device_profiles, load_device_profile
 from .extract import DTB_NAME
 from .firmware import UNIQUE_DIR, FileRule
 from .native import NO_WINDOW
+from .tools import run_tool
 
 LogFn = Callable[[str], None]
 RunnerFn = Callable[[list[str], int], subprocess.CompletedProcess[bytes]]
@@ -185,7 +186,7 @@ def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn, expected_devi
                     )
                     lines = [ln.strip() for ln in pr.stdout.decode(errors="replace").splitlines()]
                     dev = next((x for x in lines[:2] if x), "")
-                    st.product = dev
+                    st.product = dev = known_codename(dev)
                     st.matches_device = dev == want
                     if len(lines) >= 3 and lines[2] in ("_a", "_b"):
                         st.slot = lines[2]
@@ -237,7 +238,7 @@ def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn, expected_devi
                                 continue
                             val = m.group(1).strip()
                             if var == "product":
-                                st.product = val
+                                st.product = val = known_codename(val)
                                 st.matches_device = val == want
                             elif var == "unlocked":
                                 st.unlocked = val.lower() == "yes"
@@ -308,6 +309,38 @@ def boot_checksum(st: DeviceStatus, runner: RunnerFn = _default_runner) -> str:
         return ""
     m = re.match(rb"([0-9a-f]{64})\s", r.stdout)
     return m[1].decode() if m else ""
+
+
+def pack_from_phone(log: LogFn = print, runner: RunnerFn = _default_runner) -> str:
+    """Make a device pack for a connected phone that has none, from its device tree. Only reads from the phone."""
+    st = probe_device(runner=runner)
+    if not st.connected or st.mode not in ("twrp", "android") or not st.product:
+        raise InstallerError("Connect the phone in TWRP, or in Android with root.")
+    if st.product in list_device_profiles():
+        raise InstallerError(f"There is already a device pack for {st.product}.")
+    adb = [str(st.adb_path), "-s", st.serial]
+
+    def read(cmd: str) -> bytes:
+        return runner([*adb, "exec-out", cmd if st.mode == "twrp" else f"su -c '{cmd}'"], 60).stdout
+
+    log("Reading the device tree...")
+    fdt, boot = read("cat /sys/firmware/fdt"), f"/dev/block/by-name/boot{st.slot}"
+    if fdt[:4] != b"\xd0\x0d\xfe\xed":
+        raise InstallerError("The phone's device tree could not be read. " + ("" if st.mode == "twrp" else "Android needs root for this. ") + "Try TWRP.")
+    head, size = read(f"dd if={boot} bs=4096 count=1 2>/dev/null"), read(f"blockdev --getsize64 {boot}").strip()
+    names = runner([*adb, "shell", "getprop ro.product.model; getprop ro.product.manufacturer"], 10).stdout.decode(errors="replace").splitlines()
+    model, vendor = (re.sub(r"[^\w .()+,/-]", "", n).strip()[:60] for n in [*names, "", ""][:2])
+    code = re.sub(r"[^a-z0-9_-]+", "-", st.product.lower()).strip("-_")
+    args: list[object] = ["--codename", code, "--check-adt", *(["--vendor", vendor] if vendor else []), *(["--model", model] if model else [])]
+    if head[:8] == b"ANDROID!" and (version := int.from_bytes(head[40:44], "little")) in (2, 3, 4):
+        args += ["--header-version", version]
+    if size.isdigit():
+        args += ["--partition-size", int(size)]
+    log(f"Creating a device pack for {model or code}...")
+    with tempfile.TemporaryDirectory(prefix="nami-fdt-") as td:             # the device tree holds the phone's serial number: it does not stay
+        (Path(td) / "fdt").write_bytes(fdt)
+        run_tool("tools/fdt-to-device.py", [Path(td) / "fdt", "--write", Path(td) / code, *args])
+        return add_device_pack(Path(td) / code)
 
 
 def boot_twrp_ram(

@@ -55,11 +55,10 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "nami_spmi.h"
+#include "nami_qcom_soc.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_kpi.h"
 
-extern int sweet_thermal_torch_dc(void);        /* 1062: sweet_thermal.c */
 extern kern_return_t thread_terminate(thread_t);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);

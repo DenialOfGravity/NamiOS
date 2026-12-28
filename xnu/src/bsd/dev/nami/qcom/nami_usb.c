@@ -42,11 +42,9 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include "nami_stall.h"    /* 1311 */
+#include "nami_qcom_soc.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
-extern int sweet_spmi_init(void);
-extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
 void sweet_usb_probe(void);
 static void sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);

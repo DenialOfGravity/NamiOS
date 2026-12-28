@@ -49,31 +49,14 @@
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-#include "nami_qcom_scm.h"
+#include "nami_qcom_soc.h"
 #include "nami_surface.h"
-extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-extern int sweet_rpmh_vote(unsigned client, const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-extern int sweet_rpmh_find(const char *res, uint32_t *address);
-extern int sweet_rpmh_last_vote(uint32_t addr, uint32_t *val_out);
-extern int sweet_rpmh_tcs_peek(unsigned t, uint32_t *enable, uint32_t *addr, uint32_t *data, unsigned max, unsigned *ncmd);
-extern uint32_t sweet_rpmh_agg_get(void);
 
 /* bsd/dev/sweet_flags.c (KMV-05) */
 extern int sweet_flag_venus_on(void);
 extern int sweet_flag_venus_hwrc(void);
 extern int sweet_flag_venus_rpmh_soft(void);
 extern int sweet_flag_venus_hevc(void);
-
-/* bsd/dev/sweet_vmmu.c + iokit/Kernel/arm/SweetVideoMMU.cpp */
-extern int      sweet_vmmu_k_attach(uint32_t cb, uint64_t l1);
-extern uint32_t sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t *plen_out);
-extern uint32_t sweet_vmmu_k_map_surface(uint32_t surf_id, uint32_t *plen_out, uint32_t info[4]);
-extern uint32_t sweet_vmmu_k_map_phys(uint64_t pa, uint32_t len, uint32_t fixed_iova);
-extern int      sweet_vmmu_k_unmap(uint32_t iova);
-extern int      sweet_vmmu_k_sync(uint64_t iova, uint64_t len, uint32_t op);
-extern void     sweet_vmmu_k_reset(const char *why);
-extern void     sweet_vmmu_k_detach(void);
-extern void     sweet_vmmu_k_status(uint32_t *maps, uint64_t *bytes, uint32_t *fsr, uint64_t *far, uint32_t *sid);
 
 /* Uses nami_surface_cpu_{acquire,lock,unlock,release} from core/nami_surface.h (SYS-43). */
 

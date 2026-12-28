@@ -30,12 +30,9 @@
 #include <arm/caches_internal.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "nami_bb.h"
+#include "nami_qcom_soc.h"
 #include "nami_ipa.h"
 
-#include "nami_qcom_scm.h"
-extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-extern int sweet_rpmh_arc_top(const char *res, uint32_t *top_out);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);

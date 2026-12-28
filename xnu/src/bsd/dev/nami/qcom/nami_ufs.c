@@ -42,6 +42,7 @@
 #include <libkern/libkern.h>
 #include <machine/atomic.h>
 #include "nami_stall.h"
+#include "nami_qcom_soc.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
@@ -1523,10 +1524,6 @@ static uint64_t udx_snap_ns;
 static int udx_chan;
 static vm_offset_t udx_gcc, udx_gcc2, udx_phy, udx_tlmm;
 
-extern int sweet_rpmh_tcs_peek(unsigned t, uint32_t *enable, uint32_t *addr, uint32_t *data, unsigned max, unsigned *ncmd);
-extern int sweet_rpmh_name(uint32_t address, char *out, unsigned len);
-extern int sweet_rpmh_find(const char *res, uint32_t *address);
-
 #define UDX_OFF_GCC_UFS  0x77000ull     /* GCC + 0x77000 (UFS PHY block, ufs_phy_gdsc at +4) */
 #define UDX_OFF_GCC_REF  0x8c000ull     /* GCC + 0x8c000 (clkref gates) */
 #define UDX_OFF_TLMM_RST 0x5bc000ull    /* TLMM + 0x5bc000, ufs_reset */
@@ -2001,7 +1998,6 @@ SYSCTL_INT(_nami_ufs, OID_AUTO, diag_phy, CTLFLAG_RW | CTLFLAG_LOCKED, &udx_phy_
  * Read-back: sweet_rpmh_write returns 0 only after every command of the TCS reported issued + completed (the ACK);
  * the aggregated rail state is not readable from APPS.
  */
-extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 static char ufs_pwr_state[640] = "off (boot-arg sweetufs & 4 not set)";
 
 /*

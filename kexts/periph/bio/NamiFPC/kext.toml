@@ -2,16 +2,16 @@
 
 [kext]
 name = "NamiFPC"
-version = "2.0.0"
+version = "2.0.1"
 kpi_abi_version = 2
 category = "periph/bio"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-# nami_fpc.c (GPIO/IRQ) uses core/nami_bus.h with 0 QcomSoC bus imports; QcomSoC
-# dependency remains solely for nami_fpcd.c's QSEECOM TrustZone TA (sweet_qsee_*).
-depends = ["QcomSoC"]
+# nami_fpc.c uses core/nami_bus.h and nami_fpcd.c uses core/nami_touchid.h
+# (nami_ta_ops); zero QcomSoC or vendor kext dependencies (SYS-64).
+depends = []
 description = "FPC1020/FPC1540 Touch ID fingerprint sensor & daemon bridge"
 feature = "Touch ID"
 sources = [

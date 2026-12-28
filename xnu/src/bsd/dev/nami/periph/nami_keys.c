@@ -17,11 +17,10 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <mach/mach_time.h>
-#include "nami_spmi.h"
+#include "nami_qcom_soc.h"
 #include "nami_qcom_pmic_profile.h"
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "nami_tlmm.h"
 #include "nami_kpi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);

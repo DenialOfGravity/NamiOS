@@ -660,6 +660,7 @@ def audit_kexts_dir(
     platform |= {k.meta_name for k in parsed if k.meta_flags & nkl.NAMI_KEXT_F_PLATFORM}
     imports = nl.peer_imports(parsed)
     link_errors = nl.import_errors(imports, declared, platform, nl.read_allowed_links(ALLOW))
+    link_errors += nl.platform_abi_errors(parsed, imports, platform_flag=nkl.NAMI_KEXT_F_PLATFORM)
     link_found = {f'link {a} {b}' for a, to in imports.items() for key_ in to for b in key_.split('|')
                   if b not in platform and len(key_.split('|')) == 1}
 

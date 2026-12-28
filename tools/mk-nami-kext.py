@@ -218,9 +218,23 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     inc = dest_dir / "include"
     xnu_src = repo_root / "xnu" / "src"
 
-    # NamiOS core headers, general IOKit surface/trace/motion headers (SYS-55), and board schema
+    # NamiOS core headers, platform interface headers (SYS-64), general IOKit headers (SYS-55), and board schema
     rules = dict(_load_module("nami_secret_scan", TOOLS_DIR / "agent" / "secret-scan.py").TEXT_RULES)
     nami_headers = _copy_headers(xnu_src / "bsd" / "dev" / "nami" / "core", inc / "nami" / "core", recurse=False)
+    qcom_src = xnu_src / "bsd" / "dev" / "nami" / "qcom"
+    qcom_dst = inc / "nami" / "qcom"
+    for qh in (
+        "nami_qcom_soc.h",
+        "nami_qcom_scm.h",
+        "nami_spmi.h",
+        "nami_tlmm.h",
+        "nami_geni.h",
+        "nami_bb.h",
+        "nami_ssr.h",
+    ):
+        src_h = qcom_src / qh
+        if src_h.is_file():
+            nami_headers += _copy_header_file(src_h, qcom_dst / qh, rules)
     iokit_dst = inc / "nami" / "iokit"
     for src_h in (
         xnu_src / "iokit" / "Kernel" / "arm" / "nami" / "NamiSurface.h",
@@ -251,7 +265,7 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     # Host kext tools, so that kexts can be built, checked, and versioned with the SDK alone
     tools_dst = dest_dir / "tools"
     tools_dst.mkdir()
-    for tname in ("mk-nami-kext.py", "nami-kext-link.py", "kext_version.py"):
+    for tname in ("mk-nami-kext.py", "nami-kext-link.py", "nami_links.py", "kext_version.py"):
         shutil.copy2(repo_root / "tools" / tname, tools_dst / tname)
 
     shutil.copyfile(sdk_files / "README.md", dest_dir / "README.md")
@@ -357,6 +371,18 @@ def load_kext_toml(
     if is_nami_kext_sdk(effective_sdk):
         in_tree_flag = False
 
+    is_platform = bool(kd.get("platform", False))
+    raw_plat_abi = kd.get("platform_abi_version")
+    plat_abi: int | None = None
+    if raw_plat_abi is not None:
+        if isinstance(raw_plat_abi, bool) or not isinstance(raw_plat_abi, int) or raw_plat_abi < 1:
+            raise RuntimeError(
+                f"{mf}: kext '{name}' has invalid 'platform_abi_version': {raw_plat_abi!r} (must be integer >= 1)"
+            )
+        if not is_platform:
+            raise RuntimeError(f"{mf}: kext '{name}' sets 'platform_abi_version' without 'platform = true'")
+        plat_abi = int(raw_plat_abi)
+
     return {
         "name": name,
         "version": version,
@@ -365,7 +391,8 @@ def load_kext_toml(
         "include_dirs": include_dirs,
         "extra_cflags": list(extra_cflags),
         "in_tree": in_tree_flag,
-        "platform": bool(kd.get("platform", False)),
+        "platform": is_platform,
+        "platform_abi_version": plat_abi,
         "manifest": str(mf),
     }
 
@@ -433,6 +460,7 @@ def compile_kext(
         "-DARM64_BOARD_CONFIG_SWEET=1",
         "-DSWEET=1",
         "-DCONFIG_NAMI=1",
+        "-DNAMI_KEXT_BUILD=1",
         "-D__ARM_ARCH_8_2__=1",
         "-Darm64",
         "-D__arm64__=1",
@@ -610,6 +638,7 @@ def main() -> int:
         bmeta = None
         platform = False
         expected_toml_abi: int | None = None
+        expected_plat_abi: int | None = None
 
         if args.kext_toml is not None:
             if args.bundle_meta:
@@ -622,6 +651,7 @@ def main() -> int:
                 in_tree = True
             bmeta = (tinfo["name"], tinfo["version"])
             expected_toml_abi = tinfo["kpi_abi_version"]
+            expected_plat_abi = tinfo["platform_abi_version"]
             platform = tinfo["platform"]
             if out_path is None:
                 out_path = Path(f"{tinfo['name']}.kext")
@@ -665,6 +695,20 @@ def main() -> int:
                     f"{out_path}: embedded metadata {meta['name']}@{meta['version']} "
                     f"(abi={meta['kpi_abi_version']}) does not match {args.kext_toml} "
                     f"({bmeta[0]}@{bmeta[1]}, abi={expected_toml_abi})"
+                )
+            if expected_plat_abi is not None:
+                got_pabi = meta["platform_provides"].get(bmeta[0])
+                if got_pabi != expected_plat_abi or set(meta["platform_provides"]) != {bmeta[0]}:
+                    out_path.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"{out_path}: embedded platform_provides {meta['platform_provides']} does not match "
+                        f"{args.kext_toml} (platform_abi_version={expected_plat_abi} for '{bmeta[0]}')"
+                    )
+            elif meta["platform_provides"]:
+                out_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"{out_path}: kext embeds platform_provides {meta['platform_provides']} without "
+                    f"platform = true and platform_abi_version in {args.kext_toml}"
                 )
         if meta:
             print(

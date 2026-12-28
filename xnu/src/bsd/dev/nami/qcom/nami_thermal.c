@@ -51,7 +51,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_cpufreq.h"
-#include "nami_spmi.h"
+#include "nami_qcom_soc.h"
 #include "nami_battery.h"
 #include "nami_gpu.h"
 #include "nami_stall.h"    /* 1311 */

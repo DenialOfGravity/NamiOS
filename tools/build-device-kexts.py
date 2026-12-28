@@ -178,13 +178,28 @@ def _normalize_kext_entry(
     if missing_files:
         raise RuntimeError(f"{manifest_path}: kext '{name}' missing source/include path(s): {missing_files}")
 
+    is_platform = bool(kd.get("platform", False))
+    raw_plat_abi = kd.get("platform_abi_version")
+    plat_abi: int | None = None
+    if raw_plat_abi is not None:
+        if isinstance(raw_plat_abi, bool) or not isinstance(raw_plat_abi, int) or raw_plat_abi < 1:
+            raise RuntimeError(
+                f"{manifest_path}: kext '{name}' has invalid 'platform_abi_version': {raw_plat_abi!r} (must be integer >= 1)"
+            )
+        if not is_platform:
+            raise RuntimeError(
+                f"{manifest_path}: kext '{name}' sets 'platform_abi_version' without 'platform = true'"
+            )
+        plat_abi = int(raw_plat_abi)
+
     out = dict(kd)
     out["name"] = name
     out["version"] = version
     out["kpi_abi_version"] = raw_abi
     out["in_tree"] = bool(kd.get("in_tree", True))
     out["generic"] = bool(kd.get("generic", False))
-    out["platform"] = bool(kd.get("platform", False))
+    out["platform"] = is_platform
+    out["platform_abi_version"] = plat_abi
     out["depends"] = list(depends)
     out["sources"] = list(sources_raw)
     out["include_dirs"] = list(include_dirs_raw)
@@ -623,6 +638,8 @@ def _load_existing_kext_entries(
             "filename": filename,
             "version": ent.get("version"),
             "kpi_abi_version": ent.get("kpi_abi_version"),
+            "platform_provides": dict(ent.get("platform_provides") or {}),
+            "platform_requires": dict(ent.get("platform_requires") or {}),
             "sha256": sha,
             "git_sha": git_sha,
             "dirty": dirty,
@@ -719,6 +736,21 @@ def build_device_kexts(
                 f"got {bin_meta['name']}@{bin_meta['version']} (abi={bin_meta['kpi_abi_version']}), "
                 f"expected {name}@{version} (abi={kpi_abi})"
             )
+        want_plat_abi = kd.get("platform_abi_version")
+        got_plat_prov = bin_meta["platform_provides"]
+        if want_plat_abi is not None:
+            if got_plat_prov.get(name) != want_plat_abi or set(got_plat_prov) != {name}:
+                out_kext.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"{out_kext}: platform ABI version mismatch: binary provides {got_plat_prov}, "
+                    f"kext.toml declares platform_abi_version = {want_plat_abi} for '{name}'"
+                )
+        elif got_plat_prov:
+            out_kext.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"{out_kext}: binary embeds platform_provides {got_plat_prov} without "
+                f"platform = true and platform_abi_version in kext.toml"
+            )
         kext_dirty = _is_kext_dirty(
             kd,
             manifest_path=manifest_path,
@@ -731,6 +763,8 @@ def build_device_kexts(
             "filename": out_kext.name,
             "version": version,
             "kpi_abi_version": kpi_abi,
+            "platform_provides": dict(bin_meta["platform_provides"]),
+            "platform_requires": dict(bin_meta["platform_requires"]),
             "sha256": _sha256_file(out_kext),
             "git_sha": git_sha,
             "dirty": kext_dirty,
@@ -767,16 +801,19 @@ def build_device_kexts(
             base_va=0xFFFFFE0008000000,
         )
 
-    # SYS-62: what each built .kext really imports from the others must match its `depends`.
+    # SYS-62/SYS-64: what each built .kext really imports from the others must match its `depends`
+    # and any versioned platform interface ABI.
     links = _load_mod("nami_links", TOOLS_DIR / "nami_links.py")
     parsed = [nkl.parse_kext(p) for p in final_paths]
     exported = nkl.extract_kernel_symbols(kpath)[0].exported if kpath is not None else frozenset()
+    peer_imp = links.peer_imports(parsed, exported)
     link_errors = links.import_errors(
-        links.peer_imports(parsed, exported),
+        peer_imp,
         {name: set(kd.get("depends", [])) for name, kd in all_kext_by_name.items()},
         {k.meta_name for k in parsed if k.meta_flags & nkl.NAMI_KEXT_F_PLATFORM},
         links.read_allowed_links(str(repo_root / "tools" / "layer-audit.allow")),
     )
+    link_errors += links.platform_abi_errors(parsed, peer_imp, platform_flag=nkl.NAMI_KEXT_F_PLATFORM)
     if link_errors:
         raise RuntimeError("kext imports:\n  " + "\n  ".join(link_errors))
     if link_info is not None:

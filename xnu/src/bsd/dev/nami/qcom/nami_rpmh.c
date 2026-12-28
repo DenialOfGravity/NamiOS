@@ -12,9 +12,9 @@
 #include <machine/machine_routines.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"  /* 1131 */
+#include "nami_qcom_soc.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 
 /* Live FDT (qcom,rpmh-rsc, qcom,cmd-db) supplies DRV, TCS layout, offset, and cmd-db region. */
 #include <pexpert/arm64/nami_board.h>

@@ -49,7 +49,7 @@ The kernel splits into **general code** (`bsd/dev/nami/core/`, `osfmk/platform/n
 | Caller | May call | Must NOT call |
 |---|---|---|
 | `core/`, `osfmk/platform/nami/`, general `iokit/`, Apple files | `core/`, `osfmk/platform/nami/`, general `iokit/`, XNU | `qcom/`, `periph/`, `iokit/Kernel/arm/nami/qcom/` |
-| `qcom/`, `periph/`, `iokit/Kernel/arm/nami/qcom/` | `core/`, general `iokit/`, `osfmk/platform/nami/`, exported XNU KPIs (`config/*.exports`), `core/nami_kpi.{h,c}`, and each other | Unexported Apple internals directly (unless allow-listed with `# why` for a measured hot path) |
+| `qcom/`, `periph/`, `iokit/Kernel/arm/nami/qcom/` | `core/`, general `iokit/`, `osfmk/platform/nami/`, exported XNU KPIs (`config/*.exports`), `core/nami_kpi.{h,c}`, and a versioned platform kext (`platform = true`, today `QcomSoC` via `qcom/nami_qcom_soc.h`) one way | Unexported Apple internals directly (unless allow-listed with `# why` for a measured hot path), or other non-platform kexts directly |
 
 #### Self-registration sections (no central driver call lists)
 
@@ -79,14 +79,19 @@ The same sources can also be built into one kernel with all drivers, which is wh
 - List and dependencies: [kexts/README.md](../kexts/README.md). Building and packing:
   [building-and-releasing-kexts.md](building-and-releasing-kexts.md).
 - **Upwards,** a driver registers a versioned ops table with `core/`. **Downwards,** a chip driver reaches I²C, SPI, pins and regulators
-  through [`core/nami_bus.h`](../xnu/src/bsd/dev/nami/core/nami_bus.h), and the PMIC through
-  [`core/nami_pmic.h`](../xnu/src/bsd/dev/nami/core/nami_pmic.h). It calls no Qualcomm function, so the same panel or touch kext
-  can work on another vendor's SoC once that has a bus driver. Two exceptions need `QcomSoC`: `NamiFPC` (TrustZone) and
-  `NamiPMICQcom` (Qualcomm's own power chip).
+  through [`core/nami_bus.h`](../xnu/src/bsd/dev/nami/core/nami_bus.h), the PMIC through
+  [`core/nami_pmic.h`](../xnu/src/bsd/dev/nami/core/nami_pmic.h), and trusted apps through
+  [`core/nami_touchid.h`](../xnu/src/bsd/dev/nami/core/nami_touchid.h). It calls no Qualcomm function, so the same panel, touch or
+  fingerprint kext can work on another vendor's SoC once that has a bus or trusted-app driver. One `periph/` exception needs
+  `QcomSoC`: `NamiPMICQcom` (Qualcomm's own power chip).
 - **Sideways,** two chip drivers talk the same way and neither needs the other. The GPU and display drivers use two tables, one
   per direction: [`core/nami_gpu.h`](../xnu/src/bsd/dev/nami/core/nami_gpu.h) (`nami_gpu_scanout_ops`: present, composite,
   fences, surfaces) and [`core/nami_display.h`](../xnu/src/bsd/dev/nami/core/nami_display.h) (`nami_display_gpu_ops`: submit gate,
   surface waits, page flips). Either side asks for the other's table on each use and does without it when it is not there.
+- **Direct calls into a platform kext (`platform = true`, today `QcomSoC`) are versioned.** `qcom/nami_qcom_soc.h` collects the
+  declarations and `NAMI_QCOM_SOC_ABI_VERSION`, stamping `__DATA_CONST,__nami_plat_abi` (`NAMI_KEXT_PLATFORM_PROVIDE` /
+  `NAMI_KEXT_PLATFORM_REQUIRE`) into the `.kext` so both `build-device-kexts.py` and `nami-kext-link.py` catch signature or
+  version drift before packing an image.
 - `qcom/` does not call `periph/` directly either. `tools/check-nami-abi.py` and `tools/layer-audit.py` check all of this.
 
 #### Board config vs. Data-profile kext vs. Logic driver kext (`core/nami_profile`)

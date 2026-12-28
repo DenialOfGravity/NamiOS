@@ -100,11 +100,7 @@
 #include <kern/sched_prim.h>
 extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
-extern void sweet_ipcc_register_adsp(void (*wake_fn)(void));
-extern void sweet_ipcc_drain(void);
-extern bool sweet_ipcc_irq_live(void);  /* 1310 (sweet_bb.c) */
 extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c) */
-extern void sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt);
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include <mach/mach_types.h>
@@ -135,7 +131,7 @@ extern void sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt);
 #include <arm/caches_internal.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"                 /* (0956: kern.sweet_adsp_services) */
-#include "nami_ssr.h"                  /* 1070 */
+#include "nami_qcom_soc.h"              /* QcomSoC versioned interface (SYS-64) */
 #include "nami_kpi.h"
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern int sweet_vfs_mkdir(const char *path, int mode);
@@ -160,16 +156,12 @@ redwood_battery_report(const struct redwood_battery_state *state)
 		    state->percent_hundredths % 100, state->voltage_uv, state->current_ua);
 	}
 }
-extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 #endif
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 
 static LCK_GRP_DECLARE(adsp_lock_group, "redwood-adsp");
-/* SYS-62: these two are the chip's, shared with the modem link: defined in QcomSoC (sweet_mpss.c, sweet_bb.c). */
-extern lck_mtx_t redwood_aop_mailbox_lock;
-extern lck_mtx_t redwood_smem_alloc_lock;
 
 #define STEPS                   11
 

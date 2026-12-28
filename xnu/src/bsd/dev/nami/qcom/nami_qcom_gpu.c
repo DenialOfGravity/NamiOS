@@ -57,7 +57,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern kern_return_t thread_terminate(thread_t);
 extern int vprintf(const char *fmt, va_list ap);
-#include "nami_qcom_scm.h"
+#include "nami_qcom_soc.h"
 #include "nami_surface.h"
 
 void sweet_gpu_init(void);
@@ -405,9 +405,6 @@ a6_firmware(const char *name, uint32_t *len)
 
 /* ---- bring-up ---- */
 
-int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-int sweet_rpmh_vote(unsigned client, const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-
 /*
  * DDR (BCM MC0) and the memory NoC (SH0) at their top levels: nothing else votes them for the GPU (mainline
  * sm8150 has no GPU interconnect path either), and ABL's level left 8-thread CPU bandwidth at 13.7 GB/s
@@ -415,8 +412,6 @@ int sweet_rpmh_vote(unsigned client, const char *res, unsigned n, const uint32_t
  * Boot-arg sweetddr=0 leaves them alone.
  */
 extern volatile int sweet_display_off;
-extern unsigned sweet_rpmh_sw_flags(void);
-extern void sweet_rpmh_sw_tick(void);
 static int gpu_bus_sleep_voted;
 
 static void

@@ -32,9 +32,18 @@ They apply to `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/n
    zero means "absent", every reader tests it, and the driver sets everything before registering. Checked by
    [`tools/check-nami-abi.py`](../tools/check-nami-abi.py).
 3. **Kexts talk through `core/`.** The one exception: a kext may call a platform kext (`platform = true`, today `QcomSoC`)
-   directly and one way. No other direct links, no dependency loops, `depends` names every kext it imports from and no
-   other. [`tools/nami_links.py`](../tools/nami_links.py), run by `layer-audit.py` and `build-device-kexts.py`, reads
-   the built `.kext` files; the links that are left from before SYS-62 are listed in `tools/layer-audit.allow`.
+   directly and one way, **only through that platform's versioned interface header** (for `QcomSoC`:
+   [`qcom/nami_qcom_soc.h`](../xnu/src/bsd/dev/nami/qcom/nami_qcom_soc.h), never manual `extern` declarations). The platform
+   kext sets `platform_abi_version = N` in `kext.toml` and stamps `NAMI_KEXT_PLATFORM_PROVIDE("QcomSoC", N)`; every consumer
+   compiled against its header automatically stamps `NAMI_KEXT_PLATFORM_REQUIRE("QcomSoC", N)` into
+   `__DATA_CONST,__nami_plat_abi` (leaving `struct nami_kext_meta` at 96 bytes unchanged). Both `build-device-kexts.py` and
+   `nami-kext-link.py` refuse version mismatches and refuse any consumer that imports symbols from a versioned platform kext
+   without a matching version stamp (so mixing an older unversioned consumer such as `v27.3-alpha5` with a newer versioned
+   `QcomSoC` is refused at link time, while standalone peripheral/base/profile kexts with zero imports from `QcomSoC`, and
+   complete unversioned packs, still link cleanly). No other direct links, no dependency loops, `depends` names every kext it
+   imports from and no other. [`tools/nami_links.py`](../tools/nami_links.py), run by `layer-audit.py` and
+   `build-device-kexts.py`, reads the built `.kext` files; the links that are left from before SYS-62 are listed in
+   `tools/layer-audit.allow`.
 4. **Only functions kexts may use.** Take what Apple exports (`xnu/src/config/*.exports`; `BSDKernel`, `IOKit`, `Libkern` and
    `Mach` before `Private` and `Unsupported`). For anything else there is
    [`core/nami_kpi.h`](../xnu/src/bsd/dev/nami/core/nami_kpi.h). A new `core/` function that kexts call also needs a line in
@@ -83,12 +92,14 @@ Headers are in `xnu/src/bsd/dev/nami/core/`. Unless noted, the examples are next
 | Audio, amplifiers | `nami_audio.h` | `qcom/nami_adsp.c`, `periph/nami_cs35l41.c` |
 | Haptics | `nami_haptic.h` | `periph/nami_periph_haptic.c` |
 | Battery and charging | `nami_battery.h` | `periph/nami_charger.c` |
-| NFC, fingerprint, motion sensors | `nami_nfc.h`, `nami_touchid.h`, `nami_sensors.h` | `periph/nami_periph_nfc.c`, `periph/nami_fpc.c`, `qcom/nami_qcom_sensors.c` |
+| NFC, fingerprint & trusted apps, motion sensors | `nami_nfc.h`, `nami_touchid.h`, `nami_sensors.h` | `periph/nami_periph_nfc.c`, `periph/nami_fpc.c` + `qcom/nami_qsee.c`, `qcom/nami_qcom_sensors.c` |
+| Qualcomm platform interface (`QcomSoC`) | `qcom/nami_qcom_soc.h` (`NAMI_QCOM_SOC_ABI_VERSION`) | `qcom/nami_qcom_platform.c`, `qcom/nami_rpmh.c`, `qcom/nami_vmmu.c` |
 | Reading a vendor's device tree | `nami_fdt.h` | `qcom/nami_qcom_fdt.c` |
 | Hardware data-profile registry | `nami_profile.h` | `qcom/nami_qcom_sm7250_profile.c`, `kexts/data/qcom/QcomSM7150Profile` |
 
-A driver for a chip on a bus talks to `nami_bus.h`, not to a Qualcomm function. It then works on any SoC whose kext provides
-that bus. The panel, touch, amplifier, haptics, NFC and microphone-DSP kexts already do this and depend on no other kext.
+A driver for a chip on a bus talks to `nami_bus.h` (and `nami_touchid.h` for trusted apps), not to a Qualcomm function. It
+then works on any SoC whose kext provides that bus or trusted-app provider. The panel, touch, amplifier, haptics, NFC,
+microphone-DSP and fingerprint kexts already do this and depend on no other kext.
 
 ---
 

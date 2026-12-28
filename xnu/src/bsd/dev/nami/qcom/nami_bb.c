@@ -49,8 +49,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <os/atomic_private.h>
-#include "nami_bb.h"
-#include "nami_ssr.h"                  /* 1070 */
+#include "nami_qcom_soc.h"
 #include "nami_ipa.h"                  /* 1076 */
 #include "nami_stall.h"
 

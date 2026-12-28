@@ -45,10 +45,21 @@ NAMI_KEXT_NAME_MAX = 48
 NAMI_KEXT_VERSION_MAX = 24
 NAMI_KPI_ABI_VERSION_DEFAULT = 2
 
+# Platform interface ABI records in __DATA_CONST,__nami_plat_abi (SYS-64, core/nami_kext.h).
+# Separate section so struct nami_kext_meta stays 96 bytes unchanged.
+NAMI_PLAT_ABI_MAGIC = b"NAMIPLAT"
+NAMI_PLAT_ABI_SECTION = "__nami_plat_abi"
+NAMI_PLAT_ABI_PROVIDES = 1
+NAMI_PLAT_ABI_REQUIRES = 2
+
 # Struct formats matching xnu/src/bsd/dev/nami/core/nami_kext.h (_Static_assert verified)
 META_FMT = "<8sIIII48s24s"
 META_SIZE = struct.calcsize(META_FMT)
 assert META_SIZE == 96
+
+PLAT_ABI_FMT = "<8sII48s"
+PLAT_ABI_SIZE = struct.calcsize(PLAT_ABI_FMT)
+assert PLAT_ABI_SIZE == 64
 
 RANGE_FMT = "<QQ"
 ENTRY_FMT = "<48s24sII" + "QQ" * 10
@@ -236,6 +247,8 @@ class ParsedKext:
     meta_kpi_abi: int
     meta_flags: int
     meta_section_index: int  # 1-based
+    platform_provides: dict[str, int] = field(default_factory=dict)
+    platform_requires: dict[str, int] = field(default_factory=dict)
 
 
 def parse_macho_object(buf: bytes, label: str = "<kext>") -> tuple[list[MachOSection], list[MachOSymbol]]:
@@ -331,6 +344,45 @@ def parse_macho_object(buf: bytes, label: str = "<kext>") -> tuple[list[MachOSec
     return sections, symbols
 
 
+def _parse_platform_abi_sections(
+    sections: list[MachOSection], label: str
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Parse optional __DATA_CONST,__nami_plat_abi records (64 bytes each, core/nami_kext.h)."""
+    provides: dict[str, int] = {}
+    requires: dict[str, int] = {}
+    for sec in sections:
+        if sec.segname != "__DATA_CONST" or sec.sectname != NAMI_PLAT_ABI_SECTION:
+            continue
+        if len(sec.data) % PLAT_ABI_SIZE != 0:
+            raise KextLinkError(
+                f"{label}: {sec.segname},{sec.sectname} size {len(sec.data)} is not a multiple of {PLAT_ABI_SIZE}"
+            )
+        for off in range(0, len(sec.data), PLAT_ABI_SIZE):
+            magic, role, abi_ver, raw_plat = struct.unpack_from(PLAT_ABI_FMT, sec.data, off)
+            if magic != NAMI_PLAT_ABI_MAGIC:
+                raise KextLinkError(
+                    f"{label}: invalid {NAMI_PLAT_ABI_SECTION} magic {magic!r} at +{off:#x} "
+                    f"(expected {NAMI_PLAT_ABI_MAGIC!r})"
+                )
+            if role not in (NAMI_PLAT_ABI_PROVIDES, NAMI_PLAT_ABI_REQUIRES):
+                raise KextLinkError(f"{label}: unsupported {NAMI_PLAT_ABI_SECTION} role {role} at +{off:#x}")
+            if abi_ver < 1:
+                raise KextLinkError(f"{label}: invalid {NAMI_PLAT_ABI_SECTION} abi_version {abi_ver} at +{off:#x}")
+            plat = _cstr(raw_plat).strip()
+            if not plat:
+                raise KextLinkError(f"{label}: empty platform name in {NAMI_PLAT_ABI_SECTION} at +{off:#x}")
+            target = provides if role == NAMI_PLAT_ABI_PROVIDES else requires
+            prev = target.get(plat)
+            if prev is not None and prev != abi_ver:
+                kind = "provides" if role == NAMI_PLAT_ABI_PROVIDES else "requires"
+                raise KextLinkError(
+                    f"{label}: conflicting platform ABI {kind} versions for '{plat}' inside one kext "
+                    f"(v{prev} vs v{abi_ver})"
+                )
+            target[plat] = abi_ver
+    return provides, requires
+
+
 def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None = None) -> ParsedKext:
     if isinstance(path_or_bytes, (bytes, bytearray)):
         buf = bytes(path_or_bytes)
@@ -359,6 +411,8 @@ def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None 
     if not version:
         version = "0.0.0"
 
+    plat_provides, plat_requires = _parse_platform_abi_sections(sections, lbl)
+
     return ParsedKext(
         path=lbl,
         sections=sections,
@@ -368,6 +422,8 @@ def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None 
         meta_kpi_abi=kpi_abi,
         meta_flags=flags,
         meta_section_index=meta_sec.index,
+        platform_provides=plat_provides,
+        platform_requires=plat_requires,
     )
 
 
@@ -382,6 +438,8 @@ def read_kext_meta(path_or_bytes: str | os.PathLike[str] | bytes) -> dict:
         "version": k.meta_version,
         "kpi_abi_version": k.meta_kpi_abi,
         "flags": k.meta_flags,
+        "platform_provides": dict(k.platform_provides),
+        "platform_requires": dict(k.platform_requires),
         "sections": [(s.segname, s.sectname, s.size) for s in k.sections if not s.is_debug],
         "undef_symbols": undef,
         "defined_symbols": defined,
@@ -863,6 +921,94 @@ def check_kernel_collisions(kexts: list[ParsedKext], kernel_syms: KernelSymbols)
     return warnings
 
 
+def check_platform_abi(kexts: list[ParsedKext], kernel_syms: KernelSymbols) -> None:
+    """Enforce generic platform interface ABI versioning (__DATA_CONST,__nami_plat_abi, SYS-64).
+
+    No kext or symbol names are hard-coded here: any kext with `platform = true` (NAMI_KEXT_F_PLATFORM)
+    may stamp PROVIDES(name, ver), and consumers built against its header stamp REQUIRES(name, ver).
+    - Matching versions pass.
+    - Mismatched versions are refused (naming both versions).
+    - A consumer stamping REQUIRES(P, v) against an unversioned P is refused.
+    - An unversioned consumer (e.g. alpha5 kext or a raw manual `extern` caller) importing symbols from
+      a versioned platform P is refused.
+    - A complete unversioned pack (e.g. all alpha5 kexts together) or a standalone kext importing nothing
+      from P is not blocked here.
+    """
+    by_name = {k.meta_name: k for k in kexts}
+    owners: dict[str, set[str]] = {}
+    for k in kexts:
+        for s in k.symbols:
+            if s.is_ext and s.name and (s.is_defined or s.is_common):
+                owners.setdefault(s.name, set()).add(k.meta_name)
+
+    errors: list[str] = []
+    for k in kexts:
+        for plat, ver in sorted(k.platform_provides.items()):
+            if plat != k.meta_name:
+                errors.append(
+                    f"{k.path}: kext '{k.meta_name}@{k.meta_version}' declares platform ABI provider for "
+                    f"'{plat}' v{ver} (must match kext name)"
+                )
+            if not (k.meta_flags & NAMI_KEXT_F_PLATFORM):
+                errors.append(
+                    f"{k.path}: kext '{k.meta_name}@{k.meta_version}' provides platform '{plat}' ABI v{ver} "
+                    "but is not marked platform = true (NAMI_KEXT_F_PLATFORM)"
+                )
+
+        for plat, req_ver in sorted(k.platform_requires.items()):
+            if plat == k.meta_name:
+                errors.append(
+                    f"{k.path}: kext '{k.meta_name}@{k.meta_version}' requires its own platform ABI '{plat}' v{req_ver}"
+                )
+                continue
+            prov = by_name.get(plat)
+            if prov is None:
+                continue
+            prov_ver = prov.platform_provides.get(plat)
+            if prov_ver is None:
+                errors.append(
+                    f"{k.path}: kext '{k.meta_name}@{k.meta_version}' requires platform '{plat}' ABI v{req_ver}, "
+                    f"but '{prov.meta_name}@{prov.meta_version}' carries no platform ABI version"
+                )
+            elif prov_ver != req_ver:
+                errors.append(
+                    f"{k.path}: platform '{plat}' ABI mismatch: '{k.meta_name}@{k.meta_version}' requires v{req_ver}, "
+                    f"'{prov.meta_name}@{prov.meta_version}' provides v{prov_ver}"
+                )
+
+        mine = {s.name for s in k.symbols if s.is_ext and s.name and (s.is_defined or s.is_common)}
+        imported_by_plat: dict[str, list[str]] = {}
+        for s in k.symbols:
+            if not (s.is_undef and s.name) or s.name in mine or s.name in kernel_syms.exported:
+                continue
+            sym_owners = owners.get(s.name)
+            if not sym_owners:
+                continue
+            versioned_owners = [
+                o for o in sorted(sym_owners)
+                if o != k.meta_name and o in by_name and o in by_name[o].platform_provides
+            ]
+            if not versioned_owners or len(versioned_owners) != len(sym_owners):
+                continue
+            if any(o in k.platform_requires for o in versioned_owners):
+                continue
+            imported_by_plat.setdefault(versioned_owners[0], []).append(s.name)
+
+        for plat, syms in sorted(imported_by_plat.items()):
+            prov = by_name[plat]
+            prov_ver = prov.platform_provides[plat]
+            uniq = sorted(set(syms))
+            sample = ", ".join(uniq[:3]) + (f" (+{len(uniq) - 3} more)" if len(uniq) > 3 else "")
+            errors.append(
+                f"{k.path}: kext '{k.meta_name}@{k.meta_version}' imports {sample} from platform "
+                f"'{prov.meta_name}@{prov.meta_version}' (ABI v{prov_ver}) without a platform ABI version stamp; "
+                f"include '{prov.meta_name}'s interface header and rebuild"
+            )
+
+    if errors:
+        raise KextLinkError("\n".join(errors))
+
+
 def _section_range(lay: _KextLayout, segnames: tuple[str, ...], sectname: str) -> tuple[int, int]:
     matches = [
         s for s in (lay.rx_secs + lay.ro_secs + lay.rw_secs)
@@ -924,6 +1070,8 @@ def prelink_kexts(
     warnings = check_kernel_collisions(parsed, kernel_syms)
     for w in warnings:
         print(f"nami-kext-link: WARNING: {w}", file=sys.stderr)
+
+    check_platform_abi(parsed, kernel_syms)
 
     manifest_raw_size = MANIFEST_SIZE + len(parsed) * ENTRY_SIZE
     manifest_pages = align_up(manifest_raw_size, PAGE_SIZE)
@@ -1389,7 +1537,13 @@ def main() -> int:
     try:
         if args.cmd == "inspect":
             meta = read_kext_meta(args.kext)
-            print(f"{meta['name']}@{meta['version']} (kpi_abi={meta['kpi_abi_version']})")
+            print(f"{meta['name']}@{meta['version']} (kpi_abi={meta['kpi_abi_version']}, flags={meta['flags']:#x})")
+            if meta["platform_provides"]:
+                prov_s = ", ".join(f"{p}=v{v}" for p, v in sorted(meta["platform_provides"].items()))
+                print(f"  platform_provides: {prov_s}")
+            if meta["platform_requires"]:
+                req_s = ", ".join(f"{p}=v{v}" for p, v in sorted(meta["platform_requires"].items()))
+                print(f"  platform_requires: {req_s}")
             print(f"  sections: {len(meta['sections'])}, defined: {len(meta['defined_symbols'])}, undef: {len(meta['undef_symbols'])}")
             for s in meta["undef_symbols"]:
                 print(f"    U {s}")

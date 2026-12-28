@@ -47,12 +47,12 @@
 #include "nami_stall.h"      /* 1311 */
 #include "nami_display.h"
 #include "nami_qcom_chip.h"
+#include "nami_qcom_soc.h"
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void sweet_bootfish_stop(void);  /* bsd/dev/sweet_bootfish.c */
 extern "C" {
 void sweet_wake_stage(int stage);       /* PWR-20: osfmk/arm64/sweet_power.c */
-void sweet_cpufreq_display_changed(void);
 void sweet_pm_notify_display_changed(bool off);
 /* 1310 (bsd/dev/sweet_wakeprof.c): kern.sweet_wake_opt 0x4 = the vsync timer stops after kern.sweet_vsync_idle_ms idle */
 extern uint32_t sweet_wake_opt, sweet_vsync_idle_ms;
@@ -63,18 +63,8 @@ extern uint32_t sweet_vsync_idle_pauses, sweet_vsync_idle_resumes, sweet_vsync_i
 extern "C" {
 uint32_t sweet_mdp_rd(uint32_t off);    /* 0943: MDP registers, offset from 0x0ae00000 */
 void sweet_mdp_wr(uint32_t off, uint32_t v);
-void sweet_cpufreq_boost(int why);              /* 0970: bsd/dev/sweet_cpufreq.c */
-void sweet_cpufreq_frame(void);                 /* 1037: kern.sweet_gov_framehold */
 extern int sweet_fb_early_retire;               /* 1035: bsd/dev/sweet_gpu.c, kern.sweet_fb_early_retire */
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
-/* DSP-01: MDP SMMU bank-2 stage-1 (bsd/dev/sweet_vmmu.c) */
-int sweet_mdpmmu_enable(void);
-int sweet_mdpmmu_disable(void);
-bool sweet_mdpmmu_active(void);
-void sweet_mdpmmu_status(void);
-int sweet_mdpmmu_acquire(uint32_t surf_id, uint64_t mem_key, uint32_t *iova_out, int *slot_out);
-void sweet_mdpmmu_release(int slot);
-void sweet_mdpmmu_reap(bool all_idle);
 void sweet_m2scaler_hw_lock(void);
 void sweet_m2scaler_hw_unlock(void);
 struct processor;                               /* 0946: the present thread on a big core (osfmk/kern/sched_prim.h) */

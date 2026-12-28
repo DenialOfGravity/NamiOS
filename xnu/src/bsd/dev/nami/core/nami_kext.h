@@ -63,6 +63,55 @@ _Static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 b
 /* A platform kext: the chip layer that other kexts may call directly, one way (SYS-62). `platform = true` in kext.toml. */
 #define NAMI_KEXT_F_PLATFORM        0x1u
 
+/*
+ * Platform interface ABI records placed in __DATA_CONST,__nami_plat_abi
+ * (SYS-64).  Kept in a separate section so struct nami_kext_meta stays 96 bytes
+ * and layout-compatible with released tools.  A platform kext stamps PROVIDES
+ * with its interface header version; any consumer kext compiled against that
+ * header stamps REQUIRES with the version it saw.  tools/nami-kext-link.py and
+ * tools/build-device-kexts.py compare them generically (no hard-coded names).
+ */
+#define NAMI_PLAT_ABI_SEGMENT       "__DATA_CONST"
+#define NAMI_PLAT_ABI_SECTION       "__nami_plat_abi"
+#define NAMI_PLAT_ABI_MAGIC         "NAMIPLAT"
+#define NAMI_PLAT_ABI_PROVIDES      1u
+#define NAMI_PLAT_ABI_REQUIRES      2u
+
+struct nami_plat_abi_record {
+	char     magic[8];                       /* "NAMIPLAT" */
+	uint32_t role;                           /* NAMI_PLAT_ABI_PROVIDES or NAMI_PLAT_ABI_REQUIRES */
+	uint32_t abi_version;                    /* platform interface version (>= 1) */
+	char     platform[NAMI_KEXT_NAME_MAX];   /* NUL-terminated platform kext name */
+} __attribute__((aligned(8)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_plat_abi_record) == 64, "nami_plat_abi_record must be 64 bytes");
+#else
+_Static_assert(sizeof(struct nami_plat_abi_record) == 64, "nami_plat_abi_record must be 64 bytes");
+#endif
+
+#define NAMI_KEXT_PLATFORM_ABI_REC(sym_id, role_val, plat_str, ver_val) \
+	static const struct nami_plat_abi_record \
+	__NAMI_KEXT_PLACE_IN_SECTION(NAMI_PLAT_ABI_SEGMENT "," NAMI_PLAT_ABI_SECTION) \
+	__attribute__((used, aligned(8))) \
+	sym_id = { \
+		.magic       = { 'N', 'A', 'M', 'I', 'P', 'L', 'A', 'T' }, \
+		.role        = (uint32_t)(role_val), \
+		.abi_version = (uint32_t)(ver_val), \
+		.platform    = plat_str, \
+	}
+
+#define __NAMI_PLAT_ABI_CAT2(a, b) a##b
+#define __NAMI_PLAT_ABI_CAT(a, b)  __NAMI_PLAT_ABI_CAT2(a, b)
+
+#define NAMI_KEXT_PLATFORM_PROVIDE(plat_str, ver_val) \
+	NAMI_KEXT_PLATFORM_ABI_REC(__NAMI_PLAT_ABI_CAT(__nami_plat_abi_provide_rec_, __COUNTER__), \
+	    NAMI_PLAT_ABI_PROVIDES, plat_str, ver_val)
+
+#define NAMI_KEXT_PLATFORM_REQUIRE(plat_str, ver_val) \
+	NAMI_KEXT_PLATFORM_ABI_REC(__NAMI_PLAT_ABI_CAT(__nami_plat_abi_require_rec_, __COUNTER__), \
+	    NAMI_PLAT_ABI_REQUIRES, plat_str, ver_val)
+
 #define NAMI_KEXT_META(name_str, ver_str) NAMI_KEXT_META_FLAGS(name_str, ver_str, 0u)
 
 #define NAMI_KEXT_META_FLAGS(name_str, ver_str, kext_flags) \

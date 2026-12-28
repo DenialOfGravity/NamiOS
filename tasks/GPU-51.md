@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | paused |
+| State | done |
 | Owner | GPU-51/gemini |
 | Branch | `task/GPU-51` (worktree `~/wt27/GPU-51`) |
 | Priority | tier 2 of 4 |
@@ -100,3 +100,4 @@ Cut NamiMetal CPU encoding, transport/IOKit round-trip, kernel submit-path, and 
     - `switcher`: display CPU `891.0 / 876.3` (avg `884 ms/5s`) -> `853.0 / 830.3` (avg `842 ms/5s`, **-4.8%** on both pairs); `hitch3+` `0.6% / 0.0%` -> `0.0% / 0.0%`.
     - `cc` (GPU-bound): display CPU `3694.3 / 3703.0` -> `3708.0 / 3722.3 ms/5s`; `1v` `47.5% / 51.7%` (avg `49.6%`) -> `54.8% / 47.6%` (avg `51.2%`).
     - Stability: **22+ min clean uptime** (`1339.5 s`), `panic 0`, `CRASH 0`, `metal: all on hm`, `pa27 merge-check GPU-51: ok`.
+- 2026-12-28 08:08 coordinator/antigravity [r27-gpu51-1 (5F3F5777)]: merged: task/GPU-51 (122251b0) verified (userland) live on Pixel 5 (r27-gpu51-1, 22+ min 0 panics, hm3dtest 75/75, visiontest bit-identical, faultsDone -98.6%, Gpu::submit -60%, realuse A1/B1/A2/B2 CPU -3.2%..-4.8%, home-flicks 1v 95.8->98.7%) + 811 host tests; merged into local main [no new learnings: GPU-51 already recorded hmetal & surface learnings in ded154d1, 5623088c, and 5923462b; this close-out is the coordinator merge only]

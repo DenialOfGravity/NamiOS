@@ -93,18 +93,39 @@ static IOLock *sweet_m2_hw_lock;
 static int sweet_m2_mode = 1;
 #define IOLockAlloc() ((IOLock *)&sweet_m2_mode)
 static void sweet_m2scaler_publish_now(void) { published++; }
-/* GPU's display registers */
+/* display registers and the table the GPU driver flips through */
 #define MDP_WINDOW 0x200000u
-#define MDP 0u
-#define SSPP_DMA0 0u
-#define SSPP_VIG(n) 0u
+#define MDP_DMA(n) 0u
+#define MDP_VIG(n) 0u
+#define MDP_CTL(n) 0u
+#define MDP_CTL_FLUSH 0u
+#define MDP_FLUSH_DMA0 1u
+#define MDP_FLUSH_VIG01 2u
 #define SSPP_YSTRIDE0 0x24u
-#define CTL0_FLUSH 0u
-#define CTL0_FLUSH_DMA0 1u
+#define NAMI_IO_MAP_DEVICE 0
+static int maps;
+static void *nami_kpi_io_map(uint64_t pa, uint64_t len, int how)
+{
+	static unsigned char window[MDP_WINDOW];
+	(void)pa; (void)len; (void)how; maps++; return window;
+}
+static volatile uint8_t *sweet_mdp_window_va;
+static uint64_t sweet_mdp_window_pa;
+static void sweet_mmio_enter(const char *what, uint64_t pa) { (void)pa; if (!strcmp(what, "mdp_rd")) reads++; else writes++; }
+#define sweet_mmio_exit() ((void)0)
+static bool sweet_flip_on_dma;
+static IOLock *sweet_flip_lock;
+struct nami_display_gpu_ops { bool (*flip)(uint64_t, uint64_t); int (*flip_state)(void); };
+static struct nami_display_gpu_ops sweet_fb_gpu_ops;
+static const struct nami_display_gpu_ops *display_gpu;
+static bool sweet_fb_flip(uint64_t from, uint64_t to) { (void)from; (void)to; return true; }
+static int sweet_fb_flip_state(void) { return 0; }
+static const int sweet_fb_display_ops;
+#define nami_display_register(o) ((void)(o))
+static void nami_display_gpu_register(const struct nami_display_gpu_ops *o) { display_gpu = o; }
+static const struct nami_display_gpu_ops *nami_display_gpu(void) { return display_gpu; }
 #define A6_FB_BUF_OFF 0x1000u
-static int panel_on_dma, fb_flip = -1;
-#define a6_rd(a) (reads++, 0u)
-#define a6_wr(a, v) (writes++)
+static int fb_flip = -1;
 
 #define printf(...) SAY(__VA_ARGS__)
 @FUNCTIONS@
@@ -121,16 +142,16 @@ int main(int argc, char **argv)
 		if (!nami_fdt_init_blob(blob, n)) return 2;
 	}
 	printf("chip=%d\n", nami_qcom_chip_is_sm7250());
-#define RUN(name, call) do { logs = registered = threads = reads = writes = published = 0; call; \
-	printf("%s logs=%d registered=%d threads=%d reads=%d writes=%d published=%d\n", \
-	    name, logs, registered, threads, reads, writes, published); } while (0)
+#define RUN(name, call) do { logs = registered = threads = reads = writes = published = maps = 0; call; \
+	printf("%s logs=%d registered=%d threads=%d reads=%d writes=%d published=%d maps=%d\n", \
+	    name, logs, registered, threads, reads, writes, published, maps); } while (0)
 	RUN("icp", sweet_icp_init());
 	RUN("cam", sweet_cam_init());
 	RUN("venus", sweet_venus_init());
 	RUN("m2scaler", sweet_m2scaler_publish());
 	RUN("mdp", (sweet_mdp_wr(0x100, 1), (void)sweet_mdp_rd(0x100)));
-	RUN("stride", sweet_gpu_panel_stride(4352));
-	RUN("flip", (void)fb_flip_on());
+	RUN("stride", sweet_fb_panel_stride(4352));
+	RUN("flip", (sweet_fb_register_hooks(), published = fb_flip_on()));
 	return 0;
 }
 """
@@ -140,9 +161,11 @@ COMPILED = [
     (QCOM / "nami_cam.c", "sweet_cam_init"),
     (QCOM / "nami_venus.c", "sweet_venus_init"),
     (IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish"),
-    (QCOM / "nami_qcom_gpu.c", "sweet_mdp_rd"),
-    (QCOM / "nami_qcom_gpu.c", "sweet_mdp_wr"),
-    (QCOM / "nami_qcom_gpu.c", "sweet_gpu_panel_stride"),
+    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_reg"),
+    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_rd"),
+    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_wr"),
+    (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_panel_stride"),
+    (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_register_hooks"),
     (QCOM / "nami_qcom_gpu.c", "fb_flip_on"),
 ]
 
@@ -176,7 +199,9 @@ class ChipGate(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         d = Path(cls.tmp.name)
-        src = HARNESS.replace("@FUNCTIONS@", "\n".join(function(p, n) for p, n in COMPILED))
+        cut = "\n".join(function(p, n) for p, n in COMPILED)
+        # ARM barriers mean nothing to the host compiler
+        src = HARNESS.replace("@FUNCTIONS@", re.sub(r"__asm__ volatile \([^;]*\);", "", cut))
         (d / "gate.c").write_text(src)
         cls.exe = d / "gate"
         cc = shutil.which("clang") or shutil.which("cc")
@@ -214,6 +239,7 @@ class ChipGate(unittest.TestCase):
                 self.assertEqual(r["m2scaler"]["published"], 1)
                 self.assertEqual((r["mdp"]["reads"], r["mdp"]["writes"]), (1, 1))
                 self.assertGreater(r["stride"]["writes"], 0)
+                self.assertEqual(r["flip"]["published"], 1)
 
     def test_others_decline_with_one_line(self):
         for case, (soc, compat) in OTHER.items():
@@ -222,8 +248,8 @@ class ChipGate(unittest.TestCase):
                 self.assertFalse(known)
                 for block, c in r.items():
                     self.assertEqual(
-                        (c["registered"], c["threads"], c["reads"], c["writes"], c["published"]),
-                        (0, 0, 0, 0, 0), block)
+                        (c["registered"], c["threads"], c["reads"], c["writes"], c["published"], c["maps"]),
+                        (0, 0, 0, 0, 0, 0), block)
                 for block in ("icp", "cam", "venus", "m2scaler"):
                     self.assertEqual(r[block]["logs"], 1, block)
 

@@ -45,3 +45,7 @@ Evidence: installer/device.py flash_device/_payload_for and installer/tests/test
 ### L11 · 2026-12-28 18:09 · SYS-55/gemini-4-neon · r27-sys55-1 (2745FDFC) · observed
 EL2-to-EL1 drop on ARMv8.3+/v9 CPUs must set HCR_EL2.APK|API|EnSCXT|ATA (0x0120030080000000) followed immediately by isb before touching CPTR_EL2/CNTHCTL_EL2 (E2H=1 safety), and guard ICC_SRE_EL2 reads/writes on ID_AA64PFR0_EL1.GIC!=0; ARMv8.2 CPUs ignore the RES0 bits cleanly.
 Evidence: QEMU virt --el2 (cortex-a76 3.18s, cpu=max hw_pac=1 3.64s) and Pixel 5 SM7250 RAM boot (r27-sys55-1 verified)
+
+### L12 · 2026-12-28 23:59 · SYS-60/antigravity · r27-sys62-5 (A9AC7C6D) · observed
+shim/sde.c discovers mdp_base via FDT qcom,sde-kms (mdp_phys = 0x0ae00000 on SM7250, SM7150, and SM8150), reads MDSS_HW_VERSION (+0x000) without checking it, probes CTL0..5/VIG0..3/DMA0..3/LM0..1/PP0..1/DSC0/INTF, and performs exactly one write in normal boots: INTF_TEAR_AUTOREFRESH (+0x2b4) via sde_autorefresh(1), gated on sde.intf && sde.tear_en. Every read and written offset matches DPU 5.0 (SM8150), DPU 5.2 (SM7150), and DPU 6.1 (SM7250) identically, but DPU >= 7.0 moved INTF to 0x35000+0x1000*n (where an unguarded sde_autorefresh could write a wrong register) and DPU < 5.0 lacks CTL_INTF_ACTIVE and INTF tear-check.
+Evidence: shim/sde.c:109-188, shim/shim.c:198-199,555,696; torvalds/linux v6.14 (38fec10eb60d) dpu_5_{0,2}_*.h, dpu_hw_{ctl,intf}.c; LineageOS/android_kernel_google_msm-4.14 (fe61ffb52659) sdmmagpie-sde.dtsi, sm8150-sde.dtsi

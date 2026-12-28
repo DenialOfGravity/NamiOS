@@ -68,3 +68,4 @@ Introduce thin, versioned, vendor-neutral **southbound bus brokers** in `core/` 
 - Any peripheral kext still needs a non-bus `QcomSoC` symbol (e.g., an ADSP/QMI or SPMI helper) that shouldn't be squeezed into `nami_bus.h` — document it cleanly and keep only that specific dependency rather than over-generalizing.
 
 ## Result log
+- 2026-12-28 04:36 SYS-45/antigravity [r27-sys44-1 (9D5A607A)]: Audited all 8 periph kexts via nm (task_SYS-44-fb1ecbf199): NamiRT5514 (5 bus), NamiNFCST54J (11 bus), NamiAmpCS35L41 (4 bus + 4 SPMI -> core/nami_pmic.h), NamiHapticDRV2624 (7 bus + 4 SPMI -> core/nami_pmic.h), NamiTouchSecTS (13 bus + 1 sweet_rpmh_vreg_enable -> nami_vreg_ops), NamiFPC (14 bus in nami_fpc.c + 18 QSEE TA in nami_fpcd.c; keeps QcomSoC depends for QSEE only). Read learnings tooling L85-L91, build L16-L20, kernel L25-L27. Next: implement core/nami_bus.{h,c} and wire QcomSoC providers.

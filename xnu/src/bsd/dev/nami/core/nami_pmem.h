@@ -21,7 +21,8 @@ void nami_pmem_register_rpmh(nami_rpmh_vote_fn fn);
  * (qcom/nami_qcom_scm.c) registers here so /dev/pmem PMEM_SMC and legacy v1
  * _sweet_smc callers serialize through the same mutex without leaking QCOM
  * retry semantics into generic core/. When no vendor backend is registered,
- * nami_scm_dispatch() falls back to a raw nami_kpi_smccc_call(AUTO).
+ * nami_scm_dispatch() falls back to a raw nami_kpi_smccc_call(AUTO), which writes back
+ * x0-x7. What x[] holds after a vendor backend's call() is up to that backend.
  */
 #define NAMI_SCM_OPS_ABI_VERSION 1u
 

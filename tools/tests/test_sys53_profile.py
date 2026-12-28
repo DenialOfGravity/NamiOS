@@ -21,7 +21,7 @@ Covers:
   2. Standalone `!in_tree` SDK data-profile kext build (`nami_sample_profile_kext.c`)
      against exported `nami-kext-sdk` with `-DNAMI_KPI_ABI_V1_COMPAT=0`:
        - Zero QcomSoC / vendor symbol imports
-       - Valid NAMI_KEXT_META (KPI ABI v1) and `__DATA_CONST,__nami_init`
+       - Valid NAMI_KEXT_META (KPI ABI v2) and `__DATA_CONST,__nami_init`
        - Clean prelink check against `NAMI_NO_DRIVERS=1` kernel when present
   3. Standalone `!in_tree` compilation of `QcomSM7150Profile` and `QcomSM8150Profile`
      with `-DNAMI_KPI_ABI_V1_COMPAT=0` and zero QcomSoC dependency.

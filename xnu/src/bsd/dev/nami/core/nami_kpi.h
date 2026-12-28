@@ -55,6 +55,11 @@ struct processor *nami_kpi_thread_bind(struct processor *processor);
  * Consolidated multi-SoC MMIO & carveout mapping (SYS-43).
  * Default (flags without NAMI_IO_MAP_PERMANENT) produces an unmappable kernel_map
  * mapping suitable for nami_kpi_io_unmap().
+ *
+ * nami_kpi_io_unmap() takes the address nami_kpi_io_map() returned and the same size;
+ * neither has to be page aligned (the whole pages of the mapping are released). Never pass
+ * it a NAMI_IO_MAP_PERMANENT or ml_io_map() mapping, or one made before the VM was up
+ * (before STARTUP_SUB_KMEM): the kernel panics on those.
  */
 #define NAMI_IO_MAP_ATTR_MASK    0x0Fu
 #define NAMI_IO_MAP_DEVICE       0x00u /* Device-nGnRnE (VM_WIMG_IO) */
@@ -87,7 +92,8 @@ boolean_t   nami_kpi_pmap_valid_address(uint64_t pa);
 #define NAMI_DCACHE_POC          (0u << 4) /* Point of Coherency (default) */
 #define NAMI_DCACHE_POU          (1u << 4) /* Point of Unification */
 #define NAMI_DCACHE_PHYS         (1u << 5) /* addr is physical address (default: kernel VA) */
-#define NAMI_DCACHE_DMA_COHERENT (1u << 6) /* Hardware-coherent DMA (ACE-Lite/CCI/CMN): DMB ISH only */
+/* Hardware-coherent DMA (ACE-Lite/CCI/CMN): DMB OSH only, except that ICACHE_INV is still done. */
+#define NAMI_DCACHE_DMA_COHERENT (1u << 6)
 #define NAMI_DCACHE_FORCE        (1u << 7) /* Force clean bypassing XNU coherent-IO skip */
 
 void nami_kpi_dcache_op(uint64_t addr, size_t len, uint32_t flags);
@@ -138,6 +144,34 @@ void nami_kpi_smccc_call(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 #define NAMI_IRQ_AFFINITY_ANY    (~0ULL)    /* Pass to nami_kpi_irq_set_affinity() for 1-of-N */
 
 typedef void (*nami_irq_handler_t)(void *arg);
+
+/*
+ * Return values of the int IRQ and MSI calls here: 0, or a NEGATIVE errno. (The
+ * nami_*_register() calls elsewhere return positive errnos; compare with 0.)
+ *   -ENODEV (-19)     no GIC, or no ITS
+ *   -EINVAL (-22)     bad INTID, NULL handler, or an LPI that was not allocated
+ *   -ENOTSUP (-45)    set_affinity: the GIC has no 1-of-N routing
+ *   -ETIMEDOUT (-60)  detach: see below
+ *   its_alloc_msi may also return -ENOMEM (-12), -EBUSY (-16), -ENOSPC (-28), -ETIMEDOUT.
+ *
+ * Handlers run in interrupt context on the CPU that took the interrupt. SGIs and PPIs
+ * (INTID < 32) cannot be attached.
+ *
+ * Detach (nami_kpi_irq_detach, nami_kpi_its_msi_detach; its_free_msi likewise):
+ *   - From thread context it returns 0 once no CPU is in the handler and none will enter
+ *     it: the argument may then be freed.
+ *   - Do not hold anything the handler waits for (a lock it takes, an event it needs from
+ *     this thread). If the handler is still running after 20 ms it returns -ETIMEDOUT:
+ *     the handler is detached but still running, so keep the argument; calling detach
+ *     again waits again.
+ *   - Interrupts may be off, under the rule above.
+ *   - From interrupt context (the handler itself, another handler, a timer callback) it
+ *     detaches and returns 0 WITHOUT waiting: the handler may still be running (the
+ *     caller itself, or another CPU), so do not free the argument there.
+ *   - Do not attach the same INTID while another thread detaches it. Attaching over an
+ *     attached INTID never mixes old and new handler and argument, but does not wait
+ *     for the old handler either: detach first.
+ */
 
 int  nami_kpi_irq_attach(uint32_t intid, uint32_t flags, nami_irq_handler_t handler, void *arg);
 int  nami_kpi_irq_detach(uint32_t intid);

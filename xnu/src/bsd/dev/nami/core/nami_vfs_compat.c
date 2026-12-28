@@ -415,7 +415,7 @@ done:
 
 /*
  * Kernel-internal VFS helpers exported to NamiOS core and drop-in kexts
- * (NAMI_KPI_ABI_VERSION = 1: preserve exact sweet_vfs_* symbol names).
+ * (part of the KPI ABI: preserve the exact sweet_vfs_* symbol names).
  */
 int sweet_vfs_mkdir(const char *path, int mode);
 int sweet_vfs_symlink(const char *target, const char *link);

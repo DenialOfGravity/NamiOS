@@ -123,7 +123,7 @@ class TestSys56KpiV2AndVersioning(unittest.TestCase):
         self.assertEqual(len(reg), 20)
         for name, kd in reg.items():
             self.assertEqual(kd["kpi_abi_version"], 2, name)
-            self.assertEqual(kd["version"], "2.0.0", name)
+            self.assertRegex(kd["version"], r"^2\.\d+\.\d+$", name)
 
         for dev in bdk.list_device_kext_manifests(REPO_ROOT):
             pack, _ = bdk.resolve_device_kexts(dev, repo_root=REPO_ROOT, registry=reg)

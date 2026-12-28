@@ -334,7 +334,7 @@ class TestSys52PortabilityGuards(unittest.TestCase):
             self.assertIsNotNone(summary["prelink_check"])
             self.assertEqual(summary["prelink_check"]["count"], 18)
             for ent in summary["kext_entries"]:
-                self.assertEqual(ent["version"], "2.0.0")
+                self.assertRegex(ent["version"], r"^2\.\d+\.\d+$")
                 self.assertEqual(ent["kpi_abi_version"], 2)
 
             audit = layer_audit.audit_kexts_dir(

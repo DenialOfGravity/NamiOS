@@ -53,6 +53,7 @@ int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
 void proc_selfname(char *buf, int size);
 }
 #include "nami_kpi.h"
+#include "nami_qcom_chip.h"
 
 /* ---- SM7250 DPU 6.2 Register Offsets (from MDSS base 0x0ae00000) ---- */
 #define M2_INTR_EN              0x01010u
@@ -2115,7 +2116,8 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 static void
 sweet_m2scaler_publish_now(void)
 {
-	if (sweet_m2_published) {
+	/* SYS-60: also the nami.display.m2scaler sysctl's way in */
+	if (sweet_m2_published || !nami_qcom_chip_is_sm7250()) {
 		return;
 	}
 	if (sweet_m2_hw_lock == NULL) {
@@ -2167,6 +2169,11 @@ sweet_m2scaler_hw_unlock(void)
 extern "C" void
 sweet_m2scaler_publish(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		IOLog("SWEET M2: not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
+		    nami_board_soc(), nami_fdt_compatible());
+		return;
+	}
 	int v = sweet_m2_mode;
 	if (PE_parse_boot_argn("sweetm2scaler", &v, sizeof(v)) || PE_parse_boot_argn("sweetm2", &v, sizeof(v))) {
 		sweet_m2_mode = v;

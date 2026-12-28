@@ -34,6 +34,7 @@
 #include "nami_sysctl.h"
 #include <kern/kalloc.h>
 #include "nami_a6xx.h"
+#include "nami_qcom_chip.h"
 #include "nami_gpu_internal.h"
 #include "../core/nami_fdt.h"
 #include "nami_stall.h"    /* 1311 */
@@ -1849,6 +1850,9 @@ static int panel_on_dma;                /* DSP-07 A.1: 1 when CTL0 panel fallbac
 void
 sweet_gpu_panel_stride(uint32_t stride)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		return;         /* SYS-60: these are SM7250 display registers */
+	}
 	if (panel_on_dma) {
 		a6_wr(SSPP_DMA0 + SSPP_YSTRIDE0, stride);
 		a6_wr(CTL0_FLUSH, CTL0_FLUSH_DMA0);
@@ -1956,9 +1960,10 @@ fb_flip_on(void)
 	if (fb_flip < 0) {
 		int on = 0;
 		PE_parse_boot_argn("sweetfbflip", &on, sizeof(on));
-		fb_flip = on && A6_FB_BUF_OFF != 0;
+		/* SYS-60: a flip writes SM7250 display registers */
+		fb_flip = on && A6_FB_BUF_OFF != 0 && nami_qcom_chip_is_sm7250();
 		if (on) {
-			a6_log("present: double-buffered (%s)\n", fb_flip ? "on" : "no second buffer on this GPU");
+			a6_log("present: double-buffered (%s)\n", fb_flip ? "on" : "no second buffer, or not an SM7250");
 		}
 	}
 	return fb_flip > 0;
@@ -2142,7 +2147,7 @@ void sweet_mdp_wr(uint32_t off, uint32_t v);
 uint32_t
 sweet_mdp_rd(uint32_t off)
 {
-	if (off >= MDP_WINDOW || (off & 3)) {
+	if (off >= MDP_WINDOW || (off & 3) || !nami_qcom_chip_is_sm7250()) {
 		return 0;
 	}
 	return a6_rd(MDP + off);
@@ -2151,7 +2156,7 @@ sweet_mdp_rd(uint32_t off)
 void
 sweet_mdp_wr(uint32_t off, uint32_t v)
 {
-	if (off < MDP_WINDOW && !(off & 3)) {
+	if (off < MDP_WINDOW && !(off & 3) && nami_qcom_chip_is_sm7250()) {
 		a6_wr(MDP + off, v);
 	}
 }

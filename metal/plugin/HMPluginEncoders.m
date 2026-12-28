@@ -415,8 +415,11 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 	 * Resident Evil 4 loads its ASTC and ETC2 textures so, and drew its missing-texture magenta while these were refused. */
 	{
 		const unsigned format = hakios_metal_texture_format(to);
+		unsigned bw = 1, bh = 1, bbytes = 0;
+		const BOOL isBlock = (hakios_metal_format_block(format, &bw, &bh, &bbytes) && (bw > 1 || bh > 1)) ||
+				     (format >= 160 && format <= 167); /* PVRTC */
 
-		if (format >= 130 && format <= 236) {
+		if (isBlock) {
 			const uint8_t *base = hakios_metal_buffer_contents(from);
 
 			if (base == NULL || hakios_metal_buffer_holds_region(from, sourceOffset, to, (unsigned)sourceSize.width,

@@ -134,8 +134,10 @@
 #define IFE_CAMIF_EPOCH_IRQ     0x04a0u
 #define IFE_REG_UPDATE          0x04acu
 #define IFE_CAMIF_DEBUG         0x0c48u
+#define IFE_CAMIF_STATUS        0x0c4cu
 #define IFE_CAMIF_RAW_CROP_W    0x0ce4u
 #define IFE_CAMIF_RAW_CROP_H    0x0ce8u
+#define IFE_FLUSH_HALT_CFG      0x0f80u
 
 #define IFE_IRQ0_CAMIF_SOF      (1u << 0)
 #define IFE_IRQ0_RESET_ACK      (1u << 31)
@@ -197,8 +199,8 @@ struct nami_ife_hw_regs {
 static const struct nami_ife_hw_regs ife_hw_table[] = {
 	{
 		.name          = "vfe175_130",
-		.hw_ver_mask   = 0xfff00000u,
-		.hw_ver_val    = 0x17500000u,
+		.hw_ver_mask   = 0xffff0000u,
+		.hw_ver_val    = 0x10040000u,
 		.mnds_full_y   = IFE_MNDS_FULL_Y,
 		.mnds_full_c   = IFE_MNDS_FULL_C,
 		.full_y_rcc_en = 0x0e0cu,
@@ -250,6 +252,7 @@ ife_lookup_hw(uint32_t hw_ver)
 /* ---- IFE0 Bus Ver2 (offsets inside IFE0_PA) ---- */
 #define BUS_HW_VERSION          0x2000u
 #define BUS_CGC_OVD             0x200cu
+#define BUS_COMP_GROUP_0        0x2010u
 #define BUS_IRQ_MASK0           0x2044u
 #define BUS_IRQ_MASK1           0x2048u
 #define BUS_IRQ_CLEAR0          0x2050u
@@ -347,6 +350,8 @@ static struct {
 	bool            tpg_on;
 	uint32_t        gamma_bank;     /* 0 or 1: active ping-pong bank for Gamma16 */
 	uint32_t        wm_done_seen;   /* accumulated WM3/WM4 done mask across polls */
+	uint32_t        sof_cnt;        /* CAMIF SOF events observed by poll loop */
+	uint32_t        done_cnt;       /* complete WM3+WM4 frames observed by poll loop */
 	uint32_t        width;
 	uint32_t        height;
 	uint32_t        stride;
@@ -878,6 +883,8 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	ife.height = height;
 	ife.stride = stride;
 	ife.wm_done_seen = 0;
+	ife.sof_cnt = 0;
+	ife.done_cnt = 0;
 	ife.gamma_bank = 0;
 
 	if (!csid0_reset() || !csid0_config(phy, lanes, lane_cfg, vc, width, height)) {
@@ -967,6 +974,7 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, IFE_MODULE_ZOOM_EN, ZOOM_EN_CST | ZOOM_EN_MNDS_FULL_Y | ZOOM_EN_MNDS_FULL_C);
 	iwr(f, ife.hw->full_y_rcc_en, RCC_EN_ROUND | RCC_EN_CLAMP);
 	iwr(f, ife.hw->full_c_rcc_en, RCC_EN_ROUND | RCC_EN_CLAMP);
+	iwr(f, IFE_FLUSH_HALT_CFG, 0xaaaa0001u);
 
 	/* Bus Ver2 setup: WM3 (Y PLAIN_8) + WM4 (CbCr PLAIN_8_SWAP = NV12) */
 	iwr(f, BUS_PERF_CFG, 0x82u);
@@ -974,6 +982,7 @@ nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 	iwr(f, BUS_CGC_OVD, 0xfffffu);
 	iwr(f, BUS_TEST_CTRL, 0);
 	iwr(f, BUS_ADDR_SYNC_NO_SYNC, 0xffffffu);
+	iwr(f, BUS_COMP_GROUP_0, (1u << ife.hw->wm_full_y) | (1u << ife.hw->wm_full_c));
 	ife0_config_wm(ife.hw->wm_full_y, y_pa, width, height, stride, WM_PACKER_PLAIN8);
 	ife0_config_wm(ife.hw->wm_full_c, uv_pa, width, height / 2u, stride, WM_PACKER_PLAIN8_SWAP);
 
@@ -1024,6 +1033,7 @@ nami_ife_poll_events(void)
 	if (top & IFE_IRQ0_CAMIF_SOF) {
 		iwr(ife.ife0, IFE_IRQ_CLEAR0, IFE_IRQ0_CAMIF_SOF);
 		iwr(ife.ife0, IFE_IRQ_GLOBAL_CLEAR, 1);
+		ife.sof_cnt++;
 		ev |= NAMI_IFE_EVT_SOF;
 	}
 	uint32_t wms = bus & (BUS_IRQ1_WM3_DONE | BUS_IRQ1_WM4_DONE);
@@ -1034,6 +1044,7 @@ nami_ife_poll_events(void)
 		if ((ife.wm_done_seen & (BUS_IRQ1_WM3_DONE | BUS_IRQ1_WM4_DONE)) ==
 		    (BUS_IRQ1_WM3_DONE | BUS_IRQ1_WM4_DONE)) {
 			ife.wm_done_seen = 0;
+			ife.done_cnt++;
 			ev |= NAMI_IFE_EVT_DONE;
 		}
 	}
@@ -1104,15 +1115,26 @@ nami_ife_show_paths(const char *when)
 	}
 	vm_offset_t c = ife.csid0, f = ife.ife0;
 	printf("NAMI IFE: %s: CSID0 rx irq %#x pkts %u ecc %#x crc %u; IPP irq %#x status %#x; "
-	    "IFE0 irq %#x %#x viol %#x; bus irq %#x %#x %#x comp %#x isv %#x ccif %#x; WM3 %#x/%#x WM4 %#x/%#x\n",
+	    "IFE0 irq %#x %#x viol %#x sof %u done %u; bus irq %#x %#x %#x comp %#x isv %#x ccif %#x; WM3 %#x/%#x WM4 %#x/%#x\n",
 	    when,
 	    ird(c, CSID_RX_IRQ_STATUS), ird(c, CSID_RX_PKTS), ird(c, CSID_RX_ECC), ird(c, CSID_RX_CRC),
 	    ird(c, CSID_IPP_IRQ_STATUS), ird(c, CSID_IPP_STATUS),
 	    ird(f, IFE_IRQ_STATUS0), ird(f, IFE_IRQ_STATUS1), ird(f, IFE_VIOLATION_STATUS),
+	    ife.sof_cnt, ife.done_cnt,
 	    ird(f, BUS_IRQ_STATUS0), ird(f, BUS_IRQ_STATUS1), ird(f, BUS_IRQ_STATUS2),
 	    ird(f, BUS_COMP_ERROR), ird(f, BUS_IMAGE_SIZE_VIOL), ird(f, BUS_CCIF_VIOL),
 	    ird(f, WM_STATUS0(WM_FULL_Y)), ird(f, WM_STATUS1(WM_FULL_Y)),
 	    ird(f, WM_STATUS0(WM_FULL_C)), ird(f, WM_STATUS1(WM_FULL_C)));
+	printf("NAMI IFE: %s regs: camif_st %#x cmd %#x cfg %#x core %#x en %#x/%#x/%#x rcc %#x/%#x fh %#x; "
+	    "WM3 cfg %#x addr %#x %ux%u/%u finc %#x; WM4 cfg %#x addr %#x %ux%u/%u finc %#x\n",
+	    when,
+	    ird(f, IFE_CAMIF_STATUS), ird(f, IFE_CAMIF_CMD), ird(f, IFE_CAMIF_CFG), ird(f, IFE_CORE_CFG),
+	    ird(f, IFE_MODULE_LENS_EN), ird(f, IFE_MODULE_COLOR_EN), ird(f, IFE_MODULE_ZOOM_EN),
+	    ird(f, IFE_FULL_Y_RCC_EN), ird(f, IFE_FULL_C_RCC_EN), ird(f, IFE_FLUSH_HALT_CFG),
+	    ird(f, WM_CFG(WM_FULL_Y)), ird(f, WM_IMAGE_ADDR(WM_FULL_Y)), ird(f, WM_WIDTH(WM_FULL_Y)),
+	    ird(f, WM_HEIGHT(WM_FULL_Y)), ird(f, WM_STRIDE(WM_FULL_Y)), ird(f, WM_FRAME_INC(WM_FULL_Y)),
+	    ird(f, WM_CFG(WM_FULL_C)), ird(f, WM_IMAGE_ADDR(WM_FULL_C)), ird(f, WM_WIDTH(WM_FULL_C)),
+	    ird(f, WM_HEIGHT(WM_FULL_C)), ird(f, WM_STRIDE(WM_FULL_C)), ird(f, WM_FRAME_INC(WM_FULL_C)));
 }
 
 /* Standalone CSID0 TPG -> IFE0 NV12 hardware self-test ("c 24") */

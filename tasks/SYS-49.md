@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | doing |
+| State | paused |
 | Owner | claude |
 | Branch | `task/SYS-49` (worktree `~/wt27/SYS-49`) |
 | Priority | - |
@@ -37,3 +37,4 @@ A release cannot contain a build older than its source, and `main` cannot be pus
 - the hook is in place and `record-check.py` finds nothing
 
 ## Result log
+- 2026-12-28 11:10 SYS-49/claude [r27-ins03-1 (5F3F5777)]: merged steps 1 and 2 (46fdf0ef), host-only: alpha3's Metal build is refused, today's builds give the same files as the alpha4 pack; record-check lists 4 stale entries (flashed image, NamiMetal, cache key, namictl). Next: owner applies ~/ios27-redfin-data/scratch-SYS-49/pre-push.patch, then update state/redfin.toml. Learning on the packer is in build [no new learnings: the mechanism (packer reads the installed record) was recorded in build under SYS-48 today]

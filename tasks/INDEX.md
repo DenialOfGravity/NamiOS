@@ -9,7 +9,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 |---|---|---|---|---|---|---|---|
 | [FS-07](FS-07.md) | Free space on the iOS 27 volume: old logs, the 5.9 GiB Touch ID cache, and the unused end of its partition | FS-07/claude | tier 1 of 4 | 5/5 (a full volume stops writes and blocks apps, camera and video) / 2/5 to 4/5 by step | light for logs; one boot for the Touch ID library; step 3 needs its own go-ahead | yes: a finger for the Touch ID test; approval before the second cache is deleted and before the volume is grown | nothing |
 
-## paused (9)
+## paused (10)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -22,8 +22,9 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [SYS-06](SYS-06.md) | Bring up iOS 27.3 `nfcd` and `NearField` userland tag reading on `sweet_nfc` (ST54J) | SYS-06/antigravity | tier 3 of 4 | 4/5 (upgrades NFC in `devices/redfin/device.conf` from driver-only ST54J `CORE_INIT ok` to working iOS 27.3 userland NFC tag reading / CoreNFC) / 4/5 | medium (`pa27 cycle`, `nfcd` `oslog` with `LogNCI`, physical NFC tag tap test) | yes (hands-on tap of a physical NFC tag against the Pixel 5 back coil) | nothing (`sweet_nfc` + ST54J `CORE_INIT ok` already in `device.conf`) |
 | [TEL-07](TEL-07.md) | Wi-Fi calling: give the modem's own IMS the phone's Wi-Fi | unassigned | tier 3 of 4 | 3/5 (calls where there is Wi-Fi but no mobile signal) / 5/5 (guess: a packet forwarder between the modem and Wi-Fi, IPsec perhaps) | light for steps 1-3, medium after that | yes: SIM PIN, airplane mode with Wi-Fi on, test calls | TEL-06 (VoLTE, merged 2026-12-25) |
 | [TEL-09](TEL-09.md) | Enable cellular IPv6 on pdp_ip0 and stage Dual-SIM / eSIM (P2 eUICC + P1 DSDS) bring-up | unassigned | tier 3 of 4 | 4/5 (unlocks native IPv6 / IPv4v6 / CLAT46 cellular data on `pdp_ip0` with a small kernel patch, and lays out the staged roadmap for P2 eSIM and P1+P2 DSDS) / 2/5 for Part A (IPv6), 4/5 for Part B (Dual-SIM/eSIM) | light for Part A (1 `pa27 cycle` RAM boot, `ifconfig pdp_ip0` + IPv6 curl/ping over cellular with Wi-Fi off); heavy for Part B (SIM/eSIM provisioning, QMI_NAS muxing) | yes (SIM PIN unlock + cellular IPv6 check with Wi-Fi off; eSIM profile / Dual-SIM testing if Part B is pursued) | TEL-02 (done), TEL-03 (done); **shares `sweet_ipa.c:1510` IPv6 TX fix with `TEL-07`** |
+| [SYS-49](SYS-49.md) | Releases take only builds that match main; no push while redfin.toml misses what done tasks installed | claude | - | 4/5 / 2/5 | none | no | nothing |
 
-## todo (8)
+## todo (7)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -34,7 +35,6 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [GPU-55](GPU-55.md) | Advanced 3D and Metal 3/4 parity roadmap (VFTs, nested argbufs, BinaryArchive, ResidencySet, ICBs, Metal 4) | unassigned | tier 3 of 4 | 4/5 (closes remaining CoreImage 90-fn uber shader, MetalFX, CoreRE GPU-driven mesh, VFX, WebGPU, and Metal 4 API gaps feasible on Adreno 620) / 5/5 | medium (host tests + `ir3sweep` coverage gates first, then staged `hm3dtest` + framework/app verification on device) | no (staged sub-milestones; ask for hands-on check only when unlocking major visual features) | `GPU-50` (AIR->NIR compiler fixes), `GPU-53` (capability/format/MSAA baseline) |
 | [USR-17](USR-17.md) | Boot-stability follow-ups — early query_displays race, boot widget watchdog kills, and post-KRN-15 silent-death verification | unassigned | tier 3 of 4 | 3/5 (cleans up early-boot `chronod`/`replicatord`/`contextstored` `SIGABRT`s and widget watchdog kills so widgets load cleanly on the first try after boot, and closes the `PWR-25` <80 s silent-death question post-`KRN-15`) / 3/5 | medium (repeat RAM boots to verify post-`KRN-15` boot reliability + `pa27 trace` / `klog` profiling of t=40–130 s boot CPU/thermal/backboardd startup) | no (optional visual check that widgets populate on first try after boot) | KRN-15 (done), USR-12 (done), PWR-25 (done) |
 | [USR-21](USR-21.md) | Faster digital zoom on the CPU camera path (integer code from CowiOS) | unassigned | tier 4 of 4 | 2/5 (zoomed preview and video on the CPU path only) / 1/5 | light (Camera at 2x, before and after) | optional (a look at the zoomed picture) | SYS-40 (decide after it: the hardware path may make this unnecessary) |
-| [SYS-49](SYS-49.md) | Releases take only builds that match main; no push while redfin.toml misses what done tasks installed | unassigned | - | ?/5 / ?/5 | none / light / heavy | no | nothing |
 
 ## done (179)
 

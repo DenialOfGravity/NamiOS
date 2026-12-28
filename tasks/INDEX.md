@@ -9,6 +9,12 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 |---|---|---|---|---|---|---|---|
 | [FS-07](FS-07.md) | Free space on the iOS 27 volume: old logs, the 5.9 GiB Touch ID cache, and the unused end of its partition | FS-07/claude | tier 1 of 4 | 5/5 (a full volume stops writes and blocks apps, camera and video) / 2/5 to 4/5 by step | light for logs; one boot for the Touch ID library; step 3 needs its own go-ahead | yes: a finger for the Touch ID test; approval before the second cache is deleted and before the volume is grown | nothing |
 
+## blocked (1)
+
+| Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
+|---|---|---|---|---|---|---|---|
+| [SYS-61](SYS-61.md) | Limits of KPI v2: tie kexts to the kernel build they need, close the export list, and check dependencies at boot | unassigned | tier 3 of 4 | 4/5 (a mismatched kext is refused with a clear message, not a crash) / 3/5 | light (one or two RAM boots) | yes: agree the policy after step 1 | SYS-62 (it settles which kexts depend on which, and which `_nami_*` symbols exist). The build check, step 2, does not need it and can go earlier |
+
 ## paused (12)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
@@ -26,7 +32,7 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [INS-06](INS-06.md) | Self-contained installer program for Windows, macOS and Linux with a kext manager | claude | high | 5/5 / 4/5 | light (one start of an image it built; not done yet) | yes: merge and push, GitHub Pages setting, a test on the phone | INS-05 (the website; this branch contains it) |
 | [SYS-54](SYS-54.md) | Tell a computer over USB which kernel and kexts run, and make the USB network work without setup | unassigned | after INS-06 is merged | 4/5 (the installer's kext manager can then show what a connected phone runs) / 2/5 for step 1, 2/5 for step 2, 4/5 for step 3 | light (RAM boots; step 3 needs a Windows computer on the cable) | no for steps 1 and 2; yes for the Windows check of step 3 | INS-06 (the installer side, already written and tested against a pretend phone) |
 
-## todo (9)
+## todo (8)
 
 | Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |
 |---|---|---|---|---|---|---|---|
@@ -36,7 +42,6 @@ The task file is the truth. Live view with activity and STALE flags: `pa27 tasks
 | [SYS-64](SYS-64.md) | Fingerprint through the core, and one versioned QcomSoC interface (SYS-62 steps 5 to 7) | unassigned | tier 2 of 4 | 5/5 (finishes the kext separation: no unversioned links are left) / 4/5 | light (one or two RAM boots), only after SYS-62 step 4 is finished with the phone | yes: a finger for the fingerprint test | SYS-62 step 4 for the phone and for the final build; the code can be written before |
 | [GPU-54](GPU-54.md) | Kernel 4-ring GPU priority, cross-process MTLSharedEvent, idle BO reclaim, L3/thermal balance, and HM_SHOWN expansion (G1.3, G1.4, G4.1-G4.4, Perf #11, #13) | unassigned | tier 3 of 4 | 4/5 (isolates foreground apps from background GPU jobs across 4 A620 rings, adds real GPU-ring cross-process `MTLSharedEvent` sync, reclaims idle daemon GPU memory, adds per-PID hang tracking, balances L3/GPU thermals, and brings Camera/daemons into `HM_SHOWN`) / 4/5 | heavy (multiple `pa27 cycle` RAM boots, 4-ring preemption & hang stress tests, cross-process event tests, memory/thermal soaks, Camera/daemon jetsam checks) | optional (hands-on Camera / thermal feel check if `Camera` `HM_SHOWN` or thermal policy changes) | `GPU-48` (kernel GPU locking & coherency fixes); coordinate `Camera`/`cameracaptured` `HM_SHOWN` with `SYS-04` |
 | [GPU-55](GPU-55.md) | Advanced 3D and Metal 3/4 parity roadmap (VFTs, nested argbufs, BinaryArchive, ResidencySet, ICBs, Metal 4) | unassigned | tier 3 of 4 | 4/5 (closes remaining CoreImage 90-fn uber shader, MetalFX, CoreRE GPU-driven mesh, VFX, WebGPU, and Metal 4 API gaps feasible on Adreno 620) / 5/5 | medium (host tests + `ir3sweep` coverage gates first, then staged `hm3dtest` + framework/app verification on device) | no (staged sub-milestones; ask for hands-on check only when unlocking major visual features) | `GPU-50` (AIR->NIR compiler fixes), `GPU-53` (capability/format/MSAA baseline) |
-| [SYS-61](SYS-61.md) | Limits of KPI v2: tie kexts to the kernel build they need, close the export list, and check dependencies at boot | unassigned | tier 3 of 4 | 4/5 (a mismatched kext is refused with a clear message, not a crash) / 3/5 | light (one or two RAM boots) | yes: agree the policy after step 1 | SYS-62 (it settles which kexts depend on which, and which `_nami_*` symbols exist). The build check, step 2, does not need it and can go earlier |
 | [USR-17](USR-17.md) | Boot-stability follow-ups — early query_displays race, boot widget watchdog kills, and post-KRN-15 silent-death verification | unassigned | tier 3 of 4 | 3/5 (cleans up early-boot `chronod`/`replicatord`/`contextstored` `SIGABRT`s and widget watchdog kills so widgets load cleanly on the first try after boot, and closes the `PWR-25` <80 s silent-death question post-`KRN-15`) / 3/5 | medium (repeat RAM boots to verify post-`KRN-15` boot reliability + `pa27 trace` / `klog` profiling of t=40–130 s boot CPU/thermal/backboardd startup) | no (optional visual check that widgets populate on first try after boot) | KRN-15 (done), USR-12 (done), PWR-25 (done) |
 | [USR-21](USR-21.md) | Faster digital zoom on the CPU camera path (integer code from CowiOS) | unassigned | tier 4 of 4 | 2/5 (zoomed preview and video on the CPU path only) / 1/5 | light (Camera at 2x, before and after) | optional (a look at the zoomed picture) | SYS-40 (decide after it: the hardware path may make this unnecessary) |
 

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | blocked |
 | Owner | unassigned |
 | Branch | `task/SYS-61` (worktree `~/wt27/SYS-61`) |
 | Priority | tier 3 of 4 |
@@ -74,4 +74,4 @@ a stated, checked promise about what stays stable.
 - The build check would force users to download every kext again for each kernel update: that is the owner's choice.
 
 ## Result log
-
+- 2026-12-29 00:05 SYS-61/antigravity [r27-sys62-5 (A9AC7C6D)]: step 1 proposal committed (docs/sys61-kext-policy.md + tasks/SYS-61.md, host-only). OWNER ACTION: decide two-class kext policy + 20-kext sorting, then kernel UUID vs header-hash and alpha5 transition. Learnings read: build L24-L33 (L29 weak stubs, L30-L31 mkimage/merge-check), kernel, tooling L1-L8.

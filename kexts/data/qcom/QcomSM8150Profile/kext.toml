@@ -15,6 +15,7 @@ in_tree = false
 generic = false
 depends = []
 description = "Qualcomm SM8150 (msmnile) Adreno 640 & PM8150/PM8150B/PM8150L data profile"
+feature = "settings for this chip's graphics and charging"
 sources = [
   "src/nami_qcom_sm8150_profile.c",
 ]

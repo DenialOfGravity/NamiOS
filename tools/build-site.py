@@ -119,7 +119,7 @@ def load_community(root: Path, kexts: dict[str, dict], codenames: set[str]) -> l
     for path in sorted((root / "kexts" / "community").glob("*.toml")):
         where, doc = f"kexts/community/{path.name}", _toml(path)
         kext, dl = dict(doc.get("kext", {})), doc.get("download", {})
-        replaces, tested_on = kext.pop("replaces", ""), kext.pop("tested_on", [])
+        replaces, tested_on, category = kext.pop("replaces", ""), kext.pop("tested_on", []), kext.pop("category", "")
         bad = _check_fields(where, kext, COMMUNITY_KEYS) + _check_fields(f"{where} [download]", dl, DOWNLOAD_KEYS)
         if bad:
             errs += bad
@@ -130,6 +130,8 @@ def load_community(root: Path, kexts: dict[str, dict], codenames: set[str]) -> l
             bad.append(f"{where}: {kext['name']} is the name of a NamiOS kext; pick another and set 'replaces'")
         if replaces and replaces not in kexts:
             bad.append(f"{where}: 'replaces' names an unknown kext: {replaces}")
+        if category and category not in (known := {k["category"] for k in kexts.values()}):
+            bad.append(f"{where}: category must be one of: {', '.join(sorted(known))}")
         if not re.fullmatch(r"\d+\.\d+\.\d+", kext["version"]):
             bad.append(f"{where}: version must be MAJOR.MINOR.PATCH")
         bad += [f"{where}: {f} must start with https://" for f, v in (("source", kext["source"]), ("url", dl["url"]))
@@ -145,7 +147,7 @@ def load_community(root: Path, kexts: dict[str, dict], codenames: set[str]) -> l
             if unknown:
                 bad.append(f"{where}: {field} names unknown phones: {', '.join(unknown)}")
         errs += bad
-        entries.append({**kext, "replaces": replaces, "tested_on": tested_on, "download": dl})
+        entries.append({**kext, "replaces": replaces, "tested_on": tested_on, "category": category, "download": dl})
     if errs:
         raise SiteError("\n".join(errs))
     return entries

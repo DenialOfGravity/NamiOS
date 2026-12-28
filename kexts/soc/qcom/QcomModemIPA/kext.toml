@@ -11,6 +11,7 @@ in_tree = true
 generic = false
 depends = ["QcomSoC", "QcomAudioADSP"]
 description = "Qualcomm MPSS modem, IPCC/GLINK/QRTR, QMUX, SSR, IPA, EFS, IMS, and GNSS"
+feature = "mobile network and GPS"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_bb.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qmux.c",

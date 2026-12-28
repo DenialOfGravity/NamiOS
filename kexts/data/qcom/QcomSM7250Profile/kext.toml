@@ -14,6 +14,7 @@ in_tree = true
 generic = false
 depends = []
 description = "Qualcomm SM7250 (lito) Adreno 620 & PM8150/PM7250B/PM8150L data profile"
+feature = "settings for this chip's graphics and charging"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_sm7250_profile.c",
 ]

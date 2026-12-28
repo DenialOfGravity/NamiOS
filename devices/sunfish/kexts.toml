@@ -38,3 +38,19 @@ kexts = [
   "NamiPMICQcom",
   "NamiRT5514",
 ]
+
+# Chips on this phone that no kext drives yet. The installer warns about them until a kext of that category is added.
+[[missing]]
+category = "periph/panel"
+feature = "screen"
+chip = "Samsung SOFEF01"
+
+[[missing]]
+category = "periph/touch"
+feature = "touch"
+chip = "STMicro FTM5"
+
+[[missing]]
+category = "periph/nfc"
+feature = "NFC"
+chip = "ST21NFC"

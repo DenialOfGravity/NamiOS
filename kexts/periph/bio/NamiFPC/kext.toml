@@ -13,6 +13,7 @@ generic = false
 # dependency remains solely for nami_fpcd.c's QSEECOM TrustZone TA (sweet_qsee_*).
 depends = ["QcomSoC"]
 description = "FPC1020/FPC1540 Touch ID fingerprint sensor & daemon bridge"
+feature = "Touch ID"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_fpc.c",
   "xnu/src/bsd/dev/nami/periph/nami_fpcd.c",

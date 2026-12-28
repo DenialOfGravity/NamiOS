@@ -26,10 +26,10 @@ from installer import selftest as selftest_mod
 from installer import bootimg
 from installer.bootimg import BootImage
 from installer.builder import build_boot_image
-from installer.device import boot_twrp_ram, flash_boot_image, flash_device, read_boot_image
+from installer.device import boot_checksum, boot_twrp_ram, flash_boot_image, flash_device, probe_device, read_boot_image, restart_to_fastboot
 from installer.ext4 import Ext4Image
 from installer.fat import FatImage
-from installer.kexts import KextManager, _same
+from installer.kexts import KextManager, _same, image_name, phone_key
 from installer.phone import PhoneSystem
 from installer.server import create_server
 from installer.twrp import build_twrp_zip
@@ -245,6 +245,64 @@ def test_an_image_whose_kext_files_are_elsewhere(system, monkeypatch):
         manager.save(img, [], keep=["touch"], log=quiet)
 
 
+def test_names_for_images():
+    assert [image_name(n) for n in (" No NFC (test) 1.2 ", "a.img", "B.IMG")] == ["No NFC (test) 1.2.img", "a.img", "B.img"]
+    for bad in ("", " ", "../x", "a/b", "a\\b", "a:b", ".hidden", "-x", "dot.", "con", "NUL.img", "x" * 101, "a\nb"):
+        with pytest.raises(InstallerError, match="Invalid name"):
+            image_name(bad)
+
+
+def test_save_under_a_name(system):
+    manager, img, _kext = system
+    was = img.read_bytes()
+    assert Path(manager.save(img, [], keep=["touch"], log=quiet, name="No panel")["path"]) == manager.output_dir / "No panel.img"
+    assert manager.save_copy(img, "The same").read_bytes() == was
+    for again in (lambda: manager.save(img, [], keep=["panel"], log=quiet, name="No panel"), lambda: manager.save_copy(img, "The same")):
+        with pytest.raises(InstallerError, match="already"):
+            again()
+    assert [k["name"] for k in manager.describe(manager.output_dir / "No panel.img")["kexts"]] == ["touch"]
+
+
+def test_an_image_that_is_tried_first(system):
+    """It is not among the saved ones until the user keeps it, and there is only one."""
+    manager, img, _kext = system
+    first = manager.try_out(img, [], ["touch"], "one", log=quiet)
+    second = manager.try_out(first, [], [], "two", log=quiet)       # made from the one it replaces
+    assert manager.trial() == second and not first.exists() and manager.images() == [img]
+    with pytest.raises(InstallerError, match="already"):
+        manager.keep_trial(img.stem)
+    kept = manager.keep_trial("mine")
+    assert set(manager.images()) == {img, kept} and manager.trial() is None
+    with pytest.raises(InstallerError, match="no longer exists"):
+        manager.keep_trial("again")
+    manager.try_out(img, [], [], "three", log=quiet)
+    manager.drop_trial()
+    assert manager.trial() is None and set(manager.images()) == {img, kept}
+
+
+def test_what_was_seen_on_a_phone(system):
+    manager, img, _kext = system
+    sha = hashlib.sha256(img.read_bytes()).hexdigest()
+    assert manager.seen() == {}
+    manager.note("SERIAL1", "redfin", "_a", sha)
+    manager.note("SERIAL2", "bramble", "_b", "0" * 64)
+    assert manager.seen()[phone_key("SERIAL1")]["sha256"] == sha and len(manager.seen()) == 2
+    assert not any(b"SERIAL" in p.read_bytes() for p in manager.phone_dir.iterdir())
+    assert manager.with_checksum(sha) == img and manager.with_checksum("0" * 64) is None and manager.with_checksum("") is None
+
+
+def test_every_phone_has_what_the_warnings_need():
+    """The page says which feature is missing, by the kext's or the chip's."""
+    manager = KextManager(Path("none"), Path("none"))
+    phones, about = manager.phones(), manager.about()
+    assert {"redfin", "bramble", "flame"} <= set(phones)
+    for code, p in phones.items():
+        assert p["kexts"] and set(p["kexts"]) <= set(about), code
+        assert all(about[n]["feature"] for n in p["kexts"]), code
+        assert all(m["category"] and m["feature"] and m["chip"] for m in p["missing"]), code
+    assert not phones["redfin"]["missing"]
+
+
 def test_direct_calls_between_kexts_are_found():
     """Branches both ways, page addresses and pointers; not what only looks close."""
     va, others = 0xfffffe0008800000, {"up": [(0xfffffe0008810000, 0x4000), (0xfffffe0008820000, 0x4000)], "down": [(0xfffffe00087f0000, 0x4000)]}
@@ -279,7 +337,7 @@ def test_kexts_that_cannot_work_are_refused(system):
     other_abi, private, again = (manager.add([k])[0] for k in (
         kext("newabi", kpi_abi=9), kext("private", undef_symbol="_nobody_has_this"), kext("touch", version="3.0.0")))
     for chosen, why in (([*ids, other_abi.id], "kernel interface 9"), ([private.id], "_nobody_has_this"), ([*ids, again.id], "twice"),
-                        (["0" * 64], "gone")):
+                        (["0" * 64], "missing from")):
         with pytest.raises(InstallerError, match=why):
             manager.save(img, chosen, log=quiet)
     assert hashlib.sha256(img.read_bytes()).digest() == before
@@ -387,7 +445,7 @@ class FakePhone:
         elif "cat /dev/block/by-name/boot" in text:
             out = self.boot
         elif "sha256sum /dev/block" in text:
-            out = hashlib.sha256(self.boot).hexdigest().encode()
+            out = hashlib.sha256(self.boot).hexdigest().encode() + b"  /dev/block/x\n"
         elif " push " in text:
             self.pushed = Path(cmd[-2]).read_bytes()
         elif "sha256sum /tmp" in text:
@@ -439,7 +497,7 @@ def test_start_from_memory(tmp_path: Path, monkeypatch, mode):
 
 @pytest.mark.parametrize("phone_is,returns,why,restarts", [
     ({"mode": "twrp", "product": "bramble"}, True, "bramble", 0), ({"mode": "none"}, True, "Connect", 0),
-    ({"mode": "twrp", "unlocked": "no"}, True, "locked", 1), ({"mode": "twrp"}, False, "does not see it", 1),
+    ({"mode": "twrp", "unlocked": "no"}, True, "locked", 1), ({"mode": "twrp"}, False, "did not appear", 1),
 ])
 def test_no_start_from_memory_when_something_is_wrong(tmp_path: Path, monkeypatch, phone_is, returns, why, restarts):
     clock = iter(range(0, 10000, 10))
@@ -451,6 +509,36 @@ def test_no_start_from_memory_when_something_is_wrong(tmp_path: Path, monkeypatc
     with pytest.raises(InstallerError, match=why):
         flash_device("ram-boot", boot_img=tmp_path / "new.img", log=quiet, runner=fake)
     assert len(fake.log) == restarts
+
+
+def test_restart_to_fastboot(monkeypatch):
+    monkeypatch.setattr("installer.device.time.sleep", lambda _s: None)
+    monkeypatch.setattr(phone, "restart", lambda: pytest.fail("a pretended phone must never restart a real one"))
+    for mode, restarts in (("fastboot", 0), ("twrp", 1), ("android", 1)):
+        fake = FakePhone(monkeypatch, mode)
+        assert restart_to_fastboot("redfin", quiet, fake).mode == "fastboot" and len(fake.log) == restarts
+    for wrong, why in (({"mode": "none"}, "Connect"), ({"mode": "twrp", "product": "bramble"}, "connected phone is 'bramble'")):
+        fake = FakePhone(monkeypatch, **wrong)
+        with pytest.raises(InstallerError, match=why):
+            restart_to_fastboot("redfin", quiet, fake)
+        assert not fake.log
+
+
+def test_checksum_of_the_boot_slot(monkeypatch):
+    for mode, slot, want in (("twrp", "b", hashlib.sha256(b"old boot image").hexdigest()), ("twrp", "", ""), ("fastboot", "b", "")):
+        fake = FakePhone(monkeypatch, mode, slot=slot)
+        assert boot_checksum(probe_device(runner=fake), fake) == want
+
+
+def test_a_running_phone_is_told_to_restart():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    s.settimeout(0.3)
+    assert not phone.restart("127.0.0.1", s.getsockname()[1])       # not the phone's network: nothing is sent
+    with pytest.raises(TimeoutError):
+        s.recv(100)
+    assert phone.restart("127.0.0.1", s.getsockname()[1], network="127.") and s.recv(100) == b"reboot"
+    s.close()
 
 
 def test_a_cut_off_copy_of_the_boot_image_is_refused(tmp_path: Path, monkeypatch):
@@ -516,6 +604,51 @@ def test_the_page_answers_only_to_its_own_address(tmp_path: Path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_the_kext_page_and_what_it_refuses(tmp_path: Path, system, monkeypatch):
+    manager, img, _kext = system
+    monkeypatch.setattr("installer.server.probe_device", lambda: pytest.fail("no phone is needed for this"))
+    httpd, state = create_server("127.0.0.1", 0, tmp_path / "in", manager.output_dir, tmp_path / "work", pf27_dir=tmp_path / "none")
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def post(path, **body):
+        con = http.client.HTTPConnection(*httpd.server_address[:2], timeout=10)
+        con.request("POST", path, json.dumps(body), {"Content-Type": "application/json", "X-Installer-Token": state.token})
+        r = con.getresponse()
+        return r.status, json.loads(r.read())
+    try:
+        trial = state.kexts.try_out(img, [], ["touch"], "try", log=quiet)
+        status, answer = post("/api/kexts/start", image=str(trial), write=True, confirmed=True)
+        assert status >= 400 and "Save the image first" in answer["error"] and not state.jobs.snapshot()["running"]
+        now = state.kext_state(running=str(trial))
+        assert now["trial"]["name"] == "try" and now["phone_image"]["path"] == str(trial) and [i["path"] for i in now["images"]] == [str(img)]
+        assert post("/api/kexts/trial", keep=False)[0] == 200 and not trial.exists()
+        assert state.kext_state(running=str(trial))["phone_image"] is None      # the phone still runs it
+        state.kexts.note("S1", "redfin", "_a", hashlib.sha256(img.read_bytes()).hexdigest())
+        assert state.kext_state()["phone_image"]["path"] == str(img) and state.kext_state(running="-")["phone_image"] is None
+        assert state.kext_state(key="another phone")["phone_image"] is None
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_kexts_for_a_phone_without_a_pack_of_its_own(tmp_path: Path, system, monkeypatch):
+    """Kexts are built per chip, so another phone's pack serves; what it lacks is named."""
+    manager, _img, kext = system
+    httpd, state = create_server("127.0.0.1", 0, tmp_path / "in", manager.output_dir, tmp_path / "work", pf27_dir=tmp_path / "none")
+    httpd.server_close()
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    for p in (kext("panel"), kext("touch")):
+        shutil.copy(p, pack)
+    monkeypatch.setattr(state.kexts, "phones", lambda: {"flame": {"model": "Pixel 4", "kexts": ["touch", "nfc"]}, "redfin": {"model": "Pixel 5", "kexts": []}})
+    monkeypatch.setattr(releases, "newest", lambda code: {"tag": "v1", "files": {"kexts": {}}} if code == "redfin" else None)
+    monkeypatch.setattr(releases, "fetch", lambda *_a, **_k: pack)
+    got = state.get_kexts_for("flame", quiet, quiet)
+    assert ([k["name"] for k in got["added"]], got["not_there"], got["device"], got["tag"]) == (["touch"], ["nfc"], "flame", "v1")
+    with pytest.raises(InstallerError, match="not supported"):
+        state.get_kexts_for("walleye", quiet, quiet)
 
 
 def test_a_closed_window_is_noticed(tmp_path: Path):

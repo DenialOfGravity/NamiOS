@@ -69,6 +69,7 @@ in_tree = false                   # true if the sources are in xnu/src/
 generic = false                   # true only if it needs no particular hardware
 depends = []                      # other kexts that must be in the same pack
 description = "One-line summary"
+feature = "screen"                # what stops working without it; the installer shows this in its "Missing kexts" warning
 include_dirs = []                 # optional
 extra_cflags = []                 # optional
 sources = [

@@ -29,6 +29,7 @@ devices = ["bramble", "barbet"]   # codenames from devices/, or ["any"]
 verification = "host-only"        # host-only | verified (driver) | verified (userland) | human-verified
 tested_on = []                    # codenames it ran on; required unless host-only
 replaces = ""                     # optional: the NamiOS kext to leave out when using this one
+category = "periph/touch"         # optional: what it drives, as in kexts/**/kext.toml. The installer then stops warning that it is missing
 
 [download]
 url = "https://github.com/you/my-kext/releases/download/v1.0.0/MyTouchFTM5.kext"

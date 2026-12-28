@@ -11,6 +11,7 @@ in_tree = true
 generic = false
 depends = ["QcomSoC"]
 description = "Qualcomm PMIC SMB5 charger/BCL, power/volume keys, and QPNP flash/torch LED"
+feature = "charging, buttons and torch"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_charger.c",
   "xnu/src/bsd/dev/nami/periph/nami_keys.c",

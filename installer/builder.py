@@ -1092,7 +1092,7 @@ def run_build(
             log(f"  moved {len(moved)} staged system apps into /Applications/")
 
         # Patch /sbin/launchd & /System/Library/xpc/launchd.plist
-        stage("patch_system", 58, "Adding NamiOS to the system...")
+        stage("patch_system", 58, "Installing NamiOS files...")
         launchd_in, launchd_out = cfg.work_dir / "launchd.stock", cfg.work_dir / "launchd.patched"
         launchd_in.write_bytes(tree.read("sbin/launchd"))
         run_tool("tools/launchd-fips-noverify.py", [launchd_in, launchd_out, "--no-reboot-task", "sysstatuscheck"], cfg.repo_root)

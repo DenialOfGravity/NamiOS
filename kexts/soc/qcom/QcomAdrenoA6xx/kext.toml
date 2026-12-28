@@ -11,6 +11,7 @@ in_tree = true
 generic = false
 depends = ["QcomSoC", "QcomDisplayMDSS"]
 description = "Qualcomm Adreno A6xx GPU, GMU, LLCC, memory pool, and IOAcceleratorES"
+feature = "graphics"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_gpu.c",
   "xnu/src/bsd/dev/nami/qcom/nami_gpu_perf.c",

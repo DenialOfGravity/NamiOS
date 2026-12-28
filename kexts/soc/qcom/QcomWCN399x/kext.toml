@@ -11,6 +11,7 @@ in_tree = true
 generic = false
 depends = ["QcomSoC", "QcomModemIPA"]
 description = "Qualcomm WCN399x Wi-Fi (802.11ac) and Bluetooth HCI"
+feature = "Wi-Fi and Bluetooth"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_bt.c",
   "xnu/src/bsd/dev/nami/qcom/flame_sta.c",

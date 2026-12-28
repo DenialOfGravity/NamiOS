@@ -65,4 +65,4 @@ After the clock has been right once, every later boot starts with the right time
 - Setting the clock between root mount and launchd upsets APFS or iOS timers (`mach_absolute_time` must not move).
 
 ## Result log
-
+- 2026-12-28 05:40 KRN-21/antigravity [r27-sys46-2 (0E1C6067)]: studied SYS-44 nami_rtc.{h,c}, clock.c, bsd_init.c, apfs_rw.c, nami_passcode.c, and learnings (perf L14, apfs L3/L6/L12/L13, power L32, kernel L14/L26) / implementing offset persistence in core/nami_rtc.{h,c} and host unit tests

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | blocked |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/SYS-61` (worktree `~/wt27/SYS-61`) |
 | Priority | tier 3 of 4 |
@@ -85,3 +85,4 @@ a stated, checked promise about what stays stable.
 
 ## Result log
 - 2026-12-29 00:05 SYS-61/antigravity [r27-sys62-5 (A9AC7C6D)]: step 1 proposal committed (docs/sys61-kext-policy.md + tasks/SYS-61.md, host-only). OWNER ACTION: decide two-class kext policy + 20-kext sorting, then kernel UUID vs header-hash and alpha5 transition. Learnings read: build L24-L33 (L29 weak stubs, L30-L31 mkimage/merge-check), kernel, tooling L1-L8.
+- 2026-12-29 00:15 SYS-61/antigravity [r27-sys62-noscan (A9AC7C6D)]: step 1 settled (host-only): owner approved two-class policy (5 portable now + migrate 5 peripheral kexts to portable, 10 build-bound, SDK default portable), Kernel LC_UUID build stamp, and strict-on-new/compatible-on-alpha5 transition. Steps 2-6 wait for SYS-62 and SYS-64. [no new learnings: owner decisions recorded; kernel mechanism learning already logged on previous checkpoint]

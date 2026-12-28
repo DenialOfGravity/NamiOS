@@ -115,7 +115,7 @@ The base kernel contains no drivers. The Pixel 5 adds **17 kexts**, which are li
 - **A new driver** needs a source file, a `kext.toml` and a line in the phone's `kexts.toml`. After a change, rebuilding one kext takes seconds.
 - **Drivers do not depend on the phone.** Panel, touch and audio chips reach their bus through a common interface, not through Qualcomm code.
 - **Mismatches are caught.** Every interface has a version, and a kext that does not fit is refused.
-- **No kernel build needed.** `tools/mk-nami-kext.py --export-sdk` makes a kext SDK with all headers and tools; new releases include it.
+- **No kernel build needed.** The kext SDK has the headers and tools to compile and check a kext. Releases after `v27.3-alpha3` will include it.
 
 Full guide: **[docs/building-and-releasing-kexts.md](docs/building-and-releasing-kexts.md)**. List of kexts: [kexts/README.md](kexts/README.md).
 

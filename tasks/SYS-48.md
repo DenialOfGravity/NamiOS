@@ -49,4 +49,4 @@ The SDK alone builds the same `.kext` as a repository with a kernel build, and c
 - Of the `Kernel.framework` headers that compile alone after a kernel build, 18 do not with the SDK: 17 need `corecrypto`, and
   `sys/kern_memorystatus_freeze.h` needs a private header.
 - `tools/mk-release.py` made a full pack that passed its denylist and secret scan.
-- `make -C metal test`: 530 tests, 0 failed. `metal-mesa`: see the checkpoint.
+- `make -C metal test`: 530 tests, 0 failed. With Mesa (`metal-mesa`): 531 and 262 tests, 0 failed, and the bundle for the phone builds.

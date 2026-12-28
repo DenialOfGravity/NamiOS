@@ -12,7 +12,7 @@ import os
 import sys
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.5.0"
 
 INSTALLER_DIR = Path(__file__).resolve().parent
 REPO_ROOT = INSTALLER_DIR.parent

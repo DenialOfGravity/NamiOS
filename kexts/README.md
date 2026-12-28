@@ -5,6 +5,8 @@ kexts it needs by name in a short `devices/<codename>/kexts.toml`.
 
 How to write, build, pack and release kexts: [docs/building-and-releasing-kexts.md](../docs/building-and-releasing-kexts.md).
 
+Kexts that other people build and host are listed in [community/](community/README.md) and on the project website.
+
 ## The kexts
 
 18 kexts are `verified` on the Pixel 5 (`redfin`) (17 logic drivers + `QcomSM7250Profile`). `NamiCoreCrypto`, `NamiAMFI` and `QcomSoC` have also run in QEMU. Two out-of-tree data-profile kexts (`QcomSM7150Profile`, `QcomSM8150Profile`) carry experimental sibling Snapdragon tables.

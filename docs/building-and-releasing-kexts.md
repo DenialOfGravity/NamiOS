@@ -308,8 +308,9 @@ On the maintainer's machine the same steps are `pa27 kexts --only NAME`, `MKIMAG
 ./installer/ios27-installer build --inputs ~/namios-inputs --kexts ./namios-kexts-redfin-v27.3.tar.gz --output ~/namios-out
 ```
 
-`--kext FILE` adds a single kext and can be repeated. In the Web UI (`./installer/ios27-installer ui`), drop the files on the
-page. For a new phone, `build --bringup --kexts DIR` makes a boot image without any Apple or vendor file.
+`--kext FILE` adds a single kext and can be repeated. In the installer's window, add the files on its page.
+To change the kexts of a boot image you already have, use the window's **Kexts** page: it links the kexts you choose to the kernel in that
+image and saves a new one, which it can start from RAM or write to the phone. For a new phone, `build --bringup --kexts DIR` makes a boot image without any Apple or vendor file.
 
 **By hand:**
 
@@ -359,6 +360,7 @@ stops and names the command that makes it. The SDK takes XNU's headers from your
 - [ ] Say how each part was tested: `host-only`, `verified (driver)`, `verified (userland)` or `human-verified`, and on which phone.
 - [ ] Keep addresses in `devices/<codename>/device.toml`, not in the code.
 - [ ] Pass the checks in [3.4](#34-before-you-send-it).
+- [ ] To show it on the project website, add an entry: [kexts/community/README.md](../kexts/community/README.md).
 - [ ] Send reusable drivers upstream, so that other phones get them too: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ### Planned 1-step `NAMI_KPI_ABI_VERSION = 2` cutover checklist

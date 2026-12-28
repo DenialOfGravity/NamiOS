@@ -73,14 +73,14 @@ B for clocks and display, with a kext declining when it finds no profile for its
      - `shim/disptest.c` (only built with `-DSHIM_DISPTEST`) writes `VIG0`/`VIG1`, `CTL_FLUSH`, `CTL_START`, `INTF_TEAR_AUTOREFRESH` assuming dual-pipe `VIG0+VIG1` and `1125x2436`. `shim/console.c`, `shim/bootscreen.c`, and `shim/mmu.c` touch only framebuffer RAM, no display registers.
    - **SM7150 (DPU 5.2) and SM8150 (DPU 5.0) compatibility (verified in `torvalds/linux v6.14` `dpu_5_{0,2}_*.h`, `dpu_hw_{ctl,intf}.c`, `LOS-msm4.14` `*-sde.dtsi`):** every register `shim/sde.c` reads and writes is at the **exact same offset** on DPU 5.0 (SM8150), DPU 5.2 (SM7150), and DPU 6.1 (SM7250).
    - **Risk on other chips:** `sde_probe()` reads `MDSS_HW_VERSION` at `+0x000` (`hw >> 28` = major version: `5` on SM7150/SM8150, `6` on SM7250) and **never checks it** (and loops `k < 6` on `CTL_INTF_ACTIVE` instead of `k < 4`). On **DPU >= 7.x** (e.g., SM8350/SM7325), `INTF` moved to `0x35000+0x1000*n`, so `sde_probe()` reads unrelated registers and `sde_autorefresh(1)` could write to the wrong offset if `+0x284` reads non-zero. On **DPU < 5.0** (SDM845), `CTL_INTF_ACTIVE` and `INTF_TEAR_*` do not exist.
-   - **Smallest safe fix (not implemented; awaiting owner's choice):** check `uint32_t major = hw >> 28;` right after `rd32(mdp_base)` in `sde_probe()` — decline with one log line if `major != 5 && major != 6` (or strictly `hw >> 16 != 0x6001` if restricting to SM7250 only), and cap `k < 4`. Test: host unit test on `sde_hw_supported(hw)` + `qemu-smoke.py` + one Pixel 5 RAM boot confirming `hw 6001xxxx`, bootfish, and Home Screen.
+   - **Chosen fix (to implement later; NOT implemented in this job):** check `uint32_t major = hw >> 28;` right after `rd32(mdp_base)` in `sde_probe()` — decline with one log line if `major != 5 && major != 6` (rejecting DPU < 5.0, DPU >= 7.0, and `0x0`/`0xffffffff` reads), and cap `CTL_INTF_ACTIVE` scan at `k < 4`. Test: host unit test on `sde_hw_supported(hw)` + `qemu-smoke.py` + one Pixel 5 RAM boot confirming `hw 6001xxxx`, bootfish, and Home Screen.
 6. **Sister phones.** No device tree dump of a 4a 5G or 5a was available, so only the image's `soc` value was checked for them. Get the
    root `compatible` from a tester; `nami_qcom_chip.h` accepts exactly `qcom,sm7250` or `qcom,lito`.
 
 ## Owner decisions
 
 - **2026-12-28 — Camera, video, and display direction (step 3):** Owner chose Option 1: *"Shared + profiles (B) for Display/Scaler & Venus (split Venus from Camera); Camera SM7250-only (A) until ported, then split (C)"*.
-- *(Pending: boot shim gate from step 5.)*
+- **2026-12-28 — Boot shim gate (step 5):** Owner chose Option 1: *"Gate shim/sde.c to DPU 5.x and 6.x (allows SM7250, SM7150, SM8150; blocks DPU 4.x and 7.x+)"*.
 
 ## Done when
 

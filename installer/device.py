@@ -597,13 +597,20 @@ def flash_device(
             if st.unlocked is False:
                 raise InstallerError(f"Bootloader on '{want}' is LOCKED.")
         validate_write_partition(partition_name)
-        boot_part = f"boot{st.slot}" if st.slot in ("_a", "_b") else "boot"
+        slot_letter = st.slot.lstrip("_") if st.slot in ("_a", "_b") else ""
+        boot_part = f"boot_{slot_letter}" if slot_letter else "boot"
         validate_write_partition(boot_part)
 
-        c1 = [fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)]
-        c2 = [fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)]
-        c3 = [fb, "reboot"]
-        for c in (c1, c2, c3):
+        cmds: list[list[str]] = [
+            [fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)],
+            [fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)],
+        ]
+        if slot_letter:
+            # KRN-22: reset slot retry tries back to full on the flashed slot
+            # (clears unbootable/stale mark so a new install starts with all tries).
+            cmds.append([fb, f"--set-active={slot_letter}"])
+        cmds.append([fb, "reboot"])
+        for c in cmds:
             commands_executed.append(c)
             log(f"{'[dry-run] ' if dry_run else ''}Running: {' '.join(c)}")
             if not dry_run:
@@ -616,6 +623,7 @@ def flash_device(
             "method": "fastboot-sparse",
             "partition": partition_name,
             "boot_partition": boot_part,
+            "slot_reset": slot_letter or None,
             "dry_run": dry_run,
             "commands": commands_executed,
         }
@@ -763,6 +771,23 @@ def flash_device(
     if fr.returncode != 0:
         raise InstallerError(f"Failed flashing boot.img to {boot_part}: {fr.stderr.decode(errors='replace')}")
 
+    # KRN-22 Option A: reset slot tries & clear slot-successful via TWRP bootctl HAL if available
+    slot_num = 1 if slot == "_b" else 0
+    bc = runner(
+        [
+            adb,
+            *serial_args,
+            "shell",
+            f"if command -v bootctl >/dev/null 2>&1; then bootctl set-active-boot-slot {slot_num} && echo BOOTCTL_OK; fi",
+        ],
+        30,
+    )
+    bootctl_reset = bc.returncode == 0 and b"BOOTCTL_OK" in bc.stdout
+    if bootctl_reset:
+        log(f"Reset active slot {slot} (slot {slot_num}) tries via TWRP bootctl.")
+    else:
+        log(f"Note: TWRP bootctl slot reset unavailable or skipped for slot {slot}.")
+
     log("Flashing complete! Rebooting Pixel 5 into iOS 27.3...")
     runner([adb, *serial_args, "reboot"], 30)
     return {
@@ -770,6 +795,7 @@ def flash_device(
         "method": "twrp-stream",
         "partition": partition_name,
         "boot_partition": boot_part,
+        "slot_reset": slot.lstrip("_") if bootctl_reset else None,
         "written_slices": written_slices,
         "total_slices": total_slices,
         "boot_sha256": boot_sha,

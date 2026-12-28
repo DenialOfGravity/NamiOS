@@ -2399,6 +2399,71 @@ ufs_blk_on_ready(__unused void *ctx, uint64_t first_block, uint64_t nblocks, boo
 	nami_touchid_register_rpmb_kset(sweet_rpmb_kset);
 }
 
+static int
+ufs_blk_write_gpt_block(__unused void *ctx, uint64_t lba, const void *buf, uint32_t len)
+{
+	if (!su.ready || !su.guard_writable || !su.guard_nblocks ||
+	    buf == NULL || len != UFS_BLOCK || lba == 0 || lba > UINT32_MAX) {
+		printf("SWEET UFS GPT: refusing write at lba 0x%llx len %u (not ready/writable)\n",
+		    (unsigned long long)lba, len);
+		return EPERM;
+	}
+	/* Must never overlap the root partition or LBA 0 (Protective MBR). */
+	if (lba >= su.guard_first && lba - su.guard_first < su.guard_nblocks) {
+		printf("SWEET UFS GPT: refusing write at lba 0x%llx (inside root partition)\n",
+		    (unsigned long long)lba);
+		return EPERM;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	/*
+	 * Defense-in-depth: read LBA 1 (Primary GPT header) and verify `lba` lies
+	 * strictly in primary or backup GPT metadata ([1, first_usable - 1] or
+	 * [last_usable + 1, alt_lba]), never in any usable partition block.
+	 */
+	int error = ufs_read_blocks_locked(1u, 1u);
+	if (error == 0) {
+		const uint8_t *hdr = (const uint8_t *)(su.dma + DMA_BOUNCE);
+		struct nami_gpt_header_info gpt;
+		error = nami_blkdev_parse_gpt_header(hdr, UFS_BLOCK, &gpt);
+		if (error == 0) {
+			uint64_t alt_lba = 0;
+			memcpy(&alt_lba, hdr + 32, sizeof(alt_lba));
+			bool in_pri = (gpt.first_usable_lba >= 3u &&
+			    lba >= 1u && lba < gpt.first_usable_lba);
+			bool in_bak = (gpt.last_usable_lba >= gpt.first_usable_lba &&
+			    alt_lba > gpt.last_usable_lba &&
+			    lba > gpt.last_usable_lba && lba <= alt_lba);
+			if (!in_pri && !in_bak) {
+				printf("SWEET UFS GPT: refusing write at lba 0x%llx (outside GPT metadata: "
+				    "usable 0x%llx..0x%llx alt 0x%llx)\n",
+				    (unsigned long long)lba,
+				    (unsigned long long)gpt.first_usable_lba,
+				    (unsigned long long)gpt.last_usable_lba,
+				    (unsigned long long)alt_lba);
+				error = EPERM;
+			}
+		} else {
+			printf("SWEET UFS GPT: refusing write at lba 0x%llx (invalid primary GPT: %d)\n",
+			    (unsigned long long)lba, error);
+			error = EPERM;
+		}
+	}
+	if (error == 0) {
+		memcpy((void *)(su.dma + DMA_BOUNCE), buf, UFS_BLOCK);
+		uint8_t cdb[10] = {
+			0x2a, 0,
+			(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+			0, 0, 1, 0
+		};
+		error = ufs_scsi(cdb, sizeof(cdb), UFS_BLOCK, true);
+	}
+	if (error == 0) {
+		error = ufs_sync_cache_locked();
+	}
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return error;
+}
+
 static const struct nami_blkdev_ops ufs_blkdev_ops = {
 	NAMI_OPS_INIT(NAMI_BLKDEV_OPS_ABI_VERSION, struct nami_blkdev_ops),
 	.name                = "ufs",
@@ -2409,6 +2474,7 @@ static const struct nami_blkdev_ops ufs_blkdev_ops = {
 	.write_blocks_polled = ufs_blk_write_polled,
 	.flush_polled        = ufs_blk_flush_polled,
 	.on_ready            = ufs_blk_on_ready,
+	.write_gpt_block     = ufs_blk_write_gpt_block,
 };
 
 static void

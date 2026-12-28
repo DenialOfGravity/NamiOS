@@ -564,6 +564,9 @@ def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
     # Dry-run flash-full works from twrp_zip alone (without keeping a 36 GiB raw rootfs.apfs.img)
     twrp_zip = tmp_path / "test-twrp.zip"
     build_twrp_zip(boot, rootfs, twrp_zip, partition_name="userdata", chunk_mib=1, log=lambda _: None)
+    with zipfile.ZipFile(twrp_zip, "r") as zf:
+        ub = zf.read("META-INF/com/google/android/update-binary").decode("utf-8")
+        assert 'bootctl set-active-boot-slot "$SLOT_NUM"' in ub
     r2b = flash_device(
         mode="flash-full",
         boot_img=boot,
@@ -577,6 +580,45 @@ def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
 
     r3 = pull_from_device(tmp_path / "pulled", dry_run=True, log=lambda _: None, runner=fake_twrp_runner)
     assert r3["dry_run"] is True
+
+    # KRN-22: Fastboot sparse flash runs --set-active=<slot> after flashing boot_<slot> and before reboot
+    sparse = tmp_path / "rootfs.simg"
+    sparse.write_bytes(b"\x3a\xff\x26\xed" + b"\x00" * 64)
+    fb_cmds: list[list[str]] = []
+
+    def fake_fb_runner(cmd: list[str], timeout: int = 30):
+        fb_cmds.append(cmd)
+        s = " ".join(cmd)
+        if "adb" in cmd[0]:
+            return subprocess.CompletedProcess(cmd, 0, b"List of devices attached\n\n", b"")
+        if "devices" in s:
+            return subprocess.CompletedProcess(cmd, 0, b"0A061FDD4000DV\tfastboot\n", b"")
+        if "getvar product" in s:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"product: redfin\nFinished.\n")
+        if "getvar unlocked" in s:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"unlocked: yes\nFinished.\n")
+        if "getvar current-slot" in s:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"current-slot: b\nFinished.\n")
+        return subprocess.CompletedProcess(cmd, 0, b"OKAY\n", b"")
+
+    r_fb = flash_device(
+        mode="flash-full",
+        boot_img=boot,
+        sparse_img=sparse,
+        partition_name="userdata",
+        confirmed=True,
+        dry_run=False,
+        log=lambda _: None,
+        runner=fake_fb_runner,
+    )
+    assert r_fb["method"] == "fastboot-sparse"
+    assert r_fb["boot_partition"] == "boot_b"
+    assert r_fb["slot_reset"] == "b"
+    exec_verbs = [c[1:] for c in r_fb["commands"]]
+    assert exec_verbs[0][0:2] == ["flash", "userdata"]
+    assert exec_verbs[1][0:2] == ["flash", "boot_b"]
+    assert exec_verbs[2] == ["--set-active=b"]
+    assert exec_verbs[3] == ["reboot"]
 
 
 # ---- 6. Local Web UI HTTP API, CSRF & streaming upload tests ----

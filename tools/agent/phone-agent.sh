@@ -620,7 +620,8 @@ run_action() {	# one request line
 		P="$P" python3 -I "$T/phonelog.py" add flash-boot --args "boot_$fslot $rest" --rc $frc --detail "owner-approved; image sha256 $(cut -c1-16 "$P/$rest/redfin-$rest.sha256")"
 		[ $frc = 0 ] || { echo "flash FAILED (rc $frc): boot_$fslot may hold a partial image; RAM boots work as before (pa27 boot NAME)"; return $frc; }
 		P="$P" python3 -I "$T/phonelog.py" flashed "$rest"
-		FB="$FB" P="$P" python3 -I "$T/phonelog.py" slot-check --when "after flash-boot $rest" --verbose
+		# KRN-22 Option A: clear slot-successful and reset tries on the newly flashed slot so it proves itself
+		FB="$FB" P="$P" python3 -I "$T/phonelog.py" slot-check --when "after flash-boot $rest" --reset --verbose
 		P="$P" python3 -I "$T/phonelog.py" boot-request "$rest" --rc 0 --via "reboot into the flashed boot_$fslot"
 		date +%s > /tmp/pa-intentional-fb
 		timeout 30 "$FB" reboot 2>&1 | tail -1

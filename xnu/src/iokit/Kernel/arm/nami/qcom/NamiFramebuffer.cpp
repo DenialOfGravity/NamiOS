@@ -3528,6 +3528,7 @@ AppleCLCD::statShown(uint64_t swapAbs)
 	IOLockLock(fLock);
 	fStShown++;
 	OSAddAtomic64(1, &sweet_fb_frames);    /* 1060 */
+	nami_display_notify_frame_presented(); /* KRN-22 */
 	if (swapAbs != 0 && now > swapAbs) {
 		fStBlitqAbs += now - swapAbs;
 		fStBlitqN++;
@@ -10347,6 +10348,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 			sweet_pt_latch(sweet_scan.flipSwap, now, per);
 		}
 		OSAddAtomic64(1, &sweet_fb_frames);    /* 1060 */
+		nami_display_notify_frame_presented(); /* KRN-22 */
 		fb->wakeFrameLatched();               /* DSP-17 */
 		sweet_scan.stLatched++;
 		sweet_scan.stLatchN++;

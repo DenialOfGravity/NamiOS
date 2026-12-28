@@ -108,3 +108,7 @@ Evidence: task/SYS-34 4fa097b4 vs 0d5e1320: 15-kext QEMU virt boot truncated sum
 ### L26 · 2026-12-28 03:58 · SYS-43/antigravity · r27-sys43-1 (1A315FFA) · observed
 nami_kpi_hwclock() (raw CNTVCT_EL0 via ml_get_hwclock()) cannot be replaced by mach_continuous_time() when callers compare timestamps against osfmk/platform/nami/nami_power.c (e.g. keys_test_due_hw), because mach_continuous_time() includes rtclock_base_abstime and sleep offsets while nami_power.c reads raw ml_get_hwclock().
 Evidence: SYS-43 (f5b47471): audited periph/nami_keys.c vs osfmk/platform/nami/nami_power.c; retained nami_kpi_hwclock in active v2-standard nami_kpi.h
+
+### L27 · 2026-12-28 04:30 · SYS-44/antigravity · r27-sys44-1 (9D5A607A) · observed
+With MAX_CPU_CLUSTERS=4 and NAMI_SMP_MAX_CPUS=16 (!HAS_CLUSTER, !HAS_MCORE), ml_parse_cpu_topology() can assign phys_cluster_id from nami_board_cpu_tier_index() (0..MAX_CPU_CLUSTER_PHY_ID) so 3- and 4-tier ARMv9 SoCs (Tensor/Exynos) get distinct XNU clusters while 2-tier SoCs with 3 cpu-map clusters (Pixel 5 SM7250: 0x400 and 0x6cc) stay on 2 clusters (clusters=2, hw=3, tiers=2). In addition, NamiConfigTables.inc NamiCPU IONameMatch must include generic 'arm,armv8'/'ARM,v8' alongside 'qcom,kryo470' or non-Qualcomm ADT /cpus/cpu* nodes fail IOKit matching.
+Evidence: task/SYS-44 (fb1ecbf1): QEMU virt 4-CPU/10-CPU-EL2/ARMv9-max-EL2 PASS (2.25s/2.49s/2.42s, 0 panics) + Pixel 5 r27-sys44-1 (9D5A607A) nami.sched.cpu_topology clusters=2(hw=3,tiers=2) e_mask=0x3f p_mask=0xc0

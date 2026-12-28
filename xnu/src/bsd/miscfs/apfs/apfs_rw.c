@@ -641,6 +641,9 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 	if (!vnode_isreg(vp) || ubc_getsize(vp) == 0 || (node = NODE(vp)) == NULL) {
 		return VNODE_RETURNED;
 	}
+	if (node->n_mount->rm_stopping || vfs_isforce(node->n_mount->rm_mp) || vfs_shutdown_in_progress()) {
+		return VNODE_RETURNED_DONE;
+	}
 	clean = node_is_clean(node);
 	if (clean) {
 		rw_push_clean++;
@@ -674,6 +677,13 @@ rw_push_listed(struct apfs_rwmount *rm)
 	lck_spin_lock(&rm->rm_dirty_spin);
 	LIST_SWAP(&rm->rm_dirty_nodes, &rm->rm_dirty_work, apfs_rwnode, n_dirty_link);
 	while ((node = LIST_FIRST(&rm->rm_dirty_work)) != NULL) {
+		if (rm->rm_stopping || vfs_isforce(rm->rm_mp) || vfs_shutdown_in_progress()) {
+			while ((node = LIST_FIRST(&rm->rm_dirty_work)) != NULL) {
+				LIST_REMOVE(node, n_dirty_link);
+				LIST_INSERT_HEAD(&rm->rm_dirty_nodes, node, n_dirty_link);
+			}
+			break;
+		}
 		vnode_t vp = node->n_vp;
 		int vid = (int)node->n_vid;
 
@@ -724,6 +734,9 @@ rw_push_check_cb(vnode_t vp, __unused void *arg)
 		return VNODE_RETURNED;
 	}
 	rm = node->n_mount;
+	if (rm->rm_stopping || vfs_isforce(rm->rm_mp) || vfs_shutdown_in_progress()) {
+		return VNODE_RETURNED_DONE;
+	}
 	lck_spin_lock(&rm->rm_dirty_spin);
 	missed = node->n_vp != NULLVP && !node->n_listed && !node_is_clean(node);
 	if (missed) {

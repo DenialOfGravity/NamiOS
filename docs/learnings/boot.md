@@ -41,3 +41,7 @@ Evidence: r27-ins06-2 (r27-sys54-2 without QcomCameraVenus, kernel 659C515A) fro
 ### L10 · 2026-12-28 16:52 · INS-04/claude · r27-sys54-2 (659C515A) · inferred
 On an Android v4 phone with NamiOS in init_boot or vendor_boot, boot.img holds only the shim and the payload is found in the other partition's ramdisk. 'fastboot boot' takes one boot.img and reads the other partitions from flash, so such an image cannot be tried from RAM: bring-up needs [boot].ramdisk_partition = boot. When both are written, the payload image has to go first, or a new shim can start an old payload.
 Evidence: installer/device.py flash_device/_payload_for and installer/tests/test_devices.py; no v4 phone here to observe it
+
+### L11 · 2026-12-28 18:09 · SYS-55/gemini-4-neon · r27-sys55-1 (2745FDFC) · observed
+EL2-to-EL1 drop on ARMv8.3+/v9 CPUs must set HCR_EL2.APK|API|EnSCXT|ATA (0x0120030080000000) followed immediately by isb before touching CPTR_EL2/CNTHCTL_EL2 (E2H=1 safety), and guard ICC_SRE_EL2 reads/writes on ID_AA64PFR0_EL1.GIC!=0; ARMv8.2 CPUs ignore the RES0 bits cleanly.
+Evidence: QEMU virt --el2 (cortex-a76 3.18s, cpu=max hw_pac=1 3.64s) and Pixel 5 SM7250 RAM boot (r27-sys55-1 verified)

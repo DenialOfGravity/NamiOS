@@ -185,6 +185,23 @@ class Ext4Image:
             shutil.rmtree(dst)
         return self._extract(hit[0], str(hit[1]), dst, 0)
 
+    def files(self, path: str) -> dict[str, _Inode]:
+        """The files directly in a directory, links to files included. Empty if there is no such directory."""
+        hit, out = self._find(path), {}
+        if hit is None or not stat.S_ISDIR(hit[0].mode):
+            return {}
+        for name, child in self._entries(hit[0]).items():
+            node: _Inode | None = self._inode(child)
+            if node and stat.S_ISLNK(node.mode):
+                there = self._find(f"{str(hit[1]).rstrip('/')}/{name}")
+                node = there[0] if there else None
+            if node and stat.S_ISREG(node.mode) and "/" not in name and "\\" not in name:
+                out[name] = node
+        return out
+
+    def read(self, entry: _Inode) -> bytes:
+        return self._read(entry)
+
     def _extract(self, ino: _Inode, path: str, dst: Path, depth: int) -> int:
         if depth > 32:
             raise InstallerError(f"{self.path.name}: a directory loop at {path}.")

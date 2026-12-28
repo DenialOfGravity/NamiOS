@@ -34,6 +34,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from installer import InstallerError, default_pf27_dir  # noqa: E402
 from installer.oss_pack import pack_oss_release  # noqa: E402
+from installer.catalog import load_device_profile  # noqa: E402
 from installer.release_builds import check_kexts, stage_current_builds  # noqa: E402
 
 
@@ -69,6 +70,7 @@ def main() -> int:
                 args.pf27.expanduser().resolve() if args.pf27 else default_pf27_dir(),
                 Path(td) / "pf27",
                 generic_kernel=args.generic_kernel.expanduser().resolve() if args.generic_kernel else None,
+                metal_bundle=load_device_profile(args.device).metal_bundle,
             )
             if kdir is None and args.build_kexts:
                 kdir = Path(td) / "kexts"

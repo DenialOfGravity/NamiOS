@@ -1,14 +1,13 @@
-"""Rootless extractors for user-supplied Apple IPSWs and Google Pixel 5 firmware.
+"""Rootless extractors for the user's Apple IPSWs and the phone's stock firmware.
 
 Every extracted proprietary file lives strictly inside the user's build work directory
 (never inside git). Nothing needs root or another program, on any system:
   - `aea.py` and namitool decrypt the IPSW's disk images and unpack its device tree
-  - `sparse.py` and `ext4.py` read vendor.img, `sparse.py` and `fat.py` the modem partition in radio.img
+  - `sparse.py` and `ext4.py` read the vendor image, `sparse.py` and `fat.py` the modem's; `firmware.py` says what to take from them
 """
 
 from __future__ import annotations
 
-import fnmatch
 import os
 import plistlib
 import shutil
@@ -19,16 +18,19 @@ from typing import Callable
 
 from . import InstallerError, aea
 from .catalog import (
-    GPU_BOOT_FW_FILES,
-    IOS_DEVICE_CLASS_MAIN,
+    ACTIVE_DEVICE,
+    DeviceProfile,
     MAIN_IPSW_DEFAULTS,
     TOUCHID_IPSW_DEFAULTS,
 )
+from .bootimg import dtb_in
 from .ext4 import Ext4Image
 from .fat import FatImage
-from .sparse import extract_fbpk_entry, is_sparse, sparse_to_raw
+from .firmware import UNIQUE_DIR, FirmwareRules
+from .sparse import extract_fbpk_entry, is_fbpk, is_sparse, sparse_to_raw
 
 LogFn = Callable[[str], None]
+DTB_NAME = "boot.dtb"                                   # in a folder of firmware copied from a phone
 
 
 def _extract_zip_member(zf: zipfile.ZipFile, member: str, dst: Path, log: LogFn) -> Path:
@@ -89,6 +91,7 @@ def extract_ipsw_main(
     ipsw_artifacts: list[dict],
     work_dir: Path,
     log: LogFn,
+    device: DeviceProfile | None = None,
 ) -> dict[str, Path]:
     """Resolve and unpack the iOS 27.3 (24C69, iPhone12,3 / D421AP) DMGs and DeviceTree ADT.
 
@@ -107,7 +110,7 @@ def extract_ipsw_main(
             bm = plistlib.loads(zf.read("BuildManifest.plist"))
             manifest = {}
             for bi in bm.get("BuildIdentities", []):
-                if str(bi.get("Info", {}).get("DeviceClass", "")).lower() == IOS_DEVICE_CLASS_MAIN:
+                if str(bi.get("Info", {}).get("DeviceClass", "")).lower() == (device or ACTIVE_DEVICE).ios_device_class_main:
                     manifest = bi.get("Manifest", {})
                     break
             os_member = manifest.get("OS", {}).get("Info", {}).get("Path") or MAIN_IPSW_DEFAULTS["os_aea"]
@@ -204,306 +207,222 @@ def extract_ipsw_touchid_sources(
     return {"os_dmg": os_dmg, "sysos_dmg": sys_dmg}
 
 
-# ---- Pixel 5 firmware extraction (factory zip / vendor.img / radio.img / fw dirs) ----
+# ---- the phone's firmware (stock archive, vendor and modem images, or folders made from them)
 
-def _copy_matching(src_dir: Path, dst_dir: Path, patterns: tuple[str, ...]) -> int:
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    count = 0
-    if not src_dir.is_dir():
-        return 0
-    for item in src_dir.iterdir():
-        if not item.is_file():
-            continue
-        if any(fnmatch.fnmatch(item.name, pat) for pat in patterns):
-            shutil.copy2(item, dst_dir / item.name)
-            count += 1
-    return count
+def _raw(image: Path, px_work: Path, log: LogFn) -> Path:
+    if not is_sparse(image):
+        return image
+    raw = px_work / f"{image.stem}.raw.img"
+    if not raw.is_file():
+        log(f"  un-sparsing {image.name}...")
+        sparse_to_raw(image, raw)
+    return raw
 
 
-def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log: LogFn) -> None:
-    """Extract all Pixel 5 hardware firmware, VoLTE MCFG, Hexagon sensors/ACDB/ADSP from vendor.img."""
-    raw_vendor = vendor_img
-    if is_sparse(vendor_img):
-        raw_vendor = work_dir / "pixel-extract" / "vendor.raw.img"
-        if not raw_vendor.is_file():
-            log(f"  un-sparsing {vendor_img.name} -> {raw_vendor.name}...")
-            sparse_to_raw(vendor_img, raw_vendor)
-
-    dump_root = work_dir / "pixel-extract" / "vendor-dump"
-    fw_dump = dump_root / "firmware"
-    if not (fw_dump / "a650_gmu.bin").is_file():
-        log("  extracting /firmware, /etc/sensors, /etc/acdbdata, /dsp/adsp, /rfs/.../mbn from vendor.img...")
-        with Ext4Image(raw_vendor) as image:
-            for src, dst in (
-                ("/firmware", dump_root / "firmware"),
-                ("/etc/sensors", dump_root / "etc" / "sensors"),
-                ("/etc/acdbdata", dump_root / "etc" / "acdbdata"),
-                ("/dsp/adsp", dump_root / "dsp" / "adsp"),
-                ("/rfs/msm/mpss/readonly/vendor/mbn/mcfg_sw", dump_root / "mbn" / "mcfg_sw"),
-            ):
-                image.extract(src, dst)
-
-    # 1. Boot ADT GPU firmware (gpufw/) + rootfs fw/
-    n_gpu = _copy_matching(fw_dump, stage_root / "gpufw", ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.*"))
-    _copy_matching(fw_dump, stage_root / "fw", ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.*"))
-
-    # 2. ADSP, Speaker Amps, Bluetooth, Camera ICP
-    n_adsp = _copy_matching(
-        fw_dump,
-        stage_root / "fw",
-        (
-            "adsp.mdt",
-            "adsp.b[0-9][0-9]",
-            "adspr.jsn",
-            "adsps.jsn",
-            "adspua.jsn",
-            "crbtfw*.tlv",
-            "crnv*.bin",
-            "CAMERA_ICP.elf",
-            "*cs35l41*.wmfw",
-            "*cs35l41*.bin",
-        ),
-    )
-
-    # 3. WLAN firmware (vendor copy of wlanmdsp.mbn, modemuw.jsn, bdwlan*redfin.bin -> fw/modem/)
-    n_wlan = _copy_matching(
-        fw_dump,
-        stage_root / "fw" / "modem",
-        ("wlanmdsp.mbn", "modemuw.jsn", "bdwlan*redfin.bin"),
-    )
-
-    # 4. IPA firmware -> fw/ipa/
-    n_ipa = _copy_matching(fw_dump, stage_root / "fw" / "ipa", ("ipa_fws.*",))
-
-    # 5. Venus video firmware -> fw/venus/
-    n_venus = _copy_matching(fw_dump, stage_root / "fw" / "venus", ("venus.mdt", "venus.b[0-9][0-9]"))
-
-    # 6. Touch ID FPC TrustZone TA -> fpc/ta/
-    n_fpc = _copy_matching(fw_dump, stage_root / "fpc" / "ta", ("fpctzappfingerprint.*",))
-
-    # 7. VoLTE carrier profiles (mcfg_sw) -> fw/mbn/mcfg_sw/
-    mbn_src = dump_root / "mbn" / "mcfg_sw"
-    if mbn_src.is_dir():
-        shutil.copytree(mbn_src, stage_root / "fw" / "mbn" / "mcfg_sw", dirs_exist_ok=True)
-
-    # 8. Hexagon sensors, ACDB audio calibration, and ADSP shared libraries
-    for src_sub, dst_sub in (
-        (dump_root / "etc" / "sensors", stage_root / "hexagon" / "vendor" / "etc" / "sensors"),
-        (dump_root / "etc" / "acdbdata", stage_root / "hexagon" / "vendor" / "etc" / "acdbdata"),
-        (dump_root / "dsp" / "adsp", stage_root / "hexagon" / "usr" / "lib" / "qcom" / "adsp"),
-    ):
-        if src_sub.is_dir():
-            shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True)
-
-    log(
-        f"  vendor.img staged: gpu={n_gpu}, adsp/bt/spk/icp={n_adsp}, wlan={n_wlan}, "
-        f"ipa={n_ipa}, venus={n_venus}, fpc_ta={n_fpc}"
-    )
+def _take(image: Ext4Image | FatImage, kind: str, rules: FirmwareRules, stage: Path, px_work: Path) -> dict[str, int]:
+    """Copy what the rules want from a mounted image to the stage; how many files each rule found."""
+    counts = {}
+    for rule in rules.of(kind):
+        n = 0
+        if not rule.match:
+            if not isinstance(image, Ext4Image):
+                raise InstallerError(f"Firmware rule {rule.id!r}: name the files to take from the {kind} image.")
+            tmp = px_work / "folder"
+            n = image.extract("/" + rule.source, tmp)
+            for to in rule.to if n else ():
+                shutil.copytree(tmp, stage / to, dirs_exist_ok=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            for name, entry in image.files("/" + rule.source).items():
+                if not rule.wants(name):
+                    continue
+                into = [stage / to / (name.lower() if rule.lower else name) for to in rule.to]
+                into = [p for p in into if not (rule.only_missing and p.is_file())]
+                data = image.read(entry) if into else b""
+                for p in into:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+                n += bool(into)
+        counts[rule.id] = n
+    return counts
 
 
-def _extract_radio_img(radio_img: Path, stage_root: Path, work_dir: Path, log: LogFn) -> None:
-    """Extract Pixel 5 modem.mdt/.bNN, modemr.jsn, and 59 RFC modules from radio-redfin-*.img."""
-    modem_fat = work_dir / "pixel-extract" / "modem.fat"
-    if not modem_fat.is_file():
-        log(f"  unpacking FBPK modem partition from {radio_img.name}...")
-        extract_fbpk_entry(radio_img, modem_fat, entry_name="modem")
-
-    modem_dst = stage_root / "fw" / "modem"
-    modem_dst.mkdir(parents=True, exist_ok=True)
-
-    n_modem = n_rfc = 0
-    with FatImage(modem_fat) as fat:
-        # modem.mdt, modem.bNN, modemr.jsn; vendor.img's own WLAN files win over the ones here
-        for name, entry in fat.files("/image").items():
-            wanted = any(fnmatch.fnmatch(name, pat) for pat in ("modem.mdt", "modem.b[0-9][0-9]", "modemr.jsn"))
-            spare = name in ("wlanmdsp.mbn", "modemuw.jsn", "bdwlan-redfin.bin", "bdwlan-u-redfin.bin")
-            if wanted or (spare and not (modem_dst / name).is_file()):
-                (modem_dst / name).write_bytes(fat.read(entry))
-                n_modem += wanted
-        # tftp.c serves /readonly/firmware/image/modem_pr/so/NAME from /var/local/fw/modem/, flat and in lower case
-        for name, entry in fat.files("/image/modem_pr/so").items():
-            if name.lower().endswith(".mbn"):
-                (modem_dst / name.lower()).write_bytes(fat.read(entry))
-                n_rfc += 1
-    log(f"  radio.img staged: modem={n_modem} files, RFC modules={n_rfc} .mbn files")
+def _extract_vendor_img(vendor_img: Path, stage: Path, px_work: Path, rules: FirmwareRules, log: LogFn) -> None:
+    log(f"  reading {vendor_img.name}...")
+    with Ext4Image(_raw(vendor_img, px_work, log)) as image:
+        counts = _take(image, "vendor", rules, stage, px_work)
+    log("  vendor image: " + ", ".join(f"{k}={n}" for k, n in counts.items()))
 
 
-def _merge_fw_directory(src: Path, stage_root: Path, log: LogFn) -> None:
-    """Merge a pre-extracted firmware directory (fw-redfin/ or structured bundle) into stage_root."""
-    log(f"  merging pre-extracted firmware folder: {src}")
-    fw_dst = stage_root / "fw"
-    fw_dst.mkdir(parents=True, exist_ok=True)
+def _extract_modem_img(modem_img: Path, stage: Path, px_work: Path, rules: FirmwareRules, log: LogFn) -> None:
+    fat_img = _raw(modem_img, px_work, log)
+    if is_fbpk(modem_img):                              # Google's radio pack
+        fat_img = px_work / "modem.fat"
+        if not fat_img.is_file():
+            log(f"  unpacking the modem partition from {modem_img.name}...")
+            extract_fbpk_entry(modem_img, fat_img, entry_name="modem")
+    with FatImage(fat_img) as image:
+        counts = _take(image, "modem", rules, stage, px_work)
+    log("  modem image: " + ", ".join(f"{k}={n}" for k, n in counts.items()))
 
-    # Support both flat fw-redfin/ layout and structured {fw/, gpufw/, hexagon/, fpc/} layout
-    if (src / "fw").is_dir():
-        shutil.copytree(src / "fw", fw_dst, dirs_exist_ok=True)
-    if (src / "gpufw").is_dir():
-        shutil.copytree(src / "gpufw", stage_root / "gpufw", dirs_exist_ok=True)
-    if (src / "hexagon").is_dir():
-        shutil.copytree(src / "hexagon", stage_root / "hexagon", dirs_exist_ok=True)
-    if (src / "fpc").is_dir():
-        shutil.copytree(src / "fpc", stage_root / "fpc", dirs_exist_ok=True)
 
-    # Flat fw-redfin/ files at top level
-    _copy_matching(src, stage_root / "gpufw", ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.*"))
-    _copy_matching(
-        src,
-        fw_dst,
-        (
-            "a650_*",
-            "a620_*",
-            "adsp.*",
-            "adsp*.jsn",
-            "crbtfw*",
-            "crnv*",
-            "CAMERA_ICP.elf",
-            "*cs35l41*",
-        ),
-    )
-    for sub in ("modem", "ipa", "venus", "mbn", "rmtfs"):
+def _merge_fw_directory(src: Path, stage: Path, rules: FirmwareRules, log: LogFn) -> None:
+    """Merge a folder of firmware files: laid out like the stage, as fw/ alone, with its files loose, or an unpacked vendor image."""
+    log(f"  merging firmware folder {src}")
+    for top in dict.fromkeys(t.split("/")[0] for r in rules.files for t in r.to):
+        if (src / top).is_dir():
+            shutil.copytree(src / top, stage / top, dirs_exist_ok=True)
+    for sub in rules.fw_folders:
         if (src / sub).is_dir():
-            shutil.copytree(src / sub, fw_dst / sub, dirs_exist_ok=True)
-    if (src / "fpc" / "ta").is_dir():
-        shutil.copytree(src / "fpc" / "ta", stage_root / "fpc" / "ta", dirs_exist_ok=True)
-    elif any(src.glob("fpctzappfingerprint.*")):
-        _copy_matching(src, stage_root / "fpc" / "ta", ("fpctzappfingerprint.*",))
+            shutil.copytree(src / sub, stage / "fw" / sub, dirs_exist_ok=True)
+
+    def copy(rule, folder: Path) -> None:
+        for f in sorted(folder.iterdir()):
+            if f.is_file() and rule.wants(f.name):
+                for to in rule.to:
+                    dst = stage / to / (f.name.lower() if rule.lower else f.name)
+                    if not (rule.only_missing and dst.is_file()):
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(f, dst)
+
+    for rule in rules.loose():
+        copy(rule, src)
+    for root in (src, src / "vendor"):                  # an unpacked vendor image
+        for rule in rules.of("vendor"):
+            folder = root / rule.source
+            if not folder.is_dir() or folder.relative_to(root).parts[0] in ("fw", "gpufw", "hexagon", "fpc", "tz"):
+                continue
+            if rule.match:
+                copy(rule, folder)
+            else:
+                for to in rule.to:
+                    shutil.copytree(folder, stage / to, dirs_exist_ok=True)
 
 
-def _merge_device_unique(artifacts: list[dict], stage_root: Path, work_dir: Path, log: LogFn) -> None:
-    """Merge per-device unique files (rmtfs EFS, persist/sensors, persist/data, soc0, speaker cal)."""
+def stock_dtb(stock_artifacts: list[dict], out: Path, device: DeviceProfile) -> Path | None:
+    """The device trees of the stock boot image. Phones with v2 boot images need them in every image."""
+    data = b""
+    for a in stock_artifacts:
+        path, found = Path(a["path"]), a.get("details", {})
+        if a["kind"] == "fw_dir" and (path / DTB_NAME).is_file():
+            data = (path / DTB_NAME).read_bytes()
+        elif a["kind"] in ("factory_zip", "image_zip"):
+            with zipfile.ZipFile(path) as zf:
+                inner = found.get("image_zip_entry")
+                with zipfile.ZipFile(zf.open(inner) if inner else path) as images:
+                    name = next((n for n in images.namelist() if n.rsplit("/", 1)[-1] == "boot.img"), None)
+                    data = dtb_in(images.read(name)) if name else b""
+        if data:
+            out.mkdir(parents=True, exist_ok=True)
+            (out / DTB_NAME).write_bytes(data)
+            return out / DTB_NAME
+    return None
+
+
+def _untar(tar: Path, into: Path) -> Path:
+    into.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar, "r:*") as tf:
+        tf.extractall(into, members=[m for m in tf.getmembers() if not m.name.startswith("/") and ".." not in Path(m.name).parts])
+    return into
+
+
+def _merge_device_unique(artifacts: list[dict], stage: Path, px_work: Path, rules: FirmwareRules, log: LogFn) -> None:
+    """Merge what belongs to this one phone: copies of its modem partitions, calibration data, soc0, speaker calibration."""
     if not artifacts:
         return
-    log("Merging per-device Pixel 5 calibration & modem EFS files...")
-    rmtfs_dst = stage_root / "fw" / "rmtfs"
-    rmtfs_dst.mkdir(parents=True, exist_ok=True)
-
+    log("Merging the phone's calibration and modem data...")
+    (stage / UNIQUE_DIR).mkdir(parents=True, exist_ok=True)
     for art in artifacts:
         p = Path(art["path"])
-        kind = art["kind"]
-        if kind == "rmtfs_img":
-            shutil.copy2(p, rmtfs_dst / p.name.lower())
-        elif kind == "device_backup_tar":
-            unpacked = work_dir / "pixel-extract" / ("dev-" + p.stem)
-            unpacked.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(p, "r:*") as tf:
-                safe_members = [m for m in tf.getmembers() if not m.name.startswith("/") and ".." not in Path(m.name).parts]
-                tf.extractall(unpacked, members=safe_members)
-            _merge_device_backup_dir(unpacked, stage_root, log)
-        elif kind == "device_backup_dir":
-            _merge_device_backup_dir(p, stage_root, log)
+        if art["kind"] == "rmtfs_img":
+            shutil.copy2(p, stage / UNIQUE_DIR / p.name.lower())
+        elif art["kind"] == "device_backup_tar":
+            _merge_device_backup_dir(_untar(p, px_work / ("dev-" + p.stem)), stage, rules)
+        elif art["kind"] == "device_backup_dir":
+            _merge_device_backup_dir(p, stage, rules)
 
 
-def _merge_device_backup_dir(src: Path, stage_root: Path, log: LogFn) -> None:
-    rmtfs_dst = stage_root / "fw" / "rmtfs"
-    rmtfs_dst.mkdir(parents=True, exist_ok=True)
+def _merge_device_backup_dir(src: Path, stage: Path, rules: FirmwareRules) -> None:
+    for folder in (src / "rmtfs", src / UNIQUE_DIR, src):
+        for name in rules.unique_files:
+            if (folder / name).is_file():
+                shutil.copy2(folder / name, stage / UNIQUE_DIR / name)
 
-    # rmtfs images
-    for cand_dir in (src / "rmtfs", src / "fw" / "rmtfs", src):
-        if cand_dir.is_dir():
-            for fn in ("modemst1.img", "modemst2.img", "fsg.img", "fsc.img"):
-                if (cand_dir / fn).is_file():
-                    shutil.copy2(cand_dir / fn, rmtfs_dst / fn)
+    trees = {to: [src / to, src / "persist" / name, *([src / name] if name == "sensors" else [])]
+             for name, to in rules.persist_folders.items()}
+    if rules.soc0:
+        trees[rules.soc0] = [src / rules.soc0, src / "sys" / "devices" / "soc0", src / "soc0"]
+    for to, places in trees.items():
+        if place := next((d for d in places if d.is_dir()), None):
+            shutil.copytree(place, stage / to, dirs_exist_ok=True)
 
-    # persist/sensors -> hexagon/persist/sensors
-    for cand in (src / "hexagon" / "persist" / "sensors", src / "persist" / "sensors", src / "sensors"):
-        if cand.is_dir():
-            shutil.copytree(cand, stage_root / "hexagon" / "persist" / "sensors", dirs_exist_ok=True)
-            break
-
-    # persist/data -> tz/persist/data (QSEE listener for Touch ID/Keymaster)
-    for cand in (src / "tz" / "persist" / "data", src / "persist" / "data"):
-        if cand.is_dir():
-            shutil.copytree(cand, stage_root / "tz" / "persist" / "data", dirs_exist_ok=True)
-            break
-
-    # sys/devices/soc0 -> hexagon/sys/devices/soc0
-    for cand in (src / "hexagon" / "sys" / "devices" / "soc0", src / "sys" / "devices" / "soc0", src / "soc0"):
-        if cand.is_dir():
-            shutil.copytree(cand, stage_root / "hexagon" / "sys" / "devices" / "soc0", dirs_exist_ok=True)
-            break
-
-    # Optional CS35L41 speaker calibration
-    for cand in (src / "cs35l41-audio.cal", src / "fw" / "cs35l41-audio.cal"):
-        if cand.is_file():
-            (stage_root / "fw").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(cand, stage_root / "fw" / "cs35l41-audio.cal")
-            break
+    # Speaker calibration, for amplifiers that have one
+    if cal := next((c for c in (src / "cs35l41-audio.cal", src / "fw" / "cs35l41-audio.cal") if c.is_file()), None):
+        shutil.copy2(cal, stage / "fw" / cal.name)
 
 
-def extract_pixel_firmware(
-    factory_artifacts: list[dict],
-    device_artifacts: list[dict],
+def extract_firmware(
+    stock_artifacts: list[dict],
+    unique_artifacts: list[dict],
     work_dir: Path,
     log: LogFn,
+    device: DeviceProfile | None = None,
 ) -> Path:
-    """Extract and organize all Pixel 5 firmware & calibration into work_dir/firmware-stage/.
+    """Put a phone's firmware and calibration into work_dir/firmware-stage/.
 
-    Stage layout:
-      gpufw/        -> embedded into boot ADT (--gpufw)
-      fw/           -> installed at /private/var/local/fw/
-      hexagon/      -> installed at /private/var/local/hexagon/
-      fpc/ta/       -> installed at /private/var/local/fpc/ta/
-      tz/persist/   -> installed at /private/var/local/tz/persist/
+      gpufw/        -> into the boot image (--gpufw)
+      fw/, hexagon/, fpc/, tz/  -> /private/var/local/ on the phone
     """
-    stage = work_dir / "firmware-stage"
-    stage.mkdir(parents=True, exist_ok=True)
-    px_work = work_dir / "pixel-extract"
+    prof = device or ACTIVE_DEVICE
+    rules = prof.firmware
+    stage, px_work = work_dir / "firmware-stage", work_dir / f"firmware-{prof.codename}"
+    shutil.rmtree(stage, ignore_errors=True)            # never another phone's files, nor those of inputs that are gone
+    stage.mkdir(parents=True)
     px_work.mkdir(parents=True, exist_ok=True)
 
-    # 1. Factory ZIP (highest priority all-in-one source)
-    fzip = next((a for a in factory_artifacts if a["kind"] == "factory_zip"), None)
-    if fzip:
-        zp = Path(fzip["path"])
-        log(f"Extracting Pixel 5 firmware from Google factory image: {zp.name}")
-        with zipfile.ZipFile(zp, "r") as zf:
-            radio_member = fzip["details"]["radio_entry"]
-            img_zip_member = fzip["details"]["image_zip_entry"]
-            radio_img = _extract_zip_member(zf, radio_member, px_work / Path(radio_member).name, log)
-            inner_zip = _extract_zip_member(zf, img_zip_member, px_work / Path(img_zip_member).name, log)
-        with zipfile.ZipFile(inner_zip, "r") as z2:
-            vendor_img = _extract_zip_member(z2, "vendor.img", px_work / "vendor.img", log)
-        _extract_vendor_img(vendor_img, stage, work_dir, log)
-        _extract_radio_img(radio_img, stage, work_dir, log)
+    # 1. The whole stock archive wins over single images
+    archive = next((a for a in stock_artifacts if a["kind"] == "factory_zip"), None)
+    if archive:
+        zp, found = Path(archive["path"]), archive["details"]
+        log(f"Unpacking {prof.model} firmware from {zp.name}")
+        with zipfile.ZipFile(zp) as zf:
+            modem = found.get("radio_entry")
+            modem_img = _extract_zip_member(zf, modem, px_work / Path(modem).name, log) if modem else None
+            if inner := found.get("image_zip_entry"):
+                inner_zip = _extract_zip_member(zf, inner, px_work / Path(inner).name, log)
+                with zipfile.ZipFile(inner_zip) as z2:
+                    vendor_img = _extract_zip_member(z2, rules.vendor, px_work / "vendor.img", log)
+            else:
+                vendor_img = _extract_zip_member(zf, found["vendor_entry"], px_work / "vendor.img", log)
+        _extract_vendor_img(vendor_img, stage, px_work, rules, log)
+        if modem_img:
+            _extract_modem_img(modem_img, stage, px_work, rules, log)
+    else:
+        # 2. The vendor image, alone or in its ZIP, then the modem's: the vendor's copies of files win
+        for a in stock_artifacts:
+            if a["kind"] == "image_zip":
+                with zipfile.ZipFile(a["path"]) as z2:
+                    member = a["details"].get("vendor_entry", rules.vendor)
+                    _extract_vendor_img(_extract_zip_member(z2, member, px_work / "vendor.img", log), stage, px_work, rules, log)
+            elif a["kind"] == "vendor_img":
+                _extract_vendor_img(Path(a["path"]), stage, px_work, rules, log)
+        for a in stock_artifacts:
+            if a["kind"] == "radio_img":
+                _extract_modem_img(Path(a["path"]), stage, px_work, rules, log)
 
-    # 2. Inner image-redfin-*.zip
-    for a in factory_artifacts:
-        if a["kind"] == "image_zip" and not fzip:
-            with zipfile.ZipFile(a["path"], "r") as z2:
-                vendor_img = _extract_zip_member(z2, "vendor.img", px_work / "vendor.img", log)
-            _extract_vendor_img(vendor_img, stage, work_dir, log)
-
-    # 3. Standalone vendor.img / radio.img
-    for a in factory_artifacts:
-        if a["kind"] == "vendor_img" and not fzip:
-            _extract_vendor_img(Path(a["path"]), stage, work_dir, log)
-        elif a["kind"] == "radio_img" and not fzip:
-            _extract_radio_img(Path(a["path"]), stage, work_dir, log)
-
-    # 4. Pre-extracted firmware dirs / tars (merged on top so user overrides win)
-    for a in factory_artifacts:
+    # 3. Folders and archives of firmware files, on top
+    for a in stock_artifacts:
         if a["kind"] == "fw_tar":
-            unpacked = px_work / ("fw-" + Path(a["path"]).stem)
-            unpacked.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(a["path"], "r:*") as tf:
-                safe_members = [m for m in tf.getmembers() if not m.name.startswith("/") and ".." not in Path(m.name).parts]
-                tf.extractall(unpacked, members=safe_members)
-            _merge_fw_directory(unpacked, stage, log)
+            _merge_fw_directory(_untar(Path(a["path"]), px_work / ("fw-" + Path(a["path"]).stem)), stage, rules, log)
         elif a["kind"] == "fw_dir":
-            _merge_fw_directory(Path(a["path"]), stage, log)
+            _merge_fw_directory(Path(a["path"]), stage, rules, log)
 
-    # 5. Per-device unique files (rmtfs, persist, soc0)
-    _merge_device_unique(device_artifacts, stage, work_dir, log)
+    # 4. What belongs to this one phone
+    _merge_device_unique(unique_artifacts, stage, px_work, rules, log)
 
-    # Verify minimum required GPU boot firmware is present
-    missing_gpu = [f for f in GPU_BOOT_FW_FILES if not (stage / "gpufw" / f).is_file()]
-    if missing_gpu:
-        raise InstallerError(
-            f"Missing required Pixel 5 Adreno 620 boot firmware files: {', '.join(missing_gpu)}. "
-            "Supply a Google Pixel 5 factory image ZIP, vendor.img, or pull firmware from your Pixel 5."
-        )
-
-    # Immediately remove ~3.5 GiB of temporary extracted factory archives/images once staged
-    shutil.rmtree(px_work, ignore_errors=True)
-    log("  cleaned temporary pixel-extract workspace (~3.5 GiB freed)")
-
+    missing = [f for f in prof.gpu_boot_fw_files if not (stage / "gpufw" / f).is_file()]
+    if missing:
+        raise InstallerError(f"The firmware has no {', '.join(missing)}, which the {prof.gpu} of the {prof.model} needs. "
+                             f"Add the {prof.model}'s stock firmware, or copy the firmware from your phone.")
+    shutil.rmtree(px_work, ignore_errors=True)          # several GiB
     return stage

@@ -7,9 +7,11 @@ decompressing multi-gigabyte archives just to classify them.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import plistlib
+import re
 import shutil
 import tarfile
 import zipfile
@@ -20,15 +22,16 @@ from typing import Any
 from . import REPO_ROOT, default_pf27_dir
 from .catalog import (
     ACTIVE_DEVICE,
+    DEFAULT_METAL_BUNDLE,
     DeviceProfile,
-    INPUT_SLOTS,
-    IOS_BUILD,
-    IOS_PRODUCT_MAIN,
-    IOS_PRODUCT_TOUCHID,
     MAIN_IPSW_DEFAULTS,
+    SLOT_ALIASES,
     build_input_slots,
     check_host_tools,
+    list_device_profiles,
+    load_device_profile,
 )
+from .firmware import UNIQUE_DIR, find_name
 from .sparse import is_fbpk, is_sparse, parse_fbpk
 
 SSH_KEY_PREFIXES = (
@@ -60,8 +63,9 @@ class DetectedArtifact:
         }
 
 
-def inspect_ipsw_zip(path: Path) -> DetectedArtifact | None:
+def inspect_ipsw_zip(path: Path, device: DeviceProfile | None = None) -> DetectedArtifact | None:
     """Inspect an .ipsw ZIP via BuildManifest.plist without extracting it."""
+    prof = device or ACTIVE_DEVICE
     if not zipfile.is_zipfile(path):
         return None
     try:
@@ -81,7 +85,7 @@ def inspect_ipsw_zip(path: Path) -> DetectedArtifact | None:
         "product_version": version,
         "build": build,
         "products": products,
-        "build_match": build == IOS_BUILD,
+        "build_match": build == prof.ios_build,
     }
 
     # Parse manifest paths for the matching identity
@@ -98,8 +102,8 @@ def inspect_ipsw_zip(path: Path) -> DetectedArtifact | None:
                 return out
         return {}
 
-    if IOS_PRODUCT_MAIN in products:
-        details["manifest_paths"] = _manifest_paths("d421ap")
+    if prof.ios_product_main in products:
+        details["manifest_paths"] = _manifest_paths(prof.ios_device_class_main)
         return DetectedArtifact(
             slot="ipsw_main",
             kind="ipsw",
@@ -107,8 +111,8 @@ def inspect_ipsw_zip(path: Path) -> DetectedArtifact | None:
             size_bytes=path.stat().st_size,
             details=details,
         )
-    if IOS_PRODUCT_TOUCHID in products or "iPhone19,4" in products:
-        dc = "d49ap" if IOS_PRODUCT_TOUCHID in products else ""
+    if prof.ios_product_touchid in products or "iPhone19,4" in products:
+        dc = prof.ios_device_class_touchid if prof.ios_product_touchid in products else ""
         details["manifest_paths"] = _manifest_paths(dc) if dc else {}
         return DetectedArtifact(
             slot="ipsw_touchid",
@@ -126,16 +130,69 @@ def inspect_ipsw_zip(path: Path) -> DetectedArtifact | None:
             **details,
             "reason": (
                 f"IPSW is for {products} (iOS {version} {build}); expected "
-                f"{IOS_PRODUCT_MAIN} ({IOS_BUILD}) or optional Touch ID {IOS_PRODUCT_TOUCHID} ({IOS_BUILD})."
+                f"{prof.ios_product_main} ({prof.ios_build}) or optional Touch ID {prof.ios_product_touchid} ({prof.ios_build})."
             ),
         },
     )
 
 
-def inspect_zip_file(path: Path) -> DetectedArtifact | None:
-    """Classify a .zip file (Pixel 5 factory image, inner image zip, OSS pack, or IPSW)."""
+def _board(zf: zipfile.ZipFile) -> list[str]:
+    """The phones an Android image ZIP says it is for (android-info.txt: "require board=a|b")."""
+    try:
+        text = zf.read("android-info.txt").decode("utf-8", "replace")
+    except KeyError:
+        return []
+    return [b.strip() for line in text.splitlines() if line.startswith("require board=") for b in line.split("=", 1)[1].split("|")]
+
+
+def _wrong_phone(path: Path, whose: str, prof: DeviceProfile, what: str = "firmware") -> DetectedArtifact:
+    try:
+        whose = load_device_profile(whose).model
+    except FileNotFoundError:
+        pass
+    return DetectedArtifact(slot="unrecognized", kind="wrong_phone", path=str(path), size_bytes=path.stat().st_size,
+                            details={"reason": f"This is {what} for the {whose}, not the {prof.model}."})
+
+
+def _stock_archive(path: Path, names: list[str], prof: DeviceProfile) -> DetectedArtifact | None:
+    """The stock firmware of `prof`, or of another phone NamiOS knows, by the rules in its firmware.toml."""
+    others = [load_device_profile(c) for c in list_device_profiles() if c != prof.codename]
+    for d in (prof, *others):
+        fw = d.firmware
+        modem, inner = find_name(names, fw.modem), find_name(names, fw.image_zip)
+        vendor = None if fw.image_zip else find_name(names, fw.vendor)
+        if not (inner or vendor) or (fw.modem and not modem):
+            continue
+        if d is not prof:
+            if inner and d.codename in fw.image_zip:    # otherwise the name does not say whose it is
+                return _wrong_phone(path, d.codename, prof)
+            continue
+        with zipfile.ZipFile(path) as zf:
+            boards = _board(zf)
+        if boards and prof.codename not in boards:
+            return _wrong_phone(path, boards[0], prof)
+        return DetectedArtifact(
+            slot="pixel_factory", kind="factory_zip", path=str(path), size_bytes=path.stat().st_size,
+            details={"radio_entry": modem, "image_zip_entry": inner, "vendor_entry": vendor},
+        )
+    # The ZIP with the partition images alone
+    if (vendor := find_name(names, prof.firmware.vendor)) and "android-info.txt" in names:
+        with zipfile.ZipFile(path) as zf:
+            boards = _board(zf)
+        if boards and prof.codename not in boards:
+            return _wrong_phone(path, boards[0], prof)
+        return DetectedArtifact(
+            slot="pixel_factory", kind="image_zip", path=str(path), size_bytes=path.stat().st_size,
+            details={"contains_vendor_img": True, "vendor_entry": vendor},
+        )
+    return None
+
+
+def inspect_zip_file(path: Path, device: DeviceProfile | None = None) -> DetectedArtifact | None:
+    """Classify a .zip file (stock firmware, OSS pack, kexts, or IPSW)."""
+    prof = device or ACTIVE_DEVICE
     if path.suffix.lower() == ".ipsw":
-        return inspect_ipsw_zip(path)
+        return inspect_ipsw_zip(path, prof)
     if not zipfile.is_zipfile(path):
         return None
     try:
@@ -146,7 +203,7 @@ def inspect_zip_file(path: Path) -> DetectedArtifact | None:
 
     name_set = set(names)
     if "BuildManifest.plist" in name_set:
-        return inspect_ipsw_zip(path)
+        return inspect_ipsw_zip(path, prof)
 
     # OSS pack zip?
     for n in names:
@@ -168,29 +225,8 @@ def inspect_zip_file(path: Path) -> DetectedArtifact | None:
             except Exception:
                 pass
 
-    # Google Pixel 5 factory image zip?
-    has_radio = any("radio-redfin-" in n.lower() and n.lower().endswith(".img") for n in names)
-    has_inner_img_zip = any("image-redfin-" in n.lower() and n.lower().endswith(".zip") for n in names)
-    if has_radio and has_inner_img_zip:
-        radio_entry = next(n for n in names if "radio-redfin-" in n.lower() and n.lower().endswith(".img"))
-        inner_entry = next(n for n in names if "image-redfin-" in n.lower() and n.lower().endswith(".zip"))
-        return DetectedArtifact(
-            slot="pixel_factory",
-            kind="factory_zip",
-            path=str(path),
-            size_bytes=path.stat().st_size,
-            details={"radio_entry": radio_entry, "image_zip_entry": inner_entry},
-        )
-
-    # Inner image-redfin-*.zip?
-    if "vendor.img" in name_set and "android-info.txt" in name_set:
-        return DetectedArtifact(
-            slot="pixel_factory",
-            kind="image_zip",
-            path=str(path),
-            size_bytes=path.stat().st_size,
-            details={"contains_vendor_img": True},
-        )
+    if stock := _stock_archive(path, names, prof):
+        return stock
 
     # Standalone NamiOS kext pack zip?
     kext_entries = sorted(n for n in names if not n.endswith("/") and n.lower().endswith(".kext"))
@@ -223,8 +259,14 @@ def inspect_zip_file(path: Path) -> DetectedArtifact | None:
     return None
 
 
-def inspect_tar_file(path: Path) -> DetectedArtifact | None:
-    """Classify a .tar / .tar.gz / .tgz / .tar.xz archive (OSS pack or device backup)."""
+def _firmware_names(prof: DeviceProfile) -> tuple[str, ...]:
+    """Files by which a folder of this phone's firmware is recognised."""
+    return tuple(dict.fromkeys([*prof.gpu_boot_fw_files[:1], "adsp.mdt", "modem.mdt"])) if prof.firmware.files else ()
+
+
+def inspect_tar_file(path: Path, device: DeviceProfile | None = None) -> DetectedArtifact | None:
+    """Classify a .tar / .tar.gz / .tgz / .tar.xz archive (OSS pack, kexts, firmware or device backup)."""
+    prof = device or ACTIVE_DEVICE
     try:
         with tarfile.open(path, "r:*") as tf:
             members = tf.getnames()
@@ -272,7 +314,7 @@ def inspect_tar_file(path: Path) -> DetectedArtifact | None:
         return None
 
     lower_members = [m.lower().lstrip("./") for m in members]
-    has_rmtfs = any("modemst1.img" in m for m in lower_members)
+    has_rmtfs = any(m.endswith(prof.firmware.unique_files[:1]) for m in lower_members)
     has_persist = any("persist/sensors" in m or "als.csv" in m for m in lower_members)
     if has_rmtfs or has_persist:
         return DetectedArtifact(
@@ -283,7 +325,7 @@ def inspect_tar_file(path: Path) -> DetectedArtifact | None:
             details={"has_rmtfs": has_rmtfs, "has_persist": has_persist, "entries": len(members)},
         )
 
-    has_fw = any("a650_gmu.bin" in m or "adsp.mdt" in m or "modem.mdt" in m for m in lower_members)
+    has_fw = any(m.startswith("gpufw/") or "/gpufw/" in m or m.endswith(_firmware_names(prof)) for m in lower_members)
     if has_fw:
         return DetectedArtifact(
             slot="pixel_factory",
@@ -330,8 +372,9 @@ def _load_kext_linker_mod(repo_root: Path = REPO_ROOT):
     return mod
 
 
-def inspect_file(path: Path) -> DetectedArtifact | None:
+def inspect_file(path: Path, device: DeviceProfile | None = None) -> DetectedArtifact | None:
     """Classify a single file."""
+    prof = device or ACTIVE_DEVICE
     if not path.is_file():
         return None
     name = path.name
@@ -371,10 +414,10 @@ def inspect_file(path: Path) -> DetectedArtifact | None:
         )
 
     if lname.endswith((".ipsw", ".zip")):
-        return inspect_zip_file(path)
+        return inspect_zip_file(path, prof)
 
     if lname.endswith((".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz")):
-        return inspect_tar_file(path)
+        return inspect_tar_file(path, prof)
 
     if lname.endswith(".pub") and path.stat().st_size < 65536:
         try:
@@ -412,12 +455,14 @@ def inspect_file(path: Path) -> DetectedArtifact | None:
 
     if lname.endswith(".img"):
         if "twrp" in lname and _is_android_boot_image(path):
+            whose = next((c for c in list_device_profiles() if c in re.split(r"[^a-z0-9]+", lname)), "")
+            if whose and whose != prof.codename:
+                return _wrong_phone(path, whose, prof, "TWRP")
             return DetectedArtifact(
                 slot="twrp_img",
                 kind="twrp_boot_img",
                 path=str(path),
                 size_bytes=path.stat().st_size,
-                details={"redfin_named": "redfin" in lname},
             )
         if is_fbpk(path):
             try:
@@ -432,7 +477,9 @@ def inspect_file(path: Path) -> DetectedArtifact | None:
                     )
             except Exception:
                 pass
-        if "vendor" in lname and (_is_ext4_image(path) or is_sparse(path)):
+        if fnmatch.fnmatchcase(lname, prof.firmware.modem.lower()):
+            return DetectedArtifact(slot="pixel_factory", kind="radio_img", path=str(path), size_bytes=path.stat().st_size)
+        if "vendor" in lname and "boot" not in lname and (_is_ext4_image(path) or is_sparse(path)):
             return DetectedArtifact(
                 slot="pixel_factory",
                 kind="vendor_img",
@@ -440,7 +487,7 @@ def inspect_file(path: Path) -> DetectedArtifact | None:
                 size_bytes=path.stat().st_size,
                 details={"sparse": is_sparse(path), "ext4": _is_ext4_image(path)},
             )
-        if lname in ("modemst1.img", "modemst2.img", "fsg.img", "fsc.img"):
+        if lname in prof.firmware.unique_files:
             return DetectedArtifact(
                 slot="pixel_device_unique",
                 kind="rmtfs_img",
@@ -461,8 +508,9 @@ def inspect_file(path: Path) -> DetectedArtifact | None:
     return None
 
 
-def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
+def inspect_directory(dir_path: Path, device: DeviceProfile | None = None) -> list[DetectedArtifact]:
     """Inspect a directory for unpacked IPSWs, firmware trees, device backups, or OSS packs."""
+    prof = device or ACTIVE_DEVICE
     found: list[DetectedArtifact] = []
     if not dir_path.is_dir():
         return found
@@ -515,34 +563,15 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
             )
         )
 
-    # Check if directory is a pre-extracted Pixel 5 firmware folder
-    fw_markers = [
-        dir_path / "a650_gmu.bin",
-        dir_path / "fw" / "adsp.mdt",
-        dir_path / "adsp.mdt",
-        dir_path / "gpufw" / "a650_gmu.bin",
-        dir_path / "modem" / "modem.mdt",
-    ]
-    if any(m.is_file() for m in fw_markers):
-        found.append(
-            DetectedArtifact(
-                slot="pixel_factory",
-                kind="fw_dir",
-                path=str(dir_path),
-                details={
-                    "has_gpu": (dir_path / "a650_gmu.bin").is_file() or (dir_path / "gpufw" / "a650_gmu.bin").is_file(),
-                    "has_adsp": (dir_path / "adsp.mdt").is_file() or (dir_path / "fw" / "adsp.mdt").is_file(),
-                    "has_modem": (dir_path / "modem" / "modem.mdt").is_file()
-                    or (dir_path / "fw" / "modem" / "modem.mdt").is_file(),
-                    "has_hexagon": (dir_path / "hexagon").is_dir() or (dir_path / "vendor" / "etc" / "sensors").is_dir(),
-                },
-            )
-        )
+    # A folder of this phone's firmware
+    places = [dir_path, *(dir_path / d for d in ("fw", "gpufw", "modem", "fw/modem", "firmware", "vendor/firmware"))]
+    if any((d / n).is_file() for d in places for n in _firmware_names(prof)):
+        found.append(DetectedArtifact(slot="pixel_factory", kind="fw_dir", path=str(dir_path)))
 
     # Check if directory holds per-device calibration / rmtfs backup
-    rmtfs_dir = dir_path / "rmtfs" if (dir_path / "rmtfs").is_dir() else dir_path
+    rmtfs_dir = next((d for d in (dir_path / "rmtfs", dir_path / UNIQUE_DIR) if d.is_dir()), dir_path)
     rmtfs_present = [
-        n for n in ("modemst1.img", "modemst2.img", "fsg.img", "fsc.img") if (rmtfs_dir / n).is_file()
+        n for n in prof.firmware.unique_files if (rmtfs_dir / n).is_file()
     ]
     persist_present = (
         (dir_path / "persist" / "sensors").is_dir()
@@ -568,12 +597,13 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
     return found
 
 
-def detect_local_oss_checkout(repo_root: Path = REPO_ROOT, pf27_dir: Path | None = None) -> DetectedArtifact | None:
+def detect_local_oss_checkout(repo_root: Path = REPO_ROOT, pf27_dir: Path | None = None,
+                              metal_bundle: str = DEFAULT_METAL_BUNDLE) -> DetectedArtifact | None:
     """Detect whether this machine already has a local NamiOS repo + built OSS artifacts."""
     from .oss_pack import discover_local_oss_sources
 
     pf = pf27_dir or default_pf27_dir()
-    info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf)
+    info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf, metal_bundle=metal_bundle)
     if not info["ready"]:
         return None
     return DetectedArtifact(
@@ -618,9 +648,9 @@ def scan_inputs(
 
     for root in roots:
         if root.is_file():
-            _add(inspect_file(root))
+            _add(inspect_file(root, prof))
             continue
-        for a in inspect_directory(root):
+        for a in inspect_directory(root, prof):
             _add(a)
         # Walk up to depth 3 to keep scans fast even with large unpacked directories
         base_depth = len(root.resolve().parts)
@@ -635,24 +665,23 @@ def scan_inputs(
                 and d not in ("System", "usr", "Library", "Applications", "private", "dsc-out", "dsc-stripped")
             ]
             if depth > 0:
-                for a in inspect_directory(cur):
+                for a in inspect_directory(cur, prof):
                     _add(a)
             for fn in sorted(fns):
                 if fn.startswith("."):
                     continue
-                _add(inspect_file(cur / fn))
+                _add(inspect_file(cur / fn, prof))
             if depth >= 3:
                 dns[:] = []
 
     # Auto-detect local open-source build if user didn't drop an OSS bundle
     if not any(a.slot == "oss_bundle" for a in artifacts):
-        _add(detect_local_oss_checkout(repo_root=repo_root, pf27_dir=pf27_dir))
+        _add(detect_local_oss_checkout(repo_root=repo_root, pf27_dir=pf27_dir, metal_bundle=prof.metal_bundle))
 
     # Auto-detect SSH pubkey from ~/.ssh if none provided
     if not any(a.slot == "ssh_pubkey" for a in artifacts):
         ssh_dir = Path.home() / ".ssh"
-        for cand in ("id_ed25519.pub", "id_rsa.pub", "redfin-claude.pub"):
-            p = ssh_dir / cand
+        for p in [*(ssh_dir / n for n in ("id_ed25519.pub", "id_rsa.pub")), *sorted(ssh_dir.glob(f"{prof.codename}*.pub"))]:
             if p.is_file():
                 art = inspect_file(p)
                 if art:
@@ -695,36 +724,36 @@ def scan_inputs(
                 if ipsw:
                     if ipsw.details.get("build_match"):
                         status = "ready"
-                        note = f"iOS {ipsw.details.get('product_version')} ({IOS_BUILD})"
+                        note = f"iOS {ipsw.details.get('product_version')} ({prof.ios_build})"
                     else:
                         status = "warning"
-                        note = f"Build is {ipsw.details.get('build')}, expected {IOS_BUILD}"
+                        note = f"Build is {ipsw.details.get('build')}, expected {prof.ios_build}"
                         warnings.append(f"Main IPSW build mismatch: {note}")
                 elif ipsw_dir:
                     if ipsw_dir.details.get("devicetree") or any(x.kind == "devicetree" for x in items):
                         status = "ready"
-                        note = "Unpacked 24C69 DMGs + DeviceTree found"
+                        note = "Unpacked disk images and device tree found"
                     else:
                         status = "partial"
-                        note = "Unpacked DMGs found, missing d421ap.adt / DeviceTree.d421ap.im4p"
+                        note = "Disk images found; DeviceTree.d421ap.im4p is missing"
                 else:
                     status = "partial"
-                    note = "Found DeviceTree only; still need the iPhone12,3 24C69 IPSW or 3 DMGs"
+                    note = f"Device tree found; the {prof.ios_product_main} IPSW or its 3 disk images are missing"
             elif spec.id == "pixel_factory":
                 kinds = {x.kind for x in items}
                 if "factory_zip" in kinds or "fw_dir" in kinds or "fw_tar" in kinds:
                     status = "ready"
                     note = "Includes modem firmware"
-                elif ("vendor_img" in kinds or "image_zip" in kinds) and "radio_img" in kinds:
+                elif ("vendor_img" in kinds or "image_zip" in kinds) and ("radio_img" in kinds or not prof.firmware.modem):
                     status = "ready"
-                    note = "vendor.img and radio.img found"
+                    note = "Vendor and modem images found"
                 elif "vendor_img" in kinds or "image_zip" in kinds:
                     status = "partial"
-                    note = "Found vendor.img (GPU/ADSP/Wi-Fi/BT/IPA/Venus); add radio-redfin-*.img for Cellular modem"
-                    warnings.append("Pixel 5 radio-redfin-*.img missing: cellular modem firmware will be skipped.")
+                    note = f"Vendor image found; {prof.firmware.modem} is missing (Wi-Fi and cellular)"
+                    warnings.append(f"{prof.firmware.modem} is missing: the build will have no modem firmware.")
                 elif "radio_img" in kinds:
                     status = "partial"
-                    note = "Found radio.img only; still need Pixel 5 factory zip or vendor.img for GPU/ADSP/Wi-Fi"
+                    note = f"Modem image found; {prof.firmware.archive or prof.firmware.vendor} is missing"
             elif spec.id == "ipsw_touchid":
                 kinds = {x.kind for x in items}
                 if "ipsw" in kinds or ("relinked_bkdm1" in kinds and "mesa_plist" in kinds):
@@ -732,12 +761,12 @@ def scan_inputs(
                     note = "Touch ID files found"
                 else:
                     status = "partial"
-                    note = "Need both libBKDM1.dylib and com.apple.biometrickitd.mesa.plist (or full iPhone14,6 IPSW)"
+                    note = f"Both libBKDM1.dylib and com.apple.biometrickitd.mesa.plist are needed, or the {prof.ios_product_touchid} IPSW"
             elif spec.id == "pixel_device_unique":
                 has_rmtfs = any(
                     x.kind == "rmtfs_img"
                     or x.details.get("has_rmtfs")
-                    or len(x.details.get("rmtfs_files", [])) == 4
+                    or len(x.details.get("rmtfs_files", [])) == len(prof.firmware.unique) > 0
                     for x in items
                 )
                 has_persist = any(x.details.get("has_persist_sensors") or x.details.get("has_persist") for x in items)
@@ -786,6 +815,7 @@ def scan_inputs(
         slots_out.append(
             {
                 "id": spec.id,
+                "alias": next((a for a, sid in SLOT_ALIASES.items() if sid == spec.id), spec.id),
                 "title": spec.title,
                 "required": spec.required,
                 "category": spec.category,

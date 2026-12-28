@@ -5,7 +5,7 @@ const TOKEN = document.querySelector('meta[name="installer-token"]').content;
 const $ = id => document.getElementById(id);
 let scan = null, device = null, job = null, kx = null, release = null, community = null, onPhone = null;
 let page = 'install', picked = null;    // picked: { side, name } of a kext
-let toWrite = '', myChoice = '', gotKexts = null;       // the saved image to write, the phone model where none is connected, the last download
+let toWrite = '', gotKexts = null;      // the saved image to write, the last download
 let copying = null;                     // { label, done } while dropped files are copied in
 
 function h(tag, props, ...kids) {
@@ -107,6 +107,27 @@ function sea() {
   document.title = running ? `${Math.round(p)}% ${head}` : 'NamiOS Installer';
 }
 
+/* ---- the phone model everything here is for ---- */
+const modelOf = code => (scan.devices.find(d => d.codename === code) || {}).model || code;
+const selectPhone = code => act(async () => {
+  take((await api('device/select', { codename: code })).scan);
+  release = null;
+  device = await api('device');
+  if (kx) await loadKexts(); else render();
+  release = (await api('release')).release;
+  render();
+})();
+/* Choosing the model, and a button for it when the connected phone is another one. */
+function modelField() {
+  const it = scan.devices.find(d => d.selected), there = device && device.connected ? device.product : onPhone && (onPhone.kernel || {}).device || '';     // over adb or fastboot, or as iOS reports it
+  const other = there !== scan.device && scan.devices.find(d => d.codename === there);
+  return [h('label', { class: 'field' }, 'Phone model ', h('select', { disabled: busy(), onchange: e => selectPhone(e.target.value) },
+      scan.devices.map(d => h('option', { value: d.codename, selected: d.selected }, d.model)))),
+    it && it.status !== 'reference' && h('p', { class: 'warn gap-s' }, `Untested: NamiOS has not been booted on the ${it.model}.`),
+    other && h('p', { class: 'actions gap-s' }, h('span', {}, `Connected phone: ${other.model}.`),
+      button(`Select ${other.model}`, () => selectPhone(there), 'btn quiet', { disabled: busy() }))].filter(Boolean);
+}
+
 /* ---- Install: files ---- */
 function fileRow(s) {
   const has = s.artifacts.length > 0, ok = s.status === 'ready';
@@ -137,6 +158,7 @@ function browse(asInput = false) {
 
 function installPage() {
   if (!scan) return;
+  $('model').replaceChildren(...modelField());
   $('required').replaceChildren(...scan.slots.filter(s => s.required).map(fileRow));
   const more = scan.slots.filter(s => !s.required), added = more.filter(s => s.artifacts.length).length;
   $('optional').replaceChildren(...more.map(fileRow));
@@ -176,16 +198,18 @@ function phoneSteps() {
   const twrp = scan.slots.some(s => s.id === 'twrp_img' && s.artifacts.length);
   if (device && !device.adb_available && !device.fastboot_available) return $('phone-steps').replaceChildren(h('p', { class: 'actions' }, getTools()));
   if (!outs.boot_img) return $('phone-steps').replaceChildren(h('p', {}, 'Build the system first.'));
+  const ramless = scan.payload_partition !== 'boot';     // NamiOS is not in the boot image: fastboot cannot start it from RAM
   const install = usable('twrp') && (outs.twrp_zip || outs.rootfs_img) || usable('fastboot') && outs.sparse_img;
   $('phone-steps').replaceChildren(h('ol', { class: 'steps' },
     h('li', {}, h('p', {}, h('b', {}, 'Test the kernel. '), 'Boots the image from RAM without writing to the phone. The fish logo should appear, followed by the kernel log. iOS starts only after step 3.'),
-      button('Boot from RAM', start('flash', { mode: 'ram-boot' }), 'btn quiet', { disabled: !startable() })),
+      ramless && h('p', { class: 'small' }, `Not available on the ${scan.device_model}.`),
+      button('Boot from RAM', start('flash', { mode: 'ram-boot' }), 'btn quiet', { disabled: !startable() || ramless })),
     h('li', {}, h('p', {}, h('b', {}, 'Boot TWRP. '), twrp ? 'Also runs from RAM. After the kernel test, hold volume down and power to return to fastboot.' : 'Add a TWRP image under Optional files, or boot TWRP yourself.'),
       button('Boot TWRP', start('boot-twrp'), 'btn quiet', { disabled: !startable() || usable('twrp') || !twrp })),
-    h('li', {}, h('p', {}, h('b', {}, 'Install. '), `Writes iOS to ${part} and NamiOS to the boot partition. `, h('b', {}, `This erases ${part}.`)),
+    h('li', {}, h('p', {}, h('b', {}, 'Install. '), `Writes iOS to ${part} and NamiOS to the ${ramless ? `boot and ${scan.payload_partition} partitions` : 'boot partition'}. `, h('b', {}, `This erases ${part}.`)),
       h('p', { class: 'actions' }, button('Install', act(async () => {
         const yes = await ask(`Erase ${part} and install?`, [`This erases the ${part} partition on the connected ${scan.device_model}` + (part === 'userdata' ? ', including all Android apps, photos and settings.' : '.'),
-          'It also replaces the boot image in the active slot. The bootloader, modem and other firmware are not changed.'], 'Erase and install', { danger: true, phrase: `FLASH ${part}` });
+          `It also replaces the ${ramless ? `boot and ${scan.payload_partition} images` : 'boot image'} in the active slot. The bootloader, modem and other firmware are not changed.`], 'Erase and install', { danger: true, phrase: `FLASH ${part}` });
         if (yes) await api('flash', { mode: 'flash-full', confirmed: true });
       }), 'btn danger', { disabled: !install }),
       outs.twrp_zip && button('Copy the ZIP to the phone', start('flash', { mode: 'push-twrp-zip' }), 'btn quiet', { disabled: !usable('twrp') && !usable('android') }),
@@ -273,8 +297,7 @@ async function added(list) {
 
 /* What a phone uses and the image lacks. A community kext counts for the one it replaces and for its category. */
 const dead = list => list.length > 1 ? 'These features will not work.' : 'This feature will not work.';
-const myPhone = () => (device && device.known && device.product) || (onPhone && kx.phones[(onPhone.kernel || {}).device] && onPhone.kernel.device) || myChoice
-  || (benches.pc.img && benches.pc.img.device) || scan.device;
+const myPhone = () => (device && device.known && device.product) || (onPhone && kx.phones[(onPhone.kernel || {}).device] && onPhone.kernel.device) || scan.device;
 function lacking(names, code) {
   const p = kx.phones[code];
   if (!p) return [];
@@ -346,6 +369,7 @@ function editor(b) {
 const undo = b => button('Undo changes', () => { put(b.side, b.img, true); render(); }, 'btn quiet');
 
 const onIt = sha => !!sha && (benches.phone.img ? benches.phone.img.sha256 === sha : !!kx.seen && kx.seen.sha256 === sha);
+const inRam = i => !!i && (!i.partition || i.partition === 'boot');     // only those start from RAM
 const inSlot = sha => !!sha && !!kx.seen && kx.seen.sha256 === sha;
 function badge(i) {
   if (inSlot(i.sha256)) return h('span', { class: 'badge on' }, 'On the phone');
@@ -363,7 +387,7 @@ function computerPart() {
   if (strange) rows.unshift({ ...b.img, kexts: b.img.kexts.length });
   $('on-computer').replaceChildren(h('h2', {}, 'On this computer'),
     rows.length ? h('ul', { class: 'images' }, rows.map(i => h('li', {}, h('button', { type: 'button', 'aria-pressed': String(!!b.img && b.img.path === i.path), onclick: open(i.path), title: i.path },
-      h('b', {}, stem(i.name)), h('span', { class: 'small' }, [plural(i.kexts, 'kext'), i.date && when(i.date)].filter(Boolean).join(', ')), badge(i)))))
+      h('b', {}, stem(i.name)), h('span', { class: 'small' }, [i.device && i.device !== scan.device && modelOf(i.device), plural(i.kexts, 'kext'), i.date && when(i.date)].filter(Boolean).join(', ')), badge(i)))))
       : h('p', {}, 'No saved images. Read the image from your phone, or build a system first.'),
     h('p', { class: 'actions' }, scan.file_window && button('Open image', act(async () => { const r = await api('choose', { use: 'image', title: 'Choose a NamiOS boot image' }); if (r.path) await open(r.path)(); }), 'btn quiet'),
       button('Open folder', start('show-folder', { which: 'output' }), 'btn quiet')),
@@ -388,14 +412,14 @@ function phonePart() {
   $('on-phone').replaceChildren(...[h('h2', {}, 'On the phone'), h('p', {}, text), ...readIt,
     ...(img ? [h('h3', { class: 'gap-s' }, stem(img.name)), ...editor(b)] : running ? [h('div', { class: 'bricks' }, onPhone.kexts.map(x => h('span', { class: kind(x.name) + (x.state && x.state !== 'loaded' ? ' gone' : '') }, x.name)))] : []),
     img && [!asked && nameField(b), h('p', { class: 'actions gap-s' },
-      button('Boot from RAM', act(() => changed(b) ? api('kexts/try', { ...files(b), name: nameOf(b) }) : api('kexts/start', { image: img.path })), 'btn', { disabled: !ready(...STARTS) }),
+      button('Boot from RAM', act(() => changed(b) ? api('kexts/try', { ...files(b), name: nameOf(b) }) : api('kexts/start', { image: img.path })), 'btn', { disabled: !ready(...STARTS) || !inRam(img) }),
       !asked && button('Save to this computer', act(async () => {
         const path = changed(b) ? (await api('kexts/save', { ...files(b), name: nameOf(b) })).image.path : (await api('kexts/copy', { image: img.path, name: nameOf(b) })).path;
         put('phone', b.img, true);
         toWrite = '';
         await loadKexts(path, true);
       }), 'btn quiet', { disabled: busy() }), changed(b) && undo(b)),
-    h('p', { class: 'small gap-s' }, 'Booting from RAM does not change the phone. Rebooting returns to the flashed image.')]].flat().filter(Boolean));
+    h('p', { class: 'small gap-s' }, inRam(img) ? 'Booting from RAM does not change the phone. Rebooting returns to the flashed image.' : 'This image cannot be booted from RAM.')]].flat().filter(Boolean));
 }
 /* After a start from memory: does it work, and is it worth keeping? */
 function trialPart() {
@@ -425,7 +449,7 @@ function writePart() {
   const writeIt = act(async () => {
     const yes = await ask('Flash this image?', [h('p', {}, h('b', {}, stem(it.name))), `This replaces the boot image in the active slot of the connected ${phoneModel()}. iOS and your data are not changed.`,
       ...(names.length ? notes : []), m === 'twrp' ? 'The current boot image is backed up to this computer first.' : 'The current boot image cannot be backed up in fastboot. Use TWRP to back it up.',
-      'If you have not tested this image, boot it from RAM first.'], 'Flash', { danger: true });
+      ...(inRam(it) ? ['If you have not tested this image, boot it from RAM first.'] : [])], 'Flash', { danger: true });
     if (yes) await api('kexts/start', { image: path, write: true, confirmed: true });
   });
   const options = list => list.map(i => h('option', { value: i.path, selected: i.path === path }, stem(i.name) + (inSlot(i.sha256) ? ' (on the phone)' : '')));
@@ -436,16 +460,15 @@ function writePart() {
     changed(pc) && pc.img.path === path && h('p', { class: 'warn gap-s' }, 'Unsaved changes are not included.'),
     wrong && h('p', { class: 'warn gap-s' }, `This image is for the ${(kx.phones[it.device] || {}).model || it.device}, not the connected phone.`),
     names.length > 0 && !(pc.img && pc.img.path === path) && warned(notes),       // for that one it stands above already
-    h('p', { class: 'actions gap-s' }, button('Boot from RAM', start('kexts/start', { image: path }), 'btn', { disabled: !ready(...STARTS) || wrong }),
+    h('p', { class: 'actions gap-s' }, button('Boot from RAM', start('kexts/start', { image: path }), 'btn', { disabled: !ready(...STARTS) || wrong || !inRam(it) }),
       button('Flash', writeIt, 'btn quiet', { disabled: !ready('fastboot', 'twrp') || wrong })),
-    !busy() && !ready('fastboot', 'twrp') && h('p', { class: 'small gap-s' }, m === 'none' ? 'No phone connected.' : 'Flashing requires fastboot or TWRP.')].filter(Boolean));
+    !busy() && !ready('fastboot', 'twrp') && h('p', { class: 'small gap-s' }, m === 'none' ? 'No phone connected.' : 'Flashing requires fastboot or TWRP.'),
+    !inRam(it) && h('p', { class: 'small gap-s' }, 'This image cannot be booted from RAM.')].filter(Boolean));
 }
 function sourcesPart() {
   const code = myPhone(), p = kx.phones[code] || {}, connected = device && device.known || onPhone && onPhone.state === 'ok';
   $('sources').replaceChildren(...[h('h2', {}, 'Get kexts'),
-    connected ? h('p', {}, `Connected phone: ${p.model}`) : h('label', { class: 'field' }, 'Phone model ', h('select', { onchange: e => { myChoice = e.target.value; render(); } },
-      Object.entries(kx.phones).map(([c, x]) => h('option', { value: c, selected: c === code }, x.model)))),
-    p.status && p.status !== 'verified' && h('p', { class: 'warn gap-s' }, `Untested: NamiOS has not been booted on the ${p.model}.`),
+    ...(connected ? [h('p', {}, `Connected phone: ${p.model}`), p.status && p.status !== 'verified' && h('p', { class: 'warn gap-s' }, `Untested: NamiOS has not been booted on the ${p.model}.`)] : modelField()),
     h('p', { class: 'actions gap-s' }, button('Get the kexts for my phone', start('kexts/get', { device: code }), 'btn', { disabled: busy() }),
       button('Add kext files', act(async () => { if (!scan.file_window) return browse(); await added((await api('choose', { use: 'kexts', title: 'Choose kexts or a kext pack' })).added); }), 'btn quiet', { disabled: busy() }),
       h('a', { class: 'btn quiet', href: REPO, target: '_blank', rel: 'noopener' }, 'Browse for kexts')),

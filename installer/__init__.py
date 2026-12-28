@@ -1,8 +1,7 @@
 """NamiOS end-user installer (Web UI + CLI).
 
-Builds a complete TWRP-flashable ZIP and AVB-signed v3 boot.img for Google Pixel 5
-(redfin) running iOS 27.3 (24C69, iPhone12,3 / D421AP) entirely from user-supplied
-proprietary files plus open-source NamiOS binaries.
+Builds a TWRP-flashable ZIP and signed boot images with iOS 27.3 (24C69, iPhone12,3 / D421AP) for the phones in
+devices/, entirely from user-supplied proprietary files plus open-source NamiOS binaries.
 
 Zero proprietary Apple, Google, or Qualcomm files are ever shipped in this package.
 """

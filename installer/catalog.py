@@ -1,5 +1,5 @@
-"""Authoritative catalog of proprietary inputs, open-source artifacts, firmware groups,
-host prerequisites, and canonical boot/ADT defaults for NamiOS (Pixel 5, iOS 27.3).
+"""The phones NamiOS knows (devices/<codename>/), the files a build needs for each, the programs the installer uses,
+and the boot defaults.
 
 Every proprietary file listed here is supplied by the end user; nothing proprietary is
 included in this repository or in prebuilt open-source release packs.
@@ -8,6 +8,7 @@ included in this repository or in prebuilt open-source release packs.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 import tomllib
@@ -16,9 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from . import default_data_dir
+from .firmware import FirmwareRules, load_firmware_rules
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEVICES_DIR = _REPO_ROOT / "devices"
+
+
+DEFAULT_METAL_BUNDLE = "NamiMetal.bundle"
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,20 @@ class DeviceProfile:
     boot_ramdisk_partition: str = "boot"
     init_boot_partition_size: int = 8 * 1024 * 1024
     vendor_boot_partition_size: int = 64 * 1024 * 1024
+    ab_backend: str = "none"
+    metal_bundle: str = DEFAULT_METAL_BUNDLE
+    firmware: FirmwareRules = FirmwareRules()
+
+    @property
+    def payload_partition(self) -> str:
+        """The partition whose image holds NamiOS: boot, or on some v4 phones init_boot or vendor_boot."""
+        split = self.boot_header_version == "4" and self.boot_ramdisk_partition in ("init_boot", "vendor_boot")
+        return self.boot_ramdisk_partition if split else "boot"
+
+    @property
+    def write_partitions(self) -> frozenset[str]:
+        """Everything the installer may write on this phone. device.py refuses firmware partitions whatever this says."""
+        return frozenset({"userdata", "ios27"} | {b + s for b in {"boot", self.payload_partition} for s in ("", "_a", "_b")})
 
     @property
     def base_bootargs(self) -> list[str]:
@@ -85,6 +104,10 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
     boot = raw["boot"]
     adt = dict(raw.get("adt") or {})
     fw = raw.get("firmware") or {}
+    metal = str(dev.get("metal_bundle", DEFAULT_METAL_BUNDLE))
+    if not re.fullmatch(r"[A-Za-z0-9_-]+\.bundle", metal):
+        raise ValueError(f"{toml_path}: metal_bundle {metal!r} must be a name such as {DEFAULT_METAL_BUNDLE}")
+    gpu_files = tuple(str(x) for x in fw.get("gpu_boot_files", ()))
     soc_addrs = {k: int(v) for k, v in raw.get("soc", {}).get("addrs", {}).items()}
     return DeviceProfile(
         codename=str(dev["codename"]),
@@ -111,7 +134,7 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         touchid_cmdline=tuple(str(x) for x in boot.get("touchid_cmdline", ())),
         boot_defaults={str(k): str(v) for k, v in boot.get("defaults", {}).items()},
         adt_config=adt,
-        gpu_boot_fw_files=tuple(str(x) for x in fw.get("gpu_boot_files", ())),
+        gpu_boot_fw_files=gpu_files,
         wlan_board_data=str(fw.get("wlan_board_data", "")),
         modem_rfc=str(fw.get("modem_rfc", "")),
         factory_hint=str(fw.get("factory_hint", "")),
@@ -121,20 +144,29 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         boot_ramdisk_partition=str(boot.get("ramdisk_partition", "boot")).strip().lower() or "boot",
         init_boot_partition_size=int(boot.get("init_boot_partition_size", 8 * 1024 * 1024)),
         vendor_boot_partition_size=int(boot.get("vendor_boot_partition_size", 64 * 1024 * 1024)),
+        ab_backend=str(raw.get("storage", {}).get("ab_backend", "none")),
+        metal_bundle=metal,
+        firmware=load_firmware_rules(str(dev["codename"]), gpu_files, toml_path.parent, (root, _DEVICES_DIR)),
     )
+
+
+def phone_kexts(codename: str, devices_dir: Path | None = None) -> set[str]:
+    """The kexts a phone uses, by its kexts.toml."""
+    path = (devices_dir or _DEVICES_DIR) / codename / "kexts.toml"
+    doc = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return {str(k) for k in doc.get("pack", {}).get("kexts") or doc.get("kexts", [])}
+
+
+def kexts_for_others(codename: str, devices_dir: Path | None = None) -> set[str]:
+    """Kexts that only other phones use. A release has those of all its phones in one pack."""
+    others = (phone_kexts(c, devices_dir) for c in list_device_profiles(devices_dir) if c != codename)
+    return set().union(*others) - phone_kexts(codename, devices_dir)
 
 
 ACTIVE_DEVICE: DeviceProfile = load_device_profile(os.environ.get("NAMI_DEVICE", "redfin"))
 
-# Target iOS release & device profile (derived from devices/<NAMI_DEVICE>/device.toml)
-IOS_VERSION = ACTIVE_DEVICE.ios_version
+# Facts of the default phone (from devices/<NAMI_DEVICE>/device.toml)
 IOS_BUILD = ACTIVE_DEVICE.ios_build
-IOS_PRODUCT_MAIN = ACTIVE_DEVICE.ios_product_main
-IOS_DEVICE_CLASS_MAIN = ACTIVE_DEVICE.ios_device_class_main
-IOS_PRODUCT_TOUCHID = ACTIVE_DEVICE.ios_product_touchid
-IOS_DEVICE_CLASS_TOUCHID = ACTIVE_DEVICE.ios_device_class_touchid
-PIXEL_CODENAME = ACTIVE_DEVICE.codename
-PIXEL_MODEL = ACTIVE_DEVICE.model
 
 # Known 24C69 filenames (fallback if BuildManifest.plist is absent in unpacked folders)
 MAIN_IPSW_DEFAULTS = {
@@ -154,13 +186,7 @@ TOUCHID_IPSW_DEFAULTS = {
     "sysos_aea": "141-81412-109.dmg.aea",
 }
 
-# Boot image v3 / AVB parameters (from devices/<NAMI_DEVICE>/device.toml)
 BOOT_PARTITION_SIZE = ACTIVE_DEVICE.boot_partition_size
-BOOT_HEADER_VERSION = ACTIVE_DEVICE.boot_header_version
-BOOT_OS_VERSION = ACTIVE_DEVICE.boot_os_version
-BOOT_OS_PATCH_LEVEL = ACTIVE_DEVICE.boot_os_patch_level
-BOOT_HEADER_CMDLINE = ACTIVE_DEVICE.boot_header_cmdline
-BOOT_AVB_SALT = ACTIVE_DEVICE.boot_avb_salt
 
 # Canonical [adt] settings (from devices/<NAMI_DEVICE>/device.toml)
 DEFAULT_ADT_CONFIG: dict[str, Any] = {
@@ -258,6 +284,12 @@ def build_input_slots(device: DeviceProfile | None = None, *, bringup: bool = Fa
     code = d.codename
     main, touch = (_IPHONES.get(p, p) for p in (d.ios_product_main, d.ios_product_touchid))
     hint = f" ({d.factory_hint})" if d.factory_hint else ""
+    fw = d.firmware
+    formats = [
+        fw.archive,
+        " or ".join(p for p in (fw.image_zip, fw.vendor) if p) + (f", with {fw.modem}" if fw.modem else ""),
+        "a folder made by 'Copy from the phone'",
+    ]
     return (
         InputSlotSpec(
             id="oss_bundle",
@@ -284,16 +316,12 @@ def build_input_slots(device: DeviceProfile | None = None, *, bringup: bool = Fa
         ),
         InputSlotSpec(
             id="pixel_factory",
-            title=f"{d.model} ({code}) factory image",
+            title=f"{d.model} ({code}) stock firmware",
             required=not bringup,
             category="google_qualcomm",
-            summary=f"Stock firmware from Google{hint}.",
-            where_to_get=f"https://developers.google.com/android/images#{code}",
-            accepted_formats=(
-                f"{code}-*-factory-*.zip",
-                f"image-{code}-*.zip or vendor.img, with radio-{code}-*.img",
-                "a folder made by 'Copy from the phone'",
-            ),
+            summary=(f"Factory image from {fw.source}{hint}." if fw.source else f"The phone's own firmware{hint}."),
+            where_to_get=fw.url or "Connect the phone and select 'Copy from the phone'.",
+            accepted_formats=tuple(f for f in formats if f),
             enables="Graphics, Wi-Fi, Bluetooth, sound, cellular, video and sensors",
         ),
         InputSlotSpec(
@@ -354,114 +382,12 @@ def build_input_slots(device: DeviceProfile | None = None, *, bringup: bool = Fa
 
 INPUT_SLOTS: tuple[InputSlotSpec, ...] = build_input_slots(ACTIVE_DEVICE)
 
+# Names for two slots that fit every phone. The IDs are older than support for other phones; saved reports and scripts use them.
+SLOT_ALIASES = {"stock_firmware": "pixel_factory", "device_unique_fw": "pixel_device_unique"}
+
+
 INPUT_SLOT_MAP: dict[str, InputSlotSpec] = {s.id: s for s in INPUT_SLOTS}
-
-
-@dataclass(frozen=True)
-class FirmwareGroupSpec:
-    id: str
-    label: str
-    required_for_boot: bool
-    source: str  # "vendor", "radio", "device_unique"
-    description: str
-    expected_files: tuple[str, ...]  # relative to staged fw root or hexagon/fpc root
-
-
-FIRMWARE_GROUPS: tuple[FirmwareGroupSpec, ...] = (
-    FirmwareGroupSpec(
-        id="gpu",
-        label="Adreno 620 GPU",
-        required_for_boot=True,
-        source="vendor",
-        description="GMU, SQE microcode, and ZAP shader embedded in boot ADT",
-        expected_files=("gpufw/a650_gmu.bin", "gpufw/a650_sqe.fw", "gpufw/a620_zap.mdt", "gpufw/a620_zap.b02"),
-    ),
-    FirmwareGroupSpec(
-        id="adsp",
-        label="Hexagon ADSP & Speakers",
-        required_for_boot=False,
-        source="vendor",
-        description="Audio DSP, PD JSON tables, and CS35L41 stereo speaker firmware",
-        expected_files=("fw/adsp.mdt", "fw/adspr.jsn", "fw/adsps.jsn", "fw/adspua.jsn"),
-    ),
-    FirmwareGroupSpec(
-        id="wifi",
-        label="Wi-Fi (WCN3990)",
-        required_for_boot=False,
-        source="vendor",
-        description="WLAN user PD and Pixel 5 board data (bdwlan-redfin.bin)",
-        expected_files=("fw/modem/wlanmdsp.mbn", "fw/modem/modemuw.jsn", "fw/modem/bdwlan-redfin.bin"),
-    ),
-    FirmwareGroupSpec(
-        id="bluetooth",
-        label="Bluetooth (WCN3998)",
-        required_for_boot=False,
-        source="vendor",
-        description="Rampatch TLV and NVM calibration binaries",
-        expected_files=("fw/crbtfw32.tlv", "fw/crnv32.bin"),
-    ),
-    FirmwareGroupSpec(
-        id="modem",
-        label="Cellular Modem & RF Cards",
-        required_for_boot=False,
-        source="radio",
-        description="MPSS modem firmware and per-board RFC modules (549_38_0.mbn)",
-        expected_files=("fw/modem/modem.mdt", "fw/modem/modemr.jsn", "fw/modem/549_38_0.mbn"),
-    ),
-    FirmwareGroupSpec(
-        id="ipa_volte",
-        label="IPA Cellular Data & VoLTE MCFG",
-        required_for_boot=False,
-        source="vendor",
-        description="IPA offload firmware and carrier VoLTE MCFG profiles",
-        expected_files=("fw/ipa/ipa_fws.mdt", "fw/mbn/mcfg_sw/mbn_sw.dig"),
-    ),
-    FirmwareGroupSpec(
-        id="venus_cam",
-        label="Venus Video & Camera ICP",
-        required_for_boot=False,
-        source="vendor",
-        description="Hardware H.264/HEVC video decoder (Venus) and Titan 175 ICP",
-        expected_files=("fw/venus/venus.mdt", "fw/CAMERA_ICP.elf"),
-    ),
-    FirmwareGroupSpec(
-        id="fpc_ta",
-        label="Touch ID TrustZone TA",
-        required_for_boot=False,
-        source="vendor",
-        description="FPC fingerprint Trusted Application (fpctzappfingerprint)",
-        expected_files=("fpc/ta/fpctzappfingerprint.mdt",),
-    ),
-    FirmwareGroupSpec(
-        id="hexagon_vendor",
-        label="Sensors Registry & ACDB",
-        required_for_boot=False,
-        source="vendor",
-        description="ADSP sensor configs, ACDB audio calibration, and DSP shared libs",
-        expected_files=("hexagon/vendor/etc/sensors/sns_reg_config", "hexagon/vendor/etc/acdbdata/General_cal.acdb"),
-    ),
-    FirmwareGroupSpec(
-        id="rmtfs_efs",
-        label="Per-Device Modem EFS (IMEI)",
-        required_for_boot=False,
-        source="device_unique",
-        description="Your phone's modemst1/modemst2/fsg/fsc images for SIM & cellular",
-        expected_files=(
-            "fw/rmtfs/modemst1.img",
-            "fw/rmtfs/modemst2.img",
-            "fw/rmtfs/fsg.img",
-            "fw/rmtfs/fsc.img",
-        ),
-    ),
-    FirmwareGroupSpec(
-        id="persist_cal",
-        label="Per-Device /persist Calibration",
-        required_for_boot=False,
-        source="device_unique",
-        description="Your phone's factory sensor calibration and TrustZone persist data",
-        expected_files=("hexagon/persist/sensors/als.csv",),
-    ),
-)
+INPUT_SLOT_MAP |= {alias: INPUT_SLOT_MAP[sid] for alias, sid in SLOT_ALIASES.items()}
 
 
 @dataclass

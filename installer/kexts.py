@@ -179,7 +179,7 @@ class KextManager:
             try:
                 img = self.open(path)
                 self._facts[key] = {
-                    "path": str(path), "name": path.name, "date": int(st.st_mtime), "device": img.device, "sha256": hashlib.sha256(img.raw).hexdigest(),
+                    "path": str(path), "name": path.name, "date": int(st.st_mtime), "device": img.device, "partition": img.partition, "sha256": hashlib.sha256(img.raw).hexdigest(),
                     "kexts": len(img.kexts), "names": [k["name"] for k in img.kexts], "uuid": img.kernel_uuid, "crc": img.manifest.get("manifest_crc32"),
                     "codes": {k["name"]: zlib.crc32(b"".join(p.values())) for k, p in zip(img.kexts, img.kext_parts())},
                 }
@@ -188,7 +188,7 @@ class KextManager:
         return self._facts[key]
 
     def listed(self, folder: Path | None = None) -> list[dict[str, Any]]:
-        return [{k: v for k, v in (self.facts(p) or {}).items() if k in ("path", "name", "date", "device", "sha256", "kexts", "names")} for p in self.images(folder)]
+        return [{k: v for k, v in (self.facts(p) or {}).items() if k in ("path", "name", "date", "device", "partition", "sha256", "kexts", "names")} for p in self.images(folder)]
 
     def with_checksum(self, sha256: str) -> Path | None:
         """The image with this content, a saved one first."""
@@ -244,7 +244,8 @@ class KextManager:
         if built_in:
             why = ("The drivers in this image are built into the kernel. Build a new system to use kexts.")
         return {
-            "path": str(img.path), "name": img.path.name, "sha256": (self.facts(img.path) or {})["sha256"], "device": img.device, "kernel_uuid": img.kernel_uuid,
+            "path": str(img.path), "name": img.path.name, "sha256": (self.facts(img.path) or {})["sha256"], "device": img.device,
+            "partition": img.partition, "kernel_uuid": img.kernel_uuid,
             "abi": img.abi, "crc": img.manifest.get("manifest_crc32"), "can_change": not built_in, "why_not": why, "kexts": kexts,
         }
 

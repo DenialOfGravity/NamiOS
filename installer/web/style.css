@@ -101,6 +101,7 @@ textarea { width: min(100%, 68ch); }
 .bricks span { padding: 11px 12px; color: #04203a; background: var(--k); }
 
 .slim { padding-block: 20px; }
+#model .actions, #sources .actions { align-items: center; }
 .phone-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 32px; }
 .phone-bar > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; }
 .phone-name { font-size: 21px; }

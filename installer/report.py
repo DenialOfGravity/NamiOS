@@ -14,7 +14,6 @@ known kernel subsystems are kept (kept_lines), and a redactor then goes over the
 from __future__ import annotations
 
 import getpass
-import json
 import re
 import shutil
 import socket
@@ -27,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import REPO_ROOT, InstallerError, __version__, default_data_dir
-from .catalog import ACTIVE_DEVICE, IOS_BUILD, IOS_VERSION, find_executable
+from .catalog import ACTIVE_DEVICE, list_device_profiles, load_device_profile
 from .device import DeviceStatus, RunnerFn, _default_runner, boot_twrp_ram, probe_device
 
 LogFn = Callable[[str], None]
@@ -553,6 +552,7 @@ def _first(lines: list[str], pattern: str) -> str:
 
 
 def render(ev: Evidence, b: Boot, screen: str = "", device_codename: str | None = None) -> str:
+    prof = load_device_profile(device_codename) if device_codename in list_device_profiles() else ACTIVE_DEVICE
     bodies = [_body(ln) for ln in b.lines]
     kept = kept_lines(b.lines)
     out = ["# NamiOS boot report", "", f"**{b.verdict}**", ""]
@@ -594,7 +594,7 @@ def render(ev: Evidence, b: Boot, screen: str = "", device_codename: str | None 
     versions = {
         "Report tool": f"{__version__} {_git_version()}".strip(),
         "Device pack in use": device_codename or ACTIVE_DEVICE.codename,
-        "iOS this tool builds": f"{IOS_VERSION} ({IOS_BUILD})",
+        "iOS this tool builds": f"{prof.ios_version} ({prof.ios_build})",
         "iOS build of the image": _first(bodies, r"^NAMI IOS: image for iOS build (\S+?),"),
         "iOS build running": ev.sysctls.get("kern.osversion", ""),
         "Kernel": _first(bodies, r"^(Darwin Kernel Version .*)") or ev.sysctls.get("kern.version", ""),

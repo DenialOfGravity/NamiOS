@@ -1,10 +1,10 @@
-"""Safe USB device operations for Google Pixel 5 (redfin): probe, read-only pull, and flash.
+"""Safe USB operations on a phone NamiOS knows: probe, read-only pull, and flash.
 
 Hard safety guardrails:
-  - Strictly verifies target device is Pixel 5 ('redfin') before any write or pull.
-  - NEVER touches firmware partitions (abl, xbl, tz, modem, vendor, persist, bootloader, etc.).
+  - Checks that the connected phone is the one asked for before any write or pull.
+  - NEVER touches firmware partitions (abl, xbl, tz, modem, vendor, persist, bootloader, etc.), whatever a device pack says.
   - NEVER locks the bootloader.
-  - Writable partition allowlist: ONLY boot, boot_a, boot_b, userdata, ios27.
+  - Writes ONLY to boot, userdata and ios27, and to init_boot or vendor_boot on a v4 phone whose device pack keeps NamiOS there.
   - Supports dry_run=True and injectable CommandRunner for deterministic host testing.
 """
 
@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 import zlib
@@ -27,13 +28,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import InstallerError, phone
-from .catalog import PIXEL_CODENAME, find_executable
+from .bootimg import dtb_in, partition_of
+from .catalog import ACTIVE_DEVICE, DeviceProfile, find_executable, load_device_profile
+from .extract import DTB_NAME
+from .firmware import UNIQUE_DIR, FileRule
 from .native import NO_WINDOW
 
 LogFn = Callable[[str], None]
 RunnerFn = Callable[[list[str], int], subprocess.CompletedProcess[bytes]]
 
-ALLOWED_WRITE_PARTITIONS = frozenset({"boot", "boot_a", "boot_b", "userdata", "ios27"})
+Device = DeviceProfile | str | None                    # a phone's profile, its codename, or the default phone
+
+ROOTFS_PARTITIONS = ("userdata", "ios27")
 FORBIDDEN_PARTITION_RE = re.compile(
     r"^(?:abl|xbl|tz|hyp|aop|devcfg|keymaster|modem|bluetooth|dsp|vendor|system|product|"
     r"dtbo|vbmeta|bootloader|radio|persist|modemst[12]|fsg|fsc|frp|misc|metadata|super)(?:_[ab])?$",
@@ -54,12 +60,26 @@ def _winpath_if_exe(exe: str, path: Path) -> str:
     return str(path)
 
 
-def validate_write_partition(partition: str) -> None:
-    if partition not in ALLOWED_WRITE_PARTITIONS or FORBIDDEN_PARTITION_RE.match(partition):
-        raise InstallerError(
-            f"SAFETY REFUSAL: writing to partition '{partition}' is forbidden. "
-            f"Allowed partitions: {sorted(ALLOWED_WRITE_PARTITIONS)}."
-        )
+def profile(device: Device) -> DeviceProfile:
+    if isinstance(device, DeviceProfile):
+        return device
+    try:
+        return load_device_profile(device.strip()) if device else ACTIVE_DEVICE
+    except FileNotFoundError as exc:
+        raise InstallerError(f"NamiOS does not support the phone '{device}'.") from exc
+
+
+def validate_write_partition(partition: str, device: Device = None) -> None:
+    """Refuse everything but the few partitions NamiOS uses on this phone, and firmware partitions always."""
+    allowed = profile(device).write_partitions
+    if FORBIDDEN_PARTITION_RE.match(partition) or partition not in allowed:
+        raise InstallerError(f"SAFETY REFUSAL: writing to partition '{partition}' is forbidden. Allowed partitions: {sorted(allowed)}.")
+
+
+def _validate_rootfs_partition(partition: str, device: Device) -> None:
+    validate_write_partition(partition, device)
+    if partition not in ROOTFS_PARTITIONS:
+        raise InstallerError(f"SAFETY REFUSAL: iOS goes to one of {', '.join(ROOTFS_PARTITIONS)}, not to '{partition}'.")
 
 
 NO_USB_RIGHTS = ("The phone is connected, but this user may not use it. Install your system's Android USB rules "
@@ -72,9 +92,8 @@ class DeviceStatus:
     mode: str = "none"  # "none" | "android" | "twrp" | "fastboot"
     serial: str = ""
     product: str = ""
-    target_device: str = PIXEL_CODENAME
+    target_device: str = ACTIVE_DEVICE.codename
     matches_device: bool = False
-    is_redfin: bool = False
     unlocked: bool | None = None
     slot: str = ""
     partitions: dict[str, int] = field(default_factory=dict)  # partition_name -> size_bytes
@@ -91,7 +110,6 @@ class DeviceStatus:
             "product": self.product,
             "target_device": self.target_device,
             "matches_device": self.matches_device,
-            "is_redfin": self.is_redfin,
             "unlocked": self.unlocked,
             "slot": self.slot,
             "partitions": self.partitions,
@@ -102,13 +120,13 @@ class DeviceStatus:
         }
 
 
-def probe_device(runner: RunnerFn = _default_runner, expected_device: str | None = None) -> DeviceStatus:
+def probe_device(runner: RunnerFn = _default_runner, expected_device: Device = None) -> DeviceStatus:
     """Inspect connected USB devices over adb and fastboot (strictly read-only).
 
     In WSL the phone is visible to the Windows tools, or to the Linux ones once usbipd has attached it, and both sets can
     be installed: ask the Linux tools first, then the Windows ones.
     """
-    want = (expected_device or PIXEL_CODENAME).strip()
+    want = _codename(expected_device)
     found: DeviceStatus | None = None
     asked: set[tuple[str | None, str | None]] = set()
     for adb_names, fb_names in ((("adb", "adb.exe"), ("fastboot", "fastboot.exe")), (("adb.exe",), ("fastboot.exe",))):
@@ -125,14 +143,13 @@ def probe_device(runner: RunnerFn = _default_runner, expected_device: str | None
     return found
 
 
-def _probe_with(
-    adb: str | None,
-    fb: str | None,
-    runner: RunnerFn,
-    expected_device: str = PIXEL_CODENAME,
-) -> DeviceStatus:
+def _codename(device: Device) -> str:
+    return device.codename if isinstance(device, DeviceProfile) else (device or ACTIVE_DEVICE.codename).strip()
+
+
+def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn, expected_device: str) -> DeviceStatus:
     """What one adb and one fastboot see."""
-    want = expected_device or PIXEL_CODENAME
+    want = expected_device
     st = DeviceStatus(adb_path=adb, fastboot_path=fb, target_device=want)
 
     # 1. Check ADB (Android or TWRP recovery)
@@ -170,7 +187,6 @@ def _probe_with(
                     dev = next((x for x in lines[:2] if x), "")
                     st.product = dev
                     st.matches_device = dev == want
-                    st.is_redfin = dev == PIXEL_CODENAME
                     if len(lines) >= 3 and lines[2] in ("_a", "_b"):
                         st.slot = lines[2]
 
@@ -223,7 +239,6 @@ def _probe_with(
                             if var == "product":
                                 st.product = val
                                 st.matches_device = val == want
-                                st.is_redfin = val == PIXEL_CODENAME
                             elif var == "unlocked":
                                 st.unlocked = val.lower() == "yes"
                             elif var == "current-slot":
@@ -283,12 +298,13 @@ def _fastboot_for_boot(want: str, log: LogFn, runner: RunnerFn) -> str:
 
 
 def boot_checksum(st: DeviceStatus, runner: RunnerFn = _default_runner) -> str:
-    """SHA-256 of the boot image in the slot the phone uses, read in TWRP; "" if it cannot be had."""
+    """SHA-256 of the image NamiOS starts from in the slot the phone uses, read in TWRP; "" if it cannot be had."""
     if st.mode != "twrp" or st.slot not in ("_a", "_b") or not st.adb_path:
         return ""
     try:
-        r = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/boot{st.slot}"], 60)
-    except (OSError, subprocess.SubprocessError):
+        part = profile(st.product).payload_partition
+        r = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/{part}{st.slot}"], 60)
+    except (InstallerError, OSError, subprocess.SubprocessError):
         return ""
     m = re.match(rb"([0-9a-f]{64})\s", r.stdout)
     return m[1].decode() if m else ""
@@ -299,7 +315,7 @@ def boot_twrp_ram(
     log: LogFn = print,
     dry_run: bool = False,
     runner: RunnerFn = _default_runner,
-    expected_device: str | None = None,
+    expected_device: Device = None,
 ) -> None:
     """RAM-boot TWRP over fastboot (never writes flash). A phone in Android restarts into fastboot mode for it."""
     if not twrp_img.is_file():
@@ -311,7 +327,7 @@ def boot_twrp_ram(
     if not fb:
         raise InstallerError("fastboot is missing. Get Android platform-tools first.")
 
-    want = expected_device or PIXEL_CODENAME
+    want = _codename(expected_device)
     if not dry_run:
         fb = _fastboot_for_boot(want, log, runner)
 
@@ -331,22 +347,19 @@ def pull_from_device(
     log: LogFn = print,
     dry_run: bool = False,
     runner: RunnerFn = _default_runner,
-    expected_device: str | None = None,
+    expected_device: Device = None,
 ) -> dict[str, Any]:
     """Read-only pull of target device firmware + per-device calibration/EFS over ADB (Android or TWRP).
 
-    Populates dest_dir with:
-      fw/ (ADSP, GPU, BT, ICP, speaker, modem/, ipa/, venus/, mbn/, rmtfs/)
-      gpufw/ (Adreno boot ADT firmware)
-      fpc/ta/ (fpctzappfingerprint.*)
-      hexagon/ (vendor/etc/sensors, vendor/etc/acdbdata, usr/lib/qcom/adsp, persist/sensors, sys/devices/soc0)
-      tz/persist/data/ (QSEE persist data)
+    What to copy, and where to in dest_dir, comes from the phone's firmware rules (firmware.py). The folder has the
+    layout the builder uses: fw/, gpufw/, hexagon/, fpc/, tz/.
     """
     adb = find_executable(("adb", "adb.exe"))
     if not adb:
         raise InstallerError("adb is missing. Get Android platform-tools first.")
 
-    want = expected_device or PIXEL_CODENAME
+    prof = profile(expected_device)
+    want, rules = prof.codename, prof.firmware
     st = probe_device(runner=runner, expected_device=want)
     if not dry_run:
         if not st.connected or st.mode not in ("android", "twrp"):
@@ -376,8 +389,6 @@ def pull_from_device(
             log(f"    (skipped/unavailable: {label})")
             return 0
         target_dir.mkdir(parents=True, exist_ok=True)
-        import io
-
         count = 0
         try:
             with tarfile.open(fileobj=io.BytesIO(r.stdout), mode="r:*") as tf:
@@ -392,87 +403,44 @@ def pull_from_device(
         log(f"    got {count} file(s)")
         return count
 
+    def pull_rule(rule: FileRule, root: str) -> int:
+        src = f"{root}/{rule.source}"
+        if rule.match:                                  # the names and folders are plain ones, see firmware.py
+            cmd = f"cd {src} && ls {' '.join(rule.match)} 2>/dev/null | xargs tar cf -"
+        else:
+            cmd = f"cd {src} && tar cf - . 2>/dev/null"
+        with tempfile.TemporaryDirectory(prefix="nami-pull-", dir=dest_dir) as td:
+            if not pull_tar(cmd, Path(td), rule.label):
+                return 0
+            return _merge_tree(Path(td), [dest_dir / to for to in rule.to], lower=rule.lower, only_missing=rule.only_missing)
+
+    def pull_folder(root: str, name: str, to: str, label: str) -> int:
+        return pull_tar(f"cd {root}/{name} && tar cf - . 2>/dev/null", dest_dir / to, label)
+
     pulled_groups: list[str] = []
     mounted_tmp = False
     try:
         if st.mode == "twrp":
-            log(f"Mounting Pixel 5 vendor, modem ({slot}), and persist strictly READ-ONLY in TWRP...")
-            ash(
-                f"mkdir -p /tmp/i27_v /tmp/i27_m /tmp/i27_p; "
-                f"mount -o ro /dev/block/mapper/vendor{slot} /tmp/i27_v 2>/dev/null || mount -o ro /vendor 2>/dev/null || true; "
-                f"mount -t vfat -o ro /dev/block/by-name/modem{slot} /tmp/i27_m 2>/dev/null || true; "
-                f"mount -o ro /dev/block/by-name/persist /tmp/i27_p 2>/dev/null || true"
-            )
+            log(f"Mounting the phone's vendor, modem ({slot}), and persist strictly READ-ONLY in TWRP...")
+            mounts = [f"mount -o ro /dev/block/mapper/vendor{slot} /tmp/i27_v 2>/dev/null || mount -o ro /vendor 2>/dev/null || true"]
+            if rules.modem_partition:
+                mounts.append(f"mount -t vfat -o ro /dev/block/by-name/{rules.modem_partition}{slot} /tmp/i27_m 2>/dev/null || true")
+            if rules.persist_partition:
+                mounts.append(f"mount -o ro /dev/block/by-name/{rules.persist_partition} /tmp/i27_p 2>/dev/null || true")
+            ash("mkdir -p /tmp/i27_v /tmp/i27_m /tmp/i27_p; " + "; ".join(mounts))
             mounted_tmp = True
-            vroot = "/tmp/i27_v" if ash("ls /tmp/i27_v/firmware 2>/dev/null | head -1").strip() else "/vendor"
-            mroot = "/tmp/i27_m/image"
-            proot = "/tmp/i27_p"
+            roots = {"vendor": "/tmp/i27_v" if ash("ls /tmp/i27_v 2>/dev/null | head -1").strip() else "/vendor", "modem": "/tmp/i27_m"}
         else:
-            vroot = "/vendor"
-            mroot = "/vendor/firmware_mnt/image"
-            proot = "/mnt/vendor/persist"
+            roots = {"vendor": "/vendor", "modem": "/vendor/firmware_mnt"}
 
-        # 1. Core vendor firmware (GPU, ADSP, BT, CS35L41, Camera ICP)
-        n = pull_tar(
-            f"cd {vroot}/firmware && ls a650_gmu.bin a650_sqe.fw a620_zap.* adsp.mdt adsp.b[0-9][0-9] "
-            "adspr.jsn adsps.jsn adspua.jsn crbtfw*.tlv crnv*.bin CAMERA_ICP.elf *cs35l41*.wmfw *cs35l41*.bin "
-            "2>/dev/null | xargs tar cf -",
-            dest_dir / "fw",
-            "GPU / ADSP / BT / Speakers / Camera ICP firmware",
-        )
-        if n > 0:
-            pulled_groups.append("vendor_core_fw")
-            # Copy boot GPU files into gpufw/
-            gpud = dest_dir / "gpufw"
-            gpud.mkdir(parents=True, exist_ok=True)
-            for fn in ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.mdt", "a620_zap.b02"):
-                if (dest_dir / "fw" / fn).is_file():
-                    shutil.copy2(dest_dir / "fw" / fn, gpud / fn)
-
-        # 2. IPA, Venus, FPC TA, WLAN, VoLTE MCFG
-        if pull_tar(f"cd {vroot}/firmware && ls ipa_fws.* 2>/dev/null | xargs tar cf -", dest_dir / "fw" / "ipa", "IPA firmware") > 0:
-            pulled_groups.append("ipa")
-        if pull_tar(f"cd {vroot}/firmware && ls venus.mdt venus.b[0-9][0-9] 2>/dev/null | xargs tar cf -", dest_dir / "fw" / "venus", "Venus video firmware") > 0:
-            pulled_groups.append("venus")
-        if pull_tar(f"cd {vroot}/firmware && ls fpctzappfingerprint.* 2>/dev/null | xargs tar cf -", dest_dir / "fpc" / "ta", "Touch ID FPC TrustZone TA") > 0:
-            pulled_groups.append("fpc_ta")
-        if pull_tar(
-            f"cd {vroot}/firmware && ls wlanmdsp.mbn modemuw.jsn bdwlan*redfin.bin 2>/dev/null | xargs tar cf -",
-            dest_dir / "fw" / "modem",
-            "WLAN firmware & board data",
-        ) > 0:
-            pulled_groups.append("wifi")
-        if pull_tar(
-            f"cd {vroot}/rfs/msm/mpss/readonly/vendor/mbn && tar cf - mcfg_sw 2>/dev/null",
-            dest_dir / "fw" / "mbn",
-            "VoLTE carrier MCFG profiles",
-        ) > 0:
-            pulled_groups.append("volte_mbn")
-
-        # 3. Modem DSP + 59 RFC modules (from modem FAT partition)
-        if pull_tar(
-            f"cd {mroot} && ls modem.mdt modem.b[0-9][0-9] modemr.jsn 2>/dev/null | xargs tar cf -",
-            dest_dir / "fw" / "modem",
-            "Modem DSP firmware",
-        ) > 0:
-            pulled_groups.append("modem")
-        if pull_tar(
-            f"cd {mroot}/modem_pr/so && ls *.mbn 2>/dev/null | xargs tar cf -",
-            dest_dir / "fw" / "modem",
-            "Modem RFC modules (549_*.mbn)",
-        ) > 0:
-            pulled_groups.append("modem_rfc")
-
-        # 4. Hexagon sensors, ACDB, ADSP shared libs, and sys/devices/soc0
-        if pull_tar(f"cd {vroot}/etc && tar cf - sensors acdbdata 2>/dev/null", dest_dir / "hexagon" / "vendor" / "etc", "Hexagon sensors & ACDB") > 0:
-            pulled_groups.append("hexagon_vendor")
-        if pull_tar(f"cd {vroot}/dsp/adsp && tar cf - . 2>/dev/null", dest_dir / "hexagon" / "usr" / "lib" / "qcom" / "adsp", "Hexagon ADSP libs") > 0:
-            pulled_groups.append("hexagon_dsp")
+        for rule in rules.files:
+            if pull_rule(rule, roots[rule.image]):
+                pulled_groups.append(rule.id)
 
         # soc0 sysfs values
-        soc0_out = ash("cd /sys/devices/soc0 2>/dev/null && for f in *; do [ -f \"$f\" ] && printf '%s\\t' \"$f\" && cat \"$f\" 2>/dev/null && echo ''; done")
+        soc0_out = ash("cd /sys/devices/soc0 2>/dev/null && for f in *; do [ -f \"$f\" ] && printf '%s\\t' \"$f\" && cat \"$f\" 2>/dev/null && echo ''; done") if rules.soc0 else ""
         if soc0_out.strip():
-            soc0_dir = dest_dir / "hexagon" / "sys" / "devices" / "soc0"
+            soc0_dir = dest_dir / rules.soc0
             soc0_dir.mkdir(parents=True, exist_ok=True)
             for line in soc0_out.splitlines():
                 if "\t" in line:
@@ -481,28 +449,27 @@ def pull_from_device(
                         (soc0_dir / k).write_text(v + "\n", encoding="utf-8")
             pulled_groups.append("soc0")
 
-        # 5. Per-device unique files (TWRP root required): persist + modemst1/2/fsg/fsc
+        # What belongs to this one phone needs root, so TWRP: calibration, and copies of the modem's own partitions
         if st.mode == "twrp":
-            if pull_tar(f"cd {proot} && tar cf - sensors 2>/dev/null", dest_dir / "hexagon" / "persist", "Per-device /persist/sensors calibration") > 0:
-                pulled_groups.append("persist_sensors")
-            if pull_tar(f"cd {proot} && tar cf - data 2>/dev/null", dest_dir / "tz" / "persist", "Per-device /persist/data (QSEE)") > 0:
-                pulled_groups.append("persist_data")
-
-            rmtfs_dir = dest_dir / "fw" / "rmtfs"
-            rmtfs_dir.mkdir(parents=True, exist_ok=True)
-            rmtfs_ok = 0
-            for part in ("modemst1", "modemst2", "fsg", "fsc"):
-                log(f"  pulling per-device EFS partition {part} (read-only)...")
+            for name, to in rules.persist_folders.items() if rules.persist_partition else ():
+                if pull_folder("/tmp/i27_p", name, to, f"Calibration data ({name})"):
+                    pulled_groups.append(f"persist_{name}")
+            if prof.boot_header_version == "2":         # its boot images need the phone's own device trees
+                r = runner([adb, *serial_args, "exec-out", f"cat /dev/block/by-name/boot{slot}"], 180)
+                if dtb := dtb_in(r.stdout) if r.returncode == 0 else b"":
+                    (dest_dir / DTB_NAME).write_bytes(dtb)
+                    pulled_groups.append("dtb")
+            for part in rules.unique:
+                log(f"  reading partition {part}...")
                 r = runner([adb, *serial_args, "exec-out", f"cat /dev/block/by-name/{part}"], 120)
                 if r.returncode == 0 and len(r.stdout) >= 4096:
-                    (rmtfs_dir / f"{part}.img").write_bytes(r.stdout)
-                    rmtfs_ok += 1
+                    (dest_dir / UNIQUE_DIR).mkdir(parents=True, exist_ok=True)
+                    (dest_dir / UNIQUE_DIR / f"{part}.img").write_bytes(r.stdout)
+                    pulled_groups.append(part)
                 else:
-                    log(f"    (warning: could not read /dev/block/by-name/{part})")
-            if rmtfs_ok == 4:
-                pulled_groups.append("rmtfs_efs")
+                    log(f"    (warning: could not read partition {part})")
         else:
-            log("  note: connected in Android ADB (non-root). Boot into TWRP and pull again to include /persist calibration and modem EFS (modemst1/2/fsg/fsc) for cellular & calibrated sensors.")
+            log("  Calibration and modem data can only be copied in TWRP. Boot TWRP and copy again to include them.")
     finally:
         if mounted_tmp:
             ash("umount /tmp/i27_p /tmp/i27_m /tmp/i27_v 2>/dev/null || true")
@@ -514,6 +481,20 @@ def pull_from_device(
         "pulled_groups": pulled_groups,
         "dry_run": False,
     }
+
+
+def _merge_tree(src: Path, into: list[Path], *, lower: bool, only_missing: bool) -> int:
+    """Copy the files of a folder into others; the number copied."""
+    count = 0
+    for f in sorted(p for p in src.rglob("*") if p.is_file()):
+        rel = f.relative_to(src)
+        rel = rel.with_name(rel.name.lower()) if lower else rel
+        wanted = [d / rel for d in into if not (only_missing and (d / rel).is_file())]
+        for dst in wanted:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dst)
+        count += bool(wanted)
+    return count
 
 
 def _verify_twrp_chunk(
@@ -565,32 +546,57 @@ def _twrp_gzip_dd_cmd(target_dev: str, off_mib_s: str) -> str:
     )
 
 
-def _write_boot_in_twrp(adb: str, serial_args: list[str], boot_img: Path, slot: str, log: LogFn, runner: RunnerFn) -> tuple[str, bool]:
-    """Push boot.img, check it there, write it to the boot partition of `slot`; (its SHA-256, slot tries reset)."""
-    boot_part = f"boot{slot}"
-    validate_write_partition(boot_part)
-    boot_sha = hashlib.sha256(boot_img.read_bytes()).hexdigest()
-    log(f"Pushing and verifying {boot_img.name} -> /dev/block/by-name/{boot_part}...")
-    r = runner([adb, *serial_args, "push", _winpath_if_exe(adb, boot_img), "/tmp/ios27-boot.img"], 120)
-    if r.returncode != 0:
-        raise InstallerError(f"Failed to push boot.img to TWRP: {r.stderr.decode(errors='replace')}")
-    vr = runner([adb, *serial_args, "shell", "sha256sum /tmp/ios27-boot.img"], 30)
-    got_sha = vr.stdout.decode(errors="replace").strip().split()[0] if vr.stdout else ""
-    if got_sha != boot_sha:
-        raise InstallerError(f"boot.img SHA-256 mismatch in TWRP ({got_sha} != {boot_sha}); aborting before flash!")
-    fr = runner(
-        [
-            adb,
-            *serial_args,
-            "shell",
-            f"dd if=/tmp/ios27-boot.img of=/dev/block/by-name/{boot_part} bs=1048576 conv=fsync && sync && rm -f /tmp/ios27-boot.img",
-        ],
-        120,
-    )
-    if fr.returncode != 0:
-        raise InstallerError(f"Failed flashing boot.img to {boot_part}: {fr.stderr.decode(errors='replace')}")
+def _payload_for(prof: DeviceProfile, boot_img: Path, payload_img: Path | None) -> Path | None:
+    """The second image a full install needs, on a phone that keeps NamiOS outside boot; checks that the images fit it."""
+    part, filled = partition_of(boot_img)
+    if part != "boot":
+        raise InstallerError(f"{boot_img.name} is an image for {part}, not for boot.")
+    if prof.payload_partition == "boot":
+        if not filled:
+            raise InstallerError(f"{boot_img.name} does not contain NamiOS, only the boot shim.")
+        return None
+    if payload_img is None or not payload_img.is_file():
+        raise InstallerError(f"The {prof.model} also needs the {prof.payload_partition} image of this build, and it is missing.")
+    _fits(prof, payload_img)
+    return payload_img
 
-    # KRN-22 Option A: reset slot tries & clear slot-successful via TWRP bootctl HAL if available
+
+def _fits(prof: DeviceProfile, image: Path) -> None:
+    """Refuse an image that is not the one NamiOS starts from on this phone."""
+    part, filled = partition_of(image)
+    if part != prof.payload_partition or not filled:
+        raise InstallerError(f"{image.name} is an image for {part}. The {prof.model} starts NamiOS from {prof.payload_partition}.")
+
+
+def _slot_note(prof: DeviceProfile, log: LogFn) -> None:
+    if prof.ab_backend != "qcom_gpt":
+        log("Note: NamiOS cannot mark a boot slot as working on this phone yet. After several boots the phone may change to the other slot.")
+
+
+def _write_image_in_twrp(adb: str, serial_args: list[str], image: Path, part: str, prof: DeviceProfile, log: LogFn, runner: RunnerFn) -> None:
+    """Push a boot image, check it there, and write it to `part` (with its slot)."""
+    validate_write_partition(part, prof)
+    base = re.sub(r"_[ab]$", "", part)
+    tmp, dev = f"/tmp/ios27-{base}.img", f"/dev/block/by-name/{part}"
+    sha = hashlib.sha256(image.read_bytes()).hexdigest()
+    room = runner([adb, *serial_args, "shell", f"blockdev --getsize64 {dev}"], 30).stdout.strip()
+    if room.isdigit() and int(room) < image.stat().st_size:
+        raise InstallerError(f"{image.name} ({image.stat().st_size >> 20} MiB) does not fit into {part} ({int(room) >> 20} MiB).")
+    log(f"Pushing and verifying {image.name} -> {dev}...")
+    r = runner([adb, *serial_args, "push", _winpath_if_exe(adb, image), tmp], 120)
+    if r.returncode != 0:
+        raise InstallerError(f"Failed to push {base}.img to TWRP: {r.stderr.decode(errors='replace')}")
+    vr = runner([adb, *serial_args, "shell", f"sha256sum {tmp}"], 30)
+    got_sha = vr.stdout.decode(errors="replace").strip().split()[0] if vr.stdout else ""
+    if got_sha != sha:
+        raise InstallerError(f"{base}.img SHA-256 mismatch in TWRP ({got_sha} != {sha}); aborting before flash!")
+    fr = runner([adb, *serial_args, "shell", f"dd if={tmp} of={dev} bs=1048576 conv=fsync && sync && rm -f {tmp}"], 120)
+    if fr.returncode != 0:
+        raise InstallerError(f"Failed flashing {base}.img to {part}: {fr.stderr.decode(errors='replace')}")
+
+
+def _reset_slot_in_twrp(adb: str, serial_args: list[str], slot: str, prof: DeviceProfile, log: LogFn, runner: RunnerFn) -> bool:
+    """KRN-22 Option A: reset slot tries & clear slot-successful, if this TWRP has bootctl."""
     slot_num = 1 if slot == "_b" else 0
     bc = runner(
         [
@@ -606,7 +612,8 @@ def _write_boot_in_twrp(adb: str, serial_args: list[str], boot_img: Path, slot: 
         log(f"Reset active slot {slot} (slot {slot_num}) tries via TWRP bootctl.")
     else:
         log(f"Note: TWRP bootctl slot reset unavailable or skipped for slot {slot}.")
-    return boot_sha, reset
+    _slot_note(prof, log)
+    return reset
 
 
 def _ready(st: DeviceStatus, want: str, modes: tuple[str, ...]) -> None:
@@ -619,38 +626,43 @@ def _ready(st: DeviceStatus, want: str, modes: tuple[str, ...]) -> None:
         raise InstallerError("Could not determine the active boot slot.")
 
 
-def read_boot_image(folder: Path, expected_device: str, log: LogFn = print, runner: RunnerFn = _default_runner) -> Path:
-    """Copy the boot image the phone starts from, in TWRP. Only reads."""
-    st = probe_device(runner=runner, expected_device=expected_device)
-    _ready(st, expected_device, ("twrp",))
+def read_boot_image(folder: Path, expected_device: Device, log: LogFn = print, runner: RunnerFn = _default_runner) -> Path:
+    """Copy the image NamiOS starts from (boot, or on some v4 phones init_boot or vendor_boot), in TWRP. Only reads."""
+    want = _codename(expected_device)
+    st = probe_device(runner=runner, expected_device=want)
+    _ready(st, want, ("twrp",))
     assert st.adb_path
-    log(f"Reading boot{st.slot} from the phone...")
-    r = runner([st.adb_path, "-s", st.serial, "exec-out", f"cat /dev/block/by-name/boot{st.slot}"], 180)
-    vr = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/boot{st.slot}"], 60)
+    part = f"{profile(expected_device).payload_partition}{st.slot}"
+    log(f"Reading {part} from the phone...")
+    r = runner([st.adb_path, "-s", st.serial, "exec-out", f"cat /dev/block/by-name/{part}"], 180)
+    vr = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/{part}"], 60)
     sha = hashlib.sha256(r.stdout).hexdigest()
     if r.returncode != 0 or not vr.stdout.startswith(sha.encode()):
         raise InstallerError("The boot image read from the phone is not complete. Check the cable and try again.")
     folder.mkdir(parents=True, exist_ok=True)
-    out = folder / f"{expected_device}-boot{st.slot}-{sha[:8]}.img"
+    out = folder / f"{want}-{part}-{sha[:8]}.img"
     out.write_bytes(r.stdout)
     log(f"Saved {out}")
     return out
 
 
-def flash_boot_image(boot_img: Path, expected_device: str, confirmed: bool, backup_dir: Path, log: LogFn = print,
+def flash_boot_image(boot_img: Path, expected_device: Device, confirmed: bool, backup_dir: Path, log: LogFn = print,
                      runner: RunnerFn = _default_runner) -> dict[str, Any]:
-    """Write one boot image to the slot the phone uses, and nothing else. In TWRP it saves the old one first."""
+    """Write the image that holds NamiOS to the slot the phone uses, and nothing else. In TWRP it saves the old one first."""
     if not confirmed:
         raise InstallerError("Flashing requires confirmation.")
-    st = probe_device(runner=runner, expected_device=expected_device)
-    _ready(st, expected_device, ("fastboot", "twrp"))
-    part, backup = f"boot{st.slot}", None
-    validate_write_partition(part)
+    prof = profile(expected_device)
+    _fits(prof, boot_img)
+    st = probe_device(runner=runner, expected_device=prof.codename)
+    _ready(st, prof.codename, ("fastboot", "twrp"))
+    part, backup = f"{prof.payload_partition}{st.slot}", None
+    validate_write_partition(part, prof)
     if st.mode == "twrp":
         assert st.adb_path
-        backup = read_boot_image(backup_dir, expected_device, log=log, runner=runner)
+        backup = read_boot_image(backup_dir, prof, log=log, runner=runner)
         serial = ["-s", st.serial]
-        _write_boot_in_twrp(st.adb_path, serial, boot_img, st.slot, log, runner)
+        _write_image_in_twrp(st.adb_path, serial, boot_img, part, prof, log, runner)
+        _reset_slot_in_twrp(st.adb_path, serial, st.slot, prof, log, runner)
         runner([st.adb_path, *serial, "reboot"], 30)
     else:
         assert st.fastboot_path
@@ -662,6 +674,7 @@ def flash_boot_image(boot_img: Path, expected_device: str, confirmed: bool, back
             r = runner([*fb, *args], 300)
             if r.returncode != 0:
                 raise InstallerError(f"fastboot {args[0]} failed: {(r.stderr + r.stdout).decode(errors='replace').strip()}")
+        _slot_note(prof, log)
     log("Flashed. Rebooting the phone.")
     return {"serial": st.serial, "slot": st.slot, "boot_partition": part, "boot_img": str(boot_img), "backup": str(backup) if backup else None}
 
@@ -677,7 +690,8 @@ def flash_device(
     dry_run: bool = False,
     log: LogFn = print,
     runner: RunnerFn = _default_runner,
-    expected_device: str | None = None,
+    expected_device: Device = None,
+    payload_img: Path | None = None,
 ) -> dict[str, Any]:
     """Flash or test-boot NamiOS outputs onto a connected target device.
 
@@ -687,12 +701,15 @@ def flash_device(
       - 'push-twrp-zip' : Pushes the TWRP flashable ZIP to /sdcard/Download/ (or /tmp/) in TWRP.
       - 'flash-full'    : Direct USB install (streams rootfs to userdata/ios27 + flashes active boot slot).
                           Requires confirmed=True and verified unlocked target device!
+
+    `payload_img` is the init_boot or vendor_boot image of phones that keep NamiOS there; boot.img then has only the shim.
     """
     if mode not in ("ram-boot", "push-twrp-zip", "flash-full"):
         raise InstallerError(f"Unknown flash mode '{mode}' (expected ram-boot, push-twrp-zip, or flash-full).")
-    validate_write_partition(partition_name)
+    prof = profile(expected_device)
+    _validate_rootfs_partition(partition_name, prof)
 
-    want = expected_device or PIXEL_CODENAME
+    want = prof.codename
     adb = find_executable(("adb", "adb.exe"))
     fb = find_executable(("fastboot", "fastboot.exe"))
     st = probe_device(runner=runner, expected_device=want)
@@ -700,6 +717,8 @@ def flash_device(
     if mode == "ram-boot":
         if not boot_img or not boot_img.is_file():
             raise InstallerError("Missing boot.img for RAM boot.")
+        if partition_of(boot_img) != ("boot", True):
+            raise InstallerError(f"The {prof.model} starts NamiOS from {prof.payload_partition}, which fastboot cannot boot from RAM. Flash the image instead.")
         if not fb:
             raise InstallerError("fastboot is missing. Get Android platform-tools first.")
         if not dry_run:
@@ -739,6 +758,7 @@ def flash_device(
         )
     if not boot_img or not boot_img.is_file():
         raise InstallerError("Missing boot.img for full flash.")
+    payload_img = _payload_for(prof, boot_img, payload_img)
 
     commands_executed: list[list[str]] = []
 
@@ -753,15 +773,16 @@ def flash_device(
                 raise InstallerError(f"Refusing to flash mismatched device '{st.product}' (expected '{want}').")
             if st.unlocked is False:
                 raise InstallerError(f"Bootloader on '{want}' is LOCKED.")
-        validate_write_partition(partition_name)
         slot_letter = st.slot.lstrip("_") if st.slot in ("_a", "_b") else ""
         boot_part = f"boot_{slot_letter}" if slot_letter else "boot"
-        validate_write_partition(boot_part)
+        validate_write_partition(boot_part, prof)
 
-        cmds: list[list[str]] = [
-            [fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)],
-            [fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)],
-        ]
+        cmds: list[list[str]] = [[fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)]]
+        if payload_img:
+            payload_part = prof.payload_partition + boot_part.removeprefix("boot")
+            validate_write_partition(payload_part, prof)
+            cmds.append([fb, "flash", payload_part, _winpath_if_exe(fb, payload_img)])
+        cmds.append([fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)])
         if slot_letter:
             # KRN-22: reset slot retry tries back to full on the flashed slot
             # (clears unbootable/stale mark so a new install starts with all tries).
@@ -774,12 +795,14 @@ def flash_device(
                 r = runner(c, 1800)
                 if r.returncode != 0:
                     raise InstallerError(f"Command failed ({' '.join(c)}): {(r.stderr + r.stdout).decode(errors='replace')}")
+        _slot_note(prof, log)
         return {
             "mode": mode,
             "device": want,
             "method": "fastboot-sparse",
             "partition": partition_name,
             "boot_partition": boot_part,
+            "payload_partition": payload_part if payload_img else boot_part,
             "slot_reset": slot_letter or None,
             "dry_run": dry_run,
             "commands": commands_executed,
@@ -814,19 +837,23 @@ def flash_device(
             )
 
     slot = st.slot if st.slot in ("_a", "_b") else "_a"
-    boot_part = f"boot{slot}"
-    validate_write_partition(boot_part)
+    boot_part, payload_part = f"boot{slot}", f"{prof.payload_partition}{slot}"
+    for part in (boot_part, payload_part):
+        validate_write_partition(part, prof)
 
     if dry_run:
         src_name = twrp_zip.name if (use_zip_stream and twrp_zip) else (rootfs_img.name if rootfs_img else "rootfs")
         log(f"[dry-run] Would stream non-zero slices of {src_name} -> /dev/block/by-name/{partition_name} in TWRP")
         log(f"[dry-run] Would verify & flash {boot_img.name} -> /dev/block/by-name/{boot_part} in TWRP")
+        if payload_img:
+            log(f"[dry-run] Would verify & flash {payload_img.name} -> /dev/block/by-name/{payload_part} in TWRP")
         log("[dry-run] Would run: adb reboot")
         return {
             "mode": mode,
             "method": "twrp-zip-stream" if use_zip_stream else "twrp-stream",
             "partition": partition_name,
             "boot_partition": boot_part,
+            "payload_partition": payload_part,
             "dry_run": True,
             "commands": [],
         }
@@ -908,7 +935,10 @@ def flash_device(
                 if p.returncode != 0:
                     raise InstallerError(f"Failed streaming slice {idx} to {partition_name}: {p.stderr.decode(errors='replace')}")
 
-    boot_sha, bootctl_reset = _write_boot_in_twrp(adb, serial_args, boot_img, slot, log, runner)
+    if payload_img:                                     # first, so that a new boot shim never starts an old payload
+        _write_image_in_twrp(adb, serial_args, payload_img, payload_part, prof, log, runner)
+    _write_image_in_twrp(adb, serial_args, boot_img, boot_part, prof, log, runner)
+    bootctl_reset = _reset_slot_in_twrp(adb, serial_args, slot, prof, log, runner)
 
     log("Installed. Restarting the phone...")
     runner([adb, *serial_args, "reboot"], 30)
@@ -917,9 +947,10 @@ def flash_device(
         "method": "twrp-stream",
         "partition": partition_name,
         "boot_partition": boot_part,
+        "payload_partition": payload_part,
         "slot_reset": slot.lstrip("_") if bootctl_reset else None,
         "written_slices": written_slices,
         "total_slices": total_slices,
-        "boot_sha256": boot_sha,
+        "boot_sha256": hashlib.sha256(boot_img.read_bytes()).hexdigest(),
         "dry_run": False,
     }

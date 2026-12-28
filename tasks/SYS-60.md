@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | paused |
+| State | blocked |
 | Owner | unassigned |
 | Branch | `task/SYS-60` (worktree `~/wt27/SYS-60`) |
 | Priority | tier 2 of 4 |
@@ -88,3 +88,4 @@ B for clocks and display, with a kext declining when it finds no profile for its
 - 2026-12-28 19:56 SYS-60/claude [r27-alpha5-1 (F3C4511B)]: step 1 gate committed; host test passes; next: audits, pack builds, one Pixel 5 RAM boot. Learnings read: camera L1-L11, display L22-L42, video L1, boot L1-L11 (display L41, boot L5 relevant).
 - 2026-12-28 20:33 SYS-60/claude [r27-sys60-1 (F3C4511B)]: step 1 (gate) done, not merged: task/SYS-60 d4f543c2. Host: chip-gate test, layer/ABI/sync audits, full kernel+layer audit, 5 device packs verified. RAM boot r27-sys60-1 (alpha5 nodrivers kernel 51db5926 + these kexts, F3C4511B): no gate declined, no panic; verified (userland) home screen (panel shot, ubwc_disp 0 then restored), injected touch, Camera rear stream + front preview, VideoToolbox HW decode h264+hevc. Left: phone RAM-running r27-sys60-1, free for SYS-58; slot fallback untouched. Unchecked: finger touch, on-screen video, bramble/barbet live FDT strings, sunfish/flame. merge-check refuses (new qcom header counts as base file): needs a full-kernel boot before merge. Next: coordinator review; steps 2-4 open. Learnings read: camera, display, kernel, build entries named by pa27 start.
 - 2026-12-28 21:17 SYS-60/coord [r27-sys58-3 (E5AA49AD)]: step 1 merged into main with SYS-58 (7a6ef990); merge-check ok on r27-sys58-3. Coordinator review: no way round the gate found. Next: steps 2-6 (display part after SYS-62 step 4). [no new learnings: coordinator merge only; learnings were recorded at the last close-out]
+- 2026-12-28 23:47 SYS-60/antigravity [r27-sys62-5 (A9AC7C6D)]: steps 2-3 (host-only) committed in b9e52929 (docs/sys60-soc-comparison.md + tasks/SYS-60.md). OWNER ACTION: choose approach (A/B/C) for Display+Scaler, Venus, and Camera on SM7150/SM8150. Learnings read: camera L1-L11, display L22-L43, video L1, boot L1-L11 (camera L10-L11, display L41-L42 relevant). Note: pa27 start deferred because SYS-62 holds an exclusive phone lease; no phone commands run.

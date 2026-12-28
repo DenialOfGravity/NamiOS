@@ -111,6 +111,15 @@ struct nami_blkdev_ops {
 	 * and must independently refuse LBA 0 (MBR) and all usable partition blocks.
 	 */
 	int (*write_gpt_block)(void *ctx, uint64_t lba, const void *buf, uint32_t len);
+
+	/*
+	 * Optional (SYS-57): narrow single-block write strictly for the verified AOSP
+	 * `misc` partition BCB block (offset 2048), used ONLY by
+	 * nami_blkdev_mark_misc_slot_successful(). Must never loosen write_blocks or
+	 * write_gpt_block guards and must independently refuse LBA 0, GPT metadata,
+	 * and every block outside the verified `misc` BCB LBA.
+	 */
+	int (*write_misc_block)(void *ctx, uint64_t lba, const void *buf, uint32_t len);
 };
 
 /* Active root partition geometry and write-guard state. */
@@ -298,8 +307,8 @@ int      nami_blkdev_inspect_misc_slots(const struct nami_blkdev_ops *ops, void 
              void *scratch, size_t scratch_len);
 
 /*
- * SYS-55: Narrow single-block AOSP misc BCB slot-mark path.
- * Refuses missing/corrupt/unbootable BCB or NULL write_gpt_block, writes ONLY the
+ * SYS-55 / SYS-57: Narrow single-block AOSP misc BCB slot-mark path.
+ * Refuses missing/corrupt/unbootable BCB or NULL write_misc_block, writes ONLY the
  * single misc block containing bootloader_control, flushes, and verifies read-back.
  * `scratch` must be at least 3 * info->block_size bytes.
  */
@@ -314,7 +323,7 @@ const char          *nami_blkdev_ab_backend_name(enum nami_ab_backend backend);
 enum nami_slot_auto_decision {
 	NAMI_SLOT_AUTO_ARM                 = 0, /* Real flashed slot boot, unmarked: wait for frame + delay */
 	NAMI_SLOT_AUTO_DISABLED            = 1, /* nami.storage.slot_mark == 0 */
-	NAMI_SLOT_AUTO_READONLY            = 2, /* Root read-only or backend has no write_gpt_block */
+	NAMI_SLOT_AUTO_READONLY            = 2, /* Root read-only or backend lacks write_gpt_block / write_misc_block */
 	NAMI_SLOT_AUTO_NO_BOOTREASON       = 3, /* Missing FDT /chosen/bootargs or androidboot.bootreason */
 	NAMI_SLOT_AUTO_RAM_BOOT            = 4, /* Bootloader/fastboot RAM boot (bootreason has bootloader/fastboot) */
 	NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL  = 5, /* ABL already reported androidboot.slot_successful=yes */

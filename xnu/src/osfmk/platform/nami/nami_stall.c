@@ -732,17 +732,28 @@ sweet_stall_dump_req(int how)
  */
 #include <pexpert/arm64/nami_board.h>
 static uint32_t ss_barks;
+static volatile uint32_t ss_wdt_bark_registered;
 
-bool
-nami_stall_wdt_bark_enabled(void)
+static bool
+ss_wdt_bark_allowed(void)
 {
 	int v = 1;
 	if (PE_parse_boot_argn("sweetstallbark", &v, sizeof(v)) && v == 0) {
 		return false;
 	}
+	return true;
+}
+
+bool
+nami_stall_wdt_bark_enabled(void)
+{
+	if (!ss_wdt_bark_allowed()) {
+		return false;
+	}
 	if (ss_period_abs == 0) {
 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &ss_period_abs);
 	}
+	os_atomic_store(&ss_wdt_bark_registered, 1u, release);
 	return true;
 }
 
@@ -824,11 +835,12 @@ sweet_stall_stats(char *buf, size_t len)
 		n += snprintf(buf + n, len - (size_t)n, " %d:cpu%d %llu ms ago%s", k, ss_tmr_cpu[k], l && l <= now ? ss_ms(now - l) : 0,
 		    ss_tmr_armed[k] ? "" : " (stopped)");
 	}
+	bool bark_active = (os_atomic_load(&ss_wdt_bark_registered, acquire) != 0) && ss_wdt_bark_allowed();
 	n += snprintf(buf + n, len - (size_t)n, " | checks %u episodes %u dumps %u/%u test dumps %u | pings %u busy %u | "
 	    "cpu_det %d probes %u stalls %u | max overdue %llu ms | wdt bark %s, barks %u | watched",
 	    ss_checks, ss_episodes, ss_dumps, SS_MAX_DUMPS, ss_test_dumps,
 	    ss_pings, ss_pings_busy, sweet_stall_cpu, ss_cpu_probes, ss_cpu_stalls,
-	    ss_max_overdue_ms, nami_stall_wdt_bark_enabled() ? "20 s" : "off", ss_barks);
+	    ss_max_overdue_ms, bark_active ? "20 s" : "off", ss_barks);
 	for (unsigned id = 0; id < SWEET_STALL_N && n < (int)len - 40; id++) {
 		struct sweet_stall_hb *h = &sweet_stall_hb[id];
 		if (h->name != NULL && h->last != 0 && h->last <= now) {

@@ -346,13 +346,68 @@ def _is_qcom_dtb(root, identity: dict[str, Any]) -> bool:
     return False
 
 
+def _detect_timebase_hz(root) -> int | None:
+    """Return ARM generic timer timebase frequency (Hz) if present in FDT /timer or /cpus."""
+    for n in root.walk():
+        if any("armv8-timer" in c or "armv7-timer" in c for c in n.strs("compatible")):
+            for prop in ("clock-frequency", "timebase-frequency"):
+                vals = n.cells(prop)
+                if vals and vals[0] > 0:
+                    return int(vals[0])
+    for n in root.walk():
+        if n.name == "cpus" or (n.strs("device_type") and n.strs("device_type")[0] == "cpu"):
+            vals = n.cells("timebase-frequency")
+            if vals and vals[0] > 0:
+                return int(vals[0])
+    return None
+
+
 def _detect_timer_intid(root, *, is_qcom: bool = True) -> int:
+    ph: dict[int, Any] = {}
+    gic_cells: int | None = None
+    for n in root.walk():
+        for k in ("phandle", "linux,phandle"):
+            vals = n.cells(k)
+            if vals:
+                ph[vals[0]] = n
+        if gic_cells is None and any(
+            "arm,gic-v3" in c or "arm,gic-400" in c or "arm,cortex-a15-gic" in c
+            for c in n.strs("compatible")
+        ):
+            ic = n.cells("#interrupt-cells")
+            if ic and ic[0] in (3, 4):
+                gic_cells = int(ic[0])
+
     for n in root.walk():
         if any("armv8-timer" in c or "armv7-timer" in c for c in n.strs("compatible")):
             irqs = n.cells("interrupts")
-            # GIC 3-cell tuples: (type, num, flags) x 4: sec-phys, nonsec-phys, virt, hyp
-            if irqs and len(irqs) >= 9 and irqs[6] == 1:
-                return 16 + irqs[7]
+            if not irqs:
+                continue
+            stride: int | None = None
+            cur = n
+            while cur is not None:
+                ip = cur.cells("interrupt-parent")
+                if ip and ip[0] in ph:
+                    ic = ph[ip[0]].cells("#interrupt-cells")
+                    if ic and ic[0] in (3, 4):
+                        stride = int(ic[0])
+                    break
+                cur = cur.parent
+            if stride is None:
+                if gic_cells in (3, 4) and len(irqs) % gic_cells == 0:
+                    stride = gic_cells
+                elif len(irqs) == 16 or (len(irqs) >= 12 and len(irqs) % 4 == 0 and len(irqs) % 3 != 0):
+                    stride = 4
+                else:
+                    stride = 3
+            # GIC 3- or 4-cell tuples: (type, num, flags[, affinity]) x 4: sec-phys, nonsec-phys, virt, hyp
+            base = 2 * stride
+            if len(irqs) >= base + 2:
+                itype, inum = irqs[base], irqs[base + 1]
+                if itype == 1:  # GIC_PPI
+                    return 16 + inum
+                if itype == 3:  # GIC_EPPI (GICv3.1 Extended PPI, INTID 1056..1119)
+                    return 1056 + inum
     return 19 if is_qcom else 27
 
 
@@ -521,6 +576,7 @@ def generate_device_pack(
 
     is_qcom = _is_qcom_dtb(root, ident)
     cpu = _detect_cpus(root)
+    timebase_hz = _detect_timebase_hz(root)
     vtimer = _detect_timer_intid(root, is_qcom=is_qcom)
     mem = _detect_memory(root)
     hints = soc_args.recommend_device_hints(root)
@@ -564,6 +620,8 @@ def generate_device_pack(
     if cpu["cpu_clusters"]:
         cl_str = ", ".join(f'"{c}"' for c in cpu["cpu_clusters"])
         lines.append(f"cpu_clusters = [{cl_str}]")
+    if timebase_hz is not None:
+        lines.append(f"timebase_hz = {timebase_hz}")
     lines += [
         f"vtimer_intid = {vtimer}",
         "ipi_sgi = 1",
@@ -596,7 +654,8 @@ def generate_device_pack(
         f'gamut = "{disp["gamut"]}"',
     ]
     if disp["phys_w_mm"] and disp["phys_h_mm"]:
-        lines.append(f'# active display physical size from DTB: {disp["phys_w_mm"]}x{disp["phys_h_mm"]} mm')
+        lines.append(f'panel_width_mm = {int(disp["phys_w_mm"])}')
+        lines.append(f'panel_height_mm = {int(disp["phys_h_mm"])}')
 
     lines += [
         "",
@@ -738,6 +797,7 @@ def generate_device_pack(
         "memory": {k: v for k, v in mem.items() if k != "banks"},
         "memory_banks": [(hex(b0), hex(sz)) for b0, sz in mem["banks"]],
         "vtimer_intid": vtimer,
+        "timebase_hz": timebase_hz,
         "counts": {
             "addrs_found": len(found_addrs),
             "addrs_total": len(addr_rows),

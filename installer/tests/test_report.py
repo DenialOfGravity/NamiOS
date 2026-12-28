@@ -149,10 +149,19 @@ def test_shim_failures(tmp_path, shim, verdict):
 
 
 def test_a_phone_with_another_clock(tmp_path):
-    # the shim uses the real frequency, the kernel always counts 19200 ticks for a millisecond
+    # Legacy pre-SYS-57 kernel always counted 19200 ticks/ms while shim used real cntfrq
     shim = SHIM_JUMP.replace("boot: dtb", "cpu: sctlr 30d00800 ctr 84448004 cntfrq 38400000 vbar 80080800\nboot: dtb")
     ring = klog([ln.replace("8123 ms", "16246 ms").replace("9457 ms", "18913 ms") for ln in KERNEL])
     assert "'gpu' was starting" in report(tmp_path, tail(shim, ring))[0]["verdict"]
+
+
+def test_a_phone_with_another_clock_post_sys57_real_ms(tmp_path):
+    # Post-SYS-57: both shim and nami_shimlog.c divide cntpct by dec_clock_rate_hz / 1000 (1:1 real ms)
+    shim = SHIM_JUMP.replace("boot: dtb", "cpu: sctlr 30d00800 ctr 84448004 cntfrq 62500000 vbar 80080800\nboot: dtb")
+    assert "'gpu' was starting" in report(tmp_path, tail(shim, klog(KERNEL)))[0]["verdict"]
+    # Unrelated earlier boot on same non-19.2 MHz clock is still rejected
+    old = klog([ln.replace("8123", "5001") for ln in KERNEL])
+    assert "never reached the phone's storage" in report(tmp_path, tail(shim, old))[0]["verdict"]
 
 
 def test_uncached_fdt_scan_delay_still_matches_the_same_boot(tmp_path):
@@ -293,7 +302,9 @@ def test_running_namios_over_ssh(tmp_path, monkeypatch):
                       "nami.storage.info": f"ready=1 backend=ufs part=userdata bs=4096 sec=512 first=0x1 nblocks={blocks}"}
             out = "".join(f"@@ {n}\n{values.get(n, '')}\n" for n in R.SYSCTLS).encode()
         else:
-            assert "toybox dd" not in script and f"dd if=/dev/rufsroot0 bs={R.BLOCK} skip={blocks - R.RING_BLOCKS} " in script
+            assert "toybox dd" not in script
+            assert "dev=/dev/rnamiroot0; [ -e \"$dev\" ] || dev=/dev/rufsroot0;" in script
+            assert f'dd if="$dev" bs={R.BLOCK} skip={blocks - R.RING_BLOCKS} ' in script
             out = tail(ring=klog(KERNEL_IOS))[-R.RING_BLOCKS * R.BLOCK :]
         return subprocess.CompletedProcess(cmd, 0, out, b"")
 

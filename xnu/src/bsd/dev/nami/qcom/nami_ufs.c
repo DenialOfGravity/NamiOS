@@ -2475,6 +2475,7 @@ static const struct nami_blkdev_ops ufs_blkdev_ops = {
 	.flush_polled        = ufs_blk_flush_polled,
 	.on_ready            = ufs_blk_on_ready,
 	.write_gpt_block     = ufs_blk_write_gpt_block,
+	.write_misc_block    = NULL, /* redfin uses qcom_gpt and never writes android_misc */
 };
 
 static void

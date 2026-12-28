@@ -1074,12 +1074,12 @@ nami_blkdev_mark_misc_slot_successful(const struct nami_blkdev_ops *ops, void *c
 	if (dry_run) {
 		return 0;
 	}
-	if (ops->write_gpt_block == NULL) {
-		misc_set_reason(out, "backend does not support narrow metadata block writes");
+	if (ops->write_misc_block == NULL) {
+		misc_set_reason(out, "backend does not support narrow misc BCB block writes");
 		return ENOTSUP;
 	}
 
-	err = ops->write_gpt_block(ctx, out->bcb_lba, mod_blk, bs);
+	err = ops->write_misc_block(ctx, out->bcb_lba, mod_blk, bs);
 	if (err != 0) {
 		misc_set_reason(out, "failed writing misc BCB block");
 		return err;
@@ -1938,9 +1938,17 @@ nami_blk_slot_auto_thread(__unused void *arg, __unused wait_result_t wr)
 	thread_set_thread_name(current_thread(), "nami_slot_mark");
 	const char *fdt_ba = nami_blkdev_fdt_bootargs();
 	char reason[64];
+	bool has_slot_writer = false;
+	if (nb.ops != NULL) {
+		if (nb_ab_backend == NAMI_AB_BACKEND_QCOM_GPT) {
+			has_slot_writer = (nb.ops->write_gpt_block != NULL);
+		} else if (nb_ab_backend == NAMI_AB_BACKEND_ANDROID_MISC) {
+			has_slot_writer = (nb.ops->write_misc_block != NULL);
+		}
+	}
 	enum nami_slot_auto_decision dec = nami_blkdev_eval_auto_mark_for_backend(
 	    nb_ab_backend, nami_storage_slot_mark, nb.part.writable,
-	    nb.ops != NULL && nb.ops->write_gpt_block != NULL,
+	    has_slot_writer,
 	    fdt_ba, reason, sizeof(reason));
 
 	switch (dec) {

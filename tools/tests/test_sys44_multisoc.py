@@ -606,8 +606,14 @@ class TestSys44HostCLogic(unittest.TestCase):
                 /* 40-bit PARange (2) with 128 GiB -> T0SZ=24 (L1 walk), IPS=2 */
                 assert(mmu_select_tcr_params((1ULL << 20) | 2ULL, 128ULL << 30, &t0sz, &ips, &bits) == 0);
                 assert(t0sz == 24 && ips == 2 && bits == 40);
-                /* 44-bit PARange (4) with 2 TiB -> T0SZ=20 (L1 walk), IPS=4 */
-                assert(mmu_select_tcr_params((1ULL << 20) | 4ULL, 2ULL << 40, &t0sz, &ips, &bits) == 0);
+                /* 42-bit PARange (3) with 2 TiB -> T0SZ=22 (L1 walk), IPS=3 (SYS-57) */
+                assert(mmu_select_tcr_params((1ULL << 20) | 3ULL, 2ULL << 40, &t0sz, &ips, &bits) == 0);
+                assert(t0sz == 22 && ips == 3 && bits == 42);
+                /* 42-bit PARange cannot map 8 TiB; 40-bit PARange cannot map 2 TiB */
+                assert(mmu_select_tcr_params((1ULL << 20) | 3ULL, 8ULL << 40, &t0sz, &ips, &bits) == -3);
+                assert(mmu_select_tcr_params((1ULL << 20) | 2ULL, 2ULL << 40, &t0sz, &ips, &bits) == -3);
+                /* 44-bit PARange (4) with 8 TiB -> T0SZ=20 (L1 walk), IPS=4 */
+                assert(mmu_select_tcr_params((1ULL << 20) | 4ULL, 8ULL << 40, &t0sz, &ips, &bits) == 0);
                 assert(t0sz == 20 && ips == 4 && bits == 44);
                 /* 48-bit PARange (5) with 32 TiB -> T0SZ=17 (47-bit VA, max 16K L1 walk), IPS=5 */
                 assert(mmu_select_tcr_params((1ULL << 20) | 5ULL, 32ULL << 40, &t0sz, &ips, &bits) == 0);

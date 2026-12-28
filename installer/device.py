@@ -300,11 +300,18 @@ def _fastboot_for_boot(want: str, log: LogFn, runner: RunnerFn) -> str:
 
 def boot_checksum(st: DeviceStatus, runner: RunnerFn = _default_runner) -> str:
     """SHA-256 of the image NamiOS starts from in the slot the phone uses, read in TWRP; "" if it cannot be had."""
-    if st.mode != "twrp" or st.slot not in ("_a", "_b") or not st.adb_path:
+    if st.mode != "twrp" or st.slot not in ("_a", "_b", "") or not st.adb_path:
         return ""
     try:
-        part = profile(st.product).payload_partition
-        r = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/{part}{st.slot}"], 60)
+        prof = profile(st.product)
+        is_a_only = st.slot == "" and (
+            prof.ab_backend == "none" or ("boot" in st.partitions and "boot_a" not in st.partitions)
+        )
+        if st.slot not in ("_a", "_b") and not is_a_only:
+            return ""
+        part = prof.payload_partition
+        slot = _effective_slot_suffix(st, prof)
+        r = runner([st.adb_path, "-s", st.serial, "shell", f"sha256sum /dev/block/by-name/{part}{slot}"], 60)
     except (InstallerError, OSError, subprocess.SubprocessError):
         return ""
     m = re.match(rb"([0-9a-f]{64})\s", r.stdout)
@@ -332,7 +339,7 @@ def pack_from_phone(log: LogFn = print, runner: RunnerFn = _default_runner) -> s
     model, vendor = (re.sub(r"[^\w .()+,/-]", "", n).strip()[:60] for n in [*names, "", ""][:2])
     code = re.sub(r"[^a-z0-9_-]+", "-", st.product.lower()).strip("-_")
     args: list[object] = ["--codename", code, "--check-adt", *(["--vendor", vendor] if vendor else []), *(["--model", model] if model else [])]
-    if head[:8] == b"ANDROID!" and (version := int.from_bytes(head[40:44], "little")) in (2, 3, 4):
+    if head[:8] == b"ANDROID!" and (version := int.from_bytes(head[40:44], "little")) in (0, 1, 2, 3, 4):
         args += ["--header-version", version]
     if size.isdigit():
         args += ["--partition-size", int(size)]
@@ -409,7 +416,7 @@ def pull_from_device(
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     serial_args = ["-s", st.serial] if st.serial else []
-    slot = st.slot or "_a"
+    slot = _effective_slot_suffix(st, prof)
 
     def ash(cmd_str: str, timeout: int = 60) -> str:
         r = runner([adb, *serial_args, "shell", cmd_str], timeout)
@@ -853,7 +860,8 @@ def flash_device(
                 r = runner(c, 1800)
                 if r.returncode != 0:
                     raise InstallerError(f"Command failed ({' '.join(c)}): {(r.stderr + r.stdout).decode(errors='replace')}")
-        _slot_note(prof, log)
+        if slot_letter:
+            _slot_note(prof, log)
         return {
             "mode": mode,
             "device": want,

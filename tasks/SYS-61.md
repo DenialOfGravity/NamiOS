@@ -40,19 +40,24 @@ a stated, checked promise about what stays stable.
 
 ## Steps
 
-1. **Policy first.** Propose two classes: *portable* kexts (public KPI only, tied to the KPI number) and *build-bound* kexts
-   (private headers, tied to the kernel build). Decide which of the 20 registry kexts are which. Get the owner's agreement.
-2. **Build check.** Record the kernel UUID, or a hash of the private headers if that proves better, in each build-bound kext's
-   manifest entry; compare it in the linker, `mkimage.py` and the installer. Keep the fast loop of SYS-39 working: a kext
-   rebuilt alone must still fit the cached kernel it was built for.
-3. **Export list.** Allow only `_nami_*` symbols that are listed, and list the ones in use.
-4. **Dependencies at boot.** Put each kext's dependencies in the boot manifest. If a kext is refused, do not start the ones
-   that need it, and log one line for each.
-5. **Interface list at boot.** Record for each `core/` interface whether a driver registered, which kext it came from, and whether a
-   table was rejected and why. Show it in one read-only `nami.debug.*` switch and one klog summary. Each kext says in its
-   `kext.toml` which interfaces it provides; a tool compares that with the list from the phone and names what is missing. A driver
-   that declined because its chip is absent must show as "declined", not as an error.
-6. Update `docs/building-and-releasing-kexts.md` and the SDK.
+1. **Policy first (proposal written 2026-12-28, host-only; awaiting owner's choices).** Full 20-kext source + binary import audit, `XNU_KERNEL_PRIVATE` check, UUID vs. header-hash comparison, and stakeholder analysis: [docs/sys61-kext-policy.md](../docs/sys61-kext-policy.md).
+   - **Two classes (KPI ABI stays `2`):**
+     - **Portable** (`class = "portable"`): public XNU headers + NamiOS `core/` headers only, **no** `XNU_KERNEL_PRIVATE`/`KERNEL_PRIVATE`, closed KPI export list; tied only to `NAMI_KPI_ABI_VERSION = 2` (never needs rebuilding across KPI v2 kernel updates).
+     - **Build-bound** (`class = "build-bound"`): allowed `XNU_KERNEL_PRIVATE` and private XNU headers; tied to one kernel build via an optional `__DATA_CONST,__nami_build_id` section (keeping `nami_kext_meta` at 96 bytes).
+   - **Sorting of all 20 registry kexts (verified against sources and built `.kext` imports):**
+     - **5 portable today** (0 private struct uses): `QcomSM7150Profile`, `QcomSM8150Profile`, `QcomSM7250Profile`, `NamiPanelS6E3HC2`, `NamiRT5514`.
+     - **5 peripheral kexts convertible to portable with small cleanup** (no private struct derefs; only `LCK_MTX_DECLARE`/`SYSCTL_*`/`sched_prim`/`kalloc_type`): `NamiTouchSecTS`, `NamiAmpCS35L41`, `NamiHapticDRV2624`, `NamiNFCST54J`, `NamiFPC` (`depends = []` after SYS-64).
+     - **10 genuinely build-bound** (private XNU struct/header/vtable deps): `NamiCoreCrypto`, `NamiAMFI`, `NamiPMICQcom`, `QcomSoC`, `QcomAdrenoA6xx`, `QcomDisplayMDSS`, `QcomAudioADSP`, `QcomCameraVenus`, `QcomModemIPA`, `QcomWCN399x`.
+   - **Open owner decisions:** (a) approve the two-class policy and whether to also migrate the 5 convertible peripheral kexts to portable; (b) choose Kernel `LC_UUID` vs. private-header hash (which decides whether users re-download build-bound kexts on every kernel update) and how to handle unstamped `v27.3-alpha5` kexts.
+2. *(Waits for owner's choice + SYS-62 & SYS-64; NOT started yet.)* **Build check.** Record the chosen build stamp (kernel UUID or private-header hash) in each build-bound kext's `__nami_build_id` section and manifest entry; compare it in the linker, `mkimage.py` and the installer. Keep the fast loop of SYS-39 working: a kext rebuilt alone must still fit the cached kernel it was built for.
+3. *(Waits for SYS-62 & SYS-64.)* **Export list.** Allow only `_nami_*` symbols that are listed, and list the ones in use.
+4. *(Waits for SYS-62 & SYS-64.)* **Dependencies at boot.** Put each kext's dependencies in the boot manifest. If a kext is refused, do not start the ones that need it, and log one line for each.
+5. *(Waits for SYS-62 & SYS-64.)* **Interface list at boot.** Record for each `core/` interface whether a driver registered, which kext it came from, and whether a table was rejected and why. Show it in one read-only `nami.debug.*` switch and one klog summary. Each kext says in its `kext.toml` which interfaces it provides; a tool compares that with the list from the phone and names what is missing. A driver that declined because its chip is absent must show as "declined", not as an error.
+6. *(Waits for steps 2–5.)* Update `docs/building-and-releasing-kexts.md` and the SDK.
+
+## Owner decisions
+
+*(Pending: two-class policy & 20-kext sorting, kernel UUID vs. header hash / kernel-update re-downloads, and alpha5 transition rule.)*
 
 ## Done when
 

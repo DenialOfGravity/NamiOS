@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | paused |
 | Owner | unassigned |
 | Branch | `task/INS-03` (worktree `~/wt27/INS-03`) |
 | Priority | tier 1 of 4 |
@@ -53,4 +53,4 @@ Restart on a phone installed with the installer starts NamiOS again. The maintai
 - A normal restart needs the test image in the boot slot: that is a flash, so ask the owner for that image first.
 
 ## Result log
-
+- 2026-12-28 03:03 INS-03/antigravity [r27-sys40-8 (F8C188F9)]: host-only complete on task/INS-03 (f0986b71); read learnings tooling L6/L10, kernel L5/L21, ios16/boot L2. Added sweetrebootfb=0 to normal build_cmdline() only (redfin 561 B, redfin+TouchID 587 B <= 591 B; bring-up and devices/*/device.toml untouched; sweetrebootfb/namirebootfb extra_args override wins), documented --mode ram-boot restart behavior in installer/README.md, added namictl reboot-normal/reboot-fastboot/poweroff (built arm64 Mach-O cleanly via phone/namictl/build.sh), updated phone-agent.sh Wi-Fi to-fastboot fallback with old-namictl compatibility, and verified 70/70 installer pytest + 17/17 hk05/agt11 + sys11_board_adt + dash fallback tests. Paused before phone testing: SYS-40/antigravity is active on Pixel 5 and boot-slot flash verification requires explicit owner approval.

@@ -1321,7 +1321,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertEqual(sorted(e2), ["NamiPanelS6E3HC2", "QcomSoC"])
             self.assertEqual(e2["QcomSoC"]["sha256"], qcom_sha)
             self.assertEqual(e2["QcomSoC"]["git_sha"], "1" * 40)
-            self.assertEqual(e2["QcomSoC"]["version"], "2.0.0")
+            self.assertEqual(e2["QcomSoC"]["version"], e1["QcomSoC"]["version"])
             self.assertEqual(e2["QcomSoC"]["kpi_abi_version"], 2)
             self.assertEqual(e2["NamiPanelS6E3HC2"]["git_sha"], s1["git_sha"])
             self.assertEqual(e2["NamiPanelS6E3HC2"]["version"], "2.0.0")

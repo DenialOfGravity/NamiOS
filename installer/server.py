@@ -24,8 +24,8 @@ from typing import Any
 
 from . import INSTALLER_DIR, InstallerError, REPO_ROOT, __version__
 from . import default_data_dir, dialog, is_packaged, phone, platform_tools, releases, window
-from .builder import BuildConfig, clean_work_dir, dir_size_bytes, run_build
-from .catalog import ACTIVE_DEVICE, list_device_profiles
+from .builder import BuildConfig, clean_work_dir, dir_size_bytes, payload_image, run_build
+from .catalog import ACTIVE_DEVICE, DeviceProfile, list_device_profiles, load_device_profile
 from .device import (
     boot_checksum,
     boot_twrp_ram,
@@ -175,6 +175,7 @@ class InstallerAppState:
         work_dir: Path,
         repo_root: Path = REPO_ROOT,
         pf27_dir: Path | None = None,
+        device: str | None = None,
     ) -> None:
         self.inputs_dir = inputs_dir
         self.output_dir = output_dir
@@ -188,13 +189,59 @@ class InstallerAppState:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._load_links()
+        self.profile = self._first_profile(device)      # the phone the user works on
         self.kexts = KextManager(self.inputs_dir.parent / "kexts", self.output_dir, repo_root)
         self._release: dict[str, tuple[float, dict[str, Any] | None]] = {}
         self._checked: tuple[str, str] | None = None    # (phone, slot) whose boot image was compared since it came into TWRP
 
+    # ---- the phone model
+
+    @property
+    def _phone_file(self) -> Path:
+        return self.inputs_dir / ".installer-phone"
+
+    def _first_profile(self, device: str | None) -> DeviceProfile:
+        """The phone asked for, the one selected last time, or the default one."""
+        try:
+            last = self._phone_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            last = ""
+        code = device or (last if last in self.codenames() else ACTIVE_DEVICE.codename)
+        try:
+            return load_device_profile(code, self.repo_root / "devices")
+        except FileNotFoundError:
+            if device:
+                raise InstallerError(f"NamiOS does not support the phone '{device}'.") from None
+            return ACTIVE_DEVICE
+
+    def codenames(self) -> list[str]:
+        return list_device_profiles(self.repo_root / "devices")
+
+    def devices(self) -> list[dict[str, Any]]:
+        """Every phone NamiOS knows, the one it was made on first."""
+        found = [load_device_profile(c, self.repo_root / "devices") for c in self.codenames()]
+        return [{"codename": p.codename, "model": p.model, "status": p.status, "payload_partition": p.payload_partition,
+                 "selected": p.codename == self.profile.codename} for p in sorted(found, key=lambda p: (p.status != "reference", p.model))]
+
+    def select(self, codename: str) -> None:
+        if codename not in self.codenames():
+            raise InstallerError(f"NamiOS does not support the phone '{codename}'.")
+        if self.jobs.running:
+            raise InstallerError("Wait until the current task has finished.")
+        self.profile = load_device_profile(codename, self.repo_root / "devices")
+        try:
+            self._phone_file.write_text(codename + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _codename(self, product: str) -> str:
+        """The connected phone if NamiOS knows it, else the selected one."""
+        return product if product in self.codenames() else self.profile.codename
+
     def release(self) -> dict[str, Any] | None:
-        """The newest release for the phone; GitHub is asked at most every ten minutes."""
-        return self._newest(ACTIVE_DEVICE.codename, lambda: releases.newest(ACTIVE_DEVICE.codename))
+        """The newest release for the phone; GitHub is asked at most every ten minutes. Releases fit every phone of a chip family."""
+        code = self.profile.codename
+        return self._newest(code, lambda: releases.newest_for(code, [c for c in self.codenames() if c != code]))
 
     def _newest(self, key: str, ask) -> dict[str, Any] | None:
         if key not in self._release or time.monotonic() - self._release[key][0] > 600:
@@ -219,8 +266,8 @@ class InstallerAppState:
 
     def device(self) -> dict[str, Any]:
         """The connected phone. In TWRP its boot image is compared once with the ones on this computer; that only reads."""
-        st = probe_device()
-        known = st.product in list_device_profiles(self.repo_root / "devices")
+        st = probe_device(expected_device=self.profile.codename)
+        known = st.product in self.codenames()
         if st.mode != "twrp":
             self._checked = None
         elif known and not self.jobs.running and self._checked != (st.serial, st.slot):
@@ -246,7 +293,7 @@ class InstallerAppState:
     def start_changed(self, image: Path, ids: list[str], keep: list[str], name: str, log, on_stage) -> dict[str, Any]:
         """Start an image with other kexts from memory, before it is saved."""
         on_stage("link", 20, "Creating the image")
-        device = self.kexts.open(image).device or ACTIVE_DEVICE.codename
+        device = self.kexts.open(image).device or self.profile.codename
         made = self.kexts.try_out(image, ids, keep, name, log=log)
         try:
             on_stage("flash", 60, "Booting the image from RAM")
@@ -259,7 +306,7 @@ class InstallerAppState:
         """Download the newest release's files into the inputs folder, in place of an older one's."""
         rel = self.release()
         if rel is None:
-            raise InstallerError(f"No release is available for the {ACTIVE_DEVICE.model}.")
+            raise InstallerError(f"No release is available for the {self.profile.model}.")
         folder = self.inputs_dir / "NamiOS release"
         wanted = [rel["files"]["oss"], *([] if rel["kexts_in_oss"] else [rel["files"]["kexts"]])]
         total, before = sum(f["size"] for f in wanted), 0
@@ -285,7 +332,8 @@ class InstallerAppState:
         """Everything the kext manager shows that needs no network. `running` is the image the phone runs, or "-" when it is not on this computer."""
         images = self.kexts.listed()
         seen = self.seen(key)
-        chosen = image if image and Path(image).is_file() else images[0]["path"] if images else ""
+        mine = next((i for i in images if i["device"] == self.profile.codename), images[0] if images else None)
+        chosen = image if image and Path(image).is_file() else mine["path"] if mine else ""
         on_phone = running or (seen["path"] if seen else "")
         trial = self.kexts.trial()
         return {
@@ -317,6 +365,14 @@ class InstallerAppState:
         except OSError:
             pass
 
+    def last_build(self) -> dict[str, Any] | None:
+        """The summary of the last build in the output folder, if it was for the selected phone."""
+        try:
+            got = json.loads((self.output_dir / "build-summary.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return got if isinstance(got, dict) and got.get("device", ACTIVE_DEVICE.codename) == self.profile.codename else None
+
     def current_scan(self) -> dict[str, Any]:
         report = scan_inputs(
             input_dir=self.inputs_dir,
@@ -324,7 +380,10 @@ class InstallerAppState:
             repo_root=self.repo_root,
             pf27_dir=self.pf27_dir,
             work_dir=self.work_dir,
+            device=self.profile,
         )
+        report["payload_partition"] = self.profile.payload_partition
+        report["devices"] = self.devices()
         report["paths"] = {
             "inputs_dir": str(self.inputs_dir),
             "output_dir": str(self.output_dir),
@@ -332,15 +391,7 @@ class InstallerAppState:
             "extra_paths": [str(p) for p in self.extra_paths],
         }
         report["work_cache_bytes"] = dir_size_bytes(self.work_dir)
-        # Include latest build summary if present in output_dir
-        summary_file = self.output_dir / "build-summary.json"
-        if summary_file.is_file():
-            try:
-                report["last_build"] = json.loads(summary_file.read_text(encoding="utf-8"))
-            except Exception:
-                report["last_build"] = None
-        else:
-            report["last_build"] = None
+        report["last_build"] = self.last_build()
         report["installer_version"] = __version__
         report["file_window"] = dialog.available()
         report["platform_tools_terms"] = platform_tools.TERMS
@@ -439,12 +490,16 @@ def make_handler(state: InstallerAppState):
                 self._send_json(state.device())
                 return
 
+            if path == "/api/devices":
+                self._send_json({"devices": state.devices(), "selected": state.profile.codename})
+                return
+
             if path == "/api/ping":
                 self._send_json({"app": "NamiOS Installer", "version": __version__})
                 return
 
             if path == "/api/release":
-                self._send_json({"release": state.release(), "device": ACTIVE_DEVICE.codename, "model": ACTIVE_DEVICE.model})
+                self._send_json({"release": state.release(), "device": state.profile.codename, "model": state.profile.model})
                 return
 
             if path == "/api/kexts":
@@ -549,6 +604,11 @@ def make_handler(state: InstallerAppState):
 
                 body = self._read_json_body()
 
+                if path == "/api/device/select":
+                    state.select(str(body.get("codename", "")))
+                    self._send_json({"ok": True, "scan": state.current_scan()})
+                    return
+
                 if path == "/api/add-path":
                     raw_p = str(body.get("path", "")).strip().strip('"')
                     if not raw_p:
@@ -595,7 +655,7 @@ def make_handler(state: InstallerAppState):
                 if path == "/api/kexts/get":
                     name = str(body.get("community", ""))
                     if not name:
-                        code = str(body.get("device", "")) or ACTIVE_DEVICE.codename
+                        code = str(body.get("device", "")) or state.profile.codename
                         state.jobs.start("get-kexts", lambda log, on_stage: state.get_kexts_for(code, log, on_stage))
                         self._send_json({"ok": True, "started": "get-kexts"})
                         return
@@ -644,8 +704,7 @@ def make_handler(state: InstallerAppState):
                     return
 
                 if path == "/api/phone/fastboot":
-                    now = probe_device().product
-                    code = now if now in list_device_profiles(state.repo_root / "devices") else ACTIVE_DEVICE.codename
+                    code = state._codename(probe_device(expected_device=state.profile.codename).product)
 
                     def to_fastboot(log, on_stage):
                         on_stage("restart", 40, "Rebooting the phone")
@@ -659,8 +718,8 @@ def make_handler(state: InstallerAppState):
                 if path == "/api/kexts/read-phone":
                     def read_phone(log, on_stage):
                         on_stage("read", 20, "Reading the phone's boot image")
-                        now = probe_device()
-                        got = read_boot_image(state.kexts.phone_dir, now.product or ACTIVE_DEVICE.codename, log=log)
+                        now = probe_device(expected_device=state.profile.codename)
+                        got = read_boot_image(state.kexts.phone_dir, now.product or state.profile.codename, log=log)
                         try:
                             state.kexts.open(got)
                         except InstallerError as exc:
@@ -674,7 +733,7 @@ def make_handler(state: InstallerAppState):
 
                 if path == "/api/kexts/start":
                     image = state.kexts.open(Path(str(body.get("image", ""))))
-                    device = image.device or ACTIVE_DEVICE.codename
+                    device = image.device or state.profile.codename
                     if body.get("write"):
                         confirmed = body.get("confirmed") is True
                         if image.path.parent == state.kexts.trial_dir.resolve():
@@ -693,7 +752,7 @@ def make_handler(state: InstallerAppState):
                     screen = str(body.get("screen", ""))[:2000]
                     state.jobs.start("report", lambda log, on_stage: (
                         on_stage("report", 30, "Reading the phone's logs"),
-                        make_report(recovery=recovery, screen=screen, log=log))[1])
+                        make_report(recovery=recovery, screen=screen, log=log, device=state.profile.codename))[1])
                     self._send_json({"ok": True, "started": "report"})
                     return
 
@@ -758,6 +817,7 @@ def make_handler(state: InstallerAppState):
                         input_dir=state.inputs_dir,
                         output_dir=state.output_dir,
                         work_dir=state.work_dir,
+                        device=state.profile.codename,
                         partition_name=partition,
                         apfs_size_gb=size_gb,
                         enable_touchid=bool(body.get("enable_touchid", True)),
@@ -777,13 +837,14 @@ def make_handler(state: InstallerAppState):
                     return
 
                 if path == "/api/pull-device":
-                    dest = state.inputs_dir / f"{ACTIVE_DEVICE.codename}-pulled"
+                    code = state.profile.codename
+                    dest = state.inputs_dir / f"{code}-pulled"
                     dry_run = bool(body.get("dry_run", False))
                     state.jobs.start(
                         "pull-device",
                         lambda log, on_stage: (
                             on_stage("pull", 20, "Copying firmware and calibration from the phone"),
-                            pull_from_device(dest, log=log, dry_run=dry_run),
+                            pull_from_device(dest, log=log, dry_run=dry_run, expected_device=code),
                         )[1],
                     )
                     self._send_json({"ok": True, "started": "pull-device"})
@@ -795,12 +856,12 @@ def make_handler(state: InstallerAppState):
                     twrp_art = twrp_slot["artifacts"][0] if (twrp_slot and twrp_slot["artifacts"]) else None
                     if not twrp_art:
                         raise InstallerError("Add a TWRP image for this phone first.")
-                    dry_run = bool(body.get("dry_run", False))
+                    code, dry_run = state.profile.codename, bool(body.get("dry_run", False))
                     state.jobs.start(
                         "boot-twrp",
                         lambda log, on_stage: (
                             on_stage("boot-twrp", 50, "Booting TWRP..."),
-                            boot_twrp_ram(Path(twrp_art["path"]), log=log, dry_run=dry_run),
+                            boot_twrp_ram(Path(twrp_art["path"]), log=log, dry_run=dry_run, expected_device=code),
                             {"twrp_img": twrp_art["path"], "dry_run": dry_run},
                         )[2],
                     )
@@ -811,14 +872,15 @@ def make_handler(state: InstallerAppState):
                     mode = str(body.get("mode", "ram-boot"))
                     dry_run = bool(body.get("dry_run", False))
                     confirmed = bool(body.get("confirmed", False))
-                    summary_file = state.output_dir / "build-summary.json"
-                    if not summary_file.is_file():
-                        raise InstallerError("No completed build found in output directory yet. Run Build first.")
-                    s = json.loads(summary_file.read_text(encoding="utf-8"))
+                    s = state.last_build()
+                    if s is None:
+                        raise InstallerError(f"There is no build for the {state.profile.model} in the output folder. Build it first.")
+                    code = state.profile.codename
                     outs = s.get("outputs", {})
                     part = str(body.get("partition") or s.get("partition", "userdata"))
                     boot_img = Path(outs["boot_img"]["path"]) if "boot_img" in outs else None
                     rootfs_img = Path(outs["rootfs_img"]["path"]) if "rootfs_img" in outs else None
+                    payload_img = payload_image(outs["boot_img"]) if "boot_img" in outs else None
                     twrp_zip = Path(outs["twrp_zip"]["path"]) if "twrp_zip" in outs else None
                     sparse_img = Path(outs["sparse_img"]["path"]) if "sparse_img" in outs else None
 
@@ -836,6 +898,8 @@ def make_handler(state: InstallerAppState):
                                 confirmed=confirmed,
                                 dry_run=dry_run,
                                 log=log,
+                                expected_device=code,
+                                payload_img=payload_img,
                             ),
                         )[1],
                     )
@@ -849,7 +913,8 @@ def make_handler(state: InstallerAppState):
                         "pack-oss",
                         lambda log, on_stage: (
                             on_stage("pack-oss", 25, "Packaging clean open-source release bundle..."),
-                            pack_oss_bundle(out_path, repo_root=state.repo_root, pf27_dir=state.pf27_dir, log=log),
+                            pack_oss_bundle(out_path, repo_root=state.repo_root, pf27_dir=state.pf27_dir, log=log,
+                                            metal_bundle=state.profile.metal_bundle),
                         )[1],
                     )
                     self._send_json({"ok": True, "started": "pack-oss"})
@@ -877,6 +942,7 @@ def create_server(
     work_dir: Path,
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
+    device: str | None = None,
 ) -> tuple[ThreadingHTTPServer, InstallerAppState]:
     state = InstallerAppState(
         inputs_dir=inputs_dir,
@@ -884,6 +950,7 @@ def create_server(
         work_dir=work_dir,
         repo_root=repo_root,
         pf27_dir=pf27_dir,
+        device=device,
     )
     httpd = _ReusableHTTPServer((host, port), make_handler(state))
     httpd.daemon_threads = True
@@ -916,6 +983,7 @@ def serve_ui(
     open_browser: bool = True,
     pf27_dir: Path | None = None,
     quit_with_window: bool | None = None,
+    device: str | None = None,
 ) -> None:
     """Serve the page until Ctrl+C or, in the packaged program, until its window is closed."""
     base = default_data_dir()
@@ -925,7 +993,7 @@ def serve_ui(
         window.open_window(f"http://127.0.0.1:{port}/", base)
         return
     folders = {"inputs_dir": inputs_dir or (base / "inputs"), "output_dir": output_dir or (base / "out"),
-               "work_dir": work_dir or (base / "work"), "pf27_dir": pf27_dir}
+               "work_dir": work_dir or (base / "work"), "pf27_dir": pf27_dir, "device": device}
     try:
         httpd, state = create_server(host=host, port=port, **folders)
     except OSError:                                     # another program has the port

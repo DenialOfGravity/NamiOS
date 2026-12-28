@@ -3,9 +3,10 @@
 Subcommands:
   guide         Show exactly which proprietary files to obtain and where to place them
   check         Scan an inputs folder, host tools, and disk space; report build readiness
-  pull-device   Read-only pull of Pixel 5 firmware & per-device calibration over USB (ADB/TWRP)
+  probe         Show the connected phone
+  pull          Read-only pull of the phone's firmware & calibration over USB (ADB/TWRP); also pull-device
   build         Build APFS rootfs + AVB boot.img + TWRP flashable ZIP end-to-end
-  flash         Flash built outputs to Pixel 5 (ram-boot, push-twrp-zip, or flash-full)
+  flash         Flash built outputs to the phone (ram-boot, push-twrp-zip, or flash-full)
   report        Explain a failed boot: one file with how far it got, private data removed
   pack-oss      Maintainer helper: package clean open-source builds into a release tarball
   ui            Launch the local drag-and-drop Web UI (auto-opens in your browser)
@@ -19,17 +20,12 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
 
 from . import InstallerError, REPO_ROOT, __version__, default_data_dir, default_pf27_dir
-from .builder import BuildConfig, clean_work_dir, run_build
+from .builder import BuildConfig, clean_work_dir, payload_image, run_build
 from .catalog import (
     ACTIVE_DEVICE,
     DeviceProfile,
-    INPUT_SLOTS,
-    IOS_BUILD,
-    IOS_VERSION,
-    PIXEL_MODEL,
     build_input_slots,
     list_device_profiles,
     load_device_profile,
@@ -112,7 +108,7 @@ def cmd_guide(args: argparse.Namespace) -> int:
         print(f"   Where to get : {slot.where_to_get}")
         print(f"   Drop any of  : {' | '.join(slot.accepted_formats)}\n")
 
-    dev_flag = f"--device {prof.codename} " if prof.codename != "redfin" else ""
+    dev_flag = f"--device {prof.codename} " if prof.codename != ACTIVE_DEVICE.codename else ""
     print(_bold("Quickstart (CLI):"))
     print(f"  1. ios27-installer {dev_flag}check --inputs {base / 'inputs'}")
     print(f"  2. (New device bring-up, zero proprietary files) ios27-installer {dev_flag}build --bringup --output {base / 'out'}")
@@ -147,7 +143,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["can_build"] else 1
 
-    print(_bold(f"=== NamiOS Input & Environment Check ==="))
+    print(_bold("=== NamiOS Input & Environment Check ==="))
     print(f"Inputs folder: {inputs_dir} {'(exists)' if inputs_dir.is_dir() else '(not created yet)'}")
     disk = report["disk"]
     disk_badge = _green("OK") if disk["ok"] else _yellow("LOW")
@@ -189,6 +185,24 @@ def cmd_check(args: argparse.Namespace) -> int:
     print("\n" + _red("Missing required inputs: " + ", ".join(report["required_missing"])))
     print("Run 'ios27-installer guide' for exact instructions on where to get each file.")
     return 1
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    prof = _resolve_device(args)
+    st = probe_device(expected_device=prof.codename)
+    known = st.product in list_device_profiles()
+    if args.json:
+        print(json.dumps({**st.to_dict(), "known": known}, indent=2))
+    elif not st.connected:
+        print(st.note + (f"\n{st.hint}" if st.hint else ""))
+    else:
+        model = load_device_profile(st.product).model if known else "not supported by NamiOS"
+        print(f"Phone: {st.product or 'unknown'} ({model})\nMode : {st.mode}\nSlot : {st.slot or 'unknown'}")
+        if st.unlocked is not None:
+            print(f"Bootloader: {'unlocked' if st.unlocked else 'locked'}")
+        if known and not st.matches_device:
+            print(f"Selected: {prof.codename}. For the connected phone, use --device {st.product}.")
+    return 0 if st.connected and st.matches_device else 1
 
 
 def cmd_pull_device(args: argparse.Namespace) -> int:
@@ -253,6 +267,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         if "twrp_zip" in outs:
             print(f"  TWRP ZIP  : {outs['twrp_zip']['path']} ({_fmt_size(outs['twrp_zip']['size_bytes'])})")
         print(f"  Boot IMG  : {outs['boot_img']['path']} ({_fmt_size(outs['boot_img']['size_bytes'])})")
+        if payload := payload_image(outs["boot_img"]):
+            print(f"  {outs['boot_img']['ramdisk_partition']}: {payload} (NamiOS itself; flash it together with the boot image)")
         if "rootfs_img" in outs:
             print(f"  APFS IMG  : {outs['rootfs_img']['path']} ({_fmt_size(outs['rootfs_img']['size_bytes'])})")
         if "sparse_img" in outs:
@@ -269,6 +285,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
     rootfs_img = Path(args.rootfs).expanduser().resolve() if args.rootfs else None
     twrp_zip = Path(args.twrp_zip).expanduser().resolve() if args.twrp_zip else None
     sparse_img = Path(args.sparse).expanduser().resolve() if args.sparse else None
+    payload_img = Path(args.payload).expanduser().resolve() if args.payload else None
     partition = args.partition
     target_device = explicit_dev
 
@@ -277,12 +294,18 @@ def cmd_flash(args: argparse.Namespace) -> int:
     if summary_file.is_file():
         s = json.loads(summary_file.read_text(encoding="utf-8"))
         outs = s.get("outputs", {})
-        if not target_device and s.get("device"):
-            target_device = str(s["device"])
+        built_for = str(s.get("device") or ACTIVE_DEVICE.codename)
+        if explicit_dev and explicit_dev != built_for:
+            system = args.rootfs or args.twrp_zip or args.sparse
+            if not {"ram-boot": args.boot, "push-twrp-zip": args.twrp_zip}.get(args.mode, args.boot and system):
+                raise InstallerError(f"The build in {out_dir} is for '{built_for}', not for '{explicit_dev}'.")
+            outs = {}                                   # only the files named on the command line
+        target_device = target_device or built_for
         if not partition:
             partition = s.get("partition", "userdata")
         if boot_img is None and "boot_img" in outs:
             boot_img = Path(outs["boot_img"]["path"])
+            payload_img = payload_img or payload_image(outs["boot_img"])
         if rootfs_img is None and "rootfs_img" in outs:
             rootfs_img = Path(outs["rootfs_img"]["path"])
         if twrp_zip is None and "twrp_zip" in outs:
@@ -317,6 +340,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
         confirmed=confirmed,
         dry_run=args.dry_run,
         expected_device=target_device,
+        payload_img=payload_img,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -324,7 +348,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    target_device = getattr(args, "sub_device", None) or getattr(args, "device", None) or ACTIVE_DEVICE.codename
+    target_device = _resolve_device(args).codename
     res = make_report(
         from_paths=[Path(p).expanduser().resolve() for p in args.from_paths or []],
         recovery=Path(args.recovery).expanduser().resolve() if args.recovery else None,
@@ -349,6 +373,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 
 def cmd_pack_oss(args: argparse.Namespace) -> int:
+    prof = _resolve_device(args)
     data = default_data_dir()
     if getattr(args, "release_pack", False):
         out_dir = (
@@ -358,18 +383,19 @@ def cmd_pack_oss(args: argparse.Namespace) -> int:
         )
         kexts_dir = Path(args.kexts_dir).expanduser().resolve() if args.kexts_dir else None
         if kexts_dir is not None:
-            check_kexts(REPO_ROOT, kexts_dir, args.device)
+            check_kexts(REPO_ROOT, kexts_dir, prof.codename)
         with tempfile.TemporaryDirectory(prefix="namios-release-") as td:
             pf27, kernel = stage_current_builds(
                 REPO_ROOT,
                 Path(args.pf27).expanduser() if args.pf27 else default_pf27_dir(),
                 Path(td) / "pf27",
                 generic_kernel=Path(args.generic_kernel).expanduser().resolve() if args.generic_kernel else None,
+                metal_bundle=prof.metal_bundle,
             )
             res = pack_oss_release(
                 release_dir=out_dir,
                 tag=args.tag,
-                device=args.device,
+                device=prof.codename,
                 repo_root=REPO_ROOT,
                 pf27_dir=pf27,
                 generic_kernel=kernel,
@@ -393,6 +419,7 @@ def cmd_pack_oss(args: argparse.Namespace) -> int:
         kernel_override=Path(args.generic_kernel).expanduser().resolve() if args.generic_kernel else None,
         kexts_dir=Path(args.kexts_dir).expanduser().resolve() if args.kexts_dir else None,
         include_kext_sdk=bool(args.include_kext_sdk),
+        metal_bundle=prof.metal_bundle,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -431,6 +458,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         work_dir=work_dir,
         open_browser=not args.no_browser,
         pf27_dir=Path(args.pf27).expanduser() if args.pf27 else None,
+        device=getattr(args, "sub_device", None) or getattr(args, "device", None),
     )
     return 0
 
@@ -463,8 +491,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     sp.set_defaults(func=cmd_check)
 
-    # pull-device
-    sp = sub.add_parser("pull-device", help="Read-only pull of firmware & calibration from connected target phone")
+    # probe
+    sp = sub.add_parser("probe", help="Show the connected phone (exit code 0 if it is the target device)")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_probe)
+
+    # pull
+    sp = sub.add_parser("pull", aliases=["pull-device"], help="Read-only pull of firmware & calibration from connected target phone")
     sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename")
     sp.add_argument("--out", "-o", help="Destination folder inside your inputs directory")
     sp.add_argument("--boot-twrp", help="Optional twrp-*.img to RAM-boot first if phone is in Fastboot")
@@ -511,6 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--output", "-o", help="Build output folder containing build-summary.json")
     sp.add_argument("--boot", help="Explicit boot.img path")
+    sp.add_argument("--payload", help="Explicit init_boot.img or vendor_boot.img path (v4 phones that keep NamiOS there)")
     sp.add_argument("--rootfs", help="Explicit .apfs.img path")
     sp.add_argument("--twrp-zip", help="Explicit TWRP .zip path")
     sp.add_argument("--sparse", help="Explicit Android sparse .simg path (enables fastboot flash)")
@@ -544,7 +579,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--include-kext-sdk", action="store_true", help="Include open-source nami-kext-sdk headers & KPI export list")
     sp.add_argument("--release-pack", action="store_true", help="Emit complete reproducible GitHub Release dir (tarballs + SDK + kexts + SHA256SUMS + release-manifest.json)")
     sp.add_argument("--tag", default=None, help="Release tag name for --release-pack (e.g. v27.3-sys31)")
-    sp.add_argument("--device", default="redfin", help="Target device codename for --release-pack (default: redfin)")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Target device pack codename for --release-pack")
     sp.add_argument("--allow-drivers", action="store_true", help="Skip NAMI_NO_DRIVERS=1 check on base kernel (testing only)")
     sp.add_argument("--no-pacstrip", action="store_true", help="Omit host pacstrip binary from bundle")
     sp.add_argument("--json", action="store_true")
@@ -562,6 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ui
     sp = sub.add_parser("ui", help="Open the installer's window")
+    sp.add_argument("--device", "-d", dest="sub_device", default=None, help="Phone model to select (codename)")
     sp.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     sp.add_argument("--port", type=int, default=8766, help="Port (default: 8766; 0 = auto)")
     sp.add_argument("--inputs", "-i", help="Folder for dropped proprietary files")

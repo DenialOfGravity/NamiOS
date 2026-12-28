@@ -523,7 +523,7 @@ def test_probe_asks_the_windows_tools_when_the_linux_ones_see_nothing(monkeypatc
         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr=b"")
 
     st = probe_device(runner=runner)
-    assert (st.mode, st.adb_path, st.is_redfin) == ("twrp", "/mock/adb.exe", True)
+    assert (st.mode, st.adb_path, st.matches_device) == ("twrp", "/mock/adb.exe", True)
     assert asked[:2] == ["/mock/adb", "/mock/fastboot"]
 
 
@@ -554,7 +554,7 @@ def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
     st = probe_device(runner=fake_twrp_runner)
     assert st.connected is True
     assert st.mode == "twrp"
-    assert st.is_redfin is True
+    assert st.matches_device is True
     assert st.slot == "_a"
     assert st.partitions["userdata"] == 68719476736
     assert st.partitions["ios27"] == 48434806784
@@ -1355,7 +1355,7 @@ def test_sys31_release_pack_and_installer_end_to_end(tmp_path: Path, monkeypatch
     ])
     assert rargs.release_pack is True
     assert rargs.tag == "v27.3-test"
-    assert rargs.device == "redfin"
+    assert rargs.sub_device == "redfin"
 
 
 def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path, monkeypatch):
@@ -1481,7 +1481,7 @@ def test_sys41_probe_and_flash_honor_expected_device(tmp_path: Path, monkeypatch
         return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
 
     st_flame = probe_device(runner=fake_runner, expected_device="flame")
-    assert st_flame.connected and st_flame.product == "flame" and st_flame.matches_device and not st_flame.is_redfin
+    assert st_flame.connected and st_flame.product == "flame" and st_flame.matches_device
 
     st_redfin = probe_device(runner=fake_runner, expected_device="redfin")
     assert st_redfin.connected and not st_redfin.matches_device

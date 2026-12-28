@@ -18,7 +18,7 @@ from . import InstallerError, REPO_ROOT, native, net
 from .adhoc import sign
 from .apfs import read_volume
 from .bootimg import AVBTOOL
-from .catalog import ACTIVE_DEVICE
+from .catalog import list_device_profiles, load_device_profile
 from .rootfs import Node, Rootfs
 from .tools import run_tool
 
@@ -53,14 +53,19 @@ def _file_system(tmp: Path) -> str:
 
 
 def _scripts(tmp: Path) -> str:
-    adt = tmp / "adt"
-    run_tool("tools/mkadt.py", [adt, "--device", ACTIVE_DEVICE.codename, "--highmem"])
+    phones = list_device_profiles()
+    for codename in phones:
+        load_device_profile(codename)
+        adt = tmp / codename
+        run_tool("tools/mkadt.py", [adt, "--device", codename, "--highmem"])
+        if not adt.stat().st_size:
+            raise InstallerError(f"no device tree for {codename}")
     image = tmp / "avb.img"
     image.write_bytes(b"ANDROID!" + bytes(8192 - 8))
     run_tool(AVBTOOL, ["add_hash_footer", "--image", image, "--partition_size", 1 << 20, "--partition_name", "boot", "--salt", "00"])
-    if image.stat().st_size != 1 << 20 or not adt.stat().st_size:
+    if image.stat().st_size != 1 << 20 or not phones:
         raise InstallerError("the build scripts made nothing")
-    return f"device tree of {adt.stat().st_size} bytes"
+    return f"device trees for {', '.join(phones)}"
 
 
 def _page(tmp: Path) -> str:
@@ -70,7 +75,7 @@ def _page(tmp: Path) -> str:
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         for path, want in (("/", b"NamiOS Installer"), ("/assets/app.js", b"use strict"), ("/assets/fish.svg", b"<svg"), ("/api/status", b"ipsw_main"),
-                           ("/api/kexts", b"QcomSoC")):
+                           ("/api/kexts", b"QcomSoC"), ("/api/devices", b"codename")):
             con = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
             con.request("GET", path)
             r = con.getresponse()

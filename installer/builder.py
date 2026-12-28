@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -31,13 +32,14 @@ from .catalog import (
     ACTIVE_DEVICE,
     DEFAULT_ADT_CONFIG,
     DeviceProfile,
-    IOS_BUILD,
     build_bringup_cmdline,
     build_cmdline,
+    kexts_for_others,
     load_device_profile,
+    phone_kexts,
 )
 from .apfs import ApfsVolume, read_volume
-from .extract import extract_ipsw_main, extract_ipsw_touchid_sources, extract_pixel_firmware
+from .extract import extract_ipsw_main, extract_ipsw_touchid_sources, extract_firmware, stock_dtb
 from .oss_pack import (
     TOYBOX_LINKS,
     find_staged_kernel,
@@ -180,12 +182,14 @@ def collect_dropin_kexts(
     kexts_dir: Path | None = None,
     kext_paths: list[Path] | None = None,
     work_dir: Path | None = None,
+    skip: Collection[str] = (),
 ) -> list[Path]:
     """Collect and deduplicate drop-in `.kext` files from OSS pack, inputs slot, `--kexts`, and `--kext`.
 
     Accepts individual `.kext` files, folders of `*.kext` files, or release kext pack archives
     (`namios-kexts-*.tar.gz` / `.tgz` / `.tar` / `.zip`). Later explicit sources override staged
-    OSS kexts with the same filename cleanly.
+    OSS kexts with the same filename cleanly. Kexts named in `skip` are left out of release packs (those for other phones),
+    but not when the user names a file.
     """
     unpack_base = (work_dir / "kexts-unpack") if work_dir is not None else None
     unpack_idx = 0
@@ -200,12 +204,12 @@ def collect_dropin_kexts(
 
     raw: list[Path] = []
     if oss_root is not None:
-        raw.extend(find_staged_kexts(oss_root))
+        raw.extend(k for k in find_staged_kexts(oss_root) if k.stem not in skip)
     for art in slot_artifacts or []:
         p = Path(art["path"])
         kind = art.get("kind", "")
         if kind in ("kext_pack_tar", "kext_pack_zip") or _is_kext_archive(p):
-            raw.extend(_expand_archive(p))
+            raw.extend(k for k in _expand_archive(p) if k.stem not in skip)
         elif p.is_file() and p.suffix.lower() == ".kext":
             raw.append(p)
     if kexts_dir is not None:
@@ -579,7 +583,7 @@ def build_boot_image(
             if dtb_path is None or not dtb_path.is_file():
                 raise InstallerError(
                     f"Device '{prof.codename}' uses Android boot header v2, which requires a Linux DTB. "
-                    f"Pass --dtb <path-to-fdt.dtb> (pulled from /sys/firmware/fdt or unpacked from stock boot.img)."
+                    f"Add the phone's factory image, which has it, or pass --dtb <path-to-fdt.dtb> (from /sys/firmware/fdt or the stock boot.img)."
                 )
             mkb_cmd += ["--dtb", str(dtb_path)]
         elif dtb_path is not None and dtb_path.is_file() and placement != "vendor_boot":
@@ -588,6 +592,11 @@ def build_boot_image(
 
         def _avb_sign(img_path: Path, part_name: str, part_size: int) -> None:
             min_size = ((img_path.stat().st_size + 65536 + 0x100000 - 1) // 0x100000) * 0x100000
+            if min_size > part_size:
+                what = f"The {part_name} image needs {min_size >> 20} MiB, and the {prof.model}'s partition has {part_size >> 20} MiB."
+                if part_name != "boot":                 # a boot image can still be started from RAM
+                    raise InstallerError(what)
+                log(f"  warning: {what} It cannot be flashed.")
             eff_size = max(part_size, min_size)
             run_tool(
                 avbtool,
@@ -701,6 +710,12 @@ def build_boot_image(
     }
 
 
+def payload_image(boot_info: dict[str, Any]) -> Path | None:
+    """The second image to flash, on phones whose boot.img holds only the boot shim (`boot_img` in a build summary)."""
+    part = boot_info.get("ramdisk_partition", "boot")
+    return Path(boot_info[f"{part}_path"]) if part != "boot" else None
+
+
 def _inst_dir(tree: Rootfs, uid: int, gid: int, mode: int, *rels: str) -> None:
     for rel in rels:
         tree.mkdir(rel, mode, uid, gid)
@@ -710,7 +725,7 @@ def _inst_file_bytes(tree: Rootfs, uid: int, gid: int, mode: int, rel: str, data
     tree.put(rel, data, mode, uid, gid)
 
 
-def _seed_ios27_var_and_prefs(tree: Rootfs, repo_root: Path, ssh_pubkey: Path | None, log: LogFn) -> None:
+def _seed_ios27_var_and_prefs(tree: Rootfs, repo_root: Path, ssh_pubkey: Path | None, log: LogFn, build: str = ACTIVE_DEVICE.ios_build) -> None:
     """Seed required iOS 27.3 /private/var directories, keybags, prefs, and SSH authorized_keys."""
     # Container skeleton
     for sub, uid in (("Bundle", 33), ("Data/System", 0), ("Shared/SystemGroup", 0), ("Temp", 0)):
@@ -806,7 +821,6 @@ def _seed_ios27_var_and_prefs(tree: Rootfs, repo_root: Path, ssh_pubkey: Path | 
         )
 
     # 24C69 build-stamped prefs (DataMigrator, Messages, MobileTimer, PurpleBuddy, Watchdog relaxation)
-    build = IOS_BUILD
     try:
         build = plistlib.loads(tree.read("System/Library/CoreServices/SystemVersion.plist")).get("ProductBuildVersion", build)
     except (InstallerError, plistlib.InvalidFileException):
@@ -954,6 +968,7 @@ def run_build(
         repo_root=cfg.repo_root,
         pf27_dir=cfg.pf27_dir,
         log=log,
+        metal_bundle=prof.metal_bundle,
     )
     kernel_path = find_staged_kernel(oss_root)
     if kernel_path is None:
@@ -968,7 +983,10 @@ def run_build(
         kexts_dir=cfg.kexts_dir,
         kext_paths=cfg.kext_paths,
         work_dir=cfg.work_dir,
+        skip=kexts_for_others(prof.codename, cfg.repo_root / "devices"),
     )
+    if absent := sorted(phone_kexts(prof.codename, cfg.repo_root / "devices") - {k.stem for k in all_kexts}) if all_kexts else []:
+        log(f"  warning: no kext file for {', '.join(absent)}, which the {prof.model} uses")
     validated_kexts: list[dict[str, Any]] = []
     if all_kexts:
         log(f"  validating {len(all_kexts)} drop-in kext(s) against staged kernel KPI ABI...")
@@ -979,6 +997,10 @@ def run_build(
             exports_dir=kext_exports_dir,
             log=log,
         )
+
+    dtb_path = cfg.dtb_path
+    if dtb_path is None and prof.boot_header_version == "2":
+        dtb_path = stock_dtb(slots["pixel_factory"]["artifacts"], cfg.work_dir / "dtb", prof)
 
     # Fast minimal bring-up mode: builds a RAM-bootable boot.img with zero proprietary vendor/Apple files
     if cfg.bringup:
@@ -1002,7 +1024,7 @@ def run_build(
             repo_root=cfg.repo_root,
             log=log,
             device=prof,
-            dtb_path=cfg.dtb_path,
+            dtb_path=dtb_path,
         )
         _keep_kexts(all_kexts, cfg.output_dir)
         (cfg.output_dir / f"namios-{prof.codename}-bringup.cmdline").write_text(cmdline + "\n", encoding="utf-8")
@@ -1041,19 +1063,15 @@ def run_build(
 
     # ---- Stage 2: Extract Apple IPSWs ----
     stage("extract_ipsw", 10, "Decrypting iOS's disk images...")
-    ipsw_main = extract_ipsw_main(slots["ipsw_main"]["artifacts"], cfg.work_dir, log)
+    ipsw_main = extract_ipsw_main(slots["ipsw_main"]["artifacts"], cfg.work_dir, log, prof)
     touchid_sources = (
         extract_ipsw_touchid_sources(slots["ipsw_touchid"]["artifacts"], cfg.work_dir, log) if use_touchid else {}
     )
 
-    # ---- Stage 3: Extract Pixel 5 firmware & calibration ----
+    # ---- Stage 3: Unpack the phone's firmware & calibration ----
     stage("extract_firmware", 24, "Unpacking the phone's firmware...")
-    fw_stage = extract_pixel_firmware(
-        slots["pixel_factory"]["artifacts"],
-        slots["pixel_device_unique"]["artifacts"],
-        cfg.work_dir,
-        log,
-    )
+    fw_stage = extract_firmware(
+        slots["pixel_factory"]["artifacts"], slots["pixel_device_unique"]["artifacts"], cfg.work_dir, log, prof)
 
     # ---- Stage 4: Put the system together in memory; contents stay in Apple's images until Stage 5 ----
     stage("stage_rootfs", 32, "Reading Apple's disk images...")
@@ -1114,7 +1132,7 @@ def run_build(
 
         # Seed /private/var skeleton, keybags, prefs, and SSH key
         ssh_art = next(iter(slots["ssh_pubkey"]["artifacts"]), None)
-        _seed_ios27_var_and_prefs(tree, cfg.repo_root, Path(ssh_art["path"]) if ssh_art else None, log)
+        _seed_ios27_var_and_prefs(tree, cfg.repo_root, Path(ssh_art["path"]) if ssh_art else None, log, prof.ios_build)
 
         # Overlay open-source NamiOS components (NamiMetal, RedwoodAudio, shims, tools)
         oss_rootfs = oss_root / "rootfs"
@@ -1135,7 +1153,7 @@ def run_build(
             for applet in TOYBOX_LINKS:
                 tree.symlink("/var/local/bin/toybox-full", f"{local_bin}/{applet}")
 
-        # Install extracted Pixel 5 firmware, Hexagon sensor/audio trees, FPC TA, TZ persist
+        # Install the phone's firmware, Hexagon sensor/audio trees, FPC TA, TZ persist
         log("  installing the phone's firmware, Hexagon sensor/ACDB trees, and per-device files...")
         for sub in ("fw", "hexagon", "fpc", "tz"):
             if (fw_stage / sub).is_dir():
@@ -1181,7 +1199,7 @@ def run_build(
         repo_root=cfg.repo_root,
         log=log,
         device=prof,
-        dtb_path=cfg.dtb_path,
+        dtb_path=dtb_path,
     )
     _keep_kexts(all_kexts, cfg.output_dir)
     (cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
@@ -1206,6 +1224,7 @@ def run_build(
             log=log,
             progress=lambda n, total: on_stage and on_stage("package_twrp", 86 + 9 * n // total, "Packing the ZIP for TWRP..."),
             device=prof,
+            payload_img=payload_image(boot_info),
         )
 
     if cfg.make_sparse_img:

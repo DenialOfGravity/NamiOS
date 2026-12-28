@@ -3,6 +3,9 @@
     boot.img  = boot shim ("kernel") + payload ("ramdisk") + AVB hash footer
     payload   = kernel segments + linked kexts (NAMIKEXT) + device tree (tools/mkpayload.py)
 
+On some phones with v4 images the payload is in init_boot.img (a boot image without a kernel) or vendor_boot.img (one of its
+ramdisks), and boot.img holds only the shim. Then that second image is the one to read and change here.
+
 The device tree in there was made from the user's own iPhone firmware and holds the phone's GPU firmware, so it
 can only come from this image, not from a download. Changing kexts keeps it, the kernel and the boot
 arguments as they are: only the linked kexts, their address in the device tree and the sizes change.
@@ -36,6 +39,37 @@ DRIVER_SENTINELS = (
     "_sweet_usb_startup", "_sweet_bt_autostart", "_sweet_nfc_startup",
 )
 KEXT_LOADER = "_nami_kext_early_init"
+VENDOR_MAGIC = b"VNDRBOOT"
+VENDOR_HEADER = 2128                                    # v4: up to and with bootconfig_size
+RAMDISK_ENTRY = struct.Struct("<III32s64s")             # size, offset, type, name, board id
+
+
+def partition_of(image: Path) -> tuple[str, bool]:
+    """The partition an Android boot image is for, by its header, and whether anything can be in its ramdisk."""
+    with open(image, "rb") as f:
+        head = f.read(44).ljust(44, b"\0")
+    if head[:8] == VENDOR_MAGIC:
+        return "vendor_boot", True
+    if head[:8] != b"ANDROID!":
+        raise InstallerError(f"{image.name} is not an Android boot image.")
+    version, = struct.unpack_from("<I", head, 40)
+    kernel, second = struct.unpack_from("<II", head, 8)
+    if version < 3:
+        return "boot", True
+    return ("boot" if kernel or not second else "init_boot"), bool(second)
+
+
+def dtb_in(raw: bytes) -> bytes:
+    """The Linux device trees in a v2 boot image, as the bootloader wants them; b"" if it has none."""
+    if raw[:8] != b"ANDROID!" or struct.unpack_from("<I", raw, 40)[0] != 2:
+        return b""
+    kernel, ramdisk, second, page = (struct.unpack_from("<I", raw, o)[0] for o in (8, 16, 24, 36))
+    recovery, dtb = (struct.unpack_from("<I", raw, o)[0] for o in (1632, 1648))
+    if page not in (2048, 4096, 8192, 16384):
+        return b""
+    at = page + sum(_pages(n, page) for n in (kernel, ramdisk, second, recovery))
+    out = raw[at:at + dtb]
+    return out if len(out) == dtb and out[:4] in (b"\xd0\x0d\xfe\xed", b"\xd7\xb7\xab\x1e") else b""
 
 
 @dataclass
@@ -110,6 +144,8 @@ class BootImage:
         if not path.is_file() or path.stat().st_size > 512 << 20:
             raise InstallerError(f"{path} is not a boot image.")
         raw = path.read_bytes()
+        if raw[:8] == VENDOR_MAGIC:
+            return cls._open_vendor(path, raw)
         if raw[:8] != b"ANDROID!":
             raise InstallerError(f"{path.name} is not an Android boot image.")
         version, = struct.unpack_from("<I", raw, 40)
@@ -126,8 +162,25 @@ class BootImage:
         off = page + (kernel + page - 1) // page * page
         body = raw[off:off + ramdisk]
         if len(body) != ramdisk or not ramdisk:
-            raise InstallerError(f"{path.name} has no NamiOS payload in it (is it a phone with init_boot or vendor_boot?).")
-        out = cls(path, raw, version, page, kernel, off, ramdisk, Payload.parse(body), _avb_info(raw))
+            raise InstallerError(f"{path.name} does not contain NamiOS. If it is the boot.img of a phone with init_boot or vendor_boot, "
+                                 "open that image instead.")
+        return cls(path, raw, version, page, kernel, off, ramdisk, Payload.parse(body), _avb_info(raw))._with_manifest()
+
+    @classmethod
+    def _open_vendor(cls, path: Path, raw: bytes) -> "BootImage":
+        """A v4 vendor_boot image; NamiOS is one of its ramdisks."""
+        version, page = struct.unpack_from("<II", raw, 8)
+        if version != 4 or page not in (2048, 4096, 8192, 16384) or len(raw) < VENDOR_HEADER:
+            raise InstallerError(f"{path.name}: vendor_boot image version {version} is not supported.")
+        start = _pages(VENDOR_HEADER, page)
+        for size, off, _type, _name, _board in _vendor_ramdisks(raw, page):
+            if raw[start + off:start + off + 8] in dict(mkpayload.PAYLOAD_MAGICS.values()):
+                body = raw[start + off:start + off + size]
+                return cls(path, raw, version, page, 0, start + off, size, Payload.parse(body), _avb_info(raw))._with_manifest()
+        raise InstallerError(f"{path.name} does not contain NamiOS.")
+
+    def _with_manifest(self) -> "BootImage":
+        out, path = self, self.path
         nkl = _linker()
         for i, (va, _size, data) in enumerate(out.payload.segments):
             if data[:8] == nkl.NAMI_KEXT_MAGIC:
@@ -139,6 +192,11 @@ class BootImage:
         return out
 
     # ---- what is in it
+
+    @property
+    def partition(self) -> str:
+        """The partition it goes to."""
+        return "vendor_boot" if self.raw[:8] == VENDOR_MAGIC else "boot" if self.kernel_size else "init_boot"
 
     @property
     def kernel_segments(self) -> list[tuple[int, int, bytes]]:
@@ -308,7 +366,28 @@ class BootImage:
         self._write(new.build(), out)
         return info
 
+    def _vendor_with(self, payload: bytes) -> bytes:
+        """The vendor_boot image with this payload in place of its own; other ramdisks, device tree and boot settings stay."""
+        def pad(b: bytes) -> bytes:
+            return b + bytes(-len(b) % self.page)
+
+        start, page = _pages(VENDOR_HEADER, self.page), self.page
+        head = bytearray(self.raw[:start])
+        total, dtb, table, bootconfig = (struct.unpack_from("<I", head, o)[0] for o in (24, 2100, 2112, 2124))
+        ramdisks, entries, now = b"", b"", 0
+        for size, off, kind, name, board in _vendor_ramdisks(self.raw, page):
+            data = payload if start + off == self.ramdisk_off else self.raw[start + off:start + off + size]
+            entries += RAMDISK_ENTRY.pack(len(data), now, kind, name, board)
+            ramdisks, now = ramdisks + data, now + len(data)
+        struct.pack_into("<I", head, 24, len(ramdisks))
+        at = start + _pages(total, page)
+        tree, at = self.raw[at:at + dtb], at + _pages(dtb, page) + _pages(table, page)
+        return bytes(head) + pad(ramdisks) + pad(tree) + pad(entries) + pad(self.raw[at:at + bootconfig])
+
     def _write(self, payload: bytes, out: Path) -> None:
+        self._save(self._vendor_with(payload) if self.partition == "vendor_boot" else self._boot_with(payload), out)
+
+    def _boot_with(self, payload: bytes) -> bytes:
         def pad(b: bytes) -> bytes:
             return b + bytes(-len(b) % self.page)
 
@@ -334,10 +413,13 @@ class BootImage:
             for part in (kernel, payload, *rest):
                 sha.update(part + struct.pack("<I", len(part)))
             struct.pack_into("32s", head, 576, sha.digest())
+        return bytes(head) + body
+
+    def _save(self, image: bytes, out: Path) -> None:
         out.parent.mkdir(parents=True, exist_ok=True)
         part = out.with_name(out.name + ".part")
         try:
-            part.write_bytes(bytes(head) + body)
+            part.write_bytes(image)
             if self.avb:
                 size = max(len(self.raw), (part.stat().st_size + 65536 + 0x100000 - 1) // 0x100000 * 0x100000)
                 run_tool(AVBTOOL, [
@@ -347,6 +429,22 @@ class BootImage:
             os.replace(part, out)
         finally:
             part.unlink(missing_ok=True)
+
+
+def _pages(size: int, page: int) -> int:
+    return (size + page - 1) // page * page
+
+
+def _vendor_ramdisks(raw: bytes, page: int) -> list[tuple]:
+    """The ramdisk table of a v4 vendor_boot image: (size, offset, type, name, board id) of each."""
+    total, dtb, table, count, entry = (struct.unpack_from("<I", raw, o)[0] for o in (24, 2100, 2112, 2116, 2120))
+    at = _pages(VENDOR_HEADER, page) + _pages(total, page) + _pages(dtb, page)
+    if entry != RAMDISK_ENTRY.size or not 0 < count <= 64 or table < count * entry or at + table > len(raw):
+        raise InstallerError("This vendor_boot image is damaged.")
+    out = [RAMDISK_ENTRY.unpack_from(raw, at + i * entry) for i in range(count)]
+    if any(off + size > total for size, off, *_ in out):
+        raise InstallerError("This vendor_boot image is damaged.")
+    return out
 
 
 def _uses(rx_va: int, parts: dict[str, bytes], others: dict[str, list[tuple[int, int]]]) -> set[str]:

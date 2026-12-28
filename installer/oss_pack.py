@@ -19,16 +19,13 @@ import shutil
 import subprocess
 import tarfile
 import time
+import tomllib
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
-try:
-    import tomllib
-except ImportError:  # pragma: no cover
-    tomllib = None  # type: ignore
-
 from . import InstallerError, REPO_ROOT, __version__, default_pf27_dir
+from .catalog import ACTIVE_DEVICE, DEFAULT_METAL_BUNDLE, list_device_profiles, load_device_profile
 
 LogFn = Callable[[str], None]
 
@@ -48,7 +45,6 @@ KERNEL_FILENAMES = (
     "kernel.release.nami",
 )
 
-METAL_BUNDLE = "NamiMetal.bundle/NamiMetal"
 
 # Licence and credit files shipped as licenses/<repo path> in every release archive (repo paths keep CREDITS.md's
 # links working). Packing fails if one is missing.
@@ -88,9 +84,8 @@ def find_staged_kernel(oss_root: Path) -> Path | None:
     return None
 
 
-def find_staged_metal(oss_root: Path) -> Path | None:
-    ext = oss_root / "rootfs" / "System" / "Library" / "Extensions"
-    p = ext / METAL_BUNDLE
+def find_staged_metal(oss_root: Path, metal_bundle: str = DEFAULT_METAL_BUNDLE) -> Path | None:
+    p = oss_root / "rootfs" / "System" / "Library" / "Extensions" / metal_bundle / Path(metal_bundle).stem
     return p if p.is_file() else None
 
 
@@ -110,7 +105,7 @@ def find_staged_kext_sdk(oss_root: Path) -> Path | None:
     return None
 
 
-# Standard toybox-full applet symlinks in /private/var/local/bin/ (matching state/redfin.toml)
+# Standard toybox-full applet symlinks in /private/var/local/bin/ (matching the phone record in state/)
 TOYBOX_LINKS = (
     "xargs",
     "strings",
@@ -150,7 +145,7 @@ TOYBOX_LINKS = (
     "flock",
 )
 
-# Open-source userland files we allow copying from state/redfin.toml or builds/ios27-userland
+# Open-source userland files we allow copying from the phone record in state/ or builds/ios27-userland
 OSS_BIN_ALLOWLIST = {
     "dash",
     "dropbearmulti",
@@ -256,7 +251,7 @@ def _find_kernel_in_dir(kdir: Path) -> Path | None:
 
 
 def _extract_shim_from_boot_img(boot_img: Path, out_lz4: Path) -> bool:
-    """Extract the open-source shim LZ4 kernel slot from a local redfin-*.img if shim-Image.lz4 isn't standalone."""
+    """Extract the open-source shim LZ4 kernel slot from a local boot image if shim-Image.lz4 isn't standalone."""
     mkb = REPO_ROOT / "tools" / "agent" / "vendor" / "mkbootimg" / "unpack_bootimg.py"
     if not mkb.is_file() or not boot_img.is_file():
         return False
@@ -277,19 +272,26 @@ def _extract_shim_from_boot_img(boot_img: Path, out_lz4: Path) -> bool:
     return False
 
 
+def _phone_record(repo_root: Path) -> tuple[str, dict[str, Any]]:
+    """The maintainer's record of what their phone runs, state/<codename>.toml: (codename, contents), or ("", {})."""
+    for codename in dict.fromkeys([ACTIVE_DEVICE.codename, *list_device_profiles(repo_root / "devices")]):
+        path = repo_root / "state" / f"{codename}.toml"
+        if path.is_file():
+            try:
+                return codename, tomllib.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                break
+    return "", {}
+
+
 def discover_local_oss_sources(
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
+    metal_bundle: str = DEFAULT_METAL_BUNDLE,
 ) -> dict[str, Any]:
     """Locate locally built open-source NamiOS artifacts (kernel, shim, Metal, audio, shims, tools)."""
     pf = pf27_dir or default_pf27_dir()
-    manifest_toml = repo_root / "state" / "redfin.toml"
-    state_data: dict[str, Any] = {}
-    if manifest_toml.is_file() and tomllib is not None:
-        try:
-            state_data = tomllib.loads(manifest_toml.read_text(encoding="utf-8"))
-        except Exception:
-            state_data = {}
+    phone, state_data = _phone_record(repo_root)
 
     # 1. Kernel
     kernel_path: Path | None = None
@@ -312,23 +314,23 @@ def discover_local_oss_sources(
         for section in ("flashed", "boot"):
             img_name = state_data.get(section, {}).get("image")
             if img_name:
-                cand = pf / img_name / f"redfin-{img_name}.img"
+                cand = pf / img_name / f"{phone}-{img_name}.img"
                 if cand.is_file():
                     shim_fallback_img = cand
                     break
 
-    # 3. NamiMetal.bundle & RedwoodAudio.driver
+    # 3. The Metal driver & RedwoodAudio.driver
     hmetal_dir: Path | None = None
     audio_dir: Path | None = None
     for b in state_data.get("bundle", []):
         p = b.get("path", "")
         src = b.get("source", "")
-        if p == "/System/Library/Extensions/NamiMetal.bundle" and src and (pf / src).is_dir():
+        if p == f"/System/Library/Extensions/{metal_bundle}" and src and (pf / src).is_dir():
             hmetal_dir = pf / src
         elif p == "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver" and src and (pf / src).is_dir():
             audio_dir = pf / src
     if hmetal_dir is None:
-        hmetal_dir = _newest_match(pf / "builds" / "hmetal-mesa", "*/bench/NamiMetal.bundle")
+        hmetal_dir = _newest_match(pf / "builds" / "hmetal-mesa", f"*/bench/{metal_bundle}")
     if audio_dir is None:
         audio_dir = _newest_match(
             pf / "builds" / "ios27-userland",
@@ -354,7 +356,7 @@ def discover_local_oss_sources(
             if name in OSS_LIB_ALLOWLIST:
                 userland_files[f"private/var/local/lib/{name}"] = src_p
 
-    # Fallback scan of newest builds/ios27-userland if state/redfin.toml paths weren't present
+    # Fallback scan of newest builds/ios27-userland if the phone record's paths weren't present
     newest_ul = _newest_match(pf / "builds" / "ios27-userland", "*")
     if newest_ul and newest_ul.is_dir():
         for name in OSS_BIN_ALLOWLIST:
@@ -389,7 +391,7 @@ def discover_local_oss_sources(
     if shim_path is None and shim_fallback_img is None:
         missing.append("shim-Image.lz4")
     if hmetal_dir is None:
-        missing.append("NamiMetal.bundle")
+        missing.append(metal_bundle)
     if audio_dir is None:
         missing.append("RedwoodAudio.driver")
 
@@ -418,6 +420,7 @@ def pack_oss_bundle(
     include_kext_sdk: bool = False,
     reproducible: bool = False,
     log: LogFn = print,
+    metal_bundle: str = DEFAULT_METAL_BUNDLE,
 ) -> dict[str, Any]:
     """Create a clean, redistributable open-source NamiOS release tarball (.tar.gz).
 
@@ -425,7 +428,7 @@ def pack_oss_bundle(
     Optionally bundles a generic base kernel (`kernel_override`), precompiled open-source
     driver packs (`kexts_dir` -> `kexts/*.kext`), and `nami-kext-sdk` (`include_kext_sdk`).
     """
-    info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf27_dir)
+    info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf27_dir, metal_bundle=metal_bundle)
     if kernel_override is not None:
         ko = Path(kernel_override)
         if not ko.is_file():
@@ -477,9 +480,8 @@ def pack_oss_bundle(
                 raise InstallerError("Failed to extract shim-Image.lz4 from local boot image.")
         log(f"  + shim/shim-Image.lz4 ({sdst.stat().st_size // 1024} KiB)")
 
-        # 3. NamiMetal.bundle & RedwoodAudio.driver
-        hm_src = Path(info["nami_metal"])
-        hm_bname = hm_src.name if hm_src.name.endswith(".bundle") else "NamiMetal.bundle"
+        # 3. The Metal driver & RedwoodAudio.driver
+        hm_src, hm_bname = Path(info["nami_metal"]), metal_bundle
         hm_dst = stage / "rootfs" / "System" / "Library" / "Extensions" / hm_bname
         shutil.copytree(hm_src, hm_dst)
         log(f"  + rootfs/System/Library/Extensions/{hm_bname}")
@@ -722,7 +724,7 @@ def pack_oss_release(
     release_dir: Path,
     *,
     tag: str | None = None,
-    device: str = "redfin",
+    device: str = ACTIVE_DEVICE.codename,
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
     generic_kernel: Path | None = None,
@@ -734,7 +736,7 @@ def pack_oss_release(
     """Build a complete, reproducible GitHub Release artifact directory (SYS-31).
 
     Emits:
-      - `namios-oss-<tag>.tar.gz` (generic base kernel + shim + NamiMetal + OSS phone tools + kexts + SDK)
+      - `namios-oss-<tag>.tar.gz` (generic base kernel + shim + Metal driver + OSS phone tools + kexts + SDK)
       - `nami-kext-sdk-<tag>.tar.gz` (standalone out-of-tree kext SDK)
       - `namios-kexts-<device>-<tag>.tar.gz` (standalone drop-in `.kext` pack, when `kexts_dir` provided)
       - `shim-Image.lz4` (standalone board-agnostic ARM64 boot shim)
@@ -761,6 +763,10 @@ def pack_oss_release(
         pass
 
     rel_tag = (tag or f"v{__version__}-{git_sha}").strip()
+    try:
+        metal_bundle = load_device_profile(device, devices_dir=repo_root / "devices").metal_bundle
+    except FileNotFoundError as exc:
+        raise InstallerError(str(exc)) from exc
     release_dir = Path(release_dir)
     release_dir.mkdir(parents=True, exist_ok=True)
 
@@ -809,6 +815,7 @@ def pack_oss_release(
             include_kext_sdk=True,
             reproducible=True,
             log=log,
+            metal_bundle=metal_bundle,
         )
 
         # Unpack staged OSS bundle briefly to extract standalone shim, kernel, SDK, and kexts consistently
@@ -817,6 +824,7 @@ def pack_oss_release(
             work_dir=tmp / "verify-stage",
             repo_root=repo_root,
             log=lambda _: None,
+            metal_bundle=metal_bundle,
         )
         _audit_stage_cleanliness(verify_stage, repo_root)
 
@@ -941,6 +949,7 @@ def resolve_oss_bundle(
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
     log: LogFn = print,
+    metal_bundle: str = DEFAULT_METAL_BUNDLE,
 ) -> Path:
     """Resolve and verify open-source artifacts into work_dir/oss-stage/."""
     stage = work_dir / "oss-stage"
@@ -992,8 +1001,8 @@ def resolve_oss_bundle(
                 raise InstallerError(f"Open-source bundle SHA-256 mismatch for {rel}: {got} != {meta['sha256']}")
         if find_staged_kernel(root) is None:
             raise InstallerError("Open-source bundle missing required component: kernel/kernel.{development,release}.nami")
-        if find_staged_metal(root) is None:
-            raise InstallerError("Open-source bundle missing required component: rootfs/System/Library/Extensions/NamiMetal.bundle")
+        if find_staged_metal(root, metal_bundle) is None:
+            raise InstallerError(f"Open-source bundle missing required component: rootfs/System/Library/Extensions/{metal_bundle}")
         for req in OSS_REQUIRED_COMPONENTS:
             if not (root / req).is_file():
                 raise InstallerError(f"Open-source bundle missing required component: {req}")
@@ -1003,7 +1012,7 @@ def resolve_oss_bundle(
     # Local repo / PF27 build fallback
     local_art = next((a for a in oss_artifacts if a["kind"] == "oss_local"), None)
     pf = Path(local_art["path"]) if local_art else (pf27_dir or default_pf27_dir())
-    info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf)
+    info = discover_local_oss_sources(repo_root=repo_root, pf27_dir=pf, metal_bundle=metal_bundle)
     if not info["ready"]:
         raise InstallerError(
             "No open-source NamiOS build pack found and local builds are incomplete "
@@ -1034,9 +1043,7 @@ def resolve_oss_bundle(
         if not _extract_shim_from_boot_img(Path(info["shim_fallback_img"]), sdst):
             raise InstallerError("Failed to extract shim-Image.lz4 from local boot image.")
 
-    hm_src = Path(info["nami_metal"])
-    hm_bname = hm_src.name if hm_src.name.endswith(".bundle") else "NamiMetal.bundle"
-    shutil.copytree(hm_src, stage / "rootfs" / "System" / "Library" / "Extensions" / hm_bname)
+    shutil.copytree(Path(info["nami_metal"]), stage / "rootfs" / "System" / "Library" / "Extensions" / metal_bundle)
     shutil.copytree(
         Path(info["redwood_audio"]),
         stage / "rootfs" / "System" / "Library" / "Audio" / "Plug-Ins" / "HAL" / "RedwoodAudio.driver",

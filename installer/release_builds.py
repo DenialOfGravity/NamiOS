@@ -1,6 +1,6 @@
 """Pick the builds for a release: only those made from the source that is checked out (SYS-49).
 
-pack_oss_bundle() takes what state/redfin.toml records as installed on the phone. That is right for a copy of that phone, but
+pack_oss_bundle() takes what the phone's record in state/ names as installed on the phone. That is right for a copy of that phone, but
 v27.3-alpha3 shipped a day-old Metal driver that way, because the record was behind. For a release, every part must
 come from a build in PF27/builds whose source files are the same as in HEAD.
 """
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import InstallerError
+from .catalog import ACTIVE_DEVICE, DEFAULT_METAL_BUNDLE
 from .oss_pack import OSS_BIN_ALLOWLIST, OSS_LIB_ALLOWLIST
 
 # build target -> (what of the repository it is made from, how to build it)
@@ -31,7 +32,7 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False)
 
 
-def changed_since(repo_root: Path, sha: str, target: str, device: str = "redfin") -> list[str]:
+def changed_since(repo_root: Path, sha: str, target: str, device: str = ACTIVE_DEVICE.codename) -> list[str]:
     """Source files of `target` that differ between commit `sha` and HEAD."""
     paths = [p.format(device=device) for p in TARGETS[target][0]]
     r = _git(repo_root, "diff", "--name-only", sha, "HEAD", "--", *paths, *_NOT_CODE)
@@ -83,6 +84,7 @@ def stage_current_builds(
     work: Path,
     generic_kernel: Path | None = None,
     log: Callable[[str], None] = print,
+    metal_bundle: str = DEFAULT_METAL_BUNDLE,
 ) -> tuple[Path, Path]:
     """Lay out only current builds under `work`, for pack_oss_release(). Returns (pf27_dir, generic kernel).
 
@@ -92,7 +94,7 @@ def stage_current_builds(
         raise InstallerError("Uncommitted changes: a release is packed from a commit")
     kern = current_build(repo_root, pf27_dir, "xnu", "kernel.development.nami.gz", suffix="-nodrivers")
     shim = current_build(repo_root, pf27_dir, "shim", "shim-Image.lz4")
-    metal = current_build(repo_root, pf27_dir, "metal-mesa", "bench/NamiMetal.bundle/NamiMetal")
+    metal = current_build(repo_root, pf27_dir, "metal-mesa", f"bench/{metal_bundle}/{Path(metal_bundle).stem}")
     user = current_build(repo_root, pf27_dir, "ios27-userland", "var/local/bin/namictl")
     for name, d in (("kernel", kern), ("shim", shim), ("Metal driver", metal), ("phone tools", user)):
         log(f"  {name}: {d.parent.name}/{d.name}")

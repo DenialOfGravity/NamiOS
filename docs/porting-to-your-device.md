@@ -6,8 +6,9 @@ port usually starts with no kernel changes at all.
 
 > [!WARNING]
 > **Start from RAM with `fastboot boot`, which writes nothing.** Do not overwrite your phone's `boot` partition before a RAM boot is
-> stable. **Never** flash `abl`, `xbl`, `tz`, `modem`, `vendor_boot` or other bootloader partitions, and never relock the
-> bootloader: that can brick the phone for good.
+> stable. **Never** flash `abl`, `xbl`, `tz`, `modem` or other firmware partitions, and never relock the
+> bootloader: that can brick the phone for good. Leave `init_boot` and `vendor_boot` alone too, unless the phone's pack puts NamiOS
+> there (`ramdisk_partition`, see step 2).
 
 ---
 
@@ -72,6 +73,9 @@ the Snapdragon SDM845, SM7150, SM7250, SM8150, SM8250, SM8350, SM8450 and SM8550
 | `[device]` | `cpus`, and the fast cores: `amp_first_p`, or for three kinds of core `cpu_clusters = ["E", "E", "E", "E", "M", "M", "M", "P"]` |
 | `[display]` | `width`, `height`, `stride`, `refresh_hz`, `panel` |
 | `[boot]` | `header_version` (2, 3 or 4) and `partition_size` of your `boot` partition |
+| `[boot]`, header v4 only | `ramdisk_partition`: where NamiOS goes, `boot` (default), `init_boot` or `vendor_boot`, with `init_boot_partition_size` or `vendor_boot_partition_size`. Keep `boot` if the phone takes a ramdisk there: only then does `fastboot boot` work |
+| `[storage]` | `ab_backend = "qcom_gpt"` if the kernel can mark a slot as working in the phone's GPT; leave it out otherwise |
+| `[device]`, not Adreno | `metal_bundle`: the file name of the phone's Metal driver, if it is not `NamiMetal.bundle` |
 | `[soc]` | `fdt_first = true` while you bring the phone up. Then only add addresses that the device tree does not have |
 | `[features]` | Off for hardware your phone does not have, for example `touchid = false` |
 
@@ -80,6 +84,30 @@ Values in `device.toml` always win over the live device tree.
 On a Snapdragon without built-in pin or clock tables (they exist for SM7250, SM7150 and SM8150), set `tlmm_pin_tiles` and
 `geni_clk_override` under `[soc]`. The formats are next to their parsers, `tlmm_parse_override_str()` in `qcom/nami_tlmm.c` and
 `geni_try_board_clk_override()` in `qcom/nami_geni.c`.
+
+**Firmware.** Which files the installer takes from the phone's stock firmware is in
+[`devices/firmware-qcom.toml`](../devices/firmware-qcom.toml), which every Snapdragon pack uses. If your phone differs, add
+`devices/<codename>/firmware.toml`:
+
+```toml
+base = "qcom"                       # start from the shared rules; without this line the file stands alone
+leave_out = ["camera"]              # rules this phone does not need
+
+[stock]
+archive = "OnePlus8_*.zip"          # name of the download, and what is in it
+image_zip = ""                      # the vendor image is directly in the archive
+modem = "NON-HLOS.bin"
+
+[[files]]                           # replaces the shared rule with this id, or adds one
+id = "speakers"
+label = "Speaker amplifiers"
+image = "vendor"                    # or "modem"
+from = "firmware"                   # folder in that image
+match = ["tas2562*.bin"]
+to = ["fw"]                         # /var/local/fw on the phone; gpufw goes into the boot image
+```
+
+List names only; the files stay out of git. A folder that already has the finished layout (`fw/`, `gpufw/`, ...) works for any phone.
 
 Then look through `kexts.toml`. Leave out kexts for chips your phone does not have; without a panel kext the
 screen keeps running in the mode the bootloader left it in. [kexts/README.md](../kexts/README.md) lists all kexts and their dependencies.
@@ -109,6 +137,7 @@ console. It cannot start iOS.
 ```
 
 - With boot header v2 (`sunfish`, `flame`), add `--dtb /tmp/<codename>.dtb` to `build`.
+- With NamiOS in `init_boot` or `vendor_boot`, fastboot cannot start it from RAM. Build with `ramdisk_partition = "boot"` first and try that.
 - Add `--kexts DIR` for your drivers. Try the first start without them, then with `QcomSoC` alone.
 - The kernel comes from your own build or from a `namios-oss-*.tar.gz` release in the inputs folder.
 

@@ -1,10 +1,11 @@
-"""TWRP flashable ZIP packager for NamiOS (Pixel 5).
+"""TWRP flashable ZIP packager for NamiOS.
 
 Builds a standard recovery-flashable ZIP containing:
   - META-INF/com/google/android/update-binary  (POSIX sh installer executed by TWRP)
   - META-INF/com/google/android/updater-script
   - manifest.json                              (build metadata + SHA-256 verification)
-  - boot.img                                   (AVB-signed v3 shim+XNU+ADT+GPU-fw image)
+  - boot.img                                   (AVB-signed shim+XNU+ADT+GPU-fw image)
+  - init_boot.img or vendor_boot.img           (only on v4 phones that keep NamiOS there; boot.img is then the shim alone)
   - rootfs/chunks.tsv                          (chunk map: offset, raw size, sha256, zero flag)
   - rootfs/chunk-NNN.gz                        (streamed gzip chunks for non-zero regions)
 
@@ -13,7 +14,7 @@ Why chunked gzip streaming?
   2. Each chunk stays well under 4 GiB, avoiding ZIP32 per-entry limits and TWRP /tmp RAM exhaustion:
      update-binary pipes `unzip -p "$ZIP" rootfs/chunk-NNN.gz | gzip -dc | dd of="$DEV" bs=1048576 seek=...`
      directly to the UFS block device!
-  3. Safety checks in update-binary verify the device is Pixel 5 (redfin), check partition size,
+  3. Safety checks in update-binary verify the device is the one it was made for, check partition size,
      unmount /data cleanly if targeting userdata, verify boot.img SHA-256, and NEVER touch
      firmware partitions (abl/xbl/tz/modem/bootloader).
 """
@@ -137,7 +138,7 @@ if [ "$GOT_BOOT_SHA" != "$WANT_BOOT_SHA" ]; then
     abort "boot.img SHA-256 mismatch ($GOT_BOOT_SHA != $WANT_BOOT_SHA)."
 fi
 ui_print "- boot.img verified (sha256 ${GOT_BOOT_SHA%????????????????????????????????????????????????}...)"
-set_progress 0.08
+__PAYLOAD_VERIFY__set_progress 0.08
 
 # 6. Stream APFS rootfs chunks directly onto target partition (0 MiB temp disk needed)
 unzip -p "$ZIPFILE" "rootfs/chunks.tsv" > "$TMPDIR/chunks.tsv" || abort "Missing rootfs/chunks.tsv in ZIP."
@@ -197,7 +198,7 @@ done < "$TMPDIR/chunks.tsv"
 sync
 
 # 7. Flash verified boot.img to active boot slot
-ui_print "- Flashing boot.img to $BOOT_DEV..."
+__PAYLOAD_FLASH__ui_print "- Flashing boot.img to $BOOT_DEV..."
 dd if="$TMPDIR/boot.img" of="$BOOT_DEV" bs=1048576 conv=fsync 2>/dev/null || {
     rm -rf "$TMPDIR"
     abort "Failed to write boot.img to $BOOT_DEV."
@@ -226,6 +227,26 @@ ui_print "  NamiOS installation COMPLETE!"
 ui_print "  You may now reboot into iOS __IOS_VERSION__."
 ui_print "=========================================="
 exit 0
+"""
+
+
+# On a v4 phone that keeps NamiOS in init_boot or vendor_boot: checked before anything is written, written before boot.img
+PAYLOAD_VERIFY = r"""PAYLOAD_DEV="/dev/block/by-name/__PAYLOAD__${SLOT}"
+[ -e "$PAYLOAD_DEV" ] || abort "Partition $PAYLOAD_DEV not found."
+[ "$(blockdev --getsize64 "$PAYLOAD_DEV" 2>/dev/null || echo 0)" -ge __PAYLOAD_BYTES__ ] || abort "__PAYLOAD__.img does not fit into $PAYLOAD_DEV."
+ui_print "- Extracting and verifying __PAYLOAD__.img..."
+unzip -p "$ZIPFILE" "__PAYLOAD__.img" > "$TMPDIR/__PAYLOAD__.img" || abort "Failed to extract __PAYLOAD__.img from ZIP."
+if [ "$(sha256sum "$TMPDIR/__PAYLOAD__.img" | awk '{print $1}')" != "__PAYLOAD_SHA256__" ]; then
+    rm -rf "$TMPDIR"
+    abort "__PAYLOAD__.img SHA-256 mismatch."
+fi
+"""
+PAYLOAD_FLASH = r"""ui_print "- Flashing __PAYLOAD__.img to $PAYLOAD_DEV..."
+dd if="$TMPDIR/__PAYLOAD__.img" of="$PAYLOAD_DEV" bs=1048576 conv=fsync 2>/dev/null || {
+    rm -rf "$TMPDIR"
+    abort "Failed to write __PAYLOAD__.img to $PAYLOAD_DEV."
+}
+sync
 """
 
 
@@ -266,12 +287,16 @@ def build_twrp_zip(
     log: LogFn = print,
     progress: ProgressFn | None = None,
     device: DeviceProfile | None = None,
+    payload_img: Path | None = None,
 ) -> dict[str, Any]:
     """Package boot.img + chunked gzip APFS rootfs into a TWRP-flashable ZIP archive."""
     if partition_name not in ("userdata", "ios27"):
         raise ValueError(f"Unsupported target partition {partition_name!r} (expected 'userdata' or 'ios27')")
 
     prof = device or ACTIVE_DEVICE
+    payload = prof.payload_partition if prof.payload_partition != "boot" else ""
+    if bool(payload) != (payload_img is not None):
+        raise InstallerError(f"The {prof.model} starts NamiOS from {prof.payload_partition}; the images for the ZIP do not fit that.")
     dev_codename = prof.codename
     dev_model = prof.model
     ios_version = prof.ios_version
@@ -302,6 +327,9 @@ def build_twrp_zip(
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
             # 1. Add boot.img (stored uncompressed; already LZ4+kernel)
             zf.write(boot_img, arcname="boot.img", compress_type=zipfile.ZIP_STORED)
+
+            if payload_img:
+                zf.write(payload_img, arcname=f"{payload}.img", compress_type=zipfile.ZIP_STORED)
 
             # 2. The rootfs in chunk_mib slices, compressed a few at a time and stored in order; empty ones are only listed
             workers = min(4, os.cpu_count() or 1)
@@ -352,6 +380,7 @@ def build_twrp_zip(
                 "cmdline": cmdline,
                 "boot_bytes": boot_size,
                 "boot_sha256": boot_sha,
+                **({"payload_partition": payload, "payload_sha256": _sha256_file(payload_img)} if payload_img else {}),
                 "rootfs_bytes": rootfs_size,
                 "chunk_mib": chunk_mib,
                 "total_chunks": total_chunks,
@@ -363,7 +392,12 @@ def build_twrp_zip(
 
             # 5. Write TWRP META-INF/com/google/android/update-binary & updater-script
             script = (
-                UPDATE_BINARY_TEMPLATE.replace("__VERSION__", __version__)
+                UPDATE_BINARY_TEMPLATE.replace("__PAYLOAD_VERIFY__", PAYLOAD_VERIFY if payload_img else "")
+                .replace("__PAYLOAD_FLASH__", PAYLOAD_FLASH if payload_img else "")
+                .replace("__PAYLOAD_SHA256__", manifest.get("payload_sha256", ""))
+                .replace("__PAYLOAD_BYTES__", str(payload_img.stat().st_size) if payload_img else "")
+                .replace("__PAYLOAD__", payload)
+                .replace("__VERSION__", __version__)
                 .replace("__IOS_VERSION__", ios_version)
                 .replace("__IOS_BUILD__", ios_build)
                 .replace("__DEVICE_MODEL__", dev_model)

@@ -1,0 +1,155 @@
+# Which files the installer takes from the stock firmware of a Qualcomm phone, and where NamiOS looks for them.
+#
+# A phone uses these rules unless its folder has a `firmware.toml`. That file may start from this one with
+# `base = "qcom"`: its [stock] and [phone] keys and its [[files]] of the same id then replace the ones here, and
+# `leave_out = ["id", ...]` drops some. Without `base` it stands alone. docs/porting-to-your-device.md explains it.
+#
+# {codename} is the phone's codename. {gpu} stands for gpu_boot_files in its device.toml. Only names are listed here;
+# the files themselves belong to Google and Qualcomm and stay out of git.
+
+[stock]
+source = "Google"
+url = "https://developers.google.com/android/images#{codename}"
+archive = "{codename}-*-factory-*.zip"    # what the user downloads
+image_zip = "image-{codename}-*.zip"      # the ZIP inside it with the vendor image; "" when that is directly in the archive
+vendor = "vendor.img"                     # ext4, sparse or not
+modem = "radio-{codename}-*.img"          # a FAT image, or a Google radio pack with one; "" when there is none
+
+[phone]
+modem = "modem"         # partition with the modem's files, in the slot in use; "" when there is none
+persist = "persist"     # partition with the calibration data
+persist_folders = { "sensors" = "hexagon/persist/sensors", "data" = "tz/persist/data" }
+unique = ["modemst1", "modemst2", "fsg", "fsc"]     # partitions of this one phone, copied whole to fw/rmtfs/NAME.img
+soc0 = "hexagon/sys/devices/soc0"                   # copy of /sys/devices/soc0; "" when the phone has none
+
+# image: "vendor" or "modem". from: the folder in it. match: file names; without it, the whole folder.
+# to: folders in the installer's work folder; gpufw goes into the boot image, the others into /var/local on the phone.
+# only_missing: skip files an earlier rule has already found. lower: write the names in lower case.
+
+[[files]]
+id = "gpu"
+label = "GPU firmware"
+image = "vendor"
+from = "firmware"
+match = ["{gpu}"]
+to = ["gpufw", "fw"]
+
+[[files]]
+id = "adsp"
+label = "Audio DSP"
+image = "vendor"
+from = "firmware"
+match = ["adsp.mdt", "adsp.b[0-9][0-9]", "adspr.jsn", "adsps.jsn", "adspua.jsn"]
+to = ["fw"]
+
+[[files]]
+id = "bluetooth"
+label = "Bluetooth"
+image = "vendor"
+from = "firmware"
+match = ["crbtfw*.tlv", "crnv*.bin"]
+to = ["fw"]
+
+[[files]]
+id = "speakers"
+label = "Speaker amplifiers"
+image = "vendor"
+from = "firmware"
+match = ["*cs35l41*.wmfw", "*cs35l41*.bin"]
+to = ["fw"]
+
+[[files]]
+id = "camera"
+label = "Camera"
+image = "vendor"
+from = "firmware"
+match = ["CAMERA_ICP.elf"]
+to = ["fw"]
+
+[[files]]
+id = "ipa"
+label = "Mobile data"
+image = "vendor"
+from = "firmware"
+match = ["ipa_fws.*"]
+to = ["fw/ipa"]
+
+[[files]]
+id = "venus"
+label = "Video"
+image = "vendor"
+from = "firmware"
+match = ["venus.mdt", "venus.b[0-9][0-9]"]
+to = ["fw/venus"]
+
+[[files]]
+id = "fingerprint"
+label = "Fingerprint sensor"
+image = "vendor"
+from = "firmware"
+match = ["fpctzappfingerprint.*"]
+to = ["fpc/ta"]
+
+[[files]]
+id = "wifi"
+label = "Wi-Fi"
+image = "vendor"
+from = "firmware"
+match = ["wlanmdsp.mbn", "modemuw.jsn", "bdwlan*{codename}.bin"]
+to = ["fw/modem"]
+
+[[files]]
+id = "volte"
+label = "Carrier settings"
+image = "vendor"
+from = "rfs/msm/mpss/readonly/vendor/mbn/mcfg_sw"
+to = ["fw/mbn/mcfg_sw"]
+
+[[files]]
+id = "sensors"
+label = "Sensor settings"
+image = "vendor"
+from = "etc/sensors"
+to = ["hexagon/vendor/etc/sensors"]
+
+[[files]]
+id = "acdb"
+label = "Audio calibration"
+image = "vendor"
+from = "etc/acdbdata"
+to = ["hexagon/vendor/etc/acdbdata"]
+
+[[files]]
+id = "adsp-libs"
+label = "Audio DSP libraries"
+image = "vendor"
+from = "dsp/adsp"
+to = ["hexagon/usr/lib/qcom/adsp"]
+
+[[files]]
+id = "modem"
+label = "Modem"
+image = "modem"
+from = "image"
+match = ["modem.mdt", "modem.b[0-9][0-9]", "modemr.jsn"]
+to = ["fw/modem"]
+
+# The vendor image's own Wi-Fi files win over the modem's copies
+[[files]]
+id = "wifi-spare"
+label = "Wi-Fi, from the modem"
+image = "modem"
+from = "image"
+match = ["wlanmdsp.mbn", "modemuw.jsn", "bdwlan-{codename}.bin", "bdwlan-u-{codename}.bin"]
+to = ["fw/modem"]
+only_missing = true
+
+# The modem asks for /readonly/firmware/image/modem_pr/so/NAME in lower case, and gets it from this one folder
+[[files]]
+id = "modem-rfc"
+label = "Modem radio cards"
+image = "modem"
+from = "image/modem_pr/so"
+match = ["*.mbn", "*.MBN"]
+to = ["fw/modem"]
+lower = true

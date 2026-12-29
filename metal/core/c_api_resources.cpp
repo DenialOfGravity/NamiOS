@@ -265,6 +265,21 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode(const void* bitcode, si
 }
 
 hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const hakios_metal_constant* constants, unsigned count) {
+    return hakios_metal_kernel_compile_bitcode_linked(bitcode, size, constants, count, nullptr, 0);
+}
+
+hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_linked(const void* bitcode, size_t size, const hakios_metal_constant* constants, unsigned count,
+                                                                const hakios_metal_linked* linked, unsigned linkedCount) {
+    std::vector<LinkedFunction> linkedVec;
+    for (unsigned i = 0; linked != nullptr && i < linkedCount; i++) {
+        if (linked[i].name == nullptr || linked[i].bitcode == nullptr || linked[i].size == 0) continue;
+        LinkedFunction f;
+        f.name = linked[i].name;
+        f.bitcode.assign(static_cast<const uint8_t*>(linked[i].bitcode), static_cast<const uint8_t*>(linked[i].bitcode) + linked[i].size);
+        linkedVec.push_back(std::move(f));
+    }
+    std::optional<LinkedScope> scope;
+    if (!linkedVec.empty()) scope.emplace(linkedVec);
     std::string why;
     std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count));
     if (k == nullptr) {
@@ -278,6 +293,7 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* b
         r->bitcode.assign(bp, bp + size);
     }
     r->constants = constantsOf(constants, count);
+    r->linked = std::move(linkedVec);
     return r;
 }
 

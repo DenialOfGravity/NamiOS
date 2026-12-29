@@ -1530,3 +1530,13 @@ TEST(gpu53_c_api_bc_msaa_array_texbuf_and_iosurface_buffer) {
 
     hakios_metal_close(d);
 }
+
+// (GPU-55 G1.2) C API entry point for compiling compute kernels with MTLLinkedFunctions.
+TEST(gpu55_c_api_kernel_compile_linked_entry_point) {
+    const uint8_t junk[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    hakios_metal_linked linked[1] = {{"vis_fn", junk, sizeof(junk)}};
+    CHECK(hakios_metal_kernel_compile_bitcode_linked(junk, sizeof(junk), nullptr, 0, linked, 1) == nullptr);
+    CHECK(hakios_metal_error()[0] != '\0');
+    CHECK(hakios_metal_kernel_compile_bitcode_linked(nullptr, 0, nullptr, 0, nullptr, 0) == nullptr);
+    CHECK(hakios_metal_error()[0] != '\0');
+}

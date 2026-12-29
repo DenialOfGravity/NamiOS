@@ -3092,3 +3092,258 @@ TEST(gpu53_air_primid_msaa_and_texture_buffer) {
         }
     }
 }
+
+// (GPU-55 G1.2) End-to-end AIR -> NIR -> ir3 lowering for air.visible_function_table,
+// air.get_function_pointer_visible_function_table, addrspacecast to generic addrspace(8),
+// VFT/fn-ptr passing across internal callees, null-checks, and linked air.visible dispatch
+// in both compute kernels and fragment shaders.
+TEST(gpu55_visible_function_table_lowering) {
+    if (!hasCompiler()) return;
+
+    auto assembleIR = [&](const char* name, const char* ll) -> std::vector<uint8_t> {
+        char llPath[128], bcPath[128], cmd[320];
+        std::snprintf(llPath, sizeof(llPath), "/tmp/gpu55_%s.ll", name);
+        std::snprintf(bcPath, sizeof(bcPath), "/tmp/gpu55_%s.bc", name);
+        FILE* f = std::fopen(llPath, "wb");
+        if (f == nullptr) return {};
+        std::fwrite(ll, 1, std::strlen(ll), f);
+        std::fclose(f);
+        std::snprintf(cmd, sizeof(cmd), "llvm-as %s -o %s", llPath, bcPath);
+        if (std::system(cmd) != 0) {
+            std::remove(llPath);
+            std::remove(bcPath);
+            return {};
+        }
+        std::vector<uint8_t> bc;
+        if (FILE* bf = std::fopen(bcPath, "rb")) {
+            std::fseek(bf, 0, SEEK_END);
+            const long sz = std::ftell(bf);
+            std::fseek(bf, 0, SEEK_SET);
+            if (sz > 0) {
+                bc.resize(size_t(sz));
+                if (std::fread(bc.data(), 1, bc.size(), bf) != bc.size()) bc.clear();
+            }
+            std::fclose(bf);
+        }
+        std::remove(llPath);
+        std::remove(bcPath);
+        return bc;
+    };
+
+    const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n"
+        "target triple = \"air64_v29-apple-ios27.3.0\"\n";
+
+    // Two air.visible functions taking (float, ptr addrspace(8)) -> float, plus one with an incompatible signature.
+    std::string visAddLl = std::string(hdr) +
+        "define float @vis_add(float %x, ptr addrspace(8) %scratch) local_unnamed_addr {\n"
+        "  %v = load float, ptr addrspace(8) %scratch, align 4\n"
+        "  %r = fadd float %x, %v\n"
+        "  ret float %r\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.visible = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+        "!2 = !{ptr @vis_add, !3, !4}\n"
+        "!3 = !{!5}\n"
+        "!4 = !{}\n"
+        "!5 = !{!\"air.visible_output\", !\"air.arg_type_name\", !\"float\"}\n";
+
+    std::string visMulLl = std::string(hdr) +
+        "define float @vis_mul(float %x, ptr addrspace(8) %scratch) local_unnamed_addr {\n"
+        "  %v = load float, ptr addrspace(8) %scratch, align 4\n"
+        "  %r = fmul float %x, %v\n"
+        "  ret float %r\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.visible = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+        "!2 = !{ptr @vis_mul, !3, !4}\n"
+        "!3 = !{!5}\n"
+        "!4 = !{}\n"
+        "!5 = !{!\"air.visible_output\", !\"air.arg_type_name\", !\"float\"}\n";
+
+    std::string visOtherSigLl = std::string(hdr) +
+        "define i32 @vis_other_sig(i32 %a) local_unnamed_addr {\n"
+        "  %r = add i32 %a, 42\n"
+        "  ret i32 %r\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.visible = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+        "!2 = !{ptr @vis_other_sig, !3, !4}\n"
+        "!3 = !{!5}\n"
+        "!4 = !{}\n"
+        "!5 = !{!\"air.visible_output\", !\"air.arg_type_name\", !\"uint\"}\n";
+
+    // Compute kernel exercising:
+    // - air.visible_function_table at buffer(1)
+    // - addrspacecast ptr -> ptr addrspace(8)
+    // - passing VFT handle into internal callee, loading fn_ptr, null-check, and indirect call
+    std::string csVftLl = std::string(hdr) +
+        "declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32) local_unnamed_addr\n"
+        "define internal fastcc float @invoke_from_vft(ptr addrspace(1) %tbl, i32 %idx, float %x, ptr addrspace(8) %sc) {\n"
+        "entry:\n"
+        "  %fp = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %tbl, i32 %idx)\n"
+        "  %ok = icmp ne ptr %fp, null\n"
+        "  br i1 %ok, label %do_call, label %ret_zero\n"
+        "do_call:\n"
+        "  %res = call float %fp(float %x, ptr addrspace(8) %sc)\n"
+        "  ret float %res\n"
+        "ret_zero:\n"
+        "  ret float 0.0\n"
+        "}\n"
+        "define void @gpu55_vft_cs(ptr addrspace(1) %out, ptr addrspace(1) %tbl, ptr addrspace(2) %params, i32 %tid) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %slot = alloca float, align 4\n"
+        "  store float 3.0, ptr %slot, align 4\n"
+        "  %gen = addrspacecast ptr %slot to ptr addrspace(8)\n"
+        "  %idx = load i32, ptr addrspace(2) %params, align 4\n"
+        "  %xf = uitofp i32 %tid to float\n"
+        "  %y = call fastcc float @invoke_from_vft(ptr addrspace(1) %tbl, i32 %idx, float %xf, ptr addrspace(8) %gen)\n"
+        "  %tid64 = zext i32 %tid to i64\n"
+        "  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %tid64\n"
+        "  store float %y, ptr addrspace(1) %dst, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+        "!2 = !{ptr @gpu55_vft_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7, !8}\n"
+        "!5 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"out\"}\n"
+        "!6 = !{i32 1, !\"air.visible_function_table\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"visible_function_table\", !\"air.arg_name\", !\"tbl\"}\n"
+        "!7 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"params\"}\n"
+        "!8 = !{i32 3, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+
+    std::vector<uint8_t> bcAdd = assembleIR("vis_add", visAddLl.c_str());
+    std::vector<uint8_t> bcMul = assembleIR("vis_mul", visMulLl.c_str());
+    std::vector<uint8_t> bcOther = assembleIR("vis_other_sig", visOtherSigLl.c_str());
+    std::vector<uint8_t> bcCs = assembleIR("vft_cs", csVftLl.c_str());
+    CHECK(!bcAdd.empty() && !bcMul.empty() && !bcOther.empty() && !bcCs.empty());
+
+    std::string why;
+    // 1. Standalone compile (0 linked functions): must succeed cleanly (ir3sweep / empty VFT path).
+    auto csUnlinked = compileAir(bcCs.data(), bcCs.size(), &why);
+    if (csUnlinked == nullptr) std::printf("       gpu55_vft_cs (unlinked) failed: %s\n", why.c_str());
+    CHECK(csUnlinked != nullptr);
+
+    // 2. Linked compile with 2 matching visible functions + 1 non-matching signature via LinkedScope.
+    std::vector<LinkedFunction> linked;
+    linked.push_back(LinkedFunction{"vis_add", bcAdd});
+    linked.push_back(LinkedFunction{"vis_mul", bcMul});
+    linked.push_back(LinkedFunction{"vis_other_sig", bcOther});
+    std::unique_ptr<CompiledKernel> csLinked;
+    {
+        LinkedScope scope(linked);
+        csLinked = compileAir(bcCs.data(), bcCs.size(), &why);
+    }
+    if (csLinked == nullptr) std::printf("       gpu55_vft_cs (linked) failed: %s\n", why.c_str());
+    CHECK(csLinked != nullptr);
+    if (csUnlinked != nullptr && csLinked != nullptr) {
+        // Linked version actually emits VFT UBO load + dispatch branches for vis_add & vis_mul.
+        CHECK(csLinked->words.size() > csUnlinked->words.size());
+        bool foundVftUbo = false;
+        for (const Resource& r : csLinked->resources) {
+            if (r.kind == Resource::kConstantBuffer && r.index == 1) foundVftUbo = true;
+        }
+        CHECK(foundVftUbo);
+    }
+
+    // 3. C API hakios_metal_kernel_compile_bitcode_linked end-to-end.
+    hakios_metal_linked cLinked[2] = {
+        {"vis_add", bcAdd.data(), bcAdd.size()},
+        {"vis_mul", bcMul.data(), bcMul.size()},
+    };
+    hakios_metal_kernel* hk = hakios_metal_kernel_compile_bitcode_linked(bcCs.data(), bcCs.size(), nullptr, 0, cLinked, 2);
+    CHECK(hk != nullptr);
+    if (hk != nullptr) {
+        CHECK(hakios_metal_kernel_resource_count(hk) >= 3u);
+        hakios_metal_kernel_free(hk);
+    }
+
+    // 4. Fragment stage with air.visible_function_table linked against two visible color functions.
+    std::string visRedLl = std::string(hdr) +
+        "define <4 x float> @vis_red() local_unnamed_addr {\n"
+        "  ret <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.visible = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+        "!2 = !{ptr @vis_red, !3, !4}\n"
+        "!3 = !{!5}\n"
+        "!4 = !{}\n"
+        "!5 = !{!\"air.visible_output\", !\"air.arg_type_name\", !\"float4\"}\n";
+
+    std::string visBlueLl = std::string(hdr) +
+        "define <4 x float> @vis_blue() local_unnamed_addr {\n"
+        "  ret <4 x float> <float 0.0, float 0.0, float 1.0, float 1.0>\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.visible = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+        "!2 = !{ptr @vis_blue, !3, !4}\n"
+        "!3 = !{!5}\n"
+        "!4 = !{}\n"
+        "!5 = !{!\"air.visible_output\", !\"air.arg_type_name\", !\"float4\"}\n";
+
+    std::string fsVftLl = std::string(hdr) +
+        "declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32) local_unnamed_addr\n"
+        "define <4 x float> @gpu55_vft_fs(ptr addrspace(1) %tbl, ptr addrspace(2) %params) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %idx = load i32, ptr addrspace(2) %params, align 4\n"
+        "  %fp = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %tbl, i32 %idx)\n"
+        "  %col = call <4 x float> %fp()\n"
+        "  ret <4 x float> %col\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.fragment = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+        "!2 = !{ptr @gpu55_vft_fs, !3, !5}\n"
+        "!3 = !{!4}\n"
+        "!4 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!5 = !{!6, !7}\n"
+        "!6 = !{i32 0, !\"air.visible_function_table\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"visible_function_table\", !\"air.arg_name\", !\"tbl\"}\n"
+        "!7 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"params\"}\n";
+
+    std::vector<uint8_t> bcRed = assembleIR("vis_red", visRedLl.c_str());
+    std::vector<uint8_t> bcBlue = assembleIR("vis_blue", visBlueLl.c_str());
+    std::vector<uint8_t> bcFs = assembleIR("vft_fs", fsVftLl.c_str());
+    CHECK(!bcRed.empty() && !bcBlue.empty() && !bcFs.empty());
+    if (!bcRed.empty() && !bcBlue.empty() && !bcFs.empty()) {
+        std::vector<LinkedFunction> fsLinked;
+        fsLinked.push_back(LinkedFunction{"vis_red", bcRed});
+        fsLinked.push_back(LinkedFunction{"vis_blue", bcBlue});
+        std::shared_ptr<CompiledStage> fsStage;
+        {
+            LinkedScope scope(fsLinked);
+            fsStage = compileStage(bcFs.data(), bcFs.size(), &why);
+        }
+        if (fsStage == nullptr) std::printf("       gpu55_vft_fs failed: %s\n", why.c_str());
+        CHECK(fsStage != nullptr);
+        if (fsStage != nullptr) {
+            std::shared_ptr<CompiledStage> vs = compileStage(bitcodeOf("tri_flat_vs").data(), bitcodeOf("tri_flat_vs").size(), &why);
+            CHECK(vs != nullptr);
+            if (vs != nullptr) {
+                auto prog = linkProgram(vs, fsStage, PixelFormat::kRGBA8Unorm, &why);
+                if (prog == nullptr) std::printf("       gpu55_vft_fs link failed: %s\n", why.c_str());
+                CHECK(prog != nullptr);
+            }
+        }
+    }
+}

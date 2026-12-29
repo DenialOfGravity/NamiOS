@@ -1120,6 +1120,8 @@ static std::shared_ptr<CompiledKernel> kernelForYcbcr(hakios_metal_kernel* k, ui
         *why = "in-place YCbCr compute dispatch requires AIR bitcode";
         return nullptr;
     }
+    std::optional<LinkedScope> scope;
+    if (!k->linked.empty()) scope.emplace(k->linked);
     std::unique_ptr<CompiledKernel> compiled = compileAir(k->bitcode.data(), k->bitcode.size(), why, k->constants, nonUniform, &yc);
     if (compiled == nullptr) return nullptr;
     std::shared_ptr<CompiledKernel> out = std::move(compiled);
@@ -1220,6 +1222,8 @@ static std::shared_ptr<CompiledKernel> packedKernel(hakios_metal_kernel* k, cons
     if (!compute::packFactors(groups, threads, shared, opts->pack)) return nullptr;
     std::lock_guard<std::mutex> lg(k->nuLock);
     if (k->packed == nullptr && !k->packRefused) {
+        std::optional<LinkedScope> scope;
+        if (!k->linked.empty()) scope.emplace(k->linked);
         std::string why;
         k->packed = compileAir(k->bitcode.data(), k->bitcode.size(), &why, k->constants, kKernelPacked);
         // (GPU-49 B26) encodeAny refuses packed dispatches with doubleThreadsize or hasBarrier; reject here so callers fall back unpacked.
@@ -1285,6 +1289,8 @@ int hakios_metal_cb_dispatch_threads(hakios_metal_cb* cb, hakios_metal_kernel* k
                 failed("non-uniform dispatchThreads requires AIR bitcode");
                 return -1;
             }
+            std::optional<LinkedScope> scope;
+            if (!k->linked.empty()) scope.emplace(k->linked);
             std::string why;
             std::unique_ptr<CompiledKernel> compiled = compileAir(k->bitcode.data(), k->bitcode.size(), &why, k->constants, true);
             if (compiled == nullptr) {

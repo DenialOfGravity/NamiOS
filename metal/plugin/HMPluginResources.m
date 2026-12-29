@@ -548,6 +548,19 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers[i] atIndex:range.location + i];
 }
 
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index
+{
+	uint64_t *w = [self hakiosSlot:index element:0 isData:NO];
+	if (w != NULL) *w = visibleFunctionTable != nil ? [visibleFunctionTable gpuResourceID]._impl : 0;
+}
+
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> *)visibleFunctionTables withRange:(NSRange)range
+{
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVisibleFunctionTable:visibleFunctionTables[i] atIndex:range.location + i];
+	}
+}
+
 /* where the number with [[id(INDEX)]] lies in the set: the shader reads it there (the set is bound whole for it) */
 - (void *)constantDataAtIndex:(NSUInteger)index
 {
@@ -2597,6 +2610,167 @@ HM_REFUSES_OUT_LOUD
 @end
 
 /* ============================================================================================================
+ * Visible function handles and tables (GPU-55 G1.2)
+ * ============================================================================================================ */
+
+@implementation NamiMetalFunctionHandle
+
++ (void)load
+{
+	hm_adopt(self, @protocol(MTLFunctionHandle), "MTLFunctionHandle");
+}
+
+HM_REFUSES_OUT_LOUD
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device name:(NSString *)name
+			functionType:(MTLFunctionType)type index:(uint32_t)index
+{
+	self = [super init];
+	if (self == nil) return nil;
+	_device = [device retain];
+	_name = [name copy];
+	_functionType = type;
+	_hakiosIndex = index;
+	_hakiosUniqueIdentifier = hm_next_resource_id();
+	return self;
+}
+
+- (void)dealloc
+{
+	[_device release];
+	[_name release];
+	[super dealloc];
+}
+
+- (id)device                       { return _device; }
+- (NSString *)name                 { return _name; }
+- (MTLFunctionType)functionType    { return _functionType; }
+- (uint32_t)hakiosIndex            { return _hakiosIndex; }
+- (uint64_t)uniqueIdentifier       { return _hakiosUniqueIdentifier; }
+- (MTLResourceID)gpuResourceID
+{
+	MTLResourceID rid = { _hakiosUniqueIdentifier };
+	return rid;
+}
+
+@end
+
+@implementation NamiMetalVisibleFunctionTable
+
++ (void)load
+{
+	hm_adopt(self, @protocol(MTLVisibleFunctionTable), "MTLVisibleFunctionTable");
+}
+
+HM_REFUSES_OUT_LOUD
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device functionCount:(NSUInteger)count
+{
+	self = [super init];
+	if (self == nil) return nil;
+	const NSUInteger n = count > 0 ? count : 1;
+	_device = [device retain];
+	_functionCount = count;
+	_lock = OS_UNFAIR_LOCK_INIT;
+	_hakiosUniqueIdentifier = hm_next_resource_id();
+	_entries = (uint32_t *)calloc(n, sizeof(uint32_t));
+	if (_entries == NULL) {
+		[self release];
+		return nil;
+	}
+	_buffer = [device newBufferWithLength:n * sizeof(uint32_t) options:0];
+	if (_buffer == nil) {
+		[self release];
+		return nil;
+	}
+	void *p = [(id<MTLBuffer>)_buffer contents];
+	if (p != NULL) {
+		memset(p, 0, n * sizeof(uint32_t));
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	free(_entries);
+	[_buffer release];
+	[_device release];
+	[super dealloc];
+}
+
+- (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index
+{
+	if (index >= _functionCount) return;
+	uint32_t fid = 0;
+	if (function != nil) {
+		if ([function isKindOfClass:[NamiMetalFunctionHandle class]]) {
+			fid = [(NamiMetalFunctionHandle *)function hakiosIndex];
+		} else {
+			HM_ONCE("refused: -[MTLVisibleFunctionTable setFunction:atIndex:] received foreign handle class %s\n",
+				class_getName(object_getClass(function)));
+		}
+	}
+	os_unfair_lock_lock(&_lock);
+	_entries[index] = fid;
+	uint32_t *gpu = (uint32_t *)[(id<MTLBuffer>)_buffer contents];
+	if (gpu != NULL) {
+		gpu[index] = fid;
+	}
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)setFunctions:(const id<MTLFunctionHandle> *)functions withRange:(NSRange)range
+{
+	if (functions == NULL) return;
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setFunction:functions[i] atIndex:range.location + i];
+	}
+}
+
+- (NamiMetalBuffer *)hakiosBuffer { return _buffer; }
+
+- (NamiMetalBuffer *)hakiosSnapshotForCommandBuffer:(NamiMetalCommandBuffer *)cb offset:(NSUInteger *)outOffset
+{
+	const NSUInteger n = _functionCount > 0 ? _functionCount : 1;
+	const NSUInteger bytes = n * sizeof(uint32_t);
+	if (cb != nil && n <= 256) {
+		uint32_t tmp[256];
+		os_unfair_lock_lock(&_lock);
+		memcpy(tmp, _entries, bytes);
+		os_unfair_lock_unlock(&_lock);
+		NSUInteger off = 0;
+		NamiMetalBuffer *arena = [cb hakiosArenaBytes:tmp length:bytes offset:&off];
+		if (arena != nil) {
+			if (outOffset != NULL) *outOffset = off;
+			return arena;
+		}
+	}
+	if (outOffset != NULL) *outOffset = 0;
+	return _buffer;
+}
+
+- (id)device                                     { return _device; }
+- (MTLCPUCacheMode)cpuCacheMode                  { return MTLCPUCacheModeDefaultCache; }
+- (MTLStorageMode)storageMode                    { return MTLStorageModePrivate; }
+- (MTLHazardTrackingMode)hazardTrackingMode      { return MTLHazardTrackingModeTracked; }
+- (MTLResourceOptions)resourceOptions            { return MTLResourceStorageModePrivate; }
+- (id<MTLHeap>)heap                              { return nil; }
+- (NSUInteger)heapOffset                         { return 0; }
+- (NSUInteger)allocatedSize                      { return _buffer != nil ? [(id<MTLBuffer>)_buffer length] : 0; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
+- (void)makeAliasable                            {}
+- (BOOL)isAliasable                              { return NO; }
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token { (void)task_id_token; return KERN_SUCCESS; }
+- (uint64_t)uniqueIdentifier                     { return _hakiosUniqueIdentifier; }
+- (MTLResourceID)gpuResourceID
+{
+	MTLResourceID rid = { _buffer != nil ? [(id<MTLBuffer>)_buffer gpuAddress] : _hakiosUniqueIdentifier };
+	return rid;
+}
+
+@end
+
+/* ============================================================================================================
  * The compute pipeline state: one compiled kernel
  * ============================================================================================================ */
 
@@ -2628,12 +2802,110 @@ HM_REFUSES_OUT_LOUD
 	if (_kernel != NULL) {
 		hakios_metal_kernel_free(_kernel);   /* a dispatch in flight keeps its own reference */
 	}
+	[_air release];
+	[_linkedNames release];
+	[_linkedAir release];
+	[_linkedTypes release];
 	[_device release];
 	[_label release];
 	[super dealloc];
 }
 
 - (hakios_metal_kernel *)hakiosKernel { return _kernel; }
+
+- (void)hakiosSetBitcode:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
+	     linkedNames:(NSArray *)names air:(NSArray *)linkedAir types:(NSArray *)types
+{
+	[air retain];
+	[_air release];
+	_air = air;
+	_constantCount = count > 128 ? 128 : count;
+	if (_constantCount != 0 && constants != NULL) {
+		memcpy(_constants, constants, _constantCount * sizeof(hakios_metal_constant));
+	}
+	NSArray *nc = [names copy], *ac = [linkedAir copy], *tc = [types copy];
+	[_linkedNames release];
+	[_linkedAir release];
+	[_linkedTypes release];
+	_linkedNames = nc;
+	_linkedAir = ac;
+	_linkedTypes = tc;
+}
+
+- (id)functionHandleWithName:(NSString *)name
+{
+	if (name == nil || _linkedNames == nil) return nil;
+	NSUInteger idx = [_linkedNames indexOfObject:name];
+	if (idx == NSNotFound) return nil;
+	MTLFunctionType ft = idx < [_linkedTypes count] ? (MTLFunctionType)[_linkedTypes[idx] unsignedIntegerValue] : MTLFunctionTypeVisible;
+	return [[[NamiMetalFunctionHandle alloc] initWithHakiosDevice:_device name:name functionType:ft index:(uint32_t)(idx + 1)] autorelease];
+}
+
+- (id)functionHandleWithFunction:(id<MTLFunction>)function
+{
+	return function != nil ? [self functionHandleWithName:[function name]] : nil;
+}
+
+- (id)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+{
+	NSUInteger count = descriptor != nil ? [descriptor functionCount] : 0;
+	return [[NamiMetalVisibleFunctionTable alloc] initWithHakiosDevice:_device functionCount:count];
+}
+
+- (id)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions error:(NSError **)error
+{
+	if (_air == nil || [_air length] == 0) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+						 userInfo:@{ NSLocalizedDescriptionKey: @"compute pipeline has no retained AIR bitcode for additional binary functions" }];
+		}
+		return nil;
+	}
+	NSMutableArray *names = [NSMutableArray arrayWithArray:_linkedNames ?: @[]];
+	NSMutableArray *airs = [NSMutableArray arrayWithArray:_linkedAir ?: @[]];
+	NSMutableArray *types = [NSMutableArray arrayWithArray:_linkedTypes ?: @[]];
+	SEL bitcodeSel = sel_getUid("bitcodeData");
+	for (id f in functions ?: @[]) {
+		NSString *fname = [f name];
+		if (fname == nil || [names containsObject:fname]) continue;
+		NSData *fAir = [f respondsToSelector:bitcodeSel] ? ((NSData *(*)(id, SEL))objc_msgSend)(f, bitcodeSel) : nil;
+		if (fAir == nil || [fAir length] == 0) {
+			if (error != NULL) {
+				*error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+							 userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"additional binary function %@ has no AIR bitcode", fname] }];
+			}
+			return nil;
+		}
+		[names addObject:fname];
+		[airs addObject:fAir];
+		MTLFunctionType ft = [f respondsToSelector:@selector(functionType)] ? [(id<MTLFunction>)f functionType] : MTLFunctionTypeVisible;
+		[types addObject:@((NSUInteger)ft)];
+	}
+	const unsigned n = (unsigned)MIN([names count], (NSUInteger)256);
+	hakios_metal_linked linked[256];
+	for (unsigned i = 0; i < n; i++) {
+		NSData *d = airs[i];
+		linked[i].name = [names[i] UTF8String];
+		linked[i].bitcode = [d bytes];
+		linked[i].size = [d length];
+	}
+	hakios_metal_kernel *k = hakios_metal_kernel_compile_bitcode_linked([_air bytes], [_air length], _constants, _constantCount, linked, n);
+	if (k == NULL) {
+		if (error != NULL) {
+			const char *why = hakios_metal_error();
+			*error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+						 userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why ? why : "compile failed"] }];
+		}
+		return nil;
+	}
+	Class internal = objc_getClass("MTLComputePipelineDescriptorInternal");
+	id desc = internal != Nil ? [[internal alloc] init] : (id)[[MTLComputePipelineDescriptor alloc] init];
+	if (_label != nil) [desc setLabel:_label];
+	NamiMetalComputePipelineState *pso = [[NamiMetalComputePipelineState alloc] initWithHakiosDevice:_device kernel:k descriptor:desc];
+	[desc release];
+	[pso hakiosSetBitcode:_air constants:_constants count:_constantCount linkedNames:names air:airs types:types];
+	return pso;
+}
 
 /* the three numbers the base class answers with nothing: they come from whoever compiled the kernel */
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return hakios_metal_kernel_max_threads(_kernel); }
@@ -2721,6 +2993,10 @@ HM_REFUSES_OUT_LOUD
 	[_specialised release];
 	[_vsAir release];
 	[_fsAir release];
+	[_linkedNames release];
+	[_linkedAir release];
+	[_linkedTypes release];
+	[_descriptorCopy release];
 	if (_program != NULL) {
 		hm_program_free(_program);   /* a draw in flight keeps its own reference */
 	}
@@ -2729,6 +3005,78 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (hakios_metal_program *)hakiosProgram { return _program; }
+
+- (void)hakiosSetLinkedNames:(NSArray *)names air:(NSArray *)linkedAir types:(NSArray *)types
+		  descriptor:(MTLRenderPipelineDescriptor *)descriptor
+{
+	NSArray *nc = [names copy], *ac = [linkedAir copy], *tc = [types copy];
+	[_linkedNames release];
+	[_linkedAir release];
+	[_linkedTypes release];
+	_linkedNames = nc;
+	_linkedAir = ac;
+	_linkedTypes = tc;
+	MTLRenderPipelineDescriptor *dc = descriptor != nil ? [descriptor copy] : nil;
+	[_descriptorCopy release];
+	_descriptorCopy = dc;
+}
+
+- (id)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage
+{
+	(void)stage;
+	if (name == nil || _linkedNames == nil) return nil;
+	NSUInteger idx = [_linkedNames indexOfObject:name];
+	if (idx == NSNotFound) return nil;
+	MTLFunctionType ft = idx < [_linkedTypes count] ? (MTLFunctionType)[_linkedTypes[idx] unsignedIntegerValue] : MTLFunctionTypeVisible;
+	return [[[NamiMetalFunctionHandle alloc] initWithHakiosDevice:_hakiosDevice name:name functionType:ft index:(uint32_t)(idx + 1)] autorelease];
+}
+
+- (id)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage
+{
+	return function != nil ? [self functionHandleWithName:[function name] stage:stage] : nil;
+}
+
+- (id)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor stage:(MTLRenderStages)stage
+{
+	(void)stage;
+	NSUInteger count = descriptor != nil ? [descriptor functionCount] : 0;
+	return [[NamiMetalVisibleFunctionTable alloc] initWithHakiosDevice:_hakiosDevice functionCount:count];
+}
+
+- (id)newRenderPipelineStateWithAdditionalBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)additionalBinaryFunctions error:(NSError **)error
+{
+	if (_descriptorCopy == nil) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+						 userInfo:@{ NSLocalizedDescriptionKey: @"render pipeline has no retained descriptor for additional binary functions" }];
+		}
+		return nil;
+	}
+	MTLRenderPipelineDescriptor *d = [_descriptorCopy copy];
+	if (additionalBinaryFunctions != nil) {
+		NSArray *addV = [additionalBinaryFunctions vertexAdditionalBinaryFunctions];
+		NSArray *addF = [additionalBinaryFunctions fragmentAdditionalBinaryFunctions];
+		if ([addV count] != 0) {
+			MTLLinkedFunctions *lf = [[d vertexLinkedFunctions] copy] ?: [[MTLLinkedFunctions alloc] init];
+			NSMutableArray *all = [NSMutableArray arrayWithArray:[lf binaryFunctions] ?: @[]];
+			[all addObjectsFromArray:addV];
+			[lf setBinaryFunctions:all];
+			[d setVertexLinkedFunctions:lf];
+			[lf release];
+		}
+		if ([addF count] != 0) {
+			MTLLinkedFunctions *lf = [[d fragmentLinkedFunctions] copy] ?: [[MTLLinkedFunctions alloc] init];
+			NSMutableArray *all = [NSMutableArray arrayWithArray:[lf binaryFunctions] ?: @[]];
+			[all addObjectsFromArray:addF];
+			[lf setBinaryFunctions:all];
+			[d setFragmentLinkedFunctions:lf];
+			[lf release];
+		}
+	}
+	id<MTLRenderPipelineState> pso = [_hakiosDevice newRenderPipelineStateWithDescriptor:d error:error];
+	[d release];
+	return pso;
+}
 
 /* (ws-hm-plugcpu) HM_PLUG_FAST=1: the draw path's CPU cut (bench/plugin.py HM_PLUGCPU_EDITS); 0 (default) as before */
 int

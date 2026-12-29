@@ -582,6 +582,7 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 	[_pipeline release];
 	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
 		[_buffers[i] release];
+		[_vfts[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_TEXTURES; i++) {
 		[_textures[i] release];
@@ -630,6 +631,11 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 		snprintf(_refused, sizeof(_refused), "the buffer at index %lu is not this device's", (unsigned long)index);
 		return;
 	}
+	if (_vfts[index] != nil) {
+		[_vfts[index] release];
+		_vfts[index] = nil;
+		_vftMask &= ~(1u << index);
+	}
 	if (_buffers[index] == buffer && _offsets[index] == offset) {
 		return;
 	}
@@ -656,6 +662,42 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 	HMT(HMT_BIND, _commandBuffer);   /* (redfin hm-trace) */
 	for (NSUInteger i = 0; i < range.length; i++) {
 		[self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+	}
+}
+
+/* (GPU-55 G1.2) Visible function tables bound at Metal buffer indices: backed by a uint32_t[] function-ID
+ * table snapshotted into the CB arena at dispatch time so mutations between dispatches never race. */
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atBufferIndex:(NSUInteger)bufferIndex
+{
+	HMT(HMT_BIND, _commandBuffer);
+	if (bufferIndex >= HM_MAX_BUFFERS) {
+		hm_print("refused: visible function table index %lu is past Metal's table of %d\n", (unsigned long)bufferIndex, HM_MAX_BUFFERS);
+		snprintf(_refused, sizeof(_refused), "a visible function table index past %d", HM_MAX_BUFFERS);
+		return;
+	}
+	if (visibleFunctionTable == nil) {
+		[self setBuffer:nil offset:0 atIndex:bufferIndex];
+		return;
+	}
+	if (![visibleFunctionTable isKindOfClass:[NamiMetalVisibleFunctionTable class]]) {
+		hm_print("refused: the visible function table at index %lu is a %s, not this device's\n", (unsigned long)bufferIndex,
+			 class_getName(object_getClass(visibleFunctionTable)));
+		snprintf(_refused, sizeof(_refused), "the visible function table at index %lu is not this device's", (unsigned long)bufferIndex);
+		return;
+	}
+	NamiMetalVisibleFunctionTable *vft = (NamiMetalVisibleFunctionTable *)visibleFunctionTable;
+	[self setBuffer:[vft hakiosBuffer] offset:0 atIndex:bufferIndex];
+	[vft retain];
+	[_vfts[bufferIndex] release];
+	_vfts[bufferIndex] = vft;
+	_vftMask |= (1u << bufferIndex);
+}
+
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> *)visibleFunctionTables withBufferRange:(NSRange)range
+{
+	HMT(HMT_BIND, _commandBuffer);
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVisibleFunctionTable:visibleFunctionTables[i] atBufferIndex:range.location + i];
 	}
 }
 
@@ -864,6 +906,21 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
+	if (__builtin_expect(_vftMask != 0, 0)) {
+		for (uint32_t m = _vftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (_vfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_vfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_buffers[i] release];
+					_buffers[i] = snap;
+					_offsets[i] = off;
+				}
+			}
+		}
+	}
 	for (unsigned i = 0; i < _highest; i++) {
 		if (_buffers[i] != nil && [_buffers[i] hakiosHasCallerBytes]) {
 			[_buffers[i] hakiosBeginUseOn:_commandBuffer];
@@ -923,6 +980,21 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 		hm_print("refused: this dispatch, because %s; the command buffer is failed\n", _refused);
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
+	}
+	if (__builtin_expect(_vftMask != 0, 0)) {
+		for (uint32_t m = _vftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (_vfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_vfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_buffers[i] release];
+					_buffers[i] = snap;
+					_offsets[i] = off;
+				}
+			}
+		}
 	}
 	for (unsigned i = 0; i < _highest; i++) {
 		if (_buffers[i] != nil && [_buffers[i] hakiosHasCallerBytes]) {
@@ -1241,6 +1313,8 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
 		[_vsBuffers[i] release];
 		[_fsBuffers[i] release];
+		[_vsVfts[i] release];
+		[_fsVfts[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_TEXTURES; i++) {
 		[_fsTextures[i] release];
@@ -1377,6 +1451,15 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 		snprintf(_refused, sizeof(_refused), "the %s buffer at index %lu is not this device's", stage, (unsigned long)index);
 		return;
 	}
+	{
+		NamiMetalVisibleFunctionTable **vfts = (table == _vsBuffers) ? _vsVfts : _fsVfts;
+		uint32_t *vmask = (table == _vsBuffers) ? &_vsVftMask : &_fsVftMask;
+		if (vfts[index] != nil) {
+			[vfts[index] release];
+			vfts[index] = nil;
+			*vmask &= ~(1u << index);
+		}
+	}
 	if (table[index] == buffer && offsets[index] == offset) {
 		return;
 	}
@@ -1407,6 +1490,61 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 {
 	HMT(HMT_BIND, _commandBuffer);   /* (redfin hm-trace) */
 	[self hakiosBind:buffer offset:offset atIndex:index stage:"fragment" table:_fsBuffers offsets:_fsOffsets highest:&_fsHighest];
+}
+
+/* (GPU-55 G1.2) Vertex & fragment visible function tables */
+- (void)hakiosBindVft:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index stage:(const char *)stage
+	      buffers:(NamiMetalBuffer **)buffers offsets:(uint64_t *)offsets highest:(unsigned *)highest
+		 vfts:(NamiMetalVisibleFunctionTable **)vfts mask:(uint32_t *)mask
+{
+	HMT(HMT_BIND, _commandBuffer);
+	if (index >= HM_MAX_BUFFERS) {
+		hm_print("refused: %s visible function table index %lu is past Metal's table of %d\n", stage, (unsigned long)index, HM_MAX_BUFFERS);
+		snprintf(_refused, sizeof(_refused), "a %s visible function table index past %d", stage, HM_MAX_BUFFERS);
+		return;
+	}
+	if (table == nil) {
+		[self hakiosBind:nil offset:0 atIndex:index stage:stage table:buffers offsets:offsets highest:highest];
+		return;
+	}
+	if (![table isKindOfClass:[NamiMetalVisibleFunctionTable class]]) {
+		hm_print("refused: the %s visible function table at index %lu is a %s, not this device's\n", stage, (unsigned long)index,
+			 class_getName(object_getClass(table)));
+		snprintf(_refused, sizeof(_refused), "the %s visible function table at index %lu is not this device's", stage, (unsigned long)index);
+		return;
+	}
+	NamiMetalVisibleFunctionTable *vft = (NamiMetalVisibleFunctionTable *)table;
+	[self hakiosBind:[vft hakiosBuffer] offset:0 atIndex:index stage:stage table:buffers offsets:offsets highest:highest];
+	[vft retain];
+	[vfts[index] release];
+	vfts[index] = vft;
+	*mask |= (1u << index);
+}
+
+- (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex
+{
+	[self hakiosBindVft:functionTable atBufferIndex:bufferIndex stage:"vertex"
+		    buffers:_vsBuffers offsets:_vsOffsets highest:&_vsHighest vfts:_vsVfts mask:&_vsVftMask];
+}
+
+- (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable> *)functionTables withBufferRange:(NSRange)range
+{
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexVisibleFunctionTable:functionTables[i] atBufferIndex:range.location + i];
+	}
+}
+
+- (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex
+{
+	[self hakiosBindVft:functionTable atBufferIndex:bufferIndex stage:"fragment"
+		    buffers:_fsBuffers offsets:_fsOffsets highest:&_fsHighest vfts:_fsVfts mask:&_fsVftMask];
+}
+
+- (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable> *)functionTables withBufferRange:(NSRange)range
+{
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setFragmentVisibleFunctionTable:functionTables[i] atBufferIndex:range.location + i];
+	}
 }
 
 /* Metal's rule: this moves a buffer already bound at the index, so with nothing bound there is nothing to move */
@@ -2160,6 +2298,40 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
 	}
 	}   /* (ws-hm-plugcpu) */
+	if (__builtin_expect(_vsVftMask != 0, 0)) {
+		for (uint32_t m = _vsVftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _vsHighest && _vsVfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_vsVfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_vsBuffers[i] release];
+					_vsBuffers[i] = snap;
+					_vsOffsets[i] = off;
+					vs[i] = [snap hakiosBuffer];
+					if (_hmFast) _hmVsH[i] = vs[i];
+				}
+			}
+		}
+	}
+	if (__builtin_expect(_fsVftMask != 0, 0)) {
+		for (uint32_t m = _fsVftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _fsHighest && _fsVfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_fsVfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_fsBuffers[i] release];
+					_fsBuffers[i] = snap;
+					_fsOffsets[i] = off;
+					fs[i] = [snap hakiosBuffer];
+					if (_hmFast) _hmFsH[i] = fs[i];
+				}
+			}
+		}
+	}
 	if (__builtin_expect(_vsCallerMask != 0, 0)) {
 		for (uint32_t m = _vsCallerMask; m != 0; m &= m - 1) {
 			const unsigned i = (unsigned)__builtin_ctz(m);

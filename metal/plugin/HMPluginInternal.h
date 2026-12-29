@@ -546,14 +546,55 @@ extern unsigned long long hm_textures_made;
 - (NamiMetalSamplerState *)hakiosClampedTo:(float)lodMinClamp max:(float)lodMaxClamp;   /* (GPU-44) */
 @end
 
+/* (GPU-55 G1.2) Function handle returned by -[MTLComputePipelineState functionHandleWithFunction:]
+ * and -[MTLRenderPipelineState functionHandleWithFunction:stage:]. Carries the 1-based index into
+ * the pipeline's linked visible functions array (0 = null/unset VFT slot).
+ */
+@interface NamiMetalFunctionHandle : NSObject {
+	NamiMetalDevice *_device;
+	NSString *_name;
+	MTLFunctionType _functionType;
+	uint32_t _hakiosIndex;
+	uint64_t _hakiosUniqueIdentifier;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device name:(NSString *)name
+			functionType:(MTLFunctionType)type index:(uint32_t)index;
+- (uint32_t)hakiosIndex;
+@end
+
+/* (GPU-55 G1.2) Visible function table: CPU shadow array of uint32_t function IDs + backing
+ * GPU buffer (for gpuResourceID in argument buffers and arena snapshots at dispatch/draw time).
+ */
+@interface NamiMetalVisibleFunctionTable : _MTLResource {
+	NamiMetalDevice *_device;
+	NamiMetalBuffer *_buffer;
+	uint32_t *_entries;
+	NSUInteger _functionCount;
+	os_unfair_lock _lock;
+	uint64_t _hakiosUniqueIdentifier;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device functionCount:(NSUInteger)count;
+- (NamiMetalBuffer *)hakiosBuffer;
+- (NamiMetalBuffer *)hakiosSnapshotForCommandBuffer:(NamiMetalCommandBuffer *)cb offset:(NSUInteger *)outOffset;
+@end
+
 @interface NamiMetalComputePipelineState : _MTLComputePipelineState {
 	NamiMetalDevice *_device;
 	hakios_metal_kernel *_kernel;
 	NSString *_label;
 	uint64_t _hakiosUniqueIdentifier;   /* -[_MTLComputePipelineState uniqueIdentifier] is an empty no-op */
+	/* (GPU-55 G1.2) Linked visible functions for VFT handles & additional binary functions */
+	NSData *_air;
+	hakios_metal_constant _constants[128];
+	unsigned _constantCount;
+	NSArray *_linkedNames;
+	NSArray *_linkedAir;
+	NSArray *_linkedTypes;
 }
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device kernel:(hakios_metal_kernel *)kernel descriptor:(id)descriptor;
 - (hakios_metal_kernel *)hakiosKernel;
+- (void)hakiosSetBitcode:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
+	     linkedNames:(NSArray *)names air:(NSArray *)linkedAir types:(NSArray *)types;
 @end
 
 /* A render pipeline state: a vertex and a fragment function compiled and linked by hakios-metal for one colour
@@ -603,10 +644,17 @@ hm_dump_cfg_on(void)
 	os_unfair_lock _hmFastLock;
 	struct hm_fast_prog _hmFastTbl[HM_FAST_PROG_N];   /* (GPU-36) 16-entry inline direct-mapped cache */
 	int _hmFastWait;                 /* hm_v7_wait: 0 not asked, 1 yes (for good), 2 no when last asked */
+	/* (GPU-55 G1.2) Linked visible functions for VFT handles & additional binary functions */
+	NSArray *_linkedNames;
+	NSArray *_linkedAir;
+	NSArray *_linkedTypes;
+	MTLRenderPipelineDescriptor *_descriptorCopy;
 }
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device program:(hakios_metal_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
 - (hakios_metal_program *)hakiosProgram;
+- (void)hakiosSetLinkedNames:(NSArray *)names air:(NSArray *)linkedAir types:(NSArray *)types
+		  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
 		    vertex:(NSData *)vsAir vsConstants:(const hakios_metal_constant *)vsConstants vsCount:(unsigned)vsCount;
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
@@ -726,6 +774,8 @@ struct hm_standin_kind {
 	NamiMetalCommandBuffer *_commandBuffer;   /* not retained, as above */
 	NamiMetalComputePipelineState *_pipeline;
 	NamiMetalBuffer *_buffers[HM_MAX_BUFFERS];
+	NamiMetalVisibleFunctionTable *_vfts[HM_MAX_BUFFERS];   /* (GPU-55 G1.2) bound VFTs per buffer slot */
+	uint32_t _vftMask;
 	uint64_t _offsets[HM_MAX_BUFFERS];
 	unsigned _highest;                          /* one past the highest index bound */
 	NamiMetalTexture *_textures[HM_MAX_TEXTURES];         /* by Metal texture index: a sampled texture or an image, the kernel decides */
@@ -774,6 +824,9 @@ struct hm_standin_kind {
 	NSUInteger _indirectOffset;
 	NamiMetalBuffer *_vsBuffers[HM_MAX_BUFFERS];
 	NamiMetalBuffer *_fsBuffers[HM_MAX_BUFFERS];
+	NamiMetalVisibleFunctionTable *_vsVfts[HM_MAX_BUFFERS];   /* (GPU-55 G1.2) bound VFTs per buffer slot */
+	NamiMetalVisibleFunctionTable *_fsVfts[HM_MAX_BUFFERS];
+	uint32_t _vsVftMask, _fsVftMask;
 	NamiMetalBuffer *_visibilityBuffer;
 	uint32_t _vsCallerMask, _fsCallerMask;
 	BOOL _viewportsSent;
@@ -852,6 +905,7 @@ struct hm_standin_kind {
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane;
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 @end
 
 /* Shared internal globals */

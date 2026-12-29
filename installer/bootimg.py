@@ -249,6 +249,11 @@ class BootImage:
         return self.symbols()[1]
 
     @property
+    def build_policy(self) -> int:
+        syms = self.symbols()[0]
+        return int(getattr(syms, "build_policy", 0))
+
+    @property
     def drivers_built_in(self) -> bool:
         """An all-in-one kernel, or one from before kexts: nothing in it can be swapped."""
         syms, _abi = self.symbols()
@@ -294,7 +299,8 @@ class BootImage:
         try:
             return nkl.prelink_kexts(
                 self.path, [str(k) for k in kexts], base_va=(end + PAGE - 1) & ~(PAGE - 1),
-                exports_dir=exports or REPO_ROOT / "xnu" / "src" / "config", kernel_syms=syms, expected_abi=abi,
+                exports_dir=exports or REPO_ROOT / "xnu" / "src" / "config",
+                kernel_syms=syms, expected_abi=abi, kernel_uuid=self.kernel_uuid or None,
             )
         except nkl.KextLinkError as exc:
             raise InstallerError(str(exc)) from exc
@@ -307,11 +313,12 @@ class BootImage:
         """
         nkl = _linker()
         base, _size, old = self.payload.segments[self.kext_index]
-        blob, table, gone = bytearray(old), {}, {}
+        blob, table, gone, deps_by_name = bytearray(old), {}, {}, {}
         for i, e in enumerate(self.manifest["entries"]):
             at = nkl.MANIFEST_SIZE + i * nkl.ENTRY_SIZE
             if e["name"] in keep:
                 table[e["name"]] = bytes(old[at:at + nkl.ENTRY_SIZE])
+                deps_by_name[e["name"]] = [d for d in e.get("depends", ()) if d in keep]
                 continue
             gone[e["name"]] = [e[r] for r in ("text_rx", "data_const_ro", "data_rw")]
             for va, n in gone[e["name"]]:
@@ -332,15 +339,28 @@ class BootImage:
                 if "unresolved external symbol" not in str(exc):
                     raise
                 raise InstallerError(f"{exc}. If another kext in this image provides it, add that kext's file too.") from exc
-            for i, e in enumerate(nkl.verify_manifest(more)["entries"]):
+            more_manifest = nkl.verify_manifest(more)
+            for i, e in enumerate(more_manifest["entries"]):
                 at = nkl.MANIFEST_SIZE + i * nkl.ENTRY_SIZE
                 table[e["name"]] = more[at:at + nkl.ENTRY_SIZE]
-            first = min(e["text_rx"][0] or e["data_const_ro"][0] or e["data_rw"][0] for e in nkl.verify_manifest(more)["entries"])
+                deps_by_name[e["name"]] = list(e.get("depends", ()))
+            first = min(e["text_rx"][0] or e["data_const_ro"][0] or e["data_rw"][0] for e in more_manifest["entries"])
             blob += bytes(first - base - len(blob)) + more[first - int(info["region_vmaddr"], 16):]
         if len(table) > nkl.NAMI_KEXT_MAX_BUNDLED:
             raise InstallerError(f"An image can hold at most {nkl.NAMI_KEXT_MAX_BUNDLED} kexts.")
-        entries = b"".join(table[n] for n in sorted(table))
-        head, crc = nkl.pack_manifest(self.manifest["kpi_abi_version"], base, len(blob), entries)
+        ordered = sorted(table)
+        idx_map = {n: idx for idx, n in enumerate(ordered)}
+        entries = b"".join(table[n] for n in ordered)
+        dep_masks = None
+        if self.build_policy >= 1 or self.manifest.get("has_deps"):
+            dep_masks = []
+            for n in ordered:
+                m = 0
+                for d in deps_by_name.get(n, ()):
+                    if d != n and d in idx_map:
+                        m |= 1 << idx_map[d]
+                dep_masks.append(m)
+        head, crc = nkl.pack_manifest(self.manifest["kpi_abi_version"], base, len(blob), entries, dep_masks=dep_masks)
         blob[:PAGE] = head.ljust(PAGE, b"\0")
         nkl.verify_manifest(bytes(blob), base)
         return bytes(blob), {**info, "region_vmaddr": hex(base), "region_vmsize": hex(len(blob)), "manifest_crc32": hex(crc),

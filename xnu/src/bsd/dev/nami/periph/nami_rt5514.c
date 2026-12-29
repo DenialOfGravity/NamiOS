@@ -8,13 +8,14 @@
  * declares an enabled "realtek,rt5514" node.
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
-#include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <pexpert/arm64/nami_board.h>
 #include <sys/systm.h>
 #include "nami_audio.h"
 #include "nami_bus.h"
 #include "nami_fdt.h"
+#include "nami_iface.h"
+#include "nami_kpi.h"
 #include "nami_startup.h"
 
 #define RT_SAY(...)             printf("NAMI RT5514: " __VA_ARGS__)
@@ -51,7 +52,7 @@ static uint32_t rt_ldo_sid, rt_ldo_periph;
 static void
 rt_sleep_ms(uint32_t ms)
 {
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 static bool
@@ -352,10 +353,12 @@ nami_rt5514_startup(void)
 	}
 	if (!board_wants && !fdt_present) {
 		RT_SAY("not configured on this board; skipping\n");
+		nami_iface_decline("nami_mic_codec_ops", "chip-absent");
 		return;
 	}
 	if (rt_i2c_addr == 0) {
 		RT_SAY("missing I2C address; skipping\n");
+		nami_iface_decline("nami_mic_codec_ops", "no-i2c-addr");
 		return;
 	}
 	nami_audio_register_mic_codec(&nami_rt5514_ops);

@@ -9,6 +9,7 @@
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_startup.h"
+#include "nami_iface.h"
 #include "nami_kext.h"
 
 extern const struct nami_startup_entry nami_startup_start[]
@@ -173,6 +174,7 @@ nami_startup_run(void)
 		e->fn();
 	}
 	printf("NAMI STARTUP: done (%zu entries)\n", n);
+	nami_iface_log_summary();
 }
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

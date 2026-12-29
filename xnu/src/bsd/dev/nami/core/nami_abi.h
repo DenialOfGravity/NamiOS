@@ -34,6 +34,18 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nami_iface.h"
+
+#if defined(KERNEL) && !defined(NAMI_KEXT_BUILD)
+#define _NAMI_ABI_RECORD_OK(tag, ops_ptr) \
+	nami_iface_record_ok((tag), (ops_ptr), __builtin_return_address(0))
+#define _NAMI_ABI_RECORD_REJECT(tag, ops_ptr, reason, gv, wv, gs, ws) \
+	nami_iface_record_reject((tag), (ops_ptr), __builtin_return_address(0), \
+	    (reason), (uint32_t)(gv), (uint32_t)(wv), (uint32_t)(gs), (uint32_t)(ws))
+#else
+#define _NAMI_ABI_RECORD_OK(tag, ops_ptr)                             ((void)0)
+#define _NAMI_ABI_RECORD_REJECT(tag, ops_ptr, reason, gv, wv, gs, ws) ((void)0)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -171,13 +183,21 @@ nami_abi_adopt(const void *src, uint32_t want_ver,
 		if (_nami_abi_got == NULL) { \
 			if ((ops) == NULL) { \
 				NAMI_ABI_REJECT_NULL_LOG(tag); \
+				_NAMI_ABI_RECORD_REJECT((tag), NULL, "null", 0u, (expected_ver), 0u, sizeof(*(ops))); \
 			} else if (nami_abi_valid((ops), (ops)->abi_version, (ops)->struct_size, (uint32_t)(expected_ver), \
 			    (uint32_t)sizeof(*(ops)), (uint32_t)__alignof__(*(ops)))) { \
 				NAMI_ABI_REJECT_FULL_LOG(tag); \
+				_NAMI_ABI_RECORD_REJECT((tag), (ops), "slots-full", (ops)->abi_version, (expected_ver), \
+				    (ops)->struct_size, sizeof(*(ops))); \
 			} else { \
 				NAMI_ABI_REJECT_LOG((tag), (ops)->abi_version, (expected_ver), \
 				    (ops)->struct_size, sizeof(*(ops))); \
+				_NAMI_ABI_RECORD_REJECT((tag), (ops), \
+				    ((ops)->abi_version != (uint32_t)(expected_ver)) ? "abi-version" : "struct-size", \
+				    (ops)->abi_version, (expected_ver), (ops)->struct_size, sizeof(*(ops))); \
 			} \
+		} else { \
+			_NAMI_ABI_RECORD_OK((tag), (ops)); \
 		} \
 		_nami_abi_got; \
 	})

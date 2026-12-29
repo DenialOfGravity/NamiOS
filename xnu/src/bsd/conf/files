@@ -116,6 +116,7 @@ bsd/dev/nami/core/nami_cpu_topo.c	standard
 bsd/dev/nami/qcom/nami_qcom_fdt.c	optional config_nami_drivers
 bsd/dev/nami/core/nami_startup.c		standard
 bsd/dev/nami/core/nami_kext.c			standard
+bsd/dev/nami/core/nami_iface.c			standard
 bsd/dev/nami/core/nami_profile.c		standard
 bsd/dev/nami/core/nami_query.c		standard
 bsd/dev/nami/core/nami_dhcp.c		standard

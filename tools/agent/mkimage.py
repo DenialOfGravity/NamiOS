@@ -430,15 +430,24 @@ def _load_dir_kext_manifest(dir_path):
     }
 
 
-def collect_and_verify_kexts(kexts_env, image_name=None):
-    """Expand `MKIMAGE_KEXTS`, verify every packed `.kext` SHA-256 against its manifest, and build KEXTS-MANIFEST data.
+def collect_and_verify_kexts(kexts_env, image_name=None, kernel_uuid=None, mp_dir=None, build_policy=0):
+    """Expand `MKIMAGE_KEXTS`, verify every packed `.kext` SHA-256 and SYS-61 build stamp, and build KEXTS-MANIFEST data.
 
     Returns `(mp_kext_args, image_manifest, readme_note)`. Raises `ValueError` on missing entries,
-    unlisted `.kext` files when a manifest is present, or any SHA-256 mismatch.
+    unlisted `.kext` files when a manifest is present, SHA-256 mismatch, or build-bound kernel UUID mismatch.
     """
     kitems = [x.strip() for x in re.split(r'[:,]', kexts_env) if x.strip()]
     if not kitems:
         return [], None, ''
+
+    nkl = None
+    if mp_dir and os.path.isfile(os.path.join(mp_dir, 'nami-kext-link.py')):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('nami_kext_link_mkimage', os.path.join(mp_dir, 'nami-kext-link.py'))
+        if spec and spec.loader:
+            nkl = importlib.util.module_from_spec(spec)
+            sys.modules['nami_kext_link_mkimage'] = nkl
+            spec.loader.exec_module(nkl)
 
     mp_kext_args = []
     packed_files = []
@@ -459,6 +468,7 @@ def collect_and_verify_kexts(kexts_env, image_name=None):
     manifest_cache = {}
     records = []
     devices = set()
+    want_uuid = kernel_uuid.upper() if isinstance(kernel_uuid, str) and kernel_uuid else None
     for kfile in packed_files:
         parent = os.path.dirname(os.path.abspath(kfile))
         if parent not in manifest_cache:
@@ -466,6 +476,26 @@ def collect_and_verify_kexts(kexts_env, image_name=None):
         mdata = manifest_cache[parent]
         actual_sha = sha256(kfile)
         fname = os.path.basename(kfile)
+        bin_meta = None
+        if nkl is not None:
+            try:
+                bin_meta = nkl.read_kext_meta(kfile)
+            except nkl.KextLinkError as exc:
+                raise ValueError(f'MKIMAGE_KEXTS {kfile}: {exc}') from exc
+            kcls = bin_meta['class']
+            kuuid = bin_meta['kernel_uuid']
+            if kcls == 'build-bound' and want_uuid and kuuid != want_uuid:
+                raise ValueError(
+                    f"MKIMAGE_KEXTS {kfile}: build-bound kext '{bin_meta['name']}@{bin_meta['version']}' "
+                    f"was built for kernel UUID {kuuid}, but target kernel has UUID {want_uuid}; "
+                    "rebuild or download the matching kext pack for this kernel"
+                )
+            if kcls == 'unstamped' and build_policy >= 1:
+                raise ValueError(
+                    f"MKIMAGE_KEXTS {kfile}: kext '{bin_meta['name']}@{bin_meta['version']}' was built "
+                    f"before SYS-61 (missing class/build stamp) and cannot link onto this kernel "
+                    f"(UUID {want_uuid or 'unknown'}); rebuild or download the matching kext pack"
+                )
         if mdata is not None:
             ent = mdata['by_filename'].get(fname)
             if ent is None:
@@ -480,9 +510,17 @@ def collect_and_verify_kexts(kexts_env, image_name=None):
                 )
             if isinstance(mdata.get('device'), str) and mdata['device']:
                 devices.add(mdata['device'])
+            ent_cls = ent.get('class') or (bin_meta['class'] if bin_meta else None)
+            ent_kuuid = ent.get('kernel_uuid') if 'kernel_uuid' in ent else (bin_meta['kernel_uuid'] if bin_meta else None)
+            if ent_cls == 'build-bound' and want_uuid and ent_kuuid and ent_kuuid.upper() != want_uuid:
+                raise ValueError(
+                    f"MKIMAGE_KEXTS {kfile}: manifest records kernel UUID {ent_kuuid} != target kernel UUID {want_uuid}"
+                )
             records.append({
                 'name': ent['name'],
                 'filename': fname,
+                'class': ent_cls,
+                'kernel_uuid': ent_kuuid,
                 'sha256': actual_sha,
                 'git_sha': ent.get('git_sha'),
                 'dirty': bool(ent['dirty']),
@@ -490,8 +528,10 @@ def collect_and_verify_kexts(kexts_env, image_name=None):
             })
         else:
             records.append({
-                'name': os.path.splitext(fname)[0],
+                'name': bin_meta['name'] if bin_meta else os.path.splitext(fname)[0],
                 'filename': fname,
+                'class': bin_meta['class'] if bin_meta else None,
+                'kernel_uuid': bin_meta['kernel_uuid'] if bin_meta else None,
                 'sha256': actual_sha,
                 'git_sha': None,
                 'dirty': True,
@@ -505,6 +545,7 @@ def collect_and_verify_kexts(kexts_env, image_name=None):
         'schema_version': 1,
         'image': image_name,
         'device': next(iter(devices)) if len(devices) == 1 else None,
+        'kernel_uuid': want_uuid,
         'kext_count': len(records),
         'dirty': bool(dirty_names),
         'git_shas': unique_shas,
@@ -753,8 +794,23 @@ def main():
         kext_manifest = None
         kexts_env = os.environ.get('MKIMAGE_KEXTS', '').strip()
         if kexts_env:
+            kern_uuid = None
+            kern_bpol = 0
+            nkl_path = os.path.join(mp_dir, 'nami-kext-link.py')
+            if os.path.isfile(nkl_path):
+                import importlib.util
+                spec = importlib.util.spec_from_file_location('nami_kext_link_mkimage', nkl_path)
+                if spec and spec.loader:
+                    nkl_m = importlib.util.module_from_spec(spec)
+                    sys.modules['nami_kext_link_mkimage'] = nkl_m
+                    spec.loader.exec_module(nkl_m)
+                    ksyms_k, _ = nkl_m.extract_kernel_symbols(kern)
+                    kern_uuid = ksyms_k.kernel_uuid
+                    kern_bpol = ksyms_k.build_policy
             try:
-                mp_kext_args, kext_manifest, kext_note = collect_and_verify_kexts(kexts_env, image_name=name)
+                mp_kext_args, kext_manifest, kext_note = collect_and_verify_kexts(
+                    kexts_env, image_name=name, kernel_uuid=kern_uuid, mp_dir=mp_dir, build_policy=kern_bpol
+                )
             except ValueError as e:
                 die(str(e))
             mp_cmd += mp_kext_args

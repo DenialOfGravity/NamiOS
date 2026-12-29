@@ -11,7 +11,12 @@
 #define _NAMI_STARTUP_H_
 
 #include <stdint.h>
+#if defined(KERNEL) && defined(XNU_KERNEL_PRIVATE)
 #include <libkern/section_keywords.h>
+#define __NAMI_STARTUP_PLACE_IN_SECTION(segsect) __PLACE_IN_SECTION(segsect)
+#else
+#define __NAMI_STARTUP_PLACE_IN_SECTION(segsect) __attribute__((used, section(segsect)))
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,7 +45,7 @@ _Static_assert(sizeof(struct nami_startup_entry) == 32, "nami_startup_entry must
 
 #define NAMI_STARTUP_ENTRY(rank_v, name_v, fn_v) \
 	static const struct nami_startup_entry \
-	__PLACE_IN_SECTION(NAMI_STARTUP_SEGMENT "," NAMI_STARTUP_SECTION) \
+	__NAMI_STARTUP_PLACE_IN_SECTION(NAMI_STARTUP_SEGMENT "," NAMI_STARTUP_SECTION) \
 	__attribute__((aligned(32))) \
 	__nami_startup_entry_ ## fn_v = { \
 		.rank     = (rank_v), \
@@ -80,7 +85,7 @@ _Static_assert(sizeof(struct nami_rootdev_entry) == 32, "nami_rootdev_entry must
 
 #define NAMI_ROOTDEV_ENTRY(name_v, fn_v) \
 	static const struct nami_rootdev_entry \
-	__PLACE_IN_SECTION(NAMI_ROOTDEV_SEGMENT "," NAMI_ROOTDEV_SECTION) \
+	__NAMI_STARTUP_PLACE_IN_SECTION(NAMI_ROOTDEV_SEGMENT "," NAMI_ROOTDEV_SECTION) \
 	__attribute__((aligned(32))) \
 	__nami_rootdev_entry_ ## fn_v = { \
 		.name = (name_v), \
@@ -108,7 +113,7 @@ _Static_assert(sizeof(struct nami_iokit_pub_entry) == 32, "nami_iokit_pub_entry 
 
 #define NAMI_IOKIT_PUBLISH_ENTRY(name_v, fn_v) \
 	static const struct nami_iokit_pub_entry \
-	__PLACE_IN_SECTION(NAMI_IOKIT_PUB_SEGMENT "," NAMI_IOKIT_PUB_SECTION) \
+	__NAMI_STARTUP_PLACE_IN_SECTION(NAMI_IOKIT_PUB_SEGMENT "," NAMI_IOKIT_PUB_SECTION) \
 	__attribute__((aligned(32))) \
 	__nami_iokit_pub_entry_ ## fn_v = { \
 		.name    = (name_v), \

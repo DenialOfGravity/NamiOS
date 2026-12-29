@@ -5052,6 +5052,7 @@ sweet_venus_init(void)
 		sv_kernel_on = 0;       /* SYS-60: no backend: codecs stay in software */
 		SV_SAY("not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
 		    nami_board_soc(), nami_fdt_compatible());
+		nami_iface_decline("nami_video_ops", "chip-absent");
 		return;
 	}
 	(void)nami_video_register_ops(&sv_video_ops, NULL);

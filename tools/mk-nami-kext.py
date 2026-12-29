@@ -20,10 +20,12 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
+VALID_KEXT_CLASSES = ("portable", "build-bound")
 
 
 def _load_module(name: str, path: Path):
@@ -90,32 +92,68 @@ def include_flags_for_tree(
     xnu_sdk: Path | None,
     in_tree: bool = False,
     xnu_build_dir: Path | None = None,
+    *,
+    kext_class: str = "portable",
+    portable_pexpert_dir: Path | None = None,
 ) -> list[str]:
     """Build compiler -I flags targeting public Kernel.framework + nami/core (or in-tree EXPORT_HDRS)."""
     flags: list[str] = []
+    use_private = kext_class == "build-bound"
+
     # Standalone exported nami-kext-sdk layout
     if is_nami_kext_sdk(xnu_sdk):
         inc_base = xnu_sdk / "include"
         if not (inc_base / "Kernel.framework").is_dir():
             raise FileNotFoundError(f"{xnu_sdk} has no XNU headers (exported before SYS-48): use a newer nami-kext-sdk")
-        for sub in (
-            "nami/core",
-            "nami/iokit",
-            "nami/qcom",
-            "nami/periph",
-            "pexpert",
-            "Kernel.framework/PrivateHeaders",
-            "Kernel.framework/Headers",
-            "usr/local/include",
-            "usr/include",
-            "EXTERNAL_HEADERS",
-        ):
+        subs = (
+            (
+                "nami/core",
+                "nami/iokit",
+                "nami/qcom",
+                "nami/periph",
+                "pexpert",
+                "Kernel.framework/PrivateHeaders",
+                "Kernel.framework/Headers",
+                "usr/local/include",
+                "usr/include",
+                "EXTERNAL_HEADERS",
+            )
+            if use_private
+            else (
+                "nami/core",
+                "nami/qcom",
+                "pexpert",
+                "Kernel.framework/Headers",
+                "EXTERNAL_HEADERS",
+            )
+        )
+        for sub in subs:
             p = inc_base / sub
             if p.is_dir():
                 flags += ["-I", str(p)]
         return flags
 
     xnu_src = repo_root / "xnu" / "src"
+    if not use_private:
+        # Portable class: NamiOS core/ headers + public Kernel.framework/Headers + board schema only.
+        for p in (
+            xnu_src / "bsd" / "dev" / "nami" / "core",
+            portable_pexpert_dir,
+        ):
+            if p is not None and p.is_dir():
+                flags += ["-I", str(p)]
+        if xnu_sdk is not None and xnu_sdk.is_dir():
+            pub_hdrs = xnu_sdk / "System" / "Library" / "Frameworks" / "Kernel.framework" / "Headers"
+            if pub_hdrs.is_dir():
+                flags += ["-I", str(pub_hdrs)]
+        for p in (
+            xnu_src / "EXTERNAL_HEADERS",
+            repo_root / "tools" / "kext-sdk",
+        ):
+            if p.is_dir():
+                flags += ["-I", str(p)]
+        return flags
+
     for p in (
         xnu_src / "bsd" / "dev" / "nami" / "core",
         xnu_src / "bsd" / "dev" / "nami" / "qcom",
@@ -223,7 +261,7 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     nami_headers = _copy_headers(xnu_src / "bsd" / "dev" / "nami" / "core", inc / "nami" / "core", recurse=False)
     qcom_src = xnu_src / "bsd" / "dev" / "nami" / "qcom"
     qcom_dst = inc / "nami" / "qcom"
-    for qh in (
+    qcom_export_headers = [
         "nami_qcom_soc.h",
         "nami_qcom_scm.h",
         "nami_spmi.h",
@@ -231,7 +269,11 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
         "nami_geni.h",
         "nami_bb.h",
         "nami_ssr.h",
-    ):
+    ]
+    for h in sorted(qcom_src.glob("*_profile.h")):
+        if h.name not in qcom_export_headers:
+            qcom_export_headers.append(h.name)
+    for qh in qcom_export_headers:
         src_h = qcom_src / qh
         if src_h.is_file():
             nami_headers += _copy_header_file(src_h, qcom_dst / qh, rules)
@@ -258,8 +300,8 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     shutil.copyfile(sdk_files / "TargetConditionals.h", inc / "EXTERNAL_HEADERS" / "TargetConditionals.h")
     nami_headers += 1
 
-    # Export KPI allowlist (open-source Apple APSL config/*.exports symbol list)
-    exports = nkl.dump_kpi_export_list(xnu_src / "config")
+    # Export closed portable KPI allowlist (public Apple exports + tools/nami-core.exports)
+    exports = nkl.dump_kpi_export_list(xnu_src / "config", portable=True)
     (dest_dir / "kpi-exports.txt").write_text("\n".join(exports) + "\n", encoding="utf-8")
 
     # Host kext tools, so that kexts can be built, checked, and versioned with the SDK alone
@@ -277,6 +319,7 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     manifest = {
         "schema_version": 1,
         "kpi_abi_version": nkl.read_header_kpi_abi_version(repo_root),
+        "default_class": "portable",
         "headers": nami_headers + xnu_headers,
         "xnu_headers": xnu_headers,
         "kpi_exports": len(exports),
@@ -371,6 +414,17 @@ def load_kext_toml(
     if is_nami_kext_sdk(effective_sdk):
         in_tree_flag = False
 
+    raw_class = kd.get("class")
+    if raw_class is None:
+        kext_class = "portable"
+    else:
+        if not isinstance(raw_class, str) or raw_class not in VALID_KEXT_CLASSES:
+            raise RuntimeError(
+                f"{mf}: kext '{name}' has invalid 'class': {raw_class!r} "
+                f"(expected one of {', '.join(VALID_KEXT_CLASSES)})"
+            )
+        kext_class = raw_class
+
     is_platform = bool(kd.get("platform", False))
     raw_plat_abi = kd.get("platform_abi_version")
     plat_abi: int | None = None
@@ -387,6 +441,7 @@ def load_kext_toml(
         "name": name,
         "version": version,
         "kpi_abi_version": int(raw_abi),
+        "class": kext_class,
         "sources": sources,
         "include_dirs": include_dirs,
         "extra_cflags": list(extra_cflags),
@@ -397,6 +452,14 @@ def load_kext_toml(
     }
 
 
+def _parse_uuid_bytes(raw_uuid: str) -> tuple[str, bytes]:
+    try:
+        u = uuid.UUID(raw_uuid.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid kernel UUID {raw_uuid!r}: {exc}") from exc
+    return str(u).upper(), u.bytes
+
+
 def compile_kext(
     sources: list[Path],
     output: Path,
@@ -404,10 +467,12 @@ def compile_kext(
     sdk_dir: Path | None = None,
     xnu_build_dir: Path | None = None,
     kernel_path: Path | None = None,
+    kernel_uuid: str | None = None,
     exports_dir: Path | None = None,
     dep_kexts: list[Path] | None = None,
     bundle_meta: tuple[str, str] | None = None,
     platform: bool = False,
+    kext_class: str | None = None,
     include_dirs: list[Path] | None = None,
     defines: list[str] | None = None,
     extra_cflags: list[str] | None = None,
@@ -423,22 +488,47 @@ def compile_kext(
         sdk_dir = default_xnu_sdk()
     if exports_dir is None and is_nami_kext_sdk(sdk_dir):
         exports_dir = sdk_dir / "kpi-exports.txt"
-    if in_tree and xnu_build_dir is None:
+
+    if kext_class is None:
+        kext_class = "build-bound" if in_tree else "portable"
+    if kext_class not in VALID_KEXT_CLASSES:
+        raise ValueError(f"invalid kext class {kext_class!r} (expected one of {', '.join(VALID_KEXT_CLASSES)})")
+    use_private = kext_class == "build-bound"
+    use_in_tree_hdrs = use_private and in_tree
+
+    if use_in_tree_hdrs and xnu_build_dir is None:
         xnu_build_dir = default_xnu_build_dir()
 
+    resolved_uuid_str: str | None = None
+    resolved_uuid_bytes: bytes | None = None
+    if use_private:
+        raw_u = kernel_uuid
+        if raw_u is None and kernel_path is not None and kernel_path.is_file():
+            raw_u = nkl.extract_kernel_uuid(kernel_path)
+        if raw_u is None and xnu_build_dir is not None:
+            cand_k = xnu_build_dir / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
+            if cand_k.is_file():
+                raw_u = nkl.extract_kernel_uuid(cand_k)
+        if raw_u is None:
+            raise ValueError(
+                "build-bound kext requires --kernel or --kernel-uuid to stamp the kernel LC_UUID "
+                "(or declare class = \"portable\" if it uses only public XNU + core/ KPIs)"
+            )
+        resolved_uuid_str, resolved_uuid_bytes = _parse_uuid_bytes(raw_u)
+
     base_flags = [
-        # Standalone (!in_tree) kexts target arm64-apple-ios26.0 so xnu-sdk's
+        # Portable (!use_in_tree_hdrs) kexts target arm64-apple-ios26.0 so xnu-sdk's
         # OSMetaClass.h sets APPLE_KEXT_VTABLE_PADDING=0 (matching NamiOS's USR-13
-        # iOS vtable layout, zero _RESERVED* slots). In-tree builds set
+        # iOS vtable layout, zero _RESERVED* slots). Build-bound in-tree builds set
         # XNU_KERNEL_PRIVATE where OSMetaClass.h already forces padding=0.
-        "-target", "arm64-apple-macos26.0" if in_tree else "arm64-apple-ios26.0",
+        "-target", "arm64-apple-macos26.0" if use_in_tree_hdrs else "arm64-apple-ios26.0",
         "-mcpu=generic",
         "-march=armv8.2-a+crypto",
         "-mbranch-protection=none",
         "-UXNU_BUILT_WITH_BTI",
         "-mkernel",
-        "-nostdlibinc" if in_tree else "-nostdinc",
-        "-O2" if in_tree else "-Os",
+        "-nostdlibinc" if use_in_tree_hdrs else "-nostdinc",
+        "-O2" if use_in_tree_hdrs else "-Os",
         "-fno-common",
         "-fno-builtin",
         "-fno-strict-aliasing",
@@ -453,8 +543,6 @@ def compile_kext(
         "-Wno-comment",
         "-Wno-unknown-warning-option",
         "-DKERNEL=1",
-        "-DKERNEL_PRIVATE=1",
-        "-DPRIVATE=1",
         "-DAPPLE=1",
         "-DARM64_BOARD_CONFIG_NAMI=1",
         "-DARM64_BOARD_CONFIG_SWEET=1",
@@ -470,7 +558,12 @@ def compile_kext(
         "-DPAGE_SIZE_FIXED=1",
         "-DDEVELOPMENT=1",
     ]
-    if in_tree:
+    if use_private:
+        base_flags += [
+            "-DKERNEL_PRIVATE=1",
+            "-DPRIVATE=1",
+        ]
+    if use_in_tree_hdrs:
         base_flags += [
             "-D__API__=v4",
             "-DXNU_TARGET_OS_OSX",
@@ -488,9 +581,6 @@ def compile_kext(
             "-D_KERNEL_BUILD",
             "-DKERNEL_BUILD",
         ]
-    inc_flags = include_flags_for_tree(REPO_ROOT, sdk_dir, in_tree=in_tree, xnu_build_dir=xnu_build_dir)
-    for inc in include_dirs or []:
-        inc_flags += ["-I", str(inc)]
     for d in defines or []:
         base_flags += [f"-D{d}"]
     if extra_cflags:
@@ -498,30 +588,75 @@ def compile_kext(
 
     bsd_dev = (
         xnu_build_dir / "build" / "xnu.obj" / "DEVELOPMENT_ARM64_NAMI" / "bsd" / "DEVELOPMENT"
-        if xnu_build_dir is not None
+        if use_in_tree_hdrs and xnu_build_dir is not None
         else None
     )
     iokit_dev = (
         xnu_build_dir / "build" / "xnu.obj" / "DEVELOPMENT_ARM64_NAMI" / "iokit" / "DEVELOPMENT"
-        if xnu_build_dir is not None
+        if use_in_tree_hdrs and xnu_build_dir is not None
         else None
     )
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nami-kext-build-") as td:
         tmp = Path(td)
+        portable_pexpert_dir: Path | None = None
+        if not use_private and not is_nami_kext_sdk(sdk_dir):
+            # Expose only NamiOS's public board schema headers (nami_board*.h) and pure-data
+            # hardware profile schema headers (*_profile.h), never private XNU headers.
+            portable_pexpert_dir = tmp / "pexpert_inc"
+            pexp_src = REPO_ROOT / "xnu" / "src" / "pexpert" / "pexpert" / "arm64"
+            if pexp_src.is_dir():
+                dst_arm64 = portable_pexpert_dir / "pexpert" / "arm64"
+                dst_arm64.mkdir(parents=True, exist_ok=True)
+                for h in sorted(pexp_src.glob("nami_board*.h")):
+                    shutil.copyfile(h, dst_arm64 / h.name)
+            qcom_src = REPO_ROOT / "xnu" / "src" / "bsd" / "dev" / "nami" / "qcom"
+            if qcom_src.is_dir():
+                portable_pexpert_dir.mkdir(parents=True, exist_ok=True)
+                for h in sorted(qcom_src.glob("*_profile.h")):
+                    shutil.copyfile(h, portable_pexpert_dir / h.name)
+
+        inc_flags = include_flags_for_tree(
+            REPO_ROOT,
+            sdk_dir,
+            in_tree=use_in_tree_hdrs,
+            xnu_build_dir=xnu_build_dir,
+            kext_class=kext_class,
+            portable_pexpert_dir=portable_pexpert_dir,
+        )
+        for inc in include_dirs or []:
+            inc_flags += ["-I", str(inc)]
+
         compile_sources = list(sources)
         if bundle_meta is not None:
             bname, bver = bundle_meta
             kv = _load_kext_version()
             kv.parse_semver(bver, context=f"bundle_meta '{bname}'")
+            flag_parts = [
+                "NAMI_KEXT_F_BUILD_BOUND" if use_private else "NAMI_KEXT_F_PORTABLE",
+            ]
+            if platform:
+                flag_parts.append("NAMI_KEXT_F_PLATFORM")
+            meta_lines = [
+                '#include "nami_kext.h"',
+                f'NAMI_KEXT_META_FLAGS("{bname}", "{bver}", {" | ".join(flag_parts)});',
+            ]
+            if use_private and resolved_uuid_bytes is not None:
+                hex_bytes = ", ".join(f"0x{b:02x}u" for b in resolved_uuid_bytes)
+                meta_lines.append(f"NAMI_KEXT_BUILD_ID_UUID({hex_bytes});")
             meta_src = tmp / "__nami_bundle_meta.c"
-            meta_src.write_text(
+            meta_src.write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
+            compile_sources.insert(0, meta_src)
+        elif use_private and resolved_uuid_bytes is not None:
+            hex_bytes = ", ".join(f"0x{b:02x}u" for b in resolved_uuid_bytes)
+            bid_src = tmp / "__nami_bundle_build_id.c"
+            bid_src.write_text(
                 '#include "nami_kext.h"\n'
-                f'NAMI_KEXT_META_FLAGS("{bname}", "{bver}", {"NAMI_KEXT_F_PLATFORM" if platform else "0u"});\n',
+                f"NAMI_KEXT_BUILD_ID_UUID({hex_bytes});\n",
                 encoding="utf-8",
             )
-            compile_sources.insert(0, meta_src)
+            compile_sources.insert(0, bid_src)
 
         def _compile_one(item: tuple[int, Path]) -> Path:
             idx, src = item
@@ -530,7 +665,7 @@ def compile_kext(
             obj = tmp / f"obj_{idx:03d}_{src.stem}.o"
             cmd = [str(clang)] + list(base_flags)
             is_cpp = src.suffix in (".cpp", ".cc", ".cxx", ".mm")
-            if in_tree:
+            if use_in_tree_hdrs:
                 if is_cpp:
                     if iokit_dev is not None and (iokit_dev / "meta_features.h").is_file():
                         cmd += ["-I", str(iokit_dev), "-include", str(iokit_dev / "meta_features.h")]
@@ -581,7 +716,7 @@ def compile_kext(
             dm = nkl.read_kext_meta(dk)
             peer_defined.update(dm["defined_symbols"])
         if check_kpi:
-            allow_fn = nkl.load_kpi_allowlist(exports_dir=exports_dir)
+            allow_fn = nkl.load_kpi_allowlist(exports_dir=exports_dir, portable=(kext_class == "portable"))
             bad = [s for s in meta["undef_symbols"] if s not in peer_defined and not allow_fn(s)]
             if bad:
                 output.unlink(missing_ok=True)
@@ -605,7 +740,10 @@ def main() -> int:
     ap.add_argument("-o", "--output", type=Path, help="output .kext path")
     ap.add_argument("--sdk", type=Path, default=None, help="NamiOS xnu-sdk or nami-kext-sdk path")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS (for --in-tree)")
-    ap.add_argument("--kernel", type=Path, default=None, help="base kernel Mach-O for immediate KPI/ABI check")
+    ap.add_argument("--kernel", type=Path, default=None, help="base kernel Mach-O for immediate KPI/ABI check and LC_UUID stamping")
+    ap.add_argument("--kernel-uuid", default=None, help="explicit kernel LC_UUID to stamp into build-bound kexts")
+    ap.add_argument("--class", dest="kext_class", choices=VALID_KEXT_CLASSES, default=None,
+                    help="kext class: 'portable' (default; public headers + closed KPI) or 'build-bound' (tied to kernel LC_UUID)")
     ap.add_argument("--exports-dir", type=Path, default=None, help="KPI export directory or kpi-exports.txt")
     ap.add_argument("--dep-kext", action="append", type=Path, default=[], help="peer .kext providing inter-kext imports (repeatable)")
     ap.add_argument("--kext-toml", type=Path, default=None, help="build from kext.toml (validates SemVer & KPI ABI, stamps NAMI_KEXT_META)")
@@ -637,6 +775,7 @@ def main() -> int:
         out_path = args.output
         bmeta = None
         platform = False
+        kext_class = args.kext_class
         expected_toml_abi: int | None = None
         expected_plat_abi: int | None = None
 
@@ -649,6 +788,8 @@ def main() -> int:
             extra_cflags = list(tinfo["extra_cflags"]) + extra_cflags
             if tinfo["in_tree"]:
                 in_tree = True
+            if kext_class is None:
+                kext_class = tinfo["class"]
             bmeta = (tinfo["name"], tinfo["version"])
             expected_toml_abi = tinfo["kpi_abi_version"]
             expected_plat_abi = tinfo["platform_abi_version"]
@@ -670,10 +811,12 @@ def main() -> int:
             sdk_dir=args.sdk,
             xnu_build_dir=args.xnu_build_dir,
             kernel_path=args.kernel,
+            kernel_uuid=args.kernel_uuid,
             exports_dir=args.exports_dir,
             dep_kexts=args.dep_kext,
             bundle_meta=bmeta,
             platform=platform,
+            kext_class=kext_class,
             include_dirs=includes,
             defines=args.defines,
             extra_cflags=extra_cflags,

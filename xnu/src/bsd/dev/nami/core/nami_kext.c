@@ -55,12 +55,16 @@ struct nami_kext_state {
 	bool                   accepted;
 	uint32_t               meta_abi_version;
 	uint32_t               code_crc;
+	uint64_t               dep_mask;
 	const char            *reject_reason;
+	const char            *reject_dep;
 };
 
 static bool                    g_kext_inited;
 /* Exported constant read by tools/nami-kext-link.py to verify base kernel KPI ABI. */
 const uint32_t                 nami_kext_kernel_kpi_abi_version = NAMI_KPI_ABI_VERSION;
+/* Exported constant read by tools/nami-kext-link.py to enforce SYS-61 kext class/build stamps. */
+const uint32_t                 nami_kext_kernel_build_policy = 1u;
 static bool                    g_kext_region_valid;
 static uint64_t                g_kext_region_va;
 static uint64_t                g_kext_region_sz;
@@ -94,7 +98,7 @@ nami_kext_crc32_update(uint32_t crc, const uint8_t *buf, size_t len)
 
 static uint32_t
 nami_kext_manifest_crc32(const struct nami_kext_manifest *m,
-    const struct nami_kext_entry *entries, uint32_t count)
+    const struct nami_kext_entry *entries, const uint64_t *dep_masks, uint32_t count)
 {
 	struct nami_kext_manifest copy = *m;
 	copy.manifest_crc32 = 0;
@@ -103,8 +107,54 @@ nami_kext_manifest_crc32(const struct nami_kext_manifest *m,
 	if (count > 0) {
 		crc = nami_kext_crc32_update(crc, (const uint8_t *)entries,
 		    (size_t)count * sizeof(struct nami_kext_entry));
+		if (dep_masks != NULL) {
+			crc = nami_kext_crc32_update(crc, (const uint8_t *)dep_masks,
+			    (size_t)count * sizeof(uint64_t));
+		}
 	}
 	return ~crc;
+}
+
+/*
+ * Check whether boot-arg `namikextrefuse=<Name>[,<Name2>...]` requests refusing
+ * `kext_name` on purpose (for boot dependency refusal verification, SYS-61).
+ */
+static bool
+cmdline_refuses_kext(const char *cmdline, const char *kext_name)
+{
+	if (cmdline == NULL || kext_name == NULL || kext_name[0] == '\0') {
+		return false;
+	}
+	static const char key[] = "namikextrefuse=";
+	const size_t key_len = sizeof(key) - 1u;
+	const size_t name_len = strlen(kext_name);
+	const char *p = cmdline;
+
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		if (strncmp(p, key, key_len) == 0) {
+			const char *v = p + key_len;
+			while (*v != '\0' && *v != ' ' && *v != '\t') {
+				const char *end = v;
+				while (*end != '\0' && *end != ' ' && *end != '\t' && *end != ',') {
+					end++;
+				}
+				if ((size_t)(end - v) == name_len && strncmp(v, kext_name, name_len) == 0) {
+					return true;
+				}
+				v = (*end == ',') ? (end + 1) : end;
+			}
+		}
+		while (*p != '\0' && *p != ' ' && *p != '\t') {
+			p++;
+		}
+	}
+	return false;
 }
 
 /*
@@ -229,10 +279,16 @@ rebuild_summary(void)
 		summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, "@");
 		summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, st->entry.version);
 		if (!st->accepted) {
-			summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, "(rejected:");
-			summary_append(g_kext_summary, sizeof(g_kext_summary), &pos,
-			    st->reject_reason ? st->reject_reason : "invalid");
-			summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, ")");
+			if (st->reject_dep != NULL) {
+				summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, "(skipped:dep:");
+				summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, st->reject_dep);
+				summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, ")");
+			} else {
+				summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, "(rejected:");
+				summary_append(g_kext_summary, sizeof(g_kext_summary), &pos,
+				    st->reject_reason ? st->reject_reason : "invalid");
+				summary_append(g_kext_summary, sizeof(g_kext_summary), &pos, ")");
+			}
 		}
 	}
 }
@@ -298,14 +354,21 @@ nami_kext_early_init(const void *boot_args_ptr)
 		rebuild_summary();
 		return;
 	}
+	if ((m->flags & ~NAMI_KEXT_MANIFEST_F_DEPS) != 0u) {
+		g_manifest_error = "bad-flags";
+		rebuild_summary();
+		return;
+	}
 	if (m->region_vmaddr != manifest_va || m->region_vmsize != range->length) {
 		g_manifest_error = "va-mismatch";
 		rebuild_summary();
 		return;
 	}
 
-	uint64_t manifest_bytes = sizeof(struct nami_kext_manifest) +
-	    (uint64_t)m->count * sizeof(struct nami_kext_entry);
+	bool has_deps = (m->flags & NAMI_KEXT_MANIFEST_F_DEPS) != 0u;
+	uint64_t entries_bytes = (uint64_t)m->count * sizeof(struct nami_kext_entry);
+	uint64_t deps_bytes = has_deps ? ((uint64_t)m->count * sizeof(uint64_t)) : 0ULL;
+	uint64_t manifest_bytes = sizeof(struct nami_kext_manifest) + entries_bytes + deps_bytes;
 	uint64_t manifest_pages = (manifest_bytes + NAMI_KEXT_PAGE_MASK) & ~NAMI_KEXT_PAGE_MASK;
 	if (manifest_pages > range->length) {
 		g_manifest_error = "truncated";
@@ -316,7 +379,10 @@ nami_kext_early_init(const void *boot_args_ptr)
 
 	const struct nami_kext_entry *entries =
 	    (const struct nami_kext_entry *)(uintptr_t)(manifest_va + sizeof(struct nami_kext_manifest));
-	uint32_t want_crc = nami_kext_manifest_crc32(m, entries, m->count);
+	const uint64_t *dep_masks = has_deps ?
+	    (const uint64_t *)(uintptr_t)(manifest_va + sizeof(struct nami_kext_manifest) + entries_bytes) :
+	    NULL;
+	uint32_t want_crc = nami_kext_manifest_crc32(m, entries, dep_masks, m->count);
 	if ((uint64_t)want_crc != m->manifest_crc32) {
 		g_manifest_error = "bad-crc32";
 		rebuild_summary();
@@ -328,6 +394,7 @@ nami_kext_early_init(const void *boot_args_ptr)
 	uint64_t payload_base = manifest_va + manifest_pages;
 	uint64_t payload_size = range->length - manifest_pages;
 	uint32_t kernel_kpi_ver = nami_kpi_abi_version();
+	uint64_t valid_idx_mask = (m->count == 64u) ? ~0ULL : ((1ULL << m->count) - 1ULL);
 
 	g_kext_total = m->count;
 	for (uint32_t i = 0; i < m->count; i++) {
@@ -337,9 +404,21 @@ nami_kext_early_init(const void *boot_args_ptr)
 		sanitize_cstr(st->entry.version, sizeof(st->entry.version), "0");
 		st->accepted = false;
 		st->meta_abi_version = 0;
+		st->dep_mask = dep_masks != NULL ? dep_masks[i] : 0ULL;
 		st->reject_reason = NULL;
+		st->reject_dep = NULL;
 
 		const struct nami_kext_entry *e = &st->entry;
+		if ((st->dep_mask & ~valid_idx_mask) != 0ULL || (st->dep_mask & (1ULL << i)) != 0ULL) {
+			st->reject_reason = "bad-deps";
+			g_kext_rejected++;
+			continue;
+		}
+		if (cmdline_refuses_kext(ba->CommandLine, e->name)) {
+			st->reject_reason = "bootarg-refused";
+			g_kext_rejected++;
+			continue;
+		}
 		if (!seg_valid(&e->text_rx, payload_base, payload_size) ||
 		    !seg_valid(&e->data_const_ro, payload_base, payload_size) ||
 		    !seg_valid(&e->data_rw, payload_base, payload_size)) {
@@ -385,6 +464,33 @@ nami_kext_early_init(const void *boot_args_ptr)
 		st->accepted = true;
 		g_kext_loaded++;
 	}
+
+	/*
+	 * SYS-61 step 4: transitive boot dependency closure. If any kext was refused,
+	 * do not start any kext that depends on it (nor its transitive dependents).
+	 * Runs before FDT resolvers, W^X protection, __init_entry_set, mod_init, and startup.
+	 */
+	bool dep_changed;
+	do {
+		dep_changed = false;
+		for (uint32_t i = 0; i < g_kext_total; i++) {
+			struct nami_kext_state *st = &g_kexts[i];
+			if (!st->accepted || st->dep_mask == 0ULL) {
+				continue;
+			}
+			for (uint32_t j = 0; j < g_kext_total; j++) {
+				if ((st->dep_mask & (1ULL << j)) != 0ULL && !g_kexts[j].accepted) {
+					st->accepted = false;
+					st->reject_reason = "dep-refused";
+					st->reject_dep = g_kexts[j].entry.name;
+					g_kext_loaded--;
+					g_kext_rejected++;
+					dep_changed = true;
+					break;
+				}
+			}
+		}
+	} while (dep_changed);
 
 	rebuild_summary();
 }
@@ -639,6 +745,9 @@ nami_kext_startup_early_boot(void)
 			    (unsigned long long)e->text_rx.vmsize,
 			    (unsigned long long)e->data_const_ro.vmsize,
 			    (unsigned long long)e->data_rw.vmsize);
+		} else if (st->reject_dep != NULL) {
+			printf("NAMI KEXT: skipped %s@%s (dependency %s was refused)\n",
+			    e->name, e->version, st->reject_dep);
 		} else {
 			printf("NAMI KEXT: rejected %s@%s (abi=%u meta_abi=%u want=%u reason=%s)\n",
 			    e->name, e->version, (unsigned)e->kpi_abi_version,
@@ -795,6 +904,24 @@ const char *
 nami_kext_summary_string(void)
 {
 	return g_kext_summary;
+}
+
+const char *
+nami_kext_owner_of_addr(const void *ptr)
+{
+	if (ptr == NULL) {
+		return "unknown";
+	}
+	uint64_t addr = (uint64_t)(uintptr_t)ptr;
+	for (uint32_t i = 0; i < g_kext_total; i++) {
+		const struct nami_kext_entry *e = &g_kexts[i].entry;
+		if ((e->text_rx.vmsize != 0 && addr >= e->text_rx.vmaddr && addr < e->text_rx.vmaddr + e->text_rx.vmsize) ||
+		    (e->data_const_ro.vmsize != 0 && addr >= e->data_const_ro.vmaddr && addr < e->data_const_ro.vmaddr + e->data_const_ro.vmsize) ||
+		    (e->data_rw.vmsize != 0 && addr >= e->data_rw.vmaddr && addr < e->data_rw.vmaddr + e->data_rw.vmsize)) {
+			return e->name;
+		}
+	}
+	return "kernel";
 }
 
 static int

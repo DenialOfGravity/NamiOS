@@ -2104,6 +2104,7 @@ sweet_icp_init(void)
 		strlcpy(icp.status, "state=unsupported_chip", sizeof(icp.status));
 		ICP_SAY("not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
 		    nami_board_soc(), nami_fdt_compatible());
+		nami_iface_decline("nami_camera_isp_ops", "chip-absent");
 		return;
 	}
 	uint64_t gcc_pa = 0, sierra_pa = 0, cpas_pa = 0;
@@ -2111,6 +2112,7 @@ sweet_icp_init(void)
 	    !nami_soc_pa(NAMI_PA_CAM_ICP_SIERRA, &sierra_pa) ||
 	    !nami_soc_pa(NAMI_PA_CAM_ICP_CPAS, &cpas_pa)) {
 		ICP_SAY("missing icp/gcc board address, skipping\n");
+		nami_iface_decline("nami_camera_isp_ops", "chip-absent");
 		return;
 	}
 	(void)nami_camera_register_isp(&sweet_icp_isp_ops, NULL);

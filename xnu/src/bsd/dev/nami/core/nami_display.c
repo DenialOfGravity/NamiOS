@@ -377,6 +377,24 @@ nami_dpu_warm_fb_configure(void *fb_kva, uint64_t fb_pa,
 	NAMI_DISP_UNLOCK();
 }
 
+static void
+nami_display_caps_store(const struct nami_display_caps *caps)
+{
+	struct nami_display_caps snap = *caps;
+	snap.driver_name[NAMI_DISP_NAME_MAX - 1] = '\0';
+	snap.valid = 1;
+	snap.supported_mods |= NAMI_DISP_MOD_LINEAR;
+	snap.enabled_mods = (snap.enabled_mods & snap.supported_mods) | NAMI_DISP_MOD_LINEAR;
+
+	NAMI_DISP_LOCK();
+	if ((snap.supported_mods & NAMI_DISP_MOD_QCOM_UBWC) != 0 &&
+	    NAMI_ATOMIC_LOAD_ACQ(&sweet_ubwc_disp) != 0) {
+		snap.enabled_mods |= NAMI_DISP_MOD_QCOM_UBWC;
+	}
+	nami_disp_caps_cur = snap;
+	NAMI_DISP_UNLOCK();
+}
+
 int
 nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
 {
@@ -395,8 +413,14 @@ nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
 		struct nami_display_caps caps;
 		memset(&caps, 0, sizeof(caps));
 		NAMI_ABI_SET(&caps, NAMI_DISPLAY_CAPS_ABI_VERSION);
-		if (ops->get_caps(ctx, &caps)) {
-			(void)nami_display_caps_register(&caps);
+		if (ops->get_caps(ctx, &caps) &&
+		    nami_abi_valid(&caps, caps.abi_version, caps.struct_size,
+		    NAMI_DISPLAY_CAPS_ABI_VERSION, (uint32_t)sizeof(caps),
+		    (uint32_t)__alignof__(caps))) {
+			nami_display_caps_store(&caps);
+#if defined(KERNEL) && !defined(NAMI_KEXT_BUILD)
+			nami_iface_record_ok("nami_display_caps", ops, __builtin_return_address(0));
+#endif
 		}
 	}
 	return 0;
@@ -639,19 +663,7 @@ nami_display_caps_register(const struct nami_display_caps *caps)
 	if (caps == NULL) {
 		return EINVAL;
 	}
-	struct nami_display_caps snap = *caps;
-	snap.driver_name[NAMI_DISP_NAME_MAX - 1] = '\0';
-	snap.valid = 1;
-	snap.supported_mods |= NAMI_DISP_MOD_LINEAR;
-	snap.enabled_mods = (snap.enabled_mods & snap.supported_mods) | NAMI_DISP_MOD_LINEAR;
-
-	NAMI_DISP_LOCK();
-	if ((snap.supported_mods & NAMI_DISP_MOD_QCOM_UBWC) != 0 &&
-	    NAMI_ATOMIC_LOAD_ACQ(&sweet_ubwc_disp) != 0) {
-		snap.enabled_mods |= NAMI_DISP_MOD_QCOM_UBWC;
-	}
-	nami_disp_caps_cur = snap;
-	NAMI_DISP_UNLOCK();
+	nami_display_caps_store(caps);
 	return 0;
 }
 

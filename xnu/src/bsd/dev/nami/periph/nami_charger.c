@@ -1753,6 +1753,7 @@ static void
 sweet_charger_register_power(void)
 {
 	if (!chg_probe_fdt_once()) {
+		nami_iface_decline("nami_power_supply_ops", "chip-absent");
 		return;
 	}
 	nami_power_supply_register(&sweet_charger_ps_ops);

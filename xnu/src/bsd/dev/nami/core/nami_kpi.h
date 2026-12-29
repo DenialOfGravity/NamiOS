@@ -30,6 +30,7 @@ extern "C" {
 
 struct processor;
 struct PE_Video;
+struct sysctl_req;
 
 /*
  * Version of the NamiOS kernel KPI bridge (SYS-23, bumped to v2 in SYS-56).
@@ -222,13 +223,26 @@ uint64_t       nami_kpi_dma_get_segment(nami_dma_pin_t pin, uint64_t offset,
 void           nami_kpi_dma_unpin(nami_dma_pin_t pin);
 
 /*
- * Boot console geometry & raw hardware clock (not in config/*.exports).
+ * Boot console geometry, raw hardware clock, and public-C sleep/spin helpers
+ * (delay / delay_for_interval are in Unsupported.exports and IOSleep/IODelay
+ * live in C++ IOKit/IOLib.h).
  * nami_kpi_hwclock() is retained because nami_power.c compares sleep wake deadlines
  * directly against raw ml_get_hwclock() ticks; mach_continuous_time() includes
  * rtclock_base_abstime + sleep offset and is not in the same epoch.
  */
 int      nami_kpi_pe_current_console(struct PE_Video *info);
 uint64_t nami_kpi_hwclock(void);
+void     nami_kpi_sleep_ms(uint32_t ms);
+void     nami_kpi_delay_us(uint32_t us);
+
+/* Sysctl read/write helpers with change detection (not in BSDKernel.exports). */
+int nami_kpi_sysctl_io_number(struct sysctl_req *req, long long bigValue,
+        size_t valueSize, void *pValue, int *changed);
+int nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
+        size_t valueSize, int trunc, int *changed);
+
+/* Shared region slide lookup (vm_shared_region_* are private VM KPIs, not exported). */
+kern_return_t nami_kpi_task_shared_region_start(task_t task, uint64_t *start_out);
 
 #ifdef BSD_KERNEL_PRIVATE
 #include <mach/message.h>
@@ -247,12 +261,6 @@ uint64_t nami_kpi_hwclock(void);
 extern kern_return_t kmem_alloc_external(vm_map_t map, vm_offset_t *addrp, vm_size_t size);
 extern void          kmem_free_external(vm_map_t map, vm_offset_t addr, vm_size_t size);
 
-/* Sysctl read/write helpers with change detection (not in BSDKernel.exports). */
-int nami_kpi_sysctl_io_number(struct sysctl_req *req, long long bigValue,
-        size_t valueSize, void *pValue, int *changed);
-int nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
-        size_t valueSize, int trunc, int *changed);
-
 /* Contiguous aligned kernel allocations (kmem_alloc_contig is not exported; needed for SMMU/DMA). */
 kern_return_t nami_kpi_kmem_alloc_contig(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
                   vm_offset_t mask, ppnum_t max_pnum, ppnum_t pnum_mask,
@@ -266,9 +274,6 @@ errno_t nami_kpi_vnode_readdir64(vnode_t vp, struct uio *uio, int flags,
 void    nami_kpi_dlil_post_link_event(ifnet_t ifp, boolean_t up);
 errno_t nami_kpi_proto_plumb(protocol_family_t proto_family, ifnet_t ifp);
 void    nami_kpi_vfs_sync(void);
-
-/* Shared region slide lookup (vm_shared_region_* are private VM KPIs, not exported). */
-kern_return_t nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out);
 
 /* AMFI/Quarantine MACF policy hooks & private proc/task/cs_blob accessors (not in config/*.exports). */
 struct cs_blob;

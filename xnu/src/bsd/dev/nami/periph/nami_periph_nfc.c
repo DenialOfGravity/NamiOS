@@ -143,8 +143,23 @@ nfc_tx_allowed(const uint8_t *tx, unsigned nt)
 
 /* ---- state ---------------------------------------------------------------------------------------------------- */
 
-static LCK_GRP_DECLARE(nfc_lock_group, "sweet-nfc");
-static LCK_MTX_DECLARE(nfc_lock, &nfc_lock_group);
+static lck_grp_t *nfc_lock_group;
+static lck_mtx_t *nfc_lock;
+static lck_mtx_t *gw_lock;
+static lck_mtx_t *p1_lock;
+static lck_mtx_t *rdr_lock;
+
+static void
+nfc_init_locks(void)
+{
+	if (nfc_lock == NULL) {
+		nfc_lock_group = lck_grp_alloc_init("sweet-nfc", LCK_GRP_ATTR_NULL);
+		nfc_lock = lck_mtx_alloc_init(nfc_lock_group, LCK_ATTR_NULL);
+		gw_lock = lck_mtx_alloc_init(nfc_lock_group, LCK_ATTR_NULL);
+		p1_lock = lck_mtx_alloc_init(nfc_lock_group, LCK_ATTR_NULL);
+		rdr_lock = lck_mtx_alloc_init(nfc_lock_group, LCK_ATTR_NULL);
+	}
+}
 static uint32_t nfc_bootarg;
 static char nfc_state[48] = "off";
 static char nfc_ver[160] = "";
@@ -154,15 +169,15 @@ static uint32_t nfc_probes;
 static void
 set_state(const char *s)
 {
-	lck_mtx_lock(&nfc_lock);
+	lck_mtx_lock(nfc_lock);
 	strlcpy(nfc_state, s, sizeof(nfc_state));
-	lck_mtx_unlock(&nfc_lock);
+	lck_mtx_unlock(nfc_lock);
 }
 
 static void
 sleep_ms(uint32_t ms)
 {
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 /* ---- pins: discovered from st,st21nfc FDT node; read only, except VEN via nami_tlmm ---- */
@@ -534,10 +549,10 @@ off:
 		SAY("CORE_RESET_NTF reason=%#x cfg=%#x nci=0x%02x manuf=0x%02x hw=0x%02x fw=0x%08x loader=0x%06x cust=0x%04x "
 		    "init=%s modeon=%u manuf_info(%u)=[%s]\n", ntf[3], ntf[4], ntf[5], ntf[6], n > 8 ? ntf[8] : 0, fw, ld, cust,
 		    init, mode_on, ntf[7], mhex);
-		lck_mtx_lock(&nfc_lock);
+		lck_mtx_lock(nfc_lock);
 		snprintf(nfc_ver, sizeof(nfc_ver), "nci=0x%02x manuf=0x%02x hw=0x%02x fw=0x%08x loader=0x%06x cust=0x%04x init=%s modeon=%u",
 		    ntf[5], ntf[6], n > 8 ? ntf[8] : 0, fw, ld, cust, init, mode_on);
-		lck_mtx_unlock(&nfc_lock);
+		lck_mtx_unlock(nfc_lock);
 	}
 	set_state(why);
 	SAY("probe %u done: %s (packets %u idle %u errors %u, refused writes %u)\n", nfc_probes, why, rx_pkts, rx_idle,
@@ -585,9 +600,9 @@ sysctl_nfc_str SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg2)
 	char b[160];
 
-	lck_mtx_lock(&nfc_lock);
+	lck_mtx_lock(nfc_lock);
 	strlcpy(b, arg1 == (void *)1 ? nfc_ver : nfc_state, sizeof(b));
-	lck_mtx_unlock(&nfc_lock);
+	lck_mtx_unlock(nfc_lock);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
 SYSCTL_PROC(_nami_input, OID_AUTO, nfc_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, (void *)0, 0,
@@ -692,8 +707,7 @@ static const char *const rf_names[RF_N] = {
 };
 enum { V_FWD, V_LOCAL, V_REJ };
 
-static LCK_MTX_DECLARE(gw_lock, &nfc_lock_group);
-static LCK_MTX_DECLARE(p1_lock, &nfc_lock_group);
+/* gw_lock & p1_lock allocated in nfc_init_locks() */
 static kern_ctl_ref gw_ctl;
 static uint32_t nfc_p1, nfc_gw_mode;
 static uint32_t nfc_id_bits = 4,   /* 1154: persona by default (was 1) */ nfc_id_info = 0x4202016au;   /* 1125: hw 0x42 = PN80V (was 0x51) */
@@ -1266,15 +1280,15 @@ ntf_fire(__unused thread_call_param_t p0, thread_call_param_t p1)
 	uint64_t t = ntf_now_us(), t0;
 	bool crc;
 
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	n = ntf_qn;
 	if (n == 0 || (uint32_t)(uintptr_t)p1 != ntf_q_gen) {     /* stale call: a newer NTF is queued or none */
-		lck_mtx_unlock(&gw_lock);
+		lck_mtx_unlock(gw_lock);
 		return;
 	}
 	if (!gw.connected || gw.unit != ntf_q_unit) {
 		ntf_qn = 0;
-		lck_mtx_unlock(&gw_lock);
+		lck_mtx_unlock(gw_lock);
 		return;
 	}
 	memcpy(b, ntf_q, n);
@@ -1288,7 +1302,7 @@ ntf_fire(__unused thread_call_param_t p0, thread_call_param_t p1)
 	unit = gw.unit;
 	t0 = ntf_q_t0;
 	ntf_qn = 0;
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	if (gw_ctl != NULL && ctl_enqueuedata(gw_ctl, unit, b, n + (crc ? 2 : 0), 0) == 0) {
 		gw_up_pkts++;
 		SAY("nfc-hci: persona: 1140: HCI <persona deferred %u [%02x %02x %02x %02x%s]%s sent t=%llu us (+%llu us after the RSP, delay %u ms)\n",
@@ -2435,9 +2449,9 @@ gw_up(const uint8_t *b, unsigned n)
 {
 	uint32_t unit;
 
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	unit = gw.connected ? gw.unit : 0;
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	if (unit == 0 || gw_ctl == NULL || n == 0) {
 		return;
 	}
@@ -2644,7 +2658,7 @@ gw_session_stop(const char *why)
  * NFC-A poll activation loses the NCI 2.0 HR length + HR bytes at the end of its tech-specific parameters.
  * Klog: "SWEET NFC: rdr:" (bounded: 800 lines, then every 100th). Stats: kern.sweet_nfc_rdr.
  */
-static LCK_MTX_DECLARE(rdr_lock, &nfc_lock_group);
+/* rdr_lock allocated in nfc_init_locks() */
 static uint32_t nfc_reader = 1;         /* 1155: on by default (sweetnfc=0 or this = 0 turns it off). kern.sweet_nfc_reader: 1 on, 2 MODE_SET ON only if needed, 4 NCI segments */
 static volatile bool rdr_on;            /* chip up and initialised by the reader (rdr_lock) */
 static volatile bool rdr_own;           /* the reader holds nfc_busy (rdr_lock) */
@@ -2846,7 +2860,7 @@ rdr_send_up(const uint8_t *p, unsigned n, int crc, const char *note)
 	if (n < 3 || n > 3 + 255) {
 		return;
 	}
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	unit = gw.connected ? gw.unit : 0;
 	c = crc < 0 ? rdr_crc_now() : crc != 0;
 	if (p[0] == 0x61 && p[1] == 0x05) {
@@ -2854,7 +2868,7 @@ rdr_send_up(const uint8_t *p, unsigned n, int crc, const char *note)
 	} else if ((p[0] == 0x61 || p[0] == 0x41) && p[1] == 0x06) {
 		gw.rf_active = false;
 	}
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	memcpy(rdr_upb, p, n);
 	if (c) {
 		uint16_t v = nci_crc16(p, n);
@@ -3039,10 +3053,10 @@ rdr_map_build(uint8_t *o)
 	unsigned hn, at = 4, k = 0, j = 0;
 	const char *src = "host";
 
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	hn = rdr_map_n;
 	memcpy(h, rdr_map, hn);
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	o[0] = 0x21;
 	o[1] = 0x00;
 	for (unsigned i = 0; hn >= 4 && i < h[3] && 4u + 3u * i + 2u < hn; i++) {
@@ -3276,15 +3290,15 @@ rdr_down(const char *why)
 	if (!rdr_on && !rdr_own && !rdr_thr_alive) {
 		return;
 	}
-	lck_mtx_lock(&rdr_lock);
+	lck_mtx_lock(rdr_lock);
 	was = rdr_down_locked();
-	lck_mtx_unlock(&rdr_lock);
+	lck_mtx_unlock(rdr_lock);
 	for (unsigned i = 0; rdr_thr_alive && i < 500; i++) {
 		sleep_ms(1);
 	}
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	gw.rf_active = false;
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	SAY("rdr: powered down (%s): VEN low%s%s\n", why, was ? "" : " (chip was not up)",
 	    rdr_thr_alive ? ", reader thread still running" : "");
 }
@@ -3297,25 +3311,25 @@ rdr_thread(__unused void *arg, __unused wait_result_t wr)
 
 	for (;;) {
 		if (!rdr_thr_run) {
-			lck_mtx_lock(&rdr_lock);
+			lck_mtx_lock(rdr_lock);
 			if (!rdr_thr_run) {
 				rdr_thr_alive = false;
-				lck_mtx_unlock(&rdr_lock);
+				lck_mtx_unlock(rdr_lock);
 				break;
 			}
-			lck_mtx_unlock(&rdr_lock);
+			lck_mtx_unlock(rdr_lock);
 		}
 		if (!rdr_on || !pin_in(P_IRQ)) {
 			sleep_ms(2);
 			continue;
 		}
 		idle = true;
-		lck_mtx_lock(&rdr_lock);
+		lck_mtx_lock(rdr_lock);
 		if (rdr_on && rdr_thr_run && nfc_read_pkt(rdr_pkt, &n, 0) == 0) {
 			rdr_chip_in(rdr_pkt, n);
 			idle = false;
 		}
-		lck_mtx_unlock(&rdr_lock);
+		lck_mtx_unlock(rdr_lock);
 		if (idle) {
 			sleep_ms(2);
 		}
@@ -3443,12 +3457,12 @@ rdr_run_jobs(void)
 	if (rdr_qn == 0) {
 		return;
 	}
-	lck_mtx_lock(&rdr_lock);
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(rdr_lock);
+	lck_mtx_lock(gw_lock);
 	qn = rdr_qn;
 	memcpy(rdr_run_q, rdr_q, qn * sizeof(rdr_q[0]));
 	rdr_qn = 0;
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	for (unsigned i = 0; i < qn && !down; i++) {
 		struct rdr_job *j = &rdr_run_q[i];
 
@@ -3525,7 +3539,7 @@ rdr_run_jobs(void)
 			break;
 		}
 	}
-	lck_mtx_unlock(&rdr_lock);
+	lck_mtx_unlock(rdr_lock);
 	if (down) {
 		rdr_down(down_why);
 	}
@@ -3577,7 +3591,7 @@ static void
 gw_dereg_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	sleep_ms(20);
-	lck_mtx_lock(&p1_lock);
+	lck_mtx_lock(p1_lock);
 	if (gw_dereg_pending && nfc_p1 == 0 && gw_ctl != NULL && !gw.connected) {
 		errno_t e = ctl_deregister(gw_ctl);
 
@@ -3587,7 +3601,7 @@ gw_dereg_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 		SAY("kernel control com.apple.uart.stockholm deregistered after the client closed -> %d\n", e);
 	}
-	lck_mtx_unlock(&p1_lock);
+	lck_mtx_unlock(p1_lock);
 	(void)thread_terminate(current_thread());
 	thread_block(THREAD_CONTINUE_NULL);
 }
@@ -3603,9 +3617,9 @@ gw_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **uniti
 		SAY("com.apple.uart.stockholm: connect by %s (pid %d) refused: P1 withdrawn\n", who, proc_selfpid());
 		return ECONNREFUSED;
 	}
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	if (gw.connected) {
-		lck_mtx_unlock(&gw_lock);
+		lck_mtx_unlock(gw_lock);
 		SAY("com.apple.uart.stockholm: second connect by %s (pid %d) refused (EBUSY), %s holds it\n", who,
 		    proc_selfpid(), gw.who);
 		return EBUSY;
@@ -3630,7 +3644,7 @@ gw_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **uniti
 	persona_ri = -1;                /* 1134 */
 	persona_ri_n = ri_said = 0;
 	swp_have = 0;
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	SAY("com.apple.uart.stockholm: OPEN by %s (pid %d), unit %u, gateway mode %u\n", who, proc_selfpid(), sac->sc_unit,
 	    nfc_gw_mode);
 	return 0;
@@ -3641,14 +3655,14 @@ gw_ctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unit
 {
 	char who[32];
 
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	if (gw.unit == unit) {
 		gw.connected = false;
 		gw.unit = 0;
 	}
 	ntf_cancel("session close");    /* 1140 */
 	strlcpy(who, gw.who, sizeof(who));
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	SAY("com.apple.uart.stockholm: CLOSE (%s, unit %u): host packets %u (%u bytes), sent up %u (failed %u)\n", who, unit,
 	    gw_host_pkts, gw_host_bytes, gw_up_pkts, gw_up_fail);
 	gw_session_stop("client closed");
@@ -3921,7 +3935,7 @@ gw_ctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, 
 		mbuf_freem(m);
 		return 0;
 	}
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	for (mbuf_t b = m; b != NULL; b = mbuf_next(b)) {
 		const uint8_t *d = mbuf_data(b);
 		size_t len = mbuf_len(b), i = 0;
@@ -3988,7 +4002,7 @@ gw_ctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, 
 	memcpy(copy, out, no);
 	bool mwl = mwlog_pending;                       /* 1141 */
 	mwlog_pending = false;
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	mbuf_freem(m);
 	if (mwl) {
 		mwlog_run();                            /* nfcd's own thread, no lock held (copyin/copyout may fault) */
@@ -4034,7 +4048,7 @@ gw_ctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void 
 	if (data != NULL && len >= 4) {
 		memcpy(&v, data, 4);
 	}
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	switch (o) {
 	case 0x80047301u:
 		gw.crc = v;
@@ -4058,7 +4072,7 @@ gw_ctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void 
 	default:
 		break;
 	}
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	if (gw_opt_said++ < 200) {
 		if (o == 0x80487414u) {
 			SAY("setopt %#x %s (%zu bytes): c_cflag %#llx ispeed %llu ospeed %llu\n", o, opt_name(o), len, cflag, ispeed, ospeed);
@@ -4079,10 +4093,10 @@ gw_ctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void 
 	if (data != NULL && len != NULL) {
 		bzero(data, *len);
 		if (o == 0x40487413u) {                         /* TIOCGETA */
-			lck_mtx_lock(&gw_lock);
+			lck_mtx_lock(gw_lock);
 			size_t k = *len < sizeof(gw.termios) ? *len : sizeof(gw.termios);
 			memcpy(data, gw.termios, k);
-			lck_mtx_unlock(&gw_lock);
+			lck_mtx_unlock(gw_lock);
 			*len = k;
 		} else if (o == 0x4004746au && *len >= 4) {     /* TIOCMGET: CTS asserted */
 			const uint32_t lines = 0x20u;           /* TIOCM_CTS */
@@ -4098,11 +4112,6 @@ gw_ctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void 
 	return 0;
 }
 
-static void
-gw_ctl_rcvd(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, __unused int flags)
-{
-}
-
 static errno_t
 gw_ctl_register(void)
 {
@@ -4112,7 +4121,7 @@ gw_ctl_register(void)
 
 	bzero(&reg, sizeof(reg));
 	strlcpy(reg.ctl_name, "com.apple.uart.stockholm", sizeof(reg.ctl_name));
-	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM | CTL_FLAG_REG_EXTENDED;
+	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
 	reg.ctl_sendsize = 16 * 1024;
 	reg.ctl_recvsize = 16 * 1024;
 	reg.ctl_connect = gw_ctl_connect;
@@ -4120,7 +4129,6 @@ gw_ctl_register(void)
 	reg.ctl_send = gw_ctl_send;
 	reg.ctl_setopt = gw_ctl_setopt;
 	reg.ctl_getopt = gw_ctl_getopt;
-	reg.ctl_rcvd = gw_ctl_rcvd;
 	bzero(gw.termios, sizeof(gw.termios));
 	memcpy(gw.termios + 16, &cflag, 8);
 	memcpy(gw.termios + 56, &speed, 8);
@@ -4244,9 +4252,9 @@ nfc_p1_set(uint32_t v, const char *why)
 {
 	int e = 0;
 
-	lck_mtx_lock(&p1_lock);
+	lck_mtx_lock(p1_lock);
 	if (v == nfc_p1) {
-		lck_mtx_unlock(&p1_lock);
+		lck_mtx_unlock(p1_lock);
 		return 0;
 	}
 	if (v == 1) {
@@ -4283,7 +4291,7 @@ nfc_p1_set(uint32_t v, const char *why)
 			ven(false);
 		}
 	}
-	lck_mtx_unlock(&p1_lock);
+	lck_mtx_unlock(p1_lock);
 	SAY("P1 %s (%s) -> %d\n", v ? "publish" : "withdraw", why, e);
 	return e;
 }
@@ -4387,7 +4395,7 @@ sysctl_nfc_cfg_set SYSCTL_HANDLER_ARGS
 	int err;
 
 	b[0] = 0;
-	lck_mtx_lock(&gw_lock);
+	lck_mtx_lock(gw_lock);
 	for (unsigned i = 0; i < nfc_cfg_n && o + 30 < sizeof(b); i++) {
 		char h[3 * 8 + 4];
 
@@ -4395,7 +4403,7 @@ sysctl_nfc_cfg_set SYSCTL_HANDLER_ARGS
 		o += (size_t)snprintf(b + o, sizeof(b) - o, "%s%04X:%u:%s%s", i ? "," : "", nfc_cfg[i].id, nfc_cfg[i].len, h,
 		    nfc_cfg[i].len > 8 ? ".." : "");
 	}
-	lck_mtx_unlock(&gw_lock);
+	lck_mtx_unlock(gw_lock);
 	err = SYSCTL_OUT(req, b, strlen(b) + 1);
 	if (err || !req->newptr) {
 		return err;
@@ -4409,9 +4417,9 @@ sysctl_nfc_cfg_set SYSCTL_HANDLER_ARGS
 	}
 	in[req->newlen] = 0;
 	if (strncmp(in, "clear", 5) == 0) {
-		lck_mtx_lock(&gw_lock);
+		lck_mtx_lock(gw_lock);
 		nfc_cfg_n = 0;
-		lck_mtx_unlock(&gw_lock);
+		lck_mtx_unlock(gw_lock);
 		SAY("1128: kern.sweet_nfc_cfg_set: all GET_CONFIG overrides dropped\n");
 		return 0;
 	}
@@ -4451,9 +4459,9 @@ sysctl_nfc_cfg_set SYSCTL_HANDLER_ARGS
 		if (d & 1) {
 			return EINVAL;  /* odd number of hex digits */
 		}
-		lck_mtx_lock(&gw_lock);
+		lck_mtx_lock(gw_lock);
 		bool ok = cfg_put((uint16_t)id, v, vl);
-		lck_mtx_unlock(&gw_lock);
+		lck_mtx_unlock(gw_lock);
 		if (!ok) {
 			return ENOSPC;
 		}
@@ -4513,6 +4521,26 @@ static const struct nami_nfc_ops sweet_nfc_ops = {
 static void
 sweet_nfc_startup(void)
 {
+	nfc_init_locks();
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_state);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_ver);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_probe);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_reader);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_rdr);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_p1);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_gw);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_id);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_id_info);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_fwif);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_mwlog);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_apdu_sw);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_dl_ver);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_ntf_delay_ms);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_fwif_fmt);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_cfg_set);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_persona);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_host_pkts);
+	NAMI_SYSCTL_REGISTER(_nami_input, nfc_refused);
 	nami_nfc_register(&sweet_nfc_ops);
 	sweet_nfc_init();
 }

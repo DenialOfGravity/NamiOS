@@ -8,12 +8,14 @@
 name = "QcomSM8150Profile"
 version = "2.0.1"
 kpi_abi_version = 2
+class = "portable"
 category = "data/qcom"
 status = "experimental"
 verified_on = []
 in_tree = false
 generic = false
 depends = []
+provides = ["nami_profile_desc"]
 description = "Qualcomm SM8150 (msmnile) Adreno 640 & PM8150/PM8150B/PM8150L data profile"
 feature = "settings for this chip's graphics and charging"
 sources = [

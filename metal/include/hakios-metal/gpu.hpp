@@ -149,6 +149,8 @@ public:
         (void)faultsOut;
         return call(kWaitFence, &w, sizeof(w));
     }
+    // (GPU-54) Optional dynamic per-queue priority update (NativeAdrenoPriority*: 0=default, 1=high, 2=normal, 3=low, 4=compositor).
+    virtual void setQueuePriority(uint32_t queue, uint32_t priority) { (void)queue; (void)priority; }
 };
 
 // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
@@ -248,6 +250,8 @@ public:
     // a submission queue of its own (the driver keeps an order per queue); 0 is the default one
     int newQueue(uint32_t priority, uint32_t* id);
     void closeQueue(uint32_t id);
+    // (GPU-54) Dynamically update a queue's scheduling priority (NativeAdrenoPriority*: 0..4).
+    void setQueuePriority(uint32_t queue, uint32_t priority) { t_->setQueuePriority(queue, priority); }
 
     // the words [offset, offset + words) of COMMANDS run by the GPU, with the buffers it reads and writes;
     // 0 and the fence, or an errno

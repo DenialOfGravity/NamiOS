@@ -49,9 +49,11 @@
 #include "nami_gpu.h"
 #include "nami_display.h"
 #define SWEET_V2_SUBMIT_FLAGS   (NativeAdrenoAbiSubmitWritesDisplay | NativeAdrenoAbiSubmitSurfaceMask | \
-                                 NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent)  /* 1104; 1105: + surface id; 1258: + BO list; 1314 */
+                                 NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent | \
+                                 NativeAdrenoAbiSubmitPriorityMask)  /* 1104; 1105: + surface id; 1258: + BO list; 1314; GPU-54: + priority */
 #define SWEET_V2_HOLD_MAX       128     /* 1258: surfaces held per submission (more: counted, not held) */
-#define SWEET_V2_IB_HW  128     /* 1038: = A6_SUBMIT_MAX_HW (bsd/dev/sweet_a6xx.h) */
+#define SWEET_V2_IB_HW          128     /* 1038: = A6_SUBMIT_MAX_HW (bsd/dev/sweet_a6xx.h) */
+#define SWEET_V2_MAX_QUEUES     128     /* GPU-54: per-client tracked priority queues (IDs 1..128) */
 
 extern "C" {
 void proc_selfname(char *buf, int size);
@@ -64,6 +66,7 @@ int sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
 int sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions);
 void sweet_gpu_unmap_at(uint64_t iova, uint64_t len);
 uint32_t sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, uint32_t flags, bool *busy);  /* 1104: flags */
+unsigned sweet_gpu_submit_ring_for(uint32_t submit_flags); /* GPU-54 */
 unsigned sweet_gpu_ibmax(void);         /* 1038: kern.sweet_gpu_ibmax */
 int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
 bool sweet_gpu_lost(uint64_t *epoch, uint32_t last_fence);
@@ -228,7 +231,8 @@ class NamiAcceleratorUserClient : public IOUserClient {
 
 	task_t   fTask;
 	IOLock  *fLock;
-	uint32_t fLastFence;    /* of this client's last submit: waited for before its memory is unmapped */
+	uint32_t fLastFence[NAMI_SURF_MAX_RINGS]; /* GPU-54: per-ring newest fence: waited for before memory is unmapped */
+	uint32_t fLastAnyFence;                   /* most recent fence on any ring (for trace) */
 
 	/* v2 */
 	bool fV2;
@@ -236,7 +240,10 @@ class NamiAcceleratorUserClient : public IOUserClient {
 	SweetV2BO *fBO;
 	uint32_t fBOCap;
 	uint64_t *fPageBuf;
-	uint64_t fEpoch, fFaults;       /* GPU resets seen; those that lost this client's work */
+	uint64_t fEpoch[NAMI_SURF_MAX_RINGS]; /* GPU-54: per-ring GPU reset epochs seen */
+	uint64_t fFaults;                     /* GPU resets that lost this client's work */
+	uint64_t fQueueUsed[2];               /* GPU-54: bitmap for open queues 1..SWEET_V2_MAX_QUEUES (fLock) */
+	uint8_t  fQueuePrio[SWEET_V2_MAX_QUEUES]; /* GPU-54: NativeAdrenoPriority* per open queue (fLock) */
 	uint64_t fPoolBytes, fPoolPeak; /* GPU pool memory this client holds */
 	uint64_t fImportBytes;          /* GPU-36: wired bytes pinned via BoImport */
 	uint32_t fAllocs, fFrees, fImports, fImportFrees;	/* 0154: census for the holds line */
@@ -522,7 +529,14 @@ NamiAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID, UIn
 		IOLog("SWEET MTL: v2 client: no GPU window\n");
 		return false;
 	}
-	fEpoch = sweet_gpu_recoveries();
+	uint64_t ep = sweet_gpu_recoveries();
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		fEpoch[r] = ep;
+		fLastFence[r] = 0;
+	}
+	fLastAnyFence = 0;
+	fQueueUsed[0] = fQueueUsed[1] = 0;
+	bzero(fQueuePrio, sizeof(fQueuePrio));
 	proc_selfname(fName, sizeof(fName));
 	fSystem = !strcmp(fName, "backboardd") || !strcmp(fName, "SpringBoard");
 	fPid = proc_selfpid();
@@ -610,8 +624,10 @@ NamiAcceleratorUserClient::free(void)
 	 * memory under the GPU would fault, or hand the VAs and pages to someone else while the GPU still
 	 * writes them: wait for its last fence first.
 	 */
-	if (fLastFence != 0 && sweet_gpu_wait_fence_ns(fLastFence, 2000000000ULL)) {
-		IOLog("SWEET MTL: client freed with fence %u still pending\n", fLastFence);
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		if (fLastFence[r] != 0 && sweet_gpu_wait_fence_ns(fLastFence[r], 2000000000ULL)) {
+			IOLog("SWEET MTL: client freed with ring %u fence 0x%x still pending\n", r, fLastFence[r]);
+		}
 	}
 	nami_surface_gpu_kick();        /* 1258: its jobs have landed (or were reset): their surface holds go now */
 	if (fV2) {
@@ -676,7 +692,7 @@ NamiAcceleratorUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 	} else {
 		r = v2Method(selector, isz ? args->structureInput : NULL, isz, o, &osz);
 	}
-	SWEET_TRACE_END(SWT_ACCEL_SEL, m, r, __atomic_load_n(&fLastFence, __ATOMIC_RELAXED), 0);
+	SWEET_TRACE_END(SWT_ACCEL_SEL, m, r, __atomic_load_n(&fLastAnyFence, __ATOMIC_RELAXED), 0);
 	/* 0928: every refused v2 call, the first 40 of each client (Turnip loses its device over most of them) */
 	if (r != kIOReturnSuccess) {
 		uint32_t errn = __atomic_fetch_add(&fV2Errors, 1, __ATOMIC_RELAXED);
@@ -1154,9 +1170,14 @@ NamiAcceleratorUserClient::v2QueryStatus(uint64_t *faults_out, uint64_t *suspend
 {
 	bool lost = false;
 	IOLockLock(fLock);
-	if (fSystem ? sweet_gpu_lost_spare(&fEpoch, fLastFence, fPid, &fSpared) : sweet_gpu_lost(&fEpoch, fLastFence)) {
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		if (fSystem ? sweet_gpu_lost_spare(&fEpoch[r], fLastFence[r], fPid, &fSpared)
+		            : sweet_gpu_lost(&fEpoch[r], fLastFence[r])) {
+			lost = true;
+		}
+	}
+	if (lost) {
 		fFaults++;
-		lost = true;
 	}
 	*faults_out = fFaults;
 	*suspends_out = sweet_gpu_suspends();
@@ -1195,7 +1216,8 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		rp->abi_version = NativeAdrenoAbiVersion;
 		rp->input_bits = 39;
 		rp->output_bits = 36;
-		rp->flags = NativeAdrenoParamsHostImport | NativeAdrenoParamsWaitFenceStatus | NativeAdrenoParamsBoAllocMap;
+		rp->flags = NativeAdrenoParamsHostImport | NativeAdrenoParamsWaitFenceStatus |
+		    NativeAdrenoParamsBoAllocMap | NativeAdrenoParamsQueuePriority;
 		rp->max_bo_bytes = 1ULL << NativeAdrenoAbiMaxBoBytesShift;
 		return kIOReturnSuccess;
 	}
@@ -1452,6 +1474,21 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		    inSize != base || ((rq->flags & NativeAdrenoAbiSubmitKernelCoherent) != 0 && bl == NULL)) {
 			return kIOReturnBadArgument;
 		}
+		uint32_t submit_prio = (rq->flags & NativeAdrenoAbiSubmitPriorityMask) >> NativeAdrenoAbiSubmitPriorityShift;
+		if (submit_prio > NativeAdrenoPriorityCompositor) {
+			return kIOReturnBadArgument;
+		}
+		if (submit_prio == NativeAdrenoPriorityDefault && rq->queue >= 1 && rq->queue <= SWEET_V2_MAX_QUEUES) {
+			uint32_t qi = (uint32_t)(rq->queue - 1);
+			IOLockLock(fLock);
+			if ((fQueueUsed[qi >> 6] & (1ULL << (qi & 63))) != 0) {
+				submit_prio = fQueuePrio[qi];
+			}
+			IOLockUnlock(fLock);
+		}
+		uint32_t gpu_flags = (rq->flags & ~(NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent |
+		    NativeAdrenoAbiSubmitPriorityMask)) |
+		    ((submit_prio << NativeAdrenoAbiSubmitPriorityShift) & NativeAdrenoAbiSubmitPriorityMask);
 		const bool coh = (rq->flags & NativeAdrenoAbiSubmitKernelCoherent) != 0;      /* 1314 */
 		V2_OUT(NativeAdrenoAbiSubmitReply);
 		uint64_t iova[SWEET_V2_IB_HW];
@@ -1481,7 +1518,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		void *hsurfs[SWEET_V2_HOLD_MAX];
 		uint32_t nhold = 0;
 		const bool inuse = nami_surface_inuse_mode() != 0;
-		const uint32_t submit_ring = nami_gpu_submit_ring();
+		const uint32_t submit_ring = sweet_gpu_submit_ring_for(gpu_flags);
 		bzero(hpend, sizeof(hpend));
 		if (inuse || coh) {
 			nhold = v2CollectSurfaces(bos, bl != NULL ? bl->count : 0, bl != NULL, hids, hpas, hwr);
@@ -1503,11 +1540,10 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			}
 		}
 		if (nhold > 0) {
-			nami_surface_xqueue_wait_handles(hsurfs, hwr, nhold, submit_ring); /* GPU-42: the other ring still writes one */
+			nami_surface_xqueue_wait_handles(hsurfs, hwr, nhold, submit_ring); /* GPU-42 / GPU-54: other rings still write one */
 		}
 		bool busy = false;
-		uint32_t fence = sweet_gpu_submit_v2(iova, dw, nbuf,
-		    rq->flags & ~(NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent), &busy);
+		uint32_t fence = sweet_gpu_submit_v2(iova, dw, nbuf, gpu_flags, &busy);
 		if (fence == 0) {
 			if (nhold > 0) {
 				nami_surface_gpu_hold_handles(hsurfs, hwr, nhold, submit_ring, NAMI_SURF_FENCE_CANCEL, hpend);
@@ -1516,15 +1552,16 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			v2_err_log("submit", busy ? "busy (ring full)" : "not ready (GPU down)");
 			return busy ? kIOReturnBusy : kIOReturnNotReady;
 		}
-		/* GPU-48 B8: protect fLastFence with fLock using monotonic max per ring (or ring switch). */
+		uint32_t fence_ring = (fence >> NAMI_SURF_FENCE_RING_SHIFT) & NAMI_SURF_FENCE_RING_MASK;
+		/* GPU-48 B8 / GPU-54: protect per-ring fLastFence[] with fLock using monotonic max per ring. */
 		IOLockLock(fLock);
-		if (fLastFence == 0 || ((fence ^ fLastFence) & 0x80000000u) != 0 ||
-		    (int32_t)((fence - fLastFence) << 1) > 0) {
-			__atomic_store_n(&fLastFence, fence, __ATOMIC_RELAXED);
+		uint32_t prev_f = fLastFence[fence_ring];
+		if (prev_f == 0 || (int32_t)((fence - prev_f) << NAMI_SURF_FENCE_SEQ_SHIFT) > 0) {
+			fLastFence[fence_ring] = fence;
 		}
+		__atomic_store_n(&fLastAnyFence, fence, __ATOMIC_RELAXED);
 		IOLockUnlock(fLock);
 		rp->fence = fence;
-		uint32_t fence_ring = (fence >> 31) & 1u;
 		if (nhold > 0) {
 			if (coh) {
 				nami_surface_coh_after_handles(hsurfs, hwr, nhold, fence_ring, (uint64_t)fence, NAMI_SURF_COH_NONE);
@@ -1617,12 +1654,49 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		return kIOReturnSuccess;
 	}
 	case NativeAdrenoMethodCreateQueue: {
+		uint32_t prio = NativeAdrenoPriorityDefault;
+		if (in != NULL && inSize == sizeof(NativeAdrenoAbiQueueCreate)) {
+			const NativeAdrenoAbiQueueCreate *qc = (const NativeAdrenoAbiQueueCreate *)in;
+			if (qc->queue != 0 || qc->flags != 0 || qc->priority > NativeAdrenoPriorityCompositor) {
+				return kIOReturnBadArgument;
+			}
+			prio = qc->priority;
+		} else if (in != NULL && inSize == sizeof(NativeAdrenoAbiQueue)) {
+			const NativeAdrenoAbiQueue *q = (const NativeAdrenoAbiQueue *)in;
+			if (q->queue != 0) {
+				return kIOReturnBadArgument;
+			}
+		} else if (inSize != 0) {
+			return kIOReturnBadArgument;
+		}
 		V2_OUT(NativeAdrenoAbiQueueReply);
-		rp->queue = 1;                  /* one ring: every queue is queue 0 */
+		uint64_t qid = 0;
+		IOLockLock(fLock);
+		for (uint32_t i = 0; i < SWEET_V2_MAX_QUEUES; i++) {
+			if ((fQueueUsed[i >> 6] & (1ULL << (i & 63))) == 0) {
+				fQueueUsed[i >> 6] |= (1ULL << (i & 63));
+				fQueuePrio[i] = (uint8_t)prio;
+				qid = (uint64_t)(i + 1);
+				break;
+			}
+		}
+		IOLockUnlock(fLock);
+		rp->queue = qid != 0 ? qid : (uint64_t)(SWEET_V2_MAX_QUEUES + 1);
 		return kIOReturnSuccess;
 	}
-	case NativeAdrenoMethodCloseQueue:
+	case NativeAdrenoMethodCloseQueue: {
+		if (in != NULL && inSize == sizeof(NativeAdrenoAbiQueue)) {
+			const NativeAdrenoAbiQueue *q = (const NativeAdrenoAbiQueue *)in;
+			if (q->queue >= 1 && q->queue <= SWEET_V2_MAX_QUEUES) {
+				uint32_t qi = (uint32_t)(q->queue - 1);
+				IOLockLock(fLock);
+				fQueueUsed[qi >> 6] &= ~(1ULL << (qi & 63));
+				fQueuePrio[qi] = NativeAdrenoPriorityDefault;
+				IOLockUnlock(fLock);
+			}
+		}
 		return kIOReturnSuccess;
+	}
 	default:
 		return kIOReturnUnsupported;
 	}

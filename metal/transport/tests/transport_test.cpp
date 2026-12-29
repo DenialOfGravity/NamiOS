@@ -1002,3 +1002,255 @@ TEST(transport_gpu51_fast_abi_and_fallback) {
         CHECK(!hasFaults);
     }
 }
+
+// (GPU-54 Step 1) Verify 4-ring per-queue priority ABI (kParamPriorities == 4, CreateQueue with initial priority,
+// dynamic setQueuePriority / CommandQueue::setPriority on Submit flags, CloseQueue, invalid priority rejection,
+// AND backward-compatible fallback on older kernels without NativeAdrenoParamsQueuePriority).
+TEST(transport_gpu54_queue_priority_abi_and_fallback) {
+    // 1. New kernel advertising NativeAdrenoParamsQueuePriority:
+    {
+        Rig r;
+        uint64_t prios = 0;
+        CHECK_EQ(r.gpu->param(kParamPriorities, &prios), 0);
+        CHECK_EQ(prios, uint64_t(NativeAdrenoMaxRings));
+
+        int e = 0;
+        auto ib = r.gpu->newBo(4096, 0, &e);
+        auto dst = r.gpu->newBo(4096, 0, &e);
+        CHECK(ib != nullptr && dst != nullptr);
+        auto w = memWrite(dst->gpuAddress(), {0x54010001u});
+        memcpy(ib->cpu(), w.data(), 4 * w.size());
+
+        // Create queues at High (1), Normal (2), and Low (3) priorities:
+        uint32_t qHi = 0, qNorm = 0, qLo = 0;
+        CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityHigh, &qHi), 0);
+        CHECK_EQ(fakena::counts().lastCreateQueuePriority, uint32_t(NativeAdrenoPriorityHigh));
+        CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityNormal, &qNorm), 0);
+        CHECK_EQ(fakena::counts().lastCreateQueuePriority, uint32_t(NativeAdrenoPriorityNormal));
+        CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityLow, &qLo), 0);
+        CHECK_EQ(fakena::counts().lastCreateQueuePriority, uint32_t(NativeAdrenoPriorityLow));
+        CHECK(qHi != qNorm && qNorm != qLo && qHi != qLo);
+
+        uint32_t fence = 0;
+        CHECK_EQ(r.gpu->submit(qHi, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(qHi, fence, 1000000000), 0);
+        CHECK_EQ(fakena::counts().lastSubmitPriority, uint32_t(NativeAdrenoPriorityHigh));
+        CHECK_EQ((fakena::counts().lastSubmitFlags & NativeAdrenoAbiSubmitPriorityMask) >> NativeAdrenoAbiSubmitPriorityShift,
+                 uint32_t(NativeAdrenoPriorityHigh));
+        CHECK(fakena::counts().lastSubmitQueue != 0ull);
+
+        CHECK_EQ(r.gpu->submit(qLo, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(qLo, fence, 1000000000), 0);
+        CHECK_EQ(fakena::counts().lastSubmitPriority, uint32_t(NativeAdrenoPriorityLow));
+
+        // Dynamic priority change on an existing queue (like RenderBox setGPUPriority:):
+        r.gpu->setQueuePriority(qNorm, NativeAdrenoPriorityHigh);
+        CHECK_EQ(r.gpu->submit(qNorm, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(qNorm, fence, 1000000000), 0);
+        CHECK_EQ(fakena::counts().lastSubmitPriority, uint32_t(NativeAdrenoPriorityHigh));
+        r.gpu->setQueuePriority(qNorm, NativeAdrenoPriorityLow);
+        CHECK_EQ(r.gpu->submit(qNorm, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(qNorm, fence, 1000000000), 0);
+        CHECK_EQ(fakena::counts().lastSubmitPriority, uint32_t(NativeAdrenoPriorityLow));
+
+        // CommandQueue::setPriority flows through to kernel Submit:
+        std::string why;
+        auto cq = CommandQueue::make(*r.gpu, &why);
+        CHECK(cq != nullptr);
+        cq->setPriority(NativeAdrenoPriorityLow);
+        CHECK_EQ(cq->priority(), uint32_t(NativeAdrenoPriorityLow));
+        auto a = newBuffer(*r.gpu, 4096, &why);
+        auto b = newBuffer(*r.gpu, 4096, &why);
+        auto cb = cq->commandBuffer();
+        CHECK(cb->copy(*a, 0, *b, 0, 4096));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(fakena::counts().lastSubmitPriority, uint32_t(NativeAdrenoPriorityLow));
+
+        const uint32_t closedBefore = fakena::counts().queuesClosed;
+        r.gpu->closeQueue(qHi);
+        r.gpu->closeQueue(qNorm);
+        r.gpu->closeQueue(qLo);
+        CHECK_EQ(fakena::counts().queuesClosed, closedBefore + 3u);
+    }
+
+    // 2. Old-kernel fallback (NativeAdrenoParamsQueuePriority absent):
+    {
+        fakena::setQueuePriorityAbi(false);
+        struct Restore { ~Restore() { fakena::setQueuePriorityAbi(true); } } restore;
+        Rig r;
+        uint64_t prios = 0;
+        CHECK_EQ(r.gpu->param(kParamPriorities, &prios), 0);
+        CHECK_EQ(prios, 1ull);
+
+        int e = 0;
+        auto ib = r.gpu->newBo(4096, 0, &e);
+        auto dst = r.gpu->newBo(4096, 0, &e);
+        auto w = memWrite(dst->gpuAddress(), {0x54020002u});
+        memcpy(ib->cpu(), w.data(), 4 * w.size());
+
+        uint32_t q = 0;
+        CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityLow, &q), 0);
+        r.gpu->setQueuePriority(q, NativeAdrenoPriorityHigh);
+        uint32_t fence = 0;
+        CHECK_EQ(r.gpu->submit(q, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(q, fence, 1000000000), 0);
+        CHECK_EQ(fakena::counts().lastSubmitQueue, 0ull);
+        CHECK_EQ(fakena::counts().lastSubmitFlags & NativeAdrenoAbiSubmitPriorityMask, 0u);
+        r.gpu->closeQueue(q);
+    }
+}
+
+// (GPU-54 Step 1) Verify 4-ring fence bit encoding (bits 30..31 = ring 0..3, bits 0..29 = 30-bit seq),
+// 30-bit wraparound (0x3ffffffe -> 1 without ever hitting 0 or 0xffffffff), and per-ring passedFence_[4]
+// isolation (completing a fence on Ring 0 must NOT prematurely invalidate a BO written on Ring 3, and vice versa).
+TEST(transport_gpu54_four_ring_fences_wrap_and_isolation) {
+    fakena::setFenceRingTagging(true);
+    struct Restore { ~Restore() { fakena::setFenceRingTagging(false); } } restore;
+    Rig r;
+    const uint32_t id = 254, rowBytes = 256, w = 64, h = 16;
+    uint8_t* pixels = fakena::addSurface(id, w, h, rowBytes, 0x42475241);
+    memset(pixels, 0x11, rowBytes * h);
+    fakena::setSurfaceSeed(id, 1);
+    SurfaceInfo info;
+    int e = 0;
+    auto surf = r.gpu->surfaceBo(id, &info, &e);
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    auto scratch = r.gpu->newBo(4096, 0, &e);
+    CHECK(surf != nullptr && ib != nullptr && scratch != nullptr);
+    if (surf == nullptr || ib == nullptr || scratch == nullptr) return;
+
+    uint32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityCompositor, &q0), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityHigh, &q1), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityNormal, &q2), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityLow, &q3), 0);
+
+    // 1. Submit one job per ring and verify ring bits 30..31 match 0, 1, 2, 3:
+    auto w0 = memWrite(scratch->gpuAddress(), {0x100});
+    memcpy(ib->cpu(), w0.data(), 4 * w0.size());
+    uint32_t f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+    CHECK_EQ(r.gpu->submit(q0, *ib, 0, uint32_t(w0.size()), {}, &f0), 0);
+    CHECK_EQ(r.gpu->submit(q1, *ib, 0, uint32_t(w0.size()), {}, &f1), 0);
+    CHECK_EQ(r.gpu->submit(q2, *ib, 0, uint32_t(w0.size()), {}, &f2), 0);
+    CHECK_EQ(r.gpu->submit(q3, *ib, 0, uint32_t(w0.size()), {}, &f3), 0);
+    CHECK_EQ((f0 >> NativeAdrenoFenceRingShift) & 3u, 0u);
+    CHECK_EQ((f1 >> NativeAdrenoFenceRingShift) & 3u, 1u);
+    CHECK_EQ((f2 >> NativeAdrenoFenceRingShift) & 3u, 2u);
+    CHECK_EQ((f3 >> NativeAdrenoFenceRingShift) & 3u, 3u);
+    CHECK_EQ(r.gpu->wait(q0, f0, 1000000000), 0);
+    CHECK_EQ(r.gpu->wait(q1, f1, 1000000000), 0);
+    CHECK_EQ(r.gpu->wait(q2, f2, 1000000000), 0);
+    CHECK_EQ(r.gpu->wait(q3, f3, 1000000000), 0);
+
+    // 2. Cross-ring writeFence isolation: Ring 3 writes surf (f3_w), then Ring 0 submits a higher-seq job (f0_hi).
+    // Waiting on Ring 0's fence MUST NOT clear or invalidate Ring 3's writeFence!
+    const auto c0 = fakena::counts();
+    auto wSurf = memWrite(surf->gpuAddress() + 64, {0x54333333u});
+    memcpy(ib->cpu(), wSurf.data(), 4 * wSurf.size());
+    uint32_t f3w = 0;
+    CHECK_EQ(r.gpu->submit(q3, *ib, 0, uint32_t(wSurf.size()), {{surf.get(), true}}, &f3w), 0);
+    CHECK_EQ((f3w >> NativeAdrenoFenceRingShift) & 3u, 3u);
+
+    // Advance Ring 0 seq ahead of Ring 3 seq and wait on Ring 0 only:
+    fakena::setRingSeq(0u, 100u);
+    auto ib2 = r.gpu->newBo(4096, 0, &e);
+    memcpy(ib2->cpu(), w0.data(), 4 * w0.size());
+    uint32_t f0hi = 0;
+    CHECK_EQ(r.gpu->submit(q0, *ib2, 0, uint32_t(w0.size()), {}, &f0hi), 0);
+    CHECK_EQ(r.gpu->wait(q0, f0hi, 1000000000), 0);
+    CHECK_EQ(fakena::counts().invalidates, c0.invalidates);   // Ring 3 writeFence NOT invalidated by Ring 0 wait!
+
+    // Now wait on Ring 3's fence: surf is invalidated and CPU sees 0x54333333.
+    CHECK_EQ(r.gpu->wait(q3, f3w, 1000000000), 0);
+    CHECK_EQ(fakena::counts().invalidates, c0.invalidates + 1u);
+    uint32_t got = 0;
+    memcpy(&got, pixels + 64, 4);
+    CHECK_EQ(got, 0x54333333u);
+
+    // 3. 30-bit wraparound at 0x3ffffffe -> 1 on Ring 3 (verifies 0xffffffff sentinel is never emitted!):
+    fakena::setRingSeq(3u, NativeAdrenoFenceSeqMask - 2u);   // 0x3ffffffd -> next is 0x3ffffffe, then wraps to 1
+    uint32_t fWrap1 = 0, fWrap2 = 0;
+    CHECK_EQ(r.gpu->submit(q3, *ib, 0, uint32_t(wSurf.size()), {{surf.get(), true}}, &fWrap1), 0);
+    CHECK_EQ(fWrap1, (3u << NativeAdrenoFenceRingShift) | (NativeAdrenoFenceSeqMask - 1u));
+    CHECK(fWrap1 != 0u && fWrap1 != 0xffffffffu);
+    CHECK_EQ(r.gpu->wait(q3, fWrap1, 1000000000), 0);
+
+    auto wSurf2 = memWrite(surf->gpuAddress() + 128, {0x54ffffffu});
+    memcpy(ib->cpu(), wSurf2.data(), 4 * wSurf2.size());
+    CHECK_EQ(r.gpu->submit(q3, *ib, 0, uint32_t(wSurf2.size()), {{surf.get(), true}}, &fWrap2), 0);
+    CHECK_EQ(fWrap2, (3u << NativeAdrenoFenceRingShift) | 1u);   // wrapped cleanly past 0x3fffffff & 0!
+    CHECK(fWrap2 != 0u && fWrap2 != 0xffffffffu);
+    const auto c1 = fakena::counts();
+    CHECK_EQ(r.gpu->wait(q3, fWrap2, 1000000000), 0);
+    CHECK_EQ(fakena::counts().invalidates, c1.invalidates + 1u);   // wrap-safe fencePassed recognized fWrap2 > fWrap1!
+    memcpy(&got, pixels + 128, 4);
+    CHECK_EQ(got, 0x54ffffffu);
+
+    r.gpu->closeQueue(q0);
+    r.gpu->closeQueue(q1);
+    r.gpu->closeQueue(q2);
+    r.gpu->closeQueue(q3);
+    surf.reset();
+}
+
+// (GPU-54 Step 1) Verify kcohWriteFence[4] tracks all 4 rings independently and cpuAccess() waits on
+// running jobs across Ring 1/2/3 before calling IOSurfaceLock under nami.gpu.surf_coh=1.
+TEST(transport_gpu54_kcoh_four_ring_cpu_access_waits_all_rings) {
+    fakena::setKernelCoherent(true);
+    fakena::setKcohLockSkipsWhileBusy(true);
+    fakena::setFenceRingTagging(true);
+    struct Restore {
+        ~Restore() {
+            fakena::setFenceRingTagging(false);
+            fakena::setKcohLockSkipsWhileBusy(false);
+            fakena::setKernelCoherent(false);
+        }
+    } restore;
+    Rig r;
+    const uint32_t id = 255, rowBytes = 256, w = 64, h = 16;
+    uint8_t* pixels = fakena::addSurface(id, w, h, rowBytes, 0x42475241);
+    memset(pixels, 0x44, rowBytes * h);
+    SurfaceInfo info;
+    int e = 0;
+    auto surf = r.gpu->surfaceBo(id, &info, &e);
+    auto ib1 = r.gpu->newBo(4096, 0, &e);
+    auto ib2 = r.gpu->newBo(4096, 0, &e);
+    CHECK(surf != nullptr && ib1 != nullptr && ib2 != nullptr);
+    if (surf == nullptr || ib1 == nullptr || ib2 == nullptr) return;
+
+    uint32_t q2 = 0, q3 = 0;
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityNormal, &q2), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityLow, &q3), 0);
+
+    const auto c0 = fakena::counts();
+    r.fake->pause();
+    auto w2 = memWrite(surf->gpuAddress() + 64, {0x54222222u});
+    auto w3 = memWrite(surf->gpuAddress() + 128, {0x54333333u});
+    memcpy(ib1->cpu(), w2.data(), 4 * w2.size());
+    memcpy(ib2->cpu(), w3.data(), 4 * w3.size());
+    uint32_t f2 = 0, f3 = 0;
+    CHECK_EQ(r.gpu->submit(q2, *ib1, 0, uint32_t(w2.size()), {{surf.get(), true}}, &f2), 0);
+    CHECK_EQ(r.gpu->submit(q3, *ib2, 0, uint32_t(w3.size()), {{surf.get(), true}}, &f3), 0);
+    CHECK_EQ((f2 >> NativeAdrenoFenceRingShift) & 3u, 2u);
+    CHECK_EQ((f3 >> NativeAdrenoFenceRingShift) & 3u, 3u);
+
+    std::thread resumer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        r.fake->resume();
+    });
+    CHECK_EQ(r.gpu->cpuAccess(0, id), 0);
+    resumer.join();
+
+    CHECK_EQ(fakena::counts().kernelInvalidates, c0.kernelInvalidates + 1u);
+    uint32_t g2 = 0, g3 = 0;
+    memcpy(&g2, pixels + 64, 4);
+    memcpy(&g3, pixels + 128, 4);
+    CHECK_EQ(g2, 0x54222222u);
+    CHECK_EQ(g3, 0x54333333u);
+
+    r.gpu->closeQueue(q2);
+    r.gpu->closeQueue(q3);
+    surf.reset();
+}

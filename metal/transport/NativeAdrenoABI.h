@@ -44,7 +44,23 @@ struct NativeAdrenoAbiParams {
 enum {
     NativeAdrenoParamsHostImport       = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsWaitFenceStatus  = 2,  /* GPU-51: WaitFence writes NativeAdrenoAbiWaitFenceReply when outSize allows */
-    NativeAdrenoParamsBoAllocMap       = 4   /* GPU-51: NativeAdrenoMethodBoAllocMap allocates + maps + returns CPU token */
+    NativeAdrenoParamsBoAllocMap       = 4,  /* GPU-51: NativeAdrenoMethodBoAllocMap allocates + maps + returns CPU token */
+    NativeAdrenoParamsQueuePriority    = 8   /* GPU-54: 4-ring priority queues (CreateQueue + Submit priority flags) */
+};
+/* GPU-54: 4-ring fence encoding (bits 30..31 = ring 0..3, bits 0..29 = 30-bit seq 1..0x3ffffffe) */
+enum {
+    NativeAdrenoMaxRings        = 4u,
+    NativeAdrenoFenceRingShift  = 30u,
+    NativeAdrenoFenceRingMask   = 0xc0000000u,
+    NativeAdrenoFenceSeqMask    = 0x3fffffffu
+};
+/* GPU-54: per-queue / per-submit priority values (mapped to A620 Rings 0..3) */
+enum {
+    NativeAdrenoPriorityDefault    = 0u,  /* kernel selects ring by process role */
+    NativeAdrenoPriorityHigh       = 1u,  /* Ring 1: foreground / interactive high-priority (Apple priority 0) */
+    NativeAdrenoPriorityNormal     = 2u,  /* Ring 2: normal app-default (Apple priority 1) */
+    NativeAdrenoPriorityLow        = 3u,  /* Ring 3: background / snapshot / low-priority (Apple priority 2..5) */
+    NativeAdrenoPriorityCompositor = 4u   /* Ring 0: compositor only (non-compositor clamped to Ring 1) */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
@@ -136,6 +152,12 @@ struct NativeAdrenoAbiSubmit {
  */
 #define NativeAdrenoAbiSubmitBoListFlag    2u
 #define NativeAdrenoAbiSubmitKernelCoherent 4u
+/*
+ * GPU-54: flags bits 3..5 carry optional per-submit priority override (0 = use queue's priority,
+ * 1..4 = NativeAdrenoPriorityHigh..Compositor). Sent only when NativeAdrenoParamsQueuePriority is set.
+ */
+#define NativeAdrenoAbiSubmitPriorityShift  3u
+#define NativeAdrenoAbiSubmitPriorityMask   0x38u
 #define NativeAdrenoAbiSubmitBoWrite       1u
 struct NativeAdrenoAbiSubmitBoList {
     uint32_t count;
@@ -183,6 +205,12 @@ struct NativeAdrenoAbiBoCpuUnmap {
 struct NativeAdrenoAbiQueue {
     uint64_t queue;               /* zero for create, an open id for close */
 };
+/* GPU-54: extended CreateQueue input carrying initial priority (NativeAdrenoParamsQueuePriority). */
+struct NativeAdrenoAbiQueueCreate {
+    uint64_t queue;               /* zero for create */
+    uint32_t priority;            /* NativeAdrenoPriority* (0..4) */
+    uint32_t flags;               /* zero */
+};
 struct NativeAdrenoAbiQueueReply {
     uint64_t queue;               /* nonzero id of the created queue */
 };
@@ -226,6 +254,7 @@ static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");
 static_assert(sizeof(NativeAdrenoAbiQueue) == 8, "ABI queue layout");
+static_assert(sizeof(NativeAdrenoAbiQueueCreate) == 16, "ABI queue create layout");
 static_assert(sizeof(NativeAdrenoAbiQueueReply) == 8, "ABI queue reply layout");
 static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");

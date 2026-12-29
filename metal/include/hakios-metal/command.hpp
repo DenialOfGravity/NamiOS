@@ -1181,6 +1181,9 @@ public:
     // (GPU-51 Perf #9) Mark that a client queried gpuTimes() so subsequent commits emit GPU timestamps in auto mode.
     void requestStamps() { stampsWanted_.store(true, std::memory_order_relaxed); }
     bool stampsWanted() const { return stampsWanted_.load(std::memory_order_relaxed); }
+    // (GPU-54) Update the queue's scheduling priority (NativeAdrenoPriority*: 0=default, 1=high, 2=normal, 3=low, 4=compositor).
+    void setPriority(uint32_t priority);
+    uint32_t priority() const { return priority_.load(std::memory_order_relaxed); }
 
 private:
     friend class CommandBuffer;
@@ -1228,6 +1231,7 @@ private:
     uint32_t privatePerFiber_[2] = {0, 0};
     std::vector<std::shared_ptr<Buffer>> privateScaled_;   // (under lock_) privateMemoryScaled's, kept with the queue
     uint32_t id_;
+    std::atomic<uint32_t> priority_{0};
     std::mutex lock_;
     struct Tune { double us[2] = {0, 0}; uint32_t runs[2] = {0, 0}; uint32_t passes = 0; };
     std::unordered_map<uint64_t, Tune> tune_;   // (under lock_) preferGmem's, by target

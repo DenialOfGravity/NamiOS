@@ -19,6 +19,11 @@
 #include <mach/mach_types.h>
 
 #define SWEET_SURFACE_MAX_PLANES        20
+/* GPU-54: 4 hardware GPU priority rings; 2-bit ring index in fence bits 30..31, 30-bit seq in bits 0..29 */
+#define NAMI_SURF_MAX_RINGS             4u
+#define NAMI_SURF_FENCE_RING_SHIFT      30u
+#define NAMI_SURF_FENCE_RING_MASK       3u
+#define NAMI_SURF_FENCE_SEQ_SHIFT       2u
 
 struct sweet_surface_plane {
 	uint32_t width, height, bytesPerRow, offset, size;
@@ -70,14 +75,14 @@ public:
 	volatile SInt32           gpuHold;      /* 1 while a GPU job that uses it has not landed */
 	uint32_t                  gpuPending;   /* 1258: submissions between PENDING and fence/CANCEL (sweet_inuse_lock) */
 	uint32_t                  gpuWritePending; /* 1258: write submissions between PENDING and fence/CANCEL */
-	uint32_t                  gpuPendingRing[2];      /* GPU-48 B8: per-ring pending holds (sweet_inuse_lock) */
-	uint32_t                  gpuWritePendingRing[2]; /* GPU-48 B8: per-ring pending write holds (sweet_inuse_lock) */
-	/* GPU-42: per GPU ring (fence bit 31; their numbers do not compare), as cohWriteFence below. 0: none */
-	uint32_t                  gpuFence[2];  /* the newest such job's fence, both 0: only jobs being queued */
-	uint32_t                  gpuWriteFence[2]; /* the newest job that writes it */
+	uint32_t                  gpuPendingRing[NAMI_SURF_MAX_RINGS];      /* GPU-48 B8 / GPU-54: per-ring pending holds */
+	uint32_t                  gpuWritePendingRing[NAMI_SURF_MAX_RINGS]; /* GPU-48 B8 / GPU-54: per-ring pending write holds */
+	/* GPU-42 / GPU-54: per GPU ring (fence bits 30..31; ring sequences do not compare across rings). 0: none */
+	uint32_t                  gpuFence[NAMI_SURF_MAX_RINGS];      /* newest job's fence per ring */
+	uint32_t                  gpuWriteFence[NAMI_SURF_MAX_RINGS]; /* newest writing job's fence per ring */
 	uint64_t                  gpuHoldAbs;   /* when the hold began or was last moved on */
 	/* 1314 (kern.sweet_surf_coh, SweetSurfaceCoh.cpp): kernel-owned CPU cache coherency */
-	volatile uint32_t         cohWriteFence[2]; /* GPU-19: per-ring (0=Ring 0, 1=Ring 1) fence from flagged GPU writes */
+	volatile uint32_t         cohWriteFence[NAMI_SURF_MAX_RINGS]; /* GPU-19 / GPU-54: per-ring (0..3) fence from flagged GPU writes */
 	volatile uint64_t         cohDirtyGen;  /* GPU-48 B3: bumped on CPU write unlock/purge/reback */
 	volatile uint8_t          cohClean;     /* 1: no CPU write since the last clean (0 at creation: clean first) */
 	volatile uint8_t          cohCleaning;  /* GPU-48 B3: 1 while a coh_flush clean is in flight (coh_lock) */

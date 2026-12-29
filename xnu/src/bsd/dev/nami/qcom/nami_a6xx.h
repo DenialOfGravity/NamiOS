@@ -41,36 +41,46 @@
 #define A6_OFF_SQE		0x200000ull
 #define A6_OFF_RING		0x210000ull
 #define A6_OFF_SCRATCH		0x218000ull
-#define A6_OFF_RING1		0x220000ull	/* GPU-13: Ring 1 (32 KB, low-priority background/app IBs) */
+#define A6_OFF_RING1		0x220000ull	/* GPU-13/GPU-54: Ring 1 (32 KB, high/foreground/SpringBoard) */
+#define A6_OFF_RING2		0x228000ull	/* GPU-54: Ring 2 (32 KB, normal/app-default) */
+#define A6_OFF_RING3		0x230000ull	/* GPU-54: Ring 3 (32 KB, background/poster/widget/low) */
 #define A6_OFF_FREE		0x400000ull
 
 #define A6_GVA_POOL		0x10000000ull
 #define A6_GVA_SQE		0x12000000ull	/* GPU-13: 2 MB RO alias (AP=11) of A6_OFF_SQE so privileged ICACHE fetches pass SMMU */
 #define A6_GVA_FB		0x20000000ull
-#define A6_GVA_PREEMPT		0x30000000ull	/* GPU-13: 10 MB below 1 GB for Ring 0/1 preemption records */
+#define A6_GVA_PREEMPT		0x30000000ull	/* GPU-13/GPU-54: 20 MB below 1 GB for Ring 0..3 preemption records */
 #define A6_RING_SIZE		0x8000u
 #define A6_RING_DW		(A6_RING_SIZE / 4)
-#define A6_NRINGS		2u
+#define A6_NRINGS		4u
+#define A6_RING_MASK		3u
 
-/* GPU-13: preemption record layout inside A6_GVA_PREEMPT (2 MB aligned, 5 x 2 MB L2 blocks = 10 MB) */
-#define A6_PREEMPT_POOL_SIZE	0x00a00000ull	/* 10 MB total (2 rings x 5 MB stride) */
+/* GPU-13/GPU-54: preemption record layout inside A6_GVA_PREEMPT (2 MB aligned, 10 x 2 MB L2 blocks = 20 MB for 4 rings) */
 #define A6_PREEMPT_RING_STRIDE	0x00500000ull	/* 5 MB per ring: 4.25 MB priv rec + 256 KB non-priv */
+#define A6_PREEMPT_POOL_SIZE	(A6_PREEMPT_RING_STRIDE * A6_NRINGS)	/* 20 MB total (4 rings x 5 MB stride) */
+#define A6_PREEMPT_POOL_SIZE_2R	(A6_PREEMPT_RING_STRIDE * 2u)		/* 10 MB fallback (2 rings) */
 #define A6_PREEMPT_REC_SIZE	0x00440000u	/* 4352 KB (>= A650 4192 KB) */
 #define A6_PREEMPT_NP_OFF	0x00440000ull	/* non-priv save buffer offset within ring stride */
 #define A6_PREEMPT_NP_SIZE	0x00040000u	/* 256 KB (>= A6xx 192 KB user record) */
 #define A6_PREEMPT_RECORD_MAGIC	0xAE399D6Eu
 
-/* GPU-13: scratch offsets inside A6_OFF_SCRATCH (32 KB: 0x218000..0x220000) */
-#define A6_FENCE_OFF(r)		(4ull * ((r) & 1u))		/* +0x0000 Ring 0, +0x0004 Ring 1 */
-#define A6_RPTR_OFF(r)		(0x10ull + 4ull * ((r) & 1u))	/* +0x0010 Ring 0 shadow rptr, +0x0014 Ring 1 */
-#define A6_PREEMPT_CTR_OFF(r)	(0x40ull + 0x40ull * ((r) & 1u)) /* +0x0040 Ring 0, +0x0080 Ring 1 (64 B each) */
-#define A6_TS_OFF_R1		0x2000ull			/* +0x2000..0x3000 Ring 1 timestamp slots (256 x 16 B) */
+/* GPU-13/GPU-54: scratch offsets inside A6_OFF_SCRATCH (32 KB: 0x218000..0x220000) */
+#define A6_FENCE_OFF(r)		(4ull * ((r) & A6_RING_MASK))		/* +0x0000..+0x000c Ring 0..3 fences */
+#define A6_RPTR_OFF(r)		(0x10ull + 4ull * ((r) & A6_RING_MASK))	/* +0x0010..+0x001c Ring 0..3 shadow rptrs */
+#define A6_PREEMPT_CTR_OFF(r)	(0x6000ull + 0x40ull * ((r) & A6_RING_MASK)) /* +0x6000..+0x60ff Ring 0..3 (64 B each) */
+#define A6_TS_OFF_R1		0x2000ull			/* +0x2000..0x2fff Ring 1 timestamp slots (256 x 16 B) */
 #define A6_KMD_AMBLE_OFF	0x3400ull			/* +0x3400..0x37ff KMD_AMBLE post-reset restore IB */
+#define A6_TS_OFF_R2		0x4000ull			/* +0x4000..0x4fff Ring 2 timestamp slots (256 x 16 B) */
+#define A6_TS_OFF_R3		0x5000ull			/* +0x5000..0x5fff Ring 3 timestamp slots (256 x 16 B) */
 
-/* GPU-13: encode ring index in fence bit 31 (opaque uint32_t to all existing callers) */
-#define A6_FENCE_RING1		0x80000000u
-#define A6_FENCE_RING(f)	(((f) >> 31) & 1u)
-#define A6_FENCE_SEQ(f)		((f) & 0x7fffffffu)
+/* GPU-54: encode 2-bit ring index in fence bits 30..31 and 30-bit seq (1..0x3ffffffe) in bits 0..29 */
+#define A6_FENCE_RING_SHIFT	30u
+#define A6_FENCE_RING_MASK	0xc0000000u
+#define A6_FENCE_SEQ_MASK	0x3fffffffu
+#define A6_FENCE_MAKE(r, seq)	((((uint32_t)(r) & A6_RING_MASK) << A6_FENCE_RING_SHIFT) | ((uint32_t)(seq) & A6_FENCE_SEQ_MASK))
+#define A6_FENCE_RING(f)	(((uint32_t)(f) >> A6_FENCE_RING_SHIFT) & A6_RING_MASK)
+#define A6_FENCE_SEQ(f)		((uint32_t)(f) & A6_FENCE_SEQ_MASK)
+#define A6_FENCE_DIFF(a, b)	(((int32_t)(((uint32_t)(a) - (uint32_t)(b)) << 2)) >> 2)
 
 #define A6_PREEMPT_NONE		0u
 #define A6_PREEMPT_TRIGGERED	1u
@@ -90,13 +100,17 @@ void a6_chip_info_str(char *buf, size_t len);
 
 struct a6_ring_state {
 	uint32_t wptr;			/* ring write pointer, dwords */
-	uint32_t fence;			/* last 31-bit fence seq submitted (1..0x7fffffff) */
+	uint32_t fence;			/* last 30-bit fence seq submitted (1..0x3ffffffe) */
 	uint64_t submits;		/* total submits queued on this ring */
+	uint64_t switches_to;		/* GPU-54: context switches into this ring (idle or preempt) */
+	uint64_t preempts_to;		/* GPU-54: true busy preemptions into this ring */
 };
 
 struct a6_gpu {
 	uint64_t pool_pa;
-	uint64_t preempt_pa;		/* GPU-13: 10 MB 2MB-aligned preemption pool PA (0 = unavailable) */
+	uint64_t preempt_pa;		/* GPU-13/GPU-54: 2MB-aligned preemption pool PA (0 = unavailable) */
+	uint64_t preempt_size;		/* GPU-54: mapped preemption pool size (20 MB for 4 rings, 10 MB for 2 rings) */
+	uint32_t preempt_nrings;	/* GPU-54: hardware preemption rings backed by preempt_pa (0, 2, or 4) */
 	int32_t gmu_smr, gmu_cb, gmu_smr4, gpu_smr, gpu_cb;
 	uint32_t wptr;			/* ring 0 write pointer mirror, dwords */
 	uint32_t fence;			/* ring 0 last fence value mirror */
@@ -105,21 +119,24 @@ struct a6_gpu {
 	uint64_t pt_free_head;		/* GPU-36: freelist of reclaimed 4K L3 page tables (PA; 0 = empty) */
 	uint32_t pt_reclaimed;		/* GPU-36: count of reclaimed L3 page tables */
 	uint32_t perf_level;		/* GMU perf vote: 1 (257 MHz) .. 5 (585 MHz); 0 = 1 */
-	/* GPU-13: dual-ring & preemption state */
+	/* GPU-13/GPU-54: 4-ring priority & preemption state */
 	struct a6_ring_state rb[A6_NRINGS];
-	volatile uint32_t cur_ring;	/* active hardware ring (0 = high/backboardd, 1 = low/bg+apps) */
+	volatile uint32_t cur_ring;	/* active hardware ring (0=backboardd .. 3=background) */
 	volatile uint32_t next_ring;	/* target ring while preempt_state == A6_PREEMPT_TRIGGERED */
 	volatile uint32_t preempt_state; /* A6_PREEMPT_NONE | A6_PREEMPT_TRIGGERED */
 	bool preempt_ready;		/* CP_SET_PSEUDO_REG succeeded and records mapped */
 	bool preempt_dirty;		/* GPU-13: restore cluster regs once more on Ring 0 after mode -> 0 */
 	uint32_t kmd_amble_dw;		/* GPU-13: dwords in A6_KMD_AMBLE_OFF restore IB */
 	volatile uint64_t preempt_start_ts; /* CP_ALWAYS_ON ticks when switch was triggered */
-	volatile uint64_t preempt_to_r0;    /* switches Ring 1 -> Ring 0 (preemptions or idle switch) */
-	volatile uint64_t preempt_to_r0_busy; /* true preemptions while Ring 1 had work in flight */
-	volatile uint64_t preempt_to_r1;    /* switches Ring 0 -> Ring 1 */
+	volatile uint64_t preempt_to_r0;    /* switches into Ring 0 (preemptions or idle switch) */
+	volatile uint64_t preempt_to_r0_busy; /* true preemptions into Ring 0 while lower ring had work */
+	volatile uint64_t preempt_to_r1;    /* switches into non-Ring-0 rings (legacy total) */
 	volatile uint64_t preempt_sw_irqs;  /* CP_SW interrupts completed */
 	volatile uint64_t preempt_ticks_sum;
 	volatile uint64_t preempt_ticks_max;
+	volatile uint64_t preempt_r0_sw_irqs;  /* GPU-54: CP_SW completions switching to Ring 0 */
+	volatile uint64_t preempt_r0_ticks_sum;
+	volatile uint64_t preempt_r0_ticks_max;
 	volatile uint32_t preempt_errs;
 	volatile uint32_t preempt_last_err;
 };
@@ -216,8 +233,26 @@ void a6_fence_force(struct a6_gpu *g);
 /* CP_ALWAYS_ON_COUNTER (19.2 MHz) */
 uint64_t a6_timestamp(const struct a6_gpu *g);
 /* GPU ticks (19.2 MHz) a landed fence's submit took (a6_submit_ibs_async stamps its start and idle end) */
-#define A6_TS_OFF	0x1000ull	/* in the scratch page: 16-byte slots by fence */
+#define A6_TS_OFF	0x1000ull	/* in the scratch page: 16-byte slots by fence (Ring 0) */
 #define A6_TS_SLOTS	256u
+static inline uint64_t a6_ring_off_of(unsigned ring)
+{
+	switch (ring & A6_RING_MASK) {
+	case 1u: return A6_OFF_RING1;
+	case 2u: return A6_OFF_RING2;
+	case 3u: return A6_OFF_RING3;
+	default: return A6_OFF_RING;
+	}
+}
+static inline uint64_t a6_ts_off_of(unsigned ring)
+{
+	switch (ring & A6_RING_MASK) {
+	case 1u: return A6_TS_OFF_R1;
+	case 2u: return A6_TS_OFF_R2;
+	case 3u: return A6_TS_OFF_R3;
+	default: return A6_TS_OFF;
+	}
+}
 uint64_t a6_submit_time(const struct a6_gpu *g, uint32_t fence);
 
 /* 4K pages (AP=01, NC) at iova -> pa; tables from the arena. Then a6_tlb_flush. */

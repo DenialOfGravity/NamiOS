@@ -78,7 +78,7 @@ static bool pool_is_wc, pt_is_wc, preempt_is_wc;
 #define PT_EXTRA_SIZE   0x800000ULL
 static vm_offset_t pt_kva;
 static uint64_t pt_pa;
-static vm_offset_t preempt_kva;		/* GPU-13: WC kernel VA for gpu.preempt_pa (10 MB) */
+static vm_offset_t preempt_kva;		/* GPU-13/GPU-54: WC kernel VA for gpu.preempt_pa (20 MB for 4 rings) */
 static volatile int preempt_spin;
 
 unsigned long a6_preempt_lock(void);
@@ -183,7 +183,8 @@ sweet_gpu_in_pool(uint64_t pa, size_t len)
 {
 	return (pool_kva && pa >= gpu.pool_pa && pa + len <= gpu.pool_pa + A6_POOL_SIZE) ||
 	       (pt_kva && pa >= pt_pa && pa + len <= pt_pa + PT_EXTRA_SIZE) ||
-	       (preempt_kva && gpu.preempt_pa && pa >= gpu.preempt_pa && pa + len <= gpu.preempt_pa + A6_PREEMPT_POOL_SIZE);
+	       (preempt_kva && gpu.preempt_pa && gpu.preempt_size &&
+	        pa >= gpu.preempt_pa && pa + len <= gpu.preempt_pa + gpu.preempt_size);
 }
 
 /* kernel VA of pool, page-table, or preemption-record memory (in_pool) */
@@ -193,7 +194,8 @@ pool_addr(uint64_t pa)
 	if (pool_kva && pa >= gpu.pool_pa && pa < gpu.pool_pa + A6_POOL_SIZE) {
 		return pool_kva + (pa - gpu.pool_pa);
 	}
-	if (preempt_kva && gpu.preempt_pa && pa >= gpu.preempt_pa && pa < gpu.preempt_pa + A6_PREEMPT_POOL_SIZE) {
+	if (preempt_kva && gpu.preempt_pa && gpu.preempt_size &&
+	    pa >= gpu.preempt_pa && pa < gpu.preempt_pa + gpu.preempt_size) {
 		return preempt_kva + (pa - gpu.preempt_pa);
 	}
 	return pt_kva + (pa - pt_pa);
@@ -247,7 +249,8 @@ addr_is_wc(uint64_t pa)
 	if (pool_kva && pa >= gpu.pool_pa && pa < gpu.pool_pa + A6_POOL_SIZE) {
 		return pool_is_wc;
 	}
-	if (preempt_kva && gpu.preempt_pa && pa >= gpu.preempt_pa && pa < gpu.preempt_pa + A6_PREEMPT_POOL_SIZE) {
+	if (preempt_kva && gpu.preempt_pa && gpu.preempt_size &&
+	    pa >= gpu.preempt_pa && pa < gpu.preempt_pa + gpu.preempt_size) {
 		return preempt_is_wc;
 	}
 	return pt_is_wc;
@@ -687,31 +690,49 @@ sweet_gpu_init(void)
 	}
 	a6_init_state(&gpu, pool_pa_init);
 	{
-		/* GPU-13: allocate 10 MB 2MB-aligned preemption record pool from unmanaged HLOS gpool (mapped WC) */
-		uint64_t pr_pa = 0;
-		if (sweet_gpu_pool_alloc_owned_quiet(A6_PREEMPT_POOL_SIZE + A6_POOL_ALIGN, &pr_pa, -2, NULL, true) == 0) {
+		/* GPU-13/GPU-54: allocate 20 MB (4 rings) 2MB-aligned preemption pool from unmanaged HLOS gpool (mapped WC),
+		 * falling back to 10 MB (2 rings) if contiguous pool space is tight. */
+		static const struct { uint64_t sz; uint32_t nr; } tries[2] = {
+			{ A6_PREEMPT_POOL_SIZE, A6_NRINGS },
+			{ A6_PREEMPT_POOL_SIZE_2R, 2u },
+		};
+		for (unsigned t = 0; t < 2; t++) {
+			uint64_t want = tries[t].sz;
+			uint64_t pr_pa = 0;
+			if (sweet_gpu_pool_alloc_owned_quiet(want + A6_POOL_ALIGN, &pr_pa, -2, NULL, true) != 0) {
+				continue;
+			}
 			uint64_t aligned = (pr_pa + A6_POOL_ALIGN - 1) & ~(A6_POOL_ALIGN - 1);
 			if (aligned > pr_pa) {
 				sweet_gpu_pool_free(pr_pa, aligned - pr_pa);
 			}
-			uint64_t tail = (pr_pa + A6_PREEMPT_POOL_SIZE + A6_POOL_ALIGN) - (aligned + A6_PREEMPT_POOL_SIZE);
+			uint64_t tail = (pr_pa + want + A6_POOL_ALIGN) - (aligned + want);
 			if (tail > 0) {
-				sweet_gpu_pool_free(aligned + A6_PREEMPT_POOL_SIZE, tail);
+				sweet_gpu_pool_free(aligned + want, tail);
 			}
-			vm_offset_t wc = nami_kpi_io_map(aligned, A6_PREEMPT_POOL_SIZE, NAMI_IO_MAP_WCOMB);
+			vm_offset_t wc = nami_kpi_io_map(aligned, want, NAMI_IO_MAP_WCOMB);
 			if (wc != 0) {
-				bzero((void *)wc, A6_PREEMPT_POOL_SIZE);
+				bzero((void *)wc, want);
 				__asm__ volatile ("dsb sy" ::: "memory");
 				gpu.preempt_pa = aligned;
+				gpu.preempt_size = want;
+				gpu.preempt_nrings = tries[t].nr;
 				preempt_kva = wc;
 				preempt_is_wc = true;
-			} else {
-				sweet_gpu_pool_free(aligned, A6_PREEMPT_POOL_SIZE);
+				break;
 			}
+			sweet_gpu_pool_free(aligned, want);
 		}
 		int pm = 0;
 		if (PE_parse_boot_argn("sweetgpupreempt", &pm, sizeof(pm)) && pm >= 0 && pm <= 4) {
 			a6_preempt_mode = pm;
+		}
+		int pr = 0;
+		if ((PE_parse_boot_argn("namigpurings", &pr, sizeof(pr)) ||
+		     PE_parse_boot_argn("sweetgpurings", &pr, sizeof(pr))) &&
+		    (pr == 1 || pr == 2 || pr == 4)) {
+			extern int nami_gpu_priority_rings;
+			nami_gpu_priority_rings = pr;
 		}
 	}
 	uint32_t lvl = 3;	/* redfin: sweetgpufreq=1 (275), 2 (400), 3 (500), 4 (625) */
@@ -1391,7 +1412,35 @@ sysctl_sweet_gpu_protect SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_gpu, OID_AUTO, protect, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_gpu_protect, "I",
     "SWEET GPU (GPU-39): Adreno 650-family CP_PROTECT register access protection (1=on, 0=off)");
 
-/* GPU-13: dual-ring preemption mode & telemetry */
+/* GPU-13/GPU-54: 4-ring priority routing & preemption mode/telemetry */
+int nami_gpu_priority_rings = 4;	/* GPU-54: 1=single-ring, 2=legacy 2-ring (bb vs all), 4=4-ring priority (default) */
+
+static int
+sysctl_nami_gpu_priority_rings SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = __atomic_load_n(&nami_gpu_priority_rings, __ATOMIC_RELAXED), changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val != 1 && val != 2 && val != 4) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sweet_gpu_lock);
+	__atomic_store_n(&nami_gpu_priority_rings, val, __ATOMIC_RELEASE);
+	if (gpu_ready && !gpu_slumbering && gpu.preempt_ready) {
+		a6_preempt_kick(&gpu);
+	}
+	lck_mtx_unlock(&sweet_gpu_lock);
+	a6_log("preempt: priority_rings=%d (hw=%u, mode=%d, cur=%u)\n",
+	    val, gpu.preempt_nrings, a6_preempt_mode, gpu.cur_ring);
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, priority_rings, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+    sysctl_nami_gpu_priority_rings, "I",
+    "NamiOS GPU (GPU-54): active priority rings (1=single, 2=legacy 2-ring, 4=4-ring priority [default])");
+
 static int
 sysctl_sweet_gpu_preempt SYSCTL_HANDLER_ARGS
 {
@@ -1410,51 +1459,66 @@ sysctl_sweet_gpu_preempt SYSCTL_HANDLER_ARGS
 		a6_preempt_kick(&gpu);
 	}
 	lck_mtx_unlock(&sweet_gpu_lock);
-	a6_log("preempt: mode=%d (ready=%d, cur=%u, r0=%llu r1=%llu)\n",
-	    val, gpu.preempt_ready ? 1 : 0, gpu.cur_ring, gpu.rb[0].submits, gpu.rb[1].submits);
+	a6_log("preempt: mode=%d (ready=%d, rings=%d/%u, cur=%u, sub=%llu/%llu/%llu/%llu)\n",
+	    val, gpu.preempt_ready ? 1 : 0, nami_gpu_priority_rings, gpu.preempt_nrings, gpu.cur_ring,
+	    gpu.rb[0].submits, gpu.rb[1].submits, gpu.rb[2].submits, gpu.rb[3].submits);
 	return 0;
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, preempt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_gpu_preempt, "I",
-    "SWEET GPU (GPU-13): A620 dual-ring preemption (0=off/single-ring, 1=L0/yield, 2=L1+GMEM, 3=L2+GMEM, 4=L1 no-GMEM)");
+    "NamiOS GPU (GPU-13/GPU-54): A620 hardware preemption (0=off/single-ring, 1=L0/yield, 2=L1+GMEM, 3=L2+GMEM, 4=L1 no-GMEM)");
 
 static int
 sysctl_sweet_gpu_preempt_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char buf[320];
+	char buf[640];
 	lck_mtx_lock(&sweet_gpu_lock);
 	unsigned long pflags = a6_preempt_lock();
 	int mode = a6_preempt_mode;
+	int rcfg = __atomic_load_n(&nami_gpu_priority_rings, __ATOMIC_RELAXED);
 	bool ready = gpu_ready;
 	bool slumb = gpu_slumbering;
 	int pready = gpu.preempt_ready ? 1 : 0;
+	uint32_t hw_nr = gpu.preempt_nrings;
 	uint32_t cur = gpu.cur_ring, next = gpu.next_ring, pstate = gpu.preempt_state;
-	uint64_t r0_sub = gpu.rb[0].submits, r1_sub = gpu.rb[1].submits;
-	uint32_t r0_f = gpu.rb[0].fence, r1_f = gpu.rb[1].fence;
-	uint32_t r0_w = gpu.rb[0].wptr, r1_w = gpu.rb[1].wptr;
-	uint32_t r0_done = ready ? a6_ring_fence_read(&gpu, 0) : 0;
-	uint32_t r1_done = ready ? a6_ring_fence_read(&gpu, 1) : 0;
-	uint32_t r0_r = (ready && !slumb) ? a6_ring_rptr(&gpu, 0) : 0;
-	uint32_t r1_r = (ready && !slumb) ? a6_ring_rptr(&gpu, 1) : 0;
+	uint64_t rsub[A6_NRINGS], rsw[A6_NRINGS], rpre[A6_NRINGS];
+	uint32_t rf[A6_NRINGS], rdone[A6_NRINGS], rr[A6_NRINGS], rw[A6_NRINGS];
+	for (unsigned r = 0; r < A6_NRINGS; r++) {
+		rsub[r] = gpu.rb[r].submits;
+		rsw[r] = gpu.rb[r].switches_to;
+		rpre[r] = gpu.rb[r].preempts_to;
+		rf[r] = gpu.rb[r].fence;
+		rw[r] = gpu.rb[r].wptr;
+		rdone[r] = ready ? a6_ring_fence_read(&gpu, r) : 0;
+		rr[r] = (ready && !slumb) ? a6_ring_rptr(&gpu, r) : 0;
+	}
 	uint64_t to_r0 = gpu.preempt_to_r0, to_r0_busy = gpu.preempt_to_r0_busy, to_r1 = gpu.preempt_to_r1;
 	uint64_t sw = gpu.preempt_sw_irqs, ticks_sum = gpu.preempt_ticks_sum, ticks_max = gpu.preempt_ticks_max;
+	uint64_t r0_sw = gpu.preempt_r0_sw_irqs, r0_sum = gpu.preempt_r0_ticks_sum, r0_max = gpu.preempt_r0_ticks_max;
 	uint32_t errs = gpu.preempt_errs, last_err = gpu.preempt_last_err;
 	a6_preempt_unlock(pflags);
 	lck_mtx_unlock(&sweet_gpu_lock);
 	uint64_t avg_us = sw ? (ticks_sum * 10 / 192 / sw) : 0;
 	uint64_t max_us = ticks_max * 10 / 192;
-	snprintf(buf, sizeof(buf),
-	    "mode=%d ready=%d cur=%u next=%u state=%u | r0 sub=%llu f=%u/%u r/w=%x/%x | r1 sub=%llu f=%u/%u r/w=%x/%x | "
-	    "to_r0=%llu (busy=%llu) to_r1=%llu sw_irqs=%llu avg=%lluus max=%lluus errs=%u last_err=0x%x",
-	    mode, pready, cur, next, pstate,
-	    r0_sub, r0_f, r0_done, r0_r, r0_w,
-	    r1_sub, r1_f, r1_done, r1_r, r1_w,
-	    to_r0, to_r0_busy, to_r1, sw, avg_us, max_us,
-	    errs, last_err);
+	uint64_t r0_avg_us = r0_sw ? (r0_sum * 10 / 192 / r0_sw) : 0;
+	uint64_t r0_max_us = r0_max * 10 / 192;
+	int off = snprintf(buf, sizeof(buf),
+	    "mode=%d ready=%d rings=%d/%u cur=%u next=%u state=%u",
+	    mode, pready, rcfg, hw_nr, cur, next, pstate);
+	for (unsigned r = 0; r < A6_NRINGS && off > 0 && (size_t)off < sizeof(buf); r++) {
+		off += snprintf(buf + off, sizeof(buf) - (size_t)off,
+		    " | r%u sub=%llu f=%u/%u r/w=%x/%x sw=%llu pre=%llu",
+		    r, rsub[r], rf[r], rdone[r], rr[r], rw[r], rsw[r], rpre[r]);
+	}
+	if (off > 0 && (size_t)off < sizeof(buf)) {
+		(void)snprintf(buf + off, sizeof(buf) - (size_t)off,
+		    " | to_r0=%llu (busy=%llu r0_avg=%lluus r0_max=%lluus) to_other=%llu sw_irqs=%llu avg=%lluus max=%lluus errs=%u last_err=0x%x",
+		    to_r0, to_r0_busy, r0_avg_us, r0_max_us, to_r1, sw, avg_us, max_us, errs, last_err);
+	}
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, preempt_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_gpu_preempt_stats, "A", "SWEET GPU (GPU-13): A620 dual-ring preemption counters");
+    sysctl_sweet_gpu_preempt_stats, "A", "NamiOS GPU (GPU-13/GPU-54): A620 4-ring preemption counters");
 
 /* ---- hangs and resets (all with sweet_gpu_lock held) ---- */
 
@@ -1475,7 +1539,7 @@ static struct { uint32_t lo[A6_NRINGS], hi[A6_NRINGS]; int culprit; } lost[LOST_
  * stamp ring (A6_TS_SLOTS) before they are summed only count as "missed".
  */
 #define GSTAT_OWNERS    6
-static uint32_t gstat_next[A6_NRINGS] = { 1, 1 };
+static uint32_t gstat_next[A6_NRINGS] = { 1, 1, 1, 1 };
 static uint64_t gstat_abs;
 static bool gstat_force;     /* 0991: p phase: the line now, whatever the window */
 static int gstat_pid[A6_NRINGS][A6_TS_SLOTS];
@@ -1503,23 +1567,23 @@ gpu_stats_locked(void)
 		if (done == 0 && gpu.rb[r].fence == 0) {
 			continue;
 		}
-		int32_t diff = ((int32_t)((done - gstat_next[r]) << 1)) >> 1;
+		int32_t diff = A6_FENCE_DIFF(done, gstat_next[r]);
 		if (diff >= (int32_t)A6_TS_SLOTS) {
 			gstat_missed += (uint32_t)(diff - (int32_t)A6_TS_SLOTS + 1);
-			gstat_next[r] = (done - A6_TS_SLOTS + 1u) & 0x7fffffffu;
-			if (gstat_next[r] == 0) {
+			gstat_next[r] = (done - A6_TS_SLOTS + 1u) & A6_FENCE_SEQ_MASK;
+			if (gstat_next[r] == 0 || gstat_next[r] == A6_FENCE_SEQ_MASK) {
 				gstat_next[r] = 1;
 			}
 		}
-		while ((((int32_t)((done - gstat_next[r]) << 1)) >> 1) >= 0) {
+		while (A6_FENCE_DIFF(done, gstat_next[r]) >= 0) {
 			uint32_t seq = gstat_next[r];
 			uint64_t t = a6_submit_time_ring(&gpu, r, seq);
 			int pid = gstat_pid[r][seq % A6_TS_SLOTS], o;
 			if (SWEET_TRACE_ON()) {        /* 0994: the fence's raw stamps (start, end) */
 				uint64_t st[2] = { 0, 0 };
-				uint64_t ts_base = r ? A6_TS_OFF_R1 : A6_TS_OFF;
+				uint64_t ts_base = a6_ts_off_of(r);
 				a6_read(a6_pool_pa(&gpu, A6_OFF_SCRATCH + ts_base) + 16ull * (seq % A6_TS_SLOTS), st, 16);
-				SWEET_TRACE(SWT_GPU_DONE, seq | (r ? A6_FENCE_RING1 : 0u), st[0], st[1], pid);
+				SWEET_TRACE(SWT_GPU_DONE, A6_FENCE_MAKE(r, seq), st[0], st[1], pid);
 			}
 			for (o = 0; o < GSTAT_OWNERS && gstat_own[o].n && gstat_own[o].pid != pid; o++) {
 			}
@@ -1535,8 +1599,8 @@ gpu_stats_locked(void)
 			if (t > gstat_longest) {
 				gstat_longest = t;
 			}
-			gstat_next[r] = (seq + 1u) & 0x7fffffffu;
-			if (gstat_next[r] == 0) {
+			gstat_next[r] = (seq + 1u) & A6_FENCE_SEQ_MASK;
+			if (gstat_next[r] == 0 || gstat_next[r] == A6_FENCE_SEQ_MASK) {
 				gstat_next[r] = 1;
 			}
 		}
@@ -1623,8 +1687,9 @@ gpu_note_submit_locked(void)
 {
 	sweet_gpu_ensure_awake_locked();
 	if (a6_all_fences_done(&gpu)) {
-		progress_fence[0] = a6_ring_fence_read(&gpu, 0);
-		progress_fence[1] = a6_ring_fence_read(&gpu, 1);
+		for (unsigned r = 0; r < A6_NRINGS; r++) {
+			progress_fence[r] = a6_ring_fence_read(&gpu, r);
+		}
 		progress_abs = mach_absolute_time();
 	}
 	gpu_stats_locked();
@@ -1657,12 +1722,19 @@ gpu_hung_locked(uint32_t hang_ms)
 		}
 	}
 	uint32_t now_sig[4] = { a6_rd(A6_GREG(0x806)), a6_rd(A6_GREG(0x928)), a6_rd(A6_GREG(0x92a)), a6_rd(A6_GREG(0x92d)) };
-	uint32_t done0 = a6_ring_fence_read(&gpu, 0), done1 = a6_ring_fence_read(&gpu, 1);
+	uint32_t done[A6_NRINGS];
+	bool moved = false;
+	for (unsigned r = 0; r < A6_NRINGS; r++) {
+		done[r] = a6_ring_fence_read(&gpu, r);
+		if (done[r] != progress_fence[r]) {
+			moved = true;
+		}
+	}
 	uint64_t now = mach_absolute_time(), ns;
-	if (done0 != progress_fence[0] || done1 != progress_fence[1] || a6_all_fences_done(&gpu) ||
-	    memcmp(sig, now_sig, sizeof(sig))) {
-		progress_fence[0] = done0;
-		progress_fence[1] = done1;
+	if (moved || a6_all_fences_done(&gpu) || memcmp(sig, now_sig, sizeof(sig))) {
+		for (unsigned r = 0; r < A6_NRINGS; r++) {
+			progress_fence[r] = done[r];
+		}
 		progress_abs = now;
 		memcpy(sig, now_sig, sizeof(sig));
 		return false;
@@ -1677,14 +1749,18 @@ gpu_recover_locked(const char *why)
 {
 	uint64_t far;
 	uint32_t syn, fsr = a6_fault_status(&gpu, &far, &syn);
-	uint32_t done0 = a6_ring_fence_read(&gpu, 0), done1 = a6_ring_fence_read(&gpu, 1);
-	uint32_t cur = gpu.cur_ring & 1u;
-	a6_log("%s: GPU hang or fault (r0 %u/%u r1 %u/%u cur=%u pstate=%u pcntl=%x smmu fsr %x far %llx fsynr0 %x): reset\n",
-	    why, gpu.rb[0].fence, done0, gpu.rb[1].fence, done1, cur, gpu.preempt_state, a6_rd(A6_GREG(0x8a0)),
-	    fsr, far, syn);
+	uint32_t done[A6_NRINGS];
+	for (unsigned r = 0; r < A6_NRINGS; r++) {
+		done[r] = a6_ring_fence_read(&gpu, r);
+	}
+	uint32_t cur = gpu.cur_ring & A6_RING_MASK;
+	a6_log("%s: GPU hang or fault (r0 %u/%u r1 %u/%u r2 %u/%u r3 %u/%u cur=%u pstate=%u pcntl=%x smmu fsr %x far %llx fsynr0 %x): reset\n",
+	    why, gpu.rb[0].fence, done[0], gpu.rb[1].fence, done[1], gpu.rb[2].fence, done[2], gpu.rb[3].fence, done[3],
+	    cur, gpu.preempt_state, a6_rd(A6_GREG(0x8a0)), fsr, far, syn);
 	/* where the CP was: ring read pointer, IB1/IB2 (base + dwords left), SQE status */
-	a6_log("%s: rb rptr %x wptr %x (r1 %x/%x), ib1 %08x%08x rem %x, ib2 %08x%08x rem %x, rbbm status %x, sqe stat %x\n", why,
-	    a6_rd(A6_GREG(0x806)), gpu.rb[cur].wptr, a6_ring_rptr(&gpu, 1), gpu.rb[1].wptr,
+	a6_log("%s: rb cur=%u rptr %x wptr %x (r1 %x/%x r2 %x/%x r3 %x/%x), ib1 %08x%08x rem %x, ib2 %08x%08x rem %x, rbbm status %x, sqe stat %x\n", why,
+	    cur, a6_rd(A6_GREG(0x806)), gpu.rb[cur].wptr,
+	    a6_ring_rptr(&gpu, 1), gpu.rb[1].wptr, a6_ring_rptr(&gpu, 2), gpu.rb[2].wptr, a6_ring_rptr(&gpu, 3), gpu.rb[3].wptr,
 	    a6_rd(A6_GREG(0x929)), a6_rd(A6_GREG(0x928)), a6_rd(A6_GREG(0x92a)),
 	    a6_rd(A6_GREG(0x92c)), a6_rd(A6_GREG(0x92b)), a6_rd(A6_GREG(0x92d)), a6_rd(A6_GREG(0x210)),
 	    a6_rd(A6_GREG(0x908)));
@@ -1693,15 +1769,15 @@ gpu_recover_locked(const char *why)
 	    a6_rd(A6_GREG(0x0e00)), a6_rd(A6_GREG(0x8601)), a6_rd(A6_GREG(0xb601)),
 	    a6_rd(A6_GREG(0x8e08)), a6_rd(A6_GREG(0xae02)), a6_rd(A6_GREG(0xb604)), a6_rd(A6_GREG(0x8e50)));
 	uint32_t slot_idx = (uint32_t)(recoveries % LOST_RING);
-	lost[slot_idx].lo[0] = done0;
-	lost[slot_idx].hi[0] = gpu.rb[0].fence;
-	lost[slot_idx].lo[1] = done1;
-	lost[slot_idx].hi[1] = gpu.rb[1].fence;
+	for (unsigned r = 0; r < A6_NRINGS; r++) {
+		lost[slot_idx].lo[r] = done[r];
+		lost[slot_idx].hi[r] = gpu.rb[r].fence;
+	}
 	/* 0941: whose job hung (the first not done on active ring); the fence-owner ring holds it while in flight */
-	uint32_t cdone = cur ? done1 : done0;
-	int32_t cdiff = ((int32_t)((gpu.rb[cur].fence - cdone) << 1)) >> 1;
-	uint32_t next_seq = (cdone + 1u) & 0x7fffffffu;
-	if (next_seq == 0) {
+	uint32_t cdone = done[cur];
+	int32_t cdiff = A6_FENCE_DIFF(gpu.rb[cur].fence, cdone);
+	uint32_t next_seq = (cdone + 1u) & A6_FENCE_SEQ_MASK;
+	if (next_seq == 0 || next_seq == A6_FENCE_SEQ_MASK) {
 		next_seq = 1;
 	}
 	lost[slot_idx].culprit = cdiff > 0 && cdiff <= (int32_t)A6_TS_SLOTS ? gstat_pid[cur][next_seq % A6_TS_SLOTS] : -1;
@@ -1719,8 +1795,9 @@ gpu_recover_locked(const char *why)
 	}
 	a6_fence_force(&gpu);
 	nami_surface_gpu_kick();       /* GPU-19: kick after a6_recover/a6_fence_force so forced fences are visible */
-	progress_fence[0] = gpu.rb[0].fence;
-	progress_fence[1] = gpu.rb[1].fence;
+	for (unsigned r = 0; r < A6_NRINGS; r++) {
+		progress_fence[r] = gpu.rb[r].fence;
+	}
 	progress_abs = mach_absolute_time();
 	tlbva_cpre = -1;
 	thread_wakeup((event_t)&gpu_irq_chan);  /* 0999: interrupt waiters see the forced fence now */
@@ -4268,13 +4345,106 @@ sweet_gpu_ibmax(void)
 	return a6_submit_max;
 }
 
-/* GPU-42: the ring the calling process's jobs go to (as sweet_gpu_submit_v2 picks it): the compositor 0, others 1 */
+/* GPU-54: submit flag priority encoding (matches NamiGPUABI.h NativeAdrenoAbiSubmitPriority* / NativeAdrenoPriority*) */
+#define GPU_V2_FLAG_WRITES_DISP 1u
+#define GPU_V2_FLAG_PRIO_SHIFT  3u
+#define GPU_V2_FLAG_PRIO_MASK   0x38u
+#define GPU_PRIO_DEFAULT        0u
+#define GPU_PRIO_HIGH           1u
+#define GPU_PRIO_NORMAL         2u
+#define GPU_PRIO_LOW            3u
+#define GPU_PRIO_COMPOSITOR     4u
+
+enum {
+	GPU_ROLE_APP         = 0,
+	GPU_ROLE_COMPOSITOR  = 1,
+	GPU_ROLE_SPRINGBOARD = 2,
+	GPU_ROLE_BG_POSTER   = 3,
+	GPU_ROLE_BG_WIDGET   = 4,
+	GPU_ROLE_BG_DAEMON   = 5,
+};
+
+static uint8_t
+sweet_gpu_classify_self(void)
+{
+	char name[33];
+	proc_selfname(name, sizeof(name));
+	if (strncmp(name, "backboardd", 11) == 0) {
+		return GPU_ROLE_COMPOSITOR;
+	}
+	if (strncmp(name, "SpringBoard", 12) == 0) {
+		return GPU_ROLE_SPRINGBOARD;
+	}
+	if (strncmp(name, "WidgetRenderer", 14) == 0) {
+		return GPU_ROLE_BG_WIDGET;
+	}
+	if (strnstr(name, "Poster", sizeof(name)) != NULL) {
+		return GPU_ROLE_BG_POSTER;
+	}
+	if (strncmp(name, "chronod", 8) == 0 ||
+	    strncmp(name, "mediaanalysisd", 15) == 0 ||
+	    strncmp(name, "photoanalysisd", 15) == 0 ||
+	    strncmp(name, "routined", 9) == 0 ||
+	    strncmp(name, "duetexpertd", 12) == 0) {
+		return GPU_ROLE_BG_DAEMON;
+	}
+	return GPU_ROLE_APP;
+}
+
+/* GPU-42 / GPU-54: select hardware priority ring (0..3) for the calling process + submit priority flags.
+ * Lock-free (safe with or without sweet_gpu_lock). */
+unsigned sweet_gpu_submit_ring_for(uint32_t submit_flags);
+unsigned
+sweet_gpu_submit_ring_for(uint32_t submit_flags)
+{
+	if (a6_preempt_mode <= 0 || !gpu.preempt_ready || !gpu_irq_on || gpu.preempt_nrings < 2) {
+		return 0u;
+	}
+	int pid = proc_selfpid();
+	bool writes_disp = (submit_flags & GPU_V2_FLAG_WRITES_DISP) != 0;
+	bool is_bb = writes_disp || (scangate_flag_pid > 0 && pid == scangate_flag_pid);
+	uint8_t role = is_bb ? GPU_ROLE_COMPOSITOR : sweet_gpu_classify_self();
+	if (role == GPU_ROLE_COMPOSITOR) {
+		return 0u;
+	}
+	int rings_cfg = __atomic_load_n(&nami_gpu_priority_rings, __ATOMIC_RELAXED);
+	if (rings_cfg <= 1) {
+		return 0u;
+	}
+	if (rings_cfg <= 2 || gpu.preempt_nrings < 4) {
+		/* Legacy 2-ring A/B mode: Ring 0 compositor, Ring 1 everyone else (once scangate_flag_pid is known). */
+		return (scangate_flag_pid > 0) ? 1u : 0u;
+	}
+	/* 4-ring priority routing (GPU-54):
+	 *   Ring 0: backboardd / compositor (isolated above)
+	 *   Ring 1: SpringBoard / foreground high-priority (Apple priority 0)
+	 *   Ring 2: normal / app-default (Apple priority 1)
+	 *   Ring 3: background / poster / widget / snapshot / low-priority (Apple priority 2..5)
+	 */
+	uint32_t prio = (submit_flags & GPU_V2_FLAG_PRIO_MASK) >> GPU_V2_FLAG_PRIO_SHIFT;
+	if (prio == GPU_PRIO_LOW) {
+		return 3u;
+	}
+	if (role == GPU_ROLE_BG_WIDGET || role == GPU_ROLE_BG_DAEMON) {
+		return 3u;
+	}
+	if (role == GPU_ROLE_BG_POSTER) {
+		return (prio == GPU_PRIO_HIGH) ? 2u : 3u;
+	}
+	if (prio == GPU_PRIO_HIGH || prio == GPU_PRIO_COMPOSITOR) {
+		return 1u;
+	}
+	if (role == GPU_ROLE_SPRINGBOARD) {
+		return 1u;
+	}
+	return 2u;
+}
+
 unsigned sweet_gpu_submit_ring(void);
 unsigned
 sweet_gpu_submit_ring(void)
 {
-	return (a6_preempt_mode > 0 && gpu.preempt_ready && gpu_irq_on && scangate_flag_pid > 0 &&
-	       proc_selfpid() != scangate_flag_pid) ? 1u : 0u;
+	return sweet_gpu_submit_ring_for(0u);
 }
 
 /* Queue up to kern.sweet_gpu_ibmax IBs: the fence, 0 when the GPU is not usable, or 0 with *busy when the ring is full. */
@@ -4439,8 +4609,9 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		disp->pace_trace_submit(pid, gf, pt_abs, mach_absolute_time());       /* 1113: entry, gate released */
 	}
 	lck_mtx_lock(&sweet_gpu_lock);
-	/* GPU-13/GPU-19: select and re-validate ring under sweet_gpu_lock (backboardd gf & 2 -> Ring 0, apps -> Ring 1) */
-	unsigned ring = (a6_preempt_mode > 0 && gpu.preempt_ready && gpu_irq_on && scangate_flag_pid > 0 && !(gf & 2u)) ? 1u : 0u;
+	/* GPU-13/GPU-19/GPU-54: select and re-validate ring under sweet_gpu_lock (Ring 0..3 by role + queue priority) */
+	uint32_t ring_flags = (flags & GPU_V2_FLAG_PRIO_MASK) | ((gf & 2u) ? GPU_V2_FLAG_WRITES_DISP : 0u);
+	unsigned ring = sweet_gpu_submit_ring_for(ring_flags);
 	/* GPU-36: if target ring is full, wait on gpu_irq_chan outside sweet_gpu_lock instead of spinning inside submit */
 	for (unsigned rb_wait = 0; rb_wait < ring_wait_ms && gpu_ready && !gpu_slumbering && !a6_rb_has_room_ring(&gpu, ring, n); rb_wait++) {
 		lck_mtx_unlock(&sweet_gpu_lock);
@@ -4449,7 +4620,7 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		(void)assert_wait_deadline((event_t)&gpu_irq_chan, THREAD_UNINT, rdl);
 		thread_block(THREAD_CONTINUE_NULL);
 		lck_mtx_lock(&sweet_gpu_lock);
-		ring = (a6_preempt_mode > 0 && gpu.preempt_ready && gpu_irq_on && scangate_flag_pid > 0 && !(gf & 2u)) ? 1u : 0u;
+		ring = sweet_gpu_submit_ring_for(ring_flags);
 	}
 	gpu_note_submit_locked();
 	uint64_t gpu_ticks = 0;
@@ -4499,8 +4670,13 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 			uint32_t nl = a6_nlevels();
 			uint32_t top = gpu_tcap && gpu_tcap < nl ? gpu_tcap : nl;
 			if (gpu.perf_level < top) {
-				unsigned other = ring ^ 1u;
-				bool other_busy = gpu.rb[other].fence != 0 && !a6_fence_done(&gpu, gpu.rb[other].fence);
+				bool other_busy = false;
+				for (unsigned r = 0; r < A6_NRINGS; r++) {
+					if (r != ring && gpu.rb[r].fence != 0 && !a6_ring_fence_done(&gpu, r, gpu.rb[r].fence)) {
+						other_busy = true;
+						break;
+					}
+				}
 				uint32_t prev_same = pid_fence[slot].prev;
 				bool same_busy = prev_same != 0 && !a6_fence_done(&gpu, prev_same);
 				if (other_busy || same_busy) {
@@ -4603,7 +4779,7 @@ sweet_gpu_lost(uint64_t *epoch, uint32_t last_fence)
 	}
 	for (; *epoch < recoveries; (*epoch)++) {
 		uint32_t lo = lost[*epoch % LOST_RING].lo[r], hi = lost[*epoch % LOST_RING].hi[r];
-		if (last_fence && (((int32_t)((seq - lo) << 1)) >> 1) > 0 && (((int32_t)((hi - seq) << 1)) >> 1) >= 0) {
+		if (last_fence && A6_FENCE_DIFF(seq, lo) > 0 && A6_FENCE_DIFF(hi, seq) >= 0) {
 			hit = true;
 		}
 	}
@@ -4635,7 +4811,7 @@ sweet_gpu_lost_spare(uint64_t *epoch, uint32_t last_fence, int self_pid, uint32_
 	for (; *epoch < recoveries; (*epoch)++) {
 		uint32_t lo = lost[*epoch % LOST_RING].lo[r], hi = lost[*epoch % LOST_RING].hi[r];
 		int culprit = lost[*epoch % LOST_RING].culprit;
-		if (last_fence && (((int32_t)((seq - lo) << 1)) >> 1) > 0 && (((int32_t)((hi - seq) << 1)) >> 1) >= 0) {
+		if (last_fence && A6_FENCE_DIFF(seq, lo) > 0 && A6_FENCE_DIFF(hi, seq) >= 0) {
 			if (spare && culprit >= 0 && culprit != self_pid) {
 				(*spared)++;
 				a6_log("reset by pid %d's job: pid %d's queued work (fence 0x%x) lost, not reported to it\n", culprit,

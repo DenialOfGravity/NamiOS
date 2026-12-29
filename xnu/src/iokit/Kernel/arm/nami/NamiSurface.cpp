@@ -1983,8 +1983,9 @@ sweet_surface_set_purgeable(NamiSurface *s, uint32_t newState, uint32_t *oldStat
 			s->memory = NULL;
 			s->kernelMap = NULL;
 			s->pa0 = 0;
-			s->cohWriteFence[0] = 0;
-			s->cohWriteFence[1] = 0;
+			for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+				__atomic_store_n(&s->cohWriteFence[r], 0, __ATOMIC_RELEASE);
+			}
 			__atomic_store_n(&s->cohDirtyTracked, 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&s->cohClean, 0, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&s->cohDirtyGen, 1, __ATOMIC_ACQ_REL);
@@ -2068,8 +2069,9 @@ sweet_surface_set_purgeable(NamiSurface *s, uint32_t newState, uint32_t *oldStat
 			IOLockLock(sweet_surface_lock);
 			s->memory = newMem;
 			s->pa0 = newPa;
-			s->cohWriteFence[0] = 0;
-			s->cohWriteFence[1] = 0;
+			for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+				__atomic_store_n(&s->cohWriteFence[r], 0, __ATOMIC_RELEASE);
+			}
 			__atomic_store_n(&s->cohDirtyTracked, 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&s->cohClean, 0, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&s->cohDirtyGen, 1, __ATOMIC_ACQ_REL);
@@ -4031,13 +4033,13 @@ sweet_inuse_stats_locked(void)
 	    st_importMiss, st_lockWait, st_lockWaitNs / 1000, st_lockWaitLate);
 }
 
-/* GPU-42: a ring's newest fence (f[bit 31 of the fence]); its 31-bit numbers compare within the ring only */
+/* GPU-42 / GPU-54: a ring's newest fence (f[bits 30..31]); 30-bit sequences compare within the same ring only */
 static bool
-sweet_inuse_note_fence(uint32_t f[2], uint32_t fence)
+sweet_inuse_note_fence(uint32_t f[NAMI_SURF_MAX_RINGS], uint32_t fence)
 {
-	uint32_t *slot = &f[(fence >> 31) & 1u];
+	uint32_t *slot = &f[(fence >> NAMI_SURF_FENCE_RING_SHIFT) & NAMI_SURF_FENCE_RING_MASK];
 	uint32_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
-	if (fence == 0 || (cur != 0 && (int32_t)((fence - cur) << 1) <= 0)) {
+	if (fence == 0 || (cur != 0 && (int32_t)((fence - cur) << NAMI_SURF_FENCE_SEQ_SHIFT) <= 0)) {
 		return false;
 	}
 	__atomic_store_n(slot, fence, __ATOMIC_RELEASE);
@@ -4047,7 +4049,12 @@ sweet_inuse_note_fence(uint32_t f[2], uint32_t fence)
 static bool
 sweet_inuse_no_fence(const NamiSurface *s)
 {
-	return s->gpuFence[0] == 0 && s->gpuFence[1] == 0;
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		if (s->gpuFence[r] != 0) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /*
@@ -4070,20 +4077,22 @@ sweet_inuse_loop(void *arg __unused)
 			NamiSurface *s = sweet_inuse_held[i];
 			bool late = now - s->gpuHoldAbs > two_s;
 			bool cancelled = s->gpuPending == 0 && sweet_inuse_no_fence(s);
-			bool done = s->gpuPending == 0 && !cancelled &&
-			    (s->gpuFence[0] == 0 || nami_gpu_fence_done(s->gpuFence[0])) &&
-			    (s->gpuFence[1] == 0 || nami_gpu_fence_done(s->gpuFence[1]));
+			bool done = s->gpuPending == 0 && !cancelled;
+			for (uint32_t r = 0; done && r < NAMI_SURF_MAX_RINGS; r++) {
+				if (s->gpuFence[r] != 0 && !nami_gpu_fence_done(s->gpuFence[r])) {
+					done = false;
+				}
+			}
 			if (done || cancelled || late || mode == 0 || (mode & 4) != 0) {
 				bool had_pend = s->gpuPending != 0 || s->gpuWritePending != 0;
 				__atomic_store_n(&s->gpuHold, 0, __ATOMIC_RELAXED);
 				s->gpuPending = 0;
 				s->gpuWritePending = 0;
-				__atomic_store_n(&s->gpuPendingRing[0], 0, __ATOMIC_RELEASE);
-				__atomic_store_n(&s->gpuPendingRing[1], 0, __ATOMIC_RELEASE);
-				__atomic_store_n(&s->gpuWritePendingRing[0], 0, __ATOMIC_RELEASE);
-				__atomic_store_n(&s->gpuWritePendingRing[1], 0, __ATOMIC_RELEASE);
-				__atomic_store_n(&s->gpuFence[0], 0, __ATOMIC_RELEASE);
-				__atomic_store_n(&s->gpuFence[1], 0, __ATOMIC_RELEASE);
+				for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+					__atomic_store_n(&s->gpuPendingRing[r], 0, __ATOMIC_RELEASE);
+					__atomic_store_n(&s->gpuWritePendingRing[r], 0, __ATOMIC_RELEASE);
+					__atomic_store_n(&s->gpuFence[r], 0, __ATOMIC_RELEASE);
+				}
 				sweet_surface_publish_use(s);
 				__atomic_fetch_add(&sweet_inuse_st.holdEnd, 1, __ATOMIC_RELAXED);
 				if (late) {
@@ -4190,7 +4199,7 @@ nami_surface_gpu_hold_impl(const uint32_t *ids, const uint64_t *pas, const uint8
 			if (has_pend) {
 				uint8_t raw = pend[i];
 				uint8_t pbit = raw & 3u;
-				uint32_t pring = (raw >> 2) & 1u;
+				uint32_t pring = (raw >> 2) & NAMI_SURF_FENCE_RING_MASK;
 				pend[i] = 0;
 				if (s->pa0 == pas[i] && s->gpuHold != 0) {
 					if (s->gpuPending > 0 && --s->gpuPending == 0) {
@@ -4268,20 +4277,19 @@ nami_surface_gpu_hold_impl(const uint32_t *ids, const uint64_t *pas, const uint8
 				pend[i] = 0;
 			}
 		} else if (fence == SWEET_SURF_FENCE_PENDING) {
-			uint32_t pring = queue_id & 1u;
+			uint32_t pring = queue_id & NAMI_SURF_FENCE_RING_MASK;
 			uint8_t pbit = (writes != NULL && writes[i]) ? 2 : 1;
 			uint8_t penc = (uint8_t)((pring << 2) | pbit);
 			if (s->gpuHold == 0) {
 				if (sweet_inuse_n < SWEET_INUSE_MAX) {
 					kept = true;
-					__atomic_store_n(&s->gpuFence[0], 0, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuFence[1], 0, __ATOMIC_RELEASE);
 					s->gpuPending = 1;
 					s->gpuWritePending = (pbit == 2) ? 1 : 0;
-					__atomic_store_n(&s->gpuPendingRing[0], pring == 0 ? 1u : 0u, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuPendingRing[1], pring == 1 ? 1u : 0u, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuWritePendingRing[0], (pbit == 2 && pring == 0) ? 1u : 0u, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuWritePendingRing[1], (pbit == 2 && pring == 1) ? 1u : 0u, __ATOMIC_RELEASE);
+					for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+						__atomic_store_n(&s->gpuFence[r], 0, __ATOMIC_RELEASE);
+						__atomic_store_n(&s->gpuPendingRing[r], pring == r ? 1u : 0u, __ATOMIC_RELEASE);
+						__atomic_store_n(&s->gpuWritePendingRing[r], (pbit == 2 && pring == r) ? 1u : 0u, __ATOMIC_RELEASE);
+					}
 					s->gpuHoldAbs = now;
 					__atomic_store_n(&s->gpuHold, 1, __ATOMIC_RELAXED);
 					uint32_t nn = sweet_inuse_n + 1;
@@ -4315,7 +4323,7 @@ nami_surface_gpu_hold_impl(const uint32_t *ids, const uint64_t *pas, const uint8
 			if (pend == NULL || pend[i] != 0) {
 				uint8_t raw = pend != NULL ? pend[i] : 1;
 				uint8_t pbit = raw & 3u;
-				uint32_t pring = (raw >> 2) & 1u;
+				uint32_t pring = (raw >> 2) & NAMI_SURF_FENCE_RING_MASK;
 				if (pend != NULL) {
 					pend[i] = 0;
 				}
@@ -4348,7 +4356,7 @@ nami_surface_gpu_hold_impl(const uint32_t *ids, const uint64_t *pas, const uint8
 			if (pend != NULL && pend[i] != 0) {
 				uint8_t raw = pend[i];
 				uint8_t pbit = raw & 3u;
-				uint32_t pring = (raw >> 2) & 1u;
+				uint32_t pring = (raw >> 2) & NAMI_SURF_FENCE_RING_MASK;
 				pend[i] = 0;
 				if (s->gpuHold != 0) {
 					if (s->gpuPending > 0 && --s->gpuPending == 0) {
@@ -4374,8 +4382,9 @@ nami_surface_gpu_hold_impl(const uint32_t *ids, const uint64_t *pas, const uint8
 			if (s->gpuHold == 0) {
 				if (sweet_inuse_n < SWEET_INUSE_MAX) {
 					kept = true;
-					__atomic_store_n(&s->gpuFence[0], 0, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuFence[1], 0, __ATOMIC_RELEASE);
+					for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+						__atomic_store_n(&s->gpuFence[r], 0, __ATOMIC_RELEASE);
+					}
 					(void)sweet_inuse_note_fence(s->gpuFence, fence);
 					s->gpuHoldAbs = now;
 					__atomic_store_n(&s->gpuHold, 1, __ATOMIC_RELAXED);
@@ -4487,7 +4496,7 @@ nami_surface_gpu_hold_handles_impl(void *const *handles, const uint8_t *writes,
 			if (has_pend) {
 				uint8_t raw = pend[i];
 				uint8_t pbit = raw & 3u;
-				uint32_t pring = (raw >> 2) & 1u;
+				uint32_t pring = (raw >> 2) & NAMI_SURF_FENCE_RING_MASK;
 				pend[i] = 0;
 				if (s->gpuHold != 0) {
 					if (s->gpuPending > 0 && --s->gpuPending == 0) {
@@ -4544,20 +4553,19 @@ nami_surface_gpu_hold_handles_impl(void *const *handles, const uint8_t *writes,
 			continue;
 		}
 		if (fence == SWEET_SURF_FENCE_PENDING) {
-			uint32_t pring = queue_id & 1u;
+			uint32_t pring = queue_id & NAMI_SURF_FENCE_RING_MASK;
 			uint8_t pbit = (writes != NULL && writes[i]) ? 2 : 1;
 			uint8_t penc = (uint8_t)((pring << 2) | pbit);
 			if (s->gpuHold == 0) {
 				if (sweet_inuse_n < SWEET_INUSE_MAX) {
 					s->retain(); /* table owns a ref until sweeper drops it */
-					__atomic_store_n(&s->gpuFence[0], 0, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuFence[1], 0, __ATOMIC_RELEASE);
 					s->gpuPending = 1;
 					s->gpuWritePending = (pbit == 2) ? 1 : 0;
-					__atomic_store_n(&s->gpuPendingRing[0], pring == 0 ? 1u : 0u, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuPendingRing[1], pring == 1 ? 1u : 0u, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuWritePendingRing[0], (pbit == 2 && pring == 0) ? 1u : 0u, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuWritePendingRing[1], (pbit == 2 && pring == 1) ? 1u : 0u, __ATOMIC_RELEASE);
+					for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+						__atomic_store_n(&s->gpuFence[r], 0, __ATOMIC_RELEASE);
+						__atomic_store_n(&s->gpuPendingRing[r], pring == r ? 1u : 0u, __ATOMIC_RELEASE);
+						__atomic_store_n(&s->gpuWritePendingRing[r], (pbit == 2 && pring == r) ? 1u : 0u, __ATOMIC_RELEASE);
+					}
 					s->gpuHoldAbs = now;
 					__atomic_store_n(&s->gpuHold, 1, __ATOMIC_RELAXED);
 					uint32_t nn = sweet_inuse_n + 1;
@@ -4591,7 +4599,7 @@ nami_surface_gpu_hold_handles_impl(void *const *handles, const uint8_t *writes,
 			if (pend == NULL || pend[i] != 0) {
 				uint8_t raw = pend != NULL ? pend[i] : 1;
 				uint8_t pbit = raw & 3u;
-				uint32_t pring = (raw >> 2) & 1u;
+				uint32_t pring = (raw >> 2) & NAMI_SURF_FENCE_RING_MASK;
 				if (pend != NULL) {
 					pend[i] = 0;
 				}
@@ -4624,7 +4632,7 @@ nami_surface_gpu_hold_handles_impl(void *const *handles, const uint8_t *writes,
 			if (pend != NULL && pend[i] != 0) {
 				uint8_t raw = pend[i];
 				uint8_t pbit = raw & 3u;
-				uint32_t pring = (raw >> 2) & 1u;
+				uint32_t pring = (raw >> 2) & NAMI_SURF_FENCE_RING_MASK;
 				pend[i] = 0;
 				if (s->gpuHold != 0) {
 					if (s->gpuPending > 0 && --s->gpuPending == 0) {
@@ -4650,8 +4658,9 @@ nami_surface_gpu_hold_handles_impl(void *const *handles, const uint8_t *writes,
 			if (s->gpuHold == 0) {
 				if (sweet_inuse_n < SWEET_INUSE_MAX) {
 					s->retain();
-					__atomic_store_n(&s->gpuFence[0], 0, __ATOMIC_RELEASE);
-					__atomic_store_n(&s->gpuFence[1], 0, __ATOMIC_RELEASE);
+					for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+						__atomic_store_n(&s->gpuFence[r], 0, __ATOMIC_RELEASE);
+					}
 					(void)sweet_inuse_note_fence(s->gpuFence, fence);
 					s->gpuHoldAbs = now;
 					__atomic_store_n(&s->gpuHold, 1, __ATOMIC_RELAXED);
@@ -4688,7 +4697,8 @@ void
 sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence,
     uint8_t *pend)
 {
-	uint32_t qid = (fence == SWEET_SURF_FENCE_PENDING) ? nami_gpu_submit_ring() : ((fence >> 31) & 1u);
+	uint32_t qid = (fence == SWEET_SURF_FENCE_PENDING) ? nami_gpu_submit_ring() :
+	    ((fence >> NAMI_SURF_FENCE_RING_SHIFT) & NAMI_SURF_FENCE_RING_MASK);
 	uint64_t f64 = (fence == SWEET_SURF_FENCE_PENDING) ? NAMI_SURF_FENCE_PENDING :
 	    (fence == SWEET_SURF_FENCE_CANCEL) ? NAMI_SURF_FENCE_CANCEL : (uint64_t)fence;
 	nami_surface_gpu_hold_impl(ids, pas, writes, n, qid, f64, pend);
@@ -4698,7 +4708,7 @@ void
 sweet_surface_xring_sample(NamiSurface *s, uint32_t other, bool wait_pending, uint64_t dl_abs,
     uint32_t *write_fence_out, uint32_t *use_fence_out)
 {
-	other &= 1u;
+	other &= NAMI_SURF_FENCE_RING_MASK;
 	if (!wait_pending || __atomic_load_n(&s->gpuWritePendingRing[other], __ATOMIC_ACQUIRE) == 0) {
 		*write_fence_out = __atomic_load_n(&s->gpuWriteFence[other], __ATOMIC_ACQUIRE);
 		*use_fence_out = __atomic_load_n(&s->gpuFence[other], __ATOMIC_ACQUIRE);
@@ -4752,14 +4762,20 @@ sweet_inuse_lock_wait(NamiSurface *s, bool readOnly)
 		}
 		IOLockSleepDeadline(sweet_inuse_lock, &sweet_inuse_pend_chan, dl, THREAD_UNINT);
 	}
-	uint32_t f[2] = { s->gpuWriteFence[0], s->gpuWriteFence[1] };
+	uint32_t f[NAMI_SURF_MAX_RINGS];
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		f[r] = s->gpuWriteFence[r];
+	}
 	if (!readOnly && s->gpuHold != 0) {
-		(void)sweet_inuse_note_fence(f, s->gpuFence[0]);
-		(void)sweet_inuse_note_fence(f, s->gpuFence[1]);
+		for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+			if (s->gpuFence[r] != 0) {
+				(void)sweet_inuse_note_fence(f, s->gpuFence[r]);
+			}
+		}
 	}
 	IOLockUnlock(sweet_inuse_lock);
 	bool waited = false, late = false;
-	for (uint32_t r = 0; r < 2; r++) {
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
 		if (f[r] == 0 || nami_gpu_fence_done(f[r])) {
 			continue;
 		}

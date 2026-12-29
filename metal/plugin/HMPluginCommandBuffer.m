@@ -331,35 +331,39 @@ HM_REFUSES_OUT_LOUD
 /*
  * What the system's daemons send a queue first (backboardd and mediaserverd: 58 -setGPUPriority: and 30
  * -setCompletionQueue: in a hundred seconds, each one an unrecognized-selector abort until answered). Both are required
- * members of <MTLCommandQueueSPI>, which is declared in the AGX bundle and so in no process here. -setGPUPriority: is
- * not bookkeeping in Apple's driver -- the number goes to the GPU's scheduler -- but hakios-metal has one ring and one
- * priority, so the number is remembered, reported back and said once not to schedule anything. The range check is
- * Apple's own (0..5, and 3 is background-only), and like Apple's it reports rather than refuses.
+ * members of <MTLCommandQueueSPI>, which is declared in the AGX bundle and so in no process here.
+ * GPU-54: map Apple GPU priority (0=high, 1=normal, 2/3/4/5=low/bg) onto NamiOS's 4-ring priority ABI
+ * (1=High/Ring 1, 2=Normal/Ring 2, 3=Low/Ring 3; Ring 0 stays reserved for backboardd).
  */
+static unsigned
+hm_map_apple_gpu_priority(NSUInteger priority)
+{
+	if (priority == 0) return 1u;          /* NativeAdrenoPriorityHigh   -> Ring 1 */
+	if (priority == 1) return 2u;          /* NativeAdrenoPriorityNormal -> Ring 2 */
+	return 3u;                             /* NativeAdrenoPriorityLow    -> Ring 3 */
+}
+
 - (BOOL)setGPUPriority:(NSUInteger)priority
 {
 	if (priority > 5 || priority == 3) {
 		HM_ONCE("GPU priority %lu is outside what Apple's _validateGPUPriority allows (0..5, 3 background-only); kept as asked\n",
 			(unsigned long)priority);
 	}
-	HM_ONCE("a GPU priority of %lu was asked for; this plug-in has one ring and one priority, so the number is remembered "
-		"and reported back but nothing schedules by it\n", (unsigned long)priority);
 	_gpuPriority = priority;
+	if (_queue != NULL) {
+		hakios_metal_queue_set_priority(_queue, hm_map_apple_gpu_priority(priority));
+	}
 	return YES;
 }
 
 - (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset
 {
-	if (offset != 0) {
-		HM_ONCE("a GPU priority offset of %u is ignored: one ring has no bands to be placed in\n", (unsigned)offset);
-	}
+	(void)offset;
 	return [self setGPUPriority:priority];
 }
 
 - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority
 {
-	HM_ONCE("a background GPU priority of %lu was asked for; remembered, not honoured, as the foreground one\n",
-		(unsigned long)priority);
 	_backgroundGPUPriority = priority;
 	return YES;
 }

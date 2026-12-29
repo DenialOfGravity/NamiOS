@@ -1993,7 +1993,7 @@ static void t_gpu53caps(void)
 	ok &= (getB("supportsBufferWithIOSurface") == 1);
 	ok &= (getB("supports32BitFloatFiltering") == 1 && getB("supportsSIMDReduction") == 1 && getB("supportsSIMDShufflesAndBroadcast") == 1);
 	ok &= (getB("supportsQuadShufflesAndBroadcast") == 1 && getB("supportsQuadGroup") == 1 && getB("supportsSIMDGroup") == 1);
-	ok &= (getB("supportsSIMDShuffleAndFill") == 0); /* gated off until GPU-55 */
+	ok &= (getB("supportsSIMDShuffleAndFill") == 1); /* enabled in GPU-55 Stage 2a (G2.2) */
 	/* supportsProgrammableBlending stays at _MTLDevice Apple2 baseline (1 for framebuffer fetch) without raising maxFramebufferStorageBits (GPU-52) */
 	ok &= (getB("supportsProgrammableBlending") == 1);
 	ok &= (getB("supportsArrayOfTextures") == 1 && getB("supportsWritableArrayOfTextures") == 1);

@@ -358,7 +358,7 @@ def cmd_cycle(a: argparse.Namespace) -> int:
     deadline = time.time() + a.wait
     up = False
     while time.time() < deadline:
-        chk = subprocess.run([pa_bin, 'sh', '/var/local/bin/sctl -n kern.uuid nami.board.kexts'],
+        chk = subprocess.run([pa_bin, 'sh', '/var/local/bin/sctl -n kern.uuid; /var/local/bin/sctl -n nami.board.kexts'],
                              capture_output=True, text=True, env=env)
         if chk.returncode == 0 and chk.stdout.strip():
             lines = [ln.strip() for ln in chk.stdout.splitlines() if ln.strip()]

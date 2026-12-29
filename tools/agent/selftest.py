@@ -40,17 +40,17 @@ def default_pa_cmd() -> str:
 
 
 def parse_klog_crash_count(output: str) -> Optional[int]:
-    """Parse `pa27 klog --count 'panic|CRASH'` output into an integer match count."""
+    """Parse `pa27 klog` output into an integer panic+CRASH count (ignores benign ReportCrashService spawn lines)."""
     if not output:
         return None
-    # Primary line emitted by pa_klog --count: "count /panic|CRASH/: 3"
-    m = re.search(r'^count\s+/[^/]+/:\s*(\d+)\s*$', output, re.M)
-    if m:
-        return int(m.group(1))
-    # Fallback: parse summary line "PA 0x...: N lines, panic P, CRASH C, watchdog W -> logs/klog.txt"
+    # Prefer pa_klog's authoritative header counts: "PA 0x...: N lines, panic P, CRASH C, watchdog W -> logs/klog.txt"
     m2 = re.search(r'\bpanic\s+(\d+)\s*,\s*CRASH\s+(\d+)\b', output)
     if m2:
         return int(m2.group(1)) + int(m2.group(2))
+    # Fallback for mocked/filtered count output: "count /panic|CRASH/: 3"
+    m = re.search(r'^count\s+/[^/]+/:\s*(\d+)\s*$', output, re.M)
+    if m:
+        return int(m.group(1))
     # Bare integer output (e.g. simplified mocks)
     stripped = output.strip()
     if re.fullmatch(r'\d+', stripped):

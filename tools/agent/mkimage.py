@@ -583,27 +583,38 @@ def collect_and_verify_kexts(kexts_env, image_name=None, kernel_uuid=None, mp_di
 
 
 def default_base_from_manifest():
-    """Pick the newest valid base image from $PF27/lab/state/redfin.toml or REPO/state/redfin.toml ([flashed] vs [boot])."""
+    """Pick the newest valid base image from $PF27/lab/state/redfin.toml, REPO/state/redfin.toml, or state/{flashed-boot,booted}.json."""
     repo = os.path.expanduser(os.environ.get('REPO', '~/ios27-redfin'))
     toml_p = _resolve_manifest_path(repo)
-    if not toml_p:
-        return 'r47a'
-    try:
-        import tomllib
-        m = tomllib.loads(open(toml_p, 'rb').read().decode())
-        cands = []
-        for prio, sec in ((1, 'flashed'), (0, 'boot')):
-            bimg = (m.get(sec) or {}).get('image', '')
-            if not bimg:
+    cands = []
+    if toml_p:
+        try:
+            import tomllib
+            m = tomllib.loads(open(toml_p, 'rb').read().decode())
+            for prio, sec in ((1, 'flashed'), (0, 'boot')):
+                bimg = (m.get(sec) or {}).get('image', '')
+                if not bimg:
+                    continue
+                p = os.path.join(P, bimg, f'redfin-{bimg}.img')
+                if os.path.isfile(p):
+                    cands.append((os.path.getmtime(p), prio, bimg))
+        except Exception:
+            pass
+    if not cands:
+        for prio, fname in ((1, 'flashed-boot.json'), (0, 'booted.json')):
+            jp = os.path.join(P, 'state', fname)
+            if not os.path.isfile(jp):
                 continue
-            p = os.path.join(P, bimg, f'redfin-{bimg}.img')
-            if os.path.isfile(p):
-                cands.append((os.path.getmtime(p), prio, bimg))
-        if cands:
-            cands.sort(reverse=True)
-            return cands[0][2]
-    except Exception:
-        pass
+            try:
+                bimg = str(json.load(open(jp)).get('image') or '').strip()
+                p = os.path.join(P, bimg, f'redfin-{bimg}.img') if bimg else ''
+                if p and os.path.isfile(p):
+                    cands.append((os.path.getmtime(p), prio, bimg))
+            except Exception:
+                pass
+    if cands:
+        cands.sort(reverse=True)
+        return cands[0][2]
     return 'r47a'
 
 

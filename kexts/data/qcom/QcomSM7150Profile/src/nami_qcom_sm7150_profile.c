@@ -12,6 +12,7 @@
 #include "nami_profile.h"
 #include "nami_a6xx_profile.h"
 #include "nami_qcom_pmic_profile.h"
+#include "nami_mdss_profile.h"
 
 /* ---- Adreno 618 (SM7150 / sdmmagpie) structural hardware tables ---- */
 
@@ -176,6 +177,37 @@ static const struct nami_qcom_pmic_profile sm7150_pmic_profile = {
 	.pdc_pmic_pin      = 1u,
 };
 
+/* ---- Qualcomm SM7150 MDSS / DPU 5.2 display & QSEED3LITE profile (SYS-60; unverified on silicon) ---- */
+
+static const struct nami_mdss_profile sm7150_mdss_profile = {
+	.name                 = "SM7150 DPU 5.2",
+	.soc                  = "sm7150",
+	.silicon_verified     = false,
+	.dpu_major            = 5u,
+	.dpu_minor            = 2u,
+	.scaler_kind          = NAMI_MDSS_SCALER_QSEED3LITE,
+	.ubwc_dec_version     = 2u,
+	.ubwc_enc_version     = 2u,
+	.ubwc_hbb             = 14u,
+	.ubwc_swizzle         = 6u,
+	.ubwc_macrotile       = 0u,
+	.ubwc_has_ctrl2       = false,
+	.ubwc_static_force    = false,
+	.reserved0            = 0u,
+	.mdss_ubwc_static     = 0x10u, /* msm_mdss_setup_ubwc_dec_20: (swz & 1) | ((hbb - 13) << 4) */
+	.ubwc_ctrl2           = 0u,
+	.ubwc_pred_mode       = 0u,
+	.mdp_smmu_sid         = 0x800u,
+	.mdp_smmu_mask        = 0x440u,
+	.max_scaler_linewidth = 2560u,
+	.m2_preload_h         = 5u,
+	.m2_preload_v         = 3u,
+	.num_ctls             = 6u,
+	.num_vigs             = 2u,
+	.num_dmas             = 3u,
+	.has_dest_scaler      = true,
+};
+
 static const struct nami_profile_desc sm7150_gpu_chipid_desc = {
 	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
 	.domain           = NAMI_A6XX_PROFILE_DOMAIN,
@@ -215,6 +247,45 @@ static const struct nami_profile_desc sm7150_pmic_desc = {
 	.data_size        = sizeof(sm7150_pmic_profile),
 };
 
+static const struct nami_profile_desc sm7150_mdss_soc_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_MDSS_PROFILE_DOMAIN,
+	.key              = "sm7150",
+	.owner            = "QcomSM7150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_MDSS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7150_mdss_profile,
+	.data_size        = sizeof(sm7150_mdss_profile),
+};
+
+static const struct nami_profile_desc sm7150_mdss_compat_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_MDSS_PROFILE_DOMAIN,
+	.key              = "qcom,sm7150",
+	.owner            = "QcomSM7150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_MDSS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7150_mdss_profile,
+	.data_size        = sizeof(sm7150_mdss_profile),
+};
+
+static const struct nami_profile_desc sm7150_mdss_magpie_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_MDSS_PROFILE_DOMAIN,
+	.key              = "qcom,sdmmagpie",
+	.owner            = "QcomSM7150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_MDSS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7150_mdss_profile,
+	.data_size        = sizeof(sm7150_mdss_profile),
+};
+
 #ifndef KERNEL
 void nami_qcom_sm7150_profile_init(void);
 void
@@ -226,6 +297,9 @@ nami_qcom_sm7150_profile_init(void)
 	(void)nami_profile_register(&sm7150_gpu_chipid_desc);
 	(void)nami_profile_register(&sm7150_gpu_model_desc);
 	(void)nami_profile_register(&sm7150_pmic_desc);
+	(void)nami_profile_register(&sm7150_mdss_soc_desc);
+	(void)nami_profile_register(&sm7150_mdss_compat_desc);
+	(void)nami_profile_register(&sm7150_mdss_magpie_desc);
 }
 #ifdef KERNEL
 NAMI_PROFILE_INIT_ENTRY("qcom-sm7150-profile", nami_qcom_sm7150_profile_init);

@@ -46,7 +46,9 @@
 #include "../../hid/SweetMotion.h"
 #include "nami_stall.h"      /* 1311 */
 #include "nami_display.h"
-#include "nami_qcom_chip.h"
+#include <pexpert/arm64/nami_board.h>
+#include "nami_fdt.h"
+#include "nami_mdss_profile.h"
 #include "nami_qcom_soc.h"
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -2243,12 +2245,34 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 	return true;
 }
 
-/* SM7250 Adreno 620 / MDSS SDE UBWC 3 parameters (moved from generic NamiSurface.h in SYS-55). */
-#define SWEET_UBWC_VERSION 3u
-#define SWEET_UBWC_HBB     14u
+/* SYS-60 step 4: resolved "display.mdss" hardware profile (NULL when chip has no registered profile). */
+static const struct nami_mdss_profile *sweet_mdss_prof;
+static bool sweet_mdss_prof_probed;
+
+static const struct nami_mdss_profile *
+sweet_mdss_profile(void)
+{
+	if (!__atomic_load_n(&sweet_mdss_prof_probed, __ATOMIC_ACQUIRE)) {
+		struct nami_profile_info pinfo;
+		const struct nami_mdss_profile *p = nami_mdss_profile_active(&pinfo);
+		__atomic_store_n(&sweet_mdss_prof, p, __ATOMIC_RELEASE);
+		__atomic_store_n(&sweet_mdss_prof_probed, true, __ATOMIC_RELEASE);
+		if (p != NULL) {
+			IOLog("SWEET FB: display profile '%s' (soc '%s', DPU %u.%u, UBWC dec %u/enc %u hbb %u, "
+			    "scaler %s, sid %#x/%#x, owner %s%s)\n",
+			    p->name, p->soc, p->dpu_major, p->dpu_minor,
+			    p->ubwc_dec_version, p->ubwc_enc_version, p->ubwc_hbb,
+			    p->scaler_kind == NAMI_MDSS_SCALER_QSEED3LITE ? "qseed3lite" :
+			    p->scaler_kind == NAMI_MDSS_SCALER_QSEED3 ? "qseed3" : "none",
+			    p->mdp_smmu_sid, p->mdp_smmu_mask, pinfo.owner,
+			    p->silicon_verified ? "" : ", unverified");
+		}
+	}
+	return __atomic_load_n(&sweet_mdss_prof, __ATOMIC_ACQUIRE);
+}
 
 /*
- * 1111 / SYS-55: Qualcomm UBWC RGBA8888 layout callback (TILE6_3 / COLOR_FMT_RGBA8888_UBWC):
+ * 1111 / SYS-55 / SYS-60: Qualcomm UBWC RGBA8888 layout callback (TILE6_3 / COLOR_FMT_RGBA8888_UBWC):
  * 16x4-pixel blocks, one meta byte each; meta pitch align(ceil(W/16), 64),
  * meta rows align(ceil(H/4), 16), meta plane 4 KiB aligned; colour pitch align(W*4, 256),
  * colour rows align(H, 16), colour plane 4 KiB aligned. Meta at 0, colour after it.
@@ -2257,7 +2281,9 @@ static int
 sweet_qcom_ubwc_compute_layout(void *ctx __unused, uint32_t width, uint32_t height,
     uint32_t pixel_format, uint64_t max_bytes, struct nami_display_mod_layout *out)
 {
-	if (nami_surface_scan_mod_boot() == 0 || pixel_format != 0x42475241u /* 'BGRA' */) {
+	const struct nami_mdss_profile *prof = sweet_mdss_profile();
+	if (prof == NULL || prof->ubwc_enc_version == 0 || prof->ubwc_hbb < 13u ||
+	    nami_surface_scan_mod_boot() == 0 || pixel_format != 0x42475241u /* 'BGRA' */) {
 		return ENOTSUP;
 	}
 	uint32_t mp  = (((width + 15u) / 16u) + 63u) & ~63u;
@@ -2270,13 +2296,13 @@ sweet_qcom_ubwc_compute_layout(void *ctx __unused, uint32_t width, uint32_t heig
 		return EOVERFLOW;
 	}
 	out->modifier     = NAMI_DISP_MOD_QCOM_UBWC;
-	out->version      = SWEET_UBWC_VERSION;
+	out->version      = prof->ubwc_enc_version;
 	out->meta_offset  = 0;
 	out->meta_pitch   = mp;
 	out->meta_size    = msz;
 	out->data_offset  = msz;
 	out->data_pitch   = dp;
-	out->vendor_param = SWEET_UBWC_HBB;
+	out->vendor_param = prof->ubwc_hbb;
 	out->total_size   = total;
 	return 0;
 }
@@ -2316,8 +2342,9 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	fProvider = provider;
-	/* SYS-26: Qualcomm MDSS present. SYS-60: and it is the SM7250's, the one this driver knows. */
-	fHasQcomDpu = nami_qcom_chip_is_sm7250() && sweet_fb_board_pa(NAMI_PA_MDSS) != 0;
+	/* SYS-26 / SYS-60: Qualcomm MDSS present and matched by a registered "display.mdss" profile. */
+	const struct nami_mdss_profile *mdssProf = sweet_mdss_profile();
+	fHasQcomDpu = mdssProf != NULL && sweet_fb_board_pa(NAMI_PA_MDSS) != 0;
 	int native = 0;
 	uint32_t fbx0 = 0, canvas_pt = 0;
 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2653,7 +2680,7 @@ AppleCLCD::start(IOService *provider)
 		/* SYS-26: warm linear framebuffer fallback when there is no Qualcomm MDSS/DPU this driver knows. */
 		nami_dpu_warm_fb_configure((void *)fPixels, fPhys, fWidth, fHeight, fRowBytes);
 		IOLog("SWEET FB: %s; using warm linear framebuffer fallback (%ux%u linear)\n",
-		    nami_qcom_chip_is_sm7250() ? "no Qualcomm MDSS present" : "not an SM7250, display block left alone",
+		    mdssProf != NULL ? "no Qualcomm MDSS present" : "no matching display.mdss profile, display block left alone",
 		    fWidth, fHeight);
 	}
 	IOLog("SWEET FB: sweetfbx %#x, panel %u Hz\n", sweet_fbx, fHz);
@@ -3834,17 +3861,19 @@ AppleCLCD::publishScalingLimits(bool on)
 		setProperty("IOMFBScalingLimits", sl);
 		sl->release();
 	}
-	/* Always clamp MaxSrcRectWidth=2560 even if publishSourceLimits() already set 4096 */
+	/* Clamp MaxSrcRectWidth from the active display.mdss profile (default 2560). */
+	const struct nami_mdss_profile *mdssProf = sweet_mdss_profile();
+	uint32_t maxSrcW = (mdssProf != NULL && mdssProf->max_scaler_linewidth != 0) ? mdssProf->max_scaler_linewidth : 2560u;
 	OSDictionary *px = OSDictionary::withCapacity(4);
 	if (px != NULL) {
 		sweet_fb_set_number(px, "MaxSrcBufferWidth", 16384);
 		sweet_fb_set_number(px, "MaxSrcBufferHeight", 16384);
-		sweet_fb_set_number(px, "MaxSrcRectWidth", 2560);
+		sweet_fb_set_number(px, "MaxSrcRectWidth", maxSrcW);
 		sweet_fb_set_number(px, "MaxSrcRectTotal", 2ULL * fLogicalW * fLogicalH);
 		setProperty("IOMFBMaxSrcPixels", px);
 		px->release();
 	}
-	IOLog("SWEET FB: IOMFBScalingLimits published (RGB/YUV min 1/4 max 20x, MaxSrcRectWidth 2560)\n");
+	IOLog("SWEET FB: IOMFBScalingLimits published (RGB/YUV min 1/4 max 20x, MaxSrcRectWidth %u)\n", maxSrcW);
 }
 
 /*
@@ -4488,7 +4517,7 @@ sweet_fb_vsync_irq(int mode)
 	if (mode < 0 || mode > 2) {
 		return 22;      /* EINVAL */
 	}
-	if (sweet_fb_instance == NULL || !nami_qcom_chip_is_sm7250()) {
+	if (sweet_fb_instance == NULL || sweet_mdss_profile() == NULL) {
 		return 19;      /* ENODEV */
 	}
 	if (mode != 0 && !sweet_virq_attached) {
@@ -4989,7 +5018,7 @@ sweet_mdp_reg(uint32_t off)
 uint32_t
 sweet_mdp_rd(uint32_t off)
 {
-	if (off >= MDP_WINDOW || (off & 3) || !nami_qcom_chip_is_sm7250()) {
+	if (off >= MDP_WINDOW || (off & 3) || sweet_mdss_profile() == NULL) {
 		return 0;
 	}
 	volatile uint32_t *r = sweet_mdp_reg(off);
@@ -5006,7 +5035,7 @@ sweet_mdp_rd(uint32_t off)
 void
 sweet_mdp_wr(uint32_t off, uint32_t v)
 {
-	if (off >= MDP_WINDOW || (off & 3) || !nami_qcom_chip_is_sm7250()) {
+	if (off >= MDP_WINDOW || (off & 3) || sweet_mdss_profile() == NULL) {
 		return;
 	}
 	volatile uint32_t *r = sweet_mdp_reg(off);
@@ -5080,8 +5109,8 @@ sweet_fb_panel_dma(int on)
 static void
 sweet_fb_panel_stride(uint32_t stride)
 {
-	if (!nami_qcom_chip_is_sm7250()) {
-		return;         /* SYS-60: these are SM7250 display registers */
+	if (sweet_mdss_profile() == NULL) {
+		return;         /* SYS-60: no matching display.mdss profile */
 	}
 	if (sweet_flip_on_dma) {
 		sweet_mdp_wr(MDP_DMA(0) + SSPP_YSTRIDE0, stride);
@@ -5188,8 +5217,6 @@ sweet_fb_flip_state(void)
 #define SWEET_SPLASH_LEN        0x2300000ULL
 #define SWEET_MDP_TEST_LEN      0xab8000ULL     /* 4608 x 2436 in 16 KB pages: ends 0xa1eb8000 < 0xa2200000 */
 #define SWEET_MDP_SURF_STRIDE   4608u
-#define SWEET_MDP_SID           0xb40u
-#define SWEET_MDP_SID_MASK      0x402u
 
 static const uint16_t sweet_mdp_regs[] = {
 	SSPP_SRC_SIZE, SSPP_SRC_IMG, SSPP_SRC_XY, SSPP_OUT_SIZE, SSPP_OUT_XY, SSPP_SRC0, SSPP_YSTRIDE0,
@@ -5366,6 +5393,11 @@ sweet_smmu_walk(uint64_t cb, uint64_t iova)
 static void
 sweet_mdp_smmu(bool walk)
 {
+	uint32_t mdp_sid = 0, mdp_mask = 0;
+	if (!nami_mdss_resolve_mdp_stream(sweet_mdss_profile(), &mdp_sid, &mdp_mask)) {
+		IOLog("SWEET MDP: smmu: no matching display.mdss profile\n");
+		return;
+	}
 	uint64_t g0 = sweet_fb_board_pa(NAMI_PA_APPS_SMMU);
 	if (g0 == 0) {
 		IOLog("SWEET MDP: missing apps_smmu board address\n");
@@ -5374,8 +5406,8 @@ sweet_mdp_smmu(bool walk)
 	uint32_t id0 = sweet_smmu_rd(g0 + 0x20), id1 = sweet_smmu_rd(g0 + 0x24);
 	uint32_t nsmr = id0 & 0xff, ncb = id1 & 0xff, psize = (id1 >> 31) ? 0x10000 : 0x1000;
 	uint32_t npage = 1u << (((id1 >> 28) & 7) + 1), valid = 0, hits = 0;
-	IOLog("SWEET MDP: smmu: cr0 %x idr0 %x idr1 %x: %u SMRs, %u banks, page %#x, banks at +%#x\n",
-	    sweet_smmu_rd(g0), id0, id1, nsmr, ncb, psize, npage * psize);
+	IOLog("SWEET MDP: smmu: cr0 %x idr0 %x idr1 %x: %u SMRs, %u banks, page %#x, banks at +%#x (mdp sid %#x mask %#x)\n",
+	    sweet_smmu_rd(g0), id0, id1, nsmr, ncb, psize, npage * psize, mdp_sid, mdp_mask);
 	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
 		uint32_t smr = sweet_smmu_rd(g0 + 0x800 + 4 * i);
 		if (!(smr >> 31)) {
@@ -5383,8 +5415,8 @@ sweet_mdp_smmu(bool walk)
 		}
 		valid++;
 		uint32_t id = smr & 0x7fff, mask = (smr >> 16) & 0x7fff;
-		if (((id ^ SWEET_MDP_SID) & ~(mask | SWEET_MDP_SID_MASK) & 0x7ffe) != 0) {
-			continue;       /* takes none of 0xb40/0xb41/0xb42/0xf40.. */
+		if (((id ^ mdp_sid) & ~(mask | mdp_mask) & 0x7ffe) != 0) {
+			continue;       /* takes none of this chip's MDP streams */
 		}
 		hits++;
 		uint32_t s2cr = sweet_smmu_rd(g0 + 0xc00 + 4 * i), type = (s2cr >> 16) & 3, cb = s2cr & 0xff;
@@ -5526,8 +5558,14 @@ static struct {
 static uint32_t
 sweet_ubwc_sspp_static(uint32_t fmt, uint32_t *ver)
 {
-	const uint32_t swz = 6, hbb = SWEET_UBWC_HBB - 13;      /* as the GPU: level 2+3 swizzle, hbb 14 */
+	const struct nami_mdss_profile *prof = sweet_mdss_profile();
+	const uint32_t swz = prof != NULL ? prof->ubwc_swizzle : 6u;
+	const uint32_t hbb_val = (prof != NULL && prof->ubwc_hbb >= 13u) ? prof->ubwc_hbb : 14u;
+	const uint32_t hbb = hbb_val - 13u;
 	uint32_t v = sweet_mdp_rd(MDSS_UBWC_DEC_VERSION) >> 28;
+	if (v == 0 && prof != NULL) {
+		v = prof->ubwc_dec_version;
+	}
 	*ver = v;
 	if (sweet_ubwc_sspp != 0) {
 		return (uint32_t)sweet_ubwc_sspp;
@@ -5535,54 +5573,67 @@ sweet_ubwc_sspp_static(uint32_t fmt, uint32_t *ver)
 	uint32_t fast = (fmt & (1u << 8)) ? 1u << 31 : 0;
 	switch (v) {
 	case 1:
-		return fast | (swz & 1) | 1u << 8 | hbb << 4;
+		return fast | (swz & 1u) | (1u << 8) | (hbb << 4);
 	case 2:
-		return fast | swz | hbb << 4;
+		return fast | swz | (hbb << 4);
 	case 4:
-		return 1u << 30;        /* redfin reads 4 (MDSS +0x58 0x40000000): upstream VER_40, BIT(30) only */
+		return 1u << 30;        /* VER_40 (SM7250 reads 0x40000000): upstream BIT(30) only */
 	default:        /* 3, or an unreadable version: as 3 */
-		return 1u << 30 | swz | hbb << 4;
+		return (1u << 30) | swz | (hbb << 4);
 	}
 }
 
 static void
 sweet_ubwc_mdss_setup(uint32_t ver)
 {
-	uint32_t cur = sweet_mdp_rd(MDSS_UBWC_STATIC), want = 0;
+	const struct nami_mdss_profile *prof = sweet_mdss_profile();
+	const uint32_t hbb_val = (prof != NULL && prof->ubwc_hbb >= 13u) ? prof->ubwc_hbb : 14u;
+	const uint32_t swz = prof != NULL ? prof->ubwc_swizzle : 6u;
+	const uint32_t hbb = hbb_val - 13u;
+	uint32_t cur = sweet_mdp_rd(MDSS_UBWC_STATIC), want = cur;
 	if (sweet_ubwc_mdss == 1) {
 		want = cur;
 	} else if (sweet_ubwc_mdss != 0) {
 		want = (uint32_t)sweet_ubwc_mdss;
-	} else if (ver == 4) {
-		/* 1320: ABL leaves 0x102e (hbb 15, macrotile 1, enc3.0 0); A620 is swizzle 6, static 1, hbb 14, macrotile 0, enc 3.0 */
-		want = 0x41eu;
+	} else if (prof != NULL && prof->mdss_ubwc_static != 0 &&
+	    (prof->ubwc_static_force || cur == 0)) {
+		want = prof->mdss_ubwc_static;
 	} else if (cur == 0) {
-		/* msm_mdss_setup_ubwc_dec_{20,30,40}: swizzle 6, ubwc_static 1, hbb 14 (1), UBWC 3.0 encoder (bit 10) */
-		want = ver == 4 ? (6u & 1) | 1u << 4 | 1u << 10 : ver == 2 ? (6u & 1) | 1u << 4 : 6u | 1u << 3 | 1u << 4 | 1u << 10;
-	} else {
-		want = cur;
+		/* msm_mdss_setup_ubwc_dec_{20,30,40} */
+		want = ver == 4 ? (swz & 1u) | (hbb << 4) | (1u << 10) :
+		       ver == 2 ? (swz & 1u) | (hbb << 4) :
+		       swz | (1u << 3) | (hbb << 4) | (1u << 10);
 	}
 	if (want != cur) {
 		sweet_mdp_wr(MDSS_UBWC_STATIC, want);
 	}
-	/* 1120/1320: kern.sweet_ubwc_mdss2 0x1XY (bit 8 set): CTRL_2 = Y, PREDICTION_MODE = X; default dec 4.0 -> CTRL_2=1, PRED=0 */
-	uint32_t c2 = sweet_mdp_rd(MDSS_UBWC_CTRL_2), pm = sweet_mdp_rd(MDSS_UBWC_PRED_MODE);
-	uint32_t wantC2 = (sweet_ubwc_mdss2 & 0x100) != 0 ? ((uint32_t)sweet_ubwc_mdss2 & 0xf) : 1u;
-	uint32_t wantPm = (sweet_ubwc_mdss2 & 0x100) != 0 ? (((uint32_t)sweet_ubwc_mdss2 >> 4) & 0xf) : 0u;
-	bool w2 = ((sweet_ubwc_mdss2 & 0x100) != 0 || ver == 4) && (c2 != wantC2 || pm != wantPm);
-	if (w2) {
-		sweet_mdp_wr(MDSS_UBWC_CTRL_2, wantC2);
-		sweet_mdp_wr(MDSS_UBWC_PRED_MODE, wantPm);
+	/* MDSS UBWC_CTRL_2 (+0x150) & PREDICTION_MODE (+0x154) exist only on dec 4.0 (or explicit sysctl override). */
+	bool has_ctrl2 = (prof != NULL) ? prof->ubwc_has_ctrl2 : (ver == 4);
+	bool force_ctrl2 = (sweet_ubwc_mdss2 & 0x100) != 0;
+	uint32_t c2 = 0, pm = 0;
+	bool w2 = false;
+	if (has_ctrl2 || force_ctrl2) {
+		c2 = sweet_mdp_rd(MDSS_UBWC_CTRL_2);
+		pm = sweet_mdp_rd(MDSS_UBWC_PRED_MODE);
+		uint32_t wantC2 = force_ctrl2 ? ((uint32_t)sweet_ubwc_mdss2 & 0xfu) :
+		    (prof != NULL ? prof->ubwc_ctrl2 : 1u);
+		uint32_t wantPm = force_ctrl2 ? (((uint32_t)sweet_ubwc_mdss2 >> 4) & 0xfu) :
+		    (prof != NULL ? prof->ubwc_pred_mode : 0u);
+		w2 = (c2 != wantC2 || pm != wantPm);
+		if (w2) {
+			sweet_mdp_wr(MDSS_UBWC_CTRL_2, wantC2);
+			sweet_mdp_wr(MDSS_UBWC_PRED_MODE, wantPm);
+		}
 	}
 	if (!sweet_ubwc_st.logged || want != cur || w2) {
 		sweet_ubwc_st.logged = true;
 		IOLog("SWEET MDP: ubwc: decoder version %u (MDSS +0x58 %#x), MDSS UBWC_STATIC %#x -> %#x\n", ver,
 		    sweet_mdp_rd(MDSS_UBWC_DEC_VERSION), cur, want);
-		/* 1120: the fields (msm_mdss.c), against the GPU (sweet_a6xx.c a620: hbb 14, RBBM_NC_MODE_CNTL macrotile 0) */
 		IOLog("SWEET MDP: ubwc: MDSS static swizzle %u static %u hbb %u macrotile %u enc3.0-bit %u | ctrl2 %u -> %u pred %u -> %u"
-		    " | gpu hbb %u macrotile 0 | sspp fetch hbb %u\n", want & 7, (want >> 3) & 1, 13 + ((want >> 4) & 7),
-		    (want >> 12) & 1, (want >> 10) & 1, c2, sweet_mdp_rd(MDSS_UBWC_CTRL_2), pm, sweet_mdp_rd(MDSS_UBWC_PRED_MODE),
-		    SWEET_UBWC_HBB, SWEET_UBWC_HBB);
+		    " | gpu hbb %u macrotile %u | sspp fetch hbb %u\n", want & 7, (want >> 3) & 1, 13 + ((want >> 4) & 7),
+		    (want >> 12) & 1, (want >> 10) & 1, c2, (has_ctrl2 || force_ctrl2) ? sweet_mdp_rd(MDSS_UBWC_CTRL_2) : 0u,
+		    pm, (has_ctrl2 || force_ctrl2) ? sweet_mdp_rd(MDSS_UBWC_PRED_MODE) : 0u,
+		    hbb_val, prof != NULL ? prof->ubwc_macrotile : 0u, hbb_val);
 	}
 }
 
@@ -5645,12 +5696,15 @@ sweet_ubwc_err_boot(void)
 		return;
 	}
 	sweet_ubwc_err.boot = true;
+	const struct nami_mdss_profile *prof = sweet_mdss_profile();
+	bool has_ctrl2 = (prof != NULL && prof->ubwc_has_ctrl2);
 	char d0[48], d1[48];
 	uint32_t e0 = sweet_mdp_rd(MDP_VIG(0) + SSPP_UBWC_ERROR), e1 = sweet_mdp_rd(MDP_VIG(1) + SSPP_UBWC_ERROR);
 	IOLog("SWEET MDP: ubwc boot: error vig0 %#x%s vig1 %#x%s | MDSS dec %#x static %#x ctrl2 %#x pred %#x | vig0 static %#x"
 	    " fetch %#x op %#x\n", e0, sweet_ubwc_err_dec(e0, d0, sizeof(d0)), e1, sweet_ubwc_err_dec(e1, d1, sizeof(d1)),
-	    sweet_mdp_rd(MDSS_UBWC_DEC_VERSION), sweet_mdp_rd(MDSS_UBWC_STATIC), sweet_mdp_rd(MDSS_UBWC_CTRL_2),
-	    sweet_mdp_rd(MDSS_UBWC_PRED_MODE), sweet_mdp_rd(MDP_VIG(0) + SSPP_UBWC_STATIC),
+	    sweet_mdp_rd(MDSS_UBWC_DEC_VERSION), sweet_mdp_rd(MDSS_UBWC_STATIC),
+	    has_ctrl2 ? sweet_mdp_rd(MDSS_UBWC_CTRL_2) : 0u,
+	    has_ctrl2 ? sweet_mdp_rd(MDSS_UBWC_PRED_MODE) : 0u, sweet_mdp_rd(MDP_VIG(0) + SSPP_UBWC_STATIC),
 	    sweet_mdp_rd(MDP_VIG(0) + SSPP_FETCH_CONFIG), sweet_mdp_rd(MDP_VIG(0) + SSPP_OP_MODE));
 }
 
@@ -5691,7 +5745,9 @@ sweet_mdp_ubwc_fmt(bool on, NamiSurface *s)
 		sweet_mdp_wr(b + SSPP_UNPACK, 0x03010002u);
 		sweet_mdp_wr(b + SSPP_OP_MODE, sweet_mdp.uold[p][4] | 1u);
 		sweet_mdp_wr(b + SSPP_UBWC_STATIC, st);
-		sweet_mdp_wr(b + SSPP_FETCH_CONFIG, 0x87u | (uint32_t)(SWEET_UBWC_HBB - 13) << 18);
+		const struct nami_mdss_profile *prof = sweet_mdss_profile();
+		uint32_t hbb = (prof != NULL && prof->ubwc_hbb >= 13u) ? prof->ubwc_hbb : 14u;
+		sweet_mdp_wr(b + SSPP_FETCH_CONFIG, 0x87u | (uint32_t)(hbb - 13u) << 18);
 		sweet_ubwc_err_clear(p);                        /* 1120: kern.sweet_ubwc_errclr; base for the windows */
 	}
 	sweet_mdp.ufmt = on;
@@ -5810,6 +5866,12 @@ sweet_ubwc_stats_locked(void)
 static bool
 sweet_mdp_ds_check(AppleCLCD *fb)
 {
+	const struct nami_mdss_profile *prof = sweet_mdss_profile();
+	if (prof == NULL || !prof->has_dest_scaler || prof->scaler_kind != NAMI_MDSS_SCALER_QSEED3LITE) {
+		IOLog("SWEET MDP: dest scalers skipped for profile '%s' (scaler %u): VIG scaling\n",
+		    prof != NULL ? prof->name : "none", prof != NULL ? prof->scaler_kind : 0u);
+		return false;
+	}
 	uint32_t ver = sweet_mdp_rd(MDP_DS_TOP + MDP_DS_TOP_HW_VERSION);
 	uint32_t q0 = sweet_mdp_rd(MDP_DS(0) + DS_QS(QS_VERSION)), q1 = sweet_mdp_rd(MDP_DS(1) + DS_QS(QS_VERSION));
 	uint32_t o0 = sweet_mdp_rd(MDP_LM(0) + MDP_LM_OUT_SIZE), o1 = sweet_mdp_rd(MDP_LM(1) + MDP_LM_OUT_SIZE);
@@ -6652,7 +6714,9 @@ sweet_mdp_pipe_cfg(uint32_t p, const sweet_scan_ly *ly, bool alpha)
 		sweet_mdp_wr(b + SSPP_UNPACK, 0x03010002u);
 		sweet_mdp_wr(b + SSPP_OP_MODE, sweet_mdp.uold[ref][4] | 1u);
 		sweet_mdp_wr(b + SSPP_UBWC_STATIC, st);
-		sweet_mdp_wr(b + SSPP_FETCH_CONFIG, 0x87u | ((uint32_t)(SWEET_UBWC_HBB - 13) << 18));
+		const struct nami_mdss_profile *prof = sweet_mdss_profile();
+		uint32_t hbb = (prof != NULL && prof->ubwc_hbb >= 13u) ? prof->ubwc_hbb : 14u;
+		sweet_mdp_wr(b + SSPP_FETCH_CONFIG, 0x87u | ((uint32_t)(hbb - 13u) << 18));
 		sweet_mdp.pipe_ubwc[p] = true;
 		sweet_ubwc_st.frames++;
 		if (!is_dma) {
@@ -11177,8 +11241,8 @@ sweet_scan_gate_put(int what, int v)
 static void
 sweet_scan_set(AppleCLCD *fb, bool on, const char *why)
 {
-	if (on && !nami_qcom_chip_is_sm7250()) {
-		IOLog("SWEET SCANOUT: not an SM7250: stays off\n");
+	if (on && sweet_mdss_profile() == NULL) {
+		IOLog("SWEET SCANOUT: no matching display.mdss profile: stays off\n");
 		return;
 	}
 	if (on && nami_surface_scan_mode() == 0) {
@@ -13796,7 +13860,7 @@ static void
 sweet_fb_register_hooks(void)
 {
 	nami_display_register(&sweet_fb_display_ops);
-	if (nami_qcom_chip_is_sm7250() && sweet_flip_lock_get() != NULL && sweet_mdp_reg(0) != NULL) {
+	if (sweet_mdss_profile() != NULL && sweet_flip_lock_get() != NULL && sweet_mdp_reg(0) != NULL) {
 		sweet_fb_gpu_ops.flip       = sweet_fb_flip;
 		sweet_fb_gpu_ops.flip_state = sweet_fb_flip_state;
 	}

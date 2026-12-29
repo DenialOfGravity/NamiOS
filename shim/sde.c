@@ -1,10 +1,13 @@
 /*
- * Display (Qualcomm MDSS/SDE) probing, gated strictly on FDT discovery.
+ * Display (Qualcomm MDSS/SDE) probing, gated on FDT discovery and DPU 5.x/6.x
+ * hardware version (SM8150 DPU 5.0, SM7150 DPU 5.2, SM7250 DPU 6.1).
  *
  * When ABL leaves a command-mode panel running via MDSS/SDE, INTF's
  * autorefresh makes the hardware start one frame per TE pulse, turning
  * the panel into a scanned-out framebuffer. If the live FDT has no
- * Qualcomm MDSS/SDE node (mdp_base == 0), every function here is a clean no-op.
+ * Qualcomm MDSS/SDE node (mdp_base == 0), or MDSS_HW_VERSION is outside
+ * DPU 5.x/6.x, every function here is a clean no-op and the shim falls
+ * back to simple-framebuffer without touching CTL/INTF registers.
  */
 #include <stdint.h>
 #include "log.h"
@@ -106,6 +109,12 @@ static void probe_pipes(uintptr_t mdp)
 	}
 }
 
+int sde_hw_supported(uint32_t hw)
+{
+	uint32_t major = hw >> 28;
+	return major == 5 || major == 6;
+}
+
 int sde_probe(uintptr_t mdp_base)
 {
 	vzero(&sde, sizeof(sde));
@@ -113,19 +122,25 @@ int sde_probe(uintptr_t mdp_base)
 		log_printf("sde: absent in FDT, skipped\n");
 		return -1;
 	}
+	uint32_t hw = rd32(mdp_base);
+	if (!sde_hw_supported(hw)) {
+		log_printf("sde: unsupported hw %x at %lx (need DPU 5.x/6.x), skipped\n",
+			   hw, (uint64_t)mdp_base);
+		return -1;
+	}
 	sde.mdp_base = mdp_base;
 	sde.intf_index = -1;
 
-	log_printf("sde: base %lx hw %x\n", (uint64_t)mdp_base, rd32(mdp_base));
+	log_printf("sde: base %lx hw %x\n", (uint64_t)mdp_base, hw);
 	for (int i = 0; i < 6; i++) {
 		uintptr_t c = CTL(mdp_base, i);
 		uint32_t top = rd32(c + CTL_TOP), intf = rd32(c + CTL_INTF_ACTIVE);
 		log_printf("ctl%d: layer0 %x layer1 %x top %x flush %x dsc %x intf %x\n", i,
 			   rd32(c + CTL_LAYER(0)), rd32(c + CTL_LAYER(1)), top,
 			   rd32(c + CTL_FLUSH), rd32(c + CTL_DSC_ACTIVE), intf);
-		if (!sde.ctl && intf) {
+		if (!sde.ctl && (intf & 0xfu)) {
 			sde.ctl = c;
-			for (int k = 0; k < 6; k++) {
+			for (int k = 0; k < 4; k++) {
 				if (intf & (1u << k)) {
 					sde.intf_index = k;
 					break;

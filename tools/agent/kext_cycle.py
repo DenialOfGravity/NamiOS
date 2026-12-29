@@ -128,11 +128,16 @@ def find_nodrivers_kernel_dir(pf_dir: str = PF, explicit: str | None = None, rep
                 return p, kb
         raise FileNotFoundError(f'kernel not found at {explicit}')
 
-    head_sha = ''
+    recent_shas: list[str] = []
     if repo:
-        head_sha = subprocess.run(
-            ['git', '-C', repo, 'rev-parse', 'HEAD'], capture_output=True, text=True
-        ).stdout.strip()
+        recent_shas = [
+            ln.strip()[:10]
+            for ln in subprocess.run(
+                ['git', '-C', repo, 'rev-list', '-n', '20', 'HEAD'],
+                capture_output=True, text=True,
+            ).stdout.splitlines()
+            if ln.strip()
+        ]
 
     cands: list[tuple[int, float, str]] = []
     for d in glob.glob(os.path.join(pf_dir, 'builds', 'xnu', '*-nodrivers')):
@@ -144,13 +149,18 @@ def find_nodrivers_kernel_dir(pf_dir: str = PF, explicit: str | None = None, rep
         if not peek:
             continue
         mtime, _ = peek
-        # Prefer BUILD.txt mtime (updated when build completes) and exact HEAD SHA match
         btxt = os.path.join(d, 'BUILD.txt')
         score = 0
         if os.path.isfile(btxt):
-            mtime = max(mtime, os.path.getmtime(btxt))
-            if head_sha and head_sha[:10] in open(btxt, errors='replace').read():
-                score = 1
+            # Use BUILD.txt mtime (not decompressed kernel mtime, which changes when gunzipped later)
+            mtime = os.path.getmtime(btxt)
+            btext = open(btxt, errors='replace').read()
+            if 'result ok' not in btext:
+                continue
+            for idx, sha10 in enumerate(recent_shas):
+                if sha10 in btext:
+                    score = 100 - idx
+                    break
         cands.append((score, mtime, d))
     if cands:
         cands.sort(reverse=True)

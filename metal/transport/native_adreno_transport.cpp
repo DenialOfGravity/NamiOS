@@ -437,6 +437,15 @@ public:
         it->second.priority = priority <= uint32_t(NativeAdrenoPriorityCompositor) ? priority : uint32_t(NativeAdrenoPriorityLow);
     }
 
+    bool supportsSharedEvent() const override {
+        return (params_.flags & NativeAdrenoParamsSharedEvent) != 0;
+    }
+
+    int submitWithEvents(MsmGemSubmit& s, const SharedEventOp* events, uint32_t eventCount) override {
+        std::unique_lock<std::mutex> g(lock_);
+        return submit(g, s, events, eventCount);
+    }
+
     int64_t nowNs() override {
         // (GPU-51 Perf #8) Use mach_absolute_time() (63 ns locore fast-path under tb24=1 vs mach_continuous_time() trap);
         // WaitFence converts deadlines back to relative timeout_ns using this same nowNs() clock.
@@ -941,7 +950,7 @@ private:
     bool boListRefused_ = false;
     int boListOn_ = -1;
     uint32_t boListed_ = 0, boListTooMany_ = 0;
-    uint32_t listBos(const MsmSubmitBo* bos, Bo* const* named, uint32_t n, NativeAdrenoAbiSubmitBo* out) {
+    uint32_t listBos(const MsmSubmitBo* bos, Bo* const* named, uint32_t n, NativeAdrenoAbiSubmitBo* out, uint32_t maxBos = kMaxListedBos) {
         if (boListOn_ < 0) {
             const char* e = getenv("HM_SUBMIT_BOLIST");
             boListOn_ = e == nullptr || atoi(e) != 0;
@@ -961,7 +970,7 @@ private:
                 out[b->listIdx].flags |= w;
                 continue;
             }
-            if (k == kMaxListedBos) {
+            if (k == maxBos) {
                 boListTooMany_++;
                 return UINT32_MAX;
             }
@@ -972,8 +981,16 @@ private:
         return k;
     }
 
-    int submit(std::unique_lock<std::mutex>& g, MsmGemSubmit& s) {
+    int submit(std::unique_lock<std::mutex>& g, MsmGemSubmit& s, const SharedEventOp* events = nullptr, uint32_t eventCount = 0) {
         if (s.nr_cmds == 0 || s.nr_cmds > NativeAdrenoAbiMaxBuffers || s.nr_bos == 0 || (s.queueid != 0 && queues_.count(s.queueid) == 0)) return EINVAL;
+        const bool hasEvents = (events != nullptr && eventCount > 0);
+        if (hasEvents) {
+            if ((params_.flags & NativeAdrenoParamsSharedEvent) == 0) return ENOSYS;
+            if (eventCount > NativeAdrenoAbiMaxSubmitEvents) return EINVAL;
+            for (uint32_t i = 0; i < eventCount; i++) {
+                if (events[i].port == 0) return EINVAL;
+            }
+        }
         const auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
         const auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s.cmds));
         for (uint32_t i = 0; i < s.nr_cmds; i++) {
@@ -1013,10 +1030,13 @@ private:
         }
         const Bo& ib = *named[cmds[0].submit_idx];
         // (xnu 1314) the BO list first: a kernel-coherent submission needs it (GPU-36: avoid zeroing 4 KB m.bos[])
+        const size_t eventBytes = hasEvents ? (sizeof(NativeAdrenoAbiSubmitEventList) + eventCount * sizeof(NativeAdrenoAbiSubmitEvent)) : 0;
+        const uint32_t maxBos = uint32_t((4096 - 8 - sizeof(NativeAdrenoAbiSubmit) - eventBytes - sizeof(NativeAdrenoAbiSubmitBoList)) /
+                                         sizeof(NativeAdrenoAbiSubmitBo));
         SubmitWithBos m;
         memset(&m.q, 0, sizeof(m.q));
         m.list = NativeAdrenoAbiSubmitBoList{};
-        const uint32_t nl = listBos(bos, named, s.nr_bos, m.bos);
+        const uint32_t nl = listBos(bos, named, s.nr_bos, m.bos, maxBos);
         bool kc = nl != UINT32_MAX && !kcohRefused_ && kernelCoherent();
         // imported pages the GPU reads (or overwrites in part): what the CPU wrote goes to memory first.
         // (GPU-36) Flush outside lock_ (held by flushing_++) so waitFence/gemNew do not stall behind multi-MB dc civac.
@@ -1074,15 +1094,71 @@ private:
             q.buffers[i].iova = cb.iova + cmds[i].submit_offset;
             q.buffers[i].bytes = cmds[i].size;
         }
+        bool hasEventWait = false;
+        NativeAdrenoAbiSubmitEventList evList{};
+        NativeAdrenoAbiSubmitEvent evWire[NativeAdrenoAbiMaxSubmitEvents];
+        if (hasEvents) {
+            evList.count = eventCount;
+            evList.reserved = 0;
+            for (uint32_t i = 0; i < eventCount; i++) {
+                evWire[i].port = events[i].port;
+                evWire[i].flags = events[i].isSignal ? NativeAdrenoSubmitEventSignal : NativeAdrenoSubmitEventWait;
+                evWire[i].value = events[i].value;
+                evWire[i].timeout_ns = events[i].isSignal ? 0 : events[i].timeoutNs;
+                if (!events[i].isSignal) hasEventWait = true;
+            }
+            q.flags |= NativeAdrenoAbiSubmitEventListFlag;
+        }
+        // (GPU-54 G1.4) Pack q + optional BoList + optional EventList; unlock lock_ during blocking event waits
+        // so sibling queues on the same transport can submit signaling work without deadlocking.
+        uint8_t evBuf[4096 - 8];
         NativeAdrenoAbiSubmitReply r{};
+        auto callSubmit = [&](bool withBoList) -> kern_return_t {
+            const void* payload = nullptr;
+            size_t payloadSize = 0;
+            if (hasEvents) {
+                size_t pos = 0;
+                memcpy(evBuf + pos, &q, sizeof(q));
+                pos += sizeof(q);
+                if (withBoList) {
+                    memcpy(evBuf + pos, &m.list, sizeof(m.list));
+                    pos += sizeof(m.list);
+                    if (m.list.count > 0) {
+                        const size_t blBytes = m.list.count * sizeof(NativeAdrenoAbiSubmitBo);
+                        memcpy(evBuf + pos, m.bos, blBytes);
+                        pos += blBytes;
+                    }
+                }
+                memcpy(evBuf + pos, &evList, sizeof(evList));
+                pos += sizeof(evList);
+                const size_t eBytes = eventCount * sizeof(NativeAdrenoAbiSubmitEvent);
+                memcpy(evBuf + pos, evWire, eBytes);
+                pos += eBytes;
+                payload = evBuf;
+                payloadSize = pos;
+            } else if (withBoList) {
+                payload = &m;
+                payloadSize = sizeof(q) + sizeof(m.list) + m.list.count * sizeof(NativeAdrenoAbiSubmitBo);
+            } else {
+                payload = &q;
+                payloadSize = sizeof(q);
+            }
+            if (hasEventWait) {
+                g.unlock();
+                const kern_return_t kr = method(NativeAdrenoMethodSubmit, payload, payloadSize, &r, sizeof(r));
+                g.lock();
+                return kr;
+            }
+            return method(NativeAdrenoMethodSubmit, payload, payloadSize, &r, sizeof(r));
+        };
         kern_return_t k;
         {
             prof::Scope t(prof::kIoSubmit);
             if (nl != UINT32_MAX) {
                 q.flags |= NativeAdrenoAbiSubmitBoListFlag | (kc ? NativeAdrenoAbiSubmitKernelCoherent : 0u);
                 m.list.count = nl;
-                k = method(NativeAdrenoMethodSubmit, &m, sizeof(q) + sizeof(m.list) + nl * sizeof(NativeAdrenoAbiSubmitBo), &r, sizeof(r));
-                if (k == kIOReturnBadArgument && kc) {
+                k = callSubmit(true);
+                if (k == kIOReturnBadArgument && kc && !hasEvents) {
                     // (xnu 1314) a kernel without it: off for this process; the cleans it would have done, here, and again
                     kcohRefused_ = true;
                     kc = false;
@@ -1097,46 +1173,54 @@ private:
                         b->seedKnown = false;
                     }
                     q.flags &= ~NativeAdrenoAbiSubmitKernelCoherent;
-                    k = method(NativeAdrenoMethodSubmit, &m, sizeof(q) + sizeof(m.list) + nl * sizeof(NativeAdrenoAbiSubmitBo), &r, sizeof(r));
+                    k = callSubmit(true);
                 }
-                if (k == kIOReturnBadArgument) {
+                if (k == kIOReturnBadArgument && (!hasEvents || boListed_ == 0)) {
                     // a kernel before 1258: off for this process, sent again without the list
                     boListRefused_ = true;
                     fprintf(stderr, "hakios-metal: HM_SUBMIT_BOLIST: the kernel refuses a submission's BO list (before redfin xnu 1258); off for this process\n");
-                    q.flags &= ~NativeAdrenoAbiSubmitBoListFlag;
-                    k = method(NativeAdrenoMethodSubmit, &q, sizeof(q), &r, sizeof(r));
+                    q.flags &= ~(NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent);
+                    kc = false;
+                    k = callSubmit(false);
                 } else if (k == KERN_SUCCESS && boListed_++ == 0) {
                     fprintf(stderr, "hakios-metal: HM_SUBMIT_BOLIST: first submission names its %u imported BOs\n", nl);
                 }
             } else {
-                k = method(NativeAdrenoMethodSubmit, &q, sizeof(q), &r, sizeof(r));
+                k = callSubmit(false);
             }
-            if (k == kIOReturnBadArgument && (q.flags & ~(NativeAdrenoAbiSubmitPriorityMask)) != 0) {
+            const uint32_t keepFlags = NativeAdrenoAbiSubmitPriorityMask | (hasEvents ? NativeAdrenoAbiSubmitEventListFlag : 0u);
+            if (k == kIOReturnBadArgument && (q.flags & ~keepFlags) != 0) {
                 // (redfin hm-int5) a kernel without the flag (it wants the field 0): off for this process, sent again bare
                 gateFlagRefused_ = true;
                 fprintf(stderr, "hakios-metal: HM_GATE_FLAG: the kernel refuses a submission's flags (its NativeAdrenoAbiSubmit.reserved must be 0); "
                                 "flag off for this process\n");
-                q.flags &= NativeAdrenoAbiSubmitPriorityMask;
-                k = method(NativeAdrenoMethodSubmit, &q, sizeof(q), &r, sizeof(r));
+                q.flags &= keepFlags;
+                k = callSubmit(false);
             }
         }
         if (k != KERN_SUCCESS) return errnoOf(k, NativeAdrenoMethodSubmit);
         const uint32_t fence = uint32_t(r.fence);
         if (kc && kcohSubmits_++ == 0) fprintf(stderr, "hakios-metal: first kernel-coherent submission (xnu 1314)\n");
         for (uint32_t i = 0; i < s.nr_bos; i++) {
-            named[i]->lastFence = fence;
-            if ((bos[i].flags & kSubmitBoWrite) && named[i]->imported && !named[i]->readOnly) {
-                if (kc && named[i]->kcoh) {
-                    named[i]->kcohInvalPending = true;   // (xnu 1314) a CPU access of ours: the kernel's invalidate (IOSurfaceLock)
-                    named[i]->kcohInvalGen++;
+            Bo* nb = named[i];
+            if (hasEventWait) {
+                auto bit = bos_.find(bos[i].handle);
+                if (bit == bos_.end()) continue;
+                nb = &bit->second;
+            }
+            nb->lastFence = fence;
+            if ((bos[i].flags & kSubmitBoWrite) && nb->imported && !nb->readOnly) {
+                if (kc && nb->kcoh) {
+                    nb->kcohInvalPending = true;   // (xnu 1314) a CPU access of ours: the kernel's invalidate (IOSurfaceLock)
+                    nb->kcohInvalGen++;
                     if (fence != 0 && fence != 0xffffffffu) {
-                        uint32_t& wf = named[i]->kcohWriteFence[fenceRing(fence)];
+                        uint32_t& wf = nb->kcohWriteFence[fenceRing(fence)];
                         if (fenceAfter(fence, wf)) wf = fence;
                     }
                 } else {
-                    named[i]->writeFence = fence;
-                    if (!named[i]->inWriteDirty) {
-                        named[i]->inWriteDirty = true;
+                    nb->writeFence = fence;
+                    if (!nb->inWriteDirty) {
+                        nb->inWriteDirty = true;
                         writeDirtyBos_.push_back(bos[i].handle);
                     }
                 }

@@ -150,6 +150,27 @@ static int gpu_irq_chan;                /* 0999: fence waiters asleep until the 
 static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
 LCK_MTX_DECLARE(sweet_gpu_lock, &sweet_gpu_grp);
 
+/* GPU-54 G1.4: cross-process NamiSharedEvent fence-completion signal queue.
+ * Never nested inside sweet_gpu_lock; woken lock-free from gpu_irq() & gpu_recover_locked(). */
+extern void nami_shared_event_signal(void *ev, uint64_t value);
+extern void nami_shared_event_release(void *ev);
+
+#define NAMI_GPU_EVENT_SIG_MAX  256u
+struct gpu_event_sig {
+	void     *ev;          /* retained NamiSharedEvent * */
+	uint64_t  value;
+	uint32_t  fence;       /* ring-tagged GPU fence */
+	uint64_t  queued_abs;
+	bool      active;
+};
+static LCK_MTX_DECLARE(gpu_event_lock, &sweet_gpu_grp);
+static struct gpu_event_sig gpu_event_sigs[NAMI_GPU_EVENT_SIG_MAX];
+static volatile uint32_t gpu_event_active_count;
+static int gpu_event_chan;
+static bool gpu_event_thread_up;
+static volatile uint64_t gpu_event_st_queued, gpu_event_st_signaled, gpu_event_st_immediate;
+static volatile uint64_t gpu_event_st_fallback_sync, gpu_event_st_stale;
+
 /* ---- environment for sweet_a6xx.c ---- */
 
 #define GPU_WIN		0x200000ULL
@@ -535,6 +556,9 @@ gpu_irq(__unused void *arg)
 		disp->gpu_progress();   /* the display's scanout thread looks now */
 	}
 	nami_surface_gpu_kick();
+	if (__atomic_load_n(&gpu_event_active_count, __ATOMIC_RELAXED) != 0) {
+		thread_wakeup((event_t)&gpu_event_chan);
+	}
 }
 
 static int
@@ -1801,6 +1825,9 @@ gpu_recover_locked(const char *why)
 	progress_abs = mach_absolute_time();
 	tlbva_cpre = -1;
 	thread_wakeup((event_t)&gpu_irq_chan);  /* 0999: interrupt waiters see the forced fence now */
+	if (__atomic_load_n(&gpu_event_active_count, __ATOMIC_RELAXED) != 0) {
+		thread_wakeup((event_t)&gpu_event_chan);
+	}
 }
 
 /*
@@ -4700,6 +4727,181 @@ sweet_gpu_fence_done(uint32_t fence)
 {
 	return !gpu_ready || a6_fence_done(&gpu, fence);
 }
+
+/* GPU-54 G1.4: drain any pending GPU-fence -> NamiSharedEvent signals whose hardware fence has landed.
+ * Safe from thread context with NO GPU locks held (called by gpu_event_worker, WaitFence, and client free). */
+void sweet_gpu_event_drain_done(void);
+void
+sweet_gpu_event_drain_done(void)
+{
+	if (__atomic_load_n(&gpu_event_active_count, __ATOMIC_ACQUIRE) == 0) {
+		return;
+	}
+	struct {
+		void     *ev;
+		uint64_t  value;
+	} batch[16];
+	uint64_t stale_abs = 0;
+	nanoseconds_to_absolutetime(10000000000ULL, &stale_abs);
+	for (;;) {
+		uint32_t nb = 0;
+		bool more = false;
+		uint64_t now = mach_absolute_time();
+		lck_mtx_lock(&gpu_event_lock);
+		for (uint32_t i = 0; i < NAMI_GPU_EVENT_SIG_MAX; i++) {
+			if (!gpu_event_sigs[i].active) {
+				continue;
+			}
+			bool done = sweet_gpu_fence_done(gpu_event_sigs[i].fence);
+			bool stale = (now - gpu_event_sigs[i].queued_abs) > stale_abs;
+			if (!done && !stale) {
+				continue;
+			}
+			if (nb == 16) {
+				more = true;
+				break;
+			}
+			batch[nb].ev = gpu_event_sigs[i].ev;
+			batch[nb].value = gpu_event_sigs[i].value;
+			gpu_event_sigs[i].ev = NULL;
+			gpu_event_sigs[i].active = false;
+			__atomic_fetch_sub(&gpu_event_active_count, 1u, __ATOMIC_RELEASE);
+			if (stale && !done) {
+				__atomic_fetch_add(&gpu_event_st_stale, 1ULL, __ATOMIC_RELAXED);
+			}
+			nb++;
+		}
+		lck_mtx_unlock(&gpu_event_lock);
+		for (uint32_t j = 0; j < nb; j++) {
+			nami_shared_event_signal(batch[j].ev, batch[j].value);
+			nami_shared_event_release(batch[j].ev);
+			__atomic_fetch_add(&gpu_event_st_signaled, 1ULL, __ATOMIC_RELAXED);
+		}
+		if (!more) {
+			break;
+		}
+	}
+}
+
+static void
+gpu_event_worker(void *arg, wait_result_t wr)
+{
+#pragma unused(arg, wr)
+	for (;;) {
+		sweet_gpu_event_drain_done();
+		lck_mtx_lock(&gpu_event_lock);
+		uint32_t active = __atomic_load_n(&gpu_event_active_count, __ATOMIC_ACQUIRE);
+		if (active == 0) {
+			assert_wait((event_t)&gpu_event_chan, THREAD_UNINT);
+			lck_mtx_unlock(&gpu_event_lock);
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
+		bool any_done = false;
+		for (uint32_t i = 0; i < NAMI_GPU_EVENT_SIG_MAX; i++) {
+			if (gpu_event_sigs[i].active && sweet_gpu_fence_done(gpu_event_sigs[i].fence)) {
+				any_done = true;
+				break;
+			}
+		}
+		if (any_done) {
+			lck_mtx_unlock(&gpu_event_lock);
+			continue;
+		}
+		uint64_t dl = 0;
+		clock_interval_to_deadline(2u, NSEC_PER_MSEC, &dl);
+		(void)assert_wait_deadline((event_t)&gpu_event_chan, THREAD_UNINT, dl);
+		lck_mtx_unlock(&gpu_event_lock);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
+static void
+gpu_event_ensure_worker(void)
+{
+	bool need_start = false;
+	lck_mtx_lock(&gpu_event_lock);
+	if (!gpu_event_thread_up) {
+		gpu_event_thread_up = true;
+		need_start = true;
+	}
+	lck_mtx_unlock(&gpu_event_lock);
+	if (need_start) {
+		thread_t th;
+		if (kernel_thread_start(gpu_event_worker, NULL, &th) == KERN_SUCCESS) {
+			thread_deallocate(th);
+		} else {
+			lck_mtx_lock(&gpu_event_lock);
+			gpu_event_thread_up = false;
+			lck_mtx_unlock(&gpu_event_lock);
+		}
+	}
+}
+
+/* Takes ownership of one retained NamiSharedEvent* ref; signals it when FENCE lands (or immediately if done). */
+int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+void sweet_gpu_event_signal_on_fence(void *ev, uint64_t value, uint32_t fence);
+void
+sweet_gpu_event_signal_on_fence(void *ev, uint64_t value, uint32_t fence)
+{
+	if (ev == NULL) {
+		return;
+	}
+	__atomic_fetch_add(&gpu_event_st_queued, 1ULL, __ATOMIC_RELAXED);
+	if (fence == 0 || sweet_gpu_fence_done(fence)) {
+		nami_shared_event_signal(ev, value);
+		nami_shared_event_release(ev);
+		__atomic_fetch_add(&gpu_event_st_immediate, 1ULL, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&gpu_event_st_signaled, 1ULL, __ATOMIC_RELAXED);
+		return;
+	}
+	gpu_event_ensure_worker();
+	bool stored = false;
+	bool was_empty = false;
+	lck_mtx_lock(&gpu_event_lock);
+	for (uint32_t i = 0; i < NAMI_GPU_EVENT_SIG_MAX; i++) {
+		if (!gpu_event_sigs[i].active) {
+			gpu_event_sigs[i].ev = ev;
+			gpu_event_sigs[i].value = value;
+			gpu_event_sigs[i].fence = fence;
+			gpu_event_sigs[i].queued_abs = mach_absolute_time();
+			gpu_event_sigs[i].active = true;
+			was_empty = (__atomic_fetch_add(&gpu_event_active_count, 1u, __ATOMIC_RELEASE) == 0);
+			stored = true;
+			break;
+		}
+	}
+	lck_mtx_unlock(&gpu_event_lock);
+	if (!stored) {
+		/* Table full: wait synchronously without holding any lock so zero signals are dropped or leaked. */
+		__atomic_fetch_add(&gpu_event_st_fallback_sync, 1ULL, __ATOMIC_RELAXED);
+		(void)sweet_gpu_wait_fence_ns(fence, 2000000000ULL);
+		nami_shared_event_signal(ev, value);
+		nami_shared_event_release(ev);
+		__atomic_fetch_add(&gpu_event_st_signaled, 1ULL, __ATOMIC_RELAXED);
+		return;
+	}
+	if (was_empty || sweet_gpu_fence_done(fence)) {
+		thread_wakeup((event_t)&gpu_event_chan);
+	}
+}
+
+static int
+sysctl_nami_gpu_event_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[192];
+	snprintf(buf, sizeof(buf), "queued=%llu signaled=%llu immediate=%llu fallback_sync=%llu stale=%llu active=%u",
+	    (unsigned long long)__atomic_load_n(&gpu_event_st_queued, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_event_st_signaled, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_event_st_immediate, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_event_st_fallback_sync, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_event_st_stale, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gpu_event_active_count, __ATOMIC_RELAXED));
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, event_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+    sysctl_nami_gpu_event_stats, "A", "NamiOS GPU: GPU-54 cross-process shared event fence signal counters");
 
 /*
  * Wait up to timeout_ns (0: look once) for a fence: 0 done, 1 timeout. A GPU that makes no progress for

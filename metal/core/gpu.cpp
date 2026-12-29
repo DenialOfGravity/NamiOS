@@ -563,18 +563,18 @@ void Gpu::closeQueue(uint32_t id) {
 }
 
 int Gpu::submit(uint32_t queue, const Bo& commands, uint32_t offsetBytes, uint32_t words, const std::vector<BoUse>& uses,
-                uint32_t* fence) {
+                uint32_t* fence, const SharedEventOp* events, uint32_t eventCount) {
     const std::pair<uint32_t, uint32_t> one{offsetBytes, words};
-    return submitRuns(queue, commands, &one, 1, uses, fence);
+    return submitRuns(queue, commands, &one, 1, uses, fence, events, eventCount);
 }
 
 int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<uint32_t, uint32_t>>& runs, const std::vector<BoUse>& uses,
-                uint32_t* fence) {
-    return submitRuns(queue, commands, runs.data(), runs.size(), uses, fence);
+                uint32_t* fence, const SharedEventOp* events, uint32_t eventCount) {
+    return submitRuns(queue, commands, runs.data(), runs.size(), uses, fence, events, eventCount);
 }
 
 int Gpu::submitRuns(uint32_t queue, const Bo& commands, const std::pair<uint32_t, uint32_t>* runs, size_t nRuns, const std::vector<BoUse>& uses,
-                    uint32_t* fence) {
+                    uint32_t* fence, const SharedEventOp* events, uint32_t eventCount) {
     if (nRuns == 0 || nRuns > kMaxSubmitCmds) {
         return EINVAL;
     }
@@ -668,7 +668,8 @@ int Gpu::submitRuns(uint32_t queue, const Bo& commands, const std::pair<uint32_t
     s.cmds = uint64_t(uintptr_t(cmds));
     s.fence_fd = -1;
     s.queueid = queue;
-    int e = t_->call(kGemSubmit, &s, sizeof(s));
+    int e = (events != nullptr && eventCount > 0) ? t_->submitWithEvents(s, events, eventCount)
+                                                  : t_->call(kGemSubmit, &s, sizeof(s));
     if (e == 0) {
         *fence = s.fence;
     }

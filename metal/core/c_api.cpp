@@ -2450,6 +2450,32 @@ void hakios_metal_cb_fail(hakios_metal_cb* cb, const char* why) {
     cb->cb->refuse(why != nullptr ? why : "refused");
 }
 
+int hakios_metal_device_supports_shared_event(hakios_metal_device* dev) {
+    return (dev != nullptr && dev->gpu != nullptr && dev->gpu->supportsSharedEvent()) ? 1 : 0;
+}
+
+void hakios_metal_cb_wait_shared_event(hakios_metal_cb* cb, uint32_t mach_port, uint64_t value, uint64_t timeout_ns) {
+    if (cb == nullptr || mach_port == 0) return;
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, mach_port, value, timeout_ns] {
+            cb->cb->waitSharedEvent(mach_port, value, timeout_ns);
+        });
+    }
+    cb->cb->waitSharedEvent(mach_port, value, timeout_ns);
+}
+
+void hakios_metal_cb_signal_shared_event(hakios_metal_cb* cb, uint32_t mach_port, uint64_t value) {
+    if (cb == nullptr || mach_port == 0) return;
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, mach_port, value] {
+            cb->cb->signalSharedEvent(mach_port, value);
+        });
+    }
+    cb->cb->signalSharedEvent(mach_port, value);
+}
+
 extern "C++" {
 namespace {
 void runDeferredDraw(uint8_t kind, hakios_metal_cb* cb, DrawPost* j) {

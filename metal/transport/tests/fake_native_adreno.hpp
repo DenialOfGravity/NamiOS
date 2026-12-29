@@ -30,6 +30,10 @@ struct Counts {
     uint32_t lastSubmitPriority = 0;       // (GPU-54) resolved priority (0..4) of the last accepted Submit
     uint32_t lastCreateQueuePriority = 0;  // (GPU-54) priority passed to the last CreateQueue
     uint32_t lastSubmitFence = 0;          // (GPU-54) fence returned by the last Submit
+    uint32_t eventSubmits = 0;             // (GPU-54 G1.4) submits carrying NativeAdrenoAbiSubmitEventList
+    uint32_t eventWaits = 0;               // (GPU-54 G1.4) shared event waits executed
+    uint32_t eventSignals = 0;             // (GPU-54 G1.4) shared event signals fired on fence completion
+    uint32_t eventWaitTimeouts = 0;        // (GPU-54 G1.4) shared event waits that timed out
 };
 
 // Install a service (IOAcceleratorES) over FAKE: the next IOServiceOpen connects to it (several may live at once, one
@@ -66,6 +70,14 @@ void setQueuePriorityAbi(bool on);
 void setFenceRingTagging(bool on);
 // (GPU-54) Seed a ring's next 30-bit sequence counter (for testing 0x3ffffffe -> 1 wraparound)
 void setRingSeq(uint32_t ring, uint32_t seq);
+// (GPU-54 G1.4) Toggle NativeAdrenoParamsSharedEvent (default true; false simulates older kernel)
+void setSharedEventAbi(bool on);
+// (GPU-54 G1.4) Cross-client shared event registry (simulates kernel NamiSharedEvent Mach ports)
+uint32_t createSharedEvent(uint64_t initialValue = 0);
+void destroySharedEvents();
+uint64_t sharedEventValue(uint32_t port);
+void signalSharedEvent(uint32_t port, uint64_t value);
+bool waitSharedEvent(uint32_t port, uint64_t value, uint64_t timeoutMs);
 int surfaceRefs(uint32_t id);   // references the transport holds (lookups not yet released)
 
 // What the GPU's copy of an import holds now (its FakeGpu buffer), for a test to tell a clean from none

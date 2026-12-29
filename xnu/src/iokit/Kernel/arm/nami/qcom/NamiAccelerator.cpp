@@ -48,9 +48,10 @@
 #include "NamiTrace.h"     /* 0994 */
 #include "nami_gpu.h"
 #include "nami_display.h"
+#include <sys/errno.h>
 #define SWEET_V2_SUBMIT_FLAGS   (NativeAdrenoAbiSubmitWritesDisplay | NativeAdrenoAbiSubmitSurfaceMask | \
                                  NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent | \
-                                 NativeAdrenoAbiSubmitPriorityMask)  /* 1104; 1105: + surface id; 1258: + BO list; 1314; GPU-54: + priority */
+                                 NativeAdrenoAbiSubmitPriorityMask | NativeAdrenoAbiSubmitEventListFlag)  /* 1104; 1105; 1258; 1314; GPU-54: + priority + shared events */
 #define SWEET_V2_HOLD_MAX       128     /* 1258: surfaces held per submission (more: counted, not held) */
 #define SWEET_V2_IB_HW          128     /* 1038: = A6_SUBMIT_MAX_HW (bsd/dev/sweet_a6xx.h) */
 #define SWEET_V2_MAX_QUEUES     128     /* GPU-54: per-client tracked priority queues (IDs 1..128) */
@@ -69,6 +70,8 @@ uint32_t sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsig
 unsigned sweet_gpu_submit_ring_for(uint32_t submit_flags); /* GPU-54 */
 unsigned sweet_gpu_ibmax(void);         /* 1038: kern.sweet_gpu_ibmax */
 int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+void sweet_gpu_event_signal_on_fence(void *ev, uint64_t value, uint32_t fence); /* GPU-54 G1.4 */
+void sweet_gpu_event_drain_done(void);                                          /* GPU-54 G1.4 */
 bool sweet_gpu_lost(uint64_t *epoch, uint32_t last_fence);
 bool sweet_gpu_lost_spare(uint64_t *epoch, uint32_t last_fence, int self_pid, uint32_t *spared);
 uint64_t sweet_gpu_recoveries(void);
@@ -629,6 +632,7 @@ NamiAcceleratorUserClient::free(void)
 			IOLog("SWEET MTL: client freed with ring %u fence 0x%x still pending\n", r, fLastFence[r]);
 		}
 	}
+	sweet_gpu_event_drain_done();   /* GPU-54 G1.4: fire completed shared-event signals before client teardown */
 	nami_surface_gpu_kick();        /* 1258: its jobs have landed (or were reset): their surface holds go now */
 	if (fV2) {
 		sweet_mtl_registry_remove(this);        /* 1097: before anything it holds goes */
@@ -1217,7 +1221,8 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		rp->input_bits = 39;
 		rp->output_bits = 36;
 		rp->flags = NativeAdrenoParamsHostImport | NativeAdrenoParamsWaitFenceStatus |
-		    NativeAdrenoParamsBoAllocMap | NativeAdrenoParamsQueuePriority;
+		    NativeAdrenoParamsBoAllocMap | NativeAdrenoParamsQueuePriority |
+		    NativeAdrenoParamsSharedEvent;
 		rp->max_bo_bytes = 1ULL << NativeAdrenoAbiMaxBoBytesShift;
 		return kIOReturnSuccess;
 	}
@@ -1463,12 +1468,27 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			/* 1258: the BOs the job uses follow the buffers */
 			bl = (const NativeAdrenoAbiSubmitBoList *)((const uint8_t *)in + base);
 			bos = (const NativeAdrenoAbiSubmitBo *)(bl + 1);
-			if (bl->reserved != 0 || bl->count > (inSize - base) / sizeof(NativeAdrenoAbiSubmitBo)) {
+			if (bl->reserved != 0 || bl->count > (inSize - base - sizeof(NativeAdrenoAbiSubmitBoList)) / sizeof(NativeAdrenoAbiSubmitBo)) {
 				return kIOReturnBadArgument;
 			}
 			base += (uint32_t)(sizeof(NativeAdrenoAbiSubmitBoList) + bl->count * sizeof(NativeAdrenoAbiSubmitBo));
 		} else if ((rq->flags & NativeAdrenoAbiSubmitBoListFlag) != 0) {
 			return kIOReturnBadArgument;
+		}
+		/* GPU-54 G1.4: optional cross-process shared event wait/signal list follows optional BoList */
+		const NativeAdrenoAbiSubmitEventList *el = NULL;
+		const NativeAdrenoAbiSubmitEvent *evs = NULL;
+		if ((rq->flags & NativeAdrenoAbiSubmitEventListFlag) != 0) {
+			if (inSize < base + sizeof(NativeAdrenoAbiSubmitEventList)) {
+				return kIOReturnBadArgument;
+			}
+			el = (const NativeAdrenoAbiSubmitEventList *)((const uint8_t *)in + base);
+			evs = (const NativeAdrenoAbiSubmitEvent *)(el + 1);
+			if (el->reserved != 0 || el->count == 0 || el->count > NativeAdrenoAbiMaxSubmitEvents ||
+			    el->count > (inSize - base - sizeof(NativeAdrenoAbiSubmitEventList)) / sizeof(NativeAdrenoAbiSubmitEvent)) {
+				return kIOReturnBadArgument;
+			}
+			base += (uint32_t)(sizeof(NativeAdrenoAbiSubmitEventList) + el->count * sizeof(NativeAdrenoAbiSubmitEvent));
 		}
 		if ((rq->flags & ~SWEET_V2_SUBMIT_FLAGS) ||
 		    inSize != base || ((rq->flags & NativeAdrenoAbiSubmitKernelCoherent) != 0 && bl == NULL)) {
@@ -1487,7 +1507,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			IOLockUnlock(fLock);
 		}
 		uint32_t gpu_flags = (rq->flags & ~(NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent |
-		    NativeAdrenoAbiSubmitPriorityMask)) |
+		    NativeAdrenoAbiSubmitEventListFlag | NativeAdrenoAbiSubmitPriorityMask)) |
 		    ((submit_prio << NativeAdrenoAbiSubmitPriorityShift) & NativeAdrenoAbiSubmitPriorityMask);
 		const bool coh = (rq->flags & NativeAdrenoAbiSubmitKernelCoherent) != 0;      /* 1314 */
 		V2_OUT(NativeAdrenoAbiSubmitReply);
@@ -1503,7 +1523,58 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			iova[i] = b->iova;
 			dw[i] = (uint32_t)(b->bytes / 4);
 		}
+		/* GPU-54 G1.4: resolve all NamiSharedEvent Mach ports upfront (no GPU locks held). */
+		void *waitEvs[NativeAdrenoAbiMaxSubmitEvents];
+		uint64_t waitVals[NativeAdrenoAbiMaxSubmitEvents];
+		uint64_t waitTmos[NativeAdrenoAbiMaxSubmitEvents];
+		uint32_t nWaitEv = 0;
+		void *sigEvs[NativeAdrenoAbiMaxSubmitEvents];
+		uint64_t sigVals[NativeAdrenoAbiMaxSubmitEvents];
+		uint32_t nSigEv = 0;
+		if (el != NULL) {
+			for (uint32_t i = 0; i < el->count; i++) {
+				const uint32_t ef = evs[i].flags;
+				if (evs[i].port == 0 || (ef != NativeAdrenoSubmitEventWait && ef != NativeAdrenoSubmitEventSignal)) {
+					for (uint32_t j = 0; j < nWaitEv; j++) { nami_shared_event_release(waitEvs[j]); }
+					for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
+					return kIOReturnBadArgument;
+				}
+				void *ev = nami_shared_event_lookup_port(fTask, evs[i].port);
+				if (ev == NULL) {
+					for (uint32_t j = 0; j < nWaitEv; j++) { nami_shared_event_release(waitEvs[j]); }
+					for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
+					v2_err_log("submit", "unknown shared event port");
+					return kIOReturnBadArgument;
+				}
+				if (ef == NativeAdrenoSubmitEventWait) {
+					waitEvs[nWaitEv] = ev;
+					waitVals[nWaitEv] = evs[i].value;
+					waitTmos[nWaitEv] = evs[i].timeout_ns;
+					nWaitEv++;
+				} else {
+					sigEvs[nSigEv] = ev;
+					sigVals[nSigEv] = evs[i].value;
+					nSigEv++;
+				}
+			}
+			/* Wait phase: runs BEFORE holding surfaces and with ZERO GPU locks held -> deadlock-free across rings. */
+			for (uint32_t i = 0; i < nWaitEv; i++) {
+				uint64_t tmo = waitTmos[i] != 0 ? waitTmos[i] : 5000000000ULL;
+				int wrc = nami_shared_event_wait(waitEvs[i], waitVals[i], tmo);
+				if (wrc != 0) {
+					for (uint32_t j = 0; j < nWaitEv; j++) { nami_shared_event_release(waitEvs[j]); }
+					for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
+					v2_err_log("submit", wrc == ETIMEDOUT ? "shared event wait timeout" : "shared event wait aborted");
+					return wrc == ETIMEDOUT ? kIOReturnTimeout : kIOReturnAborted;
+				}
+			}
+			for (uint32_t j = 0; j < nWaitEv; j++) {
+				nami_shared_event_release(waitEvs[j]);
+			}
+			nWaitEv = 0;
+		}
 		if (rq->wait_fence != 0 && sweet_gpu_wait_fence_ns((uint32_t)rq->wait_fence, rq->wait_timeout_ns)) {
+			for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
 			v2_err_log("submit", "wait_fence timeout");
 			return kIOReturnTimeout;
 		}
@@ -1545,12 +1616,17 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		bool busy = false;
 		uint32_t fence = sweet_gpu_submit_v2(iova, dw, nbuf, gpu_flags, &busy);
 		if (fence == 0) {
+			for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
 			if (nhold > 0) {
 				nami_surface_gpu_hold_handles(hsurfs, hwr, nhold, submit_ring, NAMI_SURF_FENCE_CANCEL, hpend);
 				nami_surface_release_batch(hsurfs, nhold);
 			}
 			v2_err_log("submit", busy ? "busy (ring full)" : "not ready (GPU down)");
 			return busy ? kIOReturnBusy : kIOReturnNotReady;
+		}
+		/* GPU-54 G1.4: hand off retained NamiSharedEvent refs to fire on GPU fence completion (any of 4 rings). */
+		for (uint32_t j = 0; j < nSigEv; j++) {
+			sweet_gpu_event_signal_on_fence(sigEvs[j], sigVals[j], fence);
 		}
 		uint32_t fence_ring = (fence >> NAMI_SURF_FENCE_RING_SHIFT) & NAMI_SURF_FENCE_RING_MASK;
 		/* GPU-48 B8 / GPU-54: protect per-ring fLastFence[] with fLock using monotonic max per ring. */
@@ -1585,6 +1661,8 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			}
 			return kIOReturnTimeout;
 		}
+		/* GPU-54 G1.4: ensure any shared-event signals bound to completed fences are visible before returning. */
+		sweet_gpu_event_drain_done();
 		/* GPU-51 Perf #9: optional inline status reply avoids per-CB GetStatus round-trip. */
 		if (out != NULL && outSize != NULL && *outSize >= sizeof(NativeAdrenoAbiWaitFenceReply)) {
 			NativeAdrenoAbiWaitFenceReply *wr = (NativeAdrenoAbiWaitFenceReply *)out;

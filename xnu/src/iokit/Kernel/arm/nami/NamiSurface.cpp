@@ -1639,6 +1639,9 @@ public:
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapDetach(void *id, void *, void *, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+	IOReturn trapEventWait(void *port, void *targetVal, void *timeoutMs, void *, void *, void *);
+	IOReturn trapEventSignal(void *port, void *val, void *, void *, void *, void *);
+	IOReturn trapSignalEvent(void *surfId, void *opts, void *port, void *val, void *, void *);
 	IOReturn trapUnsupported(void *, void *, void *, void *, void *, void *);
 	IOReturn trapRemoveBridgedValues(void *id, void *seedOut, void *, void *, void *, void *);
 	IOReturn trapRemoveBulkAttachments(void *id, void *mask, void *, void *, void *, void *);
@@ -1733,6 +1736,102 @@ sweet_event_signal(NamiSharedEvent *ev, uint64_t val)
 			break;
 		}
 	}
+}
+
+/* GPU-54 G1.4: shared wait helper for kSweetSurfaceEventWait, trapEventWait, and nami_shared_event_wait().
+ * Returns 0 on success, ETIMEDOUT on timeout, EINTR if aborted, EINVAL on bad event. Never holds GPU locks. */
+static int
+sweet_event_wait_ns(NamiSharedEvent *ev, uint64_t targetVal, uint64_t timeout_ns)
+{
+	if (ev == NULL || ev->shm == NULL) {
+		return EINVAL;
+	}
+	sweet_event_ensure_lock();
+	__atomic_fetch_add(&sweet_surf_st.eventWaits, 1, __ATOMIC_RELAXED);
+	volatile uint64_t *vp = (volatile uint64_t *)ev->shm->getBytesNoCopy();
+	if (__atomic_load_n(vp, __ATOMIC_ACQUIRE) >= targetVal) {
+		return 0;
+	}
+	if (timeout_ns == 0) {
+		return ETIMEDOUT;
+	}
+	const uint64_t max_ns = 600ULL * NSEC_PER_SEC;
+	uint64_t clamp_ns = timeout_ns > max_ns ? max_ns : timeout_ns;
+	uint64_t delta = 0;
+	nanoseconds_to_absolutetime(clamp_ns, &delta);
+	uint64_t dl = mach_absolute_time() + delta;
+
+	int rc = 0;
+	IOLockLock(sweet_event_lock);
+	ev->waiters++;
+	while (__atomic_load_n(vp, __ATOMIC_ACQUIRE) < targetVal) {
+		if (mach_absolute_time() >= dl) {
+			rc = ETIMEDOUT;
+			break;
+		}
+		int sr = IOLockSleepDeadline(sweet_event_lock, ev, dl, THREAD_ABORTSAFE);
+		if (sr == THREAD_INTERRUPTED) {
+			rc = EINTR;
+			break;
+		}
+	}
+	ev->waiters--;
+	IOLockUnlock(sweet_event_lock);
+	return rc;
+}
+
+extern "C" void *
+nami_shared_event_lookup_port(void *task, uint32_t port_name)
+{
+	if (task == NULL || port_name == 0) {
+		return NULL;
+	}
+	OSObject *obj = NULL;
+	IOReturn ret = IOUserClient::copyObjectForPortNameInTask((task_t)task, (mach_port_name_t)port_name, &obj);
+	NamiSharedEvent *ev = OSDynamicCast(NamiSharedEvent, obj);
+	if (ret != kIOReturnSuccess || ev == NULL || ev->shm == NULL) {
+		OSSafeReleaseNULL(obj);
+		return NULL;
+	}
+	return (void *)ev;
+}
+
+extern "C" void
+nami_shared_event_retain(void *evp)
+{
+	if (evp != NULL) {
+		((NamiSharedEvent *)evp)->retain();
+	}
+}
+
+extern "C" void
+nami_shared_event_release(void *evp)
+{
+	if (evp != NULL) {
+		((NamiSharedEvent *)evp)->release();
+	}
+}
+
+extern "C" uint64_t
+nami_shared_event_value(void *evp)
+{
+	NamiSharedEvent *ev = (NamiSharedEvent *)evp;
+	if (ev == NULL || ev->shm == NULL) {
+		return 0;
+	}
+	return __atomic_load_n((volatile uint64_t *)ev->shm->getBytesNoCopy(), __ATOMIC_ACQUIRE);
+}
+
+extern "C" void
+nami_shared_event_signal(void *evp, uint64_t value)
+{
+	sweet_event_signal((NamiSharedEvent *)evp, value);
+}
+
+extern "C" int
+nami_shared_event_wait(void *evp, uint64_t value, uint64_t timeout_ns)
+{
+	return sweet_event_wait_ns((NamiSharedEvent *)evp, value, timeout_ns);
 }
 
 #define SWEET_SURF_CLIENTS_MAX          256
@@ -3465,7 +3564,12 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			args->scalarOutput[0] = 0;
 			args->scalarOutput[1] = uva;
 			args->scalarOutput[2] = ev->traceID;
-			args->scalarOutputCount = 3;
+			if (args->scalarOutputCount >= 4) {
+				args->scalarOutput[3] = 0;
+				args->scalarOutputCount = 4;
+			} else {
+				args->scalarOutputCount = 3;
+			}
 		}
 		obj->release();
 		sweet_surf_log_once("sel", selector);
@@ -3675,39 +3779,13 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			OSSafeReleaseNULL(obj);
 			return kIOReturnBadArgument;
 		}
-		sweet_event_ensure_lock();
 		uint64_t targetVal = args->scalarInput[1];
 		uint64_t timeoutMS = args->scalarInput[2];
-		__atomic_fetch_add(&sweet_surf_st.eventWaits, 1, __ATOMIC_RELAXED);
-		volatile uint64_t *vp = (volatile uint64_t *)ev->shm->getBytesNoCopy();
-		IOReturn wret = kIOReturnSuccess;
-		if (__atomic_load_n(vp, __ATOMIC_ACQUIRE) < targetVal) {
-			if (timeoutMS == 0) {
-				wret = kIOReturnTimeout;
-			} else {
-				uint64_t dl = 0;
-				uint64_t clampMS = timeoutMS > 600000ULL ? 600000ULL : timeoutMS;
-				clock_interval_to_deadline((uint32_t)clampMS, kMillisecondScale, &dl);
-				IOLockLock(sweet_event_lock);
-				ev->waiters++;
-				while (__atomic_load_n(vp, __ATOMIC_ACQUIRE) < targetVal) {
-					if (mach_absolute_time() >= dl) {
-						wret = kIOReturnTimeout;
-						break;
-					}
-					int sr = IOLockSleepDeadline(sweet_event_lock, ev, dl, THREAD_ABORTSAFE);
-					if (sr == THREAD_INTERRUPTED) {
-						wret = kIOReturnAborted;
-						break;
-					}
-				}
-				ev->waiters--;
-				IOLockUnlock(sweet_event_lock);
-			}
-		}
+		uint64_t timeout_ns = timeoutMS > 600000ULL ? 600ULL * NSEC_PER_SEC : timeoutMS * NSEC_PER_MSEC;
+		int rc = sweet_event_wait_ns(ev, targetVal, timeout_ns);
 		obj->release();
 		sweet_surf_log_once("sel", selector);
-		return wret;
+		return rc == 0 ? kIOReturnSuccess : (rc == ETIMEDOUT ? kIOReturnTimeout : kIOReturnAborted);
 	}
 	case kSweetSurfacePoolCreate: {
 		if (args->scalarOutput == NULL || args->scalarOutputCount < 2) {
@@ -5028,6 +5106,54 @@ IOSurfaceRootUserClient::trapTransactions(void *id, void *, void *, void *, void
 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
 }
 
+IOReturn
+IOSurfaceRootUserClient::trapEventWait(void *portArg, void *valArg, void *timeoutMsArg, void *, void *, void *)
+{
+	OSObject *obj = NULL;
+	IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)(uintptr_t)portArg, &obj);
+	NamiSharedEvent *ev = OSDynamicCast(NamiSharedEvent, obj);
+	if (ret != kIOReturnSuccess || ev == NULL || ev->shm == NULL) {
+		OSSafeReleaseNULL(obj);
+		return kIOReturnBadArgument;
+	}
+	uint64_t targetVal = (uint64_t)(uintptr_t)valArg;
+	uint64_t timeoutMS = (uint64_t)(uintptr_t)timeoutMsArg;
+	uint64_t timeout_ns = timeoutMS > 600000ULL ? 600ULL * NSEC_PER_SEC : timeoutMS * NSEC_PER_MSEC;
+	int rc = sweet_event_wait_ns(ev, targetVal, timeout_ns);
+	obj->release();
+	return rc == 0 ? kIOReturnSuccess : (rc == ETIMEDOUT ? kIOReturnTimeout : kIOReturnAborted);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapEventSignal(void *portArg, void *valArg, void *, void *, void *, void *)
+{
+	OSObject *obj = NULL;
+	IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)(uintptr_t)portArg, &obj);
+	NamiSharedEvent *ev = OSDynamicCast(NamiSharedEvent, obj);
+	if (ret != kIOReturnSuccess || ev == NULL) {
+		OSSafeReleaseNULL(obj);
+		return kIOReturnBadArgument;
+	}
+	sweet_event_signal(ev, (uint64_t)(uintptr_t)valArg);
+	obj->release();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapSignalEvent(void *, void *, void *portArg, void *valArg, void *, void *)
+{
+	OSObject *obj = NULL;
+	IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)(uintptr_t)portArg, &obj);
+	NamiSharedEvent *ev = OSDynamicCast(NamiSharedEvent, obj);
+	if (ret != kIOReturnSuccess || ev == NULL) {
+		OSSafeReleaseNULL(obj);
+		return kIOReturnBadArgument;
+	}
+	sweet_event_signal(ev, (uint64_t)(uintptr_t)valArg);
+	obj->release();
+	return kIOReturnSuccess;
+}
+
 static IOExternalTrap sweet_surface_traps[] = {
 	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapIncUse },
 	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecUse },
@@ -5035,11 +5161,11 @@ static IOExternalTrap sweet_surface_traps[] = {
 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
 	[kSweetSurfaceTrapDetach]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
-	[kSweetSurfaceTrapEventWait]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnsupported },
-	[kSweetSurfaceTrapEventSignal]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnsupported },
+	[kSweetSurfaceTrapEventWait]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventWait },
+	[kSweetSurfaceTrapEventSignal]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventSignal },
 	[kSweetSurfaceTrapRemoveBridged] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveBridgedValues },
 	[kSweetSurfaceTrapRemoveBulk]    = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulkAttachments },
-	[kSweetSurfaceTrapSignalEvent]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnsupported },
+	[kSweetSurfaceTrapSignalEvent]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapSignalEvent },
 	[kSweetSurfaceTrapAppendTxn]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapTransactions },
 	[kSweetSurfaceTrapPruneTxn]      = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapTransactions },
 };

@@ -621,6 +621,7 @@ HM_REFUSES_OUT_LOUD
 	[_signals release];
 	[_turned release];
 	[_waits release];
+	[_kernelEvents release];
 	[_writeBacks release];   /* (ws-hm-alib) */
 	[_planeWritten release];
 	if (_sent != NULL) {
@@ -2600,6 +2601,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 {
 	BOOL met = YES;
 	BOOL held = NO;
+	BOOL hasWriteBacks = NO;
 
 	for (NSArray *w in _waits) {
 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
@@ -2610,12 +2612,57 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		HM_ONCE("a command buffer was committed twice; Metal asserts on that, this plug-in does nothing the second time\n");
 		return;
 	}
+	hasWriteBacks = (_writeBacks != nil && [_writeBacks count] > 0);
 	held = !met || [_queue hakiosDeferring];
 	if (held || _hmDeferred) {
 		_sent = dispatch_semaphore_create(0);
 	}
 	__atomic_store_n(&_committed, YES, __ATOMIC_RELEASE);
 	os_unfair_lock_unlock(&_cbLock);
+
+	/* (GPU-54 G1.4) Wire IOSurfaceSharedEvent-backed waits & signals down to the kernel GPU ring when supported.
+	 * Keep signals on the CPU completion path if shadow-copy write-backs must copy rows to the surface first. */
+	const BOOL kernelEvOk = hakios_metal_device_supports_shared_event([(NamiMetalDevice *)[_queue device] hakiosDevice]) != 0;
+	NSMutableArray *userWaits = nil;
+	unsigned kernelEvCount = 0;
+	const unsigned kMaxKernelEvents = 16;   /* NativeAdrenoAbiMaxSubmitEvents */
+	if (_waits != nil && [_waits count] > 0) {
+		for (NSArray *w in _waits) {
+			NamiMetalEvent *ev = [w objectAtIndex:0];
+			const uint64_t val = [[w objectAtIndex:1] unsignedLongLongValue];
+			const BOOL afterSig = [[w objectAtIndex:2] boolValue];
+			const mach_port_t port = kernelEvOk ? [ev eventPort] : MACH_PORT_NULL;
+			if (port != MACH_PORT_NULL && kernelEvCount < kMaxKernelEvents) {
+				hakios_metal_cb_wait_shared_event(_cb, port, val, afterSig ? (uint64_t)HM_EVENT_WAIT_S * 1000000000ULL : 0ULL);
+				if (_kernelEvents == nil) _kernelEvents = [[NSMutableArray alloc] init];
+				[_kernelEvents addObject:ev];
+				kernelEvCount++;
+			} else {
+				if (userWaits == nil) userWaits = [[NSMutableArray alloc] init];
+				[userWaits addObject:w];
+			}
+		}
+	}
+	if (_signals != nil && [_signals count] > 0 && kernelEvOk && !hasWriteBacks) {
+		NSMutableArray *remSignals = nil;
+		for (NSArray *sg in _signals) {
+			NamiMetalEvent *ev = [sg objectAtIndex:0];
+			const uint64_t val = [[sg objectAtIndex:1] unsignedLongLongValue];
+			const mach_port_t port = [ev eventPort];
+			if (port != MACH_PORT_NULL && kernelEvCount < kMaxKernelEvents) {
+				hakios_metal_cb_signal_shared_event(_cb, port, val);
+				if (_kernelEvents == nil) _kernelEvents = [[NSMutableArray alloc] init];
+				[_kernelEvents addObject:ev];
+				kernelEvCount++;
+			} else {
+				if (remSignals == nil) remSignals = [[NSMutableArray alloc] init];
+				[remSignals addObject:sg];
+			}
+		}
+		[_signals release];
+		_signals = remSignals;
+	}
+
 	_committedAt = hm_now();
 	hm_tr_committed(_committedAt - _createdAt);   /* (redfin hmv4) */
 	hmt_committed(self->_hmt, _hmFrame);   /* (redfin hm-trace) */
@@ -2631,13 +2678,12 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	}
 	hm_fps_encoded(_committedAt - _createdAt, held);
 	if (held) {
-		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
-		NSArray *waits = [_waits copy];
-
+		/* held: committed to the GPU from the queue's own serial queue so -commit never blocks the caller thread;
+		 * fallback (non-kernel) waits block here while kernel-backed waits block inside NativeAdrenoMethodSubmit. */
 		__sync_fetch_and_add(&hm_held_commits, 1);   /* (redfin hmv10) */
 		[self retain];
 		[_queue hakiosDefer:^{
-			for (NSArray *w in waits) {
+			for (NSArray *w in userWaits) {
 				NamiMetalEvent *event = [w objectAtIndex:0];
 				const uint64_t value = [[w objectAtIndex:1] unsignedLongLongValue];
 
@@ -2651,12 +2697,13 @@ hm_completed(hakios_metal_cb *cb, void *context)
 					break;
 				}
 			}
-			[waits release];
+			[userWaits release];
 			hmt_commit_call(self->_hmt, _cb, hm_completed, self);   /* (redfin hm-trace) */
 			hakios_metal_cb_post(_cb, hmd_sent, self);   /* (ws-hm-defer) sent once the core has committed it (here, or on the thread) */
 		}];
 		return;
 	}
+	[userWaits release];
 	if (_hmDeferred) {   /* (ws-hm-defer) the commit goes to the thread: "sent" (and the scheduled handlers) once it is done */
 		const double began = hm_now();
 

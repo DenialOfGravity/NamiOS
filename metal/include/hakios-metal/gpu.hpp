@@ -123,6 +123,14 @@ enum : uint32_t {
     kSubmitCmdBuf = 1,
 };
 
+// (GPU-54 G1.4) Cross-process shared event wait/signal op attached to a GPU submission.
+struct SharedEventOp {
+    uint32_t port = 0;         // IOSurfaceSharedEvent / NamiSharedEvent Mach port name
+    bool     isSignal = false; // false = wait before GPU submit, true = signal when GPU fence lands
+    uint64_t value = 0;
+    uint64_t timeoutNs = 0;    // wait timeout in ns (0 = kernel default 5s); ignored for signal
+};
+
 // --- under it: the one part that talks to the kernel --------------------------------------------------------------------
 
 class Transport {
@@ -151,6 +159,12 @@ public:
     }
     // (GPU-54) Optional dynamic per-queue priority update (NativeAdrenoPriority*: 0=default, 1=high, 2=normal, 3=low, 4=compositor).
     virtual void setQueuePriority(uint32_t queue, uint32_t priority) { (void)queue; (void)priority; }
+    // (GPU-54 G1.4) Cross-process shared event GPU-ring sync capability & per-submit event ops.
+    virtual bool supportsSharedEvent() const { return false; }
+    virtual int submitWithEvents(MsmGemSubmit& submit, const SharedEventOp* events, uint32_t eventCount) {
+        if (events != nullptr && eventCount > 0) return ENOSYS;
+        return call(kGemSubmit, &submit, sizeof(submit));
+    }
 };
 
 // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
@@ -252,14 +266,16 @@ public:
     void closeQueue(uint32_t id);
     // (GPU-54) Dynamically update a queue's scheduling priority (NativeAdrenoPriority*: 0..4).
     void setQueuePriority(uint32_t queue, uint32_t priority) { t_->setQueuePriority(queue, priority); }
+    // (GPU-54 G1.4) True when the kernel transport supports GPU-ring cross-process shared event sync.
+    bool supportsSharedEvent() const { return t_->supportsSharedEvent(); }
 
     // the words [offset, offset + words) of COMMANDS run by the GPU, with the buffers it reads and writes;
     // 0 and the fence, or an errno
     int submit(uint32_t queue, const Bo& commands, uint32_t offsetBytes, uint32_t words, const std::vector<BoUse>& uses,
-               uint32_t* fence);
+               uint32_t* fence, const SharedEventOp* events = nullptr, uint32_t eventCount = 0);
     // (upstream 984e334ee) submit multiple IB1 runs (offsetBytes, words) in one submission
     int submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<uint32_t, uint32_t>>& runs, const std::vector<BoUse>& uses,
-               uint32_t* fence);
+               uint32_t* fence, const SharedEventOp* events = nullptr, uint32_t eventCount = 0);
     static constexpr size_t kMaxSubmitCmds = 16;   // NativeAdrenoAbiMaxBuffers
 
     // until the fence has passed, or TIMEOUT_NS: 0, ETIMEDOUT, or another errno.
@@ -363,7 +379,8 @@ private:
     std::atomic<uint64_t> allocated_{0};
     void release(Bo& bo);
     int submitRuns(uint32_t queue, const Bo& commands, const std::pair<uint32_t, uint32_t>* runs, size_t nRuns,
-                   const std::vector<BoUse>& uses, uint32_t* fence);
+                   const std::vector<BoUse>& uses, uint32_t* fence,
+                   const SharedEventOp* events = nullptr, uint32_t eventCount = 0);
     std::unique_ptr<Transport> t_;
     uint64_t id_ = [] { static std::atomic<uint64_t> next{1}; return next.fetch_add(1, std::memory_order_relaxed); }();
     UbwcConfig ubwc_;

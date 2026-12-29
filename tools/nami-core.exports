@@ -305,6 +305,12 @@ _nami_sensors_als_sync
 _nami_sensors_display
 _nami_sensors_register
 _nami_sensors_wake
+_nami_shared_event_lookup_port
+_nami_shared_event_release
+_nami_shared_event_retain
+_nami_shared_event_signal
+_nami_shared_event_value
+_nami_shared_event_wait
 _nami_sleep_register_driver
 _nami_soc_irq
 _nami_soc_pa

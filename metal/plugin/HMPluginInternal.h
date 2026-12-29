@@ -450,11 +450,22 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 @interface NamiMetalEvent : NSObject <MTLSharedEvent> {
 	id<MTLDevice> _device;
 	NSString *_label;
-	uint64_t _value;                     /* under _lock */
+	id _iosEvent;                        /* (GPU-54 G1.4) backing IOSurfaceSharedEvent (nil in fallback mode) */
+	mach_port_t _eventPort;              /* cached [_iosEvent eventPort] (owned by _iosEvent) */
+	uint64_t _labelTraceID;              /* for -[MTLSharedEventHandle initWithSharedEvent:] */
+	uint64_t _value;                     /* fallback only (when _iosEvent == nil), under _lock */
 	NSCondition *_lock;
-	NSMutableArray *_listeners;          /* { value, listener, block }, under _lock */
+	NSMutableArray *_listeners;          /* fallback only: { value, listener, block }, under _lock */
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
+- (instancetype)initWithDevice:(id<MTLDevice>)device options:(NSUInteger)options;
+- (instancetype)initWithDevice:(id<MTLDevice>)device machPort:(mach_port_t)machPort;
+- (instancetype)initWithDevice:(id<MTLDevice>)device sharedEventHandle:(MTLSharedEventHandle *)handle;
+- (mach_port_t)eventPort;
+- (uint64_t)labelTraceID;
+- (uint64_t)globalTraceObjectID;
+- (id)IOSurfaceSharedEvent;
+- (BOOL)supportsRollback;
 - (void)hakiosSignal:(uint64_t)value;
 - (BOOL)hakiosReached:(uint64_t)value;
 - (void)hakiosWaitFor:(uint64_t)value;
@@ -708,6 +719,7 @@ struct hm_standin_kind {
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { NamiMetalEvent, value }: applied at completion / met before the GPU sees it */
+	NSMutableArray *_kernelEvents;           /* (GPU-54 G1.4) NamiMetalEvent refs kept alive while their Mach ports are in-flight */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_writeBacks;             /* (ws-hm-alib) { SHADOW texture / buffer, blit? }: written back at completion, before events and handlers */
 	NSMutableArray *_planeWritten;           /* NamiMetalTexture: native plane surfaces already registered for seed bump on this CB */

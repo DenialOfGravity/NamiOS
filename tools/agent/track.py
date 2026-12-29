@@ -534,51 +534,12 @@ def merge_check(tid, ref=None):
 
 def check_hmetal_seed_key(sha):
     """Warn if $PF/hmetal-cache-seed.key does not match the format/Mesa key at sha (GPU-23)."""
-    rc, cc = git_rc('show', f'{sha}:metal/core/compiler_cache.cpp')
-    cdir = 'metal/compiler'
-    if rc != 0:
-        rc, cc = git_rc('show', f'{sha}:phone/hmetal/upstream/src/compiler_cache.cpp')
-        cdir = 'phone/hmetal/mesa'
-    if rc != 0:
+    import seed_check
+    st = seed_check.compute_seed_status(ref=sha, repo=REPO, pf=PF)
+    if st['status'] == 'UNAVAILABLE' or st['ok']:
         return None
-    m = re.search(r'^#define\s+HAKIOS_METAL_CACHE_FORMAT\s+(\d+)', cc, re.M)
-    if not m:
-        return None
-    fmt = m.group(1)
-    rc, tree = git_rc('ls-tree', '-r', '--name-only', sha, '--', cdir)
-    if rc != 0:
-        return None
-    import hashlib
-    pats = []
-    prefix = cdir + '/'
-    for p in tree.splitlines():
-        rel = p[len(prefix):]
-        if ('/' not in rel and rel.endswith('.patch')) or (
-            rel.startswith('air/') and '/' not in rel[4:] and (rel.endswith('.c') or rel.endswith('.h') or rel == 'air/meson.build')
-        ):
-            pats.append(p)
-    ordered = (
-        sorted(p for p in pats if p.endswith('.patch'))
-        + sorted(p for p in pats if p.endswith('.c'))
-        + sorted(p for p in pats if p.endswith('.h'))
-        + [p for p in pats if p.endswith('/meson.build')]
-    )
-    h = hashlib.sha256()
-    for p in ordered:
-        r = subprocess.run(['git', '-C', REPO, 'show', f'{sha}:{p}'], capture_output=True)
-        if r.returncode != 0:
-            return None
-        h.update(r.stdout)
-    want = f'hm-stage-format {fmt} mesa 25.0.7+{h.hexdigest()[:12]}'
-    key_path = os.path.join(PF, 'hmetal-cache-seed.key')
-    try:
-        have = open(key_path).read().strip()
-    except OSError:
-        have = ''
-    if have != want:
-        return (f'WARNING: stale $PF27/hmetal-cache-seed.key ({have or "missing"} != {want}); '
-                'rebuild with HM_SCRATCH_FOLD=1 HM_SCRATCH_PROMOTE=1 mkseed.sh compile')
-    return None
+    return (f"WARNING: stale $PF27/hmetal-cache-seed.key ({st['have'] or 'missing'} != {st['want']}); "
+            'rebuild with: pa27 seed-check --rebuild')
 
 
 def cmd_merge_check(a):

@@ -148,8 +148,10 @@ def run_step(root, label, what):
                 errs.append(f'{f}: {e}')
         return '\n'.join(errs)
     try:
-        r = subprocess.run(what, cwd=root, capture_output=True, text=True, timeout=300,
-                           env=dict(os.environ, PA_CAP_SKIP='1'))
+        sub_env = {k: v for k, v in os.environ.items()
+                   if k not in ('GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX')}
+        sub_env['PA_CAP_SKIP'] = '1'
+        r = subprocess.run(what, cwd=root, capture_output=True, text=True, timeout=300, env=sub_env)
     except subprocess.TimeoutExpired:
         return f'{label}: timed out after 300 s'
     if r.returncode == 0:

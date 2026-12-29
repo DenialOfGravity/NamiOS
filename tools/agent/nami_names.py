@@ -64,6 +64,9 @@ ALLOWED = {
 ALLOWED_HERE = {
     ('.gitignore', 'phone/hmetal/redfin'),                      # build output left by worktrees from before the rename
     ('installer/tests/test_report.py', 'kern.sweet_shimlog'),   # a kernel log line as phones with older kernels print it
+    ('tools/tests/test_sys60_mdss_profile.py', 'sweet_ubwc_sspp'),   # C harness global mirroring NamiFramebuffer.cpp
+    ('tools/tests/test_sys60_mdss_profile.py', 'sweet_ubwc_mdss'),   # C harness global mirroring NamiFramebuffer.cpp
+    ('tools/tests/test_sys60_mdss_profile.py', 'sweet_ubwc_mdss2'),  # C harness global mirroring NamiFramebuffer.cpp
 }
 HISTORY = re.compile(r'^(docs/learnings/|tasks/archive/|tasks/INDEX\.md$|tasks/.*\.patch$|tools/hooks/|xnu/|state/|private/)')
 LOG = '## Result log'

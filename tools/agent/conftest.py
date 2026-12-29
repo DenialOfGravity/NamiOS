@@ -13,7 +13,8 @@ import tempfile
 import pytest
 
 _PF_KEYS = ('PF27', 'IOS27_PF', 'PF', 'P', 'REDFIN_PF_ROOT')
-_ALL_KEYS = _PF_KEYS + ('PA_LOCK_DIR', 'REDFIN_PF_ENV_FILE')
+_GIT_HOOK_KEYS = ('GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX')
+_ALL_KEYS = _PF_KEYS + ('PA_LOCK_DIR', 'REDFIN_PF_ENV_FILE') + _GIT_HOOK_KEYS
 _SAVED_ENV: dict[str, str | None] = {}
 _EARLY_TMPDIR: str | None = None
 _OWNED_BY_THIS = False
@@ -28,6 +29,8 @@ def _apply_sandbox_env(pf_path: str, lock_path: str) -> None:
         os.environ[k] = pf_path
     os.environ['PA_LOCK_DIR'] = lock_path
     os.environ['REDFIN_PF_ENV_FILE'] = '/dev/null'
+    for gk in _GIT_HOOK_KEYS:
+        os.environ.pop(gk, None)
     pf_mod = sys.modules.get('pf_env')
     if pf_mod is not None and hasattr(pf_mod, '_CACHE'):
         pf_mod._CACHE = None

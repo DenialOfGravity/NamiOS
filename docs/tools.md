@@ -99,6 +99,7 @@ They drive the phone through a fixed script and compare results.
 | [`tools/agent/hm-trace.py`](../tools/agent/hm-trace.py) | Read hakios-metal's HM\_TRACE dumps (ws-hm-trace) and say where the time went. |
 | [`tools/agent/hm-passes.py`](../tools/agent/hm-passes.py) | Per-pass / per-encoder GPU breakdown from hakios-metal's HM\_PERF kdebug events in a sweettrace file. |
 | [`tools/agent/rd-summary.py`](../tools/agent/rd-summary.py) | One submission's command stream (an hm HM\_RD\_DUMP or Turnip FD\_RD\_DUMP .rd / .rd.gz), summarised per render pass, so that hm and Turnip drawing the same frame can be compared line by line |
+| [`tools/agent/seed_check.py`](../tools/agent/seed_check.py) | Check and rebuild the NamiMetal shader stage-cache seed ($PF27/hmetal-cache-seed.key). |
 | [`tools/agent/prof/prof.sh`](../tools/agent/prof/prof.sh) | GPU-01 per-pass profile: HM\_TRACE=2 + draw timestamps, a ring dump before/after each scene, pulled to OUT |
 | [`tools/agent/prof/prof-an.py`](../tools/agent/prof/prof-an.py) | Per scene: frames' GPU, passes by signature, draws by (program, area class). |
 | [`tools/agent/prof/mainpass.py`](../tools/agent/prof/mainpass.py) | Per HM\_TRACE dump, GPU time per frame (p50, p90) and of the full-screen passes with 8 or more draws, split by GMEM and direct (sysmem) rendering. |

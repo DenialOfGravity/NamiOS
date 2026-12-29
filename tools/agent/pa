@@ -73,6 +73,8 @@
 #                             on-demand interactive localhost web console (namiview; 0% idle cost, perf.lock-safe)
 #   pa27 lab bootstrap|status|flush-learnings
 #                             manage the local $PF27/lab git telemetry store (checkpoints, state, queued learnings)
+#   pa27 seed-check [--ref HEAD] [--json] [--rebuild] [--dry-run]
+#                             verify or rebuild $PF27/hmetal-cache-seed.key against current Mesa/compiler sources
 #   pa27 learnings --task ID    the topics in ID's Learnings row with their newest entries (pa27 start prints it too)
 #                             The holder's lease ends after 20 min without its pa27 calls (PA_ACTOR=TASK/agent renews it):
 #                             then anyone may pa27 start; pa27 log + pa27 snap show what the dead session left.
@@ -241,7 +243,7 @@ pa_help() {
 # The Python tools behind these print their own.
 if [[ ${2:-} == -h || ${2:-} == --help ]]; then
 	case $1 in
-	start|end|note|log|holder|flashed|approve|lease|locks|overlay|train|test|tasks|names|newtask|checkpoint|merge-check|learn|learnings|state|tidy|handtrace|kext-cycle|cleanup|selftest|ui-state|owner-idle|owner-hold|ui-recover|view|lab) ;;
+	start|end|note|log|holder|flashed|approve|lease|locks|overlay|train|test|tasks|names|newtask|checkpoint|merge-check|learn|learnings|state|tidy|handtrace|kext-cycle|cleanup|selftest|ui-state|owner-idle|owner-hold|ui-recover|view|lab|seed-check) ;;
 	*) pa_help "$1"; exit 0;;
 	esac
 fi
@@ -1305,7 +1307,7 @@ esac
 # AGT-02: an unset PA_ACTOR journals the action, checkpoint or learning as "local" (43 of 81 iOS 27 boots by 2026-12-16):
 # warn on every call that is not read-only. The owner in a terminal: export PA_ACTOR=owner to silence it.
 if [ -z "${PA_ACTOR:-}" ] && [ -z "${PA_ACTOR_DEFAULT:-}" ] && [ "${PA_INNER_LOCKED:-0}" != 1 ]; then
-	case $act in help|-h|--help|os|start|log|holder|locks|tasks|names|kexts|learnings|resume|session-stop|ui-state|owner-idle|lab|cleanup) ;;
+	case $act in help|-h|--help|os|start|log|holder|locks|tasks|names|kexts|learnings|resume|session-stop|ui-state|owner-idle|lab|cleanup|seed-check) ;;
 	*) echo "pa27: WARNING: PA_ACTOR is not set, so this is recorded as 'local'. Run pa27 start TASK --agent NAME," \
 		"then call pa27 from ~/wt27/TASK (or your .t3/worktrees worktree), or prefix PA_ACTOR=TASK/NAME (owner: PA_ACTOR=owner)" >&2;;
 	esac
@@ -1381,6 +1383,7 @@ case $act in
 	ui-state|owner-idle|owner-hold|ui-recover) PF="$P" P="$P" python3 -I "$T/ui_recover.py" "$act" "$@";;
 	view) PF="$P" P="$P" python3 -I "$T/namiview.py" "$@";;
 	lab) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/labstore.py" "$@";;
+	seed-check) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/seed_check.py" "$@";;
 	tasks|newtask|checkpoint|merge-check|learn|learnings) PF="$P" P="$P" python3 -I "$T/track.py" "$act" "$@";;
 	q) queue "$@";;
 	sh) [ $# -gt 0 ] || { echo "pa27 sh CMD"; exit 2; }; ssh_to "$(pick_host)" "$*";;

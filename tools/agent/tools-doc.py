@@ -36,7 +36,7 @@ GROUPS = [
         tools/agent/: redfin-fpsbench.sh bench-pace.py realuse-bench.py replay-bench.py transition-bench.py leg-ab.py
         sleep-ab.py exp-run.py exp-agg.py'''),
     ('GPU and shaders', '', '''
-        tools/agent/: hm-trace.py hm-passes.py rd-summary.py
+        tools/agent/: hm-trace.py hm-passes.py rd-summary.py seed_check.py
         tools/agent/prof/: prof.sh prof-an.py mainpass.py frame.py drawcost.py framecap.py repeats.py perfrun.sh
         texmatrix.sh mosaic.sh smoke.sh abshots.sh abshots-ctl.sh abshots-diff.py ir3sweep.sh ir3sweep.cpp
         ir3sweep-diff.py stagedis.cpp
@@ -81,7 +81,7 @@ FOLDERS = ('tools', 'tools/agent', 'tools/agent/prof', 'tools/agent/re', 'tools/
            'tools/ios27root', 'tools/pacstrip', 'tools/namitool', 'phone/tools', 'phone/namictl', 'phone/audio', 'phone/bt', 'phone/haptics',
            'phone/fps', 'phone/ios27-shims', 'phone/store')
 EXT = ('.py', '.sh', '.ps1', '.c', '.m', '.cpp')
-SKIP = {'phone/tools/venus_h264.c', 'tools/agent/sweetmon/lz4py.py'}    # a library file; a copy of tools/lz4py.py
+SKIP = {'phone/tools/venus_h264.c', 'tools/agent/sweetmon/lz4py.py', 'tools/agent/conftest.py'}    # library/pytest config files
 ARG = re.compile(r"""\s*(\[(?:[^\[\]]|\[[^\]]*\])*\]|\([^)]*\)|"[^"]*"|<[^>]*>|\.{2,3}|\||[a-z]+(?=\s\|)|(?<=\|\s)[a-z]+|--?[A-Za-z]\S*|0x\w+|[\d,]+
                      |\S*\.(json|swtr|hmt|hmcap|txt|plist|png|tsv)\b|[A-Z][A-Z0-9_]*(=[A-Z]\w*)?(?=[\s:.|\[]|$))""", re.X)
 KEEP_CASE = ('xnu', 'pa', 'pa27', 'iOS', 'sweetmon', 'hmbench5')

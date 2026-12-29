@@ -1038,60 +1038,6 @@ out:
 	[made hakiosSetHeap:self offset:at bytes:bytes];
 	return made;
 }
-/* (GPU-55 G2.5) Automatic-heap resident buffer allocation with slot reuse via -makeAliasable. */
-- (id)hakiosResidentBuffer:(NSUInteger)length options:(MTLResourceOptions)options refused:(BOOL *)refused
-{
-	(void)options;
-	*refused = NO;
-	if (!hm_heap_alias_on() || length == 0 || [_descriptor type] != MTLHeapTypeAutomatic ||
-	    [_descriptor storageMode] != MTLStorageModePrivate) {
-		return nil;
-	}
-	const NSUInteger bytes = (length + 63u) & ~(NSUInteger)63u;
-	NSUInteger at = 0;
-	unsigned slot = 0;
-	hakios_metal_buffer *sub = NULL;
-
-	os_unfair_lock_lock(&_lock);
-	for (slot = 0; slot < _takenCount && _taken[slot].at - at < bytes; slot++) {
-		at = (_taken[slot].at + _taken[slot].bytes + 63u) & ~(NSUInteger)63u;
-	}
-	if (at > [_descriptor size] || bytes > [_descriptor size] - at || _used + [self hakiosTaken] + bytes > [_descriptor size]) {
-		*refused = YES;
-		goto out;
-	}
-	if (_takenCount == _takenRoom) {
-		struct hm_heap_range *more = realloc(_taken, (_takenRoom + 16) * sizeof *more);
-		if (more == NULL) goto out;
-		_taken = more;
-		_takenRoom += 16;
-	}
-	if (_memory == NULL) {
-		_memory = hakios_metal_buffer_new([(NamiMetalDevice *)_device hakiosDevice], (uint64_t)[_descriptor size]);
-		if (_memory == NULL) goto out;
-	}
-	sub = hakios_metal_buffer_new_in_heap(_memory, (uint64_t)at, (uint64_t)length);
-	if (sub != NULL) {
-		memmove(_taken + slot + 1, _taken + slot, (_takenCount - slot) * sizeof *_taken);
-		_taken[slot] = (struct hm_heap_range){ at, bytes };
-		_takenCount++;
-		_residents++;
-	} else if (_residents == 0) {
-		hakios_metal_buffer_free(_memory);
-		_memory = NULL;
-	}
-out:
-	os_unfair_lock_unlock(&_lock);
-	if (sub == NULL) return nil;
-	NamiMetalBuffer *made = [[NamiMetalBuffer alloc] initWithHakiosDevice:(NamiMetalDevice *)_device
-								   heapBuffer:sub heap:self offset:at bytes:bytes];
-	if (made == nil) {
-		hakios_metal_buffer_free(sub);
-		[self hakiosRelease:at taken:YES gone:YES];
-		return nil;
-	}
-	return made;
-}
 /* a resource's bytes at OFFSET are free again (TAKEN: they were not yet), and the resource is GONE. A command buffer still
  * using them keeps the memory, and runs before any that uses the next resource there. */
 - (void)hakiosRelease:(NSUInteger)offset taken:(BOOL)taken gone:(BOOL)gone
@@ -1120,9 +1066,9 @@ out:
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
-	BOOL refused = NO;
-	id resident = [self hakiosResidentBuffer:length options:options refused:&refused];
-	if (resident != nil || refused) return resident;
+	/* (USR-12 / GPU-55 G2.5) Automatic-heap buffers stay individually sized via hakiosCounted: so Espresso/MPS
+	 * private heaps do not eagerly commit full descriptor.size BOs or mix 64 B buffer slots into hakiosResident:'s
+	 * 4 KiB-aligned texture free-list. Placement heaps use newBufferWithLength:options:offset: directly on _memory. */
 	return [self hakiosCounted:[_device newBufferWithLength:length options:options]];
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor

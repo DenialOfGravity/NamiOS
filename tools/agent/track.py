@@ -1,45 +1,68 @@
 #!/usr/bin/env python3
-"""track: task checkpoints and learnings, committed straight to main so every session sees them at once.
+"""track: task checkpoints and learnings stored in $PF27/lab with batched learnings flush into the code repo.
 
-Both are small append-only edits to files on main in the main checkout (~/ios27-redfin, always on main), one writer at
-a time (flock), each its own commit touching only that file. Code changes stay on task branches.
+Tasks and checkpoints live in the local $PF27/lab git store (one writer at a time via flock) so mid-task
+checkpoints never commit onto the code repo's main branch. Learnings are queued in $PF27/lab/learnings-queue.jsonl
+and flushed into docs/learnings/ in a single batched commit on `pa27 learn --flush` (or automatically when a
+merged task closes with `checkpoint --state done` while main is clean).
 
   track.py tasks [--all]                         every task: state, owner, last activity, uncommitted files, STALE
-  track.py newtask ID TITLE...                   a new tasks/ID.md from the template (state todo), committed to main
-  track.py index                                 rewrite tasks/INDEX.md from the task files (done on every state change)
-  track.py checkpoint ID TEXT... [--state S]     a dated line in tasks/ID.md's result log (+ State: todo|doing|
-                                                 blocked|paused|done); run it at each milestone, not only at the end
+  track.py newtask ID TITLE...                   a new task file in $PF27/lab/tasks/ID.md (state todo)
+  track.py index [--stdout]                      render task index into $PF27/lab/tasks/INDEX.md (or --stdout)
+  track.py checkpoint ID TEXT... [--state S]     a dated line in $PF27/lab/tasks/ID.md's result log (+ State: todo|doing|
+                                                 blocked|paused|done); committed to $PF27/lab (never touches repo main)
   track.py resume ID                             what a session needs to pick ID up: last checkpoints, worktree status,
                                                  the task's journal lines (pa27 start ID --resume calls this)
   track.py merge-check ID [--ref REF]            merge rule (1): if the task changed xnu/src, an image built with the
                                                  task's kernel files as they are at REF (default task/ID) booted
-                                                 `verified`. tools/hooks/pre-merge-commit and `checkpoint ... merged
-                                                 --state done` run it; exit 1 with the reason when it fails
+                                                 `verified`. Canonicalizes sub-branch IDs (e.g. SYS-60-steps4-5 -> SYS-60)
   track.py learn TOPIC TEXT... --evidence E [--status observed|inferred|guess] [--not-state WHY]
-                                                 how a system works (a prerequisite, ABI, address, constraint,
-                                                 cause -> effect), never state or progress ("X works now"): that text
-                                                 is refused (AGT-02); prints related entries to confirm instead
+                                                 queue a validated learning in $PF27/lab/learnings-queue.jsonl
   track.py learn TOPIC --confirm N | --contradict N WHY...
-  track.py learnings [TOPIC] [--grep RE] [--ios16]  topics with counts, or one topic newest first, flagged by
-                                                 age/kernel; also searches the iOS 16 mirror docs/learnings/ios16/
-                                                 (tagged [iOS 16]: less certain on iOS 27.3)
+  track.py learn --flush [--repo-dir DIR] [--no-commit]
+                                                 flush queued learnings into DIR/docs/learnings/ + regenerate INDEX.md once
+  track.py learnings [TOPIC] [--grep RE] [--ios16]  topics with counts, or one topic newest first (includes [queued]
+                                                 entries from $PF27/lab and the iOS 16 mirror docs/learnings/ios16/)
   checkpoint --state done|paused|blocked         session close-out: refused unless the task wrote a learning (or a
                                                  CONTRADICTED) since its last close-out, or --no-new-learnings WHY
 
 Learnings are hints from working sessions, not verified documentation (docs/learnings/README.md).
 """
 import argparse, fcntl, glob, json, os, re, subprocess, sys, time
+from pathlib import Path
 
 REPO = os.path.expanduser(os.environ.get('REPO_MAIN', '~/ios27-redfin'))
 import os as _os, sys as _sys; _sys.path.insert(0, _os.path.dirname(_os.path.realpath(__file__)))
 from pf_env import get_pf
+import labstore
+
 PF = get_pf()
 T = os.path.dirname(os.path.realpath(__file__))
-WT = os.path.expanduser('~/wt27')
+WT = os.path.expanduser(os.environ.get('WT27', '~/wt27'))
 LDIR = os.path.join(REPO, 'docs', 'learnings')
 LINDEX = os.path.join(LDIR, 'INDEX.md')
 L16DIR = os.path.join(LDIR, 'ios16')     # read-only iOS 16.7 mirror (mirror-ios16-learnings.py)
 IOS16 = '[iOS 16]'
+STALE_S = 2 * 3600
+STATES = ('todo', 'doing', 'blocked', 'paused', 'done')
+CLOSE_STATES = ('done', 'paused', 'blocked')
+ORDER = {'doing': 0, 'blocked': 1, 'paused': 2, 'todo': 3, 'done': 4}
+
+
+def _ldir():
+    return os.path.join(REPO, 'docs', 'learnings')
+
+
+def _lindex():
+    return os.path.join(_ldir(), 'INDEX.md')
+
+
+def _l16dir():
+    return os.path.join(_ldir(), 'ios16')
+
+
+def _lab() -> Path:
+    return labstore.ensure_lab(pf=PF, repo=REPO)
 
 
 def check_no_secrets(text, label):
@@ -55,57 +78,16 @@ def check_no_secrets(text, label):
         sys.exit('track: refused — secret/PII detected (redact first):\n  ' + '\n  '.join(hits))
 
 
-def write_learnings_index():
-    fs = sorted(glob.glob(os.path.join(LDIR, '*.md')))
-    fs = [f for f in fs if os.path.basename(f) not in ('README.md', 'INDEX.md')]
-    rows = []
-    for f in fs:
-        topic = os.path.basename(f)[:-3]
-        es = entries(open(f).read())
-        if not es:
-            continue
-        latest = es[-1][1].split(' · ')[1][:10] if es[-1][1].count(' · ') >= 2 else '?'
-        # Compact highlights: first ~90 chars of newest non-contradicted entry (or newest entry)
-        active = [e for e in es if not any(l.startswith('- CONTRADICTED') for l in e[2])]
-        pick = active[-1] if active else es[-1]
-        snippet = (pick[2][0] if pick[2] else '').replace('|', '/').strip()
-        if len(snippet) > 105:
-            snippet = snippet[:102].rstrip() + '...'
-        rows.append(f'| `{topic}` | {len(es)} | {latest} | {snippet} |')
-    doc = (
-        '# Learnings Index\n\n'
-        'Auto-generated by `pa27 learn` (`tools/agent/track.py`). Read this index first, then query only the '
-        'relevant topic with `pa27 learnings TOPIC` or search across topics with `pa27 learnings --grep RE` — '
-        'do not read every file in `docs/learnings/`.\n\n'
-        '| Topic | Entries | Latest | Latest highlight |\n'
-        '|---|---:|---|---|\n'
-        + '\n'.join(rows) + '\n'
-    )
-    old = topic_counts(L16DIR)
-    if old:
-        doc += ('\n## iOS 16.7 mirror (`ios16/`, read-only, less certain on iOS 27.3)\n\n'
-                'Leads from the ios-redfin bring-up (`docs/learnings/ios16/README.md`). `pa27 learnings --grep RE` and '
-                '`pa27 learnings TOPIC` include them tagged [iOS 16]; check one on iOS 27 before relying on it, then record '
-                'the iOS 27 result here.\n\n'
-                + ', '.join(f'`{t}` ({n})' for t, n in old) + '\n')
-    open(LINDEX, 'w').write(doc)
+def write_learnings_index(ldir=None):
+    return str(labstore.write_learnings_index(ldir or _ldir()))
 
 
 def topic_counts(d):
-    out = []
-    for f in sorted(glob.glob(os.path.join(d, '*.md'))):
-        if os.path.basename(f) in ('README.md', 'INDEX.md'):
-            continue
-        n = len(re.findall(r'^### L\d+ ', open(f, errors='replace').read(), re.M))
-        if n:
-            out.append((os.path.basename(f)[:-3], n))
-    return out
-STALE_S = 2 * 3600
-STATES = ('todo', 'doing', 'blocked', 'paused', 'done')
+    return labstore.topic_counts(d)
 
 
-def git(*a, check=True):
-    return subprocess.run(['git', '-C', REPO, *a], capture_output=True, text=True, check=check).stdout.strip()
+def git(*a, check=True, cwd=None):
+    return subprocess.run(['git', '-C', cwd or REPO, *a], capture_output=True, text=True, check=check).stdout.strip()
 
 
 def actor():
@@ -129,46 +111,103 @@ def running():
     return f'{img} ({u})' if u else img
 
 
-def commit_to_main(path, message, write, also=()):
-    """Run write() on PATH in the main checkout and commit only that file (+ ALSO), under a lock."""
-    with open('/tmp/pa-main-commit.lock', 'a') as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        br = git('branch', '--show-current')
-        if br != 'main':
-            sys.exit(f'track: {REPO} is on {br!r}, not main: put it back on main first (it must stay there)')
-        write()
-        rel = [os.path.relpath(x, REPO) for x in (path, *also)]
-        git('add', '--', *rel)
-        r = subprocess.run(['git', '-C', REPO, 'commit', '-q', '-m', message, '--', *rel], capture_output=True, text=True)
-        if r.returncode != 0 and 'nothing to commit' not in r.stdout + r.stderr:
-            sys.exit(f'track: commit failed: {(r.stderr or r.stdout).strip()[:300]}')
-
-
 # ------------------------------------------------------------------------------------------- tasks
 def _all_task_files():
-    out = []
-    for sub in ('', 'archive'):
-        d = os.path.join(REPO, 'tasks', sub) if sub else os.path.join(REPO, 'tasks')
-        for p in sorted(glob.glob(os.path.join(d, '*.md'))):
-            tid = os.path.basename(p)[:-3]
-            if tid in ('README', 'INDEX'):
-                continue
-            rel = f'{sub}/{tid}.md' if sub else f'{tid}.md'
-            out.append((tid, p, rel))
-    return sorted(out, key=lambda x: x[0])
+    """Return [(tid, abs_path, rel)] merged from $PF27/lab/tasks/ (authoritative) and REPO/tasks/."""
+    lab = _lab()
+    by_tid = {}
+    for base in (str(lab), REPO):
+        for sub in ('', 'archive'):
+            d = os.path.join(base, 'tasks', sub) if sub else os.path.join(base, 'tasks')
+            for p in sorted(glob.glob(os.path.join(d, '*.md'))):
+                tid = os.path.basename(p)[:-3]
+                if tid in ('README', 'INDEX'):
+                    continue
+                if tid not in by_tid:
+                    rel = f'{sub}/{tid}.md' if sub else f'{tid}.md'
+                    by_tid[tid] = (tid, p, rel)
+    return sorted(by_tid.values(), key=lambda x: x[0])
+
+
+def task_file_optional(tid):
+    lab = _lab()
+    for base in (str(lab), REPO):
+        for p in (os.path.join(base, 'tasks', f'{tid}.md'),
+                  os.path.join(base, 'tasks', 'archive', f'{tid}.md')):
+            if os.path.isfile(p):
+                return p
+    return None
 
 
 def task_file(tid):
-    for p in (os.path.join(REPO, 'tasks', f'{tid}.md'),
-              os.path.join(REPO, 'tasks', 'archive', f'{tid}.md')):
-        if os.path.isfile(p):
-            return p
-    sys.exit(f'track: no tasks/{tid}.md (or tasks/archive/{tid}.md) on main')
+    p = task_file_optional(tid)
+    if p:
+        return p
+    sys.exit(f'track: no tasks/{tid}.md (or tasks/archive/{tid}.md) in $PF27/lab or {REPO}')
 
 
 def header(text, key):
     m = re.search(rf'^\|\s*{re.escape(key)}\s*\|\s*(.*?)\s*\|\s*$', text, re.M)
     return m.group(1) if m else ''
+
+
+def find_task_worktrees(repo, tid):
+    """Discover all git worktrees belonging to task `tid` (including ~/wt27/<tid> and .t3/worktrees/*).
+
+    Returns a list of dicts: [{'path': str, 'branch': str, 'head': str}, ...].
+    """
+    results = []
+    seen = set()
+    repo_real = os.path.realpath(repo)
+    wt_expected = os.path.realpath(os.path.join(WT, tid))
+    branch_re = re.compile(rf'^(?:task|t3)/{re.escape(tid)}(?:-.*)?$', re.I)
+    path_tok_re = re.compile(rf'(?:^|[/\\_-]){re.escape(tid)}(?:$|[/\\_-])', re.I)
+
+    r = subprocess.run(['git', '-C', repo, 'worktree', 'list', '--porcelain'],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        blocks = []
+        cur = {}
+        for line in r.stdout.splitlines():
+            if not line.strip():
+                if cur:
+                    blocks.append(cur)
+                    cur = {}
+                continue
+            k, _, v = line.partition(' ')
+            cur[k] = v.strip()
+        if cur:
+            blocks.append(cur)
+
+        for blk in blocks:
+            wpath = blk.get('worktree')
+            if not wpath or not os.path.isdir(wpath):
+                continue
+            wreal = os.path.realpath(wpath)
+            if wreal == repo_real:
+                continue
+            br = blk.get('branch', '')
+            if br.startswith('refs/heads/'):
+                br = br[len('refs/heads/'):]
+            matched = (
+                wreal == wt_expected
+                or os.path.basename(wpath) == tid
+                or (br and bool(branch_re.match(br)))
+                or bool(path_tok_re.search(wpath))
+            )
+            if matched and wreal not in seen:
+                seen.add(wreal)
+                results.append({'path': wpath, 'branch': br, 'head': blk.get('HEAD', '')})
+
+    wt_fallback = os.path.join(WT, tid)
+    if os.path.isdir(wt_fallback):
+        wreal = os.path.realpath(wt_fallback)
+        if wreal not in seen and wreal != repo_real:
+            br = subprocess.run(['git', '-C', wt_fallback, 'rev-parse', '--abbrev-ref', 'HEAD'],
+                                capture_output=True, text=True).stdout.strip()
+            seen.add(wreal)
+            results.append({'path': wt_fallback, 'branch': br, 'head': ''})
+    return results
 
 
 def task_activity(tid, text):
@@ -177,10 +216,13 @@ def task_activity(tid, text):
     log = re.findall(r'^- (\d{4}-\d\d-\d\d \d\d:\d\d) ', text, re.M)
     if log:
         acts.append((time.mktime(time.strptime(log[-1], '%Y-%m-%d %H:%M')), 'checkpoint'))
-    br = f'task/{tid}'
-    ct = subprocess.run(['git', '-C', REPO, 'log', '-1', '--format=%ct', br], capture_output=True, text=True).stdout.strip()
-    if ct:
-        acts.append((int(ct), f'commit on {br}'))
+    wts = find_task_worktrees(REPO, tid)
+    branches = [f'task/{tid}'] + [w['branch'] for w in wts if w.get('branch') and w['branch'] != 'HEAD']
+    for br in dict.fromkeys(branches):
+        ct = subprocess.run(['git', '-C', REPO, 'log', '-1', '--format=%ct', br],
+                            capture_output=True, text=True).stdout.strip()
+        if ct and ct.isdigit():
+            acts.append((int(ct), f'commit on {br}'))
     try:
         for line in open(os.path.join(PF, 'logs', 'journal.jsonl')):
             if tid in line:
@@ -188,10 +230,11 @@ def task_activity(tid, text):
                 acts.append((time.mktime(time.strptime(e['ts'], '%Y-%m-%dT%H:%M:%S')), f"pa {e.get('action')}"))
     except (OSError, ValueError, KeyError):
         pass
-    dirty, wt = None, os.path.join(WT, tid)
-    if os.path.isdir(wt):
+    dirty = None
+    for w in wts:
+        wt = w['path']
         st = subprocess.run(['git', '-C', wt, 'status', '--porcelain'], capture_output=True, text=True).stdout.splitlines()
-        dirty = len(st)
+        dirty = (dirty or 0) + len(st)
         for line in st:
             try:
                 acts.append((os.path.getmtime(os.path.join(wt, line[3:].strip())), 'uncommitted edit'))
@@ -227,6 +270,14 @@ def cmd_tasks(a):
 def git_rc(*args, cwd=None):
     r = subprocess.run(['git', '-C', cwd or REPO, *args], capture_output=True, text=True)
     return r.returncode, r.stdout.strip()
+
+
+def canonical_task_id(raw_tid):
+    """Map sub-branch IDs like SYS-60-steps4-5 -> SYS-60 when no task file exists for raw_tid."""
+    if task_file_optional(raw_tid):
+        return raw_tid
+    m = re.match(r'^([A-Z]{2,5}-\d{2,3}[a-z]?)-.+$', raw_tid)
+    return m.group(1) if m else raw_tid
 
 
 def task_kernel_files(tid, ref):
@@ -444,32 +495,39 @@ def _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources):
 
 def merge_check(tid, ref=None):
     """(ok, message) for merge rule (1)."""
-    ref = ref or f'task/{tid}'
+    raw_tid = tid
+    canon_tid = canonical_task_id(raw_tid)
+    ref = ref or f'task/{raw_tid}'
     rc, sha = git_rc('rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}')
     if rc != 0:
-        return False, f'merge-check {tid}: {ref} is not a commit here (pass --ref SHA)'
-    files = task_kernel_files(tid, sha)
+        return False, f'merge-check {raw_tid}: {ref} is not a commit here (pass --ref SHA)'
+    files = task_kernel_files(canon_tid, sha)
     if files is None:
-        return False, f'merge-check {tid}: git log failed for {ref}'
+        return False, f'merge-check {raw_tid}: git log failed for {ref}'
+    if canon_tid != raw_tid:
+        raw_files = task_kernel_files(raw_tid, sha)
+        if raw_files:
+            files = sorted(set(files) | set(raw_files))
+    label = f'{raw_tid} ({canon_tid})' if canon_tid != raw_tid else raw_tid
     if not files:
-        return True, f'merge-check {tid}: no xnu/src commits of its own at {sha[:8]}; rule (1) is the boot of whatever it changed'
+        return True, f'merge-check {label}: no xnu/src commits of its own at {sha[:8]}; rule (1) is the boot of whatever it changed'
     imgs = verified_images()
     ext_kext_sources = _external_kext_sources_in_repo()
     fail_notes = []
     for entry in imgs:
         img, src, ts = entry[0], entry[1], entry[2]
         km = entry[3] if len(entry) > 3 else None
-        ok, msg, reason = _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources)
+        ok, msg, reason = _eval_image_for_merge(label, sha, files, img, src, ts, km, ext_kext_sources)
         if ok:
             return True, msg
         if reason and len(fail_notes) < 3:
             fail_notes.append(reason)
     detail = (' Latest checked: ' + ' | '.join(fail_notes) + '.') if fail_notes else ''
     return False, (
-        f'merge-check {tid}: REFUSED: no verified boot of the task\'s kernel/kext files as they are at {sha[:8]} '
+        f'merge-check {label}: REFUSED: no verified boot of the task\'s kernel/kext files as they are at {sha[:8]} '
         f'({len(files)} files under xnu/src; checked {len(imgs)} verified images).{detail} '
-        f'MAINTAINER.md merge rule (1): boot the current task/{tid} (for kext-only edits: pa27 kexts --only <Kext> '
-        f'+ MKIMAGE_KEXTS=... pa27 mkimage ... + pa27 boot; for base-kernel edits: pa27 train enqueue {tid} + '
+        f'MAINTAINER.md merge rule (1): boot the current {ref} (for kext-only edits: pa27 kexts --only <Kext> '
+        f'+ MKIMAGE_KEXTS=... pa27 mkimage ... + pa27 boot; for base-kernel edits: pa27 train enqueue {canon_tid} + '
         f'pa27 train boot), see it verified, run the smoke test, then merge.'
     )
 
@@ -487,7 +545,6 @@ def check_hmetal_seed_key(sha):
     if not m:
         return None
     fmt = m.group(1)
-    # Match metal/build.sh: (cd compiler && cat *.patch air/*.c air/*.h air/meson.build | sha256sum | cut -c1-12)
     rc, tree = git_rc('ls-tree', '-r', '--name-only', sha, '--', cdir)
     if rc != 0:
         return None
@@ -500,7 +557,6 @@ def check_hmetal_seed_key(sha):
             rel.startswith('air/') and '/' not in rel[4:] and (rel.endswith('.c') or rel.endswith('.h') or rel == 'air/meson.build')
         ):
             pats.append(p)
-    # Shell glob order in build.sh: *.patch, then air/*.c, then air/*.h, then air/meson.build (each sorted C-locale)
     ordered = (
         sorted(p for p in pats if p.endswith('.patch'))
         + sorted(p for p in pats if p.endswith('.c'))
@@ -537,12 +593,24 @@ def cmd_merge_check(a):
     sys.exit(0 if ok else 1)
 
 
+def _repo_is_clean_on_main():
+    if not os.path.exists(os.path.join(REPO, '.git')):
+        return False
+    br = git('branch', '--show-current', check=False)
+    if br != 'main':
+        return False
+    st = git('status', '--porcelain', check=False)
+    return st == ''
+
+
 def cmd_checkpoint(a):
     check_no_secrets(' '.join(a.text), f'tasks/{a.id}.md')
+    lab = _lab()
     p = task_file(a.id)
     text = ' '.join(a.text)
-    if a.state == 'done' and re.match(r'\s*merged\b', text, re.I):
-        m = re.search(r'task/' + re.escape(a.id) + r'\s*\(([0-9a-f]{7,40})\)', text)
+    is_merged_done = bool(a.state == 'done' and re.match(r'\s*merged\b', text, re.I))
+    if is_merged_done:
+        m = re.search(r'task/' + re.escape(a.id) + r'(?:-[\w-]+)?\s*\(([0-9a-f]{7,40})\b[^)]*\)', text)
         ref = f'task/{a.id}' if git_rc('rev-parse', '--verify', '--quiet', f'task/{a.id}')[0] == 0 else (m.group(1) if m else None)
         ok, msg = merge_check(a.id, ref) if ref else (False, f'merge-check {a.id}: name the merged commit as '
                                                              f'"task/{a.id} (SHA)" in the text')
@@ -566,33 +634,59 @@ def cmd_checkpoint(a):
     old_name_note(text)
     line = f"- {stamp()} {actor()} [{running()}]: {text}\n"
 
-    def write():
-        s = open(p).read()
+    # Ensure task file lives inside $PF27/lab/tasks/ before editing
+    lab_real = os.path.realpath(str(lab))
+    if not os.path.realpath(p).startswith(lab_real + os.sep):
+        rel_sub = 'archive' if os.path.basename(os.path.dirname(p)) == 'archive' else ''
+        dst = os.path.join(str(lab), 'tasks', rel_sub, os.path.basename(p)) if rel_sub else os.path.join(str(lab), 'tasks', os.path.basename(p))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        open(dst, 'w', encoding='utf-8').write(open(p, encoding='utf-8', errors='replace').read())
+        p = dst
+
+    rel_p = os.path.relpath(p, str(lab))
+    with labstore.lab_lock(lab.parent):
+        s = open(p, encoding='utf-8', errors='replace').read()
         if a.state:
             s = re.sub(r'^(\|\s*State\s*\|\s*).*?(\s*\|\s*)$', rf'\g<1>{a.state}\g<2>', s, count=1, flags=re.M)
             if a.state == 'doing':
                 s = re.sub(r'^(\|\s*Owner\s*\|\s*).*?(\s*\|\s*)$', rf'\g<1>{actor()}\g<2>', s, count=1, flags=re.M)
         if '## Result log' not in s:
             s = s.rstrip('\n') + '\n\n## Result log\n\n'
-        open(p, 'w').write(s.rstrip('\n') + '\n' + line)
-        if a.state:
-            write_index()
+        open(p, 'w', encoding='utf-8').write(s.rstrip('\n') + '\n' + line)
+        labstore._lab_commit_unlocked(
+            lab,
+            [rel_p],
+            f'{a.id}: checkpoint{" (" + a.state + ")" if a.state else ""}: {text[:60]}',
+            scan=True,
+        )
 
-    commit_to_main(p, f'{a.id}: checkpoint{" (" + a.state + ")" if a.state else ""}: {text[:60]}', write,
-                   also=(INDEX,) if a.state else ())
-    print(f'checkpoint in tasks/{a.id}.md (committed to main){"; state " + a.state if a.state else ""}')
+    print(f'checkpoint in $PF27/lab/{rel_p} (committed to $PF27/lab){"; state " + a.state if a.state else ""}')
+
+    if is_merged_done and labstore.read_queue(lab):
+        if _repo_is_clean_on_main():
+            fl = labstore.flush_learnings(pf=PF, repo=REPO, into_repo=REPO, commit=True)
+            if fl['flushed']:
+                print(f"auto-flushed {fl['flushed']} queued learning(s) ({', '.join(fl['topics'])}) to main")
+        else:
+            print('note: queued learnings remain in $PF27/lab (repo is not clean on main); run `pa27 learn --flush` when ready')
+
     if a.state == 'done':
         print(f'Next: pa27 end {a.id}, then remove the merged worktree ~/wt27/{a.id} (git worktree remove + git branch -d)')
 
 
-CLOSE_STATES = ('done', 'paused', 'blocked')
-
-
 def last_closeout(tid):
-    """epoch of the task's last done/paused/blocked checkpoint commit on main (0: none)"""
-    out = git('log', '-1', '--format=%ct', '-E', f'--grep=^{tid}: checkpoint \\((paused|blocked|done)\\)', '--',
-              f'tasks/{tid}.md', check=False)
-    return int(out) if out.isdigit() else 0
+    """epoch of the task's last done/paused/blocked checkpoint commit in $PF27/lab or REPO (0: none)"""
+    lab = _lab()
+    pat = f'^{tid}: checkpoint \\((paused|blocked|done)\\)'
+    best = 0
+    for cwd in (str(lab), REPO):
+        if not os.path.exists(os.path.join(cwd, '.git')):
+            continue
+        out = git('log', '-1', '--format=%ct', '-E', f'--grep={pat}', '--',
+                  f'tasks/{tid}.md', f'tasks/archive/{tid}.md', check=False, cwd=cwd)
+        if out.isdigit():
+            best = max(best, int(out))
+    return best
 
 
 def _epoch(st):
@@ -604,9 +698,10 @@ def _epoch(st):
 
 def task_learnings_since(tid, since):
     """new entries and CONTRADICTED notes written by TID/* after the minute of SINCE (stamps have minute resolution;
-    a learning written in the same minute as the last close-out belonged to it). Confirms alone do not count."""
+    a learning written in the same minute as the last close-out belonged to it). Confirms alone do not count.
+    Checks BOTH committed REPO/docs/learnings/*.md and queued $PF27/lab/learnings-queue.jsonl."""
     n, after = 0, (since - since % 60 + 60) if since else 0
-    for f in glob.glob(os.path.join(LDIR, '*.md')):
+    for f in glob.glob(os.path.join(_ldir(), '*.md')):
         for _, h, body in entries(open(f, errors='replace').read()):
             p = h.split(' · ')
             if len(p) >= 3 and p[2].startswith(tid + '/') and _epoch(p[1]) >= after:
@@ -615,6 +710,15 @@ def task_learnings_since(tid, since):
                 m = re.match(r'- CONTRADICTED (\d{4}-\d\d-\d\d \d\d:\d\d) by (\S+)', l)
                 if m and m.group(2).startswith(tid + '/') and _epoch(m.group(1)) >= after:
                     n += 1
+    lab = _lab()
+    for item in labstore.read_queue(lab):
+        action = item.get('action') or 'add'
+        if action not in ('add', 'contradict'):
+            continue
+        who = item.get('actor') or ''
+        itask = item.get('task') or ''
+        if (who.startswith(tid + '/') or itask == tid) and _epoch(item.get('ts') or '') >= after:
+            n += 1
     return n
 
 
@@ -632,12 +736,8 @@ def verification_hints(text):
             break
 
 
-INDEX = os.path.join(REPO, 'tasks', 'INDEX.md')
-ORDER = {'doing': 0, 'blocked': 1, 'paused': 2, 'todo': 3, 'done': 4}
-
-
-def write_index():
-    """tasks/INDEX.md: one table row per task, grouped by state. No times in it, so it only changes when a task does."""
+def render_index():
+    """Render a Markdown table of all tasks from $PF27/lab/tasks/ merged with REPO/tasks/."""
     rows = []
     for tid, p, rel in _all_task_files():
         t = open(p, errors='replace').read()
@@ -648,7 +748,7 @@ def write_index():
                      f"{header(t, 'Value / complexity') or '-'} | {header(t, 'Phone use') or '-'} | "
                      f"{header(t, 'Owner needed') or '-'} | {header(t, 'Depends on') or '-'} |", header(t, 'State')))
     out = ['# Task index', '',
-           'Generated from the task files by `pa27 tasks` tooling (track.py index) on every state change: do not edit it.',
+           'Generated on demand from `$PF27/lab/tasks/` (`track.py index`).',
            'The task file is the truth. Live view with activity and STALE flags: `pa27 tasks` (`--all` for done ones).', '']
     for st in ORDER:
         rs = sorted(r for r in rows if r[4] == st)
@@ -656,12 +756,20 @@ def write_index():
             continue
         out += [f'## {st} ({len(rs)})', '', '| Task | Title | Owner | Priority | Value / complexity | Phone | Owner needed | Depends on |',
                 '|---|---|---|---|---|---|---|---|'] + [r[3] for r in rs] + ['']
-    open(INDEX, 'w').write('\n'.join(out))
+    return '\n'.join(out)
 
 
 def cmd_index(a):
-    commit_to_main(INDEX, 'tasks: regenerate INDEX.md', write_index)
-    print('tasks/INDEX.md rewritten (committed to main if it changed)')
+    doc = render_index()
+    if getattr(a, 'stdout', False):
+        sys.stdout.write(doc)
+        return
+    lab = _lab()
+    idx_path = lab / 'tasks' / 'INDEX.md'
+    with labstore.lab_lock(lab.parent):
+        idx_path.write_text(doc, encoding='utf-8')
+        labstore._lab_commit_unlocked(lab, ['tasks/INDEX.md'], 'tasks: regenerate INDEX.md', scan=False)
+    print(f'$PF27/lab/tasks/INDEX.md rewritten (committed to $PF27/lab if it changed)')
 
 
 TEMPLATE = '''# {id}: {title}
@@ -705,17 +813,17 @@ verified (driver) = probe/sysctl/klog only. MAINTAINER.md "Verification levels")
 
 def cmd_newtask(a):
     if not re.fullmatch(r'[A-Z]{2,4}-\d{2}[a-z]?', a.id):
-        sys.exit('track: ID = area + number, e.g. TEL-12, PWR-07, SYS-07 (see tasks/INDEX.md for the next free one)')
-    p = os.path.join(REPO, 'tasks', f'{a.id}.md')
-    if os.path.exists(p) or os.path.exists(os.path.join(REPO, 'tasks', 'archive', f'{a.id}.md')):
+        sys.exit('track: ID = area + number, e.g. TEL-12, PWR-07, SYS-07 (run `pa27 tasks --all` for existing IDs)')
+    lab = _lab()
+    if task_file_optional(a.id):
         sys.exit(f'track: tasks/{a.id}.md exists (or archived)')
-
-    def write():
-        open(p, 'w').write(TEMPLATE.format(id=a.id, title=' '.join(a.title)))
-        write_index()
-
-    commit_to_main(p, f'{a.id}: new task: {" ".join(a.title)[:60]}', write, also=(INDEX,))
-    print(f'tasks/{a.id}.md created (committed to main): fill in the brief, then pa27 checkpoint {a.id} ... --state doing')
+    title = ' '.join(a.title)
+    check_no_secrets(title, f'tasks/{a.id}.md')
+    p = lab / 'tasks' / f'{a.id}.md'
+    with labstore.lab_lock(lab.parent):
+        p.write_text(TEMPLATE.format(id=a.id, title=title), encoding='utf-8')
+        labstore._lab_commit_unlocked(lab, [f'tasks/{a.id}.md'], f'{a.id}: new task: {title[:60]}', scan=True)
+    print(f'$PF27/lab/tasks/{a.id}.md created (committed to $PF27/lab): fill in the brief, then pa27 checkpoint {a.id} ... --state doing')
 
 
 def warn_before_nami(wt, tid):
@@ -726,18 +834,19 @@ def warn_before_nami(wt, tid):
 
 
 def cmd_worktree(a):
-    """`pa27 start`: the task's worktree, made if it is missing. Never fails the start, never touches an existing one."""
-    wt, branch = os.path.join(WT, a.id), f'task/{a.id}'
-    if not os.path.exists(os.path.join(REPO, 'tasks', f'{a.id}.md')):
+    """`pa27 start`: reuse an existing worktree (incl. .t3/worktrees/*) or create ~/wt27/<ID> if missing."""
+    if not task_file_optional(a.id):
         return                              # not a task of ours (or a typo): nothing to make
-    if os.path.isdir(wt):
-        head = subprocess.run(['git', '-C', wt, 'rev-parse', '--abbrev-ref', 'HEAD'], capture_output=True, text=True).stdout.strip()
-        print(f'worktree: {wt} (already there, on {head or "?"})')
-        warn_before_nami(wt, a.id)
+    existing = find_task_worktrees(REPO, a.id)
+    if existing:
+        for w in existing:
+            print(f"worktree: {w['path']} (already there, on {w['branch'] or '?'})")
+            warn_before_nami(w['path'], a.id)
         return
-    git = ['git', '-C', REPO]
-    has = subprocess.run(git + ['rev-parse', '-q', '--verify', f'refs/heads/{branch}'], capture_output=True).returncode == 0
-    r = subprocess.run(git + ['worktree', 'add', wt] + ([branch] if has else ['-b', branch, 'main']), capture_output=True, text=True)
+    wt, branch = os.path.join(WT, a.id), f'task/{a.id}'
+    git_cmd = ['git', '-C', REPO]
+    has = subprocess.run(git_cmd + ['rev-parse', '-q', '--verify', f'refs/heads/{branch}'], capture_output=True).returncode == 0
+    r = subprocess.run(git_cmd + ['worktree', 'add', wt] + ([branch] if has else ['-b', branch, 'main']), capture_output=True, text=True)
     if r.returncode:
         print(f'worktree: NOT made: {(r.stderr or r.stdout).strip().splitlines()[-1][:200]}')
     else:
@@ -753,12 +862,16 @@ def cmd_resume(a):
     print('last checkpoints:' if log else 'no checkpoints yet: read the brief above the result log')
     for l in log[-6:]:
         print('  ' + l[2:][:200])
-    wt = os.path.join(WT, a.id)
-    if os.path.isdir(wt):
-        print(f'worktree {wt}: ' + subprocess.run(['git', '-C', wt, 'log', '-1', '--format=%h %cr: %s'], capture_output=True, text=True).stdout.strip())
-        st = subprocess.run(['git', '-C', wt, 'status', '--short'], capture_output=True, text=True).stdout.splitlines()
-        print(f'  {len(st)} uncommitted: ' + ', '.join(s[3:] for s in st[:12]) if st else '  clean')
+    wts = find_task_worktrees(REPO, a.id)
+    if wts:
+        for w in wts:
+            wt = w['path']
+            head_info = subprocess.run(['git', '-C', wt, 'log', '-1', '--format=%h %cr: %s'], capture_output=True, text=True).stdout.strip()
+            print(f"worktree {wt} ({w['branch'] or '?'}): {head_info}")
+            st = subprocess.run(['git', '-C', wt, 'status', '--short'], capture_output=True, text=True).stdout.splitlines()
+            print(f'  {len(st)} uncommitted: ' + ', '.join(s[3:] for s in st[:12]) if st else '  clean')
     else:
+        wt = os.path.join(WT, a.id)
         print(f'no worktree yet: git -C {REPO} worktree add {wt} -b task/{a.id} main')
     try:
         js = [json.loads(l) for l in open(os.path.join(PF, 'logs', 'journal.jsonl')) if a.id in l]
@@ -801,85 +914,114 @@ def old_name_note(text):
               + ' (pa27 names NAME)', file=sys.stderr)
 
 
-LHEAD = ('# Learnings: {topic}\n\nHints from working sessions, not verified documentation: each entry says what was seen, on '
-         'which image, how (evidence) and how sure. Check before relying on one; add `confirmed` or `CONTRADICTED` under it '
-         '(`pa27 learn {topic} --confirm N` / `--contradict N WHY`) instead of editing it.\n')
+LHEAD = labstore.LHEAD
 
 
 def topic_file(topic):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{1,40}', topic):
         sys.exit('track: topic = lowercase words joined by -, e.g. cellular, boot, toybox, metal, bluetooth')
-    return os.path.join(LDIR, f'{topic}.md')
+    return os.path.join(_ldir(), f'{topic}.md')
 
 
 def entries(text):
     """[(n, header line, body lines)]"""
-    out, cur = [], None
-    for line in text.splitlines():
-        m = re.match(r'^### L(\d+) ', line)
-        if m:
-            cur = [int(m.group(1)), line, []]
-            out.append(cur)
-        elif cur is not None:
-            cur[2].append(line)
-    return out
+    return labstore.entries(text)
+
+
+def _known_entry_numbers(topic, queued):
+    nums = set()
+    p = topic_file(topic)
+    if os.path.exists(p):
+        nums.update(e[0] for e in entries(open(p, errors='replace').read()))
+    next_n = max(nums or {0})
+    for q in queued:
+        if q.get('topic') == topic and (q.get('action') or 'add') == 'add':
+            next_n += 1
+            nums.add(next_n)
+    return nums
 
 
 def cmd_learn(a):
-    check_no_secrets(' '.join(a.text or []) + '\n' + (a.evidence or ''), f'docs/learnings/{a.topic}.md')
-    p = topic_file(a.topic)
-    os.makedirs(LDIR, exist_ok=True)
+    if getattr(a, 'flush', False):
+        target = a.repo_dir or REPO
+        res = labstore.flush_learnings(pf=PF, repo=REPO, into_repo=target, commit=not a.no_commit)
+        if not res['flushed']:
+            print('learnings queue is empty; nothing to flush')
+            return
+        how = 'committed' if res['committed'] else ('staged' if res['staged'] else 'written')
+        print(
+            f"flushed {res['flushed']} learning(s) ({', '.join(res['topics'])}) into {res['target']}/docs/learnings/ "
+            f"({how}; INDEX.md regenerated)"
+        )
+        return
+
+    if not a.topic:
+        sys.exit('track: pa27 learn TOPIC "what you found" --evidence "..." (or pa27 learn --flush [--repo-dir DIR])')
+
+    topic_file(a.topic)  # validates topic format
+    raw_text = ' '.join(a.text or [])
+    check_no_secrets(raw_text + '\n' + (a.evidence or ''), f'docs/learnings/{a.topic}.md')
+    lab = _lab()
+    queued_before = labstore.read_queue(lab)
     who, img = actor(), running()
-    old_name_note(' '.join(a.text or []) + '\n' + (a.evidence or ''))
+    task_id = who.split('/')[0] if '/' in who else ''
+    old_name_note(raw_text + '\n' + (a.evidence or ''))
 
-    def write():
-        s = open(p).read() if os.path.exists(p) else LHEAD.format(topic=a.topic)
-        es = entries(s)
-        if a.confirm or a.contradict:
-            n = a.confirm or a.contradict
-            if not any(e[0] == n for e in es):
-                sys.exit(f'track: no L{n} in {a.topic}')
-            note = (f'- confirmed {stamp()} by {who} on {img}' if a.confirm else
-                    f'- CONTRADICTED {stamp()} by {who} on {img}: {" ".join(a.text)}')
-            # insert the note at the end of entry n
-            lines, out, inside = s.splitlines(), [], False
-            for i, line in enumerate(lines):
-                if re.match(r'^### L(\d+) ', line):
-                    if inside:
-                        while out and not out[-1].strip():
-                            out.pop()
-                        out += [note, '']
-                    inside = line.startswith(f'### L{n} ')
-                out.append(line)
-            if inside:
-                while out and not out[-1].strip():
-                    out.pop()
-                out.append(note)
-            s = '\n'.join(out) + '\n'
-        else:
-            if not a.text or not a.evidence:
-                sys.exit('track: pa27 learn TOPIC "what you found" --evidence "the command or log that shows it"')
-            why = not_a_learning(' '.join(a.text))
-            if why and not a.not_state:
-                sys.exit(f'track: refused: {why}\n' + LEARN_RULE +
-                         '\nIf it really explains how something works, rephrase it to lead with that, or pass '
-                         '--not-state "WHY".')
-            n = max([e[0] for e in es] or [0]) + 1
-            s = (s.rstrip('\n') + f'\n\n### L{n} · {stamp()} · {who} · {img} · {a.status}\n{" ".join(a.text)}\n'
-                 f'Evidence: {a.evidence}\n')
-        open(p, 'w').write(s)
-        write_learnings_index()
+    if a.confirm or a.contradict:
+        n = a.confirm or a.contradict
+        if n not in _known_entry_numbers(a.topic, queued_before):
+            sys.exit(f'track: no L{n} in {a.topic}')
+        if a.contradict and not raw_text:
+            sys.exit('track: --contradict N requires a reason (WHY...)')
+        what = 'confirm' if a.confirm else 'contradict'
+        entry = {
+            'ts': stamp(),
+            'actor': who,
+            'task': task_id,
+            'running': img,
+            'topic': a.topic,
+            'action': what,
+            'target_n': n,
+            'text': raw_text,
+            'evidence': a.evidence or '',
+            'status': a.status,
+        }
+    else:
+        if not a.text or not a.evidence:
+            sys.exit('track: pa27 learn TOPIC "what you found" --evidence "the command or log that shows it"')
+        why = not_a_learning(raw_text)
+        if why and not a.not_state:
+            sys.exit(f'track: refused: {why}\n' + LEARN_RULE +
+                     '\nIf it really explains how something works, rephrase it to lead with that, or pass '
+                     '--not-state "WHY".')
+        what = 'add'
+        entry = {
+            'ts': stamp(),
+            'actor': who,
+            'task': task_id,
+            'running': img,
+            'topic': a.topic,
+            'action': 'add',
+            'text': raw_text,
+            'evidence': a.evidence,
+            'status': a.status,
+        }
 
-    what = 'confirm' if a.confirm else 'contradict' if a.contradict else 'add'
-    commit_to_main(p, f'learnings/{a.topic}: {what}{": " + " ".join(a.text)[:60] if a.text else ""}', write, also=(LINDEX,))
-    print(f'docs/learnings/{a.topic}.md updated (committed to main)')
-    if what == 'add':
-        rel = related(' '.join(a.text), skip=(a.topic, None))
-        if rel:
-            print('Related entries: if one says the same, confirm it (--confirm N) instead of keeping both; if yours '
-                  'disagrees, --contradict it:')
-            for line in rel:
-                print('  ' + line)
+    # Check related entries BEFORE appending so we compare against committed + previously queued entries
+    rel = related(raw_text, queued_override=queued_before) if what == 'add' else []
+
+    labstore.append_queue_entry(
+        lab,
+        entry,
+        f'learnings/{a.topic}: {what}{": " + raw_text[:60] if raw_text else ""}',
+    )
+    print(f'queued learning ({what}) for docs/learnings/{a.topic}.md in $PF27/lab/learnings-queue.jsonl '
+          f'(run `pa27 learn --flush` to commit to repo)')
+    if rel:
+        print('Related entries: if one says the same, confirm it (--confirm N) instead of keeping both; if yours '
+              'disagrees, --contradict it:')
+        for line in rel:
+            print('  ' + line)
 
 
 LEARN_RULE = ('A learning explains how something works so a later session can reason with it: what a service needs to '
@@ -920,21 +1062,33 @@ def _words(text):
     return {w for w in re.findall(r'[A-Za-z_][A-Za-z0-9_.]{5,}', text.lower()) if w not in stop}
 
 
-def related(text, skip=(None, None), limit=4, min_hits=4):
-    """entries (iOS 27 and the iOS 16 mirror) sharing the most distinctive words with TEXT"""
+def related(text, skip=(None, None), limit=4, min_hits=4, queued_override=None):
+    """entries (committed iOS 27, queued $PF27/lab, and iOS 16 mirror) sharing the most distinctive words with TEXT"""
     want, out = _words(text), []
-    for d, tag in ((LDIR, ''), (L16DIR, IOS16 + ' ')):
+    ldir, l16dir = _ldir(), _l16dir()
+    for d, tag in ((ldir, ''), (l16dir, IOS16 + ' ')):
         for f in glob.glob(os.path.join(d, '*.md')):
             topic = os.path.basename(f)[:-3]
             if topic in ('README', 'INDEX'):
                 continue
             es = entries(open(f, errors='replace').read())
             for n, h, body in es:
-                if not tag and topic == skip[0] and n == max(e[0] for e in es):
-                    continue        # the entry just written
+                if not tag and skip[0] and topic == skip[0] and (skip[1] is None or n == skip[1]):
+                    if skip[1] is None and n == max(e[0] for e in es):
+                        continue
+                    if skip[1] is not None and n == skip[1]:
+                        continue
                 hits = len(want & _words('\n'.join(body)))
                 if hits >= min_hits:
                     out.append((hits, f"{tag}{'ios16/' if tag else ''}{topic} L{n}: " + (body[0] if body else '')[:130]))
+    queued = queued_override if queued_override is not None else labstore.read_queue(_lab())
+    for idx, item in enumerate(queued, 1):
+        if (item.get('action') or 'add') != 'add':
+            continue
+        qtext = item.get('text') or ''
+        hits = len(want & _words(qtext))
+        if hits >= min_hits:
+            out.append((hits, f"[queued] {item.get('topic', '?')} Q{idx}: {qtext[:130]}"))
     return [l for _, l in sorted(out, reverse=True)[:limit]]
 
 
@@ -945,26 +1099,33 @@ def task_topics(tid):
     if row.startswith('-') or 'topics this task touches' in row:     # the template's placeholder, not real topics
         row = ''
     names = re.findall(r'`([a-z0-9][a-z0-9-]{1,40})`', row) or re.findall(r'\b([a-z0-9][a-z0-9-]{1,40})\b', row)
-    have = {os.path.basename(f)[:-3] for f in glob.glob(os.path.join(LDIR, '*.md'))}
+    have = {os.path.basename(f)[:-3] for f in glob.glob(os.path.join(_ldir(), '*.md'))}
+    have.update(q.get('topic') for q in labstore.read_queue(_lab()) if q.get('topic'))
     return [n for n in dict.fromkeys(names) if n in have], header(text, 'Visual check')
 
 
 def learnings_for_task(tid):
     """HK-09: what a session on TID should read first (pa27 start, pa27 learnings --task ID)"""
     topics, visual = task_topics(tid)
+    queued = labstore.read_queue(_lab())
     if topics:
         print(f'{tid}: learnings to read first (Learnings row): ' + ', '.join(topics))
         for t in topics:
-            es = entries(open(topic_file(t)).read())
+            tp = topic_file(t)
+            es = entries(open(tp).read()) if os.path.exists(tp) else []
+            q_adds = [q for q in queued if q.get('topic') == t and (q.get('action') or 'add') == 'add']
             active = [e for e in es if not any(l.startswith('- CONTRADICTED') for l in e[2])]
-            print(f'  {t} ({len(es)}): pa27 learnings {t}')
+            qtag = f' + {len(q_adds)} queued' if q_adds else ''
+            print(f'  {t} ({len(es)}{qtag}): pa27 learnings {t}')
+            for q in reversed(q_adds[-2:]):
+                print(f'    [queued]: ' + (q.get('text') or '')[:130])
             for n, h, body in reversed(active[-3:]):
                 print(f'    L{n}: ' + (body[0] if body else '')[:130])
-            old = os.path.join(L16DIR, f'{t}.md')
+            old = os.path.join(_l16dir(), f'{t}.md')
             if os.path.exists(old):
                 print(f'    + {len(entries(open(old).read()))} iOS 16 entries (less certain): pa27 learnings {t} --ios16')
     else:
-        names = sorted(os.path.basename(f)[:-3] for f in glob.glob(os.path.join(LDIR, '*.md'))
+        names = sorted(os.path.basename(f)[:-3] for f in glob.glob(os.path.join(_ldir(), '*.md'))
                        if os.path.basename(f) not in ('README.md', 'INDEX.md'))
         print(f'{tid}: no topics in its Learnings row. Pick the ones it touches and read them (pa27 learnings TOPIC): '
               + ' '.join(names))
@@ -979,12 +1140,22 @@ def cmd_learnings(a):
     if a.task:
         learnings_for_task(a.task)
         return
+    ldir, l16dir = _ldir(), _l16dir()
+    queued = labstore.read_queue(_lab())
+
     if not a.topic:
-        fs = sorted(glob.glob(os.path.join(LDIR, '*.md')))
+        fs = sorted(glob.glob(os.path.join(ldir, '*.md')))
         fs = [f for f in fs if os.path.basename(f) not in ('README.md', 'INDEX.md')]
         if a.grep:
             hits16 = 0
-            for d, tag in ((LDIR, ''), (L16DIR, IOS16 + ' ios16/')):
+            for idx, q in enumerate(queued, 1):
+                if (q.get('action') or 'add') != 'add':
+                    continue
+                topic = q.get('topic', '?')
+                hay = f"{topic} {q.get('ts', '')} {q.get('actor', '')}\n{q.get('text', '')}\n{q.get('evidence', '')}"
+                if re.search(a.grep, hay, re.I) or re.search(a.grep, now(hay), re.I):
+                    print(f"[queued] {topic} Q{idx}: " + now((q.get('text') or '')[:150]))
+            for d, tag in ((ldir, ''), (l16dir, IOS16 + ' ios16/')):
                 for f in sorted(glob.glob(os.path.join(d, '*.md'))):
                     topic = os.path.basename(f)[:-3]
                     if topic in ('README', 'INDEX'):
@@ -997,22 +1168,43 @@ def cmd_learnings(a):
             if hits16:
                 print(f'{IOS16} = the iOS 16.7 mirror: a lead, less certain on iOS 27.3 (docs/learnings/ios16/README.md)')
             return
+
+        q_by_topic = {}
+        for q in queued:
+            if (q.get('action') or 'add') == 'add':
+                q_by_topic.setdefault(q.get('topic', '?'), []).append(q)
+        seen_topics = set()
         for f in fs:
+            tname = os.path.basename(f)[:-3]
+            seen_topics.add(tname)
             es = entries(open(f).read())
+            q_list = q_by_topic.get(tname, [])
             active = [e for e in es if not any(l.startswith('- CONTRADICTED') for l in e[2])]
-            pick = active[-1] if active else (es[-1] if es else None)
-            snip = (pick[2][0] if pick and pick[2] else '').strip()
+            if q_list:
+                snip = (q_list[-1].get('text') or '').strip()
+            else:
+                pick = active[-1] if active else (es[-1] if es else None)
+                snip = (pick[2][0] if pick and pick[2] else '').strip()
             if len(snip) > 88:
                 snip = snip[:85].rstrip() + '...'
-            print(f'{os.path.basename(f)[:-3]:<14} ({len(es):>2})  {snip}')
-        print('(none yet)' if not fs else 'pa27 learnings TOPIC | --grep RE.  Hints, not facts: check before relying on one.')
-        old = topic_counts(L16DIR)
+            qbadge = f' [+{len(q_list)} queued]' if q_list else ''
+            print(f'{tname:<14} ({len(es):>2}){qbadge:<13}  {snip}')
+        for tname in sorted(set(q_by_topic) - seen_topics):
+            q_list = q_by_topic[tname]
+            snip = (q_list[-1].get('text') or '').strip()
+            if len(snip) > 88:
+                snip = snip[:85].rstrip() + '...'
+            qbadge = f' [+{len(q_list)} queued]'
+            print(f'{tname:<14} ( 0){qbadge:<13}  {snip}')
+        print('(none yet)' if not fs and not q_by_topic else 'pa27 learnings TOPIC | --grep RE.  Hints, not facts: check before relying on one.')
+        old = topic_counts(l16dir)
         if old:
             print(f'{IOS16} mirror, less certain on iOS 27.3 (pa27 learnings TOPIC --ios16): '
                   + ' '.join(f'{t}({n})' for t, n in old))
         return
+
     p = topic_file(a.topic)
-    p16 = os.path.join(L16DIR, f'{a.topic}.md')
+    p16 = os.path.join(l16dir, f'{a.topic}.md')
     if a.ios16:
         if not os.path.exists(p16):
             sys.exit(f'no iOS 16 learnings on {a.topic}')
@@ -1024,27 +1216,43 @@ def cmd_learnings(a):
                 if l.strip():
                     print('   ' + now(l[:220]))
         return
-    if not os.path.exists(p):
+
+    q_topic = [q for q in queued if q.get('topic') == a.topic]
+    if not os.path.exists(p) and not q_topic:
         print(f'no iOS 27 learnings on {a.topic} yet')
         if os.path.exists(p16):
             print(f'{IOS16} {len(entries(open(p16).read()))} iOS 16 entries: pa27 learnings {a.topic} --ios16')
         return
+
     img_now = running().split(' ')[0]
     print(f'{a.topic}: hints from earlier sessions, newest first. Not authoritative: check the evidence.')
-    for n, h, body in reversed(entries(open(p).read())):
-        flags = []
-        if any(l.startswith('- CONTRADICTED') for l in body):
-            flags.append('CONTRADICTED')
-        c = sum(l.startswith('- confirmed') for l in body)
-        if c:
-            flags.append(f'confirmed x{c}')
-        seen = h.split(' · ')[3] if h.count(' · ') >= 4 else ''
-        if seen and not seen.startswith(img_now):
-            flags.append(f'seen on {seen.split(" ")[0]}, now {img_now}')
-        print(f"L{n} {h.split(' ', 2)[2]}{'  [' + '; '.join(flags) + ']' if flags else ''}")
-        for l in body:
-            if l.strip():
-                print('   ' + now(l[:220]))
+    for idx, q in enumerate(reversed(q_topic), 1):
+        action = q.get('action') or 'add'
+        if action == 'add':
+            hdr = f"{q.get('ts', '')} · {q.get('actor', '')} · {q.get('running', '')} · {q.get('status', 'observed')}"
+            print(f"[queued] Q{len(q_topic) - idx + 1} · {hdr}")
+            print('   ' + now((q.get('text') or '')[:220]))
+            if q.get('evidence'):
+                print('   Evidence: ' + now(q['evidence'][:200]))
+        else:
+            print(f"[queued] {action} L{q.get('target_n')} · {q.get('ts', '')} · {q.get('actor', '')}"
+                  + (f": {q.get('text', '')}" if q.get('text') else ''))
+
+    if os.path.exists(p):
+        for n, h, body in reversed(entries(open(p).read())):
+            flags = []
+            if any(l.startswith('- CONTRADICTED') for l in body):
+                flags.append('CONTRADICTED')
+            c = sum(l.startswith('- confirmed') for l in body)
+            if c:
+                flags.append(f'confirmed x{c}')
+            seen = h.split(' · ')[3] if h.count(' · ') >= 4 else ''
+            if seen and not seen.startswith(img_now):
+                flags.append(f'seen on {seen.split(" ")[0]}, now {img_now}')
+            print(f"L{n} {h.split(' ', 2)[2]}{'  [' + '; '.join(flags) + ']' if flags else ''}")
+            for l in body:
+                if l.strip():
+                    print('   ' + now(l[:220]))
     if os.path.exists(p16):
         es = entries(open(p16, errors='replace').read())
         print(f'{IOS16} {len(es)} iOS 16.7 entries on {a.topic} (less certain on iOS 27.3; full: pa27 learnings {a.topic} --ios16):')
@@ -1065,11 +1273,14 @@ def main():
     p = sp.add_parser('resume'); p.add_argument('id'); p.set_defaults(f=cmd_resume)
     p = sp.add_parser('worktree'); p.add_argument('id'); p.set_defaults(f=cmd_worktree)
     p = sp.add_parser('newtask'); p.add_argument('id'); p.add_argument('title', nargs='+'); p.set_defaults(f=cmd_newtask)
-    p = sp.add_parser('index'); p.set_defaults(f=cmd_index)
-    p = sp.add_parser('learn'); p.add_argument('topic'); p.add_argument('text', nargs='*')
+    p = sp.add_parser('index'); p.add_argument('--stdout', action='store_true'); p.set_defaults(f=cmd_index)
+    p = sp.add_parser('learn'); p.add_argument('topic', nargs='?'); p.add_argument('text', nargs='*')
     p.add_argument('--evidence'); p.add_argument('--status', choices=('observed', 'inferred', 'guess'), default='observed')
     p.add_argument('--confirm', type=int); p.add_argument('--contradict', type=int)
     p.add_argument('--not-state', metavar='WHY', help='keep text the state/progress check refused (say why it explains a mechanism)')
+    p.add_argument('--flush', action='store_true', help='flush queued learnings from $PF27/lab into docs/learnings/')
+    p.add_argument('--repo-dir', metavar='DIR', help='target repo/worktree directory for --flush (default REPO_MAIN)')
+    p.add_argument('--no-commit', action='store_true', help='with --flush: stage into --repo-dir without committing')
     p.set_defaults(f=cmd_learn)
     p = sp.add_parser('learnings'); p.add_argument('topic', nargs='?'); p.add_argument('--grep'); p.add_argument('--task')
     p.add_argument('--ios16', action='store_true', help='TOPIC: print its iOS 16 mirror entries in full')

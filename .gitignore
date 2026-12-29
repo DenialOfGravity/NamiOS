@@ -56,5 +56,9 @@ cli.mjs
 TRACKER_QUEUE.md
 /agent/
 
-# Per-machine agent notes (on the maintainer's machine it imports MAINTAINER.md)
+# Per-machine agent notes & maintainer-only telemetry/skills (live state lives in $PF27/lab)
 CLAUDE.local.md
+GEMINI.local.md
+.claude/skills/gemini-tab/
+state/redfin.toml
+tasks/INDEX.md

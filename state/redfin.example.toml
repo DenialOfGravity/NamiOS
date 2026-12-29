@@ -1,0 +1,207 @@
+# Reference desired-state manifest for the Pixel 5 (redfin) on NamiOS / iOS 27.3.
+# Live phone state is tracked outside this repository in $PF27/lab/state/redfin.toml
+# (bootstrapped automatically by `tools/agent/labstore.py` and read by `tools/agent/state.py`).
+# This sanitized example contains no personal build SHAs, device UUIDs, or firmware hashes.
+[meta]
+schema = 1
+device = "redfin"
+ios = "27.3 (24C69)"
+note = "Sanitized reference template; live phone state lives in $PF27/lab/state/redfin.toml (see state/README.md)."
+
+# Example [boot] entry (RAM-booted image/kernel/cmdline). Never applied by state.py (no reboots).
+[boot]
+image = "r27-example-1"
+base = "r27-example-base"
+kernel_dir = "builds/xnu/main-0000000000-nodrivers"
+kernel_branch = "main"
+kernel_sha = "0000000000"
+kernel_uuid = "00000000-0000-0000-0000-000000000000"
+cmdline_file = "r27-example-1/r27-example-1.cmdline"
+bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=userdata sweettouchid=1 sweetdsc=6"
+
+# Example [flashed] entry (boot slot fallback). Changes only when the owner explicitly flashes an image.
+[flashed]
+image = "r27-example-base"
+kernel_dir = "builds/xnu/main-0000000000-nodrivers"
+kernel_branch = "main"
+kernel_sha = "0000000000"
+kernel_uuid = "00000000-0000-0000-0000-000000000000"
+cmdline_file = "r27-example-base/r27-example-base.cmdline"
+flashed = "2026-01-01"
+
+# Canonical ADT properties enforced idempotently by tools/agent/mkimage.py on every image repack.
+# Env vars (MKIMAGE_ADT_FLASH/BB/BUTTONS/MESA) override individual keys for one-off experiments (0/off disables).
+[adt]
+soc_generation = "H12"
+exclaves = 0
+flash = 1
+# /chosen/osenvironment, this many NULs (iBoot's on a normal boot); without it IOMFB_bics_daemon crashes at every start.
+osenvironment = 32
+# /arm-io/mesa (Touch ID sensor type) + the Rest to Open label; without it Settings has no "Rest Finger to Open".
+mesa = 1
+baseband = "mav17"
+buttons = "63500,137583,28800,11400,51300,10500,62200,10500,1000,1,1,1"
+
+# Paths state.py may write (roots) and how the dump is read. Outside roots or under firmware: apply refuses.
+[managed]
+roots = [
+  "/var/local",
+  "/System/Library/Extensions/NamiMetal.bundle",
+  "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
+  "/System/Library/xpc",
+  "/System/Library/VideoDecoders/ExampleIPB.videodecoder",
+  "/System/Library/VideoEncoders/ExampleIPB.videoencoder",
+  "/Applications/SweetControl.app",
+  "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches",
+  "/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist",
+]
+ignore = [
+  "*.st-prev",
+  "*.st-reverted",
+  "/var/local/scratch/*",
+  "/var/local/tmp/*",
+  "/var/local/m2v-cache/*",
+  "/var/local/hmetal/cache/*",
+  "/var/local/hmetal/cache-seed/*",
+  "/var/local/hmetal/log/*",
+  "/var/local/hmetal/dump/*",
+  "/var/local/fw/rmtfs/*",
+]
+volatile = [
+  "*.log",
+  "*.out",
+  "/var/local/wland.log.prev",
+  "/var/local/cell.status",
+  "/var/local/wland.boot",
+  "/var/local/wland.ipa",
+  "/var/local/hmetal/ca/bbd-hm.starts",
+  "/var/local/hmetal/ca/bbd-hm",
+  "/var/local/hmetal/intent/*",
+  "/var/local/hmetal/trips/*",
+  "/var/local/sweetctl/changes.log",
+  "/var/local/sweetctl/boot.mark",
+  "/var/local/sweetctl/corners.mark",
+  "/var/local/modem-profiles-*.bak",
+  "/var/local/ipa-ulflt.bin",
+  "/var/local/sensd-probe.log",
+  "/var/local/sweetmon.key",
+  "/var/local/sweethud",
+  "*.log.[0-9]",
+  "/var/local/hmetal/m2-fallback",
+  "/var/local/fw/rw/*",
+  "/var/local/hexagon/persist/sensors/registry/registry/sns_reg_config",
+  "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/*",
+]
+stock = [
+  "/System/Library/xpc/extensions.plist",
+  "/System/Library/xpc/extensions.plist.sig",
+  "/System/Library/xpc/foreground_user_endpoints.plist",
+  "/System/Library/xpc/launchd.plist.sig",
+]
+firmware = [
+  "/var/local/fw",
+  "/var/local/fw/*",
+  "/var/local/hexagon",
+  "/var/local/hexagon/*",
+  "/dev/*",
+]
+secret = [
+  "/var/local/abp-policy.conf*",
+  "/var/local/modem-profiles-*",
+  "/var/local/etc/dropbear/*",
+  "*.key",
+  "/var/local/lib/sweetfp/cred.bin",
+  "*MobileGestalt*",
+  "/var/local/fw/rmtfs/*",
+]
+nohash = [
+  "./SweetMetal2.bundle.*",
+  "./RedwoodAudio.driver.*",
+  "./knowngood-r5au1s",
+  "./knowngood-r5au1s/*",
+  "./hmetal/ca/NamiMetal.bundle.*",
+  "./hmetal/ca/shim.*",
+  "./hexagon.t*",
+  "./launchd.plist.*",
+  "./wland.log.*",
+  "./btd.log.*",
+  "./*.text",
+  "./*.nv12",
+  "./*.pre-*",
+]
+scratch = "/var/local/scratch"
+
+# Applied at every boot if /var/local/bin/sweet-early.sh (org.iosonpixel.sweetearly) is installed.
+# Empty on iOS 27: baseline values are kernel defaults tracked in [sysctl_expect].
+[sysctl]
+
+# Runtime values diff checks (NOT written to sweet-sysctl.conf): NamiOS baseline kernel defaults.
+[sysctl_expect]
+"nami.display.bl_min" = 4
+"nami.net.bt_ready" = 1
+"nami.display.fb_hz" = 90
+"nami.audio.ioaudio2" = 1
+"nami.input.nfc_id" = 4
+"nami.display.ubwc_disp" = 1
+"nami.sched.clpc" = 3
+"nami.sched.clpc_uitypes" = 158
+"nami.sched.edge_p_pin" = 15
+"nami.gpu.bg_gpu_yield" = 3
+"nami.sched.gov_framehold" = 95
+"nami.display.scan_latch_irq" = 1
+"nami.debug.pmap_refmod_range" = 1
+"nami.gpu.dcvs_floor" = 275
+"nami.sched.idle" = 2
+"nami.sched.syssleep" = 3
+"nami.input.sensors_demand" = 1
+"nami.gpu.preempt" = 3
+"nami.gpu.bg_gpu_pace_ms" = 200
+"nami.sched.ui_bigcore" = 0
+"nami.sched.ui_rebal" = 0
+"nami.ufs.irq" = 1
+"nami.usb.autoreattach" = 1
+"nami.cam.venus_kernel" = 1
+"nami.cam.vmmu" = 1
+
+# Processes expected up. restart = the command apply runs after installing something that names this process.
+[[process]]
+name = "launchd"
+
+[[process]]
+name = "SpringBoard"
+
+[[process]]
+name = "backboardd"
+
+[[process]]
+name = "PosterBoard"
+
+[[process]]
+name = "audiomxd"
+
+[[process]]
+name = "CommCenter"
+
+[[process]]
+name = "bluetoothd"
+
+[[process]]
+name = "wifid"
+
+[[process]]
+name = "configd"
+
+[[process]]
+name = "locationd"
+
+[[process]]
+name = "dropbearmulti"
+restart = "-"
+note = "ssh: never restarted by state.py"
+
+# Example bundle entry (real per-file sha256 entries live in $PF27/lab/state/redfin.toml).
+[[bundle]]
+path = "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
+source = "builds/ios27-userland/example/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver"
+restart = "audiomxd"
+files = {}

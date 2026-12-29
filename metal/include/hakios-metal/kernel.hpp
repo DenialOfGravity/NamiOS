@@ -62,13 +62,33 @@ constexpr uint32_t kMaxHwUbos = 20;
 constexpr uint32_t kMaxUboBuffers = 64;
 constexpr uint32_t kMaxBufs = 4;
 constexpr uint32_t kMaxTextureSlots = 16;
+constexpr uint32_t kMaxBindlessSets = 5;   // A620 SP_[CS_]BINDLESS_BASE[0..4]
+
+// (GPU-55 G2.6) Runtime-indexed texture array lowered to an A620 bindless descriptor set.
+struct KernelBindlessArray {
+    uint8_t descSet = 0;        // A620 SP_[CS_]BINDLESS_BASE index (0..4)
+    uint8_t baseSlot = 0;       // First texture descriptor slot in descSet (16 when sharing with samplers, else 0)
+    uint8_t dim = 0;            // KernelTextureDim (0 if unknown)
+    uint8_t isArray = 0;
+    uint32_t count = 0;         // Fixed element count (>0), or 0 for unbounded argbuf array
+    uint32_t stride = 0;        // Byte stride between elements in argbuf (0 for direct [[texture(base..)]])
+    int32_t argbufSet = -1;     // Metal [[buffer(n)]] of root argbuf, or -1 for direct texture array
+    uint8_t argbufDepth = 0;    // Nested argbuf pointer chain depth (0..4)
+    uint32_t argbufChain[4] = {};
+    uint32_t argbufOffset = 0;  // Byte offset of element 0's 8-byte texture handle in innermost argbuf
+    uint32_t directBase = 0;    // Starting Metal [[texture(n)]] slot when argbufSet < 0
+};
 
 // What one Metal texture index is to a kernel, as its instructions use it (see Kernel::textures).
+// Bitmask so a texture binding can simultaneously be sampled (TEX_CONST slot i) and stored/atomic (IBO slot numSsbos + i).
 enum KernelTextureKind : uint8_t {
     kTexNone = 0,      // the index is not declared
-    kTexSampled = 1,   // declared read or sample: a TEX_CONST in the texture table, read by sam/saml (with a sampler) or isaml (texture.read)
-    kTexImage = 2,     // declared write or read_write: a storage descriptor at IBO slot numSsbos + index, written by stib, read by ldib
+    kTexSampled = 1,   // bit 0: TEX_CONST in the texture table, read by sam/saml (with a sampler) or isaml (texture.read)
+    kTexImage = 2,     // bit 1: storage descriptor at IBO slot numSsbos + index, written by stib, read/atomic by ldib/atomic.b
+    kTexDual = 3,      // (GPU-55 G2.6) both sampled (TEX_CONST) and image-stored/atomic (IBO) on the same Metal texture slot
 };
+inline bool isTexSampled(uint8_t kind) { return (kind & kTexSampled) != 0; }
+inline bool isTexImage(uint8_t kind) { return (kind & kTexImage) != 0; }
 enum KernelTextureDim : uint8_t { kTexDimNone = 0, kTexDim1D = 1, kTexDim2D = 2, kTexDim3D = 3, kTexDimCube = 4, kTexDimMS = 5, kTexDimBuf = 6 };   // MS: texture2d_ms(_array), Buf: texture_buffer
 // the class of the values the instructions move, which the bound format must agree with (texture.hpp: FormatInfo::element)
 enum KernelElement : uint8_t { kElemFloat = 0, kElemUint = 1, kElemInt = 2 };
@@ -190,6 +210,11 @@ struct Kernel {
     // (GPU-55 G2.4) Hardware UBO block index + 1 holding dynamic threadgroup base offsets for [[threadgroup(1..7)]]
     // (word i-1 = byte offset of argument i); 0 when the kernel only uses static or [[threadgroup(0)]] memory.
     uint32_t threadgroupBasesUbo = 0;
+    // (GPU-55 G2.6) Bindless / runtime-indexed texture arrays (A620 SP_[CS_]BINDLESS_BASE[0..4]).
+    uint8_t bindlessTex = 0;
+    uint8_t bindlessSamp = 0;
+    uint8_t numBindlessArrays = 0;
+    KernelBindlessArray bindlessArrays[kMaxBindlessSets] = {};
 };
 
 } // namespace hakios::metal

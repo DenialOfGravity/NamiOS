@@ -5,6 +5,7 @@
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
+#include "hakios-metal/render.hpp"
 #include "hakios-metal/texture.hpp"
 
 namespace hakios::metal {
@@ -335,16 +336,17 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // read through the same descriptor a draw uses, so every type a draw takes
         const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D ||
                               tex->type() == TextureType::kTextureBuffer;
-        if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
-            return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
+        const bool needImage = isTexImage(t.kind);
+        if (!tex->isShaped(t) || (needImage && !storable)) {
+            return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (needImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
                                    ": a kernel stores into 2D, 2D-array and 3D textures and samples every type, each as itself");
         }
         if (t.element != tex->info().element) {
             return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementName(tex->info().element) + "); " + k.name +
-                                   (t.kind == kTexImage ? " stores through it as texture2d<" : " reads it as texture2d<") + elementName(t.element) + ">");
+                                   (needImage ? " stores through it as texture2d<" : " reads it as texture2d<") + elementName(t.element) + ">");
         }
-        if (t.kind == kTexImage) {
+        if (needImage) {
             if (t.write && (tex->usage() & kTextureUsageWrite) == 0) {
                 return refuse(why, "texture " + n(i) + " was made without shader-write usage; " + k.name + " writes it");
             }
@@ -391,7 +393,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             }
         } else {
             uint32_t i = slot - k.numSsbos;
-            if (i < kMaxTextureSlots && k.textures[i].kind == kTexImage) {
+            if (i < kMaxTextureSlots && isTexImage(k.textures[i].kind)) {
                 const Texture* tex = nullptr;
                 if (!boundTexture(i, &tex)) {
                     return false;
@@ -419,7 +421,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     uint32_t sampValidMask = 0;
     if (numTex != 0) {
         for (uint32_t t = 0; t < numTex; t++) {
-            if (k.textures[t].kind != kTexSampled) continue;
+            if (!isTexSampled(k.textures[t].kind)) continue;
             const Texture* tex = nullptr;
             if (!boundTexture(t, &tex)) {
                 return false;
@@ -663,7 +665,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         }
         reg(stream, REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
         {
-            uint32_t v[2] = {spCsConfig(nibo, k.numSamp, k.numSamp), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
+            uint32_t v[2] = {spCsConfig(nibo, k.numSamp, k.numSamp, k.bindlessTex != 0, k.bindlessSamp != 0), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
             stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
         }
         reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
@@ -729,6 +731,19 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         loadIndirect(stream, ST6_CONSTANTS, 0, numTex, table + texConstOff, SB6_CS_TEX);
         reg64(stream, REG_A6XX_SP_CS_TEX_CONST, table + texConstOff);
         reg(stream, REG_A6XX_SP_CS_TEX_COUNT, numTex);
+    }
+    uint32_t csBindlessMask = 0;
+    for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
+        if (bindings.bindlessSets[i].gpuAddr != 0) csBindlessMask |= 1u << i;
+    }
+    if (csBindlessMask != 0) {
+        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS(csBindlessMask));
+        for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
+            if (bindings.bindlessSets[i].gpuAddr == 0) continue;
+            const uint64_t desc = bindings.bindlessSets[i].gpuAddr | A6XX_BINDLESS_DESCRIPTOR_64B;
+            reg64(stream, regSpCsBindlessBase(i), desc);
+            reg64(stream, regHlsqCsBindlessBase(i), desc);
+        }
     }
     if (indirect != 0) {
         uint32_t* lanes = reinterpret_cast<uint32_t*>(tableCpu + indOff);
@@ -942,6 +957,16 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
             if (!ensureUbwcZeroed(*t, render::Options{})) return false;
         }
     }
+    // (GPU-55 G2.6) Build bindless descriptor tables for any runtime-indexed texture arrays.
+    if (k.numBindlessArrays != 0) {
+        if (b != &withScratch) {
+            withScratch = *b;
+            b = &withScratch;
+        }
+        if (!prepareBindless(k, &withScratch, &why)) {
+            return refuseWork("bindless texture array: " + why);
+        }
+    }
     // (GPU-37) HM_CS_BATCH (default 1): batch consecutive compute dispatches without per-dispatch RB_DONE_TS +
     // CACHE_FLUSH_TS DRAM polls; emit a single CACHE_FLUSH_TS in closeCompute() before render/blit/copy/commit.
     // (GPU-51 Perf #5) HM_CS_HAZARD (default 1): hazard-driven WFI + CACHE_INVALIDATE on RAW/WAW/WAR intervals
@@ -1003,9 +1028,10 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     for (size_t i = 0; i < b->textures.size(); i++) {
         const Texture* t = b->textures[i];
         if (t == nullptr || t->buffer() == nullptr) continue;
-        const uint64_t lo = t->buffer()->gpuAddress(), len = t->buffer()->length();
-        bool writes = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write;
-        bool reads = i >= kMaxTextureSlots || k.textures[i].kind != kTexImage || k.textures[i].read || !k.textures[i].write;
+        const uint64_t lo = t->gpuAddress(), len = t->byteSize();
+        bool writes = i < kMaxTextureSlots && (k.textures[i].kind & kTexImage) != 0 && k.textures[i].write;
+        bool reads = i >= kMaxTextureSlots || (k.textures[i].kind & kTexSampled) != 0 || (k.textures[i].kind & kTexImage) == 0 ||
+                     k.textures[i].read || !k.textures[i].write;
         for (const KernelTexture& l : k.textures) {
             if (l.levelOf == i + 1) {
                 writes |= l.write != 0;
@@ -1205,7 +1231,7 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     for (size_t i = 0; i < b->textures.size(); i++) {
         const Texture* t = b->textures[i];
         if (t == nullptr) continue;
-        bool writes = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write;
+        bool writes = i < kMaxTextureSlots && isTexImage(k.textures[i].kind) && k.textures[i].write;
         for (const KernelTexture& l : k.textures) writes |= l.levelOf == i + 1 && l.write != 0;   // through a slot of one of its levels
         use(*t->buffer(), writes);
         keep(t->buffer());
@@ -1259,6 +1285,115 @@ void CommandBuffer::computeBarrier() {
     if (csOpen_) csBarrierPending_ = true;
 }
 
+bool CommandBuffer::prepareBindless(const Kernel& k, Bindings* b, std::string* why) {
+    if (k.numBindlessArrays == 0) return true;
+    const std::vector<Binding>& sets = !b->argbufSets.empty() ? b->argbufSets : b->buffers;
+    for (uint32_t i = 0; i < k.numBindlessArrays && i < kMaxBindlessSets; i++) {
+        const KernelBindlessArray& ba = k.bindlessArrays[i];
+        if (ba.descSet >= kMaxBindlessSets) {
+            if (why != nullptr) *why = "bindless descriptor set " + std::to_string(ba.descSet) + " out of range";
+            return false;
+        }
+        if (b->bindlessSets[ba.descSet].gpuAddr != 0) continue;
+        std::vector<const Texture*> elems;
+        if (ba.argbufSet < 0) {
+            elems.resize(ba.count, nullptr);
+            for (uint32_t e = 0; e < ba.count; e++) {
+                const uint32_t idx = ba.directBase + e;
+                if (idx < b->textures.size()) elems[e] = b->textures[idx];
+            }
+        } else {
+            const uint32_t setIdx = uint32_t(ba.argbufSet);
+            if (setIdx < sets.size() && sets[setIdx].buffer != nullptr) {
+                Binding cur = sets[setIdx];
+                for (uint8_t d = 0; d < ba.argbufDepth && d < 4; d++) {
+                    const uint32_t off = ba.argbufChain[d];
+                    const uint64_t cbound = cur.offset <= cur.buffer->length() ? cur.buffer->length() - cur.offset : 0;
+                    if (cur.buffer->contents() == nullptr || cur.offset > cur.buffer->length() || off > cbound || 8 > cbound - off) {
+                        cur = Binding{};
+                        break;
+                    }
+                    uint64_t childAddr = 0;
+                    if (const uint8_t* w = render::cpuRead(cur.buffer, cur.offset + off, 8, &childAddr); w != reinterpret_cast<const uint8_t*>(&childAddr)) {
+                        std::memcpy(&childAddr, w != nullptr ? w : static_cast<const uint8_t*>(cur.buffer->contents()) + cur.offset + off, 8);
+                    }
+                    if (childAddr == 0) {
+                        cur = Binding{};
+                        break;
+                    }
+                    uint64_t childOff = 0;
+                    std::shared_ptr<Buffer> childBuf = bufferAt(childAddr, &childOff);
+                    if (childBuf == nullptr) {
+                        cur = Binding{};
+                        break;
+                    }
+                    keepAlive(childBuf);
+                    cur = Binding{childBuf.get(), childOff};
+                }
+                if (cur.buffer != nullptr && cur.buffer->contents() != nullptr && ba.stride >= 8) {
+                    const uint64_t avail = cur.offset <= cur.buffer->length() ? cur.buffer->length() - cur.offset : 0;
+                    if (ba.argbufOffset < avail) {
+                        const uint32_t maxElems = uint32_t((avail - ba.argbufOffset) / ba.stride);
+                        const uint32_t nElems = ba.count > 0 ? std::min(ba.count, maxElems) : std::min(maxElems, 256u);
+                        elems.resize(nElems, nullptr);
+                        for (uint32_t e = 0; e < nElems; e++) {
+                            const uint64_t wordOff = cur.offset + ba.argbufOffset + uint64_t(e) * ba.stride;
+                            uint64_t word = 0;
+                            if (const uint8_t* w = render::cpuRead(cur.buffer, wordOff, 8, &word); w != reinterpret_cast<const uint8_t*>(&word)) {
+                                std::memcpy(&word, w != nullptr ? w : static_cast<const uint8_t*>(cur.buffer->contents()) + wordOff, 8);
+                            }
+                            if (word == 0) continue;
+                            std::shared_ptr<Texture> t = Texture::byResourceId(word);
+                            if (t != nullptr) {
+                                elems[e] = t.get();
+                                keepAlive(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const uint32_t numTexSlots = std::max<uint32_t>(uint32_t(elems.size()), 1u);
+        const uint32_t totalSlots = uint32_t(ba.baseSlot) + numTexSlots;
+        Piece tbl;
+        if (!piece(uint64_t(totalSlots) * 64u, &tbl, why)) return false;
+        auto* cpu = static_cast<uint8_t*>(tbl.contents());
+        std::memset(cpu, 0, uint64_t(totalSlots) * 64u);
+        if (ba.baseSlot == 16) {
+            Sampler defSamp{};
+            makeSampler(SamplerDesc{}, &defSamp, nullptr);
+            for (uint32_t s = 0; s < 16; s++) {
+                if (s < b->samplers.size() && b->samplers[s] != nullptr) {
+                    std::memcpy(cpu + 64u * s, b->samplers[s]->words, sizeof(b->samplers[s]->words));
+                } else if (((k.samplerMask >> s) & 1u) != 0) {
+                    std::memcpy(cpu + 64u * s, defSamp.words, sizeof(defSamp.words));
+                }
+            }
+        }
+        std::shared_ptr<Texture> fallback;
+        for (uint32_t e = 0; e < numTexSlots; e++) {
+            const Texture* t = e < elems.size() ? elems[e] : nullptr;
+            if (t == nullptr) {
+                if (fallback == nullptr) fallback = queue_.nullTexture(why);
+                if (fallback != nullptr) t = fallback.get();
+            }
+            if (t != nullptr) {
+                if (t->compressed() && t->needsUbwcZero()) {
+                    if (!ensureUbwcZeroed(*t, render::Options{})) return false;
+                }
+                if (t->buffer() != nullptr) {
+                    use(*t->buffer(), false);
+                    keep(t->buffer());
+                }
+                const a6xx::TexConst desc = t->sampledDescriptor();
+                std::memcpy(cpu + 64u * (uint32_t(ba.baseSlot) + e), desc.dword, sizeof(desc.dword));
+            }
+        }
+        b->bindlessSets[ba.descSet] = Bindings::BindlessSet{tbl.gpuAddress(), totalSlots};
+    }
+    return true;
+}
+
 void CommandBuffer::noteResourceHazard(const Buffer* buf, bool write) {
     if (buf == nullptr || status_ > kEnqueued) return;
     use(*buf, write);
@@ -1299,9 +1434,42 @@ void CommandBuffer::noteResourceHazard(const Buffer* buf, bool write) {
 }
 
 void CommandBuffer::noteResourceHazard(const Texture* tex, bool write) {
-    if (tex == nullptr) return;
-    // (hmetal L109) Track the texture's backing Buffer VA range so aliased heap textures serialize safely.
-    noteResourceHazard(tex->buffer().get(), write);
+    if (tex == nullptr || tex->buffer() == nullptr || status_ > kEnqueued) return;
+    use(*tex->buffer(), write);
+    const uint64_t lo = tex->gpuAddress(), len = tex->byteSize();
+    if (len == 0) return;
+    const uint64_t hi = lo + len;
+    if (csOpen_) {
+        auto overlaps = [&](const std::vector<CsRange>& list) {
+            for (const CsRange& r : list) {
+                if (lo < r.hi && r.lo < hi) return true;
+            }
+            return false;
+        };
+        auto add = [&](std::vector<CsRange>& list) {
+            for (const CsRange& r : list) {
+                if (r.lo == lo && r.hi == hi) return;
+            }
+            list.push_back(CsRange{lo, hi});
+        };
+        if (write) {
+            if (overlaps(csReadRanges_) || overlaps(csWrittenRanges_)) csBarrierPending_ = true;
+            add(csWrittenRanges_);
+            add(csBatchWritten_);
+        } else {
+            if (overlaps(csWrittenRanges_)) csBarrierPending_ = true;
+            add(csReadRanges_);
+        }
+    }
+    if (write) {
+        if (open_ != nullptr) {
+            written_.push_back(Range{lo, hi, false, tex});
+        } else {
+            bool there = false;
+            for (const Range& r : dirty_) there = there || (r.lo <= lo && hi <= r.hi && !r.depth && r.target == tex);
+            if (!there) dirty_.push_back(Range{lo, hi, false, tex});
+        }
+    }
 }
 
 void CommandBuffer::closeCompute() {

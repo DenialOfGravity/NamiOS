@@ -74,7 +74,7 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // bundle swap no longer empties it. A forgotten bump is what HM_CACHE_VERIFY=N is for. HM_CACHE_KEY=build: the old
 // key, the hash of this file, the headers and the Mesa archives (HAKIOS_METAL_CACHE_BUILD), empty after any core change.
 #ifndef HAKIOS_METAL_CACHE_FORMAT
-#define HAKIOS_METAL_CACHE_FORMAT 11  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default); 11: GPU-55 Stage 2a (Kernel::threadgroupBasesUbo, numThreadgroupArgs, image/FP32 atomics, simd rotate/fill)
+#define HAKIOS_METAL_CACHE_FORMAT 12  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default); 11: GPU-55 Stage 2a (Kernel::threadgroupBasesUbo, numThreadgroupArgs, image/FP32 atomics, simd rotate/fill); 12: GPU-55 Stage 2b (Kernel::bindlessTex/Samp/bindlessArrays, dual TEX+IBO)
 #endif
 #ifndef HAKIOS_METAL_MESA_ID
 #define HAKIOS_METAL_MESA_ID "unknown-mesa"
@@ -540,7 +540,8 @@ bool stageWithinLimits(const CompiledStage& c) {
     const uint64_t bytes = 4ull * c.words.size();
     return s.kind <= kStageFragment && s.numInputs <= kMaxStageInputs && s.numOutputs <= kMaxStageOutputs &&
            s.numColorOutputs <= kMaxColorOutputs && s.numSamplerPrefetch <= kMaxSamplerPrefetch && k.numUboRanges <= kMaxUboRanges &&
-           k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
+           k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && k.numBindlessArrays <= kMaxBindlessSets &&
+           128ull * k.instrlen <= bytes &&
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 

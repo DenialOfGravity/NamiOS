@@ -1538,6 +1538,17 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
 
+   if (!strcmp(op, "quad_all") || !strcmp(op, "quad_any")) {
+      bool all = !strcmp(op, "quad_all");
+      nir_def *v = a0->bit_size == 1 ? nir_b2i32(&c->b, a0) : nir_u2u32(&c->b, a0);
+      nir_def *h = all ? nir_iand(&c->b, v, nir_quad_swap_horizontal(&c->b, v))
+                       : nir_ior(&c->b, v, nir_quad_swap_horizontal(&c->b, v));
+      nir_def *r = all ? nir_iand(&c->b, h, nir_quad_swap_vertical(&c->b, h))
+                       : nir_ior(&c->b, h, nir_quad_swap_vertical(&c->b, h));
+      air_set(c, &in->base, air_val_ssa(c, nir_ine_imm(&c->b, r, 0)));
+      return true;
+   }
+
    /* air.is_uniform (Metal's simd_is_uniform, mediaserverd's CNN kernels): whether
     * every active lane holds the same value -- NIR's vote_ieq / vote_feq, over the
     * group this hardware has (the note above). A 16-bit value is widened first,
@@ -2314,6 +2325,18 @@ set_tex_result(struct air_ctx *c, const struct air_inst *in, nir_def *value)
 }
 
 
+static void
+note_bindless_dim(struct air_ctx *c, uint8_t desc_set, enum glsl_sampler_dim dim, bool is_array)
+{
+   for (unsigned i = 0; i < c->info->num_bindless_arrays; i++) {
+      struct air_bindless_array *ba = &c->info->bindless_arrays[i];
+      if (ba->desc_set == desc_set && ba->dim == 0) {
+         ba->dim = (uint8_t)dim;
+         ba->is_array = is_array;
+      }
+   }
+}
+
 /* A query: a size, a level count or a sample count, of a texture or an image. */
 static nir_def *
 query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex_name *t,
@@ -2341,15 +2364,25 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
       }
    }
 
-   nir_tex_instr *q = nir_tex_instr_create(c->nir, lod ? 1 : 0);
+   unsigned nsrc = (lod ? 1 : 0) + (tex->is_bindless ? 1 : 0);
+   nir_tex_instr *q = nir_tex_instr_create(c->nir, nsrc);
    q->op = op;
    q->sampler_dim = t->dim;
    q->is_array = t->is_array;
    q->dest_type = nir_type_int32;
-   q->texture_index = tex->binding;
+   q->texture_index = tex->is_bindless ? 0 : tex->binding;
    q->sampler_index = 0;
+   unsigned si = 0;
    if (lod)
-      q->src[0] = (nir_tex_src){ .src_type = nir_tex_src_lod, .src = nir_src_for_ssa(lod) };
+      q->src[si++] = (nir_tex_src){ .src_type = nir_tex_src_lod, .src = nir_src_for_ssa(lod) };
+   if (tex->is_bindless) {
+      nir_def *idx = tex->offset ? nir_u2u32(&c->b, tex->offset) : nir_imm_int(&c->b, 0);
+      nir_def *h = nir_bindless_resource_ir3(&c->b, 32, idx, .desc_set = tex->binding);
+      q->src[si++] = (nir_tex_src){ .src_type = nir_tex_src_texture_handle,
+                                    .src = nir_src_for_ssa(h) };
+      q->texture_non_uniform = true;
+      note_bindless_dim(c, (uint8_t)tex->binding, t->dim, t->is_array);
+   }
    /* NIR fixes the size of a query's result itself -- txs is two components
     * for a 2D texture whatever the caller asks one of them for -- so it is
     * asked here and the component picked afterwards.
@@ -2589,7 +2622,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (t->kind != AIR_VAL_PTR || t->ptr.class != AIR_PTR_TEXTURE)
          return air_error(c, "intrinsic: air.%s of something this frontend did not "
                              "resolve to a texture", n->part[0]);
-      bool is_null = c->null_texture_index >= 0 &&
+      bool is_null = !t->ptr.is_bindless && c->null_texture_index >= 0 &&
                      t->ptr.binding == (unsigned)c->null_texture_index;
       air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b, is_null)));
       return true;
@@ -3101,12 +3134,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          compare = nir_f2fN(&c->b, compare, coord->bit_size);
    }
 
-   /* Seven and not six: a compare sample in the gradient form carries a coordinate, a
-    * comparison value, an offset, two derivatives and a minimum level at once, which is
-    * exactly six, and the next source anyone adds should not be the one that overflows
-    * this silently.
+   /* Nine sources: coord, comparator, offset, ddx, ddy, min_lod, plus up to two
+    * bindless handles (nir_tex_src_texture_handle, nir_tex_src_sampler_handle).
     */
-   nir_tex_src srcs[7];
+   nir_tex_src srcs[9];
    unsigned nsrc = 0;
    srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_coord,
                                  .src = nir_src_for_ssa(coord) };
@@ -3258,6 +3289,21 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       };
    }
 
+   if (tex.is_bindless) {
+      nir_def *tidx = tex.offset ? nir_u2u32(&c->b, tex.offset) : nir_imm_int(&c->b, 0);
+      nir_def *th = nir_bindless_resource_ir3(&c->b, 32, tidx, .desc_set = tex.binding);
+      srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_texture_handle,
+                                    .src = nir_src_for_ssa(th) };
+      if (have_sampler) {
+         uint8_t sset = air_bindless_sampler_set(c->info->stage);
+         nir_def *sh = nir_bindless_resource_ir3(&c->b, 32, nir_imm_int(&c->b, samp.binding),
+                                                 .desc_set = sset);
+         srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_sampler_handle,
+                                       .src = nir_src_for_ssa(sh) };
+      }
+      note_bindless_dim(c, (uint8_t)tex.binding, t.dim, t.is_array);
+   }
+
    nir_tex_instr *tex_instr = nir_tex_instr_create(c->nir, nsrc);
    tex_instr->op = op;
    tex_instr->sampler_dim = t.dim;
@@ -3273,8 +3319,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    tex_instr->is_new_style_shadow = t.compare;
    tex_instr->dest_type = dest_type;
    tex_instr->coord_components = ncoord;
-   tex_instr->texture_index = tex.binding;
+   tex_instr->texture_index = tex.is_bindless ? 0 : tex.binding;
    tex_instr->sampler_index = have_sampler ? samp.binding : 0;
+   if (tex.is_bindless)
+      tex_instr->texture_non_uniform = true;
    if (op == nir_texop_tg4) {
       uint64_t component;
       if (!tex_flag(c, in, arg, &component))
@@ -3430,6 +3478,19 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos") ||
        !strcmp(n.part[0], "precise_sincos"))
       return sincos_op(c, in);
+   /* Adreno 620 has no variable rasterization rate (supportsRasterizationRateMapWithLayerCount: NO),
+    * so screen and physical coordinates are 1:1 identity (branches guarded by EnableVRROnCapableDevice). */
+   if (!strcmp(n.part[0], "map_screen_to_physical_coordinates") ||
+       !strcmp(n.part[0], "map_physical_to_screen_coordinates")) {
+      if (in->num_operands < 2)
+         return air_error(c, "intrinsic: air.%s missing coordinate argument", n.part[0]);
+      nir_def *coord = air_get_ssa(c, in->operands[1]);
+      if (!coord)
+         return false;
+      air_note(c, "air.%s returns identity coordinates on non-VRR Adreno 620", n.part[0]);
+      air_set(c, &in->base, air_val_ssa(c, coord));
+      return true;
+   }
 
    bool handled = false;
    /* before math_op, which resolves every argument as a number: these take a

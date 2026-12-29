@@ -126,6 +126,29 @@ struct air_sampler_state {
  */
 #define AIR_LEVEL_SLOTS_END 16   /* an image's level slots (level_of_plus1) lie below it: HakiosMetal's kMaxTextureSlots */
 #define AIR_MAX_TEXTURES 32   /* a kernel's (arcturus-engine kMaxTextureSlots); a draw stage's are 16, refused there */
+#define AIR_MAX_BINDLESS_ARRAYS 5  /* A620 SP_[CS_]BINDLESS_BASE[0..4] */
+
+/* (GPU-55 G2.6) A runtime-indexed texture array lowered to an A620 bindless
+ * descriptor set (`SP_[CS_]BINDLESS_BASE[desc_set]`, 64 B/slot).
+ *
+ * Stage partition (so VS and FS never collide on SP_BINDLESS_BASE[0..4]):
+ *   - Compute:  desc_set 0 (slots 0..15 = samplers, 16.. = array 0), 1..4 = arrays 1..4
+ *   - Fragment: desc_set 0 (slots 0..15 = samplers, 16.. = array 0), 1..2 = arrays 1..2
+ *   - Vertex:   desc_set 3 (slots 0..15 = samplers, 16.. = array 0), 4    = array 1
+ */
+struct air_bindless_array {
+   uint8_t desc_set;        /* A620 bindless set index (0..4) */
+   uint8_t base_slot;       /* First texture descriptor slot in desc_set (16 when sharing with samplers, else 0) */
+   uint8_t dim;             /* glsl_sampler_dim (recorded from first tex op; 0 if unknown) */
+   bool is_array;           /* texture array dim (e.g. texture2d_array) */
+   uint32_t count;          /* Fixed element count (>0), or 0 for unbounded argbuf array */
+   uint32_t stride;         /* Byte stride between elements in argbuf (0 for direct texture array) */
+   int32_t argbuf_set;      /* Metal [[buffer(n)]] of root argbuf, or -1 for direct [[texture(base..)]] */
+   uint8_t argbuf_depth;    /* Nested argbuf indirection depth (0..AIR_MAX_ARGBUF_DEPTH) */
+   uint32_t argbuf_chain[4];/* Matches AIR_MAX_ARGBUF_DEPTH */
+   uint32_t argbuf_offset;  /* Byte offset of element 0's 8-byte texture handle in innermost argbuf */
+   uint32_t direct_base;    /* Starting Metal [[texture(n)]] slot when argbuf_set < 0 */
+};
 
 struct air_resource {
    enum air_resource_kind kind;
@@ -452,6 +475,10 @@ struct air_shader_info {
     * runtime_address_bindings[k], 0 when nothing is bound there. */
    unsigned num_runtime_addresses;
    unsigned runtime_address_bindings[8];
+
+   /* (GPU-55 G2.6) Bindless / runtime-indexed texture arrays allocated for this shader. */
+   unsigned num_bindless_arrays;
+   struct air_bindless_array bindless_arrays[AIR_MAX_BINDLESS_ARRAYS];
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

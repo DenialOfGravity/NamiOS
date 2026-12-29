@@ -69,6 +69,16 @@ struct Bindings {
     // texture slots holding the queue's null texture because the application bound nothing there (a draw's own doing,
     // CommandBuffer::draw): sampled as the null slot is, in whatever dimension and class the shader declares
     uint32_t nullMask = 0;
+    // (GPU-55 G2.6) Bindless descriptor sets (64 B/slot, 64 B aligned GPU IOVA), populated by CommandBuffer::prepareBindless
+    // or directly by unit tests before encode.
+    struct BindlessSet {
+        uint64_t gpuAddr = 0;
+        uint32_t numSlots = 0;
+    };
+    BindlessSet bindlessSets[kMaxBindlessSets] = {};
+    // Original buffer bindings saved by bindArgumentBuffers() before overwriting member slots, so bindless argbuf arrays
+    // can still walk the root set even if a flattened member occupied the set's own index.
+    std::vector<Binding> argbufSets = {};
 };
 
 namespace compute {

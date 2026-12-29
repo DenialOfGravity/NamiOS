@@ -7,8 +7,13 @@
 #include <thread>
 #include <vector>
 
+#include "hakios-metal/command.hpp"
 #include "hakios-metal/fake_gpu.hpp"
+#include "hakios-metal/hakios_metal.h"
+#include "hakios-metal/render.hpp"
 #include "hakios-metal/texture.hpp"
+#include "fixtures/tri_color_fs_air.hpp"
+#include "fixtures/tri_color_vs_air.hpp"
 #include "test.hpp"
 
 using namespace hakios::metal;
@@ -132,9 +137,9 @@ TEST(texture_make_lays_the_memory_out_and_refuses_by_name) {
     d.type = TextureType(10);
     CHECK(has(refusedMake(r, d), "MTLTextureType is 0 to 9"));
     d.type = TextureType::k3D;
-    d.mipLevels = 2;
+    d.mipLevels = 4;   // > floor(log2(max(4,4,1))) + 1 = 3
     d.width = d.height = 4;
-    CHECK(has(refusedMake(r, d), "a 3D texture 1 deep of 2 levels: 1 to 2048 slices are served, of one level for a 3D texture"));
+    CHECK(has(refusedMake(r, d), "mip levels: 1 to 3"));
     d = TextureDesc{};
     d.depth = 2;
     CHECK(has(refusedMake(r, d), "a depth of 2 for a texture of type 2: only a 3D texture or a 2D array has slices"));
@@ -1684,9 +1689,12 @@ TEST(texture_in_a_heap_is_laid_out_as_its_own_would_be) {
     CHECK(in == out);
     CHECK(Texture::inHeap(heap, 100, d, nullptr, &why) == nullptr);
     CHECK(Texture::inHeap(heap, (1 << 20) - 4096, d, nullptr, &why) == nullptr);
+    // (GPU-55 G2.5) Placement heaps now allow render-target textures (while still refusing UBWC compression).
     d.usage |= kTextureUsageRenderTarget;
+    CHECK(Texture::inHeap(heap, 0, d, nullptr, &why) != nullptr);
+    d.compressed = true;
     CHECK(Texture::inHeap(heap, 0, d, nullptr, &why) == nullptr);
-    CHECK(has(why, "not a render target"));
+    CHECK(has(why, "uncompressed"));
 }
 
 // (GPU-49 B23) Pooled XR/YCbCr copies must invalidate cached sampledDescriptor() when swizzle changes,
@@ -1995,5 +2003,234 @@ TEST(gpu53_bc1_bc7_new_formats_and_texture_types) {
                 CHECK(tb->isShaped(kt));
             }
         }
+    }
+}
+
+// (GPU-55 Stage 2b / G2.5) Placement heap sub-allocation, buffer + RT aliasing, bounds/alignment checks,
+// C API placement heap helpers, and aliased write->read / RT->RT / RT->copy hazard barriers in one CB.
+TEST(gpu55_g25_placement_heap_aliasing) {
+    Rig r;
+    std::string why;
+    auto heap = newBuffer(r.gpu, 1 << 20, &why);
+    CHECK(heap != nullptr);
+    if (heap == nullptr) return;
+
+    // 1. Buffer aliasing at explicit 64-byte aligned offsets shares GPU IOVA and CPU mapping.
+    auto bA = aliasBuffer(heap, 64, 4096, &why);
+    auto bB = aliasBuffer(heap, 64, 2048, &why);
+    auto bC = aliasBuffer(heap, 4096, 8192, &why);
+    CHECK(bA != nullptr && bB != nullptr && bC != nullptr);
+    if (bA != nullptr && bB != nullptr && bC != nullptr) {
+        CHECK_EQ(bA->gpuAddress(), heap->gpuAddress() + 64);
+        CHECK_EQ(bB->gpuAddress(), heap->gpuAddress() + 64);
+        CHECK_EQ(bC->gpuAddress(), heap->gpuAddress() + 4096);
+        CHECK(bA->parent() == heap);
+        CHECK_EQ(bA->parentOffset(), 64ull);
+        // Chained alias flattens to root heap.
+        auto bSub = aliasBuffer(bC, 128, 1024, &why);
+        CHECK(bSub != nullptr);
+        if (bSub != nullptr) {
+            CHECK(bSub->parent() == heap);
+            CHECK_EQ(bSub->parentOffset(), 4096ull + 128ull);
+            CHECK_EQ(bSub->gpuAddress(), heap->gpuAddress() + 4096 + 128);
+        }
+        // CPU write through bA is immediately visible in overlapping bB and parent heap.
+        std::memset(bA->contents(), 0x5a, 256);
+        CHECK_EQ(static_cast<const uint8_t*>(bB->contents())[123], 0x5au);
+        CHECK_EQ(static_cast<const uint8_t*>(heap->contents())[64 + 123], 0x5au);
+        // bufferAt resolves to root heap with exact offset.
+        uint64_t off = 0;
+        auto found = bufferAt(bC->gpuAddress() + 16, &off);
+        CHECK(found == heap);
+        CHECK_EQ(off, 4096ull + 16ull);
+    }
+    // Invalid alignment / zero length / out-of-bounds must be refused cleanly.
+    CHECK(aliasBuffer(heap, 32, 4096, &why) == nullptr);
+    CHECK(aliasBuffer(heap, 64, 0, &why) == nullptr);
+    CHECK(aliasBuffer(heap, (1 << 20) - 2048, 4096, &why) == nullptr);
+    CHECK(aliasBuffer(nullptr, 0, 64, &why) == nullptr);
+
+    // 2. Render-target texture + overlapping buffer aliasing in the same placement heap + hazard barrier in one CB.
+    TextureDesc rtd;
+    rtd.format = PixelFormat::kBGRA8Unorm;
+    rtd.width = 64;
+    rtd.height = 64;
+    rtd.usage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+    uint64_t rtBytes = 0;
+    auto rtA = Texture::inHeap(heap, 0, rtd, &rtBytes, &why);
+    auto rtB = Texture::inHeap(heap, 0, rtd, nullptr, &why);
+    auto aliasedBuf = aliasBuffer(heap, 0, rtBytes, &why);
+    auto readback = newBuffer(r.gpu, rtBytes, &why);
+    CHECK(rtA != nullptr && rtB != nullptr && aliasedBuf != nullptr && readback != nullptr);
+    if (rtA != nullptr && rtB != nullptr && aliasedBuf != nullptr && readback != nullptr) {
+        CHECK_EQ(rtA->gpuAddress(), heap->gpuAddress());
+        CHECK_EQ(rtB->gpuAddress(), heap->gpuAddress());
+        CHECK_EQ(rtA->byteSize(), rtBytes);
+        // Alignment (non-4 KiB) and bounds refusals for placement heap textures.
+        CHECK(Texture::inHeap(heap, 64, rtd, nullptr, &why) == nullptr);
+        CHECK(Texture::inHeap(heap, (1 << 20) - 4096, rtd, nullptr, &why) == nullptr);
+
+        // Draw into rtA, then immediately draw into aliased rtB at the same heap offset, then copy out of aliasedBuf.
+        // The aliased overlap must flush CCU without any FakeGpu fault.
+        auto q = CommandQueue::make(r.gpu, &why);
+        CHECK(q != nullptr);
+        if (q != nullptr) {
+            auto cb = q->commandBuffer();
+            CHECK(cb != nullptr);
+            Program prog{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+            RenderPass pA;
+            pA.color0 = rtA.get();
+            pA.load = LoadAction::kClear;
+            pA.clearColor[0] = 1.0f; pA.clearColor[3] = 1.0f;
+            RenderPass pB;
+            pB.color0 = rtB.get();
+            pB.load = LoadAction::kLoad;
+            Draw dr;
+            dr.vertexCount = 3;
+            dr.viewport = Viewport{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+            dr.scissor = Scissor{0, 0, 64, 64};
+            CHECK(cb->draw(prog, pA, dr, Bindings{}, Bindings{}));
+            cb->encoderEnd();
+            CHECK(cb->draw(prog, pB, dr, Bindings{}, Bindings{}));
+            cb->encoderEnd();
+            CHECK(cb->copy(*aliasedBuf, 0, *readback, 0, 256));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+        }
+    }
+
+    // 3. C API placement heap helpers: hakios_metal_buffer_new_in_heap + hakios_metal_texture_new_in_heap_full.
+    hakios_metal_device* dev = hakios_metal_open_fake();
+    CHECK(dev != nullptr);
+    if (dev != nullptr) {
+        hakios_metal_buffer* hbuf = hakios_metal_buffer_new(dev, 512 * 1024);
+        CHECK(hbuf != nullptr);
+        hakios_metal_buffer* sub = hakios_metal_buffer_new_in_heap(hbuf, 128, 4096);
+        CHECK(sub != nullptr);
+        if (sub != nullptr) {
+            CHECK_EQ(hakios_metal_buffer_gpu_address(sub), hakios_metal_buffer_gpu_address(hbuf) + 128);
+            CHECK_EQ(hakios_metal_buffer_length(sub), 4096ull);
+            hakios_metal_buffer_free(sub);
+        }
+        CHECK(hakios_metal_buffer_new_in_heap(hbuf, 16, 4096) == nullptr);   // unaligned
+        CHECK(hakios_metal_buffer_new_in_heap(hbuf, 512 * 1024, 64) == nullptr);   // OOB
+
+        uint64_t tbytes = 0;
+        hakios_metal_texture* htex = hakios_metal_texture_new_in_heap_full(
+            hbuf, 4096, unsigned(TextureType::k2D), unsigned(PixelFormat::kRGBA8Unorm),
+            64, 64, 1, 2, 1, kTextureUsageRead | kTextureUsageRenderTarget, &tbytes);
+        CHECK(htex != nullptr);
+        if (htex != nullptr) {
+            CHECK(tbytes > 0);
+            CHECK_EQ(hakios_metal_texture_allocated_bytes(htex), tbytes);
+            CHECK_EQ(hakios_metal_texture_gpu_address(htex), hakios_metal_buffer_gpu_address(hbuf) + 4096);
+            hakios_metal_texture_free(htex);
+        }
+        CHECK(hakios_metal_texture_new_in_heap_full(
+                  hbuf, 64, unsigned(TextureType::k2D), unsigned(PixelFormat::kRGBA8Unorm),
+                  64, 64, 1, 1, 1, kTextureUsageRead, nullptr) == nullptr);
+        hakios_metal_buffer_free(hbuf);
+        hakios_metal_close(dev);
+    }
+}
+
+// (GPU-55 Stage 2b / G2.6) 3D mipmapped texture layout (fd6_layout.c), descriptors, CPU replace/read,
+// placement heap support, and GPU 2D blit on 3D mip levels > 0.
+TEST(gpu55_g26_3d_mipmaps) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+
+    // 1. Large 3D volume: 64x32x16 RGBA8Unorm with 7 mip levels (full chain down to 1x1x1).
+    TextureDesc d;
+    d.type = TextureType::k3D;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 64;
+    d.height = 32;
+    d.depth = 16;
+    d.mipLevels = 7;
+    d.usage = kTextureUsageRead | kTextureUsageWrite;
+    auto vol = Texture::make(r.gpu, d, &why);
+    if (vol == nullptr) std::printf("       3D mipmap make failed: %s\n", why.c_str());
+    CHECK(vol != nullptr);
+    if (vol == nullptr) return;
+
+    CHECK_EQ(vol->levels(), 7u);
+    CHECK_EQ(vol->level(0).width, 64u);
+    CHECK_EQ(vol->level(0).height, 32u);
+    CHECK_EQ(vol->levelDepth(0), 16u);
+    CHECK_EQ(vol->level(1).width, 32u);
+    CHECK_EQ(vol->level(1).height, 16u);
+    CHECK_EQ(vol->levelDepth(1), 8u);
+    CHECK_EQ(vol->level(2).width, 16u);
+    CHECK_EQ(vol->level(2).height, 8u);
+    CHECK_EQ(vol->levelDepth(2), 4u);
+    CHECK_EQ(vol->levelDepth(4), 1u);
+    CHECK_EQ(vol->levelDepth(6), 1u);
+
+    // Exact fd6_layout.c 3D slice sizes:
+    // L0: 64x32x4B, pitch=256, nblocksy*pitch=8192 -> align4096 -> size0 = 8192; 16 slices = 131072
+    // L1: 32x16x4B, pitch=128 (== prev/2), size0 = 8192 >> 2 = 2048 -> unaligned to 4096 -> min_3d_layer_size = align4096(2048) = 4096!
+    CHECK_EQ(vol->sliceBytes(0), 8192ull);
+    CHECK_EQ(vol->sliceBytes(1), 4096ull);
+    CHECK_EQ(vol->sliceBytes(6), 4096ull);
+    CHECK_EQ(vol->level(0).offset, 0ull);
+    CHECK_EQ(vol->level(1).offset, 16ull * 8192ull);
+    CHECK_EQ(vol->level(2).offset, 16ull * 8192ull + 8ull * 4096ull);
+    CHECK(vol->byteSize() >= vol->level(6).offset + vol->sliceBytes(6));
+
+    // Verify A6XX_TEX_CONST words: MIPLVLS = 6, DEPTH = 16, ARRAY_PITCH = sliceBytes(0), MIN_LAYERSZ = sliceBytes(6).
+    const TexConst tc = vol->sampledDescriptor();
+    CHECK_EQ((tc.dword[0] & A6XX_TEX_CONST_0_MIPLVLS__MASK) >> A6XX_TEX_CONST_0_MIPLVLS__SHIFT, 6u);
+    CHECK_EQ((tc.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_3D));
+    CHECK_EQ((tc.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK) >> A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT, uint32_t(vol->sliceBytes(0) >> 12));
+    CHECK_EQ((tc.dword[3] & A6XX_TEX_CONST_3_MIN_LAYERSZ__MASK) >> A6XX_TEX_CONST_3_MIN_LAYERSZ__SHIFT, uint32_t(vol->sliceBytes(6) >> 12));
+    CHECK_EQ((tc.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 16u);
+
+    // Storage descriptor at mip level 2 points to level(2).offset with 16x8x4 dimensions and level 2 sliceBytes.
+    const TexConst sc2 = vol->storageDescriptor(2);
+    const uint64_t sc2Addr = uint64_t(sc2.dword[4]) | (uint64_t(sc2.dword[5] & 0x1ffffu) << 32);
+    CHECK_EQ(sc2Addr, vol->gpuAddress() + vol->level(2).offset);
+    CHECK_EQ((sc2.dword[1] & A6XX_TEX_CONST_1_WIDTH__MASK) >> A6XX_TEX_CONST_1_WIDTH__SHIFT, 16u);
+    CHECK_EQ((sc2.dword[1] & A6XX_TEX_CONST_1_HEIGHT__MASK) >> A6XX_TEX_CONST_1_HEIGHT__SHIFT, 8u);
+    CHECK_EQ((sc2.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 4u);
+
+    // 2. CPU replaceSlices + readSlices round-trip across mip levels 0, 1, 2 (distinct per-level/slice patterns).
+    for (uint32_t lvl = 0; lvl <= 2; lvl++) {
+        const uint32_t lw = vol->level(lvl).width, lh = vol->level(lvl).height, ld = vol->levelDepth(lvl);
+        const uint64_t bpr = uint64_t(lw) * 4u, bpi = bpr * lh;
+        std::vector<uint8_t> src(bpi * ld), dst(bpi * ld, 0);
+        for (uint32_t z = 0; z < ld; z++) {
+            for (uint64_t i = 0; i < bpi; i++) src[z * bpi + i] = uint8_t((lvl * 53 + z * 19 + i) & 0xffu);
+        }
+        CHECK(vol->replaceSlices(lvl, 0, 0, 0, lw, lh, ld, src.data(), bpr, bpi, &why));
+        CHECK(vol->readSlices(lvl, 0, 0, 0, lw, lh, ld, dst.data(), bpr, bpi, &why));
+        CHECK(src == dst);
+    }
+    // Verify level 0 data was not corrupted by writing levels 1 and 2.
+    {
+        const uint64_t bpr = 64u * 4u, bpi = bpr * 32u;
+        std::vector<uint8_t> check0(bpi, 0);
+        CHECK(vol->readSlices(0, 0, 0, 3, 64, 32, 1, check0.data(), bpr, bpi, &why));
+        CHECK_EQ(check0[0], uint8_t((3 * 19) & 0xffu));
+        CHECK_EQ(check0[7], uint8_t((3 * 19 + 7) & 0xffu));
+    }
+
+    // 3. GPU 2D blit between 3D mip levels > 0 on FakeGpu (0 faults).
+    auto vol2 = Texture::make(r.gpu, d, &why);
+    CHECK(vol2 != nullptr);
+    auto q = CommandQueue::make(r.gpu, &why);
+    CHECK(q != nullptr);
+    if (vol2 != nullptr && q != nullptr) {
+        auto cb = q->commandBuffer();
+        CHECK(cb != nullptr);
+        CHECK(cb->blit(*vol, 1, render::BlitRect{0, 0, 32, 16, 2}, *vol2, 1, render::BlitRect{0, 0, 32, 16, 3}, false));
+        CHECK(cb->blit(*vol, 2, render::BlitRect{0, 0, 16, 8, 1}, *vol2, 2, render::BlitRect{0, 0, 16, 8, 0}, false));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }

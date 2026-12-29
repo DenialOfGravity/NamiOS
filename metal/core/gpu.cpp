@@ -288,6 +288,16 @@ Gpu::HeapStats Gpu::heapStats() {
     return heapStats_;
 }
 
+std::unique_ptr<Bo> Bo::alias(const Bo& parent, uint64_t offset, uint64_t size) {
+    if (offset > parent.size_ || size > parent.size_ - offset) return nullptr;
+    void* cpu = parent.cpu_ != nullptr ? static_cast<uint8_t*>(parent.cpu_) + offset : nullptr;
+    std::unique_ptr<Bo> bo(new Bo(parent.gpu_, parent.handle_, size, parent.iova_ + offset, cpu));
+    bo->owned_ = false;
+    bo->counted_ = false;
+    bo->offset_ = parent.offset_ + offset;
+    return bo;
+}
+
 void Gpu::setBoCache(const BoCacheConfig& c) {
     {
         std::lock_guard<std::mutex> g(cacheLock_);

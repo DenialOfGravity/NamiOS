@@ -124,6 +124,9 @@ public:
     // (redfin ui90) HM_HEAP: a block of one of the Gpu's slabs (given back to it when the Buffer goes), not a GEM object of its own
     bool heaped() const { return heap_.slab != 0; }
     const Gpu::HeapBlock& heapBlock() const { return heap_; }
+    // (GPU-55 G2.5) Placement/automatic heap sub-buffer aliasing a parent Buffer (keeps parent BO alive).
+    const std::shared_ptr<Buffer>& parent() const { return parent_; }
+    uint64_t parentOffset() const { return parentOffset_; }
     // (ws-hm-int12) HM_NOUC: a cacheable copy of the buffer's first N bytes, for a buffer whose bytes the CPU writes once
     // as it is made and never again (the plug-in's -setVertexBytes:/-setFragmentBytes: scratch): the caller has written
     // the same N bytes into contents(). The core's CPU reads of the buffer (render::cpuRead) take them from here instead
@@ -152,8 +155,11 @@ public:
 
 private:
     friend std::shared_ptr<Buffer> newBuffer(Gpu&, uint64_t, std::string*, PoolKind, bool);
+    friend std::shared_ptr<Buffer> aliasBuffer(std::shared_ptr<Buffer>, uint64_t, uint64_t, std::string*);
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
+    std::shared_ptr<Buffer> parent_;
+    uint64_t parentOffset_ = 0;
     uint64_t counted_ = 0;
     PoolKind kind_ = kPoolApp;
     bool recyclable_ = false;
@@ -169,6 +175,8 @@ private:
 // RECYCLABLE (ws-hm-pool): memory whose old contents nobody may read (a render target's, undefined when made, as
 // Metal's are): taken from the Gpu's reuse cache when it holds one of the size, and given back to it when the Buffer goes
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, PoolKind kind = kPoolApp, bool recyclable = false);
+// (GPU-55 G2.5) Create a sub-buffer aliasing [offset, offset + length) of PARENT's backing BO (64 B aligned, shared IOVA/CPU).
+std::shared_ptr<Buffer> aliasBuffer(std::shared_ptr<Buffer> parent, uint64_t offset, uint64_t length, std::string* why);
 // (GPU-49 B27) wrap a user-memory BO in a Buffer registered in gByAddress so bufferAt() finds it in argument buffers;
 // closes/unmaps the BO BEFORE invoking on_free(ctx).
 std::shared_ptr<Buffer> wrapUserMemoryBuffer(std::unique_ptr<Bo> bo, uint64_t length, void (*on_free)(void*), void* ctx);
@@ -748,7 +756,7 @@ private:
     // (ws-hm-perf2) memory a lazily ended pass drew into and left in the CCU (dirty_: colour or depth), and memory a tail
     // flushed whose texture caches were not dropped since (flushed_): GPU address ranges, so that two textures over
     // one surface or one buffer are the same memory
-    struct Range { uint64_t lo, hi; bool depth; };
+    struct Range { uint64_t lo, hi; bool depth; const Texture* target = nullptr; };
     // the pass draws are joining (render.cpp: draw), closed by its tail before anything else is recorded or it is submitted
     struct OpenPass {
         RenderPass pass;
@@ -903,6 +911,8 @@ private:
     void carryKeep(size_t before) { if (carryOk_ && before == carryEnd_) carryEnd_ = stream_.size(); }
     // a barrier as encodeBarrier puts it, into the stream (a draw's read of dirty or flushed memory); false: no memory
     bool barrier(bool full, bool cache = false);   // CACHE: render::encodeBarrier's
+    // (GPU-55 G2.6) Populate b->bindlessSets[] for any KernelBindlessArray declared by k.
+    bool prepareBindless(const Kernel& k, Bindings* b, std::string* why);
     int lastPassUbwc_ = -1;   // (ws-hm-int6) the class of the draw pass opened last: 1 compressed, 0 linear, -1 none yet
     std::unique_ptr<OpenPass> open_;
     uint32_t perfBeginEnc_ = 0xffff;

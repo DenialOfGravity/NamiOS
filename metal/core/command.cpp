@@ -90,6 +90,45 @@ std::shared_ptr<Buffer> wrapUserMemoryBuffer(std::unique_ptr<Bo> bo, uint64_t le
     return b;
 }
 
+std::shared_ptr<Buffer> aliasBuffer(std::shared_ptr<Buffer> parent, uint64_t offset, uint64_t length, std::string* why) {
+    if (parent == nullptr) {
+        if (why != nullptr) *why = "aliasBuffer: null parent buffer";
+        return nullptr;
+    }
+    if (length == 0) {
+        if (why != nullptr) *why = "aliasBuffer: length must be non-zero";
+        return nullptr;
+    }
+    if ((offset & 63ull) != 0) {
+        if (why != nullptr) *why = "aliasBuffer: offset " + std::to_string(offset) + " is not 64-byte aligned";
+        return nullptr;
+    }
+    if (offset > parent->length() || length > parent->length() - offset) {
+        if (why != nullptr) {
+            *why = "aliasBuffer: range [" + std::to_string(offset) + ", +" + std::to_string(length) +
+                   ") exceeds parent buffer length " + std::to_string(parent->length());
+        }
+        return nullptr;
+    }
+    // Flatten chained aliases onto the root heap buffer so parentOffset_ is relative to the root BO.
+    std::shared_ptr<Buffer> root = parent;
+    uint64_t rootOff = offset;
+    if (parent->parent_ != nullptr) {
+        rootOff += parent->parentOffset_;
+        root = parent->parent_;
+    }
+    std::unique_ptr<Bo> sub = Bo::alias(root->bo(), rootOff, length);
+    if (sub == nullptr) {
+        if (why != nullptr) *why = "aliasBuffer: sub-range exceeds backing BO size";
+        return nullptr;
+    }
+    auto b = std::make_shared<Buffer>(std::move(sub), length);
+    b->parent_ = std::move(root);
+    b->parentOffset_ = rootOff;
+    b->setOwned(false);
+    return b;
+}
+
 std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
     std::lock_guard<std::mutex> g(gAddressLock);
     auto it = gByAddress.upper_bound(address);
@@ -1088,6 +1127,19 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
     if (length == 0) {
         return true;
     }
+    // (GPU-55 G2.5) Flush lazily-ended render pass CCU writes overlapping aliased source or destination ranges.
+    if (!dirty_.empty()) {
+        const uint64_t fLo = from.gpuAddress() + fromOffset, fHi = fLo + length;
+        const uint64_t tLo = to.gpuAddress() + toOffset, tHi = tLo + length;
+        bool overlap = false;
+        for (const Range& r : dirty_) {
+            if ((fLo < r.hi && r.lo < fHi) || (tLo < r.hi && r.lo < tHi)) {
+                overlap = true;
+                break;
+            }
+        }
+        if (overlap) flushDirty();
+    }
     counts_.cpCopies++;   // (ws-hm-perf2) no pass stamp times it: counted for HM_PROF
     counts_.cpCopyBytes += length;
     const uint32_t capSlot = capEnsureAttached() ? capStampBefore(false) : 0xffffffffu;
@@ -1105,6 +1157,7 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
         if (capSlot != 0xffffffffu) capStampAfter(capSlot);
         use(from, false);
         use(to, true);
+        flushed_.push_back(Range{to.gpuAddress() + toOffset, to.gpuAddress() + toOffset + length, false, nullptr});
         if (cap_ != nullptr) {
             framecap::CallRecord r;
             r.kind = framecap::CallKind::kBlitCopy;
@@ -1131,6 +1184,7 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
     if (capSlot != 0xffffffffu) capStampAfter(capSlot);
     use(from, false);
     use(to, true);
+    flushed_.push_back(Range{to.gpuAddress() + toOffset, to.gpuAddress() + toOffset + length, false, nullptr});
     if (cap_ != nullptr) {
         framecap::CallRecord r;
         r.kind = framecap::CallKind::kBlitCopy;
@@ -1163,6 +1217,18 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
     if (length == 0) {
         return true;
     }
+    // (GPU-55 G2.5) Flush lazily-ended render pass CCU writes overlapping aliased fill range before CP_MEM_WRITE.
+    if (!dirty_.empty()) {
+        const uint64_t bLo = b.gpuAddress() + offset, bHi = bLo + length;
+        bool overlap = false;
+        for (const Range& r : dirty_) {
+            if (bLo < r.hi && r.lo < bHi) {
+                overlap = true;
+                break;
+            }
+        }
+        if (overlap) flushDirty();
+    }
     counts_.cpCopies++;   // (ws-hm-perf2) no pass stamp times it: counted for HM_PROF
     counts_.cpCopyBytes += length;
     const uint32_t capSlot = capEnsureAttached() ? capStampBefore(false) : 0xffffffffu;
@@ -1185,6 +1251,7 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
     }
     if (capSlot != 0xffffffffu) capStampAfter(capSlot);
     use(b, true);
+    flushed_.push_back(Range{b.gpuAddress() + offset, b.gpuAddress() + offset + length, false, nullptr});
     if (cap_ != nullptr) {
         framecap::CallRecord r;
         r.kind = framecap::CallKind::kBlitFill;

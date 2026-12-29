@@ -311,9 +311,22 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                 if (instr->type == nir_instr_type_tex) {
                     nir_tex_instr* tex = nir_instr_as_tex(instr);
                     if (nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 || nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0 ||
-                        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 || nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0 ||
                         nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) >= 0 || nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref) >= 0) {
                         return refuse(why, name + " samples a texture or sampler chosen at run time: only Metal's own [[texture(n)]] and [[sampler(m)]] indices are served");
+                    }
+                    // (GPU-55 G2.6) Bindless texture handle (nir_bindless_resource_ir3): no bindful slot needed,
+                    // still record samplerMask so the runtime populates slots 0..15 of the stage's bindless sampler set.
+                    if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) {
+                        if (nir_tex_instr_need_sampler(tex)) {
+                            if (tex->sampler_index >= kMaxTextureSlots) {
+                                return refuse(why, name + " addresses sampler " + std::to_string(tex->sampler_index) + ": the tables hold " +
+                                                       std::to_string(kMaxTextureSlots) + " (0 to " + std::to_string(kMaxTextureSlots - 1) + ")");
+                            }
+                            k.samplerMask |= 1u << tex->sampler_index;
+                            if (!anySampler || tex->sampler_index > *highestSampler) *highestSampler = tex->sampler_index;
+                            anySampler = true;
+                        }
+                        continue;
                     }
                     KernelTexture* t = nullptr;
                     if (!slot(tex->texture_index, "texture", &t)) return false;
@@ -322,17 +335,14 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                     if (!textureDim(tex->sampler_dim, &dim, &dimName)) {
                         return refuse(why, name + ": texture " + std::to_string(tex->texture_index) + " is " + dimName + ": not served yet");
                     }
-                    if (t->kind == kTexImage) {
-                        // the front end makes an index a TEXTURE or an IMAGE resource, never both (air_to_nir.c:2205-2223)
-                        return refuse(why, name + " both samples and stores through texture " + std::to_string(tex->texture_index));
-                    }
-                    t->kind = kTexSampled;
+                    // (GPU-55 G2.6) Allow simultaneous sample/read (TEX_CONST) + store/atomic (IBO) on the same slot.
+                    t->kind |= kTexSampled;
                     t->dim = dim;
                     t->isArray = tex->is_array ? 1 : 0;
                     // a query's result is an integer whatever the texture holds (txs, query_levels...): the class comes
                     // from what reads its texels, as the fixture writer takes it
                     if (!nir_tex_instr_is_query(tex)) t->element = elementOf(tex->dest_type);
-                    t->bits = 0;
+                    if (!isTexImage(t->kind)) t->bits = 0;
                     t->read = 1;
                     if (nir_tex_instr_need_sampler(tex)) {
                         if (tex->sampler_index >= kMaxTextureSlots) {
@@ -361,10 +371,8 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                         if (!textureDim(nir_intrinsic_image_dim(in), &dim, &dimName)) {
                             return refuse(why, name + ": image " + std::to_string(index) + " is " + dimName + ": not served yet");
                         }
-                        if (t->kind == kTexSampled) {
-                            return refuse(why, name + " both samples and stores through texture " + std::to_string(index));
-                        }
-                        t->kind = kTexImage;
+                        // (GPU-55 G2.6) Allow simultaneous sample/read (TEX_CONST) + store/atomic (IBO) on the same slot.
+                        t->kind |= kTexImage;
                         t->dim = dim;
                         t->isArray = nir_intrinsic_image_array(in) ? 1 : 0;
                         // the width is the value's own (the front end's src_type/dest_type carry the class without a size:
@@ -417,7 +425,7 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
     }
     k.numTextureSlots = 0;
     for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
-        if (k.textures[i].kind == kTexSampled) k.numTextureSlots = i + 1;
+        if (isTexSampled(k.textures[i].kind)) k.numTextureSlots = i + 1;
     }
     return true;
 }
@@ -1132,7 +1140,7 @@ bool nullTextures(const Translation& t, Kernel& k, bool served, std::string* why
         // (a slot no instruction samples stays kTexNone: nothing is bound there, as for any declared and unread texture)
         // (GPU-50 B34) Look up compacted HW slot via t.textureSlot(r.index) when compactTextures remapped indices >= 16
         const uint32_t slot = t.textureSlot(r.index);
-        if (slot < kMaxTextureSlots && k.textures[slot].kind == kTexSampled) k.textures[slot].isNull = 1;
+        if (slot < kMaxTextureSlots && isTexSampled(k.textures[slot].kind)) k.textures[slot].isNull = 1;
     }
     return true;
 }
@@ -2428,7 +2436,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
         const uint32_t slot = kind == Resource::kTexture || kind == Resource::kImage ? t.textureSlot(r.index) : kMaxTextureSlots;
         if (slot < kMaxTextureSlots) {
             const KernelTexture& tx = k.textures[slot];
-            if ((kind == Resource::kTexture && tx.kind == kTexSampled) || (kind == Resource::kImage && tx.kind == kTexImage)) {
+            if ((kind == Resource::kTexture && isTexSampled(tx.kind)) || (kind == Resource::kImage && isTexImage(tx.kind))) {
                 res.textureDim = tx.dim;
                 res.textureArray = tx.isArray;
                 res.element = tx.element;
@@ -2527,6 +2535,29 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
         }
     }
     k.threadgroupBasesUbo = tgBasesUbo;
+    // (GPU-55 G2.6) Bindless / runtime-indexed texture arrays
+    k.bindlessTex = v->bindless_tex ? 1 : 0;
+    k.bindlessSamp = v->bindless_samp ? 1 : 0;
+    k.numBindlessArrays = uint8_t(std::min<unsigned>(t.info.num_bindless_arrays, kMaxBindlessSets));
+    for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
+        k.bindlessArrays[i] = KernelBindlessArray{};
+        if (i >= k.numBindlessArrays) continue;
+        const air_bindless_array& src = t.info.bindless_arrays[i];
+        KernelBindlessArray& dst = k.bindlessArrays[i];
+        dst.descSet = src.desc_set;
+        dst.baseSlot = src.base_slot;
+        uint8_t dim = kTexDimNone;
+        const char* dimName = nullptr;
+        if (src.dim != 0 && textureDim(glsl_sampler_dim(src.dim), &dim, &dimName)) dst.dim = dim;
+        dst.isArray = src.is_array ? 1 : 0;
+        dst.count = src.count;
+        dst.stride = src.stride;
+        dst.argbufSet = src.argbuf_set;
+        dst.argbufDepth = std::min<uint8_t>(src.argbuf_depth, 4);
+        for (uint8_t d = 0; d < dst.argbufDepth; d++) dst.argbufChain[d] = src.argbuf_chain[d];
+        dst.argbufOffset = src.argbuf_offset;
+        dst.directBase = src.direct_base;
+    }
     // (GPU-18) If NIR emits untyped global pointer stores, conservatively mark all buffers writable.
     if (t.nir != nullptr) {
         nir_foreach_function_impl(impl, t.nir) {
@@ -3008,6 +3039,7 @@ void compactTextures(Translation& t) {
         }
     };
     each([&](nir_builder&, nir_tex_instr* tex, nir_intrinsic_instr* in) {
+        if (tex != nullptr && nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) return;
         if (in != nullptr && !nir_src_is_const(in->src[0])) {
             fixed = false;
             return;
@@ -3041,6 +3073,7 @@ void compactTextures(Translation& t) {
     nir->info.num_images = nir->info.num_textures = 0;
     each([&](nir_builder& b, nir_tex_instr* tex, nir_intrinsic_instr* in) {
         if (tex != nullptr) {
+            if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) return;
             tex->texture_index = slotOf[tex->texture_index];
             BITSET_SET(nir->info.textures_used, tex->texture_index);
             nir->info.num_textures = MAX2(nir->info.num_textures, tex->texture_index + 1);
@@ -3768,6 +3801,7 @@ bool kernelWithinLimits(const CompiledKernel& c) {
     const Kernel& k = c.kernel;
     const uint64_t bytes = 4ull * c.words.size();
     return k.numUboRanges <= kMaxUboRanges && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs &&
+           k.numBindlessArrays <= kMaxBindlessSets &&
            128ull * k.instrlen <= bytes && k.constantDataOffset % 4 == 0 &&
            uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
@@ -4716,6 +4750,7 @@ bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, st
     for (const Resource& r : resources) any = any || r.argbufSet != ~0u;
     if (!any) return true;
     const std::vector<Binding> sets = b->buffers;
+    b->argbufSets = sets;
     for (const Resource& r : resources) {
         if (r.argbufSet == ~0u) continue;
         // a member names nothing until its word does: the slot is emptied first, so that a set bound at the same index

@@ -678,6 +678,32 @@ hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t le
     return r;
 }
 
+hakios_metal_buffer* hakios_metal_buffer_new_in_heap(hakios_metal_buffer* heap, uint64_t offset, uint64_t length) {
+    if (heap == nullptr) {
+        failed("null heap buffer");
+        return nullptr;
+    }
+    markBufExposed(heap);
+    auto hl = liveBuf(heap);
+    if (hl == nullptr) {
+        failed("null or unmaterialized heap buffer");
+        return nullptr;
+    }
+    std::string why;
+    auto b = aliasBuffer(std::move(hl), offset, length, &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new hakios_metal_buffer;
+    r->dev = heap->dev;
+    r->length = b->length();
+    r->bufCache = false;
+    r->canPurge = false;
+    r->buffer = std::move(b);
+    return r;
+}
+
 hakios_metal_buffer* hakios_metal_buffer_new_iosurface(hakios_metal_device* d, uint32_t surface_id) {
     if (d == nullptr || d->gpu == nullptr || surface_id == 0) {
         failed("invalid device or IOSurface ID 0");
@@ -1103,14 +1129,17 @@ hakios_metal_texture* hakios_metal_texture_new_buffer(hakios_metal_buffer* b, un
     return r;
 }
 
-hakios_metal_texture* hakios_metal_texture_new_in_heap(hakios_metal_buffer* heap, uint64_t offset, unsigned type, unsigned pixelFormat, unsigned width,
-                                                       unsigned height, unsigned layers, unsigned usage, uint64_t* bytes) {
+hakios_metal_texture* hakios_metal_texture_new_in_heap_full(hakios_metal_buffer* heap, uint64_t offset, unsigned type, unsigned pixelFormat,
+                                                            unsigned width, unsigned height, unsigned depth, unsigned levels, unsigned samples,
+                                                            unsigned usage, uint64_t* bytes) {
     TextureDesc desc;
     desc.type = TextureType(type);
     desc.format = PixelFormat(pixelFormat);
     desc.width = width;
     desc.height = height;
-    desc.depth = layers;
+    desc.depth = depth;
+    desc.mipLevels = levels;
+    desc.samples = samples;
     desc.usage = usage;
     std::string why;
     uint64_t took = 0;
@@ -1129,6 +1158,11 @@ hakios_metal_texture* hakios_metal_texture_new_in_heap(hakios_metal_buffer* heap
     auto* r = new hakios_metal_texture;   // (no dev, no canPurge: the memory is the heap's)
     r->texture = std::move(t);
     return r;
+}
+
+hakios_metal_texture* hakios_metal_texture_new_in_heap(hakios_metal_buffer* heap, uint64_t offset, unsigned type, unsigned pixelFormat, unsigned width,
+                                                       unsigned height, unsigned layers, unsigned usage, uint64_t* bytes) {
+    return hakios_metal_texture_new_in_heap_full(heap, offset, type, pixelFormat, width, height, layers, 1, 1, usage, bytes);
 }
 
 hakios_metal_texture* hakios_metal_texture_new_view(hakios_metal_texture* t, unsigned pixelFormat, unsigned type, unsigned baseLevel, unsigned levels,
@@ -1268,7 +1302,7 @@ hakios_metal_texture* hakios_metal_texture_new_memoryless(hakios_metal_device* d
 
 uint64_t hakios_metal_texture_allocated_bytes(hakios_metal_texture* t) {
     if (t->purge != nullptr) return t->purge->materialized.load(std::memory_order_acquire) ? t->allocBytes : (t->purge->memoryless ? 0ull : t->allocBytes);
-    return t->texture->buffer()->length();
+    return t->texture->byteSize();
 }
 
 unsigned hakios_metal_texture_iosurface(hakios_metal_texture* t) { return t->purge != nullptr ? 0u : t->texture->surface(); }

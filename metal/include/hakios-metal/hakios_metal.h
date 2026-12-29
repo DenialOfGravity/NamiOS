@@ -164,6 +164,8 @@ void hakios_metal_ycbcr_convert(const void *luma, uint64_t luma_row_bytes, const
 void hakios_metal_set_notice(void (*fn)(const char *text));
 
 hakios_metal_buffer *hakios_metal_buffer_new(hakios_metal_device *device, uint64_t length);
+/* (GPU-55 G2.5) Sub-allocated buffer aliasing [offset, offset + length) of a parent heap buffer (64 B aligned). */
+hakios_metal_buffer *hakios_metal_buffer_new_in_heap(hakios_metal_buffer *heap, uint64_t offset, uint64_t length);
 /* (GPU-53) zero-copy IOSurface-backed MTLBuffer via kernel BoImport (surfaceBuffer) */
 hakios_metal_buffer *hakios_metal_buffer_new_iosurface(hakios_metal_device *device, uint32_t surface_id);
 /* (GPU-25) zero-copy SMMU-mapped user memory buffer (flags bit 0 = read-only). on_free(ctx) runs only after GPU BoFree. */
@@ -305,9 +307,12 @@ hakios_metal_texture *hakios_metal_texture_new_buffer(hakios_metal_buffer *buffe
     unsigned width, unsigned height, unsigned usage, uint64_t offset, uint64_t bytes_per_row);
 /* (USR-12) a texture laid out as hakios_metal_texture_new_layers lays it, from OFFSET (a multiple of 4096) of HEAP's bytes;
  * *BYTES what it takes there. Others may lie over the same bytes (MTLHeap aliasing): the GPU runs work in commit order and
- * one dispatch at a time. One level of an uncompressed colour format, not a render target; NULL with the reason. */
+ * one dispatch at a time. NULL with the reason. */
 hakios_metal_texture *hakios_metal_texture_new_in_heap(hakios_metal_buffer *heap, uint64_t offset, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned layers, unsigned usage, uint64_t *bytes);
+/* (GPU-55 G2.5) Full-featured heap texture placement supporting mipLevels, samples, render targets, depth/stencil, and 3D/cube/arrays. */
+hakios_metal_texture *hakios_metal_texture_new_in_heap_full(hakios_metal_buffer *heap, uint64_t offset, unsigned type, unsigned pixel_format,
+    unsigned width, unsigned height, unsigned depth, unsigned levels, unsigned samples, unsigned usage, uint64_t *bytes);
 /* -newTextureViewWithPixelFormat:textureType:levels:slices:: a texture over TEXTURE's memory, of PIXEL_FORMAT and TYPE,
  * TEXTURE's levels BASE_LEVEL .. + LEVELS - 1 and slices BASE_SLICE .. + SLICES - 1 (texture.hpp: Texture::view says
  * which are served). Freed on its own; the memory lives while either does. NULL with the reason. */

@@ -303,6 +303,13 @@ struct TextureLevel {
     uint32_t width, height;
 };
 TextureLevel textureLevel(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels, uint32_t level);
+// (GPU-55 G2.6) Level L of a linear 3D mipmapped texture matching Mesa fdl6_layout (fd6_layout.c:250-290).
+struct TextureLevel3d {
+    uint64_t offset, pitch, sliceBytes;
+    uint32_t width, height, depth;
+};
+TextureLevel3d textureLevel3d(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t depth, uint32_t levels, uint32_t level);
+uint64_t textureBytes3d(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t depth, uint32_t levels);
 // a depth texture's mip level: each level its own tiled layout, one after another (texture.cpp says why)
 TextureLevel depthLevel(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t level);
 
@@ -425,6 +432,8 @@ public:
     bool allowRenderTarget(std::string* why = nullptr);
     const FormatInfo& info() const { return *info_; }
     uint64_t bytesPerRow() const { return pitch_; }                  // the GPU's pitch
+    // (GPU-55 G2.5) Planned byte footprint of this texture (exact sub-range size when placed in a heap BO).
+    uint64_t byteSize() const { return bytes_ != 0 ? bytes_ : (buffer_ != nullptr ? buffer_->length() : 0); }
     const SurfacePlane& secondPlane() const { return chroma_; }      // two-plane format's second plane (offset in surface buffer, pitch)
     const std::shared_ptr<Buffer>& buffer() const { return buffer_; }
     uint64_t gpuAddress() const { return buffer_->gpuAddress() + offset_; }
@@ -475,6 +484,9 @@ public:
     // 4096-aligned); an array's or cube's layer, which holds every level of it (fdl6's layer_first: the 2D chain of its
     // levels, 4096-aligned) -- a view keeps its parent's; 0 for any other type
     uint64_t sliceBytes() const;
+    // (GPU-55 G2.6) Per-level slice pitch and depth (shrinks per mip level for 3D mipmaps; constant for arrays/cubes).
+    uint64_t sliceBytes(uint32_t level) const;
+    uint32_t levelDepth(uint32_t level) const;
 
     // the descriptor a sam/isaml reads this texture through: TYPE 2D, PITCHALIGN log2(cpp), MIPLVLS 0, SAMPLES one,
     // DEPTH 1, ARRAY_PITCH the layer's bytes, the format's swap and swizzle (fd6_view.c:232-250)
@@ -737,6 +749,7 @@ private:
     mutable std::mutex sampledDescLock_;                  // (GPU-49 B23) guards sampledDesc_ init & swizzle invalidation
     mutable std::atomic<bool> sampledDescReady_{false};   // (GPU-34) cached sampledDescriptor()
     mutable a6xx::TexConst sampledDesc_{};
+    uint64_t bytes_ = 0;
     uint64_t ubwcOffset_ = 0;
     uint32_t ubwcPitch_ = 0, ubwcLayerSize_ = 0, ubwcLogW_ = 0, ubwcLogH_ = 0;
     void takeUbwc(const Texture& p) {

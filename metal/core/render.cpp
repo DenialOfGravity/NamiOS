@@ -348,11 +348,11 @@ bool envSwitch(const char* name, const char* offValue) {
     const char* e = getenv(name);
     return e == nullptr || strcmp(e, offValue) != 0;
 }
-// the GPU address range of a texture's memory (its buffer's, so two textures over one surface or one buffer meet)
+// the GPU address range of a texture's memory (exact heap sub-range when placed in a heap, or full buffer)
 bool memoryOf(const Texture* t, uint64_t* lo, uint64_t* hi) {
     if (t == nullptr || t->buffer() == nullptr) return false;
-    *lo = t->buffer()->gpuAddress();
-    *hi = *lo + std::max<uint64_t>(t->buffer()->length(), 1);
+    *lo = t->gpuAddress();
+    *hi = *lo + std::max<uint64_t>(t->byteSize(), 1);
     // (ws-hm-int6) a compressed texture's flag buffer is memory the RB writes and the TP / 2D engine read with its
     // blocks: inside its buffer in both layouts made here (fdl6's, flags first; the kernel's surface metadata, checked
     // against its size by wrapUbwcSurface), and taken in explicitly so the range is data + flags whatever the layout
@@ -669,8 +669,8 @@ bool CommandBuffer::xrRedirectCompute(const Kernel& k, const Bindings& given, Bi
     for (size_t i = 0; i < given.textures.size(); i++) {
         const Texture* t = given.textures[i];
         if (t == nullptr || t->info().xr == 0) continue;
-        const bool isImgWrite = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write != 0;
-        const bool isImgRead = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].read != 0;
+        const bool isImgWrite = i < kMaxTextureSlots && isTexImage(k.textures[i].kind) && k.textures[i].write != 0;
+        const bool isImgRead = i < kMaxTextureSlots && isTexImage(k.textures[i].kind) && k.textures[i].read != 0;
         const Texture* sub = nullptr;
         if (isImgWrite) {
             std::shared_ptr<const Texture> srcRef;
@@ -893,7 +893,7 @@ uint32_t deadFillRole(const Program& program, const RenderPass& pass, const Draw
     if ((program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2))) return 0;
     for (const Stage* s : {&program.vs, &program.fs}) {
         for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
-            if (s->k.textures[i].kind == kTexImage) return 0;
+            if (isTexImage(s->k.textures[i].kind)) return 0;
         }
     }
     uint32_t role = 1;
@@ -1424,7 +1424,7 @@ bool writesElsewhere(const Program& program, const Draw& d) {
     if ((program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2))) return true;
     for (const Stage* s : {&program.vs, &program.fs}) {
         for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
-            if (s->k.textures[i].kind == kTexImage) return true;
+            if (isTexImage(s->k.textures[i].kind)) return true;
         }
     }
     if (program.rasterDiscard || program.vs.clipMask != 0 || d.fillMode != 0 || d.depthClamp || program.vs.writesLayer || program.vs.writesViewport) return true;   // (GPU-44: covers other pixels than its triangles', or none)
@@ -1911,7 +1911,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
                                              {&program.fs.k, &fsBindings, &fsWithNull, &fsb}}) {
         for (uint32_t i = 0; i < kMaxTextureSlots && i < k->numTextureSlots; i++) {
             const KernelTexture& kt = k->textures[i];
-            if (kt.kind != kTexSampled || kt.fbTarget != 0) continue;
+            if (!isTexSampled(kt.kind) || kt.fbTarget != 0) continue;
             if (kt.lutBuffer != 0) {
                 const uint32_t bi = kt.lutBuffer - 1u;
                 const bool bufUnbound = render::zeroUnboundOn() && (bi >= given->buffers.size() || given->buffers[bi].buffer == nullptr);
@@ -1960,6 +1960,18 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         to->privateMemory = pm;
         use(*scratch, true);
         keepAlive(scratch);   // (redfin hm-int4) the queue may let an outgrown or idle one go (CommandQueue::trim)
+    }
+    // (GPU-55 G2.6) Build bindless descriptor sets for any runtime-indexed texture arrays in VS or FS.
+    for (const auto& [k, from, to] : {std::tuple<const Kernel*, const Bindings**, Bindings*>{&program.vs.k, &vsb, &vsWithNull},
+                                      {&program.fs.k, &fsb, &fsWithNull}}) {
+        if (k->numBindlessArrays == 0) continue;
+        if (*from != to) {
+            *to = **from;
+            *from = to;
+        }
+        if (!prepareBindless(*k, to, &why)) {
+            return refuseWork("bindless texture array: " + why);
+        }
     }
     // the two programs' words, once per command buffer, and the draw's table, in pieces (command.hpp: Piece): a piece is
     // 256-byte aligned, so SP_xS_OBJ_START is 128-byte aligned as the ST6_SHADER preload wants it (tu_shader.cc:1313-1316)
@@ -2261,7 +2273,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         if (!joins) {
             auto other = [&](const Texture* t, bool depth) {
                 if (!memoryOf(t, &lo, &hi)) return;
-                for (const Range& r : dirty_) full = full || (r.depth != depth && lo < r.hi && r.lo < hi);
+                // (GPU-55 G2.5) Flush CCU when an attachment aliases memory dirtied by the other CCU OR by a different
+                // resource (e.g. another aliased RT texture with different format/pitch, or a buffer/compute write).
+                for (const Range& r : dirty_) {
+                    if (lo < r.hi && r.lo < hi && (r.depth != depth || r.target != t)) full = true;
+                }
             };
             other(pass.color0, false);
             for (const ColorAttachment& a : pass.more) other(a.texture, false);
@@ -3094,7 +3110,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         for (size_t i = 0; i < b->textures.size(); i++) {
             const Texture* t = b->textures[i];
             if (t != nullptr) {
-                const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
+                const bool writes = i < kMaxTextureSlots && isTexImage(k->textures[i].kind) && k->textures[i].write;
                 use(*t->buffer(), writes);
                 keepOnce(t->buffer());
                 if (writes) {
@@ -3374,7 +3390,7 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
                             d.w == dst.level(dstLevel).width && d.h == dst.level(dstLevel).height &&
                             (!src.info().stencil || (src.levels() == 1 && dst.levels() == 1 && s.slice == 0 && d.slice == 0));
     if (depthLevel) {
-        const uint64_t from = src.levelAddress(srcLevel) + uint64_t(s.slice) * src.sliceBytes(), to = dst.levelAddress(dstLevel) + uint64_t(d.slice) * dst.sliceBytes();
+        const uint64_t from = src.levelAddress(srcLevel) + uint64_t(s.slice) * src.sliceBytes(srcLevel), to = dst.levelAddress(dstLevel) + uint64_t(d.slice) * dst.sliceBytes(dstLevel);
         render::encodeBytes(added, from, to, src.depthLevelBytes(srcLevel), table.gpuAddress(), table.contents(), options);
         if (src.info().stencil) {
             Piece second;
@@ -5142,13 +5158,13 @@ void CommandBuffer::closePass(bool lazy) {
         if ((profile_ || tuning_) && !profiled_.empty()) stream_.waitForIdle();
         uint64_t lo, hi;
         for (const Texture* t : {open_->pass.color0}) {
-            if (memoryOf(t, &lo, &hi)) dirty_.push_back(Range{lo, hi, false});
+            if (memoryOf(t, &lo, &hi)) dirty_.push_back(Range{lo, hi, false, t});
         }
         for (const ColorAttachment& a : open_->pass.more) {
-            if (memoryOf(a.texture, &lo, &hi)) dirty_.push_back(Range{lo, hi, false});
+            if (memoryOf(a.texture, &lo, &hi)) dirty_.push_back(Range{lo, hi, false, a.texture});
         }
         for (const Texture* t : {open_->pass.depth, open_->pass.stencil}) {
-            if (memoryOf(t, &lo, &hi)) dirty_.push_back(Range{lo, hi, true});
+            if (memoryOf(t, &lo, &hi)) dirty_.push_back(Range{lo, hi, true, t});
         }
         dirtyOptions_ = open_->options;
         counts_.tailsSkipped++;

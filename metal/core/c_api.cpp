@@ -1052,7 +1052,7 @@ static bool prepareYcbcrBindings(const Kernel& k, Bindings* b, CommandBuffer* cb
     bool any = false;
     for (size_t i = 0; i < limit; i++) {
         const Texture* t = b->textures[i];
-        if (t != nullptr && t->ycbcrLowerMode() != kYcbcrNone && k.textures[i].kind == kTexSampled) {
+        if (t != nullptr && t->ycbcrLowerMode() != kYcbcrNone && isTexSampled(k.textures[i].kind)) {
             any = true;
             break;
         }
@@ -1066,7 +1066,7 @@ static bool prepareYcbcrBindings(const Kernel& k, Bindings* b, CommandBuffer* cb
     bool anyP010 = false;
     for (size_t i = 0; i < limit; i++) {
         const Texture* t = b->textures[i];
-        if (t == nullptr || t->ycbcrLowerMode() == kYcbcrNone || k.textures[i].kind != kTexSampled) continue;
+        if (t == nullptr || t->ycbcrLowerMode() == kYcbcrNone || !isTexSampled(k.textures[i].kind)) continue;
         YcbcrSlot& s = yc.slots[i];
         s.mode = t->ycbcrLowerMode();
         s.matrix = t->ycbcr().matrix;
@@ -2005,6 +2005,8 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
             b.samplers.clear();
             b.privateMemory = PrivateMemory{};
             b.nullMask = 0;
+            b.argbufSets.clear();
+            for (auto& bs : b.bindlessSets) bs = Bindings::BindlessSet{};
         }
         b.buffers.resize(count);
         for (unsigned i = 0; i < count; i++) {

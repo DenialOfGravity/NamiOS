@@ -44,6 +44,19 @@ constexpr uint32_t kUserMemoryReadOnly = 1u;   // GPU-25: read-only caller pages
 struct UserMemory { uint64_t address, size; uint32_t handle, flags; };
 static_assert(sizeof(UserMemory) == 24, "hakios.gpu.cpp struct hakios_user_memory");
 
+// (GPU-54 G4.2) Kernel-side purgeable BO state request via Transport::call() -> NativeAdrenoMethodBoPurgeable.
+// Returns ENOSYS when talking to an older kernel that does not advertise NativeAdrenoParamsBoPurgeable.
+constexpr uint32_t kBoPurgeable = 0x7a;
+constexpr uint32_t kBoPurgeableKeepCurrent = 0u;
+constexpr uint32_t kBoPurgeableNonVolatile = 1u;
+constexpr uint32_t kBoPurgeableVolatile    = 2u;
+constexpr uint32_t kBoPurgeableEmpty       = 3u;
+struct BoPurgeable {
+    uint32_t handle;   // transport BO handle (Bo::handle())
+    uint32_t state;    // in: KeepCurrent/NonVolatile/Volatile; out: NonVolatile/Volatile/Empty
+};
+static_assert(sizeof(BoPurgeable) == 8, "BoPurgeable transport request layout");
+
 // Fixed SM7250 / Adreno 620 top OPP programmed by redfin's kernel HFI (275/400/500/625 MHz) for GET_PARAM MAX_FREQ.
 // NativeAdreno ABI v1 exposes no max-frequency query, so this cap is compile-time fixed for Pixel 5.
 constexpr uint64_t kMaxFrequencyHz = 625000000;

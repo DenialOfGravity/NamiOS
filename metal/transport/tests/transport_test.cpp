@@ -1452,3 +1452,219 @@ TEST(transport_gpu54_shared_event_backward_compat) {
     memcpy(&got, dst->cpu(), 4);
     CHECK_EQ(got, 0x12345678u);
 }
+
+// GPU-54 G4.2: NativeAdrenoMethodBoPurgeable full lifecycle (NonVolatile -> Volatile -> NonVolatile,
+// refusing reclaim while in-flight on GPU, reclaiming once idle -> Empty, safe Empty query/map/submit/free).
+TEST(transport_gpu54_bo_purgeable_reclaim_lifecycle) {
+    Rig r;
+    int e = 0;
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    auto bo = r.gpu->newBo(16384, 0, &e);
+    CHECK(ib != nullptr && bo != nullptr);
+    if (ib == nullptr || bo == nullptr) return;
+
+    // 1. Fresh BO starts NonVolatile.
+    nativeadreno::BoPurgeable req{bo->handle(), nativeadreno::kBoPurgeableKeepCurrent};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableNonVolatile);
+
+    // 2. NonVolatile -> Volatile -> NonVolatile before any reclaim keeps contents intact and usable.
+    req = {bo->handle(), nativeadreno::kBoPurgeableVolatile};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableVolatile);
+    req = {bo->handle(), nativeadreno::kBoPurgeableNonVolatile};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableNonVolatile);
+    void* mapped = r.gpu->transport().map(bo->handle(), bo->size());
+    CHECK(mapped != nullptr);
+
+    // 3. Submit GPU work while paused, mark BO Volatile -> reclaim MUST refuse while GPU fence is in flight!
+    r.fake->pause();
+    uint32_t fence = 0;
+    CHECK_EQ(run(r, *ib, memWrite(bo->gpuAddress(), {0x54420001u}), {{bo.get(), true}}, &fence), 0);
+    req = {bo->handle(), nativeadreno::kBoPurgeableVolatile};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableVolatile);
+
+    const auto cBefore = fakena::counts();
+    CHECK_EQ(fakena::reclaimIdleBos(), 0u);
+    CHECK(fakena::counts().reclaimSkippedBusy >= cBefore.reclaimSkippedBusy + 1u);
+    req = {bo->handle(), nativeadreno::kBoPurgeableKeepCurrent};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableVolatile);
+
+    // 4. Resume GPU and wait for fence -> reclaim now unmaps, frees pages, and transitions BO to Empty!
+    r.fake->resume();
+    CHECK_EQ(r.gpu->wait(0, fence, 1000000000LL), 0);
+    CHECK_EQ(fakena::reclaimIdleBos(), 1u);
+    CHECK_EQ(fakena::counts().reclaimedBos, cBefore.reclaimedBos + 1u);
+    CHECK_EQ(fakena::counts().reclaimedBytes, cBefore.reclaimedBytes + bo->size());
+
+    // 5. Querying KeepCurrent or requesting NonVolatile on an Empty BO returns Empty.
+    req = {bo->handle(), nativeadreno::kBoPurgeableKeepCurrent};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableEmpty);
+    req = {bo->handle(), nativeadreno::kBoPurgeableNonVolatile};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableEmpty);
+
+    // 6. Attempting to CPU-map or submit an Empty BO fails cleanly with zero FakeGpu faults.
+    CHECK(r.gpu->transport().map(bo->handle(), bo->size()) == nullptr);
+    uint32_t badFence = 0;
+    CHECK_EQ(r.gpu->submit(0, *bo, 0, 4, {}, &badFence), EAGAIN);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+
+    // 7. BoFree on an Empty BO frees cleanly and recycles its VA range.
+    const uint64_t oldIova = bo->gpuAddress();
+    const uint32_t freesBefore = fakena::counts().frees;
+    bo.reset();
+    CHECK_EQ(fakena::counts().frees, freesBefore + 1u);
+    auto reused = r.gpu->newBo(16384, 0, &e);
+    CHECK(reused != nullptr && reused->gpuAddress() == oldIova);
+}
+
+// GPU-54 G4.2: in-flight fence protection checks ALL 4 hardware rings (e.g. Ring 3 background work
+// prevents reclaim even when Rings 0..2 are idle).
+TEST(transport_gpu54_bo_purgeable_all_four_rings_inflight_guard) {
+    fakena::setFenceRingTagging(true);
+    struct Restore { ~Restore() { fakena::setFenceRingTagging(false); } } restore;
+    Rig r;
+    int e = 0;
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    auto bo = r.gpu->newBo(8192, 0, &e);
+    CHECK(ib != nullptr && bo != nullptr);
+    if (ib == nullptr || bo == nullptr) return;
+
+    uint32_t qBg = 0;
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityLow, &qBg), 0);
+
+    r.fake->pause();
+    auto w = memWrite(bo->gpuAddress(), {0x54330001u});
+    memcpy(ib->cpu(), w.data(), 4 * w.size());
+    uint32_t f3 = 0;
+    CHECK_EQ(r.gpu->submit(qBg, *ib, 0, uint32_t(w.size()), {{bo.get(), true}}, &f3), 0);
+    CHECK_EQ((f3 >> NativeAdrenoFenceRingShift) & 3u, 3u);
+
+    nativeadreno::BoPurgeable req{bo->handle(), nativeadreno::kBoPurgeableVolatile};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableVolatile);
+
+    // Still busy on Ring 3 -> reclaim must refuse.
+    CHECK_EQ(fakena::reclaimIdleBos(), 0u);
+
+    r.fake->resume();
+    CHECK_EQ(r.gpu->wait(qBg, f3, 1000000000LL), 0);
+    CHECK_EQ(fakena::reclaimIdleBos(), 1u);
+
+    req = {bo->handle(), nativeadreno::kBoPurgeableKeepCurrent};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), 0);
+    CHECK_EQ(req.state, nativeadreno::kBoPurgeableEmpty);
+
+    r.gpu->closeQueue(qBg);
+    bo.reset();
+}
+
+// GPU-54 G4.2: backward compatibility when NativeAdrenoParamsBoPurgeable is unset, plus input validation.
+TEST(transport_gpu54_bo_purgeable_backward_compat_and_validation) {
+    // 1. Old kernel without NativeAdrenoParamsBoPurgeable -> ENOSYS, normal ops unaffected.
+    {
+        fakena::setBoPurgeableAbi(false);
+        struct Restore { ~Restore() { fakena::setBoPurgeableAbi(true); } } restore;
+        Rig r;
+        int e = 0;
+        auto bo = r.gpu->newBo(4096, 0, &e);
+        auto ib = r.gpu->newBo(4096, 0, &e);
+        CHECK(bo != nullptr && ib != nullptr);
+        if (bo == nullptr || ib == nullptr) return;
+        nativeadreno::BoPurgeable req{bo->handle(), nativeadreno::kBoPurgeableVolatile};
+        CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &req, sizeof(req)), ENOSYS);
+        uint32_t fence = 0;
+        CHECK_EQ(run(r, *ib, memWrite(bo->gpuAddress(), {0x99u}), {{bo.get(), true}}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(0, fence, 1000000000LL), 0);
+        CHECK_EQ(static_cast<uint32_t*>(bo->cpu())[0], 0x99u);
+    }
+
+    // 2. Invalid input state (Empty as input) and imported IOSurface BO both rejected with EINVAL.
+    {
+        Rig r;
+        int e = 0;
+        auto bo = r.gpu->newBo(4096, 0, &e);
+        fakena::addSurface(542, 64, 16, 256, 0x42475241);
+        SurfaceInfo info;
+        auto surf = r.gpu->surfaceBo(542, &info, &e);
+        CHECK(bo != nullptr && surf != nullptr);
+        if (bo == nullptr || surf == nullptr) return;
+        nativeadreno::BoPurgeable badState{bo->handle(), nativeadreno::kBoPurgeableEmpty};
+        CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &badState, sizeof(badState)), EINVAL);
+        nativeadreno::BoPurgeable onImport{surf->handle(), nativeadreno::kBoPurgeableVolatile};
+        CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &onImport, sizeof(onImport)), EINVAL);
+        nativeadreno::BoPurgeable badHandle{99999u, nativeadreno::kBoPurgeableKeepCurrent};
+        CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &badHandle, sizeof(badHandle)), ENOENT);
+        surf.reset();
+    }
+}
+
+// GPU-54 G4.3: per-PID non-Ring-0 hang throttling returns EPERM (kIOReturnNotPermitted), never throttles
+// Ring 0 (compositor), and recovers cleanly once unthrottled / window expires.
+TEST(transport_gpu54_per_pid_hang_throttling_and_ring0_isolation) {
+    fakena::setFenceRingTagging(true);
+    struct Restore { ~Restore() { fakena::setFenceRingTagging(false); } } restore;
+    Rig r;
+    int e = 0;
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    auto dst = r.gpu->newBo(4096, 0, &e);
+    CHECK(ib != nullptr && dst != nullptr);
+    if (ib == nullptr || dst == nullptr) return;
+    auto w = memWrite(dst->gpuAddress(), {0x54430001u});
+    memcpy(ib->cpu(), w.data(), 4 * w.size());
+
+    uint32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityCompositor, &q0), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityHigh, &q1), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityNormal, &q2), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityLow, &q3), 0);
+
+    fakena::setHangLimit(3);
+
+    // 1. Ring 0 hangs NEVER trigger throttling even above hang_limit.
+    for (int i = 0; i < 5; i++) fakena::recordSimulatedHang(0);
+    uint32_t fence = 0;
+    CHECK_EQ(r.gpu->submit(q2, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(q2, fence, 1000000000LL), 0);
+
+    // 2. Two non-Ring-0 hangs (below limit 3): Ring 2 submit still succeeds.
+    fakena::recordSimulatedHang(2);
+    fakena::recordSimulatedHang(3);
+    CHECK_EQ(r.gpu->submit(q2, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(q2, fence, 1000000000LL), 0);
+
+    // 3. Third non-Ring-0 hang hits limit 3 -> Ring 1/2/3 submits refused with EPERM!
+    fakena::recordSimulatedHang(2);
+    const auto cBefore = fakena::counts();
+    CHECK_EQ(r.gpu->submit(q1, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), EPERM);
+    CHECK_EQ(r.gpu->submit(q2, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), EPERM);
+    CHECK_EQ(r.gpu->submit(q3, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), EPERM);
+    CHECK_EQ(fakena::counts().throttledSubmits, cBefore.throttledSubmits + 3u);
+    CHECK_EQ(fakena::counts().submits, cBefore.submits);
+
+    // 4. Ring 0 (compositor) submit STILL SUCCEEDS even while the client is throttled!
+    auto w0 = memWrite(dst->gpuAddress() + 4, {0x54430000u});
+    memcpy(ib->cpu(), w0.data(), 4 * w0.size());
+    CHECK_EQ(r.gpu->submit(q0, *ib, 0, uint32_t(w0.size()), {{dst.get(), true}}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(q0, fence, 1000000000LL), 0);
+    CHECK_EQ((fence >> NativeAdrenoFenceRingShift) & 3u, 0u);
+    CHECK_EQ(static_cast<uint32_t*>(dst->cpu())[1], 0x54430000u);
+
+    // 5. After hang window expires / state resets, non-Ring-0 submits recover cleanly!
+    fakena::resetHangState();
+    auto wOk = memWrite(dst->gpuAddress() + 8, {0x54430002u});
+    memcpy(ib->cpu(), wOk.data(), 4 * wOk.size());
+    CHECK_EQ(r.gpu->submit(q2, *ib, 0, uint32_t(wOk.size()), {{dst.get(), true}}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(q2, fence, 1000000000LL), 0);
+    CHECK_EQ(static_cast<uint32_t*>(dst->cpu())[2], 0x54430002u);
+
+    r.gpu->closeQueue(q0);
+    r.gpu->closeQueue(q1);
+    r.gpu->closeQueue(q2);
+    r.gpu->closeQueue(q3);
+}

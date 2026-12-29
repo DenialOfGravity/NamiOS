@@ -34,6 +34,12 @@ struct Counts {
     uint32_t eventWaits = 0;               // (GPU-54 G1.4) shared event waits executed
     uint32_t eventSignals = 0;             // (GPU-54 G1.4) shared event signals fired on fence completion
     uint32_t eventWaitTimeouts = 0;        // (GPU-54 G1.4) shared event waits that timed out
+    uint32_t purgeableCalls = 0;           // (GPU-54 G4.2) NativeAdrenoMethodBoPurgeable calls
+    uint32_t reclaimedBos = 0;             // (GPU-54 G4.2) Volatile BOs reclaimed to Empty
+    uint64_t reclaimedBytes = 0;           // (GPU-54 G4.2) bytes reclaimed back to pool
+    uint32_t reclaimSkippedBusy = 0;       // (GPU-54 G4.2) Volatile BOs skipped due to in-flight GPU fence
+    uint32_t reclaimSkippedMapped = 0;     // (GPU-54 G4.2) Volatile BOs skipped due to active CPU mapping
+    uint32_t throttledSubmits = 0;         // (GPU-54 G4.3) non-Ring-0 submits refused with kIOReturnNotPermitted
 };
 
 // Install a service (IOAcceleratorES) over FAKE: the next IOServiceOpen connects to it (several may live at once, one
@@ -72,6 +78,14 @@ void setFenceRingTagging(bool on);
 void setRingSeq(uint32_t ring, uint32_t seq);
 // (GPU-54 G1.4) Toggle NativeAdrenoParamsSharedEvent (default true; false simulates older kernel)
 void setSharedEventAbi(bool on);
+// (GPU-54 G4.2) Toggle NativeAdrenoParamsBoPurgeable (default true; false simulates older kernel)
+void setBoPurgeableAbi(bool on);
+// (GPU-54 G4.2) Run a kernel-side idle Volatile BO reclaim sweep; returns number of BOs transitioned to Empty.
+uint32_t reclaimIdleBos();
+// (GPU-54 G4.3) Configure per-PID hang throttle limit (0 = tracking only), inject hangs on a ring, or reset.
+void setHangLimit(uint32_t limit);
+void recordSimulatedHang(uint32_t ring);
+void resetHangState();
 // (GPU-54 G1.4) Cross-client shared event registry (simulates kernel NamiSharedEvent Mach ports)
 uint32_t createSharedEvent(uint64_t initialValue = 0);
 void destroySharedEvents();

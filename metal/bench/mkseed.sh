@@ -27,8 +27,13 @@ case $MODE in
 compile)
 	# (hm-int5) the key the stages were made under, beside SEED.tgz as SEED.key (hm-install.sh says it)
 	# (GPU-08) host hm-seed is built without HAKIOS_METAL_NATIVE_ADRENO, so pass HM_SCRATCH_FOLD=1 to match phone codegenFlags
-	HM_SCRATCH_FOLD="${HM_SCRATCH_FOLD:-1}" "$HERE/hm-seed" build "$CACHE" "$SEED" --chip 0x06020000 > "$SEED.log" 2>&1 || { cat "$SEED.log"; exit 1; }
+	# Note: hm-seed returns 1 if compute-kernel .src manifests are skipped ("is a kernel: use compileAir"); accept when stages > 0 & 0 unreadable
+	rc=0
+	HM_SCRATCH_FOLD="${HM_SCRATCH_FOLD:-1}" "$HERE/hm-seed" build "$CACHE" "$SEED" --chip 0x06020000 > "$SEED.log" 2>&1 || rc=$?
 	cat "$SEED.log"
+	if [ "$rc" != 0 ] && ! grep -qE 'key "[^"]+": [0-9]+ manifests, [1-9][0-9]* stages made.* 0 unreadable' "$SEED.log"; then
+		exit "$rc"
+	fi
 	sed -n 's/.*key "\([^"]*\)".*/\1/p' "$SEED.log" | head -1 > "$(dirname "$SEED")/$(basename "$SEED").key"
 	;;	# (GPU-43) hm-seed files the masks itself: one copied from CACHE/mask is named by the phone's old key, never found
 harvest)

@@ -60,9 +60,9 @@
 #   exp-status                 the running/last experiment: alive?, the last lines of its log, its A/B table when done
 #   exp-stop                   stop it after the current step (STOP file; the env is restored); exp-kill: at once
 #   mkimage NAME KDIR [BASE] [CMDLINE_FILE]
-#                              tools/agent/mkimage.py: NAME/redfin-NAME.img = BASE (default r47a) repacked with
-#                              KDIR/kernel.development.sweet(.gz) (shim, ADT/GPU firmware, cmdline, AVB salt from BASE;
-#                              refuses DO-NOT-BOOT / no COMPILER.txt / no "ISA check ok" / NAME existing)
+#                              tools/agent/mkimage.py: NAME/redfin-NAME.img = BASE (default from manifest/booted/flashed)
+#                              repacked with KDIR/kernel.development.nami(.gz) (shim, ADT/GPU firmware, cmdline, AVB salt
+#                              from BASE; refuses DO-NOT-BOOT / no COMPILER.txt / no "ISA check ok" / NAME existing)
 #
 #   cycle NAME SRC [BASE] [CMDLINE_FILE] [settle=S] [-- CHECK]
 #                              background, one request per kernel test: build xnu SRC locally (SRC = branch or full
@@ -78,7 +78,7 @@
 #                              print what cycle-status prints. One call instead of several polls.
 #   cycle-stop                 stop at the next stage boundary (never inside fastboot boot); cycle-kill: at once
 #
-# Phone state (tools/agent/state.py + state/redfin.toml in git):
+# Phone state (tools/agent/state.py + $PF27/lab/state/redfin.toml):
 #   state diff [--json]        the phone vs the manifest: drift report (expected last line "state diff: no drift ...")
 #   state apply [--dry-run] [--retire]   install exactly the drifted files/flags, set sysctls, restart only the named
 #                              processes, re-dump and verify; never reboots or flashes (refused while a cycle runs)

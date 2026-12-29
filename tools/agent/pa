@@ -8,7 +8,7 @@
 #                             PA_MAX_LINES (200) is cut to head + tail and saved in full to logs/pa-out/ (path
 #                             printed). PA_FULL=1 turns it off; PA_CAP=1 forces it on. Pipes and redirects in
 #                             scripts are never cut.
-#   pa ACTION ARGS            any phone-agent action (status, phone, pull, files, poke, klog, boot, cycle-status, mon,
+#   pa27 ACTION ARGS          any phone-agent action (status, phone, pull, files, poke, klog, boot, cycle-status, mon,
 #                             fpsbench, build, mkimage, ...). Screen/boot actions take the shared phone lock
 #                             (/tmp/pa-phone.lock); the rest run in parallel with each other and with the agent.
 #   pa27 q ACTION ARGS          send ACTION through the running agent's queue instead (needs phone-agent.sh running).
@@ -40,17 +40,18 @@
 #   pa27 start ID --resume      take over a task whose session died: its checkpoints, worktree state, phone actions
 #                             (start also makes the worktree ~/wt27/ID on task/ID when it is missing; --no-worktree: not)
 #   pa27 tasks [--all]          every task: state, owner, last activity, uncommitted files; STALE = doing but 2 h quiet
-#   pa27 newtask ID TITLE       a new tasks/ID.md from the template (state todo), committed to main
-#   pa27 checkpoint ID TEXT [--state todo|doing|blocked|paused|done]   a dated line in tasks/ID.md, committed to main;
-#                             at every milestone (and WIP commits on task/ID), so a dead session loses little;
-#                             "merged: task/ID (SHA) ..." --state done runs merge-check first (--owner-approved WHY);
+#   pa27 newtask ID TITLE       a new $PF27/lab/tasks/ID.md from the template (state todo), committed in $PF27/lab
+#   pa27 checkpoint ID TEXT [--state todo|doing|blocked|paused|done]   a dated line in $PF27/lab/tasks/ID.md, committed
+#                             in $PF27/lab; at every milestone (and WIP commits on task/ID), so a dead session loses little;
+#                             "merged: task/ID (SHA) ..." --state done runs merge-check first (--owner-approved WHY) and
+#                             auto-flushes queued learnings to docs/learnings/ on main;
 #                             --state done|paused|blocked needs a learning from ID since its last close-out
 #                             (or --no-new-learnings WHY). Say how things were verified (MAINTAINER.md "Verification levels")
 #   pa27 merge-check ID [--ref REF]   merge rule (1): an image with the task's current xnu/src files booted verified
 #                             (tools/hooks/pre-merge-commit runs it on git merge task/ID into main)
-#   pa27 learn TOPIC TEXT --evidence E [--status observed|inferred|guess]   how something works, for later sessions,
-#                             in docs/learnings/TOPIC.md (main); state/progress text is refused (--not-state WHY);
-#                             --confirm N / --contradict N WHY on someone else's
+#   pa27 learn TOPIC TEXT --evidence E [--status observed|inferred|guess]   how something works, for later sessions:
+#                             queued in $PF27/lab and flushed to docs/learnings/TOPIC.md on merge (or --flush);
+#                             state/progress text is refused (--not-state WHY); --confirm N / --contradict N WHY on existing
 #   pa27 learnings [TOPIC] [--grep RE] [--ios16]   read them before guessing: hints, not facts (flags: confirmed,
 #                             CONTRADICTED, other kernel); includes the iOS 16.7 mirror tagged [iOS 16] (less certain)
 #   pa27 names NAME...|--check [FILE...]|--rewrite FILE...   old names <-> NamiOS names (AGENTS.md "NamiOS names")
@@ -61,8 +62,9 @@
 #                             one-command kext rebuild, sibling seed, worktree-safe mkimage, RAM-boot & verify
 #   pa27 boot NAME [--reboot] [--force]
 #                             RAM-boot NAME from fastboot (--reboot auto-runs to-fastboot with owner-idle guard)
-#   pa27 cleanup ID [--force] [--dry-run]
+#   pa27 cleanup ID [--prune-builds] [--force] [--dry-run]
 #                             safely remove task worktree (~/wt27 or .t3/worktrees), merged branch & kext build dir
+#                             (--prune-builds also prunes superseded builds/xnu/*ID* while protecting booted/flashed kernels)
 #   pa27 selftest [--quick|--full] [--json] [SUBSYSTEM...]
 #                             closed-loop on-device self-test (audio loopback, IMU haptics, camera, video, GPU, kexts)
 #   pa27 ui-state [--json] | pa27 owner-idle [--min-secs 30] | pa27 owner-hold [on|off|status] [--reason TEXT]
@@ -101,7 +103,7 @@
 #                             file:REMOTE (shows in `state diff`). Only inside the manifest's managed roots, never
 #                             firmware. Journaled (source path + sha; --kg NOTE goes into that line). MODE default: LOCAL's mode.
 #   pa27 revert KEY|all         undo temp overrides (file:REMOTE restores REMOTE.st-prev; kern.X / FLAG:VAR back to manifest)
-#   pa27 keep KEY --manifest F  promote a temp override into manifest file F (a worktree's state/redfin.toml; commit it)
+#   pa27 keep KEY [--manifest F]  promote a temp override into manifest file F (default $PF27/lab/state/redfin.toml, auto-committed)
 #                             Permanent changes: edit the manifest, then `pa27 state apply`. All of `state ...` works too.
 #   pa27 get REMOTE LOCAL [gunzip]   = agent `pull` (ssh cat, size check); LOCAL only inside the project folder ($P)
 #                             (relative like scratch-NAME/FILE, or absolute under $P; not /tmp); file-server fallback
@@ -109,9 +111,9 @@
 #                             PA is 0x...; a bare number N = --tail N (the last N lines); a bad argument prints the
 #                             usage on stderr and returns 2
 #                             kernel log ring -> logs/klog.txt; PA default: the last-booted image's KLOG_PA, else the
-#                             collector's. Prints panic/CRASH counts plus the newest lines (default 15, time-sorted)
-#                             or the matches. --last S / --after RE: only the last S s / after the last RE line.
-#                             --digest: repeated lines grouped with counts (= pa27 digest klog)
+#                             collector's. Prints [boot <img/uuid>], panic/CRASH counts (separating ReportCrashService
+#                             spawns), plus the newest lines (default 15, time-sorted) or the matches. --last S / --after RE:
+#                             only the last S s / after the last RE line. --digest: repeated lines grouped (= pa27 digest klog)
 #   pa27 digest klog|FILE [--last S] [--after RE] [--grep RE] [--lines N] [--max N]
 #                             any log in ~30 lines (tools/agent/logdigest.py): lines differing only in numbers grouped
 #                             with counts and time span, important ones (panic/fail/stall/fallback/...) first, newest
@@ -121,11 +123,11 @@
 #   pa27 snap [--json] [--drift] [--short]
 #                             one-call phone snapshot: link, uptime, kern.uuid, temps, thermal, CPU, memory, top
 #                             processes, wakeups, crashes, the sysctls in tools/agent/pa-snap.sysctls, Metal env hash,
-#                             pinned boot values, disk, temp overrides, and the last `state diff` counts (its age and
-#                             whether the kernel changed since). --drift runs a fresh diff first (~45 s).
-#                             Also prints the Metal driver per process: one "FALLBACK: NAME -> SweetMetal2 ..." line
-#                             per process the hakios-metal dispatcher tripped (reason, age), or "metal: all on hm".
+#                             pinned boot values, disk (plus Windows C: /mnt/c low-space warning < 30 GiB), temp overrides,
+#                             and the last `state diff` counts (its age and whether the kernel changed since). --drift runs
+#                             a fresh diff first (~45 s). Reports `metal: all on hm` (NamiMetal is the only driver).
 #                             --short: ~10 lines (kernel, uptime, temp/thermal, link, crashes, metal, overrides, drift)
+#   pa27 cycle [DEPRECATED]     monolithic full-XNU build-boot loop (superseded by pa27 kext-cycle for driver work)
 #   pa27 fallback [DEPRECATED]  retired in SYS-10 (NamiMetal is the only driver; only cleans legacy trip files)
 #   pa27 lock [DEPRECATED]      retired in HK-05 (use automatic resource locks, pa27 run --class, or pa27 lease)
 #   pa27 disp [on|off]          the panel only: report, or force it (kernel 1162 `p disp on|off`; older kernels: the

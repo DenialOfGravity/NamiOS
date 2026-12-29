@@ -71,7 +71,7 @@ GROUPS = [
         tools/namitool/: namitool.c build.py'''),
     ('Check the repository', '', '''
         tools/: validate-repo.py layer-audit.py nami_links.py check-nami-abi.py check-kext-ifaces.py xnu-diff-audit.py docs-gen.py
-        tools/agent/: secret-scan.py nami_names.py tools-doc.py'''),
+        tools/agent/: secret-scan.py nami_names.py tools-doc.py check-docs-sync.py'''),
     ('The maintainer\'s setup', 'Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors do not need them. '
      '`pa27 help` and `ctx27 help` list the commands.', '''
         tools/agent/: pa phone-agent.sh ctx.py palock.py phonelog.py state.py record-check.py track.py train.py testrunner.py pa-cap.py

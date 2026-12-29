@@ -66,8 +66,10 @@ exploration. Keep it lean:
 - Use `pa_run` (pa27) for everything on the phone. Raw `ssh` with the redfin key is allowed **only for read-only
   diagnosis when pa27 is stuck**, and you must say so in your next checkpoint. Never write, deploy, `scp` or reboot
   outside pa27: it tracks temp state, locks and credit for the other sessions sharing the phone.
-- Other sessions may be live (`pa_run(['holder'])`). Hold a lease while your temp overrides are on the phone, and
-  revert them when done. Check `kern.uuid` (`pa_run(['snap','--short'])`) before trusting a measurement.
+- Other sessions may be live (`pa_run(['holder'])`). Hold a lease while your temp overrides are on the phone
+  (`pa_run(['lease','acquire','<ID>','--class','perf|exclusive','--wait','600'], task='<ID>')` blocks in one call
+  instead of polling), and revert overrides when done. Check `kern.uuid` (`pa_run(['snap','--short'])`) before trusting
+  a measurement; check shader seed freshness with `pa_run(['seed-check'], task='<ID>')` before GPU benchmarks.
 - Never `fastboot`, never flash firmware partitions, never relock the bootloader. `flash-boot` needs the owner to
   run `pa27 approve flash-boot NAME` first.
 - Visual checks (task row `Visual check = yes`): take a `screen` lease, set `nami.display.ubwc_disp=0` for the shots,
@@ -106,7 +108,7 @@ exploration. Keep it lean:
 3. `pa_run(['overlay','drop','<ID>'], ...)` if you added one, then `pa_run(['state','diff'], ...)`.
 4. `pa_run(['checkpoint','<ID>','merged: task/<ID> (SHA) into main (SHA): ...','--state','done'], task='<ID>')`
    (writes to `$PF27/lab/tasks/` and auto-flushes queued learnings in one commit on `main`).
-5. `pa_run(['end','<ID>'], task='<ID>')`, then `pa_run(['cleanup','<ID>'], task='<ID>')`.
+5. `pa_run(['end','<ID>'], task='<ID>')`, then `pa_run(['cleanup','<ID>','--prune-builds'], task='<ID>')`.
 6. Commits stay local. Say they are ready to push.
 
 Pausing instead of finishing: write the learning, then `checkpoint ... --state paused` with exactly what's next,

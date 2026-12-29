@@ -49,8 +49,12 @@ Both run from `.claude/settings.json`; neither needs `core.hooksPath`.
   of these commands is not caught, and a heredoc or quoted text that contains one as a whole command line is (write
   such text with the Edit/Write tools).
 - `agent-check.py` (AGT-08): PostToolUse on Edit/Write records which checkout each edited file is in (per session,
-  under `$TMPDIR/agent-check-UID/`); Stop runs the host checks for what changed in those checkouts against `main`
-  (syntax, the guard and `tools/agent/test_*.py` suites, `xnu-diff-audit.py --check`, `validate-repo.py`; ~6 s, skipped
-  for an unchanged tree via `agent-check.ok` in the checkout's git dir). A failure exits 2 and goes back to the agent;
-  after 3 tries on an unchanged tree it lets the agent stop and tells it to report the failure. By hand:
-  `python3 -I tools/hooks/agent-check.py [DIR] [--all]`; `--test` runs its self-test.
+  under `$TMPDIR/agent-check-UID/`); Stop (and `pre-commit` on non-merge commits for all agent providers) runs the host
+  checks for what changed in those checkouts against `main` (syntax, the guard and `tools/agent/test_*.py` suites,
+  `xnu-diff-audit.py --check`, `layer-audit.py --check --source-only`, `check-nami-abi.py --check`,
+  `build-device-kexts.py --all-devices --check-sync`, and `validate-repo.py` including `tools/agent/tools-doc.py --check`
+  and `tools/agent/check-docs-sync.py --check`; ~6 s, skipped for an unchanged tree via `agent-check.ok` in the checkout's
+  git dir). Subprocess steps strip `GIT_DIR`/`GIT_INDEX_FILE`/`GIT_WORK_TREE` (and pytest suites sandbox `$PF27` via
+  `tools/agent/conftest.py` and `tools/tests/conftest.py`) so tests never mutate the live repo or phone journals. A
+  failure exits 2 and goes back to the agent; after 3 tries on an unchanged tree it lets the agent stop and tells it to
+  report the failure. By hand: `python3 -I tools/hooks/agent-check.py [DIR] [--all]`; `--test` runs its self-test.

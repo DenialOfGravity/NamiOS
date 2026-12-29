@@ -68,8 +68,10 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
 - **New hardware addresses, interrupt numbers and SMMU stream IDs go in `device.toml`,** not in a driver (queried via
   `nami_soc_{pa,irq,stream}()`; `0` is a valid stream ID). Register offsets inside a block may stay in the driver.
 - **A driver copes with missing hardware:** it logs one line and does not start. It does not panic.
-- **No weak stubs** (`SYS-58`): in a kext build a weak definition is never replaced by the real one. Use an ops table in
-  `core/`. `nami-kext-link.py` refuses the pairs it can see; `layer-audit.py` (`weak`) refuses weak definitions in our sources.
+- **No weak stubs or cross-scope duplicate symbols** (`SYS-58`, `AGT-14`): in a kext build a weak definition is never
+  replaced by the real one. Use an ops table in `core/`. `nami-kext-link.py` refuses weak pairs, duplicate `_sysctl__*`
+  OIDs (even `static` / `N_PEXT`) across kernel and kexts, and strong kext symbols colliding with non-exported base
+  kernel symbols; `layer-audit.py` (`weak`) refuses weak definitions in our sources.
 - **Keep changes to Apple's files to a small hook,** with the logic in our own files.
 - **Drivers use functions Apple exports to kexts** (`xnu/src/config/*.exports`), the public lists (`BSDKernel`, `IOKit`,
   `Libkern`, `Mach`) before `Private` and `Unsupported`. Look there before writing a helper. For anything else, add a real
@@ -105,7 +107,9 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
 
 Enforced automatically: `tools/hooks/agent-check.py` runs `layer-audit.py --check --source-only`,
 `check-nami-abi.py --check`, and `build-device-kexts.py --all-devices --check-sync` whenever `xnu/src/`,
-`devices/*/kexts.toml`, or `kexts/**/kext.toml` changes — invoked both by `tools/hooks/pre-commit` on every non-merge
+`devices/*/kexts.toml`, or `kexts/**/kext.toml` changes, plus `tools/validate-repo.py` (including
+`tools/agent/tools-doc.py --check` and `tools/agent/check-docs-sync.py --check`, which fail if tooling and agent
+instructions drift out of sync) on every change — invoked both by `tools/hooks/pre-commit` on every non-merge
 commit (for Claude, Gemini, Antigravity, Codex, Pi) and by Claude Code's Stop hook. `tools/hooks/pre-merge-commit` runs
 the full `layer-audit.py --check` (`hw`, `call`, `kpi`, about 1 s against the newest full-driver `xnu` build),
 `check-nami-abi.py --check`, and `build-device-kexts.py --all-devices --check-sync` before any merge into `main`. Run

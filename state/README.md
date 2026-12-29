@@ -30,9 +30,9 @@ UUIDs, and firmware inventories out of the public code repo while retaining full
 | `pa27 overlay put/set/drop/suspend/resume/status/promote` | quick task-scoped file/key overlays, clean single-task rollback (`drop <TASK>`), temporary stash for `--isolated` runs (`suspend`/`resume`), and manifest promotion |
 
 Which manifest: by default `$PF27/lab/state/redfin.toml` (auto-bootstrapped via `labstore.ensure_lab()`, composed with
-active `PF/state/overlays/*.json` during `state diff` unless `--against-main` is passed), falling back to
-`state/redfin.toml` then `state/redfin.example.toml`. Pass `--manifest PATH|git:REF:PATH` (or `STATE_MANIFEST`) to
-target a specific file or git ref.
+active `PF/state/overlays/*.json` during `state diff` unless `--against-main` is passed), with fallback to a local
+untracked `state/redfin.toml` or `state/redfin.example.toml`. Pass `--manifest PATH|git:REF:PATH` (or `STATE_MANIFEST`)
+to target a specific file or git ref.
 
 ## Manifest sections
 

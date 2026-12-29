@@ -4,8 +4,12 @@ The phone agent as a direct command. `pa27 help` lists everything, `pa27 help --
 one action; this file has the details that don't fit there. All scripts of the repo are listed in docs/tools.md.
 
     pa27 status | pa27 snap | pa27 selftest | pa27 kext-cycle <KEXT> | pa27 boot NAME --reboot
-    pa27 ui-state | pa27 owner-idle | pa27 ui-recover | pa27 view | pa27 cleanup <ID> | pa27 lab status
+    pa27 ui-state | pa27 owner-idle | pa27 ui-recover | pa27 view | pa27 cleanup <ID> [--prune-builds]
+    pa27 lab status | pa27 seed-check [--rebuild] | pa27 lease acquire <ID> --class perf|exclusive --wait 600
+    pa27 locks | pa27 tasks | pa27 newtask <ID> <TITLE> | pa27 tidy | pa27 q ACTION ARGS
     pa27 sh CMD | pa27 put LOCAL REMOTE [MODE] [--kg NOTE] | pa27 get REMOTE LOCAL | pa27 klog [--tail N] [--grep RE]
+    pa27 disp [on|off] | pa27 sleep | pa27 tap X Y | pa27 tap-ui QUERY | pa27 swipe X1 Y1 X2 Y2 | pa27 key N
+    pa27 perf on|off | pa27 benchsum LABEL | pa27 handtrace start|stop | pa27 framecap NAME
 
 - Same code as phone-agent.sh (loaded with PA_LIB=1). Resource-scoped locks (`tools/agent/palock.py`) isolate
   screen/perf/state/reboot operations so non-conflicting commands run in parallel.
@@ -23,10 +27,24 @@ one action; this file has the details that don't fit there. All scripts of the r
   and deterministic recovery to settled SpringBoard Home (refuses owner-active or passcode pad).
 - `pa27 view [--port 8790] [--fps 5] [--once-shot OUT.jpg]`: on-demand interactive localhost web console (`namiviewd`
   over stdio, 0% idle phone CPU when closed, delta-hashed JPEG, auto-pauses when `perf.lock` is held).
-- `pa27 cleanup <ID> [--force] [--dry-run]`: removes merged task worktrees (`~/wt27/<ID>` or `.t3/worktrees/ios27-redfin/*`),
-  deletes merged branches, and clears `$PF27/builds/kexts/task_<ID>*`.
+- `pa27 cleanup <ID> [--prune-builds] [--force] [--dry-run]`: removes merged task worktrees (`~/wt27/<ID>` or
+  `.t3/worktrees/ios27-redfin/*`), deletes merged branches, and clears `$PF27/builds/kexts/task_<ID>*`. With
+  `--prune-builds`, also removes superseded `$PF27/builds/xnu/*<ID>*` build directories while automatically protecting
+  any kernel referenced by `state/booted.json` or `state/flashed-boot.json` (by path and Mach-O `LC_UUID`).
+- `pa27 seed-check [--ref HEAD] [--json] [--rebuild] [--dry-run]`: checks `$PF27/hmetal-cache-seed.key` against the
+  current Mesa/shader compiler sources (`tools/agent/seed_check.py`); `--rebuild` compiles and packs a fresh seed cache
+  using the matching `hm-seed` and pulled cache.
 - `pa27 lab bootstrap|status|flush-learnings`: manages the local `$PF27/lab` git telemetry store (checkpoints, personal
-  `state/redfin.toml`, and queued learnings before batched flush to `main`).
+  `$PF27/lab/state/redfin.toml`, and queued learnings before batched flush to `main`).
+- `pa27 lease acquire <ID> --class screen|perf|exclusive [--ttl 180] [--wait 600]`: blocks in a single command across
+  both conflicting leases and active `train.lock`/`perf.lock` flocks (prefer `--wait 600` over polling `pa27 holder`).
+- **Transport & crash attribution hardening:** SSH commands use keepalives (`ServerAliveInterval=5`,
+  `ServerAliveCountMax=3`, `TCPKeepAlive=yes`) so wedged links fail in ~15 s instead of hanging; `pa-cap.py` never
+  leaves 0-byte `logs/pa-out/` files; `slot-check` retries once after 2 s on `usbipd` re-enumeration timeouts;
+  `lastlog.sh` prefixes UFS persistent logs with `[PREVIOUS BOOT — NOT CURRENT RUNNING KERNEL ...]` compared against
+  `state/booted.json`; `pa27 klog` reports `[boot <img/uuid>]` and separates `CRASH` counts from `ReportCrashService spawns`.
+- **Disk-space guards:** `pa27 snap` warns when Windows `C:` (`/mnt/c`) has < 30 GiB free (WSL `ext4.vhdx` exhaustion
+  risk), and `pa27 kext-cycle` / `mkimage.py` / `build.sh` warn < 30 GiB and refuse < 12 GiB (`PA_IGNORE_DISK_LOW=1`).
 - `pa27 put` = `state put --temp`: recorded test install (.st-new, sha check, old -> .st-prev once, mv), managed roots
   only. `pa27 revert file:PATH` undoes it, `pa27 keep KEY` promotes it into `$PF27/lab/state/redfin.toml` (auto-committed
   in `$PF27/lab`). `pa27 state ...` = state.py.

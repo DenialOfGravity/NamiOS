@@ -1023,12 +1023,12 @@ def redfin_guide() -> str:
             "  ctx_run(['map'|'find'|'show'|'outline'|'sysctl'...], root='repo'|'TASK'|'redfin27-build')",
             "  batch_read(calls) / batch(calls, stop_on_error=False): <=10 calls/turn (batch_read=RO).",
             "  pa_run(args, task='TASK'): phone ops; recorded as TASK/<the --agent your pa27 start registered>.",
-            "    Read/log: ['snap','--short'] | ['selftest'] | ['ui-state','--json'] | ['owner-idle'] | ['ui-recover'] | ['klog'|'digest'|'oslog'|'sh'|'locks']",
-            "    Kext loop: ['kext-cycle','<Kext>',...] | ['kexts','--only','<Kext>'] | ['boot',NAME,'--reboot'] | ['cleanup',TASK]",
+            "    Read/log: ['snap','--short'] | ['selftest'] | ['ui-state','--json'] | ['owner-idle'] | ['ui-recover'] | ['seed-check'] | ['klog'|'digest'|'oslog'|'sh'|'locks']",
+            "    Kext loop: ['kext-cycle','<Kext>',...] | ['kexts','--only','<Kext>'] | ['boot',NAME,'--reboot'] | ['cleanup',TASK,'--prune-builds']",
             "    Overlay: ['overlay','put','[--no-restart]','TASK','LOCAL','REMOTE','[MODE]'] | status/drop (redfin_doc('state'))",
             "    Kernel trains: ['train','enqueue','TASK','--ref','task/TASK'] + ['train','boot']",
             "    Tests: ['test','submit','--task','TASK',...] -> ['test','wait',JOB,'60'] / ['test','result',JOB]",
-            "    Locks: ['run','--class','screen|perf','--task','TASK','--','CMD'] (never hold across turns)",
+            "    Locks: ['run','--class','screen|perf','--task','TASK','--wait','600','--','CMD'] or ['lease','acquire','TASK','--class','perf|exclusive','--wait','600'] (block instead of polling; never hold across turns)",
             "    Long ops (build, kext-cycle, boot --reboot, trace, session, fpsbench, train, test --wait, perf/reboot) return job_id <=90s: job('status', job_id, wait_s=90)",
             "  pa_shot(name, wake=True, task='TASK') | fs_list/read/read_image/write/edit/manage/search | run_shell",
             "  fs_read / fs_search with ref='main' read committed files (tasks/, docs/); live checkpoints & personal state/redfin.toml live in $PF27/lab (pa_run(['tasks']) / pa_run(['lab','status']))",
@@ -1053,7 +1053,7 @@ def redfin_guide() -> str:
 @mcp.tool(structured_output=False, annotations=_RO_ANNOT)
 @audited
 def redfin_doc(doc: str = "list", full: bool = False) -> str:
-    """Read core project docs ('list', 'agents', 'bringup', 'index', 'common', 'status', 'xnu', 'pa', 'ctx', 'state', 'localbuild')."""
+    """Read core project docs ('list', 'agents', 'maintainer', 'bringup', 'index', 'common', 'status', 'xnu', 'pa', 'ctx', 'state', 'localbuild')."""
     if doc == "list":
         rows = [
             f"{name}: redfin27://docs/{name} ({path})"
@@ -1075,8 +1075,8 @@ def redfin_doc(doc: str = "list", full: bool = False) -> str:
     text = doc_path.read_text(encoding="utf-8", errors="replace")
     if doc == "pa" and not full:
         text = re.sub(
-            r"\n## pa session:.*?(?=\n## 2026-11-20:)",
-            "\n\n[pa session details omitted; call redfin_doc('pa', full=True) if needed]\n\n",
+            r"\n## pa2?7? session:.*?(?=\n## 2026-11-20:)",
+            "\n\n[pa27 session details omitted; call redfin_doc('pa', full=True) if needed]\n\n",
             text,
             flags=re.DOTALL,
         )

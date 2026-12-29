@@ -68,14 +68,16 @@ Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the 
   - `pa27 kext-cycle <Kext> [--dirty] [--check CMD]` — 1-command single-kext rebuild, sibling seed, repack onto the
     cached driverless kernel, RAM boot, and optional post-boot check;
   - `pa27 boot NAME --reboot` — reboot cleanly into fastboot and RAM-boot `NAME`;
-  - `pa27 cleanup <ID>` — remove a finished worktree, branch, and per-task kext build directory safely;
+  - `pa27 cleanup <ID> [--prune-builds]` — remove a finished worktree, branch, and per-task kext build directory safely
+    (`--prune-builds` also frees superseded `$PF27/builds/xnu/*<ID>*` dirs while protecting booted/flashed kernels);
+  - `pa27 seed-check [--rebuild]` — verify or rebuild `$PF27/hmetal-cache-seed.key` against current Mesa/compiler sources;
   - `pa27 selftest [--subsystems ...]` — closed-loop on-phone verification across subsystems;
   - `pa27 owner-idle` / `pa27 ui-state` / `pa27 ui-recover` — check whether the owner is actively using the phone, inspect
     UI/SpringBoard state, and recover a wedged UI cleanly;
   - `pa27 view` — start `namiview`, the on-demand localhost web console for live status, logs, and artifacts.
-- **Telemetry separation (`$PF27/lab`):** checkpoints and personal phone state (`state/redfin.toml`, session logs,
-  device snapshots) commit to the separate `$PF27/lab` repo so they never churn `main`. Learnings queue in `$PF27/lab`
-  while a task runs and flush to `docs/learnings/` in one batched commit at task merge.
+- **Telemetry separation (`$PF27/lab`):** checkpoints and personal phone state (`$PF27/lab/state/redfin.toml`, session
+  logs, device snapshots) commit to the separate `$PF27/lab` repo so they never churn `main`. Learnings queue in
+  `$PF27/lab` while a task runs and flush to `docs/learnings/` in one batched commit at task merge.
 - **Hooks parity:** `tools/hooks/pre-commit` runs `secret-scan.py --staged` and (on non-merge commits, unless
   `NAMI_SKIP_AGENT_CHECK=1`) `tools/hooks/agent-check.py`, giving Gemini, Antigravity, Codex, and Pi the same automatic
   fast host validation as Claude Code's Stop hook. `pre-merge-commit` resolves sub-branches like `task/SYS-60-steps4-5`
@@ -109,9 +111,12 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   checkpoint what you left on, how it was checked and how to undo it, then release the lease. Before the task is done, also record
   it in `$PF27/lab/state/redfin.toml` (`pa27 keep KEY`, which defaults there and auto-commits in `$PF27/lab`; a flashed
   image: `pa27 flashed NAME --manifest $PF27/lab/state/redfin.toml`).
-  `python3 tools/agent/record-check.py` lists what is missing (SYS-49; `--prune-done` clears finished tasks' stale temp
-  overrides). Never reboot under another session's temp state: `pa27` refuses it; ask that session first. Check
-  `kern.uuid` (`pa27 snap`) before trusting a measurement: someone may have booted another kernel.
+  `python3 tools/agent/record-check.py` lists what is missing (SYS-49; `--group-by-task` summarizes overrides per task,
+  `--prune-done` clears promoted/superseded entries from `done` tasks, and `--prune-tasks ID[,ID...] [--dry-run]`
+  surgically clears unlisted scratch overrides from `done` tasks while refusing active/unknown tasks). Never reboot under
+  another session's temp state: `pa27` refuses it; ask that session first. Check `kern.uuid` (`pa27 snap`) before
+  trusting a measurement: someone may have booted another kernel (and note `pa27 snap` warns if Windows `C:` `/mnt/c`
+  drops below 30 GiB; `build.sh`/`mkimage.py`/`kext-cycle` refuse below 12 GiB).
 - **Write `pa27`, not `pa`,** in checkpoints, learnings, task files and docs: a bare `pa` copied into a shell runs
   `~/bin/pa`, the iOS 16 tool, which does not check which OS the phone runs.
 - **Read before you guess.** Before working out how a daemon, driver, API, ABI, address or boot step behaves, run

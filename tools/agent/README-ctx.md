@@ -4,8 +4,8 @@
 lines instead of whole-file reads. It reads git refs of `~/ios27-redfin` directly (no checkout), so it shows the code
 that was really built and installed.
 
-Refs: `run` = the commit of the kernel running on the phone (`state/booted.json`); `hm` = the commit of the installed
-NamiMetal bundle (`state/redfin.toml` on main plus active overlays); `xnu` and `int` = `main`; any branch/sha;
+Refs: `run` = the commit of the kernel running on the phone (`$PF27/state/booted.json`); `hm` = the commit of the installed
+NamiMetal bundle (`$PF27/lab/state/redfin.toml` plus active overlays); `xnu` and `int` = `main`; any branch/sha;
 `--dir PATH` for a folder. Default: run + hm + xnu; files under metal are read from `hm` first. A file present in
 several refs is reported once, from the first ref with a hit; `refs`/`grep` add a "differs in" line when another ref's
 copy has a different number of hits. ctx reads commits: for uncommitted edits use `--dir ~/wt27/ID`, for a task branch

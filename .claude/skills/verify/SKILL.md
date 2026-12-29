@@ -25,9 +25,10 @@ from your `~/wt27/<ID>` or `.t3/worktrees/ios27-redfin/...` worktree (`--all` fo
 the full `layer-audit.py --check` (`hw`, `call`, `kpi`) and `--all-devices --check-sync` before merging into `main`. A
 kernel change also has to build; nothing on the phone is worth doing before that.
 
-**1. Boot (one `pa27 kext-cycle` or `pa27 cycle`, ~1-2 min).** For kext-only changes, use
+**1. Boot (one `pa27 kext-cycle` or `pa27 boot NAME --reboot`, ~1-2 min).** For kext/driver changes, use
 `pa27 kext-cycle <Kext> [--dirty] [--check CMD]` (1-command single-kext rebuild, sibling seed, repack onto the cached
-driverless kernel, and RAM boot). For full-kernel images, `pa27 cycle` / `pa27 boot NAME [--reboot]` already check
+driverless kernel, and RAM boot; supersedes monolithic `pa27 cycle`). For base-kernel images, `pa27 boot NAME --reboot`
+(or legacy `pa27 cycle` for monolithic builds) already checks
 `kern.uuid` against the image, so a `boot-seen ... verified` line is the boot check: do not add `pa27 snap` just to see
 the uuid again. Read `pa27 snap --short` when you need the sysctls it lists, and before trusting a measurement if
 another session may have booted since (`pa27 holder`, `pa27 log 5`). Check `pa27 owner-idle` before taking over the

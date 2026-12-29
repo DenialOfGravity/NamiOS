@@ -275,6 +275,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/agent/secret-scan.py`](../tools/agent/secret-scan.py) | Scan repo text, staged changes, or a commit range for accidental PII, secrets, and private files. |
 | [`tools/agent/nami_names.py`](../tools/agent/nami_names.py) | Old names (Sweet\*, kern.sweet\_\*, HakiosMetal, phone/hmetal/...) \<-> NamiOS names (AGENTS.md "NamiOS names"). |
 | [`tools/agent/tools-doc.py`](../tools/agent/tools-doc.py) | Make docs/tools.md: every script and phone program of the repo, grouped by what it is for. |
+| [`tools/agent/check-docs-sync.py`](../tools/agent/check-docs-sync.py) | Verify agent instruction docs stay in sync with tooling, pa27 commands, and repo paths. |
 
 ## The maintainer's setup
 

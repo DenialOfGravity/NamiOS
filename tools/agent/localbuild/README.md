@@ -61,6 +61,7 @@ A first build takes a few minutes. After that only changed files are compiled, u
 | `XNU_KEEP_GOING=0` | Stop at the first error |
 | `JOBS=N` | Number of parallel compilers. Use fewer if memory is short |
 | `PA_CCACHE=0` | Do not use the compiler cache |
+| `PA_DISK_WARN_GB` / `PA_DISK_MIN_GB` | Host disk free-space thresholds on `/mnt/c` (defaults `30` / `12` GiB; warns below warn, refuses below min to prevent WSL `ext4.vhdx` exhaustion; override path via `PA_HOST_DISK_PATH`, bypass via `PA_IGNORE_DISK_LOW=1`) |
 
 Two full kernels can build at the same time, in `work/xnu-slot-0` and `work/xnu-slot-1`; a third waits. Base kernels
 (`NAMI_NO_DRIVERS=1`) use separate `flock`-locked slots (`work/xnu-nodrivers` as slot 0 and `work/xnu-nodrivers-slot-1`

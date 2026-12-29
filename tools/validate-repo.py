@@ -13,6 +13,9 @@ Checks:
      - All tools/**/*.sh, tools/agent/pa, shim/*.sh, and xnu/patches/*.sh pass bash -n check.
   4. Tools page:
      - Every script has a group and a description, and docs/tools.md is up to date (tools/agent/tools-doc.py --check).
+  5. Tooling <-> agent docs sync:
+     - Active pa27 commands, backticked repo paths, retired legacy patterns, and MCP DOCS_MAP stay in sync
+       (tools/agent/check-docs-sync.py --check).
 """
 import argparse, glob, os, py_compile, re, subprocess, sys
 
@@ -167,6 +170,22 @@ def validate_tools_page():
     return True
 
 
+def validate_docs_sync(verbose=False):
+    cmd = [sys.executable, '-I', os.path.join(REPO_ROOT, 'tools/agent/check-docs-sync.py'), '--check']
+    if verbose:
+        cmd.append('--verbose')
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip()
+        print(red(f"[-] {err}"))
+        return False
+    if verbose and res.stdout.strip():
+        for line in res.stdout.strip().splitlines():
+            print(f"    {line}")
+    print(green("[✓] Agent docs, pa27 commands, and MCP DOCS_MAP are in sync"))
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description="Validate repository integrity, patches, and scripts.")
     ap.add_argument('-v', '--verbose', action='store_true', help='Show detailed per-file output')
@@ -177,8 +196,9 @@ def main():
     ok_python = validate_python_scripts(a.verbose)
     ok_shell = validate_shell_scripts(a.verbose)
     ok_tools = validate_tools_page()
+    ok_docs_sync = validate_docs_sync(a.verbose)
 
-    if ok_patches and ok_python and ok_shell and ok_tools:
+    if ok_patches and ok_python and ok_shell and ok_tools and ok_docs_sync:
         print(bold(green("\nAll repository integrity checks PASSED successfully!")))
         return 0
     else:

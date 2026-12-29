@@ -2580,12 +2580,13 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
       bool is_buffer = md_key(desc, "air.buffer") >= 0;
       bool is_texture = md_key(desc, "air.texture") >= 0;
       bool is_sampler = md_key(desc, "air.sampler") >= 0;
-      if (is_buffer + is_texture + is_sampler != 1) {
+      bool is_vft = md_key(desc, "air.visible_function_table") >= 0;
+      if (is_buffer + is_texture + is_sampler + is_vft != 1) {
          const char *what = descriptor_kind_key(desc);
          return air_error(c, "interface: member %s of the argument buffer %s is %s, and "
-                             "this frontend binds a buffer, a texture or a sampler",
+                             "this frontend binds a buffer, a texture, a sampler or a visible function table",
                           mname, ab->name ? ab->name : "unnamed",
-                          is_buffer + is_texture + is_sampler > 1
+                          is_buffer + is_texture + is_sampler + is_vft > 1
                              ? "more than one kind at once"
                              : what ? what : "a kind this translator does not know");
       }
@@ -2633,6 +2634,14 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                              ab->name ? ab->name : "unnamed");
          addrspace = (unsigned)md_as;
          rk = md_as == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER;
+      } else if (is_vft) {
+         addrspace = st && mt->kind == AIR_TYPE_POINTER ? mt->addrspace
+                   : st && mt->kind == AIR_TYPE_STRUCT && mt->num_members == 1 &&
+                     mt->members[0]->kind == AIR_TYPE_POINTER ? mt->members[0]->addrspace
+                   : 1;
+         rk = AIR_RESOURCE_CONSTANT_BUFFER;
+         read = true;
+         write = false;
       } else if (!st) {
          /* a texture or a sampler: the descriptor's kind says it all */
          addrspace = 0;
@@ -2677,6 +2686,7 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
          .offset = off, .kind = rk, .metal_id = (unsigned)mid, .index = ~0u,
          .addrspace = addrspace, .read = read, .write = write,
          .name = mname, .type_name = mtype, .node = desc,
+         .is_vft = is_vft,
       };
       ab->num_members++;
    }
@@ -3006,17 +3016,21 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    if (!argbuf_bind_member(c, ab, m))
       return NULL;
    struct air_ptr p = { .binding = m->index, .pointee = as_integer ? NULL : type->elem };
-   switch (m->kind) {
-   case AIR_RESOURCE_CONSTANT_BUFFER: p.class = AIR_PTR_UBO; break;
-   case AIR_RESOURCE_DEVICE_BUFFER:   p.class = AIR_PTR_SSBO; break;
-   case AIR_RESOURCE_SAMPLER:         p.class = AIR_PTR_SAMPLER; break;
-   case AIR_RESOURCE_IMAGE:
-      p.class = AIR_PTR_TEXTURE;
-      p.is_image = true;
-      break;
-   default:
-      p.class = AIR_PTR_TEXTURE;
-      break;
+   if (m->is_vft) {
+      p.class = AIR_PTR_VFT;
+   } else {
+      switch (m->kind) {
+      case AIR_RESOURCE_CONSTANT_BUFFER: p.class = AIR_PTR_UBO; break;
+      case AIR_RESOURCE_DEVICE_BUFFER:   p.class = AIR_PTR_SSBO; break;
+      case AIR_RESOURCE_SAMPLER:         p.class = AIR_PTR_SAMPLER; break;
+      case AIR_RESOURCE_IMAGE:
+         p.class = AIR_PTR_TEXTURE;
+         p.is_image = true;
+         break;
+      default:
+         p.class = AIR_PTR_TEXTURE;
+         break;
+      }
    }
    return air_val_ptr(c, p);
 }
@@ -3363,6 +3377,20 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       md_key_int(node, "air.location_index", &index);
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
       struct air_resource *r = add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
+      c->params[param] = air_val_ptr(c, p);
+      return note_computed_location(c, node, param, r);
+   }
+
+   /* (GPU-55 G1.2) Visible function table: bound at a Metal buffer index
+    * (setVisibleFunctionTable:atBufferIndex:), backed by a read-only UBO of
+    * 32-bit function IDs (0 = null, 1..N = linked visible function index + 1).
+    */
+   if (md_key(node, "air.visible_function_table") >= 0) {
+      uint64_t index = 0;
+      md_key_int(node, "air.location_index", &index);
+      struct air_ptr p = { .class = AIR_PTR_VFT, .binding = (unsigned)index, .pointee = t->elem };
+      struct air_resource *r = add_resource(c, AIR_RESOURCE_CONSTANT_BUFFER, (unsigned)index, 0,
+                                            true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return note_computed_location(c, node, param, r);
    }
@@ -4191,14 +4219,15 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
          return true;
       }
    }
-   if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
+   if ((in->sub == AIR_CAST_BITCAST || in->sub == AIR_CAST_ADDRSPACECAST) && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
       if (v && v->kind == AIR_VAL_PTR_SELECT) {
          air_set(c, &in->base, retype_choice(c, v, dt->elem));
          return true;
       }
       if (!v || v->kind != AIR_VAL_PTR)
-         return air_error(c, "instruction: a bitcast of something that is not a pointer");
+         return air_error(c, "instruction: a %s of something that is not a pointer",
+                          in->sub == AIR_CAST_ADDRSPACECAST ? "addrspacecast" : "bitcast");
       struct air_ptr p = v->ptr;
       p.pointee = dt->elem;
       air_set(c, &in->base, air_val_ptr(c, p));
@@ -4426,13 +4455,26 @@ translate_pointer_null_cmp(struct air_ctx *c, const struct air_inst *in, bool *d
    struct air_val *b = air_get(c, in->operands[1]);
    if (!a || !b || a->kind != AIR_VAL_PTR || b->kind != AIR_VAL_PTR)
       return true;
+   /* (GPU-55 G1.2) Comparing two function pointers (AIR_PTR_FN_ID): compare their 32-bit IDs */
+   if (a->ptr.class == AIR_PTR_FN_ID && b->ptr.class == AIR_PTR_FN_ID) {
+      nir_def *ai = a->ptr.offset ? nir_u2u32(&c->b, a->ptr.offset) : nir_imm_int(&c->b, 0);
+      nir_def *bi = b->ptr.offset ? nir_u2u32(&c->b, b->ptr.offset) : nir_imm_int(&c->b, 0);
+      nir_def *eq = nir_ieq(&c->b, ai, bi);
+      air_set(c, &in->base, air_val_ssa(c, in->sub == AIR_ICMP_EQ ? eq : nir_inot(&c->b, eq)));
+      *done = true;
+      return true;
+   }
    struct air_val *buf = a->ptr.class == AIR_PTR_NONE ? b : a;
    struct air_val *nul = a->ptr.class == AIR_PTR_NONE ? a : b;
    if (nul->ptr.class != AIR_PTR_NONE ||
-       (buf->ptr.class != AIR_PTR_SSBO && buf->ptr.class != AIR_PTR_UBO))
+       (buf->ptr.class != AIR_PTR_SSBO && buf->ptr.class != AIR_PTR_UBO &&
+        buf->ptr.class != AIR_PTR_FN_ID && buf->ptr.class != AIR_PTR_VFT))
       return true;
    nir_def *is_null;
-   if (buf->ptr.is_null)
+   if (buf->ptr.class == AIR_PTR_FN_ID)
+      is_null = buf->ptr.offset ? nir_ieq_imm(&c->b, nir_u2u32(&c->b, buf->ptr.offset), 0)
+                                : nir_imm_true(&c->b);
+   else if (buf->ptr.is_null)
       is_null = buf->ptr.is_null;   /* a nullable carried phi: whether `null` was the edge taken */
    else if (buf->ptr.class == AIR_PTR_SSBO)
       is_null = nir_ieq_imm(&c->b, nir_get_ssbo_size(&c->b, nir_imm_int(&c->b, buf->ptr.binding)), 0);
@@ -4747,6 +4789,8 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
    return false;
 }
 
+static bool translate_indirect_call(struct air_ctx *c, const struct air_inst *in);
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -4798,6 +4842,23 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (pcond && pcond->num_components == 1 &&
              cond_const(c, pcond, &ptaken)) {
             air_set(c, &in->base, ptaken ? pa : pb);
+            return true;
+         }
+         /* (GPU-55 G1.2) Select between function pointers (or null): bcsel on the 32-bit function ID */
+         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR &&
+             ((pa->ptr.class == AIR_PTR_FN_ID && (pb->ptr.class == AIR_PTR_FN_ID || pb->ptr.class == AIR_PTR_NONE)) ||
+              (pb->ptr.class == AIR_PTR_FN_ID && pa->ptr.class == AIR_PTR_NONE))) {
+            if (!pcond || pcond->num_components != 1)
+               return air_error(c, "instruction: a select between function pointers on a condition that is not one bit");
+            nir_def *ia = (pa->ptr.class == AIR_PTR_FN_ID && pa->ptr.offset) ? nir_u2u32(&c->b, pa->ptr.offset) : nir_imm_int(&c->b, 0);
+            nir_def *ib = (pb->ptr.class == AIR_PTR_FN_ID && pb->ptr.offset) ? nir_u2u32(&c->b, pb->ptr.offset) : nir_imm_int(&c->b, 0);
+            struct air_ptr p = {
+               .class = AIR_PTR_FN_ID,
+               .binding = pa->ptr.class == AIR_PTR_FN_ID ? pa->ptr.binding : pb->ptr.binding,
+               .offset = nir_bcsel(&c->b, pcond, ia, ib),
+               .pointee = pa->ptr.class == AIR_PTR_FN_ID ? pa->ptr.pointee : pb->ptr.pointee,
+            };
+            air_set(c, &in->base, air_val_ptr(c, p));
             return true;
          }
          /* A choice between two members of an argument buffer cannot be kept
@@ -5290,7 +5351,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
       if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
-         return air_error(c, "instruction: a call through a pointer");
+         return translate_indirect_call(c, in);
       if (c->cp_fn && callee == &c->cp_fn->base)
          return translate_control_point_call(c, in);
       return air_translate_call(c, in, callee->name);
@@ -6551,6 +6612,251 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    return true;
 }
 
+/* Structural AIR type compatibility across separate modules for VFT indirect
+ * call dispatch: pointers match when address spaces agree or either side is
+ * generic addrspace(8).
+ */
+static bool
+vft_types_match(const struct air_type *a, const struct air_type *b, unsigned depth)
+{
+   if (a == b)
+      return true;
+   if (!a || !b || depth == 0)
+      return false;
+   if (a->kind != b->kind)
+      return false;
+   switch (a->kind) {
+   case AIR_TYPE_VOID:
+   case AIR_TYPE_FLOAT:
+   case AIR_TYPE_HALF:
+   case AIR_TYPE_DOUBLE:
+      return true;
+   case AIR_TYPE_INT:
+      return a->bits == b->bits;
+   case AIR_TYPE_VECTOR:
+   case AIR_TYPE_ARRAY:
+      return a->count == b->count && vft_types_match(a->elem, b->elem, depth - 1);
+   case AIR_TYPE_POINTER:
+      return a->addrspace == b->addrspace || a->addrspace == 8 || b->addrspace == 8;
+   case AIR_TYPE_STRUCT:
+      if (a->num_members != b->num_members)
+         return false;
+      for (unsigned i = 0; i < a->num_members; i++)
+         if (!vft_types_match(a->members[i], b->members[i], depth - 1))
+            return false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Emit a nir_call_instr for linked visible function LF into pre-allocated
+ * return variable(s) TMP / FIELDS.
+ */
+static bool
+emit_vft_target_call(struct air_ctx *c, struct linked_fn *lf, struct air_val **argv,
+                     const struct air_type *rt, bool has_ret, bool ret_struct,
+                     nir_variable *tmp, nir_variable **fields)
+{
+   const struct air_function *f = lf->f;
+   const char *name = lf->name ? lf->name : (f->base.name ? f->base.name : "visible");
+   bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
+
+   const struct air_module *saved_m = c->m;
+   struct air_global_plan *saved_plan = c->global_plan;
+   c->m = lf->m;
+   c->global_plan = lf->plan;
+   nir_function *fn = translate_callee(c, f, argv, is_param);
+   c->m = saved_m;
+   c->global_plan = saved_plan;
+   if (!fn)
+      return false;
+
+   nir_call_instr *call = nir_call_instr_create(c->nir, fn);
+   unsigned idx = 0;
+   if (ret_struct) {
+      for (unsigned i = 0; i < rt->num_members; i++) {
+         if (!fields[i])
+            continue;
+         call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
+      }
+   } else if (has_ret) {
+      call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, tmp)->def);
+   }
+   for (unsigned i = 0; i < f->num_args; i++) {
+      if (!is_param[i]) {
+         nir_def *off = ptr_offset_to_pass(argv[i]);
+         if (off) {
+            call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
+            continue;
+         }
+         nir_def *sv[AIR_MAX_SLOT_LEAVES];
+         unsigned ns = 0;
+         if (!slot_arg_leaves(c, argv[i], sv, &ns))
+            return air_error(c, "intrinsic: VFT call of %s passing a local holding a pointer "
+                                "as argument %u whose contents cannot cross a call", name, i);
+         for (unsigned k = 0; k < ns; k++)
+            call->params[idx++] = nir_src_for_ssa(sv[k]);
+         continue;
+      }
+      nir_def *lv[AIR_MAX_ARG_LEAVES];
+      unsigned n = 0;
+      if (!val_leaves(c, f->args[i].type, argv[i], lv, &n))
+         return false;
+      for (unsigned k = 0; k < n; k++)
+         call->params[idx++] = nir_src_for_ssa(lv[k]);
+   }
+   if (idx != call->num_params)
+      return air_error(c, "intrinsic: VFT call of %s built with %u sources for %u parameters",
+                       name, idx, call->num_params);
+   nir_builder_instr_insert(&c->b, &call->instr);
+   return true;
+}
+
+/* (GPU-55 G1.2) Indirect call through a visible function table pointer
+ * (AIR_PTR_FN_ID). Dispatches over all signature-compatible linked visible
+ * functions using the runtime 32-bit function ID loaded from the VFT UBO
+ * (0 = null/unset, 1..N = options->linked[id - 1]).
+ */
+static bool
+translate_indirect_call(struct air_ctx *c, const struct air_inst *in)
+{
+   struct air_val *cv = air_get(c, in->operands[0]);
+   if (!cv || cv->kind != AIR_VAL_PTR)
+      return air_error(c, "instruction: a call through a pointer");
+
+   const struct air_type *rt = in->base.type;
+   bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
+
+   if (cv->ptr.class == AIR_PTR_NONE) {
+      air_note(c, "indirect call through a null function pointer: returning zero");
+      if (has_ret) {
+         struct air_val *z = air_zero_val(c, rt);
+         if (!z)
+            return false;
+         air_set(c, &in->base, z);
+      }
+      return true;
+   }
+   if (cv->ptr.class != AIR_PTR_FN_ID)
+      return air_error(c, "instruction: a call through a pointer");
+
+   unsigned nargs = in->num_operands - 1;
+   struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(nargs, 1));
+   for (unsigned i = 0; i < nargs; i++) {
+      argv[i] = air_get(c, in->operands[i + 1]);
+      if (!argv[i])
+         return false;
+   }
+
+   unsigned *matches = rzalloc_array(c->mem_ctx, unsigned, MAX2(c->num_linked, 1));
+   unsigned nmatches = 0;
+   for (unsigned k = 0; k < c->num_linked; k++) {
+      const struct air_function *lf = c->linked[k].f;
+      if (!lf || lf->num_args != nargs)
+         continue;
+      if (!vft_types_match(lf->fn_type ? lf->fn_type->elem : NULL, rt, 8))
+         continue;
+      bool args_ok = true;
+      for (unsigned a = 0; a < nargs; a++) {
+         if (!vft_types_match(lf->args[a].type, in->operands[a + 1]->type, 8)) {
+            args_ok = false;
+            break;
+         }
+      }
+      if (args_ok)
+         matches[nmatches++] = k;
+   }
+
+   if (nmatches == 0) {
+      air_note(c, "visible function table call with no matching linked functions (%u linked): "
+                  "returning zero", c->num_linked);
+      if (has_ret) {
+         struct air_val *z = air_zero_val(c, rt);
+         if (!z)
+            return false;
+         air_set(c, &in->base, z);
+      }
+      return true;
+   }
+
+   nir_def *fn_id = cv->ptr.offset ? nir_u2u32(&c->b, cv->ptr.offset) : nir_imm_int(&c->b, 0);
+   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+
+   /* Allocate and zero-initialise local return slot(s) before branching so
+    * fn_id == 0 (null/unset VFT slot) cleanly produces zero.
+    */
+   nir_variable *tmp = NULL;
+   nir_variable **fields = ret_struct
+      ? rzalloc_array(c->mem_ctx, nir_variable *, MAX2(rt->num_members, 1)) : NULL;
+   if (ret_struct) {
+      for (unsigned i = 0; i < rt->num_members; i++) {
+         if (!ret_member_is_number(rt->members[i]))
+            continue;
+         unsigned comps = air_nir_components(rt->members[i]);
+         unsigned bits = air_nir_bit_size(c, rt->members[i]);
+         fields[i] = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt->members[i]), "vftret");
+         nir_store_var(&c->b, fields[i], nir_imm_zero(&c->b, comps, bits), BITFIELD_MASK(comps));
+      }
+   } else if (has_ret) {
+      unsigned comps = air_nir_components(rt);
+      unsigned bits = air_nir_bit_size(c, rt);
+      tmp = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt), "vftret");
+      nir_store_var(&c->b, tmp, nir_imm_zero(&c->b, comps, bits), BITFIELD_MASK(comps));
+   }
+
+   /* Constant function ID fast path: emit the single matching call with no CFG split */
+   uint64_t const_id = 0;
+   if (uint_const(c, fn_id, &const_id)) {
+      for (unsigned j = 0; j < nmatches; j++) {
+         unsigned k = matches[j];
+         if ((uint64_t)(k + 1) == const_id) {
+            if (!emit_vft_target_call(c, &c->linked[k], argv, rt, has_ret, ret_struct, tmp, fields))
+               return false;
+            break;
+         }
+      }
+   } else {
+      nir_block *after_blk = nir_block_create(c->nir);
+      for (unsigned j = 0; j < nmatches; j++) {
+         unsigned k = matches[j];
+         uint32_t target_id = k + 1;
+         nir_block *call_blk = nir_block_create(c->nir);
+         nir_block *next_blk = (j + 1 < nmatches) ? nir_block_create(c->nir) : after_blk;
+
+         nir_goto_if(&c->b, call_blk, nir_ieq_imm(&c->b, fn_id, target_id), next_blk);
+
+         exec_list_push_tail(&c->b.impl->body, &call_blk->cf_node.node);
+         call_blk->cf_node.parent = &c->b.impl->cf_node;
+         c->b.cursor = nir_after_block(call_blk);
+
+         if (!emit_vft_target_call(c, &c->linked[k], argv, rt, has_ret, ret_struct, tmp, fields))
+            return false;
+         nir_goto(&c->b, after_blk);
+
+         if (j + 1 < nmatches) {
+            exec_list_push_tail(&c->b.impl->body, &next_blk->cf_node.node);
+            next_blk->cf_node.parent = &c->b.impl->cf_node;
+            c->b.cursor = nir_after_block(next_blk);
+         }
+      }
+      exec_list_push_tail(&c->b.impl->body, &after_blk->cf_node.node);
+      after_blk->cf_node.parent = &c->b.impl->cf_node;
+      c->b.cursor = nir_after_block(after_blk);
+   }
+
+   if (ret_struct) {
+      struct air_val *agg = air_val_agg(c, rt->num_members);
+      for (unsigned i = 0; i < rt->num_members; i++)
+         if (fields[i])
+            agg->elems[i] = air_val_ssa(c, nir_load_var(&c->b, fields[i]));
+      air_set(c, &in->base, agg);
+   } else if (has_ret) {
+      air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
+   }
+   return true;
+}
+
 /* The air.visible_input node for argument i, or NULL. The nodes carry a
  * parameter number as their first operand rather than being in order, so they
  * are searched by it.
@@ -7354,6 +7660,8 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
                                       : "not a resolved pointer");
       if (!first)
          first = v;
+      else if (first->ptr.class == AIR_PTR_FN_ID && v->ptr.class == AIR_PTR_FN_ID)
+         carried = true;
       else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
                first->ptr.is_image != v->ptr.is_image)
          return resolve_pointer_phi_places(c, in, live, taken_succ, my_block);
@@ -7850,8 +8158,11 @@ translate_blocks(struct air_ctx *c)
             const struct air_constant *nk = in->base.type->kind == AIR_TYPE_POINTER
                                                ? air_value_as_constant(in->operands[k]) : NULL;
             if (nk && nk->ckind == AIR_CONST_NULL) {
-               /* a nullable carried pointer phi: null over this edge */
-               val = nir_imm_int(&c->b, (int)NULL_OFFSET);
+               /* a nullable carried pointer phi: null over this edge (0 for AIR_PTR_FN_ID) */
+               struct hash_entry *pe = _mesa_hash_table_search(c->values, &in->base);
+               const struct air_val *pv = pe ? pe->data : NULL;
+               val = nir_imm_int(&c->b, (pv && pv->kind == AIR_VAL_PTR && pv->ptr.class == AIR_PTR_FN_ID)
+                                           ? 0 : (int)NULL_OFFSET);
             } else if (in->base.type->kind == AIR_TYPE_POINTER) {
                /* a carried pointer phi (resolve_pointer_phi): the operand's offset, once
                 * it is known to name the phi's resource -- over a loop edge this is the
@@ -7860,8 +8171,12 @@ translate_blocks(struct air_ctx *c)
                struct hash_entry *pe = _mesa_hash_table_search(c->values, &in->base);
                struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
                const struct air_val *pv = pe ? pe->data : NULL, *ov = oe ? oe->data : NULL;
-               if (!pv || !ov || ov->kind != AIR_VAL_PTR || ov->ptr.class != pv->ptr.class ||
-                   ov->ptr.binding != pv->ptr.binding || ov->ptr.is_image != pv->ptr.is_image)
+               const bool fn_id_phi = pv && ov && pv->kind == AIR_VAL_PTR && ov->kind == AIR_VAL_PTR &&
+                                      pv->ptr.class == AIR_PTR_FN_ID && ov->ptr.class == AIR_PTR_FN_ID;
+               if (!pv || !ov || ov->kind != AIR_VAL_PTR ||
+                   (!fn_id_phi && (ov->ptr.class != pv->ptr.class ||
+                                   ov->ptr.binding != pv->ptr.binding ||
+                                   ov->ptr.is_image != pv->ptr.is_image)))
                   return air_error(c, "instruction: a phi of pointers whose operand over "
                                       "an edge names another resource, so which one it is "
                                       "depends on the path taken");

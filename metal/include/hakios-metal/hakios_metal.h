@@ -214,8 +214,17 @@ typedef struct hakios_metal_constant {
 #define HAKIOS_METAL_STAGE_IN_ATTRIBUTE 0xfff00000u
 #define HAKIOS_METAL_STAGE_IN_LAYOUT 0xfff10000u
 #define HAKIOS_METAL_STAGE_IN_INDEX 0xfff20000u
+/* A visible function a pipeline links (MTLLinkedFunctions' functions / privateFunctions / binaryFunctions), by name. */
+typedef struct hakios_metal_linked {
+    const char *name;
+    const void *bitcode;
+    size_t size;
+} hakios_metal_linked;
 hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_constants(const void *bitcode, size_t size,
     const hakios_metal_constant *constants, unsigned count);
+hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_linked(const void *bitcode, size_t size,
+    const hakios_metal_constant *constants, unsigned count,
+    const hakios_metal_linked *linked, unsigned linked_count);
 void hakios_metal_kernel_free(hakios_metal_kernel *kernel);
 const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
@@ -436,12 +445,6 @@ hakios_metal_program *hakios_metal_program_new_bitcode(const void *vs_bitcode, s
 hakios_metal_program *hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_size,
     const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format);
-/* A visible function a pipeline links (MTLLinkedFunctions' functions / privateFunctions), by name. */
-typedef struct hakios_metal_linked {
-    const char *name;
-    const void *bitcode;
-    size_t size;
-} hakios_metal_linked;
 hakios_metal_program *hakios_metal_program_new_bitcode_linked(const void *vs_bitcode, size_t vs_size,
     const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, const hakios_metal_linked *linked, unsigned linked_count,

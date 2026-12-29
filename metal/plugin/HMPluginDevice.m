@@ -1049,6 +1049,27 @@ hm_device_caps(NamiMetalDevice *dev)
 /* profile 0's own maxVertexAmplificationCount is 1 */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
 
+/* (GPU-55 G1.2) Function pointers & visible function tables (compute + render).
+ * Set HM_FUNCTION_POINTERS=0 to disable capability advertisement for A/B testing. */
+static BOOL
+hm_function_pointers_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("HM_FUNCTION_POINTERS");
+		on = e == NULL || e[0] == '\0' || atoi(e) != 0;
+	}
+	return on != 0;
+}
+- (BOOL)supportsFunctionPointers { return hm_function_pointers_on(); }
+- (BOOL)supportsFunctionPointersFromRender { return hm_function_pointers_on(); }
+
+- (id)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+{
+	NSUInteger count = descriptor != nil ? [descriptor functionCount] : 0;
+	return [[NamiMetalVisibleFunctionTable alloc] initWithHakiosDevice:self functionCount:count];
+}
+
 /* No render target here is rotated: the RB writes rows as they lie, and a turned framebuffer is drawn upright and laid
  * in by the 2D engine (-newTextureWithDescriptor:iosurface:plane:). backboardd does not ask this before it makes one --
  * it set rotation 3 over the display surface with NO answered here as well -- so the answer is the truth for whoever
@@ -2077,6 +2098,50 @@ hm_stage_in(id descriptor, hakios_metal_constant *out, unsigned count, unsigned 
 	return count;
 }
 
+/* Collect linked visible functions (functions, privateFunctions, and AIR-backed binaryFunctions) from an array of
+ * MTLLinkedFunctions objects into OUT (up to MOST), deduplicating by name so handle IDs 1..N are stable and unique. */
+static unsigned
+hm_collect_linked(NSArray *linkedObjects, NSString *label, hakios_metal_linked *out, unsigned most,
+		  NSMutableArray *namesOut, NSMutableArray *airOut, NSMutableArray *typesOut)
+{
+	unsigned n = 0;
+	SEL bitcode = sel_getUid("bitcodeData");
+
+	for (id lf in linkedObjects) {
+		if (lf == nil || lf == [NSNull null]) {
+			continue;
+		}
+		NSMutableArray *all = [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
+		if ([lf respondsToSelector:@selector(privateFunctions)]) {
+			[all addObjectsFromArray:[lf privateFunctions] ?: @[]];
+		}
+		if ([lf respondsToSelector:@selector(binaryFunctions)]) {
+			[all addObjectsFromArray:[lf binaryFunctions] ?: @[]];
+		}
+		for (id f in all) {
+			NSString *fname = [f name];
+			const char *cname = [fname UTF8String];
+			if (fname == nil || cname == NULL) continue;
+			if ([namesOut containsObject:fname]) continue;
+			NSData *air = [f respondsToSelector:bitcode] ? hm_bitcode_for(f, label, NO) : nil;
+			if (n == most || air == nil || [air length] == 0) {
+				HM_ONCE("a linked function %s was not taken (%s)\n", cname,
+					n == most ? "too many" : "no AIR to read");
+				continue;
+			}
+			MTLFunctionType ft = [f respondsToSelector:@selector(functionType)] ? [(id<MTLFunction>)f functionType] : MTLFunctionTypeVisible;
+			[namesOut addObject:fname];
+			[airOut addObject:air];
+			[typesOut addObject:@((NSUInteger)ft)];
+			out[n].name = cname;
+			out[n].bitcode = [air bytes];
+			out[n].size = [air length];
+			n++;
+		}
+	}
+	return n;
+}
+
 - (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
 	SEL bitcode = sel_getUid("bitcodeData");
@@ -2098,14 +2163,18 @@ hm_stage_in(id descriptor, hakios_metal_constant *out, unsigned count, unsigned 
 	if (air == nil || [air length] == 0) {
 		return [self hakiosRefuse:error what:"a compute pipeline" why:@"the function has no bitcode"];
 	}
-	{
-		hakios_metal_constant constants[128];
-		unsigned count = hm_stage_in(descriptor, constants, hm_function_constants(function, constants, 64), 128);
+	hakios_metal_constant constants[128];
+	unsigned count = hm_stage_in(descriptor, constants, hm_function_constants(function, constants, 64), 128);
+	hakios_metal_linked linked[256];
+	NSMutableArray *linkedNames = [NSMutableArray array];
+	NSMutableArray *linkedAir = [NSMutableArray array];
+	NSMutableArray *linkedTypes = [NSMutableArray array];
+	id lf = [descriptor respondsToSelector:@selector(linkedFunctions)] ? [descriptor linkedFunctions] : nil;
+	unsigned linkedCount = lf != nil ? hm_collect_linked(@[ lf ], [descriptor label], linked, 256, linkedNames, linkedAir, linkedTypes) : 0;
 
-		kernel = hakios_metal_kernel_compile_bitcode_constants([air bytes], [air length], constants, count);
-		if (kernel != NULL) {
-			hm_dump_function("cs", function, "metal_dump=fn", constants, count);
-		}
+	kernel = hakios_metal_kernel_compile_bitcode_linked([air bytes], [air length], constants, count, linked, linkedCount);
+	if (kernel != NULL) {
+		hm_dump_function("cs", function, "metal_dump=fn", constants, count);
 	}
 	if (kernel == NULL) {
 		/* the compiler's own sentence, passed through: it names the construct it refused */
@@ -2116,7 +2185,12 @@ hm_stage_in(id descriptor, hakios_metal_constant *out, unsigned count, unsigned 
 	hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, %u bytes of threadgroup memory\n",
 		 hakios_metal_kernel_name(kernel), hakios_metal_kernel_resource_count(kernel), hakios_metal_kernel_max_threads(kernel),
 		 hakios_metal_kernel_execution_width(kernel), hakios_metal_kernel_threadgroup_memory(kernel));
-	return [[NamiMetalComputePipelineState alloc] initWithHakiosDevice:self kernel:kernel descriptor:descriptor];
+	NamiMetalComputePipelineState *pso = [[NamiMetalComputePipelineState alloc] initWithHakiosDevice:self kernel:kernel descriptor:descriptor];
+	if (pso != nil && (linkedCount != 0 || ([descriptor respondsToSelector:@selector(supportAddingBinaryFunctions)] &&
+						[descriptor supportAddingBinaryFunctions]))) {
+		[pso hakiosSetBitcode:air constants:constants count:count linkedNames:linkedNames air:linkedAir types:linkedTypes];
+	}
+	return pso;
 }
 
 /* The base class demands a descriptor; Apple's own -newComputePipelineStateWithFunction: builds a
@@ -2309,9 +2383,19 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	if ([d maxVertexAmplificationCount] > 1) {
 		return [NSString stringWithFormat:@"maxVertexAmplificationCount %lu; profile 0 amplifies nothing (1)", (unsigned long)[d maxVertexAmplificationCount]];
 	}
-	/* linked visible AIR functions are compiled into the stage that calls them (hm_linked_of); binary ones are another GPU's code */
-	if ([[[d vertexLinkedFunctions] binaryFunctions] count] != 0 || [[[d fragmentLinkedFunctions] binaryFunctions] count] != 0) {
-		return @"linked binary functions are not served (another GPU's code); visible functions given as AIR are";
+	/* (GPU-55 G1.2) Linked visible functions (including AIR-backed binaryFunctions) are compiled into the stage.
+	 * Only refuse binaryFunctions that have no readable AIR bitcodeData. */
+	{
+		SEL bcSel = sel_getUid("bitcodeData");
+		for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ]) {
+			if (lf == [NSNull null]) continue;
+			for (id bf in [lf binaryFunctions] ?: @[]) {
+				NSData *bair = [bf respondsToSelector:bcSel] ? ((NSData *(*)(id, SEL))objc_msgSend)(bf, bcSel) : nil;
+				if (bair == nil || [bair length] == 0) {
+					return @"linked binary functions without AIR bitcode are not served (another GPU's code)";
+				}
+			}
+		}
 	}
 	if ([[d vertexPreloadedLibraries] count] != 0 || [[d fragmentPreloadedLibraries] count] != 0) {
 		return @"preloaded dynamic libraries are not served";
@@ -2382,37 +2466,11 @@ hm_describe_function(id f)
  * hakios_metal_program_new_bitcode_linked. Their AIR is kept alive by KEEP.
  */
 static unsigned
-hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linked *out, unsigned most, NSMutableArray *keep)
+hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linked *out, unsigned most,
+	     NSMutableArray *namesOut, NSMutableArray *airOut, NSMutableArray *typesOut)
 {
-	unsigned n = 0;
-	SEL bitcode = sel_getUid("bitcodeData");
-
-	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ]) {
-		if (lf == [NSNull null]) {
-			continue;
-		}
-		NSMutableArray *all = [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
-		if ([lf respondsToSelector:@selector(privateFunctions)]) {
-			[all addObjectsFromArray:[lf privateFunctions] ?: @[]];
-		}
-		for (id f in all) {
-			NSData *air = [f respondsToSelector:bitcode] ? hm_bitcode_for(f, label, NO) : nil;
-			const char *name = [[f name] UTF8String];
-
-			if (n == most || air == nil || [air length] == 0 || name == NULL) {
-				HM_ONCE("a linked function %s was not taken (%s)\n", name ? name : "?",
-					n == most ? "too many" : "no AIR to read");
-				continue;
-			}
-			[keep addObject:air];
-			[keep addObject:[f name]];
-			out[n].name = name;
-			out[n].bitcode = [air bytes];
-			out[n].size = [air length];
-			n++;
-		}
-	}
-	return n;
+	return hm_collect_linked(@[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ],
+				 label, out, most, namesOut, airOut, typesOut);
 }
 
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
@@ -2454,12 +2512,15 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 	}
 	format = hm_ca_b3a8_on() ? (unsigned)[[[descriptor colorAttachments] objectAtIndexedSubscript:0] pixelFormat] :
 		 (unsigned)hm_xr10_format([[[descriptor colorAttachments] objectAtIndexedSubscript:0] pixelFormat]);   /* (redfin hmv4, DSP-14) */
+	NSMutableArray *linkedNames = [NSMutableArray array];
+	NSMutableArray *linkedAir = [NSMutableArray array];
+	NSMutableArray *linkedTypes = [NSMutableArray array];
+	unsigned linkedCount = 0;
 	{
 		hakios_metal_constant vsConstants[64], fsConstants[64];
 		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
-		hakios_metal_linked linked[16];
-		NSMutableArray *keep = [NSMutableArray array];
-		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 16, keep);
+		hakios_metal_linked linked[256];
+		linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 256, linkedNames, linkedAir, linkedTypes);
 
 		if (linkedCount != 0) {
 			static unsigned told;
@@ -2626,6 +2687,13 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 			unsigned vcount = vs != nil ? hm_function_constants(vs, vc, 64) : 0;
 
 			[state hakiosKeepFragment:fsAir constants:fc count:count vertex:vsAir vsConstants:vc vsCount:vcount];
+		}
+		if (state != nil && (linkedCount != 0 ||
+				     ([descriptor respondsToSelector:@selector(supportAddingVertexBinaryFunctions)] &&
+				      [descriptor supportAddingVertexBinaryFunctions]) ||
+				     ([descriptor respondsToSelector:@selector(supportAddingFragmentBinaryFunctions)] &&
+				      [descriptor supportAddingFragmentBinaryFunctions]))) {
+			[state hakiosSetLinkedNames:linkedNames air:linkedAir types:linkedTypes descriptor:descriptor];
 		}
 		return state;
 	}

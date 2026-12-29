@@ -163,6 +163,7 @@ struct hakios_metal_kernel {
     std::shared_ptr<CompiledKernel> kernel;       // uniform kernel (shared with every command buffer that dispatched it)
     std::vector<uint8_t> bitcode;                 // (GPU-08/GPU-26) saved for lazy non-uniform & YCbCr variant compilation
     FunctionConstants constants;
+    std::vector<LinkedFunction> linked;           // (GPU-55 G1.2) MTLLinkedFunctions for VFT / direct visible calls
     std::mutex nuLock;
     std::shared_ptr<CompiledKernel> nonUniform;   // compiled lazily on first non-multiple dispatchThreads
     std::shared_ptr<CompiledKernel> packed;       // (GPU-46) ... on the first dispatch whose small groups are worth packing

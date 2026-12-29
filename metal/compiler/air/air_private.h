@@ -55,6 +55,20 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* A VISIBLE FUNCTION TABLE (`air.visible_function_table`, GPU-55 G1.2):
+    * backed by a read-only UBO of 32-bit function IDs at .binding (the Metal
+    * buffer index from air.location_index). Slot 0 means unset/null; 1..N name
+    * linked visible functions in options->linked order.
+    */
+   AIR_PTR_VFT,
+
+   /* A FUNCTION POINTER loaded out of a visible function table by
+    * `air.get_function_pointer_visible_function_table(table, idx)`: .offset
+    * holds the 32-bit function ID (0 = null, 1..N = linked function index + 1),
+    * .binding records the source VFT binding.
+    */
+   AIR_PTR_FN_ID,
 };
 
 struct air_ptr {
@@ -128,6 +142,7 @@ struct air_argbuf_member {
     * itself (Metal's constantDataAtIndex:), no descriptor and no binding of
     * its own -- a load of it reads the set, bound whole (air_argbuf.data_index). */
    bool data;
+   bool is_vft;            /* an `air.visible_function_table` member: AIR_PTR_VFT on load */
    unsigned size;
 };
 

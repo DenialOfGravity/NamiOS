@@ -3032,6 +3032,54 @@ sincos_op(struct air_ctx *c, const struct air_inst *in)
 
 /* -- the dispatcher ----------------------------------------------------- */
 
+static nir_def *
+vft_load_fn_id(struct air_ctx *c, struct air_val *table, nir_def *idx)
+{
+   if (!table)
+      return NULL;
+   if (table->kind == AIR_VAL_PTR_SELECT) {
+      nir_def *a = vft_load_fn_id(c, table->elems[0], idx);
+      nir_def *b = a ? vft_load_fn_id(c, table->elems[1], idx) : NULL;
+      return b ? nir_bcsel(&c->b, table->def, a, b) : NULL;
+   }
+   if (table->kind != AIR_VAL_PTR) {
+      air_error(c, "intrinsic: visible function table handle is not a pointer");
+      return NULL;
+   }
+   if (table->ptr.class == AIR_PTR_NONE)
+      return nir_imm_int(&c->b, 0);
+   if (table->ptr.class != AIR_PTR_VFT) {
+      air_error(c, "intrinsic: visible function table handle is not a visible_function_table");
+      return NULL;
+   }
+   nir_def *byte_off = nir_ishl_imm(&c->b, nir_u2u32(&c->b, idx), 2);
+   return nir_load_ubo(&c->b, 1, 32, nir_imm_int(&c->b, table->ptr.binding), byte_off,
+                       .align_mul = 4, .align_offset = 0, .range_base = 0, .range = ~0u);
+}
+
+static bool
+vft_get_op(struct air_ctx *c, const struct air_inst *in)
+{
+   if (in->num_operands < 3)
+      return air_error(c, "intrinsic: air.get_function_pointer_visible_function_table needs 2 arguments");
+   struct air_val *table = air_get(c, in->operands[1]);
+   nir_def *idx = air_get_ssa(c, in->operands[2]);
+   if (!table || !idx)
+      return false;
+   nir_def *fn_id = vft_load_fn_id(c, table, idx);
+   if (!fn_id)
+      return false;
+   const struct air_type *rt = in->base.type;
+   struct air_ptr p = {
+      .class = AIR_PTR_FN_ID,
+      .binding = table->kind == AIR_VAL_PTR ? table->ptr.binding : 0,
+      .offset = fn_id,
+      .pointee = (rt && rt->kind == AIR_TYPE_POINTER) ? rt->elem : NULL,
+   };
+   air_set(c, &in->base, air_val_ptr(c, p));
+   return true;
+}
+
 bool
 air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
@@ -3047,6 +3095,17 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
 
    if (!strcmp(n.part[0], "is_function_constant_defined"))
       return fc_defined_op(c, in);
+   if (!strcmp(n.part[0], "get_function_pointer_visible_function_table"))
+      return vft_get_op(c, in);
+   if (!strcmp(n.part[0], "get_null_visible_function_table")) {
+      const struct air_type *rt = in->base.type;
+      struct air_ptr np = {
+         .class = AIR_PTR_NONE,
+         .pointee = (rt && rt->kind == AIR_TYPE_POINTER) ? rt->elem : NULL,
+      };
+      air_set(c, &in->base, air_val_ptr(c, np));
+      return true;
+   }
    if (n.num >= 2 && !strcmp(n.part[0], "wg") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, false);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))

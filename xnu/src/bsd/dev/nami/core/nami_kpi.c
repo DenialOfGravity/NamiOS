@@ -564,7 +564,7 @@ nami_kpi_vfs_sync(void)
  * config/*.exports; used by NFC debug logging to compute nfcd's dyld cache slide.
  */
 kern_return_t
-nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out)
+nami_kpi_task_shared_region_start(task_t task, uint64_t *start_out)
 {
 	if (task == NULL || start_out == NULL) {
 		return KERN_INVALID_ARGUMENT;
@@ -573,8 +573,12 @@ nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out)
 	if (sr == NULL) {
 		return KERN_FAILURE;
 	}
-	kern_return_t kr = vm_shared_region_start_address(sr, start_out);
+	mach_vm_offset_t sr_start = 0;
+	kern_return_t kr = vm_shared_region_start_address(sr, &sr_start);
 	vm_shared_region_deallocate(sr);
+	if (kr == KERN_SUCCESS) {
+		*start_out = (uint64_t)sr_start;
+	}
 	return kr;
 }
 

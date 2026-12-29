@@ -242,7 +242,7 @@ int nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
         size_t valueSize, int trunc, int *changed);
 
 /* Shared region slide lookup (vm_shared_region_* are private VM KPIs, not exported). */
-kern_return_t nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out);
+kern_return_t nami_kpi_task_shared_region_start(task_t task, uint64_t *start_out);
 
 #ifdef BSD_KERNEL_PRIVATE
 #include <mach/message.h>

@@ -1445,7 +1445,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         cb->finish(CommandBuffer::kError);   // a blit that was refused: nothing of it reaches the GPU
         return;
     }
-    if (emptySkipOn() && cb->open_ == nullptr && cb->stream_.size() == 0 && cb->uses_.empty()) {
+    if (emptySkipOn() && cb->open_ == nullptr && cb->stream_.size() == 0 && cb->uses_.empty() && cb->sharedEvents_.empty()) {
         // (redfin ws-hm-perf) nothing recorded: not sent to the GPU (two kernel calls and a fence wait), completed by the
         // waiter in its turn, after every buffer committed before it -- what Metal promises of it. HM_EMPTY_SUBMIT=1: sent.
         std::unique_lock<std::mutex> g(lock_);
@@ -1682,7 +1682,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     {
         prof::Scope t(prof::kGpuSubmit);
         cb->kernelInAt_ = gpu_.transport().nowNs();   // (redfin hm-int8) HM_PROF=2 pace line
-        e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
+        e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_,
+                        cb->sharedEvents_.empty() ? nullptr : cb->sharedEvents_.data(),
+                        uint32_t(cb->sharedEvents_.size()));
         cb->kernelOutAt_ = gpu_.transport().nowNs();
     }
     if (e != 0) {
@@ -1750,8 +1752,12 @@ void CommandQueue::recoverAfterReset(CommandBuffer& hung, uint64_t faults) {
         const uint32_t old = cb.fence_;
         uint32_t fence = 0;
         const int e = cb.submittedRuns_.empty()
-                          ? gpu_.submit(id_, *cb.commands_, 0, cb.submittedWords_, cb.uses_, &fence)
-                          : gpu_.submit(id_, *cb.commands_, cb.submittedRuns_, cb.uses_, &fence);
+                          ? gpu_.submit(id_, *cb.commands_, 0, cb.submittedWords_, cb.uses_, &fence,
+                                        cb.sharedEvents_.empty() ? nullptr : cb.sharedEvents_.data(),
+                                        uint32_t(cb.sharedEvents_.size()))
+                          : gpu_.submit(id_, *cb.commands_, cb.submittedRuns_, cb.uses_, &fence,
+                                        cb.sharedEvents_.empty() ? nullptr : cb.sharedEvents_.data(),
+                                        uint32_t(cb.sharedEvents_.size()));
         if (e != 0) {
             render::notify("reset recovery: 2/3 buffer on fence " + std::to_string(old) + " not sent again: " + strerror(e));
             refused++;

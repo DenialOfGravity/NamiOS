@@ -852,6 +852,10 @@ int hakios_metal_cb_append(hakios_metal_cb *cb, hakios_metal_cb *other);
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length);
 /* something the caller could not record: the command buffer will end in HAKIOS_METAL_ERROR, saying WHY */
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
+/* (GPU-54 G1.4) Cross-process shared event GPU-ring synchronization */
+int hakios_metal_device_supports_shared_event(hakios_metal_device *dev);
+void hakios_metal_cb_wait_shared_event(hakios_metal_cb *cb, uint32_t mach_port, uint64_t value, uint64_t timeout_ns);
+void hakios_metal_cb_signal_shared_event(hakios_metal_cb *cb, uint32_t mach_port, uint64_t value);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
 void hakios_metal_cb_commit(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
 void hakios_metal_cb_wait(hakios_metal_cb *cb);

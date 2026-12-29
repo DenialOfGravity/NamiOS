@@ -292,6 +292,13 @@ public:
     bool generateMipmaps(const Texture& texture, const render::Options& options = render::Options{});
     // a blit the caller could not record (a buffer not in the GPU's memory, say): the buffer ends in the error state
     void refuse(const std::string& why) { fail(why); }
+    // (GPU-54 G1.4) Cross-process shared event wait/signal ops executed by the kernel GPU ring.
+    void waitSharedEvent(uint32_t port, uint64_t value, uint64_t timeoutNs = 0) {
+        if (port != 0) sharedEvents_.push_back(SharedEventOp{port, false, value, timeoutNs});
+    }
+    void signalSharedEvent(uint32_t port, uint64_t value) {
+        if (port != 0) sharedEvents_.push_back(SharedEventOp{port, true, value, 0});
+    }
     // a buffer it uses, kept alive until it completes (the owner may let go of it before that)
     void keep(std::shared_ptr<const Buffer> b) { kept_.push_back(std::move(b)); }
     // anything else it uses (a compiled kernel's words), the same way
@@ -1010,6 +1017,7 @@ private:
     struct UseSeen { const Bo* bo = nullptr; uint8_t flags = 0; };
     UseSeen useSeen_[256]{};
     std::vector<BoUse> uses_;
+    std::vector<SharedEventOp> sharedEvents_;   // (GPU-54 G1.4) kernel GPU-ring wait/signal shared events
     std::vector<std::shared_ptr<const Buffer>> kept_;   // the buffers it uses stay alive until it completes
     std::vector<std::shared_ptr<const void>> keptAny_;
     // (ws-hm-plugcpu) keepOnce/keepAliveOnce: addresses kept already, direct-mapped

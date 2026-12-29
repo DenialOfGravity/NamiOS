@@ -219,5 +219,15 @@ extern "C" void sweet_surface_task_disown(task_t task);
 extern "C" int sweet_surf_stats(char *buf, size_t len);
 extern "C" uint64_t sweet_surf_purged_count(void);
 
+/* GPU-54 G1.4: kernel-internal NamiSharedEvent KPI for cross-process GPU ring sync */
+extern "C" {
+void    *nami_shared_event_lookup_port(void *task, uint32_t port_name);
+void     nami_shared_event_retain(void *ev);
+void     nami_shared_event_release(void *ev);
+uint64_t nami_shared_event_value(void *ev);
+void     nami_shared_event_signal(void *ev, uint64_t value);
+int      nami_shared_event_wait(void *ev, uint64_t value, uint64_t timeout_ns); /* 0, ETIMEDOUT, EINTR, EINVAL */
+}
+
 #endif /* SWEET */
 #endif /* _SWEET_SURFACE_H */

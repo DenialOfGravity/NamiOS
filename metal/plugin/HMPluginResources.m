@@ -42,35 +42,178 @@ hm_msaa_fallback(void)
 }
 @end
 
+static Class
+hm_iosurface_shared_event_class(void)
+{
+	static Class cls;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		cls = NSClassFromString(@"IOSurfaceSharedEvent");
+	});
+	return cls;
+}
+
 @implementation NamiMetalEvent
 - (instancetype)initWithDevice:(id<MTLDevice>)device
+{
+	return [self initWithDevice:device options:0];
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device options:(NSUInteger)options
 {
 	self = [super init];
 	if (self != nil) {
 		_device = [device retain];
 		_lock = [[NSCondition alloc] init];
-		_listeners = [[NSMutableArray alloc] init];
+		Class iosCls = hm_iosurface_shared_event_class();
+		if (iosCls != Nil) {
+			const SEL initOptsSel = sel_getUid("initWithOptions:");
+			if ([iosCls instancesRespondToSelector:initOptsSel]) {
+				_iosEvent = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([iosCls alloc], initOptsSel, options);
+			} else {
+				_iosEvent = [[iosCls alloc] init];
+			}
+			if (_iosEvent != nil) {
+				const SEL portSel = sel_getUid("eventPort");
+				if ([_iosEvent respondsToSelector:portSel]) {
+					_eventPort = ((mach_port_t (*)(id, SEL))objc_msgSend)(_iosEvent, portSel);
+				}
+			}
+		}
+		if (_iosEvent == nil) {
+			_listeners = [[NSMutableArray alloc] init];
+		}
 	}
 	return self;
 }
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device machPort:(mach_port_t)machPort
+{
+	if (machPort == MACH_PORT_NULL) {
+		[self release];
+		return nil;
+	}
+	self = [super init];
+	if (self != nil) {
+		Class iosCls = hm_iosurface_shared_event_class();
+		const SEL initPortSel = sel_getUid("initWithMachPort:");
+		if (iosCls == Nil || ![iosCls instancesRespondToSelector:initPortSel]) {
+			[self release];
+			return nil;
+		}
+		/* -[IOSurfaceSharedEvent initWithMachPort:] takes its own +1 Mach send right and drops it in -dealloc. */
+		_iosEvent = ((id (*)(id, SEL, mach_port_t))objc_msgSend)([iosCls alloc], initPortSel, machPort);
+		if (_iosEvent == nil) {
+			[self release];
+			return nil;
+		}
+		const SEL portSel = sel_getUid("eventPort");
+		if ([_iosEvent respondsToSelector:portSel]) {
+			_eventPort = ((mach_port_t (*)(id, SEL))objc_msgSend)(_iosEvent, portSel);
+		}
+		if (_eventPort == MACH_PORT_NULL) {
+			[_iosEvent release];
+			_iosEvent = nil;
+			[self release];
+			return nil;
+		}
+		_device = [device retain];
+		_lock = [[NSCondition alloc] init];
+	}
+	return self;
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device sharedEventHandle:(MTLSharedEventHandle *)handle
+{
+	if (handle == nil) {
+		[self release];
+		return nil;
+	}
+	mach_port_t port = MACH_PORT_NULL;
+	const SEL portSel = sel_getUid("eventPort");
+	if ([handle respondsToSelector:portSel]) {
+		port = ((mach_port_t (*)(id, SEL))objc_msgSend)(handle, portSel);
+	}
+	if (port == MACH_PORT_NULL) {
+		[self release];
+		return nil;
+	}
+	self = [self initWithDevice:device machPort:port];
+	if (self != nil) {
+		NSString *lbl = [handle label];
+		if (lbl != nil) {
+			_label = [lbl copy];
+		}
+		const SEL traceSel = sel_getUid("labelTraceID");
+		if ([handle respondsToSelector:traceSel]) {
+			_labelTraceID = ((uint64_t (*)(id, SEL))objc_msgSend)(handle, traceSel);
+		}
+	}
+	return self;
+}
+
 - (void)dealloc
 {
+	_eventPort = MACH_PORT_NULL;
+	[_iosEvent release];
 	[_listeners release];
 	[_lock release];
 	[_label release];
 	[_device release];
 	[super dealloc];
 }
+
 - (id<MTLDevice>)device { return _device; }
-- (NSString *)label { return _label; }
+- (mach_port_t)eventPort { return _eventPort; }
+- (uint64_t)labelTraceID { return _labelTraceID; }
+- (id)IOSurfaceSharedEvent { return _iosEvent; }
+
+- (uint64_t)globalTraceObjectID
+{
+	const SEL sel = sel_getUid("globalTraceObjectID");
+	if (_iosEvent != nil && [_iosEvent respondsToSelector:sel]) {
+		return ((uint64_t (*)(id, SEL))objc_msgSend)(_iosEvent, sel);
+	}
+	return 0;
+}
+
+- (BOOL)supportsRollback
+{
+	const SEL sel = sel_getUid("supportsRollback");
+	if (_iosEvent != nil && [_iosEvent respondsToSelector:sel]) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(_iosEvent, sel);
+	}
+	return NO;
+}
+
+- (NSString *)label
+{
+	NSString *r;
+
+	[_lock lock];
+	r = [_label retain];
+	[_lock unlock];
+	return [r autorelease];
+}
+
 - (void)setLabel:(NSString *)label
 {
-	[label retain];
-	[_label release];
-	_label = label;
+	NSString *copy = [label copy];
+	NSString *old;
+
+	[_lock lock];
+	old = _label;
+	_label = copy;
+	[_lock unlock];
+	[old release];
 }
+
 - (uint64_t)signaledValue
 {
+	if (_iosEvent != nil) {
+		return ((uint64_t (*)(id, SEL))objc_msgSend)(_iosEvent, sel_getUid("signaledValue"));
+	}
 	uint64_t v;
 
 	[_lock lock];
@@ -78,18 +221,25 @@ hm_msaa_fallback(void)
 	[_lock unlock];
 	return v;
 }
+
 - (void)setSignaledValue:(uint64_t)value { [self hakiosSignal:value]; }
 
 /* the value set (a completing command buffer's signal, or the processor's), the waiters woken, and every listener whose
  * value it reaches called on its own dispatch queue, once */
 - (void)hakiosSignal:(uint64_t)value
 {
+	if (_iosEvent != nil) {
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(_iosEvent, sel_getUid("setSignaledValue:"), value);
+		return;
+	}
 	NSMutableArray *due = [NSMutableArray array];
 
 	[_lock lock];
-	_value = value;
+	if (value > _value) {
+		_value = value;
+	}
 	for (NSArray *l in [[_listeners copy] autorelease]) {
-		if ([[l objectAtIndex:0] unsignedLongLongValue] <= value) {
+		if ([[l objectAtIndex:0] unsignedLongLongValue] <= _value) {
 			[due addObject:l];
 			[_listeners removeObject:l];
 		}
@@ -108,20 +258,32 @@ hm_msaa_fallback(void)
 		});
 	}
 }
+
 - (BOOL)hakiosReached:(uint64_t)value
 {
 	return [self signaledValue] >= value;
 }
+
 - (void)hakiosWaitFor:(uint64_t)value
 {
+	if (_iosEvent != nil) {
+		while (![self waitUntilSignaledValue:value timeoutMS:60000]) {
+		}
+		return;
+	}
 	[_lock lock];
 	while (_value < value) {
 		[_lock wait];
 	}
 	[_lock unlock];
 }
+
 - (BOOL)hakiosWaitFor:(uint64_t)value seconds:(double)seconds
 {
+	if (_iosEvent != nil) {
+		const uint64_t ms = seconds <= 0.0 ? 0 : (uint64_t)(seconds * 1000.0 + 0.5);
+		return [self waitUntilSignaledValue:value timeoutMS:ms];
+	}
 	NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
 	BOOL reached;
 
@@ -132,13 +294,32 @@ hm_msaa_fallback(void)
 	[_lock unlock];
 	return reached;
 }
+
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
 {
-	BOOL now;
-
 	if (block == nil) {
 		return;
 	}
+	if (_iosEvent != nil && _eventPort != MACH_PORT_NULL) {
+		const SEL notifySel = sel_getUid("_notifyEventPort:event:atValue:block:");
+		if (listener != nil && [listener respondsToSelector:notifySel]) {
+			((void (*)(id, SEL, mach_port_t, id, uint64_t, MTLSharedEventNotificationBlock))objc_msgSend)(
+			    listener, notifySel, _eventPort, self, value, block);
+			return;
+		}
+		dispatch_queue_t q = [listener respondsToSelector:@selector(dispatchQueue)] ? [listener dispatchQueue] : nil;
+		MTLSharedEventNotificationBlock blk = [block copy];
+		[self retain];
+		dispatch_async(q != nil ? q : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+			[self hakiosWaitFor:value];
+			blk((id<MTLSharedEvent>)self, [self signaledValue]);
+			[blk release];
+			[self release];
+		});
+		return;
+	}
+	BOOL now;
+
 	[_lock lock];
 	now = _value >= value;
 	if (!now) {
@@ -156,8 +337,13 @@ hm_msaa_fallback(void)
 		});
 	}
 }
+
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
 {
+	if (_iosEvent != nil) {
+		return ((BOOL (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(
+		    _iosEvent, sel_getUid("waitUntilSignaledValue:timeoutMS:"), value, milliseconds);
+	}
 	NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)milliseconds / 1000.0];
 	BOOL reached;
 
@@ -168,9 +354,20 @@ hm_msaa_fallback(void)
 	[_lock unlock];
 	return reached;
 }
-- (id)newSharedEventHandle
+
+- (MTLSharedEventHandle *)newSharedEventHandle
 {
-	hm_refusal(self, _cmd, "has no handle another process could open (the value lives in this process alone); it returns nil");
+	if (_iosEvent == nil || _eventPort == MACH_PORT_NULL) {
+		hm_refusal(self, _cmd, "shared event has no backing IOSurfaceSharedEvent Mach port; it returns nil");
+		return nil;
+	}
+	Class hcls = NSClassFromString(@"MTLSharedEventHandle");
+	const SEL initEvSel = sel_getUid("initWithSharedEvent:");
+	if (hcls != Nil && [hcls instancesRespondToSelector:initEvSel]) {
+		/* Stock -[MTLSharedEventHandle initWithSharedEvent:] queries -eventPort (takes +1 send right), -label, and -labelTraceID. */
+		return ((MTLSharedEventHandle *(*)(id, SEL, id))objc_msgSend)([hcls alloc], initEvSel, self);
+	}
+	hm_refusal(self, _cmd, "MTLSharedEventHandle class is unavailable; it returns nil");
 	return nil;
 }
 @end

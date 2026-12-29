@@ -47,7 +47,8 @@ enum {
     NativeAdrenoParamsHostImport       = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsWaitFenceStatus  = 2,  /* GPU-51: WaitFence writes NativeAdrenoAbiWaitFenceReply when outSize allows */
     NativeAdrenoParamsBoAllocMap       = 4,  /* GPU-51: NativeAdrenoMethodBoAllocMap allocates + maps + returns CPU token */
-    NativeAdrenoParamsQueuePriority    = 8   /* GPU-54: 4-ring priority queues (CreateQueue + Submit priority flags) */
+    NativeAdrenoParamsQueuePriority    = 8,  /* GPU-54: 4-ring priority queues (CreateQueue + Submit priority flags) */
+    NativeAdrenoParamsSharedEvent      = 16  /* GPU-54 G1.4: cross-process NamiSharedEvent GPU-ring wait/signal sync */
 };
 /* GPU-54: 4-ring fence encoding (bits 30..31 = ring 0..3, bits 0..29 = 30-bit seq 1..0x3ffffffe) */
 enum {
@@ -172,6 +173,18 @@ struct NativeAdrenoAbiSubmit {
  */
 #define NativeAdrenoAbiSubmitPriorityShift  3u
 #define NativeAdrenoAbiSubmitPriorityMask   0x38u
+/*
+ * GPU-54 G1.4: flags bit 6: a NativeAdrenoAbiSubmitEventList and count NativeAdrenoAbiSubmitEvent entries follow
+ * the buffers (and optional NativeAdrenoAbiSubmitBoList). Wait entries block before the submission is queued to its
+ * GPU ring (without holding GPU locks); signal entries fire when this submission's GPU fence lands on its ring.
+ * Sent only when NativeAdrenoParamsSharedEvent is advertised.
+ */
+#define NativeAdrenoAbiSubmitEventListFlag  64u
+enum {
+    NativeAdrenoAbiMaxSubmitEvents = 16u,
+    NativeAdrenoSubmitEventWait    = 1u,  /* wait until NamiSharedEvent >= value before submitting IB */
+    NativeAdrenoSubmitEventSignal  = 2u   /* signal NamiSharedEvent to value when GPU fence lands */
+};
 struct NativeAdrenoAbiSubmitBoList {
     uint32_t count;
     uint32_t reserved;            /* zero */
@@ -180,6 +193,16 @@ struct NativeAdrenoAbiSubmitBo {
     uint64_t handle;
     uint32_t flags;               /* NativeAdrenoAbiSubmitBoWrite */
     uint32_t reserved;            /* zero */
+};
+struct NativeAdrenoAbiSubmitEventList {
+    uint32_t count;               /* 1..NativeAdrenoAbiMaxSubmitEvents */
+    uint32_t reserved;            /* zero */
+};
+struct NativeAdrenoAbiSubmitEvent {
+    uint32_t port;                /* IOSurfaceSharedEvent / NamiSharedEvent Mach port name in caller task */
+    uint32_t flags;               /* NativeAdrenoSubmitEventWait or NativeAdrenoSubmitEventSignal */
+    uint64_t value;               /* value to wait for or signal */
+    uint64_t timeout_ns;          /* wait timeout in ns (0 = kernel default 5s); ignored for signal */
 };
 struct NativeAdrenoAbiMetadata {
     uint64_t handle;              /* object identity */
@@ -261,6 +284,8 @@ static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 416, "ABI submit layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitEventList) == 8, "ABI submit event list layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitEvent) == 24, "ABI submit event layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");

@@ -3887,4 +3887,25 @@ hm_refuse_sampler(NSString *why)
 	return [[NamiMetalEvent alloc] initWithDevice:(id<MTLDevice>)self];
 }
 
+- (id)newSharedEventWithOptions:(NSUInteger)options
+{
+	return [[NamiMetalEvent alloc] initWithDevice:(id<MTLDevice>)self options:options];
+}
+
+- (id)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle
+{
+	if (sharedEventHandle == nil) {
+		return nil;
+	}
+	return [[NamiMetalEvent alloc] initWithDevice:(id<MTLDevice>)self sharedEventHandle:sharedEventHandle];
+}
+
+- (id)newSharedEventWithMachPort:(mach_port_t)machPort
+{
+	if (machPort == MACH_PORT_NULL) {
+		return nil;
+	}
+	return [[NamiMetalEvent alloc] initWithDevice:(id<MTLDevice>)self machPort:machPort];
+}
+
 @end

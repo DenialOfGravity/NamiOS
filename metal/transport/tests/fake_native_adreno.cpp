@@ -5,10 +5,13 @@
 #include <IOSurface/IOSurfaceRef.h>
 
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 
 #include "NativeAdrenoABI.h"
 #include "native_adreno_transport.hpp"
@@ -41,6 +44,10 @@ struct Bo {
     uint32_t kcohWriteFence[NativeAdrenoMaxRings] = {}; // (GPU-48 B7 / GPU-54) per-ring fence of kcoh jobs that wrote it
 };
 
+struct FakeSharedEvent {
+    uint64_t value = 0;
+};
+
 struct Service {
     FakeGpu* gpu = nullptr;
     bool open = false;
@@ -50,15 +57,21 @@ struct Service {
     uint64_t nextQueue = 1;
     uint32_t ringSeq[NativeAdrenoMaxRings] = {};   // (GPU-54) per-ring 30-bit seq counter
     std::map<uint32_t, uint32_t> taggedToFakeFence; // (GPU-54) ring-tagged fence -> FakeGpu internal fence
+    std::vector<std::thread> eventWorkers;          // (GPU-54 G1.4) pending fence->event signal workers
     Counts counts;
 };
 
 std::recursive_mutex gLock;
+std::mutex gEventsLock;
+std::condition_variable gEventsCv;
+std::map<uint32_t, std::shared_ptr<FakeSharedEvent>> gSharedEvents;
+uint32_t gNextEventPort = 1;
 bool gFlagsAccepted = false;   // (redfin hm-int5) setSubmitFlagsAccepted
 bool gKcoh = false;            // (redfin xnu 1314) setKernelCoherent
 bool gKcohLockSkipsWhileBusy = false;   // (GPU-48 B7) simulate nami.gpu.surf_coh=1 skip-while-busy
 bool gFastAbi = true;                   // (GPU-51 Perf #9) advertise BoAllocMap + WaitFence inline status
 bool gQueuePriorityAbi = true;          // (GPU-54) advertise NativeAdrenoParamsQueuePriority
+bool gSharedEventAbi = true;            // (GPU-54 G1.4) advertise NativeAdrenoParamsSharedEvent
 bool gFenceRingTagging = false;         // (GPU-54) encode 2-bit ring tag in Submit fences
 // one service per installed FakeGpu (tests make several rigs at once); the newest is what IOServiceOpen opens, and a
 // connection is the service's index + 0x4147 << 8
@@ -132,7 +145,8 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         rp->output_bits = 36;
         rp->flags = NativeAdrenoParamsHostImport |
                     (gFastAbi ? (NativeAdrenoParamsWaitFenceStatus | NativeAdrenoParamsBoAllocMap) : 0u) |
-                    (gQueuePriorityAbi ? uint32_t(NativeAdrenoParamsQueuePriority) : 0u);
+                    (gQueuePriorityAbi ? uint32_t(NativeAdrenoParamsQueuePriority) : 0u) |
+                    (gSharedEventAbi ? uint32_t(NativeAdrenoParamsSharedEvent) : 0u);
         rp->max_bo_bytes = 1ull << NativeAdrenoAbiMaxBoBytesShift;
         return kIOReturnSuccess;
     }
@@ -274,22 +288,19 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
     }
     case NativeAdrenoMethodBoCpuUnmap: return kIOReturnSuccess;
     case NativeAdrenoMethodSubmit: {
-        // (xnu 1258/1314, with setKernelCoherent) bit 1 the BO list after the struct, bit 2 the kernel's cache maintenance
-        const bool listed = gKcoh && in != nullptr && inSize > sizeof(NativeAdrenoAbiSubmit) &&
-                            (static_cast<const NativeAdrenoAbiSubmit*>(in)->flags & NativeAdrenoAbiSubmitBoListFlag);
-        if (!listed) {
-            IN(NativeAdrenoAbiSubmit);
-            (void)rq;
-        }
+        if (in == nullptr || inSize < sizeof(NativeAdrenoAbiSubmit)) return kIOReturnBadArgument;
         const NativeAdrenoAbiSubmit* rq = static_cast<const NativeAdrenoAbiSubmit*>(in);
+        size_t pos = sizeof(NativeAdrenoAbiSubmit);
         uint32_t lflags = 0;
         std::vector<Bo*> kcohWrittenBos;
-        if (listed) {
-            const auto* l = reinterpret_cast<const NativeAdrenoAbiSubmitBoList*>(rq + 1);
+        if ((rq->flags & NativeAdrenoAbiSubmitBoListFlag) != 0) {
+            if (!gKcoh || inSize < pos + sizeof(NativeAdrenoAbiSubmitBoList)) return kIOReturnBadArgument;
+            const auto* l = reinterpret_cast<const NativeAdrenoAbiSubmitBoList*>(static_cast<const uint8_t*>(in) + pos);
             const auto* lb = reinterpret_cast<const NativeAdrenoAbiSubmitBo*>(l + 1);
-            if (inSize != sizeof(*rq) + sizeof(*l) + l->count * sizeof(*lb) ||
+            if (l->reserved != 0 || l->count > (inSize - pos - sizeof(*l)) / sizeof(*lb) ||
                 (rq->flags & NativeAdrenoAbiSubmitKernelCoherent) == 0) return kIOReturnBadArgument;
-            lflags = rq->flags & (NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent);
+            pos += sizeof(*l) + l->count * sizeof(*lb);
+            lflags |= rq->flags & (NativeAdrenoAbiSubmitBoListFlag | NativeAdrenoAbiSubmitKernelCoherent);
             s.counts.kcohSubmits++;
             for (uint32_t i = 0; i < l->count; i++) {
                 auto b = s.bos.find(lb[i].handle);
@@ -304,10 +315,40 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
                 }
             }
         }
+        // (GPU-54 G1.4) Optional cross-process shared event wait/signal list follows optional BoList.
+        struct PendingEvWait { std::shared_ptr<FakeSharedEvent> ev; uint64_t val; uint64_t tmoNs; };
+        struct PendingEvSig  { std::shared_ptr<FakeSharedEvent> ev; uint64_t val; };
+        std::vector<PendingEvWait> evWaits;
+        std::vector<PendingEvSig> evSigs;
+        if ((rq->flags & NativeAdrenoAbiSubmitEventListFlag) != 0) {
+            if (!gSharedEventAbi || inSize < pos + sizeof(NativeAdrenoAbiSubmitEventList)) return kIOReturnBadArgument;
+            const auto* el = reinterpret_cast<const NativeAdrenoAbiSubmitEventList*>(static_cast<const uint8_t*>(in) + pos);
+            const auto* evs = reinterpret_cast<const NativeAdrenoAbiSubmitEvent*>(el + 1);
+            if (el->reserved != 0 || el->count == 0 || el->count > NativeAdrenoAbiMaxSubmitEvents ||
+                el->count > (inSize - pos - sizeof(*el)) / sizeof(*evs)) return kIOReturnBadArgument;
+            pos += sizeof(*el) + el->count * sizeof(*evs);
+            lflags |= NativeAdrenoAbiSubmitEventListFlag;
+            std::lock_guard<std::mutex> eg(gEventsLock);
+            for (uint32_t i = 0; i < el->count; i++) {
+                if (evs[i].port == 0 ||
+                    (evs[i].flags != NativeAdrenoSubmitEventWait && evs[i].flags != NativeAdrenoSubmitEventSignal)) {
+                    return kIOReturnBadArgument;
+                }
+                auto eit = gSharedEvents.find(evs[i].port);
+                if (eit == gSharedEvents.end()) return kIOReturnBadArgument;
+                if (evs[i].flags == NativeAdrenoSubmitEventWait) {
+                    evWaits.push_back(PendingEvWait{eit->second, evs[i].value, evs[i].timeout_ns});
+                } else {
+                    evSigs.push_back(PendingEvSig{eit->second, evs[i].value});
+                }
+            }
+            s.counts.eventSubmits++;
+        }
+        if (inSize != pos) return kIOReturnBadArgument;
         OUT(NativeAdrenoAbiSubmitReply);
         // (redfin hm-int5) flags: refused as every kernel so far does, unless setSubmitFlagsAccepted (HM_GATE_FLAG's kernel)
         // (ws-hm-int6) as redfin xnu 1105 (ws-int-k2): bit 0, and the surface id in bits 8-31; bits 1-2 = bolist/kcoh
-        // (GPU-54) bits 3..5 = optional per-submit priority when gQueuePriorityAbi is on
+        // (GPU-54) bits 3..5 = optional per-submit priority when gQueuePriorityAbi is on; bit 6 = event list
         const uint32_t prioMask = gQueuePriorityAbi ? NativeAdrenoAbiSubmitPriorityMask : 0u;
         const uint32_t allowedExtra = lflags | prioMask;
         if (rq->buffer_count == 0 || rq->buffer_count > NativeAdrenoAbiMaxBuffers ||
@@ -318,6 +359,25 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         if (effPrio == NativeAdrenoPriorityDefault && rq->queue != 0) {
             auto qit = s.queues.find(rq->queue);
             if (qit != s.queues.end()) effPrio = qit->second;
+        }
+        // (GPU-54 G1.4) Wait phase: release gLock so other clients/queues can submit & signal without deadlocking!
+        if (!evWaits.empty()) {
+            for (const auto& w : evWaits) {
+                s.counts.eventWaits++;
+                const uint64_t tmoNs = w.tmoNs != 0 ? w.tmoNs : 5000000000ULL;
+                gLock.unlock();
+                bool reached = false;
+                {
+                    std::unique_lock<std::mutex> eg(gEventsLock);
+                    reached = gEventsCv.wait_for(eg, std::chrono::nanoseconds(tmoNs),
+                                                 [&] { return w.ev->value >= w.val; });
+                }
+                gLock.lock();
+                if (!reached) {
+                    s.counts.eventWaitTimeouts++;
+                    return kIOReturnTimeout;
+                }
+            }
         }
         if (rq->reserved & 1u) s.counts.flaggedSubmits++;
         s.counts.lastSubmitFlags = rq->reserved;
@@ -370,6 +430,40 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         s.counts.lastSubmitBytes = ib.bytes;
         s.counts.lastSubmitFence = retFence;
         rp->fence = retFence;
+        // (GPU-54 G1.4) Fire signal events when sub.fence completes on FakeGpu (async worker simulates gpu_irq -> gpu_event_worker).
+        if (!evSigs.empty()) {
+            MsmWaitFence poll{};
+            poll.fence = sub.fence;
+            poll.timeout = MsmTimespec{0, 0};
+            if (gpu.call(kWaitFence, &poll, sizeof(poll)) == 0) {
+                std::lock_guard<std::mutex> eg(gEventsLock);
+                for (const auto& sg : evSigs) {
+                    if (sg.val > sg.ev->value) sg.ev->value = sg.val;
+                    s.counts.eventSignals++;
+                }
+                gEventsCv.notify_all();
+            } else {
+                FakeGpu* gpuPtr = &gpu;
+                Service* svPtr = &s;
+                const uint32_t waitFenceId = sub.fence;
+                s.eventWorkers.emplace_back([gpuPtr, svPtr, waitFenceId, evSigs = std::move(evSigs)]() {
+                    const int64_t at = gpuPtr->nowNs() + 5000000000LL;
+                    MsmWaitFence w{};
+                    w.fence = waitFenceId;
+                    w.timeout = MsmTimespec{at / 1000000000, at % 1000000000};
+                    (void)gpuPtr->call(kWaitFence, &w, sizeof(w));
+                    {
+                        std::lock_guard<std::mutex> eg(gEventsLock);
+                        for (const auto& sg : evSigs) {
+                            if (sg.val > sg.ev->value) sg.ev->value = sg.val;
+                        }
+                        gEventsCv.notify_all();
+                    }
+                    std::lock_guard<std::recursive_mutex> lg(gLock);
+                    svPtr->counts.eventSignals += uint32_t(evSigs.size());
+                });
+            }
+        }
         return kIOReturnSuccess;
     }
     case NativeAdrenoMethodWaitFence: {
@@ -462,6 +556,19 @@ void install(FakeGpu* fake) {
 }
 
 void uninstall(FakeGpu* fake) {
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard<std::recursive_mutex> g(gLock);
+        for (auto& sv : gServices) {
+            if (sv && (fake == nullptr || sv->gpu == fake)) {
+                for (auto& th : sv->eventWorkers) {
+                    if (th.joinable()) toJoin.push_back(std::move(th));
+                }
+                sv->eventWorkers.clear();
+            }
+        }
+    }
+    for (auto& th : toJoin) th.join();
     std::lock_guard<std::recursive_mutex> g(gLock);
     for (auto& sv : gServices) {
         if (sv && (fake == nullptr || sv->gpu == fake)) {
@@ -502,6 +609,47 @@ void setRingSeq(uint32_t ring, uint32_t seq) {
     if (gLast != nullptr && ring < NativeAdrenoMaxRings) {
         gLast->ringSeq[ring] = seq & NativeAdrenoFenceSeqMask;
     }
+}
+
+void setSharedEventAbi(bool on) { gSharedEventAbi = on; }
+
+uint32_t createSharedEvent(uint64_t initialValue) {
+    std::lock_guard<std::mutex> eg(gEventsLock);
+    const uint32_t port = gNextEventPort++;
+    auto ev = std::make_shared<FakeSharedEvent>();
+    ev->value = initialValue;
+    gSharedEvents[port] = std::move(ev);
+    return port;
+}
+
+void destroySharedEvents() {
+    std::lock_guard<std::mutex> eg(gEventsLock);
+    gSharedEvents.clear();
+    gEventsCv.notify_all();
+}
+
+uint64_t sharedEventValue(uint32_t port) {
+    std::lock_guard<std::mutex> eg(gEventsLock);
+    auto it = gSharedEvents.find(port);
+    return it != gSharedEvents.end() ? it->second->value : 0;
+}
+
+void signalSharedEvent(uint32_t port, uint64_t value) {
+    std::lock_guard<std::mutex> eg(gEventsLock);
+    auto it = gSharedEvents.find(port);
+    if (it != gSharedEvents.end() && value > it->second->value) {
+        it->second->value = value;
+        gEventsCv.notify_all();
+    }
+}
+
+bool waitSharedEvent(uint32_t port, uint64_t value, uint64_t timeoutMs) {
+    std::unique_lock<std::mutex> eg(gEventsLock);
+    auto it = gSharedEvents.find(port);
+    if (it == gSharedEvents.end()) return false;
+    auto ev = it->second;
+    return gEventsCv.wait_for(eg, std::chrono::milliseconds(timeoutMs),
+                              [&] { return ev->value >= value; });
 }
 
 void setSurfaceSeed(uint32_t id, uint32_t seed) {
@@ -692,6 +840,10 @@ public:
     void* map(uint32_t h, uint64_t s) override { return t_->map(h, s); }
     void unmap(uint32_t h, void* a) override { t_->unmap(h, a); }
     int64_t nowNs() override { return t_->nowNs(); }
+    bool supportsSharedEvent() const override { return t_->supportsSharedEvent(); }
+    int submitWithEvents(MsmGemSubmit& submit, const SharedEventOp* events, uint32_t eventCount) override {
+        return t_->submitWithEvents(submit, events, eventCount);
+    }
     // (redfin ui90) HM_HEAP: the slab's blocks to the FakeGpu (the transport's handles are the fake service's, its own)
     void noteBlock(uint32_t h, uint64_t o, uint64_t s, bool live) override { fake_->noteBlock(h, o, s, live); }
 

@@ -1254,3 +1254,201 @@ TEST(transport_gpu54_kcoh_four_ring_cpu_access_waits_all_rings) {
     r.gpu->closeQueue(q3);
     surf.reset();
 }
+
+// GPU-54 G1.4: cross-client shared event wait/signal ordering across GPU rings.
+// Client A encodes signal on Ring 2 while paused; Client B encodes wait on Ring 1 (separate connection/process).
+// Resuming Client A fires its Ring 2 fence -> signals shared event automatically -> unblocks Client B on Ring 1.
+TEST(transport_gpu54_shared_event_cross_client_ring_order) {
+    fakena::setFenceRingTagging(true);
+    struct Restore {
+        ~Restore() {
+            fakena::setFenceRingTagging(false);
+            fakena::destroySharedEvents();
+        }
+    } restore;
+
+    Rig clientA;
+    Rig clientB;
+    CHECK(clientA.gpu->supportsSharedEvent());
+    CHECK(clientB.gpu->supportsSharedEvent());
+
+    const uint32_t evAtoB = fakena::createSharedEvent(0);
+    const uint32_t evBdone = fakena::createSharedEvent(0);
+
+    std::string why;
+    auto qA = CommandQueue::make(*clientA.gpu, &why);
+    auto qB = CommandQueue::make(*clientB.gpu, &why);
+    CHECK(qA != nullptr && qB != nullptr);
+    if (qA == nullptr || qB == nullptr) return;
+    qA->setPriority(NativeAdrenoPriorityNormal);   // Ring 2
+    qB->setPriority(NativeAdrenoPriorityHigh);     // Ring 1
+
+    auto dstA = newBuffer(*clientA.gpu, 64, &why);
+    auto dstB = newBuffer(*clientB.gpu, 64, &why);
+    CHECK(dstA != nullptr && dstB != nullptr);
+    if (dstA == nullptr || dstB == nullptr) return;
+    memset(dstA->contents(), 0, 64);
+    memset(dstB->contents(), 0, 64);
+
+    // Pause Client A so its Ring 2 submission stays in flight while Client B submits a Ring 1 wait.
+    clientA.fake->pause();
+    auto cbA = qA->commandBuffer();
+    CHECK(cbA->fill(*dstA, 0, 4, 0xAA));
+    cbA->signalSharedEvent(evAtoB, 1);
+    cbA->commit();   // fire-and-forget: Client A does NOT waitUntilCompleted before Client B starts waiting
+
+    std::atomic<bool> bDone{false};
+    auto cbB = qB->commandBuffer();
+    CHECK(cbB->fill(*dstB, 0, 4, 0xBB));
+    cbB->waitSharedEvent(evAtoB, 1, 2000000000ULL);
+    cbB->signalSharedEvent(evBdone, 1);
+    std::thread bSubmit([&] {
+        cbB->commit();
+        cbB->waitUntilCompleted();
+        bDone.store(true);
+    });
+
+    // While Client A's GPU work has not landed, Client B must remain blocked and events must stay 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK_EQ(fakena::sharedEventValue(evAtoB), 0ull);
+    CHECK_EQ(fakena::sharedEventValue(evBdone), 0ull);
+    CHECK(!bDone.load());
+
+    // Resume Client A -> Ring 2 fence lands -> kernel signals evAtoB=1 -> Client B Ring 1 unblocks and signals evBdone=1.
+    clientA.fake->resume();
+    CHECK(fakena::waitSharedEvent(evBdone, 1, 2000));
+    bSubmit.join();
+    cbA->waitUntilCompleted();
+
+    CHECK_EQ(cbA->status(), CommandBuffer::kCompleted);
+    CHECK_EQ(cbB->status(), CommandBuffer::kCompleted);
+    CHECK_EQ(fakena::sharedEventValue(evAtoB), 1ull);
+    CHECK_EQ(fakena::sharedEventValue(evBdone), 1ull);
+    CHECK_EQ(static_cast<uint8_t*>(dstA->contents())[0], 0xAAu);
+    CHECK_EQ(static_cast<uint8_t*>(dstB->contents())[0], 0xBBu);
+    CHECK(fakena::counts().eventWaits >= 1u);
+    CHECK(fakena::counts().eventSignals >= 1u);
+}
+
+// GPU-54 G1.4: two queues sharing one NativeAdreno transport must never deadlock when Queue 1 blocks on an event
+// that Queue 2 signals (NativeAdreno::lock_ must be released around blocking Submit event waits).
+TEST(transport_gpu54_shared_event_same_client_two_queues_no_deadlock) {
+    struct Restore {
+        ~Restore() { fakena::destroySharedEvents(); }
+    } restore;
+
+    Rig r;
+    const uint32_t evPort = fakena::createSharedEvent(0);
+    std::string why;
+    auto qWait = CommandQueue::make(*r.gpu, &why);
+    auto qSig = CommandQueue::make(*r.gpu, &why);
+    CHECK(qWait != nullptr && qSig != nullptr);
+    if (qWait == nullptr || qSig == nullptr) return;
+    qWait->setPriority(NativeAdrenoPriorityHigh);
+    qSig->setPriority(NativeAdrenoPriorityNormal);
+
+    auto cbWait = qWait->commandBuffer();
+    cbWait->waitSharedEvent(evPort, 7, 2000000000ULL);
+    std::thread waiter([&] {
+        cbWait->commit();
+        cbWait->waitUntilCompleted();
+    });
+
+    // Give qWait time to enter NativeAdrenoMethodSubmit and block on evPort == 7.
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    CHECK_EQ(fakena::sharedEventValue(evPort), 0ull);
+
+    // Event-only signal CB on qSig (zero draws/blits): must NOT be skipped by emptySkipOn() and must not deadlock.
+    auto cbSig = qSig->commandBuffer();
+    cbSig->signalSharedEvent(evPort, 7);
+    cbSig->commit();
+    cbSig->waitUntilCompleted();
+
+    waiter.join();
+    CHECK_EQ(cbSig->status(), CommandBuffer::kCompleted);
+    CHECK_EQ(cbWait->status(), CommandBuffer::kCompleted);
+    CHECK_EQ(fakena::sharedEventValue(evPort), 7ull);
+}
+
+// GPU-54 G1.4: timeout when an event is never signaled, and recovery when a GPU reset forces a signaling fence.
+TEST(transport_gpu54_shared_event_timeout_and_recovery) {
+    struct Restore {
+        ~Restore() { fakena::destroySharedEvents(); }
+    } restore;
+
+    Rig r;
+    std::string why;
+    auto q = CommandQueue::make(*r.gpu, &why);
+    CHECK(q != nullptr);
+    if (q == nullptr) return;
+
+    // Part 1: unsignaled event times out cleanly, failing the CB without firing its downstream signal.
+    const uint32_t evNever = fakena::createSharedEvent(0);
+    const uint32_t evDownstream = fakena::createSharedEvent(0);
+    auto cbTimeout = q->commandBuffer();
+    cbTimeout->waitSharedEvent(evNever, 99, 40000000ULL);   // 40 ms
+    cbTimeout->signalSharedEvent(evDownstream, 1);
+    cbTimeout->commit();
+    cbTimeout->waitUntilCompleted();
+
+    CHECK_EQ(cbTimeout->status(), CommandBuffer::kError);
+    CHECK_EQ(fakena::sharedEventValue(evDownstream), 0ull);
+    CHECK(fakena::counts().eventWaitTimeouts >= 1u);
+
+    // Part 2: GPU fault/recovery forces the signaling fence so waiters on that event unblock cleanly instead of hanging.
+    const uint32_t evRecover = fakena::createSharedEvent(0);
+    int err = 0;
+    auto badIb = r.gpu->newBo(4096, 0, &err);
+    CHECK(badIb != nullptr);
+    if (badIb == nullptr) return;
+    auto badWords = memWrite(0xdeadbeef0000ULL, {0x1u});   // unmapped GPU VA -> triggers FakeGpu fault + recovery
+    memcpy(badIb->cpu(), badWords.data(), 4 * badWords.size());
+
+    r.fake->pause();
+    const SharedEventOp sigOp{evRecover, true, 5, 0};
+    uint32_t faultFence = 0;
+    CHECK_EQ(r.gpu->submit(0, *badIb, 0, uint32_t(badWords.size()), {}, &faultFence, &sigOp, 1), 0);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_EQ(fakena::sharedEventValue(evRecover), 0ull);
+    r.fake->resume();
+
+    CHECK(fakena::waitSharedEvent(evRecover, 5, 2000));
+    CHECK_EQ(r.gpu->wait(0, faultFence, 2000000000LL), ETIMEDOUT);
+    CHECK_EQ(fakena::sharedEventValue(evRecover), 5ull);
+    CHECK(r.gpu->faults() >= 1ull);
+}
+
+// GPU-54 G1.4: backward compatibility when kernel does not advertise NativeAdrenoParamsSharedEvent.
+TEST(transport_gpu54_shared_event_backward_compat) {
+    fakena::setSharedEventAbi(false);
+    struct Restore {
+        ~Restore() {
+            fakena::setSharedEventAbi(true);
+            fakena::destroySharedEvents();
+        }
+    } restore;
+
+    Rig r;
+    CHECK(!r.gpu->supportsSharedEvent());
+
+    int e = 0;
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    auto dst = r.gpu->newBo(4096, 0, &e);
+    CHECK(ib != nullptr && dst != nullptr);
+    if (ib == nullptr || dst == nullptr) return;
+    auto w = memWrite(dst->gpuAddress(), {0x12345678u});
+    memcpy(ib->cpu(), w.data(), 4 * w.size());
+
+    const uint32_t evPort = fakena::createSharedEvent(0);
+    const SharedEventOp evOp{evPort, true, 1, 0};
+    uint32_t fence = 0;
+    CHECK_EQ(r.gpu->submit(0, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence, &evOp, 1), ENOSYS);
+
+    // Normal submissions without shared events continue working cleanly.
+    CHECK_EQ(r.gpu->submit(0, *ib, 0, uint32_t(w.size()), {{dst.get(), true}}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(0, fence, 1000000000LL), 0);
+    uint32_t got = 0;
+    memcpy(&got, dst->cpu(), 4);
+    CHECK_EQ(got, 0x12345678u);
+}

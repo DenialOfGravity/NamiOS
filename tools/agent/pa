@@ -269,14 +269,16 @@ pick_host() {	# -> 192.168.7.2 (USB) or the Wi-Fi address
 	echo 192.168.7.2
 }
 ssh_to() { local h=$1; shift; timeout "${PA_SSH_TIMEOUT:-300}" ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no \
-	-o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR -o BatchMode=yes "root@$h" "$@"; }
+	-o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
+	-o LogLevel=ERROR -o BatchMode=yes "root@$h" "$@"; }
 
 # Dual-boot OS version guard (iOS 16 = Darwin 22.x on sda19 vs iOS 27 = Darwin >= 25.x on sda20).
 pa27_phone_os() {	# prints: "ios27 <rel>" | "ios16 <rel>" | "unknown"
 	local h rel maj
 	h=$(pick_host 2>/dev/null || echo 192.168.7.2)
 	rel=$(timeout 5 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-		-o ConnectTimeout=3 -o LogLevel=ERROR -o BatchMode=yes "root@$h" \
+		-o ConnectTimeout=3 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
+		-o LogLevel=ERROR -o BatchMode=yes "root@$h" \
 		'/var/local/bin/sctl kern.osrelease 2>/dev/null || /var/local/bin/toybox uname -r 2>/dev/null || uname -r 2>/dev/null' 2>/dev/null </dev/null \
 		| grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
 	[ -n "$rel" ] || { echo "unknown"; return 0; }
@@ -345,7 +347,10 @@ pa_klog() {
 	[ -n "$pa" ] || { echo "no KLOG_PA known (last-boot.txt / collector): give it"; return 2; }
 	PA_HOST=$(pick_host) run "klog $pa --out $f --also-default" | tail -2
 	[ -s "$f" ] || { rm -f "$f"; return 1; }
-	echo "PA $pa: $(wc -l < "$f") lines, panic $(grep -c 'panic(' "$f"), CRASH $(grep -c CRASH "$f"), watchdog $(grep -ci watchdog "$f") -> logs/klog.txt"
+	local _rc_spawns _crash_n
+	_rc_spawns=$(grep -c 'ReportCrashService' "$f" || true)
+	_crash_n=$(grep -v 'ReportCrashService' "$f" | grep -c 'CRASH' || true)
+	echo "PA $pa: $(wc -l < "$f") lines, panic $(grep -c 'panic(' "$f"), CRASH ${_crash_n:-0} (ReportCrashService spawns ${_rc_spawns:-0}), watchdog $(grep -ci watchdog "$f") -> logs/klog.txt"
 	if [ -n "$dg" ]; then python3 "$T/logdigest.py" "$f" --label logs/klog.txt "${win[@]}" ${grep:+--grep "$grep"} || rc=$?
 	elif [ -n "$count" ]; then echo "count /$count/: $(python3 "$T/logdigest.py" "$f" "${win[@]}" --grep "$count" --lines 1 | tail -1 | sed 's/^(\([0-9]*\) of.*/\1/')"
 	else python3 "$T/logdigest.py" "$f" --label logs/klog.txt "${win[@]}" ${grep:+--grep "$grep"} --lines "$tail" || rc=$?; fi
@@ -399,7 +404,14 @@ EOF
 	u=$(sed -n 's/^kern\.uuid: *\([0-9A-Fa-f-]\{36\}\).*/\1/p' <<<"$ph" | head -1)
 	bt=$(sed -n 's/^kern\.boottime: *\([0-9a-fA-F]\{16,\}\).*/\1/p' <<<"$ph" | head -1)
 	st=$(PF="$P" P="$P" python3 -I "$T/phonelog.py" status ${u:+--uuid "$u"} ${bt:+--boottime "$bt"} 2>&1)
-	ST="$st" FB="$fb" PH="$ph" NOW="$now" HOST="$h" JSON="$json" SHORT="$short" PF="$P" python3 - <<'EOF'
+	local c_mount=${PA_WIN_C_MOUNT:-/mnt/c} c_low=${PA_WIN_C_LOW_GB:-30} c_free_gb="" c_warn=""
+	if [ -d "$c_mount" ]; then
+		c_free_gb=$(df -BG --output=avail "$c_mount" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/, "", $1); print $1}')
+		if [[ $c_free_gb =~ ^[0-9]+$ ]] && [ "$c_free_gb" -lt "$c_low" ]; then
+			c_warn="WARNING: Windows C: low (${c_free_gb} GB free; WSL ext4.vhdx risk)"
+		fi
+	fi
+	ST="$st" FB="$fb" PH="$ph" NOW="$now" HOST="$h" JSON="$json" SHORT="$short" PF="$P" C_WARN="$c_warn" C_FREE_GB="$c_free_gb" python3 - <<'EOF'
 import json, os
 ph = os.environ['PH']; host = os.environ['HOST']
 try: now = json.loads(os.environ['NOW'] or '{}')
@@ -459,6 +471,9 @@ try:
 except Exception:
     st['temp_overrides'] = 'none'
 out['state'] = st
+c_warn = os.environ.get('C_WARN', '').strip()
+if c_warn:
+    out['host_disk_warning'] = c_warn
 if os.environ['JSON']:
     print(json.dumps(out, separators=(',', ':')))
 elif os.environ.get('SHORT'):
@@ -471,6 +486,7 @@ elif os.environ.get('SHORT'):
         print(f"  crashes: {m.get('crashes')}; hot: {m.get('hot')}")
     else: print(f"  ({mon_why})")
     for k, v in st.items(): print(f"  {k}: {v}")
+    if c_warn: print(c_warn)
     print("  (full: pa27 snap)")
 else:
     print(out['boot'])
@@ -482,6 +498,7 @@ else:
         if v not in (None, [], ''): print(f"  {k}: {v if not isinstance(v, list) else ', '.join(map(str, v))}")
     if mon_why: print(f"  ({mon_why})")
     for k, v in st.items(): print(f"  {k}: {v}")
+    if c_warn: print(c_warn)
 EOF
 }
 

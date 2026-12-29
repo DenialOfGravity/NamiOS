@@ -1,5 +1,6 @@
 #!/bin/bash
-pa() { "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
+PA_BIN=${PA_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa}
+pa() { "$PA_BIN" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
 # lastlog.sh [--current] [--lines N]: the previous boot's klog from the reset-surviving copy in the alt_ramoops
 # carve-out (xnu 1311 stall-det, LASTLOG: 0xb8241000, two 2 MB slots, bsd/dev/nami/qcom/sweet_ufs.c).
 # The running kernel names the previous slot in nami.ufs.lastlog; this reads its header and ring from
@@ -21,15 +22,49 @@ while [ $# -gt 0 ]; do
 done
 desc=$(pa sh '/var/local/bin/sctl nami.ufs.lastlog' 2>/dev/null | tr -d '\r')
 [ -n "$desc" ] || { echo "lastlog: no nami.ufs.lastlog (phone down or kernel before 1311)"; exit 1; }
-echo "$desc"
+mkdir -p "$P/logs"
 out=$P/logs/lastlog-$(date +%Y%m%d-%H%M%S)$([ $which = cur ] && echo -current).txt
+booted_json=${PF:-$P}/state/booted.json
 if [ "$which" = prev ] && printf '%s' "$desc" | grep -q 'ufs crash #'; then
 	pa sh '/var/local/bin/sctl nami.ufs.lastlog_text' 2>/dev/null | sed '1s/^nami\.ufs\.lastlog_text: //' > "$out"
-	python3 - "$out" "$lines" <<'PY'
-import sys
-out, nlines = sys.argv[1], int(sys.argv[2])
+	python3 - "$out" "$lines" "$booted_json" "$desc" <<'PY'
+import json, os, re, sys, time
+
+out, nlines, booted_path, desc = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+booted = {}
+if os.path.exists(booted_path):
+    try:
+        data = json.load(open(booted_path))
+        if isinstance(data, dict):
+            booted = data
+    except (OSError, ValueError):
+        pass
+
+img = (booted.get('image') or booted.get('requested') or '').strip()
+cur_uuid = (booted.get('uuid') or '').strip()
+cur_short = cur_uuid[:8]
+cur_label = f'{img}/{cur_short}' if (img and cur_short) else (img or cur_short or 'unknown')
+bt = booted.get('boottime')
+up_since = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bt)) if isinstance(bt, (int, float)) and bt > 0 else '?'
+
 text = open(out, errors='replace').read()
 L = text.splitlines()
+hdr_line = next((l.strip() for l in L[:20] if 'LASTLOG' in l or 'boot' in l.lower() or 'uuid' in l.lower()), '')
+if not hdr_line:
+    hdr_line = next((l.strip() for l in L if l.strip()), '')
+m_uuid = re.search(r'\b([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\b', '\n'.join(L[:30]))
+log_uuid = m_uuid.group(1).upper() if m_uuid else ''
+
+print(f'=== UFS PERSISTENT LASTLOG [PREVIOUS BOOT — NOT CURRENT RUNNING KERNEL {cur_label}] ===')
+print(f'current boot: image={img or "?"} uuid={cur_short or "?"} state={booted.get("state") or "?"} up_since={up_since}')
+print(f'lastlog desc: {desc}')
+if hdr_line:
+    print(f'lastlog header: {hdr_line[:180]}')
+if log_uuid and cur_uuid:
+    if log_uuid.upper() != cur_uuid.upper():
+        print(f'attribution: recorded lastlog uuid {log_uuid[:8]} != current running kernel uuid {cur_short} (stale previous-boot log)')
+    else:
+        print(f'attribution: recorded lastlog uuid {log_uuid[:8]} matches current image uuid (prior boot of same kernel build)')
 print('-> %s (%d bytes, %d lines)' % (out, len(text), len(L)))
 print('---- last %d lines' % nlines)
 print('\n'.join(L[-nlines:]))
@@ -42,9 +77,26 @@ fi
 bootargs=$(pa sh '/var/local/bin/sctl kern.bootargs' 2>/dev/null | tr -d '\r') || true
 ticks_per_ms=24000
 case " $bootargs " in *" tb24=0 "*) ticks_per_ms=19200;; esac
-cd "$REPO" && python3 -I - "$which" "$desc" "$out" "$lines" "$ticks_per_ms" <<'PY'
-import os, re, struct, subprocess, sys, time
-which, desc, out, nlines, ticks_per_ms = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+cd "$REPO" && python3 -I - "$which" "$desc" "$out" "$lines" "$ticks_per_ms" "$booted_json" <<'PY'
+import json, os, re, struct, subprocess, sys, time
+which, desc, out, nlines, ticks_per_ms, booted_path = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
+)
+booted = {}
+if os.path.exists(booted_path):
+    try:
+        data = json.load(open(booted_path))
+        if isinstance(data, dict):
+            booted = data
+    except (OSError, ValueError):
+        pass
+img = (booted.get('image') or booted.get('requested') or '').strip()
+cur_uuid = (booted.get('uuid') or '').strip()
+cur_short = cur_uuid[:8]
+cur_label = f'{img}/{cur_short}' if (img and cur_short) else (img or cur_short or 'unknown')
+bt = booted.get('boottime')
+up_since = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bt)) if isinstance(bt, (int, float)) and bt > 0 else '?'
+
 BASE, SLOT, HDR = 0xb8241000, 2 << 20, 0x1000
 if which == 'prev':
     m = re.search(r'slot (\d) pa 0x([0-9a-f]+)', desc)
@@ -65,7 +117,9 @@ def rd(pa, n):
             r = subprocess.run([
                 'ssh', '-i', SSH_KEY,
                 '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
-                '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR', '-o', 'BatchMode=yes',
+                '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=5',
+                '-o', 'ServerAliveCountMax=3', '-o', 'TCPKeepAlive=yes',
+                '-o', 'LogLevel=ERROR', '-o', 'BatchMode=yes',
                 f'root@{SSH_HOST}', f'/var/local/bin/pmem-dump {hex(pa)} {n4}',
             ], check=True, timeout=30 + n4 // 50000, capture_output=True)
             if len(r.stdout) == n4:
@@ -89,9 +143,9 @@ if slot is None:
     for k in (0, 1):
         hh = rd(BASE + k * SLOT, 88)
         if hh[:8] == b'SWEETLL1' and struct.unpack_from('<I', hh, 12)[0] == k:
-            bt = struct.unpack_from('<Q', hh, 16)[0]
-            if best is None or bt > best[1]:
-                best = (k, bt)
+            bt_cnt = struct.unpack_from('<Q', hh, 16)[0]
+            if best is None or bt_cnt > best[1]:
+                best = (k, bt_cnt)
     if best is None:
         sys.exit('lastlog: no valid slot')
     slot = best[0]
@@ -103,6 +157,12 @@ wpos, last_abs, size = struct.unpack_from('<QQI', h, 64)
 if magic != b'SWEETLL1' or ver != 1 or hslot != slot:
     sys.exit('lastlog: slot %d at 0x%x has no valid header (%r)' % (slot, hpa, magic))
 ms = last_abs // ticks_per_ms
+if which == 'prev':
+    print(f'=== UFS PERSISTENT LASTLOG [PREVIOUS BOOT — NOT CURRENT RUNNING KERNEL {cur_label}] ===')
+else:
+    print(f'=== RAMOOPS LASTLOG [CURRENT BOOT — RUNNING KERNEL {cur_label}] ===')
+print(f'current boot: image={img or "?"} uuid={cur_short or "?"} state={booted.get("state") or "?"} up_since={up_since}')
+print(f'lastlog desc: {desc}')
 print('slot %d boot %d uuid %s: %d bytes written%s, last write at uptime %d.%03d s' %
       (slot, boot, uuid, wpos, ' (wrapped)' if wpos > size else '', ms // 1000, ms % 1000))
 data = b''

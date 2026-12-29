@@ -495,6 +495,18 @@ def cmd_exec(a) -> int:
         return 2
 
 
+def _conflicting_flocks(cls: str) -> list[str]:
+    """Return active exclusive flock names that conflict with a lease of class `cls`."""
+    already = _held_classes_from_env()
+    if cls == 'exclusive':
+        names: tuple[str, ...] = ('train', 'perf')
+    elif cls == 'perf':
+        names = ('perf',)
+    else:
+        names = ()
+    return [nm for nm in names if f'{nm}:EX' not in already and is_locked_ex(nm)]
+
+
 def cmd_lease(a) -> int:
     sub = a.sub
     if sub == 'status':
@@ -513,17 +525,21 @@ def cmd_lease(a) -> int:
 
     if sub == 'acquire':
         ttl = min(MAX_TTL_S, max(10, int(a.ttl)))
-        deadline = time.monotonic() + float(a.wait)
+        wait_s = max(0.0, float(a.wait))
+        deadline = time.monotonic() + wait_s
         task = a.task.strip()
         if not re.fullmatch(r'[A-Za-z0-9._-]+', task):
             print(f'invalid task id: {task!r}', file=sys.stderr)
             return 2
+        waited_msg_printed = False
         while True:
+            blocker_desc = ''
             with broker_lock():
                 leases = _prune_expired_leases(atomic_load_json(leases_path(), dict))
                 blockers = [v for v in leases.values() if _lease_conflicts(v, a.cls, task) or
                             (v['task'] != task and _lease_conflicts({'task': task, 'class': a.cls}, v['class'], v['task']))]
-                if not blockers:
+                flock_blockers = _conflicting_flocks(a.cls)
+                if not blockers and not flock_blockers:
                     now = time.time()
                     leases[task] = {
                         'task': task,
@@ -536,11 +552,27 @@ def cmd_lease(a) -> int:
                     atomic_save_json(leases_path(), leases)
                     print(f"lease acquired: {task} class={a.cls} ttl={ttl}s (release with: pa27 lease release {task})")
                     return 0
-            if time.monotonic() >= deadline:
-                b = blockers[0]
-                print(f"lease refused: conflicts with {b['task']} (class={b['class']})", file=sys.stderr)
+                if blockers:
+                    b = blockers[0]
+                    rem = int(max(1, b['expires_at'] - time.time()))
+                    blocker_desc = f"{b['class']} lease held by {b['task']} ({rem}s remaining)"
+                else:
+                    fnm = flock_blockers[0]
+                    owner = read_owner(fnm)
+                    blocker_desc = f"{fnm}.lock" + (f" ({owner})" if owner else " (held EX)")
+            now_m = time.monotonic()
+            if now_m >= deadline:
+                print(f"lease refused: conflicts with {blocker_desc}", file=sys.stderr)
+                print(
+                    f"hint: run 'pa27 lease acquire {task} --class {a.cls} --wait 600' "
+                    f"as a single background command instead of polling in a timer loop",
+                    file=sys.stderr,
+                )
                 return 75
-            time.sleep(0.25)
+            if not waited_msg_printed and wait_s > 0:
+                print(f"waiting up to {wait_s:g}s for {blocker_desc}...", file=sys.stderr, flush=True)
+                waited_msg_printed = True
+            time.sleep(min(0.25, max(0.02, deadline - now_m)))
 
     if sub == 'renew':
         ttl = min(MAX_TTL_S, max(10, int(a.ttl)))

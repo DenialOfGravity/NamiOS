@@ -1076,8 +1076,23 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 	(void)fence;
 	hakios_metal_cb_compute_barrier([_commandBuffer hakiosCommandBuffer]);
 }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if (resource == nil) return;
+	const int write = (usage & MTLResourceUsageWrite) != 0;
+	if ([resource isKindOfClass:[NamiMetalBuffer class]]) {
+		[(NamiMetalBuffer *)resource hakiosBeginUseOn:_commandBuffer];
+		hakios_metal_buffer *hb = [(NamiMetalBuffer *)resource hakiosBuffer];
+		if (hb != NULL) hakios_metal_cb_use_buffer([_commandBuffer hakiosCommandBuffer], hb, write);
+	} else if ([resource isKindOfClass:[NamiMetalTexture class]]) {
+		hakios_metal_texture *ht = [(NamiMetalTexture *)resource hakiosTexture];
+		if (ht != NULL) hakios_metal_cb_use_texture([_commandBuffer hakiosCommandBuffer], ht, write);
+	}
+}
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 
@@ -2646,12 +2661,32 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	(void)resources; (void)count; (void)after; (void)before;
 	hakios_metal_cb_memory_barrier([self hakiosCb]);
 }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resource; (void)usage; (void)stages; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if (resource == nil) return;
+	const int write = (usage & MTLResourceUsageWrite) != 0;
+	if ([resource isKindOfClass:[NamiMetalBuffer class]]) {
+		[(NamiMetalBuffer *)resource hakiosBeginUseOn:_commandBuffer];
+		hakios_metal_buffer *hb = [(NamiMetalBuffer *)resource hakiosBuffer];
+		if (hb != NULL) hakios_metal_cb_use_buffer([self hakiosCb], hb, write);
+	} else if ([resource isKindOfClass:[NamiMetalTexture class]]) {
+		hakios_metal_texture *ht = [(NamiMetalTexture *)resource hakiosTexture];
+		if (ht != NULL) hakios_metal_cb_use_texture([self hakiosCb], ht, write);
+	}
+}
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{
+	(void)stages;
+	[self useResource:resource usage:usage];
+}
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
 {
-	(void)resources; (void)count; (void)usage; (void)stages;
+	(void)stages;
+	[self useResources:resources count:count usage:usage];
 }
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }

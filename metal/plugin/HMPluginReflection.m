@@ -165,9 +165,14 @@
 	NSUInteger _setCount;
 	NSUInteger *_ids, *_offsets, *_strides, *_lengths;
 	BOOL *_data;
+	NSMutableDictionary *_nested;   /* @(memberId) -> HakiosReflBufferBinding for nested argument buffers (GPU-55 G3.3) */
 }
 - (void)hakiosLayOut:(NSArray *)members;
 - (id)hakiosEncoderWithDevice:(id)device;
+@end
+
+@interface NamiMetalArgumentEncoder (NamiNestedArgbuf)
+- (void)hakiosSetNested:(id)binding atIndex:(NSUInteger)index;
 @end
 
 @implementation HakiosReflBufferBinding
@@ -178,6 +183,7 @@
 	free(_strides);
 	free(_lengths);
 	free(_data);
+	[_nested release];
 	[_struct release];
 	[_pointer release];
 	[super dealloc];
@@ -191,20 +197,105 @@
 static BOOL
 hm_refl_descriptor(MTLDataType type)
 {
-	return type == MTLDataTypeTexture || type == MTLDataTypeSampler || type == MTLDataTypePointer;
+	return type == MTLDataTypeTexture || type == MTLDataTypeSampler || type == MTLDataTypePointer ||
+	       type == MTLDataTypeVisibleFunctionTable;
 }
 
-/* the set's members as an encoder lays them out: a member a row; a struct member that holds descriptors -- VFX's
- * texture2d_wrapper -- its members, each a row at the struct's offset plus its own (their ids are already absolute),
- * as the front end flattens it (argbuf_members) */
-- (void)hakiosLayOut:(NSArray *)members
+static BOOL
+hm_refl_struct_has_descriptors(NSArray *members, unsigned depth)
 {
-	NSUInteger cap = 0;
+	if (depth > 16) return NO;
+	for (HakiosReflMember *m in members) {
+		const MTLDataType elem = m->_array != nil ? [m->_array elementType] : m->_dataType;
+		if (hm_refl_descriptor(elem)) return YES;
+		if (m->_struct != nil && hm_refl_struct_has_descriptors([m->_struct members], depth + 1)) return YES;
+	}
+	return NO;
+}
 
+static NSUInteger
+hm_refl_struct_id_span(NSArray *members, unsigned depth)
+{
+	if (depth > 16) return 1;
+	NSUInteger span = 0;
 	for (HakiosReflMember *m in members) {
 		const NSUInteger len = m->_array != nil ? MAX([m->_array arrayLength], (NSUInteger)1) : 1;
-		cap += 1 + (m->_struct != nil ? len * [[m->_struct members] count] : 0);
+		if (m->_struct != nil && hm_refl_struct_has_descriptors([m->_struct members], depth + 1)) {
+			span += len * hm_refl_struct_id_span([m->_struct members], depth + 1);
+		} else {
+			span += len;
+		}
 	}
+	return span != 0 ? span : 1;
+}
+
+static NSUInteger
+hm_refl_count_rows(NSArray *members, unsigned depth)
+{
+	if (depth > 16) return 0;
+	NSUInteger cap = 0;
+	for (HakiosReflMember *m in members) {
+		const NSUInteger len = m->_array != nil ? MAX([m->_array arrayLength], (NSUInteger)1) : 1;
+		if (m->_struct != nil && hm_refl_struct_has_descriptors([m->_struct members], depth + 1)) {
+			cap += len * hm_refl_count_rows([m->_struct members], depth + 1);
+		} else {
+			cap += 1;
+		}
+	}
+	return cap;
+}
+
+/* (GPU-55 G3.3) Recursively flatten nested structs/arrays of descriptors and register
+ * nested argument buffer layouts in _nested, matching air_to_nir.c's argbuf_members_rec. */
+- (void)hakiosLayOutMembers:(NSArray *)members baseOffset:(NSUInteger)baseOffset idDelta:(NSUInteger)idDelta depth:(unsigned)depth
+{
+	if (depth > 16) return;
+	for (HakiosReflMember *m in members) {
+		const MTLDataType element = m->_array != nil ? [m->_array elementType] : m->_dataType;
+		const NSUInteger length = m->_array != nil ? MAX([m->_array arrayLength], (NSUInteger)1) : 1;
+
+		if (m->_struct != nil && hm_refl_struct_has_descriptors([m->_struct members], depth + 1)) {
+			const NSUInteger idSpan = hm_refl_struct_id_span([m->_struct members], depth + 1);
+			const NSUInteger elemStride = m->_array != nil ? [m->_array stride] : m->_size;
+			for (NSUInteger e = 0; e < length; e++) {
+				[self hakiosLayOutMembers:[m->_struct members]
+					       baseOffset:baseOffset + m->_offset + e * elemStride
+						  idDelta:idDelta + e * idSpan
+						    depth:depth + 1];
+			}
+			continue;
+		}
+		const BOOL isDesc = hm_refl_descriptor(element);
+		const NSUInteger absId = m->_argumentIndex + idDelta;
+		_ids[_setCount] = absId;
+		_offsets[_setCount] = baseOffset + m->_offset;
+		_strides[_setCount] = isDesc ? 8 : m->_size;
+		_lengths[_setCount] = length;
+		_data[_setCount] = !isDesc;
+		_setCount++;
+
+		HakiosReflPointer *ptr = (HakiosReflPointer *)(m->_array != nil ? [m->_array elementPointerType] : m->_pointer);
+		if (ptr != nil && ptr->_argumentBuffer && ptr->_struct != nil) {
+			HakiosReflBufferBinding *child = [[HakiosReflBufferBinding alloc] init];
+			child->_name = [m->_name copy];
+			child->_type = MTLBindingTypeBuffer;
+			child->_dataSize = ptr->_dataSize;
+			child->_alignment = MAX(ptr->_alignment, (NSUInteger)8);
+			child->_struct = [ptr->_struct retain];
+			[child hakiosLayOut:[ptr->_struct members]];
+			if (_nested == nil) _nested = [[NSMutableDictionary alloc] init];
+			for (NSUInteger e = 0; e < length; e++) {
+				_nested[@(absId + e)] = child;
+			}
+			[child release];
+		}
+	}
+}
+
+- (void)hakiosLayOut:(NSArray *)members
+{
+	const NSUInteger cap = hm_refl_count_rows(members, 0);
+
 	_isSet = YES;
 	_ids = calloc(cap + 1, sizeof(NSUInteger));
 	_offsets = calloc(cap + 1, sizeof(NSUInteger));
@@ -215,53 +306,20 @@ hm_refl_descriptor(MTLDataType type)
 	if (_ids == NULL || _offsets == NULL || _strides == NULL || _lengths == NULL || _data == NULL) {
 		return;
 	}
-	for (HakiosReflMember *m in members) {
-		const MTLDataType element = m->_array != nil ? [m->_array elementType] : m->_dataType;
-		const NSUInteger length = m->_array != nil ? MAX([m->_array arrayLength], (NSUInteger)1) : 1;
-		BOOL inner = NO;
-
-		if (m->_struct != nil) {
-			for (HakiosReflMember *i in [m->_struct members]) {
-				const MTLDataType ie = i->_array != nil ? [i->_array elementType] : i->_dataType;
-				inner |= hm_refl_descriptor(ie);
-			}
-		}
-		if (inner) {
-			NSUInteger idSpan = 0;
-			for (HakiosReflMember *i in [m->_struct members]) {
-				idSpan += i->_array != nil ? MAX([i->_array arrayLength], (NSUInteger)1) : 1;
-			}
-			if (idSpan == 0) idSpan = 1;
-			const NSUInteger elemStride = m->_array != nil ? [m->_array stride] : m->_size;
-			for (NSUInteger e = 0; e < length; e++) {
-				for (HakiosReflMember *i in [m->_struct members]) {
-					const MTLDataType ie = i->_array != nil ? [i->_array elementType] : i->_dataType;
-					const NSUInteger ilen = i->_array != nil ? MAX([i->_array arrayLength], (NSUInteger)1) : 1;
-					const BOOL descriptor = hm_refl_descriptor(ie);
-
-					_ids[_setCount] = i->_argumentIndex + e * idSpan;
-					_offsets[_setCount] = m->_offset + e * elemStride + i->_offset;
-					_strides[_setCount] = descriptor ? 8 : i->_size;
-					_lengths[_setCount] = ilen;
-					_data[_setCount] = !descriptor;
-					_setCount++;
-				}
-			}
-			continue;
-		}
-		_ids[_setCount] = m->_argumentIndex;
-		_offsets[_setCount] = m->_offset;
-		_strides[_setCount] = hm_refl_descriptor(element) ? 8 : m->_size;
-		_lengths[_setCount] = length;
-		_data[_setCount] = !hm_refl_descriptor(element);
-		_setCount++;
-	}
+	[self hakiosLayOutMembers:members baseOffset:0 idDelta:0 depth:0];
 }
 
 - (id)hakiosEncoderWithDevice:(id)device
 {
-	return [[NamiMetalArgumentEncoder alloc] initWithDevice:device ids:_ids offsets:_offsets strides:_strides lengths:_lengths
-							       data:_data count:_setCount length:_dataSize alignment:_alignment];
+	NamiMetalArgumentEncoder *enc = [[NamiMetalArgumentEncoder alloc] initWithDevice:device ids:_ids offsets:_offsets strides:_strides
+										lengths:_lengths data:_data count:_setCount
+										 length:_dataSize alignment:_alignment];
+	if (enc != nil && _nested != nil) {
+		for (NSNumber *k in _nested) {
+			[enc hakiosSetNested:_nested[k] atIndex:[k unsignedIntegerValue]];
+		}
+	}
+	return enc;
 }
 @end
 

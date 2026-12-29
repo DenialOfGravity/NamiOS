@@ -874,6 +874,9 @@ int hakios_metal_cb_gpu_times(hakios_metal_cb *cb, int64_t *start_ns, int64_t *e
 void hakios_metal_cb_set_gpu_stamps(hakios_metal_cb *cb, int on);
 /* (GPU-51 Perf #5) Explicit compute barrier (WFI + CACHE_INVALIDATE) before next compute dispatch in CB. */
 void hakios_metal_cb_compute_barrier(hakios_metal_cb *cb);
+/* (GPU-55 G3.3) Record read/write hazard tracking for argument-buffer resources (-useResource:usage:). */
+void hakios_metal_cb_use_buffer(hakios_metal_cb *cb, hakios_metal_buffer *b, int write);
+void hakios_metal_cb_use_texture(hakios_metal_cb *cb, hakios_metal_texture *t, int write);
 /* (ws-hm-perf) HM_PERF's bits (include/hakios-metal/perf.hpp; 0 off), and a Metal encoder's start (KIND 1 render,
  * 2 compute, 3 blit) and end (LABEL: its label, NULL none) in CB: stamps and kdebug events, nothing with HM_PERF 0 */
 unsigned hakios_metal_perf(void);

@@ -2620,28 +2620,16 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	__atomic_store_n(&_committed, YES, __ATOMIC_RELEASE);
 	os_unfair_lock_unlock(&_cbLock);
 
-	/* (GPU-54 G1.4) Wire IOSurfaceSharedEvent-backed waits & signals down to the kernel GPU ring when supported.
-	 * Keep signals on the CPU completion path if shadow-copy write-backs must copy rows to the surface first. */
+	/* (GPU-54 G1.4) Wait on IOSurfaceSharedEvent-backed waits in hakiosDefer: (via kernel trapEventWait /
+	 * nami_shared_event_wait) BEFORE hmt_commit_call so reuseLock and CommandQueue::lock_ are never held across
+	 * a wait (preventing same-process 2-queue deadlocks) and reuseResolve() runs in actual GPU submission order.
+	 * Wire signals down to the kernel GPU ring when supported (unless CPU shadow write-backs must run first). */
 	const BOOL kernelEvOk = hakios_metal_device_supports_shared_event([(NamiMetalDevice *)[_queue device] hakiosDevice]) != 0;
 	NSMutableArray *userWaits = nil;
 	unsigned kernelEvCount = 0;
 	const unsigned kMaxKernelEvents = 16;   /* NativeAdrenoAbiMaxSubmitEvents */
 	if (_waits != nil && [_waits count] > 0) {
-		for (NSArray *w in _waits) {
-			NamiMetalEvent *ev = [w objectAtIndex:0];
-			const uint64_t val = [[w objectAtIndex:1] unsignedLongLongValue];
-			const BOOL afterSig = [[w objectAtIndex:2] boolValue];
-			const mach_port_t port = kernelEvOk ? [ev eventPort] : MACH_PORT_NULL;
-			if (port != MACH_PORT_NULL && kernelEvCount < kMaxKernelEvents) {
-				hakios_metal_cb_wait_shared_event(_cb, port, val, afterSig ? (uint64_t)HM_EVENT_WAIT_S * 1000000000ULL : 0ULL);
-				if (_kernelEvents == nil) _kernelEvents = [[NSMutableArray alloc] init];
-				[_kernelEvents addObject:ev];
-				kernelEvCount++;
-			} else {
-				if (userWaits == nil) userWaits = [[NSMutableArray alloc] init];
-				[userWaits addObject:w];
-			}
-		}
+		userWaits = [[NSMutableArray alloc] initWithArray:_waits];
 	}
 	if (_signals != nil && [_signals count] > 0 && kernelEvOk && !hasWriteBacks) {
 		NSMutableArray *remSignals = nil;
@@ -2688,7 +2676,13 @@ hm_completed(hakios_metal_cb *cb, void *context)
 				const uint64_t value = [[w objectAtIndex:1] unsignedLongLongValue];
 
 				if (![[w objectAtIndex:2] boolValue]) {
-					[event hakiosWaitFor:value];
+					if (![event hakiosWaitFor:value seconds:HM_EVENT_WAIT_S]) {
+						hm_print("refused: event wait for value %llu had not come after %d s (it is at %llu); "
+							 "the command buffer is failed\n", (unsigned long long)value, HM_EVENT_WAIT_S,
+							 (unsigned long long)[event signaledValue]);
+						hakios_metal_cb_fail(_cb, "event wait timed out");
+						break;
+					}
 				} else if (![event hakiosWaitFor:value seconds:HM_EVENT_WAIT_S]) {
 					hm_print("refused: a command buffer that signals an event and then waits for another: value %llu had not come "
 						 "after %d s (it is at %llu); the command buffer is failed\n", (unsigned long long)value, HM_EVENT_WAIT_S,

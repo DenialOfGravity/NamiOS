@@ -261,6 +261,14 @@ struct air_resource {
     * set; argbuf_id and argbuf_offset are ~0u and 0. The runtime binds the
     * set's (buffer, offset) here rather than reading a descriptor word. */
    bool argbuf_whole;
+
+   /* (GPU-55 G3.3) Nested argument buffer indirection chain: when argbuf_depth > 0,
+    * start from sets[argbuf_set], dereference 8-byte GPU addresses at
+    * argbuf_chain[0..argbuf_depth-1] in order to reach the innermost child argument
+    * buffer, then read argbuf_offset (or bind whole if argbuf_whole). */
+#define AIR_MAX_ARGBUF_DEPTH 4
+   uint8_t argbuf_depth;
+   unsigned argbuf_chain[AIR_MAX_ARGBUF_DEPTH];
 };
 
 struct air_varying {

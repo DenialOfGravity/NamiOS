@@ -1855,3 +1855,111 @@ TEST(gpu51_compute_hazard_wfi_and_compact_table) {
         CHECK(invs >= 1u);
     }
 }
+
+// (GPU-55 Stage 1b / G3.3) Argument-buffer write hazard tracking:
+// 1. noteResourceHazard(buf, true) / (buf, false) serializes overlapping argbuf writes & reads in compute.
+// 2. noteResourceHazard(tex, true) tracks backing Buffer VA range (hmetal L109) for aliased heap textures.
+// 3. A lazily-ended render pass (dirty_ non-empty) flushes before a directEncode compute dispatch.
+TEST(gpu55_g33_argbuf_write_hazard_tracking) {
+    auto countBetweenExecs = [](const std::vector<uint32_t>& w, uint32_t* wfisOut, uint32_t* invsOut, uint32_t* execsOut) {
+        uint32_t execs = 0, wfis = 0, invs = 0;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kBad) break;
+            if (h.kind == pm4::Header::kCommand) {
+                if (h.opcode == a6xx::CP_EXEC_CS) {
+                    execs++;
+                } else if (execs == 1) {
+                    if (h.opcode == pm4::kWaitForIdle) wfis++;
+                    if (h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0xffu) == a6xx::CACHE_INVALIDATE) invs++;
+                }
+            }
+            i += 1 + h.count;
+        }
+        *wfisOut = wfis;
+        *invsOut = invs;
+        *execsOut = execs;
+    };
+
+    // 1. Disjoint direct outputs, but Dispatch 1 writes argBufTarget via argbuf (noteResourceHazard write)
+    //    and Dispatch 2 reads argBufTarget (noteResourceHazard read): must emit WFI + CACHE_INVALIDATE.
+    {
+        Rig r;
+        auto out1 = buffer(r, 4096, 0), out2 = buffer(r, 4096, 0), argTarget = buffer(r, 4096, 0);
+        auto cb = r.queue->commandBuffer();
+        const uint32_t c1[4] = {0x1111, 0, 0, 0}, c2[4] = {0x2222, 0, 0, 0};
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out1.get(), 0}}, c1));
+        cb->noteResourceHazard(argTarget.get(), true);
+        cb->noteResourceHazard(argTarget.get(), false);
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out2.get(), 0}}, c2));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        uint32_t wfis = 0, invs = 0, execs = 0;
+        countBetweenExecs(cb->streamForTesting(), &wfis, &invs, &execs);
+        CHECK_EQ(execs, 2u);
+        CHECK(wfis >= 1u);
+        CHECK(invs >= 1u);
+    }
+
+    // 2. Aliased heap textures via noteResourceHazard(Texture*, write/read): must serialize.
+    {
+        Rig r;
+        std::string why;
+        auto heapBuf = newBuffer(*r.gpu, 65536, &why);
+        CHECK(heapBuf != nullptr);
+        TextureDesc td;
+        td.format = PixelFormat::kR32Uint;
+        td.width = 64;
+        td.height = 32;
+        td.usage = kTextureUsageRead | kTextureUsageWrite;
+        auto t1 = Texture::overBuffer(heapBuf, 0, 256, td, &why);
+        auto t2 = Texture::overBuffer(heapBuf, 16384, 256, td, &why);
+        auto out1 = buffer(r, 4096, 0), out2 = buffer(r, 4096, 0);
+        CHECK(t1 != nullptr && t2 != nullptr);
+        auto cb = r.queue->commandBuffer();
+        const uint32_t c1[4] = {0x3333, 0, 0, 0}, c2[4] = {0x4444, 0, 0, 0};
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out1.get(), 0}}, c1));
+        cb->noteResourceHazard(t1.get(), true);
+        cb->noteResourceHazard(t2.get(), false);
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out2.get(), 0}}, c2));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        uint32_t wfis = 0, invs = 0, execs = 0;
+        countBetweenExecs(cb->streamForTesting(), &wfis, &invs, &execs);
+        CHECK_EQ(execs, 2u);
+        CHECK(wfis >= 1u);
+        CHECK(invs >= 1u);
+    }
+
+    // 3. Lazy dirty write (e.g. render argbuf write with open_ == nullptr) must flush before directEncode compute.
+    {
+        Rig r;
+        auto argWritten = buffer(r, 4096, 0), out = buffer(r, 4096, 0);
+        auto cb = r.queue->commandBuffer();
+        cb->noteResourceHazard(argWritten.get(), true);   // records dirty_ with open_ == nullptr
+        const uint32_t c[4] = {0x5555, 0, 0, 0};
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        // flushDirty() emits CACHE_FLUSH_TS before CP_EXEC_CS
+        bool sawFlushBeforeExec = false;
+        const std::vector<uint32_t> w = cb->streamForTesting();
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kBad) break;
+            if (h.kind == pm4::Header::kCommand) {
+                if (h.opcode == a6xx::CP_EXEC_CS) break;
+                if (h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0xffu) == a6xx::CACHE_FLUSH_TS) {
+                    sawFlushBeforeExec = true;
+                }
+            }
+            i += 1 + h.count;
+        }
+        CHECK(sawFlushBeforeExec);
+    }
+}

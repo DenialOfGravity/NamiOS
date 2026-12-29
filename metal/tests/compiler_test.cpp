@@ -2094,14 +2094,15 @@ TEST(gpu50_air_operations_give_metals_answers) {
     if (right != kAll) std::printf("%s\n", k->listing.c_str());
 }
 
-// (GPU-50 B43) a local struct with a pointer in it: a member written in several blocks says nothing about the pointer
-// beside it (SceneKit's lights). What the path does decide is refused by name, not answered with the last store translated.
+// (GPU-50 B43 / GPU-55 G3.9) a local struct with a pointer in it: non-pointer fields are backed by
+// nir_var_function_temp (so branches and loops like gpu50_slot_loop_id compile cleanly), while
+// mutating a pointer field across branches is still refused by name.
 TEST(gpu50_b43_a_member_of_a_pointer_local_reads_the_store_that_reaches_it) {
     if (!hasCompiler()) return;
     struct { const char* name; const char* refusal; } cases[] = {
         {"gpu50_slot_member_id", nullptr},
         {"gpu50_slot_path_id", "depends on the path"},
-        {"gpu50_slot_loop_id", "next turn of a loop"},
+        {"gpu50_slot_loop_id", nullptr},
     };
     for (const auto& c : cases) {
         std::vector<uint8_t> bc = bitcodeOf(c.name);
@@ -3345,5 +3346,380 @@ TEST(gpu55_visible_function_table_lowering) {
                 CHECK(prog != nullptr);
             }
         }
+    }
+}
+
+// (GPU-55 Stage 1b / G3.3) Nested argument buffers (air.indirect_buffer inside argbuf),
+// recursive struct/array descriptor flattening (mspan > 1, nested air.struct_type_info),
+// top-level argumentBufferLayout filtering, reflection output, and bindArgumentBuffers indirection.
+static std::vector<uint8_t> assembleTestIR(const char* name, const char* ll) {
+    char llPath[128], bcPath[128], cmd[320];
+    std::snprintf(llPath, sizeof(llPath), "/tmp/gpu55_%s.ll", name);
+    std::snprintf(bcPath, sizeof(bcPath), "/tmp/gpu55_%s.bc", name);
+    FILE* f = std::fopen(llPath, "wb");
+    if (f == nullptr) return {};
+    std::fwrite(ll, 1, std::strlen(ll), f);
+    std::fclose(f);
+    std::snprintf(cmd, sizeof(cmd), "llvm-as %s -o %s", llPath, bcPath);
+    if (std::system(cmd) != 0) {
+        std::remove(llPath);
+        std::remove(bcPath);
+        return {};
+    }
+    std::vector<uint8_t> bc;
+    if (FILE* bf = std::fopen(bcPath, "rb")) {
+        std::fseek(bf, 0, SEEK_END);
+        const long sz = std::ftell(bf);
+        std::fseek(bf, 0, SEEK_SET);
+        if (sz > 0) {
+            bc.resize(size_t(sz));
+            if (std::fread(bc.data(), 1, bc.size(), bf) != bc.size()) bc.clear();
+        }
+        std::fclose(bf);
+    }
+    std::remove(llPath);
+    std::remove(bcPath);
+    return bc;
+}
+
+TEST(gpu55_g33_nested_argbuf_and_struct_array_descriptors) {
+    if (!hasCompiler()) return;
+    const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64"
+        "-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-n8:16:32\"\n"
+        "target triple = \"air64_v29-apple-ios27.3.0\"\n";
+
+    // Outer argbuf at buffer(0):
+    //  - offset 0 (id 0): nested air.indirect_buffer `child` { float scale @ 0, device float* out @ 8 }
+    //  - offset 8 (id 1..2): nested struct `pair` { device float* a @ 0 (id 0), device float* b @ 8 (id 1) }
+    //  - offset 24 (id 3..4): array of 2 descriptors `arr[2]` (mspan = 2)
+    std::string nestedLl = std::string(hdr) +
+        "define void @gpu55_nested_argbuf_cs(ptr addrspace(2) %outer, i32 %tid) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %child_ptr = load ptr addrspace(2), ptr addrspace(2) %outer, align 8\n"
+        "  %scale = load float, ptr addrspace(2) %child_ptr, align 4\n"
+        "  %out_slot = getelementptr inbounds i8, ptr addrspace(2) %child_ptr, i64 8\n"
+        "  %out_buf = load ptr addrspace(1), ptr addrspace(2) %out_slot, align 8\n"
+        "  %a_slot = getelementptr inbounds i8, ptr addrspace(2) %outer, i64 8\n"
+        "  %a_buf = load ptr addrspace(1), ptr addrspace(2) %a_slot, align 8\n"
+        "  %b_slot = getelementptr inbounds i8, ptr addrspace(2) %outer, i64 16\n"
+        "  %b_buf = load ptr addrspace(1), ptr addrspace(2) %b_slot, align 8\n"
+        "  %arr0_slot = getelementptr inbounds i8, ptr addrspace(2) %outer, i64 24\n"
+        "  %arr0_buf = load ptr addrspace(1), ptr addrspace(2) %arr0_slot, align 8\n"
+        "  %arr1_slot = getelementptr inbounds i8, ptr addrspace(2) %outer, i64 32\n"
+        "  %arr1_buf = load ptr addrspace(1), ptr addrspace(2) %arr1_slot, align 8\n"
+        "  %tid64 = zext i32 %tid to i64\n"
+        "  %pa = getelementptr inbounds float, ptr addrspace(1) %a_buf, i64 %tid64\n"
+        "  %pb = getelementptr inbounds float, ptr addrspace(1) %b_buf, i64 %tid64\n"
+        "  %p0 = getelementptr inbounds float, ptr addrspace(1) %arr0_buf, i64 %tid64\n"
+        "  %p1 = getelementptr inbounds float, ptr addrspace(1) %arr1_buf, i64 %tid64\n"
+        "  %va = load float, ptr addrspace(1) %pa, align 4\n"
+        "  %vb = load float, ptr addrspace(1) %pb, align 4\n"
+        "  %v0 = load float, ptr addrspace(1) %p0, align 4\n"
+        "  %v1 = load float, ptr addrspace(1) %p1, align 4\n"
+        "  %s0 = fadd float %va, %vb\n"
+        "  %s1 = fadd float %v0, %v1\n"
+        "  %s2 = fadd float %s0, %s1\n"
+        "  %res = fmul float %s2, %scale\n"
+        "  %dst = getelementptr inbounds float, ptr addrspace(1) %out_buf, i64 %tid64\n"
+        "  store float %res, ptr addrspace(1) %dst, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 2, i32 4, i32 0}\n"
+        "!2 = !{ptr @gpu55_nested_argbuf_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !19}\n"
+        "!5 = !{i32 0, !\"air.indirect_buffer\", !\"air.buffer_size\", i32 40, !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.struct_type_info\", !6, !\"air.arg_type_size\", i32 40, !\"air.arg_type_align_size\", i32 8, !\"air.arg_type_name\", !\"OuterSet\", !\"air.arg_name\", !\"outer\"}\n"
+        "!6 = !{i32 0, i32 8, i32 0, !\"ChildSet\", !\"child\", !\"air.indirect_argument\", !7, !\"air.struct_type_info\", !11, i32 8, i32 16, i32 0, !\"PairStruct\", !\"pair\", !\"air.indirect_argument\", i32 1, i32 24, i32 8, i32 2, !\"float\", !\"arr\", !\"air.indirect_argument\", !14}\n"
+        "!7 = !{i32 0, !\"air.indirect_buffer\", !\"air.buffer_size\", i32 16, !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.struct_type_info\", !8, !\"air.arg_type_size\", i32 16, !\"air.arg_type_align_size\", i32 8, !\"air.arg_type_name\", !\"ChildSet\", !\"air.arg_name\", !\"child\"}\n"
+        "!8 = !{i32 0, i32 4, i32 0, !\"float\", !\"scale\", !\"air.indirect_argument\", !9, i32 8, i32 8, i32 0, !\"float\", !\"out\", !\"air.indirect_argument\", !10}\n"
+        "!9 = !{i32 0, !\"air.indirect_constant\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"scale\"}\n"
+        "!10 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"out\"}\n"
+        "!11 = !{i32 0, i32 8, i32 0, !\"float\", !\"a\", !\"air.indirect_argument\", !12, i32 8, i32 8, i32 0, !\"float\", !\"b\", !\"air.indirect_argument\", !13}\n"
+        "!12 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"a\"}\n"
+        "!13 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"b\"}\n"
+        "!14 = !{i32 3, !\"air.buffer\", !\"air.location_index\", i32 3, i32 2, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"arr\"}\n"
+        "!19 = !{i32 1, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+
+    std::vector<uint8_t> bc = assembleTestIR("gpu55_nested_argbuf_cs", nestedLl.c_str());
+    CHECK(!bc.empty());
+    std::string why;
+    auto ck = compileAir(bc.data(), bc.size(), &why);
+    if (ck == nullptr) std::printf("       gpu55_nested_argbuf_cs failed: %s\n", why.c_str());
+    CHECK(ck != nullptr);
+    if (ck == nullptr) return;
+
+    // Verify nested argbuf chain metadata on compiled resources.
+    bool sawNestedWhole = false, sawNestedOut = false;
+    uint32_t outIdx = ~0u, wholeIdx = ~0u, aIdx = ~0u, bIdx = ~0u, arr0Idx = ~0u, arr1Idx = ~0u;
+    for (const Resource& r : ck->resources) {
+        if (r.argbufSet == 0 && r.argbufDepth == 1 && r.argbufChain[0] == 0) {
+            if (r.argbufOffset == kArgbufWhole) { sawNestedWhole = true; wholeIdx = r.index; }
+            if (r.argbufOffset == 8 && r.kind == Resource::kDeviceBuffer && r.irWrite) { sawNestedOut = true; outIdx = r.index; }
+        }
+        if (r.argbufSet == 0 && r.argbufDepth == 0) {
+            if (r.argbufOffset == 8) aIdx = r.index;
+            if (r.argbufOffset == 16) bIdx = r.index;
+            if (r.argbufOffset == 24) arr0Idx = r.index;
+            if (r.argbufOffset == 32) arr1Idx = r.index;
+        }
+    }
+    CHECK(sawNestedWhole);
+    CHECK(sawNestedOut);
+    CHECK(aIdx != ~0u && bIdx != ~0u && arr0Idx != ~0u && arr1Idx != ~0u);
+    CHECK((ck->kernel.bufferWriteMask & (1ull << outIdx)) != 0);
+
+    // Top-level argumentBufferLayout must list the 5 outer slots (child @ 0, a @ 8, b @ 16, arr[0] @ 24, arr[1] @ 32).
+    std::vector<std::pair<uint32_t, uint32_t>> layout;
+    CHECK(argumentBufferLayout(bc.data(), bc.size(), 0, &layout, &why));
+    CHECK_EQ(layout.size(), size_t(5));
+
+    // Reflection must report nested argbuf (pset=1) and child members at depth 1.
+    std::string refl;
+    CHECK(functionReflection(bc.data(), bc.size(), &refl, &why));
+    CHECK(refl.find("\tchild\tChildSet\t16\t8\t1\n") != std::string::npos);
+    CHECK(refl.find("M\t1\t8\t8\t0\t1\tb\tout\t") != std::string::npos);
+
+    // End-to-end bindArgumentBuffers indirection through FakeGpu buffers.
+    Gpu gpu(std::make_unique<FakeGpu>());
+    auto outerBuf = newBuffer(gpu, 256, &why);
+    auto childBuf = newBuffer(gpu, 256, &why);
+    auto outBuf = newBuffer(gpu, 256, &why);
+    auto aBuf = newBuffer(gpu, 256, &why);
+    auto bBuf = newBuffer(gpu, 256, &why);
+    auto arr0Buf = newBuffer(gpu, 256, &why);
+    auto arr1Buf = newBuffer(gpu, 256, &why);
+    CHECK(outerBuf && childBuf && outBuf && aBuf && bBuf && arr0Buf && arr1Buf);
+    uint64_t* ow = static_cast<uint64_t*>(outerBuf->contents());
+    uint64_t* cw = static_cast<uint64_t*>(childBuf->contents());
+    ow[0] = childBuf->gpuAddress();
+    ow[1] = aBuf->gpuAddress();
+    ow[2] = bBuf->gpuAddress();
+    ow[3] = arr0Buf->gpuAddress();
+    ow[4] = arr1Buf->gpuAddress();
+    cw[1] = outBuf->gpuAddress();
+    Bindings b;
+    b.buffers.push_back(Binding{outerBuf.get(), 0});
+    std::vector<std::shared_ptr<const void>> kept;
+    CHECK(bindArgumentBuffers(ck->resources, &b, &kept, &why));
+    if (!why.empty()) std::printf("       bindArgumentBuffers: %s\n", why.c_str());
+    CHECK(outIdx < b.buffers.size() && b.buffers[outIdx].buffer == outBuf.get());
+    CHECK(wholeIdx < b.buffers.size() && b.buffers[wholeIdx].buffer == childBuf.get());
+    CHECK(aIdx < b.buffers.size() && b.buffers[aIdx].buffer == aBuf.get());
+    CHECK(bIdx < b.buffers.size() && b.buffers[bIdx].buffer == bBuf.get());
+    CHECK(arr0Idx < b.buffers.size() && b.buffers[arr0Idx].buffer == arr0Buf.get());
+    CHECK(arr1Idx < b.buffers.size() && b.buffers[arr1Idx].buffer == arr1Buf.get());
+}
+
+// (GPU-55 Stage 1c / G3.9) Multi-block callees taking pointer-containing structs preserve writes,
+// static function pointer arguments dispatch cleanly, pointer-in-loop is still refused, and
+// dynamic air.render_target outputs/inputs lower via air.static_init function constants.
+TEST(gpu55_g39_multiblock_pointer_struct_callee_and_dynamic_render_target) {
+    if (!hasCompiler()) return;
+    const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64"
+        "-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-n8:16:32\"\n"
+        "target triple = \"air64_v29-apple-ios27.3.0\"\n";
+
+    // 1. Multi-block callee mutating scalar field inside a pointer-containing struct (AIR_PTR_SLOT)
+    //    plus a static function pointer callback (AIR_PTR_STATIC_FN).
+    std::string mbSlotLl = std::string(hdr) +
+        "%S = type { ptr addrspace(1), float }\n"
+        "define internal fastcc float @cb_add(float %a, float %b) {\n"
+        "  %r = fadd float %a, %b\n"
+        "  ret float %r\n"
+        "}\n"
+        "define internal fastcc void @accum_cond(ptr %s, i32 %tid, ptr %fn) {\n"
+        "entry:\n"
+        "  %valp = getelementptr inbounds %S, ptr %s, i64 0, i32 1\n"
+        "  %v0 = load float, ptr %valp, align 4\n"
+        "  %nz = icmp ne i32 %tid, 0\n"
+        "  br i1 %nz, label %then, label %else\n"
+        "then:\n"
+        "  %v1 = call fastcc float %fn(float %v0, float 5.0)\n"
+        "  store float %v1, ptr %valp, align 4\n"
+        "  ret void\n"
+        "else:\n"
+        "  %v2 = call fastcc float %fn(float %v0, float 2.0)\n"
+        "  store float %v2, ptr %valp, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "define void @gpu55_mb_slot_cs(ptr addrspace(1) %out, i32 %tid) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %s = alloca %S, align 8\n"
+        "  %p0 = getelementptr inbounds %S, ptr %s, i64 0, i32 0\n"
+        "  store ptr addrspace(1) %out, ptr %p0, align 8\n"
+        "  %p1 = getelementptr inbounds %S, ptr %s, i64 0, i32 1\n"
+        "  store float 1.0, ptr %p1, align 4\n"
+        "  call fastcc void @accum_cond(ptr %s, i32 %tid, ptr @cb_add)\n"
+        "  %got_ptr = load ptr addrspace(1), ptr %p0, align 8\n"
+        "  %got_val = load float, ptr %p1, align 4\n"
+        "  %tid64 = zext i32 %tid to i64\n"
+        "  %dst = getelementptr inbounds float, ptr addrspace(1) %got_ptr, i64 %tid64\n"
+        "  store float %got_val, ptr addrspace(1) %dst, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 2, i32 4, i32 0}\n"
+        "!2 = !{ptr @gpu55_mb_slot_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6}\n"
+        "!5 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"out\"}\n"
+        "!6 = !{i32 1, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+
+    std::vector<uint8_t> bcMb = assembleTestIR("gpu55_mb_slot_cs", mbSlotLl.c_str());
+    CHECK(!bcMb.empty());
+    std::string why;
+    auto ckMb = compileAir(bcMb.data(), bcMb.size(), &why);
+    if (ckMb == nullptr) std::printf("       gpu55_mb_slot_cs failed: %s\n", why.c_str());
+    CHECK(ckMb != nullptr);
+    if (ckMb != nullptr) {
+        // Verify callee writes (1+5=6.0 = 0x40c00000 and 1+2=3.0 = 0x40400000) survived into ir3 code/immediates
+        // rather than being dropped (which would only store 1.0 = 0x3f800000).
+        bool hasSix = false, hasThree = false;
+        for (const std::vector<uint32_t>& v : {ckMb->words, ckMb->immediates}) {
+            for (uint32_t w : v) {
+                if (w == 0x40c00000u) hasSix = true;
+                if (w == 0x40400000u) hasThree = true;
+            }
+        }
+        CHECK(hasSix || hasThree);
+    }
+
+    // 2. Pointer member mutated in a loop inside an AIR_PTR_SLOT must still be refused cleanly.
+    std::string ptrLoopLl = std::string(hdr) +
+        "%P = type { ptr addrspace(1), float }\n"
+        "define void @gpu55_ptr_loop_cs(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %tid) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %l = alloca %P, align 8\n"
+        "  %s0 = insertvalue %P undef, ptr addrspace(1) %a, 0\n"
+        "  %s1 = insertvalue %P %s0, float 1.0, 1\n"
+        "  store %P %s1, ptr %l, align 8\n"
+        "  %f0 = getelementptr inbounds %P, ptr %l, i64 0, i32 0\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i32 [ 0, %entry ], [ %in, %loop ]\n"
+        "  %p = load ptr addrspace(1), ptr %f0, align 8\n"
+        "  %v = load float, ptr addrspace(1) %p, align 4\n"
+        "  store ptr addrspace(1) %b, ptr %f0, align 8\n"
+        "  %in = add i32 %i, 1\n"
+        "  %more = icmp ult i32 %in, %tid\n"
+        "  br i1 %more, label %loop, label %done\n"
+        "done:\n"
+        "  store float %v, ptr addrspace(1) %out, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 2, i32 4, i32 0}\n"
+        "!2 = !{ptr @gpu55_ptr_loop_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7, !8}\n"
+        "!5 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"a\"}\n"
+        "!6 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"b\"}\n"
+        "!7 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"out\"}\n"
+        "!8 = !{i32 3, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+
+    std::vector<uint8_t> bcPtrLoop = assembleTestIR("gpu55_ptr_loop_cs", ptrLoopLl.c_str());
+    CHECK(!bcPtrLoop.empty());
+    why.clear();
+    auto ckPtrLoop = compileAir(bcPtrLoop.data(), bcPtrLoop.size(), &why);
+    CHECK(ckPtrLoop == nullptr && why.find("next turn of a loop") != std::string::npos);
+
+    // 3. Dynamic air.render_target output & input computed via air.static_init from function constants.
+    std::string dynRtLl = std::string(hdr) +
+        "@_rt_idx = internal addrspace(2) global i32 0, align 4\n"
+        "@_fb_pred = internal addrspace(2) global i8 0, align 1\n"
+        "@_fc_idx = internal addrspace(2) externally_initialized constant i32 undef, section \"air.fc_initializer\", align 4\n"
+        "@_fc_fb = internal addrspace(2) externally_initialized constant i8 undef, section \"air.fc_initializer\", align 1\n"
+        "declare i1 @air.is_function_constant_defined(ptr addrspace(2)) local_unnamed_addr\n"
+        "define internal void @_init_rt() section \"air.static_init\" {\n"
+        "  %iv = load i32, ptr addrspace(2) @_fc_idx, align 4\n"
+        "  %id = tail call i1 @air.is_function_constant_defined(ptr addrspace(2) @_fc_idx)\n"
+        "  %idx = select i1 %id, i32 %iv, i32 0\n"
+        "  store i32 %idx, ptr addrspace(2) @_rt_idx, align 4\n"
+        "  %fv = load i8, ptr addrspace(2) @_fc_fb, align 1\n"
+        "  %fd = tail call i1 @air.is_function_constant_defined(ptr addrspace(2) @_fc_fb)\n"
+        "  %fnz = icmp ne i8 %fv, 0\n"
+        "  %fb = select i1 %fd, i1 %fnz, i1 false\n"
+        "  %fb8 = zext i1 %fb to i8\n"
+        "  store i8 %fb8, ptr addrspace(2) @_fb_pred, align 1\n"
+        "  ret void\n"
+        "}\n"
+        "define <4 x float> @gpu55_dyn_rt_fs(<4 x float> %prev) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %p = load i8, ptr addrspace(2) @_fb_pred, align 1\n"
+        "  %on = icmp ne i8 %p, 0\n"
+        "  br i1 %on, label %blend, label %plain\n"
+        "blend:\n"
+        "  %sum = fadd <4 x float> %prev, <float 0.25, float 0.25, float 0.25, float 1.0>\n"
+        "  ret <4 x float> %sum\n"
+        "plain:\n"
+        "  ret <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.fragment = !{!2}\n"
+        "!air.function_constants = !{!10, !11}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 2, i32 4, i32 0}\n"
+        "!2 = !{ptr @gpu55_dyn_rt_fs, !3, !5}\n"
+        "!3 = !{!4}\n"
+        "!4 = !{!\"air.render_target\", ptr addrspace(2) @_rt_idx, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"color\"}\n"
+        "!5 = !{!6}\n"
+        "!6 = !{i32 0, !\"air.function_constant\", !7, !\"air.render_target\", ptr addrspace(2) @_rt_idx, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"prev\"}\n"
+        "!7 = !{ptr addrspace(2) @_fb_pred, !\"bool\", !\"kUseFb\"}\n"
+        "!10 = !{ptr addrspace(2) @_fc_idx, !\"uint\", !\"kRtIdx\", i32 10, i1 false}\n"
+        "!11 = !{ptr addrspace(2) @_fc_fb, !\"bool\", !\"kUseFb\", i32 11, i1 false}\n";
+
+    std::vector<uint8_t> bcRt = assembleTestIR("gpu55_dyn_rt_fs", dynRtLl.c_str());
+    CHECK(!bcRt.empty());
+
+    // 3a. Default constants (unsupplied): RT0, fbRead disabled (predicate folded to 0).
+    auto sDef = compileStage(bcRt.data(), bcRt.size(), &why, {});
+    if (sDef == nullptr) std::printf("       gpu55_dyn_rt_fs (default) failed: %s\n", why.c_str());
+    CHECK(sDef != nullptr);
+    if (sDef != nullptr) {
+        CHECK_EQ(sDef->stage.fbRead, 0u);
+        CHECK_EQ(sDef->stage.numColorOutputs, 1u);
+    }
+
+    // 3b. Specialized: kRtIdx=2, kUseFb=0 -> writes RT2, no fbRead.
+    FunctionConstants fcNoFb;
+    fcNoFb.push_back(FunctionConstant{10, 2, {0, 0, 0}});
+    fcNoFb.push_back(FunctionConstant{11, 0, {0, 0, 0}});
+    auto sRt2 = compileStage(bcRt.data(), bcRt.size(), &why, fcNoFb);
+    if (sRt2 == nullptr) std::printf("       gpu55_dyn_rt_fs (rt=2, fb=0) failed: %s\n", why.c_str());
+    CHECK(sRt2 != nullptr);
+    if (sRt2 != nullptr) {
+        CHECK_EQ(sRt2->stage.fbRead, 0u);
+        CHECK_EQ(sRt2->stage.numColorOutputs, 3u);   // RT2 -> highest index + 1
+        CHECK_EQ(sRt2->stage.outputs[0].slot, 6u);   // FRAG_RESULT_DATA0 (4) + 2
+    }
+
+    // 3c. Specialized: kRtIdx=1, kUseFb=1 -> writes RT1 AND reads RT1 via framebuffer fetch.
+    FunctionConstants fcFb1;
+    fcFb1.push_back(FunctionConstant{10, 1, {0, 0, 0}});
+    fcFb1.push_back(FunctionConstant{11, 1, {0, 0, 0}});
+    auto sRt1Fb = compileStage(bcRt.data(), bcRt.size(), &why, fcFb1);
+    if (sRt1Fb == nullptr) std::printf("       gpu55_dyn_rt_fs (rt=1, fb=1) failed: %s\n", why.c_str());
+    CHECK(sRt1Fb != nullptr);
+    if (sRt1Fb != nullptr) {
+        CHECK_EQ(sRt1Fb->stage.fbRead, 1u);
+        CHECK_EQ(sRt1Fb->stage.outputs[0].slot, 5u);   // FRAG_RESULT_DATA0 (4) + 1
+        bool sawFbTarget1 = false;
+        for (uint32_t i = 0; i < sRt1Fb->stage.k.numTextureSlots; i++) {
+            if (sRt1Fb->stage.k.textures[i].fbTarget == 2u) sawFbTarget1 = true;   // 1-based target 1 -> 2
+        }
+        CHECK(sawFbTarget1);
     }
 }

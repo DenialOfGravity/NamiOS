@@ -2414,6 +2414,8 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
         if (r.argbuf_set != ~0u) {
             res.argbufSet = r.argbuf_set;
             res.argbufOffset = r.argbuf_whole ? kArgbufWhole : r.argbuf_offset;
+            res.argbufDepth = r.argbuf_depth <= Resource::kMaxArgbufDepth ? r.argbuf_depth : Resource::kMaxArgbufDepth;
+            for (uint8_t d = 0; d < res.argbufDepth; d++) res.argbufChain[d] = r.argbuf_chain[d];
         }
         // the shape the instructions address the index with, from the walk; a declared texture no instruction touches
         // keeps its zeros (kTexDimNone), which the dispatch then does not check a binding against
@@ -3707,6 +3709,8 @@ std::string kernelCacheBlob(const CompiledKernel& k) {
         w.str(r.typeName);
         w.u32(r.argbufSet);
         w.u32(r.argbufOffset);
+        w.u32(r.argbufDepth);
+        for (uint8_t d = 0; d < r.argbufDepth && d < Resource::kMaxArgbufDepth; d++) w.u32(r.argbufChain[d]);
         w.u32(r.readEnd);
     }
     w.u32(uint32_t(k.inlineSamplers.size()));
@@ -3756,7 +3760,7 @@ std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
     r.raw(k->words.data(), k->words.size() * 4);
     k->immediates.resize(r.count(4));
     r.raw(k->immediates.data(), k->immediates.size() * 4);
-    k->resources.resize(r.count(4 * 3 + 8 + 4 + 4 * 3));
+    k->resources.resize(r.count(4 * 3 + 8 + 4 + 4 * 4));
     for (Resource& res : k->resources) {
         res.kind = Resource::Kind(r.u32());
         res.index = r.u32();
@@ -3768,6 +3772,10 @@ std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
         res.typeName = r.str();
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
+        const uint32_t depth = r.u32();
+        if (depth > Resource::kMaxArgbufDepth) return nullptr;
+        res.argbufDepth = uint8_t(depth);
+        for (uint32_t d = 0; d < depth; d++) res.argbufChain[d] = r.u32();
         res.readEnd = r.u32();
     }
     k->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
@@ -4480,7 +4488,7 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
     members->clear();
     for (unsigned i = 0; i < t.info.num_resources; i++) {
         const air_resource& r = t.info.resources[i];
-        if (r.argbuf_set == set && !r.argbuf_whole) members->emplace_back(r.argbuf_id, r.argbuf_offset);
+        if (r.argbuf_set == set && !r.argbuf_whole && r.argbuf_depth == 0) members->emplace_back(r.argbuf_id, r.argbuf_offset);
     }
     if (members->empty()) {
         // which sets it has, to tell an index asked wrong from a set the metadata does not describe
@@ -4676,7 +4684,35 @@ bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, st
             *why = "argument buffer " + std::to_string(r.argbufSet) + " (" + r.typeName + "'s set) is not bound";
             return false;
         }
-        const Binding& set = sets[r.argbufSet];
+        // (GPU-55 G3.3) Walk any nested argument buffer pointer chain before reading the leaf member.
+        Binding cur = sets[r.argbufSet];
+        for (uint8_t d = 0; d < r.argbufDepth && d < Resource::kMaxArgbufDepth; d++) {
+            const uint32_t off = r.argbufChain[d];
+            const uint64_t cbound = cur.offset <= cur.buffer->length() ? cur.buffer->length() - cur.offset : 0;
+            if (cur.buffer->contents() == nullptr || cur.offset > cur.buffer->length() || off > cbound || 8 > cbound - off) {
+                *why = "nested argument buffer " + std::to_string(r.argbufSet) + " (depth " + std::to_string(d) +
+                       "): pointer at byte " + std::to_string(off) + " lies past the " + std::to_string(cbound) + " bytes bound";
+                return false;
+            }
+            uint64_t childAddr = 0;
+            if (const uint8_t* w = render::cpuRead(cur.buffer, cur.offset + off, 8, &childAddr); w != reinterpret_cast<const uint8_t*>(&childAddr)) {
+                memcpy(&childAddr, w != nullptr ? w : static_cast<const uint8_t*>(cur.buffer->contents()) + cur.offset + off, 8);
+            }
+            if (childAddr == 0) {
+                cur = Binding{};
+                break;
+            }
+            uint64_t childOff = 0;
+            std::shared_ptr<Buffer> childBuf = bufferAt(childAddr, &childOff);
+            if (childBuf == nullptr) {
+                cur = Binding{};
+                break;
+            }
+            kept->push_back(childBuf);
+            cur = Binding{childBuf.get(), childOff};
+        }
+        if (cur.buffer == nullptr) continue;
+        const Binding& set = cur;
         if (r.argbufOffset == kArgbufWhole) {
             if (b->buffers.size() <= r.index) b->buffers.resize(r.index + 1);
             b->buffers[r.index] = set;

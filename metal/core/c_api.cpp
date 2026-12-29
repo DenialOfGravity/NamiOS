@@ -2698,6 +2698,31 @@ void hakios_metal_framecap_cb_pipeline(hakios_metal_cb* cb, uint64_t pipeline_id
     else post();
 }
 
+void hakios_metal_cb_use_buffer(hakios_metal_cb* cb, hakios_metal_buffer* b, int write) {
+    if (cb == nullptr || cb->cb == nullptr || b == nullptr) return;
+    std::shared_ptr<Buffer> lb = liveBuf(b);
+    if (lb == nullptr) return;
+    auto fn = [cb, lb = std::move(lb), w = write != 0]() {
+        cb->cb->noteResourceHazard(lb.get(), w);
+        cb->cb->keep(lb);
+    };
+    if (deferring(cb)) { markPosted(cb); cb->deferrer->post(cb->pending, std::move(fn)); }
+    else fn();
+}
+
+void hakios_metal_cb_use_texture(hakios_metal_cb* cb, hakios_metal_texture* t, int write) {
+    if (cb == nullptr || cb->cb == nullptr || t == nullptr) return;
+    std::shared_ptr<Texture> lt = liveTex(t);
+    if (lt == nullptr) return;
+    auto fn = [cb, lt = std::move(lt), w = write != 0]() {
+        cb->cb->noteResourceHazard(lt.get(), w);
+        cb->cb->keep(lt->buffer());
+        cb->cb->keepAlive(lt);
+    };
+    if (deferring(cb)) { markPosted(cb); cb->deferrer->post(cb->pending, std::move(fn)); }
+    else fn();
+}
+
 }  // extern "C"
 
 // (ws-hm-plugcpu) for the host tests: HM_PLUG_FAST as if set (1), unset (0), or read again from the environment (-1);

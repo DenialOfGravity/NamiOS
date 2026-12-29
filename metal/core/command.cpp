@@ -1678,6 +1678,15 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         cb->faultsExact_ = exact;
         cb->faultsAtCommit_ = exact ? gpu_.faults() : faultsSeen_.load();
     }
+    bool hasEventWait = false;
+    for (const auto& op : cb->sharedEvents_) {
+        if (!op.isSignal) { hasEventWait = true; break; }
+    }
+    if (hasEventWait && reuse.owns_lock()) {
+        // (GPU-54 G1.4) Never hold the process-wide reuseLock across a blocking kernel event wait:
+        // another queue in the same process may need reuseLock to submit the matching signal.
+        reuse.unlock();
+    }
     int e;
     {
         prof::Scope t(prof::kGpuSubmit);

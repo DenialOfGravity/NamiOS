@@ -481,7 +481,9 @@ hm_layout_rows(NamiMetalTextureLayout *l, unsigned bw, unsigned bh, unsigned byt
 }
 @end
 
-@implementation NamiMetalArgumentEncoder
+@implementation NamiMetalArgumentEncoder {
+	NSMutableDictionary *_nested;   /* (GPU-55 G3.3) @(memberId) -> child HakiosReflBufferBinding */
+}
 HM_REFUSES_OUT_LOUD
 
 + (void)load
@@ -644,6 +646,7 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	free(_lengths);
 	free(_strides);
 	free(_data);
+	[_nested release];
 	[_buffer release];
 	[_label release];
 	[_device release];
@@ -771,10 +774,31 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	return [self hakiosSlot:index element:0 isData:YES];
 }
 
+- (void)hakiosSetNested:(id)binding atIndex:(NSUInteger)index
+{
+	if (binding == nil) return;
+	if (_nested == nil) _nested = [[NSMutableDictionary alloc] init];
+	_nested[@(index)] = binding;
+}
+
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)index
 {
-	hm_print("refused: a nested argument encoder (member %lu): argument buffers inside argument buffers are not served; it returns nil\n",
-		 (unsigned long)index);
+	id child = _nested != nil ? _nested[@(index)] : nil;
+	if (child != nil) {
+		SEL makeEnc = sel_getUid("hakiosEncoderWithDevice:");
+		if ([child respondsToSelector:makeEnc]) {
+			id enc = ((id (*)(id, SEL, id))objc_msgSend)(child, makeEnc, _device);
+			if (enc != nil) {
+				char src[96];
+				snprintf(src, sizeof(src), "nested buffer %lu of %s", (unsigned long)index,
+					 _source[0] ? _source : "an argument encoder");
+				[enc hakiosSetSource:src];
+				return enc;
+			}
+		}
+	}
+	hm_print("refused: a nested argument encoder (member %lu, from %s): no nested argument buffer layout at this index; it returns nil\n",
+		 (unsigned long)index, _source[0] ? _source : "a descriptor array");
 	return nil;
 }
 @end

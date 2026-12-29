@@ -26,7 +26,7 @@ class StateManifestAndDaemonTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.state = load_module('state_agt07', 'state.py')
-        cls.manifest = cls.state.load_manifest(os.path.join(REPO, 'state', 'redfin.toml'))
+        cls.manifest = cls.state.load_manifest(os.path.join(REPO, 'state', 'redfin.example.toml'))
 
     def test_redfin_toml_daemons_and_restarts(self):
         procs = {p['name'] for p in self.manifest.get('process', [])}

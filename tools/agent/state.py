@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""state.py: the redfin phone's desired state (state/redfin.toml, in git) against what is on the phone.
+"""state.py: the redfin phone's desired state ($PF27/lab/state/redfin.toml, with repo fallback) against the phone.
 
   state.py dump [OUT]                one phone dump (phone/tools/sweetstate.sh over ssh) -> OUT (default stdout summary)
   state.py diff [--dump F] [--json] [--verbose]  drift report (groups >12 temp/unexpected items by dir unless --verbose)
@@ -40,11 +40,12 @@ except ImportError:  # python < 3.11
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import palock
+import labstore
 
 import os as _os, sys as _sys; _sys.path.insert(0, _os.path.dirname(_os.path.realpath(__file__)))
 from pf_env import get_pf
 PF = get_pf()
-REPO = os.path.expanduser(os.environ.get('REPO', '~/ios27-redfin'))
+REPO = os.path.expanduser(os.environ.get('REPO', os.environ.get('REPO_MAIN', '~/ios27-redfin')))
 STATE = os.path.join(PF, 'state')
 OVERLAYS_DIR = os.path.join(STATE, 'overlays')
 OVERLAY_BASE = os.path.join(OVERLAYS_DIR, '_base.json')
@@ -86,11 +87,27 @@ def under(path, roots):
 
 # ---------------------------------------------------------------- manifest: read (tomllib) and write (own, stable)
 
-DEFAULT_SPEC = 'git:main:state/redfin.toml'   # the local main: phone state never has to go through GitHub
+DEFAULT_SPEC = 'git:main:state/redfin.toml'   # legacy fallback when neither $PF27/lab nor working tree has a manifest
+
+
+def resolve_default_manifest():
+    """Prefer $PF27/lab/state/redfin.toml (bootstrapped via labstore.ensure_lab()), falling back to REPO."""
+    try:
+        lab = labstore.ensure_lab(pf=PF, repo=REPO)
+        p = lab / 'state' / 'redfin.toml'
+        if p.is_file():
+            return str(p)
+    except Exception:
+        pass
+    for rel in ('state/redfin.toml', 'state/redfin.example.toml'):
+        cand = os.path.join(REPO, rel)
+        if os.path.isfile(cand):
+            return cand
+    return DEFAULT_SPEC
 
 
 def default_spec():
-    return os.environ.get('STATE_MANIFEST') or DEFAULT_SPEC
+    return os.environ.get('STATE_MANIFEST') or resolve_default_manifest()
 
 
 def git_show(ref, path):
@@ -1809,11 +1826,201 @@ def cmd_revert(m, tp, keys):
     return 0
 
 
+def _find_toml_sections(text):
+    """Locate TOML [table] and [[array]] sections, ignoring headers inside multiline strings.
+
+    Returns list of (kind, name, start_idx, body_start_idx, end_idx).
+    """
+    sections = []
+    pos = 0
+    in_ml = None
+    for line in text.splitlines(keepends=True):
+        lstart = pos
+        lend = pos + len(line)
+        pos = lend
+        stripped = line.strip()
+        if in_ml is not None:
+            if in_ml in line:
+                in_ml = None
+            continue
+        m_arr = re.match(r'^\[\[([A-Za-z0-9_.-]+)\]\]\s*(?:#.*)?$', stripped)
+        m_tbl = None if m_arr else re.match(r'^\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$', stripped)
+        if m_arr:
+            sections.append(['array', m_arr.group(1), lstart, lend, len(text)])
+            continue
+        if m_tbl:
+            sections.append(['table', m_tbl.group(1), lstart, lend, len(text)])
+            continue
+        m_kv = re.match(r'^\s*(?:"[^"]+"|\'[^\']+\'|[A-Za-z0-9_-]+)\s*=\s*(.*)$', line)
+        if m_kv:
+            rhs = m_kv.group(1).strip()
+            for delim in ('"""', "'''"):
+                if rhs.startswith(delim) and delim not in rhs[3:]:
+                    in_ml = delim
+                    break
+    for i in range(len(sections) - 1):
+        sections[i][4] = sections[i + 1][2]
+    return [tuple(s) for s in sections]
+
+
+def _update_kv_in_block(block_body, key, val_toml):
+    """Replace `key = ...` in-place inside a TOML section body, or insert cleanly while preserving comments/order."""
+    lines = block_body.splitlines(keepends=True)
+    offsets = []
+    pos = 0
+    for ln in lines:
+        offsets.append((pos, pos + len(ln)))
+        pos += len(ln)
+
+    in_ml = None
+    last_kv_end = 0
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        lstart, lend = offsets[i]
+        if in_ml is not None:
+            if in_ml in ln:
+                in_ml = None
+                last_kv_end = lend
+            i += 1
+            continue
+        stripped = ln.strip()
+        if not stripped or stripped.startswith('#'):
+            i += 1
+            continue
+        m = re.match(r'^\s*(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_-]+))\s*=\s*(.*)$', ln)
+        if not m:
+            last_kv_end = lend
+            i += 1
+            continue
+        k = m.group(1) or m.group(2) or m.group(3)
+        rhs = m.group(4).strip()
+        val_end = lend
+        j = i
+        for delim in ('"""', "'''"):
+            if rhs.startswith(delim) and delim not in rhs[3:]:
+                j = i + 1
+                while j < len(lines):
+                    val_end = offsets[j][1]
+                    if delim in lines[j]:
+                        break
+                    j += 1
+                break
+        if k == key:
+            rep = f'{tkey(key)} = {val_toml}\n'
+            return block_body[:lstart] + rep + block_body[val_end:], True
+        last_kv_end = val_end
+        i = j + 1
+
+    ins = f'{tkey(key)} = {val_toml}\n'
+    prefix = block_body[:last_kv_end]
+    if prefix and not prefix.endswith('\n'):
+        ins = '\n' + ins
+    return prefix + ins + block_body[last_kv_end:], False
+
+
+def _apply_promote_to_toml(raw_text, promoted_ops):
+    """Apply promote operations surgically to raw TOML text, preserving comments and section ordering."""
+    text = raw_text
+    if text and not text.endswith('\n'):
+        text += '\n'
+
+    for op in promoted_ops:
+        kind = op[0]
+        sections = _find_toml_sections(text)
+        if kind == 'sysctl':
+            _, sec_name, key, int_val = op
+            hit = next((s for s in sections if s[0] == 'table' and s[1] == sec_name), None)
+            if hit:
+                _, _, _, bstart, bend = hit
+                new_body, _ = _update_kv_in_block(text[bstart:bend], key, tval(int_val))
+                text = text[:bstart] + new_body + text[bend:]
+            else:
+                text = text.rstrip('\n') + f'\n\n[{sec_name}]\n{tkey(key)} = {tval(int_val)}\n'
+        elif kind == 'file':
+            _, path, updates = op
+            file_secs = [s for s in sections if s[0] == 'array' and s[1] == 'file']
+            matched = None
+            for s in file_secs:
+                blk = text[s[2]:s[4]]
+                try:
+                    parsed = tomllib.loads(blk)
+                except Exception:
+                    continue
+                items = parsed.get('file') or []
+                if items and items[0].get('path') == path:
+                    matched = s
+                    break
+            if matched:
+                _, _, _, bstart, bend = matched
+                body = text[bstart:bend]
+                for uk, uv in updates.items():
+                    body, _ = _update_kv_in_block(body, uk, tval(uv))
+                text = text[:bstart] + body + text[bend:]
+            else:
+                new_blk = ['[[file]]', f'path = {tval(path)}']
+                for uk, uv in updates.items():
+                    new_blk.append(f'{tkey(uk)} = {tval(uv)}')
+                blk_txt = '\n'.join(new_blk) + '\n'
+                if file_secs:
+                    ins_at = file_secs[-1][4]
+                    before = text[:ins_at].rstrip('\n') + '\n\n'
+                    after = text[ins_at:].lstrip('\n')
+                    text = before + blk_txt + ('\n' + after if after else '')
+                else:
+                    text = text.rstrip('\n') + '\n\n' + blk_txt
+        elif kind == 'flag':
+            _, path, new_content = op
+            flag_secs = [s for s in sections if s[0] == 'array' and s[1] == 'flag']
+            matched = None
+            for s in flag_secs:
+                blk = text[s[2]:s[4]]
+                try:
+                    parsed = tomllib.loads(blk)
+                except Exception:
+                    continue
+                items = parsed.get('flag') or []
+                if items and items[0].get('path') == path:
+                    matched = s
+                    break
+            if matched:
+                _, _, _, bstart, bend = matched
+                body, _ = _update_kv_in_block(text[bstart:bend], 'content', tval(new_content))
+                text = text[:bstart] + body + text[bend:]
+            else:
+                blk_txt = f'[[flag]]\npath = {tval(path)}\ncontent = {tval(new_content)}\n'
+                text = text.rstrip('\n') + '\n\n' + blk_txt
+
+    # Validate result parses cleanly as TOML
+    tomllib.loads(text)
+    return text
+
+
+def _autocommit_if_in_lab(spec_path, message):
+    try:
+        lab = labstore.lab_dir(PF)
+        lab_real = os.path.realpath(str(lab))
+        spec_real = os.path.realpath(spec_path)
+        if spec_real.startswith(lab_real + os.sep) and os.path.exists(os.path.join(lab_real, '.git')):
+            rel = os.path.relpath(spec_real, lab_real)
+            labstore.lab_commit(lab, [rel], message, scan=True)
+            return True
+    except Exception as e:
+        print(f'state: warning: lab auto-commit failed: {e}', file=sys.stderr)
+    return False
+
+
 def cmd_promote(spec, keys):
+    spec = spec or default_spec()
     if not spec or spec.startswith('git:'):
-        die('promote edits a manifest FILE: --manifest ~/wt27/BRANCH/state/redfin.toml (then commit + push it)')
-    m = load_manifest(spec)
+        die('promote edits a manifest FILE (default $PF27/lab/state/redfin.toml, or --manifest FILE)')
+    if tomllib is None:
+        die('needs python 3.11+ (tomllib)')
+    raw_text = open(spec, encoding='utf-8').read()
+    m = tomllib.loads(raw_text)
     temp = load_temp()
+    promoted_ops = []
+    promoted_keys = []
     for k in keys:
         t = temp.pop(k, None)
         if t is None:
@@ -1821,22 +2028,37 @@ def cmd_promote(spec, keys):
             continue
         if is_sysctl_key(k):
             sec = 'sysctl_expect' if k in m.get('sysctl_expect', {}) else 'sysctl'
-            m.setdefault(sec, {})[k] = int(t['value'], 0)
+            val_int = int(t['value'], 0)
+            m.setdefault(sec, {})[k] = val_int
+            promoted_ops.append(('sysctl', sec, k, val_int))
         elif k.startswith('file:'):
-            e = next((x for x in m.setdefault('file', []) if x['path'] == k[5:]), None)
+            path = k[5:]
+            e = next((x for x in m.setdefault('file', []) if x['path'] == path), None)
+            mode = t.get('mode') or (e.get('mode', '755') if e else '755')
+            upd = {'source': t['local'], 'sha256': t['value'], 'mode': mode}
             if e is None:
-                e = {'path': k[5:]}
-                m['file'].append(e)
-            e.update({'source': t['local'], 'sha256': t['value'], 'mode': t.get('mode') or e.get('mode', '755')})
+                m['file'].append({'path': path, **upd})
+            else:
+                e.update(upd)
+            promoted_ops.append(('file', path, upd))
             if t.get('backup'):
-                print(f'  (the phone still has {k[5:]}.st-prev: `state apply --retire` or remove it by hand)')
+                print(f'  (the phone still has {path}.st-prev: `state apply --retire` or remove it by hand)')
         else:
             path = k.split(':', 1)[0]
             f = next(x for x in m['flag'] if x['path'] == path)
-            f['content'] = load_flag_with_temps(f, {k: t})
+            new_content = load_flag_with_temps(f, {k: t})
+            f['content'] = new_content
+            promoted_ops.append(('flag', path, new_content))
+        promoted_keys.append(k)
         print(f'{k} = {t["value"]} -> {spec}')
-    m.pop('_spec', None)
-    open(spec, 'w').write(dump_toml(m))
+    if promoted_ops:
+        new_text = _apply_promote_to_toml(raw_text, promoted_ops)
+        tmp_spec = spec + '.tmp'
+        with open(tmp_spec, 'w', encoding='utf-8') as fh:
+            fh.write(new_text)
+        os.replace(tmp_spec, spec)
+        if _autocommit_if_in_lab(spec, f'state: promote {", ".join(promoted_keys)[:80]}'):
+            print(f'committed manifest update to $PF27/lab')
     save_temp(temp)
     return 0
 
@@ -1891,7 +2113,7 @@ def cmd_snapshot(m, tp, label):
 # ---------------------------------------------------------------- Phase 2: Composable Task Overlays (HK-05)
 
 def base_manifest_spec():
-    return os.environ.get('STATE_BASE_MANIFEST') or DEFAULT_SPEC
+    return os.environ.get('STATE_BASE_MANIFEST') or resolve_default_manifest()
 
 
 def is_kv_flag(f):
@@ -2409,7 +2631,7 @@ def cmd_overlay(argv):
 
     p_pr = sub.add_parser('promote')
     p_pr.add_argument('task')
-    p_pr.add_argument('--manifest', required=True)
+    p_pr.add_argument('--manifest', default='')
 
     p_sync = sub.add_parser('sync-post-boot')
     p_sync.add_argument('--via', choices=['agent', 'direct'])
@@ -2440,14 +2662,16 @@ def cmd_overlay(argv):
         ov = load_overlay(a.task)
         if not ov:
             die(f'no mounted overlay for {a.task}')
-        if a.manifest.startswith('git:'):
+        mspec = a.manifest or default_spec()
+        if mspec.startswith('git:'):
             die('promote requires a writable manifest file path')
-        tm = load_manifest(a.manifest)
+        tm = load_manifest(mspec)
         promoted = compose_manifest(tm, [{**ov, 'suspended': False}])
         for k in ('_spec', '_overlays'):
             promoted.pop(k, None)
-        open(a.manifest, 'w').write(dump_toml(promoted))
-        print(f'promoted overlay {a.task} -> {a.manifest}')
+        open(mspec, 'w').write(dump_toml(promoted))
+        _autocommit_if_in_lab(mspec, f'state: promote overlay {a.task}')
+        print(f'promoted overlay {a.task} -> {mspec}')
         return 0
 
     tp = transport(getattr(a, 'via', None))

@@ -235,7 +235,8 @@ def phone_read(wait):
                 try:
                     r = subprocess.run(
                         ['ssh', '-i', key, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
-                         '-o', 'ConnectTimeout=5', '-o', 'LogLevel=ERROR', '-o', 'BatchMode=yes', f'root@{h}', cmd],
+                         '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3',
+                         '-o', 'TCPKeepAlive=yes', '-o', 'LogLevel=ERROR', '-o', 'BatchMode=yes', f'root@{h}', cmd],
                         capture_output=True, text=True, timeout=12,
                     )
                     u, bt = parse_sctl(r.stdout)
@@ -273,8 +274,14 @@ def fastboot():
     return None
 
 
+SLOT_CHECK_RETRY_DELAY_S = 2.0
+
+
 def fb_var(fb, var):
-    r = subprocess.run([fb, 'getvar', var], capture_output=True, text=True, timeout=15)
+    timeout_s = float(os.environ.get('PA_FB_GETVAR_TIMEOUT') or 15)
+    r = subprocess.run([fb, 'getvar', var], capture_output=True, text=True, timeout=timeout_s)
+    if r.returncode == 124:
+        raise subprocess.TimeoutExpired([fb, 'getvar', var], timeout_s, output=r.stdout, stderr=r.stderr)
     m = re.search(re.escape(var) + r':\s*(\S+)', (r.stdout or '') + (r.stderr or ''))
     return m.group(1).strip().lower() if m else None
 
@@ -660,14 +667,24 @@ def cmd_slot_check(a):
     if not fb:
         print('slot-check: no fastboot binary')
         return
-    try:
-        slot = fb_var(fb, 'current-slot') or 'a'
-        unb = fb_var(fb, f'slot-unbootable:{slot}')
-        succ = fb_var(fb, f'slot-successful:{slot}')
-        retry = fb_var(fb, f'slot-retry-count:{slot}')
-    except subprocess.TimeoutExpired:
-        print('slot-check: fastboot did not answer (phone not in fastboot?)')
-        return
+    slot = unb = succ = retry = None
+    for attempt in range(2):
+        try:
+            slot = fb_var(fb, 'current-slot') or 'a'
+            unb = fb_var(fb, f'slot-unbootable:{slot}')
+            succ = fb_var(fb, f'slot-successful:{slot}')
+            retry = fb_var(fb, f'slot-retry-count:{slot}')
+            break
+        except subprocess.TimeoutExpired:
+            if attempt == 0:
+                print(
+                    f'slot-check: fastboot getvar timed out (usbipd re-enumeration?); retrying once in {SLOT_CHECK_RETRY_DELAY_S:g}s...',
+                    file=sys.stderr,
+                )
+                time.sleep(SLOT_CHECK_RETRY_DELAY_S)
+                continue
+            print('slot-check: fastboot did not answer (phone not in fastboot?)')
+            return
     b = load(BOOTED)
     # KRN-22 (Option A):
     # - With --reset (after flash-boot): unconditionally run --set-active=<slot> so the newly

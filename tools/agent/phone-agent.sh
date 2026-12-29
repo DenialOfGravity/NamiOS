@@ -359,6 +359,7 @@ ok_name() { [[ $1 =~ ^r[0-9a-z]+(-[0-9a-z]+)*$ ]]; }
 
 # u-lab: SSH to the phone (as `phone`), a project-folder path check, the experiment runner's state
 PSSH=(ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10
+	-o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes
 	-o LogLevel=ERROR -o BatchMode=yes root@192.168.7.2)
 in_p() {	# PATH (absolute or relative to the project folder) -> absolute, only inside the project folder
 	local d; case $1 in /*) d=$1;; *) d=$P/$1;; esac
@@ -388,11 +389,13 @@ to_fastboot_any() {
 	# (On a flashed-slot boot the controller is off: the sysctl fails at once and we fall through.)
 	echo "to-fastboot: no USB: soft reattach over Wi-Fi $w, then the USB kernel reboot"
 	timeout 25 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+		-o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
 		-o LogLevel=ERROR -o BatchMode=yes "root@$w" /var/local/bin/sctl nami.usb.reattach 1 >/dev/null 2>&1
 	local i; for i in $(seq 1 15); do phone_up && break; sleep 2; done
 	if phone_up; then (cd "$REPO" && timeout 20 python3 -I tools/flame-cmd.py --wait 2 reboot) 2>&1 | tail -3; return 0; fi
 	echo "to-fastboot: USB still down (boot from the flashed slot?): namictl reboot-fastboot over Wi-Fi $w"
 	timeout 20 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+		-o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
 		-o LogLevel=ERROR -o BatchMode=yes "root@$w" \
 		'/var/local/bin/namictl reboot-fastboot || { /var/local/bin/namictl set nami.power.reboot_fastboot 1 || /var/local/bin/sctl nami.power.reboot_fastboot 1 || true; /var/local/bin/namictl reboot; }' >/dev/null 2>&1
 	return 0
@@ -762,14 +765,17 @@ run_action() {	# one request line
 		cp ~/.ssh/redfin-claude.pub "$P/agent/stage/authorized_keys"; cat ~/.ssh/redfin-claude.pub;;
 	phone)
 		timeout 300 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-			-o ConnectTimeout=10 -o LogLevel=ERROR root@192.168.7.2 "$rest";;
+			-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
+			-o LogLevel=ERROR root@192.168.7.2 "$rest";;
 	putw)	# putw LOCAL REMOTE MODE: copy one file over Wi-Fi (ssh cat), hmt7
 		local l r m; read -r l r m <<<"$rest"
 		timeout 300 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-			-o ConnectTimeout=10 -o LogLevel=ERROR root@${WIFI_HOST:?set WIFI_HOST in ~/.config/ios27-redfin/env} "cat > '$r.tmp' && chmod ${m:-644} '$r.tmp' && mv '$r.tmp' '$r' && wc -c '$r'" < "$l"; echo "local $(wc -c < "$l")";;
+			-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
+			-o LogLevel=ERROR root@${WIFI_HOST:?set WIFI_HOST in ~/.config/ios27-redfin/env} "cat > '$r.tmp' && chmod ${m:-644} '$r.tmp' && mv '$r.tmp' '$r' && wc -c '$r'" < "$l"; echo "local $(wc -c < "$l")";;
 	phonew)	# same as phone, over Wi-Fi (fallback when the USB link is down); host from WIFI_HOST (env or ~/.config/ios27-redfin/env)
 		timeout 300 ssh -i ~/.ssh/redfin-claude -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-			-o ConnectTimeout=10 -o LogLevel=ERROR root@${WIFI_HOST:?set WIFI_HOST in ~/.config/ios27-redfin/env} "$rest";;
+			-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
+			-o LogLevel=ERROR root@${WIFI_HOST:?set WIFI_HOST in ~/.config/ios27-redfin/env} "$rest";;
 	pull)
 		local src dst gz d size t0 t1 got
 		read -r src dst gz <<<"$rest"

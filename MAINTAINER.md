@@ -101,6 +101,8 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   (`--model <your model ID> --effort <level>`) when you know them; they are optional and only feed usage stats.
 - **The phone is shared.** Other sessions may be live (`pa27 holder`). While your temp overrides (`state set|put
   --temp`, `perf on`) are on the phone, keep a lease (`pa27 lease acquire ID --class perf|exclusive`).
+  When waiting for the phone to free up, block in a single command with `pa27 lease acquire ID --class perf|exclusive --wait 600`
+  (or `pa27 run --class ... --wait 600 -- CMD`) rather than polling `pa27 holder` with `schedule` timers (Antigravity/remote agents too).
   When you finish, revert what was only for testing (test and debug builds, benchmark switches, `perf on`,
   `pa27 awake on`) and anything that made something worse. **What works and moves us forward stays on the phone**
   (owner, 2026-12-24), above all a build the owner still has to try: do not put the older one back. Say in the

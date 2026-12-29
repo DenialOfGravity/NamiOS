@@ -24,15 +24,23 @@ SIZE = 4 << 20
 PIECE = 1 << 20
 
 
-def check_boot_verified(allow_unverified: bool) -> None:
+def load_booted(pf_dir: str | None = None) -> dict:
+    base = pf_dir or palock.pf_dir()
+    booted_path = os.path.join(base, 'state', 'booted.json')
+    if not os.path.exists(booted_path):
+        return {}
+    try:
+        data = json.load(open(booted_path))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def check_boot_verified(allow_unverified: bool, pf_dir: str | None = None) -> None:
     if allow_unverified or os.environ.get('PA_KLOG_FORCE') == '1':
         return
-    booted_path = os.path.join(PF, 'state', 'booted.json')
-    if not os.path.exists(booted_path):
-        return
-    try:
-        b = json.load(open(booted_path))
-    except (OSError, ValueError):
+    b = load_booted(pf_dir)
+    if not b:
         return
     st = b.get('state', '')
     if st and st not in ('verified', 'verified-rebooted'):
@@ -40,6 +48,64 @@ def check_boot_verified(allow_unverified: bool) -> None:
             f"klog: refusing /dev/pmem read while boot state is {st!r} (probing wrong PA can reset the phone; "
             f"run `pa27 snap` first or pass --allow-unverified)"
         )
+
+
+def count_klog_events(text: bytes | str) -> dict[str, int]:
+    """Count panic/CRASH/watchdog lines while keeping benign ReportCrashService spawn lines separate."""
+    s = text.decode('utf-8', errors='replace') if isinstance(text, bytes) else text
+    lines = s.splitlines()
+    panics = 0
+    crashes = 0
+    report_crash_spawns = 0
+    watchdogs = 0
+    for line in lines:
+        has_panic = 'panic(' in line
+        has_crash = 'CRASH' in line
+        if 'ReportCrashService' in line and not has_panic and not has_crash:
+            report_crash_spawns += 1
+            continue
+        if has_panic:
+            panics += 1
+        if has_crash:
+            crashes += 1
+        if 'watchdog' in line.lower():
+            watchdogs += 1
+    return {
+        'lines': len(lines),
+        'panic': panics,
+        'crash': crashes,
+        'report_crash_spawns': report_crash_spawns,
+        'watchdog': watchdogs,
+    }
+
+
+def format_klog_header(
+    text: bytes | str,
+    pa: int | str,
+    out_path: str,
+    total_bytes: int | None = None,
+    booted: dict | None = None,
+) -> str:
+    ev = count_klog_events(text)
+    pa_str = hex(pa) if isinstance(pa, int) else str(pa)
+    b = load_booted() if booted is None else booted
+    img = (b.get('image') or b.get('requested') or '').strip() if isinstance(b, dict) else ''
+    u = (b.get('uuid') or '').strip()[:8] if isinstance(b, dict) else ''
+    if img and u:
+        boot_tag = f' [boot {img}/{u}]'
+    elif img:
+        boot_tag = f' [boot {img}]'
+    elif u:
+        boot_tag = f' [boot {u}]'
+    else:
+        boot_tag = ''
+    bytes_s = f' ({total_bytes} B)' if total_bytes is not None else ''
+    return (
+        f"klog PA {pa_str}{boot_tag}: {ev['lines']} lines{bytes_s}, "
+        f"panic {ev['panic']}, CRASH {ev['crash']} "
+        f"(ReportCrashService spawns {ev['report_crash_spawns']}), "
+        f"watchdog {ev['watchdog']} -> {out_path}"
+    )
 
 
 def _ssh_host(host: str) -> str:
@@ -58,6 +124,9 @@ def _rd_ssh_pmem_dump(pa: int, n: int, host: str) -> bytes:
         '-o', 'StrictHostKeyChecking=no',
         '-o', 'UserKnownHostsFile=/dev/null',
         '-o', 'ConnectTimeout=10',
+        '-o', 'ServerAliveInterval=5',
+        '-o', 'ServerAliveCountMax=3',
+        '-o', 'TCPKeepAlive=yes',
         '-o', 'LogLevel=ERROR',
         '-o', 'BatchMode=yes',
         f'root@{host}',
@@ -144,7 +213,7 @@ def main() -> None:
     atomic_write(out_path, text)
     if a.also_default and os.path.abspath(out_path) != os.path.abspath(DEFAULT_OUT):
         atomic_write(DEFAULT_OUT, text)
-    print('log bytes written', total, '->', out_path)
+    print(format_klog_header(text, total_pa, out_path, total_bytes=total))
 
 
 if __name__ == '__main__':

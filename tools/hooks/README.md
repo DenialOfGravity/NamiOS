@@ -8,11 +8,15 @@ Git hooks for every checkout of this repo. Enable once per clone (worktrees shar
 - `pre-push` (owner gate, HK-07): pushing is the owner's call. From a terminal it asks to type `yes`; from anything
   without one (agents, GUIs) it refuses unless `REDFIN_OWNER_PUSH=1` is set for that push. Agents set it only when the
   owner asked for that push.
-- `pre-commit` (AGT-04): `tools/agent/secret-scan.py --staged` on every commit (secrets, PII, private paths, Qualcomm
-  firmware and rmtfs/EFS images); nothing is committed while it reports findings.
-- `pre-merge-commit` (+ `pre-commit` for a merge finished after conflicts): `git merge task/<ID>` into main runs
-  `tools/agent/track.py merge-check <ID>`, which refuses a task whose `xnu/src` changes never booted `verified` with
-  the files as they are now (AGENTS.md "Checkpoints & merging", rule 1). `pa27 checkpoint <ID> "merged: ..." --state done` runs it too.
+- `pre-commit` (AGT-04, AGT-13): runs `tools/agent/secret-scan.py --staged` (scanning staged git index blobs via
+  `git show :path`, >16 MiB streaming, NUL-binary strings, Apple IPSW/DSC/kernelcache path blocks) and, on non-merge
+  commits, runs `tools/hooks/agent-check.py` (parity across Claude, Gemini, Antigravity, Codex, and Pi; opt-out
+  `NAMI_SKIP_AGENT_CHECK=1`). Nothing is committed while `secret-scan.py` reports findings.
+- `pre-merge-commit` (+ `pre-commit` for a merge finished after conflicts): `git merge task/<ID>` (including sub-branches
+  like `task/SYS-60-steps4-5`, canonicalized to `SYS-60`) into `main` runs `tools/agent/track.py merge-check <ID>`,
+  single-build `layer-audit.py --check --kexts DIR --staged` (auditing fresh `NAMI_NO_DRIVERS=1` base + all `.kext`
+  Mach-Os without needing a second monolithic `xnu-slot-0` build), `check-nami-abi.py --check`, and
+  `build-device-kexts.py --all-devices --check-sync`. `pa27 checkpoint <ID> "merged: ..." --state done` runs `merge-check` too.
 - `pre-push` also refuses a push that would publish:
   1. `archive/*` tags, `refs/archive/*`, or `priv*` / `scratch/*` branches,
   2. private camera material (`xnu/patches/1257-*`, `{sweet,nami}_cam_ife.h`, `{sweet,nami}_icp_ipe.h`, `private/camera/`, and exact blobs under `$PF/private/camera/{kernel,tools,regs}/`),
@@ -29,12 +33,14 @@ Both run from `.claude/settings.json`; neither needs `core.hooksPath`.
 - `agent-bash-guard.py` (AGT-04, AGT-08; PreToolUse on Bash/Edit/Write/NotebookEdit) blocks what an AGENTS.md hard rule
   forbids and a command's text shows. It reads the command like a shell does (quotes, heredocs, `$(...)`, `bash -c`,
   words in front such as `timeout 60` or `if`), so text inside quotes or for a file is not taken for a command. Blocked:
-  `~/bin/pa` or a bare `pa` (the iOS 16 tool); `git --no-verify`, `commit -n`, another `core.hooksPath`; raw `fastboot`
-  that writes, erases or (un)locks, `usbipd attach|bind`, `scp`/`rsync` with the phone; git commands that drop
+  `~/bin/pa` or alternate iOS 16 `pa` paths; `git --no-verify`, `commit -n`, `core.hooksPath` / `--config-env=core.hooksPath`;
+  raw `fastboot` that writes, erases or (un)locks, `usbipd attach|bind`, `scp`/`rsync` with the phone; git commands that drop
   uncommitted work or unmerged branches (`reset --hard|--merge|--keep`, `checkout` of files or `-f`, `switch -f`,
   `restore` without `--staged`, `clean` without `-n`, `stash drop|clear`, `worktree remove --force`, `branch -D`),
   forced pushes and deletions on GitHub; deleting or moving the `xnu-12377.121.6-base` tag; recursive `rm` or
-  `find -delete` in `~/ios27-redfin-data` (except your own `scratch-NAME`), `~/redfin27-work`, `~/wt27`, `~/ios27-redfin`;
+  `find -delete` of protected roots (`~/ios27-redfin-data` except `scratch-NAME` and `builds/{kexts,xnu}/task_*`,
+  `~/redfin27-work`, worktree roots `~/wt27/<WT>` / `~/.t3/worktrees/ios27-redfin/<WT>` — subdirectories inside your own
+  worktree are allowed while cross-worktree deletes are blocked; use `pa27 cleanup <ID>` for whole worktrees);
   and writes to the guardrail files (`tools/hooks/*`, `.claude/settings*.json`, `tools/agent/secret-scan.py`,
   `.git/hooks/*`) by Edit/Write or by `sed -i`, redirection, `tee`, `cp`/`mv`/`rm`/`ln`/`chmod`, `git checkout`.
   The owner unlocks the guardrail files for one session by starting the agent with `REDFIN_GUARD_EDIT=1` (an `export`

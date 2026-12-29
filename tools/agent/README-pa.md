@@ -3,14 +3,39 @@
 The phone agent as a direct command. `pa27 help` lists everything, `pa27 help --brief` one line per command, `pa27 help ACTION`
 one action; this file has the details that don't fit there. All scripts of the repo are listed in docs/tools.md.
 
-    pa27 status | pa27 snap | pa27 sh CMD | pa27 put LOCAL REMOTE [MODE] [--kg NOTE] | pa27 get REMOTE LOCAL
-    pa27 klog [--tail N] [--grep RE] [--count RE] | pa27 holder | pa27 q ACTION | pa27 <any phone-agent action>
+    pa27 status | pa27 snap | pa27 selftest | pa27 kext-cycle <KEXT> | pa27 boot NAME --reboot
+    pa27 ui-state | pa27 owner-idle | pa27 ui-recover | pa27 view | pa27 cleanup <ID> | pa27 lab status
+    pa27 sh CMD | pa27 put LOCAL REMOTE [MODE] [--kg NOTE] | pa27 get REMOTE LOCAL | pa27 klog [--tail N] [--grep RE]
 
-- Same code as phone-agent.sh (loaded with PA_LIB=1). Screen/boot actions share /tmp/pa-phone.lock with the agent;
-  the rest run in parallel.
-- cycle, exp, mon-start/stop, reload, attach, net, net-use, build-apt go through the running agent's queue.
+- Same code as phone-agent.sh (loaded with PA_LIB=1). Resource-scoped locks (`tools/agent/palock.py`) isolate
+  screen/perf/state/reboot operations so non-conflicting commands run in parallel.
+- `pa27 kext-cycle [KEXT...] [--name r27-...] [--dirty] [--no-reboot] [--check CMD]`: preferred single-command driver
+  edit-boot loop (auto-seeds unmodified siblings from the matching pack, builds via `build-device-kexts.py`, packs with
+  the calling worktree's `REPO`/`MKPAYLOAD_DIR`, auto-reboots with `owner-idle` guard, and verifies `kern.uuid` +
+  `nami.board.kexts`). Also auto-seeds siblings when running `pa27 kexts --only <KEXT>` on a fresh branch.
+- `pa27 boot NAME [--reboot] [--force]`: RAM-boots `NAME` from fastboot; with `--reboot`, checks `owner-idle` and
+  runs `to-fastboot` automatically when iOS is running.
+- `pa27 selftest [--quick|--full] [--json] [SUBSYSTEM...]`: closed-loop on-device self-test (`namiselftest`: 1 kHz
+  speaker->mic acoustic loopback, LRA->IMU accelerometer vibration, torch, camera, HW VideoToolbox H.264 encode->decode
+  PSNR, NamiMetal offscreen gradient readback, display, storage, net, power, apps, kexts, plus `klog` panic/CRASH delta).
+- `pa27 ui-state [--json]`, `pa27 owner-idle [--min-secs 30]`, `pa27 owner-hold [on|off|status]`, `pa27 ui-recover`:
+  kernel physical-input timestamps (`nami.input.last_phys_*`, `nami.display.power_state`) + `uiprobe --state-json` guard
+  and deterministic recovery to settled SpringBoard Home (refuses owner-active or passcode pad).
+- `pa27 view [--port 8790] [--fps 5] [--once-shot OUT.jpg]`: on-demand interactive localhost web console (`namiviewd`
+  over stdio, 0% idle phone CPU when closed, delta-hashed JPEG, auto-pauses when `perf.lock` is held).
+- `pa27 cleanup <ID> [--force] [--dry-run]`: removes merged task worktrees (`~/wt27/<ID>` or `.t3/worktrees/ios27-redfin/*`),
+  deletes merged branches, and clears `$PF27/builds/kexts/task_<ID>*`.
+- `pa27 lab bootstrap|status|flush-learnings`: manages the local `$PF27/lab` git telemetry store (checkpoints, personal
+  `state/redfin.toml`, and queued learnings before batched flush to `main`).
 - `pa27 put` = `state put --temp`: recorded test install (.st-new, sha check, old -> .st-prev once, mv), managed roots
-  only. `pa27 revert file:PATH` undoes it, `pa27 keep KEY --manifest FILE` makes it permanent. `pa27 state ...` = state.py.
+  only. `pa27 revert file:PATH` undoes it, `pa27 keep KEY` promotes it into `$PF27/lab/state/redfin.toml` (auto-committed
+  in `$PF27/lab`). `pa27 state ...` = state.py.
+- `pa27 shot --panel`: reads staged MDP/DPU layers directly, resolving Display SMMU IOVAs (`< 0x80000000`) via
+  `apps_smmu` page tables and decoding semi-planar `NV12`/`NV21` VIG layers into BGRA (`tools/agent/mdp-layers.py`).
+- **Deprecated commands (kept for backwards compatibility only):**
+  - `pa27 cycle`: monolithic full-XNU build-boot loop — **superseded by `pa27 kext-cycle`** for driver/kext work.
+  - `pa27 fallback`: **retired in SYS-10** (SweetMetal2 and the dispatcher were removed; NamiMetal is the only driver).
+  - `pa27 lock`: **retired in HK-05** (use automatic resource locks, `pa27 run --class ...`, or `pa27 lease acquire`).
 - Locks (`HK-05`, `tools/agent/palock.py`, `/tmp/pa-locks/`): ordered resource-scoped `flock`s (`train`, `perf`,
   `screen`, `state`, `daemon-<name>`, `pmem-klog`, plus crash-safe `want-train`/`want-perf` barriers). `pa27 start TASK`
   registers a concurrent session (`pa27 start TASK --exclusive` or `pa27 lease acquire` for temporary exclusive control);
@@ -28,16 +53,8 @@ one action; this file has the details that don't fit there. All scripts of the r
   "WAKE FAILED: frames still not moving" = the screen is stuck.
 - `pa27 shot` reads through /var/local/bin/pmemsnap when it is installed (re-reads the black runs a ~1 s /dev/pmem read
   of a slot redrawn every frame produces; PA_SHOT_PLAIN=1 = the plain file-server read).
-- `pa27 snap [--drift]` reads the sysctls listed in pa-snap.sysctls and shows temp overrides + the last state diff counts.
-  Its first lines are the Metal driver per process: `FALLBACK: NAME -> SweetMetal2 for AGE: REASON` for each process
-  the hakios-metal dispatcher tripped, or `metal: all on hm`.
-- `pa27 fallback [clear PROC...|clear all|test PROC]`: history since SYS-10, which removed the dispatcher and SweetMetal2 (every
-  process runs NamiMetal, with nothing to fall back to); it only shows and clears what older builds left. It read the trip markers with
-  their reasons (MARKER.why, /var/local/hmetal/trips/NAME.why), the hm build (from the journal's `pa27 put` lines), fallback.log.
-  `clear` deletes the trip marker (the owner allows clearing to return to the newest driver) and restarts the process
-  once on purpose. `test PROC` arms /var/local/hmetal/trip-test: the next start trips with reason "test".
-  Deliberate restarts (`namictl kill NAME`, render, respring) are not counted toward a trip: namictl notes them in
-  /var/local/hmetal/intent/ first (backboardd and SpringBoard also intent/_ui, for the processes that go down with them).
+- `pa27 snap [--drift]` reads the sysctls listed in pa-snap.sysctls and shows temp overrides + the last state diff counts
+  against `$PF27/lab/state/redfin.toml`. Metal driver status reports `metal: all on hm` (`NamiMetal` is the only driver).
 
 ## pa27 session: free-form UI session recorder + slow-moment finder (2026-11-17)
 

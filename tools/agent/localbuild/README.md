@@ -62,8 +62,10 @@ A first build takes a few minutes. After that only changed files are compiled, u
 | `JOBS=N` | Number of parallel compilers. Use fewer if memory is short |
 | `PA_CCACHE=0` | Do not use the compiler cache |
 
-Two full kernels can build at the same time, in `work/xnu-slot-0` and `work/xnu-slot-1`; a third waits. The base kernel always builds in
-`work/xnu-nodrivers`, **which all branches share**: kexts compile against the headers of whatever was built there last.
+Two full kernels can build at the same time, in `work/xnu-slot-0` and `work/xnu-slot-1`; a third waits. Base kernels
+(`NAMI_NO_DRIVERS=1`) use separate `flock`-locked slots (`work/xnu-nodrivers` as slot 0 and `work/xnu-nodrivers-slot-1`
+as slot 1) so concurrent driverless builds never clobber each other or monolithic `xnu-slot-*`. Pass `build.sh --help`
+for usage.
 
 ## Results
 

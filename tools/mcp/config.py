@@ -175,7 +175,7 @@ DOCS_MAP: dict[str, Path] = {
     "agents": REPO_ROOT / "AGENTS.md",
     "maintainer": REPO_ROOT / "MAINTAINER.md",
     "bringup": REPO_ROOT / "docs" / "ios27-bringup.md",
-    "index": REPO_ROOT / "tasks" / "INDEX.md",
+    "index": PF_ROOT / "lab" / "tasks" / "INDEX.md",
     "common": REPO_ROOT / "tasks" / "README.md",
     "status": REPO_ROOT / "docs" / "devices" / "redfin.md",
     "xnu": REPO_ROOT / "xnu" / "README.md",

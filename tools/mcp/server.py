@@ -59,10 +59,11 @@ MAX_READ_LINES = 1_500
 MAX_READ_BYTES = 80_000
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
-LONG_PA_ACTIONS = {"build", "cycle", "session", "trace", "fpsbench"}   # fpsbench v4: ~4-5 min
+LONG_PA_ACTIONS = {"build", "cycle", "kext-cycle", "session", "trace", "fpsbench"}   # fpsbench v4: ~4-5 min
 LOCK_WAIT_PA_ACTIONS = {
     "overlay", "run", "state", "put", "revert", "keep",
     "wake", "sleep", "disp", "shot", "tap", "swipe", "key",
+    "selftest", "ui-state", "owner-idle", "owner-hold", "ui-recover", "kext-cycle",
     "boot", "boot-twrp", "to-fastboot", "adb-to-fastboot", "fb-reboot-bootloader",
     "lease", "perf", "fallback", "crashdump", "crash", "flash-boot", "install-audio",
 }
@@ -596,6 +597,8 @@ def _is_long_pa(args: list[str]) -> bool:
     act = args[0]
     if act in LONG_PA_ACTIONS:
         return True
+    if act == "boot" and "--reboot" in args and "-h" not in args and "--help" not in args:
+        return True
     if act == "train" and len(args) > 1:
         if args[1] == "boot" and "-h" not in args and "--help" not in args:
             return True
@@ -860,6 +863,13 @@ def read_redfin_doc_resource(doc: str) -> str:
     if doc not in config.DOCS_MAP:
         raise ValueError(f"Unknown doc '{doc}'. Available: {list(config.DOCS_MAP)}")
     doc_path = config.DOCS_MAP[doc]
+    if doc == "index" and not doc_path.is_file():
+        subprocess.run(
+            [sys.executable, "-I", str(config.AGENT_DIR / "track.py"), "index"],
+            cwd=str(config.REPO_ROOT),
+            capture_output=True,
+            timeout=15,
+        )
     if not doc_path.is_file():
         raise FileNotFoundError(f"Doc file missing: {doc_path}")
     return doc_path.read_text(encoding="utf-8", errors="replace")
@@ -1013,14 +1023,15 @@ def redfin_guide() -> str:
             "  ctx_run(['map'|'find'|'show'|'outline'|'sysctl'...], root='repo'|'TASK'|'redfin27-build')",
             "  batch_read(calls) / batch(calls, stop_on_error=False): <=10 calls/turn (batch_read=RO).",
             "  pa_run(args, task='TASK'): phone ops; recorded as TASK/<the --agent your pa27 start registered>.",
-            "    Read/log: ['snap','--short'] | ['ui','[--wait-idle]'] | ['tap-ui','LABEL'] | ['klog'|'digest'|'oslog'|'sh'|'locks']",
+            "    Read/log: ['snap','--short'] | ['selftest'] | ['ui-state','--json'] | ['owner-idle'] | ['ui-recover'] | ['klog'|'digest'|'oslog'|'sh'|'locks']",
+            "    Kext loop: ['kext-cycle','<Kext>',...] | ['kexts','--only','<Kext>'] | ['boot',NAME,'--reboot'] | ['cleanup',TASK]",
             "    Overlay: ['overlay','put','[--no-restart]','TASK','LOCAL','REMOTE','[MODE]'] | status/drop (redfin_doc('state'))",
-            "    Kernel trains: ['train','enqueue','TASK','--ref','task/TASK'] + ['train','boot'] (or ['cycle',...])",
+            "    Kernel trains: ['train','enqueue','TASK','--ref','task/TASK'] + ['train','boot']",
             "    Tests: ['test','submit','--task','TASK',...] -> ['test','wait',JOB,'60'] / ['test','result',JOB]",
             "    Locks: ['run','--class','screen|perf','--task','TASK','--','CMD'] (never hold across turns)",
-            "    Long ops (build, cycle, trace, session, fpsbench, train, test --wait, perf/reboot) return job_id <=90s: job('status', job_id, wait_s=90)",
+            "    Long ops (build, kext-cycle, boot --reboot, trace, session, fpsbench, train, test --wait, perf/reboot) return job_id <=90s: job('status', job_id, wait_s=90)",
             "  pa_shot(name, wake=True, task='TASK') | fs_list/read/read_image/write/edit/manage/search | run_shell",
-            "  fs_read / fs_search with ref='main' (any branch/sha) read committed files: state/redfin.toml, tasks/, docs/",
+            "  fs_read / fs_search with ref='main' read committed files (tasks/, docs/); live checkpoints & personal state/redfin.toml live in $PF27/lab (pa_run(['tasks']) / pa_run(['lab','status']))",
             "Hints:",
             "  Userland env: source ~/ios27-redfin/tools/agent/localbuild/env.sh && export PATH=\"$LBIN:$PATH\"",
             "  Scratch: use root='scratch' (fast ext4), not /tmp or git worktrees.",
@@ -1052,6 +1063,13 @@ def redfin_doc(doc: str = "list", full: bool = False) -> str:
     if doc not in config.DOCS_MAP:
         raise ValueError(f"Unknown doc '{doc}'. Available: ['list', {', '.join(repr(k) for k in config.DOCS_MAP)}]")
     doc_path = config.DOCS_MAP[doc]
+    if doc == "index" and not doc_path.is_file():
+        subprocess.run(
+            [sys.executable, "-I", str(config.AGENT_DIR / "track.py"), "index"],
+            cwd=str(config.REPO_ROOT),
+            capture_output=True,
+            timeout=15,
+        )
     if not doc_path.is_file():
         raise FileNotFoundError(f"Doc file missing: {doc_path}")
     text = doc_path.read_text(encoding="utf-8", errors="replace")
@@ -1172,7 +1190,7 @@ def pa_run(
     Long actions (build, cycle, session, trace, fpsbench, train enqueue/boot, test submit --wait, test wait >90s,
     run --class perf|reboot) wait up to 90 s via job_manager then return a job_id for job('status', job_id, wait_s=90).
     No call waits past the client's reply limit (45 s for Claude, 90 s otherwise): a longer one comes back as a job id.
-    Bounded `pa test wait JOB_ID SECS` (SECS <= 90) runs inline without double job-id indirection.
+    Bounded `pa27 test wait JOB_ID SECS` (SECS <= 90) runs inline without double job-id indirection.
     Lock-taking commands default to 180 s timeout so they queue cleanly behind an in-progress train reboot."""
     eff_args, env_extra = _prepare_pa_call(args, task=task, actor=actor)
     if full:

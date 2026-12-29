@@ -32,7 +32,9 @@ It is **not** state or progress: "sound works now", "haptics verified", "merged 
 ## Writing
 
 - `pa27 learn TOPIC "how it works" --evidence "command, log, commit or image" [--status inferred|guess]`
-- `pa27 learn TOPIC --confirm N`, `pa27 learn TOPIC --contradict N "why"`. Each change is its own commit on main.
+- `pa27 learn TOPIC --confirm N`, `pa27 learn TOPIC --contradict N "why"`. Entries queue in `$PF27/lab/learnings-queue.jsonl`
+  (immediately visible as `[queued]` in `pa27 learnings`) and flush in one batched commit on `main` via
+  `pa27 learn --flush` (or automatically when `pa27 checkpoint <ID> "merged: ..." --state done` runs on a clean `main`).
 - Lead with the mechanism, name the exact binary, service, sysctl or address, and say which image you saw it on.
 - When `pa27 learn` lists related entries, confirm one that says the same thing instead of keeping a duplicate.
 - Close-out: a `--state done|paused|blocked` checkpoint needs a learning from the task since its last close-out,

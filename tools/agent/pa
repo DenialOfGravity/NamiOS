@@ -124,17 +124,8 @@
 #                             Also prints the Metal driver per process: one "FALLBACK: NAME -> SweetMetal2 ..." line
 #                             per process the hakios-metal dispatcher tripped (reason, age), or "metal: all on hm".
 #                             --short: ~10 lines (kernel, uptime, temp/thermal, link, crashes, metal, overrides, drift)
-#   pa27 fallback [clear PROC...|clear all|test PROC]
-#                             HISTORY (SYS-10 removed the dispatcher and SweetMetal2: NamiMetal is the only driver). Shows what
-#                             an older build left: the dispatcher's fallbacks to SweetMetal2: trip markers with
-#                             their reasons (.why), m2-fallback, m2-procs, hm-off, the hm build, fallback.log's tail.
-#                             clear: deletes the trip marker; the owner allows clearing to return to the newest driver.
-#                             Removes the marker(s), .why (kept as .why.cleared-TIME), the m2-fallback and trip-test lines,
-#                             adds "c TIME" to the starts file (earlier starts no longer count), then restarts the process
-#                             once on purpose (namictl kill: not counted; backboardd in the list: only it is restarted,
-#                             its followers come back with it). test PROC: trip-test lists PROC and it restarts once:
-#                             its next start trips with reason "test" (undo: pa27 fallback clear PROC).
-#   pa27 lock                   who holds the phone lock
+#   pa27 fallback [DEPRECATED]  retired in SYS-10 (NamiMetal is the only driver; only cleans legacy trip files)
+#   pa27 lock [DEPRECATED]      retired in HK-05 (use automatic resource locks, pa27 run --class, or pa27 lease)
 #   pa27 disp [on|off]          the panel only: report, or force it (kernel 1162 `p disp on|off`; older kernels: the
 #                             power key when it toggles the right way). Forcing on shows frames but does not wake iOS
 #   pa27 wake                   iOS awake and the UI usable: power key only when iOS is asleep (its last own display
@@ -1383,7 +1374,8 @@ case $act in
 	oslog) pa_oslog "$@";;
 	crashdump|crash) run "crashdump $*";;
 	snap) pa_snap "$@";;
-	fallback) pa_fallback "$@";;
+	fallback) echo "pa27: DEPRECATED: pa27 fallback is retired since SYS-10 (NamiMetal is the only driver)" >&2
+		pa_fallback "$@";;
 	revert) run "state revert $*";;
 	keep) run "state promote $*";;
 	tidy) python3 "$T/pa-tidy.py" "$@";;
@@ -1407,6 +1399,8 @@ case $act in
 	session-stop) touch /tmp/pa-session.stop; echo "stop requested (the session stops its current chunk, pulls and analyses)";;
 	lock) PF="$P" P="$P" python3 -I "$T/phonelog.py" holder; echo "(pa27 lock is retired: use automatic resource locks, pa27 run --class ..., or pa27 lease acquire TASK)"
 		PF="$P" P="$P" python3 -I "$T/palock.py" status;;
+	cycle)	echo "pa27: NOTE: monolithic 'pa27 cycle' is superseded by 'pa27 kext-cycle <KEXT>' for driver/kext work" >&2
+		queue "$act" "$@";;
 	*)
 		if [[ $FORWARD == *" $act "* ]]; then queue "$act" "$@"
 		else run "$act $*"; fi;;

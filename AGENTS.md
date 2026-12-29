@@ -90,15 +90,15 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
   - When changing drivers, `core/nami_kpi.*`, `core/nami_kext.*`, or `devices/redfin/kexts.toml`, run
     `python3 tools/build-device-kexts.py --device redfin` (or add `--only <KextName>` for a 1–3 s incremental check) to verify standalone `.kext` compilation and
     prelinking against `NAMI_NO_DRIVERS=1`.
-  - **Fast kext-only edit-boot-merge loop (`SYS-39`):** for branches that edit only external kext sources (zero
-    base-kernel changes), commit cleanly, rebuild just the edited kext into your pack directory (`pa27 kexts --only <KextName>`,
-    which preserves sibling provenance in `kexts-manifest.json`), pack onto a cached `NAMI_NO_DRIVERS=1` kernel with
-    `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s and embeds `KEXTS-MANIFEST.json`), boot `verified`,
-    check `pa27 merge-check <ID>`, and run `python3 tools/layer-audit.py --check --kexts DIR --base main` (verifies
-    source `hw` + `.kext` Mach-O `kpi`/prelink + zero `qcom -> periph` without needing a full monolithic `xnu-slot-0`
-    build). Dirty (`dirty: true`) kexts and mixed base+kext edits with an older base kernel are refused. On the
-    maintainer's machine, `pa27 kext-cycle <Kext> [--dirty] [--check CMD]` wraps the rebuild, sibling seed, repack and
-    RAM boot into one command.
+  - **Fast kext-only & single-build edit-boot-merge loop (`SYS-39` / `AGT-13`):** for kext-only or mixed base+kext
+    branches, commit cleanly, rebuild (`pa27 kexts --only <KextName>` auto-seeds unmodified siblings from the matching
+    pack), pack onto a `NAMI_NO_DRIVERS=1` kernel with `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s
+    and embeds `KEXTS-MANIFEST.json`), boot `verified`, check `pa27 merge-check <ID>`, and run
+    `python3 tools/layer-audit.py --check --kexts DIR --base main` (verifies source `hw` + fresh `NAMI_NO_DRIVERS=1`
+    base kernel + `.kext` Mach-O `kpi`/prelink + zero `qcom -> periph` with zero second monolithic `xnu-slot-0` build).
+    Dirty (`dirty: true`) kexts are refused for merges. On the maintainer's machine,
+    `pa27 kext-cycle <Kext> [--dirty] [--check CMD]` wraps rebuild, sibling seed, worktree-safe repack, and RAM boot
+    into one command (superseding monolithic `pa27 cycle` for driver work).
   - **Vertical-slice branching rule:** when changing a shared interface alongside driver/kext work, land the
     `core/nami_*.h` interface contract on `main` first, then run short-lived (<1–2 h) parallel kext or device-pack
     branches against it rather than long-lived monolithic branches.
@@ -152,6 +152,6 @@ Do not call something "working" or "done" at driver level only: write "driver-ve
 - `devices/redfin/device.conf` — subsystem status table
 - `docs/porting-to-your-device.md`, `docs/building-and-releasing-kexts.md` — guides for a new phone and for drivers;
   `tools/agent/localbuild/README.md` — building the kernel, shim and Metal driver
-- `tasks/INDEX.md` — active bring-up roadmap and task list
+- `tasks/` (`pa27 tasks` live view; live checkpoints in `$PF27/lab/tasks/`) — active bring-up roadmap and task list
 - `xnu/README.md` — kernel source & base tag conventions
 - `tools/mcp/README.md` — `redfin27-mcp` Linux-native OAuth 2.1 HTTP MCP server for **remote** agents (port `8788`, wraps `pa27`/`ctx27`); local WSL agents should call `pa27` and repo tools directly

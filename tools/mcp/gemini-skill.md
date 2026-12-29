@@ -12,9 +12,10 @@ covers how to apply them over MCP cheaply and without the mistakes earlier sessi
 
 - **First turn of a conversation:** `batch_read` with `redfin_guide`, `redfin_doc('agents')`, and the task file
   (`fs_read tasks/<ID>.md`). Read `docs/learnings` only through `pa_run(['learnings','--grep',RE])`.
-- **Later turns:** do not re-read the guide, AGENTS.md, MAINTAINER.md or `tasks/INDEX.md`. You already know them. If you lost
+- **Later turns:** do not re-read the guide, AGENTS.md, or MAINTAINER.md. You already know them. If you lost
   track of where the task is, run `pa_run(['start','<ID>','--agent','gemini','--resume'], task='<ID>')`. It prints the
-  last checkpoints, the worktree state and recent phone actions in one call.
+  last checkpoints, the worktree state and recent phone actions in one call (`pa_run(['tasks'])` shows the live task table
+  from `$PF27/lab/tasks/`).
 
 ## 2. Sessions, tasks and credit
 
@@ -46,8 +47,14 @@ exploration. Keep it lean:
 
 ## 4. Long operations
 
-- Builds, cycles, boots, fpsbench, trains and `test --wait` return a `job_id`. Wait with
+- Builds, `kext-cycle`, `boot --reboot`, fpsbench, trains and `test --wait` return a `job_id`. Wait with
   `job('status', job_id, wait_s=90)`. Never use short polls or `sleep` loops in the shell.
+- For driver/kext changes, prefer `pa_run(['kext-cycle','<Kext>',...], task='<ID>')` (rebuilds only that kext, auto-seeds
+  siblings, packs onto `NAMI_NO_DRIVERS=1` using your worktree, and RAM-boots with `owner-idle` guard) over monolithic `cycle`.
+- After a boot, run `pa_run(['selftest'], task='<ID>')` for closed-loop hardware/userland verification (audio loopback,
+  IMU haptics, torch, camera, HW video PSNR, NamiMetal GPU, kexts, klog crash-delta) before asking the owner.
+- Before UI taps or reboots, check `pa_run(['owner-idle'], task='<ID>')` / `pa_run(['ui-state','--json'], task='<ID>')`,
+  and recover cleanly to SpringBoard Home with `pa_run(['ui-recover'], task='<ID>')`.
 - For a long scripted sequence of phone steps, write a script under `root='scratch'` that calls `$HOME/bin/pa27` with
   `export PA_ACTOR=<ID>/gemini`. Run it with `run_shell(..., background=True)`, then wait on its job. This is the
   right pattern.
@@ -83,7 +90,7 @@ exploration. Keep it lean:
 ## 7. Scope
 
 - Stay inside the task. If you also change or promote something that belongs to another task (another task's
-  bundle in `state/redfin.toml`, say), say so in the checkpoint and the merge message.
+  bundle in `$PF27/lab/state/redfin.toml`, say), say so in the checkpoint and the merge message.
 - Reading `~/ios-redfin` (iOS 16) and `~/ref/` is fine. Never write there, and never commit `~/ref/` files without
   credit in `CREDITS.md`.
 - Keep Apple/Google/Qualcomm images, firmware, dumps and serials out of git. `secret-scan.py --staged` runs in the
@@ -97,8 +104,9 @@ exploration. Keep it lean:
 2. `pa_run(['merge-check','<ID>'], task='<ID>')`, then merge `task/<ID>` into main with `git merge --no-ff` in
    `root='repo'`. The hooks run the checks.
 3. `pa_run(['overlay','drop','<ID>'], ...)` if you added one, then `pa_run(['state','diff'], ...)`.
-4. `pa_run(['checkpoint','<ID>','merged: task/<ID> (SHA) into main (SHA): ...','--state','done'], task='<ID>')`.
-5. `pa_run(['end','<ID>'], task='<ID>')`, then `git worktree remove ~/wt27/<ID> && git branch -d task/<ID>`.
+4. `pa_run(['checkpoint','<ID>','merged: task/<ID> (SHA) into main (SHA): ...','--state','done'], task='<ID>')`
+   (writes to `$PF27/lab/tasks/` and auto-flushes queued learnings in one commit on `main`).
+5. `pa_run(['end','<ID>'], task='<ID>')`, then `pa_run(['cleanup','<ID>'], task='<ID>')`.
 6. Commits stay local. Say they are ready to push.
 
 Pausing instead of finishing: write the learning, then `checkpoint ... --state paused` with exactly what's next,

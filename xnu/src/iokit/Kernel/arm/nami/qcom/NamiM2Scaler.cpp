@@ -394,17 +394,16 @@ m2_write_cdm_csc(bool enable, enum m2_csc_kind kind)
 static void
 m2_wait_gpu_fence(NamiSurface *s)
 {
-	uint32_t f0 = __atomic_load_n(&s->cohWriteFence[0], __ATOMIC_ACQUIRE);
-	if (f0 != 0 && !nami_gpu_fence_done(f0)) {
-		(void)nami_gpu_wait_fence_ns(f0, 500000000ULL);
+	uint32_t cf[NAMI_SURF_MAX_RINGS];
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		cf[r] = __atomic_load_n(&s->cohWriteFence[r], __ATOMIC_ACQUIRE);
+		if (cf[r] != 0 && !nami_gpu_fence_done(cf[r])) {
+			(void)nami_gpu_wait_fence_ns(cf[r], 500000000ULL);
+		}
 	}
-	uint32_t f1 = __atomic_load_n(&s->cohWriteFence[1], __ATOMIC_ACQUIRE);
-	if (f1 != 0 && !nami_gpu_fence_done(f1)) {
-		(void)nami_gpu_wait_fence_ns(f1, 500000000ULL);
-	}
-	for (uint32_t r = 0; r < 2; r++) {      /* GPU-42: per ring */
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {      /* GPU-42 / GPU-54: per ring */
 		uint32_t gf = __atomic_load_n(&s->gpuWriteFence[r], __ATOMIC_ACQUIRE);
-		if (gf != 0 && gf != f0 && gf != f1 && !nami_gpu_fence_done(gf)) {
+		if (gf != 0 && gf != cf[r] && !nami_gpu_fence_done(gf)) {
 			(void)nami_gpu_wait_fence_ns(gf, 500000000ULL);
 		}
 	}
@@ -1347,9 +1346,13 @@ m2_cpu_fallback(NamiSurface *src, const struct m2_surf_geom *sg,
 		return kIOReturnNoMemory;
 	}
 	/* Flush/invalidate src if written by GPU or non-coherent DMA (Venus/ISP/WB2). */
-	if (__atomic_load_n(&src->cohWriteFence[0], __ATOMIC_ACQUIRE) != 0 ||
-	    __atomic_load_n(&src->cohWriteFence[1], __ATOMIC_ACQUIRE) != 0 ||
-	    __atomic_load_n(&src->cohClean, __ATOMIC_ACQUIRE) != 0) {
+	bool src_need_flush = (__atomic_load_n(&src->cohClean, __ATOMIC_ACQUIRE) != 0);
+	for (uint32_t r = 0; !src_need_flush && r < NAMI_SURF_MAX_RINGS; r++) {
+		if (__atomic_load_n(&src->cohWriteFence[r], __ATOMIC_ACQUIRE) != 0) {
+			src_need_flush = true;
+		}
+	}
+	if (src_need_flush) {
 		m2_flush_surface_poc(src);
 	}
 

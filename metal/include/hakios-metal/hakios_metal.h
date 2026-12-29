@@ -684,6 +684,8 @@ void hakios_metal_cb_memory_barrier(hakios_metal_cb *cb);
 
 hakios_metal_queue *hakios_metal_queue_new(hakios_metal_device *device);
 void hakios_metal_queue_free(hakios_metal_queue *queue);
+/* (GPU-54) Set per-queue GPU scheduling priority (0=default, 1=high, 2=normal, 3=low, 4=compositor). */
+void hakios_metal_queue_set_priority(hakios_metal_queue *queue, unsigned priority);
 /* Deferred recording, off by default: with ON, what each command buffer of this queue is told to record (draws, clears,
  * the state the draws read, the commit) is done by a thread of the queue's own, in the order it was told, and the call
  * returns at once -- a draw's encoding then runs beside the caller's next work. A refused draw or clear is reported

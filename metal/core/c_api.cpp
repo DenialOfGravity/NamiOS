@@ -606,6 +606,10 @@ hakios_metal_queue* hakios_metal_queue_new(hakios_metal_device* d) {
 
 void hakios_metal_queue_free(hakios_metal_queue* q) { delete q; }
 
+void hakios_metal_queue_set_priority(hakios_metal_queue* q, unsigned priority) {
+    if (q != nullptr && q->queue != nullptr) q->queue->setPriority(priority);
+}
+
 void hakios_metal_queue_set_deferred(hakios_metal_queue* q, int on) { hakios_metal_queue_set_deferred2(q, on, nullptr); }
 
 // (redfin ws-hm-defer) the thread named NAME (NULL: "hakios.metal.defer")

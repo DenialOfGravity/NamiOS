@@ -72,7 +72,7 @@ coh_newer_fence(uint32_t a, uint32_t b)
 	if (b == 0) {
 		return a;
 	}
-	return (int32_t)((b - a) << 1) > 0 ? b : a;
+	return (int32_t)((b - a) << NAMI_SURF_FENCE_SEQ_SHIFT) > 0 ? b : a;
 }
 
 static void
@@ -287,11 +287,12 @@ sweet_surface_coh_before(const uint32_t *ids, const uint64_t *pas, uint32_t n)
 static void
 coh_after_one(NamiSurface *s, uint32_t ring, uint32_t fence, bool hw_coh)
 {
+	ring &= NAMI_SURF_FENCE_RING_MASK;
 	__atomic_store_n(&s->cohHwCoherent, hw_coh ? 1 : 0, __ATOMIC_RELEASE);
-	/* GPU-19: per-ring newest fence (31-bit seq in bits 0..30, ring tag in bit 31) */
+	/* GPU-19 / GPU-54: per-ring newest fence (30-bit seq in bits 0..29, 2-bit ring tag in bits 30..31) */
 	volatile uint32_t *slot = &s->cohWriteFence[ring];
 	uint32_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
-	while ((old == 0 || (int32_t)((fence - old) << 1) > 0) &&
+	while ((old == 0 || (int32_t)((fence - old) << NAMI_SURF_FENCE_SEQ_SHIFT) > 0) &&
 	    !__atomic_compare_exchange_n(slot, &old, fence, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 	}
 	/* GPU-16: bump IOSurface seed (+0xc) on GPU writes, matching Apple IOGPU/AGX and SweetM2Scaler
@@ -311,7 +312,7 @@ nami_surface_coh_after_handles_impl(void *const *handles, const uint8_t *writes,
 		return;
 	}
 	uint32_t fence = (uint32_t)fence64;
-	uint32_t ring = queue_id & 1u;
+	uint32_t ring = queue_id & NAMI_SURF_FENCE_RING_MASK;
 	bool hw_coh = (coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0;
 	for (uint32_t i = 0; i < n; i++) {
 		if (!writes[i]) {
@@ -332,7 +333,7 @@ nami_surface_coh_after_impl(const uint32_t *ids, const uint64_t *pas, const uint
 		return;
 	}
 	uint32_t fence = (uint32_t)fence64;
-	uint32_t ring = queue_id & 1u;
+	uint32_t ring = queue_id & NAMI_SURF_FENCE_RING_MASK;
 	bool hw_coh = (coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0;
 	for (uint32_t i = 0; i < n; i++) {
 		if (!writes[i]) {
@@ -352,7 +353,8 @@ nami_surface_coh_after_impl(const uint32_t *ids, const uint64_t *pas, const uint
 void
 sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence)
 {
-	nami_surface_coh_after_impl(ids, pas, writes, n, (fence >> 31) & 1u, (uint64_t)fence, NAMI_SURF_COH_NONE);
+	nami_surface_coh_after_impl(ids, pas, writes, n,
+	    (fence >> NAMI_SURF_FENCE_RING_SHIFT) & NAMI_SURF_FENCE_RING_MASK, (uint64_t)fence, NAMI_SURF_COH_NONE);
 }
 
 /*
@@ -377,10 +379,17 @@ static struct {
 } xring_st;
 
 static void
-xqueue_wait_finish(int mode, uint32_t fence, uint32_t w, uint32_t h)
+xqueue_wait_finish(int mode, const uint32_t fences[NAMI_SURF_MAX_RINGS], uint32_t w, uint32_t h)
 {
 	__atomic_fetch_add(&xring_st.jobs, 1, __ATOMIC_RELAXED);
-	if (fence == 0) {
+	bool any = false;
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		if (fences[r] != 0) {
+			any = true;
+			break;
+		}
+	}
+	if (!any) {
 		return;
 	}
 	__atomic_fetch_add(&xring_st.hits, 1, __ATOMIC_RELAXED);
@@ -391,8 +400,16 @@ xqueue_wait_finish(int mode, uint32_t fence, uint32_t w, uint32_t h)
 		return;
 	}
 	uint64_t t0 = mach_absolute_time(), ns = 0;
-	if (nami_gpu_wait_fence_ns(fence, SWEET_XRING_WAIT_NS) != 0) {
-		__atomic_fetch_add(&xring_st.late, 1, __ATOMIC_RELAXED);
+	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+		if (fences[r] == 0 || nami_gpu_fence_done(fences[r])) {
+			continue;
+		}
+		uint64_t elapsed_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &elapsed_ns);
+		uint64_t rem_ns = elapsed_ns < SWEET_XRING_WAIT_NS ? (SWEET_XRING_WAIT_NS - elapsed_ns) : 1ULL;
+		if (nami_gpu_wait_fence_ns(fences[r], rem_ns) != 0) {
+			__atomic_fetch_add(&xring_st.late, 1, __ATOMIC_RELAXED);
+		}
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	__atomic_fetch_add(&xring_st.waitNs, ns, __ATOMIC_RELAXED);
@@ -409,7 +426,8 @@ xqueue_wait_check_one(NamiSurface *s, uint32_t other, bool wait_pending, uint64_
 	sweet_surface_xring_sample(s, other, wait_pending, pend_dl, &gwf, &u);
 	uint32_t cwf = __atomic_load_n(&s->cohWriteFence[other], __ATOMIC_ACQUIRE);
 	uint32_t f = coh_newer_fence(cwf, gwf);
-	if (f != 0 && !nami_gpu_fence_done(f) && (*fence == 0 || (int32_t)((f - *fence) << 1) > 0)) {
+	if (f != 0 && !nami_gpu_fence_done(f) &&
+	    (*fence == 0 || (int32_t)((f - *fence) << NAMI_SURF_FENCE_SEQ_SHIFT) > 0)) {
 		*fence = f;
 		*w = s->width;
 		*h = s->height;
@@ -417,7 +435,7 @@ xqueue_wait_check_one(NamiSurface *s, uint32_t other, bool wait_pending, uint64_
 	if (is_write && u != 0 && u != f && !nami_gpu_fence_done(u)) {
 		__atomic_fetch_add(&xring_st.overwrites, 1, __ATOMIC_RELAXED);
 		/* GPU-48 B8: wait for cross-ring WAR (other ring's active read) so we don't overwrite in-use pixels. */
-		if (*fence == 0 || (int32_t)((u - *fence) << 1) > 0) {
+		if (*fence == 0 || (int32_t)((u - *fence) << NAMI_SURF_FENCE_SEQ_SHIFT) > 0) {
 			*fence = u;
 			*w = s->width;
 			*h = s->height;
@@ -433,8 +451,9 @@ nami_surface_xqueue_wait_handles_impl(void *const *handles, const uint8_t *write
 	if (mode == 0 || handles == NULL) {
 		return;
 	}
-	uint32_t my_ring = queue_id & 1u;
-	uint32_t other = my_ring ^ 1u, fence = 0, w = 0, h = 0;
+	uint32_t my_ring = queue_id & NAMI_SURF_FENCE_RING_MASK;
+	uint32_t fences[NAMI_SURF_MAX_RINGS] = { 0 };
+	uint32_t w = 0, h = 0;
 	bool any_write = false;
 	for (uint32_t i = 0; i < n; i++) {
 		if (writes[i]) {
@@ -442,20 +461,28 @@ nami_surface_xqueue_wait_handles_impl(void *const *handles, const uint8_t *write
 			break;
 		}
 	}
-	bool wait_pending = (mode >= 2) && (my_ring == 0 || !any_write);
+	/* GPU-48 B8 / GPU-54: acyclic pending-wait order across 4 rings: read-only submits wait for any other ring's
+	 * pending writes; writing submits only wait on lower-priority rings (my_ring < other) to guarantee zero cycles. */
 	uint64_t pend_dl = 0;
-	if (wait_pending) {
+	if (mode >= 2 && (!any_write || my_ring + 1u < NAMI_SURF_MAX_RINGS)) {
 		uint64_t budget_abs = 0;
 		nanoseconds_to_absolutetime(SWEET_XRING_WAIT_NS, &budget_abs);
 		pend_dl = mach_absolute_time() + budget_abs;
 	}
 	for (uint32_t i = 0; i < n; i++) {
 		NamiSurface *s = (NamiSurface *)handles[i];
-		if (s != NULL) {
-			xqueue_wait_check_one(s, other, wait_pending, pend_dl, writes[i] != 0, &fence, &w, &h);
+		if (s == NULL) {
+			continue;
+		}
+		for (uint32_t other = 0; other < NAMI_SURF_MAX_RINGS; other++) {
+			if (other == my_ring) {
+				continue;
+			}
+			bool wait_pending = (mode >= 2) && (!any_write || my_ring < other);
+			xqueue_wait_check_one(s, other, wait_pending, pend_dl, writes[i] != 0, &fences[other], &w, &h);
 		}
 	}
-	xqueue_wait_finish(mode, fence, w, h);
+	xqueue_wait_finish(mode, fences, w, h);
 }
 
 extern "C" void
@@ -466,8 +493,9 @@ nami_surface_xqueue_wait_impl(const uint32_t *ids, const uint64_t *pas, const ui
 	if (mode == 0) {
 		return;
 	}
-	uint32_t my_ring = queue_id & 1u;
-	uint32_t other = my_ring ^ 1u, fence = 0, w = 0, h = 0;
+	uint32_t my_ring = queue_id & NAMI_SURF_FENCE_RING_MASK;
+	uint32_t fences[NAMI_SURF_MAX_RINGS] = { 0 };
+	uint32_t w = 0, h = 0;
 	bool any_write = false;
 	for (uint32_t i = 0; i < n; i++) {
 		if (writes[i]) {
@@ -475,11 +503,8 @@ nami_surface_xqueue_wait_impl(const uint32_t *ids, const uint64_t *pas, const ui
 			break;
 		}
 	}
-	/* GPU-48 B8: acyclic pending-wait order (max depth 1): Ring 0 always waits for Ring 1 pending writes;
-	 * Ring 1 waits for Ring 0 pending writes only when its own submission is read-only (!any_write). */
-	bool wait_pending = (mode >= 2) && (my_ring == 0 || !any_write);
 	uint64_t pend_dl = 0;
-	if (wait_pending) {
+	if (mode >= 2 && (!any_write || my_ring + 1u < NAMI_SURF_MAX_RINGS)) {
 		uint64_t budget_abs = 0;
 		nanoseconds_to_absolutetime(SWEET_XRING_WAIT_NS, &budget_abs);
 		pend_dl = mach_absolute_time() + budget_abs;
@@ -490,11 +515,17 @@ nami_surface_xqueue_wait_impl(const uint32_t *ids, const uint64_t *pas, const ui
 			continue;
 		}
 		if (s->pa0 == pas[i]) {
-			xqueue_wait_check_one(s, other, wait_pending, pend_dl, writes[i] != 0, &fence, &w, &h);
+			for (uint32_t other = 0; other < NAMI_SURF_MAX_RINGS; other++) {
+				if (other == my_ring) {
+					continue;
+				}
+				bool wait_pending = (mode >= 2) && (!any_write || my_ring < other);
+				xqueue_wait_check_one(s, other, wait_pending, pend_dl, writes[i] != 0, &fences[other], &w, &h);
+			}
 		}
 		s->release();
 	}
-	xqueue_wait_finish(mode, fence, w, h);
+	xqueue_wait_finish(mode, fences, w, h);
 }
 
 void
@@ -542,11 +573,15 @@ void
 sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 {
 	for (;;) {
-		uint32_t f[2] = {
-			__atomic_load_n(&s->cohWriteFence[0], __ATOMIC_ACQUIRE),
-			__atomic_load_n(&s->cohWriteFence[1], __ATOMIC_ACQUIRE),
-		};
-		if (f[0] == 0 && f[1] == 0) {
+		uint32_t f[NAMI_SURF_MAX_RINGS];
+		bool any_f = false;
+		for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+			f[r] = __atomic_load_n(&s->cohWriteFence[r], __ATOMIC_ACQUIRE);
+			if (f[r] != 0) {
+				any_f = true;
+			}
+		}
+		if (!any_f) {
 			/* GPU-48 B3: fast path lock-free only when no write fence AND no invalidation is in flight. */
 			if (__atomic_load_n(&s->cohInvalBusy, __ATOMIC_ACQUIRE) == 0) {
 				return;
@@ -561,8 +596,8 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 			IOLockUnlock(coh_lock);
 			continue;
 		}
-		/* GPU-19: two-pass check-before-clear so an early return on a busy Ring 1 fence never drops Ring 0 (or vice versa) */
-		for (uint32_t r = 0; r < 2; r++) {
+		/* GPU-19 / GPU-54: two-pass check-before-clear across all rings so an early return on a busy ring never drops another ring */
+		for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
 			if (f[r] == 0 || nami_gpu_fence_done(f[r])) {
 				continue;
 			}
@@ -583,7 +618,7 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 		}
 		if (!coh_ensure_lock()) {
 			coh_flush(s, &coh_st.invals, &coh_st.invalBytes, false);
-			for (uint32_t r = 0; r < 2; r++) {
+			for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
 				if (f[r] != 0) {
 					uint32_t exp = f[r];
 					(void)__atomic_compare_exchange_n(&s->cohWriteFence[r], &exp, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
@@ -597,16 +632,20 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 			IOLockUnlock(coh_lock);
 			continue;
 		}
-		uint32_t cur[2] = {
-			__atomic_load_n(&s->cohWriteFence[0], __ATOMIC_ACQUIRE),
-			__atomic_load_n(&s->cohWriteFence[1], __ATOMIC_ACQUIRE),
-		};
-		if (cur[0] == 0 && cur[1] == 0) {
+		uint32_t cur[NAMI_SURF_MAX_RINGS];
+		bool any_cur = false;
+		for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
+			cur[r] = __atomic_load_n(&s->cohWriteFence[r], __ATOMIC_ACQUIRE);
+			if (cur[r] != 0) {
+				any_cur = true;
+			}
+		}
+		if (!any_cur) {
 			IOLockUnlock(coh_lock);
 			return;
 		}
 		bool newer_busy = false;
-		for (uint32_t r = 0; r < 2; r++) {
+		for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
 			if (cur[r] != 0 && cur[r] != f[r] && !nami_gpu_fence_done(cur[r])) {
 				newer_busy = true;
 			}
@@ -626,7 +665,7 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 		}
 
 		IOLockLock(coh_lock);
-		for (uint32_t r = 0; r < 2; r++) {
+		for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
 			if (cur[r] != 0) {
 				uint32_t exp = cur[r];
 				(void)__atomic_compare_exchange_n(&s->cohWriteFence[r], &exp, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);

@@ -38,14 +38,18 @@ struct Bo {
     uint8_t* importAddress = nullptr;   // the CPU's pages
     uint32_t kcohSurface = 0;           // (xnu 1314) BoMap answered kernel-coherent for this IOSurface
     bool kcohWritten = false;           // a flagged job wrote it: the surface's next lock invalidates
-    uint32_t kcohWriteFence = 0;        // (GPU-48 B7) fence of the kcoh job that wrote it
+    uint32_t kcohWriteFence[NativeAdrenoMaxRings] = {}; // (GPU-48 B7 / GPU-54) per-ring fence of kcoh jobs that wrote it
 };
 
 struct Service {
     FakeGpu* gpu = nullptr;
     bool open = false;
     std::map<uint64_t, Bo> bos;   // our handles (the kernel's slot + 1)
+    std::map<uint64_t, uint32_t> queues;   // (GPU-54) open kernel queue id -> priority (0..4)
     uint64_t nextHandle = 1;
+    uint64_t nextQueue = 1;
+    uint32_t ringSeq[NativeAdrenoMaxRings] = {};   // (GPU-54) per-ring 30-bit seq counter
+    std::map<uint32_t, uint32_t> taggedToFakeFence; // (GPU-54) ring-tagged fence -> FakeGpu internal fence
     Counts counts;
 };
 
@@ -54,6 +58,8 @@ bool gFlagsAccepted = false;   // (redfin hm-int5) setSubmitFlagsAccepted
 bool gKcoh = false;            // (redfin xnu 1314) setKernelCoherent
 bool gKcohLockSkipsWhileBusy = false;   // (GPU-48 B7) simulate nami.gpu.surf_coh=1 skip-while-busy
 bool gFastAbi = true;                   // (GPU-51 Perf #9) advertise BoAllocMap + WaitFence inline status
+bool gQueuePriorityAbi = true;          // (GPU-54) advertise NativeAdrenoParamsQueuePriority
+bool gFenceRingTagging = false;         // (GPU-54) encode 2-bit ring tag in Submit fences
 // one service per installed FakeGpu (tests make several rigs at once); the newest is what IOServiceOpen opens, and a
 // connection is the service's index + 0x4147 << 8
 std::vector<std::unique_ptr<Service>> gServices;
@@ -125,7 +131,8 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         rp->input_bits = 39;
         rp->output_bits = 36;
         rp->flags = NativeAdrenoParamsHostImport |
-                    (gFastAbi ? (NativeAdrenoParamsWaitFenceStatus | NativeAdrenoParamsBoAllocMap) : 0u);
+                    (gFastAbi ? (NativeAdrenoParamsWaitFenceStatus | NativeAdrenoParamsBoAllocMap) : 0u) |
+                    (gQueuePriorityAbi ? uint32_t(NativeAdrenoParamsQueuePriority) : 0u);
         rp->max_bo_bytes = 1ull << NativeAdrenoAbiMaxBoBytesShift;
         return kIOReturnSuccess;
     }
@@ -299,11 +306,23 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         }
         OUT(NativeAdrenoAbiSubmitReply);
         // (redfin hm-int5) flags: refused as every kernel so far does, unless setSubmitFlagsAccepted (HM_GATE_FLAG's kernel)
-        // (ws-hm-int6) as redfin xnu 1105 (ws-int-k2): bit 0, and the surface id in bits 8-31; bits 1-7 refused
-        if (rq->buffer_count == 0 || rq->buffer_count > NativeAdrenoAbiMaxBuffers || ((rq->reserved & ~lflags) && !gFlagsAccepted) ||
-            (rq->reserved & 0xfeu & ~lflags)) return kIOReturnBadArgument;
+        // (ws-hm-int6) as redfin xnu 1105 (ws-int-k2): bit 0, and the surface id in bits 8-31; bits 1-2 = bolist/kcoh
+        // (GPU-54) bits 3..5 = optional per-submit priority when gQueuePriorityAbi is on
+        const uint32_t prioMask = gQueuePriorityAbi ? NativeAdrenoAbiSubmitPriorityMask : 0u;
+        const uint32_t allowedExtra = lflags | prioMask;
+        if (rq->buffer_count == 0 || rq->buffer_count > NativeAdrenoAbiMaxBuffers ||
+            ((rq->reserved & ~allowedExtra) && !gFlagsAccepted) ||
+            (rq->reserved & 0xfeu & ~allowedExtra)) return kIOReturnBadArgument;
+        uint32_t effPrio = (rq->flags & prioMask) >> NativeAdrenoAbiSubmitPriorityShift;
+        if (effPrio > NativeAdrenoPriorityCompositor) return kIOReturnBadArgument;
+        if (effPrio == NativeAdrenoPriorityDefault && rq->queue != 0) {
+            auto qit = s.queues.find(rq->queue);
+            if (qit != s.queues.end()) effPrio = qit->second;
+        }
         if (rq->reserved & 1u) s.counts.flaggedSubmits++;
         s.counts.lastSubmitFlags = rq->reserved;
+        s.counts.lastSubmitQueue = rq->queue;
+        s.counts.lastSubmitPriority = effPrio;
         std::vector<MsmSubmitBo> bos;
         std::vector<MsmSubmitCmd> cmds(rq->buffer_count);
         for (uint32_t i = 0; i < rq->buffer_count; i++) {
@@ -332,18 +351,36 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         sub.cmds = uint64_t(uintptr_t(cmds.data()));
         sub.fence_fd = -1;
         if (int e = gpu.call(kGemSubmit, &sub, sizeof(sub))) return kr(e);
-        for (Bo* wb : kcohWrittenBos) wb->kcohWriteFence = sub.fence;
+        uint32_t retFence = sub.fence;
+        if (gFenceRingTagging) {
+            uint32_t ring = 2u;   // Normal / Default
+            if ((rq->flags & NativeAdrenoAbiSubmitWritesDisplay) != 0 || effPrio == NativeAdrenoPriorityCompositor) ring = 0u;
+            else if (effPrio == NativeAdrenoPriorityHigh) ring = 1u;
+            else if (effPrio == NativeAdrenoPriorityLow) ring = 3u;
+            uint32_t seq = (s.ringSeq[ring] + 1u) & NativeAdrenoFenceSeqMask;
+            if (seq == 0 || seq == NativeAdrenoFenceSeqMask) seq = 1u;
+            s.ringSeq[ring] = seq;
+            retFence = (ring << NativeAdrenoFenceRingShift) | seq;
+            s.taggedToFakeFence[retFence] = sub.fence;
+        }
+        const uint32_t fRing = (retFence >> NativeAdrenoFenceRingShift) & (NativeAdrenoMaxRings - 1u);
+        for (Bo* wb : kcohWrittenBos) wb->kcohWriteFence[fRing] = retFence;
         s.counts.submits++;
         s.counts.lastSubmitIova = ib.iova;
         s.counts.lastSubmitBytes = ib.bytes;
-        rp->fence = sub.fence;
+        s.counts.lastSubmitFence = retFence;
+        rp->fence = retFence;
         return kIOReturnSuccess;
     }
     case NativeAdrenoMethodWaitFence: {
         IN(NativeAdrenoAbiWaitFence);
         const int64_t at = gpu.nowNs() + int64_t(rq->timeout_ns);
+        uint32_t waitF = uint32_t(rq->fence);
+        if (auto it = s.taggedToFakeFence.find(waitF); it != s.taggedToFakeFence.end()) {
+            waitF = it->second;
+        }
         MsmWaitFence w{};
-        w.fence = uint32_t(rq->fence);
+        w.fence = waitF;
         w.timeout = MsmTimespec{at / 1000000000, at % 1000000000};
         s.counts.waits++;
         // (the fake's wait blocks on its own lock: ours is let go meanwhile, as the kernel's ioctl does not hold the
@@ -377,12 +414,38 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         return kIOReturnSuccess;
     }
     case NativeAdrenoMethodCreateQueue: {
+        uint32_t prio = NativeAdrenoPriorityDefault;
+        if (in != nullptr && inSize == sizeof(NativeAdrenoAbiQueueCreate)) {
+            if (!gQueuePriorityAbi) return kIOReturnBadArgument;
+            const auto* qc = static_cast<const NativeAdrenoAbiQueueCreate*>(in);
+            if (qc->queue != 0 || qc->flags != 0 || qc->priority > NativeAdrenoPriorityCompositor) return kIOReturnBadArgument;
+            prio = qc->priority;
+        } else if (in != nullptr && inSize == sizeof(NativeAdrenoAbiQueue)) {
+            const auto* q = static_cast<const NativeAdrenoAbiQueue*>(in);
+            if (q->queue != 0) return kIOReturnBadArgument;
+        } else if (inSize != 0) {
+            return kIOReturnBadArgument;
+        }
         OUT(NativeAdrenoAbiQueueReply);
-        rp->queue = 1;   // one ring, as the kernel
+        if (gQueuePriorityAbi) {
+            const uint64_t qid = s.nextQueue++;
+            s.queues[qid] = prio;
+            rp->queue = qid;
+        } else {
+            rp->queue = 1;   // legacy one-ring kernel
+        }
         s.counts.queuesMade++;
+        s.counts.lastCreateQueuePriority = prio;
         return kIOReturnSuccess;
     }
-    case NativeAdrenoMethodCloseQueue: return kIOReturnSuccess;
+    case NativeAdrenoMethodCloseQueue: {
+        if (in != nullptr && inSize == sizeof(NativeAdrenoAbiQueue)) {
+            const auto* q = static_cast<const NativeAdrenoAbiQueue*>(in);
+            s.queues.erase(q->queue);
+        }
+        s.counts.queuesClosed++;
+        return kIOReturnSuccess;
+    }
     default: s.counts.unsupported++; return kIOReturnUnsupported;
     }
 }
@@ -432,6 +495,14 @@ void setSubmitFlagsAccepted(bool on) { gFlagsAccepted = on; }
 void setKernelCoherent(bool on) { gKcoh = on; }
 void setKcohLockSkipsWhileBusy(bool on) { gKcohLockSkipsWhileBusy = on; }
 void setFastAbi(bool on) { gFastAbi = on; }
+void setQueuePriorityAbi(bool on) { gQueuePriorityAbi = on; }
+void setFenceRingTagging(bool on) { gFenceRingTagging = on; }
+void setRingSeq(uint32_t ring, uint32_t seq) {
+    std::lock_guard<std::recursive_mutex> g(gLock);
+    if (gLast != nullptr && ring < NativeAdrenoMaxRings) {
+        gLast->ringSeq[ring] = seq & NativeAdrenoFenceSeqMask;
+    }
+}
 
 void setSurfaceSeed(uint32_t id, uint32_t seed) {
     std::lock_guard<std::recursive_mutex> g(gLock);
@@ -567,16 +638,24 @@ int IOSurfaceLock(IOSurfaceRef s, uint32_t, uint32_t*) {
         if (!sv) continue;
         for (auto& [h, b] : sv->bos) {
             if (b.kcohSurface != s->s.id || !b.kcohWritten) continue;
-            if (fakena::gKcohLockSkipsWhileBusy && b.kcohWriteFence != 0) {
-                MsmWaitFence w{};
-                w.fence = b.kcohWriteFence;
-                w.timeout = MsmTimespec{0, 0};
-                if (sv->gpu->call(kWaitFence, &w, sizeof(w)) != 0) {
-                    continue;   // nami.gpu.surf_coh=1: job still running -> skip invalidate, return 0
+            if (fakena::gKcohLockSkipsWhileBusy) {
+                bool anyBusy = false;
+                for (uint32_t r = 0; r < NativeAdrenoMaxRings; r++) {
+                    if (b.kcohWriteFence[r] == 0) continue;
+                    uint32_t wf = b.kcohWriteFence[r];
+                    if (auto it = sv->taggedToFakeFence.find(wf); it != sv->taggedToFakeFence.end()) wf = it->second;
+                    MsmWaitFence w{};
+                    w.fence = wf;
+                    w.timeout = MsmTimespec{0, 0};
+                    if (sv->gpu->call(kWaitFence, &w, sizeof(w)) != 0) {
+                        anyBusy = true;
+                        break;
+                    }
                 }
+                if (anyBusy) continue;   // nami.gpu.surf_coh=1: job still running -> skip invalidate, return 0
             }
             b.kcohWritten = false;
-            b.kcohWriteFence = 0;
+            for (uint32_t r = 0; r < NativeAdrenoMaxRings; r++) b.kcohWriteFence[r] = 0;
             const auto* gpuView = static_cast<const uint8_t*>(sv->gpu->map(b.fakeHandle, b.bytes));
             memcpy(b.importAddress, gpuView, b.bytes);
             sv->counts.kernelInvalidates++;

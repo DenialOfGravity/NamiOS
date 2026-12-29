@@ -1238,6 +1238,11 @@ std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
     return std::shared_ptr<CommandBuffer>(new CommandBuffer(shared_from_this()));
 }
 
+void CommandQueue::setPriority(uint32_t priority) {
+    priority_.store(priority, std::memory_order_relaxed);
+    gpu_.setQueuePriority(id_, priority);
+}
+
 std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
     std::lock_guard<std::mutex> g(lock_);
     if (null_ == nullptr) {

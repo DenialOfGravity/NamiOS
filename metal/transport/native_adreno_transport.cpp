@@ -344,20 +344,28 @@ public:
         }
         case kSubmitQueueNew: {
             if (size != sizeof(MsmSubmitQueue)) return EINVAL;
-            NativeAdrenoAbiQueue q{0};
+            auto* sq = static_cast<MsmSubmitQueue*>(data);
+            const uint32_t prio = sq->prio <= uint32_t(NativeAdrenoPriorityCompositor) ? sq->prio : uint32_t(NativeAdrenoPriorityLow);
             NativeAdrenoAbiQueueReply r{};
-            if (int e = errnoOf(method(NativeAdrenoMethodCreateQueue, &q, sizeof(q), &r, sizeof(r)), NativeAdrenoMethodCreateQueue)) return e;
-            // the kernel has one ring and answers 1 for every queue: the ids the core sees are ours, each mapped to it
+            kern_return_t kr;
+            if ((params_.flags & NativeAdrenoParamsQueuePriority) != 0) {
+                NativeAdrenoAbiQueueCreate q{0, prio, 0};
+                kr = method(NativeAdrenoMethodCreateQueue, &q, sizeof(q), &r, sizeof(r));
+            } else {
+                NativeAdrenoAbiQueue q{0};
+                kr = method(NativeAdrenoMethodCreateQueue, &q, sizeof(q), &r, sizeof(r));
+            }
+            if (int e = errnoOf(kr, NativeAdrenoMethodCreateQueue)) return e;
             const uint32_t id = nextQueue_++;
-            queues_[id] = r.queue;
-            static_cast<MsmSubmitQueue*>(data)->id = id;
+            queues_[id] = QueueState{r.queue, prio};
+            sq->id = id;
             return 0;
         }
         case kSubmitQueueClose: {
             if (size != sizeof(uint32_t)) return EINVAL;
             auto q = queues_.find(*static_cast<uint32_t*>(data));
             if (q == queues_.end()) return EINVAL;
-            NativeAdrenoAbiQueue c{q->second};
+            NativeAdrenoAbiQueue c{q->second.kernelId};
             queues_.erase(q);
             return errnoOf(method(NativeAdrenoMethodCloseQueue, &c, sizeof(c), nullptr, 0), NativeAdrenoMethodCloseQueue);
         }
@@ -422,6 +430,13 @@ public:
         return waitFence(g, fence, timeout, faultsOut, hasFaults);
     }
 
+    void setQueuePriority(uint32_t queue, uint32_t priority) override {
+        std::lock_guard<std::mutex> g(lock_);
+        auto it = queues_.find(queue);
+        if (it == queues_.end()) return;
+        it->second.priority = priority <= uint32_t(NativeAdrenoPriorityCompositor) ? priority : uint32_t(NativeAdrenoPriorityLow);
+    }
+
     int64_t nowNs() override {
         // (GPU-51 Perf #8) Use mach_absolute_time() (63 ns locore fast-path under tb24=1 vs mach_continuous_time() trap);
         // WaitFence converts deadlines back to relative timeout_ns using this same nowNs() clock.
@@ -450,7 +465,7 @@ private:
         uint64_t cpuInvalGen = 0;       // (GPU-19/GPU-48 B7) bumped whenever cpuInvalPending is set
         bool kcohInvalPending = false;  // (xnu 1314/GPU-48 B7) kcoh submit write awaiting IOSurfaceLock invalidate
         uint64_t kcohInvalGen = 0;
-        uint32_t kcohWriteFence[2] = {}; // (GPU-48 B7) per-ring newest fence of a kcoh GPU write
+        uint32_t kcohWriteFence[NativeAdrenoMaxRings] = {}; // (GPU-48 B7 / GPU-54) per-ring newest fence of a kcoh GPU write
         uint32_t invalInFlight = 0;     // (GPU-48 B4) unlocked invalidations currently running on this BO
         bool inWriteDirty = false;   // (GPU-36) tracked in writeDirtyBos_ for O(dirty) waitFence
         uint32_t listGen = 0, listIdx = 0;   // (GPU-36) O(1) dedup stamp in listBos()
@@ -717,8 +732,8 @@ private:
             uint32_t handle;
             IOSurfaceRef surface;
             uint64_t invalGen;
-            uint32_t wf[2];
-            uint32_t wfWaited[2];
+            uint32_t wf[NativeAdrenoMaxRings];
+            uint32_t wfWaited[NativeAdrenoMaxRings];
             bool ok;
         };
         std::vector<FlushItem> ranges;
@@ -731,8 +746,8 @@ private:
             // (GPU-48 B7) Track kcoh and non-kcoh pending invalidations separately so a non-kcoh submit
             // writing a bo.kcoh==true IOSurface still runs userland dcacheFlush().
             if (b.kcohInvalPending && b.surface != nullptr) {
-                LockItem lk{h, b.surface, b.kcohInvalGen, {0, 0}, {0, 0}, false};
-                for (uint32_t r = 0; r < 2; r++) {
+                LockItem lk{h, b.surface, b.kcohInvalGen, {}, {}, false};
+                for (uint32_t r = 0; r < NativeAdrenoMaxRings; r++) {
                     if (b.kcohWriteFence[r] != 0 && !fencePassed(b.kcohWriteFence[r], passedFence_)) {
                         lk.wf[r] = b.kcohWriteFence[r];
                     }
@@ -754,7 +769,7 @@ private:
                 // job is still running and still returns kIOReturnSuccess. Wait for our own kcoh write fence(s)
                 // before IOSurfaceLock so the kernel sees the fence done and always invalidates.
                 int waitErr = 0;
-                for (uint32_t r = 0; r < 2 && waitErr == 0; r++) {
+                for (uint32_t r = 0; r < NativeAdrenoMaxRings && waitErr == 0; r++) {
                     if (lk.wf[r] == 0) continue;
                     NativeAdrenoAbiWaitFence w{lk.wf[r], 1000000000ull};
                     waitErr = errnoOf(method(NativeAdrenoMethodWaitFence, &w, sizeof(w), nullptr, 0), NativeAdrenoMethodWaitFence);
@@ -779,7 +794,7 @@ private:
             }
             g.lock();
             for (const auto& lk : locks) {
-                for (uint32_t r = 0; r < 2; r++) {
+                for (uint32_t r = 0; r < NativeAdrenoMaxRings; r++) {
                     if (lk.wfWaited[r] != 0) {
                         uint32_t& pa = passedFence_[fenceRing(lk.wfWaited[r])];
                         if (fenceAfter(lk.wfWaited[r], pa)) pa = lk.wfWaited[r];
@@ -790,8 +805,9 @@ private:
                     if (it->second.invalInFlight > 0) it->second.invalInFlight--;
                     if (lk.ok && it->second.kcohInvalGen == lk.invalGen) {
                         it->second.kcohInvalPending = false;
-                        it->second.kcohWriteFence[0] = 0;
-                        it->second.kcohWriteFence[1] = 0;
+                        for (uint32_t r = 0; r < NativeAdrenoMaxRings; r++) {
+                            it->second.kcohWriteFence[r] = 0;
+                        }
                     }
                 }
                 if (lk.ok) kcohLocks_++;
@@ -1041,8 +1057,17 @@ private:
         if (!rd_.dir.empty() && rdArmed() != 0) rdDump(s, bos, named, ib, cmds[0]);   // (ws-hm-csdiff) HM_RD_DUMP
         NativeAdrenoAbiSubmit& q = m.q;
         q.buffer_count = s.nr_cmds;
-        q.queue = 0;   // one ring (xnu 0115: every queue is queue 0)
+        q.queue = 0;
         q.reserved = gateFlag(bos, named, s.nr_bos);   // (redfin hm-int5) HM_GATE_FLAG
+        if ((params_.flags & NativeAdrenoParamsQueuePriority) != 0 && s.queueid != 0) {
+            auto qit = queues_.find(s.queueid);
+            if (qit != queues_.end()) {
+                q.queue = qit->second.kernelId;
+                if (qit->second.priority != NativeAdrenoPriorityDefault) {
+                    q.flags |= (qit->second.priority << NativeAdrenoAbiSubmitPriorityShift) & NativeAdrenoAbiSubmitPriorityMask;
+                }
+            }
+        }
         for (uint32_t i = 0; i < s.nr_cmds; i++) {
             const Bo& cb = *named[cmds[i].submit_idx];
             q.buffers[i].handle = cb.handle;
@@ -1068,7 +1093,7 @@ private:
                         dcacheFlush(b->importBase, b->bytes, true);
                         b->kcohInvalPending = false;
                         b->cpuInvalPending = false;
-                        b->kcohWriteFence[0] = b->kcohWriteFence[1] = 0;
+                        for (uint32_t ri = 0; ri < NativeAdrenoMaxRings; ri++) b->kcohWriteFence[ri] = 0;
                         b->seedKnown = false;
                     }
                     q.flags &= ~NativeAdrenoAbiSubmitKernelCoherent;
@@ -1086,12 +1111,12 @@ private:
             } else {
                 k = method(NativeAdrenoMethodSubmit, &q, sizeof(q), &r, sizeof(r));
             }
-            if (k == kIOReturnBadArgument && q.reserved != 0) {
+            if (k == kIOReturnBadArgument && (q.flags & ~(NativeAdrenoAbiSubmitPriorityMask)) != 0) {
                 // (redfin hm-int5) a kernel without the flag (it wants the field 0): off for this process, sent again bare
                 gateFlagRefused_ = true;
                 fprintf(stderr, "hakios-metal: HM_GATE_FLAG: the kernel refuses a submission's flags (its NativeAdrenoAbiSubmit.reserved must be 0); "
                                 "flag off for this process\n");
-                q.reserved = 0;
+                q.flags &= NativeAdrenoAbiSubmitPriorityMask;
                 k = method(NativeAdrenoMethodSubmit, &q, sizeof(q), &r, sizeof(r));
             }
         }
@@ -1130,16 +1155,16 @@ private:
         return 0;
     }
 
-    // (GPU-19) Per-ring 31-bit wrap-safe fence ordering (ring tag in bit 31; 0 means none / uninitialized).
+    // (GPU-19 / GPU-54) Per-ring 30-bit wrap-safe fence ordering (2-bit ring tag in bits 30..31; 0 means none).
     static uint32_t fenceRing(uint32_t f) {
-        return (f >> 31) & 1u;
+        return (f >> NativeAdrenoFenceRingShift) & (NativeAdrenoMaxRings - 1u);
     }
     static bool fenceAfter(uint32_t a, uint32_t b) {
-        return b == 0 || int32_t((a - b) << 1) > 0;
+        return b == 0 || int32_t((a - b) << 2) > 0;
     }
-    static bool fencePassed(uint32_t wf, const uint32_t passed[2]) {
+    static bool fencePassed(uint32_t wf, const uint32_t passed[NativeAdrenoMaxRings]) {
         const uint32_t p = passed[fenceRing(wf)];
-        return wf != 0 && p != 0 && int32_t((p - wf) << 1) >= 0;
+        return wf != 0 && p != 0 && int32_t((p - wf) << 2) >= 0;
     }
 
     // until FENCE (a deadline of nowNs's clock), then the imported BOs whose GPU writes that fence covers invalidated
@@ -1279,7 +1304,7 @@ private:
         case kParamUbwcSwizzle: p.value = info_.ubwc_swizzle; return 0;
         case kParamMacrotileMode: p.value = info_.macrotile_mode; return 0;
         case kParamMaxFreq: p.value = nativeadreno::kMaxFrequencyHz; return 0;
-        case kParamPriorities: p.value = 1; return 0;
+        case kParamPriorities: p.value = (params_.flags & NativeAdrenoParamsQueuePriority) != 0 ? uint64_t(NativeAdrenoMaxRings) : 1ull; return 0;
         case kParamPpPgtable: p.value = 0; return 0;
         case kParamRaytracing: p.value = 0; return 0;
         case kParamTimestamp: {
@@ -1385,13 +1410,14 @@ private:
     std::unordered_map<uint32_t, uint32_t> surfaceToHandle_; // (GPU-51 Perf #9) IOSurface ID -> BO handle O(1) index
     std::vector<uint32_t> writeDirtyBos_; // (GPU-36) imported BOs with pending writeFence
     uint32_t listGen_ = 0;                // (GPU-36) O(1) listBos() dedup generation
-    std::map<uint32_t, uint64_t> queues_; // the core's queue ids -> the kernel's
+    struct QueueState { uint64_t kernelId = 0; uint32_t priority = 0; };
+    std::map<uint32_t, QueueState> queues_; // the core's queue ids -> kernel queue id + priority
     std::set<uint32_t> unserved_;
     struct Closed { uint32_t surfaceId; uint64_t bytes, iova; bool imported; int64_t at; };
     std::map<uint32_t, Closed> closed_;   // (redfin hmv6) the last 256 handles closed, for the ENOENT line
     uint32_t enoents_ = 0;
     uint32_t nextHandle_ = 1, nextQueue_ = 1;
-    uint32_t highestFence_[2] = {}, passedFence_[2] = {};
+    uint32_t highestFence_[NativeAdrenoMaxRings] = {}, passedFence_[NativeAdrenoMaxRings] = {};
     rddump::Env rd_;         // (ws-hm-csdiff) HM_RD_DUMP's switches, read when the transport starts
     int rdTriggerFd_ = -2;   // (ws-hm-csdiff) HM_RD_DUMP: -2 not looked at yet, -1 no trigger file
     int rdLeft_ = 0;

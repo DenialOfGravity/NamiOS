@@ -342,9 +342,11 @@ gpuhang_dump_locked(const char *why)
 	uint64_t ib1 = (uint64_t)a6_rd(A6_GREG(0x929)) << 32 | a6_rd(A6_GREG(0x928));
 	uint64_t ib2 = (uint64_t)a6_rd(A6_GREG(0x92c)) << 32 | a6_rd(A6_GREG(0x92b));
 	uint32_t ib1rem = a6_rd(A6_GREG(0x92a)), ib2rem = a6_rd(A6_GREG(0x92d));
-	printf("SWEET GPU HANG: %s: recovery #%llu fence %u done %u | rb rptr %x wptr %x (sw %x) | ib1 %llx rem %x | "
-	    "ib2 %llx rem %x\n", why, sweet_gpu_recoveries(), sweet_gpu_dev.fence, a6_fence_read(&sweet_gpu_dev), rptr, hwwptr, sweet_gpu_dev.wptr, ib1, ib1rem, ib2,
-	    ib2rem);
+	uint32_t cur = sweet_gpu_dev.cur_ring & A6_RING_MASK;
+	uint64_t roff = a6_ring_off_of(cur);
+	printf("SWEET GPU HANG: %s: recovery #%llu cur=%u fence %u done %u | rb rptr %x wptr %x (sw %x) | ib1 %llx rem %x | "
+	    "ib2 %llx rem %x\n", why, sweet_gpu_recoveries(), cur, sweet_gpu_dev.rb[cur].fence,
+	    a6_ring_fence_read(&sweet_gpu_dev, cur), rptr, hwwptr, sweet_gpu_dev.rb[cur].wptr, ib1, ib1rem, ib2, ib2rem);
 	printf("SWEET GPU HANG: rbbm status %08x %08x %08x %08x int0 %08x | cp status1 %08x int %08x hw_fault %08x "
 	    "protect %08x\n", a6_rd(A6_GREG(0x210)), a6_rd(A6_GREG(0x211)), a6_rd(A6_GREG(0x212)), a6_rd(A6_GREG(0x213)),
 	    a6_rd(A6_GREG(0x201)), a6_rd(A6_GREG(0x825)), a6_rd(A6_GREG(0x823)), a6_rd(A6_GREG(0x821)),
@@ -355,10 +357,10 @@ gpuhang_dump_locked(const char *why)
 		w[i] = a6_rd(A6_GREG(0x909));
 	}
 	hang_line("sqe stat", 0, w, 8);
-	/* the 64 ring dwords before the read pointer */
+	/* the 64 ring dwords before the read pointer on the active ring */
 	uint32_t start = (rptr - 64u) & (A6_RING_DW - 1);
 	for (uint32_t i = 0; i < 64; i++) {
-		(void)a6_read(a6_pool_pa(&sweet_gpu_dev, A6_OFF_RING) + 4ull * ((start + i) & (A6_RING_DW - 1)), &w[i], 4);
+		(void)a6_read(a6_pool_pa(&sweet_gpu_dev, roff) + 4ull * ((start + i) & (A6_RING_DW - 1)), &w[i], 4);
 	}
 	for (uint32_t i = 0; i < 64; i += 8) {
 		hang_line("ring", (start + i) & (A6_RING_DW - 1), &w[i], 8);

@@ -19,13 +19,17 @@
 namespace fakena {
 
 struct Counts {
-    uint32_t allocs = 0, allocMaps = 0, imports = 0, maps = 0, frees = 0, submits = 0, waits = 0, cpuMaps = 0, statusCalls = 0, queuesMade = 0;
+    uint32_t allocs = 0, allocMaps = 0, imports = 0, maps = 0, frees = 0, submits = 0, waits = 0, cpuMaps = 0, statusCalls = 0, queuesMade = 0, queuesClosed = 0;
     uint32_t cleans = 0, invalidates = 0, unsupported = 0;
     uint32_t kcohSubmits = 0, kernelCleans = 0, kernelInvalidates = 0;   // (redfin xnu 1314) setKernelCoherent
     uint32_t flaggedSubmits = 0;   // (redfin hm-int5) submissions with NativeAdrenoAbiSubmit.reserved bit 0 (HM_GATE_FLAG)
     uint32_t lastSubmitFlags = 0;  // (ws-hm-int6) the last accepted submission's flags word (bit 0, surface id in bits 8-31)
     uint32_t lastMapPermissions = 0;   // (GPU-48 B6) permissions word passed to the last accepted BoMap
     uint64_t lastSubmitIova = 0, lastSubmitBytes = 0;
+    uint64_t lastSubmitQueue = 0;          // (GPU-54) queue handle passed to the last accepted Submit
+    uint32_t lastSubmitPriority = 0;       // (GPU-54) resolved priority (0..4) of the last accepted Submit
+    uint32_t lastCreateQueuePriority = 0;  // (GPU-54) priority passed to the last CreateQueue
+    uint32_t lastSubmitFence = 0;          // (GPU-54) fence returned by the last Submit
 };
 
 // Install a service (IOAcceleratorES) over FAKE: the next IOServiceOpen connects to it (several may live at once, one
@@ -56,6 +60,12 @@ void setKernelCoherent(bool on);
 void setKcohLockSkipsWhileBusy(bool on);
 // (GPU-51 Perf #9) Toggle NativeAdrenoParamsWaitFenceStatus + NativeAdrenoParamsBoAllocMap (default true; false simulates older kernel)
 void setFastAbi(bool on);
+// (GPU-54) Toggle NativeAdrenoParamsQueuePriority (default true; false simulates older kernel without 4-ring priority ABI)
+void setQueuePriorityAbi(bool on);
+// (GPU-54) When true, Submit encodes 2-bit ring tag (bits 30..31) + per-ring 30-bit seq (1..0x3ffffffe) in returned fences
+void setFenceRingTagging(bool on);
+// (GPU-54) Seed a ring's next 30-bit sequence counter (for testing 0x3ffffffe -> 1 wraparound)
+void setRingSeq(uint32_t ring, uint32_t seq);
 int surfaceRefs(uint32_t id);   // references the transport holds (lookups not yet released)
 
 // What the GPU's copy of an import holds now (its FakeGpu buffer), for a test to tell a clean from none

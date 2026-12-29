@@ -347,10 +347,8 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                     nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
                     bool load = in->intrinsic == nir_intrinsic_image_load, store = in->intrinsic == nir_intrinsic_image_store;
                     bool size = in->intrinsic == nir_intrinsic_image_size || in->intrinsic == nir_intrinsic_image_levels || in->intrinsic == nir_intrinsic_image_samples;
-                    if (in->intrinsic == nir_intrinsic_image_atomic || in->intrinsic == nir_intrinsic_image_atomic_swap) {
-                        return refuse(why, name + " uses an image atomic: not served yet");
-                    }
-                    if (!load && !store && !size) continue;
+                    bool atomic = in->intrinsic == nir_intrinsic_image_atomic || in->intrinsic == nir_intrinsic_image_atomic_swap;
+                    if (!load && !store && !size && !atomic) continue;
                     uint32_t levelOf = 0;
                     if (!nir_src_is_const(in->src[0]) && (levels == nullptr || (levelOf = levelImageOf(in->src[0], *levels)) == 0)) {
                         return refuse(why, name + " stores or loads through an image chosen at run time: only Metal's own [[texture(n)]] indices are served");
@@ -379,6 +377,14 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                             t->element = elementOf(nir_intrinsic_dest_type(in));
                             t->bits = uint8_t(in->def.bit_size);
                             t->read = 1;
+                        } else if (atomic) {
+                            const enum pipe_format fmt = nir_intrinsic_format(in);
+                            if (fmt == PIPE_FORMAT_R32_SINT) t->element = kElemInt;
+                            else if (fmt == PIPE_FORMAT_R32_UINT) t->element = kElemUint;
+                            else t->element = elementOf(nir_atomic_op_type(nir_intrinsic_atomic_op(in)));
+                            t->bits = uint8_t(in->def.bit_size);
+                            t->read = 1;
+                            t->write = 1;
                         }
                         const uint32_t metalIdx = (texMap != nullptr && index < kMaxTextureSlots) ? texMap[index] : index;
                         for (unsigned i = 0; levels != nullptr && i < levels->num_resources; i++) {
@@ -2505,6 +2511,22 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     for (uint32_t i = 0; i < kMaxTextureSlots; i++) k.texMap[i] = t.texMapped ? t.texMap[i] : 0;
     k.hasBarrier = v->has_barrier ? 1 : 0;
     for (uint32_t i = 0; i < kMaxHwUbos; i++) k.uboMap[i] = t.uboMapped ? t.uboMap[i] : 0;
+    // (GPU-55 G2.4) Record hardware UBO index + 1 for dynamic [[threadgroup(1..7)]] base offsets (post-compactUbos)
+    uint32_t tgBasesUbo = 0;
+    if (t.info.threadgroup_bases_ubo != 0) {
+        const uint32_t origIdx = t.info.threadgroup_bases_ubo - 1u;
+        if (t.uboMapped) {
+            for (uint32_t s = 0; s < kMaxHwUbos; s++) {
+                if (t.uboMap[s] == origIdx) {
+                    tgBasesUbo = s + 1u;
+                    break;
+                }
+            }
+        } else {
+            tgBasesUbo = t.info.threadgroup_bases_ubo;
+        }
+    }
+    k.threadgroupBasesUbo = tgBasesUbo;
     // (GPU-18) If NIR emits untyped global pointer stores, conservatively mark all buffers writable.
     if (t.nir != nullptr) {
         nir_foreach_function_impl(impl, t.nir) {
@@ -3061,6 +3083,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     out->threadgroupBytes = t.info.threadgroup_bytes;
     out->hasThreadgroupArg = t.info.has_threadgroup_arg;
     out->threadgroupArgBase = t.info.threadgroup_arg_base;
+    out->numThreadgroupArgs = uint8_t(t.info.num_threadgroup_args);
     return out;
 }
 }  // namespace
@@ -3595,6 +3618,20 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
         verifyLater(name, "memo", *s, bitcode, size, constants, iboBase, known, rotation, ycbcr);
         return s;
     }
+    // (GPU-55 G1.6) Check loaded MTLBinaryArchive entries (single relaxed atomic check when no archive is loaded)
+    if (binaryArchiveHasEntries()) {
+        const std::string arKey = !name.empty() ? name : stageCacheKey(bitcode, size, constants, iboBase, known, rotation, ycbcr);
+        std::string blob;
+        if (binaryArchiveFind(arKey, &blob)) {
+            if (std::unique_ptr<CompiledStage> s = stageCacheParse(blob)) {
+                tStats.hits++;
+                tStats.memoHits++;
+                totalsAdd(6, 1);
+                memoKeep(memoKey, std::move(blob));
+                return s;
+            }
+        }
+    }
     const std::string cached = stageCacheWritable(name);
     const char* cacheDir = getenv("HAKIOS_METAL_CACHE");
     const int64_t trT0 = hakios::trace::nowNs();   // (redfin hm-trace) a read from disk or a compile: an event
@@ -3689,7 +3726,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
 }
 
 // ---- (redfin hm-int3) compute kernels in the stage cache (compiler.hpp kKernelCacheTag) ----
-namespace {
+namespace comp {
 constexpr uint32_t kKernelBlobMagic = 0x4b434d48;   // "HMCK"
 std::string kernelCacheBlob(const CompiledKernel& k) {
     CacheWriter w;
@@ -3721,28 +3758,10 @@ std::string kernelCacheBlob(const CompiledKernel& k) {
     w.u32(k.threadgroupBytes);
     w.u32(k.hasThreadgroupArg ? 1 : 0);
     w.u32(k.threadgroupArgBase);
+    w.u32(k.numThreadgroupArgs);
     w.str(k.name);
     w.str(k.listing);
     return cacheSealed(std::move(w.out));
-}
-// what HM_CACHE_VERIFY compares for a kernel (as stageCacheDigest: code and tables, not pointers or the listing)
-std::string kernelCacheDigest(const CompiledKernel& k) {
-    CacheWriter w;
-    w.u32(uint32_t(k.words.size()));
-    w.raw(k.words.data(), k.words.size() * 4);
-    w.u32(uint32_t(k.immediates.size()));
-    w.raw(k.immediates.data(), k.immediates.size() * 4);
-    for (const Resource& r : k.resources) {
-        w.u32(uint32_t(r.kind));
-        w.u32(r.index);
-        w.u32(r.sizeBytes);
-        w.u32(r.readEnd);
-    }
-    const Kernel& kk = k.kernel;
-    const uint32_t shape[7] = {kk.numWords, kk.numImmediates, kk.pvtmemSize, kk.numSsbos, kk.numTextureSlots, k.threadgroupBytes,
-                               k.threadgroupArgBase};
-    w.raw(shape, sizeof(shape));
-    return w.out;
 }
 // (GPU-50 B32) validate cached kernel limits before trusting table counts/offsets (mirrors stageWithinLimits)
 bool kernelWithinLimits(const CompiledKernel& c) {
@@ -3786,6 +3805,7 @@ std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
     k->threadgroupBytes = r.u32();
     k->hasThreadgroupArg = r.u32() != 0;
     k->threadgroupArgBase = r.u32();
+    k->numThreadgroupArgs = uint8_t(r.u32());
     k->name = r.str();
     k->listing = r.str();
     if (!r.ok || r.p != r.end) return nullptr;
@@ -3797,6 +3817,27 @@ std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
     k->kernel.source = "";
     if (!kernelWithinLimits(*k)) return nullptr;
     return k;
+}
+}  // namespace comp
+namespace {
+// what HM_CACHE_VERIFY compares for a kernel (as stageCacheDigest: code and tables, not pointers or the listing)
+std::string kernelCacheDigest(const CompiledKernel& k) {
+    CacheWriter w;
+    w.u32(uint32_t(k.words.size()));
+    w.raw(k.words.data(), k.words.size() * 4);
+    w.u32(uint32_t(k.immediates.size()));
+    w.raw(k.immediates.data(), k.immediates.size() * 4);
+    for (const Resource& r : k.resources) {
+        w.u32(uint32_t(r.kind));
+        w.u32(r.index);
+        w.u32(r.sizeBytes);
+        w.u32(r.readEnd);
+    }
+    const Kernel& kk = k.kernel;
+    const uint32_t shape[8] = {kk.numWords, kk.numImmediates, kk.pvtmemSize, kk.numSsbos, kk.numTextureSlots, k.threadgroupBytes,
+                               k.threadgroupArgBase, uint32_t(k.numThreadgroupArgs) | (kk.threadgroupBasesUbo << 8)};
+    w.raw(shape, sizeof(shape));
+    return w.out;
 }
 std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, std::string* blob, bool trusted = false) {
     std::string data;
@@ -3925,6 +3966,20 @@ std::unique_ptr<CompiledKernel> compileAirImpl(const void* bitcode, size_t size,
         totalsAdd(6, 1);   // (redfin hm-trace)
         verifyKernelLater(name, "memo", *k, bitcode, size, constants, nonUniform, ycbcr);
         return k;
+    }
+    // (GPU-55 G1.6) Check loaded MTLBinaryArchive entries
+    if (binaryArchiveHasEntries()) {
+        const std::string arKey = !name.empty() ? name : stageCacheKey(bitcode, size, constants, cacheTag, nullptr, 0, ycbcr);
+        std::string blob;
+        if (binaryArchiveFind(arKey, &blob)) {
+            if (std::unique_ptr<CompiledKernel> k = kernelCacheParse(blob)) {
+                tStats.hits++;
+                tStats.memoHits++;
+                totalsAdd(6, 1);
+                memoKeep(memoKey, std::move(blob));
+                return k;
+            }
+        }
     }
     const std::string cached = stageCacheWritable(name);
     const char* cacheDir = getenv("HAKIOS_METAL_CACHE");

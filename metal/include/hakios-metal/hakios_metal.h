@@ -850,6 +850,8 @@ int hakios_metal_cb_append(hakios_metal_cb *cb, hakios_metal_cb *other);
 /* setThreadgroupMemoryLength:atIndex: 0 for the dispatches that follow on CB: LENGTH bytes for a kernel's
  * [[threadgroup(0)]] argument, given past its static threadgroup arrays (a kernel without the argument ignores it) */
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length);
+/* (GPU-55 G2.4) setThreadgroupMemoryLength:atIndex: for index 0..7 (packed sequentially, 16-byte aligned, <= 32768 B) */
+void hakios_metal_cb_set_threadgroup_length_at(hakios_metal_cb *cb, unsigned length, unsigned index);
 /* something the caller could not record: the command buffer will end in HAKIOS_METAL_ERROR, saying WHY */
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
 /* (GPU-54 G1.4) Cross-process shared event GPU-ring synchronization */
@@ -908,6 +910,22 @@ void hakios_metal_framecap_cb_event(hakios_metal_cb *cb, unsigned kind, unsigned
     const void *const_bytes, unsigned const_len);
 void hakios_metal_framecap_cb_pipeline(hakios_metal_cb *cb, uint64_t pipeline_id, unsigned flags,
     const char *label, hakios_metal_program *program, hakios_metal_kernel *kernel, unsigned emulated_flags);
+
+/* (GPU-55 G1.6) MTLBinaryArchive C API backed by compiler_cache stage/kernel blobs + checksum */
+typedef struct hakios_metal_binary_archive hakios_metal_binary_archive;
+hakios_metal_binary_archive *hakios_metal_binary_archive_new(void);
+hakios_metal_binary_archive *hakios_metal_binary_archive_from_bytes(const void *data, size_t size);
+void hakios_metal_binary_archive_free(hakios_metal_binary_archive *ar);
+int hakios_metal_binary_archive_add_kernel(hakios_metal_binary_archive *ar, const void *bitcode, size_t size,
+    const hakios_metal_constant *constants, unsigned count, const hakios_metal_linked *linked, unsigned linked_count);
+int hakios_metal_binary_archive_add_render(hakios_metal_binary_archive *ar,
+    const void *vs_bitcode, size_t vs_size, const hakios_metal_constant *vs_constants, unsigned vs_count,
+    const void *fs_bitcode, size_t fs_size, const hakios_metal_constant *fs_constants, unsigned fs_count,
+    const hakios_metal_linked *linked, unsigned linked_count, unsigned color_format);
+void hakios_metal_binary_archive_add_function(hakios_metal_binary_archive *ar, const char *name, const void *bitcode, size_t size);
+int hakios_metal_binary_archive_serialize(hakios_metal_binary_archive *ar, void **out_data, size_t *out_size);
+void hakios_metal_binary_archive_seed_cache(hakios_metal_binary_archive *ar);
+unsigned hakios_metal_binary_archive_count(hakios_metal_binary_archive *ar);
 
 #ifdef __cplusplus
 }

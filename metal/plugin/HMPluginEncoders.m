@@ -866,12 +866,12 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	HMT(HMT_BIND, _commandBuffer);   /* (redfin hm-trace) */
-	if (index == 0) {
-		_threadgroupLength = length;
+	if (index < 8) {
+		_threadgroupLengths[index] = length;
 		return;
 	}
 	if (length != 0) {
-		hm_print("refused: %lu bytes of threadgroup memory at index %lu: one threadgroup argument (index 0) is served; "
+		hm_print("refused: %lu bytes of threadgroup memory at index %lu: up to 8 dynamic threadgroup indices (0..7) are served; "
 			 "this encoder's dispatches are failed\n", (unsigned long)length, (unsigned long)index);
 		snprintf(_refused, sizeof(_refused), "%lu bytes of dynamic threadgroup memory at index %lu cannot be given",
 			 (unsigned long)length, (unsigned long)index);
@@ -939,7 +939,9 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 	 * element class or that was made without write usage where the kernel writes) and refuses by name; the command
 	 * buffer then ends in error with that sentence, and it is printed here as well. The arrays go up to their
 	 * watermarks: an entry past what the kernel declares is ignored there, as Metal ignores it. */
-	hakios_metal_cb_set_threadgroup_length(cb, (unsigned)_threadgroupLength);
+	for (unsigned i = 0; i < 8; i++) {
+		hakios_metal_cb_set_threadgroup_length_at(cb, (unsigned)_threadgroupLengths[i], i);
+	}
 	if (args != nil && ![args isKindOfClass:[NamiMetalBuffer class]]) {
 		hm_print("refused: an indirect dispatch whose argument buffer is not this device's; the command buffer is failed\n");
 		hakios_metal_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
@@ -1009,7 +1011,9 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 	for (unsigned i = 0; i < _highestSampler; i++) {
 		samplers[i] = _samplers[i] != nil ? [_samplers[i] hakiosSampler] : NULL;
 	}
-	hakios_metal_cb_set_threadgroup_length(cb, (unsigned)_threadgroupLength);
+	for (unsigned i = 0; i < 8; i++) {
+		hakios_metal_cb_set_threadgroup_length_at(cb, (unsigned)_threadgroupLengths[i], i);
+	}
 	if (hakios_metal_cb_dispatch_threads(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest,
 	    textures, _highestTexture, samplers, _highestSampler) != 0) {
 		hm_print("refused: a non-uniform dispatch of %s over %ux%ux%u threads (group %ux%ux%u): %s\n",
@@ -1095,6 +1099,23 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 }
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+- (void)useResidencySet:(id)residencySet
+{
+	if (residencySet == nil) return;
+	[_commandBuffer useResidencySet:residencySet];
+	if ([residencySet isKindOfClass:[NamiMetalResidencySet class]]) {
+		for (id alloc in [(NamiMetalResidencySet *)residencySet hakiosCommittedAllocations]) {
+			if ([alloc isKindOfClass:[NamiMetalBuffer class]] || [alloc isKindOfClass:[NamiMetalTexture class]]) {
+				[self useResource:alloc usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+			}
+		}
+	}
+}
+- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count
+{
+	if (residencySets == NULL || count == 0) return;
+	for (NSUInteger i = 0; i < count; i++) [self useResidencySet:residencySets[i]];
+}
 
 /* abstract in _MTLCommandEncoder (inheriting it aborts); a packing hint the compiler decides for itself here */
 - (void)setThreadgroupPackingDisabled:(BOOL)disabled { (void)disabled; }
@@ -2692,6 +2713,23 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 - (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages { (void)heaps; (void)count; (void)stages; }
+- (void)useResidencySet:(id)residencySet
+{
+	if (residencySet == nil) return;
+	[_commandBuffer useResidencySet:residencySet];
+	if ([residencySet isKindOfClass:[NamiMetalResidencySet class]]) {
+		for (id alloc in [(NamiMetalResidencySet *)residencySet hakiosCommittedAllocations]) {
+			if ([alloc isKindOfClass:[NamiMetalBuffer class]] || [alloc isKindOfClass:[NamiMetalTexture class]]) {
+				[self useResource:alloc usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+			}
+		}
+	}
+}
+- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count
+{
+	if (residencySets == NULL || count == 0) return;
+	for (NSUInteger i = 0; i < count; i++) [self useResidencySet:residencySets[i]];
+}
 
 /* abstract in _MTLCommandEncoder (inheriting it aborts); a packing hint the compiler decides for itself here */
 - (void)setThreadgroupPackingDisabled:(BOOL)disabled { (void)disabled; }

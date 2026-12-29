@@ -1154,8 +1154,19 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* hk, std::shared_ptr<C
         if (b.samplers.size() <= index) b.samplers.resize(index + 1, nullptr);
         b.samplers[index] = &sampler;
     }
-    // the encoder's threadgroup memory goes past the kernel's static arrays, where the front end put the argument
-    if (ck->hasThreadgroupArg) b.sharedBytes = ck->threadgroupArgBase + cb->threadgroupLength;
+    // (GPU-55 G2.4) Pack dynamic [[threadgroup(0..7)]] allocations sequentially (16-byte aligned) past static arrays.
+    // Index-0-only kernels keep the exact single-base path with zero UBO overhead.
+    if (ck->hasThreadgroupArg) {
+        const uint32_t nargs = std::min<uint32_t>(std::max<uint32_t>(ck->numThreadgroupArgs, 1u), Bindings::kMaxThreadgroupArgs);
+        uint64_t cur = ck->threadgroupArgBase;
+        for (uint32_t i = 0; i < nargs; i++) {
+            cur = (cur + 15ull) & ~15ull;
+            b.threadgroupBases[i] = cur <= UINT32_MAX ? uint32_t(cur) : UINT32_MAX;
+            cur += cb->threadgroupLengths[i];
+        }
+        b.sharedBytes = cur <= UINT32_MAX ? uint32_t(cur) : UINT32_MAX;
+        b.hasThreadgroupBases = (nargs > 1) ? 1 : 0;
+    }
     // the members of its argument buffers, from what the sets hold, at the indices the front end gave them
     std::vector<std::shared_ptr<const void>> members;
     std::string whyMembers;
@@ -1212,13 +1223,26 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* hk, std::shared_ptr<C
 }
 }  // namespace
 
+// (GPU-55 G2.4) Total dynamic threadgroup bytes across active [[threadgroup(0..7)]] indices (16-byte aligned packing).
+static uint32_t packedThreadgroupTotal(const CompiledKernel& plain, const uint32_t lengths[Bindings::kMaxThreadgroupArgs]) {
+    if (!plain.hasThreadgroupArg) return 0;
+    const uint32_t nargs = std::min<uint32_t>(std::max<uint32_t>(plain.numThreadgroupArgs, 1u), Bindings::kMaxThreadgroupArgs);
+    uint64_t cur = plain.threadgroupArgBase;
+    for (uint32_t i = 0; i < nargs; i++) {
+        cur = (cur + 15ull) & ~15ull;
+        cur += lengths[i];
+    }
+    return cur <= UINT32_MAX ? uint32_t(cur) : UINT32_MAX;
+}
+
 // (GPU-46) HM_CS_PACK=1 (default): the kernel K compiled to run several of its threadgroups in one hardware group, and OPTS
-// saying how many, for GROUPS groups of THREADS each with ARGBYTES of threadgroup memory from the encoder; nullptr when they are dispatched as they are
-static std::shared_ptr<CompiledKernel> packedKernel(hakios_metal_kernel* k, const uint32_t groups[3], const uint32_t threads[3], uint32_t argBytes, compute::Options* opts) {
+// saying how many, for GROUPS groups of THREADS each with LENGTHS of threadgroup memory from the encoder; nullptr when they are dispatched as they are
+static std::shared_ptr<CompiledKernel> packedKernel(hakios_metal_kernel* k, const uint32_t groups[3], const uint32_t threads[3],
+                                                    const uint32_t lengths[Bindings::kMaxThreadgroupArgs], compute::Options* opts) {
     static const bool on = [] { const char* e = getenv("HM_CS_PACK"); return e == nullptr || e[0] == 0 || atoi(e) != 0; }();
     const CompiledKernel& plain = *k->kernel;
     if (!on || k->bitcode.empty() || plain.kernel.hasBarrier) return nullptr;
-    const uint32_t shared = std::max(plain.kernel.sharedSize, plain.hasThreadgroupArg ? plain.threadgroupArgBase + argBytes : 0);
+    const uint32_t shared = std::max(plain.kernel.sharedSize, packedThreadgroupTotal(plain, lengths));
     if (!compute::packFactors(groups, threads, shared, opts->pack)) return nullptr;
     std::lock_guard<std::mutex> lg(k->nuLock);
     if (k->packed == nullptr && !k->packRefused) {
@@ -1247,7 +1271,7 @@ int hakios_metal_cb_dispatch2(hakios_metal_cb* cb, hakios_metal_kernel* k, const
     syncAll(cb);
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
     compute::Options opts;
-    if (std::shared_ptr<CompiledKernel> packed = packedKernel(k, g, t, cb->threadgroupLength, &opts)) {
+    if (std::shared_ptr<CompiledKernel> packed = packedKernel(k, g, t, cb->threadgroupLengths, &opts)) {
         return dispatchWith(cb, k, packed, kKernelPacked, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                             [&](const CompiledKernel& active, const Bindings& b) { return cb->cb->dispatch(active.kernel, g, t, b, nullptr, opts); });
     }
@@ -1280,7 +1304,7 @@ int hakios_metal_cb_dispatch_threads(hakios_metal_cb* cb, hakios_metal_kernel* k
     opts.gridThreads[0] = gridThreads[0];
     opts.gridThreads[1] = gridThreads[1];
     opts.gridThreads[2] = gridThreads[2];
-    std::shared_ptr<CompiledKernel> nu = packedKernel(k, g, t, cb->threadgroupLength, &opts);
+    std::shared_ptr<CompiledKernel> nu = packedKernel(k, g, t, cb->threadgroupLengths, &opts);
     const uint8_t variant = nu != nullptr ? kKernelPacked : kKernelNonUniform;
     if (nu == nullptr) {
         std::lock_guard<std::mutex> lg(k->nuLock);
@@ -1322,9 +1346,17 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
     return r;
 }
 
+void hakios_metal_cb_set_threadgroup_length_at(hakios_metal_cb* cb, unsigned length, unsigned index) {
+    if (cb == nullptr || index >= Bindings::kMaxThreadgroupArgs) return;
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, length, index] { cb->threadgroupLengths[index] = length; });
+    }
+    cb->threadgroupLengths[index] = length;
+}
+
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb* cb, unsigned length) {
-    if (deferring(cb)) { markPosted(cb); return cb->deferrer->post(cb->pending, [cb, length] { cb->threadgroupLength = length; }); }
-    cb->threadgroupLength = length;
+    hakios_metal_cb_set_threadgroup_length_at(cb, length, 0);
 }
 
 int hakios_metal_cb_append(hakios_metal_cb* cb, hakios_metal_cb* other) {
@@ -2721,6 +2753,136 @@ void hakios_metal_cb_use_texture(hakios_metal_cb* cb, hakios_metal_texture* t, i
     };
     if (deferring(cb)) { markPosted(cb); cb->deferrer->post(cb->pending, std::move(fn)); }
     else fn();
+}
+
+// --- (GPU-55 G1.6) MTLBinaryArchive C API -----------------------------------------------------------------
+struct hakios_metal_binary_archive {
+    std::mutex lock;
+    BinaryArchive archive;
+};
+
+static FunctionConstants constantsFromC(const hakios_metal_constant* constants, unsigned count) {
+    FunctionConstants out;
+    out.reserve(count);
+    for (unsigned i = 0; i < count; i++) {
+        FunctionConstant c;
+        c.index = constants[i].index;
+        c.bits = constants[i].bits;
+        for (int m = 0; m < 3; m++) c.more[m] = constants[i].more[m];
+        out.push_back(c);
+    }
+    return out;
+}
+
+static std::vector<LinkedFunction> linkedFromC(const hakios_metal_linked* linked, unsigned count) {
+    std::vector<LinkedFunction> out;
+    out.reserve(count);
+    for (unsigned i = 0; i < count; i++) {
+        if (linked[i].name == nullptr || linked[i].bitcode == nullptr || linked[i].size == 0) continue;
+        LinkedFunction lf;
+        lf.name = linked[i].name;
+        const auto* p = static_cast<const uint8_t*>(linked[i].bitcode);
+        lf.bitcode.assign(p, p + linked[i].size);
+        out.push_back(std::move(lf));
+    }
+    return out;
+}
+
+hakios_metal_binary_archive* hakios_metal_binary_archive_new(void) {
+    return new hakios_metal_binary_archive;
+}
+
+hakios_metal_binary_archive* hakios_metal_binary_archive_from_bytes(const void* data, size_t size) {
+    auto* ar = new hakios_metal_binary_archive;
+    std::string why;
+    if (!ar->archive.deserialize(data, size, &why)) {
+        delete ar;
+        failed(why);
+        return nullptr;
+    }
+    return ar;
+}
+
+void hakios_metal_binary_archive_free(hakios_metal_binary_archive* ar) {
+    delete ar;
+}
+
+int hakios_metal_binary_archive_add_kernel(hakios_metal_binary_archive* ar, const void* bitcode, size_t size,
+                                           const hakios_metal_constant* constants, unsigned count,
+                                           const hakios_metal_linked* linked, unsigned linked_count) {
+    if (ar == nullptr) {
+        failed("binary archive is null");
+        return -1;
+    }
+    std::lock_guard<std::mutex> g(ar->lock);
+    std::string why;
+    if (!ar->archive.addKernel(bitcode, size, constantsFromC(constants, count), linkedFromC(linked, linked_count), &why)) {
+        failed(why);
+        return -1;
+    }
+    return 0;
+}
+
+int hakios_metal_binary_archive_add_render(hakios_metal_binary_archive* ar,
+                                           const void* vs_bitcode, size_t vs_size, const hakios_metal_constant* vs_constants, unsigned vs_count,
+                                           const void* fs_bitcode, size_t fs_size, const hakios_metal_constant* fs_constants, unsigned fs_count,
+                                           const hakios_metal_linked* linked, unsigned linked_count, unsigned color_format) {
+    if (ar == nullptr) {
+        failed("binary archive is null");
+        return -1;
+    }
+    std::lock_guard<std::mutex> g(ar->lock);
+    std::string why;
+    const PixelFormat fmt = PixelFormat(color_format);
+    if (!ar->archive.addRenderStages(vs_bitcode, vs_size, constantsFromC(vs_constants, vs_count),
+                                     fs_bitcode, fs_size, constantsFromC(fs_constants, fs_count),
+                                     linkedFromC(linked, linked_count), fmt, &why)) {
+        failed(why);
+        return -1;
+    }
+    return 0;
+}
+
+void hakios_metal_binary_archive_add_function(hakios_metal_binary_archive* ar, const char* name, const void* bitcode, size_t size) {
+    if (ar == nullptr || name == nullptr || bitcode == nullptr || size == 0) return;
+    std::lock_guard<std::mutex> g(ar->lock);
+    ar->archive.addFunctionAir(name, bitcode, size);
+}
+
+int hakios_metal_binary_archive_serialize(hakios_metal_binary_archive* ar, void** out_data, size_t* out_size) {
+    if (ar == nullptr || out_data == nullptr || out_size == nullptr) {
+        failed("binary archive serialize: invalid arguments");
+        return -1;
+    }
+    std::string blob;
+    {
+        std::lock_guard<std::mutex> g(ar->lock);
+        if (!ar->archive.serialize(&blob)) {
+            failed("binary archive serialize failed");
+            return -1;
+        }
+    }
+    void* buf = malloc(blob.size() ? blob.size() : 1);
+    if (buf == nullptr) {
+        failed("binary archive serialize: out of memory");
+        return -1;
+    }
+    if (!blob.empty()) memcpy(buf, blob.data(), blob.size());
+    *out_data = buf;
+    *out_size = blob.size();
+    return 0;
+}
+
+void hakios_metal_binary_archive_seed_cache(hakios_metal_binary_archive* ar) {
+    if (ar == nullptr) return;
+    std::lock_guard<std::mutex> g(ar->lock);
+    ar->archive.seedCache();
+}
+
+unsigned hakios_metal_binary_archive_count(hakios_metal_binary_archive* ar) {
+    if (ar == nullptr) return 0;
+    std::lock_guard<std::mutex> g(ar->lock);
+    return unsigned(ar->archive.entryCount());
 }
 
 }  // extern "C"

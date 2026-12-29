@@ -187,6 +187,9 @@ struct Kernel {
     // slot i holds the caller's texture texMap[i]. texMapped == 0: a slot is the Metal index, as in every other kernel.
     uint8_t texMap[kMaxTextureSlots] = {};
     uint8_t texMapped = 0;
+    // (GPU-55 G2.4) Hardware UBO block index + 1 holding dynamic threadgroup base offsets for [[threadgroup(1..7)]]
+    // (word i-1 = byte offset of argument i); 0 when the kernel only uses static or [[threadgroup(0)]] memory.
+    uint32_t threadgroupBasesUbo = 0;
 };
 
 } // namespace hakios::metal

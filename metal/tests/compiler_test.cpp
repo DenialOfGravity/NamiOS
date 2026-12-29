@@ -2117,7 +2117,7 @@ TEST(gpu50_b43_a_member_of_a_pointer_local_reads_the_store_that_reaches_it) {
     }
 }
 
-// (GPU-50 B40) an atomic<float>'s add is not an integer's: refused by name
+// (GPU-50 B40 -> GPU-55 G2.3) an atomic<float>'s add now lowers via FP32 CAS loop (never silent integer atomic.b.add)
 TEST(gpu50_a_float_atomic_is_refused_by_name) {
     if (!hasCompiler()) return;
     std::vector<uint8_t> bc = bitcodeOf("gpu50_fatomic_id");
@@ -2125,9 +2125,14 @@ TEST(gpu50_a_float_atomic_is_refused_by_name) {
     if (bc.empty()) return;
     std::string why;
     auto k = compileAir(bc.data(), bc.size(), &why, {});
-    CHECK(k == nullptr);
-    CHECK(why.find("floating-point air.atomic") != std::string::npos);
-    if (k != nullptr || why.find("floating-point air.atomic") == std::string::npos) std::printf("       %s\n", why.c_str());
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       gpu50_fatomic_id failed: %s\n", why.c_str());
+        return;
+    }
+    CHECK(k->listing.find("cmpxchg") != std::string::npos);
+    CHECK(k->listing.find("add.f") != std::string::npos);
+    CHECK(k->listing.find("atomic.b.add") == std::string::npos);
 }
 TEST(compiler_int_fbfetch) {
     if (!hasCompiler()) return;
@@ -3722,4 +3727,357 @@ TEST(gpu55_g39_multiblock_pointer_struct_callee_and_dynamic_render_target) {
         }
         CHECK(sawFbTarget1);
     }
+}
+
+// (GPU-55 Stage 2a / G2.2) SW simd_shuffle_rotate_{up,down}, simd_shuffle_and_fill_{up,down} with modulo window,
+// quad_shuffle_rotate, non-constant quad_shuffle_xor, simd_or, and quad_sum.
+TEST(gpu55_g22_simd_shuffle_rotate_and_fill) {
+    if (!hasCompiler()) return;
+    static const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64\"\n"
+        "target triple = \"air64-apple-ios16.5.0\"\n";
+
+    std::string ll = std::string(hdr) +
+        "declare float @air.simd_shuffle_rotate_down.f32(float, i16)\n"
+        "declare float @air.simd_shuffle_rotate_down.mod.f32(float, i16, i16)\n"
+        "declare i32 @air.simd_shuffle_rotate_up.i32(i32, i16)\n"
+        "declare float @air.simd_shuffle_and_fill_down.f32(float, float, i16, i16)\n"
+        "declare i32 @air.simd_shuffle_and_fill_up.i32(i32, i32, i16, i16)\n"
+        "declare i32 @air.quad_shuffle_xor.i32(i32, i16)\n"
+        "declare float @air.quad_shuffle_rotate_down.f32(float, i16)\n"
+        "declare i32 @air.simd_or.u.i32(i32)\n"
+        "declare <3 x half> @air.quad_sum.v3f16(<3 x half>)\n"
+        "define void @gpu55_g22_simd_cs(ptr addrspace(1) %out, i32 %tid) local_unnamed_addr {\n"
+        "  %f0 = uitofp i32 %tid to float\n"
+        "  %r0 = call float @air.simd_shuffle_rotate_down.f32(float %f0, i16 3)\n"
+        "  %r1 = call float @air.simd_shuffle_and_fill_down.f32(float %r0, float 1.0, i16 2, i16 32)\n"
+        "  %r2 = call float @air.quad_shuffle_rotate_down.f32(float %r1, i16 1)\n"
+        "  %i0 = call i32 @air.simd_shuffle_rotate_up.i32(i32 %tid, i16 5)\n"
+        "  %i1 = call i32 @air.simd_shuffle_and_fill_up.i32(i32 %i0, i32 7, i16 1, i16 8)\n"
+        "  %m16 = trunc i32 %tid to i16\n"
+        "  %i2 = call i32 @air.quad_shuffle_xor.i32(i32 %i1, i16 %m16)\n"
+        "  %i3 = call i32 @air.simd_or.u.i32(i32 %i2)\n"
+        "  %h0 = fptrunc float %r2 to half\n"
+        "  %v0 = insertelement <3 x half> poison, half %h0, i32 0\n"
+        "  %v1 = insertelement <3 x half> %v0, half %h0, i32 1\n"
+        "  %v2 = insertelement <3 x half> %v1, half %h0, i32 2\n"
+        "  %qs = call <3 x half> @air.quad_sum.v3f16(<3 x half> %v2)\n"
+        "  %q0 = extractelement <3 x half> %qs, i32 0\n"
+        "  %qf = fpext half %q0 to float\n"
+        "  %if = uitofp i32 %i3 to float\n"
+        "  %sum = fadd float %qf, %if\n"
+        "  %tid64 = zext i32 %tid to i64\n"
+        "  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %tid64\n"
+        "  store float %sum, ptr addrspace(1) %dst, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 0, i32 0}\n"
+        "!2 = !{ptr @gpu55_g22_simd_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6}\n"
+        "!5 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"out\"}\n"
+        "!6 = !{i32 1, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+
+    std::vector<uint8_t> bc = assembleTestIR("gpu55_g22_simd_cs", ll.c_str());
+    CHECK(!bc.empty());
+    std::string why;
+    auto ck = compileAir(bc.data(), bc.size(), &why);
+    if (ck == nullptr) std::printf("       gpu55_g22_simd_cs failed: %s\n", why.c_str());
+    CHECK(ck != nullptr);
+    if (ck != nullptr) CHECK(ck->words.size() > 0);
+}
+
+// (GPU-55 Stage 2a / G2.3) Integer image atomics (MetalFX atomic_fetch_max + signed/unsigned RMW + cmpxchg),
+// non-relaxed memory_order barriers (acquire/release/acq_rel/seq_cst), and FP32 CAS atomics (global + local).
+TEST(gpu55_g23_image_atomics_barriers_fp32_cas) {
+    if (!hasCompiler()) return;
+    static const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64\"\n"
+        "target triple = \"air64-apple-ios16.5.0\"\n";
+
+    // 1. Integer image atomics: unsigned 2D (exact MetalFX signature with offset) + signed 2D + cmpxchg.
+    std::string imgLl = std::string(hdr) +
+        "declare <4 x i32> @air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32(ptr addrspace(1), <2 x i16>, <2 x i16>, <4 x i32>, i32, i32)\n"
+        "declare <4 x i32> @air.atomic_fetch_add_explicit_texture_2d.i32.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)\n"
+        "declare <4 x i32> @air.atomic_fetch_sub_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)\n"
+        "declare <4 x i32> @air.atomic_exchange_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)\n"
+        "declare i1 @air.atomic_compare_exchange_weak_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1), <2 x i32>, ptr, <4 x i32>, i32, i32, i32)\n"
+        "define void @gpu55_g23_img_atomic_cs(ptr addrspace(1) %uimg, ptr addrspace(1) %simg, ptr addrspace(1) %out, <2 x i32> %gid) local_unnamed_addr {\n"
+        "  %c16 = trunc <2 x i32> %gid to <2 x i16>\n"
+        "  %v0 = insertelement <4 x i32> zeroinitializer, i32 42, i32 0\n"
+        "  %o0 = call <4 x i32> @air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32(ptr addrspace(1) %uimg, <2 x i16> %c16, <2 x i16> zeroinitializer, <4 x i32> %v0, i32 0, i32 3)\n"
+        "  %o1 = call <4 x i32> @air.atomic_fetch_add_explicit_texture_2d.i32.s.v4i32(ptr addrspace(1) %simg, <2 x i32> %gid, <4 x i32> %v0, i32 4, i32 3)\n"
+        "  %o2 = call <4 x i32> @air.atomic_fetch_sub_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1) %uimg, <2 x i32> %gid, <4 x i32> %v0, i32 0, i32 3)\n"
+        "  %o3 = call <4 x i32> @air.atomic_exchange_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1) %uimg, <2 x i32> %gid, <4 x i32> %o0, i32 0, i32 3)\n"
+        "  %exp = alloca <4 x i32>, align 16\n"
+        "  store <4 x i32> %o2, ptr %exp, align 16\n"
+        "  %ok = call i1 @air.atomic_compare_exchange_weak_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1) %uimg, <2 x i32> %gid, ptr %exp, <4 x i32> %o3, i32 2, i32 0, i32 3)\n"
+        "  %s0 = extractelement <4 x i32> %o1, i32 0\n"
+        "  %ok32 = zext i1 %ok to i32\n"
+        "  %res = add i32 %s0, %ok32\n"
+        "  store i32 %res, ptr addrspace(1) %out, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+        "!2 = !{ptr @gpu55_g23_img_atomic_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7, !8}\n"
+        "!5 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.arg_type_name\", !\"texture2d<uint, read_write>\", !\"air.arg_name\", !\"uimg\"}\n"
+        "!6 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.read_write\", !\"air.arg_type_name\", !\"texture2d<int, read_write>\", !\"air.arg_name\", !\"simg\"}\n"
+        "!7 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"out\"}\n"
+        "!8 = !{i32 3, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint2\", !\"air.arg_name\", !\"gid\"}\n";
+
+    std::vector<uint8_t> bcImg = assembleTestIR("gpu55_g23_img_atomic_cs", imgLl.c_str());
+    CHECK(!bcImg.empty());
+    std::string why;
+    auto ckImg = compileAir(bcImg.data(), bcImg.size(), &why);
+    if (ckImg == nullptr) std::printf("       gpu55_g23_img_atomic_cs failed: %s\n", why.c_str());
+    CHECK(ckImg != nullptr);
+    if (ckImg != nullptr) {
+        CHECK_EQ(ckImg->kernel.textures[0].kind, kTexImage);
+        CHECK_EQ(ckImg->kernel.textures[0].element, kElemUint);
+        CHECK_EQ(ckImg->kernel.textures[0].read, 1u);
+        CHECK_EQ(ckImg->kernel.textures[0].write, 1u);
+        CHECK_EQ(ckImg->kernel.textures[1].kind, kTexImage);
+        CHECK_EQ(ckImg->kernel.textures[1].element, kElemInt);
+        CHECK(ckImg->listing.find("atomic.b.") != std::string::npos);
+        CHECK(ckImg->listing.find("fence.") != std::string::npos);
+    }
+
+    // 2. Non-relaxed memory_order (acquire/release/acq_rel/seq_cst) + FP32 CAS atomics (global + local).
+    std::string fatomLl = std::string(hdr) +
+        "@tg_f = internal addrspace(3) global [4 x float] undef, align 4\n"
+        "declare i32 @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i1)\n"
+        "declare i32 @air.atomic.global.load.u.i32(ptr addrspace(1), i32, i32, i1)\n"
+        "declare void @air.atomic.global.store.u.i32(ptr addrspace(1), i32, i32, i32, i1)\n"
+        "declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)\n"
+        "declare float @air.atomic.global.sub.f32(ptr addrspace(1), float, i32, i32, i1)\n"
+        "declare float @air.atomic.global.min.f32(ptr addrspace(1), float, i32, i32, i1)\n"
+        "declare float @air.atomic.global.max.f32(ptr addrspace(1), float, i32, i32, i1)\n"
+        "declare float @air.atomic.global.xchg.f32(ptr addrspace(1), float, i32, i32, i1)\n"
+        "declare float @air.atomic.local.add.f32(ptr addrspace(3), float, i32, i32, i1)\n"
+        "define void @gpu55_g23_bar_fp32_cs(ptr addrspace(1) %ibuf, ptr addrspace(1) %fbuf, i32 %tid) local_unnamed_addr {\n"
+        "  %v0 = call i32 @air.atomic.global.load.u.i32(ptr addrspace(1) %ibuf, i32 2, i32 2, i1 true)\n"
+        "  %v1 = call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %ibuf, i32 %v0, i32 4, i32 2, i1 true)\n"
+        "  call void @air.atomic.global.store.u.i32(ptr addrspace(1) %ibuf, i32 %v1, i32 3, i32 2, i1 true)\n"
+        "  %f0 = uitofp i32 %tid to float\n"
+        "  %a0 = call float @air.atomic.global.add.f32(ptr addrspace(1) %fbuf, float %f0, i32 5, i32 2, i1 true)\n"
+        "  %a1 = call float @air.atomic.global.sub.f32(ptr addrspace(1) %fbuf, float %a0, i32 0, i32 2, i1 true)\n"
+        "  %a2 = call float @air.atomic.global.min.f32(ptr addrspace(1) %fbuf, float %a1, i32 2, i32 2, i1 true)\n"
+        "  %a3 = call float @air.atomic.global.max.f32(ptr addrspace(1) %fbuf, float %a2, i32 3, i32 2, i1 true)\n"
+        "  %a4 = call float @air.atomic.global.xchg.f32(ptr addrspace(1) %fbuf, float %a3, i32 4, i32 2, i1 true)\n"
+        "  %lp = getelementptr inbounds [4 x float], ptr addrspace(3) @tg_f, i64 0, i64 0\n"
+        "  %a5 = call float @air.atomic.local.add.f32(ptr addrspace(3) %lp, float %a4, i32 4, i32 1, i1 true)\n"
+        "  store float %a5, ptr addrspace(1) %fbuf, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 0, i32 0}\n"
+        "!2 = !{ptr @gpu55_g23_bar_fp32_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7}\n"
+        "!5 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"ibuf\"}\n"
+        "!6 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"fbuf\"}\n"
+        "!7 = !{i32 2, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+
+    std::vector<uint8_t> bcFatom = assembleTestIR("gpu55_g23_bar_fp32_cs", fatomLl.c_str());
+    CHECK(!bcFatom.empty());
+    why.clear();
+    auto ckFatom = compileAir(bcFatom.data(), bcFatom.size(), &why);
+    if (ckFatom == nullptr) std::printf("       gpu55_g23_bar_fp32_cs failed: %s\n", why.c_str());
+    CHECK(ckFatom != nullptr);
+    if (ckFatom != nullptr) {
+        CHECK(ckFatom->listing.find("fence.") != std::string::npos);
+        CHECK(ckFatom->listing.find("cmpxchg") != std::string::npos);
+        CHECK(ckFatom->listing.find("add.f") != std::string::npos);
+        CHECK(ckFatom->listing.find("min.f") != std::string::npos);
+        CHECK(ckFatom->listing.find("max.f") != std::string::npos);
+    }
+}
+
+namespace hakios::metal { std::vector<uint32_t> cApiStreamForTesting(hakios_metal_cb*); }
+
+// (GPU-55 Stage 2a / G2.4) Compute dynamic threadgroup memory index > 0:
+// 1. Multi-index kernel ([[threadgroup(0..2)]] + static TG array) compiles with threadgroupBasesUbo != 0
+//    and dispatches cleanly via compute::encode & C API hakios_metal_cb_set_threadgroup_length_at.
+// 2. Index-0-only kernel keeps threadgroupBasesUbo == 0.
+// 3. Total static + dynamic > 32768 B is cleanly refused.
+TEST(gpu55_g24_multi_threadgroup_memory) {
+    if (!hasCompiler()) return;
+    static const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64\"\n"
+        "target triple = \"air64-apple-ios16.5.0\"\n";
+
+    std::string multiTgLl = std::string(hdr) +
+        "@static_tg = internal addrspace(3) global [4 x i32] undef, align 4\n"
+        "declare void @air.wg.barrier(i32, i32)\n"
+        "define void @gpu55_g24_multi_tg_cs(ptr addrspace(1) %out, ptr addrspace(3) %tg0, ptr addrspace(3) %tg1, ptr addrspace(3) %tg2, i32 %lid) local_unnamed_addr {\n"
+        "  %lid64 = zext i32 %lid to i64\n"
+        "  %sp = getelementptr inbounds [4 x i32], ptr addrspace(3) @static_tg, i64 0, i64 0\n"
+        "  store i32 10, ptr addrspace(3) %sp, align 4\n"
+        "  %p0 = getelementptr inbounds i32, ptr addrspace(3) %tg0, i64 %lid64\n"
+        "  %p1 = getelementptr inbounds i32, ptr addrspace(3) %tg1, i64 %lid64\n"
+        "  %p2 = getelementptr inbounds i32, ptr addrspace(3) %tg2, i64 %lid64\n"
+        "  store i32 %lid, ptr addrspace(3) %p0, align 4\n"
+        "  %v1 = add i32 %lid, 100\n"
+        "  store i32 %v1, ptr addrspace(3) %p1, align 4\n"
+        "  %v2 = add i32 %lid, 200\n"
+        "  store i32 %v2, ptr addrspace(3) %p2, align 4\n"
+        "  call void @air.wg.barrier(i32 2, i32 1)\n"
+        "  %r0 = load i32, ptr addrspace(3) %p0, align 4\n"
+        "  %r1 = load i32, ptr addrspace(3) %p1, align 4\n"
+        "  %r2 = load i32, ptr addrspace(3) %p2, align 4\n"
+        "  %rs = load i32, ptr addrspace(3) %sp, align 4\n"
+        "  %s0 = add i32 %r0, %r1\n"
+        "  %s1 = add i32 %s0, %r2\n"
+        "  %s2 = add i32 %s1, %rs\n"
+        "  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %lid64\n"
+        "  store i32 %s2, ptr addrspace(1) %dst, align 4\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 0, i32 0}\n"
+        "!2 = !{ptr @gpu55_g24_multi_tg_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7, !8, !9}\n"
+        "!5 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"out\"}\n"
+        "!6 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 3, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tg0\"}\n"
+        "!7 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read_write\", !\"air.address_space\", i32 3, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tg1\"}\n"
+        "!8 = !{i32 3, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read_write\", !\"air.address_space\", i32 3, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tg2\"}\n"
+        "!9 = !{i32 4, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"lid\"}\n";
+
+    std::vector<uint8_t> bcMulti = assembleTestIR("gpu55_g24_multi_tg_cs", multiTgLl.c_str());
+    CHECK(!bcMulti.empty());
+    std::string why;
+    auto ck = compileAir(bcMulti.data(), bcMulti.size(), &why);
+    if (ck == nullptr) std::printf("       gpu55_g24_multi_tg_cs failed: %s\n", why.c_str());
+    CHECK(ck != nullptr);
+    if (ck == nullptr) return;
+    CHECK(ck->hasThreadgroupArg);
+    CHECK_EQ(ck->numThreadgroupArgs, 3u);
+    CHECK_EQ(ck->threadgroupArgBase, 16u);   // [4 x i32] = 16 B static, 16-aligned
+    CHECK(ck->kernel.threadgroupBasesUbo != 0u);
+
+    // Index-0-only kernel keeps threadgroupBasesUbo == 0.
+    std::vector<uint8_t> bcTg0 = bitcodeOf("tg_arg");
+    CHECK(!bcTg0.empty());
+    auto ck0 = compileAir(bcTg0.data(), bcTg0.size(), &why);
+    CHECK(ck0 != nullptr);
+    if (ck0 != nullptr) {
+        CHECK(ck0->hasThreadgroupArg);
+        CHECK_EQ(ck0->numThreadgroupArgs, 1u);
+        CHECK_EQ(ck0->kernel.threadgroupBasesUbo, 0u);
+    }
+
+    // Dispatch multi-index TG kernel through C API with non-16-aligned lengths [100, 200, 64]:
+    // static=16 -> base0=16 (end 116 -> align16 128) -> base1=128 (end 328 -> align16 336) -> base2=336 (end 400).
+    hakios_metal_device* dev = hakios_metal_open_fake();
+    CHECK(dev != nullptr);
+    hakios_metal_queue* q = hakios_metal_queue_new(dev);
+    hakios_metal_buffer* outBuf = hakios_metal_buffer_new(dev, 4096);
+    hakios_metal_kernel* hk = hakios_metal_kernel_compile_bitcode(bcMulti.data(), bcMulti.size());
+    CHECK(q != nullptr && outBuf != nullptr && hk != nullptr);
+    if (q != nullptr && outBuf != nullptr && hk != nullptr) {
+        hakios_metal_cb* cb = hakios_metal_cb_new(q);
+        hakios_metal_cb_set_threadgroup_length_at(cb, 100, 0);
+        hakios_metal_cb_set_threadgroup_length_at(cb, 200, 1);
+        hakios_metal_cb_set_threadgroup_length_at(cb, 64, 2);
+        const unsigned groups[3] = {1, 1, 1}, threads[3] = {16, 1, 1};
+        const uint64_t off0 = 0;
+        CHECK_EQ(hakios_metal_cb_dispatch2(cb, hk, groups, threads, &outBuf, &off0, 1, nullptr, 0, nullptr, 0), 0);
+        // Verify stream carries the exact 16-byte-aligned bases (128, 336) in ST6_CONSTANTS or UBO table
+        std::vector<uint32_t> stream = hakios::metal::cApiStreamForTesting(cb);
+        bool sawBases = false;
+        for (size_t i = 0; i + 1 < stream.size(); i++) {
+            if (stream[i] == 128u && stream[i + 1] == 336u) sawBases = true;
+        }
+        CHECK(sawBases);
+        hakios_metal_cb_commit(cb, nullptr, nullptr);
+        hakios_metal_cb_wait(cb);
+        CHECK_EQ(hakios_metal_cb_status(cb), HAKIOS_METAL_COMPLETED);
+        hakios_metal_cb_free(cb);
+
+        // Over-limit (> 32768 B total) must be refused cleanly.
+        hakios_metal_cb* cbBig = hakios_metal_cb_new(q);
+        hakios_metal_cb_set_threadgroup_length_at(cbBig, 16384, 0);
+        hakios_metal_cb_set_threadgroup_length_at(cbBig, 16384, 1);
+        hakios_metal_cb_set_threadgroup_length_at(cbBig, 1024, 2);
+        CHECK(hakios_metal_cb_dispatch2(cbBig, hk, groups, threads, &outBuf, &off0, 1, nullptr, 0, nullptr, 0) != 0);
+        hakios_metal_cb_free(cbBig);
+    }
+    if (hk != nullptr) hakios_metal_kernel_free(hk);
+    if (outBuf != nullptr) hakios_metal_buffer_free(outBuf);
+    if (q != nullptr) hakios_metal_queue_free(q);
+    if (dev != nullptr) hakios_metal_close(dev);
+}
+
+// (GPU-55 Stage 2a / G1.6) MTLBinaryArchive serialization, corruption rejection, reload, and cache-hit seeding.
+TEST(gpu55_g16_binary_archive_roundtrip) {
+    if (!hasCompiler()) return;
+    BinaryArchive::clearGlobalCache();
+    std::vector<uint8_t> kbc = bitcodeOf("fill_id");
+    std::vector<uint8_t> vbc = bitcodeOf("tri_color_vs");
+    std::vector<uint8_t> fbc = bitcodeOf("tri_color_fs");
+    CHECK(!kbc.empty() && !vbc.empty() && !fbc.empty());
+    if (kbc.empty() || vbc.empty() || fbc.empty()) return;
+
+    hakios_metal_binary_archive* ar = hakios_metal_binary_archive_new();
+    CHECK(ar != nullptr);
+    CHECK_EQ(hakios_metal_binary_archive_add_kernel(ar, kbc.data(), kbc.size(), nullptr, 0, nullptr, 0), 0);
+    CHECK_EQ(hakios_metal_binary_archive_add_render(ar, vbc.data(), vbc.size(), nullptr, 0,
+                                                    fbc.data(), fbc.size(), nullptr, 0, nullptr, 0,
+                                                    unsigned(PixelFormat::kBGRA8Unorm)), 0);
+    static const uint8_t fakeVisAir[16] = {'B', 'C', 0xc0, 0xde, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    hakios_metal_binary_archive_add_function(ar, "my_visible_fn", fakeVisAir, sizeof(fakeVisAir));
+    CHECK_EQ(hakios_metal_binary_archive_count(ar), 4u);   // 1 kernel + 2 render stages + 1 visible function AIR
+
+    void* serData = nullptr;
+    size_t serSize = 0;
+    CHECK_EQ(hakios_metal_binary_archive_serialize(ar, &serData, &serSize), 0);
+    CHECK(serData != nullptr && serSize > 32);
+    hakios_metal_binary_archive_free(ar);
+
+    // Corrupt byte must fail checksum cleanly
+    std::vector<uint8_t> bad(static_cast<uint8_t*>(serData), static_cast<uint8_t*>(serData) + serSize);
+    bad[serSize / 2] ^= 0xffu;
+    CHECK(hakios_metal_binary_archive_from_bytes(bad.data(), bad.size()) == nullptr);
+
+    // Reload valid archive & verify entry count + cache hit with HM_STAGE_MEMO=0
+    hakios_metal_binary_archive* ar2 = hakios_metal_binary_archive_from_bytes(serData, serSize);
+    free(serData);
+    CHECK(ar2 != nullptr);
+    if (ar2 != nullptr) {
+        CHECK_EQ(hakios_metal_binary_archive_count(ar2), 4u);
+        hakios_metal_binary_archive_seed_cache(ar2);
+
+        // Verify compileAir hits the seeded BinaryArchive directly (even with stage memo disabled!)
+        setenv("HM_STAGE_MEMO", "0", 1);
+        double w0 = 0, c0 = 0, w1 = 0, c1 = 0;
+        unsigned h0 = 0, m0 = 0, h1 = 0, m1 = 0;
+        hakios_metal_compile_stats(&w0, &c0, &h0, &m0);
+        std::string why;
+        auto ck = compileAir(kbc.data(), kbc.size(), &why);
+        auto vs = compileStage(vbc.data(), vbc.size(), &why, {}, 0);
+        hakios_metal_compile_stats(&w1, &c1, &h1, &m1);
+        unsetenv("HM_STAGE_MEMO");
+        CHECK(ck != nullptr && vs != nullptr);
+        CHECK_EQ(m1 - m0, 0u);
+        CHECK(h1 - h0 >= 2u);
+        hakios_metal_binary_archive_free(ar2);
+    }
+    BinaryArchive::clearGlobalCache();
 }

@@ -1302,8 +1302,16 @@ hm_prog_blend_cap_on(void)
 }
 - (BOOL)supportsSIMDShuffleAndFill
 {
-	/* air_intrinsics.c refuses air.simd_shuffle_and_fill_* (G2.2 / GPU-55): never claim YES here */
-	return NO;
+	/* (GPU-55 G2.2) SW modulo-window simd_shuffle_and_fill_* & simd_shuffle_rotate_* lowered in air_intrinsics.c */
+	return hm_parity_caps_on() ? YES : [super supportsSIMDShuffleAndFill];
+}
+- (BOOL)supportsDynamicLibraries
+{
+	return YES;
+}
+- (BOOL)supportsRenderDynamicLibraries
+{
+	return YES;
 }
 - (BOOL)supportsQuadShufflesAndBroadcast
 {
@@ -2142,6 +2150,46 @@ hm_collect_linked(NSArray *linkedObjects, NSString *label, hakios_metal_linked *
 	return n;
 }
 
+/* (GPU-55 G1.6) Append exported AIR visible functions from preloaded MTLDynamicLibrary objects into OUT. */
+static unsigned
+hm_collect_preloaded(NSArray *preloadedLibs, hakios_metal_linked *out, unsigned n, unsigned most,
+		     NSMutableArray *namesOut, NSMutableArray *airOut, NSMutableArray *typesOut)
+{
+	for (id dl in preloadedLibs ?: @[]) {
+		if (![dl isKindOfClass:[NamiMetalDynamicLibrary class]]) continue;
+		NSArray *fnames = [(NamiMetalDynamicLibrary *)dl hakiosFunctionNames];
+		NSArray *fairs = [(NamiMetalDynamicLibrary *)dl hakiosFunctionAir];
+		NSArray *ftypes = [(NamiMetalDynamicLibrary *)dl hakiosFunctionTypes];
+		NSUInteger cnt = MIN([fnames count], [fairs count]);
+		for (NSUInteger i = 0; i < cnt && n < most; i++) {
+			NSString *fname = [fnames objectAtIndex:i];
+			NSData *air = [fairs objectAtIndex:i];
+			const char *cname = [fname UTF8String];
+			if (fname == nil || cname == NULL || air == nil || [air length] == 0) continue;
+			if ([namesOut containsObject:fname]) continue;
+			id ftypeObj = i < [ftypes count] ? [ftypes objectAtIndex:i] : @((NSUInteger)MTLFunctionTypeVisible);
+			[namesOut addObject:fname];
+			[airOut addObject:air];
+			[typesOut addObject:ftypeObj];
+			out[n].name = cname;
+			out[n].bitcode = [air bytes];
+			out[n].size = [air length];
+			n++;
+		}
+	}
+	return n;
+}
+
+static void
+hm_seed_binary_archives(NSArray *archives)
+{
+	for (id ar in archives ?: @[]) {
+		if ([ar isKindOfClass:[NamiMetalBinaryArchive class]]) {
+			[(NamiMetalBinaryArchive *)ar hakiosSeedCompilerCache];
+		}
+	}
+}
+
 - (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
 	SEL bitcode = sel_getUid("bitcodeData");
@@ -2163,6 +2211,9 @@ hm_collect_linked(NSArray *linkedObjects, NSString *label, hakios_metal_linked *
 	if (air == nil || [air length] == 0) {
 		return [self hakiosRefuse:error what:"a compute pipeline" why:@"the function has no bitcode"];
 	}
+	if ([descriptor respondsToSelector:@selector(binaryArchives)]) {
+		hm_seed_binary_archives([descriptor binaryArchives]);
+	}
 	hakios_metal_constant constants[128];
 	unsigned count = hm_stage_in(descriptor, constants, hm_function_constants(function, constants, 64), 128);
 	hakios_metal_linked linked[256];
@@ -2171,6 +2222,13 @@ hm_collect_linked(NSArray *linkedObjects, NSString *label, hakios_metal_linked *
 	NSMutableArray *linkedTypes = [NSMutableArray array];
 	id lf = [descriptor respondsToSelector:@selector(linkedFunctions)] ? [descriptor linkedFunctions] : nil;
 	unsigned linkedCount = lf != nil ? hm_collect_linked(@[ lf ], [descriptor label], linked, 256, linkedNames, linkedAir, linkedTypes) : 0;
+	if ([descriptor respondsToSelector:@selector(preloadedLibraries)]) {
+		linkedCount = hm_collect_preloaded([descriptor preloadedLibraries], linked, linkedCount, 256, linkedNames, linkedAir, linkedTypes);
+	}
+	if ([descriptor respondsToSelector:sel_getUid("insertLibraries")]) {
+		NSArray *ins = ((NSArray *(*)(id, SEL))objc_msgSend)(descriptor, sel_getUid("insertLibraries"));
+		linkedCount = hm_collect_preloaded(ins, linked, linkedCount, 256, linkedNames, linkedAir, linkedTypes);
+	}
 
 	kernel = hakios_metal_kernel_compile_bitcode_linked([air bytes], [air length], constants, count, linked, linkedCount);
 	if (kernel != NULL) {
@@ -2397,16 +2455,19 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 			}
 		}
 	}
-	if ([[d vertexPreloadedLibraries] count] != 0 || [[d fragmentPreloadedLibraries] count] != 0) {
-		return @"preloaded dynamic libraries are not served";
+	for (id dl in [d vertexPreloadedLibraries] ?: @[]) {
+		if (![dl isKindOfClass:[NamiMetalDynamicLibrary class]]) {
+			return @"preloaded dynamic library is not from this device";
+		}
+	}
+	for (id dl in [d fragmentPreloadedLibraries] ?: @[]) {
+		if (![dl isKindOfClass:[NamiMetalDynamicLibrary class]]) {
+			return @"preloaded dynamic library is not from this device";
+		}
 	}
 	if ([d supportIndirectCommandBuffers]) {
 		HM_ONCE("a render pipeline was asked to support indirect command buffers; the flag is kept by Metal's base class, and the "
 			"encoder refuses -executeCommandsInBuffer: by name\n");
-	}
-	if ([[d binaryArchives] count] != 0) {
-		HM_ONCE("a render pipeline descriptor carries %lu binary archives; none is consulted, the AIR is compiled here\n",
-			(unsigned long)[[d binaryArchives] count]);
 	}
 	return nil;
 }
@@ -2469,8 +2530,11 @@ static unsigned
 hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linked *out, unsigned most,
 	     NSMutableArray *namesOut, NSMutableArray *airOut, NSMutableArray *typesOut)
 {
-	return hm_collect_linked(@[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ],
-				 label, out, most, namesOut, airOut, typesOut);
+	unsigned n = hm_collect_linked(@[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ],
+				       label, out, most, namesOut, airOut, typesOut);
+	n = hm_collect_preloaded([d vertexPreloadedLibraries], out, n, most, namesOut, airOut, typesOut);
+	n = hm_collect_preloaded([d fragmentPreloadedLibraries], out, n, most, namesOut, airOut, typesOut);
+	return n;
 }
 
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
@@ -2504,6 +2568,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 
 	hm_compile_snap(hmCa);   /* (redfin hm-cache) */
 	hm_ca_pick_of[0][0] = hm_ca_pick_of[1][0] = '\0';   /* (redfin hmvar) */
+	if ([descriptor respondsToSelector:@selector(binaryArchives)]) {
+		hm_seed_binary_archives([descriptor binaryArchives]);
+	}
 	vsAir = hm_bitcode_for(vs, [descriptor label], YES);
 	fsAir = fs != nil ? hm_bitcode_for(fs, [descriptor label], NO) : nil;   /* nil: the built-in fragment function */
 	if (vsAir == nil || [vsAir length] == 0 || (fs != nil && (fsAir == nil || [fsAir length] == 0))) {
@@ -3906,6 +3973,229 @@ hm_refuse_sampler(NSString *why)
 		return nil;
 	}
 	return [[NamiMetalEvent alloc] initWithDevice:(id<MTLDevice>)self machPort:machPort];
+}
+
+/* --- (GPU-55 G1.6) MTLBinaryArchive & MTLDynamicLibrary --- */
+
+- (id)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error
+{
+	NSURL *url = descriptor != nil ? [descriptor url] : nil;
+	return [[NamiMetalBinaryArchive alloc] initWithHakiosDevice:self url:url error:error];
+}
+
+- (BOOL)hakiosAddComputeDescriptor:(MTLComputePipelineDescriptor *)descriptor
+			 toArchive:(hakios_metal_binary_archive *)archive error:(NSError **)error
+{
+	id function = [descriptor computeFunction];
+	SEL bitcode = sel_getUid("bitcodeData");
+	if (function == nil || ![function respondsToSelector:bitcode]) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: @"compute descriptor has no readable AIR function" }];
+		}
+		return NO;
+	}
+	NSData *air = hm_bitcode_for(function, [descriptor label], NO);
+	if (air == nil || [air length] == 0) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: @"compute function has empty bitcode" }];
+		}
+		return NO;
+	}
+	hakios_metal_constant constants[128];
+	unsigned count = hm_stage_in(descriptor, constants, hm_function_constants(function, constants, 64), 128);
+	hakios_metal_linked linked[256];
+	NSMutableArray *linkedNames = [NSMutableArray array];
+	NSMutableArray *linkedAir = [NSMutableArray array];
+	NSMutableArray *linkedTypes = [NSMutableArray array];
+	id lf = [descriptor respondsToSelector:@selector(linkedFunctions)] ? [descriptor linkedFunctions] : nil;
+	unsigned linkedCount = lf != nil ? hm_collect_linked(@[ lf ], [descriptor label], linked, 256, linkedNames, linkedAir, linkedTypes) : 0;
+	if ([descriptor respondsToSelector:@selector(preloadedLibraries)]) {
+		linkedCount = hm_collect_preloaded([descriptor preloadedLibraries], linked, linkedCount, 256, linkedNames, linkedAir, linkedTypes);
+	}
+	if ([descriptor respondsToSelector:sel_getUid("insertLibraries")]) {
+		NSArray *ins = ((NSArray *(*)(id, SEL))objc_msgSend)(descriptor, sel_getUid("insertLibraries"));
+		linkedCount = hm_collect_preloaded(ins, linked, linkedCount, 256, linkedNames, linkedAir, linkedTypes);
+	}
+	if (hakios_metal_binary_archive_add_kernel(archive, [air bytes], [air length], constants, count, linked, linkedCount) != 0) {
+		if (error != NULL) {
+			const char *why = hakios_metal_error();
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: why != NULL && why[0] != '\0' ? [NSString stringWithUTF8String:why]
+														      : @"compute pipeline compilation failed" }];
+		}
+		return NO;
+	}
+	return YES;
+}
+
+- (BOOL)hakiosAddRenderDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+			toArchive:(hakios_metal_binary_archive *)archive error:(NSError **)error
+{
+	NSString *whyStr = [self hakiosRenderPipelineWhy:descriptor];
+	if (whyStr != nil) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: whyStr }];
+		}
+		return NO;
+	}
+	id vs = [descriptor vertexFunction];
+	id fs = [descriptor fragmentFunction];
+	SEL bitcode = sel_getUid("bitcodeData");
+	if (vs == nil || ![vs respondsToSelector:bitcode] || (fs != nil && ![fs respondsToSelector:bitcode])) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: @"render descriptor functions have no readable AIR" }];
+		}
+		return NO;
+	}
+	NSData *vsAir = hm_bitcode_for(vs, [descriptor label], YES);
+	NSData *fsAir = fs != nil ? hm_bitcode_for(fs, [descriptor label], NO) : nil;
+	if (vsAir == nil || [vsAir length] == 0 || (fs != nil && (fsAir == nil || [fsAir length] == 0))) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: @"render function has empty bitcode" }];
+		}
+		return NO;
+	}
+	hakios_metal_constant vsConstants[64], fsConstants[64];
+	unsigned vsCount = hm_function_constants(vs, vsConstants, 64);
+	unsigned fsCount = fs != nil ? hm_function_constants(fs, fsConstants, 64) : 0;
+	hakios_metal_linked linked[256];
+	NSMutableArray *linkedNames = [NSMutableArray array];
+	NSMutableArray *linkedAir = [NSMutableArray array];
+	NSMutableArray *linkedTypes = [NSMutableArray array];
+	unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 256, linkedNames, linkedAir, linkedTypes);
+	unsigned fmt = hm_ca_b3a8_on() ? (unsigned)[[[descriptor colorAttachments] objectAtIndexedSubscript:0] pixelFormat]
+				       : (unsigned)hm_xr10_format([[[descriptor colorAttachments] objectAtIndexedSubscript:0] pixelFormat]);
+	if (hakios_metal_binary_archive_add_render(archive, [vsAir bytes], [vsAir length], vsConstants, vsCount,
+						   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0,
+						   fsConstants, fsCount, linked, linkedCount, fmt) != 0) {
+		if (error != NULL) {
+			const char *why = hakios_metal_error();
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: why != NULL && why[0] != '\0' ? [NSString stringWithUTF8String:why]
+														      : @"render pipeline compilation failed" }];
+		}
+		return NO;
+	}
+	return YES;
+}
+
+- (BOOL)hakiosAddFunctionDescriptor:(MTLFunctionDescriptor *)descriptor library:(id<MTLLibrary>)library
+			  toArchive:(hakios_metal_binary_archive *)archive error:(NSError **)error
+{
+	id<MTLFunction> fn = nil;
+	if ([library respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) {
+		fn = [library newFunctionWithDescriptor:descriptor error:error];
+	} else {
+		NSString *fname = [descriptor name];
+		if ([descriptor constantValues] != nil) {
+			fn = [library newFunctionWithName:fname constantValues:[descriptor constantValues] error:error];
+		} else if (fname != nil) {
+			fn = [library newFunctionWithName:fname];
+		}
+	}
+	if (fn == nil) {
+		if (error != NULL && *error == nil) {
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorUnexpectedElement
+						 userInfo:@{ NSLocalizedDescriptionKey: @"function not found in library" }];
+		}
+		return NO;
+	}
+	SEL bitcode = sel_getUid("bitcodeData");
+	NSData *air = [fn respondsToSelector:bitcode] ? hm_bitcode_for(fn, [descriptor name], NO) : nil;
+	NSString *storeName = [descriptor specializedName] ?: [fn name];
+	if (air == nil || [air length] == 0 || storeName == nil) {
+		[fn release];
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+						 userInfo:@{ NSLocalizedDescriptionKey: @"function has no readable AIR bitcode" }];
+		}
+		return NO;
+	}
+	hakios_metal_binary_archive_add_function(archive, [storeName UTF8String], [air bytes], [air length]);
+	[fn release];
+	return YES;
+}
+
+- (id)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error
+{
+	if (library == nil) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+						 userInfo:@{ NSLocalizedDescriptionKey: @"nil library passed to newDynamicLibrary:error:" }];
+		}
+		return nil;
+	}
+	NSString *installName = nil;
+	if ([library respondsToSelector:@selector(installName)]) {
+		installName = [library installName];
+	}
+	if ([installName length] == 0) installName = [library label];
+	if ([installName length] == 0) installName = @"@rpath/libnami_dynamic.metallib";
+
+	NSMutableArray *names = [NSMutableArray array];
+	NSMutableArray *airs = [NSMutableArray array];
+	NSMutableArray *types = [NSMutableArray array];
+	SEL bitcode = sel_getUid("bitcodeData");
+	for (NSString *fname in [library functionNames] ?: @[]) {
+		id<MTLFunction> fn = [library newFunctionWithName:fname];
+		if (fn == nil) continue;
+		NSData *air = [fn respondsToSelector:bitcode] ? hm_bitcode_for(fn, fname, NO) : nil;
+		if (air != nil && [air length] != 0) {
+			[names addObject:fname];
+			[airs addObject:air];
+			[types addObject:@((NSUInteger)[fn functionType])];
+		}
+		[fn release];
+	}
+	return [[NamiMetalDynamicLibrary alloc] initWithHakiosDevice:self installName:installName names:names air:airs types:types];
+}
+
+- (id)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error
+{
+	if (url == nil || ![url isFileURL]) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+						 userInfo:@{ NSLocalizedDescriptionKey: @"dynamic library URL must be a file URL" }];
+		}
+		return nil;
+	}
+	NSError *readErr = nil;
+	NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readErr];
+	if (data == nil) {
+		if (error != NULL) {
+			*error = readErr ?: [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+							    userInfo:@{ NSLocalizedDescriptionKey: @"failed to read dynamic library URL" }];
+		}
+		return nil;
+	}
+	if ([data length] >= 4 && memcmp([data bytes], "NMDL", 4) == 0) {
+		return [[NamiMetalDynamicLibrary alloc] initWithHakiosDevice:self serializedData:data error:error];
+	}
+	if ([data length] >= 4 && memcmp([data bytes], "MTLB", 4) == 0) {
+		id<MTLLibrary> lib = [(id<MTLDevice>)self newLibraryWithURL:url error:error];
+		if (lib == nil) return nil;
+		id dl = [self newDynamicLibrary:lib error:error];
+		[lib release];
+		return dl;
+	}
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+					 userInfo:@{ NSLocalizedDescriptionKey: @"unrecognized dynamic library file format" }];
+	}
+	return nil;
+}
+
+/* --- (GPU-55 G1.9) MTLResidencySet --- */
+
+- (id)newResidencySetWithDescriptor:(id)desc error:(NSError **)error
+{
+	(void)error;
+	return [[NamiMetalResidencySet alloc] initWithHakiosDevice:self descriptor:desc];
 }
 
 @end

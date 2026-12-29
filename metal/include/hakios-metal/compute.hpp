@@ -61,6 +61,11 @@ struct Bindings {
     // a dispatch's threadgroup memory in bytes when more than the kernel's own (Kernel::sharedSize): the encoder's
     // setThreadgroupMemoryLength: past the static arrays (CompiledKernel::threadgroupArgBase); 0 is the kernel's own
     uint32_t sharedBytes = 0;
+    // (GPU-55 G2.4) Per-index byte base offsets for [[threadgroup(0..7)]] when a kernel declares index > 0.
+    // Words threadgroupBases[1..7] populate Kernel::threadgroupBasesUbo (word i-1 = base of [[threadgroup(i)]]).
+    static constexpr uint32_t kMaxThreadgroupArgs = 8;
+    uint32_t threadgroupBases[kMaxThreadgroupArgs] = {};
+    uint8_t hasThreadgroupBases = 0;
     // texture slots holding the queue's null texture because the application bound nothing there (a draw's own doing,
     // CommandBuffer::draw): sampled as the null slot is, in whatever dimension and class the shader declares
     uint32_t nullMask = 0;
@@ -94,9 +99,11 @@ constexpr uint32_t kTableTimestampsAt = 5632;   // the two timestamp words the c
 // and CP_LOAD_STATE6 reads from 16): two vec4s, one under the kernel's own count slot, one under the driver params,
 // each with the word its fourth lane would otherwise overwrite
 constexpr uint32_t kTableIndirectAt = 5648;
+constexpr uint32_t kTableTgBasesAt = 5680;      // (GPU-55 G2.4) 32 B (2 vec4s, 16-aligned) for unpushed threadgroupBasesUbo
 static_assert(kTableTexConstAt % 64 == 0 && kTableTexSampAt % 16 == 0 && kTableBorderColorAt % 128 == 0, "the tables' alignments");
 static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConstAt + kMaxTextureSlots * 64 <= kTableTexSampAt &&
-              kTableTexSampAt + kMaxTextureSlots * 16 <= kTableHoleAt && kTableIndirectAt + 32 <= kTableBorderColorAt &&
+              kTableTexSampAt + kMaxTextureSlots * 16 <= kTableHoleAt && kTableIndirectAt + 32 <= kTableTgBasesAt &&
+              kTableTgBasesAt % 16 == 0 && kTableTgBasesAt + 32 <= kTableBorderColorAt &&
               kTableBorderColorAt + 3 * 128 <= kTableBytes &&
               kTableHoleAt + 64 <= kTableTimestampsAt && kTableTimestampsAt + 16 <= kTableIndirectAt && kTableIndirectAt % 16 == 0 &&
               kTableIndirectAt + 32 <= kTableBytes, "the table's parts fit");

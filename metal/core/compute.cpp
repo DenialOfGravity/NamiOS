@@ -246,6 +246,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     // starting on a vec4 -- the ldc would otherwise read a descriptor nobody wrote
     uint32_t ubos[kMaxHwUbos * 2];
     uint32_t numUboWords = 0;
+    int32_t tgBasesUboSlot = -1;
     if (k.numUbos > kMaxHwUbos) {
         return refuse(why, std::string(k.name) + " indexes " + n(k.numUbos) + " constant buffers: Adreno's UBO descriptor table holds " + n(kMaxHwUbos));
     }
@@ -256,6 +257,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             uboDescriptor(program + k.constantDataOffset, (k.constantDataSize + 15) / 16, d);
             ubos[numUboWords++] = d[0];
             ubos[numUboWords++] = d[1];
+            continue;
+        }
+        if (k.threadgroupBasesUbo != 0 && u == k.threadgroupBasesUbo - 1) {
+            // (GPU-55 G2.4) Patched with table + tgBasesOff once table is allocated below.
+            tgBasesUboSlot = int32_t(u);
+            ubos[numUboWords++] = 0;
+            ubos[numUboWords++] = 0;
             continue;
         }
         auto zeroUnboundOn = []() -> bool {
@@ -500,6 +508,18 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             ranges[numRanges++] = std::move(g);
             continue;
         }
+        if (k.threadgroupBasesUbo != 0 && r.block == k.threadgroupBasesUbo - 1) {
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, std::string(k.name) + ": its threadgroup bases range runs past its constlen");
+            }
+            Range g{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+            for (uint32_t d = 0; d < r.sizeDwords; d++) {
+                const uint32_t widx = r.startDword + d;
+                if (widx + 1 < Bindings::kMaxThreadgroupArgs) g.words[d] = bindings.threadgroupBases[widx + 1];
+            }
+            ranges[numRanges++] = std::move(g);
+            continue;
+        }
         const uint32_t bufIdx = (k.uboMapped && r.block < kMaxHwUbos) ? k.uboMap[r.block] : r.block;
 #ifdef __APPLE__
         static const bool zeroUnbound = [] { const char* e = getenv("HM_ZERO_UNBOUND"); return e == nullptr || e[0] == 0 || atoi(e) != 0; }();
@@ -546,6 +566,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     uint32_t borderOff = kTableBorderColorAt;
     uint32_t tsOff = kTableTimestampsAt;
     uint32_t indOff = kTableIndirectAt;
+    uint32_t tgBasesOff = kTableTgBasesAt;
     if (o.taker != nullptr) {
         uint32_t cur = 0;
         auto takePart = [&](uint32_t sz, uint32_t align) -> uint32_t {
@@ -563,11 +584,21 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         if (iboHoleMask != 0) holeOff = takePart(64u, 64u);
         if (o.tail) tsOff = takePart(64u, 16u);
         if (indirect != 0) indOff = takePart(32u, 16u);
+        if (tgBasesUboSlot >= 0) tgBasesOff = takePart(32u, 16u);
         if (cur != 0) {
             if (!o.taker->take(o.taker->ctx, cur, &table, &tableCpu, why)) {
                 return false;
             }
         }
+    }
+    if (tgBasesUboSlot >= 0) {
+        uint32_t tgWords[8] = {};
+        for (uint32_t i = 1; i < Bindings::kMaxThreadgroupArgs; i++) tgWords[i - 1] = bindings.threadgroupBases[i];
+        memcpy(tableCpu + tgBasesOff, tgWords, sizeof(tgWords));
+        uint32_t d[2];
+        uboDescriptor(table + tgBasesOff, 2, d);
+        ubos[uint32_t(tgBasesUboSlot) * 2] = d[0];
+        ubos[uint32_t(tgBasesUboSlot) * 2 + 1] = d[1];
     }
     if (iboHoleMask != 0) {
         memset(tableCpu + holeOff, 0, 64);

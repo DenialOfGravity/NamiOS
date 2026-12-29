@@ -28,16 +28,13 @@
 
 /* the dot-separated parts of an air.* name, after "air." */
 #define AIR_MAX_PARTS 8
-/* 48 and not 32: air.normalize_function_constant_predicate's first part is 37
- * characters, and at 32 split_name refused the whole name rather than the
- * operation -- "a name this cannot take apart", which reads like a malformed
- * module and was a buffer. It is the longest part in Apple's own vocabulary
- * list (section 3.2); the longest multi-part name there,
- * air.next_intersection_query.instancing.triangle_data, has no part over 14.
+/* 80 (was 48): Metal 3.1+ texture atomic names such as
+ * air.atomic_compare_exchange_weak_explicit_texture_2d_array (54 chars) and
+ * air.atomic_compare_exchange_weak_explicit_texture_buffer_1d (55 chars) exceed 48.
  */
 struct air_name {
    unsigned num;
-   char part[AIR_MAX_PARTS][48];
+   char part[AIR_MAX_PARTS][80];
 };
 
 static bool
@@ -737,44 +734,38 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
    } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
-              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum")) {
-      /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
-       * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
-       * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
-       * scalars on the way (nir_lower_subgroups with lower_to_scalar). The
-       * prefix scan is nir_exclusive_scan, which the same ir3 function emits
-       * from the same `scan` instruction's third destination.
-       *
-       * FOUR OF APPLE'S SEVENTEEN, and the four are the ones with a customer.
-       * This used to read "only the sum, because only the sum occurs", which
-       * was true of the corpus and never checked against the image: of the
-       * image's 10 242 modules, 9 call air.simd_sum, 4 air.simd_max, 3
-       * air.simd_min and 2 air.simd_prefix_exclusive_sum, and the last three
-       * names were the FIRST wall of 4 of them (Portrait.framework and
-       * MPSImage). The thirteen still missing -- product, and, or, xor, ballot,
-       * the inclusive scans, the prefix products -- are called by nothing in
-       * either, so each would still be code with no case behind it.
-       *
-       * What no amount of this can be checked against: a float reduction has no
-       * defined order in Metal or in NIR, so a sum over the group is not a
-       * number any reference can predict bit-exactly, on the phone or
-       * anywhere. Min and max are better off -- they are order-independent for
-       * every input that is not a NaN -- and the prefix sum is worse, because
-       * it is an order written into the operation's name over a group whose
-       * width is the hardware's.
-       */
+              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum") ||
+              !strcmp(op, "simd_and") || !strcmp(op, "simd_or") ||
+              !strcmp(op, "simd_xor") || !strcmp(op, "simd_product") ||
+              !strcmp(op, "quad_sum") || !strcmp(op, "quad_min") ||
+              !strcmp(op, "quad_max") || !strcmp(op, "quad_and") ||
+              !strcmp(op, "quad_or") || !strcmp(op, "quad_xor")) {
+      const bool is_quad = !strncmp(op, "quad_", 5);
+      const char *kind = op + 5;
       nir_op rop = is_float ? nir_op_fadd : nir_op_iadd;
-      if (!strcmp(op, "simd_min"))
+      if (!strcmp(kind, "min"))
          rop = is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
-      else if (!strcmp(op, "simd_max"))
+      else if (!strcmp(kind, "max"))
          rop = is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
-      air_note(c, "air.%s is taken over the SIMD group this implementation has, which "
-                  "is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
-                  "hardware, so the result is a reduction over more lanes than the "
-                  "shader was compiled for", op);
-      r = !strcmp(op, "simd_prefix_exclusive_sum")
-             ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
-             : nir_reduce(&c->b, a[0], .reduction_op = rop);
+      else if (!strcmp(kind, "and"))
+         rop = nir_op_iand;
+      else if (!strcmp(kind, "or"))
+         rop = nir_op_ior;
+      else if (!strcmp(kind, "xor"))
+         rop = nir_op_ixor;
+      else if (!strcmp(kind, "product"))
+         rop = is_float ? nir_op_fmul : nir_op_imul;
+      if (!is_quad)
+         air_note(c, "air.%s is taken over the SIMD group this implementation has, which "
+                     "is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
+                     "hardware, so the result is a reduction over more lanes than the "
+                     "shader was compiled for", op);
+      if (!strcmp(op, "simd_prefix_exclusive_sum"))
+         r = nir_exclusive_scan(&c->b, a[0], .reduction_op = rop);
+      else if (is_quad)
+         r = nir_reduce(&c->b, a[0], .reduction_op = rop, .cluster_size = 4);
+      else
+         r = nir_reduce(&c->b, a[0], .reduction_op = rop);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
       /* Metal's compiler stores the predicates that say whether a dependent
        * function constant applies in `__metal_implicit_fc_pred_N` bytes, and
@@ -991,6 +982,117 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
 /* -- atomics ------------------------------------------------------------ */
 
 static bool
+atomic_order_valid(uint64_t order)
+{
+   /* Metal/C++11 memory_order: 0=relaxed, 1=consume, 2=acquire, 3=release, 4=acq_rel, 5=seq_cst */
+   return order <= 5;
+}
+
+static bool
+atomic_order_has_release(uint64_t order)
+{
+   return order == 3 || order == 4 || order == 5;
+}
+
+static bool
+atomic_order_has_acquire(uint64_t order)
+{
+   return order == 1 || order == 2 || order == 4 || order == 5;
+}
+
+static void
+emit_atomic_barrier(struct air_ctx *c, uint64_t order, bool before,
+                    nir_variable_mode modes, mesa_scope scope)
+{
+   if (before) {
+      if (atomic_order_has_release(order)) {
+         nir_barrier(&c->b,
+                     .execution_scope = SCOPE_NONE,
+                     .memory_scope = scope,
+                     .memory_semantics = NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE,
+                     .memory_modes = modes);
+      }
+   } else {
+      if (atomic_order_has_acquire(order)) {
+         nir_barrier(&c->b,
+                     .execution_scope = SCOPE_NONE,
+                     .memory_scope = scope,
+                     .memory_semantics = NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE,
+                     .memory_modes = modes);
+      }
+   }
+}
+
+/* (GPU-55 G2.3) Software FP32 atomic CAS loop for atomic<float> add/sub/min/max.
+ * Uses unstructured nir_goto / nir_goto_if blocks + a local variable (matching
+ * air_to_nir.c's CFG model before nir_lower_goto_ifs + nir_lower_vars_to_ssa).
+ * Loop termination compares raw 32-bit patterns (nir_ieq), so NaN values never spin. */
+static nir_def *
+emit_float_atomic_cas(struct air_ctx *c, struct air_ptr p, bool shared,
+                      const char *where, const char *op, nir_def *v)
+{
+   if (v->bit_size != 32) {
+      air_error(c, "intrinsic: floating-point air.atomic.%s.%s of %u bits (only 32-bit float is served)",
+                where, op, v->bit_size);
+      return NULL;
+   }
+   if (!shared && p.class != AIR_PTR_SSBO) {
+      air_error(c, "intrinsic: floating-point air.atomic.%s.%s on a pointer that is not a buffer",
+                where, op);
+      return NULL;
+   }
+   if (strcmp(op, "add") && strcmp(op, "sub") && strcmp(op, "min") && strcmp(op, "max")) {
+      air_error(c, "intrinsic: unsupported floating-point atomic %s", op);
+      return NULL;
+   }
+
+   static const struct air_type u32_ty = { .kind = AIR_TYPE_INT, .bits = 32 };
+   nir_def *off = p.offset ? p.offset : nir_imm_int(&c->b, 0);
+   nir_def *init = air_load_ptr(c, p, &u32_ty, 0);
+   if (!init)
+      return NULL;
+
+   nir_variable *exp_var = nir_local_variable_create(c->b.impl, glsl_uint_type(), "fcas_exp");
+   nir_store_var(&c->b, exp_var, init, 1);
+
+   nir_block *loop_blk = nir_block_create(c->nir);
+   nir_block *done_blk = nir_block_create(c->nir);
+   nir_goto(&c->b, loop_blk);
+
+   exec_list_push_tail(&c->b.impl->body, &loop_blk->cf_node.node);
+   loop_blk->cf_node.parent = &c->b.impl->cf_node;
+   c->b.cursor = nir_after_block(loop_blk);
+
+   nir_def *cur = nir_load_var(&c->b, exp_var);
+   nir_def *next = NULL;
+   if (!strcmp(op, "add"))
+      next = nir_fadd(&c->b, cur, v);
+   else if (!strcmp(op, "sub"))
+      next = nir_fsub(&c->b, cur, v);
+   else if (!strcmp(op, "min"))
+      next = nir_fmin(&c->b, cur, v);
+   else
+      next = nir_fmax(&c->b, cur, v);
+
+   nir_def *old;
+   if (shared) {
+      old = nir_shared_atomic_swap(&c->b, 32, off, cur, next,
+                                   .atomic_op = nir_atomic_op_cmpxchg);
+   } else {
+      old = nir_ssbo_atomic_swap(&c->b, 32, nir_imm_int(&c->b, p.binding), off, cur, next,
+                                 .atomic_op = nir_atomic_op_cmpxchg);
+   }
+   nir_store_var(&c->b, exp_var, old, 1);
+   nir_goto_if(&c->b, done_blk, nir_ieq(&c->b, old, cur), loop_blk);
+
+   exec_list_push_tail(&c->b.impl->body, &done_blk->cf_node.node);
+   done_blk->cf_node.parent = &c->b.impl->cf_node;
+   c->b.cursor = nir_after_block(done_blk);
+
+   return nir_load_var(&c->b, exp_var);
+}
+
+static bool
 atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
 {
    /* air.atomic.{global,local}.<op>[.<sign>].<type>(ptr, value?, order,
@@ -1017,41 +1119,20 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return air_error(c, "intrinsic: air.atomic.%s on %s memory", where,
                        p.class == AIR_PTR_SHARED ? "threadgroup" : "device");
 
+   nir_variable_mode barrier_modes = shared ? nir_var_mem_shared
+                                            : (nir_var_mem_ssbo | nir_var_mem_global);
+   mesa_scope barrier_scope = shared ? SCOPE_WORKGROUP : SCOPE_DEVICE;
    nir_def *off = p.offset ? p.offset : nir_imm_int(&c->b, 0);
 
-   /* Compare-exchange. Its signature, read off the call sites (iOS 27's
-    * VFX, particle_compute_bounding_box_simd: a float atomic min/max as a
-    * weak-CAS retry loop on the word's bits):
-    *
-    *   i32 air.atomic.<global|local>.cmpxchg.weak.i32(
-    *          ptr object, ptr expected, i32 desired,
-    *          i32 success_order, i32 failure_order, i32 scope, i32, i1 volatile)
-    *
-    * (iOS 16.5's had no i32 before the volatile flag; nothing here reads it).
-    * THE RESULT IS THE OBJECT'S OLD VALUE and not a boolean, which is read off
-    * what the callers do with it: they store their guess to `expected` (a
-    * private alloca), call, compare the guess with the result (`icmp ne`), and
-    * re-load `expected` for the next try -- the shape of Metal's
-    * atomic_compare_exchange_weak_explicit, which writes the current value back
-    * to *expected when it fails. So: load *expected, nir_atomic_op_cmpxchg, and
-    * store the old value back through `expected` -- unconditionally, since on
-    * success it is the value already there. A weak exchange may fail
-    * spuriously; this one never does, which is a strong exchange, allowed
-    * wherever a weak one is. Both orders must be relaxed (the corpus passes 0
-    * and 0), for the reason the other atomics below give. Checked by
-    * components/metal/tools/air/atomiccheck.py's CAS kernel (sixteen threads, a retry loop
-    * each, a permutation of the old values they won with).
-    */
    if (!strcmp(op, "cmpxchg")) {
       uint64_t success_order, failure_order;
       if (in->num_operands < 6 || !air_const_uint(in->operands[4], &success_order) ||
           !air_const_uint(in->operands[5], &failure_order))
          return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with memory orders that are "
                              "not constants", where);
-      if (success_order != 0 || failure_order != 0)
-         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with memory orders %u and %u; "
-                             "only relaxed (0) is translated", where,
-                          (unsigned)success_order, (unsigned)failure_order);
+      if (!atomic_order_valid(success_order) || !atomic_order_valid(failure_order))
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with unsupported memory orders %u and %u",
+                          where, (unsigned)success_order, (unsigned)failure_order);
       struct air_val *ev = air_get(c, in->operands[2]);
       if (!ev)
          return false;
@@ -1067,6 +1148,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       if (expected->bit_size != desired->bit_size)
          return air_error(c, "intrinsic: air.atomic.%s.cmpxchg of %u bits expecting %u",
                           where, desired->bit_size, expected->bit_size);
+      emit_atomic_barrier(c, success_order, true, barrier_modes, barrier_scope);
       nir_def *r;
       if (shared) {
          r = nir_shared_atomic_swap(&c->b, desired->bit_size, off, expected, desired,
@@ -1077,54 +1159,66 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       } else {
          return air_error(c, "intrinsic: a compare-exchange on a pointer that is not a buffer");
       }
+      uint64_t post_order = (atomic_order_has_acquire(success_order) ||
+                             atomic_order_has_acquire(failure_order)) ? 2 : 0;
+      emit_atomic_barrier(c, post_order, false, barrier_modes, barrier_scope);
       if (!air_store_ptr(c, ev->ptr, r, 0))
          return false;
       air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
 
-   /* The memory order, which this lowering is right for exactly one value of.
-    * That argument is Metal's memory_order, and every atomic in the corpus
-    * passes 0 -- memory_order_relaxed. A relaxed load or store of an aligned
-    * 32-bit word is a plain load or store, which is what happens below, and a
-    * relaxed read-modify-write needs no barrier either. A stronger order would
-    * need one that is not emitted, so rather than ignore the argument and be
-    * quietly wrong on a shader that asks for more, refuse it by name. Read
-    * through air_const_uint because a zero arrives as CST_CODE_NULL about as
-    * often as as an integer.
-    */
    unsigned iorder = !strcmp(op, "load") ? 2 : 3;
    uint64_t order;
    if (in->num_operands <= iorder ||
        !air_const_uint(in->operands[iorder], &order))
       return air_error(c, "intrinsic: air.atomic.%s.%s with a memory order that is "
                           "not a constant", where, op);
-   if (order != 0)
-      return air_error(c, "intrinsic: air.atomic.%s.%s with memory_order %u; only "
-                          "relaxed (0) is translated, and a stronger one needs a "
-                          "barrier this does not emit", where, op, (unsigned)order);
+   if (!atomic_order_valid(order))
+      return air_error(c, "intrinsic: air.atomic.%s.%s with unsupported memory_order %u",
+                       where, op, (unsigned)order);
 
    if (!strcmp(op, "load")) {
+      if (order == 5)
+         emit_atomic_barrier(c, order, true, barrier_modes, barrier_scope);
       nir_def *r = air_load_ptr(c, p, in->base.type, 0);
       if (!r)
          return false;
+      emit_atomic_barrier(c, order, false, barrier_modes, barrier_scope);
       air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
    if (!strcmp(op, "store")) {
       nir_def *v = air_get_ssa(c, in->operands[2]);
-      return v && air_store_ptr(c, p, v, 0);
+      if (!v)
+         return false;
+      emit_atomic_barrier(c, order, true, barrier_modes, barrier_scope);
+      if (!air_store_ptr(c, p, v, 0))
+         return false;
+      if (order == 5)
+         emit_atomic_barrier(c, order, false, barrier_modes, barrier_scope);
+      return true;
    }
 
-   /* (GPU-50 B40) Refuse floating-point atomic arithmetic cleanly instead of silently
-    * miscompiling atomic<float> add/min/max as integer iadd/imin/imax (CAS-loop FP32
-    * atomics are tracked in GPU-55). Bitwise xchg remains valid on raw 32-bit words. */
-   if (in->operands[2] && air_type_is_float(in->operands[2]->type) && strcmp(op, "xchg") != 0)
-      return air_error(c, "intrinsic: floating-point air.atomic.%s.%s is not supported yet",
-                       where, op);
+   nir_def *v = air_get_ssa(c, in->operands[2]);
+   if (!v)
+      return false;
+
+   /* (GPU-55 G2.3) FP32 atomic<float> add/sub/min/max via CAS loop; bitwise xchg uses HW xchg */
+   if (in->operands[2] && air_type_is_float(in->operands[2]->type) && strcmp(op, "xchg") != 0) {
+      emit_atomic_barrier(c, order, true, barrier_modes, barrier_scope);
+      nir_def *r = emit_float_atomic_cas(c, p, shared, where, op, v);
+      if (!r)
+         return false;
+      emit_atomic_barrier(c, order, false, barrier_modes, barrier_scope);
+      if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
+         air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
 
    nir_atomic_op aop;
    if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+   else if (!strcmp(op, "sub")) { aop = nir_atomic_op_iadd; v = nir_ineg(&c->b, v); }
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
@@ -1133,9 +1227,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    else if (!strcmp(op, "xchg")) aop = nir_atomic_op_xchg;
    else return air_error(c, "intrinsic: atomic %s", op);
 
-   nir_def *v = air_get_ssa(c, in->operands[2]);
-   if (!v)
-      return false;
+   emit_atomic_barrier(c, order, true, barrier_modes, barrier_scope);
    nir_def *r;
    if (shared) {
       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
@@ -1145,6 +1237,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    } else {
       return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
    }
+   emit_atomic_barrier(c, order, false, barrier_modes, barrier_scope);
    if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
       air_set(c, &in->base, air_val_ssa(c, r));
    return true;
@@ -1544,24 +1637,6 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
 
    if (!strcmp(op, "simd_shuffle_up") || !strcmp(op, "simd_shuffle_down") ||
        !strcmp(op, "simd_shuffle_xor")) {
-      /* simd_shuffle_{up,down,xor}(data, delta): the value held by the lane
-       * `lane - delta`, `lane + delta` or `lane ^ delta`. NIR has all three
-       * with the same definition, and in both languages the result is
-       * UNDEFINED when the computed lane is outside the group -- SPIR-V's
-       * OpGroupNonUniformShuffle{Up,Down,Xor} say so and Metal says so -- so
-       * the pair agrees on the defined cases and neither promises anything
-       * about the rest. That is why these three are translated and
-       * air.simd_shuffle_and_fill_* below is not.
-       *
-       * THE WIDTH IS WORSE HERE THAN FOR A VOTE, and the note says so. A
-       * reduction written as a shuffle ladder -- deltas 16, 8, 4, 2, 1 -- puts
-       * the sum of lanes 0..31 in lane 0 whatever the group's width is, because
-       * lane 0 never reads above lane 31; but every OTHER lane of a 64- or
-       * 128-wide group reads across the 32-lane window the shader believes in,
-       * so a shader that uses more than lane 0's answer gets a different number
-       * here than on an Apple GPU. Which of the two it is cannot be decided by
-       * this function: it is a property of the shader.
-       */
       nir_def *delta = air_get_ssa(c, in->operands[2]);
       if (!delta)
          return false;
@@ -1571,83 +1646,108 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
                   "hardware, so a lane whose source is outside Apple's 32-lane window "
                   "reads a real neighbour here where Metal leaves it undefined",
                n->part[0]);
-      nir_def *r = !strcmp(op, "simd_shuffle_up")
-                      ? nir_shuffle_up(&c->b, a0, delta)
-                      : !strcmp(op, "simd_shuffle_down")
-                           ? nir_shuffle_down(&c->b, a0, delta)
-                           : nir_shuffle_xor(&c->b, a0, delta);
+      nir_def *r;
+      if (in->num_operands >= 4) {
+         /* Optional modulo cluster-size window (power-of-two cluster) */
+         nir_def *mod = air_get_ssa(c, in->operands[3]);
+         if (!mod)
+            return false;
+         mod = nir_u2u32(&c->b, mod);
+         nir_def *lane = nir_load_subgroup_invocation(&c->b);
+         nir_def *mask = nir_iadd_imm(&c->b, mod, -1);
+         nir_def *base = nir_iand(&c->b, lane, nir_inot(&c->b, mask));
+         nir_def *local = nir_iand(&c->b, lane, mask);
+         nir_def *idx = !strcmp(op, "simd_shuffle_up") ? nir_isub(&c->b, local, delta)
+                      : !strcmp(op, "simd_shuffle_down") ? nir_iadd(&c->b, local, delta)
+                                                         : nir_ixor(&c->b, local, delta);
+         nir_def *src_lane = nir_ior(&c->b, base, nir_iand(&c->b, idx, mask));
+         r = nir_shuffle(&c->b, a0, src_lane);
+      } else {
+         r = !strcmp(op, "simd_shuffle_up")
+                ? nir_shuffle_up(&c->b, a0, delta)
+                : !strcmp(op, "simd_shuffle_down")
+                     ? nir_shuffle_down(&c->b, a0, delta)
+                     : nir_shuffle_xor(&c->b, a0, delta);
+      }
       air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
 
    if (!strcmp(op, "simd_shuffle_and_fill_down") ||
        !strcmp(op, "simd_shuffle_and_fill_up")) {
-      /* REFUSED BY NAME, and the refusal says where the answer is rather than
-       * that there is none -- which is the difference between a wall and a
-       * shrug, and this one has an address.
-       *
-       * The signature is Apple's: metal_simdgroup on this device declares
-       * `simd_shuffle_and_fill_down(T data, T filling_data, ushort delta,
-       * ushort modulo)` and a two-argument overload that passes
-       * `__metal_get_simdgroup_size()` as the modulo. So `modulo` is a WINDOW
-       * width, and the operation shuffles within a window of that many lanes
-       * and takes `filling_data` where the source lane would leave it. What the
-       * header does not state is which lane of `filling_data` it takes, and the
-       * two readings -- the lane `delta` from the window's start, or the same
-       * lane the shuffle would have had, counted on past the window -- give
-       * different answers for every call.
-       *
-       * And the modulo is not a formality that could be ignored: Apple's own
-       * calls pass a LITERAL. CMISharpnessScore::sharpnessScoreCalculatorFloat
-       * passes 32 twice and 4 once; FRC's modules pass 4, 8 and a runtime
-       * value. A literal 32 is Apple's group width written into the shader, and
-       * on a 64- or 128-lane group a plain shuffle crosses that window instead
-       * of filling at it, which is a wrong value and not an undefined one. A
-       * literal 4 is not the group width at all and would be wrong on an Apple
-       * GPU too if it were read as one.
-       *
-       * WHERE THE ANSWER IS: AGXCompilerCore in this device's own cache lowers
-       * it, and the symbols are not hidden --
-       * `AGCLLVMGen::TargetLowerer::buildShuffleAndFill` (`0x1bbefa8a4`),
-       * `...::buildShuffleAndFillCore` (`0x1bbefaa1c`) and
-       * `...::buildShuffleAndFillIfModuloIsAlpha` (`0x1bbefaf74`). The first
-       * reads one byte at offset 0x10 of the `modulo` operand -- where
-       * `llvm::Value` keeps its SubclassID -- and takes `...Core` for one value
-       * of it and `...IfModuloIsAlpha` for the rest, so a constant modulo has a
-       * path of its own, which is the path every call in this image takes. That
-       * binary also carries the string `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`,
-       * which is why the rotate refusal below is this same wall and not another
-       * one. Reading `...Core` out is what would settle the fill's source lane;
-       * it has not been read, and inventing the formula instead is the thing
-       * this frontend does not do (components/metal/docs/air.md 10.3).
-       */
-      /* INSIDE air_error's 255 BYTES, counted rather than hoped: the name is 30
-       * of them and the tail is 198, so the whole sentence arrives. The detail
-       * that does not fit is the comment above and components/metal/docs/air.md 10.3.
-       */
-      return air_error(c, "intrinsic: air.%s -- the `modulo` lane window (Apple passes "
-                          "32, 4 and 8). Which lane of `filling_data` fills is settled "
-                          "by AGXCompilerCore buildShuffleAndFillCore 0x1bbefaa1c, "
-                          "unread: components/metal/docs/air.md 10.3", n->part[0]);
+      /* (GPU-55 G2.2) Software modulo-window shuffle-and-fill on A620 wave64:
+       *   simd_shuffle_and_fill_{down,up}(data, filling_data, delta[, modulo])
+       * Within each power-of-two cluster of `modulo` lanes (defaulting to subgroup_size),
+       * lanes whose shifted index stays inside the cluster read from `data`, and lanes
+       * that cross the cluster edge read from `filling_data` at the wrapped cluster lane. */
+      if (in->num_operands < 4)
+         return air_error(c, "intrinsic: air.%s requires at least 3 arguments", n->part[0]);
+      nir_def *fill = air_get_ssa(c, in->operands[2]);
+      nir_def *delta = air_get_ssa(c, in->operands[3]);
+      if (!fill || !delta)
+         return false;
+      delta = nir_u2u32(&c->b, delta);
+      nir_def *mod;
+      if (in->num_operands >= 5) {
+         mod = air_get_ssa(c, in->operands[4]);
+         if (!mod)
+            return false;
+         mod = nir_u2u32(&c->b, mod);
+      } else {
+         mod = nir_load_subgroup_size(&c->b);
+      }
+      const bool down = !strcmp(op, "simd_shuffle_and_fill_down");
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *mask = nir_iadd_imm(&c->b, mod, -1);
+      nir_def *base = nir_iand(&c->b, lane, nir_inot(&c->b, mask));
+      nir_def *local = nir_iand(&c->b, lane, mask);
+      nir_def *shifted = down ? nir_iadd(&c->b, local, delta) : nir_isub(&c->b, local, delta);
+      nir_def *src_lane = nir_ior(&c->b, base, nir_iand(&c->b, shifted, mask));
+      nir_def *d_val = nir_shuffle(&c->b, a0, src_lane);
+      nir_def *f_val = nir_shuffle(&c->b, fill, src_lane);
+      nir_def *in_win = down ? nir_ult(&c->b, nir_iadd(&c->b, local, delta), mod)
+                             : nir_uge(&c->b, local, delta);
+      air_note(c, "air.%s lowered with modulo lane window over A620 wave64 subgroup", n->part[0]);
+      air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, in_win, d_val, f_val)));
+      return true;
    }
 
-   if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) {
-      /* A rotation inside the SIMD group: `(lane + delta) mod modulo`, which
-       * names a different lane at 32 than at 64 in EVERY lane rather than only
-       * near the edge. NIR has nir_rotate and ir3 lowers it
-       * (lower_rotate_clustered_to_shuffle), so the operation exists on both
-       * sides; what does not exist here is the window to rotate within.
-       *
-       * It is the fill's wall and not a second one, which Apple's own compiler
-       * says rather than this file inferring it: AGXCompilerCore carries
-       * `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`, so the rotate is built out of
-       * the operation above. No module of either the corpus or the image calls
-       * one, so this is a refusal with no customer rather than a gap in reach.
-       */
-      return air_error(c, "intrinsic: air.%s -- a rotation in the SIMD group, which "
-                          "AGXCompilerCore builds out of shuffle-and-fill "
-                          "(AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL), so it is that "
-                          "operation's wall: components/metal/docs/air.md 10.3", n->part[0]);
+   if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up") ||
+       !strcmp(op, "quad_shuffle_rotate_down") || !strcmp(op, "quad_shuffle_rotate_up")) {
+      /* (GPU-55 G2.2) Software modulo-window SIMD/quad rotate on A620 wave64:
+       *   simd_shuffle_rotate_{down,up}(data, delta[, modulo])
+       *   quad_shuffle_rotate_{down,up}(data, delta)  (modulo = 4)
+       * Rotates lane indices within each power-of-two cluster of `modulo` lanes:
+       *   src_lane = (lane & ~(modulo - 1)) | (((lane & (modulo - 1)) +- delta) & (modulo - 1)) */
+      if (in->num_operands < 3)
+         return air_error(c, "intrinsic: air.%s requires at least 2 arguments", n->part[0]);
+      nir_def *delta = air_get_ssa(c, in->operands[2]);
+      if (!delta)
+         return false;
+      delta = nir_u2u32(&c->b, delta);
+      const bool is_quad = !strncmp(op, "quad_", 5);
+      const bool down = strstr(op, "_down") != NULL;
+      nir_def *mod;
+      if (is_quad) {
+         mod = nir_imm_int(&c->b, 4);
+      } else if (in->num_operands >= 4) {
+         mod = air_get_ssa(c, in->operands[3]);
+         if (!mod)
+            return false;
+         mod = nir_u2u32(&c->b, mod);
+      } else {
+         mod = nir_load_subgroup_size(&c->b);
+      }
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *mask = nir_iadd_imm(&c->b, mod, -1);
+      nir_def *base = nir_iand(&c->b, lane, nir_inot(&c->b, mask));
+      nir_def *local = nir_iand(&c->b, lane, mask);
+      nir_def *shifted = down ? nir_iadd(&c->b, local, delta) : nir_isub(&c->b, local, delta);
+      nir_def *src_lane = nir_ior(&c->b, base, nir_iand(&c->b, shifted, mask));
+      if (!is_quad)
+         air_note(c, "air.%s rotates within the modulo/SIMD window over A620 wave64 subgroup", n->part[0]);
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, src_lane)));
+      return true;
    }
 
    if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
@@ -1704,24 +1804,14 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    }
 
    if (!strcmp(op, "quad_shuffle_xor")) {
-      /* quad_shuffle_xor(data, mask) hands each lane the value of the lane
-       * whose number is its own exclusive-ored with the mask. Within a quad
-       * that is one of three fixed swaps, which is exactly the three NIR has:
-       * 1 swaps the two columns, 2 the two rows, 3 the diagonal. A mask of 0
-       * is the identity.
-       *
-       * A mask that is not a constant, or is 4 or more, is refused rather
-       * than translated: the first would need a selection over the three
-       * swaps, and the second leaves the quad, where Metal's own definition
-       * stops. Every call in Resident Evil 4's three modules passes a
-       * constant.
-       */
       nir_def *mask = air_get_ssa(c, in->operands[2]);
       if (!mask)
          return false;
-      if (!nir_src_is_const(nir_src_for_ssa(mask)))
-         return air_error(c, "intrinsic: air.%s with a mask that is not a constant",
-                          n->part[0]);
+      if (!nir_src_is_const(nir_src_for_ssa(mask))) {
+         nir_def *m = nir_iand_imm(&c->b, nir_u2u32(&c->b, mask), 3);
+         air_set(c, &in->base, air_val_ssa(c, nir_shuffle_xor(&c->b, a0, m)));
+         return true;
+      }
       uint64_t m = nir_src_as_uint(nir_src_for_ssa(mask));
       switch (m) {
       case 0: air_set(c, &in->base, air_val_ssa(c, a0)); return true;
@@ -2047,6 +2137,28 @@ parse_tex_name(const char *name, struct air_tex_name *t)
    } else if (eat(&s, "calculate_unclamped_lod_")) {
       t->op = "lod";
       t->lod_unclamped = true;
+   } else if (eat(&s, "atomic_fetch_add_explicit_") || eat(&s, "atomic_fetch_add_")) {
+      t->op = "atomic_add";
+   } else if (eat(&s, "atomic_fetch_sub_explicit_") || eat(&s, "atomic_fetch_sub_")) {
+      t->op = "atomic_sub";
+   } else if (eat(&s, "atomic_fetch_min_explicit_") || eat(&s, "atomic_fetch_min_")) {
+      t->op = "atomic_min";
+   } else if (eat(&s, "atomic_fetch_max_explicit_") || eat(&s, "atomic_fetch_max_")) {
+      t->op = "atomic_max";
+   } else if (eat(&s, "atomic_fetch_and_explicit_") || eat(&s, "atomic_fetch_and_")) {
+      t->op = "atomic_and";
+   } else if (eat(&s, "atomic_fetch_or_explicit_") || eat(&s, "atomic_fetch_or_")) {
+      t->op = "atomic_or";
+   } else if (eat(&s, "atomic_fetch_xor_explicit_") || eat(&s, "atomic_fetch_xor_")) {
+      t->op = "atomic_xor";
+   } else if (eat(&s, "atomic_exchange_explicit_") || eat(&s, "atomic_exchange_")) {
+      t->op = "atomic_xchg";
+   } else if (eat(&s, "atomic_compare_exchange_weak_explicit_") || eat(&s, "atomic_compare_exchange_weak_")) {
+      t->op = "atomic_cmpxchg";
+   } else if (eat(&s, "atomic_store_explicit_") || eat(&s, "atomic_store_")) {
+      t->op = "atomic_store";
+   } else if (eat(&s, "atomic_load_explicit_") || eat(&s, "atomic_load_")) {
+      t->op = "atomic_load";
    } else if (eat(&s, "get_")) {
       t->op = "get";
       static const char *queries[] = {
@@ -2493,8 +2605,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (!parse_tex_name(n->part[0], &t))
       return air_error(c, "intrinsic: air.%s (a texture name this cannot take apart)",
                        n->part[0]);
-   /* (GPU-53) texture_buffer_1d (MTLTextureTypeTextureBuffer -> A6XX_TEX_BUFFER) supports read, write, and get_width */
-   if (t.is_buffer && strcmp(t.op, "read") && strcmp(t.op, "write") && strcmp(t.op, "get"))
+   /* (GPU-53 / GPU-55 G2.3) texture_buffer_1d supports read, write, get, and integer atomics */
+   if (t.is_buffer && strcmp(t.op, "read") && strcmp(t.op, "write") && strcmp(t.op, "get") &&
+       strncmp(t.op, "atomic_", 7))
       return air_error(c, "intrinsic: air.%s (unsupported operation on texture buffer)", n->part[0]);
    /* A comparison belongs to a depth texture and to a sample: Apple's header declares
     * sample_compare and gather_compare on depth2d and depth2d_array and on nothing
@@ -2545,7 +2658,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       struct air_val *chosen = air_get(c, in->operands[op]);
       if (!chosen || chosen->kind != AIR_VAL_PTR_SELECT)
          continue;
-      if (!strcmp(t.op, "write"))
+      if (!strcmp(t.op, "write") || !strncmp(t.op, "atomic_", 7))
          return air_error(c, "intrinsic: air.%s to a texture chosen at run time, which would "
                              "have to write both", n->part[0]);
       struct air_val *results[2];
@@ -2651,6 +2764,206 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          res = nir_channel(&c->b, size, comp);
       }
       air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, res, dest_bits)));
+      return true;
+   }
+
+   if (!strncmp(t.op, "atomic_", 7)) {
+      /* (GPU-55 G2.3) Integer texture/image atomics -> NIR image_atomic / image_atomic_swap (A620 IBO atomic.b) */
+      if (!tex.is_image)
+         return air_error(c, "intrinsic: air.%s on a texture not declared read_write", n->part[0]);
+      nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
+      if (!coord)
+         return false;
+
+      const char *aop_name = t.op + 7;
+      const bool is_cmpxchg = !strcmp(aop_name, "cmpxchg");
+      const bool is_load = !strcmp(aop_name, "load");
+      const bool is_store = !strcmp(aop_name, "store");
+
+      /* iOS 26/27 MetalFX texture atomics pass a zero offset matching the spatial coordinate
+       * right after the coordinate (e.g. air.atomic_fetch_max_explicit_texture_2d(tex, coord, offset, val, order, scope)).
+       * Consume it when present and add any non-zero offset to the spatial coordinate components. */
+      unsigned min_tail = is_cmpxchg ? 4 : is_load ? 2 : 3;
+      if (in->num_operands > arg + min_tail &&
+          in->operands[arg]->type->kind != AIR_TYPE_POINTER) {
+         nir_def *off = air_get_ssa(c, in->operands[arg]);
+         if (!off)
+            return false;
+         if (!all_zero(off)) {
+            nir_def *off32 = nir_i2i32(&c->b, off);
+            unsigned spatial = ncoord - (t.is_array ? 1 : 0);
+            nir_def *comps[4];
+            for (unsigned i = 0; i < ncoord; i++) {
+               nir_def *cc = nir_channel(&c->b, coord, i);
+               comps[i] = (i < spatial && i < off32->num_components)
+                             ? nir_iadd(&c->b, cc, nir_channel(&c->b, off32, i))
+                             : cc;
+            }
+            coord = nir_vec(&c->b, comps, ncoord);
+         }
+         arg++;
+      }
+
+      nir_def *coord4 = nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4);
+      nir_def *index = nir_imm_int(&c->b, tex.binding);
+      nir_def *sample = nir_imm_int(&c->b, 0);
+
+      if (is_load) {
+         uint64_t order = 0;
+         if (arg < in->num_operands && !air_const_uint(in->operands[arg], &order))
+            return air_error(c, "intrinsic: air.%s with non-constant memory_order", n->part[0]);
+         if (!atomic_order_valid(order))
+            return air_error(c, "intrinsic: air.%s with unsupported memory_order %u",
+                             n->part[0], (unsigned)order);
+         if (order == 5)
+            emit_atomic_barrier(c, order, true, nir_var_image, SCOPE_DEVICE);
+         nir_def *res = nir_image_load(&c->b, 4, dest_bits, index, coord4, sample,
+                                       nir_imm_int(&c->b, 0),
+                                       .image_dim = t.dim, .image_array = t.is_array,
+                                       .dest_type = dest_type);
+         emit_atomic_barrier(c, order, false, nir_var_image, SCOPE_DEVICE);
+         const struct air_type *vt = in->base.type;
+         if (vt->kind == AIR_TYPE_STRUCT && vt->num_members)
+            vt = vt->members[0];
+         unsigned want = air_nir_components(vt);
+         if (want < 4)
+            res = nir_trim_vector(&c->b, res, want);
+         set_tex_result(c, in, res);
+         return true;
+      }
+
+      if (is_store) {
+         if (arg >= in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing value argument", n->part[0]);
+         unsigned value_arg = arg;
+         nir_def *val = air_get_ssa(c, in->operands[arg++]);
+         if (!val)
+            return false;
+         uint64_t order = 0;
+         if (arg < in->num_operands && !air_const_uint(in->operands[arg], &order))
+            return air_error(c, "intrinsic: air.%s with non-constant memory_order", n->part[0]);
+         if (!atomic_order_valid(order))
+            return air_error(c, "intrinsic: air.%s with unsupported memory_order %u",
+                             n->part[0], (unsigned)order);
+         nir_alu_type src_type = tex_dest_type(c, in->operands[value_arg]->type, n);
+         emit_atomic_barrier(c, order, true, nir_var_image, SCOPE_DEVICE);
+         nir_image_store(&c->b, index, coord4, sample, nir_pad_vector(&c->b, val, 4),
+                         nir_imm_int(&c->b, 0),
+                         .image_dim = t.dim, .image_array = t.is_array,
+                         .src_type = src_type);
+         if (order == 5)
+            emit_atomic_barrier(c, order, false, nir_var_image, SCOPE_DEVICE);
+         return true;
+      }
+
+      if (is_cmpxchg) {
+         if (arg + 2 > in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing compare/desired arguments", n->part[0]);
+         struct air_val *ev = air_get(c, in->operands[arg++]);
+         if (!ev)
+            return false;
+         const bool exp_is_ptr = ev->kind == AIR_VAL_PTR;
+         nir_def *des_vec = air_get_ssa(c, in->operands[arg++]);
+         if (!des_vec)
+            return false;
+         const struct air_type *val_ty = in->operands[arg - 1]->type;
+         if (air_type_is_float(air_type_scalar(val_ty)))
+            return air_error(c, "intrinsic: floating-point image atomic air.%s is not supported", n->part[0]);
+         nir_alu_type val_type = tex_dest_type(c, val_ty, n);
+         const bool is_signed = nir_alu_type_get_base_type(val_type) == nir_type_int;
+         enum pipe_format fmt = is_signed ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT;
+         nir_def *exp_vec = exp_is_ptr ? air_load_ptr(c, ev->ptr, val_ty, 0) : air_get_ssa(c, in->operands[arg - 2]);
+         if (!exp_vec)
+            return false;
+         nir_def *cmp0 = exp_vec->num_components > 1 ? nir_channel(&c->b, exp_vec, 0) : exp_vec;
+         nir_def *des0 = des_vec->num_components > 1 ? nir_channel(&c->b, des_vec, 0) : des_vec;
+         if (cmp0->bit_size != 32 || des0->bit_size != 32)
+            return air_error(c, "intrinsic: air.%s of %u-bit image (only 32-bit integer images are served)",
+                             n->part[0], des0->bit_size);
+         uint64_t succ_order = 0, fail_order = 0;
+         if (arg < in->num_operands && !air_const_uint(in->operands[arg++], &succ_order))
+            return air_error(c, "intrinsic: air.%s with non-constant success memory_order", n->part[0]);
+         if (arg < in->num_operands && !air_const_uint(in->operands[arg++], &fail_order))
+            return air_error(c, "intrinsic: air.%s with non-constant failure memory_order", n->part[0]);
+         if (!atomic_order_valid(succ_order) || !atomic_order_valid(fail_order))
+            return air_error(c, "intrinsic: air.%s with unsupported memory orders %u and %u",
+                             n->part[0], (unsigned)succ_order, (unsigned)fail_order);
+         emit_atomic_barrier(c, succ_order, true, nir_var_image, SCOPE_DEVICE);
+         nir_def *old = nir_image_atomic_swap(&c->b, 32, index, coord4, sample, cmp0, des0,
+                                              .image_dim = t.dim, .image_array = t.is_array,
+                                              .format = fmt, .atomic_op = nir_atomic_op_cmpxchg);
+         uint64_t post_order = (atomic_order_has_acquire(succ_order) ||
+                                atomic_order_has_acquire(fail_order)) ? 2 : 0;
+         emit_atomic_barrier(c, post_order, false, nir_var_image, SCOPE_DEVICE);
+         if (exp_is_ptr) {
+            unsigned exp_comps = exp_vec->num_components;
+            nir_def *wb = exp_comps > 1 ? nir_pad_vector_imm_int(&c->b, old, 0, exp_comps) : old;
+            if (!air_store_ptr(c, ev->ptr, wb, 0))
+               return false;
+         }
+         if (in->base.type && in->base.type->kind != AIR_TYPE_VOID) {
+            const struct air_type *vt = in->base.type;
+            if (vt->kind == AIR_TYPE_STRUCT && vt->num_members)
+               vt = vt->members[0];
+            if (vt->kind == AIR_TYPE_INT && vt->bits == 1) {
+               set_tex_result(c, in, nir_ieq(&c->b, old, cmp0));
+            } else {
+               unsigned want = air_nir_components(vt);
+               nir_def *res = want > 1 ? nir_pad_vector_imm_int(&c->b, old, 0, want) : old;
+               set_tex_result(c, in, res);
+            }
+         }
+         return true;
+      }
+
+      /* Integer image atomic RMW: add, sub, min, max, and, or, xor, xchg */
+      if (arg >= in->num_operands)
+         return air_error(c, "intrinsic: air.%s missing value argument", n->part[0]);
+      unsigned value_arg = arg;
+      nir_def *val_vec = air_get_ssa(c, in->operands[arg++]);
+      if (!val_vec)
+         return false;
+      const struct air_type *val_ty = in->operands[value_arg]->type;
+      if (air_type_is_float(air_type_scalar(val_ty)))
+         return air_error(c, "intrinsic: floating-point image atomic air.%s is not supported", n->part[0]);
+      nir_alu_type val_type = tex_dest_type(c, val_ty, n);
+      const bool is_signed = nir_alu_type_get_base_type(val_type) == nir_type_int;
+      enum pipe_format fmt = is_signed ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT;
+      nir_def *val0 = val_vec->num_components > 1 ? nir_channel(&c->b, val_vec, 0) : val_vec;
+      if (val0->bit_size != 32)
+         return air_error(c, "intrinsic: air.%s of %u-bit image (only 32-bit integer images are served)",
+                          n->part[0], val0->bit_size);
+      uint64_t order = 0;
+      if (arg < in->num_operands && !air_const_uint(in->operands[arg++], &order))
+         return air_error(c, "intrinsic: air.%s with non-constant memory_order", n->part[0]);
+      if (!atomic_order_valid(order))
+         return air_error(c, "intrinsic: air.%s with unsupported memory_order %u",
+                          n->part[0], (unsigned)order);
+
+      nir_atomic_op aop;
+      if (!strcmp(aop_name, "add")) aop = nir_atomic_op_iadd;
+      else if (!strcmp(aop_name, "sub")) { aop = nir_atomic_op_iadd; val0 = nir_ineg(&c->b, val0); }
+      else if (!strcmp(aop_name, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
+      else if (!strcmp(aop_name, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
+      else if (!strcmp(aop_name, "and")) aop = nir_atomic_op_iand;
+      else if (!strcmp(aop_name, "or")) aop = nir_atomic_op_ior;
+      else if (!strcmp(aop_name, "xor")) aop = nir_atomic_op_ixor;
+      else if (!strcmp(aop_name, "xchg")) aop = nir_atomic_op_xchg;
+      else return air_error(c, "intrinsic: unsupported image atomic %s", n->part[0]);
+
+      emit_atomic_barrier(c, order, true, nir_var_image, SCOPE_DEVICE);
+      nir_def *old = nir_image_atomic(&c->b, 32, index, coord4, sample, val0,
+                                      .image_dim = t.dim, .image_array = t.is_array,
+                                      .format = fmt, .atomic_op = aop);
+      emit_atomic_barrier(c, order, false, nir_var_image, SCOPE_DEVICE);
+      if (in->base.type && in->base.type->kind != AIR_TYPE_VOID) {
+         const struct air_type *vt = in->base.type;
+         if (vt->kind == AIR_TYPE_STRUCT && vt->num_members)
+            vt = vt->members[0];
+         unsigned want = air_nir_components(vt);
+         nir_def *res = want > 1 ? nir_pad_vector_imm_int(&c->b, old, 0, want) : old;
+         set_tex_result(c, in, res);
+      }
       return true;
    }
 

@@ -3826,3 +3826,621 @@ hm_spec_nearest(NSDictionary *seen, NSData *key, char *out, size_t size)
 }
 
 @end
+
+/* ============================================================================================================
+ * (GPU-55 G1.6) MTLBinaryArchive & MTLDynamicLibrary
+ * ============================================================================================================ */
+
+@interface NamiMetalDevice (NamiBinaryArchiveHelpers)
+- (BOOL)hakiosAddComputeDescriptor:(MTLComputePipelineDescriptor *)descriptor
+			 toArchive:(hakios_metal_binary_archive *)archive error:(NSError **)error;
+- (BOOL)hakiosAddRenderDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+			toArchive:(hakios_metal_binary_archive *)archive error:(NSError **)error;
+- (BOOL)hakiosAddFunctionDescriptor:(MTLFunctionDescriptor *)descriptor library:(id<MTLLibrary>)library
+			  toArchive:(hakios_metal_binary_archive *)archive error:(NSError **)error;
+@end
+
+static NSError *
+hm_archive_error(MTLBinaryArchiveError code, NSString *msg)
+{
+	return [NSError errorWithDomain:MTLBinaryArchiveDomain code:(NSInteger)code
+			       userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"binary archive error" }];
+}
+
+static NSError *
+hm_dynlib_error(MTLDynamicLibraryError code, NSString *msg)
+{
+	return [NSError errorWithDomain:MTLDynamicLibraryDomain code:(NSInteger)code
+			       userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"dynamic library error" }];
+}
+
+@implementation NamiMetalBinaryArchive
+
++ (void)load
+{
+	hm_adopt(self, @protocol(MTLBinaryArchive), "MTLBinaryArchive");
+}
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device url:(NSURL *)url error:(NSError **)error
+{
+	self = [super init];
+	if (self == nil) return nil;
+	_lock = OS_UNFAIR_LOCK_INIT;
+	_device = [device retain];
+	if (url != nil) {
+		NSError *readErr = nil;
+		NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readErr];
+		if (data == nil) {
+			if (error != NULL) {
+				*error = readErr ?: hm_archive_error(MTLBinaryArchiveErrorInvalidFile,
+								     @"failed to read binary archive URL");
+			}
+			[self release];
+			return nil;
+		}
+		_archive = hakios_metal_binary_archive_from_bytes([data bytes], [data length]);
+		if (_archive == NULL) {
+			if (error != NULL) {
+				const char *why = hakios_metal_error();
+				*error = hm_archive_error(MTLBinaryArchiveErrorInvalidFile,
+							  why != NULL && why[0] != '\0' ? [NSString stringWithUTF8String:why]
+											: @"invalid binary archive file");
+			}
+			[self release];
+			return nil;
+		}
+	} else {
+		_archive = hakios_metal_binary_archive_new();
+		if (_archive == NULL) {
+			if (error != NULL) *error = hm_archive_error(MTLBinaryArchiveErrorInternalError, @"archive allocation failed");
+			[self release];
+			return nil;
+		}
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	if (_archive != NULL) hakios_metal_binary_archive_free(_archive);
+	[_label release];
+	[_device release];
+	[super dealloc];
+}
+
+- (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
+
+- (NSString *)label
+{
+	os_unfair_lock_lock(&_lock);
+	NSString *r = [_label copy];
+	os_unfair_lock_unlock(&_lock);
+	return [r autorelease];
+}
+
+- (void)setLabel:(NSString *)label
+{
+	NSString *c = [label copy];
+	os_unfair_lock_lock(&_lock);
+	NSString *old = _label;
+	_label = c;
+	os_unfair_lock_unlock(&_lock);
+	[old release];
+}
+
+- (hakios_metal_binary_archive *)hakiosArchive { return _archive; }
+
+- (void)hakiosSeedCompilerCache
+{
+	if (_archive != NULL) hakios_metal_binary_archive_seed_cache(_archive);
+}
+
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error
+{
+	if (descriptor == nil) {
+		if (error != NULL) *error = hm_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"nil compute pipeline descriptor");
+		return NO;
+	}
+	return [_device hakiosAddComputeDescriptor:descriptor toArchive:_archive error:error];
+}
+
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
+{
+	if (descriptor == nil) {
+		if (error != NULL) *error = hm_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"nil render pipeline descriptor");
+		return NO;
+	}
+	return [_device hakiosAddRenderDescriptor:descriptor toArchive:_archive error:error];
+}
+
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor error:(NSError **)error
+{
+	(void)descriptor;
+	if (error != NULL) {
+		*error = hm_archive_error(MTLBinaryArchiveErrorCompilationFailure,
+					  @"tile render pipelines are not supported on Adreno 620");
+	}
+	return NO;
+}
+
+- (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(id)descriptor error:(NSError **)error
+{
+	(void)descriptor;
+	if (error != NULL) {
+		*error = hm_archive_error(MTLBinaryArchiveErrorCompilationFailure,
+					  @"mesh render pipelines are not supported on Adreno 620");
+	}
+	return NO;
+}
+
+- (BOOL)addLibraryWithDescriptor:(id)descriptor error:(NSError **)error
+{
+	if (descriptor == nil) {
+		if (error != NULL) *error = hm_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"nil stitched library descriptor");
+		return NO;
+	}
+	if ([_device respondsToSelector:@selector(newLibraryWithStitchedDescriptor:error:)]) {
+		id<MTLLibrary> lib = [(id<MTLDevice>)_device newLibraryWithStitchedDescriptor:descriptor error:error];
+		if (lib == nil) return NO;
+		for (NSString *fname in [lib functionNames] ?: @[]) {
+			MTLFunctionDescriptor *fd = [[MTLFunctionDescriptor alloc] init];
+			[fd setName:fname];
+			[_device hakiosAddFunctionDescriptor:fd library:lib toArchive:_archive error:NULL];
+			[fd release];
+		}
+		[lib release];
+		return YES;
+	}
+	return YES;
+}
+
+- (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor library:(id<MTLLibrary>)library error:(NSError **)error
+{
+	if (descriptor == nil || library == nil) {
+		if (error != NULL) *error = hm_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"nil function descriptor or library");
+		return NO;
+	}
+	return [_device hakiosAddFunctionDescriptor:descriptor library:library toArchive:_archive error:error];
+}
+
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error
+{
+	if (url == nil || ![url isFileURL]) {
+		if (error != NULL) *error = hm_archive_error(MTLBinaryArchiveErrorInvalidFile, @"binary archive URL must be a file URL");
+		return NO;
+	}
+	void *buf = NULL;
+	size_t len = 0;
+	if (hakios_metal_binary_archive_serialize(_archive, &buf, &len) != 0) {
+		if (error != NULL) {
+			const char *why = hakios_metal_error();
+			*error = hm_archive_error(MTLBinaryArchiveErrorInternalError,
+						  why != NULL && why[0] != '\0' ? [NSString stringWithUTF8String:why]
+										: @"binary archive serialization failed");
+		}
+		return NO;
+	}
+	NSData *data = [[NSData alloc] initWithBytesNoCopy:buf length:len freeWhenDone:YES];
+	BOOL ok = [data writeToURL:url options:NSDataWritingAtomic error:error];
+	[data release];
+	return ok;
+}
+
+@end
+
+/* Simple FNV-1a 64-bit checksum for NMDL dynamic library containers */
+static uint64_t
+hm_nmdl_checksum(const uint8_t *p, size_t n)
+{
+	uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
+	for (size_t i = 0; i < n; i++) {
+		h = (h ^ p[i]) * 0x100000001b3ull;
+	}
+	return h ^ (h >> 29);
+}
+
+static const uint32_t kNmdlMagic = 0x4c444d4eu;   /* "NMDL" */
+static const uint32_t kNmdlVersion = 1u;
+
+@implementation NamiMetalDynamicLibrary
+
++ (void)load
+{
+	hm_adopt(self, @protocol(MTLDynamicLibrary), "MTLDynamicLibrary");
+}
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device installName:(NSString *)installName
+			       names:(NSArray *)names air:(NSArray *)air types:(NSArray *)types
+{
+	self = [super init];
+	if (self == nil) return nil;
+	_lock = OS_UNFAIR_LOCK_INIT;
+	_device = [device retain];
+	_installName = [installName length] != 0 ? [installName copy] : [@"@rpath/libnami_dynamic.metallib" copy];
+	_functionNames = [names copy] ?: [@[] retain];
+	_functionAir = [air copy] ?: [@[] retain];
+	_functionTypes = [types copy] ?: [@[] retain];
+	return self;
+}
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device serializedData:(NSData *)data error:(NSError **)error
+{
+	if (data == nil || [data length] < 20) {
+		if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library file too small");
+		[self release];
+		return nil;
+	}
+	const uint8_t *p = (const uint8_t *)[data bytes];
+	const size_t total = [data length];
+	const size_t body = total - 8;
+	uint64_t storedSum = 0;
+	memcpy(&storedSum, p + body, 8);
+	if (storedSum != hm_nmdl_checksum(p, body)) {
+		if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library checksum mismatch");
+		[self release];
+		return nil;
+	}
+	size_t off = 0;
+#define NMDL_READ(dst, sz) do { \
+	if (off + (sz) > body) { \
+		if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library truncated"); \
+		[self release]; \
+		return nil; \
+	} \
+	memcpy((dst), p + off, (sz)); \
+	off += (sz); \
+} while (0)
+	uint32_t magic = 0, ver = 0, inLen = 0, count = 0;
+	NMDL_READ(&magic, 4);
+	NMDL_READ(&ver, 4);
+	if (magic != kNmdlMagic || ver != kNmdlVersion) {
+		if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library magic/version mismatch");
+		[self release];
+		return nil;
+	}
+	NMDL_READ(&inLen, 4);
+	if (off + inLen > body) {
+		if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library truncated installName");
+		[self release];
+		return nil;
+	}
+	NSString *installName = [[[NSString alloc] initWithBytes:p + off length:inLen encoding:NSUTF8StringEncoding] autorelease];
+	off += inLen;
+	NMDL_READ(&count, 4);
+	if (count > 4096) {
+		if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library function count out of range");
+		[self release];
+		return nil;
+	}
+	NSMutableArray *names = [NSMutableArray arrayWithCapacity:count];
+	NSMutableArray *airs = [NSMutableArray arrayWithCapacity:count];
+	NSMutableArray *types = [NSMutableArray arrayWithCapacity:count];
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t nLen = 0, fType = 0, bLen = 0;
+		NMDL_READ(&nLen, 4);
+		if (off + nLen > body) {
+			if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library truncated function name");
+			[self release];
+			return nil;
+		}
+		NSString *fname = [[[NSString alloc] initWithBytes:p + off length:nLen encoding:NSUTF8StringEncoding] autorelease];
+		off += nLen;
+		NMDL_READ(&fType, 4);
+		NMDL_READ(&bLen, 4);
+		if (off + bLen > body) {
+			if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library truncated function bitcode");
+			[self release];
+			return nil;
+		}
+		NSData *bc = [NSData dataWithBytes:p + off length:bLen];
+		off += bLen;
+		if (fname != nil && bc != nil && bLen != 0) {
+			[names addObject:fname];
+			[airs addObject:bc];
+			[types addObject:@((NSUInteger)fType)];
+		}
+	}
+#undef NMDL_READ
+	return [self initWithHakiosDevice:device installName:installName names:names air:airs types:types];
+}
+
+- (void)dealloc
+{
+	[_label release];
+	[_installName release];
+	[_functionNames release];
+	[_functionAir release];
+	[_functionTypes release];
+	[_device release];
+	[super dealloc];
+}
+
+- (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
+- (NSString *)installName { return _installName; }
+- (NSArray *)hakiosFunctionNames { return _functionNames; }
+- (NSArray *)hakiosFunctionAir { return _functionAir; }
+- (NSArray *)hakiosFunctionTypes { return _functionTypes; }
+
+- (NSString *)label
+{
+	os_unfair_lock_lock(&_lock);
+	NSString *r = [_label copy];
+	os_unfair_lock_unlock(&_lock);
+	return [r autorelease];
+}
+
+- (void)setLabel:(NSString *)label
+{
+	NSString *c = [label copy];
+	os_unfair_lock_lock(&_lock);
+	NSString *old = _label;
+	_label = c;
+	os_unfair_lock_unlock(&_lock);
+	[old release];
+}
+
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error
+{
+	if (url == nil || ![url isFileURL]) {
+		if (error != NULL) *error = hm_dynlib_error(MTLDynamicLibraryErrorInvalidFile, @"dynamic library URL must be a file URL");
+		return NO;
+	}
+	NSMutableData *out = [NSMutableData dataWithCapacity:256];
+	[out appendBytes:&kNmdlMagic length:4];
+	[out appendBytes:&kNmdlVersion length:4];
+	NSData *inUtf8 = [_installName dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+	uint32_t inLen = (uint32_t)[inUtf8 length];
+	[out appendBytes:&inLen length:4];
+	if (inLen != 0) [out appendData:inUtf8];
+	uint32_t count = (uint32_t)[_functionNames count];
+	[out appendBytes:&count length:4];
+	for (uint32_t i = 0; i < count; i++) {
+		NSData *nUtf8 = [[_functionNames objectAtIndex:i] dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+		NSData *bc = [_functionAir objectAtIndex:i];
+		uint32_t nLen = (uint32_t)[nUtf8 length];
+		uint32_t fType = (uint32_t)[[_functionTypes objectAtIndex:i] unsignedIntegerValue];
+		uint32_t bLen = (uint32_t)[bc length];
+		[out appendBytes:&nLen length:4];
+		if (nLen != 0) [out appendData:nUtf8];
+		[out appendBytes:&fType length:4];
+		[out appendBytes:&bLen length:4];
+		if (bLen != 0) [out appendData:bc];
+	}
+	uint64_t sum = hm_nmdl_checksum((const uint8_t *)[out bytes], [out length]);
+	[out appendBytes:&sum length:8];
+	return [out writeToURL:url options:NSDataWritingAtomic error:error];
+}
+
+@end
+
+/* ============================================================================================================
+ * (GPU-55 G1.9) MTLResidencySet & Queue/CommandBuffer residency wiring
+ * ============================================================================================================ */
+
+@implementation NamiMetalResidencySet
+
++ (void)load
+{
+	Protocol *proto = objc_getProtocol("MTLResidencySet");
+	if (proto != nil) hm_adopt(self, proto, "MTLResidencySet");
+}
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device descriptor:(id)descriptor
+{
+	self = [super init];
+	if (self == nil) return nil;
+	_lock = OS_UNFAIR_LOCK_INIT;
+	_device = [device retain];
+	NSUInteger cap = 0;
+	if (descriptor != nil) {
+		if ([descriptor respondsToSelector:@selector(label)]) {
+			_label = [[descriptor label] copy];
+		}
+		if ([descriptor respondsToSelector:@selector(initialCapacity)]) {
+			cap = [descriptor initialCapacity];
+		}
+	}
+	_pending = [[NSMutableSet alloc] initWithCapacity:cap];
+	_committed = [[NSArray alloc] init];
+	return self;
+}
+
+- (void)dealloc
+{
+	[_pending release];
+	[_committed release];
+	[_label release];
+	[_device release];
+	[super dealloc];
+}
+
+- (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
+- (NSString *)label { return _label; }
+
+- (uint64_t)allocatedSize
+{
+	os_unfair_lock_lock(&_lock);
+	uint64_t sz = _allocatedSize;
+	os_unfair_lock_unlock(&_lock);
+	return sz;
+}
+
+- (void)requestResidency
+{
+	os_unfair_lock_lock(&_lock);
+	_resident = YES;
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)endResidency
+{
+	os_unfair_lock_lock(&_lock);
+	_resident = NO;
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)addAllocation:(id)allocation
+{
+	if (allocation == nil) return;
+	os_unfair_lock_lock(&_lock);
+	[_pending addObject:allocation];
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)addAllocations:(const id *)allocations count:(NSUInteger)count
+{
+	if (allocations == NULL || count == 0) return;
+	os_unfair_lock_lock(&_lock);
+	for (NSUInteger i = 0; i < count; i++) {
+		if (allocations[i] != nil) [_pending addObject:allocations[i]];
+	}
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)removeAllocation:(id)allocation
+{
+	if (allocation == nil) return;
+	os_unfair_lock_lock(&_lock);
+	[_pending removeObject:allocation];
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)removeAllocations:(const id *)allocations count:(NSUInteger)count
+{
+	if (allocations == NULL || count == 0) return;
+	os_unfair_lock_lock(&_lock);
+	for (NSUInteger i = 0; i < count; i++) {
+		if (allocations[i] != nil) [_pending removeObject:allocations[i]];
+	}
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)removeAllAllocations
+{
+	os_unfair_lock_lock(&_lock);
+	[_pending removeAllObjects];
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (BOOL)containsAllocation:(id)anAllocation
+{
+	if (anAllocation == nil) return NO;
+	os_unfair_lock_lock(&_lock);
+	BOOL has = [_pending containsObject:anAllocation];
+	os_unfair_lock_unlock(&_lock);
+	return has;
+}
+
+- (NSArray *)allAllocations
+{
+	os_unfair_lock_lock(&_lock);
+	NSArray *copy = [[_pending allObjects] copy];
+	os_unfair_lock_unlock(&_lock);
+	return [copy autorelease];
+}
+
+- (NSUInteger)allocationCount
+{
+	os_unfair_lock_lock(&_lock);
+	NSUInteger n = [_pending count];
+	os_unfair_lock_unlock(&_lock);
+	return n;
+}
+
+- (void)commit
+{
+	os_unfair_lock_lock(&_lock);
+	NSArray *snap = [[_pending allObjects] copy];
+	NSArray *old = _committed;
+	_committed = snap;
+	uint64_t total = 0;
+	for (id alloc in snap) {
+		if ([alloc respondsToSelector:@selector(allocatedSize)]) {
+			total += (uint64_t)[(id<MTLResource>)alloc allocatedSize];
+		}
+	}
+	_allocatedSize = total;
+	os_unfair_lock_unlock(&_lock);
+	[old release];
+}
+
+- (NSArray *)hakiosCommittedAllocations
+{
+	os_unfair_lock_lock(&_lock);
+	NSArray *snap = [_committed retain];
+	os_unfair_lock_unlock(&_lock);
+	return [snap autorelease];
+}
+
+@end
+
+static os_unfair_lock hm_residency_assoc_lock = OS_UNFAIR_LOCK_INIT;
+static const char hm_queue_residency_key = 0;
+static const char hm_cb_residency_key = 0;
+
+@implementation NamiMetalCommandQueue (NamiResidency)
+
+- (void)addResidencySet:(id)residencySet
+{
+	if (residencySet == nil) return;
+	os_unfair_lock_lock(&hm_residency_assoc_lock);
+	NSMutableSet *sets = objc_getAssociatedObject(self, &hm_queue_residency_key);
+	if (sets == nil) {
+		sets = [[NSMutableSet alloc] init];
+		objc_setAssociatedObject(self, &hm_queue_residency_key, sets, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		[sets release];
+	}
+	[sets addObject:residencySet];
+	os_unfair_lock_unlock(&hm_residency_assoc_lock);
+}
+
+- (void)addResidencySets:(const id *)residencySets count:(NSUInteger)count
+{
+	if (residencySets == NULL || count == 0) return;
+	for (NSUInteger i = 0; i < count; i++) [self addResidencySet:residencySets[i]];
+}
+
+- (void)removeResidencySet:(id)residencySet
+{
+	if (residencySet == nil) return;
+	os_unfair_lock_lock(&hm_residency_assoc_lock);
+	NSMutableSet *sets = objc_getAssociatedObject(self, &hm_queue_residency_key);
+	[sets removeObject:residencySet];
+	os_unfair_lock_unlock(&hm_residency_assoc_lock);
+}
+
+- (void)removeResidencySets:(const id *)residencySets count:(NSUInteger)count
+{
+	if (residencySets == NULL || count == 0) return;
+	for (NSUInteger i = 0; i < count; i++) [self removeResidencySet:residencySets[i]];
+}
+
+@end
+
+@implementation NamiMetalCommandBuffer (NamiResidency)
+
+- (void)useResidencySet:(id)residencySet
+{
+	if (residencySet == nil) return;
+	NSArray *snap = [residencySet isKindOfClass:[NamiMetalResidencySet class]]
+			    ? [(NamiMetalResidencySet *)residencySet hakiosCommittedAllocations]
+			    : nil;
+	os_unfair_lock_lock(&hm_residency_assoc_lock);
+	NSMutableArray *held = objc_getAssociatedObject(self, &hm_cb_residency_key);
+	if (held == nil) {
+		held = [[NSMutableArray alloc] init];
+		objc_setAssociatedObject(self, &hm_cb_residency_key, held, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		[held release];
+	}
+	[held addObject:residencySet];
+	if (snap != nil && [snap count] != 0) [held addObject:snap];
+	os_unfair_lock_unlock(&hm_residency_assoc_lock);
+}
+
+- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count
+{
+	if (residencySets == NULL || count == 0) return;
+	for (NSUInteger i = 0; i < count; i++) [self useResidencySet:residencySets[i]];
+}
+
+@end

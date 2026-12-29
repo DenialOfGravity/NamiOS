@@ -1,8 +1,15 @@
 #!/bin/bash
-# pre-commit: secret/PII/private-path scan of the staged changes (AGENTS.md "Keep out of git", AGT-04); then, for a
-# merge finished with git commit after conflicts, the pre-merge-commit check (HK-07).
+# pre-commit: secret/PII/private-path scan of the staged changes (AGENTS.md "Keep out of git", AGT-04); fast host
+# checks via agent-check.py for non-merge commits (AGT-13); and, for a merge finished with git commit after
+# conflicts, the pre-merge-commit check (HK-07).
 GIT_DIR=$(git rev-parse --git-dir) || exit 0
-python3 -I "$(git rev-parse --show-toplevel)/tools/agent/secret-scan.py" --staged ||
+REPO_TOP=$(git rev-parse --show-toplevel) || exit 0
+python3 -I "$REPO_TOP/tools/agent/secret-scan.py" --staged ||
 	{ echo "pre-commit: secret-scan.py findings above; nothing was committed." >&2; exit 1; }
-[ -f "$GIT_DIR/MERGE_HEAD" ] || exit 0
-exec "$(dirname "$0")/pre-merge-commit"
+if [ -f "$GIT_DIR/MERGE_HEAD" ]; then
+	exec "$(dirname "$0")/pre-merge-commit"
+fi
+if [ "${NAMI_SKIP_AGENT_CHECK:-0}" != 1 ] && [ -f "$REPO_TOP/tools/hooks/agent-check.py" ]; then
+	python3 -I "$REPO_TOP/tools/hooks/agent-check.py" "$REPO_TOP" ||
+		{ echo "pre-commit: agent-check.py failed above; nothing was committed." >&2; exit 1; }
+fi

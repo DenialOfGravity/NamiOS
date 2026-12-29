@@ -14,24 +14,33 @@ Any agent can read this file; Claude Code also loads it as the `verify` skill.
 
 ## Tiers, cheapest first
 
-**0. Host (seconds, automatic).** In Claude Code the Stop hook runs `tools/hooks/agent-check.py` on every checkout you
-edited: syntax of changed Python/shell/JSON, the guard and agent test suites when `tools/` changed,
-`xnu-diff-audit.py --check` and `layer-audit.py --check --source-only` when `xnu/src/` changed, `validate-repo.py`.
-~6 s, skipped when nothing changed since the last pass. Other agents run it by hand: `python3 -I tools/hooks/agent-check.py`
-from the worktree (`--all` for all). `pre-merge-commit` also runs the full `layer-audit.py --check` (`hw`, `call`, `kpi`)
-before merging `xnu/src/` into `main`. A kernel change also has to build; nothing on the phone is worth doing before that.
+**0. Host (seconds, automatic).** Both `tools/hooks/pre-commit` (on every non-merge commit, for Claude, Gemini,
+Antigravity, Codex, and Pi; opt-out `NAMI_SKIP_AGENT_CHECK=1`) and Claude Code's Stop hook run
+`tools/hooks/agent-check.py` on the checkout you edited: syntax of changed Python/shell/JSON, the guard and agent test
+suites when `tools/` changed, `xnu-diff-audit.py --check`, `layer-audit.py --check --source-only`, and
+`check-nami-abi.py --check` when `xnu/src/` changed, `build-device-kexts.py --all-devices --check-sync` when
+`xnu/src/`, `devices/*/kexts.toml`, or `kexts/**/kext.toml` changed, and `validate-repo.py`.
+~6 s, skipped when nothing changed since the last pass. Run it by hand any time: `python3 -I tools/hooks/agent-check.py`
+from your `~/wt27/<ID>` or `.t3/worktrees/ios27-redfin/...` worktree (`--all` for all). `pre-merge-commit` also runs
+the full `layer-audit.py --check` (`hw`, `call`, `kpi`) and `--all-devices --check-sync` before merging into `main`. A
+kernel change also has to build; nothing on the phone is worth doing before that.
 
-**1. Boot (one `pa27 cycle`, ~1-2 min).** `pa27 cycle` / `pa27 boot` already check `kern.uuid` against the image, so a
-`boot-seen ... verified` line is the boot check: do not add `pa27 snap` just to see the uuid again. Read
-`pa27 snap --short` when you need the sysctls it lists, and before trusting a measurement if another session may have
-booted since (`pa27 holder`, `pa27 log 5`).
+**1. Boot (one `pa27 kext-cycle` or `pa27 cycle`, ~1-2 min).** For kext-only changes, use
+`pa27 kext-cycle <Kext> [--dirty] [--check CMD]` (1-command single-kext rebuild, sibling seed, repack onto the cached
+driverless kernel, and RAM boot). For full-kernel images, `pa27 cycle` / `pa27 boot NAME [--reboot]` already check
+`kern.uuid` against the image, so a `boot-seen ... verified` line is the boot check: do not add `pa27 snap` just to see
+the uuid again. Read `pa27 snap --short` when you need the sysctls it lists, and before trusting a measurement if
+another session may have booted since (`pa27 holder`, `pa27 log 5`). Check `pa27 owner-idle` before taking over the
+screen for interactive tests.
 
 **2. One targeted proof (seconds to a minute).** Show the one thing the change was for, from the highest level that
 is cheap: the userland result when it is (preferred), else the driver. Examples:
+- multi-subsystem check: `pa27 selftest [--subsystems ...]` (closed-loop on-phone verification);
 - a daemon or framework: `pa27 oslog PROC 10 --grep RE` or the process up in `pa27 sh '/var/local/bin/psx'`;
-- UI: `pa27 ui --find TEXT` (text, no image), `pa27 shot` only when pixels matter (read the `.thumb.jpg`;
-  an iOS redraw, blind to display-side faults: display and GPU work uses `--panel` with UBWC scanout off);
-- kernel: the sysctl, `pa27 klog --grep RE --last 60`, or `pa27 digest klog --last 120`;
+- UI: `pa27 ui-state`, `pa27 ui --find TEXT` (text, no image), `pa27 ui-recover` if SpringBoard wedged, `pa27 shot` only
+  when pixels matter (read the `.thumb.jpg`; an iOS redraw, blind to display-side faults: display and GPU work uses
+  `--panel` with UBWC scanout off), or `pa27 view` (`namiview` localhost web console);
+- kernel: the sysctl (`/var/local/bin/sctl` or `/var/local/bin/sysctl`), `pa27 klog --grep RE --last 60`, or `pa27 digest klog --last 120`;
 - a crash or panic fix: reproduce the trigger once and `pa27 klog --count 'panic|CRASH'` before and after.
 Reuse what the cycle already printed (klog lines, settle output) instead of fetching it again.
 

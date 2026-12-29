@@ -4,8 +4,13 @@
  * The app runs as mobile; every write goes through here. `namictl id` shows whether setuid took (euid 0).
  *
  *   namictl id                          uid/euid (setuid check)
+ *   namictl help | -h | --help          print command usage (exit 0)
  *   namictl get NAME                    any sysctl (int, quad or string)
  *   namictl set NAME VALUE              nami.* only
+ *   namictl sysctl NAME [VALUE]         alias for get (1 arg) or set (2 args)
+ *   namictl hid <tap X Y | swipe X1 Y1 X2 Y2 [MS] | key K [MS] | disp [on|off]>
+ *                                        inject HID/display command via nami.input.inject sysctl (if present) or
+ *                                        UDP loopback 127.0.0.1:5141 (Wi-Fi safe when USB ue0 is down)
  *   namictl kv-get FILE KEY             KEY=VALUE files (mtl2-env, mtl2-live, wland.conf, sweethud, ...)
  *   namictl kv-set FILE KEY VALUE       replaces the KEY= line or appends one
  *   namictl kv-del FILE KEY             removes the KEY= line(s)
@@ -1056,14 +1061,131 @@ cmd_corners_set(const char *arg)
 	return 0;
 }
 
+static void
+print_usage(FILE *f)
+{
+	fprintf(f,
+	    "usage: namictl <command> [args...]\n"
+	    "  id                                    show uid/euid (setuid check)\n"
+	    "  help | -h | --help                    show this help text\n"
+	    "  get NAME                              read any sysctl\n"
+	    "  set NAME VALUE                        write a nami.* sysctl\n"
+	    "  sysctl NAME [VALUE]                   alias for get (1 arg) or set (2 args)\n"
+	    "  hid tap X Y                           inject touch tap (panel pixels 0..4095)\n"
+	    "  hid swipe X1 Y1 X2 Y2 [MS]            inject touch swipe (default 250 ms)\n"
+	    "  hid key K [MS]                        inject key (0 power, 1 vol+, 2 vol-, 3 home; default 150 ms)\n"
+	    "  hid disp [on|off]                     query or force display power (p disp [on|off])\n"
+	    "  kv-get|kv-set|kv-del FILE KEY [VAL]   edit KEY=VALUE file under /var/local/\n"
+	    "  flag|size|write|cat FILE [VAL]        manage files under /var/local/\n"
+	    "  kill NAME [SIG] | respring | render   signal process / SpringBoard / backboardd\n"
+	    "  userspace-reboot | reboot | reboot-normal | reboot-fastboot | poweroff\n"
+	    "  boot-set NAME VAL | boot-del NAME | boot-list | boot-apply [--once]\n"
+	    "  canvas [320|360|375|390 | W H] [--render]\n"
+	    "  corners [0|1]\n");
+}
+
+static int
+udp_poke_loopback(const char *cmd)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (s < 0) {
+		return die("socket: %s", strerror(errno));
+	}
+	struct sockaddr_in to;
+	memset(&to, 0, sizeof(to));
+	to.sin_len = sizeof(to);
+	to.sin_family = AF_INET;
+	to.sin_port = htons(POKE_PORT);
+	to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	char wire[160];
+	int len = snprintf(wire, sizeof(wire), "%s\n", cmd);
+	if (len <= 0 || (size_t)len >= sizeof(wire)) {
+		close(s);
+		return die("hid payload too long%s", "");
+	}
+	ssize_t sent = sendto(s, wire, (size_t)len, 0, (struct sockaddr *)&to, sizeof(to));
+	int e = errno;
+	close(s);
+	if (sent != len) {
+		return die("UDP poke 127.0.0.1:5141 failed: %s", strerror(e));
+	}
+	return 0;
+}
+
+static int
+cmd_hid(int argc, char **argv)
+{
+	if (argc < 3) {
+		return die("hid: expected tap|swipe|key|disp%s", "");
+	}
+	const char *sub = argv[2];
+	char payload[128];
+
+	if (!strcmp(sub, "tap")) {
+		long x = 0, y = 0;
+		if (argc != 5 || parse_long(argv[3], &x) != 0 || parse_long(argv[4], &y) != 0 ||
+		    x < 0 || x > 4095 || y < 0 || y > 4095) {
+			return die("hid tap: expected X Y (0..4095)%s", "");
+		}
+		snprintf(payload, sizeof(payload), "tap %ld %ld", x, y);
+	} else if (!strcmp(sub, "swipe")) {
+		long x1 = 0, y1 = 0, x2 = 0, y2 = 0, ms = 250;
+		if ((argc != 7 && argc != 8) ||
+		    parse_long(argv[3], &x1) != 0 || parse_long(argv[4], &y1) != 0 ||
+		    parse_long(argv[5], &x2) != 0 || parse_long(argv[6], &y2) != 0 ||
+		    (argc == 8 && parse_long(argv[7], &ms) != 0) ||
+		    x1 < 0 || x1 > 4095 || y1 < 0 || y1 > 4095 ||
+		    x2 < 0 || x2 > 4095 || y2 < 0 || y2 > 4095 ||
+		    ms < 0 || ms > 30000) {
+			return die("hid swipe: expected X1 Y1 X2 Y2 [MS]%s", "");
+		}
+		snprintf(payload, sizeof(payload), "swipe %ld %ld %ld %ld %ld", x1, y1, x2, y2, ms);
+	} else if (!strcmp(sub, "key")) {
+		long k = 0, ms = 150;
+		if ((argc != 4 && argc != 5) ||
+		    parse_long(argv[3], &k) != 0 ||
+		    (argc == 5 && parse_long(argv[4], &ms) != 0) ||
+		    k < 0 || k > 3 || ms < 1 || ms > 5000) {
+			return die("hid key: expected K [MS] (K: 0 power, 1 vol+, 2 vol-, 3 home; MS: 1..5000)%s", "");
+		}
+		snprintf(payload, sizeof(payload), "key %ld %ld", k, ms);
+	} else if (!strcmp(sub, "disp")) {
+		if (argc == 3) {
+			snprintf(payload, sizeof(payload), "p disp");
+		} else if (argc == 4 && (!strcmp(argv[3], "on") || !strcmp(argv[3], "off"))) {
+			snprintf(payload, sizeof(payload), "p disp %s", argv[3]);
+		} else {
+			return die("hid disp: expected [on|off]%s", "");
+		}
+	} else {
+		return die("hid: unknown subcommand %s (expected tap|swipe|key|disp)", sub);
+	}
+
+	/* Prefer Phase B kernel sysctl nami.input.inject when available (works over any transport). */
+	if (sysctlbyname("nami.input.inject", NULL, NULL, payload, strlen(payload) + 1) == 0) {
+		printf("hid sysctl: %s\n", payload);
+		return 0;
+	}
+	/* Fallback: UDP loopback to POKE_PORT (127.0.0.1:5141). */
+	if (udp_poke_loopback(payload) != 0) {
+		return 1;
+	}
+	printf("hid udp: %s\n", payload);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: see the top of phone/namictl/namictl.c\n");
+		print_usage(stderr);
 		return 1;
 	}
 	const char *c = argv[1];
+	if (!strcmp(c, "-h") || !strcmp(c, "--help") || !strcmp(c, "help")) {
+		print_usage(stdout);
+		return 0;
+	}
 	if (geteuid() == 0) {
 		setuid(0);	/* real uid too: children and reboot3 see root */
 		setgid(0);
@@ -1075,6 +1197,16 @@ main(int argc, char **argv)
 	}
 	if (!strcmp(c, "get") && argc == 3) {
 		return cmd_get(argv[2]);
+	}
+	if (!strcmp(c, "sysctl")) {
+		if (argc == 3) {
+			return cmd_get(argv[2]);
+		}
+		if (argc == 4) {
+			logchange(argc, argv);
+			return sysctl_set(argv[2], argv[3]);
+		}
+		return die("sysctl: expected NAME [VALUE]%s", "");
 	}
 	if (!strcmp(c, "kv-get") && argc == 4) {
 		return kv(argv[2], argv[3], NULL, 0);
@@ -1126,6 +1258,9 @@ main(int argc, char **argv)
 	}
 	if (!strcmp(c, "set") && argc == 4) {
 		return sysctl_set(argv[2], argv[3]);
+	}
+	if (!strcmp(c, "hid")) {
+		return cmd_hid(argc, argv);
 	}
 	if (!strcmp(c, "kv-set") && argc == 5) {
 		return kv(argv[2], argv[3], argv[4], 1);

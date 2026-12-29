@@ -4,7 +4,7 @@
 Usage:
   python3 tools/check-kext-ifaces.py --device redfin --input ifaces.txt
   python3 tools/check-kext-ifaces.py --device redfin --live
-  pa27 sctl nami.debug.ifaces | python3 tools/check-kext-ifaces.py --device redfin --input -
+  pa27 sh "/var/local/bin/sctl nami.debug.ifaces" | python3 tools/check-kext-ifaces.py --device redfin --input -
 
 Checks:
   - Every `(kext, iface)` declared under `provides = [...]` in the device's selected kexts:
@@ -159,7 +159,7 @@ def main() -> int:
     ap.add_argument("--device", default="redfin", help="device codename under devices/ (default: redfin)")
     ap.add_argument("--kext", action="append", default=[], help="check only named kext(s) instead of full device pack")
     ap.add_argument("--input", "-i", default=None, help="file with `nami.debug.ifaces` output, or '-' for stdin")
-    ap.add_argument("--live", action="store_true", help="query live phone via `pa27 sctl nami.debug.ifaces`")
+    ap.add_argument("--live", action="store_true", help="query live phone via `pa27 sh '/var/local/bin/sctl nami.debug.ifaces'`")
     ap.add_argument("--allow-builtin", action="store_true", help="accept owner 'kernel' (for monolithic non-kext builds)")
     ap.add_argument("--json", action="store_true", help="emit JSON result")
     args = ap.parse_args()
@@ -168,9 +168,13 @@ def main() -> int:
         ap.error("pass exactly one of --input FILE|- or --live")
 
     if args.live:
-        r = subprocess.run(["pa27", "sctl", "nami.debug.ifaces"], capture_output=True, text=True)
+        r = subprocess.run(
+            ["pa27", "sh", "/var/local/bin/sctl nami.debug.ifaces"],
+            capture_output=True,
+            text=True,
+        )
         if r.returncode != 0:
-            print(f"check-kext-ifaces: ERROR: pa27 sctl failed: {r.stderr or r.stdout}", file=sys.stderr)
+            print(f"check-kext-ifaces: ERROR: pa27 sh sctl failed: {r.stderr or r.stdout}", file=sys.stderr)
             return 2
         raw_text = r.stdout
     elif args.input == "-":

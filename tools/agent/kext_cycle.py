@@ -4,7 +4,7 @@
   pa27 kext-cycle <KEXT...> [--name r27-...] [--base BASE] [--kernel KDIR] [--device redfin]
                             [--dirty] [--no-reboot] [--force] [--check CMD]
   pa27 kext-cycle seed-siblings --out DIR [--device redfin] [--kernel PATH]
-  pa27 cleanup <TASK_ID> [--force] [--dry-run]
+  pa27 cleanup <TASK_ID> [--prune-builds] [--force] [--dry-run]
 
 Eliminates manual sibling `.kext` copying, worktree `REPO` drift, `to-fastboot` sequencing, and
 stale worktree/kext-dir litter for single-kext driver development on NamiOS.
@@ -46,32 +46,95 @@ def _detect_caller_repo(explicit: str | None = None) -> str:
     return DEFAULT_REPO
 
 
+def _read_macho_uuid_bytes(buf: bytes) -> str | None:
+    if len(buf) < 32:
+        return None
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from('<IIIIIIII', buf, 0)
+    if magic != 0xFEEDFACF:
+        return None
+    cmds = buf[32:32 + sizeofcmds]
+    off = 0
+    for _ in range(ncmds):
+        if off + 8 > len(cmds):
+            break
+        cmd, cmdsize = struct.unpack_from('<II', cmds, off)
+        if cmd == 0x1B and cmdsize >= 24 and off + 24 <= len(cmds):
+            b = cmds[off + 8:off + 24]
+            h = b.hex().upper()
+            return f'{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}'
+        if cmdsize < 8:
+            break
+        off += cmdsize
+    return None
+
+
 def read_macho_uuid(path: str) -> str | None:
-    """Return uppercase dashed LC_UUID from a 64-bit Mach-O file, or None."""
+    """Return uppercase dashed LC_UUID from a 64-bit Mach-O file (raw or .gz), or None."""
     try:
+        if path.endswith('.gz'):
+            import gzip
+            with gzip.open(path, 'rb') as fh:
+                hdr = fh.read(32)
+                if len(hdr) < 32:
+                    return None
+                magic, _, _, _, _, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
+                if magic != 0xFEEDFACF:
+                    return None
+                return _read_macho_uuid_bytes(hdr + fh.read(sizeofcmds))
         with open(path, 'rb') as fh:
             hdr = fh.read(32)
             if len(hdr) < 32:
                 return None
-            magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
+            magic, _, _, _, _, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
             if magic != 0xFEEDFACF:
                 return None
-            cmds = fh.read(sizeofcmds)
-        off = 0
-        for _ in range(ncmds):
-            if off + 8 > len(cmds):
-                break
-            cmd, cmdsize = struct.unpack_from('<II', cmds, off)
-            if cmd == 0x1B and cmdsize >= 24 and off + 24 <= len(cmds):
-                b = cmds[off + 8:off + 24]
-                h = b.hex().upper()
-                return f'{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}'
-            if cmdsize < 8:
-                break
-            off += cmdsize
+            return _read_macho_uuid_bytes(hdr + fh.read(sizeofcmds))
     except OSError:
         return None
-    return None
+
+
+def check_host_disk_space(path: str = '/mnt/c', warn_gb: float = 30.0, min_gb: float = 12.0) -> tuple[str, float | None]:
+    """Warn if free space on host drive `path` is < `warn_gb` GiB; refuse if < `min_gb` GiB (AGT-14).
+
+    Skipped when `PA_IGNORE_DISK_LOW=1` or when `path` does not exist (non-WSL Linux hosts).
+    Supports env overrides `PA_HOST_DISK_PATH`, `PA_DISK_WARN_GB`, and `PA_DISK_MIN_GB`.
+    Returns `(status, free_gb)` where `status` is `'skipped'`, `'ok'`, `'warn'`, or `'refuse'`.
+    """
+    if os.environ.get('PA_IGNORE_DISK_LOW', '').strip() == '1':
+        return 'skipped', None
+    env_path = os.environ.get('PA_HOST_DISK_PATH', '').strip()
+    eff_path = env_path or path
+    if not eff_path or not os.path.exists(eff_path):
+        return 'skipped', None
+    if eff_path == '/mnt/c' and not env_path and not os.path.ismount(eff_path):
+        return 'skipped', None
+    env_warn = os.environ.get('PA_DISK_WARN_GB', '').strip()
+    env_min = os.environ.get('PA_DISK_MIN_GB', '').strip()
+    if env_warn:
+        warn_gb = float(env_warn)
+    if env_min:
+        min_gb = float(env_min)
+    try:
+        st = os.statvfs(eff_path)
+    except OSError:
+        return 'skipped', None
+    free_gb = (st.f_bavail * st.f_frsize) / float(1024 ** 3)
+    if free_gb < min_gb:
+        print(
+            f'kext-cycle: REFUSED: low host disk space on {eff_path}: {free_gb:.1f} GiB free '
+            f"(< {min_gb:g} GiB minimum). Free space with 'pa27 cleanup <ID> --prune-builds' or 'pa27 tidy' "
+            '(or set PA_IGNORE_DISK_LOW=1 to override).',
+            file=sys.stderr,
+        )
+        return 'refuse', free_gb
+    if free_gb < warn_gb:
+        print(
+            f'kext-cycle: WARNING: low host disk space on {eff_path}: {free_gb:.1f} GiB free '
+            f"(< {warn_gb:g} GiB threshold). Consider running 'pa27 cleanup <ID> --prune-builds' or 'pa27 tidy'.",
+            file=sys.stderr,
+        )
+        return 'warn', free_gb
+    return 'ok', free_gb
 
 
 def find_kernel_in_dir(kdir: str) -> str | None:
@@ -278,6 +341,10 @@ def cmd_seed_siblings(a: argparse.Namespace) -> int:
 
 
 def cmd_cycle(a: argparse.Namespace) -> int:
+    disk_status, _ = check_host_disk_space()
+    if disk_status == 'refuse':
+        return 1
+
     repo = _detect_caller_repo(a.repo)
     branch = subprocess.run(
         ['git', '-C', repo, 'rev-parse', '--abbrev-ref', 'HEAD'],
@@ -424,6 +491,123 @@ def find_matching_worktrees(repo: str, task_id: str) -> list[tuple[str, str]]:
     return out
 
 
+def _protected_kernel_builds(pf_dir: str = PF) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Return `(protected_realpaths, protected_dirnames, protected_uuids)` mapped to reason strings.
+
+    Reads `state/booted.json` and `state/flashed-boot.json` (and each referenced image's `README.txt`
+    `kernel` line) so `--prune-builds` never deletes a currently booted or flashed kernel build dir.
+    """
+    realpaths: dict[str, str] = {}
+    dirnames: dict[str, str] = {}
+    uuids: dict[str, str] = {}
+
+    def _record_kpath(kpath: str, reason: str) -> None:
+        raw = kpath.strip()
+        if not raw:
+            return
+        # Accept either a file path (`builds/xnu/<dir>/kernel...`) or a directory path (`builds/xnu/<dir>`)
+        parts = raw.replace('\\', '/').split('/')
+        if 'builds' in parts:
+            bi = parts.index('builds')
+            if bi + 2 < len(parts) and parts[bi + 1] == 'xnu':
+                bname = parts[bi + 2]
+                if bname:
+                    dirnames.setdefault(bname, reason)
+                    realpaths.setdefault(os.path.realpath(os.path.join(pf_dir, 'builds', 'xnu', bname)), reason)
+        cand = raw if os.path.isabs(raw) else os.path.join(pf_dir, raw)
+        if os.path.isfile(cand):
+            cand = os.path.dirname(cand)
+        if cand:
+            rp = os.path.realpath(cand)
+            realpaths.setdefault(rp, reason)
+            bn = os.path.basename(rp)
+            if bn:
+                dirnames.setdefault(bn, reason)
+
+    for fname, label in (('booted.json', 'booted'), ('flashed-boot.json', 'flashed')):
+        sp = os.path.join(pf_dir, 'state', fname)
+        if not os.path.isfile(sp):
+            continue
+        try:
+            data = json.load(open(sp, encoding='utf-8'))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        for ukey in ('uuid', 'expected_uuid'):
+            uval = str(data.get(ukey) or '').strip().upper()
+            if uval:
+                uuids.setdefault(uval, f'{label} kernel UUID ({fname})')
+
+        for kkey in ('kernel_dir', 'kernel'):
+            kval = str(data.get(kkey) or '').strip()
+            if kval:
+                _record_kpath(kval, f'{label} kernel ({fname})')
+
+        imgs: list[str] = []
+        for ikey in ('image', 'requested'):
+            ival = str(data.get(ikey) or '').strip()
+            if ival and ival not in imgs:
+                imgs.append(ival)
+        for img in imgs:
+            readme = os.path.join(pf_dir, img, 'README.txt')
+            if not os.path.isfile(readme):
+                continue
+            try:
+                text = open(readme, encoding='utf-8', errors='replace').read()
+            except OSError:
+                continue
+            m = re.search(r'^\s*kernel\s+(\S+)', text, re.M)
+            if m:
+                _record_kpath(m.group(1), f'{label} image {img} ({fname})')
+
+    return realpaths, dirnames, uuids
+
+
+def prune_task_builds(task_id: str, *, pf_dir: str = PF, dry_run: bool = False) -> tuple[list[str], list[tuple[str, str]]]:
+    """Prune `$PF/builds/xnu/task_<ID>-*` (and `t3_<id>-*`) dirs, skipping booted/flashed kernels.
+
+    Returns `(removed_or_would_remove_dirs, kept_protected_pairs)`.
+    """
+    realpaths, dirnames, uuids = _protected_kernel_builds(pf_dir)
+    build_globs = [
+        os.path.join(pf_dir, 'builds', 'xnu', f'task_{task_id}-*'),
+        os.path.join(pf_dir, 'builds', 'xnu', f't3_{task_id.lower()}-*'),
+    ]
+    seen_dirs: set[str] = set()
+    removed: list[str] = []
+    kept: list[tuple[str, str]] = []
+
+    for pat in build_globs:
+        for d in sorted(glob.glob(pat)):
+            real_d = os.path.realpath(d)
+            if real_d in seen_dirs or not os.path.isdir(d):
+                continue
+            seen_dirs.add(real_d)
+            bname = os.path.basename(d)
+            reason = realpaths.get(real_d) or dirnames.get(bname)
+            if not reason and uuids:
+                peek = _peek_kernel_candidate(d)
+                if peek:
+                    kuuid = read_macho_uuid(peek[1])
+                    if kuuid and kuuid in uuids:
+                        reason = uuids[kuuid]
+            if reason:
+                kept.append((d, reason))
+                prefix = '[dry-run] ' if dry_run else 'cleanup: '
+                print(f'{prefix}keeping protected kernel build dir {d} ({reason})')
+                continue
+            if dry_run:
+                print(f'[dry-run] rm -rf {d}')
+            else:
+                shutil.rmtree(d)
+                print(f'cleanup: removed superseded kernel build dir {d}')
+            removed.append(d)
+
+    return removed, kept
+
+
 def cmd_cleanup(a: argparse.Namespace) -> int:
     repo = os.path.expanduser(a.repo) if a.repo else DEFAULT_REPO
     tid = a.task_id
@@ -479,6 +663,11 @@ def cmd_cleanup(a: argparse.Namespace) -> int:
                 print(f"cleanup: removed kext build dir {d}")
                 removed_any = True
 
+    if a.prune_builds:
+        pruned, _kept = prune_task_builds(tid, pf_dir=PF, dry_run=a.dry_run)
+        if pruned and not a.dry_run:
+            removed_any = True
+
     if not removed_any and not a.dry_run:
         print(f"cleanup: nothing to remove for {tid}")
     return 0
@@ -497,6 +686,8 @@ def main(argv: list[str] | None = None) -> int:
         ap = argparse.ArgumentParser(prog='pa27 cleanup')
         ap.add_argument('task_id')
         ap.add_argument('--repo', default='')
+        ap.add_argument('--prune-builds', action='store_true',
+                        help='Also prune superseded $PF27/builds/xnu/task_<ID>-* dirs (never deletes booted/flashed kernels)')
         ap.add_argument('--force', action='store_true')
         ap.add_argument('--dry-run', action='store_true')
         return cmd_cleanup(ap.parse_args(argv[1:]))

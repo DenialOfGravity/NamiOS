@@ -695,6 +695,111 @@ void trigger_priv(void) { ml_io_map_unmappable(0, 0, 0); }
                 with self.assertRaises(nkl.KextLinkError):
                     link([kext("NamiPMICQcom", [(hook, defined, 1, n_desc, 0)], version=version)], kernel_syms)
 
+    def test_duplicate_sysctl_oids_and_non_exported_kernel_collisions(self):
+        """AGT-14: reject duplicate _sysctl__* OIDs (even local/static) across kernel+kexts and peer kexts,
+        reject strong external collisions against non-exported kernel symbols, and allow SYSCTL_DECL N_UNDF."""
+        base_va = 0xFFFFFE0008000000
+        kern_va = base_va - 0x4000
+        static_def = nkl.N_SECT
+        pext_def = nkl.N_PEXT | nkl.N_SECT
+        ext_def = nkl.N_EXT | nkl.N_SECT
+        undef_ref = nkl.N_EXT | nkl.N_UNDF
+
+        with tempfile.TemporaryDirectory(prefix="nami-kext-qw1-") as td:
+            # Build a synthetic base kernel Mach-O with a static _sysctl__nami_cam_ife,
+            # a hidden _sysctl__nami_cam_children parent node, and a non-exported static _kern_priv_helper.
+            kern_path = Path(td) / "kernel"
+            kern_path.write_bytes(_make_synthetic_macho_object(symbols=[
+                ("_sysctl__nami_cam_ife", static_def, 1, 0, kern_va),
+                ("_sysctl__nami_cam", pext_def, 1, 0, kern_va + 0x10),
+                ("_sysctl__nami_cam_children", pext_def, 1, 0, kern_va + 0x20),
+                ("_kern_priv_helper", static_def, 1, 0, kern_va + 0x30),
+            ]))
+            ksyms, _ = nkl.extract_kernel_symbols(kern_path)
+            self.assertIn("_sysctl__nami_cam_ife", ksyms.sysctl_oids)
+            self.assertIn("_sysctl__nami_cam", ksyms.sysctl_oids)
+            self.assertIn("_kern_priv_helper", ksyms.all_defined)
+            self.assertNotIn("_kern_priv_helper", ksyms.exported)
+
+            def make_kext(name, symbols, *, text_bytes=b"\xc0\x03\x5f\xd6", text_relocs=None):
+                p = Path(td) / f"{name}.kext"
+                p.write_bytes(_make_synthetic_macho_object(
+                    meta_name=name,
+                    meta_ver="2.0.0",
+                    kpi_abi=2,
+                    text_bytes=text_bytes,
+                    text_relocs=text_relocs,
+                    symbols=symbols,
+                ))
+                return p
+
+            # 1) Duplicate local/static _sysctl__nami_cam_ife in both base kernel and kext -> KextLinkError
+            for n_type in (static_def, pext_def, ext_def):
+                k_dup_kern = make_kext(
+                    f"cam_dup_{n_type}",
+                    [("_sysctl__nami_cam_ife", n_type, 1, 0, 0)],
+                )
+                with self.assertRaises(nkl.KextLinkError) as cm:
+                    nkl.prelink_kexts(
+                        kern_path,
+                        [k_dup_kern],
+                        base_va=base_va,
+                        expected_abi=2,
+                        kernel_syms=ksyms,
+                    )
+                msg = str(cm.exception)
+                self.assertIn("duplicate sysctl OID '_sysctl__nami_cam_ife'", msg)
+                self.assertIn("base kernel", msg)
+
+            # 2) Duplicate local/static _sysctl__nami_foo_bar across two peer kexts -> KextLinkError
+            k_peer1 = make_kext("peer_oid_a", [("_sysctl__nami_foo_bar", static_def, 1, 0, 0)])
+            k_peer2 = make_kext("peer_oid_b", [("_sysctl__nami_foo_bar", static_def, 1, 0, 0)])
+            with self.assertRaises(nkl.KextLinkError) as cm:
+                nkl.prelink_kexts(
+                    kern_path,
+                    [k_peer1, k_peer2],
+                    base_va=base_va,
+                    expected_abi=2,
+                    kernel_syms=ksyms,
+                )
+            msg = str(cm.exception)
+            self.assertIn("duplicate sysctl OID '_sysctl__nami_foo_bar'", msg)
+            self.assertIn("peer_oid_a@2.0.0", msg)
+            self.assertIn("peer_oid_b@2.0.0", msg)
+
+            # 3) Strong external symbol colliding with non-exported base kernel symbol -> KextLinkError
+            k_priv_dup = make_kext("priv_collider", [("_kern_priv_helper", ext_def, 1, 0, 0)])
+            with self.assertRaises(nkl.KextLinkError) as cm:
+                nkl.prelink_kexts(
+                    kern_path,
+                    [k_priv_dup],
+                    base_va=base_va,
+                    expected_abi=2,
+                    kernel_syms=ksyms,
+                )
+            msg = str(cm.exception)
+            self.assertIn("_kern_priv_helper", msg)
+            self.assertIn("non-exported", msg)
+
+            # 4) Normal SYSCTL_DECL (N_UNDF reference to _sysctl__nami_cam / _sysctl__nami_cam_children) passes cleanly
+            k_decl = make_kext(
+                "cam_user",
+                [
+                    ("_sysctl__nami_cam", undef_ref, 0, 0, 0),
+                    ("_sysctl__nami_cam_children", undef_ref, 0, 0, 0),
+                    ("_sysctl__nami_cam_unique_leaf", static_def, 1, 0, 0),
+                ],
+            )
+            _, info = nkl.prelink_kexts(
+                kern_path,
+                [k_decl],
+                base_va=base_va,
+                expected_abi=2,
+                kernel_syms=ksyms,
+                extra_exports=["_sysctl__nami_cam", "_sysctl__nami_cam_children"],
+            )
+            self.assertEqual(info["count"], 1)
+
     def test_kernel_symbol_table_tells_statics_from_definitions(self):
         """A kext may reuse the name of a file-local static of the kernel, not of a (private) external."""
         with tempfile.TemporaryDirectory(prefix="nami-kext-symtab-") as td:

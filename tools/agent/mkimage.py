@@ -84,6 +84,48 @@ def die(msg):
     sys.exit(1)
 
 
+def check_host_disk_space(path='/mnt/c', warn_gb=30, min_gb=12):
+    """Warn if free space on host drive `path` is < `warn_gb` GiB; die if < `min_gb` GiB (AGT-14).
+
+    Skipped when `PA_IGNORE_DISK_LOW=1` or when `path` does not exist (non-WSL Linux hosts).
+    Supports env overrides `PA_HOST_DISK_PATH`, `PA_DISK_WARN_GB`, and `PA_DISK_MIN_GB`.
+    Returns `(status, free_gb)` where `status` is `'skipped'`, `'ok'`, or `'warn'`.
+    """
+    if os.environ.get('PA_IGNORE_DISK_LOW', '').strip() == '1':
+        return 'skipped', None
+    env_path = os.environ.get('PA_HOST_DISK_PATH', '').strip()
+    eff_path = env_path or path
+    if not eff_path or not os.path.exists(eff_path):
+        return 'skipped', None
+    if eff_path == '/mnt/c' and not env_path and not os.path.ismount(eff_path):
+        return 'skipped', None
+    env_warn = os.environ.get('PA_DISK_WARN_GB', '').strip()
+    env_min = os.environ.get('PA_DISK_MIN_GB', '').strip()
+    if env_warn:
+        warn_gb = float(env_warn)
+    if env_min:
+        min_gb = float(env_min)
+    try:
+        st = os.statvfs(eff_path)
+    except OSError:
+        return 'skipped', None
+    free_gb = (st.f_bavail * st.f_frsize) / float(1024 ** 3)
+    if free_gb < min_gb:
+        die(
+            f'low host disk space on {eff_path}: {free_gb:.1f} GiB free (< {min_gb:g} GiB minimum). '
+            "Free space with 'pa27 cleanup <ID> --prune-builds' or 'pa27 tidy' "
+            '(or set PA_IGNORE_DISK_LOW=1 to override)'
+        )
+    if free_gb < warn_gb:
+        print(
+            f'mkimage: WARNING: low host disk space on {eff_path}: {free_gb:.1f} GiB free '
+            f"(< {warn_gb:g} GiB threshold). Consider running 'pa27 cleanup <ID> --prune-builds' or 'pa27 tidy'.",
+            file=sys.stderr,
+        )
+        return 'warn', free_gb
+    return 'ok', free_gb
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -674,6 +716,7 @@ def main():
     if not 2 <= len(a) <= 4:
         print(__doc__)
         sys.exit(2)
+    check_host_disk_space()
     name, kdir = a[0], a[1]
     base = a[2] if len(a) > 2 and a[2] not in ('', '-') else default_base_from_manifest()
     clfile = a[3] if len(a) > 3 else None

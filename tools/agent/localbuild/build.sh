@@ -16,6 +16,31 @@ case $T in
 		sed -n '2,9s/^# \{0,1\}//p' "$0"
 		exit 0;;
 esac
+
+# ---- host C:\ (/mnt/c) free-space gate (AGT-14) ----
+_check_host_disk_space() {
+	[ "${PA_IGNORE_DISK_LOW:-0}" = 1 ] && return 0
+	local disk_path="${PA_HOST_DISK_PATH:-/mnt/c}"
+	local warn_gb="${PA_DISK_WARN_GB:-30}"
+	local min_gb="${PA_DISK_MIN_GB:-12}"
+	if [ -z "${PA_HOST_DISK_PATH:-}" ]; then
+		mountpoint -q "$disk_path" 2>/dev/null || return 0
+	else
+		[ -e "$disk_path" ] || return 0
+	fi
+	local avail_bytes avail_gb
+	avail_bytes=$(df -PB1 "$disk_path" 2>/dev/null | awk 'NR==2 {print $4}')
+	case "$avail_bytes" in
+		""|*[!0-9]*) return 0;;
+	esac
+	avail_gb=$((avail_bytes / 1073741824))
+	if [ "$avail_gb" -lt "$min_gb" ]; then
+		die "low host disk space on $disk_path: ${avail_gb} GiB free (< ${min_gb} GiB minimum). Free space with 'pa27 cleanup <ID> --prune-builds' or 'pa27 tidy' (or set PA_IGNORE_DISK_LOW=1 to override)."
+	elif [ "$avail_gb" -lt "$warn_gb" ]; then
+		say "WARNING: low host disk space on $disk_path: ${avail_gb} GiB free (< ${warn_gb} GiB threshold). Consider running 'pa27 cleanup <ID> --prune-builds' or 'pa27 tidy'." >&2
+	fi
+}
+_check_host_disk_space
 if [ "$T" = xnu-tree ]; then
 	REF=${2:-main}; [ -n "${XNU_TREE_URL:-}" ] && REPO_URL=$XNU_TREE_URL
 fi

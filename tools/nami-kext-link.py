@@ -160,15 +160,36 @@ RELEASED_COLLISIONS = {
 }
 
 
+def _is_sysctl_oid_symbol(name: str) -> bool:
+    return name.startswith("_sysctl__")
+
+
 class KernelSymbols(dict):
     """Kernel symbol addresses by name. `exported`: the external and private-external ones, which a kext must not
-    define again (the others are file-local statics). `weak`: the ones that are weak definitions.
+    define again (the others are file-local statics). `all_defined`: every defined (`N_SECT`/`N_ABS`) symbol in
+    the kernel symtab, including non-exported/static ones. `sysctl_oids`: every defined `_sysctl__*` OID symbol
+    in the kernel symtab (including static/private-extern OIDs). `weak`: the ones that are weak definitions.
     `kernel_uuid`: uppercase Mach-O LC_UUID string if present. `build_policy`: SYS-61 enforcement version (>=1)."""
 
-    def __init__(self, symbols=(), exported=(), weak=(), *, kernel_uuid: str | None = None, build_policy: int = 0):
+    def __init__(
+        self,
+        symbols=(),
+        exported=(),
+        weak=(),
+        *,
+        all_defined=None,
+        sysctl_oids=None,
+        kernel_uuid: str | None = None,
+        build_policy: int = 0,
+    ):
         super().__init__(symbols)
         self.exported = frozenset(exported)
         self.weak = frozenset(weak)
+        self.all_defined = frozenset(self.keys()) if all_defined is None else frozenset(all_defined)
+        if sysctl_oids is None:
+            self.sysctl_oids = frozenset(n for n in self.all_defined if _is_sysctl_oid_symbol(n))
+        else:
+            self.sysctl_oids = frozenset(sysctl_oids)
         self.kernel_uuid = kernel_uuid.upper() if kernel_uuid else None
         self.build_policy = int(build_policy)
 
@@ -601,6 +622,8 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
     local_counts: dict[str, int] = {}
     exported: set[str] = set()
     weak: set[str] = set()
+    all_defined: set[str] = set()
+    sysctl_oids: set[str] = set()
     for idx in range(nsyms):
         n_strx, n_type, _n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + idx * 16)
         if n_type & N_STAB:
@@ -614,6 +637,9 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
         name = strtab[n_strx : end if end != -1 else len(strtab)].decode("utf-8", "replace")
         if not name:
             continue
+        all_defined.add(name)
+        if _is_sysctl_oid_symbol(name):
+            sysctl_oids.add(name)
         if n_type & (N_EXT | N_PEXT):
             exported.add(name)
             if n_desc & N_WEAK_DEF:
@@ -648,6 +674,8 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
         syms,
         exported={n for n in exported if n in syms},
         weak=weak,
+        all_defined=all_defined,
+        sysctl_oids=sysctl_oids,
         kernel_uuid=kernel_uuid,
         build_policy=build_policy,
     )
@@ -1031,32 +1059,78 @@ def _resolve_sym_va(
 
 
 def check_kernel_collisions(kexts: list[ParsedKext], kernel_syms: KernelSymbols) -> list[str]:
-    """Refuse an external symbol defined by both a kext and the base kernel (SYS-58).
+    """Refuse duplicate symbols and duplicate sysctl OIDs across base kernel and kexts (SYS-58, AGT-14).
 
     The base kernel is linked before any kext is added, so neither copy can replace the other: kernel callers
     stay on the kernel's, the kext's own callers on the kext's. A weak stub on either side then silently does
-    nothing. Returns one warning for each pair allowed by RELEASED_COLLISIONS.
+    nothing. Likewise, duplicate `_sysctl__*` OID definitions (even `static` / `N_PEXT` ones) silently shadow
+    each other when registered at boot (`SYSCTL_DECL` references are `N_UNDF` and are allowed).
+    Returns one warning for each pair allowed by RELEASED_COLLISIONS.
     """
     warnings: list[str] = []
     errors: list[str] = []
+    peer_sysctl_owners: dict[str, str] = {}
+
     for k in kexts:
+        owner_label = f"{k.meta_name}@{k.meta_version}"
+        seen_sysctl_in_kext: set[str] = set()
+        sysctl_collided: set[str] = set()
+
+        # 1) Defined `_sysctl__*` OID symbols (external, private-extern, or static)
+        for sym in k.symbols:
+            if not (sym.name and _is_sysctl_oid_symbol(sym.name) and (sym.is_defined or sym.is_common)):
+                continue
+            name = sym.name
+            if name in seen_sysctl_in_kext:
+                errors.append(
+                    f"{k.path}: duplicate sysctl OID '{name}' defined multiple times within kext "
+                    f"'{owner_label}'; remove the duplicate definition"
+                )
+                sysctl_collided.add(name)
+                continue
+            seen_sysctl_in_kext.add(name)
+            if name in kernel_syms.sysctl_oids:
+                errors.append(
+                    f"{k.path}: duplicate sysctl OID '{name}' defined in both kext '{owner_label}' "
+                    f"and the base kernel; remove one definition"
+                )
+                sysctl_collided.add(name)
+            prev_owner = peer_sysctl_owners.get(name)
+            if prev_owner is not None:
+                errors.append(
+                    f"{k.path}: duplicate sysctl OID '{name}' defined in both kext '{prev_owner}' "
+                    f"and kext '{owner_label}'; remove one definition"
+                )
+                sysctl_collided.add(name)
+            else:
+                peer_sysctl_owners[name] = owner_label
+
+        # 2) External symbol collisions against base kernel (exported and non-exported)
         for sym in k.symbols:
             if not (sym.is_ext and sym.name and (sym.is_defined or sym.is_common)):
                 continue
             name = sym.name
-            if name not in kernel_syms.exported:
+            if name in sysctl_collided:
                 continue
             kext_weak = sym.is_defined and sym.is_weak_def
-            kern_weak = name in kernel_syms.weak
-            text = (
-                f"'{name}' is defined by both kext '{k.meta_name}@{k.meta_version}' "
-                f"({'weak' if kext_weak else 'strong'}) and the base kernel ({'weak' if kern_weak else 'strong'})"
-            )
-            released = k.meta_version in RELEASED_COLLISIONS.get((k.meta_name, name), ())
-            if released and (kext_weak or kern_weak):
-                warnings.append(f"{text}: the kext's and the kernel's callers use different copies; update this kext")
-            else:
+            if name in kernel_syms.exported:
+                kern_weak = name in kernel_syms.weak
+                text = (
+                    f"'{name}' is defined by both kext '{owner_label}' "
+                    f"({'weak' if kext_weak else 'strong'}) and the base kernel ({'weak' if kern_weak else 'strong'})"
+                )
+                released = k.meta_version in RELEASED_COLLISIONS.get((k.meta_name, name), ())
+                if released and (kext_weak or kern_weak):
+                    warnings.append(f"{text}: the kext's and the kernel's callers use different copies; update this kext")
+                else:
+                    errors.append(f"{k.path}: {text}; remove one definition, or register it through an ops table in core/")
+            elif (not kext_weak) and (name in kernel_syms.all_defined or name in kernel_syms):
+                text = (
+                    f"'{name}' is defined by both kext '{owner_label}' "
+                    f"(strong) and the base kernel (non-exported)"
+                )
                 errors.append(f"{k.path}: {text}; remove one definition, or register it through an ops table in core/")
+
     if errors:
         raise KextLinkError("\n".join(errors))
     return warnings

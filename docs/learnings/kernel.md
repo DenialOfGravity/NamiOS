@@ -173,3 +173,7 @@ Evidence: SYS-64 commits 9004f324..d4d2b643: test_sys64_platform_abi.py (12/12),
 ### L42 · 2026-12-29 00:27 · SYS-62/claude · r27-sys62-5 (A9AC7C6D) · observed
 tools/tests/test_nami_kext.py and test_sys52_sdk_v2_guard.py prelink the checkout's kexts against the one driverless kernel in ~/redfin27-build/work/xnu-nodrivers, which holds whichever branch was built last. After another task builds there, they fail with 'unresolved external symbol' for every core function only your branch has; rebuild with NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers build.sh xnu <your ref> before reading such a failure as a code fault.
 Evidence: 2026-12-29: 3 failures on task/SYS-62 (_nami_gpu_scanout_register) while the slot held task/SYS-64; all passed after rebuilding 44a85648
+
+### L43 · 2026-12-29 01:52 · SYS-61/antigravity · r27-sys61-2 (09E92C44) · observed
+Kext attribution via __builtin_return_address(0) breaks under clang tail-call optimization (b _helper leaves LR in core/nami_startup.c -> 'kernel') and when a core helper registers a value struct on a driver's behalf (e.g. nami_dpu_register -> nami_display_caps); pass a static const char anchor in the caller's __DATA_CONST (nami_iface_decline_at) or the driver's ops pointer instead. Also keep XNU arm64 kernel-stack frames well below 16 KiB: stack-allocating snapshot arrays in sysctl/summary paths triggers Invalid kernel stack pointer.
+Evidence: QEMU virt + Pixel 5 r27-sys61-2 (09E92C44)

@@ -4081,3 +4081,283 @@ TEST(gpu55_g16_binary_archive_roundtrip) {
     }
     BinaryArchive::clearGlobalCache();
 }
+
+// (GPU-55 Stage 2b / G2.6) Dual TEX+IBO: simultaneous sample/read (TEX_CONST) + store (IBO) on the same texture binding.
+TEST(gpu55_g26_dual_tex_ibo) {
+    if (!hasCompiler()) return;
+    static const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64\"\n"
+        "target triple = \"air64-apple-ios16.5.0\"\n";
+
+    std::string dualLl = std::string(hdr) +
+        "declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)\n"
+        "declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)\n"
+        "define void @gpu55_g26_dual_cs(ptr addrspace(1) %tex, ptr addrspace(2) %samp, <2 x i32> %gid) local_unnamed_addr {\n"
+        "  %uv = uitofp <2 x i32> %gid to <2 x float>\n"
+        "  %s = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %samp, <2 x float> %uv, i1 false, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)\n"
+        "  %v = extractvalue { <4 x float>, i8 } %s, 0\n"
+        "  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %tex, <2 x i32> %gid, <4 x float> %v, i32 0, i32 0)\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+        "!2 = !{ptr @gpu55_g26_dual_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7}\n"
+        "!5 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.sample\", !\"air.arg_type_name\", !\"texture2d<float, read_write>\", !\"air.arg_name\", !\"tex\"}\n"
+        "!6 = !{i32 1, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_name\", !\"samp\"}\n"
+        "!7 = !{i32 2, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint2\", !\"air.arg_name\", !\"gid\"}\n";
+
+    std::vector<uint8_t> bc = assembleTestIR("gpu55_g26_dual_cs", dualLl.c_str());
+    CHECK(!bc.empty());
+    std::string why;
+    auto ck = compileAir(bc.data(), bc.size(), &why);
+    if (ck == nullptr) std::printf("       gpu55_g26_dual_cs failed: %s\n", why.c_str());
+    CHECK(ck != nullptr);
+    if (ck == nullptr) return;
+    CHECK_EQ(ck->kernel.textures[0].kind, kTexDual);
+    CHECK(isTexSampled(ck->kernel.textures[0].kind));
+    CHECK(isTexImage(ck->kernel.textures[0].kind));
+    CHECK_EQ(ck->kernel.numTextureSlots, 1u);
+    CHECK(ck->kernel.numIbos >= 1u);
+    CHECK_EQ(ck->kernel.samplerMask, 1u);
+
+    // Dispatch on FakeGpu binding ONE single Texture* at slot 0; FakeGpu validates both TEX_CONST and IBO descriptors.
+    auto fakePtr = std::make_unique<FakeGpu>();
+    FakeGpu* fake = fakePtr.get();
+    Gpu gpu(std::move(fakePtr));
+    auto q = CommandQueue::make(gpu, &why);
+    TextureDesc td;
+    td.format = PixelFormat::kRGBA32Float;
+    td.width = 16;
+    td.height = 16;
+    td.usage = kTextureUsageRead | kTextureUsageWrite;
+    auto tex = Texture::make(gpu, td, &why);
+    Sampler samp{};
+    CHECK(makeSampler(SamplerDesc{}, &samp, &why));
+    CHECK(q != nullptr && tex != nullptr);
+    if (q != nullptr && tex != nullptr) {
+        auto cb = q->commandBuffer();
+        Bindings b;
+        b.textures = {tex.get()};
+        b.samplers = {&samp};
+        const uint32_t groups[3] = {1, 1, 1}, local[3] = {8, 8, 1};
+        CHECK(cb->dispatch(ck->kernel, groups, local, b));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(fake->stats().faults, 0u);
+    }
+}
+
+// (GPU-55 Stage 2b / G2.6) Bindless / runtime-indexed texture arrays:
+// 1. Argument-buffer runtime-indexed texture array (CoreRE shadowMaps shape) in FS + FakeGpu draw validation.
+// 2. Direct runtime-indexed array<texture2d<float>, 4> parameter in CS + FakeGpu dispatch validation.
+TEST(gpu55_g26_bindless_texture_arrays) {
+    if (!hasCompiler()) return;
+    using namespace a6xx;
+    static const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64\"\n"
+        "target triple = \"air64-apple-ios16.5.0\"\n";
+
+    // 1. Unbounded argbuf array of texture structs (e.g. CoreRE shadowMaps[idx].texture) in a fragment stage.
+    std::string argbufFsLl = std::string(hdr) +
+        "declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)\n"
+        "define <4 x float> @gpu55_g26_bindless_fs(ptr addrspace(1) %ab, ptr addrspace(2) %params, ptr addrspace(2) %samp) local_unnamed_addr {\n"
+        "  %idx = load i32, ptr addrspace(2) %params, align 4\n"
+        "  %idx64 = zext i32 %idx to i64\n"
+        "  %ep = getelementptr inbounds ptr addrspace(1), ptr addrspace(1) %ab, i64 %idx64\n"
+        "  %tex = load ptr addrspace(1), ptr addrspace(1) %ep, align 8\n"
+        "  %s = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %samp, <2 x float> <float 0.5, float 0.5>, i1 false, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)\n"
+        "  %v = extractvalue { <4 x float>, i8 } %s, 0\n"
+        "  ret <4 x float> %v\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.fragment = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+        "!2 = !{ptr @gpu55_g26_bindless_fs, !3, !4}\n"
+        "!3 = !{!10}\n"
+        "!10 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"out\"}\n"
+        "!4 = !{!5, !8, !9}\n"
+        "!5 = !{i32 0, !\"air.indirect_buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.struct_type_info\", !6, !\"air.arg_type_size\", i32 8, !\"air.arg_type_align_size\", i32 8, !\"air.arg_type_name\", !\"ShadowMap\", !\"air.arg_name\", !\"shadowMaps\"}\n"
+        "!6 = !{i32 0, i32 8, i32 0, !\"texture2d<float, sample>\", !\"texture\", !\"air.indirect_argument\", !7}\n"
+        "!7 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d<float, sample>\", !\"air.arg_name\", !\"texture\"}\n"
+        "!8 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"params\"}\n"
+        "!9 = !{i32 2, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_name\", !\"samp\"}\n";
+
+    std::vector<uint8_t> fsBc = assembleTestIR("gpu55_g26_bindless_fs", argbufFsLl.c_str());
+    CHECK(!fsBc.empty());
+    std::string why;
+    auto fsStage = compileStage(fsBc.data(), fsBc.size(), &why, {}, 0);
+    if (fsStage == nullptr) std::printf("       gpu55_g26_bindless_fs failed: %s\n", why.c_str());
+    CHECK(fsStage != nullptr);
+    if (fsStage != nullptr) {
+        CHECK_EQ(fsStage->stage.k.bindlessTex, 1u);
+        CHECK_EQ(fsStage->stage.k.bindlessSamp, 1u);
+        CHECK_EQ(fsStage->stage.k.numBindlessArrays, 1u);
+        CHECK_EQ(fsStage->stage.k.bindlessArrays[0].descSet, 0u);
+        CHECK_EQ(fsStage->stage.k.bindlessArrays[0].baseSlot, 16u);
+        CHECK_EQ(fsStage->stage.k.bindlessArrays[0].argbufSet, 0);
+        CHECK_EQ(fsStage->stage.k.bindlessArrays[0].stride, 8u);
+        CHECK_EQ(fsStage->stage.k.bindlessArrays[0].count, 0u);
+
+        // Draw on FakeGpu with 3 textures encoded in the argbuf -> verifies SP_FS_CONFIG bindless bits
+        // and SP_BINDLESS_BASE[0] + HLSQ_BINDLESS_BASE[0] descriptor table contents!
+        auto fakePtr = std::make_unique<FakeGpu>();
+        FakeGpu* fake = fakePtr.get();
+        Gpu gpu(std::move(fakePtr));
+        auto q = CommandQueue::make(gpu, &why);
+        TextureDesc rtd;
+        rtd.format = PixelFormat::kBGRA8Unorm;
+        rtd.width = 16; rtd.height = 16;
+        rtd.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto rt = Texture::make(gpu, rtd, &why);
+        TextureDesc td;
+        td.format = PixelFormat::kRGBA8Unorm;
+        td.width = 8; td.height = 8;
+        td.usage = kTextureUsageRead;
+        auto t0 = Texture::make(gpu, td, &why);
+        auto t1 = Texture::make(gpu, td, &why);
+        auto t2 = Texture::make(gpu, td, &why);
+        auto abBuf = newBuffer(gpu, 64, &why);
+        auto paramBuf = newBuffer(gpu, 64, &why);
+        Sampler samp{};
+        CHECK(makeSampler(SamplerDesc{}, &samp, &why));
+        CHECK(q != nullptr && rt != nullptr && t0 != nullptr && t1 != nullptr && t2 != nullptr && abBuf != nullptr && paramBuf != nullptr);
+        if (q != nullptr && rt != nullptr && t0 != nullptr && t1 != nullptr && t2 != nullptr && abBuf != nullptr && paramBuf != nullptr) {
+            uint64_t ids[3] = {t0->resourceId(), t1->resourceId(), t2->resourceId()};
+            std::memcpy(abBuf->contents(), ids, sizeof(ids));
+            uint32_t idxVal = 2;
+            std::memcpy(paramBuf->contents(), &idxVal, sizeof(idxVal));
+            std::vector<uint8_t> vsBc = bitcodeOf("tri_color_vs");
+            auto vsStage = std::shared_ptr<CompiledStage>(compileStage(vsBc.data(), vsBc.size(), &why, {}, 0));
+            auto fsShared = std::shared_ptr<CompiledStage>(std::move(fsStage));
+            CHECK(vsStage != nullptr);
+            if (vsStage != nullptr) {
+                auto prog = linkProgram(vsStage, fsShared, PixelFormat::kBGRA8Unorm, &why);
+                CHECK(prog != nullptr);
+                if (prog != nullptr) {
+                    auto cb = q->commandBuffer();
+                    RenderPass rp;
+                    rp.color0 = rt.get();
+                    rp.load = LoadAction::kClear;
+                    Draw dr;
+                    dr.vertexCount = 3;
+                    dr.viewport = Viewport{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f};
+                    dr.scissor = Scissor{0, 0, 16, 16};
+                    Bindings fsb;
+                    fsb.buffers = {Binding{abBuf.get(), 0}, Binding{paramBuf.get(), 0}};
+                    fsb.samplers = {&samp};
+                    CHECK(cb->draw(prog->program, rp, dr, Bindings{}, fsb));
+                    cb->encoderEnd();
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                    CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+                    CHECK_EQ(fake->stats().faults, 0u);
+                    const uint32_t fsCfg = fake->registerNow(REG_A6XX_SP_FS_CONFIG);
+                    CHECK((fsCfg & A6XX_SP_FS_CONFIG_BINDLESS_TEX) != 0u);
+                    CHECK((fsCfg & A6XX_SP_FS_CONFIG_BINDLESS_SAMP) != 0u);
+                    const uint64_t spBase = uint64_t(fake->registerNow(regSpBindlessBase(0))) |
+                                            (uint64_t(fake->registerNow(regSpBindlessBase(0) + 1)) << 32);
+                    const uint64_t hlsqBase = uint64_t(fake->registerNow(regHlsqBindlessBase(0))) |
+                                              (uint64_t(fake->registerNow(regHlsqBindlessBase(0) + 1)) << 32);
+                    CHECK_EQ(spBase, hlsqBase);
+                    CHECK_EQ(spBase & 3ull, uint64_t(A6XX_BINDLESS_DESCRIPTOR_64B));
+                    CHECK((spBase & ~3ull) != 0ull);
+                }
+            }
+        }
+    }
+
+    // 2. Direct runtime-indexed array<texture2d<float>, 4> parameter in a compute kernel.
+    std::string directCsLl = std::string(hdr) +
+        "declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)\n"
+        "define void @gpu55_g26_direct_arr_cs([4 x ptr addrspace(1)] %texs, ptr addrspace(2) %samp, ptr addrspace(1) %out, i32 %tid) local_unnamed_addr {\n"
+        "  %slot = alloca [4 x ptr addrspace(1)], align 8\n"
+        "  store [4 x ptr addrspace(1)] %texs, ptr %slot, align 8\n"
+        "  %i = and i32 %tid, 3\n"
+        "  %i64 = zext i32 %i to i64\n"
+        "  %ep = getelementptr inbounds [4 x ptr addrspace(1)], ptr %slot, i64 0, i64 %i64\n"
+        "  %tex = load ptr addrspace(1), ptr %ep, align 8\n"
+        "  %s = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %samp, <2 x float> <float 0.5, float 0.5>, i1 false, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)\n"
+        "  %v = extractvalue { <4 x float>, i8 } %s, 0\n"
+        "  %tid64 = zext i32 %tid to i64\n"
+        "  %dst = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %tid64\n"
+        "  store <4 x float> %v, ptr addrspace(1) %dst, align 16\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 9, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+        "!2 = !{ptr @gpu55_g26_direct_arr_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7, !8}\n"
+        "!5 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 4, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d<float, sample>\", !\"air.arg_name\", !\"texs\"}\n"
+        "!6 = !{i32 1, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_name\", !\"samp\"}\n"
+        "!7 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.write\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"out\"}\n"
+        "!8 = !{i32 3, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+
+    std::vector<uint8_t> csBc = assembleTestIR("gpu55_g26_direct_arr_cs", directCsLl.c_str());
+    CHECK(!csBc.empty());
+    why.clear();
+    auto ck = compileAir(csBc.data(), csBc.size(), &why);
+    if (ck == nullptr) std::printf("       gpu55_g26_direct_arr_cs failed: %s\n", why.c_str());
+    CHECK(ck != nullptr);
+    if (ck != nullptr) {
+        CHECK_EQ(ck->kernel.bindlessTex, 1u);
+        CHECK_EQ(ck->kernel.bindlessSamp, 1u);
+        CHECK_EQ(ck->kernel.numBindlessArrays, 1u);
+        CHECK_EQ(ck->kernel.bindlessArrays[0].argbufSet, -1);
+        CHECK_EQ(ck->kernel.bindlessArrays[0].directBase, 0u);
+        CHECK_EQ(ck->kernel.bindlessArrays[0].count, 4u);
+        CHECK_EQ(ck->kernel.bindlessArrays[0].descSet, 0u);
+        CHECK_EQ(ck->kernel.bindlessArrays[0].baseSlot, 16u);
+
+        auto fakePtr = std::make_unique<FakeGpu>();
+        FakeGpu* fake = fakePtr.get();
+        Gpu gpu(std::move(fakePtr));
+        auto q = CommandQueue::make(gpu, &why);
+        TextureDesc td;
+        td.format = PixelFormat::kRGBA8Unorm;
+        td.width = 8; td.height = 8;
+        td.usage = kTextureUsageRead;
+        auto t0 = Texture::make(gpu, td, &why);
+        auto t1 = Texture::make(gpu, td, &why);
+        auto t2 = Texture::make(gpu, td, &why);
+        auto t3 = Texture::make(gpu, td, &why);
+        auto outBuf = newBuffer(gpu, 4096, &why);
+        Sampler samp{};
+        CHECK(makeSampler(SamplerDesc{}, &samp, &why));
+        CHECK(q != nullptr && t0 != nullptr && t1 != nullptr && t2 != nullptr && t3 != nullptr && outBuf != nullptr);
+        if (q != nullptr && t0 != nullptr && t1 != nullptr && t2 != nullptr && t3 != nullptr && outBuf != nullptr) {
+            auto cb = q->commandBuffer();
+            Bindings b;
+            b.buffers = {Binding{outBuf.get(), 0}};
+            b.textures = {t0.get(), t1.get(), t2.get(), t3.get()};
+            b.samplers = {&samp};
+            const uint32_t groups[3] = {1, 1, 1}, local[3] = {16, 1, 1};
+            CHECK(cb->dispatch(ck->kernel, groups, local, b));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+            CHECK_EQ(fake->stats().faults, 0u);
+            const uint32_t csCfg = fake->registerNow(REG_A6XX_SP_CS_CONFIG);
+            CHECK((csCfg & A6XX_SP_CS_CONFIG_BINDLESS_TEX) != 0u);
+            CHECK((csCfg & A6XX_SP_CS_CONFIG_BINDLESS_SAMP) != 0u);
+            const uint64_t spCsBase = uint64_t(fake->registerNow(regSpCsBindlessBase(0))) |
+                                      (uint64_t(fake->registerNow(regSpCsBindlessBase(0) + 1)) << 32);
+            const uint64_t hlsqCsBase = uint64_t(fake->registerNow(regHlsqCsBindlessBase(0))) |
+                                        (uint64_t(fake->registerNow(regHlsqCsBindlessBase(0) + 1)) << 32);
+            CHECK_EQ(spCsBase, hlsqCsBase);
+            CHECK_EQ(spCsBase & 3ull, uint64_t(A6XX_BINDLESS_DESCRIPTOR_64B));
+            CHECK((spCsBase & ~3ull) != 0ull);
+        }
+    }
+}

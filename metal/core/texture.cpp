@@ -388,6 +388,50 @@ TextureLevel textureLevel(const FormatInfo& format, uint32_t width, uint32_t hei
     return out;
 }
 
+// (GPU-55 G2.6) Adreno 620 fdl6_layout 3D mipmap layout (Mesa fd6_layout.c:250-290):
+// level-major storage where each level l has w_l = max(1, w >> l), h_l = max(1, h >> l), d_l = max(1, d >> l),
+// per-slice pitch reduces by 4x per mip until pitch stops halving, height alignment breaks, or size drops below 4096,
+// clamping thereafter at min_3d_layer_size (written to TEX_CONST_3_MIN_LAYERSZ).
+TextureLevel3d textureLevel3d(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t depth, uint32_t levels, uint32_t level) {
+    const uint64_t align = 64ull * format.bytesPerPixel;
+    const uint64_t pitch0 = texturePitch(format, width);
+    uint64_t offset = 0;
+    uint64_t size0_0 = 0;
+    uint64_t min3dLayerSize = 0;
+    uint64_t prevPitch = 0;
+    TextureLevel3d out{};
+    for (uint32_t l = 0; l <= level; l++) {
+        const uint32_t w = std::max<uint32_t>(1, width >> l);
+        const uint32_t h = std::max<uint32_t>(1, height >> l);
+        const uint32_t d = std::max<uint32_t>(1, depth >> l);
+        const uint64_t pitch = (std::max<uint64_t>(1, pitch0 >> l) + align - 1) / align * align;
+        uint64_t nblocksy = blocksDown(format, h);
+        if (l == levels - 1) nblocksy = (nblocksy + 3) / 4 * 4;
+        uint64_t sliceSize = 0;
+        if (l == 0) {
+            sliceSize = (nblocksy * pitch + 4095) / 4096 * 4096;
+            size0_0 = sliceSize;
+        } else if (min3dLayerSize != 0) {
+            sliceSize = min3dLayerSize;
+        } else {
+            const uint32_t shift = l * 2;
+            sliceSize = shift < 64 ? std::max<uint64_t>(1, size0_0 >> shift) : 1;
+            if (pitch != prevPitch / 2) min3dLayerSize = sliceSize = nblocksy * pitch;
+            if (sliceSize < nblocksy * pitch) min3dLayerSize = sliceSize = nblocksy * pitch;
+            if ((sliceSize & 4095ull) != 0) min3dLayerSize = sliceSize = (sliceSize + 4095) / 4096 * 4096;
+        }
+        out = TextureLevel3d{offset, pitch, sliceSize, w, h, d};
+        offset += sliceSize * d;
+        prevPitch = pitch;
+    }
+    return out;
+}
+
+uint64_t textureBytes3d(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t depth, uint32_t levels) {
+    const TextureLevel3d last = textureLevel3d(format, width, height, depth, levels, levels - 1);
+    return last.offset + last.sliceBytes * last.depth;
+}
+
 namespace {
 // the tiled planes' layout by the bytes of a pixel, all its samples counted (fdl6_tile_alignment): cpp 1 a pitch to 128 bytes
 // and rows to 32, cpp 2 to 256 and 16, more to 64 pixels and 16
@@ -476,12 +520,11 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         refuse(why, "a cube array of " + n(desc.width) + " x " + n(desc.height) + " with " + n(desc.depth) + " faces: square faces, 6 a cube");
         return false;
     }
-    // (a 3D texture's levels shrink in depth too -- fdl6 lays them level-major -- and are not served; an array's or a
-    // cube's are each layer's own chain, layer after layer: sliceBytes)
-    if (slices && (desc.depth == 0 || desc.depth > 2048 || ((desc.type == TextureType::k3D || multisample) && desc.mipLevels != 1))) {
+    // (GPU-55 G2.6) 3D textures support mipLevels > 1 via fdl6 level-major layout (textureLevel3d); multisample stays 1 level.
+    if (slices && (desc.depth == 0 || desc.depth > 2048 || (multisample && desc.mipLevels != 1))) {
         refuse(why, std::string(desc.type == TextureType::k3D ? "a 3D texture " : "a 2D array of ") + n(desc.depth) +
                         (desc.type == TextureType::k3D ? " deep" : " layers") + " of " + n(desc.mipLevels) +
-                        " levels: 1 to 2048 slices are served, of one level for a 3D texture");
+                        " levels: 1 to 2048 slices are served");
         return false;
     }
     if (!slices && desc.depth != 1) {
@@ -542,7 +585,9 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         return false;
     }
     uint32_t most = 1;
-    while ((std::max(desc.width, desc.height) >> most) != 0) most++;   // floor(log2(max(w, h))) + 1
+    const uint32_t maxDim = desc.type == TextureType::k3D ? std::max(desc.width, std::max(desc.height, desc.depth))
+                                                          : std::max(desc.width, desc.height);
+    while ((maxDim >> most) != 0) most++;   // floor(log2(max(w, h[, d]))) + 1
     if (desc.mipLevels == 0 || desc.mipLevels > most || desc.mipLevels > 16) {
         refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " texture of " + n(desc.mipLevels) + " mip levels: 1 to " + n(std::min<uint32_t>(most, 16)) +
                         " (down to 1 x 1, and MIPLVLS holds 16)");
@@ -613,7 +658,9 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                                                                      : depthBytes(*info, desc.width, desc.height))
                            : desc.mipLevels > 1 ? textureBytes(*info, desc.width, desc.height, desc.mipLevels)
                                                 : (uint64_t(blocksDown(*info, desc.height)) * pitch + 4095) / 4096 * 4096;
-    uint64_t bytes = slices ? layer * desc.depth : textureBytes(*info, memoryWidth, desc.height, desc.mipLevels);
+    uint64_t bytes = (desc.type == TextureType::k3D && desc.mipLevels > 1)
+                         ? textureBytes3d(*info, desc.width, desc.height, desc.depth, desc.mipLevels)
+                         : (slices ? layer * desc.depth : textureBytes(*info, memoryWidth, desc.height, desc.mipLevels));
     if (info->depth && desc.samples > 1) {
         // a multisample depth layout is fdl6's tiled one at cpp 4 * samples: the pitch aligned to 64 such texels
         // (fdl6_tile_alignment's pitchalign = log2(cpp)), its rows counted to 16, the layer 4096-aligned
@@ -715,19 +762,21 @@ std::shared_ptr<Texture> Texture::inHeap(std::shared_ptr<Buffer> buffer, uint64_
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     if (!plan(desc, &info, &pitch, &bytes, why)) return nullptr;
-    if (desc.compressed || info->depth || info->twoPlane || info->blockW != 1 || info->xr != 0 || desc.mipLevels != 1 || desc.samples != 1 ||
-        (desc.usage & kTextureUsageRenderTarget) != 0) {
-        refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) +
-                        " in a heap's memory: one level of an uncompressed colour format, single-sampled, not a render target, is what is placed");
+    // (GPU-55 G2.5) Allow all non-UBWC linear/tiled textures (including render targets, mipmaps, depth/stencil,
+    // multisample, block-compressed, 3D, cube, and arrays) inside a placement or automatic heap BO at 4 KiB alignment.
+    if (desc.compressed || info->twoPlane || info->pvrtcBpp != 0 || info->xr != 0) {
+        refuse(why, std::string("a ") + info->name + " texture in a heap's memory: uncompressed/block/depth layouts without UBWC, two-plane, PVRTC or XR are served");
         return nullptr;
     }
-    if (offset % 4096 != 0 || offset > buffer->length() || bytes > buffer->length() - offset) {
-        refuse(why, n(bytes) + " bytes at offset " + n(offset) + " of a heap of " + n(buffer->length()) + ": a page's multiple, inside the heap, is what is placed");
+    if (buffer == nullptr || offset % 4096 != 0 || offset > buffer->length() || bytes > buffer->length() - offset) {
+        refuse(why, n(bytes) + " bytes at offset " + n(offset) + " of a heap of " + n(buffer != nullptr ? buffer->length() : 0) + ": a page's multiple, inside the heap, is what is placed");
         return nullptr;
     }
     if (bytesOut != nullptr) *bytesOut = bytes;
     // (the buffer is not setOwned: what HM_REUSE knows of shared memory holds within one command buffer)
-    return adopt(new Texture(std::move(buffer), desc, info, pitch, offset, tightPitchAlign(desc, *info, pitch)));
+    Texture* t = new Texture(std::move(buffer), desc, info, pitch, offset, tightPitchAlign(desc, *info, pitch));
+    t->bytes_ = bytes;
+    return adopt(t);
 }
 
 namespace {
@@ -870,6 +919,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
     }
     buffer->setOwned(true);   // (GPU-33) HM_REUSE
     Texture* t = new Texture(std::move(buffer), desc, info, pitch, 0, tightPitchAlign(desc, *info, pitch));
+    t->bytes_ = bytes;
     if (depthFlagBytes != 0) {
         t->ubwcOffset_ = depthFlagsAt, t->ubwcPitch_ = depthFlagPitch, t->ubwcLayerSize_ = depthFlagBytes;
         // (zeroed as a compressed colour target's: what flags of another texture describe is not what lies under them)
@@ -927,6 +977,10 @@ TextureLevel Texture::level(uint32_t l) const {
     // (upstream 984e334ee) clamp past-the-end levels so callers asking before refusing never spin on 0xffffffff
     l = std::min(l, desc_.mipLevels - 1);
     if (info_->depth) return depthLevel(*info_, desc_.width, desc_.height, l);
+    if (desc_.type == TextureType::k3D) {
+        const TextureLevel3d L = textureLevel3d(*info_, desc_.width, desc_.height, desc_.depth, desc_.mipLevels, l);
+        return TextureLevel{L.offset, L.pitch, L.width, L.height};
+    }
     return textureLevel(*info_, desc_.width, desc_.height, desc_.mipLevels, l);
 }
 
@@ -1151,12 +1205,31 @@ uint64_t Texture::sliceBytes() const {
         return desc_.samples > 1 ? tiledBytes(info_->bytesPerPixel * desc_.samples, desc_.width, desc_.height)
                                  : depthBytes(*info_, desc_.width, desc_.height);
     }
+    if (desc_.type == TextureType::k3D && desc_.mipLevels > 1) {
+        return textureLevel3d(*info_, desc_.width, desc_.height, desc_.depth, desc_.mipLevels, 0).sliceBytes;
+    }
     if (desc_.mipLevels > 1 && desc_.type != TextureType::k3D) return textureBytes(*info_, desc_.width, desc_.height, desc_.mipLevels);
     return (uint64_t(blocksDown(*info_, desc_.height)) * pitch_ + 4095) / 4096 * 4096;
 }
 
+uint64_t Texture::sliceBytes(uint32_t l) const {
+    if (desc_.type == TextureType::k3D && desc_.mipLevels > 1) {
+        l = std::min(l, desc_.mipLevels - 1);
+        return textureLevel3d(*info_, desc_.width, desc_.height, desc_.depth, desc_.mipLevels, l).sliceBytes;
+    }
+    return sliceBytes();
+}
+
+uint32_t Texture::levelDepth(uint32_t l) const {
+    if (desc_.type == TextureType::k3D) {
+        l = std::min(l, desc_.mipLevels > 0 ? desc_.mipLevels - 1 : 0u);
+        return std::max<uint32_t>(1, desc_.depth >> l);
+    }
+    return desc_.depth;
+}
+
 namespace {
-bool slicesFit(const Texture& t, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerRow, uint64_t bytesPerImage,
+bool slicesFit(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerRow, uint64_t bytesPerImage,
                std::string* why) {
     if (t.type() != TextureType::k3D && t.type() != TextureType::k2DArray && t.type() != TextureType::kCube && t.type() != TextureType::k1DArray &&
         t.type() != TextureType::kCubeArray) {
@@ -1169,8 +1242,10 @@ bool slicesFit(const Texture& t, uint32_t x, uint32_t y, uint32_t z, uint32_t w,
     if (t.info().twoPlane || t.info().xr >= 5) return refuse(why, std::string("a ") + t.info().name + " texture is two planes of different sizes");
     if (t.info().blockW > 1 || t.info().pvrtcBpp != 0) return refuse(why, std::string("a ") + t.info().name + " texture's slices are block-compressed");
     if (t.contents() == nullptr) return refuse(why, "the texture's memory is mapped nowhere in this process");
-    if (uint64_t(z) + d > t.depth() || d == 0) {
-        return refuse(why, n(d) + " slices from " + n(z) + " of a " + (t.type() == TextureType::k3D ? "3D texture " : "2D array ") + n(t.depth()) +
+    if (level >= t.levels()) return refuse(why, "mip level " + n(level) + " of a texture of " + n(t.levels()));
+    const uint32_t maxD = t.levelDepth(level);
+    if (uint64_t(z) + d > maxD || d == 0) {
+        return refuse(why, n(d) + " slices from " + n(z) + " of a " + (t.type() == TextureType::k3D ? "3D texture " : "2D array ") + n(maxD) +
                                (t.type() == TextureType::k3D ? " deep" : " layers"));
     }
     uint64_t minImageBytes = 0;
@@ -1184,12 +1259,13 @@ bool slicesFit(const Texture& t, uint32_t x, uint32_t y, uint32_t z, uint32_t w,
 
 bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, const void* bytes,
                             uint64_t bytesPerRow, uint64_t bytesPerImage, std::string* why) {
-    if (!slicesFit(*this, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
+    if (!slicesFit(*this, level, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
     if (surface_ != 0 && buffer_ != nullptr) buffer_->bo().cpuAccess();
     const TextureLevel L = this->level(level);
+    const uint64_t sBytes = sliceBytes(level);
     const uint64_t row = uint64_t(w) * info_->bytesPerPixel;
     for (uint32_t s = 0; s < d; s++) {
-        auto* dst = static_cast<uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sliceBytes() + uint64_t(y) * L.pitch + uint64_t(x) * info_->bytesPerPixel;
+        auto* dst = static_cast<uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sBytes + uint64_t(y) * L.pitch + uint64_t(x) * info_->bytesPerPixel;
         auto* src = static_cast<const uint8_t*>(bytes) + uint64_t(s) * bytesPerImage;
         for (uint32_t r = 0; r < h; r++) {
             memcpy(dst + uint64_t(r) * L.pitch, src + uint64_t(r) * bytesPerRow, row);
@@ -1232,12 +1308,13 @@ bool Texture::sourceBytes(uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerR
 
 bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, void* bytes, uint64_t bytesPerRow,
                          uint64_t bytesPerImage, std::string* why) const {
-    if (!slicesFit(*this, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
+    if (!slicesFit(*this, level, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
     if (surface_ != 0 && buffer_ != nullptr) buffer_->bo().cpuAccess();
     const TextureLevel L = this->level(level);
+    const uint64_t sBytes = sliceBytes(level);
     const uint64_t row = uint64_t(w) * info_->bytesPerPixel;
     for (uint32_t s = 0; s < d; s++) {
-        const auto* src = static_cast<const uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sliceBytes() + uint64_t(y) * L.pitch +
+        const auto* src = static_cast<const uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sBytes + uint64_t(y) * L.pitch +
                           uint64_t(x) * info_->bytesPerPixel;
         auto* dst = static_cast<uint8_t*>(bytes) + uint64_t(s) * bytesPerImage;
         for (uint32_t r = 0; r < h; r++) memcpy(dst + uint64_t(r) * bytesPerRow, src + uint64_t(r) * L.pitch, row);
@@ -1269,10 +1346,12 @@ a6xx::TexConst Texture::sampledDescriptor() const {
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_1D);
     }
     if (desc_.type == TextureType::k3D) {
-        // fdl6_view_init's 3D view (fd6_view.c:172-177, 247-249, 308-310): DEPTH the slices, ARRAY_PITCH one slice, and
-        // MIN_LAYERSZ the last level's slice -- the one level's here
+        // fdl6_view_init's 3D view (fd6_view.c:172-177, 247-249, 308-310): DEPTH the slices, ARRAY_PITCH level 0's slice,
+        // and MIN_LAYERSZ the last mip level's slice size (fdl6_layout.c:262-286)
+        const uint64_t slice0 = sliceBytes(0);
+        const uint64_t minLayerSz = sliceBytes(desc_.mipLevels > 0 ? desc_.mipLevels - 1 : 0u);
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_3D);
-        d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sliceBytes())) | A6XX_TEX_CONST_3_MIN_LAYERSZ(uint32_t(sliceBytes()));
+        d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(slice0)) | A6XX_TEX_CONST_3_MIN_LAYERSZ(uint32_t(minLayerSz));
         d.dword[5] = (d.dword[5] & ~A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_DEPTH(desc_.depth);
     }
     if (desc_.type == TextureType::kCube || desc_.type == TextureType::kCubeArray) {
@@ -1418,7 +1497,14 @@ a6xx::TexConst Texture::storageDescriptor() const {
 
 a6xx::TexConst Texture::storageDescriptor(uint32_t level) const {
     const TextureLevel L = this->level(level);
-    return image2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+    a6xx::TexConst d = image2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+    if (desc_.type == TextureType::k3D) {
+        const uint64_t sBytes = sliceBytes(level);
+        d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_3D);
+        d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sBytes)) | A6XX_TEX_CONST_3_MIN_LAYERSZ(uint32_t(sBytes));
+        d.dword[5] = (d.dword[5] & ~A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_DEPTH(levelDepth(level));
+    }
+    return d;
 }
 
 bool Texture::isShaped(const KernelTexture& t) const {

@@ -144,7 +144,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0, bool lay
     const TextureLevel L = t.level(level);
     MrtWords m{};
     // (a layer, a face or a depth plane: the slices are one 2D layout each, sliceBytes apart -- fd6_layout.c's layer_size)
-    const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes() : 0);
+    const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes(level) : 0);
     // (redfin ws-hm-ubwc) a compressed target's swap is WZYX, as fd6_color_swap gives it for every tiled layout ("CCU
     // ignores swap and always uses WZYX when tiled", fd6_format_table.c): the order the TP's WZYX descriptor
     // (ubwcDescriptor), the 2D engine's UBWC source and destination, and the fill all take the layout in
@@ -157,7 +157,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0, bool lay
         m.flagPitch = A6XX_RB_MRT_FLAG_BUFFER_PITCH_PITCH(t.flagPitch()) | A6XX_RB_MRT_FLAG_BUFFER_PITCH_ARRAY_PITCH(t.flagLayerSize() >> 2);
     }
     m.pitch = rbMrtPitch(uint32_t(L.pitch));
-    m.arrayPitch = rbMrtArrayPitch(uint32_t(layered ? t.sliceBytes() : t.buffer()->length()));   // (GPU-44: a layered pass's layer is this far from the last)
+    m.arrayPitch = rbMrtArrayPitch(uint32_t(layered ? t.sliceBytes(level) : t.buffer()->length()));   // (GPU-44: a layered pass's layer is this far from the last)
     m.baseLo = uint32_t(base);
     m.baseHi = uint32_t(base >> 32);
     m.baseGmem = 0;
@@ -190,7 +190,7 @@ bool checkStage(const Stage& s, std::string* why, uint8_t rotation = 0) {
         return refuse(why, name() + " names texture or sampler indices past " + n(kMaxTextureSlots - 1) + ": the tables hold " + n(kMaxTextureSlots));
     }
     for (uint32_t i = k.numTextureSlots; i < kMaxTextureSlots; i++) {
-        if (k.textures[i].kind == kTexSampled) {
+        if (isTexSampled(k.textures[i].kind)) {
             return refuse(why, name() + " samples texture " + n(i) + " past its numTextureSlots of " + n(k.numTextureSlots) + ": the stage's tables disagree");
         }
     }
@@ -832,7 +832,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
     auto name = [&fs]() { return std::string(stageName(fs)); };
     for (uint32_t t = 0; t < out->numTex; t++) {
         const KernelTexture& kt = k.textures[t];
-        if (kt.kind != kTexSampled) {
+        if (!isTexSampled(kt.kind)) {
             memset(out->texWords[t], 0, 64);
             continue;
         }
@@ -929,7 +929,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         if (pf.cmd != TEX_PREFETCH_SAM) {
             return refuse(why, name() + "'s prefetch " + n(i) + " is not a plain sample (TEX_PREFETCH_SAM): no other prefetch is written here");
         }
-        if (pf.texId >= out->numTex || k.textures[pf.texId].kind != kTexSampled || ((k.samplerMask >> pf.sampId) & 1) == 0) {
+        if (pf.texId >= out->numTex || !isTexSampled(k.textures[pf.texId].kind) || ((k.samplerMask >> pf.sampId) & 1) == 0) {
             return refuse(why, name() + "'s prefetch " + n(i) + " samples texture " + n(pf.texId) + " with sampler " + n(pf.sampId) +
                                    ": not a texture and a sampler the FS declares");
         }
@@ -1033,10 +1033,10 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
             }
             out->count = std::max(out->count, tableSlot + 1);
         }
-        // Storage images (DSP-12): Metal [[texture(i)]] declared write/read_write sits at IBO numSsbos + i.
+        // Storage images (DSP-12 / GPU-55 G2.6): Metal [[texture(i)]] declared write/read_write (or dual sample+store) sits at IBO numSsbos + i.
         for (uint32_t tableSlot = s->k.numSsbos; tableSlot < s->k.numIbos; tableSlot++) {
             const uint32_t i = tableSlot - s->k.numSsbos;
-            if (i < kMaxTextureSlots && s->k.textures[i].kind == kTexImage) {
+            if (i < kMaxTextureSlots && isTexImage(s->k.textures[i].kind)) {
                 const KernelTexture& kt = s->k.textures[i];
                 if (i >= b->textures.size() || b->textures[i] == nullptr) {
                     return refuse(why, std::string(stageName(*s)) + ": no texture bound at index " + n(i) + " (an image it addresses)");
@@ -1301,7 +1301,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
     const bool wholeLayout = tile != TILE6_LINEAR && target.samples() > 1;
     const uint32_t W = wholeLayout ? uint32_t(L.pitch / f.bytesPerPixel) : L.width * target.samples();
     const uint32_t H = wholeLayout ? (L.height + 15) / 16 * 16 : L.height;
-    const uint64_t at = target.levelAddress(level) + (slice != 0 ? uint64_t(slice) * target.sliceBytes() : 0);
+    const uint64_t at = target.levelAddress(level) + (slice != 0 ? uint64_t(slice) * target.sliceBytes(level) : 0);
     const uint32_t blit = rb2dBlitCntlClear(colorFmt(f), c.ifmt);
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
@@ -2523,8 +2523,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
         else if (ibos.count != 0) reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
-        const uint32_t pc[5] = {spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numIbos), hlsqVsCntl(vs.k.constlen),
-                                spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numIbos), hlsqFsCntl(fs.k.constlen), ibos.count};
+        const uint32_t pc[5] = {spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numIbos, vs.k.bindlessTex != 0, vs.k.bindlessSamp != 0),
+                                hlsqVsCntl(vs.k.constlen),
+                                spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numIbos, fs.k.bindlessTex != 0, fs.k.bindlessSamp != 0),
+                                hlsqFsCntl(fs.k.constlen), ibos.count};
         if (!groupSame(GroupKeys::kProgramConfig, groups != nullptr ? groups->pc : nullptr, pc, 5)) {
         reg(stream, REG_A6XX_SP_VS_CONFIG, pc[0]);
         reg(stream, REG_A6XX_HLSQ_VS_CNTL, pc[1]);
@@ -2674,6 +2676,27 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             reg64(stream, REG_A6XX_SP_VS_TEX_CONST, table + kVsTexConstAt);
         }
         reg(stream, REG_A6XX_SP_VS_TEX_COUNT, vsTex.numTex);
+    }
+    // 10d. (GPU-55 G2.6) Bindless descriptor sets (A620 SP_BINDLESS_BASE[0..4] + HLSQ_BINDLESS_BASE[0..4]):
+    // FS uses sets 0..2, VS uses sets 3..4 (disjoint so both stages coexist without collision).
+    uint32_t gfxBindlessMask = 0;
+    uint64_t gfxBindlessAddr[kMaxBindlessSets] = {};
+    for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
+        const uint64_t a = fsBindings.bindlessSets[i].gpuAddr != 0 ? fsBindings.bindlessSets[i].gpuAddr
+                                                                   : vsBindings.bindlessSets[i].gpuAddr;
+        if (a != 0) {
+            gfxBindlessMask |= 1u << i;
+            gfxBindlessAddr[i] = a;
+        }
+    }
+    if (gfxBindlessMask != 0) {
+        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS(gfxBindlessMask));
+        for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
+            if (gfxBindlessAddr[i] == 0) continue;
+            const uint64_t desc = gfxBindlessAddr[i] | A6XX_BINDLESS_DESCRIPTOR_64B;
+            reg64(stream, regSpBindlessBase(i), desc);
+            reg64(stream, regHlsqBindlessBase(i), desc);
+        }
     }
     // 11. the vertex fetch with no attributes (tu6_emit_vs, tu_shader.cc:1902-1967; fd6 emit_vs_system_values,
     // fd6_program.cc:510-556): PC/VFD_MULTIVIEW_CNTL 0, VFD_CONTROL_0 0 (no fetches, no decodes), VFD_CONTROL_1 with the
@@ -3455,7 +3478,7 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         // to the size of the image, since it will write into padding space"). What it stores there is what it
         // loaded, but both must lie inside the texture's buffer. For UBWC targets, FakeGpu and A6xx macrotiles
         // require 16-row vertical alignment in buffer backing.
-        const uint64_t base = t.levelAddress(a.level) + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes() : 0);
+        const uint64_t base = t.levelAddress(a.level) + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes(a.level) : 0);
         const uint64_t start = base - t.buffer()->gpuAddress();
         const uint32_t alignH = t.compressed() ? 16u : chip().gmemAlignH;
         if (L.pitch < uint64_t(alignUp(W, chip().gmemAlignW)) * f.bytesPerPixel * ns || L.pitch % 64 != 0 ||
@@ -3743,7 +3766,7 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
     }
     for (const Stage* s : {&program.vs, &program.fs}) {
         for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
-            if (s->k.textures[i].kind == kTexImage) return refuse(why, "a stage that writes a texture");
+            if (isTexImage(s->k.textures[i].kind)) return refuse(why, "a stage that writes a texture");
         }
     }
     if (program.rasterDiscard) return refuse(why, "a pipeline that rasterizes nothing");
@@ -3822,7 +3845,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         const Texture& t = *a.texture;
         const a3xx_msaa_samples held = into != nullptr ? MSAA_ONE : ms;
         const FormatInfo& f = t.info();
-        const uint64_t base = t.levelAddress(a.level) + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes() : 0);
+        const uint64_t base = t.levelAddress(a.level) + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes(a.level) : 0);
         if (t.compressed()) {
             // (ui90 ubwc-gmem) a UBWC image: its tiled layout (TILE6_3, WZYX: the CCU ignores a tiled layout's swap,
             // fd6_pipe2swap), FLAGS, and its flag buffer as RB_MRT_FLAG_BUFFER has it (tu_clear_blit.cc event_blit_run)
@@ -4155,8 +4178,8 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     if (srcLevel >= src.levels() || dstLevel >= dst.levels()) {
         return refuse(why, "a copy from mip level " + n(srcLevel) + " of " + n(src.levels()) + " into level " + n(dstLevel) + " of " + n(dst.levels()));
     }
-    if (s.slice >= std::max(1u, src.depth()) || d.slice >= std::max(1u, dst.depth())) {
-        return refuse(why, "a copy from slice " + n(s.slice) + " of " + n(src.depth()) + " into slice " + n(d.slice) + " of " + n(dst.depth()));
+    if (s.slice >= std::max(1u, src.levelDepth(srcLevel)) || d.slice >= std::max(1u, dst.levelDepth(dstLevel))) {
+        return refuse(why, "a copy from slice " + n(s.slice) + " of " + n(src.levelDepth(srcLevel)) + " into slice " + n(d.slice) + " of " + n(dst.levelDepth(dstLevel)));
     }
     TextureLevel SL = src.level(srcLevel), DL = dst.level(dstLevel);
     auto inside = [](const BlitRect& r, const TextureLevel& l) { return r.w != 0 && r.h != 0 && uint64_t(r.x) + r.w <= l.width && uint64_t(r.y) + r.h <= l.height; };
@@ -4262,7 +4285,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     // the source rectangle then the destination one: six consecutive registers (BR inclusive in both)
     regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(s.x), gras2dSrc(s.x + s.w - 1), gras2dSrc(s.y), gras2dSrc(s.y + s.h - 1), regXY(d.x, d.y),
                                             regXY(d.x + d.w - 1, d.y + d.h - 1)});
-    const uint64_t from = src.levelAddress(srcLevel) + uint64_t(s.slice) * src.sliceBytes(), to = dst.levelAddress(dstLevel) + uint64_t(d.slice) * dst.sliceBytes();
+    const uint64_t from = src.levelAddress(srcLevel) + uint64_t(s.slice) * src.sliceBytes(srcLevel), to = dst.levelAddress(dstLevel) + uint64_t(d.slice) * dst.sliceBytes(dstLevel);
     const a3xx_msaa_samples srcSamples = src.samples() == 4 ? MSAA_FOUR : src.samples() == 2 ? MSAA_TWO : MSAA_ONE;
     const uint32_t srcInfo = sp2dSrcInfo(srcFmt, srcSwap, srgb, linear && scaled) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES(srcSamples) |
                              (srcSamples != MSAA_ONE && sf.element == kElemFloat && !tiledDepth ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u) |

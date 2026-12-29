@@ -332,8 +332,11 @@ constexpr uint32_t hlsqVsCntl(uint32_t constlenVec4) { return A6XX_HLSQ_VS_CNTL_
 constexpr uint32_t hlsqFsCntl(uint32_t constlenVec4) { return A6XX_HLSQ_FS_CNTL_CONSTLEN((constlenVec4 + 3) & ~3u) | A6XX_HLSQ_FS_CNTL_ENABLED; }
 // SP_xS_CONFIG for any of the five stages: ENABLED | NTEX | NSAMP | NIBO (turnip writes NTEX = NSAMP = num_samp and
 // no NIBO, tu_pipeline.cc:384-398; fd6 writes num_ibos; 0 IBOs in step one makes them agree)
-constexpr uint32_t spXsConfig(uint32_t ntex, uint32_t nsamp, uint32_t nibo) {
-    return A6XX_SP_VS_CONFIG_ENABLED | A6XX_SP_VS_CONFIG_NTEX(ntex) | A6XX_SP_VS_CONFIG_NSAMP(nsamp) | A6XX_SP_VS_CONFIG_NIBO(nibo);
+constexpr uint32_t spXsConfig(uint32_t ntex, uint32_t nsamp, uint32_t nibo,
+                              bool bindlessTex = false, bool bindlessSamp = false) {
+    return A6XX_SP_VS_CONFIG_ENABLED | A6XX_SP_VS_CONFIG_NTEX(ntex) | A6XX_SP_VS_CONFIG_NSAMP(nsamp) |
+           A6XX_SP_VS_CONFIG_NIBO(nibo) | (bindlessTex ? A6XX_SP_VS_CONFIG_BINDLESS_TEX : 0u) |
+           (bindlessSamp ? A6XX_SP_VS_CONFIG_BINDLESS_SAMP : 0u);
 }
 // HLSQ_FS_CNTL_0: THREADSIZE | VARYINGS when total_in != 0 (tu_shader.cc:1737)
 constexpr uint32_t hlsqFsCntl0(a6xx_threadsize threadsize, bool varyings) {

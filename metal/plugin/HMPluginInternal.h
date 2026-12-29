@@ -249,14 +249,20 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	int _gpuInflight;
 	uint8_t *_callerBase;   /* (GPU-49 B10) a fallback copy's bytes as both sides last agreed: whose change a byte is */
 	NamiMetalHeap *_heap;
+	NSUInteger _heapOffset;
 	NSUInteger _heapBytes;
+	BOOL _heapResident;
+	BOOL _heapAliasable;
 }
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device existingBuffer:(hakios_metal_buffer *)buf callerBytes:(void *)bytes length:(NSUInteger)length writable:(BOOL)writable;
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device heapBuffer:(hakios_metal_buffer *)buf heap:(NamiMetalHeap *)heap offset:(NSUInteger)offset bytes:(NSUInteger)bytes;
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device iosurface:(IOSurfaceRef)surface buffer:(hakios_metal_buffer *)buf;
 - (IOSurfaceRef)iosurface;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (void)hakiosSetCountedHeap:(NamiMetalHeap *)heap bytes:(NSUInteger)bytes;
+- (NSUInteger)hakiosHeapBytes;
+- (BOOL)hakiosHeapResident;
 - (BOOL)hakiosHasCallerBytes;
 - (void)hakiosIncInflight;
 - (void)hakiosBeginUseOn:(id)commandBuffer;
@@ -388,6 +394,8 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 - (void)hakiosSetTurned:(hakios_metal_texture *)surface rotation:(unsigned)rotation;
 - (void)hakiosSetHeap:(NamiMetalHeap *)heap offset:(NSUInteger)offset bytes:(NSUInteger)bytes;   /* (USR-12) */
 - (void)hakiosSetCountedHeap:(NamiMetalHeap *)heap bytes:(NSUInteger)bytes;
+- (NSUInteger)hakiosHeapBytes;
+- (BOOL)hakiosHeapResident;
 - (NSUInteger)hakiosSliceCount;
 - (void)hakiosMarkBlitWritten;
 - (void)hakiosRefreshTurned:(hakios_metal_cb *)cb;   /* (redfin hmv4) */
@@ -950,12 +958,16 @@ struct hm_standin_kind {
 - (id)buffer;
 - (NSUInteger)bufferOffset;
 - (NSUInteger)bufferBytesPerRow;
+- (NSUInteger)heapOffset;
+- (NSUInteger)allocatedSize;
 @end
 
 @interface NamiMetalBuffer (HMPluginCrossTU)
 - (void *)contents;
 - (NSUInteger)length;
 - (id)device;
+- (NSUInteger)heapOffset;
+- (NSUInteger)allocatedSize;
 @end
 
 @interface NamiMetalCommandQueue (HMPluginCrossTU)

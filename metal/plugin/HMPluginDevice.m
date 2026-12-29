@@ -3211,8 +3211,9 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 							   faces ? (unsigned)[descriptor width] : type == MTLTextureType1DArray ? 1 : (unsigned)[descriptor height],
 							   (unsigned)layers, (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
 	} else if ([descriptor textureType] == MTLTextureType3D) {
-		texture = hakios_metal_texture_new_3d(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width], (unsigned)[descriptor height],
-						      (unsigned)[descriptor depth], (unsigned)usage);
+		texture = hakios_metal_texture_new_layered(_gpu, (unsigned)MTLTextureType3D, (unsigned)[descriptor pixelFormat],
+							   (unsigned)[descriptor width], (unsigned)[descriptor height],
+							   (unsigned)[descriptor depth], (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
 	} else if (hm_compress(descriptor, usage) || hm_ubwc_rt(descriptor, usage) || hm_ubwc_memless(descriptor, usage)) {   /* (redfin hmv2) HM_UBWC_RT; (GPU-05) HM_UBWC_MEMLESS */
 		texture = hakios_metal_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							      (unsigned)[descriptor height], (unsigned)usage);
@@ -3917,7 +3918,8 @@ hm_refuse_sampler(NSString *why)
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
 	(void)options;
-	return (MTLSizeAndAlign){ length, 256 };   /* a buffer's allocatedSize is its length */
+	const NSUInteger aligned = length > 0 ? ((length + 63u) & ~(NSUInteger)63u) : 0;
+	return (MTLSizeAndAlign){ aligned, 64 };   /* Adreno 620 64-byte minimum buffer alignment */
 }
 
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor

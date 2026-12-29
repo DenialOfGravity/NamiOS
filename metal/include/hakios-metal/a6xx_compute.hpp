@@ -183,6 +183,12 @@ constexpr uint32_t A6XX_SP_CS_CNTL_1_THREADSIZE(a6xx_threadsize v) {
 
 inline constexpr uint32_t REG_A6XX_SP_CS_TEX_SAMP = 0xa9e2;                             // a6xx.xml.h:9318  64-bit
 inline constexpr uint32_t REG_A6XX_SP_CS_TEX_CONST = 0xa9e6;                            // a6xx.xml.h:9324  64-bit
+inline constexpr uint32_t A6XX_BINDLESS_DESCRIPTOR_16B = 1;                             // a6xx.xml:5220
+inline constexpr uint32_t A6XX_BINDLESS_DESCRIPTOR_64B = 3;                             // a6xx.xml:5221
+inline constexpr uint32_t REG_A6XX_SP_CS_BINDLESS_BASE = 0xa9e8;                        // a6xx.xml:5224  5 x 64-bit, stride 2
+inline constexpr uint32_t REG_A6XX_HLSQ_CS_BINDLESS_BASE = 0xb9c0;                      // a6xx.xml:5754  mirror of SP_CS_BINDLESS_BASE
+constexpr uint32_t regSpCsBindlessBase(uint32_t i) { return REG_A6XX_SP_CS_BINDLESS_BASE + 2u * i; }
+constexpr uint32_t regHlsqCsBindlessBase(uint32_t i) { return REG_A6XX_HLSQ_CS_BINDLESS_BASE + 2u * i; }
 inline constexpr uint32_t REG_A6XX_SP_CS_IBO = 0xa9f2;                                  // a6xx.xml.h:9363  64-bit: the IBO descriptors' address
 inline constexpr uint32_t REG_A6XX_SP_CS_IBO_COUNT = 0xaa00;                            // a6xx.xml.h:9366  how many (7 bits)
 
@@ -318,6 +324,12 @@ inline constexpr uint32_t A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS__MASK = 0x00003e0
 inline constexpr uint32_t A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS__SHIFT = 9;              // a6xx.xml.h:11004
 inline constexpr uint32_t A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS__MASK = 0x0007c000;     // a6xx.xml.h:11009
 inline constexpr uint32_t A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS__SHIFT = 14;            // a6xx.xml.h:11010
+constexpr uint32_t A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS(uint32_t mask) {
+    return field(mask, A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS__SHIFT, A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS__MASK);
+}
+constexpr uint32_t A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS(uint32_t mask) {
+    return field(mask, A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS__SHIFT, A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS__MASK);
+}
 
 // --- packets --------------------------------------------------------------------------------------------------------------
 
@@ -763,8 +775,11 @@ constexpr uint32_t hlsqCsCntl(uint32_t constlenVec4) {
     return A6XX_HLSQ_CS_CNTL_CONSTLEN((constlenVec4 + 3) & ~3u) | A6XX_HLSQ_CS_CNTL_ENABLED;
 }
 
-constexpr uint32_t spCsConfig(uint32_t ibos, uint32_t textures, uint32_t samplers) {
-    return A6XX_SP_CS_CONFIG_ENABLED | A6XX_SP_CS_CONFIG_NIBO(ibos) | A6XX_SP_CS_CONFIG_NTEX(textures) | A6XX_SP_CS_CONFIG_NSAMP(samplers);
+constexpr uint32_t spCsConfig(uint32_t ibos, uint32_t textures, uint32_t samplers,
+                              bool bindlessTex = false, bool bindlessSamp = false) {
+    return A6XX_SP_CS_CONFIG_ENABLED | A6XX_SP_CS_CONFIG_NIBO(ibos) | A6XX_SP_CS_CONFIG_NTEX(textures) |
+           A6XX_SP_CS_CONFIG_NSAMP(samplers) | (bindlessTex ? A6XX_SP_CS_CONFIG_BINDLESS_TEX : 0u) |
+           (bindlessSamp ? A6XX_SP_CS_CONFIG_BINDLESS_SAMP : 0u);
 }
 
 // HLSQ_CS_CNTL_0 and SP_CS_CNTL_0 (same layout): the work group id constant and local id register the shader reads

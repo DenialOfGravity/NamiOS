@@ -1870,6 +1870,12 @@ constexpr uint32_t A6XX_SP_FS_CONFIG_NIBO(uint32_t v) {
     return field(v, A6XX_SP_FS_CONFIG_NIBO__SHIFT, A6XX_SP_FS_CONFIG_NIBO__MASK);
 }
 
+// the 3D pipeline's bindless descriptor bases (5 x 64-bit, stride 2; mirrors in HLSQ)
+inline constexpr uint32_t REG_A6XX_SP_BINDLESS_BASE = 0xab10;                               // a6xx.xml:5305
+inline constexpr uint32_t REG_A6XX_HLSQ_BINDLESS_BASE = 0xbb20;                             // a6xx.xml:5872
+constexpr uint32_t regSpBindlessBase(uint32_t i) { return REG_A6XX_SP_BINDLESS_BASE + 2u * i; }
+constexpr uint32_t regHlsqBindlessBase(uint32_t i) { return REG_A6XX_HLSQ_BINDLESS_BASE + 2u * i; }
+
 // the 3D pipeline's IBO descriptors (64-bit; SP_IBO_COUNT is above): step one binds none
 inline constexpr uint32_t REG_A6XX_SP_IBO = 0xab1a;                                         // a6xx.xml.h:9512
 

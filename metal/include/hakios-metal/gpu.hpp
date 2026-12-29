@@ -195,6 +195,8 @@ public:
     // into the slab (0 for a GEM object of its own); baseAddress() the GEM object's own address (what a submit names)
     uint64_t offset() const { return offset_; }
     uint64_t baseAddress() const { return iova_ - offset_; }
+    // (GPU-55 G2.5) Non-owning sub-range alias of a parent heap BO with shared GPU IOVA and CPU mapping.
+    static std::unique_ptr<Bo> alias(const Bo& parent, uint64_t offset, uint64_t size);
 
 private:
     friend class Gpu;

@@ -663,7 +663,8 @@ val_is_pointerish(const struct air_val *v)
 static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
-   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image)
+   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
+       a->is_bindless != b->is_bindless || a->tex_array_count != b->tex_array_count)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -3220,6 +3221,92 @@ argbuf_clone_nested(struct air_ctx *c, unsigned tmpl_idx, unsigned new_moff, uns
  * resolves by the same lookup as the buffer shape, with nothing special about
  * it and no second path to keep right.
  */
+/* (GPU-55 G2.6) Allocate or reuse an A620 bindless descriptor set for a
+ * runtime-indexed texture array (argument buffer or direct [[texture(base)]]). */
+static bool
+alloc_bindless_array(struct air_ctx *c, int32_t argbuf_set, uint8_t argbuf_depth,
+                     const unsigned *argbuf_chain, uint32_t argbuf_offset,
+                     uint32_t stride, uint32_t count, uint32_t direct_base,
+                     uint8_t *out_desc_set, uint8_t *out_base_slot)
+{
+   for (unsigned i = 0; i < c->info->num_bindless_arrays; i++) {
+      const struct air_bindless_array *ba = &c->info->bindless_arrays[i];
+      if (ba->argbuf_set != argbuf_set || ba->argbuf_depth != argbuf_depth ||
+          ba->argbuf_offset != argbuf_offset || ba->stride != stride ||
+          ba->count != count || ba->direct_base != direct_base)
+         continue;
+      bool same_chain = true;
+      for (unsigned d = 0; d < argbuf_depth; d++)
+         if (ba->argbuf_chain[d] != (argbuf_chain ? argbuf_chain[d] : 0))
+            same_chain = false;
+      if (same_chain) {
+         *out_desc_set = ba->desc_set;
+         *out_base_slot = ba->base_slot;
+         return true;
+      }
+   }
+   uint8_t max_sets = air_bindless_max_sets(c->info->stage);
+   if (c->info->num_bindless_arrays >= max_sets ||
+       c->info->num_bindless_arrays >= AIR_MAX_BINDLESS_ARRAYS)
+      return air_error(c, "instruction: more than %u bindless texture arrays in one stage",
+                       (unsigned)max_sets);
+   unsigned k = c->info->num_bindless_arrays++;
+   uint8_t desc_set = air_bindless_sampler_set(c->info->stage) + (uint8_t)k;
+   uint8_t base_slot = (k == 0) ? 16 : 0;
+   struct air_bindless_array *ba = &c->info->bindless_arrays[k];
+   memset(ba, 0, sizeof(*ba));
+   ba->desc_set = desc_set;
+   ba->base_slot = base_slot;
+   ba->count = count;
+   ba->stride = stride;
+   ba->argbuf_set = argbuf_set;
+   ba->argbuf_depth = argbuf_depth;
+   for (unsigned d = 0; d < argbuf_depth && d < AIR_MAX_ARGBUF_DEPTH; d++)
+      ba->argbuf_chain[d] = argbuf_chain[d];
+   ba->argbuf_offset = argbuf_offset;
+   ba->direct_base = direct_base;
+   *out_desc_set = desc_set;
+   *out_base_slot = base_slot;
+   return true;
+}
+
+static bool
+split_const_add(nir_def *def, nir_def **dyn_out, uint64_t *const_out)
+{
+   *dyn_out = def;
+   *const_out = 0;
+   if (!def || def->parent_instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+   if (alu->op != nir_op_iadd)
+      return false;
+   if (nir_src_is_const(alu->src[1].src)) {
+      *dyn_out = alu->src[0].src.ssa;
+      *const_out = nir_src_as_uint(alu->src[1].src);
+      return true;
+   }
+   if (nir_src_is_const(alu->src[0].src)) {
+      *dyn_out = alu->src[1].src.ssa;
+      *const_out = nir_src_as_uint(alu->src[0].src);
+      return true;
+   }
+   return false;
+}
+
+static nir_def *
+div_by_stride(nir_builder *b, nir_def *bytes, uint32_t stride)
+{
+   if (stride <= 1)
+      return bytes;
+   if ((stride & (stride - 1)) == 0) {
+      unsigned shift = 0;
+      while ((1u << shift) < stride)
+         shift++;
+      return nir_ushr_imm(b, bytes, shift);
+   }
+   return nir_udiv_imm(b, bytes, stride);
+}
+
 static struct air_val *
 argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
 {
@@ -3240,6 +3327,86 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
                                .offset = ptr.offset, .pointee = type };
          nir_def *v = air_load_ptr(c, up, type, 0);
          return v ? air_val_ssa(c, v) : NULL;
+      }
+      /* (GPU-55 G2.6) Runtime-indexed texture array inside an argument buffer:
+       *   1. Unbounded array of argbuf structs (e.g. CoreRE shadowMaps[idx].texture)
+       *   2. Fixed-size contiguous array<texture*, N> member inside an argbuf */
+      bool as_integer = type->kind == AIR_TYPE_INT && type->bits == 64;
+      if (type->kind == AIR_TYPE_POINTER || as_integer) {
+         nir_def *dyn_off = ptr.offset;
+         uint64_t const_add = 0;
+         split_const_add(ptr.offset, &dyn_off, &const_add);
+
+         /* Case 1: unbounded array of argument buffer structs (!ab->size && ab->elem_size > 0) */
+         if (!ab->size && ab->elem_size > 0) {
+            const struct air_argbuf_member *tm = NULL;
+            uint64_t target_moff = const_add % ab->elem_size;
+            for (unsigned i = 0; i < ab->num_members; i++) {
+               const struct air_argbuf_member *cand = &ab->members[i];
+               if (cand->data || cand->is_nested_argbuf || cand->is_vft)
+                  continue;
+               if (cand->kind == AIR_RESOURCE_TEXTURE && cand->offset == target_moff) {
+                  tm = cand;
+                  break;
+               }
+            }
+            if (!tm && ab->num_members == 1 && !ab->members[0].data &&
+                !ab->members[0].is_nested_argbuf && !ab->members[0].is_vft &&
+                ab->members[0].kind == AIR_RESOURCE_TEXTURE)
+               tm = &ab->members[0];
+            if (tm) {
+               uint8_t desc_set = 0, base_slot = 0;
+               if (!alloc_bindless_array(c, (int32_t)ab->metal_index, ab->parent_depth,
+                                         ab->parent_chain, (uint32_t)tm->offset,
+                                         ab->elem_size, 0, 0, &desc_set, &base_slot))
+                  return NULL;
+               nir_def *elem_bytes = nir_u2u32(&c->b, ptr.offset);
+               if (tm->offset != 0)
+                  elem_bytes = (const_add == tm->offset)
+                                  ? nir_u2u32(&c->b, dyn_off)
+                                  : nir_iadd_imm(&c->b, elem_bytes, -(int64_t)tm->offset);
+               nir_def *elem_idx = div_by_stride(&c->b, elem_bytes, ab->elem_size);
+               nir_def *slot = base_slot ? nir_iadd_imm(&c->b, elem_idx, base_slot) : elem_idx;
+               struct air_ptr p = {
+                  .class = AIR_PTR_TEXTURE,
+                  .binding = desc_set,
+                  .is_bindless = true,
+                  .offset = slot,
+                  .pointee = as_integer ? NULL : type->elem,
+               };
+               return air_val_ptr(c, p);
+            }
+         }
+
+         /* Case 2: fixed-size contiguous array of texture descriptors (stride 8) */
+         unsigned run_len = 0;
+         uint64_t run_base = const_add;
+         for (unsigned i = 0; i < ab->num_members; i++) {
+            const struct air_argbuf_member *cand = &ab->members[i];
+            if (cand->data || cand->is_nested_argbuf || cand->is_vft ||
+                cand->kind != AIR_RESOURCE_TEXTURE)
+               continue;
+            if (cand->offset == run_base + (uint64_t)run_len * 8)
+               run_len++;
+         }
+         if (run_len >= 2) {
+            uint8_t desc_set = 0, base_slot = 0;
+            if (!alloc_bindless_array(c, (int32_t)ab->metal_index, ab->parent_depth,
+                                      ab->parent_chain, (uint32_t)run_base,
+                                      8, run_len, 0, &desc_set, &base_slot))
+               return NULL;
+            nir_def *elem_idx = nir_ushr_imm(&c->b, nir_u2u32(&c->b, dyn_off), 3);
+            elem_idx = nir_umin_imm(&c->b, elem_idx, run_len - 1);
+            nir_def *slot = base_slot ? nir_iadd_imm(&c->b, elem_idx, base_slot) : elem_idx;
+            struct air_ptr p = {
+               .class = AIR_PTR_TEXTURE,
+               .binding = desc_set,
+               .is_bindless = true,
+               .offset = slot,
+               .pointee = as_integer ? NULL : type->elem,
+            };
+            return air_val_ptr(c, p);
+         }
       }
       air_error(c, "instruction: a load through the argument buffer %s at an offset "
                    "that is not constant, which is a descriptor chosen at run time",
@@ -3755,11 +3922,45 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return translate_argument_buffer(c, node, param);
 
    if (md_key(node, "air.texture") >= 0) {
-      uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      uint64_t index = 0, span = 1;
+      int li = md_key(node, "air.location_index");
+      if (li >= 0) {
+         md_int(node, li + 1, &index);
+         md_int(node, li + 2, &span);
+      }
+      if (span == 0)
+         span = 1;
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+      if (span > 1 && t && t->kind == AIR_TYPE_ARRAY && t->count == span) {
+         struct air_val *agg = air_val_agg(c, (unsigned)span);
+         for (unsigned e = 0; e < span; e++) {
+            struct air_ptr p = {
+               .class = AIR_PTR_TEXTURE,
+               .binding = (unsigned)(index + e),
+               .is_image = write,
+            };
+            add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+                         (unsigned)(index + e), 0, sample || read, write, param, node);
+            agg->elems[e] = air_val_ptr(c, p);
+         }
+         c->params[param] = agg;
+         return true;
+      }
+      if (span > 1) {
+         for (unsigned e = 0; e < span; e++)
+            add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+                         (unsigned)(index + e), 0, sample || read, write, param, node);
+         struct air_ptr p = {
+            .class = AIR_PTR_TEXTURE,
+            .binding = (unsigned)index,
+            .is_image = write,
+            .tex_array_count = (uint16_t)span,
+         };
+         c->params[param] = air_val_ptr(c, p);
+         return true;
+      }
       /* A texture the shader writes is an image to Gallium, with its own
        * binding space; one it only samples or reads is a sampler view.
        */
@@ -5220,6 +5421,20 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             air_set(c, &in->base, air_val_ptr(c, p));
             return true;
          }
+         /* (GPU-55 G2.6) Select between two bindless texture handles in the same set */
+         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR &&
+             pa->ptr.class == AIR_PTR_TEXTURE && pb->ptr.class == AIR_PTR_TEXTURE &&
+             pa->ptr.is_bindless && pb->ptr.is_bindless &&
+             pa->ptr.binding == pb->ptr.binding) {
+            if (!pcond || pcond->num_components != 1)
+               return air_error(c, "instruction: a select between bindless textures on a condition that is not one bit");
+            nir_def *ia = pa->ptr.offset ? nir_u2u32(&c->b, pa->ptr.offset) : nir_imm_int(&c->b, 0);
+            nir_def *ib = pb->ptr.offset ? nir_u2u32(&c->b, pb->ptr.offset) : nir_imm_int(&c->b, 0);
+            struct air_ptr p = pa->ptr;
+            p.offset = nir_bcsel(&c->b, pcond, ia, ib);
+            air_set(c, &in->base, air_val_ptr(c, p));
+            return true;
+         }
          /* A choice between two members of an argument buffer cannot be kept
           * the way a choice between two buffers can: AIR_VAL_PTR_SELECT loads
           * both sides and selects the values, and a texture or a sampler is
@@ -5547,10 +5762,115 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return air_error(c, "instruction: a load from a member of a local that "
                                 "holds a pointer and has not been written");
       }
+      /* (GPU-55 G2.6) Dynamic-offset load from a local AIR_PTR_SLOT holding a
+       * direct texture array `[N x ptr addrspace(1)]` (e.g. array<texture2d, N>). */
+      if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT && p->ptr.offset &&
+          in->base.type && in->base.type->kind == AIR_TYPE_POINTER) {
+         struct air_slot *sl = &c->slots[p->ptr.binding];
+         nir_def *dyn_off = p->ptr.offset;
+         uint64_t const_add = 0;
+         split_const_add(p->ptr.offset, &dyn_off, &const_add);
+         struct air_val *arr = sl->val;
+         const struct air_type *at = sl->type;
+         uint64_t rem = const_add;
+         for (unsigned depth = 0; arr && at && rem > 0 && depth < 16; depth++) {
+            if (at->kind == AIR_TYPE_STRUCT && arr->kind == AIR_VAL_AGG) {
+               unsigned hit = at->num_members;
+               for (unsigned mi = 0; mi < at->num_members; mi++) {
+                  uint64_t mo = air_struct_member_offset(c->m, at, mi);
+                  uint64_t ms = air_type_alloc_size(c->m, at->members[mi]);
+                  if (rem >= mo && rem < mo + ms) {
+                     hit = mi;
+                     rem -= mo;
+                     break;
+                  }
+               }
+               if (hit < at->num_members && hit < arr->num_elems) {
+                  at = at->members[hit];
+                  arr = arr->elems[hit];
+                  continue;
+               }
+            }
+            arr = NULL;
+            break;
+         }
+         if (rem == 0 && arr && arr->kind == AIR_VAL_AGG && arr->num_elems >= 2) {
+            bool all_tex = true;
+            unsigned base_bind = 0;
+            for (unsigned e = 0; e < arr->num_elems; e++) {
+               struct air_val *ev = arr->elems[e];
+               if (!ev || ev->kind != AIR_VAL_PTR || ev->ptr.class != AIR_PTR_TEXTURE ||
+                   ev->ptr.is_image || ev->ptr.is_bindless) {
+                  all_tex = false;
+                  break;
+               }
+               if (e == 0)
+                  base_bind = ev->ptr.binding;
+               else if (ev->ptr.binding != base_bind + e) {
+                  all_tex = false;
+                  break;
+               }
+            }
+            if (all_tex) {
+               uint8_t desc_set = 0, base_slot = 0;
+               if (!alloc_bindless_array(c, -1, 0, NULL, 0, 0, arr->num_elems, base_bind,
+                                         &desc_set, &base_slot))
+                  return false;
+               nir_def *elem_idx = nir_ushr_imm(&c->b, nir_u2u32(&c->b, dyn_off), 3);
+               elem_idx = nir_umin_imm(&c->b, elem_idx, arr->num_elems - 1);
+               nir_def *slot_idx = base_slot ? nir_iadd_imm(&c->b, elem_idx, base_slot) : elem_idx;
+               struct air_ptr bp = {
+                  .class = AIR_PTR_TEXTURE,
+                  .binding = desc_set,
+                  .is_bindless = true,
+                  .offset = slot_idx,
+                  .pointee = in->base.type->elem,
+               };
+               air_set(c, &in->base, air_val_ptr(c, bp));
+               return true;
+            }
+         }
+      }
       if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT)
          return air_error(c, "instruction: a load at an offset into a local that holds "
                              "a pointer which does not name one of its members, so "
                              "there is no value there to give");
+      /* (GPU-55 G2.6) Direct texture array parameter (`ptr addrspace(1)` with
+       * air.location_index span > 1) indexed via GEP + load. */
+      if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_TEXTURE &&
+          p->ptr.tex_array_count > 1 && !p->ptr.is_image && !p->ptr.is_bindless &&
+          in->base.type && in->base.type->kind == AIR_TYPE_POINTER) {
+         bool is_const = !p->ptr.offset || nir_src_is_const(nir_src_for_ssa(p->ptr.offset));
+         if (is_const) {
+            uint64_t off = p->ptr.offset ? nir_src_as_uint(nir_src_for_ssa(p->ptr.offset)) : 0;
+            unsigned idx = (unsigned)(off / 8);
+            if (idx >= p->ptr.tex_array_count)
+               idx = p->ptr.tex_array_count - 1;
+            struct air_ptr tp = {
+               .class = AIR_PTR_TEXTURE,
+               .binding = p->ptr.binding + idx,
+               .pointee = in->base.type->elem,
+            };
+            air_set(c, &in->base, air_val_ptr(c, tp));
+            return true;
+         }
+         uint8_t desc_set = 0, base_slot = 0;
+         if (!alloc_bindless_array(c, -1, 0, NULL, 0, 0, p->ptr.tex_array_count, p->ptr.binding,
+                                   &desc_set, &base_slot))
+            return false;
+         nir_def *elem_idx = nir_ushr_imm(&c->b, nir_u2u32(&c->b, p->ptr.offset), 3);
+         elem_idx = nir_umin_imm(&c->b, elem_idx, p->ptr.tex_array_count - 1);
+         nir_def *slot_idx = base_slot ? nir_iadd_imm(&c->b, elem_idx, base_slot) : elem_idx;
+         struct air_ptr bp = {
+            .class = AIR_PTR_TEXTURE,
+            .binding = desc_set,
+            .is_bindless = true,
+            .offset = slot_idx,
+            .pointee = in->base.type->elem,
+         };
+         air_set(c, &in->base, air_val_ptr(c, bp));
+         return true;
+      }
       if (p->kind == AIR_VAL_PTR_SELECT && choice_has_argbuf(p)) {
          struct air_val *res = load_choosing(c, p, in->base.type, in->align);
          if (!res)
@@ -6959,6 +7279,21 @@ call_in_place(struct air_ctx *c, const struct air_inst *in, const struct air_fun
  * and five of them are compute kernels, which is how the claim went unnoticed
  * -- nothing dispatched a kernel until there was something to dispatch it with.
  */
+static bool
+val_has_bindless(const struct air_val *v)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VAL_PTR)
+      return v->ptr.is_bindless;
+   if (v->kind == AIR_VAL_AGG || v->kind == AIR_VAL_PTR_SELECT) {
+      for (unsigned i = 0; i < v->num_elems; i++)
+         if (val_has_bindless(v->elems[i]))
+            return true;
+   }
+   return false;
+}
+
 bool
 air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
@@ -6992,11 +7327,13 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!f->is_declaration && f->num_blocks && type_has_pointer(f->fn_type->elem, 8))
       return call_in_place(c, in, f, argv);
 
-   /* (GPU-44 / GPU-55 G3.9) A local that holds a pointer (a slot), handed to any
-    * in-module callee (single-block or multi-block): inline in place so that the
-    * callee reads and WRITES the caller's own slot directly (never dropping writes). */
+   /* (GPU-44 / GPU-55 G3.9 / G2.6) A local that holds a pointer (a slot) or a
+    * bindless texture handle (carrying a live caller nir_def slot index), handed
+    * to any in-module callee: inline in place so slots and bindless defs stay in
+    * the caller's nir_function_impl. */
    for (unsigned i = 0; !f->is_declaration && f->num_blocks && i < f->num_args; i++)
-      if (argv[i]->kind == AIR_VAL_PTR && argv[i]->ptr.class == AIR_PTR_SLOT)
+      if ((argv[i]->kind == AIR_VAL_PTR && argv[i]->ptr.class == AIR_PTR_SLOT) ||
+          val_has_bindless(argv[i]))
          return call_in_place(c, in, f, argv);
 
    nir_function *fn = translate_callee(c, f, argv, is_param);
@@ -8146,7 +8483,8 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
       else if (first->ptr.class == AIR_PTR_FN_ID && v->ptr.class == AIR_PTR_FN_ID)
          carried = true;
       else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
-               first->ptr.is_image != v->ptr.is_image)
+               first->ptr.is_image != v->ptr.is_image ||
+               first->ptr.is_bindless != v->ptr.is_bindless)
          return resolve_pointer_phi_places(c, in, live, taken_succ, my_block);
       else if (!same_ptr(&first->ptr, &v->ptr))
          carried = true;
@@ -8170,7 +8508,8 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
     */
    const enum air_ptr_class cl = first->ptr.class;
    if (first->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_SHARED &&
-                               cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA))
+                               cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA &&
+                               !(cl == AIR_PTR_TEXTURE && first->ptr.is_bindless)))
       return air_error(c, "instruction: a phi of a pointer that is not into memory (class %u) "
                           "and changes round a loop or is computed twice", (unsigned)cl);
    nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
@@ -8706,7 +9045,8 @@ translate_blocks(struct air_ctx *c)
                if (!pv || !ov || ov->kind != AIR_VAL_PTR ||
                    (!fn_id_phi && (ov->ptr.class != pv->ptr.class ||
                                    ov->ptr.binding != pv->ptr.binding ||
-                                   ov->ptr.is_image != pv->ptr.is_image)))
+                                   ov->ptr.is_image != pv->ptr.is_image ||
+                                   ov->ptr.is_bindless != pv->ptr.is_bindless)))
                   return air_error(c, "instruction: a phi of pointers whose operand over "
                                       "an edge names another resource, so which one it is "
                                       "depends on the path taken");

@@ -848,6 +848,17 @@ HM_REFUSES_OUT_LOUD
 	if (self != nil) {
 		_device = [device retain];
 		_descriptor = [descriptor copy];
+		if ([_descriptor type] == MTLHeapTypePlacement && [_descriptor size] > 0) {
+			/* (GPU-55 G2.5) Placement heaps own a single backing GPU BO of descriptor.size so sub-allocated
+			 * buffers and textures alias explicit offsets with shared GPU IOVA and CPU mapping. */
+			_memory = hakios_metal_buffer_new([(NamiMetalDevice *)_device hakiosDevice], (uint64_t)[_descriptor size]);
+			if (_memory == NULL) {
+				hm_print("refused: a placement heap of %lu bytes: %s; it returns nil\n",
+					 (unsigned long)[_descriptor size], hakios_metal_error());
+				[self release];
+				return nil;
+			}
+		}
 	}
 	return self;
 }
@@ -888,6 +899,9 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
 	NSUInteger size = [_descriptor size];
+	if ([_descriptor type] == MTLHeapTypePlacement) {
+		return size;
+	}
 	NSUInteger aligned = [self usedSize];
 
 	if (alignment > 1 && (alignment & (alignment - 1)) == 0) {
@@ -898,7 +912,13 @@ HM_REFUSES_OUT_LOUD
 	}
 	return size > aligned ? size - aligned : 0;
 }
-- (uint64_t)gpuAddress { return 0; }   /* separate BOs per resource: no shared heap VA range */
+- (uint64_t)gpuAddress
+{
+	os_unfair_lock_lock(&_lock);
+	const uint64_t addr = _memory != NULL ? hakios_metal_buffer_gpu_address(_memory) : 0;
+	os_unfair_lock_unlock(&_lock);
+	return addr;
+}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 
 /* a resource from the budget: the device's own allocation, refused (nil) when it would overrun the heap, as Metal's is */
@@ -1018,29 +1038,37 @@ out:
 	[made hakiosSetHeap:self offset:at bytes:bytes];
 	return made;
 }
-/* a texture's bytes at OFFSET are free again (TAKEN: they were not yet), and the texture is GONE. A command buffer still
- * using them keeps the memory, and runs before any that uses the next texture there. */
+/* a resource's bytes at OFFSET are free again (TAKEN: they were not yet), and the resource is GONE. A command buffer still
+ * using them keeps the memory, and runs before any that uses the next resource there. */
 - (void)hakiosRelease:(NSUInteger)offset taken:(BOOL)taken gone:(BOOL)gone
 {
 	hakios_metal_buffer *memory = NULL;
+	const BOOL isPlacement = [_descriptor type] == MTLHeapTypePlacement;
 
 	os_unfair_lock_lock(&_lock);
-	for (unsigned i = 0; taken && i < _takenCount; i++) {
-		if (_taken[i].at == offset) {
-			memmove(_taken + i, _taken + i + 1, (_takenCount - i - 1) * sizeof *_taken);
-			_takenCount--;
-			break;
+	if (!isPlacement) {
+		for (unsigned i = 0; taken && i < _takenCount; i++) {
+			if (_taken[i].at == offset) {
+				memmove(_taken + i, _taken + i + 1, (_takenCount - i - 1) * sizeof *_taken);
+				_takenCount--;
+				break;
+			}
 		}
-	}
-	if (gone && --_residents == 0) {
-		memory = _memory;
-		_memory = NULL;
+		if (gone && _residents > 0 && --_residents == 0) {
+			memory = _memory;
+			_memory = NULL;
+		}
+	} else if (gone && _residents > 0) {
+		_residents--;
 	}
 	os_unfair_lock_unlock(&_lock);
 	if (memory != NULL) hakios_metal_buffer_free(memory);
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
+	/* (USR-12 / GPU-55 G2.5) Automatic-heap buffers stay individually sized via hakiosCounted: so Espresso/MPS
+	 * private heaps do not eagerly commit full descriptor.size BOs or mix 64 B buffer slots into hakiosResident:'s
+	 * 4 KiB-aligned texture free-list. Placement heaps use newBufferWithLength:options:offset: directly on _memory. */
 	return [self hakiosCounted:[_device newBufferWithLength:length options:options]];
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -1051,25 +1079,40 @@ out:
 	if (resident != nil || refused) return resident;
 	return [self hakiosCounted:[_device newTextureWithDescriptor:descriptor]];
 }
-/* (upstream 4d86b443c) placement heap resource: its own allocation checked to fit at offset */
-- (id)hakiosPlaced:(id)resource offset:(NSUInteger)offset
-{
-	NSUInteger size = resource != nil ? [(id<MTLResource>)resource allocatedSize] : 0;
-
-	if (resource == nil) return nil;
-	if ([_descriptor type] != MTLHeapTypePlacement || offset > [_descriptor size] || size > [_descriptor size] - offset) {
-		hm_print("refused: a resource of %lu bytes at offset %lu of a %s heap of %lu bytes; it returns nil\n", (unsigned long)size,
-			 (unsigned long)offset, [_descriptor type] == MTLHeapTypePlacement ? "placement" : "non-placement",
-			 (unsigned long)[_descriptor size]);
-		[resource release];
-		return nil;
-	}
-	HM_ONCE("a placement heap's resource: an allocation of its own, at no offset of a shared one (nothing aliases)\n");
-	return resource;
-}
+/* (GPU-55 G2.5) Real placement heap buffer sub-allocation aliasing [offset, offset + length) of _memory. */
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
 {
-	return [self hakiosPlaced:[_device newBufferWithLength:length options:options] offset:offset];
+	const NSUInteger cap = [_descriptor size];
+	if ([_descriptor type] != MTLHeapTypePlacement || _memory == NULL || length == 0) {
+		hm_print("refused: placement buffer of %lu bytes at offset %lu on %s heap of %lu bytes; it returns nil\n",
+			 (unsigned long)length, (unsigned long)offset,
+			 [_descriptor type] == MTLHeapTypePlacement ? "placement" : "non-placement", (unsigned long)cap);
+		return nil;
+	}
+	const MTLSizeAndAlign sa = [_device heapBufferSizeAndAlignWithLength:length options:options];
+	const NSUInteger align = sa.align != 0 ? sa.align : 64;
+	if ((offset % align) != 0 || offset > cap || length > cap - offset) {
+		hm_print("refused: placement buffer of %lu bytes at offset %lu (align %lu) outside heap of %lu bytes; it returns nil\n",
+			 (unsigned long)length, (unsigned long)offset, (unsigned long)align, (unsigned long)cap);
+		return nil;
+	}
+	hakios_metal_buffer *sub = hakios_metal_buffer_new_in_heap(_memory, (uint64_t)offset, (uint64_t)length);
+	if (sub == NULL) {
+		hm_print("refused: placement buffer of %lu bytes at offset %lu: %s; it returns nil\n",
+			 (unsigned long)length, (unsigned long)offset, hakios_metal_error());
+		return nil;
+	}
+	os_unfair_lock_lock(&_lock);
+	_residents++;
+	os_unfair_lock_unlock(&_lock);
+	NamiMetalBuffer *made = [[NamiMetalBuffer alloc] initWithHakiosDevice:(NamiMetalDevice *)_device
+								   heapBuffer:sub heap:self offset:offset bytes:sa.size ? sa.size : length];
+	if (made == nil) {
+		hakios_metal_buffer_free(sub);
+		[self hakiosRelease:offset taken:NO gone:YES];
+		return nil;
+	}
+	return made;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options atOffset:(NSUInteger)offset
 {
@@ -1109,9 +1152,62 @@ out:
 {
 	return [self hakiosBufferFromDescriptor:descriptor placed:YES offset:offset];
 }
+/* (GPU-55 G2.5) Real placement heap texture sub-allocation aliasing [offset, offset + sa.size) of _memory. */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
 {
-	return [self hakiosPlaced:[_device newTextureWithDescriptor:descriptor] offset:offset];
+	const NSUInteger cap = [_descriptor size];
+	if (descriptor == nil || [_descriptor type] != MTLHeapTypePlacement || _memory == NULL) {
+		hm_print("refused: placement texture at offset %lu on %s heap of %lu bytes; it returns nil\n",
+			 (unsigned long)offset, [_descriptor type] == MTLHeapTypePlacement ? "placement" : "non-placement", (unsigned long)cap);
+		return nil;
+	}
+	const MTLSizeAndAlign sa = [_device heapTextureSizeAndAlignWithDescriptor:descriptor];
+	const NSUInteger align = sa.align != 0 ? sa.align : 4096;
+	if (sa.size == 0 || (offset % align) != 0 || offset > cap || sa.size > cap - offset) {
+		hm_print("refused: placement texture of %lu bytes at offset %lu (align %lu) outside heap of %lu bytes; it returns nil\n",
+			 (unsigned long)sa.size, (unsigned long)offset, (unsigned long)align, (unsigned long)cap);
+		return nil;
+	}
+	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)(MTLTextureUsagePixelFormatView | 0x30000);
+	const MTLTextureType type = [descriptor textureType];
+	const BOOL isDepth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float ||
+			     [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+			     [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm ||
+			     [descriptor pixelFormat] == MTLPixelFormatStencil8;
+	if (usage == MTLTextureUsageUnknown) {
+		usage = isDepth || type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray
+			    ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
+	}
+	if (type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray) {
+		usage &= ~(MTLTextureUsage)MTLTextureUsageShaderWrite;
+	}
+	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray || type == MTLTextureType2DMultisampleArray
+				    ? (unsigned)[descriptor arrayLength] :
+				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 :
+				type == MTLTextureTypeCube ? 6 :
+				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;
+	uint64_t took = 0;
+	hakios_metal_texture *texture = hakios_metal_texture_new_in_heap_full(
+		_memory, (uint64_t)offset, (unsigned)type, (unsigned)[descriptor pixelFormat],
+		(unsigned)[descriptor width], (unsigned)[descriptor height], layers,
+		(unsigned)[descriptor mipmapLevelCount], (unsigned)[descriptor sampleCount],
+		(unsigned)usage, &took);
+	if (texture == NULL) {
+		hm_print("refused: placement texture (%lux%lu, fmt %lu, type %lu) at offset %lu: %s; it returns nil\n",
+			 (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+			 (unsigned long)[descriptor pixelFormat], (unsigned long)type, (unsigned long)offset, hakios_metal_error());
+		return nil;
+	}
+	os_unfair_lock_lock(&_lock);
+	_residents++;
+	os_unfair_lock_unlock(&_lock);
+	NamiMetalTexture *made = [[NamiMetalTexture alloc] initWithHakiosDevice:(NamiMetalDevice *)_device texture:texture descriptor:descriptor usage:usage];
+	if (made == nil) {
+		[self hakiosRelease:offset taken:NO gone:YES];
+		return nil;
+	}
+	[made hakiosSetHeap:self offset:offset bytes:(NSUInteger)(took ? took : sa.size)];
+	return made;
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor atOffset:(NSUInteger)offset
 {
@@ -1182,7 +1278,12 @@ HM_REFUSES_OUT_LOUD
 		CFRelease(_iosurface);
 	}
 	if (_heap != nil) {
-		[_heap hakiosReleaseCounted:_heapBytes];
+		if (_heapResident) {
+			const BOOL taken = !_heapAliasable && [_heap type] == MTLHeapTypeAutomatic;
+			[_heap hakiosRelease:_heapOffset taken:taken gone:YES];
+		} else {
+			[_heap hakiosReleaseCounted:_heapBytes];
+		}
 		[_heap release];
 	}
 	free(_callerBase);
@@ -1204,6 +1305,19 @@ HM_REFUSES_OUT_LOUD
 	_callerLength = length;
 	_callerWritable = writable;
 	_zeroCopy = YES;
+	return self;
+}
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device heapBuffer:(hakios_metal_buffer *)buf heap:(NamiMetalHeap *)heap offset:(NSUInteger)offset bytes:(NSUInteger)bytes
+{
+	self = [super init];
+	if (self == nil) return nil;
+	_buffer = buf;
+	_device = [device retain];
+	_heap = [heap retain];
+	_heapOffset = offset;
+	_heapBytes = bytes;
+	_heapResident = YES;
 	return self;
 }
 
@@ -1236,8 +1350,12 @@ HM_REFUSES_OUT_LOUD
 	[heap retain];
 	[_heap release];
 	_heap = heap;
+	_heapOffset = 0;
 	_heapBytes = bytes;
+	_heapResident = NO;
 }
+- (NSUInteger)hakiosHeapBytes    { return _heapBytes; }
+- (BOOL)hakiosHeapResident       { return _heapResident; }
 
 - (BOOL)hakiosHasCallerBytes { return !_zeroCopy && _callerBytes != NULL && _callerLength != 0 && _callerWritable; }
 
@@ -1352,11 +1470,50 @@ HM_REFUSES_OUT_LOUD
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return _heap; }
-- (NSUInteger)heapOffset                    { return 0; }
-- (BOOL)isAliasable                         { return NO; }
+- (NSUInteger)heapOffset                    { return _heapOffset; }
+- (BOOL)isAliasable                         { return _heapAliasable; }
 - (void)makeAliasable
 {
-	HM_ONCE("a buffer was asked to become aliasable; every buffer here is its own allocation and none aliases another\n");
+	if (_heap != nil) {
+		if (!__atomic_exchange_n(&_heapAliasable, YES, __ATOMIC_ACQ_REL)) {
+			if (_heapResident && [_heap type] == MTLHeapTypeAutomatic) {
+				[_heap hakiosRelease:_heapOffset taken:YES gone:NO];
+			}
+		}
+		return;
+	}
+	HM_ONCE("a non-heap buffer was asked to become aliasable; ignored\n");
+}
+- (BOOL)doesAliasResource:(id)resource
+{
+	if (_heap == nil || !_heapResident || resource == nil || [resource heap] != _heap) return NO;
+	NSUInteger otherOff = 0, otherBytes = 0;
+	if ([resource isKindOfClass:[NamiMetalBuffer class]]) {
+		if (![(NamiMetalBuffer *)resource hakiosHeapResident]) return NO;
+		otherOff = [(NamiMetalBuffer *)resource heapOffset];
+		otherBytes = [(NamiMetalBuffer *)resource hakiosHeapBytes];
+	} else if ([resource isKindOfClass:[NamiMetalTexture class]]) {
+		if (![(NamiMetalTexture *)resource hakiosHeapResident]) return NO;
+		otherOff = [(NamiMetalTexture *)resource heapOffset];
+		otherBytes = [(NamiMetalTexture *)resource hakiosHeapBytes];
+	} else {
+		return NO;
+	}
+	return _heapOffset < otherOff + otherBytes && otherOff < _heapOffset + _heapBytes;
+}
+- (BOOL)doesAliasAnyResources:(const id *)resources count:(NSUInteger)count
+{
+	for (NSUInteger i = 0; i < count; i++) {
+		if ([self doesAliasResource:resources[i]]) return YES;
+	}
+	return NO;
+}
+- (BOOL)doesAliasAllResources:(const id *)resources count:(NSUInteger)count
+{
+	for (NSUInteger i = 0; i < count; i++) {
+		if (![self doesAliasResource:resources[i]]) return NO;
+	}
+	return count != 0;
 }
 
 /* the kernel holds the pages from allocation to release, so a buffer here is never volatile, whatever was asked */
@@ -1500,9 +1657,10 @@ HM_REFUSES_OUT_LOUD
 	if (_texture != NULL && (_parent == nil || _ownsView)) {
 		hakios_metal_texture_free(_texture);   /* a command buffer still using it keeps its memory */
 	}
-	if (_heap != nil) {   /* (USR-12) */
+	if (_heap != nil) {   /* (USR-12 / GPU-55 G2.5) */
 		if (_heapResident) {
-			[_heap hakiosRelease:_heapOffset taken:!_heapAliasable gone:YES];
+			const BOOL taken = !_heapAliasable && [_heap type] == MTLHeapTypeAutomatic;
+			[_heap hakiosRelease:_heapOffset taken:taken gone:YES];
 		} else {
 			[_heap hakiosReleaseCounted:_heapBytes];
 		}
@@ -1557,6 +1715,7 @@ HM_REFUSES_OUT_LOUD
 - (id)heap                                  { return _heap; }   /* (USR-12) nil: an allocation of its own */
 - (NSUInteger)heapOffset                    { return _heapOffset; }
 - (NSUInteger)hakiosHeapBytes               { return _heapBytes; }
+- (BOOL)hakiosHeapResident                  { return _heapResident; }
 - (BOOL)isAliasable                         { return _heapAliasable; }
 - (void)hakiosSetHeap:(NamiMetalHeap *)heap offset:(NSUInteger)offset bytes:(NSUInteger)bytes
 {
@@ -1583,16 +1742,18 @@ HM_REFUSES_OUT_LOUD
 	return _heap != nil ? _heapBytes : (NSUInteger)hakios_metal_texture_allocated_bytes(_texture);
 }
 
-/* one in its heap's memory gives its bytes back to the heap; any other is its own kernel allocation, as a buffer is */
+/* one in its heap's memory gives its bytes back to the heap; placement resources mark aliasable without freeing _taken */
 - (void)makeAliasable
 {
-	if (_heap != nil && _heapResident) {
+	if (_heap != nil) {
 		if (!__atomic_exchange_n(&_heapAliasable, YES, __ATOMIC_ACQ_REL)) {
-			[_heap hakiosRelease:_heapOffset taken:YES gone:NO];
+			if (_heapResident && [_heap type] == MTLHeapTypeAutomatic) {
+				[_heap hakiosRelease:_heapOffset taken:YES gone:NO];
+			}
 		}
 		return;
 	}
-	HM_ONCE("a texture was asked to become aliasable; every texture here is its own allocation and none aliases another\n");
+	HM_ONCE("a non-heap texture was asked to become aliasable; ignored\n");
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
@@ -1611,10 +1772,20 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)isPurgeable                              { return NO; }
 - (BOOL)doesAliasResource:(id)resource
 {
-	if (_heap == nil || !_heapResident || ![resource isKindOfClass:[NamiMetalTexture class]] ||
-	    !((NamiMetalTexture *)resource)->_heapResident || [resource heap] != _heap) return NO;
-	return _heapOffset < [resource heapOffset] + [(NamiMetalTexture *)resource hakiosHeapBytes] &&
-	       [resource heapOffset] < _heapOffset + _heapBytes;
+	if (_heap == nil || !_heapResident || resource == nil || [resource heap] != _heap) return NO;
+	NSUInteger otherOff = 0, otherBytes = 0;
+	if ([resource isKindOfClass:[NamiMetalTexture class]]) {
+		if (![(NamiMetalTexture *)resource hakiosHeapResident]) return NO;
+		otherOff = [(NamiMetalTexture *)resource heapOffset];
+		otherBytes = [(NamiMetalTexture *)resource hakiosHeapBytes];
+	} else if ([resource isKindOfClass:[NamiMetalBuffer class]]) {
+		if (![(NamiMetalBuffer *)resource hakiosHeapResident]) return NO;
+		otherOff = [(NamiMetalBuffer *)resource heapOffset];
+		otherBytes = [(NamiMetalBuffer *)resource hakiosHeapBytes];
+	} else {
+		return NO;
+	}
+	return _heapOffset < otherOff + otherBytes && otherOff < _heapOffset + _heapBytes;
 }
 - (BOOL)doesAliasAnyResources:(const id *)resources count:(NSUInteger)count
 {

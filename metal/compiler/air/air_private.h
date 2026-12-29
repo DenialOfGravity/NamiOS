@@ -80,11 +80,28 @@ struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
    bool is_image;                    /* a texture the shader writes: an image, not a view */
-   nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
+   bool is_bindless;                 /* (GPU-55 G2.6) AIR_PTR_TEXTURE: binding=desc_set, offset=32-bit slot index */
+   uint16_t tex_array_count;         /* (GPU-55 G2.6) Direct texture array pointer span (>1) before load/index */
+   nir_def *offset;                  /* bytes (or bindless slot index when is_bindless), 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
    nir_def *is_null;                 /* a carried phi one of whose operands is `null`: true when
                                       * that one was taken (resolve_pointer_phi); NULL: never null */
 };
+
+static inline uint8_t
+air_bindless_sampler_set(gl_shader_stage stage)
+{
+   return stage == MESA_SHADER_VERTEX ? 3 : 0;
+}
+
+static inline uint8_t
+air_bindless_max_sets(gl_shader_stage stage)
+{
+   if (stage == MESA_SHADER_COMPUTE) return 5;
+   if (stage == MESA_SHADER_FRAGMENT) return 3;
+   if (stage == MESA_SHADER_VERTEX) return 2;
+   return 0;
+}
 
 enum air_val_kind {
    AIR_VAL_NONE,

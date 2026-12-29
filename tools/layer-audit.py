@@ -646,10 +646,19 @@ def audit_kexts_dir(
                 covered_sources.update(srcs)
                 if not stale_ok and srcs:
                     kmtime = os.path.getmtime(kp)
+                    ksha = ent.get('git_sha') if not ent.get('dirty') else None
                     stale_srcs = []
                     for rel in srcs:
                         sp = os.path.join(root, rel)
                         if os.path.isfile(sp) and os.path.getmtime(sp) > kmtime + 1e-6:
+                            # git merge updates mtime of newly checked-out files; verify actual bytes against git_sha
+                            if isinstance(ksha, str) and len(ksha) >= 7:
+                                gr = subprocess.run(
+                                    ['git', '-C', root, 'show', f'{ksha}:{rel}'],
+                                    capture_output=True,
+                                )
+                                if gr.returncode == 0 and gr.stdout == open(sp, 'rb').read():
+                                    continue
                             stale_srcs.append(rel)
                     if stale_srcs:
                         die(

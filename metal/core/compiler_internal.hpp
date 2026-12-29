@@ -79,6 +79,8 @@ const std::vector<LinkedFunction>& currentLinkedFunctions();
 const char* cacheKeyText();
 std::string cacheSealed(std::string blob);        // (GPU-50 B32) BLOB with its checksum behind it
 size_t cacheSealedSize(const std::string& blob);   // how many bytes the checksum covers, 0 when it is wrong
+std::string stageCacheKey(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
+                          const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
 std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
                            const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
 std::string stageCacheWritable(const std::string& name);
@@ -97,6 +99,13 @@ std::string stageCacheBlob(const CompiledStage& s);
 std::string stageCacheDigest(const CompiledStage& s);
 bool stageWithinLimits(const CompiledStage& c);
 std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data);
+std::string kernelCacheBlob(const CompiledKernel& k);
+std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data);
+// (GPU-55 G1.6) In-memory MTLBinaryArchive lookup store (atomic count fast-path when empty)
+bool binaryArchiveHasEntries();
+bool binaryArchiveFind(const std::string& key, std::string* outBlob);
+void binaryArchiveRegister(const std::string& key, std::string blob);
+void binaryArchiveClear();
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, std::string* blob = nullptr, bool trusted = false);
 std::unique_ptr<CompiledStage> stageCacheLoadWritable(const std::string& dir, const std::string& name, std::string* blob = nullptr);
 bool memoOn();

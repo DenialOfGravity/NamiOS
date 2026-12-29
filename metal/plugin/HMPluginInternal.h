@@ -589,6 +589,50 @@ extern unsigned long long hm_textures_made;
 - (NamiMetalBuffer *)hakiosSnapshotForCommandBuffer:(NamiMetalCommandBuffer *)cb offset:(NSUInteger *)outOffset;
 @end
 
+/* (GPU-55 G1.6) MTLBinaryArchive backed by compiler_cache serialized kernel/stage blobs + checksum */
+@interface NamiMetalBinaryArchive : NSObject {
+	NamiMetalDevice *_device;
+	NSString *_label;
+	hakios_metal_binary_archive *_archive;
+	os_unfair_lock _lock;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device url:(NSURL *)url error:(NSError **)error;
+- (hakios_metal_binary_archive *)hakiosArchive;
+- (void)hakiosSeedCompilerCache;
+@end
+
+/* (GPU-55 G1.6) MTLDynamicLibrary carrying AIR visible/exported function bitcode for pipeline linking */
+@interface NamiMetalDynamicLibrary : NSObject {
+	NamiMetalDevice *_device;
+	NSString *_label;
+	NSString *_installName;
+	NSArray *_functionNames;
+	NSArray *_functionAir;
+	NSArray *_functionTypes;
+	os_unfair_lock _lock;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device installName:(NSString *)installName
+			       names:(NSArray *)names air:(NSArray *)air types:(NSArray *)types;
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device serializedData:(NSData *)data error:(NSError **)error;
+- (NSArray *)hakiosFunctionNames;
+- (NSArray *)hakiosFunctionAir;
+- (NSArray *)hakiosFunctionTypes;
+@end
+
+/* (GPU-55 G1.9) MTLResidencySet retaining committed allocations under MRC */
+@interface NamiMetalResidencySet : NSObject {
+	NamiMetalDevice *_device;
+	NSString *_label;
+	NSMutableSet *_pending;
+	NSArray *_committed;
+	uint64_t _allocatedSize;
+	BOOL _resident;
+	os_unfair_lock _lock;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device descriptor:(id)descriptor;
+- (NSArray *)hakiosCommittedAllocations;
+@end
+
 @interface NamiMetalComputePipelineState : _MTLComputePipelineState {
 	NamiMetalDevice *_device;
 	hakios_metal_kernel *_kernel;
@@ -707,6 +751,13 @@ struct hm_standin_kind {
 - (void)hakiosPassOf:(uint64_t)key hadDraws:(unsigned)draws;
 @end
 
+@interface NamiMetalCommandQueue (NamiResidency)
+- (void)addResidencySet:(id)residencySet;
+- (void)addResidencySets:(const id *)residencySets count:(NSUInteger)count;
+- (void)removeResidencySet:(id)residencySet;
+- (void)removeResidencySets:(const id *)residencySets count:(NSUInteger)count;
+@end
+
 @interface NamiMetalCommandBuffer : _MTLCommandBuffer {
 	NamiMetalCommandQueue *_queue;
 	hakios_metal_cb *_cb;
@@ -760,6 +811,11 @@ struct hm_standin_kind {
 - (void)hakiosCloseComputeCoalesce;      /* (GPU-51 G1.5) */
 @end
 
+@interface NamiMetalCommandBuffer (NamiResidency)
+- (void)useResidencySet:(id)residencySet;
+- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count;
+@end
+
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
  * run in the order they were made. Each records into a core command buffer of its own; -endEncoding appends them to
  * this command buffer in that order (hakios_metal_cb_append). The first takes the pass's load actions and the rest load
@@ -795,7 +851,7 @@ struct hm_standin_kind {
 	NamiMetalSamplerState *_samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
-	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
+	NSUInteger _threadgroupLengths[8];          /* (GPU-55 G2.4) setThreadgroupMemoryLength:atIndex: 0..7 */
 	char _refused[160];                         /* a binding this encoder could not take: the dispatch is failed by it */
 }
 - (instancetype)initWithHakiosCommandBuffer:(NamiMetalCommandBuffer *)commandBuffer;

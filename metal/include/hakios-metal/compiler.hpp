@@ -94,9 +94,10 @@ struct CompiledKernel {
     std::string name;       // the entry point's
     std::string listing;    // ir3's disassembly, for the record and for the eye
     uint32_t threadgroupBytes = 0;   // static threadgroup memory the kernel declares
-    // a [[threadgroup(0)]] argument the encoder sizes: it starts threadgroupArgBase bytes in, past the static arrays
+    // [[threadgroup(0..7)]] arguments the encoder sizes: index 0 starts threadgroupArgBase bytes in, past the static arrays
     bool hasThreadgroupArg = false;
     uint32_t threadgroupArgBase = 0;
+    uint8_t numThreadgroupArgs = 0;   // (GPU-55 G2.4) highest [[threadgroup(n)]] index + 1 (0..8)
     Ir3Stats ir3;   // (ws-hm-perf)
     mutable int8_t hasArgbufsCached = -1;   // (GPU-34) -1 unknown, 0 none, 1 has argbuf members
     bool hasArgbufs() const {
@@ -333,5 +334,33 @@ constexpr uint8_t kKernelPlain = 0, kKernelNonUniform = 1, kKernelPacked = 2;
 // "not a compute kernel", or that no compiler is in this build.
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
                                            uint8_t nonUniform = kKernelPlain, const YcbcrLowering* ycbcr = nullptr);
+
+// (GPU-55 G1.6) Serialized MTLBinaryArchive container backed by compiler_cache stage/kernel blobs + checksum.
+// Entries round-trip cleanly across serialize()/deserialize() and seed the compiler lookup store via seedCache().
+class BinaryArchive {
+  public:
+    enum EntryKind : uint32_t { kEntryKernel = 0, kEntryStage = 1, kEntryFunctionAir = 2 };
+    struct Entry {
+        uint32_t kind = 0;
+        std::string key;
+        std::string blob;
+    };
+
+    bool addKernel(const void* bitcode, size_t size, const FunctionConstants& constants,
+                   const std::vector<LinkedFunction>& linked, std::string* why);
+    bool addRenderStages(const void* vsBc, size_t vsSize, const FunctionConstants& vsConst,
+                         const void* fsBc, size_t fsSize, const FunctionConstants& fsConst,
+                         const std::vector<LinkedFunction>& linked, PixelFormat color0, std::string* why);
+    void addFunctionAir(const std::string& name, const void* bitcode, size_t size);
+    bool serialize(std::string* out) const;
+    bool deserialize(const void* data, size_t size, std::string* why);
+    void seedCache() const;
+    size_t entryCount() const { return entries_.size(); }
+    bool findFunctionAir(const std::string& name, std::string* outBitcode) const;
+    static void clearGlobalCache();
+
+  private:
+    std::vector<Entry> entries_;
+};
 
 }  // namespace hakios::metal

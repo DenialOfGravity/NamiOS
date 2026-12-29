@@ -52,6 +52,7 @@ size_t cacheSealedSize(const std::string& blob) {
 #include <fcntl.h>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -73,7 +74,7 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // bundle swap no longer empties it. A forgotten bump is what HM_CACHE_VERIFY=N is for. HM_CACHE_KEY=build: the old
 // key, the hash of this file, the headers and the Mesa archives (HAKIOS_METAL_CACHE_BUILD), empty after any core change.
 #ifndef HAKIOS_METAL_CACHE_FORMAT
-#define HAKIOS_METAL_CACHE_FORMAT 10  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default)
+#define HAKIOS_METAL_CACHE_FORMAT 11  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default); 11: GPU-55 Stage 2a (Kernel::threadgroupBasesUbo, numThreadgroupArgs, image/FP32 atomics, simd rotate/fill)
 #endif
 #ifndef HAKIOS_METAL_MESA_ID
 #define HAKIOS_METAL_MESA_ID "unknown-mesa"
@@ -94,12 +95,9 @@ const char* cacheKeyText() {
     return key;
 }
 
-// The 128-bit hash the cache names files by
+// The 128-bit hash the cache names files by (unconditional key helper used by both disk cache and BinaryArchive)
 
-std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
-    const char* dir = getenv("HAKIOS_METAL_CACHE");
-    const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
-    if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0)) return {};
+std::string stageCacheKey(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
     Hash128 h;
     // (redfin hm-cache) and the chip: the host's hm-seed compiles for the phone's (--chip), the tests for two
     const uint32_t layout[5] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase, a6xx::chip().chipId, stageCodegenFlags()};
@@ -154,6 +152,13 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
         h.mix(kFbSinkTag, sizeof(kFbSinkTag));
     }
     return "/" + h.hex() + ".stage";
+}
+
+std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
+    const char* dir = getenv("HAKIOS_METAL_CACHE");
+    const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+    if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0)) return {};
+    return stageCacheKey(bitcode, size, constants, iboBase, known, rotation, ycbcr);
 }
 
 // (GPU-56) Sharded writable cache: <dir>/<ab>/<hash>.stage so APFS directories stay <= ~60 entries instead of 15,000+.
@@ -1017,6 +1022,258 @@ void fnCacheTotals(uint64_t out[4]) {
     for (int i = 0; i < 4; i++) out[i] = s.totals[i].load(std::memory_order_relaxed);
 }
 
+// --- (GPU-55 G1.6) MTLBinaryArchive serialized container & lookup store ---------------------------------
+namespace comp {
+namespace {
+struct BinaryArchiveStore {
+    std::mutex lock;
+    std::unordered_map<std::string, std::string> blobs;
+    std::atomic<uint32_t> count{0};
+};
+BinaryArchiveStore& archiveStore() {
+    static BinaryArchiveStore* s = new BinaryArchiveStore;
+    return *s;
+}
+}  // namespace
 
+bool binaryArchiveHasEntries() {
+    return archiveStore().count.load(std::memory_order_relaxed) != 0;
+}
+
+bool binaryArchiveFind(const std::string& key, std::string* outBlob) {
+    BinaryArchiveStore& s = archiveStore();
+    if (s.count.load(std::memory_order_relaxed) == 0 || key.empty()) return false;
+    std::lock_guard<std::mutex> g(s.lock);
+    auto it = s.blobs.find(key);
+    if (it == s.blobs.end()) return false;
+    if (outBlob != nullptr) *outBlob = it->second;
+    return true;
+}
+
+void binaryArchiveRegister(const std::string& key, std::string blob) {
+    if (key.empty() || blob.empty()) return;
+    BinaryArchiveStore& s = archiveStore();
+    std::lock_guard<std::mutex> g(s.lock);
+    if (s.blobs.size() > 8192 && s.blobs.find(key) == s.blobs.end()) return;
+    s.blobs[key] = std::move(blob);
+    s.count.store(uint32_t(s.blobs.size()), std::memory_order_relaxed);
+}
+
+void binaryArchiveClear() {
+    BinaryArchiveStore& s = archiveStore();
+    std::lock_guard<std::mutex> g(s.lock);
+    s.blobs.clear();
+    s.count.store(0, std::memory_order_relaxed);
+}
+}  // namespace comp
+
+namespace {
+constexpr uint32_t kBinaryArchiveMagic = 0x41424d4eu;   // "NMBA"
+constexpr uint32_t kBinaryArchiveVersion = 1u;
+}  // namespace
+
+bool BinaryArchive::addKernel(const void* bitcode, size_t size, const FunctionConstants& constants,
+                              const std::vector<LinkedFunction>& linked, std::string* why) {
+    if (bitcode == nullptr || size == 0) {
+        if (why != nullptr) *why = "binary archive: empty compute bitcode";
+        return false;
+    }
+    std::optional<LinkedScope> scope;
+    if (!linked.empty()) scope.emplace(linked);
+    std::unique_ptr<CompiledKernel> ck = compileAir(bitcode, size, why, constants, kKernelPlain);
+    if (ck == nullptr) return false;
+    const std::string key = comp::stageCacheKey(bitcode, size, constants, kKernelCacheTag, nullptr, 0, nullptr);
+    std::string blob = comp::kernelCacheBlob(*ck);
+    for (Entry& e : entries_) {
+        if (e.kind == kEntryKernel && e.key == key) {
+            e.blob = std::move(blob);
+            return true;
+        }
+    }
+    entries_.push_back(Entry{kEntryKernel, key, std::move(blob)});
+    return true;
+}
+
+bool BinaryArchive::addRenderStages(const void* vsBc, size_t vsSize, const FunctionConstants& vsConst,
+                                    const void* fsBc, size_t fsSize, const FunctionConstants& fsConst,
+                                    const std::vector<LinkedFunction>& linked, PixelFormat color0, std::string* why) {
+    if (vsBc == nullptr || vsSize == 0) {
+        if (why != nullptr) *why = "binary archive: empty vertex bitcode";
+        return false;
+    }
+    std::optional<LinkedScope> scope;
+    if (!linked.empty()) scope.emplace(linked);
+    std::shared_ptr<CompiledStage> vs = compileStage(vsBc, vsSize, why, vsConst, 0);
+    if (vs == nullptr) return false;
+    const uint32_t iboBase = vs->stage.k.numSsbos;
+    std::shared_ptr<CompiledStage> fs;
+    if (fsBc != nullptr && fsSize != 0) {
+        fs = compileStage(fsBc, fsSize, why, fsConst, iboBase);
+        if (fs == nullptr) return false;
+        // Validate linkage when a colour format is provided
+        if (uint32_t(color0) != 0) {
+            std::unique_ptr<CompiledProgram> prog = linkProgram(vs, fs, color0, why);
+            if (prog == nullptr) return false;
+        }
+    }
+    auto upsert = [&](uint32_t kind, const std::string& key, std::string blob) {
+        for (Entry& e : entries_) {
+            if (e.kind == kind && e.key == key) {
+                e.blob = std::move(blob);
+                return;
+            }
+        }
+        entries_.push_back(Entry{kind, key, std::move(blob)});
+    };
+    upsert(kEntryStage, comp::stageCacheKey(vsBc, vsSize, vsConst, 0, nullptr, 0, nullptr), comp::stageCacheBlob(*vs));
+    if (fs != nullptr) {
+        upsert(kEntryStage, comp::stageCacheKey(fsBc, fsSize, fsConst, iboBase, nullptr, 0, nullptr), comp::stageCacheBlob(*fs));
+    }
+    return true;
+}
+
+void BinaryArchive::addFunctionAir(const std::string& name, const void* bitcode, size_t size) {
+    if (name.empty() || bitcode == nullptr || size == 0) return;
+    const std::string key = "fn:" + name;
+    std::string blob(static_cast<const char*>(bitcode), size);
+    for (Entry& e : entries_) {
+        if (e.kind == kEntryFunctionAir && e.key == key) {
+            e.blob = std::move(blob);
+            return;
+        }
+    }
+    entries_.push_back(Entry{kEntryFunctionAir, key, std::move(blob)});
+}
+
+bool BinaryArchive::serialize(std::string* out) const {
+    if (out == nullptr) return false;
+    comp::CacheWriter w;
+    w.u32(kBinaryArchiveMagic);
+    w.u32(kBinaryArchiveVersion);
+    w.str(comp::cacheKeyText());
+    w.u32(uint32_t(entries_.size()));
+    for (const Entry& e : entries_) {
+        w.u32(e.kind);
+        w.str(e.key);
+        w.str(e.blob);
+    }
+    *out = comp::cacheSealed(std::move(w.out));
+    return true;
+}
+
+bool BinaryArchive::deserialize(const void* data, size_t size, std::string* why) {
+    if (data == nullptr || size < 16) {
+        if (why != nullptr) *why = "binary archive file is too small or empty";
+        return false;
+    }
+    std::string raw(static_cast<const char*>(data), size);
+    const size_t bodySize = comp::cacheSealedSize(raw);
+    if (bodySize == 0) {
+        if (why != nullptr) *why = "binary archive checksum mismatch (corrupt or truncated file)";
+        return false;
+    }
+    comp::CacheReader r{reinterpret_cast<const uint8_t*>(raw.data()), reinterpret_cast<const uint8_t*>(raw.data()) + bodySize};
+    if (r.u32() != kBinaryArchiveMagic || r.u32() != kBinaryArchiveVersion) {
+        if (why != nullptr) *why = "binary archive header magic or version mismatch";
+        return false;
+    }
+    const std::string fmtKey = r.str();
+    const uint32_t n = r.count(12);
+    if (!r.ok) {
+        if (why != nullptr) *why = "binary archive truncated header";
+        return false;
+    }
+    const bool compatible = (fmtKey == comp::cacheKeyText());
+    std::vector<Entry> parsed;
+    parsed.reserve(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t kind = r.u32();
+        std::string key = r.str();
+        std::string blob = r.str();
+        if (!r.ok) {
+            if (why != nullptr) *why = "binary archive truncated entry";
+            return false;
+        }
+        if (kind == kEntryFunctionAir) {
+            parsed.push_back(Entry{kind, std::move(key), std::move(blob)});
+            continue;
+        }
+        if (!compatible) continue;   // outdated driver/Mesa format: skip compiled blobs cleanly per Metal spec
+        if (kind == kEntryKernel) {
+            if (comp::kernelCacheParse(blob) == nullptr) continue;
+        } else if (kind == kEntryStage) {
+            if (comp::stageCacheParse(blob) == nullptr) continue;
+        } else {
+            continue;
+        }
+        parsed.push_back(Entry{kind, std::move(key), std::move(blob)});
+    }
+    if (r.p != r.end) {
+        if (why != nullptr) *why = "binary archive trailing garbage";
+        return false;
+    }
+    entries_ = std::move(parsed);
+    return true;
+}
+
+void BinaryArchive::seedCache() const {
+    for (const Entry& e : entries_) {
+        if (e.kind == kEntryKernel || e.kind == kEntryStage) {
+            comp::binaryArchiveRegister(e.key, e.blob);
+        }
+    }
+}
+
+bool BinaryArchive::findFunctionAir(const std::string& name, std::string* outBitcode) const {
+    const std::string key = "fn:" + name;
+    for (const Entry& e : entries_) {
+        if (e.kind == kEntryFunctionAir && e.key == key) {
+            if (outBitcode != nullptr) *outBitcode = e.blob;
+            return true;
+        }
+    }
+    return false;
+}
+
+void BinaryArchive::clearGlobalCache() { comp::binaryArchiveClear(); }
+
+}  // namespace hakios::metal
+#else
+#include "hakios-metal/compiler.hpp"
+namespace hakios::metal {
+bool BinaryArchive::addKernel(const void*, size_t, const FunctionConstants&, const std::vector<LinkedFunction>&, std::string* why) {
+    if (why != nullptr) *why = "built without Mesa compiler";
+    return false;
+}
+bool BinaryArchive::addRenderStages(const void*, size_t, const FunctionConstants&, const void*, size_t, const FunctionConstants&,
+                                    const std::vector<LinkedFunction>&, PixelFormat, std::string* why) {
+    if (why != nullptr) *why = "built without Mesa compiler";
+    return false;
+}
+void BinaryArchive::addFunctionAir(const std::string& name, const void* bitcode, size_t size) {
+    if (name.empty() || bitcode == nullptr || size == 0) return;
+    entries_.push_back(Entry{kEntryFunctionAir, "fn:" + name, std::string(static_cast<const char*>(bitcode), size)});
+}
+bool BinaryArchive::serialize(std::string* out) const {
+    if (out == nullptr) return false;
+    out->clear();
+    return true;
+}
+bool BinaryArchive::deserialize(const void*, size_t, std::string* why) {
+    if (why != nullptr) *why = "built without Mesa compiler";
+    return false;
+}
+void BinaryArchive::seedCache() const {}
+bool BinaryArchive::findFunctionAir(const std::string& name, std::string* outBitcode) const {
+    const std::string key = "fn:" + name;
+    for (const Entry& e : entries_) {
+        if (e.kind == kEntryFunctionAir && e.key == key) {
+            if (outBitcode != nullptr) *outBitcode = e.blob;
+            return true;
+        }
+    }
+    return false;
+}
+void BinaryArchive::clearGlobalCache() {}
 }  // namespace hakios::metal
 #endif  // HAKIOS_METAL_MESA

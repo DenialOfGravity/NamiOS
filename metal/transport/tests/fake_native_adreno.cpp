@@ -42,6 +42,10 @@ struct Bo {
     uint32_t kcohSurface = 0;           // (xnu 1314) BoMap answered kernel-coherent for this IOSurface
     bool kcohWritten = false;           // a flagged job wrote it: the surface's next lock invalidates
     uint32_t kcohWriteFence[NativeAdrenoMaxRings] = {}; // (GPU-48 B7 / GPU-54) per-ring fence of kcoh jobs that wrote it
+    bool volatileState = false;         // (GPU-54 G4.2) marked Volatile via BoPurgeable
+    bool purged = false;                // (GPU-54 G4.2) backing pages reclaimed -> Empty
+    bool cpuMapped = false;             // (GPU-54 G4.2) CPU mapping active via IOConnectMapMemory64
+    uint32_t lastFence[NativeAdrenoMaxRings] = {};      // (GPU-54 G4.2) newest fence per ring referencing this BO
 };
 
 struct FakeSharedEvent {
@@ -56,8 +60,13 @@ struct Service {
     uint64_t nextHandle = 1;
     uint64_t nextQueue = 1;
     uint32_t ringSeq[NativeAdrenoMaxRings] = {};   // (GPU-54) per-ring 30-bit seq counter
+    uint32_t lastFence[NativeAdrenoMaxRings] = {}; // (GPU-54 G4.2) newest submitted fence per ring for this client
     std::map<uint32_t, uint32_t> taggedToFakeFence; // (GPU-54) ring-tagged fence -> FakeGpu internal fence
     std::vector<std::thread> eventWorkers;          // (GPU-54 G1.4) pending fence->event signal workers
+    uint32_t hangLimit = 0;                         // (GPU-54 G4.3) 0 = disabled / track-only
+    uint32_t hangs = 0;
+    uint32_t r0Hangs = 0;
+    bool throttled = false;
     Counts counts;
 };
 
@@ -72,6 +81,7 @@ bool gKcohLockSkipsWhileBusy = false;   // (GPU-48 B7) simulate nami.gpu.surf_co
 bool gFastAbi = true;                   // (GPU-51 Perf #9) advertise BoAllocMap + WaitFence inline status
 bool gQueuePriorityAbi = true;          // (GPU-54) advertise NativeAdrenoParamsQueuePriority
 bool gSharedEventAbi = true;            // (GPU-54 G1.4) advertise NativeAdrenoParamsSharedEvent
+bool gBoPurgeableAbi = true;            // (GPU-54 G4.2) advertise NativeAdrenoParamsBoPurgeable
 bool gFenceRingTagging = false;         // (GPU-54) encode 2-bit ring tag in Submit fences
 // one service per installed FakeGpu (tests make several rigs at once); the newest is what IOServiceOpen opens, and a
 // connection is the service's index + 0x4147 << 8
@@ -146,7 +156,8 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         rp->flags = NativeAdrenoParamsHostImport |
                     (gFastAbi ? (NativeAdrenoParamsWaitFenceStatus | NativeAdrenoParamsBoAllocMap) : 0u) |
                     (gQueuePriorityAbi ? uint32_t(NativeAdrenoParamsQueuePriority) : 0u) |
-                    (gSharedEventAbi ? uint32_t(NativeAdrenoParamsSharedEvent) : 0u);
+                    (gSharedEventAbi ? uint32_t(NativeAdrenoParamsSharedEvent) : 0u) |
+                    (gBoPurgeableAbi ? uint32_t(NativeAdrenoParamsBoPurgeable) : 0u);
         rp->max_bo_bytes = 1ull << NativeAdrenoAbiMaxBoBytesShift;
         return kIOReturnSuccess;
     }
@@ -246,6 +257,7 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         }
         auto b = s.bos.find(rq->handle);
         if (b == s.bos.end()) return kIOReturnBadArgument;
+        if (b->second.purged) return kIOReturnNotReady;
         if (b->second.iova != 0) return kIOReturnBusy;
         if (rq->iova < kWinBase || b->second.bytes > kWinSize || rq->iova - kWinBase > kWinSize - b->second.bytes) return kIOReturnBadArgument;
         if (!gpu.placeAt(b->second.fakeHandle, rq->iova)) return kIOReturnNoResources;   // overlaps a live mapping
@@ -270,10 +282,38 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         IN(NativeAdrenoAbiBoFree);
         auto b = s.bos.find(rq->handle);
         if (b == s.bos.end()) return kIOReturnBadArgument;
-        DrmGemClose c{b->second.fakeHandle, 0};
-        gpu.call(kGemClose, &c, sizeof(c));
+        if (!b->second.purged) {
+            DrmGemClose c{b->second.fakeHandle, 0};
+            gpu.call(kGemClose, &c, sizeof(c));
+        }
         s.bos.erase(b);
         s.counts.frees++;
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodBoPurgeable: {
+        if (!gBoPurgeableAbi) { s.counts.unsupported++; return kIOReturnUnsupported; }
+        IN(NativeAdrenoAbiBoPurgeable);
+        OUT(NativeAdrenoAbiBoPurgeableReply);
+        if (rq->flags != 0 || rq->state > NativeAdrenoPurgeableVolatile) return kIOReturnBadArgument;
+        auto b = s.bos.find(rq->handle);
+        if (b == s.bos.end() || b->second.imported) return kIOReturnBadArgument;
+        s.counts.purgeableCalls++;
+        if (b->second.purged) {
+            rp->state = NativeAdrenoPurgeableEmpty;
+            return kIOReturnSuccess;
+        }
+        if (rq->state == NativeAdrenoPurgeableKeepCurrent) {
+            rp->state = b->second.volatileState ? NativeAdrenoPurgeableVolatile : NativeAdrenoPurgeableNonVolatile;
+        } else if (rq->state == NativeAdrenoPurgeableNonVolatile) {
+            b->second.volatileState = false;
+            rp->state = NativeAdrenoPurgeableNonVolatile;
+        } else {
+            b->second.volatileState = true;
+            for (uint32_t ri = 0; ri < NativeAdrenoMaxRings; ri++) {
+                if (s.lastFence[ri] != 0) b->second.lastFence[ri] = s.lastFence[ri];
+            }
+            rp->state = NativeAdrenoPurgeableVolatile;
+        }
         return kIOReturnSuccess;
     }
     case NativeAdrenoMethodBoCpuMap: {
@@ -281,6 +321,7 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         OUT(NativeAdrenoAbiBoCpuMapReply);
         auto b = s.bos.find(rq->handle);
         if (b == s.bos.end() || b->second.imported) return kIOReturnBadArgument;   // an import has no token (the ABI)
+        if (b->second.purged) return kIOReturnNotReady;
         rp->token = uint32_t(rq->handle);   // slot + 1, as the kernel's
         rp->bytes = b->second.bytes;
         s.counts.cpuMaps++;
@@ -360,6 +401,15 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
             auto qit = s.queues.find(rq->queue);
             if (qit != s.queues.end()) effPrio = qit->second;
         }
+        // (GPU-54 G4.3) Throttle repeat non-Ring-0 offenders; Ring 0 (compositor) is never throttled.
+        uint32_t targetRing = 2u;
+        if ((rq->flags & NativeAdrenoAbiSubmitWritesDisplay) != 0 || effPrio == NativeAdrenoPriorityCompositor) targetRing = 0u;
+        else if (effPrio == NativeAdrenoPriorityHigh) targetRing = 1u;
+        else if (effPrio == NativeAdrenoPriorityLow) targetRing = 3u;
+        if (targetRing != 0u && s.throttled) {
+            s.counts.throttledSubmits++;
+            return kIOReturnNotPermitted;
+        }
         // (GPU-54 G1.4) Wait phase: release gLock so other clients/queues can submit & signal without deadlocking!
         if (!evWaits.empty()) {
             for (const auto& w : evWaits) {
@@ -384,16 +434,25 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         s.counts.lastSubmitQueue = rq->queue;
         s.counts.lastSubmitPriority = effPrio;
         std::vector<MsmSubmitBo> bos;
+        std::vector<Bo*> usedBos;
         std::vector<MsmSubmitCmd> cmds(rq->buffer_count);
         for (uint32_t i = 0; i < rq->buffer_count; i++) {
             const NativeAdrenoAbiSubmitBuffer& ib = rq->buffers[i];
             if ((ib.iova & 3) || (ib.bytes & 3) || ib.bytes == 0 || ib.iova < kWinBase || ib.bytes > kWinSize ||
                 ib.iova - kWinBase > kWinSize - ib.bytes) return kIOReturnBadArgument;
-            const Bo* holder = nullptr;
-            for (const auto& [h, b] : s.bos) {
-                if (b.iova != 0 && ib.iova >= b.iova && ib.bytes <= b.bytes && ib.iova - b.iova <= b.bytes - ib.bytes) holder = &b;
+            if (ib.handle != 0) {
+                auto hit = s.bos.find(ib.handle);
+                if (hit != s.bos.end() && hit->second.purged) return kIOReturnNotReady;
+            }
+            Bo* holder = nullptr;
+            for (auto& [h, b] : s.bos) {
+                if (b.iova != 0 && ib.iova >= b.iova && ib.bytes <= b.bytes && ib.iova - b.iova <= b.bytes - ib.bytes) {
+                    if (b.purged) return kIOReturnNotReady;
+                    holder = &b;
+                }
             }
             if (holder == nullptr) return kIOReturnBadArgument;
+            usedBos.push_back(holder);
             uint32_t idx = 0;
             for (; idx < bos.size(); idx++) if (bos[idx].handle == holder->fakeHandle) break;
             if (idx == bos.size()) bos.push_back(MsmSubmitBo{kSubmitBoRead, holder->fakeHandle, holder->iova});
@@ -424,6 +483,8 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
             s.taggedToFakeFence[retFence] = sub.fence;
         }
         const uint32_t fRing = (retFence >> NativeAdrenoFenceRingShift) & (NativeAdrenoMaxRings - 1u);
+        s.lastFence[fRing] = retFence;
+        for (Bo* ub : usedBos) ub->lastFence[fRing] = retFence;
         for (Bo* wb : kcohWrittenBos) wb->kcohWriteFence[fRing] = retFence;
         s.counts.submits++;
         s.counts.lastSubmitIova = ib.iova;
@@ -612,6 +673,77 @@ void setRingSeq(uint32_t ring, uint32_t seq) {
 }
 
 void setSharedEventAbi(bool on) { gSharedEventAbi = on; }
+void setBoPurgeableAbi(bool on) { gBoPurgeableAbi = on; }
+
+uint32_t reclaimIdleBos() {
+    std::lock_guard<std::recursive_mutex> g(gLock);
+    uint32_t reclaimed = 0;
+    for (auto& sv : gServices) {
+        if (!sv || sv->gpu == nullptr) continue;
+        for (auto& [h, b] : sv->bos) {
+            if (b.imported || !b.volatileState || b.purged) continue;
+            bool inFlight = false;
+            for (uint32_t r = 0; r < NativeAdrenoMaxRings; r++) {
+                if (b.lastFence[r] == 0) continue;
+                uint32_t wf = b.lastFence[r];
+                if (auto it = sv->taggedToFakeFence.find(wf); it != sv->taggedToFakeFence.end()) wf = it->second;
+                MsmWaitFence w{};
+                w.fence = wf;
+                w.timeout = MsmTimespec{0, 0};
+                if (sv->gpu->call(kWaitFence, &w, sizeof(w)) != 0) {
+                    inFlight = true;
+                    break;
+                }
+            }
+            if (inFlight) {
+                sv->counts.reclaimSkippedBusy++;
+                continue;
+            }
+            if (b.cpuMapped) {
+                sv->counts.reclaimSkippedMapped++;
+                continue;
+            }
+            DrmGemClose c{b.fakeHandle, 0};
+            sv->gpu->call(kGemClose, &c, sizeof(c));
+            b.fakeHandle = 0;
+            b.volatileState = false;
+            b.purged = true;
+            for (uint32_t r = 0; r < NativeAdrenoMaxRings; r++) b.lastFence[r] = 0;
+            sv->counts.reclaimedBos++;
+            sv->counts.reclaimedBytes += b.bytes;
+            reclaimed++;
+        }
+    }
+    return reclaimed;
+}
+
+void setHangLimit(uint32_t limit) {
+    std::lock_guard<std::recursive_mutex> g(gLock);
+    if (gLast == nullptr) return;
+    gLast->hangLimit = limit;
+    if (limit == 0) gLast->throttled = false;
+}
+
+void recordSimulatedHang(uint32_t ring) {
+    std::lock_guard<std::recursive_mutex> g(gLock);
+    if (gLast == nullptr) return;
+    if (ring == 0) {
+        gLast->r0Hangs++;
+        return;   // Ring 0 is never throttled
+    }
+    gLast->hangs++;
+    if (gLast->hangLimit > 0 && gLast->hangs >= gLast->hangLimit) {
+        gLast->throttled = true;
+    }
+}
+
+void resetHangState() {
+    std::lock_guard<std::recursive_mutex> g(gLock);
+    if (gLast == nullptr) return;
+    gLast->hangs = 0;
+    gLast->r0Hangs = 0;
+    gLast->throttled = false;
+}
 
 uint32_t createSharedEvent(uint64_t initialValue) {
     std::lock_guard<std::mutex> eg(gEventsLock);
@@ -739,14 +871,24 @@ kern_return_t IOConnectMapMemory64(io_connect_t connect, uint32_t type, task_por
     if (sv == nullptr || !(options & kIOMapAnywhere)) return kIOReturnBadArgument;
     auto b = sv->bos.find(type);
     if (b == sv->bos.end() || b->second.imported) return kIOReturnBadArgument;
+    if (b->second.purged) return kIOReturnNotReady;
     void* p = sv->gpu->map(b->second.fakeHandle, b->second.bytes);
     if (p == nullptr) return kIOReturnNoMemory;
+    b->second.cpuMapped = true;
     *atAddress = mach_vm_address_t(uintptr_t(p));
     *ofSize = b->second.bytes;
     return KERN_SUCCESS;
 }
 
-kern_return_t IOConnectUnmapMemory64(io_connect_t, uint32_t, task_port_t, mach_vm_address_t) { return KERN_SUCCESS; }
+kern_return_t IOConnectUnmapMemory64(io_connect_t connect, uint32_t type, task_port_t, mach_vm_address_t) {
+    std::lock_guard<std::recursive_mutex> g(fakena::gLock);
+    fakena::Service* sv = fakena::serviceOf(connect);
+    if (sv != nullptr) {
+        auto b = sv->bos.find(type);
+        if (b != sv->bos.end()) b->second.cpuMapped = false;
+    }
+    return KERN_SUCCESS;
+}
 
 IOSurfaceRef IOSurfaceLookup(IOSurfaceID id) {
     std::lock_guard<std::recursive_mutex> g(fakena::gLock);

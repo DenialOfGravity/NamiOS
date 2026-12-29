@@ -1567,19 +1567,28 @@ static uint32_t gstat_next[A6_NRINGS] = { 1, 1, 1, 1 };
 static uint64_t gstat_abs;
 static bool gstat_force;     /* 0991: p phase: the line now, whatever the window */
 static int gstat_pid[A6_NRINGS][A6_TS_SLOTS];
+static char gstat_comm[A6_NRINGS][A6_TS_SLOTS][24];     /* GPU-54 G4.3: submitting comm per ring/fence slot */
+static int ring_last_pid[A6_NRINGS];                    /* GPU-54 G4.3: newest submitting pid per ring */
+static char ring_last_comm[A6_NRINGS][24];              /* GPU-54 G4.3: newest submitting comm per ring */
 static struct { int pid; uint32_t n; uint64_t busy; } gstat_own[GSTAT_OWNERS + 1];     /* last: everyone else */
 static uint32_t gstat_n, gstat_missed;
 static uint64_t gstat_busy, gstat_longest;
 
 static void tlb_stats_locked(bool flush);       /* 1039 */
+static void gpu_hang_record(int pid, const char *comm, unsigned ring, bool synthetic); /* GPU-54 G4.3 */
 
 static void
-gpu_owner_locked(uint32_t fence, int pid)
+gpu_owner_locked(uint32_t fence, int pid, const char *comm)
 {
 	if (fence) {
 		unsigned r = A6_FENCE_RING(fence);
 		uint32_t seq = A6_FENCE_SEQ(fence);
-		gstat_pid[r][seq % A6_TS_SLOTS] = pid;
+		uint32_t slot = seq % A6_TS_SLOTS;
+		gstat_pid[r][slot] = pid;
+		ring_last_pid[r] = pid;
+		const char *nm = (comm != NULL && comm[0] != '\0') ? comm : (pid == 0 ? "present" : "?");
+		strlcpy(gstat_comm[r][slot], nm, sizeof(gstat_comm[r][slot]));
+		strlcpy(ring_last_comm[r], nm, sizeof(ring_last_comm[r]));
 	}
 }
 
@@ -1797,15 +1806,37 @@ gpu_recover_locked(const char *why)
 		lost[slot_idx].lo[r] = done[r];
 		lost[slot_idx].hi[r] = gpu.rb[r].fence;
 	}
-	/* 0941: whose job hung (the first not done on active ring); the fence-owner ring holds it while in flight */
-	uint32_t cdone = done[cur];
-	int32_t cdiff = A6_FENCE_DIFF(gpu.rb[cur].fence, cdone);
+	/* 0941 / GPU-54 G4.3: identify hung ring, pid, and comm (active ring first, else highest non-idle ring). */
+	unsigned blame_ring = cur;
+	int32_t cdiff = A6_FENCE_DIFF(gpu.rb[cur].fence, done[cur]);
+	if (cdiff <= 0) {
+		for (unsigned r = A6_NRINGS; r-- > 0;) {
+			int32_t rd = A6_FENCE_DIFF(gpu.rb[r].fence, done[r]);
+			if (rd > 0) {
+				blame_ring = r;
+				cdiff = rd;
+				break;
+			}
+		}
+	}
+	uint32_t cdone = done[blame_ring];
 	uint32_t next_seq = (cdone + 1u) & A6_FENCE_SEQ_MASK;
 	if (next_seq == 0 || next_seq == A6_FENCE_SEQ_MASK) {
 		next_seq = 1;
 	}
-	lost[slot_idx].culprit = cdiff > 0 && cdiff <= (int32_t)A6_TS_SLOTS ? gstat_pid[cur][next_seq % A6_TS_SLOTS] : -1;
-	a6_log("%s: the job of pid %d (ring %u) hung or faulted\n", why, lost[slot_idx].culprit, cur);
+	int culprit_pid = -1;
+	char culprit_comm[24] = "?";
+	if (cdiff > 0 && cdiff <= (int32_t)A6_TS_SLOTS) {
+		uint32_t s = next_seq % A6_TS_SLOTS;
+		culprit_pid = gstat_pid[blame_ring][s];
+		strlcpy(culprit_comm, gstat_comm[blame_ring][s], sizeof(culprit_comm));
+	} else if (cdiff > 0 && ring_last_pid[blame_ring] > 0) {
+		culprit_pid = ring_last_pid[blame_ring];
+		strlcpy(culprit_comm, ring_last_comm[blame_ring], sizeof(culprit_comm));
+	}
+	lost[slot_idx].culprit = culprit_pid;
+	a6_log("%s: the job of pid %d (%s, ring %u) hung or faulted\n", why, culprit_pid, culprit_comm, blame_ring);
+	gpu_hang_record(culprit_pid, culprit_comm, blame_ring, false);
 	gpuhang_dump_locked(why);       /* 1161: kern.sweet_gpuhang_dump */
 	recoveries++;
 	gpu_ts_block_locked();
@@ -2491,7 +2522,7 @@ present_submit_unlock(uint32_t *ib, uint32_t n, uint64_t t0, uint64_t t1, uint32
 		a6_write(a6_pool_pa(&gpu, PRESENT_IB(k)), ib, 4ULL * n);
 		gpu_note_submit_locked();
 		present_fence[k] = a6_submit_ib_async(&gpu, a6_pool_va(PRESENT_IB(k)), n, 100);
-		gpu_owner_locked(present_fence[k], 0);
+		gpu_owner_locked(present_fence[k], 0, "present");
 		present_queued_abs[k] = present_fence[k] ? mach_absolute_time() : 0;	/* 0943 */
 		present_swap_abs[k] = present_fence[k] ? present_tag : 0;	/* 0946 */
 		present_kind[k] = (uint8_t)kind;        /* 1263 */
@@ -3785,6 +3816,52 @@ int sweet_gpu_pool_log = 0;
 SYSCTL_INT(_nami_gpu, OID_AUTO, pool_log, CTLFLAG_RW | CTLFLAG_LOCKED,
     &sweet_gpu_pool_log, 0, "SWEET GPU: log 32 MB pool boundary crossings and v2 holds (0=quiet, 1=verbose)");
 
+/* GPU-54 G4.2: kernel-side idle Volatile BO reclaim stats and manual trigger sysctls. */
+extern uint64_t sweet_mtl_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_system, bool manual);
+extern void sweet_mtl_reclaim_stats(char *buf, size_t len);
+extern uint64_t sweet_mtl_reuse_drain_all(void);
+
+static int
+sysctl_nami_gpu_reclaim_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[256];
+	sweet_mtl_reclaim_stats(buf, sizeof(buf));
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, reclaim_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_reclaim_stats, "A", "NamiOS GPU: GPU-54 G4.2 idle Volatile BO reclaim counters");
+
+static int
+sysctl_nami_gpu_reclaim_trigger SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, changed = 0;
+	int error = nami_kpi_sysctl_io_number(req, 0, sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	if (value < 0 || value > 2) {
+		return EINVAL;
+	}
+	if (value != 0) {
+		uint64_t got = sweet_mtl_reclaim_idle(0, true, true, true);
+		if (value == 2) {
+			uint64_t drained = sweet_mtl_reuse_drain_all();
+			printf("NAMI GPU: manual reclaim_trigger=2 reclaimed %llu KB volatile BOs + %llu KB reuse cache (%llu MB pool free)\n",
+			    (unsigned long long)(got >> 10), (unsigned long long)(drained >> 10),
+			    (unsigned long long)(sweet_gpu_pool_avail() >> 20));
+		} else {
+			printf("NAMI GPU: manual reclaim_trigger=1 reclaimed %llu KB volatile BOs (%llu MB pool free)\n",
+			    (unsigned long long)(got >> 10), (unsigned long long)(sweet_gpu_pool_avail() >> 20));
+		}
+	}
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, reclaim_trigger, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_reclaim_trigger, "I",
+    "NamiOS GPU: GPU-54 G4.2 write 1 = reclaim idle Volatile BOs, 2 = + drain reuse caches");
+
 void
 sweet_gpu_pool_free(uint64_t pa, uint64_t bytes)
 {
@@ -4489,6 +4566,9 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		ring_wait_ms = 2000;
 	/* 0985: CA's next frame waits for its last one on screen (direct scanout): here (gate 1) or in the CP (0989, gate 2) */
 	int pid = proc_selfpid();
+	char comm[24];
+	comm[0] = '\0';
+	proc_selfname(comm, sizeof(comm));
 	const struct nami_display_gpu_ops *disp = nami_display_gpu();
 	SWEET_TRACE_START(SWT_GPU_SUBMIT, pid, n, 0, 0);     /* 0994 */
 	if (disp != NULL && disp->touch_trace_submit != NULL) {
@@ -4665,7 +4745,7 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 	}
 	uint32_t fence = a6_submit_ibs_ring(&gpu, ring, iova, dwords, n, ring_wait_ms,
 	    wait_ref ? a6_pool_va(A6_OFF_SCRATCH + A6_SCAN_WORD_OFF) : 0, wait_ref);
-	gpu_owner_locked(fence, pid);
+	gpu_owner_locked(fence, pid, comm);
 	if (fence != 0) {
 		unsigned slot = 0;      /* 0989: this pid's entry, else the oldest */
 		for (unsigned i = 0; i < 8; i++) {
@@ -4902,6 +4982,332 @@ sysctl_nami_gpu_event_stats SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, event_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_nami_gpu_event_stats, "A", "NamiOS GPU: GPU-54 cross-process shared event fence signal counters");
+
+/*
+ * GPU-54 G4.3: per-PID GPU hang attribution & repeat-offender throttling.
+ * Fixed 32-slot lock-protected table (LRU eviction, preferring non-throttled oldest entries).
+ * Ring 0 (backboardd / compositor) is NEVER throttled so system UI remains insulated.
+ * Lock order: sweet_gpu_lock -> gpu_hang_lock (gpu_hang_lock is a leaf lock).
+ */
+#define NAMI_GPU_HANG_SLOTS     32u
+
+struct gpu_hang_entry {
+	int      pid;
+	char     comm[24];
+	uint32_t hangs;
+	uint32_t window_hangs;
+	uint64_t window_start_abs;
+	uint64_t last_hang_abs;
+	uint64_t throttled_submits;
+	uint8_t  last_ring;
+	bool     throttled;
+	bool     used;
+};
+
+static LCK_MTX_DECLARE(gpu_hang_lock, &sweet_gpu_grp);
+static struct gpu_hang_entry gpu_hang_tbl[NAMI_GPU_HANG_SLOTS];
+static int gpu_hang_limit = 5;          /* nami.gpu.hang_limit: 0 = track only, >0 = throttle at N hangs/window */
+static int gpu_hang_window_s = 60;      /* nami.gpu.hang_window_s: window & cooldown duration in seconds */
+static int gpu_hang_test_last_pid = 0;  /* nami.gpu.hang_test_pid: last synthetic test pid */
+static uint64_t gpu_hang_total;         /* total attributed non-Ring-0 hangs */
+static uint64_t gpu_hang_r0_total;      /* total Ring-0 hangs (never throttled) */
+static uint64_t gpu_hang_throttled_total;
+static uint32_t gpu_hang_throttled_active; /* atomic count of currently throttled PIDs (O(1) fast path) */
+
+static uint64_t
+gpu_hang_window_abs(void)
+{
+	int ws = __atomic_load_n(&gpu_hang_window_s, __ATOMIC_RELAXED);
+	if (ws < 1) {
+		ws = 1;
+	}
+	uint64_t wabs = 0;
+	nanoseconds_to_absolutetime((uint64_t)ws * NSEC_PER_SEC, &wabs);
+	return wabs;
+}
+
+static void
+gpu_hang_record(int pid, const char *comm, unsigned ring, bool synthetic)
+{
+	if (ring == 0) {
+		__atomic_fetch_add(&gpu_hang_r0_total, 1ULL, __ATOMIC_RELAXED);
+		return;
+	}
+	if (pid <= 0) {
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	uint64_t win_abs = gpu_hang_window_abs();
+	int limit = __atomic_load_n(&gpu_hang_limit, __ATOMIC_RELAXED);
+	bool newly_throttled = false;
+	uint32_t win_cnt = 0;
+	char eff_comm[24];
+	if (comm != NULL && comm[0] != '\0' && !(comm[0] == '?' && comm[1] == '\0')) {
+		strlcpy(eff_comm, comm, sizeof(eff_comm));
+	} else {
+		eff_comm[0] = '\0';
+		proc_name(pid, eff_comm, sizeof(eff_comm));
+		if (eff_comm[0] == '\0') {
+			strlcpy(eff_comm, synthetic ? "test" : "?", sizeof(eff_comm));
+		}
+	}
+
+	lck_mtx_lock(&gpu_hang_lock);
+	__atomic_fetch_add(&gpu_hang_total, 1ULL, __ATOMIC_RELAXED);
+	int slot = -1;
+	int free_slot = -1;
+	int evict_idle = -1;
+	int evict_any = 0;
+	for (uint32_t i = 0; i < NAMI_GPU_HANG_SLOTS; i++) {
+		if (!gpu_hang_tbl[i].used) {
+			if (free_slot < 0) {
+				free_slot = (int)i;
+			}
+			continue;
+		}
+		if (gpu_hang_tbl[i].pid == pid) {
+			slot = (int)i;
+			break;
+		}
+		if (gpu_hang_tbl[i].last_hang_abs < gpu_hang_tbl[evict_any].last_hang_abs) {
+			evict_any = (int)i;
+		}
+		if (!gpu_hang_tbl[i].throttled &&
+		    (evict_idle < 0 || gpu_hang_tbl[i].last_hang_abs < gpu_hang_tbl[evict_idle].last_hang_abs)) {
+			evict_idle = (int)i;
+		}
+	}
+	if (slot < 0) {
+		slot = (free_slot >= 0) ? free_slot : (evict_idle >= 0 ? evict_idle : evict_any);
+		if (gpu_hang_tbl[slot].used && gpu_hang_tbl[slot].throttled &&
+		    __atomic_load_n(&gpu_hang_throttled_active, __ATOMIC_RELAXED) > 0) {
+			__atomic_fetch_sub(&gpu_hang_throttled_active, 1u, __ATOMIC_RELEASE);
+		}
+		bzero(&gpu_hang_tbl[slot], sizeof(gpu_hang_tbl[slot]));
+		gpu_hang_tbl[slot].used = true;
+		gpu_hang_tbl[slot].pid = pid;
+		gpu_hang_tbl[slot].window_start_abs = now;
+	}
+	struct gpu_hang_entry *e = &gpu_hang_tbl[slot];
+	if (e->last_hang_abs != 0 && (now - e->last_hang_abs) > win_abs) {
+		if (e->throttled && __atomic_load_n(&gpu_hang_throttled_active, __ATOMIC_RELAXED) > 0) {
+			__atomic_fetch_sub(&gpu_hang_throttled_active, 1u, __ATOMIC_RELEASE);
+		}
+		e->throttled = false;
+		e->window_hangs = 0;
+		e->window_start_abs = now;
+	}
+	strlcpy(e->comm, eff_comm, sizeof(e->comm));
+	e->hangs++;
+	e->window_hangs++;
+	e->last_hang_abs = now;
+	e->last_ring = (uint8_t)(ring & A6_RING_MASK);
+	win_cnt = e->window_hangs;
+	/* Never throttle compositor PID even if a synthetic test targets it. */
+	bool is_compositor = (scangate_flag_pid > 0 && pid == scangate_flag_pid);
+	if (!is_compositor && limit > 0 && e->window_hangs >= (uint32_t)limit && !e->throttled) {
+		e->throttled = true;
+		__atomic_fetch_add(&gpu_hang_throttled_active, 1u, __ATOMIC_RELEASE);
+		newly_throttled = true;
+	}
+	lck_mtx_unlock(&gpu_hang_lock);
+
+	if (newly_throttled) {
+		printf("NAMI GPU: throttling pid %d (%s): %u hangs in %ds window (limit %d, ring %u%s)\n",
+		    pid, eff_comm, win_cnt, __atomic_load_n(&gpu_hang_window_s, __ATOMIC_RELAXED),
+		    limit, ring, synthetic ? ", synthetic" : "");
+	}
+}
+
+bool sweet_gpu_check_throttled(int pid, unsigned ring);
+bool
+sweet_gpu_check_throttled(int pid, unsigned ring)
+{
+	/* Ring 0 (backboardd / compositor) and kernel submits are NEVER throttled. */
+	if (ring == 0 || pid <= 0 || (scangate_flag_pid > 0 && pid == scangate_flag_pid)) {
+		return false;
+	}
+	int limit = __atomic_load_n(&gpu_hang_limit, __ATOMIC_RELAXED);
+	if (limit <= 0 || __atomic_load_n(&gpu_hang_throttled_active, __ATOMIC_ACQUIRE) == 0) {
+		return false;
+	}
+	uint64_t now = mach_absolute_time();
+	uint64_t win_abs = gpu_hang_window_abs();
+	bool refused = false;
+	bool expired = false;
+	char comm[24] = "";
+
+	lck_mtx_lock(&gpu_hang_lock);
+	for (uint32_t i = 0; i < NAMI_GPU_HANG_SLOTS; i++) {
+		struct gpu_hang_entry *e = &gpu_hang_tbl[i];
+		if (!e->used || e->pid != pid) {
+			continue;
+		}
+		if (e->throttled) {
+			if ((now - e->last_hang_abs) > win_abs) {
+				e->throttled = false;
+				e->window_hangs = 0;
+				if (__atomic_load_n(&gpu_hang_throttled_active, __ATOMIC_RELAXED) > 0) {
+					__atomic_fetch_sub(&gpu_hang_throttled_active, 1u, __ATOMIC_RELEASE);
+				}
+				strlcpy(comm, e->comm, sizeof(comm));
+				expired = true;
+			} else {
+				e->throttled_submits++;
+				__atomic_fetch_add(&gpu_hang_throttled_total, 1ULL, __ATOMIC_RELAXED);
+				refused = true;
+			}
+		}
+		break;
+	}
+	lck_mtx_unlock(&gpu_hang_lock);
+
+	if (expired) {
+		printf("NAMI GPU: unthrottled pid %d (%s): hang window expired\n", pid, comm);
+	}
+	return refused;
+}
+
+static int
+sysctl_nami_gpu_hang_limit SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int cur = __atomic_load_n(&gpu_hang_limit, __ATOMIC_RELAXED);
+	int val = 0, changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, cur, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val < 0 || val > 1000) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gpu_hang_limit, val, __ATOMIC_RELEASE);
+	if (val == 0) {
+		lck_mtx_lock(&gpu_hang_lock);
+		for (uint32_t i = 0; i < NAMI_GPU_HANG_SLOTS; i++) {
+			gpu_hang_tbl[i].throttled = false;
+		}
+		__atomic_store_n(&gpu_hang_throttled_active, 0u, __ATOMIC_RELEASE);
+		lck_mtx_unlock(&gpu_hang_lock);
+	}
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, hang_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_hang_limit, "I",
+    "NamiOS GPU: GPU-54 G4.3 non-Ring-0 hang limit per window before throttling (0=track only, default 5)");
+
+static int
+sysctl_nami_gpu_hang_window_s SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int cur = __atomic_load_n(&gpu_hang_window_s, __ATOMIC_RELAXED);
+	int val = 0, changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, cur, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val < 1 || val > 3600) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gpu_hang_window_s, val, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, hang_window_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_hang_window_s, "I",
+    "NamiOS GPU: GPU-54 G4.3 per-PID hang attribution window & cooldown in seconds (default 60)");
+
+static int
+sysctl_nami_gpu_hang_test_pid SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int cur = __atomic_load_n(&gpu_hang_test_last_pid, __ATOMIC_RELAXED);
+	int val = 0, changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, cur, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val == -1) {
+		lck_mtx_lock(&gpu_hang_lock);
+		bzero(gpu_hang_tbl, sizeof(gpu_hang_tbl));
+		__atomic_store_n(&gpu_hang_throttled_active, 0u, __ATOMIC_RELEASE);
+		lck_mtx_unlock(&gpu_hang_lock);
+		__atomic_store_n(&gpu_hang_test_last_pid, 0, __ATOMIC_RELAXED);
+		return 0;
+	}
+	if (val == -2) {
+		lck_mtx_lock(&gpu_hang_lock);
+		for (uint32_t i = 0; i < NAMI_GPU_HANG_SLOTS; i++) {
+			gpu_hang_tbl[i].throttled = false;
+			gpu_hang_tbl[i].window_hangs = 0;
+		}
+		__atomic_store_n(&gpu_hang_throttled_active, 0u, __ATOMIC_RELEASE);
+		lck_mtx_unlock(&gpu_hang_lock);
+		return 0;
+	}
+	if (val <= 0) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gpu_hang_test_last_pid, val, __ATOMIC_RELAXED);
+	gpu_hang_record(val, NULL, 2u, true);
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, hang_test_pid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_hang_test_pid, "I",
+    "NamiOS GPU: GPU-54 G4.3 test knob (pid>0 records synthetic Ring 2 hang; -1 clears table; -2 unthrottles all)");
+
+static int
+sysctl_nami_gpu_hang_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[1024];
+	uint64_t now = mach_absolute_time();
+	size_t off = 0;
+
+	lck_mtx_lock(&gpu_hang_lock);
+	uint32_t active = 0;
+	for (uint32_t i = 0; i < NAMI_GPU_HANG_SLOTS; i++) {
+		if (gpu_hang_tbl[i].used) {
+			active++;
+		}
+	}
+	int w = snprintf(buf, sizeof(buf),
+	    "limit=%d window_s=%d total_hangs=%llu r0_hangs=%llu throttled_submits=%llu throttled_pids=%u entries=%u",
+	    __atomic_load_n(&gpu_hang_limit, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gpu_hang_window_s, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_hang_total, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_hang_r0_total, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_hang_throttled_total, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gpu_hang_throttled_active, __ATOMIC_RELAXED),
+	    active);
+	if (w > 0) {
+		off = (size_t)w < sizeof(buf) ? (size_t)w : (sizeof(buf) - 1);
+	}
+	for (uint32_t i = 0; i < NAMI_GPU_HANG_SLOTS && off + 80 < sizeof(buf); i++) {
+		const struct gpu_hang_entry *e = &gpu_hang_tbl[i];
+		if (!e->used) {
+			continue;
+		}
+		uint64_t age_ns = 0;
+		if (now >= e->last_hang_abs) {
+			absolutetime_to_nanoseconds(now - e->last_hang_abs, &age_ns);
+		}
+		w = snprintf(buf + off, sizeof(buf) - off,
+		    "\npid=%d comm=%s hangs=%u win=%u ring=%u throttled=%u refused=%llu age_s=%llu",
+		    e->pid, e->comm, e->hangs, e->window_hangs,
+		    (unsigned)e->last_ring, e->throttled ? 1u : 0u,
+		    (unsigned long long)e->throttled_submits,
+		    (unsigned long long)(age_ns / NSEC_PER_SEC));
+		if (w > 0) {
+			size_t rem = sizeof(buf) - off;
+			off += (size_t)w < rem ? (size_t)w : (rem - 1);
+		}
+	}
+	lck_mtx_unlock(&gpu_hang_lock);
+	return SYSCTL_OUT(req, buf, off + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, hang_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_hang_stats, "A",
+    "NamiOS GPU: GPU-54 G4.3 per-PID GPU hang attribution and throttling stats");
 
 /*
  * Wait up to timeout_ns (0: look once) for a fence: 0 done, 1 timeout. A GPU that makes no progress for

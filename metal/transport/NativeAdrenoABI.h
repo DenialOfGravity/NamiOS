@@ -31,6 +31,7 @@ enum {
     NativeAdrenoMethodGetDeviceInfo = 15,
     NativeAdrenoMethodBoImport = 16,
     NativeAdrenoMethodBoAllocMap = 17,
+    NativeAdrenoMethodBoPurgeable = 18,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
@@ -46,7 +47,15 @@ enum {
     NativeAdrenoParamsWaitFenceStatus  = 2,  /* GPU-51: WaitFence writes NativeAdrenoAbiWaitFenceReply when outSize allows */
     NativeAdrenoParamsBoAllocMap       = 4,  /* GPU-51: NativeAdrenoMethodBoAllocMap allocates + maps + returns CPU token */
     NativeAdrenoParamsQueuePriority    = 8,  /* GPU-54: 4-ring priority queues (CreateQueue + Submit priority flags) */
-    NativeAdrenoParamsSharedEvent      = 16  /* GPU-54 G1.4: cross-process NamiSharedEvent GPU-ring wait/signal sync */
+    NativeAdrenoParamsSharedEvent      = 16, /* GPU-54 G1.4: cross-process NamiSharedEvent GPU-ring wait/signal sync */
+    NativeAdrenoParamsBoPurgeable      = 32  /* GPU-54 G4.2: kernel-side purgeable BO state & idle GPU pool reclaim */
+};
+/* GPU-54 G4.2: BO purgeable state (NativeAdrenoMethodBoPurgeable) */
+enum {
+    NativeAdrenoPurgeableKeepCurrent = 0u,  /* query current state without modifying it */
+    NativeAdrenoPurgeableNonVolatile = 1u,  /* wired/pinned; returns Empty if already reclaimed */
+    NativeAdrenoPurgeableVolatile    = 2u,  /* eligible for kernel idle reclaim when no GPU fence references it */
+    NativeAdrenoPurgeableEmpty       = 3u   /* output only: backing pages reclaimed & SMMU unmapped */
 };
 /* GPU-54: 4-ring fence encoding (bits 30..31 = ring 0..3, bits 0..29 = 30-bit seq 1..0x3ffffffe) */
 enum {
@@ -118,6 +127,16 @@ struct NativeAdrenoAbiBoMapReply2 {
 };
 struct NativeAdrenoAbiBoFree {
     uint64_t handle;
+};
+/* GPU-54 G4.2: query or transition a pool-allocated BO between NonVolatile and Volatile. */
+struct NativeAdrenoAbiBoPurgeable {
+    uint64_t handle;              /* BO handle returned by BoAlloc / BoAllocMap */
+    uint32_t state;               /* NativeAdrenoPurgeableKeepCurrent / NonVolatile / Volatile */
+    uint32_t flags;               /* reserved, must be zero */
+};
+struct NativeAdrenoAbiBoPurgeableReply {
+    uint32_t state;               /* resulting state: NonVolatile / Volatile / Empty */
+    uint32_t reserved;            /* zero */
 };
 struct NativeAdrenoAbiSubmitBuffer {
     uint64_t handle;
@@ -270,6 +289,8 @@ static_assert(sizeof(NativeAdrenoAbiBoAllocMapReply) == 32, "ABI alloc-map reply
 static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoMapReply) == 8, "ABI map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoMapReply2) == 16, "ABI map reply 2 layout");
+static_assert(sizeof(NativeAdrenoAbiBoPurgeable) == 16, "ABI bo purgeable layout");
+static_assert(sizeof(NativeAdrenoAbiBoPurgeableReply) == 8, "ABI bo purgeable reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 416, "ABI submit layout");

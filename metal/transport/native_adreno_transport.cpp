@@ -217,6 +217,7 @@ int errnoOf(kern_return_t r, uint32_t method) {
     case kIOReturnNotFound: return ENOENT;
     case kIOReturnUnsupported: return ENOSYS;
     case kIOReturnNotReady: return EAGAIN;
+    case kIOReturnNotPermitted: return EPERM;
     default:
         fprintf(stderr, "hakios-metal: NativeAdreno method %u answered %#x\n", method, unsigned(r));
         return EIO;
@@ -376,6 +377,10 @@ public:
             auto* u = static_cast<nativeadreno::UserMemory*>(data);
             return import(u->address, u->size, nullptr, &u->handle, (u->flags & nativeadreno::kUserMemoryReadOnly) != 0);
         }
+        case nativeadreno::kBoPurgeable: {
+            if (size != sizeof(nativeadreno::BoPurgeable)) return EINVAL;
+            return boPurgeable(*static_cast<nativeadreno::BoPurgeable*>(data));
+        }
         default:
             if (unserved_.insert(request).second) {
                 fprintf(stderr, "hakios-metal: msm request %#x has no NativeAdreno method: ENOSYS\n", request);
@@ -389,6 +394,7 @@ public:
         auto b = bos_.find(handle);
         if (b == bos_.end()) return nullptr;
         Bo& bo = b->second;
+        if (bo.purged) return nullptr;            // (GPU-54 G4.2) reclaimed Empty BO cannot be CPU-mapped
         if (bo.imported) return bo.importBase;   // the caller's own pages: its mapping is the one
         if (bo.cpu != nullptr) return bo.cpu;
         uint32_t token = bo.token;
@@ -479,6 +485,7 @@ private:
         bool inWriteDirty = false;   // (GPU-36) tracked in writeDirtyBos_ for O(dirty) waitFence
         uint32_t listGen = 0, listIdx = 0;   // (GPU-36) O(1) dedup stamp in listBos()
         bool kcoh = false;           // (xnu 1314) the kernel owns this import's cache maintenance (kernelCoherent())
+        bool purged = false;         // (GPU-54 G4.2) kernel reclaimed backing pages (Empty)
     };
 
     kern_return_t methodVar(uint32_t m, const void* in, size_t inSize, void* out, size_t* outSize) {
@@ -848,6 +855,29 @@ private:
         }
         if (lockErr != 0) return lockErr;
         return found ? 0 : ENOENT;
+    }
+
+    int boPurgeable(nativeadreno::BoPurgeable& p) {
+        if ((params_.flags & NativeAdrenoParamsBoPurgeable) == 0) return ENOSYS;
+        if (p.state > nativeadreno::kBoPurgeableVolatile) return EINVAL;
+        auto b = bos_.find(p.handle);
+        if (b == bos_.end()) return ENOENT;
+        Bo& bo = b->second;
+        if (bo.imported) return EINVAL;
+        // Release active CPU mapping before transitioning to Volatile so kernel reclaim sees retainCount == 1.
+        if (p.state == nativeadreno::kBoPurgeableVolatile && bo.cpu != nullptr) {
+            unmapLocked(bo);
+        }
+        NativeAdrenoAbiBoPurgeable req{bo.handle, p.state, 0};
+        NativeAdrenoAbiBoPurgeableReply rep{};
+        if (kern_return_t kr = method(NativeAdrenoMethodBoPurgeable, &req, sizeof(req), &rep, sizeof(rep))) {
+            return errnoOf(kr, NativeAdrenoMethodBoPurgeable);
+        }
+        p.state = rep.state;
+        if (rep.state == NativeAdrenoPurgeableEmpty) {
+            bo.purged = true;
+        }
+        return 0;
     }
 
     int closeBo(uint32_t handle, std::unique_lock<std::mutex>* g = nullptr) {

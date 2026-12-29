@@ -279,6 +279,7 @@ _nami_pcie_unmap_bar
 _nami_pcie_unregister_driver
 _nami_pmic_init
 _nami_pmic_read
+_nami_pmic_register
 _nami_pmic_register_range
 _nami_pmic_set_ps_hold_shutdown
 _nami_pmic_set_reboot_reason

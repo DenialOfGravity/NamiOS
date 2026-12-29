@@ -747,7 +747,6 @@ def build_device_kexts(
             sources,
             out_kext,
             xnu_build_dir=xnu_build_dir,
-            kernel_path=kpath if kext_class == "build-bound" else None,
             kernel_uuid=kernel_uuid if kext_class == "build-bound" else None,
             bundle_meta=(name, version),
             platform=bool(kd.get("platform")),

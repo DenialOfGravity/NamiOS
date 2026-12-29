@@ -80,6 +80,22 @@ def find_kernel_in_dir(kdir: str) -> str | None:
         p = os.path.join(kdir, cand)
         if os.path.isfile(p):
             return p
+    # build.sh stores kernel.*.nami.gz; decompress alongside once so --kernel / LC_UUID work directly
+    import gzip
+    for cand in ('kernel.development.nami', 'kernel.release.nami',
+                 'kernel.development.sweet', 'kernel.release.sweet'):
+        gz = os.path.join(kdir, cand + '.gz')
+        if os.path.isfile(gz):
+            p = os.path.join(kdir, cand)
+            tmp = p + f'.tmp.{os.getpid()}'
+            try:
+                with gzip.open(gz, 'rb') as fin, open(tmp, 'wb') as fout:
+                    shutil.copyfileobj(fin, fout)
+                os.replace(tmp, p)
+                return p
+            except OSError:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
     return None
 
 

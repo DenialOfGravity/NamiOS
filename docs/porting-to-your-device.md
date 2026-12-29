@@ -28,7 +28,7 @@ phone yet.
 
 | Pack | Phone | Chip / GPU | Boot header | Screen | Kexts | Status |
 |---|---|---|---|---|---:|---|
-| [`redfin`](../devices/redfin/) | Pixel 5 | SM7250 / Adreno 620 | v3 | 1080×2340, 90 Hz | 17 | **Reference, verified** |
+| [`redfin`](../devices/redfin/) | Pixel 5 | SM7250 / Adreno 620 | v3 | 1080×2340, 90 Hz | 18 | **Reference, verified** |
 | [`bramble`](../devices/bramble/) | Pixel 4a 5G | SM7250 / Adreno 620 | v3 | 1080×2340, 60 Hz | 15 | Experimental, never booted |
 | [`barbet`](../devices/barbet/) | Pixel 5a | SM7250 / Adreno 620 | v3 | 1080×2400, 60 Hz | 14 | Experimental, never booted |
 | [`sunfish`](../devices/sunfish/) | Pixel 4a | SM7150 / Adreno 618 | v2 | 1080×2340, 60 Hz | 14 | Experimental, never booted |
@@ -171,6 +171,10 @@ NAMI_DEVICE=<codename> SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG" bash shi
 | 6 | GPU: `qcom/nami_a6xx_catalog.h` in the kernel, `metal/include/hakios-metal/a6xx_compute.hpp` for Metal | The Home Screen draws through Metal |
 | 7 | Wi-Fi, Bluetooth, audio, modem (`qcom/nami_ipa.c` has a row per IPA version), haptics, sensors | From the iOS app that uses it |
 | 8 | Camera and video | Preview, photo and playback in iOS |
+
+> **Note on sysctls:** stock Apple `sysctl` is not on the image. On the phone, `/var/local/bin/sctl` (`sctl NAME [VALUE]`,
+> `sctl -a [PREFIX]`) reads and writes individual sysctls, and the `/var/local/bin/sysctl` wrapper accepts multiple names at
+> once (as shown above).
 
 For a chip without a driver, write a kext behind the matching `core/nami_*.h` interface:
 [building-and-releasing-kexts.md](building-and-releasing-kexts.md). Write it against `core/nami_bus.h`, and it works on every SoC that

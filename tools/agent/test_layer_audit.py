@@ -122,7 +122,7 @@ class KextAudit(unittest.TestCase):
                 [
                     ('_qcom_bus_xfer', nkl.N_SECT | nkl.N_EXT, 1, 0, 0),
                     ('_IOSleep', nkl.N_UNDF | nkl.N_EXT, 0, 0, 0),
-                    ('_nami_kpi_ok', nkl.N_UNDF | nkl.N_EXT, 0, 0, 0),
+                    ('_nami_kpi_abi_version', nkl.N_UNDF | nkl.N_EXT, 0, 0, 0),
                 ],
             )
             # NamiDemo (periph) imports peer _qcom_bus_xfer and exported _IOSleep
@@ -183,10 +183,15 @@ class KextAudit(unittest.TestCase):
             kp = os.path.join(td, 'NamiPanelS6E3HC2.kext')
             self._write_synth_kext(kp, 'NamiPanelS6E3HC2', [('_IOSleep', nkl.N_UNDF | nkl.N_EXT, 0, 0, 0)])
 
-            # 1. Base-kernel file in changed_files -> refused (SystemExit code 2)
-            with self.assertRaises(SystemExit) as cm:
-                la.audit_kexts_dir(td, changed_files=['xnu/src/bsd/dev/nami/core/nami_kpi.c'])
-            self.assertEqual(cm.exception.code, 2)
+            # 1. Base-kernel file in changed_files without a fresh NAMI_NO_DRIVERS=1 build -> refused (SystemExit code 2)
+            old_work = la.WORK
+            la.WORK = os.path.join(td, 'no-work')
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    la.audit_kexts_dir(td, changed_files=['xnu/src/bsd/dev/nami/core/nami_kpi.c'])
+                self.assertEqual(cm.exception.code, 2)
+            finally:
+                la.WORK = old_work
 
             # 2. Tampered sha256 in kexts-manifest.json -> refused (SystemExit code 2)
             mpath = os.path.join(td, 'kexts-manifest.json')

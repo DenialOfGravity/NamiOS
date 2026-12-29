@@ -28,6 +28,7 @@ GROUPS = [
         tools/agent/: klog.py klog-tail.py lastlog.sh netlog-rx.py crashdump.py pstk.py wake-top.sh pmu.py nami-prof.py
         mdp-layers.py fb-shot.py hand-trace.py labtrace.sh pa-session.sh touch-replay.py twrp-hfs.py pwr-drain.sh
         namistate.sh sym-setup.sh bt-spike.sh usb-wedge-repro.sh nfc-on.sh install-modem-rfc.sh
+        selftest.py ui_recover.py namiview.py
         tools/agent/sweetmon/: collector.py fakephone.py e2e-test.sh
         tools/agent/prof/: boot-count.sh
         tools/: flame-cmd.py redfin-recon.sh redfin-backup.ps1'''),
@@ -45,7 +46,7 @@ GROUPS = [
         phone/tools/: build.sh a2s.c dirtyprobe.c imgdump.c membw.c memlat.c memwarn.c mgask.c pdcread.c pdptest.c pimg.c
         pmem.c pmemsnap.c pstack.c psx.c pvm.c qmilisten.c scaleshift.c sctl.c simpin.c surfinuse.c sweetmon.c sweetstate.c
         sweettrace.c tprobe.c tsample.c autolock.m avplay.m dylibtest.m esptest.m hm3dtest.m icostress.m lsreg.m
-        mic_test.m mpstest.m nettest.m openapp.m oslog.m oslogshow.m prefs.m scaletest.m scap.m scapburst.m uiprobe.m
+        mic_test.m mpstest.m namiselftest.m namiviewd.m nettest.m openapp.m oslog.m oslogshow.m prefs.m scaletest.m scap.m scapburst.m uiprobe.m
         visiontest.m vtdecode.m vtenc_test.c'''),
     ('Programs that run on the phone: parts of the port', '', '''
         phone/tools/: imsdcm.c netsvc.m xtrafetch.m
@@ -61,7 +62,7 @@ GROUPS = [
         tools/agent/localbuild/: setup.sh build.sh lb.sh xnu.sh env.sh tc.py diag.sh
         tools/: build-device-kexts.py mk-nami-kext.py nami-kext-link.py kext_version.py mk-release.py build-site.py mkadt.py mkpayload.py lz4py.py
         gen-board.py fdt-to-device.py adt.py adt-mesa.py unpack_bootv2.py qemu-smoke.py
-        tools/agent/: mkimage.py'''),
+        tools/agent/: mkimage.py kext_cycle.py'''),
     ('Build the iOS root', '', '''
         tools/: mkios27root-wsl.sh mkapfs.py apfs-grow.py remotezip.py ios_profile.py dsc_reader.py dsc-relink.py
         fix-ios27-macho.py launchd-add-job.py launchd-fips-noverify.py
@@ -69,12 +70,12 @@ GROUPS = [
         tools/pacstrip/: pacstrip.c fips26.py
         tools/namitool/: namitool.c build.py'''),
     ('Check the repository', '', '''
-        tools/: validate-repo.py layer-audit.py nami_links.py check-nami-abi.py xnu-diff-audit.py docs-gen.py
+        tools/: validate-repo.py layer-audit.py nami_links.py check-nami-abi.py check-kext-ifaces.py xnu-diff-audit.py docs-gen.py
         tools/agent/: secret-scan.py nami_names.py tools-doc.py'''),
     ('The maintainer\'s setup', 'Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors do not need them. '
      '`pa27 help` and `ctx27 help` list the commands.', '''
         tools/agent/: pa phone-agent.sh ctx.py palock.py phonelog.py state.py record-check.py track.py train.py testrunner.py pa-cap.py
-        pa-tidy.py pf-env.sh pf_env.py mirror-ios16-learnings.py gemini-watch.py'''),
+        pa-tidy.py pf-env.sh pf_env.py mirror-ios16-learnings.py gemini-watch.py labstore.py'''),
 ]
 FOLDERS = ('tools', 'tools/agent', 'tools/agent/prof', 'tools/agent/re', 'tools/agent/sweetmon', 'tools/agent/localbuild',
            'tools/ios27root', 'tools/pacstrip', 'tools/namitool', 'phone/tools', 'phone/namictl', 'phone/audio', 'phone/bt', 'phone/haptics',

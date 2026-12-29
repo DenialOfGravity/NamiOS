@@ -160,6 +160,8 @@ _nami_gpu_surf_ops_ptr
 _nami_gpu_surface_mem_register
 _nami_gpu_surface_register
 _nami_haptic_register
+_nami_hid_key_phys
+_nami_hid_touch_phys
 _nami_i2c_close
 _nami_i2c_get_khz
 _nami_i2c_last_status

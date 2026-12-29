@@ -31,12 +31,24 @@ fi
 
 rc=0
 merge_ids=()
+merge_raw_ids=()
 for h in ${heads[@]+"${heads[@]}"}; do
 	sha=$(git rev-parse --verify --quiet "$h^{commit}") || continue
-	ids=()
-	case $h in task/*) ids+=("${h#task/}");; esac
-	for b in $(git branch --points-at "$sha" --format='%(refname:short)' --list 'task/*'); do ids+=("${b#task/}"); done
-	for id in $(printf '%s\n' ${ids[@]+"${ids[@]}"} | sort -u); do
+	raw_ids=()
+	case $h in task/*) raw_ids+=("${h#task/}");; esac
+	for b in $(git branch --points-at "$sha" --format='%(refname:short)' --list 'task/*'); do raw_ids+=("${b#task/}"); done
+	canon_ids=()
+	for raw_id in $(printf '%s\n' ${raw_ids[@]+"${raw_ids[@]}"} | sort -u); do
+		merge_raw_ids+=("$raw_id")
+		id="$raw_id"
+		if [ ! -f "$REPO_ROOT/tasks/$raw_id.md" ] && [ ! -f "$REPO_ROOT/tasks/archive/$raw_id.md" ]; then
+			if [[ $raw_id =~ ^([A-Z]+-[0-9]+) ]]; then
+				id="${BASH_REMATCH[1]}"
+			fi
+		fi
+		canon_ids+=("$id")
+	done
+	for id in $(printf '%s\n' ${canon_ids[@]+"${canon_ids[@]}"} | sort -u); do
 		merge_ids+=("$id")
 		if ! REPO_MAIN="$REPO_ROOT" python3 -I "$REPO_ROOT/tools/agent/track.py" merge-check "$id" --ref "$sha" >&2; then
 			rc=1
@@ -47,21 +59,32 @@ if [ $rc = 0 ] && git diff --cached --name-only | grep -q '^xnu/src/' && [ -f "$
 	_kdir="${NAMI_KEXTS_DIR:-}"
 	if [ -z "$_kdir" ] && [ ${#merge_ids[@]} -eq 1 ]; then
 		_pf=$(. "$REPO_ROOT/tools/agent/pf-env.sh" >/dev/null 2>&1; printf '%s' "${PF:-$HOME/ios27-redfin-data}")
-		[ -d "$_pf/builds/kexts/task_${merge_ids[0]}" ] && _kdir="$_pf/builds/kexts/task_${merge_ids[0]}"
+		for _cand in ${merge_raw_ids[@]+"${merge_raw_ids[@]}"} "${merge_ids[0]}"; do
+			if [ -d "$_pf/builds/kexts/task_${_cand}" ]; then
+				_kdir="$_pf/builds/kexts/task_${_cand}"
+				break
+			fi
+		done
 	fi
-	if [ -n "$_kdir" ] && python3 -I "$REPO_ROOT/tools/layer-audit.py" --is-kext-only --staged >/dev/null 2>&1; then
-		if ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check --kexts "$_kdir" --staged >&2; then
+	if [ -n "$_kdir" ]; then
+		if python3 -I "$REPO_ROOT/tools/layer-audit.py" --is-kext-only --staged >/dev/null 2>&1; then
+			if ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check --kexts "$_kdir" --staged >&2; then
+				rc=1
+			fi
+		elif python3 -I "$REPO_ROOT/tools/layer-audit.py" --check --kexts "$_kdir" --staged >&2; then
+			: # fresh NAMI_NO_DRIVERS=1 base kernel + kext pack audited without requiring a 2nd monolithic XNU build
+		elif ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check >&2; then
 			rc=1
 		fi
 	elif ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check >&2; then
 		rc=1
 	fi
 fi
-if [ $rc = 0 ] && git diff --cached --name-only | grep -qE '^(xnu/src/|devices/[^/]+/kexts\.toml$)'; then
+if [ $rc = 0 ] && git diff --cached --name-only | grep -qE '^(xnu/src/|devices/[^/]+/kexts\.toml$|kexts/.*kext\.toml$)'; then
 	if [ -f "$REPO_ROOT/tools/check-nami-abi.py" ] && ! python3 -I "$REPO_ROOT/tools/check-nami-abi.py" --check >&2; then
 		rc=1
 	fi
-	if [ -f "$REPO_ROOT/tools/build-device-kexts.py" ] && ! python3 -I "$REPO_ROOT/tools/build-device-kexts.py" --device redfin --check-sync >&2; then
+	if [ -f "$REPO_ROOT/tools/build-device-kexts.py" ] && ! python3 -I "$REPO_ROOT/tools/build-device-kexts.py" --all-devices --check-sync >&2; then
 		rc=1
 	fi
 fi

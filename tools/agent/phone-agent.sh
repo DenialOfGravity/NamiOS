@@ -109,8 +109,8 @@
 #   build-env                  what the build host has (cores, memory, disk, toolchain, SDKs)
 #   build-apt                  sudo apt-get install the fixed package list below (the only step that uses sudo)
 #   build-setup STEP           background: lb.sh setup STEP  (toolchain into ~/redfin-build/toolchain)
-#   build TARGET [REF]         background: lb.sh build TARGET REF  (TARGET shim|userland|metal2|hmetal|hmesa|hmetal-mesa|xnu, REF a branch
-#                              or commit of DenialOfGravity/ios-flame-redfin, default redfin-qol)
+#   build TARGET [REF]         background: lb.sh build TARGET REF  (TARGET shim|userland|metal|hmetal|hmesa|hmetal-mesa|xnu|ios27-userland, REF a branch
+#                              or commit, default main)
 #   build-jobs                 running local builds;   build-kill  stops them all
 #   build-diag                 run localbuild/diag.sh (a throwaway inspection script Claude writes; foreground)
 set -uo pipefail
@@ -568,42 +568,64 @@ run_action() {	# one request line
 	netifs) netifs;;
 	net-use) net_use $rest;;
 	boot)
-		ok_name "$rest" || { echo "bad name"; return 1; }
-		local d=$P/$rest img=$P/$rest/redfin-$rest.img
+		local bname= breboot=0 bforce=0 warg
+		for warg in $rest; do
+			case $warg in
+			--reboot) breboot=1;;
+			--force) bforce=1;;
+			*) [ -z "$bname" ] && bname=$warg || { echo "usage: boot NAME [--reboot] [--force]"; return 2; };;
+			esac
+		done
+		ok_name "$bname" || { echo "bad name"; return 1; }
+		local d=$P/$bname img=$P/$bname/redfin-$bname.img
 		[ -f "$img" ] || { echo "no $img"; return 1; }
-		(cd "$d" && sha256sum -c "redfin-$rest.sha256" 2>&1 | grep "redfin-$rest.img") || { echo "checksum failed"; return 1; }
-		# HK-08: boot needs the phone in fastboot. Running iOS: say so, boot nothing, leave booted.json alone.
+		(cd "$d" && sha256sum -c "redfin-$bname.sha256" 2>&1 | grep "redfin-$bname.img") || { echo "checksum failed"; return 1; }
+		# HK-08: boot needs the phone in fastboot. Running iOS: auto-reboot if --reboot was passed, else refuse cleanly.
 		if ! fb_here && phone_up; then
-			echo "pa27 boot $rest: the phone is running iOS (it answers on 192.168.7.2), not in fastboot: nothing was booted."
-			echo "To reboot into $rest: pa27 to-fastboot, then pa27 boot $rest."
-			return 2
+			if [ "$breboot" = 1 ]; then
+				if [ "$bforce" != 1 ] && [ "${PA_FORCE_REBOOT:-0}" != 1 ] && [ -f "$T/ui_recover.py" ]; then
+					if ! P="$P" PF="$P" python3 -I "$T/ui_recover.py" owner-idle --min-secs "${PA_OWNER_IDLE_SECS:-30}" >/dev/null 2>&1; then
+						echo "pa27 boot $bname --reboot: REFUSED (owner active or owner-hold set; pass --force to override)"
+						return 75
+					fi
+				fi
+				echo "pa27 boot $bname --reboot: phone is running iOS; sending to-fastboot..."
+				to_fastboot_any || return 1
+				local _i
+				for _i in $(seq 45); do fb_here && break; sleep 2; done
+				fb_here || { echo "pa27 boot $bname --reboot: not in fastboot 90 s after to-fastboot"; return 1; }
+			else
+				echo "pa27 boot $bname: the phone is running iOS (it answers on 192.168.7.2), not in fastboot: nothing was booted."
+				echo "To reboot into $bname: pa27 boot $bname --reboot (or pa27 to-fastboot && pa27 boot $bname)."
+				return 2
+			fi
 		fi
 		# (2026-11-30) checked boots: slot-unbootable before/after, the request journaled, kern.uuid verified
-		FB="$FB" P="$P" python3 -I "$T/phonelog.py" slot-check --when "before boot $rest"
+		FB="$FB" P="$P" python3 -I "$T/phonelog.py" slot-check --when "before boot $bname"
 		local brc; timeout 120 "$FB" boot "$(winpath "$FB" "$img")"; brc=$?
 		local where=sent
 		if [ $brc != 0 ]; then
 			if fb_here; then where=fastboot; elif phone_up; then where=ios; else where=none; fi
 		fi
-		P="$P" python3 -I "$T/phonelog.py" boot-request "$rest" --rc $brc --where $where
+		P="$P" python3 -I "$T/phonelog.py" boot-request "$bname" --rc $brc --where $where
 		if [ $brc != 0 ]; then
 			case $where in
 			fastboot)
-				echo "fastboot boot of $rest FAILED (rc $brc): the phone is still in fastboot (journaled)."
-				FB="$FB" P="$P" python3 -I "$T/phonelog.py" slot-check --when "after failed boot $rest" --verbose
-				echo "A power press now boots the flashed fallback, not $rest: retry pa27 boot $rest.";;
+				echo "fastboot boot of $bname FAILED (rc $brc): the phone is still in fastboot (journaled)."
+				FB="$FB" P="$P" python3 -I "$T/phonelog.py" slot-check --when "after failed boot $bname" --verbose
+				echo "A power press now boots the flashed fallback, not $bname: retry pa27 boot $bname.";;
 			ios)
-				echo "fastboot boot of $rest FAILED (rc $brc): the phone is running iOS, it never showed up in fastboot (journaled)."
-				echo "To reboot into $rest: pa27 to-fastboot, then pa27 boot $rest.";;
+				echo "fastboot boot of $bname FAILED (rc $brc): the phone is running iOS, it never showed up in fastboot (journaled)."
+				echo "To reboot into $bname: pa27 boot $bname --reboot.";;
 			*)
-				echo "fastboot boot of $rest FAILED (rc $brc): no answer from fastboot or iOS in 120 s (journaled):"
+				echo "fastboot boot of $bname FAILED (rc $brc): no answer from fastboot or iOS in 120 s (journaled):"
 				echo "unplugged, off, or still resetting. pa27 status shows what USB sees.";;
 			esac
 			return $brc
 		fi
-		[ -n "${IN_CYCLE:-}" ] || { P="$P" setsid nohup python3 -I "$T/phonelog.py" observe --wait 300 --source "boot $rest" --quiet \
+		[ -n "${IN_CYCLE:-}" ] || { P="$P" setsid nohup python3 -I "$T/phonelog.py" observe --wait 300 --source "boot $bname" --quiet \
 			>>"$P/logs/phonelog-observe.log" 2>&1 </dev/null 8>&- 9>&- & }	# 8/9: the state/phone lock fds, not inherited
-		echo "fastboot boot of $rest sent; its kernel is verified when iOS answers (pa27 snap, pa27 log)";;
+		echo "fastboot boot of $bname sent; its kernel is verified when iOS answers (pa27 snap, pa27 log)";;
 	flash-boot)	# NAME: owner-approved flash of the boot slot, then a reboot into it, verified
 		ok_name "$rest" || { echo "bad name"; return 1; }
 		local fimg=$P/$rest/redfin-$rest.img fslot frc i

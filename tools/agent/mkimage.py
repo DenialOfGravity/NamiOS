@@ -142,12 +142,29 @@ def _adt_off(val):
     return str(val).strip().lower() in ('', '0', 'off', 'none', 'false')
 
 
+def _resolve_manifest_path(repo_dir):
+    """Find active phone manifest: STATE_MANIFEST file -> $PF27/lab/state/redfin.toml -> REPO/state/redfin.toml -> redfin.example.toml."""
+    env_m = os.environ.get('STATE_MANIFEST', '').strip()
+    if env_m and not env_m.startswith('git:'):
+        ep = os.path.expanduser(env_m)
+        if os.path.isfile(ep):
+            return ep
+    for cand in (
+        os.path.join(P, 'lab', 'state', 'redfin.toml'),
+        os.path.join(repo_dir, 'state', 'redfin.toml'),
+        os.path.join(repo_dir, 'state', 'redfin.example.toml'),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
 def _load_adt_manifest(repo_dir):
-    """Read [adt] from REPO/state/redfin.toml (empty dict if absent or MKIMAGE_ADT_NO_MANIFEST=1)."""
+    """Read [adt] from $PF27/lab/state/redfin.toml or REPO/state/redfin(.example).toml (empty if disabled)."""
     if os.environ.get('MKIMAGE_ADT_NO_MANIFEST') == '1':
         return {}, 'disabled'
-    path = os.path.join(repo_dir, 'state', 'redfin.toml')
-    if not os.path.isfile(path):
+    path = _resolve_manifest_path(repo_dir)
+    if not path:
         return {}, None
     try:
         import tomllib
@@ -566,27 +583,38 @@ def collect_and_verify_kexts(kexts_env, image_name=None, kernel_uuid=None, mp_di
 
 
 def default_base_from_manifest():
-    """Pick the newest valid base image from state/redfin.toml ([flashed] vs [boot], preferring [flashed] on tie)."""
+    """Pick the newest valid base image from $PF27/lab/state/redfin.toml, REPO/state/redfin.toml, or state/{flashed-boot,booted}.json."""
     repo = os.path.expanduser(os.environ.get('REPO', '~/ios27-redfin'))
-    toml_p = os.path.join(repo, 'state', 'redfin.toml')
-    if not os.path.isfile(toml_p):
-        return 'r47a'
-    try:
-        import tomllib
-        m = tomllib.loads(open(toml_p, 'rb').read().decode())
-        cands = []
-        for prio, sec in ((1, 'flashed'), (0, 'boot')):
-            bimg = (m.get(sec) or {}).get('image', '')
-            if not bimg:
+    toml_p = _resolve_manifest_path(repo)
+    cands = []
+    if toml_p:
+        try:
+            import tomllib
+            m = tomllib.loads(open(toml_p, 'rb').read().decode())
+            for prio, sec in ((1, 'flashed'), (0, 'boot')):
+                bimg = (m.get(sec) or {}).get('image', '')
+                if not bimg:
+                    continue
+                p = os.path.join(P, bimg, f'redfin-{bimg}.img')
+                if os.path.isfile(p):
+                    cands.append((os.path.getmtime(p), prio, bimg))
+        except Exception:
+            pass
+    if not cands:
+        for prio, fname in ((1, 'flashed-boot.json'), (0, 'booted.json')):
+            jp = os.path.join(P, 'state', fname)
+            if not os.path.isfile(jp):
                 continue
-            p = os.path.join(P, bimg, f'redfin-{bimg}.img')
-            if os.path.isfile(p):
-                cands.append((os.path.getmtime(p), prio, bimg))
-        if cands:
-            cands.sort(reverse=True)
-            return cands[0][2]
-    except Exception:
-        pass
+            try:
+                bimg = str(json.load(open(jp)).get('image') or '').strip()
+                p = os.path.join(P, bimg, f'redfin-{bimg}.img') if bimg else ''
+                if p and os.path.isfile(p):
+                    cands.append((os.path.getmtime(p), prio, bimg))
+            except Exception:
+                pass
+    if cands:
+        cands.sort(reverse=True)
+        return cands[0][2]
     return 'r47a'
 
 
@@ -782,9 +810,20 @@ def main():
         else:
             cl = bcl
         rtcoff, rtc_src = rtc_offset()
+        cl_stripped = ' '.join([w for w in cl.split() if not w.startswith(('sweetrtcoff=', 'namirtcoff='))])
         if rtcoff is not None:
-            cl = ' '.join([w for w in cl.split() if not w.startswith(('sweetrtcoff=', 'namirtcoff='))] + [f'sweetrtcoff={rtcoff}'])
-        rtc_note = f'sweetrtcoff    {rtcoff} (from {rtc_src})' if rtcoff is not None else f'sweetrtcoff    none ({rtc_src})'
+            cand_cl = (cl_stripped + f' sweetrtcoff={rtcoff}').strip()
+            if len(cand_cl.encode()) < BOOT_LINE_LENGTH - 16 or os.environ.get('MKIMAGE_RTCOFF') == '1':
+                cl = cand_cl
+                rtc_note = f'sweetrtcoff    {rtcoff} (from {rtc_src})'
+            else:
+                cl = cl_stripped
+                rtc_note = (
+                    f'sweetrtcoff    omitted ({len(cand_cl.encode())}B >= {BOOT_LINE_LENGTH - 16}B limit; '
+                    f'KRN-21 persists RTC offset on UFS)'
+                )
+        else:
+            rtc_note = f'sweetrtcoff    none ({rtc_src})'
         if len(cl.encode()) >= BOOT_LINE_LENGTH - 16:
             die(f'cmdline {len(cl.encode())} bytes: at most {BOOT_LINE_LENGTH - 17}')
         # --- payload (mkpayload reads ramlog VAs directly from Mach-O LC_SYMTAB)

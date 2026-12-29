@@ -79,12 +79,15 @@ def git(*a, cwd=REPO):
 def keep_sources():
     blob = [read(f'{PF}/agent/cycle-base.txt'), read(f'{PF}/agent/last-boot.txt'), read(f'{PF}/state/booted.json'), read(f'{PF}/state/flashed-boot.json'), read(f'{PF}/attic/trackers-2026-11-30/KNOWN-GOOD.txt', 150),
             read(f'{PF}/state/temp-overrides.json')]
-    ref = os.environ.get('STATE_MANIFEST') or 'git:main:state/redfin.toml'
+    ref = os.environ.get('STATE_MANIFEST')
+    if not ref:
+        lab_m = os.path.join(PF, 'lab', 'state', 'redfin.toml')
+        ref = lab_m if os.path.isfile(lab_m) else 'git:main:state/redfin.toml'
     if ref.startswith('git:'):
         r, p = ref[4:].split(':', 1)
         blob.append(git('show', f'{r}:{p}'))
     elif ref:
-        blob.append(read(os.path.join(PF, ref)))
+        blob.append(read(ref if os.path.isabs(ref) else os.path.join(PF, ref)))
     globs = [l.strip() for l in read(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'tidy-keep.txt')).splitlines() if l.strip() and not l.startswith('#')]
     return '\n'.join(blob), globs
 

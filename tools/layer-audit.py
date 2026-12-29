@@ -127,6 +127,50 @@ def lock_slot(slot):
     return fd
 
 
+def pick_nodrivers_slot(arg=None):
+    """Return `(slot_dir, kernel_path)` for the newest finished NAMI_NO_DRIVERS=1 build, or `(None, None)`."""
+    if arg:
+        cands = [arg]
+    else:
+        cands = [os.path.join(WORK, 'xnu-nodrivers')] + sorted(glob.glob(os.path.join(WORK, 'xnu-nodrivers-slot-*')))
+    found = []
+    for s in cands:
+        if not os.path.isdir(s):
+            continue
+        for kcand in (
+            os.path.join(s, 'dst', 'System', 'Library', 'Kernels', 'kernel.development.nami'),
+            os.path.join(s, 'dst', 'System', 'Library', 'Kernels', 'kernel.release.nami'),
+        ):
+            if os.path.isfile(kcand):
+                found.append((os.path.getmtime(kcand), s.rstrip('/'), kcand))
+    if not found:
+        return None, None
+    _, slot, kpath = max(found)
+    return slot, kpath
+
+
+def stale_base_files(slot, repo_root=None):
+    """Base-kernel nami sources (excluding external kext drivers) differing between `slot` and checkout."""
+    root = repo_root or REPO
+    src_root = os.path.join(root, 'xnu', 'src')
+    ext_srcs = external_kext_sources(root)
+    out = []
+    for layer, d in LAYERS.items():
+        if layer in DRIVERS:
+            continue
+        a, b = os.path.join(slot, 'xnu', d), os.path.join(src_root, d)
+        names = {n for x in (a, b) if os.path.isdir(x) for n in os.listdir(x)
+                 if os.path.isfile(os.path.join(x, n))}
+        for n in sorted(names):
+            rel_xnu = f'xnu/src/{d}/{n}'
+            if rel_xnu in ext_srcs:
+                continue
+            pa, pb = os.path.join(a, n), os.path.join(b, n)
+            if not (os.path.isfile(pa) and os.path.isfile(pb)) or open(pa, 'rb').read() != open(pb, 'rb').read():
+                out.append(f'{d}/{n}')
+    return out
+
+
 def stale_files(slot):
     """nami sources that differ between the build and this checkout."""
     out = []
@@ -538,12 +582,31 @@ def audit_kexts_dir(
         ext_sources = external_kext_sources(root)
         base_files, kext_files = classify_xnu_changes(changed_files, ext_sources)
         if base_files:
-            shown = ', '.join(base_files[:4])
-            die(
-                f'--kexts cannot audit base-kernel changes ({len(base_files)} file(s): {shown}): '
-                'run full `python3 tools/layer-audit.py --check` after `pa27 build xnu`',
-                code=2,
-            )
+            # Single-build kext-native audit (Item 1): a fresh NAMI_NO_DRIVERS=1 build compiles zero
+            # drivers, so linking it proves 0 general->driver calls; pair with full .kext Mach-O prelink.
+            nd_slot, nd_kernel = pick_nodrivers_slot()
+            if nd_slot is None or nd_kernel is None:
+                shown = ', '.join(base_files[:4])
+                die(
+                    f'--kexts has base-kernel changes ({len(base_files)} file(s): {shown}) and no '
+                    'NAMI_NO_DRIVERS=1 build was found: build `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers '
+                    'tools/agent/localbuild/build.sh xnu <ref>` + `pa27 kexts`, or run monolithic `pa27 build xnu`',
+                    code=2,
+                )
+            nd_lock = lock_slot(nd_slot)
+            nd_stale = stale_base_files(nd_slot, repo_root=root)
+            if nd_lock:
+                nd_lock.close()
+            if nd_stale and not stale_ok:
+                shown = ', '.join(nd_stale[:4])
+                die(
+                    f'NAMI_NO_DRIVERS=1 build in {nd_slot} is stale for base-kernel source(s) '
+                    f'({len(nd_stale)} file(s), e.g. {shown}): rebuild `-nodrivers` base kernel + kexts, '
+                    'or pass --stale-ok',
+                    code=2,
+                )
+            if kernel_path is None:
+                kernel_path = nd_kernel
     else:
         kext_files = []
 
@@ -583,10 +646,19 @@ def audit_kexts_dir(
                 covered_sources.update(srcs)
                 if not stale_ok and srcs:
                     kmtime = os.path.getmtime(kp)
+                    ksha = ent.get('git_sha') if not ent.get('dirty') else None
                     stale_srcs = []
                     for rel in srcs:
                         sp = os.path.join(root, rel)
                         if os.path.isfile(sp) and os.path.getmtime(sp) > kmtime + 1e-6:
+                            # git merge updates mtime of newly checked-out files; verify actual bytes against git_sha
+                            if isinstance(ksha, str) and len(ksha) >= 7:
+                                gr = subprocess.run(
+                                    ['git', '-C', root, 'show', f'{ksha}:{rel}'],
+                                    capture_output=True,
+                                )
+                                if gr.returncode == 0 and gr.stdout == open(sp, 'rb').read():
+                                    continue
                             stale_srcs.append(rel)
                     if stale_srcs:
                         die(
@@ -678,6 +750,10 @@ def audit_kexts_dir(
             kpath = cand
         elif os.path.isfile(DEFAULT_NODRIVERS_KERNEL):
             kpath = DEFAULT_NODRIVERS_KERNEL
+        elif os.path.abspath(DEFAULT_NODRIVERS_KERNEL).startswith(os.path.abspath(WORK) + os.sep):
+            _, nd_k = pick_nodrivers_slot()
+            if nd_k and os.path.isfile(nd_k):
+                kpath = nd_k
 
     prelink_info = None
     prelink_error = None

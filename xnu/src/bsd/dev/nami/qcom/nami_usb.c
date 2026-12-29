@@ -2866,9 +2866,9 @@ ud_touch_cmd(const char *cmd)
 	}
 	int x1 = (int)ux1, y1 = (int)uy1;
 	if (cmd[0] == 't') {
-		sweet_hid_touch(9, 1, x1, y1);
+		sweet_hid_touch(10, 1, x1, y1);
 		ud_sleep_ms(80);
-		sweet_hid_touch(9, 0, x1, y1);
+		sweet_hid_touch(10, 0, x1, y1);
 		printf("SWEET CMD: tap %d %d\n", x1, y1);
 		return;
 	}
@@ -2891,10 +2891,10 @@ ud_touch_cmd(const char *cmd)
 	for (int i = 0; i <= steps; i++) {
 		int x = x1 + (int)((int64_t)(x2 - x1) * i / steps);
 		int y = y1 + (int)((int64_t)(y2 - y1) * i / steps);
-		sweet_hid_touch(9, 1, x, y);
+		sweet_hid_touch(10, 1, x, y);
 		ud_sleep_ms(10);
 	}
-	sweet_hid_touch(9, 0, x2, y2);
+	sweet_hid_touch(10, 0, x2, y2);
 	printf("SWEET CMD: swipe %d,%d -> %d,%d in %d steps\n", x1, y1, x2, y2, steps);
 }
 

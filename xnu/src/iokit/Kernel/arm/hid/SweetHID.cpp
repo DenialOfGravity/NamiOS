@@ -357,7 +357,7 @@ OSDefineMetaClassAndStructors(NamiHIDButtons, IOHIDEventService);
  * coordinates normalized to 0..1 like IOHIDEventDriver produces for
  * absolute digitizers.
  */
-#define SWEET_TOUCH_FINGERS 10
+#define SWEET_TOUCH_FINGERS 11          /* 0..9 physical multi-touch, 10 synthetic (USB/sysctl) */
 /*
  * Contacts that start this close to a panel edge (pixels, ~3 mm) carry
  * kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's touch
@@ -782,6 +782,22 @@ NamiHIDTouch::touch(int finger, bool down, int x, int y, uint64_t stamp)
 	sweetTouchStat(fLock, fDown, finger, was, down, moved, now, x, y, dispUs);
 }
 
+extern "C" volatile uint64_t nami_input_last_phys_touch_ms;
+volatile uint64_t nami_input_last_phys_touch_ms;
+extern "C" volatile uint64_t nami_input_last_phys_key_ms;
+volatile uint64_t nami_input_last_phys_key_ms;
+extern "C" volatile uint64_t nami_input_phys_count;
+volatile uint64_t nami_input_phys_count;
+
+extern "C" uint64_t
+nami_input_now_ms(void)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+	uint64_t ms = ns / 1000000ULL;
+	return ms ? ms : 1ULL;
+}
+
 /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
 extern "C" void sweet_wake_stage(int stage);       /* PWR-20: osfmk/arm64/sweet_power.c */
 extern "C" void
@@ -800,6 +816,14 @@ sweet_hid_key(int key, int down)
 	}
 }
 
+extern "C" void
+nami_hid_key_phys(int key, int down)
+{
+	nami_input_last_phys_key_ms = nami_input_now_ms();
+	OSIncrementAtomic64((volatile SInt64 *)&nami_input_phys_count);
+	sweet_hid_key(key, down);
+}
+
 /* 0945: with the sample's own time (mach absolute) as the HID timestamp. */
 extern "C" void
 sweet_hid_touch_at(int finger, int down, int x, int y, uint64_t stamp)
@@ -816,6 +840,18 @@ sweet_hid_touch(int finger, int down, int x, int y)
 	SWEET_TRACE(SWT_TOUCH, finger, down, x, y);     /* 0994 */
 	if (gSweetTouch) {
 		gSweetTouch->touch(finger, down != 0, x, y);
+	}
+}
+
+extern "C" void
+nami_hid_touch_phys(int finger, int down, int x, int y, uint64_t stamp)
+{
+	nami_input_last_phys_touch_ms = nami_input_now_ms();
+	OSIncrementAtomic64((volatile SInt64 *)&nami_input_phys_count);
+	if (stamp) {
+		sweet_hid_touch_at(finger, down, x, y, stamp);
+	} else {
+		sweet_hid_touch(finger, down, x, y);
 	}
 }
 

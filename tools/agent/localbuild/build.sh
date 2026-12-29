@@ -10,7 +10,12 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 . "$(dirname "$(readlink -f "$0")")/../pf-env.sh"
-T=${1:?target}; REF=${2:-main}
+T=${1:-}; REF=${2:-main}
+case $T in
+	""|-h|--help|help)
+		sed -n '2,9s/^# \{0,1\}//p' "$0"
+		exit 0;;
+esac
 if [ "$T" = xnu-tree ]; then
 	REF=${2:-main}; [ -n "${XNU_TREE_URL:-}" ] && REPO_URL=$XNU_TREE_URL
 fi
@@ -21,9 +26,18 @@ SLOT_TAG=$T
 if [ "$T" = xnu ] || [ "$T" = xnu-tree ]; then
 	NSLOTS=${XNU_SLOTS:-2}
 	CHOSEN=""
+	# Slot naming: keep monolithic xnu-slot-$i separate from NAMI_NO_DRIVERS=1 slots
+	# (slot 0 = xnu-nodrivers to reuse the warm cache; slot i>0 = xnu-nodrivers-slot-$i; all flock-locked!)
+	_slot_dir() {
+		if [ "${NAMI_NO_DRIVERS:-0}" = 1 ]; then
+			[ "$1" = 0 ] && echo "$WORK/xnu-nodrivers" || echo "$WORK/xnu-nodrivers-slot-$1"
+		else
+			echo "$WORK/xnu-slot-$1"
+		fi
+	}
 	# 1) Prefer an idle slot that last built the same ref
 	for ((i=0; i<NSLOTS; i++)); do
-		sd=$WORK/xnu-slot-$i; mkdir -p "$sd"
+		sd=$(_slot_dir "$i"); mkdir -p "$sd"
 		if [ "$(cat "$sd/.last-ref" 2>/dev/null)" = "$REF" ]; then
 			exec 9>"$sd.lock"
 			if flock -n 9; then CHOSEN=$i; break; fi
@@ -32,7 +46,7 @@ if [ "$T" = xnu ] || [ "$T" = xnu-tree ]; then
 	# 2) Any idle slot
 	if [ -z "$CHOSEN" ]; then
 		for ((i=0; i<NSLOTS; i++)); do
-			sd=$WORK/xnu-slot-$i; mkdir -p "$sd"
+			sd=$(_slot_dir "$i"); mkdir -p "$sd"
 			exec 9>"$sd.lock"
 			if flock -n 9; then CHOSEN=$i; break; fi
 		done
@@ -41,14 +55,14 @@ if [ "$T" = xnu ] || [ "$T" = xnu-tree ]; then
 	if [ -z "$CHOSEN" ]; then
 		oldest=0; oldest_ts=999999999999
 		for ((i=0; i<NSLOTS; i++)); do
-			ts=$(cat "$WORK/xnu-slot-$i/.last-used" 2>/dev/null || echo 0)
+			ts=$(cat "$(_slot_dir "$i")/.last-used" 2>/dev/null || echo 0)
 			[ "$ts" -lt "$oldest_ts" ] && { oldest_ts=$ts; oldest=$i; }
 		done
 		CHOSEN=$oldest
-		exec 9>"$WORK/xnu-slot-$CHOSEN.lock"
+		exec 9>"$(_slot_dir "$CHOSEN").lock"
 		flock -w 1800 9 || die "all $NSLOTS xnu build slots busy after 1800 s"
 	fi
-	TW=$WORK/xnu-slot-$CHOSEN; R=$TW/repo; SLOT_TAG="$T-slot$CHOSEN"
+	TW=$(_slot_dir "$CHOSEN"); R=$TW/repo; SLOT_TAG="$T${NAMI_NO_DRIVERS:+-nodrivers}-slot$CHOSEN"
 	mkdir -p "$TW"
 	date +%s > "$TW/.last-used"; echo "$REF" > "$TW/.last-ref"
 	export XNU_SLOT_DIR=$TW XNU_SLOT_IDX=$CHOSEN XNU_SLOTS=$NSLOTS

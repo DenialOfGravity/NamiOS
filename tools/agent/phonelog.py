@@ -436,9 +436,12 @@ REPO = os.environ.get('REPO') or os.path.expanduser('~/ios27-redfin')
 
 
 def manifest_flashed(ref='main'):
-    """(HK-04) the [flashed] section of state/redfin.toml at REF in the local repo ({} when none or unreadable)."""
+    """(HK-04) the [flashed] section of $PF27/lab/state/redfin.toml (fallback: git REF:state/redfin.toml)."""
     try:
         import tomllib
+        lab_m = os.path.join(PF, 'lab', 'state', 'redfin.toml')
+        if ref == 'main' and os.path.isfile(lab_m):
+            return tomllib.loads(open(lab_m, 'rb').read().decode()).get('flashed', {})
         data = subprocess.run(['git', '-C', REPO, 'show', f'{ref}:state/redfin.toml'], capture_output=True, timeout=20).stdout
         return tomllib.loads(data.decode()).get('flashed', {})
     except Exception:
@@ -494,10 +497,10 @@ def cmd_flashed(a):
         print(f"boot slot fallback: {f.get('image') or 'not recorded'}"
               + (f" (kern.uuid {f.get('uuid')}, set {hm(f.get('set'))})" if f.get('image') else ' (pa27 flashed NAME)'))
         if mf.get('image') and (mf.get('image') != f.get('image') or mf.get('kernel_uuid') != f.get('uuid')):
-            print(f"  main's manifest [flashed] says {mf.get('image')} ({mf.get('kernel_uuid')}): they differ; record the real "
-                  f"one with pa27 flashed NAME --manifest ~/wt27/ID/state/redfin.toml and merge")
+            print(f"  manifest [flashed] says {mf.get('image')} ({mf.get('kernel_uuid')}): they differ; record the real "
+                  f"one with pa27 flashed NAME --manifest {PF}/lab/state/redfin.toml")
         elif not mf.get('image'):
-            print("  main's manifest has no [flashed] section yet")
+            print("  manifest has no [flashed] section yet")
         return
     u = image_uuid(a.name)
     if not u:
@@ -509,9 +512,9 @@ def cmd_flashed(a):
         kd, br, sha, cl = image_kernel_info(a.name)
         write_flashed_section(a.manifest, {'image': a.name, 'kernel_dir': kd, 'kernel_branch': br, 'kernel_sha': sha,
                                            'kernel_uuid': u, 'cmdline_file': cl, 'flashed': time.strftime('%Y-%m-%d')})
-        print(f'  [flashed] written to {a.manifest}: commit it on your task branch and merge it')
+        print(f'  [flashed] written to {a.manifest}')
     else:
-        print('  also record it in git: pa27 flashed NAME --manifest ~/wt27/ID/state/redfin.toml (the [flashed] section), then merge')
+        print(f'  also record it in the lab manifest: pa27 flashed NAME --manifest {PF}/lab/state/redfin.toml')
 
 
 def seed():

@@ -1,6 +1,9 @@
 /*
- * sctl NAME [VALUE]: read or write one sysctl (toybox has no sysctl; Apple's is not on the image).
- * sctl -a [PREFIX]: every readable sysctl whose name starts with PREFIX (default nami.), "NAME: VALUE" lines;
+ * sctl / sysctl: read or write one or more sysctls (toybox has no sysctl; Apple's is not on the image).
+ *   sctl [-n] [-q] NAME...               read one or more sysctls in order ("NAME: VALUE", or "VALUE" with -n)
+ *   sctl [-n] [-q] NAME=VALUE...         write one or more sysctls ("NAME: OLD -> NEW", or "NEW" with -n)
+ *   sctl [-n] [-q] NAME VALUE            legacy 2-arg write when VALUE is not an existing sysctl OID
+ *   sctl [-f] [-n] [-q] -a [PREFIX]      every readable sysctl starting with PREFIX (default nami.)
  *   walks the kernel's OID tree with {0,2} next + {0,1} name (ws-tools-state).
  *   read:  "NAME: VALUE"            (int/quad in decimal; strings as-is; opaque data as hex bytes)
  *   write: "NAME: OLD -> NEW"       (VALUE decimal or 0x hex, optional leading '-'; a string for string sysctls)
@@ -23,6 +26,36 @@
 #define K_STRING 3
 #define K_QUAD 4
 #define K_OPAQUE 5
+
+static int opt_values_only = 0; /* -n: print values without "NAME: " */
+static int opt_quiet = 0;       /* -q: suppress error diagnostics */
+
+static int oid_exists(const char *name)
+{
+	int qoid[2 + CTL_MAXNAME] = { 0, 3 };
+	size_t ol = sizeof(qoid) - 2 * sizeof(int);
+	if (name == NULL || name[0] == '\0') {
+		return 0;
+	}
+	return sysctl(qoid, 2, qoid + 2, &ol, (void *)name, strlen(name)) == 0 && ol >= sizeof(int);
+}
+
+static int looks_like_oid(const char *s)
+{
+	static const char *const prefixes[] = {
+		"nami.", "kern.", "hw.", "net.", "vm.", "machdep.", "debug.", "vfs.", "user.", "security.", NULL
+	};
+	if (s == NULL) {
+		return 0;
+	}
+	for (size_t i = 0; prefixes[i] != NULL; i++) {
+		size_t pl = strlen(prefixes[i]);
+		if (strncmp(s, prefixes[i], pl) == 0 && s[pl] != '\0') {
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static int kind_of(const char *name, size_t *len, int *uns)
 {
@@ -225,8 +258,11 @@ static int list_all(const char *prefix, int force)
 		*dot = 0;
 	int cur[CTL_MAXNAME];
 	size_t cn = CTL_MAXNAME;
-	if (sysctlnametomib(top, cur, &cn) != 0)
-		return perror(top), 1;
+	if (sysctlnametomib(top, cur, &cn) != 0) {
+		if (!opt_quiet)
+			perror(top);
+		return 1;
+	}
 	int n = 0;
 	for (int guard = 0; guard < 100000; guard++) {
 		int q[2 + CTL_MAXNAME] = { 0, 2 }, next[CTL_MAXNAME];
@@ -256,7 +292,8 @@ static int list_all(const char *prefix, int force)
 		if (!v)
 			continue;
 		int uns, kind = kind_of(name, &l, &uns);
-		printf("%s: ", name);
+		if (!opt_values_only)
+			printf("%s: ", name);
 		show(kind, uns, v, l);
 		printf("\n");
 		free(v);
@@ -265,52 +302,61 @@ static int list_all(const char *prefix, int force)
 	return n ? 0 : 1;
 }
 
-int main(int argc, char **argv)
+static int read_one(const char *name)
 {
-	if (argc >= 3 && !strcmp(argv[1], "-f") && !strcmp(argv[2], "-a")) {
-		if (argc > 3) return list_all(argv[3], 1);
-		return list_all("nami.", 1);
-	}
-	if (argc >= 2 && !strcmp(argv[1], "-a")) {
-		if (argc > 2) return list_all(argv[2], 0);
-		return list_all("nami.", 0);
-	}
-	if (argc < 2 || argc > 3) {
-		fprintf(stderr, "usage: sctl NAME [INT|0xHEX|STRING] | sctl [-f] -a [PREFIX]\n");
-		return 2;
-	}
-	const char *name = argv[1];
 	size_t l = 0;
 	char *old = get(name, &l);
 	if (old == NULL) {
-		perror("sysctlbyname");
+		if (!opt_quiet) {
+			fprintf(stderr, "sysctlbyname(%s): %s\n", name, strerror(errno));
+		}
 		return 1;
 	}
 	int uns;
 	int kind = kind_of(name, &l, &uns);
-	if (argc == 2) {
+	if (!opt_values_only)
 		printf("%s: ", name);
-		show(kind, uns, old, l);
-		printf("\n");
-		return 0;
+	show(kind, uns, old, l);
+	printf("\n");
+	free(old);
+	return 0;
+}
+
+static int write_one(const char *name, const char *val)
+{
+	size_t l = 0;
+	char *old = get(name, &l);
+	if (old == NULL) {
+		if (!opt_quiet) {
+			fprintf(stderr, "sysctlbyname(%s): %s\n", name, strerror(errno));
+		}
+		return 1;
 	}
+	int uns;
+	int kind = kind_of(name, &l, &uns);
 	const void *nv;
 	size_t nl;
 	int32_t i32;
 	int64_t i64;
 	if (kind == K_STRING) {
-		nv = argv[2];
-		nl = strlen(argv[2]) + 1;
+		nv = val;
+		nl = strlen(val) + 1;
 	} else {
 		long long v;
-		if (kind == K_OPAQUE || parse(argv[2], &v) != 0) {
-			fprintf(stderr, "sctl: bad value '%s' for %s (decimal or 0x hex%s)\n", argv[2], name,
-			    kind == K_OPAQUE ? "; opaque sysctls are read-only here" : "");
+		if (kind == K_OPAQUE || parse(val, &v) != 0) {
+			if (!opt_quiet) {
+				fprintf(stderr, "sctl: bad value '%s' for %s (decimal or 0x hex%s)\n", val, name,
+				    kind == K_OPAQUE ? "; opaque sysctls are read-only here" : "");
+			}
+			free(old);
 			return 2;
 		}
 		if (kind == K_INT) {
 			if (v < INT32_MIN || v > (long long)UINT32_MAX) {
-				fprintf(stderr, "sctl: %s is a 32-bit sysctl; '%s' does not fit\n", name, argv[2]);
+				if (!opt_quiet) {
+					fprintf(stderr, "sctl: %s is a 32-bit sysctl; '%s' does not fit\n", name, val);
+				}
+				free(old);
 				return 2;
 			}
 			i32 = (int32_t)(uint32_t)v;
@@ -323,19 +369,114 @@ int main(int argc, char **argv)
 		}
 	}
 	if (sysctlbyname(name, NULL, NULL, (void *)nv, nl) != 0) {
-		perror("sysctlbyname");
+		if (!opt_quiet) {
+			fprintf(stderr, "sysctlbyname(%s): %s\n", name, strerror(errno));
+		}
+		free(old);
 		return 1;
 	}
-	printf("%s: ", name);
-	show(kind, uns, old, l);
-	printf(" -> ");
 	size_t l2 = 0;
 	char *now = get(name, &l2);
-	if (now) {
-		show(kind, uns, now, l2);
+	if (opt_values_only) {
+		if (now)
+			show(kind, uns, now, l2);
+		else
+			printf("?");
+		printf("\n");
 	} else {
-		printf("?");
+		printf("%s: ", name);
+		show(kind, uns, old, l);
+		printf(" -> ");
+		if (now)
+			show(kind, uns, now, l2);
+		else
+			printf("?");
+		printf("\n");
 	}
-	printf("\n");
+	free(now);
+	free(old);
 	return 0;
+}
+
+static int handle_arg(const char *arg)
+{
+	const char *eq = strchr(arg, '=');
+	if (eq != NULL) {
+		size_t nlen = (size_t)(eq - arg);
+		if (nlen == 0 || nlen >= 512) {
+			if (!opt_quiet)
+				fprintf(stderr, "sctl: invalid assignment '%s'\n", arg);
+			return 2;
+		}
+		char name[512];
+		memcpy(name, arg, nlen);
+		name[nlen] = '\0';
+		return write_one(name, eq + 1);
+	}
+	return read_one(arg);
+}
+
+static void usage(void)
+{
+	fprintf(stderr,
+	    "usage: sctl [-n] [-q] NAME... | sctl [-n] [-q] NAME=VALUE... | "
+	    "sctl [-n] [-q] NAME VALUE | sctl [-f] [-n] [-q] -a [PREFIX]\n");
+}
+
+int main(int argc, char **argv)
+{
+	int force = 0;
+	int list_mode = 0;
+	int argi = 1;
+
+	while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
+		if (strcmp(argv[argi], "--") == 0) {
+			argi++;
+			break;
+		}
+		const char *p = argv[argi] + 1;
+		while (*p) {
+			switch (*p) {
+			case 'a': list_mode = 1; break;
+			case 'f': force = 1; break;
+			case 'n': opt_values_only = 1; break;
+			case 'q': opt_quiet = 1; break;
+			case 'w': break; /* BSD sysctl -w compatibility */
+			default:
+				usage();
+				return 2;
+			}
+			p++;
+		}
+		argi++;
+	}
+
+	int nargs = argc - argi;
+	if (list_mode) {
+		if (nargs > 1) {
+			usage();
+			return 2;
+		}
+		return list_all(nargs == 1 ? argv[argi] : "nami.", force);
+	}
+	if (nargs < 1) {
+		usage();
+		return 2;
+	}
+	if (nargs == 2 && strchr(argv[argi], '=') == NULL && strchr(argv[argi + 1], '=') == NULL) {
+		/* Disambiguate legacy 2-arg write (`sctl NAME VALUE`) from 2-arg read (`sctl OID1 OID2`):
+		 * only treat as multi-read when argv[2] looks like a sysctl name AND is an existing OID. */
+		if (!(looks_like_oid(argv[argi + 1]) && oid_exists(argv[argi + 1]))) {
+			return write_one(argv[argi], argv[argi + 1]);
+		}
+	}
+
+	int rc = 0;
+	for (int i = argi; i < argc; i++) {
+		int r = handle_arg(argv[i]);
+		if (r != 0 && (rc == 0 || r > rc)) {
+			rc = r;
+		}
+	}
+	return rc;
 }

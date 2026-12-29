@@ -61,6 +61,51 @@ build() {	# NAME SOURCE [FLAGS...]
 }
 build mgask mgask.c -framework CoreFoundation
 for c in membw memlat memwarn pimg pmem pmemsnap pstack pvm psx sctl sweetstate sweettrace tprobe tsample a2s; do build $c $c.c; done
+cp out/sctl out/sysctl && sign sysctl
+"$CC" -O2 -Wall -x c - -o out/uptime <<'UPTIME_EOF' 2>&1 | quiet
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <time.h>
+
+int main(void)
+{
+	struct timeval boot = { 0, 0 }, now = { 0, 0 };
+	size_t blen = sizeof(boot);
+	int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+	if (sysctl(mib, 2, &boot, &blen, NULL, 0) != 0) {
+		perror("kern.boottime");
+		return 1;
+	}
+	gettimeofday(&now, NULL);
+	time_t tnow = now.tv_sec;
+	struct tm tm_now;
+	localtime_r(&tnow, &tm_now);
+	long up = (long)(now.tv_sec - boot.tv_sec);
+	if (up < 0)
+		up = 0;
+	long days = up / 86400;
+	long rem = up % 86400;
+	long hrs = rem / 3600;
+	long mins = (rem % 3600) / 60;
+	printf(" %02d:%02d  up ", tm_now.tm_hour, tm_now.tm_min);
+	if (days > 0)
+		printf("%ld day%s, ", days, days == 1 ? "" : "s");
+	if (hrs > 0)
+		printf("%2ld:%02ld", hrs, mins);
+	else
+		printf("%ld min%s", mins, mins == 1 ? "" : "s");
+	double load[3] = { 0, 0, 0 };
+	if (getloadavg(load, 3) == 3)
+		printf(", load averages: %.2f %.2f %.2f", load[0], load[1], load[2]);
+	printf("\n");
+	return 0;
+}
+UPTIME_EOF
+[ -f out/uptime ] || { echo "FAILED: uptime"; exit 1; }
+sign uptime
+build namiselftest namiselftest.m -fobjc-arc -Wno-unguarded-availability-new -Wno-deprecated-declarations -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal -framework IOSurface -framework QuartzCore -weak_framework CoreMotion -weak_framework CoreHaptics
 for m in autolock nettest openapp oslog oslogshow prefs xtrafetch; do build $m $m.m -fobjc-arc -framework Foundation; done
 build lsreg lsreg.m -fobjc-arc -framework Foundation -framework MobileCoreServices
 build netsvc netsvc.m -fobjc-arc -framework Foundation -framework SystemConfiguration
@@ -73,6 +118,7 @@ build mpstest mpstest.m -fobjc-arc -Wno-unguarded-availability-new -Wno-deprecat
 build esptest esptest.m -fobjc-arc -Wno-unguarded-availability-new -framework Foundation -framework Metal
 build scaletest scaletest.m -fobjc-arc -Wno-unguarded-availability-new -framework Foundation -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework Metal -framework VideoToolbox
 build scap scap.m -framework Foundation -framework IOSurface -framework QuartzCore
+build namiviewd namiviewd.m -fobjc-arc -framework Foundation -framework CoreGraphics -framework IOSurface -framework ImageIO -framework QuartzCore
 build scapburst scapburst.m -fobjc-arc -framework Foundation -framework IOSurface -framework QuartzCore
 build imgdump imgdump.c -lobjc
 build dylibtest dylibtest.m -framework Foundation -lobjc

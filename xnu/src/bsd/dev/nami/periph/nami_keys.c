@@ -25,6 +25,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_hid_key(int key, int down);
+extern void nami_hid_key_phys(int key, int down);
 extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
 void sweet_keys_init(void);
@@ -649,7 +650,7 @@ keys_thread(void *arg, wait_result_t result)
 			/* Asleep since a press iOS still sees as held: a new press ended the sleep, so that one is over. */
 			state[0] = 0;
 			keys_power_down = false;
-			sweet_hid_key(0, 0);
+			nami_hid_key_phys(0, 0);
 		}
 		bool pok = keys_pon_present && keys_read(keys_pon_apid, (uint16_t)(keys_pon_base + 0x10u), &pon);
 		bool gok = false;
@@ -698,9 +699,9 @@ keys_thread(void *arg, wait_result_t result)
 				printf("SWEET KEYS: power tap from the latch\n");
 				keys_taps++;
 				keys_note_press();
-				sweet_hid_key(0, 1);
+				nami_hid_key_phys(0, 1);
 				delay_for_interval(20, NSEC_PER_MSEC);
-				sweet_hid_key(0, 0);
+				nami_hid_key_phys(0, 0);
 			}
 		}
 		for (int k = 0; k < 3; ++k) {
@@ -714,7 +715,7 @@ keys_thread(void *arg, wait_result_t result)
 				if (k == 0 && state[k]) {
 					keys_note_press();
 				}
-				sweet_hid_key(k, state[k]);
+				nami_hid_key_phys(k, state[k]);
 			}
 		}
 		__atomic_store_n(&keys_busy, 0u, __ATOMIC_RELEASE);

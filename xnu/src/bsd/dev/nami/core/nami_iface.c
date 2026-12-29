@@ -292,7 +292,7 @@ state_str(uint32_t st)
 void
 nami_iface_log_summary(void)
 {
-	struct nami_iface_rec snap[NAMI_IFACE_MAX_RECS];
+	static struct nami_iface_rec snap[NAMI_IFACE_MAX_RECS];
 	uint32_t snap_n = 0;
 	uint32_t dropped = 0;
 
@@ -368,7 +368,7 @@ sysctl_nami_debug_ifaces SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	static char out_buf[NAMI_IFACE_OUT_MAX];
-	struct nami_iface_rec snap[NAMI_IFACE_MAX_RECS];
+	static struct nami_iface_rec snap[NAMI_IFACE_MAX_RECS];
 	uint32_t snap_n = 0;
 
 	iface_lock();

@@ -68,7 +68,11 @@ TEST(gpu_params) {
     CHECK_EQ(r.gpu->param(kParamFaults, &v), 0);
     CHECK_EQ(v, 0ull);
     CHECK_EQ(r.gpu->param(kParamPriorities, &v), 0);
+#ifndef HMETAL_TEST_TRANSPORT
     CHECK_EQ(v, 1ull);
+#else
+    CHECK_EQ(v, 4ull);                                      // (GPU-54) 4 hardware priority rings via NativeAdrenoParamsQueuePriority
+#endif
     CHECK_EQ(r.gpu->param(kParamHighestBankBit, &v), 0);
     CHECK_EQ(v, 14ull);                                     // both chips' kernels (A620: xnu 0904)
     CHECK_EQ(r.gpu->param(kParamUbwcSwizzle, &v), 0);

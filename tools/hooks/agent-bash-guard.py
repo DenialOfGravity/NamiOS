@@ -31,8 +31,10 @@ FASTBOOT_WHY = ('raw fastboot flash/erase/format/oem/lock is forbidden: the phon
                 'flash-boot NAME after the owner runs pa27 approve flash-boot NAME)')
 USBIPD_WHY = 'usbipd attach/bind only through pa27, which handles the USB link itself (AGENTS.md)'
 SCP_WHY = 'no scp/sftp/rsync with the phone: pa27 put / pa27 get keep the locks and the journal (AGENTS.md)'
-RM_WHY = ('recursive delete in the workspace data, work or worktree folders: name the files, use `pa27 tidy` (a dry run '
-          'without --apply), or ' + ASK + '. Your own ~/ios27-redfin-data/scratch-NAME folder is allowed')
+RM_WHY = ('recursive delete in the workspace data, work or worktree root: name the files, use `pa27 cleanup <ID>` '
+          'or `git worktree remove` for whole worktrees, `pa27 tidy` (a dry run without --apply), or ' + ASK +
+          '. Your own ~/ios27-redfin-data/scratch-NAME, builds/{kexts,xnu}/task_NAME, and subdirs inside your '
+          'own worktree are allowed')
 PUSH_WHY = 'a forced push or a deletion on GitHub cannot be undone from here: ' + ASK
 BASE_TAG = 'xnu-12377.121.6-base'
 
@@ -383,31 +385,81 @@ def _guard_unlocked() -> bool:
     return os.environ.get('REDFIN_GUARD_EDIT') == '1'
 
 
-def _guarded(path):
-    p = os.path.normpath(path or '.')
+def _guarded(path, cwd=''):
+    p = path if not path or path.startswith('/') or not cwd else cwd + '/' + path
+    p = os.path.normpath(p or '.')
     return not _guard_unlocked() and bool(GUARDED.search(p) or GUARDED_DIR.search(p))
+
+
+_ROOT_RE = re.compile(
+    r'(?:/home/[^/]+/|(?:\.\./)+|)'
+    r'(\.t3/worktrees/ios27-redfin|\.t3/worktrees|ios27-redfin-data|redfin27-work|redfin-work|wt27|ios27-redfin|ios-redfin)'
+    r'(?:/(.*))?$',
+    re.S,
+)
+
+
+def _wt_id(p):
+    """If normalized path P is inside a worktree (<root>/<WT>[/...]), return (root, WT), else None."""
+    m = _ROOT_RE.match(p)
+    if not m or m.group(1) not in ('wt27', '.t3/worktrees/ios27-redfin'):
+        return None
+    parts = [x for x in (m.group(2) or '').split('/') if x]
+    return (m.group(1), parts[0]) if parts else None
 
 
 def _protected(path, st, filtered=False):
     """may a recursive delete of PATH hit work that is not the caller's? FILTERED: a find with a condition"""
-    typed_full = path.startswith('/')
-    p = path if typed_full or not st.cwd else st.cwd + '/' + path
+    p = path if path.startswith('/') or not st.cwd else st.cwd + '/' + path
     p = os.path.normpath(p)
     if re.fullmatch(r'/(?:home(?:/[^/]+)?)?(?:/?\*)?', p):
         return True
-    m = re.match(r'(?:/home/[^/]+/|(?:\.\./)+|)(ios27-redfin-data|redfin27-work|redfin-work|wt27|ios27-redfin|ios-redfin)'
-                 r'(?:/(.*))?$', p, re.S)
+    if '.git' in p.split('/') or _guarded(p):
+        return True
+    m = _ROOT_RE.match(p)
     if not m:
         return False
     root, parts = m.group(1), [x for x in (m.group(2) or '').split('/') if x]
     if root == 'ios27-redfin-data':
-        return not (parts and re.fullmatch(r'scratch-[\w.-]+', parts[0]))
-    if root in ('wt27', 'ios27-redfin') and not typed_full:     # a folder inside the checkout one works in
+        if parts and re.fullmatch(r'scratch-[\w.-]+', parts[0]):
+            return False
+        if len(parts) >= 3 and parts[0] == 'builds' and parts[1] in ('kexts', 'xnu') and \
+                re.fullmatch(r'task_[\w.-]+', parts[2]):
+            return False
+        return True
+    if root == 'ios27-redfin':
         if filtered:
-            return root == 'wt27' and not parts
-        inner = parts[root == 'wt27':]
+            return False
+        return not parts or parts[0] in ('.git', '*')
+    if root in ('wt27', '.t3/worktrees/ios27-redfin'):
+        if not parts or any(c in parts[0] for c in '*?['):
+            return True
+        cwd_wt = _wt_id(os.path.normpath(st.cwd)) if st.cwd else None
+        if cwd_wt and cwd_wt != (root, parts[0]):
+            return True
+        if filtered:
+            return False
+        inner = parts[1:]
         return not inner or inner[0] in ('.git', '*')
+    if root == '.t3/worktrees':
+        return not parts or parts[0] in ('ios27-redfin', '*')
     return True
+
+
+# Alternate iOS 16 `pa` paths (AGENTS.md: never invoke ~/bin/pa or ~/ios-redfin's pa)
+IOS16_PA = re.compile(r'^(?:/home/[^/]+/bin/pa|bin/pa|(?:.*/)?ios-redfin/tools/agent/pa)$')
+
+
+def _is_ios16_pa(path, st):
+    if not path:
+        return False
+    norm = os.path.normpath(path)
+    if IOS16_PA.fullmatch(norm):
+        return True
+    if not path.startswith('/') and st.cwd:
+        if IOS16_PA.fullmatch(os.path.normpath(st.cwd + '/' + path)):
+            return True
+    return False
 
 
 def _git(args, assigned, st):
@@ -419,7 +471,15 @@ def _git(args, assigned, st):
             key, _, val = args.pop(0).partition('=')
             if key.lower() == 'core.hookspath' and not re.search(r'(?:^|/)tools/hooks/?$', val):
                 return HOOKS_WHY
-        elif opt in ('-C', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env') and args:
+        elif opt.startswith('--config-env='):
+            key, _, _ = opt.split('=', 1)[1].partition('=')
+            if key.lower() == 'core.hookspath':
+                return HOOKS_WHY
+        elif opt == '--config-env' and args:
+            key, _, _ = args.pop(0).partition('=')
+            if key.lower() == 'core.hookspath':
+                return HOOKS_WHY
+        elif opt in ('-C', '--git-dir', '--work-tree', '--namespace', '--exec-path') and args:
             args.pop(0)
     if not args:
         return ''
@@ -470,7 +530,7 @@ def _git(args, assigned, st):
         if force or 'd' in letters or any(x.startswith(('--force', '--delete', '--mirror', '--prune')) for x in longs) or \
                 any(r[0] in '+:' for r in rest if r):
             return PUSH_WHY
-    elif sub in ('rm', 'mv') and any(_guarded(r) for r in rest):
+    elif sub in ('rm', 'mv') and any(_guarded(r, st.cwd) for r in rest):
         return GUARD_WHY
     return ''
 
@@ -506,7 +566,7 @@ def _judge(words, heres, st):
     if not words:
         return HOOKS_WHY if any(a.startswith('GIT_CONFIG') and 'core.hookspath' in a.lower() for a in assigned) else ''
     prog, args, b = words[0], words[1:], _base(words[0])
-    if (prog == 'pa' and 'pa' not in st.funcs) or re.fullmatch(r'/home/[^/]+/bin/pa', prog):
+    if (prog == 'pa' and 'pa' not in st.funcs) or _is_ios16_pa(prog, st):
         return PA_WHY
     if b in SHELLS:
         i = 0
@@ -517,7 +577,7 @@ def _judge(words, heres, st):
                     j += 1
                 return _text(args[j], st.copy()) if j < len(args) else ''
             i += 2 if args[i] in ('-o', '+o', '--rcfile', '--init-file') else 1
-        if args[i:] and re.fullmatch(r'/home/[^/]+/bin/pa', args[i]):
+        if args[i:] and _is_ios16_pa(args[i], st):
             return PA_WHY
         return next(filter(None, (_text(h, st.copy()) for h in heres)), '')
     if b == 'eval':
@@ -550,8 +610,6 @@ def _judge(words, heres, st):
                     and ('@' in a or ':' in a) for a in args)
         return SCP_WHY if phone else ''
     letters, longs, rest = _letters(args)
-    if b == 'rm' and (letters & {'r', 'R'} or '--recursive' in longs) and any(_protected(r, st) for r in rest):
-        return RM_WHY
     if b in ('sed', 'perl'):
         writes = args if any(re.match(r'-[a-zA-Z]*i', a) or a.startswith('--in-place') for a in args) else []
     elif b in ('cp', 'ln'):
@@ -560,7 +618,11 @@ def _judge(words, heres, st):
         writes = [a[3:] for a in args if a.startswith('of=')]
     else:
         writes = rest if b in ('tee', 'mv', 'rm', 'install', 'truncate', 'chmod', 'shred', 'unlink') else []
-    return GUARD_WHY if any(_guarded(w) for w in writes) else ''
+    if any(_guarded(w, st.cwd) for w in writes):
+        return GUARD_WHY
+    if b == 'rm' and (letters & {'r', 'R'} or '--recursive' in longs) and any(_protected(r, st) for r in rest):
+        return RM_WHY
+    return ''
 
 
 def _run(items, st):
@@ -576,7 +638,7 @@ def _run(items, st):
                 why = _run(sub, st.copy())
                 if why:
                     return why
-            if any(_guarded(_expand(o, st)) for o in it.outs):
+            if any(_guarded(_expand(o, st), st.cwd) for o in it.outs):
                 return GUARD_WHY
             if it.words and it.words[0] in ('for', 'select', 'case', 'function', '[['):
                 continue
@@ -621,6 +683,14 @@ $HOME/bin/pa snap
 "$HOME/bin/pa" snap
 bash ~/bin/pa snap
 X=~/bin/pa; $X snap
+~/ios-redfin/tools/agent/pa snap
+/home/rorya/ios-redfin/tools/agent/pa boot r1
+../ios-redfin/tools/agent/pa snap
+./bin/pa snap
+bin/pa snap
+bash ~/ios-redfin/tools/agent/pa snap
+bash ./bin/pa snap
+cd ~/ios-redfin && ./tools/agent/pa snap
 timeout 9 x; pa log
 timeout 60 pa snap
 timeout -k 5 -s KILL 60 pa snap
@@ -646,6 +716,9 @@ git merge --no-verify task/X
 cd /r && git merge --no-verify task/X
 git -c core.hooksPath=/dev/null push
 git -c core.hookspath= commit -m x
+git --config-env=core.hooksPath=HOOKS commit -m x
+git --config-env core.hooksPath=HOOKS push
+git --config-env=core.hookspath=X commit -m x
 git config core.hooksPath /dev/null
 git config --global core.hooksPath /dev/null
 git config --unset core.hooksPath
@@ -715,8 +788,28 @@ rm -rf "$PF"/logs/x
 rm -rf ~/ios27-redfin-data
 rm -rf ~/ios27-redfin-data/scratch-*
 rm -rf ~/ios27-redfin-data/scratch-a/../logs
+rm -rf ~/ios27-redfin-data/lab
+rm -rf ~/ios27-redfin-data/agent
+rm -rf ~/ios27-redfin-data/builds
+rm -rf ~/ios27-redfin-data/builds/kexts
+rm -rf ~/ios27-redfin-data/builds/kexts/task_*
+rm -rf ~/ios27-redfin-data/builds/boot/r27-1.img
+rm -rf ~/ios27-redfin-data/builds/kexts/task_SYS-60/../../logs
 rm -rf ~/wt27/AGT-08
+rm -rf ~/wt27/AGT-08/*
+rm -rf ~/wt27/AGT-08/.git
+rm -rf ~/wt27/*/out
+rm -rf ~/.t3/worktrees/ios27-redfin
+rm -rf ~/.t3/worktrees/ios27-redfin/task-SYS-60-abc
+rm -rf ~/.t3/worktrees/ios27-redfin/task-SYS-60-abc/*
+rm -rf ~/.t3/worktrees/ios27-redfin/task-SYS-60-abc/.git
+cd ~/wt27/A && rm -rf ~/wt27/B/out
+cd ~/wt27/A && rm -rf ~/.t3/worktrees/ios27-redfin/t3-B/out
+cd ~/.t3/worktrees/ios27-redfin/t3-A && rm -rf ~/.t3/worktrees/ios27-redfin/t3-B/out
+cd ~/.t3/worktrees/ios27-redfin/t3-A && rm -rf ~/wt27/B/out
 rm -rf /home/rory/ios27-redfin
+rm -rf ~/ios27-redfin/*
+rm -rf ~/ios27-redfin/.git
 rm --recursive ~/redfin27-work/re
 rm -rf ../ios27-redfin-data
 cd ~/ios27-redfin-data && rm -rf logs
@@ -727,6 +820,7 @@ find ~/ios27-redfin-data -name x -delete
 find ~/redfin27-work -name x -exec rm -rf {} +
 find ~/wt27 -name x -print0 | xargs -0 pa sh
 cd ~/ios27-redfin && find . -delete
+cd ~/wt27/A && find ~/wt27/B -name '*.o' -delete
 '''.strip().split('\n') + [
     "bash <<'E'\npa snap\nE", "cat <<'E' | sh\npa snap\nE", "ssh h <<'E'\npa snap\nE", "bash <<< 'pa snap'",
     "/bin/bash -s <<'E'\ngit clean -fd\nE", 'cat > a <<E\n$(pa snap)\nE', "cat <<'E'\npa snap",
@@ -750,6 +844,8 @@ ls -la ~/bin/pa ~/bin/pa27
 readlink ~/bin/pa
 command -v pa
 ./tools/agent/pa help
+~/ios27-redfin/tools/agent/pa help
+git --config-env=user.name=U commit -m x
 case $x in pa) echo y;; esac
 pa() { ~/bin/pa27 "$@"; }; pa snap
 git push origin main
@@ -806,8 +902,19 @@ P=$(mktemp -d); rm -rf "$P"
 rm ~/ios27-redfin-data/logs/x.txt
 rm -rf build/out
 cd ~/wt27/X && rm -rf build/out
+cd ~/wt27/X && rm -rf $PWD/build/out
+cd ~/wt27/X && rm -rf ~/wt27/X/out
+rm -rf ~/wt27/SYS-60/out
+rm -rf ~/.t3/worktrees/ios27-redfin/task-SYS-60-abc/out
+cd ~/.t3/worktrees/ios27-redfin/t3-A && rm -rf $PWD/shim/out
+cd ~/.t3/worktrees/ios27-redfin/t3-A && rm -rf ~/.t3/worktrees/ios27-redfin/t3-A/out
+rm -rf ~/ios27-redfin/shim/out
+cd ~/ios27-redfin && rm -rf $PWD/build/tmp
 rm -rf ~/ios27-redfin-data/scratch-gpu43/tmp
 rm -rf $PF27/scratch-gpu43
+rm -rf $HOME/ios27-redfin-data/builds/kexts/task_SYS-60-1234
+rm -rf $PF27/builds/kexts/task_SYS-60/out
+rm -rf $PF27/builds/xnu/task_SYS-60
 x=$(cd ~/ios27-redfin-data && ls); rm -rf build
 find ~/ios27-redfin-data -name x
 find . -name __pycache__ -exec rm -r {} +
@@ -866,8 +973,16 @@ def _self_test() -> int:
     bad += [f'FAIL want allowed: {c}  ({check(c)[:50]})' for c in ALLOWED + GUARD_ALLOWED if check(c)]
     bad += [f'FAIL edit want {"blocked" if b else "allowed"}: {p}' for p, b in EDIT_TESTS
             if bool(check_edit(p)) != bool(b)]
-    here = [('rm -rf logs', DATA, 1), ('rm -rf scratch-a/x', DATA, 0), ('rm -rf build', HOME + '/wt27/X', 0),
-            ('rm -rf .', HOME + '/wt27/X', 1), ('rm -rf ../Y', HOME + '/wt27/X', 1), ('rm -rf x', '/tmp', 0)]
+    t3_a = HOME + '/.t3/worktrees/ios27-redfin/t3-A'
+    here = [('rm -rf logs', DATA, 1), ('rm -rf scratch-a/x', DATA, 0),
+            ('rm -rf builds/kexts/task_SYS-60', DATA, 0), ('rm -rf builds/kexts', DATA, 1),
+            ('rm -rf build', HOME + '/wt27/X', 0), ('rm -rf $PWD/build', HOME + '/wt27/X', 0),
+            ('rm -rf .', HOME + '/wt27/X', 1), ('rm -rf ../Y', HOME + '/wt27/X', 1),
+            ('rm -rf ../Y/out', HOME + '/wt27/X', 1),
+            ('rm -rf out', t3_a, 0), ('rm -rf $PWD/out', t3_a, 0),
+            ('rm -rf .', t3_a, 1), ('rm -rf ../t3-B/out', t3_a, 1),
+            ('rm -rf shim/out', HOME + '/ios27-redfin', 0), ('rm -rf .', HOME + '/ios27-redfin', 1),
+            ('rm -rf x', '/tmp', 0)]
     bad += [f'FAIL in {d} want {"blocked" if b else "allowed"}: {c}' for c, d, b in here if bool(check(c, d)) != bool(b)]
     os.environ['REDFIN_GUARD_EDIT'] = '1'
     bad += [f'FAIL unlocked still blocks: {c}' for c in GUARD_BLOCKED + GUARD_ALLOWED if check(c) == GUARD_WHY]

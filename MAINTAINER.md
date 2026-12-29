@@ -34,8 +34,12 @@ Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the 
   command text only, so the rules still bind where it cannot see.
 - **Kernel changes:** commit directly in `xnu/src/` on a `task/<ID>` worktree branch. Keep the
   `xnu-12377.121.6-base` tag intact so `git diff xnu-12377.121.6-base -- xnu/src/` stays clean.
-- **Worktrees:** keep `~/ios27-redfin` on `main`; do task work in `~/wt27/<ID>` on `task/<ID>`, which
-  `pa27 start <ID>` makes from `main` when it is missing (`--no-worktree`: not).
+- **Worktrees:** keep `~/ios27-redfin` on `main`; do task work in `~/wt27/<ID>` on `task/<ID>` (which
+  `pa27 start <ID>` makes from `main` when it is missing; `--no-worktree`: not) or in a T3 Code worktree under
+  `~/.t3/worktrees/ios27-redfin/...`. Both layouts are first-class: `PA_ACTOR` is inferred in both, `pa27 mkimage`
+  uses the calling worktree automatically, and `pa27 cleanup <ID>` tears down finished worktrees and branches cleanly.
+- **Vertical-slice branching rule:** land `core/nami_*.h` interface contracts on `main` first, then run short-lived
+  (<1–2 h) parallel kext or device-pack branches against them so worktrees do not drift or collide.
 - **Reading code: use whatever is fastest for you.** `ctx27` is optional. Ignore it, and any `pa27` command that only
   reads files on the PC, when your own tools do the job faster or with less output. What matters is the concept:
   - The code running on the phone is often not the code in your checkout: the kernel, the Metal driver and each daemon
@@ -54,12 +58,28 @@ Standalone monorepo mirroring `~/ios-redfin`'s structure and guardrails for the 
   `adb.exe`, `usbipd.exe`) is handled internally by `pa27` / `phone-agent.sh`.
 - **Old names that stay:** this machine's paths and tools: `~/ios27-redfin`, `~/ios27-redfin-data`, `~/.config/ios27-redfin/`,
   `~/wt27/`, `pa27`, `ctx27`, `redfin27-mcp`. The phone's codename is still `redfin`.
-- **Kext images (`SYS-39` fast loop):** `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu <ref>` builds a separate
+- **Kext images (`SYS-39` fast loop) & automation commands:** `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu <ref>` builds a separate
   driverless kernel without clobbering full-driver `xnu-slot-0`; `pa27 kexts` (`--only <KextName>`, `--check-sync`) runs
   `tools/build-device-kexts.py` and writes per-kext `{sha256, git_sha, dirty, sources}` into `kexts-manifest.json`
   (preserving unmodified siblings on `--only`). Pack with `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s
   and embeds `KEXTS-MANIFEST.json`), boot `verified`, then `pa27 merge-check <ID>` and
   `python3 tools/layer-audit.py --check --kexts DIR --base main` pass for clean kext-only edits without recompiling XNU.
+  High-level `pa27` shortcuts:
+  - `pa27 kext-cycle <Kext> [--dirty] [--check CMD]` — 1-command single-kext rebuild, sibling seed, repack onto the
+    cached driverless kernel, RAM boot, and optional post-boot check;
+  - `pa27 boot NAME --reboot` — reboot cleanly into fastboot and RAM-boot `NAME`;
+  - `pa27 cleanup <ID>` — remove a finished worktree, branch, and per-task kext build directory safely;
+  - `pa27 selftest [--subsystems ...]` — closed-loop on-phone verification across subsystems;
+  - `pa27 owner-idle` / `pa27 ui-state` / `pa27 ui-recover` — check whether the owner is actively using the phone, inspect
+    UI/SpringBoard state, and recover a wedged UI cleanly;
+  - `pa27 view` — start `namiview`, the on-demand localhost web console for live status, logs, and artifacts.
+- **Telemetry separation (`$PF27/lab`):** checkpoints and personal phone state (`state/redfin.toml`, session logs,
+  device snapshots) commit to the separate `$PF27/lab` repo so they never churn `main`. Learnings queue in `$PF27/lab`
+  while a task runs and flush to `docs/learnings/` in one batched commit at task merge.
+- **Hooks parity:** `tools/hooks/pre-commit` runs `secret-scan.py --staged` and (on non-merge commits, unless
+  `NAMI_SKIP_AGENT_CHECK=1`) `tools/hooks/agent-check.py`, giving Gemini, Antigravity, Codex, and Pi the same automatic
+  fast host validation as Claude Code's Stop hook. `pre-merge-commit` resolves sub-branches like `task/SYS-60-steps4-5`
+  to their canonical task ID (`SYS-60`) for `track.py merge-check` and runs `--all-devices --check-sync`.
 - **Names:** `pa27 names` looks them up, and `pa27 learnings` prints `[now NEW]` after old names.
 
 **A branch from before the rename** (`pa27 start` says so): merge `main` into it before you go on. Git follows the moved
@@ -71,8 +91,10 @@ Its old kernel answers only to the old switch names, which `pa27` no longer read
 These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex and remote agents on `redfin27-mcp`
 (`AGENTS.md` sends you here). The `pa27` gates below enforce the core of them.
 
-- **Start every task with `pa27 start <ID> --agent <you>`, then run every later `pa27` call from `~/wt27/<ID>`**
-  (it takes the actor from the session `start` registered), or prefix it with `PA_ACTOR=<ID>/<you>`: agent shells do
+- **Start every task with `pa27 start <ID> --agent <you>`, then run every later `pa27` call from `~/wt27/<ID>` or your
+  `.t3/worktrees/ios27-redfin/...` worktree**
+  (both infer `PA_ACTOR` automatically from the registered session, and `pa27 mkimage` builds from the calling worktree),
+  or prefix it with `PA_ACTOR=<ID>/<you>`: agent shells do
   not keep `export` between tool calls. Without it actions, checkpoints and learnings are recorded as `local` and nobody can tell
   who did what; `pa27` warns on every such call that changes something. `pa27 start` registers a concurrent session and prints the
   learnings named in the task's `Learnings` row. Host-only tasks still start this way. Add `--model` and `--effort`
@@ -102,8 +124,9 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   Wi-Fi and what the task touched still work. Never wait for this: keep an eye on the klog while you work. A shorter
   look is fine when you will keep iterating on top of it; say so in the checkpoint,
   and (3) the owner's hands-on test passed where the task needs one. Close with `pa27 checkpoint <ID> "merged:
-  task/<ID> (SHA) ..." --state done`, run `pa27 end <ID>`, and remove the worktree (`git worktree remove
-  ~/wt27/<ID> && git branch -d task/<ID>`).
+  task/<ID> (SHA) ..." --state done`, run `pa27 end <ID>`, and clean up the worktree with `pa27 cleanup <ID>` (or
+  `git worktree remove ~/wt27/<ID> && git branch -d task/<ID>`). Checkpoints and personal phone state are committed in
+  `$PF27/lab` (not on `main`); queued learnings flush into `docs/learnings/` in one batched commit when the task merges.
 - **Visual checks** (task row `Visual check = yes`): with UBWC scanout on (the default) `pa27 shot` has iOS draw the
   screen again: fine for what an app or the UI shows, blind to display-side faults and to damage in the frame the
   panel really got. Display and GPU work: turn UBWC scanout off (`nami.display.ubwc_disp` 0 and
@@ -170,8 +193,11 @@ and `~/redfin-work/ipsw-27.3/` (keep all binaries, decompiled output, and caches
     the split DSC (`~/redfin27-work/dsc/dyld_shared_cache_arm64e`), and the `24C69` `MH_FILESET` kernelcache.
   - **Whole-binary sweep:** `zword sweep-export --store ~/redfin27-work/tools/zword-store --output ~/redfin27-work/re/<name>/<name>-sweep.tsv <path>`
     (col 3 is base64 C; unpack to `<name>-all.c` + `index.tsv`).
-  - **Split DSC stubs/xrefs:** `zword dyld-cache --store ~/redfin27-work/tools/zword-store --image <name> ~/redfin27-work/dsc/dyld_shared_cache_arm64e <callees|callers|resolve|strings|stubs|objc> ...`
-    resolves `auth_got_load` / `slide_info_v5` / `export_trie` cross-image stubs without an `.a2s` cache.
+  - **Split DSC stubs/xrefs:** `zword dyld-cache --store ~/redfin27-work/tools/zword-store --image <name> ~/redfin27-work/dsc/dyld_shared_cache_arm64e <callees|callers|resolve|pointers|strings|stubs|objc> [--function <addr-or-name> | --address <addr> | --query <q>]`
+    (syntax is `<CACHE> <ACTION>` followed by explicit `--function <addr-or-name>` for `callees`/`callers`,
+    `--address <addr>` for `resolve`/`pointers`/`symbols`, or `--query <q>` for `images`/`symbols`/`strings` — never a
+    positional address after `callees`/`callers`/`resolve`). Resolves `auth_got_load` / `slide_info_v5` / `export_trie`
+    cross-image stubs without an `.a2s` cache.
   - **Kernelcache tables & IOKit:** `zword kernel --store ~/redfin27-work/tools/zword-store --view <summary|kexts|syscalls|mach-traps|mig|classes|names|find|pointer|callers> [--query <q>] <kernelcache>`.
   - **Caveats to verify against disassembly:** `decompile` does not inline resolved stub names (`sub_...` — pair with
     `dyld-cache callees`/`resolve`), may miss `noreturn` functions like `___stack_chk_fail` and merge the next function

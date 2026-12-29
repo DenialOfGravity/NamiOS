@@ -96,15 +96,21 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
     `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s and embeds `KEXTS-MANIFEST.json`), boot `verified`,
     check `pa27 merge-check <ID>`, and run `python3 tools/layer-audit.py --check --kexts DIR --base main` (verifies
     source `hw` + `.kext` Mach-O `kpi`/prelink + zero `qcom -> periph` without needing a full monolithic `xnu-slot-0`
-    build). Dirty (`dirty: true`) kexts and mixed base+kext edits with an older base kernel are refused.
+    build). Dirty (`dirty: true`) kexts and mixed base+kext edits with an older base kernel are refused. On the
+    maintainer's machine, `pa27 kext-cycle <Kext> [--dirty] [--check CMD]` wraps the rebuild, sibling seed, repack and
+    RAM boot into one command.
+  - **Vertical-slice branching rule:** when changing a shared interface alongside driver/kext work, land the
+    `core/nami_*.h` interface contract on `main` first, then run short-lived (<1–2 h) parallel kext or device-pack
+    branches against it rather than long-lived monolithic branches.
 
 Enforced automatically: `tools/hooks/agent-check.py` runs `layer-audit.py --check --source-only`,
-`check-nami-abi.py --check`, and `build-device-kexts.py --device redfin --check-sync` on Stop whenever `xnu/src/` or
-`devices/*/kexts.toml` changes, and `tools/hooks/pre-merge-commit` runs the full `layer-audit.py --check` (`hw`,
-`call`, `kpi`, about 1 s against the newest full-driver `xnu` build), `check-nami-abi.py --check`, and
-`build-device-kexts.py --device redfin --check-sync` before any merge into `main`. Run them yourself after a kernel
-build to catch violations early. `layer-audit.py` fails only on uses not in `tools/layer-audit.allow`; if one has to
-stay, for example in a hot path, add its line with a "# why".
+`check-nami-abi.py --check`, and `build-device-kexts.py --all-devices --check-sync` whenever `xnu/src/`,
+`devices/*/kexts.toml`, or `kexts/**/kext.toml` changes — invoked both by `tools/hooks/pre-commit` on every non-merge
+commit (for Claude, Gemini, Antigravity, Codex, Pi) and by Claude Code's Stop hook. `tools/hooks/pre-merge-commit` runs
+the full `layer-audit.py --check` (`hw`, `call`, `kpi`, about 1 s against the newest full-driver `xnu` build),
+`check-nami-abi.py --check`, and `build-device-kexts.py --all-devices --check-sync` before any merge into `main`. Run
+them yourself after a kernel build to catch violations early. `layer-audit.py` fails only on uses not in
+`tools/layer-audit.allow`; if one has to stay, for example in a hot path, add its line with a "# why".
 
 **Old names that are still right — and how to retire them gradually** (owner, 2026-12-27; do not copy old names into
 new code, and do not launch unrelated repo-wide renames inside feature branches):

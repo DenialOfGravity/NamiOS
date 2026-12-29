@@ -33,7 +33,12 @@ FORBIDDEN_PATH_RE = re.compile(
     r'|^tasks/STR-\d+\.md$'
     r'|^docs/learnings/(?:accounts|apsd|codesign|fairplay|ipatool|store)\.md$'
     # AGT-04: Qualcomm firmware (MBN/MDT and split .bNN parts) and rmtfs/EFS images (IMEI, calibration)
-    r'|\.(?:mbn|mdt|b\d\d)$|(?:^|/)(?:modemst[12]|fsg|fsc|persist|efs\w*)\.img$',
+    r'|\.(?:mbn|mdt|b\d\d)$|(?:^|/)(?:modemst[12]|fsg|fsc|persist|efs\w*)\.img$'
+    # AGT-11: Apple IPSW/DMG/AEA payloads, shared caches, kernelcaches, and MobileGestalt dumps/caches
+    r'|\.(?:ipsw|dmg|aea)$'
+    r'|(?:^|/)dyld_shared_cache[^/]*$'
+    r'|(?:^|/)kernelcache[^/]*$'
+    r'|(?:^|/)[^/]*MobileGestalt(?:\.(?:plist|cache|bin|dat|dump)|Cache[^/]*)?$',
     re.I,
 )
 
@@ -55,6 +60,10 @@ TEXT_RULES = [
 ]
 
 SELF_PATH = 'tools/agent/secret-scan.py'
+_PRINTABLE_RE = re.compile(rb'[\x20-\x7e]{8,}')
+_STREAM_THRESHOLD = 16 * 1024 * 1024
+_CHUNK_BYTES = 4 * 1024 * 1024
+_CHUNK_OVERLAP = 4096
 
 
 def _skip_content(norm):
@@ -65,17 +74,85 @@ def _skip_content(norm):
     return False
 
 
+def _match_line(line, prefix):
+    hits = []
+    for name, rx in TEXT_RULES:
+        m = rx.search(line)
+        if m:
+            val = m.group(0)
+            if len(val) > 48:
+                val = val[:45] + '...'
+            hits.append(f'{prefix}: [{name}] {val}')
+    return hits
+
+
 def scan_text(text, label='<text>'):
     """Return a list of human-readable finding strings for any secret/PII hit in text."""
     hits = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        for name, rx in TEXT_RULES:
-            m = rx.search(line)
-            if m:
-                val = m.group(0)
-                if len(val) > 48:
-                    val = val[:45] + '...'
-                hits.append(f'{label}:{lineno}: [{name}] {val}')
+        hits.extend(_match_line(line, f'{label}:{lineno}'))
+    return hits
+
+
+def scan_bytes(raw, label='<bytes>', base_offset=0):
+    """Scan raw bytes (text or binary with NULs) without truncating."""
+    if b'\x00' not in raw:
+        return scan_text(raw.decode('utf-8', errors='replace'), label=label)
+    hits = []
+    for m in _PRINTABLE_RE.finditer(raw):
+        run = m.group(0).decode('ascii', errors='replace')
+        hits.extend(_match_line(run, f'{label}:0x{base_offset + m.start():x}'))
+    return hits
+
+
+def scan_file(full, label):
+    """Scan a file on disk without silent size truncation, streaming very large files."""
+    try:
+        size = os.path.getsize(full)
+    except OSError:
+        return []
+    if size <= _STREAM_THRESHOLD:
+        try:
+            with open(full, 'rb') as fh:
+                raw = fh.read()
+        except OSError:
+            return []
+        return scan_bytes(raw, label=label)
+
+    # Stream large files (>16 MiB) in bounded memory so nothing is truncated.
+    hits = []
+    seen = set()
+    try:
+        with open(full, 'rb') as fh:
+            head = fh.read(8192)
+            fh.seek(0)
+            if b'\x00' not in head:
+                for lineno, raw_line in enumerate(fh, 1):
+                    if b'\x00' in raw_line:
+                        for h in scan_bytes(raw_line, label=f'{label}:{lineno}'):
+                            if h not in seen:
+                                seen.add(h)
+                                hits.append(h)
+                    else:
+                        line = raw_line.decode('utf-8', errors='replace').rstrip('\r\n')
+                        hits.extend(_match_line(line, f'{label}:{lineno}'))
+            else:
+                offset = 0
+                carry = b''
+                while True:
+                    chunk = fh.read(_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    buf = carry + chunk
+                    buf_base = offset - len(carry)
+                    for h in scan_bytes(buf, label=label, base_offset=buf_base):
+                        if h not in seen:
+                            seen.add(h)
+                            hits.append(h)
+                    offset += len(chunk)
+                    carry = buf[-_CHUNK_OVERLAP:] if len(buf) > _CHUNK_OVERLAP else buf
+    except OSError:
+        return []
     return hits
 
 
@@ -90,27 +167,42 @@ def scan_paths(paths, root=ROOT):
         full = rel if os.path.isabs(rel) else os.path.join(root, rel)
         if not os.path.isfile(full):
             continue
-        try:
-            raw = open(full, 'rb').read(2_000_000)
-        except OSError:
-            continue
-        if b'\x00' in raw[:8192]:
-            continue
-        hits.extend(scan_text(raw.decode('utf-8', errors='replace'), label=norm))
+        hits.extend(scan_file(full, label=norm))
     return hits
 
 
-def scan_range(rev_range):
+def scan_staged(root=ROOT):
+    """Scan staged git index blobs via `git show :path` rather than working-tree files."""
+    hits = []
+    raw_names = subprocess.check_output(
+        ['git', '-C', root, 'diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR']
+    )
+    staged = [p.decode('utf-8', errors='surrogateescape') for p in raw_names.split(b'\x00') if p]
+    for rel in staged:
+        norm = rel.replace('\\', '/').lstrip('./')
+        if FORBIDDEN_PATH_RE.search(norm):
+            hits.append(f'{norm}: [forbidden-file] matches secret/private/store path pattern')
+        if _skip_content(norm):
+            continue
+        res = subprocess.run(['git', '-C', root, 'show', f':{norm}'], capture_output=True)
+        if res.returncode != 0:
+            # Skip gitlinks/submodules (mode 160000); anything else cannot be read as a blob.
+            continue
+        hits.extend(scan_bytes(res.stdout, label=norm))
+    return hits
+
+
+def scan_range(rev_range, root=ROOT):
     hits = []
     # 1. Check every path touched in the range
-    touched = git_lines('log', '--format=', '--name-only', rev_range)
+    touched = git_lines('log', '--format=', '--name-only', rev_range, root=root)
     for rel in sorted(set(p for p in touched if p.strip())):
         norm = rel.replace('\\', '/').lstrip('./')
         if FORBIDDEN_PATH_RE.search(norm):
             hits.append(f'{norm}: [forbidden-file] touched in {rev_range}')
 
     # 2. Scan all added lines across commits in the range
-    cmd = ['git', '-C', ROOT, 'log', '-p', '--no-color', '--format=<<<C %h>>>', rev_range]
+    cmd = ['git', '-C', root, 'log', '-p', '--no-color', '--format=<<<C %h>>>', rev_range]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')
     cur_c = ''
     cur_f = ''
@@ -126,38 +218,32 @@ def scan_range(rev_range):
         if skip_f or not line.startswith('+') or line.startswith('+++'):
             continue
         content = line[1:].rstrip('\n')
-        for name, rx in TEXT_RULES:
-            m = rx.search(content)
-            if m:
-                val = m.group(0)
-                if len(val) > 48:
-                    val = val[:45] + '...'
-                hits.append(f'{cur_c}:{cur_f}: [{name}] {val}')
+        hits.extend(_match_line(content, f'{cur_c}:{cur_f}'))
     proc.wait()
     return hits
 
 
-def git_lines(*args):
-    return subprocess.check_output(['git', '-C', ROOT, *args], text=True).splitlines()
+def git_lines(*args, root=ROOT):
+    return subprocess.check_output(['git', '-C', root, *args], text=True).splitlines()
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--staged', action='store_true', help='scan staged git files only')
     ap.add_argument('--range', dest='rev_range', help='scan commits in git revision range (e.g. origin/main..main)')
+    ap.add_argument('--root', default=ROOT, help='git repository root (default: this repo)')
     ap.add_argument('files', nargs='*', help='specific files to scan')
     a = ap.parse_args(argv)
 
     if a.rev_range:
-        hits = scan_range(a.rev_range)
+        hits = scan_range(a.rev_range, root=a.root)
     elif a.files:
         hits = scan_paths(a.files, root=os.getcwd())
     elif a.staged:
-        staged = git_lines('diff', '--cached', '--name-only', '--diff-filter=ACMR')
-        hits = scan_paths(staged)
+        hits = scan_staged(root=a.root)
     else:
-        all_tracked = git_lines('ls-files')
-        hits = scan_paths(all_tracked)
+        all_tracked = git_lines('ls-files', root=a.root)
+        hits = scan_paths(all_tracked, root=a.root)
 
     for h in hits:
         print(h)

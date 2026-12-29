@@ -112,8 +112,8 @@ def plan(paths, everything=False):
             steps.append(('layer-audit --source-only', [PY, '-I', 'tools/layer-audit.py', '--check', '--source-only']))
         if os.path.isfile('tools/check-nami-abi.py'):
             steps.append(('check-nami-abi', [PY, '-I', 'tools/check-nami-abi.py', '--check']))
-    if has(r'^xnu/src/|^devices/[^/]+/kexts\.toml$') and os.path.isfile('tools/build-device-kexts.py'):
-        steps.append(('kexts --check-sync', [PY, '-I', 'tools/build-device-kexts.py', '--device', 'redfin', '--check-sync']))
+    if has(r'^xnu/src/|^devices/[^/]+/kexts\.toml$|^kexts/.*kext\.toml$') and os.path.isfile('tools/build-device-kexts.py'):
+        steps.append(('kexts --check-sync', [PY, '-I', 'tools/build-device-kexts.py', '--all-devices', '--check-sync']))
     if (paths or everything) and os.path.isfile('tools/validate-repo.py'):
         steps.append(('validate-repo', [PY, '-I', 'tools/validate-repo.py']))
     return steps
@@ -272,6 +272,17 @@ def self_test():
         ok, rep, skipped = check_root(t)
         if not skipped:
             bad.append('unchanged tree was not skipped: ' + rep)
+        # Verify kexts/**/kext.toml triggers --all-devices --check-sync
+        open(f'{t}/tools/build-device-kexts.py', 'w').write('# stub\n')
+        cwd0 = os.getcwd()
+        os.chdir(t)
+        try:
+            ksteps = dict(plan(['kexts/qcom/foo/kext.toml']))
+        finally:
+            os.chdir(cwd0)
+        if ksteps.get('kexts --check-sync') != [PY, '-I', 'tools/build-device-kexts.py', '--all-devices', '--check-sync']:
+            bad.append(f'kext.toml plan mismatch: {ksteps}')
+        os.remove(f'{t}/tools/build-device-kexts.py')
         sid = f'selftest-{os.getpid()}'
         hook_record({'session_id': sid, 'tool_input': {'file_path': f'{t}/tools/agent/x.py'}})
         open(f'{t}/tools/agent/x.py', 'w').write('def (:\n')

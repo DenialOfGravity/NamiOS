@@ -99,7 +99,20 @@ def find_kernel_in_dir(kdir: str) -> str | None:
     return None
 
 
-def find_nodrivers_kernel_dir(pf_dir: str = PF, explicit: str | None = None) -> tuple[str, str]:
+def _peek_kernel_candidate(kdir: str) -> tuple[float, str] | None:
+    """Return `(mtime, path)` of kernel binary or .gz inside `kdir` without decompressing."""
+    for cand in ('kernel.development.nami', 'kernel.release.nami',
+                 'kernel.development.sweet', 'kernel.release.sweet'):
+        p = os.path.join(kdir, cand)
+        if os.path.isfile(p):
+            return os.path.getmtime(p), p
+        gz = p + '.gz'
+        if os.path.isfile(gz):
+            return os.path.getmtime(gz), gz
+    return None
+
+
+def find_nodrivers_kernel_dir(pf_dir: str = PF, explicit: str | None = None, repo: str | None = None) -> tuple[str, str]:
     """Return `(kernel_dir, kernel_binary_path)` for the newest valid NAMI_NO_DRIVERS=1 build."""
     if explicit:
         p = os.path.expanduser(explicit)
@@ -115,19 +128,36 @@ def find_nodrivers_kernel_dir(pf_dir: str = PF, explicit: str | None = None) -> 
                 return p, kb
         raise FileNotFoundError(f'kernel not found at {explicit}')
 
-    cands: list[tuple[float, str, str]] = []
+    head_sha = ''
+    if repo:
+        head_sha = subprocess.run(
+            ['git', '-C', repo, 'rev-parse', 'HEAD'], capture_output=True, text=True
+        ).stdout.strip()
+
+    cands: list[tuple[int, float, str]] = []
     for d in glob.glob(os.path.join(pf_dir, 'builds', 'xnu', '*-nodrivers')):
         if not os.path.isdir(d) or os.path.exists(os.path.join(d, 'DO-NOT-BOOT.txt')):
             continue
         if not os.path.exists(os.path.join(d, 'COMPILER.txt')):
             continue
-        kb = find_kernel_in_dir(d)
-        if kb:
-            cands.append((os.path.getmtime(kb), d, kb))
+        peek = _peek_kernel_candidate(d)
+        if not peek:
+            continue
+        mtime, _ = peek
+        # Prefer BUILD.txt mtime (updated when build completes) and exact HEAD SHA match
+        btxt = os.path.join(d, 'BUILD.txt')
+        score = 0
+        if os.path.isfile(btxt):
+            mtime = max(mtime, os.path.getmtime(btxt))
+            if head_sha and head_sha[:10] in open(btxt, errors='replace').read():
+                score = 1
+        cands.append((score, mtime, d))
     if cands:
         cands.sort(reverse=True)
-        _, d, kb = cands[0]
-        return d, kb
+        _, _, d = cands[0]
+        kb = find_kernel_in_dir(d)
+        if kb:
+            return d, kb
     raise FileNotFoundError(
         f'no finished NAMI_NO_DRIVERS=1 kernel dir found under {pf_dir}/builds/xnu/*-nodrivers; '
         'build one with `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu main`'
@@ -245,7 +275,7 @@ def cmd_cycle(a: argparse.Namespace) -> int:
     ).stdout.strip() or 'local'
     safe_branch = re.sub(r'[/ ]+', '_', branch)
 
-    kdir, kbin = find_nodrivers_kernel_dir(PF, a.kernel)
+    kdir, kbin = find_nodrivers_kernel_dir(PF, a.kernel, repo=repo)
     kuuid = read_macho_uuid(kbin)
     out_dir = os.path.expanduser(a.out) if a.out else os.path.join(PF, 'builds', 'kexts', safe_branch)
 

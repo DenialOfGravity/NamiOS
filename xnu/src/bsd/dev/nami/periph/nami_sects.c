@@ -49,8 +49,7 @@
 #include "nami_kpi.h"
 
 extern kern_return_t thread_terminate(thread_t);
-extern void sweet_hid_touch(int finger, int down, int x, int y);
-extern void sweet_hid_touch_at(int finger, int down, int x, int y, uint64_t stamp);
+extern void nami_hid_touch_phys(int finger, int down, int x, int y, uint64_t stamp);
 void sweet_sects_init(void);
 
 #define ST_MAX          10u             /* MAX_SUPPORT_TOUCH_COUNT */
@@ -493,9 +492,9 @@ st_emit(unsigned id, int down, int x, int y)
 		st_put(sts.lat, &sts.n_lat, st_us(mach_absolute_time() - std_.t));
 	}
 	if (st_x & STX_IRQ_STAMP) {
-		sweet_hid_touch_at((int)id, down, x, y, std_.t);
+		nami_hid_touch_phys((int)id, down, x, y, std_.t);
 	} else {
-		sweet_hid_touch((int)id, down, x, y);
+		nami_hid_touch_phys((int)id, down, x, y, 0);
 	}
 }
 
@@ -569,7 +568,7 @@ st_release_all(void)
 	st_flush();
 	for (unsigned id = 0; id < ST_MAX; ++id) {
 		if (st.active & (1u << id)) {
-			sweet_hid_touch((int)id, 0, st.x[id], st.y[id]);
+			nami_hid_touch_phys((int)id, 0, st.x[id], st.y[id], 0);
 		}
 	}
 	st.active = 0;

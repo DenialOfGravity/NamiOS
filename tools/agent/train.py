@@ -303,11 +303,14 @@ def publish_train_ref(repo: str, work_dir: str, train_name: str, head_sha: str) 
 
 
 def default_base_image(repo: str) -> str:
-    """Pick the newest valid base image from `git:main:state/redfin.toml` (`[flashed].image` vs `[boot].image`,
-    preferring `[flashed]` on tie so newer flashed shims/cmdlines are never shadowed by a stale `[boot]` entry),
-    then `state/booted.json`, else `pa flashed --name`."""
+    """Pick the newest valid base image from `$PF27/lab/state/redfin.toml` (fallback: `git:main:state/redfin.toml`,
+    then `state/booted.json`, else `pa27 flashed --name`)."""
     try:
-        raw = subprocess.run(['git', '-C', repo, 'show', 'main:state/redfin.toml'], capture_output=True, check=True).stdout
+        lab_m = os.path.join(PF, 'lab', 'state', 'redfin.toml')
+        if os.path.isfile(lab_m):
+            raw = open(lab_m, 'rb').read()
+        else:
+            raw = subprocess.run(['git', '-C', repo, 'show', 'main:state/redfin.toml'], capture_output=True, check=True).stdout
         m = tomllib.loads(raw.decode())
         cands: list[tuple[float, int, str]] = []
         for prio, sec in ((1, 'flashed'), (0, 'boot')):
@@ -321,7 +324,7 @@ def default_base_image(repo: str) -> str:
             cands.sort(reverse=True)
             return cands[0][2]
     except Exception as e:
-        print(f'train.py: warning: failed to read main:state/redfin.toml ({e}); trying state/booted.json', file=sys.stderr)
+        print(f'train.py: warning: failed to read manifest ({e}); trying state/booted.json', file=sys.stderr)
     try:
         with open(os.path.join(PF, 'state', 'booted.json')) as f:
             bimg = str(json.load(f).get('image') or '').strip()

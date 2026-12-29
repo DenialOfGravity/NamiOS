@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""testrunner.py: Phase 3 declarative multi-agent build + overlay/train + partitioned test runner (`pa test`).
+"""testrunner.py: Phase 3 declarative multi-agent build + overlay/train + partitioned test runner (`pa27 test`).
 
 CLI:
-  pa test submit --task TASK [--ref REF] [--camera-ref REF]
-                 --layer userland|hmetal|hmetal-mesa|metal2|shim|xnu|none
-                 [--manifest FILE] [--subsystems a,b]
-                 [--class shared|daemon:NAME|screen|perf]
-                 [--isolated] [--allow-dirty-perf] [--skip-build]
-                 [--oslog proc1,proc2] [--klog-grep RE] [--shot-after]
-                 [--timeout 120] [--wait] -- CMD...
-  pa test status JOB_ID [--json]
-  pa test wait JOB_ID [SECS]
-  pa test result JOB_ID [--json]
-  pa test list [--active] [--limit 20] [--json]
-  pa test cancel JOB_ID
+  pa27 test submit --task TASK [--ref REF] [--camera-ref REF]
+                   --layer userland|metal|hmetal|hmetal-mesa|shim|xnu|none
+                   [--manifest FILE] [--subsystems a,b]
+                   [--class shared|daemon:NAME|screen|perf]
+                   [--isolated] [--allow-dirty-perf] [--skip-build]
+                   [--oslog proc1,proc2] [--klog-grep RE] [--shot-after]
+                   [--timeout 120] [--wait] -- CMD...
+  pa27 test status JOB_ID [--json]
+  pa27 test wait JOB_ID [SECS]
+  pa27 test result JOB_ID [--json]
+  pa27 test list [--active] [--limit 20] [--json]
+  pa27 test cancel JOB_ID
 """
 from __future__ import annotations
 
@@ -288,7 +288,7 @@ def run_worker(job_id: str) -> int:
                            env={**os.environ, 'PF': PF, 'REPO': REPO, 'PHONE_AGENT_INSIDE': '1'}, capture_output=True)
             suspended_overlays = True
 
-        if spec.get('manifest') or layer in ('userland', 'hmetal', 'hmetal-mesa', 'metal2'):
+        if spec.get('manifest') or layer in ('userland', 'metal', 'hmetal', 'hmetal-mesa'):
             mspec = spec.get('manifest') or os.path.expanduser(f'~/wt27/{task}/state/redfin.toml')
             if os.path.isfile(mspec) or mspec.startswith('git:'):
                 update_status(job_id, 'mounting', f'overlay add {task}')
@@ -384,7 +384,7 @@ def run_worker(job_id: str) -> int:
             except subprocess.TimeoutExpired:
                 exit_code = 124
                 with open(check_out_path, 'a') as cf:
-                    cf.write(f"\n[pa test: command timed out after {spec['timeout_s']}s]\n")
+                    cf.write(f"\n[pa27 test: command timed out after {spec['timeout_s']}s]\n")
 
             for proc, sp, _ in oslog_subprocs:
                 sp.terminate()
@@ -516,7 +516,7 @@ def cmd_submit(a) -> int:
     if cmd_parts and cmd_parts[0] == '--':
         cmd_parts = cmd_parts[1:]
     if not cmd_parts:
-        print('pa test submit: missing check command after --', file=sys.stderr)
+        print('pa27 test submit: missing check command after --', file=sys.stderr)
         return 2
     check_cmd = cmd_parts[0] if len(cmd_parts) == 1 else ' '.join(shlex.quote(x) for x in cmd_parts)
 
@@ -576,7 +576,7 @@ def cmd_submit(a) -> int:
         stdout=wlog, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
     )
     update_status(job_id, 'queued', pid=p.pid)
-    print(f"submitted job_id={job_id} pid={p.pid} (wait with: pa test wait {job_id})")
+    print(f"submitted job_id={job_id} pid={p.pid} (wait with: pa27 test wait {job_id})")
     return 0
 
 
@@ -683,14 +683,14 @@ def main(argv: list[str] | None = None) -> int:
     if len(argv) == 2 and argv[0] == '_worker':
         return run_worker(argv[1])
 
-    ap = argparse.ArgumentParser(prog='pa test', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog='pa27 test', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest='sub', required=True)
 
     ps = sp.add_parser('submit')
     ps.add_argument('--task', required=True)
     ps.add_argument('--ref', default='')
     ps.add_argument('--camera-ref', default='')
-    ps.add_argument('--layer', choices=['userland', 'hmetal', 'hmetal-mesa', 'metal2', 'shim', 'xnu', 'none'], default='none')
+    ps.add_argument('--layer', choices=['userland', 'metal', 'hmetal', 'hmetal-mesa', 'shim', 'xnu', 'none'], default='none')
     ps.add_argument('--manifest', default='')
     ps.add_argument('--subsystems', default='')
     ps.add_argument('--class', dest='cls', default='shared')

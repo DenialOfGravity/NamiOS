@@ -118,6 +118,7 @@ build mpstest mpstest.m -fobjc-arc -Wno-unguarded-availability-new -Wno-deprecat
 build esptest esptest.m -fobjc-arc -Wno-unguarded-availability-new -framework Foundation -framework Metal
 build scaletest scaletest.m -fobjc-arc -Wno-unguarded-availability-new -framework Foundation -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework Metal -framework VideoToolbox
 build scap scap.m -framework Foundation -framework IOSurface -framework QuartzCore
+build namiviewd namiviewd.m -fobjc-arc -framework Foundation -framework CoreGraphics -framework IOSurface -framework ImageIO -framework QuartzCore
 build scapburst scapburst.m -fobjc-arc -framework Foundation -framework IOSurface -framework QuartzCore
 build imgdump imgdump.c -lobjc
 build dylibtest dylibtest.m -framework Foundation -lobjc

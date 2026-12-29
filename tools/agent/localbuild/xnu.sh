@@ -8,8 +8,13 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 R=$1 OUT=$2
-X=${XNU_SLOT_DIR:-$WORK/xnu}
-[ "${NAMI_NO_DRIVERS:-0}" = 1 ] && X=$WORK/xnu-nodrivers
+if [ -n "${XNU_SLOT_DIR:-}" ]; then
+	X=$XNU_SLOT_DIR
+elif [ "${NAMI_NO_DRIVERS:-0}" = 1 ]; then
+	X=$WORK/xnu-nodrivers
+else
+	X=$WORK/xnu
+fi
 SDK=${XNU_SDK_DIR:-$WORK/xnu-sdk}
 DST=$X/dst
 FR=$SDK

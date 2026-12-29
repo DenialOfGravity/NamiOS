@@ -65,6 +65,9 @@ They reach the phone through `pa27` or the command server.
 | [`tools/agent/usb-wedge-repro.sh`](../tools/agent/usb-wedge-repro.sh) | USB-01 reproducer for the USB-Ethernet bulk-IN wedge: N pulls of a SIZE MB random file over USB (pa27 get, ssh cat). |
 | [`tools/agent/nfc-on.sh`](../tools/agent/nfc-on.sh) | Switch the NFC persona on (test settings, reset at reboot) and restart nfcd. |
 | [`tools/agent/install-modem-rfc.sh`](../tools/agent/install-modem-rfc.sh) | Put the modem's per-board RF card (RFC) modules on the phone, so that the TFTP server in wland (phone/wifi/tftp.c) can serve them. |
+| [`tools/agent/selftest.py`](../tools/agent/selftest.py) | Host wrapper for on-device closed-loop `namiselftest` (`pa27 selftest`). |
+| [`tools/agent/ui_recover.py`](../tools/agent/ui_recover.py) | Host UI state inspection, owner-activity guard, and safe UI recovery (AGT-16). |
+| [`tools/agent/namiview.py`](../tools/agent/namiview.py) | On-demand, zero-idle-cost interactive localhost web console for NamiOS (AGT-16). |
 | [`tools/agent/sweetmon/collector.py`](../tools/agent/sweetmon/collector.py) | sweetmon collector (PC/WSL side): keeps one connection to the phone's sweetmon daemon |
 | [`tools/agent/sweetmon/fakephone.py`](../tools/agent/sweetmon/fakephone.py) | A fake sweetmon daemon (the phone side of docs/redfin/sweetmon.md) for testing the collector and the dashboard without the phone. |
 | [`tools/agent/sweetmon/e2e-test.sh`](../tools/agent/sweetmon/e2e-test.sh) | collector.py against fakephone.py on loopback (usb=127.0.0.2, wifi=127.0.0.3), every API endpoint with curl, trace round trips compared with cmp. |
@@ -141,7 +144,7 @@ Built by `phone/tools/build.sh`.
 | [`phone/tools/pvm.c`](../phone/tools/pvm.c) | A vmmap -summary of sorts (redfin ws-cam-leak). |
 | [`phone/tools/qmilisten.c`](../phone/tools/qmilisten.c) | Offer one QMI service to the modem for a while and print what the modem asks of it. |
 | [`phone/tools/scaleshift.c`](../phone/tools/scaleshift.c) | Where the scaler (IOSurfaceAccelerator) puts a picture, in source pixels, against a centre-aligned scale. |
-| [`phone/tools/sctl.c`](../phone/tools/sctl.c) | Read or write one sysctl (toybox has no sysctl; Apple's is not on the image). |
+| [`phone/tools/sctl.c`](../phone/tools/sctl.c) | / sysctl: read or write one or more sysctls (toybox has no sysctl; Apple's is not on the image). |
 | [`phone/tools/simpin.c`](../phone/tools/simpin.c) | SIM PIN client for wland's PIN socket (cell.c, pin=1), for unattended test cycles. |
 | [`phone/tools/surfinuse.c`](../phone/tools/surfinuse.c) | IOSurfaceIsInUse probe for xnu 1258 (nami.display.surf\_inuse). |
 | [`phone/tools/sweetmon.c`](../phone/tools/sweetmon.c) | Low-overhead monitor daemon for the redfin port (design and wire protocol: docs/redfin/sweetmon.md). |
@@ -158,6 +161,8 @@ Built by `phone/tools/build.sh`.
 | [`phone/tools/lsreg.m`](../phone/tools/lsreg.m) | LaunchServices registration on the phone (no uicache on iOS). |
 | [`phone/tools/mic_test.m`](../phone/tools/mic_test.m) | Records the default input through iOS (AudioQueue, 48 kHz mono S16) and says what it heard. |
 | [`phone/tools/mpstest.m`](../phone/tools/mpstest.m) | MetalPerformanceShaders' network kernels, one at a time, against the same arithmetic on the CPU, on one plug-in bundle loaded into this process alone. |
+| [`phone/tools/namiselftest.m`](../phone/tools/namiselftest.m) | On-device closed-loop automated hardware & iOS subsystem self-test suite. |
+| [`phone/tools/namiviewd.m`](../phone/tools/namiviewd.m) | On-demand, zero-idle-cost screen capture helper for NamiView (AGT-16). |
 | [`phone/tools/nettest.m`](../phone/tools/nettest.m) | Is there internet, layer by layer: DNS (getaddrinfo, via mDNSResponder), TCP to port 80, then an HTTPS GET through NSURLSession (CFNetwork + TLS, what apps use). |
 | [`phone/tools/openapp.m`](../phone/tools/openapp.m) | Launch an app by bundle id through FrontBoard (no icon tap needed). |
 | [`phone/tools/oslog.m`](../phone/tools/oslog.m) | Stream the unified log (there is no `log` on iOS), like `log stream`. |
@@ -233,6 +238,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/unpack_bootv2.py`](../tools/unpack_bootv2.py) | Unpack an Android boot image header v0-v2 into kernel/ramdisk/second/dtb + header.txt. |
 | [`tools/qemu-smoke.py`](../tools/qemu-smoke.py) | SYS-24: Repeatable host-only QEMU virt smoke test for driverless NamiOS (NAMI\_NO\_DRIVERS=1). |
 | [`tools/agent/mkimage.py`](../tools/agent/mkimage.py) | A bootable redfin image, made locally (WSL) by repacking BASE (default r47a) with another kernel (u-lab; the phone agent's `mkimage` action runs this). |
+| [`tools/agent/kext_cycle.py`](../tools/agent/kext_cycle.py) | Kext-native single-kext rebuild, sibling auto-seed, repack, RAM-boot, and worktree cleanup. |
 
 ## Build the iOS root
 
@@ -262,6 +268,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/layer-audit.py`](../tools/layer-audit.py) | Keep the NamiOS kernel layers separable (AGENTS.md "Keep layers separable"; task SYS-12). |
 | [`tools/nami_links.py`](../tools/nami_links.py) | Rules for the links between driver kexts (SYS-62), used by layer-audit.py and build-device-kexts.py. |
 | [`tools/check-nami-abi.py`](../tools/check-nami-abi.py) | Static ABI versioning coverage audit for NamiOS driver registration interfaces (SYS-23). |
+| [`tools/check-kext-ifaces.py`](../tools/check-kext-ifaces.py) | Compare `nami.debug.ifaces` from a booted phone against what each kext declares in `kext.toml` (SYS-61 step 5). |
 | [`tools/xnu-diff-audit.py`](../tools/xnu-diff-audit.py) | Audit XNU kernel diff hygiene and rebaseability against stock Apple XNU. |
 | [`tools/docs-gen.py`](../tools/docs-gen.py) | Make a device's status page out of its device.conf (the HakiOS vayu port's convention), so the status is said in one place. |
 | [`tools/agent/secret-scan.py`](../tools/agent/secret-scan.py) | Scan repo text, staged changes, or a commit range for accidental PII, secrets, and private files. |
@@ -279,14 +286,15 @@ Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors
 | [`tools/agent/ctx.py`](../tools/agent/ctx.py) | Read the ios27-redfin code in small, exact pieces (the code-side twin of `pa27 digest`). |
 | [`tools/agent/palock.py`](../tools/agent/palock.py) | Deadlock-free resource-scoped POSIX locks, crash-safe barriers, and short TTL leases for WSL `pa`. |
 | [`tools/agent/phonelog.py`](../tools/agent/phonelog.py) | What was done to the phone, by whom, and which kernel is really running. |
-| [`tools/agent/state.py`](../tools/agent/state.py) | The redfin phone's desired state (state/redfin.toml, in git) against what is on the phone. |
-| [`tools/agent/record-check.py`](../tools/agent/record-check.py) | Does state/redfin.toml still say what finished tasks left on the phone? |
-| [`tools/agent/track.py`](../tools/agent/track.py) | Task checkpoints and learnings, committed straight to main so every session sees them at once. |
+| [`tools/agent/state.py`](../tools/agent/state.py) | The redfin phone's desired state ($PF27/lab/state/redfin.toml, with repo fallback) against the phone. |
+| [`tools/agent/record-check.py`](../tools/agent/record-check.py) | Does $PF27/lab/state/redfin.toml still say what finished tasks left on the phone? |
+| [`tools/agent/track.py`](../tools/agent/track.py) | Task checkpoints and learnings stored in $PF27/lab with batched learnings flush into the code repo. |
 | [`tools/agent/train.py`](../tools/agent/train.py) | Phase 3 ephemeral multi-patch kernel train packer, coalescer, ctx ref publisher, and bounded auto-bisect. |
-| [`tools/agent/testrunner.py`](../tools/agent/testrunner.py) | Phase 3 declarative multi-agent build + overlay/train + partitioned test runner (`pa test`). |
+| [`tools/agent/testrunner.py`](../tools/agent/testrunner.py) | Phase 3 declarative multi-agent build + overlay/train + partitioned test runner (`pa27 test`). |
 | [`tools/agent/pa-cap.py`](../tools/agent/pa-cap.py) | Pa's output cap. Everything goes to FILE; stdout gets at most MAX lines (head + tail, lines cut to 300 chars) and the path when anything was cut. |
 | [`tools/agent/pa-tidy.py`](../tools/agent/pa-tidy.py) | Find what can be archived in the project folder and WSL, and (only with --apply) move it to an attic. |
 | [`tools/agent/pf-env.sh`](../tools/agent/pf-env.sh) | Source optional local workspace config (~/.config/ios27-redfin/env) without overriding explicit PF27/IOS27\_PF. |
 | [`tools/agent/pf_env.py`](../tools/agent/pf_env.py) | Load local workspace settings (PF, WIFI\_HOST) from env or ~/.config/ios27-redfin/env. |
 | [`tools/agent/mirror-ios16-learnings.py`](../tools/agent/mirror-ios16-learnings.py) | Copy ios-redfin's (iOS 16.7) docs/learnings into docs/learnings/ios16/ of this checkout. |
 | [`tools/agent/gemini-watch.py`](../tools/agent/gemini-watch.py) | Block until the owner's Gemini browser tab needs attention, then print why (one JSON line) and exit 0. |
+| [`tools/agent/labstore.py`](../tools/agent/labstore.py) | Local $PF27/lab git store for maintainer tasks, phone manifest, and queued learnings. |

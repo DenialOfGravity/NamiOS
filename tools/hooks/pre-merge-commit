@@ -66,8 +66,14 @@ if [ $rc = 0 ] && git diff --cached --name-only | grep -q '^xnu/src/' && [ -f "$
 			fi
 		done
 	fi
-	if [ -n "$_kdir" ] && python3 -I "$REPO_ROOT/tools/layer-audit.py" --is-kext-only --staged >/dev/null 2>&1; then
-		if ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check --kexts "$_kdir" --staged >&2; then
+	if [ -n "$_kdir" ]; then
+		if python3 -I "$REPO_ROOT/tools/layer-audit.py" --is-kext-only --staged >/dev/null 2>&1; then
+			if ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check --kexts "$_kdir" --staged >&2; then
+				rc=1
+			fi
+		elif python3 -I "$REPO_ROOT/tools/layer-audit.py" --check --kexts "$_kdir" --staged >&2; then
+			: # fresh NAMI_NO_DRIVERS=1 base kernel + kext pack audited without requiring a 2nd monolithic XNU build
+		elif ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check >&2; then
 			rc=1
 		fi
 	elif ! python3 -I "$REPO_ROOT/tools/layer-audit.py" --check >&2; then

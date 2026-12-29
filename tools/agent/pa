@@ -56,7 +56,23 @@
 #   pa27 names NAME...|--check [FILE...]|--rewrite FILE...   old names <-> NamiOS names (AGENTS.md "NamiOS names")
 #   pa27 kexts [--check-sync] [--all-devices] [--device redfin] [--only KEXT] [--out DIR] [--kernel PATH]
 #                             build & prelink-verify drop-in .kext packs from kexts/ + devices/<dev>/kexts.toml
-#                             (use with MKIMAGE_KEXTS=DIR pa27 mkimage ... for NAMI_NO_DRIVERS=1 drop-in kext images)
+#                             (auto-seeds unmodified siblings on --only into fresh branch output dirs)
+#   pa27 kext-cycle [KEXT...] [--name r27-...] [--base BASE] [--kernel KDIR] [--dirty] [--no-reboot] [--force] [--check CMD]
+#                             one-command kext rebuild, sibling seed, worktree-safe mkimage, RAM-boot & verify
+#   pa27 boot NAME [--reboot] [--force]
+#                             RAM-boot NAME from fastboot (--reboot auto-runs to-fastboot with owner-idle guard)
+#   pa27 cleanup ID [--force] [--dry-run]
+#                             safely remove task worktree (~/wt27 or .t3/worktrees), merged branch & kext build dir
+#   pa27 selftest [--quick|--full] [--json] [SUBSYSTEM...]
+#                             closed-loop on-device self-test (audio loopback, IMU haptics, camera, video, GPU, kexts)
+#   pa27 ui-state [--json] | pa27 owner-idle [--min-secs 30] | pa27 owner-hold [on|off|status] [--reason TEXT]
+#                             inspect live UI / physical-input timestamps and guard against interrupting the owner
+#   pa27 ui-recover [--min-secs 30] [--force] [--json]
+#                             deterministic recovery to settled SpringBoard Home (refuses owner-active / passcode pad)
+#   pa27 view [--port 8790] [--fps 5] [--once-shot OUT.jpg]
+#                             on-demand interactive localhost web console (namiview; 0% idle cost, perf.lock-safe)
+#   pa27 lab bootstrap|status|flush-learnings
+#                             manage the local $PF27/lab git telemetry store (checkpoints, state, queued learnings)
 #   pa27 learnings --task ID    the topics in ID's Learnings row with their newest entries (pa27 start prints it too)
 #                             The holder's lease ends after 20 min without its pa27 calls (PA_ACTOR=TASK/agent renews it):
 #                             then anyone may pa27 start; pa27 log + pa27 snap show what the dead session left.
@@ -177,14 +193,31 @@
 #                             ~/attic/<date> with INDEX.tsv. Report in logs/tidy/. Keep list: tools/agent/tidy-keep.txt
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/pf-env.sh"
-# AGT-04: agent shells (Claude Code Bash, Codex, MCP run_shell) do not keep `export` between tool calls, so PA_ACTOR
-# set once after pa27 start is lost. Inside ~/wt27/<ID>, take the actor from the session pa27 start registered for
-# <ID> ($PF/state/sessions.json = phonelog.py SESSIONS). An explicit PA_ACTOR always wins.
-if [ -z "${PA_ACTOR:-}" ] && [[ $PWD =~ /wt27/([A-Za-z0-9_-]+)(/|$) ]]; then
-	_ag=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("agent",""))' \
-		"$PF/state/sessions.json" "${BASH_REMATCH[1]}" 2>/dev/null)
-	[ -n "$_ag" ] && export PA_ACTOR="${BASH_REMATCH[1]}/$_ag"
-	unset _ag
+# AGT-04 + Item 2: agent shells do not keep `export` between tool calls, so infer PA_ACTOR from the active
+# session in $PF/state/sessions.json across BOTH ~/wt27/<ID> and ~/.t3/worktrees/ios27-redfin/... worktrees.
+if [ -z "${PA_ACTOR:-}" ]; then
+	_tid=
+	if [[ $PWD =~ /wt27/([A-Za-z0-9_-]+)(/|$) ]]; then
+		_tid=${BASH_REMATCH[1]}
+	elif [[ $PWD =~ /\.t3/worktrees/ios27-redfin/([^/]+)(/|$) ]]; then
+		_wt=${BASH_REMATCH[1]}
+		if [[ $_wt =~ ^(?:task-|t3-)?([A-Za-z]+-[0-9]+) ]]; then
+			_tid=${BASH_REMATCH[1]^^}
+		else
+			_br=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+			if [[ $_br =~ ^(?:task|t3)/([A-Za-z]+-[0-9]+) ]]; then
+				_tid=${BASH_REMATCH[1]^^}
+			fi
+		fi
+		unset _wt _br
+	fi
+	if [ -n "$_tid" ]; then
+		_ag=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("agent",""))' \
+			"$PF/state/sessions.json" "$_tid" 2>/dev/null)
+		[ -n "$_ag" ] && export PA_ACTOR="$_tid/$_ag"
+		unset _ag
+	fi
+	unset _tid
 fi
 T=${T:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)}	# tools/agent in the checkout
 PA_LIB=1 source "$T/phone-agent.sh" || { echo "pa: cannot load phone-agent.sh"; exit 2; }
@@ -217,7 +250,7 @@ pa_help() {
 # The Python tools behind these print their own.
 if [[ ${2:-} == -h || ${2:-} == --help ]]; then
 	case $1 in
-	start|end|note|log|holder|flashed|approve|lease|locks|overlay|train|test|tasks|names|newtask|checkpoint|merge-check|learn|learnings|state|tidy|handtrace) ;;
+	start|end|note|log|holder|flashed|approve|lease|locks|overlay|train|test|tasks|names|newtask|checkpoint|merge-check|learn|learnings|state|tidy|handtrace|kext-cycle|cleanup|selftest|ui-state|owner-idle|owner-hold|ui-recover|view|lab) ;;
 	*) pa_help "$1"; exit 0;;
 	esac
 fi
@@ -889,6 +922,9 @@ pa_shot() {	# [NAME] -> logs/shots/NAME-MMDD-HHMMSS.png + .thumb.jpg + .layers.t
 			pmem_read_raw "$host" "$a" "$n" "$f" || { sleep 0.3; pmem_read_raw "$host" "$a" "$n" "$f"; }
 		fi
 	done 3<<< "$(grep '^read ' <<< "$plan")" </dev/null
+	if grep -q '^read-iova ' <<< "$plan"; then
+		python3 "$L" smmu-fetch "$tmp/regs.txt" "$tmp" --ssh "$host" >/dev/null 2>&1 || true
+	fi
 	# a flip between the register read and the surface reads: check the staged pipes' SRC0 addresses
 	local pipes check_cmd= check_addrs=
 	pipes=$(awk '/^pipes / {$1=""; print}' <<< "$plan")
@@ -1245,7 +1281,7 @@ pa_run_scoped() {
 pa_dispatch() {
 # Dual-boot OS guard: refuse mutating on-device actions if the phone is currently booted into iOS 16 (Darwin < 25).
 case $act in
-	put|revert|keep|sh|fallback|wake|awake|sleep|tap|tap-ui|swipe|key|phone|phonew|putw|framecap|trace|session|fpsbench|handtrace|install-*)
+	put|revert|keep|sh|fallback|wake|awake|sleep|tap|tap-ui|swipe|key|phone|phonew|putw|framecap|trace|session|fpsbench|handtrace|selftest|ui-recover|install-*)
 		pa27_require_ios27 || return $?;;
 	disp|perf)
 		[ -n "${1:-}" ] && [ "$1" != status ] && { pa27_require_ios27 || return $?; };;
@@ -1261,16 +1297,16 @@ esac
 # AGT-02: an unset PA_ACTOR journals the action, checkpoint or learning as "local" (43 of 81 iOS 27 boots by 2026-12-16):
 # warn on every call that is not read-only. The owner in a terminal: export PA_ACTOR=owner to silence it.
 if [ -z "${PA_ACTOR:-}" ] && [ -z "${PA_ACTOR_DEFAULT:-}" ] && [ "${PA_INNER_LOCKED:-0}" != 1 ]; then
-	case $act in help|-h|--help|os|start|log|holder|locks|tasks|names|kexts|learnings|resume|session-stop) ;;
+	case $act in help|-h|--help|os|start|log|holder|locks|tasks|names|kexts|learnings|resume|session-stop|ui-state|owner-idle|lab|cleanup) ;;
 	*) echo "pa27: WARNING: PA_ACTOR is not set, so this is recorded as 'local'. Run pa27 start TASK --agent NAME," \
-		"then call pa27 from ~/wt27/TASK, or prefix PA_ACTOR=TASK/NAME (owner: PA_ACTOR=owner)" >&2;;
+		"then call pa27 from ~/wt27/TASK (or your .t3/worktrees worktree), or prefix PA_ACTOR=TASK/NAME (owner: PA_ACTOR=owner)" >&2;;
 	esac
 fi
 # Outer-boundary resource locks (HK-05): hold screen.lock across the whole wake/sleep/shot/tap/swipe/key sequence,
 # and hold shared train/perf locks across live phone reads so reboots & perf benches drain cleanly.
 if [ "${PA_INNER_LOCKED:-0}" != 1 ]; then
 	case $act in
-	disp|wake|sleep|shot|tap|tap-ui|swipe|key)
+	disp|wake|sleep|shot|tap|tap-ui|swipe|key|ui-recover)
 		if [ "${PA_HAVE_SCREEN_LOCK:-0}" != 1 ]; then
 			PA_CAP_SKIP=1 PA_INNER_LOCKED=1 PF="$P" P="$P" python3 -I "$T/palock.py" exec --class screen -- "$T/pa" "$act" "$@"
 			return $?
@@ -1280,7 +1316,7 @@ if [ "${PA_INNER_LOCKED:-0}" != 1 ]; then
 			PA_CAP_SKIP=1 PA_INNER_LOCKED=1 PF="$P" P="$P" python3 -I "$T/palock.py" exec --class perf -- "$T/pa" "$act" "$@"
 			return $?
 		fi;;
-	sh|get|klog|oslog|snap|ui)
+	sh|get|klog|oslog|snap|ui|ui-state|owner-idle|selftest)
 		if [ -z "${PA_LOCK_HELD:-}" ]; then
 			PA_CAP_SKIP=1 PA_INNER_LOCKED=1 PF="$P" P="$P" python3 -I "$T/palock.py" exec --class shared -- "$T/pa" "$act" "$@"
 			return $?
@@ -1309,16 +1345,34 @@ case $act in
 	train) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/train.py" "$@";;
 	test) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/testrunner.py" "$@";;
 	names)	python3 -I "$T/nami_names.py" "$@";;
-	kexts)	local kroot=$REPO kbranch= has_out= has_sync=
+	kexts)	local kroot=$REPO kbranch= has_out= has_sync= has_only= kout= kdev=redfin kkern= prev=
 		if kroot=$(git rev-parse --show-toplevel 2>/dev/null) && [ -f "$kroot/tools/build-device-kexts.py" ]; then :; else kroot=$REPO; fi
-		for x in "$@"; do case $x in --out|-o|--out=*) has_out=1;; --check-sync) has_sync=1;; esac; done
+		for x in "$@"; do
+			case $prev in --out|-o) kout=$x; prev=;; --device) kdev=$x; prev=;; --kernel) kkern=$x; prev=;; *) prev=;; esac
+			case $x in --out|-o) has_out=1; prev=$x;; --out=*) has_out=1; kout=${x#--out=};;
+				--device) prev=$x;; --device=*) kdev=${x#--device=};;
+				--kernel) prev=$x;; --kernel=*) kkern=${x#--kernel=};;
+				--check-sync) has_sync=1;; --only|--only=*) has_only=1;; esac
+		done
 		if [ -z "$has_out" ] && [ -z "$has_sync" ]; then
 			kbranch=$(git -C "$kroot" rev-parse --abbrev-ref HEAD 2>/dev/null | tr '/ ' '__')
 			[ -n "$kbranch" ] || kbranch=local
-			python3 "$kroot/tools/build-device-kexts.py" --out "$P/builds/kexts/$kbranch" "$@"
+			kout="$P/builds/kexts/$kbranch"
+			[ -n "$has_only" ] && [ -f "$T/kext_cycle.py" ] && PF="$P" P="$P" python3 -I "$T/kext_cycle.py" seed-siblings --out "$kout" --device "$kdev" ${kkern:+--kernel "$kkern"} --quiet
+			python3 "$kroot/tools/build-device-kexts.py" --out "$kout" "$@"
 		else
+			[ -n "$has_only" ] && [ -n "$kout" ] && [ -f "$T/kext_cycle.py" ] && PF="$P" P="$P" python3 -I "$T/kext_cycle.py" seed-siblings --out "$kout" --device "$kdev" ${kkern:+--kernel "$kkern"} --quiet
 			python3 "$kroot/tools/build-device-kexts.py" "$@"
 		fi;;
+	kext-cycle) PF="$P" P="$P" python3 -I "$T/kext_cycle.py" "$@";;
+	cleanup) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/kext_cycle.py" cleanup "$@";;
+	mkimage) local mroot=$REPO
+		if [ -z "${PA_REPO_FIXED:-}" ] && mroot=$(git rev-parse --show-toplevel 2>/dev/null) && [ -f "$mroot/tools/mkpayload.py" ]; then :; else mroot=$REPO; fi
+		REPO="$mroot" MKPAYLOAD_DIR="${MKPAYLOAD_DIR:-$mroot/tools}" run "mkimage $*";;
+	selftest) PF="$P" P="$P" python3 -I "$T/selftest.py" "$@";;
+	ui-state|owner-idle|owner-hold|ui-recover) PF="$P" P="$P" python3 -I "$T/ui_recover.py" "$act" "$@";;
+	view) PF="$P" P="$P" python3 -I "$T/namiview.py" "$@";;
+	lab) PF="$P" P="$P" REPO="$REPO" python3 -I "$T/labstore.py" "$@";;
 	tasks|newtask|checkpoint|merge-check|learn|learnings) PF="$P" P="$P" python3 -I "$T/track.py" "$act" "$@";;
 	q) queue "$@";;
 	sh) [ $# -gt 0 ] || { echo "pa27 sh CMD"; exit 2; }; ssh_to "$(pick_host)" "$*";;

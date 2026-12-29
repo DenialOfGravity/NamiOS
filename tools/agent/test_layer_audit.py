@@ -122,7 +122,7 @@ class KextAudit(unittest.TestCase):
                 [
                     ('_qcom_bus_xfer', nkl.N_SECT | nkl.N_EXT, 1, 0, 0),
                     ('_IOSleep', nkl.N_UNDF | nkl.N_EXT, 0, 0, 0),
-                    ('_nami_kpi_ok', nkl.N_UNDF | nkl.N_EXT, 0, 0, 0),
+                    ('_nami_kpi_abi_version', nkl.N_UNDF | nkl.N_EXT, 0, 0, 0),
                 ],
             )
             # NamiDemo (periph) imports peer _qcom_bus_xfer and exported _IOSleep

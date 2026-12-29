@@ -109,10 +109,21 @@ def _active_overlays():
 
 
 def manifest_files():
-    """-> [(dest path, source)] from the phone-state manifest on main (+ active HK-05 overlays unless STATE_MANIFEST set)"""
-    spec = os.environ.get('STATE_MANIFEST') or 'git:main:state/redfin.toml'
+    """-> [(dest path, source)] from $PF27/lab/state/redfin.toml (fallback: git:main:state/redfin.toml) + active overlays"""
+    spec = os.environ.get('STATE_MANIFEST')
+    if not spec:
+        lab_m = os.path.join(PF, 'lab', 'state', 'redfin.toml')
+        if os.path.isfile(lab_m):
+            spec = lab_m
+        elif os.path.isfile(os.path.join(REPO, 'state', 'redfin.toml')):
+            spec = os.path.join(REPO, 'state', 'redfin.toml')
+        else:
+            spec = 'git:main:state/redfin.toml'
     if spec.startswith('git:'):
         _, ref, path = spec.split(':', 2); text = git('show', f'{ref}:{path}')
+        if not text and os.path.isfile(os.path.join(REPO, 'state', 'redfin.example.toml')):
+            spec = os.path.join(REPO, 'state', 'redfin.example.toml')
+            text = open(spec).read()
     else:
         text = open(spec).read()
     try:

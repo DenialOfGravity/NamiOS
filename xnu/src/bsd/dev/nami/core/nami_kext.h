@@ -13,11 +13,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef KERNEL
+#if defined(KERNEL) && defined(XNU_KERNEL_PRIVATE)
 #include <libkern/section_keywords.h>
 #include "nami_kpi.h"
 #define __NAMI_KEXT_PLACE_IN_SECTION(segsect) __PLACE_IN_SECTION(segsect)
 #else
+#ifdef KERNEL
+#include "nami_kpi.h"
+#endif
 #ifndef NAMI_KPI_ABI_VERSION
 #define NAMI_KPI_ABI_VERSION 2u
 #endif
@@ -36,6 +39,7 @@ extern "C" {
 #define NAMI_KEXT_VERSION_MAX       24u
 
 #define NAMI_KEXT_MANIFEST_VERSION  1u
+#define NAMI_KEXT_MANIFEST_F_DEPS   0x1u /* uint64_t dep_mask[count] follows entries[count] (SYS-61) */
 #define NAMI_KEXT_MAX_BUNDLED       64u
 #define NAMI_KEXT_DT_PROP           "NamiKexts"
 
@@ -62,6 +66,53 @@ _Static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 b
 
 /* A platform kext: the chip layer that other kexts may call directly, one way (SYS-62). `platform = true` in kext.toml. */
 #define NAMI_KEXT_F_PLATFORM        0x1u
+/* Build-bound kext (SYS-61): compiled with private XNU headers; tied to one kernel LC_UUID via __nami_build_id. */
+#define NAMI_KEXT_F_BUILD_BOUND     0x2u
+/* Portable kext (SYS-61): public XNU + core/ headers only, closed KPI export list; works across all KPI v2 kernels. */
+#define NAMI_KEXT_F_PORTABLE        0x4u
+
+/*
+ * Kernel build-binding stamp placed in __DATA_CONST,__nami_build_id (SYS-61).
+ * Kept in a separate section so struct nami_kext_meta stays 96 bytes and KPI
+ * ABI remains v2.  The 1-byte `kind` tag allows adding a private-header hash
+ * kind later without changing the section format or bumping KPI v2.
+ */
+#define NAMI_BUILD_ID_SEGMENT       "__DATA_CONST"
+#define NAMI_BUILD_ID_SECTION       "__nami_build_id"
+#define NAMI_BUILD_ID_MAGIC         "NAMIBLD1"
+#define NAMI_BUILD_ID_KIND_UUID     1u /* 16-byte raw kernel Mach-O LC_UUID in value[0..15] */
+
+struct nami_build_id_record {
+	char    magic[8];        /* "NAMIBLD1" */
+	uint8_t kind;            /* NAMI_BUILD_ID_KIND_* */
+	uint8_t len;             /* valid byte count in value[] (16 for UUID) */
+	uint8_t reserved[6];     /* 0 */
+	uint8_t value[32];       /* kernel LC_UUID (16B, zero-padded) or future 32B hash */
+} __attribute__((aligned(8)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_build_id_record) == 48, "nami_build_id_record must be 48 bytes");
+#else
+_Static_assert(sizeof(struct nami_build_id_record) == 48, "nami_build_id_record must be 48 bytes");
+#endif
+
+#define NAMI_KEXT_BUILD_ID_UUID(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15) \
+	static const struct nami_build_id_record \
+	__NAMI_KEXT_PLACE_IN_SECTION(NAMI_BUILD_ID_SEGMENT "," NAMI_BUILD_ID_SECTION) \
+	__attribute__((used, aligned(8))) \
+	__nami_kext_build_id_rec = { \
+		.magic    = { 'N', 'A', 'M', 'I', 'B', 'L', 'D', '1' }, \
+		.kind     = NAMI_BUILD_ID_KIND_UUID, \
+		.len      = 16u, \
+		.reserved = { 0, 0, 0, 0, 0, 0 }, \
+		.value    = { \
+			(uint8_t)(b0),  (uint8_t)(b1),  (uint8_t)(b2),  (uint8_t)(b3), \
+			(uint8_t)(b4),  (uint8_t)(b5),  (uint8_t)(b6),  (uint8_t)(b7), \
+			(uint8_t)(b8),  (uint8_t)(b9),  (uint8_t)(b10), (uint8_t)(b11), \
+			(uint8_t)(b12), (uint8_t)(b13), (uint8_t)(b14), (uint8_t)(b15), \
+			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, \
+		}, \
+	}
 
 /*
  * Platform interface ABI records placed in __DATA_CONST,__nami_plat_abi
@@ -112,7 +163,11 @@ _Static_assert(sizeof(struct nami_plat_abi_record) == 64, "nami_plat_abi_record 
 	NAMI_KEXT_PLATFORM_ABI_REC(__NAMI_PLAT_ABI_CAT(__nami_plat_abi_require_rec_, __COUNTER__), \
 	    NAMI_PLAT_ABI_REQUIRES, plat_str, ver_val)
 
+#ifdef XNU_KERNEL_PRIVATE
 #define NAMI_KEXT_META(name_str, ver_str) NAMI_KEXT_META_FLAGS(name_str, ver_str, 0u)
+#else
+#define NAMI_KEXT_META(name_str, ver_str) NAMI_KEXT_META_FLAGS(name_str, ver_str, NAMI_KEXT_F_PORTABLE)
+#endif
 
 #define NAMI_KEXT_META_FLAGS(name_str, ver_str, kext_flags) \
 	static const struct nami_kext_meta \
@@ -179,10 +234,10 @@ struct nami_kext_manifest {
 	uint32_t count;           /* number of nami_kext_entry records following */
 	uint32_t header_size;     /* sizeof(struct nami_kext_manifest) == 64 */
 	uint32_t entry_size;      /* sizeof(struct nami_kext_entry) == 240 */
-	uint32_t reserved;        /* 0 */
+	uint32_t flags;           /* NAMI_KEXT_MANIFEST_F_* (0 on pre-SYS-61 manifests) */
 	uint64_t region_vmaddr;   /* start VA of manifest + kext segments (16 KiB aligned) */
 	uint64_t region_vmsize;   /* total VA length of manifest + kext segments (16 KiB aligned) */
-	uint64_t manifest_crc32;  /* IEEE CRC32 over header (crc32=0) + entries[count] */
+	uint64_t manifest_crc32;  /* IEEE CRC32 over header (crc32=0) + entries[count] (+ dep_mask[count]) */
 	uint64_t pad;             /* 0 */
 };
 
@@ -213,6 +268,8 @@ size_t   nami_kext_collect_startup_entries(const struct nami_startup_entry **out
 uint32_t nami_kext_loaded_count(void);
 uint32_t nami_kext_rejected_count(void);
 const char *nami_kext_summary_string(void);
+/* Return the owning bundled kext name for `ptr`, "kernel" if built-in, or "unknown" if NULL. */
+const char *nami_kext_owner_of_addr(const void *ptr);
 
 /* What the boot image brought, for whoever asks (nami_query.c). */
 struct nami_kext_info {

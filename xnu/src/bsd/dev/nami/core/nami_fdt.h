@@ -19,8 +19,11 @@
 #include <stdint.h>
 #include "nami_abi.h"
 
-#ifdef KERNEL
+#if defined(KERNEL) && defined(XNU_KERNEL_PRIVATE)
 #include <libkern/section_keywords.h>
+#define __NAMI_FDT_PLACE_IN_SECTION(segsect) __PLACE_IN_SECTION(segsect)
+#else
+#define __NAMI_FDT_PLACE_IN_SECTION(segsect) __attribute__((used, section(segsect)))
 #endif
 
 #ifdef __cplusplus
@@ -245,7 +248,7 @@ _Static_assert(sizeof(struct nami_fdt_early_entry) == 32,
 
 #define NAMI_FDT_EARLY_RESOLVER(name_v, fn_v) \
 	static const struct nami_fdt_early_entry \
-	__PLACE_IN_SECTION(NAMI_FDT_EARLY_SEGMENT "," NAMI_FDT_EARLY_SECTION) \
+	__NAMI_FDT_PLACE_IN_SECTION(NAMI_FDT_EARLY_SEGMENT "," NAMI_FDT_EARLY_SECTION) \
 	__attribute__((aligned(32))) \
 	__nami_fdt_early_entry_ ## fn_v = { \
 		.name        = (name_v), \

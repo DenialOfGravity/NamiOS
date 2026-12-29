@@ -25,6 +25,7 @@
 #include <kern/processor.h>
 #include <os/atomic_private.h>
 #include "nami_fdt.h"
+#include "nami_iface.h"
 #include "nami_pmem.h"
 #include "nami_startup.h"
 #include "nami_sysctl.h"
@@ -470,6 +471,27 @@ nami_kpi_hwclock(void)
 }
 
 /*
+ * nami_kpi_sleep_ms / nami_kpi_delay_us: delay_for_interval() and delay() are in
+ * Unsupported.exports and IOSleep/IODelay require C++ <IOKit/IOLib.h>; portable C
+ * kexts use these two wrappers instead (SYS-61).
+ */
+void
+nami_kpi_sleep_ms(uint32_t ms)
+{
+	if (ms != 0) {
+		delay_for_interval(ms, NSEC_PER_MSEC);
+	}
+}
+
+void
+nami_kpi_delay_us(uint32_t us)
+{
+	if (us != 0) {
+		delay((int)us);
+	}
+}
+
+/*
  * sysctl_io_number / sysctl_io_string: not in BSDKernel.exports; driver SYSCTL_PROC
  * handlers need bounded copy-in/out with a `changed` indicator.
  */
@@ -542,7 +564,7 @@ nami_kpi_vfs_sync(void)
  * config/*.exports; used by NFC debug logging to compute nfcd's dyld cache slide.
  */
 kern_return_t
-nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out)
+nami_kpi_task_shared_region_start(task_t task, uint64_t *start_out)
 {
 	if (task == NULL || start_out == NULL) {
 		return KERN_INVALID_ARGUMENT;
@@ -551,8 +573,12 @@ nami_kpi_task_shared_region_start(task_t task, mach_vm_offset_t *start_out)
 	if (sr == NULL) {
 		return KERN_FAILURE;
 	}
-	kern_return_t kr = vm_shared_region_start_address(sr, start_out);
+	mach_vm_offset_t sr_start = 0;
+	kern_return_t kr = vm_shared_region_start_address(sr, &sr_start);
 	vm_shared_region_deallocate(sr);
+	if (kr == KERN_SUCCESS) {
+		*start_out = (uint64_t)sr_start;
+	}
 	return kr;
 }
 
@@ -567,6 +593,9 @@ void
 nami_amfi_register_policy_init(void (*fn)(void))
 {
 	g_nami_amfi_policy_init_fn = fn;
+	if (fn != NULL) {
+		nami_iface_record_ok("nami_amfi_policy", (const void *)fn, __builtin_return_address(0));
+	}
 }
 
 void

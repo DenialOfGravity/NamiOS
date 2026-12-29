@@ -25,6 +25,17 @@ SYSCTL_DECL(_nami_input);
 SYSCTL_DECL(_nami_sec);
 SYSCTL_DECL(_nami_debug);
 
+/*
+ * Register a statically declared SYSCTL_* OID in portable kexts (where
+ * XNU_KERNEL_PRIVATE is not set, so SYSCTL_* does not emit a STARTUP(SYSCTL)
+ * entry). In-tree monolithic kernel builds auto-register via linker sets.
+ */
+#ifdef XNU_KERNEL_PRIVATE
+#define NAMI_SYSCTL_REGISTER(parent, name)   ((void)0)
+#else
+#define NAMI_SYSCTL_REGISTER(parent, name)   sysctl_register_oid(&sysctl_##parent##_##name)
+#endif
+
 #ifdef __cplusplus
 }
 #endif

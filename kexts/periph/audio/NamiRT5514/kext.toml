@@ -4,12 +4,14 @@
 name = "NamiRT5514"
 version = "2.0.1"
 kpi_abi_version = 2
+class = "portable"
 category = "periph/audio"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
 depends = []
+provides = ["nami_mic_codec_ops"]
 description = "Realtek RT5514/ALC5513 microphone DSP codec driver"
 feature = "microphone"
 sources = [

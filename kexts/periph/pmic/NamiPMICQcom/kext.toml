@@ -4,12 +4,20 @@
 name = "NamiPMICQcom"
 version = "2.0.2"
 kpi_abi_version = 2
+class = "build-bound"
 category = "periph/pmic"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
 depends = ["QcomSoC"]
+provides = [
+  "nami_charger_ops",
+  "nami_fuelgauge_ops",
+  "nami_power_supply_ops",
+  "nami_torch_ops",
+  "nami_wake_keys_ops",
+]
 description = "Qualcomm PMIC SMB5 charger/BCL, power/volume keys, and QPNP flash/torch LED"
 feature = "charging, buttons and torch"
 sources = [

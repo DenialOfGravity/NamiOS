@@ -4,12 +4,19 @@
 name = "QcomWCN399x"
 version = "2.0.2"
 kpi_abi_version = 2
+class = "build-bound"
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
 depends = ["QcomSoC"]
+provides = [
+  "nami_bt_driver_info",
+  "nami_syssleep_ops",
+  "nami_wlan_ap_ops",
+  "nami_wlan_info",
+]
 description = "Qualcomm WCN399x Wi-Fi (802.11ac) and Bluetooth HCI"
 feature = "Wi-Fi and Bluetooth"
 sources = [

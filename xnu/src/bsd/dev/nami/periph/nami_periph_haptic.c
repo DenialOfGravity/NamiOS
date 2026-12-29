@@ -101,8 +101,17 @@ static struct {
 } hp;
 static uint32_t hap_se9_khz = 400;      /* SYS-08: 400 kHz Fast Mode (fallback: 100 via se9khz=100 or kern.sweet_se9_khz) */
 static bool hap_drv_rtp;                /* SYS-08: DRV_MODE[1:0] already 0 (RTP); skip redundant read-modify-write per tap */
-static LCK_GRP_DECLARE(sweet_haptic_grp, "sweet_haptic");
-static LCK_MTX_DECLARE(sweet_haptic_lock, &sweet_haptic_grp);
+static lck_grp_t *sweet_haptic_grp;
+static lck_mtx_t *sweet_haptic_lock;
+
+static void
+hap_init_locks(void)
+{
+	if (sweet_haptic_lock == NULL) {
+		sweet_haptic_grp = lck_grp_alloc_init("sweet_haptic", LCK_GRP_ATTR_NULL);
+		sweet_haptic_lock = lck_mtx_alloc_init(sweet_haptic_grp, LCK_ATTR_NULL);
+	}
+}
 static int hap_sleep_chan;
 static int hap_req_chan;
 static volatile uint32_t hap_req;       /* pending: ms | strength << 16; 0 = none */
@@ -356,7 +365,7 @@ sweet_haptic_buzz(unsigned ms, unsigned strength)
 	if (strength == 0 || strength > 127) {
 		strength = 127;
 	}
-	lck_mtx_lock(&sweet_haptic_lock);
+	lck_mtx_lock(sweet_haptic_lock);
 	int err = hap_drv_rtp ? 0 : drv_bits(DRV_MODE, 0x03, 0x00);
 	if (!err) {
 		hap_drv_rtp = true;
@@ -369,7 +378,7 @@ sweet_haptic_buzz(unsigned ms, unsigned strength)
 	err |= drv_write(DRV_GO, 0x00);
 	uint8_t st = 0;
 	(void)drv_read(DRV_STATUS, &st);
-	lck_mtx_unlock(&sweet_haptic_lock);
+	lck_mtx_unlock(sweet_haptic_lock);
 	static unsigned logs;
 	if (logs++ < 6 || err) {
 		printf("SWEET HAPTIC: buzz %u ms strength %u -> %d (status %#x)\n", ms, strength, err, st);
@@ -446,7 +455,7 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 				uint64_t t;
 				clock_interval_to_deadline(ms, NSEC_PER_MSEC, &t);
 				int err = 0;
-				lck_mtx_lock(&sweet_haptic_lock);
+				lck_mtx_lock(sweet_haptic_lock);
 				if (!on) {
 					if (!hap_drv_rtp) {
 						err |= drv_bits(DRV_MODE, 0x03, 0x00);
@@ -465,7 +474,7 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 					}
 					until = t > until ? t : until;
 				}
-				lck_mtx_unlock(&sweet_haptic_lock);
+				lck_mtx_unlock(sweet_haptic_lock);
 				level = (uint8_t)strength;
 				if (drives++ < 12 || err) {
 					printf("SWEET HAPTIC: drive %u ms level %u%s -> %d\n", ms, strength,
@@ -478,9 +487,9 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 			uint64_t max_on;
 			nanoseconds_to_absolutetime((uint64_t)HAP_MAX_ON_MS * NSEC_PER_MSEC, &max_on);
 			if (on && (now >= until || hp.dead || now - on_since >= max_on)) {
-				lck_mtx_lock(&sweet_haptic_lock);
+				lck_mtx_lock(sweet_haptic_lock);
 				(void)drv_write(DRV_GO, 0x00);
-				lck_mtx_unlock(&sweet_haptic_lock);
+				lck_mtx_unlock(sweet_haptic_lock);
 				if (now - on_since >= max_on) {
 					rest_until = now + max_on;
 					printf("SWEET HAPTIC: on for %u ms: resting as long\n", HAP_MAX_ON_MS);
@@ -554,7 +563,7 @@ sysctl_sweet_se9_khz SYSCTL_HANDLER_ARGS
 	if (value != 100 && value != 400) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sweet_haptic_lock);
+	lck_mtx_lock(sweet_haptic_lock);
 	if (hp.bus != NULL) {
 		(void)nami_i2c_set_khz(hp.bus, (unsigned)value);
 		hap_se9_khz = nami_i2c_get_khz(hp.bus);
@@ -562,7 +571,7 @@ sysctl_sweet_se9_khz SYSCTL_HANDLER_ARGS
 	} else {
 		hap_se9_khz = (unsigned)value;
 	}
-	lck_mtx_unlock(&sweet_haptic_lock);
+	lck_mtx_unlock(sweet_haptic_lock);
 	return 0;
 }
 SYSCTL_PROC(_nami_audio, OID_AUTO, se9_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -603,6 +612,9 @@ static const struct nami_haptic_ops sweet_haptic_ops = {
 static void
 sweet_haptic_startup(void)
 {
+	hap_init_locks();
+	NAMI_SYSCTL_REGISTER(_nami_audio, haptic);
+	NAMI_SYSCTL_REGISTER(_nami_audio, se9_khz);
 	nami_haptic_register(&sweet_haptic_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_op('v', false, sweet_haptic_poke_v);

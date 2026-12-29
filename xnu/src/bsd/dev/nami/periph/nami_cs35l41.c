@@ -31,6 +31,7 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -39,13 +40,13 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
-#include <sys/redwood_audio.h>
 
-#include <kern/startup.h>
 #include "nami_audio.h"
 #include "nami_bus.h"
 #include "nami_fdt.h"
 #include "nami_fw.h"
+#include "nami_kpi.h"
+#include "nami_startup.h"
 
 static nami_i2c_bus_t *amp_bus;
 static uint64_t amp_se_pa;
@@ -77,7 +78,7 @@ int sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high);
 static void
 sleep_ms(uint32_t ms)
 {
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 /* ---- PMIC / TLMM GPIOs discovered from FDT, driven via shared sweet_spmi / nami_tlmm ---- */
@@ -95,9 +96,19 @@ struct cs_pmic_gpio {
 static struct cs_pmic_gpio pmic_gpios[CS_MAX_PMIC_GPIOS];
 static unsigned n_pmic_gpios;
 static uint32_t pmic_writes = 0;                /* boot-arg sndgpio */
-static LCK_GRP_DECLARE(amp_lock_group, "sweet-amp");
-static LCK_MTX_DECLARE(spmi_lock, &amp_lock_group);
+static lck_grp_t *amp_lock_group;
+static lck_mtx_t *spmi_lock;
+static volatile SInt32 reprobe_busy;
 static bool cs_fdt_probed;
+
+static void
+cs_init_locks(void)
+{
+	if (spmi_lock == NULL) {
+		amp_lock_group = lck_grp_alloc_init("sweet-amp", LCK_GRP_ATTR_NULL);
+		spmi_lock = lck_mtx_alloc_init(amp_lock_group, LCK_ATTR_NULL);
+	}
+}
 
 static void cs_probe_fdt_once(void);
 
@@ -188,7 +199,7 @@ gpio_look(unsigned which)
 	}
 	uint8_t type = 0, sub = 0, st = 0, mode = 0, vin = 0, src = 0, en = 0;
 
-	lck_mtx_lock(&spmi_lock);
+	lck_mtx_lock(spmi_lock);
 	(void)spmi_rd_reg(which, 0x04, &type);
 	(void)spmi_rd_reg(which, 0x05, &sub);
 	(void)spmi_rd_reg(which, 0x08, &st);
@@ -196,7 +207,7 @@ gpio_look(unsigned which)
 	(void)spmi_rd_reg(which, 0x41, &vin);
 	(void)spmi_rd_reg(which, 0x44, &src);
 	(void)spmi_rd_reg(which, 0x46, &en);
-	lck_mtx_unlock(&spmi_lock);
+	lck_mtx_unlock(spmi_lock);
 	SAY("%s: type %#x sub %#x status %#x mode %#x vin %#x out-src %#x en %#x\n", pmic_gpios[which].name,
 	    type, sub, st, mode, vin, src, en);
 }
@@ -230,7 +241,7 @@ sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high)
 		}
 		return 0;
 	}
-	lck_mtx_lock(&spmi_lock);
+	lck_mtx_lock(spmi_lock);
 	if (spmi_rd_reg(which, 0x04, &type) || type != 0x10) {
 		SAY("%s: type %#x, not a GPIO: not written\n", pmic_gpios[which].name, type);
 		err = ENXIO;
@@ -242,7 +253,7 @@ sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high)
 		err |= spmi_wr_reg(which, 0x40, 0x01);
 		err |= spmi_wr_reg(which, 0x46, 0x80);
 	}
-	lck_mtx_unlock(&spmi_lock);
+	lck_mtx_unlock(spmi_lock);
 	SAY("%s driven %s -> %s\n", pmic_gpios[which].name, high ? "HIGH" : "low", err ? "FAILED" : "ok");
 	return err ? EIO : 0;
 }
@@ -353,7 +364,6 @@ static unsigned n_amps;
 static int amp_dsp_wanted = 0;
 static uint32_t top_gain = CS_PCM_GAIN_TOP_BYPASS;                  /* MED-06: boot-arg snddsp / kern.sweet_amp_dsp (0=bypass, 1=Halo DSP) */
 static unsigned se9_waited_ms;                  /* 0958: how long sweet_amp_prepare() waited for I2C bus */
-static LCK_MTX_DECLARE(reprobe_lock, &amp_lock_group);
 #define CS_REPROBE_MAX          20u             /* per boot, per amplifier */
 #define CS_REPROBE_GAP_US       10000000ull     /* at least 10 s between two tries of one amplifier */
 #define CS_REPROBE_OTP_MS       30u             /* (boot probe: 100) so the ON path stays short */
@@ -1154,7 +1164,7 @@ sweet_amp_reprobe(void)
 	if (n_amps == 0) {
 		return;
 	}
-	if (!lck_mtx_try_lock(&reprobe_lock)) {
+	if (!OSCompareAndSwap(0, 1, &reprobe_busy)) {
 		SAY("re-probe: one is running already\n");
 		return;
 	}
@@ -1163,7 +1173,7 @@ sweet_amp_reprobe(void)
 			reprobe_one(&amps[i], true);
 		}
 	}
-	lck_mtx_unlock(&reprobe_lock);
+	OSCompareAndSwap(1, 0, &reprobe_busy);
 }
 
 bool
@@ -1278,11 +1288,11 @@ sweet_amp_start(void)
 		return false;
 	}
 	/* 0958: an amplifier missing since boot gets another try now (rate-limited inside; skipped if poke a probe is at it) */
-	if (lck_mtx_try_lock(&reprobe_lock)) {
+	if (OSCompareAndSwap(0, 1, &reprobe_busy)) {
 		for (unsigned i = 0; i < n_amps; i++) {
 			reprobe_one(&amps[i], false);
 		}
-		lck_mtx_unlock(&reprobe_lock);
+		OSCompareAndSwap(1, 0, &reprobe_busy);
 	}
 	for (unsigned i = 0; i < n_amps; i++) {
 		struct amp *a = &amps[i];
@@ -1593,7 +1603,10 @@ static const struct nami_amp_ops cs35l41_amp_ops = {
 static void
 cs35l41_register_early(void)
 {
+	cs_init_locks();
+	NAMI_SYSCTL_REGISTER(_nami_audio, amp_dsp);
+	NAMI_SYSCTL_REGISTER(_nami_audio, amp_top_gain);
 	nami_audio_register_amp(&cs35l41_amp_ops);
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, cs35l41_register_early);
+NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "cs35l41", cs35l41_register_early);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

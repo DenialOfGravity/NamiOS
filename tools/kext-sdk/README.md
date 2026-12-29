@@ -2,10 +2,10 @@
 
 Everything needed to compile, version, and check a drop-in kext (`.kext`) for NamiOS without building the kernel first, except the compiler:
 
-- `include/nami/core/`, `include/nami/qcom/`, `include/nami/iokit/`, `include/pexpert/`: NamiOS's KPI ABI v2 interface (`NAMI_KPI_ABI_VERSION = 2u`, including `NamiSurface.h`, `NamiTrace.h`, `SweetMotion.h`, and the versioned `QcomSoC` platform header `nami_qcom_soc.h`)
-- `include/Kernel.framework/`, `include/EXTERNAL_HEADERS/`: the headers of the open-source XNU kernel this release is built from
-- `kpi-exports.txt`: the kernel functions a kext may call (KPI v2 only; v1 compat shims were removed)
-- `nami-kext-sdk.json`: SDK manifest (`kpi_abi_version = 2`)
+- `include/nami/core/`, `include/nami/qcom/`, `include/nami/iokit/`, `include/pexpert/`: NamiOS's KPI ABI v2 interface (`NAMI_KPI_ABI_VERSION = 2u`, including `nami_iface.h`, pure-data hardware profile headers, and the versioned `QcomSoC` platform header `nami_qcom_soc.h`)
+- `include/Kernel.framework/Headers/`, `include/EXTERNAL_HEADERS/`: the **public** headers of the open-source XNU kernel (portable builds do not use `PrivateHeaders`, `XNU_KERNEL_PRIVATE`, `KERNEL_PRIVATE`, or `PRIVATE`)
+- `kpi-exports.txt`: the **closed** KPI export list (Apple public `BSDKernel`/`IOKit`/`Libkern`/`Mach` exports + `tools/nami-core.exports`; unlisted `_nami_*` symbols are refused)
+- `nami-kext-sdk.json`: SDK manifest (`kpi_abi_version = 2`, `default_class = "portable"`)
 - `tools/`:
   - `mk-nami-kext.py`: compiles a kext (`--kext-toml` or `--bundle-meta` stamps `NAMI_KEXT_META` and validates SemVer, KPI ABI, and platform ABI)
   - `nami-kext-link.py`: inspects and prelink-checks a kext against a base kernel (including versioned platform kext interfaces)
@@ -18,15 +18,21 @@ You need Python 3, a clang that accepts `-mkernel` and `-fapple-kext` for arm64 
 
 ## Build from `kext.toml` (recommended)
 
-Declare your kext in `kext.toml` with strict numeric SemVer `MAJOR.MINOR.PATCH` (`MAJOR >= kpi_abi_version`, so `2.0.0` or higher for KPI ABI v2):
+Declare your kext in `kext.toml` with strict numeric SemVer `MAJOR.MINOR.PATCH` (`MAJOR >= kpi_abi_version`, so `2.0.0` or higher for KPI ABI v2). Standalone SDK kexts default to **`class = "portable"`**, which compiles against public XNU `Kernel.framework/Headers` + NamiOS `core/` headers only, enforces the closed KPI export list, and keeps linking across **every** KPI v2 NamiOS kernel update without rebuilding:
 
 ```toml
 [kext]
 name = "MyDriver"
 version = "2.0.0"
 kpi_abi_version = 2
+class = "portable"
+provides = ["nami_panel_ops"]   # core/ interfaces registered by this kext (checked by check-kext-ifaces.py)
 sources = ["src/my_driver.c"]
 ```
+
+If a driver genuinely requires private XNU headers (`class = "build-bound"`), it must be built against the target kernel's `LC_UUID` (`--kernel kernel.development.nami` or `--kernel-uuid <UUID>`), which is embedded in `__DATA_CONST,__nami_build_id` and verified by `nami-kext-link.py`, `mkimage.py`, and the installer. When updating the kernel, the installer pairs the matching build-bound kext pack automatically while portable kexts remain unchanged.
+
+If your driver probes hardware that is absent on the current phone, call `nami_iface_decline("nami_panel_ops", "chip-absent")` (from `nami_iface.h`) before returning so `nami.debug.ifaces` records it as `declined` rather than an error.
 
 Then build, inspect, and check it against the release's driverless kernel:
 

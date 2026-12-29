@@ -22,13 +22,11 @@
 #include <stdint.h>
 
 #ifdef KERNEL
-#include <kern/clock.h>
-#ifndef NAMI_BUILD_KEXT
-#include <kern/startup.h>
-#endif
 #include <libkern/libkern.h>
 #include <pexpert/arm64/nami_board.h>
 #include <sys/systm.h>
+#include "nami_kpi.h"
+#include "nami_startup.h"
 #else
 #include <stdio.h>
 #include <string.h>
@@ -118,7 +116,7 @@ s6e3hc2_sleep_ms(const struct nami_dsi_host *dsi, uint32_t ms)
 		return;
 	}
 #ifdef KERNEL
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 #endif
 }
 
@@ -520,21 +518,12 @@ nami_panel_s6e3hc2_register(void)
 }
 
 #ifdef KERNEL
-#ifdef NAMI_BUILD_KEXT
-__attribute__((constructor))
 static void
 nami_panel_s6e3hc2_register_early(void)
 {
 	(void)nami_panel_s6e3hc2_register();
 }
-#else
-static void
-nami_panel_s6e3hc2_register_early(void)
-{
-	(void)nami_panel_s6e3hc2_register();
-}
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, nami_panel_s6e3hc2_register_early);
-#endif
+NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "panel-s6e3hc2", nami_panel_s6e3hc2_register_early);
 #endif
 
 #endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

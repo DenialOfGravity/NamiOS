@@ -22,6 +22,7 @@ import os
 import re
 import struct
 import sys
+import uuid
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,11 +40,20 @@ PAGE_MASK = PAGE_SIZE - 1
 NAMI_KEXT_MAGIC = b"NAMIKEXT"
 NAMI_KEXT_META_VERSION = 1
 NAMI_KEXT_F_PLATFORM = 0x1  # meta flags: a chip layer other kexts may call directly (core/nami_kext.h)
+NAMI_KEXT_F_BUILD_BOUND = 0x2  # meta flags: private-header kext bound to kernel LC_UUID (SYS-61)
+NAMI_KEXT_F_PORTABLE = 0x4  # meta flags: public-KPI-only portable kext (SYS-61)
 NAMI_KEXT_MANIFEST_VERSION = 1
+NAMI_KEXT_MANIFEST_F_DEPS = 0x1  # uint64_t dep_mask[count] follows entries[count] (SYS-61)
 NAMI_KEXT_MAX_BUNDLED = 64
 NAMI_KEXT_NAME_MAX = 48
 NAMI_KEXT_VERSION_MAX = 24
 NAMI_KPI_ABI_VERSION_DEFAULT = 2
+
+# Kernel build-binding records in __DATA_CONST,__nami_build_id (SYS-61, core/nami_kext.h).
+# Separate section so struct nami_kext_meta stays 96 bytes unchanged.
+NAMI_BUILD_ID_MAGIC = b"NAMIBLD1"
+NAMI_BUILD_ID_SECTION = "__nami_build_id"
+NAMI_BUILD_ID_KIND_UUID = 1
 
 # Platform interface ABI records in __DATA_CONST,__nami_plat_abi (SYS-64, core/nami_kext.h).
 # Separate section so struct nami_kext_meta stays 96 bytes unchanged.
@@ -56,6 +66,10 @@ NAMI_PLAT_ABI_REQUIRES = 2
 META_FMT = "<8sIIII48s24s"
 META_SIZE = struct.calcsize(META_FMT)
 assert META_SIZE == 96
+
+BUILD_ID_FMT = "<8sBB6s32s"
+BUILD_ID_SIZE = struct.calcsize(BUILD_ID_FMT)
+assert BUILD_ID_SIZE == 48
 
 PLAT_ABI_FMT = "<8sII48s"
 PLAT_ABI_SIZE = struct.calcsize(PLAT_ABI_FMT)
@@ -75,6 +89,7 @@ MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_ARM64 = 0x0100000C
 LC_SEGMENT_64 = 0x19
 LC_SYMTAB = 0x02
+LC_UUID = 0x1B
 
 S_ZEROFILL = 0x1
 S_GB_ZEROFILL = 0xC
@@ -104,7 +119,14 @@ ARM64_RELOC_TLVP_LOAD_PAGE21 = 8
 ARM64_RELOC_TLVP_LOAD_PAGEOFF12 = 9
 ARM64_RELOC_ADDEND = 10
 
-# XNU macro-expanded helpers permitted in drivers (matches tools/layer-audit.py FROM_MACROS)
+# Compiler runtime helpers permitted in portable kexts as well
+PORTABLE_RUNTIME_HELPERS = frozenset({
+    "___stack_chk_guard",
+    "___stack_chk_fail",
+    "___bzero",
+})
+
+# XNU macro-expanded helpers permitted in build-bound drivers (matches tools/layer-audit.py FROM_MACROS)
 FROM_MACROS = frozenset({
     "_sysctl_register_oid_early",
     "_lck_grp_startup_init",
@@ -119,11 +141,7 @@ FROM_MACROS = frozenset({
     "___zone_site_register",
     "_KHEAP_DATA_PRIVATE",
     "_KHEAP_DEFAULT",
-    # Compiler runtime / stack-protector helpers
-    "___stack_chk_guard",
-    "___stack_chk_fail",
-    "___bzero",
-})
+}) | PORTABLE_RUNTIME_HELPERS
 
 
 # SYS-58: symbols that a released kext and a released base kernel both define, where one of the two copies is a
@@ -144,12 +162,15 @@ RELEASED_COLLISIONS = {
 
 class KernelSymbols(dict):
     """Kernel symbol addresses by name. `exported`: the external and private-external ones, which a kext must not
-    define again (the others are file-local statics). `weak`: the ones that are weak definitions."""
+    define again (the others are file-local statics). `weak`: the ones that are weak definitions.
+    `kernel_uuid`: uppercase Mach-O LC_UUID string if present. `build_policy`: SYS-61 enforcement version (>=1)."""
 
-    def __init__(self, symbols=(), exported=(), weak=()):
+    def __init__(self, symbols=(), exported=(), weak=(), *, kernel_uuid: str | None = None, build_policy: int = 0):
         super().__init__(symbols)
         self.exported = frozenset(exported)
         self.weak = frozenset(weak)
+        self.kernel_uuid = kernel_uuid.upper() if kernel_uuid else None
+        self.build_policy = int(build_policy)
 
 
 class KextLinkError(RuntimeError):
@@ -249,6 +270,17 @@ class ParsedKext:
     meta_section_index: int  # 1-based
     platform_provides: dict[str, int] = field(default_factory=dict)
     platform_requires: dict[str, int] = field(default_factory=dict)
+    build_id_kind: int | None = None
+    build_id_bytes: bytes | None = None
+    build_id_uuid: str | None = None
+
+    @property
+    def kext_class(self) -> str:
+        if self.meta_flags & NAMI_KEXT_F_PORTABLE:
+            return "portable"
+        if self.meta_flags & NAMI_KEXT_F_BUILD_BOUND:
+            return "build-bound"
+        return "unstamped"
 
 
 def parse_macho_object(buf: bytes, label: str = "<kext>") -> tuple[list[MachOSection], list[MachOSymbol]]:
@@ -383,6 +415,48 @@ def _parse_platform_abi_sections(
     return provides, requires
 
 
+def _parse_build_id_sections(
+    sections: list[MachOSection], label: str
+) -> tuple[int | None, bytes | None, str | None]:
+    """Parse optional __DATA_CONST,__nami_build_id record (48 bytes, core/nami_kext.h, SYS-61)."""
+    found: tuple[int, bytes, str | None] | None = None
+    for sec in sections:
+        if sec.segname != "__DATA_CONST" or sec.sectname != NAMI_BUILD_ID_SECTION:
+            continue
+        if len(sec.data) == 0 or len(sec.data) % BUILD_ID_SIZE != 0:
+            raise KextLinkError(
+                f"{label}: {sec.segname},{sec.sectname} size {len(sec.data)} is not a positive multiple of {BUILD_ID_SIZE}"
+            )
+        for off in range(0, len(sec.data), BUILD_ID_SIZE):
+            magic, kind, vlen, _res, raw_val = struct.unpack_from(BUILD_ID_FMT, sec.data, off)
+            if magic != NAMI_BUILD_ID_MAGIC:
+                raise KextLinkError(
+                    f"{label}: invalid {NAMI_BUILD_ID_SECTION} magic {magic!r} at +{off:#x} "
+                    f"(expected {NAMI_BUILD_ID_MAGIC!r})"
+                )
+            if kind == NAMI_BUILD_ID_KIND_UUID:
+                if vlen != 16:
+                    raise KextLinkError(
+                        f"{label}: invalid {NAMI_BUILD_ID_SECTION} UUID length {vlen} (expected 16)"
+                    )
+                val = raw_val[:16]
+                u_str = str(uuid.UUID(bytes=val)).upper()
+                rec = (kind, val, u_str)
+            else:
+                raise KextLinkError(
+                    f"{label}: unsupported {NAMI_BUILD_ID_SECTION} kind {kind} at +{off:#x}"
+                )
+            if found is not None and found != rec:
+                raise KextLinkError(
+                    f"{label}: conflicting {NAMI_BUILD_ID_SECTION} stamps inside one kext "
+                    f"({found[2]} vs {rec[2]})"
+                )
+            found = rec
+    if found is None:
+        return None, None, None
+    return found
+
+
 def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None = None) -> ParsedKext:
     if isinstance(path_or_bytes, (bytes, bytearray)):
         buf = bytes(path_or_bytes)
@@ -412,6 +486,22 @@ def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None 
         version = "0.0.0"
 
     plat_provides, plat_requires = _parse_platform_abi_sections(sections, lbl)
+    bid_kind, bid_bytes, bid_uuid = _parse_build_id_sections(sections, lbl)
+
+    is_portable = bool(flags & NAMI_KEXT_F_PORTABLE)
+    is_build_bound = bool(flags & NAMI_KEXT_F_BUILD_BOUND)
+    if is_portable and is_build_bound:
+        raise KextLinkError(
+            f"{lbl}: kext '{name}@{version}' sets both NAMI_KEXT_F_PORTABLE and NAMI_KEXT_F_BUILD_BOUND"
+        )
+    if is_build_bound and bid_kind is None:
+        raise KextLinkError(
+            f"{lbl}: build-bound kext '{name}@{version}' is missing __DATA_CONST,{NAMI_BUILD_ID_SECTION} kernel stamp"
+        )
+    if bid_kind is not None and not is_build_bound:
+        raise KextLinkError(
+            f"{lbl}: kext '{name}@{version}' embeds __DATA_CONST,{NAMI_BUILD_ID_SECTION} without NAMI_KEXT_F_BUILD_BOUND"
+        )
 
     return ParsedKext(
         path=lbl,
@@ -424,6 +514,9 @@ def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None 
         meta_section_index=meta_sec.index,
         platform_provides=plat_provides,
         platform_requires=plat_requires,
+        build_id_kind=bid_kind,
+        build_id_bytes=bid_bytes,
+        build_id_uuid=bid_uuid,
     )
 
 
@@ -438,12 +531,36 @@ def read_kext_meta(path_or_bytes: str | os.PathLike[str] | bytes) -> dict:
         "version": k.meta_version,
         "kpi_abi_version": k.meta_kpi_abi,
         "flags": k.meta_flags,
+        "class": k.kext_class,
+        "build_id_kind": k.build_id_kind,
+        "kernel_uuid": k.build_id_uuid,
         "platform_provides": dict(k.platform_provides),
         "platform_requires": dict(k.platform_requires),
         "sections": [(s.segname, s.sectname, s.size) for s in k.sections if not s.is_debug],
         "undef_symbols": undef,
         "defined_symbols": defined,
     }
+
+
+def extract_kernel_uuid(kernel_path: str | os.PathLike[str]) -> str | None:
+    """Read uppercase LC_UUID from a 64-bit ARM64 Mach-O kernel binary, or None if absent."""
+    buf = Path(kernel_path).read_bytes()
+    if len(buf) < 32:
+        raise KextLinkError(f"{kernel_path}: truncated kernel Mach-O")
+    magic, cputype, _sub, _ft, ncmds, _sizeofcmds, _fl, _ = struct.unpack_from("<8I", buf, 0)
+    if magic != MH_MAGIC_64 or cputype != CPU_TYPE_ARM64:
+        raise KextLinkError(f"{kernel_path}: not a 64-bit ARM64 Mach-O kernel")
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(buf):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", buf, off)
+        if cmd == LC_UUID and cmdsize >= 24 and off + 24 <= len(buf):
+            return str(uuid.UUID(bytes=buf[off + 8 : off + 24])).upper()
+        if cmdsize < 8:
+            break
+        off += cmdsize
+    return None
 
 
 def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[str, int], int | None]:
@@ -461,6 +578,7 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
 
     segs: list[tuple[int, int, int, int]] = []  # (vmaddr, vmsize, fileoff, filesize)
     symtab_info: tuple[int, int, int, int] | None = None
+    kernel_uuid: str | None = None
     off = 32
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", buf, off)
@@ -469,6 +587,8 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
             segs.append((vmaddr, vmsize, fileoff, filesize))
         elif cmd == LC_SYMTAB:
             symtab_info = struct.unpack_from("<IIII", buf, off + 8)
+        elif cmd == LC_UUID and cmdsize >= 24 and off + 24 <= len(buf):
+            kernel_uuid = str(uuid.UUID(bytes=buf[off + 8 : off + 24])).upper()
         off += cmdsize
 
     if symtab_info is None:
@@ -511,16 +631,26 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
         if name not in syms and local_counts.get(name) == 1:
             syms[name] = val
 
-    # Read embedded `nami_kext_kernel_kpi_abi_version` uint32 if present in the kernel binary.
-    kpi_ver: int | None = None
-    abi_va = syms.get("_nami_kext_kernel_kpi_abi_version")
-    if abi_va is not None:
-        for vmaddr, vmsize, fileoff, filesize in segs:
-            if vmaddr <= abi_va < vmaddr + filesize and (abi_va - vmaddr) + 4 <= filesize:
-                kpi_ver = struct.unpack_from("<I", buf, fileoff + (abi_va - vmaddr))[0]
-                break
+    def _read_u32_sym(sym_name: str) -> int | None:
+        va = syms.get(sym_name)
+        if va is None:
+            return None
+        for vmaddr, _vmsize, fileoff, filesize in segs:
+            if vmaddr <= va < vmaddr + filesize and (va - vmaddr) + 4 <= filesize:
+                return struct.unpack_from("<I", buf, fileoff + (va - vmaddr))[0]
+        return None
 
-    result = KernelSymbols(syms, exported={n for n in exported if n in syms}, weak=weak)
+    # Read embedded `nami_kext_kernel_kpi_abi_version` and `nami_kext_kernel_build_policy`.
+    kpi_ver = _read_u32_sym("_nami_kext_kernel_kpi_abi_version")
+    build_policy = _read_u32_sym("_nami_kext_kernel_build_policy") or 0
+
+    result = KernelSymbols(
+        syms,
+        exported={n for n in exported if n in syms},
+        weak=weak,
+        kernel_uuid=kernel_uuid,
+        build_policy=build_policy,
+    )
     return result, kpi_ver
 
 
@@ -540,17 +670,19 @@ def read_header_kpi_abi_version(repo_root: Path = REPO_ROOT) -> int:
 def load_kpi_allowlist(
     exports_dir: str | os.PathLike[str] | None = None,
     extra_exports: list[str] | None = None,
+    *,
+    portable: bool = False,
 ) -> Callable[[str], bool]:
-    """Build strict kext KPI export predicate from `xnu/src/config/*.exports` or `kpi-exports.txt`.
+    """Build strict closed kext KPI export predicate from `xnu/src/config/*.exports` or `kpi-exports.txt`.
 
-    Permits:
-      - Apple arm64 kext exports (`config/*.exports`, excluding x86_64/Unused/Kasan/Kcov)
-      - NamiOS core ABI & KPI symbols (`_nami_*`, `_sysctl__nami_*`)
-      - XNU macro-expanded helpers (`FROM_MACROS`, matching `tools/layer-audit.py`)
-      - Any caller-specified `extra_exports`
-    Rejects all unexported XNU private symbols.
+    Closed list (SYS-61): unlisted `_nami_*` and `_sysctl__nami_*` symbols are REFUSED.
+    - When `portable=True`: permits only Apple public exports (`BSDKernel`, `IOKit`, `Libkern`, `Mach`,
+      excluding `Private` and `Unsupported`), explicitly listed `tools/nami-core.exports`, and
+      minimal compiler runtime helpers (no `FROM_MACROS`).
+    - When `portable=False` (`build-bound` / legacy unstamped): permits all arm64 `config/*.exports`,
+      explicitly listed `tools/nami-core.exports`, and `FROM_MACROS`.
     """
-    names: set[str] = set(FROM_MACROS)
+    names: set[str] = set(PORTABLE_RUNTIME_HELPERS if portable else FROM_MACROS)
     globs: list[str] = []
 
     if extra_exports:
@@ -562,16 +694,18 @@ def load_kpi_allowlist(
 
     exp_path = Path(exports_dir) if exports_dir else DEFAULT_EXPORTS_DIR
     files: list[Path] = []
+    excl_pat = (
+        r"\.x86_64|^Unused|^Kasan|^Kcov|^Private|^Unsupported"
+        if portable
+        else r"\.x86_64|^Unused|^Kasan|^Kcov"
+    )
     if exp_path.is_file():
         files = [exp_path]
     elif exp_path.is_dir():
         txt = exp_path / "kpi-exports.txt"
         exp_files = sorted(exp_path.glob("*.exports"))
         if exp_files:
-            files = [
-                f for f in exp_files
-                if not re.search(r"\.x86_64|^Unused|^Kasan|^Kcov", f.name)
-            ]
+            files = [f for f in exp_files if not re.search(excl_pat, f.name)]
             if exp_path.resolve() == DEFAULT_EXPORTS_DIR.resolve() and DEFAULT_CORE_EXPORTS.is_file():
                 files.append(DEFAULT_CORE_EXPORTS)
         elif txt.is_file():
@@ -600,21 +734,28 @@ def load_kpi_allowlist(
     def is_allowed(sym: str) -> bool:
         if sym in names:
             return True
-        if sym.startswith(("_nami_", "_sysctl__nami_")):
-            return True
         return any(fnmatch.fnmatchcase(sym, g) for g in globs)
 
     return is_allowed
 
 
-def dump_kpi_export_list(exports_dir: str | os.PathLike[str] | None = None) -> list[str]:
-    """Return sorted deduplicated export patterns from `xnu/src/config/*.exports` + `nami-core.exports`."""
+def dump_kpi_export_list(
+    exports_dir: str | os.PathLike[str] | None = None,
+    *,
+    portable: bool = True,
+) -> list[str]:
+    """Return sorted deduplicated export patterns from `xnu/src/config/*.exports` + `nami-core.exports`.
+
+    Defaults to `portable=True` (public Apple exports + `tools/nami-core.exports` only) for `nami-kext-sdk`.
+    """
     exp_path = Path(exports_dir) if exports_dir else DEFAULT_EXPORTS_DIR
+    excl_pat = (
+        r"\.x86_64|^Unused|^Kasan|^Kcov|^Private|^Unsupported"
+        if portable
+        else r"\.x86_64|^Unused|^Kasan|^Kcov"
+    )
     entries: set[str] = set()
-    files = [
-        f for f in sorted(exp_path.glob("*.exports"))
-        if not re.search(r"\.x86_64|^Unused|^Kasan|^Kcov", f.name)
-    ]
+    files = [f for f in sorted(exp_path.glob("*.exports")) if not re.search(excl_pat, f.name)]
     if exp_path.resolve() == DEFAULT_EXPORTS_DIR.resolve() and DEFAULT_CORE_EXPORTS.is_file():
         files.append(DEFAULT_CORE_EXPORTS)
     for f in files:
@@ -963,6 +1104,10 @@ def check_platform_abi(kexts: list[ParsedKext], kernel_syms: KernelSymbols) -> N
                 continue
             prov = by_name.get(plat)
             if prov is None:
+                errors.append(
+                    f"{k.path}: kext '{k.meta_name}@{k.meta_version}' is missing required platform "
+                    f"dependency '{plat}' (ABI v{req_ver})"
+                )
                 continue
             prov_ver = prov.platform_provides.get(plat)
             if prov_ver is None:
@@ -1009,6 +1154,48 @@ def check_platform_abi(kexts: list[ParsedKext], kernel_syms: KernelSymbols) -> N
         raise KextLinkError("\n".join(errors))
 
 
+def check_build_id(
+    kexts: list[ParsedKext],
+    kernel_syms: KernelSymbols,
+    *,
+    kernel_uuid: str | None = None,
+    allow_unstamped: bool = False,
+) -> None:
+    """Enforce SYS-61 two-class kext build binding and alpha5 transition rules.
+
+    - `portable` kexts (NAMI_KEXT_F_PORTABLE): work on every KPI v2 kernel with no LC_UUID check.
+    - `build-bound` kexts (NAMI_KEXT_F_BUILD_BOUND + __nami_build_id): must match the kernel's LC_UUID.
+    - `unstamped` pre-SYS-61 kexts (e.g. v27.3-alpha5): allowed on pre-SYS-61 kernels (`build_policy == 0`)
+      so existing alpha5 boot images remain editable; refused on post-SYS-61 kernels (`build_policy >= 1`).
+    """
+    eff_uuid = (kernel_uuid or kernel_syms.kernel_uuid or "").upper() or None
+    strict_post_sys61 = kernel_syms.build_policy >= 1
+    errors: list[str] = []
+
+    for k in kexts:
+        cls = k.kext_class
+        if cls == "portable":
+            continue
+        if cls == "build-bound":
+            if eff_uuid is not None and k.build_id_uuid != eff_uuid:
+                errors.append(
+                    f"{k.path}: build-bound kext '{k.meta_name}@{k.meta_version}' was built for kernel "
+                    f"UUID {k.build_id_uuid}, but target kernel has UUID {eff_uuid}; "
+                    f"download or rebuild the matching kext pack for this kernel"
+                )
+            continue
+        # Unstamped pre-SYS-61 kext
+        if strict_post_sys61 and not allow_unstamped:
+            errors.append(
+                f"{k.path}: kext '{k.meta_name}@{k.meta_version}' was built before SYS-61 "
+                f"(missing class/build stamp) and cannot link onto this kernel "
+                f"(UUID {eff_uuid or 'unknown'}); download the matching kext pack for this kernel release"
+            )
+
+    if errors:
+        raise KextLinkError("\n".join(errors))
+
+
 def _section_range(lay: _KextLayout, segnames: tuple[str, ...], sectname: str) -> tuple[int, int]:
     matches = [
         s for s in (lay.rx_secs + lay.ro_secs + lay.rw_secs)
@@ -1032,6 +1219,10 @@ def prelink_kexts(
     expected_abi: int | None = None,
     kernel_syms: dict[str, int] | None = None,
     extra_exports: list[str] | None = None,
+    kernel_uuid: str | None = None,
+    allow_unstamped: bool = False,
+    depends_map: dict[str, set[str] | list[str]] | None = None,
+    emit_deps: bool | None = None,
 ) -> tuple[bytes, dict]:
     """Prelink one or more `.kext` objects above `base_va` and return `(blob, info)`."""
     if not kext_paths:
@@ -1051,7 +1242,8 @@ def prelink_kexts(
     if expected_abi is None:
         expected_abi = binary_abi if binary_abi is not None else read_header_kpi_abi_version()
 
-    allow_fn = load_kpi_allowlist(exports_dir=exports_dir, extra_exports=extra_exports)
+    bb_allow_fn = load_kpi_allowlist(exports_dir=exports_dir, extra_exports=extra_exports, portable=False)
+    portable_allow_fn = load_kpi_allowlist(exports_dir=exports_dir, extra_exports=extra_exports, portable=True)
 
     parsed: list[ParsedKext] = []
     seen_names: set[str] = set()
@@ -1067,15 +1259,29 @@ def prelink_kexts(
             )
         parsed.append(k)
 
+    if depends_map:
+        for k in parsed:
+            missing = sorted(d for d in depends_map.get(k.meta_name, ()) if d not in seen_names)
+            if missing:
+                raise KextLinkError(
+                    f"{k.path}: kext '{k.meta_name}@{k.meta_version}' is missing required "
+                    f"dependency(ies): {', '.join(missing)}"
+                )
+
     warnings = check_kernel_collisions(parsed, kernel_syms)
     for w in warnings:
         print(f"nami-kext-link: WARNING: {w}", file=sys.stderr)
 
+    check_build_id(parsed, kernel_syms, kernel_uuid=kernel_uuid, allow_unstamped=allow_unstamped)
     check_platform_abi(parsed, kernel_syms)
 
-    manifest_raw_size = MANIFEST_SIZE + len(parsed) * ENTRY_SIZE
+    include_deps = (kernel_syms.build_policy >= 1) if emit_deps is None else bool(emit_deps)
+    manifest_raw_size = MANIFEST_SIZE + len(parsed) * ENTRY_SIZE + (len(parsed) * 8 if include_deps else 0)
     manifest_pages = align_up(manifest_raw_size, PAGE_SIZE)
     payload_start_va = base_va + manifest_pages
+
+    def _allow_for(k: ParsedKext) -> Callable[[str], bool]:
+        return portable_allow_fn if k.kext_class == "portable" else bb_allow_fn
 
     # Pass 1: build layouts (retry once if any BRANCH26 needs veneers exceeding initial padding)
     reserve_veneers = [0] * len(parsed)
@@ -1126,6 +1332,7 @@ def prelink_kexts(
         # Check all symbols and determine if any BRANCH26 exceeds ±128 MiB
         need_retry = False
         for li, lay in enumerate(layouts):
+            lay_allow_fn = _allow_for(lay.kext)
             needed_veneers: set[int] = set()
             for sec in lay.rx_secs:
                 pending_addend = 0
@@ -1135,7 +1342,7 @@ def prelink_kexts(
                         continue
                     if r_type == ARM64_RELOC_BRANCH26:
                         if r_ext:
-                            tva = _resolve_sym_va(lay, lay.kext.symbols[r_sym], peer_syms, kernel_syms, allow_fn, allow_private) + pending_addend
+                            tva = _resolve_sym_va(lay, lay.kext.symbols[r_sym], peer_syms, kernel_syms, lay_allow_fn, allow_private) + pending_addend
                         else:
                             tsec = lay.kext.sections[r_sym - 1]
                             tva = tsec.new_va + pending_addend
@@ -1150,13 +1357,36 @@ def prelink_kexts(
         if not need_retry:
             break
 
+    # Compute per-kext dependency bitmask (SYS-61 step 4) from peer symbol imports,
+    # platform ABI requirements, and any explicit depends_map.
+    idx_by_name = {k.meta_name: i for i, k in enumerate(parsed)}
+    dep_masks: list[int] = []
+    for li, k in enumerate(parsed):
+        mask = 0
+        for sym in k.symbols:
+            if sym.is_undef and sym.name and sym.name not in kernel_syms.exported:
+                owner_info = peer_owners.get(sym.name)
+                if owner_info is not None:
+                    oname = owner_info[0]
+                    if oname != k.meta_name and oname in idx_by_name:
+                        mask |= 1 << idx_by_name[oname]
+        for plat in k.platform_requires:
+            if plat != k.meta_name and plat in idx_by_name:
+                mask |= 1 << idx_by_name[plat]
+        if depends_map:
+            for dep in depends_map.get(k.meta_name, ()):
+                if dep != k.meta_name and dep in idx_by_name:
+                    mask |= 1 << idx_by_name[dep]
+        dep_masks.append(mask)
+
     # Pass 2: materialize segments and apply all ARM64 relocations
     region_size = end_va - base_va
     blob = bytearray(region_size)
     entries_bytes = bytearray()
     kext_summaries: list[dict] = []
 
-    for lay in layouts:
+    for li, lay in enumerate(layouts):
+        allow_fn = _allow_for(lay.kext)
         rx_buf = bytearray(lay.text_size)
         ro_buf = bytearray(lay.ro_size)
         rw_buf = bytearray(lay.rw_size)
@@ -1397,7 +1627,9 @@ def prelink_kexts(
         kext_summaries.append({
             "name": lay.kext.meta_name,
             "version": lay.kext.meta_version,
+            "class": lay.kext.kext_class,
             "kpi_abi_version": lay.kext.meta_kpi_abi,
+            "depends": [parsed[j].meta_name for j in range(len(parsed)) if dep_masks[li] & (1 << j)],
             "text_rx": (hex(lay.text_va), hex(lay.text_size)),
             "data_const_ro": (hex(lay.ro_va), hex(lay.ro_size)),
             "data_rw": (hex(lay.rw_va), hex(lay.rw_size)),
@@ -1415,7 +1647,13 @@ def prelink_kexts(
             },
         })
 
-    manifest, crc32 = pack_manifest(expected_abi, base_va, region_size, bytes(entries_bytes))
+    manifest, crc32 = pack_manifest(
+        expected_abi,
+        base_va,
+        region_size,
+        bytes(entries_bytes),
+        dep_masks=dep_masks if include_deps else None,
+    )
     blob[0:len(manifest)] = manifest
 
     info = {
@@ -1424,25 +1662,42 @@ def prelink_kexts(
         "manifest_crc32": hex(crc32),
         "expected_abi": expected_abi,
         "count": len(parsed),
+        "has_deps": include_deps,
         "kexts": kext_summaries,
         "warnings": warnings,
     }
     return bytes(blob), info
 
 
-def pack_manifest(abi: int, region_va: int, region_size: int, entries: bytes) -> tuple[bytes, int]:
-    """The header and entry table at the start of a kext region, and their CRC32."""
-    head = [NAMI_KEXT_MAGIC, NAMI_KEXT_MANIFEST_VERSION, abi, len(entries) // ENTRY_SIZE, MANIFEST_SIZE, ENTRY_SIZE, 0,
+def pack_manifest(
+    abi: int,
+    region_va: int,
+    region_size: int,
+    entries: bytes,
+    *,
+    dep_masks: list[int] | None = None,
+) -> tuple[bytes, int]:
+    """The header, entry table, and optional dependency bitmasks at the start of a kext region, and their CRC32."""
+    count = len(entries) // ENTRY_SIZE
+    flags = 0
+    dep_bytes = b""
+    if dep_masks is not None:
+        if len(dep_masks) != count:
+            raise KextLinkError(f"dep_masks length {len(dep_masks)} != entry count {count}")
+        flags |= NAMI_KEXT_MANIFEST_F_DEPS
+        dep_bytes = struct.pack(f"<{count}Q", *(int(m) & 0xFFFFFFFFFFFFFFFF for m in dep_masks)) if count else b""
+    tail = entries + dep_bytes
+    head = [NAMI_KEXT_MAGIC, NAMI_KEXT_MANIFEST_VERSION, abi, count, MANIFEST_SIZE, ENTRY_SIZE, flags,
             region_va, region_size, 0, 0]
-    head[9] = compute_manifest_crc32(struct.pack(MANIFEST_FMT, *head), entries)
-    return struct.pack(MANIFEST_FMT, *head) + entries, head[9]
+    head[9] = compute_manifest_crc32(struct.pack(MANIFEST_FMT, *head), tail)
+    return struct.pack(MANIFEST_FMT, *head) + tail, head[9]
 
 
 def verify_manifest(blob: bytes, expected_base_va: int | None = None) -> dict:
     """Validate a serialized NAMIKEXT manifest blob (mirrors core/nami_kext.c checks)."""
     if len(blob) < MANIFEST_SIZE:
         raise KextLinkError("corrupt manifest: truncated header")
-    magic, ver, abi, count, hdr_sz, ent_sz, _res, reg_va, reg_sz, stored_crc, _pad = struct.unpack_from(
+    magic, ver, abi, count, hdr_sz, ent_sz, flags, reg_va, reg_sz, stored_crc, _pad = struct.unpack_from(
         MANIFEST_FMT, blob, 0
     )
     if magic != NAMI_KEXT_MAGIC:
@@ -1451,20 +1706,25 @@ def verify_manifest(blob: bytes, expected_base_va: int | None = None) -> dict:
         raise KextLinkError(f"corrupt manifest: bad version/sizes ({ver}, {hdr_sz}, {ent_sz})")
     if count > NAMI_KEXT_MAX_BUNDLED:
         raise KextLinkError(f"corrupt manifest: count {count} > {NAMI_KEXT_MAX_BUNDLED}")
+    if flags & ~NAMI_KEXT_MANIFEST_F_DEPS:
+        raise KextLinkError(f"corrupt manifest: unsupported flags {flags:#x}")
     if expected_base_va is not None and reg_va != expected_base_va:
         raise KextLinkError(f"corrupt manifest: region_vmaddr {reg_va:#x} != {expected_base_va:#x}")
     if reg_sz != len(blob) or (reg_va & PAGE_MASK) or (reg_sz & PAGE_MASK):
         raise KextLinkError(f"corrupt manifest: invalid region bounds ({reg_va:#x}, {reg_sz:#x}, blob={len(blob):#x})")
+    has_deps = bool(flags & NAMI_KEXT_MANIFEST_F_DEPS)
     ent_end = MANIFEST_SIZE + count * ENTRY_SIZE
-    if ent_end > len(blob):
+    tail_end = ent_end + (count * 8 if has_deps else 0)
+    if tail_end > len(blob):
         raise KextLinkError("corrupt manifest: truncated entry table")
     hdr_zero = struct.pack(
-        MANIFEST_FMT, magic, ver, abi, count, hdr_sz, ent_sz, _res, reg_va, reg_sz, 0, _pad
+        MANIFEST_FMT, magic, ver, abi, count, hdr_sz, ent_sz, flags, reg_va, reg_sz, 0, _pad
     )
-    want_crc = compute_manifest_crc32(hdr_zero, blob[MANIFEST_SIZE:ent_end])
+    want_crc = compute_manifest_crc32(hdr_zero, blob[MANIFEST_SIZE:tail_end])
     if want_crc != stored_crc:
         raise KextLinkError(f"corrupt manifest: CRC32 mismatch ({stored_crc:#x} != {want_crc:#x})")
 
+    dep_masks = list(struct.unpack_from(f"<{count}Q", blob, ent_end)) if (has_deps and count) else [0] * count
     entries = []
     for i in range(count):
         eo = MANIFEST_SIZE + i * ENTRY_SIZE
@@ -1476,6 +1736,7 @@ def verify_manifest(blob: bytes, expected_base_va: int | None = None) -> dict:
             "version": version,
             "kpi_abi_version": vals[2],
             "flags": vals[3],
+            "dep_mask": dep_masks[i],
             "text_rx": (vals[4], vals[5]),
             "data_const_ro": (vals[6], vals[7]),
             "data_rw": (vals[8], vals[9]),
@@ -1487,9 +1748,15 @@ def verify_manifest(blob: bytes, expected_base_va: int | None = None) -> dict:
             "sec_xnu_init": (vals[20], vals[21]),
             "sec_meta": (vals[22], vals[23]),
         })
+    names = [e["name"] for e in entries]
+    for e in entries:
+        m = e["dep_mask"]
+        e["depends"] = [names[j] for j in range(count) if m & (1 << j)]
     return {
         "version": ver,
         "kpi_abi_version": abi,
+        "flags": flags,
+        "has_deps": has_deps,
         "count": count,
         "region_vmaddr": reg_va,
         "region_vmsize": reg_sz,
@@ -1537,7 +1804,12 @@ def main() -> int:
     try:
         if args.cmd == "inspect":
             meta = read_kext_meta(args.kext)
-            print(f"{meta['name']}@{meta['version']} (kpi_abi={meta['kpi_abi_version']}, flags={meta['flags']:#x})")
+            cls = meta["class"]
+            ku = f", kernel_uuid={meta['kernel_uuid']}" if meta["kernel_uuid"] else ""
+            print(
+                f"{meta['name']}@{meta['version']} "
+                f"(class={cls}, kpi_abi={meta['kpi_abi_version']}, flags={meta['flags']:#x}{ku})"
+            )
             if meta["platform_provides"]:
                 prov_s = ", ".join(f"{p}=v{v}" for p, v in sorted(meta["platform_provides"].items()))
                 print(f"  platform_provides: {prov_s}")

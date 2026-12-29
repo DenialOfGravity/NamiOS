@@ -292,7 +292,7 @@ st_write(uint8_t reg, const uint8_t *data, unsigned n)
 	buf[len] = st_sum(buf, len);
 	len = (len + 1u + 3u) & ~3u;
 	int err = st_xfer(true, buf, len);
-	delay(100);
+	nami_kpi_delay_us(100);
 	return err;
 }
 
@@ -312,7 +312,7 @@ st_read(uint8_t reg, uint8_t *out, unsigned n)
 		if (err) {
 			return err;
 		}
-		delay(reg == SEC_READ_ALL_EVENT ? 500 : 100);     /* sec_ts_spi_delay */
+		nami_kpi_delay_us(reg == SEC_READ_ALL_EVENT ? 500 : 100);     /* sec_ts_spi_delay */
 		memset(rx, 0, sizeof(rx));
 		err = st_xfer(false, rx, rlen);
 		if (err) {
@@ -327,7 +327,7 @@ st_read(uint8_t reg, uint8_t *out, unsigned n)
 			printf("SWEET SECTS: read %#x bad frame %02x %02x %02x %02x %02x %02x %02x\n",
 			    reg, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6]);
 		}
-		delay(1000);
+		nami_kpi_delay_us(1000);
 	}
 	return EIO;
 }

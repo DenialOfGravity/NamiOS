@@ -293,6 +293,7 @@ int main(void) {{
                 base_va=base_va,
                 expected_abi=2,
                 kernel_syms=kernel_syms,
+                extra_exports=["_nami_far_target"],
             )
 
         self.assertEqual(info["count"], 1)
@@ -1324,7 +1325,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertEqual(e2["QcomSoC"]["version"], e1["QcomSoC"]["version"])
             self.assertEqual(e2["QcomSoC"]["kpi_abi_version"], 2)
             self.assertEqual(e2["NamiPanelS6E3HC2"]["git_sha"], s1["git_sha"])
-            self.assertEqual(e2["NamiPanelS6E3HC2"]["version"], "2.0.0")
+            self.assertEqual(e2["NamiPanelS6E3HC2"]["version"], e1["NamiPanelS6E3HC2"]["version"])
             self.assertEqual(e2["NamiPanelS6E3HC2"]["kpi_abi_version"], 2)
             self.assertFalse(e2["NamiPanelS6E3HC2"]["dirty"])
             self.assertEqual(s2["prelink_check"]["count"], 2)

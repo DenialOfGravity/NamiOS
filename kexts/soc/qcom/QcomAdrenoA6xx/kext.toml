@@ -4,12 +4,20 @@
 name = "QcomAdrenoA6xx"
 version = "2.0.2"
 kpi_abi_version = 2
+class = "build-bound"
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
 depends = ["QcomSoC"]
+provides = [
+  "nami_gpu_caps",
+  "nami_gpu_pm_ops",
+  "nami_gpu_scanout_ops",
+  "nami_gpu_surface_mem_ops",
+  "nami_gpu_surface_ops",
+]
 description = "Qualcomm Adreno A6xx GPU, GMU, LLCC, memory pool, and IOAcceleratorES"
 feature = "graphics"
 sources = [

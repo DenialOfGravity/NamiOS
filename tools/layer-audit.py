@@ -635,9 +635,10 @@ def audit_kexts_dir(
             if sym.is_undef and sym.name and sym.name in periph_defs:
                 call_entries.add(f'call qcom/{k.meta_name} {sym.name} ({periph_defs[sym.name]})')
 
-    # 2. Strict KPI allowlist check on all non-peer undefined symbols
+    # 2. Strict KPI allowlist check on all non-peer undefined symbols (closed list + portable class)
     try:
-        allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir)
+        bb_allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir, portable=False)
+        portable_allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir, portable=True)
     except nkl.KextLinkError as exc:
         die(str(exc), code=2)
     kpi_entries = set()
@@ -645,6 +646,7 @@ def audit_kexts_dir(
     dep_syms = deprecated_v1_symbols(root)
     for k in parsed:
         layer = layers_by_name[k.meta_name]
+        allow_fn = portable_allow_fn if k.kext_class == 'portable' else bb_allow_fn
         for sym in k.symbols:
             if sym.is_undef and sym.name and sym.name not in peer_defs:
                 if not allow_fn(sym.name):

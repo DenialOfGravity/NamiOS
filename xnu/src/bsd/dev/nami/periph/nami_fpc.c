@@ -48,8 +48,17 @@ extern void thread_deallocate(thread_t);
 #define FPC_STORM_N     100u
 #define FPC_STORM_MS    100u
 
-static LCK_GRP_DECLARE(fpc_grp, "sweet-fpc");
-static LCK_MTX_DECLARE(fpc_lock, &fpc_grp);
+static lck_grp_t *fpc_grp;
+static lck_mtx_t *fpc_lock;
+
+static void
+fpc_init_locks(void)
+{
+	if (fpc_lock == NULL) {
+		fpc_grp = lck_grp_alloc_init("sweet-fpc", LCK_GRP_ATTR_NULL);
+		fpc_lock = lck_mtx_alloc_init(fpc_grp, LCK_ATTR_NULL);
+	}
+}
 static bool fpc_fdt_done;
 static bool fpc_fdt_ok;
 static bool fpc_pins_ok;
@@ -153,11 +162,11 @@ fpc_reset(void)
 	(void)nami_gpio_config(fpc_pin_irq, NAMI_GPIO_DIR_IN, NAMI_GPIO_PULL_DOWN, 2u, 0u);
 	/* rst pin: function 0, output, 2 mA, no pull; out level set before the output is enabled */
 	(void)nami_gpio_config(fpc_pin_rst, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH, NAMI_GPIO_PULL_NONE, 2u, 0u);
-	delay(100);
+	nami_kpi_delay_us(100);
 	fpc_rst_set(false);
-	delay(5000);
+	nami_kpi_delay_us(5000);
 	fpc_rst_set(true);
-	delay(5000);
+	nami_kpi_delay_us(5000);
 	(void)nami_gpio_get_info(fpc_pin_rst, &r1);
 	(void)nami_gpio_get_info(fpc_pin_irq, &i1);
 	printf("SWEET FPC reset done irq=%u (gpio%u cfg %#x->%#x, gpio%u cfg %#x->%#x)\n", fpc_level(),
@@ -281,10 +290,10 @@ sweet_fpc_kset(int value)
 	if (value & ~3) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&fpc_lock);
+	lck_mtx_lock(fpc_lock);
 	fpc_map();
 	if (!fpc_pins_ok) {
-		lck_mtx_unlock(&fpc_lock);
+		lck_mtx_unlock(fpc_lock);
 		return ENXIO;
 	}
 	if (value & 1) {
@@ -294,7 +303,7 @@ sweet_fpc_kset(int value)
 		fpc_irq_enable(value & 2);
 	}
 	fpc_mode = value;
-	lck_mtx_unlock(&fpc_lock);
+	lck_mtx_unlock(fpc_lock);
 	return 0;
 }
 
@@ -330,10 +339,10 @@ sysctl_sweet_fpc_wait SYSCTL_HANDLER_ARGS
 	if (ms < 1 || ms > 60000) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&fpc_lock);
+	lck_mtx_lock(fpc_lock);
 	fpc_map();
 	fpc_storm_unmask();     /* 1193 */
-	lck_mtx_unlock(&fpc_lock);
+	lck_mtx_unlock(fpc_lock);
 	if (!fpc_pins_ok) {
 		return ENXIO;
 	}
@@ -406,10 +415,10 @@ sysctl_sweet_fpc_wait_edge SYSCTL_HANDLER_ARGS
 	if (ms < 0 || ms > 60000) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&fpc_lock);
+	lck_mtx_lock(fpc_lock);
 	fpc_map();
 	fpc_storm_unmask();
-	lck_mtx_unlock(&fpc_lock);
+	lck_mtx_unlock(fpc_lock);
 	if (!fpc_pins_ok) {
 		return ENXIO;
 	}
@@ -458,16 +467,16 @@ sysctl_sweet_fpc_state SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char s[200];
-	lck_mtx_lock(&fpc_lock);
+	lck_mtx_lock(fpc_lock);
 	fpc_map();
 	if (!fpc_pins_ok) {
-		lck_mtx_unlock(&fpc_lock);
+		lck_mtx_unlock(fpc_lock);
 		return ENXIO;
 	}
 	struct nami_gpio_info rinfo, iinfo;
 	(void)nami_gpio_get_info(fpc_pin_rst, &rinfo);
 	(void)nami_gpio_get_info(fpc_pin_irq, &iinfo);
-	lck_mtx_unlock(&fpc_lock);
+	lck_mtx_unlock(fpc_lock);
 	snprintf(s, sizeof(s), "rst=gpio%u out=%u oe=%u cfg=%#x irq=gpio%u in=%u cfg=%#x intr=%#x irqs=%u mode=%d storms=%u masked=%d",
 	    fpc_pin_rst, rinfo.out_val, rinfo.is_output, rinfo.raw_cfg, fpc_pin_irq, iinfo.in_val, iinfo.raw_cfg, iinfo.raw_irq,
 	    fpc_irqs, fpc_mode, fpc_storms, fpc_storm_masked ? 1 : 0);
@@ -491,9 +500,9 @@ sweet_fpc_irq_count_kern(void)
 int
 sweet_fpc_level_kern(void)
 {
-	lck_mtx_lock(&fpc_lock);
+	lck_mtx_lock(fpc_lock);
 	fpc_map();
-	lck_mtx_unlock(&fpc_lock);
+	lck_mtx_unlock(fpc_lock);
 	if (!fpc_pins_ok) {
 		return 0;
 	}
@@ -509,10 +518,10 @@ sweet_fpc_wait_kern(int ms)
 	if (ms > 60000) {
 		ms = 60000;
 	}
-	lck_mtx_lock(&fpc_lock);
+	lck_mtx_lock(fpc_lock);
 	fpc_map();
 	fpc_storm_unmask();
-	lck_mtx_unlock(&fpc_lock);
+	lck_mtx_unlock(fpc_lock);
 	if (!fpc_pins_ok) {
 		return -1;
 	}
@@ -563,10 +572,10 @@ sweet_fpc_wait_edge_kern(int ms)
 	if (ms > 60000) {
 		ms = 60000;
 	}
-	lck_mtx_lock(&fpc_lock);
+	lck_mtx_lock(fpc_lock);
 	fpc_map();
 	fpc_storm_unmask();
-	lck_mtx_unlock(&fpc_lock);
+	lck_mtx_unlock(fpc_lock);
 	if (!fpc_pins_ok) {
 		return -1;
 	}
@@ -607,7 +616,6 @@ sweet_fpc_wait_edge_kern(int ms)
 	return result;
 }
 
-#include <kern/startup.h>
 #include "nami_startup.h"
 #include "nami_touchid.h"
 
@@ -622,9 +630,15 @@ static const struct nami_fpc_irq_ops sweet_fpc_irq_ops = {
 static void
 sweet_fpc_register_early(void)
 {
+	fpc_init_locks();
+	NAMI_SYSCTL_REGISTER(_nami_input, fpc);
+	NAMI_SYSCTL_REGISTER(_nami_input, fpc_irq);
+	NAMI_SYSCTL_REGISTER(_nami_input, fpc_wait);
+	NAMI_SYSCTL_REGISTER(_nami_input, fpc_wait_edge);
+	NAMI_SYSCTL_REGISTER(_nami_input, fpc_state);
 	nami_fpc_irq_register(&sweet_fpc_irq_ops);
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_fpc_register_early);
+NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "fpc-early", sweet_fpc_register_early);
 
 static void
 sweet_fpc_register_hooks(void)

@@ -44,14 +44,28 @@ They apply to `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/n
    imports from and no other. [`tools/nami_links.py`](../tools/nami_links.py), run by `layer-audit.py` and
    `build-device-kexts.py`, reads the built `.kext` files; the links that are left from before SYS-62 are listed in
    `tools/layer-audit.allow`.
-4. **Only functions kexts may use.** Take what Apple exports (`xnu/src/config/*.exports`; `BSDKernel`, `IOKit`, `Libkern` and
-   `Mach` before `Private` and `Unsupported`). For anything else there is
-   [`core/nami_kpi.h`](../xnu/src/bsd/dev/nami/core/nami_kpi.h). A new `core/` function that kexts call also needs a line in
+4. **Only functions kexts may use (closed KPI export list, SYS-61).** Take what Apple exports (`xnu/src/config/*.exports`;
+   `BSDKernel`, `IOKit`, `Libkern` and `Mach` before `Private` and `Unsupported`). For anything else there is
+   [`core/nami_kpi.h`](../xnu/src/bsd/dev/nami/core/nami_kpi.h). Unlisted `_nami_*` and `_sysctl__nami_*` symbols are
+   **refused**: every `core/` symbol callable by a kext must be listed explicitly in
    [`tools/nami-core.exports`](../tools/nami-core.exports).
-5. **No board facts in code.** Addresses, interrupts and SMMU stream IDs come from `nami_soc_{pa,irq,stream}()` or the live
+5. **Two kext classes (SYS-61, KPI ABI stays `2`).** Every `kext.toml` declares `class = "portable"` or `class = "build-bound"`:
+   - **`portable`** (default for third-party `nami-kext-sdk` kexts; used by all 3 data profiles and all 7 standalone peripheral
+     ICs): compiled with public `Kernel.framework/Headers` + NamiOS `core/` headers only (zero `XNU_KERNEL_PRIVATE`,
+     `KERNEL_PRIVATE`, `PRIVATE`, or `PrivateHeaders`), closed public Apple + `tools/nami-core.exports` allowlist, stamped with
+     `NAMI_KEXT_F_PORTABLE`. Works on **every** KPI v2 kernel without rebuilding.
+   - **`build-bound`** (used by the 10 SoC/base/PMIC kexts that need private XNU structs or headers): allowed
+     `XNU_KERNEL_PRIVATE` + `EXPORT_HDRS`, stamped with `NAMI_KEXT_F_BUILD_BOUND` + the kernel's `LC_UUID` in
+     `__DATA_CONST,__nami_build_id` (keeping `struct nami_kext_meta` at 96 bytes). Checked by `nami-kext-link.py`,
+     `mkimage.py`, and the installer; mismatches are refused with a clear message naming the release needed. When a user updates
+     their kernel, the installer pairs the matching build-bound kext pack automatically while portable kexts stay unchanged.
+   - **Pre-SYS-61 (`v27.3-alpha5`) transition:** unstamped alpha5 kexts remain linkable onto alpha5 kernels so existing alpha5
+     boot images stay editable in the installer, and are refused on post-SYS-61 kernels.
+6. **No board facts in code.** Addresses, interrupts and SMMU stream IDs come from `nami_soc_{pa,irq,stream}()` or the live
    Linux device tree (`core/nami_fdt.h`). Register offsets inside a block may stay in the driver.
-6. **Missing hardware is normal.** Log one line and do not start. Never panic.
-7. **Apple's files stay as they are.** Driver logic lives in our own files.
+7. **Missing hardware is normal.** Log one line, call `nami_iface_decline("nami_..._ops", "chip-absent")` (so
+   `nami.debug.ifaces` shows `declined`, not an error), and do not start. Never panic.
+8. **Apple's files stay as they are.** Driver logic lives in our own files.
 
 ### Kernel functions for drivers on any SoC
 
@@ -339,10 +353,15 @@ NAMI_DEVICE=redfin bash shim/build.sh payload.bin boot.img
 
 `shim/build.sh` needs AOSP's `mkbootimg` and `avbtool` (set `MKBOOTIMG` and `AVBTOOL` if they are not in your `PATH`).
 
-**At boot** the kernel ([`core/nami_kext.c`](../xnu/src/bsd/dev/nami/core/nami_kext.c)) checks the CRC of the kext list and each
-kext's ABI number, makes code read-only and data non-executable, and then runs the entry points: device-tree resolvers, C++
-constructors, IOKit classes, root disks, startup entries by rank. A rejected kext never becomes executable. On the phone,
-`sysctl nami.board.kexts` lists what was loaded.
+**At boot** the kernel ([`core/nami_kext.c`](../xnu/src/bsd/dev/nami/core/nami_kext.c)) checks the CRC of the kext list, each
+kext's ABI number, and the manifest's per-kext dependency bitmask (`NAMI_KEXT_MANIFEST_F_DEPS`). If a kext is refused at boot,
+no kext that depends on it starts either (one `NAMI KEXT: skipped ...` line is logged per skipped dependent, and its pages stay
+non-executable). Accepted kexts get strict W^X page protections, then run their entry points: device-tree resolvers, C++
+constructors, IOKit classes, root disks, startup entries by rank. On the phone:
+- `sysctl nami.board.kexts` lists what was loaded or skipped.
+- `sysctl nami.debug.ifaces` lists every `core/` interface (`state=ok|declined|rejected|none`, owning `kext=...`, and any
+  rejection detail). Compare it against `provides = [...]` in `kexts/**/kext.toml` with
+  `python3 tools/check-kext-ifaces.py --device redfin --live`.
 
 ---
 

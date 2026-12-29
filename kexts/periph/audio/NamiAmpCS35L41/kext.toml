@@ -2,14 +2,16 @@
 
 [kext]
 name = "NamiAmpCS35L41"
-version = "2.0.0"
+version = "2.0.1"
 kpi_abi_version = 2
+class = "portable"
 category = "periph/audio"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
 depends = []
+provides = ["nami_amp_ops"]
 description = "Cirrus Logic CS35L41 stereo speaker amplifiers & Halo DSP"
 feature = "speakers"
 sources = [

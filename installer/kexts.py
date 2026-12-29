@@ -49,10 +49,12 @@ class KextFile:
     version: str
     abi: int
     size: int
+    kext_class: str = "unstamped"
+    kernel_uuid: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "version": self.version, "abi": self.abi, "size": self.size,
-                "path": str(self.path)}
+                "class": self.kext_class, "kernel_uuid": self.kernel_uuid, "path": str(self.path)}
 
 
 @lru_cache(maxsize=512)
@@ -65,7 +67,10 @@ def _read(path: Path, _mtime: int, size: int) -> KextFile:
         meta = nkl.read_kext_meta(raw)
     except nkl.KextLinkError as exc:
         raise InstallerError(f"{path.name} is not a NamiOS kext ({str(exc).removeprefix('<memory>: ')}).") from exc
-    return KextFile(hashlib.sha256(raw).hexdigest(), path, meta["name"], meta["version"], meta["kpi_abi_version"], len(raw))
+    return KextFile(
+        hashlib.sha256(raw).hexdigest(), path, meta["name"], meta["version"], meta["kpi_abi_version"], len(raw),
+        meta.get("class", "unstamped"), meta.get("kernel_uuid") or "",
+    )
 
 
 def read_kext(path: Path) -> KextFile:
@@ -336,6 +341,17 @@ class KextManager:
             if img.abi is not None and k.abi != img.abi:
                 raise InstallerError(f"{k.name} {k.version} is for kernel interface {k.abi}, and this image's kernel has {img.abi}. "
                                      "Build a new system from the release it belongs to.")
+            if k.kext_class == "build-bound" and img.kernel_uuid and k.kernel_uuid.upper() != img.kernel_uuid.upper():
+                raise InstallerError(
+                    f"{k.name} {k.version} is tied to kernel build {k.kernel_uuid}, "
+                    f"but {img.path.name} has kernel build {img.kernel_uuid}. "
+                    "Download the matching kext pack for this kernel release."
+                )
+            if k.kext_class == "unstamped" and img.build_policy >= 1:
+                raise InstallerError(
+                    f"{k.name} {k.version} was built before SYS-61 (no class/build stamp) and cannot be linked onto "
+                    f"{img.path.name}. Download the matching kext pack for this kernel release."
+                )
         if out is None:
             stem = re.sub(r"-kexts-\d{8}-\d{6}$", "", img.path.stem)
             out = self.output_dir / f"{stem}-kexts-{datetime.datetime.now():%Y%m%d-%H%M%S}.img"

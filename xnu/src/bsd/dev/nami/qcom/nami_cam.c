@@ -4660,6 +4660,7 @@ sweet_cam_init(void)
 	    !nami_soc_pa(NAMI_PA_SPMI_CORE, &sp_core_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &sp_cnfg_pa)) {
 		printf("SWEET CAM: missing board address, skipping\n");
+		nami_iface_decline("nami_camera_ops", "chip-absent");
 		return;
 	}
 	sweet_cam_ops.flags = (camdev && cm.mode >= 2) ? 0u : NAMI_CAM_OPS_F_NO_DEV;

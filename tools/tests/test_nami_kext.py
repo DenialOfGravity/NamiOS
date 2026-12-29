@@ -293,6 +293,7 @@ int main(void) {{
                 base_va=base_va,
                 expected_abi=2,
                 kernel_syms=kernel_syms,
+                extra_exports=["_nami_far_target"],
             )
 
         self.assertEqual(info["count"], 1)

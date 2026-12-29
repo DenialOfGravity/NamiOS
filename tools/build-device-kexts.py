@@ -48,6 +48,8 @@ def _load_mod(name: str, path: Path):
     return mod
 
 
+VALID_KEXT_CLASSES = ("portable", "build-bound")
+
 EXTERNAL_KEXT_OPTIONS = (
     "config_nami_drivers",
     "config_nami_corecrypto",
@@ -147,6 +149,12 @@ def _normalize_kext_entry(
     if not isinstance(depends, list):
         raise RuntimeError(f"{manifest_path}: kext '{name}' has invalid 'depends'")
 
+    provides = kd.get("provides", [])
+    if not isinstance(provides, list) or not all(isinstance(x, str) and x.strip() for x in provides):
+        raise RuntimeError(f"{manifest_path}: kext '{name}' has invalid 'provides' (expected list of interface names)")
+    if len(set(provides)) != len(provides):
+        raise RuntimeError(f"{manifest_path}: kext '{name}' has duplicate entries in 'provides'")
+
     missing_files: list[str] = []
     resolved_sources: list[Path] = []
     repo_rel_sources: list[str] = []
@@ -192,15 +200,28 @@ def _normalize_kext_entry(
             )
         plat_abi = int(raw_plat_abi)
 
+    raw_class = kd.get("class")
+    if raw_class is None:
+        kext_class = "portable"
+    else:
+        if not isinstance(raw_class, str) or raw_class not in VALID_KEXT_CLASSES:
+            raise RuntimeError(
+                f"{manifest_path}: kext '{name}' has invalid 'class': {raw_class!r} "
+                f"(expected one of {', '.join(VALID_KEXT_CLASSES)})"
+            )
+        kext_class = raw_class
+
     out = dict(kd)
     out["name"] = name
     out["version"] = version
     out["kpi_abi_version"] = raw_abi
+    out["class"] = kext_class
     out["in_tree"] = bool(kd.get("in_tree", True))
     out["generic"] = bool(kd.get("generic", False))
     out["platform"] = is_platform
     out["platform_abi_version"] = plat_abi
     out["depends"] = list(depends)
+    out["provides"] = list(provides)
     out["sources"] = list(sources_raw)
     out["include_dirs"] = list(include_dirs_raw)
     out["extra_cflags"] = list(extra_cflags)
@@ -638,6 +659,8 @@ def _load_existing_kext_entries(
             "filename": filename,
             "version": ent.get("version"),
             "kpi_abi_version": ent.get("kpi_abi_version"),
+            "class": ent.get("class"),
+            "kernel_uuid": ent.get("kernel_uuid"),
             "platform_provides": dict(ent.get("platform_provides") or {}),
             "platform_requires": dict(ent.get("platform_requires") or {}),
             "sha256": sha,
@@ -693,6 +716,17 @@ def build_device_kexts(
         if only
         else {}
     )
+    kpath = kernel_path
+    if kpath is None and DEFAULT_NODRIVERS_KERNEL.is_file():
+        kpath = DEFAULT_NODRIVERS_KERNEL
+    kernel_uuid: str | None = None
+    if kpath is not None and kpath.is_file():
+        kernel_uuid = nkl.extract_kernel_uuid(kpath)
+    elif xnu_build_dir is not None:
+        cand_k = xnu_build_dir / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
+        if cand_k.is_file():
+            kernel_uuid = nkl.extract_kernel_uuid(cand_k)
+
     new_entries: dict[str, dict] = {}
     t0 = time.monotonic()
 
@@ -700,6 +734,7 @@ def build_device_kexts(
         name = kd["name"]
         version = kd["version"]
         kpi_abi = int(kd["kpi_abi_version"])
+        kext_class = kd["class"]
         in_tree = bool(kd.get("in_tree", True))
         sources = list(kd["_resolved_sources"])
         include_dirs = list(kd["_resolved_include_dirs"])
@@ -712,8 +747,11 @@ def build_device_kexts(
             sources,
             out_kext,
             xnu_build_dir=xnu_build_dir,
+            kernel_path=kpath if kext_class == "build-bound" else None,
+            kernel_uuid=kernel_uuid if kext_class == "build-bound" else None,
             bundle_meta=(name, version),
             platform=bool(kd.get("platform")),
+            kext_class=kext_class,
             include_dirs=include_dirs,
             defines=extra_defines,
             extra_cflags=extra_cflags,
@@ -729,12 +767,18 @@ def build_device_kexts(
             bin_meta["name"] != name
             or bin_meta["version"] != version
             or bin_meta["kpi_abi_version"] != kpi_abi
+            or bin_meta["class"] != kext_class
         ):
             out_kext.unlink(missing_ok=True)
             raise RuntimeError(
                 f"{out_kext}: embedded __nami_kext_meta mismatch: "
-                f"got {bin_meta['name']}@{bin_meta['version']} (abi={bin_meta['kpi_abi_version']}), "
-                f"expected {name}@{version} (abi={kpi_abi})"
+                f"got {bin_meta['name']}@{bin_meta['version']} (abi={bin_meta['kpi_abi_version']}, class={bin_meta['class']}), "
+                f"expected {name}@{version} (abi={kpi_abi}, class={kext_class})"
+            )
+        if kext_class == "build-bound" and kernel_uuid and bin_meta["kernel_uuid"] != kernel_uuid:
+            out_kext.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"{out_kext}: embedded kernel UUID {bin_meta['kernel_uuid']} != target kernel UUID {kernel_uuid}"
             )
         want_plat_abi = kd.get("platform_abi_version")
         got_plat_prov = bin_meta["platform_provides"]
@@ -763,6 +807,8 @@ def build_device_kexts(
             "filename": out_kext.name,
             "version": version,
             "kpi_abi_version": kpi_abi,
+            "class": kext_class,
+            "kernel_uuid": bin_meta["kernel_uuid"],
             "platform_provides": dict(bin_meta["platform_provides"]),
             "platform_requires": dict(bin_meta["platform_requires"]),
             "sha256": _sha256_file(out_kext),
@@ -772,7 +818,8 @@ def build_device_kexts(
         }
         print(
             f"[build-device-kexts] built {name}@{version} "
-            f"(abi={kpi_abi}, {info['objects'] - 1} sources, {info['size'] // 1024} KiB, {time.monotonic() - t_k:.1f}s) -> {out_kext}"
+            f"(class={kext_class}, abi={kpi_abi}, {info['objects'] - 1} sources, "
+            f"{info['size'] // 1024} KiB, {time.monotonic() - t_k:.1f}s) -> {out_kext}"
         )
 
     merged_entries: list[dict] = []
@@ -782,16 +829,14 @@ def build_device_kexts(
             merged_entries.append(new_entries[name])
         elif name in preserved_entries:
             pent = dict(preserved_entries[name])
-            if pent.get("version") is None or pent.get("kpi_abi_version") is None:
+            if pent.get("version") is None or pent.get("kpi_abi_version") is None or pent.get("class") is None:
                 pmeta = nkl.read_kext_meta(out_dir / pent["filename"])
                 pent["version"] = pmeta["version"]
                 pent["kpi_abi_version"] = pmeta["kpi_abi_version"]
+                pent["class"] = pmeta["class"]
+                pent["kernel_uuid"] = pmeta["kernel_uuid"]
             merged_entries.append(pent)
     final_paths = [out_dir / ent["filename"] for ent in merged_entries]
-
-    kpath = kernel_path
-    if kpath is None and DEFAULT_NODRIVERS_KERNEL.is_file():
-        kpath = DEFAULT_NODRIVERS_KERNEL
 
     link_info = None
     if kpath is not None:
@@ -799,6 +844,10 @@ def build_device_kexts(
             kpath,
             final_paths,
             base_va=0xFFFFFE0008000000,
+            depends_map={
+                name: list(kd.get("depends", []))
+                for name, kd in all_kext_by_name.items()
+            },
         )
 
     # SYS-62/SYS-64: what each built .kext really imports from the others must match its `depends`
@@ -842,6 +891,7 @@ def build_device_kexts(
             for ent in merged_entries
         },
         "kernel_verified": str(kpath) if kpath else None,
+        "kernel_uuid": kernel_uuid,
         "prelink_check": link_info,
     }
     (out_dir / "kexts-manifest.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

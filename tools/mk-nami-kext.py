@@ -261,7 +261,7 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     nami_headers = _copy_headers(xnu_src / "bsd" / "dev" / "nami" / "core", inc / "nami" / "core", recurse=False)
     qcom_src = xnu_src / "bsd" / "dev" / "nami" / "qcom"
     qcom_dst = inc / "nami" / "qcom"
-    for qh in (
+    qcom_export_headers = [
         "nami_qcom_soc.h",
         "nami_qcom_scm.h",
         "nami_spmi.h",
@@ -269,9 +269,11 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
         "nami_geni.h",
         "nami_bb.h",
         "nami_ssr.h",
-        "nami_a6xx_profile.h",
-        "nami_qcom_pmic_profile.h",
-    ):
+    ]
+    for h in sorted(qcom_src.glob("*_profile.h")):
+        if h.name not in qcom_export_headers:
+            qcom_export_headers.append(h.name)
+    for qh in qcom_export_headers:
         src_h = qcom_src / qh
         if src_h.is_file():
             nami_headers += _copy_header_file(src_h, qcom_dst / qh, rules)

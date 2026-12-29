@@ -69,6 +69,11 @@ enum air_ptr_class {
     * .binding records the source VFT binding.
     */
    AIR_PTR_FN_ID,
+
+   /* (GPU-55 G3.9) A static module function pointer passed as an argument
+    * (e.g. CoreRE C++ lighting functor callback): .binding is the index in
+    * c->m->functions[]. */
+   AIR_PTR_STATIC_FN,
 };
 
 struct air_ptr {
@@ -101,11 +106,17 @@ enum air_val_kind {
     * values, which is the only form NIR has; that is why it leaves a note.
     */
    AIR_VAL_PTR_SELECT,
+
+   /* (GPU-55 G3.9) A mutable scalar/vector field inside an AIR_PTR_SLOT local
+    * struct, backed by a nir_var_function_temp variable so multi-block callees,
+    * conditional branches, and loops update and read it with exact SSA semantics. */
+   AIR_VAL_VAR,
 };
 
 struct air_val {
    enum air_val_kind kind;
    nir_def *def;
+   nir_variable *var;
    struct air_ptr ptr;
    unsigned num_elems;
    struct air_val **elems;
@@ -143,13 +154,16 @@ struct air_argbuf_member {
     * its own -- a load of it reads the set, bound whole (air_argbuf.data_index). */
    bool data;
    bool is_vft;            /* an `air.visible_function_table` member: AIR_PTR_VFT on load */
+   bool is_nested_argbuf;  /* (GPU-55 G3.3) an `air.indirect_buffer` member: AIR_PTR_ARGBUF on load */
+   unsigned nested_argbuf; /* index into air_ctx.argbufs[] when is_nested_argbuf */
    unsigned size;
 };
 
 struct air_argbuf {
-   unsigned metal_index;   /* the SET's own Metal [[buffer(n)]] */
-   unsigned size;          /* air.buffer_size: the struct's natural layout */
-   unsigned param;         /* the entry point's parameter the set arrives as */
+   unsigned metal_index;   /* the root SET's own Metal [[buffer(n)]] */
+   unsigned size;          /* air.buffer_size when fixed, else 0 */
+   unsigned elem_size;     /* air.arg_type_size: element stride for arrays of argument buffers */
+   unsigned param;         /* the entry point's parameter the root set arrives as */
    const char *name, *type_name;
    unsigned num_members;
    struct air_argbuf_member *members;
@@ -163,6 +177,10 @@ struct air_argbuf {
                             * constant buffer */
    unsigned data_index;
    const struct air_md *node;   /* the set's own air.indirect_buffer descriptor */
+   /* (GPU-55 G3.3) nested argument buffer parent chain */
+   bool is_nested;
+   uint8_t parent_depth;
+   unsigned parent_chain[AIR_MAX_ARGBUF_DEPTH];
 };
 
 struct linked_fn;   /* air_to_nir.c: a linked function's module, read and planned */
@@ -281,6 +299,7 @@ struct air_ctx {
        * what slot_read and slot_wrote decide with whether the value held here is the one a load reads */
       struct air_slot_access {
          uint64_t off, size;               /* bytes of the slot */
+         const struct air_function *fn;    /* (GPU-55 G3.9) body owning block/from */
          const struct air_block *block;
          const struct air_block *from;     /* a load: the block of the store it was given */
          const struct air_val *val;        /* a store: what it stored; a load: what it was given */
@@ -322,7 +341,33 @@ struct air_ctx {
       bool clip;              /* var and var2 hold an array of clip distances */
       /* (redfin hm-int4) the output's air.function_constant predicate, or NULL */
       const struct air_value *predicate;
+      /* (GPU-55 G3.9) dynamic air.render_target index global, or -1 if static */
+      int rt_global;
    } *outputs;
+
+   /* (GPU-55 G3.9) Deferred air.render_target inputs (framebuffer fetches) whose
+    * target index is a program-scope global computed by air.static_init. */
+   struct air_computed_rt_input {
+      unsigned param;
+      int global;
+      int predicate;
+      const struct air_type *type;
+      const struct air_md *node;
+   } computed_rt_inputs[16];
+   unsigned num_computed_rt_inputs;
+
+   /* (GPU-55 G3.9) Multi-block call_in_place CFG state: non-NULL while translating
+    * an inlined callee directly inside the caller's nir_function_impl. */
+   nir_block *inline_entry_block;
+   nir_block *inline_ret_block;
+   nir_def *inline_ret_reg;
+   void *inline_ret_agg;
+   const struct air_type *inline_ret_type;
+   bool inline_ret_has_ptr;
+   struct air_val *inline_ret_ptr;
+   unsigned inline_ret_count;
+   const struct air_function *inline_stack[16];
+   unsigned inline_depth;
 
    unsigned scratch_size;
    unsigned shared_size;

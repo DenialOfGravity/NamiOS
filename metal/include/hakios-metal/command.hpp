@@ -271,6 +271,11 @@ public:
     // (GPU-44) -memoryBarrierWithScope:/-memoryBarrierWithResources: inside a render encoder: a later draw that reads a
     // buffer the draws so far wrote waits for them (noteWrites, settleWrites). In order with the draws, no words by itself.
     void memoryBarrier() { settleWrites(); }
+    // (GPU-55 G3.3) Record a read/write hazard on a buffer or texture referenced through an argument buffer
+    // (e.g. -[MTL*CommandEncoder useResource:usage:]): tracks GPU VA intervals in compute (HM_CS_HAZARD / hmetal L109),
+    // dirty/written sets in render, and BO write fences for coherency.
+    void noteResourceHazard(const Buffer* buf, bool write);
+    void noteResourceHazard(const Texture* tex, bool write);
     // (redfin hmv4) PASS with its extended-range attachments drawn through their companions (render.cpp); false with *why
     bool xrRedirect(const RenderPass& given, RenderPass* out, const RenderPass** use, std::string* why);
     // (GPU-26) Compute bindings with extended-range textures redirected through their RGBA16Float companions/copies

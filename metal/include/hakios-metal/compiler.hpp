@@ -44,6 +44,11 @@ struct Resource {
     // offset in it; INDEX is then the binding the front end allocated it, not a Metal index. ~0u: not a member
     uint32_t argbufSet = ~0u;
     uint32_t argbufOffset = 0;   // kArgbufWhole: the set ITSELF, bound from its first byte (air_resource.argbuf_whole)
+    // (GPU-55 G3.3) Nested argument buffer indirection chain: argbufDepth == 0 for direct/1-level argbufs; when > 0,
+    // dereference 8-byte GPU addresses at argbufChain[0..argbufDepth-1] starting from sets[argbufSet] before reading argbufOffset.
+    static constexpr uint32_t kMaxArgbufDepth = 4;
+    uint8_t argbufDepth = 0;
+    uint32_t argbufChain[kMaxArgbufDepth] = {};
     // (redfin hmv2) a constant buffer: the end, in bytes from its bound offset, of the furthest load the stage as compiled
     // makes of it (after its function constants and ir3's own optimisation; ~0u when a load's offset is not bounded), 0
     // when not known. ir3 pushes whole groups of 4 vec4 on this chip (const_upload_unit), so its range can run past this.

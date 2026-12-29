@@ -1080,11 +1080,14 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
 
     // (GPU-51 Perf #5) Encode directly into stream_ when no render pass is open (avoiding temp Stream + packet re-decode).
     // When a render pass IS open, encode into reused scratch_[0] first so a refusal never closes the open render pass.
+    // (GPU-55 G3.3) Also flush any lazily-ended render pass writes (dirty_, including argbuf writes) before directEncode
+    // so compute never reads stale CCU/UCHE lines left by a prior render pass.
     bool encoded = false;
     uint64_t capPipeId = 0;
     uint32_t capSlot = 0xffffffffu;
     const bool directEncode = (open_ == nullptr && !capActive && !(profile_ || tuning_));
     if (directEncode) {
+        if (!dirty_.empty()) flushDirty();
         const size_t savedSize = stream_.size();
         stream_.packet(pm4::kNop, nullptr, 0);
         if (preWfi) stream_.waitForIdle();
@@ -1223,6 +1226,51 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
 
 void CommandBuffer::computeBarrier() {
     if (csOpen_) csBarrierPending_ = true;
+}
+
+void CommandBuffer::noteResourceHazard(const Buffer* buf, bool write) {
+    if (buf == nullptr || status_ > kEnqueued) return;
+    use(*buf, write);
+    const uint64_t lo = buf->gpuAddress(), len = buf->length();
+    if (len == 0) return;
+    const uint64_t hi = lo + len;
+    if (csOpen_) {
+        auto overlaps = [&](const std::vector<CsRange>& list) {
+            for (const CsRange& r : list) {
+                if (lo < r.hi && r.lo < hi) return true;
+            }
+            return false;
+        };
+        auto add = [&](std::vector<CsRange>& list) {
+            for (const CsRange& r : list) {
+                if (r.lo == lo && r.hi == hi) return;
+            }
+            list.push_back(CsRange{lo, hi});
+        };
+        if (write) {
+            if (overlaps(csReadRanges_) || overlaps(csWrittenRanges_)) csBarrierPending_ = true;
+            add(csWrittenRanges_);
+            add(csBatchWritten_);
+        } else {
+            if (overlaps(csWrittenRanges_)) csBarrierPending_ = true;
+            add(csReadRanges_);
+        }
+    }
+    if (write) {
+        if (open_ != nullptr) {
+            noteWrites(buf);
+        } else {
+            bool there = false;
+            for (const Range& r : dirty_) there = there || (r.lo <= lo && hi <= r.hi && !r.depth);
+            if (!there) dirty_.push_back(Range{lo, hi, false});
+        }
+    }
+}
+
+void CommandBuffer::noteResourceHazard(const Texture* tex, bool write) {
+    if (tex == nullptr) return;
+    // (hmetal L109) Track the texture's backing Buffer VA range so aliased heap textures serialize safely.
+    noteResourceHazard(tex->buffer().get(), write);
 }
 
 void CommandBuffer::closeCompute() {

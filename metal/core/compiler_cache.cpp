@@ -483,6 +483,8 @@ std::string stageCacheBlob(const CompiledStage& s) {
         w.str(r.typeName);
         w.u32(r.argbufSet);
         w.u32(r.argbufOffset);
+        w.u32(r.argbufDepth);
+        for (uint8_t d = 0; d < r.argbufDepth && d < Resource::kMaxArgbufDepth; d++) w.u32(r.argbufChain[d]);
         w.u32(r.readEnd);
     }
     w.u32(uint32_t(s.varyingNames.size()));
@@ -545,7 +547,7 @@ std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
     r.raw(s->words.data(), s->words.size() * 4);
     s->immediates.resize(r.count(4));
     r.raw(s->immediates.data(), s->immediates.size() * 4);
-    s->resources.resize(r.count(4 * 3 + 8 + 4 + 4 * 3));
+    s->resources.resize(r.count(4 * 3 + 8 + 4 + 4 * 4));
     for (Resource& res : s->resources) {
         res.kind = Resource::Kind(r.u32());
         res.index = r.u32();
@@ -557,6 +559,10 @@ std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
         res.typeName = r.str();
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
+        const uint32_t depth = r.u32();
+        if (depth > Resource::kMaxArgbufDepth) return nullptr;
+        res.argbufDepth = uint8_t(depth);
+        for (uint32_t d = 0; d < depth; d++) res.argbufChain[d] = r.u32();
         res.readEnd = r.u32();
     }
     s->varyingNames.resize(r.count(4));

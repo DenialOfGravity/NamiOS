@@ -25,8 +25,15 @@ extern "C" {
  * Public KPI for drivers: report that the driver probed this board, found its
  * chip/hardware absent, and intentionally did not register `iface`.
  * Shows as `state=declined` (not an error) in `nami.debug.ifaces`.
+ * `owner_addr` anchors attribution in the caller kext's own section even when
+ * the compiler tail-calls the decline at the end of a startup function.
  */
-void nami_iface_decline(const char *iface, const char *reason);
+void nami_iface_decline_at(const char *iface, const char *reason, const void *owner_addr);
+#define nami_iface_decline(iface, reason) \
+	do { \
+		static const char _nami_iface_dec_anchor = 0; \
+		nami_iface_decline_at((iface), (reason), &_nami_iface_dec_anchor); \
+	} while (0)
 
 /* Internal core hooks invoked by NAMI_ABI_ADOPT() and core/nami_startup.c. */
 void nami_iface_record_ok(const char *iface, const void *ops_ptr, const void *caller_pc);

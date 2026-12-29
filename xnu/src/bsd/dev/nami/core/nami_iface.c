@@ -253,14 +253,22 @@ nami_iface_record_reject(const char *iface, const void *ops_ptr, const void *cal
 }
 
 void
-nami_iface_decline(const char *iface, const char *reason)
+nami_iface_decline_at(const char *iface, const char *reason, const void *owner_addr)
 {
 	if (!iface_should_track(iface)) {
 		return;
 	}
-	const char *owner = iface_resolve_owner(NULL, __builtin_return_address(0));
+	const char *owner = iface_resolve_owner(owner_addr, __builtin_return_address(0));
 	iface_upsert(iface, owner, NAMI_IFACE_DECLINED,
 	    (reason != NULL && reason[0] != '\0') ? reason : "chip-absent");
+}
+
+#undef nami_iface_decline
+void nami_iface_decline(const char *iface, const char *reason);
+void
+nami_iface_decline(const char *iface, const char *reason)
+{
+	nami_iface_decline_at(iface, reason, __builtin_return_address(0));
 }
 
 static bool

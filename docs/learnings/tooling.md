@@ -412,3 +412,7 @@ Evidence: tools/agent/mkimage.py --help; r27-sys56-1 repack from r27-sys55-1 on 
 ### L101 · 2026-12-28 21:46 · SYS-59/claude · r27-sys59-1 (265D2B48) · observed
 Per-INTID interrupt counts: sctl nami.power.wake_prof 1, wait, sctl nami.power.irq_top, then wake_prof 0 (sctl takes NAME VALUE, no -w). Redfin, screen on and mostly idle: a few hundred to about 800/s, led by INTID 1 (IPI), 19 (vtimer) and 40.
 Evidence: SYS-59 on r27-sys58-3 (830/s) and r27-sys59-1 (635/s), 20 s samples
+
+### L102 · 2026-12-29 02:18 · AGT-13/antigravity · r27-agt13-1 (C8D27264) · observed
+NamiOS kext-native single-build merge auditing verifies NAMI_NO_DRIVERS=1 base sources plus all compiled .kext Mach-Os (KPI allowlist, zero qcom->periph imports, prelink) without needing a second monolithic xnu-slot build; git merge updates checked-out file mtimes so staleness checks must verify file bytes against the manifest git_sha.
+Evidence: 33de1f1d (r27-agt13-1 verified; layer-audit.py --check --kexts on mixed base+kext merge)

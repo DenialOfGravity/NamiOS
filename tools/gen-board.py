@@ -140,6 +140,9 @@ def render_header(codename: str, data: dict, generic: bool = False) -> str:
         val_str = "0ULL" if generic else f"{int(v):#x}ULL"
         lines.append(f'\tX({k.upper()}, "{c_escape(str(k))}", {val_str}) \\')
     lines.append("")
+    if "cpufreq_l3" in addrs:
+        lines.append("#define NAMI_PA_HAS_CPUFREQ_L3    1")
+        lines.append("")
 
     lines.extend([
         "/* SoC GIC INTID key schema (SPI + 32): X(ENUM_SUFFIX, dt_prop_name, builtin_intid_or_0) */",

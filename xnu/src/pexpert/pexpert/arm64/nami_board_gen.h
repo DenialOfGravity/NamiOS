@@ -105,6 +105,9 @@
 	X(EFUSE, "efuse", 0ULL) \
 	X(GPU_TRAIL, "gpu_trail", 0ULL) \
 	X(WLAN_POOL, "wlan_pool", 0ULL) \
+	X(CPUFREQ_L3, "cpufreq_l3", 0ULL) \
+
+#define NAMI_PA_HAS_CPUFREQ_L3    1
 
 /* SoC GIC INTID key schema (SPI + 32): X(ENUM_SUFFIX, dt_prop_name, builtin_intid_or_0) */
 #define NAMI_IRQ_LIST(X) \

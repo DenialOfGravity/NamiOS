@@ -28,14 +28,15 @@
  *   w cap N             force thermal level N (0-4) for a test, "w cap auto" back to the sensors
  *   w gpu N             GPU level cap N (0 = none) through sweet_gpu_level_cap()
  *
- * 0964 / GPU-30 thermal caps, sampled every 1 s (the log stays at 5 s); hot = the hottest
- * of gold, prime, cpuss and camera (die sensors; the skin ADC needs PMIC writes):
+ * 0964 / GPU-30 / GPU-54 G4.4 thermal caps, sampled every 1 s (the log stays at 5 s); hot = the hottest
+ * of gold, prime, cpuss, camera, and (when tcap bit 2 is set) gpu (die sensors):
  *   level 1 > 75 C (back below 70): gold <= 2.1 GHz (2092), prime <= 2.2 GHz (2188)
  *   level 2 > 80 C (back below 74): gold/prime <= 1.8 GHz (1728/1766)
  *   level 3 > 85 C (back below 78): gold/prime <= 1.2 GHz, silver <= 1.5 GHz, GPU level <= 2 (400 MHz)
  *   level 4 > 100 C (back below 90): gold/prime lowest row, silver <= 1.0 GHz, GPU level 1
- * Each change is logged once ("SWEET THERMAL: level A -> B ..."). Boot-arg sweettcap: bit 0 (1, default)
- * CPU caps, bit 1 (2) GPU caps too (runtime GMU vote, off by default); 0 = log the levels only.
+ * Each change is logged once ("SWEET THERMAL: level A -> B ..."). Boot-arg namitcap / sweettcap and
+ * runtime sysctl nami.power.tcap (default 7): bit 0 = CPU caps, bit 1 = GPU caps, bit 2 = include t_gpu
+ * in hot; 0 = log levels only.
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
@@ -54,6 +55,7 @@
 #include "nami_qcom_soc.h"
 #include "nami_battery.h"
 #include "nami_gpu.h"
+#include "nami_kpi.h"
 #include "nami_stall.h"    /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -100,10 +102,18 @@ static uint32_t ts_ctl_phandle[TS_MAX_CTL];
 static unsigned ts_nctl;
 static struct ts_sensor_ref ts_grp[TS_GRP_COUNT][TS_MAX_GRP_SENS];
 static unsigned ts_grp_n[TS_GRP_COUNT];
+#define TS_TCAP_CPU     (1u << 0)       /* apply CPU domain caps */
+#define TS_TCAP_GPU     (1u << 1)       /* apply GPU level cap */
+#define TS_TCAP_GPU_HOT (1u << 2)       /* include t_gpu in thermal hot calculation */
+#define TS_TCAP_ALL     (TS_TCAP_CPU | TS_TCAP_GPU | TS_TCAP_GPU_HOT)
+
 static unsigned ts_period_ms = 1000;    /* sample (0964 caps); log every 5th */
-static unsigned ts_tcap = 1;            /* sweettcap */
+static unsigned ts_tcap = TS_TCAP_ALL;  /* namitcap / sweettcap / nami.power.tcap (default 7) */
 static int ts_level;                    /* 0964/GPU-30 thermal level 0-4 */
 static int ts_forced = -1;              /* "w cap N" */
+static bool ts_cpu_capped;              /* whether non-zero CPU cap is currently applied */
+static unsigned ts_gpu_capped;          /* last applied GPU level cap (0 = none) */
+static int ts_gpu_cap_err_lvl = -1;     /* rate-limit GPU cap error logs when GPU kext is absent */
 static LCK_GRP_DECLARE(ts_grp_lck, "sweet_thermal");
 static LCK_MTX_DECLARE(ts_lock, &ts_grp_lck);   /* sampling + policy: thread vs "w" commands */
 static unsigned ts_chg = 1;             /* 0968 charger policy (sweetchgpol=0: off; writes need sweetchg=1) */
@@ -300,45 +310,76 @@ static const struct {
 	{ { 1000000, 1, 1 }, 1, 1000, 900 },
 };
 
+static int
+ts_hot_calc(void)
+{
+	int hot = ts_max2(ts_max2(t_gold, t_prime), ts_max2(t_cpuss, t_camera));
+	if ((ts_tcap & TS_TCAP_GPU_HOT) && t_gpu != TS_NONE) {
+		hot = ts_max2(hot, t_gpu);
+	}
+	return hot;
+}
+
 static void
-ts_apply_level(int level, int hot)
+ts_apply_level_locked(int level, int hot, bool force_sync)
 {
 	char b[12];
-	if (level == ts_level) {
+	unsigned want_gpu = (ts_tcap & TS_TCAP_GPU) ? ts_levels[level].gpu : 0u;
+	bool gpu_mismatch = (want_gpu != ts_gpu_capped);
+	if (level == ts_level && !force_sync && !gpu_mismatch) {
 		return;
 	}
-	printf("SWEET THERMAL: level %d -> %d (hot %s C%s): silver %u gold %u prime %u MHz cap, gpu %u%s\n",
-	    ts_level, level, ts_fmt(b, sizeof(b), hot), ts_forced >= 0 ? ", forced" : "",
-	    ts_levels[level].khz[0] / 1000, ts_levels[level].khz[1] / 1000, ts_levels[level].khz[2] / 1000,
-	    ts_levels[level].gpu, (ts_tcap & 1) ? "" : " (sweettcap=0: not applied)");
-	ts_level = level;
-	if (ts_tcap & 1) {
+	if (level != ts_level) {
+		printf("SWEET THERMAL: level %d -> %d (hot %s C%s, tcap %u): silver %u gold %u prime %u MHz cap, gpu %u%s\n",
+		    ts_level, level, ts_fmt(b, sizeof(b), hot), ts_forced >= 0 ? ", forced" : "", ts_tcap,
+		    ts_levels[level].khz[0] / 1000, ts_levels[level].khz[1] / 1000, ts_levels[level].khz[2] / 1000,
+		    ts_levels[level].gpu, (ts_tcap & (TS_TCAP_CPU | TS_TCAP_GPU)) ? "" : " (tcap caps off)");
+		ts_level = level;
+		ts_gpu_cap_err_lvl = -1;
+	}
+	bool want_cpu = (ts_tcap & TS_TCAP_CPU) != 0;
+	if (want_cpu || ts_cpu_capped) {
 		unsigned ndom = nami_cpufreq_ndom();
 		if (ndom == 0) {
 			ndom = 3;
 		}
 		for (unsigned d = 0; d < ndom; d++) {
 			unsigned k = d < 3 ? d : 2;
-			(void)sweet_cpufreq_cap(d, ts_levels[level].khz[k]);
+			(void)sweet_cpufreq_cap(d, want_cpu ? ts_levels[level].khz[k] : 0u);
 		}
+		ts_cpu_capped = want_cpu &&
+		    (ts_levels[level].khz[0] != 0 || ts_levels[level].khz[1] != 0 || ts_levels[level].khz[2] != 0);
 	}
-	if (ts_tcap & 2) {
-		int rc = nami_gpu_level_cap(ts_levels[level].gpu);
-		if (rc) {
-			printf("SWEET THERMAL: gpu cap %u -> %d\n", ts_levels[level].gpu, rc);
+	if (gpu_mismatch || (force_sync && want_gpu != 0)) {
+		int rc = nami_gpu_level_cap(want_gpu);
+		if (rc == 0) {
+			ts_gpu_capped = want_gpu;
+			ts_gpu_cap_err_lvl = -1;
+		} else {
+			if (want_gpu == 0) {
+				ts_gpu_capped = 0;
+			}
+			if (ts_gpu_cap_err_lvl != level) {
+				ts_gpu_cap_err_lvl = level;
+				printf("SWEET THERMAL: gpu cap %u -> %d\n", want_gpu, rc);
+			}
 		}
 	}
 }
 
 static void
-ts_policy(void)
+ts_policy_locked(bool force_sync)
 {
-	int hot = ts_max2(ts_max2(t_gold, t_prime), ts_max2(t_cpuss, t_camera));
+	int hot = ts_hot_calc();
 	int level = ts_level;
 	if (ts_forced >= 0) {
 		level = ts_forced;
 	} else if (hot == TS_NONE) {
-		return;
+		if (force_sync && level > 0) {
+			level = 0;
+		} else if (!force_sync) {
+			return;
+		}
 	} else {
 		while (level < TS_MAX_LEVEL && hot > ts_levels[level + 1].up) {
 			level++;
@@ -347,8 +388,84 @@ ts_policy(void)
 			level--;
 		}
 	}
-	ts_apply_level(level, hot);
+	ts_apply_level_locked(level, hot, force_sync);
 }
+
+static void
+ts_policy(void)
+{
+	ts_policy_locked(false);
+}
+
+static unsigned
+ts_cap_mhz_fmt(uint32_t khz)
+{
+	if (khz == 0) {
+		return 0;
+	}
+	return khz == 1u ? 1u : (khz / 1000u);
+}
+
+static int
+sysctl_nami_power_tcap SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = (int)__atomic_load_n(&ts_tcap, __ATOMIC_RELAXED), changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val < 0 || val > (int)TS_TCAP_ALL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&ts_lock);
+	unsigned old = ts_tcap;
+	ts_tcap = (unsigned)val;
+	ts_policy_locked(true);
+	lck_mtx_unlock(&ts_lock);
+	printf("SWEET THERMAL: tcap %u -> %u (cpu=%u gpu=%u gpu_hot=%u)\n",
+	    old, (unsigned)val,
+	    ((unsigned)val & TS_TCAP_CPU) ? 1u : 0u,
+	    ((unsigned)val & TS_TCAP_GPU) ? 1u : 0u,
+	    ((unsigned)val & TS_TCAP_GPU_HOT) ? 1u : 0u);
+	return 0;
+}
+SYSCTL_PROC(_nami_power, OID_AUTO, tcap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_power_tcap, "I",
+    "GPU-54 G4.4: thermal cap policy mask (bit 0=CPU caps, bit 1=GPU caps, bit 2=t_gpu in hot; default 7)");
+
+static int
+sysctl_nami_power_thermal_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[256];
+	char bhot[12], bgold[12], bprime[12], bcpuss[12], bgpu[12], bcam[12];
+	lck_mtx_lock(&ts_lock);
+	int level = ts_level;
+	int forced = ts_forced;
+	unsigned tcap = ts_tcap;
+	int hot = ts_hot_calc();
+	int gold = t_gold, prime = t_prime, cpuss = t_cpuss, gpu = t_gpu, cam = t_camera;
+	unsigned cpu_s = (tcap & TS_TCAP_CPU) ? ts_cap_mhz_fmt(ts_levels[level].khz[0]) : 0u;
+	unsigned cpu_g = (tcap & TS_TCAP_CPU) ? ts_cap_mhz_fmt(ts_levels[level].khz[1]) : 0u;
+	unsigned cpu_p = (tcap & TS_TCAP_CPU) ? ts_cap_mhz_fmt(ts_levels[level].khz[2]) : 0u;
+	unsigned cap_gpu = (tcap & TS_TCAP_GPU) ? ts_levels[level].gpu : 0u;
+	lck_mtx_unlock(&ts_lock);
+	snprintf(buf, sizeof(buf),
+	    "level=%d forced=%d tcap=%u hot=%s gold=%s prime=%s cpuss=%s gpu=%s cam=%s cap_cpu=%u/%u/%uMHz cap_gpu=%u",
+	    level, forced, tcap,
+	    ts_fmt(bhot, sizeof(bhot), hot),
+	    ts_fmt(bgold, sizeof(bgold), gold),
+	    ts_fmt(bprime, sizeof(bprime), prime),
+	    ts_fmt(bcpuss, sizeof(bcpuss), cpuss),
+	    ts_fmt(bgpu, sizeof(bgpu), gpu),
+	    ts_fmt(bcam, sizeof(bcam), cam),
+	    cpu_s, cpu_g, cpu_p, cap_gpu);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_power, OID_AUTO, thermal_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_power_thermal_stats, "A",
+    "GPU-54 G4.4: thermal policy level, tcap mask, hot/sensor temperatures, and active CPU/GPU caps");
 
 static void
 ts_thread(void *arg __unused, wait_result_t wr __unused)
@@ -528,16 +645,18 @@ sweet_power_cmd(const char *s, const char *end)
 		sweet_cpufreq_boost_set(on != 0);
 	} else if (pc_is(w, "cap")) {
 		unsigned n = 0;
+		lck_mtx_lock(&ts_lock);
 		if (pc_num(&s, end, &n) && n <= TS_MAX_LEVEL) {
 			ts_forced = (int)n;
 		} else {
 			ts_forced = -1;
 		}
-		lck_mtx_lock(&ts_lock);
 		ts_sample();
-		ts_policy();
+		ts_policy_locked(true);
+		int lvl = ts_level;
+		int forced = ts_forced;
 		lck_mtx_unlock(&ts_lock);
-		printf("SWEET POWER: thermal level %d (%s)\n", ts_level, ts_forced >= 0 ? "forced" : "sensors");
+		printf("SWEET POWER: thermal level %d (%s)\n", lvl, forced >= 0 ? "forced" : "sensors");
 	} else if (pc_is(w, "gpu")) {
 		unsigned n = 0;
 		(void)pc_num(&s, end, &n);
@@ -732,6 +851,8 @@ sweet_thermal_start(void)
 	uint32_t on = 1;
 	PE_parse_boot_argn("sweettherm", &on, sizeof(on));
 	PE_parse_boot_argn("sweettcap", &ts_tcap, sizeof(ts_tcap));
+	PE_parse_boot_argn("namitcap", &ts_tcap, sizeof(ts_tcap));
+	ts_tcap &= TS_TCAP_ALL;
 	PE_parse_boot_argn("sweetchgpol", &ts_chg, sizeof(ts_chg));
 	if (!on) {
 		printf("SWEET THERMAL: off (sweettherm=0)\n");

@@ -143,21 +143,102 @@ static uint32_t cf_boosts, cf_caphits;
 static uint64_t cf_log_t;
 static bool cf_boost_seen;
 
+#define NAMI_CPUFREQ_BOOST_TOUCH    0
+#define NAMI_CPUFREQ_BOOST_FRAME    1
+#define NAMI_CPUFREQ_BOOST_COPY     2
+#define NAMI_CPUFREQ_BOOST_GPU_CLPC 3  /* GPU-54 G4.4: bounded GPU burst -> CPU+L3 boost (nami.gpu.clpc_hint=1) */
+#define NAMI_CPUFREQ_BOOST_GPU_L3   4  /* GPU-54 Perf #13: bounded GPU burst -> L3 boost only (clpc_hint=0) */
+
+struct cf_l3_state {
+	bool        ready;
+	uint64_t    pa;
+	vm_offset_t base;
+	unsigned    n;                  /* LUT rows */
+	uint32_t    khz[CF_ROWS];
+	uint8_t     ch[CF_ROWS];        /* valid ascending rows */
+	unsigned    nch;
+	unsigned    boot_idx;           /* ABL baseline row */
+	unsigned    req;                /* last requested row */
+	bool        boosted;            /* currently above boot_idx */
+	unsigned    down_ticks;         /* consecutive quiet ticks before dropping */
+	uint32_t    cyc_prev;
+	uint64_t    cyc_t;
+	uint32_t    cyc_mhz;
+	bool        cyc_valid;
+	uint64_t    state_t;            /* accounting epoch for active_ms / idle_ms */
+	uint64_t    active_ms;
+	uint64_t    idle_ms;
+	uint64_t    boost_cnt;
+};
+
+static struct cf_l3_state cf_l3;
+static volatile int cf_l3_boost = 1;            /* Perf #13: 0=off/baseline, 1=dynamic, 2=pin max */
+static volatile uint64_t cf_l3_ui_until;
+static volatile uint64_t cf_l3_gpu_until;
+
+extern volatile int sweet_display_off;
+
 #include "nami_gpu.h"
 void sweet_cpufreq_boost(int why);
 void
 sweet_cpufreq_boost(int why)
 {
-	nami_gpu_dcvs_boost(why);      /* 1036: the GPU governor takes the same touch / frames-flowing hints */
-	if (!cf_boost_on || !cf_ready || cf_boost_khz == 0) {
-		return;
-	}
 	uint64_t now = mach_absolute_time(), d;
 	nanoseconds_to_absolutetime((uint64_t)cf_boost_ms * NSEC_PER_MSEC, &d);
+
+	if (why == NAMI_CPUFREQ_BOOST_GPU_L3) {
+		__atomic_store_n(&cf_l3_gpu_until, now + d, __ATOMIC_RELEASE);
+		if (cf_l3.ready && __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED) == 1 &&
+		    !cf_l3.boosted && !sweet_display_off && cf_gov_on) {
+			cf_gov_slow = false;
+			thread_wakeup((event_t)&cf_gov_chan);
+		}
+		return;
+	}
+	if (why == NAMI_CPUFREQ_BOOST_GPU_CLPC) {
+		__atomic_store_n(&cf_l3_gpu_until, now + d, __ATOMIC_RELEASE);
+		bool wake = false;
+		if (cf_l3.ready && __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED) == 1 &&
+		    !cf_l3.boosted && !sweet_display_off) {
+			wake = true;
+		}
+		if (cf_boost_on && cf_ready && cf_boost_khz != 0 && !sweet_display_off) {
+			bool was = now < cf_boost_until;
+			if (now + d > cf_boost_until) {
+				cf_boost_until = now + d;
+			}
+			if (!was) {
+				cf_boosts++;
+				wake = true;
+			}
+		}
+		if (wake && cf_gov_on) {
+			cf_gov_slow = false;
+			thread_wakeup((event_t)&cf_gov_chan);
+		}
+		return;
+	}
+
+	nami_gpu_dcvs_boost(why);      /* 1036: the GPU governor takes the same touch / frames-flowing hints */
+	__atomic_store_n(&cf_l3_ui_until, now + d, __ATOMIC_RELEASE);
+	bool wake_l3 = (cf_l3.ready && __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED) == 1 &&
+	    !cf_l3.boosted && !sweet_display_off);
+	if (!cf_boost_on || !cf_ready || cf_boost_khz == 0) {
+		if (wake_l3 && cf_gov_on) {
+			cf_gov_slow = false;
+			thread_wakeup((event_t)&cf_gov_chan);
+		}
+		return;
+	}
 	bool was = now < cf_boost_until;
-	cf_boost_until = now + d;
-	if (!was) {
-		cf_boosts++;
+	if (now + d > cf_boost_until) {
+		cf_boost_until = now + d;
+	}
+	if (!was || wake_l3) {
+		if (!was) {
+			cf_boosts++;
+		}
+		cf_gov_slow = false;
 		thread_wakeup((event_t)&cf_gov_chan);   /* the governor acts now, not at its next tick */
 	}
 }
@@ -447,7 +528,6 @@ sysctl_sweet_ui_app_pull_us SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_sched, OID_AUTO, ui_app_pull_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_ui_app_pull_us, "I", "SWEET UI DSP-06: min A55 runtime (us) for Tier-2 subordinate appmain pull (0 off, default 2000)");
 
-extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
 extern int sweet_idle_mode_get(void);
 extern int sweet_idle_mode_set(int mode);
@@ -716,6 +796,9 @@ cf_pa(vm_offset_t base, uint32_t off)     /* 1311: for the MMIO breadcrumb */
 		if (cf[i].lmh == base) {
 			return (uint64_t)cf[i].lmh_pa + off;
 		}
+	}
+	if (cf_l3.base && cf_l3.base == base) {
+		return cf_l3.pa + off;
 	}
 	return base + off;
 }
@@ -1003,11 +1086,326 @@ cf_gov_log(uint64_t now)
 	cf_log_t = now;
 }
 
+/*
+ * Perf #13 (GPU-54 Step 4): OSM L3 cache clock domain scaling.
+ * Reads L3 PA from /chosen/nami-board (`cpufreq_l3` via NAMI_PA_CPUFREQ_L3 or board prop fallback)
+ * or live FDT (`osm-l3`), maps +0x000/+0x110/+0x920/+0x9c0, and scales dynamically on UI bursts,
+ * high Gold/Prime demand, and active GPU bursts while restoring baseline when idle.
+ */
+static void
+cf_l3_account_locked(uint64_t now)
+{
+	if (!cf_l3.ready) {
+		return;
+	}
+	if (cf_l3.state_t == 0) {
+		cf_l3.state_t = now;
+	} else if (now > cf_l3.state_t) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(now - cf_l3.state_t, &ns);
+		uint64_t ms = ns / NSEC_PER_MSEC;
+		if (ms > 0) {
+			if (cf_l3.boosted) {
+				cf_l3.active_ms += ms;
+			} else {
+				cf_l3.idle_ms += ms;
+			}
+			uint64_t step_abs = 0;
+			nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &step_abs);
+			cf_l3.state_t += step_abs;
+		}
+	}
+	if (cf_l3.cyc_t != 0 && now > cf_l3.cyc_t) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(now - cf_l3.cyc_t, &ns);
+		if (ns >= 50ULL * NSEC_PER_MSEC) {
+			uint32_t cyc = cf_rd(cf_l3.base, CF_CYCLES);
+			uint32_t dc = (uint32_t)(cyc - cf_l3.cyc_prev);
+			if (dc != 0) {
+				cf_l3.cyc_valid = true;
+				cf_l3.cyc_mhz = (uint32_t)(((uint64_t)dc * 1000ULL) / ns);
+			} else if (cf_l3.cyc_valid) {
+				cf_l3.cyc_mhz = 0;
+			}
+			cf_l3.cyc_prev = cyc;
+			cf_l3.cyc_t = now;
+		}
+	}
+}
+
+static void
+cf_l3_set_locked(unsigned idx, uint64_t now)
+{
+	if (!cf_l3.ready || !cf_l3.base || cf_l3.n == 0) {
+		return;
+	}
+	if (idx >= cf_l3.n) {
+		idx = cf_l3.n - 1u;
+	}
+	cf_l3_account_locked(now);
+	if (idx == cf_l3.req) {
+		return;
+	}
+	sweet_mmio_enter("cpufreq_l3_set", cf_l3.pa + CF_PERF);
+	__asm__ volatile ("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)(cf_l3.base + CF_PERF) = idx;
+	__asm__ volatile ("dsb osh" ::: "memory");
+	sweet_mmio_exit();
+	(void)cf_rd(cf_l3.base, CF_PERF);
+	bool was = cf_l3.boosted;
+	cf_l3.req = idx;
+	cf_l3.boosted = (cf_l3.khz[idx] > cf_l3.khz[cf_l3.boot_idx]);
+	if (!was && cf_l3.boosted) {
+		cf_l3.boost_cnt++;
+	}
+}
+
+static bool
+cf_l3_discover_pa(uint64_t *out_pa)
+{
+	uint64_t pa = 0;
+#ifdef NAMI_PA_HAS_CPUFREQ_L3
+	if (nami_soc_pa(NAMI_PA_CPUFREQ_L3, &pa) && pa != 0) {
+		*out_pa = pa;
+		return true;
+	}
+#endif
+	if (nami_board_prop_u64("cpufreq_l3", &pa) && pa != 0) {
+		*out_pa = pa;
+		return true;
+	}
+	if (nami_fdt_available()) {
+		int depth = 0;
+		nami_fdt_node_t n = NAMI_FDT_NODE_INVALID;
+		while ((n = nami_fdt_next_node(n, &depth)) != NAMI_FDT_NODE_INVALID) {
+			if (!nami_fdt_node_enabled(n) || !nami_fdt_node_compatible_contains(n, "osm-l3")) {
+				continue;
+			}
+			if (nami_fdt_get_reg(n, 0, &pa, NULL) && pa != 0) {
+				*out_pa = pa;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static void
+cf_l3_init(void)
+{
+	int boot_mode = 1;
+	if (PE_parse_boot_argn("namil3boost", &boot_mode, sizeof(boot_mode)) &&
+	    boot_mode >= 0 && boot_mode <= 2) {
+		__atomic_store_n(&cf_l3_boost, boot_mode, __ATOMIC_RELAXED);
+	}
+	uint64_t pa = 0;
+	if (!cf_l3_discover_pa(&pa)) {
+		printf("SWEET CPUFREQ: L3 OSM unavailable (no cpufreq_l3), L3 boost disabled\n");
+		return;
+	}
+	vm_offset_t base = ml_io_map((vm_offset_t)pa, 0x1000);
+	if (!base) {
+		printf("SWEET CPUFREQ: L3 OSM map failed (%#llx), L3 boost disabled\n", pa);
+		return;
+	}
+	cf_l3.pa = pa;
+	cf_l3.base = base;
+	uint32_t en = cf_rd(base, CF_ENABLE);
+	if (!(en & 1u)) {
+		printf("SWEET CPUFREQ: L3 OSM at %#llx disabled (enable=%#x), L3 boost disabled\n", pa, en);
+		cf_l3.base = 0;
+		return;
+	}
+	uint32_t prev_khz = 0;
+	cf_l3.n = 0;
+	cf_l3.nch = 0;
+	for (unsigned i = 0; i < CF_ROWS; ++i) {
+		uint32_t data = cf_rd(base, CF_LUT + i * CF_ROW);
+		unsigned src = data >> 30, lval = data & 0xffu;
+		uint32_t khz = src ? (CF_XO_KHZ * lval) : 300000u;
+		if (khz == 0 || (i > 0 && khz == prev_khz)) {
+			break;
+		}
+		cf_l3.khz[i] = khz;
+		cf_l3.n = i + 1u;
+		prev_khz = khz;
+		if (khz >= 300000u && khz <= 3000000u) {
+			bool dup = false;
+			for (unsigned k = 0; k < cf_l3.nch; ++k) {
+				if (cf_l3.khz[cf_l3.ch[k]] == khz) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				unsigned j = cf_l3.nch++;
+				while (j > 0 && cf_l3.khz[cf_l3.ch[j - 1]] > khz) {
+					cf_l3.ch[j] = cf_l3.ch[j - 1];
+					j--;
+				}
+				cf_l3.ch[j] = (uint8_t)i;
+			}
+		}
+	}
+	if (cf_l3.n == 0 || cf_l3.nch == 0) {
+		printf("SWEET CPUFREQ: L3 OSM at %#llx empty LUT, L3 boost disabled\n", pa);
+		cf_l3.base = 0;
+		return;
+	}
+	uint32_t perf = cf_rd(base, CF_PERF);
+	cf_l3.boot_idx = (perf < cf_l3.n) ? perf : cf_l3.ch[0];
+	cf_l3.req = cf_l3.boot_idx;
+	cf_l3.boosted = false;
+	cf_l3.down_ticks = 0;
+	cf_l3.cyc_prev = cf_rd(base, CF_CYCLES);
+	cf_l3.cyc_t = cf_l3.state_t = mach_absolute_time();
+	cf_l3.ready = true;
+
+	char line[384];
+	int len = snprintf(line, sizeof(line), "SWEET CPUFREQ: l3 table (idx:MHz):");
+	for (unsigned i = 0; i < cf_l3.n && len < (int)sizeof(line) - 20; ++i) {
+		len += snprintf(line + len, sizeof(line) - (size_t)len, " %u:%u", i, cf_l3.khz[i] / 1000u);
+	}
+	unsigned max_idx = cf_l3.ch[cf_l3.nch - 1u];
+	printf("%s (boot %u=%u MHz, min %u MHz, max %u=%u MHz, l3_boost=%d)\n", line,
+	    cf_l3.boot_idx, cf_l3.khz[cf_l3.boot_idx] / 1000u,
+	    cf_l3.khz[cf_l3.ch[0]] / 1000u,
+	    max_idx, cf_l3.khz[max_idx] / 1000u,
+	    __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED));
+
+	if (__atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED) == 2) {
+		lck_mtx_lock(&cf_lock);
+		cf_l3_set_locked(max_idx, mach_absolute_time());
+		lck_mtx_unlock(&cf_lock);
+	}
+}
+
+static bool
+cf_l3_gov_tick(uint64_t now, bool ui_active, unsigned big_util, bool big_high, bool thermal_throttled)
+{
+	if (!cf_l3.ready || cf_l3.nch == 0) {
+		return false;
+	}
+	int mode = __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED);
+	unsigned base_idx = cf_l3.boot_idx;
+	unsigned max_idx = cf_l3.ch[cf_l3.nch - 1u];
+	bool keep_fast = false;
+
+	lck_mtx_lock(&cf_lock);
+	if (mode == 0) {
+		cf_l3.down_ticks = 0;
+		cf_l3_set_locked(base_idx, now);
+	} else if (mode == 2) {
+		cf_l3.down_ticks = 0;
+		cf_l3_set_locked(max_idx, now);
+	} else {
+		bool gpu_burst = (now < __atomic_load_n(&cf_l3_gpu_until, __ATOMIC_ACQUIRE));
+		bool ui_burst = ui_active || (now < __atomic_load_n(&cf_l3_ui_until, __ATOMIC_ACQUIRE));
+		bool want = !sweet_display_off && !thermal_throttled &&
+		    (ui_burst || big_util >= cf_up || big_high || gpu_burst);
+		if (want) {
+			cf_l3.down_ticks = 0;
+			cf_l3_set_locked(max_idx, now);
+			keep_fast = true;
+		} else if (sweet_display_off || thermal_throttled || ++cf_l3.down_ticks >= 3u) {
+			cf_l3.down_ticks = 0;
+			cf_l3_set_locked(base_idx, now);
+		} else {
+			cf_l3_account_locked(now);
+			keep_fast = cf_l3.boosted;
+		}
+	}
+	lck_mtx_unlock(&cf_lock);
+	return keep_fast;
+}
+
+static int
+sysctl_nami_power_l3_boost SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED), changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val < 0 || val > 2) {
+		return EINVAL;
+	}
+	__atomic_store_n(&cf_l3_boost, val, __ATOMIC_RELEASE);
+	if (cf_l3.ready && cf_l3.nch > 0) {
+		uint64_t now = mach_absolute_time();
+		lck_mtx_lock(&cf_lock);
+		cf_l3.down_ticks = 0;
+		if (val == 0) {
+			cf_l3_set_locked(cf_l3.boot_idx, now);
+		} else if (val == 2) {
+			cf_l3_set_locked(cf_l3.ch[cf_l3.nch - 1u], now);
+		} else if (!cf_gov_on) {
+			cf_l3_set_locked(cf_l3.boot_idx, now);
+		}
+		lck_mtx_unlock(&cf_lock);
+		if (cf_gov_on) {
+			cf_gov_slow = false;
+			thread_wakeup((event_t)&cf_gov_chan);
+		}
+	}
+	printf("SWEET CPUFREQ: l3_boost %d (%s)%s\n", val,
+	    val == 0 ? "off/baseline" : (val == 1 ? "dynamic" : "pin max"),
+	    cf_l3.ready ? "" : " (L3 OSM unavailable)");
+	return 0;
+}
+SYSCTL_PROC(_nami_power, OID_AUTO, l3_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_power_l3_boost, "I",
+    "Perf #13: L3 OSM clock boost (0=off/baseline, 1=dynamic on UI/big-core/GPU bursts, 2=pin max)");
+
+static int
+sysctl_nami_power_l3_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[256];
+	int mode = __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED);
+	if (!cf_l3.ready || cf_l3.nch == 0) {
+		snprintf(buf, sizeof(buf), "ready=0 mode=%d reason=unavailable", mode);
+		return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+	}
+	uint64_t now = mach_absolute_time();
+	lck_mtx_lock(&cf_lock);
+	cf_l3_account_locked(now);
+	unsigned cur = cf_rd(cf_l3.base, CF_PERF);
+	uint32_t cur_mhz = (cur < cf_l3.n) ? (cf_l3.khz[cur] / 1000u) : 0u;
+	unsigned base = cf_l3.boot_idx;
+	uint32_t base_mhz = (base < cf_l3.n) ? (cf_l3.khz[base] / 1000u) : 0u;
+	uint32_t min_mhz = cf_l3.khz[cf_l3.ch[0]] / 1000u;
+	uint32_t max_mhz = cf_l3.khz[cf_l3.ch[cf_l3.nch - 1u]] / 1000u;
+	uint64_t boosts = cf_l3.boost_cnt;
+	uint64_t active_ms = cf_l3.active_ms;
+	uint64_t idle_ms = cf_l3.idle_ms;
+	bool cyc_valid = cf_l3.cyc_valid;
+	uint32_t cyc_mhz = cf_l3.cyc_mhz;
+	lck_mtx_unlock(&cf_lock);
+	if (cyc_valid) {
+		snprintf(buf, sizeof(buf),
+		    "ready=1 mode=%d cur=%u(%uMHz) base=%u(%uMHz) min=%uMHz max=%uMHz boosts=%llu active_ms=%llu idle_ms=%llu cyc=%uMHz",
+		    mode, cur, cur_mhz, base, base_mhz, min_mhz, max_mhz, boosts, active_ms, idle_ms, cyc_mhz);
+	} else {
+		snprintf(buf, sizeof(buf),
+		    "ready=1 mode=%d cur=%u(%uMHz) base=%u(%uMHz) min=%uMHz max=%uMHz boosts=%llu active_ms=%llu idle_ms=%llu cyc=n/a",
+		    mode, cur, cur_mhz, base, base_mhz, min_mhz, max_mhz, boosts, active_ms, idle_ms);
+	}
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_power, OID_AUTO, l3_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_power_l3_stats, "A",
+    "Perf #13: L3 OSM clock state, min/max MHz, boost count, active/idle ms, and cycle counter MHz");
+
 /* returns the busiest CPU's % of this tick (1310) */
 static unsigned
 cf_gov_tick(struct cf_load *ld)
 {
 	unsigned busy[CF_MAX_CPU] = { 0 }, maxbusy = 0;
+	unsigned big_util = 0;
+	bool big_high = false;
+	bool big_throttled = false;
 	uint64_t now = mach_absolute_time(), tick_ms = 0;
 	if (ld->t) {
 		absolutetime_to_nanoseconds(now - ld->t, &tick_ms);
@@ -1042,6 +1440,15 @@ cf_gov_tick(struct cf_load *ld)
 			}
 		}
 		unsigned cur = cf_pos(d), ceil = cf_ceiling(d);
+		if (i > 0) {
+			if (util > big_util) {
+				big_util = util;
+			}
+			uint32_t eff = cf_eff_cap_khz(d);
+			if (eff != 0 && eff <= 1800000u) {
+				big_throttled = true;
+			}
+		}
 		if (d->req < d->n) {
 			d->at_ms[d->req] += (uint32_t)tick_ms;
 		}
@@ -1075,6 +1482,9 @@ cf_gov_tick(struct cf_load *ld)
 				SWEET_WHERE(SWEET_STALL_GOV, "gov:set");        /* 1311 */
 				(void)sweet_cpufreq_set(i, d->ch[bw], NULL);
 				d->changes++;
+			}
+			if (d->khz[d->ch[bw]] * 5ULL >= d->khz[d->ch[d->nch - 1u]] * 4ULL) {
+				big_high = true;
 			}
 			continue;
 		}
@@ -1120,10 +1530,14 @@ cf_gov_tick(struct cf_load *ld)
 			(void)sweet_cpufreq_set(i, d->ch[want], NULL);
 			d->changes++;
 		}
+		if (i > 0 && d->khz[d->ch[want]] * 5ULL >= d->khz[d->ch[d->nch - 1u]] * 4ULL) {
+			big_high = true;
+		}
 	}
+	bool l3_active = cf_l3_gov_tick(now, boost || hold != 0, big_util, big_high, big_throttled);
 	SWEET_WHERE(SWEET_STALL_GOV, "gov:log");        /* 1311 */
 	cf_gov_log(now);	/* 0970 */
-	return boost || hold ? 100 : maxbusy;
+	return (boost || hold || l3_active) ? 100 : maxbusy;
 }
 
 static void
@@ -1499,6 +1913,7 @@ sweet_cpufreq_init(void)
 		}
 		(void)sweet_cpufreq_set(c, best, want == 1 ? "boot max" : "boot cap");
 	}
+	cf_l3_init();
 	if (want == 2) {
 		(void)sweet_cpufreq_gov(1, 0);
 	}

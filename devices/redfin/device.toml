@@ -229,6 +229,7 @@ board_only_addrs = [
     "venus_np_slot",
     "gpu_trail",
     "wlan_pool",
+    "cpufreq_l3",
 ]
 
 # SM7250 (lito) physical MMIO and reserved-memory addresses verified against /sys/firmware/fdt (devices/redfin/soc.args).
@@ -334,6 +335,8 @@ efuse = 0x786000
 # GPU / WLAN low-RAM pools (NamiOS choices outside XNU RAM)
 gpu_trail = 0xe2000000    # NamiOS choice: GPU a6_log mirror
 wlan_pool = 0xe0000000    # NamiOS choice: WLAN DMA pool
+# OSM L3 cache clock domain (SM7250 lito; appended to keep existing NAMI_PA_* enum IDs stable)
+cpufreq_l3 = 0x18321000
 
 # SM7250 (lito) GIC interrupt IDs (GIC INTID = SPI number + 32; edge/level stays in the driver).
 [soc.irqs]

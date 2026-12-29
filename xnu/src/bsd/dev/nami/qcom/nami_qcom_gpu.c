@@ -69,6 +69,7 @@ bool sweet_gpu_ready(void);
 /* Panel mapping for touch (SweetHID.cpp): zero extents = CPU crop, otherwise the GPU's fitted rectangle. */
 #include "nami_display.h"
 #include "nami_gpu.h"
+#include "nami_cpufreq.h"
 
 struct a6_gpu sweet_gpu_dev;
 #define gpu sweet_gpu_dev
@@ -436,35 +437,112 @@ a6_firmware(const char *name, uint32_t *len)
  * Boot-arg sweetddr=0 leaves them alone.
  */
 extern volatile int sweet_display_off;
-static int gpu_bus_sleep_voted;
+static LCK_MTX_DECLARE(gpu_bus_lock, &sweet_gpu_grp);
+static volatile int gpu_bus_is_low;             /* 0 = top, 1 = low */
+static int gpu_bus_sleep_voted;                 /* display-off low vote (gpu_bus_lock) */
+static int gpu_bus_idle_voted;                  /* display-on idle-gate low vote (gpu_bus_lock) */
+static int gpu_bus_idle_gate;                   /* GPU-54 G4.4: 0=always top while display on, 1=gate low on idle */
+static int gpu_bus_idle_ms = 200;               /* GPU-54 G4.4: idle ms before display-on bus drop */
+static uint64_t gpu_bus_transitions;
+static uint64_t gpu_bus_idle_drops;
+static uint64_t gpu_bus_wake_raises;
 
-static void
-gpu_bus_vote_level(bool low_power)
+static int
+gpu_bus_vote_level(bool low_power, bool quiet)
 {
 	uint32_t on = 1;
 	PE_parse_boot_argn("sweetddr", &on, sizeof(on));
 	if (!on) {
-		return;
+		return 0;
 	}
 	const char *bcm[2] = { NULL, NULL };
 	a6_bcm_names(&bcm[0], &bcm[1]);
 	uint32_t val = low_power
 	    ? (1u << 30 | 1u << 29 | 1u << 14 | 1u)
 	    : (1u << 30 | 1u << 29 | 0x3fffu << 14 | 0x3fffu);
+	int last_err = 0;
 	for (unsigned i = 0; i < sizeof(bcm) / sizeof(bcm[0]); i++) {
 		if (!bcm[i]) {
 			continue;
 		}
 		uint32_t off = 0;
-		int rc = sweet_rpmh_vote(1, bcm[i], 1, &off, &val);
-		a6_log("bus vote %s %s -> %d\n", bcm[i], low_power ? "low" : "top", rc);
+		int rc = EBUSY;
+		for (unsigned tries = 0; tries < 5; tries++) {
+			rc = sweet_rpmh_vote(1, bcm[i], 1, &off, &val);
+			if (rc != EBUSY) {
+				break;
+			}
+			nami_kpi_delay_us(50);
+		}
+		if (!quiet || rc != 0) {
+			a6_log("bus vote %s %s -> %d\n", bcm[i], low_power ? "low" : "top", rc);
+		}
+		if (rc != 0) {
+			last_err = rc;
+		}
+	}
+	return last_err;
+}
+
+/* Lock order: strictly sweet_gpu_lock -> gpu_bus_lock (never reverse). */
+static void
+gpu_bus_set_low(bool want_low, bool is_idle_drop, bool quiet)
+{
+	lck_mtx_lock(&gpu_bus_lock);
+	if (want_low) {
+		if (__atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED) != 0) {
+			if (!is_idle_drop) {
+				gpu_bus_sleep_voted = 1;
+				gpu_bus_idle_voted = 0;
+			}
+			lck_mtx_unlock(&gpu_bus_lock);
+			return;
+		}
+		if (gpu_bus_vote_level(true, quiet) == 0) {
+			__atomic_store_n(&gpu_bus_is_low, 1, __ATOMIC_RELEASE);
+			if (is_idle_drop) {
+				gpu_bus_idle_voted = 1;
+				gpu_bus_idle_drops++;
+			} else {
+				gpu_bus_sleep_voted = 1;
+			}
+			gpu_bus_transitions++;
+		}
+	} else {
+		if (__atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED) == 0) {
+			gpu_bus_sleep_voted = 0;
+			gpu_bus_idle_voted = 0;
+			lck_mtx_unlock(&gpu_bus_lock);
+			return;
+		}
+		if (gpu_bus_vote_level(false, quiet) == 0) {
+			__atomic_store_n(&gpu_bus_is_low, 0, __ATOMIC_RELEASE);
+			gpu_bus_sleep_voted = 0;
+			gpu_bus_idle_voted = 0;
+			gpu_bus_transitions++;
+			gpu_bus_wake_raises++;
+		}
+	}
+	lck_mtx_unlock(&gpu_bus_lock);
+}
+
+static inline void
+gpu_bus_ensure_top(void)
+{
+	if (__improbable(__atomic_load_n(&gpu_bus_is_low, __ATOMIC_ACQUIRE) != 0)) {
+		gpu_bus_set_low(false, false, true);
 	}
 }
 
 static void
 gpu_bus_vote(void)
 {
-	gpu_bus_vote_level(false);
+	lck_mtx_lock(&gpu_bus_lock);
+	(void)gpu_bus_vote_level(false, false);
+	__atomic_store_n(&gpu_bus_is_low, 0, __ATOMIC_RELEASE);
+	gpu_bus_sleep_voted = 0;
+	gpu_bus_idle_voted = 0;
+	lck_mtx_unlock(&gpu_bus_lock);
 }
 
 static void gpu_display_opp_sync(void);
@@ -474,10 +552,10 @@ sweet_gpu_bus_pm_tick(void)
 {
 	if (gpu_ready) {
 		bool want_low = (sweet_display_off != 0) && ((sweet_rpmh_sw_flags() & 2u) != 0);
-		if (want_low && !__atomic_exchange_n(&gpu_bus_sleep_voted, 1, __ATOMIC_ACQ_REL)) {
-			gpu_bus_vote_level(true);
-		} else if (!want_low && __atomic_exchange_n(&gpu_bus_sleep_voted, 0, __ATOMIC_ACQ_REL)) {
-			gpu_bus_vote_level(false);
+		if (want_low) {
+			gpu_bus_set_low(true, false, false);
+		} else {
+			gpu_bus_set_low(false, false, false);
 		}
 		gpu_display_opp_sync();
 		if (!sweet_display_off && gpu_slumbering) {
@@ -485,6 +563,67 @@ sweet_gpu_bus_pm_tick(void)
 		}
 	}
 	sweet_rpmh_sw_tick();
+}
+
+/*
+ * GPU-54 G4.4: Bounded GPU activity / deadline hints to nami_qcom_cpufreq.
+ * Filters isolated single-frame submits spaced >= 50 ms apart (e.g. idle Home Screen Clock
+ * icon ticking every 89.1 ms per power L1 / perf L40) and rate-limits hints to <= 20 Hz.
+ */
+#define GPU_CLPC_BURST_GAP_MS    50ULL
+#define GPU_CLPC_HINT_MIN_MS     50ULL
+#define GPU_CLPC_BOOST_CLPC      3
+#define GPU_CLPC_BOOST_L3_ONLY   4
+
+static int gpu_clpc_hint;                       /* RW sysctl nami.gpu.clpc_hint (default 0 for safe A/B) */
+static uint64_t gpu_clpc_last_sub_abs;
+static uint64_t gpu_clpc_last_hint_abs;
+static uint32_t gpu_clpc_streak;
+static uint64_t gpu_clpc_bursts;
+static uint64_t gpu_clpc_hints_sent;
+static uint64_t gpu_clpc_l3_hints;
+static uint64_t gpu_clpc_ignored_single;
+static uint64_t gpu_clpc_rate_limited;
+
+static int
+gpu_clpc_emit_locked(uint64_t now, bool heavy_dcvs)
+{
+	if (sweet_display_off != 0) {
+		gpu_clpc_streak = 0;
+		gpu_clpc_last_sub_abs = 0;
+		return 0;
+	}
+	if (!heavy_dcvs) {
+		uint64_t gap_ns = 0;
+		if (gpu_clpc_last_sub_abs != 0 && now > gpu_clpc_last_sub_abs) {
+			absolutetime_to_nanoseconds(now - gpu_clpc_last_sub_abs, &gap_ns);
+		}
+		gpu_clpc_last_sub_abs = now;
+		if (gap_ns == 0 || gap_ns >= GPU_CLPC_BURST_GAP_MS * NSEC_PER_MSEC) {
+			gpu_clpc_streak = 1;
+			gpu_clpc_ignored_single++;
+			return 0;
+		}
+		gpu_clpc_streak++;
+		if (gpu_clpc_streak == 2u) {
+			gpu_clpc_bursts++;
+		}
+	}
+	if (gpu_clpc_last_hint_abs != 0 && now > gpu_clpc_last_hint_abs) {
+		uint64_t since_ns = 0;
+		absolutetime_to_nanoseconds(now - gpu_clpc_last_hint_abs, &since_ns);
+		if (since_ns < GPU_CLPC_HINT_MIN_MS * NSEC_PER_MSEC) {
+			gpu_clpc_rate_limited++;
+			return 0;
+		}
+	}
+	gpu_clpc_last_hint_abs = now;
+	if (__atomic_load_n(&gpu_clpc_hint, __ATOMIC_RELAXED) != 0) {
+		gpu_clpc_hints_sent++;
+		return GPU_CLPC_BOOST_CLPC;
+	}
+	gpu_clpc_l3_hints++;
+	return GPU_CLPC_BOOST_L3_ONLY;
 }
 
 /*
@@ -815,6 +954,8 @@ static uint32_t gpu_boot_lvl;           /* 1036: sweetgpufreq's level (the fixed
 static uint32_t gpu_tcap;               /* 1036: the thermal cap last asked for (0 = none) */
 static int gpu_off_level = 1;           /* GPU-10 (zizhan 17ccd80): screen-off min GPU OPP level (1 = 275 MHz LOW_SVS; 0 = display-on policy) */
 static int dcvs_on = 1;                 /* 1036: kern.sweet_gpu_dcvs (KMV-08: default 1, started by dcvs_boot_start) */
+static int dcvs_chan;
+static int gpu_mhz_now;
 static void dcvs_fixed_locked(void);
 static uint32_t
 gpu_fixed_target_locked(void)
@@ -844,7 +985,9 @@ sweet_gpu_level_cap(unsigned max_lvl)
 			gpu.perf_level = max_lvl;
 			rc = (gpu_ready && !gpu_slumbering) ? a6_perf_vote(&gpu, max_lvl) : 0;
 		}
+		gpu_mhz_now = (int)(a6_level_khz(gpu.perf_level) / 1000);
 		lck_mtx_unlock(&sweet_gpu_lock);
+		thread_wakeup((event_t)&dcvs_chan);
 		return rc;
 	}
 	uint32_t lvl = gpu_fixed_target_locked();
@@ -875,9 +1018,7 @@ static volatile uint64_t dcvs_boost_until;
 static bool dcvs_thread_up;
 static bool dcvs_asleep_idle, dcvs_submit_wake, dcvs_contention;
 static uint64_t dcvs_max_job_ticks, dcvs_inflight_since;
-static int dcvs_chan;
 static uint64_t dcvs_cp_busy;           /* fallback source: CP stamp ticks of the submits summed (gpu_stats_locked) */
-static int gpu_mhz_now;
 static void gpu_stats_locked(void);
 
 static void
@@ -1125,6 +1266,13 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			boosts++;
 		}
 		boosting = boost;
+		if (boost && !sweet_display_off) {
+			gpu_bus_ensure_top();
+		}
+		int dcvs_clpc_code = 0;
+		if (!disp_off_pin && gpu_active && (inflight_ms >= 8 || job_us >= 9000 || pct > 85)) {
+			dcvs_clpc_code = gpu_clpc_emit_locked(now, true);
+		}
 		uint32_t lvl = cur;
 		if (boost || pct > 85 || busy_ms >= 50 ||
 		    (dcvs_adapt && !disp_off_pin && (job_us >= 9000 || inflight_ms >= 8))) {
@@ -1167,10 +1315,21 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 				switches++;
 			}
 		}
+		/* GPU-54 G4.4: optional display-on DDR/NoC idle bus-vote gating (default off). */
+		int bus_gate = __atomic_load_n(&gpu_bus_idle_gate, __ATOMIC_RELAXED);
+		int bus_ms = __atomic_load_n(&gpu_bus_idle_ms, __ATOMIC_RELAXED);
+		if (bus_gate != 0 && !sweet_display_off && !boost && !gpu_active &&
+		    idle_ms >= (uint32_t)bus_ms && !__atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED)) {
+			gpu_bus_set_low(true, true, true);
+		}
 		/* GPU-36: when awake with floor >= top == cur, DCVS is a no-op; sleep 500 ms instead of 16 ms to avoid 62.5 Hz sweet_gpu_lock grabs */
 		bool pinned_top = (!sweet_display_off && floor >= top && gpu.perf_level == top);
 		asleep_idle = pinned_top || (((sweet_display_off && (sweet_pm_idle_flags & 1u)) || (sweet_wake_opt & 8u)) && !boost &&
 		    !gpu_active && lvl == floor && idle_ms >= 160);
+		if (bus_gate != 0 && !sweet_display_off && !__atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED) &&
+		    idle_ms < (uint32_t)bus_ms) {
+			asleep_idle = false;
+		}
 		dcvs_asleep_idle = asleep_idle && !pinned_top;
 		gpu_mhz_now = (int)(a6_level_khz(gpu.perf_level) / 1000);
 		if (!gpu_slumbering && gpu.preempt_ready) {
@@ -1198,6 +1357,9 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 		}
 		lck_mtx_unlock(&sweet_gpu_lock);
+		if (dcvs_clpc_code != 0) {
+			nami_cpufreq_boost(dcvs_clpc_code);
+		}
 		SWEET_WHERE(SWEET_STALL_GPU, "dcvs:log");        /* 1311 */
 		if (log_abs == 0) {
 			log_abs = now;
@@ -1337,6 +1499,116 @@ SYSCTL_PROC(_nami_gpu, OID_AUTO, dcvs_boost_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFL
     0, 0, sysctl_sweet_gpu_dcvs_boost_ms, "I", "SWEET GPU: DCVS touch/SwapEnd boost at the top, ms (0 none)");
 SYSCTL_INT(_nami_gpu, OID_AUTO, dcvs_adapt, CTLFLAG_RW | CTLFLAG_LOCKED, &dcvs_adapt, 0,
     "SWEET GPU: GPU-57 workload-adaptive DCVS (1=wake on submit from idle + scale on job duration/contention, 0=legacy)");
+
+static int
+sysctl_nami_gpu_bus_idle_gate SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = __atomic_load_n(&gpu_bus_idle_gate, __ATOMIC_RELAXED), changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gpu_bus_idle_gate, val, __ATOMIC_RELEASE);
+	if (val == 0 && !sweet_display_off) {
+		gpu_bus_set_low(false, false, false);
+	}
+	thread_wakeup((event_t)&dcvs_chan);
+	printf("SWEET GPU: bus_idle_gate %d (idle_ms %d)\n", val,
+	    __atomic_load_n(&gpu_bus_idle_ms, __ATOMIC_RELAXED));
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, bus_idle_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_bus_idle_gate, "I",
+    "GPU-54 G4.4: gate MC0/SH0 bus vote to low after bus_idle_ms while display on (0=always top, 1=idle gate)");
+
+static int
+sysctl_nami_gpu_bus_idle_ms SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = __atomic_load_n(&gpu_bus_idle_ms, __ATOMIC_RELAXED), changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val < 20 || val > 10000) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gpu_bus_idle_ms, val, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&dcvs_chan);
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, bus_idle_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_bus_idle_ms, "I",
+    "GPU-54 G4.4: GPU idle ms before display-on MC0/SH0 bus vote drop (20..10000, default 200)");
+
+static int
+sysctl_nami_gpu_bus_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[192];
+	lck_mtx_lock(&gpu_bus_lock);
+	int is_low = __atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED);
+	uint64_t trans = gpu_bus_transitions;
+	uint64_t drops = gpu_bus_idle_drops;
+	uint64_t raises = gpu_bus_wake_raises;
+	lck_mtx_unlock(&gpu_bus_lock);
+	int gate = __atomic_load_n(&gpu_bus_idle_gate, __ATOMIC_RELAXED);
+	int ms = __atomic_load_n(&gpu_bus_idle_ms, __ATOMIC_RELAXED);
+	snprintf(buf, sizeof(buf),
+	    "state=%s transitions=%llu idle_drops=%llu wake_raises=%llu idle_gate=%d idle_ms=%d",
+	    is_low ? "low" : "top", trans, drops, raises, gate, ms);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, bus_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_bus_stats, "A",
+    "GPU-54 G4.4: DDR/NoC bus-vote state, transitions, idle-drops, and wake-raises");
+
+static int
+sysctl_nami_gpu_clpc_hint SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = __atomic_load_n(&gpu_clpc_hint, __ATOMIC_RELAXED), changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gpu_clpc_hint, val, __ATOMIC_RELEASE);
+	printf("SWEET GPU: clpc_hint %d (%s)\n", val, val ? "active bursts -> CPU+L3" : "off (L3 burst only)");
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, clpc_hint, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_clpc_hint, "I",
+    "GPU-54 G4.4: report bounded GPU active bursts (>1 frame) to cpufreq/CLPC (0=off, 1=on)");
+
+static int
+sysctl_nami_gpu_clpc_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[192];
+	lck_mtx_lock(&sweet_gpu_lock);
+	uint64_t bursts = gpu_clpc_bursts;
+	uint64_t sent = gpu_clpc_hints_sent;
+	uint64_t l3 = gpu_clpc_l3_hints;
+	uint64_t ignored = gpu_clpc_ignored_single;
+	uint64_t limited = gpu_clpc_rate_limited;
+	uint32_t streak = gpu_clpc_streak;
+	lck_mtx_unlock(&sweet_gpu_lock);
+	int hint = __atomic_load_n(&gpu_clpc_hint, __ATOMIC_RELAXED);
+	snprintf(buf, sizeof(buf),
+	    "hint=%d bursts=%llu hints_sent=%llu l3_hints=%llu ignored_single=%llu rate_limited=%llu streak=%u",
+	    hint, bursts, sent, l3, ignored, limited, streak);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, clpc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_gpu_clpc_stats, "A",
+    "GPU-54 G4.4: bounded GPU burst CLPC/L3 hint telemetry");
 
 static int
 sysctl_sweet_gpu_off_level SYSCTL_HANDLER_ARGS
@@ -1693,6 +1965,7 @@ sweet_gpu_ensure_awake_locked(void)
 	if (!gpu_slumbering) {
 		return;
 	}
+	gpu_bus_ensure_top();
 	uint64_t t0 = mach_absolute_time(), ns = 0;
 	int rc = a6_wake(&gpu);
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -1718,6 +1991,7 @@ sweet_gpu_ensure_awake_locked(void)
 static void
 gpu_note_submit_locked(void)
 {
+	gpu_bus_ensure_top();
 	sweet_gpu_ensure_awake_locked();
 	if (a6_all_fences_done(&gpu)) {
 		for (unsigned r = 0; r < A6_NRINGS; r++) {
@@ -4746,7 +5020,9 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 	uint32_t fence = a6_submit_ibs_ring(&gpu, ring, iova, dwords, n, ring_wait_ms,
 	    wait_ref ? a6_pool_va(A6_OFF_SCRATCH + A6_SCAN_WORD_OFF) : 0, wait_ref);
 	gpu_owner_locked(fence, pid, comm);
+	int clpc_boost_code = 0;
 	if (fence != 0) {
+		clpc_boost_code = gpu_clpc_emit_locked(mach_absolute_time(), false);
 		unsigned slot = 0;      /* 0989: this pid's entry, else the oldest */
 		for (unsigned i = 0; i < 8; i++) {
 			if (pid_fence[i].pid == pid) {
@@ -4797,6 +5073,9 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		}
 	}
 	lck_mtx_unlock(&sweet_gpu_lock);
+	if (clpc_boost_code != 0) {
+		nami_cpufreq_boost(clpc_boost_code);
+	}
 	*busy = fence == 0 && n > 0 && n <= a6_submit_max;     /* 1038 */
 	SWEET_TRACE_END(SWT_GPU_SUBMIT, fence, wait_ref, pid, gpu_ticks);    /* 0994 */
 	return fence;

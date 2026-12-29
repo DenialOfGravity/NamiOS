@@ -172,6 +172,7 @@ _nami_i2c_set_tx_filter
 _nami_i2c_write_read
 _nami_i2c_xfer
 _nami_iface_decline
+_nami_iface_decline_at
 _nami_kpi_abi_version
 _nami_kpi_clear_wait
 _nami_kpi_csblob_is_writable_unattached

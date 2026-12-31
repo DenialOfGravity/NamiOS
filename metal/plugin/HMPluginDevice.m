@@ -2533,10 +2533,7 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 			return @"preloaded dynamic library is not from this device";
 		}
 	}
-	if ([d supportIndirectCommandBuffers]) {
-		HM_ONCE("a render pipeline was asked to support indirect command buffers; the flag is kept by Metal's base class, and the "
-			"encoder refuses -executeCommandsInBuffer: by name\n");
-	}
+	/* (GPU-55 G3.4) supportIndirectCommandBuffers is honored on both render and compute PSOs. */
 	return nil;
 }
 
@@ -2961,16 +2958,227 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
  * takes function by function (bitcodeData). Without the service -- a program run before launchd -- there is no library,
  * and the base's NSError says so. */
+/* (GPU-55) Davinci stitched-library disk cache helpers: canonical descriptor key + MTLB persistence. */
+static void
+hm_stitch_u32(NSMutableData *buf, uint32_t v)
+{
+	[buf appendBytes:&v length:4];
+}
+
+static void
+hm_stitch_u64(NSMutableData *buf, uint64_t v)
+{
+	[buf appendBytes:&v length:8];
+}
+
+static void
+hm_stitch_str(NSMutableData *buf, NSString *s)
+{
+	const char *utf8 = s != nil ? [s UTF8String] : "";
+	uint32_t len = utf8 != NULL ? (uint32_t)strlen(utf8) : 0;
+	hm_stitch_u32(buf, len);
+	if (len != 0) [buf appendBytes:utf8 length:len];
+}
+
+static void
+hm_stitch_append_node(NSMutableData *buf, id node, NSArray *graphNodes, unsigned depth)
+{
+	if (node == nil || depth > 16) {
+		uint8_t tag = '0';
+		[buf appendBytes:&tag length:1];
+		return;
+	}
+	if ([node isKindOfClass:[MTLFunctionStitchingInputNode class]]) {
+		uint8_t tag = 'I';
+		[buf appendBytes:&tag length:1];
+		hm_stitch_u64(buf, (uint64_t)[(MTLFunctionStitchingInputNode *)node argumentIndex]);
+		return;
+	}
+	if ([node isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+		NSUInteger idx = graphNodes != nil ? [graphNodes indexOfObjectIdenticalTo:node] : NSNotFound;
+		if (idx != NSNotFound) {
+			uint8_t tag = 'R';
+			[buf appendBytes:&tag length:1];
+			hm_stitch_u32(buf, (uint32_t)idx);
+			return;
+		}
+		MTLFunctionStitchingFunctionNode *fn = (MTLFunctionStitchingFunctionNode *)node;
+		uint8_t tag = 'F';
+		[buf appendBytes:&tag length:1];
+		hm_stitch_str(buf, [fn name]);
+		NSArray *args = [fn arguments];
+		hm_stitch_u32(buf, (uint32_t)[args count]);
+		for (id a in args) hm_stitch_append_node(buf, a, graphNodes, depth + 1);
+		NSArray *deps = [fn controlDependencies];
+		hm_stitch_u32(buf, (uint32_t)[deps count]);
+		for (id d in deps) hm_stitch_append_node(buf, d, graphNodes, depth + 1);
+		return;
+	}
+	uint8_t tag = 'U';
+	[buf appendBytes:&tag length:1];
+	hm_stitch_str(buf, NSStringFromClass([node class]));
+	if ([node respondsToSelector:@selector(argumentIndex)]) {
+		hm_stitch_u64(buf, (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, @selector(argumentIndex)));
+	}
+	SEL nameSel = @selector(name);
+	if ([node respondsToSelector:nameSel]) {
+		id n = ((id (*)(id, SEL))objc_msgSend)(node, nameSel);
+		if ([n isKindOfClass:[NSString class]]) hm_stitch_str(buf, (NSString *)n);
+	}
+}
+
+static NSData *
+hm_stitch_descriptor_key(id descriptor)
+{
+	if (descriptor == nil) return nil;
+	NSArray *graphs = [descriptor respondsToSelector:@selector(functionGraphs)] ? [descriptor functionGraphs] : nil;
+	NSArray *funcs = [descriptor respondsToSelector:@selector(functions)] ? [descriptor functions] : nil;
+	if ([graphs count] == 0) return nil;
+
+	NSMutableData *key = [NSMutableData dataWithCapacity:256];
+	[key appendBytes:"HMST1" length:5];
+	uint64_t opts = [descriptor respondsToSelector:@selector(options)]
+		? (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(options)) : 0ull;
+	hm_stitch_u64(key, opts);
+
+	hm_stitch_u32(key, (uint32_t)[graphs count]);
+	for (MTLFunctionStitchingGraph *g in graphs) {
+		hm_stitch_str(key, [g functionName]);
+		NSArray *attrs = [g attributes];
+		hm_stitch_u32(key, (uint32_t)[attrs count]);
+		for (id a in attrs) {
+			hm_stitch_str(key, NSStringFromClass([a class]));
+			if ([a respondsToSelector:@selector(name)]) {
+				id an = ((id (*)(id, SEL))objc_msgSend)(a, @selector(name));
+				if ([an isKindOfClass:[NSString class]]) hm_stitch_str(key, (NSString *)an);
+			}
+		}
+		NSArray *nodes = [g nodes];
+		hm_stitch_u32(key, (uint32_t)[nodes count]);
+		for (MTLFunctionStitchingFunctionNode *n in nodes) {
+			hm_stitch_str(key, [n name]);
+			NSArray *args = [n arguments];
+			hm_stitch_u32(key, (uint32_t)[args count]);
+			for (id a in args) hm_stitch_append_node(key, a, nodes, 0);
+			NSArray *deps = [n controlDependencies];
+			hm_stitch_u32(key, (uint32_t)[deps count]);
+			for (id d in deps) hm_stitch_append_node(key, d, nodes, 0);
+		}
+		hm_stitch_append_node(key, [g outputNode], nodes, 0);
+	}
+
+	SEL bitcodeSel = sel_getUid("bitcodeData");
+	hm_stitch_u32(key, (uint32_t)[funcs count]);
+	for (id f in funcs) {
+		if (![f respondsToSelector:bitcodeSel]) return nil;
+		NSData *bc = ((NSData *(*)(id, SEL))objc_msgSend)(f, bitcodeSel);
+		if (bc == nil || [bc length] == 0) return nil;
+		hm_stitch_str(key, [f respondsToSelector:@selector(name)] ? [f name] : @"");
+		uint32_t ft = [f respondsToSelector:@selector(functionType)] ? (uint32_t)[(id<MTLFunction>)f functionType] : 0u;
+		hm_stitch_u32(key, ft);
+		hm_stitch_u32(key, (uint32_t)[bc length]);
+		[key appendData:bc];
+		hakios_metal_constant consts[64];
+		unsigned ccount = hm_function_constants(f, consts, 64);
+		hm_stitch_u32(key, (uint32_t)ccount);
+		for (unsigned ci = 0; ci < ccount; ci++) {
+			hm_stitch_u32(key, (uint32_t)consts[ci].index);
+			hm_stitch_u64(key, consts[ci].bits);
+			hm_stitch_u64(key, consts[ci].more[0]);
+			hm_stitch_u64(key, consts[ci].more[1]);
+			hm_stitch_u64(key, consts[ci].more[2]);
+		}
+	}
+	return key;
+}
+
+static uint8_t
+hm_mtlb_type_for_function_type(MTLFunctionType ft)
+{
+	switch (ft) {
+	case MTLFunctionTypeVertex:       return 0;
+	case MTLFunctionTypeFragment:     return 1;
+	case MTLFunctionTypeKernel:       return 2;
+	case MTLFunctionTypeVisible:      return 4;
+	case MTLFunctionTypeIntersection: return 6;
+	default:                          return 4;
+	}
+}
+
+static void
+hm_stitch_cache_store_library(NSData *key, id<MTLLibrary> library)
+{
+	if (key == nil || library == nil) return;
+	NSArray *names = [library functionNames];
+	const NSUInteger n = [names count];
+	if (n == 0 || n > 256) return;
+
+	SEL bitcodeSel = sel_getUid("bitcodeData");
+	struct hakios_metal_stitch_fn fns[256];
+	NSMutableArray *keepFns = [NSMutableArray arrayWithCapacity:n];
+	NSMutableArray *keepBc = [NSMutableArray arrayWithCapacity:n];
+	size_t count = 0;
+	for (NSUInteger i = 0; i < n; i++) {
+		NSString *fname = [names objectAtIndex:i];
+		id<MTLFunction> fn = [library newFunctionWithName:fname];
+		if (fn == nil) return;
+		[keepFns addObject:fn];
+		[fn release];
+		if (![fn respondsToSelector:bitcodeSel]) return;
+		NSData *bc = ((NSData *(*)(id, SEL))objc_msgSend)(fn, bitcodeSel);
+		if (bc == nil || [bc length] < 4) return;
+		[keepBc addObject:bc];
+		fns[count].name = [fname UTF8String];
+		fns[count].mtlb_type = hm_mtlb_type_for_function_type([fn functionType]);
+		fns[count].bitcode = [bc bytes];
+		fns[count].bitcode_size = [bc length];
+		count++;
+	}
+	void *mtlb = NULL;
+	const size_t mtlbLen = hakios_metal_stitch_build_mtlb(fns, count, &mtlb);
+	if (mtlb != NULL && mtlbLen > 0) {
+		(void)hakios_metal_stitch_cache_save([key bytes], [key length], mtlb, mtlbLen);
+	}
+	free(mtlb);
+}
+
 /* A stitched library -- a graph of visible functions made into one (RenderBox/IconRendering Liquid Glass effects) --
- * is made by Metal's base class via MTLCompilerService into AIR, which pipelines then link via hm_linked_of. */
+ * is made by Metal's base class via MTLCompilerService into AIR, which pipelines then link via hm_linked_of.
+ * (GPU-55) Persist stitched AIR metallibs in the davinci stitch disk cache so repeat launches skip MTLCompilerService. */
 - (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error
 {
+	const NSUInteger opts = (descriptor != nil && [descriptor respondsToSelector:@selector(options)])
+		? ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(options)) : 0;
+	const BOOL allowCache = (opts & (NSUInteger)1u) == 0;   /* MTLStitchedLibraryOptionFailOnBinaryArchiveMiss (iOS 18+) */
+	NSData *cacheKey = allowCache ? hm_stitch_descriptor_key(descriptor) : nil;
+
+	if (cacheKey != nil) {
+		void *cachedMtlb = NULL;
+		const size_t cachedLen = hakios_metal_stitch_cache_load([cacheKey bytes], [cacheKey length], &cachedMtlb);
+		if (cachedLen > 0 && cachedMtlb != NULL) {
+			dispatch_data_t dd = dispatch_data_create(cachedMtlb, cachedLen, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+			NSError *loadErr = nil;
+			id cachedLib = [(id<MTLDevice>)self newLibraryWithData:dd error:&loadErr];
+			dispatch_release(dd);
+			if (cachedLib != nil) {
+				HM_ONCE("stitch-cache: loaded stitched library directly from disk cache (%zu bytes, skipped MTLCompilerService)\n", cachedLen);
+				if (error != NULL) *error = nil;
+				return cachedLib;
+			}
+		} else {
+			free(cachedMtlb);
+		}
+	}
+
 	struct objc_super up = { self, [self superclass] };
 	NSError *mine = nil;
 	id library = nil;
 
 	if ([[self superclass] instancesRespondToSelector:_cmd]) {
 		library = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(&up, _cmd, descriptor, &mine);
+	}
+	if (library != nil && cacheKey != nil) {
+		hm_stitch_cache_store_library(cacheKey, library);
 	}
 	{
 		static unsigned told;
@@ -4390,6 +4598,41 @@ hm_pixel_format_from_fourcc(OSType fourcc, size_t bpe)
 	if (releaseSurf) CFRelease(surf);
 	if (tex != nil) [tex hakiosSetShareable:YES];
 	return tex;
+}
+
+/* --- (GPU-55 G3.4) MTLIndirectCommandBuffer --- */
+
+- (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+			     maxCommandCount:(NSUInteger)maxCount
+				     options:(MTLResourceOptions)options
+{
+	if (descriptor == nil || ![descriptor isKindOfClass:[MTLIndirectCommandBufferDescriptor class]]) {
+		hm_print("refused: newIndirectCommandBufferWithDescriptor: invalid or nil descriptor\n");
+		return nil;
+	}
+	const MTLIndirectCommandType types = [descriptor commandTypes];
+	const MTLIndirectCommandType renderMask = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+	const MTLIndirectCommandType computeMask = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+	const BOOL hasRender = (types & renderMask) != 0;
+	const BOOL hasCompute = (types & computeMask) != 0;
+	if (types == 0 || (types & ~(renderMask | computeMask)) != 0 || (hasRender && hasCompute)) {
+		hm_print("refused: newIndirectCommandBufferWithDescriptor: unsupported or mixed commandTypes %#lx\n", (unsigned long)types);
+		return nil;
+	}
+	if (![descriptor inheritBuffers]) {
+		if ((hasRender && ([descriptor maxVertexBufferBindCount] > HM_MAX_BUFFERS || [descriptor maxFragmentBufferBindCount] > HM_MAX_BUFFERS)) ||
+		    (hasCompute && [descriptor maxKernelBufferBindCount] > HM_MAX_BUFFERS)) {
+			hm_print("refused: newIndirectCommandBufferWithDescriptor: buffer bind count exceeds %d (v=%lu f=%lu k=%lu)\n",
+				 HM_MAX_BUFFERS, (unsigned long)[descriptor maxVertexBufferBindCount],
+				 (unsigned long)[descriptor maxFragmentBufferBindCount], (unsigned long)[descriptor maxKernelBufferBindCount]);
+			return nil;
+		}
+	}
+	if (maxCount > 1048576u || maxCount > SIZE_MAX / sizeof(struct hm_icb_slot)) {
+		hm_print("refused: newIndirectCommandBufferWithDescriptor: maxCommandCount %lu too large\n", (unsigned long)maxCount);
+		return nil;
+	}
+	return [[NamiMetalIndirectCommandBuffer alloc] initWithHakiosDevice:self descriptor:descriptor maxCommandCount:maxCount options:options];
 }
 
 /* --- (GPU-55 G1.9) MTLResidencySet --- */

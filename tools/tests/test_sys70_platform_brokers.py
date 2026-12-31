@@ -827,6 +827,58 @@ class TestSys70PlatformBrokers(unittest.TestCase):
         kpi_h = (CORE_DIR / "nami_kpi.h").read_text(encoding="utf-8")
         self.assertRegex(kpi_h, r"#\s*define\s+NAMI_KPI_ABI_VERSION\s+2u\b")
 
+    def test_migrated_kexts_zero_direct_smmu_uart_calls(self):
+        """Phase 2 & 3 static check: migrated kexts use core/nami_iommu and core/nami_bus UART."""
+        qcom_bsd = REPO_ROOT / "xnu" / "src" / "bsd" / "dev" / "nami" / "qcom"
+        qcom_iokit = REPO_ROOT / "xnu" / "src" / "iokit" / "Kernel" / "arm" / "nami" / "qcom"
+
+        def strip_comments(txt: str) -> str:
+            txt = re.sub(r"/\*.*?\*/", " ", txt, flags=re.S)
+            return re.sub(r"//[^\n]*", "", txt)
+
+        smmu_call_re = re.compile(r"\b(?:sweet_vmmu_k_[a-z0-9_]+|sweet_mdpmmu_[a-z0-9_]+)\s*\(")
+        for p in (
+            qcom_iokit / "NamiFramebuffer.cpp",
+            qcom_iokit / "NamiM2Scaler.cpp",
+            qcom_bsd / "nami_fb_sysctl.c",
+            qcom_bsd / "nami_venus.c",
+            qcom_bsd / "nami_cam.c",
+            qcom_bsd / "nami_icp.c",
+            qcom_bsd / "nami_ife.c",
+            qcom_iokit / "NamiVenus.cpp",
+        ):
+            clean = strip_comments(p.read_text(encoding="utf-8"))
+            hits = smmu_call_re.findall(clean)
+            self.assertEqual(hits, [], f"{p.name} still makes direct QcomSoC SMMU calls: {hits}")
+
+        uart_call_re = re.compile(r"\b(?:nami_geni_uart_get|sweet_btuart_[a-z0-9_]+)\s*\(")
+        for p in (
+            qcom_bsd / "nami_bt.c",
+            qcom_bsd / "flame_sta.c",
+            qcom_bsd / "flame_wlan.c",
+            qcom_bsd / "nami_wlan.c",
+        ):
+            clean = strip_comments(p.read_text(encoding="utf-8"))
+            hits = uart_call_re.findall(clean)
+            self.assertEqual(hits, [], f"{p.name} still makes direct QcomSoC UART calls: {hits}")
+
+        # QcomSoC kext.toml advertises the new core interfaces
+        qcom_soc_toml = (REPO_ROOT / "kexts" / "soc" / "qcom" / "QcomSoC" / "kext.toml").read_text(encoding="utf-8")
+        self.assertIn('"nami_iommu_ops"', qcom_soc_toml)
+        self.assertIn('"nami_uart_ops"', qcom_soc_toml)
+
+        # core/nami_iface.c tracks all 6 new core interfaces
+        iface_c = (CORE_DIR / "nami_iface.c").read_text(encoding="utf-8")
+        for iface in (
+            "nami_iommu_ops",
+            "nami_uart_ops",
+            "nami_clk_ops",
+            "nami_pd_ops",
+            "nami_mbox_ops",
+            "nami_phy_ops",
+        ):
+            self.assertIn(f'"{iface}"', iface_c)
+
 
 if __name__ == "__main__":
     unittest.main()

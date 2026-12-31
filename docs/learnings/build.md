@@ -136,3 +136,7 @@ Evidence: 2026-12-28: merge of task/SYS-60 refused with 7 differing files (nami_
 ### L33 · 2026-12-28 21:46 · SYS-59/claude · r27-sys59-1 (265D2B48) · observed
 Boot-image packing traps: pa27 mkimage with a base whose cmdline is near 591 bytes refuses 'cmdline 610 bytes' because it appends sweetrtcoff=; MKIMAGE_RTCOFF=0 packs it. build-device-kexts.py --kernel wants the unpacked Mach-O (gunzip the builds/xnu/*/kernel.*.nami.gz first), and its error goes to stderr, so piping 2>&1 through tail can hide it behind buffered 'built' lines.
 Evidence: SYS-59 2026-12-28, r27-sys59-1 build logs
+
+### L34 · 2026-12-31 17:24 · SYS-69/antigravity · r27-gpu54-4 (769FBEFC) · observed
+tools/agent/localbuild/build.sh xnu REF fetches REF from REPO_URL (default ~/ios27-redfin) rather than the calling worktree HEAD, and tries to apply legacy $PF27/private/camera/kernel/series patches (targeting pre-SYS-10 bsd/dev/sweet_cam.c) unless XNU_PRIVATE_OVERLAY= is empty. From a T3/wt27 worktree, pass the branch name (not HEAD) with XNU_PRIVATE_OVERLAY= and LB_SUFFIX=-<task>-nodrivers; tools/tests/test_nami_kext.py and test_sys52_sdk_v2_guard.py now honor NAMI_XNU_BUILD_DIR so parallel sessions can test against xnu-nodrivers-slot-1 without clobbering slot 0.
+Evidence: t3/sys-69-kpi-abi-v2-wrappers-portable c24e5593: NAMI_NO_DRIVERS=1 XNU_PRIVATE_OVERLAY= LB_SUFFIX=-sys69-nodrivers build.sh xnu t3/sys-69-kpi-abi-v2-wrappers-portable -> kernel ok in 9s; NAMI_XNU_BUILD_DIR=xnu-nodrivers-slot-1 unittest 80/80 OK

@@ -488,10 +488,11 @@ hm_boot_arg_set(const char *what)
  * Celosia scene, AegirPoster, CollectionsPoster, etc.), SBRendererService (aborts without Metal),
  * and core first-party apps. metal_procs=, metal_all=1, and metal_not= boot-args can still override. */
 #define HM_POSTERS "PosterBoard,AegirPoster,MercuryPosterExtension,CollectionsPoster,EmojiPosterExtension,GradientPosterExtension,GradientBackgroundPosterExtension,PhotosPosterProvider,PhotosClockPoster,PhotosMemoriesPoster,ClockPosterExtension,ExtragalacticPoster,WeatherPoster,WeatherFace,KaleidoscopePoster,UnityPoster,Unity2025Poster"
-/* (GPU-43) services that ask for Metal and work on black pictures without it (Core Image then has no context, and says
- * nothing). Not chronod (98 MB) and routined (40 MB hard): their memory limits are too tight for a compiler; not
- * cameracaptured and Camera: untested. */
-#define HM_SERVICES "mediaanalysisd,photoanalysisd,deferredmediad,mediaplaybackd,assetsd"
+/* (GPU-43 / GPU-54 G1.3) Services that ask for Metal and silently produce black CoreImage outputs without it
+ * (hmetal L80). chronod (98 MB jetsam) and routined (40 MB hard jetsam) auto-default to HM_LOW_MEM=1 (lazy
+ * compiler init, zero idle BO pool retention, bounded shader memo, 2s idle purge); cameracaptured is enabled
+ * now that SYS-04 camera bring-up is complete. Any single process can still be excluded via metal_not=. */
+#define HM_SERVICES "mediaanalysisd,photoanalysisd,deferredmediad,mediaplaybackd,assetsd,chronod,routined,cameracaptured"
 #define HM_SHOWN   "iconservicesagent,Weather,Maps," HM_POSTERS ",SBRendererService,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator," HM_SERVICES
 
 static bool
@@ -517,10 +518,11 @@ hm_app(void)
 	if (_NSGetExecutablePath(path, &size) != 0 || strstr(path, ".appex/") != NULL) {
 		return false;
 	}
-	/* (GPU-43) Apple's own apps too (Home, News, TV; the screenshot editor), but the untested Camera */
+	/* (GPU-43 / GPU-54 G1.3) User apps and Apple's own apps (including Camera.app now that SYS-04 is done;
+	 * metal_not=Camera or metal_apps=0 can still exclude cleanly). */
 	return strstr(path, "/containers/Bundle/Application/") != NULL ||
-	       ((strncmp(path, "/Applications/", 14) == 0 || strstr(path, "/var/staged_system_apps/") != NULL) &&
-	       strstr(path, "/Camera.app/") == NULL);
+	       strncmp(path, "/Applications/", 14) == 0 ||
+	       strstr(path, "/var/staged_system_apps/") != NULL;
 }
 
 static bool
@@ -924,24 +926,32 @@ hm_device_caps(NamiMetalDevice *dev)
 			}
 			const char *hmProg = getprogname();
 			if (hmProg == NULL || strcmp(hmProg, "backboardd") != 0) {
+				const char *lmEnv = getenv("HM_LOW_MEM");
+				const BOOL lowMem = (lmEnv != NULL && lmEnv[0] != '\0' && atoi(lmEnv) != 0);
+				const uint64_t idleSecs = lowMem ? 2u : 5u;
 				static dispatch_source_t hmIdleTimer;
 				static uint64_t hmLastSeenStep = 0, hmPurgedAtStep = UINT64_MAX;
 				hmIdleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 				if (hmIdleTimer != NULL) {
-					dispatch_source_set_timer(hmIdleTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+					dispatch_source_set_timer(hmIdleTimer,
+					    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(idleSecs * NSEC_PER_SEC)),
+					    idleSecs * NSEC_PER_SEC, lowMem ? (NSEC_PER_SEC / 2) : (1 * NSEC_PER_SEC));
 					dispatch_source_set_event_handler(hmIdleTimer, ^{
 						uint64_t cur = __atomic_load_n(&hmGpu16LastCommitStep, __ATOMIC_RELAXED);
 						if (cur != hmLastSeenStep) { hmLastSeenStep = cur; return; }
 						if (hmPurgedAtStep == cur) return;
 						int availMb = 9999;
 						size_t sz = sizeof(availMb);
-						if (sysctlbyname("nami.gpu.pool_avail_mb", &availMb, &sz, NULL, 0) == 0 && availMb < 384) {
+						const BOOL haveAvail = (sysctlbyname("nami.gpu.pool_avail_mb", &availMb, &sz, NULL, 0) == 0);
+						if (lowMem || (haveAvail && availMb < 384)) {
 							hmPurgedAtStep = cur;
 							unsigned purged = 0; uint64_t trimmed = 0;
 							uint64_t freed = hakios_metal_device_purge(gpuForPressure, &purged, &trimmed);
 							if (freed != 0 || trimmed != 0) {
-								hm_print("HM_PURGE: idle 5s (pool %d MB free): purged %u resources (%.2f MiB), trimmed %.2f MiB\n",
-								    availMb, purged, (double)freed / (1024.0 * 1024.0), (double)trimmed / (1024.0 * 1024.0));
+								hm_print("HM_PURGE: idle %llus%s (pool %d MB free): purged %u resources (%.2f MiB), trimmed %.2f MiB\n",
+								    (unsigned long long)idleSecs, lowMem ? " [low-mem]" : "",
+								    haveAvail ? availMb : -1, purged,
+								    (double)freed / (1024.0 * 1024.0), (double)trimmed / (1024.0 * 1024.0));
 							}
 						}
 					});
@@ -986,7 +996,12 @@ hm_device_caps(NamiMetalDevice *dev)
 		 hakios_metal_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
 	hmt_start();   /* (redfin hm-trace) HM_TRACE's sink; the hm-cache lines at 60 s and 180 s */
-	hm_prewarm_start_device();   /* (GPU-56) iOS 27 QuartzCore opens default.metallib directly, not via newPipelineLibraryWithFilePath: */
+	{
+		const char *lmEnv = getenv("HM_LOW_MEM");
+		if (lmEnv == NULL || lmEnv[0] == '\0' || atoi(lmEnv) == 0) {
+			hm_prewarm_start_device();   /* (GPU-56) iOS 27 QuartzCore opens default.metallib directly, not via newPipelineLibraryWithFilePath: */
+		}
+	}
 	return self;
 }
 

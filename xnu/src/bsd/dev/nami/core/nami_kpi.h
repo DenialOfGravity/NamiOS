@@ -20,7 +20,6 @@
 #include <mach/kern_return.h>
 #include <mach/mach_types.h>
 #include <mach/vm_types.h>
-#include <sys/kernel_types.h>
 #include <kern/thread.h>
 #include <kern/waitq.h>
 #include "nami_profile.h"
@@ -33,6 +32,7 @@ struct processor;
 struct PE_Video;
 struct sysctl_oid;
 struct sysctl_req;
+struct vfs_context;
 
 /*
  * Version of the NamiOS kernel KPI bridge (SYS-23, bumped to v2 in SYS-56).
@@ -122,7 +122,7 @@ bool            nami_kpi_spin_trylock(nami_kpi_spin_t spin);
 void            nami_kpi_spin_unlock(nami_kpi_spin_t spin);
 
 /* Kernel VFS context (vfs_context_kernel is in Private.exports, not BSDKernel.exports; SYS-69). */
-vfs_context_t nami_kpi_vfs_context_kernel(void);
+struct vfs_context *nami_kpi_vfs_context_kernel(void);
 
 /*
  * Consolidated multi-SoC MMIO & carveout mapping (SYS-43).

@@ -800,5 +800,5 @@ sweet_sects_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(60, "sects", sweet_sects_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "sects", sweet_sects_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

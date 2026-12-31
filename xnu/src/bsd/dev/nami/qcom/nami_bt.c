@@ -2348,5 +2348,5 @@ sweet_bt_autostart(void)
 		sweet_bt_start();
 	}
 }
-NAMI_STARTUP_ENTRY(155, "bt", sweet_bt_autostart);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "bt", sweet_bt_autostart);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

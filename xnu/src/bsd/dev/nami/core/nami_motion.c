@@ -590,5 +590,5 @@ SYSCTL_UINT(_nami_input, OID_AUTO, als_throttle, CTLFLAG_RW | CTLFLAG_LOCKED, &s
     "1520: 1 = throttle real ALS dispatches to client ReportInterval (default 1); 0 = unthrottled");
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(80, "motion", sweet_motion_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "motion", sweet_motion_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

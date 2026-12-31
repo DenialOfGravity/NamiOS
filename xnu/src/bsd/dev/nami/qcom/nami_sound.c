@@ -2086,5 +2086,5 @@ sweet_sound_register_hooks(void)
 	nami_poke_register_op('a', false, sweet_sound_poke_a);
 #endif
 }
-NAMI_STARTUP_ENTRY(105, "sound_hooks", sweet_sound_register_hooks);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "sound_hooks", sweet_sound_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

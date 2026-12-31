@@ -18,6 +18,7 @@
 
 #include "nami_iface.h"
 #include "nami_kext.h"
+#include "nami_startup.h"
 #include "nami_sysctl.h"
 
 #define NAMI_IFACE_MAX_RECS   128u
@@ -228,6 +229,7 @@ nami_iface_record_ok(const char *iface, const void *ops_ptr, const void *caller_
 	}
 	const char *owner = iface_resolve_owner(ops_ptr, caller_pc);
 	iface_upsert(iface, owner, NAMI_IFACE_OK, NULL);
+	nami_startup_notify_provider(iface);
 }
 
 void

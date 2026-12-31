@@ -5921,6 +5921,6 @@ sweet_gpu_startup(void)
 #endif
 	sweet_gpu_init();
 }
-NAMI_STARTUP_ENTRY(40, "gpu", sweet_gpu_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "gpu", sweet_gpu_startup);
 
 #endif

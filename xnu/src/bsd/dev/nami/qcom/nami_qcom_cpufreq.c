@@ -1940,5 +1940,5 @@ sweet_cpufreq_startup(void)
 	nami_cpufreq_register(&sweet_cpufreq_ops);
 	sweet_cpufreq_init();
 }
-NAMI_STARTUP_ENTRY(20, "cpufreq", sweet_cpufreq_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "cpufreq", sweet_cpufreq_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

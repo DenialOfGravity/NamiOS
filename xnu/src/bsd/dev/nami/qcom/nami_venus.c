@@ -5060,5 +5060,5 @@ sweet_venus_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(220, "venus", sweet_venus_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "venus", sweet_venus_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

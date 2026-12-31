@@ -553,3 +553,6 @@ _sysctl__nami_sched_children
 _sysctl__nami_sec_children
 _sysctl__nami_ufs_children
 _sysctl__nami_usb_children
+# SYS-71: deferred-probe provider notification & boot-pass query
+_nami_startup_boot_pass_done
+_nami_startup_notify_provider

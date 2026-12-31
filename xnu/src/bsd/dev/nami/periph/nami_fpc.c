@@ -638,13 +638,13 @@ sweet_fpc_register_early(void)
 	NAMI_SYSCTL_REGISTER(_nami_input, fpc_state);
 	nami_fpc_irq_register(&sweet_fpc_irq_ops);
 }
-NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "fpc-early", sweet_fpc_register_early);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PROFILE, "fpc-early", sweet_fpc_register_early);
 
 static void
 sweet_fpc_register_hooks(void)
 {
 	nami_touchid_register_fpc_kset(sweet_fpc_kset);
 }
-NAMI_STARTUP_ENTRY(163, "fpc_hooks", sweet_fpc_register_hooks);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "fpc_hooks", sweet_fpc_register_hooks);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

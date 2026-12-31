@@ -1105,8 +1105,8 @@ sweet_geniuart_startup(void)
 	nami_poke_register_op('b', false, sweet_geniuart_poke_b);
 	sweet_geniuart_init();
 }
-NAMI_STARTUP_ENTRY(140, "geniuart", sweet_geniuart_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "geniuart", sweet_geniuart_startup);
 #else
-NAMI_STARTUP_ENTRY(140, "geniuart", sweet_geniuart_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "geniuart", sweet_geniuart_init);
 #endif
 #endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -141,4 +141,4 @@ sweet_sample_start(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(10, "sample", sweet_sample_start);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "sample", sweet_sample_start);

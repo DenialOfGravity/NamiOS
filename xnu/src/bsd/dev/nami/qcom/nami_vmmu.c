@@ -96,6 +96,8 @@ struct vmmu_status {
 #include <pexpert/arm64/nami_board.h>
 #include "nami_kpi.h"
 #include "nami_fdt.h"
+#include "nami_iommu.h"
+#include "nami_iface.h"
 #include "nami_mdss_profile.h"
 static uint64_t vmu_smmu_pa;
 static int mdp_cb = -1;
@@ -1627,6 +1629,252 @@ sweet_mdpmmu_reap(bool all_idle)
 	}
 }
 
+/* ---- SYS-70: Vendor-neutral core/nami_iommu.h domain registrations ---- */
+
+static int
+qcom_vmmu_iommu_attach(__unused void *ctx, const struct nami_iommu_attach_cfg *cfg)
+{
+	return sweet_vmmu_k_attach(cfg->context_id, cfg->table_pa);
+}
+
+static void
+qcom_vmmu_iommu_detach(__unused void *ctx)
+{
+	sweet_vmmu_k_detach();
+}
+
+static void
+qcom_vmmu_iommu_reset(__unused void *ctx, const char *reason)
+{
+	sweet_vmmu_k_reset(reason);
+}
+
+static int
+qcom_vmmu_iommu_alloc_map(__unused void *ctx, uint64_t size, uint64_t fixed_iova,
+    __unused uint32_t prot, void **kva_out, uint64_t *iova_out, uint64_t *mapped_len_out)
+{
+	if (size == 0 || size > UINT32_MAX || fixed_iova > UINT32_MAX) {
+		return EINVAL;
+	}
+	uint32_t plen = 0;
+	uint32_t iova = sweet_vmmu_k_alloc((uint32_t)size, (uint32_t)fixed_iova, kva_out, &plen);
+	if (iova == 0) {
+		return ENOMEM;
+	}
+	*iova_out = iova;
+	if (mapped_len_out != NULL) {
+		*mapped_len_out = plen;
+	}
+	return 0;
+}
+
+static int
+qcom_vmmu_iommu_map_surface(__unused void *ctx, uint32_t surf_id, uint64_t fixed_iova,
+    uint32_t prot, uint64_t *iova_out, uint64_t *mapped_len_out,
+    struct nami_iommu_surface_info *info_out)
+{
+	if (fixed_iova > UINT32_MAX) {
+		return EINVAL;
+	}
+	struct vmmu_map m;
+	bzero(&m, sizeof(m));
+	m.surface = surf_id;
+	m.iova = fixed_iova;
+	if ((prot & NAMI_IOMMU_PROT_WRITE) == 0 && (prot & NAMI_IOMMU_PROT_READ) != 0) {
+		m.flags |= 1u;
+	}
+	if ((prot & NAMI_IOMMU_MAP_NO_SYNC) != 0) {
+		m.flags |= 2u;
+	}
+	lck_mtx_lock(&sweet_vmmu_lock);
+	int err = vmu_map(VM_KERN_CLIENT, &m);
+	lck_mtx_unlock(&sweet_vmmu_lock);
+	if (err != 0) {
+		return err;
+	}
+	*iova_out = m.iova;
+	if (mapped_len_out != NULL) {
+		*mapped_len_out = m.plen;
+	}
+	if (info_out != NULL) {
+		info_out->width = m.info[0];
+		info_out->height = m.info[1];
+		info_out->bytes_per_row = m.info[2];
+		info_out->pixel_format = m.info[3];
+	}
+	return 0;
+}
+
+static int
+qcom_vmmu_iommu_map_phys(__unused void *ctx, uint64_t pa, uint64_t len, uint64_t fixed_iova,
+    __unused uint32_t prot, uint64_t *iova_out)
+{
+	if (len == 0 || len > UINT32_MAX || fixed_iova > UINT32_MAX) {
+		return EINVAL;
+	}
+	uint32_t iova = sweet_vmmu_k_map_phys(pa, (uint32_t)len, (uint32_t)fixed_iova);
+	if (iova == 0) {
+		return EIO;
+	}
+	*iova_out = iova;
+	return 0;
+}
+
+static int
+qcom_vmmu_iommu_unmap(__unused void *ctx, uint64_t iova)
+{
+	if (iova > UINT32_MAX) {
+		return EINVAL;
+	}
+	return sweet_vmmu_k_unmap((uint32_t)iova);
+}
+
+static int
+qcom_vmmu_iommu_sync(__unused void *ctx, uint64_t iova, uint64_t off, uint64_t len, uint32_t sync_op)
+{
+	struct vmmu_sync s = { .iova = iova, .off = off, .len = len, .op = sync_op };
+	lck_mtx_lock(&sweet_vmmu_lock);
+	int err = vmu_sync(VM_KERN_CLIENT, &s);
+	lck_mtx_unlock(&sweet_vmmu_lock);
+	return err;
+}
+
+static int
+qcom_vmmu_iommu_get_status(__unused void *ctx, struct nami_iommu_status *out)
+{
+	struct vmmu_status st;
+	bzero(&st, sizeof(st));
+	lck_mtx_lock(&sweet_vmmu_lock);
+	vmu_fault_check(&st);
+	out->active = (vmu_cb >= 0);
+	out->context_id = vmu_cb >= 0 ? (uint32_t)vmu_cb : 0u;
+	out->maps = vmu_nents;
+	out->tables = vmu_tables;
+	out->faults = vmu_faults;
+	out->mapped_bytes = vmu_bytes;
+	lck_mtx_unlock(&sweet_vmmu_lock);
+	out->last_fsr = st.fsr;
+	out->last_far = st.far;
+	out->last_sid = st.sid;
+	return 0;
+}
+
+static const struct nami_iommu_ops qcom_vmmu_iommu_ops = {
+	NAMI_OPS_INIT(NAMI_IOMMU_OPS_ABI_VERSION, struct nami_iommu_ops),
+	.name        = "qcom-venus-vmmu",
+	.attach      = qcom_vmmu_iommu_attach,
+	.detach      = qcom_vmmu_iommu_detach,
+	.reset       = qcom_vmmu_iommu_reset,
+	.alloc_map   = qcom_vmmu_iommu_alloc_map,
+	.map_surface = qcom_vmmu_iommu_map_surface,
+	.map_phys    = qcom_vmmu_iommu_map_phys,
+	.unmap       = qcom_vmmu_iommu_unmap,
+	.sync        = qcom_vmmu_iommu_sync,
+	.get_status  = qcom_vmmu_iommu_get_status,
+};
+
+static int
+qcom_mdp_iommu_enable(__unused void *ctx)
+{
+	return sweet_mdpmmu_enable();
+}
+
+static int
+qcom_mdp_iommu_disable(__unused void *ctx)
+{
+	return sweet_mdpmmu_disable();
+}
+
+static bool
+qcom_mdp_iommu_active(__unused void *ctx)
+{
+	return sweet_mdpmmu_active();
+}
+
+static int
+qcom_mdp_iommu_acquire_surface(__unused void *ctx, uint32_t surf_id, uint64_t mem_key,
+    uint32_t prot, uint64_t *iova_out, int *slot_out)
+{
+	uint32_t iova32 = 0;
+	int err = sweet_mdpmmu_acquire_opts(surf_id, mem_key,
+	    (prot & NAMI_IOMMU_PROT_WRITE) != 0, &iova32, slot_out);
+	if (err == 0) {
+		*iova_out = (uint64_t)iova32;
+	}
+	return err;
+}
+
+static void
+qcom_mdp_iommu_release_slot(__unused void *ctx, int slot)
+{
+	sweet_mdpmmu_release(slot);
+}
+
+static void
+qcom_mdp_iommu_reap(__unused void *ctx, bool all_idle)
+{
+	sweet_mdpmmu_reap(all_idle);
+}
+
+static int
+qcom_mdp_iommu_get_status(__unused void *ctx, struct nami_iommu_status *out)
+{
+	lck_mtx_lock(&sweet_mdpmmu_lock);
+	uint32_t used = 0;
+	uint64_t bytes = 0;
+	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
+		if (mdp_slots[i].pin != NULL) {
+			used++;
+			bytes += mdp_slots[i].len;
+		}
+	}
+	uint32_t flt = mdp_fault_check_locked();
+	out->active = mdp_mmu_on;
+	out->context_id = mdp_cb >= 0 ? (uint32_t)mdp_cb : 0u;
+	out->maps = used;
+	out->tables = mdp_tables;
+	out->faults = flt;
+	out->last_fsr = mdp_last_fsr;
+	out->last_far = mdp_last_far;
+	out->mapped_bytes = bytes;
+	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	return 0;
+}
+
+static void
+qcom_mdp_iommu_log_status(__unused void *ctx)
+{
+	sweet_mdpmmu_status();
+}
+
+static const struct nami_iommu_ops qcom_mdp_iommu_ops = {
+	NAMI_OPS_INIT(NAMI_IOMMU_OPS_ABI_VERSION, struct nami_iommu_ops),
+	.name            = "qcom-mdss-mdp",
+	.enable          = qcom_mdp_iommu_enable,
+	.disable         = qcom_mdp_iommu_disable,
+	.active          = qcom_mdp_iommu_active,
+	.acquire_surface = qcom_mdp_iommu_acquire_surface,
+	.release_slot    = qcom_mdp_iommu_release_slot,
+	.reap            = qcom_mdp_iommu_reap,
+	.get_status      = qcom_mdp_iommu_get_status,
+	.log_status      = qcom_mdp_iommu_log_status,
+};
+
+static void
+qcom_iommu_register_domains(void)
+{
+	uint64_t smmu_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &smmu_pa) || smmu_pa == 0) {
+		nami_iface_decline("nami_iommu_ops", "no-apps-smmu");
+		return;
+	}
+	(void)nami_iommu_register_domain(&qcom_vmmu_iommu_ops, NULL,
+	    NAMI_IOMMU_DOMAIN_VIDEO, "qcom-venus-vmmu", smmu_pa, 0u);
+	(void)nami_iommu_register_domain(&qcom_mdp_iommu_ops, NULL,
+	    NAMI_IOMMU_DOMAIN_DISPLAY, "qcom-mdss-mdp", smmu_pa, 0u);
+}
+
 #include "nami_startup.h"
+NAMI_STARTUP_ENTRY(15, "qcom-iommu", qcom_iommu_register_domains);
 NAMI_STARTUP_ENTRY(210, "vmmu", sweet_vmmu_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

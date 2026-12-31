@@ -3387,11 +3387,14 @@ interpolate_at_op(struct air_ctx *c, const struct air_inst *in, const char *op)
    unsigned var_bits = glsl_get_bit_size(var->type);
    nir_def *res = NULL;
 
-   if (!strcmp(op, "interpolate_at_center")) {
+   if (!strcmp(op, "interpolate_at_center") ||
+       !strncmp(op, "interpolate_center_", 19)) {
       res = nir_load_deref(&c->b, deref);
-   } else if (!strcmp(op, "interpolate_at_centroid")) {
+   } else if (!strcmp(op, "interpolate_at_centroid") ||
+              !strncmp(op, "interpolate_centroid_", 21)) {
       res = nir_interp_deref_at_centroid(&c->b, var_comps, var_bits, &deref->def);
-   } else if (!strcmp(op, "interpolate_at_sample")) {
+   } else if (!strcmp(op, "interpolate_at_sample") ||
+              !strncmp(op, "interpolate_sample_", 19)) {
       if (in->num_operands < 3)
          return air_error(c, "intrinsic: air.%s missing sample index", op);
       nir_def *sid = air_get_ssa(c, in->operands[2]);
@@ -3399,7 +3402,8 @@ interpolate_at_op(struct air_ctx *c, const struct air_inst *in, const char *op)
          return false;
       res = nir_interp_deref_at_sample(&c->b, var_comps, var_bits, &deref->def,
                                        nir_u2u32(&c->b, sid));
-   } else if (!strcmp(op, "interpolate_at_offset")) {
+   } else if (!strcmp(op, "interpolate_at_offset") ||
+              !strncmp(op, "interpolate_offset_", 19)) {
       if (in->num_operands < 3)
          return air_error(c, "intrinsic: air.%s missing offset vector", op);
       nir_def *off = air_get_ssa(c, in->operands[2]);
@@ -3555,7 +3559,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!strcmp(n.part[0], "interpolate_at_center") ||
        !strcmp(n.part[0], "interpolate_at_centroid") ||
        !strcmp(n.part[0], "interpolate_at_sample") ||
-       !strcmp(n.part[0], "interpolate_at_offset"))
+       !strcmp(n.part[0], "interpolate_at_offset") ||
+       !strncmp(n.part[0], "interpolate_center_", 19) ||
+       !strncmp(n.part[0], "interpolate_centroid_", 21) ||
+       !strncmp(n.part[0], "interpolate_sample_", 19) ||
+       !strncmp(n.part[0], "interpolate_offset_", 19))
       return interpolate_at_op(c, in, n.part[0]);
    /* Adreno 620 has no variable rasterization rate (supportsRasterizationRateMapWithLayerCount: NO),
     * so screen and physical coordinates are 1:1 identity (branches guarded by EnableVRROnCapableDevice). */

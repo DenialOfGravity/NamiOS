@@ -631,7 +631,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     const bool depthArray = info->depth && !info->stencil &&
                             (desc.type == TextureType::k2DArray || desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray ||
                              desc.type == TextureType::k2DMultisampleArray) && desc.mipLevels == 1;
-    if (slices && !depthArray && !multisample && (info->depth || info->twoPlane || info->pvrtcBpp != 0 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
+    if (slices && !depthArray && !multisample && (info->depth || info->twoPlane || info->pvrtcBpp != 0 || (desc.usage & sliceUsage) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
                         ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCube ? "" : " or stored by a kernel (2)") +

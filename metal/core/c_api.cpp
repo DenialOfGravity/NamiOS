@@ -2964,7 +2964,7 @@ int hakios_metal_device_sample_timestamps(hakios_metal_device* dev, uint64_t* cp
     const int64_t t1 = dev->gpu->transport().nowNs();
     const uint64_t cpuMid = (t0 >= 0 && t1 >= t0) ? uint64_t(t0 + (t1 - t0) / 2) : uint64_t(t1 > 0 ? t1 : 0);
     if (cpu_ns != nullptr) *cpu_ns = cpuMid;
-    if (err != 0) {
+    if (err != 0 || ticks == 0) {
         if (gpu_ns != nullptr) *gpu_ns = cpuMid;
         return 0;
     }

@@ -4273,7 +4273,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       const char *tname = md_key_str(node, "air.arg_type_name");
       const bool is_pull = c->nir->info.stage == MESA_SHADER_FRAGMENT &&
                            (md_key(node, "air.pull_mode") >= 0 ||
-                            (t->kind == AIR_TYPE_POINTER && tname && strstr(tname, "interpolant")));
+                            t->kind == AIR_TYPE_POINTER ||
+                            (tname && strstr(tname, "interpolant")));
       if (is_pull) {
          if (c->num_interp_vars >= ARRAY_SIZE(c->interp_vars))
             return air_error(c, "interface: more than %u pull-model interpolants",

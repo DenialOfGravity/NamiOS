@@ -32,6 +32,7 @@ enum {
     NativeAdrenoMethodBoImport = 16,
     NativeAdrenoMethodBoAllocMap = 17,
     NativeAdrenoMethodBoPurgeable = 18,
+    NativeAdrenoMethodSubmitBatch = 19,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
@@ -48,7 +49,8 @@ enum {
     NativeAdrenoParamsBoAllocMap       = 4,  /* GPU-51: NativeAdrenoMethodBoAllocMap allocates + maps + returns CPU token */
     NativeAdrenoParamsQueuePriority    = 8,  /* GPU-54: 4-ring priority queues (CreateQueue + Submit priority flags) */
     NativeAdrenoParamsSharedEvent      = 16, /* GPU-54 G1.4: cross-process NamiSharedEvent GPU-ring wait/signal sync */
-    NativeAdrenoParamsBoPurgeable      = 32  /* GPU-54 G4.2: kernel-side purgeable BO state & idle GPU pool reclaim */
+    NativeAdrenoParamsBoPurgeable      = 32, /* GPU-54 G4.2: kernel-side purgeable BO state & idle GPU pool reclaim */
+    NativeAdrenoParamsSubmitBatch      = 64  /* GPU-55 G4.6: multi-CB batch submission in one IOKit call */
 };
 /* GPU-54 G4.2: BO purgeable state (NativeAdrenoMethodBoPurgeable) */
 enum {
@@ -219,6 +221,28 @@ struct NativeAdrenoAbiMetadata {
 struct NativeAdrenoAbiSubmitReply {
     uint64_t fence;               /* nonzero CP timestamp value */
 };
+/* GPU-55 G4.6: multi-CB batch submission (NativeAdrenoMethodSubmitBatch). */
+enum {
+    NativeAdrenoAbiMaxBatchSubmits   = 8u,
+    NativeAdrenoBatchContinueOnError = 1u   /* continue submitting subsequent items even if an earlier item fails */
+};
+struct NativeAdrenoAbiSubmitBatch {
+    uint32_t count;               /* 1..NativeAdrenoAbiMaxBatchSubmits */
+    uint32_t flags;               /* 0 (stop on first error) or NativeAdrenoBatchContinueOnError */
+    NativeAdrenoAbiSubmit items[NativeAdrenoAbiMaxBatchSubmits];
+};
+struct NativeAdrenoAbiSubmitBatchItemReply {
+    uint64_t fence;               /* nonzero CP timestamp value when status == 0 */
+    int32_t  status;              /* IOReturn (0 = kIOReturnSuccess) for this item */
+    uint32_t reserved;            /* zero */
+};
+struct NativeAdrenoAbiSubmitBatchReply {
+    uint32_t submitted;           /* number of items successfully submitted (0..count) */
+    uint32_t reserved;            /* zero */
+    uint64_t faults;              /* monotonic; matches NativeAdrenoAbiStatus.faults */
+    uint64_t suspends;            /* monotonic; matches NativeAdrenoAbiStatus.suspends */
+    NativeAdrenoAbiSubmitBatchItemReply items[NativeAdrenoAbiMaxBatchSubmits];
+};
 struct NativeAdrenoAbiWaitFence {
     uint64_t fence;
     uint64_t timeout_ns;          /* 0 polls once */
@@ -294,6 +318,9 @@ static_assert(sizeof(NativeAdrenoAbiBoPurgeableReply) == 8, "ABI bo purgeable re
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 416, "ABI submit layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitBatch) == 3336, "ABI submit batch layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitBatchItemReply) == 16, "ABI submit batch item reply layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitBatchReply) == 152, "ABI submit batch reply layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitEventList) == 8, "ABI submit event list layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitEvent) == 24, "ABI submit event layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");

@@ -346,7 +346,9 @@ static void test_qcom_data_profiles(void) {
 
     const struct nami_qcom_pmic_profile *pm7150 =
         nami_qcom_pmic_profile_lookup("sunfish", "sm7150", NULL);
-    assert(pm7150 != NULL && pm7150->pon_sid == 0u && pm7150->charger_sid == 0u && pm7150->volup_base == 0xc100u);
+    assert(pm7150 != NULL && pm7150->pon_sid == 0u && pm7150->charger_sid == 0u &&
+        pm7150->flash_sid == 5u && pm7150->temp_alarm_sid == 4u &&
+        pm7150->volup_sid == 4u && pm7150->volup_base == 0xc100u);
 
     const struct nami_qcom_pmic_profile *pm8150 =
         nami_qcom_pmic_profile_lookup("flame", "sm8150", NULL);

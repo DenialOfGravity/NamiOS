@@ -42,6 +42,7 @@
 #include <libkern/libkern.h>
 #include <machine/atomic.h>
 #include "nami_stall.h"
+#include "nami_fdt.h"
 #include "nami_qcom_soc.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -2000,40 +2001,188 @@ SYSCTL_INT(_nami_ufs, OID_AUTO, diag_phy, CTLFLAG_RW | CTLFLAG_LOCKED, &udx_phy_
  */
 static char ufs_pwr_state[640] = "off (boot-arg sweetufs & 4 not set)";
 
-/*
- * 1083: every 1078 vote switchable from the same boot-arg (sweetufs, bit 4 = votes on):
- *   0x08 skip smpa4   0x10 skip qphy.lvl   0x20 skip ldoa5   0x40 skip ldoa9   0x80 skip ldoc7
- *   0x100 ldoa5 voltage + enable only (mode field not voted)   0x200 the same for ldoa9 and ldoc7
- */
-static void
-ufs_pwr_vote(uint32_t bits)
+struct ufs_pwr_rail {
+	char     res[24];
+	char     what[64];
+	char     what_nomode[64];
+	unsigned n;
+	uint32_t off[3];
+	uint32_t val[3];
+	uint32_t skip;
+	uint32_t nomode;
+};
+
+static uint32_t
+ufs_pwr_clamp_mv(uint32_t want_mv, uint32_t min_uv, uint32_t max_uv)
 {
-	static const struct {
-		const char *res, *what, *what_nomode;
-		unsigned n;
-		uint32_t off[3], val[3];
-		uint32_t skip, nomode;
-	} v[] = {
-		{ "qphy.lvl", "ARC level 1 (UFS PHY on)", NULL, 1, { 0 }, { 1 }, 0x10, 0 },
+	uint32_t min_mv = min_uv / 1000u;
+	uint32_t max_mv = max_uv / 1000u;
+	if (max_mv == 0) {
+		return want_mv;
+	}
+	if (want_mv < min_mv) {
+		return min_mv;
+	}
+	if (want_mv > max_mv) {
+		return max_mv;
+	}
+	return want_mv;
+}
+
+static void
+ufs_pwr_add_fdt_rail(struct ufs_pwr_rail *out, unsigned *count, unsigned max,
+    nami_fdt_node_t node, const char *prop, const char *label,
+    uint32_t nom_mv, uint32_t mode, uint32_t skip, uint32_t nomode)
+{
+	if (*count >= max || node < 0) {
+		return;
+	}
+	char res[24];
+	uint32_t min_uv = 0, max_uv = 0;
+	if (!nami_fdt_get_regulator(node, prop, res, sizeof(res), &min_uv, &max_uv) || res[0] == '\0') {
+		return;
+	}
+	for (unsigned i = 0; i < *count; i++) {
+		if (strcmp(out[i].res, res) == 0) {
+			return; /* already queued (e.g. shared vdda-pll / vddp-ref-clk) */
+		}
+	}
+	uint32_t mv = ufs_pwr_clamp_mv(nom_mv, min_uv, max_uv);
+	struct ufs_pwr_rail *r = &out[*count];
+	strlcpy(r->res, res, sizeof(r->res));
+	snprintf(r->what, sizeof(r->what), "%u mV %s on (%s, fdt)", mv, mode == 6u ? "AUTO" : "HPM", label);
+	snprintf(r->what_nomode, sizeof(r->what_nomode), "%u mV on, mode not voted (%s, fdt)", mv, label);
+	r->n = 3u;
+	r->off[0] = 0u; r->off[1] = 8u; r->off[2] = 4u;
+	r->val[0] = mv; r->val[1] = mode; r->val[2] = 1u;
+	r->skip = skip;
+	r->nomode = nomode;
+	(*count)++;
+}
+
+static unsigned
+ufs_pwr_build_rails(struct ufs_pwr_rail *out, unsigned max, const char **src_out)
+{
+	static const struct ufs_pwr_rail sm7250_rails[] = {
+		{ "qphy.lvl", "ARC level 1 (UFS PHY on)", "", 1, { 0 }, { 1 }, 0x10, 0 },
 		{ "ldoa5", "880 mV HPM on (vdda-phy)", "880 mV on, mode not voted (vdda-phy)", 3, { 0, 8, 4 }, { 880, 7, 1 },
 		  0x20, 0x100 },
 		{ "ldoa9", "1200 mV HPM on (vdda-pll, vddp-ref-clk)", "1200 mV on, mode not voted (vdda-pll, vddp-ref-clk)", 3,
 		  { 0, 8, 4 }, { 1200, 7, 1 }, 0x40, 0x200 },
 		{ "ldoc7", "2950 mV HPM on (vcc)", "2950 mV on, mode not voted (vcc)", 3, { 0, 8, 4 }, { 2950, 7, 1 }, 0x80, 0x200 },
-		{ "smpa4", "1800 mV AUTO on (vccq2)", NULL, 3, { 0, 8, 4 }, { 1800, 6, 1 }, 0x08, 0 },
+		{ "smpa4", "1800 mV AUTO on (vccq2)", "", 3, { 0, 8, 4 }, { 1800, 6, 1 }, 0x08, 0 },
 	};
+	static const struct ufs_pwr_rail sm7150_rails[] = {
+		/* LOS sdmmagpie-qrd.dtsi: pm6150_l4 (vdda-phy), pm6150l_l3 (vdda-pll), pm6150_l19 (vcc), pm6150_l12 (vccq2) */
+		{ "qphy.lvl", "ARC level 1 (UFS PHY on)", "", 1, { 0 }, { 1 }, 0x10, 0 },
+		{ "ldoa4", "880 mV HPM on (vdda-phy)", "880 mV on, mode not voted (vdda-phy)", 3, { 0, 8, 4 }, { 880, 7, 1 },
+		  0x20, 0x100 },
+		{ "ldoc3", "1200 mV HPM on (vdda-pll, vddp-ref-clk)", "1200 mV on, mode not voted (vdda-pll, vddp-ref-clk)", 3,
+		  { 0, 8, 4 }, { 1200, 7, 1 }, 0x40, 0x200 },
+		{ "ldoa19", "2950 mV HPM on (vcc)", "2950 mV on, mode not voted (vcc)", 3, { 0, 8, 4 }, { 2950, 7, 1 }, 0x80, 0x200 },
+		{ "ldoa12", "1800 mV HPM on (vccq2)", "1800 mV on, mode not voted (vccq2)", 3, { 0, 8, 4 }, { 1800, 7, 1 }, 0x08, 0x200 },
+	};
+	static const struct ufs_pwr_rail sm8150_rails[] = {
+		/* Linux v6.14 sm8150-mtp.dts + LOS sm8150-mtp.dtsi: pm8150_l5/pm8150l_l3/pm8150_l10/pm8150_l9/pm8150_s4 */
+		{ "qphy.lvl", "ARC level 1 (UFS PHY on)", "", 1, { 0 }, { 1 }, 0x10, 0 },
+		{ "ldoa5", "880 mV HPM on (vdda-phy)", "880 mV on, mode not voted (vdda-phy)", 3, { 0, 8, 4 }, { 880, 7, 1 },
+		  0x20, 0x100 },
+		{ "ldoc3", "1200 mV HPM on (vdda-pll)", "1200 mV on, mode not voted (vdda-pll)", 3,
+		  { 0, 8, 4 }, { 1200, 7, 1 }, 0x40, 0x200 },
+		{ "ldoa10", "2950 mV HPM on (vcc)", "2950 mV on, mode not voted (vcc)", 3, { 0, 8, 4 }, { 2950, 7, 1 }, 0x80, 0x200 },
+		{ "ldoa9", "1200 mV HPM on (vccq)", "1200 mV on, mode not voted (vccq)", 3, { 0, 8, 4 }, { 1200, 7, 1 }, 0x40, 0x200 },
+		{ "smpa4", "1800 mV AUTO on (vccq2)", "", 3, { 0, 8, 4 }, { 1800, 6, 1 }, 0x08, 0 },
+	};
+
+	const char *soc = nami_board_soc();
+	/* Keep verified SM7250 (redfin/bramble/barbet) rail list unchanged. */
+	if (soc != NULL && strcmp(soc, "sm7250") == 0) {
+		unsigned n = (unsigned)(sizeof(sm7250_rails) / sizeof(sm7250_rails[0]));
+		if (n > max) n = max;
+		memcpy(out, sm7250_rails, n * sizeof(out[0]));
+		*src_out = "sm7250";
+		return n;
+	}
+
+	/* Non-SM7250: prefer live FDT regulator supplies on ufsphy_mem / ufshc nodes. */
+	if (nami_fdt_available()) {
+		unsigned n = 0;
+		nami_fdt_node_t phy = nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "ufsphy_mem@");
+		if (phy < 0) {
+			phy = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,ufs-phy-qmp-v3");
+		}
+		if (phy < 0) {
+			phy = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,ufs-phy-qmp-v4");
+		}
+		nami_fdt_node_t hc = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,ufshc");
+		if (hc < 0) {
+			hc = nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "ufshc@");
+		}
+		uint32_t qphy_addr = 0;
+		if ((phy >= 0 || hc >= 0) && n < max && sweet_rpmh_find("qphy.lvl", &qphy_addr) == 0) {
+			out[n++] = sm7250_rails[0];
+		}
+		ufs_pwr_add_fdt_rail(out, &n, max, phy, "vdda-phy-supply", "vdda-phy", 880u, 7u, 0x20u, 0x100u);
+		ufs_pwr_add_fdt_rail(out, &n, max, phy, "vdda-pll-supply", "vdda-pll", 1200u, 7u, 0x40u, 0x200u);
+		ufs_pwr_add_fdt_rail(out, &n, max, hc,  "vcc-supply",      "vcc",      2950u, 7u, 0x80u, 0x200u);
+		ufs_pwr_add_fdt_rail(out, &n, max, hc,  "vccq-supply",     "vccq",     1200u, 7u, 0x40u, 0x200u);
+		ufs_pwr_add_fdt_rail(out, &n, max, hc,  "vccq2-supply",    "vccq2",    1800u, 6u, 0x08u, 0u);
+		if (n > 1u) {
+			*src_out = "fdt";
+			return n;
+		}
+	}
+
+	if (soc != NULL && strcmp(soc, "sm7150") == 0) {
+		unsigned n = (unsigned)(sizeof(sm7150_rails) / sizeof(sm7150_rails[0]));
+		if (n > max) n = max;
+		memcpy(out, sm7150_rails, n * sizeof(out[0]));
+		*src_out = "sm7150";
+		return n;
+	}
+	if (soc != NULL && strcmp(soc, "sm8150") == 0) {
+		unsigned n = (unsigned)(sizeof(sm8150_rails) / sizeof(sm8150_rails[0]));
+		if (n > max) n = max;
+		memcpy(out, sm8150_rails, n * sizeof(out[0]));
+		*src_out = "sm8150";
+		return n;
+	}
+
+	*src_out = "none";
+	return 0;
+}
+
+/*
+ * 1083: every 1078 vote switchable from the same boot-arg (sweetufs, bit 4 = votes on):
+ *   0x08 skip vccq2   0x10 skip qphy.lvl   0x20 skip vdda-phy   0x40 skip vdda-pll/vccq   0x80 skip vcc
+ *   0x100 vdda-phy voltage + enable only (mode field not voted)   0x200 the same for vdda-pll/vcc
+ */
+static void
+ufs_pwr_vote(uint32_t bits)
+{
+	struct ufs_pwr_rail v[8];
+	const char *rail_src = "none";
+	unsigned nrails = ufs_pwr_build_rails(v, 8u, &rail_src);
 	uint64_t ns;
 	int p;
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	p = snprintf(ufs_pwr_state, sizeof(ufs_pwr_state), "votes at %llu.%03llu s (sweetufs 0x%x):", ns / NSEC_PER_SEC,
-	    (ns % NSEC_PER_SEC) / NSEC_PER_MSEC, bits);
-	printf("SWEET UFS PWR: holding UFS power from the apps DRV at %llu.%03llu s (sweetufs 0x%x: skip mask 0x%x%s%s%s%s%s,"
-	    " no-mode mask 0x%x%s%s)\n", ns / NSEC_PER_SEC, (ns % NSEC_PER_SEC) / NSEC_PER_MSEC, bits, bits & 0xf8u,
-	    (bits & 0x08) ? " smpa4" : "", (bits & 0x10) ? " qphy.lvl" : "", (bits & 0x20) ? " ldoa5" : "",
-	    (bits & 0x40) ? " ldoa9" : "", (bits & 0x80) ? " ldoc7" : "", bits & 0x300u,
-	    (bits & 0x100) ? " ldoa5" : "", (bits & 0x200) ? " ldoa9+ldoc7" : "");
-	for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+	if (nrails == 0) {
+		snprintf(ufs_pwr_state, sizeof(ufs_pwr_state),
+		    "skipped at %llu.%03llu s (unrecognized SoC '%s', no FDT UFS rails)",
+		    ns / NSEC_PER_SEC, (ns % NSEC_PER_SEC) / NSEC_PER_MSEC,
+		    nami_board_soc() ? nami_board_soc() : "?");
+		printf("SWEET UFS PWR: %s\n", ufs_pwr_state);
+		return;
+	}
+	p = snprintf(ufs_pwr_state, sizeof(ufs_pwr_state), "votes[%s] at %llu.%03llu s (sweetufs 0x%x):", rail_src,
+	    ns / NSEC_PER_SEC, (ns % NSEC_PER_SEC) / NSEC_PER_MSEC, bits);
+	printf("SWEET UFS PWR: holding UFS power [%s] from the apps DRV at %llu.%03llu s (sweetufs 0x%x: skip mask 0x%x%s%s%s%s%s,"
+	    " no-mode mask 0x%x%s%s)\n", rail_src, ns / NSEC_PER_SEC, (ns % NSEC_PER_SEC) / NSEC_PER_MSEC, bits, bits & 0xf8u,
+	    (bits & 0x08) ? " vccq2" : "", (bits & 0x10) ? " qphy.lvl" : "", (bits & 0x20) ? " vdda-phy" : "",
+	    (bits & 0x40) ? " vdda-pll" : "", (bits & 0x80) ? " vcc" : "", bits & 0x300u,
+	    (bits & 0x100) ? " vdda-phy" : "", (bits & 0x200) ? " vdda-pll+vcc" : "");
+	for (unsigned i = 0; i < nrails; i++) {
 		uint32_t addr = 0;
 		if (bits & v[i].skip) {
 			printf("SWEET UFS PWR: %s not voted (sweetufs & 0x%x)\n", v[i].res, v[i].skip);
@@ -2043,7 +2192,7 @@ ufs_pwr_vote(uint32_t bits)
 			}
 			continue;
 		}
-		bool nomode = (bits & v[i].nomode) != 0;
+		bool nomode = (bits & v[i].nomode) != 0 && v[i].what_nomode[0] != '\0';
 		/* without the mode: voltage (+0) then enable (+4), the order rh_send uses */
 		const uint32_t off2[2] = { v[i].off[0], v[i].off[2] }, val2[2] = { v[i].val[0], v[i].val[2] };
 		const char *what = nomode ? v[i].what_nomode : v[i].what;

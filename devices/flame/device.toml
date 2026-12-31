@@ -110,7 +110,7 @@ baseband = "mav17"
 [firmware]
 factory_hint = "TP1A.221005.002.B2"
 gpu_boot_files = [
-    "a630_gmu.bin",
+    "a640_gmu.bin",
     "a630_sqe.fw",
     "a640_zap.mdt",
     "a640_zap.b02",
@@ -118,9 +118,17 @@ gpu_boot_files = [
 wlan_board_data = "bdwlan-flame.bin"
 modem_rfc = ""
 
-# FDT-first: live FDT from ABL resolves SoC addrs/IRQs/SMMU streams at boot (SYS-13).
-# Run `./devices/flame/pull-soc.sh` and `python3 tools/soc-args.py <dtb> --emit-toml`
-# on a real device to populate verified overrides and board_only_addrs.
+# FDT-first: live FDT from ABL resolves SoC addrs/IRQs/SMMU streams, inline GPU RSCC
+# (gmu + 0x23000), cont_splash_region display carveouts (dsi_pkt_mem, mdss_carve if >= 33 MiB),
+# and rmtfs_mem at boot (SYS-13, SYS-65). Board-specific low-RAM carveouts (wlan_pool, optional
+# klog_mirror) require a real Pixel 4 `/sys/firmware/fdt` dump (`./devices/flame/pull-soc.sh`);
+# Venus is SM7250-only (SYS-60).
 [soc]
 fdt_first = true
-board_only_addrs = []
+board_only_addrs = [
+    "cpufreq_l3",
+]
+
+[soc.addrs]
+# SM8150 (msmnile) OSM L3 MMIO base (sm8150.dtsi)
+cpufreq_l3 = 0x18321000

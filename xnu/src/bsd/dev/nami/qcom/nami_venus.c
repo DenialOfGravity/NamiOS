@@ -1113,6 +1113,10 @@ sv_smmu_release_one(const struct sv_smmu_saved *m)
 static int
 sv_smmu_window_setup(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		SV_SAY("SMMU setup declined on non-SM7250 (soc '%s')\n", nami_board_soc());
+		return -ENOTSUP;
+	}
 	uint64_t s = SV_SMMU_PA;
 	uint64_t used[4] = { 0 };
 	int cb = -1, slot[SV_NSID];
@@ -4619,6 +4623,7 @@ sysctl_sweet_venus_kernel SYSCTL_HANDLER_ARGS
 	int val = 0, changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, sv_kernel_on, sizeof(val), &val, &changed);
 	if (err || !changed) return err;
+	if (!nami_qcom_chip_is_sm7250()) return ENOTSUP;
 	if (val < 0 || val > 1) return EINVAL;
 	lck_mtx_lock(&sv_lock);
 	sv_kernel_on = val;

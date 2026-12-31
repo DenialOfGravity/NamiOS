@@ -91,6 +91,15 @@ static struct {
 	unsigned pin_irq;
 	unsigned pin_reset;
 	unsigned pin_switch;
+	uint32_t irq_phandle;
+	uint32_t reset_phandle;
+	uint32_t switch_phandle;
+	uint64_t irq_ctrl_pa;
+	uint64_t reset_ctrl_pa;
+	uint64_t switch_ctrl_pa;
+	nami_gpio_ctrl_t *irq_ctrl;
+	nami_gpio_ctrl_t *reset_ctrl;
+	nami_gpio_ctrl_t *switch_ctrl;
 	const char *avdd_res;
 	unsigned avdd_mv;
 	int      panel_w, panel_h;
@@ -102,6 +111,41 @@ static struct {
 	int x[ST_MAX], y[ST_MAX];
 } st;
 static int st_sleep_chan;
+
+static void
+st_fdt_gpio_ctrl_meta(nami_fdt_node_t ctrl, uint32_t *out_phandle, uint64_t *out_pa)
+{
+	uint32_t ph = 0;
+	uint64_t pa = 0;
+	if (ctrl != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_get_u32(ctrl, "phandle", &ph)) {
+			(void)nami_fdt_get_u32(ctrl, "linux,phandle", &ph);
+		}
+		(void)nami_fdt_get_reg(ctrl, 0, &pa, NULL);
+	}
+	if (out_phandle != NULL) {
+		*out_phandle = ph;
+	}
+	if (out_pa != NULL) {
+		*out_pa = pa;
+	}
+}
+
+static nami_gpio_ctrl_t *
+st_resolve_gpio_ctrl(uint32_t phandle, uint64_t ctrl_pa)
+{
+	nami_gpio_ctrl_t *ctrl = NULL;
+	if (phandle != 0) {
+		ctrl = nami_gpio_find_by_phandle(phandle);
+	}
+	if (ctrl == NULL && ctrl_pa != 0) {
+		ctrl = nami_gpio_find_by_pa(ctrl_pa);
+	}
+	if (ctrl == NULL) {
+		ctrl = nami_gpio_default();
+	}
+	return ctrl;
+}
 
 static bool
 st_probe_fdt(void)
@@ -133,9 +177,12 @@ st_probe_fdt(void)
 	}
 	(void)nami_fdt_get_u32_index(node, "reg", 0, &cs);
 
+	nami_fdt_node_t irq_ctrl = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t rst_ctrl = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t sw_ctrl = NAMI_FDT_NODE_INVALID;
 	uint32_t irq_pin = 0, rst_pin = 0, sw_pin = 0;
-	if (!nami_fdt_get_gpio(node, "sec,irq_gpio", 0, NULL, &irq_pin, NULL) &&
-	    !nami_fdt_get_gpio(node, "irq-gpios", 0, NULL, &irq_pin, NULL)) {
+	if (!nami_fdt_get_gpio(node, "sec,irq_gpio", 0, &irq_ctrl, &irq_pin, NULL) &&
+	    !nami_fdt_get_gpio(node, "irq-gpios", 0, &irq_ctrl, &irq_pin, NULL)) {
 		printf("SWEET SECTS: sec,sec_ts missing irq gpio in FDT, skipping\n");
 		return false;
 	}
@@ -144,10 +191,24 @@ st_probe_fdt(void)
 	st.spi_cpol = (nami_fdt_get_prop(node, "spi-cpol", NULL) != NULL);
 	st.spi_cpha = (nami_fdt_get_prop(node, "spi-cpha", NULL) != NULL);
 	st.pin_irq = irq_pin;
-	st.pin_reset = (nami_fdt_get_gpio(node, "sec,reset_gpio", 0, NULL, &rst_pin, NULL) ||
-	    nami_fdt_get_gpio(node, "reset-gpios", 0, NULL, &rst_pin, NULL)) ? rst_pin : ST_PIN_NONE;
-	st.pin_switch = nami_fdt_get_gpio(node, "sec,switch_gpio", 0, NULL, &sw_pin, NULL) ?
-	    sw_pin : ST_PIN_NONE;
+	st_fdt_gpio_ctrl_meta(irq_ctrl, &st.irq_phandle, &st.irq_ctrl_pa);
+	if (nami_fdt_get_gpio(node, "sec,reset_gpio", 0, &rst_ctrl, &rst_pin, NULL) ||
+	    nami_fdt_get_gpio(node, "reset-gpios", 0, &rst_ctrl, &rst_pin, NULL)) {
+		st.pin_reset = rst_pin;
+		st_fdt_gpio_ctrl_meta(rst_ctrl, &st.reset_phandle, &st.reset_ctrl_pa);
+	} else {
+		st.pin_reset = ST_PIN_NONE;
+		st.reset_phandle = 0;
+		st.reset_ctrl_pa = 0;
+	}
+	if (nami_fdt_get_gpio(node, "sec,switch_gpio", 0, &sw_ctrl, &sw_pin, NULL)) {
+		st.pin_switch = sw_pin;
+		st_fdt_gpio_ctrl_meta(sw_ctrl, &st.switch_phandle, &st.switch_ctrl_pa);
+	} else {
+		st.pin_switch = ST_PIN_NONE;
+		st.switch_phandle = 0;
+		st.switch_ctrl_pa = 0;
+	}
 
 	/* Optional AVDD RPMh regulator from avdd-supply phandle (kernel L13). */
 	st.avdd_res = NULL;
@@ -214,7 +275,7 @@ st_wait(unsigned ms)
 static bool
 st_irq_asserted(void)
 {
-	return nami_gpio_read(st.pin_irq) == 0;
+	return nami_gpio_ctrl_read(st.irq_ctrl, st.pin_irq) == 0;
 }
 
 /*
@@ -232,7 +293,7 @@ st_irq(__unused void *arg)
 	if (!st_irq_on) {
 		return;
 	}
-	(void)nami_gpio_irq_set_mask(st.pin_irq, true); /* masked until the thread has read */
+	(void)nami_gpio_ctrl_irq_set_mask(st.irq_ctrl, st.pin_irq, true); /* masked until the thread has read */
 	st_irq_t = mach_absolute_time();
 	st_irqs++;
 	thread_wakeup(&st_sleep_chan);
@@ -245,7 +306,7 @@ st_irq_wait(unsigned ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&st_sleep_chan, THREAD_UNINT, deadline);
-	(void)nami_gpio_irq_set_mask(st.pin_irq, false); /* after assert_wait: no lost wakeup */
+	(void)nami_gpio_ctrl_irq_set_mask(st.irq_ctrl, st.pin_irq, false); /* after assert_wait: no lost wakeup */
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
@@ -586,20 +647,25 @@ st_thread(void *arg, wait_result_t result)
 	if (!st_probe_fdt()) {
 		goto out;
 	}
-	if (!nami_gpio_pin_ready(st.pin_irq) ||
-	    (st.pin_reset != ST_PIN_NONE && !nami_gpio_pin_ready(st.pin_reset)) ||
-	    (st.pin_switch != ST_PIN_NONE && !nami_gpio_pin_ready(st.pin_switch))) {
+	st.irq_ctrl = st_resolve_gpio_ctrl(st.irq_phandle, st.irq_ctrl_pa);
+	st.reset_ctrl = (st.pin_reset != ST_PIN_NONE) ?
+	    st_resolve_gpio_ctrl(st.reset_phandle, st.reset_ctrl_pa) : NULL;
+	st.switch_ctrl = (st.pin_switch != ST_PIN_NONE) ?
+	    st_resolve_gpio_ctrl(st.switch_phandle, st.switch_ctrl_pa) : NULL;
+	if (!nami_gpio_ctrl_pin_ready(st.irq_ctrl, st.pin_irq) ||
+	    (st.pin_reset != ST_PIN_NONE && !nami_gpio_ctrl_pin_ready(st.reset_ctrl, st.pin_reset)) ||
+	    (st.pin_switch != ST_PIN_NONE && !nami_gpio_ctrl_pin_ready(st.switch_ctrl, st.pin_switch))) {
 		printf("SWEET SECTS: GPIO pins unavailable, skipping\n");
 		goto out;
 	}
 	/* DT pinctrl default: reset out high, irq in, bus switch out low (AP). */
 	if (st.pin_reset != ST_PIN_NONE) {
-		(void)nami_gpio_config(st.pin_reset, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH,
+		(void)nami_gpio_ctrl_config(st.reset_ctrl, st.pin_reset, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH,
 		    NAMI_GPIO_PULL_NONE, 2u, 0u);
 	}
-	(void)nami_gpio_config(st.pin_irq, NAMI_GPIO_DIR_IN, NAMI_GPIO_PULL_NONE, 2u, 0u);
+	(void)nami_gpio_ctrl_config(st.irq_ctrl, st.pin_irq, NAMI_GPIO_DIR_IN, NAMI_GPIO_PULL_NONE, 2u, 0u);
 	if (st.pin_switch != ST_PIN_NONE) {
-		(void)nami_gpio_config(st.pin_switch, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_LOW,
+		(void)nami_gpio_ctrl_config(st.switch_ctrl, st.pin_switch, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_LOW,
 		    NAMI_GPIO_PULL_NONE, 2u, 0u);
 	}
 	int err = 0;
@@ -628,7 +694,7 @@ st_thread(void *arg, wait_result_t result)
 		st_wait(30);
 		err = st_wait_ready(SEC_ACK_BOOT_COMPLETE, 100);
 	}
-	printf("SWEET SECTS: ready err=%d irq-pin=%d\n", err, nami_gpio_read(st.pin_irq));
+	printf("SWEET SECTS: ready err=%d irq-pin=%d\n", err, nami_gpio_ctrl_read(st.irq_ctrl, st.pin_irq));
 	uint8_t id[3] = {0}, info[11] = {0}, boot = 0, status[4] = {0};
 	int ierr = st_read(SEC_READ_ID, id, sizeof(id));
 	printf("SWEET SECTS: id err=%d %02x %02x %02x\n", ierr, id[0], id[1], id[2]);
@@ -676,7 +742,7 @@ st_thread(void *arg, wait_result_t result)
 	int irq = 1;
 	(void)PE_parse_boot_argn("sectouchirq", &irq, sizeof(irq));
 	if (irq) {
-		if (nami_gpio_irq_attach(st.pin_irq,
+		if (nami_gpio_ctrl_irq_attach(st.irq_ctrl, st.pin_irq,
 		    NAMI_GPIO_IRQ_LEVEL_LOW | NAMI_GPIO_IRQ_START_MASKED, st_irq, NULL) == 0) {
 			st_irq_on = true;
 		} else {
@@ -753,7 +819,7 @@ st_thread(void *arg, wait_result_t result)
 		st_irq_wait(500);
 		/* Timed out with the line low and no interrupt: it is not reaching us. */
 		if (st_irq_on && st_irqs == seen && st_irq_asserted() && ++missed >= 3) {
-			(void)nami_gpio_irq_set_mask(st.pin_irq, true);
+			(void)nami_gpio_ctrl_irq_set_mask(st.irq_ctrl, st.pin_irq, true);
 			st_irq_on = false;
 			printf("SWEET SECTS: attention low but no interrupt (%u taken): polling every 8 ms\n", st_irqs);
 		}
@@ -762,8 +828,8 @@ st_thread(void *arg, wait_result_t result)
 		}
 	}
 	if (st_irq_on) {
-		(void)nami_gpio_irq_set_mask(st.pin_irq, true);
-		(void)nami_gpio_irq_detach(st.pin_irq);
+		(void)nami_gpio_ctrl_irq_set_mask(st.irq_ctrl, st.pin_irq, true);
+		(void)nami_gpio_ctrl_irq_detach(st.irq_ctrl, st.pin_irq);
 	}
 	st_release_all();
 out:

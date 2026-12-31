@@ -16,8 +16,11 @@
 #include <kern/startup.h>
 
 #include "nami_battery.h"
+#include "nami_battery_profile.h"
+#include "nami_charge_model.h"
 #include "nami_fdt.h"
 #include "nami_pmic.h"
+#include <pexpert/arm64/nami_board.h>
 
 #define QG_SAVE_SLOTS    2u
 #define QG_SAVE_SLOT_LEN 11u /* sweetbatt::kRecordLen */
@@ -382,9 +385,12 @@ qg_read_health(struct nami_fuelgauge_health *out)
 	if (live[0] != 1u) {
 		return 0;
 	}
-	/* SDAM+0x68: learned capacity, mAh. */
+	/* SDAM+0x68: learned capacity, mAh (scaled from board design capacity when available). */
 	unsigned learned = b[16] | ((unsigned)b[17] << 8);
-	if (learned >= 2000u && learned <= 4500u) {
+	const struct nami_battery_profile *bp = nami_board_battery_profile();
+	uint32_t design_mah = (bp != NULL && nami_battery_profile_valid(bp)) ?
+	    bp->design_capacity_mah : 0u;
+	if (nami_fg_learned_cap_valid(learned, design_mah)) {
 		out->learned_cap_mah = learned;
 	}
 	/* SDAM+0x58..0x67: 8 cycle buckets (0xffff = never written). */

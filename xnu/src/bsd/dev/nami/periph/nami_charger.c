@@ -37,6 +37,7 @@ extern void IOSleep(unsigned milliseconds);
 #include "nami_qcom_soc.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_charge_model.h"
+#include "nami_cpufreq.h"
 #include "nami_fdt.h"
 #include "nami_kpi.h"
 #include <pexpert/arm64/nami_board.h>
@@ -585,11 +586,6 @@ sweet_charger_full_count(void)
  */
 extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 
-static const uint32_t bcl_cap_khz[3][3] = {
-	{ 0,       0,       0       },  /* level 0: normal */
-	{ 0,       1800000, 1800000 },  /* level 1: low-voltage (<3400 mV) or high-discharge (>4500 mA) */
-	{ 1500000, 1200000, 1200000 },  /* level 2: critical (<3200 mV) or extreme-discharge (>5500 mA) */
-};
 static int bcl_throttle = -1;   /* -1 = init from boot-arg sweetbcl (default 1) */
 static int bcl_test_lvl = 0;    /* synthetic test level 0..2 via kern.sweet_bcl_test */
 static int bcl_level = 0;
@@ -609,12 +605,14 @@ bcl_apply_level_locked(int nlvl, const char *why)
 	if (nlvl > bcl_level) {
 		bcl_trips++;
 	}
-	printf("SWEET BCL: level %d -> %d (v=%dmV i=%+dmA %s): cap %u/%u/%u MHz\n",
-	    bcl_level, nlvl, bcl_last_mv, bcl_last_ma, why,
-	    bcl_cap_khz[nlvl][0] / 1000, bcl_cap_khz[nlvl][1] / 1000, bcl_cap_khz[nlvl][2] / 1000);
+	unsigned ndom = nami_cpufreq_ndom();
+	char cap_str[64];
+	nami_bcl_format_caps_mhz(nlvl, ndom, cap_str, sizeof(cap_str));
+	printf("SWEET BCL: level %d -> %d (v=%dmV i=%+dmA %s): cap %s MHz\n",
+	    bcl_level, nlvl, bcl_last_mv, bcl_last_ma, why, cap_str);
 	bcl_level = nlvl;
-	for (unsigned d = 0; d < 3; d++) {
-		(void)sweet_cpufreq_bcl_cap(d, bcl_cap_khz[nlvl][d]);
+	for (unsigned d = 0; d < ndom; d++) {
+		(void)sweet_cpufreq_bcl_cap(d, nami_bcl_cap_khz_for_dom(nlvl, d, ndom));
 	}
 }
 
@@ -756,9 +754,10 @@ sysctl_sweet_bcl_state SYSCTL_HANDLER_ARGS
 	int mv = bcl_last_mv, ma = bcl_last_ma;
 	uint8_t en = bcl_last_en, irq = bcl_last_irq;
 	lck_mtx_unlock(&bcl_lock);
-	snprintf(buf, sizeof(buf), "on=%d level=%d test=%d trips=%u v=%dmV i=%+dmA en=%02x irq=%02x cap=%u/%u/%uMHz",
-	    thr, lvl, tst, trips, mv, ma, en, irq,
-	    bcl_cap_khz[lvl][0] / 1000, bcl_cap_khz[lvl][1] / 1000, bcl_cap_khz[lvl][2] / 1000);
+	char cap_str[64];
+	nami_bcl_format_caps_mhz(lvl, nami_cpufreq_ndom(), cap_str, sizeof(cap_str));
+	snprintf(buf, sizeof(buf), "on=%d level=%d test=%d trips=%u v=%dmV i=%+dmA en=%02x irq=%02x cap=%sMHz",
+	    thr, lvl, tst, trips, mv, ma, en, irq, cap_str);
 	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 SYSCTL_PROC(_nami_power, OID_AUTO, bcl_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,

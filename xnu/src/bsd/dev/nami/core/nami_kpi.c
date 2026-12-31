@@ -14,6 +14,7 @@
 #include <sys/vnode_internal.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/task.h>
 #include <net/dlil.h>
 #include <net/kpi_protocol.h>

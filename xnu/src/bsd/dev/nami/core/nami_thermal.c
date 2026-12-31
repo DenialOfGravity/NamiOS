@@ -5,6 +5,7 @@
 
 #include <stddef.h>
 #include <sys/errno.h>
+#include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_thermal.h"
 

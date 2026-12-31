@@ -76,8 +76,14 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
 - **Drivers use functions Apple exports to kexts** (`xnu/src/config/*.exports`), the public lists (`BSDKernel`, `IOKit`,
   `Libkern`, `Mach`) before `Private` and `Unsupported`. Look there before writing a helper. For anything else, add a real
   function (not a macro or inline) to `core/nami_kpi.{c,h}` with a comment saying why (and list any new `core/` symbol
-  called by kexts in `tools/nami-core.exports`). XNU's own macros (`SYSCTL_INT`, `LCK_GRP_DECLARE`, `TUNABLE`,
-  `kalloc_type`) are fine.
+  called by kexts in `tools/nami-core.exports`). For **`portable` kexts**, do **not** use `SYSCTL_*` / `LCK_*_DECLARE` /
+  `TUNABLE` / `kalloc_type` / `kalloc_data` macros (which expand to `XNU_KERNEL_PRIVATE` `FROM_MACROS` symbols rejected in
+  portable kexts) or `Private`/`Unsupported` Apple exports (`kmem_alloc_external`, `cpu_broadcast_xcall`,
+  `vfs_context_kernel`, `delay`, `delay_for_interval`, `ml_io_map`): use `core/nami_kpi.h` portable wrappers instead
+  (`nami_kpi_sysctl_add_*`, `nami_kpi_{mtx,rw,spin}_*`, `nami_kpi_alloc*`/`nami_kpi_free`,
+  `nami_kpi_kmem_{alloc,free}`/`nami_kpi_alloc_contig`, `nami_kpi_cpu_xcall`, `nami_kpi_thread_bind_cpu`,
+  `nami_kpi_vfs_context_kernel`, `nami_kpi_io_map`, `nami_kpi_sleep_ms`/`nami_kpi_delay_us`, and `PE_parse_boot_argn`).
+  `FROM_MACROS` remain permitted only in `build-bound` kexts.
 - **Keep drop-in kext packaging & KPI ABI v2 versioning in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`/`SYS-38`/`SYS-39`/`SYS-56`):**
   - Every driver source tagged `config_nami_{drivers,corecrypto,amfi}` in `xnu/src/{bsd,iokit,libkern}/conf/files*` MUST
     also be listed in `kexts/**/kext.toml` and `devices/redfin/kexts.toml` under its matching kext (verified by `python3 tools/build-device-kexts.py --all-devices --check-sync`).

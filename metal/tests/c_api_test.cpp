@@ -68,7 +68,7 @@ TEST(c_api_copy_and_callbacks) {
     CHECK(hakios_metal_chip_known(0x06010800));  // (SYS-32) SM7150 / Pixel 4a sunfish A618
     CHECK(hakios_metal_chip_known(0x06040001));  // (SYS-32) SM8150 / Pixel 4 flame A640
     CHECK(hakios_metal_chip_known(0));           // a kernel that does not say
-    CHECK(!hakios_metal_chip_known(0x06050002)); // A650: no row yet
+    CHECK(hakios_metal_chip_known(0x06050002));  // SM8250 / r8q A650
     CHECK(!hakios_metal_chip_known(0x06060000)); // another Adreno: the tables here would hang it
     CHECK(strlen(hakios_metal_error()) > 0);
 }

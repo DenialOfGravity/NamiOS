@@ -1039,7 +1039,30 @@ inline constexpr ChipInfo kChipA640{
      /*UCHE_UNKNOWN_0E12*/ 0x00000001},
 };
 
-inline constexpr const ChipInfo* kChips[] = {&kChipA635, &kChipA620, &kChipA618, &kChipA640};
+// Adreno 650 (SM8250 / kona, Galaxy S20 FE r8q).
+// Grounded directly in Mesa 25.0.7 src/freedreno/common/freedreno_devices.py GPUId(650) = [a6xx_base, a6xx_gen3]:
+// num_ccu 3, num_sp_cores 3, tile_align 96x16, num_vsc_pipes 32, cs_shared_mem_size 32K, wave_granularity 2,
+// fibers_per_sp 128 * 2 * 16 (4096), highest_bank_bit 16, ubwc_swizzle 6, macrotile_mode 0; gen3: reg_size_vec4 64,
+// instr_cache_size 127, has_tex_filter_cubic, has_lrz_feedback, has_early_preamble; base: has_cp_reg_write,
+// has_gmem_fast_clear, 64K depth/colour cache per CCU, QUARTER, double threadsize, fs tex prefetch. GMEM size SZ_1M
+// from Linux drivers/gpu/drm/msm/adreno/a6xx_catalog.c (chip_id 0x06050002). Low byte masked so 0x06050002 (SM8250 DT)
+// and 0x060500ff (Mesa wildcard) both match.
+inline constexpr ChipInfo kChipA650{
+    "a650 (Adreno 650)", 0x06050000, 0xffffff00u, 3,
+    /*hasLpac*/ false, /*hasLrzFeedback*/ true, /*hasEarlyPreamble*/ true, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
+    /*concurrentResolve*/ false, /*hasTexFilterCubic*/ true, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
+    /*indirectDrawWfmQuirk*/ false, /*depthBoundsRequireDepthTestQuirk*/ false, /*invalidateBeforeState*/ true, /*pvtPerWaveFiberScale*/ 1,
+    /*numCcu*/ 3, /*numSpCores*/ 3, /*fibersPerSp*/ 128 * 2 * 16, /*csSharedMemSize*/ 32 * 1024, /*waveGranularity*/ 2,
+    /*instrCacheSize*/ 127, /*regSizeVec4*/ 64, 0x10000, 0x10000, /*gmemBytes*/ 1024 * 1024, /*QUARTER*/ 4,
+    96, 16, 16, 4, 1024, 1008, /*numVscPipes*/ 32,
+    /*hbb, swizzle, macrotile: Mesa 25.0.7 FD650*/ 16, 6, 0,
+    {/*PC_POWER_CNTL*/ 2, /*TPL1_DBG_ECO_CNTL*/ 0x01008000, /*GRAS_DBG_ECO_CNTL*/ 0x0, /*SP_CHICKEN_BITS*/ 0x00001400,
+     /*UCHE_CLIENT_PF*/ 0x00000004, /*PC_MODE_CNTL*/ 0x1f, /*SP_DBG_ECO_CNTL*/ 0x01000000, /*RB_DBG_ECO_CNTL*/ 0x04100000,
+     /*RB_DBG_ECO_CNTL_blit*/ 0x04100000, /*HLSQ_DBG_ECO_CNTL*/ 0x0, /*RB_UNKNOWN_8E01*/ 0x0, /*VPC_DBG_ECO_CNTL*/ 0x02000000,
+     /*UCHE_UNKNOWN_0E12*/ 0x00000001},
+};
+
+inline constexpr const ChipInfo* kChips[] = {&kChipA635, &kChipA620, &kChipA618, &kChipA640, &kChipA650};
 
 // the row for a reported chip id; nullptr for a chip this driver has no table for (0: none, see chipKnown in c_api.cpp)
 constexpr const ChipInfo* chipFor(uint32_t id) {
@@ -1051,7 +1074,8 @@ constexpr const ChipInfo* chipFor(uint32_t id) {
 static_assert(chipFor(0x06030500) == &kChipA635 && chipFor(0x06020000) == &kChipA620 && chipFor(0x060200ff) == &kChipA620 &&
                   chipFor(0x06020001) == &kChipA620 && chipFor(0x06010800) == &kChipA618 && chipFor(0x060108ff) == &kChipA618 &&
                   chipFor(0x06040001) == &kChipA640 && chipFor(0x06040000) == &kChipA640 && chipFor(0x060400ff) == &kChipA640 &&
-                  chipFor(0x06030501) == nullptr && chipFor(0x06050002) == nullptr && chipFor(0x06010900) == nullptr,
+                  chipFor(0x06050002) == &kChipA650 && chipFor(0x06050000) == &kChipA650 && chipFor(0x060500ff) == &kChipA650 &&
+                  chipFor(0x06030501) == nullptr && chipFor(0x06060000) == nullptr && chipFor(0x06010900) == nullptr,
               "chip ids: A635, A620, A618, A640 match; uncatalogued chips and other A635 revisions refused");
 
 // The chip this process drives: the A635 until a Gpu says otherwise (one GPU per process). gpu.cpp holds it.

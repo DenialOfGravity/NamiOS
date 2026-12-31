@@ -912,7 +912,8 @@ TEST(a620_chip_row_is_mesas_fd620) {
     CHECK(chipFor(0x060200ff) == &kChipA620);   // Mesa's wildcard
     CHECK(chipFor(0x06010800) == &kChipA618);   // (SYS-32) SM7150 / Pixel 4a sunfish A618
     CHECK(chipFor(0x06040001) == &kChipA640);   // (SYS-32) SM8150 / Pixel 4 flame A640
-    CHECK(chipFor(0x06050002) == nullptr);      // A650: no row yet
+    CHECK(chipFor(0x06050002) == &kChipA650);   // SM8250 / r8q A650
+    CHECK(chipFor(0x06060000) == nullptr);      // A660: no row yet
     CHECK_EQ(c.gen, 1u);
     CHECK(!c.hasLpac && !c.hasLrzFeedback && !c.hasEarlyPreamble && !c.hasTexFilterCubic);
     CHECK(c.hasCpRegWrite && c.hasGmemFastClear && c.supportsDoubleThreadsize && c.hasFsTexPrefetch);

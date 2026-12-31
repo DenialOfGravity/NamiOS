@@ -273,6 +273,17 @@ void setCompileBackground(bool on);
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
                                            uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint8_t rotation = 0,
                                            const YcbcrLowering* ycbcr = nullptr, bool cacheOnly = false);
+// (GPU-55 G3.8) Vertex-pulling specification for vertex buffer strides > 4095 (exceeding A620 12-bit VFD_FETCH_STRIDE).
+// Only attributes whose buffer layout requires pulling (pullMask bit loc set) are lowered to SSBO loads; remaining
+// attributes stay on hardware VFD. Strides <= 4095 never enter this path.
+struct VertexPullSpec {
+    uint32_t pullMask = 0;
+    VertexDescriptor vd{};
+};
+std::unique_ptr<CompiledStage> compileStageWithVertexPull(const void* bitcode, size_t size, const VertexPullSpec& pull,
+                                                          Program::VertexPullInfo* outInfo, std::string* why,
+                                                          const FunctionConstants& constants = {}, uint32_t iboBase = 0,
+                                                          uint8_t rotation = 0);
 // compileStage's choice for a stage that spilled with ir3's preamble (WITH) and was compiled again without it (WITHOUT):
 // the one that spills less, then the one with fewer registers; WITH on a tie. (CoreAnimation's fixed_frag_lph_cpf: 48
 // registers and 512 bytes of spills with the preamble, 21 and none without; its draws 6.6 ms each so, 2.6 without.)

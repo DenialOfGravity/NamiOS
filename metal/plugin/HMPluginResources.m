@@ -1172,6 +1172,7 @@ out:
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL isDepth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float ||
 			     [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+			     [descriptor pixelFormat] == (MTLPixelFormat)255 ||
 			     [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm ||
 			     [descriptor pixelFormat] == MTLPixelFormatStencil8;
 	if (usage == MTLTextureUsageUnknown) {
@@ -2423,7 +2424,8 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 	_iosurface = surface;
 	_iosurfacePlane = plane;
 }
-- (BOOL)isShareable                 { return NO; }
+- (void)hakiosSetShareable:(BOOL)shareable { _shareable = shareable; }
+- (BOOL)isShareable                 { return _shareable || _iosurface != NULL; }
 - (BOOL)isSparse                    { return NO; }
 - (NSUInteger)firstMipmapInTail     { return 0; }
 - (NSUInteger)tailSizeInBytes       { return 0; }
@@ -2441,11 +2443,21 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 	return rid;
 }
 
-/* A shared texture handle names GPU memory to another process; the kernel's allocations are per client here. */
+/* (GPU-55 G3.11) Shared texture handle via IOSurface Mach port (matching MTLSharedEventHandle pattern). */
 - (id)newSharedTextureHandle
 {
-	hm_refusal(self, _cmd, "has no shared textures to hand across processes; it returns nil");
-	return nil;
+	if (_iosurface == NULL) {
+		hm_refusal(self, _cmd, "only IOSurface-backed or newSharedTextureWithDescriptor: textures can create a shared handle; it returns nil");
+		return nil;
+	}
+	Class hcls = NSClassFromString(@"MTLSharedTextureHandle");
+	const SEL initSurfSel = sel_getUid("initWithIOSurface:label:");
+	if (hcls != Nil && [hcls instancesRespondToSelector:initSurfSel]) {
+		id h = ((id (*)(id, SEL, IOSurfaceRef, NSString *))objc_msgSend)([hcls alloc], initSurfSel, _iosurface, [self label]);
+		if (h != nil) return h;
+	}
+	return [[NamiMetalSharedTextureHandle alloc] initWithDevice:_device iosurface:_iosurface
+							pixelFormat:[self pixelFormat] usage:_usage label:[self label]];
 }
 
 /* A view is a second descriptor over the same memory. The one this plug-in makes is the view that changes nothing --
@@ -4614,4 +4626,179 @@ static const char hm_cb_residency_key = 0;
 	for (NSUInteger i = 0; i < count; i++) [self useResidencySet:residencySets[i]];
 }
 
+@end
+
+/* ============================================================================================================
+ * (GPU-55 G3.5) Counter sample buffers & GPU timestamp queries (A620 ALWAYS_ON 19.2 MHz)
+ * ============================================================================================================ */
+
+@implementation NamiMetalCounter
++ (void)load { hm_adopt(self, @protocol(MTLCounter), "MTLCounter"); }
+- (instancetype)initWithName:(NSString *)name
+{
+	if ((self = [super init]) == nil) return nil;
+	_name = [name copy];
+	return self;
+}
+- (void)dealloc
+{
+	[_name release];
+	[super dealloc];
+}
+- (NSString *)name { return _name; }
+@end
+
+@implementation NamiMetalCounterSet
++ (void)load { hm_adopt(self, @protocol(MTLCounterSet), "MTLCounterSet"); }
+- (instancetype)initWithName:(NSString *)name counters:(NSArray *)counters
+{
+	if ((self = [super init]) == nil) return nil;
+	_name = [name copy];
+	_counters = [counters copy];
+	return self;
+}
+- (void)dealloc
+{
+	[_name release];
+	[_counters release];
+	[super dealloc];
+}
+- (NSString *)name { return _name; }
+- (NSArray *)counters { return _counters; }
+@end
+
+@implementation NamiMetalCounterSampleBuffer
++ (void)load { hm_adopt(self, @protocol(MTLCounterSampleBuffer), "MTLCounterSampleBuffer"); }
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device descriptor:(MTLCounterSampleBufferDescriptor *)descriptor error:(NSError **)error
+{
+	if ((self = [super init]) == nil) return nil;
+	if (device == nil || descriptor == nil || [descriptor sampleCount] == 0) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLCounterErrorDomain code:MTLCounterSampleBufferErrorInvalid
+						 userInfo:@{ NSLocalizedDescriptionKey: @"counter sample buffer descriptor invalid or sampleCount == 0" }];
+		}
+		[self release];
+		return nil;
+	}
+	id<MTLCounterSet> cs = [descriptor counterSet];
+	if (cs == nil || ![[cs name] isEqualToString:MTLCommonCounterSetTimestamp]) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLCounterErrorDomain code:MTLCounterSampleBufferErrorInvalid
+						 userInfo:@{ NSLocalizedDescriptionKey: @"only MTLCommonCounterSetTimestamp counter set is supported on A620" }];
+		}
+		[self release];
+		return nil;
+	}
+	const NSUInteger count = [descriptor sampleCount];
+	if (count > (NSUInteger)(UINT64_MAX / sizeof(uint64_t))) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLCounterErrorDomain code:MTLCounterSampleBufferErrorInvalid
+						 userInfo:@{ NSLocalizedDescriptionKey: @"counter sample buffer sampleCount overflow" }];
+		}
+		[self release];
+		return nil;
+	}
+	_device = [device retain];
+	_sampleCount = count;
+	_label = [[descriptor label] copy];
+	const uint64_t bytes = (uint64_t)count * sizeof(uint64_t);
+	_buffer = hakios_metal_buffer_new([device hakiosDevice], bytes);
+	if (_buffer == NULL) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:MTLCounterErrorDomain code:MTLCounterSampleBufferErrorOutOfMemory
+						 userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:hakios_metal_error()] }];
+		}
+		[self release];
+		return nil;
+	}
+	/* Initialize every slot to UINT64_MAX sentinel so unsampled slots resolve as MTLCounterErrorValue. */
+	uint64_t *raw = (uint64_t *)hakios_metal_buffer_contents(_buffer);
+	if (raw != NULL) {
+		for (NSUInteger i = 0; i < count; i++) raw[i] = UINT64_MAX;
+	}
+	return self;
+}
+- (void)dealloc
+{
+	if (_buffer != NULL) hakios_metal_buffer_free(_buffer);
+	[_label release];
+	[_device release];
+	[super dealloc];
+}
+- (hakios_metal_buffer *)hakiosBuffer { return _buffer; }
+- (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
+- (NSString *)label { return _label; }
+- (NSUInteger)sampleCount { return _sampleCount; }
+- (NSData *)resolveCounterRange:(NSRange)range
+{
+	if (_buffer == NULL || range.location > _sampleCount || range.length > _sampleCount - range.location) {
+		return nil;
+	}
+	NSMutableData *out = [NSMutableData dataWithLength:range.length * sizeof(MTLCounterResultTimestamp)];
+	if (out == nil) return nil;
+	MTLCounterResultTimestamp *dst = (MTLCounterResultTimestamp *)[out mutableBytes];
+	const uint64_t *raw = (const uint64_t *)hakios_metal_buffer_contents(_buffer);
+	for (NSUInteger i = 0; i < range.length; i++) {
+		dst[i].timestamp = raw != NULL ? hakios_metal_resolve_timestamp_ticks(raw[range.location + i]) : MTLCounterErrorValue;
+	}
+	return out;
+}
+@end
+
+/* ============================================================================================================
+ * (GPU-55 G3.11) Shared texture handle backed by IOSurface Mach port / global ID
+ * ============================================================================================================ */
+
+@implementation NamiMetalSharedTextureHandle
++ (BOOL)supportsSecureCoding { return YES; }
+- (instancetype)initWithDevice:(NamiMetalDevice *)device iosurface:(IOSurfaceRef)surface
+		   pixelFormat:(MTLPixelFormat)pixelFormat usage:(MTLTextureUsage)usage label:(NSString *)label
+{
+	if ((self = [super init]) == nil) return nil;
+	_device = [device retain];
+	_label = [label copy];
+	_pixelFormat = pixelFormat;
+	_usage = usage;
+	_width = surface != NULL ? IOSurfaceGetWidth(surface) : 0;
+	_height = surface != NULL ? IOSurfaceGetHeight(surface) : 0;
+	_surfaceID = surface != NULL ? IOSurfaceGetID(surface) : 0;
+	_machPort = surface != NULL ? IOSurfaceCreateMachPort(surface) : MACH_PORT_NULL;
+	return self;
+}
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+	if ((self = [super init]) == nil) return nil;
+	_label = [[coder decodeObjectOfClass:[NSString class] forKey:@"label"] copy];
+	_surfaceID = (uint32_t)[coder decodeInt32ForKey:@"surfaceID"];
+	_pixelFormat = (MTLPixelFormat)[coder decodeIntegerForKey:@"pixelFormat"];
+	_usage = (MTLTextureUsage)[coder decodeIntegerForKey:@"usage"];
+	_width = (NSUInteger)[coder decodeIntegerForKey:@"width"];
+	_height = (NSUInteger)[coder decodeIntegerForKey:@"height"];
+	_machPort = MACH_PORT_NULL;
+	return self;
+}
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+	if (_label != nil) [coder encodeObject:_label forKey:@"label"];
+	[coder encodeInt32:(int32_t)_surfaceID forKey:@"surfaceID"];
+	[coder encodeInteger:(NSInteger)_pixelFormat forKey:@"pixelFormat"];
+	[coder encodeInteger:(NSInteger)_usage forKey:@"usage"];
+	[coder encodeInteger:(NSInteger)_width forKey:@"width"];
+	[coder encodeInteger:(NSInteger)_height forKey:@"height"];
+}
+- (void)dealloc
+{
+	if (_machPort != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), _machPort);
+	[_label release];
+	[_device release];
+	[super dealloc];
+}
+- (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
+- (NSString *)label { return _label; }
+- (mach_port_t)hakiosMachPort { return _machPort; }
+- (uint32_t)hakiosSurfaceID { return _surfaceID; }
+- (MTLPixelFormat)hakiosPixelFormat { return _pixelFormat; }
+- (MTLTextureUsage)hakiosUsage { return _usage; }
+- (NSUInteger)hakiosWidth { return _width; }
+- (NSUInteger)hakiosHeight { return _height; }
 @end

@@ -553,6 +553,9 @@ int hakios_metal_program_set_blend_at(hakios_metal_program *program, unsigned in
 struct hakios_metal_viewport { double x, y, width, height, znear, zfar; };   /* MTLViewport: origin top left, NDC y up */
 struct hakios_metal_scissor { unsigned x, y, width, height; };              /* MTLScissorRect */
 
+/* (GPU-55 G3.8) Sentinel for MTLBufferLayoutStrideDynamic in hakios_metal_program_set_vertex_layout / cb_set_vertex_strides */
+#define HAKIOS_METAL_VERTEX_STRIDE_DYNAMIC 0xffffffffu
+
 /* MTLRenderPassDescriptor's colour attachment 0, as the plug-in reads it */
 struct hakios_metal_render_pass {
 	hakios_metal_texture *color0;     /* made with usage bit 4 */
@@ -621,6 +624,8 @@ struct hakios_metal_render_pass {
 	/* (GPU-44) MTLRenderPassDescriptor.renderTargetArrayLength: 0, or how many slices of every attachment, from the one it
 	 * names on, a vertex function's [[render_target_array_index]] picks from; a Clear is of them all */
 	unsigned array_length;
+	/* (GPU-55 G3.11) -setPointSize: SPI fallback when VS omits [[point_size]] (0: 1.0) */
+	float point_size;
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,
@@ -884,6 +889,35 @@ void hakios_metal_cb_compute_barrier(hakios_metal_cb *cb);
 /* (GPU-55 G3.3) Record read/write hazard tracking for argument-buffer resources (-useResource:usage:). */
 void hakios_metal_cb_use_buffer(hakios_metal_cb *cb, hakios_metal_buffer *b, int write);
 void hakios_metal_cb_use_texture(hakios_metal_cb *cb, hakios_metal_texture *t, int write);
+
+/* (GPU-55 G3.5) Counter sample buffer GPU timestamp recording (CP_REG_TO_MEM on A620 19.2 MHz ALWAYS_ON 0x0980),
+ * tick->nanosecond conversion (returning UINT64_MAX = MTLCounterErrorValue for unsampled slots), and device timestamp query. */
+int hakios_metal_cb_sample_timestamp(hakios_metal_cb *cb, hakios_metal_buffer *buf, uint32_t sample_index, int barrier);
+uint64_t hakios_metal_resolve_timestamp_ticks(uint64_t raw_ticks);
+int hakios_metal_device_sample_timestamps(hakios_metal_device *dev, uint64_t *cpu_ns, uint64_t *gpu_ns);
+
+/* (GPU-55 G3.8) Dynamic vertex attribute strides per vertex buffer slot (sticky per render encoder, bit i in mask set). */
+void hakios_metal_cb_set_vertex_strides(hakios_metal_cb *cb, const uint32_t *strides, uint32_t mask);
+
+/* (GPU-55 G3.10) Multiview vertex amplification (count 1..4) with per-view viewport & RT-array-index offsets. */
+void hakios_metal_cb_set_vertex_amplification(hakios_metal_cb *cb, unsigned count,
+    const uint32_t *viewport_offsets, const uint32_t *rt_array_offsets);
+
+/* (GPU-55 G3.10) GPU-ordered block-compressed buffer<->texture copies for 2D/2DArray/Cube/3D slices/levels (CP_MEMCPY). */
+int hakios_metal_cb_copy_buffer_to_block_texture(hakios_metal_cb *cb, hakios_metal_buffer *from, uint64_t src_offset,
+    uint64_t src_bytes_per_row, uint64_t src_bytes_per_image, hakios_metal_texture *to, unsigned dst_level,
+    unsigned dst_slice, unsigned dst_x, unsigned dst_y, unsigned dst_z, unsigned w, unsigned h, unsigned d);
+int hakios_metal_cb_copy_block_texture_to_buffer(hakios_metal_cb *cb, hakios_metal_texture *from, unsigned src_level,
+    unsigned src_slice, unsigned src_x, unsigned src_y, unsigned src_z, unsigned w, unsigned h, unsigned d,
+    hakios_metal_buffer *to, uint64_t dst_offset, uint64_t dst_bytes_per_row, uint64_t dst_bytes_per_image);
+
+/* (GPU-55 G3.10) Depth/Stencil plane buffer<->texture copies (options: 1=DepthFromDepthStencil, 2=StencilFromDepthStencil). */
+int hakios_metal_cb_copy_depth_stencil_to_buffer(hakios_metal_cb *cb, hakios_metal_texture *from, unsigned src_level,
+    unsigned src_slice, unsigned src_x, unsigned src_y, unsigned w, unsigned h, hakios_metal_buffer *to,
+    uint64_t dst_offset, uint64_t dst_bytes_per_row, unsigned blit_option);
+int hakios_metal_cb_copy_buffer_to_depth_stencil(hakios_metal_cb *cb, hakios_metal_buffer *from, uint64_t src_offset,
+    uint64_t src_bytes_per_row, hakios_metal_texture *to, unsigned dst_level, unsigned dst_slice,
+    unsigned dst_x, unsigned dst_y, unsigned w, unsigned h, unsigned blit_option);
 /* (ws-hm-perf) HM_PERF's bits (include/hakios-metal/perf.hpp; 0 off), and a Metal encoder's start (KIND 1 render,
  * 2 compute, 3 blit) and end (LABEL: its label, NULL none) in CB: stamps and kdebug events, nothing with HM_PERF 0 */
 unsigned hakios_metal_perf(void);

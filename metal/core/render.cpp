@@ -4436,6 +4436,35 @@ bool CommandBuffer::appendRawForTesting(const pm4::Stream& stream) {   // (ws-hm
     return true;
 }
 
+// (GPU-55 G3.5) Record a 64-bit CP_REG_TO_MEM of A620 19.2 MHz ALWAYS_ON counter (0x0980) into a counter sample buffer.
+bool render::recordTimestampSample(CommandQueue& queue, CommandBuffer& cb, const std::shared_ptr<Buffer>& buf,
+                                   uint32_t sampleIndex, bool barrier, std::string* why) {
+    if (buf == nullptr) {
+        if (why != nullptr) *why = "counter sample buffer is null";
+        return false;
+    }
+    const uint64_t byteOff = uint64_t(sampleIndex) * 8ull;
+    if (byteOff + 8ull > buf->length() || (buf->gpuAddress() + byteOff) % 8ull != 0) {
+        if (why != nullptr) *why = "counter sample index " + std::to_string(sampleIndex) + " lies past the buffer or is unaligned";
+        return false;
+    }
+    auto tmp = queue.commandBuffer();
+    if (tmp == nullptr) {
+        if (why != nullptr) *why = "failed to allocate helper command buffer for counter sample";
+        return false;
+    }
+    pm4::Stream s;
+    render::encodeTimestampSample(s, buf->gpuAddress() + byteOff, barrier);
+    tmp->appendRawForTesting(s);
+    tmp->noteResourceHazard(buf.get(), true);
+    tmp->keep(buf);
+    if (!cb.append(*tmp)) {
+        if (why != nullptr) *why = cb.error().empty() ? "failed to append counter sample to command buffer" : cb.error();
+        return false;
+    }
+    return true;
+}
+
 void CommandBuffer::noteFlushed(const RenderPass& pass) {
     for (const Range& r : dirty_) flushed_.push_back(r);
     dirty_.clear();

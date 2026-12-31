@@ -2650,11 +2650,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (t.compare && !t.depth)
       return air_error(c, "intrinsic: air.%s (a comparison of a colour texture, which "
                           "Metal declares on depth textures only)", n->part[0]);
-   if (t.compare && !strcmp(t.op, "gather"))
-      return air_error(c, "intrinsic: air.%s (gather_compare: four comparisons in one "
-                          "instruction, which nothing measured here attests -- no module "
-                          "of the 456 and none of Resident Evil 4's 7 879 calls one -- so "
-                          "there is nothing to check an answer against)", n->part[0]);
+   /* (GPU-55 G3.10) gather_compare_depth_* lowers to nir_texop_tg4 with is_shadow = true
+    * and the compare reference in nir_tex_src_comparator (4 comparison results in vec4). */
    /* Only a sample has a gradient form -- Apple's header has
     * __metal_sample_*_t_grad and no gather, read or write counterpart -- and a
     * name that claimed one would be read by the sample branch's rules below,
@@ -3316,7 +3313,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * accident; this says what the operation is.
     */
    tex_instr->is_shadow = t.compare;
-   tex_instr->is_new_style_shadow = t.compare;
+   tex_instr->is_new_style_shadow = t.compare && op != nir_texop_tg4;
    tex_instr->dest_type = dest_type;
    tex_instr->coord_components = ncoord;
    tex_instr->texture_index = tex.is_bindless ? 0 : tex.binding;
@@ -3324,10 +3321,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (tex.is_bindless)
       tex_instr->texture_non_uniform = true;
    if (op == nir_texop_tg4) {
-      uint64_t component;
-      if (!tex_flag(c, in, arg, &component))
-         return false;
-      tex_instr->component = component;
+      if (t.compare) {
+         tex_instr->component = 0;
+      } else {
+         uint64_t component;
+         if (!tex_flag(c, in, arg, &component))
+            return false;
+         tex_instr->component = component;
+      }
    }
    for (unsigned i = 0; i < nsrc; i++)
       tex_instr->src[i] = srcs[i];
@@ -3358,6 +3359,79 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return air_error(c, "intrinsic: air.%s gives %u components, the shader wants %u",
                        n->part[0], nir_comps, want);
    set_tex_result(c, in, res);
+   return true;
+}
+
+/* (GPU-55 G3.11) Pull-model fragment interpolation:
+ *   air.interpolate_at_center.<ty>(ptr interpolant)
+ *   air.interpolate_at_centroid.<ty>(ptr interpolant)
+ *   air.interpolate_at_sample.<ty>(ptr interpolant, i32 sample_id)
+ *   air.interpolate_at_offset.<ty>(ptr interpolant, <2 x float> offset_0_to_1)
+ * Emits nir_load_deref / nir_interp_deref_at_{centroid,sample,offset} on the
+ * interpolant's nir_var_shader_in varying; ir3_nir_post_finalize lowers these
+ * via nir_lower_io + ir3_nir_lower_load_barycentric_at_{sample,offset}.
+ */
+static bool
+interpolate_at_op(struct air_ctx *c, const struct air_inst *in, const char *op)
+{
+   if (in->num_operands < 2)
+      return air_error(c, "intrinsic: air.%s missing interpolant argument", op);
+   struct air_val *iv = air_get(c, in->operands[1]);
+   if (!iv || iv->kind != AIR_VAL_PTR || iv->ptr.class != AIR_PTR_INTERPOLANT ||
+       iv->ptr.binding >= c->num_interp_vars)
+      return air_error(c, "intrinsic: air.%s on a value that is not a pull-model interpolant", op);
+
+   nir_variable *var = c->interp_vars[iv->ptr.binding];
+   nir_deref_instr *deref = nir_build_deref_var(&c->b, var);
+   unsigned var_comps = glsl_get_vector_elements(var->type);
+   unsigned var_bits = glsl_get_bit_size(var->type);
+   nir_def *res = NULL;
+
+   if (!strcmp(op, "interpolate_at_center")) {
+      res = nir_load_deref(&c->b, deref);
+   } else if (!strcmp(op, "interpolate_at_centroid")) {
+      res = nir_interp_deref_at_centroid(&c->b, var_comps, var_bits, &deref->def);
+   } else if (!strcmp(op, "interpolate_at_sample")) {
+      if (in->num_operands < 3)
+         return air_error(c, "intrinsic: air.%s missing sample index", op);
+      nir_def *sid = air_get_ssa(c, in->operands[2]);
+      if (!sid)
+         return false;
+      res = nir_interp_deref_at_sample(&c->b, var_comps, var_bits, &deref->def,
+                                       nir_u2u32(&c->b, sid));
+   } else if (!strcmp(op, "interpolate_at_offset")) {
+      if (in->num_operands < 3)
+         return air_error(c, "intrinsic: air.%s missing offset vector", op);
+      nir_def *off = air_get_ssa(c, in->operands[2]);
+      if (!off)
+         return false;
+      if (off->bit_size != 32)
+         off = nir_f2f32(&c->b, off);
+      if (off->num_components < 2)
+         return air_error(c, "intrinsic: air.%s offset needs 2 components", op);
+      if (off->num_components > 2)
+         off = nir_trim_vector(&c->b, off, 2);
+      /* Metal's offset is in [0, 1] from pixel top-left (center = 0.5, 0.5);
+       * NIR's interp_deref_at_offset expects [-0.5, 0.5] relative to pixel center. */
+      off = nir_fsub(&c->b, off, nir_imm_vec2(&c->b, 0.5f, 0.5f));
+      res = nir_interp_deref_at_offset(&c->b, var_comps, var_bits, &deref->def, off);
+   } else {
+      return air_error(c, "intrinsic: unsupported interpolation air.%s", op);
+   }
+
+   unsigned want_comps = air_nir_components(in->base.type);
+   unsigned want_bits = air_nir_bit_size(c, in->base.type);
+   if (want_comps < res->num_components)
+      res = nir_trim_vector(&c->b, res, want_comps);
+   else if (want_comps > res->num_components)
+      res = nir_pad_vector_imm_int(&c->b, res, 0, want_comps);
+   if (want_bits != res->bit_size) {
+      if (want_bits == 16)
+         res = nir_f2f16(&c->b, res);
+      else if (want_bits == 32)
+         res = nir_f2f32(&c->b, res);
+   }
+   air_set(c, &in->base, air_val_ssa(c, res));
    return true;
 }
 
@@ -3478,6 +3552,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos") ||
        !strcmp(n.part[0], "precise_sincos"))
       return sincos_op(c, in);
+   if (!strcmp(n.part[0], "interpolate_at_center") ||
+       !strcmp(n.part[0], "interpolate_at_centroid") ||
+       !strcmp(n.part[0], "interpolate_at_sample") ||
+       !strcmp(n.part[0], "interpolate_at_offset"))
+      return interpolate_at_op(c, in, n.part[0]);
    /* Adreno 620 has no variable rasterization rate (supportsRasterizationRateMapWithLayerCount: NO),
     * so screen and physical coordinates are 1:1 identity (branches guarded by EnableVRROnCapableDevice). */
    if (!strcmp(n.part[0], "map_screen_to_physical_coordinates") ||

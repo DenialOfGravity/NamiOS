@@ -82,6 +82,11 @@ std::unique_ptr<CompiledStage> compileStage(const void*, size_t, std::string* wh
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
+std::unique_ptr<CompiledStage> compileStageWithVertexPull(const void*, size_t, const VertexPullSpec&, Program::VertexPullInfo*, std::string* why,
+                                                          const FunctionConstants&, uint32_t, uint8_t) {
+    *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
+    return nullptr;
+}
 int knownReadMask(const void*, size_t, const FunctionConstants&, uint32_t, size_t, std::vector<uint8_t>*, std::string* why) {
     *why = "no compiler in this build";
     return -1;
@@ -4749,6 +4754,321 @@ static void zOrderApply(CompiledStage* s, const void* bitcode, size_t size) {
     static const char kEarly[] = "early_fragment_test";
     const bool early = memmem(bitcode, size, kEarly, sizeof kEarly - 1) != nullptr;
     s->stage.pad2[0] = early ? Stage::kZEarly : s->writesMemory ? Stage::kZLate : Stage::kZAuto;
+}
+
+// (GPU-55 G3.8) SSBO vertex-pulling NIR pass for vertex buffers with stride > 4095 (exceeding A620 12-bit VFD_FETCH_STRIDE).
+// Replaces load_deref of pulled VERT_ATTRIB_GENERIC0 + loc inputs with SSBO reads indexed by vertex_id / instance_id / 0
+// and dynamic stride loaded from a dedicated metadata UBO, then removes pulled shader_in variables so hardware VFD only
+// handles non-pulled (<= 4095) attributes.
+bool lowerVertexPull(Translation& t, const VertexPullSpec& pull, Program::VertexPullInfo* infoOut, uint32_t* metaUboOrigOut, std::string* why) {
+    nir_shader* nir = t.nir;
+    if (nir->info.stage != MESA_SHADER_VERTEX || pull.pullMask == 0) {
+        if (infoOut != nullptr) *infoOut = Program::VertexPullInfo{};
+        if (metaUboOrigOut != nullptr) *metaUboOrigOut = 0;
+        return true;
+    }
+    Program::VertexPullInfo vp{};
+    vp.pullMask = pull.pullMask;
+    uint8_t bufSlot[kMaxVertexBuffers];
+    memset(bufSlot, 0xff, sizeof(bufSlot));
+    const uint32_t ssboBase = nir->info.num_ssbos;
+    for (uint32_t loc = 0; loc < kMaxVertexAttributes; loc++) {
+        if (((pull.pullMask >> loc) & 1u) == 0) continue;
+        const VertexAttribute& a = pull.vd.attributes[loc];
+        if (a.format == VertexFormat::kInvalid) continue;
+        if (a.bufferIndex >= kMaxVertexBuffers) {
+            return refuse(why, std::string(t.name()) + ": pulled attribute " + std::to_string(loc) + " uses buffer index past 30");
+        }
+        if (bufSlot[a.bufferIndex] == 0xffu) {
+            if (vp.numPulledBuffers >= kMaxVertexBuffers || ssboBase + vp.numPulledBuffers >= 31) {
+                return refuse(why, std::string(t.name()) + ": too many SSBOs for vertex pulling");
+            }
+            const uint8_t k = uint8_t(vp.numPulledBuffers++);
+            bufSlot[a.bufferIndex] = k;
+            vp.bufIndex[k] = uint8_t(a.bufferIndex);
+            vp.ssboSlot[k] = uint8_t(ssboBase + k);
+        }
+    }
+    if (vp.numPulledBuffers == 0) {
+        if (infoOut != nullptr) *infoOut = Program::VertexPullInfo{};
+        if (metaUboOrigOut != nullptr) *metaUboOrigOut = 0;
+        return true;
+    }
+    const uint32_t metaUboOrig = nir->info.num_ubos;
+    nir->info.num_ubos = metaUboOrig + 1;
+    nir->info.num_ssbos = ssboBase + vp.numPulledBuffers;
+
+    auto emitLoadSsbo32 = [](nir_builder& b, nir_def* ssbo, nir_def* off) -> nir_def* {
+        nir_intrinsic_instr* intr = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_ssbo);
+        intr->num_components = 1;
+        intr->src[0] = nir_src_for_ssa(ssbo);
+        intr->src[1] = nir_src_for_ssa(off);
+        nir_intrinsic_set_align_mul(intr, 4);
+        nir_def_init(&intr->instr, &intr->def, 1, 32);
+        nir_builder_instr_insert(&b, &intr->instr);
+        return &intr->def;
+    };
+    auto emitLoadUbo32 = [](nir_builder& b, nir_def* blk, uint32_t off) -> nir_def* {
+        nir_intrinsic_instr* intr = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_ubo);
+        intr->num_components = 1;
+        intr->src[0] = nir_src_for_ssa(blk);
+        intr->src[1] = nir_src_for_ssa(nir_imm_int(&b, off));
+        nir_intrinsic_set_align_mul(intr, 4);
+        nir_intrinsic_set_range_base(intr, off);
+        nir_intrinsic_set_range(intr, 4);
+        nir_def_init(&intr->instr, &intr->def, 1, 32);
+        nir_builder_instr_insert(&b, &intr->instr);
+        return &intr->def;
+    };
+
+    auto decodeAttr = [&](nir_builder& b, nir_def* ssbo, nir_def* byteOff, VertexFormat fmt, uint32_t wantComps, bool* isFloatOut) -> nir_def* {
+        auto loadU8 = [&](nir_def* off) -> nir_def* {
+            nir_def* aligned = nir_iand_imm(&b, off, ~3u);
+            nir_def* shift = nir_ishl_imm(&b, nir_iand_imm(&b, off, 3u), 3);
+            nir_def* dw = emitLoadSsbo32(b, ssbo, aligned);
+            return nir_iand_imm(&b, nir_ushr(&b, dw, shift), 0xffu);
+        };
+        auto loadS8 = [&](nir_def* off) -> nir_def* {
+            return nir_ishr_imm(&b, nir_ishl_imm(&b, loadU8(off), 24), 24);
+        };
+        auto loadU16 = [&](nir_def* off) -> nir_def* {
+            nir_def* aligned = nir_iand_imm(&b, off, ~3u);
+            nir_def* shift = nir_ishl_imm(&b, nir_iand_imm(&b, off, 2u), 3);
+            nir_def* dw = emitLoadSsbo32(b, ssbo, aligned);
+            return nir_iand_imm(&b, nir_ushr(&b, dw, shift), 0xffffu);
+        };
+        auto loadS16 = [&](nir_def* off) -> nir_def* {
+            return nir_ishr_imm(&b, nir_ishl_imm(&b, loadU16(off), 16), 16);
+        };
+        auto loadU32 = [&](nir_def* off) -> nir_def* {
+            return emitLoadSsbo32(b, ssbo, off);
+        };
+
+        uint32_t ncomp = 0;
+        bool isFloat = true;
+        nir_def* ch[4] = {};
+        auto padAndTrim = [&]() -> nir_def* {
+            if (isFloatOut != nullptr) *isFloatOut = isFloat;
+            for (uint32_t i = ncomp; i < 4; i++) {
+                ch[i] = isFloat ? nir_imm_float(&b, i == 3 ? 1.0f : 0.0f) : nir_imm_int(&b, i == 3 ? 1 : 0);
+            }
+            return nir_vec(&b, ch, wantComps);
+        };
+
+        switch (fmt) {
+        case VertexFormat::kFloat: case VertexFormat::kFloat2: case VertexFormat::kFloat3: case VertexFormat::kFloat4:
+            ncomp = 1u + uint32_t(fmt) - uint32_t(VertexFormat::kFloat);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = loadU32(nir_iadd_imm(&b, byteOff, 4u * i));
+            return padAndTrim();
+        case VertexFormat::kInt: case VertexFormat::kInt2: case VertexFormat::kInt3: case VertexFormat::kInt4:
+            isFloat = false;
+            ncomp = 1u + uint32_t(fmt) - uint32_t(VertexFormat::kInt);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = loadU32(nir_iadd_imm(&b, byteOff, 4u * i));
+            return padAndTrim();
+        case VertexFormat::kUInt: case VertexFormat::kUInt2: case VertexFormat::kUInt3: case VertexFormat::kUInt4:
+            isFloat = false;
+            ncomp = 1u + uint32_t(fmt) - uint32_t(VertexFormat::kUInt);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = loadU32(nir_iadd_imm(&b, byteOff, 4u * i));
+            return padAndTrim();
+        case VertexFormat::kHalf: case VertexFormat::kHalf2: case VertexFormat::kHalf3: case VertexFormat::kHalf4:
+            ncomp = fmt == VertexFormat::kHalf ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kHalf2);
+            for (uint32_t i = 0; i < ncomp; i++) {
+                nir_def* h16 = nir_u2u16(&b, loadU16(nir_iadd_imm(&b, byteOff, 2u * i)));
+                ch[i] = nir_f2f32(&b, h16);
+            }
+            return padAndTrim();
+        case VertexFormat::kUShort: case VertexFormat::kUShort2: case VertexFormat::kUShort3: case VertexFormat::kUShort4:
+            isFloat = false;
+            ncomp = fmt == VertexFormat::kUShort ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kUShort2);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = loadU16(nir_iadd_imm(&b, byteOff, 2u * i));
+            return padAndTrim();
+        case VertexFormat::kShort: case VertexFormat::kShort2: case VertexFormat::kShort3: case VertexFormat::kShort4:
+            isFloat = false;
+            ncomp = fmt == VertexFormat::kShort ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kShort2);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = loadS16(nir_iadd_imm(&b, byteOff, 2u * i));
+            return padAndTrim();
+        case VertexFormat::kUShortNormalized: case VertexFormat::kUShort2Normalized: case VertexFormat::kUShort3Normalized: case VertexFormat::kUShort4Normalized:
+            ncomp = fmt == VertexFormat::kUShortNormalized ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kUShort2Normalized);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = nir_fmul_imm(&b, nir_u2f32(&b, loadU16(nir_iadd_imm(&b, byteOff, 2u * i))), 1.0 / 65535.0);
+            return padAndTrim();
+        case VertexFormat::kShortNormalized: case VertexFormat::kShort2Normalized: case VertexFormat::kShort3Normalized: case VertexFormat::kShort4Normalized:
+            ncomp = fmt == VertexFormat::kShortNormalized ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kShort2Normalized);
+            for (uint32_t i = 0; i < ncomp; i++) {
+                nir_def* v = nir_fmul_imm(&b, nir_i2f32(&b, loadS16(nir_iadd_imm(&b, byteOff, 2u * i))), 1.0 / 32767.0);
+                ch[i] = nir_fmax(&b, v, nir_imm_float(&b, -1.0f));
+            }
+            return padAndTrim();
+        case VertexFormat::kUChar: case VertexFormat::kUChar2: case VertexFormat::kUChar3: case VertexFormat::kUChar4:
+            isFloat = false;
+            ncomp = fmt == VertexFormat::kUChar ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kUChar2);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = loadU8(nir_iadd_imm(&b, byteOff, i));
+            return padAndTrim();
+        case VertexFormat::kChar: case VertexFormat::kChar2: case VertexFormat::kChar3: case VertexFormat::kChar4:
+            isFloat = false;
+            ncomp = fmt == VertexFormat::kChar ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kChar2);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = loadS8(nir_iadd_imm(&b, byteOff, i));
+            return padAndTrim();
+        case VertexFormat::kUCharNormalized: case VertexFormat::kUChar2Normalized: case VertexFormat::kUChar3Normalized: case VertexFormat::kUChar4Normalized:
+            ncomp = fmt == VertexFormat::kUCharNormalized ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kUChar2Normalized);
+            for (uint32_t i = 0; i < ncomp; i++) ch[i] = nir_fmul_imm(&b, nir_u2f32(&b, loadU8(nir_iadd_imm(&b, byteOff, i))), 1.0 / 255.0);
+            return padAndTrim();
+        case VertexFormat::kCharNormalized: case VertexFormat::kChar2Normalized: case VertexFormat::kChar3Normalized: case VertexFormat::kChar4Normalized:
+            ncomp = fmt == VertexFormat::kCharNormalized ? 1u : 2u + uint32_t(fmt) - uint32_t(VertexFormat::kChar2Normalized);
+            for (uint32_t i = 0; i < ncomp; i++) {
+                nir_def* v = nir_fmul_imm(&b, nir_i2f32(&b, loadS8(nir_iadd_imm(&b, byteOff, i))), 1.0 / 127.0);
+                ch[i] = nir_fmax(&b, v, nir_imm_float(&b, -1.0f));
+            }
+            return padAndTrim();
+        case VertexFormat::kUChar4Normalized_BGRA: {
+            ncomp = 4;
+            const uint32_t swz[4] = {2, 1, 0, 3};
+            for (uint32_t i = 0; i < 4; i++) ch[i] = nir_fmul_imm(&b, nir_u2f32(&b, loadU8(nir_iadd_imm(&b, byteOff, swz[i]))), 1.0 / 255.0);
+            return padAndTrim();
+        }
+        default:
+            return nullptr;
+        }
+    };
+
+    bool ok = true;
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_deref) continue;
+                nir_deref_instr* deref = nir_src_as_deref(intr->src[0]);
+                if (deref == nullptr || deref->deref_type != nir_deref_type_var) continue;
+                nir_variable* var = deref->var;
+                if (var == nullptr || var->data.mode != nir_var_shader_in) continue;
+                if (var->data.location < VERT_ATTRIB_GENERIC0 || var->data.location >= VERT_ATTRIB_GENERIC0 + int(kMaxVertexAttributes)) continue;
+                const uint32_t loc = var->data.location - VERT_ATTRIB_GENERIC0;
+                if (((pull.pullMask >> loc) & 1u) == 0) continue;
+
+                const VertexAttribute& a = pull.vd.attributes[loc];
+                if (a.format == VertexFormat::kInvalid) {
+                    ok = refuse(why, std::string(t.name()) + ": pulled attribute " + std::to_string(loc) + " has invalid format");
+                    break;
+                }
+                const uint8_t k = bufSlot[a.bufferIndex];
+                const VertexLayout& l = pull.vd.layouts[a.bufferIndex];
+                b.cursor = nir_before_instr(instr);
+
+                nir_def* metaBlk = nir_imm_int(&b, metaUboOrig);
+                nir_def* stride = emitLoadUbo32(b, metaBlk, 16u * k + 0u);
+                nir_def* idx = nullptr;
+                if (l.step == VertexStep::kConstant) {
+                    idx = nir_imm_int(&b, 0);
+                } else if (l.step == VertexStep::kPerInstance) {
+                    nir_def* baseInst = emitLoadUbo32(b, metaBlk, 16u * k + 4u);
+                    nir_def* stepRate = emitLoadUbo32(b, metaBlk, 16u * k + 8u);
+                    nir_def* instId = nir_load_instance_id(&b);
+                    nir_def* rel = nir_isub(&b, instId, baseInst);
+                    idx = nir_iadd(&b, baseInst, nir_udiv(&b, rel, stepRate));
+                } else {
+                    idx = nir_load_vertex_id(&b);
+                }
+                nir_def* byteOff = nir_iadd_imm(&b, nir_imul(&b, idx, stride), a.offset);
+                nir_def* ssbo = nir_imm_int(&b, vp.ssboSlot[k]);
+                nir_def* val = decodeAttr(b, ssbo, byteOff, a.format, intr->def.num_components, nullptr);
+                if (val == nullptr) {
+                    ok = refuse(why, std::string(t.name()) + ": vertex pulling does not support MTLVertexFormat " + std::to_string(uint32_t(a.format)));
+                    break;
+                }
+                if (intr->def.bit_size == 16 && val->bit_size == 32) val = nir_f2f16(&b, val);
+                nir_def_rewrite_uses(&intr->def, val);
+                nir_instr_remove(instr);
+            }
+            if (!ok) break;
+        }
+        if (!ok) break;
+        nir_metadata_preserve(impl, nir_metadata_control_flow);
+    }
+    if (!ok) return false;
+
+    // Remove pulled shader_in variables and re-pack driver_locations for any remaining VFD attributes.
+    uint32_t nextDriverLoc = 0;
+    nir_foreach_shader_in_variable_safe(var, nir) {
+        if (var->data.location >= VERT_ATTRIB_GENERIC0 && var->data.location < VERT_ATTRIB_GENERIC0 + int(kMaxVertexAttributes) &&
+            ((pull.pullMask >> (var->data.location - VERT_ATTRIB_GENERIC0)) & 1u) != 0) {
+            exec_node_remove(&var->node);
+        } else {
+            var->data.driver_location = nextDriverLoc++;
+        }
+    }
+    nir->num_inputs = nextDriverLoc;
+    nir_remove_dead_derefs(nir);
+
+    if (infoOut != nullptr) *infoOut = vp;
+    if (metaUboOrigOut != nullptr) *metaUboOrigOut = metaUboOrig;
+    return true;
+}
+
+std::unique_ptr<CompiledStage> compileStageWithVertexPull(const void* bitcode, size_t size, const VertexPullSpec& pull,
+                                                          Program::VertexPullInfo* outInfo, std::string* why,
+                                                          const FunctionConstants& constants, uint32_t iboBase, uint8_t rotation) {
+    if (theCompiler() == nullptr) {
+        refuse(why, noCompilerText());
+        return nullptr;
+    }
+    Translation t;
+    if (!translate(bitcode, size, t, why, constants, nullptr)) return nullptr;
+    const std::string name = t.info.entry_point ? t.info.entry_point : "the function";
+    if (t.nir->info.stage != MESA_SHADER_VERTEX) {
+        refuse(why, name + " is not a vertex stage");
+        return nullptr;
+    }
+    Program::VertexPullInfo vp{};
+    uint32_t metaUboOrig = 0;
+    if (!lowerVertexPull(t, pull, &vp, &metaUboOrig, why)) return nullptr;
+    auto out = std::make_unique<CompiledStage>();
+    uint32_t highestSampler = 0;
+    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why)) return nullptr;
+    for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
+        if (out->stage.k.textures[i].kind != kTexNone) t.declaredTexMask |= 1u << i;
+    }
+    for (unsigned i = 0; i < t.info.num_resources; i++) {
+        const air_resource& r = t.info.resources[i];
+        if ((r.kind == AIR_RESOURCE_TEXTURE || r.kind == AIR_RESOURCE_IMAGE) && r.index < kMaxTextureSlots) {
+            t.declaredTexMask |= 1u << r.index;
+        }
+    }
+    OutputClasses classes;
+    if (!walkOutputClasses(t.nir, classes, why)) return nullptr;
+    out->writesMemory = writesMemoryOf(t.nir);
+    if (!nullTextures(t, out->stage.k, true, why)) return nullptr;
+    if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
+    (void)iboBase;
+    if (!compileVariant(t, PassOrder::kGraphics, why, false, rotation, false)) return nullptr;
+    KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
+    if (!fillKernel(t, home, highestSampler, why)) return nullptr;
+    out->ir3 = ir3StatsOf(t.v);
+    cbReadEnds(t.nir, &out->resources, t.uboMapped ? t.uboMap : nullptr);
+    attributeReaches(t.nir, &out->attributeReaches);
+    if (!fillStage(t, classes, out->stage, why)) return nullptr;
+    for (unsigned i = 0; i < t.info.num_varyings; i++) {
+        const air_varying& var = t.info.varyings[i];
+        if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;
+        size_t idx = var.slot - VARYING_SLOT_VAR0;
+        if (out->varyingNames.size() <= idx) out->varyingNames.resize(idx + 1);
+        out->varyingNames[idx] = var.name ? var.name : "";
+    }
+    if (vp.numPulledBuffers > 0) {
+        uint32_t hwMeta = metaUboOrig + 1u;
+        if (t.uboMapped) {
+            hwMeta = 0;
+            for (uint32_t s = 0; s < kMaxHwUbos; s++) {
+                if (t.uboMap[s] == metaUboOrig) {
+                    hwMeta = s + 1u;
+                    break;
+                }
+            }
+        }
+        vp.metaUbo = hwMeta;
+    }
+    if (outInfo != nullptr) *outInfo = vp;
+    return out;
 }
 
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,

@@ -224,6 +224,8 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kX32Stencil8, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "X32_Stencil8", true},
     // (GPU-44) the same as a texture of its own: a stencil attachment without a depth one beside it, or beside a Depth32Float
     {PixelFormat::kStencil8, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "Stencil8", true},
+    // (GPU-55 G3.10) packed 24-bit unorm depth + 8-bit stencil (DEPTH6_24_8, TILE6_3, 4 B/px)
+    {PixelFormat::kDepth24UnormStencil8, FMT6_8_8_8_8_UINT, 4, WZYX, false, false, kElemFloat, "Depth24Unorm_Stencil8", true, false},
     {PixelFormat::kDepth32FloatStencil8, FMT6_32_FLOAT, 4, WZYX, false, false, kElemFloat, "Depth32Float_Stencil8", true, true},
     // NV12: R8_G8B8_420_UNORM, WZYX (fd6_format_table.c:357): Y in x, Cb in y, Cr in z, and no alpha, so w reads one
     {PixelFormat::kYCbCr8_420_2P, FMT6_R8_G8B8_2PLANE_420_UNORM, 1, WZYX, false, false, kElemFloat, "YCbCr8_420_2P", false, false, true},
@@ -629,7 +631,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     const bool depthArray = info->depth && !info->stencil &&
                             (desc.type == TextureType::k2DArray || desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray ||
                              desc.type == TextureType::k2DMultisampleArray) && desc.mipLevels == 1;
-    if (slices && !depthArray && !multisample && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
+    if (slices && !depthArray && !multisample && (info->depth || info->twoPlane || info->pvrtcBpp != 0 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
                         ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCube ? "" : " or stored by a kernel (2)") +
@@ -1240,7 +1242,7 @@ bool slicesFit(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_
     if (t.samples() != 1) return refuse(why, "a multisample texture's samples are the GPU's alone");
     if (t.info().depth) return refuse(why, std::string("a ") + t.info().name + " texture is tiled (TILE6_3): its bytes are not rows the CPU can address");
     if (t.info().twoPlane || t.info().xr >= 5) return refuse(why, std::string("a ") + t.info().name + " texture is two planes of different sizes");
-    if (t.info().blockW > 1 || t.info().pvrtcBpp != 0) return refuse(why, std::string("a ") + t.info().name + " texture's slices are block-compressed");
+    if (t.info().pvrtcBpp != 0) return refuse(why, std::string("a ") + t.info().name + " texture's slices are PVRTC-compressed");
     if (t.contents() == nullptr) return refuse(why, "the texture's memory is mapped nowhere in this process");
     if (level >= t.levels()) return refuse(why, "mip level " + n(level) + " of a texture of " + n(t.levels()));
     const uint32_t maxD = t.levelDepth(level);
@@ -1248,9 +1250,10 @@ bool slicesFit(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_
         return refuse(why, n(d) + " slices from " + n(z) + " of a " + (t.type() == TextureType::k3D ? "3D texture " : "2D array ") + n(maxD) +
                                (t.type() == TextureType::k3D ? " deep" : " layers"));
     }
+    const uint64_t rows = blocksDown(t.info(), h);
     uint64_t minImageBytes = 0;
-    if (d > 1 && (__builtin_mul_overflow(bytesPerRow, uint64_t(h), &minImageBytes) || bytesPerImage < minImageBytes)) {
-        return refuse(why, "bytesPerImage " + n(bytesPerImage) + " is shorter than an image of " + n(h) + " rows of " + n(bytesPerRow) + " bytes");
+    if (d > 1 && (__builtin_mul_overflow(bytesPerRow, rows, &minImageBytes) || bytesPerImage < minImageBytes)) {
+        return refuse(why, "bytesPerImage " + n(bytesPerImage) + " is shorter than an image of " + n(rows) + " rows of " + n(bytesPerRow) + " bytes");
     }
     (void)x, (void)y, (void)w;
     return true;
@@ -1263,16 +1266,18 @@ bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, 
     if (surface_ != 0 && buffer_ != nullptr) buffer_->bo().cpuAccess();
     const TextureLevel L = this->level(level);
     const uint64_t sBytes = sliceBytes(level);
-    const uint64_t row = uint64_t(w) * info_->bytesPerPixel;
+    const uint64_t bx = x / info_->blockW, by = y / info_->blockH;
+    const uint64_t rows = blocksDown(*info_, h);
+    const uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
     for (uint32_t s = 0; s < d; s++) {
-        auto* dst = static_cast<uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sBytes + uint64_t(y) * L.pitch + uint64_t(x) * info_->bytesPerPixel;
+        auto* dst = static_cast<uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sBytes + by * L.pitch + bx * info_->bytesPerPixel;
         auto* src = static_cast<const uint8_t*>(bytes) + uint64_t(s) * bytesPerImage;
-        for (uint32_t r = 0; r < h; r++) {
-            memcpy(dst + uint64_t(r) * L.pitch, src + uint64_t(r) * bytesPerRow, row);
+        for (uint64_t r = 0; r < rows; r++) {
+            memcpy(dst + r * L.pitch, src + r * bytesPerRow, row);
 #if defined(__aarch64__)
             if (surface_ != 0) {
-                uintptr_t a = reinterpret_cast<uintptr_t>(dst + uint64_t(r) * L.pitch) & ~uintptr_t(63);
-                const uintptr_t end = reinterpret_cast<uintptr_t>(dst + uint64_t(r) * L.pitch) + row;
+                uintptr_t a = reinterpret_cast<uintptr_t>(dst + r * L.pitch) & ~uintptr_t(63);
+                const uintptr_t end = reinterpret_cast<uintptr_t>(dst + r * L.pitch) + row;
                 for (; a < end; a += 64) __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
             }
 #endif
@@ -1299,8 +1304,8 @@ bool Texture::sourceBytes(uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerR
         *out = 8 * (last + 1);
         return true;
     }
-    const uint64_t rows = d == 0 ? blocksDown(*info_, h) : h;
-    const uint64_t row = d == 0 ? uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel : uint64_t(w) * info_->bytesPerPixel;
+    const uint64_t rows = blocksDown(*info_, h);
+    const uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
     uint64_t images = 0, lines = 0;
     return !__builtin_mul_overflow(uint64_t(d == 0 ? 0 : d - 1), bytesPerImage, &images) && !__builtin_mul_overflow(rows - 1, bytesPerRow, &lines) &&
            !__builtin_add_overflow(images, lines, out) && !__builtin_add_overflow(*out, row, out);
@@ -1312,12 +1317,14 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
     if (surface_ != 0 && buffer_ != nullptr) buffer_->bo().cpuAccess();
     const TextureLevel L = this->level(level);
     const uint64_t sBytes = sliceBytes(level);
-    const uint64_t row = uint64_t(w) * info_->bytesPerPixel;
+    const uint64_t bx = x / info_->blockW, by = y / info_->blockH;
+    const uint64_t rows = blocksDown(*info_, h);
+    const uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
     for (uint32_t s = 0; s < d; s++) {
-        const auto* src = static_cast<const uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sBytes + uint64_t(y) * L.pitch +
-                          uint64_t(x) * info_->bytesPerPixel;
+        const auto* src = static_cast<const uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sBytes + by * L.pitch +
+                          bx * info_->bytesPerPixel;
         auto* dst = static_cast<uint8_t*>(bytes) + uint64_t(s) * bytesPerImage;
-        for (uint32_t r = 0; r < h; r++) memcpy(dst + uint64_t(r) * bytesPerRow, src + uint64_t(r) * L.pitch, row);
+        for (uint64_t r = 0; r < rows; r++) memcpy(dst + r * bytesPerRow, src + r * L.pitch, row);
     }
     return true;
 }

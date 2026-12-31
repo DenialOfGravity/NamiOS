@@ -1061,8 +1061,8 @@ hm_device_caps(NamiMetalDevice *dev)
 	return hm_gpu_caps_supports_sample_count(hm_device_caps(self), (unsigned)sampleCount) ? YES : NO;
 }
 
-/* profile 0's own maxVertexAmplificationCount is 1 */
-- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
+/* (GPU-55 G3.10) Multiview vertex amplification: up to 4 views via view-expanded draws + [[amplification_id]] */
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count >= 1 && count <= 4; }
 
 /* (GPU-55 G1.2) Function pointers & visible function tables (compute + render).
  * Set HM_FUNCTION_POINTERS=0 to disable capability advertisement for A/B testing. */
@@ -1387,6 +1387,56 @@ hm_prog_blend_cap_on(void)
 - (BOOL)supportsBufferWithIOSurface
 {
 	return hm_parity_caps_on() ? YES : [super supportsBufferWithIOSurface];
+}
+/* (GPU-55 G3.11) Pull-model interpolation & FS barycentric coordinates */
+- (BOOL)supportsPullModelInterpolation
+{
+	return hm_parity_caps_on() ? YES : [super supportsPullModelInterpolation];
+}
+- (BOOL)supportsShaderBarycentricCoordinates
+{
+	return hm_parity_caps_on() ? YES : [super supportsShaderBarycentricCoordinates];
+}
+- (BOOL)areBarycentricCoordsSupported
+{
+	return [self supportsShaderBarycentricCoordinates];
+}
+- (BOOL)supportsSharedTextureHandles
+{
+	return YES;
+}
+/* (GPU-55 G3.5) Counter sample buffers & GPU timestamp queries (A620 ALWAYS_ON 19.2 MHz) */
+- (NSArray<id<MTLCounterSet>> *)counterSets
+{
+	static NSArray *sets;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NamiMetalCounter *ts = [[NamiMetalCounter alloc] initWithName:MTLCommonCounterTimestamp];
+		NamiMetalCounterSet *tsSet = [[NamiMetalCounterSet alloc] initWithName:MTLCommonCounterSetTimestamp counters:@[ ts ]];
+		sets = [[NSArray alloc] initWithObjects:tsSet, nil];
+		[tsSet release];
+		[ts release];
+	});
+	return sets;
+}
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint
+{
+	return samplingPoint == MTLCounterSamplingPointAtStageBoundary ||
+	       samplingPoint == MTLCounterSamplingPointAtDrawBoundary ||
+	       samplingPoint == MTLCounterSamplingPointAtDispatchBoundary ||
+	       samplingPoint == MTLCounterSamplingPointAtBlitBoundary;
+}
+- (id)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor error:(NSError **)error
+{
+	return [[NamiMetalCounterSampleBuffer alloc] initWithHakiosDevice:self descriptor:descriptor error:error];
+}
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp
+{
+	uint64_t cpuNs = 0, gpuNs = 0;
+	if (hakios_metal_device_sample_timestamps(_gpu, &cpuNs, &gpuNs) == 0) {
+		if (cpuTimestamp != NULL) *cpuTimestamp = (MTLTimestamp)cpuNs;
+		if (gpuTimestamp != NULL) *gpuTimestamp = (MTLTimestamp)gpuNs;
+	}
 }
 - (BOOL)supportsProgrammableBlending
 {
@@ -2389,9 +2439,11 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 		MTLVertexAttributeDescriptor *a = vd != nil ? [[vd attributes] objectAtIndexedSubscript:i] : nil;
 		MTLVertexBufferLayoutDescriptor *l = vd != nil ? [[vd layouts] objectAtIndexedSubscript:i] : nil;
 
+		const NSUInteger rawStride = l != nil ? [l stride] : 0;
+		const unsigned stride = (rawStride == NSUIntegerMax) ? HAKIOS_METAL_VERTEX_STRIDE_DYNAMIC : (unsigned)rawStride;
 		if (hakios_metal_program_set_vertex_attribute(program, i, a != nil ? (unsigned)[a format] : 0, a != nil ? (unsigned)[a offset] : 0,
 							      a != nil ? (unsigned)[a bufferIndex] : 0) != 0 ||
-		    hakios_metal_program_set_vertex_layout(program, i, l != nil ? (unsigned)[l stride] : 0,
+		    hakios_metal_program_set_vertex_layout(program, i, stride,
 							   l != nil ? (unsigned)[l stepFunction] : 1, l != nil ? (unsigned)[l stepRate] : 1) != 0) {
 			return NO;
 		}
@@ -2436,14 +2488,15 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	 * factors included: the draw takes a stage's [[color(0), index(1)]] as the second source */
 	if ([d depthAttachmentPixelFormat] != MTLPixelFormatInvalid && [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float &&
 	    [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
+	    [d depthAttachmentPixelFormat] != (MTLPixelFormat)255 &&
 	    !([d depthAttachmentPixelFormat] == MTLPixelFormatDepth16Unorm && hakios_metal_depth16_on())) {   /* (redfin hm-int5) HM_DEPTH16 */
-		return [NSString stringWithFormat:@"a depth attachment pixel format of %lu; Depth32Float (252) and Depth32Float_Stencil8 "
-						  "(260) are the depth formats served (Depth16Unorm, 250, too unless HM_DEPTH16=0)", (unsigned long)[d depthAttachmentPixelFormat]];
+		return [NSString stringWithFormat:@"a depth attachment pixel format of %lu; Depth32Float (252), Depth32Float_Stencil8 (260) and "
+						  "Depth24Unorm_Stencil8 (255) are the depth formats served (Depth16Unorm, 250, too unless HM_DEPTH16=0)", (unsigned long)[d depthAttachmentPixelFormat]];
 	}
-	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture or (GPU-44) a Stencil8 one, alone or beside any depth format */
+	/* the stencil is the S8 plane of a Depth32Float_Stencil8 / Depth24Unorm_Stencil8 texture or (GPU-44) a Stencil8 one */
 	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
-	    [d stencilAttachmentPixelFormat] != MTLPixelFormatStencil8) {
-		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) and Stencil8 (253) "
+	    [d stencilAttachmentPixelFormat] != (MTLPixelFormat)255 && [d stencilAttachmentPixelFormat] != MTLPixelFormatStencil8) {
+		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260), Depth24Unorm_Stencil8 (255) and Stencil8 (253) "
 						  "are the stencil formats served", (unsigned long)[d stencilAttachmentPixelFormat]];
 	}
 	if ([d rasterSampleCount] != 1 && [d rasterSampleCount] != 2 && [d rasterSampleCount] != 4) {
@@ -2453,8 +2506,8 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	 * which knows which attributes the vertex function reads and refuses an unserved one at the draw, by name */
 	/* (GPU-44) alpha to coverage, alpha to one and rasterizationEnabled are the program's (hakios_metal_program_set_raster after
 	 * the compile). The input topology class only matters to a layered pass; each draw names its own primitive type. */
-	if ([d maxVertexAmplificationCount] > 1) {
-		return [NSString stringWithFormat:@"maxVertexAmplificationCount %lu; profile 0 amplifies nothing (1)", (unsigned long)[d maxVertexAmplificationCount]];
+	if ([d maxVertexAmplificationCount] > 4) {
+		return [NSString stringWithFormat:@"maxVertexAmplificationCount %lu; up to 4 views are served", (unsigned long)[d maxVertexAmplificationCount]];
 	}
 	/* (GPU-55 G1.2) Linked visible functions (including AIR-backed binaryFunctions) are compiled into the stage.
 	 * Only refuse binaryFunctions that have no readable AIR bitcodeData. */
@@ -3904,6 +3957,7 @@ hm_refuse_sampler(NSString *why)
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)(MTLTextureUsagePixelFormatView | 0x30000);
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+			   [descriptor pixelFormat] == (MTLPixelFormat)255 ||
 			   [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm || [descriptor pixelFormat] == MTLPixelFormatStencil8;   /* (redfin hm-int5) */
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray || type == MTLTextureType2DMultisampleArray
 				    ? (unsigned)[descriptor arrayLength] :
@@ -4205,6 +4259,137 @@ hm_refuse_sampler(NSString *why)
 					 userInfo:@{ NSLocalizedDescriptionKey: @"unrecognized dynamic library file format" }];
 	}
 	return nil;
+}
+
+/* --- (GPU-55 G3.11) Shared textures via IOSurface Mach port / global ID --- */
+
+static void
+hm_shared_format_info(MTLPixelFormat pf, unsigned *bpp, OSType *fourcc)
+{
+	*bpp = 4;
+	*fourcc = 0;
+	switch ((unsigned)pf) {
+	case 80: case 81: *bpp = 4; *fourcc = 'BGRA'; break;
+	case 70: case 71: case 72: case 73: case 74: *bpp = 4; *fourcc = 'RGBA'; break;
+	case 115: case 110: case 112: case 113: case 114: *bpp = 8; *fourcc = 'RGhA'; break;
+	case 125: case 123: case 124: *bpp = 16; *fourcc = 0; break;
+	case 10: case 11: case 12: case 13: case 14: case 1: *bpp = 1; *fourcc = 'L008'; break;
+	case 20: case 22: case 23: case 24: case 25: case 30: case 31: case 32: case 33: case 34:
+	case 40: case 41: case 42: case 43: *bpp = 2; *fourcc = 0; break;
+	case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65:
+	case 90: case 91: case 92: case 93: case 94: *bpp = 4; *fourcc = 0; break;
+	case 103: case 104: case 105: *bpp = 8; *fourcc = 0; break;
+	default: *bpp = 4; *fourcc = 0; break;
+	}
+}
+
+static MTLPixelFormat
+hm_pixel_format_from_fourcc(OSType fourcc, size_t bpe)
+{
+	switch (fourcc) {
+	case 'BGRA': return MTLPixelFormatBGRA8Unorm;
+	case 'RGBA': return MTLPixelFormatRGBA8Unorm;
+	case 'RGhA': return MTLPixelFormatRGBA16Float;
+	case 'L008': return MTLPixelFormatR8Unorm;
+	case '2C08': return MTLPixelFormatRG8Unorm;
+	default:
+		if (bpe == 1) return MTLPixelFormatR8Unorm;
+		if (bpe == 2) return MTLPixelFormatRG8Unorm;
+		if (bpe == 8) return MTLPixelFormatRGBA16Float;
+		if (bpe == 16) return MTLPixelFormatRGBA32Float;
+		return MTLPixelFormatBGRA8Unorm;
+	}
+}
+
+- (id)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	if (descriptor == nil || [descriptor width] == 0 || [descriptor height] == 0) {
+		return nil;
+	}
+	unsigned bpp = 4;
+	OSType fourcc = 0;
+	hm_shared_format_info([descriptor pixelFormat], &bpp, &fourcc);
+	const size_t w = (size_t)[descriptor width];
+	const size_t h = (size_t)[descriptor height];
+	const size_t bpr = ((w * bpp) + 63u) & ~(size_t)63u;
+	const size_t allocBytes = ((bpr * h) + 4095u) & ~(size_t)4095u;
+	NSMutableDictionary *props = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+		@(w), (id)kIOSurfaceWidth,
+		@(h), (id)kIOSurfaceHeight,
+		@(bpp), (id)kIOSurfaceBytesPerElement,
+		@(bpr), (id)kIOSurfaceBytesPerRow,
+		@(allocBytes), (id)kIOSurfaceAllocSize,
+		nil];
+	if (fourcc != 0) {
+		[props setObject:@(fourcc) forKey:(id)kIOSurfacePixelFormat];
+	}
+	IOSurfaceRef surf = IOSurfaceCreate((CFDictionaryRef)props);
+	if (surf == NULL) {
+		hm_print("refused: newSharedTextureWithDescriptor (%lux%lu, fmt %lu): IOSurfaceCreate failed\n",
+			 (unsigned long)w, (unsigned long)h, (unsigned long)[descriptor pixelFormat]);
+		return nil;
+	}
+	NamiMetalTexture *tex = [self newTextureWithDescriptor:descriptor iosurface:surf plane:0];
+	CFRelease(surf);
+	if (tex != nil) [tex hakiosSetShareable:YES];
+	return tex;
+}
+
+- (id)newSharedTextureWithHandle:(MTLSharedTextureHandle *)sharedHandle
+{
+	if (sharedHandle == nil) return nil;
+	IOSurfaceRef surf = NULL;
+	BOOL releaseSurf = NO;
+	MTLPixelFormat pf = MTLPixelFormatInvalid;
+	MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+	NSUInteger w = 0, h = 0;
+
+	if ([sharedHandle isKindOfClass:[NamiMetalSharedTextureHandle class]]) {
+		NamiMetalSharedTextureHandle *nh = (NamiMetalSharedTextureHandle *)sharedHandle;
+		mach_port_t port = [nh hakiosMachPort];
+		if (port != MACH_PORT_NULL) {
+			surf = IOSurfaceLookupFromMachPort(port);
+			releaseSurf = (surf != NULL);
+		}
+		if (surf == NULL && [nh hakiosSurfaceID] != 0) {
+			surf = IOSurfaceLookup([nh hakiosSurfaceID]);
+			releaseSurf = (surf != NULL);
+		}
+		pf = [nh hakiosPixelFormat];
+		usage = [nh hakiosUsage];
+		w = [nh hakiosWidth];
+		h = [nh hakiosHeight];
+	} else {
+		SEL sSurf = sel_getUid("ioSurface");
+		SEL sPort = sel_getUid("createMachPort");
+		if ([sharedHandle respondsToSelector:sSurf]) {
+			surf = ((IOSurfaceRef (*)(id, SEL))objc_msgSend)(sharedHandle, sSurf);
+		}
+		if (surf == NULL && [sharedHandle respondsToSelector:sPort]) {
+			mach_port_t port = ((mach_port_t (*)(id, SEL))objc_msgSend)(sharedHandle, sPort);
+			if (port != MACH_PORT_NULL) {
+				surf = IOSurfaceLookupFromMachPort(port);
+				mach_port_deallocate(mach_task_self(), port);
+				releaseSurf = (surf != NULL);
+			}
+		}
+	}
+	if (surf == NULL) {
+		hm_print("refused: newSharedTextureWithHandle: could not resolve backing IOSurface\n");
+		return nil;
+	}
+	if (w == 0) w = IOSurfaceGetWidth(surf);
+	if (h == 0) h = IOSurfaceGetHeight(surf);
+	if (pf == MTLPixelFormatInvalid) {
+		pf = hm_pixel_format_from_fourcc(IOSurfaceGetPixelFormat(surf), IOSurfaceGetBytesPerElement(surf));
+	}
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
+	[desc setUsage:usage != MTLTextureUsageUnknown ? usage : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)];
+	[desc setStorageMode:MTLStorageModeShared];
+	NamiMetalTexture *tex = [self newTextureWithDescriptor:desc iosurface:surf plane:0];
+	if (releaseSurf) CFRelease(surf);
+	if (tex != nil) [tex hakiosSetShareable:YES];
+	return tex;
 }
 
 /* --- (GPU-55 G1.9) MTLResidencySet --- */

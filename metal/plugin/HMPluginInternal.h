@@ -171,6 +171,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 /* --- the classes ------------------------------------------------------------------------------------------- */
 
+@class NamiMetalDevice;
 @class NamiMetalCommandQueue;
 @class NamiMetalCommandBuffer;
 @class NamiMetalHeap;
@@ -216,6 +217,68 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (BOOL)supportsBufferWithIOSurface;
 - (BOOL)supportsProgrammableBlending;
 - (NSUInteger)maxFramebufferStorageBits;
+- (BOOL)supportsPullModelInterpolation;
+- (BOOL)supportsShaderBarycentricCoordinates;
+@end
+
+/* (GPU-55 G3.5) Counter sample buffer support (A620 ALWAYS_ON 19.2 MHz timestamp counter) */
+#define HM_MAX_PASS_COUNTER_SAMPLES 8
+struct hm_counter_sample {
+	id buffer;         /* retained NamiMetalCounterSampleBuffer * */
+	NSUInteger index;
+};
+
+@interface NamiMetalCounter : NSObject {
+	NSString *_name;
+}
+- (instancetype)initWithName:(NSString *)name;
+- (NSString *)name;
+@end
+
+@interface NamiMetalCounterSet : NSObject {
+	NSString *_name;
+	NSArray *_counters;
+}
+- (instancetype)initWithName:(NSString *)name counters:(NSArray *)counters;
+- (NSString *)name;
+- (NSArray *)counters;
+@end
+
+@interface NamiMetalCounterSampleBuffer : NSObject {
+	NamiMetalDevice *_device;
+	hakios_metal_buffer *_buffer;
+	NSUInteger _sampleCount;
+	NSString *_label;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device descriptor:(MTLCounterSampleBufferDescriptor *)descriptor error:(NSError **)error;
+- (hakios_metal_buffer *)hakiosBuffer;
+- (id<MTLDevice>)device;
+- (NSString *)label;
+- (NSUInteger)sampleCount;
+- (NSData *)resolveCounterRange:(NSRange)range;
+@end
+
+/* (GPU-55 G3.11) Shared texture handle fallback backed by IOSurface Mach port */
+@interface NamiMetalSharedTextureHandle : NSObject <NSSecureCoding> {
+	NamiMetalDevice *_device;
+	NSString *_label;
+	mach_port_t _machPort;
+	uint32_t _surfaceID;
+	MTLPixelFormat _pixelFormat;
+	MTLTextureUsage _usage;
+	NSUInteger _width;
+	NSUInteger _height;
+}
+- (instancetype)initWithDevice:(NamiMetalDevice *)device iosurface:(IOSurfaceRef)surface
+		   pixelFormat:(MTLPixelFormat)pixelFormat usage:(MTLTextureUsage)usage label:(NSString *)label;
+- (id<MTLDevice>)device;
+- (NSString *)label;
+- (mach_port_t)hakiosMachPort;
+- (uint32_t)hakiosSurfaceID;
+- (MTLPixelFormat)hakiosPixelFormat;
+- (MTLTextureUsage)hakiosUsage;
+- (NSUInteger)hakiosWidth;
+- (NSUInteger)hakiosHeight;
 @end
 
 @interface NamiMetalDevice : _MTLDevice {
@@ -377,6 +440,7 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 	uint32_t _ycbcrSeed;                /* (redfin hmyc) ... the surface seed it was last told */
 	uint32_t _xrSeed;                   /* (redfin xrreuse) HM_XR_REUSE: the seed the core was last told */
 	BOOL _xrSeedKnown;
+	BOOL _shareable;                    /* (GPU-55 G3.11) created via newSharedTextureWithDescriptor: / IOSurface */
 @public
 	BOOL _hmIsXr;                       /* (GPU-36) XR10 pixel format: only these need IOSurfaceGetSeed in hakiosRefreshShadow */
 	BOOL _hmPlainTex;                   /* (GPU-36) root non-shadow non-YCbCr non-XR texture: fast-skip bind hooks */
@@ -387,6 +451,7 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (hakios_metal_texture *)hakiosTexture;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (void)hakiosSetShareable:(BOOL)shareable;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
 - (BOOL)hakiosIsShadow;
 - (BOOL)hakiosIsTurned;
@@ -842,8 +907,11 @@ struct hm_standin_kind {
 
 @interface NamiMetalBlitCommandEncoder : _MTLCommandEncoder {
 	NamiMetalCommandBuffer *_commandBuffer;   /* not retained: the base class retains it until -endEncoding */
+	struct hm_counter_sample _endCounters[HM_MAX_PASS_COUNTER_SAMPLES];
+	unsigned _endCounterCount;
 }
 - (instancetype)initWithHakiosCommandBuffer:(NamiMetalCommandBuffer *)commandBuffer;
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index;
 @end
 
 @interface NamiMetalComputeCommandEncoder : _MTLCommandEncoder {
@@ -860,9 +928,12 @@ struct hm_standin_kind {
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLengths[8];          /* (GPU-55 G2.4) setThreadgroupMemoryLength:atIndex: 0..7 */
+	struct hm_counter_sample _endCounters[HM_MAX_PASS_COUNTER_SAMPLES];
+	unsigned _endCounterCount;
 	char _refused[160];                         /* a binding this encoder could not take: the dispatch is failed by it */
 }
 - (instancetype)initWithHakiosCommandBuffer:(NamiMetalCommandBuffer *)commandBuffer;
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index;
 @end
 
 /*
@@ -927,6 +998,14 @@ struct hm_standin_kind {
 	int _hmFast, _hmHooks;
 	BOOL _hmPipeLuma, _vsTexSent;   /* (GPU-36) _vsTexSent tracks non-empty VS tex/sampler state */
 	BOOL _hmOffscreenRT;            /* (GPU-23) YES when colour attachment 0 is an offscreen cached RT, not display swapchain */
+	uint32_t _vsStrides[HM_MAX_BUFFERS]; /* (GPU-55 G3.8) dynamic vertex attribute strides */
+	uint32_t _vsStrideMask;
+	BOOL _vsStridesSent;
+	unsigned _ampCount;             /* (GPU-55 G3.10) multiview vertex amplification (1..4) */
+	uint32_t _ampVpOff[4], _ampRtOff[4];
+	BOOL _ampSent;
+	struct hm_counter_sample _endCounters[HM_MAX_PASS_COUNTER_SAMPLES];
+	unsigned _endCounterCount;
 }
 - (instancetype)initWithHakiosCommandBuffer:(NamiMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(NamiMetalTexture *)texture;
@@ -935,6 +1014,7 @@ struct hm_standin_kind {
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
 - (void)hakiosSetVisibilityBuffer:(NamiMetalBuffer *)buffer;
 - (void)hakiosDrawInto:(NamiMetalTexture *)standin insteadOf:(NamiMetalTexture *)target key:(uint64_t)key;
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index;
 @end
 
 

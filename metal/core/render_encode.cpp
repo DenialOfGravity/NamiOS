@@ -290,11 +290,24 @@ void noticeOnce(const void* key, uint32_t stage, uint32_t block, Fn&& makeText, 
     if (gNotice != nullptr) gNotice(text.c_str()); else std::fprintf(stderr, "hakios-metal: %s\n", text.c_str());
 }
 
+// (GPU-55 G3.8 / G3.10) Synthetic per-draw VS UBO blocks: runtime constants (amplification_id/count) & vertex-pull metadata.
+constexpr uint32_t kTableRtConstsAt = 576;    // 128 bytes (32 dwords; words 24..27 = amplification id/count/vpOff/rtOff)
+constexpr uint32_t kTableVpullMetaAt = 704;   // 320 bytes (up to 20 pulled vertex buffers x 4 dwords)
+static_assert(kTableRtConstsAt >= kTableHoleAt + 64 && kTableVpullMetaAt + 320 <= kTableVsAt, "runtime & vpull tables fit");
+
+struct SyntheticUbos {
+    const uint32_t* rtWords = nullptr;
+    uint32_t rtWordCount = 0;
+    uint32_t vpullUbo = 0;
+    const uint32_t* vpullWords = nullptr;
+    uint32_t vpullWordCount = 0;
+};
+
 // The stage's pushed ranges against its own [[buffer(n)]] table, by compute's rules (compute.cpp: the range is ir3's,
 // in whole vec4 and padded -- a 16-byte float4 is pushed as 64 bytes -- so the read must stay inside the bound object's
 // pages, not inside the length bound; it must land inside the stage's constlen). False with *why naming the stage.
 bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* out, std::string* why, const uint32_t* readEnd = nullptr,
-                  const void* key = nullptr, ProgramMemo* memo = nullptr) {
+                  const void* key = nullptr, ProgramMemo* memo = nullptr, const SyntheticUbos* syn = nullptr) {
     const Kernel& k = s.k;
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     for (uint32_t i = 0; i < k.numUboRanges; i++) {
@@ -321,6 +334,50 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
             for (uint32_t d = 0; d < r.sizeDwords; d++) {
                 const uint64_t at = uint64_t(r.startDword + d) * 4;
                 if (at + 4 <= k.constantDataSize) dst[d] = k.words[k.constantDataOffset / 4 + r.startDword + d];
+            }
+            continue;
+        }
+        if (syn != nullptr && syn->rtWords != nullptr && k.threadgroupBasesUbo != 0 && r.block == k.threadgroupBasesUbo - 1) {
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, name() + ": its runtime constants range runs past its constlen");
+            }
+            out->emplace_back();
+            PushedRange& p = out->back();
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            uint32_t* dst = nullptr;
+            if (r.sizeDwords <= 16) {
+                p.inlineCount = r.sizeDwords;
+                std::memset(p.inlineWords, 0, size_t(r.sizeDwords) * 4);
+                dst = p.inlineWords;
+            } else {
+                p.words.assign(r.sizeDwords, 0u);
+                dst = p.words.data();
+            }
+            for (uint32_t d = 0; d < r.sizeDwords; d++) {
+                if (r.startDword + d < syn->rtWordCount) dst[d] = syn->rtWords[r.startDword + d];
+            }
+            continue;
+        }
+        if (syn != nullptr && syn->vpullWords != nullptr && syn->vpullUbo != 0 && r.block == syn->vpullUbo - 1) {
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, name() + ": its vertex-pull metadata range runs past its constlen");
+            }
+            out->emplace_back();
+            PushedRange& p = out->back();
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            uint32_t* dst = nullptr;
+            if (r.sizeDwords <= 16) {
+                p.inlineCount = r.sizeDwords;
+                std::memset(p.inlineWords, 0, size_t(r.sizeDwords) * 4);
+                dst = p.inlineWords;
+            } else {
+                p.words.assign(r.sizeDwords, 0u);
+                dst = p.words.data();
+            }
+            for (uint32_t d = 0; d < r.sizeDwords; d++) {
+                if (r.startDword + d < syn->vpullWordCount) dst[d] = syn->vpullWords[r.startDword + d];
             }
             continue;
         }
@@ -522,8 +579,14 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         if (perInstance && l.stepRate == 0) {
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
         }
-        if ((!constant && l.stride == 0) || l.stride > 0xfff) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
+        // (GPU-55 G3.8) Resolve dynamic attribute stride (setVertexBuffer:offset:attributeStride:atIndex: / MTLBufferLayoutStrideDynamic)
+        const bool hasDynStride = ((draw.vertexStrideMask >> a.bufferIndex) & 1u) != 0 && draw.vertexStrides[a.bufferIndex] != kVertexStrideDynamic;
+        const uint32_t effStride = hasDynStride ? draw.vertexStrides[a.bufferIndex] : l.stride;
+        if (!constant && effStride == kVertexStrideDynamic) {
+            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " uses MTLBufferLayoutStrideDynamic and no attributeStride was set");
+        }
+        if ((!constant && effStride == 0) || effStride > 0xfff) {
+            return refuse(why, name + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(effStride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
         }
         if (a.bufferIndex >= b.buffers.size() || b.buffers[a.bufferIndex].buffer == nullptr) {
             return refuse(why, name + ": no buffer bound at index " + n(a.bufferIndex) + " (the vertex buffer of [[attribute(" + n(loc) + ")]])");
@@ -533,7 +596,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + ": offset " + n(x.offset) + " lies past its end");
         }
         const uint64_t bytes = x.buffer->length() - x.offset;
-        const uint32_t hwStride = constant ? 0 : l.stride;
+        const uint32_t hwStride = constant ? 0 : effStride;
         // the last element the draw fetches: for a constant attribute element 0 (VFD_FETCH_STRIDE 0); for a per-instance
         // attribute baseInstance + (instanceCount - 1) / stepRate (VFD_INSTANCE_START_OFFSET is added after the divisor,
         // as Vulkan's firstInstance is); for a per-vertex one the last vertex, which an indexed draw names only in its
@@ -944,9 +1007,12 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
 // below it may be one no ldc reads (QuartzCore's path_blit_vert_lph reads 1 and 2 and leaves 0 unbound), and an
 // unbound one there gets a descriptor of size 0, which the ldc's bound check turns into zeros, rather than whatever
 // the block held.
-bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::vector<uint32_t>* out, std::string* why) {
+bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::vector<uint32_t>* out, std::string* why,
+                    const SyntheticUbos* syn = nullptr, int32_t* rtPatchSlot = nullptr, int32_t* vpullPatchSlot = nullptr) {
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     out->clear();
+    if (rtPatchSlot != nullptr) *rtPatchSlot = -1;
+    if (vpullPatchSlot != nullptr) *vpullPatchSlot = -1;
     for (uint32_t u = 0; u < s.k.numUbos; u++) {
         if (s.k.constantDataUbo != 0 && u == s.k.constantDataUbo - 1) {
             // the constant data, where the program's words were uploaded (they carry it at constantDataOffset)
@@ -954,6 +1020,18 @@ bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::ve
             uboDescriptor(program + s.k.constantDataOffset, (s.k.constantDataSize + 15) / 16, d);
             out->push_back(d[0]);
             out->push_back(d[1]);
+            continue;
+        }
+        if (syn != nullptr && syn->rtWords != nullptr && s.k.threadgroupBasesUbo != 0 && u == s.k.threadgroupBasesUbo - 1) {
+            if (rtPatchSlot != nullptr) *rtPatchSlot = int32_t(u);
+            out->push_back(0);
+            out->push_back(0);
+            continue;
+        }
+        if (syn != nullptr && syn->vpullWords != nullptr && syn->vpullUbo != 0 && u == syn->vpullUbo - 1) {
+            if (vpullPatchSlot != nullptr) *vpullPatchSlot = int32_t(u);
+            out->push_back(0);
+            out->push_back(0);
             continue;
         }
         const uint32_t bufIdx = (s.k.uboMapped && u < kMaxHwUbos) ? s.k.uboMap[u] : u;
@@ -1835,13 +1913,67 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!checkStage(vs, why, pass.rotation) || !checkStage(fs, why, pass.rotation)) {
         return false;
     }
+    // (GPU-55 G3.8 / G3.10) Prepare synthetic VS UBOs for multiview amplification runtime constants and >4095 vertex pulling.
+    uint32_t rtConstWords[32] = {};
+    rtConstWords[24] = draw.amplificationId;
+    rtConstWords[25] = draw.amplificationCount != 0 ? draw.amplificationCount : 1u;
+    rtConstWords[26] = draw.ampViewportOffset;
+    rtConstWords[27] = draw.ampLayerOffset;
+
+    uint32_t vpullMetaWords[4 * 20] = {};
+    Bindings vsPullBindings;
+    const Bindings* vsEffBindings = &vsBindings;
+    SyntheticUbos vsSyn{};
+    if (vs.k.threadgroupBasesUbo != 0) {
+        vsSyn.rtWords = rtConstWords;
+        vsSyn.rtWordCount = 32;
+    }
+    if (program.vertexPull.pullMask != 0 && program.vertexPull.numPulledBuffers != 0) {
+        const auto& vp = program.vertexPull;
+        if (vp.numPulledBuffers > 20) {
+            return refuse(why, std::string(stageName(vs)) + ": more than 20 pulled vertex buffers");
+        }
+        vsPullBindings = vsBindings;
+        for (uint32_t k = 0; k < vp.numPulledBuffers; k++) {
+            const uint32_t bIdx = vp.bufIndex[k];
+            const uint32_t sSlot = vp.ssboSlot[k];
+            const VertexLayout& l = program.vertexDescriptor.layouts[bIdx];
+            const bool constant = l.step == VertexStep::kConstant;
+            const bool hasDyn = ((draw.vertexStrideMask >> bIdx) & 1u) != 0 && draw.vertexStrides[bIdx] != kVertexStrideDynamic;
+            const uint32_t effStride = hasDyn ? draw.vertexStrides[bIdx] : l.stride;
+            if (!constant && effStride == kVertexStrideDynamic) {
+                return refuse(why, std::string(stageName(vs)) + ": pulled vertex buffer " + n(bIdx) + " uses MTLBufferLayoutStrideDynamic and no attributeStride was set");
+            }
+            if (!constant && effStride == 0) {
+                return refuse(why, std::string(stageName(vs)) + ": pulled vertex buffer " + n(bIdx) + " has stride 0");
+            }
+            if (bIdx >= vsBindings.buffers.size() || vsBindings.buffers[bIdx].buffer == nullptr) {
+                return refuse(why, std::string(stageName(vs)) + ": no buffer bound at index " + n(bIdx) + " (pulled vertex buffer)");
+            }
+            const Binding& xb = vsBindings.buffers[bIdx];
+            if (xb.offset > xb.buffer->length()) {
+                return refuse(why, std::string(stageName(vs)) + ": pulled vertex buffer " + n(bIdx) + " offset past end");
+            }
+            vpullMetaWords[4 * k + 0] = constant ? 0u : effStride;
+            vpullMetaWords[4 * k + 1] = draw.baseInstance;
+            vpullMetaWords[4 * k + 2] = l.stepRate != 0 ? l.stepRate : 1u;
+            vpullMetaWords[4 * k + 3] = 0u;
+            if (vsPullBindings.buffers.size() <= sSlot) vsPullBindings.buffers.resize(sSlot + 1);
+            vsPullBindings.buffers[sSlot] = xb;
+        }
+        vsEffBindings = &vsPullBindings;
+        vsSyn.vpullUbo = vp.metaUbo;
+        vsSyn.vpullWords = vpullMetaWords;
+        vsSyn.vpullWordCount = 4 * vp.numPulledBuffers;
+    }
+
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
     // (ws-hm-int13) the four per-draw vectors below reused, this thread's (were four new ones a draw)
     static thread_local std::vector<PushedRange> tlsVsRanges, tlsFsRanges;
     std::vector<PushedRange>& vsRanges = tlsVsRanges;
     std::vector<PushedRange>& fsRanges = tlsFsRanges;
     vsRanges.clear(), fsRanges.clear();
-    if (!pushedRanges(vs, vsBindings, &vsRanges, why, program.cbReadEnd[0], &program, memo) || !pushedRanges(fs, fsBindings, &fsRanges, why, program.cbReadEnd[1], &program, memo)) {
+    if (!pushedRanges(vs, vsBindings, &vsRanges, why, program.cbReadEnd[0], &program, memo, &vsSyn) || !pushedRanges(fs, fsBindings, &fsRanges, why, program.cbReadEnd[1], &program, memo)) {
         return false;
     }
     {
@@ -1965,11 +2097,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     std::vector<uint32_t>& vsUbos = tlsVsUbos;
     std::vector<uint32_t>& fsUbos = tlsFsUbos;
     vsUbos.clear(), fsUbos.clear();
-    if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
+    int32_t rtUboPatchSlot = -1, vpullUboPatchSlot = -1;
+    if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why, &vsSyn, &rtUboPatchSlot, &vpullUboPatchSlot) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
         return false;
     }
     GfxIbos ibos;
-    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, &ibos, why)) {
+    if (!gfxIbos(vs, *vsEffBindings, fs, fsBindings, program.fsIboBase, &ibos, why)) {
         return false;
     }
     for (int i = 0; i < 4; i++) {
@@ -2183,6 +2316,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (fs.fbRead) need(kTableFbReadFlushAt, kTableFbReadFlushAt + 4);
         if (draw.visibilityMode != 0) need(0, 256);
         if (ibos.holeMask != 0) need(kTableHoleAt, kTableHoleAt + 64);
+        if (rtUboPatchSlot >= 0) need(kTableRtConstsAt, kTableRtConstsAt + 128);
+        if (vpullUboPatchSlot >= 0) need(kTableVpullMetaAt, kTableVpullMetaAt + vsSyn.vpullWordCount * 4);
         need(kGfxIboAt, kGfxIboAt + 64 * ibos.count);
         const bool fsLoads = o.fsTextures && fsTex.numTex != 0 && !skipFsTex;
         const bool vsLoads = o.vsTextures && vsTex.numTex != 0;
@@ -2219,11 +2354,39 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if (fsLoads) memcpy(tableCpu + kFsTexSampAt, fsTex.sampWords, 16ull * fsTex.numSamp);
             if (vsLoads) memcpy(tableCpu + kVsTexConstAt, vsTex.texWords, 64ull * vsTex.numTex);
             if (vsLoads) memcpy(tableCpu + kVsTexSampAt, vsTex.sampWords, 16ull * vsTex.numSamp);
+            if (rtUboPatchSlot >= 0) {
+                memcpy(tableCpu + kTableRtConstsAt, rtConstWords, sizeof(rtConstWords));
+                uint32_t d[2];
+                uboDescriptor(table + kTableRtConstsAt, sizeof(rtConstWords) / 16, d);
+                vsUbos[2 * rtUboPatchSlot] = d[0];
+                vsUbos[2 * rtUboPatchSlot + 1] = d[1];
+            }
+            if (vpullUboPatchSlot >= 0) {
+                memcpy(tableCpu + kTableVpullMetaAt, vpullMetaWords, size_t(vsSyn.vpullWordCount) * 4);
+                uint32_t d[2];
+                uboDescriptor(table + kTableVpullMetaAt, (vsSyn.vpullWordCount + 3) / 4, d);
+                vsUbos[2 * vpullUboPatchSlot] = d[0];
+                vsUbos[2 * vpullUboPatchSlot + 1] = d[1];
+            }
         }
     } else {
         memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
         if (draw.visibilityMode != 0) memset(tableCpu + kTableVisibilityAt, 0, 32);
         if (ibos.holeMask != 0) memset(tableCpu + kTableHoleAt, 0, 64);
+        if (rtUboPatchSlot >= 0) {
+            memcpy(tableCpu + kTableRtConstsAt, rtConstWords, sizeof(rtConstWords));
+            uint32_t d[2];
+            uboDescriptor(table + kTableRtConstsAt, sizeof(rtConstWords) / 16, d);
+            vsUbos[2 * rtUboPatchSlot] = d[0];
+            vsUbos[2 * rtUboPatchSlot + 1] = d[1];
+        }
+        if (vpullUboPatchSlot >= 0) {
+            memcpy(tableCpu + kTableVpullMetaAt, vpullMetaWords, size_t(vsSyn.vpullWordCount) * 4);
+            uint32_t d[2];
+            uboDescriptor(table + kTableVpullMetaAt, (vsSyn.vpullWordCount + 3) / 4, d);
+            vsUbos[2 * vpullUboPatchSlot] = d[0];
+            vsUbos[2 * vpullUboPatchSlot + 1] = d[1];
+        }
         memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
         for (uint32_t slot = 0; slot < ibos.count; slot++) {
             if ((ibos.holeMask >> slot) & 1ull) {
@@ -2354,8 +2517,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const Texture& d = *pass.depth;
         // (a depth array's layer: that many tiled planes on, sliceBytes apart)
         const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
-        // (redfin hm-int4) Depth16Unorm: DEPTH6_16 (2 bytes a pixel); the rest DEPTH6_32
-        const a6xx_depth_format depthFmt = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
+        // (redfin hm-int4 / GPU-55 G3.10) Depth16Unorm: DEPTH6_16; Depth24UnormStencil8: DEPTH6_24_8; rest: DEPTH6_32
+        const a6xx_depth_format depthFmt = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16
+                                         : d.format() == PixelFormat::kDepth24UnormStencil8 ? DEPTH6_24_8
+                                         : DEPTH6_32;
         regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
              {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFmt), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
               A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(pass.layers() > 1 ? d.sliceBytes() : d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32),
@@ -3035,6 +3200,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (GPU-44) wireframe (tu6_polygon_mode), depth clamp (tu6_emit_rast: no near and far clip, the clamp to the
         // viewport's range that GRAS_CL_Z_CLAMP and RB_Z_CLAMP hold already), a wider line, no rasterization
         const uint32_t halfWidth = !(draw.lineWidth > 0) || draw.lineWidth == 1 ? 2u : std::clamp(uint32_t(std::lround(std::min(draw.lineWidth, 127.0f) * 2)), 1u, 255u);
+        // (GPU-55 G3.11) -setPointSize: SPI fallback when VS omits [[point_size]] (12.4 fixed-point sixteenths)
+        const uint32_t pointSize16 = !(draw.pointSize > 0) || draw.pointSize == 1.0f ? 16u : std::clamp(uint32_t(std::lround(std::min(draw.pointSize, 4092.0f) * 16.0f)), 1u, 0xffc0u);
         const a6xx_polygon_mode poly = draw.fillMode == 1 ? POLYMODE6_LINES : POLYMODE6_TRIANGLES;
         const uint32_t rk[GroupKeys::kRastWords] = {
             grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0, halfWidth, RECTANGULAR, bias),
@@ -3046,7 +3213,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
                 : grasScCntlSysmem(),
             draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u,
-            grasClCntl(true, true, draw.depthClamp, draw.depthClamp, draw.depthClamp), uint32_t(poly) | (program.rasterDiscard ? 4u : 0u)};
+            grasClCntl(true, true, draw.depthClamp, draw.depthClamp, draw.depthClamp), uint32_t(poly) | (program.rasterDiscard ? 4u : 0u),
+            pointSize16};
         if (!groupSame(GroupKeys::kRast, groups != nullptr ? groups->rast : nullptr, rk, GroupKeys::kRastWords)) {
         reg(stream, REG_A6XX_GRAS_CL_CNTL, rk[6]);
         reg(stream, REG_A6XX_GRAS_SU_CNTL, rk[0]);
@@ -3054,7 +3222,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(poly));
         reg(stream, REG_A6XX_PC_RASTER_CNTL, program.rasterDiscard ? A6XX_PC_RASTER_CNTL_DISCARD : 0u);
         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, program.rasterDiscard ? A6XX_VPC_UNKNOWN_9107_RASTER_DISCARD : 0u);
-        regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
+        regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(pointSize16)});
         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {rk[1], rk[2], rk[3]});
         reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
         reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
@@ -4155,11 +4323,14 @@ void reloadFetchEnv() {
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
     const FormatInfo &sf = src.info(), &df = dst.info();
-    // (GPU-44) depth into depth of the same format, the engine told both are TILE6_3 (resolve_sysmem and the 2D copies of
-    // turnip do so): a resolve of the samples (sample 0, Metal's default depth resolve filter) or part of a level. The
-    // depth plane alone: a rectangle of the stencil plane is not copied, so a copy that is no resolve is refused with one
+    // (GPU-44 / GPU-55 G3.10) depth into depth of the same format (TILE6_3 -> TILE6_3), OR depth/stencil plane to/from
+    // linear buffer rows of matching hardware format (TILE6_3 <-> TILE6_LINEAR, e.g. Depth32Float <-> R32Float,
+    // Stencil8/X32_Stencil8 <-> R8Uint, Depth16Unorm <-> R16Unorm, Depth24Unorm_Stencil8 <-> RGBA8Uint) for
+    // MTLBlitOptionDepthFromDepthStencil / MTLBlitOptionStencilFromDepthStencil.
     const bool tiledDepth = sf.depth && df.depth && src.format() == dst.format() && !linear && o.rotate2d == 0 && (src.samples() != 1 || !sf.stencil);
-    if ((sf.depth || df.depth) && !tiledDepth) {
+    const bool depthLinearCopy = (sf.depth != df.depth) && sf.fmt6 == df.fmt6 && !linear && o.rotate2d == 0 && src.samples() == 1 && dst.samples() == 1;
+    const bool depthBlit = tiledDepth || depthLinearCopy;
+    if ((sf.depth || df.depth) && !depthBlit) {
         return refuse(why, std::string("a copy of a ") + (sf.depth ? sf.name : df.name) + " texture: into its own format, unscaled, and with a stencil plane " +
                                "a whole level or a resolve is what is served");
     }
@@ -4208,7 +4379,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     if (src.samples() != 1 && (scaled || linear)) {
         return refuse(why, "a resolve that scales or filters: a multisample source is resolved pixel for pixel");
     }
-    if (tiledDepth && scaled) {
+    if (depthBlit && scaled) {
         return refuse(why, std::string("a scaled copy of a ") + sf.name + " texture");
     }
     if (linear && scaled && sf.element != kElemFloat) {
@@ -4251,7 +4422,13 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     case FMT6_10_10_10_2_UINT: ifmt = R2D_INT16; break;
     case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: ifmt = R2D_INT32; break;
     case FMT6_8_UINT:
-        if (tiledDepth) {   // (GPU-44) a stencil plane, sample 0 of a multisample one
+        if (depthBlit) {   // (GPU-44 / GPU-55 G3.10) a stencil plane (TILE6_3 <-> TILE6_3 or TILE6_LINEAR)
+            ifmt = R2D_INT8;
+            break;
+        }
+        [[fallthrough]];
+    case FMT6_8_8_8_8_UINT:
+        if (depthBlit) {   // (GPU-55 G3.10) Depth24Unorm_Stencil8 packed 32-bit plane
             ifmt = R2D_INT8;
             break;
         }
@@ -4288,8 +4465,8 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     const uint64_t from = src.levelAddress(srcLevel) + uint64_t(s.slice) * src.sliceBytes(srcLevel), to = dst.levelAddress(dstLevel) + uint64_t(d.slice) * dst.sliceBytes(dstLevel);
     const a3xx_msaa_samples srcSamples = src.samples() == 4 ? MSAA_FOUR : src.samples() == 2 ? MSAA_TWO : MSAA_ONE;
     const uint32_t srcInfo = sp2dSrcInfo(srcFmt, srcSwap, srgb, linear && scaled) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES(srcSamples) |
-                             (srcSamples != MSAA_ONE && sf.element == kElemFloat && !tiledDepth ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u) |
-                             (tiledDepth ? uint32_t(TILE6_3) << A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT : 0u);
+                             (srcSamples != MSAA_ONE && sf.element == kElemFloat && !depthBlit ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u) |
+                             (sf.depth ? uint32_t(TILE6_3) << A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT : 0u);
     if (src.compressed()) {
         // (redfin hmv2) from a UBWC layout (r2d_src over a UBWC view; fdl6_view_init's TPL1_A2D_SRC_TEXTURE_INFO): TILE6_3,
         // FLAGS (bit 12), and the flag buffer's address and pitch (tu_cs_image_flag_ref)
@@ -4309,7 +4486,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
                                                 A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {uint32_t(dst.flagAddress()), uint32_t(dst.flagAddress() >> 32), A6XX_RB_2D_DST_FLAGS_PITCH(dst.flagPitch())});
     } else {
-        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(dstFmt, tiledDepth ? TILE6_3 : TILE6_LINEAR, dstSwap, srgb), uint32_t(to), uint32_t(to >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
+        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(dstFmt, df.depth ? TILE6_3 : TILE6_LINEAR, dstSwap, srgb), uint32_t(to), uint32_t(to >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     }
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
@@ -4354,6 +4531,27 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
     event(stream, PC_CCU_INVALIDATE_COLOR);
     stream.waitForIdle();
     passTail(stream, table, o, false);
+}
+
+// (GPU-55 G3.5) Emit 64-bit CP_REG_TO_MEM of A620 19.2 MHz ALWAYS_ON counter (0x0980) to `gpuAddr`,
+// preceded by CP_WAIT_FOR_IDLE when `barrier` is true.
+void encodeTimestampSample(pm4::Stream& s, uint64_t gpuAddr, bool barrier) {
+    constexpr uint32_t kAlwaysOnCounter = 0x0980u;
+    if (barrier) s.waitForIdle();
+    const uint32_t w[3] = {
+        CP_REG_TO_MEM_0_REG(kAlwaysOnCounter) | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B,
+        uint32_t(gpuAddr),
+        uint32_t(gpuAddr >> 32),
+    };
+    s.packet(CP_REG_TO_MEM, w, 3);
+}
+
+// Convert raw 19.2 MHz A620 ALWAYS_ON ticks to nanoseconds (ticks * 1e9 / 19.2e6 = ticks * 625 / 12).
+// Unsampled slots (0 or UINT64_MAX) resolve to UINT64_MAX (MTLCounterErrorValue).
+uint64_t resolveTimestampTicks(uint64_t rawTicks) {
+    if (rawTicks == 0 || rawTicks == UINT64_MAX) return UINT64_MAX;
+    const __uint128_t ns = (__uint128_t(rawTicks) * 625u) / 12u;
+    return ns >= UINT64_MAX ? UINT64_MAX - 1u : uint64_t(ns);
 }
 
 void setNotice(void (*fn)(const char*)) {

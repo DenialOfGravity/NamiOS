@@ -628,7 +628,7 @@ nami_startup_run(void)
 #ifdef KERNEL
 	if (__atomic_load_n(&g_deferred_pending, __ATOMIC_ACQUIRE) != 0u && g_diag_tc != NULL) {
 		uint64_t dl = 0;
-		clock_interval_to_deadline(NAMI_STARTUP_DIAG_DELAY_MS, kMillisecondScale, &dl);
+		clock_interval_to_deadline(NAMI_STARTUP_DIAG_DELAY_MS, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(g_diag_tc, dl);
 	}
 	nami_iface_log_summary();

@@ -33,6 +33,7 @@ phone yet.
 | [`barbet`](../devices/barbet/) | Pixel 5a | SM7250 / Adreno 620 | v3 | 1080×2400, 60 Hz | 14 | Experimental, never booted |
 | [`sunfish`](../devices/sunfish/) | Pixel 4a | SM7150 / Adreno 618 | v2 | 1080×2340, 60 Hz | 14 | Experimental, never booted |
 | [`flame`](../devices/flame/) | Pixel 4 | SM8150 / Adreno 640 | v2 | 1080×2280, 90 Hz | 10 | Experimental, never booted |
+| [`cheetah`](../devices/cheetah/) | Pixel 7 Pro | GS201 / Mali-G710 MC10 | v4 | 1440×3120, 120 Hz | 2 | Experimental, never booted |
 
 If your phone has a pack, do step 1 and go on with step 3.
 

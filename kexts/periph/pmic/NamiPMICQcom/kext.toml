@@ -2,15 +2,15 @@
 
 [kext]
 name = "NamiPMICQcom"
-version = "2.0.2"
+version = "2.0.3"
 kpi_abi_version = 2
-class = "build-bound"
+class = "portable"
 category = "periph/pmic"
 status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-depends = ["QcomSoC"]
+depends = []
 provides = [
   "nami_charger_ops",
   "nami_fuelgauge_ops",

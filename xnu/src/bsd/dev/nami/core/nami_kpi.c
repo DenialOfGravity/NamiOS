@@ -12,6 +12,8 @@
 #include <sys/sysctl.h>
 #include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
 #include <kern/task.h>
 #include <net/dlil.h>
 #include <net/kpi_protocol.h>
@@ -103,6 +105,280 @@ struct processor *
 nami_kpi_thread_bind(struct processor *processor)
 {
 	return thread_bind(processor);
+}
+
+/*
+ * nami_kpi_thread_bind_cpu: portable CPU affinity wrapper (SYS-69).
+ * cpu_to_processor() is in Private.exports and unavailable to portable kexts; pass
+ * cpu >= 0 to bind to a logical CPU or cpu < 0 to unbind.
+ */
+kern_return_t
+nami_kpi_thread_bind_cpu(int cpu)
+{
+	if (cpu < 0) {
+		(void)thread_bind(PROCESSOR_NULL);
+		return KERN_SUCCESS;
+	}
+	if (cpu > ml_get_max_cpu_number()) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	processor_t proc = cpu_to_processor(cpu);
+	if (proc == PROCESSOR_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	(void)thread_bind(proc);
+	return KERN_SUCCESS;
+}
+
+/*
+ * nami_kpi_cpu_xcall: portable synchronous cross-CPU broadcast call (SYS-69).
+ * cpu_broadcast_xcall() is in Private.arm64.exports; portable kexts call this wrapper.
+ */
+unsigned int
+nami_kpi_cpu_xcall(bool include_self, nami_xcall_fn_t fn, void *arg)
+{
+	if (fn == NULL) {
+		return 0;
+	}
+	return cpu_broadcast_xcall_simple(include_self ? TRUE : FALSE, fn, arg);
+}
+
+/*
+ * nami_kpi_kmem_alloc / nami_kpi_kmem_free / nami_kpi_alloc_contig: portable wired VM
+ * and physically contiguous DMA page allocation (SYS-69).
+ * Replaces Unsupported.exports kmem_alloc_external()/kmem_free_external() + kernel_map
+ * and BSD_KERNEL_PRIVATE nami_kpi_kmem_alloc_contig().
+ */
+kern_return_t
+nami_kpi_kmem_alloc(vm_offset_t *addrp, vm_size_t size, uint32_t flags)
+{
+	if (addrp == NULL || size == 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	kma_flags_t kma = KMA_NONE;
+	if ((flags & NAMI_KMEM_ZERO) != 0) {
+		kma |= KMA_ZERO;
+	}
+	if ((flags & NAMI_KMEM_DATA) != 0) {
+		kma |= KMA_DATA;
+	}
+	if ((flags & NAMI_KMEM_NOPAGEWAIT) != 0) {
+		kma |= KMA_NOPAGEWAIT;
+	}
+	return kmem_alloc(kernel_map, addrp, size, kma, VM_KERN_MEMORY_IOKIT);
+}
+
+void
+nami_kpi_kmem_free(vm_offset_t addr, vm_size_t size)
+{
+	if (addr == 0 || size == 0) {
+		return;
+	}
+	kmem_free(kernel_map, trunc_page(addr), size);
+}
+
+kern_return_t
+nami_kpi_alloc_contig(vm_offset_t *addrp, vm_size_t size,
+    vm_offset_t align_mask, uint64_t max_phys_addr, uint32_t flags)
+{
+	if (addrp == NULL || size == 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	vm_offset_t va_mask = align_mask > PAGE_MASK ? align_mask : PAGE_MASK;
+	ppnum_t pnum_mask = align_mask > PAGE_MASK ? (ppnum_t)(align_mask >> PAGE_SHIFT) : 0;
+	ppnum_t max_pnum = 0;
+	if (max_phys_addr != 0) {
+		max_pnum = (ppnum_t)(max_phys_addr >> PAGE_SHIFT);
+	} else if ((flags & NAMI_CONTIG_32BIT) != 0) {
+		max_pnum = (ppnum_t)(0x100000000ULL >> PAGE_SHIFT);
+	}
+	kma_flags_t kma = KMA_NONE;
+	if ((flags & NAMI_CONTIG_ZERO) != 0) {
+		kma |= KMA_ZERO;
+	}
+	if ((flags & NAMI_CONTIG_DATA) != 0) {
+		kma |= KMA_DATA;
+	}
+	if ((flags & NAMI_CONTIG_NOPAGEWAIT) != 0) {
+		kma |= KMA_NOPAGEWAIT;
+	}
+	return kmem_alloc_contig(kernel_map, addrp, size, va_mask, max_pnum, pnum_mask,
+	    kma, VM_KERN_MEMORY_IOKIT);
+}
+
+/*
+ * nami_kpi_alloc / nami_kpi_alloc_nowait / nami_kpi_free: portable C heap allocator
+ * backed by KHEAP_DEFAULT so portable kexts never pull private kalloc_type / kalloc_data
+ * / IOMalloc_internal FROM_MACROS symbols (SYS-69).
+ */
+void *
+nami_kpi_alloc(size_t size)
+{
+	if (size == 0) {
+		return NULL;
+	}
+	return kheap_alloc(KHEAP_DEFAULT, size, Z_WAITOK | Z_ZERO);
+}
+
+void *
+nami_kpi_alloc_nowait(size_t size)
+{
+	if (size == 0) {
+		return NULL;
+	}
+	return kheap_alloc(KHEAP_DEFAULT, size, Z_NOWAIT | Z_ZERO);
+}
+
+void
+nami_kpi_free(void *ptr, size_t size)
+{
+	if (ptr == NULL || size == 0) {
+		return;
+	}
+	kheap_free(KHEAP_DEFAULT, ptr, size);
+}
+
+/*
+ * Portable mutex, rwlock, and spinlock wrappers backed by a core lock group so
+ * portable kexts never expand LCK_GRP_DECLARE / LCK_*_DECLARE FROM_MACROS (SYS-69).
+ */
+static LCK_GRP_DECLARE(g_nami_kpi_lck_grp, "nami_kpi");
+
+nami_kpi_mtx_t
+nami_kpi_mtx_alloc(const char *name)
+{
+	(void)name;
+	return (nami_kpi_mtx_t)lck_mtx_alloc_init(&g_nami_kpi_lck_grp, LCK_ATTR_NULL);
+}
+
+void
+nami_kpi_mtx_free(nami_kpi_mtx_t mtx)
+{
+	if (mtx != NULL) {
+		lck_mtx_free((lck_mtx_t *)mtx, &g_nami_kpi_lck_grp);
+	}
+}
+
+void
+nami_kpi_mtx_lock(nami_kpi_mtx_t mtx)
+{
+	if (mtx != NULL) {
+		lck_mtx_lock((lck_mtx_t *)mtx);
+	}
+}
+
+bool
+nami_kpi_mtx_trylock(nami_kpi_mtx_t mtx)
+{
+	if (mtx == NULL) {
+		return false;
+	}
+	return lck_mtx_try_lock((lck_mtx_t *)mtx) != FALSE;
+}
+
+void
+nami_kpi_mtx_unlock(nami_kpi_mtx_t mtx)
+{
+	if (mtx != NULL) {
+		lck_mtx_unlock((lck_mtx_t *)mtx);
+	}
+}
+
+nami_kpi_rw_t
+nami_kpi_rw_alloc(const char *name)
+{
+	(void)name;
+	return (nami_kpi_rw_t)lck_rw_alloc_init(&g_nami_kpi_lck_grp, LCK_ATTR_NULL);
+}
+
+void
+nami_kpi_rw_free(nami_kpi_rw_t rw)
+{
+	if (rw != NULL) {
+		lck_rw_free((lck_rw_t *)rw, &g_nami_kpi_lck_grp);
+	}
+}
+
+void
+nami_kpi_rw_lock_shared(nami_kpi_rw_t rw)
+{
+	if (rw != NULL) {
+		lck_rw_lock_shared((lck_rw_t *)rw);
+	}
+}
+
+void
+nami_kpi_rw_lock_exclusive(nami_kpi_rw_t rw)
+{
+	if (rw != NULL) {
+		lck_rw_lock_exclusive((lck_rw_t *)rw);
+	}
+}
+
+void
+nami_kpi_rw_unlock_shared(nami_kpi_rw_t rw)
+{
+	if (rw != NULL) {
+		lck_rw_unlock_shared((lck_rw_t *)rw);
+	}
+}
+
+void
+nami_kpi_rw_unlock_exclusive(nami_kpi_rw_t rw)
+{
+	if (rw != NULL) {
+		lck_rw_unlock_exclusive((lck_rw_t *)rw);
+	}
+}
+
+nami_kpi_spin_t
+nami_kpi_spin_alloc(const char *name)
+{
+	(void)name;
+	return (nami_kpi_spin_t)lck_spin_alloc_init(&g_nami_kpi_lck_grp, LCK_ATTR_NULL);
+}
+
+void
+nami_kpi_spin_free(nami_kpi_spin_t spin)
+{
+	if (spin != NULL) {
+		lck_spin_free((lck_spin_t *)spin, &g_nami_kpi_lck_grp);
+	}
+}
+
+void
+nami_kpi_spin_lock(nami_kpi_spin_t spin)
+{
+	if (spin != NULL) {
+		lck_spin_lock((lck_spin_t *)spin);
+	}
+}
+
+bool
+nami_kpi_spin_trylock(nami_kpi_spin_t spin)
+{
+	if (spin == NULL) {
+		return false;
+	}
+	return lck_spin_try_lock((lck_spin_t *)spin) != FALSE;
+}
+
+void
+nami_kpi_spin_unlock(nami_kpi_spin_t spin)
+{
+	if (spin != NULL) {
+		lck_spin_unlock((lck_spin_t *)spin);
+	}
+}
+
+/*
+ * vfs_context_kernel: in Private.exports (not BSDKernel.exports), while vnode_open /
+ * vn_rdwr / vnode_getattr / vnode_setattr are public; portable firmware loaders call this.
+ */
+vfs_context_t
+nami_kpi_vfs_context_kernel(void)
+{
+	return vfs_context_kernel();
 }
 
 /*
@@ -483,6 +759,25 @@ nami_kpi_sleep_ms(uint32_t ms)
 	}
 }
 
+/*
+ * Background timer-coalesced sleep: assert_wait_deadline_with_leeway() is in
+ * Private.exports, so portable polling threads use this wrapper (SYS-69).
+ */
+void
+nami_kpi_sleep_leeway_ms(uint32_t ms, uint32_t leeway_ms)
+{
+	static int sleep_leeway_chan;
+	if (ms == 0) {
+		return;
+	}
+	uint64_t deadline = 0, leeway = 0;
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+	nanoseconds_to_absolutetime((uint64_t)leeway_ms * NSEC_PER_MSEC, &leeway);
+	(void)assert_wait_deadline_with_leeway(&sleep_leeway_chan, THREAD_UNINT,
+	    TIMEOUT_URGENCY_SYS_BACKGROUND, deadline, leeway);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
 void
 nami_kpi_delay_us(uint32_t us)
 {
@@ -507,6 +802,153 @@ nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
     size_t valueSize, int trunc, int *changed)
 {
 	return sysctl_io_string(req, pValue, valueSize, trunc, changed);
+}
+
+/*
+ * Dynamic portable sysctl registration under `nami.<subsys>.<name>` (SYS-69).
+ * Allocates struct sysctl_oid inside core/ so portable kexts never pull
+ * _sysctl_register_oid_early (FROM_MACROS) or embed XNU struct sysctl_oid layout.
+ */
+static struct sysctl_oid_list *
+nami_kpi_sysctl_parent(const char *subsys)
+{
+	if (subsys == NULL) {
+		return NULL;
+	}
+	if (strcmp(subsys, "board") == 0)   return &sysctl__nami_board_children;
+	if (strcmp(subsys, "gpu") == 0)     return &sysctl__nami_gpu_children;
+	if (strcmp(subsys, "display") == 0) return &sysctl__nami_display_children;
+	if (strcmp(subsys, "power") == 0)   return &sysctl__nami_power_children;
+	if (strcmp(subsys, "sched") == 0)   return &sysctl__nami_sched_children;
+	if (strcmp(subsys, "ufs") == 0)     return &sysctl__nami_ufs_children;
+	if (strcmp(subsys, "usb") == 0)     return &sysctl__nami_usb_children;
+	if (strcmp(subsys, "net") == 0)     return &sysctl__nami_net_children;
+	if (strcmp(subsys, "audio") == 0)   return &sysctl__nami_audio_children;
+	if (strcmp(subsys, "cam") == 0)     return &sysctl__nami_cam_children;
+	if (strcmp(subsys, "input") == 0)   return &sysctl__nami_input_children;
+	if (strcmp(subsys, "sec") == 0)     return &sysctl__nami_sec_children;
+	if (strcmp(subsys, "debug") == 0)   return &sysctl__nami_debug_children;
+	if (strcmp(subsys, "nami") == 0)    return &sysctl__nami_children;
+	return NULL;
+}
+
+static unsigned int
+nami_kpi_sysctl_flags_to_ctl(uint32_t flags)
+{
+	unsigned int ctl = CTLFLAG_LOCKED | CTLFLAG_OID2;
+	if ((flags & NAMI_SYSCTL_RW) != 0) {
+		ctl |= CTLFLAG_RW;
+	} else {
+		ctl |= CTLFLAG_RD;
+	}
+	if ((flags & NAMI_SYSCTL_ANYBODY) != 0) {
+		ctl |= CTLFLAG_ANYBODY;
+	}
+	if ((flags & NAMI_SYSCTL_MASKED) != 0) {
+		ctl |= CTLFLAG_MASKED;
+	}
+	return ctl;
+}
+
+static nami_sysctl_oid_t
+nami_kpi_sysctl_add_common(const char *subsys, const char *name,
+    unsigned int ctltype, uint32_t flags, void *arg1, int arg2,
+    nami_sysctl_handler_t handler, const char *fmt, const char *descr)
+{
+	struct sysctl_oid_list *parent = nami_kpi_sysctl_parent(subsys);
+	if (parent == NULL || name == NULL || name[0] == '\0' || handler == NULL || fmt == NULL) {
+		return NULL;
+	}
+	struct sysctl_oid *oid = kalloc_type(struct sysctl_oid, Z_WAITOK | Z_ZERO);
+	if (oid == NULL) {
+		return NULL;
+	}
+	oid->oid_parent = parent;
+	oid->oid_number = OID_AUTO;
+	oid->oid_kind = (int)(ctltype | nami_kpi_sysctl_flags_to_ctl(flags));
+	oid->oid_arg1 = arg1;
+	oid->oid_arg2 = arg2;
+	oid->oid_name = name;
+	oid->oid_handler = handler;
+	oid->oid_fmt = fmt;
+	oid->oid_descr = descr != NULL ? descr : "";
+	oid->oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(oid);
+	return oid;
+}
+
+nami_sysctl_oid_t
+nami_kpi_sysctl_add_int(const char *subsys, const char *name,
+    uint32_t flags, int *ptr, const char *descr)
+{
+	if (ptr == NULL) {
+		return NULL;
+	}
+	return nami_kpi_sysctl_add_common(subsys, name, CTLTYPE_INT, flags,
+	    ptr, 0, sysctl_handle_int, "I", descr);
+}
+
+nami_sysctl_oid_t
+nami_kpi_sysctl_add_uint(const char *subsys, const char *name,
+    uint32_t flags, unsigned int *ptr, const char *descr)
+{
+	if (ptr == NULL) {
+		return NULL;
+	}
+	return nami_kpi_sysctl_add_common(subsys, name, CTLTYPE_INT, flags,
+	    ptr, 0, sysctl_handle_int, "IU", descr);
+}
+
+nami_sysctl_oid_t
+nami_kpi_sysctl_add_quad(const char *subsys, const char *name,
+    uint32_t flags, int64_t *ptr, const char *descr)
+{
+	if (ptr == NULL) {
+		return NULL;
+	}
+	return nami_kpi_sysctl_add_common(subsys, name, CTLTYPE_QUAD, flags,
+	    ptr, 0, sysctl_handle_quad, "Q", descr);
+}
+
+nami_sysctl_oid_t
+nami_kpi_sysctl_add_string(const char *subsys, const char *name,
+    uint32_t flags, char *buf, size_t len, const char *descr)
+{
+	if (buf == NULL) {
+		return NULL;
+	}
+	return nami_kpi_sysctl_add_common(subsys, name, CTLTYPE_STRING, flags,
+	    buf, (int)len, sysctl_handle_string, "A", descr);
+}
+
+nami_sysctl_oid_t
+nami_kpi_sysctl_add_proc(const char *subsys, const char *name,
+    uint32_t flags, const char *fmt, void *arg1, int arg2,
+    nami_sysctl_handler_t handler, const char *descr)
+{
+	if (fmt == NULL || fmt[0] == '\0') {
+		return NULL;
+	}
+	unsigned int ctltype = CTLTYPE_OPAQUE;
+	if (fmt[0] == 'I') {
+		ctltype = CTLTYPE_INT;
+	} else if (fmt[0] == 'Q') {
+		ctltype = CTLTYPE_QUAD;
+	} else if (fmt[0] == 'A') {
+		ctltype = CTLTYPE_STRING;
+	}
+	return nami_kpi_sysctl_add_common(subsys, name, ctltype, flags,
+	    arg1, arg2, handler, fmt, descr);
+}
+
+void
+nami_kpi_sysctl_remove(nami_sysctl_oid_t oid)
+{
+	if (oid == NULL) {
+		return;
+	}
+	sysctl_unregister_oid(oid);
+	kfree_type(struct sysctl_oid, oid);
 }
 
 /*

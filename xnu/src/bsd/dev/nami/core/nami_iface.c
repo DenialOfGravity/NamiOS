@@ -96,6 +96,7 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_surface_ops",
 	"nami_syssleep_ops",
 	"nami_ta_ops",
+	"nami_thermal_ops",
 	"nami_torch_ops",
 	"nami_video_ops",
 	"nami_voice_modem_ops",

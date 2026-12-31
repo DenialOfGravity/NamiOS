@@ -119,6 +119,35 @@ leaves the feature off (`sysctl nami.board.ios_profile`, klog `NAMI IOS:`).
 Still tied to `24C69` in code: the FairPlayIOKit layout (`NamiFPKext.cpp`, `nami_fp_{imports,fixups}.h`) and the struct
 sizes of a few user clients.
 
+### 2.4 Canonical data pipeline ownership
+
+NamiOS delivers hardware, board, chip-family, and OS-build data through four distinct pipelines. Each pipeline has one
+well-defined job; where a fact can appear in more than one pipeline, the table below sets the single canonical owner so
+new boards and drivers do not duplicate or drift constants.
+
+| Pipeline | Source & transport | Parsed by | What it owns |
+|---|---|---|---|
+| **1. Board pack** | `devices/<codename>/device.toml` → ADT `/chosen/nami-board` (and ADT `/product`, `/buttons`, `/cpus`, `/arm-io`) | `shim/adt.c`, `pexpert/arm/nami_board_dt.c`, `core/nami_board.c` | Per-phone identity & policy (`codename`, `model`, `soc`, `boot-fish`, `default-boot-args`, `ab-backend`, `wlan-board-data`), board-specific RAM carve-outs & FDT-absent tiles (`[soc].board_only_addrs`), `[audio]`/`[battery]`/`[buttons]`/`[features]` tables, and explicit board overrides over live FDT |
+| **2. Live bootloader FDT** | ABL `x0` Linux DTB → `NAMIFDT` handoff trailer below `SWEETSHL` | `shim/fdt.c`, `core/nami_fdt.c` (indexed once pre-VM in `PE_init_platform(FALSE)`, rebased post-VM via `nami_fdt_rebase_post_vm()`) | Runtime-discovered hardware topology: `/memory`, `/reserved-memory`, `/memreserve/`, `/cpus` (`capacity-dmips-mhz`, MPIDR), `/psci`, active framebuffer (`simple-framebuffer` / `cont_splash_region`), MMIO `reg`, GIC INTIDs, SMMU `iommus`, GPIOs, regulators, and OPPs |
+| **3. Data-profile kexts** | `kexts/data/<vendor>/<Name>/` → `core/nami_profile` (`NAMI_PROFILE_INIT_ENTRY`) | `core/nami_profile.c` (queried via `nami_profile_find[_ex]()`) | Immutable chip-generation and IC-family register/sequence tables shared across all boards using that silicon (`gpu.a6xx`, `pmic.qcom`, `display.mdss`, future `cam.sensor`/`panel.dsi`) |
+| **4. iOS build profiles** | `profiles/ios-<ver>-<build>/profile.toml` → ADT `/chosen/nami-ios` | `core/nami_ios_profile.c` (consumed only by `core/nami_abp.c`) | Build-specific iOS userland virtual addresses and verification words keyed by dyld-cache or Mach-O `LC_UUID` (zero hardware facts) |
+
+#### Overlapping properties and single canonical owner
+
+| Property / group | Where it currently appears | Canonical owner & precedence |
+|---|---|---|
+| **SoC MMIO bases, GIC INTIDs, SMMU stream IDs** (`[soc.{addrs,irqs,streams}]`) | Both `/chosen/nami-board` (e.g. 72 FDT-discoverable addrs, 24 IRQs, 26 streams in `devices/redfin/device.toml`) and live `NAMIFDT` (`qcom/nami_qcom_fdt.c` + generic ARM fallbacks) | **Live `NAMIFDT`** is canonical for hardware-described blocks (verified by `MKIMAGE_ADT_FDT_ONLY=1` and `sysctl nami.board.fdt_diff`). **`/chosen/nami-board`** always wins when explicitly set (override role) and is the sole owner of `[soc].board_only_addrs` (NamiOS RAM carve-outs like `mdss_carve`, `dsi_pkt_mem`, `venus_qblk`, `gpu_trail`, `wlan_pool`, `rmtfs_mem`, and FDT-absent tiles like `tlmm_{south,west,east}`, `rpmh_dict`, `cpufreq_l3`). |
+| **Board identity & CPU topology** (`model`, `compatible`, `/cpus`) | `/chosen/nami-board/{codename,model,soc}` + ADT `/cpus` (`device.toml`) vs live `NAMIFDT` root `model`/`compatible` and `/cpus` (`capacity-dmips-mhz`) | **`/chosen/nami-board`** owns NamiOS board metadata (`codename`, human `model`, `soc`, `boot-fish`, `default-boot-args`); live FDT root `model` is fallback-only when ADT `model` is empty. **Live `NAMIFDT`** is canonical for runtime root `compatible` matching and CPU tier topology (`nami_board_fdt_cpu_topo()`), falling back to ADT `/cpus` (`nami.sched.cpu_topology`). |
+| **Framebuffer & display geometry** (`splash_fb`, width/height/stride, panel metadata) | `device.toml [display]` + `[soc.addrs].splash_fb` vs live FDT (`simple-framebuffer` / `cont_splash_region`) / SDE probe → `boot_args.Video` | **Live FDT / shim probe** (`boot_args.Video` via `nami_board_boot_video()`) is canonical for active scanout PA and geometry at boot. **`/chosen/nami-board`** (`[display]`) is canonical for panel identity and capability metadata (`display-panel`, `refresh_hz`, `max_nits`, `gamut`, `panel-{width,height}-mm`) and build-time fallback. |
+| **Crash-rescue ramlog addresses** (`klog_mirror`, `ramlog-mailbox`) | Static `[soc.addrs].klog_mirror` in `device.toml` vs runtime-allocated regions patched into ADT by `shim/ramlog.c` | **`shim/ramlog.c` runtime-patched `/chosen/nami-board/{klog_mirror,ramlog-mailbox}`** (derived from live FDT `/memory` minus `/reserved-memory` and `/memreserve/`, mirrored in `/chosen/memory-map/NamiRamlog{Mirror,Mailbox}`). Static `device.toml` `klog_mirror` is fallback-only for pre-SYS-51 shims. |
+| **PMIC PON, VolUp GPIO, SPMI EE, IMEM restart** | Live FDT (`qcom,qpnp-power-on`, `qcom,spmi-pmic-arb`, `gpio-keys`, `qcom,msm-imem-restart_reason`), `core/nami_profile` (`pmic.qcom`), and `/chosen/nami-board` / FDT `/chosen` overrides | **Live `NAMIFDT`** is canonical for board-wired nodes/addresses when present. **`core/nami_profile` (`pmic.qcom`)** owns chip-generation SPMI peripheral register maps/offsets and fallback SIDs. **`/chosen/nami-board`** (`pmic-pon-base`, `pmic-pon-spare`, `qcom,imem-restart`, `qcom,imem-restart-cookie`) is strictly an explicit board override when ABL strips or omits FDT nodes. |
+| **GPU model/chip ID, GPU firmware names, MDP SMMU stream** | `device.toml` (`[device].{gpu,gpu_chip_id}`, `[firmware].gpu_boot_files`) vs `core/nami_profile` (`gpu.a6xx`, `display.mdss`) | **`core/nami_profile`** is canonical for runtime kernel chip tables, driver-loaded firmware filenames (`gmu_fw`, `sqe_fw`, `zap_{mdt,b02}`), DPU/UBWC configs, and chip-fixed MDP SMMU stream IDs (`mdp_smmu_{sid,mask}`). `device.toml` `[firmware].gpu_boot_files` is strictly a host-installer extraction manifest, and `/chosen/nami-board/gpu-model` is a board-level fallback lookup key. |
+| **iOS persona metadata vs iOS userland patch sites** | `device.toml [ios]` (plus legacy `[adt]` fallback) vs `profiles/` → `/chosen/nami-ios` | **`device.toml [ios]` + `[buttons]` + `[features]`** is canonical for ADT persona & MobileGestalt presentation (legacy `[adt]` is deprecated compatibility fallback). **`profiles/` → `/chosen/nami-ios`** is the sole owner of iOS-build binary patch addresses and verification words. |
+
+Low-level binary decoding of both FDT (big-endian devicetree v16/v17) and ADT (little-endian Apple device tree) is
+shared via freestanding read-only primitives in `xnu/src/bsd/dev/nami/core/nami_dt_raw.h`, used by both `shim/{fdt,adt}.c`
+and `core/nami_fdt.c`.
+
 ## 3. Names
 
 | What | Name |

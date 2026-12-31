@@ -20,18 +20,19 @@ extern vm_map_address_t phystokv(uint64_t pa);
 #endif
 
 #include "nami_fdt.h"
+#include "nami_dt_raw.h"
 #ifdef KERNEL
 #include "nami_kext.h"
 #endif
 
 /* FDT specification constants (devicetree-spec v0.4) */
-#define FDT_MAGIC       0xd00dfeedU
-#define FDT_BEGIN_NODE  0x00000001U
-#define FDT_END_NODE    0x00000002U
-#define FDT_PROP        0x00000003U
-#define FDT_NOP         0x00000004U
-#define FDT_END         0x00000009U
-#define FDT_HDR_SIZE    40U
+#define FDT_MAGIC       NAMI_FDT_MAGIC
+#define FDT_BEGIN_NODE  NAMI_FDT_BEGIN_NODE
+#define FDT_END_NODE    NAMI_FDT_END_NODE
+#define FDT_PROP        NAMI_FDT_PROP
+#define FDT_NOP         NAMI_FDT_NOP
+#define FDT_END         NAMI_FDT_END
+#define FDT_HDR_SIZE    NAMI_FDT_HDR_SIZE
 
 #define NAMI_FDT_MAX_DEPTH      32
 #define NAMI_FDT_PHANDLE_CAP    4096
@@ -59,12 +60,7 @@ struct fdt_reg_resolver_ent {
 	nami_fdt_regulator_resolver_fn  fn;
 };
 
-static const uint8_t *g_fdt_blob = NULL;
-static uint32_t g_fdt_totalsize = 0;
-static uint32_t g_fdt_off_struct = 0;
-static uint32_t g_fdt_size_struct = 0;
-static uint32_t g_fdt_off_strings = 0;
-static uint32_t g_fdt_size_strings = 0;
+static struct nami_fdt_raw_hdr g_fdt_hdr;
 static uint64_t g_fdt_pa = 0;
 static uint64_t g_fdt_orig_pa = 0;
 static bool     g_fdt_valid = false;
@@ -199,68 +195,37 @@ nami_fdt_clear_resolvers(void)
 }
 #endif
 
-/* --- Byte-order and safe access helpers --- */
+/* --- Byte-order and safe access helpers (delegated to nami_dt_raw.h) --- */
 
 static inline uint32_t
 rd_be32(const uint8_t *p)
 {
-	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-	       ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+	return nami_dt_rd_be32(p);
 }
 
 static inline uint32_t
 align4_u32(uint32_t v)
 {
-	return (v + 3U) & ~3U;
+	return nami_dt_align4_u32(v);
 }
 
-static bool
+static inline bool
 struct_rd32(uint32_t off, uint32_t *out)
 {
-	if (off > g_fdt_size_struct || g_fdt_size_struct - off < 4U) {
-		return false;
-	}
-	*out = rd_be32(g_fdt_blob + g_fdt_off_struct + off);
-	return true;
+	return nami_fdt_raw_struct_rd32(&g_fdt_hdr, off, out);
 }
 
-static const char *
+static inline const char *
 fdt_string_at(uint32_t nameoff)
 {
-	if (nameoff >= g_fdt_size_strings) {
-		return NULL;
-	}
-	const char *s = (const char *)(g_fdt_blob + g_fdt_off_strings + nameoff);
-	uint32_t max_len = g_fdt_size_strings - nameoff;
-	for (uint32_t i = 0; i < max_len; i++) {
-		if (s[i] == '\0') {
-			return s;
-		}
-	}
-	return NULL;
+	return nami_fdt_raw_string_at(&g_fdt_hdr, nameoff);
 }
 
 /* Validate and skip the NUL-terminated node name starting at struct offset `off`. */
-static bool
+static inline bool
 skip_node_name(uint32_t off, uint32_t *out_next)
 {
-	if (off >= g_fdt_size_struct) {
-		return false;
-	}
-	const uint8_t *base = g_fdt_blob + g_fdt_off_struct;
-	uint32_t i = off;
-	while (i < g_fdt_size_struct && base[i] != 0) {
-		i++;
-	}
-	if (i >= g_fdt_size_struct) {
-		return false;
-	}
-	uint32_t next = align4_u32(i + 1U);
-	if (next > g_fdt_size_struct) {
-		return false;
-	}
-	*out_next = next;
-	return true;
+	return nami_fdt_raw_skip_node_name(&g_fdt_hdr, off, out_next);
 }
 
 static void
@@ -331,12 +296,7 @@ sort_phandles(void)
 void
 nami_fdt_reset(void)
 {
-	g_fdt_blob = NULL;
-	g_fdt_totalsize = 0;
-	g_fdt_off_struct = 0;
-	g_fdt_size_struct = 0;
-	g_fdt_off_strings = 0;
-	g_fdt_size_strings = 0;
+	memset(&g_fdt_hdr, 0, sizeof(g_fdt_hdr));
 	g_fdt_pa = 0;
 	g_fdt_orig_pa = 0;
 	g_fdt_valid = false;
@@ -356,58 +316,20 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 	nami_fdt_load_early_resolvers();
 #endif
 	nami_fdt_reset();
-	if (blob == NULL || max_len < FDT_HDR_SIZE) {
-		return false;
-	}
-	const uint8_t *b = (const uint8_t *)blob;
-	uint32_t magic      = rd_be32(b + 0);
-	uint32_t totalsize  = rd_be32(b + 4);
-	uint32_t off_struct = rd_be32(b + 8);
-	uint32_t off_str    = rd_be32(b + 12);
-	uint32_t version    = rd_be32(b + 20);
-	uint32_t last_comp  = rd_be32(b + 24);
-	uint32_t sz_str     = rd_be32(b + 32);
-	uint32_t sz_struct  = rd_be32(b + 36);
-
-	if (magic != FDT_MAGIC || totalsize < FDT_HDR_SIZE ||
-	    totalsize > NAMI_FDT_MAX_SIZE || (size_t)totalsize > max_len) {
-		return false;
-	}
-	if (version < 16U || last_comp > 17U) {
-		return false;
-	}
-	if ((off_struct & 3U) != 0 || off_struct < FDT_HDR_SIZE || off_struct >= totalsize) {
-		return false;
-	}
-	if (off_str < FDT_HDR_SIZE || off_str > totalsize) {
-		return false;
-	}
-	if (version >= 17U) {
-		if (sz_struct == 0 || sz_struct > totalsize - off_struct) {
-			return false;
-		}
-	} else {
-		sz_struct = totalsize - off_struct;
-	}
-	if (sz_str > totalsize - off_str) {
+	size_t cap = max_len < NAMI_FDT_MAX_SIZE ? max_len : (size_t)NAMI_FDT_MAX_SIZE;
+	if (!nami_fdt_raw_parse_hdr(blob, cap, NAMI_FDT_RAW_STRICT_VERSION, &g_fdt_hdr)) {
 		return false;
 	}
 
-	g_fdt_blob = b;
-	g_fdt_totalsize = totalsize;
-	g_fdt_off_struct = off_struct;
-	g_fdt_size_struct = sz_struct;
-	g_fdt_off_strings = off_str;
-	g_fdt_size_strings = sz_str;
-
-	/* Single linear validation & indexing pass over the struct block. */
+	/* Single linear validation, indexing & root/psci caching pass over the struct block. */
 	int32_t stack[NAMI_FDT_MAX_DEPTH];
 	int depth = 0;
 	uint32_t p = 0;
 	bool saw_end = false;
 	bool saw_root = false;
+	bool in_psci = false;
 
-	while (p < g_fdt_size_struct) {
+	while (p < g_fdt_hdr.size_struct) {
 		uint32_t tok = 0;
 		if (!struct_rd32(p, &tok)) {
 			nami_fdt_reset();
@@ -421,6 +343,7 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 				nami_fdt_reset();
 				return false;
 			}
+			uint32_t name_off = p;
 			uint32_t next_p = 0;
 			if (!skip_node_name(p, &next_p)) {
 				nami_fdt_reset();
@@ -438,6 +361,8 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 				g_node_overflow = true;
 			}
 			stack[depth++] = (int32_t)tok_off;
+			in_psci = (depth == 2 &&
+			    strcmp((const char *)(g_fdt_hdr.blob + g_fdt_hdr.off_struct + name_off), "psci") == 0);
 			p = next_p;
 		} else if (tok == FDT_END_NODE) {
 			if (depth <= 0) {
@@ -445,25 +370,24 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 				return false;
 			}
 			depth--;
+			if (depth < 2) {
+				in_psci = false;
+			}
 		} else if (tok == FDT_PROP) {
-			uint32_t len = 0, nameoff = 0;
-			if (depth <= 0 || !struct_rd32(p, &len) || !struct_rd32(p + 4U, &nameoff)) {
+			struct nami_fdt_raw_prop pr;
+			uint32_t next_p = 0;
+			if (depth <= 0 || !nami_fdt_raw_read_prop(&g_fdt_hdr, p, &pr, &next_p)) {
 				nami_fdt_reset();
 				return false;
 			}
-			p += 8U;
-			uint32_t aligned = align4_u32(len);
-			if (aligned < len || aligned > g_fdt_size_struct - p) {
-				nami_fdt_reset();
-				return false;
-			}
-			const char *pname = fdt_string_at(nameoff);
+			const char *pname = fdt_string_at(pr.nameoff);
 			if (pname == NULL) {
 				nami_fdt_reset();
 				return false;
 			}
-			if (len == 4U && (strcmp(pname, "phandle") == 0 || strcmp(pname, "linux,phandle") == 0)) {
-				uint32_t ph = rd_be32(g_fdt_blob + g_fdt_off_struct + p);
+			const uint8_t *val = g_fdt_hdr.blob + g_fdt_hdr.off_struct + pr.val_off;
+			if (pr.len == 4U && (strcmp(pname, "phandle") == 0 || strcmp(pname, "linux,phandle") == 0)) {
+				uint32_t ph = rd_be32(val);
 				if (ph != 0 && ph != 0xffffffffU) {
 					if (g_phandle_count < NAMI_FDT_PHANDLE_CAP) {
 						g_phandles[g_phandle_count].phandle = ph;
@@ -473,8 +397,17 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 						g_phandle_overflow = true;
 					}
 				}
+			} else if (depth == 1 && pr.len > 0U && val[pr.len - 1U] == 0U) {
+				if (g_fdt_model[0] == '\0' && strcmp(pname, "model") == 0) {
+					copy_cstr(g_fdt_model, sizeof(g_fdt_model), (const char *)val);
+				} else if (g_fdt_compat[0] == '\0' && strcmp(pname, "compatible") == 0) {
+					copy_cstr(g_fdt_compat, sizeof(g_fdt_compat), (const char *)val);
+				}
+			} else if (in_psci && depth == 2 && pr.len > 0U && val[pr.len - 1U] == 0U &&
+			    strcmp(pname, "method") == 0 && strcmp((const char *)val, "hvc") == 0) {
+				g_fdt_psci_hvc = true;
 			}
-			p += aligned;
+			p = next_p;
 		} else if (tok == FDT_NOP) {
 			continue;
 		} else if (tok == FDT_END) {
@@ -497,20 +430,6 @@ nami_fdt_init_blob(const void *blob, size_t max_len)
 
 	sort_phandles();
 	g_fdt_valid = true;
-
-	/* Copy root model & first compatible string into static buffers. */
-	nami_fdt_node_t root = nami_fdt_root();
-	copy_cstr(g_fdt_model, sizeof(g_fdt_model), nami_fdt_get_string(root, "model"));
-	copy_cstr(g_fdt_compat, sizeof(g_fdt_compat), nami_fdt_get_string(root, "compatible"));
-
-	/* Cache PSCI conduit method ("hvc" vs default "smc") for interrupt-safe PSCI callers. */
-	nami_fdt_node_t psci = nami_fdt_find_path("/psci");
-	if (psci != NAMI_FDT_NODE_INVALID) {
-		const char *method = nami_fdt_get_string(psci, "method");
-		if (method != NULL && strcmp(method, "hvc") == 0) {
-			g_fdt_psci_hvc = true;
-		}
-	}
 	return true;
 }
 
@@ -544,6 +463,13 @@ nami_fdt_init_from_boot_args(const void *boot_args_ptr, bool vm_ready)
 	if (tr.fdt_pa < ba->physBase || tr.fdt_pa > tr_pa || tr_pa - tr.fdt_pa < tr.fdt_size) {
 		return false;
 	}
+	/* Avoid redundant post-VM re-parse if already indexed pre-VM from the same PA. */
+	if (g_fdt_valid && g_fdt_pa == tr.fdt_pa && g_fdt_hdr.totalsize == tr.fdt_size) {
+		if (vm_ready) {
+			nami_fdt_rebase_post_vm();
+		}
+		return true;
+	}
 	uintptr_t fdt_va = vm_ready
 	    ? (uintptr_t)phystokv(tr.fdt_pa)
 	    : (uintptr_t)(tr.fdt_pa - ba->physBase + ba->virtBase);
@@ -562,7 +488,7 @@ nami_fdt_rebase_post_vm(void)
 	if (!g_fdt_valid || g_fdt_pa == 0) {
 		return;
 	}
-	g_fdt_blob = (const uint8_t *)phystokv(g_fdt_pa);
+	g_fdt_hdr.blob = (const uint8_t *)phystokv(g_fdt_pa);
 }
 #endif /* KERNEL */
 
@@ -575,7 +501,7 @@ nami_fdt_available(void)
 uint32_t
 nami_fdt_size(void)
 {
-	return g_fdt_valid ? g_fdt_totalsize : 0U;
+	return g_fdt_valid ? g_fdt_hdr.totalsize : 0U;
 }
 
 uint64_t
@@ -657,7 +583,7 @@ nami_fdt_parent(nami_fdt_node_t node)
 	int32_t stack[NAMI_FDT_MAX_DEPTH];
 	int depth = 0;
 	uint32_t p = 0;
-	while (p < g_fdt_size_struct) {
+	while (p < g_fdt_hdr.size_struct) {
 		uint32_t tok = 0;
 		if (!struct_rd32(p, &tok)) {
 			break;
@@ -706,7 +632,7 @@ nami_fdt_next_node(nami_fdt_node_t node, int *depth)
 			return NAMI_FDT_NODE_INVALID;
 		}
 	}
-	while (p < g_fdt_size_struct) {
+	while (p < g_fdt_hdr.size_struct) {
 		uint32_t tok = 0;
 		if (!struct_rd32(p, &tok)) {
 			return NAMI_FDT_NODE_INVALID;
@@ -749,7 +675,7 @@ nami_fdt_first_child(nami_fdt_node_t parent)
 	if (!node_body_start(parent, &p)) {
 		return NAMI_FDT_NODE_INVALID;
 	}
-	while (p < g_fdt_size_struct) {
+	while (p < g_fdt_hdr.size_struct) {
 		uint32_t tok = 0;
 		if (!struct_rd32(p, &tok)) {
 			return NAMI_FDT_NODE_INVALID;
@@ -781,7 +707,7 @@ nami_fdt_next_sibling(nami_fdt_node_t node)
 		return NAMI_FDT_NODE_INVALID;
 	}
 	int sub = 1;
-	while (p < g_fdt_size_struct) {
+	while (p < g_fdt_hdr.size_struct) {
 		uint32_t tok = 0;
 		if (!struct_rd32(p, &tok)) {
 			return NAMI_FDT_NODE_INVALID;
@@ -826,10 +752,10 @@ nami_fdt_node_name(nami_fdt_node_t node)
 	if (!struct_rd32((uint32_t)node, &tok) || tok != FDT_BEGIN_NODE) {
 		return NULL;
 	}
-	if ((uint32_t)node + 4U >= g_fdt_size_struct) {
+	if ((uint32_t)node + 4U >= g_fdt_hdr.size_struct) {
 		return NULL;
 	}
-	return (const char *)(g_fdt_blob + g_fdt_off_struct + (uint32_t)node + 4U);
+	return (const char *)(g_fdt_hdr.blob + g_fdt_hdr.off_struct + (uint32_t)node + 4U);
 }
 
 /* --- Property readers --- */
@@ -841,26 +767,26 @@ nami_fdt_get_prop(nami_fdt_node_t node, const char *name, uint32_t *out_len)
 	if (name == NULL || !node_body_start(node, &p)) {
 		return NULL;
 	}
-	while (p < g_fdt_size_struct) {
+	while (p < g_fdt_hdr.size_struct) {
 		uint32_t tok = 0;
 		if (!struct_rd32(p, &tok)) {
 			return NULL;
 		}
 		p += 4U;
 		if (tok == FDT_PROP) {
-			uint32_t len = 0, nameoff = 0;
-			if (!struct_rd32(p, &len) || !struct_rd32(p + 4U, &nameoff)) {
+			struct nami_fdt_raw_prop pr;
+			uint32_t next_p = 0;
+			if (!nami_fdt_raw_read_prop(&g_fdt_hdr, p, &pr, &next_p)) {
 				return NULL;
 			}
-			p += 8U;
-			const char *pname = fdt_string_at(nameoff);
+			const char *pname = fdt_string_at(pr.nameoff);
 			if (pname != NULL && strcmp(pname, name) == 0) {
 				if (out_len != NULL) {
-					*out_len = len;
+					*out_len = pr.len;
 				}
-				return (const void *)(g_fdt_blob + g_fdt_off_struct + p);
+				return (const void *)(g_fdt_hdr.blob + g_fdt_hdr.off_struct + pr.val_off);
 			}
-			p += align4_u32(len);
+			p = next_p;
 		} else if (tok == FDT_NOP) {
 			continue;
 		} else {
@@ -922,28 +848,8 @@ int
 nami_fdt_stringlist_index(nami_fdt_node_t node, const char *prop_name, const char *want)
 {
 	uint32_t len = 0;
-	const char *v = (const char *)nami_fdt_get_prop(node, prop_name, &len);
-	if (v == NULL || want == NULL || len == 0) {
-		return -1;
-	}
-	uint32_t pos = 0;
-	int idx = 0;
-	while (pos < len) {
-		const char *s = v + pos;
-		uint32_t slen = 0;
-		while (pos + slen < len && s[slen] != '\0') {
-			slen++;
-		}
-		if (pos + slen >= len) {
-			break;
-		}
-		if (strcmp(s, want) == 0) {
-			return idx;
-		}
-		pos += slen + 1U;
-		idx++;
-	}
-	return -1;
+	const uint8_t *v = (const uint8_t *)nami_fdt_get_prop(node, prop_name, &len);
+	return nami_dt_strlist_index(v, len, want, true);
 }
 
 uint32_t
@@ -992,75 +898,16 @@ bool
 nami_fdt_node_compatible_has_prefix(nami_fdt_node_t node, const char *prefix)
 {
 	uint32_t len = 0;
-	const char *v = (const char *)nami_fdt_get_prop(node, "compatible", &len);
-	if (v == NULL || prefix == NULL || len == 0) {
-		return false;
-	}
-	size_t plen = strlen(prefix);
-	uint32_t pos = 0;
-	while (pos < len) {
-		const char *s = v + pos;
-		uint32_t slen = 0;
-		while (pos + slen < len && s[slen] != '\0') {
-			slen++;
-		}
-		if (pos + slen >= len) {
-			break;
-		}
-		if (slen >= plen && memcmp(s, prefix, plen) == 0) {
-			return true;
-		}
-		pos += slen + 1U;
-	}
-	return false;
-}
-
-static bool
-str_contains(const char *hay, const char *needle)
-{
-	if (hay == NULL || needle == NULL) {
-		return false;
-	}
-	size_t nlen = strlen(needle);
-	if (nlen == 0) {
-		return true;
-	}
-	size_t hlen = strlen(hay);
-	if (hlen < nlen) {
-		return false;
-	}
-	for (size_t i = 0; i + nlen <= hlen; i++) {
-		if (memcmp(hay + i, needle, nlen) == 0) {
-			return true;
-		}
-	}
-	return false;
+	const uint8_t *v = (const uint8_t *)nami_fdt_get_prop(node, "compatible", &len);
+	return nami_dt_strlist_has_prefix(v, len, prefix, true);
 }
 
 bool
 nami_fdt_node_compatible_contains(nami_fdt_node_t node, const char *substr)
 {
 	uint32_t len = 0;
-	const char *v = (const char *)nami_fdt_get_prop(node, "compatible", &len);
-	if (v == NULL || substr == NULL || len == 0) {
-		return false;
-	}
-	uint32_t pos = 0;
-	while (pos < len) {
-		const char *s = v + pos;
-		uint32_t slen = 0;
-		while (pos + slen < len && s[slen] != '\0') {
-			slen++;
-		}
-		if (pos + slen >= len) {
-			break;
-		}
-		if (str_contains(s, substr)) {
-			return true;
-		}
-		pos += slen + 1U;
-	}
-	return false;
+	const uint8_t *v = (const uint8_t *)nami_fdt_get_prop(node, "compatible", &len);
+	return nami_dt_strlist_contains(v, len, substr, true);
 }
 
 bool
@@ -1203,14 +1050,10 @@ ncells(nami_fdt_node_t node, const char *prop, uint32_t def)
 	return def;
 }
 
-static uint64_t
+static inline uint64_t
 rd_cells(const uint8_t *p, uint32_t count)
 {
-	uint64_t v = 0;
-	for (uint32_t i = 0; i < count; i++) {
-		v = (v << 32) | (uint64_t)rd_be32(p + i * 4U);
-	}
-	return v;
+	return nami_dt_rd_be_cells(p, count);
 }
 
 static bool
@@ -1234,22 +1077,7 @@ translate_address(nami_fdt_node_t node, uint64_t addr, uint64_t *out_pa)
 			uint32_t ca = ncells(bus, "#address-cells", 2U);
 			uint32_t pa = ncells(grand, "#address-cells", 2U);
 			uint32_t sc = ncells(bus, "#size-cells", 1U);
-			uint32_t step = (ca + pa + sc) * 4U;
-			if (step == 0 || rlen < step) {
-				return false;
-			}
-			bool hit = false;
-			for (uint32_t off = 0; off + step <= rlen; off += step) {
-				uint64_t child  = rd_cells(r + off, ca);
-				uint64_t parent = rd_cells(r + off + ca * 4U, pa);
-				uint64_t size   = rd_cells(r + off + (ca + pa) * 4U, sc);
-				if (addr >= child && (addr - child) < size) {
-					addr = parent + (addr - child);
-					hit = true;
-					break;
-				}
-			}
-			if (!hit) {
+			if (!nami_fdt_raw_translate_range(r, rlen, ca, pa, sc, addr, false, &addr)) {
 				return false;
 			}
 		}

@@ -56,6 +56,8 @@ const std::vector<LinkedFunction>& currentLinkedFunctions() { return tLinked; }
 #ifndef HAKIOS_METAL_MESA
 
 bool hasCompiler() { return false; }
+uint64_t compilerCreateCount() { return 0; }
+size_t trimCompilerCaches() { return 0; }
 CompileStats compileStats() { return CompileStats{}; }
 void setCompileBackground(bool) {}
 std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint8_t, const YcbcrLowering*) { return {}; }
@@ -112,9 +114,18 @@ bool functionReflection(const void*, size_t, std::string*, std::string* why) {
 
 #else
 
+namespace comp {
+size_t cacheSealedSize(const char* data, size_t size);
+bool seedPackView(const std::string& seedDir, uint32_t kind, const std::string& name, const uint8_t** outData, size_t* outSize);
+std::unique_ptr<CompiledStage> stageCacheParseView(const uint8_t* data, size_t size);
+}  // namespace comp
+
 using namespace comp;
 
 namespace {
+
+// (GPU-54 G1.3) Counts actual ir3_compiler_create() invocations so tests can assert lazy compiler init.
+std::atomic<uint64_t> gCompilerCreates{0};
 
 // (redfin hm-cache) where a compile's time goes, this thread's totals (CompileStats): the front end, the known buffer's
 // folding (a specialisation), and the rest (ir3 and the stage's tables)
@@ -155,6 +166,7 @@ ir3_compiler* makeCompiler(struct ::fd_dev_info* infoStorage) {
     }
     *infoStorage = *info;
     if (scalarAluOn()) infoStorage->a6xx.has_scalar_alu = true;
+    gCompilerCreates.fetch_add(1, std::memory_order_relaxed);
     return ir3_compiler_create(nullptr, &id, infoStorage, &options);
 }
 // Per-thread ir3_compiler (GPU-38: HM_COMPILE_TLS always on; retired legacy HM_COMPILE_SPLIT/PRIO mutexes)
@@ -856,7 +868,8 @@ std::mutex& gFeMemoLock = *new std::mutex;
 std::condition_variable& gFeMemoChanged = *new std::condition_variable;
 std::vector<FrontEndMemo*>& gFeMemo = *new std::vector<FrontEndMemo*>;
 std::vector<FeInFlight>& gFeTranslating = *new std::vector<FeInFlight>;
-bool feMemoOn() { return envOn("HM_FE_MEMO", true); }
+// (GPU-54 G1.3) Under HM_LOW_MEM=1 disable FrontEndMemo by default so multi-MB NIR uber-shader ASTs are not pinned in heap.
+bool feMemoOn() { return envOn("HM_FE_MEMO", !envOn("HM_LOW_MEM", false)); }
 // (redfin hm-int5) HM_FE_PRE=1 (default): the kept front-end NIR (HM_FE_MEMO) is first put through the passes every
 // specialisation of it runs before the known buffer can fold anything -- the variables' copies split and lowered, the
 // locals made SSA, copies propagated, constants folded, dead control flow and code dropped -- once, when it is kept.
@@ -2853,7 +2866,15 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 
 }  // namespace
 
-bool hasCompiler() { return theCompiler() != nullptr; }
+// (GPU-54 G1.3) Check Mesa's static chip table without calling theCompiler()/ir3_compiler_create()/glsl_type_singleton_init_or_ref().
+// Heavy Mesa/ir3 initialization stays deferred until the first actual shader cache miss / compile.
+bool hasCompiler() {
+    fd_dev_id id{};
+    id.gpu_id = 0;
+    id.chip_id = a6xx::chip().chipId;
+    return ::fd_dev_info_raw(&id) != nullptr;
+}
+uint64_t compilerCreateCount() { return gCompilerCreates.load(std::memory_order_relaxed); }
 
 namespace {
 // the refusal names the chip asked for (0x06030500 on the A635, as before)
@@ -3265,14 +3286,17 @@ std::string maskFileName(const void* bitcode, size_t size, const FunctionConstan
     }
     return "/mask/" + h.hex() + ".mask";
 }
-int maskParse(const std::string& data, size_t length, std::vector<uint8_t>* mask) {
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+int maskParseView(const uint8_t* data, size_t size, size_t length, std::vector<uint8_t>* mask) {
+    CacheReader r{data, data + size};
     if (r.u32() != kMaskMagic || r.u32() != uint32_t(length)) return -2;
     const int n = int(r.u32());
     std::vector<uint8_t> m(length);
     if (!r.raw(m.data(), length) || !r.ok || r.p != r.end) return -2;
     *mask = std::move(m);
     return n;
+}
+int maskParse(const std::string& data, size_t length, std::vector<uint8_t>* mask) {
+    return maskParseView(reinterpret_cast<const uint8_t*>(data.data()), data.size(), length, mask);
 }
 void maskSave(const std::string& file, size_t length, const std::vector<uint8_t>& mask, int n) {
     const char* dir = getenv("HAKIOS_METAL_CACHE");
@@ -3301,9 +3325,10 @@ int knownReadMaskCached(const void* bitcode, size_t size, const FunctionConstant
         const std::string sd(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (sd.empty()) continue;
-        std::string data;
-        if (seedPackFind(sd, 1, file, &data)) {
-            const int n = maskParse(data, length, mask);
+        const uint8_t* ptr = nullptr;
+        size_t sz = 0;
+        if (seedPackView(sd, 1, file, &ptr, &sz)) {
+            const int n = maskParseView(ptr, sz, length, mask);
             if (n >= 0) {
                 totalsAdd(9, 1);
                 if (hakios::trace::on()) hakios::trace::event("mask-disk", file.substr(6, 12), t0, hakios::trace::nowNs() - t0, length);
@@ -3382,7 +3407,8 @@ void maskMemoPut(const void* bitcode, size_t size, const FunctionConstants& cons
             return;
         }
     }
-    if (gMaskMemo.size() >= 128) gMaskMemo.erase(gMaskMemo.begin());
+    const size_t maxMasks = envOn("HM_LOW_MEM", false) ? 32u : 128u;
+    while (gMaskMemo.size() >= maxMasks) gMaskMemo.erase(gMaskMemo.begin());
     gMaskMemo.push_back(MaskMemoEntry{h, size, flags, binding, length, ctrl, fc, mask});
 }
 }  // namespace
@@ -3468,9 +3494,10 @@ int knownControlMaskCached(const void* bitcode, size_t size, const FunctionConst
         const std::string sd(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (sd.empty()) continue;
-        std::string data;
-        if (seedPackFind(sd, 1, file, &data)) {
-            const int n = maskParse(data, length, mask);
+        const uint8_t* ptr = nullptr;
+        size_t sz = 0;
+        if (seedPackView(sd, 1, file, &ptr, &sz)) {
+            const int n = maskParseView(ptr, sz, length, mask);
             if (n >= 0) {
                 maskMemoPut(bitcode, size, constants, binding, length, true, *mask);
                 totalsAdd(9, 1);
@@ -3668,24 +3695,26 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
     const std::string cached = stageCacheWritable(name);
     const char* cacheDir = getenv("HAKIOS_METAL_CACHE");
     const int64_t trT0 = hakios::trace::nowNs();   // (redfin hm-trace) a read from disk or a compile: an event
-    // (GPU-56) Check mmap'd packed seed first: O(log N) binary search in RAM with zero syscalls
-    // (avoids stat/open misses in a large writable directory for content-addressed immutable seed entries).
+    // (GPU-56 / GPU-54 G1.3) Check mmap'd packed seed first: O(log N) binary search in RAM with zero syscalls and
+    // zero dirty heap copy (under HM_LOW_MEM=1, skip duplicating read-only mmap'd seed blobs into heap gMemo).
     if (!name.empty()) {
         const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+        const bool lowMem = envOn("HM_LOW_MEM", false);
         for (const char* p = seed; p != nullptr && *p != 0;) {
             const char* colon = strchr(p, ':');
             const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
             p = colon != nullptr ? colon + 1 : nullptr;
             if (dir.empty()) continue;
-            std::string blob;
-            if (seedPackFind(dir, 0, name, &blob)) {
-                if (std::unique_ptr<CompiledStage> s = stageCacheParse(blob)) {
+            const uint8_t* ptr = nullptr;
+            size_t sz = 0;
+            if (seedPackView(dir, 0, name, &ptr, &sz)) {
+                if (std::unique_ptr<CompiledStage> s = stageCacheParseView(ptr, sz)) {
                     tStats.hits++;
                     tStats.seedHits++;
                     const int64_t d = hakios::trace::nowNs() - trT0;
                     totalsAdd(4, 1), totalsAdd(5, uint64_t(d));
-                    if (hakios::trace::on()) hakios::trace::event("stage-seed", s->name + " " + traceStageName(name), trT0, d, blob.size());
-                    memoKeep(memoKey, std::move(blob));
+                    if (hakios::trace::on()) hakios::trace::event("stage-seed", s->name + " " + traceStageName(name), trT0, d, sz);
+                    if (!lowMem) memoKeep(memoKey, std::string(reinterpret_cast<const char*>(ptr), sz));
                     verifyLater(name, "seed " + dir, *s, bitcode, size, constants, iboBase, known, rotation, ycbcr);
                     return s;
                 }
@@ -3805,8 +3834,8 @@ bool kernelWithinLimits(const CompiledKernel& c) {
            128ull * k.instrlen <= bytes && k.constantDataOffset % 4 == 0 &&
            uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
-std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + cacheSealedSize(data)};
+std::unique_ptr<CompiledKernel> kernelCacheParseView(const uint8_t* data, size_t size) {
+    CacheReader r{data, data + cacheSealedSize(reinterpret_cast<const char*>(data), size)};
     auto k = std::make_unique<CompiledKernel>();
     if (r.u32() != kKernelBlobMagic || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
     k->words.resize(r.count(4));
@@ -3851,6 +3880,9 @@ std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
     k->kernel.source = "";
     if (!kernelWithinLimits(*k)) return nullptr;
     return k;
+}
+std::unique_ptr<CompiledKernel> kernelCacheParse(const std::string& data) {
+    return kernelCacheParseView(reinterpret_cast<const uint8_t*>(data.data()), data.size());
 }
 }  // namespace comp
 namespace {
@@ -4018,23 +4050,25 @@ std::unique_ptr<CompiledKernel> compileAirImpl(const void* bitcode, size_t size,
     const std::string cached = stageCacheWritable(name);
     const char* cacheDir = getenv("HAKIOS_METAL_CACHE");
     const int64_t trT0 = hakios::trace::nowNs();   // (redfin hm-trace)
-    // (GPU-56) Check mmap'd packed seed first: zero-syscall RAM binary search
+    // (GPU-56 / GPU-54 G1.3) Check mmap'd packed seed first: zero-syscall RAM binary search and zero-copy parse
     if (!name.empty()) {
         const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+        const bool lowMem = envOn("HM_LOW_MEM", false);
         for (const char* p = seed; p != nullptr && *p != 0;) {
             const char* colon = strchr(p, ':');
             const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
             p = colon != nullptr ? colon + 1 : nullptr;
             if (dir.empty()) continue;
-            std::string blob;
-            if (seedPackFind(dir, 0, name, &blob)) {
-                if (std::unique_ptr<CompiledKernel> k = kernelCacheParse(blob)) {
+            const uint8_t* ptr = nullptr;
+            size_t sz = 0;
+            if (seedPackView(dir, 0, name, &ptr, &sz)) {
+                if (std::unique_ptr<CompiledKernel> k = kernelCacheParseView(ptr, sz)) {
                     tStats.hits++;
                     tStats.seedHits++;
                     const int64_t d = hakios::trace::nowNs() - trT0;
                     totalsAdd(4, 1), totalsAdd(5, uint64_t(d));
-                    if (hakios::trace::on()) hakios::trace::event("kernel-seed", k->name + " " + traceStageName(name), trT0, d, blob.size());
-                    memoKeep(memoKey, std::move(blob));
+                    if (hakios::trace::on()) hakios::trace::event("kernel-seed", k->name + " " + traceStageName(name), trT0, d, sz);
+                    if (!lowMem) memoKeep(memoKey, std::string(reinterpret_cast<const char*>(ptr), sz));
                     verifyKernelLater(name, "seed " + dir, *k, bitcode, size, constants, nonUniform, ycbcr);
                     return k;
                 }

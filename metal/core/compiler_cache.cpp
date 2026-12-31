@@ -29,12 +29,15 @@ std::string cacheSealed(std::string blob) {
     blob.append(reinterpret_cast<const char*>(&sum), sizeof(sum));
     return blob;
 }
-size_t cacheSealedSize(const std::string& blob) {
+size_t cacheSealedSize(const char* data, size_t size) {
     uint64_t sum = 0;
-    if (blob.size() < sizeof(sum)) return 0;
-    const size_t n = blob.size() - sizeof(sum);
-    memcpy(&sum, blob.data() + n, sizeof(sum));
-    return sum == cacheChecksum(blob.data(), n) ? n : 0;
+    if (data == nullptr || size < sizeof(sum)) return 0;
+    const size_t n = size - sizeof(sum);
+    memcpy(&sum, data + n, sizeof(sum));
+    return sum == cacheChecksum(data, n) ? n : 0;
+}
+size_t cacheSealedSize(const std::string& blob) {
+    return cacheSealedSize(blob.data(), blob.size());
 }
 }  // namespace hakios::metal::comp
 
@@ -423,19 +426,28 @@ const PackEntry* lookupPackEntry(const MappedPack& p, uint32_t kind, uint64_t h0
 }
 }  // namespace
 
-bool seedPackFind(const std::string& seedDir, uint32_t kind, const std::string& name, std::string* outBlob) {
+bool seedPackView(const std::string& seedDir, uint32_t kind, const std::string& name, const uint8_t** outData, size_t* outSize) {
     uint64_t h0 = 0, h1 = 0;
     if (!extractNameHash(kind, name, &h0, &h1)) return false;
     std::shared_ptr<MappedPack> p = openSeedPack(seedDir);
     if (p == nullptr) return false;
     const PackEntry* e = lookupPackEntry(*p, kind, h0, h1);
     if (e == nullptr) return false;
-    if (outBlob != nullptr) outBlob->assign(reinterpret_cast<const char*>(p->base + e->offset), e->size);
+    if (outData != nullptr) *outData = p->base + e->offset;
+    if (outSize != nullptr) *outSize = e->size;
+    return true;
+}
+
+bool seedPackFind(const std::string& seedDir, uint32_t kind, const std::string& name, std::string* outBlob) {
+    const uint8_t* ptr = nullptr;
+    size_t sz = 0;
+    if (!seedPackView(seedDir, kind, name, &ptr, &sz)) return false;
+    if (outBlob != nullptr) outBlob->assign(reinterpret_cast<const char*>(ptr), sz);
     return true;
 }
 
 bool seedPackContains(const std::string& seedDir, uint32_t kind, const std::string& name) {
-    return seedPackFind(seedDir, kind, name, nullptr);
+    return seedPackView(seedDir, kind, name, nullptr, nullptr);
 }
 
 bool writeFileAtomically(const std::string& path, const std::string& data) {
@@ -545,8 +557,8 @@ bool stageWithinLimits(const CompiledStage& c) {
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
-std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + cacheSealedSize(data)};
+std::unique_ptr<CompiledStage> stageCacheParseView(const uint8_t* data, size_t size) {
+    CacheReader r{data, data + cacheSealedSize(reinterpret_cast<const char*>(data), size)};
     auto s = std::make_unique<CompiledStage>();
     if (r.u32() != kCacheMagic || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
     s->words.resize(r.count(4));
@@ -596,6 +608,10 @@ std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
     return s;
 }
 
+std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
+    return stageCacheParseView(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+}
+
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, std::string* blob, bool trusted) {
     std::string data;
     if (!cachePendingFind(path, &data)) {
@@ -638,8 +654,16 @@ std::deque<std::string> gMemoOrder;
 size_t gMemoBytes = 0;
 bool memoOn() { return envOn("HM_STAGE_MEMO", true); }   // (read each time: the host tests turn it off and on)
 size_t memoLimit() {
-    static const size_t mb = [] { const char* e = getenv("HM_STAGE_MEMO_MB"); return e != nullptr && e[0] ? size_t(atoi(e)) : size_t(48); }();
-    return mb << 20;
+    if (const char* e = getenv("HM_STAGE_MEMO_MB"); e != nullptr && e[0] != 0) return size_t(std::max(0, atoi(e))) << 20;
+    return (envOn("HM_LOW_MEM", false) ? size_t(2) : size_t(48)) << 20;   // (GPU-54 G1.3) tight 2 MiB cap under HM_LOW_MEM=1
+}
+size_t memoClear() {
+    std::lock_guard<std::mutex> g(gMemoLock);
+    const size_t freed = gMemoBytes;
+    gMemo.clear();
+    gMemoOrder.clear();
+    gMemoBytes = 0;
+    return freed;
 }
 std::shared_ptr<const std::string> memoBlobFind(const std::string& key) {
     if (!memoOn() || key.empty()) return nullptr;
@@ -659,13 +683,14 @@ std::unique_ptr<CompiledStage> memoFind(const std::string& key) {
     return stageCacheParse(*blob);
 }
 void memoKeep(const std::string& key, std::string blob) {
-    if (!memoOn() || key.empty() || blob.size() > memoLimit()) return;
+    const size_t limit = memoLimit();
+    if (!memoOn() || key.empty() || blob.size() > limit) return;
     std::lock_guard<std::mutex> g(gMemoLock);
     if (gMemo.count(key) != 0) return;
     gMemoBytes += blob.size();
     gMemo.emplace(key, std::make_shared<const std::string>(std::move(blob)));
     gMemoOrder.push_back(key);
-    while (gMemoBytes > memoLimit() && !gMemoOrder.empty()) {
+    while (gMemoBytes > limit && !gMemoOrder.empty()) {
         auto it = gMemo.find(gMemoOrder.front());
         if (it != gMemo.end()) {
             gMemoBytes -= it->second->size();
@@ -848,18 +873,19 @@ FnCacheState& fnCacheState() {
     return *s;
 }
 size_t fnMemoLimit() {
-    static const size_t mb = [] { const char* e = getenv("HM_FN_MEMO_MB"); return e != nullptr && e[0] ? size_t(atoi(e)) : size_t(16); }();
-    return mb << 20;
+    if (const char* e = getenv("HM_FN_MEMO_MB"); e != nullptr && e[0] != 0) return size_t(std::max(0, atoi(e))) << 20;
+    return (envOn("HM_LOW_MEM", false) ? size_t(1) : size_t(16)) << 20;   // (GPU-54 G1.3) tight 1 MiB cap under HM_LOW_MEM=1
 }
 void fnMemoPut(const std::string& hex, const std::string& blob) {
-    if (blob.size() > fnMemoLimit()) return;
+    const size_t limit = fnMemoLimit();
+    if (blob.size() > limit) return;
     FnCacheState& s = fnCacheState();
     std::lock_guard<std::mutex> g(s.lock);
     if (s.memo.count(hex) != 0) return;
     s.memoBytes += blob.size();
     s.memo.emplace(hex, blob);
     s.order.push_back(hex);
-    while (s.memoBytes > fnMemoLimit() && !s.order.empty()) {
+    while (s.memoBytes > limit && !s.order.empty()) {
         auto it = s.memo.find(s.order.front());
         if (it != s.memo.end()) {
             s.memoBytes -= it->second.size();
@@ -867,6 +893,15 @@ void fnMemoPut(const std::string& hex, const std::string& blob) {
         }
         s.order.pop_front();
     }
+}
+size_t fnMemoClear() {
+    FnCacheState& s = fnCacheState();
+    std::lock_guard<std::mutex> g(s.lock);
+    const size_t freed = s.memoBytes;
+    s.memo.clear();
+    s.order.clear();
+    s.memoBytes = 0;
+    return freed;
 }
 }  // namespace
 
@@ -945,19 +980,27 @@ bool fnCacheLoad(const void* key, size_t keyLen, std::string* outBlob) {
     }
     const int64_t t0 = hakios::trace::nowNs();
     std::string blob;
-    // 1. mmap'd packed seed (kind=2): zero-syscall RAM binary search
+    // 1. mmap'd packed seed (kind=2): zero-syscall RAM binary search (zero-copy view; under HM_LOW_MEM=1 avoid duplicating clean mmap pages into dirty heap memo)
     const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+    const bool lowMem = envOn("HM_LOW_MEM", false);
     for (const char* p = seed; p != nullptr && *p != 0;) {
         const char* colon = strchr(p, ':');
         const std::string sd(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (sd.empty()) continue;
-        if (seedPackFind(sd, 2, hex, &blob)) {
+        const uint8_t* ptr = nullptr;
+        size_t sz = 0;
+        if (seedPackView(sd, 2, hex, &ptr, &sz)) {
             const int64_t dur = hakios::trace::nowNs() - t0;
             s.totals[1].fetch_add(1, std::memory_order_relaxed);
             s.totals[3].fetch_add(uint64_t(dur), std::memory_order_relaxed);
-            fnMemoPut(hex, blob);
-            if (outBlob != nullptr) *outBlob = std::move(blob);
+            if (!lowMem) {
+                std::string copy(reinterpret_cast<const char*>(ptr), sz);
+                fnMemoPut(hex, copy);
+                if (outBlob != nullptr) *outBlob = std::move(copy);
+            } else if (outBlob != nullptr) {
+                outBlob->assign(reinterpret_cast<const char*>(ptr), sz);
+            }
             return true;
         }
     }
@@ -1021,6 +1064,10 @@ void fnCacheSave(const void* key, size_t keyLen, const void* blob, size_t blobLe
 void fnCacheTotals(uint64_t out[4]) {
     FnCacheState& s = fnCacheState();
     for (int i = 0; i < 4; i++) out[i] = s.totals[i].load(std::memory_order_relaxed);
+}
+
+size_t trimCompilerCaches() {
+    return comp::memoClear() + fnMemoClear();
 }
 
 // --- (GPU-55 G1.6) MTLBinaryArchive serialized container & lookup store ---------------------------------

@@ -145,8 +145,12 @@ struct CompiledProgram {
     std::string name;   // "vs+fs"
 };
 
-// whether a compiler is in this build
+// whether a compiler is in this build (lightweight chip-table check; does NOT instantiate ir3_compiler)
 bool hasCompiler();
+// (GPU-54 G1.3) Number of ir3_compiler_create() calls made in this process (0 until first shader cache miss / compile).
+uint64_t compilerCreateCount();
+// (GPU-54 G1.3) Evict in-memory stage & specialized-function cache memos to reclaim dirty heap RAM; returns bytes freed.
+size_t trimCompilerCaches();
 
 // A function constant's value as the pipeline supplies it (MTLFunctionConstantValues): INDEX is the module's
 // [[function_constant(n)]], BITS the value as the bits of its type -- a bool 0 or 1, an integer or a float its own bits

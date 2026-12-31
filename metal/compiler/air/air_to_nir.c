@@ -1634,10 +1634,10 @@ translate_control_point_call(struct air_ctx *c, const struct air_inst *in)
    v->num_elems = rt->num_members;
    v->elems = rzalloc_array(c->mem_ctx, struct air_val *, rt->num_members);
    unsigned m = 0;
-   for (unsigned loc = 0; loc < ARRAY_SIZE(c->cp_vars) && m < rt->num_members; loc++) {
-      if (!c->cp_vars[loc])
+   for (unsigned i = 0; i < c->cp_var_count && m < rt->num_members; i++) {
+      if (!c->cp_vars[i])
          continue;
-      nir_deref_instr *d = nir_build_deref_array(&c->b, nir_build_deref_var(&c->b, c->cp_vars[loc]),
+      nir_deref_instr *d = nir_build_deref_array(&c->b, nir_build_deref_var(&c->b, c->cp_vars[i]),
                                                  nir_u2u32(&c->b, index));
       nir_def *x = nir_load_deref(&c->b, d);
       v->elems[m] = air_val_ssa(c, fit(c, x, rt->members[m]));
@@ -3887,25 +3887,59 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       const struct air_type *rt = c->cp_fn->fn_type ? c->cp_fn->fn_type->elem : NULL;
       if (!rt || rt->kind != AIR_TYPE_STRUCT)
          return air_error(c, "interface: a control point function that returns no struct");
+      c->cp_var_count = 0;
       for (unsigned k = 3, m = 0; k < node->num_ops && m < rt->num_members; k++, m++) {
          const struct air_md *an = node->ops[k];
          uint64_t loc = 0;
          if (!an || an->kind != AIR_MD_NODE || !md_key_int(an, "air.location_index", &loc) ||
-             loc >= ARRAY_SIZE(c->cp_vars))
-            return air_error(c, "interface: a control point attribute without a location");
+             loc >= 31 || m >= ARRAY_SIZE(c->cp_vars))
+            return air_error(c, "interface: a control point attribute without a valid location");
          const struct air_type *mt = rt->members[m];
-         const struct glsl_type *et = glsl_vector_type(air_type_is_float(air_type_scalar(mt))
-                                                          ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT,
-                                                       air_nir_components(mt));
+         const bool is_float = air_type_is_float(air_type_scalar(mt));
+         const unsigned comps = air_nir_components(mt);
+         const unsigned bits = air_nir_bit_size(c, mt);
+         const struct glsl_type *et = glsl_vector_type(is_float ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, comps);
          nir_variable *v = nir_variable_create(c->nir, nir_var_shader_in,
-                                               glsl_array_type(et, c->cp_count, 0),
+                                               glsl_array_type(et, MAX2(c->cp_count, 1u), 0),
                                                md_key_str(an, "air.arg_name"));
          v->data.location = VARYING_SLOT_VAR0 + (unsigned)loc;
          v->data.driver_location = c->nir->num_inputs++;
-         c->cp_vars[loc] = v;
+         c->cp_vars[m] = v;
+         c->cp_var_count = m + 1;
+         add_vertex_attribute(c, an, (unsigned)loc, comps, bits, is_float, true, v->data.driver_location);
+         c->info->cp_attributes_read |= 1u << (unsigned)loc;
       }
       struct air_ptr np = { .class = AIR_PTR_NONE };
       c->params[param] = air_val_ptr(c, np);
+      return true;
+   }
+
+   /* (GPU-55 G3.7) A post-tessellation vertex function's per-patch [[stage_in]]
+    * attribute (`air.patch_input`, e.g. CoreRE vsRealityPbrOpenSubdiv's
+    * patchParam / tessellationHi / tessellationLo). Lowered to a NIR per-patch
+    * input at VARYING_SLOT_PATCH0 + loc (fetched by synthetic HS into tess_param_bo). */
+   if (md_key(node, "air.patch_input") >= 0) {
+      if (c->nir->info.stage != MESA_SHADER_TESS_EVAL)
+         return air_error(c, "interface: patch input outside a post-tessellation function");
+      uint64_t loc = 0;
+      if (!md_key_int(node, "air.location_index", &loc) || loc >= 30)
+         return air_error(c, "interface: a patch input without a valid location (0..29)");
+      const bool is_float = air_type_is_float(air_type_scalar(t));
+      const unsigned comps = air_nir_components(t);
+      const unsigned bits = air_nir_bit_size(c, t);
+      if (md_key(node, "air.arg_unused") >= 0) {
+         add_vertex_attribute(c, node, (unsigned)loc, comps, bits, is_float, false, ~0u);
+         c->params[param] = air_val_ssa(c, nir_undef(&c->b, comps, bits));
+         return true;
+      }
+      const struct glsl_type *et = glsl_vector_type(is_float ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, comps);
+      nir_variable *v = nir_variable_create(c->nir, nir_var_shader_in, et, md_key_str(node, "air.arg_name"));
+      v->data.patch = 1;
+      v->data.location = VARYING_SLOT_PATCH0 + (unsigned)loc;
+      v->data.driver_location = c->nir->num_inputs++;
+      add_vertex_attribute(c, node, (unsigned)loc, comps, bits, is_float, true, v->data.driver_location);
+      c->info->patch_attributes_read |= 1u << (unsigned)loc;
+      c->params[param] = air_val_ssa(c, fit(c, nir_load_var(&c->b, v), t));
       return true;
    }
 
@@ -10328,11 +10362,18 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       const char *kind = md_key_str(patch_node, "air.patch");
       uint64_t cps = 3;
       md_key_int(patch_node, "air.patch_control_point", &cps);
-      c.nir->info.tess._primitive_mode = kind && !strcmp(kind, "quad") ? TESS_PRIMITIVE_QUADS
-                                                                       : TESS_PRIMITIVE_TRIANGLES;
+      if (cps > 32)
+         return air_error(&c, "stage: patch control point count %u exceeds 32", (unsigned)cps),
+                ralloc_free(ctx), NULL;
+      const bool is_quad = kind && !strcmp(kind, "quad");
+      c.nir->info.tess._primitive_mode = is_quad ? TESS_PRIMITIVE_QUADS
+                                                 : TESS_PRIMITIVE_TRIANGLES;
       c.nir->info.tess.spacing = TESS_SPACING_EQUAL;   /* (the pipeline's tessellationPartitionMode) */
-      c.nir->info.tess.tcs_vertices_out = (uint8_t)cps;
+      c.nir->info.tess.tcs_vertices_out = (uint8_t)MAX2(cps, 1u);
       c.cp_count = (unsigned)cps;
+      c.info->is_tess_eval = true;
+      c.info->tess_patch_kind = is_quad ? 2 : 1;
+      c.info->tess_control_points = (uint8_t)cps;
    }
    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
    c.nir->info.internal = false;

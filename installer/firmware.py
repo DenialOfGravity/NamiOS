@@ -41,6 +41,7 @@ class FileRule:
 
 @dataclass(frozen=True)
 class FirmwareRules:
+    layout: str = ""                # stock layout preset ("google-factory", "flat-images", "phone-only", or "")
     source: str = ""                # whose stock firmware it is
     url: str = ""
     archive: str = ""
@@ -88,6 +89,49 @@ def _gpu_patterns(files: Iterable[str]) -> list[str]:
 
 _QCOM_SOC_PREFIXES = ("sm", "sdm", "msm", "apq", "qcm", "qcs", "sc")
 
+# Named [stock].layout presets so non-Google Qualcomm packs (OnePlus, Xiaomi, Nothing, Motorola,
+# or live-device-only pulls) do not inherit Google factory ZIP nested-archive defaults (SYS-68).
+_STOCK_LAYOUT_PRESETS: Mapping[str, Mapping[str, str]] = {
+    "google-factory": {
+        "source": "Google",
+        "archive": "{codename}-*-factory-*.zip",
+        "image_zip": "image-{codename}-*.zip",
+        "vendor": "vendor.img",
+        "modem": "radio-{codename}-*.img",
+    },
+    "flat-images": {
+        "source": "",
+        "url": "",
+        "archive": "{codename}-*.zip",
+        "image_zip": "",
+        "vendor": "vendor.img",
+        "modem": "modem.img",
+    },
+    "phone-only": {
+        "source": "",
+        "url": "",
+        "archive": "",
+        "image_zip": "",
+        "vendor": "vendor.img",
+        "modem": "",
+    },
+}
+
+
+def _merge_stock(shared_stock: Mapping[str, Any], own_stock: Mapping[str, Any], where: str) -> dict[str, Any]:
+    """Merge shared + device [stock], applying an explicit [stock].layout preset when requested."""
+    layout = str(own_stock.get("layout", "")).strip().lower()
+    if layout:
+        if layout not in _STOCK_LAYOUT_PRESETS:
+            valid = ", ".join(sorted(_STOCK_LAYOUT_PRESETS))
+            raise InstallerError(f"{where}: unknown [stock].layout {layout!r} (expected one of: {valid}).")
+        merged = {**shared_stock, **_STOCK_LAYOUT_PRESETS[layout], **own_stock}
+        merged["layout"] = layout
+        return merged
+    merged = {**shared_stock, **own_stock}
+    merged.setdefault("layout", str(shared_stock.get("layout", "")).strip().lower())
+    return merged
+
 
 def _is_qcom_soc(soc: str, soc_vendor: str = "") -> bool:
     v = soc_vendor.strip().lower()
@@ -128,8 +172,13 @@ def load_firmware_rules(
         if unknown := drop - {f["id"] for f in shared["files"]}:
             raise InstallerError(f"{where}: leave_out names {min(unknown)!r}, which firmware-{base}.toml does not have.")
         kept = [mine.pop(f["id"], f) for f in shared["files"] if f["id"] not in drop]
-        doc = {"stock": {**shared["stock"], **doc.get("stock", {})}, "phone": {**shared["phone"], **doc.get("phone", {})},
-               "files": [*kept, *mine.values()]}
+        doc = {
+            "stock": _merge_stock(shared.get("stock", {}), doc.get("stock", {}), where),
+            "phone": {**shared["phone"], **doc.get("phone", {})},
+            "files": [*kept, *mine.values()],
+        }
+    elif "stock" in doc:
+        doc = {**doc, "stock": _merge_stock({}, doc["stock"], where)}
 
     def fill(text: Any) -> str:
         return str(text).replace("{codename}", codename)
@@ -165,6 +214,7 @@ def load_firmware_rules(
         return check(str(name), _PARTITION, "the partition") if name else ""
 
     return FirmwareRules(
+        layout=str(stock.get("layout", "")),
         source=str(stock.get("source", "")), url=fill(stock.get("url", "")), archive=fill(stock.get("archive", "")),
         image_zip=fill(stock.get("image_zip", "")), vendor=fill(stock.get("vendor", "vendor.img" if doc else "")), modem=fill(stock.get("modem", "")),
         modem_partition=partition(on_phone.get("modem")), persist_partition=partition(on_phone.get("persist")),

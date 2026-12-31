@@ -82,11 +82,12 @@ now_us(void)
 /* ---- Board audio descriptor, external codec ops, and TX TDM pins (SYS-15) ---- */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_qcom_audio_cfg.h"
 #include "nami_audio.h"
 #include "nami_tlmm.h"
 #include "nami_kpi.h"
 
-static struct nami_audio_cfg mic_acfg;
+static struct nami_qcom_audio_cfg mic_acfg;
 static bool mic_acfg_ok;
 static uint32_t mic_gain = 23;                   /* ADC capture volume (0..63) */
 static uint32_t gain_applied = 23;               /* what the external codec has now */
@@ -98,7 +99,7 @@ mic_ensure_cfg(void)
 	if (mic_acfg_ok) {
 		return true;
 	}
-	if (!nami_board_audio_cfg(&mic_acfg) || mic_acfg.tx.port_id == 0 || mic_acfg.tx.rate == 0) {
+	if (!nami_qcom_audio_cfg_load(&mic_acfg) || mic_acfg.tx.port_id == 0 || mic_acfg.tx.rate == 0) {
 		SAY("missing [audio] TX board config, skipping\n");
 		return false;
 	}
@@ -114,8 +115,8 @@ mic_needs_codec(void)
 
 /* ---- TX TDM pins (APPS TLMM or LPI TLMM from board [audio] descriptor) ---- */
 
-static uint32_t pins_found[NAMI_AUDIO_MAX_PINS];
-static uint32_t pins_found_dir[NAMI_AUDIO_MAX_PINS];
+static uint32_t pins_found[NAMI_QCOM_AUDIO_MAX_PINS];
+static uint32_t pins_found_dir[NAMI_QCOM_AUDIO_MAX_PINS];
 static vm_offset_t mic_lpi_va;
 static bool pins_taken;
 
@@ -138,12 +139,12 @@ mic_lpi_wr(vm_offset_t p, uint32_t v)
 static void
 pins_on(void)
 {
-	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
-	unsigned cnt = tx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : tx->pin_count;
-	if (tx->pin_bus == NAMI_AUDIO_PIN_NONE || cnt == 0) {
+	const struct nami_qcom_audio_port_cfg *tx = &mic_acfg.tx;
+	unsigned cnt = tx->pin_count > NAMI_QCOM_AUDIO_MAX_PINS ? NAMI_QCOM_AUDIO_MAX_PINS : tx->pin_count;
+	if (tx->pin_bus == NAMI_QCOM_AUDIO_PIN_NONE || cnt == 0) {
 		return;
 	}
-	if (tx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+	if (tx->pin_bus == NAMI_QCOM_AUDIO_PIN_APPS) {
 		for (unsigned i = 0; i < cnt; i++) {
 			unsigned pin = (unsigned)tx->pin_first + i;
 			pins_found[i] = nami_gpio_cfg_raw_read(pin);
@@ -153,7 +154,7 @@ pins_on(void)
 		SAY("APPS TLMM %u..%u (TX TDM func=%u drv=%u): first was %#x now %#x\n",
 		    tx->pin_first, (unsigned)tx->pin_first + cnt - 1u, tx->pin_func, tx->pin_drive,
 		    pins_found[0], nami_gpio_cfg_raw_read(tx->pin_first));
-	} else if (tx->pin_bus == NAMI_AUDIO_PIN_LPI) {
+	} else if (tx->pin_bus == NAMI_QCOM_AUDIO_PIN_LPI) {
 		uint64_t lpi_pa = 0;
 		if (!nami_soc_pa(NAMI_PA_LPI_TLMM, &lpi_pa)) {
 			SAY("missing lpi_tlmm board address for TX pins\n");
@@ -185,13 +186,13 @@ pins_off(void)
 	if (!pins_taken) {
 		return;
 	}
-	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
-	unsigned cnt = tx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : tx->pin_count;
-	if (tx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+	const struct nami_qcom_audio_port_cfg *tx = &mic_acfg.tx;
+	unsigned cnt = tx->pin_count > NAMI_QCOM_AUDIO_MAX_PINS ? NAMI_QCOM_AUDIO_MAX_PINS : tx->pin_count;
+	if (tx->pin_bus == NAMI_QCOM_AUDIO_PIN_APPS) {
 		for (unsigned i = 0; i < cnt; i++) {
 			nami_gpio_cfg_raw_write((unsigned)tx->pin_first + i, pins_found[i]);
 		}
-	} else if (tx->pin_bus == NAMI_AUDIO_PIN_LPI && mic_lpi_va != 0) {
+	} else if (tx->pin_bus == NAMI_QCOM_AUDIO_PIN_LPI && mic_lpi_va != 0) {
 		for (unsigned i = 0; i < cnt; i++) {
 			mic_lpi_wr(mic_lpi_va + 0x1000u * i, pins_found[i]);
 			mic_lpi_wr(mic_lpi_va + 0x1000u * i + 4u, pins_found_dir[i] & 2u);
@@ -346,7 +347,7 @@ mic_read(unsigned period)
 static bool
 afe_on(void)
 {
-	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	const struct nami_qcom_audio_port_cfg *tx = &mic_acfg.tx;
 	uint32_t rate = tx->rate ? tx->rate : MIC_RATE;
 	struct {
 		uint32_t version, id, hz;
@@ -377,7 +378,7 @@ afe_on(void)
 		uint32_t align;
 		uint16_t offsets[8];
 	} __attribute__((packed)) mapping = { 1, tx->channels, tx->bits, 0, { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	for (unsigned i = 0; i < NAMI_AUDIO_MAX_SLOTS_OFF; i++) {
+	for (unsigned i = 0; i < NAMI_QCOM_AUDIO_MAX_SLOTS_OFF; i++) {
 		mapping.offsets[i] = tx->slot_offsets[i];
 	}
 	uint16_t start[2] = { tx->port_id, 0 };
@@ -412,7 +413,7 @@ afe_on(void)
 static bool
 path_on(void)
 {
-	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	const struct nami_qcom_audio_port_cfg *tx = &mic_acfg.tx;
 	uint32_t rate = tx->rate ? tx->rate : MIC_RATE;
 	struct {
 		uint16_t pool, regions;
@@ -484,7 +485,7 @@ path_on(void)
 static void
 dsp_off(void)
 {
-	const struct nami_audio_port_cfg *tx = &mic_acfg.tx;
+	const struct nami_qcom_audio_port_cfg *tx = &mic_acfg.tx;
 	uint32_t rate = tx->rate ? tx->rate : MIC_RATE;
 	uint16_t stop[2] = { tx->port_id, 0 };
 	struct {

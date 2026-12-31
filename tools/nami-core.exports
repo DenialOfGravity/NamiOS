@@ -47,9 +47,15 @@ _nami_board_boot_video
 _nami_board_codename
 _nami_board_dram
 _nami_board_gpu_model
+_nami_board_prop_data
 _nami_board_prop_str
+_nami_board_prop_u32
+_nami_board_prop_u32_pair
 _nami_board_prop_u64
 _nami_board_soc
+_nami_board_soc_irq
+_nami_board_soc_pa
+_nami_board_soc_stream
 _nami_board_wlan_bdf
 _nami_broadcast_timer_register
 _nami_bt_register_driver

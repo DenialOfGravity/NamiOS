@@ -649,12 +649,23 @@ sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 	if (!is_telephony) {
 		return;
 	}
-	if (is_locd && sweet_locd_noice && nami_ios_image_main(p, &exe)) {
-		nami_ios_patch(p, &exe, NAMI_IOS_GNSS_ICE, IOS_RETURN(0), 2);
-		bool bb_is_qmi = (nami_bb_proto() == NAMI_BB_PROTO_QMI_QMUX);
-		if (sweet_locd_qmi && (sweet_abp_flags & ABP_BIT_SERVICES) && (bb_is_qmi || sweet_locd_qmi_forced)) {
+	struct nami_abp_patch_plan plan = nami_abp_compute_patch_plan(
+	    nami_ios_baseband_patch_mode(),
+	    sweet_locd_noice != 0,
+	    sweet_locd_qmi != 0,
+	    sweet_locd_qmi_forced,
+	    (sweet_abp_flags & ABP_BIT_SERVICES) != 0,
+	    nami_bb_proto() == NAMI_BB_PROTO_QMI_QMUX);
+	if (is_locd && nami_ios_image_main(p, &exe)) {
+		if (plan.patch_gnss_ice_off) {
+			nami_ios_patch(p, &exe, NAMI_IOS_GNSS_ICE, IOS_RETURN(0), 2);
+		}
+		if (plan.patch_gnss_qmi_on) {
 			nami_ios_patch(p, &exe, NAMI_IOS_GNSS_QMI, IOS_RETURN(1), 2);
 		}
+	}
+	if (!plan.patch_qcom_mav17) {
+		return;
 	}
 	if (!(sweet_abp_flags & (ABP_BIT_SERVICES | ABP_BIT_FAKEBOOT)) || cache_start == 0) {
 		return;

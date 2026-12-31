@@ -82,6 +82,7 @@ bool gFastAbi = true;                   // (GPU-51 Perf #9) advertise BoAllocMap
 bool gQueuePriorityAbi = true;          // (GPU-54) advertise NativeAdrenoParamsQueuePriority
 bool gSharedEventAbi = true;            // (GPU-54 G1.4) advertise NativeAdrenoParamsSharedEvent
 bool gBoPurgeableAbi = true;            // (GPU-54 G4.2) advertise NativeAdrenoParamsBoPurgeable
+bool gSubmitBatchAbi = true;            // (GPU-55 G4.6a) advertise NativeAdrenoParamsSubmitBatch
 bool gFenceRingTagging = false;         // (GPU-54) encode 2-bit ring tag in Submit fences
 // one service per installed FakeGpu (tests make several rigs at once); the newest is what IOServiceOpen opens, and a
 // connection is the service's index + 0x4147 << 8
@@ -157,7 +158,8 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
                     (gFastAbi ? (NativeAdrenoParamsWaitFenceStatus | NativeAdrenoParamsBoAllocMap) : 0u) |
                     (gQueuePriorityAbi ? uint32_t(NativeAdrenoParamsQueuePriority) : 0u) |
                     (gSharedEventAbi ? uint32_t(NativeAdrenoParamsSharedEvent) : 0u) |
-                    (gBoPurgeableAbi ? uint32_t(NativeAdrenoParamsBoPurgeable) : 0u);
+                    (gBoPurgeableAbi ? uint32_t(NativeAdrenoParamsBoPurgeable) : 0u) |
+                    (gSubmitBatchAbi ? uint32_t(NativeAdrenoParamsSubmitBatch) : 0u);
         rp->max_bo_bytes = 1ull << NativeAdrenoAbiMaxBoBytesShift;
         return kIOReturnSuccess;
     }
@@ -527,6 +529,144 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         }
         return kIOReturnSuccess;
     }
+    case NativeAdrenoMethodSubmitBatch: {
+        if (!gSubmitBatchAbi) { s.counts.unsupported++; return kIOReturnUnsupported; }
+        IN(NativeAdrenoAbiSubmitBatch);
+        OUT(NativeAdrenoAbiSubmitBatchReply);
+        if (rq->count == 0 || rq->count > NativeAdrenoAbiMaxBatchSubmits ||
+            (rq->flags & ~NativeAdrenoBatchContinueOnError) != 0) {
+            return kIOReturnBadArgument;
+        }
+        const bool contOnErr = (rq->flags & NativeAdrenoBatchContinueOnError) != 0;
+        const uint32_t prioMask = gQueuePriorityAbi ? NativeAdrenoAbiSubmitPriorityMask : 0u;
+        const uint32_t disallowedFlags = NativeAdrenoAbiSubmitBoListFlag |
+                                         NativeAdrenoAbiSubmitKernelCoherent |
+                                         NativeAdrenoAbiSubmitEventListFlag;
+        s.counts.batchSubmits++;
+        for (uint32_t idx = 0; idx < rq->count; idx++) {
+            const NativeAdrenoAbiSubmit& item = rq->items[idx];
+            IOReturn ir = kIOReturnSuccess;
+            uint32_t retFence = 0;
+            if (item.buffer_count == 0 || item.buffer_count > NativeAdrenoAbiMaxBuffers ||
+                (item.flags & disallowedFlags) != 0 ||
+                ((item.reserved & ~prioMask) && !gFlagsAccepted) ||
+                (item.reserved & 0xfeu & ~prioMask)) {
+                ir = kIOReturnBadArgument;
+            } else {
+                uint32_t effPrio = (item.flags & prioMask) >> NativeAdrenoAbiSubmitPriorityShift;
+                if (effPrio > NativeAdrenoPriorityCompositor) {
+                    ir = kIOReturnBadArgument;
+                } else {
+                    if (effPrio == NativeAdrenoPriorityDefault && item.queue != 0) {
+                        auto qit = s.queues.find(item.queue);
+                        if (qit != s.queues.end()) effPrio = qit->second;
+                    }
+                    uint32_t targetRing = 2u;
+                    if ((item.flags & NativeAdrenoAbiSubmitWritesDisplay) != 0 || effPrio == NativeAdrenoPriorityCompositor) targetRing = 0u;
+                    else if (effPrio == NativeAdrenoPriorityHigh) targetRing = 1u;
+                    else if (effPrio == NativeAdrenoPriorityLow) targetRing = 3u;
+                    if (targetRing != 0u && s.throttled) {
+                        s.counts.throttledSubmits++;
+                        ir = kIOReturnNotPermitted;
+                    } else {
+                        std::vector<MsmSubmitBo> bos;
+                        std::vector<Bo*> usedBos;
+                        std::vector<MsmSubmitCmd> cmds(item.buffer_count);
+                        for (uint32_t i = 0; i < item.buffer_count && ir == kIOReturnSuccess; i++) {
+                            const NativeAdrenoAbiSubmitBuffer& ib = item.buffers[i];
+                            if ((ib.iova & 3) || (ib.bytes & 3) || ib.bytes == 0 || ib.iova < kWinBase ||
+                                ib.bytes > kWinSize || ib.iova - kWinBase > kWinSize - ib.bytes) {
+                                ir = kIOReturnBadArgument;
+                                break;
+                            }
+                            if (ib.handle != 0) {
+                                auto hit = s.bos.find(ib.handle);
+                                if (hit != s.bos.end() && hit->second.purged) {
+                                    ir = kIOReturnNotReady;
+                                    break;
+                                }
+                            }
+                            Bo* holder = nullptr;
+                            for (auto& [h, b] : s.bos) {
+                                if (b.iova != 0 && ib.iova >= b.iova && ib.bytes <= b.bytes && ib.iova - b.iova <= b.bytes - ib.bytes) {
+                                    if (b.purged) {
+                                        ir = kIOReturnNotReady;
+                                        break;
+                                    }
+                                    holder = &b;
+                                }
+                            }
+                            if (ir != kIOReturnSuccess) break;
+                            if (holder == nullptr) {
+                                ir = kIOReturnBadArgument;
+                                break;
+                            }
+                            usedBos.push_back(holder);
+                            uint32_t bi = 0;
+                            for (; bi < bos.size(); bi++) if (bos[bi].handle == holder->fakeHandle) break;
+                            if (bi == bos.size()) bos.push_back(MsmSubmitBo{kSubmitBoRead, holder->fakeHandle, holder->iova});
+                            cmds[i].type = kSubmitCmdBuf;
+                            cmds[i].submit_idx = bi;
+                            cmds[i].submit_offset = uint32_t(ib.iova - holder->iova);
+                            cmds[i].size = uint32_t(ib.bytes);
+                        }
+                        if (ir == kIOReturnSuccess) {
+                            MsmGemSubmit sub{};
+                            sub.flags = kPipe3D;
+                            sub.nr_bos = uint32_t(bos.size());
+                            sub.nr_cmds = item.buffer_count;
+                            sub.bos = uint64_t(uintptr_t(bos.data()));
+                            sub.cmds = uint64_t(uintptr_t(cmds.data()));
+                            sub.fence_fd = -1;
+                            if (int e = gpu.call(kGemSubmit, &sub, sizeof(sub))) {
+                                ir = kr(e);
+                            } else {
+                                retFence = sub.fence;
+                                if (gFenceRingTagging) {
+                                    uint32_t seq = (s.ringSeq[targetRing] + 1u) & NativeAdrenoFenceSeqMask;
+                                    if (seq == 0 || seq == NativeAdrenoFenceSeqMask) seq = 1u;
+                                    s.ringSeq[targetRing] = seq;
+                                    retFence = (targetRing << NativeAdrenoFenceRingShift) | seq;
+                                    s.taggedToFakeFence[retFence] = sub.fence;
+                                }
+                                const uint32_t fRing = (retFence >> NativeAdrenoFenceRingShift) & (NativeAdrenoMaxRings - 1u);
+                                s.lastFence[fRing] = retFence;
+                                for (Bo* ub : usedBos) ub->lastFence[fRing] = retFence;
+                                if (item.reserved & 1u) s.counts.flaggedSubmits++;
+                                s.counts.lastSubmitFlags = item.reserved;
+                                s.counts.lastSubmitQueue = item.queue;
+                                s.counts.lastSubmitPriority = effPrio;
+                                s.counts.lastSubmitIova = item.buffers[0].iova;
+                                s.counts.lastSubmitBytes = item.buffers[0].bytes;
+                                s.counts.lastSubmitFence = retFence;
+                                s.counts.batchItemsSubmitted++;
+                            }
+                        }
+                    }
+                }
+            }
+            rp->items[idx].status = int32_t(ir);
+            if (ir == kIOReturnSuccess) {
+                rp->items[idx].fence = retFence;
+                rp->submitted++;
+            } else {
+                rp->items[idx].fence = 0;
+                if (!contOnErr) {
+                    for (uint32_t j = idx + 1; j < rq->count; j++) {
+                        rp->items[j].fence = 0;
+                        rp->items[j].status = int32_t(kIOReturnAborted);
+                    }
+                    break;
+                }
+            }
+        }
+        MsmParam fp{};
+        fp.param = kParamFaults;
+        gpu.call(kGetParam, &fp, sizeof(fp));
+        rp->faults = fp.value;
+        rp->suspends = 0;
+        return kIOReturnSuccess;
+    }
     case NativeAdrenoMethodWaitFence: {
         IN(NativeAdrenoAbiWaitFence);
         const int64_t at = gpu.nowNs() + int64_t(rq->timeout_ns);
@@ -674,6 +814,7 @@ void setRingSeq(uint32_t ring, uint32_t seq) {
 
 void setSharedEventAbi(bool on) { gSharedEventAbi = on; }
 void setBoPurgeableAbi(bool on) { gBoPurgeableAbi = on; }
+void setSubmitBatchAbi(bool on) { gSubmitBatchAbi = on; }
 
 uint32_t reclaimIdleBos() {
     std::lock_guard<std::recursive_mutex> g(gLock);

@@ -761,6 +761,21 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	}
 }
 
+/* (GPU-55 G3.4) Indirect command buffer descriptor slots in argument buffers */
+- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index
+{
+	uint64_t *w = [self hakiosSlot:index element:0 isData:NO];
+	if (w != NULL) *w = indirectCommandBuffer != nil ? [indirectCommandBuffer gpuResourceID]._impl : 0;
+}
+
+- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> *)buffers withRange:(NSRange)range
+{
+	if (buffers == NULL) return;
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setIndirectCommandBuffer:buffers[i] atIndex:range.location + i];
+	}
+}
+
 /* where the number with [[id(INDEX)]] lies in the set: the shader reads it there (the set is bound whole for it) */
 - (void *)constantDataAtIndex:(NSUInteger)index
 {
@@ -3198,6 +3213,8 @@ HM_REFUSES_OUT_LOUD
 	_kernel = kernel;
 	_label = [[descriptor label] copy];
 	_hakiosUniqueIdentifier = hm_next_resource_id();
+	_supportICB = (descriptor != nil && [descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)] &&
+		       [(MTLComputePipelineDescriptor *)descriptor supportIndirectCommandBuffers]) ? YES : NO;
 	return self;
 }
 
@@ -3305,6 +3322,9 @@ HM_REFUSES_OUT_LOUD
 	Class internal = objc_getClass("MTLComputePipelineDescriptorInternal");
 	id desc = internal != Nil ? [[internal alloc] init] : (id)[[MTLComputePipelineDescriptor alloc] init];
 	if (_label != nil) [desc setLabel:_label];
+	if (_supportICB && [desc respondsToSelector:@selector(setSupportIndirectCommandBuffers:)]) {
+		[(MTLComputePipelineDescriptor *)desc setSupportIndirectCommandBuffers:YES];
+	}
 	NamiMetalComputePipelineState *pso = [[NamiMetalComputePipelineState alloc] initWithHakiosDevice:_device kernel:k descriptor:desc];
 	[desc release];
 	[pso hakiosSetBitcode:_air constants:_constants count:_constantCount linkedNames:names air:airs types:types];
@@ -3317,7 +3337,7 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)staticThreadgroupMemoryLength { return hakios_metal_kernel_threadgroup_memory(_kernel); }
 - (id)device                                { return _device; }
 - (NSString *)label                         { return _label; }
-- (BOOL)supportIndirectCommandBuffers       { return NO; }   /* a dispatch's grid is read here, not by the GPU */
+- (BOOL)supportIndirectCommandBuffers       { return _supportICB; }
 /* -[_MTLComputePipelineState uniqueIdentifier] is an empty function body returning undefined x0 */
 - (uint64_t)uniqueIdentifier                { return _hakiosUniqueIdentifier; }
 - (NSUInteger)resourceIndex                 { return 0; }
@@ -3382,6 +3402,8 @@ HM_REFUSES_OUT_LOUD
 	_hakiosDevice = [device retain];
 	_program = program;
 	_hakiosUniqueIdentifier = hm_next_resource_id();
+	_supportICB = (descriptor != nil && [descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)] &&
+		       [descriptor supportIndirectCommandBuffers]) ? YES : NO;
 	return self;
 }
 
@@ -3998,6 +4020,7 @@ hm_spec_nearest(NSDictionary *seen, NSData *key, char *out, size_t size)
 
 	return rid;
 }
+- (BOOL)supportIndirectCommandBuffers       { return _supportICB; }
 /* Matches AGXA13FamilyRenderPipeline (0x18c402f04): 0 when there is no tile program */
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
 - (NSUInteger)resourceIndex                 { return 0; }

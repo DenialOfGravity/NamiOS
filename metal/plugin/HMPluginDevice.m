@@ -1401,6 +1401,15 @@ hm_prog_blend_cap_on(void)
 {
 	return [self supportsShaderBarycentricCoordinates];
 }
+/* (GPU-55 G3.7) Adreno 620 hardware tessellation (HS/DS/TFB, factor up to 64) */
+- (BOOL)supportsTessellation
+{
+	return (hm_parity_caps_on() && hm_device_3d_caps_on(self)) ? YES : NO;
+}
+- (NSUInteger)maxTessellationFactor
+{
+	return (hm_parity_caps_on() && hm_device_3d_caps_on(self)) ? 64u : 16u;
+}
 - (BOOL)supportsSharedTextureHandles
 {
 	return YES;
@@ -2509,6 +2518,15 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	if ([d maxVertexAmplificationCount] > 4) {
 		return [NSString stringWithFormat:@"maxVertexAmplificationCount %lu; up to 4 views are served", (unsigned long)[d maxVertexAmplificationCount]];
 	}
+	/* (GPU-55 G3.7) Hardware tessellation descriptor validation */
+	if ([d tessellationFactorFormat] != MTLTessellationFactorFormatHalf) {
+		return [NSString stringWithFormat:@"tessellationFactorFormat %lu; only MTLTessellationFactorFormatHalf (0) is served",
+						  (unsigned long)[d tessellationFactorFormat]];
+	}
+	if ([d maxTessellationFactor] > 64) {
+		return [NSString stringWithFormat:@"maxTessellationFactor %lu; up to 64 is served",
+						  (unsigned long)[d maxTessellationFactor]];
+	}
 	/* (GPU-55 G1.2) Linked visible functions (including AIR-backed binaryFunctions) are compiled into the stage.
 	 * Only refuse binaryFunctions that have no readable AIR bitcodeData. */
 	{
@@ -2736,6 +2754,21 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 		NSString *why2 = [NSString stringWithFormat:@"the vertex descriptor: %s", hakios_metal_error()];
 		hm_program_free(program);
 		return [self hakiosRefuse:error what:"a render pipeline" why:why2];
+	}
+	/* (GPU-55 G3.7) Configure A620 hardware tessellation (VS+HS synthesis) for post-tessellation vertex pipelines */
+	if (hakios_metal_program_is_tessellation(program)) {
+		if (hakios_metal_program_set_tessellation(program,
+				(unsigned)[descriptor tessellationPartitionMode],
+				(unsigned)[descriptor maxTessellationFactor],
+				[descriptor isTessellationFactorScaleEnabled] ? 1 : 0,
+				(unsigned)[descriptor tessellationFactorFormat],
+				(unsigned)[descriptor tessellationControlPointIndexType],
+				(unsigned)[descriptor tessellationFactorStepFunction],
+				(unsigned)[descriptor tessellationOutputWindingOrder]) != 0) {
+			NSString *why2 = [NSString stringWithFormat:@"tessellation pipeline setup: %s", hakios_metal_error()];
+			hm_program_free(program);
+			return [self hakiosRefuse:error what:"a render pipeline" why:why2];
+		}
 	}
 	{
 		MTLRenderPipelineColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];

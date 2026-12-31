@@ -2034,7 +2034,8 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
                hakios_metal_buffer* indexBuffer, unsigned indexType, uint64_t indexOffset, int baseVertex, unsigned baseInstance,
                hakios_metal_buffer* const* vsBuffers, const uint64_t* vsOffsets, unsigned vsCount, hakios_metal_buffer* const* fsBuffers,
                const uint64_t* fsOffsets, unsigned fsCount, hakios_metal_texture* const* fsTextures, unsigned fsTextureCount,
-               hakios_metal_sampler* const* fsSamplers, unsigned fsSamplerCount) {
+               hakios_metal_sampler* const* fsSamplers, unsigned fsSamplerCount,
+               const Draw::TessDraw* tessDraw = nullptr) {
     // an indirect draw's words in place of the counts (hakios_metal_cb_set_indirect): taken first, so that this draw
     // alone has them whether it is drawn or refused
     std::shared_ptr<Buffer> indirect = std::move(cb->indirect);
@@ -2149,9 +2150,19 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         cb->cb->refuse(whyYc);
         return -1;
     }
+    // (GPU-55 G3.7) Lazily synthesize VS/HS for post-tessellation render pipelines if not already compiled
+    if ((*progRef)->program.tess.enabled && !(*progRef)->program.tess.hasSynthesized) {
+        std::string whyTess;
+        Program& mp = (*progRef)->program;
+        if (!compileTessPipelineStages(*(*progRef)->vs, mp.vertexDescriptor, mp.tess.config, &mp.tess, &whyTess)) {
+            failed(whyTess);
+            cb->cb->refuse(whyTess);
+            return -1;
+        }
+    }
     // (GPU-55 G3.8) Check if any active vertex attribute's effective stride exceeds A620's 12-bit VFD_FETCH_STRIDE (4095);
     // if so, switch to a lazily compiled SSBO vertex-pulling variant. Strides <= 4095 skip this completely.
-    {
+    if (!(*progRef)->program.tess.enabled) {
         constexpr uint32_t kVertAttribGeneric0 = 15;   // Mesa 25.0.7 VERT_ATTRIB_GENERIC0 (matches render_encode.cpp)
         uint32_t pullMask = 0;
         const Stage& baseVs = (*progRef)->program.vs;
@@ -2265,6 +2276,15 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
     d.vertexStrideMask = cb->vsStrideMask;
     if (d.vertexStrideMask != 0) {
         for (uint32_t i = 0; i < kMaxVertexBuffers; i++) d.vertexStrides[i] = cb->vsStrides[i];
+    }
+    // (GPU-55 G3.7) Attach hardware tessellation draw parameters from encoder + drawPatches call.
+    if (tessDraw != nullptr) {
+        d.tess = *tessDraw;
+        d.tess.factorBuffer = cb->tessFactorBuffer.get();
+        d.tess.factorOffset = cb->tessFactorOffset;
+        d.tess.factorInstanceStride = cb->tessFactorInstanceStride;
+        d.tess.factorScale = cb->tessFactorScale;
+        if (cb->tessFactorBuffer != nullptr) cb->cb->keepOnce(cb->tessFactorBuffer);
     }
     {
         prof::Scope tCore(prof::kDeferCoreDraw);
@@ -2624,6 +2644,10 @@ void hakios_metal_cb_encoder_end(hakios_metal_cb* cb) {   // (redfin memless)
     }
     cb->vsStrideMask = 0;
     cb->ampCount = 1;
+    cb->tessFactorBuffer.reset();
+    cb->tessFactorOffset = 0;
+    cb->tessFactorInstanceStride = 0;
+    cb->tessFactorScale = 1.0f;
     cb->cb->encoderEnd();
 }
 
@@ -2690,6 +2714,10 @@ void runDeferredDraw(uint8_t kind, hakios_metal_cb* cb, DrawPost* j) {
 void runDeferredEncoderEnd(hakios_metal_cb* cb) {
     cb->vsStrideMask = 0;
     cb->ampCount = 1;
+    cb->tessFactorBuffer.reset();
+    cb->tessFactorOffset = 0;
+    cb->tessFactorInstanceStride = 0;
+    cb->tessFactorScale = 1.0f;
     cb->cb->encoderEnd();
 }
 void runDeferredCommit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
@@ -2972,6 +3000,169 @@ int hakios_metal_device_sample_timestamps(hakios_metal_device* dev, uint64_t* cp
         *gpu_ns = uint64_t((static_cast<unsigned __int128>(ticks) * 625u) / 12u);
     }
     return 0;
+}
+
+// --- (GPU-55 G3.7) Hardware tessellation (Adreno 620 HS/DS/TFB) -------------------------------------------
+int hakios_metal_program_set_tessellation(hakios_metal_program* p, unsigned partition_mode,
+                                          unsigned max_tessellation_factor, int factor_scale_enabled,
+                                          unsigned factor_format, unsigned cp_index_type,
+                                          unsigned factor_step_function, unsigned output_winding) {
+    if (p == nullptr || p->program == nullptr) {
+        failed("set_tessellation on null program");
+        return -1;
+    }
+    if (partition_mode > 3 || max_tessellation_factor == 0 || max_tessellation_factor > 64 ||
+        factor_format != 0 || cp_index_type > 2 || factor_step_function > 3 || output_winding > 1) {
+        failed("invalid tessellation pipeline descriptor parameters");
+        return -1;
+    }
+    TessConfig cfg{};
+    cfg.partitionMode = TessPartitionMode(partition_mode);
+    cfg.maxTessellationFactor = max_tessellation_factor;
+    cfg.factorScaleEnabled = factor_scale_enabled != 0;
+    cfg.factorFormat = factor_format;
+    cfg.cpIndexType = cp_index_type;
+    cfg.factorStep = TessFactorStep(factor_step_function);
+    cfg.outputWinding = output_winding;
+    Program& mp = p->program->program;
+    mp.tess.config = cfg;
+    mp.tess.hasSynthesized = false;
+    if (mp.tess.enabled && p->program->vs != nullptr) {
+        std::string why;
+        if (!compileTessPipelineStages(*p->program->vs, mp.vertexDescriptor, cfg, &mp.tess, &why)) {
+            failed(why);
+            return -1;
+        }
+    }
+    if (p->rot != nullptr) p->rot->invalidate();
+    return 0;
+}
+
+int hakios_metal_program_is_tessellation(hakios_metal_program* p) {
+    return (p != nullptr && p->program != nullptr && p->program->program.tess.enabled) ? 1 : 0;
+}
+
+void hakios_metal_cb_set_tessellation_factor_buffer(hakios_metal_cb* cb, hakios_metal_buffer* buffer,
+                                                    uint64_t offset, unsigned instance_stride) {
+    if (cb == nullptr) return;
+    std::shared_ptr<Buffer> buf = buffer != nullptr ? liveBuf(buffer) : nullptr;
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, buf = std::move(buf), offset, instance_stride] {
+            cb->tessFactorBuffer = buf;
+            cb->tessFactorOffset = offset;
+            cb->tessFactorInstanceStride = instance_stride;
+        });
+    }
+    cb->tessFactorBuffer = std::move(buf);
+    cb->tessFactorOffset = offset;
+    cb->tessFactorInstanceStride = instance_stride;
+}
+
+void hakios_metal_cb_set_tessellation_factor_scale(hakios_metal_cb* cb, float scale) {
+    if (cb == nullptr) return;
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, scale] { cb->tessFactorScale = scale; });
+    }
+    cb->tessFactorScale = scale;
+}
+
+static int drawPatchesImpl(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios_metal_render_pass* pass,
+                           const struct hakios_metal_viewport* viewport, const struct hakios_metal_scissor* scissor,
+                           unsigned cp_count, unsigned patch_start, unsigned patch_count,
+                           hakios_metal_buffer* patch_index_buffer, uint64_t patch_index_offset,
+                           hakios_metal_buffer* cp_index_buffer, uint64_t cp_index_offset,
+                           unsigned instance_count, unsigned base_instance,
+                           hakios_metal_buffer* const* vs_buffers, const uint64_t* vs_offsets, unsigned vs_count,
+                           hakios_metal_buffer* const* fs_buffers, const uint64_t* fs_offsets, unsigned fs_count,
+                           hakios_metal_texture* const* fs_textures, unsigned fs_texture_count,
+                           hakios_metal_sampler* const* fs_samplers, unsigned fs_sampler_count) {
+    if (cb == nullptr || p == nullptr || p->program == nullptr) {
+        failed("draw_patches with null command buffer or program");
+        return -1;
+    }
+    if (deferring(cb)) {
+        auto c = std::make_shared<DrawCopy>();
+        c->take(p, pass, viewport, scissor, vs_buffers, vs_offsets, vs_count, fs_buffers, fs_offsets, fs_count,
+                fs_textures, fs_texture_count, fs_samplers, fs_sampler_count);
+        std::shared_ptr<Buffer> piBuf = patch_index_buffer != nullptr ? liveBuf(patch_index_buffer) : nullptr;
+        std::shared_ptr<Buffer> cpBuf = cp_index_buffer != nullptr ? liveBuf(cp_index_buffer) : nullptr;
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [=] {
+            hakios_metal_buffer piWrap(piBuf), cpWrap(cpBuf);
+            refusedThere(cb, drawPatchesImpl(cb, &c->program, c->pass.get(), c->vp(), c->sc(),
+                                             cp_count, patch_start, patch_count,
+                                             piBuf ? &piWrap : nullptr, patch_index_offset,
+                                             cpBuf ? &cpWrap : nullptr, cp_index_offset,
+                                             instance_count, base_instance,
+                                             c->vs.get(), c->vso(), vs_count,
+                                             c->fs.get(), c->fso(), fs_count,
+                                             c->fsTextures.get(), fs_texture_count,
+                                             c->fsSamplers.get(), fs_sampler_count));
+        });
+        return 0;
+    }
+    std::shared_ptr<Buffer> piBuf = patch_index_buffer != nullptr ? liveBuf(patch_index_buffer) : nullptr;
+    if (piBuf != nullptr) cb->cb->keepOnce(piBuf);
+    Draw::TessDraw td{};
+    td.enabled = true;
+    td.patchControlPoints = cp_count;
+    td.patchStart = patch_start;
+    td.patchCount = patch_count;
+    td.patchIndexBuffer = piBuf.get();
+    td.patchIndexOffset = patch_index_offset;
+    unsigned indexType = 0;   // UInt16
+    if (cp_index_buffer != nullptr) {
+        const uint32_t cpType = p->program->program.tess.config.cpIndexType;
+        if (cpType == 2) indexType = 1;        // MTLTessellationControlPointIndexTypeUInt32 -> MTLIndexTypeUInt32
+        else if (cpType == 1) indexType = 0;   // MTLTessellationControlPointIndexTypeUInt16 -> MTLIndexTypeUInt16
+        else {
+            failed("drawIndexedPatches requires tessellationControlPointIndexType UInt16 or UInt32");
+            cb->cb->refuse(lastError);
+            return -1;
+        }
+    }
+    const int r = drawCommon(cb, p, pass, viewport, scissor, 3 /* kTriangle */, 0, 0, instance_count,
+                             cp_index_buffer, indexType, cp_index_offset, 0, base_instance,
+                             vs_buffers, vs_offsets, vs_count,
+                             fs_buffers, fs_offsets, fs_count,
+                             fs_textures, fs_texture_count, fs_samplers, fs_sampler_count, &td);
+    if (r == 0 && cp_index_buffer != nullptr) cb->cb->keepOnce(liveBuf(cp_index_buffer));
+    return r;
+}
+
+int hakios_metal_cb_draw_patches(hakios_metal_cb* cb, hakios_metal_program* program,
+                                 const struct hakios_metal_render_pass* pass, const struct hakios_metal_viewport* viewport,
+                                 const struct hakios_metal_scissor* scissor,
+                                 unsigned cp_count, unsigned patch_start, unsigned patch_count,
+                                 hakios_metal_buffer* patch_index_buffer, uint64_t patch_index_offset,
+                                 unsigned instance_count, unsigned base_instance,
+                                 hakios_metal_buffer* const* vs_buffers, const uint64_t* vs_offsets, unsigned vs_count,
+                                 hakios_metal_buffer* const* fs_buffers, const uint64_t* fs_offsets, unsigned fs_count,
+                                 hakios_metal_texture* const* fs_textures, unsigned fs_texture_count,
+                                 hakios_metal_sampler* const* fs_samplers, unsigned fs_sampler_count) {
+    return drawPatchesImpl(cb, program, pass, viewport, scissor, cp_count, patch_start, patch_count,
+                           patch_index_buffer, patch_index_offset, nullptr, 0, instance_count, base_instance,
+                           vs_buffers, vs_offsets, vs_count, fs_buffers, fs_offsets, fs_count,
+                           fs_textures, fs_texture_count, fs_samplers, fs_sampler_count);
+}
+
+int hakios_metal_cb_draw_indexed_patches(hakios_metal_cb* cb, hakios_metal_program* program,
+                                         const struct hakios_metal_render_pass* pass, const struct hakios_metal_viewport* viewport,
+                                         const struct hakios_metal_scissor* scissor,
+                                         unsigned cp_count, unsigned patch_start, unsigned patch_count,
+                                         hakios_metal_buffer* patch_index_buffer, uint64_t patch_index_offset,
+                                         hakios_metal_buffer* cp_index_buffer, uint64_t cp_index_offset,
+                                         unsigned instance_count, unsigned base_instance,
+                                         hakios_metal_buffer* const* vs_buffers, const uint64_t* vs_offsets, unsigned vs_count,
+                                         hakios_metal_buffer* const* fs_buffers, const uint64_t* fs_offsets, unsigned fs_count,
+                                         hakios_metal_texture* const* fs_textures, unsigned fs_texture_count,
+                                         hakios_metal_sampler* const* fs_samplers, unsigned fs_sampler_count) {
+    return drawPatchesImpl(cb, program, pass, viewport, scissor, cp_count, patch_start, patch_count,
+                           patch_index_buffer, patch_index_offset, cp_index_buffer, cp_index_offset, instance_count, base_instance,
+                           vs_buffers, vs_offsets, vs_count, fs_buffers, fs_offsets, fs_count,
+                           fs_textures, fs_texture_count, fs_samplers, fs_sampler_count);
 }
 
 // --- (GPU-55 G3.8) Dynamic vertex attribute strides -------------------------------------------------------

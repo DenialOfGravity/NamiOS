@@ -188,6 +188,11 @@ struct hakios_metal_cb {
     uint32_t ampCount = 1;                                             // (GPU-55 G3.10) multiview vertex amplification (1..4)
     uint32_t ampVpOff[4] = {};
     uint32_t ampRtOff[4] = {};
+    // (GPU-55 G3.7) Sticky render-encoder tessellation state
+    std::shared_ptr<Buffer> tessFactorBuffer;
+    uint64_t tessFactorOffset = 0;
+    uint32_t tessFactorInstanceStride = 0;
+    float tessFactorScale = 1.0f;
     std::shared_ptr<Buffer> indirect;  // hakios_metal_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // hakios_metal_cb_draw_time's, read at its first call (I 0)
     std::vector<CommandBuffer::TraceDraw> traceDraws; // (redfin hm-trace) hakios_metal_cb_trace_draw's, read at I 0

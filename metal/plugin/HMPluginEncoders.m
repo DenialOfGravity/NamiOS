@@ -3054,20 +3054,261 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	     indexOffset:0 baseVertex:0 baseInstance:0];
 }
 
+/* (GPU-55 G3.7) Hardware tessellation factor buffer, scale, and patch draws (direct + indirect) */
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride
+{
+	HMT(HMT_STATE, _commandBuffer);
+	hakios_metal_cb *cb = [self hakiosCb];
+	if (buffer == nil) {
+		hakios_metal_cb_set_tessellation_factor_buffer(cb, NULL, 0, 0);
+		return;
+	}
+	if (![buffer isKindOfClass:[NamiMetalBuffer class]]) {
+		hm_print("refused: tessellation factor buffer is a %s, not a buffer of this device; the next draw is failed\n",
+			 class_getName(object_getClass(buffer)));
+		snprintf(_refused, sizeof(_refused), "tessellation factor buffer is not from this device");
+		return;
+	}
+	if ([(NamiMetalBuffer *)buffer hakiosHasCallerBytes]) {
+		[(NamiMetalBuffer *)buffer hakiosBeginUseOn:_commandBuffer];
+	}
+	hakios_metal_cb_set_tessellation_factor_buffer(cb, [(NamiMetalBuffer *)buffer hakiosBuffer],
+						       (uint64_t)offset, (unsigned)instanceStride);
+}
+
+- (void)setTessellationFactorScale:(float)scale
+{
+	HMT(HMT_STATE, _commandBuffer);
+	hakios_metal_cb_set_tessellation_factor_scale([self hakiosCb], scale);
+}
+
+- (void)hakiosDrawPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount
+	 patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+  controlPointIndexBuffer:(id)cpIndexBuffer controlPointIndexBufferOffset:(NSUInteger)cpIndexBufferOffset
+	    instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance indexed:(BOOL)indexed
+{
+	hakios_metal_cb *cb = [self hakiosCb];
+	id indirectArgs = _indirectArgs;
+	NSUInteger indirectOffset = _indirectOffset;
+	_indirectArgs = nil;
+	if (_pipeline == nil) {
+		hm_print("refused: a patch draw with no render pipeline state; the command buffer is failed\n");
+		hakios_metal_cb_refuse(cb, "a patch draw with no render pipeline state");
+		return;
+	}
+	if (_refused[0] != '\0') {
+		hm_print("refused: this patch draw, because %s; the command buffer is failed\n", _refused);
+		hakios_metal_cb_refuse(cb, _refused);
+		return;
+	}
+	static __thread hakios_metal_buffer *vs[HM_MAX_BUFFERS], *fs[HM_MAX_BUFFERS];
+	static __thread hakios_metal_texture *fsTex[HM_MAX_TEXTURES], *vsTex[HM_MAX_TEXTURES];
+	static __thread hakios_metal_sampler *fsSamp[HM_MAX_SAMPLERS], *vsSamp[HM_MAX_SAMPLERS];
+	for (unsigned i = 0; i < _vsHighest; i++) {
+		vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] hakiosBuffer] : NULL;
+	}
+	for (unsigned i = 0; i < _fsHighest; i++) {
+		fs[i] = _fsBuffers[i] != nil ? [_fsBuffers[i] hakiosBuffer] : NULL;
+	}
+	for (unsigned i = 0; i < _fsHighestTexture; i++) {
+		fsTex[i] = _fsTextures[i] != nil ? [_fsTextures[i] hakiosSampledTexture] : NULL;
+	}
+	for (unsigned i = 0; i < _fsHighestSampler; i++) {
+		fsSamp[i] = _fsSamplers[i] != nil ? [_fsSamplers[i] hakiosSampler] : NULL;
+	}
+	for (unsigned i = 0; i < _vsHighestTexture; i++) {
+		vsTex[i] = _vsTextures[i] != nil ? [_vsTextures[i] hakiosSampledTexture] : NULL;
+	}
+	for (unsigned i = 0; i < _vsHighestSampler; i++) {
+		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
+	}
+	if (__builtin_expect(_vsVftMask != 0, 0)) {
+		for (uint32_t m = _vsVftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _vsHighest && _vsVfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_vsVfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_vsBuffers[i] release];
+					_vsBuffers[i] = snap;
+					_vsOffsets[i] = off;
+					vs[i] = [snap hakiosBuffer];
+					if (_hmFast) _hmVsH[i] = vs[i];
+				}
+			}
+		}
+	}
+	if (__builtin_expect(_fsVftMask != 0, 0)) {
+		for (uint32_t m = _fsVftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _fsHighest && _fsVfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_fsVfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_fsBuffers[i] release];
+					_fsBuffers[i] = snap;
+					_fsOffsets[i] = off;
+					fs[i] = [snap hakiosBuffer];
+					if (_hmFast) _hmFsH[i] = fs[i];
+				}
+			}
+		}
+	}
+	if (__builtin_expect(_vsCallerMask != 0, 0)) {
+		for (uint32_t m = _vsCallerMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _vsHighest && _vsBuffers[i] != nil) [_vsBuffers[i] hakiosBeginUseOn:_commandBuffer];
+		}
+	}
+	if (__builtin_expect(_fsCallerMask != 0, 0)) {
+		for (uint32_t m = _fsCallerMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _fsHighest && _fsBuffers[i] != nil) [_fsBuffers[i] hakiosBeginUseOn:_commandBuffer];
+		}
+	}
+	if (__builtin_expect(_vsHighestTexture != 0 || _vsHighestSampler != 0 || _vsTexSent, 0)) {
+		_vsTexSent = (_vsHighestTexture != 0 || _vsHighestSampler != 0);
+		hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
+	}
+	hakios_metal_program *program = [_pipeline hakiosProgramFor:fs offsets:_fsOffsets count:_fsHighest
+							  vsBuffers:vs vsOffsets:_vsOffsets vsCount:_vsHighest
+							offscreenRT:_hmOffscreenRT
+							 syncUsedMs:(_commandBuffer != nil ? &_commandBuffer->_hmSpecSyncMs : NULL)];
+	if (program == NULL) {
+		return;
+	}
+	hakios_metal_buffer *patchIdxBuf = NULL;
+	if (patchIndexBuffer != nil) {
+		if (![patchIndexBuffer isKindOfClass:[NamiMetalBuffer class]]) {
+			hm_print("refused: a patch draw with a patchIndexBuffer of class %s, not a buffer of this device\n",
+				 class_getName(object_getClass(patchIndexBuffer)));
+			hakios_metal_cb_refuse(cb, "a patch draw's patchIndexBuffer is not from this device");
+			return;
+		}
+		if ([(NamiMetalBuffer *)patchIndexBuffer hakiosHasCallerBytes]) {
+			[(NamiMetalBuffer *)patchIndexBuffer hakiosBeginUseOn:_commandBuffer];
+		}
+		patchIdxBuf = [(NamiMetalBuffer *)patchIndexBuffer hakiosBuffer];
+	}
+	hakios_metal_buffer *cpIdxBuf = NULL;
+	if (indexed) {
+		if (cpIndexBuffer == nil || ![cpIndexBuffer isKindOfClass:[NamiMetalBuffer class]]) {
+			hm_print("refused: an indexed patch draw without a valid controlPointIndexBuffer; the command buffer is failed\n");
+			hakios_metal_cb_refuse(cb, "an indexed patch draw requires a controlPointIndexBuffer from this device");
+			return;
+		}
+		if ([(NamiMetalBuffer *)cpIndexBuffer hakiosHasCallerBytes]) {
+			[(NamiMetalBuffer *)cpIndexBuffer hakiosBeginUseOn:_commandBuffer];
+		}
+		cpIdxBuf = [(NamiMetalBuffer *)cpIndexBuffer hakiosBuffer];
+	}
+	if (_pass.visibility_mode != 0) {
+		if (_visibilityBuffer != nil && [_visibilityBuffer hakiosHasCallerBytes]) {
+			[_visibilityBuffer hakiosBeginUseOn:_commandBuffer];
+		}
+		if (_visibilityCounted == nil) _visibilityCounted = [[NSMutableIndexSet alloc] init];
+		_pass.visibility_reset = ![_visibilityCounted containsIndex:(NSUInteger)(_pass.visibility_offset / 8)];
+	}
+	if (indirectArgs != nil) {
+		if (![indirectArgs isKindOfClass:[NamiMetalBuffer class]]) {
+			hm_print("refused: an indirect patch draw whose arguments are in a %s, not a buffer of this device\n",
+				 class_getName(object_getClass(indirectArgs)));
+			hakios_metal_cb_refuse(cb, "an indirect patch draw's arguments in a buffer that is not this device's");
+			return;
+		}
+		if ([(NamiMetalBuffer *)indirectArgs hakiosHasCallerBytes]) {
+			[(NamiMetalBuffer *)indirectArgs hakiosBeginUseOn:_commandBuffer];
+		}
+		hakios_metal_cb_set_indirect(cb, [(NamiMetalBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
+	}
+	if (__builtin_expect(_viewportCount > 1 || _scissorCount > 1, 0)) {
+		if (_viewportCount > 1) {
+			hakios_metal_cb_set_viewports(cb, _viewports, _viewportCount, _scissorCount > 1 ? _scissors : _hasScissor ? &_scissor : NULL,
+						      _scissorCount > 1 ? _scissorCount : _hasScissor ? 1 : 0);
+		} else {
+			struct hakios_metal_viewport vp[16];
+			struct hakios_metal_viewport base;
+			if (_hasViewport) {
+				base = _viewport;
+			} else {
+				hakios_metal_texture *ref = _pass.color0 != NULL ? _pass.color0 : _pass.depth != NULL ? _pass.depth : _pass.stencil;
+				const double rw = ref != NULL ? (double)hakios_metal_texture_width(ref) : 0.0;
+				const double rh = ref != NULL ? (double)hakios_metal_texture_height(ref) : 0.0;
+				base = (struct hakios_metal_viewport){ 0.0, 0.0, rw, rh, 0.0, 1.0 };
+			}
+			for (unsigned i = 0; i < _scissorCount && i < 16; i++) vp[i] = base;
+			hakios_metal_cb_set_viewports(cb, vp, _scissorCount, _scissors, _scissorCount);
+		}
+		_viewportsSent = YES;
+	} else if (__builtin_expect(_viewportsSent, 0)) {
+		hakios_metal_cb_set_viewports(cb, NULL, 0, NULL, 0);
+		_viewportsSent = NO;
+	}
+	if (__builtin_expect(_vsStrideMask != 0 || _vsStridesSent, 0)) {
+		hakios_metal_cb_set_vertex_strides(cb, _vsStrides, _vsStrideMask);
+		_vsStridesSent = (_vsStrideMask != 0);
+	}
+	if (__builtin_expect(_ampCount > 1 || _ampSent, 0)) {
+		hakios_metal_cb_set_vertex_amplification(cb, _ampCount > 1 ? _ampCount : 1u, _ampVpOff, _ampRtOff);
+		_ampSent = (_ampCount > 1);
+	}
+	int drawn;
+	if (indexed) {
+		drawn = hakios_metal_cb_draw_indexed_patches(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+							     (unsigned)patches, (unsigned)patchStart, (unsigned)patchCount,
+							     patchIdxBuf, (uint64_t)patchIndexBufferOffset,
+							     cpIdxBuf, (uint64_t)cpIndexBufferOffset,
+							     (unsigned)instances, (unsigned)baseInstance,
+							     vs, _vsOffsets, _vsHighest, fs, _fsOffsets, _fsHighest,
+							     fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+	} else {
+		drawn = hakios_metal_cb_draw_patches(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+						     (unsigned)patches, (unsigned)patchStart, (unsigned)patchCount,
+						     patchIdxBuf, (uint64_t)patchIndexBufferOffset,
+						     (unsigned)instances, (unsigned)baseInstance,
+						     vs, _vsOffsets, _vsHighest, fs, _fsOffsets, _fsHighest,
+						     fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+	}
+	if (drawn == 0 && _pass.visibility_mode != 0) {
+		[_visibilityCounted addIndex:(NSUInteger)(_pass.visibility_offset / 8)];
+	}
+	if (drawn != 0) {
+		hm_print("refused: a %spatch draw of %s, %lu CPs, %lu patch(es) from %lu, %lu instance(s): %s\n",
+			 indexed ? "indexed " : "", hakios_metal_program_name([_pipeline hakiosProgram]),
+			 (unsigned long)patches, (unsigned long)patchCount, (unsigned long)patchStart, (unsigned long)instances,
+			 hakios_metal_error());
+		hakios_metal_cb_refuse(cb, hakios_metal_error());
+		return;
+	}
+	_hmDraws++;
+	hm_spend_clears(&_pass);
+}
+
 - (void)drawPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
      patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	[self hakiosDrawPatches:patches patchStart:patchStart patchCount:patchCount patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
+		  instanceCount:instances baseInstance:baseInstance indexed:NO];
 }
 
 - (void)drawPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
      indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (indirectBuffer == nil) {
+		hm_print("refused: an indirect patch draw with no argument buffer; the command buffer is failed\n");
+		hakios_metal_cb_refuse([self hakiosCb], "an indirect patch draw with no argument buffer");
+		return;
+	}
+	_indirectArgs = indirectBuffer;
+	_indirectOffset = indirectBufferOffset;
+	[self hakiosDrawPatches:patches patchStart:0 patchCount:1 patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
+		  instanceCount:1 baseInstance:0 indexed:NO];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
@@ -3075,9 +3316,9 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
  controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer;
-	(void)controlPointIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	[self hakiosDrawPatches:patches patchStart:patchStart patchCount:patchCount patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:controlPointIndexBuffer
+  controlPointIndexBufferOffset:controlPointIndexBufferOffset instanceCount:instances baseInstance:baseInstance indexed:YES];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
@@ -3085,9 +3326,16 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	    indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
-	(void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (indirectBuffer == nil) {
+		hm_print("refused: an indirect indexed patch draw with no argument buffer; the command buffer is failed\n");
+		hakios_metal_cb_refuse([self hakiosCb], "an indirect indexed patch draw with no argument buffer");
+		return;
+	}
+	_indirectArgs = indirectBuffer;
+	_indirectOffset = indirectBufferOffset;
+	[self hakiosDrawPatches:patches patchStart:0 patchCount:1 patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:controlPointIndexBuffer
+  controlPointIndexBufferOffset:controlPointIndexBufferOffset instanceCount:1 baseInstance:0 indexed:YES];
 }
 
 /* the mesh draws are REAL in _MTLCommandEncoder (they re-send themselves), so they are overridden rather than left to

@@ -412,9 +412,10 @@ struct air_ctx {
    unsigned num_computed_locations;
    nir_load_const_instr *tg_bases_block;   /* the bases' UBO index, set once the bindings are all known */
    /* a post-tessellation vertex function's control points (translate_input): the
-    * function the module declares to read one, and an input array a location */
+    * function the module declares to read one, and an input array per struct member */
    const struct air_function *cp_fn;
-   nir_variable *cp_vars[16];
+   nir_variable *cp_vars[32];
+   unsigned cp_var_count;
    unsigned cp_count;
 
    /* pointer phis between DIFFERENT resources (resolve_pointer_phi), by phi */

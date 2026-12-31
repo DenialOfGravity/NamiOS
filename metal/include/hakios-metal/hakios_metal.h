@@ -896,6 +896,36 @@ int hakios_metal_cb_sample_timestamp(hakios_metal_cb *cb, hakios_metal_buffer *b
 uint64_t hakios_metal_resolve_timestamp_ticks(uint64_t raw_ticks);
 int hakios_metal_device_sample_timestamps(hakios_metal_device *dev, uint64_t *cpu_ns, uint64_t *gpu_ns);
 
+/* (GPU-55 G3.7) Hardware tessellation (Adreno 620 HS/DS/TFB): pipeline configuration + encoder setters & patch draws. */
+int hakios_metal_program_set_tessellation(hakios_metal_program *program, unsigned partition_mode,
+    unsigned max_tessellation_factor, int factor_scale_enabled, unsigned factor_format,
+    unsigned cp_index_type, unsigned factor_step_function, unsigned output_winding);
+int hakios_metal_program_is_tessellation(hakios_metal_program *program);
+void hakios_metal_cb_set_tessellation_factor_buffer(hakios_metal_cb *cb, hakios_metal_buffer *buffer,
+    uint64_t offset, unsigned instance_stride);
+void hakios_metal_cb_set_tessellation_factor_scale(hakios_metal_cb *cb, float scale);
+int hakios_metal_cb_draw_patches(hakios_metal_cb *cb, hakios_metal_program *program,
+    const struct hakios_metal_render_pass *pass, const struct hakios_metal_viewport *viewport,
+    const struct hakios_metal_scissor *scissor,
+    unsigned cp_count, unsigned patch_start, unsigned patch_count,
+    hakios_metal_buffer *patch_index_buffer, uint64_t patch_index_offset,
+    unsigned instance_count, unsigned base_instance,
+    hakios_metal_buffer *const *vs_buffers, const uint64_t *vs_offsets, unsigned vs_count,
+    hakios_metal_buffer *const *fs_buffers, const uint64_t *fs_offsets, unsigned fs_count,
+    hakios_metal_texture *const *fs_textures, unsigned fs_texture_count,
+    hakios_metal_sampler *const *fs_samplers, unsigned fs_sampler_count);
+int hakios_metal_cb_draw_indexed_patches(hakios_metal_cb *cb, hakios_metal_program *program,
+    const struct hakios_metal_render_pass *pass, const struct hakios_metal_viewport *viewport,
+    const struct hakios_metal_scissor *scissor,
+    unsigned cp_count, unsigned patch_start, unsigned patch_count,
+    hakios_metal_buffer *patch_index_buffer, uint64_t patch_index_offset,
+    hakios_metal_buffer *cp_index_buffer, uint64_t cp_index_offset,
+    unsigned instance_count, unsigned base_instance,
+    hakios_metal_buffer *const *vs_buffers, const uint64_t *vs_offsets, unsigned vs_count,
+    hakios_metal_buffer *const *fs_buffers, const uint64_t *fs_offsets, unsigned fs_count,
+    hakios_metal_texture *const *fs_textures, unsigned fs_texture_count,
+    hakios_metal_sampler *const *fs_samplers, unsigned fs_sampler_count);
+
 /* (GPU-55 G3.8) Dynamic vertex attribute strides per vertex buffer slot (sticky per render encoder, bit i in mask set). */
 void hakios_metal_cb_set_vertex_strides(hakios_metal_cb *cb, const uint32_t *strides, uint32_t mask);
 

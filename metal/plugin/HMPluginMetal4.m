@@ -2974,6 +2974,23 @@ hm4_extract_feedback_handlers(MTL4CommitOptions *options)
 	return nil;
 }
 
+static id
+hm4_extract_feedback_dispatch(MTL4CommitOptions *options)
+{
+	if (options == nil) return nil;
+	SEL s = NSSelectorFromString(@"commitFeedbackDispatch");
+	if (s != NULL && [options respondsToSelector:s]) {
+		id d = ((id (*)(id, SEL))objc_msgSend)(options, s);
+		if (d != nil) return [d retain];
+	}
+	Ivar iv = class_getInstanceVariable([options class], "_commitFeedbackDispatch");
+	if (iv != NULL) {
+		id d = object_getIvar(options, iv);
+		if (d != nil) return [d retain];
+	}
+	return nil;
+}
+
 - (void)namiCommit:(const id<MTL4CommandBuffer> *)commandBuffers count:(NSUInteger)count options:(MTL4CommitOptions *)options
 {
 	if (commandBuffers == NULL || count == 0) return;
@@ -3001,20 +3018,26 @@ hm4_extract_feedback_handlers(MTL4CommitOptions *options)
 		}
 	}
 
-	NSArray *handlers = hm4_extract_feedback_handlers(options);
-	if (handlers != nil && [handlers count] > 0) {
+	id fbDispatch = hm4_extract_feedback_dispatch(options);
+	NSArray *handlers = (fbDispatch == nil) ? hm4_extract_feedback_handlers(options) : nil;
+	if (fbDispatch != nil || (handlers != nil && [handlers count] > 0)) {
 		dispatch_queue_t fq = _feedbackQueue;
 		dispatch_retain(fq);
+		SEL execSel = NSSelectorFromString(@"executeBlocksWithCommitFeedback:");
 		[m3cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
 			CFTimeInterval st = [completed GPUStartTime];
 			CFTimeInterval et = [completed GPUEndTime];
 			NSError *err = [completed error];
 			NamiMetal4CommitFeedback *fb = [[NamiMetal4CommitFeedback alloc] initWithError:err startTime:st endTime:et];
 			dispatch_async(fq, ^{
+				if (fbDispatch != nil && execSel != NULL && [fbDispatch respondsToSelector:execSel]) {
+					((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, execSel, fb);
+				}
 				for (MTL4CommitFeedbackHandler h in handlers) {
 					h(fb);
 				}
 				[fb release];
+				[fbDispatch release];
 				[handlers release];
 				dispatch_release(fq);
 			});

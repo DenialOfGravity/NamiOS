@@ -87,6 +87,10 @@ std::unique_ptr<CompiledStage> compileStageWithVertexPull(const void*, size_t, c
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
+bool compileTessPipelineStages(const CompiledStage&, const VertexDescriptor&, const TessConfig&, Program::TessInfo*, std::string* why) {
+    if (why != nullptr) *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
+    return false;
+}
 int knownReadMask(const void*, size_t, const FunctionConstants&, uint32_t, size_t, std::vector<uint8_t>*, std::string* why) {
     *why = "no compiler in this build";
     return -1;
@@ -1215,7 +1219,8 @@ bool zeroLayerSample(nir_builder* b, nir_intrinsic_instr* in, void* data) {
 // 16-bit store_output is widened, and a fragment stage's 16-bit input is read at 32 bits and narrowed, the VPC holding
 // 32 bits on both sides. The fixture writer (tools/mesa/ir3-dump.patch: widen_half_varyings) runs the same pass.
 bool widenHalfVarying(nir_builder* b, nir_intrinsic_instr* intr, void*) {
-    const bool store = intr->intrinsic == nir_intrinsic_store_output && b->shader->info.stage == MESA_SHADER_VERTEX;
+    const bool store = intr->intrinsic == nir_intrinsic_store_output &&
+                       (b->shader->info.stage == MESA_SHADER_VERTEX || b->shader->info.stage == MESA_SHADER_TESS_EVAL);
     const bool load = (intr->intrinsic == nir_intrinsic_load_interpolated_input || intr->intrinsic == nir_intrinsic_load_input) &&
                       b->shader->info.stage == MESA_SHADER_FRAGMENT;
     if (store) {
@@ -2130,7 +2135,8 @@ void compactUbos(Translation& t) {
 
 // (DSP-15) Direct rotated rasterization NIR passes (measured a6xx_rotation: 1 = 90 CW, 2 = 180, 3 = 90 CCW).
 bool rotateVertexPosition(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
-    if (intr->intrinsic != nir_intrinsic_store_output || b->shader->info.stage != MESA_SHADER_VERTEX) return false;
+    if (intr->intrinsic != nir_intrinsic_store_output ||
+        (b->shader->info.stage != MESA_SHADER_VERTEX && b->shader->info.stage != MESA_SHADER_TESS_EVAL)) return false;
     if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS) return false;
     nir_def* pos = intr->src[0].ssa;
     if (pos->num_components < 2) return false;
@@ -2233,7 +2239,8 @@ bool rotateDerivatives(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
     return true;
 }
 
-bool compileVariant(Translation& t, PassOrder order, std::string* why, uint8_t nonUniform = kKernelPlain, uint8_t rotation = 0, bool allowFbReadSink = false) {
+bool compileVariant(Translation& t, PassOrder order, std::string* why, uint8_t nonUniform = kKernelPlain, uint8_t rotation = 0, bool allowFbReadSink = false,
+                    uint32_t tessMode = IR3_TESS_NONE) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
     PhaseClock clock;
@@ -2297,7 +2304,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why, uint8_t n
         optMore = true;
         clock.mark("promoteConstantScratch", nir);
     }
-    if (rotation != 0 && nir->info.stage == MESA_SHADER_VERTEX) {
+    if (rotation != 0 && (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_TESS_EVAL)) {
         optMore = nir_shader_intrinsics_pass(nir, rotateVertexPosition, nir_metadata_control_flow, &rotation) || optMore;
     }
     if (optMore) {
@@ -2332,6 +2339,16 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why, uint8_t n
         v->num_ssbos = nir->info.num_ssbos;
         v->num_ibos = nir->info.num_ssbos + nir->info.num_images;
         v->name = ralloc_strdup(v, nir->info.name);
+        if (tessMode != IR3_TESS_NONE) {
+            v->key.tessellation = tessMode;
+        }
+        if (v->type == MESA_SHADER_TESS_CTRL || v->type == MESA_SHADER_TESS_EVAL) {
+            v->tess.primitive_mode = nir->info.tess._primitive_mode;
+            v->tess.tcs_vertices_out = nir->info.tess.tcs_vertices_out;
+            v->tess.spacing = gl_tess_spacing(nir->info.tess.spacing);
+            v->tess.ccw = nir->info.tess.ccw;
+            v->tess.point_mode = nir->info.tess.point_mode;
+        }
         if (v->type == MESA_SHADER_FRAGMENT) {
             v->fs.early_fragment_tests = nir->info.fs.early_fragment_tests;
             v->fs.color_is_dual_source = nir->info.fs.color_is_dual_source;
@@ -2777,7 +2794,10 @@ uint32_t writtenOutputRegid(const ir3_shader_variant* v, unsigned slot) {
 bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* why) {
     const ir3_shader_variant* v = t.v;
     const bool vs = v->type == MESA_SHADER_VERTEX;
-    s.kind = vs ? kStageVertex : kStageFragment;
+    const bool ds = v->type == MESA_SHADER_TESS_EVAL;
+    const bool hs = v->type == MESA_SHADER_TESS_CTRL;
+    const bool fs = v->type == MESA_SHADER_FRAGMENT;
+    s.kind = vs ? kStageVertex : hs ? kStageTessCtrl : ds ? kStageTessEval : kStageFragment;
     if (v->inputs_count > kMaxStageInputs) {
         return refuse(why, std::string(t.name()) + " has " + std::to_string(v->inputs_count) + " inputs: the Stage holds " + std::to_string(kMaxStageInputs));
     }
@@ -2796,7 +2816,7 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
         uint8_t cls = o.slot < kOutputLocations && oc.known[o.slot] ? oc.cls[o.slot] : 0;
         s.outputs[s.numOutputs++] = StageOutput{o.slot, o.regid, uint8_t(o.half), cls};
     }
-    // --- a vertex stage ---
+    // --- a vertex or domain stage ---
     s.numAttributes = 0;
     s.positionRegid = a6xx::kRegidNone;
     s.pointSizeRegid = a6xx::kRegidNone;
@@ -2805,6 +2825,8 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
         for (unsigned i = 0; i < v->inputs_count; i++) {
             if (!v->inputs[i].sysval && v->inputs[i].regid != a6xx::kRegidNone) s.numAttributes++;
         }
+    }
+    if (vs || ds) {
         s.positionRegid = writtenOutputRegid(v, VARYING_SLOT_POS);
         s.pointSizeRegid = writtenOutputRegid(v, VARYING_SLOT_PSIZ);
         s.writesLayer = writtenOutput(v, VARYING_SLOT_LAYER) >= 0;
@@ -2826,7 +2848,7 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         s.colorRegid[i] = a6xx::kRegidNone;
         s.colorHalf[i] = 0;
-        if (!vs) {
+        if (fs) {
             int k = writtenOutput(v, gl_varying_slot(FRAG_RESULT_DATA0 + i));
             if (k >= 0) {
                 // ir3_get_output_regid's HALF_REG_ID, split into the two fields
@@ -2837,7 +2859,7 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
         }
     }
     s.depthRegid = s.sampleMaskRegid = s.stencilRefRegid = a6xx::kRegidNone;
-    if (!vs) {
+    if (fs) {
         s.depthRegid = writtenOutputRegid(v, FRAG_RESULT_DEPTH);
         s.sampleMaskRegid = writtenOutputRegid(v, FRAG_RESULT_SAMPLE_MASK);
         s.stencilRefRegid = writtenOutputRegid(v, FRAG_RESULT_STENCIL);
@@ -2863,7 +2885,11 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
 }
 
 std::string stageName(const CompiledStage& s) {
-    return std::string(s.stage.kind == kStageVertex ? "the vertex stage " : "the fragment stage ") + s.name;
+    const char* prefix = s.stage.kind == kStageVertex ? "the vertex stage "
+                         : s.stage.kind == kStageTessEval ? "the tessellation evaluation stage "
+                         : s.stage.kind == kStageTessCtrl ? "the tessellation control stage "
+                         : "the fragment stage ";
+    return std::string(prefix) + s.name;
 }
 
 // the class a format holds its channels as, in the words the refusal uses
@@ -3774,7 +3800,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
                                  trT0, d, size);
     }
     if (chosen != nullptr && !cached.empty()) totalsAdd(11, 1);
-    if (chosen != nullptr) {
+    if (chosen != nullptr && chosen->stage.kind != kStageTessEval) {
         std::string blob = stageCacheBlob(*chosen);
         const bool saveManifest = (rotation == 0) && (ycbcr == nullptr || !ycbcr->any());
         if (!cached.empty() && known != nullptr && cacheWriteAsyncOn()) {   // (redfin hm-int5) after returning
@@ -4295,6 +4321,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     const std::string name = t.info.entry_point ? t.info.entry_point : "the function";
     switch (t.nir->info.stage) {
     case MESA_SHADER_VERTEX:
+    case MESA_SHADER_TESS_EVAL:
     case MESA_SHADER_FRAGMENT:
         break;
     case MESA_SHADER_COMPUTE:
@@ -4305,8 +4332,46 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         refuse(why, name + " is an air.visible function, not a vertex or fragment stage");
         return nullptr;
     default:
-        refuse(why, name + " is a " + gl_shader_stage_name(t.nir->info.stage) + " shader: only vertex and fragment stages are compiled here");
+        refuse(why, name + " is a " + gl_shader_stage_name(t.nir->info.stage) + " shader: only vertex, tessellation evaluation, and fragment stages are compiled here");
         return nullptr;
+    }
+    const bool isTessEval = (t.nir->info.stage == MESA_SHADER_TESS_EVAL);
+    bool tessUsesPatchSysvals = false;
+    uint32_t tessMode = IR3_TESS_NONE;
+    if (isTessEval) {
+        tessMode = (t.info.tess_patch_kind == 2 || t.nir->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS)
+                       ? IR3_TESS_QUADS
+                       : IR3_TESS_TRIANGLES;
+        // (GPU-55 G3.7) Adreno 620 VFD_CONTROL_3 has no DS instance_id register and Metal patch_id may be
+        // offset by patchStart / patchIndexBuffer. Rewrite load_primitive_id / load_instance_id / load_base_instance
+        // in DS to read per-patch VARYING_SLOT_PATCH31.{x,y,z} written by our synthetic HS.
+        nir_variable* sysPatchVar = nullptr;
+        nir_foreach_function_impl(impl, t.nir) {
+            nir_builder b = nir_builder_create(impl);
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr_safe(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                    int comp = -1;
+                    if (in->intrinsic == nir_intrinsic_load_primitive_id) comp = 0;
+                    else if (in->intrinsic == nir_intrinsic_load_instance_id) comp = 1;
+                    else if (in->intrinsic == nir_intrinsic_load_base_instance) comp = 2;
+                    if (comp < 0) continue;
+                    if (sysPatchVar == nullptr) {
+                        sysPatchVar = nir_variable_create(t.nir, nir_var_shader_in, glsl_uvec4_type(), "nami_tess_sysvals");
+                        sysPatchVar->data.patch = 1;
+                        sysPatchVar->data.location = VARYING_SLOT_PATCH31;
+                    }
+                    b.cursor = nir_before_instr(instr);
+                    nir_def* val = nir_channel(&b, nir_load_var(&b, sysPatchVar), unsigned(comp));
+                    if (in->def.bit_size != 32) val = nir_u2uN(&b, val, in->def.bit_size);
+                    nir_def_rewrite_uses(&in->def, val);
+                    nir_instr_remove(instr);
+                    tessUsesPatchSysvals = true;
+                }
+            }
+            if (tessUsesPatchSysvals) nir_metadata_preserve(impl, nir_metadata_control_flow);
+        }
     }
     // (GPU-26) Per-texture native YCbCr lowering before walkTextures so aux P010 chroma slots are registered
     if (ycbcr != nullptr && !lowerYcbcrTex(t, *ycbcr, why)) return nullptr;
@@ -4336,7 +4401,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         t.iboBase = iboBase;
         out->iboBase = iboBase;
     }
-    if (!compileVariant(t, PassOrder::kGraphics, why, false, rotation, comp::fbReadSinkEligible(bitcode, size))) return nullptr;
+    if (!compileVariant(t, PassOrder::kGraphics, why, false, rotation, comp::fbReadSinkEligible(bitcode, size), tessMode)) return nullptr;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (out->stage.k.numIbos == 0) out->iboBase = 0;
@@ -4344,6 +4409,31 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     cbReadEnds(t.nir, &out->resources, t.uboMapped ? t.uboMap : nullptr);
     attributeReaches(t.nir, &out->attributeReaches);
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
+    if (isTessEval) {
+        const struct ir3_const_state* dcs = ir3_const_state(t.v);
+        out->tess.isTessEval = true;
+        out->tess.patchKind = (tessMode == IR3_TESS_QUADS) ? 2 : 1;
+        out->tess.controlPoints = uint8_t(std::min<unsigned>(t.info.tess_control_points, 32u));
+        out->tess.usesPatchSysvals = tessUsesPatchSysvals;
+        out->tess.cpAttrMask = t.info.cp_attributes_read;
+        out->tess.patchAttrMask = t.info.patch_attributes_read;
+        for (unsigned i = 0; i < t.info.num_vertex_attributes; i++) {
+            const air_vertex_attribute& a = t.info.vertex_attributes[i];
+            if (a.index >= kMaxVertexAttributes) continue;
+            out->tess.attrComponents[a.index] = uint8_t(std::clamp<unsigned>(a.components, 1u, 4u));
+            out->tess.attrIsInt[a.index] = (a.base_type != AIR_ATTRIB_FLOAT) ? 1 : 0;
+        }
+        out->tess.dsInputSize = t.v->input_size;
+        out->tess.dsRelPatchRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
+        out->tess.dsTessCoordXRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_TESS_COORD);
+        out->tess.dsPrimIdRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_PRIMITIVE_ID);
+        out->tess.dsPrimParamOff = ir3_const_can_upload(&dcs->allocs, IR3_CONST_ALLOC_PRIMITIVE_PARAM, t.v->constlen)
+                                       ? int32_t(dcs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM].offset_vec4)
+                                       : -1;
+        out->tess.dsPrimMapOff = ir3_const_can_upload(&dcs->allocs, IR3_CONST_ALLOC_PRIMITIVE_MAP, t.v->constlen)
+                                     ? int32_t(dcs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_MAP].offset_vec4)
+                                     : -1;
+    }
     // the fetch slots lowerFbRead made: sampled 2D floats the draw fills with the targets, and a stage that reads its
     // targets (the barrier before its draws keys on fbRead, which ir3 no longer sees: it has no txf_ms_fb left)
     for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
@@ -4377,7 +4467,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     // key + 1 ("user(locn4)" from SPIRV-Cross/Filament, "generated(5colorDv4_f)" from Apple's Metal compiler), in slot
     // order (VAR0 first). Recording both sides lets linkProgram match FS varyings to VS outputs by linkage name when an
     // FS omits unused varyings declared earlier in the VS signature, instead of mis-pairing them by ordinal position.
-    if (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment) {
+    if (out->stage.kind == kStageVertex || out->stage.kind == kStageTessEval || out->stage.kind == kStageFragment) {
         for (unsigned i = 0; i < t.info.num_varyings; i++) {
             const air_varying& var = t.info.varyings[i];
             if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;
@@ -4398,7 +4488,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     }
     Stage V = vs->stage;
     Stage F = fs->stage;
-    if (V.kind != kStageVertex) {
+    if (V.kind != kStageVertex && V.kind != kStageTessEval) {
         refuse(why, vs->name + " is not a vertex stage");
         return nullptr;
     }
@@ -4501,7 +4591,9 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         // 889: pack_vs_out true) followed by the position appended at max_loc (:931-942). A disagreement is a bug in
         // src/link.cpp's port and is refused by the field that differs.
         auto fill = [](const Stage& s, ir3_shader_variant& v) {
-            v.type = s.kind == kStageVertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+            v.type = s.kind == kStageVertex ? MESA_SHADER_VERTEX
+                     : s.kind == kStageTessEval ? MESA_SHADER_TESS_EVAL
+                     : MESA_SHADER_FRAGMENT;
             v.inputs_count = s.numInputs;
             for (uint32_t i = 0; i < s.numInputs; i++) {
                 v.inputs[i].slot = s.inputs[i].slot;
@@ -4598,7 +4690,392 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     }
     out->program.readsKnown = true;
     out->program.name = out->name.c_str();
+    if (vs->tess.isTessEval) {
+        Program::TessInfo& ti = out->program.tess;
+        ti.enabled = true;
+        ti.patchKind = vs->tess.patchKind;
+        ti.controlPoints = vs->tess.controlPoints;
+        ti.usesPatchSysvals = vs->tess.usesPatchSysvals;
+        ti.cpAttrMask = vs->tess.cpAttrMask;
+        ti.patchAttrMask = vs->tess.patchAttrMask;
+        ti.dsInputSize = vs->tess.dsInputSize;
+        ti.dsRelPatchRegid = vs->tess.dsRelPatchRegid;
+        ti.dsTessCoordXRegid = vs->tess.dsTessCoordXRegid;
+        ti.dsPrimIdRegid = vs->tess.dsPrimIdRegid;
+        ti.dsPrimParamOff = vs->tess.dsPrimParamOff;
+        ti.dsPrimMapOff = vs->tess.dsPrimMapOff;
+    }
     return out;
+}
+
+bool compileTessPipelineStages(const CompiledStage& ds, const VertexDescriptor& vd, const TessConfig& config,
+                               Program::TessInfo* out, std::string* why) {
+    if (theCompiler() == nullptr) {
+        return refuse(why, noCompilerText());
+    }
+    if (!ds.tess.isTessEval || ds.stage.kind != kStageTessEval) {
+        return refuse(why, ds.name + " is not a post-tessellation vertex (domain) stage");
+    }
+    if (config.maxTessellationFactor == 0 || config.maxTessellationFactor > 64) {
+        return refuse(why, "maxTessellationFactor must be in 1..64, got " + std::to_string(config.maxTessellationFactor));
+    }
+    if (config.factorFormat != 0) {
+        return refuse(why, "unsupported tessellationFactorFormat " + std::to_string(config.factorFormat) + " (only Half is defined)");
+    }
+
+    const bool isQuad = (ds.tess.patchKind == 2);
+    const uint32_t tessMode = isQuad ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+    const uint32_t hwCpOut = std::max<uint32_t>(ds.tess.controlPoints, 1u);
+
+    auto makeSysval = [](nir_builder& b, nir_intrinsic_op op) -> nir_def* {
+        nir_intrinsic_instr* in = nir_intrinsic_instr_create(b.shader, op);
+        nir_def_init(&in->instr, &in->def, 1, 32);
+        nir_builder_instr_insert(&b, &in->instr);
+        return &in->def;
+    };
+    auto makeLoadUbo = [](nir_builder& b, uint32_t block, uint32_t byteOff, unsigned comps) -> nir_def* {
+        nir_intrinsic_instr* in = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_ubo);
+        in->num_components = comps;
+        in->src[0] = nir_src_for_ssa(nir_imm_int(&b, block));
+        in->src[1] = nir_src_for_ssa(nir_imm_int(&b, byteOff));
+        nir_intrinsic_set_align(in, 4, 0);
+        nir_intrinsic_set_range_base(in, byteOff);
+        nir_intrinsic_set_range(in, comps * 4u);
+        nir_def_init(&in->instr, &in->def, comps, 32);
+        nir_builder_instr_insert(&b, &in->instr);
+        return &in->def;
+    };
+    auto makeLoadGlobal = [](nir_builder& b, nir_def* addr64, unsigned comps, unsigned bits) -> nir_def* {
+        nir_intrinsic_instr* in = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_global);
+        in->num_components = comps;
+        in->src[0] = nir_src_for_ssa(addr64);
+        nir_intrinsic_set_align(in, bits / 8u, 0);
+        nir_def_init(&in->instr, &in->def, comps, bits);
+        nir_builder_instr_insert(&b, &in->instr);
+        return &in->def;
+    };
+
+    // --- 1. Synthetic pass-through VS (MESA_SHADER_VERTEX with tessMode) ---
+    // Passes all control-point [[attribute(loc)]] inputs through to VARYING_SLOT_VAR0 + loc,
+    // plus VARYING_SLOT_VAR31 = uvec4(primitive_id, instance_id, 0, 0) so HS always has
+    // (rawPatchIdx, metalInstId) and vs->output_size >= 4 dwords even when cpAttrMask == 0.
+    Translation tVs;
+    tVs.mem = ralloc_context(nullptr);
+    tVs.nir = nir_shader_create(tVs.mem, MESA_SHADER_VERTEX, compilerOptions(), nullptr);
+    tVs.nir->info.name = ralloc_strdup(tVs.nir, "nami_tess_vs");
+    tVs.nir->info.next_stage = MESA_SHADER_TESS_CTRL;
+    {
+        nir_function* fn = nir_function_create(tVs.nir, "main");
+        fn->is_entrypoint = true;
+        nir_function_impl* impl = nir_function_impl_create(fn);
+        nir_builder b = nir_builder_at(nir_before_impl(impl));
+        uint32_t inLoc = 0, outLoc = 0;
+        for (uint32_t loc = 0; loc < kMaxVertexAttributes; loc++) {
+            if (((ds.tess.cpAttrMask >> loc) & 1u) == 0) continue;
+            const uint32_t comps = std::clamp<uint32_t>(ds.tess.attrComponents[loc], 1u, 4u);
+            const bool isInt = ds.tess.attrIsInt[loc] != 0;
+            const glsl_type* ty = glsl_vector_type(isInt ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT, comps);
+            const std::string inName = "cp_in_" + std::to_string(loc);
+            const std::string outName = "cp_out_" + std::to_string(loc);
+            nir_variable* inVar = nir_variable_create(tVs.nir, nir_var_shader_in, ty, inName.c_str());
+            inVar->data.location = VERT_ATTRIB_GENERIC0 + loc;
+            inVar->data.driver_location = inLoc++;
+            nir_variable* outVar = nir_variable_create(tVs.nir, nir_var_shader_out, ty, outName.c_str());
+            outVar->data.location = VARYING_SLOT_VAR0 + loc;
+            outVar->data.driver_location = outLoc++;
+            nir_store_var(&b, outVar, nir_load_var(&b, inVar), (1u << comps) - 1u);
+        }
+        nir_variable* sysOut = nir_variable_create(tVs.nir, nir_var_shader_out, glsl_uvec4_type(), "nami_tess_vs_sys");
+        sysOut->data.location = VARYING_SLOT_VAR31;
+        sysOut->data.driver_location = outLoc++;
+        nir_def* primId = makeSysval(b, nir_intrinsic_load_primitive_id);
+        nir_def* instId = makeSysval(b, nir_intrinsic_load_instance_id);
+        nir_store_var(&b, sysOut, nir_vec4(&b, primId, instId, nir_imm_int(&b, 0), nir_imm_int(&b, 0)), 0xf);
+        tVs.nir->num_inputs = inLoc;
+        tVs.nir->num_outputs = outLoc;
+        nir_shader_gather_info(tVs.nir, impl);
+    }
+    OutputClasses vsClasses;
+    if (!walkOutputClasses(tVs.nir, vsClasses, why)) return false;
+    if (!compileVariant(tVs, PassOrder::kGraphics, why, kKernelPlain, 0, false, tessMode)) return false;
+
+    // --- 2. Synthetic Metal-FP16-factor-reading HS (MESA_SHADER_TESS_CTRL with tessMode) ---
+    // UBO 0 (256 bytes at kTableHsUboAt):
+    //   w[0..3]:  {factorAddrLo, factorAddrHi, factorInstStride, factorScaleBits}
+    //   w[4..7]:  {patchStart, baseInstance, maxFactorBits, flags (bit 0 = hasPatchIndexBuffer)}
+    //   w[8..11]: {patchIdxAddrLo, patchIdxAddrHi, 0, 0}
+    //   w[12 + 4*k .. +3] (k < 12): per-patch attribute k {bufAddrLo, bufAddrHi, stride, stepRate}
+    uint32_t numPatchAttrs = 0;
+    uint8_t patchAttrLoc[kTessMaxPatchAttrs] = {};
+    for (uint32_t loc = 0; loc < kMaxVertexAttributes; loc++) {
+        if (((ds.tess.patchAttrMask >> loc) & 1u) == 0) continue;
+        if (numPatchAttrs >= kTessMaxPatchAttrs) {
+            return refuse(why, ds.name + " reads more than " + std::to_string(kTessMaxPatchAttrs) + " per-patch attributes");
+        }
+        patchAttrLoc[numPatchAttrs++] = uint8_t(loc);
+    }
+
+    Translation tHs;
+    tHs.mem = ralloc_context(nullptr);
+    tHs.nir = nir_shader_create(tHs.mem, MESA_SHADER_TESS_CTRL, compilerOptions(), nullptr);
+    tHs.nir->info.name = ralloc_strdup(tHs.nir, "nami_tess_hs");
+    tHs.nir->info.next_stage = MESA_SHADER_TESS_EVAL;
+    tHs.nir->info.tess.tcs_vertices_out = hwCpOut;
+    tHs.nir->info.tess._primitive_mode = isQuad ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+    tHs.nir->info.num_ubos = 1;
+    {
+        nir_function* fn = nir_function_create(tHs.nir, "main");
+        fn->is_entrypoint = true;
+        nir_function_impl* impl = nir_function_impl_create(fn);
+        nir_builder b = nir_builder_at(nir_before_impl(impl));
+        uint32_t hsInLoc = 0, hsOutLoc = 0;
+
+        nir_def* invId = makeSysval(b, nir_intrinsic_load_invocation_id);
+
+        nir_variable* sysIn = nir_variable_create(tHs.nir, nir_var_shader_in, glsl_array_type(glsl_uvec4_type(), 32, 0), "nami_hs_sys_in");
+        sysIn->data.location = VARYING_SLOT_VAR31;
+        sysIn->data.driver_location = hsInLoc++;
+
+        // Per-control-point pass-through: each HS invocation copies its own control point invId
+        for (uint32_t loc = 0; loc < kMaxVertexAttributes; loc++) {
+            if (((ds.tess.cpAttrMask >> loc) & 1u) == 0) continue;
+            const uint32_t comps = std::clamp<uint32_t>(ds.tess.attrComponents[loc], 1u, 4u);
+            const bool isInt = ds.tess.attrIsInt[loc] != 0;
+            const glsl_type* elemTy = glsl_vector_type(isInt ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT, comps);
+            const std::string inName = "hs_cp_in_" + std::to_string(loc);
+            const std::string outName = "hs_cp_out_" + std::to_string(loc);
+            nir_variable* inVar = nir_variable_create(tHs.nir, nir_var_shader_in, glsl_array_type(elemTy, 32, 0), inName.c_str());
+            inVar->data.location = VARYING_SLOT_VAR0 + loc;
+            inVar->data.driver_location = hsInLoc++;
+            nir_variable* outVar = nir_variable_create(tHs.nir, nir_var_shader_out, glsl_array_type(elemTy, hwCpOut, 0), outName.c_str());
+            outVar->data.location = VARYING_SLOT_VAR0 + loc;
+            outVar->data.driver_location = hsOutLoc++;
+            nir_def* val = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, inVar), invId));
+            nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, outVar), invId), val, (1u << comps) - 1u);
+        }
+
+        // Invocation 0 computes metalPatchId, writes per-patch sysvals/attributes, and converts Metal FP16 factors
+        nir_if* inv0If = nir_push_if(&b, nir_ieq_imm(&b, invId, 0));
+        {
+            nir_def* sys0 = nir_load_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sysIn), 0));
+            nir_def* rawPatchIdx = nir_channel(&b, sys0, 0);
+            nir_def* metalInstId = nir_channel(&b, sys0, 1);
+
+            nir_def* u0 = makeLoadUbo(b, 0, 0, 4);
+            nir_def* u1 = makeLoadUbo(b, 0, 16, 4);
+            nir_def* u2 = makeLoadUbo(b, 0, 32, 4);
+
+            nir_def* factorAddr64 = nir_pack_64_2x32_split(&b, nir_channel(&b, u0, 0), nir_channel(&b, u0, 1));
+            nir_def* factorInstStride = nir_channel(&b, u0, 2);
+            nir_def* factorScale = nir_channel(&b, u0, 3);
+            nir_def* patchStart = nir_channel(&b, u1, 0);
+            nir_def* baseInstance = nir_channel(&b, u1, 1);
+            nir_def* maxFactor = nir_channel(&b, u1, 2);
+            nir_def* flags = nir_channel(&b, u1, 3);
+            nir_def* patchIdxAddr64 = nir_pack_64_2x32_split(&b, nir_channel(&b, u2, 0), nir_channel(&b, u2, 1));
+
+            nir_def* basePatchIdx = nir_iadd(&b, rawPatchIdx, patchStart);
+            nir_def* hasPatchIdxBuf = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u), 0);
+            nir_if* piIf = nir_push_if(&b, hasPatchIdxBuf);
+            nir_def* piAddr = nir_iadd(&b, patchIdxAddr64, nir_u2u64(&b, nir_ishl_imm(&b, basePatchIdx, 2)));
+            nir_def* loadedPid = makeLoadGlobal(b, piAddr, 1, 32);
+            nir_pop_if(&b, piIf);
+            nir_def* metalPatchId = nir_if_phi(&b, loadedPid, basePatchIdx);
+
+            if (ds.tess.usesPatchSysvals) {
+                nir_variable* sysPatchOut = nir_variable_create(tHs.nir, nir_var_shader_out, glsl_uvec4_type(), "nami_hs_sys_out");
+                sysPatchOut->data.patch = 1;
+                sysPatchOut->data.location = VARYING_SLOT_PATCH31;
+                sysPatchOut->data.driver_location = hsOutLoc++;
+                nir_store_var(&b, sysPatchOut, nir_vec4(&b, metalPatchId, metalInstId, baseInstance, nir_imm_int(&b, 0)), 0xf);
+            }
+
+            // Per-patch [[stage_in]] attributes (air.patch_input)
+            for (uint32_t k = 0; k < numPatchAttrs; k++) {
+                const uint32_t loc = patchAttrLoc[k];
+                const uint32_t comps = std::clamp<uint32_t>(ds.tess.attrComponents[loc], 1u, 4u);
+                const bool isInt = ds.tess.attrIsInt[loc] != 0;
+                const glsl_type* elemTy = glsl_vector_type(isInt ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT, comps);
+                const std::string pName = "hs_patch_out_" + std::to_string(loc);
+                nir_variable* pOut = nir_variable_create(tHs.nir, nir_var_shader_out, elemTy, pName.c_str());
+                pOut->data.patch = 1;
+                pOut->data.location = VARYING_SLOT_PATCH0 + loc;
+                pOut->data.driver_location = hsOutLoc++;
+
+                nir_def* pDesc = makeLoadUbo(b, 0, 48u + k * 16u, 4);
+                nir_def* bufAddr64 = nir_pack_64_2x32_split(&b, nir_channel(&b, pDesc, 0), nir_channel(&b, pDesc, 1));
+                nir_def* stride = nir_channel(&b, pDesc, 2);
+                nir_def* stepRate = nir_channel(&b, pDesc, 3);
+                nir_def* safeDiv = nir_bcsel(&b, nir_ieq_imm(&b, stepRate, 0), nir_imm_int(&b, 1), stepRate);
+                nir_def* elemIdx = nir_bcsel(&b, nir_ieq_imm(&b, stepRate, 0), nir_imm_int(&b, 0),
+                                             nir_bcsel(&b, nir_ieq_imm(&b, stepRate, 1), metalPatchId, nir_udiv(&b, metalPatchId, safeDiv)));
+                nir_def* attrAddr = nir_iadd(&b, bufAddr64, nir_u2u64(&b, nir_imul(&b, elemIdx, stride)));
+
+                // Load according to vertex descriptor format when specified (default 32-bit components)
+                const VertexFormat fmt = loc < kMaxVertexAttributes ? vd.attributes[loc].format : VertexFormat::kInvalid;
+                nir_def* val = nullptr;
+                if (fmt == VertexFormat::kHalf || fmt == VertexFormat::kHalf2 || fmt == VertexFormat::kHalf3 || fmt == VertexFormat::kHalf4) {
+                    nir_def* raw16 = makeLoadGlobal(b, attrAddr, comps, 16);
+                    val = nir_f2f32(&b, raw16);
+                } else if (fmt == VertexFormat::kUShort || fmt == VertexFormat::kUShort2 || fmt == VertexFormat::kUShort3 || fmt == VertexFormat::kUShort4) {
+                    nir_def* raw16 = makeLoadGlobal(b, attrAddr, comps, 16);
+                    val = isInt ? nir_u2u32(&b, raw16) : nir_u2f32(&b, raw16);
+                } else if (fmt == VertexFormat::kShort || fmt == VertexFormat::kShort2 || fmt == VertexFormat::kShort3 || fmt == VertexFormat::kShort4) {
+                    nir_def* raw16 = makeLoadGlobal(b, attrAddr, comps, 16);
+                    val = isInt ? nir_i2i32(&b, raw16) : nir_i2f32(&b, raw16);
+                } else if (fmt == VertexFormat::kUChar || fmt == VertexFormat::kUChar2 || fmt == VertexFormat::kUChar3 || fmt == VertexFormat::kUChar4) {
+                    nir_def* raw8 = makeLoadGlobal(b, attrAddr, comps, 8);
+                    val = isInt ? nir_u2u32(&b, raw8) : nir_u2f32(&b, raw8);
+                } else {
+                    val = makeLoadGlobal(b, attrAddr, comps, 32);
+                }
+                nir_store_var(&b, pOut, val, (1u << comps) - 1u);
+            }
+
+            // Read Metal FP16 tessellation factors:
+            //   Triangle: MTLTriangleTessellationFactorsHalf = {half edge[3], half inside} (8 B = uvec2)
+            //   Quad:     MTLQuadTessellationFactorsHalf     = {half edge[4], half inside[2]} (12 B = uvec3)
+            const uint32_t factorBytes = isQuad ? 12u : 8u;
+            nir_def* rawInst = nir_isub(&b, metalInstId, baseInstance);
+            nir_def* byteOff = nir_imm_int(&b, 0);
+            switch (config.factorStep) {
+            case TessFactorStep::kConstant:
+                byteOff = nir_imm_int(&b, 0);
+                break;
+            case TessFactorStep::kPerPatch:
+                byteOff = nir_imul(&b, metalPatchId, nir_imm_int(&b, factorBytes));
+                break;
+            case TessFactorStep::kPerInstance:
+                byteOff = nir_imul(&b, rawInst, factorInstStride);
+                break;
+            case TessFactorStep::kPerPatchAndPerInstance:
+                byteOff = nir_iadd(&b, nir_imul(&b, rawInst, factorInstStride),
+                                   nir_imul(&b, metalPatchId, nir_imm_int(&b, factorBytes)));
+                break;
+            }
+            nir_def* fAddr64 = nir_iadd(&b, factorAddr64, nir_u2u64(&b, byteOff));
+            nir_def* packed = makeLoadGlobal(b, fAddr64, isQuad ? 3u : 2u, 32);
+
+            auto adjustFactor = [&](nir_def* f) -> nir_def* {
+                if (config.factorScaleEnabled) f = nir_fmul(&b, f, factorScale);
+                f = nir_fmin(&b, f, maxFactor);
+                if (config.partitionMode == TessPartitionMode::kPow2) {
+                    nir_def* gt1 = nir_flt(&b, nir_imm_float(&b, 1.0f), f);
+                    nir_def* pow2 = nir_fexp2(&b, nir_fceil(&b, nir_flog2(&b, nir_fmax(&b, f, nir_imm_float(&b, 1.0f)))));
+                    f = nir_bcsel(&b, gt1, pow2, f);
+                }
+                return f;
+            };
+
+            nir_variable* tessOuter = nir_variable_create(tHs.nir, nir_var_shader_out, glsl_array_type(glsl_float_type(), 4, 0), "gl_TessLevelOuter");
+            tessOuter->data.patch = 1;
+            tessOuter->data.location = VARYING_SLOT_TESS_LEVEL_OUTER;
+            tessOuter->data.compact = 1;
+            tessOuter->data.driver_location = hsOutLoc++;
+
+            nir_variable* tessInner = nir_variable_create(tHs.nir, nir_var_shader_out, glsl_array_type(glsl_float_type(), 2, 0), "gl_TessLevelInner");
+            tessInner->data.patch = 1;
+            tessInner->data.location = VARYING_SLOT_TESS_LEVEL_INNER;
+            tessInner->data.compact = 1;
+            tessInner->data.driver_location = hsOutLoc++;
+
+            nir_def* w0 = nir_channel(&b, packed, 0);
+            nir_def* w1 = nir_channel(&b, packed, 1);
+            nir_def* outer[4] = {};
+            nir_def* inner[2] = {};
+            if (isQuad) {
+                nir_def* w2 = nir_channel(&b, packed, 2);
+                outer[0] = adjustFactor(nir_unpack_half_2x16_split_x(&b, w0));
+                outer[1] = adjustFactor(nir_unpack_half_2x16_split_y(&b, w0));
+                outer[2] = adjustFactor(nir_unpack_half_2x16_split_x(&b, w1));
+                outer[3] = adjustFactor(nir_unpack_half_2x16_split_y(&b, w1));
+                inner[0] = adjustFactor(nir_unpack_half_2x16_split_x(&b, w2));
+                inner[1] = adjustFactor(nir_unpack_half_2x16_split_y(&b, w2));
+                for (unsigned i = 0; i < 4; i++) {
+                    nir_store_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tessOuter), i), outer[i], 0x1);
+                }
+                for (unsigned i = 0; i < 2; i++) {
+                    nir_store_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tessInner), i), inner[i], 0x1);
+                }
+            } else {
+                outer[0] = adjustFactor(nir_unpack_half_2x16_split_x(&b, w0));
+                outer[1] = adjustFactor(nir_unpack_half_2x16_split_y(&b, w0));
+                outer[2] = adjustFactor(nir_unpack_half_2x16_split_x(&b, w1));
+                inner[0] = adjustFactor(nir_unpack_half_2x16_split_y(&b, w1));
+                for (unsigned i = 0; i < 3; i++) {
+                    nir_store_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tessOuter), i), outer[i], 0x1);
+                }
+                nir_store_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tessInner), 0), inner[0], 0x1);
+            }
+        }
+        nir_pop_if(&b, inv0If);
+        tHs.nir->num_inputs = hsInLoc;
+        tHs.nir->num_outputs = hsOutLoc;
+        nir_shader_gather_info(tHs.nir, impl);
+    }
+    OutputClasses hsClasses;
+    if (!walkOutputClasses(tHs.nir, hsClasses, why)) return false;
+    if (!compileVariant(tHs, PassOrder::kGraphics, why, kKernelPlain, 0, false, tessMode)) return false;
+
+    // --- 3. Populate Program::TessInfo with owned VS/HS words & ir3 tess metadata ---
+    out->enabled = true;
+    out->patchKind = ds.tess.patchKind;
+    out->controlPoints = ds.tess.controlPoints;
+    out->usesPatchSysvals = ds.tess.usesPatchSysvals;
+    out->cpAttrMask = ds.tess.cpAttrMask;
+    out->patchAttrMask = ds.tess.patchAttrMask;
+    out->config = config;
+    out->numPatchAttrs = numPatchAttrs;
+    for (uint32_t k = 0; k < kTessMaxPatchAttrs; k++) out->patchAttrLoc[k] = patchAttrLoc[k];
+
+    out->vsWords = std::make_shared<std::vector<uint32_t>>();
+    out->vsImmediates = std::make_shared<std::vector<uint32_t>>();
+    std::vector<Resource> vsRes;
+    std::string vsName, vsList;
+    KernelHome vsHome{out->vs.k, *out->vsWords, *out->vsImmediates, vsRes, vsName, vsList};
+    if (!fillKernel(tVs, vsHome, 0, why)) return false;
+    if (!fillStage(tVs, vsClasses, out->vs, why)) return false;
+    out->vs.k.name = "nami_tess_vs";
+
+    const struct ir3_const_state* vcs = ir3_const_state(tVs.v);
+    out->vsOutputSize = tVs.v->output_size;
+    memcpy(out->vsOutputLoc, tVs.v->output_loc, sizeof(out->vsOutputLoc));
+    out->vsPrimParamOff = ir3_const_can_upload(&vcs->allocs, IR3_CONST_ALLOC_PRIMITIVE_PARAM, tVs.v->constlen)
+                              ? int32_t(vcs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM].offset_vec4)
+                              : -1;
+    out->vsPrimIdRegid = ir3_find_sysval_regid(tVs.v, SYSTEM_VALUE_PRIMITIVE_ID);
+
+    out->hsWords = std::make_shared<std::vector<uint32_t>>();
+    out->hsImmediates = std::make_shared<std::vector<uint32_t>>();
+    std::vector<Resource> hsRes;
+    std::string hsName, hsList;
+    KernelHome hsHome{out->hs.k, *out->hsWords, *out->hsImmediates, hsRes, hsName, hsList};
+    if (!fillKernel(tHs, hsHome, 0, why)) return false;
+    if (!fillStage(tHs, hsClasses, out->hs, why)) return false;
+    out->hs.k.name = "nami_tess_hs";
+
+    const struct ir3_const_state* hcs = ir3_const_state(tHs.v);
+    out->hsOutputSize = tHs.v->output_size;
+    memcpy(out->hsOutputLoc, tHs.v->output_loc, sizeof(out->hsOutputLoc));
+    out->hsInputSize = tHs.v->input_size;
+    out->hsTcsVerticesOut = tHs.v->tess.tcs_vertices_out;
+    out->hsRelPatchRegid = ir3_find_sysval_regid(tHs.v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
+    out->hsInvocationRegid = ir3_find_sysval_regid(tHs.v, SYSTEM_VALUE_TCS_HEADER_IR3);
+    out->hsPrimParamOff = ir3_const_can_upload(&hcs->allocs, IR3_CONST_ALLOC_PRIMITIVE_PARAM, tHs.v->constlen)
+                              ? int32_t(hcs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM].offset_vec4)
+                              : -1;
+    out->hsPrimMapOff = ir3_const_can_upload(&hcs->allocs, IR3_CONST_ALLOC_PRIMITIVE_MAP, tHs.v->constlen)
+                            ? int32_t(hcs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_MAP].offset_vec4)
+                            : -1;
+    out->hsMetalUboSlot = 1;   // 1-based hardware UBO index (block 0)
+    out->dsInputSize = ds.tess.dsInputSize;
+    out->dsRelPatchRegid = ds.tess.dsRelPatchRegid;
+    out->dsTessCoordXRegid = ds.tess.dsTessCoordXRegid;
+    out->dsPrimIdRegid = ds.tess.dsPrimIdRegid;
+    out->dsPrimParamOff = ds.tess.dsPrimParamOff;
+    out->dsPrimMapOff = ds.tess.dsPrimMapOff;
+    out->hasSynthesized = true;
+    return true;
 }
 
 bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why) {

@@ -525,5 +525,5 @@ sweet_pmem_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(30, "pmem", sweet_pmem_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "pmem", sweet_pmem_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

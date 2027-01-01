@@ -76,6 +76,6 @@ nami_dhcp_startup(void)
 	ifnet_release(ifp);
 	printf("NAMI DHCP: %s (err %d)\n", err ? "not started" : "gives 192.168.7.1 to the computer on the USB cable", err);
 }
-NAMI_STARTUP_ENTRY(271, "usb-dhcp", nami_dhcp_startup);         /* after "usb" (260), which makes the interface */
+NAMI_STARTUP_ENTRY(NAMI_PHASE_LATE, "usb-dhcp", nami_dhcp_startup); /* after usb (NAMI_PHASE_COMMS) creates the interface */
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

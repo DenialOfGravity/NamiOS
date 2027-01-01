@@ -365,5 +365,5 @@ nami_rt5514_startup(void)
 	RT_SAY("registered mic codec (se=%#llx i2c=%#x reset_gpio=%s(%u) ldo=%u:%#x)\n",
 	    (unsigned long long)rt_se_pa, rt_i2c_addr, rt_has_reset_pin ? "yes" : "none", rt_reset_pin, rt_ldo_sid, rt_ldo_periph);
 }
-NAMI_STARTUP_ENTRY(120, "rt5514", nami_rt5514_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "rt5514", nami_rt5514_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

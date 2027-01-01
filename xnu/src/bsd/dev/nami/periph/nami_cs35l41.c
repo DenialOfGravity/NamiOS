@@ -1608,5 +1608,5 @@ cs35l41_register_early(void)
 	NAMI_SYSCTL_REGISTER(_nami_audio, amp_top_gain);
 	nami_audio_register_amp(&cs35l41_amp_ops);
 }
-NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "cs35l41", cs35l41_register_early);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PROFILE, "cs35l41", cs35l41_register_early);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

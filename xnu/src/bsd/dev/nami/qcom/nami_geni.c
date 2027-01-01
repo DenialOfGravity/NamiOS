@@ -2110,7 +2110,7 @@ nami_geni_bus_startup(void)
 	(void)nami_spi_register(&qcom_geni_spi_ops);
 	(void)nami_uart_register(&qcom_geni_uart_ops);
 }
-NAMI_STARTUP_ENTRY(6, "qcom-geni-bus", nami_geni_bus_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "qcom-geni-bus", nami_geni_bus_startup);
 
 #endif /* KERNEL */
 #endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

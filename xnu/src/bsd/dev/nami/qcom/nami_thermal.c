@@ -908,6 +908,6 @@ sweet_thermal_register_poke(void)
 {
 	nami_poke_register_op('w', true, sweet_power_cmd);
 }
-NAMI_STARTUP_ENTRY(25, "thermal_poke", sweet_thermal_register_poke);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "thermal_poke", sweet_thermal_register_poke);
 #endif
 #endif /* ARM64_BOARD_CONFIG_NAMI */

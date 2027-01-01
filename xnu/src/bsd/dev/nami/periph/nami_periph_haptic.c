@@ -623,5 +623,5 @@ sweet_haptic_startup(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(90, "haptic", sweet_haptic_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "haptic", sweet_haptic_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

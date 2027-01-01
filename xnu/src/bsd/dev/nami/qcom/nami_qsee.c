@@ -1674,5 +1674,5 @@ sweet_qsee_startup(void)
 	(void)nami_qsee_fs_register(&sweet_qsee_fs_ops);
 	(void)nami_ta_register(&qsee_ta_ops);
 }
-NAMI_STARTUP_ENTRY(164, "qsee_fs_hooks", sweet_qsee_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "qsee_fs_hooks", sweet_qsee_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

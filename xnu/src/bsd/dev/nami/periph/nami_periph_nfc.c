@@ -4544,5 +4544,5 @@ sweet_nfc_startup(void)
 	nami_nfc_register(&sweet_nfc_ops);
 	sweet_nfc_init();
 }
-NAMI_STARTUP_ENTRY(160, "nfc", sweet_nfc_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "nfc", sweet_nfc_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

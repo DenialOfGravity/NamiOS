@@ -479,6 +479,13 @@ struct air_shader_info {
    /* (GPU-55 G2.6) Bindless / runtime-indexed texture arrays allocated for this shader. */
    unsigned num_bindless_arrays;
    struct air_bindless_array bindless_arrays[AIR_MAX_BINDLESS_ARRAYS];
+
+   /* (GPU-55 G3.7) Post-tessellation vertex function metadata (`[[patch(triangle/quad, N)]]`). */
+   bool is_tess_eval;
+   uint8_t tess_patch_kind;        /* 0 = none, 1 = triangle, 2 = quad */
+   uint8_t tess_control_points;    /* 0..32 (`air.patch_control_point`) */
+   uint32_t patch_attributes_read; /* bit loc set for `air.patch_input` attributes */
+   uint32_t cp_attributes_read;    /* bit loc set for `air.patch_control_point_input` attributes */
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

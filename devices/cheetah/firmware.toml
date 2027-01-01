@@ -1,0 +1,85 @@
+# Stock firmware extraction rules for Google Pixel 7 Pro (cheetah, Google Tensor G2 / GS201).
+#
+# Verified against factory image cheetah-td1a.220804.009.a2-factory-8e7393e1.zip (vendor.img /firmware/*).
+# Note: radio-cheetah-g5300g-*.img is an FBPK v1 container holding a raw Samsung Shannon 5300 modem
+# binary (not a FAT filesystem), so `modem` is intentionally left empty here until a Shannon 5300
+# CPIF kext and extractor are added in SYS-78 Phase 5.
+
+[stock]
+source = "Google"
+url = "https://developers.google.com/android/images#{codename}"
+archive = "{codename}-*-factory-*.zip"
+image_zip = "image-{codename}-*.zip"
+vendor = "vendor.img"
+modem = ""
+
+[phone]
+modem = ""
+persist = "persist"
+persist_folders = { "sensors" = "hexagon/persist/sensors" }
+unique = ["efs", "efs_backup", "modem_userdata"]
+soc0 = ""
+
+[[files]]
+id = "gpu"
+label = "Mali-G710 CSF MCU firmware"
+image = "vendor"
+from = "firmware"
+match = ["{gpu}"]
+to = ["gpufw", "fw"]
+
+[[files]]
+id = "aoc"
+label = "Google AoC audio/sensor DSP"
+image = "vendor"
+from = "firmware"
+match = ["aoc.bin", "SensorHub.patch"]
+to = ["fw"]
+
+[[files]]
+id = "speakers"
+label = "Speaker amplifiers (CS35L41)"
+image = "vendor"
+from = "firmware"
+match = ["*cs35l41*.wmfw", "*cs35l41*.bin"]
+to = ["fw"]
+
+[[files]]
+id = "haptics"
+label = "Haptics (CS40L26)"
+image = "vendor"
+from = "firmware"
+match = ["cs40l26*.wmfw", "cs40l26*.bin"]
+to = ["fw"]
+
+[[files]]
+id = "wifi"
+label = "Wi-Fi 6E (BCM4389)"
+image = "vendor"
+from = "firmware"
+match = ["fw_bcmdhd.bin", "bcmdhd_clm.blob", "bcmdhd.cal*"]
+to = ["fw/wlan"]
+
+[[files]]
+id = "video"
+label = "Video codec (Samsung MFC)"
+image = "vendor"
+from = "firmware"
+match = ["mfc_fw.bin"]
+to = ["fw"]
+
+[[files]]
+id = "nfc"
+label = "NFC (ST54J)"
+image = "vendor"
+from = "firmware"
+match = ["st54j_*.bin"]
+to = ["fw"]
+
+[[files]]
+id = "touch"
+label = "Touchscreen (Synaptics TCM)"
+image = "vendor"
+from = "firmware"
+match = ["synaptics*.img"]
+to = ["fw"]

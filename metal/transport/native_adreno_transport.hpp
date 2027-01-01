@@ -57,6 +57,26 @@ struct BoPurgeable {
 };
 static_assert(sizeof(BoPurgeable) == 8, "BoPurgeable transport request layout");
 
+// (GPU-55 G4.6a) Multi-CB batch submission via Transport::call() -> NativeAdrenoMethodSubmitBatch.
+// When the kernel does not advertise NativeAdrenoParamsSubmitBatch, NativeAdreno falls back seamlessly
+// to sequential NativeAdrenoMethodSubmit calls while preserving per-item fences, errors, and fault status.
+constexpr uint32_t kSubmitBatch = 0x79;
+constexpr uint32_t kMaxBatchSubmits = 8u;   // NativeAdrenoAbiMaxBatchSubmits
+constexpr uint32_t kSubmitBatchContinueOnError = 1u;
+struct SubmitBatch {
+    MsmGemSubmit* items = nullptr;      // in/out: count submissions (items[i].fence populated on success)
+    int32_t*      errors = nullptr;     // optional out: per-item errno (0 on success, EPERM/EAGAIN/ECANCELED/...)
+    uint32_t      count = 0;            // in: 1..kMaxBatchSubmits
+    uint32_t      flags = 0;            // in: 0 (stop on first error) or kSubmitBatchContinueOnError
+    uint32_t      submitted = 0;        // out: number of items that succeeded
+    uint32_t      usedKernelBatch = 0;  // out: 1 if NativeAdrenoMethodSubmitBatch ran, 0 if sequential fallback
+    uint64_t      faults = 0;           // out: monotonic fault count from kernel batch reply (or status)
+    uint64_t      suspends = 0;         // out: monotonic suspend count from kernel batch reply (or status)
+};
+inline int submitBatch(Transport& transport, SubmitBatch& batch) {
+    return transport.call(kSubmitBatch, &batch, sizeof(batch));
+}
+
 // Fixed SM7250 / Adreno 620 top OPP programmed by redfin's kernel HFI (275/400/500/625 MHz) for GET_PARAM MAX_FREQ.
 // NativeAdreno ABI v1 exposes no max-frequency query, so this cap is compile-time fixed for Pixel 5.
 constexpr uint64_t kMaxFrequencyHz = 625000000;

@@ -32,7 +32,8 @@ from installer.tests.test_installer import _make_minimal_macho_kernel_with_symta
 from installer.twrp import build_twrp_zip
 
 quiet = lambda *_a: None  # noqa: E731
-PHONES = ["barbet", "bramble", "flame", "redfin", "sunfish"]
+QCOM_PHONES = ["barbet", "bramble", "flame", "redfin", "sunfish"]
+PHONES = sorted([*QCOM_PHONES, "cheetah"])
 FIRMWARE = ["abl", "xbl", "xbl_config", "tz", "hyp", "aop", "modem", "bluetooth", "dsp", "persist", "modemst1", "fsg", "vbmeta", "vendor", "super",
             "dtbo", "misc", "frp", "keymaster", "bootloader", "radio"]
 
@@ -243,15 +244,27 @@ def test_v4_zip_for_twrp(built, tmp_path: Path):
 
 # ---- firmware rules
 
-@pytest.mark.parametrize("codename", PHONES)
+@pytest.mark.parametrize("codename", QCOM_PHONES)
 def test_firmware_rules_of_the_phones_here(codename: str):
     prof = load_device_profile(codename)
     names = [n for r in prof.firmware.files for n in r.match]
     assert f"bdwlan*{codename}.bin" in names and prof.firmware.unique_files == ("modemst1.img", "modemst2.img", "fsg.img", "fsc.img")
     assert all(any(r.wants(f) for r in prof.firmware.of("vendor")) for f in prof.gpu_boot_fw_files)
-    assert not any(p in n for p in PHONES if p != codename for n in names)
+    assert not any(p in n for p in QCOM_PHONES if p != codename for n in names)
     slots = {s.id: s for s in build_input_slots(prof)}
     assert codename in slots["pixel_factory"].where_to_get + " ".join(slots["pixel_factory"].accepted_formats)
+
+
+def test_firmware_rules_of_cheetah():
+    prof = load_device_profile("cheetah")
+    assert prof.soc == "gs201" and prof.soc_vendor == "google"
+    assert prof.boot_header_version == "4" and prof.boot_partition_size == 67108864
+    assert prof.init_boot_partition_size == 8388608 and prof.vendor_boot_partition_size == 67108864
+    assert prof.firmware.unique_files == ("efs.img", "efs_backup.img", "modem_userdata.img")
+    assert prof.firmware.modem == ""
+    assert all(any(r.wants(f) for r in prof.firmware.of("vendor")) for f in prof.gpu_boot_fw_files)
+    slots = {s.id: s for s in build_input_slots(prof)}
+    assert "cheetah" in slots["pixel_factory"].where_to_get + " ".join(slots["pixel_factory"].accepted_formats)
 
 
 @pytest.mark.parametrize("rule,why", [

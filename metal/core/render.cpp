@@ -114,7 +114,7 @@ static bool dedupKeeps(uint32_t opcode) {
     case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
     case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
     case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
-    case CP_COND_REG_EXEC: case CP_REG_WRITE:
+    case CP_COND_REG_EXEC: case CP_REG_WRITE: case CP_SET_SUBDRAW_SIZE:
     case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
         return true;
     case CP_SET_DRAW_STATE:
@@ -886,6 +886,7 @@ bool deadFillOn() { return cachedEnv(gEnvDeadFill, parseDeadFill) != 0; }
 // a draw that writes colour 0 alone and nothing else (it may be taken back), and that writes every pixel it covers
 // opaquely (it may take back another): bit 1 and bit 2
 uint32_t deadFillRole(const Program& program, const RenderPass& pass, const Draw& d) {
+    if (program.tess.enabled || d.tess.enabled) return 0;
     if (pass.color0 == nullptr || pass.depth != nullptr || pass.stencil != nullptr || pass.color0->samples() != 1 || program.samples > 1) return 0;
     if (d.visibilityMode != 0 || d.indirect != nullptr || d.instanceCount != 1) return 0;
     if (program.rasterDiscard || program.vs.clipMask != 0 || d.fillMode != 0 || d.depthClamp || d.lineWidth != 1 || pass.layers() > 1 || program.vs.writesViewport) return 0;   // (GPU-44)
@@ -1983,6 +1984,32 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
     if (fsProgram == 0) {
         return fail(std::string("no memory for the fragment program: ") + why);
     }
+    // (GPU-55 G3.7) Upload synthetic tessellation VS/HS programs and allocate the 136 KiB A620 tess factor/param buffer
+    Draw drawTessCopy;
+    const Draw& drawEff = program.tess.enabled ? drawTessCopy : d;
+    std::shared_ptr<Buffer> tessBoKeep;
+    if (program.tess.enabled) {
+        drawTessCopy = d;
+        if (drawTessCopy.tess.vsProgramAddr == 0 && program.tess.hasSynthesized) {
+            drawTessCopy.tess.vsProgramAddr = programAddress(program.tess.vs.k, &why);
+            if (drawTessCopy.tess.vsProgramAddr == 0) {
+                return fail(std::string("no memory for the tessellation VS program: ") + why);
+            }
+        }
+        if (drawTessCopy.tess.hsProgramAddr == 0 && program.tess.hasSynthesized) {
+            drawTessCopy.tess.hsProgramAddr = programAddress(program.tess.hs.k, &why);
+            if (drawTessCopy.tess.hsProgramAddr == 0) {
+                return fail(std::string("no memory for the tessellation HS program: ") + why);
+            }
+        }
+        if (drawTessCopy.tess.tessBoAddr == 0) {
+            tessBoKeep = newBuffer(queue_.gpu(), kTessTotalBoSize, &why);
+            if (tessBoKeep == nullptr) {
+                return fail(std::string("no memory for the tessellation factor/param buffer: ") + why);
+            }
+            drawTessCopy.tess.tessBoAddr = tessBoKeep->gpuAddress();
+        }
+    }
     if (pT0 != 0) prof::add(prof::kDrawPrologue, prof::now() - pT0);
     // (ws-hm-drawcpu) HM_DRAW_SKIP=table: a sysmem draw's table is taken by the encoder once it knows the parts it uses
     const uint32_t skip = render::drawSkip();
@@ -2266,6 +2293,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
             }
         }
         if (memoryOf(d.indexBuffer, &lo, &hi)) meet(lo, hi);
+        if (memoryOf(d.tess.factorBuffer, &lo, &hi)) meet(lo, hi);
+        if (memoryOf(d.tess.patchIndexBuffer, &lo, &hi)) meet(lo, hi);
         if (memoryOf(d.indirect, &lo, &hi)) {
             meet(lo, hi);
             for (const Range& r : dirty_) cache = cache || (lo < r.hi && r.lo < hi);   // (GPU-44: the CP reads them past the UCHE)
@@ -2687,7 +2716,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
     bool encoded = false;
     {
         prof::Scope tEncode(prof::kDeferEncode);
-        encoded = render::encodeInPass(direct ? stream_ : body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, compact ? 0 : table.gpuAddress(),
+        encoded = render::encodeInPass(direct ? stream_ : body, program, pass, drawEff, *vsb, *fsb, vsProgram, fsProgram, compact ? 0 : table.gpuAddress(),
                                        compact ? nullptr : table.contents(), &why, encodeOptions, gmem ? &plan : nullptr,
                                        afterFetchArg, cache, compact ? &taker : nullptr, groups,
                                        skipFbBarrier, lrzPtr, sbUpPtr);
@@ -2714,7 +2743,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         }
         render::Options sysOptions = encodeOptions;
         sysOptions.visCullUse = options.visCullUse;
-        if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
+        if (!render::encodeInPass(bodySys, program, pass, drawEff, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
                                   sysOptions, nullptr, joins && (open_->lastFetched || render::fetchOrderMode() == 2))) {
             gmemClears_ = 0;
             return refuseWork(why);
@@ -3098,6 +3127,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
     }
     if (d.indexBuffer != nullptr) {
         use(*d.indexBuffer, false);
+    }
+    if (d.tess.factorBuffer != nullptr) {
+        use(*d.tess.factorBuffer, false);
+    }
+    if (d.tess.patchIndexBuffer != nullptr) {
+        use(*d.tess.patchIndexBuffer, false);
+    }
+    if (tessBoKeep != nullptr) {
+        use(*tessBoKeep, true);
+        keep(std::move(tessBoKeep));
     }
     if (d.indirect != nullptr) {
         use(*d.indirect, false);
@@ -4433,6 +4472,35 @@ void CommandBuffer::setClearDceForTesting(int mode) { gClearDceForce.store(mode,
 
 bool CommandBuffer::appendRawForTesting(const pm4::Stream& stream) {   // (ws-hm-int6)
     appendStream(stream_, stream);
+    return true;
+}
+
+// (GPU-55 G3.5) Record a 64-bit CP_REG_TO_MEM of A620 19.2 MHz ALWAYS_ON counter (0x0980) into a counter sample buffer.
+bool render::recordTimestampSample(CommandQueue& queue, CommandBuffer& cb, const std::shared_ptr<Buffer>& buf,
+                                   uint32_t sampleIndex, bool barrier, std::string* why) {
+    if (buf == nullptr) {
+        if (why != nullptr) *why = "counter sample buffer is null";
+        return false;
+    }
+    const uint64_t byteOff = uint64_t(sampleIndex) * 8ull;
+    if (byteOff + 8ull > buf->length() || (buf->gpuAddress() + byteOff) % 8ull != 0) {
+        if (why != nullptr) *why = "counter sample index " + std::to_string(sampleIndex) + " lies past the buffer or is unaligned";
+        return false;
+    }
+    auto tmp = queue.commandBuffer();
+    if (tmp == nullptr) {
+        if (why != nullptr) *why = "failed to allocate helper command buffer for counter sample";
+        return false;
+    }
+    pm4::Stream s;
+    render::encodeTimestampSample(s, buf->gpuAddress() + byteOff, barrier);
+    tmp->appendRawForTesting(s);
+    tmp->noteResourceHazard(buf.get(), true);
+    tmp->keep(buf);
+    if (!cb.append(*tmp)) {
+        if (why != nullptr) *why = cb.error().empty() ? "failed to append counter sample to command buffer" : cb.error();
+        return false;
+    }
     return true;
 }
 

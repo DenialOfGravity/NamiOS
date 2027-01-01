@@ -218,6 +218,7 @@ int errnoOf(kern_return_t r, uint32_t method) {
     case kIOReturnUnsupported: return ENOSYS;
     case kIOReturnNotReady: return EAGAIN;
     case kIOReturnNotPermitted: return EPERM;
+    case kIOReturnAborted: return ECANCELED;
     default:
         fprintf(stderr, "hakios-metal: NativeAdreno method %u answered %#x\n", method, unsigned(r));
         return EIO;
@@ -380,6 +381,10 @@ public:
         case nativeadreno::kBoPurgeable: {
             if (size != sizeof(nativeadreno::BoPurgeable)) return EINVAL;
             return boPurgeable(*static_cast<nativeadreno::BoPurgeable*>(data));
+        }
+        case nativeadreno::kSubmitBatch: {
+            if (size != sizeof(nativeadreno::SubmitBatch)) return EINVAL;
+            return submitBatch(g, *static_cast<nativeadreno::SubmitBatch*>(data));
         }
         default:
             if (unserved_.insert(request).second) {
@@ -1267,6 +1272,198 @@ private:
             if (fenceAfter(fence, hi)) hi = fence;
         }
         return 0;
+    }
+
+    // (GPU-55 G4.6a) Submit up to NativeAdrenoAbiMaxBatchSubmits CBs in a single IOKit round-trip when the kernel
+    // advertises NativeAdrenoParamsSubmitBatch, or fall back seamlessly to sequential submit() calls on older kernels.
+    int submitBatch(std::unique_lock<std::mutex>& g, nativeadreno::SubmitBatch& batch) {
+        if (batch.items == nullptr || batch.count == 0 || batch.count > nativeadreno::kMaxBatchSubmits ||
+            (batch.flags & ~nativeadreno::kSubmitBatchContinueOnError) != 0) {
+            return EINVAL;
+        }
+        batch.submitted = 0;
+        batch.usedKernelBatch = 0;
+        batch.faults = 0;
+        batch.suspends = 0;
+        if (batch.errors != nullptr) {
+            for (uint32_t i = 0; i < batch.count; i++) batch.errors[i] = 0;
+        }
+        const bool contOnErr = (batch.flags & nativeadreno::kSubmitBatchContinueOnError) != 0;
+
+        // Backward-compatible sequential fallback when kernel lacks NativeAdrenoParamsSubmitBatch.
+        if ((params_.flags & NativeAdrenoParamsSubmitBatch) == 0) {
+            int firstErr = 0;
+            for (uint32_t i = 0; i < batch.count; i++) {
+                const int e = submit(g, batch.items[i]);
+                if (batch.errors != nullptr) batch.errors[i] = e;
+                if (e == 0) {
+                    batch.submitted++;
+                } else {
+                    batch.items[i].fence = 0;
+                    if (firstErr == 0) firstErr = e;
+                    if (!contOnErr) {
+                        for (uint32_t j = i + 1; j < batch.count; j++) {
+                            batch.items[j].fence = 0;
+                            if (batch.errors != nullptr) batch.errors[j] = ECANCELED;
+                        }
+                        break;
+                    }
+                }
+            }
+            NativeAdrenoAbiStatus st{};
+            if (method(NativeAdrenoMethodGetStatus, nullptr, 0, &st, sizeof(st)) == KERN_SUCCESS) {
+                batch.faults = st.faults;
+                batch.suspends = st.suspends;
+            }
+            return firstErr;
+        }
+
+        // Kernel batch path: validate all items upfront, batch-clean imported BOs once outside lock_,
+        // then submit all N CBs in a single NativeAdrenoMethodSubmitBatch IOKit call.
+        std::vector<std::vector<Bo*>> namedPerItem(batch.count);
+        for (uint32_t idx = 0; idx < batch.count; idx++) {
+            const MsmGemSubmit& s = batch.items[idx];
+            if (s.nr_cmds == 0 || s.nr_cmds > NativeAdrenoAbiMaxBuffers || s.nr_bos == 0 ||
+                (s.queueid != 0 && queues_.count(s.queueid) == 0)) {
+                return EINVAL;
+            }
+            const auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+            const auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s.cmds));
+            for (uint32_t i = 0; i < s.nr_cmds; i++) {
+                if (cmds[i].type != kSubmitCmdBuf || cmds[i].submit_idx >= s.nr_bos || cmds[i].size == 0 || cmds[i].size % 4 != 0) {
+                    return EINVAL;
+                }
+            }
+            auto& named = namedPerItem[idx];
+            named.resize(s.nr_bos);
+            for (uint32_t i = 0; i < s.nr_bos; i++) {
+                auto b = bos_.find(bos[i].handle);
+                if (b == bos_.end()) return ENOENT;
+                named[i] = &b->second;
+            }
+            for (uint32_t i = 0; i < s.nr_cmds; i++) {
+                const Bo& ib = *named[cmds[i].submit_idx];
+                if (uint64_t(cmds[i].submit_offset) + cmds[i].size > ib.bytes) return EINVAL;
+            }
+        }
+
+        // Clean imported CPU-written BOs once across the entire batch outside lock_.
+        const bool all = flushAll();
+        struct PreFlushItem { uint32_t handle; void* base; uint64_t bytes; uint32_t seed; bool hasSeed; uint64_t cpuInvalGen; bool wasCpuInval; };
+        std::vector<PreFlushItem> preFlush;
+        std::set<uint32_t> preFlushSeen;
+        for (uint32_t idx = 0; idx < batch.count; idx++) {
+            const MsmGemSubmit& s = batch.items[idx];
+            const auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+            const auto& named = namedPerItem[idx];
+            for (uint32_t i = 0; i < s.nr_bos; i++) {
+                Bo* b = named[i];
+                if (!b->imported || b->readOnly) continue;
+                if (!preFlushSeen.insert(bos[i].handle).second) continue;
+                uint32_t seed = 0;
+                bool hasSeed = false;
+                if (b->surface != nullptr && !all) {
+                    seed = IOSurfaceGetSeed(b->surface);
+                    if (b->seedKnown && b->cleanSeed == seed) continue;
+                    hasSeed = true;
+                }
+                preFlush.push_back(PreFlushItem{bos[i].handle, b->importBase, b->bytes, seed, hasSeed, b->cpuInvalGen, b->cpuInvalPending});
+            }
+        }
+        if (!preFlush.empty()) {
+            flushing_++;
+            g.unlock();
+            for (const auto& pf : preFlush) dcacheFlush(pf.base, pf.bytes, true);
+            g.lock();
+            flushing_--;
+            flushed_.notify_all();
+            for (const auto& pf : preFlush) {
+                auto it = bos_.find(pf.handle);
+                if (it == bos_.end()) continue;
+                if (pf.hasSeed && (!it->second.seedKnown || int32_t(pf.seed - it->second.cleanSeed) > 0)) {
+                    it->second.cleanSeed = pf.seed;
+                    it->second.seedKnown = true;
+                }
+                if (pf.wasCpuInval && it->second.cpuInvalGen == pf.cpuInvalGen) {
+                    it->second.cpuInvalPending = false;
+                }
+            }
+        }
+
+        NativeAdrenoAbiSubmitBatch wire{};
+        wire.count = batch.count;
+        wire.flags = contOnErr ? uint32_t(NativeAdrenoBatchContinueOnError) : 0u;
+        for (uint32_t idx = 0; idx < batch.count; idx++) {
+            const MsmGemSubmit& s = batch.items[idx];
+            const auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+            const auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s.cmds));
+            const auto& named = namedPerItem[idx];
+            NativeAdrenoAbiSubmit& q = wire.items[idx];
+            q.buffer_count = s.nr_cmds;
+            q.queue = 0;
+            q.flags = gateFlag(bos, named.data(), s.nr_bos);
+            if ((params_.flags & NativeAdrenoParamsQueuePriority) != 0 && s.queueid != 0) {
+                auto qit = queues_.find(s.queueid);
+                if (qit != queues_.end()) {
+                    q.queue = qit->second.kernelId;
+                    if (qit->second.priority != NativeAdrenoPriorityDefault) {
+                        q.flags |= (qit->second.priority << NativeAdrenoAbiSubmitPriorityShift) & NativeAdrenoAbiSubmitPriorityMask;
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < s.nr_cmds; i++) {
+                const Bo& cb = *named[cmds[i].submit_idx];
+                q.buffers[i].handle = cb.handle;
+                q.buffers[i].iova = cb.iova + cmds[i].submit_offset;
+                q.buffers[i].bytes = cmds[i].size;
+            }
+        }
+
+        NativeAdrenoAbiSubmitBatchReply rep{};
+        kern_return_t kr;
+        {
+            prof::Scope t(prof::kIoSubmit);
+            kr = method(NativeAdrenoMethodSubmitBatch, &wire, sizeof(wire), &rep, sizeof(rep));
+        }
+        if (kr != KERN_SUCCESS) return errnoOf(kr, NativeAdrenoMethodSubmitBatch);
+
+        batch.usedKernelBatch = 1;
+        batch.submitted = rep.submitted;
+        batch.faults = rep.faults;
+        batch.suspends = rep.suspends;
+
+        int firstErr = 0;
+        for (uint32_t idx = 0; idx < batch.count; idx++) {
+            const kern_return_t ikr = kern_return_t(rep.items[idx].status);
+            const int ierr = errnoOf(ikr, NativeAdrenoMethodSubmitBatch);
+            if (batch.errors != nullptr) batch.errors[idx] = ierr;
+            if (ierr != 0) {
+                batch.items[idx].fence = 0;
+                if (firstErr == 0) firstErr = ierr;
+                continue;
+            }
+            const uint32_t fence = uint32_t(rep.items[idx].fence);
+            batch.items[idx].fence = fence;
+            const MsmGemSubmit& s = batch.items[idx];
+            const auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+            const auto& named = namedPerItem[idx];
+            for (uint32_t i = 0; i < s.nr_bos; i++) {
+                Bo* nb = named[i];
+                nb->lastFence = fence;
+                if ((bos[i].flags & kSubmitBoWrite) && nb->imported && !nb->readOnly) {
+                    nb->writeFence = fence;
+                    if (!nb->inWriteDirty) {
+                        nb->inWriteDirty = true;
+                        writeDirtyBos_.push_back(bos[i].handle);
+                    }
+                }
+            }
+            if (fence != 0 && fence != 0xffffffffu) {
+                uint32_t& hi = highestFence_[fenceRing(fence)];
+                if (fenceAfter(fence, hi)) hi = fence;
+            }
+        }
+        return firstErr;
     }
 
     // (GPU-19 / GPU-54) Per-ring 30-bit wrap-safe fence ordering (2-bit ring tag in bits 30..31; 0 means none).

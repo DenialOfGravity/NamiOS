@@ -59,9 +59,11 @@ class TestSys64TaCoreContract(unittest.TestCase):
 
     def test_fpc_start_order_does_not_latch_gpio_or_ta_absence(self):
         fpc_src = (PERIPH_DIR / "nami_fpc.c").read_text(encoding="utf-8")
-        # fpc_map must split FDT probe from nami_gpio_ready() so an early call does not latch permanent failure.
+        # fpc_map must split FDT probe from GPIO controller resolution so an early call does not latch permanent failure.
         self.assertIn("fpc_fdt_done", fpc_src)
-        self.assertIn("nami_gpio_ready()", fpc_src)
+        self.assertIn("fpc_resolve_gpio_ctrl(", fpc_src)
+        self.assertIn("nami_gpio_find_by_phandle(", fpc_src)
+        self.assertIn("nami_gpio_default()", fpc_src)
         fpcd_src = (PERIPH_DIR / "nami_fpcd.c").read_text(encoding="utf-8")
         # Bridge thread must wait on nami_ta_wait_provider instead of exiting permanently on ENODEV.
         self.assertIn("nami_ta_wait_provider(", fpcd_src)

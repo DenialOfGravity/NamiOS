@@ -839,7 +839,8 @@ class TestSys70PlatformBrokers(unittest.TestCase):
         iokit_nami = REPO_ROOT / "xnu" / "src" / "iokit" / "Kernel" / "arm" / "nami"
         smmu_call_re = re.compile(r"\b(?:sweet_vmmu_k_[a-z0-9_]+|sweet_mdpmmu_[a-z0-9_]+)\s*\(")
         for p in (
-            qcom_iokit / "NamiFramebuffer.cpp",
+            qcom_bsd / "nami_mdss_fb.c",
+            iokit_nami / "NamiFramebuffer.cpp",
             qcom_bsd / "nami_mdss_m2scaler.c",
             iokit_nami / "NamiM2Scaler.cpp",
             qcom_bsd / "nami_fb_sysctl.c",

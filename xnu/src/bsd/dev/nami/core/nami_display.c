@@ -1014,6 +1014,403 @@ nami_display_frame_count(void)
 	return NAMI_ATOMIC_LOAD_ACQ(&nami_disp_frames_presented);
 }
 
+/* --------------------------------------------------------------------------
+ * Hardware framebuffer/DPU scanout backend registry (SYS-79c)
+ * -------------------------------------------------------------------------- */
+
+struct nami_fb_hw_binding {
+	const struct nami_fb_hw_ops *ops;
+	void                        *ctx;
+};
+
+static struct nami_fb_hw_binding nami_fb_hw_slots[2];
+static uint32_t nami_fb_hw_gen;
+static const struct nami_fb_hw_binding *NAMI_ATOMIC_QUAL nami_fb_hw_cur;
+
+int
+nami_fb_hw_register(const struct nami_fb_hw_ops *ops, void *ctx)
+{
+	ops = NAMI_ABI_ADOPT("nami_fb_hw_ops", ops, NAMI_FB_HW_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	NAMI_DISP_LOCK();
+	uint32_t slot = ++nami_fb_hw_gen & 1u;
+	nami_fb_hw_slots[slot].ops = ops;
+	nami_fb_hw_slots[slot].ctx = ctx;
+	NAMI_ATOMIC_STORE_REL(&nami_fb_hw_cur, &nami_fb_hw_slots[slot]);
+	NAMI_DISP_UNLOCK();
+	return 0;
+}
+
+void
+nami_fb_hw_unregister(void)
+{
+	NAMI_DISP_LOCK();
+	NAMI_ATOMIC_STORE_REL(&nami_fb_hw_cur, NULL);
+	NAMI_DISP_UNLOCK();
+}
+
+bool
+nami_fb_hw_is_registered(void)
+{
+	const struct nami_fb_hw_binding *b = NAMI_ATOMIC_LOAD_ACQ(&nami_fb_hw_cur);
+	return b != NULL && b->ops != NULL;
+}
+
+const char *
+nami_fb_hw_driver_name(void)
+{
+	const struct nami_fb_hw_binding *b = NAMI_ATOMIC_LOAD_ACQ(&nami_fb_hw_cur);
+	if (b != NULL && b->ops != NULL && b->ops->name != NULL && b->ops->name[0] != '\0') {
+		return b->ops->name;
+	}
+	return "none";
+}
+
+#define NAMI_FB_HW_CALL(member, call, fallback) do { \
+	const struct nami_fb_hw_binding *_b = NAMI_ATOMIC_LOAD_ACQ(&nami_fb_hw_cur); \
+	if (_b != NULL && _b->ops != NULL && _b->ops->member != NULL) { \
+		return _b->ops->call; \
+	} \
+	return (fallback); \
+} while (0)
+
+#define NAMI_FB_HW_VOID(member, call) do { \
+	const struct nami_fb_hw_binding *_b = NAMI_ATOMIC_LOAD_ACQ(&nami_fb_hw_cur); \
+	if (_b != NULL && _b->ops != NULL && _b->ops->member != NULL) { \
+		_b->ops->call; \
+	} \
+} while (0)
+
+int
+nami_fb_hw_probe(struct nami_fb_hw_info *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	NAMI_FB_HW_CALL(probe, probe(_b->ctx, out), ENODEV);
+}
+
+void
+nami_fb_hw_bind_shell(const struct nami_fb_shell_cb *cb, void *shell)
+{
+	NAMI_FB_HW_VOID(bind_shell, bind_shell(_b->ctx, cb, shell));
+}
+
+bool
+nami_fb_hw_has_flip(void)
+{
+	NAMI_FB_HW_CALL(has_flip, has_flip(_b->ctx), false);
+}
+
+bool
+nami_fb_hw_ds_eligible(uint32_t panel_w, uint32_t panel_h, uint32_t log_w, uint32_t log_h)
+{
+	NAMI_FB_HW_CALL(ds_eligible, ds_eligible(_b->ctx, panel_w, panel_h, log_w, log_h), false);
+}
+
+void
+nami_fb_hw_configure_canvas(uint32_t panel_w, uint32_t panel_h,
+    uint32_t log_w, uint32_t log_h, bool want_ds)
+{
+	NAMI_FB_HW_VOID(configure_canvas,
+	    configure_canvas(_b->ctx, panel_w, panel_h, log_w, log_h, want_ds));
+}
+
+bool
+nami_fb_hw_ds_active(void)
+{
+	NAMI_FB_HW_CALL(ds_active, ds_active(_b->ctx), false);
+}
+
+uint32_t
+nami_fb_hw_get_lm_half(void)
+{
+	NAMI_FB_HW_CALL(get_lm_half, get_lm_half(_b->ctx), 540u);
+}
+
+uint32_t
+nami_fb_hw_get_layers_mask(void)
+{
+	NAMI_FB_HW_CALL(get_layers_mask, get_layers_mask(_b->ctx), 0u);
+}
+
+bool
+nami_fb_hw_dsi_init(uint32_t *ctrl_out, uint32_t *status_out, uint32_t *trig_out)
+{
+	NAMI_FB_HW_CALL(dsi_init, dsi_init(_b->ctx, ctrl_out, status_out, trig_out), false);
+}
+
+bool
+nami_fb_hw_dsi_send(const uint8_t *pkt, uint32_t size)
+{
+	NAMI_FB_HW_CALL(dsi_send, dsi_send(_b->ctx, pkt, size), false);
+}
+
+void
+nami_fb_hw_dsi_status(uint32_t *ctrl_out, uint32_t *status_out)
+{
+	if (ctrl_out != NULL) {
+		*ctrl_out = 0u;
+	}
+	if (status_out != NULL) {
+		*status_out = 0u;
+	}
+	NAMI_FB_HW_VOID(dsi_status, dsi_status(_b->ctx, ctrl_out, status_out));
+}
+
+bool
+nami_fb_hw_dsi_busy(void)
+{
+	NAMI_FB_HW_CALL(dsi_busy, dsi_busy(_b->ctx), false);
+}
+
+uint32_t
+nami_fb_hw_frame_count(void)
+{
+	NAMI_FB_HW_CALL(frame_count, frame_count(_b->ctx), 0u);
+}
+
+uint32_t
+nami_fb_hw_autorefresh_get(void)
+{
+	NAMI_FB_HW_CALL(autorefresh_get, autorefresh_get(_b->ctx), 0u);
+}
+
+void
+nami_fb_hw_autorefresh_set(bool pause, uint32_t *saved_val)
+{
+	NAMI_FB_HW_VOID(autorefresh_set, autorefresh_set(_b->ctx, pause, saved_val));
+}
+
+void
+nami_fb_hw_scale_tear_vsync(uint32_t old_hz, uint32_t new_hz, uint32_t *base_tear_vsync)
+{
+	NAMI_FB_HW_VOID(scale_tear_vsync, scale_tear_vsync(_b->ctx, old_hz, new_hz, base_tear_vsync));
+}
+
+void
+nami_fb_hw_fc_diag_log(uint32_t hz)
+{
+	NAMI_FB_HW_VOID(fc_diag_log, fc_diag_log(_b->ctx, hz));
+}
+
+int
+nami_fb_hw_vsync_irq_set_mode(int mode)
+{
+	NAMI_FB_HW_CALL(vsync_irq_set_mode, vsync_irq_set_mode(_b->ctx, mode), ENODEV);
+}
+
+void
+nami_fb_hw_vsync_irq_mask(bool mask, bool clear_stale)
+{
+	NAMI_FB_HW_VOID(vsync_irq_mask, vsync_irq_mask(_b->ctx, mask, clear_stale));
+}
+
+bool
+nami_fb_hw_vsync_irq_get_state(struct nami_fb_vsync_irq_state *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	NAMI_FB_HW_CALL(vsync_irq_get_state, vsync_irq_get_state(_b->ctx, out), false);
+}
+
+void
+nami_fb_hw_vsync_irq_note_tick(uint64_t now, uint64_t period, bool panel_on, bool in_irq)
+{
+	NAMI_FB_HW_VOID(vsync_irq_note_tick, vsync_irq_note_tick(_b->ctx, now, period, panel_on, in_irq));
+}
+
+void
+nami_fb_hw_vsync_irq_5s_line(bool power_off, uint64_t chords)
+{
+	NAMI_FB_HW_VOID(vsync_irq_5s_line, vsync_irq_5s_line(_b->ctx, power_off, chords));
+}
+
+void
+nami_fb_hw_panel_stride(uint32_t stride)
+{
+	NAMI_FB_HW_VOID(panel_stride, panel_stride(_b->ctx, stride));
+}
+
+void
+nami_fb_hw_panel_reset_front(void)
+{
+	NAMI_FB_HW_VOID(panel_reset_front, panel_reset_front(_b->ctx));
+}
+
+bool
+nami_fb_hw_flip(uint64_t from_pa, uint64_t to_pa)
+{
+	NAMI_FB_HW_CALL(flip, flip(_b->ctx, from_pa, to_pa), false);
+}
+
+int
+nami_fb_hw_flip_state(void)
+{
+	NAMI_FB_HW_CALL(flip_state, flip_state(_b->ctx), NAMI_DISPLAY_FLIP_LATCHED);
+}
+
+bool
+nami_fb_hw_scanout_enter(const struct nami_fb_hw_frame *frame, struct nami_fb_hw_flip_out *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	NAMI_FB_HW_CALL(scanout_enter, scanout_enter(_b->ctx, frame, out), false);
+}
+
+void
+nami_fb_hw_scanout_flip(const struct nami_fb_hw_frame *frame, struct nami_fb_hw_flip_out *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	NAMI_FB_HW_VOID(scanout_flip, scanout_flip(_b->ctx, frame, out));
+}
+
+bool
+nami_fb_hw_scanout_check_latch(uint32_t flip_frame, uint32_t flush_mask,
+    uint64_t flip_virq_n, uint32_t *frames_out, bool *bits_clear_out)
+{
+	if (frames_out != NULL) {
+		*frames_out = 0u;
+	}
+	if (bits_clear_out != NULL) {
+		*bits_clear_out = true;
+	}
+	NAMI_FB_HW_CALL(scanout_check_latch,
+	    scanout_check_latch(_b->ctx, flip_frame, flush_mask, flip_virq_n, frames_out, bits_clear_out),
+	    true);
+}
+
+void
+nami_fb_hw_scanout_leave(const char *why, bool was_geom)
+{
+	NAMI_FB_HW_VOID(scanout_leave, scanout_leave(_b->ctx, why, was_geom));
+}
+
+bool
+nami_fb_hw_scanout_is_ssplit(void)
+{
+	NAMI_FB_HW_CALL(scanout_is_ssplit, scanout_is_ssplit(_b->ctx), false);
+}
+
+void
+nami_fb_hw_scanout_5s_stats(uint32_t *ubwc_skipped_io, uint32_t *ubwc_corners_io,
+    uint32_t *ssplit_mode_out, uint32_t *ds_mode_out, bool *ds_on_out, uint32_t *ds_sw_out)
+{
+	if (ssplit_mode_out != NULL) {
+		*ssplit_mode_out = 0u;
+	}
+	if (ds_mode_out != NULL) {
+		*ds_mode_out = 0u;
+	}
+	if (ds_on_out != NULL) {
+		*ds_on_out = false;
+	}
+	if (ds_sw_out != NULL) {
+		*ds_sw_out = 0u;
+	}
+	NAMI_FB_HW_VOID(scanout_5s_stats,
+	    scanout_5s_stats(_b->ctx, ubwc_skipped_io, ubwc_corners_io,
+	                     ssplit_mode_out, ds_mode_out, ds_on_out, ds_sw_out));
+}
+
+void
+nami_fb_hw_set_dither_boot(uint32_t mode)
+{
+	NAMI_FB_HW_VOID(set_dither_boot, set_dither_boot(_b->ctx, mode));
+}
+
+void
+nami_fb_hw_invalidate_corners_stage(void)
+{
+	NAMI_FB_HW_VOID(invalidate_corners_stage, invalidate_corners_stage(_b->ctx));
+}
+
+bool
+nami_fb_hw_cm_write(bool enable, const int32_t c[9], bool swap, uint32_t neg, uint32_t *clamped_out)
+{
+	if (clamped_out != NULL) {
+		*clamped_out = 0u;
+	}
+	NAMI_FB_HW_CALL(cm_write, cm_write(_b->ctx, enable, c, swap, neg, clamped_out), false);
+}
+
+void
+nami_fb_hw_cm_lone_flush(void)
+{
+	NAMI_FB_HW_VOID(cm_lone_flush, cm_lone_flush(_b->ctx));
+}
+
+void
+nami_fb_hw_cm_check_flush(uint32_t *ctl_flush_out, uint32_t *pcc0_en_out, uint32_t *pcc1_en_out)
+{
+	if (ctl_flush_out != NULL) {
+		*ctl_flush_out = 0u;
+	}
+	if (pcc0_en_out != NULL) {
+		*pcc0_en_out = 0u;
+	}
+	if (pcc1_en_out != NULL) {
+		*pcc1_en_out = 0u;
+	}
+	NAMI_FB_HW_VOID(cm_check_flush, cm_check_flush(_b->ctx, ctl_flush_out, pcc0_en_out, pcc1_en_out));
+}
+
+void
+nami_fb_hw_cm_dump(const char *why)
+{
+	NAMI_FB_HW_VOID(cm_dump, cm_dump(_b->ctx, why));
+}
+
+void
+nami_fb_hw_mdp_cmd(const char *s, const char *end)
+{
+	NAMI_FB_HW_VOID(mdp_cmd, mdp_cmd(_b->ctx, s, end));
+}
+
+void
+nami_fb_hw_mdp_timer_fired(void)
+{
+	NAMI_FB_HW_VOID(mdp_timer_fired, mdp_timer_fired(_b->ctx));
+}
+
+void
+nami_fb_hw_get_diag_state(bool *active_out, bool *scan_out,
+    uint32_t *intf_fc_out, uint32_t *ctl0_flush_out)
+{
+	if (active_out != NULL) {
+		*active_out = false;
+	}
+	if (scan_out != NULL) {
+		*scan_out = false;
+	}
+	if (intf_fc_out != NULL) {
+		*intf_fc_out = 0u;
+	}
+	if (ctl0_flush_out != NULL) {
+		*ctl0_flush_out = 0u;
+	}
+	NAMI_FB_HW_VOID(get_diag_state,
+	    get_diag_state(_b->ctx, active_out, scan_out, intf_fc_out, ctl0_flush_out));
+}
+
+void
+nami_fb_hw_notify_frame(void)
+{
+	NAMI_FB_HW_VOID(notify_frame, notify_frame(_b->ctx));
+}
+
+void
+nami_fb_hw_notify_display_changed(void)
+{
+	NAMI_FB_HW_VOID(notify_display_changed, notify_display_changed(_b->ctx));
+}
+
 #ifndef KERNEL
 void
 nami_panel_reset_for_test(void)
@@ -1030,13 +1427,16 @@ nami_display_reset_for_test(void)
 	NAMI_ATOMIC_STORE_REL(&nami_disp_ops, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_dpu_cur, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_surf_mod_cur, NULL);
+	NAMI_ATOMIC_STORE_REL(&nami_fb_hw_cur, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_disp_frames_presented, 0ULL);
 	memset(&nami_disp_caps_cur, 0, sizeof(nami_disp_caps_cur));
 	memset(&nami_warm_fb_state, 0, sizeof(nami_warm_fb_state));
 	memset(nami_dpu_slots, 0, sizeof(nami_dpu_slots));
 	memset(nami_surf_mod_slots, 0, sizeof(nami_surf_mod_slots));
+	memset(nami_fb_hw_slots, 0, sizeof(nami_fb_hw_slots));
 	nami_dpu_gen = 0;
 	nami_surf_mod_gen = 0;
+	nami_fb_hw_gen = 0;
 	sweet_display_off = 0;
 	sweet_ubwc_disp = 0;
 }

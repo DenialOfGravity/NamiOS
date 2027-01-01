@@ -431,7 +431,7 @@ class TestSys60MdssProfile(unittest.TestCase):
         cc = shutil.which("clang") or shutil.which("cc")
         with tempfile.TemporaryDirectory(prefix="nami-sys60-mdss-") as td:
             d = Path(td)
-            fb = IOQCOM / "NamiFramebuffer.cpp"
+            fb = QCOM / "nami_mdss_fb.c"
             vmmu = QCOM / "nami_vmmu.c"
             funcs = "\n".join([
                 extract_function(fb, "sweet_mdss_profile"),
@@ -496,10 +496,15 @@ class TestSys60MdssProfile(unittest.TestCase):
         self.assertNotIn("#define MDP_SMMU_CB", vmmu_txt)
         self.assertIn("nami_smmu_find_cb_for_stream", vmmu_txt)
 
-        fb_txt = (IOQCOM / "NamiFramebuffer.cpp").read_text(encoding="utf-8")
-        self.assertNotIn("nami_qcom_chip_is_sm7250", fb_txt)
-        self.assertNotIn("#define SWEET_MDP_SID", fb_txt)
-        self.assertNotIn("#define SWEET_UBWC_HBB", fb_txt)
+        fb_c_txt = (QCOM / "nami_mdss_fb.c").read_text(encoding="utf-8")
+        self.assertNotIn("nami_qcom_chip_is_sm7250", fb_c_txt)
+        self.assertNotIn("#define SWEET_MDP_SID", fb_c_txt)
+        self.assertNotIn("#define SWEET_UBWC_HBB", fb_c_txt)
+
+        fb_shell = (SRC / "iokit" / "Kernel" / "arm" / "nami" / "NamiFramebuffer.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("nami_qcom_chip_is_sm7250", fb_shell)
+        self.assertNotIn("nami_mdss_profile", fb_shell)
+        self.assertIn("nami_fb_hw_probe", fb_shell)
 
         m2_txt = (QCOM / "nami_mdss_m2scaler.c").read_text(encoding="utf-8")
         self.assertNotIn("nami_qcom_chip_is_sm7250", m2_txt)

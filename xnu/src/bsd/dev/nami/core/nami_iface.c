@@ -120,6 +120,7 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_wdt_ops",
 	"nami_wlan_ap_ops",
 	"nami_wlan_info",
+	"nami_fb_hw_ops",
 };
 
 #define NAMI_KNOWN_IFACE_COUNT (sizeof(g_known_core_ifaces) / sizeof(g_known_core_ifaces[0]))

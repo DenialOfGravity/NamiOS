@@ -645,6 +645,8 @@ _nami_uart_register_provider
 _nami_vreg_disable_by_phandle
 _nami_vreg_enable_by_phandle
 _nami_vreg_register_provider
+_nami_fb_hw_register
+_nami_fb_hw_unregister
 
 # Soft-deprecated KPI ABI v2 compatibility exports (SYS-73; hard removal in KPI v3 / SYS-79).
 # Allowed in default `nami-kext-link.py` mode for released v2 binaries; refused under `--strict`.

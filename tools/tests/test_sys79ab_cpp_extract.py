@@ -2,10 +2,10 @@
 """SYS-79a + SYS-79b host unit & integration tests.
 
 Verifies:
-  1. Across all 31 registry kexts (`kexts/**/kext.toml`), `QcomDisplayMDSS`
-     (`xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp`) is the ONLY
-     `.cpp` file remaining (`NamiAMFI` and `QcomCameraVenus` have 0 `.cpp`
-     files, and built `.kext` Mach-Os confirm `mod_init == 0` when present).
+  1. Across all 31 registry kexts (`kexts/**/kext.toml`), **0 `.cpp` files**
+     remain (`NamiAMFI`, `QcomCameraVenus`, and `QcomDisplayMDSS` are 100% pure
+     C, and built `.kext` Mach-Os confirm `mod_init == 0` across all kexts when
+     present).
   2. `_nami_kpi_thread_bind` is in `[deprecated]` (not active) in
      `tools/nami-core.exports`, zero in-tree kext sources call
      `nami_kpi_thread_bind(` or `cpu_to_processor(`, and zero built kexts
@@ -64,7 +64,7 @@ def _find_kexts_dir() -> Path | None:
     candidates = []
     if env:
         candidates.append(Path(env))
-    candidates.append(Path.home() / "redfin27-build" / "kexts-sys79ab")
+    candidates.append(Path.home() / "redfin27-build" / "kexts-sys79c")
     for p in candidates:
         if p.is_dir() and (p / "QcomCameraVenus.kext").is_file() and (p / "NamiAMFI.kext").is_file():
             return p
@@ -84,13 +84,14 @@ class TestSys79abCppExtract(unittest.TestCase):
 
         self.assertEqual(
             cpp_by_kext,
-            {"QcomDisplayMDSS": ["xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp"]},
-            f"Only QcomDisplayMDSS (NamiFramebuffer.cpp) may contain C++ sources; got {cpp_by_kext}",
+            {},
+            f"All 31 registry kexts must be 100% pure C (0 .cpp files); got {cpp_by_kext}",
         )
         self.assertNotIn("QcomCameraVenus", cpp_by_kext)
         self.assertNotIn("NamiAMFI", cpp_by_kext)
+        self.assertNotIn("QcomDisplayMDSS", cpp_by_kext)
 
-        # Verify bumped versions and pure-C NamiAMFI source list
+        # Verify bumped versions and pure-C source lists
         amfi_toml = tomllib.loads((REPO_ROOT / "kexts/base/NamiAMFI/kext.toml").read_text(encoding="utf-8"))
         self.assertEqual(amfi_toml["kext"]["version"], "2.0.2")
         self.assertEqual(amfi_toml["kext"]["class"], "build-bound")
@@ -105,8 +106,11 @@ class TestSys79abCppExtract(unittest.TestCase):
         mdss_toml = tomllib.loads(
             (REPO_ROOT / "kexts/soc/qcom/QcomDisplayMDSS/kext.toml").read_text(encoding="utf-8")
         )
-        self.assertEqual(mdss_toml["kext"]["version"], "2.0.5")
+        self.assertEqual(mdss_toml["kext"]["version"], "2.0.6")
+        self.assertTrue(all(s.endswith(".c") for s in mdss_toml["kext"]["sources"]))
+        self.assertIn("xnu/src/bsd/dev/nami/qcom/nami_mdss_fb.c", mdss_toml["kext"]["sources"])
         self.assertIn("xnu/src/bsd/dev/nami/qcom/nami_mdss_m2scaler.c", mdss_toml["kext"]["sources"])
+        self.assertIn("nami_fb_hw_ops", mdss_toml["kext"]["provides"])
         self.assertIn("nami_m2scaler_ops", mdss_toml["kext"]["provides"])
 
     def test_thread_bind_soft_deprecated_and_zero_in_tree_callers(self):
@@ -140,6 +144,7 @@ class TestSys79abCppExtract(unittest.TestCase):
         shells = (
             "NamiVenus.cpp",
             "NamiM2Scaler.cpp",
+            "NamiFramebuffer.cpp",
             "NamiAMFI.cpp",
             "NamiEntitlements.cpp",
         )
@@ -429,8 +434,8 @@ extern "C" int cpp_header_smoke(void) {
 
         self.assertEqual(
             mod_init_nonzero,
-            ["QcomDisplayMDSS"],
-            f"Only QcomDisplayMDSS.kext should retain __mod_init_func; got {mod_init_nonzero}",
+            [],
+            f"All built kexts must have __mod_init_func == 0 B; got {mod_init_nonzero}",
         )
         self.assertEqual(
             thread_bind_importers,

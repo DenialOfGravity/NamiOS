@@ -120,11 +120,12 @@ static bool sweet_flip_warm_probed;
 static void sweet_flip_take(void) {}
 static void sweet_flip_give(void) {}
 #define NAMI_IO_MAP_DEVICE 0
+#define NAMI_IO_MAP_PERMANENT 0
 static int maps;
-static void *nami_kpi_io_map(uint64_t pa, uint64_t len, int how)
+static uintptr_t nami_kpi_io_map(uint64_t pa, uint64_t len, int how)
 {
 	static unsigned char window[MDP_WINDOW];
-	(void)pa; (void)len; (void)how; maps++; return window;
+	(void)pa; (void)len; (void)how; maps++; return (uintptr_t)window;
 }
 static volatile uint8_t *sweet_mdp_window_va;
 static uint64_t sweet_mdp_window_pa;
@@ -137,14 +138,20 @@ static IOLock *sweet_flip_lock_get(void) { return IOLockAlloc(); }
 struct nami_display_gpu_ops { bool (*flip)(uint64_t, uint64_t); int (*flip_state)(void); };
 static struct nami_display_gpu_ops sweet_fb_gpu_ops;
 static const struct nami_display_gpu_ops *display_gpu;
-static bool sweet_fb_flip(uint64_t from, uint64_t to) { (void)from; (void)to; return true; }
-static int sweet_fb_flip_state(void) { return 0; }
+static bool sweet_fb_gpu_flip(uint64_t from, uint64_t to) { (void)from; (void)to; return true; }
+static int sweet_fb_gpu_flip_state(void) { return 0; }
 static const int sweet_fb_display_ops;
+static const int mdss_fb_hw_ops;
+static bool fb_hw_registered;
+static bool mdss_has_flip(void *ctx);
+static int nami_fb_hw_register(const void *ops, void *ctx) { (void)ops; (void)ctx; fb_hw_registered = true; registered++; return 0; }
+static bool nami_fb_hw_has_flip(void) { return fb_hw_registered && mdss_has_flip(NULL); }
 #define nami_display_register(o) ((void)(o))
 static void nami_display_gpu_register(const struct nami_display_gpu_ops *o) { display_gpu = o; }
 static const struct nami_display_gpu_ops *nami_display_gpu(void) { return display_gpu; }
 #define A6_FB_BUF_OFF 0x1000u
 static int fb_flip = -1;
+#define __unused __attribute__((unused))
 
 #define printf(...) SAY(__VA_ARGS__)
 @FUNCTIONS@
@@ -171,7 +178,7 @@ int main(int argc, char **argv)
 	RUN("m2scaler", nami_mdss_m2scaler_init());
 	RUN("mdp", (sweet_mdp_wr(0x100, 1), (void)sweet_mdp_rd(0x100)));
 	RUN("stride", sweet_fb_panel_stride(4352));
-	RUN("flip", (sweet_fb_register_hooks(), published = fb_flip_on()));
+	RUN("flip", (nami_mdss_fb_init(), sweet_fb_register_hooks(), published = fb_flip_on()));
 	return 0;
 }
 """
@@ -182,13 +189,15 @@ COMPILED = [
     (QCOM / "nami_venus.c", "sweet_venus_init"),
     (QCOM / "nami_mdss_m2scaler.c", "sweet_m2_profile"),
     (QCOM / "nami_mdss_m2scaler.c", "nami_mdss_m2scaler_init"),
-    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdss_profile"),
-    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_reg"),
-    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_rd"),
-    (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_wr"),
-    (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_probe_warm_pipes_locked"),
-    (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_panel_stride"),
-    (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_register_hooks"),
+    (QCOM / "nami_mdss_fb.c", "sweet_mdss_profile"),
+    (QCOM / "nami_mdss_fb.c", "sweet_mdp_reg"),
+    (QCOM / "nami_mdss_fb.c", "sweet_mdp_rd"),
+    (QCOM / "nami_mdss_fb.c", "sweet_mdp_wr"),
+    (QCOM / "nami_mdss_fb.c", "sweet_fb_probe_warm_pipes_locked"),
+    (QCOM / "nami_mdss_fb.c", "sweet_fb_panel_stride"),
+    (QCOM / "nami_mdss_fb.c", "mdss_has_flip"),
+    (QCOM / "nami_mdss_fb.c", "nami_mdss_fb_init"),
+    (IOKIT_NAMI / "NamiFramebuffer.cpp", "sweet_fb_register_hooks"),
     (QCOM / "nami_qcom_gpu.c", "fb_flip_on"),
 ]
 
@@ -265,6 +274,7 @@ class ChipGate(unittest.TestCase):
                 self.assertEqual((r["mdp"]["reads"], r["mdp"]["writes"]), (1, 1))
                 self.assertGreater(r["stride"]["writes"], 0)
                 self.assertEqual(r["flip"]["published"], 1)
+                self.assertEqual(r["flip"]["registered"], 1)
 
     def test_others_decline_with_one_line(self):
         for case, (soc, compat) in OTHER.items():
@@ -311,21 +321,25 @@ class GateComesFirst(unittest.TestCase):
         self.check(IOKIT_NAMI / "NamiVenus.cpp", "nami_venus_publish", "nami_video_is_registered")
 
     def test_display(self):
-        fb = IOQCOM / "NamiFramebuffer.cpp"
+        fb_c = QCOM / "nami_mdss_fb.c"
+        fb_cpp = IOKIT_NAMI / "NamiFramebuffer.cpp"
         self.check(QCOM / "nami_mdss_m2scaler.c", "mdss_m2scaler_blit", "sweet_m2_profile")
         self.check(IOKIT_NAMI / "NamiM2Scaler.cpp", "nami_m2scaler_publish", "nami_m2scaler_is_registered")
-        self.check(fb, "AppleCLCD::start", "sweet_mdss_profile")
-        self.check(fb, "sweet_scan_set", "sweet_mdss_profile")
-        self.check(fb, "sweet_fb_vsync_irq", "sweet_mdss_profile")
+        self.check(fb_c, "nami_mdss_fb_init", "sweet_mdss_profile")
+        self.check(fb_c, "mdss_fb_probe", "sweet_mdss_profile")
+        self.check(fb_c, "sweet_fb_vsync_irq", "sweet_mdss_profile")
+        self.check(fb_c, "mdss_dsi_init", "sweet_mdss_profile")
+        self.check(fb_c, "mdss_mdp_cmd", "sweet_mdss_profile")
         for name in ("AppleCLCD::blStart", "AppleCLCD::setHz", "AppleCLCD::mdpCmd"):
-            self.check(fb, name, "!fHasQcomDpu")
-        start = function(fb, "AppleCLCD::start")
-        self.assertIn("fHasQcomDpu = mdssProf != NULL &&", start)
-        self.assertEqual(start.count("fHasQcomDpu ="), 1)
-        inner = function(fb, "AppleCLCD::presentInner")
+            self.check(fb_cpp, name, "!fHasHwDpu")
+        self.check(fb_cpp, "sweet_scan_set", "!fb->fHasHwDpu")
+        start = function(fb_cpp, "AppleCLCD::start")
+        self.assertIn("fHasHwDpu = (nami_fb_hw_probe(&fHwInfo) == 0)", start)
+        self.assertEqual(start.count("fHasHwDpu ="), 1)
+        inner = function(fb_cpp, "AppleCLCD::presentInner")
         for call in ("presentCPU(rec)", "presentGPU(rec)"):
             line = next(ln for ln in inner.splitlines() if call in ln)
-            self.assertIn("fHasQcomDpu &&", line)
+            self.assertIn("fHasHwDpu &&", line)
 
 
 if __name__ == "__main__":

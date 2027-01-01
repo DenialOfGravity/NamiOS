@@ -4823,9 +4823,9 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         break;
     }
     }
-    // an sRGB format filtered in linear space reads and writes through the sRGB conversion (and the UNORM8_SRGB
-    // intermediate, r2d_setup_common); a copy, scaled or not, otherwise moves the stored bytes as they are
-    const bool srgb = linear && scaled && sf.srgb;
+    // an sRGB format filtered or MSAA-resolved in linear space reads and writes through the sRGB conversion (and the
+    // UNORM8_SRGB intermediate, r2d_setup_common); a 1x unscaled copy otherwise moves the stored bytes as they are
+    const bool srgb = ((linear && scaled) || (src.samples() > 1 && dst.samples() == 1)) && sf.srgb;
     if (srgb) ifmt = R2D_UNORM8_SRGB;
     tableStart(tableCpu);
     passStart(stream, DL.width, DL.height, table, o);

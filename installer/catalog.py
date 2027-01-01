@@ -66,6 +66,7 @@ class DeviceProfile:
     ab_backend: str = "none"
     metal_bundle: str = DEFAULT_METAL_BUNDLE
     soc_vendor: str = ""
+    has_hw_pac: bool = False
     boot_kernel_compression: str = "lz4"
     boot_avb_footer: bool = True
     boot_pagesize: int = 4096
@@ -216,6 +217,7 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         ab_backend=str(raw.get("storage", {}).get("ab_backend", "none")),
         metal_bundle=metal,
         soc_vendor=str(dev.get("soc_vendor", "")),
+        has_hw_pac=bool(dev.get("has_hw_pac", False)),
         boot_kernel_compression=str(boot.get("kernel_compression", "lz4")).strip().lower() or "lz4",
         boot_avb_footer=bool(boot.get("avb_footer", True)),
         boot_pagesize=int(boot.get("pagesize", 4096)),

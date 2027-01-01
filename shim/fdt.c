@@ -58,6 +58,25 @@ static inline int strlist_contains(uintptr_t prop, uint32_t len, const char *sub
 	return nami_dt_strlist_contains((const uint8_t *)prop, len, sub, false) ? 1 : 0;
 }
 
+static int strlist_has_prefix(uintptr_t prop, uint32_t len, const char *pfx)
+{
+	uint32_t pos = 0;
+	while (pos < len) {
+		uint32_t start = pos;
+		while (pos < len && rd_u8(prop + pos) != 0)
+			pos++;
+		uint32_t slen = pos - start;
+		uint32_t k = 0;
+		while (k < slen && pfx[k] && rd_u8(prop + start + k) == (uint8_t)pfx[k])
+			k++;
+		if (pfx[k] == 0)
+			return 1;
+		if (pos < len)
+			pos++;
+	}
+	return 0;
+}
+
 static inline int strlist_index(uintptr_t prop, uint32_t len, const char *want)
 {
 	return nami_dt_strlist_index((const uint8_t *)prop, len, want, false);
@@ -153,6 +172,12 @@ int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 
 int fdt_chosen_u32_cells(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t *b)
 {
+	int n = fdt_chosen_u32_triple(fdt, prop, a, b, (uint32_t *)0);
+	return (n == 1 || n == 2) ? n : 0;
+}
+
+int fdt_chosen_u32_triple(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t *b, uint32_t *c)
+{
 	uintptr_t p, end, strings, str_end;
 	if (!fdt_bounds(fdt, &p, &end, &strings, &str_end))
 		return 0;
@@ -187,12 +212,20 @@ int fdt_chosen_u32_cells(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t 
 				if (len == 4) {
 					if (a) *a = be32(val);
 					if (b) *b = 0;
+					if (c) *c = 0;
 					return 1;
 				}
 				if (len == 8) {
 					if (a) *a = be32(val);
 					if (b) *b = be32(val + 4);
+					if (c) *c = 0;
 					return 2;
+				}
+				if (len == 12) {
+					if (a) *a = be32(val);
+					if (b) *b = be32(val + 4);
+					if (c) *c = be32(val + 8);
+					return 3;
 				}
 				return 0;
 			}
@@ -688,6 +721,7 @@ int fdt_reserved_ranges(uintptr_t fdt, struct fdt_mem_region *out, int max_regio
 
 struct compat_reg_ctx {
 	const char *compat;
+	int prefix_match;
 	const char *reg_name;
 	uint32_t reg_index;
 	uint64_t pa;
@@ -698,7 +732,12 @@ struct compat_reg_ctx {
 static int visit_compat_reg(const struct fdt_level *stack, const struct fdt_node_view *v, void *arg)
 {
 	struct compat_reg_ctx *c = (struct compat_reg_ctx *)arg;
-	if (!v->compat_ptr || !strlist_has(v->compat_ptr, v->compat_len, c->compat))
+	if (!v->compat_ptr)
+		return 0;
+	int matched = c->prefix_match
+		? strlist_has_prefix(v->compat_ptr, v->compat_len, c->compat)
+		: strlist_has(v->compat_ptr, v->compat_len, c->compat);
+	if (!matched)
 		return 0;
 	uint32_t idx = c->reg_index;
 	if (c->reg_name) {
@@ -724,7 +763,23 @@ int fdt_find_compat_reg(uintptr_t fdt, const char *compat, const char *reg_name,
 {
 	if (!compat)
 		return 0;
-	struct compat_reg_ctx ctx = { compat, reg_name, reg_index, 0, 0, 0 };
+	struct compat_reg_ctx ctx = { compat, 0, reg_name, reg_index, 0, 0, 0 };
+	fdt_walk(fdt, visit_compat_reg, &ctx);
+	if (!ctx.found)
+		return 0;
+	if (out_pa)
+		*out_pa = ctx.pa;
+	if (out_size)
+		*out_size = ctx.size;
+	return 1;
+}
+
+int fdt_find_compat_prefix_reg(uintptr_t fdt, const char *compat_prefix, const char *reg_name,
+			       uint32_t reg_index, uint64_t *out_pa, uint64_t *out_size)
+{
+	if (!compat_prefix || !compat_prefix[0])
+		return 0;
+	struct compat_reg_ctx ctx = { compat_prefix, 1, reg_name, reg_index, 0, 0, 0 };
 	fdt_walk(fdt, visit_compat_reg, &ctx);
 	if (!ctx.found)
 		return 0;

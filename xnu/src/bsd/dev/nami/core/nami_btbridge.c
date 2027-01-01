@@ -1407,5 +1407,5 @@ static void br_sk_notify_tx(void) {}
 #endif /* CONFIG_NEXUS_KERNEL_PIPE */
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(150, "btbridge", sweet_btbridge_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "btbridge", sweet_btbridge_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

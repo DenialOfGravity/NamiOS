@@ -270,6 +270,14 @@ uint32_t nami_kext_rejected_count(void);
 const char *nami_kext_summary_string(void);
 /* Return the owning bundled kext name for `ptr`, "kernel" if built-in, or "unknown" if NULL. */
 const char *nami_kext_owner_of_addr(const void *ptr);
+/*
+ * Panic-safe address attribution for bundled drop-in kexts (SYS-69).
+ * If `addr` lies in a bundled kext segment, returns the kext name, sets *offset_out
+ * to the byte offset from that segment base, and sets *seg_out to "text"/"ro"/"rw".
+ */
+const char *nami_kext_addr_info(uint64_t addr, uint64_t *offset_out, const char **seg_out);
+/* Format "<KextName>+0x<off>" (or "<KextName>(ro|rw)+0x<off>") into `buf`; returns true if in a kext. */
+bool        nami_kext_panic_format_addr(uint64_t addr, char *buf, size_t cap);
 
 /* What the boot image brought, for whoever asks (nami_query.c). */
 struct nami_kext_info {

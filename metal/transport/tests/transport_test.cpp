@@ -1668,3 +1668,309 @@ TEST(transport_gpu54_per_pid_hang_throttling_and_ring0_isolation) {
     r.gpu->closeQueue(q2);
     r.gpu->closeQueue(q3);
 }
+
+// Helper for GPU-55 G4.6a batch submit tests: builds an MsmGemSubmit referencing an IB BO and optional dst BO.
+static MsmGemSubmit makeBatchItem(uint32_t queueId, const Bo& ib, uint32_t ibOffset, uint32_t words,
+                                  MsmSubmitBo bos[2], MsmSubmitCmd& cmd, const Bo* dst = nullptr, bool dstWrite = true) {
+    bos[0] = MsmSubmitBo{kSubmitBoRead, ib.handle(), ib.gpuAddress()};
+    uint32_t nbos = 1;
+    if (dst != nullptr) {
+        bos[1] = MsmSubmitBo{dstWrite ? kSubmitBoWrite : kSubmitBoRead, dst->handle(), dst->gpuAddress()};
+        nbos = 2;
+    }
+    cmd = MsmSubmitCmd{kSubmitCmdBuf, 0, ibOffset, words * 4u, 0, 0, 0};
+    MsmGemSubmit s{};
+    s.flags = kPipe3D;
+    s.nr_bos = nbos;
+    s.nr_cmds = 1;
+    s.bos = uint64_t(uintptr_t(bos));
+    s.cmds = uint64_t(uintptr_t(&cmd));
+    s.fence_fd = -1;
+    s.queueid = queueId;
+    return s;
+}
+
+// GPU-55 G4.6a: multi-CB batch submission across all 4 priority rings in one IOKit round-trip,
+// plus max-8 batching and input validation.
+TEST(transport_gpu55_submit_batch_multi_ring) {
+    fakena::setFenceRingTagging(true);
+    struct Restore { ~Restore() { fakena::setFenceRingTagging(false); } } restore;
+    Rig r;
+    int e = 0;
+    auto ib = r.gpu->newBo(8192, 0, &e);
+    auto dst = r.gpu->newBo(4096, 0, &e);
+    CHECK(ib != nullptr && dst != nullptr);
+    if (ib == nullptr || dst == nullptr) return;
+
+    uint32_t q[4] = {};
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityCompositor, &q[0]), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityHigh, &q[1]), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityNormal, &q[2]), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityLow, &q[3]), 0);
+
+    // 1. Submit 4 CBs across rings 0..3 in a single NativeAdrenoMethodSubmitBatch call.
+    MsmSubmitBo bos[4][2];
+    MsmSubmitCmd cmds[4];
+    MsmGemSubmit items[4];
+    int32_t errs[4] = {-1, -1, -1, -1};
+    for (uint32_t i = 0; i < 4; i++) {
+        auto w = memWrite(dst->gpuAddress() + i * 4u, {0x55460000u + i});
+        const uint32_t off = i * 256u;
+        memcpy(static_cast<uint8_t*>(ib->cpu()) + off, w.data(), 4 * w.size());
+        items[i] = makeBatchItem(q[i], *ib, off, uint32_t(w.size()), bos[i], cmds[i], dst.get());
+    }
+
+    const auto cBefore = fakena::counts();
+    nativeadreno::SubmitBatch batch{};
+    batch.items = items;
+    batch.errors = errs;
+    batch.count = 4;
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), batch), 0);
+    CHECK_EQ(batch.usedKernelBatch, 1u);
+    CHECK_EQ(batch.submitted, 4u);
+    CHECK_EQ(batch.faults, 0ull);
+    CHECK_EQ(fakena::counts().batchSubmits, cBefore.batchSubmits + 1u);
+    CHECK_EQ(fakena::counts().batchItemsSubmitted, cBefore.batchItemsSubmitted + 4u);
+    CHECK_EQ(fakena::counts().submits, cBefore.submits);   // zero single-Submit round-trips
+
+    for (uint32_t i = 0; i < 4; i++) {
+        CHECK_EQ(errs[i], 0);
+        CHECK(items[i].fence != 0u);
+        CHECK_EQ((items[i].fence >> NativeAdrenoFenceRingShift) & 3u, i);
+        CHECK_EQ(r.gpu->wait(q[i], items[i].fence, 1000000000LL), 0);
+    }
+    const auto* out = static_cast<const uint32_t*>(dst->cpu());
+    for (uint32_t i = 0; i < 4; i++) CHECK_EQ(out[i], 0x55460000u + i);
+
+    // 2. Full 8-CB max batch in a single round-trip.
+    MsmSubmitBo bos8[8][2];
+    MsmSubmitCmd cmds8[8];
+    MsmGemSubmit items8[8];
+    int32_t errs8[8];
+    for (uint32_t i = 0; i < 8; i++) {
+        auto w = memWrite(dst->gpuAddress() + (16u + i) * 4u, {0x55460800u + i});
+        const uint32_t off = i * 256u;
+        memcpy(static_cast<uint8_t*>(ib->cpu()) + off, w.data(), 4 * w.size());
+        items8[i] = makeBatchItem(q[i & 3u], *ib, off, uint32_t(w.size()), bos8[i], cmds8[i], dst.get());
+    }
+    nativeadreno::SubmitBatch b8{};
+    b8.items = items8;
+    b8.errors = errs8;
+    b8.count = 8;
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), b8), 0);
+    CHECK_EQ(b8.usedKernelBatch, 1u);
+    CHECK_EQ(b8.submitted, 8u);
+    for (uint32_t i = 0; i < 8; i++) {
+        CHECK_EQ(errs8[i], 0);
+        CHECK_EQ(r.gpu->wait(q[i & 3u], items8[i].fence, 1000000000LL), 0);
+        CHECK_EQ(out[16u + i], 0x55460800u + i);
+    }
+
+    // 3. Invalid batch sizes/flags rejected with EINVAL.
+    nativeadreno::SubmitBatch bad{};
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), bad), EINVAL);
+    bad.items = items8;
+    bad.count = nativeadreno::kMaxBatchSubmits + 1u;
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), bad), EINVAL);
+    bad.count = 1;
+    bad.flags = 0x80u;
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), bad), EINVAL);
+
+    for (uint32_t i = 0; i < 4; i++) r.gpu->closeQueue(q[i]);
+}
+
+// GPU-55 G4.6a: partial failure, hang-throttling (stop-on-error vs continue-on-error), and purged-BO guards in SubmitBatch.
+TEST(transport_gpu55_submit_batch_partial_failure_and_throttle) {
+    fakena::setFenceRingTagging(true);
+    struct Restore { ~Restore() { fakena::setFenceRingTagging(false); } } restore;
+    Rig r;
+    int e = 0;
+    auto ib = r.gpu->newBo(4096, 0, &e);
+    auto dst = r.gpu->newBo(4096, 0, &e);
+    auto purgedBo = r.gpu->newBo(4096, 0, &e);
+    CHECK(ib != nullptr && dst != nullptr && purgedBo != nullptr);
+    if (ib == nullptr || dst == nullptr || purgedBo == nullptr) return;
+
+    uint32_t q0 = 0, q2 = 0;
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityCompositor, &q0), 0);
+    CHECK_EQ(r.gpu->newQueue(NativeAdrenoPriorityNormal, &q2), 0);
+
+    fakena::setHangLimit(2);
+    fakena::recordSimulatedHang(2);
+    fakena::recordSimulatedHang(2);   // Ring 2 now throttled; Ring 0 stays unthrottled.
+
+    MsmSubmitBo bos[3][2];
+    MsmSubmitCmd cmds[3];
+    MsmGemSubmit items[3];
+    int32_t errs[3];
+    auto w0 = memWrite(dst->gpuAddress() + 0, {0x11110001u});
+    auto w1 = memWrite(dst->gpuAddress() + 4, {0x11110002u});
+    auto w2 = memWrite(dst->gpuAddress() + 8, {0x11110003u});
+    memcpy(static_cast<uint8_t*>(ib->cpu()) + 0, w0.data(), 4 * w0.size());
+    memcpy(static_cast<uint8_t*>(ib->cpu()) + 256, w1.data(), 4 * w1.size());
+    memcpy(static_cast<uint8_t*>(ib->cpu()) + 512, w2.data(), 4 * w2.size());
+
+    // 1. Default stop-on-error: [Ring 0 (ok), Ring 2 (EPERM), Ring 0 (ECANCELED)].
+    items[0] = makeBatchItem(q0, *ib, 0, uint32_t(w0.size()), bos[0], cmds[0], dst.get());
+    items[1] = makeBatchItem(q2, *ib, 256, uint32_t(w1.size()), bos[1], cmds[1], dst.get());
+    items[2] = makeBatchItem(q0, *ib, 512, uint32_t(w2.size()), bos[2], cmds[2], dst.get());
+    nativeadreno::SubmitBatch bStop{};
+    bStop.items = items;
+    bStop.errors = errs;
+    bStop.count = 3;
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), bStop), EPERM);
+    CHECK_EQ(bStop.usedKernelBatch, 1u);
+    CHECK_EQ(bStop.submitted, 1u);
+    CHECK_EQ(errs[0], 0);
+    CHECK_EQ(errs[1], EPERM);
+    CHECK_EQ(errs[2], ECANCELED);
+    CHECK(items[0].fence != 0u);
+    CHECK_EQ(items[1].fence, 0u);
+    CHECK_EQ(items[2].fence, 0u);
+    CHECK_EQ(r.gpu->wait(q0, items[0].fence, 1000000000LL), 0);
+    const auto* out = static_cast<const uint32_t*>(dst->cpu());
+    CHECK_EQ(out[0], 0x11110001u);
+    CHECK_EQ(out[1], 0u);
+    CHECK_EQ(out[2], 0u);
+
+    // 2. Continue-on-error: [Ring 0 (ok), Ring 2 (EPERM), Ring 0 (ok)] -> items 0 and 2 both execute!
+    nativeadreno::SubmitBatch bCont{};
+    bCont.items = items;
+    bCont.errors = errs;
+    bCont.count = 3;
+    bCont.flags = nativeadreno::kSubmitBatchContinueOnError;
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), bCont), EPERM);
+    CHECK_EQ(bCont.usedKernelBatch, 1u);
+    CHECK_EQ(bCont.submitted, 2u);
+    CHECK_EQ(errs[0], 0);
+    CHECK_EQ(errs[1], EPERM);
+    CHECK_EQ(errs[2], 0);
+    CHECK(items[0].fence != 0u);
+    CHECK_EQ(items[1].fence, 0u);
+    CHECK(items[2].fence != 0u);
+    CHECK_EQ(r.gpu->wait(q0, items[2].fence, 1000000000LL), 0);
+    CHECK_EQ(out[1], 0u);
+    CHECK_EQ(out[2], 0x11110003u);
+
+    // 3. Purged (Empty) BO in batch item 1 fails cleanly with EAGAIN (0 FakeGpu faults).
+    fakena::resetHangState();
+    nativeadreno::BoPurgeable pReq{purgedBo->handle(), nativeadreno::kBoPurgeableVolatile};
+    CHECK_EQ(r.gpu->transport().call(nativeadreno::kBoPurgeable, &pReq, sizeof(pReq)), 0);
+    CHECK_EQ(fakena::reclaimIdleBos(), 1u);
+    items[0] = makeBatchItem(q2, *ib, 0, uint32_t(w0.size()), bos[0], cmds[0], dst.get());
+    items[1] = makeBatchItem(q2, *purgedBo, 0, 4, bos[1], cmds[1]);
+    items[2] = makeBatchItem(q2, *ib, 256, uint32_t(w1.size()), bos[2], cmds[2], dst.get());
+    nativeadreno::SubmitBatch bPurge{};
+    bPurge.items = items;
+    bPurge.errors = errs;
+    bPurge.count = 3;
+    CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), bPurge), EAGAIN);
+    CHECK_EQ(bPurge.submitted, 1u);
+    CHECK_EQ(errs[0], 0);
+    CHECK_EQ(errs[1], EAGAIN);
+    CHECK_EQ(errs[2], ECANCELED);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.gpu->wait(q2, items[0].fence, 1000000000LL), 0);
+
+    r.gpu->closeQueue(q0);
+    r.gpu->closeQueue(q2);
+}
+
+// GPU-55 G4.6a: backward compatibility when kernel lacks NativeAdrenoParamsSubmitBatch (seamless
+// sequential fallback) plus imported IOSurface cache coherency across both kernel-batch & fallback modes.
+TEST(transport_gpu55_submit_batch_backward_compat_and_surface) {
+    // 1. Old kernel without NativeAdrenoParamsSubmitBatch -> seamless sequential fallback.
+    {
+        fakena::setSubmitBatchAbi(false);
+        struct Restore {
+            ~Restore() {
+                fakena::setSubmitBatchAbi(true);
+                fakena::removeSurfaces();
+            }
+        } restore;
+        Rig r;
+        int e = 0;
+        auto ib = r.gpu->newBo(4096, 0, &e);
+        auto dst = r.gpu->newBo(4096, 0, &e);
+        uint8_t* surfMem = fakena::addSurface(5546, 64, 16, 256, 0x42475241);
+        SurfaceInfo sinfo;
+        auto surf = r.gpu->surfaceBo(5546, &sinfo, &e);
+        CHECK(ib != nullptr && dst != nullptr && surf != nullptr);
+        if (ib == nullptr || dst == nullptr || surf == nullptr) return;
+
+        auto w0 = memWrite(dst->gpuAddress() + 0, {0x5546f001u});
+        auto w1 = memWrite(surf->gpuAddress() + 0, {0x5546f002u});
+        auto w2 = memWrite(dst->gpuAddress() + 4, {0x5546f003u});
+        memcpy(static_cast<uint8_t*>(ib->cpu()) + 0, w0.data(), 4 * w0.size());
+        memcpy(static_cast<uint8_t*>(ib->cpu()) + 256, w1.data(), 4 * w1.size());
+        memcpy(static_cast<uint8_t*>(ib->cpu()) + 512, w2.data(), 4 * w2.size());
+
+        MsmSubmitBo bos[3][2];
+        MsmSubmitCmd cmds[3];
+        MsmGemSubmit items[3];
+        int32_t errs[3];
+        items[0] = makeBatchItem(0, *ib, 0, uint32_t(w0.size()), bos[0], cmds[0], dst.get());
+        items[1] = makeBatchItem(0, *ib, 256, uint32_t(w1.size()), bos[1], cmds[1], surf.get());
+        items[2] = makeBatchItem(0, *ib, 512, uint32_t(w2.size()), bos[2], cmds[2], dst.get());
+
+        const auto cBefore = fakena::counts();
+        nativeadreno::SubmitBatch b{};
+        b.items = items;
+        b.errors = errs;
+        b.count = 3;
+        CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), b), 0);
+        CHECK_EQ(b.usedKernelBatch, 0u);
+        CHECK_EQ(b.submitted, 3u);
+        CHECK_EQ(fakena::counts().batchSubmits, cBefore.batchSubmits);
+        CHECK_EQ(fakena::counts().submits, cBefore.submits + 3u);
+
+        for (uint32_t i = 0; i < 3; i++) {
+            CHECK_EQ(errs[i], 0);
+            CHECK_EQ(r.gpu->wait(0, items[i].fence, 1000000000LL), 0);
+        }
+        CHECK_EQ(static_cast<const uint32_t*>(dst->cpu())[0], 0x5546f001u);
+        uint32_t surfVal = 0;
+        memcpy(&surfVal, surfMem, 4);
+        CHECK_EQ(surfVal, 0x5546f002u);
+        CHECK_EQ(static_cast<const uint32_t*>(dst->cpu())[1], 0x5546f003u);
+        surf.reset();
+    }
+
+    // 2. Kernel batch mode with imported IOSurface read/write cache clean + post-wait invalidate.
+    {
+        struct Cleanup { ~Cleanup() { fakena::removeSurfaces(); } } cleanup;
+        Rig r;
+        int e = 0;
+        auto ib = r.gpu->newBo(4096, 0, &e);
+        uint8_t* surfMem = fakena::addSurface(5547, 64, 16, 256, 0x42475241);
+        memset(surfMem, 0x22, 64);
+        SurfaceInfo sinfo;
+        auto surf = r.gpu->surfaceBo(5547, &sinfo, &e);
+        CHECK(ib != nullptr && surf != nullptr);
+        if (ib == nullptr || surf == nullptr) return;
+
+        auto w0 = memWrite(surf->gpuAddress() + 0, {0x5547b001u});
+        auto w1 = memWrite(surf->gpuAddress() + 4, {0x5547b002u});
+        memcpy(static_cast<uint8_t*>(ib->cpu()) + 0, w0.data(), 4 * w0.size());
+        memcpy(static_cast<uint8_t*>(ib->cpu()) + 256, w1.data(), 4 * w1.size());
+
+        MsmSubmitBo bos[2][2];
+        MsmSubmitCmd cmds[2];
+        MsmGemSubmit items[2];
+        items[0] = makeBatchItem(0, *ib, 0, uint32_t(w0.size()), bos[0], cmds[0], surf.get());
+        items[1] = makeBatchItem(0, *ib, 256, uint32_t(w1.size()), bos[1], cmds[1], surf.get());
+
+        nativeadreno::SubmitBatch b{};
+        b.items = items;
+        b.count = 2;
+        CHECK_EQ(nativeadreno::submitBatch(r.gpu->transport(), b), 0);
+        CHECK_EQ(b.usedKernelBatch, 1u);
+        CHECK_EQ(b.submitted, 2u);
+        CHECK_EQ(r.gpu->wait(0, items[1].fence, 1000000000LL), 0);
+        uint32_t got[2] = {};
+        memcpy(got, surfMem, 8);
+        CHECK_EQ(got[0], 0x5547b001u);
+        CHECK_EQ(got[1], 0x5547b002u);
+        surf.reset();
+    }
+}

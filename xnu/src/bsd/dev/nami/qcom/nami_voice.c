@@ -130,7 +130,9 @@ extern void thread_deallocate(thread_t);
 #define AMP_EAR                 1u              /* sweet_cs35l41.c amps[0] 0x40, slot 0 */
 #define AMP_SPEAKER             2u              /* amps[1] 0x41, slot 1 */
 
-static struct nami_audio_cfg voice_acfg;
+#include "nami_qcom_audio_cfg.h"
+
+static struct nami_qcom_audio_cfg voice_acfg;
 static bool voice_acfg_ok;
 
 static bool
@@ -139,7 +141,7 @@ voice_ensure_cfg(void)
 	if (voice_acfg_ok) {
 		return true;
 	}
-	if (!nami_board_audio_cfg(&voice_acfg) || voice_acfg.rx.port_id == 0 || voice_acfg.tx.port_id == 0) {
+	if (!nami_qcom_audio_cfg_load(&voice_acfg) || voice_acfg.rx.port_id == 0 || voice_acfg.tx.port_id == 0) {
 		SAY("missing [audio] RX/TX board config, skipping\n");
 		return false;
 	}
@@ -1183,5 +1185,5 @@ sweet_voice_register_hooks(void)
 	nami_audio_register_voice_route(sweet_voice_route_from_ios);
 	(void)nami_audio_register_voice_path(&sweet_voice_path_ops);
 }
-NAMI_STARTUP_ENTRY(115, "voice_hooks", sweet_voice_register_hooks);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "voice_hooks", sweet_voice_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

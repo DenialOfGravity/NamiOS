@@ -29,8 +29,9 @@
 
 #define NAMI_BUS_MAX_PROVIDERS  8u
 #define NAMI_BUS_MAX_I2C_HANDLES 16u
-#define NAMI_BUS_MAX_SPI_HANDLES 16u
-#define NAMI_BUS_MAX_I2C_FILTERS 16u
+#define NAMI_BUS_MAX_SPI_HANDLES  16u
+#define NAMI_BUS_MAX_UART_HANDLES 16u
+#define NAMI_BUS_MAX_I2C_FILTERS  16u
 #define NAMI_BUS_MAX_GPIO_CTRLS  16u
 
 #ifdef KERNEL
@@ -807,6 +808,259 @@ nami_gpio_get_info(uint32_t pin, struct nami_gpio_info *out)
 }
 
 /* ==========================================================================
+ * UART broker (nami_uart_ops) — SYS-70
+ * ========================================================================== */
+
+struct nami_uart_port {
+	const struct nami_uart_ops *ops;
+	void                       *priv;
+	uint64_t                    ctrl_pa;
+	uint32_t                    used;
+};
+
+static const struct nami_uart_ops *g_uart_providers[NAMI_BUS_MAX_PROVIDERS];
+static uint32_t                    g_uart_provider_n;
+static struct nami_uart_port       g_uart_handles[NAMI_BUS_MAX_UART_HANDLES];
+static bool                        g_uart_warned_none;
+
+int
+nami_uart_register(const struct nami_uart_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_uart_ops", ops, NAMI_UART_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	if (ops->open_by_fdt_pa == NULL || ops->read == NULL || ops->write == NULL) {
+		return EINVAL;
+	}
+
+	BUS_LOCK();
+	for (uint32_t i = 0; i < g_uart_provider_n; i++) {
+		if (g_uart_providers[i] == ops) {
+			BUS_UNLOCK();
+			return 0;
+		}
+	}
+	if (g_uart_provider_n >= NAMI_BUS_MAX_PROVIDERS) {
+		BUS_UNLOCK();
+		return ENOSPC;
+	}
+	g_uart_providers[g_uart_provider_n++] = ops;
+	BUS_UNLOCK();
+	NAMI_BUS_LOG("NAMI BUS: registered UART provider '%s'\n", ops->name ? ops->name : "?");
+	return 0;
+}
+
+nami_uart_port_t *
+nami_uart_open_by_fdt_pa(uint64_t ctrl_pa, uint32_t baud, uint32_t flags)
+{
+	if (ctrl_pa == 0) {
+		return NULL;
+	}
+
+	const struct nami_uart_ops *provs[NAMI_BUS_MAX_PROVIDERS];
+	uint32_t nprov = 0;
+
+	BUS_LOCK();
+	nprov = g_uart_provider_n;
+	for (uint32_t i = 0; i < nprov; i++) {
+		provs[i] = g_uart_providers[i];
+	}
+	if (nprov == 0 && !g_uart_warned_none) {
+		g_uart_warned_none = true;
+		NAMI_BUS_LOG("NAMI BUS: no UART controller registered (open @%#llx)\n",
+		    (unsigned long long)ctrl_pa);
+	}
+	BUS_UNLOCK();
+
+	for (uint32_t i = 0; i < nprov; i++) {
+		void *priv = provs[i]->open_by_fdt_pa(ctrl_pa, baud, flags);
+		if (priv == NULL) {
+			continue;
+		}
+		BUS_LOCK();
+		for (uint32_t j = 0; j < NAMI_BUS_MAX_UART_HANDLES; j++) {
+			if (g_uart_handles[j].used == 0u) {
+				g_uart_handles[j].ops = provs[i];
+				g_uart_handles[j].priv = priv;
+				g_uart_handles[j].ctrl_pa = ctrl_pa;
+				g_uart_handles[j].used = 1u;
+				nami_uart_port_t *h = &g_uart_handles[j];
+				BUS_UNLOCK();
+				return h;
+			}
+		}
+		BUS_UNLOCK();
+		if (provs[i]->close != NULL) {
+			provs[i]->close(priv);
+		}
+		return NULL;
+	}
+	return NULL;
+}
+
+void
+nami_uart_shutdown(nami_uart_port_t *port)
+{
+	if (port == NULL || port->ops == NULL) {
+		return;
+	}
+	if (port->ops->shutdown != NULL) {
+		port->ops->shutdown(port->priv);
+	}
+}
+
+void
+nami_uart_close(nami_uart_port_t *port)
+{
+	if (port == NULL) {
+		return;
+	}
+	const struct nami_uart_ops *ops = NULL;
+	void *priv = NULL;
+
+	BUS_LOCK();
+	if (port->used != 0u) {
+		ops = port->ops;
+		priv = port->priv;
+		port->ops = NULL;
+		port->priv = NULL;
+		port->ctrl_pa = 0;
+		port->used = 0u;
+	}
+	BUS_UNLOCK();
+
+	if (ops != NULL) {
+		if (ops->close != NULL) {
+			ops->close(priv);
+		} else if (ops->shutdown != NULL) {
+			ops->shutdown(priv);
+		}
+	}
+}
+
+int
+nami_uart_read(nami_uart_port_t *port, uint8_t *buf, size_t cap,
+    size_t *out_n, uint32_t timeout_ms, uint32_t flags)
+{
+	if (port == NULL || port->ops == NULL || port->ops->read == NULL) {
+		return ENODEV;
+	}
+	if (buf == NULL || cap == 0 || out_n == NULL) {
+		return EINVAL;
+	}
+	return port->ops->read(port->priv, buf, cap, out_n, timeout_ms, flags);
+}
+
+int
+nami_uart_write(nami_uart_port_t *port, const uint8_t *buf, size_t len)
+{
+	if (port == NULL || port->ops == NULL || port->ops->write == NULL) {
+		return ENODEV;
+	}
+	if (buf == NULL || len == 0) {
+		return EINVAL;
+	}
+	return port->ops->write(port->priv, buf, len);
+}
+
+int
+nami_uart_set_baud(nami_uart_port_t *port, uint32_t baud)
+{
+	if (port == NULL || port->ops == NULL) {
+		return ENODEV;
+	}
+	if (baud == 0) {
+		return EINVAL;
+	}
+	if (port->ops->set_baud == NULL) {
+		return ENOTSUP;
+	}
+	return port->ops->set_baud(port->priv, baud);
+}
+
+uint32_t
+nami_uart_get_baud(nami_uart_port_t *port)
+{
+	if (port == NULL || port->ops == NULL || port->ops->get_baud == NULL) {
+		return 0u;
+	}
+	return port->ops->get_baud(port->priv);
+}
+
+int
+nami_uart_set_flow(nami_uart_port_t *port, uint32_t flow_flags)
+{
+	if (port == NULL || port->ops == NULL) {
+		return ENODEV;
+	}
+	if (port->ops->set_flow == NULL) {
+		return ENOTSUP;
+	}
+	return port->ops->set_flow(port->priv, flow_flags);
+}
+
+int
+nami_uart_drain(nami_uart_port_t *port, uint32_t timeout_ms)
+{
+	if (port == NULL || port->ops == NULL) {
+		return ENODEV;
+	}
+	if (port->ops->drain == NULL) {
+		return ENOTSUP;
+	}
+	return port->ops->drain(port->priv, timeout_ms);
+}
+
+int
+nami_uart_flush(nami_uart_port_t *port, uint32_t flush_flags)
+{
+	if (port == NULL || port->ops == NULL) {
+		return ENODEV;
+	}
+	if (port->ops->flush == NULL) {
+		return ENOTSUP;
+	}
+	return port->ops->flush(port->priv, flush_flags);
+}
+
+int
+nami_uart_set_param(nami_uart_port_t *port, uint32_t key, uint32_t val)
+{
+	if (port == NULL || port->ops == NULL) {
+		return ENODEV;
+	}
+	if (port->ops->set_param == NULL) {
+		return ENOTSUP;
+	}
+	return port->ops->set_param(port->priv, key, val);
+}
+
+int
+nami_uart_get_param(nami_uart_port_t *port, uint32_t key, uint32_t *val_out)
+{
+	if (port == NULL || port->ops == NULL) {
+		return ENODEV;
+	}
+	if (val_out == NULL) {
+		return EINVAL;
+	}
+	if (port->ops->get_param == NULL) {
+		return ENOTSUP;
+	}
+	return port->ops->get_param(port->priv, key, val_out);
+}
+
+bool
+nami_uart_ready(nami_uart_port_t *port)
+{
+	if (port == NULL || port->ops == NULL) {
+		return false;
+	}
+	return port->ops->ready != NULL ? port->ops->ready(port->priv) : true;
+}
+
+/* ==========================================================================
  * Named voltage-regulator broker (nami_vreg_ops)
  * ========================================================================== */
 
@@ -883,6 +1137,11 @@ nami_bus_reset_for_test(void)
 
 	g_vreg_ops = NULL;
 	g_vreg_warned_none = false;
+
+	memset(g_uart_providers, 0, sizeof(g_uart_providers));
+	g_uart_provider_n = 0;
+	memset(g_uart_handles, 0, sizeof(g_uart_handles));
+	g_uart_warned_none = false;
 }
 #endif
 

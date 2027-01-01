@@ -85,6 +85,7 @@ struct shim_hw {
 	struct fdt_fb_info simple_fb;
 
 	int has_volup;
+	int volup_from_adt;
 	struct fdt_volup_info volup;
 };
 
@@ -139,11 +140,22 @@ static void apply_pon_base_override(int cells, uint32_t c0, uint32_t c1)
 	}
 }
 
+static void apply_volup_override(int cells, uint32_t c0, uint32_t c1, uint32_t c2, int from_adt)
+{
+	if (cells < 2 || c1 == 0)
+		return;
+	hw.volup.sid = c0;
+	hw.volup.gpio_base = c1;
+	hw.volup.active_low = (cells >= 3) ? (c2 != 0) : 1;
+	hw.has_volup = 1;
+	hw.volup_from_adt = from_adt;
+}
+
 static void apply_board_overrides(uintptr_t dtb)
 {
 	/* 1. Optional FDT /chosen explicit overrides. */
 	uint64_t val64 = 0;
-	uint32_t c0 = 0, c1 = 0;
+	uint32_t c0 = 0, c1 = 0, c2 = 0;
 	int cells;
 
 	if (fdt_chosen_u64(dtb, "qcom,imem-restart", &val64)) {
@@ -158,6 +170,11 @@ static void apply_board_overrides(uintptr_t dtb)
 	cells = fdt_chosen_u32_cells(dtb, "pmic-pon-spare", &c0, &c1);
 	if (cells > 0)
 		apply_pon_spare_override(cells, c0, c1);
+	if (!hw.has_volup) {
+		cells = fdt_chosen_u32_triple(dtb, "pmic-volup", &c0, &c1, &c2);
+		if (cells >= 2)
+			apply_volup_override(cells, c0, c1, c2, 0);
+	}
 
 	/* 2. Optional payload ADT /chosen/nami-board explicit overrides. */
 	uintptr_t adt_pa = 0;
@@ -177,6 +194,11 @@ static void apply_board_overrides(uintptr_t dtb)
 	cells = adt_board_u32_cells(adt_pa, adt_sz, "pmic-pon-spare", &c0, &c1);
 	if (cells > 0)
 		apply_pon_spare_override(cells, c0, c1);
+	if (!hw.has_volup) {
+		cells = adt_board_u32_triple(adt_pa, adt_sz, "pmic-volup", &c0, &c1, &c2);
+		if (cells >= 2)
+			apply_volup_override(cells, c0, c1, c2, 1);
+	}
 	if (!hw.smmu_base && adt_board_u64(adt_pa, adt_sz, "apps_smmu", &val64))
 		hw.smmu_base = val64;
 }
@@ -201,8 +223,10 @@ static void fdt_discover_hw(uintptr_t dtb)
 	hw.has_spmi = fdt_find_spmi(dtb, &hw.spmi);
 	hw.has_pon = fdt_find_pmic_pon(dtb, &hw.pon);
 
-	if (!fdt_find_compat_reg(dtb, "qcom,ufshc", "ufs_mem", 0, &hw.ufs_base, 0))
-		fdt_find_compat_reg(dtb, "jedec,ufs-2.0", (const char *)0, 0, &hw.ufs_base, 0);
+	if (!fdt_find_compat_reg(dtb, "qcom,ufshc", "ufs_mem", 0, &hw.ufs_base, 0) &&
+	    !fdt_find_compat_reg(dtb, "google,gs101-ufs", "hci", 0, &hw.ufs_base, 0) &&
+	    !fdt_find_compat_reg(dtb, "samsung,exynos-ufs", "hci", 0, &hw.ufs_base, 0))
+		fdt_find_compat_prefix_reg(dtb, "jedec,ufs-", (const char *)0, 0, &hw.ufs_base, 0);
 
 	if (!fdt_find_compat_reg(dtb, "qcom,msm-watchdog", "wdt-base", 0, &hw.wdt_base, 0) &&
 	    !fdt_find_compat_reg(dtb, "qcom,apss-wdt", (const char *)0, 0, &hw.wdt_base, 0))
@@ -478,31 +502,21 @@ static void pmic_gpio_dump(const char *what, uint32_t sid, uint32_t base)
 }
 
 /*
- * Check volume-up key via FDT-discovered PMIC SPMI GPIO (`gpio-keys`).
- * On Pixel 5 if ABL strips the DTBO `gpio-keys` phandle, fall back only when
- * root compatible explicitly matches `google,redfin` (never on unknown devices).
+ * Check volume-up key via FDT-discovered PMIC SPMI GPIO (`gpio-keys`), or
+ * optional `/chosen/nami-board` / `/chosen` `pmic-volup` fallback (SYS-68).
  */
-static void check_pmic_volup(uintptr_t dtb)
+static void check_pmic_volup(void)
 {
 	if (!spmi_ok)
 		return;
-	uint32_t sid = 0, gpio = 0;
-	int active_low = 1;
-	const char *src = "fdt";
-
-	if (hw.has_volup) {
-		sid = hw.volup.sid;
-		gpio = hw.volup.gpio_base;
-		active_low = hw.volup.active_low;
-	} else if (fdt_root_compat_contains(dtb, "google,redfin")) {
-		sid = 4;
-		gpio = 0xc400;	/* PM8150L GPIO5 */
-		active_low = 1;
-		src = "redfin-compat";
-	} else {
-		log_printf("volume up: no PMIC gpio-keys in FDT (use -v boot-arg for verbose)\n");
+	if (!hw.has_volup) {
+		log_printf("volume up: no PMIC gpio-keys in FDT or ADT (use -v boot-arg for verbose)\n");
 		return;
 	}
+	uint32_t sid = hw.volup.sid;
+	uint32_t gpio = hw.volup.gpio_base;
+	int active_low = hw.volup.active_low;
+	const char *src = hw.volup_from_adt ? "adt" : "fdt";
 
 	pmic_gpio_dump("volup", sid, gpio);
 	/* Configure as input with 30 uA pull-up */
@@ -553,16 +567,24 @@ static int setup_display(uintptr_t *out_fb, uint32_t *out_stride,
 	const char *src = "none";
 
 	if (hw.mdp_base && !sde_probe((uintptr_t)hw.mdp_base) && sde.fb_pa) {
-		fb = sde.fb_pa;
-		stride = sde.fb_stride;
-		w = sde.fb_w;
-		h = sde.fb_h;
-		if (hw.has_splash) {
-			reg_base = (uintptr_t)hw.splash_base;
-			reg_size = hw.splash_size;
+		uint64_t sb = hw.has_splash ? hw.splash_base : 0ULL;
+		uint64_t ss = hw.has_splash ? hw.splash_size : 0ULL;
+		if (sde_fb_within_32bit_splash((uint64_t)sde.fb_pa, sde.fb_stride, sde.fb_h, sb, ss)) {
+			fb = sde.fb_pa;
+			stride = sde.fb_stride;
+			w = sde.fb_w;
+			h = sde.fb_h;
+			if (hw.has_splash) {
+				reg_base = (uintptr_t)hw.splash_base;
+				reg_size = hw.splash_size;
+			}
+			src = "sde";
+		} else {
+			log_printf("sde: fb %lx / cont_splash %lx+%lx outside 32-bit range, falling back\n",
+				   (uint64_t)sde.fb_pa, sb, ss);
 		}
-		src = "sde";
-	} else if (hw.has_simple_fb) {
+	}
+	if (!fb && hw.has_simple_fb) {
 		fb = (uintptr_t)hw.simple_fb.base;
 		stride = hw.simple_fb.stride;
 		w = hw.simple_fb.width;
@@ -611,7 +633,7 @@ void shim_main(uintptr_t dtb)
 	if (spmi_ok) {
 		log_pmic();
 		set_hard_reset();
-		check_pmic_volup(dtb);
+		check_pmic_volup();
 	}
 	set_reboot_bootloader();
 

@@ -1,0 +1,219 @@
+# NamiOS Experimental Starter Device Pack: Google Pixel 7 Pro ("cheetah", Google Tensor G2 / GS201)
+#
+# STATUS: experimental / unverified on hardware (SYS-78 Phase 1 bring-up pack).
+# All hardware addresses, IRQs, partition sizes, DRAM banks, and early framebuffer parameters below
+# were verified directly against the Pixel 7 Pro TD1A.220804.009.A2 factory image:
+#   - vendor_kernel_boot.img base DTB (GS201 B0, soc_id 0x9855001) + dtbo.img[6] (GS201 CHEETAH MP)
+#   - bootloader-cheetah-cloudripper-1.0-8910487.img (FBPK v2: FBPT LUN 0-3 partition tables + ABL)
+#   - vendor.img (/firmware/*) and radio-cheetah-g5300g-220805-220812-b-8938343.img (Shannon 5300)
+#
+# Key ABL (cloudripper-1.0) facts verified before first hardware boot:
+#   - Boot header v4: boot_a/b = 64 MiB, init_boot_a/b = 8 MiB, vendor_boot_a/b = 64 MiB,
+#     vendor_kernel_boot_a/b = 64 MiB (holds GS201 base DTBs), dtbo_a/b = 16 MiB.
+#   - Kernel load window: 0x80000000..0x86000000 (96 MiB max decompressed ARM64 Image); ABL accepts
+#     LZ4 Frame (0x184d2204, shim/build.sh default), LZ4 Legacy (0x184c2102), or raw ARM64 Image.
+#   - Concatenated ramdisk window: 0x86000000..0x8a000000 (64 MiB); merged live DTB at 0x8a000000.
+#   - IMPORTANT for RAM-only `fastboot boot`: on header v4, ABL loads `init_boot_<slot>` from flash
+#     and uses its ramdisk (`[I] [AND] using init_boot ramdisk`), ignoring `boot.img`'s ramdisk!
+#     Shim-only `fastboot boot` probes run 100% from RAM with zero flash writes; full XNU RAM-only
+#     bring-up needs the NAMIXNU payload embedded inside the 96 MiB kernel slot (or flashing a 64 MiB
+#     vendor_boot image, since 8 MiB init_boot is too small for XNU).
+#   - 12 GiB LPDDR5 physical map: low 2 GiB at 0x80000000..0x100000000 (carve-outs for TZ/GSA/TPU/
+#     AoC/GXP/modem/ABL/FB) + 10 GiB contiguous high DRAM at 0x880000000..0xb00000000 (5 x 2 GiB,
+#     zero /reserved-memory carve-outs above 4 GiB, fits inside XNU's 64 GiB L1 slot 0).
+#   - Early bootloader framebuffer: 0xfac00000, 1440x3120x32bpp (stride 5760, 0x1123800 B). Note:
+#     Samsung S6E3HC4 runs MIPI Command-Mode with mandatory DSC; ABL does not emit a simple-framebuffer
+#     FDT node, and panel refresh requires active DECON0 SW/TE triggers (SYS-78 Phase 3).
+#
+# Before booting on a real Pixel 7 Pro:
+#   1. Run `./devices/cheetah/pull-soc.sh` over ADB (rooted Android or TWRP) to capture live /sys/firmware/fdt.
+#   2. Start with a RAM-only shim probe (`fastboot boot`), never flashing firmware partitions.
+#   3. See `docs/porting-to-your-device.md` and task `SYS-78` for phased bring-up steps.
+
+[device]
+codename = "cheetah"
+model = "Google Pixel 7 Pro"
+vendor = "Google"
+status = "experimental"
+soc = "gs201"
+soc_vendor = "google"
+soc_codename = "gs201"
+soc_marketing = "Google Tensor G2"
+gpu = "Mali-G710 MC10"
+gpu_chip_id = 0x0
+# metal_bundle = "NamiMetalMali.bundle"  # enable in SYS-78 Phase 4 once Mali Metal driver is built
+compatible = ["google,GS201 CHEETAH", "google,GS201"]
+ufs_compatible = "samsung,exynos-ufs"
+wlan_compatible = "android,bcmdhd_wlan"
+cpus = 8
+amp = true
+amp_first_p = 4
+# 4x Cortex-A55 (dmips=250, 1.803 GHz) + 2x Cortex-A78 (dmips=927, 2.348 GHz) + 2x Cortex-X1 (dmips=1024, 2.850 GHz)
+cpu_clusters = ["E", "E", "E", "E", "M", "M", "P", "P"]
+cpu_mpidrs = [0x0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700]
+cpu_clock_hz = [
+    1803000000, 1803000000, 1803000000, 1803000000,
+    2348000000, 2348000000,
+    2850000000, 2850000000,
+]
+timebase_hz = 24576000  # 24.576 MHz ARMv8 generic timer (nami_tb24 mode 2 scales to 24 MHz)
+vtimer_intid = 27       # GIC PPI 11 (16 + 11 = 27) from /timer interrupts
+ipi_sgi = 1
+gic_version = 3
+gicd_size = 0x10000
+gicr_size = 0x100000
+gicr_stride = 0x20000
+
+# 12 GiB LPDDR5 high-DRAM layout verified from cloudripper-1.0 ABL (0x880000000..0xb00000000 = 10 GiB).
+# XNU takes 10 GiB - 20 MiB (0x880000000..0xafec00000); top 20 MiB holds pram (0xaff000000),
+# shim ramlog mirror/mailbox (0xaff200000 / 0xaff800000), and 4 MiB top guard (0xaffc00000..0xb00000000).
+[memory]
+high_phys_base = 0x880000000
+high_mem_size = 0x27ec00000
+panic_log_pa = 0xaff000000
+splash_fb_size = 0x1124000  # 1440 * 3120 * 4 = 0x1123800 (page-aligned)
+
+[display]
+panel = "s6e3hc4"           # MP Pixel 7 Pro 6.7" 1440x3120 120 Hz LTPO OLED (MIPI cmd-mode + DSC)
+early_fb_pa = 0xfac00000    # verified from cloudripper-1.0 ABL DECON splash framebuffer
+early_fb_block_pa = 0xfac00000
+early_fb_size = 0x1124000
+width = 1440
+height = 3120
+stride = 5760               # 1440 * 4
+refresh_hz = 120
+max_nits = 1000
+gamut = "P3"
+panel_width_mm = 71
+panel_height_mm = 155
+
+[ios]
+profile = "d421ap"
+version = "27.3"
+build = "24C69"
+product_main = "iPhone12,3"
+device_class_main = "d421ap"
+target_type = "D421"
+soc_generation = "H12"
+chip_id = 0x8030
+board_id = 0x06
+baseband_chipset = "mav17"
+exclaves = false
+product_touchid = "iPhone14,6"
+device_class_touchid = "d49ap"
+
+[features]
+camera_rear = true
+camera_front = true
+flash = true
+haptics = true
+touchid = false             # Pixel 7 Pro uses Goodix optical UDFPS (/odm/goodixfp), not Touch ID
+mesa_type = 0
+backlight_node = true
+
+[storage]
+ab_backend = "none"         # non-Qualcomm A/B metadata; keep disabled until verified
+
+[boot]
+fish = "cheetah"
+partition_size = 67108864               # 0x04000000 (64 MiB boot_a/boot_b)
+init_boot_partition_size = 8388608      # 0x00800000 (8 MiB init_boot_a/init_boot_b; too small for XNU)
+vendor_boot_partition_size = 67108864   # 0x04000000 (64 MiB vendor_boot_a/vendor_boot_b)
+header_version = "4"
+ramdisk_partition = "boot"              # keeps `ram-boot` unlocked for bring-up; see ABL v4 note above
+kernel_compression = "lz4"              # ABL natively decompresses LZ4 Frame (Image.lz4) and LZ4 Legacy
+os_version = "13.0.0"
+os_patch_level = "2022-09"
+header_cmdline = "console=null"
+avb_salt = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+minimal_cmdline = [
+    "debug=12",
+    "serial=1",
+    "cpus=8",
+    "keepsyms=1",
+    "rd=namiroot0",
+]
+touchid_cmdline = []
+
+# Minimal safe bring-up defaults (no Qualcomm sweetufs/sweetusb switches).
+[boot.defaults]
+blkdev_rw = "1"
+rootrw = "1"
+unentitled_ios_sim_launch = "1"
+ignition_level = "1"
+launchd_unsecure_cache = "1"
+wdt = "-1"
+tb24 = "1"
+sweetfb_noconsole = "1"
+
+[adt]
+soc_generation = "H12"
+exclaves = 0
+flash = 1
+osenvironment = 32
+mesa = 0
+baseband = "mav17"
+
+[firmware]
+factory_hint = "TD1A.220804.009.A2"
+gpu_boot_files = [
+    "mali_csffw.bin",
+]
+wlan_board_data = "bcmdhd.cal"
+modem_rfc = ""
+
+# FDT-first: live FDT from ABL supplies runtime nodes; addresses/IRQs below are verified
+# against vendor_kernel_boot (GS201 B0) + dtbo_06 (GS201 CHEETAH MP) and cloudripper-1.0 ABL.
+[soc]
+fdt_first = true
+board_only_addrs = [
+    "splash_fb",
+]
+
+[soc.addrs]
+soc_base = 0x10000000       # GS201 MMIO window base (0x10000000..0x29000000)
+gicd = 0x10400000           # /interrupt-controller@10400000 (arm,gic-v3, 0x10000)
+gicr = 0x10440000           # /interrupt-controller@10400000 (arm,gic-v3, 0x100000, stride 0x20000)
+ufs = 0x14700000            # /ufs@0x14700000 (samsung,exynos-ufs, HCI reg[0], 0x200)
+ufs_vs = 0x14701100         # /ufs@0x14700000 (vendor-specific reg[1], 0x200)
+ufs_unipro = 0x14780000     # /ufs@0x14700000 (UniPro reg[2], 0xa000)
+ufs_phy = 0x14600000        # /ufs@0x14700000 (UFS PHY reg[3], 0x100)
+usb_dwc3 = 0x11210000       # /usb@11210000/dwc3 (synopsys,dwc3, 0x10000)
+gpu = 0x28000000            # /mali@28000000 (arm,malit6xx, Mali-G710 MC10 CSF, 0x1000000)
+decon0 = 0x1c240000         # /drmdecon@0x1C240000 (samsung,exynos-decon, 0x6000)
+dsim0 = 0x1c2c0000          # /drmdsim@0x1C2C0000 (samsung,exynos-dsim, 0x300)
+splash_fb = 0xfac00000      # ABL early framebuffer (1440x3120x4 = 0x1123800)
+uart_debug = 0x10a00000     # /uart@10A00000 (samsung,exynos-uart, earlycon=exynos4210,0x10A00000)
+uart_bt = 0x181b0000        # /serial@181B0000 (samsung,exynos-uart, BCM4389 BT HCI)
+wdt_cl0 = 0x10060000        # /watchdog_cl0@10060000 (google,gs201-cl0-wdt)
+wdt_cl1 = 0x10070000        # /watchdog_cl1@10070000 (google,gs201-cl1-wdt)
+mct = 0x10050000            # /mct@10050000 (samsung,exynos4210-mct)
+aoc = 0x19000000            # /aoc@19000000 (google,aoc, 0x1000000)
+aoc_mem = 0x94000000        # /reserved-memory/aoc@0x94000000 (0x3000000)
+pcie0_modem = 0x11920000    # /pcie@11920000 (samsung,exynos-pcie-rc, Exynos Modem 5300)
+pcie1_wlan = 0x14520000     # /pcie@14520000 (samsung,exynos-pcie-rc, Broadcom BCM4389 Wi-Fi 6E)
+mfc0 = 0x1c8d0000           # /mfc/MFC-0 (samsung,exynos-mfc-core, 0x10000)
+touch_spi = 0x10d10000      # /spi@10D10000 (Synaptics TCM SPI touchscreen)
+spk_spi = 0x10960000        # /spi@10960000 (dual Cirrus Logic CS35L41 amps)
+nfc_i2c = 0x10970000        # /hsi2c@10970000 (ST21NFC/ST54J + Cirrus CS40L26A haptics)
+chg_i2c = 0x10d60000        # /hsi2c@10D60000 (MAX77759 charger/FG/TCPC + PCA9468)
+ramoops = 0xfd3ff000        # /reserved-memory/ramoops_mem@fd3ff000 (0x400000)
+
+# GS201 GIC interrupt IDs (GIC INTID = SPI number + 32), verified from merged Cheetah MP DTB.
+[soc.irqs]
+ufs = 485                   # SPI 453 (/ufs@0x14700000)
+usb_dwc3 = 411              # SPI 379 (/usb@11210000/dwc3)
+gpu_job = 361               # SPI 329 (/mali@28000000 irq 0)
+gpu_mmu = 362               # SPI 330 (/mali@28000000 irq 1)
+gpu_gpu = 360               # SPI 328 (/mali@28000000 irq 2)
+decon0 = 273                # SPI 241 (/drmdecon@0x1C240000 primary)
+dsim0 = 282                 # SPI 250 (/drmdsim@0x1C2C0000)
+uart_debug = 705            # SPI 673 (/uart@10A00000)
+uart_bt = 101               # SPI 69  (/serial@181B0000)
+wdt_cl0 = 829               # SPI 797 (/watchdog_cl0@10060000)
+wdt_cl1 = 830               # SPI 798 (/watchdog_cl1@10070000)
+aoc = 148                   # SPI 116 (/aoc@19000000)
+pcie0_modem = 420           # SPI 388 (/pcie@11920000)
+pcie1_wlan = 460            # SPI 428 (/pcie@14520000)
+mfc0 = 536                  # SPI 504 (/mfc/MFC-0)
+s2mpg12 = 104               # SPI 72  (/acpm_mfd_bus@18100000/s2mpg12mfd@1f)

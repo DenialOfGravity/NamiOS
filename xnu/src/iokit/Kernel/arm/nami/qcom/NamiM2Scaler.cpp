@@ -50,8 +50,14 @@ void proc_selfname(char *buf, int size);
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_mdss_profile.h"
-#include "nami_qcom_soc.h"
+#include "nami_iommu.h"
 #include "nami_gpu.h"
+
+static inline nami_iommu_domain_t *
+m2_iommu_dom(void)
+{
+	return nami_iommu_find(NAMI_IOMMU_DOMAIN_DISPLAY);
+}
 
 /* ---- SM7250 DPU 6.2 Register Offsets (from MDSS base 0x0ae00000) ---- */
 #define M2_INTR_EN              0x01010u
@@ -724,7 +730,7 @@ m2_hw_run_stripe(uint32_t srcIova, const struct m2_surf_geom *sg,
 	} else {
 		__atomic_fetch_add(&m2_st.hw_timeouts, 1, __ATOMIC_RELAXED);
 		IOLog("SWEET M2: WB2_DONE timeout! ctl1_flush=%#x intr=%#x faults=%u (%ux%u->%ux%u dstYuv=%d prevCdm=%d)\n",
-		    sweet_mdp_rd(c + M2_CTL_FLUSH), sweet_mdp_rd(M2_INTR_STATUS), sweet_mdpmmu_faults(),
+		    sweet_mdp_rd(c + M2_CTL_FLUSH), sweet_mdp_rd(M2_INTR_STATUS), nami_iommu_faults(m2_iommu_dom()),
 		    srcCropW, srcCropH, dstW, dstH, dstYuv ? 1 : 0, m2_cdm_was_active ? 1 : 0);
 		/* Reset CTL1 so one hung transfer cannot wedge subsequent WB2 frames */
 		sweet_mdp_wr(c + M2_CTL_SW_RESET, 1u);
@@ -941,24 +947,37 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
 	}
 
 	/* Acquire MDP SMMU IOVAs outside HW lock (pinning may sleep) */
+	nami_iommu_domain_t *mdom = m2_iommu_dom();
 	uint32_t srcIova = 0, dstIova = 0;
 	int srcSlot = -1, dstSlot = -1;
 	if (src->scanSlot != 0 && src->scanPA != 0 && src->scanPA < 0x100000000ULL) {
 		srcIova = (uint32_t)src->scanPA;
 	} else {
-		if (sweet_mdpmmu_acquire(src->id, (uint64_t)(uintptr_t)src->memory, &srcIova, &srcSlot) != 0) {
+		uint64_t srcIova64 = 0;
+		if (nami_iommu_acquire_surface(mdom, src->id, (uint64_t)(uintptr_t)src->memory,
+		    NAMI_IOMMU_PROT_READ, &srcIova64, &srcSlot) != 0 || srcIova64 > 0xffffffffULL) {
+			if (srcSlot >= 0) {
+				nami_iommu_release_slot(mdom, srcSlot);
+			}
 			__atomic_fetch_add(&m2_st.fb_mmu, 1, __ATOMIC_RELAXED);
 			return false;
 		}
+		srcIova = (uint32_t)srcIova64;
 	}
 	/* Always map dst RW via dynamic CB2 slot (scanSlot PAs are mapped RO!). */
-	if (sweet_mdpmmu_acquire_rw(dst->id, (uint64_t)(uintptr_t)dst->memory, &dstIova, &dstSlot) != 0) {
+	uint64_t dstIova64 = 0;
+	if (nami_iommu_acquire_surface(mdom, dst->id, (uint64_t)(uintptr_t)dst->memory,
+	    NAMI_IOMMU_PROT_RW, &dstIova64, &dstSlot) != 0 || dstIova64 > 0xffffffffULL) {
+		if (dstSlot >= 0) {
+			nami_iommu_release_slot(mdom, dstSlot);
+		}
 		if (srcSlot >= 0) {
-			sweet_mdpmmu_release(srcSlot);
+			nami_iommu_release_slot(mdom, srcSlot);
 		}
 		__atomic_fetch_add(&m2_st.fb_mmu, 1, __ATOMIC_RELAXED);
 		return false;
 	}
+	dstIova = (uint32_t)dstIova64;
 
 	/* Wait for any in-flight GPU writes and synchronize CPU caches */
 	m2_wait_gpu_fence(src);
@@ -980,10 +999,10 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
 	if (mdssRev == 0u || mdssRev == 0xffffffffu || (((ctl0L0 | ctl0L1) & (7u << 3)) != 0)) {
 		IOLockUnlock(sweet_m2_hw_lock);
 		if (dstSlot >= 0) {
-			sweet_mdpmmu_release(dstSlot);
+			nami_iommu_release_slot(mdom, dstSlot);
 		}
 		if (srcSlot >= 0) {
-			sweet_mdpmmu_release(srcSlot);
+			nami_iommu_release_slot(mdom, srcSlot);
 		}
 		__atomic_fetch_add(&m2_st.fb_vig1_busy, 1, __ATOMIC_RELAXED);
 		return false;
@@ -1080,10 +1099,10 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
 	IOLockUnlock(sweet_m2_hw_lock);
 
 	if (dstSlot >= 0) {
-		sweet_mdpmmu_release(dstSlot);
+		nami_iommu_release_slot(mdom, dstSlot);
 	}
 	if (srcSlot >= 0) {
-		sweet_mdpmmu_release(srcSlot);
+		nami_iommu_release_slot(mdom, srcSlot);
 	}
 
 	if (!allOk) {
@@ -2242,7 +2261,7 @@ sysctl_sweet_m2scaler_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	    sweet_m2_mode, sweet_m2_published ? 1 : 0,
 	    hwc, m2_st.hw_stripes, hwAvg, m2_st.hw_us_max, m2_st.hw_timeouts,
 	    cpuc, cpuAvg, m2_st.fb_vig1_busy, m2_st.fb_fmt, m2_st.fb_geom, m2_st.fb_opts, m2_st.fb_mmu,
-	    m2_st.async_sent, m2_st.errs, sweet_mdpmmu_faults());
+	    m2_st.async_sent, m2_st.errs, nami_iommu_faults(m2_iommu_dom()));
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 

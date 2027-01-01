@@ -60,9 +60,6 @@ static uint32_t nami_boot_video_stride;
 static uint64_t nami_boot_dram_base;
 static uint64_t nami_boot_dram_size;
 
-static struct nami_audio_cfg nami_dt_audio;
-static bool nami_dt_audio_valid = false;
-
 static struct nami_battery_profile nami_dt_batt;
 static bool nami_dt_batt_valid = false;
 
@@ -365,53 +362,6 @@ nami_board_init_dt(void)
 	nami_copy_dt_str(entry, "wlan-board-data", nami_dt_wlan_bdf, sizeof(nami_dt_wlan_bdf));
 	nami_copy_dt_str(entry, "default-boot-args", nami_dt_defaults, sizeof(nami_dt_defaults));
 
-	/* Optional [audio] board config packed by tools/mkadt.py (SYS-15). */
-	nami_dt_audio_valid = false;
-	memset(&nami_dt_audio, 0, sizeof(nami_dt_audio));
-	{
-		void const *aprop = NULL;
-		unsigned int asz = 0;
-		if (SecureDTGetProperty(entry, "audio-cfg", &aprop, &asz) == kSuccess &&
-		    aprop != NULL && asz == NAMI_AUDIO_CFG_WORDS * sizeof(uint32_t)) {
-			uint32_t w[NAMI_AUDIO_CFG_WORDS];
-			memcpy(w, aprop, sizeof(w));
-			if (w[0] == NAMI_AUDIO_CFG_MAGIC) {
-				struct nami_audio_port_cfg *ports[2] = { &nami_dt_audio.rx, &nami_dt_audio.tx };
-				for (unsigned p = 0; p < 2u; p++) {
-					const uint32_t *pw = &w[1u + p * NAMI_AUDIO_PORT_WORDS];
-					ports[p]->port_id         = (uint16_t)pw[0];
-					ports[p]->group_id        = (uint16_t)pw[1];
-					ports[p]->group_enable    = pw[2];
-					ports[p]->group_slot_mask = pw[3];
-					ports[p]->clk_id          = pw[4];
-					ports[p]->rate            = pw[5];
-					ports[p]->channels        = (uint16_t)pw[6];
-					ports[p]->bits            = (uint16_t)pw[7];
-					ports[p]->slots           = (uint16_t)pw[8];
-					ports[p]->slot_bits       = (uint16_t)pw[9];
-					ports[p]->slot_mask       = pw[10];
-					ports[p]->pin_bus         = (uint8_t)pw[11];
-					ports[p]->pin_first       = (uint8_t)pw[12];
-					ports[p]->pin_count       = (uint8_t)pw[13];
-					ports[p]->pin_func        = (uint8_t)pw[14];
-					ports[p]->pin_drive       = (uint8_t)pw[15];
-					ports[p]->pin_pull        = (uint8_t)pw[16];
-					for (unsigned k = 0; k < NAMI_AUDIO_MAX_SLOTS_OFF; k++) {
-						ports[p]->slot_offsets[k] = (uint16_t)pw[17u + k];
-					}
-				}
-				const uint32_t *mw = &w[1u + 2u * NAMI_AUDIO_PORT_WORDS];
-				nami_dt_audio.mic_codec_addr       = mw[0];
-				nami_dt_audio.mic_codec_reset_pin  = mw[1];
-				nami_dt_audio.mic_codec_ldo_sid    = mw[2];
-				nami_dt_audio.mic_codec_ldo_periph = mw[3];
-				nami_copy_dt_str(entry, "audio-mic-codec",
-				    nami_dt_audio.mic_codec, sizeof(nami_dt_audio.mic_codec));
-				nami_dt_audio_valid = true;
-			}
-		}
-	}
-
 	/* Optional [battery] cell & charge chemistry profile packed by tools/mkadt.py (SYS-17). */
 	nami_dt_batt_valid = false;
 	memset(&nami_dt_batt, 0, sizeof(nami_dt_batt));
@@ -670,15 +620,56 @@ nami_board_dram(uint64_t *out_phys_base, uint64_t *out_mem_size)
 	return true;
 }
 
+/*
+ * Deprecated KPI ABI v2 compatibility shim (SYS-68): decodes the opaque
+ * `/chosen/nami-board/audio-cfg` blob on demand so released KPI v2 kexts
+ * calling `_nami_board_audio_cfg` continue to work while pexpert boot init
+ * carries zero Qualcomm AFE/SPMI state.
+ */
 bool
 nami_board_audio_cfg(struct nami_audio_cfg *out)
 {
-	if (!nami_dt_audio_valid) {
+	uint32_t w[NAMI_AUDIO_CFG_WORDS];
+	size_t sz = 0;
+
+	if (!nami_board_prop_data("audio-cfg", w, sizeof(w), &sz) ||
+	    sz != sizeof(w) || w[0] != NAMI_AUDIO_CFG_MAGIC) {
 		return false;
 	}
-	if (out != NULL) {
-		*out = nami_dt_audio;
+	if (out == NULL) {
+		return true;
 	}
+	memset(out, 0, sizeof(*out));
+	struct nami_audio_port_cfg *ports[2] = { &out->rx, &out->tx };
+	for (unsigned p = 0; p < 2u; p++) {
+		const uint32_t *pw = &w[1u + p * NAMI_AUDIO_PORT_WORDS];
+		ports[p]->port_id         = (uint16_t)pw[0];
+		ports[p]->group_id        = (uint16_t)pw[1];
+		ports[p]->group_enable    = pw[2];
+		ports[p]->group_slot_mask = pw[3];
+		ports[p]->clk_id          = pw[4];
+		ports[p]->rate            = pw[5];
+		ports[p]->channels        = (uint16_t)pw[6];
+		ports[p]->bits            = (uint16_t)pw[7];
+		ports[p]->slots           = (uint16_t)pw[8];
+		ports[p]->slot_bits       = (uint16_t)pw[9];
+		ports[p]->slot_mask       = pw[10];
+		ports[p]->pin_bus         = (uint8_t)pw[11];
+		ports[p]->pin_first       = (uint8_t)pw[12];
+		ports[p]->pin_count       = (uint8_t)pw[13];
+		ports[p]->pin_func        = (uint8_t)pw[14];
+		ports[p]->pin_drive       = (uint8_t)pw[15];
+		ports[p]->pin_pull        = (uint8_t)pw[16];
+		for (unsigned k = 0; k < NAMI_AUDIO_MAX_SLOTS_OFF; k++) {
+			ports[p]->slot_offsets[k] = (uint16_t)pw[17u + k];
+		}
+	}
+	const uint32_t *mw = &w[1u + 2u * NAMI_AUDIO_PORT_WORDS];
+	out->mic_codec_addr       = mw[0];
+	out->mic_codec_reset_pin  = mw[1];
+	out->mic_codec_ldo_sid    = mw[2];
+	out->mic_codec_ldo_periph = mw[3];
+	(void)nami_board_prop_str("audio-mic-codec", out->mic_codec, sizeof(out->mic_codec));
 	return true;
 }
 
@@ -832,6 +823,103 @@ nami_board_prop_str(const char *key, char *buf, size_t cap)
 	memcpy(buf, s, n);
 	buf[n] = '\0';
 	return true;
+}
+
+bool
+nami_board_prop_data(const char *key, void *buf, size_t cap, size_t *out_len)
+{
+	DTEntry entry = NULL;
+	void const *prop = NULL;
+	unsigned int size = 0;
+
+	if (key == NULL || key[0] == '\0' || !nami_board_lookup_entry(&entry)) {
+		return false;
+	}
+	if (SecureDTGetProperty(entry, key, &prop, &size) != kSuccess || prop == NULL) {
+		return false;
+	}
+	if (out_len != NULL) {
+		*out_len = (size_t)size;
+	}
+	if (buf != NULL && cap > 0 && size > 0) {
+		size_t n = (size_t)size < cap ? (size_t)size : cap;
+		memcpy(buf, prop, n);
+	}
+	return true;
+}
+
+static void
+nami_board_prefix_key(const char *prefix, const char *tag, char *out, size_t cap)
+{
+	size_t plen = strlen(prefix);
+	if (strncmp(tag, prefix, plen) == 0) {
+		nami_copy_cstr(out, cap, tag);
+		return;
+	}
+	char *p = out;
+	char *end = out + cap;
+	p = nami_fmt_str(p, end, prefix);
+	(void)nami_fmt_str(p, end, tag);
+}
+
+bool
+nami_board_soc_pa(const char *tag, uint64_t *out_pa)
+{
+	if (tag == NULL || tag[0] == '\0') {
+		return false;
+	}
+	for (unsigned int i = 0; i < NAMI_PA_COUNT; i++) {
+		if (nami_pa_dt_names[i] != NULL && strcmp(nami_pa_dt_names[i], tag) == 0) {
+			return nami_soc_pa((nami_pa_id_t)i, out_pa);
+		}
+	}
+	uint64_t pa = 0;
+	if (!nami_board_prop_u64(tag, &pa) || pa == 0) {
+		return false;
+	}
+	if (out_pa != NULL) {
+		*out_pa = pa;
+	}
+	return true;
+}
+
+bool
+nami_board_soc_irq(const char *tag, uint32_t *out_intid)
+{
+	if (tag == NULL || tag[0] == '\0') {
+		return false;
+	}
+	char prop[48];
+	nami_board_prefix_key("irq-", tag, prop, sizeof(prop));
+	for (unsigned int i = 0; i < NAMI_IRQ_COUNT; i++) {
+		if (nami_irq_dt_names[i] != NULL && strcmp(nami_irq_dt_names[i], prop) == 0) {
+			return nami_soc_irq((nami_irq_id_t)i, out_intid);
+		}
+	}
+	uint32_t intid = 0;
+	if (!nami_board_prop_u32(prop, &intid) || intid == 0) {
+		return false;
+	}
+	if (out_intid != NULL) {
+		*out_intid = intid;
+	}
+	return true;
+}
+
+bool
+nami_board_soc_stream(const char *tag, uint32_t *out_sid, uint32_t *out_mask)
+{
+	if (tag == NULL || tag[0] == '\0') {
+		return false;
+	}
+	char prop[48];
+	nami_board_prefix_key("stream-", tag, prop, sizeof(prop));
+	for (unsigned int i = 0; i < NAMI_STREAM_COUNT; i++) {
+		if (nami_stream_dt_names[i] != NULL && strcmp(nami_stream_dt_names[i], prop) == 0) {
+			return nami_soc_stream((nami_stream_id_t)i, out_sid, out_mask);
+		}
+	}
+	return nami_board_prop_u32_pair(prop, out_sid, out_mask);
 }
 
 uint64_t

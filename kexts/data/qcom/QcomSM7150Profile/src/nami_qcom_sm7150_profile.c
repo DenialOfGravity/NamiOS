@@ -16,8 +16,9 @@
 
 /* ---- Adreno 618 (SM7150 / sdmmagpie) structural hardware tables ---- */
 
+/* Legacy non-A650 GMU RSC sequencer uCode (upstream Linux a6xx_gmu.c:626-630). */
 static const uint32_t sm7150_rsc_seq[] = {
-	0xeaaae5a0u, 0xe1a1ebabu, 0xa2e0a581u, 0xecac82e2u, 0x0020edadu,
+	0xa7a506a0u, 0xa1e6a6e7u, 0xa2e081e1u, 0xe9a982e2u, 0x0020e8a8u,
 };
 
 static const struct nami_a6xx_reg_val sm7150_rscc_regs[] = {
@@ -37,6 +38,41 @@ static const struct nami_a6xx_reg_val sm7150_rscc_regs[] = {
 
 static const uint32_t sm7150_pdc_seq[] = {
 	0xfebea1e1u, 0xa5a4a3a2u, 0x8382a6e0u, 0xbce3e284u, 0x002081fcu,
+};
+
+/* Adreno 618 (qcom,sm7150) hardware clock gating (upstream Linux v6.14 a6xx_catalog.c a615_hwcg, 63 regs). */
+static const struct nami_a6xx_reg_val sm7150_a618_hwcg_regs[] = {
+	{ 0x00b0u, 0x02222222u }, { 0x00b4u, 0x02222220u }, { 0x00b8u, 0x00000080u }, { 0x00bcu, 0x0000f3cfu },
+	{ 0x00c0u, 0x02222222u }, { 0x00c1u, 0x02222222u }, { 0x00c4u, 0x22222222u }, { 0x00c5u, 0x22222222u },
+	{ 0x00c8u, 0x22222222u }, { 0x00c9u, 0x22222222u }, { 0x00ccu, 0x00022222u }, { 0x00cdu, 0x00022222u },
+	{ 0x00e0u, 0x77777777u }, { 0x00e1u, 0x77777777u }, { 0x00e4u, 0x77777777u }, { 0x00e5u, 0x77777777u },
+	{ 0x00e8u, 0x77777777u }, { 0x00e9u, 0x77777777u }, { 0x00ecu, 0x00077777u }, { 0x00edu, 0x00077777u },
+	{ 0x00d0u, 0x11111111u }, { 0x00d1u, 0x11111111u }, { 0x00d4u, 0x11111111u }, { 0x00d5u, 0x11111111u },
+	{ 0x00d8u, 0x11111111u }, { 0x00d9u, 0x11111111u }, { 0x00dcu, 0x00011111u }, { 0x00ddu, 0x00011111u },
+	{ 0x010bu, 0x22222222u }, { 0x010cu, 0x22222222u }, { 0x010du, 0x22222222u }, { 0x010eu, 0x00222222u },
+	{ 0x0110u, 0x00000004u }, { 0x010fu, 0x00000002u }, { 0x00f0u, 0x22222222u }, { 0x00f4u, 0x00002222u },
+	{ 0x00f8u, 0x00002020u }, { 0x00f9u, 0x00002220u }, { 0x00fau, 0x00002220u }, { 0x00fbu, 0x00002220u },
+	{ 0x0100u, 0x00040f00u }, { 0x0101u, 0x00040f00u }, { 0x0102u, 0x00040f00u }, { 0x0103u, 0x00040f00u },
+	{ 0x0104u, 0x05022022u }, { 0x0105u, 0x00005555u }, { 0x0106u, 0x00000011u }, { 0x0107u, 0x00445044u },
+	{ 0x0108u, 0x04222222u }, { 0x0114u, 0x00222222u }, { 0x0111u, 0x00002222u }, { 0x010au, 0x00000000u },
+	{ 0x0116u, 0x04104004u }, { 0x0113u, 0x00000000u }, { 0x011cu, 0x00000000u }, { 0x0109u, 0x00004000u },
+	{ 0x0115u, 0x00000200u }, { 0x0112u, 0x00002222u }, { 0x0117u, 0x00000002u }, { 0x011bu, 0x00002222u },
+	{ 0x0118u, 0x00000222u }, { 0x0119u, 0x00000111u }, { 0x011au, 0x00000555u },
+};
+
+/* Adreno 618/630 CP_PROTECT (upstream Linux v6.14 a6xx_catalog.c a630_protect_regs, 32 slots). */
+static const uint32_t sm7150_a618_protect_regs[] = {
+	A6_PROT_RDONLY(0x00000, 0x04ff), A6_PROT_RDONLY(0x00501, 0x0005), A6_PROT_RDONLY(0x0050b, 0x02f4),
+	A6_PROT_NORDWR(0x0050e, 0x0000), A6_PROT_NORDWR(0x00510, 0x0000), A6_PROT_NORDWR(0x00534, 0x0000),
+	A6_PROT_NORDWR(0x00800, 0x0082), A6_PROT_NORDWR(0x008a0, 0x0008), A6_PROT_NORDWR(0x008ab, 0x0024),
+	A6_PROT_RDONLY(0x008de, 0x00ae), A6_PROT_NORDWR(0x00900, 0x004d), A6_PROT_NORDWR(0x0098d, 0x0272),
+	A6_PROT_NORDWR(0x00e00, 0x0001), A6_PROT_NORDWR(0x00e03, 0x000c), A6_PROT_NORDWR(0x03c00, 0x00c3),
+	A6_PROT_RDONLY(0x03cc4, 0x1fff), A6_PROT_NORDWR(0x08630, 0x01cf), A6_PROT_NORDWR(0x08e00, 0x0000),
+	A6_PROT_NORDWR(0x08e08, 0x0000), A6_PROT_NORDWR(0x08e50, 0x001f), A6_PROT_NORDWR(0x09624, 0x01db),
+	A6_PROT_NORDWR(0x09e70, 0x0001), A6_PROT_NORDWR(0x09e78, 0x0187), A6_PROT_NORDWR(0x0a630, 0x01cf),
+	A6_PROT_NORDWR(0x0ae02, 0x0000), A6_PROT_NORDWR(0x0ae50, 0x032f), A6_PROT_NORDWR(0x0b604, 0x0000),
+	A6_PROT_NORDWR(0x0be02, 0x0001), A6_PROT_NORDWR(0x0be20, 0x17df), A6_PROT_NORDWR(0x0f000, 0x0bff),
+	A6_PROT_RDONLY(0x0fc00, 0x1fff), A6_PROT_NORDWR(0x11c00, 0x0000),
 };
 
 static const uint32_t sm7150_a618_fallback_khz[] = { 0u, 180000u, 267000u, 355000u, 430000u, 565000u };
@@ -71,10 +107,10 @@ static const struct nami_a6xx_profile sm7150_a618_profile = {
 	.tpl1_nc_mode_cntl            = (1u << 1),
 	.sp_nc_mode_cntl              = (1u << 1),
 	.uche_mode_cntl               = (1u << 21),
-	.rbbm_clock_cntl_on           = 0u,
-	.gmu_cgc_mode                 = 0u,
-	.gmu_cgc_delay                = 0u,
-	.gmu_cgc_hyst                 = 0u,
+	.rbbm_clock_cntl_on           = 0x8aa8aa82u,
+	.gmu_cgc_mode                 = 0x00000222u,
+	.gmu_cgc_delay                = 0x00000111u,
+	.gmu_cgc_hyst                 = 0x00000555u,
 	.gpucc = {
 		.cx_gdscr             = 0x106cu,
 		.gx_gdscr             = 0x100cu,
@@ -85,8 +121,9 @@ static const struct nami_a6xx_profile sm7150_a618_profile = {
 		.hlos1_vote_smmu      = 0u,
 	},
 	.gcc = {
+		/* Verified against Linux v6.14 gcc-sm7150.c & LOS msm-4.14 gcc-sdmmagpie.c */
 		.cfg_ahb              = 0x71004u,
-		.ddrss_gpu_axi        = 0x71154u,
+		.ddrss_gpu_axi        = 0x4452cu,
 		.memnoc_gfx           = 0x7100cu,
 		.snoc_dvm_gfx         = 0x71018u,
 	},
@@ -96,10 +133,10 @@ static const struct nami_a6xx_profile sm7150_a618_profile = {
 	.rscc_reg_count               = (uint32_t)(sizeof(sm7150_rscc_regs) / sizeof(sm7150_rscc_regs[0])),
 	.pdc_seq                      = sm7150_pdc_seq,
 	.pdc_seq_count                = (uint32_t)(sizeof(sm7150_pdc_seq) / sizeof(sm7150_pdc_seq[0])),
-	.hwcg_regs                    = NULL,
-	.hwcg_count                   = 0u,
-	.protect_regs                 = NULL,
-	.protect_count                = 0u,
+	.hwcg_regs                    = sm7150_a618_hwcg_regs,
+	.hwcg_count                   = (uint32_t)(sizeof(sm7150_a618_hwcg_regs) / sizeof(sm7150_a618_hwcg_regs[0])),
+	.protect_regs                 = sm7150_a618_protect_regs,
+	.protect_count                = (uint32_t)(sizeof(sm7150_a618_protect_regs) / sizeof(sm7150_a618_protect_regs[0])),
 	.protect_slots                = 32u,
 	.bcm_mc                       = "MC0",
 	.bcm_sh                       = "SH0",
@@ -119,7 +156,7 @@ static const struct nami_a6xx_profile sm7150_a618_profile = {
 	.hw_feature_flags             = A6_HW_CAP_ALL_A6XX,
 };
 
-/* ---- Qualcomm SM7150 PMIC layout: PM6150 (SID 0) + PM6150L (SID 2/3) ---- */
+/* ---- Qualcomm SM7150 PMIC layout: PM6150 (SID 0) + PM6150L (SID 4/5, pm6150l.dtsi) ---- */
 
 static const struct nami_qcom_pmic_profile sm7150_pmic_profile = {
 	.name              = "PM6150+PM6150L",
@@ -167,10 +204,11 @@ static const struct nami_qcom_pmic_profile sm7150_pmic_profile = {
 	.adc_vusb_ch       = 0x08u,
 	.reserved2         = 0u,
 
-	.flash_sid         = 3u,
+	/* PM6150L (SID 4/5): flash LED (SID 5 0xd300), temp alarm (SID 4 0x2400), VolUp GPIO2 (SID 4 0xc100) */
+	.flash_sid         = 5u,
 	.flash_ch_mask     = 0x1u,
-	.temp_alarm_sid    = 2u,
-	.volup_sid         = 2u,
+	.temp_alarm_sid    = 4u,
+	.volup_sid         = 4u,
 	.flash_base        = 0xd300u,
 	.temp_alarm_base   = 0x2400u,
 	.volup_base        = 0xc100u, /* PM6150L GPIO2 */

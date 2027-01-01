@@ -551,6 +551,6 @@ sweet_audio_speaker_io(bool active)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(100, "audio", sweet_audio_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "audio", sweet_audio_init);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

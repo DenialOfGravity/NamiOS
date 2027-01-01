@@ -921,6 +921,10 @@ icp_smmu_down(void)
 static int
 icp_smmu_up(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		ICP_SAY("SMMU setup declined on non-SM7250 (soc '%s')\n", nami_board_soc());
+		return ENOTSUP;
+	}
 	icp_smmu_free_tbls();
 	int err;
 	if ((err = icp_smmu_alloc_tbl(&icp.l1_tbl.va, &icp.l1_tbl.pa)) != 0 ||
@@ -2129,5 +2133,5 @@ sweet_icp_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(250, "icp", sweet_icp_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_LATE, "icp", sweet_icp_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

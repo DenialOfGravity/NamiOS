@@ -75,7 +75,7 @@ class TestSys61Contracts(unittest.TestCase):
             r = subprocess.run([cc, "-std=c11", "-c", f"-I{CORE_DIR}", str(src), "-o", str(obj)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_registry_sorting_10_portable_10_build_bound(self):
+    def test_registry_sorting_11_portable_9_build_bound(self):
         reg = bdk.load_kext_registry(REPO_ROOT)
         portable = sorted(n for n, kd in reg.items() if kd["class"] == "portable")
         build_bound = sorted(n for n, kd in reg.items() if kd["class"] == "build-bound")
@@ -83,7 +83,7 @@ class TestSys61Contracts(unittest.TestCase):
             portable,
             sorted([
                 "QcomSM7150Profile", "QcomSM8150Profile", "QcomSM7250Profile",
-                "NamiPanelS6E3HC2", "NamiRT5514",
+                "NamiPanelS6E3HC2", "NamiRT5514", "NamiPMICQcom",
                 "NamiTouchSecTS", "NamiAmpCS35L41", "NamiHapticDRV2624",
                 "NamiNFCST54J", "NamiFPC",
             ]),
@@ -91,7 +91,7 @@ class TestSys61Contracts(unittest.TestCase):
         self.assertEqual(
             build_bound,
             sorted([
-                "NamiCoreCrypto", "NamiAMFI", "NamiPMICQcom",
+                "NamiCoreCrypto", "NamiAMFI",
                 "QcomSoC", "QcomAdrenoA6xx", "QcomDisplayMDSS",
                 "QcomAudioADSP", "QcomCameraVenus", "QcomModemIPA", "QcomWCN399x",
             ]),

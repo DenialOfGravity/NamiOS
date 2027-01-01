@@ -170,4 +170,99 @@ sweet_chg_next(struct sweet_chg_step *s, bool temp_ok, int c10, int mv, int ma, 
 	w.final = s->step == steps - 1;
 	return w;
 }
+
+/*
+ * SYS-66: Fuel-gauge learned capacity sanity bound (mAh).
+ * When a valid board design capacity (500..20000 mAh) is available, accept
+ * 50%..125% of nominal design capacity (clamped to [250, 20000] mAh), so
+ * >4500 mAh cells (e.g. barbet 4680 mAh, cheetah 5000 mAh) are accepted while
+ * uninitialized/corrupt SDAM values (0, 0xffff) are rejected.
+ * When no board battery profile is present (design_mah == 0), fall back to
+ * [500, 15000] mAh.
+ */
+static inline bool
+nami_fg_learned_cap_valid(uint32_t learned_mah, uint32_t design_mah)
+{
+	uint32_t min_mah, max_mah;
+	if (design_mah >= 500u && design_mah <= 20000u) {
+		min_mah = design_mah / 2u;
+		if (min_mah < 250u) {
+			min_mah = 250u;
+		}
+		max_mah = design_mah + (design_mah / 4u);
+		if (max_mah > 20000u) {
+			max_mah = 20000u;
+		}
+	} else {
+		min_mah = 500u;
+		max_mah = 15000u;
+	}
+	return learned_mah >= min_mah && learned_mah <= max_mah;
+}
+
+/*
+ * SYS-66: Cluster-count-agnostic BCL CPU frequency cap policy.
+ *   - level 0: uncapped (0 kHz) on all domains
+ *   - level 1 (warn): efficiency domain 0 uncapped on multi-cluster SoCs,
+ *     all performance domains (1..ndom-1, or sole domain when ndom == 1) at 1800 MHz
+ *   - level 2 (critical): efficiency domain 0 at 1500 MHz on multi-cluster SoCs,
+ *     all performance domains (1..ndom-1, or sole domain when ndom == 1) at 1200 MHz
+ * Preserves exact 3-cluster Pixel 5 caps: {0,0,0}, {0,1800,1800}, {1500,1200,1200} MHz.
+ */
+#define NAMI_BCL_MAX_LEVEL 2
+
+static inline uint32_t
+nami_bcl_cap_khz_for_dom(int level, unsigned dom, unsigned ndom)
+{
+	static const uint32_t kEffKhz[NAMI_BCL_MAX_LEVEL + 1]  = { 0u,       0u,       1500000u };
+	static const uint32_t kPerfKhz[NAMI_BCL_MAX_LEVEL + 1] = { 0u, 1800000u,       1200000u };
+
+	if (level <= 0 || ndom == 0 || dom >= ndom) {
+		return 0u;
+	}
+	if (level > NAMI_BCL_MAX_LEVEL) {
+		level = NAMI_BCL_MAX_LEVEL;
+	}
+	if (ndom > 1u && dom == 0u) {
+		return kEffKhz[level];
+	}
+	return kPerfKhz[level];
+}
+
+static inline size_t
+nami_bcl_format_caps_mhz(int level, unsigned ndom, char *buf, size_t cap)
+{
+	if (buf == NULL || cap == 0) {
+		return 0u;
+	}
+	size_t off = 0;
+	if (ndom == 0) {
+		const char *none = "none";
+		while (*none != '\0' && off + 1 < cap) {
+			buf[off++] = *none++;
+		}
+		buf[off] = '\0';
+		return off;
+	}
+	for (unsigned d = 0; d < ndom && off + 1 < cap; d++) {
+		if (d > 0) {
+			buf[off++] = '/';
+			if (off + 1 >= cap) {
+				break;
+			}
+		}
+		uint32_t mhz = nami_bcl_cap_khz_for_dom(level, d, ndom) / 1000u;
+		char tmp[16];
+		unsigned n = 0;
+		do {
+			tmp[n++] = (char)('0' + (mhz % 10u));
+			mhz /= 10u;
+		} while (mhz != 0 && n < sizeof(tmp));
+		while (n > 0 && off + 1 < cap) {
+			buf[off++] = tmp[--n];
+		}
+	}
+	buf[off] = '\0';
+	return off;
+}
 #endif /* SWEET_CHARGE_MODEL_H */

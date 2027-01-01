@@ -126,6 +126,23 @@ struct CompiledStage {
     std::string name;
     std::string listing;
     Ir3Stats ir3;   // (ws-hm-perf)
+    // (GPU-55 G3.7) Post-tessellation vertex stage (MESA_SHADER_TESS_EVAL / DS) metadata
+    struct TessMeta {
+        bool isTessEval = false;
+        uint8_t patchKind = 0;         // 1 = triangle, 2 = quad
+        uint8_t controlPoints = 0;     // 0..32
+        bool usesPatchSysvals = false; // DS reads [[patch_id]], [[instance_id]], or base_instance via VARYING_SLOT_PATCH31
+        uint32_t cpAttrMask = 0;
+        uint32_t patchAttrMask = 0;
+        uint8_t attrComponents[kMaxVertexAttributes] = {};  // 1..4 components per attribute loc
+        uint8_t attrIsInt[kMaxVertexAttributes] = {};       // 1 if integer/uint, 0 if float
+        uint32_t dsInputSize = 0;
+        uint32_t dsRelPatchRegid = 0xfc;
+        uint32_t dsTessCoordXRegid = 0xfc;
+        uint32_t dsPrimIdRegid = 0xfc;
+        int32_t dsPrimParamOff = -1;
+        int32_t dsPrimMapOff = -1;
+    } tess{};
     mutable int8_t hasArgbufsCached = -1;   // (GPU-34) -1 unknown, 0 none, 1 has argbuf members
     bool hasArgbufs() const {
         if (hasArgbufsCached >= 0) return hasArgbufsCached != 0;
@@ -145,8 +162,12 @@ struct CompiledProgram {
     std::string name;   // "vs+fs"
 };
 
-// whether a compiler is in this build
+// whether a compiler is in this build (lightweight chip-table check; does NOT instantiate ir3_compiler)
 bool hasCompiler();
+// (GPU-54 G1.3) Number of ir3_compiler_create() calls made in this process (0 until first shader cache miss / compile).
+uint64_t compilerCreateCount();
+// (GPU-54 G1.3) Evict in-memory stage & specialized-function cache memos to reclaim dirty heap RAM; returns bytes freed.
+size_t trimCompilerCaches();
 
 // A function constant's value as the pipeline supplies it (MTLFunctionConstantValues): INDEX is the module's
 // [[function_constant(n)]], BITS the value as the bits of its type -- a bool 0 or 1, an integer or a float its own bits
@@ -269,6 +290,21 @@ void setCompileBackground(bool on);
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
                                            uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint8_t rotation = 0,
                                            const YcbcrLowering* ycbcr = nullptr, bool cacheOnly = false);
+// (GPU-55 G3.7) Synthesize and compile the Adreno 620 pass-through VS + Metal-FP16-factor-reading HS pair
+// for a linked post-tessellation render program (MESA_SHADER_TESS_EVAL DS + vertex descriptor + TessConfig).
+bool compileTessPipelineStages(const CompiledStage& ds, const VertexDescriptor& vd, const TessConfig& config,
+                               Program::TessInfo* out, std::string* why);
+// (GPU-55 G3.8) Vertex-pulling specification for vertex buffer strides > 4095 (exceeding A620 12-bit VFD_FETCH_STRIDE).
+// Only attributes whose buffer layout requires pulling (pullMask bit loc set) are lowered to SSBO loads; remaining
+// attributes stay on hardware VFD. Strides <= 4095 never enter this path.
+struct VertexPullSpec {
+    uint32_t pullMask = 0;
+    VertexDescriptor vd{};
+};
+std::unique_ptr<CompiledStage> compileStageWithVertexPull(const void* bitcode, size_t size, const VertexPullSpec& pull,
+                                                          Program::VertexPullInfo* outInfo, std::string* why,
+                                                          const FunctionConstants& constants = {}, uint32_t iboBase = 0,
+                                                          uint8_t rotation = 0);
 // compileStage's choice for a stage that spilled with ir3's preamble (WITH) and was compiled again without it (WITHOUT):
 // the one that spills less, then the one with fewer registers; WITH on a tie. (CoreAnimation's fixed_frag_lph_cpf: 48
 // registers and 512 bytes of spills with the preamble, 21 and none without; its draws 6.6 ms each so, 2.6 without.)

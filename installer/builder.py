@@ -371,6 +371,69 @@ def _dsc_files(tree: Rootfs, base: str) -> dict[str, Any]:
     return {n: (c.hardlink_of or c).source for n, c in names.items() if n.startswith("dyld_shared_cache_arm64e")}
 
 
+def _should_pacstrip(prof: DeviceProfile) -> bool:
+    """Return True when arm64e binaries & DSC must be PAC-stripped (default; opt-out via [device].has_hw_pac)."""
+    return not prof.has_hw_pac
+
+
+def _copied_dsc(files: dict[str, Any], out_dir: Path, what: str, log: LogFn) -> Path:
+    """Copy stock arm64e dyld shared cache files to `out_dir` without pacstrip (hardware-PAC devices)."""
+    if (out_dir / "dyld_shared_cache_arm64e").is_file():
+        log(f"  reusing native {what} from {out_dir}")
+        return out_dir
+    if "dyld_shared_cache_arm64e" not in files:
+        raise InstallerError(f"The IPSW's SystemOS image does not contain the {what}.")
+    tmp = out_dir.with_name(out_dir.name + ".tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    log(f"  copying native {what} ({len(files)} files, hardware PAC)...")
+
+    def fetch(name: str) -> None:
+        with open(tmp / name, "wb") as f:
+            files[name].copy_to(f)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(fetch, files))
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    os.replace(tmp, out_dir)
+    return out_dir
+
+
+def _apply_pacstrip_stage(
+    tree: Rootfs,
+    cryptex: str,
+    work_dir: Path,
+    prof: DeviceProfile,
+    use_touchid: bool,
+    stage: Callable[[str, int, str], None],
+    log: LogFn,
+) -> Path | None:
+    """Rewrite DSC + arm64e programs with pacstrip, or skip cleanly on hardware-PAC devices (SYS-68)."""
+    if _should_pacstrip(prof):
+        stage("stage_rootfs", 40, "Copying and rewriting the dyld shared cache...")
+        dsc_cache_dir = _stripped_dsc(
+            _dsc_files(tree, cryptex), work_dir / "dsc-d421-stripped", "dyld shared cache", log
+        )
+        for name in _dsc_files(tree, cryptex):
+            node = tree.get(f"{cryptex}/{DSC_DIR}/{name}")
+            assert node is not None
+            (node.hardlink_of or node).source = HostFile(dsc_cache_dir / name)
+
+        stage("pacstrip", 50, "Rewriting the arm64e programs...")
+        _pacstrip_programs(tree, work_dir / "programs", log)
+        return dsc_cache_dir
+
+    stage("stage_rootfs", 40, "Keeping native arm64e dyld shared cache (hardware PAC)...")
+    log("  keeping native arm64e dyld shared cache ([device].has_hw_pac = true)")
+    stage("pacstrip", 50, "Skipping pacstrip (device has hardware PAC)...")
+    log("  skipping arm64e program pacstrip ([device].has_hw_pac = true)")
+    if use_touchid:
+        return _copied_dsc(_dsc_files(tree, cryptex), work_dir / "dsc-d421-native", "dyld shared cache", log)
+    return None
+
+
 def _prepare_touchid_files(
     touchid_sources: dict[str, Path],
     main_dsc_dir: Path,
@@ -378,6 +441,8 @@ def _prepare_touchid_files(
     work_dir: Path,
     repo_root: Path,
     log: LogFn,
+    *,
+    pacstrip: bool = True,
 ) -> tuple[Path, Path]:
     """Produce (libBKDM1.dylib, alt_launchd.plist) for Touch ID (FS-07: sweetdsc=6)."""
     out_dir = work_dir / "touchid-stage"
@@ -394,12 +459,15 @@ def _prepare_touchid_files(
         )
         return out_dylib, out_plist
 
-    # The whole iPhone14,6 24C69 IPSW: rewrite its cache, take libBKDM1 out of it, sign it, copy the mesa job
-    se_dsc = work_dir / "dsc-touchid-stripped"
+    # The whole iPhone14,6 24C69 IPSW: prepare its cache, take libBKDM1 out of it, sign it, copy the mesa job
+    se_dsc = work_dir / ("dsc-touchid-stripped" if pacstrip else "dsc-touchid-native")
     with native.Decoder() as decoder:
         if not (se_dsc / "dyld_shared_cache_arm64e").is_file():
             se_sys = Rootfs(read_volume(touchid_sources["sysos_dmg"], decoder))
-            _stripped_dsc(_dsc_files(se_sys, ""), se_dsc, "Touch ID IPSW's dyld shared cache", log)
+            if pacstrip:
+                _stripped_dsc(_dsc_files(se_sys, ""), se_dsc, "Touch ID IPSW's dyld shared cache", log)
+            else:
+                _copied_dsc(_dsc_files(se_sys, ""), se_dsc, "Touch ID IPSW's dyld shared cache", log)
         launchd = plistlib.loads(ApfsVolume(touchid_sources["os_dmg"], decoder=decoder).file("System/Library/xpc/launchd.plist").read())
     mesa_job = launchd.get("LaunchDaemons", {}).get("/System/Library/LaunchDaemons/com.apple.biometrickitd.mesa.plist")
     if not isinstance(mesa_job, dict):
@@ -1128,18 +1196,8 @@ def run_build(
         tree.graft("private/preboot/Cryptexes/OS", read_volume(ipsw_main["sysos_dmg"], decoder))
         tree.graft("private/preboot/Cryptexes/App", read_volume(ipsw_main["appos_dmg"], decoder))
 
-        stage("stage_rootfs", 40, "Copying and rewriting the dyld shared cache...")
         cryptex = "private/preboot/Cryptexes/OS"
-        dsc_cache_dir = _stripped_dsc(
-            _dsc_files(tree, cryptex), cfg.work_dir / "dsc-d421-stripped", "dyld shared cache", log
-        )
-        for name in _dsc_files(tree, cryptex):
-            node = tree.get(f"{cryptex}/{DSC_DIR}/{name}")
-            assert node is not None
-            (node.hardlink_of or node).source = HostFile(dsc_cache_dir / name)
-
-        stage("pacstrip", 50, "Rewriting the arm64e programs...")
-        _pacstrip_programs(tree, cfg.work_dir / "programs", log)
+        dsc_cache_dir = _apply_pacstrip_stage(tree, cryptex, cfg.work_dir, prof, use_touchid, stage, log)
 
         # The shared cache and what only the Cryptexes have, at their usual paths too
         tree.mkdir(DSC_DIR)
@@ -1169,9 +1227,16 @@ def run_build(
 
         # Optional Touch ID: relink libBKDM1.dylib + mesa launchd.plist into /private/var/local/dsc-alt/
         if use_touchid:
+            assert dsc_cache_dir is not None
             log("  preparing Touch ID support (libBKDM1.dylib + biometrickitd.mesa)...")
             bkdm1, alt_lp = _prepare_touchid_files(
-                touchid_sources, dsc_cache_dir, patched_lp, cfg.work_dir, cfg.repo_root, log
+                touchid_sources,
+                dsc_cache_dir,
+                patched_lp,
+                cfg.work_dir,
+                cfg.repo_root,
+                log,
+                pacstrip=_should_pacstrip(prof),
             )
             tree.mkdir("private/var/local/dsc-alt", 0o755)
             tree.put("private/var/local/dsc-alt/libBKDM1.dylib", bkdm1.read_bytes(), 0o755)
@@ -1301,6 +1366,7 @@ def run_build(
         "ios_build": prof.ios_build,
         "partition": cfg.partition_name,
         "apfs_size_gb": cfg.apfs_size_gb,
+        "has_hw_pac": prof.has_hw_pac,
         "touchid_enabled": use_touchid,
         "kexts": validated_kexts,
         "cmdline": cmdline,

@@ -4361,3 +4361,189 @@ TEST(gpu55_g26_bindless_texture_arrays) {
         }
     }
 }
+
+// (GPU-55 Stage 3a) AIR -> NIR -> ir3 verification for gather_compare, pull-model interpolation,
+// FS barycentric coordinates (perspective & noperspective), multiview amplification_id/count, and >4095 vertex pulling.
+TEST(gpu55_3a_gather_compare_pull_interp_bary_and_amp) {
+    if (!hasCompiler()) return;
+    static const char* hdr =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n"
+        "target triple = \"air64-apple-ios16.0.0\"\n";
+    std::string why;
+
+    // 1. gather_compare (air.gather_compare_depth_2d.f32 -> nir_texop_tg4 shadow)
+    {
+        std::string ll = std::string(hdr) +
+            "declare { <4 x float>, i8 } @air.gather_compare_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, float, i1, <2 x i32>, i32)\n"
+            "define <4 x float> @gpu55_3a_gather_cmp_fs(ptr addrspace(1) %tex, ptr addrspace(2) %samp, <2 x float> %uv) {\n"
+            "  %r = call { <4 x float>, i8 } @air.gather_compare_depth_2d.f32(ptr addrspace(1) %tex, ptr addrspace(2) %samp, i32 1, <2 x float> %uv, float 0.5, i1 false, <2 x i32> zeroinitializer, i32 0)\n"
+            "  %v = extractvalue { <4 x float>, i8 } %r, 0\n"
+            "  ret <4 x float> %v\n"
+            "}\n"
+            "!air.version = !{!0}\n"
+            "!air.language_version = !{!1}\n"
+            "!air.fragment = !{!2}\n"
+            "!0 = !{i32 2, i32 9, i32 0}\n"
+            "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+            "!2 = !{ptr @gpu55_3a_gather_cmp_fs, !3, !4}\n"
+            "!3 = !{!5}\n"
+            "!4 = !{!6, !7, !8}\n"
+            "!5 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+            "!6 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"depth2d<float, sample>\", !\"air.arg_name\", !\"tex\"}\n"
+            "!7 = !{i32 1, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_name\", !\"samp\"}\n"
+            "!8 = !{i32 2, !\"air.fragment_input\", !\"air.location_index\", i32 0, !\"air.arg_type_name\", !\"float2\", !\"air.arg_name\", !\"uv\"}\n";
+        auto bc = assembleTestIR("gpu55_3a_gather_cmp_fs", ll.c_str());
+        CHECK(!bc.empty());
+        why.clear();
+        auto st = compileStage(bc.data(), bc.size(), &why);
+        if (st == nullptr) std::printf("       gather_compare failed: %s\n", why.c_str());
+        CHECK(st != nullptr);
+        if (st != nullptr) {
+            CHECK(st->words.size() > 0);
+            CHECK(st->stage.k.numTextureSlots >= 1u);
+        }
+    }
+
+    // 2. Pull-model interpolation (center, centroid, sample, offset)
+    {
+        std::string ll = std::string(hdr) +
+            "declare <4 x float> @air.interpolate_at_center.v4f32(ptr, i1)\n"
+            "declare <4 x float> @air.interpolate_at_centroid.v4f32(ptr, i1)\n"
+            "declare <4 x float> @air.interpolate_at_sample.v4f32(ptr, i32, i1)\n"
+            "declare <4 x float> @air.interpolate_at_offset.v4f32(ptr, <2 x float>, i1)\n"
+            "define <4 x float> @gpu55_3a_pull_interp_fs(ptr %in0) {\n"
+            "  %a = call <4 x float> @air.interpolate_at_center.v4f32(ptr %in0, i1 false)\n"
+            "  %b = call <4 x float> @air.interpolate_at_centroid.v4f32(ptr %in0, i1 false)\n"
+            "  %c = call <4 x float> @air.interpolate_at_sample.v4f32(ptr %in0, i32 1, i1 false)\n"
+            "  %d = call <4 x float> @air.interpolate_at_offset.v4f32(ptr %in0, <2 x float> <float 0.25, float 0.75>, i1 false)\n"
+            "  %s0 = fadd <4 x float> %a, %b\n"
+            "  %s1 = fadd <4 x float> %c, %d\n"
+            "  %out = fadd <4 x float> %s0, %s1\n"
+            "  ret <4 x float> %out\n"
+            "}\n"
+            "!air.version = !{!0}\n"
+            "!air.language_version = !{!1}\n"
+            "!air.fragment = !{!2}\n"
+            "!0 = !{i32 2, i32 9, i32 0}\n"
+            "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+            "!2 = !{ptr @gpu55_3a_pull_interp_fs, !3, !4}\n"
+            "!3 = !{!5}\n"
+            "!4 = !{!6}\n"
+            "!5 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+            "!6 = !{i32 0, !\"air.fragment_input\", !\"air.pull_mode\", !\"air.arg_type_name\", !\"interpolant<float4>\", !\"air.arg_name\", !\"in0\"}\n";
+        auto bc = assembleTestIR("gpu55_3a_pull_interp_fs", ll.c_str());
+        CHECK(!bc.empty());
+        why.clear();
+        auto st = compileStage(bc.data(), bc.size(), &why);
+        if (st == nullptr) std::printf("       pull_interp failed: %s\n", why.c_str());
+        CHECK(st != nullptr);
+        if (st != nullptr) {
+            CHECK(st->words.size() > 0);
+            CHECK(st->stage.ijRegid[0] != a6xx::kRegidNone || st->stage.ijRegid[1] != a6xx::kRegidNone);
+        }
+    }
+
+    // 3. FS barycentric coordinates (perspective & no_perspective)
+    for (int persp = 0; persp < 2; persp++) {
+        std::string ll = std::string(hdr) +
+            "define <4 x float> @gpu55_3a_bary_fs(<3 x float> %bary) {\n"
+            "  %x = extractelement <3 x float> %bary, i32 0\n"
+            "  %y = extractelement <3 x float> %bary, i32 1\n"
+            "  %z = extractelement <3 x float> %bary, i32 2\n"
+            "  %v0 = insertelement <4 x float> undef, float %x, i32 0\n"
+            "  %v1 = insertelement <4 x float> %v0, float %y, i32 1\n"
+            "  %v2 = insertelement <4 x float> %v1, float %z, i32 2\n"
+            "  %v3 = insertelement <4 x float> %v2, float 1.0, i32 3\n"
+            "  ret <4 x float> %v3\n"
+            "}\n"
+            "!air.version = !{!0}\n"
+            "!air.language_version = !{!1}\n"
+            "!air.fragment = !{!2}\n"
+            "!0 = !{i32 2, i32 9, i32 0}\n"
+            "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+            "!2 = !{ptr @gpu55_3a_bary_fs, !3, !4}\n"
+            "!3 = !{!5}\n"
+            "!4 = !{!6}\n"
+            "!5 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+            "!6 = !{i32 0, !\"air.barycentric_coord\", !\"air.center\", !\"" +
+            (persp ? std::string("air.perspective") : std::string("air.no_perspective")) +
+            "\", !\"air.arg_type_name\", !\"float3\", !\"air.arg_name\", !\"bary\"}\n";
+        auto bc = assembleTestIR(persp ? "gpu55_3a_bary_persp_fs" : "gpu55_3a_bary_nopersp_fs", ll.c_str());
+        CHECK(!bc.empty());
+        why.clear();
+        auto st = compileStage(bc.data(), bc.size(), &why);
+        if (st == nullptr) std::printf("       bary_fs(%d) failed: %s\n", persp, why.c_str());
+        CHECK(st != nullptr);
+        if (st != nullptr) {
+            CHECK(st->words.size() > 0);
+            const uint32_t ij = persp ? st->stage.ijRegid[0] : st->stage.ijRegid[4];  // IJ_PERSP_PIXEL=0, IJ_LINEAR_PIXEL=4
+            CHECK(ij != a6xx::kRegidNone);
+        }
+    }
+
+    // 4. Multiview vertex amplification (air.amplification_id + air.amplification_count)
+    {
+        std::string ll = std::string(hdr) +
+            "define <4 x float> @gpu55_3a_amp_vs(i32 %vid, i16 %amp_id, i16 %amp_cnt) {\n"
+            "  %a = zext i16 %amp_id to i32\n"
+            "  %c = zext i16 %amp_cnt to i32\n"
+            "  %sum = add i32 %vid, %a\n"
+            "  %tot = add i32 %sum, %c\n"
+            "  %f = sitofp i32 %tot to float\n"
+            "  %v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %f, i32 0\n"
+            "  ret <4 x float> %v0\n"
+            "}\n"
+            "!air.version = !{!0}\n"
+            "!air.language_version = !{!1}\n"
+            "!air.vertex = !{!2}\n"
+            "!0 = !{i32 2, i32 9, i32 0}\n"
+            "!1 = !{!\"Metal\", i32 3, i32 1, i32 0}\n"
+            "!2 = !{ptr @gpu55_3a_amp_vs, !3, !4}\n"
+            "!3 = !{!5}\n"
+            "!4 = !{!6, !7, !8}\n"
+            "!5 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\"}\n"
+            "!6 = !{i32 0, !\"air.vertex_id\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"vid\"}\n"
+            "!7 = !{i32 1, !\"air.amplification_id\", !\"air.arg_type_name\", !\"ushort\", !\"air.arg_name\", !\"amp_id\"}\n"
+            "!8 = !{i32 2, !\"air.amplification_count\", !\"air.arg_type_name\", !\"ushort\", !\"air.arg_name\", !\"amp_cnt\"}\n";
+        auto bc = assembleTestIR("gpu55_3a_amp_vs", ll.c_str());
+        CHECK(!bc.empty());
+        why.clear();
+        auto st = compileStage(bc.data(), bc.size(), &why);
+        if (st == nullptr) std::printf("       amp_vs failed: %s\n", why.c_str());
+        CHECK(st != nullptr);
+        if (st != nullptr) {
+            CHECK(st->words.size() > 0);
+            CHECK(st->stage.k.threadgroupBasesUbo != 0u);
+        }
+    }
+
+    // 5. SSBO vertex pulling (>4095 stride) vs standard VFD path
+    {
+        auto vsBc = bitcodeOf("tri_attr_vs");
+        CHECK(!vsBc.empty());
+        if (!vsBc.empty()) {
+            why.clear();
+            auto normalVs = compileStage(vsBc.data(), vsBc.size(), &why);
+            CHECK(normalVs != nullptr);
+            VertexPullSpec spec{};
+            spec.pullMask = 3u;  // pull both [[attribute(0)]] and [[attribute(1)]]
+            spec.vd.attributes[0] = VertexAttribute{VertexFormat::kFloat2, 0, 0};
+            spec.vd.attributes[1] = VertexAttribute{VertexFormat::kFloat4, 8, 0};
+            spec.vd.layouts[0] = VertexLayout{4112, VertexStep::kPerVertex, 1};
+            Program::VertexPullInfo pullInfo{};
+            why.clear();
+            auto pulledVs = compileStageWithVertexPull(vsBc.data(), vsBc.size(), spec, &pullInfo, &why);
+            if (pulledVs == nullptr) std::printf("       compileStageWithVertexPull failed: %s\n", why.c_str());
+            CHECK(pulledVs != nullptr);
+            if (pulledVs != nullptr && normalVs != nullptr) {
+                CHECK_EQ(pullInfo.pullMask, 3u);
+                CHECK_EQ(pullInfo.numPulledBuffers, 1u);
+                CHECK_EQ(pullInfo.bufIndex[0], 0u);
+                CHECK(pullInfo.metaUbo != 0u);
+                CHECK_EQ(pulledVs->stage.numAttributes, 0u);
+                CHECK(pulledVs->stage.k.numSsbos >= 1u);
+                CHECK(normalVs->stage.numAttributes >= 2u);
+            }
+        }
+    }
+}

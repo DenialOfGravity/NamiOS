@@ -15,7 +15,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef KERNEL
+#include "nami_profile.h"
+#else
 #include "../core/nami_profile.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {

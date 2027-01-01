@@ -220,7 +220,7 @@ static int
 sysctl_bt_kernel SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int v = sweet_btbridge_kernel_on() ? 1 : 0;
+	int v = nami_bt_kernel_mode() ? 1 : 0;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
 SYSCTL_PROC(_nami_net, OID_AUTO, bt_kernel, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bt_kernel, "I",
@@ -1291,14 +1291,14 @@ static void
 bt_local_cc(uint16_t op, uint8_t status)
 {
 	uint8_t e[7] = { H4_EVT, EV_CMD_COMPLETE, 4, 1, (uint8_t)op, (uint8_t)(op >> 8), status };
-	sweet_btbridge_to_host(e, sizeof(e));
+	nami_bt_to_host(e, sizeof(e));
 }
 
 static void
 bt_local_cs(uint16_t op, uint8_t status)
 {
 	uint8_t e[7] = { H4_EVT, EV_CMD_STATUS, 4, status, 1, (uint8_t)op, (uint8_t)(op >> 8) };
-	sweet_btbridge_to_host(e, sizeof(e));
+	nami_bt_to_host(e, sizeof(e));
 }
 
 static bool
@@ -1376,7 +1376,7 @@ bt_fake_cc(uint16_t op, bool has_sub, uint8_t sub)
 {
 	if (bt_compat_mode) {
 		uint8_t e[NAMI_BT_VSC_EVT_MAX];
-		sweet_btbridge_to_host(e, nami_bt_vsc_success(e, op, 1, has_sub ? sub : 0));
+		nami_bt_to_host(e, nami_bt_vsc_success(e, op, 1, has_sub ? sub : 0));
 	} else {
 		bt_local_cc(op, 0x00);
 	}
@@ -1609,7 +1609,7 @@ bt_sco_handle_rx_msbc(const uint8_t *data, unsigned len)
 				bt.sco_rx_bad_crc++;
 				lck_mtx_unlock(&bt_mtx);
 			}
-			sweet_btbridge_to_host(host_pkt, sizeof(host_pkt));
+			nami_bt_to_host(host_pkt, sizeof(host_pkt));
 			sent_rx = true;
 		}
 	} else {
@@ -1626,7 +1626,7 @@ bt_sco_handle_rx_msbc(const uint8_t *data, unsigned len)
 		host_pkt[2] = (uint8_t)(eh >> 8);
 		host_pkt[3] = (uint8_t)(MSBC_SAMPLES * 2u);
 		memset(host_pkt + 4, 0, MSBC_SAMPLES * 2u);
-		sweet_btbridge_to_host(host_pkt, sizeof(host_pkt));
+		nami_bt_to_host(host_pkt, sizeof(host_pkt));
 	}
 
 	/* 2. RX-clocked TX: pop 240B PCM -> encode 60B H2+mSBC -> send exact 63B H4_SCO to WCN3998 */
@@ -1662,7 +1662,7 @@ bt_sco_handle_rx_cvsd(const uint8_t *data, unsigned len)
 	uint8_t host_pkt[1 + H4_MAX];
 	host_pkt[0] = H4_SCO;
 	memcpy(host_pkt + 1, data, len);
-	sweet_btbridge_to_host(host_pkt, len + 1u);
+	nami_bt_to_host(host_pkt, len + 1u);
 
 	/* 2. RX-clocked TX: pop plen bytes of 8 kHz Linear PCM -> send to WCN3998 */
 	unsigned chunk = (plen >= 2u && plen <= 240u) ? (plen & ~1u) : 120u;
@@ -1838,7 +1838,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			 * and a short status=0x00 reply hits AssertFail bcm_vsc.c:1019.
 			 */
 			uint8_t e[NAMI_BT_VSC_EVT_MAX];
-			sweet_btbridge_to_host(e, nami_bt_vsc_success(e, op, 1, 0));
+			nami_bt_to_host(e, nami_bt_vsc_success(e, op, 1, 0));
 			bt.fake_cnt++;
 			return;
 		}
@@ -2077,7 +2077,7 @@ bt_handle_ctrl_pkt(uint8_t type, const uint8_t *data, uint16_t len)
 				BT_SAY("TRACE FIX op=%#04x st=%#02x -> 0\n", op, st);
 			}
 			bt.fixed_cnt++;
-			sweet_btbridge_to_host(e, n);
+			nami_bt_to_host(e, n);
 			return;
 		}
 	}
@@ -2103,7 +2103,7 @@ bt_handle_ctrl_pkt(uint8_t type, const uint8_t *data, uint16_t len)
 			b[1 + 6 + 1] &= (uint8_t)~(0x10u | 0x20u);
 		}
 	}
-	sweet_btbridge_to_host(b, (unsigned)(len + 1u));
+	nami_bt_to_host(b, (unsigned)(len + 1u));
 }
 
 static void
@@ -2114,7 +2114,7 @@ bt_tx_thread(__unused void *param, __unused wait_result_t wr)
 	uint32_t seen_gen = 0;
 	for (;;) {
 		unsigned n = 0;
-		if (sweet_btbridge_from_host(buf, sizeof(buf), &n) != 0) {
+		if (nami_bt_from_host(buf, sizeof(buf), &n) != 0) {
 			break;
 		}
 		lck_mtx_lock(&bt_mtx);
@@ -2329,7 +2329,7 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 			wakeup(&bt.rec_chan);
 			lck_mtx_unlock(&bt_mtx);
 			BT_SAY("recovery #%u ok: notifying bluetoothd (EV_HW_ERROR)\n", bt.recover_cnt);
-			sweet_btbridge_to_host(hw_err, sizeof(hw_err));
+			nami_bt_to_host(hw_err, sizeof(hw_err));
 		} else {
 			bt_uart_close_locked_tx();
 			lck_mtx_lock(&bt_mtx);
@@ -2368,7 +2368,7 @@ sweet_bt_start(void)
 static void
 sweet_bt_autostart(void)
 {
-	if (sweet_btbridge_kernel_on()) {
+	if (nami_bt_kernel_mode()) {
 		sweet_bt_start();
 	}
 }

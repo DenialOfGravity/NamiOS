@@ -51,8 +51,7 @@
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
-extern int sweet_vfs_mkdir(const char *path, int mode);
-extern int sweet_vfs_rename(const char *from, const char *to);
+#include "nami_runtime.h"
 
 #define QSAY(fmt, ...)  printf("SWEET QSEE: " fmt "\n", ##__VA_ARGS__)
 
@@ -1404,7 +1403,7 @@ sweet_qsee_write_file(const char *dir, const char *tmp, const char *path, const 
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	int resid = 0;
-	(void)sweet_vfs_mkdir(dir, 0755);
+	(void)nami_vfs_op(NAMI_VFS_OP_MKDIR, dir, NULL, 0755);
 	int err = vnode_open(tmp, O_CREAT | O_TRUNC | O_NOFOLLOW | FWRITE, 0600, 0, &vp, ctx);
 	if (err) {
 		return err;
@@ -1427,7 +1426,7 @@ sweet_qsee_write_file(const char *dir, const char *tmp, const char *path, const 
 		err = VNOP_FSYNC(vp, MNT_WAIT, ctx);
 	}
 	(void)vnode_close(vp, FWRITE, ctx);
-	return err ? err : sweet_vfs_rename(tmp, path);
+	return err ? err : nami_vfs_op(NAMI_VFS_OP_RENAME, tmp, path, 0);
 }
 
 /*
@@ -1554,8 +1553,6 @@ sysctl_sweet_gk_provision SYSCTL_HANDLER_ARGS
 	}
 	return value == 1 ? sweet_qsee_gk_provision() : EINVAL;
 }
-SYSCTL_PROC(_nami_sec, OID_AUTO, gk_provision, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_gk_provision, "I", "SYS-05: 1 = create the Touch ID enrol credential (GK uid 0x7e000001) once");
 
 static int
 qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
@@ -1649,8 +1646,8 @@ qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
 
 #include "nami_startup.h"
 
-static const struct nami_qsee_fs_ops sweet_qsee_fs_ops = {
-	NAMI_OPS_INIT(NAMI_QSEE_FS_OPS_ABI_VERSION, struct nami_qsee_fs_ops),
+static const struct nami_tee_fs_ops sweet_qsee_fs_ops = {
+	NAMI_OPS_INIT(NAMI_TEE_FS_OPS_ABI_VERSION, struct nami_tee_fs_ops),
 	.read_file  = sweet_qsee_read_file,
 	.write_file = sweet_qsee_write_file,
 };
@@ -1667,8 +1664,10 @@ static const struct nami_ta_ops qsee_ta_ops = {
 static void
 sweet_qsee_startup(void)
 {
-	(void)nami_qsee_fs_register(&sweet_qsee_fs_ops);
+	(void)nami_tee_fs_register(&sweet_qsee_fs_ops);
 	(void)nami_ta_register(&qsee_ta_ops);
+	(void)nami_kpi_sysctl_add_proc("sec", "gk_provision", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_gk_provision, "SYS-05: 1 = create the Touch ID enrol credential (GK uid 0x7e000001) once");
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "qsee_fs_hooks", sweet_qsee_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

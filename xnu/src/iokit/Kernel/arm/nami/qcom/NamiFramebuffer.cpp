@@ -58,15 +58,7 @@ mdp_iommu_dom(void)
 	return nami_iommu_find(NAMI_IOMMU_DOMAIN_DISPLAY);
 }
 
-extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
-extern "C" void sweet_bootfish_stop(void);  /* bsd/dev/sweet_bootfish.c */
-extern "C" {
-void sweet_wake_stage(int stage);       /* PWR-20: osfmk/arm64/sweet_power.c */
-void sweet_pm_notify_display_changed(bool off);
-/* 1310 (bsd/dev/sweet_wakeprof.c): kern.sweet_wake_opt 0x4 = the vsync timer stops after kern.sweet_vsync_idle_ms idle */
-extern uint32_t sweet_wake_opt, sweet_vsync_idle_ms;
-extern uint32_t sweet_vsync_idle_pauses, sweet_vsync_idle_resumes, sweet_vsync_idle_held;
-}
+#include "nami_runtime.h"
 
 /* display registers, here (the GPU driver draws the frames: nami_gpu_scanout_ops) */
 extern "C" {
@@ -78,7 +70,7 @@ void sweet_m2scaler_hw_lock(void);
 void sweet_m2scaler_hw_unlock(void);
 struct processor;                               /* 0946: the present thread on a big core (osfmk/kern/sched_prim.h) */
 struct processor *cpu_to_processor(int cpu);
-extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+/* display_fit_* via nami_runtime.h */
 }
 #include "nami_kpi.h"
 #include "nami_gpu.h"
@@ -639,7 +631,7 @@ static void sweet_pt_poll(uint64_t now);
 static void sweet_pt_flip(uint32_t id, uint64_t now);
 static void sweet_pt_latch(uint32_t id, uint64_t now, uint64_t per);
 static void sweet_pt_line(void);
-extern "C" uint32_t sweet_pace_trace;
+/* pace_trace via nami_runtime.h */
 static void sweet_pt_tick(uint64_t now, bool on);       /* 1114 */
 static void sweet_pt_wait(IOReturn ret);
 static void sweet_virq_tick(uint64_t now, uint64_t period, bool panelOn);  /* DSP-08 */
@@ -928,20 +920,20 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 static inline uint32_t
 dsi_rd(volatile uint8_t *b, uint32_t o)
 {
-	sweet_mmio_enter("dsi_rd", sweet_fb_board_pa(NAMI_PA_DSI0) + o);
+	nami_mmio_enter("dsi_rd", sweet_fb_board_pa(NAMI_PA_DSI0) + o);
 	uint32_t v = *(volatile uint32_t *)(b + o);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
 static inline void
 dsi_wr(volatile uint8_t *b, uint32_t o, uint32_t v)
 {
-	sweet_mmio_enter("dsi_wr", sweet_fb_board_pa(NAMI_PA_DSI0) + o);
+	nami_mmio_enter("dsi_wr", sweet_fb_board_pa(NAMI_PA_DSI0) + o);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	*(volatile uint32_t *)(b + o) = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 bool
@@ -1110,7 +1102,7 @@ extern "C" {
  */
 extern "C" {
 uint32_t sweet_wakefix = 2;
-void sweet_hid_key(int key, int down);  /* hid/SweetHID.cpp */
+/* nami_hid_key via nami_runtime.h */
 }
 static struct {
 	IOLock        *lock;
@@ -1218,9 +1210,9 @@ sweet_wk_check(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	sweet_wk_lock_exit();
 	IOLog("SWEET FB: wakefix (1264): panel on (p disp on) with iOS's display off for %u ms (pid %d's RequestPowerChange 0):"
 	    " power key so iOS wakes and draws (%u presses)\n", ios_ms, ios_pid, presses);
-	sweet_hid_key(0, 1);
+	nami_hid_key(0, 1);
 	IOSleep(60);
-	sweet_hid_key(0, 0);
+	nami_hid_key(0, 0);
 }
 
 /* 1264: p disp on */
@@ -1282,7 +1274,7 @@ AppleCLCD::sleepBlankSend(bool off)
 		fSlpBlanked = true;
 		fSlpHave = true;
 		IOLockWakeup(fBlLock, &fSlpBlanked, false);
-		if (sweet_fb_sleep_blank & 2u) {
+		if (nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 2u) {
 			/* DSP-17: wait for sweet_scan_leave() to latch restore-dma0 before pausing autorefresh */
 			uint64_t dl;
 			clock_interval_to_deadline(80, kMillisecondScale, &dl);
@@ -1294,7 +1286,7 @@ AppleCLCD::sleepBlankSend(bool off)
 		}
 		bool stillOff = fSlpWant;
 		IOLockUnlock(fBlLock);
-		if (stillOff && (sweet_fb_sleep_blank & 2u)) {
+		if (stillOff && (nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 2u)) {
 			if (fHasQcomDpu) {
 				uint32_t ar = sweet_mdp_rd(SWEET_INTF1 + INTF_TEAR_AUTOREFRESH);
 				if (ar & (1u << 31)) {
@@ -1360,7 +1352,7 @@ AppleCLCD::sleepBlankSend(bool off)
 		}
 		ok = (fPanel->unblank != NULL) ?
 		    fPanel->unblank(&fDsiHost, fHz, NAMI_PANEL_UNBLANK_DISPLAY_ON) : false;
-		sweet_wake_stage(3);            /* PWR-20 */
+		(void)nami_pm_event(NAMI_PM_WAKE_STAGE, 3);            /* PWR-20 */
 		if (did_slpin) {
 			te2Update(fHz);         /* DSP-22: vendor registers do not outlive Sleep In */
 		}
@@ -1386,7 +1378,7 @@ AppleCLCD::sleepBlank(bool off, bool waitFrame)
 	if (fBlLock == NULL) {
 		return;
 	}
-	bool want = off && (sweet_fb_sleep_blank & 1);
+	bool want = off && (nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 1);
 	IOLockLock(fBlLock);
 	if (want) {
 		fWakeWaitFrame = false;
@@ -1417,7 +1409,7 @@ AppleCLCD::sleepBlank(bool off, bool waitFrame)
 void
 AppleCLCD::sleepBlankWaitOff(void)
 {
-	if (fBlLock == NULL || !(sweet_fb_sleep_blank & 1)) {
+	if (fBlLock == NULL || !(nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 1)) {
 		return;
 	}
 	IOLockLock(fBlLock);
@@ -1556,7 +1548,12 @@ AppleCLCD::blStart(void)
 		fBlLock = NULL;
 		return false;
 	}
-	PE_parse_boot_argn("sweetfbslp", &sweet_fb_sleep_blank, sizeof(sweet_fb_sleep_blank));        /* 1186 */
+	{
+		uint32_t fbslp = nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK);
+		if (PE_parse_boot_argn("sweetfbslp", &fbslp, sizeof(fbslp))) {
+			(void)nami_rt_param_set(NAMI_RT_FB_SLEEP_BLANK, fbslp);        /* 1186 */
+		}
+	}
 	IOLog("SWEET BL: DSI0 ctrl %#x status %#x trig %#x: brightness via panel '%s' (%u..%u)\n",
 	    dsi_rd(fDsi, DSI_CTRL), dsi_rd(fDsi, DSI_STATUS0), dsi_rd(fDsi, DSI_TRIG_CTRL),
 	    fPanel->name ? fPanel->name : "unknown", fBlCaps.min_level, fBlCaps.max_level);
@@ -1576,7 +1573,7 @@ AppleCLCD::setProperties(OSObject *properties)
 	}
 	uint64_t v = n->unsigned64BitValue();
 	setProperty("IOMFBBrightnessLevel", v, 32);
-	if ((sweet_bl_fix & 1) && fBlSvc) {
+	if ((nami_rt_param_get(NAMI_RT_BL_FIX) & 1) && fBlSvc) {
 		/* 1099: CoreBrightness's brightness factor (0..1.0), not nits: the panel follows AppleARMBacklight */
 		static uint64_t last = ~0ULL;
 		if (v != last) {
@@ -1775,7 +1772,7 @@ static AppleARMBacklight *sweet_bl_service;    /* 1101: for the kern.sweet_bl_fi
 void
 AppleARMBacklight::publishTrueTone(void)
 {
-	if (!(sweet_bl_fix & 32)) {
+	if (!(nami_rt_param_get(NAMI_RT_BL_FIX) & 32)) {
 		if (getProperty("default-whitepoint-type") != NULL) {
 			removeProperty("default-whitepoint-type");
 		}
@@ -1816,7 +1813,7 @@ AppleARMBacklight::publishTrueTone(void)
 		"aab-constraint-l0b", "aab-constraint-l2", "aab-constraint-lmax",
 		"aab-cap-e", "aab-cap-l",
 	};
-	if (!(sweet_bl_fix & 64) || fFB == NULL || !fFB->fBlCaps.aab.valid) {
+	if (!(nami_rt_param_get(NAMI_RT_BL_FIX) & 64) || fFB == NULL || !fFB->fBlCaps.aab.valid) {
 		for (unsigned i = 0; i < sizeof(aabKeys) / sizeof(aabKeys[0]); i++) {
 			if (getProperty(aabKeys[i]) != NULL) {
 				removeProperty(aabKeys[i]);
@@ -1858,7 +1855,7 @@ void
 AppleARMBacklight::publishCalibration(void)
 {
 	publishTrueTone();
-	if (!(sweet_bl_fix & 8)) {
+	if (!(nami_rt_param_get(NAMI_RT_BL_FIX) & 8)) {
 		if (getProperty("backlight-calibration-parameters") != NULL) {
 			removeProperty("backlight-calibration-parameters");
 			IOLog("SWEET BL: 1101 backlight-calibration-parameters removed (kern.sweet_bl_fix & 8 off)\n");
@@ -1913,7 +1910,7 @@ sweet_bl_fix_changed(void)
 	if (sweet_bl_service != NULL) {
 		sweet_bl_service->publishCalibration();
 	}
-	sweet_hid_als_fix_changed();
+	(void)nami_hid_sensor_ctl(NAMI_HID_SENSOR_ALS_CHANGED, NULL, 0, NULL, 0);
 }
 
 /* brightness-nits (16.16) -> panel level, scaled to active panel caps / ADT max-nit-value */
@@ -2096,7 +2093,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
 	OSNumber *b = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
 	sweet_blt_props("AppleARMBacklight", properties);       /* 1099 */
 	if (b == NULL) {
-		OSNumber *bn = (d && sweet_bl_nits) ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
+		OSNumber *bn = (d && nami_rt_param_get(NAMI_RT_BL_NITS)) ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
 		if (bn != NULL) {
 			uint64_t nits_q16 = sweet_edr_applied_nits(bn->unsigned64BitValue());     /* GPU-23: the EDR hold */
 			uint32_t level = sweet_bl_level_for_nits(nits_q16);
@@ -2208,7 +2205,7 @@ sweet_dpu_set_power(void *ctx, bool on)
 	if (fb == NULL) {
 		return ENODEV;
 	}
-	sweet_display_off = on ? 0 : 1;
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_OFF, on ? 0u : 1u);
 	__asm__ volatile ("dsb ishst" ::: "memory");
 	fb->sleepBlank(!on, false);
 	return 0;
@@ -2243,7 +2240,7 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 	out->logical_height = fb->fLogicalH;
 	out->max_refresh_hz = fb->fHz;
 	out->supported_mods = NAMI_DISP_MOD_LINEAR | NAMI_DISP_MOD_QCOM_UBWC;
-	out->enabled_mods   = NAMI_DISP_MOD_LINEAR | (sweet_ubwc_disp ? NAMI_DISP_MOD_QCOM_UBWC : 0u);
+	out->enabled_mods   = NAMI_DISP_MOD_LINEAR | (nami_rt_param_get(NAMI_RT_UBWC_DISP) ? NAMI_DISP_MOD_QCOM_UBWC : 0u);
 	/* Qualcomm SM7250 MDP bypass SMMU bank requires scanout buffers below 4 GiB + splash carve-out slot 0. */
 	out->scanout_max_pa   = (1ULL << 32);
 	out->scanout_slot_len = (nami_surface_scan_mod_boot() != 0) ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
@@ -2558,8 +2555,16 @@ AppleCLCD::start(IOService *provider)
 		sweet_blt_lock = IOSimpleLockAlloc();   /* 1099 */
 	}
 	PE_parse_boot_argn("sweetbltrace", &sweet_bl_trace, sizeof(sweet_bl_trace));
-	PE_parse_boot_argn("sweetblfix", &sweet_bl_fix, sizeof(sweet_bl_fix));
-	PE_parse_boot_argn("sweetblnits", &sweet_bl_nits, sizeof(sweet_bl_nits));
+	{
+		uint32_t blf = nami_rt_param_get(NAMI_RT_BL_FIX);
+		if (PE_parse_boot_argn("sweetblfix", &blf, sizeof(blf))) {
+			(void)nami_rt_param_set(NAMI_RT_BL_FIX, blf);
+		}
+		uint32_t bln = nami_rt_param_get(NAMI_RT_BL_NITS);
+		if (PE_parse_boot_argn("sweetblnits", &bln, sizeof(bln))) {
+			(void)nami_rt_param_set(NAMI_RT_BL_NITS, bln);
+		}
+	}
 	PE_parse_boot_argn("sweetblmin", &sweet_bl_min, sizeof(sweet_bl_min));
 	/* SYS-26: select the matching pluggable panel driver. */
 	fDsiHost.ctx = this;
@@ -2610,7 +2615,7 @@ AppleCLCD::start(IOService *provider)
 			sweet_bl_service = bl;  /* 1101 */
 			bl->retain();
 			bl->setProperty("backlight-control", true);
-			if (sweet_bl_nits) {
+			if (nami_rt_param_get(NAMI_RT_BL_NITS)) {
 				bl->setProperty("new-backlight-architecture", true);
 				if (fBlCaps.marketing_table != NULL && fBlCaps.marketing_table_len > 0) {
 					OSData *mktd = OSData::withBytes(fBlCaps.marketing_table,
@@ -2624,11 +2629,11 @@ AppleCLCD::start(IOService *provider)
 			bl->publish(fBlCaps.max_level / 2u);
 			bl->registerService();
 			fBlSvc = true;
-			if (sweet_bl_fix & 2) {
+			if (nami_rt_param_get(NAMI_RT_BL_FIX) & 2) {
 				setProperty("IOMFBBrightnessLevel", 1ULL << 16, 32);   /* 1099: a lit display's factor */
 			}
 			IOLog("SWEET BL: AppleARMBacklight published (sweetbl=1); 1099 kern.sweet_bl_fix %#x kern.sweet_bl_trace %#x\n",
-			    sweet_bl_fix, sweet_bl_trace);
+			    nami_rt_param_get(NAMI_RT_BL_FIX), sweet_bl_trace);
 		}
 		OSSafeReleaseNULL(bl);
 	}
@@ -2767,7 +2772,7 @@ AppleCLCD::vidleResumeAction(OSObject *target, void *arg0 __unused, void *arg1 _
 	fb->fVidleKickAbs = mach_absolute_time();
 	IOLockUnlock(fb->fLock);
 	if (idle) {
-		sweet_vsync_idle_resumes++;
+		(void)nami_rt_param_add(NAMI_RT_VSYNC_IDLE_RESUMES, 1);
 		fb->fNextVsync = 0;
 		fb->fVsync->setTimeoutUS(fb->fHz == 90 ? 11111 : SWEET_FB_VSYNC_US);
 	}
@@ -2787,9 +2792,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
 	AppleCLCD *fb = (AppleCLCD *)owner;
 	uint64_t now = mach_absolute_time();
-	sweet_stall_beat(SWEET_STALL_FB, "fb:lock");     /* 1311 */
+	nami_stall_beat(SWEET_STALL_FB, "fb:lock");     /* 1311 */
 	IOLockLock(fb->fLock);
-	if (fb->fPowerOff && (sweet_pm_idle_flags & 1)) {
+	if (fb->fPowerOff && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 1)) {
 		uint32_t step = fb->fFadeStep;
 		if (step <= 6) {
 			fb->fFadeStep = step + 1;
@@ -2798,7 +2803,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			sender->setTimeoutUS(fb->fHz == 90 ? 11111 : SWEET_FB_VSYNC_US);
 		} else {
 			fb->fVsyncPaused = true;
-			sweet_stall_idle(SWEET_STALL_FB, "fb:paused (display off)");   /* 1311 */
+			nami_stall_idle(SWEET_STALL_FB, "fb:paused (display off)");   /* 1311 */
 		}
 		IOLockUnlock(fb->fLock);
 		if (step <= 6) {
@@ -2811,22 +2816,22 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		}
 		return;
 	}
-	if (__improbable(sweet_wake_opt & 4) && !fb->fPowerOff) {
+	if (__improbable(nami_rt_param_get(NAMI_RT_WAKE_OPT) & 4) && !fb->fPowerOff) {
 		/*
 		 * 1310: no swap for kern.sweet_vsync_idle_ms, no client with vsync notifications on (CA turns them on while it
 		 * animates and, with CA_FORCE_TIMER, starts a frame only on one), nothing waiting to be shown: no re-arm.
 		 * swap(), notifications on, a display change and the fDirty setters outside a tick restart it (vidleKick).
 		 */
 		uint64_t idle_abs, last = fb->fStLastSwap > fb->fVidleKickAbs ? fb->fStLastSwap : fb->fVidleKickAbs;
-		nanoseconds_to_absolutetime((uint64_t)sweet_vsync_idle_ms * NSEC_PER_MSEC, &idle_abs);
+		nanoseconds_to_absolutetime((uint64_t)nami_rt_param_get(NAMI_RT_VSYNC_IDLE_MS) * NSEC_PER_MSEC, &idle_abs);
 		if (last != 0 && now - last >= idle_abs && !fb->fDirty && !fb->fPresentReq && fb->fQn == 0 &&
 		    !fb->fPaceOwed && !fbgpu_busy()) {
 			if (fb->vsyncOn()) {
-				sweet_vsync_idle_held++;
+				(void)nami_rt_param_add(NAMI_RT_VSYNC_IDLE_HELD, 1);
 			} else {
 				fb->fVsyncIdle = true;
-				sweet_stall_idle(SWEET_STALL_FB, "fb:vsync idle");     /* 1311 */
-				sweet_vsync_idle_pauses++;
+				nami_stall_idle(SWEET_STALL_FB, "fb:vsync idle");     /* 1311 */
+				(void)nami_rt_param_add(NAMI_RT_VSYNC_IDLE_PAUSES, 1);
 				IOLockUnlock(fb->fLock);
 				return;
 			}
@@ -3024,7 +3029,7 @@ AppleCLCD::sendVsync(uint64_t count, uint64_t now)
 	fPaceSwapped = false;
 	fPaceLastAbs = now;     /* 0983 */
 	sweet_tt_tick(now);     /* 1107: vsync -> submit / SwapEnd */
-	if (__improbable(sweet_pace_trace & 4)) {
+	if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4)) {
 		sweet_pt_tick(now, vsyncOn());  /* 1114: what CA did with the previous tick; is the newest swap still pending */
 	}
 	sweet_swaptrace('V', (uint32_t)count);  /* 0987 */
@@ -5033,10 +5038,10 @@ sweet_mdp_rd(uint32_t off)
 	if (r == NULL) {
 		return 0;
 	}
-	sweet_mmio_enter("mdp_rd", sweet_mdp_window_pa + off);  /* 1311 */
+	nami_mmio_enter("mdp_rd", sweet_mdp_window_pa + off);  /* 1311 */
 	uint32_t v = *r;
 	__asm__ volatile ("dmb oshld" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
@@ -5050,11 +5055,11 @@ sweet_mdp_wr(uint32_t off, uint32_t v)
 	if (r == NULL) {
 		return;
 	}
-	sweet_mmio_enter("mdp_wr", sweet_mdp_window_pa + off);
+	nami_mmio_enter("mdp_wr", sweet_mdp_window_pa + off);
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*r = v;
 	__asm__ volatile ("dsb osh" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 /* Page-flip state shared with the GPU driver's flips, under sweet_flip_lock. */
@@ -9244,7 +9249,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 		sweet_scan.stFrames++;
 		SWEET_TRACE(SWT_SCAN_SWAP, sweet_scan.later[i].swap, sweet_scan.later[i].seq, 1, sweet_scan.depth);    /* 0994 */
 		sweet_tt_swap(sweet_scan.later[i].swap, now);   /* 1107 */
-		if (__improbable(sweet_pace_trace)) {
+		if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE))) {
 			sweet_pt_swap(sweet_scan.later[i].swap, now, fence, (sweet_scan.flipping != NULL) + 1 + i);   /* 1113 */
 		}
 		fb->fPendingValid = false;
@@ -9289,7 +9294,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 	sweet_scan.stFrames++;
 	SWEET_TRACE(SWT_SCAN_SWAP, sweet_scan.nextSwap, seq, 0, sweet_scan.depth);    /* 0994 */
 	sweet_tt_swap(sweet_scan.nextSwap, now);        /* 1107 */
-	if (__improbable(sweet_pace_trace)) {
+	if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE))) {
 		sweet_pt_swap(sweet_scan.nextSwap, now, fence, sweet_scan.flipping != NULL);  /* 1113 */
 	}
 	fb->fPendingValid = false;
@@ -9678,8 +9683,7 @@ sweet_scan_corners(AppleCLCD *fb, NamiSurface *s)
  * the newest touch HID event (SweetHID, IRQ time) before the swap's SwapEnd -> that swap's latch, when < 200 ms.
  * Second line of the 5 s report: SWEET SCANOUT: 5s frames: ...
  */
-extern "C" volatile uint64_t sweet_hid_touch_abs[2];   /* iokit/Kernel/arm/hid/SweetHID.cpp: newest, previous */
-extern "C" volatile uint32_t sweet_hid_touch_down;     /* GPU-24: non-zero while any finger is down */
+/* touch state via nami_runtime.h */
 
 /*
  * 1107 / GPU-24: kern.sweet_touch_trace (default 1; bsd/dev/sweet_gpu.c): touch -> latch in stages.
@@ -9962,10 +9966,7 @@ struct sweet_pt_rec {
 	struct sweet_pt_x x;
 };
 extern "C" {
-extern volatile uint64_t sweet_pace_tick_abs;  /* osfmk/kern/sched_prim.c (1114) */
-void sweet_pace_cur_thread(uint64_t *epoch, uint64_t *made, uint32_t *cpu, uint32_t *cls);
-void sweet_pace_acc_read(uint64_t out[15]);
-void sweet_pace_wake_read(uint64_t *tick, uint64_t *on, uint32_t *cpu);
+/* pace_tick_abs & pace helpers via nami_runtime.h */
 }
 static struct {
 	volatile SInt32 busy;
@@ -10036,12 +10037,14 @@ sweet_pt_begin(uint32_t id, uint64_t now)
 	sweet_pt.f[id & 7].id = id;
 	sweet_pt.f[id & 7].begin = now;
 	sweet_pt.f[id & 7].tick = sweet_tt.tick;
-	if (sweet_pace_trace & 4) {
+	if (nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4) {
 		/* 1114 */
 		auto *x = &sweet_pt.f[id & 7].x;
-		uint64_t t = sweet_pt.tAbs, ep = 0, mr = 0, a[15];
-		uint32_t cpu = 0, cls = 0;
-		sweet_pace_cur_thread(&ep, &mr, &cpu, &cls);
+		uint64_t t = sweet_pt.tAbs, a[15];
+		struct nami_pace_thread_info ti = {};
+		(void)nami_pace_ctl(NAMI_PACE_OP_CUR_THREAD, &ti);
+		uint64_t ep = ti.epoch, mr = ti.made;
+		uint32_t cpu = ti.cpu, cls = ti.cls;
 		x->tickBegin = sweet_pt_us(t, now);
 		x->onCore = t != 0 && ep >= t ? sweet_pt_us(t, ep) : 0xffffffffu;
 		x->curWait = mr != ~0ULL ? sweet_pt_us(mr, ep) : 0;
@@ -10060,7 +10063,7 @@ sweet_pt_begin(uint32_t id, uint64_t now)
 		sweet_pt.gTicks = sweet_pt.gBusy = sweet_pt.gNone = sweet_pt.gOk = sweet_pt.gPend = sweet_pt.gOff = 0;
 		sweet_pt.gPolls = sweet_pt.gPollsBusy = sweet_pt.gEvents = 0;
 		sweet_pt.tBegan = true;
-		sweet_pace_acc_read(a);
+		(void)nami_pace_ctl(NAMI_PACE_OP_ACC_READ, a);
 		if (sweet_pt.accInit) {
 			for (int c = 0; c < 3; c++) {
 				for (int j = 0; j < 4; j++) {
@@ -10089,7 +10092,7 @@ sweet_pt_begin(uint32_t id, uint64_t now)
 static void
 sweet_pt_tick(uint64_t now, bool on)
 {
-	sweet_pace_tick_abs = now;      /* osfmk: the first CA display-thread run after it */
+	(void)nami_rt_param64_set(NAMI_RT64_PACE_TICK_ABS, now);      /* osfmk: the first CA display-thread run after it */
 	if (!sweet_pt_take()) {
 		OSIncrementAtomic((volatile SInt32 *)&sweet_pt.xMissed);
 		return;
@@ -10109,9 +10112,10 @@ sweet_pt_tick(uint64_t now, bool on)
 			sweet_pt.gOk++;
 			sweet_pt.xOk++;
 		}
-		uint64_t wt = 0, won = 0;
-		uint32_t wc = 0;
-		sweet_pace_wake_read(&wt, &won, &wc);
+		struct nami_pace_wake_info wi = {};
+		(void)nami_pace_ctl(NAMI_PACE_OP_WAKE_READ, &wi);
+		uint64_t wt = wi.tick, won = wi.on;
+		uint32_t wc = wi.cpu;
 		if (sweet_pt.tOn && wt == sweet_pt.tAbs && won >= wt) {
 			uint32_t b = sweet_pt_us(wt, won + 1) / 100;
 			b = b < 250 ? b : 249;
@@ -10161,7 +10165,7 @@ extern "C" void sweet_pace_trace_touch(int finger, bool down, bool was, uint64_t
 void
 sweet_pace_trace_touch(int finger, bool down, bool was, uint64_t now)
 {
-	if (!(sweet_pace_trace & 4) || !sweet_pt_take()) {
+	if (!(nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4) || !sweet_pt_take()) {
 		return;
 	}
 	uint32_t bit = 1u << (finger & 31);
@@ -10211,7 +10215,7 @@ sweet_pace_trace_submit(int pid, uint32_t gf, uint64_t t0, uint64_t t1)
 static void
 sweet_pt_swap(uint32_t id, uint64_t now, uint32_t fence, uint32_t ahead)
 {
-	if (sweet_pace_trace == 0 || !sweet_pt_take()) {
+	if (nami_rt_param_get(NAMI_RT_PACE_TRACE) == 0 || !sweet_pt_take()) {
 		return;
 	}
 	auto *f = &sweet_pt.f[id & 7];
@@ -10253,7 +10257,7 @@ sweet_pt_poll(uint64_t now)
 static void
 sweet_pt_flip(uint32_t id, uint64_t now)
 {
-	if (sweet_pace_trace == 0 || !sweet_pt_take()) {
+	if (nami_rt_param_get(NAMI_RT_PACE_TRACE) == 0 || !sweet_pt_take()) {
 		return;
 	}
 	auto *f = &sweet_pt.f[id & 7];
@@ -10269,7 +10273,7 @@ sweet_pt_flip(uint32_t id, uint64_t now)
 static void
 sweet_pt_latch(uint32_t id, uint64_t now, uint64_t per)
 {
-	if (sweet_pace_trace == 0 || !sweet_pt_take()) {
+	if (nami_rt_param_get(NAMI_RT_PACE_TRACE) == 0 || !sweet_pt_take()) {
 		return;
 	}
 	auto *f = &sweet_pt.f[id & 7];
@@ -10336,7 +10340,7 @@ sweet_pt_latch(uint32_t id, uint64_t now, uint64_t per)
 		sweet_pt.cAhead += (f->ahead & 0xff) >= 2;
 		sweet_pt.cWait += st[5] > perUs;
 		sweet_pt.cGate += st[2] > 1000;
-		if ((sweet_pace_trace & 2) && !(sweet_pace_trace & 4)) {       /* 1114: with 4 the ring has them, uncapped */
+		if ((nami_rt_param_get(NAMI_RT_PACE_TRACE) & 2) && !(nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4)) {       /* 1114: with 4 the ring has them, uncapped */
 			if (sweet_pt.slowN < SWEET_PT_SLOW) {
 				auto *r = &sweet_pt.slow[sweet_pt.slowN++];
 				r->id = id;
@@ -10351,7 +10355,7 @@ sweet_pt_latch(uint32_t id, uint64_t now, uint64_t per)
 			}
 		}
 	}
-	if ((sweet_pace_trace & 4) && (k >= 3 || (sweet_pace_trace & 8))) {
+	if ((nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4) && (k >= 3 || (nami_rt_param_get(NAMI_RT_PACE_TRACE) & 8))) {
 		/* 1114: into the ring (overwrites the oldest; the dump counts what it never printed) */
 		auto *r = &sweet_pt.ring[sweet_pt.ringW % SWEET_PT_RING];
 		r->latch = now;
@@ -10423,7 +10427,7 @@ sweet_pace_dump(void)
 	uint32_t missed = sweet_pt.xMissed;
 	sweet_pt_give();
 	IOLog("SWEET PACE: dump n %u lost %llu (trace %#x; ms; 1118: 4 lines f1..f4 per frame; missed updates %u)\n", n,
-	    lost, sweet_pace_trace, missed);
+	    lost, nami_rt_param_get(NAMI_RT_PACE_TRACE), missed);
 	IOLog("SWEET PACE: dump-key tick classes: swap/busy = CA polled SwapWait, all Busy/none = no poll, no swap/ok = "
 	    "polled done, no swap; pend = newest swap not latched at the tick; run/wait = big/little ms\n");
 #define PX(a) (a) / 1000, (a) % 1000 / 100
@@ -10482,10 +10486,10 @@ sweet_pt_p95(const uint16_t *h, uint32_t n)
 static void
 sweet_pt_line(void)
 {
-	if (sweet_pace_trace == 0 || !sweet_pt_take()) {
+	if (nami_rt_param_get(NAMI_RT_PACE_TRACE) == 0 || !sweet_pt_take()) {
 		return;
 	}
-	if (sweet_pt.n == 0 && sweet_pt.unmatched == 0 && (!(sweet_pace_trace & 4) || sweet_pt.xTicks == 0)) {
+	if (sweet_pt.n == 0 && sweet_pt.unmatched == 0 && (!(nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4) || sweet_pt.xTicks == 0)) {
 		sweet_pt_give();
 		return;
 	}
@@ -10522,7 +10526,7 @@ sweet_pt_line(void)
 	}
 #undef PT2
 #undef PT1
-	if (sweet_pace_trace & 4) {
+	if (nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4) {
 		/* 1114 */
 		uint32_t wn = sweet_pt.xWakeN, mv = sweet_pt.tMoves;
 		uint32_t w50 = sweet_pt_pct(sweet_pt.xWake, 250, wn, 50), w95 = sweet_pt_pct(sweet_pt.xWake, 250, wn, 95);
@@ -10579,7 +10583,9 @@ sweet_scan_frame_latched(AppleCLCD *fb, uint64_t now, uint64_t swapAbs)
 	if (per == 0) {
 		nanoseconds_to_absolutetime(fb->fHz == 90 ? 11111111ULL : 16666667ULL, &per);
 	}
-	uint64_t t0 = sweet_hid_touch_abs[0], t1 = sweet_hid_touch_abs[1];
+	struct nami_rt_touch_state ts_st = {};
+	nami_rt_touch_state_get(&ts_st);
+	uint64_t t0 = ts_st.touch_abs[0], t1 = ts_st.touch_abs[1];
 	uint64_t t = t0 != 0 && t0 <= swapAbs ? t0 : (t1 != 0 && t1 <= swapAbs ? t1 : 0);
 	if (t != 0 && now > t) {
 		absolutetime_to_nanoseconds(now - t, &ns);
@@ -10588,7 +10594,7 @@ sweet_scan_frame_latched(AppleCLCD *fb, uint64_t now, uint64_t swapAbs)
 			sweet_sf.tn++;
 		}
 	}
-	bool touchAct = sweet_hid_touch_down != 0;
+	bool touchAct = ts_st.touch_down != 0;
 	if (!touchAct && t0 != 0 && now > t0) {
 		uint64_t tns = 0;
 		absolutetime_to_nanoseconds(now - t0, &tns);
@@ -10682,7 +10688,7 @@ sweet_scan_wake_locked(AppleCLCD *fb)
 static bool
 sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 {
-	if (__improbable(sweet_pace_trace)) {
+	if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE))) {
 		sweet_pt_poll(now);     /* 1113: GPU done of the frames swapped and not flipped yet */
 	}
 	if (sweet_scan.flipping != NULL) {
@@ -10725,7 +10731,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 		uint32_t relSwap = sweet_scan.pollRel ? prevSwap : sweet_scan.flipSwap;
 		fb->relbufInfo(relSwap, now, now);
 		fb->frameInfo(sweet_scan.flipSwap, sweet_scan.flipFrame, sweet_scan.flipAbs, now);    /* DSP-08 */
-		if (__improbable(sweet_pace_trace)) {
+		if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE))) {
 			uint64_t per = fb->fFcPeriod;   /* 1113: as sweet_scan_frame_latched */
 			if (per == 0) {
 				nanoseconds_to_absolutetime(fb->fHz == 90 ? 11111111ULL : 16666667ULL, &per);
@@ -10906,7 +10912,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 	sweet_scan.flipAux = sAux;
 	sweet_scan.flipSeq = sSeq;
 	sweet_scan.flipSwap = sSwap;
-	if (__improbable(sweet_pace_trace)) {
+	if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE))) {
 		sweet_pt_flip(sSwap, now);      /* 1113 */
 	}
 	sweet_scan.flipSwapAbs = sAbs;
@@ -11035,7 +11041,7 @@ sweet_scan_thread(void *arg)
 	IOLockLock(fb->fLock);
 	for (;;) {
 		uint64_t now = mach_absolute_time();
-		sweet_stall_beat(SWEET_STALL_SCAN, "scan:step"); /* 1311 */
+		nami_stall_beat(SWEET_STALL_SCAN, "scan:step"); /* 1311 */
 		bool busy = sweet_scan.on && sweet_scan_step_locked(fb, now);
 		if (__improbable(sweet_cm_st.dirty || sweet_cm_st.checkAbs != 0)) {
 			SWEET_WHERE(SWEET_STALL_SCAN, "scan:cm_idle");
@@ -11129,7 +11135,7 @@ sweet_scan_thread(void *arg)
 			IOLockSleepDeadline(fb->fLock, &sweet_scan, dl, THREAD_UNINT);
 		} else {
 			uint64_t dl;
-			uint32_t ms = (fb->fPowerOff && (sweet_pm_idle_flags & 1)) ? 1000u : 100u;
+			uint32_t ms = (fb->fPowerOff && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 1)) ? 1000u : 100u;
 			clock_interval_to_deadline(ms, kMillisecondScale, &dl);
 			IOLockSleepDeadline(fb->fLock, &sweet_scan, dl, THREAD_UNINT);
 		}
@@ -11432,7 +11438,7 @@ sweet_wk_tick(AppleCLCD *fb, uint64_t now)
  *   p vsync [MASK [LEAD_US]] | p vsync refresh [NS]   0995: tick timer options, IOMFBDisplayRefresh (above)
  *   p vsync vrr N [STEP_NS]                         0998: IOMFBDisplayRefresh max = N periods, step (above)
  */
-extern "C" void sweet_prof_cmd(const char *s, const char *end);   /* 0991 */
+/* nami_prof_cmd via nami_runtime.h */
 
 void
 AppleCLCD::fbCmd(const char *s, const char *end)
@@ -11511,12 +11517,12 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 		if (want >= 0) {
 			bool off = want == 1;
 			bool needVsync = false;
-			bool blanking = off && (sweet_fb_sleep_blank & 1);
+			bool blanking = off && (nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 1);
 			if (blanking) {
 				sleepBlank(true);
 				sleepBlankWaitOff();
 			}
-			sweet_display_off = off ? 1 : 0;
+			(void)nami_rt_param_set(NAMI_RT_DISPLAY_OFF, off ? 1u : 0u);
 			__asm__ volatile("dsb ishst" ::: "memory");
 			IOLockLock(fLock);
 			if (off != fPowerOff) {
@@ -11545,7 +11551,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 			vidleKick();    /* 1310: off needs its fade ticks; on its redraw */
 			sweet_cpufreq_display_changed();
 			nami_sensors_wake();
-			sweet_pm_notify_display_changed(off);
+			(void)nami_pm_event(NAMI_PM_NOTIFY_DISPLAY, off ? 1 : 0);
 			if (off) {
 				if (blanking && fPixels != 0) {
 					bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
@@ -11605,7 +11611,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 		IOLog("SWEET PHASE: %.*s\n", (int)(end - q > 60 ? 60 : end - q), q);
 		char mk[72];
 		snprintf(mk, sizeof(mk), "prof mark %.*s", (int)(end - q > 56 ? 56 : end - q), q);
-		sweet_prof_cmd(mk, mk + strlen(mk));
+		nami_prof_cmd(mk, mk + strlen(mk));
 		return;
 	}
 	if (end - s >= 8 && !strncmp(s, "swapdone", 8)) {
@@ -11841,7 +11847,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 }
 
 extern "C" void sweet_fb_cmd(const char *s, const char *end);
-extern "C" void sweet_mesa_display(int off);   /* 1235: SweetMesa.cpp */
+/* nami_bio_kbackend_ctl via nami_runtime.h */
 void
 sweet_fb_cmd(const char *s, const char *end)
 {
@@ -12243,10 +12249,10 @@ AppleCLCD::presentCPU(const uint8_t *rec)
 		fStVisN++;
 	}
 	IOLockUnlock(fLock);
-	sweet_display_fit_x = (int)dx;
-	sweet_display_fit_y = (int)dy;
-	sweet_display_fit_w = (int)dw;
-	sweet_display_fit_h = (int)dh;
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_X, (uint32_t)(int)dx);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_Y, (uint32_t)(int)dy);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_W, (uint32_t)(int)dw);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_H, (uint32_t)(int)dh);
 	if (logs < 3) {
 		uint64_t ns;
 		absolutetime_to_nanoseconds(t1 - t0, &ns);
@@ -12902,10 +12908,10 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	if (rc) {
 		return gpu_fallback(7, "GPU blit failed");
 	}
-	sweet_display_fit_x = (int)placed.x;
-	sweet_display_fit_y = (int)placed.y;
-	sweet_display_fit_w = (int)placed.width;
-	sweet_display_fit_h = (int)placed.height;
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_X, (uint32_t)(int)placed.x);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_Y, (uint32_t)(int)placed.y);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_W, (uint32_t)(int)placed.width);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_H, (uint32_t)(int)placed.height);
 	return true;
 }
 
@@ -13150,17 +13156,17 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 		fPresentBusy = true;    /* the GPU still has the present before last: next tick (as presentGPU) */
 		return true;
 	}
-	sweet_display_fit_x = 0;
-	sweet_display_fit_y = 0;
-	sweet_display_fit_w = (int)fWidth;
-	sweet_display_fit_h = (int)fHeight;
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_X, 0);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_Y, 0);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_W, (uint32_t)(int)fWidth);
+	(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_H, (uint32_t)(int)fHeight);
 	return true;
 }
 
 void
 AppleCLCD::present(const uint8_t *rec)
 {
-	sweet_bootfish_stop();          /* KRN-16: the boot fish swims in this buffer until now */
+	(void)nami_pm_event(NAMI_PM_BOOTFISH_STOP, 0);          /* KRN-16: the boot fish swims in this buffer until now */
 	fPresentOut = SWEET_PO_DRAWN;
 	presentInner(rec);
 	uint32_t mask = sweet_swap_mask(rec, true);
@@ -13262,7 +13268,7 @@ AppleCLCD::presentInner(const uint8_t *rec)
 		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
 			/* Not PE_initialize_console(kPEDisableScreen): its console switch
 			 * writes the read-only-late cons_ops_index and panics. */
-			sweet_console_muted = 1;
+			(void)nami_rt_param_set(NAMI_RT_CONSOLE_MUTED, 1);
 		}
 	}
 
@@ -13307,9 +13313,11 @@ AppleCLCD::presentInner(const uint8_t *rec)
 		return;
 	}
 	fbgpu_show_front(false);	/* 0905: the CPU copy below draws into the first panel buffer */
-	if (sweet_display_fit_w) {
-		sweet_display_fit_w = 0;        /* touch back to the crop mapping */
-		sweet_display_fit_x = sweet_display_fit_y = sweet_display_fit_h = 0;
+	if (nami_rt_param_get(NAMI_RT_DISPLAY_FIT_W)) {
+		(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_W, 0);        /* touch back to the crop mapping */
+		(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_X, 0);
+		(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_Y, 0);
+		(void)nami_rt_param_set(NAMI_RT_DISPLAY_FIT_H, 0);
 	}
 
 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
@@ -13564,7 +13572,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		outCount = 1;
 		break;
 	case kSweetFBSwapBegin: {
-		uint64_t ptAbs = __improbable(sweet_pace_trace) ? mach_absolute_time() : 0;    /* 1113 */
+		uint64_t ptAbs = __improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE)) ? mach_absolute_time() : 0;    /* 1113 */
 		IOLockLock(fFB->fLock);
 		out[0] = ++fFB->fSwapID;
 		IOLockUnlock(fFB->fLock);
@@ -13681,13 +13689,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (args->scalarInputCount >= 1) {
 			bool off = args->scalarInput[0] == 0;
 			bool resumeVsync = false;
-			bool blanking = off && (sweet_fb_sleep_blank & 1);
+			bool blanking = off && (nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 1);
 			if (blanking) {
 				/* DSP-17: blank OLED (DCS 0x28 + 0x51 0) BEFORE leaving direct scanout so no stale buffer flashes */
 				fFB->sleepBlank(true);
 				fFB->sleepBlankWaitOff();
 			}
-			sweet_display_off = off ? 1 : 0;
+			(void)nami_rt_param_set(NAMI_RT_DISPLAY_OFF, off ? 1u : 0u);
 			__asm__ volatile("dsb ishst" ::: "memory");
 			IOLockLock(fFB->fLock);
 			if (off != fFB->fPowerOff) {
@@ -13712,7 +13720,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 			IOLockUnlock(fFB->fLock);
 			if (!off) {
-				sweet_wake_stage(2);    /* PWR-20 */
+				(void)nami_pm_event(NAMI_PM_WAKE_STAGE, 2);    /* PWR-20 */
 				/* DSP-17: arm wake-frame gate before vsync resumes (and start DCS 0x11 early if in Sleep In) */
 				fFB->sleepBlank(false, true);
 			}
@@ -13722,7 +13730,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			fFB->vidleKick();       /* 1310: off pauses vsync; on restarts ticks */
 			sweet_cpufreq_display_changed();
 			nami_sensors_wake();
-			sweet_pm_notify_display_changed(off);
+			(void)nami_pm_event(NAMI_PM_NOTIFY_DISPLAY, off ? 1 : 0);
 			if (off) {
 				/* DSP-17: clear buffer 0 to pure black and point DMA0 at it while panel is blanked */
 				if (sweet_scan_live()) {
@@ -13749,7 +13757,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			} else if (off) {
 				fFB->sleepBlank(true, false);
 			}
-			sweet_mesa_display(off);        /* 1235: SweetMesa screen-off Touch ID wake */
+			nami_bio_kbackend_ctl(NAMI_BIO_KB_DISPLAY, off);        /* 1235: SweetMesa screen-off Touch ID wake */
 		}
 		break;
 	case kSweetFBGetCurrentAbsoluteTime:
@@ -13794,7 +13802,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			ret = fFB->erPoll((uint32_t)args->scalarInput[0]);      /* 1035 */
 		}
 		sweet_swaptrace('w', args->scalarInputCount >= 1 ? (uint32_t)args->scalarInput[0] : 0);  /* 0987 */
-		if (__improbable(sweet_pace_trace & 4)) {
+		if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4)) {
 			sweet_pt_wait(ret);     /* 1114: CA's can_update_ poll and its answer */
 		}
 		break;

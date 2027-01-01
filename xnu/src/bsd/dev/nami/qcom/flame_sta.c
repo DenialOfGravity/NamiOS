@@ -10,6 +10,7 @@
 #include <sys/errno.h>
 #include <sys/redwood_net.h>
 #include <sys/redwood_sta.h>
+#include "nami_runtime.h"
 #include <sys/systm.h>
 #include "nami_wlan.h"
 
@@ -97,7 +98,7 @@ sta_join(const struct redwood_sta_join *what)
 	for (int i = 0; i < 6; i++) {
 		any |= what->bssid[i] != 0;
 	}
-	sta_joining = (redwood_apple80211_sig() & 0x10) != 0;  /* (only with 0x10: as before 1051 otherwise) */
+	sta_joining = (nami_wlan_80211_ctl(NAMI_WLAN_80211_SIG, 0, 0, NULL, 0) & 0x10) != 0;  /* (only with 0x10: as before 1051 otherwise) */
 	if (what->security == REDWOOD_STA_WPA2_PSK && what->passphrase_length == 0) {
 		error = flame_wlan_join_pmk(what->ssid, what->ssid_length, any ? what->bssid : NULL, what->pmk);
 	} else error = flame_wlan_join(what->ssid, what->ssid_length, any ? what->bssid : NULL,
@@ -192,24 +193,24 @@ sta_transmit(mbuf_t packet, size_t length)
 static void
 sta_rx(const uint8_t *frame, size_t length)
 {
-	redwood_net_input(frame, length);
+	nami_wlan_net_input(false, frame, length);
 }
 
 static void
 sta_link_changed(bool up)
 {
-	redwood_net_link_state(up);
-	if (up && !sta_joining && (redwood_apple80211_sig() & 0x10)) {
+	(void)nami_wlan_net_ctl(NAMI_WLAN_NET_LINK_STATE, up, 0, NULL, NULL);
+	if (up && !sta_joining && (nami_wlan_80211_ctl(NAMI_WLAN_80211_SIG, 0, 0, NULL, 0) & 0x10)) {
 		/*
 		 * redfin 1051 bit 0x10: a link wland made by itself (wlan.conf at boot, or its own rejoin) is told to
 		 * wifid as a join's: SSID/BSSID/LINK changed, so wifid takes the network as joined (HakiOS's station
 		 * boundary does the same for its standing boot join).
 		 */
 		printf("SWEET WIFI 1051: link up without a join of wifid's: told to wifid\n");
-		redwood_apple80211_event(REDWOOD_STA_LINK, 1);
+		(void)nami_wlan_80211_ctl(NAMI_WLAN_80211_EVENT, REDWOOD_STA_LINK, 1, NULL, 0);
 	}
 	if (!up && sta_last_error == 0) {
-		redwood_sta_lost(ECONNRESET);
+		(void)nami_wlan_net_ctl(NAMI_WLAN_STA_LOST, false, ECONNRESET, NULL, NULL);
 	}
 }
 
@@ -229,8 +230,8 @@ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
 	memcpy(sta_ops.address, sta_link.address, 6);
 	flame_wlan_rx_hook = sta_rx;
 	flame_wlan_link_hook = sta_link_changed;
-	if (redwood_net_attach(&sta_link)) {
-		redwood_sta_attach(&sta_ops);
+	if (nami_wlan_net_ctl(NAMI_WLAN_NET_ATTACH, false, 0, NULL, &sta_link)) {
+		(void)nami_wlan_net_ctl(NAMI_WLAN_STA_ATTACH, false, 0, NULL, &sta_ops);
 		printf("flame wifi: en0 and the station are up for iOS\n");
 	}
 	thread_terminate(current_thread());
@@ -245,11 +246,11 @@ sta_ready(void)
 	}
 }
 
-void MiniIONetworkStackStart(void);   /* iokit/Kernel/arm/MiniIONetworkStack.cpp */
+/* MiniIONetworkStackStart -> nami_nub_ctl(NAMI_NUB_NET_STACK_START, ...) */
 void flame_sta_init(void);
 void
 flame_sta_init(void)
 {
-	MiniIONetworkStackStart();              /* configd waits for it before it calls the registry quiet */
+	(void)nami_nub_ctl(NAMI_NUB_NET_STACK_START, false, NULL);              /* configd waits for it before it calls the registry quiet */
 	flame_wlan_ready_hook = sta_ready;
 }

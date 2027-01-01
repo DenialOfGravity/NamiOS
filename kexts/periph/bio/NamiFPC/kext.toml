@@ -13,7 +13,7 @@ generic = false
 # nami_fpc.c uses core/nami_bus.h and nami_fpcd.c uses core/nami_touchid.h
 # (nami_ta_ops); zero QcomSoC or vendor kext dependencies (SYS-64).
 depends = []
-provides = ["nami_fpc_irq_ops", "nami_fpcd_ops"]
+provides = ["nami_bio_irq_ops", "nami_bio_daemon_ops"]
 description = "FPC1020/FPC1540 Touch ID fingerprint sensor & daemon bridge"
 feature = "Touch ID"
 sources = [

@@ -212,12 +212,13 @@ struct nami_display_gpu_ops {
 
 extern const struct nami_display_gpu_ops *nami_display_gpu_ops_ptr;
 
+const struct nami_display_gpu_ops *nami_display_gpu_ops_get(void);
 int nami_display_gpu_register(const struct nami_display_gpu_ops *ops);
 
 static inline const struct nami_display_gpu_ops *
 nami_display_gpu(void)
 {
-	return __atomic_load_n(&nami_display_gpu_ops_ptr, __ATOMIC_ACQUIRE);
+	return nami_display_gpu_ops_get();
 }
 
 #ifndef KERNEL

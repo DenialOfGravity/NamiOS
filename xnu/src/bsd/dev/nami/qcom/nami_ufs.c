@@ -143,18 +143,18 @@ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
 static inline uint32_t
 ufs_rd(uint32_t off)
 {
-	sweet_mmio_enter("ufs_rd", su.regs_pa + off);
+	nami_mmio_enter("ufs_rd", su.regs_pa + off);
 	uint32_t v = *(volatile uint32_t *)(su.regs + off);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
 static inline void
 ufs_wr(uint32_t off, uint32_t v)
 {
-	sweet_mmio_enter("ufs_wr", su.regs_pa + off);
+	nami_mmio_enter("ufs_wr", su.regs_pa + off);
 	*(volatile uint32_t *)(su.regs + off) = v;
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 static void

@@ -50,7 +50,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
-extern volatile int sweet_display_off;
+#include "nami_runtime.h"
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
 /* Exported by flame_wlan.c */
@@ -203,12 +203,12 @@ rd32(uint64_t pa)
 	bool mmio = !(pool_va && pa >= POOL_PA && pa + 4ULL <= POOL_PA + POOL_SIZE);
 	if (mmio) {
 		const char *tag = (pa >= SMMU_PA && pa < SMMU_PA + SMMU_SIZE) ? "wl_smmu" : "wlan_rd";
-		sweet_mmio_enter(tag, pa);
+		nami_mmio_enter(tag, pa);
 	}
 	uint32_t v = *p;
 	__asm__ volatile("dmb oshld" ::: "memory");
 	if (mmio) {
-		sweet_mmio_exit();
+		nami_mmio_exit();
 	}
 	return v;
 }
@@ -223,13 +223,13 @@ wr32(uint64_t pa, uint32_t v)
 	bool mmio = !(pool_va && pa >= POOL_PA && pa + 4ULL <= POOL_PA + POOL_SIZE);
 	if (mmio) {
 		const char *tag = (pa >= SMMU_PA && pa < SMMU_PA + SMMU_SIZE) ? "wl_smmu" : "wlan_wr";
-		sweet_mmio_enter(tag, pa);
+		nami_mmio_enter(tag, pa);
 	}
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*p = v;
 	__asm__ volatile("dsb oshst" ::: "memory");
 	if (mmio) {
-		sweet_mmio_exit();
+		nami_mmio_exit();
 	}
 }
 
@@ -2251,7 +2251,7 @@ static uint8_t sw_my_ip6[6][3];         /* the last 3 bytes of the IPv6 addresse
 static uint32_t sw_my_ip6_n;
 static uint8_t sw_my_ip6_full[2][16];   /* PWR-03: slot 0 = link-local fe80::, slot 1 = global/ULA unicast for NS offload */
 static uint32_t sw_my_ip6_valid;        /* bit 0 = slot 0 valid, bit 1 = slot 1 valid */
-extern uint32_t sweet_syssleep_last_wake(uint32_t *sleep_no);
+/* nami_syssleep_last_wake from nami_runtime.h */
 static bool
 sw_is_wlan_intid(uint32_t intid)
 {
@@ -2292,7 +2292,7 @@ wk_note(uint8_t kind, uint8_t cast, uint16_t et, uint8_t proto, uint16_t port)
 {
 	struct sw_wk w = { .kind = kind, .cast = cast, .proto = proto, .et = et, .port = port, .n = 0 };
 	uint32_t no;
-	(void)sweet_syssleep_last_wake(&no);
+	(void)nami_syssleep_last_wake(&no);
 	if (no == sw_wk_no) {
 		return;
 	}
@@ -5500,7 +5500,7 @@ sw_flush_events_unlocked(void)
 		sw_ap_ev_head = (sw_ap_ev_head + 1) % SW_AP_EV_RING;
 		sw_ap_ev_cnt--;
 		lck_mtx_unlock(&sw_lock);
-		redwood_apple80211_ap_event(ev.code, ev.data, ev.len);
+		(void)nami_wlan_80211_ctl(NAMI_WLAN_80211_AP_EVENT, (int)ev.code, 0, ev.data, ev.len);
 	}
 	for (;;) {
 		struct sw_ev_frame f;
@@ -5513,7 +5513,7 @@ sw_flush_events_unlocked(void)
 		sw_ap_rx_head = (sw_ap_rx_head + 1) % SW_AP_RX_RING;
 		sw_ap_rx_cnt--;
 		lck_mtx_unlock(&sw_lock);
-		redwood_ap_net_input(f.data, f.len);
+		nami_wlan_net_input(true, f.data, f.len);
 	}
 }
 
@@ -5545,7 +5545,7 @@ sw_pick_sleep_ms(uint64_t now)
 		return irq_live ? 100U : (uint32_t)sw_busy_ms;
 	}
 	if (s_state == S_UP) {
-		if (sweet_display_off) {
+		if (nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 			sw_last_bucket = SW_BK_OFF;
 			return irq_live ? 1000U : (uint32_t)sw_off_ms;
 		}
@@ -5576,7 +5576,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 
 	for (;;) {
-		sweet_stall_beat(SWEET_STALL_WLAN, "wlan:qrtr_drain");   /* 1311 */
+		nami_stall_beat(SWEET_STALL_WLAN, "wlan:qrtr_drain");   /* 1311 */
 		uint64_t now = now_ms();
 		sw_qrtr_drain();
 		SWEET_WHERE(SWEET_STALL_WLAN, "wlan:wlfw");
@@ -5598,7 +5598,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 				sw_last_recover_ms = rnow;
 				sw_recover_cnt++;
 				WLOG("recover #%u: Wi-Fi-only WLFW mode OFF/ON (reason=%s)", sw_recover_cnt, sw_recover_reason);
-				sweet_stall_idle(SWEET_STALL_WLAN, "wlan:recover");
+				nami_stall_idle(SWEET_STALL_WLAN, "wlan:recover");
 				lck_mtx_lock(&sw_lock);
 				sw_ce_irq_disarm();
 				ce_up = false;
@@ -5625,7 +5625,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 		}
 		if (wlfw_up && !wlfw_started) {
-			sweet_stall_idle(SWEET_STALL_WLAN, "wlan:wlfw_start");  /* 1311: bring-up (QMI waits), not watched */
+			nami_stall_idle(SWEET_STALL_WLAN, "wlan:wlfw_start");  /* 1311: bring-up (QMI waits), not watched */
 			if (wlfw_start() == 0) {
 				wlfw_done = true;
 				sleep_us(100000);
@@ -5707,7 +5707,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 					scan_start_ms = scanning ? now : 0;
 				}
 			}
-			if (sw_flt_cur && wmi_ready && !sw_slp_in && (s_state != S_UP || !sweet_display_off ||
+			if (sw_flt_cur && wmi_ready && !sw_slp_in && (s_state != S_UP || !nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ||
 			    (sw_flt_off_ms && now >= sw_flt_off_ms))) {    /* PWR-22 */
 				w_slp_filter(0);
 			}
@@ -5716,13 +5716,13 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 			ap_poll_locked(now);
 			if (wmi_ready) {
 				bool want_ps = (s_state == S_UP) && (ap_state == AP_IDLE) &&
-				    ((sw_ps_cfg == 2) || (sw_ps_cfg == 1 && sweet_display_off != 0));
+				    ((sw_ps_cfg == 2) || (sw_ps_cfg == 1 && nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0));
 				if ((want_ps ? 1 : 0) != sw_ps_cur) {
 					if (w_ps_set(want_ps) == 0) {
 						sw_ps_cur = want_ps ? 1 : 0;
 						sw_ps_toggles++;
 						WLOG("ps: WMI STA_PS_MODE -> %d (cfg %d disp_off %d)",
-						    sw_ps_cur, sw_ps_cfg, sweet_display_off);
+						    sw_ps_cur, sw_ps_cfg, (int)nami_rt_param_get(NAMI_RT_DISPLAY_OFF));
 					}
 				}
 			}
@@ -5771,7 +5771,7 @@ sweet_wlan_syssleep(bool enter)
 	lck_mtx_lock(&sw_lock);
 	if (!enter) {
 		uint32_t no;
-		bool wl = sw_is_wlan_intid(sweet_syssleep_last_wake(&no)) && no != sw_wk_no;
+		bool wl = sw_is_wlan_intid(nami_syssleep_last_wake(&no)) && no != sw_wk_no;
 		sw_slp_in = false;
 		sw_wk_wakes += wl ? 1 : 0;
 		if (wl && sw_wk_have) {
@@ -5805,10 +5805,10 @@ sweet_wlan_syssleep(bool enter)
 	sw_slp_check_ms = 0;
 	sw_wk_arm = 1;
 	sw_wk_have = false;
-	(void)sweet_syssleep_last_wake(&sw_wk_no);
+	(void)nami_syssleep_last_wake(&sw_wk_no);
 	sw_flt_off_ms = 0;
 	uint32_t flt = 0;
-	if (s_state == S_UP && ap_state == AP_IDLE && wmi_ready && sw_ps_cur && sweet_display_off) {
+	if (s_state == S_UP && ap_state == AP_IDLE && wmi_ready && sw_ps_cur && nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 		bool has_ip = (sw_my_ip[0] | sw_my_ip[1] | sw_my_ip[2] | sw_my_ip[3]) != 0 || sw_my_ip6_valid != 0;
 		flt = (uint32_t)sw_slp_filter &
 		    ((wmi_svc(SVC_HW_DATA_FILTERING) ? FLT_DATA : 0U) |
@@ -6002,7 +6002,7 @@ sweet_wlan_ap_create(const char *ifname, uint8_t mac_inout[6])
 	memcpy(mac_inout, mac, 6);
 	ap_if_created = true;
 	lck_mtx_unlock(&sw_lock);
-	return redwood_ap_net_create(ifname, mac);
+	return nami_wlan_net_ctl(NAMI_WLAN_AP_CREATE, false, 0, ifname, mac);
 }
 
 int sweet_wlan_ap_stop(void);
@@ -6014,7 +6014,7 @@ sweet_wlan_ap_delete(void)
 	lck_mtx_lock(&sw_lock);
 	ap_if_created = false;
 	lck_mtx_unlock(&sw_lock);
-	redwood_ap_net_delete();
+	(void)nami_wlan_net_ctl(NAMI_WLAN_AP_DELETE, false, 0, NULL, NULL);
 	return 0;
 }
 

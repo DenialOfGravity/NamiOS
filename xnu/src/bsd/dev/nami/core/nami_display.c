@@ -926,6 +926,12 @@ SYSCTL_PROC(_nami_display, OID_AUTO, panel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
 
 const struct nami_display_gpu_ops *nami_display_gpu_ops_ptr;
 
+const struct nami_display_gpu_ops *
+nami_display_gpu_ops_get(void)
+{
+	return __atomic_load_n(&nami_display_gpu_ops_ptr, __ATOMIC_ACQUIRE);
+}
+
 int
 nami_display_gpu_register(const struct nami_display_gpu_ops *ops)
 {

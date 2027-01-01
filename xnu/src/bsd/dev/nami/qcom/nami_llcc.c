@@ -104,7 +104,7 @@ static const struct llcc_soc_cfg llcc_soc_table[] = {
 };
 
 int sweet_gpu_llcc = -1;                        /* 1318: start value from boot-arg sweetui90 bit 4 */
-int sweet_ui90_on(int bit);
+#include "nami_runtime.h"
 static const struct llcc_soc_cfg *llcc_cfg;
 static bool llcc_cfg_probed, llcc_unsupported_logged;
 static vm_offset_t llcc_va, llcc_bva;
@@ -288,7 +288,7 @@ sweet_llcc_gpu_program(uint64_t cb)
 	}
 	uint64_t gbif_pa = gpu_pa + GPU_GBIF_SCACHE_OFF;
 	if (sweet_gpu_llcc < 0) {
-		sweet_gpu_llcc = sweet_ui90_on(16);
+		sweet_gpu_llcc = nami_rt_flag_get(NAMI_RT_FLAG_UI90_BIT, 16);
 	}
 	if (!llcc_saved) {
 		llcc_gbif0 = a6_rd(gbif_pa);

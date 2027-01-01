@@ -59,7 +59,7 @@
 #include "nami_stall.h"    /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern void sweet_ui_bigcore_log(void);         /* 1041: osfmk/kern/sched_prim.c */
+#include "nami_runtime.h"
 void sweet_power_cmd(const char *s, const char *end);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -131,10 +131,10 @@ SYSCTL_INT(_nami_power, OID_AUTO, temp_max, CTLFLAG_RD | CTLFLAG_LOCKED, &t_max,
 static uint32_t
 ts_rd(unsigned ctl, unsigned off)
 {
-	sweet_mmio_enter("tsens", ts_tm_pa[ctl] + off);     /* 1311 */
+	nami_mmio_enter("tsens", ts_tm_pa[ctl] + off);     /* 1311 */
 	uint32_t v = *(volatile uint32_t *)(ts_tm[ctl] + off);
 	__asm__ volatile ("dmb oshld" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
@@ -468,7 +468,7 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 	unsigned elapsed = 0, ticks = 0;
 	bool dumped = false;
 	for (;;) {
-		sweet_stall_beat(SWEET_STALL_TS, "ts:lock");     /* 1311 */
+		nami_stall_beat(SWEET_STALL_TS, "ts:lock");     /* 1311 */
 		lck_mtx_lock(&ts_lock);
 		SWEET_WHERE(SWEET_STALL_TS, "ts:sample");
 		ts_sample();
@@ -486,7 +486,7 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 		SWEET_WHERE(SWEET_STALL_TS, "ts:cpufreq_log");
 		sweet_cpufreq_log();
 		SWEET_WHERE(SWEET_STALL_TS, "ts:bigcore_log");
-		sweet_ui_bigcore_log();         /* 1041 */
+		(void)nami_sched_ui_ctl(NAMI_SCHED_UI_BIGCORE_LOG, 0, NULL);         /* 1041 */
 		if (!dumped && elapsed >= 20000) {
 			dumped = true;
 			SWEET_WHERE(SWEET_STALL_TS, "ts:pmic_dump");

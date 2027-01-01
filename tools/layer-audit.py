@@ -328,20 +328,28 @@ REMOVED_V1_SYMBOLS = frozenset({
 
 
 def deprecated_v1_symbols(repo_root=None):
-    """Return Mach-O symbol names removed in KPI ABI v2 (plus any `# --- DEPRECATED v1 compat` exports if present)."""
+    """Return Mach-O symbol names removed in KPI ABI v2 plus soft-deprecated `[deprecated]` exports (SYS-73)."""
     root = repo_root or REPO
     syms = set(REMOVED_V1_SYMBOLS)
     exp_path = os.path.join(root, 'tools', 'nami-core.exports')
     if os.path.isfile(exp_path):
         in_dep = False
         for ln in open(exp_path, encoding='utf-8', errors='replace'):
-            if ln.strip().startswith('# --- DEPRECATED v1 compat'):
+            stripped = ln.strip()
+            if stripped.startswith('# --- DEPRECATED v1 compat'):
                 in_dep = True
                 continue
+            s = ln.split('#', 1)[0].strip()
+            if not s:
+                continue
+            if s.lower() == '[deprecated]':
+                in_dep = True
+                continue
+            if s.lower() == '[active]':
+                in_dep = False
+                continue
             if in_dep:
-                s = ln.split('#', 1)[0].strip()
-                if s:
-                    syms.add(s)
+                syms.add(s)
     kpi_h = os.path.join(root, 'xnu', 'src', 'bsd', 'dev', 'nami', 'core', 'nami_kpi.h')
     if os.path.isfile(kpi_h):
         raw = strip_comments(open(kpi_h, encoding='utf-8', errors='replace').read())
@@ -706,10 +714,10 @@ def audit_kexts_dir(
             if sym.is_undef and sym.name and sym.name in periph_defs:
                 call_entries.add(f'call qcom/{k.meta_name} {sym.name} ({periph_defs[sym.name]})')
 
-    # 2. Strict KPI allowlist check on all non-peer undefined symbols (closed list + portable class)
+    # 2. Strict KPI allowlist check on all non-peer undefined symbols (closed list + portable class + --strict SYS-73)
     try:
-        bb_allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir, portable=False)
-        portable_allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir, portable=True)
+        bb_allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir, portable=False, strict=True)
+        portable_allow_fn = nkl.load_kpi_allowlist(exports_dir=exp_dir, portable=True, strict=True)
     except nkl.KextLinkError as exc:
         die(str(exc), code=2)
     kpi_entries = set()
@@ -763,6 +771,7 @@ def audit_kexts_dir(
                 kext_paths,
                 base_va=0xFFFFFE0008000000,
                 exports_dir=exp_dir,
+                strict=True,
             )
         except nkl.KextLinkError as exc:
             prelink_error = str(exc)

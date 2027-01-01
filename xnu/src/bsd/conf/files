@@ -141,6 +141,7 @@ bsd/dev/nami/core/nami_video.c		standard
 bsd/dev/nami/core/nami_fw.c		standard
 bsd/dev/nami/core/nami_touchid.c		standard
 bsd/dev/nami/core/nami_kpi.c			standard
+bsd/dev/nami/core/nami_runtime.c		standard
 bsd/dev/nami/core/nami_sensors.c		standard
 bsd/dev/nami/core/nami_nfc.c			standard
 bsd/dev/nami/core/nami_pmic.c			standard

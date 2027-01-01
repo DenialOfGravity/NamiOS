@@ -12,7 +12,7 @@ in_tree = true
 generic = false
 depends = ["QcomSoC"]
 provides = [
-  "nami_qsee_fs_ops",
+  "nami_tee_fs_ops",
   "nami_ta_ops",
 ]
 description = "Qualcomm QSEECOM TA transport, listeners, Keymaster/Gatekeeper, and Touch ID secure enclave bridge"

@@ -60,10 +60,7 @@ sv_iommu_dom(void)
 }
 
 /* bsd/dev/sweet_flags.c (KMV-05) */
-extern int sweet_flag_venus_on(void);
-extern int sweet_flag_venus_hwrc(void);
-extern int sweet_flag_venus_rpmh_soft(void);
-extern int sweet_flag_venus_hevc(void);
+#include "nami_runtime.h"
 
 /* Uses nami_surface_cpu_{acquire,lock,unlock,release} from core/nami_surface.h (SYS-43). */
 
@@ -2382,7 +2379,7 @@ sv_hw_down(const char *why)
 	sv_np_unassign();
 	if (sv.pc_down) {
 		if (sv_hw_resume() != 0) {
-			if (sweet_flag_venus_rpmh_soft() && sv.resume_failed_off) {
+			if (nami_rt_flag_get(NAMI_RT_FLAG_VENUS_RPMH_SOFT, 0) && sv.resume_failed_off) {
 				SV_SAY("resume before shutdown failed in power_on (rpmh soft): stays collapsed\n");
 				return;
 			}
@@ -3526,7 +3523,7 @@ sv_enc_open_hfi(const struct sweet_venus_msg *m, const struct sweet_venus_enc_op
 	sv.enc_fps_q16 = fps_q16;
 	sv.enc_bitrate = eo->bitrate;
 	sv.enc_zc_on = (eo->flags & 1u) == 0;
-	sv.enc_rc = (sweet_flag_venus_hwrc() && eo->bitrate) ? ((eo->flags & 4u) ? 2 : 1) : 0;
+	sv.enc_rc = (nami_rt_flag_get(NAMI_RT_FLAG_VENUS_HWRC, 0) && eo->bitrate) ? ((eo->flags & 4u) ? 2 : 1) : 0;
 	if (eo->qp_i) {
 		sv.enc_qi = eo->qp_i;
 		sv.enc_qp = eo->qp_p ? eo->qp_p : eo->qp_i + 2u;
@@ -3868,7 +3865,7 @@ sv_sess_fail(int32_t err, uint32_t seq)
 static int32_t
 sv_open_common(int cid, const struct sweet_venus_msg *m)
 {
-	if (!sweet_flag_venus_on() || sv_vfs_exists("/private/var/local/venus-off")) {
+	if (!nami_rt_flag_get(NAMI_RT_FLAG_VENUS_ON, 0) || sv_vfs_exists("/private/var/local/venus-off")) {
 		return -ENODEV;
 	}
 	if (sv.fault) {
@@ -3880,7 +3877,7 @@ sv_open_common(int cid, const struct sweet_venus_msg *m)
 	if (m->codec != 0 && m->codec != SV_CODEC_H264 && m->codec != SV_CODEC_HEVC) {
 		return -EINVAL;
 	}
-	if (m->codec == SV_CODEC_HEVC && !sweet_flag_venus_hevc()) {
+	if (m->codec == SV_CODEC_HEVC && !nami_rt_flag_get(NAMI_RT_FLAG_VENUS_HEVC, 0)) {
 		return -EINVAL;
 	}
 	(void)cid;
@@ -3891,14 +3888,14 @@ sv_open_common(int cid, const struct sweet_venus_msg *m)
 	} else if (sv.pc_down) {
 		uint64_t t0 = sv_now_ms();
 		int r = sv_hw_resume();
-		for (uint32_t k = 0, w = 50; r != 0 && k < 3 && sweet_flag_venus_rpmh_soft() && sv.resume_failed_off;
+		for (uint32_t k = 0, w = 50; r != 0 && k < 3 && nami_rt_flag_get(NAMI_RT_FLAG_VENUS_RPMH_SOFT, 0) && sv.resume_failed_off;
 		    k++, w *= 3) {
 			SV_SAY("resume failed in power_on (rpmh soft): retry %u/3 in %u ms\n", k + 1, w);
 			sv_sleep_ms(w);
 			r = sv_hw_resume();
 		}
 		if (r != 0) {
-			if (!(sweet_flag_venus_rpmh_soft() && sv.resume_failed_off)) {
+			if (!(nami_rt_flag_get(NAMI_RT_FLAG_VENUS_RPMH_SOFT, 0) && sv.resume_failed_off)) {
 				sv_hw_down("resume failed");
 			}
 			return -EIO;
@@ -4717,7 +4714,7 @@ sv_video_query_caps(__unused void *ctx, struct nami_video_caps *caps)
 	strlcpy(caps->driver_name, "qcom-venus", sizeof(caps->driver_name));
 	caps->max_sessions = SV_MAXCL;
 	caps->max_hw_sessions = 1u;
-	if (sv_kernel_on && sweet_flag_venus_on()) {
+	if (sv_kernel_on && nami_rt_flag_get(NAMI_RT_FLAG_VENUS_ON, 0)) {
 		caps->dec_codecs = NAMI_VIDEO_CODEC_MASK_H264;
 		caps->enc_codecs = NAMI_VIDEO_CODEC_MASK_H264;
 		caps->profiles = NAMI_VIDEO_PROF_H264_BASELINE |
@@ -4727,7 +4724,7 @@ sv_video_query_caps(__unused void *ctx, struct nami_video_caps *caps)
 		caps->flags = NAMI_VIDEO_CAP_DECODE |
 		    NAMI_VIDEO_CAP_ENCODE |
 		    NAMI_VIDEO_CAP_ZERO_COPY_SURFACE;
-		if (sweet_flag_venus_hevc()) {
+		if (nami_rt_flag_get(NAMI_RT_FLAG_VENUS_HEVC, 0)) {
 			caps->dec_codecs |= NAMI_VIDEO_CODEC_MASK_HEVC;
 			caps->enc_codecs |= NAMI_VIDEO_CODEC_MASK_HEVC;
 			caps->profiles |= NAMI_VIDEO_PROF_HEVC_MAIN;
@@ -4737,7 +4734,7 @@ sv_video_query_caps(__unused void *ctx, struct nami_video_caps *caps)
 				caps->flags |= NAMI_VIDEO_CAP_10BIT_DECODE;
 			}
 		}
-		if (sweet_flag_venus_hwrc()) {
+		if (nami_rt_flag_get(NAMI_RT_FLAG_VENUS_HWRC, 0)) {
 			caps->flags |= NAMI_VIDEO_CAP_HW_RATE_CTRL;
 		}
 		if (sv_pc_ms > 0) {

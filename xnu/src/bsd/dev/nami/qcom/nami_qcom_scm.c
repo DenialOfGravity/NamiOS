@@ -164,8 +164,6 @@ sysctl_qcom_tz SYSCTL_HANDLER_ARGS
 	    qcom_scm_stat.unlocked, qcom_scm_stat.abandoned, qcom_scm_now);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
-SYSCTL_PROC(_nami_debug, OID_AUTO, tz, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_qcom_tz, "A",
-    "KRN-15: TrustZone SCM calls: count, resumes, waits for the lock, longest call");
 
 static const struct nami_scm_ops qcom_scm_ops = {
 	NAMI_OPS_INIT(NAMI_SCM_OPS_ABI_VERSION, struct nami_scm_ops),
@@ -176,6 +174,8 @@ static void
 nami_qcom_scm_startup(void)
 {
 	(void)nami_scm_register(&qcom_scm_ops);
+	(void)nami_kpi_sysctl_add_proc("debug", "tz", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_qcom_tz,
+	    "KRN-15: TrustZone SCM calls: count, resumes, waits for the lock, longest call");
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "qcom-scm", nami_qcom_scm_startup);
 

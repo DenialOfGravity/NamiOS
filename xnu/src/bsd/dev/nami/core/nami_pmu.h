@@ -28,13 +28,9 @@ struct nami_pmu_ops {
 extern volatile int nami_pmu_active;
 extern const struct nami_pmu_ops *_Atomic nami_pmu_ops_ptr;
 
-int nami_pmu_register(const struct nami_pmu_ops *ops);
-
-static inline void
-nami_pmu_set_active(int v)
-{
-	nami_pmu_active = v;
-}
+int  nami_pmu_register(const struct nami_pmu_ops *ops);
+void nami_pmu_set_active(int v);
+int  nami_pmu_is_active(void);
 
 static inline void
 nami_pmu_switch(int old_pid)

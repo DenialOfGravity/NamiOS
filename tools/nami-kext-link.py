@@ -793,11 +793,65 @@ def read_header_kpi_abi_version(repo_root: Path = REPO_ROOT) -> int:
     return NAMI_KPI_ABI_VERSION_DEFAULT
 
 
+def parse_core_exports_file(path: str | os.PathLike[str]) -> tuple[set[str], set[str]]:
+    """Parse `tools/nami-core.exports` into `(active_symbols, deprecated_symbols)`.
+
+    Supports `[active]` (default) and `[deprecated]` section headers (SYS-73).
+    """
+    active: set[str] = set()
+    deprecated: set[str] = set()
+    in_deprecated = False
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        clean = line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low == "[deprecated]":
+            in_deprecated = True
+            continue
+        if low == "[active]":
+            in_deprecated = False
+            continue
+        for token in clean.split(":"):
+            sym = token.strip()
+            if not sym:
+                continue
+            if in_deprecated:
+                deprecated.add(sym)
+            else:
+                active.add(sym)
+    return active, deprecated
+
+
+def load_deprecated_core_exports(
+    exports_dir: str | os.PathLike[str] | None = None,
+) -> frozenset[str]:
+    """Return the set of `[deprecated]` KPI v2 core symbols from `nami-core.exports` (SYS-73)."""
+    exp_path = Path(exports_dir) if exports_dir else DEFAULT_EXPORTS_DIR
+    candidates: list[Path] = []
+    if exp_path.is_file():
+        candidates.append(exp_path)
+    elif exp_path.is_dir():
+        local_core = exp_path / "nami-core.exports"
+        if local_core.is_file():
+            candidates.append(local_core)
+        elif exp_path.resolve() == DEFAULT_EXPORTS_DIR.resolve() and DEFAULT_CORE_EXPORTS.is_file():
+            candidates.append(DEFAULT_CORE_EXPORTS)
+        elif (exp_path / "kpi-exports.txt").is_file():
+            candidates.append(exp_path / "kpi-exports.txt")
+    deprecated: set[str] = set()
+    for cand in candidates:
+        _, dep = parse_core_exports_file(cand)
+        deprecated.update(dep)
+    return frozenset(deprecated)
+
+
 def load_kpi_allowlist(
     exports_dir: str | os.PathLike[str] | None = None,
     extra_exports: list[str] | None = None,
     *,
     portable: bool = False,
+    strict: bool = False,
 ) -> Callable[[str], bool]:
     """Build strict closed kext KPI export predicate from `xnu/src/config/*.exports` or `kpi-exports.txt`.
 
@@ -807,6 +861,8 @@ def load_kpi_allowlist(
       minimal compiler runtime helpers (no `FROM_MACROS`).
     - When `portable=False` (`build-bound` / legacy unstamped): permits all arm64 `config/*.exports`,
       explicitly listed `tools/nami-core.exports`, and `FROM_MACROS`.
+    - When `strict=True` (SYS-73): refuses symbols in `[deprecated]` of `tools/nami-core.exports`.
+      Default `strict=False` permits `[deprecated]` so released KPI v2 `.kext` binaries keep linking.
     """
     names: set[str] = set(PORTABLE_RUNTIME_HELPERS if portable else FROM_MACROS)
     globs: list[str] = []
@@ -841,9 +897,19 @@ def load_kpi_allowlist(
         raise KextLinkError(f"KPI export allowlist not found in {exp_path}")
 
     for f in files:
+        in_deprecated = False
         for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
             clean = line.split("#", 1)[0].strip()
             if not clean:
+                continue
+            low = clean.lower()
+            if low == "[deprecated]":
+                in_deprecated = True
+                continue
+            if low == "[active]":
+                in_deprecated = False
+                continue
+            if strict and in_deprecated:
                 continue
             for token in clean.split(":"):
                 sym = token.strip()
@@ -869,10 +935,12 @@ def dump_kpi_export_list(
     exports_dir: str | os.PathLike[str] | None = None,
     *,
     portable: bool = True,
+    include_deprecated: bool = False,
 ) -> list[str]:
     """Return sorted deduplicated export patterns from `xnu/src/config/*.exports` + `nami-core.exports`.
 
-    Defaults to `portable=True` (public Apple exports + `tools/nami-core.exports` only) for `nami-kext-sdk`.
+    Defaults to `portable=True` and `include_deprecated=False` (active public Apple exports +
+    active `tools/nami-core.exports` only) for `nami-kext-sdk`.
     """
     exp_path = Path(exports_dir) if exports_dir else DEFAULT_EXPORTS_DIR
     excl_pat = (
@@ -885,9 +953,19 @@ def dump_kpi_export_list(
     if exp_path.resolve() == DEFAULT_EXPORTS_DIR.resolve() and DEFAULT_CORE_EXPORTS.is_file():
         files.append(DEFAULT_CORE_EXPORTS)
     for f in files:
+        in_deprecated = False
         for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
             clean = line.split("#", 1)[0].strip()
             if not clean:
+                continue
+            low = clean.lower()
+            if low == "[deprecated]":
+                in_deprecated = True
+                continue
+            if low == "[active]":
+                in_deprecated = False
+                continue
+            if in_deprecated and not include_deprecated:
                 continue
             for token in clean.split(":"):
                 sym = token.strip()
@@ -1128,6 +1206,7 @@ def _resolve_sym_va(
     kernel_syms: dict[str, int],
     allow_fn: Callable[[str], bool],
     allow_private: bool,
+    deprecated_syms: frozenset[str] = frozenset(),
 ) -> int:
     if sym.is_common:
         return lay.common_va[sym.index]
@@ -1148,6 +1227,11 @@ def _resolve_sym_va(
         if name not in kernel_syms:
             raise KextLinkError(f"{lay.kext.path}: unresolved external symbol '{name}'")
         if not allow_private and not allow_fn(name):
+            if name in deprecated_syms:
+                raise KextLinkError(
+                    f"{lay.kext.path}: disallowed [deprecated] kernel symbol '{name}' "
+                    f"(--strict mode; migrate to active core/ KPI v2 API)"
+                )
             raise KextLinkError(
                 f"{lay.kext.path}: disallowed private kernel symbol '{name}' "
                 f"(not in xnu/src/config/*.exports or core/nami_kpi)"
@@ -1422,6 +1506,7 @@ def prelink_kexts(
     allow_unstamped: bool = False,
     depends_map: dict[str, set[str] | list[str]] | None = None,
     emit_deps: bool | None = None,
+    strict: bool = False,
 ) -> tuple[bytes, dict]:
     """Prelink one or more `.kext` objects above `base_va` and return `(blob, info)`."""
     if not kext_paths:
@@ -1441,8 +1526,9 @@ def prelink_kexts(
     if expected_abi is None:
         expected_abi = binary_abi if binary_abi is not None else read_header_kpi_abi_version()
 
-    bb_allow_fn = load_kpi_allowlist(exports_dir=exports_dir, extra_exports=extra_exports, portable=False)
-    portable_allow_fn = load_kpi_allowlist(exports_dir=exports_dir, extra_exports=extra_exports, portable=True)
+    bb_allow_fn = load_kpi_allowlist(exports_dir=exports_dir, extra_exports=extra_exports, portable=False, strict=strict)
+    portable_allow_fn = load_kpi_allowlist(exports_dir=exports_dir, extra_exports=extra_exports, portable=True, strict=strict)
+    deprecated_syms = load_deprecated_core_exports(exports_dir=exports_dir) if strict else frozenset()
 
     parsed: list[ParsedKext] = []
     seen_names: set[str] = set()
@@ -1473,6 +1559,21 @@ def prelink_kexts(
 
     check_build_id(parsed, kernel_syms, kernel_uuid=kernel_uuid, allow_unstamped=allow_unstamped)
     check_platform_abi(parsed, kernel_syms)
+
+    if strict and not allow_private and deprecated_syms:
+        dep_errors: list[str] = []
+        for k in parsed:
+            bad = sorted({
+                s.name for s in k.symbols
+                if s.is_undef and s.name and s.name in deprecated_syms and s.name in kernel_syms
+            })
+            if bad:
+                dep_errors.append(
+                    f"{k.path}: kext '{k.meta_name}@{k.meta_version}' imports [deprecated] core symbol(s) "
+                    f"under --strict: {', '.join(bad)}"
+                )
+        if dep_errors:
+            raise KextLinkError("\n".join(dep_errors))
 
     include_deps = (kernel_syms.build_policy >= 1) if emit_deps is None else bool(emit_deps)
     manifest_raw_size = MANIFEST_SIZE + len(parsed) * ENTRY_SIZE + (len(parsed) * 8 if include_deps else 0)
@@ -1989,6 +2090,7 @@ def main() -> int:
     p_chk = sub.add_parser("check", help="validate .kext ABI and KPI symbols against a base kernel")
     p_chk.add_argument("--kernel", required=True)
     p_chk.add_argument("--exports-dir", default=None)
+    p_chk.add_argument("--strict", action="store_true", help="reject [deprecated] core KPI exports (SYS-73)")
     p_chk.add_argument("kexts", nargs="+")
 
     p_pre = sub.add_parser("prelink", help="prelink .kexts at --base-va into a NAMIKEXT blob")
@@ -1997,6 +2099,7 @@ def main() -> int:
     p_pre.add_argument("--out", required=True)
     p_pre.add_argument("--exports-dir", default=None)
     p_pre.add_argument("--allow-abi-mismatch", action="store_true")
+    p_pre.add_argument("--strict", action="store_true", help="reject [deprecated] core KPI exports (SYS-73)")
     p_pre.add_argument("kexts", nargs="+")
 
     args = ap.parse_args()
@@ -2025,7 +2128,13 @@ def main() -> int:
                 print(f"    U {s}")
             return 0
         if args.cmd == "check":
-            _, info = prelink_kexts(args.kernel, args.kexts, base_va=0xFFFFFE0008000000, exports_dir=args.exports_dir)
+            _, info = prelink_kexts(
+                args.kernel,
+                args.kexts,
+                base_va=0xFFFFFE0008000000,
+                exports_dir=args.exports_dir,
+                strict=args.strict,
+            )
             for k in info["kexts"]:
                 secs = k["sections"]
                 print(
@@ -2043,6 +2152,7 @@ def main() -> int:
                 base_va=base_va,
                 exports_dir=args.exports_dir,
                 allow_abi_mismatch=args.allow_abi_mismatch,
+                strict=args.strict,
             )
             Path(args.out).write_bytes(blob)
             print(f"prelinked {info['count']} kext(s) -> {args.out} ({len(blob)} bytes, crc32={info['manifest_crc32']})")

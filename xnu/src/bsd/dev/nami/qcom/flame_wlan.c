@@ -40,7 +40,7 @@ void flame_wlan_kern_link(bool up, const struct fw_link *info);
 void flame_wlan_kern_rssi(int16_t rssi, uint16_t tx_rate, const uint8_t bssid[6]);
 void flame_wlan_kern_rx(const uint8_t *frame, size_t len);
 void flame_sta_init(void);              /* bsd/dev/flame_sta.c */
-void redwood_net_init(void);            /* bsd/dev/redwood_net.c: its boot-args */
+#include "nami_runtime.h"
 
 /* as bsd/dev/flame_sta.c declares it (topaz_wlan_bss) */
 struct flame_wlan_bss {
@@ -478,7 +478,7 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		ours = fw_link_up && memcmp(q.bssid, fw_link.bssid, 6) == 0;
 		lck_mtx_unlock(&fw_lock);
 		if (ours) {
-			redwood_apple80211_signal(q.rssi, q.tx_rate != 0 ? q.tx_rate : 54);
+			(void)nami_wlan_80211_ctl(NAMI_WLAN_80211_SIGNAL, q.rssi, (int)(q.tx_rate != 0 ? q.tx_rate : 54), NULL, 0);
 		}
 		break;
 	}
@@ -595,7 +595,7 @@ flame_wlan_kern_rssi(int16_t rssi, uint16_t tx_rate, const uint8_t bssid[6])
 	bool ours = fw_link_up && memcmp(bssid, fw_link.bssid, 6) == 0;
 	lck_mtx_unlock(&fw_lock);
 	if (ours) {
-		redwood_apple80211_signal(rssi, tx_rate != 0 ? tx_rate : 54);
+		(void)nami_wlan_80211_ctl(NAMI_WLAN_80211_SIGNAL, rssi, (int)(tx_rate != 0 ? tx_rate : 54), NULL, 0);
 	}
 }
 
@@ -639,7 +639,7 @@ flame_wlan_init(void)
 		return;
 	}
 	devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "wlan");
-	redwood_net_init();
+	(void)nami_wlan_net_ctl(NAMI_WLAN_NET_INIT, false, 0, NULL, NULL);
 	flame_sta_init();
 	printf("flame wlan: /dev/wlan ready (major %d)\n", major);
 }

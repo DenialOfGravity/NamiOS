@@ -81,10 +81,7 @@ int sweet_vproxy_muted(void);
 extern void sweet_voice_wake(void);
 uint32_t sweet_vproxy_rate(void);
 /* 1091: mode 2, the call's PCM to/from userland (bsd/dev/sweet_voicedev.c, /dev/redwood-voice) */
-extern void sweet_voicedev_call(bool up, uint32_t rate, int mode);
-extern void sweet_voicedev_dl(const int16_t *s, uint32_t n, uint64_t mach);
-extern void sweet_voicedev_ul(int16_t *out, uint32_t n);
-extern uint32_t sweet_voicedev_rate_wanted(void);
+#include "nami_runtime.h"
 
 #define SAY(...)                printf("SWEET VOICE PROXY: " __VA_ARGS__)
 
@@ -362,8 +359,8 @@ sweet_vproxy_prepare(int mode, uint32_t opts)
 	bzero(&px.started, sizeof(px.started));
 	px.mode = mode;
 	px.rate = (opts & OPT_8K) ? 8000 : 16000;
-	if (mode == 2 && sweet_voicedev_rate_wanted() != 0) {
-		px.rate = sweet_voicedev_rate_wanted();         /* 1091: the plug-in's REDWOOD_VOICE_SET_RATE */
+	if (mode == 2 && nami_voicedev_rate_wanted() != 0) {
+		px.rate = nami_voicedev_rate_wanted();         /* 1091: the plug-in's REDWOOD_VOICE_SET_RATE */
 	}
 	px.samples = px.rate / 100;
 	px.bytes = px.samples * 2;
@@ -742,7 +739,7 @@ dl_frame(unsigned slot)
 				x[i] = gain_apply(x[i], g12);   /* 1450 (TEL-04): kern.sweet_voice_proxy_gain_dl */
 			}
 		}
-		sweet_voicedev_dl(x, n, at);    /* 1091: to /dev/redwood-voice, not played here */
+		nami_voicedev_dl(x, n, at);    /* 1091: to /dev/redwood-voice, not played here */
 		return;
 	}
 	for (uint32_t i = 0; i < n; i++) {
@@ -950,7 +947,7 @@ ul_frame(unsigned slot)
 	if (px.mode == 2) {
 		int16_t pcm[160];
 
-		sweet_voicedev_ul(pcm, n);      /* 1091: from /dev/redwood-voice (silence when nothing is there) */
+		nami_voicedev_ul(pcm, n);      /* 1091: from /dev/redwood-voice (silence when nothing is there) */
 		for (uint32_t i = 0; i < n; i++) {
 			int32_t a;
 
@@ -1385,14 +1382,14 @@ sweet_vproxy_run(void)
 	__atomic_store_n(&thread_runs, true, __ATOMIC_RELEASE);
 	running = true;
 	if (px.mode == 2) {
-		sweet_voicedev_call(true, px.rate, px.mode);    /* 1091: before the first frame */
+		nami_voicedev_call(true, px.rate, px.mode);    /* 1091: before the first frame */
 	}
 	if (kernel_thread_start(paced ? px_thread_paced : px_thread, NULL, &thread) != KERN_SUCCESS) {
 		__atomic_store_n(&thread_runs, false, __ATOMIC_RELEASE);
 		running = false;
 		redwood_sound_call_mode(false);
 		if (px.mode == 2) {
-			sweet_voicedev_call(false, 0, 0);
+			nami_voicedev_call(false, 0, 0);
 		}
 		SAY("FALLBACK: no data thread\n");
 		return false;
@@ -1422,7 +1419,7 @@ sweet_vproxy_stop(const char *why)
 			SAY("CRITICAL: data thread did not stop within 1500 ms; marking proxy faulted and skipping undo()\n");
 		}
 		if (px.mode == 2) {
-			sweet_voicedev_call(false, 0, 0);       /* 1091: a blocked reader returns 0 bytes */
+			nami_voicedev_call(false, 0, 0);       /* 1091: a blocked reader returns 0 bytes */
 		}
 		redwood_sound_call_mode(false);
 		if (!still_running) {

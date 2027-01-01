@@ -293,21 +293,21 @@ static struct {
 static inline uint32_t
 icp_rd(vm_offset_t base, uint32_t off)
 {
-	sweet_mmio_enter("icp_rd", (uint64_t)off);
+	nami_mmio_enter("icp_rd", (uint64_t)off);
 	uint32_t v = *(volatile uint32_t *)(base + off);
 	__asm__ volatile("dmb oshld" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
 static inline void
 icp_wr(vm_offset_t base, uint32_t off, uint32_t val)
 {
-	sweet_mmio_enter("icp_wr", (uint64_t)off);
+	nami_mmio_enter("icp_wr", (uint64_t)off);
 	__asm__ volatile("dsb oshst" ::: "memory");
 	*(volatile uint32_t *)(base + off) = val;
 	__asm__ volatile("dsb oshst" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 static inline void

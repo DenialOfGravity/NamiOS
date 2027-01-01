@@ -82,6 +82,7 @@
 #include "nami_pdp.h"
 #include "nami_baseband.h"
 #include "nami_kpi.h"
+#include "nami_runtime.h"
 
 static void sweet_qmux_vocoder_note(uint32_t rate_hz, int up);  /* 1093: from the audio driver at a call's start and end */
 static int qmi_vocoder = 1, qmi_voc_type = 0x10, qmi_codec_ind = 0, qmi_codec_tlv = 0x11;   /* 1093, 1450 (TEL-04) */
@@ -1466,7 +1467,7 @@ send_to(unsigned pipe, uint32_t sess, const uint8_t *f, uint32_t n)
 	}
 	log_frame(pipe, sess, "->CC", f, n);
 	nframes_out++;
-	int e = SweetABPDeliver(pipe, sess, f, n);
+	int e = nami_abp_deliver(pipe, sess, f, n);
 	if (e) {
 		static unsigned told;
 		if (told++ < 20) {
@@ -2997,10 +2998,10 @@ static void
 bbr_publish(int up)
 {
 	if (bbr_unpub) {
-		int e = SweetABPPublish(up != 0, up ? "bbreset: modem back" : "bbreset: modem down");
+		int e = nami_abp_ctl(NAMI_ABP_OP_PUBLISH, up != 0, 0, up ? "bbreset: modem back" : "bbreset: modem down");
 		LOG("bbreset: %s the stand-ins (%d, emulated reset #%u)\n", up ? "publish" : "un-publish", e, bbresets);
 	} else {
-		SweetABPBasebandMessage(up ? 0xe3ff8001u : 0xe3ff8000u);
+		(void)nami_abp_ctl(NAMI_ABP_OP_BASEBAND_MSG, false, up ? 0xe3ff8001u : 0xe3ff8000u, NULL);
 		LOG("bbreset: AppleBaseband message %s (emulated reset #%u)\n", up ? "alive" : "reset detected", bbresets);
 	}
 }
@@ -3879,13 +3880,13 @@ d_call_down(unsigned mux, const char *why)
 	if (!D->mx[mux].up || d_mux_handles(mux)) {
 		return;
 	}
-	int u = sweet_pdp_mux_unit(mux);
+	int u = nami_pdp_ctl(NAMI_PDP_OP_MUX_UNIT, mux, 0, NULL);
 	D->mx[mux].up = 0;
 	D->mx[mux].gw = 0;
 	dst.downs++;
 	sweet_ipa_call(mux, 0, 0);
 	if (u >= 0) {
-		(void)sweet_pdp_link((uint32_t)u, 0);
+		(void)nami_pdp_ctl(NAMI_PDP_OP_LINK, (uint32_t)u, 0, NULL);
 	}
 	LOG("data: call down: mux %u, no live handle (%s): sweet_ipa_call(%u, 0), pdp_ip%d link down\n", mux, why, mux, u);
 }
@@ -3900,11 +3901,11 @@ d_call_up(struct cl *c, uint32_t hd)
 		    pipe_name[c->pipe], c->sess, c->cid, hd);
 		return;
 	}
-	int u = sweet_pdp_mux_unit(mux);
+	int u = nami_pdp_ctl(NAMI_PDP_OP_MUX_UNIT, mux, 0, NULL);
 	D->mx[mux].up = 1;
 	dst.ups++;
 	if (u >= 0) {
-		(void)sweet_pdp_link((uint32_t)u, 1);
+		(void)nami_pdp_ctl(NAMI_PDP_OP_LINK, (uint32_t)u, 1, NULL);
 	}
 	sweet_ipa_call(mux, 1, D->mx[mux].gw);
 	LOG("data: call up: %s/%u WDS cid %u handle 0x%x mux %u -> pdp_ip%d link up, sweet_ipa_call(%u, 1)\n", pipe_name[c->pipe],
@@ -3966,18 +3967,18 @@ d_handle_del(struct dcl *x, uint32_t hd)
 static void
 d_mux_map(unsigned mux)
 {
-	if (!mux || sweet_pdp_mux_unit(mux) >= 0) {
+	if (!mux || nami_pdp_ctl(NAMI_PDP_OP_MUX_UNIT, mux, 0, NULL) >= 0) {
 		return;
 	}
 	for (uint32_t u = 0; u < SWEET_PDP_NUNITS; u++) {
 		int busy = 0;
 		for (int i = 0; i < NCL; i++) {
-			busy |= cl[i].used && cl[i].dat && D->d[i].mux && sweet_pdp_mux_unit(D->d[i].mux) == (int)u;
+			busy |= cl[i].used && cl[i].dat && D->d[i].mux && nami_pdp_ctl(NAMI_PDP_OP_MUX_UNIT, D->d[i].mux, 0, NULL) == (int)u;
 		}
 		if (!busy) {
 			dst.muxmap++;
 			LOG("data: CommCenter bound mux %u, not in kern.sweet_pdp_mux: pdp_ip%u carries it from now on\n", mux, u);
-			(void)sweet_pdp_set_mux(u, mux);
+			(void)nami_pdp_ctl(NAMI_PDP_OP_SET_MUX, u, mux, NULL);
 			return;
 		}
 	}
@@ -6974,7 +6975,7 @@ update_ready(void)
 	}
 	ready = ok;
 	ready_at_ms = ok ? sbb_ms() : 0;        /* 1265 */
-	sweet_abp_set_ready(ok != 0, ok ? "kernel router (modem DMS, NAS and UIM servers known)" :
+	(void)nami_abp_ctl(NAMI_ABP_OP_SET_READY, ok != 0, 0, ok ? "kernel router (modem DMS, NAS and UIM servers known)" :
 	    "kernel router (a modem DMS/NAS/UIM server missing)");
 }
 

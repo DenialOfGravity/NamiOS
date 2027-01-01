@@ -37,6 +37,7 @@ struct nami_gpu_surface_ops {
 
 extern const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 
+const struct nami_gpu_surface_ops *nami_gpu_surface_ops_get(void);
 int nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops);
 
 /*
@@ -125,11 +126,7 @@ struct nami_gpu_caps {
 
 extern uint32_t nami_gpu_hw_flags;
 
-static inline bool
-nami_gpu_is_coherent_dma(void)
-{
-	return (__atomic_load_n(&nami_gpu_hw_flags, __ATOMIC_ACQUIRE) & NAMI_GPU_CAP_COHERENT_DMA) != 0u;
-}
+bool nami_gpu_is_coherent_dma(void);
 
 typedef void (*nami_gpu_caps_observer_t)(const struct nami_gpu_caps *caps);
 
@@ -195,12 +192,13 @@ struct nami_gpu_accel_ops {
 
 extern const struct nami_gpu_accel_ops *nami_gpu_accel_ops_ptr;
 
+const struct nami_gpu_accel_ops *nami_gpu_accel_ops_get(void);
 int nami_gpu_accel_register(const struct nami_gpu_accel_ops *ops);
 
 static inline const struct nami_gpu_accel_ops *
 nami_gpu_accel(void)
 {
-	return __atomic_load_n(&nami_gpu_accel_ops_ptr, __ATOMIC_ACQUIRE);
+	return nami_gpu_accel_ops_get();
 }
 
 /* Generic IOAcceleratorES client hooks called by GPU driver kexts (SYS-67). */
@@ -319,39 +317,40 @@ struct nami_gpu_scanout_ops {
 
 extern const struct nami_gpu_scanout_ops *nami_gpu_scanout_ops_ptr;
 
+const struct nami_gpu_scanout_ops *nami_gpu_scanout_ops_get(void);
 int nami_gpu_scanout_register(const struct nami_gpu_scanout_ops *ops);
 
 static inline const struct nami_gpu_scanout_ops *
 nami_gpu_scanout(void)
 {
-	return __atomic_load_n(&nami_gpu_scanout_ops_ptr, __ATOMIC_ACQUIRE);
+	return nami_gpu_scanout_ops_get();
 }
 
 static inline bool
 nami_gpu_fence_done(uint32_t fence)
 {
-	const struct nami_gpu_surface_ops *ops = __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_gpu_surface_ops *ops = nami_gpu_surface_ops_get();
 	return (ops != NULL && ops->fence_done != NULL) ? ops->fence_done(fence) : true;
 }
 
 static inline int
 nami_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
 {
-	const struct nami_gpu_surface_ops *ops = __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_gpu_surface_ops *ops = nami_gpu_surface_ops_get();
 	return (ops != NULL && ops->wait_fence_ns != NULL) ? ops->wait_fence_ns(fence, timeout_ns) : 0;
 }
 
 static inline unsigned
 nami_gpu_submit_ring(void)
 {
-	const struct nami_gpu_surface_ops *ops = __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_gpu_surface_ops *ops = nami_gpu_surface_ops_get();
 	return (ops != NULL && ops->submit_ring != NULL) ? ops->submit_ring() : 0;
 }
 
 static inline int
 nami_gpu_pool_alloc(uint64_t bytes, uint64_t *pa)
 {
-	const struct nami_gpu_surface_ops *ops = __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_gpu_surface_ops *ops = nami_gpu_surface_ops_get();
 	if (ops == NULL || ops->pool_alloc == NULL) {
 		if (pa != NULL) {
 			*pa = 0;
@@ -364,7 +363,7 @@ nami_gpu_pool_alloc(uint64_t bytes, uint64_t *pa)
 static inline void
 nami_gpu_prewake(int why)
 {
-	const struct nami_gpu_surface_ops *ops = __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_gpu_surface_ops *ops = nami_gpu_surface_ops_get();
 	if (ops != NULL && ops->prewake != NULL) {
 		ops->prewake(why);
 	}

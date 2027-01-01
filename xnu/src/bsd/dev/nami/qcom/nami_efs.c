@@ -29,7 +29,7 @@
 #include "nami_kpi.h"
 
 #include "nami_qcom_soc.h"
-extern int sweet_vfs_mkdir(const char *path, int mode);
+#include "nami_runtime.h"
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -935,7 +935,7 @@ tftp_open_path(const char *path, bool write, off_t *sz_out)
 			}
 		}
 		if (write) {
-			(void)sweet_vfs_mkdir(TFTP_RW_DIR, 0755);
+			(void)nami_vfs_op(NAMI_VFS_OP_MKDIR, TFTP_RW_DIR, NULL, 0755);
 			if (vnode_open(mapped, O_CREAT | O_TRUNC | O_NOFOLLOW | FWRITE, 0644, 0, &vp, ctx) != 0) {
 				return NULLVP;
 			}

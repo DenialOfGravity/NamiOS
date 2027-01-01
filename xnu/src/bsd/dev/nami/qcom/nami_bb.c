@@ -226,8 +226,7 @@ static uint32_t ipcc_intid;
 #define DB_LPASS_GLINK          ((IPCC_CLIENT_LPASS << 16) | 0u)
 #define DB_LPASS_SMP2P          ((IPCC_CLIENT_LPASS << 16) | 2u)
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
-extern volatile int sweet_display_off;
-extern uint32_t sweet_pm_idle_flags;
+#include "nami_runtime.h"
 void sbb_wake(void);
 void sweet_ipcc_init(void);
 void sweet_ipcc_register_adsp(void (*wake_fn)(void));
@@ -246,7 +245,7 @@ static bool ipcc_irq_on;
 static volatile bool ipcc_irq_armed;    /* 1310: the IPCC SPI is unmasked (an IPCC signal will wake us) */
 static volatile bool ipcc_mpss_pending; /* PWR-14: MPSS doorbell seen on IPCC IRQ, not yet drained */
 static bool ipcc_syssleep_lpass_masked; /* PWR-14: LPASS IPCC signals disabled while AP is asleep */
-extern uint32_t sweet_wake_opt;         /* 1310 (bsd/dev/sweet_wakeprof.c) */
+/* wake_opt via nami_runtime.h */
 bool sweet_ipcc_irq_live(void);
 static void (* volatile ipcc_adsp_wake)(void);
 static uint32_t ipcc_adsp_glink, ipcc_adsp_smp2p, ipcc_mpss_glink;
@@ -279,35 +278,35 @@ wr32(vm_offset_t va, uint32_t v)
 static inline uint32_t
 ipcc_rd(uint32_t off)
 {
-	sweet_mmio_enter("ipcc_rd", sbb_ipcc_pa + off);
+	nami_mmio_enter("ipcc_rd", sbb_ipcc_pa + off);
 	uint32_t v = rd32(ipcc_va + off);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
 static inline void
 ipcc_wr(uint32_t off, uint32_t v)
 {
-	sweet_mmio_enter("ipcc_wr", sbb_ipcc_pa + off);
+	nami_mmio_enter("ipcc_wr", sbb_ipcc_pa + off);
 	wr32(ipcc_va + off, v);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 static inline uint32_t
 tcsr_rd(void)
 {
-	sweet_mmio_enter("tcsr_rd", sbb_tcsr_pa);
+	nami_mmio_enter("tcsr_rd", sbb_tcsr_pa);
 	uint32_t v = rd32(tcsr_va);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
 static inline void
 tcsr_wr(uint32_t v)
 {
-	sweet_mmio_enter("tcsr_wr", sbb_tcsr_pa);
+	nami_mmio_enter("tcsr_wr", sbb_tcsr_pa);
 	wr32(tcsr_va, v);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 static inline uint16_t
@@ -448,7 +447,7 @@ sweet_ipcc_drain(void)
 	if (!unknown) {
 		ipcc_mpss_pending = false;
 	}
-	if (ipcc_irq_on && !unknown && (sweet_pm_idle_flags & 8)) {
+	if (ipcc_irq_on && !unknown && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 8)) {
 		ipcc_irq_armed = true;
 		nami_kpi_irq_set_mask(ipcc_intid, false);
 	}
@@ -472,7 +471,7 @@ sweet_ipcc_drain(void)
 bool
 sweet_ipcc_irq_live(void)
 {
-	return ipcc_irq_on && (sweet_pm_idle_flags & 8) && ipcc_irq_armed;
+	return ipcc_irq_on && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 8) && ipcc_irq_armed;
 }
 
 /*
@@ -517,7 +516,7 @@ sweet_ipcc_syssleep_enter(void)
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	if (ipcc_irq_on && !ipcc_irq_armed && !ipcc_mpss_pending && (sweet_pm_idle_flags & 8)) {
+	if (ipcc_irq_on && !ipcc_irq_armed && !ipcc_mpss_pending && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 8)) {
 		ipcc_irq_armed = true;
 		nami_kpi_irq_set_mask(ipcc_intid, false);
 	}
@@ -535,14 +534,14 @@ sweet_ipcc_syssleep_exit(void)
 	}
 }
 
-extern uint32_t sweet_syssleep_last_wake(uint32_t *sleep_no);  /* PWR-22 (sweet_power.c) */
+/* nami_syssleep_last_wake from nami_runtime.h */
 static volatile uint32_t mw_arm;
 void sweet_ipcc_syssleep_post_wake(void);
 void
 sweet_ipcc_syssleep_post_wake(void)
 {
 	uint32_t no = 0;
-	if (ipcc_intid != 0 && sweet_syssleep_last_wake(&no) == ipcc_intid) {
+	if (ipcc_intid != 0 && nami_syssleep_last_wake(&no) == ipcc_intid) {
 		os_atomic_store(&mw_arm, no + 1, relaxed);
 	}
 	sweet_ipcc_drain();
@@ -2002,16 +2001,16 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 		uint32_t us;
 		if (gl.desc == 0) {
 			us = 100000;
-		} else if (sweet_pm_idle_flags & 8) {
+		} else if (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 8) {
 			if (idle_ms < 150 && !ipcc_irq_on) {
 				us = 1000;
 			} else if (idle_ms < 2000) {
 				us = 10000;
 			} else {
-				uint32_t deep_us = sweet_display_off ? 50000u : 20000u;
+				uint32_t deep_us = nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? 50000u : 20000u;
 				us = idle_us > deep_us ? idle_us : deep_us;
 			}
-			if ((sweet_wake_opt & 2) && sweet_ipcc_irq_live() && us < 250000) {
+			if ((nami_rt_param_get(NAMI_RT_WAKE_OPT) & 2) && sweet_ipcc_irq_live() && us < 250000) {
 				us = 250000;    /* 1310: the IPCC IRQ wakes us; the timeout is only a fallback */
 			}
 		} else {

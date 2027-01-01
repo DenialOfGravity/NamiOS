@@ -26,6 +26,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "nami_abi.h"
+#include "nami_runtime.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -63,19 +64,19 @@ void sweet_btbridge_to_host(const uint8_t *buf, unsigned len);
 static inline bool
 nami_bt_kernel_mode(void)
 {
-	return sweet_btbridge_kernel_on();
+	return nami_btbridge_xfer(NAMI_BTBRIDGE_KERNEL_ON, NULL, NULL, 0, NULL) != 0;
 }
 
 static inline int
 nami_bt_from_host(uint8_t *buf, unsigned cap, unsigned *n)
 {
-	return sweet_btbridge_from_host(buf, cap, n);
+	return nami_btbridge_xfer(NAMI_BTBRIDGE_FROM_HOST, buf, NULL, cap, n);
 }
 
 static inline void
 nami_bt_to_host(const uint8_t *buf, unsigned len)
 {
-	sweet_btbridge_to_host(buf, len);
+	(void)nami_btbridge_xfer(NAMI_BTBRIDGE_TO_HOST, NULL, buf, len, NULL);
 }
 
 #ifdef __cplusplus

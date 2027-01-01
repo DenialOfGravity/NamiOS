@@ -26,6 +26,13 @@ static const struct nami_ta_ops *_Atomic nami_ta_cur;
 static int (*_Atomic nami_rpmb_kset_cb)(int value);
 static int (*_Atomic nami_fpc_kset_cb)(int value);
 
+_Static_assert(sizeof(struct nami_bio_daemon_ops) == sizeof(struct nami_fpcd_ops),
+    "nami_bio_daemon_ops must match nami_fpcd_ops layout");
+_Static_assert(sizeof(struct nami_tee_fs_ops) == sizeof(struct nami_qsee_fs_ops),
+    "nami_tee_fs_ops must match nami_qsee_fs_ops layout");
+_Static_assert(sizeof(struct nami_bio_irq_ops) == sizeof(struct nami_fpc_irq_ops),
+    "nami_bio_irq_ops must match nami_fpc_irq_ops layout");
+
 int
 nami_fpcd_register(const struct nami_fpcd_ops *ops)
 {
@@ -36,6 +43,21 @@ nami_fpcd_register(const struct nami_fpcd_ops *ops)
 	os_atomic_store(&nami_fpcd_cur, ops, release);
 	if (os_atomic_xchg(&nami_fpcd_boot_pending, false, acq_rel) && ops->boot_start != NULL) {
 		ops->boot_start();
+	}
+	return 0;
+}
+
+int
+nami_bio_daemon_register(const struct nami_bio_daemon_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_bio_daemon_ops", ops, NAMI_BIO_DAEMON_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	const struct nami_fpcd_ops *fpcd = (const struct nami_fpcd_ops *)(const void *)ops;
+	os_atomic_store(&nami_fpcd_cur, fpcd, release);
+	if (os_atomic_xchg(&nami_fpcd_boot_pending, false, acq_rel) && fpcd->boot_start != NULL) {
+		fpcd->boot_start();
 	}
 	return 0;
 }
@@ -52,6 +74,17 @@ nami_qsee_fs_register(const struct nami_qsee_fs_ops *ops)
 }
 
 int
+nami_tee_fs_register(const struct nami_tee_fs_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_tee_fs_ops", ops, NAMI_TEE_FS_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&nami_qsee_fs_cur, (const struct nami_qsee_fs_ops *)(const void *)ops, release);
+	return 0;
+}
+
+int
 nami_fpc_irq_register(const struct nami_fpc_irq_ops *ops)
 {
 	ops = NAMI_ABI_ADOPT("nami_fpc_irq_ops", ops, NAMI_FPC_IRQ_OPS_ABI_VERSION);
@@ -59,6 +92,17 @@ nami_fpc_irq_register(const struct nami_fpc_irq_ops *ops)
 		return EINVAL;
 	}
 	os_atomic_store(&nami_fpc_irq_cur, ops, release);
+	return 0;
+}
+
+int
+nami_bio_irq_register(const struct nami_bio_irq_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_bio_irq_ops", ops, NAMI_BIO_IRQ_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	os_atomic_store(&nami_fpc_irq_cur, (const struct nami_fpc_irq_ops *)(const void *)ops, release);
 	return 0;
 }
 
@@ -85,6 +129,12 @@ nami_touchid_register_rpmb_kset(int (*fn)(int value))
 
 void
 nami_touchid_register_fpc_kset(int (*fn)(int value))
+{
+	os_atomic_store(&nami_fpc_kset_cb, fn, release);
+}
+
+void
+nami_touchid_register_bio_kset(int (*fn)(int value))
 {
 	os_atomic_store(&nami_fpc_kset_cb, fn, release);
 }
@@ -177,6 +227,23 @@ nami_fpc_wait_edge(int ms)
 {
 	const struct nami_fpc_irq_ops *ops = os_atomic_load(&nami_fpc_irq_cur, acquire);
 	return (ops != NULL && ops->wait_edge != NULL) ? ops->wait_edge(ms) : -1;
+}
+
+int64_t
+nami_bio_irq_ctl(uint32_t op, int arg)
+{
+	switch (op) {
+	case NAMI_BIO_IRQ_COUNT:
+		return (int64_t)(uint64_t)nami_fpc_irq_count();
+	case NAMI_BIO_IRQ_LEVEL:
+		return (int64_t)nami_fpc_level();
+	case NAMI_BIO_IRQ_WAIT:
+		return (int64_t)nami_fpc_wait(arg);
+	case NAMI_BIO_IRQ_WAIT_EDGE:
+		return (int64_t)nami_fpc_wait_edge(arg);
+	default:
+		return -1;
+	}
 }
 
 bool

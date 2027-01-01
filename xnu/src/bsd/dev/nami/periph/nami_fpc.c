@@ -82,7 +82,7 @@ static volatile uint64_t fpc_win_t;             /* start of the current FPC_STOR
 static uint64_t fpc_storm_abs;                  /* FPC_STORM_MS in mach time units, set when the irq is enabled */
 static volatile uint64_t fpc_irq_t[8];  /* mach time of event n, at [n & 7] */
 static int fpc_wait_chan, fpc_log_chan;
-extern uint32_t sweet_pm_idle_flags;
+#include "nami_runtime.h"
 static int fpc_wait_last;
 
 static void
@@ -406,7 +406,7 @@ sysctl_sweet_fpc_wait SYSCTL_HANDLER_ARGS
 			break;
 		}
 		uint64_t until = deadline;
-		if (!fpc_irq_on || fpc_storm_masked || !(sweet_pm_idle_flags & 0x40u)) {
+		if (!fpc_irq_on || fpc_storm_masked || !(nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 0x40u)) {
 			uint64_t step;
 			clock_interval_to_deadline(5, NSEC_PER_MSEC, &step);
 			if (step < until) {
@@ -584,7 +584,7 @@ sweet_fpc_wait_kern(int ms)
 			break;
 		}
 		uint64_t until = deadline;
-		if (!fpc_irq_on || fpc_storm_masked || !(sweet_pm_idle_flags & 0x40u)) {
+		if (!fpc_irq_on || fpc_storm_masked || !(nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 0x40u)) {
 			uint64_t step;
 			clock_interval_to_deadline(5, NSEC_PER_MSEC, &step);
 			if (step < until) {
@@ -666,8 +666,8 @@ sweet_fpc_wait_edge_kern(int ms)
 #include "nami_startup.h"
 #include "nami_touchid.h"
 
-static const struct nami_fpc_irq_ops sweet_fpc_irq_ops = {
-	NAMI_OPS_INIT(NAMI_FPC_IRQ_OPS_ABI_VERSION, struct nami_fpc_irq_ops),
+static const struct nami_bio_irq_ops sweet_fpc_irq_ops = {
+	NAMI_OPS_INIT(NAMI_BIO_IRQ_OPS_ABI_VERSION, struct nami_bio_irq_ops),
 	.irq_count = sweet_fpc_irq_count_kern,
 	.level     = sweet_fpc_level_kern,
 	.wait      = sweet_fpc_wait_kern,
@@ -683,14 +683,14 @@ sweet_fpc_register_early(void)
 	NAMI_SYSCTL_REGISTER(_nami_input, fpc_wait);
 	NAMI_SYSCTL_REGISTER(_nami_input, fpc_wait_edge);
 	NAMI_SYSCTL_REGISTER(_nami_input, fpc_state);
-	nami_fpc_irq_register(&sweet_fpc_irq_ops);
+	nami_bio_irq_register(&sweet_fpc_irq_ops);
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_PROFILE, "fpc-early", sweet_fpc_register_early);
 
 static void
 sweet_fpc_register_hooks(void)
 {
-	nami_touchid_register_fpc_kset(sweet_fpc_kset);
+	nami_touchid_register_bio_kset(sweet_fpc_kset);
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "fpc_hooks", sweet_fpc_register_hooks);
 

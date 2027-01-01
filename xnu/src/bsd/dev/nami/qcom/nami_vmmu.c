@@ -184,13 +184,13 @@ vmu_tlb_flush(void)
 {
 	uint64_t cbp = vmu_cbp();
 	__builtin_arm_dsb(0xb);         /* ISH: the cleaned PTEs before the invalidate */
-	sweet_mmio_enter("vmmu_tlb", vmu_smmu_pa + cbp + 0x610);
+	nami_mmio_enter("vmmu_tlb", vmu_smmu_pa + cbp + 0x610);
 	*vmu_reg(cbp + 0x610) = (uint32_t)vmu_asid;       /* TLBIASID */
 	*vmu_reg(cbp + 0x7f0) = 0;                       /* TLBSYNC */
 	for (int i = 0; i < 100000 && (*vmu_reg(cbp + 0x7f4) & 1); i++) {
 		__builtin_arm_dsb(0xf);
 	}
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	if (*vmu_reg(cbp + 0x7f4) & 1) {
 		printf("SWEET VMMU: CB%d TLBSYNC timeout\n", vmu_cb);
 	}
@@ -1146,13 +1146,13 @@ mdp_tlb_flush_locked(void)
 	uint32_t cb = (uint32_t)mdp_cb;
 	uint64_t cbp = mdp_cbp();
 	__builtin_arm_dsb(0xb);
-	sweet_mmio_enter("mdpmmu_tlb", vmu_smmu_pa + cbp + 0x610);
+	nami_mmio_enter("mdpmmu_tlb", vmu_smmu_pa + cbp + 0x610);
 	*mdp_reg(cbp + 0x610) = cb;             /* TLBIASID */
 	*mdp_reg(cbp + 0x7f0) = 0;              /* TLBSYNC */
 	for (int i = 0; i < 100000 && (*mdp_reg(cbp + 0x7f4) & 1); i++) {
 		__builtin_arm_dsb(0xf);
 	}
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	if (*mdp_reg(cbp + 0x7f4) & 1) {
 		printf("SWEET MDPMMU: CB%u TLBSYNC timeout\n", cb);
 	}
@@ -1330,7 +1330,7 @@ sweet_mdpmmu_enable(void)
 	__builtin_arm_dsb(0xb);
 	mdp_old_sctlr = sctlr;
 	uint64_t ttbr0 = mdp_l1.pa | ((uint64_t)cb << 48);
-	sweet_mmio_enter("mdpmmu_en", vmu_smmu_pa + cbp);
+	nami_mmio_enter("mdpmmu_en", vmu_smmu_pa + cbp);
 	*mdp_reg(cbp + 0x58) = 0xffffffffu;                     /* clear FSR */
 	*mdp_reg(cbp + 0x20) = (uint32_t)ttbr0;                 /* TTBR0 lo */
 	*mdp_reg(cbp + 0x24) = (uint32_t)(ttbr0 >> 32);         /* TTBR0 hi */
@@ -1353,7 +1353,7 @@ sweet_mdpmmu_enable(void)
 	uint32_t rb_tcr = *mdp_reg(cbp + 0x30);
 	uint64_t rb_ttbr = (uint64_t)*mdp_reg(cbp + 0x20) | ((uint64_t)*mdp_reg(cbp + 0x24) << 32);
 	uint32_t rb_fsr = *mdp_reg(cbp + 0x58);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	__atomic_store_n(&mdp_mmu_on, (rb_sctlr & 1) != 0, __ATOMIC_RELEASE);
 	bool on_now = __atomic_load_n(&mdp_mmu_on, __ATOMIC_ACQUIRE);
 	printf("SWEET MDPMMU: CB%u (SMR%u sid %#x mask %#x) enabled: L1 0x%llx TTBR0 0x%llx TCR 0x%x SCTLR 0x%x->0x%x CBAR 0x%x FSR 0x%x (%s)\n",
@@ -1389,7 +1389,7 @@ sweet_mdpmmu_disable(void)
 	}
 	uint32_t cb = (uint32_t)mdp_cb;
 	uint64_t cbp = mdp_cbp();
-	sweet_mmio_enter("mdpmmu_dis", vmu_smmu_pa + cbp);
+	nami_mmio_enter("mdpmmu_dis", vmu_smmu_pa + cbp);
 	*mdp_reg(cbp) = mdp_old_sctlr ? mdp_old_sctlr : 0xe0u;
 	__builtin_arm_dsb(0xf);
 	*mdp_reg(cbp + 0x610) = cb;
@@ -1398,7 +1398,7 @@ sweet_mdpmmu_disable(void)
 		__builtin_arm_dsb(0xf);
 	}
 	uint32_t rb = *mdp_reg(cbp);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	__atomic_store_n(&mdp_mmu_on, false, __ATOMIC_RELEASE);
 	printf("SWEET MDPMMU: CB%u disabled (SCTLR 0x%x)\n", cb, rb);
 	lck_mtx_unlock(&sweet_mdpmmu_lock);

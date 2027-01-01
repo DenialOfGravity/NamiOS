@@ -24,10 +24,8 @@
 #include "nami_fdt.h"
 #include "nami_kpi.h"
 
-extern void sweet_hid_key(int key, int down);
+#include "nami_runtime.h"
 extern void nami_hid_key_phys(int key, int down);
-extern volatile int sweet_display_off;
-extern uint32_t sweet_pm_idle_flags;
 void sweet_keys_init(void);
 
 static uint64_t keys_chnl_pa;
@@ -567,7 +565,7 @@ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
 			}
 			break;
 		}
-		if ((sweet_pm_idle_flags & 0x10u) && i < 64u) {
+		if ((nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 0x10u) && i < 64u) {
 			__asm__ volatile("yield");
 		} else {
 			nami_kpi_delay_us(1);
@@ -593,14 +591,14 @@ keys_still(uint16_t apid, uint16_t base, uint16_t rt, bool known, uint8_t type, 
 	       keys_read(apid, rt, again) && *t == type && *s == sub && *again == val;
 }
 
-extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c) */
+/* 1310 (nami_wakeprof.c) */
 
 static void
 keys_wait(bool held)
 {
 	uint64_t deadline;
-	unsigned ms = ((sweet_pm_idle_flags & 0x10u) && sweet_display_off) ? 50u : 20u;
-	if ((sweet_wake_opt & 0x10u) && !held) {
+	unsigned ms = ((nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 0x10u) && nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) ? 50u : 20u;
+	if ((nami_rt_param_get(NAMI_RT_WAKE_OPT) & 0x10u) && !held) {
 		ms = 50u;       /* 1310: 50 ms whatever the display state (20 ms while a key is held) */
 	}
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
@@ -614,7 +612,7 @@ keys_wait(bool held)
 static void
 keys_note_press(void)
 {
-	if (sweet_display_off) {
+	if (nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 		__atomic_store_n(&keys_off_press, mach_absolute_time(), __ATOMIC_RELEASE);
 	}
 }

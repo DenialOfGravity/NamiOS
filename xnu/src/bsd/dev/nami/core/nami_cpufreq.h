@@ -30,12 +30,13 @@ struct nami_cpufreq_ops {
 
 extern const struct nami_cpufreq_ops *nami_cpufreq_ops_ptr;
 
+const struct nami_cpufreq_ops *nami_cpufreq_ops_get(void);
 int nami_cpufreq_register(const struct nami_cpufreq_ops *ops);
 
 static inline uint32_t
 nami_cpufreq_cur_khz(unsigned dom)
 {
-	const struct nami_cpufreq_ops *ops = __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_cpufreq_ops *ops = nami_cpufreq_ops_get();
 	if (ops == NULL || ops->cur_khz == NULL) {
 		return 0;
 	}
@@ -45,7 +46,7 @@ nami_cpufreq_cur_khz(unsigned dom)
 static inline void
 nami_cpufreq_kick(void)
 {
-	const struct nami_cpufreq_ops *ops = __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_cpufreq_ops *ops = nami_cpufreq_ops_get();
 	if (ops != NULL && ops->kick != NULL) {
 		ops->kick();
 	}
@@ -54,7 +55,7 @@ nami_cpufreq_kick(void)
 static inline unsigned
 nami_cpufreq_ndom(void)
 {
-	const struct nami_cpufreq_ops *ops = __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_cpufreq_ops *ops = nami_cpufreq_ops_get();
 	if (ops == NULL || ops->ndom == NULL) {
 		return 0;
 	}
@@ -64,7 +65,7 @@ nami_cpufreq_ndom(void)
 static inline int
 nami_cpufreq_cpu_dom(unsigned cpu)
 {
-	const struct nami_cpufreq_ops *ops = __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_cpufreq_ops *ops = nami_cpufreq_ops_get();
 	if (ops == NULL || ops->cpu_dom == NULL) {
 		return -1;
 	}
@@ -74,7 +75,7 @@ nami_cpufreq_cpu_dom(unsigned cpu)
 static inline void
 nami_cpufreq_boost(int why)
 {
-	const struct nami_cpufreq_ops *ops = __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_cpufreq_ops *ops = nami_cpufreq_ops_get();
 	if (ops != NULL && ops->boost != NULL) {
 		ops->boost(why);
 	}
@@ -83,7 +84,7 @@ nami_cpufreq_boost(int why)
 static inline int
 nami_cpufreq_bcl_cap(unsigned dom, uint32_t max_khz)
 {
-	const struct nami_cpufreq_ops *ops = __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+	const struct nami_cpufreq_ops *ops = nami_cpufreq_ops_get();
 	if (ops == NULL || ops->bcl_cap == NULL) {
 		return -1;
 	}

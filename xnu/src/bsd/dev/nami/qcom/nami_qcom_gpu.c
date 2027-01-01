@@ -49,10 +49,8 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 int sweet_gpu_pool_alloc_owned_quiet(uint64_t bytes, uint64_t *pa, int owner, int *zeroed, bool quiet);
 void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
-extern int sweet_defer_pbind;
+#include "nami_runtime.h"
 extern int sweet_gpu_pool_log;
-extern int sweet_ui_pbind;
-extern void sweet_ui_appmain_sync(const char *why);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern kern_return_t thread_terminate(thread_t);
@@ -238,10 +236,10 @@ a6_rd(uint64_t pa)
 		return v;
 	}
 	volatile uint32_t *r = gpu_io(pa);
-	sweet_mmio_enter("gpu_rd", pa);        /* 1311: GPU/GMU/MDP registers */
+	nami_mmio_enter("gpu_rd", pa);        /* 1311: GPU/GMU/MDP registers */
 	v = *r;
 	__asm__ volatile ("dmb oshld" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
@@ -253,11 +251,11 @@ a6_wr(uint64_t pa, uint32_t v)
 		return;
 	}
 	volatile uint32_t *r = gpu_io(pa);
-	sweet_mmio_enter("gpu_wr", pa);        /* 1311 */
+	nami_mmio_enter("gpu_wr", pa);        /* 1311 */
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*r = v;
 	__asm__ volatile ("dsb osh" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 /*
@@ -436,7 +434,7 @@ a6_firmware(const char *name, uint32_t *len)
  * (19.6 GB/s voted up) and the present blit 35% slower. BCM command: commit | valid | x (avg) | y (peak).
  * Boot-arg sweetddr=0 leaves them alone.
  */
-extern volatile int sweet_display_off;
+/* display_off via nami_runtime.h */
 static LCK_MTX_DECLARE(gpu_bus_lock, &sweet_gpu_grp);
 static volatile int gpu_bus_is_low;             /* 0 = top, 1 = low */
 static int gpu_bus_sleep_voted;                 /* display-off low vote (gpu_bus_lock) */
@@ -551,14 +549,14 @@ void
 sweet_gpu_bus_pm_tick(void)
 {
 	if (gpu_ready) {
-		bool want_low = (sweet_display_off != 0) && ((sweet_rpmh_sw_flags() & 2u) != 0);
+		bool want_low = (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0) && ((sweet_rpmh_sw_flags() & 2u) != 0);
 		if (want_low) {
 			gpu_bus_set_low(true, false, false);
 		} else {
 			gpu_bus_set_low(false, false, false);
 		}
 		gpu_display_opp_sync();
-		if (!sweet_display_off && gpu_slumbering) {
+		if (!nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && gpu_slumbering) {
 			thread_wakeup((event_t)&dcvs_chan);
 		}
 	}
@@ -588,7 +586,7 @@ static uint64_t gpu_clpc_rate_limited;
 static int
 gpu_clpc_emit_locked(uint64_t now, bool heavy_dcvs)
 {
-	if (sweet_display_off != 0) {
+	if (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0) {
 		gpu_clpc_streak = 0;
 		gpu_clpc_last_sub_abs = 0;
 		return 0;
@@ -964,7 +962,7 @@ gpu_fixed_target_locked(void)
 		gpu_boot_lvl = gpu.perf_level ? gpu.perf_level : 1;
 	}
 	uint32_t lvl = (gpu_tcap && gpu_tcap < gpu_boot_lvl) ? gpu_tcap : gpu_boot_lvl;
-	if (gpu_off_level > 0 && sweet_display_off != 0 && (uint32_t)gpu_off_level < lvl) {
+	if (gpu_off_level > 0 && nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0 && (uint32_t)gpu_off_level < lvl) {
 		lvl = (uint32_t)gpu_off_level;
 	}
 	return lvl;
@@ -1054,7 +1052,7 @@ gpu_display_opp_sync(void)
 		dcvs_fixed_locked();
 		if (gpu.perf_level != prev) {
 			a6_log("display %s: perf level %u -> %u (%u MHz)\n",
-			    sweet_display_off ? "off" : "on", prev, gpu.perf_level,
+			    nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? "off" : "on", prev, gpu.perf_level,
 			    a6_level_khz(gpu.perf_level) / 1000);
 		}
 	} else {
@@ -1068,7 +1066,7 @@ void sweet_gpu_prewake(int why);
 void
 sweet_gpu_prewake(int why __unused)
 {
-	if (!gpu_ready || !gpu_prewake_cfg || !sweet_display_off) {
+	if (!gpu_ready || !gpu_prewake_cfg || !nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 		return;
 	}
 	uint64_t hold;
@@ -1090,7 +1088,7 @@ sweet_gpu_dcvs_boost(int why)
 	if (!(dcvs_on & 1) || dcvs_boost_ms <= 0 || (why == 0 && (dcvs_on & 2)) || (why != 0 && (dcvs_on & 4))) {
 		return;
 	}
-	if (gpu_off_level > 0 && sweet_display_off != 0) {
+	if (gpu_off_level > 0 && nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0) {
 		return;
 	}
 	uint64_t now = mach_absolute_time(), d;
@@ -1102,9 +1100,8 @@ sweet_gpu_dcvs_boost(int why)
 	}
 }
 
-extern volatile int sweet_display_off;
-extern uint32_t sweet_pm_idle_flags;
-extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c): 0x8 = the 100 ms idle window with the display on too */
+/* display_off via nami_runtime.h */
+/* pm_idle_flags & wake_opt via nami_runtime.h */
 
 static void
 dcvs_thread(void *arg __unused, wait_result_t wr __unused)
@@ -1118,7 +1115,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		if (!(dcvs_on & 1) || !gpu_ready) {
 			last_abs = 0;
 			counter_on = false;
-			sweet_stall_idle(SWEET_STALL_GPU, "dcvs:off");  /* 1311: not watched while off */
+			nami_stall_idle(SWEET_STALL_GPU, "dcvs:off");  /* 1311: not watched while off */
 			assert_wait((event_t)&dcvs_chan, THREAD_UNINT);
 			if (!(dcvs_on & 1) || !gpu_ready) {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -1127,11 +1124,11 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			continue;
 		}
-		sweet_stall_beat(SWEET_STALL_GPU, "dcvs:lock");  /* 1311 */
+		nami_stall_beat(SWEET_STALL_GPU, "dcvs:lock");  /* 1311 */
 		lck_mtx_lock(&sweet_gpu_lock);
 		if (gpu_slumbering) {
-			if (!sweet_display_off || !gpu_slumber_cfg || gpu_prewake_req) {
-				if (gpu_prewake_req && sweet_display_off) {
+			if (!nami_rt_param_get(NAMI_RT_DISPLAY_OFF) || !gpu_slumber_cfg || gpu_prewake_req) {
+				if (gpu_prewake_req && nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 					gpu_prewake_cnt++;
 				}
 				gpu_prewake_req = false;
@@ -1143,7 +1140,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			asleep_idle = gpu_slumbering;
 			lck_mtx_unlock(&sweet_gpu_lock);
 			if (asleep_idle) {
-				sweet_stall_idle(SWEET_STALL_GPU, "dcvs:slumber");
+				nami_stall_idle(SWEET_STALL_GPU, "dcvs:slumber");
 				uint64_t dl;
 				clock_interval_to_deadline(500u, NSEC_PER_MSEC, &dl);
 				(void)assert_wait_deadline(&dcvs_chan, THREAD_UNINT, dl);
@@ -1224,7 +1221,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			floor++;
 		}
 		/* GPU-10 (zizhan 17ccd80): while display is off, pin DCVS to gpu_off_level (default 1: 275 MHz LOW_SVS) */
-		bool disp_off_pin = (gpu_off_level > 0 && sweet_display_off != 0);
+		bool disp_off_pin = (gpu_off_level > 0 && nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0);
 		{
 			static bool was_off_pin;
 			if (disp_off_pin) {
@@ -1266,7 +1263,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 			boosts++;
 		}
 		boosting = boost;
-		if (boost && !sweet_display_off) {
+		if (boost && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 			gpu_bus_ensure_top();
 		}
 		int dcvs_clpc_code = 0;
@@ -1318,15 +1315,15 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		/* GPU-54 G4.4: optional display-on DDR/NoC idle bus-vote gating (default off). */
 		int bus_gate = __atomic_load_n(&gpu_bus_idle_gate, __ATOMIC_RELAXED);
 		int bus_ms = __atomic_load_n(&gpu_bus_idle_ms, __ATOMIC_RELAXED);
-		if (bus_gate != 0 && !sweet_display_off && !boost && !gpu_active &&
+		if (bus_gate != 0 && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && !boost && !gpu_active &&
 		    idle_ms >= (uint32_t)bus_ms && !__atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED)) {
 			gpu_bus_set_low(true, true, true);
 		}
 		/* GPU-36: when awake with floor >= top == cur, DCVS is a no-op; sleep 500 ms instead of 16 ms to avoid 62.5 Hz sweet_gpu_lock grabs */
-		bool pinned_top = (!sweet_display_off && floor >= top && gpu.perf_level == top);
-		asleep_idle = pinned_top || (((sweet_display_off && (sweet_pm_idle_flags & 1u)) || (sweet_wake_opt & 8u)) && !boost &&
+		bool pinned_top = (!nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && floor >= top && gpu.perf_level == top);
+		asleep_idle = pinned_top || (((nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 1u)) || (nami_rt_param_get(NAMI_RT_WAKE_OPT) & 8u)) && !boost &&
 		    !gpu_active && lvl == floor && idle_ms >= 160);
-		if (bus_gate != 0 && !sweet_display_off && !__atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED) &&
+		if (bus_gate != 0 && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && !__atomic_load_n(&gpu_bus_is_low, __ATOMIC_RELAXED) &&
 		    idle_ms < (uint32_t)bus_ms) {
 			asleep_idle = false;
 		}
@@ -1335,7 +1332,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		if (!gpu_slumbering && gpu.preempt_ready) {
 			a6_preempt_kick(&gpu);
 		}
-		if (gpu_slumber_cfg && sweet_display_off && asleep_idle && idle_ms >= 1000 && now >= gpu_prewake_hold_until &&
+		if (gpu_slumber_cfg && nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && asleep_idle && idle_ms >= 1000 && now >= gpu_prewake_hold_until &&
 		    !back_fence && a6_all_fences_done(&gpu) && gpu.preempt_state == A6_PREEMPT_NONE) {
 			if (gpu_irq_attached && gpu_irq_on) {
 				nami_kpi_irq_set_mask(gpu_irq_intid, true);
@@ -1513,7 +1510,7 @@ sysctl_nami_gpu_bus_idle_gate SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	__atomic_store_n(&gpu_bus_idle_gate, val, __ATOMIC_RELEASE);
-	if (val == 0 && !sweet_display_off) {
+	if (val == 0 && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 		gpu_bus_set_low(false, false, false);
 	}
 	thread_wakeup((event_t)&dcvs_chan);
@@ -3459,7 +3456,7 @@ gpool_fit_mode(void)
  * Switched live: the free blocks move from one to the other under the pool lock.
  */
 extern int sweet_gbud_on;
-int sweet_ui90_on(int bit);     /* 1318: bsd/dev/sweet_mem.c, boot-arg sweetui90 */
+/* ui90 via nami_runtime.h */
 void sweet_gbud_init(const uint64_t *pa, const uint64_t *size, uint32_t n);
 void sweet_gbud_reset(void);
 void sweet_gbud_free_import(uint64_t pa, uint64_t size);
@@ -3473,7 +3470,7 @@ static bool
 gpool_v2(void)
 {
 	if (sweet_gbud_on < 0) {
-		int v = sweet_ui90_on(2);      /* 1318: boot-arg sweetui90 bit 1 */
+		int v = nami_rt_flag_get(NAMI_RT_FLAG_UI90_BIT, 2);      /* 1318: boot-arg sweetui90 bit 1 */
 		PE_parse_boot_argn("sweetgpupool2", &v, sizeof(v));
 		sweet_gbud_on = v ? 1 : 0;
 	}
@@ -3916,16 +3913,27 @@ sysctl_sweet_gpu_cap_mb SYSCTL_HANDLER_ARGS
 	    is_cap && value == 0 ? " = no cap" : "");
 	return 0;
 }
-SYSCTL_INT(_nami_gpu, OID_AUTO, defer_pbind, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sweet_defer_pbind, 0, "GPU-36: bind hakios.metal.defer to P-cluster (CPU6/7)");
+static int
+sysctl_nami_defer_pbind SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = (int)nami_rt_param_get(NAMI_RT_DEFER_PBIND);
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		(void)nami_rt_param_set(NAMI_RT_DEFER_PBIND, (uint32_t)v);
+	}
+	return err;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, defer_pbind, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_defer_pbind, "I", "GPU-36: bind hakios.metal.defer to P-cluster (CPU6/7)");
 static int
 sysctl_sweet_ui_pbind SYSCTL_HANDLER_ARGS
 {
-	int v = sweet_ui_pbind;
+	int v = (int)nami_rt_param_get(NAMI_RT_UI_PBIND);
 	int err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err == 0 && req->newptr != USER_ADDR_NULL) {
-		sweet_ui_pbind = v & 0x1f;
-		sweet_ui_appmain_sync("pbind");
+		(void)nami_rt_param_set(NAMI_RT_UI_PBIND, (uint32_t)(v & 0x1f));
+		(void)nami_sched_ui_ctl(NAMI_SCHED_UI_APPMAIN_SYNC, 0, "pbind");
 	}
 	return err;
 }
@@ -4229,10 +4237,10 @@ static void
 ui90_switches_locked(void)
 {
 	if (sweet_gpu_bigmap < 0) {
-		sweet_gpu_bigmap = sweet_ui90_on(4);
+		sweet_gpu_bigmap = nami_rt_flag_get(NAMI_RT_FLAG_UI90_BIT, 4);
 	}
 	if (tlbva_mode < 0) {
-		tlbva_mode = sweet_ui90_on(8);
+		tlbva_mode = nami_rt_flag_get(NAMI_RT_FLAG_UI90_BIT, 8);
 	}
 }
 static int tlbva_cpre = -1;     /* -1 not looked at, 1 CPRE off (per-VA unmaps ok), 0 it stays on */
@@ -4443,7 +4451,7 @@ sysctl_sweet_gpu_llcc SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
 	if (sweet_gpu_llcc < 0) {
-		sweet_gpu_llcc = sweet_ui90_on(16);     /* 1318 */
+		sweet_gpu_llcc = nami_rt_flag_get(NAMI_RT_FLAG_UI90_BIT, 16);     /* 1318 */
 	}
 	int error = nami_kpi_sysctl_io_number(req, sweet_gpu_llcc, sizeof(value), &value, &changed);
 	if (error || !changed) {
@@ -4606,14 +4614,15 @@ SYSCTL_INT(_nami_gpu, OID_AUTO, bg_gpu_swipe_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &s
 static int sweet_bg_poster_pace_ms = 0;
 SYSCTL_INT(_nami_gpu, OID_AUTO, bg_poster_pace_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_bg_poster_pace_ms, 0,
     "SWEET GPU: GPU-57 min ms between poster submits with preempt>=2 (0=yield+depth1 only, -1=legacy bg_gpu_pace_ms+defer)");
-extern volatile uint32_t sweet_hid_touch_down;  /* GPU-24: iokit/Kernel/arm/hid/SweetHID.cpp */
-extern volatile uint64_t sweet_hid_swipe_abs;   /* GPU-42: same file */
+/* touch state via nami_runtime.h */
 
 static bool
 sweet_gpu_swiping(void)
 {
-	uint64_t last = sweet_hid_swipe_abs, now = mach_absolute_time(), span;
-	if (sweet_bg_gpu_calm_ms < 0 || sweet_hid_touch_down) {
+	struct nami_rt_touch_state ts_st;
+	nami_rt_touch_state_get(&ts_st);
+	uint64_t last = ts_st.swipe_abs, now = mach_absolute_time(), span;
+	if (sweet_bg_gpu_calm_ms < 0 || ts_st.touch_down) {
 		return true;
 	}
 	nanoseconds_to_absolutetime((uint64_t)MAX(sweet_bg_gpu_swipe_ms, 0) * NSEC_PER_MSEC, &span);
@@ -4843,7 +4852,7 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 	if (disp != NULL && disp->touch_trace_submit != NULL) {
 		disp->touch_trace_submit(pid, mach_absolute_time());    /* 1107: touch -> first submit, vsync -> submit */
 	}
-	uint64_t pt_abs = __improbable(sweet_pace_trace) ? mach_absolute_time() : 0;     /* 1113 */
+	uint64_t pt_abs = __improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE)) ? mach_absolute_time() : 0;     /* 1113 */
 	/* 1104: gf bit 0 = writes the display (the client's flag), bit 1 = this pid flags its display submits */
 	uint32_t gf = flags & 1u ? flags & 0xffffff01u : 0;   /* 1105: bits 8..31 = the display surface's id (gate 3) */
 	if (sweet_scangate_flag) {
@@ -4931,7 +4940,9 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 						uint64_t bp = bb_prev_submit_abs;
 						bool bb_anim = bl != 0 && cur > bl && (cur - bl) < quiet &&
 						    bp != 0 && bl > bp && (bl - bp) < anim_gap;
-						if (!sweet_hid_touch_down && !(bb_anim && sweet_gpu_swiping())) {
+						struct nami_rt_touch_state ts_st2;
+						nami_rt_touch_state_get(&ts_st2);
+						if (!ts_st2.touch_down && !(bb_anim && sweet_gpu_swiping())) {
 							break;
 						}
 						uint64_t dl = cur + step;
@@ -5035,7 +5046,7 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, ui
 		if ((gf & 1u)) {
 			present_disp_fences[present_disp_idx++ & 3] = fence;
 		}
-		if (dcvs_adapt && (dcvs_on & 1) && !sweet_display_off) {
+		if (dcvs_adapt && (dcvs_on & 1) && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 			bool wake_dcvs = false;
 			if (dcvs_inflight_since == 0) {
 				dcvs_inflight_since = mach_absolute_time();

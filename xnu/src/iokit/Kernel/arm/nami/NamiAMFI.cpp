@@ -22,6 +22,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <pexpert/pexpert.h>
+#include "nami_amfi.h"
 
 class AppleMobileFileIntegrity : public IOService {
 	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
@@ -36,8 +37,12 @@ OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
 IOService *
 AppleMobileFileIntegrity::probe(IOService *provider, SInt32 *score)
 {
+	if (!nami_amfi_is_active()) {
+		return NULL;
+	}
 	uint32_t on = 1;
 	PE_parse_boot_argn("sweetamfi", &on, sizeof(on));
+	PE_parse_boot_argn("namiamfi", &on, sizeof(on));
 	return on ? IOService::probe(provider, score) : NULL;
 }
 
@@ -77,6 +82,10 @@ AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector, IOExternal
 {
 	static uint32_t logged;	/* one line per selector */
 	if (selector == 6) {
+		int err = nami_amfi_trust_cache_query(args->structureInput, args->structureInputSize);
+		if (err != 0) {
+			return kIOReturnNotPermitted;
+		}
 		if (!(logged & (1u << 6))) {
 			logged |= 1u << 6;
 			IOLog("SWEET AMFI: trust cache query (%u-byte cdhash): trusted\n", args->structureInputSize);

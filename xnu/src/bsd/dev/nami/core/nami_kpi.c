@@ -1026,30 +1026,10 @@ nami_kpi_task_shared_region_start(task_t task, uint64_t *start_out)
 }
 
 /*
- * AMFI/Sandbox/Quarantine MACF policy registration bridge (SYS-33): lets
- * bsd_init() invoke NamiAMFI (built-in or drop-in NamiAMFI.kext) without
- * calling a kext/driver symbol by name, and copes cleanly if absent.
+ * AMFI/Sandbox/Quarantine MACF policy registration bridge moved to
+ * core/nami_amfi.c in SYS-79b (exports _nami_amfi_register_policy_init and
+ * _nami_amfi_register_ops).
  */
-static void (*g_nami_amfi_policy_init_fn)(void);
-
-void
-nami_amfi_register_policy_init(void (*fn)(void))
-{
-	g_nami_amfi_policy_init_fn = fn;
-	if (fn != NULL) {
-		nami_iface_record_ok("nami_amfi_policy", (const void *)fn, __builtin_return_address(0));
-	}
-}
-
-void
-nami_amfi_policy_init(void)
-{
-	if (g_nami_amfi_policy_init_fn != NULL) {
-		g_nami_amfi_policy_init_fn();
-	} else {
-		printf("NAMI AMFI: no AMFI provider registered; MACF policies skipped\n");
-	}
-}
 
 /*
  * p_responsible_pid / task_get_audit_token: neither is exported in

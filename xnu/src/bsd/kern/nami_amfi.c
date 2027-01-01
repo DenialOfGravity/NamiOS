@@ -43,19 +43,10 @@
 #include <kern/task.h>
 #include <bsm/audit.h>
 #include <pexpert/pexpert.h>
+#include "nami_amfi.h"
 #include "nami_kpi.h"
 
 extern const char *cs_identity_get(proc_t);
-
-/* iokit/Kernel/arm/nami/NamiEntitlements.cpp */
-void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
-void *sweet_entitlements_copy_dict(const void *ent);
-bool sweet_entitlements_copy_xml(const void *ent, CS_GenericBlob **out);
-bool sweet_entitlements_bool(const void *ent, const char *name);
-bool sweet_entitlements_string(const void *ent, const char *name, const char *value);
-void *sweet_entitlements_copy_object(const void *ent, const char *name);
-unsigned int sweet_entitlements_count(const void *ent);
-void nami_entitlements_release(void *object);
 
 /* boot-arg sweet_amfi_debug=1: log the entitlements attached to each signature. */
 static TUNABLE(uint32_t, sweet_amfi_debug, "sweet_amfi_debug", 0);
@@ -77,7 +68,7 @@ sweet_amfi_entitlements_invalidate(__unused void *os_entitlements)
 static void *
 sweet_amfi_entitlements_as_dict(void *os_entitlements)
 {
-	return sweet_entitlements_copy_dict(os_entitlements);
+	return nami_entitlements_copy_dict(os_entitlements);
 }
 
 static CEError_t
@@ -98,7 +89,12 @@ sweet_amfi_entitlements_get_transmuted(__unused void *os_entitlements,
 static bool
 sweet_amfi_entitlements_get_xml(void *os_entitlements, CS_GenericBlob **blob)
 {
-	return sweet_entitlements_copy_xml(os_entitlements, blob);
+	void *out = NULL;
+	if (!nami_entitlements_copy_xml(os_entitlements, &out)) {
+		return false;
+	}
+	*blob = (CS_GenericBlob *)out;
+	return true;
 }
 
 static bool
@@ -150,7 +146,7 @@ sweet_amfi_attach_entitlements(struct cs_blob *code_signing_blob)
 	if (xml == NULL) {
 		return;                 /* no XML entitlements */
 	}
-	void *ent = sweet_entitlements_create(xml, xml_len);
+	void *ent = nami_entitlements_create(xml, xml_len);
 	if (ent == NULL) {
 		printf("SWEET AMFI: %s: unreadable entitlements (%zu bytes), granting none\n",
 		    csblob_get_identity(code_signing_blob), xml_len);
@@ -159,10 +155,10 @@ sweet_amfi_attach_entitlements(struct cs_blob *code_signing_blob)
 	if (sweet_amfi_debug) {
 		/* The test keys only exist in tools/mkinit.py test signatures. */
 		printf("SWEET AMFI: %s: %u entitlements (test: bool %d string %d array %d)\n",
-		    csblob_get_identity(code_signing_blob), sweet_entitlements_count(ent),
-		    sweet_entitlements_bool(ent, "com.apple.private.sweet.test-bool"),
-		    sweet_entitlements_string(ent, "com.apple.private.sweet.test-string", "hello"),
-		    sweet_entitlements_string(ent, "com.apple.private.sweet.test-array", "two"));
+		    csblob_get_identity(code_signing_blob), nami_entitlements_count(ent),
+		    nami_entitlements_bool(ent, "com.apple.private.sweet.test-bool"),
+		    nami_entitlements_string(ent, "com.apple.private.sweet.test-string", "hello"),
+		    nami_entitlements_string(ent, "com.apple.private.sweet.test-array", "two"));
 	}
 	csblob_os_entitlements_set(code_signing_blob, ent);    /* takes a reference */
 	nami_entitlements_release(ent);
@@ -179,7 +175,7 @@ sweet_amfi_adjust_without_monitor(__unused void *os_entitlements,
 static kern_return_t
 sweet_amfi_query_boolean(const void *os_entitlements, const char *entitlement_name)
 {
-	return sweet_entitlements_bool(os_entitlements, entitlement_name) ? KERN_SUCCESS : KERN_DENIED;
+	return nami_entitlements_bool(os_entitlements, entitlement_name) ? KERN_SUCCESS : KERN_DENIED;
 }
 
 static kern_return_t
@@ -192,7 +188,7 @@ static kern_return_t
 sweet_amfi_query_string(const void *os_entitlements,
     const char *entitlement_name, const char *entitlement_value)
 {
-	return sweet_entitlements_string(os_entitlements, entitlement_name, entitlement_value) ?
+	return nami_entitlements_string(os_entitlements, entitlement_name, entitlement_value) ?
 	       KERN_SUCCESS : KERN_DENIED;
 }
 
@@ -208,7 +204,7 @@ static kern_return_t
 sweet_amfi_copy_object(const void *os_entitlements,
     const char *entitlement_name, void **entitlement_object)
 {
-	void *obj = sweet_entitlements_copy_object(os_entitlements, entitlement_name);
+	void *obj = nami_entitlements_copy_object(os_entitlements, entitlement_name);
 	if (entitlement_object) {
 		*entitlement_object = obj;
 	} else if (obj) {
@@ -249,14 +245,21 @@ static const amfi_t sweet_amfi = {
 	},
 };
 
-static void sweet_amfi_policy_register(void);
+static void sweet_amfi_policy_register(__unused void *ctx);
+
+static const struct nami_amfi_ops sweet_amfi_provider_ops = {
+	NAMI_OPS_INIT(NAMI_AMFI_OPS_ABI_VERSION, struct nami_amfi_ops),
+	.name              = "nami-amfi",
+	.policy_init       = sweet_amfi_policy_register,
+	.trust_cache_query = NULL,
+};
 
 __startup_func
 static void
 sweet_amfi_register(void)
 {
 	amfi_interface_register(&sweet_amfi);
-	nami_amfi_register_policy_init(sweet_amfi_policy_register);
+	(void)nami_amfi_register_ops(&sweet_amfi_provider_ops, NULL);
 	printf("SWEET AMFI: built-in interface registered (XML entitlements)\n");
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
@@ -583,7 +586,7 @@ sweet_sandboxed_by_entitlement(pid_t pid)
 	bool found = false;
 	void *ent = sweet_proc_entitlements(p);
 	for (unsigned i = 0; ent != NULL && !found && i < sizeof(sweet_sb_profile_ents) / sizeof(sweet_sb_profile_ents[0]); i++) {
-		void *obj = sweet_entitlements_copy_object(ent, sweet_sb_profile_ents[i]);
+		void *obj = nami_entitlements_copy_object(ent, sweet_sb_profile_ents[i]);
 		if (obj != NULL) {
 			nami_entitlements_release(obj);
 			found = true;
@@ -942,7 +945,7 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
 	for (unsigned i = 0; i < sizeof(sweet_priv_ents) / sizeof(sweet_priv_ents[0]); i++) {
 		if (sweet_priv_ents[i].priv == priv) {
 			void *ent = sweet_proc_entitlements(current_proc());
-			if (ent != NULL && sweet_entitlements_bool(ent, sweet_priv_ents[i].ent)) {
+			if (ent != NULL && nami_entitlements_bool(ent, sweet_priv_ents[i].ent)) {
 				return 0;
 			}
 			break;
@@ -1198,7 +1201,7 @@ static mac_policy_handle_t sweet_quarantine_mac_handle;
 
 /* Called from bsd_init via nami_amfi_policy_init() after mac_policy_initmach. */
 static void
-sweet_amfi_policy_register(void)
+sweet_amfi_policy_register(__unused void *ctx)
 {
 	int sb_mode = 0;
 	int error;

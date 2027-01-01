@@ -48,6 +48,7 @@ struct nami_iface_rec {
  * `nami.debug.ifaces`.
  */
 static const char *const g_known_core_ifaces[] = {
+	"nami_amfi_ops",
 	"nami_amfi_policy",
 	"nami_amp_ops",
 	"nami_bb_ops",
@@ -81,6 +82,7 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_i2c_ops",
 	"nami_iommu_ops",
 	"nami_log_sink_ops",
+	"nami_m2scaler_ops",
 	"nami_mbox_ops",
 	"nami_mic_codec_ops",
 	"nami_mic_ops",

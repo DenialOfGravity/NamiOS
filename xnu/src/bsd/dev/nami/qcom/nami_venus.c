@@ -4309,8 +4309,8 @@ sv_ensure_worker_locked(void)
 	return 0;
 }
 
-/* ---- IOUserClient entry points (called from iokit/Kernel/arm/SweetVenus.cpp) ---- */
-int
+/* ---- Session helpers (dispatched through core/nami_video ops) ---- */
+static int
 sweet_venus_uc_open(int *cid_out)
 {
 	if (!sv_kernel_on || !cid_out) {
@@ -4342,7 +4342,7 @@ sweet_venus_uc_open(int *cid_out)
 	return 0;
 }
 
-void
+static void
 sweet_venus_uc_shutdown(int cid)
 {
 	if (cid < 0 || cid >= SV_MAXCL) return;
@@ -4356,7 +4356,7 @@ sweet_venus_uc_shutdown(int cid)
 	lck_mtx_unlock(&sv_lock);
 }
 
-void
+static void
 sweet_venus_uc_close(int cid)
 {
 	if (cid < 0 || cid >= SV_MAXCL) return;
@@ -4497,13 +4497,6 @@ sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
 	return err;
 }
 
-int
-sweet_venus_uc_send(int cid, const struct sweet_venus_msg *msg,
-    uint64_t payload_uaddr, uint32_t payload_len, uint32_t timeout_ms)
-{
-	return sv_uc_send_internal(cid, msg, payload_uaddr, NULL, payload_len, true, timeout_ms);
-}
-
 static int
 sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
     uint64_t payload_uaddr, void *payload_kptr, uint32_t payload_cap,
@@ -4589,15 +4582,7 @@ sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
 	return err;
 }
 
-int
-sweet_venus_uc_recv(int cid, struct sweet_venus_msg *msg_out,
-    uint64_t payload_uaddr, uint32_t payload_cap, uint32_t timeout_ms, uint32_t *needed_len_out)
-{
-	return sv_uc_recv_internal(cid, msg_out, payload_uaddr, NULL, payload_cap, true,
-	    timeout_ms, needed_len_out);
-}
-
-void
+static void
 sweet_venus_uc_info(struct sweet_venus_info *info)
 {
 	bzero(info, sizeof(*info));
@@ -5052,6 +5037,8 @@ static const struct nami_video_ops sv_video_ops = {
 	.set_rate         = sv_video_set_rate,
 	.query_status     = sv_video_query_status,
 };
+
+void sweet_venus_init(void);
 
 void
 sweet_venus_init(void)

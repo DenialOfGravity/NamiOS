@@ -102,24 +102,4 @@ _Static_assert(sizeof(struct sweet_venus_msg) == 96, "sweet_venus_msg");
 _Static_assert(sizeof(struct sweet_venus_info) == 64, "sweet_venus_info");
 #endif
 
-#ifdef KERNEL
-#ifdef __cplusplus
-extern "C" {
-#endif
-void sweet_venus_init(void);
-void sweet_venus_publish(void);
-int  sweet_venus_uc_open(int *cid_out);
-void sweet_venus_uc_shutdown(int cid);
-void sweet_venus_uc_close(int cid);
-int  sweet_venus_uc_send(int cid, const struct sweet_venus_msg *msg,
-    uint64_t payload_uaddr, uint32_t payload_len, uint32_t timeout_ms);
-int  sweet_venus_uc_recv(int cid, struct sweet_venus_msg *msg_out,
-    uint64_t payload_uaddr, uint32_t payload_cap, uint32_t timeout_ms,
-    uint32_t *needed_len_out);
-void sweet_venus_uc_info(struct sweet_venus_info *info_out);
-#ifdef __cplusplus
-}
-#endif
-#endif /* KERNEL */
-
 #endif /* _SWEET_VENUS_ABI_H */

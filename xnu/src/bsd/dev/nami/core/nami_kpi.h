@@ -52,6 +52,7 @@ kern_return_t nami_kpi_clear_wait(thread_t thread, wait_result_t result);
 /* Thread priority & CPU affinity: kernel_thread_start is exported, these are not. */
 kern_return_t     nami_kpi_kernel_thread_start_priority(thread_continue_t continuation,
                       void *parameter, integer_t priority, thread_t *new_thread);
+/* Soft-deprecated (SYS-79a): kept for v2 binary compat; use nami_kpi_thread_bind_cpu(). */
 struct processor *nami_kpi_thread_bind(struct processor *processor);
 /* Bind current thread to logical CPU `cpu` (>= 0), or unbind when `cpu < 0` (SYS-69). */
 kern_return_t     nami_kpi_thread_bind_cpu(int cpu);

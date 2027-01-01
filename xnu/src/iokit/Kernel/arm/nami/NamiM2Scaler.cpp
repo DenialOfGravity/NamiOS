@@ -1,22 +1,22 @@
 /*
- * DSP-06: AppleM2ScalerCSCDriver — iOS IOSurfaceAccelerator hardware scaler/CSC
- * backed by Qualcomm SM7250 DPU 6.2 writeback pipeline:
- *   VIG1 (QSEED3LITE + CSC_10BIT) -> LM2 -> PP2 -> [CDM0 (CSC_10BIT + CDWN2)] -> CTL1 -> WB2
+ * DSP-06 / SYS-79b: AppleM2ScalerCSCDriver — chip-neutral iOS IOSurfaceAccelerator
+ * IOKit C++ shell dispatching hardware blits through `core/nami_m2scaler.h` with a
+ * safe in-kernel fixed-point CPU fallback.
  *
- * Completely isolated from live 90 Hz display scanout on CTL0 (DMA0..2 + VIG0 + LM0/1 + PP0/1).
- * Uses RW dynamic 64 MB slots in MDP SMMU CB2 (sweet_mdpmmu_acquire_rw) so arbitrary scattered
- * IOSurfaces anywhere in 8 GB RAM can be scaled/converted zero-copy, and waits on real WB2_DONE
- * (MDP_SSPP_TOP0_INTR bit 4) for sub-millisecond completion.
+ * Hardware scaler/CSC backends (e.g. Qualcomm MDSS VIG1->LM2->PP2->[CDM0]->CTL1->WB2
+ * in `qcom/nami_mdss_m2scaler.c`) register a versioned `struct nami_m2scaler_ops`
+ * table at `NAMI_PHASE_GRAPHICS`. If no hardware backend is registered, the service
+ * stays gracefully unpublished.
  *
- * For formats/transforms outside DPU 6.2 hardware capabilities (rotation, flip, 4:2:2 packed
- * 2vuy/yuvs, L008, >4x downscale, tiny rects <16px, UBWC-live, or when VIG1 is staged on CTL0
- * during display-off), falls back transparently in-kernel to fixed-point CPU conversion so
- * VideoToolbox, AppleJPEG, and QuartzCore never hard-fail.
+ * For formats/transforms outside hardware capabilities (rotation, flip, 4:2:2 packed
+ * 2vuy/yuvs, L008, >4x downscale, tiny rects <16px, UBWC-live, or when the hardware
+ * pipeline is busy), falls back transparently in-kernel to fixed-point CPU conversion
+ * so VideoToolbox, AppleJPEG, and QuartzCore never hard-fail.
  *
- * Gated behind boot-arg `sweetm2scaler=0|1` (default 0 until validated) and runtime sysctl
- * `kern.sweet_m2scaler`:
+ * Gated behind boot-arg `namim2scaler=0|1` (or `sweetm2scaler=0|1`) and runtime sysctl
+ * `nami.display.m2scaler`:
  *   0 = disabled (refuses new IOServiceOpen; not published at boot unless boot-arg=1)
- *   1 = enabled (HW fast path + safe CPU fallback; writing 1 publishes service if not yet published)
+ *   1 = enabled (HW fast path + safe CPU fallback; writing 1 publishes service if a HW backend is registered)
  *   2 = force CPU fallback (for A/B correctness verification)
  *   bit 2 (4) = verbose per-call klog (first 64 calls)
  */
@@ -42,117 +42,11 @@
 #include <string.h>
 
 extern "C" {
-uint32_t sweet_mdp_rd(uint32_t off);
-void sweet_mdp_wr(uint32_t off, uint32_t v);
 void proc_selfname(char *buf, int size);
 }
 #include "nami_kpi.h"
-#include <pexpert/arm64/nami_board.h>
-#include "nami_fdt.h"
-#include "nami_mdss_profile.h"
-#include "nami_iommu.h"
 #include "nami_gpu.h"
-
-static inline nami_iommu_domain_t *
-m2_iommu_dom(void)
-{
-	return nami_iommu_find(NAMI_IOMMU_DOMAIN_DISPLAY);
-}
-
-/* ---- SM7250 DPU 6.2 Register Offsets (from MDSS base 0x0ae00000) ---- */
-#define M2_INTR_EN              0x01010u
-#define M2_INTR_STATUS          0x01014u
-#define M2_INTR_CLEAR           0x01018u
-#define M2_INTR_WB2_DONE        (1u << 4)
-
-#define M2_CTL(n)               (0x02000u + 0x200u * (n))
-#define M2_CTL_LAYER(lm)        (0x000u + 4u * (lm))
-#define M2_CTL_TOP              0x014u
-#define M2_CTL_FLUSH            0x018u
-#define M2_CTL_START            0x01cu
-#define M2_CTL_SW_RESET         0x030u
-#define M2_CTL_WB_ACTIVE        0x0ecu
-#define M2_CTL_CDM_ACTIVE       0x0f8u
-#define M2_CTL_WB_FLUSH         0x108u
-#define M2_CTL_CDM_FLUSH        0x114u
-
-#define M2_VIG1                 0x07000u
-#define M2_SSPP_SRC_SIZE        0x000u
-#define M2_SSPP_SRC_IMG         0x004u
-#define M2_SSPP_SRC_XY          0x008u
-#define M2_SSPP_OUT_SIZE        0x00cu
-#define M2_SSPP_OUT_XY          0x010u
-#define M2_SSPP_SRC0            0x014u
-#define M2_SSPP_SRC1            0x018u
-#define M2_SSPP_SRC2            0x01cu
-#define M2_SSPP_YSTRIDE0        0x024u
-#define M2_SSPP_YSTRIDE1        0x028u
-#define M2_SSPP_FORMAT          0x030u
-#define M2_SSPP_UNPACK          0x034u
-#define M2_SSPP_OP_MODE         0x038u
-#define M2_SSPP_PE(k, r)        (0x100u + 0x10u * (k) + 4u * (r))
-
-#define M2_QS_BASE              0x00a00u
-#define M2_QS_OP_MODE           (M2_QS_BASE + 0x004u)
-#define M2_QS_STEP_Y_H          (M2_QS_BASE + 0x010u)
-#define M2_QS_STEP_Y_V          (M2_QS_BASE + 0x014u)
-#define M2_QS_STEP_UV_H         (M2_QS_BASE + 0x018u)
-#define M2_QS_STEP_UV_V         (M2_QS_BASE + 0x01cu)
-#define M2_QS_PRELOAD           (M2_QS_BASE + 0x020u)
-#define M2_QS_SRC_SIZE          (M2_QS_BASE + 0x040u)
-#define M2_QS_SRC_SIZE_UV       (M2_QS_BASE + 0x044u)
-#define M2_QS_DST_SIZE          (M2_QS_BASE + 0x048u)
-#define M2_QS_INIT_Y_H          (M2_QS_BASE + 0x090u)
-#define M2_QS_INIT_Y_V          (M2_QS_BASE + 0x094u)
-#define M2_QS_INIT_UV_H         (M2_QS_BASE + 0x098u)
-#define M2_QS_INIT_UV_V         (M2_QS_BASE + 0x09cu)
-#define M2_VIG_CSC_10           0x01a00u
-
-#define M2_LM2                  0x47000u
-#define M2_LM_OUT_SIZE          0x004u
-#define M2_LM_BLEND0_OP         0x020u
-#define M2_LM_BLEND0_ALPHA      0x024u
-#define M2_BLEND_OPAQUE         0x00000400u
-
-#define M2_WB2                  0x66000u
-#define M2_WB_DST_FORMAT        0x000u
-#define M2_WB_DST_OP_MODE       0x004u
-#define M2_WB_DST_PACK_PATTERN  0x008u
-#define M2_WB_DST0_ADDR         0x00cu
-#define M2_WB_DST1_ADDR         0x010u
-#define M2_WB_DST2_ADDR         0x014u
-#define M2_WB_DST3_ADDR         0x018u
-#define M2_WB_DST_YSTRIDE0      0x01cu
-#define M2_WB_DST_YSTRIDE1      0x020u
-#define M2_WB_DST_WRITE_CONFIG  0x048u
-#define M2_WB_OUT_SIZE          0x074u
-#define M2_WB_ALPHA_X_VALUE     0x078u
-#define M2_WB_MUX               0x150u
-#define M2_WB_CLK_CTRL          0x178u
-#define M2_WB_DST_ADDR_SW_STAT  0x2b0u
-#define M2_WB_OUT_IMAGE_SIZE    0x2c0u
-#define M2_WB_OUT_XY            0x2c4u
-
-/* NOTE: CDM0 ends at 0x0ae7a428 (len 0x228, CDM_MUX at +0x224). Never access past +0x224! */
-#define M2_CDM0                 0x7a200u
-#define M2_CDM_CSC_10_OPMODE    0x000u
-#define M2_CDM_CSC_10_COEFF0    0x004u
-#define M2_CDM_CDWN2_OP_MODE    0x100u
-#define M2_CDM_CDWN2_CLAMP_OUT  0x104u
-#define M2_CDM_CDWN2_OUT_SIZE   0x130u
-#define M2_CDM_HDMI_PACK_OP     0x200u
-#define M2_CDM_MUX              0x224u
-
-/* DPU pixel format registers (verified on SM7250 DPU 6.2) */
-#define M2_FMT_RGBA8            0x000237ffu     /* 8888 4bpp */
-#define M2_FMT_RGBA8_ALPHAX     (0x000237ffu | (1u << 14)) /* WB2 DST_ALPHA_X fill */
-#define M2_FMT_NV12             0x0192923fu     /* 2-plane 4:2:0 Y + interleaved CbCr */
-#define M2_FMT_P010             0x0194d23fu     /* 10-bit 2-plane 4:2:0 MSB-aligned P010 */
-#define M2_UNPACK_BGRA          0x03020001u     /* mem B,G,R,A -> C1=B,C0=G,C2=R,C3=A */
-#define M2_UNPACK_RGBA          0x03010002u     /* mem R,G,B,A -> C2=R,C0=G,C1=B,C3=A */
-#define M2_UNPACK_ARGB          0x02000103u     /* mem A,R,G,B */
-#define M2_UNPACK_ABGR          0x01000203u     /* mem A,B,G,R */
-#define M2_UNPACK_NV12          0x00000201u     /* Cb, Cr interleaved (NV12 / P010) */
+#include "nami_m2scaler.h"
 
 /* Apple FourCC pixel formats */
 #define FOURCC_BGRA             0x42475241u     /* 'BGRA' */
@@ -230,23 +124,7 @@ static_assert(__builtin_offsetof(struct m2_transform_req, writeOnlyAlpha) == 0xc
 /* ---- Runtime state & stats ---- */
 static int sweet_m2_mode = 1;           /* 0=off, 1=hw+cpu, 2=cpu-only; bit2(4)=verbose; tests: M2_MODE_* */
 #define M2_MODE_HW_COPY         8               /* 1:1 NV12 through the hardware too */
-#define M2_MODE_PRELOAD_H(m)    (((uint32_t)(m) >> 8) & 0x7fu)  /* QSEED3LITE horizontal preload, 0 = the default */
 static bool sweet_m2_published = false;
-static IOLock *sweet_m2_hw_lock = NULL;
-static bool m2_cdm_was_active = true;
-static const struct nami_mdss_profile *sweet_m2_mdss_prof = NULL;
-static bool sweet_m2_mdss_probed = false;
-
-static const struct nami_mdss_profile *
-sweet_m2_profile(void)
-{
-	if (!__atomic_load_n(&sweet_m2_mdss_probed, __ATOMIC_ACQUIRE)) {
-		const struct nami_mdss_profile *p = nami_mdss_profile_active(NULL);
-		__atomic_store_n(&sweet_m2_mdss_prof, p, __ATOMIC_RELEASE);
-		__atomic_store_n(&sweet_m2_mdss_probed, true, __ATOMIC_RELEASE);
-	}
-	return __atomic_load_n(&sweet_m2_mdss_prof, __ATOMIC_ACQUIRE);
-}
 
 static struct {
 	volatile uint64_t hw_calls;
@@ -266,33 +144,13 @@ static struct {
 	volatile uint32_t verbose_cnt;
 } m2_st;
 
-/* ---- Color space matrices (S4.9 13-bit signed packed pairs, verified against DPU 6.2) ---- */
-enum m2_csc_kind {
-	CSC_601_LIM = 0,
-	CSC_601_FULL = 1,
-	CSC_709_LIM = 2,
-	CSC_709_FULL = 3,
-	CSC_2020_LIM = 4,
-	CSC_2020_FULL = 5,
-};
-
-static const uint32_t m2_vig_csc_mat[6][5] = {
-	[CSC_601_LIM]   = { 0x00000254u, 0x02540331u, 0x1e601f37u, 0x04090254u, 0x00000000u },
-	[CSC_601_FULL]  = { 0x00000200u, 0x020002ceu, 0x1e921f50u, 0x038b0200u, 0x00000000u },
-	[CSC_709_LIM]   = { 0x00000254u, 0x02540395u, 0x1eef1f92u, 0x04390254u, 0x00000000u },
-	[CSC_709_FULL]  = { 0x00000200u, 0x02000326u, 0x1f101fa0u, 0x03b60200u, 0x00000000u },
-	[CSC_2020_LIM]  = { 0x00000254u, 0x0254035bu, 0x1eb31fa0u, 0x04490254u, 0x00000000u },
-	[CSC_2020_FULL] = { 0x00000200u, 0x020002f3u, 0x1edb1facu, 0x03c30200u, 0x00000000u },
-};
-
-static const uint32_t m2_cdm_csc_mat[6][5] = {
-	[CSC_601_LIM]   = { 0x01020083u, 0x1fb50032u, 0x00e11f6cu, 0x1f4500e1u, 0x00001fdcu },
-	[CSC_601_FULL]  = { 0x012d0099u, 0x1faa003au, 0x01001f56u, 0x1f2a0100u, 0x00001fd6u },
-	[CSC_709_LIM]   = { 0x013a005du, 0x1fcc0020u, 0x00e11f53u, 0x1f3400e1u, 0x00001febu },
-	[CSC_709_FULL]  = { 0x016e006du, 0x1fc50025u, 0x01001f3bu, 0x1f170100u, 0x00001fe9u },
-	[CSC_2020_LIM]  = { 0x013a005du, 0x1fcc0020u, 0x00e11f53u, 0x1f3400e1u, 0x00001febu },
-	[CSC_2020_FULL] = { 0x016e006du, 0x1fc50025u, 0x01001f3bu, 0x1f170100u, 0x00001fe9u },
-};
+/* Alias chip-neutral enum nami_m2scaler_csc values for local readability. */
+#define CSC_601_LIM   NAMI_M2_CSC_601_LIM
+#define CSC_601_FULL  NAMI_M2_CSC_601_FULL
+#define CSC_709_LIM   NAMI_M2_CSC_709_LIM
+#define CSC_709_FULL  NAMI_M2_CSC_709_FULL
+#define CSC_2020_LIM  NAMI_M2_CSC_2020_LIM
+#define CSC_2020_FULL NAMI_M2_CSC_2020_FULL
 
 static inline bool
 m2_fmt_is_full_yuv(uint32_t fmt)
@@ -300,7 +158,7 @@ m2_fmt_is_full_yuv(uint32_t fmt)
 	return fmt == FOURCC_420F || fmt == FOURCC_422F || fmt == FOURCC_XF20;
 }
 
-static inline enum m2_csc_kind
+static inline enum nami_m2scaler_csc
 m2_pick_csc(uint32_t yuvFmt, uint32_t w, uint32_t h, const NamiSurface *s = NULL)
 {
 	bool full = m2_fmt_is_full_yuv(yuvFmt);
@@ -319,81 +177,6 @@ m2_pick_csc(uint32_t yuvFmt, uint32_t w, uint32_t h, const NamiSurface *s = NULL
 		return CSC_601_FULL;
 	}
 	return (w >= 1280u || h >= 720u) ? CSC_709_LIM : CSC_601_LIM;
-}
-
-static void
-m2_write_vig_csc(bool enable, enum m2_csc_kind kind)
-{
-	uint32_t c = M2_VIG1 + M2_VIG_CSC_10;
-	if (!enable) {
-		sweet_mdp_wr(c, 0u);
-		return;
-	}
-	bool full = (kind == CSC_601_FULL || kind == CSC_709_FULL || kind == CSC_2020_FULL);
-	const uint32_t *m = m2_vig_csc_mat[kind];
-	for (uint32_t i = 0; i < 5; i++) {
-		sweet_mdp_wr(c + 0x04u + 4u * i, m[i]);
-	}
-	if (full) {
-		sweet_mdp_wr(c + 0x18u, 0x000003ffu);
-		sweet_mdp_wr(c + 0x1cu, 0x000003ffu);
-		sweet_mdp_wr(c + 0x20u, 0x000003ffu);
-	} else {
-		sweet_mdp_wr(c + 0x18u, (0x040u << 16) | 0x3acu);
-		sweet_mdp_wr(c + 0x1cu, (0x040u << 16) | 0x3c0u);
-		sweet_mdp_wr(c + 0x20u, (0x040u << 16) | 0x3c0u);
-	}
-	sweet_mdp_wr(c + 0x24u, 0x000003ffu);
-	sweet_mdp_wr(c + 0x28u, 0x000003ffu);
-	sweet_mdp_wr(c + 0x2cu, 0x000003ffu);
-	sweet_mdp_wr(c + 0x30u, full ? 0x0000u : 0xffc0u);
-	sweet_mdp_wr(c + 0x34u, 0xfe00u);
-	sweet_mdp_wr(c + 0x38u, 0xfe00u);
-	sweet_mdp_wr(c + 0x3cu, 0u);
-	sweet_mdp_wr(c + 0x40u, 0u);
-	sweet_mdp_wr(c + 0x44u, 0u);
-	sweet_mdp_wr(c + 0x00u, 3u); /* VIG_CSC_10_EN (bit 0) | SRC_DATAFMT_YUV (bit 1) */
-}
-
-static void
-m2_write_cdm_csc(bool enable, enum m2_csc_kind kind)
-{
-	uint32_t cdm = M2_CDM0;
-	if (!enable) {
-		sweet_mdp_wr(cdm + M2_CDM_CSC_10_OPMODE, 0u);
-		sweet_mdp_wr(cdm + M2_CDM_CDWN2_OP_MODE, 0u);
-		sweet_mdp_wr(cdm + M2_CDM_MUX, (sweet_mdp_rd(cdm + M2_CDM_MUX) & ~0xfu) | 0xfu);
-		return;
-	}
-	bool full = (kind == CSC_601_FULL || kind == CSC_709_FULL);
-	const uint32_t *m = m2_cdm_csc_mat[kind];
-	uint32_t c = cdm + M2_CDM_CSC_10_COEFF0;
-	for (uint32_t i = 0; i < 5; i++) {
-		sweet_mdp_wr(c + 4u * i, m[i]);
-	}
-	/* Pre-clamp [0..0x3ff] for R, G, B */
-	sweet_mdp_wr(c + 0x14u, 0x000003ffu);
-	sweet_mdp_wr(c + 0x18u, 0x000003ffu);
-	sweet_mdp_wr(c + 0x1cu, 0x000003ffu);
-	/* Post-clamp for Y, Cb, Cr */
-	if (full) {
-		sweet_mdp_wr(c + 0x20u, 0x000003ffu);
-		sweet_mdp_wr(c + 0x24u, 0x000003ffu);
-		sweet_mdp_wr(c + 0x28u, 0x000003ffu);
-	} else {
-		sweet_mdp_wr(c + 0x20u, (0x040u << 16) | 0x3acu);
-		sweet_mdp_wr(c + 0x24u, (0x040u << 16) | 0x3c0u);
-		sweet_mdp_wr(c + 0x28u, (0x040u << 16) | 0x3c0u);
-	}
-	/* Pre-bias: 0 */
-	sweet_mdp_wr(c + 0x2cu, 0u);
-	sweet_mdp_wr(c + 0x30u, 0u);
-	sweet_mdp_wr(c + 0x34u, 0u);
-	/* Post-bias: Y (+64 limited / 0 full), Cb (+512), Cr (+512) */
-	sweet_mdp_wr(c + 0x38u, full ? 0x0000u : 0x0040u);
-	sweet_mdp_wr(c + 0x3cu, 0x0200u);
-	sweet_mdp_wr(c + 0x40u, 0x0200u);
-	sweet_mdp_wr(cdm + M2_CDM_CSC_10_OPMODE, 0x5u); /* EN | DST_FMT_YUV */
 }
 
 /* ---- Cache & GPU fence synchronization ---- */
@@ -457,7 +240,7 @@ struct m2_surf_geom {
 	bool     isNv12;
 	bool     isP010;
 	bool     isRaw32;       /* GPU-23: 'w30r', moved bit for bit (same-format 1:1 copy, flip or 90-degree turn) */
-	uint32_t unpackPattern; /* for VIG1 / WB2 */
+	uint32_t m2Fmt;         /* enum nami_m2scaler_fmt */
 };
 
 static bool
@@ -482,13 +265,13 @@ m2_get_geom(NamiSurface *s, struct m2_surf_geom *g)
 		}
 		g->h0 = g->h;
 		if (g->fmt == FOURCC_BGRA) {
-			g->unpackPattern = M2_UNPACK_BGRA;
+			g->m2Fmt = NAMI_M2_FMT_BGRA8;
 		} else if (g->fmt == FOURCC_RGBA) {
-			g->unpackPattern = M2_UNPACK_RGBA;
+			g->m2Fmt = NAMI_M2_FMT_RGBA8;
 		} else if (g->fmt == FOURCC_ABGR) {
-			g->unpackPattern = M2_UNPACK_ABGR;
+			g->m2Fmt = NAMI_M2_FMT_ABGR8;
 		} else {
-			g->unpackPattern = M2_UNPACK_ARGB;
+			g->m2Fmt = NAMI_M2_FMT_ARGB8;
 		}
 		return g->stride0 >= (uint64_t)g->w * 4ULL &&
 		       ((uint64_t)g->off0 + (uint64_t)g->stride0 * g->h0) <= g->memLen;
@@ -521,7 +304,7 @@ m2_get_geom(NamiSurface *s, struct m2_surf_geom *g)
 		g->off1 = s->planes[1].offset;
 		g->stride1 = s->planes[1].bytesPerRow ? s->planes[1].bytesPerRow : defBpr;
 		g->h1 = s->planes[1].height ? s->planes[1].height : minUvH;
-		g->unpackPattern = M2_UNPACK_NV12;
+		g->m2Fmt = p010 ? NAMI_M2_FMT_P010 : NAMI_M2_FMT_NV12;
 		return g->h0 >= g->h && g->h1 >= minUvH &&
 		       g->stride0 >= defBpr && g->stride1 >= minUvBpr &&
 		       ((uint64_t)g->off0 + (uint64_t)g->stride0 * g->h0 <= g->memLen) &&
@@ -563,183 +346,6 @@ m2_get_geom(NamiSurface *s, struct m2_surf_geom *g)
 		return g->stride0 >= g->w && ((uint64_t)g->off0 + (uint64_t)g->stride0 * g->h0) <= g->memLen;
 	}
 	return false;
-}
-
-/* ---- Hardware Stripe Execution on VIG1 -> LM2 -> PP2 -> [CDM0] -> CTL1 -> WB2 ---- */
-static bool
-m2_hw_run_stripe(uint32_t srcIova, const struct m2_surf_geom *sg,
-    uint32_t srcXInt, uint32_t srcYInt, uint32_t srcCropW, uint32_t srcCropH,
-    int32_t initX, int32_t initY, uint32_t stepX, uint32_t stepY,
-    uint32_t dstIova, const struct m2_surf_geom *dg,
-    uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH,
-    enum m2_csc_kind srcCsc, enum m2_csc_kind dstCsc, uint8_t alphaVal, bool nearest)
-{
-	uint32_t v = M2_VIG1, lm = M2_LM2, c = M2_CTL(1), wb = M2_WB2, cdm = M2_CDM0;
-	bool srcYuv = sg->isNv12;
-	bool dstYuv = dg->isNv12;
-
-	uint32_t src_img = (sg->h << 16) | sg->w;
-	uint32_t src_sz = (srcCropH << 16) | srcCropW;
-	uint32_t src_xy = (srcYInt << 16) | srcXInt;
-	uint32_t uv_sz = ((srcCropH >> 1) << 16) | (srcCropW >> 1);
-	uint32_t dst_sz = (dstH << 16) | dstW;
-
-	/* Program VIG1 */
-	sweet_mdp_wr(v + M2_SSPP_SRC_IMG, src_img);
-	sweet_mdp_wr(v + M2_SSPP_SRC_SIZE, src_sz);
-	sweet_mdp_wr(v + M2_SSPP_SRC_XY, src_xy);
-	sweet_mdp_wr(v + M2_SSPP_OUT_SIZE, dst_sz);
-	sweet_mdp_wr(v + M2_SSPP_OUT_XY, 0u);
-	sweet_mdp_wr(v + M2_SSPP_SRC0, srcIova + sg->off0);
-	sweet_mdp_wr(v + M2_SSPP_SRC1, srcYuv ? (srcIova + sg->off1) : 0u);
-	sweet_mdp_wr(v + M2_SSPP_SRC2, 0u);
-	sweet_mdp_wr(v + M2_SSPP_YSTRIDE0, srcYuv ? ((sg->stride1 << 16) | sg->stride0) : sg->stride0);
-	sweet_mdp_wr(v + M2_SSPP_YSTRIDE1, 0u);
-	sweet_mdp_wr(v + M2_SSPP_FORMAT, sg->isP010 ? M2_FMT_P010 : (srcYuv ? M2_FMT_NV12 : M2_FMT_RGBA8));
-	sweet_mdp_wr(v + M2_SSPP_UNPACK, sg->unpackPattern);
-	sweet_mdp_wr(v + M2_SSPP_OP_MODE, 0u);
-	for (uint32_t k = 0; k < 3; k++) {
-		sweet_mdp_wr(v + M2_SSPP_PE(k, 0), 0u);
-		sweet_mdp_wr(v + M2_SSPP_PE(k, 1), 0u);
-		sweet_mdp_wr(v + M2_SSPP_PE(k, 2), (srcYuv && k == 1) ? uv_sz : src_sz);
-	}
-	m2_write_vig_csc(srcYuv, srcCsc);
-
-	/* QSEED3LITE on VIG1 (bypass only on exact 1:1 RGB without subpixel phase) */
-	uint32_t qop = 0u;
-	if (srcYuv || srcCropW != dstW || srcCropH != dstH || initX != 0 || initY != 0) {
-		uint32_t y_filt = nearest ? 1u : 3u;
-		qop = 1u | (y_filt << 16) | (1u << 31);
-		if (srcYuv) {
-			qop |= (1u << 12) | (y_filt << 24);
-		} else {
-			qop |= (1u << 14) | (1u << 10) | (1u << 29);
-		}
-	}
-	sweet_mdp_wr(v + M2_QS_STEP_Y_H, stepX & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_STEP_UV_H, (srcYuv ? (stepX >> 1) : stepX) & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_STEP_Y_V, stepY & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_STEP_UV_V, (srcYuv ? (stepY >> 1) : stepY) & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_INIT_Y_H, (uint32_t)initX & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_INIT_UV_H, (uint32_t)(srcYuv ? (initX >> 1) : initX) & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_INIT_Y_V, (uint32_t)initY & 0xffffffu);
-	sweet_mdp_wr(v + M2_QS_INIT_UV_V, (uint32_t)(srcYuv ? (initY >> 1) : initY) & 0xffffffu);
-	/* SYS-04 / SYS-60: preload from display.mdss profile (5/3 on SM7250/SM7150 QSEED3LITE, 4/4 on SM8150 QSEED3) */
-	const struct nami_mdss_profile *prof = sweet_m2_profile();
-	uint32_t defPreH = (prof != NULL && prof->m2_preload_h != 0) ? prof->m2_preload_h : 5u;
-	uint32_t defPreV = (prof != NULL && prof->m2_preload_v != 0) ? prof->m2_preload_v : 3u;
-	uint32_t preH = M2_MODE_PRELOAD_H(sweet_m2_mode) ? M2_MODE_PRELOAD_H(sweet_m2_mode) : defPreH;
-	uint32_t preV = defPreV & 0xffu;
-	sweet_mdp_wr(v + M2_QS_PRELOAD, (preV << 24) | (preH << 16) | (preV << 8) | preH); /* UV v, UV h, Y v, Y h */
-	sweet_mdp_wr(v + M2_QS_SRC_SIZE, src_sz);
-	sweet_mdp_wr(v + M2_QS_SRC_SIZE_UV, srcYuv ? uv_sz : src_sz);
-	sweet_mdp_wr(v + M2_QS_DST_SIZE, dst_sz);
-	sweet_mdp_wr(v + M2_QS_OP_MODE, qop);
-
-	/* LM2: single opaque VIG1 stage */
-	sweet_mdp_wr(lm + 0x00u, 0u);
-	sweet_mdp_wr(lm + M2_LM_OUT_SIZE, dst_sz);
-	sweet_mdp_wr(lm + M2_LM_BLEND0_OP, M2_BLEND_OPAQUE);
-	sweet_mdp_wr(lm + M2_LM_BLEND0_ALPHA, 0x00ff0000u);
-
-	/* CDM0 (optional RGB -> NV12 4:2:0) */
-	if (dstYuv) {
-		sweet_mdp_wr(cdm + M2_CDM_CDWN2_OUT_SIZE, dst_sz);
-		sweet_mdp_wr(cdm + M2_CDM_CDWN2_CLAMP_OUT, 0x03ff0000u);
-		/* EN(0) | H(1) | V(2) | H_AVG(1<<3) | V_AVG(1<<5) | 8BIT(7) = 0xaf */
-		sweet_mdp_wr(cdm + M2_CDM_CDWN2_OP_MODE, 0xafu);
-		sweet_mdp_wr(cdm + M2_CDM_HDMI_PACK_OP, 0u);
-		sweet_mdp_wr(cdm + M2_CDM_MUX, (sweet_mdp_rd(cdm + M2_CDM_MUX) & ~0xfu) | 2u); /* PP2 */
-		m2_write_cdm_csc(true, dstCsc);
-	} else {
-		m2_write_cdm_csc(false, dstCsc);
-	}
-
-	/* WB2 bound to PP2; advance destination pointers to (dstX, dstY) sub-rect */
-	uint32_t wbAddr0, wbAddr1 = 0;
-	if (dstYuv) {
-		wbAddr0 = dstIova + dg->off0 + dstY * dg->stride0 + dstX;
-		wbAddr1 = dstIova + dg->off1 + (dstY >> 1) * dg->stride1 + dstX;
-	} else {
-		wbAddr0 = dstIova + dg->off0 + dstY * dg->stride0 + dstX * 4u;
-	}
-	sweet_mdp_wr(wb + M2_WB_CLK_CTRL, 1u);
-	sweet_mdp_wr(wb + M2_WB_MUX, (sweet_mdp_rd(wb + M2_WB_MUX) & ~0xfu) | 2u); /* PP2 */
-	sweet_mdp_wr(wb + M2_WB_ALPHA_X_VALUE, (uint32_t)alphaVal);
-	sweet_mdp_wr(wb + M2_WB_DST_FORMAT, dstYuv ? M2_FMT_NV12 : M2_FMT_RGBA8_ALPHAX);
-	sweet_mdp_wr(wb + M2_WB_DST_OP_MODE, 0u);
-	sweet_mdp_wr(wb + M2_WB_DST_PACK_PATTERN, dg->unpackPattern);
-	sweet_mdp_wr(wb + M2_WB_DST0_ADDR, wbAddr0);
-	sweet_mdp_wr(wb + M2_WB_DST1_ADDR, wbAddr1);
-	sweet_mdp_wr(wb + M2_WB_DST2_ADDR, 0u);
-	sweet_mdp_wr(wb + M2_WB_DST3_ADDR, 0u);
-	sweet_mdp_wr(wb + M2_WB_DST_YSTRIDE0, dstYuv ? ((dg->stride1 << 16) | dg->stride0) : dg->stride0);
-	sweet_mdp_wr(wb + M2_WB_DST_YSTRIDE1, 0u);
-	sweet_mdp_wr(wb + M2_WB_DST_WRITE_CONFIG, 0u);
-	sweet_mdp_wr(wb + M2_WB_DST_ADDR_SW_STAT, 0u);
-	sweet_mdp_wr(wb + M2_WB_OUT_IMAGE_SIZE, dst_sz);
-	sweet_mdp_wr(wb + M2_WB_OUT_XY, 0u);
-	sweet_mdp_wr(wb + M2_WB_OUT_SIZE, dst_sz);
-
-	/* CTL1: VIG1@STAGE_0 on LM2, active WB2 (+ CDM0 if dstYuv), CMD mode, flush & start */
-	sweet_mdp_wr(c + M2_CTL_LAYER(0), 0u);
-	sweet_mdp_wr(c + M2_CTL_LAYER(1), 0u);
-	sweet_mdp_wr(c + M2_CTL_LAYER(2), 0x01000010u); /* BORDER_OUT | VIG1@STAGE_0 */
-	sweet_mdp_wr(c + 0x48u, 0u);
-	sweet_mdp_wr(c + 0x78u, 0u);
-	sweet_mdp_wr(c + M2_CTL_TOP, (1u << 17));
-	sweet_mdp_wr(c + M2_CTL_WB_ACTIVE, (1u << 2));
-	bool needCdmFlush = dstYuv || m2_cdm_was_active;
-	sweet_mdp_wr(c + M2_CTL_CDM_ACTIVE, dstYuv ? 1u : 0u);
-	sweet_mdp_wr(c + M2_CTL_WB_FLUSH, (1u << 2));
-	if (needCdmFlush) {
-		sweet_mdp_wr(c + M2_CTL_CDM_FLUSH, 1u);
-	}
-	uint32_t flush = (1u << 1) | (1u << 8) | (1u << 16) | (1u << 17) | (needCdmFlush ? (1u << 26) : 0u);
-	sweet_mdp_wr(M2_INTR_CLEAR, M2_INTR_WB2_DONE);
-	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_mdp_wr(c + M2_CTL_FLUSH, flush);
-	sweet_mdp_wr(c + M2_CTL_START, 1u);
-
-	/* Poll real WB2_DONE (MDP_INTR_STATUS bit 4) + CTL1_FLUSH == 0 (up to 50 ms).
-	 * Short spin (300 us) keeps small thumbnails at 35-300 us; multi-ms 1080p/4K
-	 * frames yield via IOSleep(1) instead of burning 100% CPU while DMA runs. */
-	bool done = false;
-	uint64_t deadline = 0;
-	clock_interval_to_deadline(50, kMillisecondScale, &deadline);
-	for (uint32_t i = 0; ; i++) {
-		uint32_t ist = sweet_mdp_rd(M2_INTR_STATUS);
-		uint32_t rem = sweet_mdp_rd(c + M2_CTL_FLUSH);
-		if ((ist & M2_INTR_WB2_DONE) != 0 && rem == 0) {
-			done = true;
-			break;
-		}
-		if (mach_absolute_time() >= deadline) {
-			break;
-		}
-		if (i < 30u) {
-			IODelay(10);
-		} else {
-			IOSleep(1);
-		}
-	}
-	if (done) {
-		sweet_mdp_wr(M2_INTR_CLEAR, M2_INTR_WB2_DONE);
-		m2_cdm_was_active = dstYuv;
-		__asm__ volatile ("dsb sy" ::: "memory");
-	} else {
-		__atomic_fetch_add(&m2_st.hw_timeouts, 1, __ATOMIC_RELAXED);
-		IOLog("SWEET M2: WB2_DONE timeout! ctl1_flush=%#x intr=%#x faults=%u (%ux%u->%ux%u dstYuv=%d prevCdm=%d)\n",
-		    sweet_mdp_rd(c + M2_CTL_FLUSH), sweet_mdp_rd(M2_INTR_STATUS), nami_iommu_faults(m2_iommu_dom()),
-		    srcCropW, srcCropH, dstW, dstH, dstYuv ? 1 : 0, m2_cdm_was_active ? 1 : 0);
-		/* Reset CTL1 so one hung transfer cannot wedge subsequent WB2 frames */
-		sweet_mdp_wr(c + M2_CTL_SW_RESET, 1u);
-		for (uint32_t i = 0; i < 200 && (sweet_mdp_rd(c + M2_CTL_SW_RESET) & 1u); i++) {
-			IODelay(10);
-		}
-		m2_cdm_was_active = true;
-	}
-	return done;
 }
 
 /* ---- BorderFill helper (CPU fill for narrow letterbox/pillarbox regions outside dstRect) ---- */
@@ -883,9 +489,7 @@ m2_apply_border_fill(uint8_t *dstBase, const struct m2_surf_geom *dg, const stru
 	}
 }
 
-/* ---- Hardware Fast Path Orchestrator (handles striping for >1920 px width) ---- */
-#define M2_MAX_STRIPE_W         1920u
-
+/* ---- Hardware Fast Path Orchestrator (dispatches through core/nami_m2scaler.h) ---- */
 static bool
 m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
     NamiSurface *dst, const struct m2_surf_geom *dg,
@@ -893,7 +497,7 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
     uint64_t srcX16, uint64_t srcY16, uint64_t srcW16, uint64_t srcH16,
     uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH)
 {
-	if ((sweet_m2_mode & 3) != 1) {
+	if ((sweet_m2_mode & 3) != 1 || !nami_m2scaler_is_registered()) {
 		return false;
 	}
 	if (src->id == dst->id || src->memory == dst->memory) {
@@ -946,40 +550,7 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
 		return false;
 	}
 
-	/* Acquire MDP SMMU IOVAs outside HW lock (pinning may sleep) */
-	nami_iommu_domain_t *mdom = m2_iommu_dom();
-	uint32_t srcIova = 0, dstIova = 0;
-	int srcSlot = -1, dstSlot = -1;
-	if (src->scanSlot != 0 && src->scanPA != 0 && src->scanPA < 0x100000000ULL) {
-		srcIova = (uint32_t)src->scanPA;
-	} else {
-		uint64_t srcIova64 = 0;
-		if (nami_iommu_acquire_surface(mdom, src->id, (uint64_t)(uintptr_t)src->memory,
-		    NAMI_IOMMU_PROT_READ, &srcIova64, &srcSlot) != 0 || srcIova64 > 0xffffffffULL) {
-			if (srcSlot >= 0) {
-				nami_iommu_release_slot(mdom, srcSlot);
-			}
-			__atomic_fetch_add(&m2_st.fb_mmu, 1, __ATOMIC_RELAXED);
-			return false;
-		}
-		srcIova = (uint32_t)srcIova64;
-	}
-	/* Always map dst RW via dynamic CB2 slot (scanSlot PAs are mapped RO!). */
-	uint64_t dstIova64 = 0;
-	if (nami_iommu_acquire_surface(mdom, dst->id, (uint64_t)(uintptr_t)dst->memory,
-	    NAMI_IOMMU_PROT_RW, &dstIova64, &dstSlot) != 0 || dstIova64 > 0xffffffffULL) {
-		if (dstSlot >= 0) {
-			nami_iommu_release_slot(mdom, dstSlot);
-		}
-		if (srcSlot >= 0) {
-			nami_iommu_release_slot(mdom, srcSlot);
-		}
-		__atomic_fetch_add(&m2_st.fb_mmu, 1, __ATOMIC_RELAXED);
-		return false;
-	}
-	dstIova = (uint32_t)dstIova64;
-
-	/* Wait for any in-flight GPU writes and synchronize CPU caches */
+	/* Wait for any in-flight GPU writes and synchronize CPU caches before handing off to HW. */
 	m2_wait_gpu_fence(src);
 	m2_wait_gpu_fence(dst);
 	if (__atomic_exchange_n(&src->cohClean, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -989,123 +560,82 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
 		m2_flush_surface_poc(dst);
 	}
 
+	struct nami_m2scaler_blit_req breq;
+	bzero(&breq, sizeof(breq));
+	breq.src.surface_id  = src->id;
+	breq.src.fmt         = sg->m2Fmt;
+	breq.src.width       = sg->w;
+	breq.src.height      = sg->h;
+	breq.src.off0        = sg->off0;
+	breq.src.stride0     = sg->stride0;
+	breq.src.off1        = sg->off1;
+	breq.src.stride1     = sg->stride1;
+	breq.src.mem_cookie  = (uint64_t)(uintptr_t)src->memory;
+	breq.src.cached_iova = (src->scanSlot != 0 && src->scanPA != 0 && src->scanPA < 0x100000000ULL)
+	    ? src->scanPA : 0ULL;
+	breq.src.csc         = (uint32_t)(sg->isNv12 ? m2_pick_csc(sg->fmt, sg->w, sg->h, src) : CSC_709_LIM);
+
+	breq.dst.surface_id  = dst->id;
+	breq.dst.fmt         = dg->m2Fmt;
+	breq.dst.width       = dg->w;
+	breq.dst.height      = dg->h;
+	breq.dst.off0        = dg->off0;
+	breq.dst.stride0     = dg->stride0;
+	breq.dst.off1        = dg->off1;
+	breq.dst.stride1     = dg->stride1;
+	breq.dst.mem_cookie  = (uint64_t)(uintptr_t)dst->memory;
+	breq.dst.cached_iova = 0ULL;
+	breq.dst.csc         = (uint32_t)(dg->isNv12 ? m2_pick_csc(dg->fmt, dg->w, dg->h, dst) : CSC_601_LIM);
+
+	breq.src_x16   = srcX16;
+	breq.src_y16   = srcY16;
+	breq.src_w16   = srcW16;
+	breq.src_h16   = srcH16;
+	breq.dst_x     = dstX;
+	breq.dst_y     = dstY;
+	breq.dst_w     = dstW;
+	breq.dst_h     = dstH;
+	breq.tune_bits = (uint32_t)sweet_m2_mode;
+	if (req->options & M2_OPT_NEAREST) {
+		breq.flags |= NAMI_M2_BLIT_NEAREST;
+	}
+	if (req->options & M2_OPT_ALPHA_OVERRIDE) {
+		breq.flags |= NAMI_M2_BLIT_ALPHA_OVERRIDE;
+		breq.alpha_val = (uint8_t)(req->alphaOverride & 0xffu);
+	} else {
+		breq.alpha_val = 0xffu;
+	}
+	if (sweet_m2_mode & M2_MODE_HW_COPY) {
+		breq.flags |= NAMI_M2_BLIT_HW_COPY;
+	}
+
 	uint64_t t0 = mach_absolute_time();
-	IOLockLock(sweet_m2_hw_lock);
-
-	/* Ensure MDSS is alive and VIG1 is NOT staged on CTL0 (live panel or display-off splash) */
-	uint32_t mdssRev = sweet_mdp_rd(0x0000u);
-	uint32_t ctl0L0 = sweet_mdp_rd(M2_CTL(0) + M2_CTL_LAYER(0));
-	uint32_t ctl0L1 = sweet_mdp_rd(M2_CTL(0) + M2_CTL_LAYER(1));
-	if (mdssRev == 0u || mdssRev == 0xffffffffu || (((ctl0L0 | ctl0L1) & (7u << 3)) != 0)) {
-		IOLockUnlock(sweet_m2_hw_lock);
-		if (dstSlot >= 0) {
-			nami_iommu_release_slot(mdom, dstSlot);
-		}
-		if (srcSlot >= 0) {
-			nami_iommu_release_slot(mdom, srcSlot);
-		}
-		__atomic_fetch_add(&m2_st.fb_vig1_busy, 1, __ATOMIC_RELAXED);
-		return false;
-	}
-
-	enum m2_csc_kind srcCsc = sg->isNv12 ? m2_pick_csc(sg->fmt, sg->w, sg->h, src) : CSC_709_LIM;
-	enum m2_csc_kind dstCsc = dg->isNv12 ? m2_pick_csc(dg->fmt, dg->w, dg->h, dst) : CSC_601_LIM;
-	uint8_t alphaVal = (req->options & M2_OPT_ALPHA_OVERRIDE) ? (uint8_t)(req->alphaOverride & 0xffu) : 0xffu;
-	bool nearest = (req->options & M2_OPT_NEAREST) != 0;
-
-	/* Exact vertical QSEED3LITE step & init phase */
-	uint64_t stepY64 = ((srcH16 << 5) + (dstH >> 1)) / dstH;
-	uint32_t srcYInt = (uint32_t)(srcY16 >> 16);
-	uint32_t srcYFrac = (uint32_t)(srcY16 & 0xffffULL);
-	if (sg->isNv12 && (srcYInt & 1u)) {
-		srcYInt &= ~1u;
-		srcYFrac += 0x10000u;
-	}
-	uint64_t srcCropH64 = ((uint64_t)srcYFrac + srcH16 + 0xffffULL) >> 16;
-	uint32_t maxCropH = sg->h - srcYInt;
-	uint32_t srcCropH = (srcCropH64 > maxCropH) ? maxCropH : (uint32_t)srcCropH64;
-	if (sg->isNv12) {
-		srcCropH = (srcCropH + 1u) & ~1u;
-		if (srcCropH > maxCropH) {
-			srcCropH = maxCropH & ~1u;
-		}
-	}
-	int32_t initY = (int32_t)(srcYFrac << 5);
-
-	/* Exact horizontal step (Q21) */
-	uint64_t stepX64 = ((srcW16 << 5) + (dstW >> 1)) / dstW;
-
-	/* Horizontal striping when srcCropW or dstW > M2_MAX_STRIPE_W */
-	uint32_t maxStripeDstW = M2_MAX_STRIPE_W;
-	uint32_t maxDstForSrcLimit = (uint32_t)(((uint64_t)M2_MAX_STRIPE_W << 21) / (stepX64 ? stepX64 : 1ULL));
-	if (maxDstForSrcLimit < maxStripeDstW) {
-		maxStripeDstW = maxDstForSrcLimit;
-	}
-	maxStripeDstW &= ~1u;
-	if (maxStripeDstW < 16u) {
-		maxStripeDstW = 16u;
-	}
-
-	bool allOk = (srcCropH >= 16u);
-	uint32_t stripes = 0;
-	for (uint32_t dx = 0; dx < dstW && allOk;) {
-		uint32_t sdw = dstW - dx;
-		if (sdw > maxStripeDstW) {
-			sdw = maxStripeDstW;
-			if (dstW - (dx + sdw) < 16u) {
-				sdw = ((dstW - dx) >> 1) & ~1u;
-			}
-		}
-		uint64_t sX16 = srcX16 + ((uint64_t)dx * srcW16) / dstW;
-		uint64_t sW16 = ((uint64_t)sdw * srcW16 + dstW - 1u) / dstW;
-		if ((sX16 >> 16) >= sg->w) {
-			allOk = false;
+	struct nami_m2scaler_result bres;
+	bzero(&bres, sizeof(bres));
+	int err = nami_m2scaler_blit(&breq, &bres);
+	if (err != 0) {
+		switch (bres.fallback_reason) {
+		case NAMI_M2_FB_BUSY:
+			__atomic_fetch_add(&m2_st.fb_vig1_busy, 1, __ATOMIC_RELAXED);
+			break;
+		case NAMI_M2_FB_FMT:
+			__atomic_fetch_add(&m2_st.fb_fmt, 1, __ATOMIC_RELAXED);
+			break;
+		case NAMI_M2_FB_GEOM:
+			__atomic_fetch_add(&m2_st.fb_geom, 1, __ATOMIC_RELAXED);
+			break;
+		case NAMI_M2_FB_OPTS:
+			__atomic_fetch_add(&m2_st.fb_opts, 1, __ATOMIC_RELAXED);
+			break;
+		case NAMI_M2_FB_MMU:
+			__atomic_fetch_add(&m2_st.fb_mmu, 1, __ATOMIC_RELAXED);
+			break;
+		case NAMI_M2_FB_TIMEOUT:
+			__atomic_fetch_add(&m2_st.hw_timeouts, 1, __ATOMIC_RELAXED);
+			break;
+		default:
 			break;
 		}
-		uint32_t sXInt = (uint32_t)(sX16 >> 16);
-		uint32_t sXFrac = (uint32_t)(sX16 & 0xffffULL);
-		if (sg->isNv12 && (sXInt & 1u)) {
-			sXInt &= ~1u;
-			sXFrac += 0x10000u;
-		}
-		uint64_t sCropW64 = ((uint64_t)sXFrac + sW16 + 0xffffULL) >> 16;
-		uint32_t maxCropW = sg->w - sXInt;
-		uint32_t sCropW = (sCropW64 > maxCropW) ? maxCropW : (uint32_t)sCropW64;
-		if (sCropW < 16u) {
-			sCropW = 16u;
-		}
-		if (sCropW > maxCropW) {
-			sCropW = maxCropW;
-		}
-		if (sg->isNv12) {
-			sCropW = (sCropW + 1u) & ~1u;
-			if (sCropW > maxCropW) {
-				sCropW = maxCropW & ~1u;
-			}
-		}
-		if (sCropW < 16u || srcCropH < 16u) {
-			allOk = false;
-			break;
-		}
-		int32_t initX = (int32_t)(sXFrac << 5);
-		allOk = m2_hw_run_stripe(srcIova, sg, sXInt, srcYInt, sCropW, srcCropH,
-		    initX, initY, (uint32_t)stepX64, (uint32_t)stepY64,
-		    dstIova, dg, dstX + dx, dstY, sdw, dstH,
-		    srcCsc, dstCsc, alphaVal, nearest);
-		stripes++;
-		dx += sdw;
-	}
-
-	IOLockUnlock(sweet_m2_hw_lock);
-
-	if (dstSlot >= 0) {
-		nami_iommu_release_slot(mdom, dstSlot);
-	}
-	if (srcSlot >= 0) {
-		nami_iommu_release_slot(mdom, srcSlot);
-	}
-
-	if (!allOk) {
 		return false;
 	}
 
@@ -1124,7 +654,7 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	uint64_t us = ns / 1000ULL;
 	__atomic_fetch_add(&m2_st.hw_calls, 1, __ATOMIC_RELAXED);
-	__atomic_fetch_add(&m2_st.hw_stripes, stripes, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&m2_st.hw_stripes, bres.stripes, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&m2_st.hw_us_total, us, __ATOMIC_RELAXED);
 	uint64_t prevMax = __atomic_load_n(&m2_st.hw_us_max, __ATOMIC_RELAXED);
 	while (us > prevMax && !__atomic_compare_exchange_n(&m2_st.hw_us_max, &prevMax, us, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -1140,7 +670,7 @@ m2_clamp8(int32_t v)
 }
 
 static inline void
-m2_yuv_to_rgb(int32_t Y, int32_t Cb, int32_t Cr, enum m2_csc_kind kind, uint8_t *r, uint8_t *g, uint8_t *b)
+m2_yuv_to_rgb(int32_t Y, int32_t Cb, int32_t Cr, enum nami_m2scaler_csc kind, uint8_t *r, uint8_t *g, uint8_t *b)
 {
 	int32_t c = (kind == CSC_601_FULL || kind == CSC_709_FULL || kind == CSC_2020_FULL) ? Y : (Y - 16);
 	int32_t d = Cb - 128;
@@ -1184,7 +714,7 @@ m2_yuv_to_rgb(int32_t Y, int32_t Cb, int32_t Cr, enum m2_csc_kind kind, uint8_t 
 }
 
 static inline void
-m2_rgb_to_yuv(uint8_t R, uint8_t G, uint8_t B, enum m2_csc_kind kind, uint8_t *y, uint8_t *cb, uint8_t *cr)
+m2_rgb_to_yuv(uint8_t R, uint8_t G, uint8_t B, enum nami_m2scaler_csc kind, uint8_t *y, uint8_t *cb, uint8_t *cr)
 {
 	int32_t yy, u, v;
 	switch (kind) {
@@ -1219,7 +749,7 @@ m2_rgb_to_yuv(uint8_t R, uint8_t G, uint8_t B, enum m2_csc_kind kind, uint8_t *y
  * tone-mapping; IOSurfaceAcceleratorCapabilitiesHDR=0 so VTPixelTransfer runs PQ/HLG->SDR itself).
  */
 static inline void
-m2_yuv10_to_rgb8(int32_t y10, int32_t cb10, int32_t cr10, enum m2_csc_kind csc,
+m2_yuv10_to_rgb8(int32_t y10, int32_t cb10, int32_t cr10, enum nami_m2scaler_csc csc,
     uint8_t *rOut, uint8_t *gOut, uint8_t *bOut)
 {
 	bool isFull = (csc == CSC_601_FULL || csc == CSC_709_FULL || csc == CSC_2020_FULL);
@@ -1266,7 +796,7 @@ m2_yuv10_to_rgb8(int32_t y10, int32_t cb10, int32_t cr10, enum m2_csc_kind csc,
 
 static inline void
 m2_sample_src(const uint8_t *base, const struct m2_surf_geom *sg, uint32_t sx, uint32_t sy,
-    enum m2_csc_kind csc, uint8_t *r, uint8_t *g, uint8_t *b, uint8_t *a)
+    enum nami_m2scaler_csc csc, uint8_t *r, uint8_t *g, uint8_t *b, uint8_t *a)
 {
 	if (sx >= sg->w) {
 		sx = sg->w - 1u;
@@ -1375,8 +905,8 @@ m2_cpu_fallback(NamiSurface *src, const struct m2_surf_geom *sg,
 		m2_flush_surface_poc(src);
 	}
 
-	enum m2_csc_kind srcCsc = m2_pick_csc(sg->fmt, sg->w, sg->h, src);
-	enum m2_csc_kind dstCsc = m2_pick_csc(dg->fmt, dg->w, dg->h, dst);
+	enum nami_m2scaler_csc srcCsc = m2_pick_csc(sg->fmt, sg->w, sg->h, src);
+	enum nami_m2scaler_csc dstCsc = m2_pick_csc(dg->fmt, dg->w, dg->h, dst);
 	bool alphaOvr = (req->options & M2_OPT_ALPHA_OVERRIDE) != 0;
 	uint8_t alphaVal = (uint8_t)(req->alphaOverride & 0xffu);
 	bool flipV = (req->options & M2_OPT_FLIP_V) != 0;
@@ -1833,6 +1363,22 @@ AppleM2ScalerCSCDriver::start(IOService *provider)
 
 	OSDictionary *caps = OSDictionary::withCapacity(48);
 	if (caps != NULL) {
+		struct nami_m2scaler_caps hc;
+		bzero(&hc, sizeof(hc));
+		(void)nami_m2scaler_query_caps(&hc);
+		uint64_t minSrcW = hc.min_src_w ? hc.min_src_w : 16u;
+		uint64_t minSrcH = hc.min_src_h ? hc.min_src_h : 16u;
+		uint64_t maxSrcW = hc.max_src_w ? hc.max_src_w : 8192u;
+		uint64_t maxSrcH = hc.max_src_h ? hc.max_src_h : 8192u;
+		uint64_t minDstW = hc.min_dst_w ? hc.min_dst_w : 16u;
+		uint64_t minDstH = hc.min_dst_h ? hc.min_dst_h : 16u;
+		uint64_t maxDstW = hc.max_dst_w ? hc.max_dst_w : 8192u;
+		uint64_t maxDstH = hc.max_dst_h ? hc.max_dst_h : 8192u;
+		uint64_t maxHUp  = hc.max_h_upscale ? hc.max_h_upscale : 16u;
+		uint64_t maxHDn  = hc.max_h_downscale ? hc.max_h_downscale : 4u;
+		uint64_t maxVUp  = hc.max_v_upscale ? hc.max_v_upscale : 16u;
+		uint64_t maxVDn  = hc.max_v_downscale ? hc.max_v_downscale : 4u;
+
 		/* All entries MUST be OSNumber (64-bit) — AppleJPEG & VideoToolbox both use CFNumberGetValue! */
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorScalerVersion", 5);
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorFilterVerticalTapsCount", 9);
@@ -1842,20 +1388,20 @@ AppleM2ScalerCSCDriver::start(IOService *provider)
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorFilterCoefficientsPrePointBits", 1);
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorFilterCoefficientsPostPointBits", 15);
 
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinSourceWidth", 16);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinSourceHeight", 16);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxSourceWidth", 8192);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxSourceHeight", 8192);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinDestWidth", 16);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinDestHeight", 16);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxDestWidth", 8192);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxDestHeight", 8192);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinSourceWidth", minSrcW);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinSourceHeight", minSrcH);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxSourceWidth", maxSrcW);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxSourceHeight", maxSrcH);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinDestWidth", minDstW);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMinDestHeight", minDstH);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxDestWidth", maxDstW);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxDestHeight", maxDstH);
 
 		/* Plain integer ratios (AppleJPEG computes MaxHDownscale * dstW >= srcW) */
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxHUpscale", 16);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxHDownscale", 4);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxVUpscale", 16);
-		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxVDownscale", 4);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxHUpscale", maxHUp);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxHDownscale", maxHDn);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxVUpscale", maxVUp);
+		m2_dict_set_u64(caps, "IOSurfaceAcceleratorCapabilitiesMaxVDownscale", maxVDn);
 
 		/* Supported 8-bit formats */
 		m2_dict_set_u64(caps, "IOSurfaceAcceleratorFormatIn2Planes420", 1);
@@ -2151,21 +1697,10 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 }
 
 static void
-sweet_m2scaler_publish_now(void)
+nami_m2scaler_publish_now(void)
 {
-	/* SYS-60: also the nami.display.m2scaler sysctl's way in */
-	const struct nami_mdss_profile *prof = sweet_m2_profile();
-	if (sweet_m2_published || prof == NULL || prof->scaler_kind == NAMI_MDSS_SCALER_NONE) {
+	if (sweet_m2_published || !nami_m2scaler_is_registered()) {
 		return;
-	}
-	if (sweet_m2_hw_lock == NULL) {
-		IOLock *l = IOLockAlloc();
-		if (l != NULL && !OSCompareAndSwapPtr(NULL, l, (void * volatile *)&sweet_m2_hw_lock)) {
-			IOLockFree(l);
-		}
-		if (sweet_m2_hw_lock == NULL) {
-			return;
-		}
 	}
 	IOService *res = IOService::getResourceService();
 	AppleM2ScalerCSCDriver *drv = OSTypeAlloc(AppleM2ScalerCSCDriver);
@@ -2183,47 +1718,30 @@ sweet_m2scaler_publish_now(void)
 		return;
 	}
 	sweet_m2_published = true;
-	IOLog("SWEET M2: AppleM2ScalerCSCDriver published (profile '%s', scaler %s, mode=%d, VIG1->LM2->PP2->[CDM0]->CTL1->WB2)\n",
-	    prof->name, prof->scaler_kind == NAMI_MDSS_SCALER_QSEED3LITE ? "qseed3lite" : "qseed3", sweet_m2_mode);
+	struct nami_m2scaler_caps caps;
+	bzero(&caps, sizeof(caps));
+	(void)nami_m2scaler_query_caps(&caps);
+	IOLog("NAMI M2: AppleM2ScalerCSCDriver published (backend '%s', mode=%d%s%s)\n",
+	    nami_m2scaler_driver_name(), sweet_m2_mode,
+	    caps.hw_desc[0] ? ", " : "", caps.hw_desc);
 }
 
-extern "C" void
-sweet_m2scaler_hw_lock(void)
+static void
+nami_m2scaler_publish(void)
 {
-	if (sweet_m2_hw_lock != NULL) {
-		IOLockLock(sweet_m2_hw_lock);
-	}
-}
-
-extern "C" void
-sweet_m2scaler_hw_unlock(void)
-{
-	m2_cdm_was_active = true;       /* force CDM0 flush after any external VIG1/WB2/CDM0 user (e.g. p mdp wb) */
-	if (sweet_m2_hw_lock != NULL) {
-		IOLockUnlock(sweet_m2_hw_lock);
-	}
-}
-
-extern "C" void
-sweet_m2scaler_publish(void)
-{
-	const struct nami_mdss_profile *prof = sweet_m2_profile();
-	if (prof == NULL || prof->scaler_kind == NAMI_MDSS_SCALER_NONE) {
-		IOLog("SWEET M2: no matching display.mdss profile (board soc '%s', FDT '%s'): not starting\n",
-		    nami_board_soc(), nami_fdt_compatible());
+	if (!nami_m2scaler_is_registered()) {
 		return;
 	}
 	int v = sweet_m2_mode;
-	if (PE_parse_boot_argn("sweetm2scaler", &v, sizeof(v)) || PE_parse_boot_argn("sweetm2", &v, sizeof(v))) {
+	if (PE_parse_boot_argn("namim2scaler", &v, sizeof(v)) ||
+	    PE_parse_boot_argn("sweetm2scaler", &v, sizeof(v)) ||
+	    PE_parse_boot_argn("sweetm2", &v, sizeof(v))) {
 		sweet_m2_mode = v;
 	}
-	if (sweet_m2_hw_lock == NULL) {
-		sweet_m2_hw_lock = IOLockAlloc();
-	}
 	if ((sweet_m2_mode & 3) != 0) {
-		sweet_m2scaler_publish_now();
+		nami_m2scaler_publish_now();
 	} else {
-		IOLog("SWEET M2: gated off (boot-arg sweetm2scaler=0; set kern.sweet_m2scaler=1 to publish)\n");
+		IOLog("NAMI M2: gated off (boot-arg namim2scaler=0; set nami.display.m2scaler=1 to publish)\n");
 	}
 }
 
@@ -2239,7 +1757,7 @@ sysctl_sweet_m2scaler(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 			__atomic_store_n(&m2_st.verbose_cnt, 0, __ATOMIC_RELAXED);
 		}
 		if ((val & 3) != 0 && !sweet_m2_published) {
-			sweet_m2scaler_publish_now();
+			nami_m2scaler_publish_now();
 		}
 	}
 	return err;
@@ -2261,7 +1779,7 @@ sysctl_sweet_m2scaler_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	    sweet_m2_mode, sweet_m2_published ? 1 : 0,
 	    hwc, m2_st.hw_stripes, hwAvg, m2_st.hw_us_max, m2_st.hw_timeouts,
 	    cpuc, cpuAvg, m2_st.fb_vig1_busy, m2_st.fb_fmt, m2_st.fb_geom, m2_st.fb_opts, m2_st.fb_mmu,
-	    m2_st.async_sent, m2_st.errs, nami_iommu_faults(m2_iommu_dom()));
+	    m2_st.async_sent, m2_st.errs, nami_m2scaler_get_faults());
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 
@@ -2274,6 +1792,6 @@ SYSCTL_PROC(_nami_display, OID_AUTO, m2scaler_stats, CTLTYPE_STRING | CTLFLAG_RD
     "DSP-06: AppleM2ScalerCSCDriver HW/CPU stats");
 
 #include "nami_startup.h"
-NAMI_IOKIT_PUBLISH_ENTRY("m2scaler", sweet_m2scaler_publish);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS + 1u, "m2scaler_iokit", nami_m2scaler_publish);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

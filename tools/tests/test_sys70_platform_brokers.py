@@ -836,16 +836,18 @@ class TestSys70PlatformBrokers(unittest.TestCase):
             txt = re.sub(r"/\*.*?\*/", " ", txt, flags=re.S)
             return re.sub(r"//[^\n]*", "", txt)
 
+        iokit_nami = REPO_ROOT / "xnu" / "src" / "iokit" / "Kernel" / "arm" / "nami"
         smmu_call_re = re.compile(r"\b(?:sweet_vmmu_k_[a-z0-9_]+|sweet_mdpmmu_[a-z0-9_]+)\s*\(")
         for p in (
             qcom_iokit / "NamiFramebuffer.cpp",
-            qcom_iokit / "NamiM2Scaler.cpp",
+            qcom_bsd / "nami_mdss_m2scaler.c",
+            iokit_nami / "NamiM2Scaler.cpp",
             qcom_bsd / "nami_fb_sysctl.c",
             qcom_bsd / "nami_venus.c",
             qcom_bsd / "nami_cam.c",
             qcom_bsd / "nami_icp.c",
             qcom_bsd / "nami_ife.c",
-            qcom_iokit / "NamiVenus.cpp",
+            iokit_nami / "NamiVenus.cpp",
         ):
             clean = strip_comments(p.read_text(encoding="utf-8"))
             hits = smmu_call_re.findall(clean)

@@ -4351,6 +4351,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         event(stream, BLIT);
     };
     bool used2dResolve = false;
+    const uint32_t winW = W, winH = H;
     // (GPU-52 G1.1) Turnip store_cp_blit: 2D engine MSAA resolve directly from GMEM (TILE6_2) for sRGB (linear-space
     // average) and half-float formats (RGBA16Float/RG16Float/R16Float) that RB_BLIT event blits cannot average.
     auto blitResolve2d = [&](uint32_t i, const TileResolve& into) {
@@ -4365,13 +4366,13 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blitCntl);
         reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blitCntl);
         reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(dstFmt, false, false, f.srgb));
-        regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(0), gras2dSrc(W - 1), gras2dSrc(0), gras2dSrc(H - 1), regXY(0, 0), regXY(W - 1, H - 1)});
+        regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(0), gras2dSrc(winW - 1), gras2dSrc(0), gras2dSrc(winH - 1), regXY(0, 0), regXY(winW - 1, winH - 1)});
         const uint32_t srcInfo = (sp2dSrcInfo(f.fmt6, WZYX, f.srgb, false) & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
                                  (uint32_t(TILE6_2) << A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) |
                                  A6XX_SP_PS_2D_SRC_INFO_SAMPLES(ms) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE;
         const uint64_t gmemAddr = plan.gmemBase + plan.base[i];
         regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO,
-             {srcInfo, sp2dSrcSize(W, H), uint32_t(gmemAddr), uint32_t(gmemAddr >> 32), sp2dSrcPitch(plan.binW * plan.bpp[i])});
+             {srcInfo, sp2dSrcSize(winW, winH), uint32_t(gmemAddr), uint32_t(gmemAddr >> 32), sp2dSrcPitch(plan.binW * plan.bpp[i])});
         regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
         if (t.compressed()) {
             regs(stream, REG_A6XX_RB_2D_DST_INFO,

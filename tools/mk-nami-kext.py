@@ -568,6 +568,7 @@ def compile_kext(
     sdk_dir: Path | None = None,
     xnu_build_dir: Path | None = None,
     kernel_path: Path | None = None,
+    kernel_config: str | None = None,
     kernel_uuid: str | None = None,
     kernel_abi_table: dict[int, bytes] | None = None,
     build_id_kind: str = "auto",
@@ -642,7 +643,7 @@ def compile_kext(
                 "(or declare class = \"portable\" if it uses only public XNU + core/ KPIs)"
             )
 
-    kcfg = detect_kernel_config(kernel_path=kernel_path, xnu_build_dir=xnu_build_dir)
+    kcfg = detect_kernel_config(kernel_path=kernel_path, xnu_build_dir=xnu_build_dir, kernel_config=kernel_config)
     base_flags = [
         # Portable (!use_in_tree_hdrs) kexts target arm64-apple-ios26.0 so xnu-sdk's
         # OSMetaClass.h sets APPLE_KEXT_VTABLE_PADDING=0 (matching NamiOS's USR-13

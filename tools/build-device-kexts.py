@@ -842,7 +842,7 @@ def build_device_kexts(
             sources,
             out_kext,
             xnu_build_dir=xnu_build_dir,
-            kernel_path=eff_kpath,
+            kernel_config=mk.detect_kernel_config(kernel_path=eff_kpath, xnu_build_dir=xnu_build_dir),
             kernel_uuid=kernel_uuid if kext_class == "build-bound" else None,
             kernel_abi_table=kernel_abi_table if kext_class == "build-bound" else None,
             build_id_kind=build_id_kind,

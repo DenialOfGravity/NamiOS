@@ -12,10 +12,6 @@ in_tree = true
 generic = false
 depends = ["QcomSoC"]
 provides = [
-  "nami_display_caps",
-  "nami_display_gpu_ops",
-  "nami_display_ops",
-  "nami_dpu_ops",
   "nami_fb_hw_ops",
   "nami_m2scaler_ops",
   "nami_surface_mod_ops",

@@ -956,7 +956,7 @@ sysctl_nami_usb_pm_idle SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	uint32_t v = nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS);
 	int changed = 0;
-	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	int err = nami_kpi_sysctl_io_number(req, (long long)v, sizeof(v), &v, &changed);
 	if (err == 0 && changed) {
 		(void)nami_rt_param_set(NAMI_RT_PM_IDLE_FLAGS, v);
 	}

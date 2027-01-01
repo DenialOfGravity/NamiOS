@@ -231,9 +231,10 @@ devote(uint32_t block)
 /* ---- Speaker TDM pins (LPI or APPS TLMM from board [audio] descriptor; SYS-15) ---- */
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_qcom_audio_cfg.h"
 #include "nami_tlmm.h"
 
-static struct nami_audio_cfg snd_acfg;
+static struct nami_qcom_audio_cfg snd_acfg;
 static bool snd_acfg_ok;
 
 static bool
@@ -242,7 +243,7 @@ snd_ensure_cfg(void)
 	if (snd_acfg_ok) {
 		return true;
 	}
-	if (!nami_board_audio_cfg(&snd_acfg) || snd_acfg.rx.port_id == 0 || snd_acfg.rx.rate == 0) {
+	if (!nami_qcom_audio_cfg_load(&snd_acfg) || snd_acfg.rx.port_id == 0 || snd_acfg.rx.rate == 0) {
 		SAY("missing [audio] RX board config, skipping\n");
 		return false;
 	}
@@ -251,7 +252,7 @@ snd_ensure_cfg(void)
 }
 
 static vm_offset_t lpi;
-static uint32_t lpi_found_val[NAMI_AUDIO_MAX_PINS], lpi_found_dir[NAMI_AUDIO_MAX_PINS];
+static uint32_t lpi_found_val[NAMI_QCOM_AUDIO_MAX_PINS], lpi_found_dir[NAMI_QCOM_AUDIO_MAX_PINS];
 static bool pins_taken;
 
 static bool
@@ -260,12 +261,12 @@ pins_on(void)
 	if (!snd_ensure_cfg()) {
 		return false;
 	}
-	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
-	unsigned cnt = rx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : rx->pin_count;
-	if (rx->pin_bus == NAMI_AUDIO_PIN_NONE || cnt == 0) {
+	const struct nami_qcom_audio_port_cfg *rx = &snd_acfg.rx;
+	unsigned cnt = rx->pin_count > NAMI_QCOM_AUDIO_MAX_PINS ? NAMI_QCOM_AUDIO_MAX_PINS : rx->pin_count;
+	if (rx->pin_bus == NAMI_QCOM_AUDIO_PIN_NONE || cnt == 0) {
 		return true;
 	}
-	if (rx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+	if (rx->pin_bus == NAMI_QCOM_AUDIO_PIN_APPS) {
 		for (unsigned i = 0; i < cnt; i++) {
 			unsigned pin = (unsigned)rx->pin_first + i;
 			lpi_found_val[i] = nami_gpio_cfg_raw_read(pin);
@@ -321,14 +322,14 @@ pins_off(void)
 	if (!pins_taken) {
 		return;
 	}
-	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
-	unsigned cnt = rx->pin_count > NAMI_AUDIO_MAX_PINS ? NAMI_AUDIO_MAX_PINS : rx->pin_count;
-	if (rx->pin_bus == NAMI_AUDIO_PIN_APPS) {
+	const struct nami_qcom_audio_port_cfg *rx = &snd_acfg.rx;
+	unsigned cnt = rx->pin_count > NAMI_QCOM_AUDIO_MAX_PINS ? NAMI_QCOM_AUDIO_MAX_PINS : rx->pin_count;
+	if (rx->pin_bus == NAMI_QCOM_AUDIO_PIN_APPS) {
 		for (unsigned i = 0; i < cnt; i++) {
 			nami_gpio_cfg_raw_write((unsigned)rx->pin_first + i, lpi_found_val[i]);
 		}
 		SAY("APPS TLMM %u-%u put back\n", rx->pin_first, (unsigned)rx->pin_first + cnt - 1u);
-	} else if (rx->pin_bus == NAMI_AUDIO_PIN_LPI && lpi != 0) {
+	} else if (rx->pin_bus == NAMI_QCOM_AUDIO_PIN_LPI && lpi != 0) {
 		for (unsigned i = 0; i < cnt; i++) {
 			wr(lpi + 0x1000u * i, lpi_found_val[i]);
 			wr(lpi + 0x1000u * i + 4u, lpi_found_dir[i] & 2u);
@@ -420,7 +421,7 @@ static bool clock_on, group_on, port_on;
 static bool
 afe_clock(bool on)
 {
-	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	const struct nami_qcom_audio_port_cfg *rx = &snd_acfg.rx;
 	uint32_t rate = rx->rate ? rx->rate : RATE;
 	struct afe_clock_set clock = { 1, rx->clk_id, rate * rx->slot_bits * rx->slots, CLOCK_INVERT_COUPLE_NO, 0, on };
 	char msg[80];
@@ -435,7 +436,7 @@ afe_on(void)
 	if (!snd_ensure_cfg()) {
 		return false;
 	}
-	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	const struct nami_qcom_audio_port_cfg *rx = &snd_acfg.rx;
 	uint32_t rate = rx->rate ? rx->rate : RATE;
 	struct afe_tdm tdm = {
 		.version = 1, .channels = rx->channels, .rate = rate, .bits = rx->bits,
@@ -447,7 +448,7 @@ afe_on(void)
 		.version = 1, .channels = rx->channels, .bits = rx->bits, .align = 0,
 		.offsets = { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff },
 	};
-	for (unsigned i = 0; i < NAMI_AUDIO_MAX_SLOTS_OFF; i++) {
+	for (unsigned i = 0; i < NAMI_QCOM_AUDIO_MAX_SLOTS_OFF; i++) {
 		mapping.offsets[i] = rx->slot_offsets[i];
 	}
 	uint16_t start[2] = { rx->port_id, 0 };
@@ -497,7 +498,7 @@ afe_on(void)
 static void
 afe_off(void)
 {
-	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	const struct nami_qcom_audio_port_cfg *rx = &snd_acfg.rx;
 	uint16_t stop[2] = { rx->port_id, 0 };
 
 	if (port_on) {
@@ -858,7 +859,7 @@ stream_on(void)
 		uint32_t property;
 		uint32_t low, high, size;
 	} __attribute__((packed)) map = { ASM_SHMEM_4K_POOL, 1, 0, (uint32_t)address, (uint32_t)(address >> 32), PLAY_BYTES };
-	const struct nami_audio_port_cfg *rx = &snd_acfg.rx;
+	const struct nami_qcom_audio_port_cfg *rx = &snd_acfg.rx;
 	uint32_t rate = rx->rate ? rx->rate : RATE;
 	struct {
 		uint16_t flags, mode, endpoint1, endpoint2;
@@ -2086,5 +2087,5 @@ sweet_sound_register_hooks(void)
 	nami_poke_register_op('a', false, sweet_sound_poke_a);
 #endif
 }
-NAMI_STARTUP_ENTRY(105, "sound_hooks", sweet_sound_register_hooks);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "sound_hooks", sweet_sound_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

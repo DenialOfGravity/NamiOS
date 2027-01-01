@@ -32,6 +32,16 @@ FEATURE_LEN = 24
 SITE_FMT = f'<16s{FEATURE_LEN}sQII{MAX_WORDS}I'
 SITE_SIZE = struct.calcsize(SITE_FMT)
 
+# Same layout as struct nami_ios_fp_cfg / nami_ios_fp_seg in core/nami_ios_profile.h (SYS-68)
+FP_MAGIC = 0x3150464e           # "NFP1"
+FP_VERSION = 1
+FP_MAX_SEGS = 8
+FP_BASE_SLOTS = 168
+FP_MAX_SLOT = 255
+FP_HDR_FMT = '<IIIIQIIII'
+FP_SEG_FMT = '<QQQQII'
+FP_CFG_SIZE = struct.calcsize(FP_HDR_FMT) + FP_MAX_SEGS * struct.calcsize(FP_SEG_FMT)
+
 _TOKENS = {
     'bl': (0xfc000000, 0x94000000),
     'adrp': (0x9f000000, 0x90000000),
@@ -277,7 +287,7 @@ def resolve(sites, caches, machos):
     return images, problems
 
 
-def dump(version, build, images):
+def dump(version, build, images, fairplay=None):
     out = [f'# iOS {version} ({build}): made by tools/ios_profile.py resolve from profiles/sites.toml. Do not edit.',
            '# addr: unslid address in the cache, or offset from the Mach-O header.', '',
            '[ios]', f'version = "{version}"', f'build = "{build}"']
@@ -287,7 +297,77 @@ def dump(version, build, images):
             words = ', '.join(f'0x{w:08x}' for w in s['words'])
             out.append(f'  {{ feature = "{s["feature"]}", addr = {s["addr"]:#x}, words = [{words}] }},')
         out.append(']')
+    if fairplay:
+        out += [
+            '',
+            '[fairplay]',
+            f'min_filesize = {int(fairplay["min_filesize"]):#x}',
+            f'mod_init_va = {int(fairplay["mod_init_va"]):#x}',
+            f'mod_init_count = {int(fairplay["mod_init_count"])}',
+            f'aes_perform_slot = {int(fairplay["aes_perform_slot"])}',
+            f'aes_caps_slot = {int(fairplay["aes_caps_slot"])}',
+            f'aes_capabilities = {int(fairplay["aes_capabilities"]):#x}',
+            'seg = [',
+        ]
+        for seg in fairplay['seg']:
+            out.append(
+                f'  {{ name = "{seg["name"]}", va = {int(seg["va"]):#x}, fileoff = {int(seg["fileoff"]):#x}, '
+                f'filesize = {int(seg["filesize"]):#x}, vmsize = {int(seg["vmsize"]):#x}, prot = {int(seg["prot"])} }},'
+            )
+        out.append(']')
     return '\n'.join(out) + '\n'
+
+
+def pack_fairplay(fp):
+    """Pack [fairplay] from profile.toml into the 360-byte struct nami_ios_fp_cfg blob (/chosen/nami-ios "fairplay")."""
+    segs = list(fp.get('seg') or ())
+    if not 1 <= len(segs) <= FP_MAX_SEGS:
+        raise ProfileError(f'fairplay: expected 1..{FP_MAX_SEGS} segments, got {len(segs)}')
+    mod_init_va = int(fp['mod_init_va'])
+    mod_init_count = int(fp['mod_init_count'])
+    aes_perform_slot = int(fp['aes_perform_slot'])
+    aes_caps_slot = int(fp['aes_caps_slot'])
+    aes_capabilities = int(fp.get('aes_capabilities', 0x1d))
+    if mod_init_va <= 0 or not 1 <= mod_init_count <= 32:
+        raise ProfileError('fairplay: invalid mod_init_va or mod_init_count')
+    if not (FP_BASE_SLOTS <= aes_perform_slot <= FP_MAX_SLOT and FP_BASE_SLOTS <= aes_caps_slot <= FP_MAX_SLOT):
+        raise ProfileError('fairplay: IOAESAccelerator vtable slots out of bounds')
+    if aes_perform_slot == aes_caps_slot:
+        raise ProfileError('fairplay: aes_perform_slot and aes_caps_slot must differ')
+    packed_segs = []
+    max_end = 0
+    for seg in segs:
+        va = int(seg['va'])
+        fileoff = int(seg['fileoff'])
+        filesize = int(seg['filesize'])
+        vmsize = int(seg['vmsize'])
+        prot = int(seg['prot'])
+        if va <= 0 or vmsize <= 0 or filesize < 0 or filesize > vmsize or fileoff < 0:
+            raise ProfileError(f'fairplay: invalid segment bounds {seg!r}')
+        if (prot & ~7) != 0 or (prot & 1) == 0:
+            raise ProfileError(f'fairplay: invalid segment prot {prot:#x}')
+        max_end = max(max_end, fileoff + filesize)
+        packed_segs.append(struct.pack(FP_SEG_FMT, va, fileoff, filesize, vmsize, prot, 0))
+    min_filesize = int(fp.get('min_filesize', max_end))
+    if min_filesize < max_end or min_filesize > 0xffffffff:
+        raise ProfileError(f'fairplay: invalid min_filesize {min_filesize:#x} (max segment end {max_end:#x})')
+    while len(packed_segs) < FP_MAX_SEGS:
+        packed_segs.append(struct.pack(FP_SEG_FMT, 0, 0, 0, 0, 0, 0))
+    hdr = struct.pack(
+        FP_HDR_FMT,
+        FP_MAGIC,
+        FP_VERSION,
+        len(segs),
+        min_filesize,
+        mod_init_va,
+        mod_init_count,
+        aes_perform_slot,
+        aes_caps_slot,
+        aes_capabilities,
+    )
+    blob = hdr + b''.join(packed_segs)
+    assert len(blob) == FP_CFG_SIZE
+    return blob
 
 
 # ---- packing into the device tree -----------------------------------------------------------------------------------
@@ -353,6 +433,17 @@ def apply_nami_ios(root, device_data, repo_dir=None, git_sha=None):
     new = adt.Node()
     new.props = [('name', 0, b'nami-ios\0'), ('AAPL,phandle', 0, ph), ('build', 0, build.encode() + b'\0'),
                  ('sites', 0, pack(prof))]
+    adt_cfg = device_data.get('adt') or {}
+    if 'baseband_chipset' in ios:
+        bb_chipset = str(ios['baseband_chipset']).strip()
+    elif 'baseband' in adt_cfg:
+        bb_chipset = str(adt_cfg['baseband']).strip()
+    else:
+        bb_chipset = None
+    if bb_chipset is not None:
+        new.props.append(('baseband-chipset', 0, bb_chipset.encode('ascii') + b'\0'))
+    if prof.get('fairplay'):
+        new.props.append(('fairplay', 0, pack_fairplay(prof['fairplay'])))
     if old is not None:
         if old.props == new.props:
             return None
@@ -397,15 +488,24 @@ def main():
                 print('  not covered: ' + ' '.join(f for f in want if f not in have))
         return 0
 
+    out = a.out or REPO / profile_rel(a.version, a.build)
+    existing_fp = None
+    if out.is_file():
+        try:
+            existing_fp = tomllib.loads(out.read_text()).get('fairplay')
+        except Exception:
+            existing_fp = None
     try:
         images, problems = resolve(load_sites(), [(n, CacheImage(p)) for n, p in a.cache],
                                    {n: MachoImage(p) for n, p in a.macho})
-        text = dump(a.version, a.build, images)
-        pack(tomllib.loads(text))
+        text = dump(a.version, a.build, images, fairplay=existing_fp)
+        parsed = tomllib.loads(text)
+        pack(parsed)
+        if parsed.get('fairplay'):
+            pack_fairplay(parsed['fairplay'])
     except (ProfileError, OSError) as e:
         print(f'ios_profile: {e}', file=sys.stderr)
         return 2
-    out = a.out or REPO / profile_rel(a.version, a.build)
     n = sum(len(i['site']) for i in images)
     rc = 1 if problems else 0
     if a.check:

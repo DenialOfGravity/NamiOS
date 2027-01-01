@@ -48,6 +48,8 @@
 namespace hakios::metal {
 
 class Bo;
+class CommandBuffer;
+class CommandQueue;
 class Texture;
 struct FormatInfo;
 
@@ -56,7 +58,7 @@ struct FormatInfo;
 // footprints, branchstack, immediates, uboRanges, numUbos/numSsbos/numIbos/numSamp, textures[]...). A Stage is a Kernel
 // plus what the 3D registers read of a vertex or fragment variant; the compute-only fields of its Kernel (localSize,
 // localIdRegid, workGroupIdRegid, numBufs, bufs, numwgConstRegid) stay at their zeros / kNoRegid / kNoConstRegid.
-enum StageKind : uint8_t { kStageVertex = 0, kStageFragment = 1 };
+enum StageKind : uint8_t { kStageVertex = 0, kStageFragment = 1, kStageTessCtrl = 2, kStageTessEval = 3 };
 
 constexpr uint32_t kMaxStageInputs = 34;      // ir3_shader_variant::inputs[32 + 2]
 constexpr uint32_t kMaxStageOutputs = 32;     // ir3's outputs[], and the linkage's var[]
@@ -209,11 +211,46 @@ enum class VertexFormat : uint32_t {   // MTLVertexFormat (MTLVertexDescriptor.h
     kShortNormalized = 52,
     kHalf = 53,
 };
-enum class VertexStep : uint32_t { kConstant = 0, kPerVertex = 1, kPerInstance = 2 };   // MTLVertexStepFunction; per vertex is served
+enum class VertexStep : uint32_t {
+    kConstant = 0,
+    kPerVertex = 1,
+    kPerInstance = 2,
+    kPerPatch = 3,
+    kPerPatchControlPoint = 4,
+};   // MTLVertexStepFunction
+
+// (GPU-55 G3.7) Hardware tessellation configuration (MTLRenderPipelineDescriptor tessellation properties)
+enum class TessPartitionMode : uint32_t {   // MTLTessellationPartitionMode
+    kPow2 = 0,
+    kInteger = 1,
+    kFractionalOdd = 2,
+    kFractionalEven = 3,
+};
+enum class TessFactorStep : uint32_t {      // MTLTessellationFactorStepFunction
+    kConstant = 0,
+    kPerPatch = 1,
+    kPerInstance = 2,
+    kPerPatchAndPerInstance = 3,
+};
+struct TessConfig {
+    TessPartitionMode partitionMode = TessPartitionMode::kPow2;
+    uint32_t maxTessellationFactor = 16;    // Metal default 16; valid 1..64
+    bool factorScaleEnabled = false;
+    uint32_t factorFormat = 0;              // MTLTessellationFactorFormatHalf = 0
+    uint32_t cpIndexType = 0;               // MTLTessellationControlPointIndexType: None=0, UInt16=1, UInt32=2
+    TessFactorStep factorStep = TessFactorStep::kConstant;
+    uint32_t outputWinding = 0;             // MTLWinding: Clockwise=0, CounterClockwise=1
+};
+constexpr uint32_t kTessOutputLocCount = 13 + 32;   // ir3_shader_variant::output_loc[13 + 32]
+constexpr uint32_t kTessMaxPatchAttrs = 12;         // per-patch attributes passed via HS UBO 0 (CoreRE uses 3)
+constexpr uint32_t kTessFactorBoSize = 8192;        // TU_TESS_FACTOR_SIZE (8 KiB)
+constexpr uint32_t kTessParamBoSize = 131072;       // TU_TESS_PARAM_SIZE (128 KiB)
+constexpr uint32_t kTessTotalBoSize = kTessFactorBoSize + kTessParamBoSize;   // 136 KiB
 
 constexpr uint32_t kConstReadWords = 8, kConstReadBytes = kConstReadWords * 64;   // (GPU-33) Program::cbReads
 constexpr uint32_t kMaxVertexAttributes = 31;   // MTLVertexDescriptor's attributes[0..30]
 constexpr uint32_t kMaxVertexBuffers = 31;      // its layouts[0..30], one per [[buffer(n)]] index
+constexpr uint32_t kVertexStrideDynamic = 0xffffffffu;   // (GPU-55 G3.8) MTLBufferLayoutStrideDynamic
 
 struct VertexAttribute {
     VertexFormat format = VertexFormat::kInvalid;   // kInvalid: not described
@@ -332,6 +369,58 @@ struct Program {
     bool readsKnown = false;
     ProgramMemoSlot memo{};   // (redfin hm-perf) HM_LINK_MEMO
     mutable uint64_t reuseCode = 0;   // (GPU-33) HM_REUSE: a hash of both stages' code, 1 when they read what a key cannot hold, 0 not worked out
+    // (GPU-55 G3.8) SSBO vertex-pulling metadata for vertex buffer strides > 4095 (A620 VFD_FETCH_STRIDE 12-bit limit).
+    // Non-serialized (pullMask == 0 for all normal <=4095 VFD pipelines: zero overhead).
+    struct VertexPullInfo {
+        uint32_t pullMask = 0;         // bit loc: [[attribute(loc)]] is pulled via SSBO in VS instead of VFD
+        uint32_t metaUbo = 0;          // 1-based VS hardware UBO block index holding per-pulled-buffer {stride, baseInst, stepRate, 0}
+        uint32_t numPulledBuffers = 0;
+        uint8_t bufIndex[kMaxVertexBuffers] = {};  // pulled slot k -> Metal vertex buffer index
+        uint8_t ssboSlot[kMaxVertexBuffers] = {};  // pulled slot k -> VS SSBO slot
+    } vertexPull{};
+    // (GPU-55 G3.7) Adreno 620 hardware tessellation (VS pass-through + HS Metal-FP16-factor reader + DS post-tessellation VS).
+    // Non-serialized (enabled == false for all non-tessellation pipelines: zero overhead).
+    struct TessInfo {
+        bool enabled = false;
+        uint8_t patchKind = 0;         // 1 = triangle (IR3_TESS_TRIANGLES), 2 = quad (IR3_TESS_QUADS)
+        uint8_t controlPoints = 0;     // declared in [[patch(..., N)]], 0..32 (hw uses max(N, 1))
+        bool usesPatchSysvals = false; // DS reads [[patch_id]], [[instance_id]], or base_instance via VARYING_SLOT_PATCH31
+        uint32_t cpAttrMask = 0;       // bit loc: [[attribute(loc)]] is per-control-point (air.patch_control_point_input)
+        uint32_t patchAttrMask = 0;    // bit loc: [[attribute(loc)]] is per-patch (air.patch_input)
+        TessConfig config{};
+        // Synthetic VS and HS stages (compiled from DS + vertexDescriptor + config)
+        Stage vs{};
+        Stage hs{};
+        bool hasSynthesized = false;
+        // ir3 tessellation metadata for A620 PM4 emission
+        uint32_t vsOutputSize = 0;
+        uint32_t vsOutputLoc[kTessOutputLocCount] = {};
+        int32_t vsPrimParamOff = -1;
+        uint32_t vsPrimIdRegid = 0xfc;
+        uint32_t hsOutputSize = 0;
+        uint32_t hsOutputLoc[kTessOutputLocCount] = {};
+        uint32_t hsInputSize = 0;
+        uint32_t hsTcsVerticesOut = 1;
+        uint32_t hsRelPatchRegid = 0xfc;
+        uint32_t hsInvocationRegid = 0xfc;
+        int32_t hsPrimParamOff = -1;
+        int32_t hsPrimMapOff = -1;
+        uint32_t hsMetalUboSlot = 1;   // 1-based hardware UBO index for HS Metal factor/patch params
+        uint32_t dsInputSize = 0;
+        uint32_t dsRelPatchRegid = 0xfc;
+        uint32_t dsTessCoordXRegid = 0xfc;
+        uint32_t dsPrimIdRegid = 0xfc;
+        int32_t dsPrimParamOff = -1;
+        int32_t dsPrimMapOff = -1;
+        // Per-patch attribute slots packed into HS UBO 0 (entries 0..numPatchAttrs-1)
+        uint32_t numPatchAttrs = 0;
+        uint8_t patchAttrLoc[kTessMaxPatchAttrs] = {};
+        // Owned shader words & immediates for synthetic VS & HS so copying Program stays safe
+        std::shared_ptr<std::vector<uint32_t>> vsWords;
+        std::shared_ptr<std::vector<uint32_t>> vsImmediates;
+        std::shared_ptr<std::vector<uint32_t>> hsWords;
+        std::shared_ptr<std::vector<uint32_t>> hsImmediates;
+    } tess{};
 };
 
 namespace render {
@@ -452,6 +541,7 @@ struct Draw {
     uint32_t fillMode = 0;                       // (GPU-44) MTLTriangleFillMode: Fill 0, Lines 1
     bool depthClamp = false;                     // MTLDepthClipModeClamp: no clip at the near and far planes, the depth clamped to the viewport's range
     float lineWidth = 1;                         // -setLineWidth: (Metal's own SPI), in pixels
+    float pointSize = 1;                         // (GPU-55 G3.11) -setPointSize: SPI fallback when VS omits [[point_size]]
     uint32_t winding = 0;                        // MTLWinding, the front face's: Clockwise 0, CounterClockwise 1 (in Metal's y-up NDC)
     uint32_t vertexStart = 0;                    // VFD_INDEX_OFFSET: added to vertex_id by VFD_ADD_OFFSET.VERTEX (the static table)
     uint32_t vertexCount = 0;                    // CP_DRAW_INDX_OFFSET's NUM_INDICES (the index count of an indexed draw); 0 refused
@@ -485,6 +575,31 @@ struct Draw {
     uint32_t visibilityMode = 0;
     uint64_t visibilityOffset = 0;
     bool visibilityReset = false;
+    // (GPU-55 G3.8) Dynamic vertex attribute strides per [[buffer(b)]] (bit b in vertexStrideMask set -> use vertexStrides[b])
+    uint32_t vertexStrides[kMaxVertexBuffers] = {};
+    uint32_t vertexStrideMask = 0;
+    // (GPU-55 G3.10) Multiview vertex amplification per-view parameters (written to VS runtime UBO words 24..27 when used)
+    uint32_t amplificationId = 0;
+    uint32_t amplificationCount = 1;
+    uint32_t ampViewportOffset = 0;
+    uint32_t ampLayerOffset = 0;
+    // (GPU-55 G3.7) Hardware tessellation patch draw parameters
+    struct TessDraw {
+        bool enabled = false;
+        uint32_t patchControlPoints = 0;       // numberOfPatchControlPoints passed to drawPatches:
+        uint32_t patchStart = 0;
+        uint32_t patchCount = 0;
+        const Buffer* factorBuffer = nullptr;  // setTessellationFactorBuffer:
+        uint64_t factorOffset = 0;
+        uint32_t factorInstanceStride = 0;
+        float factorScale = 1.0f;              // setTessellationFactorScale:
+        const Buffer* patchIndexBuffer = nullptr;
+        uint64_t patchIndexOffset = 0;
+        // Filled by CommandBuffer::draw (or test callers directly invoking encodeDraw)
+        uint64_t tessBoAddr = 0;               // 136 KiB A620 tess_factor_bo (8 KiB) + tess_param_bo (128 KiB)
+        uint64_t vsProgramAddr = 0;            // synthetic VS shader GPU address (128 B aligned)
+        uint64_t hsProgramAddr = 0;            // synthetic HS shader GPU address (128 B aligned)
+    } tess{};
 };
 
 namespace render {
@@ -535,9 +650,12 @@ constexpr uint32_t kVisibilityEndAt = 16;
 static_assert(kTableVisibilityAt >= kTableZeroedBytes && kTableVisibilityAt + 32 <= 128, "the snapshots lie between the zeroed words and the border colour");
 constexpr uint32_t kTableBorderColorAt = 128;     // Metal's three border colours (texture.hpp: writeBorderColors), 128-aligned
 constexpr uint32_t kTableHoleAt = 512;            // 64 bytes nobody addresses
+constexpr uint32_t kTableHsUboAt = 640;           // (GPU-55 G3.7) 256 bytes (16 vec4) for synthetic HS tessellation parameters UBO
+constexpr uint32_t kTableHsDescAt = 896;          // (GPU-55 G3.7) 128 bytes for synthetic HS UBO descriptors
 constexpr uint32_t kTableVsAt = 1024;             // step two: the VS's descriptor tables (UBO, IBO, TEX, SAMP)
 constexpr uint32_t kTableFsAt = 4096;             // step two: the FS's
-static_assert(kTableBorderColorAt % 128 == 0 && kTableBorderColorAt + 3 * 128 <= kTableHoleAt && kTableHoleAt + 64 <= kTableVsAt &&
+static_assert(kTableBorderColorAt % 128 == 0 && kTableBorderColorAt + 3 * 128 <= kTableHoleAt && kTableHoleAt + 64 <= kTableHsUboAt &&
+              kTableHsUboAt + 256 <= kTableHsDescAt && kTableHsDescAt + 128 <= kTableVsAt &&
               kTableFsAt + 4096 <= kTableBytes, "the table's parts fit");
 
 // Each group switchable, as compute::Options are: the instrument that found the TIMESTAMP bit. The defaults are the
@@ -765,7 +883,7 @@ struct DrawCache {
 struct GroupKeys {
     enum : uint32_t { kRast = 1, kViewport = 2, kVfd = 4, kBlendZsa = 8, kProgramConfig = 16 };
     uint32_t known = 0;
-    static constexpr uint32_t kRastWords = 8;
+    static constexpr uint32_t kRastWords = 9;
     uint32_t rast[kRastWords] = {};
     struct Vp {
         double v[6];
@@ -896,6 +1014,13 @@ void ucCount(int kind, uint64_t bytes);
 // [1] their bytes, [2] bulk copies, [3] their bytes, [4] reads served from a shadow, [5] their bytes
 void ucReadStats(uint64_t out[6]);
 void ucResetForTesting();
+
+// (GPU-55 G3.5) Counter sample buffer GPU timestamp helpers (A620 CP_REG_TO_MEM on 19.2 MHz ALWAYS_ON 0x0980).
+// Unsampled slots hold sentinel 0 or UINT64_MAX and resolve to UINT64_MAX (MTLCounterErrorValue).
+void encodeTimestampSample(pm4::Stream& s, uint64_t gpuAddr, bool barrier);
+uint64_t resolveTimestampTicks(uint64_t rawTicks);
+bool recordTimestampSample(CommandQueue& queue, CommandBuffer& cb, const std::shared_ptr<Buffer>& buf,
+                           uint32_t sampleIndex, bool barrier, std::string* why);
 
 }  // namespace render
 

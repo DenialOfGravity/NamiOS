@@ -43,6 +43,13 @@ typedef enum nami_stream_id {
 	NAMI_STREAM_COUNT
 } nami_stream_id_t;
 
+/*
+ * Legacy KPI ABI v2 enum-indexed Qualcomm SoC lookups (backwards-compatible
+ * aliases retained in KPI v2; breaking removals deferred to SYS-73/SYS-79 in
+ * coordination with SYS-76). New and non-Qualcomm drivers should use the
+ * tag-based `nami_board_soc_{pa,irq,stream}()` and `nami_board_prop_*()` APIs
+ * below without adding entries to `nami_board_gen.h`.
+ */
 void nami_board_init_dt(void);
 bool nami_soc_pa(nami_pa_id_t id, uint64_t *out_pa);
 bool nami_soc_irq(nami_irq_id_t id, uint32_t *out_intid);
@@ -51,16 +58,31 @@ bool nami_board_boot_video(uint64_t *out_pa, uint32_t *out_width, uint32_t *out_
 bool nami_board_dram(uint64_t *out_phys_base, uint64_t *out_mem_size);
 
 /*
- * Generic string-keyed /chosen/nami-board accessors (SYS-44).
- * Allow non-Qualcomm SoC/board kexts to read their own [soc.addrs], [soc.irqs],
- * [soc.streams], and board metadata without editing nami_board_gen.h.
+ * Generic string-keyed & opaque-blob /chosen/nami-board accessors (SYS-44, SYS-68).
+ * Allow any SoC/board kext to read its own [soc.addrs], [soc.irqs], [soc.streams],
+ * and opaque vendor config blobs without editing nami_board_gen.h or pexpert.
  */
 bool nami_board_prop_u64(const char *key, uint64_t *out);
 bool nami_board_prop_u32(const char *key, uint32_t *out);
 bool nami_board_prop_u32_pair(const char *key, uint32_t *a, uint32_t *b);
 bool nami_board_prop_str(const char *key, char *buf, size_t cap);
+bool nami_board_prop_data(const char *key, void *buf, size_t cap, size_t *out_len);
 
-/* Board-configured ADSP AFE RX/TX port, TDM format, pin mux, and external mic codec (SYS-15). */
+/*
+ * Tag-based / SoC-scoped resource lookups (SYS-68, KPI v2 additive).
+ * Checks cached/FDT-resolved tables first for known keys, then falls back to
+ * `/chosen/nami-board/<tag>`, `irq-<tag>`, or `stream-<tag>` directly.
+ */
+bool nami_board_soc_pa(const char *tag, uint64_t *out_pa);
+bool nami_board_soc_irq(const char *tag, uint32_t *out_intid);
+bool nami_board_soc_stream(const char *tag, uint32_t *out_sid, uint32_t *out_mask);
+
+/*
+ * Deprecated KPI ABI v2 backwards-compatible audio config aliases (SYS-15, SYS-68).
+ * Qualcomm Q6 AFE TDM / SPMI mic-codec parsing has moved to
+ * `bsd/dev/nami/qcom/nami_qcom_audio_cfg.h` on top of `nami_board_prop_data("audio-cfg", ...)`.
+ * Retained here strictly for released KPI v2 kext compatibility; removal deferred to SYS-73/SYS-79.
+ */
 #define NAMI_AUDIO_PIN_NONE      0u
 #define NAMI_AUDIO_PIN_LPI       1u
 #define NAMI_AUDIO_PIN_APPS      2u

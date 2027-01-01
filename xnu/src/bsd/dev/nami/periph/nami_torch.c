@@ -49,15 +49,17 @@
 #include "nami_sysctl.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "nami_qcom_soc.h"
+#include "nami_pmic.h"
+#include "nami_thermal.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_kpi.h"
+#include "nami_camera.h"
+#include "nami_startup.h"
 
 extern kern_return_t thread_terminate(thread_t);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -131,8 +133,7 @@ static int torch_sleep_chan;
 static volatile uint32_t torch_req;     /* bit 31 = new; [15:0] mA per channel; 0 = off */
 static volatile uint32_t torch_req_ms;  /* 0 = until max_s */
 static volatile unsigned torch_level;   /* last sysctl level */
-static LCK_GRP_DECLARE(torch_grp, "sweet_torch");
-static LCK_MTX_DECLARE(torch_lock, &torch_grp);        /* 0933: the camera's flash calls and this thread */
+static nami_kpi_mtx_t torch_lock;       /* 0933: the camera's flash calls and this thread */
 static volatile uint32_t torch_running;         /* 1062: torch_thread exists */
 static volatile uint32_t torch_reinit_req;      /* 1062: kern.sweet_torch_reinit while it runs */
 static unsigned torch_reinits;
@@ -261,7 +262,7 @@ tc_probe_fdt(void)
 static int
 tc_read(uint8_t reg, uint8_t *val)
 {
-	return sweet_spmi_read(tc.fl_sid, tc.fl_base + reg, val);
+	return nami_pmic_read(tc.fl_sid, tc.fl_base + reg, val);
 }
 
 static int
@@ -270,7 +271,7 @@ tc_alarm_read(uint8_t reg, uint8_t *val)
 	if (!tc.has_alarm) {
 		return -1;
 	}
-	return sweet_spmi_read(tc.alarm_sid, tc.alarm_base + reg, val);
+	return nami_pmic_read(tc.alarm_sid, tc.alarm_base + reg, val);
 }
 
 static bool
@@ -308,7 +309,7 @@ tc_write_x(uint8_t reg, uint8_t mask, uint8_t val, bool dark)
 		old = 0;
 	}
 	uint8_t v = (uint8_t)((old & ~mask) | (val & mask));
-	if (nami_spmi_write_quiet(tc.fl_sid, tc.fl_base + reg, v) || tc_read(reg, &back)) {
+	if (nami_pmic_write_quiet(tc.fl_sid, tc.fl_base + reg, v) || tc_read(reg, &back)) {
 		tc.dead = true;
 		return -1;
 	}
@@ -528,8 +529,8 @@ tc_check(void)
 		return false;
 	}
 	if (!tc.alarm_ok) {     /* 1062: tsens instead; off (not stopped) when hot */
-		int dc = sweet_thermal_torch_dc();
-		if (dc != -9999 && dc >= tc.tsens_dc) {
+		int dc = nami_thermal_torch_dc();
+		if (dc != NAMI_THERMAL_TEMP_NONE && dc >= tc.tsens_dc) {
 			printf("SWEET TORCH: tsens %d.%d C >= %d.%d C (no temp alarm): off\n", dc / 10, dc % 10,
 			    tc.tsens_dc / 10, tc.tsens_dc % 10);
 			return false;
@@ -596,7 +597,7 @@ tc_probe_alarm(const char *why)
 		}
 	}
 	printf("SWEET TORCH: no temp alarm: torch limited to %u mA / thermal cutoff via tsens at %d.%d C (now %d)\n",
-	    tc_cap_ma(), tc.tsens_dc / 10, tc.tsens_dc % 10, sweet_thermal_torch_dc());
+	    tc_cap_ma(), tc.tsens_dc / 10, tc.tsens_dc % 10, nami_thermal_torch_dc());
 	return false;
 }
 
@@ -624,7 +625,7 @@ torch_thread(void *arg, wait_result_t wr __unused)
 	} else {
 		printf("SWEET TORCH: started again (kern.sweet_torch_reinit)\n");
 	}
-	if (!tc.fdt_ok || sweet_spmi_init() != 0) {
+	if (!tc.fdt_ok || nami_pmic_init() != 0) {
 		printf("SWEET TORCH: SPMI unavailable, skipping\n");
 		goto out;
 	}
@@ -667,7 +668,7 @@ torch_thread(void *arg, wait_result_t wr __unused)
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);
 		}
-		lck_mtx_lock(&torch_lock);
+		nami_kpi_mtx_lock(torch_lock);
 		if (__atomic_exchange_n(&torch_reinit_req, 0, __ATOMIC_ACQ_REL)) {
 			(void)tc_probe_alarm("kern.sweet_torch_reinit");      /* 1062 */
 			if (tc.lit && !tc.flash && tc.lit_ma > tc_cap_ma()) {
@@ -711,11 +712,11 @@ torch_thread(void *arg, wait_result_t wr __unused)
 				torch_level = 0;
 			}
 		}
-		lck_mtx_unlock(&torch_lock);
+		nami_kpi_mtx_unlock(torch_lock);
 	}
-	lck_mtx_lock(&torch_lock);
+	nami_kpi_mtx_lock(torch_lock);
 	tc_off("stopped");
-	lck_mtx_unlock(&torch_lock);
+	nami_kpi_mtx_unlock(torch_lock);
 out:
 	tc.ready = false;
 	__atomic_store_n(&torch_running, 0, __ATOMIC_RELEASE);
@@ -752,14 +753,14 @@ sweet_torch_flash(unsigned ma, unsigned *ms, bool pre)
 	ma = ma == 0 ? 1 : ma > cap_ma ? cap_ma : ma;
 	unsigned t = *ms < 10 ? 10 : *ms > cap_ms ? cap_ms : *ms;
 	*ms = t / 10 * 10;
-	lck_mtx_lock(&torch_lock);
+	nami_kpi_mtx_lock(torch_lock);
 	int err = 0;
 	if (tc.lit && !tc.flash) {
 		err = EBUSY;
 	} else if (tc.dead || tc_flash_on(ma, *ms) != 0) {
 		err = EIO;
 	}
-	lck_mtx_unlock(&torch_lock);
+	nami_kpi_mtx_unlock(torch_lock);
 	if (!err) {
 		thread_wakeup(&torch_chan);     /* (the fault checks while lit) */
 	}
@@ -773,11 +774,11 @@ sweet_torch_flash_off(void)
 	if (!tc.ready) {
 		return;
 	}
-	lck_mtx_lock(&torch_lock);
+	nami_kpi_mtx_lock(torch_lock);
 	if (tc.lit && tc.flash) {
 		tc_off("flash done");
 	}
-	lck_mtx_unlock(&torch_lock);
+	nami_kpi_mtx_unlock(torch_lock);
 }
 
 static int
@@ -796,8 +797,6 @@ sysctl_sweet_torch SYSCTL_HANDLER_ARGS
 	unsigned ma = value == 0 ? 0 : (tc_cap_ma() * (unsigned)value + 999u) / 1000u;
 	return sweet_torch_set(ma, 0);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_torch, "I", "SWEET flashlight: level 0..1000 (0 off)");
 
 /* 1062: write 1 = probe the temperature alarm again; if the driver had stopped, start it again (no 6 s wait) */
 static int
@@ -827,10 +826,10 @@ sysctl_sweet_torch_reinit SYSCTL_HANDLER_ARGS
 	if (!__atomic_compare_exchange_n(&torch_running, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		return EBUSY;   /* still starting or stopping */
 	}
-	lck_mtx_lock(&torch_lock);
+	nami_kpi_mtx_lock(torch_lock);
 	tc.dead = false;
 	tc.lit = tc.flash = false;
-	lck_mtx_unlock(&torch_lock);
+	nami_kpi_mtx_unlock(torch_lock);
 	thread_t t;
 	if (kernel_thread_start(torch_thread, (void *)1, &t) != KERN_SUCCESS) {
 		__atomic_store_n(&torch_running, 0, __ATOMIC_RELEASE);
@@ -839,10 +838,6 @@ sysctl_sweet_torch_reinit SYSCTL_HANDLER_ARGS
 	thread_deallocate(t);
 	return 0;
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, torch_reinit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_torch_reinit, "I", "1062: 1 = probe the temperature alarm again / restart the torch driver");
-SYSCTL_INT(_nami_cam, OID_AUTO, torch_alarm, CTLFLAG_RD | CTLFLAG_LOCKED, &torch_alarm_pub, 0,
-    "1062: 1 = the PMIC temperature alarm is in use");
 
 void
 sweet_torch_init(void)
@@ -855,11 +850,11 @@ sweet_torch_init(void)
 	if (!tc_probe_fdt()) {
 		return;
 	}
-	unsigned fl_perms = NAMI_SPMI_PERM_READ | (mode >= 2 ? NAMI_SPMI_PERM_WRITE_QUIET : 0u);
-	(void)nami_spmi_register_range(tc.fl_sid, tc.fl_base, tc.fl_base | 0xffu, fl_perms);
+	unsigned fl_perms = NAMI_PMIC_PERM_READ | (mode >= 2 ? NAMI_PMIC_PERM_WRITE_QUIET : 0u);
+	(void)nami_pmic_register_range(tc.fl_sid, tc.fl_base, tc.fl_base | 0xffu, fl_perms);
 	if (tc.has_alarm) {
-		(void)nami_spmi_register_range(tc.alarm_sid, tc.alarm_base, tc.alarm_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
+		(void)nami_pmic_register_range(tc.alarm_sid, tc.alarm_base, tc.alarm_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
 	}
 	thread_t t;
 	__atomic_store_n(&torch_running, 1, __ATOMIC_RELEASE);
@@ -870,10 +865,6 @@ sweet_torch_init(void)
 	}
 }
 
-#include <kern/startup.h>
-#include "nami_camera.h"
-#include "nami_startup.h"
-
 static const struct nami_torch_ops sweet_torch_ops = {
 	NAMI_OPS_INIT(NAMI_TORCH_OPS_ABI_VERSION, struct nami_torch_ops),
 	.flash     = sweet_torch_flash,
@@ -883,9 +874,18 @@ static const struct nami_torch_ops sweet_torch_ops = {
 static void
 sweet_torch_register_early(void)
 {
+	if (torch_lock == NULL) {
+		torch_lock = nami_kpi_mtx_alloc("sweet_torch");
+	}
+	(void)nami_kpi_sysctl_add_proc("cam", "torch", NAMI_SYSCTL_RW | NAMI_SYSCTL_ANYBODY,
+	    "I", NULL, 0, sysctl_sweet_torch, "SWEET flashlight: level 0..1000 (0 off)");
+	(void)nami_kpi_sysctl_add_proc("cam", "torch_reinit", NAMI_SYSCTL_RW,
+	    "I", NULL, 0, sysctl_sweet_torch_reinit, "1062: 1 = probe the temperature alarm again / restart the torch driver");
+	(void)nami_kpi_sysctl_add_int("cam", "torch_alarm", NAMI_SYSCTL_RD,
+	    &torch_alarm_pub, "1062: 1 = the PMIC temperature alarm is in use");
 	nami_torch_register(&sweet_torch_ops);
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_torch_register_early);
+NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "torch-early", sweet_torch_register_early);
 
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"

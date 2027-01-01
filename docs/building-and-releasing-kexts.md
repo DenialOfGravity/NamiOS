@@ -50,13 +50,14 @@ They apply to `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/n
    **refused**: every `core/` symbol callable by a kext must be listed explicitly in
    [`tools/nami-core.exports`](../tools/nami-core.exports).
 5. **Two kext classes (SYS-61, KPI ABI stays `2`).** Every `kext.toml` declares `class = "portable"` or `class = "build-bound"`:
-   - **`portable`** (default for third-party `nami-kext-sdk` kexts; used by all 3 data profiles and all 7 standalone peripheral
-     ICs): compiled with public `Kernel.framework/Headers` + NamiOS `core/` headers only (zero `XNU_KERNEL_PRIVATE`,
-     `KERNEL_PRIVATE`, `PRIVATE`, or `PrivateHeaders`), closed public Apple + `tools/nami-core.exports` allowlist, stamped with
-     `NAMI_KEXT_F_PORTABLE`. Works on **every** KPI v2 kernel without rebuilding.
-   - **`build-bound`** (used by the 10 SoC/base/PMIC kexts that need private XNU structs or headers): allowed
-     `XNU_KERNEL_PRIVATE` + `EXPORT_HDRS`, stamped with `NAMI_KEXT_F_BUILD_BOUND` + the kernel's `LC_UUID` in
-     `__DATA_CONST,__nami_build_id` (keeping `struct nami_kext_meta` at 96 bytes). Checked by `nami-kext-link.py`,
+   - **`portable`** (default for third-party `nami-kext-sdk` kexts; used by all 3 data profiles and all 8 peripheral IC kexts,
+     including `NamiPMICQcom`): compiled with public `Kernel.framework/Headers` + NamiOS `core/` headers only (zero
+     `XNU_KERNEL_PRIVATE`, `KERNEL_PRIVATE`, `PRIVATE`, or `PrivateHeaders`), closed public Apple + `tools/nami-core.exports`
+     allowlist (no `FROM_MACROS`, no `Private`/`Unsupported` exports), stamped with `NAMI_KEXT_F_PORTABLE`. Works on **every**
+     KPI v2 kernel without rebuilding.
+   - **`build-bound`** (used by the SoC/base kexts that need private XNU structs, C++ IOKit internals, or private headers):
+     allowed `XNU_KERNEL_PRIVATE` + `EXPORT_HDRS` + `FROM_MACROS`, stamped with `NAMI_KEXT_F_BUILD_BOUND` + the kernel's
+     `LC_UUID` in `__DATA_CONST,__nami_build_id` (keeping `struct nami_kext_meta` at 96 bytes). Checked by `nami-kext-link.py`,
      `mkimage.py`, and the installer; mismatches are refused with a clear message naming the release needed. When a user updates
      their kernel, the installer pairs the matching build-bound kext pack automatically while portable kexts stay unchanged.
    - **Pre-SYS-61 (`v27.3-alpha5`) transition:** unstamped alpha5 kexts remain linkable onto alpha5 kernels so existing alpha5
@@ -69,18 +70,28 @@ They apply to `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/n
 
 ### Kernel functions for drivers on any SoC
 
-`core/nami_kpi.h` has one vendor-neutral function per job:
+`core/nami_kpi.h` has one vendor-neutral, `portable`-safe function per job (all strictly additive in KPI ABI v2):
 
 | Job | Function |
 |---|---|
 | Cache maintenance | `nami_kpi_dcache_op(addr, len, flags)`; skips the work for hardware-coherent DMA (`NAMI_DCACHE_DMA_COHERENT`) |
 | Map registers or reserved memory | `nami_kpi_io_map(phys_addr, size, flags)`, `nami_kpi_io_unmap()` |
+| Wired VM & contiguous DMA pages | `nami_kpi_kmem_alloc(&va, size, flags)`, `nami_kpi_alloc_contig(&va, size, align_mask, max_pa, flags)`, `nami_kpi_kmem_free(va, size)` |
+| C heap allocation | `nami_kpi_alloc(size)`, `nami_kpi_alloc_nowait(size)`, `nami_kpi_free(ptr, size)` (avoids `kalloc_type`/`kalloc_data`/`IOMalloc` `FROM_MACROS`) |
+| Locks (mutex, rw, spin) | `nami_kpi_mtx_*`, `nami_kpi_rw_*`, `nami_kpi_spin_*` (avoids `LCK_GRP_DECLARE`/`LCK_*_DECLARE` `FROM_MACROS`) |
+| Dynamic sysctls | `nami_kpi_sysctl_add_{int,uint,quad,string,proc}(subsys, name, flags, ...)`, `nami_kpi_sysctl_remove(oid)`, `nami_kpi_sysctl_io_{number,string}` (avoids `_sysctl_register_oid_early` `FROM_MACROS`) |
+| Thread affinity & cross-CPU calls | `nami_kpi_thread_bind_cpu(cpu)`, `nami_kpi_cpu_xcall(include_self, fn, arg)`, `nami_kpi_kernel_thread_start_priority(...)` |
+| Sleep, spin & VFS kernel context | `nami_kpi_sleep_ms(ms)`, `nami_kpi_sleep_leeway_ms(ms, leeway_ms)`, `nami_kpi_delay_us(us)`, `nami_kpi_vfs_context_kernel()` |
 | Secure monitor calls | `nami_kpi_smccc_call(a0..a7, flags, &res)`; the Qualcomm retry loop is in `qcom/nami_qcom_scm.c`, not here |
-| Interrupts | `nami_kpi_irq_{attach,detach,set_mask,set_affinity}` |
+| Interrupts & ITS MSI-LPIs | `nami_kpi_irq_{attach,detach,set_mask,set_affinity}`, `nami_kpi_its_*` |
 | Pin memory for DMA | `nami_kpi_dma_{pin_user,pin_phys,pin_surface,alloc_kbuf,get_segment,unpin}` |
 
-From Apple's own exports, use `vnode_getattr()`/`vnode_setattr()`, `cpu_broadcast_xcall()`, `kmem_alloc_external()` and
-`flush_dcache*`. Display, GPU, video and camera drivers share buffers through `nami_surface_*`
+From Apple's public kext exports (`BSDKernel`, `IOKit`, `Libkern`, `Mach`), use `vnode_open()`/`vn_rdwr()`/`vnode_getattr()`/`vnode_setattr()`
+(paired with `nami_kpi_vfs_context_kernel()`), `PE_parse_boot_argn()` (instead of `TUNABLE`), and `kernel_thread_start()`/`assert_wait_deadline()`/`thread_block()`.
+Do **not** call `kmem_alloc_external()` (`Unsupported.exports`), `cpu_broadcast_xcall()` (`Private.arm64.exports`),
+`vfs_context_kernel()` (`Private.exports`), `ml_io_map()`/`delay()`/`delay_for_interval()` (`Unsupported.exports`), or
+private XNU macros (`SYSCTL_*` under `XNU_KERNEL_PRIVATE`, `LCK_*_DECLARE`, `TUNABLE`, `kalloc_type`) in `portable` kexts:
+`tools/nami-kext-link.py` rejects them. Display, GPU, video and camera drivers share buffers through `nami_surface_*`
 ([`core/nami_surface.h`](../xnu/src/bsd/dev/nami/core/nami_surface.h)), which describes linear, UBWC, AFBC, AFRC, DCC and
 NVIDIA block layouts. All legacy v1 compatibility shims were removed in `NAMI_KPI_ABI_VERSION = 2` (`SYS-56`).
 
@@ -111,9 +122,10 @@ Headers are in `xnu/src/bsd/dev/nami/core/`. Unless noted, the examples are next
 | Reading a vendor's device tree | `nami_fdt.h` | `qcom/nami_qcom_fdt.c` |
 | Hardware data-profile registry | `nami_profile.h` | `qcom/nami_qcom_sm7250_profile.c`, `kexts/data/qcom/QcomSM7150Profile` |
 
-A driver for a chip on a bus talks to `nami_bus.h` (and `nami_touchid.h` for trusted apps), not to a Qualcomm function. It
-then works on any SoC whose kext provides that bus or trusted-app provider. The panel, touch, amplifier, haptics, NFC,
-microphone-DSP and fingerprint kexts already do this and depend on no other kext.
+A driver for a chip on a bus talks to `nami_bus.h`, `nami_pmic.h`, `nami_thermal.h`, and `nami_touchid.h` (for trusted apps),
+not to a Qualcomm function. It then works on any SoC whose kext provides that bus, PMIC, thermal, or trusted-app provider. All
+8 peripheral IC kexts (panel, touch, amplifier, haptics, NFC, microphone-DSP, fingerprint, and Qualcomm PMIC charger/keys/torch)
+now link as `portable` with `depends = []`.
 
 ---
 

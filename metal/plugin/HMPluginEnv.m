@@ -220,10 +220,11 @@ hm_plugin_env_init(const char *progname)
 
 		const char *cache_env = getenv("HAKIOS_METAL_CACHE");
 		const char *seed_env = getenv("HAKIOS_METAL_CACHE_SEED");
-		hm_print("env: %s (%u applied, %u cli-kept%s); cache=%s seed=%s; CA deep=%s fbcomp=%s iosurfcomp=%s%s\n",
+		hm_print("env: %s (%u applied, %u cli-kept%s%s); cache=%s seed=%s; CA deep=%s fbcomp=%s iosurfcomp=%s%s\n",
 		         env_used[0] != '\0' ? env_used : "no env file",
 		         stats.applied, stats.skipped_locked,
 		         stats.rejected ? ", rejected keys seen" : "",
+		         hm_env_low_mem_active() ? ", low-mem" : "",
 		         (cache_env != NULL && cache_env[0] != '\0') ? cache_env : "none",
 		         (seed_env != NULL && seed_env[0] != '\0') ? seed_env : "none",
 		         (ca_bits & 1) ? "false" : "CA",

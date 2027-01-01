@@ -885,6 +885,21 @@ sweet_thermal_start(void)
 	}
 }
 
+#include <kern/startup.h>
+#include "nami_thermal.h"
+
+static const struct nami_thermal_ops sweet_thermal_ops = {
+	NAMI_OPS_INIT(NAMI_THERMAL_OPS_ABI_VERSION, struct nami_thermal_ops),
+	.torch_dc = sweet_thermal_torch_dc,
+};
+
+static void
+sweet_thermal_register_ops(void)
+{
+	(void)nami_thermal_register(&sweet_thermal_ops);
+}
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_thermal_register_ops);
+
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
 #include "nami_startup.h"
@@ -893,6 +908,6 @@ sweet_thermal_register_poke(void)
 {
 	nami_poke_register_op('w', true, sweet_power_cmd);
 }
-NAMI_STARTUP_ENTRY(25, "thermal_poke", sweet_thermal_register_poke);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "thermal_poke", sweet_thermal_register_poke);
 #endif
 #endif /* ARM64_BOARD_CONFIG_NAMI */

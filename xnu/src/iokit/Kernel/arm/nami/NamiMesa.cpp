@@ -4500,6 +4500,6 @@ SYSCTL_PROC(_nami_input, OID_AUTO, touchid_boot, CTLTYPE_STRING | CTLFLAG_RD | C
     "key=value:ok|FAILED(errno)|skipped");
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(170, "touchid", sweet_touchid_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_LATE, "touchid", sweet_touchid_init);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

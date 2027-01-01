@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import os
 import re
 import shutil
 import subprocess
@@ -27,11 +28,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 SAMPLE_PERIPH_SRC = TOOLS_DIR / "tests" / "sample_kext" / "nami_sample_periph_kext.c"
 SAMPLE_PROFILE_SRC = TOOLS_DIR / "tests" / "sample_kext" / "nami_sample_profile_kext.c"
+_XNU_NODRIVERS_DIR = Path(
+    os.environ.get("NAMI_XNU_BUILD_DIR")
+    or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
+)
 DEFAULT_NODRIVERS_KERNEL = (
-    Path.home()
-    / "redfin27-build"
-    / "work"
-    / "xnu-nodrivers"
+    _XNU_NODRIVERS_DIR
     / "dst"
     / "System"
     / "Library"

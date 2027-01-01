@@ -45,8 +45,8 @@ REMOVED_V1_KPI_FUNCTIONS = (
     "nami_kpi_flush_poc_dcache",
     "nami_kpi_kernel_uuid_string",
     "sweet_smc",
-    "nami_kpi_kmem_alloc",
-    "nami_kpi_kmem_free",
+    # Note: nami_kpi_kmem_alloc / nami_kpi_kmem_free were reintroduced in SYS-69 as
+    # portable-safe v2 wrappers (no vm_map_t/kernel_map) replacing Unsupported kmem_alloc_external.
     "nami_kpi_vnode_size",
     "nami_kpi_vnode_setsize",
     "nami_kpi_cpu_broadcast_xcall_simple",

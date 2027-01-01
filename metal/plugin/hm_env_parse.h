@@ -19,6 +19,7 @@ extern char **environ;
 
 #define HM_ENV_MAX_LOCKED 128
 #define HM_ENV_KEY_CAP    64
+#define HM_LOW_MEM_DAEMONS "routined,chronod,iconservicesagent"
 
 struct hm_env_locked {
 	size_t count;
@@ -284,6 +285,19 @@ hm_env_read_luma_file(const char *path)
 	return c == '1' ? 1 : 0;
 }
 
+static inline bool
+hm_env_is_low_mem_daemon(const char *progname)
+{
+	return hm_env_target_matches(HM_LOW_MEM_DAEMONS, progname);
+}
+
+static inline bool
+hm_env_low_mem_active(void)
+{
+	const char *e = getenv("HM_LOW_MEM");
+	return e != NULL && e[0] != '\0' && atoi(e) != 0;
+}
+
 static inline void
 hm_env_prepare_process(const char *hm_dir, const char *progname, const char *user_cache_base, unsigned uid,
                        struct hm_env_stats *out_stats, int *out_ca_bits, int *out_luma, char *out_env_used, size_t env_used_cap)
@@ -295,6 +309,10 @@ hm_env_prepare_process(const char *hm_dir, const char *progname, const char *use
 
 	if (!bbd && !hm_env_is_locked(&locked, "HM_PREWARM")) {
 		setenv("HM_PREWARM", "0", 1);
+	}
+	/* (GPU-54 G1.3) Auto-default HM_LOW_MEM=1 for tight-jetsam background daemons unless explicitly overridden. */
+	if (hm_env_is_low_mem_daemon(name) && !hm_env_is_locked(&locked, "HM_LOW_MEM")) {
+		setenv("HM_LOW_MEM", "1", 1);
 	}
 
 	char env0[PATH_MAX], env1[PATH_MAX], cache_dir[PATH_MAX], seed_dir[PATH_MAX], luma_path[PATH_MAX];
@@ -312,6 +330,14 @@ hm_env_prepare_process(const char *hm_dir, const char *progname, const char *use
 		hm_env_apply_file(env_path, name, &locked, out_stats);
 	} else if (out_stats != NULL) {
 		memset(out_stats, 0, sizeof(*out_stats));
+	}
+
+	/* (GPU-54 G1.3) When HM_LOW_MEM=1 is active, enforce zero idle BO pool retention, no RT cache, and no prewarm
+	 * (preserving any explicit CLI override locked before env-file loading). */
+	if (hm_env_low_mem_active()) {
+		if (!hm_env_is_locked(&locked, "HM_POOL_KEEP_MB")) setenv("HM_POOL_KEEP_MB", "0", 1);
+		if (!hm_env_is_locked(&locked, "HM_RT_CACHE")) setenv("HM_RT_CACHE", "0", 1);
+		if (!hm_env_is_locked(&locked, "HM_PREWARM")) setenv("HM_PREWARM", "0", 1);
 	}
 
 	const char *xr_allow = getenv("HM_XR10_ALLOW");

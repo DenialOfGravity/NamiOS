@@ -171,6 +171,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 /* --- the classes ------------------------------------------------------------------------------------------- */
 
+@class NamiMetalDevice;
 @class NamiMetalCommandQueue;
 @class NamiMetalCommandBuffer;
 @class NamiMetalHeap;
@@ -216,6 +217,68 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (BOOL)supportsBufferWithIOSurface;
 - (BOOL)supportsProgrammableBlending;
 - (NSUInteger)maxFramebufferStorageBits;
+- (BOOL)supportsPullModelInterpolation;
+- (BOOL)supportsShaderBarycentricCoordinates;
+@end
+
+/* (GPU-55 G3.5) Counter sample buffer support (A620 ALWAYS_ON 19.2 MHz timestamp counter) */
+#define HM_MAX_PASS_COUNTER_SAMPLES 8
+struct hm_counter_sample {
+	id buffer;         /* retained NamiMetalCounterSampleBuffer * */
+	NSUInteger index;
+};
+
+@interface NamiMetalCounter : NSObject {
+	NSString *_name;
+}
+- (instancetype)initWithName:(NSString *)name;
+- (NSString *)name;
+@end
+
+@interface NamiMetalCounterSet : NSObject {
+	NSString *_name;
+	NSArray *_counters;
+}
+- (instancetype)initWithName:(NSString *)name counters:(NSArray *)counters;
+- (NSString *)name;
+- (NSArray *)counters;
+@end
+
+@interface NamiMetalCounterSampleBuffer : NSObject {
+	NamiMetalDevice *_device;
+	hakios_metal_buffer *_buffer;
+	NSUInteger _sampleCount;
+	NSString *_label;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device descriptor:(MTLCounterSampleBufferDescriptor *)descriptor error:(NSError **)error;
+- (hakios_metal_buffer *)hakiosBuffer;
+- (id<MTLDevice>)device;
+- (NSString *)label;
+- (NSUInteger)sampleCount;
+- (NSData *)resolveCounterRange:(NSRange)range;
+@end
+
+/* (GPU-55 G3.11) Shared texture handle fallback backed by IOSurface Mach port */
+@interface NamiMetalSharedTextureHandle : NSObject <NSSecureCoding> {
+	NamiMetalDevice *_device;
+	NSString *_label;
+	mach_port_t _machPort;
+	uint32_t _surfaceID;
+	MTLPixelFormat _pixelFormat;
+	MTLTextureUsage _usage;
+	NSUInteger _width;
+	NSUInteger _height;
+}
+- (instancetype)initWithDevice:(NamiMetalDevice *)device iosurface:(IOSurfaceRef)surface
+		   pixelFormat:(MTLPixelFormat)pixelFormat usage:(MTLTextureUsage)usage label:(NSString *)label;
+- (id<MTLDevice>)device;
+- (NSString *)label;
+- (mach_port_t)hakiosMachPort;
+- (uint32_t)hakiosSurfaceID;
+- (MTLPixelFormat)hakiosPixelFormat;
+- (MTLTextureUsage)hakiosUsage;
+- (NSUInteger)hakiosWidth;
+- (NSUInteger)hakiosHeight;
 @end
 
 @interface NamiMetalDevice : _MTLDevice {
@@ -377,6 +440,7 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 	uint32_t _ycbcrSeed;                /* (redfin hmyc) ... the surface seed it was last told */
 	uint32_t _xrSeed;                   /* (redfin xrreuse) HM_XR_REUSE: the seed the core was last told */
 	BOOL _xrSeedKnown;
+	BOOL _shareable;                    /* (GPU-55 G3.11) created via newSharedTextureWithDescriptor: / IOSurface */
 @public
 	BOOL _hmIsXr;                       /* (GPU-36) XR10 pixel format: only these need IOSurfaceGetSeed in hakiosRefreshShadow */
 	BOOL _hmPlainTex;                   /* (GPU-36) root non-shadow non-YCbCr non-XR texture: fast-skip bind hooks */
@@ -387,6 +451,7 @@ hm_fast_prog_slot(const unsigned char *kp, unsigned len, int masked)
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (hakios_metal_texture *)hakiosTexture;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (void)hakiosSetShareable:(BOOL)shareable;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
 - (BOOL)hakiosIsShadow;
 - (BOOL)hakiosIsTurned;
@@ -646,6 +711,7 @@ extern unsigned long long hm_textures_made;
 	hakios_metal_kernel *_kernel;
 	NSString *_label;
 	uint64_t _hakiosUniqueIdentifier;   /* -[_MTLComputePipelineState uniqueIdentifier] is an empty no-op */
+	BOOL _supportICB;                   /* (GPU-55 G3.4) descriptor.supportIndirectCommandBuffers */
 	/* (GPU-55 G1.2) Linked visible functions for VFT handles & additional binary functions */
 	NSData *_air;
 	hakios_metal_constant _constants[128];
@@ -712,6 +778,7 @@ hm_dump_cfg_on(void)
 	NSArray *_linkedAir;
 	NSArray *_linkedTypes;
 	MTLRenderPipelineDescriptor *_descriptorCopy;
+	BOOL _supportICB;                   /* (GPU-55 G3.4) descriptor.supportIndirectCommandBuffers */
 }
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device program:(hakios_metal_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
@@ -842,8 +909,11 @@ struct hm_standin_kind {
 
 @interface NamiMetalBlitCommandEncoder : _MTLCommandEncoder {
 	NamiMetalCommandBuffer *_commandBuffer;   /* not retained: the base class retains it until -endEncoding */
+	struct hm_counter_sample _endCounters[HM_MAX_PASS_COUNTER_SAMPLES];
+	unsigned _endCounterCount;
 }
 - (instancetype)initWithHakiosCommandBuffer:(NamiMetalCommandBuffer *)commandBuffer;
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index;
 @end
 
 @interface NamiMetalComputeCommandEncoder : _MTLCommandEncoder {
@@ -860,9 +930,12 @@ struct hm_standin_kind {
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLengths[8];          /* (GPU-55 G2.4) setThreadgroupMemoryLength:atIndex: 0..7 */
+	struct hm_counter_sample _endCounters[HM_MAX_PASS_COUNTER_SAMPLES];
+	unsigned _endCounterCount;
 	char _refused[160];                         /* a binding this encoder could not take: the dispatch is failed by it */
 }
 - (instancetype)initWithHakiosCommandBuffer:(NamiMetalCommandBuffer *)commandBuffer;
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index;
 @end
 
 /*
@@ -927,6 +1000,14 @@ struct hm_standin_kind {
 	int _hmFast, _hmHooks;
 	BOOL _hmPipeLuma, _vsTexSent;   /* (GPU-36) _vsTexSent tracks non-empty VS tex/sampler state */
 	BOOL _hmOffscreenRT;            /* (GPU-23) YES when colour attachment 0 is an offscreen cached RT, not display swapchain */
+	uint32_t _vsStrides[HM_MAX_BUFFERS]; /* (GPU-55 G3.8) dynamic vertex attribute strides */
+	uint32_t _vsStrideMask;
+	BOOL _vsStridesSent;
+	unsigned _ampCount;             /* (GPU-55 G3.10) multiview vertex amplification (1..4) */
+	uint32_t _ampVpOff[4], _ampRtOff[4];
+	BOOL _ampSent;
+	struct hm_counter_sample _endCounters[HM_MAX_PASS_COUNTER_SAMPLES];
+	unsigned _endCounterCount;
 }
 - (instancetype)initWithHakiosCommandBuffer:(NamiMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(NamiMetalTexture *)texture;
@@ -935,8 +1016,175 @@ struct hm_standin_kind {
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
 - (void)hakiosSetVisibilityBuffer:(NamiMetalBuffer *)buffer;
 - (void)hakiosDrawInto:(NamiMetalTexture *)standin insteadOf:(NamiMetalTexture *)target key:(uint64_t)key;
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index;
 @end
 
+
+/* (GPU-55 G3.4) Indirect Command Buffers (MTLIndirectCommandBuffer, render & compute) */
+#define HM_ICB_MAX_BUFFERS HM_MAX_BUFFERS
+#define HM_ICB_MAX_TG_MEM  8
+
+enum hm_icb_cmd_kind {
+	HM_ICB_CMD_NONE                        = 0u,
+	HM_ICB_CMD_DRAW                        = (1u << 0),
+	HM_ICB_CMD_DRAW_INDEXED                = (1u << 1),
+	HM_ICB_CMD_CONCURRENT_DISPATCH         = (1u << 5),
+	HM_ICB_CMD_CONCURRENT_DISPATCH_THREADS = (1u << 6),
+};
+
+enum hm_icb_slot_flags {
+	HM_ICB_FLAG_HAS_PIPELINE      = (1u << 0),
+	HM_ICB_FLAG_BARRIER           = (1u << 1),
+	HM_ICB_FLAG_HAS_STAGE_IN      = (1u << 2),
+	HM_ICB_FLAG_HAS_DEPTH_STENCIL = (1u << 3),
+	HM_ICB_FLAG_HAS_DEPTH_BIAS    = (1u << 4),
+	HM_ICB_FLAG_HAS_DEPTH_CLIP    = (1u << 5),
+	HM_ICB_FLAG_HAS_CULL_MODE     = (1u << 6),
+	HM_ICB_FLAG_HAS_WINDING       = (1u << 7),
+	HM_ICB_FLAG_HAS_FILL_MODE     = (1u << 8),
+};
+
+/* Fixed-size POD per-command record mirrored directly into the ICB's shared GPU NamiMetalBuffer. */
+struct hm_icb_slot {
+	uint32_t command_kind;
+	uint32_t flags;
+	uint64_t pipeline_id;
+
+	uint32_t vertex_buf_mask;     /* vertex (render) or kernel (compute) buffers 0..30 */
+	uint32_t fragment_buf_mask;   /* fragment (render) buffers 0..30 */
+	uint32_t vertex_stride_mask;  /* dynamic attribute stride set on slot i */
+	uint32_t tg_mem_mask;         /* compute threadgroup memory length set on slot 0..7 */
+
+	uint64_t vertex_buf_addr[HM_ICB_MAX_BUFFERS];
+	uint64_t vertex_buf_offset[HM_ICB_MAX_BUFFERS];
+	uint32_t vertex_buf_stride[HM_ICB_MAX_BUFFERS];
+
+	uint64_t fragment_buf_addr[HM_ICB_MAX_BUFFERS];
+	uint64_t fragment_buf_offset[HM_ICB_MAX_BUFFERS];
+
+	/* Render draw parameters */
+	uint32_t primitive_type;
+	uint32_t index_type;
+	uint32_t vertex_start;
+	uint32_t vertex_count;
+	uint32_t instance_count;
+	int32_t  base_vertex;
+	uint32_t base_instance;
+	uint32_t _pad0;
+	uint64_t index_buf_addr;
+	uint64_t index_buf_offset;
+
+	/* Optional render state overrides (iOS 26/27) */
+	float    depth_bias;
+	float    depth_slope_scale;
+	float    depth_bias_clamp;
+	uint32_t depth_clip_mode;
+	uint32_t cull_mode;
+	uint32_t front_winding;
+	uint32_t fill_mode;
+	uint32_t _pad1;
+
+	/* Compute dispatch parameters */
+	uint32_t grid_size[3];
+	uint32_t tg_size[3];
+	uint32_t tg_mem_len[HM_ICB_MAX_TG_MEM];
+	uint32_t stage_in_origin[3];
+	uint32_t stage_in_size[3];
+	uint32_t imageblock_w;
+	uint32_t imageblock_h;
+};
+
+struct hm_icb_objs {
+	id pipeline;                                        /* retained NamiMetalRenderPipelineState or NamiMetalComputePipelineState */
+	NamiMetalBuffer *vertexBufs[HM_ICB_MAX_BUFFERS];    /* retained (also kernel buffers for compute) */
+	NamiMetalBuffer *fragmentBufs[HM_ICB_MAX_BUFFERS];  /* retained */
+	NamiMetalBuffer *indexBuf;                          /* retained */
+	NamiMetalDepthStencilState *depthStencil;           /* retained */
+};
+
+@interface NamiMetalIndirectCommandBuffer : _MTLResource {
+	NamiMetalDevice *_device;
+	NamiMetalBuffer *_gpuBuffer;
+	struct hm_icb_objs *_objs;
+	NSUInteger _maxCommandCount;
+	MTLIndirectCommandType _commandTypes;
+	MTLResourceOptions _options;
+	BOOL _inheritPipelineState;
+	BOOL _inheritBuffers;
+	BOOL _inheritDepthStencilState;
+	BOOL _inheritDepthBias;
+	BOOL _inheritDepthClipMode;
+	BOOL _inheritCullMode;
+	BOOL _inheritFrontFacingWinding;
+	BOOL _inheritTriangleFillMode;
+	BOOL _supportDynamicAttributeStride;
+	NSUInteger _maxVertexBufferBindCount;
+	NSUInteger _maxFragmentBufferBindCount;
+	NSUInteger _maxKernelBufferBindCount;
+	NSUInteger _maxKernelThreadgroupMemoryBindCount;
+	uint64_t _hakiosUniqueIdentifier;
+	os_unfair_lock _lock;
+}
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device
+			  descriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+		     maxCommandCount:(NSUInteger)maxCount
+			     options:(MTLResourceOptions)options;
+- (NamiMetalBuffer *)hakiosBuffer;
+- (MTLIndirectCommandType)hakiosCommandTypes;
+- (BOOL)hakiosInheritPipelineState;
+- (BOOL)hakiosInheritBuffers;
+- (BOOL)hakiosInheritDepthStencilState;
+- (BOOL)hakiosInheritDepthBias;
+- (BOOL)hakiosInheritDepthClipMode;
+- (BOOL)hakiosInheritCullMode;
+- (BOOL)hakiosInheritFrontFacingWinding;
+- (BOOL)hakiosInheritTriangleFillMode;
+- (NSUInteger)hakiosMaxVertexBuffers;
+- (NSUInteger)hakiosMaxFragmentBuffers;
+- (NSUInteger)hakiosMaxKernelBuffers;
+- (void)hakiosResetRange:(NSRange)range;
+- (BOOL)hakiosCopyRange:(NSRange)sourceRange toICB:(NamiMetalIndirectCommandBuffer *)destination destinationIndex:(NSUInteger)destinationIndex;
+- (BOOL)hakiosSnapshotSlotAtIndex:(NSUInteger)index outSlot:(struct hm_icb_slot *)outSlot outObjs:(struct hm_icb_objs *)outObjs;
+- (void)hakiosReleaseSnapshotObjs:(struct hm_icb_objs *)objs;
+- (NSUInteger)size;
+- (MTLResourceID)gpuResourceID;
+- (void)resetWithRange:(NSRange)range;
+- (id)indirectRenderCommandAtIndex:(NSUInteger)commandIndex;
+- (id)indirectComputeCommandAtIndex:(NSUInteger)commandIndex;
+@end
+
+@interface NamiMetalIndirectRenderCommand : NSObject {
+	NamiMetalIndirectCommandBuffer *_icb;
+	NSUInteger _index;
+}
+- (instancetype)initWithICB:(NamiMetalIndirectCommandBuffer *)icb index:(NSUInteger)index;
+@end
+
+@interface NamiMetalIndirectComputeCommand : NSObject {
+	NamiMetalIndirectCommandBuffer *_icb;
+	NSUInteger _index;
+}
+- (instancetype)initWithICB:(NamiMetalIndirectCommandBuffer *)icb index:(NSUInteger)index;
+@end
+
+/* (GPU-55) Davinci stitched-library disk cache helpers (implemented in metal/core/compiler_cache.cpp) */
+struct hakios_metal_stitch_fn {
+	const char *name;
+	uint8_t mtlb_type;       /* 0=vertex, 1=fragment, 2=kernel, 4=visible, 6=intersection */
+	const void *bitcode;
+	size_t bitcode_size;
+};
+#ifdef __cplusplus
+extern "C" {
+#endif
+size_t hakios_metal_stitch_cache_load(const void *key_data, size_t key_len, void **out_data);
+int    hakios_metal_stitch_cache_save(const void *key_data, size_t key_len, const void *metallib_data, size_t metallib_len);
+void   hakios_metal_stitch_cache_totals(unsigned long long out[4]);
+void   hakios_metal_stitch_cache_clear_memo(void);
+size_t hakios_metal_stitch_build_mtlb(const struct hakios_metal_stitch_fn *fns, size_t count, void **out_mtlb);
+#ifdef __cplusplus
+}
+#endif
 
 /* Cross-module Metal methods implemented on NamiMetal* classes */
 @interface NamiMetalTexture (HMPluginCrossTU)

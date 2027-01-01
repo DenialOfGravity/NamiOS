@@ -4679,5 +4679,5 @@ sweet_cam_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(240, "cam", sweet_cam_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_LATE, "cam", sweet_cam_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

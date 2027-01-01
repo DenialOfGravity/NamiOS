@@ -2,7 +2,7 @@
 
 [kext]
 name = "QcomSoC"
-version = "2.0.2"
+version = "2.0.3"
 kpi_abi_version = 2
 class = "build-bound"
 category = "soc/qcom"
@@ -18,6 +18,7 @@ provides = [
   "nami_fdt_soc_resolver",
   "nami_gpio_ops",
   "nami_i2c_ops",
+  "nami_iommu_ops",
   "nami_netlog_ops",
   "nami_pmic_ops",
   "nami_pmu_ops",
@@ -28,6 +29,8 @@ provides = [
   "nami_spi_ops",
   "nami_syssleep_ops",
   "nami_ta_ops",
+  "nami_thermal_ops",
+  "nami_uart_ops",
   "nami_vreg_ops",
   "nami_wdt_ops",
 ]

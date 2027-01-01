@@ -24,6 +24,8 @@ struct nami_cpufreq_ops {
 	unsigned (*ndom)(void);
 	int      (*cpu_dom)(unsigned cpu);
 	void     (*boost)(int why);
+	/* Appended in SYS-69 (ABI v1 backwards-compatible: older providers zero-filled). */
+	int      (*bcl_cap)(unsigned dom, uint32_t max_khz);
 };
 
 extern const struct nami_cpufreq_ops *nami_cpufreq_ops_ptr;
@@ -76,6 +78,16 @@ nami_cpufreq_boost(int why)
 	if (ops != NULL && ops->boost != NULL) {
 		ops->boost(why);
 	}
+}
+
+static inline int
+nami_cpufreq_bcl_cap(unsigned dom, uint32_t max_khz)
+{
+	const struct nami_cpufreq_ops *ops = __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+	if (ops == NULL || ops->bcl_cap == NULL) {
+		return -1;
+	}
+	return ops->bcl_cap(dom, max_khz);
 }
 
 #ifdef __cplusplus

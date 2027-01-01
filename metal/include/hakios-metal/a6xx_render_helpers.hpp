@@ -316,6 +316,42 @@ constexpr uint32_t spVsCtrlReg0(uint32_t fullRegs, uint32_t halfRegs, uint32_t b
            A6XX_SP_VS_CTRL_REG0_BRANCHSTACK(branchstack) | (mergedregs ? A6XX_SP_VS_CTRL_REG0_MERGEDREGS : 0u) |
            (earlyPreamble ? A6XX_SP_VS_CTRL_REG0_EARLYPREAMBLE : 0u);
 }
+// SP_HS_CTRL_REG0 / SP_DS_CTRL_REG0 (tu_shader.cc:1264-1278): identical bit layout, no MERGEDREGS bit, EARLYPREAMBLE at bit 20
+constexpr uint32_t spHsCtrlReg0(uint32_t fullRegs, uint32_t halfRegs, uint32_t branchstack, bool earlyPreamble = false) {
+    return A6XX_SP_HS_CTRL_REG0_HALFREGFOOTPRINT(halfRegs) | A6XX_SP_HS_CTRL_REG0_FULLREGFOOTPRINT(fullRegs) |
+           A6XX_SP_HS_CTRL_REG0_BRANCHSTACK(branchstack) | (earlyPreamble ? A6XX_SP_HS_CTRL_REG0_EARLYPREAMBLE : 0u);
+}
+constexpr uint32_t spDsCtrlReg0(uint32_t fullRegs, uint32_t halfRegs, uint32_t branchstack, bool earlyPreamble = false) {
+    return A6XX_SP_DS_CTRL_REG0_HALFREGFOOTPRINT(halfRegs) | A6XX_SP_DS_CTRL_REG0_FULLREGFOOTPRINT(fullRegs) |
+           A6XX_SP_DS_CTRL_REG0_BRANCHSTACK(branchstack) | (earlyPreamble ? A6XX_SP_DS_CTRL_REG0_EARLYPREAMBLE : 0u);
+}
+// PC_TESS_CNTL (a6xx.xml.h:7446): SPACING [1:0] | OUTPUT [3:2]
+constexpr uint32_t pcTessCntl(a6xx_tess_spacing spacing, a6xx_tess_output output) {
+    return A6XX_PC_TESS_CNTL_SPACING(spacing) | A6XX_PC_TESS_CNTL_OUTPUT(output);
+}
+// VFD_CONTROL_2 / VFD_CONTROL_3 for active HS/DS stages (tu_shader.cc:1972-2012)
+constexpr uint32_t vfdControl2(uint32_t hsRelPatchRegid, uint32_t hsInvocationRegid) {
+    return A6XX_VFD_CONTROL_2_REGID_HSRELPATCHID(hsRelPatchRegid) | A6XX_VFD_CONTROL_2_REGID_INVOCATIONID(hsInvocationRegid);
+}
+constexpr uint32_t vfdControl3(uint32_t dsPrimIdRegid, uint32_t dsRelPatchRegid, uint32_t tessXRegid, uint32_t tessYRegid) {
+    return A6XX_VFD_CONTROL_3_REGID_DSPRIMID(dsPrimIdRegid) | A6XX_VFD_CONTROL_3_REGID_DSRELPATCHID(dsRelPatchRegid) |
+           A6XX_VFD_CONTROL_3_REGID_TESSX(tessXRegid) | A6XX_VFD_CONTROL_3_REGID_TESSY(tessYRegid);
+}
+// HLSQ_HS_CNTL / HLSQ_DS_CNTL: same layout as HLSQ_VS_CNTL
+constexpr uint32_t hlsqHsCntl(uint32_t constlenVec4) { return A6XX_HLSQ_HS_CNTL_CONSTLEN((constlenVec4 + 3) & ~3u) | A6XX_HLSQ_HS_CNTL_ENABLED; }
+constexpr uint32_t hlsqDsCntl(uint32_t constlenVec4) { return A6XX_HLSQ_DS_CNTL_CONSTLEN((constlenVec4 + 3) & ~3u) | A6XX_HLSQ_DS_CNTL_ENABLED; }
+constexpr uint32_t regSpDsOutReg(uint32_t i) { return REG_A6XX_SP_DS_OUT_REG + REG_A6XX_SP_DS_OUT__STRIDE * i; }
+constexpr uint32_t regSpDsVpcDstReg(uint32_t i) { return REG_A6XX_SP_DS_VPC_DST_REG + REG_A6XX_SP_DS_VPC_DST__STRIDE * i; }
+// CP_DRAW_INDX_OFFSET word 0 for a tessellation patch draw (tu_cmd_buffer.cc:6061-6097)
+constexpr uint32_t drawIndxOffset0Tess(uint32_t patchControlPoints, pc_di_src_sel src, a4xx_index_size indexSize,
+                                       pc_di_vis_cull_mode vis, a6xx_patch_type patchType) {
+    return CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(static_cast<pc_di_primtype>(uint32_t(DI_PT_PATCHES0) + patchControlPoints)) |
+           CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(src) |
+           CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(indexSize) |
+           CP_DRAW_INDX_OFFSET_0_VIS_CULL(vis) |
+           CP_DRAW_INDX_OFFSET_0_PATCH_TYPE(patchType) |
+           CP_DRAW_INDX_OFFSET_0_TESS_ENABLE;
+}
 // SP_FS_CTRL_REG0 (tu_shader.cc:1284-1296): the footprints, THREADSIZE, VARYING when the FS has inputs, LODPIXMASK
 // when it needs full quads, PIXLODENABLE when it needs the pixel lod, UNK24 ALWAYS (both witnesses), MERGEDREGS bit 31
 constexpr uint32_t spFsCtrlReg0(uint32_t fullRegs, uint32_t halfRegs, uint32_t branchstack, a6xx_threadsize threadsize, bool varying,

@@ -63,10 +63,11 @@ uint32_t fdt_totalsize(uintptr_t fdt, uint32_t max_size);
 int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out);
 
 /*
- * Read 1 or 2 big-endian u32 cells from a /chosen property.
- * Returns number of cells read (1 or 2), or 0 if absent/invalid.
+ * Read 1, 2, or 3 big-endian u32 cells from a /chosen property.
+ * Returns number of cells read, or 0 if absent/invalid.
  */
 int fdt_chosen_u32_cells(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t *b);
+int fdt_chosen_u32_triple(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t *b, uint32_t *c);
 
 /* Read root `model` string into `out` (NUL-terminated). Returns length, or 0 if absent. */
 uint32_t fdt_root_model(uintptr_t fdt, char *out, uint32_t cap);
@@ -99,6 +100,10 @@ int fdt_reserved_ranges(uintptr_t fdt, struct fdt_mem_region *out, int max_regio
  */
 int fdt_find_compat_reg(uintptr_t fdt, const char *compat, const char *reg_name,
 			uint32_t reg_index, uint64_t *out_pa, uint64_t *out_size);
+
+/* Same as fdt_find_compat_reg(), matching any compatible string starting with `compat_prefix`. */
+int fdt_find_compat_prefix_reg(uintptr_t fdt, const char *compat_prefix, const char *reg_name,
+			       uint32_t reg_index, uint64_t *out_pa, uint64_t *out_size);
 
 /* Find an enabled `simple-framebuffer` node (32-bpp). Returns 1 if found. */
 int fdt_find_simple_fb(uintptr_t fdt, struct fdt_fb_info *out);

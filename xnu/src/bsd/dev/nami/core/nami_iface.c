@@ -18,6 +18,7 @@
 
 #include "nami_iface.h"
 #include "nami_kext.h"
+#include "nami_startup.h"
 #include "nami_sysctl.h"
 
 #define NAMI_IFACE_MAX_RECS   128u
@@ -56,6 +57,7 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_camera_isp_ops",
 	"nami_camera_ops",
 	"nami_charger_ops",
+	"nami_clk_ops",
 	"nami_cpufreq_ops",
 	"nami_display_caps",
 	"nami_display_gpu_ops",
@@ -74,7 +76,9 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_gpu_surface_ops",
 	"nami_haptic_ops",
 	"nami_i2c_ops",
+	"nami_iommu_ops",
 	"nami_log_sink_ops",
+	"nami_mbox_ops",
 	"nami_mic_codec_ops",
 	"nami_mic_ops",
 	"nami_netlog_ops",
@@ -82,6 +86,8 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_panel_ops",
 	"nami_pcie_driver",
 	"nami_pcie_rc_ops",
+	"nami_pd_ops",
+	"nami_phy_ops",
 	"nami_pmic_ops",
 	"nami_pmu_ops",
 	"nami_power_supply_ops",
@@ -96,7 +102,9 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_surface_ops",
 	"nami_syssleep_ops",
 	"nami_ta_ops",
+	"nami_thermal_ops",
 	"nami_torch_ops",
+	"nami_uart_ops",
 	"nami_video_ops",
 	"nami_voice_modem_ops",
 	"nami_voice_path_ops",
@@ -228,6 +236,7 @@ nami_iface_record_ok(const char *iface, const void *ops_ptr, const void *caller_
 	}
 	const char *owner = iface_resolve_owner(ops_ptr, caller_pc);
 	iface_upsert(iface, owner, NAMI_IFACE_OK, NULL);
+	nami_startup_notify_provider(iface);
 }
 
 void

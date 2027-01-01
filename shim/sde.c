@@ -72,13 +72,19 @@ static void probe_pipes(uintptr_t mdp)
 		uint32_t w = size & 0xffffU;
 		uint32_t h = size >> 16;
 		uint32_t img = rd32(b + SSPP_SRC_IMG);
-		uint32_t addr = rd32(b + SSPP_SRC0_ADDR);
+		uint64_t addr = (uint64_t)rd32(b + SSPP_SRC0_ADDR);
 		uint32_t stride = rd32(b + SSPP_YSTRIDE0) & 0xffffU;
-		log_printf("sspp %s%d: size %ux%u img %ux%u addr %x stride %u fmt %x unpack %x op %x\n",
+		log_printf("sspp %s%d: size %ux%u img %ux%u addr %lx stride %u fmt %x unpack %x op %x\n",
 			   i < 4 ? "vig" : "dma", i & 3, w, h, img & 0xffffU, img >> 16,
 			   addr, stride, rd32(b + SSPP_FORMAT), rd32(b + SSPP_UNPACK),
 			   rd32(b + SSPP_OP_MODE));
 		if (!sde.pipe && addr && stride) {
+			uint64_t fb_bytes = (uint64_t)stride * (uint64_t)h;
+			if (!fb_bytes || addr + fb_bytes < addr || addr + fb_bytes > 0x100000000ULL) {
+				log_printf("sde: sspp addr %lx+%lx exceeds 32-bit SSPP_SRC0_ADDR range, skipped\n",
+					   addr, fb_bytes);
+				continue;
+			}
 			sde.pipe = b;
 			sde.pipe_index = i;
 			sde.fb_pa = (uintptr_t)addr;
@@ -89,8 +95,8 @@ static void probe_pipes(uintptr_t mdp)
 			img_h = img >> 16;
 			sum_w = w;
 		} else if (sde.pipe && h == first_h && stride == sde.fb_stride &&
-			   addr >= (uint32_t)sde.fb_pa &&
-			   addr < (uint32_t)sde.fb_pa + sde.fb_stride) {
+			   addr >= (uint64_t)sde.fb_pa &&
+			   addr < (uint64_t)sde.fb_pa + (uint64_t)sde.fb_stride) {
 			/* Source-split companion pipe scanning the same framebuffer row. */
 			sum_w += w;
 		}
@@ -107,6 +113,24 @@ static void probe_pipes(uintptr_t mdp)
 		sde.fb_w = w;
 		sde.fb_h = h;
 	}
+}
+
+int sde_fb_within_32bit_splash(uint64_t fb_pa, uint32_t stride, uint32_t h,
+			       uint64_t splash_base, uint64_t splash_size)
+{
+	if (!fb_pa || !stride || !h)
+		return 0;
+	uint64_t fb_bytes = (uint64_t)stride * (uint64_t)h;
+	if (fb_pa > 0x100000000ULL || fb_bytes > 0x100000000ULL - fb_pa)
+		return 0;
+	if (splash_size != 0) {
+		if (splash_base >= 0x100000000ULL || splash_size > 0x100000000ULL - splash_base)
+			return 0;
+		if (fb_pa < splash_base || fb_pa - splash_base > splash_size ||
+		    fb_bytes > splash_size - (fb_pa - splash_base))
+			return 0;
+	}
+	return 1;
 }
 
 int sde_hw_supported(uint32_t hw)

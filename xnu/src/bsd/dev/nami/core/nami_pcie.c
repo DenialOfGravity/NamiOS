@@ -1764,7 +1764,7 @@ nami_pcie_ecam_startup(void)
 		NAMI_PCIE_LOG("NAMI PCIE: no pci-host-ecam-generic node in FDT\n");
 	}
 }
-NAMI_STARTUP_ENTRY(7, "pcie-ecam", nami_pcie_ecam_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "pcie-ecam", nami_pcie_ecam_startup);
 
 #endif /* KERNEL */
 #endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

@@ -563,6 +563,6 @@ sweet_voicedev_kernel_state(struct sweet_voice_kstate *st)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(110, "voicedev", sweet_voicedev_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "voicedev", sweet_voicedev_init);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

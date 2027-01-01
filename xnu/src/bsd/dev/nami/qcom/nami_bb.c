@@ -52,6 +52,7 @@
 #include "nami_qcom_soc.h"
 #include "nami_ipa.h"                  /* 1076 */
 #include "nami_stall.h"
+#include "nami_startup.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -80,6 +81,7 @@ sbb_register_modem_ops(const struct sbb_modem_ops *ops)
 		return EINVAL;
 	}
 	os_atomic_store(&sbb_modem_cur, ops, release);
+	nami_startup_notify_provider("sbb_modem_ops");
 	return 0;
 }
 
@@ -3191,12 +3193,27 @@ static const struct nami_syssleep_ops sweet_bb_sleep_ops = {
 	.check_modem_wake = sbb_check_modem_wake,
 };
 
-static void
+static int
 sweet_bb_startup(void)
 {
+	/*
+	 * SYS-71: if sweetbb requests modem services (QMUX/DATA/REALBOOT) and
+	 * QcomModem has not yet registered sbb_modem_ops during the main boot
+	 * sweep, defer until sbb_register_modem_ops() fires. If no modem kext
+	 * is bundled, the post-sweep drain pass lets sweet_bb_init() degrade
+	 * cleanly to link-only mode with zero unresolved deferrals.
+	 */
+	uint32_t want = 0;
+	PE_parse_boot_argn("sweetbb", &want, sizeof(want));
+	if (sbb_modem() == &sbb_no_modem &&
+	    (want & (SBB_QMUX | SBB_DATA | SBB_REALBOOT)) != 0u &&
+	    !nami_startup_boot_pass_done()) {
+		return -NAMI_PROBE_DEFER;
+	}
 	nami_bb_register(&sweet_bb_ops);
 	nami_sleep_register_driver(&sweet_bb_sleep_ops);
 	sweet_bb_init();
+	return 0;
 }
-NAMI_STARTUP_ENTRY(185, "bb", sweet_bb_startup);
+NAMI_STARTUP_PROBABLE_ENTRY(NAMI_PHASE_COMMS, "bb", sweet_bb_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

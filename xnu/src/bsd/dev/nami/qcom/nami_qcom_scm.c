@@ -177,6 +177,6 @@ nami_qcom_scm_startup(void)
 {
 	(void)nami_scm_register(&qcom_scm_ops);
 }
-NAMI_STARTUP_ENTRY(10, "qcom-scm", nami_qcom_scm_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "qcom-scm", nami_qcom_scm_startup);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

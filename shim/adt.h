@@ -20,6 +20,8 @@ int adt_board_u64(uintptr_t adt, uint32_t adt_size, const char *prop_name, uint6
 int adt_board_u32(uintptr_t adt, uint32_t adt_size, const char *prop_name, uint32_t *out);
 int adt_board_u32_cells(uintptr_t adt, uint32_t adt_size, const char *prop_name,
 			uint32_t *a, uint32_t *b);
+int adt_board_u32_triple(uintptr_t adt, uint32_t adt_size, const char *prop_name,
+			 uint32_t *a, uint32_t *b, uint32_t *c);
 
 /*
  * Update an existing property (in-place when aligned size matches) or insert a new

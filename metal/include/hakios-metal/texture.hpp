@@ -141,6 +141,7 @@ enum class PixelFormat : uint32_t {
     kDepth16Unorm = 250,   // (redfin hm-int4) a depth attachment as Depth32Float is, 2 bytes a pixel: Z16 (DEPTH6_16, FMT6_16_UNORM)
     kDepth32Float = 252,   // a depth attachment only: tiled (TILE6_3), since the hardware has no linear depth buffer
     kStencil8 = 253,       // (GPU-44) a stencil attachment of its own: the S8 plane as a texture (FMT6_8_UINT, TILE6_3)
+    kDepth24UnormStencil8 = 255,   // (GPU-55 G3.10) packed Z24_UNORM_S8_UINT (DEPTH6_24_8, TILE6_3, 4 B/px)
     kDepth32FloatStencil8 = 260,
     kX32Stencil8 = 261,    // a view of a Depth32Float_Stencil8 texture's S8 plane, sampled as a uint: Texture::view alone   // the same depth plane and a separate S8 plane after it (turnip's D32_SFLOAT_S8_UINT)
     // Metal's private 500, the format CoreAnimation asks for over a '420f' or '420v' IOSurface (a decoded photo): both

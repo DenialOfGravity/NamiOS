@@ -44,8 +44,19 @@ enum Request : uint32_t {
     // (SURFACE, HANDLE 0): an invalidate the transport left pending (HM_FLUSH_AFTER=lazy) is done first (HakiosCpuAccess;
     // ENOENT when no such buffer is open here, EINVAL from a transport without the request: nothing pending there)
     kHakiosCpuAccess = 0x7b,
+    // (GPU-54 G4.2 / G1.3) Kernel-side purgeable BO state (NativeAdrenoMethodBoPurgeable): marks idle pool BOs Volatile
+    // so the kernel can reclaim their SMMU + physical pages under pool pressure, and restores NonVolatile before reuse.
+    kHakiosBoPurgeable = 0x7a,
 };
 struct HakiosCpuAccess { uint32_t handle, surface; };
+struct HakiosBoPurgeable { uint32_t handle, state; };
+static_assert(sizeof(HakiosBoPurgeable) == 8, "kHakiosBoPurgeable layout");
+enum : uint32_t {
+    kBoPurgeKeepCurrent = 0,
+    kBoPurgeNonVolatile = 1,
+    kBoPurgeVolatile = 2,
+    kBoPurgeEmpty = 3,
+};
 struct HakiosUserMemory { uint64_t address, size; uint32_t handle, flags; };   // GPU-25: matches nativeadreno::UserMemory
 
 struct MsmTimespec { int64_t seconds, nanoseconds; };
@@ -195,6 +206,7 @@ public:
     // into the slab (0 for a GEM object of its own); baseAddress() the GEM object's own address (what a submit names)
     uint64_t offset() const { return offset_; }
     uint64_t baseAddress() const { return iova_ - offset_; }
+    bool isVolatile() const { return volatile_; }
     // (GPU-55 G2.5) Non-owning sub-range alias of a parent heap BO with shared GPU IOVA and CPU mapping.
     static std::unique_ptr<Bo> alias(const Bo& parent, uint64_t offset, uint64_t size);
 
@@ -209,6 +221,8 @@ private:
     void* cpu_;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
+    bool volatile_ = false;  // (GPU-54 G1.3) marked Volatile via kHakiosBoPurgeable (cpu_ unmapped until restored)
+    bool purged_ = false;    // (GPU-54 G1.3) kernel reclaimed backing pages (Empty); discard on next reuse
     uint64_t offset_ = 0;    // (redfin ui90 HM_HEAP) into the slab whose handle this is (owned_ false then)
 };
 
@@ -292,6 +306,15 @@ public:
 
     Transport& transport() { return *t_; }
     uint64_t id() const { return id_; }
+    // (GPU-54 G1.3) True when HM_LOW_MEM=1 was active when this Gpu was opened.
+    bool lowMem() const { return lowMem_; }
+    // (GPU-54 G1.3 / G4.2) Transition an owned idle BO to kernel Volatile (releasing CPU mapping so kernel reclaim
+    // can free backing pages under pressure) and back to NonVolatile before reuse. Returns false if kernel does not
+    // advertise kHakiosBoPurgeable (markBoVolatile) or if the BO was reclaimed Empty / failed remap (restoreBoNonVolatile).
+    bool markBoVolatile(Bo& bo);
+    bool restoreBoNonVolatile(Bo& bo);
+    // Mark all currently idle empty slabs and cached RT BOs Volatile; returns count newly marked Volatile.
+    uint32_t markIdleBosVolatile();
 
     // (ws-hm-pool) HM_RT_CACHE=N (MB, default 0: off): the GEM objects of released render targets kept, up to N MB, for
     // the next render target of the same size or up to HM_RT_CACHE_SLACK % (default 25) bigger, instead of closed and
@@ -385,6 +408,7 @@ private:
                    const SharedEventOp* events = nullptr, uint32_t eventCount = 0);
     std::unique_ptr<Transport> t_;
     uint64_t id_ = [] { static std::atomic<uint64_t> next{1}; return next.fetch_add(1, std::memory_order_relaxed); }();
+    bool lowMem_ = false;
     UbwcConfig ubwc_;
     // (ws-hm-pool) the reuse cache: newest first; by size for the lookup
     struct Cached {

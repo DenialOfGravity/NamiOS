@@ -201,6 +201,65 @@ int  nami_gpio_ctrl_irq_set_mask(nami_gpio_ctrl_t *ctrl, uint32_t pin, bool mask
 int  nami_gpio_ctrl_get_info(nami_gpio_ctrl_t *ctrl, uint32_t pin, struct nami_gpio_info *out);
 
 /* ==========================================================================
+ * Generic UART broker (nami_uart_ops) — SYS-70
+ * ========================================================================== */
+
+#define NAMI_UART_OPS_ABI_VERSION 1u
+
+/* Open / flow-control flags for nami_uart_open_by_fdt_pa() and nami_uart_set_flow() */
+#define NAMI_UART_FLOW_NONE          0u
+#define NAMI_UART_FLOW_RTS_CTS       (1u << 0)
+
+/* Read flags for nami_uart_read() */
+#define NAMI_UART_IO_NONBLOCK        (1u << 0)
+
+/* Flush flags for nami_uart_flush() */
+#define NAMI_UART_FLUSH_RX           (1u << 0)
+#define NAMI_UART_FLUSH_TX           (1u << 1)
+#define NAMI_UART_FLUSH_BOTH         (NAMI_UART_FLUSH_RX | NAMI_UART_FLUSH_TX)
+
+/* Vendor-neutral optional UART parameter keys for get_param / set_param */
+#define NAMI_UART_PARAM_OVERSAMPLING 1u /* RX/TX oversampling factor (e.g. 16 or 32) */
+#define NAMI_UART_PARAM_SIDEBAND_PIN 2u /* Read-only controller-associated sideband pin level (0/1) */
+
+typedef struct nami_uart_port nami_uart_port_t;
+
+struct nami_uart_ops {
+	NAMI_ABI_HEADER;
+	const char *name;
+	void     *(*open_by_fdt_pa)(uint64_t ctrl_pa, uint32_t baud, uint32_t flags);
+	void      (*shutdown)(void *port); /* optional: abort pending I/O without releasing handle */
+	void      (*close)(void *port);    /* optional: final release */
+	int       (*read)(void *port, uint8_t *buf, size_t cap, size_t *out_n,
+	              uint32_t timeout_ms, uint32_t flags);
+	int       (*write)(void *port, const uint8_t *buf, size_t len);
+	int       (*set_baud)(void *port, uint32_t baud);                     /* optional */
+	uint32_t  (*get_baud)(void *port);                                    /* optional */
+	int       (*set_flow)(void *port, uint32_t flow_flags);               /* optional */
+	int       (*drain)(void *port, uint32_t timeout_ms);                  /* optional */
+	int       (*flush)(void *port, uint32_t flush_flags);                 /* optional */
+	int       (*set_param)(void *port, uint32_t key, uint32_t val);       /* optional */
+	int       (*get_param)(void *port, uint32_t key, uint32_t *val_out);  /* optional */
+	bool      (*ready)(void *port);                                       /* optional; default true */
+};
+
+int               nami_uart_register(const struct nami_uart_ops *ops);
+nami_uart_port_t *nami_uart_open_by_fdt_pa(uint64_t ctrl_pa, uint32_t baud, uint32_t flags);
+void              nami_uart_shutdown(nami_uart_port_t *port);
+void              nami_uart_close(nami_uart_port_t *port);
+int               nami_uart_read(nami_uart_port_t *port, uint8_t *buf, size_t cap,
+                      size_t *out_n, uint32_t timeout_ms, uint32_t flags);
+int               nami_uart_write(nami_uart_port_t *port, const uint8_t *buf, size_t len);
+int               nami_uart_set_baud(nami_uart_port_t *port, uint32_t baud);
+uint32_t          nami_uart_get_baud(nami_uart_port_t *port);
+int               nami_uart_set_flow(nami_uart_port_t *port, uint32_t flow_flags);
+int               nami_uart_drain(nami_uart_port_t *port, uint32_t timeout_ms);
+int               nami_uart_flush(nami_uart_port_t *port, uint32_t flush_flags);
+int               nami_uart_set_param(nami_uart_port_t *port, uint32_t key, uint32_t val);
+int               nami_uart_get_param(nami_uart_port_t *port, uint32_t key, uint32_t *val_out);
+bool              nami_uart_ready(nami_uart_port_t *port);
+
+/* ==========================================================================
  * Generic named voltage-regulator broker (nami_vreg_ops)
  * ========================================================================== */
 

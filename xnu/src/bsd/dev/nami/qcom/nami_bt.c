@@ -36,6 +36,7 @@
 #include "nami_bt.h"
 #include "nami_bt_vsc.h"
 #include "nami_qcom_soc.h"
+#include "nami_bus.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -141,7 +142,7 @@ struct bt_rail {
 };
 
 static struct {
-	const struct nami_geni_uart_ops *uart;
+	nami_uart_port_t *uart;
 	struct bt_rail rails[6];
 	unsigned nrails;
 	bool fdt_probed;
@@ -290,13 +291,20 @@ sysctl_bt_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[512];
+	uint32_t cur_baud = 0, cur_os = 0;
+	lck_mtx_lock(&bt_tx_mtx);
+	if (bt.uart != NULL) {
+		cur_baud = nami_uart_get_baud(bt.uart);
+		(void)nami_uart_get_param(bt.uart, NAMI_UART_PARAM_OVERSAMPLING, &cur_os);
+	}
+	lck_mtx_unlock(&bt_tx_mtx);
 	int n = snprintf(buf, sizeof(buf),
 	    "ready %d | baud %u os %u | soc %#x rom %#x patch %#x | bd %02x:%02x:%02x:%02x:%02x:%02x | "
 	    "host %lluB/%lluP ctrl %lluP fake %u fix %u | ibs fd=%llu fe=%llu fc=%llu ack=%llu wtx=%llu junk=%llu | "
 	    "sco hci=%d xl=%u tx=%llu/%llu rx=%llu dec=%llu bad=%llu uf=%llu of=%llu h=%#x trip=%u err=%u ref=%u/%u drop=%u/%u | jam=%u rec=%u/%u acl=%u hwerr=%llu diag=%llu",
 	    bt_ready_state,
-	    bt.uart ? bt.uart->get_baud() : 0u,
-	    bt.uart ? bt.uart->get_os() : 0u,
+	    cur_baud,
+	    cur_os,
 	    bt.ver.soc_id, bt.ver.rom_ver, bt.ver.patch_ver,
 	    bt.bdaddr[0], bt.bdaddr[1], bt.bdaddr[2], bt.bdaddr[3], bt.bdaddr[4], bt.bdaddr[5],
 	    (unsigned long long)bt.host_bytes, (unsigned long long)bt.host_pkts, (unsigned long long)bt.ctrl_pkts,
@@ -536,7 +544,12 @@ bt_read_sw_ctrl(void)
 	if (bt.has_sw_ctrl_gpio) {
 		return (int)nami_gpio_read(bt.sw_ctrl_pin);
 	}
-	return (bt.uart && bt.uart->read_sw_ctrl) ? bt.uart->read_sw_ctrl() : -1;
+	uint32_t val = 0;
+	if (bt.uart != NULL &&
+	    nami_uart_get_param(bt.uart, NAMI_UART_PARAM_SIDEBAND_PIN, &val) == 0) {
+		return (int)val;
+	}
+	return -1;
 }
 
 static int
@@ -634,13 +647,26 @@ bt_h4_feed(struct bt_h4 *p, uint8_t *c)
 static int
 bt_uart_tx(const uint8_t *buf, unsigned n)
 {
+	lck_mtx_lock(&bt_tx_mtx);
 	if (!bt.uart) {
+		lck_mtx_unlock(&bt_tx_mtx);
 		return ENXIO;
 	}
-	lck_mtx_lock(&bt_tx_mtx);
-	int e = bt.uart->write(buf, n);
+	int e = nami_uart_write(bt.uart, buf, n);
 	lck_mtx_unlock(&bt_tx_mtx);
 	return e;
+}
+
+static void
+bt_uart_close_locked_tx(void)
+{
+	lck_mtx_lock(&bt_tx_mtx);
+	nami_uart_port_t *u = bt.uart;
+	bt.uart = NULL;
+	lck_mtx_unlock(&bt_tx_mtx);
+	if (u != NULL) {
+		nami_uart_close(u);
+	}
 }
 
 static void
@@ -700,8 +726,9 @@ bt_bringup_recv(uint8_t *ptype, uint8_t *out, uint16_t *olen, unsigned ms)
 			return 0;
 		}
 		unsigned left = ms ? (unsigned)(end - now) : 0u;
-		unsigned got = 0;
-		int e = bt.uart->read(bt.rbuf, sizeof(bt.rbuf), &got, left, ms == 0);
+		size_t got = 0;
+		int e = nami_uart_read(bt.uart, bt.rbuf, sizeof(bt.rbuf), &got,
+		    left, ms == 0 ? NAMI_UART_IO_NONBLOCK : 0u);
 		if (e == EAGAIN) {
 			return 0;
 		}
@@ -709,7 +736,7 @@ bt_bringup_recv(uint8_t *ptype, uint8_t *out, uint16_t *olen, unsigned ms)
 			return -1;
 		}
 		bt.rpos = 0;
-		bt.rlen = got;
+		bt.rlen = (unsigned)got;
 	}
 }
 
@@ -936,18 +963,18 @@ tlv_nvm_edit(uint8_t *buf, size_t n, int baud_idx, int baud_pos, bool ibs)
 static int
 qca_pulse(uint32_t baud, uint8_t byte, unsigned settle_ms)
 {
-	if (bt.uart->set_baud(baud) != 0) {
+	if (nami_uart_set_baud(bt.uart, baud) != 0) {
 		return -1;
 	}
-	bt.uart->set_flow(false);
-	if (bt.uart->write(&byte, 1) != 0) {
-		bt.uart->set_flow(true);
+	(void)nami_uart_set_flow(bt.uart, NAMI_UART_FLOW_NONE);
+	if (nami_uart_write(bt.uart, &byte, 1u) != 0) {
+		(void)nami_uart_set_flow(bt.uart, NAMI_UART_FLOW_RTS_CTS);
 		return -1;
 	}
-	if (bt.uart->drain(100) != 0) {
+	if (nami_uart_drain(bt.uart, 100u) != 0) {
 		BT_SAY("pulse %#x at %u Bd not drained in 100 ms\n", byte, baud);
 	}
-	bt.uart->set_flow(true);
+	(void)nami_uart_set_flow(bt.uart, NAMI_UART_FLOW_RTS_CTS);
 	bt_sleep_ms(settle_ms);
 	return 0;
 }
@@ -959,7 +986,7 @@ qca_power_pulses(void)
 	if (qca_pulse(2400u, 0xC0u, 10u) != 0 || qca_pulse(115200u, 0xFCu, 100u) != 0) {
 		return -1;
 	}
-	bt.uart->flush();
+	(void)nami_uart_flush(bt.uart, NAMI_UART_FLUSH_RX);
 	bt.rpos = bt.rlen = 0;
 	memset(&bt.rx, 0, sizeof(bt.rx));
 	BT_SAY("SW_CTRL (GPIO %u) %d before pulses, %d after\n",
@@ -1021,15 +1048,15 @@ qca_set_speed(uint32_t baud)
 		return -1;
 	}
 	uint8_t cmd[4] = { 0x48, 0xFC, 0x01, (uint8_t)idx };
-	bt.uart->set_flow(false);
+	(void)nami_uart_set_flow(bt.uart, NAMI_UART_FLOW_NONE);
 	if (bt_bringup_send(H4_CMD, cmd, sizeof(cmd)) != 0) {
-		bt.uart->set_flow(true);
+		(void)nami_uart_set_flow(bt.uart, NAMI_UART_FLOW_RTS_CTS);
 		return -1;
 	}
-	(void)bt.uart->drain(100);
+	(void)nami_uart_drain(bt.uart, 100u);
 	bt_sleep_ms(10);
-	int r = bt.uart->set_baud(baud);
-	bt.uart->set_flow(true);
+	int r = nami_uart_set_baud(bt.uart, baud);
+	(void)nami_uart_set_flow(bt.uart, NAMI_UART_FLOW_RTS_CTS);
 	bt_bringup_drain(50);
 	return r;
 }
@@ -1158,25 +1185,26 @@ bt_bringup(void)
 		BT_SAY("rails timed out (%d)\n", rails_rc);
 		return -1;
 	}
-	if (bt.uart == NULL) {
-		bt.uart = nami_geni_uart_get(NAMI_PA_BT_UART_SE);
-		if (bt.uart == NULL) {
-			BT_SAY("BT UART unavailable via nami_geni; skipping\n");
-			return -2;
-		}
+	bt_uart_close_locked_tx();
+	uint64_t uart_pa = 0;
+	if (!nami_soc_pa(NAMI_PA_BT_UART_SE, &uart_pa) || uart_pa == 0) {
+		BT_SAY("BT UART PA unavailable; skipping\n");
+		return -2;
 	}
-	if (bt.uart->open() != 0) {
-		BT_SAY("BT UART open failed\n");
+	bt.uart = nami_uart_open_by_fdt_pa(uart_pa, 115200u, NAMI_UART_FLOW_RTS_CTS);
+	if (bt.uart == NULL) {
+		BT_SAY("BT UART open failed via core/nami_bus\n");
 		return -2;
 	}
 
 	int r = -1;
 	for (int attempt = 0; attempt < 3 && r != 0; attempt++) {
 		if (attempt == 2) {
-			uint32_t cur_os = bt.uart->get_os();
+			uint32_t cur_os = 16u;
+			(void)nami_uart_get_param(bt.uart, NAMI_UART_PARAM_OVERSAMPLING, &cur_os);
 			uint32_t alt_os = (cur_os == 16u) ? 32u : 16u;
 			BT_SAY("trying UART oversampling %u instead of %u\n", alt_os, cur_os);
-			if (bt.uart->set_os(alt_os) != 0) {
+			if (nami_uart_set_param(bt.uart, NAMI_UART_PARAM_OVERSAMPLING, alt_os) != 0) {
 				break;
 			}
 		}
@@ -1192,8 +1220,10 @@ bt_bringup(void)
 		BT_SAY("EDL version failed\n");
 		return -4;
 	}
+	uint32_t got_os = 0;
+	(void)nami_uart_get_param(bt.uart, NAMI_UART_PARAM_OVERSAMPLING, &got_os);
 	BT_SAY("QCA SoC %#x ROM %#x patch %#x product %#x (os %u)\n",
-	    bt.ver.soc_id, bt.ver.rom_ver, bt.ver.patch_ver, bt.ver.product_id, bt.uart->get_os());
+	    bt.ver.soc_id, bt.ver.rom_ver, bt.ver.patch_ver, bt.ver.product_id, got_os);
 
 	int bidx = qca_baud_index(BT_BAUD);
 	if (bidx < 0 || qca_set_speed(BT_BAUD) != 0) {
@@ -1238,7 +1268,7 @@ bt_bringup(void)
 		}
 	}
 	BT_SAY("UP: manufacturer %u, %u Bd, BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x\n",
-	    manu, bt.uart->get_baud(),
+	    manu, nami_uart_get_baud(bt.uart),
 	    bt.bdaddr[0], bt.bdaddr[1], bt.bdaddr[2], bt.bdaddr[3], bt.bdaddr[4], bt.bdaddr[5]);
 	return 0;
 }
@@ -1335,7 +1365,7 @@ bt_trigger_recover_locked(const char *why)
 	BT_SAY("recovery requested (%s, req #%u)\n", why, bt.recover_req);
 	lck_mtx_unlock(&bt_mtx);
 	if (bt.uart) {
-		bt.uart->close();
+		nami_uart_shutdown(bt.uart);
 	}
 	lck_mtx_lock(&bt_mtx);
 	wakeup(&bt.wd_chan);
@@ -2196,15 +2226,15 @@ bt_rx_loop(void)
 				bt.n_junk++;
 			}
 		}
-		unsigned got = 0;
-		int e = bt.uart->read(buf, sizeof(buf), &got, 0, false);
+		size_t got = 0;
+		int e = nami_uart_read(bt.uart, buf, sizeof(buf), &got, 0u, 0u);
 		if (e != 0) {
 			BT_SAY("UART RX loop exit (%d)\n", e);
 			break;
 		}
 		memcpy(bt.rbuf, buf, got);
 		bt.rpos = 0;
-		bt.rlen = got;
+		bt.rlen = (unsigned)got;
 	}
 }
 
@@ -2232,18 +2262,14 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 	}
 	if (bt_bringup() != 0) {
 		bt_ready_state = -1;
-		if (bt.uart) {
-			bt.uart->close();
-		}
+		bt_uart_close_locked_tx();
 		return;
 	}
 	thread_t tx_th;
 	if (kernel_thread_start(bt_tx_thread, NULL, &tx_th) != KERN_SUCCESS) {
 		BT_SAY("failed to start TX thread\n");
 		bt_ready_state = -1;
-		if (bt.uart) {
-			bt.uart->close();
-		}
+		bt_uart_close_locked_tx();
 		return;
 	}
 	thread_deallocate(tx_th);
@@ -2305,9 +2331,7 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 			BT_SAY("recovery #%u ok: notifying bluetoothd (EV_HW_ERROR)\n", bt.recover_cnt);
 			sweet_btbridge_to_host(hw_err, sizeof(hw_err));
 		} else {
-			if (bt.uart) {
-				bt.uart->close();
-			}
+			bt_uart_close_locked_tx();
 			lck_mtx_lock(&bt_mtx);
 			bt.recover_fail++;
 			bt.recovering = false;

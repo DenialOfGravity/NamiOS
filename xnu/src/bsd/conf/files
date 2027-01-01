@@ -122,6 +122,11 @@ bsd/dev/nami/core/nami_query.c		standard
 bsd/dev/nami/core/nami_dhcp.c		standard
 bsd/dev/nami/core/nami_log.c		standard
 bsd/dev/nami/core/nami_bus.c		standard
+bsd/dev/nami/core/nami_iommu.c		standard
+bsd/dev/nami/core/nami_clk.c		standard
+bsd/dev/nami/core/nami_pd.c			standard
+bsd/dev/nami/core/nami_mbox.c		standard
+bsd/dev/nami/core/nami_phy.c		standard
 bsd/dev/nami/core/nami_pcie.c		standard
 bsd/dev/nami/core/nami_blkdev.c		standard
 bsd/dev/nami/core/nami_haptic.c		standard

@@ -15,6 +15,7 @@
 **How it works**
 
 - [namios-architecture.md](namios-architecture.md): layers, where hardware facts come from, kexts, names
+- [kpi-abi-v3-spec.md](kpi-abi-v3-spec.md): KPI ABI v3 design specification (breaking ABI cleanup, pure-C kexts, and prelink/PIC trade-offs; draft)
 - [ios27-bringup.md](ios27-bringup.md): what iOS 27.3 needs from the kernel, and how it differs from iOS 16.7
 - [xnu/README.md](../xnu/README.md): the kernel source and the rules for Apple's files
 - [metal/README.md](../metal/README.md): the Adreno Metal driver

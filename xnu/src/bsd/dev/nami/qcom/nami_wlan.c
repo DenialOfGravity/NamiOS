@@ -1123,6 +1123,7 @@ static struct {
 #define WLFW_MODE_OFF     4U
 
 static volatile int sw_recover_req;
+static volatile bool sw_recovering;     /* PWR-03: true during WLFW OFF/ON recovery; syssleep must not poke WMI */
 static const char *sw_recover_reason = "none";
 static uint32_t sw_recover_cnt, sw_bmiss_cnt, sw_kickout_cnt;
 static uint32_t sw_wd_scan_tmo, sw_wd_wmi_tmo, sw_wd_ce_tmo;
@@ -1891,12 +1892,19 @@ static uint32_t wmiq_head, wmiq_tail;
 static void
 wmiq_pump(void)
 {
+	bool sent = false;
 	while (wmiq_head != wmiq_tail && wmi_eid != 0xff && ep[wmi_eid].credits != 0) {
 		uint32_t i = wmiq_head % WMIQ_LEN;
 		if (htc_send(wmi_eid, wmiq[i], wmiq_len[i])) {
 			break;
 		}
 		wmiq_head++;
+		sent = true;
+	}
+	if (wmiq_head == wmiq_tail) {
+		wmi_tx_wait_ms = 0;
+	} else if (sent) {
+		wmi_tx_wait_ms = now_ms();
 	}
 }
 
@@ -2243,7 +2251,8 @@ static uint32_t sw_slp_inflight, sw_slp_stopped, sw_slp_stop_tmo, sw_slp_restart
 #define NWK 48U
 static struct sw_wk { uint8_t kind, cast, proto; uint16_t et, port; uint32_t n; } sw_wk[NWK], sw_wk_first;
 static int sw_wk_arm;                   /* 0 off, 1 asleep: keep the first one, 2 woken by a CE interrupt: count the next one */
-static bool sw_wk_have, sw_slp_in;      /* sw_slp_in: between sweet_wlan_syssleep(true) and (false) */
+static bool sw_wk_have;
+static volatile bool sw_slp_in;         /* sw_slp_in: between sweet_wlan_syssleep(true) and (false) */
 static uint32_t sw_wk_no;               /* number of the last sleep when armed: until it changes the CPU has not slept yet */
 static uint32_t sw_wk_wakes, sw_wk_lost;
 static uint8_t sw_my_ip[4];             /* our IPv4 address, as last sent */
@@ -2251,6 +2260,8 @@ static uint8_t sw_my_ip6[6][3];         /* the last 3 bytes of the IPv6 addresse
 static uint32_t sw_my_ip6_n;
 static uint8_t sw_my_ip6_full[2][16];   /* PWR-03: slot 0 = link-local fe80::, slot 1 = global/ULA unicast for NS offload */
 static uint32_t sw_my_ip6_valid;        /* bit 0 = slot 0 valid, bit 1 = slot 1 valid */
+static uint32_t sw_my_ip_gen;           /* PWR-03: bumped when sw_my_ip or sw_my_ip6_full changes */
+static uint32_t sw_flt_ip_gen;          /* PWR-03: sw_my_ip_gen last programmed into firmware ARP/NS offload */
 /* nami_syssleep_last_wake from nami_runtime.h */
 static bool
 sw_is_wlan_intid(uint32_t intid)
@@ -2363,9 +2374,9 @@ wk_note_data(const uint8_t *e, uint32_t n)
 #define FLT_DATA                3U
 #define FLT_BCN                 4U
 #define FLT_ARPNS               8U
-static int sw_slp_filter = 7;           /* 1 = broadcast but ARP, 2 = multicast but ICMPv6, 4 = unchanged beacons, 8 = ARP/NS offload (opt-in), 0 = off */
+static int sw_slp_filter = 15;          /* 1 = broadcast but ARP, 2 = multicast but ICMPv6, 4 = unchanged beacons, 8 = ARP/NS offload, 0 = off */
 static uint32_t sw_flt_cur, sw_flt_on_n, sw_flt_off_n, sw_flt_err;
-static uint64_t sw_flt_off_ms;
+static volatile uint64_t sw_flt_off_ms;
 
 static bool
 w_data_filter(uint32_t enable, uint32_t mode)
@@ -2408,6 +2419,15 @@ w_arp_ns_offload(bool enable)
 	uint8_t m[232];
 	uint8_t *c = m;
 	bool has_v4 = (sw_my_ip[0] | sw_my_ip[1] | sw_my_ip[2] | sw_my_ip[3]) != 0;
+	const uint8_t *ns_ips[2] = { NULL, NULL };
+	uint32_t n_ns = 0;
+	if (enable) {
+		for (uint32_t s = 0; s < 2; s++) {
+			if (sw_my_ip6_valid & (1U << s)) {
+				ns_ips[n_ns++] = sw_my_ip6_full[s];
+			}
+		}
+	}
 	memset(m, 0, sizeof(m));
 	c = put_tlv(c, TAG_ARP_NS_OFFLOAD_CMD, 12);
 	c = put32(c, 0);                /* flags */
@@ -2416,13 +2436,13 @@ w_arp_ns_offload(bool enable)
 	c = put_tlv(c, TAG_ARRAY_STRUCT, 2 * 80);
 	for (uint32_t i = 0; i < 2; i++) {
 		uint8_t *t = put_tlv(c, TAG_NS_OFFLOAD_TUPLE, 76);
-		if (enable && (sw_my_ip6_valid & (1U << i))) {
+		if (i < n_ns) {
 			uint32_t mac_lo = 0, mac_hi = 0;
 			put32(t, 0x3U);                         /* VALID | TARGET_MAC_VALID */
-			memcpy(t + 4, sw_my_ip6_full[i], 16);   /* target_ip_addr[0] */
+			memcpy(t + 4, ns_ips[i], 16);           /* target_ip_addr[0] */
 			/* solicited-node multicast ff02::1:ffXX:XXXX at +36 (x26+0x3c) */
 			t[36] = 0xff; t[37] = 0x02; t[47] = 0x01; t[48] = 0xff;
-			memcpy(t + 49, sw_my_ip6_full[i] + 13, 3);
+			memcpy(t + 49, ns_ips[i] + 13, 3);
 			memcpy(&mac_lo, radio_mac, 4);
 			mac_hi = (uint32_t)radio_mac[4] | ((uint32_t)radio_mac[5] << 8);
 			put32(t + 68, mac_lo);                  /* target_mac lo (+0x5c) */
@@ -2447,6 +2467,7 @@ static void
 w_slp_filter(uint32_t mode)
 {
 	uint32_t was = sw_flt_cur;
+	bool arpns_dirty = (mode & FLT_ARPNS) != 0 && (was & FLT_ARPNS) != 0 && sw_flt_ip_gen != sw_my_ip_gen;
 	if (((was ^ mode) & FLT_DATA) && (was & FLT_DATA) && w_data_filter(0, was & FLT_DATA)) {
 		sw_flt_cur &= ~FLT_DATA;
 	}
@@ -2456,8 +2477,13 @@ w_slp_filter(uint32_t mode)
 	if (((was ^ mode) & FLT_BCN) && w_bcn_filter((mode & FLT_BCN) != 0)) {
 		sw_flt_cur ^= FLT_BCN;
 	}
-	if (((was ^ mode) & FLT_ARPNS) && w_arp_ns_offload((mode & FLT_ARPNS) != 0)) {
-		sw_flt_cur ^= FLT_ARPNS;
+	if ((((was ^ mode) & FLT_ARPNS) || arpns_dirty) && w_arp_ns_offload((mode & FLT_ARPNS) != 0)) {
+		if (mode & FLT_ARPNS) {
+			sw_flt_cur |= FLT_ARPNS;
+			sw_flt_ip_gen = sw_my_ip_gen;
+		} else {
+			sw_flt_cur &= ~FLT_ARPNS;
+		}
 	}
 	if (sw_flt_cur != mode) {
 		sw_flt_err++;
@@ -3506,8 +3532,9 @@ w_tx_ether(const uint8_t *e, uint32_t len, int clear)
 		return -1;
 	}
 	if (e[12] == 0x08 && e[13] == 0x00 && len >= 34) {
-		if ((e[26] | e[27] | e[28] | e[29]) != 0) {
+		if ((e[26] | e[27] | e[28] | e[29]) != 0 && memcmp(sw_my_ip, e + 26, 4) != 0) {
 			memcpy(sw_my_ip, e + 26, 4);
+			sw_my_ip_gen++;
 		}
 	} else if (e[12] == 0x86 && e[13] == 0xdd && len >= 54) {
 		const uint8_t *src6 = e + 22;
@@ -3524,8 +3551,11 @@ w_tx_ether(const uint8_t *e, uint32_t len, int clear)
 				memcpy(sw_my_ip6[sw_my_ip6_n++ % 6U], src6 + 13, 3);
 			}
 			uint32_t slot = (src6[0] == 0xfe && (src6[1] & 0xc0) == 0x80) ? 0U : 1U;
-			memcpy(sw_my_ip6_full[slot], src6, 16);
-			sw_my_ip6_valid |= 1U << slot;
+			if (!(sw_my_ip6_valid & (1U << slot)) || memcmp(sw_my_ip6_full[slot], src6, 16) != 0) {
+				memcpy(sw_my_ip6_full[slot], src6, 16);
+				sw_my_ip6_valid |= 1U << slot;
+				sw_my_ip_gen++;
+			}
 		}
 	}
 	memset(f, 0, 24);
@@ -3565,6 +3595,8 @@ w_teardown(void)
 	sw_my_ip6_n = 0;
 	bzero(sw_my_ip6_full, sizeof(sw_my_ip6_full));
 	sw_my_ip6_valid = 0;
+	sw_my_ip_gen = 0;
+	sw_flt_ip_gen = 0;
 	if (s_state >= S_START) {
 		if (s_state >= S_4WAY) {
 			w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
@@ -5134,6 +5166,8 @@ wlfw_reset_state(void)
 	sw_my_ip6_n = 0;
 	bzero(sw_my_ip6_full, sizeof(sw_my_ip6_full));
 	sw_my_ip6_valid = 0;
+	sw_my_ip_gen = 0;
+	sw_flt_ip_gen = 0;
 	htt_ring_pa = htt_idx_pa = htt_bank_pa = htt_buf_pa = 0;
 	tx_busy = 0;
 	tx_pool_pa = 0;
@@ -5171,6 +5205,8 @@ wlfw_reset_state_soft(void)
 	sw_my_ip6_n = 0;
 	bzero(sw_my_ip6_full, sizeof(sw_my_ip6_full));
 	sw_my_ip6_valid = 0;
+	sw_my_ip_gen = 0;
+	sw_flt_ip_gen = 0;
 	htt_state = 0;
 	htt_alloc = 0;
 	htt_ring_pa = htt_idx_pa = htt_bank_pa = htt_buf_pa = 0;
@@ -5593,8 +5629,12 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 		if (sw_recover_req && wlfw_up) {
 			int force_req = sw_recover_req;
 			uint64_t rnow = now_ms();
-			if (force_req == 2 || sw_last_recover_ms == 0 || rnow - sw_last_recover_ms >= SW_RECOVER_MIN_MS) {
+			/* PWR-03: never run WLFW OFF/ON recovery while AOSS syssleep is active or within the 3 s dark-wake grace window */
+			bool slp_busy = sw_slp_in || (force_req != 2 && nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0 &&
+			    sw_flt_off_ms != 0 && rnow < sw_flt_off_ms);
+			if (!slp_busy && (force_req == 2 || sw_last_recover_ms == 0 || rnow - sw_last_recover_ms >= SW_RECOVER_MIN_MS)) {
 				sw_recover_req = 0;
+				sw_recovering = true;
 				sw_last_recover_ms = rnow;
 				sw_recover_cnt++;
 				WLOG("recover #%u: Wi-Fi-only WLFW mode OFF/ON (reason=%s)", sw_recover_cnt, sw_recover_reason);
@@ -5624,7 +5664,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 				wlfw_reset_state_soft();
 			}
 		}
-		if (wlfw_up && !wlfw_started) {
+		if (wlfw_up && !wlfw_started && !sw_slp_in) {
 			nami_stall_idle(SWEET_STALL_WLAN, "wlan:wlfw_start");  /* 1311: bring-up (QMI waits), not watched */
 			if (wlfw_start() == 0) {
 				wlfw_done = true;
@@ -5633,6 +5673,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 					radio_start_ms = now_ms();
 				}
 			}
+			sw_recovering = false;
 		}
 
 		SWEET_WHERE(SWEET_STALL_WLAN, "wlan:sw_lock");          /* 1311 */
@@ -5790,7 +5831,7 @@ sweet_wlan_syssleep(bool enter)
 		sw_kick();
 		return;
 	}
-	bool stop = scanning && ce_up;
+	bool stop = scanning && ce_up && !sw_recovering;
 	uint64_t t0 = now_ms();
 	if (stop) {
 		sw_slp_inflight++;
@@ -5808,7 +5849,7 @@ sweet_wlan_syssleep(bool enter)
 	(void)nami_syssleep_last_wake(&sw_wk_no);
 	sw_flt_off_ms = 0;
 	uint32_t flt = 0;
-	if (s_state == S_UP && ap_state == AP_IDLE && wmi_ready && sw_ps_cur && nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
+	if (!sw_recovering && s_state == S_UP && ap_state == AP_IDLE && wmi_ready && sw_ps_cur && nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 		bool has_ip = (sw_my_ip[0] | sw_my_ip[1] | sw_my_ip[2] | sw_my_ip[3]) != 0 || sw_my_ip6_valid != 0;
 		flt = (uint32_t)sw_slp_filter &
 		    ((wmi_svc(SVC_HW_DATA_FILTERING) ? FLT_DATA : 0U) |
@@ -5818,7 +5859,8 @@ sweet_wlan_syssleep(bool enter)
 	const volatile struct htc_ep *we = NULL;
 	const volatile uint32_t *wqh = &wmiq_head, *wqt = &wmiq_tail;
 	uint32_t cr = 0;
-	if (flt != sw_flt_cur && wmi_ready && wmi_eid < EP_MAX) {
+	bool arpns_dirty = (flt & FLT_ARPNS) != 0 && (sw_flt_cur & FLT_ARPNS) != 0 && sw_flt_ip_gen != sw_my_ip_gen;
+	if (!sw_recovering && (flt != sw_flt_cur || arpns_dirty) && wmi_ready && wmi_eid < EP_MAX) {
 		we = &ep[wmi_eid];
 		cr = we->credits;
 		w_slp_filter(flt);
@@ -5848,7 +5890,7 @@ sweet_wlan_syssleep(bool enter)
 }
 
 SYSCTL_INT(_nami_net, OID_AUTO, wlan_sleep_filter, CTLFLAG_RW | CTLFLAG_LOCKED, &sw_slp_filter, 0,
-    "PWR-22/PWR-03: firmware sleep filter: 1 bcast-except-ARP, 2 mcast-except-ICMPv6, 4 unchanged beacons, 8 ARP/NS offload (default 7)");
+    "PWR-22/PWR-03: firmware sleep filter: 1 bcast-except-ARP, 2 mcast-except-ICMPv6, 4 unchanged beacons, 8 ARP/NS offload (default 15)");
 
 static int
 sysctl_wlan_wakes SYSCTL_HANDLER_ARGS

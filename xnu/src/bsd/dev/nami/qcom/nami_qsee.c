@@ -12,31 +12,23 @@
  *  - File system listener (10) serves /persist/data read-only from /var/local/tz/persist/data; writes are allowed
  *    ONLY inside caller-supplied virtual filesystem callbacks (struct nami_ta_fs_cb).
  */
-#include <pexpert/arm64/board_config.h>
-
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
+#include <sys/vnode_if.h>
+#include <sys/mount.h>
 #include <sys/kernel.h>
 #include <sys/uio.h>
 #include <sys/random.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/proc.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
-#include <vm/pmap.h>
-#include <machine/machine_routines.h>
+#include <mach/vm_param.h>
 #include <libkern/libkern.h>
-#include <libkern/OSAtomic.h>
 #include "nami_kpi.h"
 #include "nami_blkdev.h"
 #include "nami_qcom_soc.h"
@@ -47,9 +39,6 @@
 #define QSEE_GK_HANDLE_PATH     "/private/var/local/tz/gk/handle-7e000001"
 #define QSEE_GK_PW_PATH         "/private/var/local/fpc/gk-test.pw"
 #define QSEE_HAT_LEN            69
-
-extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 #include "nami_runtime.h"
 
@@ -179,8 +168,7 @@ static inline void put_u64(uint8_t *p, uint64_t v)
 	put_u32(p + 4, (uint32_t)(v >> 32));
 }
 
-static LCK_GRP_DECLARE(qsee_grp, "sweet_qsee");
-static LCK_MTX_DECLARE(qsee_lock, &qsee_grp);
+static nami_kpi_mtx_t qsee_lock;
 static uint32_t _Atomic qsee_stat_smcs;
 static uint32_t _Atomic qsee_stat_lsnr;
 static uint32_t _Atomic qsee_stat_errs;
@@ -191,17 +179,15 @@ qsee_ta_get_stats(struct nami_ta_stats *out)
 	if (out == NULL) {
 		return;
 	}
-	out->calls = os_atomic_load(&qsee_stat_smcs, relaxed);
-	out->service_reqs = os_atomic_load(&qsee_stat_lsnr, relaxed);
-	out->errors = os_atomic_load(&qsee_stat_errs, relaxed);
+	out->calls = __c11_atomic_load(&qsee_stat_smcs, __ATOMIC_RELAXED);
+	out->service_reqs = __c11_atomic_load(&qsee_stat_lsnr, __ATOMIC_RELAXED);
+	out->errors = __c11_atomic_load(&qsee_stat_errs, __ATOMIC_RELAXED);
 }
-
-extern void IOSleep(unsigned milliseconds);
 
 static void
 qsee_sleep_ms(uint32_t ms)
 {
-	IOSleep(ms);
+	nami_kpi_sleep_ms(ms);
 }
 
 /* ---- Physically contiguous DMA buffer ---- */
@@ -220,25 +206,25 @@ qbuf_alloc(struct qbuf *b, vm_size_t size, vm_offset_t align)
 	}
 	vm_size_t rsz = (size + PAGE_MASK) & ~(vm_size_t)PAGE_MASK;
 	vm_offset_t mask = align > PAGE_SIZE ? (align - 1) : PAGE_MASK;
-	kern_return_t kr = nami_kpi_kmem_alloc_contig(kernel_map, &b->va, rsz, mask, 0, 0,
-	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
+	kern_return_t kr = nami_kpi_alloc_contig(&b->va, rsz, mask, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO);
 	if (kr != KERN_SUCCESS && mask != PAGE_MASK) {
-		kr = nami_kpi_kmem_alloc_contig(kernel_map, &b->va, rsz, PAGE_MASK, 0, 0,
-		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
+		kr = nami_kpi_alloc_contig(&b->va, rsz, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO);
 	}
 	if (kr != KERN_SUCCESS) {
-		QSAY("kmem_alloc_contig %lu failed (kr=%d)", (unsigned long)rsz, kr);
+		QSAY("nami_kpi_alloc_contig %lu failed (kr=%d)", (unsigned long)rsz, kr);
 		return ENOMEM;
 	}
-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)b->va);
-	if (pn == 0) {
-		kmem_free_external(kernel_map, b->va, rsz);
+	uint64_t pa = nami_kpi_kvtophys(b->va);
+	if (pa == 0) {
+		nami_kpi_kmem_free(b->va, rsz);
 		bzero(b, sizeof(*b));
 		return EIO;
 	}
-	b->pa = ((uint64_t)pn) << PAGE_SHIFT;
+	b->pa = pa;
 	b->size = rsz;
-	flush_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
+	nami_kpi_dcache_op(b->pa, b->size, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	return 0;
 }
 
@@ -247,8 +233,8 @@ qbuf_free(struct qbuf *b)
 {
 	if (b->va && b->size) {
 		bzero((void *)b->va, b->size);
-		flush_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
-		kmem_free_external(kernel_map, b->va, b->size);
+		nami_kpi_dcache_op(b->pa, b->size, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
+		nami_kpi_kmem_free(b->va, b->size);
 	}
 	bzero(b, sizeof(*b));
 }
@@ -257,7 +243,7 @@ static inline void
 qbuf_sync_to_tz(const struct qbuf *b, size_t off, size_t len)
 {
 	if (len) {
-		flush_dcache64((addr64_t)(b->pa + off), (unsigned)len, TRUE);
+		nami_kpi_dcache_op(b->pa + off, len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	}
 }
 
@@ -265,7 +251,7 @@ static inline void
 qbuf_sync_from_tz(const struct qbuf *b, size_t off, size_t len)
 {
 	if (len) {
-		flush_dcache64((addr64_t)(b->pa + off), (unsigned)len, TRUE);
+		nami_kpi_dcache_op(b->pa + off, len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	}
 }
 
@@ -299,7 +285,7 @@ static int
 read_file_internal(const char *path, uint8_t **buf_out, size_t *len_out, size_t max_len, int require_root_0600)
 {
 	vnode_t vp = NULLVP;
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	int err = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
 	if (err) {
 		return err;
@@ -332,7 +318,7 @@ read_file_internal(const char *path, uint8_t **buf_out, size_t *len_out, size_t 
 		*len_out = 0;
 		return 0;
 	}
-	uint8_t *buf = (uint8_t *)kalloc_data(sz, Z_WAITOK | Z_ZERO);
+	uint8_t *buf = (uint8_t *)nami_kpi_alloc(sz);
 	if (!buf) {
 		vnode_close(vp, FREAD, ctx);
 		return ENOMEM;
@@ -343,7 +329,7 @@ read_file_internal(const char *path, uint8_t **buf_out, size_t *len_out, size_t 
 	vnode_close(vp, FREAD, ctx);
 	if (err || resid != 0) {
 		bzero(buf, sz);
-		kfree_data(buf, sz);
+		nami_kpi_free(buf, sz);
 		return err ? err : EIO;
 	}
 	*buf_out = buf;
@@ -418,9 +404,9 @@ lookup_locked(const char *name, uint32_t *id_out)
 static int
 qsee_ta_lookup(const char *name, uint32_t *appid_out)
 {
-	lck_mtx_lock(&qsee_lock);
+	nami_kpi_mtx_lock(qsee_lock);
 	int r = lookup_locked(name, appid_out);
-	lck_mtx_unlock(&qsee_lock);
+	nami_kpi_mtx_unlock(qsee_lock);
 	if (r == 0) {
 		return 0;
 	}
@@ -433,17 +419,17 @@ qsee_ta_load(const char *dir, const char *name, uint32_t *appid_out)
 	if (!dir || !name || strlen(name) >= QSEE_APP_NAME_MAX) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&qsee_lock);
+	nami_kpi_mtx_lock(qsee_lock);
 	uint32_t id = 0;
 	int lr = lookup_locked(name, &id);
 	if (lr == 0) {
 		if (appid_out) *appid_out = id;
 		QSAY("load %s: already loaded as app id %u", name, id);
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return 0;
 	}
 	if (lr >= 2) {
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return EIO;
 	}
 	char path[256];
@@ -451,18 +437,18 @@ qsee_ta_load(const char *dir, const char *name, uint32_t *appid_out)
 	uint8_t *mdt = NULL;
 	size_t mdt_len = 0;
 	if (sweet_qsee_read_file(path, &mdt, &mdt_len, 256 * 1024) != 0) {
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return ENOENT; /* files not ready yet */
 	}
 	if (mdt_len < 0x40 || memcmp(mdt, "\177ELF", 4) != 0 || mdt[4] != 2) {
-		kfree_data(mdt, mdt_len);
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_free(mdt, mdt_len);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return EINVAL;
 	}
 	unsigned phnum = (unsigned)(mdt[0x38] | ((unsigned)mdt[0x39] << 8));
 	if (phnum == 0 || phnum > 32) {
-		kfree_data(mdt, mdt_len);
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_free(mdt, mdt_len);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return EINVAL;
 	}
 	uint8_t *segs[32] = { 0 };
@@ -516,22 +502,22 @@ qsee_ta_load(const char *dir, const char *name, uint32_t *appid_out)
 		}
 	}
 	for (unsigned i = 0; i < phnum; i++) {
-		if (segs[i]) kfree_data(segs[i], slens[i]);
+		if (segs[i]) nami_kpi_free(segs[i], slens[i]);
 	}
-	kfree_data(mdt, mdt_len);
-	lck_mtx_unlock(&qsee_lock);
+	nami_kpi_free(mdt, mdt_len);
+	nami_kpi_mtx_unlock(qsee_lock);
 	return rc;
 }
 
 static int
 qsee_ta_unload(uint32_t appid)
 {
-	lck_mtx_lock(&qsee_lock);
+	nami_kpi_mtx_lock(qsee_lock);
 	uint64_t x[8] = { QSEE_SMC_APP_SHUTDOWN, QSEE_ARGS_APP_SHUTDOWN, appid };
 	qsmc(x);
 	abort_listeners(x, appid, "unload", NULL);
 	int rc = ((int64_t)x[0] == 0 && (uint32_t)x[1] == QSEOS_RESULT_SUCCESS) ? 0 : EIO;
-	lck_mtx_unlock(&qsee_lock);
+	nami_kpi_mtx_unlock(qsee_lock);
 	return rc;
 }
 
@@ -607,7 +593,7 @@ static struct { int used; vnode_t vp; off_t pos; } g_rofd[RO_NFD];
 static void
 rofd_close_all(void)
 {
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	for (int i = 0; i < RO_NFD; i++) {
 		if (g_rofd[i].used && g_rofd[i].vp) {
 			if (vnode_getwithref(g_rofd[i].vp) == 0) {
@@ -742,7 +728,7 @@ serve_rpmb(uint8_t *b, uint32_t sb_len)
 		    (uint64_t)0x14 + (uint64_t)n * 512 <= sb_len) {
 			uint32_t per = g_rpmb_rwc ? g_rpmb_rwc : n;
 			uint32_t chunks = (n + per - 1) / per;
-			uint8_t *out = (uint8_t *)kalloc_data((size_t)n * 512, Z_WAITOK | Z_ZERO);
+			uint8_t *out = (uint8_t *)nami_kpi_alloc((size_t)n * 512);
 			int err = (out && (uint64_t)off + (uint64_t)chunks * 512 <= sb_len) ? 0 : ENOMEM;
 			uint32_t left = n, got_tot = 0;
 			for (uint32_t c = 0; !err && c < chunks; c++) {
@@ -760,7 +746,7 @@ serve_rpmb(uint8_t *b, uint32_t sb_len)
 				st = 0;
 				rlen = n * 512;
 			}
-			if (out) kfree_data(out, (size_t)n * 512);
+			if (out) nami_kpi_free(out, (size_t)n * 512);
 		}
 		put_u32(b + 4, (uint32_t)st); put_u32(b + 8, rlen); put_u32(b + 0xc, 0x14);
 		return 0x14 + rlen;
@@ -769,10 +755,21 @@ serve_rpmb(uint8_t *b, uint32_t sb_len)
 	return 0x14;
 }
 
+static bool
+qsee_has_dotdot(const char *s)
+{
+	for (const char *p = s; p && p[0]; p++) {
+		if (p[0] == '.' && p[1] == '.') {
+			return true;
+		}
+	}
+	return false;
+}
+
 static int
 map_persist_path(const char *tz, char *out, size_t len)
 {
-	if (strnstr(tz, "..", strlen(tz))) return -1;
+	if (qsee_has_dotdot(tz)) return -1;
 	if (strncmp(tz, "/persist/", 9) == 0) {
 		snprintf(out, len, "/var/local/tz/persist/%s", tz + 9);
 		return 0;
@@ -838,7 +835,7 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 		for (k = 0; k < RO_NFD && g_rofd[k].used; k++) {}
 		if (k == RO_NFD) return fs_ret(b, cmd, fs_fail(24));
 		vnode_t vp = NULLVP;
-		if (vnode_open(hp, FREAD, 0, 0, &vp, vfs_context_kernel()) != 0) {
+		if (vnode_open(hp, FREAD, 0, 0, &vp, nami_kpi_vfs_context_kernel()) != 0) {
 			return fs_ret(b, cmd, fs_fail(LX_ENOENT));
 		}
 		vnode_put(vp);  /* retain usecount only; do not hold iocount across unmount */
@@ -887,7 +884,7 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 			if (cnt <= 0x4e20 && 0x4e28 <= sb_len) {
 				bzero(b + 4, 0x4e20);
 				int resid = 0;
-				vfs_context_t ctx = vfs_context_kernel();
+				vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 				if (vnode_getwithref(g_rofd[k].vp) == 0) {
 					if (!vnode_isrecycled(g_rofd[k].vp) &&
 					    vn_rdwr(UIO_READ, g_rofd[k].vp, (caddr_t)(b + 4), (int)cnt, g_rofd[k].pos,
@@ -925,7 +922,7 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 		}
 		if (fd >= RO_FD_BASE && fd < RO_FD_BASE + RO_NFD && g_rofd[fd - RO_FD_BASE].used) {
 			if (vnode_getwithref(g_rofd[fd - RO_FD_BASE].vp) == 0) {
-				(void)vnode_close(g_rofd[fd - RO_FD_BASE].vp, FREAD, vfs_context_kernel());
+				(void)vnode_close(g_rofd[fd - RO_FD_BASE].vp, FREAD, nami_kpi_vfs_context_kernel());
 			}
 			g_rofd[fd - RO_FD_BASE].used = 0;
 			g_rofd[fd - RO_FD_BASE].vp = NULLVP;
@@ -954,7 +951,7 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 			VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size);
 			int ga_err = -1;
 			if (vnode_getwithref(g_rofd[k].vp) == 0) {
-				ga_err = vnode_isrecycled(g_rofd[k].vp) ? EIO : vnode_getattr(g_rofd[k].vp, &va, vfs_context_kernel());
+				ga_err = vnode_isrecycled(g_rofd[k].vp) ? EIO : vnode_getattr(g_rofd[k].vp, &va, nami_kpi_vfs_context_kernel());
 				vnode_put(g_rofd[k].vp);
 			}
 			if (ga_err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size))
@@ -997,7 +994,7 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 				int ga_err = -1;
 				if (vnode_getwithref(g_rofd[fd - RO_FD_BASE].vp) == 0) {
 					ga_err = vnode_isrecycled(g_rofd[fd - RO_FD_BASE].vp) ? EIO :
-					    vnode_getattr(g_rofd[fd - RO_FD_BASE].vp, &va, vfs_context_kernel());
+					    vnode_getattr(g_rofd[fd - RO_FD_BASE].vp, &va, nami_kpi_vfs_context_kernel());
 					vnode_put(g_rofd[fd - RO_FD_BASE].vp);
 				}
 				if (ga_err == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
@@ -1357,12 +1354,12 @@ gk_verify_locked(uint32_t km_id, uint64_t challenge, const char *pw, uint8_t hat
 	uint32_t rsp_off = (req_len + 0x3f) & ~0x3fu;
 	if (req_len > 0x400 || rsp_off + 0x100 > 0xa000) {
 		bzero(handle, hl);
-		kfree_data(handle, hl);
+		nami_kpi_free(handle, hl);
 		return -1;
 	}
-	uint8_t *req = (uint8_t *)kalloc_data(0x400, Z_WAITOK | Z_ZERO);
+	uint8_t *req = (uint8_t *)nami_kpi_alloc(0x400);
 	uint8_t rsp[0x100] = { 0 };
-	if (!req) { bzero(handle, hl); kfree_data(handle, hl); return -1; }
+	if (!req) { bzero(handle, hl); nami_kpi_free(handle, hl); return -1; }
 	put_u32(req + 0, 0x1002);
 	put_u32(req + 4, QSEE_GK_UID);
 	put_u64(req + 8, challenge);
@@ -1373,7 +1370,7 @@ gk_verify_locked(uint32_t km_id, uint64_t challenge, const char *pw, uint8_t hat
 	memcpy(req + 0x20, handle, hl);
 	memcpy(req + 0x20 + hl, pw, plen);
 	bzero(handle, hl);
-	kfree_data(handle, hl);
+	nami_kpi_free(handle, hl);
 
 	int prev_rpmb = nami_rpmb_set_mode(2);
 	g_gk_writes_allowed = 1;
@@ -1383,7 +1380,7 @@ gk_verify_locked(uint32_t km_id, uint64_t challenge, const char *pw, uint8_t hat
 		(void)nami_rpmb_set_mode(prev_rpmb);
 	}
 	bzero(req, 0x400);
-	kfree_data(req, 0x400);
+	nami_kpi_free(req, 0x400);
 
 	int32_t kst = (int32_t)rd_u32(rsp);
 	uint32_t hoff = rd_u32(rsp + 4), hlen = rd_u32(rsp + 8);
@@ -1400,7 +1397,7 @@ gk_verify_locked(uint32_t km_id, uint64_t challenge, const char *pw, uint8_t hat
 static int
 sweet_qsee_write_file(const char *dir, const char *tmp, const char *path, const uint8_t *data, size_t len)
 {
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	int resid = 0;
 	(void)nami_vfs_op(NAMI_VFS_OP_MKDIR, dir, NULL, 0755);
@@ -1448,7 +1445,7 @@ sweet_qsee_gk_provision(void)
 	if (err != ENOENT) {
 		if (!err) {
 			bzero(old, ol);
-			kfree_data(old, ol);
+			nami_kpi_free(old, ol);
 			err = EEXIST;
 		}
 		QSAY("gk provision: refused, %s is present or unreadable (%d)", QSEE_GK_HANDLE_PATH, err);
@@ -1463,7 +1460,7 @@ sweet_qsee_gk_provision(void)
 		plen = (uint32_t)(ol < sizeof(pw) - 1 ? ol : sizeof(pw) - 1);
 		memcpy(pw, old, plen);
 		bzero(old, ol);
-		kfree_data(old, ol);
+		nami_kpi_free(old, ol);
 		while (plen > 0 && (pw[plen - 1] == '\n' || pw[plen - 1] == '\r')) pw[--plen] = 0;
 	} else if (err == ENOENT) {
 		uint8_t rnd[16];
@@ -1482,8 +1479,8 @@ sweet_qsee_gk_provision(void)
 		return err ? err : EINVAL;
 	}
 
-	req = (uint8_t *)kalloc_data(0x400, Z_WAITOK | Z_ZERO);
-	rsp = (uint8_t *)kalloc_data(0x400, Z_WAITOK | Z_ZERO);
+	req = (uint8_t *)nami_kpi_alloc(0x400);
+	rsp = (uint8_t *)nami_kpi_alloc(0x400);
 	put_u32(req, 0x1001);
 	put_u32(req + 4, QSEE_GK_UID);
 	put_u32(req + 0x18, 0x20);
@@ -1491,7 +1488,7 @@ sweet_qsee_gk_provision(void)
 	memcpy(req + 0x20, pw, plen);
 	uint32_t req_len = 0x20 + plen, rsp_off = (req_len + 0x3f) & ~0x3fu;
 
-	lck_mtx_lock(&qsee_lock);
+	nami_kpi_mtx_lock(qsee_lock);
 	g_write_attempts = 0;
 	if (lookup_locked("keymaster64", &km) != 0 || lsnr_up_locked(0) != 0) {
 		err = ENXIO;
@@ -1529,13 +1526,13 @@ sweet_qsee_gk_provision(void)
 	}
 out:
 	lsnr_down_locked();
-	lck_mtx_unlock(&qsee_lock);
+	nami_kpi_mtx_unlock(qsee_lock);
 	bzero(pw, sizeof(pw));
 	bzero(hat, sizeof(hat));
 	bzero(req, 0x400);
-	kfree_data(req, 0x400);
+	nami_kpi_free(req, 0x400);
 	bzero(rsp, 0x400);
-	kfree_data(rsp, 0x400);
+	nami_kpi_free(rsp, 0x400);
 	return err;
 }
 
@@ -1559,19 +1556,19 @@ qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
 {
 	const char *tag = (cmd->tag && cmd->tag[0]) ? cmd->tag : "ta";
 
-	lck_mtx_lock(&qsee_lock);
+	nami_kpi_mtx_lock(qsee_lock);
 	g_write_attempts = 0;
 
 	if ((cmd->flags & NAMI_TA_CMD_INPLACE) != 0u) {
 		if (cmd->req_len > PAGE_SIZE) {
-			lck_mtx_unlock(&qsee_lock);
+			nami_kpi_mtx_unlock(qsee_lock);
 			return EINVAL;
 		}
 		int want_lsnr = ((cmd->flags & NAMI_TA_CMD_SERVICES) != 0u) || (cmd->fs != NULL);
 		int want_gpfs = (cmd->fs != NULL);
 		if (want_lsnr && lsnr_up_locked(want_gpfs) != 0) {
 			lsnr_down_locked();
-			lck_mtx_unlock(&qsee_lock);
+			nami_kpi_mtx_unlock(qsee_lock);
 			return EIO;
 		}
 		g_fs_cb = cmd->fs;
@@ -1585,7 +1582,7 @@ qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
 			lsnr_down_locked();
 		}
 		int wa = g_write_attempts;
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_mtx_unlock(qsee_lock);
 		if (wa != 0) {
 			return EACCES;
 		}
@@ -1598,7 +1595,7 @@ qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
 
 	/* Split request/response buffer: validated Keymaster/Gatekeeper direct shared-buffer transport. */
 	if (cmd->req_len < 4u || cmd->req_len > 0x400u || cmd->resp_len > 0x4000u) {
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return EINVAL;
 	}
 	uint32_t km_cmd = rd_u32((const uint8_t *)cmd->req);
@@ -1606,14 +1603,14 @@ qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
 	uint32_t sb_len = (km_cmd == 0x1002u) ? 0xa000u : 0x1000u;
 	uint32_t rsp_off = ((uint32_t)cmd->req_len + 0x3fu) & ~0x3fu;
 	if (rsp_off >= sb_len || cmd->resp_len > (size_t)(sb_len - rsp_off)) {
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return EINVAL;
 	}
 	uint32_t tz_rsp_len = (km_cmd == 0x205u) ? (uint32_t)cmd->resp_len : (sb_len - rsp_off);
 
 	if (lsnr_up_locked(0) != 0) {
 		lsnr_down_locked();
-		lck_mtx_unlock(&qsee_lock);
+		nami_kpi_mtx_unlock(qsee_lock);
 		return EIO;
 	}
 	int prev_rpmb = -1;
@@ -1630,7 +1627,7 @@ qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
 	}
 	lsnr_down_locked();
 	int wa = g_write_attempts;
-	lck_mtx_unlock(&qsee_lock);
+	nami_kpi_mtx_unlock(qsee_lock);
 	if (wa != 0) {
 		return EACCES;
 	}
@@ -1664,6 +1661,9 @@ static const struct nami_ta_ops qsee_ta_ops = {
 static void
 sweet_qsee_startup(void)
 {
+	if (!qsee_lock) {
+		qsee_lock = nami_kpi_mtx_alloc("sweet_qsee");
+	}
 	(void)nami_tee_fs_register(&sweet_qsee_fs_ops);
 	(void)nami_ta_register(&qsee_ta_ops);
 	(void)nami_kpi_sysctl_add_proc("sec", "gk_provision", NAMI_SYSCTL_RW, "I", NULL, 0,

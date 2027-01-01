@@ -40,19 +40,13 @@
 #include <sys/ioccom.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <miscfs/devfs/devfs.h>
-#include <kern/locks.h>
 #include <kern/task.h>
-#include <machine/machine_routines.h>
-#include <arm/caches_internal.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+/* QcomSMMU: uses portable nami_kpi_kvtophys/nami_kpi_alloc_contig/nami_kpi_mtx_*. */
 /* iokit/Kernel/arm/SweetVideoMMU.cpp */
 /* DMA pinning via nami_kpi_dma_* from core/nami_kpi.h (SYS-43). */
 void sweet_vmmu_init(void);
@@ -139,8 +133,8 @@ static uint32_t vmu_last_fsr, vmu_faults;
 static uint64_t vmu_last_far;
 
 static int vmu_sync(int client, struct vmmu_sync *s);
-static LCK_GRP_DECLARE(sweet_vmmu_grp, "sweet_vmmu");
-static LCK_MTX_DECLARE(sweet_vmmu_lock, &sweet_vmmu_grp);
+static nami_kpi_mtx_t sweet_vmmu_lock;
+static nami_kpi_mtx_t sweet_mdpmmu_lock;
 
 static inline volatile uint32_t *
 vmu_reg(uint64_t off)
@@ -159,16 +153,17 @@ vmu_table(vm_offset_t *va, uint64_t *pa)
 {
 	if (vmu_pool_used >= 16) {
 		vm_offset_t v = 0;
-		if (nami_kpi_kmem_alloc_contig(kernel_map, &v, 0x10000, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		if (nami_kpi_alloc_contig(&v, 0x10000, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 			return ENOMEM;
 		}
-		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)v);
-		if (!pn) {
-			kmem_free_external(kernel_map, v, 0x10000);
+		uint64_t pa64 = nami_kpi_kvtophys(v);
+		if (!pa64) {
+			nami_kpi_kmem_free(v, 0x10000);
 			return ENOMEM;
 		}
 		vmu_pool_va = v;
-		vmu_pool_pa = ptoa_64(pn) + (v & PAGE_MASK);
+		vmu_pool_pa = pa64;
 		nami_kpi_dcache_op(v, 0x10000, NAMI_DCACHE_CLEAN);
 		vmu_pool_used = 0;
 	}
@@ -467,11 +462,11 @@ vmu_map(int client, struct vmmu_map *m)
 		if (m->addr > UINT64_MAX - len) {
 			return EINVAL;
 		}
-		lck_mtx_unlock(&sweet_vmmu_lock);       /* pinning may fault pages in */
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);       /* pinning may fault pages in */
 		pin = (void *)nami_kpi_dma_pin_user(current_task(), m->addr, len, &err);
-		lck_mtx_lock(&sweet_vmmu_lock);
+		nami_kpi_mtx_lock(sweet_vmmu_lock);
 	} else if (m->surface) {
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		struct nami_dma_surface_info sinfo = { 0 };
 		pin = (void *)nami_kpi_dma_pin_surface(m->surface, &len, &sinfo, &err);
 		if (pin != NULL) {
@@ -480,7 +475,7 @@ vmu_map(int client, struct vmmu_map *m)
 			m->info[2] = sinfo.bytes_per_row;
 			m->info[3] = sinfo.pixel_format;
 		}
-		lck_mtx_lock(&sweet_vmmu_lock);
+		nami_kpi_mtx_lock(sweet_vmmu_lock);
 		if (pin != NULL && (!len || len > VM_IOVA_HI - VM_IOVA_LO)) {
 			err = EINVAL;
 			goto fail_unpin;
@@ -535,9 +530,9 @@ vmu_map(int client, struct vmmu_map *m)
 	return 0;
 
 fail_unpin:
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	nami_kpi_dma_unpin((nami_dma_pin_t)pin);
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	return err;
 }
 
@@ -615,11 +610,11 @@ vmu_drop_client(int client, const char *why)
 			break;
 		}
 		vmu_tlb_flush();
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		for (unsigned k = 0; k < batch; k++) {
 			nami_kpi_dma_unpin((nami_dma_pin_t)pins[k]);
 		}
-		lck_mtx_lock(&sweet_vmmu_lock);
+		nami_kpi_mtx_lock(sweet_vmmu_lock);
 	}
 	if (total_n) {
 		printf("SWEET VMMU: client %d %s: %u mappings (%llu KB) unmapped\n", client, why, total_n, total_bytes >> 10);
@@ -634,7 +629,7 @@ vmu_open(dev_t dev, __unused int flags, __unused int devtype, __unused struct pr
 	if (c < 0 || c >= VM_MINORS) {
 		return EMFILE;
 	}
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int err = 0;
 	if (vmu_minor_open[c] == 1) {
 		vmu_minor_open[c] = 2;
@@ -646,7 +641,7 @@ vmu_open(dev_t dev, __unused int flags, __unused int devtype, __unused struct pr
 		vmu_minor_open[c] = 2;
 		vmu_open_count++;
 	}
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	return err;
 }
 
@@ -654,7 +649,7 @@ static int
 vmu_close(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
 	int c = minor(dev);
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	vmu_fault_check(NULL);
 	vmu_drop_client(c, "closed");
 	if (c >= 0 && c < VM_MINORS && vmu_minor_open[c]) {
@@ -663,7 +658,7 @@ vmu_close(dev_t dev, __unused int flags, __unused int devtype, __unused struct p
 			vmu_open_count--;
 		}
 	}
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	return 0;
 }
 
@@ -672,7 +667,7 @@ vmu_clone(dev_t dev, int action)
 {
 	int m = -1;
 	if (action == DEVFS_CLONE_ALLOC) {
-		lck_mtx_lock(&sweet_vmmu_lock);
+		nami_kpi_mtx_lock(sweet_vmmu_lock);
 		if (vmu_open_count < VM_CLIENTS) {
 			for (int k = 0; k < VM_MINORS; k++) {
 				int i = (vmu_clone_next + k) % VM_MINORS;
@@ -685,20 +680,20 @@ vmu_clone(dev_t dev, int action)
 				}
 			}
 		}
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		if (m < 0) {
 			m = VM_MINORS;         /* vmu_open refuses it (EMFILE) */
 		}
 	} else if (action == DEVFS_CLONE_FREE) {
 		int c = minor(dev);
-		lck_mtx_lock(&sweet_vmmu_lock);
+		nami_kpi_mtx_lock(sweet_vmmu_lock);
 		if (c >= 0 && c < VM_MINORS && vmu_minor_open[c] == 1) {
 			vmu_minor_open[c] = 0;
 			if (vmu_open_count > 0) {
 				vmu_open_count--;
 			}
 		}
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		m = 0;
 	}
 	return m;
@@ -709,9 +704,9 @@ vmu_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struc
 {
 	int client = minor(dev), err = 0;
 	void *unpin = NULL;
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	if (!vmu_enabled && (cmd == VMMU_ATTACH || cmd == VMMU_MAP)) {
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		return ENODEV;
 	}
 	vmu_fault_check(NULL);
@@ -753,7 +748,7 @@ vmu_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struc
 	default:
 		err = ENOTTY;
 	}
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	if (unpin != NULL) {
 		nami_kpi_dma_unpin((nami_dma_pin_t)unpin);
 	}
@@ -789,19 +784,26 @@ sysctl_sweet_vmmu SYSCTL_HANDLER_ARGS
 	if (value < 0 || value > 1) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	vmu_enabled = value;
 	unsigned nents = vmu_nents;
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	printf("SWEET VMMU: kern.sweet_vmmu %d (%u live mappings)\n", value, nents);
 	return 0;
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, vmmu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_vmmu, "I", "SWEET /dev/vmmu: Venus SMMU page tables (zero-copy video buffers), 0 off, 1 on");
 
 void
 sweet_vmmu_init(void)
 {
+	if (!sweet_vmmu_lock) {
+		sweet_vmmu_lock = nami_kpi_mtx_alloc("sweet_vmmu");
+	}
+	if (!sweet_mdpmmu_lock) {
+		sweet_mdpmmu_lock = nami_kpi_mtx_alloc("sweet_mdpmmu");
+	}
+	(void)nami_kpi_sysctl_add_proc("cam", "vmmu", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_vmmu,
+	    "SWEET /dev/vmmu: Venus SMMU page tables (zero-copy video buffers), 0 off, 1 on");
 	int major = cdevsw_add(-1, &sweet_vmmu_cdevsw);
 	if (major < 0) {
 		printf("SWEET VMMU: cdevsw_add failed (%d)\n", major);
@@ -832,9 +834,9 @@ int
 sweet_vmmu_k_attach(uint32_t cb, uint64_t l1)
 {
 	struct vmmu_attach a = { .cb = cb, .flags = 0, .l1 = l1 };
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int err = vmu_attach(&a);
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	return err;
 }
 
@@ -852,9 +854,9 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 		printf("SWEET VMMU: k_alloc %u B failed (%d)\n", size, err);
 		return 0;
 	}
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	if (vmu_cb < 0 || vmu_nents >= VM_MAPS) {
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return 0;
 	}
@@ -862,12 +864,12 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 	if (iova) {
 		if ((iova & 0xfff) || iova < VM_IOVA_LO || iova >= VM_IOVA_HI || len > VM_IOVA_HI - iova ||
 		    vmu_overlaps(iova, len, 0)) {
-			lck_mtx_unlock(&sweet_vmmu_lock);
+			nami_kpi_mtx_unlock(sweet_vmmu_lock);
 			nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 			return 0;
 		}
 	} else if (!(iova = vmu_alloc_iova(len))) {
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return 0;
 	}
@@ -878,7 +880,7 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 	if (err) {
 		vmu_set_ptes(iova, len, NULL, 0);
 		vmu_tlb_flush();
-		lck_mtx_unlock(&sweet_vmmu_lock);
+		nami_kpi_mtx_unlock(sweet_vmmu_lock);
 		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		printf("SWEET VMMU: k_alloc map %llu KB at 0x%llx failed (%d)\n", len >> 10, iova, err);
 		return 0;
@@ -889,7 +891,7 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 	(void)vmu_sync(VM_KERN_CLIENT, &sy);
 	vmu_bytes += len;
 	vmu_fault_check(NULL);
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	if (kva_out) {
 		*kva_out = kva;
 	}
@@ -905,9 +907,9 @@ sweet_vmmu_k_map_surface(uint32_t surf_id, uint32_t *plen_out, uint32_t info[4])
 	struct vmmu_map m;
 	bzero(&m, sizeof(m));
 	m.surface = surf_id;
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int err = vmu_map(VM_KERN_CLIENT, &m);
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	if (err) {
 		return 0;
 	}
@@ -929,9 +931,9 @@ sweet_vmmu_k_map_phys(uint64_t pa, uint32_t len, uint32_t fixed_iova)
 	m.len = len;
 	m.flags = 4 | 2;
 	m.iova = fixed_iova;
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int err = vmu_map(VM_KERN_CLIENT, &m);
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	return err ? 0 : (uint32_t)m.iova;
 }
 
@@ -939,7 +941,7 @@ int
 sweet_vmmu_k_unmap(uint32_t iova)
 {
 	void *unpin = NULL;
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int i = vmu_find((uint64_t)iova);
 	int err = 0;
 	if (i < 0 || vmu_ents[i].client != VM_KERN_CLIENT) {
@@ -947,7 +949,7 @@ sweet_vmmu_k_unmap(uint32_t iova)
 	} else {
 		unpin = vmu_drop_locked((unsigned)i, true);
 	}
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	if (unpin != NULL) {
 		nami_kpi_dma_unpin((nami_dma_pin_t)unpin);
 	}
@@ -958,32 +960,32 @@ int
 sweet_vmmu_k_sync(uint64_t iova, uint64_t len, uint32_t op)
 {
 	struct vmmu_sync s = { .iova = iova, .off = 0, .len = len, .op = op };
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int err = vmu_sync(VM_KERN_CLIENT, &s);
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	return err;
 }
 
 void
 sweet_vmmu_k_reset(const char *why)
 {
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	vmu_fault_check(NULL);
 	vmu_drop_client(VM_KERN_CLIENT, why ? why : "reset");
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 }
 
 void
 sweet_vmmu_k_detach(void)
 {
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	vmu_fault_check(NULL);
 	vmu_drop_client(VM_KERN_CLIENT, "detach");
 	if (vmu_nents == 0) {
 		vmu_cb = -1;
 		vmu_l1 = 0;
 	}
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 }
 
 void
@@ -991,11 +993,11 @@ sweet_vmmu_k_status(uint32_t *maps, uint64_t *bytes, uint32_t *fsr, uint64_t *fa
 {
 	struct vmmu_status st;
 	bzero(&st, sizeof(st));
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	vmu_fault_check(&st);
 	if (maps) *maps = vmu_nents;
 	if (bytes) *bytes = vmu_bytes;
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	if (fsr) *fsr = st.fsr;
 	if (far) *far = st.far;
 	if (sid) *sid = st.sid;
@@ -1037,7 +1039,7 @@ struct mdp_slot_ent {
 	bool     writable;
 };
 
-static LCK_MTX_DECLARE(sweet_mdpmmu_lock, &sweet_vmmu_grp);
+/* sweet_mdpmmu_lock declared above */
 static vm_offset_t mdp_smmu;
 static uint32_t mdp_psize, mdp_npage, mdp_old_sctlr;
 static bool mdp_mmu_on;
@@ -1117,16 +1119,17 @@ mdp_table(vm_offset_t *va, uint64_t *pa)
 {
 	if (mdp_pool_used >= 16) {
 		vm_offset_t v = 0;
-		if (nami_kpi_kmem_alloc_contig(kernel_map, &v, 0x10000, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		if (nami_kpi_alloc_contig(&v, 0x10000, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 			return ENOMEM;
 		}
-		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)v);
-		if (!pn) {
-			kmem_free_external(kernel_map, v, 0x10000);
+		uint64_t pa64 = nami_kpi_kvtophys(v);
+		if (!pa64) {
+			nami_kpi_kmem_free(v, 0x10000);
 			return ENOMEM;
 		}
 		mdp_pool_va = v;
-		mdp_pool_pa = ptoa_64(pn) + (v & PAGE_MASK);
+		mdp_pool_pa = pa64;
 		nami_kpi_dcache_op(v, 0x10000, NAMI_DCACHE_CLEAN);
 		mdp_pool_used = 0;
 	}
@@ -1261,20 +1264,20 @@ int sweet_mdpmmu_enable(void);
 int
 sweet_mdpmmu_enable(void)
 {
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	if (mdp_mmu_on) {
-		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 		return 0;
 	}
 	if (!mdp_smmu) {
 		if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &vmu_smmu_pa)) {
 			printf("SWEET VMMU: missing apps_smmu board address for MDP, skipping\n");
-			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 			return ENODEV;
 		}
 		mdp_smmu = nami_kpi_io_map(vmu_smmu_pa, 0x100000, NAMI_IO_MAP_DEVICE);
 		if (!mdp_smmu) {
-			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 			return ENOMEM;
 		}
 	}
@@ -1286,12 +1289,12 @@ sweet_mdpmmu_enable(void)
 	if (found_cb < 0) {
 		printf("SWEET MDPMMU: no matching MDP SMMU context bank (soc '%s'): refused\n",
 		    nami_board_soc());
-		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 		return ENODEV;
 	}
 	uint32_t cb = (uint32_t)found_cb;
 	if (cb >= (id1 & 0xffu) || (uint64_t)(mdp_npage + cb + 1u) * mdp_psize > 0x100000) {
-		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 		return EINVAL;
 	}
 	__atomic_store_n(&mdp_cb, found_cb, __ATOMIC_RELEASE);
@@ -1301,7 +1304,7 @@ sweet_mdpmmu_enable(void)
 	uint32_t sctlr = *mdp_reg(cbp);
 	if (!(cba2r & 1)) {
 		printf("SWEET MDPMMU: CB%u CBA2R 0x%x not AArch64: refused\n", cb, cba2r);
-		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 		return ENOTSUP;
 	}
 	if (!mdp_l1.va) {
@@ -1309,7 +1312,7 @@ sweet_mdpmmu_enable(void)
 		    mdp_table(&mdp_l2_dyn.va, &mdp_l2_dyn.pa) != 0 ||
 		    mdp_table(&mdp_l2_id2.va, &mdp_l2_id2.pa) != 0 ||
 		    mdp_table(&mdp_l2_id3.va, &mdp_l2_id3.pa) != 0) {
-			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 			return ENOMEM;
 		}
 		uint64_t *l1 = (uint64_t *)mdp_l1.va;
@@ -1358,7 +1361,7 @@ sweet_mdpmmu_enable(void)
 	bool on_now = __atomic_load_n(&mdp_mmu_on, __ATOMIC_ACQUIRE);
 	printf("SWEET MDPMMU: CB%u (SMR%u sid %#x mask %#x) enabled: L1 0x%llx TTBR0 0x%llx TCR 0x%x SCTLR 0x%x->0x%x CBAR 0x%x FSR 0x%x (%s)\n",
 	    cb, smr_idx, mdp_sid, mdp_mask, mdp_l1.pa, rb_ttbr, rb_tcr, sctlr, rb_sctlr, cbar, rb_fsr, on_now ? "ok" : "FAILED");
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 	return on_now ? 0 : EIO;
 }
 
@@ -1366,16 +1369,16 @@ int sweet_mdpmmu_disable(void);
 int
 sweet_mdpmmu_disable(void)
 {
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	if (!mdp_mmu_on || mdp_cb < 0) {
-		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 		return 0;
 	}
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
 		if (mdp_slots[i].refs != 0) {
 			printf("SWEET MDPMMU: disable refused: slot %u still held (refs %u, surf %u)\n",
 			    i, mdp_slots[i].refs, mdp_slots[i].surf_id);
-			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 			return EBUSY;
 		}
 	}
@@ -1401,7 +1404,7 @@ sweet_mdpmmu_disable(void)
 	nami_mmio_exit();
 	__atomic_store_n(&mdp_mmu_on, false, __ATOMIC_RELEASE);
 	printf("SWEET MDPMMU: CB%u disabled (SCTLR 0x%x)\n", cb, rb);
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 	for (uint32_t i = 0; i < npins; i++) {
 		nami_kpi_dma_unpin((nami_dma_pin_t)pins[i]);
 	}
@@ -1419,7 +1422,7 @@ void sweet_mdpmmu_status(void);
 void
 sweet_mdpmmu_status(void)
 {
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	uint32_t used = 0, held = 0;
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
 		if (mdp_slots[i].pin != NULL) {
@@ -1435,7 +1438,7 @@ sweet_mdpmmu_status(void)
 	printf("SWEET MDPMMU: %s CB%d SCTLR 0x%x FSR 0x%x | slots %u/%u (held %u) tables %u | hits %u misses %u evicts %u faults %u\n",
 	    mdp_mmu_on ? "ON" : "off", mdp_cb, sctlr, fsr, used, MDP_SLOTS, held, mdp_tables,
 	    mdp_st_hits, mdp_st_misses, mdp_st_evicts, flt);
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 }
 
 static int
@@ -1447,14 +1450,14 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 			return e;
 		}
 	}
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
 		if (mdp_slots[i].pin != NULL && mdp_slots[i].surf_id == surf_id && mdp_slots[i].mem_key == mem_key) {
 			uint64_t iova = MDP_DYN_IOVA_START + (uint64_t)i * MDP_SLOT_STRIDE;
 			if (writable && !mdp_slots[i].writable) {
 				int rc = mdp_set_ptes_locked(iova, mdp_slots[i].len, mdp_slots[i].pin, true);
 				if (rc != 0) {
-					lck_mtx_unlock(&sweet_mdpmmu_lock);
+					nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 					return rc;
 				}
 				mdp_tlb_flush_locked();
@@ -1465,12 +1468,12 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 			mdp_st_hits++;
 			*iova_out = (uint32_t)iova;
 			*slot_out = (int)i;
-			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 			return 0;
 		}
 	}
 	/* Miss: pin outside lock (prepare() may allocate/sleep). */
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 	uint64_t len = 0;
 	struct nami_dma_surface_info info = { 0 };
 	int err = 0;
@@ -1483,7 +1486,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return E2BIG;
 	}
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	/* Re-check in case another thread mapped it while we pinned. */
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
 		if (mdp_slots[i].pin != NULL && mdp_slots[i].surf_id == surf_id && mdp_slots[i].mem_key == mem_key) {
@@ -1491,7 +1494,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 			if (writable && !mdp_slots[i].writable) {
 				int rc = mdp_set_ptes_locked(iova, mdp_slots[i].len, mdp_slots[i].pin, true);
 				if (rc != 0) {
-					lck_mtx_unlock(&sweet_mdpmmu_lock);
+					nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 					nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 					return rc;
 				}
@@ -1503,7 +1506,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 			mdp_st_hits++;
 			*iova_out = (uint32_t)iova;
 			*slot_out = (int)i;
-			lck_mtx_unlock(&sweet_mdpmmu_lock);
+			nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 			nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 			return 0;
 		}
@@ -1521,7 +1524,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 		}
 	}
 	if (victim < 0) {
-		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return ENOSPC;
 	}
@@ -1536,7 +1539,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 	if (rc != 0) {
 		mdp_set_ptes_locked(iova, len, NULL, false);
 		mdp_tlb_flush_locked();
-		lck_mtx_unlock(&sweet_mdpmmu_lock);
+		nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 		if (old_pin != NULL) {
 			nami_kpi_dma_unpin((nami_dma_pin_t)old_pin);
 		}
@@ -1554,7 +1557,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 	mdp_st_misses++;
 	*iova_out = (uint32_t)iova;
 	*slot_out = (int)s;
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 	if (old_pin != NULL) {
 		nami_kpi_dma_unpin((nami_dma_pin_t)old_pin);
 	}
@@ -1579,9 +1582,9 @@ uint32_t sweet_mdpmmu_faults(void);
 uint32_t
 sweet_mdpmmu_faults(void)
 {
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	uint32_t f = mdp_fault_check_locked();
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 	return f;
 }
 
@@ -1592,11 +1595,11 @@ sweet_mdpmmu_release(int slot)
 	if (slot < 0 || (uint32_t)slot >= MDP_SLOTS) {
 		return;
 	}
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	if (mdp_slots[slot].refs > 0) {
 		mdp_slots[slot].refs--;
 	}
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 }
 
 void sweet_mdpmmu_reap(bool all_idle);
@@ -1606,7 +1609,7 @@ sweet_mdpmmu_reap(bool all_idle)
 	if (!__atomic_load_n(&mdp_mmu_on, __ATOMIC_ACQUIRE)) {
 		return;
 	}
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	void *pins[MDP_SLOTS];
 	uint32_t npins = 0;
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
@@ -1622,7 +1625,7 @@ sweet_mdpmmu_reap(bool all_idle)
 		mdp_tlb_flush_locked();
 	}
 	mdp_fault_check_locked();
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 	for (uint32_t i = 0; i < npins; i++) {
 		nami_kpi_dma_unpin((nami_dma_pin_t)pins[i]);
 	}
@@ -1685,9 +1688,9 @@ qcom_vmmu_iommu_map_surface(__unused void *ctx, uint32_t surf_id, uint64_t fixed
 	if ((prot & NAMI_IOMMU_MAP_NO_SYNC) != 0) {
 		m.flags |= 2u;
 	}
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int err = vmu_map(VM_KERN_CLIENT, &m);
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	if (err != 0) {
 		return err;
 	}
@@ -1732,9 +1735,9 @@ static int
 qcom_vmmu_iommu_sync(__unused void *ctx, uint64_t iova, uint64_t off, uint64_t len, uint32_t sync_op)
 {
 	struct vmmu_sync s = { .iova = iova, .off = off, .len = len, .op = sync_op };
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	int err = vmu_sync(VM_KERN_CLIENT, &s);
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	return err;
 }
 
@@ -1743,7 +1746,7 @@ qcom_vmmu_iommu_get_status(__unused void *ctx, struct nami_iommu_status *out)
 {
 	struct vmmu_status st;
 	bzero(&st, sizeof(st));
-	lck_mtx_lock(&sweet_vmmu_lock);
+	nami_kpi_mtx_lock(sweet_vmmu_lock);
 	vmu_fault_check(&st);
 	out->active = (vmu_cb >= 0);
 	out->context_id = vmu_cb >= 0 ? (uint32_t)vmu_cb : 0u;
@@ -1751,7 +1754,7 @@ qcom_vmmu_iommu_get_status(__unused void *ctx, struct nami_iommu_status *out)
 	out->tables = vmu_tables;
 	out->faults = vmu_faults;
 	out->mapped_bytes = vmu_bytes;
-	lck_mtx_unlock(&sweet_vmmu_lock);
+	nami_kpi_mtx_unlock(sweet_vmmu_lock);
 	out->last_fsr = st.fsr;
 	out->last_far = st.far;
 	out->last_sid = st.sid;
@@ -1818,7 +1821,7 @@ qcom_mdp_iommu_reap(__unused void *ctx, bool all_idle)
 static int
 qcom_mdp_iommu_get_status(__unused void *ctx, struct nami_iommu_status *out)
 {
-	lck_mtx_lock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_lock(sweet_mdpmmu_lock);
 	uint32_t used = 0;
 	uint64_t bytes = 0;
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
@@ -1836,7 +1839,7 @@ qcom_mdp_iommu_get_status(__unused void *ctx, struct nami_iommu_status *out)
 	out->last_fsr = mdp_last_fsr;
 	out->last_far = mdp_last_far;
 	out->mapped_bytes = bytes;
-	lck_mtx_unlock(&sweet_mdpmmu_lock);
+	nami_kpi_mtx_unlock(sweet_mdpmmu_lock);
 	return 0;
 }
 
@@ -1862,6 +1865,12 @@ static const struct nami_iommu_ops qcom_mdp_iommu_ops = {
 static void
 qcom_iommu_register_domains(void)
 {
+	if (!sweet_vmmu_lock) {
+		sweet_vmmu_lock = nami_kpi_mtx_alloc("sweet_vmmu");
+	}
+	if (!sweet_mdpmmu_lock) {
+		sweet_mdpmmu_lock = nami_kpi_mtx_alloc("sweet_mdpmmu");
+	}
 	uint64_t smmu_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_APPS_SMMU, &smmu_pa) || smmu_pa == 0) {
 		nami_iface_decline("nami_iommu_ops", "no-apps-smmu");

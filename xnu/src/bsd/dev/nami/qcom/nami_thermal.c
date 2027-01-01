@@ -42,12 +42,9 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
-#include <kern/locks.h>
-#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
@@ -58,7 +55,6 @@
 #include "nami_kpi.h"
 #include "nami_stall.h"    /* 1311 */
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 #include "nami_runtime.h"
 void sweet_power_cmd(const char *s, const char *end);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -108,25 +104,13 @@ static int ts_forced = -1;              /* "w cap N" */
 static bool ts_cpu_capped;              /* whether non-zero CPU cap is currently applied */
 static unsigned ts_gpu_capped;          /* last applied GPU level cap (0 = none) */
 static int ts_gpu_cap_err_lvl = -1;     /* rate-limit GPU cap error logs when GPU kext is absent */
-static LCK_GRP_DECLARE(ts_grp_lck, "sweet_thermal");
-static LCK_MTX_DECLARE(ts_lock, &ts_grp_lck);   /* sampling + policy: thread vs "w" commands */
+static nami_kpi_mtx_t ts_lock;          /* sampling + policy: thread vs "w" commands */
 static unsigned ts_chg = 1;             /* 0968 charger policy (sweetchgpol=0: off; writes need sweetchg=1) */
 
 /* Published values, deci-degC (TS_NONE = not read). */
 static int t_aoss = TS_NONE, t_silver = TS_NONE, t_gold = TS_NONE, t_prime = TS_NONE;
 static int t_cpuss = TS_NONE, t_gpu = TS_NONE, t_ddr = TS_NONE, t_npu = TS_NONE;
 static int t_camera = TS_NONE, t_max = TS_NONE;
-
-SYSCTL_INT(_nami_power, OID_AUTO, temp_aoss, CTLFLAG_RD | CTLFLAG_LOCKED, &t_aoss, 0, "aoss, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_silver, CTLFLAG_RD | CTLFLAG_LOCKED, &t_silver, 0, "hottest A55, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_gold, CTLFLAG_RD | CTLFLAG_LOCKED, &t_gold, 0, "gold cluster, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_prime, CTLFLAG_RD | CTLFLAG_LOCKED, &t_prime, 0, "prime cluster, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_cpuss, CTLFLAG_RD | CTLFLAG_LOCKED, &t_cpuss, 0, "CPU subsystem, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &t_gpu, 0, "GPU, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_ddr, CTLFLAG_RD | CTLFLAG_LOCKED, &t_ddr, 0, "DDR, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_npu, CTLFLAG_RD | CTLFLAG_LOCKED, &t_npu, 0, "NPU, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_camera, CTLFLAG_RD | CTLFLAG_LOCKED, &t_camera, 0, "camera block, deci-degC");
-SYSCTL_INT(_nami_power, OID_AUTO, temp_max, CTLFLAG_RD | CTLFLAG_LOCKED, &t_max, 0, "hottest sensor, deci-degC");
 
 static uint32_t
 ts_rd(unsigned ctl, unsigned off)
@@ -412,11 +396,11 @@ sysctl_nami_power_tcap SYSCTL_HANDLER_ARGS
 	if (val < 0 || val > (int)TS_TCAP_ALL) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&ts_lock);
+	nami_kpi_mtx_lock(ts_lock);
 	unsigned old = ts_tcap;
 	ts_tcap = (unsigned)val;
 	ts_policy_locked(true);
-	lck_mtx_unlock(&ts_lock);
+	nami_kpi_mtx_unlock(ts_lock);
 	printf("SWEET THERMAL: tcap %u -> %u (cpu=%u gpu=%u gpu_hot=%u)\n",
 	    old, (unsigned)val,
 	    ((unsigned)val & TS_TCAP_CPU) ? 1u : 0u,
@@ -424,9 +408,6 @@ sysctl_nami_power_tcap SYSCTL_HANDLER_ARGS
 	    ((unsigned)val & TS_TCAP_GPU_HOT) ? 1u : 0u);
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, tcap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_nami_power_tcap, "I",
-    "GPU-54 G4.4: thermal cap policy mask (bit 0=CPU caps, bit 1=GPU caps, bit 2=t_gpu in hot; default 7)");
 
 static int
 sysctl_nami_power_thermal_stats SYSCTL_HANDLER_ARGS
@@ -434,7 +415,7 @@ sysctl_nami_power_thermal_stats SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char buf[256];
 	char bhot[12], bgold[12], bprime[12], bcpuss[12], bgpu[12], bcam[12];
-	lck_mtx_lock(&ts_lock);
+	nami_kpi_mtx_lock(ts_lock);
 	int level = ts_level;
 	int forced = ts_forced;
 	unsigned tcap = ts_tcap;
@@ -444,7 +425,7 @@ sysctl_nami_power_thermal_stats SYSCTL_HANDLER_ARGS
 	unsigned cpu_g = (tcap & TS_TCAP_CPU) ? ts_cap_mhz_fmt(ts_levels[level].khz[1]) : 0u;
 	unsigned cpu_p = (tcap & TS_TCAP_CPU) ? ts_cap_mhz_fmt(ts_levels[level].khz[2]) : 0u;
 	unsigned cap_gpu = (tcap & TS_TCAP_GPU) ? ts_levels[level].gpu : 0u;
-	lck_mtx_unlock(&ts_lock);
+	nami_kpi_mtx_unlock(ts_lock);
 	snprintf(buf, sizeof(buf),
 	    "level=%d forced=%d tcap=%u hot=%s gold=%s prime=%s cpuss=%s gpu=%s cam=%s cap_cpu=%u/%u/%uMHz cap_gpu=%u",
 	    level, forced, tcap,
@@ -457,9 +438,6 @@ sysctl_nami_power_thermal_stats SYSCTL_HANDLER_ARGS
 	    cpu_s, cpu_g, cpu_p, cap_gpu);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, thermal_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_nami_power_thermal_stats, "A",
-    "GPU-54 G4.4: thermal policy level, tcap mask, hot/sensor temperatures, and active CPU/GPU caps");
 
 static void
 ts_thread(void *arg __unused, wait_result_t wr __unused)
@@ -469,12 +447,12 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 	bool dumped = false;
 	for (;;) {
 		nami_stall_beat(SWEET_STALL_TS, "ts:lock");     /* 1311 */
-		lck_mtx_lock(&ts_lock);
+		nami_kpi_mtx_lock(ts_lock);
 		SWEET_WHERE(SWEET_STALL_TS, "ts:sample");
 		ts_sample();
 		SWEET_WHERE(SWEET_STALL_TS, "ts:policy");
 		ts_policy();
-		lck_mtx_unlock(&ts_lock);
+		nami_kpi_mtx_unlock(ts_lock);
 		/* KRN-18: run PM7250B BCL brownout polling at 1 s cadence independently of charger/boot-dump gates */
 		SWEET_WHERE(SWEET_STALL_TS, "ts:bcl_tick");
 		nami_bcl_tick();
@@ -639,7 +617,7 @@ sweet_power_cmd(const char *s, const char *end)
 		sweet_cpufreq_boost_set(on != 0);
 	} else if (pc_is(w, "cap")) {
 		unsigned n = 0;
-		lck_mtx_lock(&ts_lock);
+		nami_kpi_mtx_lock(ts_lock);
 		if (pc_num(&s, end, &n) && n <= TS_MAX_LEVEL) {
 			ts_forced = (int)n;
 		} else {
@@ -649,7 +627,7 @@ sweet_power_cmd(const char *s, const char *end)
 		ts_policy_locked(true);
 		int lvl = ts_level;
 		int forced = ts_forced;
-		lck_mtx_unlock(&ts_lock);
+		nami_kpi_mtx_unlock(ts_lock);
 		printf("SWEET POWER: thermal level %d (%s)\n", lvl, forced >= 0 ? "forced" : "sensors");
 	} else if (pc_is(w, "gpu")) {
 		unsigned n = 0;
@@ -839,9 +817,35 @@ ts_discover_board_fallback(void)
 	return true;
 }
 
+static void
+ts_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_int("power", "temp_aoss", NAMI_SYSCTL_RD, &t_aoss, "aoss, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_silver", NAMI_SYSCTL_RD, &t_silver, "hottest A55, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_gold", NAMI_SYSCTL_RD, &t_gold, "gold cluster, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_prime", NAMI_SYSCTL_RD, &t_prime, "prime cluster, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_cpuss", NAMI_SYSCTL_RD, &t_cpuss, "CPU subsystem, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_gpu", NAMI_SYSCTL_RD, &t_gpu, "GPU, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_ddr", NAMI_SYSCTL_RD, &t_ddr, "DDR, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_npu", NAMI_SYSCTL_RD, &t_npu, "NPU, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_camera", NAMI_SYSCTL_RD, &t_camera, "camera block, deci-degC");
+	(void)nami_kpi_sysctl_add_int("power", "temp_max", NAMI_SYSCTL_RD, &t_max, "hottest sensor, deci-degC");
+	(void)nami_kpi_sysctl_add_proc("power", "tcap", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_nami_power_tcap,
+	    "GPU-54 G4.4: thermal cap policy mask (bit 0=CPU caps, bit 1=GPU caps, bit 2=t_gpu in hot; default 7)");
+	(void)nami_kpi_sysctl_add_proc("power", "thermal_stats", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_nami_power_thermal_stats,
+	    "GPU-54 G4.4: thermal policy level, tcap mask, hot/sensor temperatures, and active CPU/GPU caps");
+}
+
 void
 sweet_thermal_start(void)
 {
+	if (!ts_lock) {
+		ts_lock = nami_kpi_mtx_alloc("sweet_thermal");
+	}
+	ts_register_sysctls();
+
 	uint32_t on = 1;
 	PE_parse_boot_argn("sweettherm", &on, sizeof(on));
 	PE_parse_boot_argn("sweettcap", &ts_tcap, sizeof(ts_tcap));
@@ -859,7 +863,8 @@ sweet_thermal_start(void)
 	}
 	unsigned mapped_ctl = 0;
 	for (unsigned c = 0; c < ts_nctl; c++) {
-		ts_tm[c] = ml_io_map((vm_offset_t)ts_tm_pa[c], 0x1000);
+		ts_tm[c] = nami_kpi_io_map(ts_tm_pa[c], 0x1000,
+		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (ts_tm[c]) {
 			mapped_ctl++;
 		}
@@ -879,7 +884,6 @@ sweet_thermal_start(void)
 	}
 }
 
-#include <kern/startup.h>
 #include "nami_thermal.h"
 #include "nami_startup.h"
 
@@ -891,9 +895,12 @@ static const struct nami_thermal_ops sweet_thermal_ops = {
 static void
 sweet_thermal_register_ops(void)
 {
+	if (!ts_lock) {
+		ts_lock = nami_kpi_mtx_alloc("sweet_thermal");
+	}
 	(void)nami_thermal_register(&sweet_thermal_ops);
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_thermal_register_ops);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "thermal_ops", sweet_thermal_register_ops);
 NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "thermal", sweet_thermal_start);
 
 #if CONFIG_NAMI_BRINGUP_DEBUG

@@ -38,7 +38,8 @@
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
 #include "nami_kpi.h"
-#include "nami_qcom_scm.h"
+#include "nami_blkdev.h"
+#include "nami_qcom_soc.h"
 #include "nami_touchid.h"
 
 #define QSEE_APP_NAME_MAX       NAMI_TA_APP_NAME_MAX
@@ -52,11 +53,6 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 extern int sweet_vfs_mkdir(const char *path, int mode);
 extern int sweet_vfs_rename(const char *from, const char *to);
-extern int sweet_rpmb_mode_kern(void);
-extern int sweet_rpmb_set_mode_kern(int mode);
-extern int sweet_rpmb_info_kern(uint32_t *size_half, uint32_t *rw_size);
-extern int sweet_rpmb_xfer_kern(uint32_t op, uint32_t nf, uint32_t rwc, const uint8_t *in_frames,
-    uint8_t *out_frames, uint32_t *out_nframes, int32_t *err_out, uint32_t *scsi_status, uint8_t sense[18]);
 
 #define QSAY(fmt, ...)  printf("SWEET QSEE: " fmt "\n", ##__VA_ARGS__)
 
@@ -702,8 +698,8 @@ serve_rpmb(uint8_t *b, uint32_t sb_len)
 		int32_t st = -1;
 		uint32_t rlen = 0;
 		if (cmd == 0x103) {
-			if (!g_gk_writes_allowed || sweet_rpmb_mode_kern() != 2) {
-				QSAY("RPMB WRITE refused (allowed=%d mode=%d)", g_gk_writes_allowed, sweet_rpmb_mode_kern());
+			if (!g_gk_writes_allowed || nami_rpmb_mode() != 2) {
+				QSAY("RPMB WRITE refused (allowed=%d mode=%d)", g_gk_writes_allowed, nami_rpmb_mode());
 				g_write_attempts++;
 				put_u32(b + 4, (uint32_t)-1); put_u32(b + 8, 0); put_u32(b + 0xc, 0x14);
 				return 0x14;
@@ -729,7 +725,7 @@ serve_rpmb(uint8_t *b, uint32_t sb_len)
 				for (uint32_t c = 0; !err && c < n / rwc; c++) {
 					uint32_t got = 0;
 					int32_t xe = 0;
-					err = sweet_rpmb_xfer_kern(2, rwc, rwc, b + off + c * rwc * 512,
+					err = nami_rpmb_xfer(2, rwc, rwc, b + off + c * rwc * 512,
 					    res_frame, &got, &xe, NULL, NULL);
 					if (!err && (xe || got != 1)) err = EIO;
 				}
@@ -754,7 +750,7 @@ serve_rpmb(uint8_t *b, uint32_t sb_len)
 				uint32_t k = left < per ? left : per;
 				uint32_t got = 0;
 				int32_t xe = 0;
-				err = sweet_rpmb_xfer_kern(1, k, 0, b + off + c * 512,
+				err = nami_rpmb_xfer(1, k, 0, b + off + c * 512,
 				    out + (size_t)got_tot * 512, &got, &xe, NULL, NULL);
 				if (!err && (xe || got != k)) err = EIO;
 				got_tot += k;
@@ -1140,7 +1136,7 @@ lsnr_up_locked(int want_gpfs)
 {
 	g_gpfs_want = want_gpfs;
 	g_fs_errno = 0;
-	if (sweet_rpmb_info_kern(&g_rpmb_size_half, &g_rpmb_rwc) != 0) {
+	if (nami_rpmb_info(&g_rpmb_size_half, &g_rpmb_rwc) != 0) {
 		g_rpmb_size_half = 0;
 		g_rpmb_rwc = 0;
 	}
@@ -1380,12 +1376,12 @@ gk_verify_locked(uint32_t km_id, uint64_t challenge, const char *pw, uint8_t hat
 	bzero(handle, hl);
 	kfree_data(handle, hl);
 
-	int prev_rpmb = sweet_rpmb_set_mode_kern(2);
+	int prev_rpmb = nami_rpmb_set_mode(2);
 	g_gk_writes_allowed = 1;
 	int rc = km_send_locked(km_id, req, req_len, 0xa000, rsp_off, 0xa000 - rsp_off, rsp, sizeof(rsp), QSEE_GK_UID);
 	g_gk_writes_allowed = 0;
 	if (prev_rpmb >= 0) {
-		(void)sweet_rpmb_set_mode_kern(prev_rpmb);
+		(void)nami_rpmb_set_mode(prev_rpmb);
 	}
 	bzero(req, 0x400);
 	kfree_data(req, 0x400);
@@ -1459,7 +1455,7 @@ sweet_qsee_gk_provision(void)
 		QSAY("gk provision: refused, %s is present or unreadable (%d)", QSEE_GK_HANDLE_PATH, err);
 		return err;
 	}
-	if (sweet_rpmb_mode_kern() < 1) {
+	if (nami_rpmb_mode() < 1) {
 		QSAY("gk provision: refused, kern.sweet_rpmb is off");
 		return ENXIO;
 	}
@@ -1502,12 +1498,12 @@ sweet_qsee_gk_provision(void)
 		err = ENXIO;
 		goto out;
 	}
-	int prev = sweet_rpmb_set_mode_kern(2);
+	int prev = nami_rpmb_set_mode(2);
 	g_gk_enrol_allowed = g_gk_writes_allowed = 1;
 	int rc = km_send_locked(km, req, req_len, 0xa000, rsp_off, 0xa000 - rsp_off, rsp, 0x400, QSEE_GK_UID);
 	g_gk_enrol_allowed = g_gk_writes_allowed = 0;
 	if (prev >= 0) {
-		(void)sweet_rpmb_set_mode_kern(prev);
+		(void)nami_rpmb_set_mode(prev);
 	}
 	int32_t kst = (int32_t)rd_u32(rsp);
 	uint32_t hoff = rd_u32(rsp + 4), hlen = rd_u32(rsp + 8);
@@ -1626,14 +1622,14 @@ qsee_ta_send(uint32_t appid, struct nami_ta_cmd *cmd)
 	int prev_rpmb = -1;
 	int auth_wr = ((cmd->flags & NAMI_TA_CMD_AUTH_WRITE) != 0u && km_cmd == 0x1002u && uid == QSEE_GK_UID);
 	if (auth_wr) {
-		prev_rpmb = sweet_rpmb_set_mode_kern(2);
+		prev_rpmb = nami_rpmb_set_mode(2);
 		g_gk_writes_allowed = 1;
 	}
 	int rc = km_send_locked(appid, (const uint8_t *)cmd->req, (uint32_t)cmd->req_len,
 	    sb_len, rsp_off, tz_rsp_len, (uint8_t *)cmd->resp, (uint32_t)cmd->resp_len, uid);
 	g_gk_writes_allowed = 0;
 	if (prev_rpmb >= 0) {
-		(void)sweet_rpmb_set_mode_kern(prev_rpmb);
+		(void)nami_rpmb_set_mode(prev_rpmb);
 	}
 	lsnr_down_locked();
 	int wa = g_write_attempts;

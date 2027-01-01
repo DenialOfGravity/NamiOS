@@ -51,7 +51,6 @@
 #include <vm/vm_kern_xnu.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "nami_qcom_soc.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* iokit/Kernel/arm/SweetVideoMMU.cpp */

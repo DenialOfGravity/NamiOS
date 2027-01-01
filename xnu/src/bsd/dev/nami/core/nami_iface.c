@@ -95,6 +95,7 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_profile_desc",
 	"nami_qsee_fs_ops",
 	"nami_reboot_ops",
+	"nami_rpmb_ops",
 	"nami_rtc_ops",
 	"nami_scm_ops",
 	"nami_sensor_ops",

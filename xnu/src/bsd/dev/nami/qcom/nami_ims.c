@@ -35,7 +35,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "nami_qcom_soc.h"
+#include "nami_qcom_ipc.h"
 #include "nami_ipa.h"
 #include "nami_kpi.h"
 

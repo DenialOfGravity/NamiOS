@@ -862,9 +862,10 @@ class TestSys70PlatformBrokers(unittest.TestCase):
             hits = uart_call_re.findall(clean)
             self.assertEqual(hits, [], f"{p.name} still makes direct QcomSoC UART calls: {hits}")
 
-        # QcomSoC kext.toml advertises the new core interfaces
+        # QcomSMMU and QcomSoC kext.toml advertise the new core interfaces (SYS-72 split SMMU out of QcomSoC)
+        qcom_smmu_toml = (REPO_ROOT / "kexts" / "soc" / "qcom" / "QcomSMMU" / "kext.toml").read_text(encoding="utf-8")
         qcom_soc_toml = (REPO_ROOT / "kexts" / "soc" / "qcom" / "QcomSoC" / "kext.toml").read_text(encoding="utf-8")
-        self.assertIn('"nami_iommu_ops"', qcom_soc_toml)
+        self.assertIn('"nami_iommu_ops"', qcom_smmu_toml)
         self.assertIn('"nami_uart_ops"', qcom_soc_toml)
 
         # core/nami_iface.c tracks all 6 new core interfaces

@@ -40,6 +40,7 @@ _nami_audio_register_voice_route
 _nami_bb_register
 _nami_bcl_tick
 _nami_blkdev_parse_gpt_header
+_nami_blkdev_recovery_level
 _nami_blkdev_register
 _nami_board_audio_cfg
 _nami_board_battery_profile
@@ -350,6 +351,11 @@ _nami_profile_list
 _nami_profile_register
 _nami_qsee_fs_register
 _nami_reboot_register
+_nami_rpmb_info
+_nami_rpmb_mode
+_nami_rpmb_register
+_nami_rpmb_set_mode
+_nami_rpmb_xfer
 _nami_rtc_register
 _nami_scm_register
 _nami_sensors_als_sync

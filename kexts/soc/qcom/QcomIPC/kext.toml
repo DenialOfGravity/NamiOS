@@ -1,0 +1,27 @@
+# QcomIPC — Qualcomm MPSS/ADSP IPC platform kext (GLINK/QRTR, IPCC, SMEM, MPSS PAS, EFS, SSR) (SYS-72).
+
+[kext]
+name = "QcomIPC"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+provides = [
+  "nami_bb_ops",
+]
+platform = true                   # modem, ADSP and WCN399x kexts call it directly, one way (SYS-62, SYS-72)
+platform_abi_version = 1          # matches NAMI_QCOM_IPC_ABI_VERSION in qcom/nami_qcom_ipc.h (SYS-72)
+extra_cflags = ["-DNAMI_QCOM_IPC_PROVIDER=1"]
+description = "Qualcomm remote-processor IPC platform (MPSS PAS bring-up, IPCC/GLINK/QRTR, SMEM, AOSS QMP, EFS services, SSR)"
+feature = "modem and DSP IPC transport"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_bb.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_mpss.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_efs.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_ssr.c",
+]

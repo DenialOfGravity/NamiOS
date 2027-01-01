@@ -48,8 +48,8 @@
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include <mach/mach_types.h>
-#include "nami_bb.h"
-#include "nami_ssr.h"
+#include "nami_qcom_ipc.h"
+#include "nami_blkdev.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -305,7 +305,7 @@ crash_watch(uint64_t t, uint64_t *next_reason)
 static bool
 interlock(const char **why)
 {
-	if (sweet_ufs_recover < 3) {
+	if (nami_blkdev_recovery_level() < 3) {
 		*why = "kern.sweet_ufs_recover is not 3";
 		return false;
 	}
@@ -721,7 +721,8 @@ sysctl_ssr_state SYSCTL_HANDLER_ARGS
 	lck_mtx_unlock(&ssr_lock);
 	int n = snprintf(s, sizeof(s), "mdm_crash %d notify %#x ufs_recover %d | modem up %d (ups %u downs %u) mk 0x%x (seen %d, "
 	    "changes %u) ssctl srv %d | adsp up %d (ups %u downs %u) | sent %u ok %u failed %u no answer %u refused %u | in: inds %u "
-	    "reqs %u other %u dropped %u | crash reads %u, last: %s", sweet_mdm_crash, sweet_ssr_notify, sweet_ufs_recover, st.up[0],
+	    "reqs %u other %u dropped %u | crash reads %u, last: %s", sweet_mdm_crash, sweet_ssr_notify,
+	    nami_blkdev_recovery_level(), st.up[0],
 	    st.ups[0], st.downs[0], st.mk, st.smp2p_seen, st.mk_changes, st.srv_mdm, st.up[1], st.ups[1], st.downs[1], st.sent, st.ok,
 	    st.failed, st.no_answer, st.refused, st.inds, st.reqs, st.other, dropped_snap, crash_reads_snap,
 	    reason_copy[0] ? reason_copy : "-");

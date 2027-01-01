@@ -1919,8 +1919,7 @@ sweet_cpufreq_init(void)
 	}
 	extern void sweet_stall_start(void);
 	sweet_stall_start();    /* 1311: stall detector, osfmk/arm64/sweet_stall.c (arms itself 15 s later) */
-	extern void sweet_thermal_start(void);
-	sweet_thermal_start();  /* 0960: TSENS sampling, bsd/dev/sweet_thermal.c */
+	/* SYS-72: QcomThermal self-starts via NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "thermal", ...). */
 }
 
 #include "nami_cpufreq.h"

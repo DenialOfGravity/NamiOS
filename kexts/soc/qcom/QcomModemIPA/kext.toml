@@ -1,9 +1,9 @@
 # QcomModemIPA — Qualcomm modem services: QMUX, IPA, IMS and GNSS drop-in kext (SYS-34). The modem processor's own
-# bring-up and QRTR link are QcomSoC's (SYS-62); this kext registers with it.
+# bring-up and QRTR link are QcomIPC's (SYS-62, SYS-72); this kext registers with it.
 
 [kext]
 name = "QcomModemIPA"
-version = "2.0.2"
+version = "2.0.3"
 kpi_abi_version = 2
 class = "build-bound"
 category = "soc/qcom"
@@ -11,7 +11,7 @@ status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-depends = ["QcomSoC"]
+depends = ["QcomIPC"]
 provides = ["nami_syssleep_ops", "nami_voice_modem_ops"]
 description = "Qualcomm modem services: QMUX (mobile data, SIM, calls), IPA, IMS and GNSS"
 feature = "mobile network and GPS"

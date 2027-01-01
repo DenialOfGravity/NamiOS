@@ -153,11 +153,15 @@ enum {
 	kSweetFBSetCanvasSize           = 53,   /* DSP-09 C: IOMobileFramebufferSetCanvasSize (2 scalars: w, h) */
 	kSweetFBGetMatrix               = 54,   /* 1116: the stored matrix with kern.sweet_cm & 1 */
 	kSweetFBSetMatrix               = 55,   /* 1116: DSPP PCC with kern.sweet_cm & 1 */
+	kSweetFBSetParameter            = 68,   /* DSP-23: IOMobileFramebufferSetParameter (scalar [param], struct [uint64_t...]) */
 	kSweetFBNotifications           = 72,
 	kSweetFBChangeFrameInfo         = 73,   /* DSP-08: scalars [3, key mask] (IOMobileFramebufferFrameInfo) */
 	kSweetFBSupportedFrameInfo      = 74,   /* DSP-08: scalar key index -> [key count, delivery mode], 64 B key name */
 	kSweetFBGetCurrentAbsoluteTime  = 77,   /* 0943 (sweetfbx & 1) */
 	kSweetFBGetBlock                = 79,   /* 0943 (sweetfbx & 1): block 0x40 = the current mode */
+};
+enum {
+	kSweetFBParamDisplayEdr         = 6,    /* DSP-23: 16.16 display EDR factor (1/headroom; 0 = off) */
 };
 
 /*
@@ -1827,21 +1831,21 @@ sweet_bl_level_for_nits(uint64_t nits_q16)
 }
 
 /*
- * ---- GPU-23: EDR on a display without a display-side EDR factor (kern.sweet_edr, default 1) ----
- * For HDR video CoreBrightness ramps the panel from its SDR level to near the maximum (35 -> 485 nits in a dim room,
- * DisplayBrightness Nits = NitsPhysical), and CoreAnimation's HDR pass ('CA Forward DM', a 'w30r' surface) renders
- * the video for that boost: its SDR white sits at SDR / boost. On an iPhone the display engine then dims everything
- * else by the same factor (IOMobileFramebuffer SwapSetDisplayEdr; here "brightness control is not enabled", so the
- * factor never arrives), and the panel boost only lifts the video. The DPU here has no per-layer linear dimming for
- * the DMA (UI) pipes, so the driver does the other half of the same arithmetic: while an EDR layer is on a VIG pipe
- * the panel is held at the SDR level and the VIG pipe's RGB matrix multiplies that layer by the boost it was drawn
- * for (in the gamma domain, ^(1/2.2); highlights above the panel's range clip, as on a display with no headroom).
- * The UI keeps its brightness, the video its levels. The SDR level is the plateau CoreBrightness ramped up from,
- * found in the last 30 s of requests (the ramp may finish while a paused HDR frame is still composited, before the
- * layer reaches a VIG pipe; the lowest request is not it, a wake fades in from 0-2 nits). The hold lasts while
- * the layer comes and goes (controls over the video send it back to composition) and ends once CoreBrightness has
- * ramped back near the SDR level, or 10 s after the layer was last seen. 0: the panel follows CoreBrightness as before
- * (UI blown out, video dark).
+ * ---- GPU-23 / DSP-23: EDR handling on a display without per-pipe SDR DMA dimming (nami.display.edr, default 1) ----
+ * On iOS 27.3 (24C69), QuartzCore assumes D421AP honors hardware display EDR scaling (CADeviceDisplaySupportsEDRFactor
+ * returns 1 unless OPT[55] CA_DISABLE_DISPLAY_EDR_SCALING is set). When OPT[55]=0, backboardd sends the linear SDR
+ * dimming factor (1 / headroom, 16.16 fixed point; 0 when idle) via IOMobileFramebufferSetParameter(param=6) (sel 68)
+ * in lockstep with CoreBrightness ramping AppleARMBacklight brightness-nits above DisplayBrightness.Nits.
+ * Because SM7250 DMA0 has no CSC/PCC block to dim UI independently of a detached VIG HDR plane:
+ *   - Preferred path (NamiMetal.bundle sets OPT[55] CA_DISABLE_DISPLAY_EDR_SCALING=1 in backboardd): QuartzCore dims
+ *     SDR UI/controls in linear light inside Metal and sends sel 68 factor=0, so the kernel lets the panel boost to
+ *     NitsPhysical for true HDR highlights with properly dimmed controls and zero 10 s jump.
+ *   - Kernel fallback (nami.display.edr=1, default): whenever backboardd sends sel 68 param=6 with 0 < factor < 1.0
+ *     (i.e. OPT[55]=0, GPU did not dim SDR), clamp AppleARMBacklight to the exact SDR target (req * factor >> 16,
+ *     bounded by DisplayBrightness.Nits) and give any detached w30r layer the inverse gamma-domain VIG gain; release
+ *     immediately when sel 68 returns to 0 or >= 1.0 (no 10 s hold, works for P010, w30r, and composited HDR).
+ *   - Legacy mode (nami.display.edr=2): GPU-23 w30r-only 10 s history hold.
+ *   - Off (nami.display.edr=0): panel follows CoreBrightness unconditionally.
  */
 extern "C" {
 uint32_t sweet_edr = 1;
@@ -1860,13 +1864,17 @@ static struct {
 	volatile uint64_t seenAbs;      /* the last flip with an EDR layer on a VIG pipe */
 	volatile uint64_t reqQ16;       /* CoreBrightness's latest brightness-nits */
 	volatile uint64_t sdrQ16;       /* the panel's level while held */
+	volatile uint64_t displayFactorQ16; /* DSP-23: latest IOMFB sel 68 param=6 (DisplayEdr) 16.16 factor */
+	volatile uint64_t dbSdrNitsQ16; /* DSP-23: latest DisplayBrightness.Nits (16.16) from CoreBrightness */
 	volatile bool     active;
 	volatile uint16_t gainQ9;       /* the EDR layer's gamma-domain gain, 512 = 1 */
 	struct { uint64_t abs, q16; } hist[128]; /* requests, one per 250 ms (or a lower one sooner): about 30 s */
 	uint32_t          hpos;
 	uint64_t          histAbs;
 	uint32_t          holds, releases;
-} sweet_edr_st = { 0, 0, 0, false, 512, {}, 0, 0, 0, 0 };
+	volatile uint32_t displayFactorCalls;
+	volatile uint32_t lastAppliedLevel;
+} sweet_edr_st = { 0, 0, 0, 0, 0, false, 512, {}, 0, 0, 0, 0, 0, 0xffffffffu };
 
 static uint16_t
 sweet_edr_gain_q9(uint64_t req, uint64_t sdr)
@@ -1879,7 +1887,7 @@ sweet_edr_gain_q9(uint64_t req, uint64_t sdr)
 	return sweet_edr_g22[i > 120u ? 120u : i];
 }
 
-/* The hold ends once the EDR layer has been gone 300 ms and the request is back near the SDR level, or after 3 s */
+/* Legacy mode (sweet_edr == 2): end the hold 300 ms after layer gone + request near SDR, or after 10 s */
 static void
 sweet_edr_maybe_release(uint64_t now)
 {
@@ -1888,10 +1896,10 @@ sweet_edr_maybe_release(uint64_t now)
 	}
 	uint64_t gone = 0;
 	absolutetime_to_nanoseconds(now - sweet_edr_st.seenAbs, &gone);
-	if (sweet_edr != 0 && gone < 300000000ULL) {
+	if (sweet_edr == 2u && gone < 300000000ULL) {
 		return;
 	}
-	if (sweet_edr != 0 && sweet_edr_st.reqQ16 > sweet_edr_st.sdrQ16 * 105u / 100u && gone < 10000000000ULL) {
+	if (sweet_edr == 2u && sweet_edr_st.reqQ16 > sweet_edr_st.sdrQ16 * 105u / 100u && gone < 10000000000ULL) {
 		return;
 	}
 	sweet_edr_st.active = false;
@@ -1901,12 +1909,13 @@ sweet_edr_maybe_release(uint64_t now)
 	    gone / 1000000ULL, sweet_edr_st.reqQ16 >> 16);
 	if (sweet_bl_service != NULL && sweet_bl_service->fFB != NULL) {
 		uint32_t level = sweet_bl_level_for_nits(sweet_edr_st.reqQ16);
+		sweet_edr_st.lastAppliedLevel = level;
 		sweet_bl_service->fFB->blSet(level);
 		sweet_bl_service->publish(level);
 	}
 }
 
-/* From the backlight's brightness-nits write: what the panel gets */
+/* From the backlight's brightness-nits write (or a sel 68 factor change): what the panel gets */
 static uint64_t
 sweet_edr_applied_nits(uint64_t reqQ16)
 {
@@ -1919,6 +1928,53 @@ sweet_edr_applied_nits(uint64_t reqQ16)
 		sweet_edr_st.hist[sweet_edr_st.hpos++ % 128u] = { now, reqQ16 };
 		sweet_edr_st.histAbs = now;
 	}
+	uint32_t mode = sweet_edr;
+	if (mode == 0u) {
+		if (sweet_edr_st.active) {
+			sweet_edr_st.active = false;
+			sweet_edr_st.gainQ9 = 512;
+			sweet_edr_st.releases++;
+			IOLog("SWEET EDR: disabled: panel follows CoreBrightness (%llu.%02llu nits)\n",
+			    reqQ16 >> 16, ((reqQ16 & 0xffffu) * 100u) >> 16);
+		}
+		return reqQ16;
+	}
+	if (mode == 1u) {
+		/* DSP-23: sel 68 param=6 (DisplayEdr) driven clamp; auto-yields when Metal OPT[55] dims SDR (factor=0) */
+		uint64_t f = __atomic_load_n(&sweet_edr_st.displayFactorQ16, __ATOMIC_ACQUIRE);
+		if (f > 0u && f < 0x10000ULL) {
+			uint64_t sdr = (reqQ16 * f) >> 16;
+			uint64_t dbSdr = __atomic_load_n(&sweet_edr_st.dbSdrNitsQ16, __ATOMIC_ACQUIRE);
+			if (dbSdr != 0u && sdr > dbSdr + 0x10000ULL) {
+				sdr = dbSdr;
+			}
+			if (sdr * 16u < reqQ16) {
+				sdr = reqQ16 / 16u;
+			}
+			bool was = sweet_edr_st.active;
+			sweet_edr_st.sdrQ16 = sdr;
+			sweet_edr_st.gainQ9 = sweet_edr_gain_q9(reqQ16, sdr);
+			sweet_edr_st.active = true;
+			if (!was) {
+				sweet_edr_st.holds++;
+				IOLog("SWEET EDR: sel68 clamp: factor %llu.%04llu, panel held at %llu.%02llu nits (req %llu.%02llu), layer gain %u/512\n",
+				    f >> 16, ((f & 0xffffu) * 10000u) >> 16,
+				    sdr >> 16, ((sdr & 0xffffu) * 100u) >> 16,
+				    reqQ16 >> 16, ((reqQ16 & 0xffffu) * 100u) >> 16,
+				    sweet_edr_st.gainQ9);
+			}
+			return sdr < reqQ16 ? sdr : reqQ16;
+		}
+		if (sweet_edr_st.active) {
+			sweet_edr_st.active = false;
+			sweet_edr_st.gainQ9 = 512;
+			sweet_edr_st.releases++;
+			IOLog("SWEET EDR: sel68 released (factor %llu.%04llu): panel follows CoreBrightness (%llu.%02llu nits)\n",
+			    f >> 16, ((f & 0xffffu) * 10000u) >> 16,
+			    reqQ16 >> 16, ((reqQ16 & 0xffffu) * 100u) >> 16);
+		}
+		return reqQ16;
+	}
 	sweet_edr_maybe_release(now);
 	if (!sweet_edr_st.active) {
 		return reqQ16;
@@ -1927,12 +1983,41 @@ sweet_edr_applied_nits(uint64_t reqQ16)
 	return reqQ16 < sweet_edr_st.sdrQ16 ? reqQ16 : sweet_edr_st.sdrQ16;
 }
 
-/* From a flip with an EDR layer on a VIG pipe (fLock held): start the hold */
+/* DSP-23: IOMobileFramebufferSetParameter(param=6 DisplayEdr, count=1, &factor_q16) */
+static void
+sweet_edr_set_display_factor(uint64_t factorQ16)
+{
+	uint64_t prev = __atomic_exchange_n(&sweet_edr_st.displayFactorQ16, factorQ16, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(&sweet_edr_st.displayFactorCalls, 1u, __ATOMIC_RELAXED);
+	static uint32_t logs;
+	if ((sweet_bl_trace & 2u) || (factorQ16 != prev && logs < 8u)) {
+		if (factorQ16 != prev) {
+			logs++;
+		}
+		IOLog("SWEET EDR: sel68 DisplayEdr factor %llu.%04llu (raw %#llx, calls %u)\n",
+		    factorQ16 >> 16, ((factorQ16 & 0xffffu) * 10000u) >> 16, factorQ16,
+		    __atomic_load_n(&sweet_edr_st.displayFactorCalls, __ATOMIC_RELAXED));
+	}
+	if (sweet_edr == 1u && factorQ16 != prev && sweet_bl_service != NULL && sweet_bl_service->fFB != NULL) {
+		uint64_t req = sweet_edr_st.reqQ16;
+		if (req != 0u) {
+			uint64_t nits_q16 = sweet_edr_applied_nits(req);
+			uint32_t level = sweet_bl_level_for_nits(nits_q16);
+			if (level != sweet_edr_st.lastAppliedLevel) {
+				sweet_edr_st.lastAppliedLevel = level;
+				sweet_bl_service->fFB->blSet(level);
+				sweet_bl_service->publish(level);
+			}
+		}
+	}
+}
+
+/* From a flip with an EDR layer on a VIG pipe (fLock held): start the legacy hold when sweet_edr == 2 */
 static void
 sweet_edr_seen(uint64_t now)
 {
 	sweet_edr_st.seenAbs = now;
-	if (sweet_edr == 0 || sweet_edr_st.active || sweet_edr_st.reqQ16 == 0) {
+	if (sweet_edr != 2u || sweet_edr_st.active || sweet_edr_st.reqQ16 == 0) {
 		return;
 	}
 	/*
@@ -1974,6 +2059,7 @@ sweet_edr_seen(uint64_t now)
 	    sdr >> 16, sweet_edr_st.reqQ16 >> 16, sweet_edr_st.gainQ9);
 	if (sweet_bl_service != NULL && sweet_bl_service->fFB != NULL) {
 		uint32_t level = sweet_bl_level_for_nits(sdr);
+		sweet_edr_st.lastAppliedLevel = level;
 		sweet_bl_service->fFB->blSet(level);
 		sweet_bl_service->publish(level);
 	}
@@ -1995,11 +2081,22 @@ AppleARMBacklight::setProperties(OSObject *properties)
 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
 	OSNumber *b = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
 	sweet_blt_props("AppleARMBacklight", properties);       /* 1099 */
+	if (d != NULL) {
+		/* DSP-23: capture CoreBrightness's explicit SDR Nits target from DisplayBrightness */
+		OSDictionary *db = OSDynamicCast(OSDictionary, d->getObject("DisplayBrightness"));
+		OSNumber *dn = db ? OSDynamicCast(OSNumber, db->getObject("Nits")) : NULL;
+		if (dn != NULL) {
+			uint64_t n = dn->unsigned64BitValue();
+			uint64_t q16 = (n <= 4096u) ? (n << 16) : n;
+			__atomic_store_n(&sweet_edr_st.dbSdrNitsQ16, q16, __ATOMIC_RELEASE);
+		}
+	}
 	if (b == NULL) {
 		OSNumber *bn = (d && nami_rt_param_get(NAMI_RT_BL_NITS)) ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
 		if (bn != NULL) {
-			uint64_t nits_q16 = sweet_edr_applied_nits(bn->unsigned64BitValue());     /* GPU-23: the EDR hold */
+			uint64_t nits_q16 = sweet_edr_applied_nits(bn->unsigned64BitValue());     /* GPU-23 / DSP-23 */
 			uint32_t level = sweet_bl_level_for_nits(nits_q16);
+			sweet_edr_st.lastAppliedLevel = level;
 			static uint32_t nlogs;
 			if (nlogs++ < 8 || (sweet_bl_trace & 1)) {
 				IOLog("SWEET BL: backlight brightness-nits %llu.%02llu -> level %u\n",
@@ -6033,6 +6130,17 @@ sweet_scan_prep_layer(AppleCLCD *fb, const uint8_t *rec, uint32_t l, NamiSurface
 	return true;
 }
 
+/*
+ * DSP-23: Apple IOMFB / DCP hardware layer Z-order (bottom to top).
+ * Verified from 24C69 QuartzCore (AppleDisplay::detachable_layer_impl +
+ * OGLDisplay::detached_layer_under_destination_p):
+ *   layer 0 = detached RGB/BGRA/SDR-w30r underlay (e.g. Photos grid)
+ *   layer 2 = detached YUV (NV12/P010) / EDR-w30r underlay (video / PiP)
+ *   layer 1 = main composited UI framebuffer (premultiplied alpha over 0 & 2)
+ *   layer 3 = post-blend overlay (above layer 1, if present)
+ */
+static const uint32_t sweet_layer_zorder[SWEET_FB_LAYERS] = { 0u, 2u, 1u, 3u };
+
 /* SwapEnd (without fLock): true if the frame went direct, false for the normal path. */
 static bool
 sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
@@ -6082,12 +6190,16 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 		uint32_t lid[SWEET_SCAN_MAX_LAYERS] = { 0, 0, 0 };
 		uint32_t sid[SWEET_SCAN_MAX_LAYERS] = { 0, 0, 0 };
 		NamiSurface *sv[SWEET_SCAN_MAX_LAYERS] = { NULL, NULL, NULL };
-		uint32_t rem = mask;
-		for (uint32_t i = 0; i < nbits; i++) {
-			lid[i] = (uint32_t)__builtin_ctz(rem);
-			rem &= ~(1u << lid[i]);
-			sid[i] = lid[i] < SWEET_FB_LAYERS ? get32(rec, 0x54 + 4 * lid[i]) : 0;
-			sv[i] = sid[i] != 0 ? (NamiSurface *)nami_surface_retain_by_id(sid[i]) : NULL;
+		uint32_t n = 0;
+		for (uint32_t z = 0; z < SWEET_FB_LAYERS && n < nbits; z++) {
+			uint32_t l = sweet_layer_zorder[z];
+			if (!(mask & (1u << l))) {
+				continue;
+			}
+			lid[n] = l;
+			sid[n] = get32(rec, 0x54 + 4 * l);
+			sv[n] = sid[n] != 0 ? (NamiSurface *)nami_surface_retain_by_id(sid[n]) : NULL;
+			n++;
 		}
 		const char *why = NULL;
 		bool all_ok = true;
@@ -9931,7 +10043,8 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 	uint32_t nl = 0, why = 0;
 	const char *what = NULL;
 	uint32_t lw = fLogicalW ? fLogicalW : SWEET_FB_LOGICAL_W, lh = fLogicalH ? fLogicalH : SWEET_FB_LOGICAL_H;
-	for (uint32_t l = 0; l < SWEET_FB_LAYERS && why == 0; l++) {
+	for (uint32_t z = 0; z < SWEET_FB_LAYERS && why == 0; z++) {
+		uint32_t l = sweet_layer_zorder[z];
 		if (!(mask & (1u << l))) {
 			continue;
 		}
@@ -10848,6 +10961,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			sweet_cm_st.bc = (uint32_t)args->scalarInput[0];
 		}
 		break;
+	case kSweetFBSetParameter:
+		if (args->scalarInputCount >= 1 && args->scalarInput[0] == kSweetFBParamDisplayEdr &&
+		    args->structureInputDescriptor == NULL && args->structureInput != NULL &&
+		    args->structureInputSize >= sizeof(uint64_t)) {
+			uint64_t factor_q16 = 0;
+			memcpy(&factor_q16, args->structureInput, sizeof(factor_q16));
+			sweet_edr_set_display_factor(factor_q16);
+		}
+		break;
 	default:
 		break;
 	}
@@ -11265,7 +11387,7 @@ SYSCTL_UINT(_nami_display, OID_AUTO, touch_trace, CTLFLAG_RW | CTLFLAG_LOCKED, &
     "SWEET TOUCH: touch -> HID -> GPU submit -> SwapEnd -> latch stage trace (1107, default 1)");
 
 SYSCTL_UINT(_nami_display, OID_AUTO, edr, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_edr, 0,
-    "GPU-23: 1 (default) while CoreAnimation's HDR layer is on a VIG pipe, hold the panel at the SDR level and give that layer the EDR boost as gain; 0 the panel follows CoreBrightness's EDR ramp");
+    "DSP-23/GPU-23: 1 (default) sel68 DisplayEdr SDR clamp (auto-yields to Metal OPT[55] true HDR); 2 legacy w30r 10s hold; 0 off");
 SYSCTL_UINT(_nami_display, OID_AUTO, fb_recdiff, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_recdiff, 0,
     "GPU-23: log the next N swaps' changed swap-record words (SWEET FBREC; EDR factor hunt), default 0");
 

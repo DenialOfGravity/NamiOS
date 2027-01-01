@@ -332,6 +332,12 @@ hm_env_prepare_process(const char *hm_dir, const char *progname, const char *use
 		memset(out_stats, 0, sizeof(*out_stats));
 	}
 
+	/* (DSP-23) Default backboardd to Metal linear-light SDR dimming during HDR (OPT[55] CA_DISABLE_DISPLAY_EDR_SCALING=1)
+	 * because SM7250 DMA0 lacks per-layer hardware EDR scaling; explicit CLI or env-file =0 overrides. */
+	if (bbd && getenv("CA_DISABLE_DISPLAY_EDR_SCALING") == NULL) {
+		setenv("CA_DISABLE_DISPLAY_EDR_SCALING", "1", 0);
+	}
+
 	/* (GPU-54 G1.3) When HM_LOW_MEM=1 is active, enforce zero idle BO pool retention, no RT cache, and no prewarm
 	 * (preserving any explicit CLI override locked before env-file loading). */
 	if (hm_env_low_mem_active()) {

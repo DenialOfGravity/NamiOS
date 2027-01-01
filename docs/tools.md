@@ -16,6 +16,7 @@ They read files you already have, so they work without `pa27` and without a phon
 | [`tools/agent/pace-k5.py`](../tools/agent/pace-k5.py) | xnu 1114 pacing ring (SWEET PACE: f lines from nami.display.pace\_dump=1) per fpsbench phase. |
 | [`tools/agent/nfc-oslog.sh`](../tools/agent/nfc-oslog.sh) | Parse an iOS unified log pulled from the phone and list the NFC (nfcd / com.apple.nfc) lines with timestamps. |
 | [`tools/agent/spindump-sym.py`](../tools/agent/spindump-sym.py) | Symbolicate an on-phone spindump report. |
+| [`tools/agent/kext_syms.py`](../tools/agent/kext_syms.py) | Resolve and dump loaded NamiOS drop-in .kext symbols from mkpayload.log and .kext Mach-O binaries. |
 | [`tools/agent/nami-trace.py`](../tools/agent/nami-trace.py) | Read a sweettrace file (phone/tools/sweettrace.c, kdebug: sched, IPC, interrupts and 0994's display/GPU/touch events) and show who wakes whom in the frame chain. |
 | [`tools/agent/nami-cpu.py`](../tools/agent/nami-cpu.py) | CPU-side view of a sweettrace: where each CPU's time goes (thread / idle / interrupts), which cores the UI threads run on, how long they wait runnable before getting a core, how often they're ... |
 | [`tools/agent/irq-pc.py`](../tools/agent/irq-pc.py) | CPU-01: where a thread spends its CPU, from the interrupted PC that every DBG\_MACH\_EXCP\_INTR start event carries (arg2 = pc, arg3 = 1 for user mode). |

@@ -15,6 +15,7 @@ import argparse, bisect, gzip, os, re, shutil, subprocess, sys, collections
 
 import os as _os, sys as _sys; _sys.path.insert(0, _os.path.dirname(_os.path.realpath(__file__)))
 from pf_env import get_pf
+import kext_syms
 PF = get_pf()
 
 
@@ -166,38 +167,37 @@ def booted_image():
     return phonelog.running_image() or ''
 
 
+def last_image_dir():
+    return kext_syms.find_booted_image_dir(PF)
+
+
 def last_kernel_dir():
     try:
-        lb = booted_image()
-        m = re.search(r'^kernel\s+(builds/xnu/[^/\s]+)', open(os.path.join(PF, lb, 'README.txt')).read(), re.M)
+        img = last_image_dir()
+        if not img:
+            return None
+        m = re.search(r'^kernel\s+(builds/xnu/[^/\s]+)', open(os.path.join(img, 'README.txt')).read(), re.M)
         return os.path.join(PF, m.group(1)) if m else None
     except OSError:
         return None
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('report')
-    ap.add_argument('-o', '--out')
-    ap.add_argument('--kernel', help='kernel build dir (default: the last-booted image\'s)')
-    ap.add_argument('--top', type=int, default=0)
-    ap.add_argument('--macho-dir', action='append', default=[],
-                    help='where to find images outside the shared cache by file name (default: latest builds/hmetal-mesa/)')
-    a = ap.parse_args()
-    text = open(a.report, errors='replace').read()
-    m = re.search(r'slide (0x[0-9a-f]+)', text)
-    slide = int(m.group(1), 16) if m else 0
-    kdir = a.kernel or last_kernel_dir()
-    ktab, kbase = kernel_table(kdir) if kdir else (None, 0)
-    dirs = a.macho_dir or default_macho_dirs(PF)
+def symbolicate_text(text, *, ktab=None, kext_table=None, slide=0, dirs=None):
+    """Rewrite unresolved spindump frames using dyld shared cache, local Mach-Os, kernel, and .kext symbols."""
+    dirs = dirs or []
 
     def sub(mm):
         img, off, addr = mm.group('img'), int(mm.group('off')), int(mm.group('addr'), 16)
         name = None
         if img == '__kernel__':
-            if ktab:
-                # spindump prints the kernel's own (unslid on these boots) address; OFF counts from __TEXT_EXEC
+            # spindump prints the kernel's own (unslid on these boots) address; check prelinked .kexts first
+            if kext_table:
+                name = kext_syms.resolve_addr(kext_table, addr, fmt='dec')
+            if name is None and ktab:
                 name = ktab.look(addr)
+        elif img.startswith('<') and addr >= 0xfffffe0000000000:
+            if kext_table:
+                name = kext_syms.resolve_addr(kext_table, addr, fmt='dec')
         elif not img.startswith('<'):
             t = image_table(img)
             if t:
@@ -210,7 +210,37 @@ def main():
             name = re.sub(r'^\(was a private external\)\s*', '', name)
         return f'{name} ({img} + {off})' if name else mm.group(0)
 
-    out = FRAME.sub(sub, text)
+    return FRAME.sub(sub, text)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('report')
+    ap.add_argument('-o', '--out')
+    ap.add_argument('--kernel', help='kernel build dir (default: the last-booted image\'s)')
+    ap.add_argument('--image-dir', help='boot image dir containing mkpayload.log for .kext symbolication')
+    ap.add_argument('--kexts', help='directory containing .kext Mach-O files (overrides README.txt / $NAMI_KEXTS_DIR)')
+    ap.add_argument('--top', type=int, default=0)
+    ap.add_argument('--macho-dir', action='append', default=[],
+                    help='where to find images outside the shared cache by file name (default: latest builds/hmetal-mesa/)')
+    a = ap.parse_args()
+    text = open(a.report, errors='replace').read()
+    m = re.search(r'slide (0x[0-9a-f]+)', text)
+    slide = int(m.group(1), 16) if m else 0
+    imgdir = a.image_dir or (last_image_dir() if not a.kernel else None)
+    if a.image_dir and not a.kernel:
+        try:
+            km = re.search(r'^kernel\s+(builds/xnu/[^/\s]+)', open(os.path.join(a.image_dir, 'README.txt')).read(), re.M)
+            kdir = os.path.join(PF, km.group(1)) if km else last_kernel_dir()
+        except OSError:
+            kdir = last_kernel_dir()
+    else:
+        kdir = a.kernel or last_kernel_dir()
+    ktab, _kbase = kernel_table(kdir) if kdir else (None, 0)
+    kext_tab = kext_syms.load_kext_symbols(image_dir=imgdir, kexts_dir=a.kexts) if imgdir else None
+    dirs = a.macho_dir or default_macho_dirs(PF)
+
+    out = symbolicate_text(text, ktab=ktab, kext_table=kext_tab, slide=slide, dirs=dirs)
     if a.out:
         open(a.out, 'w').write(out)
     if a.top:

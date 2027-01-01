@@ -1,21 +1,24 @@
 #!/bin/bash
-# wake-top.sh [--kernel BUILD_DIR] [--file SAVED] [--irq] [--reset] [--secs N]
+# wake-top.sh [--kernel BUILD_DIR] [--image-dir IMG_DIR] [--kexts KEXTS_DIR] [--file SAVED] [--irq] [--reset] [--secs N]
 # Symbolised nami.power.wake_top (xnu 1310 kernel_task wakeup profiler) from the phone.
 #   nami.power.wake_prof must be 1 (pa state set nami.power.wake_prof 1 --temp); --reset clears the counts first and,
 #   with --secs N, waits N s before reading (rates per second are shown from the header's "ms").
 #   --file reads a saved `sctl nami.power.wake_top` output instead of the phone (no pa call).
 #   --irq also prints nami.power.irq_top (INTID counts).
 # Addresses: raw (slid) kernel VAs; the header's "slide" (vm_kernel_slide) is subtracted, then looked up with llvm-nm in
-# BUILD_DIR/kernel.development.sweet.gz (the build folders keep the unstripped kernel; default: the last-booted image's
-# kernel from agent/last-boot.txt + its README.txt, as spindump-sym.py). Events are data addresses (a driver's wait
-# channel), cont/bt are code. Unresolved (kext / heap) addresses stay raw.
+# BUILD_DIR/kernel.development.nami.gz plus prelinked drop-in .kext symbols merged via tools/agent/kext_syms.py from
+# IMG_DIR/mkpayload.log (default: the active booted image from phonelog.py / agent/last-boot.txt + its README.txt).
+# Events are data addresses (a driver's wait channel), cont/bt are code. Unresolved heap addresses stay raw.
 set -uo pipefail
-. "$(dirname "$(readlink -f "$0")")/pf-env.sh"
+HERE=$(dirname "$(readlink -f "$0")")
+. "$HERE/pf-env.sh"
 pa() { "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" "$@"; }	# pa27 of this checkout
-KDIR= FILE= IRQ=0 RESET=0 SECS=0
+KDIR= IMGDIR= KEXTS_DIR= FILE= IRQ=0 RESET=0 SECS=0
 while [ $# -gt 0 ]; do
 	case $1 in
 	--kernel) KDIR=$2; shift;;
+	--image-dir) IMGDIR=$2; shift;;
+	--kexts) KEXTS_DIR=$2; shift;;
 	--file) FILE=$2; shift;;
 	--irq) IRQ=1;;
 	--reset) RESET=1;;
@@ -25,9 +28,13 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-if [ -z "$KDIR" ]; then
-	lb=$(cat "$PF/agent/last-boot.txt" 2>/dev/null)
-	KDIR=$(sed -n 's|^kernel[[:space:]]\+\(builds/xnu/[^/[:space:]]*\).*|\1|p' "$PF/$lb/README.txt" 2>/dev/null | head -1)
+if [ -z "$IMGDIR" ]; then
+	lb=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import phonelog; print(phonelog.running_image() or "")' "$HERE" 2>/dev/null || true)
+	[ -n "$lb" ] || lb=$(cat "$PF/agent/last-boot.txt" 2>/dev/null || true)
+	[ -n "$lb" ] && [ -d "$PF/$lb" ] && IMGDIR=$PF/$lb
+fi
+if [ -z "$KDIR" ] && [ -n "$IMGDIR" ]; then
+	KDIR=$(sed -n 's|^kernel[[:space:]]\+\(builds/xnu/[^/[:space:]]*\).*|\1|p' "$IMGDIR/README.txt" 2>/dev/null | head -1)
 	[ -n "$KDIR" ] && KDIR=$PF/$KDIR
 fi
 KGZ=""
@@ -54,13 +61,28 @@ if [ ! -s "$SYMS" ]; then
 	llvm-nm -n --defined-only "$TMP/kernel" 2>/dev/null | awk 'NF==3 && $2!~/[aA]/' > "$SYMS"
 	[ -s "$SYMS" ] || { echo "llvm-nm found no symbols in $KDIR's kernel"; exit 1; }
 fi
-python3 - "$SYMS" "$TMP/top.txt" "$TMP/irq.txt" "$KDIR" <<'PY'
+KEXT_SYMS=$TMP/kext.nm
+: > "$KEXT_SYMS"
+if [ -n "$IMGDIR" ] && [ -f "$IMGDIR/mkpayload.log" ]; then
+	if [ -n "$KEXTS_DIR" ]; then
+		python3 "$HERE/kext_syms.py" --image-dir "$IMGDIR" --kexts "$KEXTS_DIR" --include-data --dump-nm > "$KEXT_SYMS" 2>/dev/null || : > "$KEXT_SYMS"
+	else
+		python3 "$HERE/kext_syms.py" --image-dir "$IMGDIR" --include-data --dump-nm > "$KEXT_SYMS" 2>/dev/null || : > "$KEXT_SYMS"
+	fi
+fi
+python3 - "$SYMS" "$KEXT_SYMS" "$TMP/top.txt" "$TMP/irq.txt" "$KDIR" <<'PY'
 import bisect, os, re, sys
-syms, top, irq, kdir = sys.argv[1:5]
-A, N = [], []
-for l in open(syms):
-    a, t, n = l.split(None, 2)
-    A.append(int(a, 16)); N.append(n.strip())
+syms, kext_syms_path, top, irq, kdir = sys.argv[1:6]
+rows = []
+for path in (syms, kext_syms_path):
+    if path and os.path.isfile(path):
+        for l in open(path):
+            parts = l.split(None, 2)
+            if len(parts) == 3:
+                rows.append((int(parts[0], 16), parts[2].strip()))
+rows.sort(key=lambda r: r[0])
+A = [r[0] for r in rows]
+N = [r[1] for r in rows]
 txt = open(top).read()
 txt = re.sub(r'^nami\.power\.wake_top:\s*', '', txt)
 m = re.search(r'prof (\d+) ms (\d+) slide 0x([0-9a-f]+)', txt)

@@ -86,6 +86,19 @@ nami_kext_kernel_abi_table = {
 		.reserved    = 0ULL,
 	},
 };
+
+/*
+ * Return an opaque pointer to nami_kext_kernel_abi_table so Clang/LLVM cannot
+ * constant-fold the link-time `.hdr.count = 0` initializer over the post-link
+ * bytes stamped into __DATA_CONST,__nami_kabi by tools/nami_abi_hash.py.
+ */
+static __attribute__((noinline)) const struct nami_kernel_abi_table *
+nami_kext_kernel_abi_table_ptr(void)
+{
+	const struct nami_kernel_abi_table *tbl = &nami_kext_kernel_abi_table;
+	__asm__ volatile("" : "+r"(tbl) :: "memory");
+	return tbl;
+}
 static bool                    g_kext_region_valid;
 static uint64_t                g_kext_region_va;
 static uint64_t                g_kext_region_sz;
@@ -512,10 +525,10 @@ nami_kext_early_init(const void *boot_args_ptr)
 			    (bid != NULL && bid->kind == NAMI_BUILD_ID_KIND_ABI_HASH)
 			    ? nami_kext_find_abi_deps_in_ro(ro_base, ro_size)
 			    : NULL;
+			const struct nami_kernel_abi_table *kabi = nami_kext_kernel_abi_table_ptr();
 			const char *bid_err = NULL;
 			if (!nami_kext_verify_build_id(bid, kernel_uuid, has_kernel_uuid, deps,
-			    &nami_kext_kernel_abi_table.hdr, nami_kext_kernel_abi_table.entries,
-			    &bid_err)) {
+			    &kabi->hdr, kabi->entries, &bid_err)) {
 				st->reject_reason = bid_err ? bid_err : "bad-build-id";
 				g_kext_rejected++;
 				continue;

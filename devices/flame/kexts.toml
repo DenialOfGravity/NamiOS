@@ -3,6 +3,7 @@
 # STATUS: experimental / unverified on hardware.
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 # Selects shared Qualcomm Snapdragon A6xx IP kexts plus confirmed shared peripherals, omitting:
+#   - QcomCamera: SM7250-only (SYS-60 Option A); omitted until SM8150/flame camera is ported.
 #   - NamiPanelS6E3HC2: flame uses a 90 Hz 1080x2280 NT37280 OLED panel (uses bootloader splash /
 #     FDT simple-fb until a dedicated NamiPanelNT37280 kext is added).
 #   - NamiTouchSecTS: flame uses an STMicro FTM5 ("st,fts") touchscreen rather than Samsung SecTS.
@@ -40,7 +41,7 @@ kexts = [
   "QcomWCN399x",
   "QcomAudioADSP",
   "QcomModemIPA",
-  "QcomCameraVenus",
+  "QcomVenus",
 
   # Shared board peripheral IC kexts (1; panel, FTM5 touch, CS40L25A, CS35L36, NFC, FPC & RT5514 omitted)
   "NamiPMICQcom",
@@ -71,3 +72,8 @@ chip = "Cirrus CS35L36"
 category = "periph/nfc"
 feature = "NFC"
 chip = "ST21NFC / ST54H"
+
+[[missing]]
+category = "soc/camera"
+feature = "camera"
+chip = "Qualcomm Spectra Titan 175 (SM8150)"

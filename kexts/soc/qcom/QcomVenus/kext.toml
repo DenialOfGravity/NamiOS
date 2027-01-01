@@ -1,0 +1,23 @@
+# QcomVenus — Qualcomm Venus hardware video codec drop-in kext (SYS-60 Step 4 split).
+#
+# Option B: profile-driven via core/nami_profile domain "video.venus"
+# (`qcom/nami_venus_profile.h`) and shared Lucid/Fabia/Trion Alpha-PLL helper
+# (`qcom/nami_qcom_alpha_pll.h`). Declines cleanly when no runnable profile matches.
+
+[kext]
+name = "QcomVenus"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+provides = ["nami_video_ops"]
+description = "Qualcomm Venus hardware video codec (HFI v4 / PAS 9, profile-driven)"
+feature = "hardware video"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_venus.c",
+]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host unit tests for SYS-65: Snapdragon sibling GPU/GMU, SoC profile,
 FDT inline RSCC / carveout / LLCC resolution, multi-SoC tables, Metal kChips,
-and QcomCameraVenus safety guards.
+and QcomCamera / QcomVenus safety guards.
 """
 from __future__ import annotations
 
@@ -544,11 +544,11 @@ class TestSys65SiblingFixes(unittest.TestCase):
         for tok in ("sm7250_rails", "sm7150_rails", "sm8150_rails", "ufs_pwr_add_fdt_rail"):
             self.assertIn(tok, ufs_src)
 
-        # Verify QcomCameraVenus defensive SM7250 guards
+        # Verify QcomCamera / QcomVenus defensive guards
         cam_src = (QCOM / "nami_cam.c").read_text()
         self.assertIn("refgen_on declined on non-SM7250", cam_src)
         venus_src = (QCOM / "nami_venus.c").read_text()
-        self.assertIn("SMMU setup declined on non-SM7250", venus_src)
+        self.assertIn("SMMU setup declined: no runnable video.venus profile", venus_src)
         icp_src = (QCOM / "nami_icp.c").read_text()
         self.assertIn("SMMU setup declined on non-SM7250", icp_src)
 

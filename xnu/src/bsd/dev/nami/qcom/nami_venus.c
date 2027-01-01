@@ -42,7 +42,9 @@
 #include <arm/caches_internal.h>
 #include "nami_stall.h"
 #include "nami_venus_abi.h"
-#include "nami_qcom_chip.h"
+#include "nami_fdt.h"
+#include <pexpert/arm64/nami_board.h>
+#include "nami_venus_profile.h"
 #include "nami_video.h"
 
 /* External XNU / SWEET helpers */
@@ -99,26 +101,43 @@ SYSCTL_INT(_nami_cam, OID_AUTO, venus_work_mode, CTLFLAG_RW | CTLFLAG_LOCKED, &s
     "SYS-04: Venus decode work mode override (0=auto, 1=WORK_MODE_1, 2=WORK_MODE_2)");
 
 /* ---- Hardware addresses & constants (loaded from nami_soc_pa() in sv_map_mmio) ---- */
-#include <pexpert/arm64/nami_board.h>
 #include "nami_kpi.h"
 static uint64_t sv_pa_gcc, sv_pa_efuse, sv_pa_core, sv_pa_vcc;
 static uint64_t sv_pa_smmu, sv_pa_tbu, sv_pa_cmddb, sv_pa_fw;
 static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
 
+static const struct nami_venus_profile *sv_prof;
+static bool                             sv_prof_probed;
+static const char                      *sv_prof_decline_reason;
+
+static const struct nami_venus_profile *
+sv_venus_profile(void)
+{
+	if (!sv_prof_probed) {
+		const struct nami_venus_profile *p = nami_venus_profile_active(NULL);
+		const char *why = NULL;
+		if (nami_venus_profile_runtime_ready(p, &why)) {
+			sv_prof = p;
+			sv_prof_decline_reason = NULL;
+		} else {
+			sv_prof = NULL;
+			sv_prof_decline_reason = why ? why : "no-profile";
+		}
+		sv_prof_probed = true;
+	}
+	return sv_prof;
+}
+
 #define SV_GCC_PA         sv_pa_gcc
 #define SV_GCC_SZ         0x00180000ULL /* covers +0x0b004..+0x7d054 */
-#define SV_GCC_AHB        ((uint32_t)(SV_GCC_PA + 0x0000b004ULL))
-#define SV_GCC_XO         ((uint32_t)(SV_GCC_PA + 0x0000b038ULL))
-#define SV_GCC_AXI        ((uint32_t)(SV_GCC_PA + 0x0000b080ULL))
-#define SV_GCC_TBU_VOTE   ((uint32_t)(SV_GCC_PA + 0x0007d054ULL))
+#define SV_GCC_AHB        ((uint32_t)(SV_GCC_PA + sv_prof->gcc_ahb_off))
+#define SV_GCC_TBU_VOTE   ((uint32_t)(SV_GCC_PA + sv_prof->gcc_tbu_vote_off))
 #define SV_GCC_HW_CTL     (1u << 1)
 #define SV_TBU_COLLAPSE   (1u << 0)
 
 #define SV_EFUSE_PA       sv_pa_efuse
 #define SV_EFUSE_SZ       0x00004000ULL
-#define SV_EFUSE_VIDEO    ((uint32_t)(SV_EFUSE_PA + 0x0008ULL))
-#define SV_EFUSE_NO_MPIPE (1u << 21)
-#define SV_EFUSE_NO_FMAX  (1u << 27)
+#define SV_EFUSE_VIDEO    ((uint32_t)(SV_EFUSE_PA + sv_prof->efuse_video_off))
 
 #define SV_CORE_PA        sv_pa_core
 #define SV_CORE_SZ        0x000e4000ULL
@@ -154,33 +173,13 @@ static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
 #define SV_VCC_PA         sv_pa_vcc
 #define SV_VCC_SZ         0x00004000ULL
 #define SV_VCC_BASE       ((uint32_t)SV_VCC_PA)
-#define SV_VCC_END        (SV_VCC_BASE + 0xb94u)
-#define SV_PLL0           (SV_VCC_BASE + 0x42cu)
-#define SV_PLL_MODE       (SV_PLL0 + 0x00u)
-#define SV_PLL_L          (SV_PLL0 + 0x04u)
-#define SV_PLL_CAL_L      (SV_PLL0 + 0x08u)
-#define SV_PLL_USER       (SV_PLL0 + 0x0cu)
-#define SV_PLL_USER_U     (SV_PLL0 + 0x10u)
-#define SV_PLL_CONFIG     (SV_PLL0 + 0x18u)
-#define SV_PLL_CONFIG_U   (SV_PLL0 + 0x1cu)
-#define SV_PLL_CONFIG_U1  (SV_PLL0 + 0x20u)
-#define SV_PLL_TEST_U1    (SV_PLL0 + 0x2cu)
-#define SV_PLL_OPMODE     (SV_PLL0 + 0x38u)
-#define SV_PLL_FRAC       (SV_PLL0 + 0x40u)
-#define SV_OUTCTRL        (1u << 0)
-#define SV_RESET_N        (1u << 2)
-#define SV_VOTE_FSM_ENA   (1u << 20)
-#define SV_UPDATE_BYPASS  (1u << 23)
-#define SV_PCAL_DONE      (1u << 27)
-#define SV_LOCK_DET       (1u << 31)
-#define SV_PLL_RUN        1u
-#define SV_PLL_OUT_MASK   7u
-#define SV_IRIS_RCG       (SV_VCC_BASE + 0x7f0u)
+#define SV_VCC_END        (SV_VCC_BASE + sv_prof->vcc_end_off)
+#define SV_IRIS_RCG       (SV_VCC_BASE + sv_prof->iris_rcg_off)
 #define SV_IRIS_CFG       (SV_IRIS_RCG + 4u)
-#define SV_GDSC_MVSC      (SV_VCC_BASE + 0x814u)
-#define SV_GDSC_MVS0      (SV_VCC_BASE + 0x874u)
-#define SV_GDSC_MVS1      (SV_VCC_BASE + 0x8b4u)
-#define SV_VIDEO_CC_XO    (SV_VCC_BASE + 0x980u)
+#define SV_GDSC_MVSC      (SV_VCC_BASE + sv_prof->gdsc_mvsc_off)
+#define SV_GDSC_MVS0      (SV_VCC_BASE + sv_prof->gdsc_mvs0_off)
+#define SV_GDSC_MVS1      (SV_VCC_BASE + sv_prof->gdsc_mvs1_off)
+#define SV_VIDEO_CC_XO    (SV_VCC_BASE + sv_prof->vcc_xo_off)
 #define SV_SW_COLLAPSE    (1u << 0)
 #define SV_HW_CONTROL     (1u << 1)
 #define SV_PWR_ON         (1u << 31)
@@ -191,7 +190,6 @@ static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
 #define SV_SMMU_SZ        0x00100000ULL
 #define SV_TBU_PA         sv_pa_tbu
 #define SV_TBU_SZ         0x00004000ULL
-#define SV_TBU_STATUS     ((uint32_t)(SV_TBU_PA + 0x0220ULL))
 #define SV_CMDDB_PA       sv_pa_cmddb
 #define SV_CMDDB_SZ       0x00040000ULL
 
@@ -218,7 +216,7 @@ static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
 #define SV_QH_READ        0x30u
 #define SV_QH_WRITE       0x34u
 
-#define SV_PAS_VENUS      9u
+#define SV_PAS_VENUS      ((uint32_t)sv_prof->pas_id)
 #define SV_SCM_PIL(cmd)   (0x42000000ULL | (2ULL << 8) | (cmd))
 #define SV_SCM_MP_VVAR    0x42000c08ULL
 #define SV_SCM_HYP_ASSIGN 0x42000c16ULL
@@ -356,25 +354,9 @@ static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
 static const nami_stream_id_t sv_venus_stream_ids[] = {
 	NAMI_STREAM_VENUS0, NAMI_STREAM_VENUS1, NAMI_STREAM_VENUS2, NAMI_STREAM_VENUS3, NAMI_STREAM_VENUS4,
 };
-#define SV_NSID 5u
-static uint16_t sv_venus_sids[SV_NSID];
-static uint16_t sv_venus_masks[SV_NSID];
-
-struct sv_branch {
-	const char *name;
-	uint32_t    off;
-	int         voted;
-};
-static const struct sv_branch sv_branches[] = {
-	{ "mvsc_ctl_axi", 0x9ccu, 0 },
-	{ "mvs0_axi",     0x9ecu, 0 },
-	{ "mvs1_axi",     0xa0cu, 0 },
-	{ "mvsc_core",    0x850u, 0 },
-	{ "mvs0_core",    0x890u, 1 },
-	{ "mvs1_core",    0x8d0u, 1 },
-	{ "venus_ahb",    0xa6cu, 0 },
-};
-#define SV_NBR (sizeof(sv_branches) / sizeof(sv_branches[0]))
+#define SV_BOARD_NSIDS (sizeof(sv_venus_stream_ids) / sizeof(sv_venus_stream_ids[0]))
+static uint16_t sv_venus_sids[NAMI_VENUS_MAX_NS_SIDS];
+static uint16_t sv_venus_masks[NAMI_VENUS_MAX_NS_SIDS];
 
 /* ---- Client & session state ---- */
 #define SV_MAXCL     16
@@ -578,15 +560,14 @@ sv_map_mmio(void)
 	if (sv.mapped) {
 		return 0;
 	}
-	if (!nami_qcom_chip_is_sm7250()) {
+	const struct nami_venus_profile *prof = sv_venus_profile();
+	if (prof == NULL) {
 		return ENODEV;
 	}
 	if (!nami_soc_pa(NAMI_PA_GCC, &sv_pa_gcc) ||
-	    !nami_soc_pa(NAMI_PA_EFUSE, &sv_pa_efuse) ||
 	    !nami_soc_pa(NAMI_PA_VENUS_CORE, &sv_pa_core) ||
 	    !nami_soc_pa(NAMI_PA_VENUS_VCC, &sv_pa_vcc) ||
 	    !nami_soc_pa(NAMI_PA_APPS_SMMU, &sv_pa_smmu) ||
-	    !nami_soc_pa(NAMI_PA_VENUS_TBU, &sv_pa_tbu) ||
 	    !nami_soc_pa(NAMI_PA_CMD_DB, &sv_pa_cmddb) ||
 	    !nami_soc_pa(NAMI_PA_VENUS_FW_MEM, &sv_pa_fw) ||
 	    !nami_soc_pa(NAMI_PA_VENUS_QBLK, &sv_pa_qblk) ||
@@ -595,17 +576,24 @@ sv_map_mmio(void)
 		SV_SAY("missing venus board address, skipping\n");
 		return ENODEV;
 	}
+	bool want_efuse = prof->efuse_required || prof->efuse_low_fmax_mask != 0u;
+	if (want_efuse && !nami_soc_pa(NAMI_PA_EFUSE, &sv_pa_efuse)) {
+		SV_SAY("missing venus efuse board address, skipping\n");
+		return ENODEV;
+	}
+	bool have_tbu = nami_soc_pa(NAMI_PA_VENUS_TBU, &sv_pa_tbu);
+
 	sv.gcc   = nami_kpi_io_map(SV_GCC_PA,   SV_GCC_SZ,   NAMI_IO_MAP_DEVICE);
-	sv.efuse = nami_kpi_io_map(SV_EFUSE_PA, SV_EFUSE_SZ, NAMI_IO_MAP_DEVICE);
+	sv.efuse = want_efuse ? nami_kpi_io_map(SV_EFUSE_PA, SV_EFUSE_SZ, NAMI_IO_MAP_DEVICE) : 0;
 	sv.core  = nami_kpi_io_map(SV_CORE_PA,  SV_CORE_SZ,  NAMI_IO_MAP_DEVICE);
 	sv.vcc   = nami_kpi_io_map(SV_VCC_PA,   SV_VCC_SZ,   NAMI_IO_MAP_DEVICE);
 	sv.smmu  = nami_kpi_io_map(SV_SMMU_PA,  SV_SMMU_SZ,  NAMI_IO_MAP_DEVICE);
-	sv.tbu   = nami_kpi_io_map(SV_TBU_PA,   SV_TBU_SZ,   NAMI_IO_MAP_DEVICE);
+	sv.tbu   = have_tbu ? nami_kpi_io_map(SV_TBU_PA, SV_TBU_SZ, NAMI_IO_MAP_DEVICE) : 0;
 	sv.cmddb = nami_kpi_io_map(SV_CMDDB_PA, SV_CMDDB_SZ, NAMI_IO_MAP_DEVICE);
 	sv.fw    = nami_kpi_io_map(SV_FW_PA,    SV_FW_SZ,    NAMI_IO_MAP_DEVICE);
 	sv.qblk  = nami_kpi_io_map(SV_QBLK_PA,  SV_QBLK_SZ,  NAMI_IO_MAP_DEVICE);
-	if (!sv.gcc || !sv.efuse || !sv.core || !sv.vcc || !sv.smmu || !sv.tbu ||
-	    !sv.cmddb || !sv.fw || !sv.qblk) {
+	if (!sv.gcc || (want_efuse && !sv.efuse) || !sv.core || !sv.vcc || !sv.smmu ||
+	    (have_tbu && !sv.tbu) || !sv.cmddb || !sv.fw || !sv.qblk) {
 		SV_SAY("MMIO mapping failed\n");
 		return ENOMEM;
 	}
@@ -624,7 +612,7 @@ sv_ptr32(uint64_t pa)
 {
 	if (pa >= SV_GCC_PA && pa + 4 <= SV_GCC_PA + SV_GCC_SZ)
 		return (volatile uint32_t *)(sv.gcc + (pa - SV_GCC_PA));
-	if (pa >= SV_EFUSE_PA && pa + 4 <= SV_EFUSE_PA + SV_EFUSE_SZ)
+	if (sv.efuse && pa >= SV_EFUSE_PA && pa + 4 <= SV_EFUSE_PA + SV_EFUSE_SZ)
 		return (volatile uint32_t *)(sv.efuse + (pa - SV_EFUSE_PA));
 	if (pa >= SV_CORE_PA && pa + 4 <= SV_CORE_PA + SV_CORE_SZ)
 		return (volatile uint32_t *)(sv.core + (pa - SV_CORE_PA));
@@ -632,7 +620,7 @@ sv_ptr32(uint64_t pa)
 		return (volatile uint32_t *)(sv.vcc + (pa - SV_VCC_PA));
 	if (pa >= SV_SMMU_PA && pa + 4 <= SV_SMMU_PA + SV_SMMU_SZ)
 		return (volatile uint32_t *)(sv.smmu + (pa - SV_SMMU_PA));
-	if (pa >= SV_TBU_PA && pa + 4 <= SV_TBU_PA + SV_TBU_SZ)
+	if (sv.tbu && pa >= SV_TBU_PA && pa + 4 <= SV_TBU_PA + SV_TBU_SZ)
 		return (volatile uint32_t *)(sv.tbu + (pa - SV_TBU_PA));
 	if (pa >= SV_CMDDB_PA && pa + 4 <= SV_CMDDB_PA + SV_CMDDB_SZ)
 		return (volatile uint32_t *)(sv.cmddb + (pa - SV_CMDDB_PA));
@@ -735,14 +723,19 @@ sv_vrd(uint32_t pa)
 static bool
 sv_core_ok(void)
 {
-	if (!sv_ahb_on() || (sv_rd32(SV_GCC_AXI) & SV_CLK_OFF)) {
+	if (sv_prof == NULL || !sv_ahb_on()) {
 		return false;
+	}
+	for (uint32_t i = 0; i < sv_prof->gcc_axi_count; i++) {
+		if (sv_rd32((uint32_t)(SV_GCC_PA + sv_prof->gcc_axi_offs[i])) & SV_CLK_OFF) {
+			return false;
+		}
 	}
 	if (!(sv_rd32(SV_GDSC_MVSC) & SV_PWR_ON) || !(sv_rd32(SV_GDSC_MVS0) & SV_PWR_ON)) {
 		return false;
 	}
-	for (unsigned i = 0; i < SV_NBR; i++) {
-		if (sv_rd32(SV_VCC_BASE + sv_branches[i].off) & SV_CLK_OFF) {
+	for (uint32_t i = 0; i < sv_prof->branch_count; i++) {
+		if (sv_rd32(SV_VCC_BASE + sv_prof->branches[i].off) & SV_CLK_OFF) {
 			return false;
 		}
 	}
@@ -759,8 +752,10 @@ sv_core_gate(uint32_t pa, const char *what)
 		if (sv_core_ok()) {
 			return 0;
 		}
-		SV_SAY("core clock check failed (%u/3, %s 0x%x): ahb=0x%x axi=0x%x mvsc=0x%x mvs0=0x%x\n",
-		    i, what, pa, sv_rd32(SV_GCC_AHB), sv_rd32(SV_GCC_AXI),
+		uint32_t axi0 = (sv_prof && sv_prof->gcc_axi_count > 0) ?
+		    sv_rd32((uint32_t)(SV_GCC_PA + sv_prof->gcc_axi_offs[0])) : 0u;
+		SV_SAY("core clock check failed (%u/3, %s 0x%x): ahb=0x%x axi0=0x%x mvsc=0x%x mvs0=0x%x\n",
+		    i, what, pa, sv_rd32(SV_GCC_AHB), axi0,
 		    sv_ahb_on() ? sv_rd32(SV_GDSC_MVSC) : 0,
 		    sv_ahb_on() ? sv_rd32(SV_GDSC_MVS0) : 0);
 		if (i < 3) {
@@ -870,9 +865,10 @@ sv_cmddb_aux(const char *id, uint32_t *addr_out, uint64_t *aux_pa_out, uint32_t 
 static int
 sv_rails_raise_cx(uint32_t corner)
 {
+	const char *rail = (sv_prof && sv_prof->rpmh_rail) ? sv_prof->rpmh_rail : "cx.lvl";
 	uint32_t addr = 0, aux_len = 0;
 	uint64_t aux_pa = 0;
-	if (sv_cmddb_aux("cx.lvl", &addr, &aux_pa, &aux_len) != 0 || aux_len < 2) {
+	if (sv_cmddb_aux(rail, &addr, &aux_pa, &aux_len) != 0 || aux_len < 2) {
 		return 0;
 	}
 	uint16_t vl[32];
@@ -926,9 +922,9 @@ sv_rails_raise_cx(uint32_t corner)
 		return 0;
 	}
 	uint32_t off = 0;
-	int err = sweet_rpmh_write("cx.lvl", 1, &off, &want);
+	int err = sweet_rpmh_write(rail, 1, &off, &want);
 	if (err) {
-		SV_SAY("cx.lvl vote %u failed (%d)\n", want, err);
+		SV_SAY("%s vote %u failed (%d)\n", rail, want, err);
 		return -err;
 	}
 	sv.cx_voted = true;
@@ -936,7 +932,7 @@ sv_rails_raise_cx(uint32_t corner)
 	sv.cx_addr = addr;
 	sv.cx_prev = prev;
 	sv.cx_val = want;
-	SV_SAY("cx.lvl raised to %u (prev %s%u)\n", want, known ? "" : "unknown/", prev);
+	SV_SAY("%s raised to %u (prev %s%u)\n", rail, want, known ? "" : "unknown/", prev);
 	return 0;
 }
 
@@ -950,10 +946,11 @@ sv_rails_restore_cx(void)
 	if (!sv.cx_known || sv.cx_prev == 0) {
 		return;
 	}
+	const char *rail = (sv_prof && sv_prof->rpmh_rail) ? sv_prof->rpmh_rail : "cx.lvl";
 	uint32_t cur = 0;
 	if (sweet_rpmh_last_vote(sv.cx_addr, &cur) == 0 && cur == sv.cx_val) {
 		uint32_t off = 0;
-		(void)sweet_rpmh_write("cx.lvl", 1, &off, &sv.cx_prev);
+		(void)sweet_rpmh_write(rail, 1, &off, &sv.cx_prev);
 	}
 }
 
@@ -1033,32 +1030,34 @@ sv_bcm_send(const char *res, uint32_t val)
 static int
 sv_bus_vote_kbps(uint64_t kbps)
 {
+	if (sv_prof == NULL || sv_prof->bcms == NULL || sv_prof->bcm_count == 0u) {
+		return -ENOTSUP;
+	}
 	int rc = 0;
 	if (sv_bus_on && sweet_rpmh_agg_get() != 0) {
-		static const struct { const char *res; unsigned bw, ports, kind; } full[] = {
-			{ "MM3", 32, 1, 0 }, { "MM2", 32, 1, 0 }, { "SH0", 16, 2, 0 },
-			{ "MC0",  4, 2, 0 }, { "ACV",  0, 0, 1 }, { "CN0",  4, 1, 2 },
-		};
-		unsigned nf = (unsigned)(sizeof(full) / sizeof(full[0]));
-		for (unsigned k = 0; k < nf; k++) {
-			unsigned i = kbps ? k : (nf - 1u - k);
+		uint32_t nf = sv_prof->bcm_count;
+		for (uint32_t k = 0; k < nf; k++) {
+			uint32_t i = kbps ? k : (nf - 1u - k);
+			const struct nami_venus_bcm *b = &sv_prof->bcms[i];
 			uint32_t v;
-			if (full[i].kind == 1) {
+			if (b->kind == NAMI_VENUS_BCM_ACV) {
 				v = kbps ? ((1u << 30) | (1u << 29) | 0x8u) : SV_BCM_OFF;
 			} else {
-				uint64_t r = (full[i].kind == 2) ? (kbps ? 1000ULL : 0ULL) : kbps;
-				v = sv_bcm_cmd(full[i].res, r, full[i].bw, full[i].ports, true);
+				uint64_t r = (b->kind == NAMI_VENUS_BCM_FIXED) ? (kbps ? 1000ULL : 0ULL) : kbps;
+				v = sv_bcm_cmd(b->res, r, b->bw, b->ports, true);
 			}
-			rc |= sv_bcm_send(full[i].res, v);
+			rc |= sv_bcm_send(b->res, v);
 		}
 		return rc;
 	}
-	if (kbps) {
-		rc |= sv_bcm_send("MM3", SV_BCM_ON);
-		rc |= sv_bcm_send("MM2", SV_BCM_ON);
-	} else {
-		rc |= sv_bcm_send("MM2", SV_BCM_OFF);
-		rc |= sv_bcm_send("MM3", SV_BCM_OFF);
+	if (sv_prof->bcm_fallback_a != NULL && sv_prof->bcm_fallback_b != NULL) {
+		if (kbps) {
+			rc |= sv_bcm_send(sv_prof->bcm_fallback_a, SV_BCM_ON);
+			rc |= sv_bcm_send(sv_prof->bcm_fallback_b, SV_BCM_ON);
+		} else {
+			rc |= sv_bcm_send(sv_prof->bcm_fallback_b, SV_BCM_OFF);
+			rc |= sv_bcm_send(sv_prof->bcm_fallback_a, SV_BCM_OFF);
+		}
 	}
 	return rc;
 }
@@ -1117,22 +1116,33 @@ sv_smmu_release_one(const struct sv_smmu_saved *m)
 static int
 sv_smmu_window_setup(void)
 {
-	if (!nami_qcom_chip_is_sm7250()) {
-		SV_SAY("SMMU setup declined on non-SM7250 (soc '%s')\n", nami_board_soc());
+	const struct nami_venus_profile *prof = sv_venus_profile();
+	if (prof == NULL) {
+		SV_SAY("SMMU setup declined: no runnable video.venus profile (soc '%s', %s)\n",
+		    nami_board_soc(), sv_prof_decline_reason ? sv_prof_decline_reason : "no-profile");
+		return -ENOTSUP;
+	}
+	uint32_t nsid = prof->smmu_ns_sid_count;
+	if (nsid == 0u || nsid > NAMI_VENUS_MAX_NS_SIDS) {
+		SV_SAY("SMMU setup declined: invalid profile SID count %u\n", nsid);
 		return -ENOTSUP;
 	}
 	uint64_t s = SV_SMMU_PA;
 	uint64_t used[4] = { 0 };
-	int cb = -1, slot[SV_NSID];
+	int cb = -1, slot[NAMI_VENUS_MAX_NS_SIDS];
 
-	for (unsigned k = 0; k < SV_NSID; k++) {
+	for (uint32_t k = 0; k < nsid; k++) {
 		uint32_t sid = 0, mask = 0;
-		if (!nami_soc_stream(sv_venus_stream_ids[k], &sid, &mask)) {
-			SV_SAY("missing venus%u board stream ID, skipping DMA\n", k);
+		if (k < SV_BOARD_NSIDS && nami_soc_stream(sv_venus_stream_ids[k], &sid, &mask)) {
+			sv_venus_sids[k] = (uint16_t)(sid & 0x7fffu);
+			sv_venus_masks[k] = (uint16_t)(mask & 0x7fffu);
+		} else if (prof->smmu_ns_sids[k].sid != 0u) {
+			sv_venus_sids[k] = (uint16_t)(prof->smmu_ns_sids[k].sid & 0x7fffu);
+			sv_venus_masks[k] = (uint16_t)(prof->smmu_ns_sids[k].mask & 0x7fffu);
+		} else {
+			SV_SAY("missing venus%u stream ID, skipping DMA\n", k);
 			return -ENODEV;
 		}
-		sv_venus_sids[k] = (uint16_t)(sid & 0x7fffu);
-		sv_venus_masks[k] = (uint16_t)(mask & 0x7fffu);
 	}
 
 	for (uint32_t i = 0; i < sv.smmu_nsmr && i < 128; i++) {
@@ -1141,7 +1151,7 @@ sv_smmu_window_setup(void)
 		if ((smr >> 31) && ((s2cr >> 16) & 3u) == 0) {
 			used[(s2cr & 0xffu) / 64] |= 1ULL << ((s2cr & 0xffu) % 64);
 		}
-		for (unsigned k = 0; k < SV_NSID && (smr >> 31); k++) {
+		for (uint32_t k = 0; k < nsid && (smr >> 31); k++) {
 			if (sv_sid_match(smr, sv_venus_sids[k], sv_venus_masks[k])) {
 				SV_SAY("SMR%u (0x%08x) already matches Venus SID 0x%x\n", i, smr, sv_venus_sids[k]);
 				return -EBUSY;
@@ -1157,11 +1167,11 @@ sv_smmu_window_setup(void)
 			break;
 		}
 	}
-	for (unsigned k = 0; k < SV_NSID; k++) {
+	for (uint32_t k = 0; k < nsid; k++) {
 		slot[k] = -1;
 		for (uint32_t i = 0; i < sv.smmu_nsmr && i < 128 && slot[k] < 0; i++) {
 			bool taken = false;
-			for (unsigned j = 0; j < k; j++) {
+			for (uint32_t j = 0; j < k; j++) {
 				if (slot[j] == (int)i) taken = true;
 			}
 			if (!(sv_rd32(s + 0x800 + 4ULL * i) >> 31) && !taken) {
@@ -1179,7 +1189,7 @@ sv_smmu_window_setup(void)
 	}
 	uint64_t gr1 = s + sv.smmu_psize;
 	uint64_t cbp = sv_smmu_cbp(cb);
-	for (unsigned k = 0; k < SV_NSID; k++) {
+	for (uint32_t k = 0; k < nsid; k++) {
 		sv.smrs[k] = (struct sv_smmu_saved){
 			.slot  = slot[k],
 			.cb    = cb,
@@ -1226,7 +1236,7 @@ sv_smmu_window_setup(void)
 		sv_sleep_ms(1);
 	}
 	sv_wr32(cbp, SV_R_SCTLR);
-	for (unsigned k = 0; k < SV_NSID; k++) {
+	for (uint32_t k = 0; k < nsid; k++) {
 		sv_wr32(s + 0xc00 + 4ULL * slot[k], (uint32_t)cb);
 		sv_wr32(s + 0x800 + 4ULL * slot[k], 0x80000000u | ((uint32_t)sv_venus_masks[k] << 16) | sv_venus_sids[k]);
 	}
@@ -1235,9 +1245,9 @@ sv_smmu_window_setup(void)
 	while ((sv_rd32(s + 0x74) & 1u) && sv_now_ms() - t0 < 1000) {
 		sv_sleep_ms(1);
 	}
-	sv.nsmr = (int)SV_NSID;
+	sv.nsmr = (int)nsid;
 	sv.win_cb = cb;
-	SV_SAY("SMMU window bank CB%d ready (%u SIDs, L1 0x%llx)\n", cb, SV_NSID, l1_pa);
+	SV_SAY("SMMU window bank CB%d ready (%u SIDs, L1 0x%llx)\n", cb, nsid, l1_pa);
 	return 0;
 }
 
@@ -1380,9 +1390,14 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	uint64_t used[4] = { 0 };
 	uint32_t np_sid = 0, np_mask = 0;
 	if (!nami_soc_stream(NAMI_STREAM_VENUS_NP, &np_sid, &np_mask)) {
-		SV_SAY("missing venus_np board stream ID, skipping non-pixel bank\n");
-		sv_np_unassign();
-		return 0;
+		if (sv_prof != NULL && sv_prof->smmu_np_sid.sid != 0u) {
+			np_sid = sv_prof->smmu_np_sid.sid;
+			np_mask = sv_prof->smmu_np_sid.mask;
+		} else {
+			SV_SAY("missing venus_np board stream ID, skipping non-pixel bank\n");
+			sv_np_unassign();
+			return 0;
+		}
 	}
 	np_sid &= 0x7fffu;
 	np_mask &= 0x7fffu;
@@ -1456,7 +1471,38 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	return iova;
 }
 
-/* ---- Power on / power off (Lucid PLL0, RCG, GDSCs, branches, GCC) ---- */
+/* ---- Power on / power off (profile-driven Lucid/Fabia/Trion PLL0, RCG, GDSCs, branches, GCC) ---- */
+static uint32_t
+sv_pll_io_rd(__unused void *ctx, uint32_t cc_off)
+{
+	return sv_vrd(SV_VCC_BASE + cc_off);
+}
+
+static int
+sv_pll_io_wr(__unused void *ctx, uint32_t cc_off, uint32_t val, const char *why)
+{
+	return sv_wr(SV_VCC_BASE + cc_off, val, why);
+}
+
+static int
+sv_pll_io_upd(__unused void *ctx, uint32_t cc_off, uint32_t mask, uint32_t val, const char *why)
+{
+	return sv_upd(SV_VCC_BASE + cc_off, mask, val, why);
+}
+
+static int
+sv_pll_io_poll(__unused void *ctx, uint32_t cc_off, uint32_t mask, uint32_t want, uint32_t ms)
+{
+	return sv_poll_reg(SV_VCC_BASE + cc_off, mask, want, ms);
+}
+
+static const struct nami_qcom_alpha_pll_io sv_pll_io = {
+	.rd   = sv_pll_io_rd,
+	.wr   = sv_pll_io_wr,
+	.upd  = sv_pll_io_upd,
+	.poll = sv_pll_io_poll,
+};
+
 static int
 sv_branch_on(uint32_t pa, const char *name)
 {
@@ -1509,64 +1555,28 @@ sv_gdsc_off(uint32_t pa, const char *name)
 }
 
 static int
-sv_pll_on(uint32_t l, uint32_t alpha)
+sv_pll_on(uint32_t l_override)
 {
-	uint32_t m = sv_vrd(SV_PLL_MODE), op = sv_vrd(SV_PLL_OPMODE);
-	if (m & SV_VOTE_FSM_ENA) {
-		SV_SAY("STOP: pll0 in FSM vote mode (0x%08x)\n", m);
-		return -EIO;
+	if (sv_prof == NULL) {
+		return -ENOTSUP;
 	}
-	if ((op & SV_PLL_RUN) && (m & SV_OUTCTRL)) {
-		if ((sv_vrd(SV_PLL_L) & 0xffffu) == l && (!alpha || (sv_vrd(SV_PLL_FRAC) & 0xffffu) == alpha)) {
-			return 0;
-		}
-		SV_SAY("STOP: pll0 already running at L 0x%x (want 0x%x)\n", sv_vrd(SV_PLL_L), l);
-		return -EIO;
+	int rc = nami_qcom_alpha_pll_enable(&sv_prof->pll0, &sv_pll_io, NULL,
+	    l_override, 0u, false, 100u);
+	if (rc != 0) {
+		SV_SAY("STOP: pll0 (%s) enable failed (%d, MODE 0x%08x)\n",
+		    nami_qcom_alpha_pll_type_name(sv_prof->pll0.type), rc,
+		    sv_vrd(SV_VCC_BASE + sv_prof->pll0.offset));
 	}
-	if ((m & ~(SV_RESET_N | SV_UPDATE_BYPASS | SV_LOCK_DET | SV_PCAL_DONE)) || (op & SV_PLL_RUN)) {
-		SV_SAY("STOP: pll0 MODE 0x%08x not reset/standby\n", m);
-		return -EIO;
-	}
-	if (sv_wr(SV_PLL_L, l, "pll0 L") != 0) return -EIO;
-	if (alpha || (sv_vrd(SV_PLL_FRAC) & 0xffffu)) {
-		if (sv_wr(SV_PLL_FRAC, alpha, "pll0 ALPHA") != 0) return -EIO;
-	}
-	if (sv_wr(SV_PLL_CAL_L, 0x44u, "pll0 CAL_L") != 0 ||
-	    sv_wr(SV_PLL_CONFIG, 0x20485699u, "pll0 CFG") != 0 ||
-	    sv_wr(SV_PLL_CONFIG_U, 0x00002261u, "pll0 CFG_U") != 0 ||
-	    sv_wr(SV_PLL_CONFIG_U1, 0x329a699cu, "pll0 CFG_U1") != 0 ||
-	    sv_wr(SV_PLL_USER, 0x00000001u, "pll0 USER") != 0 ||
-	    sv_wr(SV_PLL_USER_U, 0x00000805u, "pll0 USER_U") != 0 ||
-	    sv_wr(SV_PLL_TEST_U1, 0x01800000u, "pll0 TEST_U1") != 0 ||
-	    sv_upd(SV_PLL_MODE, SV_UPDATE_BYPASS, SV_UPDATE_BYPASS, "pll0 UPDATE_BYPASS") != 0 ||
-	    sv_upd(SV_PLL_MODE, SV_OUTCTRL, 0, "pll0 OUTCTRL off") != 0 ||
-	    sv_wr(SV_PLL_OPMODE, 0, "pll0 STANDBY") != 0 ||
-	    sv_upd(SV_PLL_MODE, SV_RESET_N, SV_RESET_N, "pll0 RESET_N") != 0 ||
-	    sv_wr(SV_PLL_OPMODE, SV_PLL_RUN, "pll0 RUN") != 0) {
-		return -EIO;
-	}
-	if (sv_poll_reg(SV_PLL_MODE, SV_LOCK_DET, SV_LOCK_DET, 100) != 0) {
-		SV_SAY("STOP: pll0 lock timeout (MODE 0x%08x)\n", sv_vrd(SV_PLL_MODE));
-		(void)sv_wr(SV_PLL_OPMODE, 0, "pll0 STANDBY");
-		return -ETIMEDOUT;
-	}
-	if (sv_upd(SV_PLL_USER, SV_PLL_OUT_MASK, SV_PLL_OUT_MASK, "pll0 outputs") != 0 ||
-	    sv_upd(SV_PLL_MODE, SV_OUTCTRL, SV_OUTCTRL, "pll0 OUTCTRL") != 0) {
-		return -EIO;
-	}
-	return 0;
+	return rc;
 }
 
 static void
 sv_pll_off(void)
 {
-	uint32_t m = sv_vrd(SV_PLL_MODE);
-	if ((m & SV_VOTE_FSM_ENA) || (!(m & SV_OUTCTRL) && !(sv_vrd(SV_PLL_OPMODE) & SV_PLL_RUN))) {
+	if (sv_prof == NULL) {
 		return;
 	}
-	(void)sv_upd(SV_PLL_MODE, SV_OUTCTRL, 0, "pll0 OUTCTRL off");
-	(void)sv_upd(SV_PLL_USER, SV_PLL_OUT_MASK, 0, "pll0 outputs off");
-	(void)sv_wr(SV_PLL_OPMODE, 0, "pll0 STANDBY");
+	(void)nami_qcom_alpha_pll_disable(&sv_prof->pll0, &sv_pll_io, NULL);
 }
 
 static int
@@ -1624,13 +1634,17 @@ sv_ahb_hwctl_restore(void)
 static int
 sv_hw_power_off(bool allow_with_pas)
 {
+	if (sv_prof == NULL) {
+		return -ENOTSUP;
+	}
 	if (sv.pas_loaded && !allow_with_pas) {
 		SV_SAY("refused power_off with PAS image still loaded\n");
 		return -EBUSY;
 	}
 	if (sv_ahb_on()) {
-		for (unsigned i = (unsigned)SV_NBR; i-- > 0;) {
-			sv_branch_off(SV_VCC_BASE + sv_branches[i].off, sv_branches[i].name, sv_branches[i].voted);
+		for (uint32_t i = sv_prof->branch_count; i-- > 0;) {
+			sv_branch_off(SV_VCC_BASE + sv_prof->branches[i].off,
+			    sv_prof->branches[i].name, sv_prof->branches[i].voted);
 		}
 		if (sv_vrd(SV_GDSC_MVS1) & SV_HW_CONTROL)
 			(void)sv_upd(SV_GDSC_MVS1, SV_HW_CONTROL, 0, "mvs1 SW");
@@ -1639,13 +1653,17 @@ sv_hw_power_off(bool allow_with_pas)
 		sv_gdsc_off(SV_GDSC_MVS1, "mvs1");
 		sv_gdsc_off(SV_GDSC_MVS0, "mvs0");
 		sv_gdsc_off(SV_GDSC_MVSC, "mvsc");
-		if (!(sv_vrd(SV_PLL_MODE) & SV_VOTE_FSM_ENA) && ((sv_vrd(SV_IRIS_CFG) >> 8) & 7u) == 1u) {
+		if (!nami_qcom_alpha_pll_in_fsm_mode(&sv_prof->pll0, &sv_pll_io, NULL) &&
+		    ((sv_vrd(SV_IRIS_CFG) >> 8) & 7u) == sv_prof->iris_rcg_src) {
 			(void)sv_rcg_set(0, 1, "iris rcg park XO");
 		}
 		sv_pll_off();
 	}
-	if (sv_rd32(SV_GCC_AXI) & SV_CBCR_EN) {
-		sv_wr32(SV_GCC_AXI, sv_rd32(SV_GCC_AXI) & ~SV_CBCR_EN);
+	for (uint32_t i = sv_prof->gcc_axi_count; i-- > 0;) {
+		uint32_t axi_pa = (uint32_t)(SV_GCC_PA + sv_prof->gcc_axi_offs[i]);
+		if (sv_rd32(axi_pa) & SV_CBCR_EN) {
+			sv_wr32(axi_pa, sv_rd32(axi_pa) & ~SV_CBCR_EN);
+		}
 	}
 	sv_ahb_hwctl_restore();
 	sv_tbu_vote_off();
@@ -1656,24 +1674,32 @@ sv_hw_power_off(bool allow_with_pas)
 static int
 sv_hw_power_on(void)
 {
+	if (sv_prof == NULL) {
+		return -ENOTSUP;
+	}
 	sv.gate_failed = false;
 	if (sv_bus_vote_kbps(6533000ULL) != 0) {
 		goto fail;
 	}
-	if (sv_rails_raise_cx(64) != 0) {
+	if (sv_rails_raise_cx(sv_prof->rpmh_rail_corner ? sv_prof->rpmh_rail_corner : 64u) != 0) {
 		goto fail;
 	}
 	if (sv_tbu_vote_on() != 0) {
 		goto fail;
 	}
 	sv_ahb_hwctl_clear();
-	if (sv_gcc_on(SV_GCC_AHB, "gcc_video_ahb") != 0 ||
-	    sv_gcc_on(SV_GCC_AXI, "gcc_video_axi") != 0) {
+	if (sv_gcc_on(SV_GCC_AHB, "gcc_video_ahb") != 0) {
 		goto fail;
 	}
-	uint32_t ef = sv_rd32(SV_EFUSE_VIDEO);
-	uint32_t l = (ef & (SV_EFUSE_NO_MPIPE | SV_EFUSE_NO_FMAX)) ? 0x14u : 0x19u;
-	if (sv_pll_on(l, 0) != 0 || sv_rcg_set(1, 3, "iris rcg PLL0 /2") != 0) {
+	for (uint32_t i = 0; i < sv_prof->gcc_axi_count; i++) {
+		if (sv_gcc_on((uint32_t)(SV_GCC_PA + sv_prof->gcc_axi_offs[i]), "gcc_video_axi") != 0) {
+			goto fail;
+		}
+	}
+	uint32_t ef = (sv_prof->efuse_low_fmax_mask != 0u && sv.efuse != 0) ? sv_rd32(SV_EFUSE_VIDEO) : 0u;
+	uint32_t l = nami_venus_profile_pll_l(sv_prof, ef);
+	if (sv_pll_on(l) != 0 ||
+	    sv_rcg_set(sv_prof->iris_rcg_src, sv_prof->iris_rcg_divf, "iris rcg PLL0 /2") != 0) {
 		goto fail;
 	}
 	if (sv_vrd(SV_VIDEO_CC_XO) & SV_CLK_OFF) {
@@ -1686,8 +1712,8 @@ sv_hw_power_on(void)
 	    sv_gdsc_on(SV_GDSC_MVS1, "mvs1") != 0) {
 		goto fail;
 	}
-	for (unsigned i = 0; i < SV_NBR; i++) {
-		if (sv_branch_on(SV_VCC_BASE + sv_branches[i].off, sv_branches[i].name) != 0) {
+	for (uint32_t i = 0; i < sv_prof->branch_count; i++) {
+		if (sv_branch_on(SV_VCC_BASE + sv_prof->branches[i].off, sv_prof->branches[i].name) != 0) {
 			goto fail;
 		}
 	}
@@ -4617,7 +4643,7 @@ sysctl_sweet_venus_kernel SYSCTL_HANDLER_ARGS
 	int val = 0, changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, sv_kernel_on, sizeof(val), &val, &changed);
 	if (err || !changed) return err;
-	if (!nami_qcom_chip_is_sm7250()) return ENOTSUP;
+	if (sv_venus_profile() == NULL) return ENOTSUP;
 	if (val < 0 || val > 1) return EINVAL;
 	lck_mtx_lock(&sv_lock);
 	sv_kernel_on = val;
@@ -5054,15 +5080,20 @@ sweet_venus_init(void)
 		sv_kernel_on = (boot_on != 0) ? 1 : 0;
 	}
 	sv_initialized = true;
-	if (!nami_qcom_chip_is_sm7250()) {
-		sv_kernel_on = 0;       /* SYS-60: no backend: codecs stay in software */
-		SV_SAY("not an SM7250 (board soc '%s', FDT '%s'): not starting\n",
-		    nami_board_soc(), nami_fdt_compatible());
-		nami_iface_decline("nami_video_ops", "chip-absent");
+	const struct nami_venus_profile *prof = sv_venus_profile();
+	if (prof == NULL) {
+		const char *why = sv_prof_decline_reason ? sv_prof_decline_reason : "no-profile";
+		sv_kernel_on = 0;       /* SYS-60: no runnable video.venus profile: codecs stay in software */
+		SV_SAY("declined (%s; board soc '%s', FDT '%s'): not starting\n",
+		    why, nami_board_soc(), nami_fdt_compatible());
+		nami_iface_decline("nami_video_ops",
+		    nami_venus_streq(why, "no-profile") ? "no-profile" : "profile-incomplete");
 		return;
 	}
 	(void)nami_video_register_ops(&sv_video_ops, NULL);
-	SV_SAY("initialized (kern.sweet_venus_kernel=%d, registered with core/nami_video)\n", sv_kernel_on);
+	SV_SAY("initialized %s (pll=%s, sids=%u, kern.sweet_venus_kernel=%d, registered with core/nami_video)\n",
+	    prof->name, nami_qcom_alpha_pll_type_name(prof->pll0.type),
+	    prof->smmu_ns_sid_count, sv_kernel_on);
 }
 
 #include "nami_startup.h"

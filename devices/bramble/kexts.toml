@@ -21,7 +21,7 @@ kexts = [
   # Pure-data SoC hardware profile kext (1)
   "QcomSM7250Profile",
 
-  # Qualcomm SM7250 IP subsystem kexts (14)
+  # Qualcomm SM7250 IP subsystem kexts (15)
   "QcomSoC",
   "QcomIPC",
   "QcomSMMU",
@@ -35,7 +35,8 @@ kexts = [
   "QcomWCN399x",
   "QcomAudioADSP",
   "QcomModemIPA",
-  "QcomCameraVenus",
+  "QcomVenus",
+  "QcomCamera",
 
   # Shared board peripheral IC kexts (6; panel & STMicro FTM5 touch intentionally omitted)
   "NamiAmpCS35L41",

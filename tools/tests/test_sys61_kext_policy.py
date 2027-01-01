@@ -98,7 +98,7 @@ class TestSys61Contracts(unittest.TestCase):
                 "QcomSoC", "QcomIPC",
                 "QcomStorageUFS", "QcomUSB", "QcomPMU",
                 "QcomAdrenoA6xx", "QcomDisplayMDSS",
-                "QcomAudioADSP", "QcomCameraVenus", "QcomModemIPA", "QcomWCN399x",
+                "QcomAudioADSP", "QcomCamera", "QcomModemIPA", "QcomVenus", "QcomWCN399x",
             ]),
         )
 

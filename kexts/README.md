@@ -27,7 +27,8 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `QcomAudioADSP` | Audio DSP, microphone, motion sensors, call audio | `QcomSoC` |
 | `QcomModemIPA` | Modem services: mobile data, SIM, calls, GNSS | `QcomSoC` |
 | `QcomWCN399x` | Wi-Fi and Bluetooth | `QcomSoC` |
-| `QcomCameraVenus` | Camera and hardware video | `QcomSoC` |
+| `QcomVenus` | Hardware video codec (profile-driven `"video.venus"`) | `QcomSoC` |
+| `QcomCamera` | Camera ISP/ICP (SM7250-only) | `QcomSoC` |
 | **`periph/`: separate chips on the board** | | |
 | `NamiPanelS6E3HC2` | Samsung 90 Hz OLED panel | – |
 | `NamiTouchSecTS` | Samsung touchscreen | – |

@@ -49,10 +49,14 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <os/atomic_private.h>
-#include "nami_qcom_soc.h"
+#include "nami_qcom_ipc.h"
 #include "nami_ipa.h"                  /* 1076 */
 #include "nami_stall.h"
 #include "nami_startup.h"
+
+#ifdef NAMI_KEXT_BUILD
+NAMI_KEXT_PLATFORM_PROVIDE("QcomIPC", NAMI_QCOM_IPC_ABI_VERSION);
+#endif
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);

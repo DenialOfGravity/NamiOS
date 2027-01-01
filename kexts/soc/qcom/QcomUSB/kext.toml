@@ -1,0 +1,21 @@
+# QcomUSB — Qualcomm DWC3 USB gadget (CDC-NCM Ethernet / SSH / netlog) drop-in kext (SYS-72).
+
+[kext]
+name = "QcomUSB"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+provides = [
+  "nami_netlog_ops",
+]
+description = "Qualcomm DWC3 USB gadget (CDC-NCM networking, SSH transport, and UDP netlog)"
+feature = "USB gadget networking"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_usb.c",
+]

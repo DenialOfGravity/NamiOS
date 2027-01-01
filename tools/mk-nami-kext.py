@@ -263,6 +263,7 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     qcom_dst = inc / "nami" / "qcom"
     qcom_export_headers = [
         "nami_qcom_soc.h",
+        "nami_qcom_ipc.h",
         "nami_qcom_scm.h",
         "nami_spmi.h",
         "nami_tlmm.h",

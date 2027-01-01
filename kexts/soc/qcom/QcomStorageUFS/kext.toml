@@ -1,0 +1,22 @@
+# QcomStorageUFS — Qualcomm UFSHCI root storage and RPMB drop-in kext (SYS-72).
+
+[kext]
+name = "QcomStorageUFS"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+provides = [
+  "nami_blkdev_ops",
+  "nami_rpmb_ops",
+]
+description = "Qualcomm UFSHCI block storage, error recovery, and RPMB transport"
+feature = "UFS storage and RPMB"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_ufs.c",
+]

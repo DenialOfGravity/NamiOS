@@ -120,6 +120,27 @@ struct nami_blkdev_ops {
 	 * and every block outside the verified `misc` BCB LBA.
 	 */
 	int (*write_misc_block)(void *ctx, uint64_t lba, const void *buf, uint32_t len);
+
+	/*
+	 * Optional (SYS-72): current storage error-recovery level (0 = off, 1..3 =
+	 * progressive recovery/reset). Read by subsystem-restart interlocks via
+	 * nami_blkdev_recovery_level() without linking directly to a storage kext.
+	 */
+	int (*recovery_level)(void *ctx);
+};
+
+/* --- Generic RPMB (Replay Protected Memory Block) transport broker (SYS-72) --- */
+#define NAMI_RPMB_OPS_ABI_VERSION 1u
+
+struct nami_rpmb_ops {
+	NAMI_ABI_HEADER;
+	const char *name;
+	int (*mode)(void);
+	int (*set_mode)(int mode);
+	int (*info)(uint32_t *size_half, uint32_t *rw_size);
+	int (*xfer)(uint32_t op, uint32_t nf, uint32_t rwc, const uint8_t *in_frames,
+	    uint8_t *out_frames, uint32_t *out_nframes, int32_t *err_out,
+	    uint32_t *scsi_status, uint8_t sense[18]);
 };
 
 /* Active root partition geometry and write-guard state. */
@@ -196,6 +217,15 @@ struct nami_gpt_slot_status {
 int      nami_blkdev_register(const struct nami_blkdev_ops *ops, void *ctx,
              const struct nami_blkdev_info *initial_info);
 uint32_t nami_blkdev_registered_count(void);
+int      nami_blkdev_recovery_level(void);
+
+int      nami_rpmb_register(const struct nami_rpmb_ops *ops);
+int      nami_rpmb_mode(void);
+int      nami_rpmb_set_mode(int mode);
+int      nami_rpmb_info(uint32_t *size_half, uint32_t *rw_size);
+int      nami_rpmb_xfer(uint32_t op, uint32_t nf, uint32_t rwc, const uint8_t *in_frames,
+             uint8_t *out_frames, uint32_t *out_nframes, int32_t *err_out,
+             uint32_t *scsi_status, uint8_t sense[18]);
 
 /* --- Pure helpers (compiled in both KERNEL and host unit tests) --- */
 bool     nami_blkdev_valid_block_size(uint32_t block_size);

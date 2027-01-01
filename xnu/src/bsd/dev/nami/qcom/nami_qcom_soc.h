@@ -1,9 +1,11 @@
 /*
- * nami_qcom_soc.h — Versioned QcomSoC platform kext interface (SYS-64).
+ * nami_qcom_soc.h — Versioned QcomSoC platform kext interface (SYS-64, SYS-72).
  *
  * Driver kexts that call into QcomSoC directly (SCM, RPMh, SPMI, TLMM, GENI,
- * SMMU/VMMU/MDPMMU, CPUFreq, Thermal, and the modem/ADSP link) MUST include
- * this header instead of declaring those functions `extern` themselves.
+ * and CPUFreq) MUST include this header instead of declaring those functions
+ * `extern` themselves.  Modem/ADSP IPC (GLINK/QRTR/IPCC/QMP/SSR) moved to
+ * QcomIPC (`nami_qcom_ipc.h`) and SMMU/VMMU/MDPMMU moved to QcomSMMU via
+ * `core/nami_iommu.h` in SYS-72.
  *
  * Including this header in a non-provider kext build automatically stamps a
  * NAMI_PLAT_ABI_REQUIRES("QcomSoC", NAMI_QCOM_SOC_ABI_VERSION) record into
@@ -22,19 +24,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#ifdef KERNEL
-#include <kern/locks.h>
-#endif
 
 #include "nami_kext.h"
 #include "nami_qcom_scm.h"
 #include "nami_spmi.h"
 #include "nami_tlmm.h"
 #include "nami_geni.h"
-#include "nami_bb.h"
-#include "nami_ssr.h"
 
-#define NAMI_QCOM_SOC_ABI_VERSION 1u
+#define NAMI_QCOM_SOC_ABI_VERSION 2u
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,44 +50,18 @@ uint32_t sweet_rpmh_agg_get(void);
 unsigned sweet_rpmh_sw_flags(void);
 void     sweet_rpmh_sw_tick(void);
 
-/* ---- SMMU: Venus VMMU & Display MDPMMU (qcom/nami_vmmu.c) ---- */
-int      sweet_vmmu_k_attach(uint32_t cb, uint64_t l1);
-uint32_t sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t *plen_out);
-uint32_t sweet_vmmu_k_map_surface(uint32_t surf_id, uint32_t *plen_out, uint32_t info[4]);
-uint32_t sweet_vmmu_k_map_phys(uint64_t pa, uint32_t len, uint32_t fixed_iova);
-int      sweet_vmmu_k_unmap(uint32_t iova);
-int      sweet_vmmu_k_sync(uint64_t iova, uint64_t len, uint32_t op);
-void     sweet_vmmu_k_reset(const char *why);
-void     sweet_vmmu_k_detach(void);
-void     sweet_vmmu_k_status(uint32_t *maps, uint64_t *bytes, uint32_t *fsr, uint64_t *far, uint32_t *sid);
-
-int      sweet_mdpmmu_enable(void);
-int      sweet_mdpmmu_disable(void);
-bool     sweet_mdpmmu_active(void);
-void     sweet_mdpmmu_status(void);
-int      sweet_mdpmmu_acquire(uint32_t surf_id, uint64_t mem_key, uint32_t *iova_out, int *slot_out);
-int      sweet_mdpmmu_acquire_rw(uint32_t surf_id, uint64_t mem_key, uint32_t *iova_out, int *slot_out);
-uint32_t sweet_mdpmmu_faults(void);
-void     sweet_mdpmmu_release(int slot);
-void     sweet_mdpmmu_reap(bool all_idle);
-
-/* ---- CPUFreq & Thermal (qcom/nami_qcom_cpufreq.c, qcom/nami_thermal.c) ---- */
+/* ---- CPUFreq (qcom/nami_qcom_cpufreq.c) ---- */
 int      sweet_cpufreq_bcl_cap(unsigned dom, uint32_t max_khz);
 void     sweet_cpufreq_boost(int why);
+void     sweet_cpufreq_boost_set(int on);
+int      sweet_cpufreq_cap(unsigned dom, uint32_t max_khz);
 void     sweet_cpufreq_frame(void);
+int      sweet_cpufreq_gov(int on, unsigned period_ms);
+void     sweet_cpufreq_log(void);
+void     sweet_cpufreq_manual(unsigned dom);
+int      sweet_cpufreq_set(unsigned dom, unsigned idx, const char *why);
+void     sweet_cpufreq_table_log(unsigned dom);
 void     sweet_cpufreq_display_changed(void);
-int      sweet_thermal_torch_dc(void);
-
-/* ---- IPCC, QMP & shared-memory locks (qcom/nami_bb.c, qcom/nami_mpss.c) ---- */
-void     sweet_ipcc_register_adsp(void (*wake_fn)(void));
-void     sweet_ipcc_drain(void);
-bool     sweet_ipcc_irq_live(void);
-void     sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt);
-int      sweet_qmp_send(const char *msg);
-#ifdef KERNEL
-extern lck_mtx_t redwood_aop_mailbox_lock;
-extern lck_mtx_t redwood_smem_alloc_lock;
-#endif
 
 #ifdef __cplusplus
 }

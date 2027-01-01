@@ -39,6 +39,7 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 #include "nami_qcom_soc.h"
+#include "nami_qcom_ipc.h"
 #include "nami_stall.h"    /* 1311 */
 #include "nami_wlan.h"
 #include <libkern/crypto/aes.h>

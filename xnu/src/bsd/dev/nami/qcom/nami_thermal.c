@@ -59,13 +59,7 @@
 #include "nami_stall.h"    /* 1311 */
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern void sweet_cpufreq_log(void);
 extern void sweet_ui_bigcore_log(void);         /* 1041: osfmk/kern/sched_prim.c */
-extern int sweet_cpufreq_set(unsigned dom, unsigned idx, const char *why);
-extern void sweet_cpufreq_table_log(unsigned dom);
-extern int sweet_cpufreq_gov(int on, unsigned period_ms);
-extern void sweet_cpufreq_manual(unsigned dom);
-extern int sweet_cpufreq_cap(unsigned dom, uint32_t max_khz);
 void sweet_power_cmd(const char *s, const char *end);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -887,6 +881,7 @@ sweet_thermal_start(void)
 
 #include <kern/startup.h>
 #include "nami_thermal.h"
+#include "nami_startup.h"
 
 static const struct nami_thermal_ops sweet_thermal_ops = {
 	NAMI_OPS_INIT(NAMI_THERMAL_OPS_ABI_VERSION, struct nami_thermal_ops),
@@ -899,10 +894,10 @@ sweet_thermal_register_ops(void)
 	(void)nami_thermal_register(&sweet_thermal_ops);
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_thermal_register_ops);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "thermal", sweet_thermal_start);
 
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
-#include "nami_startup.h"
 static void
 sweet_thermal_register_poke(void)
 {

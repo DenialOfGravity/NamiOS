@@ -25,10 +25,10 @@
 #include <arm/caches_internal.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include "nami_bb.h"
+#include "nami_qcom_ipc.h"
 #include "nami_kpi.h"
 
-#include "nami_qcom_scm.h"
+#include "nami_qcom_soc.h"
 extern int sweet_vfs_mkdir(const char *path, int mode);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);

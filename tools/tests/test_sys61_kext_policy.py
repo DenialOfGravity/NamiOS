@@ -92,7 +92,9 @@ class TestSys61Contracts(unittest.TestCase):
             build_bound,
             sorted([
                 "NamiCoreCrypto", "NamiAMFI",
-                "QcomSoC", "QcomAdrenoA6xx", "QcomDisplayMDSS",
+                "QcomSoC", "QcomIPC", "QcomSMMU",
+                "QcomStorageUFS", "QcomUSB", "QcomThermal", "QcomPMU", "QcomQSEE",
+                "QcomAdrenoA6xx", "QcomDisplayMDSS",
                 "QcomAudioADSP", "QcomCameraVenus", "QcomModemIPA", "QcomWCN399x",
             ]),
         )

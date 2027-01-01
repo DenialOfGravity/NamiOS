@@ -408,7 +408,45 @@ def build_and_boot_subset(
     kdir = m.group(1)
     palock.atomic_save_json(os.path.join(PF, kdir, 'TRAIN-MANIFEST.json'), manifest)
 
-    # 2) Build boot image via mkimage.py
+    # 1b) Build drop-in device kexts from train worktree against the freshly built base kernel (SYS-75)
+    wt = os.path.join(work_dir, 'train-src')
+    kdir_abs = os.path.join(PF, kdir)
+    kbin = ''
+    for kcand in ('kernel.development.nami', 'kernel.release.nami'):
+        kp = os.path.join(kdir_abs, kcand)
+        if os.path.isfile(kp):
+            kbin = kp
+            break
+        kgz = kp + '.gz'
+        if os.path.isfile(kgz):
+            import gzip
+            with gzip.open(kgz, 'rb') as fin, open(kp, 'wb') as fout:
+                shutil.copyfileobj(fin, fout)
+            kbin = kp
+            break
+    if not kbin:
+        return False, {'reason': f'no-kernel-binary-in-{kdir}', 'panic_text': '', 'deterministic_panic': True}
+    kexts_out = os.path.join(PF, 'builds', 'kexts', f'train_{train_name}')
+    shutil.rmtree(kexts_out, ignore_errors=True)
+    bdk_script = os.path.join(wt, 'tools', 'build-device-kexts.py')
+    if not os.path.isfile(bdk_script):
+        bdk_script = os.path.join(repo, 'tools', 'build-device-kexts.py')
+    kr = subprocess.run(
+        [sys.executable, bdk_script, '--device', 'redfin', '--out', kexts_out, '--kernel', kbin],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, 'P': PF},
+    )
+    if kr.returncode != 0:
+        return False, {
+            'reason': f'kexts-build-failed: {(kr.stdout + kr.stderr)[-400:]}',
+            'panic_text': (kr.stdout + kr.stderr)[-800:],
+            'deterministic_panic': True,
+        }
+
+    # 2) Build boot image via mkimage.py with prelinked kext pack
     base_img = subset[0].get('base_image') or default_base_image(repo)
     cmdline_file = ''
     merged_kv = {}
@@ -425,7 +463,13 @@ def build_and_boot_subset(
     mk_cmd = [sys.executable, '-I', os.path.join(HERE, 'mkimage.py'), train_name, kdir, base_img]
     if cmdline_file:
         mk_cmd.append(cmdline_file)
-    mr = subprocess.run(mk_cmd, capture_output=True, text=True, timeout=600, env={**os.environ, 'P': PF, 'REPO': repo})
+    mr = subprocess.run(
+        mk_cmd,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, 'P': PF, 'REPO': wt, 'MKIMAGE_KEXTS': kexts_out},
+    )
     if mr.returncode != 0 or not os.path.isfile(os.path.join(PF, train_name, f'redfin-{train_name}.img')):
         return False, {'reason': f'mkimage-failed: {mr.stdout[-300:]} {mr.stderr[-300:]}', 'panic_text': '', 'deterministic_panic': True}
 

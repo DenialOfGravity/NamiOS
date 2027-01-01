@@ -200,10 +200,16 @@ def find_nodrivers_kernel_dir(pf_dir: str = PF, explicit: str | None = None, rep
         ]
 
     cands: list[tuple[int, float, str]] = []
-    for d in glob.glob(os.path.join(pf_dir, 'builds', 'xnu', '*-nodrivers')):
+    for d in glob.glob(os.path.join(pf_dir, 'builds', 'xnu', '*')):
         if not os.path.isdir(d) or os.path.exists(os.path.join(d, 'DO-NOT-BOOT.txt')):
             continue
-        if not os.path.exists(os.path.join(d, 'COMPILER.txt')):
+        comp_path = os.path.join(d, 'COMPILER.txt')
+        if not os.path.exists(comp_path):
+            continue
+        # Only accept driverless base kernels (SYS-75 builds stamp `nodrv=1` in COMPILER.txt;
+        # legacy pre-SYS-75 monolithic builds lack both `-nodrivers` and `nodrv=1`).
+        comp_txt = open(comp_path, errors='replace').read()
+        if 'nodrv=1' not in comp_txt and not os.path.basename(d).endswith('-nodrivers'):
             continue
         peek = _peek_kernel_candidate(d)
         if not peek:
@@ -229,8 +235,8 @@ def find_nodrivers_kernel_dir(pf_dir: str = PF, explicit: str | None = None, rep
         if kb:
             return d, kb
     raise FileNotFoundError(
-        f'no finished NAMI_NO_DRIVERS=1 kernel dir found under {pf_dir}/builds/xnu/*-nodrivers; '
-        'build one with `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu main`'
+        f'no finished base kernel dir found under {pf_dir}/builds/xnu/*; '
+        'build one with `tools/agent/localbuild/build.sh xnu main`'
     )
 
 

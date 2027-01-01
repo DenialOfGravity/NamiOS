@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""Keep the NamiOS kernel layers separable (AGENTS.md "Keep layers separable"; task SYS-12).
+"""Keep the NamiOS kernel layers separable (AGENTS.md "Keep layers separable"; task SYS-12, SYS-75).
 
-  tools/layer-audit.py                 summary table and the counts of each check
+  tools/layer-audit.py                 audit source rules + newest built .kext pack against base kernel
   tools/layer-audit.py --check         exit 1 if anything is new since tools/layer-audit.allow
   tools/layer-audit.py --check --source-only    only the checks that need no build (hw, weak, link)
   tools/layer-audit.py --check --kexts DIR [--kernel K] [--staged|--base REF]
-                                       fast kext-only audit: source hw + .kext Mach-O kpi/prelink
-                                       + zero qcom->periph imports (refuses base-kernel changes)
+                                       canonical kext-native audit: source hw/weak/link + .kext Mach-O
+                                       kpi/deprecated/link/prelink + zero qcom->periph imports
+                                       (also verifies base-kernel build freshness when base files changed)
   tools/layer-audit.py --is-kext-only [--staged|--base REF]
                                        exit 0 iff changed xnu/src/ files are 100% external kext sources
-  tools/layer-audit.py --list KIND     every entry of KIND now in the tree (call, kpi, hw, link)
+  tools/layer-audit.py --list KIND     every entry of KIND now in the tree (call, kpi, hw, weak, link, deprecated)
   tools/layer-audit.py --prune         drop allow-list entries that are gone (it never adds any)
 
 Five checks:
-  call  general code (core/, osfmk/platform/nami, general iokit/Kernel/arm/nami/, Apple's files) uses a symbol of a
-        driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/
-  kpi   a driver in qcom/, periph/, or iokit/Kernel/arm/nami/qcom/ uses an Apple symbol that no config/*.exports file
-        offers to kexts (not counted: what XNU's own macros such as SYSCTL_INT and LCK_GRP_DECLARE pull in)
+  call  a qcom driver kext imports a symbol from a periph kext (base-kernel -> driver calls are structurally
+        impossible because the driverless base kernel compiles zero drivers since SYS-75)
+  kpi   a driver kext imports an Apple/kernel symbol not in the NamiOS KPI export allowlist (or uses
+        XNU_KERNEL_PRIVATE FROM_MACROS in a portable kext)
   hw    a hardware address or interrupt number written in a source file instead of devices/<codename>/device.toml
 
   weak  an explicit weak definition in our own source directories (__attribute__((weak)), __weak, #pragma weak,
@@ -24,19 +25,17 @@ Five checks:
         weak_import, a reference without a body, is not flagged: the kext linker refuses one that resolves nowhere
 
   link  a driver kext that depends on, or imports from, a kext that is not a platform kext (`platform = true` in
-        its kext.toml); also dependency loops, and with --kexts an import `depends` does not name or a `depends`
+        its kext.toml); also dependency loops, and with built kexts an import `depends` does not name or a `depends`
         entry nothing uses (tools/nami_links.py, SYS-62). Listed links may only be removed, never added
 
-call and kpi read the object files of the newest local xnu build (~/redfin27-build/work/xnu-slot-*, or --slot DIR)
-with llvm-nm, so they describe that build. When its nami sources differ from this checkout, they are refused
-(exit 2): run `pa27 build xnu` first, or pass --stale-ok to look anyway.
+Binary checks read the compiled `.kext` Mach-Os in `--kexts DIR` (or `$NAMI_KEXTS_DIR` / the newest built pack under
+`$PF27/builds/kexts/` or `~/redfin27-build/kexts*`) and prelink-verify them against the driverless base kernel in
+`~/redfin27-build/work/xnu-nodrivers*` (or `--kernel PATH`).
 
 The allow-list holds what was there when the rules were made. It should only shrink. A new entry is a decision: fix
 the code, or add the printed line by hand with a "# why".
 """
 import argparse
-import collections
-import concurrent.futures
 import fcntl
 import fnmatch
 import glob
@@ -48,6 +47,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(REPO, 'xnu/src')
@@ -56,7 +56,6 @@ WORK = os.path.expanduser(os.environ.get('REDFIN27_WORK', '~/redfin27-build/work
 DEFAULT_NODRIVERS_KERNEL = os.path.join(
     WORK, 'xnu-nodrivers', 'dst', 'System', 'Library', 'Kernels', 'kernel.development.nami'
 )
-EXTERNAL_KEXT_OPTIONS = ('config_nami_drivers', 'config_nami_corecrypto', 'config_nami_amfi')
 LAYERS = {
     'core': 'bsd/dev/nami/core',
     'qcom': 'bsd/dev/nami/qcom',
@@ -98,22 +97,7 @@ def find_nm():
     die('no llvm-nm (set LLVM_NM)')
 
 
-# ---------------------------------------------------------------------------------- build objects
-def pick_slot(arg):
-    """The build slot to read: --slot, else the one whose objects are newest."""
-    slots = [arg] if arg else glob.glob(os.path.join(WORK, 'xnu-slot-*/'))
-    found = []
-    for s in slots:
-        for o in glob.glob(os.path.join(s, 'build/xnu.obj/*_ARM64_NAMI')):
-            probe = glob.glob(os.path.join(o, 'bsd/*/nami_board.o'))
-            linked = glob.glob(os.path.join(o, 'kernel.*.nami'))
-            if probe and linked:
-                found.append((max(map(os.path.getmtime, linked)), s.rstrip('/'), o))
-    if not found:
-        die('no finished NAMI kernel build found: run `pa27 build xnu` first (or use --source-only)')
-    return max(found)[1:]
-
-
+# ---------------------------------------------------------------------------------- build slots & kext packs
 def lock_slot(slot):
     """Share the slot's build lock, so that a build does not replace the objects while they are read."""
     path = slot + '.lock'
@@ -128,9 +112,9 @@ def lock_slot(slot):
 
 
 def pick_nodrivers_slot(arg=None):
-    """Return `(slot_dir, kernel_path)` for the newest finished NAMI_NO_DRIVERS=1 build, or `(None, None)`."""
+    """Return `(slot_dir, kernel_path)` for the newest finished base-kernel build, or `(None, None)`."""
     if arg:
-        cands = [arg]
+        cands = [os.path.expanduser(arg)]
     else:
         cands = [os.path.join(WORK, 'xnu-nodrivers')] + sorted(glob.glob(os.path.join(WORK, 'xnu-nodrivers-slot-*')))
     found = []
@@ -147,6 +131,35 @@ def pick_nodrivers_slot(arg=None):
         return None, None
     _, slot, kpath = max(found)
     return slot, kpath
+
+
+def pick_default_kexts_dir():
+    """Auto-discover a compiled kext pack from $NAMI_KEXTS_DIR, $PF27/builds/kexts/*, or ~/redfin27-build/kexts*."""
+    env_dir = os.environ.get('NAMI_KEXTS_DIR', '').strip()
+    if env_dir:
+        exp = os.path.expanduser(env_dir)
+        if os.path.isdir(exp):
+            return exp
+        die(f'NAMI_KEXTS_DIR does not exist: {exp}')
+    pf = os.path.expanduser(os.environ.get('PF27') or os.environ.get('PF') or '~/ios27-redfin-data')
+    build_root = os.path.dirname(WORK.rstrip('/'))
+    roots = [
+        *glob.glob(os.path.join(pf, 'builds', 'kexts', '*')),
+        *glob.glob(os.path.join(build_root, 'kexts*')),
+    ]
+    found = []
+    for d in roots:
+        if not os.path.isdir(d):
+            continue
+        mf = os.path.join(d, 'kexts-manifest.json')
+        if os.path.isfile(mf) and glob.glob(os.path.join(d, '*.kext')):
+            found.append((os.path.getmtime(mf), d))
+    if not found:
+        die(
+            'no built kext pack found: run `pa27 kexts` and pass --kexts DIR '
+            '(or set NAMI_KEXTS_DIR, or use --source-only)'
+        )
+    return max(found)[1]
 
 
 def stale_base_files(slot, repo_root=None):
@@ -169,102 +182,6 @@ def stale_base_files(slot, repo_root=None):
             if not (os.path.isfile(pa) and os.path.isfile(pb)) or open(pa, 'rb').read() != open(pb, 'rb').read():
                 out.append(f'{d}/{n}')
     return out
-
-
-def stale_files(slot):
-    """nami sources that differ between the build and this checkout."""
-    out = []
-    for d in LAYERS.values():
-        a, b = os.path.join(slot, 'xnu', d), os.path.join(SRC, d)
-        names = {n for x in (a, b) if os.path.isdir(x) for n in os.listdir(x)
-                 if os.path.isfile(os.path.join(x, n))}
-        for n in sorted(names):
-            pa, pb = os.path.join(a, n), os.path.join(b, n)
-            if not (os.path.isfile(pa) and os.path.isfile(pb)) or open(pa, 'rb').read() != open(pb, 'rb').read():
-                out.append(f'{d}/{n}')
-    return out
-
-
-def added_files():
-    """(top folder, stem) of every source file we added to Apple's tree: their symbols are ours."""
-    r = subprocess.run(['git', '-C', SRC, 'diff', '--no-renames', '--diff-filter=A', '--name-only', '--relative',
-                        'xnu-12377.121.6-base', '--', '.'], capture_output=True, text=True)
-    if r.returncode:
-        die('the tag xnu-12377.121.6-base is missing')
-    return {(f.split('/')[0], os.path.splitext(os.path.basename(f))[0])
-            for f in r.stdout.split() if f.endswith(SOURCES)}
-
-
-class Build:
-    def __init__(self, objdir):
-        nm = find_nm()
-        layer_of = {}
-        for layer, d in LAYERS.items():
-            for f in os.listdir(os.path.join(SRC, d)):
-                if f.endswith(SOURCES):
-                    layer_of[d.split('/')[0], os.path.splitext(f)[0]] = layer
-        added = added_files()
-        objs = []
-        for top in TOPS:
-            for r, _, fs in os.walk(os.path.join(objdir, top)):
-                objs += [(top, os.path.splitext(f)[0], os.path.join(r, f)) for f in fs if f.endswith(('.o', '.cpo'))]
-
-        def symbols(batch):
-            """Rows of llvm-nm per object; one process reads many objects."""
-            p = subprocess.run([nm, '-g', *(o[2] for o in batch)], capture_output=True, text=True)
-            rows, cur = {o[2]: [] for o in batch}, batch[0][2]
-            for line in p.stdout.splitlines():
-                if line.endswith(':') and line[:-1] in rows:
-                    cur = line[:-1]
-                elif line.strip():
-                    rows[cur].append(line.split())
-            return [(o, rows[o[2]]) for o in batch]
-
-        self.owner = {}                                     # symbol -> (layer, stem)
-        self.uses = collections.defaultdict(set)            # (layer, stem) -> symbols it does not define
-        self.apple = set()                                  # symbols that Apple's own files define
-        with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:
-            batches = [objs[i:i + 50] for i in range(0, len(objs), 50)]
-            for (top, stem, _), rows in (x for part in ex.map(symbols, batches) for x in part):
-                layer = layer_of.get((top, stem)) or ('ours' if (top, stem) in added else 'apple')
-                for t in rows:
-                    if len(t) < 2:
-                        continue
-                    if t[-2] == 'U':
-                        self.uses[layer, stem].add(t[-1])
-                    elif layer == 'apple':
-                        self.apple.add(t[-1])
-                    else:
-                        self.owner[t[-1]] = (layer, stem)
-        self.objects = len(objs)
-        seen = {k[0] for k in self.uses}
-        if not set(LAYERS) <= seen or 'apple' not in seen:
-            die(f'the build in {objdir} is incomplete: no objects for {sorted((set(LAYERS) | {"apple"}) - seen)}')
-
-    def calls(self):
-        return {f'call {layer}/{stem} {s} ({self.owner[s][1]})'
-                for (layer, stem), used in self.uses.items() if layer in GENERAL
-                for s in used if self.owner.get(s, ('',))[0] in DRIVERS}
-
-    def kpi(self, exported):
-        return {f'kpi {layer}/{stem} {s}'
-                for (layer, stem), used in self.uses.items() if layer in DRIVERS
-                for s in used if s in self.apple and s not in self.owner
-                and s not in FROM_MACROS and not s.startswith(('_sweet', '_nami')) and not exported(s)}
-
-    def deprecated(self, dep_syms):
-        return {f'deprecated {layer}/{stem} {s}'
-                for (layer, stem), used in self.uses.items() if layer in DRIVERS
-                for s in used if s in dep_syms}
-
-    def table(self):
-        t = collections.defaultdict(set)
-        for (layer, _), used in self.uses.items():
-            for s in used:
-                to = self.owner.get(s, ('',))[0]
-                if to in LAYERS and to != layer:
-                    t[layer, to].add(s)
-        return t
 
 
 REMOVED_V1_SYMBOLS = frozenset({
@@ -502,26 +419,33 @@ def _sha256_file(path):
 
 
 def external_kext_sources(repo_root=None):
-    """Return all repo-relative xnu/src/... paths tagged config_nami_{drivers,corecrypto,amfi}."""
-    root = repo_root or REPO
-    opts = set(EXTERNAL_KEXT_OPTIONS)
+    """Return all repo-relative xnu/src/... paths claimed by kexts/**/kext.toml (single source of truth)."""
+    root = os.path.abspath(repo_root or REPO)
+    kexts_root = os.path.join(root, 'kexts')
     out = set()
-    for rel_conf in (
-        'xnu/src/bsd/conf/files',
-        'xnu/src/iokit/conf/files.arm64',
-        'xnu/src/libkern/conf/files',
-    ):
-        p = os.path.join(root, rel_conf)
-        if not os.path.isfile(p):
-            continue
-        with open(p, encoding='utf-8', errors='replace') as fh:
-            for line in fh:
-                s = line.strip()
-                if not s or s.startswith('#'):
+    if os.path.isdir(kexts_root):
+        for folder, _dirs, files in os.walk(kexts_root):
+            if 'kext.toml' not in files:
+                continue
+            mf = os.path.join(folder, 'kext.toml')
+            try:
+                cfg = tomllib.loads(open(mf, encoding='utf-8').read())
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                die(f'unreadable {mf}: {exc}')
+            kd = cfg.get('kext') if isinstance(cfg.get('kext'), dict) else cfg
+            for raw in kd.get('sources') or ():
+                if not isinstance(raw, str) or not raw.strip():
                     continue
-                toks = s.split()
-                if any(o in opts for o in toks[1:]):
-                    out.add(f'xnu/src/{toks[0]}')
+                if raw.startswith('xnu/src/'):
+                    out.add(raw)
+                    continue
+                cand = os.path.normpath(os.path.join(folder, raw))
+                try:
+                    rel = os.path.relpath(cand, root).replace(os.sep, '/')
+                except ValueError:
+                    continue
+                if rel.startswith('xnu/src/'):
+                    out.add(rel)
     return out
 
 
@@ -572,6 +496,7 @@ def audit_kexts_dir(
     kexts_dir,
     *,
     kernel_path=None,
+    slot_arg=None,
     changed_files=None,
     stale_ok=False,
     repo_root=None,
@@ -589,15 +514,14 @@ def audit_kexts_dir(
         ext_sources = external_kext_sources(root)
         base_files, kext_files = classify_xnu_changes(changed_files, ext_sources)
         if base_files:
-            # Single-build kext-native audit (Item 1): a fresh NAMI_NO_DRIVERS=1 build compiles zero
-            # drivers, so linking it proves 0 general->driver calls; pair with full .kext Mach-O prelink.
-            nd_slot, nd_kernel = pick_nodrivers_slot()
+            # Base-kernel build compiles zero drivers (SYS-75), so a fresh base build proves 0
+            # general->driver calls; pair with full .kext Mach-O prelink.
+            nd_slot, nd_kernel = pick_nodrivers_slot(slot_arg)
             if nd_slot is None or nd_kernel is None:
                 shown = ', '.join(base_files[:4])
                 die(
                     f'--kexts has base-kernel changes ({len(base_files)} file(s): {shown}) and no '
-                    'NAMI_NO_DRIVERS=1 build was found: build `NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers '
-                    'tools/agent/localbuild/build.sh xnu <ref>` + `pa27 kexts`, or run monolithic `pa27 build xnu`',
+                    'base-kernel build was found: run `tools/agent/localbuild/build.sh xnu <ref>` + `pa27 kexts`',
                     code=2,
                 )
             nd_lock = lock_slot(nd_slot)
@@ -607,8 +531,8 @@ def audit_kexts_dir(
             if nd_stale and not stale_ok:
                 shown = ', '.join(nd_stale[:4])
                 die(
-                    f'NAMI_NO_DRIVERS=1 build in {nd_slot} is stale for base-kernel source(s) '
-                    f'({len(nd_stale)} file(s), e.g. {shown}): rebuild `-nodrivers` base kernel + kexts, '
+                    f'base-kernel build in {nd_slot} is stale for base-kernel source(s) '
+                    f'({len(nd_stale)} file(s), e.g. {shown}): rebuild base kernel + kexts, '
                     'or pass --stale-ok',
                     code=2,
                 )
@@ -745,7 +669,7 @@ def audit_kexts_dir(
     link_found = {f'link {a} {b}' for a, to in imports.items() for key_ in to for b in key_.split('|')
                   if b not in platform and len(key_.split('|')) == 1}
 
-    # 3. Full nami-kext-link.py prelink verification when a NAMI_NO_DRIVERS=1 kernel is available
+    # 3. Full nami-kext-link.py prelink verification when a base kernel is available
     kpath = kernel_path
     if kpath:
         kpath = os.path.expanduser(kpath)
@@ -755,6 +679,10 @@ def audit_kexts_dir(
         cand = manifest.get('kernel_verified') if isinstance(manifest, dict) else None
         if isinstance(cand, str) and os.path.isfile(cand):
             kpath = cand
+        elif slot_arg:
+            _, nd_k = pick_nodrivers_slot(slot_arg)
+            if nd_k and os.path.isfile(nd_k):
+                kpath = nd_k
         elif os.path.isfile(DEFAULT_NODRIVERS_KERNEL):
             kpath = DEFAULT_NODRIVERS_KERNEL
         elif os.path.abspath(DEFAULT_NODRIVERS_KERNEL).startswith(os.path.abspath(WORK) + os.sep):
@@ -804,15 +732,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--source-only', action='store_true')
-    ap.add_argument('--kexts', metavar='DIR', help='audit compiled .kext Mach-Os in DIR instead of monolithic xnu-slot-*')
-    ap.add_argument('--kernel', metavar='PATH', help='NAMI_NO_DRIVERS=1 base kernel for --kexts prelink validation')
+    ap.add_argument('--kexts', metavar='DIR', help='audit compiled .kext Mach-Os in DIR (default: $NAMI_KEXTS_DIR or newest pack)')
+    ap.add_argument('--kernel', metavar='PATH', help='base kernel for .kext prelink validation')
     ap.add_argument('--staged', action='store_true', help='check staged git changes for kext-only scope')
     ap.add_argument('--base', metavar='REF', help='check git diff REF...HEAD for kext-only scope')
     ap.add_argument('--is-kext-only', action='store_true', help='exit 0 iff changed xnu/src/ files are 100%% external kext sources')
     ap.add_argument('--stale-ok', action='store_true')
     ap.add_argument('--list', choices=('call', 'kpi', 'hw', 'weak', 'link', 'deprecated'))
     ap.add_argument('--prune', action='store_true')
-    ap.add_argument('--slot', help='build slot directory (default: the newest finished NAMI build)')
+    ap.add_argument('--slot', help='base-kernel build slot directory (default: newest xnu-nodrivers* slot)')
     a = ap.parse_args()
 
     if a.staged and a.base:
@@ -834,13 +762,15 @@ def main():
             print('layer-audit: no xnu/src/ changes')
         return 1
 
-    now, build, kext_res = {'hw': hw(), 'weak': weak()}, None, None
+    now, kext_res = {'hw': hw(), 'weak': weak()}, None
     now['link'], link_errors = link_entries(*kext_depends())
-    if a.kexts:
+    if not a.source_only:
+        kexts_dir = os.path.expanduser(a.kexts) if a.kexts else pick_default_kexts_dir()
         changed = changed_files_from_git(staged=a.staged, base_ref=a.base) if (a.staged or a.base) else None
         kext_res = audit_kexts_dir(
-            os.path.expanduser(a.kexts),
+            kexts_dir,
             kernel_path=a.kernel,
+            slot_arg=a.slot,
             changed_files=changed,
             stale_ok=a.stale_ok,
         )
@@ -849,34 +779,14 @@ def main():
         now['deprecated'] = kext_res['deprecated']
         now['link'] |= kext_res['link']
         link_errors = kext_res['link_errors']
-    elif not a.source_only:
-        slot, objdir = pick_slot(a.slot)
-        lock = lock_slot(slot)
-        stale = stale_files(slot)
-        if stale:
-            text = f'the build in {slot} has other sources than this checkout ({len(stale)} files, e.g. {stale[0]})'
-            if not a.stale_ok or a.prune:
-                die(text + ': run `pa27 build xnu`, or use --source-only')
-            print('layer-audit: WARNING: ' + text)
-        build = Build(objdir)
-        if lock:
-            lock.close()
-        now['call'], now['kpi'] = build.calls(), build.kpi(exports())
-        now['deprecated'] = build.deprecated(deprecated_v1_symbols())
 
     if a.list:
         if a.list not in now:
-            die(f'{a.list} needs a build: leave out --source-only')
+            die(f'{a.list} needs compiled kexts: leave out --source-only')
         print('\n'.join(sorted(now[a.list])))
         return 0
 
     allow = read_allow()
-    if build and not a.check:
-        t, cols = build.table(), list(LAYERS)
-        print(f'{build.objects} objects in {objdir}\nsymbols used across layers:')
-        print('  from \\ to  ' + ''.join(f'{c:>11}' for c in cols))
-        for r in [*cols, 'apple']:
-            print(f'  {r:<10}  ' + ''.join(f'{"-" if r == c else len(t[r, c]):>11}' for c in cols))
     new = []
     for kind, entries in sorted(now.items()):
         fresh = sorted(e for e in entries if key(e) not in allow)
@@ -899,7 +809,7 @@ def main():
         elif kext_res['prelink_error'] is not None:
             print(f"\nkext-prelink error: {kext_res['prelink_error']}")
         else:
-            print(f"kexts {kext_res['kext_count']} Mach-O(s) checked (no NAMI_NO_DRIVERS kernel found for prelink)")
+            print(f"kexts {kext_res['kext_count']} Mach-O(s) checked (no base kernel found for prelink)")
     if link_errors:
         print('\nkext links (tools/nami_links.py):')
         print('\n'.join('  ' + e for e in link_errors))

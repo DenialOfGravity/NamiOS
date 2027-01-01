@@ -20,7 +20,7 @@ from .oss_pack import OSS_BIN_ALLOWLIST, OSS_LIB_ALLOWLIST
 # build target -> (what of the repository it is made from, how to build it)
 _NOT_CODE = (":(exclude,glob)**/*.md", ":(exclude,glob)**/LICENSE*", ":(exclude,glob)**/tests/**")
 TARGETS = {
-    "xnu": (("xnu/src",), "NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu main"),
+    "xnu": (("xnu/src",), "tools/agent/localbuild/build.sh xnu main"),
     "shim": (("shim",), "tools/agent/localbuild/build.sh shim main"),
     "metal-mesa": (("metal",), "tools/agent/localbuild/build.sh metal-mesa main"),
     "ios27-userland": (("phone",), "tools/agent/localbuild/build.sh ios27-userland main"),
@@ -92,7 +92,7 @@ def stage_current_builds(
     """
     if _git(repo_root, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         raise InstallerError("Uncommitted changes: a release is packed from a commit")
-    kern = current_build(repo_root, pf27_dir, "xnu", "kernel.development.nami.gz", suffix="-nodrivers")
+    kern = current_build(repo_root, pf27_dir, "xnu", "kernel.development.nami.gz")
     shim = current_build(repo_root, pf27_dir, "shim", "shim-Image.lz4")
     metal = current_build(repo_root, pf27_dir, "metal-mesa", f"bench/{metal_bundle}/{Path(metal_bundle).stem}")
     user = current_build(repo_root, pf27_dir, "ios27-userland", "var/local/bin/namictl")

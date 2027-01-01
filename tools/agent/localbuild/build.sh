@@ -51,14 +51,10 @@ SLOT_TAG=$T
 if [ "$T" = xnu ] || [ "$T" = xnu-tree ]; then
 	NSLOTS=${XNU_SLOTS:-2}
 	CHOSEN=""
-	# Slot naming: keep monolithic xnu-slot-$i separate from NAMI_NO_DRIVERS=1 slots
-	# (slot 0 = xnu-nodrivers to reuse the warm cache; slot i>0 = xnu-nodrivers-slot-$i; all flock-locked!)
+	# Driverless base kernel is the sole XNU build mode (SYS-75; NAMI_NO_DRIVERS=1 accepted as a no-op).
+	# Slot 0 = xnu-nodrivers (warm cache), slot i>0 = xnu-nodrivers-slot-$i; all flock-locked.
 	_slot_dir() {
-		if [ "${NAMI_NO_DRIVERS:-0}" = 1 ]; then
-			[ "$1" = 0 ] && echo "$WORK/xnu-nodrivers" || echo "$WORK/xnu-nodrivers-slot-$1"
-		else
-			echo "$WORK/xnu-slot-$1"
-		fi
+		[ "$1" = 0 ] && echo "$WORK/xnu-nodrivers" || echo "$WORK/xnu-nodrivers-slot-$1"
 	}
 	# 1) Prefer an idle slot that last built the same ref
 	for ((i=0; i<NSLOTS; i++)); do
@@ -87,7 +83,7 @@ if [ "$T" = xnu ] || [ "$T" = xnu-tree ]; then
 		exec 9>"$(_slot_dir "$CHOSEN").lock"
 		flock -w 1800 9 || die "all $NSLOTS xnu build slots busy after 1800 s"
 	fi
-	TW=$(_slot_dir "$CHOSEN"); R=$TW/repo; SLOT_TAG="$T${NAMI_NO_DRIVERS:+-nodrivers}-slot$CHOSEN"
+	TW=$(_slot_dir "$CHOSEN"); R=$TW/repo; SLOT_TAG="$T-nodrivers-slot$CHOSEN"
 	mkdir -p "$TW"
 	date +%s > "$TW/.last-used"; echo "$REF" > "$TW/.last-ref"
 	export XNU_SLOT_DIR=$TW XNU_SLOT_IDX=$CHOSEN XNU_SLOTS=$NSLOTS

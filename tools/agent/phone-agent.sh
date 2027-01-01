@@ -819,25 +819,8 @@ run_action() {	# one request line
 	exp-kill)
 		exp_running && kill -TERM -- "-$(cat $EXPPID)" 2>/dev/null && echo "killed (env NOT restored: check /var/local/mtl2-env)" || echo "not running";;
 	cycle)
-		cycle_running && { echo "a cycle runs already (pid $(cat $CYCPID)): cycle-status / cycle-stop"; return 1; }
-		local cargs check="" w pos=() settle=20 log
-		cargs=${rest%% -- *}; [[ $rest == *" -- "* ]] && check=${rest#* -- }
-		for w in $cargs; do case $w in settle=*) settle=${w#settle=};; *) pos+=("$w");; esac; done
-		[[ $settle =~ ^[0-9]+$ ]] || { echo "settle=SECONDS"; return 1; }
-		[ ${#pos[@]} -ge 2 ] && [ ${#pos[@]} -le 4 ] || { echo "usage: cycle NAME SRC [BASE] [CMDLINE_FILE] [settle=S] [-- CHECK]"; return 1; }
-		ok_name "${pos[0]}" || { echo "bad name (rNN...)"; return 1; }
-		[ -e "$P/${pos[0]}" ] && { echo "${pos[0]} exists: pick a new name"; return 1; }
-		[[ ${pos[1]} =~ ^(tree:)?[A-Za-z0-9._/-]+$ && ${pos[1]} != *..* ]] || { echo "bad SRC"; return 1; }
-		if [ -d "$P/${pos[1]}" ] && [[ ${pos[1]} != builds/xnu/* && ${pos[1]} != builds/xnu-tree/* ]]; then echo "SRC folder: builds/xnu/... or builds/xnu-tree/..."; return 1; fi
-		local base=${pos[2]:-} cl=${pos[3]:-}
-		[ -z "$base" ] && base=$(P="$P" python3 -I "$T/phonelog.py" flashed --name 2>/dev/null)	# the flashed baseline (pa27 flashed)
-		[ -z "$base" ] && [ -f "$P/agent/cycle-base.txt" ] && base=$(head -1 "$P/agent/cycle-base.txt" | tr -d '\r ')
-		[ "$cl" = - ] && cl=""
-		rm -f $CYCSTOP
-		log=$P/logs/cycle-${pos[0]}-$(date +%Y%m%d-%H%M%S).log
-		( IN_CYCLE=1; cycle_job "${pos[0]}" "${pos[1]}" "$base" "$cl" "$settle" "$check" ) </dev/null >"$log" 2>&1 &
-		echo $! > $CYCPID; echo "$log" > $CYCLOG
-		echo "started pid $! -> ${log#$P/}";;
+		echo "phone-agent: ERROR: 'cycle' is retired (SYS-75: monolithic XNU builds removed). Use 'pa27 kext-cycle <KEXT>' instead." >&2
+		return 1;;
 	cycle-status) cy_brief;;
 	state)
 		[[ $rest =~ ^[A-Za-z0-9._=,:/@\ +-]*$ && $rest != *..* ]] || { echo "bad arguments"; return 1; }

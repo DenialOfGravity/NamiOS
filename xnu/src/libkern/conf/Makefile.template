@@ -19,17 +19,6 @@ include $(MakeInc_def)
 CFLAGS+= -include meta_features.h -DLIBKERN_KERNEL_PRIVATE -DOSALLOCDEBUG=1
 SFLAGS+= -include meta_features.h
 
-ifeq ($(CURRENT_MACHINE_CONFIG),NAMI)
-NAMI_BEARSSL_ROOT = $(SRCROOT)/libkern/crypto/sweet_bearssl
-NAMI_BEARSSL_INC = -I$(NAMI_BEARSSL_ROOT)/inc -I$(NAMI_BEARSSL_ROOT)/src
-NAMI_CRYPTO_OBJS = nami_corecrypto.o sweet_aes_ct.o sweet_aes_ct_enc.o \
-	sweet_aes_ct_dec.o sweet_aes_ct_cbcenc.o sweet_aes_ct_cbcdec.o \
-	sweet_md5.o sweet_dec32le.o sweet_enc32le.o \
-	sweet_sha1.o sweet_dec32be.o sweet_enc32be.o
-$(foreach o,$(NAMI_CRYPTO_OBJS),$(eval $(o)_INCFLAGS = $(NAMI_BEARSSL_INC)))
-$(foreach o,$(NAMI_CRYPTO_OBJS),$(eval $(o)_CFLAGS_ADD += -mgeneral-regs-only))
-endif
-
 # Runtime support functions don't interact well with LTO (9294679)
 stack_protector.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
 

@@ -312,9 +312,60 @@ def load_image_kexts_manifest(img_dir):
 
 
 def _external_kext_sources_in_repo(sha=None):
-    """Return external kext source paths tagged config_nami_{drivers,corecrypto,amfi} at `sha` (or REPO)."""
-    opts = {'config_nami_drivers', 'config_nami_corecrypto', 'config_nami_amfi'}
+    """Return external kext source paths claimed by `kexts/**/kext.toml` at `sha` (or REPO).
+
+    Falls back to legacy `xnu/src/{bsd,iokit,libkern}/conf/files*` `config_nami_*` parsing
+    only when `kexts/` has no `kext.toml` manifests (historical pre-SYS-75 commits).
+    """
+    import tomllib
+
     out = set()
+
+    def _collect_from_toml(rel_toml, text):
+        try:
+            cfg = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return
+        kd = cfg.get('kext') if isinstance(cfg.get('kext'), dict) else cfg
+        kdir = os.path.dirname(rel_toml)
+        for raw in kd.get('sources') or ():
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            if raw.startswith('xnu/src/'):
+                out.add(raw)
+            else:
+                norm = os.path.normpath(os.path.join(kdir, raw)).replace(os.sep, '/')
+                if norm.startswith('xnu/src/'):
+                    out.add(norm)
+
+    if sha:
+        rc, listing = git_rc('ls-tree', '-r', '--name-only', sha, '--', 'kexts')
+        if rc == 0 and listing:
+            for rel in listing.splitlines():
+                rel = rel.strip()
+                if rel.endswith('/kext.toml') or rel == 'kext.toml':
+                    rc_b, blob = git_rc('show', f'{sha}:{rel}')
+                    if rc_b == 0:
+                        _collect_from_toml(rel, blob)
+    else:
+        kexts_root = os.path.join(REPO, 'kexts')
+        if os.path.isdir(kexts_root):
+            for folder, _dirs, files in os.walk(kexts_root):
+                if 'kext.toml' not in files:
+                    continue
+                fp = os.path.join(folder, 'kext.toml')
+                rel = os.path.relpath(fp, REPO).replace(os.sep, '/')
+                try:
+                    with open(fp, encoding='utf-8', errors='replace') as fh:
+                        _collect_from_toml(rel, fh.read())
+                except OSError:
+                    continue
+
+    if out:
+        return out
+
+    # Legacy fallback for historical pre-SYS-75 commits without kexts/**/kext.toml
+    opts = {'config_nami_drivers', 'config_nami_corecrypto', 'config_nami_amfi'}
     for rel_conf in (
         'xnu/src/bsd/conf/files',
         'xnu/src/iokit/conf/files.arm64',

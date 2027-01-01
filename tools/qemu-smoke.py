@@ -36,16 +36,29 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_NODRIVERS_DIR = Path.home() / "redfin27-build" / "work" / "xnu-nodrivers"
+
+
+def find_nodrivers_kernel(xnu_dir: Path = DEFAULT_NODRIVERS_DIR) -> Path | None:
+    kdir = xnu_dir / "dst" / "System" / "Library" / "Kernels"
+    if not kdir.is_dir():
+        return None
+    cfg = (os.environ.get("XNU_KERNEL_CONFIG") or os.environ.get("KERNEL_CONFIG") or "").strip().lower()
+    if cfg:
+        cand = kdir / f"kernel.{cfg}.nami"
+        if cand.is_file():
+            return cand
+    found = [
+        (p.stat().st_mtime, p)
+        for name in ("kernel.release.nami", "kernel.development.nami", "kernel.debug.nami")
+        if (p := kdir / name).is_file()
+    ]
+    return max(found)[1] if found else None
+
+
 DEFAULT_NODRIVERS_KERNEL = (
-    Path.home()
-    / "redfin27-build"
-    / "work"
-    / "xnu-nodrivers"
-    / "dst"
-    / "System"
-    / "Library"
-    / "Kernels"
-    / "kernel.development.nami"
+    find_nodrivers_kernel()
+    or (DEFAULT_NODRIVERS_DIR / "dst" / "System" / "Library" / "Kernels" / "kernel.release.nami")
 )
 DEFAULT_SHIM_IMAGE = REPO_ROOT / "shim" / "out" / "Image"
 
@@ -115,9 +128,11 @@ def build_nodrivers_kernel(out_dir: Path) -> Path:
     if r.returncode != 0:
         raise RuntimeError(f"base kernel build failed (rc={r.returncode})")
     print(f"[qemu-smoke] base kernel build ok in {time.monotonic() - t0:.1f}s", flush=True)
-    kpath = out_dir / "kernel.development.nami.gz"
-    if not kpath.is_file():
-        raise RuntimeError(f"expected kernel not found: {kpath}")
+    kcfg = (env.get("XNU_KERNEL_CONFIG") or env.get("KERNEL_CONFIG") or "RELEASE").strip().lower()
+    cands = [out_dir / f"kernel.{kcfg}.nami.gz", out_dir / "kernel.release.nami.gz", out_dir / "kernel.development.nami.gz"]
+    kpath = next((p for p in cands if p.is_file()), None)
+    if kpath is None:
+        raise RuntimeError(f"expected kernel not found in {out_dir} (checked {', '.join(p.name for p in cands)})")
     return kpath
 
 

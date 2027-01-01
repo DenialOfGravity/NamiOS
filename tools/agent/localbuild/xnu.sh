@@ -1,5 +1,5 @@
 #!/bin/bash
-# xnu.sh REPO OUT: the SWEET kernel (xnu-12377.121.6 in REPO/xnu/src, DEVELOPMENT ARM64 SWEET) on Linux.
+# xnu.sh REPO OUT: the NamiOS kernel (xnu-12377.121.6 in REPO/xnu/src, RELEASE/DEVELOPMENT ARM64 NAMI) on Linux.
 # The steps of .github/workflows/xnu.yml (blacktop/darwin-xnu-build build.sh at its pinned commit), with UniXNU's Linux
 # toolchain (setup.sh xnu-tools) in place of Xcode: patched clang, cctools ld64, mig, iig-port, xcrun/plutil shims.
 # State in $WORK/xnu: xnu/ (patched source; only files whose content changed are rewritten, so make is
@@ -13,7 +13,12 @@ SDK=${XNU_SDK_DIR:-$WORK/xnu-sdk}
 DST=$X/dst
 FR=$SDK
 XNU_TAG=xnu-12377.121.6 MACOS_VERSION=26.5 RC_DARWIN_KERNEL_VERSION=25.5.0
-KERNEL_CONFIG=${KERNEL_CONFIG:-DEVELOPMENT} ARCH_CONFIG=ARM64 MACHINE_CONFIG=${MACHINE_CONFIG:-NAMI}
+KERNEL_CONFIG=$(printf '%s' "${XNU_KERNEL_CONFIG:-${KERNEL_CONFIG:-RELEASE}}" | tr 'a-z' 'A-Z')
+case "$KERNEL_CONFIG" in
+	RELEASE|DEVELOPMENT|DEBUG|KASAN|PROFILE|SPTM) ;;
+	*) die "invalid XNU_KERNEL_CONFIG/KERNEL_CONFIG '$KERNEL_CONFIG' (expected RELEASE, DEVELOPMENT, DEBUG, ...)" ;;
+esac
+ARCH_CONFIG=ARM64 MACHINE_CONFIG=${MACHINE_CONFIG:-NAMI}
 KNAME="kernel.$(printf '%s' "$KERNEL_CONFIG" | tr A-Z a-z).$(printf '%s' "$MACHINE_CONFIG" | tr A-Z a-z)"
 DXB_REPO=https://github.com/blacktop/darwin-xnu-build DXB_SHA=663906528d1cd5ea8fde7de6f16de73db9511549
 RELEASE_URL=https://raw.githubusercontent.com/apple-oss-distributions/distribution-macOS/macos-135/release.json
@@ -319,7 +324,7 @@ DATE_SRC=${PRISTINE:-${XNU_TREE:-$R}}
 export KERNEL_BUILD_DATE=${KERNEL_BUILD_DATE:-$(TZ=UTC git -C "$DATE_SRC" log -1 --format=%cd --date=format-local:'%a %b %e %T %Z %Y')}
 export KERNEL_BUILD_OBJROOT=$XNU_TAG
 KEEP=-k; [ "${XNU_KEEP_GOING:-1}" = 0 ] && KEEP=
-say "make install ($JOBS jobs, slot ${XNU_SLOT_IDX:-legacy}) -> $X/build/build.log"
+say "make install ($KERNEL_CONFIG $ARCH_CONFIG $MACHINE_CONFIG, $JOBS jobs, slot ${XNU_SLOT_IDX:-legacy}) -> $X/build/build.log"
 ( cd "$X/xnu" && make install -j"$JOBS" -Otarget $KEEP VERBOSE=YES SDKROOT=macosx \
 	TARGET_CONFIGS="$KERNEL_CONFIG $ARCH_CONFIG $MACHINE_CONFIG" CONCISE=0 LOGCOLORS=n BUILD_WERROR=0 BUILD_LTO=0 \
 	SRCROOT="$X/xnu" OBJROOT="$X/build/xnu.obj" SYMROOT="$X/build/xnu.sym" DSTROOT="$DST" \
@@ -337,6 +342,7 @@ if [ $rc = 0 ] && [ -f "$K" ]; then
 			--kernel "$K" \
 			--obj-dir "$X/build/xnu.obj/${KERNEL_CONFIG}_${ARCH_CONFIG}_${MACHINE_CONFIG}" || die "nami_abi_hash stamp-kernel failed"
 	fi
+	rm -f "$OUT"/kernel.*.nami "$OUT"/kernel.*.nami.gz
 	gzip -9 -c "$K" > "$OUT/$KNAME.gz"
 	(cd "$(dirname "$K")" && sha256sum "$KNAME") > "$OUT/SHA256SUMS"
 	rm -f "$OUT/errors.txt" "$OUT/errors-context.txt"

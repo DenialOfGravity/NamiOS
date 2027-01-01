@@ -150,10 +150,10 @@ bsd/dev/nami/core/nami_camera.c		standard
 bsd/dev/nami/core/nami_sample.c			standard
 bsd/dev/nami/core/nami_flags.c			standard
 bsd/dev/nami/core/nami_stall_ctl.c		standard
-bsd/dev/nami/core/nami_poke.c			optional config_nami_bringup_debug
+bsd/dev/nami/core/nami_poke.c			standard
 bsd/dev/nami/core/nami_shimlog.c		standard
 bsd/dev/nami/core/nami_bootfish.c		standard
-bsd/dev/nami/core/nami_pmem.c			optional config_nami_bringup_debug
+bsd/dev/nami/core/nami_pmem.c			standard
 bsd/dev/nami/core/nami_mem.c			standard
 bsd/dev/nami/core/nami_vfs_compat.c		standard
 bsd/dev/nami/core/nami_exec_inject.c		standard

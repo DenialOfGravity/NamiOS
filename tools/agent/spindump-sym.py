@@ -108,17 +108,21 @@ def image_table(img, cache={}):
 def kernel_table(kdir):
     k = next(
         (os.path.join(kdir, n) for n in (
-            'kernel.development.nami.gz', 'kernel.release.nami.gz',
-            'kernel.development.sweet.gz', 'kernel.release.sweet.gz',
+            'kernel.release.nami.gz', 'kernel.development.nami.gz',
+            'kernel.release.nami', 'kernel.development.nami',
+            'kernel.release.sweet.gz', 'kernel.development.sweet.gz',
         ) if os.path.exists(os.path.join(kdir, n))),
         None,
     )
     if not k:
         return None, 0
-    raw = os.path.join(SYMDIR, os.path.basename(kdir.rstrip('/')) + '.kernel')
-    os.makedirs(SYMDIR, exist_ok=True)
-    if not os.path.exists(raw):
-        open(raw, 'wb').write(gzip.open(k).read())
+    if k.endswith('.gz'):
+        raw = os.path.join(SYMDIR, os.path.basename(kdir.rstrip('/')) + '.kernel')
+        os.makedirs(SYMDIR, exist_ok=True)
+        if not os.path.exists(raw):
+            open(raw, 'wb').write(gzip.open(k).read())
+    else:
+        raw = k
     nm = next((x for x in ('llvm-nm', 'nm') if subprocess.run(['which', x], capture_output=True).returncode == 0), None)
     if not nm:
         return None, 0

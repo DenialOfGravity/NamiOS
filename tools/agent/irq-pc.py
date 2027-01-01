@@ -4,7 +4,7 @@
 CPU-01: where a thread spends its CPU, from the interrupted PC that every DBG_MACH_EXCP_INTR start event carries
 (arg2 = pc, arg3 = 1 for user mode). A free sampler for kernel threads, which 'p prof' cannot see (tooling L21): the
 samples are the interrupts that hit the thread, so code that runs with interrupts masked shows up at the unmask point.
---slide: the first line of nami.power.wake_top. Kernel symbols come from BUILD_DIR/kernel.development.nami.gz, with
+--slide: the first line of nami.power.wake_top. Kernel symbols come from BUILD_DIR/kernel.{release,development}.nami(.gz), with
 drop-in .kext symbols merged via kext_syms.py when --image-dir (or the active booted image) has mkpayload.log.
 """
 import argparse, bisect, collections, gzip, importlib.util, os, re, subprocess, sys, tempfile
@@ -22,15 +22,19 @@ spec.loader.exec_module(st)
 def symbols(kdir):
     kpath = next(
         (os.path.join(kdir, n) for n in (
-            'kernel.development.nami.gz', 'kernel.release.nami.gz',
-            'kernel.development.sweet.gz', 'kernel.release.sweet.gz',
+            'kernel.release.nami.gz', 'kernel.development.nami.gz',
+            'kernel.release.nami', 'kernel.development.nami',
+            'kernel.release.sweet.gz', 'kernel.development.sweet.gz',
         ) if os.path.exists(os.path.join(kdir, n))),
-        os.path.join(kdir, 'kernel.development.nami.gz'),
+        os.path.join(kdir, 'kernel.release.nami.gz'),
     )
-    with tempfile.NamedTemporaryFile() as f:
-        f.write(gzip.open(kpath).read())
-        f.flush()
-        out = subprocess.run(['llvm-nm', '-n', '--defined-only', f.name], capture_output=True, text=True).stdout
+    if kpath.endswith('.gz'):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(gzip.open(kpath).read())
+            f.flush()
+            out = subprocess.run(['llvm-nm', '-n', '--defined-only', f.name], capture_output=True, text=True).stdout
+    else:
+        out = subprocess.run(['llvm-nm', '-n', '--defined-only', kpath], capture_output=True, text=True).stdout
     rows = [l.split() for l in out.splitlines()]
     rows = [(int(r[0], 16), r[2]) for r in rows if len(r) == 3 and r[1] in 'tTsS']
     return [r[0] for r in rows], [r[1] for r in rows]

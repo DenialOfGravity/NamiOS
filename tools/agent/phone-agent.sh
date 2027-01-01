@@ -61,7 +61,7 @@
 #   exp-stop                   stop it after the current step (STOP file; the env is restored); exp-kill: at once
 #   mkimage NAME KDIR [BASE] [CMDLINE_FILE]
 #                              tools/agent/mkimage.py: NAME/redfin-NAME.img = BASE (default from manifest/booted/flashed)
-#                              repacked with KDIR/kernel.development.nami(.gz) (shim, ADT/GPU firmware, cmdline, AVB salt
+#                              repacked with KDIR/kernel.{release,development}.nami(.gz) (shim, ADT/GPU firmware, cmdline, AVB salt
 #                              from BASE; refuses DO-NOT-BOOT / no COMPILER.txt / no "ISA check ok" / NAME existing)
 #
 #   cycle NAME SRC [BASE] [CMDLINE_FILE] [settle=S] [-- CHECK]

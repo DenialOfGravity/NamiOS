@@ -248,6 +248,7 @@ poke_line(const char *s, const char *end, unsigned lineno)
 			sweet_prof_cmd(q, end);
 			return;
 		}
+#if CONFIG_NAMI_BRINGUP_DEBUG
 		if (end - q >= 2 && q[0] == 'f' && q[1] == 's' && (end - q == 2 || q[2] == ' ' || q[2] == '\n')) {
 			/* 0997: p fs [reset] = the file server's state (bsd/dev/sweet_files.c) */
 			extern void sweet_files_cmd(const char *s, const char *end);
@@ -258,6 +259,7 @@ poke_line(const char *s, const char *end, unsigned lineno)
 			sweet_files_cmd(q, end);
 			return;
 		}
+#endif
 		if (q < end && *q >= 'a' && *q <= 'z') {
 			if (poke_p_fallback != NULL) {
 				poke_p_fallback(q, end);

@@ -54,7 +54,7 @@ SRC = os.path.join(REPO, 'xnu/src')
 ALLOW = os.path.join(REPO, 'tools/layer-audit.allow')
 WORK = os.path.expanduser(os.environ.get('REDFIN27_WORK', '~/redfin27-build/work'))
 DEFAULT_NODRIVERS_KERNEL = os.path.join(
-    WORK, 'xnu-nodrivers', 'dst', 'System', 'Library', 'Kernels', 'kernel.development.nami'
+    WORK, 'xnu-nodrivers', 'dst', 'System', 'Library', 'Kernels', 'kernel.release.nami'
 )
 LAYERS = {
     'core': 'bsd/dev/nami/core',

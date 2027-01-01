@@ -412,7 +412,7 @@ def build_and_boot_subset(
     wt = os.path.join(work_dir, 'train-src')
     kdir_abs = os.path.join(PF, kdir)
     kbin = ''
-    for kcand in ('kernel.development.nami', 'kernel.release.nami'):
+    for kcand in ('kernel.release.nami', 'kernel.development.nami'):
         kp = os.path.join(kdir_abs, kcand)
         if os.path.isfile(kp):
             kbin = kp

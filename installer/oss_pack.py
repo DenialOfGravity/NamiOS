@@ -41,8 +41,8 @@ PROPRIETARY_DENY_RE = re.compile(
 )
 
 KERNEL_FILENAMES = (
-    "kernel.development.nami",
     "kernel.release.nami",
+    "kernel.development.nami",
 )
 
 
@@ -773,19 +773,13 @@ def pack_oss_release(
     # Locate generic NAMI_NO_DRIVERS=1 kernel if not explicitly passed
     kpath = Path(generic_kernel) if generic_kernel else None
     if kpath is None:
-        default_nodrv = (
-            Path.home()
-            / "redfin27-build"
-            / "work"
-            / "xnu-nodrivers"
-            / "dst"
-            / "System"
-            / "Library"
-            / "Kernels"
-            / "kernel.development.nami"
-        )
-        if default_nodrv.is_file():
-            kpath = default_nodrv
+        kdir = Path.home() / "redfin27-build" / "work" / "xnu-nodrivers" / "dst" / "System" / "Library" / "Kernels"
+        cfg = (os.environ.get("XNU_KERNEL_CONFIG") or os.environ.get("KERNEL_CONFIG") or "").strip().lower()
+        cands = [kdir / f"kernel.{cfg}.nami"] if cfg else []
+        cands.extend(kdir / name for name in KERNEL_FILENAMES)
+        existing = [p for p in dict.fromkeys(cands) if p.is_file()]
+        if existing:
+            kpath = existing[0] if cfg and existing[0].name == f"kernel.{cfg}.nami" else max(existing, key=lambda p: p.stat().st_mtime)
 
     # Verify kernel is driverless (decompress to temp if .gz)
     with tempfile.TemporaryDirectory(prefix="namios-rel-") as td:
@@ -837,7 +831,7 @@ def pack_oss_release(
         shim_out = release_dir / "shim-Image.lz4"
         shutil.copy2(verify_stage / "shim" / "shim-Image.lz4", shim_out)
 
-        # 3. Standalone generic kernel.development.nami.gz (deterministic gzip mtime=0)
+        # 3. Standalone generic kernel.{release,development}.nami.gz (deterministic gzip mtime=0)
         kern_gz_out = release_dir / f"{staged_kern.name}.gz"
         with open(staged_kern, "rb") as fin, open(kern_gz_out, "wb") as raw_f:
             with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gzf:

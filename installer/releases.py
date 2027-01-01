@@ -37,7 +37,11 @@ def pick_release(releases: list[dict], codename: str) -> dict | None:
         return {
             "tag": rel["tag_name"], "url": rel["html_url"], "date": rel["published_at"][:10],
             "prerelease": rel["prerelease"], "abi": man.get("kpi_abi_version"), "commit": man.get("git_sha", ""),
-            "files": {"oss": entry(oss), "kexts": entry(kexts), "kernel": entry(files.get("kernel.development.nami.gz"))},
+            "files": {
+                "oss": entry(oss),
+                "kexts": entry(kexts),
+                "kernel": entry(files.get("kernel.release.nami.gz") or files.get("kernel.development.nami.gz")),
+            },
             "kexts_in_oss": man.get("device") == codename,
             "kexts": [{"name": k["name"], "version": k["version"], "size": k["size_bytes"], "sha256": k["sha256"],
                        "abi": k.get("kpi_abi_version", man.get("kpi_abi_version"))}

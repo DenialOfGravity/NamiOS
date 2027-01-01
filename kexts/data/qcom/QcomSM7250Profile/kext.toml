@@ -5,7 +5,7 @@
 
 [kext]
 name = "QcomSM7250Profile"
-version = "2.0.1"
+version = "2.0.2"
 kpi_abi_version = 2
 class = "portable"
 category = "data/qcom"

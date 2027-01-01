@@ -432,11 +432,41 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'cpu-name', 'wlan-board-data',
+    'metal-bundle', 'metal-class',
     'boot-fish', 'audio-cfg', 'audio-mic-codec', 'audio-mic-codec-addr', 'audio-mic-codec-reset-pin',
     'audio-mic-codec-ldo', 'battery-profile', 'default-boot-args', 'pmic-volup',
     'display-panel', 'panel-width-mm', 'panel-height-mm',
     'tlmm-pin-tiles', 'geni-clk-override', 'ab-backend',
 })
+
+DEFAULT_METAL_PLUGIN_NAME = 'NamiMetal'
+DEFAULT_METAL_PLUGIN_CLASS = 'NamiMetalDevice'
+_METAL_NAME_RX = re.compile(r'^[A-Za-z0-9_-]+$')
+_METAL_CLASS_RX = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+
+def resolve_metal_plugin(device_data=None):
+    """Resolve (metal_bundle_stem, metal_class) from device.toml [device] with NamiMetal defaults."""
+    dev = (device_data or {}).get('device') or {}
+    raw_bundle = str(dev.get('metal_bundle') or '').strip()
+    if raw_bundle:
+        stem = raw_bundle[:-7] if raw_bundle.endswith('.bundle') else raw_bundle
+        if not stem or not _METAL_NAME_RX.match(stem):
+            raise ValueError(
+                f"[device].metal_bundle {raw_bundle!r} must be a valid plugin name (e.g. 'NamiMetal.bundle')"
+            )
+    else:
+        stem = DEFAULT_METAL_PLUGIN_NAME
+    raw_class = str(dev.get('metal_class') or '').strip()
+    if raw_class:
+        if not _METAL_CLASS_RX.match(raw_class):
+            raise ValueError(
+                f"[device].metal_class {raw_class!r} must be a valid ObjC class name (e.g. 'NamiMetalDevice')"
+            )
+        cls = raw_class
+    else:
+        cls = DEFAULT_METAL_PLUGIN_CLASS
+    return stem, cls
 
 
 def derive_reserved_memory_carveouts(fdt_source):
@@ -831,6 +861,9 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=N
         props.append(('gpu-model', cstr(str(dev['gpu']))))
     if dev.get('cpu_name'):
         props.append(('cpu-name', cstr(str(dev['cpu_name']))))
+    metal_bundle, metal_class = resolve_metal_plugin(device_data)
+    props.append(('metal-bundle', cstr(metal_bundle)))
+    props.append(('metal-class', cstr(metal_class)))
     disp = device_data.get('display') or {}
     if disp.get('panel'):
         props.append(('display-panel', cstr(str(disp['panel']).strip())))

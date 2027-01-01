@@ -2362,10 +2362,10 @@ AppleCLCD::start(IOService *provider)
 	}
 	fLogicalW = fWidth;
 	fLogicalH = fHeight;
-	if (!native && fWidth == 1080u && fHeight == 2340u) {
+	if (!native && fWidth > 0u && fHeight > 0u) {
 		if (canvas_pt == 360u) {
-			fLogicalW = 1080u;
-			fLogicalH = 2340u;
+			fLogicalW = fWidth;
+			fLogicalH = fHeight;
 			native = 1;
 		} else if (canvas_pt == 390u) {
 			fLogicalW = 1170u;
@@ -2373,15 +2373,12 @@ AppleCLCD::start(IOService *provider)
 		} else if (canvas_pt == 320u) {
 			fLogicalW = 960u;
 			fLogicalH = 2080u;
-		} else {
+		} else if (fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
 			fLogicalW = SWEET_FB_LOGICAL_W;
 			fLogicalH = SWEET_FB_LOGICAL_H;
 		}
-	} else if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
-		fLogicalW = SWEET_FB_LOGICAL_W;
-		fLogicalH = SWEET_FB_LOGICAL_H;
 	}
-	fDotPitch = (fLogicalW == 1080u && fLogicalH == 2340u) ? 476u :
+	fDotPitch = (fLogicalW == fWidth && fLogicalH == fHeight) ? 476u :
 	    (fLogicalW == SWEET_FB_LOGICAL_W && fLogicalH == SWEET_FB_LOGICAL_H) ? SWEET_FB_DOT_PITCH :
 	    (uint32_t)((476ULL * fWidth + fLogicalW / 2u) / fLogicalW);
 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
@@ -2390,16 +2387,20 @@ AppleCLCD::start(IOService *provider)
 		sweet_mdp_ds_mode = 0;
 		sweet_mdp_lm_half = fWidth / 2u;
 		sweet_mdp_layers |= 8u; /* DSP-02: route 1:1 layers to DMA0/DMA1, freeing VIG0/VIG1 */
-	} else if (fWidth == 1080u && fHeight == 2340u) {
+	} else if (nami_mdss_ds_eligible(fWidth, fHeight, fLogicalW, fLogicalH,
+	    mdssProf != NULL && mdssProf->has_dest_scaler)) {
 		uint32_t ds = 1;
 		PE_parse_boot_argn("sweetmdpds", &ds, sizeof(ds));
 		if (ds != 0) {
-			/* DSP-07 B.4 / DSP-09 C: SM7250 DPU 6.2 requires symmetric LM0==LM1 widths */
+			/* DSP-07 B.4 / DSP-09 C / SYS-67: symmetric LM0==LM1 widths for active panel */
 			sweet_mdp_ds_phase = 0;
 			sweet_mdp_ds_mode = 1;                          /* DSP-04: validated again at the first take */
 			sweet_mdp_lm_half = (fLogicalW + 1u) >> 1;      /* 563 / 585 / 480 */
 			sweet_mdp_layers |= 8u;                         /* full-canvas 1:1 layers on DMA0/DMA1 */
 		}
+	} else {
+		sweet_mdp_ds_mode = 0;
+		sweet_mdp_lm_half = fWidth / 2u;
 	}
 	if ((fLogicalW != SWEET_FB_LOGICAL_W || fLogicalH != SWEET_FB_LOGICAL_H) && provider != NULL) {
 		/*
@@ -5112,22 +5113,58 @@ sweet_fb_panel_dma(int on)
 	sweet_flip_give();
 }
 
-/* ABL scans out through VIG0 + VIG1 (540 columns each); after DSP-07 A.1 restore uses DMA0 Source Split. */
+static struct nami_mdss_warm_pipes sweet_flip_warm;
+static bool sweet_flip_warm_probed;
+
+/* SYS-67: probe ABL's active CTL0 warm-handoff pipes (1-pipe VIG0, 2-pipe VIG0+VIG1, or DMA0/1). Caller holds sweet_flip_lock. */
+static void
+sweet_fb_probe_warm_pipes_locked(void)
+{
+	if (sweet_flip_warm_probed) {
+		return;
+	}
+	const struct nami_mdss_profile *prof = sweet_mdss_profile();
+	uint32_t max_vigs = prof != NULL ? prof->num_vigs : 2u;
+	uint32_t max_dmas = prof != NULL ? prof->num_dmas : 2u;
+	uint32_t ctl_l0 = sweet_mdp_rd(MDP_CTL(0) + 0x00);
+	uint32_t ctl_l1 = sweet_mdp_rd(MDP_CTL(0) + 0x04);
+	uint32_t src0[4] = { 0, 0, 0, 0 };
+	uint32_t out_sz[4] = { 0, 0, 0, 0 };
+	for (uint32_t p = 0; p < 4u; p++) {
+		if ((p < 2u && p >= max_vigs) || (p >= 2u && (p - 2u) >= max_dmas)) {
+			continue;
+		}
+		uint32_t base = sweet_mdp_pipe_base(p);
+		src0[p] = sweet_mdp_rd(base + SSPP_SRC0);
+		out_sz[p] = sweet_mdp_rd(base + SSPP_OUT_SIZE);
+	}
+	nami_mdss_probe_warm_pipes(ctl_l0, ctl_l1, src0, out_sz, max_vigs, max_dmas, &sweet_flip_warm);
+	sweet_flip_warm_probed = true;
+}
+
+/* ABL scans out through probed warm-handoff pipes (e.g. VIG0+VIG1 on Pixel 5); after DSP-07 A.1 restore uses DMA0. */
 static void
 sweet_fb_panel_stride(uint32_t stride)
 {
 	if (sweet_mdss_profile() == NULL) {
 		return;         /* SYS-60: no matching display.mdss profile */
 	}
-	if (sweet_flip_on_dma) {
+	sweet_flip_take();
+	bool on_dma = sweet_flip_on_dma;
+	uint32_t n_pipes = 0;
+	if (on_dma) {
 		sweet_mdp_wr(MDP_DMA(0) + SSPP_YSTRIDE0, stride);
 		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_DMA0);
 	} else {
-		sweet_mdp_wr(MDP_VIG(0) + SSPP_YSTRIDE0, stride);
-		sweet_mdp_wr(MDP_VIG(1) + SSPP_YSTRIDE0, stride);
-		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_VIG01);
+		sweet_fb_probe_warm_pipes_locked();
+		n_pipes = sweet_flip_warm.count;
+		for (uint32_t i = 0; i < n_pipes; i++) {
+			sweet_mdp_wr(sweet_mdp_pipe_base(sweet_flip_warm.pipes[i]) + SSPP_YSTRIDE0, stride);
+		}
+		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, sweet_flip_warm.flush_mask);
 	}
-	IOLog("SWEET FB: panel stride %u%s\n", stride, sweet_flip_on_dma ? " (dma0)" : "");
+	sweet_flip_give();
+	IOLog("SWEET FB: panel stride %u%s\n", stride, on_dma ? " (dma0)" : (n_pipes == 1u ? " (1-pipe)" : ""));
 }
 
 /* DSP-17: the panel goes back to the first buffer while blanked (before sweet_scan_leave restores DMA0). */
@@ -5141,8 +5178,9 @@ sweet_fb_panel_reset_front(void)
 }
 
 /*
- * nami_display_gpu_ops.flip: point the pipes at `to` and flush CTL0; with ABL's autorefresh the next frame start
- * latches both pipes at once, so the panel never shows a half-drawn frame. The GPU driver holds its lock.
+ * nami_display_gpu_ops.flip: point the active warm-handoff pipes at `to` and flush CTL0; with ABL's autorefresh
+ * the next frame start latches all probed pipes at once, so the panel never shows a half-drawn frame.
+ * The GPU driver holds its lock.
  */
 static bool
 sweet_fb_flip(uint64_t from, uint64_t to)
@@ -5156,11 +5194,13 @@ sweet_fb_flip(uint64_t from, uint64_t to)
 		sweet_mdp_wr(MDP_DMA(0) + SSPP_SRC0, (uint32_t)to);
 		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_DMA0);
 	} else {
-		for (uint32_t p = 0; p < 2; p++) {
-			uint32_t a = sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC0);
-			sweet_mdp_wr(MDP_VIG(p) + SSPP_SRC0, (uint32_t)(a - (uint32_t)from + (uint32_t)to));
+		sweet_fb_probe_warm_pipes_locked();
+		for (uint32_t i = 0; i < sweet_flip_warm.count; i++) {
+			uint32_t base = sweet_mdp_pipe_base(sweet_flip_warm.pipes[i]);
+			uint32_t a = sweet_mdp_rd(base + SSPP_SRC0);
+			sweet_mdp_wr(base + SSPP_SRC0, (uint32_t)(a - (uint32_t)from + (uint32_t)to));
 		}
-		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, MDP_FLUSH_VIG01);
+		sweet_mdp_wr(MDP_CTL(0) + MDP_CTL_FLUSH, sweet_flip_warm.flush_mask);
 	}
 	sweet_flip_abs = mach_absolute_time();
 	sweet_flip_give();
@@ -5173,7 +5213,8 @@ sweet_fb_flip_state(void)
 {
 	int st = NAMI_DISPLAY_FLIP_LATCHED;
 	sweet_flip_take();
-	uint32_t fbit = sweet_flip_on_dma ? MDP_FLUSH_DMA0 : MDP_FLUSH_VIG01;
+	uint32_t fbit = sweet_flip_on_dma ? MDP_FLUSH_DMA0 :
+	    (sweet_flip_warm_probed && sweet_flip_warm.flush_mask != 0u ? sweet_flip_warm.flush_mask : MDP_FLUSH_VIG01);
 	if (sweet_flip_abs != 0 && (sweet_mdp_rd(MDP_CTL(0) + MDP_CTL_FLUSH) & fbit)) {
 		uint64_t ns;
 		absolutetime_to_nanoseconds(mach_absolute_time() - sweet_flip_abs, &ns);
@@ -6038,7 +6079,7 @@ sweet_mdp_take(AppleCLCD *fb, const char *what)
 		/* DSP-04 + DSP-07 B.6: not the hardware measured on rdsp02d: VIG scaling from now on */
 		sweet_mdp_ds_mode = 0;
 		sweet_mdp_layers &= ~8u;
-		sweet_mdp_lm_half = 540;
+		sweet_mdp_lm_half = fb->fWidth ? (fb->fWidth / 2u) : 540u;
 		sweet_fb_mdp_hold(0);
 		sweet_mdp_busy = false;
 		return false;
@@ -8761,20 +8802,25 @@ AppleCLCD::applyCanvasSize(uint32_t w, uint32_t h, const char *who)
 	IOLockLock(fLock);
 	fLogicalW = w;
 	fLogicalH = h;
-	fDotPitch = (w == 1080u && h == 2340u) ? 476u :
+	fDotPitch = (w == fWidth && h == fHeight) ? 476u :
 	    (w == SWEET_FB_LOGICAL_W && h == SWEET_FB_LOGICAL_H) ? SWEET_FB_DOT_PITCH :
 	    (uint32_t)((476ULL * fWidth + w / 2u) / w);
 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+	const struct nami_mdss_profile *mdssProf = sweet_mdss_profile();
 	if (w == fWidth && h == fHeight) {
 		sweet_mdp_ds_mode = 0;
 		sweet_mdp_lm_half = fWidth / 2u;
 		sweet_mdp_layers |= 8u;
-	} else if (fWidth == 1080u && fHeight == 2340u) {
+	} else if (nami_mdss_ds_eligible(fWidth, fHeight, w, h,
+	    mdssProf != NULL && mdssProf->has_dest_scaler)) {
 		sweet_mdp_ds_phase = 0;
 		sweet_mdp_ds_mode = 1;
 		sweet_mdp_lm_half = (w + 1u) >> 1;
 		sweet_mdp_layers |= 8u;
+	} else {
+		sweet_mdp_ds_mode = 0;
+		sweet_mdp_lm_half = fWidth / 2u;
 	}
 	fDirty = true;
 	IOLockUnlock(fLock);
@@ -11728,7 +11774,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 		uint32_t w = a, h = b;
 		if (b == 0) {
 			if (a == 360u) {
-				w = 1080u; h = 2340u;
+				w = fWidth; h = fHeight;
 			} else if (a == 375u) {
 				w = 1125u; h = 2436u;
 			} else if (a == 390u) {

@@ -59,43 +59,185 @@
 extern "C" {
 void proc_selfname(char *buf, int size);
 int proc_selfpid(void);
-bool sweet_gpu_ready(void);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
-int sweet_gpu_window_alloc(uint64_t *base, uint64_t *size);
-void sweet_gpu_window_free(uint64_t base);
-int sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
-int sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions);
-void sweet_gpu_unmap_at(uint64_t iova, uint64_t len);
-uint32_t sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, uint32_t flags, bool *busy);  /* 1104: flags */
-unsigned sweet_gpu_submit_ring_for(uint32_t submit_flags); /* GPU-54 */
-bool sweet_gpu_fence_done(uint32_t fence);              /* GPU-54 G4.2 */
-bool sweet_gpu_check_throttled(int pid, unsigned ring); /* GPU-54 G4.3 */
-unsigned sweet_gpu_ibmax(void);         /* 1038: kern.sweet_gpu_ibmax */
-int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
-void sweet_gpu_event_signal_on_fence(void *ev, uint64_t value, uint32_t fence); /* GPU-54 G1.4 */
-void sweet_gpu_event_drain_done(void);                                          /* GPU-54 G1.4 */
-bool sweet_gpu_lost(uint64_t *epoch, uint32_t last_fence);
-bool sweet_gpu_lost_spare(uint64_t *epoch, uint32_t last_fence, int self_pid, uint32_t *spared);
-uint64_t sweet_gpu_recoveries(void);
-uint64_t sweet_gpu_suspends(void);
-uint64_t sweet_gpu_timestamp(void);
-int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
-int sweet_gpu_pool_alloc_owned(uint64_t bytes, uint64_t *pa, int owner, int *zeroed);
-int sweet_gpu_pool_alloc_owned_quiet(uint64_t bytes, uint64_t *pa, int owner, int *zeroed, bool quiet);
-int sweet_gpu_pool_alloc_sg(uint64_t bytes, uint64_t *pas, uint64_t *lens, uint32_t max_segs, uint32_t *nseg_out, int owner, int *zeroed);
-void sweet_gpu_pool_free_sg(const uint64_t *pas, const uint64_t *lens, uint32_t nseg);   /* 1315 */
-uint64_t sweet_gpu_pool_avail(void);
-void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
-uint64_t sweet_gpu_pool_largest(void);                                  /* 1097 */
-void sweet_gpu_pool_limits(uint32_t *cap_mb, uint32_t *reserve_mb);     /* 1097: kern.sweet_gpu_cap_mb / _reserve_mb */
-void sweet_gpu_pool_dump(const char *why);                              /* 1097 */
-void sweet_mtl_clients_log(void);                                       /* 1097: below */
-uint64_t sweet_mtl_reuse_drain_all(void);                               /* 1097: below */
-uint64_t sweet_mtl_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_system, bool manual); /* GPU-54 G4.2 */
-void sweet_mtl_reclaim_stats(char *buf, size_t len);                    /* GPU-54 G4.2 */
-void sweet_accel_gpustats(int on, uint32_t dev, uint32_t ren, uint32_t til, uint64_t inuse, uint64_t alloc,
-    uint64_t rec);                                                      /* 1159: below */
-extern uint32_t sweet_mtl_drainall;                                     /* 1097: kern.sweet_gpu_pool_drainall (sweet_gpu.c) */
+}
+
+/* SYS-67: generic wrappers over core/nami_gpu.h nami_gpu_accel_ops (zero direct qcom/ calls). */
+static inline int
+accel_window_alloc(uint64_t *base, uint64_t *size)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->window_alloc != NULL) ? ops->window_alloc(base, size) : ENODEV;
+}
+
+static inline void
+accel_window_free(uint64_t base)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	if (ops != NULL && ops->window_free != NULL) {
+		ops->window_free(base);
+	}
+}
+
+static inline int
+accel_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->map_at_prot != NULL) ? ops->map_at_prot(iova, pages, npages, permissions) : ENODEV;
+}
+
+static inline void
+accel_unmap_at(uint64_t iova, uint64_t len)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	if (ops != NULL && ops->unmap_at != NULL) {
+		ops->unmap_at(iova, len);
+	}
+}
+
+static inline uint32_t
+accel_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, uint32_t flags, bool *busy)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->submit_v2 != NULL) ? ops->submit_v2(iova, dwords, n, flags, busy) : 0u;
+}
+
+static inline unsigned
+accel_submit_ring_for(uint32_t submit_flags)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->submit_ring_for != NULL) ? ops->submit_ring_for(submit_flags) : 0u;
+}
+
+static inline bool
+accel_check_throttled(int pid, unsigned ring)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->check_throttled != NULL) ? ops->check_throttled(pid, ring) : false;
+}
+
+static inline unsigned
+accel_ibmax(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->ibmax != NULL) ? ops->ibmax() : NativeAdrenoAbiMaxBuffers;
+}
+
+static inline void
+accel_event_signal_on_fence(void *ev, uint64_t value, uint32_t fence)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	if (ops != NULL && ops->event_signal_on_fence != NULL) {
+		ops->event_signal_on_fence(ev, value, fence);
+	} else if (ev != NULL) {
+		nami_shared_event_release(ev);
+	}
+}
+
+static inline void
+accel_event_drain_done(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	if (ops != NULL && ops->event_drain_done != NULL) {
+		ops->event_drain_done();
+	}
+}
+
+static inline bool
+accel_lost(uint64_t *epoch, uint32_t last_fence)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->lost != NULL) ? ops->lost(epoch, last_fence) : false;
+}
+
+static inline bool
+accel_lost_spare(uint64_t *epoch, uint32_t last_fence, int self_pid, uint32_t *spared)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->lost_spare != NULL) ? ops->lost_spare(epoch, last_fence, self_pid, spared) : false;
+}
+
+static inline uint64_t
+accel_recoveries(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->recoveries != NULL) ? ops->recoveries() : 0ULL;
+}
+
+static inline uint64_t
+accel_suspends(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->suspends != NULL) ? ops->suspends() : 0ULL;
+}
+
+static inline uint64_t
+accel_timestamp(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->timestamp != NULL) ? ops->timestamp() : 0ULL;
+}
+
+static inline int
+accel_pool_alloc_owned_quiet(uint64_t bytes, uint64_t *pa, int owner, int *zeroed, bool quiet)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->pool_alloc_owned_quiet != NULL)
+	    ? ops->pool_alloc_owned_quiet(bytes, pa, owner, zeroed, quiet) : ENODEV;
+}
+
+static inline int
+accel_pool_alloc_sg(uint64_t bytes, uint64_t *pas, uint64_t *lens, uint32_t max_segs, uint32_t *nseg_out, int owner, int *zeroed)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->pool_alloc_sg != NULL)
+	    ? ops->pool_alloc_sg(bytes, pas, lens, max_segs, nseg_out, owner, zeroed) : ENODEV;
+}
+
+static inline void
+accel_pool_free_sg(const uint64_t *pas, const uint64_t *lens, uint32_t nseg)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	if (ops != NULL && ops->pool_free_sg != NULL) {
+		ops->pool_free_sg(pas, lens, nseg);
+	}
+}
+
+static inline uint64_t
+accel_pool_avail(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->pool_avail != NULL) ? ops->pool_avail() : 0ULL;
+}
+
+static inline uint64_t
+accel_pool_largest(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->pool_largest != NULL) ? ops->pool_largest() : 0ULL;
+}
+
+static inline void
+accel_pool_limits(uint32_t *cap_mb, uint32_t *reserve_mb)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	if (ops != NULL && ops->pool_limits != NULL) {
+		ops->pool_limits(cap_mb, reserve_mb);
+	} else {
+		if (cap_mb != NULL) {
+			*cap_mb = 0;
+		}
+		if (reserve_mb != NULL) {
+			*reserve_mb = 0;
+		}
+	}
+}
+
+static inline uint32_t
+accel_pool_flags(void)
+{
+	const struct nami_gpu_accel_ops *ops = nami_gpu_accel();
+	return (ops != NULL && ops->pool_flags != NULL) ? ops->pool_flags() : 0u;
 }
 
 #define SWEET_V2_OPEN_TYPE      0x4147  /* the darwin backend's default ('AG', as the AGX plugin's) */
@@ -217,18 +359,35 @@ NamiAccelerator::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	/* Native Adreno Metal driver (metal/): /System/Library/Extensions/NamiMetal.bundle, class NamiMetalDevice. */
+	/* SYS-67: read Metal plugin bundle & class from /chosen/nami-board, falling back to NamiMetal/NamiMetalDevice. */
+	char metal_bundle[64];
+	char metal_class[64];
+	if (!nami_board_prop_str("metal-bundle", metal_bundle, sizeof(metal_bundle)) || metal_bundle[0] == '\0') {
+		strlcpy(metal_bundle, "NamiMetal", sizeof(metal_bundle));
+	} else {
+		size_t blen = strlen(metal_bundle);
+		if (blen > 7u && strcmp(metal_bundle + blen - 7u, ".bundle") == 0) {
+			metal_bundle[blen - 7u] = '\0';
+		}
+		if (metal_bundle[0] == '\0') {
+			strlcpy(metal_bundle, "NamiMetal", sizeof(metal_bundle));
+		}
+	}
+	if (!nami_board_prop_str("metal-class", metal_class, sizeof(metal_class)) || metal_class[0] == '\0') {
+		strlcpy(metal_class, "NamiMetalDevice", sizeof(metal_class));
+	}
 	const char *gpu_model = nami_board_gpu_model();
-	setProperty("model", (gpu_model != NULL && gpu_model[0] != '\0') ? gpu_model : "Adreno");
+	setProperty("model", (gpu_model != NULL && gpu_model[0] != '\0') ? gpu_model : "NamiGPU");
 	setProperty(kIOUserClientClassKey, "NamiAcceleratorUserClient");
-	setProperty("MetalPluginName", "NamiMetal");
-	setProperty("MetalPluginClassName", "NamiMetalDevice");
-	setProperty("IOGLBundleName", "NamiMetal");
+	setProperty("MetalPluginName", metal_bundle);
+	setProperty("MetalPluginClassName", metal_class);
+	setProperty("IOGLBundleName", metal_bundle);
 	sweet_mtl_service = this;
 	nami_gpu_caps_set_observer(sweet_accel_publish_caps);
 	sweet_mtl_surface_mem_register();               /* before registerService(): no client can exist yet */
 	registerService();
-	IOLog("NAMI MTL: IOAcceleratorES published (MetalPluginName NamiMetal)\n");
+	IOLog("NAMI MTL: IOAcceleratorES published (MetalPluginName %s, MetalPluginClassName %s)\n",
+	    metal_bundle, metal_class);
 	return true;
 }
 
@@ -269,10 +428,10 @@ class NamiAcceleratorUserClient : public IOUserClient {
 	uint32_t fPurgedCount;          /* GPU-54 G4.2: Empty (reclaimed) pool BOs awaiting BoFree (fLock) */
 	uint32_t fSubmitsInFlight;      /* GPU-54 G4.2: submits between submit_v2 and fLastFence update (atomic) */
 	bool v2PoolAllowed(uint64_t len);
-	friend void sweet_mtl_clients_log(void);
-	friend uint64_t sweet_mtl_reuse_drain_all(void);
-	friend uint64_t sweet_mtl_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_system, bool manual);
-	friend void sweet_mtl_reclaim_stats(char *buf, size_t len);
+	friend void nami_gpu_accel_clients_log(void);
+	friend uint64_t nami_gpu_accel_reuse_drain_all(void);
+	friend uint64_t nami_gpu_accel_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_system, bool manual);
+	friend void nami_gpu_accel_reclaim_stats(char *buf, size_t len);
 	friend uint32_t sweet_mtl_evict_surface(uint32_t surf_id, uint64_t surf_pa, uint64_t token);
 	friend uint32_t sweet_mtl_reback_surface(uint32_t surf_id, IOMemoryDescriptor *mem, uint64_t surf_pa, uint64_t token);
 
@@ -383,11 +542,11 @@ sweet_mtl_registry_remove(NamiAcceleratorUserClient *c)
 }
 
 /* One klog line per open v2 client (the end of sweet_gpu_pool_dump). Counters read without the client's lock. */
-void
-sweet_mtl_clients_log(void)
+extern "C" void
+nami_gpu_accel_clients_log(void)
 {
 	uint32_t cap, reserve, n = 0;
-	sweet_gpu_pool_limits(&cap, &reserve);
+	accel_pool_limits(&cap, &reserve);
 	if (sweet_mtl_reg_lock == NULL) {
 		IOLog("SWEET MTL: pool clients: none yet (cap %u MB, reserve %u MB)\n", cap, reserve);
 		return;
@@ -408,8 +567,8 @@ sweet_mtl_clients_log(void)
 }
 
 /* Every client's reuse cache back to the pool: the bytes given back. Callers hold no client lock. */
-uint64_t
-sweet_mtl_reuse_drain_all(void)
+extern "C" uint64_t
+nami_gpu_accel_reuse_drain_all(void)
 {
 	uint64_t got = 0;
 	if (sweet_mtl_reg_lock == NULL) {
@@ -563,11 +722,11 @@ NamiAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID, UIn
 	fBOCap = 256;
 	fBO = IONewZero(SweetV2BO, fBOCap);
 	fPageBuf = IONew(uint64_t, SWEET_V2_PAGEBUF);
-	if (fBO == NULL || fPageBuf == NULL || sweet_gpu_window_alloc(&fWinBase, &fWinSize)) {
+	if (fBO == NULL || fPageBuf == NULL || accel_window_alloc(&fWinBase, &fWinSize)) {
 		IOLog("SWEET MTL: v2 client: no GPU window\n");
 		return false;
 	}
-	uint64_t ep = sweet_gpu_recoveries();
+	uint64_t ep = accel_recoveries();
 	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
 		fEpoch[r] = ep;
 		fLastFence[r] = 0;
@@ -595,7 +754,7 @@ NamiAcceleratorUserClient::v2PoolAllowed(uint64_t len)
 {
 	/* 1097: cap and reserve are kern.sweet_gpu_cap_mb / kern.sweet_gpu_reserve_mb (live; boot-args give the start values) */
 	uint32_t cap_mb, reserve_mb;
-	sweet_gpu_pool_limits(&cap_mb, &reserve_mb);
+	accel_pool_limits(&cap_mb, &reserve_mb);
 	if (fSystem) {
 		return true;
 	}
@@ -604,7 +763,7 @@ NamiAcceleratorUserClient::v2PoolAllowed(uint64_t len)
 	const char *why = NULL;
 
 	/* GPU-48 B1: protect fPoolBytes, fReuseBytes, and v2ReuseDrain() with fLock, then unlock BEFORE
-	 * calling sweet_mtl_reuse_drain_all() to preserve strict lock order sweet_mtl_reg_lock -> c->fLock. */
+	 * calling nami_gpu_accel_reuse_drain_all() to preserve strict lock order sweet_mtl_reg_lock -> c->fLock. */
 	IOLockLock(fLock);
 	if (cap_mb != 0 && fPoolBytes + fReuseBytes + len > cap) {
 		/* GPU-36: charge fReuseBytes against cap_mb; drain own reuse cache first before refusing */
@@ -623,17 +782,18 @@ NamiAcceleratorUserClient::v2PoolAllowed(uint64_t len)
 	}
 	IOLockUnlock(fLock);
 
-	if (why == NULL && sweet_gpu_pool_avail() < len + reserve) {
+	if (why == NULL && accel_pool_avail() < len + reserve) {
 		/* 1097: other clients' reuse caches count as used; give them back before refusing */
-		if (sweet_mtl_drainall != 0 && sweet_mtl_reuse_drain_all() != 0 &&
-		    sweet_gpu_pool_avail() >= len + reserve) {
+		if ((accel_pool_flags() & NAMI_GPU_POOL_FLAG_DRAINALL) != 0 &&
+		    nami_gpu_accel_reuse_drain_all() != 0 &&
+		    accel_pool_avail() >= len + reserve) {
 			return true;
 		}
 		/* GPU-54 G4.2: sweep idle Volatile BOs from non-system clients before hitting compositor reserve */
-		uint64_t avail_now = sweet_gpu_pool_avail();
+		uint64_t avail_now = accel_pool_avail();
 		if (avail_now < len + reserve &&
-		    sweet_mtl_reclaim_idle((len + reserve) - avail_now, false, false, false) != 0 &&
-		    sweet_gpu_pool_avail() >= len + reserve) {
+		    nami_gpu_accel_reclaim_idle((len + reserve) - avail_now, false, false, false) != 0 &&
+		    accel_pool_avail() >= len + reserve) {
 			return true;
 		}
 		why = "the compositor's reserve (kern.sweet_gpu_reserve_mb)";
@@ -654,7 +814,7 @@ NamiAcceleratorUserClient::v2PoolAllowed(uint64_t len)
 		IOLockUnlock(fLock);
 		if (log_it) {
 			IOLog("SWEET MTL: v2 %s: %llu MB buffer refused #%u (holds %llu MB, %llu MB of the pool free, largest block %llu KB): %s\n",
-			    fName, len >> 20, refused, pool_bytes >> 20, sweet_gpu_pool_avail() >> 20, sweet_gpu_pool_largest() >> 10, why);
+			    fName, len >> 20, refused, pool_bytes >> 20, accel_pool_avail() >> 20, accel_pool_largest() >> 10, why);
 		}
 	}
 	return why == NULL;
@@ -676,11 +836,11 @@ NamiAcceleratorUserClient::free(void)
 	 * writes them: wait for its last fence first.
 	 */
 	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
-		if (fLastFence[r] != 0 && sweet_gpu_wait_fence_ns(fLastFence[r], 2000000000ULL)) {
+		if (fLastFence[r] != 0 && nami_gpu_wait_fence_ns(fLastFence[r], 2000000000ULL)) {
 			IOLog("SWEET MTL: client freed with ring %u fence 0x%x still pending\n", r, fLastFence[r]);
 		}
 	}
-	sweet_gpu_event_drain_done();   /* GPU-54 G1.4: fire completed shared-event signals before client teardown */
+	accel_event_drain_done();       /* GPU-54 G1.4: fire completed shared-event signals before client teardown */
 	nami_surface_gpu_kick();        /* 1258: its jobs have landed (or were reset): their surface holds go now */
 	if (fV2) {
 		sweet_mtl_registry_remove(this);        /* 1097: before anything it holds goes */
@@ -699,7 +859,7 @@ NamiAcceleratorUserClient::free(void)
 		fPageBuf = NULL;
 	}
 	if (fWinSize != 0) {
-		sweet_gpu_window_free(fWinBase);
+		accel_window_free(fWinBase);
 		fWinSize = 0;
 	}
 	if (fLock != NULL) {
@@ -834,10 +994,10 @@ sweet_pool_free_backing(uint64_t pa, uint64_t len, IOAddressRange *sg_ranges, ui
 			pas[i] = sg_ranges[i].address;
 			lens[i] = sg_ranges[i].length;
 		}
-		sweet_gpu_pool_free_sg(pas, lens, n);
+		accel_pool_free_sg(pas, lens, n);
 		IODelete(sg_ranges, IOAddressRange, sg_count);
 	} else {
-		sweet_gpu_pool_free(pa, len);
+		nami_gpu_pool_free(pa, len);
 	}
 }
 
@@ -890,7 +1050,7 @@ NamiAcceleratorUserClient::v2ReclaimOwnLocked(uint64_t target_bytes, bool force_
 		}
 		bool in_flight = false;
 		for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
-			if (bo->lastFence[r] != 0 && !sweet_gpu_fence_done(bo->lastFence[r])) {
+			if (bo->lastFence[r] != 0 && !nami_gpu_fence_done(bo->lastFence[r])) {
 				in_flight = true;
 				break;
 			}
@@ -909,7 +1069,7 @@ NamiAcceleratorUserClient::v2ReclaimOwnLocked(uint64_t target_bytes, bool force_
 		IOAddressRange *sg = bo->sg_ranges;
 		uint32_t sgc = bo->sg_count;
 		if (bo->iova != 0) {
-			sweet_gpu_unmap_at(bo->iova, bo->bytes);
+			accel_unmap_at(bo->iova, bo->bytes);
 		}
 		bo->md->release();
 		sweet_pool_free_backing(pa, len, sg, sgc);
@@ -940,8 +1100,8 @@ NamiAcceleratorUserClient::v2ReclaimOwnLocked(uint64_t target_bytes, bool force_
 	return got;
 }
 
-uint64_t
-sweet_mtl_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_system, bool manual)
+extern "C" uint64_t
+nami_gpu_accel_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_system, bool manual)
 {
 	sweet_zombie_sweep();
 	__atomic_fetch_add(&sweet_reclaim_sweeps, 1ULL, __ATOMIC_RELAXED);
@@ -978,8 +1138,8 @@ sweet_mtl_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_syste
 	return got;
 }
 
-void
-sweet_mtl_reclaim_stats(char *buf, size_t len)
+extern "C" void
+nami_gpu_accel_reclaim_stats(char *buf, size_t len)
 {
 	uint32_t live_vol_bos = 0, purged_bos = 0;
 	uint64_t live_vol_bytes = 0;
@@ -1071,7 +1231,7 @@ NamiAcceleratorUserClient::v2Release(SweetV2BO *bo)
 		fVolatileCount--;
 	}
 	if (bo->iova != 0) {
-		sweet_gpu_unmap_at(bo->iova, bo->bytes);
+		accel_unmap_at(bo->iova, bo->bytes);
 	}
 	if (bo->imported) {
 		fImportFrees++;
@@ -1153,7 +1313,7 @@ NamiAcceleratorUserClient::v2MapPages(SweetV2BO *bo, uint64_t iova, uint32_t per
 				fPageBuf[n] = pa;
 			}
 		}
-		if (r == kIOReturnSuccess && sweet_gpu_map_at_prot(iova + start, fPageBuf, n, permissions)) {
+		if (r == kIOReturnSuccess && accel_map_at_prot(iova + start, fPageBuf, n, permissions)) {
 			r = kIOReturnNoResources;
 		}
 	}
@@ -1161,7 +1321,7 @@ NamiAcceleratorUserClient::v2MapPages(SweetV2BO *bo, uint64_t iova, uint32_t per
 		bo->iova = iova;
 		bo->permissions = permissions;
 	} else {
-		sweet_gpu_unmap_at(iova, bo->bytes);
+		accel_unmap_at(iova, bo->bytes);
 	}
 	return r;
 }
@@ -1259,25 +1419,25 @@ NamiAcceleratorUserClient::v2AllocBo(uint64_t bytes, uint32_t align_log2, uint32
 	if (md == NULL) {
 		int zeroed = 0;         /* 1315: the buddy pool zeroed it (or it holds only this process's old bytes) */
 		bool allow_sg = (contiguous == 0);
-		if (sweet_gpu_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, true)) {
+		if (accel_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, true)) {
 			IOLockLock(fLock);
 			v2ReuseDrain();		/* give the cache back and try once more */
 			IOLockUnlock(fLock);
-			if (sweet_gpu_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, true)) {
+			if (accel_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, true)) {
 				/* 1097: then every other client's cache (kern.sweet_gpu_pool_drainall), once more */
-				uint64_t back = sweet_mtl_drainall != 0 ? sweet_mtl_reuse_drain_all() : 0;
-				bool alloc_ok = (back != 0 && sweet_gpu_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, true) == 0);
+				uint64_t back = (accel_pool_flags() & NAMI_GPU_POOL_FLAG_DRAINALL) != 0 ? nami_gpu_accel_reuse_drain_all() : 0;
+				bool alloc_ok = (back != 0 && accel_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, true) == 0);
 				if (!alloc_ok) {
 					/* GPU-54 G4.2: sweep idle Volatile BOs across all clients before SG fallback / OOM */
-					uint64_t reclaimed = sweet_mtl_reclaim_idle(len, false, true, false);
+					uint64_t reclaimed = nami_gpu_accel_reclaim_idle(len, false, true, false);
 					back += reclaimed;
-					alloc_ok = (reclaimed != 0 && sweet_gpu_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, allow_sg) == 0);
+					alloc_ok = (reclaimed != 0 && accel_pool_alloc_owned_quiet(len, &pa, fPid, &zeroed, allow_sg) == 0);
 				}
 				if (!alloc_ok) {
 					/* GPU-16: fall back to non-contiguous scatter-gather chunks mapped via SMMU + IOAddressRange */
 					uint64_t pas[SWEET_V2_SG_MAX], lens[SWEET_V2_SG_MAX];
 					uint32_t nseg = 0;
-					if (!allow_sg || sweet_gpu_pool_alloc_sg(len, pas, lens, SWEET_V2_SG_MAX, &nseg, fPid, &zeroed) != 0 || nseg == 0) {
+					if (!allow_sg || accel_pool_alloc_sg(len, pas, lens, SWEET_V2_SG_MAX, &nseg, fPid, &zeroed) != 0 || nseg == 0) {
 						IOLockLock(fLock);
 						fRefused++;
 						uint32_t refused = fRefused;
@@ -1286,7 +1446,7 @@ NamiAcceleratorUserClient::v2AllocBo(uint64_t bytes, uint32_t align_log2, uint32
 						if (refused <= 4 || (refused <= 4096 && (refused & (refused - 1)) == 0) || (refused % 65536) == 0) {
 							IOLog("SWEET MTL: v2 %s: no pool block of %llu bytes #%u (holds %llu MB, %llu MB of the pool free, "
 							    "largest block %llu KB, %llu MB of caches given back)\n", fName, len, refused, pool_bytes >> 20,
-							    sweet_gpu_pool_avail() >> 20, sweet_gpu_pool_largest() >> 10, back >> 20);
+							    accel_pool_avail() >> 20, accel_pool_largest() >> 10, back >> 20);
 						}
 						return kIOReturnNoMemory;
 					}
@@ -1295,7 +1455,7 @@ NamiAcceleratorUserClient::v2AllocBo(uint64_t bytes, uint32_t align_log2, uint32
 					} else {
 						sg_ranges = IONew(IOAddressRange, nseg);
 						if (sg_ranges == NULL) {
-							sweet_gpu_pool_free_sg(pas, lens, nseg);
+							accel_pool_free_sg(pas, lens, nseg);
 							return kIOReturnNoMemory;
 						}
 						for (uint32_t i = 0; i < nseg; i++) {
@@ -1306,7 +1466,7 @@ NamiAcceleratorUserClient::v2AllocBo(uint64_t bytes, uint32_t align_log2, uint32
 						uint32_t sga = __atomic_fetch_add(&fSgAllocs, 1, __ATOMIC_RELAXED) + 1;
 						if (sga <= 8 || (sga & 63) == 0) {
 							IOLog("SWEET MTL: v2 %s: SG alloc %llu KB in %u chunks #%u (%llu MB free)\n",
-							    fName, len >> 10, nseg, sga, sweet_gpu_pool_avail() >> 20);
+							    fName, len >> 10, nseg, sga, accel_pool_avail() >> 20);
 						}
 					}
 				}
@@ -1314,7 +1474,7 @@ NamiAcceleratorUserClient::v2AllocBo(uint64_t bytes, uint32_t align_log2, uint32
 		}
 		/* GPU-48 B6: enforce requested contiguous physical alignment (> 16 KB pool granule) rather than silently ignoring it. */
 		if (contiguous != 0 && sg_count == 0 && (pa & align_mask) != 0) {
-			sweet_gpu_pool_free(pa, len);
+			nami_gpu_pool_free(pa, len);
 			return kIOReturnNoMemory;
 		}
 		if (sg_count > 0) {
@@ -1361,8 +1521,7 @@ NamiAcceleratorUserClient::v2AllocBo(uint64_t bytes, uint32_t align_log2, uint32
 			fPoolPeak = fPoolBytes;
 		}
 		fAllocs++;
-		extern int sweet_gpu_pool_log;
-		if (sweet_gpu_pool_log && ((fPoolBytes >> 25) != ((fPoolBytes - len) >> 25) || fAllocs % 500 == 0)) {
+		if ((accel_pool_flags() & NAMI_GPU_POOL_FLAG_LOG) != 0 && ((fPoolBytes >> 25) != ((fPoolBytes - len) >> 25) || fAllocs % 500 == 0)) {
 			uint32_t n[5] = { 0 };
 			uint64_t mb[5] = { 0 };
 			for (uint32_t i = 0; i < fBOCap; i++) {
@@ -1398,8 +1557,8 @@ NamiAcceleratorUserClient::v2QueryStatus(uint64_t *faults_out, uint64_t *suspend
 	bool lost = false;
 	IOLockLock(fLock);
 	for (uint32_t r = 0; r < NAMI_SURF_MAX_RINGS; r++) {
-		if (fSystem ? sweet_gpu_lost_spare(&fEpoch[r], fLastFence[r], fPid, &fSpared)
-		            : sweet_gpu_lost(&fEpoch[r], fLastFence[r])) {
+		if (fSystem ? accel_lost_spare(&fEpoch[r], fLastFence[r], fPid, &fSpared)
+		            : accel_lost(&fEpoch[r], fLastFence[r])) {
 			lost = true;
 		}
 	}
@@ -1407,7 +1566,7 @@ NamiAcceleratorUserClient::v2QueryStatus(uint64_t *faults_out, uint64_t *suspend
 		fFaults++;
 	}
 	*faults_out = fFaults;
-	*suspends_out = sweet_gpu_suspends();
+	*suspends_out = accel_suspends();
 	IOLockUnlock(fLock);
 	if (lost) {
 		static uint32_t v2_status_errs;
@@ -1514,15 +1673,15 @@ NamiAcceleratorUserClient::v2SubmitOne(const NativeAdrenoAbiSubmit *rq, uint32_t
 		}
 		nWaitEv = 0;
 	}
-	if (rq->wait_fence != 0 && sweet_gpu_wait_fence_ns((uint32_t)rq->wait_fence, rq->wait_timeout_ns)) {
+	if (rq->wait_fence != 0 && nami_gpu_wait_fence_ns((uint32_t)rq->wait_fence, rq->wait_timeout_ns)) {
 		for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
 		v2_err_log("submit", "wait_fence timeout");
 		return kIOReturnTimeout;
 	}
 	const bool inuse = nami_surface_inuse_mode() != 0;
-	const uint32_t submit_ring = sweet_gpu_submit_ring_for(gpu_flags);
+	const uint32_t submit_ring = accel_submit_ring_for(gpu_flags);
 	/* GPU-54 G4.3: throttle repeat non-Ring-0 hang offenders cleanly before touching GPU rings/surfaces. */
-	if (submit_ring != 0 && sweet_gpu_check_throttled(fPid, submit_ring)) {
+	if (submit_ring != 0 && accel_check_throttled(fPid, submit_ring)) {
 		for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
 		v2_err_log("submit", "pid throttled after repeated GPU hangs");
 		return kIOReturnNotPermitted;
@@ -1575,12 +1734,13 @@ NamiAcceleratorUserClient::v2SubmitOne(const NativeAdrenoAbiSubmit *rq, uint32_t
 			(void)nami_surface_retain_batch(held->ids, held->pas, held->n, held->surfs);
 		}
 	}
+	const uint32_t coh_flags = nami_gpu_is_coherent_dma() ? NAMI_SURF_COH_HW_COHERENT : NAMI_SURF_COH_NONE;
 	const uint32_t nhold = held->n;
 	if (inuse && nhold > 0) {
 		nami_surface_gpu_hold_handles(held->surfs, held->wr, nhold, submit_ring, NAMI_SURF_FENCE_PENDING, hpend);
 	}
 	if (coh && nhold > 0) {
-		nami_surface_coh_before_handles(held->surfs, nhold, NAMI_SURF_COH_NONE); /* 1314: CPU-written surfaces cleaned before the job */
+		nami_surface_coh_before_handles(held->surfs, nhold, coh_flags); /* 1314 / SYS-67: respect NAMI_GPU_CAP_COHERENT_DMA */
 	}
 	if (nhold > 0) {
 		const struct nami_display_gpu_ops *disp = nami_display_gpu();
@@ -1593,7 +1753,7 @@ NamiAcceleratorUserClient::v2SubmitOne(const NativeAdrenoAbiSubmit *rq, uint32_t
 	}
 	bool busy = false;
 	__atomic_fetch_add(&fSubmitsInFlight, 1u, __ATOMIC_ACQ_REL);
-	uint32_t fence = sweet_gpu_submit_v2(iova, dw, nbuf, gpu_flags, &busy);
+	uint32_t fence = accel_submit_v2(iova, dw, nbuf, gpu_flags, &busy);
 	if (fence == 0) {
 		__atomic_fetch_sub(&fSubmitsInFlight, 1u, __ATOMIC_RELEASE);
 		for (uint32_t j = 0; j < nSigEv; j++) { nami_shared_event_release(sigEvs[j]); }
@@ -1608,7 +1768,7 @@ NamiAcceleratorUserClient::v2SubmitOne(const NativeAdrenoAbiSubmit *rq, uint32_t
 	}
 	/* GPU-54 G1.4: hand off retained NamiSharedEvent refs to fire on GPU fence completion (any of 4 rings). */
 	for (uint32_t j = 0; j < nSigEv; j++) {
-		sweet_gpu_event_signal_on_fence(sigEvs[j], sigVals[j], fence);
+		accel_event_signal_on_fence(sigEvs[j], sigVals[j], fence);
 	}
 	uint32_t fence_ring = (fence >> NAMI_SURF_FENCE_RING_SHIFT) & NAMI_SURF_FENCE_RING_MASK;
 	/* GPU-48 B8 / GPU-54: protect per-ring fLastFence[] and per-BO lastFence[] with fLock (monotonic max). */
@@ -1642,7 +1802,7 @@ NamiAcceleratorUserClient::v2SubmitOne(const NativeAdrenoAbiSubmit *rq, uint32_t
 	*fence_out = fence;
 	if (nhold > 0) {
 		if (coh) {
-			nami_surface_coh_after_handles(held->surfs, held->wr, nhold, fence_ring, (uint64_t)fence, NAMI_SURF_COH_NONE);
+			nami_surface_coh_after_handles(held->surfs, held->wr, nhold, fence_ring, (uint64_t)fence, coh_flags);
 		}
 		nami_surface_gpu_hold_handles(held->surfs, held->wr, nhold, fence_ring, (uint64_t)fence, hpend);
 		if (!preRetained) {
@@ -1684,25 +1844,27 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 	}
 	case NativeAdrenoMethodGetDeviceInfo: {
 		V2_OUT(NativeAdrenoAbiDeviceInfo);
-		/* what bsd/dev/sweet_a6xx.c's hw_init programs: GMEM 1 MB at 0x100000, UBWC 3 (hbb 15, lvl 2+3 swizzle) */
-		/* sunfish A618 (0145): chip id, 512 KB GMEM, highest bank bit 14, UBWC 2 (DT qcom,ubwc-mode) */
-		/*
-		 * redfin A620 (0904): chip id 0x06020000 (Mesa FD620), 512 KB GMEM at 0x100000, highest bank bit 14,
-		 * UBWC 3 (DT qcom,ubwc-mode = 3: sweet_a6xx.c programs AMSBC), level 2+3 swizzle as on flame.
-		 */
+		/* SYS-67: vendor-neutral GetDeviceInfo populated from active GPU kext accel_ops / caps. */
+		struct nami_gpu_device_info dinfo;
+		bzero(&dinfo, sizeof(dinfo));
+		const struct nami_gpu_accel_ops *aops = nami_gpu_accel();
+		bool has_dinfo = (aops != NULL && aops->get_device_info != NULL && aops->get_device_info(&dinfo));
 		struct nami_gpu_caps caps;
 		bool has_caps = nami_gpu_caps_get(&caps);
-		rp->chip_id = (has_caps && caps.chip_id != 0) ? caps.chip_id : 0x06020000u;
-		rp->gmem_bytes = (has_caps && caps.gmem_bytes != 0) ? caps.gmem_bytes : 0x80000u;
-		rp->gmem_base = 0x100000;
-		rp->uche_trap_base = 0x1fffffffff000ULL;
-		rp->va_start = fWinBase;
-		rp->va_size = fWinSize;
-		rp->highest_bank_bit = 14;
-		rp->ubwc_swizzle = 0x6;
-		rp->macrotile_mode = 0;
-		rp->ubwc_version = 3;
-		rp->flags = NativeAdrenoDeviceClientIova;
+		rp->chip_id          = (has_dinfo && dinfo.chip_id != 0)          ? dinfo.chip_id          : (has_caps ? caps.chip_id : 0u);
+		rp->gmem_bytes       = (has_dinfo && dinfo.gmem_bytes != 0)       ? dinfo.gmem_bytes       : (has_caps ? caps.gmem_bytes : 0u);
+		rp->gmem_base        = (has_dinfo && dinfo.gmem_base != 0)        ? dinfo.gmem_base        : (has_caps ? caps.gmem_base : 0u);
+		rp->uche_trap_base   = (has_dinfo && dinfo.uche_trap_base != 0)   ? dinfo.uche_trap_base   : (has_caps ? caps.uche_trap_base : 0u);
+		rp->va_start         = fWinBase;
+		rp->va_size          = fWinSize;
+		rp->highest_bank_bit = (has_dinfo && dinfo.highest_bank_bit != 0) ? dinfo.highest_bank_bit : (has_caps ? caps.highest_bank_bit : 0u);
+		rp->ubwc_swizzle     = has_dinfo ? dinfo.ubwc_swizzle             : (has_caps ? caps.ubwc_swizzle : 0u);
+		rp->macrotile_mode   = has_dinfo ? dinfo.macrotile_mode           : (has_caps ? caps.macrotile_mode : 0u);
+		rp->ubwc_version     = has_dinfo ? dinfo.ubwc_version             : (has_caps ? caps.ubwc_version : 0u);
+		rp->flags            = (has_dinfo && dinfo.device_flags != 0)     ? dinfo.device_flags     : NativeAdrenoDeviceClientIova;
+		if (nami_gpu_is_coherent_dma()) {
+			rp->flags |= NativeAdrenoDeviceCachedCoherent;
+		}
 		return kIOReturnSuccess;
 	}
 	case NativeAdrenoMethodBoAlloc: {
@@ -1958,7 +2120,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			return kIOReturnBadArgument;
 		}
 		const NativeAdrenoAbiSubmit *rq = (const NativeAdrenoAbiSubmit *)in;
-		uint32_t nmax = sweet_gpu_ibmax();
+		uint32_t nmax = accel_ibmax();
 		if (nmax > SWEET_V2_IB_HW) {
 			nmax = SWEET_V2_IB_HW;
 		}
@@ -2021,7 +2183,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			return kIOReturnBadArgument;
 		}
 		const bool contOnErr = (rq->flags & NativeAdrenoBatchContinueOnError) != 0;
-		uint32_t nmax = sweet_gpu_ibmax();
+		uint32_t nmax = accel_ibmax();
 		if (nmax > NativeAdrenoAbiMaxBuffers) {
 			nmax = NativeAdrenoAbiMaxBuffers;
 		}
@@ -2069,14 +2231,14 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 	}
 	case NativeAdrenoMethodWaitFence: {
 		V2_IN(NativeAdrenoAbiWaitFence);
-		if (sweet_gpu_wait_fence_ns((uint32_t)rq->fence, rq->timeout_ns)) {
+		if (nami_gpu_wait_fence_ns((uint32_t)rq->fence, rq->timeout_ns)) {
 			if (rq->timeout_ns >= 1000000000ULL) {	/* Turnip waits in 100 ms slices: only long waits are news */
 				v2_err_log("wait fence", "timeout");
 			}
 			return kIOReturnTimeout;
 		}
 		/* GPU-54 G1.4: ensure any shared-event signals bound to completed fences are visible before returning. */
-		sweet_gpu_event_drain_done();
+		accel_event_drain_done();
 		/* GPU-51 Perf #9: optional inline status reply avoids per-CB GetStatus round-trip. */
 		if (out != NULL && outSize != NULL && *outSize >= sizeof(NativeAdrenoAbiWaitFenceReply)) {
 			NativeAdrenoAbiWaitFenceReply *wr = (NativeAdrenoAbiWaitFenceReply *)out;
@@ -2090,7 +2252,7 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 	}
 	case NativeAdrenoMethodGetTimestamp: {
 		V2_OUT(NativeAdrenoAbiTimestamp);
-		rp->ticks = sweet_gpu_timestamp();
+		rp->ticks = accel_timestamp();
 		return kIOReturnSuccess;
 	}
 	case NativeAdrenoMethodGetStatus: {
@@ -2103,15 +2265,30 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 	case NativeAdrenoMethodGetMetadata: {
 		V2_OUT(NativeAdrenoAbiMetadata);
 		/*
-		 * 1111: an imported BO that is a UBWC-ready display surface (NamiSurface 1111: a scanout slot made while
-		 * kern.sweet_ubwc_disp was 1) answers its UBWC layout while kern.sweet_ubwc_disp is 1: 'UBWC', then version,
-		 * meta offset, meta pitch, meta size, colour offset, colour pitch, highest bank bit (offsets from the surface's
-		 * base, as hakios-metal's HakiosSurfaceUbwc reads them). Asking commits the surface: from then on it is
-		 * scanned out compressed (ubwcLive). Every other BO, and every BO with the sysctl 0: bytes 0 (linear), as before.
+		 * 1111 / SYS-67: an imported BO backed by a compressed-ready display scanout surface returns its
+		 * vendor-tagged modifier layout (fourcc tag from the active GPU kext, e.g. 'UBWC' or 'AFBC',
+		 * followed by version, meta offset/pitch/size, data offset/pitch, vendor param) when both the
+		 * GPU and display advertise and enable that modifier. Asking activates compressed scanout on
+		 * the surface. Every other BO, or when the modifier is disabled, returns bytes = 0 (linear).
 		 */
 		const NativeAdrenoAbiMetadata *rq = in != NULL && inSize == sizeof(NativeAdrenoAbiMetadata) ?
 		    (const NativeAdrenoAbiMetadata *)in : NULL;
-		if (rq == NULL || !sweet_ubwc_disp || nami_surface_scan_mod_boot() == 0) {
+		uint32_t gpu_mod = 0, gpu_fourcc = 0;
+		struct nami_gpu_device_info dinfo;
+		bzero(&dinfo, sizeof(dinfo));
+		const struct nami_gpu_accel_ops *aops = nami_gpu_accel();
+		if (aops != NULL && aops->get_device_info != NULL && aops->get_device_info(&dinfo)) {
+			gpu_mod = dinfo.surface_mod;
+			gpu_fourcc = dinfo.surface_mod_fourcc;
+		} else {
+			struct nami_gpu_caps caps;
+			if (nami_gpu_caps_get(&caps)) {
+				gpu_mod = caps.surface_mod;
+				gpu_fourcc = caps.surface_mod_fourcc;
+			}
+		}
+		if (rq == NULL || gpu_mod == 0 || gpu_fourcc == 0 ||
+		    !nami_display_mod_enabled(gpu_mod) || nami_surface_scan_mod_boot() == 0) {
 			return kIOReturnSuccess;        /* bytes 0 */
 		}
 		uint64_t pa = 0;
@@ -2126,20 +2303,20 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		NamiSurface *s = pa != 0 ? (NamiSurface *)nami_surface_scan_find_pa(pa) : NULL;
 		struct nami_surface_mod_layout ml;
 		if (s == NULL || !nami_surface_get_mod_layout(s, &ml) ||
-		    ml.modifier != NAMI_DISP_MOD_QCOM_UBWC || !ml.ready ||
+		    ml.modifier != gpu_mod || !ml.ready ||
 		    len < (uint64_t)ml.data_offset + (uint64_t)ml.data_pitch * ((s->height + 15) & ~15u)) {
 			OSSafeReleaseNULL(s);
 			return kIOReturnSuccess;
 		}
-		uint32_t w[8] = { 0x43574255u /* 'UBWC' */, ml.version, ml.meta_offset, ml.meta_pitch, ml.meta_size,
+		uint32_t w[8] = { gpu_fourcc, ml.version, ml.meta_offset, ml.meta_pitch, ml.meta_size,
 			          ml.data_offset, ml.data_pitch, ml.vendor_param };
 		if (rq->bytes >= sizeof(w)) {
 			memcpy(rp->text, w, sizeof(w));
 			rp->bytes = sizeof(w);
 			rp->handle = rq->handle;
-			if (nami_surface_activate_mod(s, NAMI_DISP_MOD_QCOM_UBWC)) {
-				IOLog("SWEET MTL: v2 %s: ubwc: surface %u (slot %u, PA %#llx) compressed from now on (meta %#x/%u, colour %#x/%u)\n",
-				    fName, s->id, s->scanSlot - 1, s->scanPA, ml.meta_offset, ml.meta_pitch, ml.data_offset, ml.data_pitch);
+			if (nami_surface_activate_mod(s, gpu_mod)) {
+				IOLog("SWEET MTL: v2 %s: mod 0x%x: surface %u (slot %u, PA %#llx) compressed from now on (meta %#x/%u, colour %#x/%u)\n",
+				    fName, gpu_mod, s->id, s->scanSlot - 1, s->scanPA, ml.meta_offset, ml.meta_pitch, ml.data_offset, ml.data_pitch);
 			}
 		}
 		s->release();
@@ -2210,8 +2387,8 @@ sweet_gpustats_num(OSDictionary *d, const char *key, uint64_t v, unsigned bits)
 	}
 }
 
-void
-sweet_accel_gpustats(int on, uint32_t dev, uint32_t ren, uint32_t til, uint64_t inuse, uint64_t alloc, uint64_t rec)
+extern "C" void
+nami_gpu_accel_gpustats(int on, uint32_t dev, uint32_t ren, uint32_t til, uint64_t inuse, uint64_t alloc, uint64_t rec)
 {
 	if (sweet_mtl_service == NULL) {
 		return;

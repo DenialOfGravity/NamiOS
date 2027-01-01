@@ -310,6 +310,96 @@ nami_smmu_find_cb_for_stream(const uint32_t *smrs, const uint32_t *s2crs,
 	return best_cb;
 }
 
+/*
+ * SYS-67: Generalize DPU destination-scaler (DS0/DS1) eligibility beyond a
+ * hardcoded 1080x2340 panel check so sibling panels (e.g. barbet 1080x2400,
+ * flame 1080x2280) enable DS0/DS1 whenever the active panel has an even width,
+ * differs from the logical canvas, and fits within the 2048 px per-LM limit.
+ */
+static inline bool
+nami_mdss_ds_eligible(uint32_t panel_w, uint32_t panel_h,
+    uint32_t logical_w, uint32_t logical_h, bool has_dest_scaler)
+{
+	if (!has_dest_scaler || panel_w == 0u || panel_h == 0u || (panel_w & 1u) != 0u) {
+		return false;
+	}
+	if (logical_w == 0u || logical_h == 0u || (logical_w == panel_w && logical_h == panel_h)) {
+		return false;
+	}
+	uint32_t lm_half = (logical_w + 1u) >> 1;
+	return lm_half > 0u && lm_half <= 2048u;
+}
+
+/*
+ * SYS-67: Probe ABL's warm-handoff CTL0 pipes (1-pipe VIG0, 2-pipe VIG0+VIG1,
+ * or DMA0/DMA1) from CTL0 layer-staging registers and SSPP SRC0/OUT_SIZE rather
+ * than assuming 2-pipe VIG0+VIG1 on every device.
+ */
+#define NAMI_MDSS_PIPE_VIG0       0u
+#define NAMI_MDSS_PIPE_VIG1       1u
+#define NAMI_MDSS_PIPE_DMA0       2u
+#define NAMI_MDSS_PIPE_DMA1       3u
+#define NAMI_MDSS_WARM_PIPES_MAX  4u
+
+struct nami_mdss_warm_pipes {
+	uint8_t  pipes[NAMI_MDSS_WARM_PIPES_MAX]; /* NAMI_MDSS_PIPE_* indices */
+	uint32_t count;                           /* 1..NAMI_MDSS_WARM_PIPES_MAX */
+	uint32_t flush_mask;                      /* CTL0 flush bits for probed pipes */
+};
+
+static inline void
+nami_mdss_probe_warm_pipes(uint32_t ctl_l0, uint32_t ctl_l1,
+    const uint32_t src0[4], const uint32_t out_size[4],
+    uint32_t max_vigs, uint32_t max_dmas,
+    struct nami_mdss_warm_pipes *out)
+{
+	static const uint8_t ctl_shift[4] = { 0u, 3u, 18u, 21u }; /* VIG0, VIG1, DMA0, DMA1 */
+	static const uint32_t flush_bit[4] = { 0x1u, 0x2u, (1u << 11), (1u << 12) };
+
+	if (out == NULL) {
+		return;
+	}
+	out->count = 0u;
+	out->flush_mask = 0u;
+	for (uint32_t i = 0; i < NAMI_MDSS_WARM_PIPES_MAX; i++) {
+		out->pipes[i] = 0u;
+	}
+	if (max_vigs > 2u) {
+		max_vigs = 2u;
+	}
+	if (max_dmas > 2u) {
+		max_dmas = 2u;
+	}
+
+	/* Pass 1: check staged active VIG pipes on CTL0 LM0/LM1. */
+	for (uint32_t p = 0; p < max_vigs; p++) {
+		bool staged = ((((ctl_l0 >> ctl_shift[p]) & 7u) | ((ctl_l1 >> ctl_shift[p]) & 7u)) != 0u);
+		if (staged && src0[p] != 0u && out_size[p] != 0u) {
+			out->pipes[out->count++] = (uint8_t)p;
+			out->flush_mask |= flush_bit[p];
+		}
+	}
+	/* Pass 2: if no VIG pipe was staged, check staged active DMA pipes. */
+	if (out->count == 0u) {
+		for (uint32_t d = 0; d < max_dmas; d++) {
+			uint32_t p = 2u + d;
+			bool staged = ((((ctl_l0 >> ctl_shift[p]) & 7u) | ((ctl_l1 >> ctl_shift[p]) & 7u)) != 0u);
+			if (staged && src0[p] != 0u && out_size[p] != 0u) {
+				out->pipes[out->count++] = (uint8_t)p;
+				out->flush_mask |= flush_bit[p];
+			}
+		}
+	}
+	/* Defensive fallback if CTL/SSPP registers were not active yet: VIG0..(max_vigs-1). */
+	if (out->count == 0u) {
+		uint32_t n = (max_vigs != 0u) ? max_vigs : 2u;
+		for (uint32_t p = 0; p < n; p++) {
+			out->pipes[out->count++] = (uint8_t)p;
+			out->flush_mask |= flush_bit[p];
+		}
+	}
+}
+
 #ifdef _NAMI_FDT_H_
 /*
  * Resolve the active board/live-FDT "display.mdss" profile.

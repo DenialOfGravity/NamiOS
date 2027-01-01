@@ -1,20 +1,64 @@
 /*
- * NamiOS GPU surface coherency, pool registry, and vendor-neutral GPU
- * hardware capability publication (SYS-12 step 6, SYS-18).
+ * NamiOS GPU surface coherency, pool registry, accelerator backend registry,
+ * and vendor-neutral GPU hardware capability publication (SYS-12 step 6,
+ * SYS-18, SYS-67).
+ *
+ * Dual-compiles in XNU (KERNEL) and standalone host unit tests (!KERNEL).
  */
-#if defined(ARM64_BOARD_CONFIG_NAMI)
+#if !defined(KERNEL) || defined(ARM64_BOARD_CONFIG_NAMI)
 
+#ifdef KERNEL
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include "nami_sysctl.h"
+#else
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#endif
 #include "nami_gpu.h"
 
 const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 const struct nami_gpu_scanout_ops *nami_gpu_scanout_ops_ptr;
+const struct nami_gpu_accel_ops *nami_gpu_accel_ops_ptr;
+uint32_t nami_gpu_hw_flags;
 static const struct nami_gpu_pm_ops *nami_gpu_pm_ops_ptr;
 static const struct nami_gpu_surface_mem_ops *nami_gpu_surf_mem_ops_ptr;
+
+#ifndef KERNEL
+typedef int lck_mtx_t;
+static inline void lck_mtx_lock(lck_mtx_t *l) { (void)l; }
+static inline void lck_mtx_unlock(lck_mtx_t *l) { (void)l; }
+
+static size_t
+nami_gpu_strlcat(char *dst, const char *src, size_t size)
+{
+	size_t dlen = strlen(dst);
+	size_t slen = strlen(src);
+	if (dlen >= size) {
+		return dlen + slen;
+	}
+	size_t rem = size - dlen - 1u;
+	size_t copy = slen > rem ? rem : slen;
+	memcpy(dst + dlen, src, copy);
+	dst[dlen + copy] = '\0';
+	return dlen + slen;
+}
+#define strlcat nami_gpu_strlcat
+#endif
+
+int
+nami_gpu_accel_register(const struct nami_gpu_accel_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_gpu_accel_ops", ops, NAMI_GPU_ACCEL_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	__atomic_store_n(&nami_gpu_accel_ops_ptr, ops, __ATOMIC_RELEASE);
+	return 0;
+}
 
 int
 nami_gpu_scanout_register(const struct nami_gpu_scanout_ops *ops)
@@ -34,8 +78,12 @@ struct nami_gpu_pool_waiter {
 };
 static struct nami_gpu_pool_waiter nami_gpu_pool_waiters[NAMI_GPU_POOL_WAITERS];
 /* orders a waiter's arrival against the provider's: whichever comes second calls */
+#ifdef KERNEL
 static LCK_GRP_DECLARE(nami_gpu_pool_lck_grp, "nami_gpu_pool");
 static LCK_MTX_DECLARE(nami_gpu_pool_lck, &nami_gpu_pool_lck_grp);
+#else
+static lck_mtx_t nami_gpu_pool_lck;
+#endif
 
 int
 nami_gpu_surface_register(const struct nami_gpu_surface_ops *ops)
@@ -156,8 +204,12 @@ nami_gpu_pool_free(uint64_t pa, uint64_t bytes)
 	}
 }
 
+#ifdef KERNEL
 LCK_GRP_DECLARE(nami_gpu_caps_lck_grp, "nami_gpu_caps");
 LCK_MTX_DECLARE(nami_gpu_caps_lck, &nami_gpu_caps_lck_grp);
+#else
+static lck_mtx_t nami_gpu_caps_lck;
+#endif
 
 static struct nami_gpu_caps nami_gpu_caps_cur;
 static nami_gpu_caps_observer_t nami_gpu_caps_obs;
@@ -175,6 +227,7 @@ nami_gpu_caps_register(const struct nami_gpu_caps *caps)
 
 	lck_mtx_lock(&nami_gpu_caps_lck);
 	nami_gpu_caps_cur = snap;
+	__atomic_store_n(&nami_gpu_hw_flags, snap.hw_feature_flags, __ATOMIC_RELEASE);
 	nami_gpu_caps_observer_t obs = nami_gpu_caps_obs;
 	lck_mtx_unlock(&nami_gpu_caps_lck);
 
@@ -264,6 +317,7 @@ nami_gpu_caps_format(const struct nami_gpu_caps *caps, char *buf, size_t len)
 	    fl[0] ? fl : "none");
 }
 
+#ifdef KERNEL
 static int
 sysctl_nami_gpu_caps SYSCTL_HANDLER_ARGS
 {
@@ -279,5 +333,20 @@ sysctl_nami_gpu_caps SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, caps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nami_gpu_caps, "A", "SYS-18: vendor-neutral GPU hardware capabilities");
+#else
+void
+nami_gpu_reset_for_test(void)
+{
+	nami_gpu_surf_ops_ptr = NULL;
+	nami_gpu_scanout_ops_ptr = NULL;
+	nami_gpu_accel_ops_ptr = NULL;
+	nami_gpu_pm_ops_ptr = NULL;
+	nami_gpu_surf_mem_ops_ptr = NULL;
+	nami_gpu_hw_flags = 0;
+	memset(&nami_gpu_caps_cur, 0, sizeof(nami_gpu_caps_cur));
+	nami_gpu_caps_obs = NULL;
+	memset(nami_gpu_pool_waiters, 0, sizeof(nami_gpu_pool_waiters));
+}
+#endif
 
-#endif /* ARM64_BOARD_CONFIG_NAMI */
+#endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

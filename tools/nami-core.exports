@@ -619,6 +619,8 @@ _nami_uart_register_provider
 _nami_vreg_disable_by_phandle
 _nami_vreg_enable_by_phandle
 _nami_vreg_register_provider
+_nami_fb_hw_register
+_nami_fb_hw_unregister
 
 # --- SYS-79e: bus-agnostic regmap and ADC brokers ---
 _nami_adc_default

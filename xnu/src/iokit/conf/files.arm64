@@ -34,6 +34,7 @@ iokit/Kernel/arm/nami/NamiACM.cpp						optional iokitcpp
 iokit/Kernel/arm/nami/NamiVideoMMU.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/NamiVenus.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/NamiM2Scaler.cpp					optional iokitcpp
+iokit/Kernel/arm/nami/NamiFramebuffer.cpp				optional iokitcpp
 iokit/Kernel/arm/nami/NamiAMFI.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/NamiEntitlements.cpp				optional iokitcpp
 

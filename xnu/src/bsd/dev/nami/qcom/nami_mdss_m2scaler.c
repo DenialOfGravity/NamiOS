@@ -30,11 +30,11 @@
 #include "nami_mdss_profile.h"
 #include "nami_startup.h"
 
-/* Intra-kext MDSS register accessors provided by QcomDisplayMDSS (NamiFramebuffer.cpp). */
+/* Intra-kext MDSS register accessors provided by QcomDisplayMDSS (nami_mdss_fb.c). */
 extern uint32_t sweet_mdp_rd(uint32_t off);
 extern void     sweet_mdp_wr(uint32_t off, uint32_t v);
 
-/* Intra-kext VIG1/WB2 serialization exported for NamiFramebuffer.cpp within QcomDisplayMDSS. */
+/* Intra-kext VIG1/WB2 serialization exported for nami_mdss_fb.c within QcomDisplayMDSS. */
 void sweet_m2scaler_hw_lock(void);
 void sweet_m2scaler_hw_unlock(void);
 void nami_mdss_m2scaler_init(void);

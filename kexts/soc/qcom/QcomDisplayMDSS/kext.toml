@@ -1,8 +1,8 @@
-# QcomDisplayMDSS — Qualcomm MDSS DPU/DSI scanout (AppleCLCD) and M2Scaler drop-in kext (SYS-34).
+# QcomDisplayMDSS — Qualcomm MDSS DPU/DSI scanout and M2Scaler pure-C drop-in kext (SYS-34, SYS-79b, SYS-79c).
 
 [kext]
 name = "QcomDisplayMDSS"
-version = "2.0.5"
+version = "2.0.6"
 kpi_abi_version = 2
 class = "build-bound"
 category = "soc/qcom"
@@ -12,17 +12,14 @@ in_tree = true
 generic = false
 depends = ["QcomSoC"]
 provides = [
-  "nami_display_caps",
-  "nami_display_gpu_ops",
-  "nami_display_ops",
-  "nami_dpu_ops",
+  "nami_fb_hw_ops",
   "nami_m2scaler_ops",
   "nami_surface_mod_ops",
 ]
-description = "Qualcomm MDSS DPU/DSI display scanout (AppleCLCD) and M2Scaler"
+description = "Qualcomm MDSS DPU/DSI display scanout and M2Scaler (pure C backend)"
 feature = "the display"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_fb_sysctl.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_mdss_fb.c",
   "xnu/src/bsd/dev/nami/qcom/nami_mdss_m2scaler.c",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp",
 ]

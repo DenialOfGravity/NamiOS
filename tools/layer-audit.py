@@ -321,6 +321,7 @@ def hw_in(text):
 
 def hw():
     return {f'hw {layer}/{f} {name}' for layer, d in LAYERS.items()
+            if os.path.isdir(os.path.join(SRC, d))
             for f in sorted(os.listdir(os.path.join(SRC, d))) if f.endswith(SOURCES + ('.h',))
             for name in hw_in(open(os.path.join(SRC, d, f), errors='replace').read())}
 

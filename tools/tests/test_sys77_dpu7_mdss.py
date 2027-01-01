@@ -50,7 +50,7 @@ SM8150_SRC = REPO / "kexts" / "data" / "qcom" / "QcomSM8150Profile" / "src" / "n
 SM8350_SRC = REPO / "kexts" / "data" / "qcom" / "QcomSM8350Profile" / "src" / "nami_qcom_sm8350_profile.c"
 SM8350_TOML = REPO / "kexts" / "data" / "qcom" / "QcomSM8350Profile" / "kext.toml"
 MDSS_TOML = REPO / "kexts" / "soc" / "qcom" / "QcomDisplayMDSS" / "kext.toml"
-FB_CPP = IOQCOM / "NamiFramebuffer.cpp"
+FB_CPP = QCOM / "nami_mdss_fb.c"
 
 DEFAULT_NODRIVERS_KERNEL = (
     Path.home()
@@ -124,7 +124,9 @@ static int g_logs = 0;
 static const struct nami_mdss_profile *sweet_mdss_prof = NULL;
 static bool sweet_mdss_prof_probed = false;
 
+#define printf(...) (g_logs++)
 @SWEET_MDSS_PROFILE@
+#undef printf
 
 /* Exact pre-SYS-77 56-byte struct nami_mdss_profile layout (no DPU >= 7.0 tail). */
 struct old_nami_mdss_profile {
@@ -476,7 +478,7 @@ class TestSys77Dpu7Mdss(unittest.TestCase):
         self.assertIn("nami_mdss_detect_dpu_version(", fb_txt)
 
         mdss_meta = tomllib.loads(MDSS_TOML.read_text(encoding="utf-8"))["kext"]
-        self.assertEqual(mdss_meta["version"], "2.0.4")
+        self.assertEqual(mdss_meta["version"], "2.0.6")
         self.assertEqual(mdss_meta["kpi_abi_version"], 2)
 
         sm8350_meta = tomllib.loads(SM8350_TOML.read_text(encoding="utf-8"))["kext"]
@@ -556,7 +558,7 @@ class TestSys77Dpu7Mdss(unittest.TestCase):
                 mdss_kext = mdss_dir / "QcomDisplayMDSS.kext"
                 self.assertTrue(soc_kext.is_file() and mdss_kext.is_file())
                 mdss_m = nkl.read_kext_meta(mdss_kext)
-                self.assertEqual(mdss_m["version"], "2.0.4")
+                self.assertEqual(mdss_m["version"], "2.0.6")
                 r2 = subprocess.run(
                     [
                         sys.executable,

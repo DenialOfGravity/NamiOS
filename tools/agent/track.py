@@ -311,8 +311,8 @@ def load_image_kexts_manifest(img_dir):
     return data
 
 
-def _external_kext_sources_in_repo():
-    """Return external kext source paths tagged config_nami_{drivers,corecrypto,amfi} in REPO (empty set if absent)."""
+def _external_kext_sources_in_repo(sha=None):
+    """Return external kext source paths tagged config_nami_{drivers,corecrypto,amfi} at `sha` (or REPO)."""
     opts = {'config_nami_drivers', 'config_nami_corecrypto', 'config_nami_amfi'}
     out = set()
     for rel_conf in (
@@ -320,20 +320,27 @@ def _external_kext_sources_in_repo():
         'xnu/src/iokit/conf/files.arm64',
         'xnu/src/libkern/conf/files',
     ):
-        p = os.path.join(REPO, rel_conf)
-        if not os.path.isfile(p):
-            continue
-        try:
-            with open(p, encoding='utf-8', errors='replace') as fh:
-                for line in fh:
-                    s = line.strip()
-                    if not s or s.startswith('#'):
-                        continue
-                    toks = s.split()
-                    if any(o in opts for o in toks[1:]):
-                        out.add(f'xnu/src/{toks[0]}')
-        except OSError:
-            pass
+        text = None
+        if sha:
+            rc, blob = git_rc('show', f'{sha}:{rel_conf}')
+            if rc == 0:
+                text = blob
+        if text is None:
+            p = os.path.join(REPO, rel_conf)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, encoding='utf-8', errors='replace') as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s.startswith('#'):
+                continue
+            toks = s.split()
+            if any(o in opts for o in toks[1:]):
+                out.add(f'xnu/src/{toks[0]}')
     return out
 
 
@@ -512,7 +519,7 @@ def merge_check(tid, ref=None):
     if not files:
         return True, f'merge-check {label}: no xnu/src commits of its own at {sha[:8]}; rule (1) is the boot of whatever it changed'
     imgs = verified_images()
-    ext_kext_sources = _external_kext_sources_in_repo()
+    ext_kext_sources = _external_kext_sources_in_repo(sha)
     fail_notes = []
     for entry in imgs:
         img, src, ts = entry[0], entry[1], entry[2]

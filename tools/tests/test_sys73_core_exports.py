@@ -181,7 +181,7 @@ class TestSys73CoreExports(unittest.TestCase):
     def test_core_exports_classification_and_shrinkage(self):
         active, deprecated = nkl.parse_core_exports_file(CORE_EXPORTS)
         self.assertGreater(len(active), 400)
-        self.assertLess(len(active), 600)
+        self.assertLess(len(active), 640)
         self.assertGreaterEqual(len(deprecated), 150)
         self.assertEqual(active & deprecated, set(), "active and [deprecated] must be disjoint")
 

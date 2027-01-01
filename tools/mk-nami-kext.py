@@ -549,7 +549,7 @@ def compile_kext(
     want_abi_hash = False
     if use_private:
         cand_k = kernel_path
-        if (cand_k is None or not cand_k.is_file()) and xnu_build_dir is not None:
+        if (cand_k is None or not cand_k.is_file()) and kernel_uuid is None and xnu_build_dir is not None:
             ck = xnu_build_dir / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
             if ck.is_file():
                 cand_k = ck

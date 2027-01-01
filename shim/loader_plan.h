@@ -85,3 +85,36 @@ loader_plan_dtb_reloc(uint64_t dtb, uint32_t fdt_size,
 	}
 	return -1;
 }
+
+/*
+ * Parse a whitespace-delimited boolean boot-arg (`key=0` or `key=1`) from
+ * `cmdline` (bounded by `max_len`). Last matching occurrence wins; returns
+ * `default_val` if absent or malformed.
+ */
+static inline int
+loader_cmdline_bool(const char *cmdline, uint32_t max_len, const char *key, int default_val)
+{
+	if (!cmdline || !key || !key[0])
+		return default_val;
+	uint32_t klen = 0;
+	while (key[klen])
+		klen++;
+	int val = default_val;
+	for (uint32_t i = 0; i < max_len && cmdline[i]; i++) {
+		if (i > 0 && cmdline[i - 1] != ' ' && cmdline[i - 1] != '\t')
+			continue;
+		if (i + klen + 2U > max_len)
+			break;
+		uint32_t j = 0;
+		while (j < klen && cmdline[i + j] == key[j])
+			j++;
+		if (j != klen || cmdline[i + klen] != '=')
+			continue;
+		char v = cmdline[i + klen + 1U];
+		uint32_t end_idx = i + klen + 2U;
+		char after = (end_idx < max_len) ? cmdline[end_idx] : '\0';
+		if ((v == '0' || v == '1') && (after == '\0' || after == ' ' || after == '\t'))
+			val = (v == '1') ? 1 : 0;
+	}
+	return val;
+}

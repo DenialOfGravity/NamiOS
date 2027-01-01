@@ -13,12 +13,16 @@
 #include "fdt.h"
 #include "loader.h"
 #include "loader_plan.h"
+#include "mmu.h"
 #include "ramlog.h"
 #include "log.h"
 #include "util.h"
 
 #define BOOT_LINE_LENGTH	608
 #define PAGE_16K		0x4000UL
+#ifndef SHIM_LOADER_MMU_COPY
+#define SHIM_LOADER_MMU_COPY	1
+#endif
 
 struct payload_seg {
 	uint64_t vmaddr, vmsize, file_off, file_size;
@@ -252,40 +256,109 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	 */
 	uintptr_t orig_dtb = dtb;
 	uint32_t fdt_size = fdt_totalsize(dtb, NAMI_FDT_MAX_SIZE);
+	uint64_t max_dram_pa = p->phys_base + p->mem_size;
 	if (fdt_size) {
 		struct fdt_mem_region mem_regions[FDT_MAX_MEM_REGIONS];
 		int nmem = fdt_memory_ranges(dtb, mem_regions, FDT_MAX_MEM_REGIONS);
 		if (!loader_validate_phys_in_dram(p->phys_base, p->mem_size, mem_regions, nmem))
 			return "kernel phys_base outside FDT /memory";
+		for (int i = 0; i < nmem; i++) {
+			uint64_t mend = mem_regions[i].base + mem_regions[i].size;
+			if (mend > mem_regions[i].base && mend > max_dram_pa)
+				max_dram_pa = mend;
+		}
 	}
 
 	uint64_t total_bytes = 0;
+	uint64_t max_seg_end = p->kernel_end + pa_of_va_base;
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		if (((p->segs[i].vmaddr | p->segs[i].vmsize) & 15) || p->segs[i].file_size > p->segs[i].vmsize)
 			return "bad segment in the payload";
 		total_bytes += p->segs[i].vmsize;
+		uint64_t seg_end = p->segs[i].vmaddr + pa_of_va_base + p->segs[i].vmsize;
+		if (seg_end > max_seg_end)
+			max_seg_end = seg_end;
 	}
 
+	uintptr_t est_adt_pa = p->kernel_end + pa_of_va_base;
+	uint64_t est_fdt_need = fdt_size
+		? (((uint64_t)fdt_size + sizeof(struct nami_fdt_handoff) + PAGE_16K - 1ULL) & ~(PAGE_16K - 1ULL))
+		: 0ULL;
+	uint64_t reloc_pa = 0;
+	uint64_t reloc_need = 0;
 	if (fdt_size) {
-		uintptr_t est_adt_pa = p->kernel_end + pa_of_va_base;
 		uint64_t est_adt_max = p->adt_size + (4ULL << 20);
-		uint64_t est_fdt_need = ((uint64_t)fdt_size + sizeof(struct nami_fdt_handoff) + PAGE_16K - 1ULL) &
-			~(PAGE_16K - 1ULL);
 		uint64_t est_top = ((est_adt_pa + est_adt_max + PAGE_16K - 1ULL) & ~(PAGE_16K - 1ULL)) +
 			PAGE_16K + est_fdt_need + SHIMLOG_SIZE;
-		uint64_t reloc_pa = 0;
 		int rrc = loader_plan_dtb_reloc(dtb, fdt_size, p->phys_base, p->mem_size, est_top,
 						rd_start, rd_end, &reloc_pa);
 		if (rrc == 1) {
-			copy_wide((uintptr_t)reloc_pa, dtb, fdt_size);
-			log_printf("loader: relocated overlapping dtb %lx -> %lx (%u bytes)\n",
-				   (uint64_t)dtb, reloc_pa, fdt_size);
-			dtb = (uintptr_t)reloc_pa;
+			reloc_need = ((uint64_t)fdt_size + PAGE_16K - 1ULL) & ~(PAGE_16K - 1ULL);
 		} else if (rrc < 0) {
 			log_printf("loader: fdt overlaps kernel and no reloc slot (dtb %lx size %u)\n",
 				   (uint64_t)dtb, fdt_size);
 			fdt_size = 0;
+			est_fdt_need = 0;
 		}
+	}
+
+	/*
+	 * SYS-76: Optional MMU-on Normal-WB DRAM copy (default on; override with
+	 * `shim_mmu_copy=0|1` or `nami.boot.mmu_copy=0|1` in boot-args for A/B).
+	 * Only strictly validated DRAM copy ranges (payload, kernel/ADT/FDT/shimlog
+	 * destination, DTB, optional relocated DTB) are mapped Normal-WB (PXN+UXN);
+	 * all other physical addresses (MMIO, XPU carve-outs) stay Device-nGnRnE.
+	 */
+	int want_mmu = SHIM_LOADER_MMU_COPY;
+	want_mmu = loader_cmdline_bool(p->cmdline, BOOT_LINE_LENGTH - 16, "shim_mmu_copy", want_mmu);
+	want_mmu = loader_cmdline_bool(p->cmdline, BOOT_LINE_LENGTH - 16, "nami.boot.mmu_copy", want_mmu);
+
+	struct mmu_info mmu;
+	int mmu_on = 0;
+	uint64_t t_mmu = ms_now();
+	if (want_mmu) {
+		uint64_t wb_dst_end = ((est_adt_pa + p->adt_size + PAGE_16K + PAGE_16K - 1ULL) & ~(PAGE_16K - 1ULL)) +
+			PAGE_16K + est_fdt_need + SHIMLOG_SIZE;
+		if (max_seg_end > wb_dst_end)
+			wb_dst_end = (max_seg_end + PAGE_16K - 1ULL) & ~(PAGE_16K - 1ULL);
+		if (wb_dst_end > p->phys_base + p->mem_size)
+			wb_dst_end = p->phys_base + p->mem_size;
+
+		struct mmu_wb_range wb[MMU_MAX_WB_RANGES];
+		int n_wb = 0;
+		wb[n_wb].start = rd_start;
+		wb[n_wb].end = rd_end;
+		n_wb++;
+		wb[n_wb].start = p->phys_base;
+		wb[n_wb].end = wb_dst_end;
+		n_wb++;
+		if (fdt_size) {
+			wb[n_wb].start = (uint64_t)dtb;
+			wb[n_wb].end = (uint64_t)dtb + (uint64_t)fdt_size;
+			n_wb++;
+		}
+		if (reloc_pa && reloc_need) {
+			wb[n_wb].start = reloc_pa;
+			wb[n_wb].end = reloc_pa + reloc_need;
+			n_wb++;
+		}
+		int mrc = mmu_enable_ranges(&mmu, 0, 0, wb, n_wb, max_dram_pa);
+		if (mrc == 0) {
+			mmu_on = 1;
+			log_printf("loader: mmu copy ON (pa=%ub l2=%d l3=%d wb=%d)\n",
+				   mmu.pa_bits, mmu.n_l2, mmu.n_l3, mmu.n_wb);
+		} else {
+			log_printf("loader: mmu copy OFF (fallback rc=%d)\n", mrc);
+		}
+	} else {
+		log_printf("loader: mmu copy OFF (disabled)\n");
+	}
+
+	if (fdt_size && reloc_pa) {
+		copy_wide((uintptr_t)reloc_pa, dtb, fdt_size);
+		log_printf("loader: relocated overlapping dtb %lx -> %lx (%u bytes)\n",
+			   (uint64_t)dtb, reloc_pa, fdt_size);
+		dtb = (uintptr_t)reloc_pa;
 	}
 
 	uint64_t t0 = ms_now();
@@ -353,6 +426,16 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 		fh->orig_fdt_pa = orig_dtb;
 		log_printf("loader: fdt %lx -> %lx (%u bytes) in %lu ms\n",
 			   (uint64_t)dtb, (uint64_t)fdt_pa, fdt_size, ms_now() - tfdt);
+	}
+
+	/*
+	 * Clean+invalidate all cached ranges to PoC and turn MMU/D-cache off BEFORE
+	 * boot_args finalization, ramlog_arm, UFS DMA save_before_jump, and XNU jump.
+	 */
+	if (mmu_on) {
+		mmu_disable(&mmu, sctlr_enter | (1UL << 12));
+		mmu_on = 0;
+		log_printf("loader: mmu copy done+cleaned in %lu ms\n", ms_now() - t_mmu);
 	}
 	volatile struct boot_args *ba = (volatile struct boot_args *)ba_pa;
 	ba->Revision = 2;

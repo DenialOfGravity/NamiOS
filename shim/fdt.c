@@ -9,13 +9,15 @@
  * No pointer tables in static storage (preserves zero R_AARCH64_ABS64 relocs).
  */
 #include "fdt.h"
+#define NAMI_DT_RAW_VOLATILE 1
+#include "../xnu/src/bsd/dev/nami/core/nami_dt_raw.h"
 
-#define FDT_MAGIC		0xd00dfeedU
-#define FDT_BEGIN_NODE		1U
-#define FDT_END_NODE		2U
-#define FDT_PROP		3U
-#define FDT_NOP			4U
-#define FDT_END			9U
+#define FDT_MAGIC		NAMI_FDT_MAGIC
+#define FDT_BEGIN_NODE		NAMI_FDT_BEGIN_NODE
+#define FDT_END_NODE		NAMI_FDT_END_NODE
+#define FDT_PROP		NAMI_FDT_PROP
+#define FDT_NOP			NAMI_FDT_NOP
+#define FDT_END			NAMI_FDT_END
 
 #define FDT_MAX_DEPTH		16
 #define FDT_DEFAULT_MAX_SIZE	(8U * 1024U * 1024U)
@@ -23,72 +25,37 @@
 
 static inline uint8_t rd_u8(uintptr_t a)
 {
-	return *(volatile const uint8_t *)a;
+	return nami_dt_rd_u8((const uint8_t *)a);
 }
 
 static inline uint32_t be32(uintptr_t a)
 {
-	return __builtin_bswap32(*(volatile const uint32_t *)a);
+	return nami_dt_rd_be32((const uint8_t *)a);
 }
 
 static inline uintptr_t align4(uintptr_t a)
 {
-	return (a + 3UL) & ~3UL;
+	return nami_dt_align4_uintptr(a);
 }
 
-static int streq_dev(uintptr_t dev_s, uintptr_t limit, const char *want)
+static inline int streq_dev(uintptr_t dev_s, uintptr_t limit, const char *want)
 {
-	while (dev_s < limit) {
-		uint8_t c = rd_u8(dev_s++);
-		uint8_t w = (uint8_t)*want++;
-		if (c != w)
-			return 0;
-		if (c == 0)
-			return 1;
-	}
-	return 0;
+	return nami_dt_streq_bounded((const uint8_t *)dev_s, (const uint8_t *)limit, want) ? 1 : 0;
 }
 
-static int strprefix_dev(uintptr_t dev_s, uintptr_t limit, const char *prefix)
+static inline int strprefix_dev(uintptr_t dev_s, uintptr_t limit, const char *prefix)
 {
-	while (*prefix) {
-		if (dev_s >= limit || rd_u8(dev_s++) != (uint8_t)*prefix++)
-			return 0;
-	}
-	return 1;
+	return nami_dt_strprefix_bounded((const uint8_t *)dev_s, (const uint8_t *)limit, prefix) ? 1 : 0;
 }
 
-static int strcontains_dev(uintptr_t dev_s, uint32_t len, const char *sub)
+static inline int strlist_has(uintptr_t prop, uint32_t len, const char *want)
 {
-	if (!sub[0])
-		return 1;
-	for (uint32_t i = 0; i < len; i++) {
-		uint32_t j = 0;
-		while (sub[j] && i + j < len && rd_u8(dev_s + i + j) == (uint8_t)sub[j])
-			j++;
-		if (!sub[j])
-			return 1;
-	}
-	return 0;
+	return nami_dt_strlist_has((const uint8_t *)prop, len, want, false) ? 1 : 0;
 }
 
-static int strlist_has(uintptr_t prop, uint32_t len, const char *want)
+static inline int strlist_contains(uintptr_t prop, uint32_t len, const char *sub)
 {
-	uint32_t pos = 0;
-	while (pos < len) {
-		uint32_t start = pos;
-		while (pos < len && rd_u8(prop + pos) != 0)
-			pos++;
-		uint32_t slen = pos - start;
-		uint32_t k = 0;
-		while (k < slen && want[k] && rd_u8(prop + start + k) == (uint8_t)want[k])
-			k++;
-		if (k == slen && want[k] == 0)
-			return 1;
-		if (pos < len)
-			pos++;
-	}
-	return 0;
+	return nami_dt_strlist_contains((const uint8_t *)prop, len, sub, false) ? 1 : 0;
 }
 
 static int strlist_has_prefix(uintptr_t prop, uint32_t len, const char *pfx)
@@ -110,40 +77,9 @@ static int strlist_has_prefix(uintptr_t prop, uint32_t len, const char *pfx)
 	return 0;
 }
 
-static int strlist_contains(uintptr_t prop, uint32_t len, const char *sub)
+static inline int strlist_index(uintptr_t prop, uint32_t len, const char *want)
 {
-	uint32_t pos = 0;
-	while (pos < len) {
-		uint32_t start = pos;
-		while (pos < len && rd_u8(prop + pos) != 0)
-			pos++;
-		if (strcontains_dev(prop + start, pos - start, sub))
-			return 1;
-		if (pos < len)
-			pos++;
-	}
-	return 0;
-}
-
-static int strlist_index(uintptr_t prop, uint32_t len, const char *want)
-{
-	int idx = 0;
-	uint32_t pos = 0;
-	while (pos < len) {
-		uint32_t start = pos;
-		while (pos < len && rd_u8(prop + pos) != 0)
-			pos++;
-		uint32_t slen = pos - start;
-		uint32_t k = 0;
-		while (k < slen && want[k] && rd_u8(prop + start + k) == (uint8_t)want[k])
-			k++;
-		if (k == slen && want[k] == 0)
-			return idx;
-		idx++;
-		if (pos < len)
-			pos++;
-	}
-	return -1;
+	return nami_dt_strlist_index((const uint8_t *)prop, len, want, false);
 }
 
 static uintptr_t skip_str_bounded(uintptr_t p, uintptr_t end)
@@ -153,50 +89,32 @@ static uintptr_t skip_str_bounded(uintptr_t p, uintptr_t end)
 	return p < end ? p + 1 : end;
 }
 
-static uint64_t read_cells(uintptr_t p, uint32_t ncells)
+static inline uint64_t read_cells(uintptr_t p, uint32_t ncells)
 {
-	if (ncells == 1)
-		return (uint64_t)be32(p);
-	if (ncells == 2)
-		return ((uint64_t)be32(p) << 32) | (uint64_t)be32(p + 4);
-	/* Support >2 cells by taking the low 64 bits. */
-	uintptr_t lo = p + (uintptr_t)(ncells - 2U) * 4UL;
-	return ((uint64_t)be32(lo) << 32) | (uint64_t)be32(lo + 4);
+	return nami_dt_rd_be_cells((const uint8_t *)p, ncells);
 }
 
 static int fdt_bounds(uintptr_t fdt, uintptr_t *struct_start, uintptr_t *struct_end,
 		      uintptr_t *strings, uintptr_t *strings_end)
 {
-	uint32_t total = fdt_totalsize(fdt, FDT_DEFAULT_MAX_SIZE);
-	if (!total)
+	struct nami_fdt_raw_hdr h;
+	if (!nami_fdt_raw_parse_hdr((const void *)fdt, FDT_DEFAULT_MAX_SIZE,
+				    NAMI_FDT_RAW_REQUIRE_ALIGN4, &h))
 		return 0;
-	uint32_t off_struct = be32(fdt + 8);
-	uint32_t off_strings = be32(fdt + 12);
-	uint32_t sz_strings = be32(fdt + 32);
-	uint32_t sz_struct = be32(fdt + 36);
-
-	if ((off_struct & 3U) || off_struct > total || sz_struct > total - off_struct)
-		return 0;
-	if (off_strings > total || sz_strings > total - off_strings)
-		return 0;
-	*struct_start = fdt + off_struct;
-	*struct_end = fdt + off_struct + (sz_struct ? sz_struct : total - off_struct);
-	*strings = fdt + off_strings;
-	*strings_end = fdt + off_strings + (sz_strings ? sz_strings : total - off_strings);
+	*struct_start = fdt + h.off_struct;
+	*struct_end = fdt + h.off_struct + h.size_struct;
+	*strings = fdt + h.off_strings;
+	*strings_end = fdt + h.off_strings + h.size_strings;
 	return 1;
 }
 
 uint32_t fdt_totalsize(uintptr_t fdt, uint32_t max_size)
 {
-	if (!fdt || (fdt & 3UL) || be32(fdt) != FDT_MAGIC)
+	struct nami_fdt_raw_hdr h;
+	if (!nami_fdt_raw_parse_hdr((const void *)fdt, max_size,
+				    NAMI_FDT_RAW_REQUIRE_ALIGN4, &h))
 		return 0;
-	uint32_t total = be32(fdt + 4);
-	uint32_t off_struct = be32(fdt + 8);
-	uint32_t off_strings = be32(fdt + 12);
-	if (total < 40 || total > max_size || off_struct < 40 || off_struct >= total ||
-	    off_strings < 40 || off_strings > total)
-		return 0;
-	return total;
+	return h.totalsize;
 }
 
 int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
@@ -424,19 +342,10 @@ static uint64_t translate_addr(const struct fdt_level *stack, int depth, uint64_
 		uint32_t cac = bus->addr_cells ? bus->addr_cells : 2;
 		uint32_t pac = stack[lvl - 1].addr_cells ? stack[lvl - 1].addr_cells : 2;
 		uint32_t csc = bus->size_cells ? bus->size_cells : 1;
-		uint32_t entry_bytes = (cac + pac + csc) * 4U;
-		if (!entry_bytes)
-			continue;
-		for (uint32_t off = 0; off + entry_bytes <= bus->ranges_len; off += entry_bytes) {
-			uintptr_t ep = bus->ranges_ptr + off;
-			uint64_t cbase = read_cells(ep, cac);
-			uint64_t pbase = read_cells(ep + (uintptr_t)cac * 4UL, pac);
-			uint64_t rlen = read_cells(ep + (uintptr_t)(cac + pac) * 4UL, csc);
-			if (addr >= cbase && (rlen == 0 || addr - cbase < rlen)) {
-				addr = pbase + (addr - cbase);
-				break;
-			}
-		}
+		uint64_t next = addr;
+		if (nami_fdt_raw_translate_range((const uint8_t *)bus->ranges_ptr, bus->ranges_len,
+						 cac, pac, csc, addr, true, &next))
+			addr = next;
 	}
 	return addr;
 }

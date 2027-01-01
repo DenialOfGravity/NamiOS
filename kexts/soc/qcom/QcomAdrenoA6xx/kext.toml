@@ -2,7 +2,7 @@
 
 [kext]
 name = "QcomAdrenoA6xx"
-version = "2.0.2"
+version = "2.0.3"
 kpi_abi_version = 2
 class = "build-bound"
 category = "soc/qcom"
@@ -12,13 +12,13 @@ in_tree = true
 generic = false
 depends = ["QcomSoC"]
 provides = [
+  "nami_gpu_accel_ops",
   "nami_gpu_caps",
   "nami_gpu_pm_ops",
   "nami_gpu_scanout_ops",
-  "nami_gpu_surface_mem_ops",
   "nami_gpu_surface_ops",
 ]
-description = "Qualcomm Adreno A6xx GPU, GMU, LLCC, memory pool, and IOAcceleratorES"
+description = "Qualcomm Adreno A6xx GPU, GMU, LLCC, and memory pool"
 feature = "graphics"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_gpu.c",
@@ -26,5 +26,4 @@ sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_a6xx.c",
   "xnu/src/bsd/dev/nami/qcom/nami_gpool.c",
   "xnu/src/bsd/dev/nami/qcom/nami_llcc.c",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiAccelerator.cpp",
 ]

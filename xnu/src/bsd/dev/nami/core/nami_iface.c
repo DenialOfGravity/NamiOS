@@ -69,6 +69,7 @@ static const char *const g_known_core_ifaces[] = {
 	"nami_fuelgauge_ops",
 	"nami_fw_ops",
 	"nami_gpio_ops",
+	"nami_gpu_accel_ops",
 	"nami_gpu_caps",
 	"nami_gpu_pm_ops",
 	"nami_gpu_scanout_ops",

@@ -109,7 +109,14 @@ static bool sweet_mdss_prof_probed;
 #define MDP_CTL_FLUSH 0u
 #define MDP_FLUSH_DMA0 1u
 #define MDP_FLUSH_VIG01 2u
+#define SSPP_OUT_SIZE 0x0cu
+#define SSPP_SRC0 0x14u
 #define SSPP_YSTRIDE0 0x24u
+static inline uint32_t sweet_mdp_pipe_base(uint32_t p) { return p < 2 ? MDP_VIG(p) : MDP_DMA(p - 2); }
+static struct nami_mdss_warm_pipes sweet_flip_warm;
+static bool sweet_flip_warm_probed;
+static void sweet_flip_take(void) {}
+static void sweet_flip_give(void) {}
 #define NAMI_IO_MAP_DEVICE 0
 static int maps;
 static void *nami_kpi_io_map(uint64_t pa, uint64_t len, int how)
@@ -175,6 +182,7 @@ COMPILED = [
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_reg"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_rd"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_wr"),
+    (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_probe_warm_pipes_locked"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_panel_stride"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_fb_register_hooks"),
     (QCOM / "nami_qcom_gpu.c", "fb_flip_on"),

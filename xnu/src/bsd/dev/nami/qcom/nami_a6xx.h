@@ -254,6 +254,8 @@ static inline uint64_t a6_ts_off_of(unsigned ring)
 	}
 }
 uint64_t a6_submit_time(const struct a6_gpu *g, uint32_t fence);
+struct nami_gpu_device_info;
+bool a6_get_device_info(struct nami_gpu_device_info *out);
 
 /* 4K pages (AP=01, NC) at iova -> pa; tables from the arena. Then a6_tlb_flush. */
 int a6_map(struct a6_gpu *g, uint64_t iova, uint64_t pa, uint64_t size);

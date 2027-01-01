@@ -456,7 +456,10 @@ smem_partition(uint16_t one, uint16_t other, uint32_t *cacheline, uint32_t *size
 	struct smem_table_entry entry;
 	struct smem_partition header;
 
-	if (!smem_peek(SMEM_SIZE - 0x1000, &table, sizeof(table)) || memcmp(table.magic, "$TOC", 4) != 0 || table.version != 1 ||
+	if (smem == NULL && !smem_peek(0, &table, 4)) {
+		return 0;
+	}
+	if (SMEM_SIZE < 0x1000 || !smem_peek(SMEM_SIZE - 0x1000, &table, sizeof(table)) || memcmp(table.magic, "$TOC", 4) != 0 || table.version != 1 ||
 	    table.count > 64) {
 		return 0;
 	}
@@ -1222,6 +1225,32 @@ step_firmware(void)
 		    header[1], header[2], header[3], count, size);
 		goto fail;
 	}
+	uint32_t reloc_base = ADSP_MEMORY;
+	{
+		uint32_t min_pa = ~0u, max_pa = 0;
+		bool has_reloc = false;
+		for (uint32_t i = 0; i < count; i++) {
+			memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
+			if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
+				continue;
+			}
+			if (segment.flags & 0x08000000u) {
+				has_reloc = true;
+			}
+			if (segment.paddr < min_pa) {
+				min_pa = segment.paddr;
+			}
+			if (segment.paddr + segment.memory_size > max_pa) {
+				max_pa = segment.paddr + segment.memory_size;
+			}
+		}
+		if (has_reloc && min_pa != ~0u && min_pa != ADSP_MEMORY &&
+		    (uint64_t)(max_pa - min_pa) <= (uint64_t)ADSP_MEMORY_SIZE) {
+			reloc_base = min_pa;
+			printf("adsp: %u: relocating image from %#x to %#x (%#x bytes)\n",
+			    step, reloc_base, ADSP_MEMORY, max_pa - min_pa);
+		}
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
@@ -1232,13 +1261,13 @@ step_firmware(void)
 		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
 			continue;
 		}
-		if (segment.paddr < ADSP_MEMORY || segment.file_size > segment.memory_size ||
-		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)ADSP_MEMORY + ADSP_MEMORY_SIZE) {
+		if (segment.paddr < reloc_base || segment.file_size > segment.memory_size ||
+		    (uint64_t)(segment.paddr - reloc_base) + segment.memory_size > (uint64_t)ADSP_MEMORY_SIZE) {
 			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 			    segment.memory_size);
 			goto fail;
 		}
-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
+		image.segment[image.segments].at = segment.paddr - reloc_base;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -1261,14 +1290,14 @@ step_firmware(void)
 		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || 52 + 32 * count + (uint64_t)hashes != size) {
+	if (image.segments == 0 || lowest != reloc_base || 52 + 32 * count + (uint64_t)hashes != size) {
 		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
+	image.size = ((highest - reloc_base + 0xfff) & ~0xfffu);
 	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
 	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
 	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
@@ -2242,7 +2271,7 @@ glink_pump(void)
 			glink_advance(length);
 			channel = NULL;
 			for (unsigned c = 0; c < CHANNELS; c++) {
-				if (strcmp(name, glink.channel[c].name) == 0 && glink_wanted(c)) {
+				if (glink.channel[c].name != NULL && strcmp(name, glink.channel[c].name) == 0 && glink_wanted(c)) {
 					channel = &glink.channel[c];
 				}
 			}
@@ -6420,6 +6449,26 @@ step_link(void)
 	apr_in = apr_out = 0;
 	audio_up = false;
 	bzero(glink.others, sizeof(glink.others));
+	{
+		static const char *const ch_names[CHANNELS] = {
+			"IPCRTR", "apr_audio_svc", "PMIC_RTR_ADSP_APPS", "fastrpcglink-apps-dsp", "glink_ssr"
+		};
+		for (unsigned c = 0; c < CHANNELS; c++) {
+			if (glink.channel[c].name == NULL) {
+				printf("adsp: WARNING: glink.channel[%u].name was NULL (ours=%u), restoring %s\n",
+				    c, glink.channel[c].ours, ch_names[c]);
+				glink.channel[c].name = ch_names[c];
+				if (glink.channel[c].ours == 0) {
+					glink.channel[c].ours = c + 1;
+				}
+				if (c == CHANNEL_QRTR && glink.channel[c].intents[0].size == 0) {
+					glink.channel[c].intents[0].size = 0x800;  glink.channel[c].intents[0].count = 5;
+					glink.channel[c].intents[1].size = 0x2000; glink.channel[c].intents[1].count = 3;
+					glink.channel[c].intents[2].size = 0x4400; glink.channel[c].intents[2].count = 2;
+				}
+			}
+		}
+	}
 	glink.trace = 60;
 	glink.up = true;
 	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = 0;

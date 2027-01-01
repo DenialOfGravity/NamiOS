@@ -1,6 +1,6 @@
 # QcomSM8250Profile — Standalone pure-data hardware profile kext for Qualcomm SM8250 (SYS-77).
 #
-# Experimental / unverified on silicon. Registers Adreno 650 (gpu.a6xx),
+# Verified on real hardware (Samsung Galaxy S20 FE 4G, r8q). Registers Adreno 650 (gpu.a6xx),
 # PM8150+PM8150B+PM8150L (pmic.qcom), and SM8250 DPU 6.0 (display.mdss)
 # data profiles into core/nami_profile with zero QcomSoC dependency.
 
@@ -10,8 +10,8 @@ version = "2.0.0"
 kpi_abi_version = 2
 class = "portable"
 category = "data/qcom"
-status = "experimental"
-verified_on = []
+status = "verified"
+verified_on = ["r8q"]
 in_tree = false
 generic = false
 depends = []

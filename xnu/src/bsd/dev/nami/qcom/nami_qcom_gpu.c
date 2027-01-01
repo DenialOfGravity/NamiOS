@@ -2717,8 +2717,22 @@ sweet_gpu_present_visible(uint64_t *sum_abs, uint64_t *n)
 	lck_mtx_unlock(&sweet_gpu_lock);
 }
 
-#define PANEL_W         1080
-#define PANEL_H         2340
+static uint32_t nami_gpu_panel_w_cached, nami_gpu_panel_h_cached;
+static inline void nami_gpu_panel_init_dims(void) {
+	if (nami_gpu_panel_w_cached) return;
+	uint64_t pa = 0; uint32_t w = 0, h = 0, st = 0;
+	if (nami_board_boot_video(&pa, &w, &h, &st) && w >= 320 && w <= 4096 && h >= 320 && h <= 4096) {
+		nami_gpu_panel_w_cached = w;
+		nami_gpu_panel_h_cached = h;
+	} else {
+		nami_gpu_panel_w_cached = 1080u;
+		nami_gpu_panel_h_cached = 2340u;
+	}
+}
+static inline uint32_t nami_gpu_panel_w(void) { nami_gpu_panel_init_dims(); return nami_gpu_panel_w_cached; }
+static inline uint32_t nami_gpu_panel_h(void) { nami_gpu_panel_init_dims(); return nami_gpu_panel_h_cached; }
+#define PANEL_W         (nami_gpu_panel_w())
+#define PANEL_H         (nami_gpu_panel_h())
 #define DISPLAY_MASK_OFF        0x500000ULL     /* 2x2 corner mattes, one per corner */
 #define DISPLAY_MASK_SIDE       256u
 #define DISPLAY_MASK_DIM        (DISPLAY_MASK_SIDE * 2)
@@ -3026,7 +3040,14 @@ sweet_gpu_composite(const struct nami_gpu_composite *c)
 			return -1;
 		}
 	}
-	if (ly[0].dx != 0 || ly[0].dy != 0 || ly[0].dw != PANEL_W || ly[0].dh != PANEL_H) {
+	bool has_full = false;
+	for (uint32_t i = 0; i < nl; i++) {
+		if (ly[i].dx == 0 && ly[i].dy == 0 && ly[i].dw == PANEL_W && ly[i].dh == PANEL_H) {
+			has_full = true;
+			break;
+		}
+	}
+	if (!has_full) {
 		return -1;
 	}
 	uint64_t t0 = mach_absolute_time();

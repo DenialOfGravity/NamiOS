@@ -189,6 +189,24 @@ static const struct geni_wrap_clk_table geni_wrap_tables[] = {
 		.clk_ids_aosp    = { 97u, 99u, 101u, 103u, 105u, 107u },
 		.clk_ids_mainline = { 97u, 99u, 101u, 103u, 105u, 107u },
 	},
+	/* SM8250 (kona) Wrapper 1: SE8..SE13 (0xa80000..0xa94000) */
+	{
+		.soc_name        = "sm8250",
+		.soc_alias       = "kona",
+		.gcc_compats     = { "qcom,gcc-sm8250", "qcom,sm8250-gcc", "qcom,gcc-kona" },
+		.se_count        = 6u,
+		.se_bit_base     = 22u,
+		.nwrap_branches  = 2u,
+		.se_base_pa      = 0x00a80000u,
+		.vote_off        = 0x52008u,
+		.wrap_vote_bits  = 0x3u << 20, /* m_ahb(20), s_ahb(21) */
+		.rcg_base        = 0x18010u,
+		.halt_base       = 0x1800cu,
+		.se_stride       = 0x130u,
+		.wrap_branches   = { 0x18000u, 0x18004u },
+		.clk_ids_aosp    = { 0x6au, 0x6cu, 0x6eu, 0x70u, 0x72u, 0x74u },
+		.clk_ids_mainline = { 0x6au, 0x6cu, 0x6eu, 0x70u, 0x72u, 0x74u },
+	},
 	/* SM8150 (msmnile) Wrapper 2: SE14..SE19 (0xc80000..0xc94000) */
 	{
 		.soc_name        = "sm8150",

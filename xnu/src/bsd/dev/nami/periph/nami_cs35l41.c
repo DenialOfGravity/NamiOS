@@ -613,8 +613,8 @@ cs_probe_fdt_once(void)
 		a->reset_gpio = -1;
 		bool is_left = nami_fdt_get_prop(node, "cirrus,left-channel-amp", NULL) != NULL;
 		bool is_right = nami_fdt_get_prop(node, "cirrus,right-channel-amp", NULL) != NULL;
-		a->is_left = is_left || (!is_right && n_amps == 0);
-		a->slot = is_right ? 1u : (is_left ? 0u : n_amps);
+		a->is_left = is_left || (!is_right && (n_amps == 0 || (n_amps == 1 && !amps[0].is_left)));
+		a->slot = is_right ? 1u : (a->is_left ? 0u : n_amps);
 		if (nami_fdt_get_prop(node, "cirrus,tuning-has-prefix", NULL) != NULL) {
 			const char *pfx = nami_fdt_get_string(node, "sound-name-prefix");
 			if (pfx && pfx[0] != '\0') {
@@ -1067,7 +1067,7 @@ cs_otp(struct amp *a)
 	if ((err = cs_read(a, CS_OTPID, &id)) != 0) {
 		return err;
 	}
-	if (id != 1 && id != 2 && id != 6 && id != 8) {
+	if (id != 1 && id != 2 && id != 3 && id != 6 && id != 8) {
 		SAY("%s: OTP map %u unknown: no trims\n", a->name, id);
 		return ENODEV;
 	}

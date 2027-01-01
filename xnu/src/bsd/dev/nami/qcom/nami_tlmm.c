@@ -201,6 +201,23 @@ static const struct tlmm_func_exc tlmm_qup_exc_sm8150[] = {
 	{ 147u, 2u, "qup3" },
 };
 
+static const uint8_t tlmm_tiles_sm8250[] = {
+	0x00u, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0x00u, 0xffu, 0x00u, 0x00u, 0x00u, 0x00u,
+	0x00u, 0x00u, 0x00u, 0x00u, 0xf0u, 0x03u, 0x00u, 0xfcu, 0xffu, 0x03u, 0x00u, 0xffu,
+	0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0x03u, 0x00u, 0x54u, 0x55u, 0x55u,
+	0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x55u,
+};
+
+static const struct tlmm_func_exc tlmm_qup_exc_sm8250[] = {
+	{ 6u, 2u, "qup_l4" },
+	{ 7u, 2u, "qup_l5" },
+	{ 14u, 2u, "qup_l4" },
+	{ 15u, 2u, "qup_l5" },
+	{ 46u, 2u, "qup_l4" },
+	{ 47u, 2u, "qup_l5" },
+	{ 64u, 2u, "qup_l6" },
+};
+
 static const struct tlmm_soc_desc tlmm_socs[] = {
 	{
 		.soc_name     = "sm7250",
@@ -244,6 +261,20 @@ static const struct tlmm_soc_desc tlmm_socs[] = {
 		.pin_tiles_2b = tlmm_tiles_sm8150,
 		.qup_exc      = tlmm_qup_exc_sm8150,
 		.nqup_exc     = (unsigned)(sizeof(tlmm_qup_exc_sm8150) / sizeof(tlmm_qup_exc_sm8150[0])),
+	},
+	{
+		.soc_name     = "sm8250",
+		.soc_alias    = "kona",
+		.compats      = { "qcom,kona-pinctrl", "qcom,sm8250-pinctrl", "qcom,sm8250-tlmm" },
+		.npins        = 180u,
+		.tile_off     = {
+			[TILE_WEST]  = 0x100000u,
+			[TILE_SOUTH] = 0x500000u,
+			[TILE_NORTH] = 0x900000u,
+		},
+		.pin_tiles_2b = tlmm_tiles_sm8250,
+		.qup_exc      = tlmm_qup_exc_sm8250,
+		.nqup_exc     = (unsigned)(sizeof(tlmm_qup_exc_sm8250) / sizeof(tlmm_qup_exc_sm8250[0])),
 	},
 };
 

@@ -565,6 +565,9 @@ rh_lookup(const char *res, uint32_t *address)
 				printf("SWEET RPMH: invalid VRM/ARC/BCM entry for %s\n", res);
 				return EINVAL;
 			}
+			if (matches > 0 && *address == addr) {
+				continue;
+			}
 			*address = addr;
 			++matches;
 			printf("SWEET RPMH: %s addr=%#x slave=%u aux-version=%#x priority=%#x:%#x\n",

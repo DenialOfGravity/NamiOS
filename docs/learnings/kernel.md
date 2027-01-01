@@ -221,3 +221,7 @@ Evidence: SYS-74 test_sys74_tier_b.py (4/4 PASS) + 16/16 redfin build-bound kext
 ### L54 · 2027-01-01 14:08 · SYS-73/antigravity · r27-sys73-2 (006891D1) · observed
 XNU locks static base-kernel SYSCTL_* structs into read-only __DATA_CONST at STARTUP_SUB_LOCKDOWN, so calling sysctl_register_oid() / nami_kpi_sysctl_add_*() post-lockdown on a plain SYSCTL_NODE panics with a write permission fault (esr=0x9600004f) on the preceding static OID's oid_link.sle_next; parent nodes that accept dynamic kext sysctls must be declared with SYSCTL_EXTENSIBLE_NODE() (which attaches an OID_MUTABLE_ANCHOR writable list in __DATA).
 Evidence: r27-sys73-1 crash #37 far=_sysctl__nami_debug_fstrace+8 in sysctl_register_oid_locked(), fixed in a6b233bf (core/nami_sysctl.c) and verified on r27-sys73-2 (nami.debug.tz live)
+
+### L55 · 2027-01-01 14:26 · SYS-74/antigravity · r27-sys74-uuid3 (436C0957) · observed
+Post-link-stamped const globals in XNU (like nami_kext_kernel_abi_table in __DATA_CONST,__nami_kabi initialized to .count = 0 and stamped post-link by tools/nami_abi_hash.py) are constant-folded by Clang/LLVM in the same TU, dead-code-eliminating the runtime verifier and rejecting all build-bound kexts with abi-hash-no-table at boot. Always read post-link-stamped const tables via a __attribute__((noinline)) helper using __asm__ volatile("" : "+r"(ptr) :: "memory") and verify the linked kernel disassembly.
+Evidence: r27-sys74-1 vs r27-sys74-2 llvm-objdump + Pixel 5 boot

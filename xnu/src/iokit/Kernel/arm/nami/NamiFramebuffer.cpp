@@ -10893,9 +10893,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 }
 
 #include "nami_startup.h"
-#if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_poke.h"
-#endif
 static const struct nami_display_ops sweet_fb_display_ops = {
 	NAMI_OPS_INIT(NAMI_DISPLAY_OPS_ABI_VERSION, struct nami_display_ops),
 	.logical_size      = sweet_fb_logical_size,
@@ -10936,9 +10934,7 @@ sweet_fb_register_hooks(void)
 		sweet_fb_gpu_ops.flip_state = sweet_fb_gpu_flip_state;
 	}
 	nami_display_gpu_register(&sweet_fb_gpu_ops);
-#if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_p_fallback(sweet_fb_cmd);
-#endif
 }
 NAMI_STARTUP_ENTRY(45, "fb_hooks", sweet_fb_register_hooks);
 

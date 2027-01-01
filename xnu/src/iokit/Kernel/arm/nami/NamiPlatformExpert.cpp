@@ -235,9 +235,7 @@ NamiPlatformExpert::start(IOService *provider)
 	(void)nami_wdt_start();
 	PE_parse_boot_argn("sweetrebootfb", &sweet_reboot_fastboot, sizeof(sweet_reboot_fastboot));
 	PE_halt_restart = sweet_halt_restart;
-#if CONFIG_NAMI_BRINGUP_DEBUG
-	sweet_poke_start();             /* register scripts: bsd/dev/sweet_poke.c */
-#endif
+	sweet_poke_start();             /* register scripts: bsd/dev/nami/core/nami_poke.c */
 	uint64_t rtc = 0;
 	if (nami_rtc_read_seconds(&rtc) == 0) {
 		IOLog("SWEET RTC: %s %llu s (%s), time of day %ld\n",

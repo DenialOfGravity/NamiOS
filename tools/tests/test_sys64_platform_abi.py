@@ -256,19 +256,25 @@ class TestPlatformAbiBuiltKexts(unittest.TestCase):
         manifest = mk.export_nami_kext_sdk(sdk_out, repo_root=REPO_ROOT)
         self.assertGreater(manifest["headers"], 0)
         self.assertTrue((sdk_out / "include/nami/qcom/nami_qcom_soc.h").is_file())
+        self.assertTrue((sdk_out / "include/nami/qcom/nami_qcom_ipc.h").is_file())
         self.assertTrue((sdk_out / "tools/nami_links.py").is_file())
+
+        hdr = (QCOM_DIR / "nami_qcom_soc.h").read_text(encoding="utf-8")
+        m = re.search(r"#\s*define\s+NAMI_QCOM_SOC_ABI_VERSION\s+(\d+)u?\b", hdr)
+        self.assertIsNotNone(m)
+        soc_ver = int(m.group(1))
 
         src = self.dir / "sdk_consumer.c"
         src.write_text(
             '#include "nami_qcom_soc.h"\n'
-            'int sdk_test_call(void) { return sweet_thermal_torch_dc(); }\n',
+            'uint32_t sdk_test_call(void) { return sweet_rpmh_agg_get(); }\n',
             encoding="utf-8",
         )
         out = self.dir / "SdkConsumer.kext"
         mk.compile_kext([src], out, sdk_dir=sdk_out, bundle_meta=("SdkConsumer", "2.0.0"), check_kpi=False)
         meta = nkl.read_kext_meta(out)
-        self.assertEqual(meta["platform_requires"], {"QcomSoC": 1})
-        self.assertIn("_sweet_thermal_torch_dc", meta["undef_symbols"])
+        self.assertEqual(meta["platform_requires"], {"QcomSoC": soc_ver})
+        self.assertIn("_sweet_rpmh_agg_get", meta["undef_symbols"])
 
 
 if __name__ == "__main__":

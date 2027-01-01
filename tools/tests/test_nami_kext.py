@@ -1039,9 +1039,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                 n for n in kext_map
                 if n.startswith("Nami") and n not in ("NamiCoreCrypto", "NamiAMFI")
             ]
-            self.assertEqual(len(qcom_names), 8, f"expected 8 Qcom* kexts (7 logic + 1 data profile), got {qcom_names}")
+            self.assertEqual(len(qcom_names), 15, f"expected 15 Qcom* kexts (14 logic + 1 data profile), got {qcom_names}")
             self.assertEqual(len(periph_names), 8, f"expected 8 Nami* peripheral kexts, got {periph_names}")
-            self.assertEqual(len(kext_map), 18, f"expected 18 total kexts, got {sorted(kext_map)}")
+            self.assertEqual(len(kext_map), 25, f"expected 25 total kexts, got {sorted(kext_map)}")
 
             # (a) Minimal QcomSoC-only prelink -> 0 unresolved symbols, 0 peer imports
             _, soc_info = nkl.prelink_kexts(

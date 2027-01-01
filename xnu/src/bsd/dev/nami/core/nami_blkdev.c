@@ -115,12 +115,92 @@ nami_blkdev_registered_count(void)
 	return g_blkdev_slot_count;
 }
 
+int
+nami_blkdev_recovery_level(void)
+{
+	for (uint32_t i = 0; i < g_blkdev_slot_count; i++) {
+		const struct nami_blkdev_ops *ops = g_blkdev_slots[i].ops;
+		if (ops != NULL && ops->recovery_level != NULL) {
+			return ops->recovery_level(g_blkdev_slots[i].ctx);
+		}
+	}
+	return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Generic RPMB transport broker (SYS-72)
+ * -------------------------------------------------------------------------- */
+
+static const struct nami_rpmb_ops *g_rpmb_ops;
+
+int
+nami_rpmb_register(const struct nami_rpmb_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_rpmb_ops", ops, NAMI_RPMB_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	if (ops->mode == NULL || ops->set_mode == NULL ||
+	    ops->info == NULL || ops->xfer == NULL) {
+		return EINVAL;
+	}
+	__atomic_store_n(&g_rpmb_ops, ops, __ATOMIC_RELEASE);
+#ifdef KERNEL
+	nami_startup_notify_provider("nami_rpmb_ops");
+#endif
+	return 0;
+}
+
+int
+nami_rpmb_mode(void)
+{
+	const struct nami_rpmb_ops *ops = __atomic_load_n(&g_rpmb_ops, __ATOMIC_ACQUIRE);
+	if (ops == NULL || ops->mode == NULL) {
+		return 0;
+	}
+	return ops->mode();
+}
+
+int
+nami_rpmb_set_mode(int mode)
+{
+	const struct nami_rpmb_ops *ops = __atomic_load_n(&g_rpmb_ops, __ATOMIC_ACQUIRE);
+	if (ops == NULL || ops->set_mode == NULL) {
+		return -1;
+	}
+	return ops->set_mode(mode);
+}
+
+int
+nami_rpmb_info(uint32_t *size_half, uint32_t *rw_size)
+{
+	const struct nami_rpmb_ops *ops = __atomic_load_n(&g_rpmb_ops, __ATOMIC_ACQUIRE);
+	if (ops == NULL || ops->info == NULL) {
+		return ENXIO;
+	}
+	return ops->info(size_half, rw_size);
+}
+
+int
+nami_rpmb_xfer(uint32_t op, uint32_t nf, uint32_t rwc, const uint8_t *in_frames,
+    uint8_t *out_frames, uint32_t *out_nframes, int32_t *err_out,
+    uint32_t *scsi_status, uint8_t sense[18])
+{
+	const struct nami_rpmb_ops *ops = __atomic_load_n(&g_rpmb_ops, __ATOMIC_ACQUIRE);
+	if (ops == NULL || ops->xfer == NULL) {
+		return ENOTSUP;
+	}
+	return ops->xfer(op, nf, rwc, in_frames, out_frames, out_nframes,
+	    err_out, scsi_status, sense);
+}
+
 #ifndef KERNEL
 void
 nami_blkdev_reset_for_test(void)
 {
 	memset(g_blkdev_slots, 0, sizeof(g_blkdev_slots));
 	g_blkdev_slot_count = 0;
+	__atomic_store_n(&g_rpmb_ops, NULL, __ATOMIC_RELEASE);
 }
 #endif
 

@@ -38,7 +38,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include "nami_qcom_soc.h"
+#include "nami_qcom_ipc.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);

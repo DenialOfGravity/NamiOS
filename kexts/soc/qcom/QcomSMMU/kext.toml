@@ -1,0 +1,21 @@
+# QcomSMMU — Qualcomm ARM SMMU (Venus VMMU & Display MDPMMU) IOMMU broker drop-in kext (SYS-72).
+
+[kext]
+name = "QcomSMMU"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = []
+provides = [
+  "nami_iommu_ops",
+]
+description = "Qualcomm ARM SMMU context-bank manager (Venus VMMU and Display MDPMMU) implementing core/nami_iommu.h"
+feature = "SMMU/IOMMU zero-copy DMA translation"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_vmmu.c",
+]

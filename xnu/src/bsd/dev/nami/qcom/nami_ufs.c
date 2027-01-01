@@ -2609,6 +2609,12 @@ ufs_blk_write_gpt_block(__unused void *ctx, uint64_t lba, const void *buf, uint3
 	return error;
 }
 
+static int
+ufs_blk_recovery_level(__unused void *ctx)
+{
+	return sweet_ufs_recover;
+}
+
 static const struct nami_blkdev_ops ufs_blkdev_ops = {
 	NAMI_OPS_INIT(NAMI_BLKDEV_OPS_ABI_VERSION, struct nami_blkdev_ops),
 	.name                = "ufs",
@@ -2621,12 +2627,23 @@ static const struct nami_blkdev_ops ufs_blkdev_ops = {
 	.on_ready            = ufs_blk_on_ready,
 	.write_gpt_block     = ufs_blk_write_gpt_block,
 	.write_misc_block    = NULL, /* redfin uses qcom_gpt and never writes android_misc */
+	.recovery_level      = ufs_blk_recovery_level,
+};
+
+static const struct nami_rpmb_ops ufs_rpmb_ops = {
+	NAMI_OPS_INIT(NAMI_RPMB_OPS_ABI_VERSION, struct nami_rpmb_ops),
+	.name     = "ufs-rpmb",
+	.mode     = sweet_rpmb_mode_kern,
+	.set_mode = sweet_rpmb_set_mode_kern,
+	.info     = sweet_rpmb_info_kern,
+	.xfer     = sweet_rpmb_xfer_kern,
 };
 
 static void
 sweet_ufs_register_blkdev(void)
 {
 	(void)nami_blkdev_register(&ufs_blkdev_ops, NULL, NULL);
+	(void)nami_rpmb_register(&ufs_rpmb_ops);
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_ufs_register_blkdev);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

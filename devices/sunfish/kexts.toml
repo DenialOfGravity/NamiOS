@@ -22,8 +22,15 @@ kexts = [
   # Pure-data SoC hardware profile kext (1)
   "QcomSM7150Profile",
 
-  # Qualcomm Snapdragon IP subsystem kexts (7)
+  # Qualcomm Snapdragon IP subsystem kexts (14)
   "QcomSoC",
+  "QcomIPC",
+  "QcomSMMU",
+  "QcomStorageUFS",
+  "QcomUSB",
+  "QcomThermal",
+  "QcomPMU",
+  "QcomQSEE",
   "QcomAdrenoA6xx",
   "QcomDisplayMDSS",
   "QcomWCN399x",

@@ -1,0 +1,21 @@
+# QcomPMU — ARM PMUv3 per-core / per-process hardware performance counters drop-in kext (SYS-72).
+
+[kext]
+name = "QcomPMU"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = []
+provides = [
+  "nami_pmu_ops",
+]
+description = "ARM PMUv3 per-core and per-process CPU performance counters"
+feature = "CPU performance counters"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_pmu.c",
+]

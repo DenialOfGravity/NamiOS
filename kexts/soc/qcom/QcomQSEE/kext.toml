@@ -1,0 +1,22 @@
+# QcomQSEE — Qualcomm QSEECOM Trusted Application, Keymaster/Gatekeeper, and TA listener drop-in kext (SYS-72).
+
+[kext]
+name = "QcomQSEE"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+provides = [
+  "nami_qsee_fs_ops",
+  "nami_ta_ops",
+]
+description = "Qualcomm QSEECOM TA transport, listeners, Keymaster/Gatekeeper, and Touch ID secure enclave bridge"
+feature = "TrustZone Keymaster/Gatekeeper and Touch ID TA"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_qsee.c",
+]

@@ -1,8 +1,8 @@
-# QcomSoC — Qualcomm Snapdragon SoC foundation drop-in kext (SYS-34).
+# QcomSoC — Qualcomm Snapdragon SoC fabric foundation drop-in kext (SYS-34, SYS-72).
 
 [kext]
 name = "QcomSoC"
-version = "2.0.3"
+version = "2.1.0"
 kpi_abi_version = 2
 class = "build-bound"
 category = "soc/qcom"
@@ -12,33 +12,25 @@ in_tree = true
 generic = false
 depends = []
 provides = [
-  "nami_bb_ops",
-  "nami_blkdev_ops",
   "nami_cpufreq_ops",
   "nami_fdt_soc_resolver",
   "nami_gpio_ops",
   "nami_i2c_ops",
-  "nami_iommu_ops",
-  "nami_netlog_ops",
   "nami_pmic_ops",
-  "nami_pmu_ops",
-  "nami_qsee_fs_ops",
   "nami_reboot_ops",
   "nami_rtc_ops",
   "nami_scm_ops",
   "nami_spi_ops",
   "nami_syssleep_ops",
-  "nami_ta_ops",
-  "nami_thermal_ops",
   "nami_uart_ops",
   "nami_vreg_ops",
   "nami_wdt_ops",
 ]
 platform = true                   # other kexts may call it directly, one way (SYS-62)
-platform_abi_version = 1          # matches NAMI_QCOM_SOC_ABI_VERSION in qcom/nami_qcom_soc.h (SYS-64)
+platform_abi_version = 2          # matches NAMI_QCOM_SOC_ABI_VERSION in qcom/nami_qcom_soc.h (SYS-64, SYS-72)
 extra_cflags = ["-DNAMI_QCOM_SOC_PROVIDER=1"]
-description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU) and the modem processor's link (bring-up, IPCC/GLINK/QRTR, SMEM, file service, restart notices)"
-feature = "power, storage and USB"
+description = "Qualcomm Snapdragon SoC fabric foundation (SCM, WDT/RTC/reboot, RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, CPUFreq)"
+feature = "SoC fabric, buses and power"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_scm.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_platform.c",
@@ -48,16 +40,5 @@ sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_geni.c",
   "xnu/src/bsd/dev/nami/qcom/nami_geniuart.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_fdt.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_ufs.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_usb.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_cpufreq.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_thermal.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_qsee.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_qcom_pmu.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_vmmu.c",
-  # SYS-62: the modem processor's link. Wi-Fi's firmware runs in that processor, so it is not the modem driver's.
-  "xnu/src/bsd/dev/nami/qcom/nami_bb.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_mpss.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_efs.c",
-  "xnu/src/bsd/dev/nami/qcom/nami_ssr.c",
 ]

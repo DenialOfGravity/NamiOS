@@ -158,7 +158,7 @@ class TestSys52PortabilityGuards(unittest.TestCase):
         rx = re.compile(r"\b(" + "|".join(re.escape(s) for s in sorted(dep_ids)) + r")\b")
 
         _, redfin_kexts = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
-        self.assertEqual(len(redfin_kexts), 18)
+        self.assertEqual(len(redfin_kexts), 25)
 
         registry = bdk.load_kext_registry(REPO_ROOT)
         hits: list[str] = []
@@ -185,6 +185,8 @@ class TestSys52PortabilityGuards(unittest.TestCase):
             "QcomSM7250Profile",
             "QcomSM7150Profile",
             "QcomSM8150Profile",
+            "QcomSMMU",
+            "QcomPMU",
         )
         for name in zero_qcom_dep:
             self.assertIn(name, registry, f"missing expected registry kext {name}")
@@ -334,9 +336,9 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                 repo_root=REPO_ROOT,
                 verify_sync=True,
             )
-            self.assertEqual(len(summary["kexts"]), 18)
+            self.assertEqual(len(summary["kexts"]), 25)
             self.assertIsNotNone(summary["prelink_check"])
-            self.assertEqual(summary["prelink_check"]["count"], 18)
+            self.assertEqual(summary["prelink_check"]["count"], 25)
             for ent in summary["kext_entries"]:
                 self.assertRegex(ent["version"], r"^2\.\d+\.\d+$")
                 self.assertEqual(ent["kpi_abi_version"], 2)

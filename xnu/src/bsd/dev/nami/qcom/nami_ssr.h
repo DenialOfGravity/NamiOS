@@ -37,8 +37,6 @@ struct sweet_ssr_adsp_ops {
 	bool (*qrtr_server)(uint32_t service, uint32_t instance, uint32_t *node, uint32_t *port, uint32_t *version);
 };
 int sweet_ssr_register_adsp_ops(const struct sweet_ssr_adsp_ops *ops);
-/* sweet_ufs.c */
-extern int sweet_ufs_recover;
 
 #ifdef __cplusplus
 }

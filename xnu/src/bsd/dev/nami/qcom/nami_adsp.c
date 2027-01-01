@@ -132,6 +132,7 @@ extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c) */
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"                 /* (0956: kern.sweet_adsp_services) */
 #include "nami_qcom_soc.h"              /* QcomSoC versioned interface (SYS-64) */
+#include "nami_qcom_ipc.h"              /* QcomIPC versioned interface (SYS-72) */
 #include "nami_kpi.h"
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern int sweet_vfs_mkdir(const char *path, int mode);

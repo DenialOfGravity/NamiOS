@@ -160,3 +160,7 @@ Evidence: KRN-20 commits 18c38c19..9ffb9e26: r27-krn20-1 (5DA70D40) booted verif
 ### L39 · 2027-01-02 00:41 · SYS-78/antigravity · r27-pwr03-2 (3E201DCE) · observed
 KRN-20 RELEASE vs DEVELOPMENT kernel ABI_HASH (kind=2) struct layout hashes differ, so host kext test harnesses (test_nami_kext.py, test_sys72_qcomsoc_split.py, test_sys79e_regmap_adc.py) must probe kernel.release.nami before kernel.development.nami in ~/redfin27-build/work/xnu-nodrivers or they silently skip or fail ABI_HASH validation against RELEASE-built kexts.
 Evidence: t3/sys-78-rebase-exynos-tensor-g2-kexts commit 3bc66a32: updating DEFAULT_NODRIVERS_KERNEL/_find_nodrivers_kernel/_find_kernel to prefer kernel.release.nami turned 4 skipped + 2 ABI_HASH-failing tests into 67/67 PASS against main-81acb87bf7 kernel.release.nami
+
+### L40 · 2027-01-02 00:46 · SYS-77/antigravity · r27-sys78-p5-1 (ACD2BDBD) · observed
+Non-SDK portable kext builds in tools/mk-nami-kext.py stage only public headers into a temporary pexpert_inc directory, so out-of-tree portable kexts declaring depends=["QcomSoC"] require QcomSoC's public platform headers (nami_qcom_soc.h, nami_qcom_scm.h, nami_spmi.h, nami_tlmm.h, nami_geni.h) to be staged alongside *_profile.h (matching --export-sdk) and must import at least one QcomSoC symbol to pass tools/nami_links.py unused-dependency and platform-abi checks.
+Evidence: tools/mk-nami-kext.py:751-760, tools/nami_links.py:130-238; QcomAdrenoA7xx@2.0.0 strict prelink & layer-audit pass in commit d397ed7d

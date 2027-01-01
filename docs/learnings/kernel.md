@@ -229,3 +229,7 @@ Evidence: r27-sys74-1 vs r27-sys74-2 llvm-objdump + Pixel 5 boot
 ### L56 · 2027-01-01 16:07 · SYS-79/antigravity · r27-sys79d-2 (143122E8) · observed
 nami_kpi_alloc()/nami_kpi_free() use KHEAP_DEFAULT (typed/default heap), whereas kalloc_data()/kfree_data()/IOFreeData() use KHEAP_DATA_BUFFERS. Any cross-module buffer handoff (like QcomQSEE nami_qsee_read_file() -> NamiMesa.cpp mesa_pcfg_load()) MUST free with nami_kpi_free() once the producer switches from kalloc_data() to nami_kpi_alloc(), or XNU panics immediately in kfree() with 'found in kalloc type zone ... but being freed to data. heap'.
 Evidence: r27-sys79d-1 panic vs r27-sys79d-2 fix
+
+### L57 · 2027-01-02 00:46 · SYS-77/antigravity · r27-sys78-p5-1 (ACD2BDBD) · inferred
+Qualcomm SPMI PMIC Arbiter v7 (PMIC_ARB_VERSION >= 0x70000000, SM8450/SM8550/X1E80100+) places each bus's APID ownership table at bus->cnfg + 0x0 + 4*(apid - bus->base_apid) rather than v5's +0x700 (or 0x4000), maps channels at core + 0x2000 + 4*apid, uses obsrvr = 0x8000*ee + 0x20*apid and chnls = 0x1000*apid, and splits up to 1024 APIDs across up to 2 buses via PMIC_ARB_FEATURES (+0x4) and PMIC_ARB_FEATURES1 (+0x8).
+Evidence: Upstream Linux drivers/spmi/spmi-pmic-arb.c (pmic_arb_apid_owner_v7, pmic_arb_init_apid_v7, pmic_arb_offset_v7) + sm8450.dtsi/sm8550.dtsi; commit d397ed7d + tools/tests/test_sys77_sm8450_a7xx.py

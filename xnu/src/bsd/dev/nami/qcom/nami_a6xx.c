@@ -18,9 +18,8 @@
 #include "nami_a6xx_profile.h"
 #include "../core/nami_fdt.h"
 #include "../core/nami_profile.h"
-#ifdef KERNEL
+#include "../core/nami_display.h"
 #include "../core/nami_gpu.h"
-#endif
 
 int a6_submit_wfi;	/* 0157: CP_WAIT_FOR_IDLE after each client submit (boot-arg sweetwfi) */
 /*
@@ -86,6 +85,7 @@ static uint32_t a6_sid_gpu, a6_mask_gpu, a6_sid_gmu, a6_mask_gmu, a6_sid_gmu_aux
 static bool a6_addrs_ready;
 
 static const struct nami_a6xx_profile *a6_chip;
+static size_t a6_chip_data_size;
 static const char *a6_profile_owner = "none";
 static uint32_t a6_detected_chip_id;
 static const char *a6_chip_src = "uninit";
@@ -374,10 +374,61 @@ static bool a6_init_fb_alias(void)
 	return true;
 }
 
+static void
+a6_resolve_ubwc_geom(const struct nami_a6xx_profile *chip, size_t data_size,
+    uint32_t *hbb_out, uint32_t *swz_out, uint32_t *macro_out, uint32_t *ver_out)
+{
+	uint32_t hbb = 13u + ((chip->uche_mode_cntl >> 21) & 3u);
+	uint32_t swz = 6u;
+	uint32_t macro = 0u;
+	uint32_t ver = (chip->hfi_version == 1u) ? 2u : 3u;
+
+	if (data_size >= sizeof(struct nami_a6xx_profile) && chip->highest_bank_bit != 0) {
+		hbb = chip->highest_bank_bit;
+		swz = chip->ubwc_swizzle;
+		macro = chip->macrotile_mode;
+		ver = chip->ubwc_version;
+	}
+	if (hbb_out != NULL)
+		*hbb_out = hbb;
+	if (swz_out != NULL)
+		*swz_out = swz;
+	if (macro_out != NULL)
+		*macro_out = macro;
+	if (ver_out != NULL)
+		*ver_out = ver;
+}
+
+bool
+a6_get_device_info(struct nami_gpu_device_info *out)
+{
+	if (out == NULL || a6_chip == NULL)
+		return false;
+	uint32_t hbb = 0, swz = 0, macro = 0, ver = 0;
+	a6_resolve_ubwc_geom(a6_chip, a6_chip_data_size, &hbb, &swz, &macro, &ver);
+	memset(out, 0, sizeof(*out));
+	out->chip_id            = a6_detected_chip_id ? a6_detected_chip_id : a6_chip->chip_id;
+	out->gmem_bytes         = a6_chip->gmem_size;
+	out->gmem_base          = 0x100000ull;
+	out->uche_trap_base     = 0x1fffffffff000ull;
+	out->highest_bank_bit   = hbb;
+	out->ubwc_swizzle       = swz;
+	out->macrotile_mode     = macro;
+	out->ubwc_version       = ver;
+	out->device_flags       = 1u; /* NativeAdrenoDeviceClientIova */
+	if (a6_chip->hw_feature_flags & A6_HW_CAP_UBWC) {
+		out->surface_mod        = NAMI_DISP_MOD_QCOM_UBWC;
+		out->surface_mod_fourcc = 0x43574255u; /* 'UBWC' */
+	}
+	return true;
+}
+
 #ifdef KERNEL
 static void
-a6_publish_gpu_caps(const struct nami_a6xx_profile *chip, uint32_t cid)
+a6_publish_gpu_caps(const struct nami_a6xx_profile *chip, size_t data_size, uint32_t cid)
 {
+	uint32_t hbb = 0, swz = 0, macro = 0, ver = 0;
+	a6_resolve_ubwc_geom(chip, data_size, &hbb, &swz, &macro, &ver);
 	struct nami_gpu_caps caps;
 	bzero(&caps, sizeof(caps));
 	NAMI_ABI_SET(&caps, NAMI_GPU_CAPS_ABI_VERSION);
@@ -391,8 +442,17 @@ a6_publish_gpu_caps(const struct nami_a6xx_profile *chip, uint32_t cid)
 	caps.max_buffer_length = chip->max_buffer_length;
 	caps.gmem_bytes = chip->gmem_size;
 	caps.max_viewport_count = chip->max_viewport_count;
-	if (chip->hw_feature_flags & A6_HW_CAP_UBWC)
+	caps.gmem_base = 0x100000ull;
+	caps.uche_trap_base = 0x1fffffffff000ull;
+	caps.highest_bank_bit = hbb;
+	caps.ubwc_swizzle = swz;
+	caps.macrotile_mode = macro;
+	caps.ubwc_version = ver;
+	if (chip->hw_feature_flags & A6_HW_CAP_UBWC) {
 		caps.hw_feature_flags |= NAMI_GPU_CAP_UBWC;
+		caps.surface_mod = NAMI_DISP_MOD_QCOM_UBWC;
+		caps.surface_mod_fourcc = 0x43574255u; /* 'UBWC' */
+	}
 	if (chip->hw_feature_flags & A6_HW_CAP_XR10)
 		caps.hw_feature_flags |= NAMI_GPU_CAP_XR10;
 	if (chip->hw_feature_flags & A6_HW_CAP_ASTC)
@@ -411,6 +471,7 @@ a6_board_addrs_init(void)
 	if (a6_addrs_ready) {
 		return true;
 	}
+	const size_t min_prof_sz = offsetof(struct nami_a6xx_profile, highest_bank_bit);
 	uint32_t cid = a6_detect_chip_id(&a6_chip_src);
 	struct nami_profile_info pinfo;
 	memset(&pinfo, 0, sizeof(pinfo));
@@ -420,7 +481,7 @@ a6_board_addrs_init(void)
 		snprintf(cid_key, sizeof(cid_key), "0x%08x", cid);
 		chip = (const struct nami_a6xx_profile *)nami_profile_find_ex(
 		    NAMI_A6XX_PROFILE_DOMAIN, cid_key,
-		    NAMI_A6XX_PROFILE_ABI_VERSION, sizeof(struct nami_a6xx_profile), &pinfo);
+		    NAMI_A6XX_PROFILE_ABI_VERSION, min_prof_sz, &pinfo);
 	}
 #ifdef KERNEL
 	if (chip == NULL) {
@@ -428,7 +489,7 @@ a6_board_addrs_init(void)
 		if (model && model[0] != '\0') {
 			chip = (const struct nami_a6xx_profile *)nami_profile_find_ex(
 			    NAMI_A6XX_PROFILE_DOMAIN, model,
-			    NAMI_A6XX_PROFILE_ABI_VERSION, sizeof(struct nami_a6xx_profile), &pinfo);
+			    NAMI_A6XX_PROFILE_ABI_VERSION, min_prof_sz, &pinfo);
 			if (chip != NULL && cid == 0) {
 				cid = chip->chip_id;
 				a6_chip_src = "adt:gpu-model";
@@ -442,6 +503,7 @@ a6_board_addrs_init(void)
 		return false;
 	}
 	a6_chip = chip;
+	a6_chip_data_size = pinfo.data_size;
 	a6_profile_owner = (pinfo.owner != NULL && pinfo.owner[0] != '\0') ? pinfo.owner : "profile";
 	a6_detected_chip_id = cid;
 	a6_resolve_fw_names(chip);
@@ -482,7 +544,7 @@ a6_board_addrs_init(void)
 	a6_mask_gmu_aux &= 0x7fffu;
 	a6_addrs_ready = true;
 #ifdef KERNEL
-	a6_publish_gpu_caps(chip, cid);
+	a6_publish_gpu_caps(chip, a6_chip_data_size, cid);
 #endif
 	a6_log("profile: %s (%s) chip_id 0x%08x (src=%s, verified=%d, hfi=v%u, gmem=%uKB, fw=%s/%s/%s)\n",
 	    chip->name, a6_profile_owner, cid, a6_chip_src, chip->silicon_verified ? 1 : 0, chip->hfi_version,

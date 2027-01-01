@@ -154,6 +154,10 @@ static const struct nami_a6xx_profile sm7150_a618_profile = {
 	.max_buffer_length            = 256ull << 20,
 	.max_viewport_count           = 16u,
 	.hw_feature_flags             = A6_HW_CAP_ALL_A6XX,
+	.highest_bank_bit             = 14u,
+	.ubwc_swizzle                 = 6u,
+	.macrotile_mode               = 0u,
+	.ubwc_version                 = 2u,
 };
 
 /* ---- Qualcomm SM7150 PMIC layout: PM6150 (SID 0) + PM6150L (SID 4/5, pm6150l.dtsi) ---- */

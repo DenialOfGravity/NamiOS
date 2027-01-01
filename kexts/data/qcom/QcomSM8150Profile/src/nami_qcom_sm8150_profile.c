@@ -151,6 +151,10 @@ static const struct nami_a6xx_profile sm8150_a640_profile = {
 	.max_buffer_length            = 256ull << 20,
 	.max_viewport_count           = 16u,
 	.hw_feature_flags             = A6_HW_CAP_ALL_A6XX,
+	.highest_bank_bit             = 15u,
+	.ubwc_swizzle                 = 6u,
+	.macrotile_mode               = 0u,
+	.ubwc_version                 = 3u,
 };
 
 /* ---- Qualcomm SM8150 PMIC layout: PM8150 (SID 0) + PM8150B (SID 2) + PM8150L (SID 4/5) ---- */

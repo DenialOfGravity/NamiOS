@@ -17,7 +17,7 @@ iokit/Kernel/arm/nami/NamiFPKext.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/NamiWatchdog.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/NamiSurface.cpp					optional iokitcpp
 iokit/Kernel/arm/nami/NamiSurfaceCoh.cpp					optional iokitcpp
-iokit/Kernel/arm/nami/qcom/NamiAccelerator.cpp				optional iokitcpp config_nami_drivers
+iokit/Kernel/arm/nami/NamiAccelerator.cpp				optional iokitcpp
 iokit/Kernel/arm/nami/qcom/NamiM2Scaler.cpp				optional iokitcpp config_nami_drivers
 iokit/Kernel/arm/hid/SweetHID.cpp					optional iokitcpp
 iokit/Kernel/arm/hid/IOHIDEvent.cpp					optional iokitcpp

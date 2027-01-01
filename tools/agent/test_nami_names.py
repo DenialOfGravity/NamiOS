@@ -63,9 +63,12 @@ class Rules(unittest.TestCase):
 class Repo(unittest.TestCase):
     def test_table_is_true(self):
         """every new switch is declared in the kernel, every new file and folder exists"""
-        src = subprocess.run(['git', '-C', nn.REPO, 'grep', '-hoE', r'_nami_[a-z]+ *, *OID_AUTO *, *\w+|\bQU?INT\(\w+', '--', 'xnu/src'],
+        src = subprocess.run(['git', '-C', nn.REPO, 'grep', '-hoE',
+                              r'_nami_[a-z]+ *, *OID_AUTO *, *\w+|\bQU?INT\(\w+|nami_kpi_sysctl_add_\w+\([[:space:]]*"[a-z]+"[[:space:]]*,[[:space:]]*"\w+"',
+                              '--', 'xnu/src'],
                              capture_output=True, text=True).stdout
         have = {f'nami.{s}.{l}' for s, l in re.findall(r'_nami_([a-z]+) *, *OID_AUTO *, *(\w+)', src)}
+        have |= {f'nami.{s}.{l}' for s, l in re.findall(r'nami_kpi_sysctl_add_\w+\(\s*"([a-z]+)"\s*,\s*"(\w+)"', src)}
         have |= {'nami.net.' + q for q in re.findall(r'QU?INT\((\w+)', src)}
         gone = [n for k, o, n in nn.table() if k == 'sysctl' and o not in nn.KEPT and n not in have]
         gone += [n for k, o, n in nn.table() if k in ('path', 'dir') and not os.path.exists(os.path.join(nn.REPO, n))]

@@ -3529,7 +3529,6 @@ gpool_stats_locked(uint64_t *free_total, uint64_t *largest, uint32_t *nblocks)
 }
 
 static void gpool_init_locked(void);
-void sweet_mtl_clients_log(void);       /* iokit/Kernel/arm/SweetAccelerator.cpp (1097) */
 
 /*
  * redfin 1097: the pool in the klog: "SWEET GPU: pool (why): total, free, largest free block, blocks, in use, peak,
@@ -3577,7 +3576,7 @@ sweet_gpu_pool_dump(const char *why)
 		sweet_gbud_info(b, sizeof(b));
 		printf("SWEET GPU: pool %s\n", b);     /* 1315 */
 	}
-	sweet_mtl_clients_log();
+	nami_gpu_accel_clients_log();
 }
 
 /* Lock held: discover ranges from FDT and populate the free list, once. */
@@ -4091,16 +4090,12 @@ SYSCTL_INT(_nami_gpu, OID_AUTO, pool_log, CTLFLAG_RW | CTLFLAG_LOCKED,
     &sweet_gpu_pool_log, 0, "SWEET GPU: log 32 MB pool boundary crossings and v2 holds (0=quiet, 1=verbose)");
 
 /* GPU-54 G4.2: kernel-side idle Volatile BO reclaim stats and manual trigger sysctls. */
-extern uint64_t sweet_mtl_reclaim_idle(uint64_t target_bytes, bool force_all, bool include_system, bool manual);
-extern void sweet_mtl_reclaim_stats(char *buf, size_t len);
-extern uint64_t sweet_mtl_reuse_drain_all(void);
-
 static int
 sysctl_nami_gpu_reclaim_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[256];
-	sweet_mtl_reclaim_stats(buf, sizeof(buf));
+	nami_gpu_accel_reclaim_stats(buf, sizeof(buf));
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, reclaim_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -4119,9 +4114,9 @@ sysctl_nami_gpu_reclaim_trigger SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	if (value != 0) {
-		uint64_t got = sweet_mtl_reclaim_idle(0, true, true, true);
+		uint64_t got = nami_gpu_accel_reclaim_idle(0, true, true, true);
 		if (value == 2) {
-			uint64_t drained = sweet_mtl_reuse_drain_all();
+			uint64_t drained = nami_gpu_accel_reuse_drain_all();
 			printf("NAMI GPU: manual reclaim_trigger=2 reclaimed %llu KB volatile BOs + %llu KB reuse cache (%llu MB pool free)\n",
 			    (unsigned long long)(got >> 10), (unsigned long long)(drained >> 10),
 			    (unsigned long long)(sweet_gpu_pool_avail() >> 20));
@@ -5761,8 +5756,6 @@ sweet_gpu_timestamp(void)
  * Device (no per-stage counters). Memory: the GPU pool (in use / total). recoveryCount: GPU resets. 0 again: the
  * thread idles and the property is removed. The dictionary is built in the thread, never in interrupt context.
  */
-void sweet_accel_gpustats(int on, uint32_t dev, uint32_t ren, uint32_t til, uint64_t inuse, uint64_t alloc,
-    uint64_t rec);      /* SweetAccelerator.cpp */
 static int gpustats_on;
 static bool gpustats_thread_up;
 static int gpustats_chan;
@@ -5776,7 +5769,7 @@ gpustats_thread(void *arg, wait_result_t wr)
 	for (;;) {
 		if (!gpustats_on) {
 			if (published) {
-				sweet_accel_gpustats(0, 0, 0, 0, 0, 0, 0);
+				nami_gpu_accel_gpustats(0, 0, 0, 0, 0, 0, 0);
 				published = false;
 			}
 			last_abs = 0;
@@ -5805,7 +5798,7 @@ gpustats_thread(void *arg, wait_result_t wr)
 				pct = 100;
 			}
 			uint64_t avail = sweet_gpu_pool_avail();
-			sweet_accel_gpustats(1, (uint32_t)pct, (uint32_t)pct, (uint32_t)pct, gpool_used, gpool_used + avail,
+			nami_gpu_accel_gpustats(1, (uint32_t)pct, (uint32_t)pct, (uint32_t)pct, gpool_used, gpool_used + avail,
 			    recoveries);
 			published = true;
 		}
@@ -5902,6 +5895,46 @@ static const struct nami_gpu_scanout_ops sweet_gpu_scanout_ops = {
 	.stats_publish       = sweet_gpu_stats_flush,
 };
 
+static uint32_t
+sweet_gpu_pool_flags(void)
+{
+	uint32_t fl = 0;
+	if (sweet_mtl_drainall != 0) {
+		fl |= NAMI_GPU_POOL_FLAG_DRAINALL;
+	}
+	if (sweet_gpu_pool_log != 0) {
+		fl |= NAMI_GPU_POOL_FLAG_LOG;
+	}
+	return fl;
+}
+
+static const struct nami_gpu_accel_ops sweet_gpu_accel_ops = {
+	NAMI_OPS_INIT(NAMI_GPU_ACCEL_OPS_ABI_VERSION, struct nami_gpu_accel_ops),
+	.window_alloc           = sweet_gpu_window_alloc,
+	.window_free            = sweet_gpu_window_free,
+	.map_at_prot            = sweet_gpu_map_at_prot,
+	.unmap_at               = sweet_gpu_unmap_at,
+	.submit_v2              = sweet_gpu_submit_v2,
+	.submit_ring_for        = sweet_gpu_submit_ring_for,
+	.check_throttled        = sweet_gpu_check_throttled,
+	.ibmax                  = sweet_gpu_ibmax,
+	.event_signal_on_fence  = sweet_gpu_event_signal_on_fence,
+	.event_drain_done       = sweet_gpu_event_drain_done,
+	.lost                   = sweet_gpu_lost,
+	.lost_spare             = sweet_gpu_lost_spare,
+	.recoveries             = sweet_gpu_recoveries,
+	.suspends               = sweet_gpu_suspends,
+	.timestamp              = sweet_gpu_timestamp,
+	.pool_alloc_owned_quiet = sweet_gpu_pool_alloc_owned_quiet,
+	.pool_alloc_sg          = sweet_gpu_pool_alloc_sg,
+	.pool_free_sg           = sweet_gpu_pool_free_sg,
+	.pool_avail             = sweet_gpu_pool_avail,
+	.pool_largest           = sweet_gpu_pool_largest,
+	.pool_limits            = sweet_gpu_pool_limits,
+	.pool_flags             = sweet_gpu_pool_flags,
+	.get_device_info        = a6_get_device_info,
+};
+
 static const struct nami_gpu_pm_ops sweet_gpu_pm_ops = {
 	NAMI_OPS_INIT(NAMI_GPU_PM_OPS_ABI_VERSION, struct nami_gpu_pm_ops),
 	.bus_pm_tick = sweet_gpu_bus_pm_tick,
@@ -5916,6 +5949,7 @@ sweet_gpu_startup(void)
 	nami_gpu_pm_register(&sweet_gpu_pm_ops);        /* pool_free first: registering pool_alloc wakes its waiters */
 	nami_gpu_surface_register(&sweet_gpu_surf_ops);
 	nami_gpu_scanout_register(&sweet_gpu_scanout_ops);
+	nami_gpu_accel_register(&sweet_gpu_accel_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_p_cmd("gpuirq", sweet_gpu_irq_cmd);
 #endif

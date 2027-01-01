@@ -130,6 +130,12 @@ struct nami_a6xx_profile {
 	uint64_t max_buffer_length;
 	uint32_t max_viewport_count;
 	uint32_t hw_feature_flags;
+
+	/* UBWC / tiling geometry reported via GetDeviceInfo (SYS-67) */
+	uint32_t highest_bank_bit;      /* DDR bank bit (14 on A618/A620, 15 on A640) */
+	uint32_t ubwc_swizzle;          /* UBWC swizzle mask (e.g. 0x6 = lvl 2+3) */
+	uint32_t macrotile_mode;        /* 0 = 4-channel, 1 = 8-channel */
+	uint32_t ubwc_version;          /* UBWC encoder version (2 on A618, 3 on A620/A640) */
 };
 
 /* Adreno A6xx hardware capability flags (translated to NAMI_GPU_CAP_* in nami_a6xx.c) */

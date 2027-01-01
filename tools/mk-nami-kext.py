@@ -753,6 +753,11 @@ def compile_kext(
                 portable_pexpert_dir.mkdir(parents=True, exist_ok=True)
                 for h in sorted(qcom_src.glob("*_profile.h")):
                     shutil.copyfile(h, portable_pexpert_dir / h.name)
+                # Also expose versioned public QcomSoC platform interface headers (same set as --export-sdk).
+                for name in ("nami_qcom_soc.h", "nami_qcom_scm.h", "nami_spmi.h", "nami_tlmm.h", "nami_geni.h"):
+                    src_h = qcom_src / name
+                    if src_h.is_file():
+                        shutil.copyfile(src_h, portable_pexpert_dir / name)
 
         inc_flags = include_flags_for_tree(
             REPO_ROOT,

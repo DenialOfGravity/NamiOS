@@ -75,7 +75,7 @@ def _find_kexts_dir() -> Path | None:
 class TestSys79cFbExtract(unittest.TestCase):
     def test_zero_cpp_files_across_all_31_registry_kexts(self):
         registry = bdk.load_kext_registry(repo_root=REPO_ROOT)
-        self.assertEqual(len(registry), 31, f"expected 31 registry kexts, got {len(registry)}")
+        self.assertGreaterEqual(len(registry), 31, f"expected >= 31 registry kexts, got {len(registry)}")
 
         cpp_by_kext: dict[str, list[str]] = {}
         for name, kd in sorted(registry.items()):

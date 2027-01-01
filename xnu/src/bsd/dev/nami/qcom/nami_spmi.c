@@ -215,18 +215,22 @@ sp_range_allowed(unsigned sid, unsigned addr, unsigned perm)
 	return false;
 }
 
+struct sp_bus {
+	vm_offset_t cfg_va;
+	uint64_t    cfg_pa;
+	uint16_t    base_apid;
+	uint16_t    apid_count;
+};
+
 static uint64_t sp_obs_pa, sp_chnl_pa;
 
-static vm_offset_t sp_core, sp_obs, sp_cfg;
+static vm_offset_t sp_core, sp_obs;
+static struct sp_bus sp_buses[NAMI_SPMI_MAX_BUSES];
+static unsigned sp_bus_count;
+static struct nami_spmi_arb_geom sp_geom;
 static IOLock *sp_lock;
 static unsigned sp_count;
 static unsigned sp_ee;
-/* Arbiter register geometry selected by PMIC_ARB_VERSION (v5 vs v7). */
-static uint32_t sp_chnl_tbl_off = 0x900u;
-static uint32_t sp_owner_tbl_off = 0x700u;
-static uint32_t sp_obs_ee_stride = 0x10000u;
-static uint32_t sp_obs_apid_stride = 0x80u;
-static uint32_t sp_chnl_apid_stride = 0x10000u;
 static volatile uint32_t sp_init_state; /* 0=uninit, 1=initing, 2=done */
 static bool sp_ready;
 /* A timed-out command may complete late: never reuse that lane this boot. */
@@ -241,20 +245,77 @@ sp_rd(vm_offset_t base, unsigned off)
 }
 
 static uint16_t
-sp_find_apid(unsigned ppid)
+sp_find_apid_in_bus(const struct sp_bus *bus, unsigned ppid, unsigned *owner_out)
 {
+	if (bus == NULL || bus->cfg_va == 0 || bus->apid_count == 0) {
+		return SP_NO_APID;
+	}
 	uint16_t found = SP_NO_APID;
-	for (unsigned i = 0; i < sp_count; ++i) {
-		uint32_t map = sp_rd(sp_core, sp_chnl_tbl_off + 4u * i);
+	unsigned found_owner = 7u;
+	uint16_t end = (uint16_t)(bus->base_apid + bus->apid_count);
+	for (uint16_t i = bus->base_apid; i < end; ++i) {
+		uint32_t map = sp_rd(sp_core, nami_spmi_arb_chnl_map_off(&sp_geom, i));
 		if (!map || ((map >> 8) & 0xfffu) != ppid) {
 			continue;
 		}
-		unsigned owner = sp_rd(sp_cfg, sp_owner_tbl_off + 4u * i) & 7u;
+		unsigned owner = sp_rd(bus->cfg_va,
+		    nami_spmi_arb_owner_off(&sp_geom, bus->base_apid, i)) & 7u;
 		if (found == SP_NO_APID || owner == sp_ee) {
-			found = (uint16_t)i;
+			found = i;
+			found_owner = owner;
 		}
 	}
+	if (owner_out != NULL) {
+		*owner_out = found_owner;
+	}
 	return found;
+}
+
+static uint16_t
+sp_find_apid_with_owner(unsigned ppid, unsigned *owner_out)
+{
+	for (unsigned b = 0; b < sp_bus_count; ++b) {
+		unsigned owner = 7u;
+		uint16_t apid = sp_find_apid_in_bus(&sp_buses[b], ppid, &owner);
+		if (apid != SP_NO_APID) {
+			if (owner_out != NULL) {
+				*owner_out = owner;
+			}
+			return apid;
+		}
+	}
+	if (owner_out != NULL) {
+		*owner_out = 7u;
+	}
+	return SP_NO_APID;
+}
+
+static uint16_t
+sp_find_apid(unsigned ppid)
+{
+	return sp_find_apid_with_owner(ppid, NULL);
+}
+
+static bool
+sp_fdt_find_v7_bus_cnfg(nami_fdt_node_t ctrl_node, unsigned bus_idx, uint64_t *pa_out)
+{
+	if (ctrl_node == NAMI_FDT_NODE_INVALID || pa_out == NULL) {
+		return false;
+	}
+	unsigned seen = 0u;
+	for (nami_fdt_node_t ch = nami_fdt_first_child(ctrl_node);
+	    ch != NAMI_FDT_NODE_INVALID;
+	    ch = nami_fdt_next_sibling(ch)) {
+		if (!nami_fdt_node_enabled(ch) || !nami_fdt_node_name_has_prefix(ch, "spmi")) {
+			continue;
+		}
+		if (seen == bus_idx) {
+			uint64_t sz = 0;
+			return nami_fdt_get_reg_by_name(ch, "cnfg", pa_out, &sz);
+		}
+		seen++;
+	}
+	return false;
 }
 
 int
@@ -277,6 +338,7 @@ sweet_spmi_init(void)
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
+	const struct nami_qcom_pmic_profile *prof = sp_get_pmic_profile();
 	uint64_t core_pa = 0, cfg_pa = 0;
 	if (!nami_soc_pa(NAMI_PA_SPMI_CORE, &core_pa) ||
 	    !nami_soc_pa(NAMI_PA_SPMI_CNFG, &cfg_pa) ||
@@ -286,11 +348,17 @@ sweet_spmi_init(void)
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
-	sp_ee = 0;
+	sp_ee = (prof != NULL && prof->spmi_ee < 16u) ? prof->spmi_ee : 0u;
+	nami_fdt_node_t fdt_ctrl = NAMI_FDT_NODE_INVALID;
 	if (nami_fdt_available()) {
-		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,spmi-pmic-arb");
+		fdt_ctrl = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,spmi-pmic-arb");
+		if (fdt_ctrl == NAMI_FDT_NODE_INVALID) {
+			fdt_ctrl = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID,
+			    "qcom,x1e80100-spmi-pmic-arb");
+		}
 		uint32_t ee = 0;
-		if (n != NAMI_FDT_NODE_INVALID && nami_fdt_get_u32(n, "qcom,ee", &ee) && ee < 16u) {
+		if (fdt_ctrl != NAMI_FDT_NODE_INVALID &&
+		    nami_fdt_get_u32(fdt_ctrl, "qcom,ee", &ee) && ee < 16u) {
 			sp_ee = ee;
 		}
 	}
@@ -300,56 +368,82 @@ sweet_spmi_init(void)
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
-	uint32_t arb_version = sp_rd(sp_core, 0);
-	sp_count = sp_rd(sp_core, 4) & 0x7ffu;
-	unsigned max_apids = 0;
-	if (arb_version >= 0x50000000u && arb_version < 0x70000000u) {
-		/* PMIC Arbiter v5 (SM7250 / SM8150 / SM8250 / SM8350). */
-		max_apids = 512u;
-		sp_chnl_tbl_off = 0x900u;
-		sp_owner_tbl_off = 0x700u;
-		sp_obs_ee_stride = 0x10000u;
-		sp_obs_apid_stride = 0x80u;
-		sp_chnl_apid_stride = 0x10000u;
-	} else if (arb_version >= 0x70000000u) {
-		/* PMIC Arbiter v7 (SM8450+ / SM8550+). */
-		max_apids = SP_MAX_APIDS;
-		sp_chnl_tbl_off = 0x2000u;
-		sp_owner_tbl_off = 0x4000u;
-		sp_obs_ee_stride = 0x8000u;
-		sp_obs_apid_stride = 0x20u;
-		sp_chnl_apid_stride = 0x1000u;
-	}
-	if (!max_apids || !sp_count || sp_count > max_apids) {
-		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
-		    arb_version, sp_count);
+	uint32_t arb_version = sp_rd(sp_core, NAMI_SPMI_ARB_REG_VERSION);
+	uint32_t feat0 = sp_rd(sp_core, NAMI_SPMI_ARB_REG_FEATURES);
+	uint32_t feat1 = 0u;
+	uint8_t prof_gen = (prof != NULL) ? prof->arb_gen : 0u;
+	if (!nami_spmi_arb_select(arb_version, prof_gen, &sp_geom)) {
+		printf("SWEET BATTERY: unsupported SPMI arb=%#x (profile gen=%u)\n",
+		    arb_version, prof_gen);
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
-	vm_size_t cfg_sz = ((sp_owner_tbl_off + 4u * sp_count + 0xfffu) & ~0xfffu);
-	vm_size_t obs_sz = ((sp_obs_ee_stride * sp_ee + sp_obs_apid_stride * sp_count + 0xfffu) & ~0xfffu);
+	if (prof_gen != 0u && prof_gen != sp_geom.arb_gen) {
+		printf("SWEET BATTERY: SPMI profile arb_gen=%u differs from hw v%u (%#x); using hw\n",
+		    prof_gen, sp_geom.arb_gen, arb_version);
+	}
+	if (sp_geom.arb_gen >= 7u) {
+		feat1 = sp_rd(sp_core, NAMI_SPMI_ARB_REG_FEAT1);
+	}
+	uint16_t b0_base = 0u, b0_cnt = 0u;
+	if (!nami_spmi_arb_init_bus_apids(&sp_geom, feat0, feat1, 0u, &b0_base, &b0_cnt)) {
+		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
+		    arb_version, feat0 & NAMI_SPMI_ARB_PERIPH_MASK);
+		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
+		return -1;
+	}
+	memset(sp_buses, 0, sizeof(sp_buses));
+	sp_buses[0].cfg_pa = cfg_pa;
+	sp_buses[0].base_apid = b0_base;
+	sp_buses[0].apid_count = b0_cnt;
+	sp_bus_count = 1u;
+	sp_count = b0_cnt;
+
+	/* Optional secondary bus (spmi1) on PMIC Arbiter v7 dual-bus controllers. */
+	if (sp_geom.arb_gen >= 7u) {
+		uint16_t b1_base = 0u, b1_cnt = 0u;
+		uint64_t bus1_cfg_pa = 0;
+		if (nami_spmi_arb_init_bus_apids(&sp_geom, feat0, feat1, 1u, &b1_base, &b1_cnt) &&
+		    sp_fdt_find_v7_bus_cnfg(fdt_ctrl, 1u, &bus1_cfg_pa) && bus1_cfg_pa != 0) {
+			vm_size_t cfg1_sz = ((sp_geom.owner_tbl_off + 4u * b1_cnt + 0xfffu) & ~0xfffu);
+			if (cfg1_sz < 0x1000u) {
+				cfg1_sz = 0x1000u;
+			}
+			vm_offset_t cfg1_va = ml_io_map((vm_offset_t)bus1_cfg_pa, cfg1_sz);
+			if (cfg1_va != 0) {
+				sp_buses[1].cfg_pa = bus1_cfg_pa;
+				sp_buses[1].cfg_va = cfg1_va;
+				sp_buses[1].base_apid = b1_base;
+				sp_buses[1].apid_count = b1_cnt;
+				sp_bus_count = 2u;
+				sp_count = (unsigned)b1_base + (unsigned)b1_cnt;
+			}
+		}
+	}
+
+	vm_size_t cfg_sz = ((sp_geom.owner_tbl_off + 4u * sp_buses[0].apid_count + 0xfffu) & ~0xfffu);
+	vm_size_t obs_sz = ((sp_geom.obs_ee_stride * sp_ee + sp_geom.obs_apid_stride * sp_count + 0xfffu) & ~0xfffu);
 	if (cfg_sz < 0x1000u) {
 		cfg_sz = 0x1000u;
 	}
 	if (obs_sz < 0x10000u) {
 		obs_sz = 0x10000u;
 	}
-	sp_cfg = ml_io_map((vm_offset_t)cfg_pa, cfg_sz);
+	sp_buses[0].cfg_va = ml_io_map((vm_offset_t)sp_buses[0].cfg_pa, cfg_sz);
 	sp_obs = ml_io_map((vm_offset_t)sp_obs_pa, obs_sz);
-	if (!sp_cfg || !sp_obs) {
+	if (!sp_buses[0].cfg_va || !sp_obs) {
 		printf("SWEET BATTERY: SPMI mapping failed\n");
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
-	const struct nami_qcom_pmic_profile *prof = sp_get_pmic_profile();
 	if (prof != NULL && prof->pon_sid != NAMI_QCOM_PMIC_SID_NONE && prof->pon_base != 0) {
 		(void)nami_spmi_register_range(prof->pon_sid, prof->pon_base,
 		    (unsigned)(prof->pon_base | 0xffu), NAMI_SPMI_PERM_READ);
 	}
 	sp_ready = true;
 	__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
-	printf("SWEET BATTERY: SPMI arb=%#x (%s) ee=%u APIDs=%u pmic_profile=%s(%s)\n",
-	    arb_version, arb_version >= 0x70000000u ? "v7" : "v5", sp_ee, sp_count,
+	printf("SWEET BATTERY: SPMI arb=%#x (v%u buses=%u) ee=%u APIDs=%u pmic_profile=%s(%s)\n",
+	    arb_version, sp_geom.arb_gen, sp_bus_count, sp_ee, sp_count,
 	    prof ? prof->name : "none", sp_pmic_owner);
 	sp_pon_boot();          /* 1129 */
 	sp_crumb_boot();        /* 1130 */
@@ -521,7 +615,7 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 		IOLockUnlock(sp_lock);
 		return -1;
 	}
-	unsigned off = sp_obs_ee_stride * sp_ee + sp_obs_apid_stride * apid;
+	unsigned off = nami_spmi_arb_obs_off(&sp_geom, sp_ee, apid);
 	uint32_t cmd = (1u << 27) | ((addr & 0xffu) << 4);
 	int bus = sweet_spmi_bus_lock();        /* 1062 (lock order: sp_lock, then the bus lock) */
 	nami_mmio_enter("spmi_rd", sp_obs_pa + off);    /* 1311: command + status poll + data */
@@ -592,7 +686,7 @@ sp_chnl_va(uint16_t apid)
 	}
 	for (unsigned i = 0; i < sizeof(sp_chnl) / sizeof(sp_chnl[0]); ++i) {
 		if (!sp_chnl[i].va) {
-			sp_chnl[i].va = ml_io_map((vm_offset_t)(sp_chnl_pa + (uint64_t)sp_chnl_apid_stride * apid), 0x1000);
+			sp_chnl[i].va = ml_io_map((vm_offset_t)(sp_chnl_pa + nami_spmi_arb_rw_off(&sp_geom, apid)), 0x1000);
 			sp_chnl[i].apid = apid;
 			return sp_chnl[i].va;
 		}
@@ -609,8 +703,8 @@ sp_write_byte(unsigned sid, unsigned addr, uint8_t val)
 		return -1;
 	}
 	IOLockLock(sp_lock);
-	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
-	unsigned owner = apid == SP_NO_APID ? 7u : (sp_rd(sp_cfg, sp_owner_tbl_off + 4u * apid) & 7u);
+	unsigned owner = 7u;
+	uint16_t apid = sp_find_apid_with_owner((sid << 8) | peripheral, &owner);
 	vm_offset_t ch = (apid == SP_NO_APID || owner != sp_ee || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
 	if (!ch) {
 		IOLockUnlock(sp_lock);
@@ -621,7 +715,7 @@ sp_write_byte(unsigned sid, unsigned addr, uint8_t val)
 	uint32_t status = 0;
 	unsigned t;
 	int bus = sweet_spmi_bus_lock();        /* 1062 */
-	nami_mmio_enter("spmi_wr", sp_chnl_pa + (uint64_t)sp_chnl_apid_stride * apid);    /* 1311 */
+	nami_mmio_enter("spmi_wr", sp_chnl_pa + nami_spmi_arb_rw_off(&sp_geom, apid));    /* 1311 */
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(ch + 0x10u) = val;                       /* WDATA0 */
 	__asm__ volatile ("dmb oshst" ::: "memory");
@@ -703,8 +797,8 @@ sp_pon_write_reg(const struct nami_qcom_pmic_profile *prof, unsigned off, uint8_
 		return -1;
 	}
 	unsigned ppid = ((unsigned)prof->pon_sid << 8) | ((unsigned)prof->pon_base >> 8);
-	uint16_t apid = sp_find_apid(ppid);
-	unsigned owner = apid == SP_NO_APID ? 7u : (sp_rd(sp_cfg, sp_owner_tbl_off + 4u * apid) & 7u);
+	unsigned owner = 7u;
+	uint16_t apid = sp_find_apid_with_owner(ppid, &owner);
 	vm_offset_t ch = (apid == SP_NO_APID || owner != sp_ee || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
 	if (!ch) {
 		return -1;

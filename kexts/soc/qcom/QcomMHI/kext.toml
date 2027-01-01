@@ -1,0 +1,23 @@
+# QcomMHI — Standalone portable Qualcomm MHI v1.0 PCIe transport & ath11k
+# Wi-Fi endpoint kext for QCA6390 / WCN6855 / QCN9074 (SYS-77 Stage 1).
+#
+# Experimental / unverified on silicon. Registers struct nami_pcie_driver into
+# core/nami_pcie.c using only portable KPI ABI v2 APIs (zero QcomSoC dep).
+
+[kext]
+name = "QcomMHI"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/qcom"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = ["nami_pcie_driver"]
+description = "Qualcomm MHI v1.0 PCIe transport & ath11k Wi-Fi endpoint (QCA6390/WCN6855/QCN9074)"
+feature = "PCIe Wi-Fi transport for Snapdragon SM8250/SM8350/SM8450+ devices"
+sources = [
+  "src/nami_qcom_mhi.c",
+]

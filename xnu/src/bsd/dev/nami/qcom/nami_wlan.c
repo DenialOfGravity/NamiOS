@@ -2374,7 +2374,7 @@ wk_note_data(const uint8_t *e, uint32_t n)
 #define FLT_DATA                3U
 #define FLT_BCN                 4U
 #define FLT_ARPNS               8U
-static int sw_slp_filter = 7;           /* 1 = broadcast but ARP, 2 = multicast but ICMPv6, 4 = unchanged beacons, 8 = ARP/NS offload (opt-in), 0 = off */
+static int sw_slp_filter = 15;          /* 1 = broadcast but ARP, 2 = multicast but ICMPv6, 4 = unchanged beacons, 8 = ARP/NS offload, 0 = off */
 static uint32_t sw_flt_cur, sw_flt_on_n, sw_flt_off_n, sw_flt_err;
 static volatile uint64_t sw_flt_off_ms;
 
@@ -5890,7 +5890,7 @@ sweet_wlan_syssleep(bool enter)
 }
 
 SYSCTL_INT(_nami_net, OID_AUTO, wlan_sleep_filter, CTLFLAG_RW | CTLFLAG_LOCKED, &sw_slp_filter, 0,
-    "PWR-22/PWR-03: firmware sleep filter: 1 bcast-except-ARP, 2 mcast-except-ICMPv6, 4 unchanged beacons, 8 ARP/NS offload (default 7)");
+    "PWR-22/PWR-03: firmware sleep filter: 1 bcast-except-ARP, 2 mcast-except-ICMPv6, 4 unchanged beacons, 8 ARP/NS offload (default 15)");
 
 static int
 sysctl_wlan_wakes SYSCTL_HANDLER_ARGS

@@ -24,19 +24,12 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <pexpert/arm64/nami_board.h>
-#include "nami_sysctl.h"
 #include "nami_blkdev.h"
 #include "nami_touchid.h"
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
-#include <kern/startup.h>
 #include <machine/machine_routines.h>
 #include <arm/caches_internal.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <libkern/libkern.h>
@@ -44,15 +37,12 @@
 #include "nami_stall.h"
 #include "nami_fdt.h"
 #include "nami_qcom_soc.h"
+#include "nami_startup.h"
 
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 /* osfmk/arm/cpu_data.h, not exported to the BSD layer */
 extern int get_preemption_level(void);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern int hz;
 #include "nami_kpi.h"
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
@@ -137,8 +127,7 @@ static struct {
 	bool guard_writable;
 } su;
 
-static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
-static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+static nami_kpi_mtx_t sweet_ufs_lock;
 
 static inline uint32_t
 ufs_rd(uint32_t off)
@@ -285,9 +274,9 @@ sysctl_sweet_ufs_irq SYSCTL_HANDLER_ARGS
 		if (val != 0 && val != 1) {
 			return EINVAL;
 		}
-		lck_mtx_lock(&sweet_ufs_lock);
+		nami_kpi_mtx_lock(sweet_ufs_lock);
 		err = ufs_irq_set_locked(val != 0);
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 		if (err == 0) {
 			printf("SWEET UFS IRQ: %s (INTID %u, spin %d us)\n",
 			    val ? "on" : "off", ufs_irq_intid,
@@ -296,8 +285,6 @@ sysctl_sweet_ufs_irq SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_ufs_irq, "I", "FS-06: UFS completion by UTRCS IRQ (0=poll, 1=spin+IRQ)");
 
 static int
 sysctl_sweet_ufs_irq_spin_us SYSCTL_HANDLER_ARGS
@@ -313,8 +300,6 @@ sysctl_sweet_ufs_irq_spin_us SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, irq_spin_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_ufs_irq_spin_us, "I", "FS-06: UFS spin duration in us before sleeping on UTRCS IRQ");
 
 static int
 sysctl_sweet_ufs_irq_stats SYSCTL_HANDLER_ARGS
@@ -338,8 +323,6 @@ sysctl_sweet_ufs_irq_stats SYSCTL_HANDLER_ARGS
 	    os_atomic_load(&ufs_irq_storm_off, relaxed));
 	return SYSCTL_OUT(req, s, (size_t)MIN(n, (int)sizeof(s) - 1) + 1);
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, irq_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_ufs_irq_stats, "A", "FS-06: UFS UTRCS IRQ counters");
 
 static int
 ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
@@ -456,7 +439,7 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 			if (sweet_ufs_recover >= 1) {
 				/* as Linux ufshcd_clear_cmd: the slot must be free before it is used again */
 				for (int i = 0; i < 1000 && (ufs_rd(REG_UTRLDBR) & 1); i++) {
-					delay(100);
+					nami_kpi_delay_us(100);
 				}
 				if (ufs_rd(REG_UTRLDBR) & 1) {
 					printf("SWEET UFS: slot 0 still busy 100 ms after UTRLCLR\n");
@@ -473,8 +456,8 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 				continue;
 			}
 			/* Keep the mutex: slot 0 and the bounce buffer are still owned. */
-			if (assert_wait_deadline_with_leeway((event_t)&ufs_irq_chan, THREAD_UNINT,
-			    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0) == THREAD_WAITING) {
+			if (assert_wait_deadline((event_t)&ufs_irq_chan, THREAD_UNINT,
+			    deadline) == THREAD_WAITING) {
 				os_atomic_store(&ufs_irq_waiting, 1u, seq_cst);
 				uint64_t cur_irqs = os_atomic_load(&ufs_irq_irqs, seq_cst);
 				if (!(ufs_rd(REG_UTRLDBR) & 1) || cur_irqs != irq_gen) {
@@ -499,8 +482,8 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		} else if (sleepable && now >= spin_until) {
 			uint64_t wake = now + MIN(sleep_interval, deadline - now);
 			/* Keep the mutex: slot 0 and the bounce buffer are still owned. */
-			if (assert_wait_deadline_with_leeway((event_t)&su.wait, THREAD_UNINT,
-			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
+			if (assert_wait_deadline((event_t)&su.wait, THREAD_UNINT,
+			    wake) == THREAD_WAITING) {
 				thread_block(THREAD_CONTINUE_NULL);
 			}
 		} else {
@@ -646,7 +629,7 @@ static int
 ufs_uic(uint32_t cmd, uint32_t attr, uint32_t val, uint32_t *out, uint32_t timeout_ms)
 {
 	for (int i = 0; i < 1000 && !(ufs_rd(REG_HCS) & HCS_UCRDY); i++) {
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 	if (!(ufs_rd(REG_HCS) & HCS_UCRDY)) {
 		printf("SWEET UFS REC: UIC 0x%x attr 0x%x: controller not ready for UIC commands (HCS 0x%x)\n", cmd, attr, ufs_rd(REG_HCS));
@@ -659,7 +642,7 @@ ufs_uic(uint32_t cmd, uint32_t attr, uint32_t val, uint32_t *out, uint32_t timeo
 	__builtin_arm_dsb(0xf);
 	ufs_wr(REG_UICCMD, cmd);
 	for (uint32_t i = 0; i < timeout_ms * 10 && !(ufs_rd(REG_IS) & IS_UCCS); i++) {
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 	if (!(ufs_rd(REG_IS) & IS_UCCS)) {
 		printf("SWEET UFS REC: UIC 0x%x attr 0x%x: no completion in %u ms\n", cmd, attr, timeout_ms);
@@ -716,7 +699,7 @@ ufs_pm_restore(void)
 		return EIO;
 	}
 	for (int i = 0; i < 5000 && !(ufs_rd(REG_IS) & IS_UPMS); i++) {
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 	uint32_t is = ufs_rd(REG_IS), st = (ufs_rd(REG_HCS) >> 8) & 7;
 	ufs_wr(REG_IS, IS_UPMS);
@@ -752,12 +735,12 @@ ufs_nop(void)
 		__builtin_arm_dsb(0xf);
 		ufs_wr(REG_UTRLDBR, 1);
 		for (int i = 0; i < 500 && (ufs_rd(REG_UTRLDBR) & 1); i++) {
-			delay(100);
+			nami_kpi_delay_us(100);
 		}
 		if (ufs_rd(REG_UTRLDBR) & 1) {
 			ufs_wr(REG_UTRLCLR, ~1u);
 			for (int i = 0; i < 1000 && (ufs_rd(REG_UTRLDBR) & 1); i++) {
-				delay(100);
+				nami_kpi_delay_us(100);
 			}
 			continue;
 		}
@@ -787,9 +770,9 @@ ufs_host_reset(const char *why)
 		ufs_wr(REG_UTRLRSR, 0);
 		ufs_wr(REG_HCE, 0);
 		for (int i = 0; i < 100 && (ufs_rd(REG_HCE) & 1); i++) {
-			delay(100);
+			nami_kpi_delay_us(100);
 		}
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		/* ufs-qcom's hce/link-startup notifications program these; HCE may or may not reset them: put ABL's back */
 		for (unsigned i = 0; i < 4; i++) {
 			uint32_t now = ufs_rd(qc_reg[i]);
@@ -799,9 +782,9 @@ ufs_host_reset(const char *why)
 			}
 		}
 		ufs_wr(REG_HCE, 1);
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		for (int i = 0; i < 50 && !(ufs_rd(REG_HCE) & 1); i++) {
-			delay(1000);
+			nami_kpi_delay_us(1000);
 		}
 		if (!(ufs_rd(REG_HCE) & 1)) {
 			printf("SWEET UFS REC: HCE did not come back (HCS 0x%x)\n", ufs_rd(REG_HCS));
@@ -828,7 +811,7 @@ ufs_host_reset(const char *why)
 	}
 	if (e == 0) {
 		for (int i = 0; i < 1000 && !(ufs_rd(REG_HCS) & HCS_UTRLRDY); i++) {
-			delay(100);
+			nami_kpi_delay_us(100);
 		}
 		uint64_t list = su.dma_pa + DMA_UTRL;
 		ufs_wr(REG_UTRLBA, (uint32_t)list);
@@ -998,14 +981,14 @@ ufs_query_read_desc(uint8_t idn, uint8_t index, uint8_t *out, unsigned outlen)
 		if (mach_absolute_time() > deadline) {
 			ufs_wr(REG_UTRLCLR, ~1u);
 			for (int i = 0; i < 1000 && (ufs_rd(REG_UTRLDBR) & 1); i++) {
-				delay(100);
+				nami_kpi_delay_us(100);
 			}
 			ufs_wr(REG_IS, ufs_rd(REG_IS));
 			printf("SWEET RPMB: query idn %u index 0x%x timed out\n", idn, index);
 			ret = -ETIMEDOUT;
 			goto out;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	__builtin_arm_dsb(0xf);
 	if (os_atomic_load(&ufs_irq_on, acquire) == 0 || ufs_in_reset) {
@@ -1081,8 +1064,6 @@ sysctl_sweet_rpmb SYSCTL_HANDLER_ARGS
 	}
 	return sweet_rpmb_kset(value);
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, rpmb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_rpmb, "I",
-    "redfin 1191: RPMB relay 0 off, 1 read-only, 2 read/write (key programming never)");
 
 static int
 sysctl_sweet_rpmb_info SYSCTL_HANDLER_ARGS
@@ -1090,11 +1071,11 @@ sysctl_sweet_rpmb_info SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char s[320];
 	if (su.ready && rpmb.query_err == 1) {
-		lck_mtx_lock(&sweet_ufs_lock);
+		nami_kpi_mtx_lock(sweet_ufs_lock);
 		if (rpmb.query_err == 1) {
 			rpmb_query_locked();
 		}
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 	}
 	int n = snprintf(s, sizeof(s),
 	    "mode=%d ready=%d query_err=%d blk_log2=%u blocks=%llu bytes=%llu rw_size=%u ops=%u reads=%u writes=%u "
@@ -1104,8 +1085,6 @@ sysctl_sweet_rpmb_info SYSCTL_HANDLER_ARGS
 	    rpmb.refused, rpmb.errors, rpmb.have_counter ? "" : "unread:", rpmb.last_counter);
 	return SYSCTL_OUT(req, s, (size_t)MIN(n, (int)sizeof(s) - 1) + 1);
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, rpmb_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_rpmb_info,
-    "A", "redfin 1191: RPMB unit (UFS descriptors), mode, counters");
 
 /* SECURITY PROTOCOL OUT (0xB5) / IN (0xA2), protocol 0xEC, SPSP 0x0001, byte length. */
 static int
@@ -1155,7 +1134,7 @@ sysctl_sweet_rpmb_xfer SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	size_t olen = sizeof(struct rpmb_xfer_res) + (size_t)(op == 1 ? nf : 1) * RPMB_FRAME;
-	uint8_t *buf = kalloc_data(MAX((size_t)in_frames * RPMB_FRAME, olen), Z_WAITOK | Z_ZERO);
+	uint8_t *buf = nami_kpi_alloc(MAX((size_t)in_frames * RPMB_FRAME, olen));
 	if (!buf) {
 		return ENOMEM;
 	}
@@ -1188,11 +1167,11 @@ sysctl_sweet_rpmb_xfer SYSCTL_HANDLER_ARGS
 			    t0, rpmb_type_name(t0), nf, who, refuse);
 			error = EPERM;
 		}
-		kfree_data(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
+		nami_kpi_free(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
 		return error;
 	}
 	if (!su.ready) {
-		kfree_data(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
+		nami_kpi_free(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
 		return ENXIO;
 	}
 
@@ -1200,7 +1179,7 @@ sysctl_sweet_rpmb_xfer SYSCTL_HANDLER_ARGS
 	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
 	uint8_t *frames_out = buf;              /* reuse: request frames are not needed after they are sent */
 	int e;
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	ufs_lun_ovr = RPMB_WLUN_UPIU;
 	ufs_quiet = true;
 	memcpy(bounce, buf, (size_t)in_frames * RPMB_FRAME);
@@ -1230,7 +1209,7 @@ sysctl_sweet_rpmb_xfer SYSCTL_HANDLER_ARGS
 	}
 	ufs_lun_ovr = 0;
 	ufs_quiet = false;
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 
 	rpmb.ops++;
 	if (op == 1) {
@@ -1253,9 +1232,9 @@ sysctl_sweet_rpmb_xfer SYSCTL_HANDLER_ARGS
 	    res.sense[2] & 0x0f, res.sense[12], res.sense[13], rtype, rresult, wc);
 
 	/* oldp: header + frames */
-	uint8_t *o = kalloc_data(olen, Z_WAITOK | Z_ZERO);
+	uint8_t *o = nami_kpi_alloc(olen);
 	if (!o) {
-		kfree_data(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
+		nami_kpi_free(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
 		return ENOMEM;
 	}
 	memcpy(o, &res, sizeof(res));
@@ -1263,12 +1242,10 @@ sysctl_sweet_rpmb_xfer SYSCTL_HANDLER_ARGS
 		memcpy(o + sizeof(res), frames_out, (size_t)res.nframes * RPMB_FRAME);
 	}
 	error = SYSCTL_OUT(req, o, olen);
-	kfree_data(o, olen);
-	kfree_data(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
+	nami_kpi_free(o, olen);
+	nami_kpi_free(buf, MAX((size_t)in_frames * RPMB_FRAME, olen));
 	return error;
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, rpmb_xfer, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_rpmb_xfer,
-    "S", "redfin 1191: RPMB frame pass-through (root, kern.sweet_rpmb >= 1)");
 
 /* KMV-02: in-kernel RPMB helpers for sweet_qsee.c (same filter, mode checks, and sweet_ufs_lock as sysctl) */
 int sweet_rpmb_mode_kern(void);
@@ -1289,12 +1266,12 @@ sweet_rpmb_set_mode_kern(int mode)
 	if (mode < 1 || mode > 2) {
 		return -1;
 	}
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	int prev = sweet_rpmb;
 	if (prev >= 1) {
 		sweet_rpmb = mode;
 	}
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 	return prev >= 1 ? prev : -1;
 }
 
@@ -1305,11 +1282,11 @@ sweet_rpmb_info_kern(uint32_t *size_half, uint32_t *rw_size)
 		return ENXIO;
 	}
 	if (rpmb.query_err == 1) {
-		lck_mtx_lock(&sweet_ufs_lock);
+		nami_kpi_mtx_lock(sweet_ufs_lock);
 		if (rpmb.query_err == 1) {
 			rpmb_query_locked();
 		}
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 	}
 	if (rpmb.query_err != 0) {
 		return rpmb.query_err;
@@ -1364,7 +1341,7 @@ sweet_rpmb_xfer_kern(uint32_t op, uint32_t nf, uint32_t rwc, const uint8_t *in_f
 	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
 	uint32_t out_cnt = op == 1 ? nf : 1;
 	int e;
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	ufs_lun_ovr = RPMB_WLUN_UPIU;
 	ufs_quiet = true;
 	memcpy(bounce, in_frames, (size_t)in_cnt * RPMB_FRAME);
@@ -1419,7 +1396,7 @@ sweet_rpmb_xfer_kern(uint32_t op, uint32_t nf, uint32_t rwc, const uint8_t *in_f
 		rpmb.last_counter = wc;
 		rpmb.have_counter = true;
 	}
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 	return 0;
 }
 
@@ -1436,17 +1413,15 @@ sysctl_sweet_ufs_recover SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	if (value >= 3 && su.ready && !ufs_pm.have) {
-		lck_mtx_lock(&sweet_ufs_lock);
+		nami_kpi_mtx_lock(sweet_ufs_lock);
 		ufs_pm_snapshot();
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 	}
 	sweet_ufs_recover = value;
 	printf("SWEET UFS REC: mode %d (%s)\n", value, value == 3 ? "log + retry + host reset" : value == 2 ? "log + retry" :
 	    value == 1 ? "log" : "off");
 	return 0;
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, recover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_ufs_recover, "I",
-    "redfin 1069: UFS errors: 0 off (as before), 1 log error bits, 2 + retry the request, 3 + host reset and retry");
 
 static int
 sysctl_sweet_ufs_recover_test SYSCTL_HANDLER_ARGS
@@ -1465,9 +1440,9 @@ sysctl_sweet_ufs_recover_test SYSCTL_HANDLER_ARGS
 	}
 	if (value == 1) {
 		ufs_ur.sim++;
-		lck_mtx_lock(&sweet_ufs_lock);
+		nami_kpi_mtx_lock(sweet_ufs_lock);
 		ufs_sim_fail = 1;
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 		printf("SWEET UFS REC: test: the next command fails as a timeout without being sent\n");
 		return 0;
 	}
@@ -1475,15 +1450,13 @@ sysctl_sweet_ufs_recover_test SYSCTL_HANDLER_ARGS
 		if (sweet_ufs_recover < 3) {
 			return EPERM;
 		}
-		lck_mtx_lock(&sweet_ufs_lock);
+		nami_kpi_mtx_lock(sweet_ufs_lock);
 		error = ufs_host_reset("kern.sweet_ufs_recover_test=2");
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 		return error;
 	}
 	return EINVAL;
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, recover_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_ufs_recover_test,
-    "I", "redfin 1069: write 1 = next UFS command fails without being sent (needs recover >= 2); 2 = host reset now (recover 3)");
 
 static int
 sysctl_sweet_ufs_recover_stats SYSCTL_HANDLER_ARGS
@@ -1495,8 +1468,6 @@ sysctl_sweet_ufs_recover_stats SYSCTL_HANDLER_ARGS
 	    ufs_ur.retry_ok, ufs_ur.resets, ufs_ur.reset_ok, ufs_ur.reset_fail, ufs_ur.fail_streak, ufs_ur.gave_up, ufs_ur.sim, ufs_pm.have, ufs_pm.pwrmode);
 	return SYSCTL_OUT(req, s, (size_t)MIN(n, (int)sizeof(s) - 1) + 1);
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, recover_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_ufs_recover_stats, "A", "redfin 1069: UFS error handling counters");
 
 /*
  * redfin 1077: UFS link-death diagnostics (kern.sweet_ufs_diag, boot-arg sweetufs & 1|2 (1078), older name sweetufsdiag=1|3; default 0 = nothing changes).
@@ -1603,17 +1574,21 @@ udx_map(void)
 	uint64_t pa = 0;
 	if ((!udx_gcc || !udx_gcc2) && nami_soc_pa(NAMI_PA_GCC, &pa)) {
 		if (!udx_gcc) {
-			udx_gcc = ml_io_map((vm_offset_t)(pa + UDX_OFF_GCC_UFS), 0x1000);
+			udx_gcc = nami_kpi_io_map(pa + UDX_OFF_GCC_UFS, 0x1000,
+			    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		}
 		if (!udx_gcc2) {
-			udx_gcc2 = ml_io_map((vm_offset_t)(pa + UDX_OFF_GCC_REF), 0x1000);
+			udx_gcc2 = nami_kpi_io_map(pa + UDX_OFF_GCC_REF, 0x1000,
+			    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		}
 	}
 	if (!udx_phy && nami_soc_pa(NAMI_PA_UFS_PHY, &pa)) {
-		udx_phy = ml_io_map((vm_offset_t)pa, 0x1000);
+		udx_phy = nami_kpi_io_map(pa, 0x1000,
+		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	if (!udx_tlmm && nami_soc_pa(NAMI_PA_TLMM, &pa)) {
-		udx_tlmm = ml_io_map((vm_offset_t)(pa + UDX_OFF_TLMM_RST), 0x1000);
+		udx_tlmm = nami_kpi_io_map(pa + UDX_OFF_TLMM_RST, 0x1000,
+		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 }
 
@@ -1830,7 +1805,7 @@ udx_watch_thread(__unused void *arg, __unused wait_result_t wr)
 
 	printf("SWEET UFSDIAG W: watcher up (1 Hz)\n");
 	while (sweet_ufs_diag == 3) {
-		(void)tsleep(&udx_chan, PZERO, "ufsdiag", hz);
+		nami_kpi_sleep_ms(1000);
 		if (++tick % 60 == 0) {
 			if (dropped) {
 				printf("SWEET UFSDIAG W: %u change lines suppressed in the last minute\n", dropped);
@@ -1968,10 +1943,6 @@ sysctl_sweet_ufs_diag SYSCTL_HANDLER_ARGS
 	printf("SWEET UFSDIAG: mode %d\n", value);
 	return 0;
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, diag, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_ufs_diag, "I",
-    "redfin 1077: UFS diagnostics: 0 off, 1 dump at the first timeout, 2 (write) dump now, 3 = 1 + 1 Hz watcher");
-SYSCTL_INT(_nami_ufs, OID_AUTO, diag_phy, CTLFLAG_RW | CTLFLAG_LOCKED, &udx_phy_on, 0,
-    "redfin 1077: 0 = the UFS diagnostics skip the PHY registers");
 
 
 /*
@@ -2219,8 +2190,6 @@ sysctl_sweet_ufs_pwr SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	return SYSCTL_OUT(req, ufs_pwr_state, strlen(ufs_pwr_state) + 1);
 }
-SYSCTL_PROC(_nami_ufs, OID_AUTO, pwr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_ufs_pwr, "A",
-    "redfin 1078: UFS power votes held by the kernel (boot-arg sweetufs & 4)");
 
 /* boot-arg sweetufs (1077/1078/1083): 1 diag first-timeout dump + boot snapshot, 2 diag watcher, 4 power votes,
  * 0x08-0x80 skip smpa4/qphy.lvl/ldoa5/ldoa9/ldoc7, 0x100/0x200 no mode vote for ldoa5 / ldoa9+ldoc7 */
@@ -2343,28 +2312,29 @@ ufs_blk_probe(__unused void *ctx, struct nami_blkdev_info *info_out)
 	su.wait = (wait == 1);
 
 	su.regs_pa = (uint64_t)reg[0];
-	su.regs = ml_io_map(reg[0], reg[1]);
+	su.regs = nami_kpi_io_map(su.regs_pa, reg[1], NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (!su.regs) {
-		printf("SWEET UFS: ml_io_map(0x%llx) failed\n", su.regs_pa);
+		printf("SWEET UFS: nami_kpi_io_map(0x%llx) failed\n", su.regs_pa);
 		return ENXIO;
 	}
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_alloc_contig(&su.dma, DMA_SIZE, PAGE_MASK, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 		printf("SWEET UFS: no contiguous DMA memory\n");
 		return ENOMEM;
 	}
-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
-	if (!pn) {
+	su.dma_pa = nami_kpi_kvtophys(su.dma);
+	if (!su.dma_pa) {
+		nami_kpi_kmem_free(su.dma, DMA_SIZE);
+		su.dma = 0;
 		return ENOMEM;
 	}
-	su.dma_pa = ptoa_64(pn);
 	su.lun = 0;
 
 	uint32_t rec = 0;
 	PE_parse_boot_argn("sweetufsrec", &rec, sizeof(rec));
 	sweet_ufs_recover = rec <= 3 ? (int)rec : 0;
 
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	error = ufs_take_over_host();
 	if (!error && sweet_ufs_recover >= 3) {
 		ufs_pm_snapshot();              /* 1069: the link as ABL made it, before anything can go wrong */
@@ -2385,7 +2355,7 @@ ufs_blk_probe(__unused void *ctx, struct nami_blkdev_info *info_out)
 	if (!error) {
 		su.hw_ready = true;
 	}
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 	if (error) {
 		return error;
 	}
@@ -2407,12 +2377,12 @@ ufs_blk_read(__unused void *ctx, uint64_t lba, uint32_t count, void *buf)
 	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	int error = ufs_read_blocks_locked(lba, count);
 	if (error == 0) {
 		memcpy(buf, (const void *)(su.dma + DMA_BOUNCE), (size_t)count * UFS_BLOCK);
 	}
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 	return error;
 }
 
@@ -2425,10 +2395,10 @@ ufs_blk_write(__unused void *ctx, uint64_t lba, uint32_t count, const void *buf)
 	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	memcpy((void *)(su.dma + DMA_BOUNCE), buf, (size_t)count * UFS_BLOCK);
 	int error = ufs_write_blocks_locked(lba, count);
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 	return error;
 }
 
@@ -2438,31 +2408,31 @@ ufs_blk_flush(__unused void *ctx)
 	if (!su.ready) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	int error = ufs_sync_cache_locked();
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 	return error;
 }
 
 static bool
 ufs_crash_try_acquire(bool *locked_out)
 {
-	bool locked = lck_mtx_try_lock(&sweet_ufs_lock);
+	bool locked = nami_kpi_mtx_trylock(sweet_ufs_lock);
 	/* Wait up to 200 ms to acquire sweet_ufs_lock and let in-flight UFS DMA settle. */
 	for (int i = 0; i < 2000; i++) {
 		if (!locked) {
-			locked = lck_mtx_try_lock(&sweet_ufs_lock);
+			locked = nami_kpi_mtx_trylock(sweet_ufs_lock);
 		}
 		if (locked && os_atomic_load(&ufs_dma_inflight, acquire) == 0 &&
 		    ufs_rd(REG_UTRLDBR) == 0) {
 			break;
 		}
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 	*locked_out = locked;
 	if (os_atomic_load(&ufs_dma_inflight, acquire) != 0 || ufs_rd(REG_UTRLDBR) != 0) {
 		if (locked) {
-			lck_mtx_unlock(&sweet_ufs_lock);
+			nami_kpi_mtx_unlock(sweet_ufs_lock);
 			*locked_out = false;
 		}
 		return false;
@@ -2488,7 +2458,7 @@ ufs_blk_write_polled(__unused void *ctx, uint64_t lba, uint32_t count, const voi
 	int error = ufs_write_blocks_locked(lba, count);
 	ufs_crash_polled = false;
 	if (locked) {
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 	}
 	return error;
 }
@@ -2507,7 +2477,7 @@ ufs_blk_flush_polled(__unused void *ctx)
 	int error = ufs_sync_cache_locked();
 	ufs_crash_polled = false;
 	if (locked) {
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 	}
 	return error;
 }
@@ -2529,9 +2499,9 @@ ufs_blk_on_ready(__unused void *ctx, uint64_t first_block, uint64_t nblocks, boo
 	}
 	ufs_irq_intid = irq_id;
 	if (irq_want) {
-		lck_mtx_lock(&sweet_ufs_lock);
+		nami_kpi_mtx_lock(sweet_ufs_lock);
 		int ie = ufs_irq_set_locked(true);
-		lck_mtx_unlock(&sweet_ufs_lock);
+		nami_kpi_mtx_unlock(sweet_ufs_lock);
 		printf("SWEET UFS IRQ: on (INTID %u, spin %d us) -> %d\n",
 		    ufs_irq_intid, os_atomic_load(&sweet_ufs_irq_spin_us, relaxed), ie);
 	} else {
@@ -2559,7 +2529,7 @@ ufs_blk_write_gpt_block(__unused void *ctx, uint64_t lba, const void *buf, uint3
 		    (unsigned long long)lba);
 		return EPERM;
 	}
-	lck_mtx_lock(&sweet_ufs_lock);
+	nami_kpi_mtx_lock(sweet_ufs_lock);
 	/*
 	 * Defense-in-depth: read LBA 1 (Primary GPT header) and verify `lba` lies
 	 * strictly in primary or backup GPT metadata ([1, first_usable - 1] or
@@ -2605,7 +2575,7 @@ ufs_blk_write_gpt_block(__unused void *ctx, uint64_t lba, const void *buf, uint3
 	if (error == 0) {
 		error = ufs_sync_cache_locked();
 	}
-	lck_mtx_unlock(&sweet_ufs_lock);
+	nami_kpi_mtx_unlock(sweet_ufs_lock);
 	return error;
 }
 
@@ -2640,10 +2610,54 @@ static const struct nami_rpmb_ops ufs_rpmb_ops = {
 };
 
 static void
+ufs_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_proc("ufs", "irq", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_ufs_irq,
+	    "FS-06: UFS completion by UTRCS IRQ (0=poll, 1=spin+IRQ)");
+	(void)nami_kpi_sysctl_add_proc("ufs", "irq_spin_us", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_ufs_irq_spin_us,
+	    "FS-06: UFS spin duration in us before sleeping on UTRCS IRQ");
+	(void)nami_kpi_sysctl_add_proc("ufs", "irq_stats", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_sweet_ufs_irq_stats,
+	    "FS-06: UFS UTRCS IRQ counters");
+	(void)nami_kpi_sysctl_add_proc("ufs", "rpmb", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_rpmb,
+	    "redfin 1191: RPMB relay 0 off, 1 read-only, 2 read/write (key programming never)");
+	(void)nami_kpi_sysctl_add_proc("ufs", "rpmb_info", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_sweet_rpmb_info,
+	    "redfin 1191: RPMB unit (UFS descriptors), mode, counters");
+	(void)nami_kpi_sysctl_add_proc("ufs", "rpmb_xfer", NAMI_SYSCTL_RW, "S",
+	    NULL, 0, sysctl_sweet_rpmb_xfer,
+	    "redfin 1191: RPMB frame pass-through (root, nami.ufs.rpmb >= 1)");
+	(void)nami_kpi_sysctl_add_proc("ufs", "recover", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_ufs_recover,
+	    "redfin 1069: UFS errors: 0 off (as before), 1 log error bits, 2 + retry the request, 3 + host reset and retry");
+	(void)nami_kpi_sysctl_add_proc("ufs", "recover_test", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_ufs_recover_test,
+	    "redfin 1069: write 1 = next UFS command fails without being sent (needs recover >= 2); 2 = host reset now (recover 3)");
+	(void)nami_kpi_sysctl_add_proc("ufs", "recover_stats", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_sweet_ufs_recover_stats,
+	    "redfin 1069: UFS error handling counters");
+	(void)nami_kpi_sysctl_add_proc("ufs", "diag", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_ufs_diag,
+	    "redfin 1077: UFS diagnostics: 0 off, 1 dump at the first timeout, 2 (write) dump now, 3 = 1 + 1 Hz watcher");
+	(void)nami_kpi_sysctl_add_int("ufs", "diag_phy", NAMI_SYSCTL_RW, &udx_phy_on,
+	    "redfin 1077: 0 = the UFS diagnostics skip the PHY registers");
+	(void)nami_kpi_sysctl_add_proc("ufs", "pwr", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_sweet_ufs_pwr,
+	    "redfin 1078: UFS power votes held by the kernel (boot-arg sweetufs & 4)");
+}
+
+static void
 sweet_ufs_register_blkdev(void)
 {
+	if (!sweet_ufs_lock) {
+		sweet_ufs_lock = nami_kpi_mtx_alloc("sweet_ufs");
+	}
+	ufs_register_sysctls();
 	(void)nami_blkdev_register(&ufs_blkdev_ops, NULL, NULL);
 	(void)nami_rpmb_register(&ufs_rpmb_ops);
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_ufs_register_blkdev);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_STORAGE, "ufs_blkdev", sweet_ufs_register_blkdev);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -20,14 +20,11 @@
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/proc.h>
-#include <kern/kalloc.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <arm/cpu_number.h>
-#include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include "nami_kpi.h"
 
@@ -179,8 +176,7 @@ sweet_pmu_resume(void)
 }
 
 struct pmu_xcall_ctx {
-	int      on;
-	uint32_t sync;
+	int on;
 };
 
 static void
@@ -202,16 +198,13 @@ pmu_xcall_set(void *arg)
 			pmu_program(p, on);
 		}
 	}
-	if (os_atomic_dec(&ctx->sync, relaxed) == 0) {
-		thread_wakeup((event_t)&ctx->sync);
-	}
 }
 
 static void
 pmu_broadcast_set(int on)
 {
-	struct pmu_xcall_ctx ctx = { .on = on, .sync = 0 };
-	cpu_broadcast_xcall(&ctx.sync, TRUE, pmu_xcall_set, &ctx);
+	struct pmu_xcall_ctx ctx = { .on = on };
+	(void)nami_kpi_cpu_xcall(true, pmu_xcall_set, &ctx);
 }
 
 #include "nami_pmu.h"
@@ -239,8 +232,6 @@ sysctl_sweet_pmu SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, pmu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_pmu, "I",
-    "GPU-32: CPU performance counters: 0 off, event set 1..5 (| 0x100 EL0 access)");
 
 #define PMU_OUT(...) do { if (n < PMU_BUF) { n += (size_t)scnprintf(s + n, PMU_BUF - n, __VA_ARGS__); } } while (0)
 
@@ -250,11 +241,11 @@ sysctl_sweet_pmu_stats SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int on = sweet_pmu_on;
 	size_t n = 0;
-	char *s = kalloc_data(PMU_BUF, Z_WAITOK | Z_ZERO);
-	struct pmu_cpu *snap = kalloc_data(sizeof(pmu), Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(PMU_BUF);
+	struct pmu_cpu *snap = nami_kpi_alloc(sizeof(pmu));
 	if (!s || !snap) {
-		kfree_data(s, PMU_BUF);
-		kfree_data(snap, sizeof(pmu));
+		nami_kpi_free(s, PMU_BUF);
+		nami_kpi_free(snap, sizeof(pmu));
 		return ENOMEM;
 	}
 	uint64_t ns = 0;
@@ -328,12 +319,10 @@ sysctl_sweet_pmu_stats SYSCTL_HANDLER_ARGS
 		}
 	}
 	int error = SYSCTL_OUT(req, s, n < PMU_BUF ? n + 1 : PMU_BUF);
-	kfree_data(s, PMU_BUF);
-	kfree_data(snap, sizeof(pmu));
+	nami_kpi_free(s, PMU_BUF);
+	nami_kpi_free(snap, sizeof(pmu));
 	return error;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, pmu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_pmu_stats, "A", "GPU-32: counts per CPU and per process since kern.sweet_pmu was set");
 
 #include "nami_startup.h"
 static const struct nami_pmu_ops sweet_pmu_ops = {
@@ -346,6 +335,12 @@ static const struct nami_pmu_ops sweet_pmu_ops = {
 static void
 sweet_pmu_startup(void)
 {
+	(void)nami_kpi_sysctl_add_proc("power", "pmu", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_pmu,
+	    "GPU-32: CPU performance counters: 0 off, event set 1..5 (| 0x100 EL0 access)");
+	(void)nami_kpi_sysctl_add_proc("power", "pmu_stats", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_sweet_pmu_stats,
+	    "GPU-32: counts per CPU and per process since nami.power.pmu was set");
 	nami_pmu_register(&sweet_pmu_ops);
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "pmu", sweet_pmu_startup);

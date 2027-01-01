@@ -19,7 +19,7 @@ OUT = os.path.join(ROOT, 'docs', 'tools.md')
 # (title, what the group is, files). A folder prefix ending in ':' applies to the names after it.
 GROUPS = [
     ('Read a saved log, trace or dump', 'They read files you already have, so they work without `pa27` and without a phone.', '''
-        tools/agent/: logdigest.py scanout-agg.py fps-parse.py gpu-owners.py pace-k5.py nfc-oslog.sh spindump-sym.py
+        tools/agent/: logdigest.py scanout-agg.py fps-parse.py gpu-owners.py pace-k5.py nfc-oslog.sh spindump-sym.py kext_syms.py
         nami-trace.py nami-cpu.py irq-pc.py io-attrib.py wake-lat.py swtr-syscalls.py swtr-reduce.py swtr_perfetto.py
         frame-causes.py frames-export.py anim-settle.py session-analyse.py fatx.py
         tools/agent/prof/: bb-frame.py tsample-sym.py tsample-top.py

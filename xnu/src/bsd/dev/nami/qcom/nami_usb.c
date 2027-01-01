@@ -16,14 +16,8 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
-#include <machine/machine_routines.h>
-#include <arm/caches_internal.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
-#include <kern/locks.h>
-#include <kern/kalloc.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/kpi_socket.h>
 #include <sys/sockio.h>
@@ -32,7 +26,6 @@
 #include <net/if_types.h>
 #include <net/ethernet.h>
 #include <net/if_ether.h>
-#include <net/ether_if_module.h>
 #include <net/kpi_interface.h>
 #include <net/kpi_protocol.h>
 #include <netinet/in.h>
@@ -40,14 +33,11 @@
 #include <net/dlil.h>
 #include <sys/kern_event.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include "nami_stall.h"    /* 1311 */
 #include "nami_qcom_soc.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 void sweet_usb_probe(void);
 static void sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 #include "nami_runtime.h"
 /* DWC3 IRQ INTID loaded from NAMI_IRQ_USB_DWC3 */
@@ -440,7 +430,7 @@ ud_rcg_set(vm_offset_t gcc, const char *name, uint32_t cmd_off, uint32_t cfg_val
 		if (!(usb_rd(gcc, cmd_off) & 1u)) {
 			return true;
 		}
-		delay(10);
+		nami_kpi_delay_us(10);
 	}
 	printf("SWEET USB: RCG %s (0x%x) update timed out (cmd 0x%08x cfg 0x%08x)\n",
 	    name, cmd_off, usb_rd(gcc, cmd_off), usb_rd(gcc, cmd_off + 4));
@@ -459,7 +449,7 @@ ud_cbcr_on(vm_offset_t gcc, const char *name, uint32_t off)
 		if (!(usb_rd(gcc, off) & CBCR_CLK_OFF)) {
 			return true;
 		}
-		delay(10);
+		nami_kpi_delay_us(10);
 	}
 	printf("SWEET USB: clk %s (0x%x) stuck off (0x%08x)\n", name, off, usb_rd(gcc, off));
 	return false;
@@ -495,7 +485,7 @@ ud_power_on(vm_offset_t gcc)
 		usb_wr(gcc, g->gdscr_off, gdscr & ~1u);
 		int i;
 		for (i = 0; i < 1000 && !(usb_rd(gcc, g->gdscr_off) & (1u << 31)); i++) {
-			delay(10);
+			nami_kpi_delay_us(10);
 		}
 		gdscr = usb_rd(gcc, g->gdscr_off);
 		printf("SWEET USB: GDSC usb30_prim 0x%08x (%s after %d0 us)\n",
@@ -523,9 +513,9 @@ ud_power_on(vm_offset_t gcc)
 	/* Pulse HS PHY block reset. */
 	if (g->hsphy_bcr_off != 0) {
 		usb_wr(gcc, g->hsphy_bcr_off, 1u);
-		delay(150);
+		nami_kpi_delay_us(150);
 		usb_wr(gcc, g->hsphy_bcr_off, 0u);
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 
 	uint32_t m_off = g->cbcrs[g->master_idx].off;
@@ -574,7 +564,8 @@ sweet_usb_probe(void)
 		 * and attach directly to an ABL-initialized DWC3 controller (fastboot boot).
 		 */
 		if (ud_soc.gdsc_pa != 0) {
-			vm_offset_t gp = ml_io_map((vm_offset_t)(ud_soc.gdsc_pa & ~0xfffULL), 0x1000);
+			vm_offset_t gp = nami_kpi_io_map(ud_soc.gdsc_pa & ~0xfffULL, 0x1000,
+			    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 			if (gp != 0) {
 				uint32_t gdscr = usb_rd(gp, (uint32_t)(ud_soc.gdsc_pa & 0xfffULL));
 				if (!(gdscr & (1u << 31))) {
@@ -584,7 +575,7 @@ sweet_usb_probe(void)
 				}
 			}
 		}
-		vm_offset_t dwc = ml_io_map((vm_offset_t)usb_dwc3_pa, DWC3_SIZE);
+		vm_offset_t dwc = nami_kpi_io_map(usb_dwc3_pa, DWC3_SIZE, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (dwc == 0) {
 			printf("SWEET USB: DWC3 map failed\n");
 			return;
@@ -615,7 +606,8 @@ sweet_usb_probe(void)
 		printf("SWEET USB: missing gcc board address, skipping\n");
 		return;
 	}
-	vm_offset_t gcc = ml_io_map((vm_offset_t)gcc_pa, g->gcc_size);
+	vm_offset_t gcc = nami_kpi_io_map(gcc_pa, g->gcc_size,
+	    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (gcc == 0) {
 		printf("SWEET USB: GCC map failed\n");
 		return;
@@ -641,7 +633,7 @@ sweet_usb_probe(void)
 	 */
 	bool untouched = false;
 	if (clocks_on && enabled >= 2) {
-		vm_offset_t regs = ml_io_map((vm_offset_t)usb_dwc3_pa, DWC3_SIZE);
+		vm_offset_t regs = nami_kpi_io_map(usb_dwc3_pa, DWC3_SIZE, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		untouched = regs != 0 && usb_rd(regs, 0xc400) == 0 && usb_rd(regs, 0xc404) == 0 && usb_rd(regs, 0xc708) == 0;
 	}
 	if ((enabled >= 3 || untouched) && clocks_on) {
@@ -650,7 +642,7 @@ sweet_usb_probe(void)
 		usb_wr(gcc, g->phy_pipe_cbcr_off, usb_rd(gcc, g->phy_pipe_cbcr_off) & ~1u);
 		usb_wr(gcc, g->dpphy_bcr_off, 1u);
 		usb_wr(gcc, g->ssphy_bcr_off, 1u);
-		delay(150);
+		nami_kpi_delay_us(150);
 		usb_wr(gcc, g->ssphy_bcr_off, 0u);
 		usb_wr(gcc, g->dpphy_bcr_off, 0u);
 		for (unsigned i = 0; i < ncbcr; i++) {
@@ -658,7 +650,7 @@ sweet_usb_probe(void)
 		}
 		usb_wr(gcc, g->gdscr_off, usb_rd(gcc, g->gdscr_off) | 1u);
 		for (int i = 0; i < 1000 && (usb_rd(gcc, g->gdscr_off) & (1u << 31)); i++) {
-			delay(10);
+			nami_kpi_delay_us(10);
 		}
 		printf("SWEET USB: GDSC now 0x%08x\n", usb_rd(gcc, g->gdscr_off));
 		clocks_on = false;
@@ -671,7 +663,7 @@ sweet_usb_probe(void)
 		cold_boot = true;
 		ud_cold_boot = true;
 	}
-	vm_offset_t dwc = ml_io_map((vm_offset_t)usb_dwc3_pa, DWC3_SIZE);
+	vm_offset_t dwc = nami_kpi_io_map(usb_dwc3_pa, DWC3_SIZE, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (dwc == 0) {
 		printf("SWEET USB: DWC3 map failed\n");
 		return;
@@ -805,7 +797,7 @@ static struct {
 	bool        is_ss;          /* true when negotiated at SuperSpeed (4 or 5) */
 	/* network */
 	ifnet_t     ifp;
-	lck_mtx_t  *lock;           /* TX ring and TX endpoint */
+	nami_kpi_mtx_t lock;        /* TX ring and TX endpoint */
 	mbuf_t      txq[UD_TXQ_MAX];
 	unsigned    txq_head, txq_count;
 	bool        tx_busy;
@@ -841,7 +833,7 @@ ud_sync(uint32_t off, uint32_t len)
 		__asm__ volatile ("dsb sy" ::: "memory");
 		return;
 	}
-	flush_dcache64((addr64_t)(ud.dma_pa + off), len, TRUE);
+	nami_kpi_dcache_op(ud.dma_pa + off, len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 }
 
 /* 1045: invalidate before reading a TRB the controller writes (ud.dma or the 1034 batch buffer). */
@@ -852,7 +844,7 @@ ud_sync_any(uint64_t pa, uint32_t len)
 		__asm__ volatile ("dsb sy" ::: "memory");
 		return;
 	}
-	flush_dcache64((addr64_t)pa, len, TRUE);
+	nami_kpi_dcache_op(pa, len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 }
 
 static void
@@ -906,8 +898,6 @@ sysctl_sweet_usb_txbatch SYSCTL_HANDLER_ARGS
 	printf("SWEET USB: txbatch %d\n", value);
 	return 0;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, txbatch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_usb_txbatch, "I", "SWEET USB: frames per bulk IN transfer (0/1 one, 2..16)");
 
 static int
 sysctl_sweet_usb_poll_us SYSCTL_HANDLER_ARGS
@@ -925,12 +915,6 @@ sysctl_sweet_usb_poll_us SYSCTL_HANDLER_ARGS
 	printf("SWEET USB: poll_us %d\n", value);
 	return 0;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, poll_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_usb_poll_us, "I", "SWEET USB: event poll interval while busy, us (0 = 1 ms/10 ms)");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, tx_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &ud.tx_frames, "");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, rx_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &ud.rx_frames, "");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, tx_xfers, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_tx_xfers, "");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, tx_drops, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_tx_drops, "");
 
 /*
  * redfin 1045: USB Ethernet survives unplug/replug. Before, nothing was torn down on a bus reset:
@@ -962,9 +946,6 @@ sysctl_nami_usb_pm_idle SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, pm_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_nami_usb_pm_idle, "IU",
-    "1299/1300 PM idle flags (1 vsync pause, 2 orient quiesce, 4 usb irq, 8 ipcc irq/backoff, 16 ipa/keys)");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, irqs, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_irqs, "");
 static uint32_t ud_cfg_count;
 static vm_offset_t ud_tx_trb;   /* first TRB of the TX transfer in flight (single or batch) */
 static uint64_t ud_tx_trb_pa;
@@ -987,11 +968,6 @@ sysctl_sweet_usb_recover SYSCTL_HANDLER_ARGS
 	printf("SWEET USB: recover %d\n", value);
 	return 0;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, recover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_usb_recover, "I", "SWEET USB: reset endpoints on bus reset/reconfig + stuck watchdog (1045)");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, resets, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_resets, "");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, rearms, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_rearms, "");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, stuck, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_stuck, "");
 
 /*
  * USB-01: the bulk-IN wedge. TX stops completing while the host keeps sending (ARP, TCP retransmits), so 1045's
@@ -1038,24 +1014,6 @@ sysctl_ud_bounded_int SYSCTL_HANDLER_ARGS
 }
 #define UD_RANGE(lo, hi) (((int)(hi) << 16) | ((int)(lo) & 0xffff))
 
-SYSCTL_PROC(_nami_usb, OID_AUTO, wdtx, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &ud_wdtx, UD_RANGE(0, 1), sysctl_ud_bounded_int, "I",
-    "USB-01: 1 = watchdog fires on TX busy without TX completion for 5 s even while RX flows");
-SYSCTL_PROC(_nami_usb, OID_AUTO, autoreattach, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &ud_autoreattach, UD_RANGE(0, 10), sysctl_ud_bounded_int, "I",
-    "USB-01: 0 = never soft-reattach; K = at once when the TX FIFO holds frames, else after K failed re-arms");
-SYSCTL_PROC(_nami_usb, OID_AUTO, wd_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &ud_wd_ms, UD_RANGE(1000, 60000), sysctl_ud_bounded_int, "I",
-    "USB-01: TX busy this long without a TX completion is stuck (ms, at least 1000)");
-SYSCTL_PROC(_nami_usb, OID_AUTO, txnrdy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &ud_txnrdy, UD_RANGE(0, 1), sysctl_ud_bounded_int, "I",
-    "USB-01: 1 = count bulk-IN XferNotReady (host IN tokens with no transfer started), from the next endpoint setup");
-SYSCTL_PROC(_nami_usb, OID_AUTO, txdiag, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &ud_txdiag_req, UD_RANGE(0, 1), sysctl_ud_bounded_int, "I",
-    "USB-01: write 1 to print a SWEET USB: txdiag line");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, autoreattaches, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_autoreattaches, "");
-SYSCTL_QUAD(_nami_usb, OID_AUTO, tx_nrdy, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_tx_nrdy, "");
-
 /*
  * SYS-08: Remote soft-reattach (kern.sweet_usb_reattach) & link/controller diagnostics
  * (kern.sweet_usb_state). Writing 1 triggers soft-disconnect (DCTL.RunStop 0 -> 250 ms ->
@@ -1094,8 +1052,6 @@ sysctl_sweet_usb_rxring SYSCTL_HANDLER_ARGS
 	printf("SWEET USB: rxring %d (apply with kern.sweet_usb_reattach=1)\n", value);
 	return 0;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, rxring, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_usb_rxring, "I", "SYS-10: 1 = 16-slot RX TRB ring, 0 = legacy 1-TRB RX");
 
 static int
 sysctl_sweet_usb_ss SYSCTL_HANDLER_ARGS
@@ -1113,8 +1069,6 @@ sysctl_sweet_usb_ss SYSCTL_HANDLER_ARGS
 	printf("SWEET USB: superspeed %d (apply with kern.sweet_usb_reattach=1)\n", value);
 	return 0;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, ss, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_usb_ss, "I", "SYS-09: 1 = USB 3.x SuperSpeed (with HS fallback), 0 = force HS");
 
 static void ud_hsphy_init(void);
 static void ud_qscratch_vbus_override(void);
@@ -1185,9 +1139,6 @@ sysctl_sweet_usb_reattach SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, reattach, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_usb_reattach, "I",
-    "SYS-08: write 1=soft-reattach, 2=+hsphy re-init, 3=+BCR reset; read returns count");
 
 static int
 sysctl_sweet_usb_state SYSCTL_HANDLER_ARGS
@@ -1214,16 +1165,13 @@ sysctl_sweet_usb_state SYSCTL_HANDLER_ARGS
 	}
 	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_usb_state, "A", "SYS-08: DWC3 link/controller state and disconnect diagnostics");
 
 static void
 ud_sleep_us_crit(unsigned us)
 {
 	uint64_t deadline;
 	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
-	if (assert_wait_deadline_with_leeway(&ud.sleep_chan, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
-	    deadline, 0) == THREAD_WAITING) {
+	if (assert_wait_deadline(&ud.sleep_chan, THREAD_UNINT, deadline) == THREAD_WAITING) {
 		thread_block(THREAD_CONTINUE_NULL);
 	}
 }
@@ -1243,7 +1191,7 @@ ud_irq(__unused void *arg)
 		dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);
 		__asm__ volatile ("dsb sy" ::: "memory");
 	}
-	os_atomic_inc(&ud_irqs, relaxed);
+	__atomic_fetch_add(&ud_irqs, 1u, __ATOMIC_RELAXED);
 	thread_wakeup(&ud.sleep_chan);
 }
 
@@ -1287,7 +1235,7 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 			}
 			return 0;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	printf("SWEET USB: ep%u cmd 0x%x timeout\n", ep, cmd & 0xf);
 	return -1;
@@ -1443,9 +1391,9 @@ ud_configure(void)
 		return;
 	}
 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
-	lck_mtx_lock(ud.lock);
+	nami_kpi_mtx_lock(ud.lock);
 	ud.configured = true;
-	lck_mtx_unlock(ud.lock);
+	nami_kpi_mtx_unlock(ud.lock);
 	ud.data_up = false;
 	ud_rx_arm();
 	if (ud_cfg_count++ > 0) {
@@ -1474,7 +1422,7 @@ ud_eps_stop_locked(unsigned *ended)
 		}
 	}
 	if (n) {
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 	ud.tx_busy = false;
 	while (ud.txq_count > 0) {
@@ -1494,12 +1442,12 @@ static void
 ud_data_down(const char *why, bool link_off)
 {
 	unsigned ended = 0;
-	lck_mtx_lock(ud.lock);
+	nami_kpi_mtx_lock(ud.lock);
 	bool was = ud.configured;
 	ud.configured = false;
 	ud.data_up = false;
 	unsigned dropped = ud_eps_stop_locked(&ended);
-	lck_mtx_unlock(ud.lock);
+	nami_kpi_mtx_unlock(ud.lock);
 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
 	if (was && link_off) {
 		ud_link_event(false);
@@ -1641,7 +1589,7 @@ ud_rx_arm(void)
 		lt[1] = (uint32_t)(ud_rxb_pa >> 32);
 		lt[2] = 0;
 		lt[3] = TRBCTL_LINK | TRB_HWO;
-		flush_dcache64((addr64_t)ud_rxb_pa, 16u * (UD_RXB_SLOTS + 1u), TRUE);
+		nami_kpi_dcache_op(ud_rxb_pa, 16u * (UD_RXB_SLOTS + 1u), NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 		ud_rx_head = 0;
 		ud_rx_ring_active = (ud_epcmd(EP_RX, DEPCMD_STARTTRANSFER, (uint32_t)(ud_rxb_pa >> 32), (uint32_t)ud_rxb_pa, 0) == 0);
 		return;
@@ -1743,7 +1691,7 @@ ud_rx_ring_drain(void)
 		/* Re-arm this slot for the next packet. */
 		t[2] = UD_FRAME_MAX;
 		t[3] = TRBCTL_NORMAL | TRB_HWO | TRB_ISP_IMI | TRB_IOC;
-		flush_dcache64((addr64_t)tpa, 16, TRUE);
+		nami_kpi_dcache_op(tpa, 16, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 		ud_rx_head = (idx + 1u) % UD_RXB_SLOTS;
 		drained++;
 	}
@@ -1803,7 +1751,7 @@ ud_tx_kick_batch_locked(unsigned max)
 		if (len == 0) {
 			continue;
 		}
-		flush_dcache64((addr64_t)(ud_txb_pa + UD_TXB_BUF(k)), len, TRUE);
+		nami_kpi_dcache_op(ud_txb_pa + UD_TXB_BUF(k), len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 		uint64_t bpa = ud_txb_pa + UD_TXB_BUF(k);
 		t = (volatile uint32_t *)(ud_txb_va + 16u * k);
 		t[0] = (uint32_t)bpa;
@@ -1816,7 +1764,7 @@ ud_tx_kick_batch_locked(unsigned max)
 		return;
 	}
 	t[3] |= TRB_LST | TRB_ISP_IMI | TRB_IOC;        /* one XferComplete for the batch */
-	flush_dcache64((addr64_t)ud_txb_pa, 16u * k, TRUE);
+	nami_kpi_dcache_op(ud_txb_pa, 16u * k, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	ud.tx_busy = true;
 	ud.tx_frames += k;
 	ud_tx_xfers++;
@@ -1991,7 +1939,7 @@ ud_netlog_thread(void *arg __unused, wait_result_t wr __unused)
 			continue;
 		}
 		for (int k = 0; k < 16 && __atomic_load_n(&ud.txq_count, __ATOMIC_RELAXED) < UD_TXQ / 2; k++) {
-			uint64_t pos = os_atomic_load(&nl_pos, relaxed), p = pos;
+			uint64_t pos = __atomic_load_n(&nl_pos, __ATOMIC_RELAXED), p = pos;
 			uint32_t n = (uint32_t)nami_log_read(&p, buf, sizeof(buf));
 			uint64_t base = p - n;          /* sweet_log_copy skips ahead when we fell a ring behind */
 			if (n == 0) {
@@ -2023,7 +1971,7 @@ ud_netlog_thread(void *arg __unused, wait_result_t wr __unused)
 					nl_bytes += on;
 				}
 			}
-			(void)os_atomic_cmpxchg(&nl_pos, pos, base + used, relaxed);
+			(void)__atomic_compare_exchange_n(&nl_pos, &pos, base + used, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 		}
 	}
 }
@@ -2036,7 +1984,7 @@ nl_tx_hw_busy(void)
 		return false;
 	}
 	if (ud_txb_va != 0 && ud_tx_trb == ud_txb_va) {
-		flush_dcache64((addr64_t)ud_txb_pa, 16u * UD_TXB_MAX, TRUE);
+		nami_kpi_dcache_op(ud_txb_pa, 16u * UD_TXB_MAX, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 		for (unsigned k = 0; k < UD_TXB_MAX; k++) {
 			if (*(volatile uint32_t *)(ud_txb_va + 16u * k + 12) & TRB_HWO) {
 				return true;
@@ -2060,7 +2008,7 @@ nl_send_polled(const char *pl, uint32_t n)
 		if (mach_absolute_time() - t0 > lim) {
 			return false;
 		}
-		delay(20);
+		nami_kpi_delay_us(20);
 	}
 	uint8_t *fr = (uint8_t *)(ud.dma + UD_NL_BUF);
 	uint32_t len = nl_frame(fr, pl, n);
@@ -2081,7 +2029,7 @@ nl_send_polled(const char *pl, uint32_t n)
 	for (int i = 0; i < 1000 && (v & DEPCMD_CMDACT); i++) {
 		v = dwc_rd(DEPCMD(EP_TX));
 		if (v & DEPCMD_CMDACT) {
-			delay(1);
+			nami_kpi_delay_us(1);
 		}
 	}
 	if ((v & DEPCMD_CMDACT) || ((v >> 12) & 0xf)) {
@@ -2101,7 +2049,7 @@ nl_send_polled(const char *pl, uint32_t n)
 		if (mach_absolute_time() - t0 > lim) {
 			return false;           /* host not reading: ud_thread's 1045 watchdog recovers the endpoint */
 		}
-		delay(20);
+		nami_kpi_delay_us(20);
 	}
 }
 
@@ -2126,7 +2074,7 @@ sweet_netlog_polled_impl(bool in_panic)
 			return;
 		}
 		if (ud.lock != NULL) {
-			if (!lck_mtx_try_lock(ud.lock)) {
+			if (!nami_kpi_mtx_trylock(ud.lock)) {
 				__atomic_store_n(&nl_in_flight, 0u, __ATOMIC_RELEASE);
 				nl_pdrops++;
 				return;
@@ -2134,7 +2082,7 @@ sweet_netlog_polled_impl(bool in_panic)
 			locked = true;
 		}
 	}
-	uint64_t end = nami_log_read(NULL, NULL, 0), pos = os_atomic_load(&nl_pos, relaxed);
+	uint64_t end = nami_log_read(NULL, NULL, 0), pos = __atomic_load_n(&nl_pos, __ATOMIC_RELAXED);
 	if (end - pos > (64u << 10)) {
 		pos = end - (64u << 10);
 	}
@@ -2159,13 +2107,13 @@ sweet_netlog_polled_impl(bool in_panic)
 			}
 		}
 		pos = base + used;
-		uint64_t cur = os_atomic_load(&nl_pos, relaxed);
+		uint64_t cur = __atomic_load_n(&nl_pos, __ATOMIC_RELAXED);
 		if (pos > cur) {
-			(void)os_atomic_cmpxchg(&nl_pos, cur, pos, relaxed);
+			(void)__atomic_compare_exchange_n(&nl_pos, &cur, pos, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 		}
 	}
 	if (locked) {
-		lck_mtx_unlock(ud.lock);
+		nami_kpi_mtx_unlock(ud.lock);
 	}
 	if (!in_panic) {
 		__atomic_store_n(&nl_in_flight, 0u, __ATOMIC_RELEASE);
@@ -2188,7 +2136,7 @@ sweet_netlog_panic_flush(void)
 
 	sweet_netlog = 1;
 	sweet_netlog_polled_impl(true);
-	delay(nl_panic_flushed++ == 0 ? 25000 : 5000);
+	nami_kpi_delay_us(nl_panic_flushed++ == 0 ? 25000u : 5000u);
 }
 
 static int
@@ -2206,8 +2154,6 @@ sysctl_sweet_netlog SYSCTL_HANDLER_ARGS
 	sweet_netlog = value;
 	return 0;
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, netlog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_netlog, "I",
-    "redfin 1313: klog as UDP to 192.168.7.1:6666 from the kernel: 1 every line (default), 2 only SWEET STALL lines, 0 off");
 
 static int
 sysctl_sweet_netlog_stats SYSCTL_HANDLER_ARGS
@@ -2218,19 +2164,17 @@ sysctl_sweet_netlog_stats SYSCTL_HANDLER_ARGS
 	    sweet_netlog, nl_frames, nl_polled, nl_drops, nl_pdrops, nl_bytes, nl_pos, nami_log_read(NULL, NULL, 0));
 	return SYSCTL_OUT(req, t, (size_t)MIN(n, (int)sizeof(t) - 1) + 1);
 }
-SYSCTL_PROC(_nami_usb, OID_AUTO, netlog_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_netlog_stats, "A", "redfin 1313: netlog counters");
 
 static errno_t
 ud_if_output(ifnet_t ifp, mbuf_t m)
 {
-	lck_mtx_lock(ud.lock);
+	nami_kpi_mtx_lock(ud.lock);
 	unsigned cap = (ud_txbatch >= 2 && ud_txb_va != 0) ? UD_TXQ_MAX : UD_TXQ;
 	if (ud.txq_count >= cap || !ud.configured) {
 		if (ud.configured) {
 			ud_tx_drops++;
 		}
-		lck_mtx_unlock(ud.lock);
+		nami_kpi_mtx_unlock(ud.lock);
 		mbuf_freem(m);
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 		return 0;
@@ -2239,7 +2183,7 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
 	ud.txq[(ud.txq_head + ud.txq_count) % UD_TXQ_MAX] = m;
 	ud.txq_count++;
 	ud_tx_kick_locked();
-	lck_mtx_unlock(ud.lock);
+	nami_kpi_mtx_unlock(ud.lock);
 	return 0;
 }
 
@@ -2298,16 +2242,11 @@ ud_if_detach(ifnet_t ifp __unused)
 static void
 ud_if_create(void)
 {
-	struct ifnet_init_eparams init;
-	static lck_grp_t *grp;
+	struct ifnet_init_params init;
 
-	grp = lck_grp_alloc_init("sweet_usb", LCK_GRP_ATTR_NULL);
-	ud.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
+	ud.lock = nami_kpi_mtx_alloc("sweet_usb");
 
 	bzero(&init, sizeof(init));
-	init.ver = IFNET_INIT_CURRENT_VERSION;
-	init.len = sizeof(init);
-	init.flags = IFNET_INIT_LEGACY;
 	init.uniqueid = "sweet-usb-ecm";
 	init.uniqueid_len = sizeof("sweet-usb-ecm") - 1;
 	init.name = "ue";
@@ -2325,7 +2264,7 @@ ud_if_create(void)
 	init.detach = ud_if_detach;
 	init.broadcast_addr = ud_bcast;
 	init.broadcast_len = ETHER_ADDR_LEN;
-	if (ifnet_allocate_extended(&init, &ud.ifp) != 0) {
+	if (ifnet_allocate(&init, &ud.ifp) != 0) {
 		printf("SWEET USB: ifnet_allocate failed\n");
 		ud.ifp = NULL;
 		return;
@@ -2465,13 +2404,13 @@ ud_event(uint32_t ev)
 		return;
 	}
 	if (ep == EP_TX && type == 1) {
-		lck_mtx_lock(ud.lock);
+		nami_kpi_mtx_lock(ud.lock);
 		if (ud_recover && ud_tx_trb != 0) {
 			/* 1045: stale completion (transfer ended by ud_data_down, or a newer one still owned by the controller) */
 			ud_sync_any(ud_tx_trb_pa, 16);
 			if (!ud_xact[EP_TX] || (*(volatile uint32_t *)(ud_tx_trb + 12) & TRB_HWO)) {
 				ud_stale++;
-				lck_mtx_unlock(ud.lock);
+				nami_kpi_mtx_unlock(ud.lock);
 				return;
 			}
 		}
@@ -2479,7 +2418,7 @@ ud_event(uint32_t ev)
 		ud.tx_busy = false;
 		ud_tx_done++;
 		ud_tx_kick_locked();
-		lck_mtx_unlock(ud.lock);
+		nami_kpi_mtx_unlock(ud.lock);
 		return;
 	}
 	if (ep == EP_INT && type == 1) {
@@ -2554,7 +2493,7 @@ ud_soft_reattach(int mode)
 
 	dwc_wr(DCTL, DCTL_CSFTRST);
 	for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
-		delay(1000);
+		nami_kpi_delay_us(1000);
 	}
 	if (dwc_rd(DCTL) & DCTL_CSFTRST) {
 		printf("SWEET USB: soft reattach CSFTRST STUCK (DCTL 0x%08x)\n", dwc_rd(DCTL));
@@ -2583,9 +2522,9 @@ ud_soft_reattach(int mode)
 
 	if (mode >= 3 && ud_gcc_base != 0 && ud_soc.glue != NULL && ud_soc.glue->hsphy_bcr_off != 0) {
 		usb_wr(ud_gcc_base, ud_soc.glue->hsphy_bcr_off, 1u);
-		delay(150);
+		nami_kpi_delay_us(150);
 		usb_wr(ud_gcc_base, ud_soc.glue->hsphy_bcr_off, 0u);
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 	if (mode >= 2 && !ud_soc.warm_generic) {
 		ud_hsphy_init();
@@ -2594,7 +2533,7 @@ ud_soft_reattach(int mode)
 
 	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
-		delay(1000);
+		nami_kpi_delay_us(1000);
 	}
 	ud_reattach_count++;
 	printf("SWEET USB: soft reattach (mode %d) done after %d ms: DSTS 0x%08x -> 0x%08x, DCTL 0x%08x -> 0x%08x (reattaches %llu)\n",
@@ -2629,9 +2568,9 @@ ud_tx_diag(const char *why)
 	unsigned n = 0;
 
 	trbs[0] = 0;
-	lck_mtx_lock(ud.lock);
+	nami_kpi_mtx_lock(ud.lock);
 	if (ud_txb_va != 0 && ud_tx_trb == ud_txb_va) {
-		flush_dcache64((addr64_t)ud_txb_pa, 16u * UD_TXB_MAX, TRUE);
+		nami_kpi_dcache_op(ud_txb_pa, 16u * UD_TXB_MAX, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 		for (unsigned k = 0; k < UD_TXB_MAX && o < (int)sizeof(trbs) - 12; k++) {
 			volatile uint32_t *t = (volatile uint32_t *)(ud_txb_va + 16u * k);
 			uint32_t sz = t[2], ctl = t[3];
@@ -2655,7 +2594,7 @@ ud_tx_diag(const char *why)
 	if (ud.configured && ud_epcmd(EP_TX, DEPCMD_GETEPSTATE, 0, 0, 0) == 0) {
 		eps = dwc_rd(DEPCMDPAR2(EP_TX));
 	}
-	lck_mtx_unlock(ud.lock);
+	nami_kpi_mtx_unlock(ud.lock);
 	uint32_t f1 = ud_fifo_space(1, 0), f3 = ud_fifo_space(EP_TX, 0), rq = ud_fifo_space(EP_TX, 2);
 	uint32_t fsz = dwc_rd(GTXFIFOSIZ(1)) & 0xffffu;
 	uint64_t nrdy = ud_tx_nrdy;
@@ -2777,9 +2716,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
 						} else {
 							wd_fails++;
 							ud_data_rearm("watchdog");
-							lck_mtx_lock(ud.lock);
+							nami_kpi_mtx_lock(ud.lock);
 							ud_tx_kick_locked();
-							lck_mtx_unlock(ud.lock);
+							nami_kpi_mtx_unlock(ud.lock);
 						}
 					}
 					wd_ms = 0;
@@ -2849,9 +2788,6 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 /* SYS-12: bound SWEET CMD sync() so a wedged VFS/HFS lock can never deafen UDP 5141 */
 static int sweet_reboot_sync_ms = 5000;
-SYSCTL_PROC(_nami_usb, OID_AUTO, reboot_sync_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sweet_reboot_sync_ms, UD_RANGE(0, 30000), sysctl_ud_bounded_int, "I",
-    "SYS-12: timeout (ms) for SWEET CMD sync/reboot before forcing PSCI reset (default 5000, 0 = skip sync)");
 static uint32_t ud_sync_busy;
 static uint32_t ud_sync_done;
 
@@ -3027,8 +2963,8 @@ static void
 ud_rp_free(void)
 {
 	if (ud_rp != NULL) {
-		kfree_data(ud_rp, (vm_size_t)ud_rp_n * sizeof(*ud_rp));
-		kfree_data(ud_rp_got, ud_rp_n);
+		nami_kpi_free(ud_rp, (size_t)ud_rp_n * sizeof(*ud_rp));
+		nami_kpi_free(ud_rp_got, ud_rp_n);
 	}
 	ud_rp = NULL;
 	ud_rp_got = NULL;
@@ -3063,8 +2999,7 @@ ud_rp_thread(void *arg __unused, wait_result_t wr __unused)
 		nanoseconds_to_absolutetime((uint64_t)s->t * NSEC_PER_USEC, &off);
 		dl = ud_rp_t0 + off;
 		while ((now = mach_absolute_time()) < dl && !__atomic_load_n(&ud_rp_stop, __ATOMIC_ACQUIRE)) {
-			if (assert_wait_deadline_with_leeway(&ud_rp_chan, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
-			    dl, 0) == THREAD_WAITING) {
+			if (assert_wait_deadline(&ud_rp_chan, THREAD_UNINT, dl) == THREAD_WAITING) {
 				thread_block(THREAD_CONTINUE_NULL);
 			}
 		}
@@ -3129,14 +3064,14 @@ ud_replay_cmd(const char *a)
 		}
 		uint32_t n = (uint32_t)un;
 		ud_rp_free();
-		ud_rp = kalloc_data((vm_size_t)n * sizeof(*ud_rp), Z_WAITOK | Z_ZERO);
-		ud_rp_got = kalloc_data(n, Z_WAITOK | Z_ZERO);
+		ud_rp = nami_kpi_alloc((size_t)n * sizeof(*ud_rp));
+		ud_rp_got = nami_kpi_alloc(n);
 		if (ud_rp == NULL || ud_rp_got == NULL) {
 			if (ud_rp != NULL) {
-				kfree_data(ud_rp, (vm_size_t)n * sizeof(*ud_rp));
+				nami_kpi_free(ud_rp, (size_t)n * sizeof(*ud_rp));
 			}
 			if (ud_rp_got != NULL) {
-				kfree_data(ud_rp_got, n);
+				nami_kpi_free(ud_rp_got, n);
 			}
 			ud_rp = NULL;
 			ud_rp_got = NULL;
@@ -3347,7 +3282,7 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
 				continue;
 			}
 			nami_hid_key(k, 1);
-			delay(ms * 1000u);
+			nami_kpi_delay_us(ms * 1000u);
 			nami_hid_key(k, 0);
 			printf("SWEET CMD: key %d pressed %u ms\n", k, ms);
 			continue;
@@ -3481,7 +3416,7 @@ ud_smmu_setup(uint64_t dma_pa)
 	}
 	usb_sid &= 0x7fffu;
 	usb_mask &= 0x7fffu;
-	vm_offset_t as = ml_io_map((vm_offset_t)as_pa, AS_SIZE);
+	vm_offset_t as = nami_kpi_io_map(as_pa, AS_SIZE, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (!as) {
 		return -1;
 	}
@@ -3555,24 +3490,22 @@ ud_smmu_setup(uint64_t dma_pa)
 	 * the tables are cleaned to the point of coherency.
 	 */
 	vm_offset_t pt = 0;
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &pt, 0x2000, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_alloc_contig(&pt, 0x2000, PAGE_MASK, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 		return -1;
 	}
-	ppnum_t pt_pn = pmap_find_phys(kernel_pmap, (addr64_t)pt);
-	ppnum_t pt2_pn = pmap_find_phys(kernel_pmap, (addr64_t)(pt + 0x1000));
-	if (!pt_pn || !pt2_pn) {
-		kmem_free_external(kernel_map, pt, 0x2000);
+	uint64_t pt_pa = nami_kpi_kvtophys(pt);
+	uint64_t pt2_pa = nami_kpi_kvtophys(pt + 0x1000);
+	if (!pt_pa || !pt2_pa) {
+		nami_kpi_kmem_free(pt, 0x2000);
 		return -1;
 	}
-	uint64_t pt_pa = ptoa_64(pt_pn) + (pt & PAGE_MASK);
-	uint64_t pt2_pa = ptoa_64(pt2_pn) + ((pt + 0x1000) & PAGE_MASK);
 	uint64_t blk = dma_pa & ~0x1fffffULL;
 	((volatile uint64_t *)pt)[(blk >> 30) & 0x1ff] = pt2_pa | 3;
 	((volatile uint64_t *)(pt + 0x1000))[(blk >> 21) & 0x1ff] =
 	    blk | (1u << 10) | (3u << 8) | (1u << 6) | 1u;      /* AF, ISH, AP=01, attr0, block */
-	flush_dcache64((addr64_t)pt_pa, 0x1000, TRUE);
-	flush_dcache64((addr64_t)pt2_pa, 0x1000, TRUE);
+	nami_kpi_dcache_op(pt_pa, 0x1000, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
+	nami_kpi_dcache_op(pt2_pa, 0x1000, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
 	vm_offset_t c = as + cbbase + cb * pagesz;
@@ -3598,7 +3531,7 @@ ud_smmu_setup(uint64_t dma_pa)
 	*(volatile uint32_t *)(as + 0x68) = 0;                  /* TLBIALLNSNH */
 	*(volatile uint32_t *)(as + 0x70) = 0;                  /* TLBGSYNC */
 	for (int i = 0; i < 1000 && (usb_rd(as, 0x74) & 1); i++) {
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	*(volatile uint32_t *)(as + 0xc00 + 4 * free_smr) = (uint32_t)cb;      /* translate via cb */
 	*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | (usb_mask << 16) | usb_sid;
@@ -3612,7 +3545,7 @@ ud_smmu_setup(uint64_t dma_pa)
 	*(volatile uint32_t *)(c + 0x804) = 0;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (int i = 0; i < 1000 && (usb_rd(c, 0x8f0) & 1); i++) {
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	printf("SWEET USB: SMMU ATS1PR(0x%llx): atsr %x par %08x%08x fsr %x\n", dma_pa + 0x1000,
 	    usb_rd(c, 0x8f0), usb_rd(c, 0x54), usb_rd(c, 0x50), usb_rd(c, 0x58));
@@ -3675,7 +3608,7 @@ ud_hsphy_init(void)
 			printf("SWEET USB: missing usb_hsphy board address\n");
 			return;
 		}
-		ud.hsphy = ml_io_map((vm_offset_t)hsphy_pa, 0x1000);
+		ud.hsphy = nami_kpi_io_map(hsphy_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	vm_offset_t p = ud.hsphy;
 	if (!p) {
@@ -3696,7 +3629,7 @@ ud_hsphy_init(void)
 	hp_rmw(p, HP_CTRL2, (1u << 3) | (1u << 2), (1u << 3) | (1u << 2));     /* SUSPEND_N(_SEL) */
 	hp_rmw(p, HP_UTMI_CTRL0, 1u << 0, 1u << 0);     /* SLEEPM */
 	hp_rmw(p, HP_COMMON0, 1u << 2, 0);              /* SIDDQ off: power up */
-	delay(100);
+	nami_kpi_delay_us(100);
 	hp_rmw(p, HP_UTMI_CTRL5, 1u << 1, 0);           /* POR release */
 	hp_rmw(p, HP_CTRL2, 1u << 3, 0);
 	hp_rmw(p, HP_CFG0, 1u << 1, 0);
@@ -3704,7 +3637,7 @@ ud_hsphy_init(void)
 	for (unsigned i = 0; i < ud_soc.hs_novr; i++) {
 		hp_rmw(p, ud_soc.hs_ovr[i].off, 0xffu, ud_soc.hs_ovr[i].val);
 	}
-	delay(1000);
+	nami_kpi_delay_us(1000);
 	ud_hsphy_dump(p, "after init");
 }
 
@@ -3736,8 +3669,9 @@ ud_qusb2_init(void)
 	if (!nami_soc_pa(NAMI_PA_USB_QUSB2, &qusb2_pa) || !nami_soc_pa(NAMI_PA_GCC, &gcc_pa)) {
 		return 0;
 	}
-	vm_offset_t p = ml_io_map((vm_offset_t)qusb2_pa, QUSB2_SIZE);
-	vm_offset_t bcr = ml_io_map((vm_offset_t)(gcc_pa + GCC_QUSB2PHY_PRIM_BCR_OFF), 0x1000);
+	vm_offset_t p = nami_kpi_io_map(qusb2_pa, QUSB2_SIZE, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
+	vm_offset_t bcr = nami_kpi_io_map(gcc_pa + GCC_QUSB2PHY_PRIM_BCR_OFF, 0x1000,
+	    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (!p || !bcr) {
 		return 0;
 	}
@@ -3745,10 +3679,10 @@ ud_qusb2_init(void)
 	    usb_rd(p, 0x1a0), usb_rd(p, 0x210), usb_rd(p, 0x240));
 	*(volatile uint32_t *)bcr = 1;                  /* block reset assert */
 	__asm__ volatile ("dsb sy" ::: "memory");
-	delay(150);
+	nami_kpi_delay_us(150);
 	*(volatile uint32_t *)bcr = 0;
 	__asm__ volatile ("dsb sy" ::: "memory");
-	delay(100);
+	nami_kpi_delay_us(100);
 	/* disable: VREF_SUPPLY_TRIM | CLAMP_N_EN | POWER_DOWN (qusb2_v2_phy_cfg.disable_ctrl) */
 	*(volatile uint32_t *)(p + 0x210) = usb_rd(p, 0x210) | (1u << 5) | (1u << 1) | (1u << 0);
 	for (unsigned i = 0; i < sizeof(qusb2_v2_tbl) / sizeof(qusb2_v2_tbl[0]); i++) {
@@ -3757,7 +3691,7 @@ ud_qusb2_init(void)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	*(volatile uint32_t *)(p + 0x210) = usb_rd(p, 0x210) & ~1u;     /* enable: clear POWER_DOWN */
 	__asm__ volatile ("dsb sy" ::: "memory");
-	delay(300);
+	nami_kpi_delay_us(300);
 	uint32_t st = usb_rd(p, 0x1a0);
 	printf("SWEET USB: qusb2 init: PLL_STATUS %x (%s) POWERDOWN %x TUNE1 %x\n", st,
 	    (st & 1) ? "core ready" : "NOT READY", usb_rd(p, 0x210), usb_rd(p, 0x240));
@@ -3775,10 +3709,10 @@ ud_qmp_init(void)
 	/* Pulse QMP DP+USB3 global and USB3 PHY block resets, then enable PIPE clock branch. */
 	usb_wr(ud_gcc_base, g->dpphy_bcr_off, 1u);
 	usb_wr(ud_gcc_base, g->ssphy_bcr_off, 1u);
-	delay(150);
+	nami_kpi_delay_us(150);
 	usb_wr(ud_gcc_base, g->ssphy_bcr_off, 0u);
 	usb_wr(ud_gcc_base, g->dpphy_bcr_off, 0u);
-	delay(100);
+	nami_kpi_delay_us(100);
 	usb_wr(ud_gcc_base, g->phy_pipe_cbcr_off, usb_rd(ud_gcc_base, g->phy_pipe_cbcr_off) | 1u);
 
 	if (!ud.qmp) {
@@ -3787,7 +3721,7 @@ ud_qmp_init(void)
 			printf("SWEET USB: missing usb_qmp board address\n");
 			return false;
 		}
-		ud.qmp = ml_io_map((vm_offset_t)qmp_pa, QMP_SIZE);
+		ud.qmp = nami_kpi_io_map(qmp_pa, QMP_SIZE, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	if (!ud.qmp) {
 		return false;
@@ -3812,7 +3746,7 @@ ud_qmp_init(void)
 	for (unsigned i = 0; i < g->qmp_init_n; i++) {
 		usb_wr(ud.qmp, g->qmp_init_tbl[i].off, g->qmp_init_tbl[i].val);
 	}
-	delay(20);
+	nami_kpi_delay_us(20);
 	usb_wr(ud.qmp, 0x1c00, 0x00); /* USB3_DP_PCS_SW_RESET */
 	usb_wr(ud.qmp, 0x1c44, 0x03); /* USB3_DP_PCS_START_CONTROL */
 
@@ -3823,7 +3757,7 @@ ud_qmp_init(void)
 		if ((st & 0x40u) == 0) {     /* PHYSTATUS clear = ready */
 			break;
 		}
-		delay(10);
+		nami_kpi_delay_us(10);
 	}
 	bool ok = ((st & 0x40u) == 0);
 	printf("SWEET USB: QMP SS PHY init %s after %d0 us (%s=%d cc=%s typec_ctrl=0x%02x pcs_st1=0x%02x)\n",
@@ -3840,13 +3774,13 @@ ud_qscratch_select_utmi_clk(void)
 	/* Linux dwc3_qcom_select_utmi_clk: route UTMI clk as PIPE clk when QMP SS PHY is off. */
 	uint32_t cfg = usb_rd(ud.qs, QSCRATCH_GENERAL_CFG);
 	usb_wr(ud.qs, QSCRATCH_GENERAL_CFG, cfg | PIPE_UTMI_CLK_DIS);
-	delay(200);
+	nami_kpi_delay_us(200);
 	cfg = usb_rd(ud.qs, QSCRATCH_GENERAL_CFG);
 	usb_wr(ud.qs, QSCRATCH_GENERAL_CFG, cfg | PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
-	delay(200);
+	nami_kpi_delay_us(200);
 	cfg = usb_rd(ud.qs, QSCRATCH_GENERAL_CFG);
 	usb_wr(ud.qs, QSCRATCH_GENERAL_CFG, cfg & ~PIPE_UTMI_CLK_DIS);
-	delay(200);
+	nami_kpi_delay_us(200);
 	printf("SWEET USB: QSCRATCH UTMI clk selected: GENERAL_CFG 0x%08x\n",
 	    usb_rd(ud.qs, QSCRATCH_GENERAL_CFG));
 }
@@ -3872,7 +3806,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	thread_t thread;
 
 	ud.dwc = dwc;
-	ud.qs = ml_io_map((vm_offset_t)(usb_dwc3_pa + QSCRATCH_OFF), 0x100);
+	ud.qs = nami_kpi_io_map(usb_dwc3_pa + QSCRATCH_OFF, 0x100, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	/*
 	 * flame: DMA buffers at a fixed physical address below 4 GB (RAM XNU
 	 * does not manage; ABL's own USB buffers were at 0xfd34c000), mapped
@@ -3892,18 +3826,17 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 		ud.dma_pa = lowpa;
 		ud_dma_uncached = true;
 	} else {
-		if (nami_kpi_kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
-		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		if (nami_kpi_alloc_contig(&ud.dma, UD_SIZE, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 			printf("SWEET USB: no DMA memory\n");
 			return;
 		}
-		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
-		if (!pn) {
-			kmem_free_external(kernel_map, ud.dma, UD_SIZE);
+		ud.dma_pa = nami_kpi_kvtophys(ud.dma);
+		if (!ud.dma_pa) {
+			nami_kpi_kmem_free(ud.dma, UD_SIZE);
 			ud.dma = 0;
 			return;
 		}
-		ud.dma_pa = ptoa_64(pn);
 	}
 	/*
 	 * 1034: TX batch buffers (UD_TXB_SIZE) in their own contiguous kernel memory. Only with the cached
@@ -3919,25 +3852,25 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	ud_recover = ud_recover ? 1 : 0;
 	if (!ud_dma_uncached && smmu_mode == 0) {
 		vm_offset_t va = 0;
-		if (nami_kpi_kmem_alloc_contig(kernel_map, &va, UD_TXB_SIZE, PAGE_MASK, 0, 0,
-		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
-			ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
-			if (pn) {
-				ud_txb_pa = ptoa_64(pn);
+		if (nami_kpi_alloc_contig(&va, UD_TXB_SIZE, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) == KERN_SUCCESS) {
+			uint64_t pa = nami_kpi_kvtophys(va);
+			if (pa) {
+				ud_txb_pa = pa;
 				ud_txb_va = va;
 			} else {
-				kmem_free_external(kernel_map, va, UD_TXB_SIZE);
+				nami_kpi_kmem_free(va, UD_TXB_SIZE);
 			}
 		}
 		vm_offset_t rva = 0;
-		if (nami_kpi_kmem_alloc_contig(kernel_map, &rva, UD_RXB_SIZE, PAGE_MASK, 0, 0,
-		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
-			ppnum_t rpn = pmap_find_phys(kernel_pmap, (addr64_t)rva);
-			if (rpn) {
-				ud_rxb_pa = ptoa_64(rpn);
+		if (nami_kpi_alloc_contig(&rva, UD_RXB_SIZE, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) == KERN_SUCCESS) {
+			uint64_t rpa = nami_kpi_kvtophys(rva);
+			if (rpa) {
+				ud_rxb_pa = rpa;
 				ud_rxb_va = rva;
 			} else {
-				kmem_free_external(kernel_map, rva, UD_RXB_SIZE);
+				nami_kpi_kmem_free(rva, UD_RXB_SIZE);
 			}
 		}
 	}
@@ -3976,11 +3909,11 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 		dwc_wr(GCTL, dwc_rd(GCTL) | (1u << 11));          /* CORESOFTRESET */
 		dwc_wr(GUSB2PHYCFG, dwc_rd(GUSB2PHYCFG) | (1u << 31)); /* PHYSOFTRST */
 		dwc_wr(GUSB3PIPECTL, dwc_rd(GUSB3PIPECTL) | (1u << 31));
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		dwc_wr(GUSB2PHYCFG, dwc_rd(GUSB2PHYCFG) & ~(1u << 31));
 		dwc_wr(GUSB3PIPECTL, dwc_rd(GUSB3PIPECTL) & ~(1u << 31));
 		dwc_wr(GCTL, dwc_rd(GCTL) & ~(1u << 11));
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		dwc_wr(GUSB2PHYCFG, 0x00002400u);                 /* 8-bit UTMI, USBTRDTIM=9, SUSPHY=0 */
 		uint32_t gctl = dwc_rd(GCTL);
 		gctl &= ~((3u << 12) | (3u << 4) | (0x1fffu << 19));
@@ -3994,7 +3927,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	dwc_wr(DCTL, DCTL_CSFTRST);
 	int i;
 	for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
-		delay(1000);
+		nami_kpi_delay_us(1000);
 	}
 	printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x\n",
 	    (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG));
@@ -4038,7 +3971,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 
 	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
-		delay(1000);
+		nami_kpi_delay_us(1000);
 	}
 	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
 	uint32_t dwc3_intid = 0;
@@ -4083,8 +4016,72 @@ static const struct nami_netlog_ops sweet_usb_netlog_ops = {
 };
 
 static void
+ud_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_proc("usb", "txbatch", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_usb_txbatch,
+	    "SWEET USB: frames per bulk IN transfer (0/1 one, 2..16)");
+	(void)nami_kpi_sysctl_add_proc("usb", "poll_us", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_usb_poll_us,
+	    "SWEET USB: event poll interval while busy, us (0 = 1 ms/10 ms)");
+	(void)nami_kpi_sysctl_add_quad("usb", "tx_frames", NAMI_SYSCTL_RD, (int64_t *)&ud.tx_frames, "");
+	(void)nami_kpi_sysctl_add_quad("usb", "rx_frames", NAMI_SYSCTL_RD, (int64_t *)&ud.rx_frames, "");
+	(void)nami_kpi_sysctl_add_quad("usb", "tx_xfers", NAMI_SYSCTL_RD, (int64_t *)&ud_tx_xfers, "");
+	(void)nami_kpi_sysctl_add_quad("usb", "tx_drops", NAMI_SYSCTL_RD, (int64_t *)&ud_tx_drops, "");
+	(void)nami_kpi_sysctl_add_proc("usb", "pm_idle", NAMI_SYSCTL_RW, "IU",
+	    NULL, 0, sysctl_nami_usb_pm_idle,
+	    "1299/1300 PM idle flags (1 vsync pause, 2 orient quiesce, 4 usb irq, 8 ipcc irq/backoff, 16 ipa/keys)");
+	(void)nami_kpi_sysctl_add_quad("usb", "irqs", NAMI_SYSCTL_RD, (int64_t *)&ud_irqs, "");
+	(void)nami_kpi_sysctl_add_proc("usb", "recover", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_usb_recover,
+	    "SWEET USB: reset endpoints on bus reset/reconfig + stuck watchdog (1045)");
+	(void)nami_kpi_sysctl_add_quad("usb", "resets", NAMI_SYSCTL_RD, (int64_t *)&ud_resets, "");
+	(void)nami_kpi_sysctl_add_quad("usb", "rearms", NAMI_SYSCTL_RD, (int64_t *)&ud_rearms, "");
+	(void)nami_kpi_sysctl_add_quad("usb", "stuck", NAMI_SYSCTL_RD, (int64_t *)&ud_stuck, "");
+	(void)nami_kpi_sysctl_add_proc("usb", "wdtx", NAMI_SYSCTL_RW, "I",
+	    &ud_wdtx, UD_RANGE(0, 1), sysctl_ud_bounded_int,
+	    "USB-01: 1 = watchdog fires on TX busy without TX completion for 5 s even while RX flows");
+	(void)nami_kpi_sysctl_add_proc("usb", "autoreattach", NAMI_SYSCTL_RW, "I",
+	    &ud_autoreattach, UD_RANGE(0, 10), sysctl_ud_bounded_int,
+	    "USB-01: 0 = never soft-reattach; K = at once when the TX FIFO holds frames, else after K failed re-arms");
+	(void)nami_kpi_sysctl_add_proc("usb", "wd_ms", NAMI_SYSCTL_RW, "I",
+	    &ud_wd_ms, UD_RANGE(1000, 60000), sysctl_ud_bounded_int,
+	    "USB-01: TX busy this long without a TX completion is stuck (ms, at least 1000)");
+	(void)nami_kpi_sysctl_add_proc("usb", "txnrdy", NAMI_SYSCTL_RW, "I",
+	    &ud_txnrdy, UD_RANGE(0, 1), sysctl_ud_bounded_int,
+	    "USB-01: 1 = count bulk-IN XferNotReady (host IN tokens with no transfer started), from the next endpoint setup");
+	(void)nami_kpi_sysctl_add_proc("usb", "txdiag", NAMI_SYSCTL_RW, "I",
+	    &ud_txdiag_req, UD_RANGE(0, 1), sysctl_ud_bounded_int,
+	    "USB-01: write 1 to print a SWEET USB: txdiag line");
+	(void)nami_kpi_sysctl_add_quad("usb", "autoreattaches", NAMI_SYSCTL_RD, (int64_t *)&ud_autoreattaches, "");
+	(void)nami_kpi_sysctl_add_quad("usb", "tx_nrdy", NAMI_SYSCTL_RD, (int64_t *)&ud_tx_nrdy, "");
+	(void)nami_kpi_sysctl_add_proc("usb", "rxring", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_usb_rxring,
+	    "SYS-10: 1 = 16-slot RX TRB ring, 0 = legacy 1-TRB RX");
+	(void)nami_kpi_sysctl_add_proc("usb", "ss", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_usb_ss,
+	    "SYS-09: 1 = USB 3.x SuperSpeed (with HS fallback), 0 = force HS");
+	(void)nami_kpi_sysctl_add_proc("usb", "reattach", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_usb_reattach,
+	    "SYS-08: write 1=soft-reattach, 2=+hsphy re-init, 3=+BCR reset; read returns count");
+	(void)nami_kpi_sysctl_add_proc("usb", "state", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_sweet_usb_state,
+	    "SYS-08: DWC3 link/controller state and disconnect diagnostics");
+	(void)nami_kpi_sysctl_add_proc("usb", "netlog", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_netlog,
+	    "redfin 1313: klog as UDP to 192.168.7.1:6666 from the kernel: 1 every line (default), 2 only SWEET STALL lines, 0 off");
+	(void)nami_kpi_sysctl_add_proc("usb", "netlog_stats", NAMI_SYSCTL_RD, "A",
+	    NULL, 0, sysctl_sweet_netlog_stats,
+	    "redfin 1313: netlog counters");
+	(void)nami_kpi_sysctl_add_proc("usb", "reboot_sync_ms", NAMI_SYSCTL_RW, "I",
+	    &sweet_reboot_sync_ms, UD_RANGE(0, 30000), sysctl_ud_bounded_int,
+	    "SYS-12: timeout (ms) for SWEET CMD sync/reboot before forcing PSCI reset (default 5000, 0 = skip sync)");
+}
+
+static void
 sweet_usb_startup(void)
 {
+	ud_register_sysctls();
 	nami_log_register_netlog(&sweet_usb_netlog_ops);
 	sweet_usb_probe();
 }

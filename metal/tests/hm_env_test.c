@@ -185,6 +185,7 @@ main(void)
 	CHECK_ENV("HM_SPEC_ASYNC", "1");
 	CHECK_ENV("HM_RT_CACHE", "99");     /* CLI override preserved */
 	CHECK_ENV("HM_XR10", "0");          /* still forced off without HM_XR10_ALLOW=1 */
+	CHECK_ENV("CA_DISABLE_DISPLAY_EDR_SCALING", "1"); /* DSP-23 backboardd auto-default */
 	CHECK_ENV("HAKIOS_METAL_CACHE", cache_dir);
 	CHECK_ENV("HAKIOS_METAL_CACHE_SEED", seed_dir);
 	CHECK(st.skipped_locked == 1);
@@ -257,12 +258,26 @@ main(void)
 	/* Env-file HM_LOW_MEM=0 overrides auto-default for a daemon */
 	write_file(root, "env",
 		"routined:HM_LOW_MEM=0\n"
-		"routined:HM_RT_CACHE=16\n");
+		"routined:HM_RT_CACHE=16\n"
+		"backboardd:CA_DISABLE_DISPLAY_EDR_SCALING=0\n");
 	clear_hm_env();
 	hm_env_prepare_process(root, "routined", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
 	CHECK(!hm_env_low_mem_active());
 	CHECK_ENV("HM_LOW_MEM", "0");
 	CHECK_ENV("HM_RT_CACHE", "16");
+	CHECK_ENV("CA_DISABLE_DISPLAY_EDR_SCALING", NULL);
+
+	/* Env-file CA_DISABLE_DISPLAY_EDR_SCALING=0 overrides backboardd auto-default */
+	clear_hm_env();
+	hm_env_prepare_process(root, "backboardd", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK_ENV("CA_DISABLE_DISPLAY_EDR_SCALING", "0");
+
+	/* CLI CA_DISABLE_DISPLAY_EDR_SCALING=0 overrides env-file =1 */
+	write_file(root, "env", "backboardd:CA_DISABLE_DISPLAY_EDR_SCALING=1\n");
+	clear_hm_env();
+	setenv("CA_DISABLE_DISPLAY_EDR_SCALING", "0", 1);
+	hm_env_prepare_process(root, "backboardd", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK_ENV("CA_DISABLE_DISPLAY_EDR_SCALING", "0");
 
 	/* 5. Parse the real hm-env.default shipped in the repo with 0 rejections across target processes */
 	if (access("hm-env.default", R_OK) == 0) {
@@ -289,6 +304,7 @@ main(void)
 		CHECK_ENV("HM_CLEAR_DCE", "2");
 		CHECK_ENV("HM_CULL", "3");
 		CHECK_ENV("CA_DISABLE_THROTTLE", "1");
+		CHECK_ENV("CA_DISABLE_DISPLAY_EDR_SCALING", "1");
 		CHECK(ca_bits == 7);
 
 		clear_hm_env();

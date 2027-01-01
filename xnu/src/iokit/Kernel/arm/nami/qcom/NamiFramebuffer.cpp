@@ -372,8 +372,29 @@ sweet_swaptrace(char ev, uint32_t arg)
 	}
 }
 
-/* INTF1 (DSI0) and its tear check, offsets from the MDP (as shim/sde.c): the TE frame counter is INT_COUNT >> 16 */
-#define SWEET_INTF1             0x6b800u
+/*
+ * INTF1 (DSI0) and its tear check, MDSS-relative offsets (from NAMI_PA_MDSS):
+ *   DPU 5.x/6.x (SM7250/SM7150/SM8150/SM8250): INTF1 = 0x1000 + 0x6a800 = 0x6b800
+ *   DPU >= 7.0  (SM8350/SM8450+):              INTF1 = 0x1000 + 0x35000 = 0x36000
+ * Parameterized via nami_mdss_intf_mdss_off() from the active display.mdss profile (SYS-77).
+ */
+static const struct nami_mdss_profile *sweet_mdss_profile(void);
+static inline uint32_t
+sweet_mdp_intf_off(uint32_t intf_idx)
+{
+	return nami_mdss_intf_mdss_off(sweet_mdss_profile(), intf_idx);
+}
+static inline uint32_t
+sweet_mdp_intf_tear_intr_off(uint32_t intf_idx)
+{
+	return nami_mdss_intf_tear_intr_mdss_off(sweet_mdss_profile(), intf_idx);
+}
+static inline uint32_t
+sweet_mdp_dsc_off(uint32_t dsc_idx)
+{
+	return nami_mdss_dsc_mdss_off(sweet_mdss_profile(), dsc_idx);
+}
+#define SWEET_INTF1             (sweet_mdp_intf_off(1u))
 #define INTF_FRAME_COUNT        0x0ac
 #define INTF_TEAR_EN            0x284
 #define INTF_TEAR_SYNC_VSYNC    0x288   /* bits 18:0 vsync_count (19.2 MHz clocks a line), 19 counter on, 20 TE in */
@@ -2257,18 +2278,26 @@ static const struct nami_mdss_profile *
 sweet_mdss_profile(void)
 {
 	if (!__atomic_load_n(&sweet_mdss_prof_probed, __ATOMIC_ACQUIRE)) {
+		static struct nami_mdss_profile adopted;
 		struct nami_profile_info pinfo;
+		memset(&pinfo, 0, sizeof(pinfo));
 		const struct nami_mdss_profile *p = nami_mdss_profile_active(&pinfo);
+		if (p != NULL && pinfo.data_size < sizeof(struct nami_mdss_profile)) {
+			memset(&adopted, 0, sizeof(adopted));
+			memcpy(&adopted, p, pinfo.data_size);
+			p = &adopted;
+		}
 		__atomic_store_n(&sweet_mdss_prof, p, __ATOMIC_RELEASE);
 		__atomic_store_n(&sweet_mdss_prof_probed, true, __ATOMIC_RELEASE);
 		if (p != NULL) {
 			IOLog("SWEET FB: display profile '%s' (soc '%s', DPU %u.%u, UBWC dec %u/enc %u hbb %u, "
-			    "scaler %s, sid %#x/%#x, owner %s%s)\n",
+			    "scaler %s, sid %#x/%#x, intf1 mdss+%#x, owner %s%s)\n",
 			    p->name, p->soc, p->dpu_major, p->dpu_minor,
 			    p->ubwc_dec_version, p->ubwc_enc_version, p->ubwc_hbb,
 			    p->scaler_kind == NAMI_MDSS_SCALER_QSEED3LITE ? "qseed3lite" :
 			    p->scaler_kind == NAMI_MDSS_SCALER_QSEED3 ? "qseed3" : "none",
-			    p->mdp_smmu_sid, p->mdp_smmu_mask, pinfo.owner,
+			    p->mdp_smmu_sid, p->mdp_smmu_mask,
+			    nami_mdss_intf_mdss_off(p, 1u), pinfo.owner,
 			    p->silicon_verified ? "" : ", unverified");
 		}
 	}
@@ -2349,6 +2378,18 @@ AppleCLCD::start(IOService *provider)
 	/* SYS-26 / SYS-60: Qualcomm MDSS present and matched by a registered "display.mdss" profile. */
 	const struct nami_mdss_profile *mdssProf = sweet_mdss_profile();
 	fHasQcomDpu = mdssProf != NULL && sweet_fb_board_pa(NAMI_PA_MDSS) != 0;
+	if (fHasQcomDpu) {
+		uint32_t hwVer = sweet_mdp_rd(0u);
+		uint8_t hwMaj = 0u, hwMin = 0u;
+		bool hwOk = nami_mdss_detect_dpu_version(hwVer, &hwMaj, &hwMin);
+		bool verMatch = hwOk && hwMaj == mdssProf->dpu_major && hwMin == mdssProf->dpu_minor;
+		IOLog("SWEET FB: MDSS_HW_VERSION %#010x (detected DPU %u.%u vs profile %u.%u%s; "
+		    "INTF1 mdss+%#x [mdp+%#x], tear_intr mdss+%#x, dpu7+=%d)\n",
+		    hwVer, hwMaj, hwMin, mdssProf->dpu_major, mdssProf->dpu_minor,
+		    !hwOk ? " INVALID" : (verMatch ? " match" : " MISMATCH"),
+		    sweet_mdp_intf_off(1u), nami_mdss_intf_off(mdssProf, 1u),
+		    sweet_mdp_intf_tear_intr_off(1u), nami_mdss_is_dpu7_plus(mdssProf) ? 1 : 0);
+	}
 	int native = 0;
 	uint32_t fbx0 = 0, canvas_pt = 0;
 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -4305,9 +4346,14 @@ sweet_fb_vsync_lock(int on)
  * off (r27-138: +1897 IRQs over a sleep), so the first IRQ tick that finds the timer owning masks the GIC line, and the
  * first timer tick with the panel on again unmasks it.
  */
-#define MDP_INTF1_TEAR_INTR_EN          0x6e800u
-#define MDP_INTF1_TEAR_INTR_STATUS      0x6e804u
-#define MDP_INTF1_TEAR_INTR_CLEAR       0x6e808u
+/*
+ * SYS-77: INTF1 tear-check interrupt triad (MDSS-relative):
+ *   DPU 5.x/6.x (dpu_intr_set_legacy): MDSS + 0x6e800 (EN/+0, STATUS/+4, CLEAR/+8)
+ *   DPU >= 7.0  (dpu_intr_set_7xxx):   MDSS + 0x36800 (INTF1 + 0x800)
+ */
+#define MDP_INTF1_TEAR_INTR_EN          (sweet_mdp_intf_tear_intr_off(1u) + 0x0u)
+#define MDP_INTF1_TEAR_INTR_STATUS      (sweet_mdp_intf_tear_intr_off(1u) + 0x4u)
+#define MDP_INTF1_TEAR_INTR_CLEAR       (sweet_mdp_intf_tear_intr_off(1u) + 0x8u)
 #define MDP_TEAR_INTR_RD_PTR            (1u << 2)
 #define MDSS_HW_INTR_STATUS             0x10u
 static uint32_t sweet_mdss_intid;
@@ -4919,7 +4965,7 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 #define PP_DITHER_EN            0x00u
 #define PP_DITHER_BITDEPTH      0x04u
 #define PP_DITHER_MATRIX0       0x08u
-#define MDP_DSC(n)              (0x81000u + 0x400u * (n))
+#define MDP_DSC(n)              (sweet_mdp_dsc_off((uint32_t)(n)))
 #define MDP_CTL_FLUSH           0x018u
 #define MDP_FLUSH_VIG0          0x1u
 #define MDP_FLUSH_VIG1          0x2u

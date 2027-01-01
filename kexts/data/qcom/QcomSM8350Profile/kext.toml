@@ -1,0 +1,23 @@
+# QcomSM8350Profile — Standalone pure-data hardware profile kext for Qualcomm SM8350 (SYS-77).
+#
+# Experimental / unverified on silicon. Registers SM8350 DPU 7.0 (display.mdss),
+# Adreno 660 (gpu.a6xx), and PMK8350+PM8350+PM8350B+PM8350C (pmic.qcom) data
+# profiles into core/nami_profile with zero QcomSoC dependency.
+
+[kext]
+name = "QcomSM8350Profile"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "data/qcom"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = ["nami_profile_desc"]
+description = "Qualcomm SM8350 (lahaina) DPU 7.0, Adreno 660 & PMK8350/PM8350/PM8350B/PM8350C data profile"
+feature = "settings for this chip's display, graphics and charging"
+sources = [
+  "src/nami_qcom_sm8350_profile.c",
+]

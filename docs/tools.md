@@ -220,7 +220,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/agent/localbuild/setup.sh`](../tools/agent/localbuild/setup.sh) | Toolchain for local builds, as the user (the apt packages come from the phone agent's build-apt). |
 | [`tools/agent/localbuild/build.sh`](../tools/agent/localbuild/build.sh) | Local builds on Linux. build.sh TARGET [REF]       TARGET shim / userland / xnu / xnu-tree / metal / hmetal / hmesa / metal-mesa / hmetal-mesa / ios27-userland;  REF branch or commit |
 | [`tools/agent/localbuild/lb.sh`](../tools/agent/localbuild/lb.sh) | Local builds of the redfin port in WSL (Linux), without a Mac or GitHub's macOS runners. |
-| [`tools/agent/localbuild/xnu.sh`](../tools/agent/localbuild/xnu.sh) | The SWEET kernel (xnu-12377.121.6 in REPO/xnu/src, DEVELOPMENT ARM64 SWEET) on Linux. |
+| [`tools/agent/localbuild/xnu.sh`](../tools/agent/localbuild/xnu.sh) | The NamiOS kernel (xnu-12377.121.6 in REPO/xnu/src, RELEASE/DEVELOPMENT ARM64 NAMI) on Linux. |
 | [`tools/agent/localbuild/env.sh`](../tools/agent/localbuild/env.sh) | Sourced by setup.sh and build.sh: where everything lives on the build host. |
 | [`tools/agent/localbuild/tc.py`](../tools/agent/localbuild/tc.py) | Run one step of UniXNU's scripts/linux/setup-toolchain.py as the user, into our prefix (no root, no /usr/bin shims). |
 | [`tools/agent/localbuild/diag.sh`](../tools/agent/localbuild/diag.sh) | Scratch commands that the agent action build-diag runs in the build environment; edit it for the question at hand. |

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -48,10 +49,27 @@ def _build_info(build_dir: Path) -> dict[str, str]:
     return dict(line.split(" ", 1) for line in f.read_text(encoding="utf-8").splitlines() if " " in line)
 
 
-def current_build(repo_root: Path, pf27_dir: Path, target: str, wanted: str, suffix: str = "") -> Path:
+def _kernel_gz_candidates() -> tuple[str, ...]:
+    cfg = (os.environ.get("XNU_KERNEL_CONFIG") or os.environ.get("KERNEL_CONFIG") or "").strip().lower()
+    if cfg:
+        return (f"kernel.{cfg}.nami.gz",)
+    return ("kernel.release.nami.gz", "kernel.development.nami.gz")
+
+
+def _find_wanted(build_dir: Path, wanted: str | tuple[str, ...]) -> Path | None:
+    names = (wanted,) if isinstance(wanted, str) else tuple(wanted)
+    hits = [build_dir / n for n in names if (build_dir / n).exists()]
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return hits[0]
+    return max(hits, key=lambda p: p.stat().st_mtime)
+
+
+def current_build(repo_root: Path, pf27_dir: Path, target: str, wanted: str | tuple[str, ...], suffix: str = "") -> Path:
     """The newest good build of `target` that holds `wanted` and was made from HEAD's sources; refuses when there is none."""
     newest = ""
-    dirs = [d for d in (pf27_dir / "builds" / target).glob(f"*{suffix}") if (d / wanted).exists()]
+    dirs = [d for d in (pf27_dir / "builds" / target).glob(f"*{suffix}") if _find_wanted(d, wanted) is not None]
     for d in sorted(dirs, key=lambda p: (p / "BUILD.txt").stat().st_mtime if (p / "BUILD.txt").is_file() else 0, reverse=True):
         info = _build_info(d)
         if info.get("result") != "ok" or not info.get("source"):
@@ -92,7 +110,10 @@ def stage_current_builds(
     """
     if _git(repo_root, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         raise InstallerError("Uncommitted changes: a release is packed from a commit")
-    kern = current_build(repo_root, pf27_dir, "xnu", "kernel.development.nami.gz")
+    kern_cands = _kernel_gz_candidates()
+    kern = current_build(repo_root, pf27_dir, "xnu", kern_cands)
+    kern_gz = _find_wanted(kern, kern_cands)
+    assert kern_gz is not None
     shim = current_build(repo_root, pf27_dir, "shim", "shim-Image.lz4")
     metal = current_build(repo_root, pf27_dir, "metal-mesa", f"bench/{metal_bundle}/{Path(metal_bundle).stem}")
     user = current_build(repo_root, pf27_dir, "ios27-userland", "var/local/bin/namictl")
@@ -112,8 +133,8 @@ def stage_current_builds(
         if src.is_file():
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, out / rel)
-    raw = work / "kernel.development.nami"
-    with gzip.open(kern / "kernel.development.nami.gz", "rb") as fin, open(raw, "wb") as fout:
+    raw = work / kern_gz.stem
+    with gzip.open(kern_gz, "rb") as fin, open(raw, "wb") as fout:
         shutil.copyfileobj(fin, fout)
     if generic_kernel is not None:
         with (gzip.open if generic_kernel.suffix == ".gz" else open)(generic_kernel, "rb") as f:

@@ -5,7 +5,7 @@
 #   xnu/patches series. It shares xnu's build tree, so it also takes xnu's lock.
 # Source: REF of DenialOfGravity/ios-flame-redfin, fetched fresh each run into $WORK/TARGET/repo (the build trees
 # beside it are kept, so rebuilds are incremental). Result: $P/builds/TARGET/<REF>-<sha>/ (+ BUILD.txt, build.log).
-# Env: XNU_CLEAN=1 (xnu: ignore the incremental tree), XNU_KEEP_GOING=0 (stop at the first error), JOBS=N.
+# Env: XNU_KERNEL_CONFIG=RELEASE|DEVELOPMENT (xnu: default RELEASE), XNU_CLEAN=1 (xnu: ignore the incremental tree), XNU_KEEP_GOING=0 (stop at the first error), JOBS=N.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
@@ -112,6 +112,9 @@ say "$T at $REF = $SHA -> ${OUT#$P/}"
 stamp() {
 	{ echo "source $SHA"; echo "ref $REF"; echo "target $T"; echo "built $(date -Is) on $(hostname) in $(( $(date +%s) - START )) s"
 	  echo "host $(grep PRETTY /etc/os-release | cut -d= -f2) $(uname -r)"
+	  if [ "$T" = xnu ] || [ "$T" = xnu-tree ]; then
+	    echo "kernel_config $(printf '%s' "${XNU_KERNEL_CONFIG:-${KERNEL_CONFIG:-RELEASE}}" | tr 'a-z' 'A-Z')"
+	  fi
 	  [ -f "$OUT/PRIVATE-OVERLAY.txt" ] && echo "private overlay $(cat "$OUT/PRIVATE-OVERLAY.txt")"
 	  echo "result $1"; } > "$OUT/BUILD.txt"
 	cat "$OUT/BUILD.txt"

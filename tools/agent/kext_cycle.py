@@ -138,13 +138,13 @@ def check_host_disk_space(path: str = '/mnt/c', warn_gb: float = 30.0, min_gb: f
 
 
 def find_kernel_in_dir(kdir: str) -> str | None:
-    for cand in ('kernel.development.nami', 'kernel.release.nami'):
+    for cand in ('kernel.release.nami', 'kernel.development.nami'):
         p = os.path.join(kdir, cand)
         if os.path.isfile(p):
             return p
     # build.sh stores kernel.*.nami.gz; decompress alongside once so --kernel / LC_UUID work directly
     import gzip
-    for cand in ('kernel.development.nami', 'kernel.release.nami'):
+    for cand in ('kernel.release.nami', 'kernel.development.nami'):
         gz = os.path.join(kdir, cand + '.gz')
         if os.path.isfile(gz):
             p = os.path.join(kdir, cand)
@@ -162,7 +162,7 @@ def find_kernel_in_dir(kdir: str) -> str | None:
 
 def _peek_kernel_candidate(kdir: str) -> tuple[float, str] | None:
     """Return `(mtime, path)` of kernel binary or .gz inside `kdir` without decompressing."""
-    for cand in ('kernel.development.nami', 'kernel.release.nami'):
+    for cand in ('kernel.release.nami', 'kernel.development.nami'):
         p = os.path.join(kdir, cand)
         if os.path.isfile(p):
             return os.path.getmtime(p), p

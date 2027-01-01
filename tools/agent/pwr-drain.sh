@@ -219,7 +219,7 @@ cmd_analyze() {
 	kdir=$(resolve_kdir "$kdir")
 	local syms="" kgz=""
 	if [ -n "$kdir" ]; then
-		for _kn in kernel.development.nami.gz kernel.release.nami.gz kernel.development.sweet.gz kernel.release.sweet.gz; do
+		for _kn in kernel.release.nami.gz kernel.development.nami.gz kernel.release.sweet.gz kernel.development.sweet.gz; do
 			[ -f "$kdir/$_kn" ] && { kgz="$kdir/$_kn"; break; }
 		done
 	fi

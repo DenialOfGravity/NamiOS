@@ -8,7 +8,7 @@ sweet-poke script), the payload cmdline (or CMDLINE_FILE's first line), and the 
 name, algorithm, salt: the same kernel gives the same image, byte for byte).
 MKIMAGE_SHIM=FILE (a build.sh shim shim-Image.lz4, checked against the SHA256SUMS next to it) replaces the shim; an image
 made so passes its shim on when it is a BASE.
-New: KERNEL_DIR/kernel.development.sweet(.gz) through the repo's tools/mkpayload.py (chained fixups resolved, segment
+New: KERNEL_DIR/kernel.{release,development}.nami(.gz) through the repo's tools/mkpayload.py (chained fixups resolved, segment
 table), then mkbootimg (AOSP, LineageOS android_system_tools_mkbootimg) and avbtool add_hash_footer (android_external_avb).
 mkpayload reads the ramlog symbol VAs directly from the kernel's Mach-O LC_SYMTAB (pure Python, no host `nm` needed),
 arming the shim's early-boot RAM log rescue (shim/ramlog.c) deterministically on Linux and macOS.
@@ -762,7 +762,7 @@ def main():
         die(f'{kdir}: build.log lacks "ISA check ok"')
     kname = None
     kraw = kgz = ''
-    for cand in ('kernel.development.nami', 'kernel.release.nami', 'kernel.development.sweet', 'kernel.release.sweet'):
+    for cand in ('kernel.release.nami', 'kernel.development.nami', 'kernel.release.sweet', 'kernel.development.sweet'):
         if os.path.exists(os.path.join(kdir, cand)) or os.path.exists(os.path.join(kdir, cand + '.gz')):
             kname = cand
             kraw = os.path.join(kdir, cand)

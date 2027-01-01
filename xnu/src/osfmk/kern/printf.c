@@ -235,7 +235,7 @@ printnum(
 
 boolean_t       _doprnt_truncates = FALSE;
 
-#if (DEVELOPMENT || DEBUG)
+#if (DEVELOPMENT || DEBUG || defined(ARM64_BOARD_CONFIG_NAMI))
 boolean_t       doprnt_hide_pointers = FALSE;
 #else
 boolean_t       doprnt_hide_pointers = TRUE;

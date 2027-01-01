@@ -6,7 +6,7 @@
 #   --file reads a saved `sctl nami.power.wake_top` output instead of the phone (no pa call).
 #   --irq also prints nami.power.irq_top (INTID counts).
 # Addresses: raw (slid) kernel VAs; the header's "slide" (vm_kernel_slide) is subtracted, then looked up with llvm-nm in
-# BUILD_DIR/kernel.development.nami.gz plus prelinked drop-in .kext symbols merged via tools/agent/kext_syms.py from
+# BUILD_DIR/kernel.{release,development}.nami.gz plus prelinked drop-in .kext symbols merged via tools/agent/kext_syms.py from
 # IMG_DIR/mkpayload.log (default: the active booted image from phonelog.py / agent/last-boot.txt + its README.txt).
 # Events are data addresses (a driver's wait channel), cont/bt are code. Unresolved heap addresses stay raw.
 set -uo pipefail
@@ -38,7 +38,7 @@ if [ -z "$KDIR" ] && [ -n "$IMGDIR" ]; then
 	[ -n "$KDIR" ] && KDIR=$PF/$KDIR
 fi
 KGZ=""
-for _kn in kernel.development.nami.gz kernel.release.nami.gz kernel.development.sweet.gz kernel.release.sweet.gz; do
+for _kn in kernel.release.nami.gz kernel.development.nami.gz kernel.release.sweet.gz kernel.development.sweet.gz; do
 	[ -f "$KDIR/$_kn" ] && { KGZ="$KDIR/$_kn"; break; }
 done
 [ -n "$KGZ" ] || { echo "no kernel.{development,release}.{nami,sweet}.gz in '$KDIR' (use --kernel builds/xnu/DIR)"; exit 1; }

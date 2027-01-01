@@ -201,9 +201,9 @@ extern boolean_t vm_darkwake_mode;
 static TUNABLE(bool, bootarg_execfailurereports, "execfailurecrashes", false);
 
 #if XNU_TARGET_OS_OSX
-#if DEBUG || DEVELOPMENT
+#if DEBUG || DEVELOPMENT || defined(ARM64_BOARD_CONFIG_NAMI)
 static TUNABLE(bool, unentitled_ios_sim_launch, "unentitled_ios_sim_launch", false);
-#endif /* DEBUG || DEVELOPMENT */
+#endif /* DEBUG || DEVELOPMENT || defined(ARM64_BOARD_CONFIG_NAMI) */
 #endif /* XNU_TARGET_OS_OSX */
 
 #if DEVELOPMENT || DEBUG
@@ -8675,7 +8675,7 @@ process_signature(proc_t p, struct image_params *imgp)
 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 		if (psa == NULL || psa->psa_platform == 0) {
 			boolean_t no_sandbox_entitled = FALSE;
-#if DEBUG || DEVELOPMENT
+#if DEBUG || DEVELOPMENT || defined(ARM64_BOARD_CONFIG_NAMI)
 			/*
 			 * Allow iOS binaries to spawn on internal systems
 			 * if no-sandbox entitlement is present of unentitled_ios_sim_launch
@@ -8687,7 +8687,7 @@ process_signature(proc_t p, struct image_params *imgp)
 				no_sandbox_entitled = IOVnodeHasEntitlement(imgp->ip_vp,
 				    (int64_t)imgp->ip_arch_offset, "com.apple.private.security.no-sandbox");
 			}
-#endif /* DEBUG || DEVELOPMENT */
+#endif /* DEBUG || DEVELOPMENT || defined(ARM64_BOARD_CONFIG_NAMI) */
 			if (!no_sandbox_entitled) {
 				signature_failure_reason = os_reason_create(OS_REASON_EXEC,
 				    EXEC_EXIT_REASON_WRONG_PLATFORM);

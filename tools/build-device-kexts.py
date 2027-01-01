@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -26,16 +27,34 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
+DEFAULT_NODRIVERS_DIR = Path.home() / "redfin27-build" / "work" / "xnu-nodrivers"
+
+
+def find_nodrivers_kernel(xnu_build_dir: Path | None = None) -> Path | None:
+    """Locate the built Mach-O kernel (`kernel.release.nami` or `kernel.development.nami`)."""
+    bdir = xnu_build_dir or DEFAULT_NODRIVERS_DIR
+    kdir = bdir / "dst" / "System" / "Library" / "Kernels"
+    if not kdir.is_dir():
+        return None
+    cfg = (os.environ.get("XNU_KERNEL_CONFIG") or os.environ.get("KERNEL_CONFIG") or "").strip().lower()
+    if cfg:
+        cand = kdir / f"kernel.{cfg}.nami"
+        if cand.is_file():
+            return cand
+    found: list[tuple[float, Path]] = []
+    for name in ("kernel.release.nami", "kernel.development.nami", "kernel.debug.nami"):
+        p = kdir / name
+        if p.is_file():
+            found.append((p.stat().st_mtime, p))
+    if not found:
+        return None
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found[0][1]
+
+
 DEFAULT_NODRIVERS_KERNEL = (
-    Path.home()
-    / "redfin27-build"
-    / "work"
-    / "xnu-nodrivers"
-    / "dst"
-    / "System"
-    / "Library"
-    / "Kernels"
-    / "kernel.development.nami"
+    find_nodrivers_kernel(DEFAULT_NODRIVERS_DIR)
+    or (DEFAULT_NODRIVERS_DIR / "dst" / "System" / "Library" / "Kernels" / "kernel.release.nami")
 )
 
 
@@ -786,15 +805,17 @@ def build_device_kexts(
         else {}
     )
     kpath = kernel_path
-    if kpath is None and DEFAULT_NODRIVERS_KERNEL.is_file():
-        kpath = DEFAULT_NODRIVERS_KERNEL
+    if kpath is None:
+        kpath = find_nodrivers_kernel(xnu_build_dir)
+        if kpath is None and DEFAULT_NODRIVERS_KERNEL.is_file():
+            kpath = DEFAULT_NODRIVERS_KERNEL
     kernel_uuid: str | None = None
     kernel_abi_table: dict[int, bytes] | None = None
     nah = _load_mod("nami_abi_hash", TOOLS_DIR / "nami_abi_hash.py") if (TOOLS_DIR / "nami_abi_hash.py").is_file() else None
     eff_kpath = kpath
     if (eff_kpath is None or not eff_kpath.is_file()) and xnu_build_dir is not None:
-        cand_k = xnu_build_dir / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
-        if cand_k.is_file():
+        cand_k = find_nodrivers_kernel(xnu_build_dir)
+        if cand_k is not None and cand_k.is_file():
             eff_kpath = cand_k
     if eff_kpath is not None and eff_kpath.is_file():
         kernel_uuid = nkl.extract_kernel_uuid(eff_kpath)
@@ -821,6 +842,7 @@ def build_device_kexts(
             sources,
             out_kext,
             xnu_build_dir=xnu_build_dir,
+            kernel_path=eff_kpath,
             kernel_uuid=kernel_uuid if kext_class == "build-bound" else None,
             kernel_abi_table=kernel_abi_table if kext_class == "build-bound" else None,
             build_id_kind=build_id_kind,

@@ -1,0 +1,22 @@
+# NamiPanelS6E3HC4 — Samsung S6E3HC4 6.7" 1440x3120 120 Hz LTPO OLED DSI panel
+# drop-in kext (Pixel 7 Pro / cheetah; SYS-78).
+
+[kext]
+name = "NamiPanelS6E3HC4"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "periph/panel"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_panel_ops",
+]
+description = "Samsung S6E3HC4 1440x3120 120 Hz LTPO OLED DSI panel driver"
+feature = "the screen and OLED brightness"
+sources = [
+  "src/nami_panel_s6e3hc4.c",
+]

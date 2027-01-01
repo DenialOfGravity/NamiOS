@@ -107,8 +107,22 @@ typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
  * even with trailing v4 bootconfig or alignment padding.
  */
 #define TRAILER_SLACK	65536	/* handles ABL rounding + Android v4 bootconfig trailer */
+#define EMBED_MAX_SIZE	(96UL << 20)	/* cloudripper-1.0 / Boot v4 96 MiB kernel load window */
+
+extern char _head[], _end[];
 
 static uintptr_t found_pa;
+static uintptr_t found_end;
+
+uint64_t loader_image_size(void)
+{
+	uint64_t min_sz = (uintptr_t)_end > (uintptr_t)_head
+		? (uint64_t)((uintptr_t)_end - (uintptr_t)_head) : 0;
+	uint64_t hdr_sz = *(const volatile uint64_t *)((uintptr_t)_head + 16);
+	if (hdr_sz < min_sz || hdr_sz > EMBED_MAX_SIZE)
+		return min_sz;
+	return hdr_sz;
+}
 
 static int is_payload_magic(const volatile char *m)
 {
@@ -142,21 +156,49 @@ static uintptr_t find_by_trailer(uint64_t rd_start, uint64_t rd_end)
 
 static uintptr_t find_payload(uintptr_t dtb)
 {
-	uint64_t rd_start, rd_end;
+	uint64_t rd_start = 0, rd_end = 0;
 
 	if (found_pa)
 		return found_pa;
-	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
-	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end) || rd_end <= rd_start + 16)
-		return 0;
-	found_pa = find_by_trailer(rd_start, rd_end);
-	int scanned = !found_pa;
-	for (uintptr_t a = rd_start; !found_pa && a + 8 <= rd_end; a++)
-		if (is_payload_magic((const volatile char *)a))
-			found_pa = a;
-	log_printf("loader: payload at %lx (initrd +%lx) by %s, at %lu ms\n", found_pa,
-		   found_pa ? found_pa - rd_start : 0, scanned ? "scan" : "trailer", ms_now());
-	return found_pa;
+	if (fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) &&
+	    fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end) && rd_end > rd_start + 16) {
+		found_pa = find_by_trailer(rd_start, rd_end);
+		int scanned = !found_pa;
+		for (uintptr_t a = rd_start; !found_pa && a + 8 <= rd_end; a++)
+			if (is_payload_magic((const volatile char *)a))
+				found_pa = a;
+		if (found_pa) {
+			found_end = (uintptr_t)rd_end;
+			log_printf("loader: payload at %lx (initrd +%lx) by %s, at %lu ms\n", found_pa,
+				   found_pa - rd_start, scanned ? "scan" : "trailer", ms_now());
+			return found_pa;
+		}
+	}
+
+	/*
+	 * Android Boot v4 fallback (e.g. Pixel 7 Pro / cloudripper-1.0): ABL ignores
+	 * boot.img's ramdisk during `fastboot boot` and mounts init_boot's stock ramdisk.
+	 * Check for a NAMIXNU/SWEETXNU payload embedded directly behind _end inside the
+	 * loaded ARM64 Image (whose header image_size covers the appended payload).
+	 */
+	uintptr_t shim_end = ((uintptr_t)_end + 15UL) & ~15UL;
+	uint64_t img_sz = loader_image_size();
+	uintptr_t img_end = (uintptr_t)_head + (uintptr_t)img_sz;
+	if (img_end > shim_end + 16) {
+		found_pa = find_by_trailer(shim_end, img_end);
+		int scanned = !found_pa;
+		if (!found_pa && shim_end + 8 <= img_end &&
+		    is_payload_magic((const volatile char *)shim_end))
+			found_pa = shim_end;
+		if (found_pa) {
+			found_end = img_end;
+			log_printf("loader: embedded payload at %lx (image +%lx) by %s, at %lu ms\n",
+				   found_pa, found_pa - (uintptr_t)_head,
+				   scanned ? "head" : "trailer", ms_now());
+			return found_pa;
+		}
+	}
+	return 0;
 }
 
 int loader_has_payload(uintptr_t dtb)
@@ -183,19 +225,15 @@ int loader_peek_memory(uintptr_t dtb, uint64_t *phys_base, uint64_t *mem_size)
 
 int loader_peek_adt(uintptr_t dtb, uintptr_t *adt_pa, uint32_t *adt_size)
 {
-	uint64_t rd_start = 0, rd_end = 0;
-	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
-	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
-		return 0;
 	uintptr_t pa = find_payload(dtb);
-	if (!pa || pa < rd_start || pa >= rd_end)
+	if (!pa || found_end <= pa)
 		return 0;
 	static uint64_t hdr[(sizeof(struct payload) + 15) / 16 * 2] __attribute__((aligned(16)));
 	copy_wide((uintptr_t)hdr, pa, sizeof(hdr));
 	const struct payload *p = (const struct payload *)hdr;
 	if (p->version != 1 || p->nsegs > MAX_SEGS || p->adt_size < 8 ||
-	    p->adt_size > (4ULL << 20) || p->adt_off > rd_end - pa ||
-	    p->adt_size > (rd_end - pa) - p->adt_off)
+	    p->adt_size > (4ULL << 20) || p->adt_off > found_end - pa ||
+	    p->adt_size > (found_end - pa) - p->adt_off)
 		return 0;
 	if (adt_pa)
 		*adt_pa = pa + (uintptr_t)p->adt_off;
@@ -223,17 +261,12 @@ static void shimlog_hand_over(uintptr_t at)
 
 const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 {
-	uint64_t rd_start, rd_end;
-
-	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
-	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
-		return "no initrd in /chosen";
-	log_printf("loader: initrd %lx-%lx\n", rd_start, rd_end);
-
 	uintptr_t pa = find_payload(dtb);
-	if (!pa)
+	if (!pa || found_end <= pa)
 		return "no SWEETXNU payload";
-	rd_start = pa;	/* segment offsets are relative to the payload header */
+	uint64_t rd_start = pa;		/* segment offsets are relative to the payload header */
+	uint64_t rd_end = found_end;
+	log_printf("loader: payload %lx-%lx\n", rd_start, rd_end);
 	static uint64_t hdr[(sizeof(struct payload) + MAX_SEGS * sizeof(struct payload_seg) + 15) / 16 * 2]
 		__attribute__((aligned(16)));
 	copy_wide((uintptr_t)hdr, pa, sizeof(hdr));

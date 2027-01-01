@@ -8,6 +8,9 @@ struct loader_fb {
 	int verbose;			/* XNU draws its console on the screen */
 };
 
+/* Total loaded ARM64 Image size (shim + optional embedded payload for Boot v4). */
+uint64_t loader_image_size(void);
+
 int loader_has_payload(uintptr_t dtb);
 
 /* Inspect the payload header's (phys_base, mem_size) without loading it. Returns 1 if valid. */

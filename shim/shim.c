@@ -15,6 +15,7 @@
 #include "adt.h"
 #include "bootscreen.h"
 #include "console.h"
+#include "decon.h"
 #include "fdt.h"
 #include "loader.h"
 #include "ramlog.h"
@@ -43,6 +44,9 @@
 #define PSCI_SYSTEM_RESET2_32	0x84000012UL
 #define PSCI_SYSTEM_RESET2	0xc4000012UL
 #define SMCCC_VERSION		0x80000000UL
+#define TENSOR_SMC_PMU_SEC_REG	0x82000504UL
+#define EXYNOS_PMU_REBOOT_OFF	0x810UL
+#define EXYNOS_REBOOT_FASTBOOT	0xfcUL
 
 #define ERROR_SHOW_MS		10000	/* below the watchdog's 30 s */
 
@@ -60,8 +64,13 @@ struct shim_hw {
 	int n_rsv;
 
 	uint64_t mdp_base;
+	uint64_t decon_base;
+	uint64_t dpp_base;
 	uint64_t ufs_base;
 	uint64_t wdt_base;
+	uint64_t exynos_wdt0;
+	uint64_t exynos_wdt1;
+	uint64_t exynos_pmu;
 	uint64_t imem_reason;
 	uint32_t imem_cookie;
 	uint64_t pshold_base;
@@ -219,6 +228,9 @@ static void fdt_discover_hw(uintptr_t dtb)
 
 	if (!fdt_find_compat_reg(dtb, "qcom,sde-kms", "mdp_phys", 0, &hw.mdp_base, 0))
 		fdt_find_compat_reg(dtb, "qcom,mdss_mdp", "mdp_phys", 0, &hw.mdp_base, 0);
+	fdt_find_compat_reg(dtb, "samsung,exynos-decon", (const char *)0, 0, &hw.decon_base, 0);
+	if (hw.decon_base)
+		fdt_find_compat_reg(dtb, "samsung,exynos-dpp", "dma", 0, &hw.dpp_base, 0);
 
 	hw.has_spmi = fdt_find_spmi(dtb, &hw.spmi);
 	hw.has_pon = fdt_find_pmic_pon(dtb, &hw.pon);
@@ -231,6 +243,10 @@ static void fdt_discover_hw(uintptr_t dtb)
 	if (!fdt_find_compat_reg(dtb, "qcom,msm-watchdog", "wdt-base", 0, &hw.wdt_base, 0) &&
 	    !fdt_find_compat_reg(dtb, "qcom,apss-wdt", (const char *)0, 0, &hw.wdt_base, 0))
 		fdt_find_compat_reg(dtb, "qcom,kpss-wdt", (const char *)0, 0, &hw.wdt_base, 0);
+	if (!fdt_find_compat_reg(dtb, "google,gs201-cl0-wdt", (const char *)0, 0, &hw.exynos_wdt0, 0))
+		fdt_find_compat_reg(dtb, "samsung,s3c2410-wdt", (const char *)0, 0, &hw.exynos_wdt0, 0);
+	fdt_find_compat_reg(dtb, "google,gs201-cl1-wdt", (const char *)0, 0, &hw.exynos_wdt1, 0);
+	fdt_find_compat_reg(dtb, "samsung,gs101-pmu", (const char *)0, 0, &hw.exynos_pmu, 0);
 
 	if (fdt_find_compat_reg(dtb, "qcom,msm-imem-restart_reason", (const char *)0, 0,
 				&hw.imem_reason, 0) && hw.imem_reason)
@@ -303,6 +319,12 @@ static void save_log(const char *why)
  */
 static void set_reboot_bootloader(void)
 {
+	if (hw.exynos_pmu) {
+		smc_call(TENSOR_SMC_PMU_SEC_REG, hw.exynos_pmu + EXYNOS_PMU_REBOOT_OFF,
+			 1, EXYNOS_REBOOT_FASTBOOT);
+		log_printf("reboot reason: exynos pmu %lx <- fastboot (0xfc)\n",
+			   hw.exynos_pmu + EXYNOS_PMU_REBOOT_OFF);
+	}
 	int do_pon = (spmi_ok && hw.has_pon && hw.pon.spare_reg != 0);
 	int do_imem = (hw.imem_reason != 0 && hw.imem_cookie != 0);
 	if (!do_pon && !do_imem)
@@ -377,8 +399,21 @@ static void __attribute__((noreturn)) reset(void)
 
 static void wdt_off(void)
 {
+	if (hw.exynos_wdt0) {
+		uintptr_t b0 = (uintptr_t)hw.exynos_wdt0;
+		uint32_t c0 = rd32(b0);
+		wr32(b0, c0 & ~(1U << 5));
+		log_printf("wdt: exynos0 %lx con %x -> %x\n", hw.exynos_wdt0, c0, rd32(b0));
+	}
+	if (hw.exynos_wdt1) {
+		uintptr_t b1 = (uintptr_t)hw.exynos_wdt1;
+		uint32_t c1 = rd32(b1);
+		wr32(b1, c1 & ~(1U << 5));
+		log_printf("wdt: exynos1 %lx con %x -> %x\n", hw.exynos_wdt1, c1, rd32(b1));
+	}
 	if (!hw.wdt_base) {
-		log_printf("wdt: absent in FDT, skipped\n");
+		if (!hw.exynos_wdt0 && !hw.exynos_wdt1)
+			log_printf("wdt: absent in FDT, skipped\n");
 		return;
 	}
 	uintptr_t b = (uintptr_t)hw.wdt_base;
@@ -593,6 +628,14 @@ static int setup_display(uintptr_t *out_fb, uint32_t *out_stride,
 		reg_size = hw.simple_fb.size;
 		src = "simple-fb";
 	}
+	if (!fb && hw.decon_base && !decon_probe((uintptr_t)hw.decon_base, (uintptr_t)hw.dpp_base) &&
+	    decon.fb_pa) {
+		fb = decon.fb_pa;
+		stride = decon.fb_stride;
+		w = decon.fb_w;
+		h = decon.fb_h;
+		src = "exynos-decon";
+	}
 
 	int ok = (fb != 0 && !con_init(fb, stride, w, h, reg_base, reg_size));
 	log_printf("display: %s (%s) fb=%lx %ux%u stride=%u at %lu ms\n",
@@ -616,9 +659,12 @@ static void save_before_jump(void)
 void shim_main(uintptr_t dtb)
 {
 	ticks_enter = ticks_now();
-	uint64_t pl011_pa = 0;
+	uint64_t pl011_pa = 0, exynos_uart_pa = 0;
 	if (fdt_find_compat_reg(dtb, "arm,pl011", (const char *)0, 0, &pl011_pa, 0) && pl011_pa)
 		log_set_pl011((uintptr_t)pl011_pa);
+	else if (fdt_find_compat_reg(dtb, "samsung,exynos-uart", (const char *)0, 0, &exynos_uart_pa, 0) &&
+		 exynos_uart_pa)
+		log_set_exynos_uart((uintptr_t)exynos_uart_pa);
 	psci_set_hvc(fdt_psci_is_hvc(dtb));
 	log_printf("NamiOS shim v3 (FDT), entered at %lu ms\n", ms_now());
 	log_cpu(dtb);
@@ -655,7 +701,7 @@ void shim_main(uintptr_t dtb)
 	int n_extra = 0;
 	if ((uintptr_t)_end > (uintptr_t)_head) {
 		extra_excl[n_extra].base = (uint64_t)(uintptr_t)_head;
-		extra_excl[n_extra].size = (uint64_t)((uintptr_t)_end - (uintptr_t)_head);
+		extra_excl[n_extra].size = loader_image_size();
 		n_extra++;
 	}
 	uint32_t dtb_sz = fdt_totalsize(dtb, 8U * 1024U * 1024U);
@@ -716,6 +762,7 @@ void shim_main(uintptr_t dtb)
 	if (con_ok)
 		bs_start();
 	sde_autorefresh(1);
+	decon_trigger();
 	save_log("before loading");
 
 	/* An XNU payload in the ramdisk means: boot it. */

@@ -66,7 +66,7 @@ def _find_kexts_dir() -> Path | None:
         candidates.append(Path(env))
     candidates.append(Path.home() / "redfin27-build" / "kexts-sys79c")
     for p in candidates:
-        if p.is_dir() and (p / "QcomCameraVenus.kext").is_file() and (p / "NamiAMFI.kext").is_file():
+        if p.is_dir() and (p / "QcomVenus.kext").is_file() and (p / "QcomCamera.kext").is_file() and (p / "NamiAMFI.kext").is_file():
             return p
     return None
 
@@ -74,7 +74,7 @@ def _find_kexts_dir() -> Path | None:
 class TestSys79abCppExtract(unittest.TestCase):
     def test_only_namiframebuffer_cpp_remains_in_all_31_kexts(self):
         registry = bdk.load_kext_registry(repo_root=REPO_ROOT)
-        self.assertEqual(len(registry), 36, f"expected 36 registry kexts, got {len(registry)}")
+        self.assertEqual(len(registry), 37, f"expected 37 registry kexts, got {len(registry)}")
 
         cpp_by_kext: dict[str, list[str]] = {}
         for name, kd in sorted(registry.items()):
@@ -85,9 +85,10 @@ class TestSys79abCppExtract(unittest.TestCase):
         self.assertEqual(
             cpp_by_kext,
             {},
-            f"All 36 registry kexts must be 100% pure C (0 .cpp files); got {cpp_by_kext}",
+            f"All 37 registry kexts must be 100% pure C (0 .cpp files); got {cpp_by_kext}",
         )
-        self.assertNotIn("QcomCameraVenus", cpp_by_kext)
+        self.assertNotIn("QcomVenus", cpp_by_kext)
+        self.assertNotIn("QcomCamera", cpp_by_kext)
         self.assertNotIn("NamiAMFI", cpp_by_kext)
         self.assertNotIn("QcomDisplayMDSS", cpp_by_kext)
 
@@ -98,10 +99,16 @@ class TestSys79abCppExtract(unittest.TestCase):
         self.assertEqual(amfi_toml["kext"]["sources"], ["xnu/src/bsd/kern/nami_amfi.c"])
 
         venus_toml = tomllib.loads(
-            (REPO_ROOT / "kexts/soc/qcom/QcomCameraVenus/kext.toml").read_text(encoding="utf-8")
+            (REPO_ROOT / "kexts/soc/qcom/QcomVenus/kext.toml").read_text(encoding="utf-8")
         )
-        self.assertEqual(venus_toml["kext"]["version"], "2.0.3")
+        self.assertEqual(venus_toml["kext"]["version"], "2.0.0")
         self.assertTrue(all(s.endswith(".c") for s in venus_toml["kext"]["sources"]))
+
+        cam_toml = tomllib.loads(
+            (REPO_ROOT / "kexts/soc/qcom/QcomCamera/kext.toml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(cam_toml["kext"]["version"], "2.0.0")
+        self.assertTrue(all(s.endswith(".c") for s in cam_toml["kext"]["sources"]))
 
         mdss_toml = tomllib.loads(
             (REPO_ROOT / "kexts/soc/qcom/QcomDisplayMDSS/kext.toml").read_text(encoding="utf-8")
@@ -425,9 +432,9 @@ extern "C" int cpp_header_smoke(void) {
             if name == "NamiAMFI":
                 self.assertEqual(mod_sz, 0, "NamiAMFI.kext must have mod_init == 0 B")
                 self.assertEqual(pub_sz, 0, "NamiAMFI.kext must have iokit_pub == 0 B")
-            if name == "QcomCameraVenus":
-                self.assertEqual(mod_sz, 0, "QcomCameraVenus.kext must have mod_init == 0 B")
-                self.assertEqual(pub_sz, 0, "QcomCameraVenus.kext must have iokit_pub == 0 B")
+            if name in ("QcomVenus", "QcomCamera"):
+                self.assertEqual(mod_sz, 0, f"{name}.kext must have mod_init == 0 B")
+                self.assertEqual(pub_sz, 0, f"{name}.kext must have iokit_pub == 0 B")
 
             if "_nami_kpi_thread_bind" in meta["undef_symbols"]:
                 thread_bind_importers.append(name)

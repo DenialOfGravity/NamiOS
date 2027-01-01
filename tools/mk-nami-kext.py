@@ -279,6 +279,7 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
         "nami_geni.h",
         "nami_bb.h",
         "nami_ssr.h",
+        "nami_qcom_alpha_pll.h",
     ]
     for h in sorted(qcom_src.glob("*_profile.h")):
         if h.name not in qcom_export_headers:
@@ -753,6 +754,9 @@ def compile_kext(
                 portable_pexpert_dir.mkdir(parents=True, exist_ok=True)
                 for h in sorted(qcom_src.glob("*_profile.h")):
                     shutil.copyfile(h, portable_pexpert_dir / h.name)
+                alpha_pll_h = qcom_src / "nami_qcom_alpha_pll.h"
+                if alpha_pll_h.is_file():
+                    shutil.copyfile(alpha_pll_h, portable_pexpert_dir / alpha_pll_h.name)
 
         inc_flags = include_flags_for_tree(
             REPO_ROOT,

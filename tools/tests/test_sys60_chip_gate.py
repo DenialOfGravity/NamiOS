@@ -46,6 +46,7 @@ HARNESS = r"""
 #include <stdbool.h>
 #include "nami_qcom_chip.h"
 #include "nami_mdss_profile.h"
+#include "nami_venus_profile.h"
 
 extern void nami_qcom_sm7250_profile_init(void);
 
@@ -91,6 +92,9 @@ static struct { int owner, win_cb, etag_next; struct { int slot; } np_saved; } s
 static bool sv_initialized;
 static int sv_kernel_on = 1;
 static const int sv_video_ops;
+static const struct nami_venus_profile *sv_prof;
+static bool sv_prof_probed;
+static const char *sv_prof_decline_reason;
 #define nami_video_register_ops(o, c) (registered++, 0)
 /* scaler (SYS-79b: pure-C backend in qcom/nami_mdss_m2scaler.c) */
 typedef void IOLock;
@@ -147,6 +151,8 @@ static bool mdss_has_flip(void *ctx);
 static int nami_fb_hw_register(const void *ops, void *ctx) { (void)ops; (void)ctx; fb_hw_registered = true; registered++; return 0; }
 static bool nami_fb_hw_has_flip(void) { return fb_hw_registered && mdss_has_flip(NULL); }
 #define nami_display_register(o) ((void)(o))
+static void sweet_fb_cmd(void) {}
+#define nami_poke_register_p_fallback(f) ((void)(f))
 static void nami_display_gpu_register(const struct nami_display_gpu_ops *o) { display_gpu = o; }
 static const struct nami_display_gpu_ops *nami_display_gpu(void) { return display_gpu; }
 #define A6_FB_BUF_OFF 0x1000u
@@ -186,6 +192,7 @@ int main(int argc, char **argv)
 COMPILED = [
     (QCOM / "nami_icp.c", "sweet_icp_init"),
     (QCOM / "nami_cam.c", "sweet_cam_init"),
+    (QCOM / "nami_venus.c", "sv_venus_profile"),
     (QCOM / "nami_venus.c", "sweet_venus_init"),
     (QCOM / "nami_mdss_m2scaler.c", "sweet_m2_profile"),
     (QCOM / "nami_mdss_m2scaler.c", "nami_mdss_m2scaler_init"),
@@ -317,7 +324,7 @@ class GateComesFirst(unittest.TestCase):
         self.check(QCOM / "nami_icp.c", "icp_bringup_locked")
         self.check(QCOM / "nami_cam.c", "cam_common_maps_locked")
         self.check(QCOM / "nami_ife.c", "nami_ife_clocks_up")
-        self.check(QCOM / "nami_venus.c", "sv_map_mmio")
+        self.check(QCOM / "nami_venus.c", "sv_map_mmio", "sv_venus_profile")
         self.check(IOKIT_NAMI / "NamiVenus.cpp", "nami_venus_publish", "nami_video_is_registered")
 
     def test_display(self):

@@ -1,0 +1,25 @@
+# QcomCamera — Qualcomm Spectra Camera ISP/ICP drop-in kext (SM7250-only, SYS-60 Option A).
+#
+# Keeps SM7250 camera sensor, IFE, and ICP logic isolated from QcomVenus so
+# non-SM7250 device packs (sunfish/SM7150, flame/SM8150) omit SM7250 camera code
+# until per-board sensor/PMIC/VCM wiring is ported (Option C).
+
+[kext]
+name = "QcomCamera"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "soc/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+provides = ["nami_camera_isp_ops", "nami_camera_ops"]
+description = "Qualcomm Spectra Camera ISP/ICP (SM7250)"
+feature = "camera"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_cam.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_ife.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_icp.c",
+]

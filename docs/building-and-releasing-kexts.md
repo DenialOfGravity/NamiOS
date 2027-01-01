@@ -236,7 +236,7 @@ Logic drivers look up their profile with `nami_profile_find(domain, key, expecte
 longest prefix wildcard beats `"*"`, higher priority wins) and log one clear line + refuse start cleanly if `NULL`. On a
 running phone, `sysctl nami.board.profiles` lists every registered `domain/key@vABI:owner`. Complete standalone example:
 [`tools/tests/sample_kext/nami_sample_profile_kext.c`](../tools/tests/sample_kext/nami_sample_profile_kext.c). Future
-`QcomCameraVenus` sensor/CSIPHY/VCM tables, DSI panel init sequences, and Exynos/Tensor/MediaTek GPU/PMIC tables follow the
+`QcomCamera` sensor/CSIPHY/VCM tables, DSI panel init sequences, and Exynos/Tensor/MediaTek GPU/PMIC tables follow the
 exact same pattern without changing `core/`.
 
 ### 3.2 Compile and check it

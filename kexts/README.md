@@ -27,7 +27,8 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `QcomAudioADSP` | Audio DSP, microphone, motion sensors, call audio | `QcomSoC` |
 | `QcomModemIPA` | Modem services: mobile data, SIM, calls, GNSS | `QcomSoC` |
 | `QcomWCN399x` | Wi-Fi and Bluetooth | `QcomSoC` |
-| `QcomCameraVenus` | Camera and hardware video | `QcomSoC` |
+| `QcomVenus` | Hardware video codec (profile-driven `"video.venus"`) | `QcomSoC` |
+| `QcomCamera` | Camera ISP/ICP (SM7250-only) | `QcomSoC` |
 | **`soc/exynos/`: Samsung Exynos / Google Tensor (GS201)** | | |
 | `ExynosSoC` | Tensor G2 / Exynos foundation: ACPM IPC & S2MPG12 regulators, PMU reboot, S3C WDT, UFSHCI, USI/S3C SPI, multi-bank pinctrl GPIO & physical keys (`!in_tree`, experimental) | – |
 | `ExynosDisplayDECON` | DECON0 / DPP0 / DSIM0 display controller & MIPI DSI host (`!in_tree`, experimental) | – |

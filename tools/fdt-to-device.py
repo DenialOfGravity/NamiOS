@@ -527,8 +527,13 @@ def _detect_kexts(root, identity: dict[str, Any], hints: dict[str, Any], *, is_q
         selected.append("QcomAudioADSP")
     if has_compat(r"^qcom,(?:ipa|mss)") or has_name(r"^qcom,mss@"):
         selected.append("QcomModemIPA")
-    if has_compat(r"^qcom,(?:msm-vidc|cam-cpas|vfe-lite)"):
-        selected.append("QcomCameraVenus")
+    if has_compat(r"^qcom,msm-vidc$"):
+        selected.append("QcomVenus")
+    if has_compat(r"^qcom,(?:cam-cpas|vfe-lite)"):
+        if (identity.get("soc") or "").lower() == "sm7250":
+            selected.append("QcomCamera")
+        else:
+            notes.append("QcomCamera is SM7250-only (SYS-60 Option A); omitted for non-SM7250 SoC")
 
     # Board peripheral IC kexts (only when exact compatible/panel is present)
     panel_name = (hints.get("display", {}).get("panel") or "").lower()

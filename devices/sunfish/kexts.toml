@@ -3,6 +3,7 @@
 # STATUS: experimental / unverified on hardware.
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 # Selects shared Qualcomm Snapdragon A6xx IP kexts plus confirmed shared peripherals, omitting:
+#   - QcomCamera: SM7250-only (SYS-60 Option A); omitted until SM7150/sunfish camera is ported.
 #   - NamiPanelS6E3HC2: sunfish uses a 60 Hz Samsung SOFEF01 OLED panel (uses bootloader splash /
 #     FDT simple-fb until a dedicated NamiPanelSOFEF01 kext is added).
 #   - NamiTouchSecTS: sunfish uses an STMicro FTM5 ("st,fts") touchscreen rather than Samsung SecTS.
@@ -36,7 +37,7 @@ kexts = [
   "QcomWCN399x",
   "QcomAudioADSP",
   "QcomModemIPA",
-  "QcomCameraVenus",
+  "QcomVenus",
 
   # Shared board peripheral IC kexts (5; panel, STMicro FTM5 touch & ST21NFC intentionally omitted)
   "NamiAmpCS35L41",
@@ -61,3 +62,8 @@ chip = "STMicro FTM5"
 category = "periph/nfc"
 feature = "NFC"
 chip = "ST21NFC"
+
+[[missing]]
+category = "soc/camera"
+feature = "camera"
+chip = "Qualcomm Spectra Titan 175 (SM7150)"

@@ -158,7 +158,7 @@ class TestSys52PortabilityGuards(unittest.TestCase):
         rx = re.compile(r"\b(" + "|".join(re.escape(s) for s in sorted(dep_ids)) + r")\b")
 
         _, redfin_kexts = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
-        self.assertEqual(len(redfin_kexts), 25)
+        self.assertEqual(len(redfin_kexts), 26)
 
         registry = bdk.load_kext_registry(REPO_ROOT)
         hits: list[str] = []

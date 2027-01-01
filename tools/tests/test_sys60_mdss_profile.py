@@ -501,9 +501,13 @@ class TestSys60MdssProfile(unittest.TestCase):
         self.assertNotIn("#define SWEET_MDP_SID", fb_txt)
         self.assertNotIn("#define SWEET_UBWC_HBB", fb_txt)
 
-        m2_txt = (IOQCOM / "NamiM2Scaler.cpp").read_text(encoding="utf-8")
+        m2_txt = (QCOM / "nami_mdss_m2scaler.c").read_text(encoding="utf-8")
         self.assertNotIn("nami_qcom_chip_is_sm7250", m2_txt)
         self.assertIn("sweet_m2_profile", m2_txt)
+
+        m2_shell = (SRC / "iokit" / "Kernel" / "arm" / "nami" / "NamiM2Scaler.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("nami_qcom_chip_is_sm7250", m2_shell)
+        self.assertIn("nami_m2scaler_blit", m2_shell)
 
 
 if __name__ == "__main__":

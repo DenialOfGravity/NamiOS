@@ -2,7 +2,7 @@
 
 [kext]
 name = "QcomCameraVenus"
-version = "2.0.2"
+version = "2.0.3"
 kpi_abi_version = 2
 class = "build-bound"
 category = "soc/qcom"
@@ -19,5 +19,4 @@ sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_ife.c",
   "xnu/src/bsd/dev/nami/qcom/nami_icp.c",
   "xnu/src/bsd/dev/nami/qcom/nami_venus.c",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiVenus.cpp",
 ]

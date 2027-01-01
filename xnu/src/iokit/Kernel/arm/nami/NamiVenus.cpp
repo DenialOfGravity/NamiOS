@@ -25,7 +25,6 @@ extern "C" {
 #include "nami_venus_abi.h"
 #include "nami_video.h"
 }
-#include "nami_qcom_chip.h"
 
 /* Thin base class preserved so legacy prebuilt VideoToolbox plug-ins matching "SweetVenus" still match NamiVenus. */
 class SweetVenus : public IOService {
@@ -414,10 +413,12 @@ NamiVenusUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 }
 
-extern "C" void
-sweet_venus_publish(void)
+static bool nami_venus_published = false;
+
+static void
+nami_venus_publish(void)
 {
-	if (!nami_qcom_chip_is_sm7250()) {      /* SYS-60: nami_venus.c logs it */
+	if (nami_venus_published || !nami_video_is_registered()) {
 		return;
 	}
 	IOService *res = IOService::getResourceService();
@@ -435,9 +436,11 @@ sweet_venus_publish(void)
 		s->release();
 		return;
 	}
-	IOLog("NAMI VENUS: NamiVenus IOService published\n");
+	nami_venus_published = true;
+	IOLog("NAMI VENUS: NamiVenus IOService published (backend '%s')\n",
+	    nami_video_driver_name());
 }
 
 #include "nami_startup.h"
-NAMI_IOKIT_PUBLISH_ENTRY("venus", sweet_venus_publish);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS + 1u, "venus_iokit", nami_venus_publish);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

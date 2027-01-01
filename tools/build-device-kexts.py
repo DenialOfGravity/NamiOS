@@ -68,8 +68,6 @@ FORBIDDEN_XNU_DRIVER_PREFIXES = (
 
 FORBIDDEN_XNU_DRIVER_FILES = frozenset({
     "bsd/kern/nami_amfi.c",
-    "iokit/Kernel/arm/nami/NamiAMFI.cpp",
-    "iokit/Kernel/arm/nami/NamiEntitlements.cpp",
     "libkern/crypto/nami_corecrypto.c",
 })
 

@@ -490,12 +490,17 @@ int main(void) {
                 bad.append(f"{meta['name']}: {', '.join(hits)}")
         self.assertEqual(bad, [], f"Redfin kexts still importing [deprecated] symbols:\n" + "\n".join(bad))
 
-        # Verify strict prelink against freshly built sys73 nodrivers kernel if present
-        kern = (
-            Path.home() / "redfin27-build" / "work" / "xnu-sys73-nodrivers"
-            / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
-        )
-        if kern.is_file():
+        # Verify strict prelink against freshly built nodrivers kernel if present
+        kern = None
+        for slot in ("xnu-sys73-nodrivers", "xnu-nodrivers"):
+            cand = (
+                Path.home() / "redfin27-build" / "work" / slot
+                / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
+            )
+            if cand.is_file():
+                kern = cand
+                break
+        if kern is not None:
             _, info = nkl.prelink_kexts(kern, kpaths, base_va=0xFFFFFE0008000000, strict=True)
             self.assertEqual(info["count"], len(kpaths))
 

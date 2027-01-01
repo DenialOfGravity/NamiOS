@@ -416,3 +416,7 @@ Evidence: SYS-59 on r27-sys58-3 (830/s) and r27-sys59-1 (635/s), 20 s samples
 ### L102 · 2026-12-29 02:18 · AGT-13/antigravity · r27-agt13-1 (C8D27264) · observed
 NamiOS kext-native single-build merge auditing verifies NAMI_NO_DRIVERS=1 base sources plus all compiled .kext Mach-Os (KPI allowlist, zero qcom->periph imports, prelink) without needing a second monolithic xnu-slot build; git merge updates checked-out file mtimes so staleness checks must verify file bytes against the manifest git_sha.
 Evidence: 33de1f1d (r27-agt13-1 verified; layer-audit.py --check --kexts on mixed base+kext merge)
+
+### L103 · 2027-01-02 00:56 · AGT-15/antigravity · r27-sys54-ncm-1 (ACD2BDBD) · observed
+tools/hooks/agent-check.py (invoked by tools/hooks/pre-commit on commits touching tools/agent/, tools/mcp/, or tools/hooks/) executes every tools/agent/test_*.py directly via 'python3 -I tools/agent/<file>', and host /usr/bin/python3 has no pytest installed; pytest-style tests under tools/agent/ must import tools/agent/_pytest_compat.py (ensure_pf_sandbox, pytest, run_module) or use stdlib unittest so isolated 'python3 -I' runs execute them cleanly instead of failing pre-commit with ModuleNotFoundError. Similarly, Bash [[ ... =~ ... ]] uses POSIX ERE and rejects PCRE (?:...) non-capturing groups with 'Invalid preceding regular expression'; use plain capturing groups (...) and index BASH_REMATCH[N] accordingly.
+Evidence: AGT-15 host run: python3 -I tools/hooks/agent-check.py . (26/26 passed) and python3 -I tools/agent/test_pa_actor_infer.py (6/6 passed)

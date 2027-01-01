@@ -1427,6 +1427,10 @@ a6xx::TexConst Texture::levelDescriptor(uint32_t level) const {
     const TextureLevel L = this->level(level);
     a6xx::TexConst d = texture2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+    if (desc_.samples > 1) {
+        d.dword[0] = (d.dword[0] & ~A6XX_TEX_CONST_0_SAMPLES__MASK) |
+                     A6XX_TEX_CONST_0_SAMPLES(desc_.samples == 4 ? MSAA_FOUR : MSAA_TWO);
+    }
     // (redfin hmv3) a compressed render target (HM_UBWC_RT) read by a framebuffer fetch in sysmem: its tiles and flag
     // buffer, as sampledDescriptor gives them -- this descriptor took it as linear rows, so a fetching draw read the
     // compressed bytes as pixels (the likely cause of hmt4's whitish-green dock and search-pill material under
@@ -1572,10 +1576,14 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     // out through flags that say otherwise. A transport or kernel that does not answer leaves every surface linear.
     {
         HakiosSurfaceUbwc u{};
-        // (redfin ws-hm-ubwc3) asked only under HM_UBWC_DISPLAY=1: the redfin kernel (1111) turns a UBWC-ready display
-        // surface compressed for the display engine when its metadata is asked, so a client that would refuse it must
-        // not ask (it then stays a linear surface, scanned out linear)
-        if (!info->twoPlane && ubwcDisplayOn() && gpu.surfaceUbwc(surfaceId, &u) == 0) {
+        // (redfin ws-hm-ubwc3 / GPU-52 G1.7) asked only under HM_UBWC_DISPLAY=1 and only when the descriptor itself
+        // can use UBWC: asking activates UBWC on a UBWC-ready display or app surface, so a compute/ShaderWrite or
+        // reinterpreted (e.g. RGBA32Uint) wrap must not flip a fresh app surface compressed and fail wrapUbwcSurface.
+        const bool ubwcEligibleDesc = !info->twoPlane && info->fmt6 == FMT6_8_8_8_8_UNORM && info->bytesPerPixel == 4 &&
+                                      desc.width == s.width && desc.height == s.height && desc.mipLevels == 1 && desc.samples == 1 &&
+                                      (desc.usage & kTextureUsageWrite) == 0 && s.planes == 1 &&
+                                      (s.pixelFormat == 0x42475241u || s.pixelFormat == 0x52474241u);
+        if (ubwcEligibleDesc && ubwcDisplayOn() && gpu.surfaceUbwc(surfaceId, &u) == 0) {
             std::shared_ptr<Texture> t = wrapUbwcSurface(gpu, std::move(buffer), s, u, name, desc, info, surfaceId, why);
             kept.wrapped = t != nullptr;
             return t;

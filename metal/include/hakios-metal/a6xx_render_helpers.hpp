@@ -540,6 +540,7 @@ inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_ROTATE__MASK = 0x00000007;       
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_SOLID_COLOR = 128;                           // a6xx.xml.h:6569
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__MASK = 0x0000ff00;             // a6xx.xml.h:6570
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__SHIFT = 8;                     // a6xx.xml.h:6571
+inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_SCISSOR = 0x00010000;                        // a6xx.xml:3480  clip 2D blit to GRAS_2D_RESOLVE_CNTL_1/2
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_MASK__MASK = 0x00f00000;                     // a6xx.xml.h:6584
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_MASK__SHIFT = 20;                            // a6xx.xml.h:6585
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_IFMT__MASK = 0x1f000000;                     // a6xx.xml.h:6590

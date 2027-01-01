@@ -45,6 +45,8 @@ void selectChip(const ChipInfo& c) { gChip.store(&c, std::memory_order_relaxed);
 Gpu::Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {
     const a6xx::ChipInfo* c = a6xx::chipFor(chipId());
     if (c != nullptr) a6xx::selectChip(*c);
+    uint64_t gb = 0;
+    if (param(kParamGmemBase, &gb) == 0) gmemBase_ = gb;
     // (redfin) UBWC as the kernel programmed it: the driver's words when it says all three, else the chip table's
     uint64_t hbb = 0, swz = 0, mt = 0;
     const a6xx::ChipInfo& t = c != nullptr ? *c : a6xx::chip();

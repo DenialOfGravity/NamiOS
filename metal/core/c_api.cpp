@@ -1940,6 +1940,42 @@ static std::shared_ptr<CompiledProgram> programForYcbcr(hakios_metal_program* p,
     return out;
 }
 
+// (GPU-52 G1.1) Lazily compile/cache a per-sample MSAA framebuffer-fetch FS variant (txf_ms + uses_sample_shading)
+// when a pipeline with [[color(n)]] fbRead is drawn into a samples > 1 pass. 1x passes never enter this function.
+static std::shared_ptr<CompiledProgram> programForMsaaFb(hakios_metal_program* p, uint8_t rot, const YcbcrLowering* yc,
+                                                         std::shared_ptr<CompiledProgram> baseProg, std::string* why) {
+    if (p == nullptr) return nullptr;
+    if (p->rot == nullptr || p->rot->fsBitcode.empty()) return baseProg;
+    const YcbcrLowering ycVal = yc != nullptr ? *yc : YcbcrLowering{};
+    ProgramRotCache& rc = *p->rot;
+    std::lock_guard<std::mutex> g(rc.lock);
+    for (const ProgramRotCache::MsaaFbVariant& v : rc.msaaFbVariants) {
+        if (v.rot == rot && v.yc == ycVal) return v.prog;
+    }
+    std::optional<LinkedScope> scope;
+    if (!rc.linked.empty()) scope.emplace(rc.linked);
+    std::shared_ptr<CompiledStage> vs = baseProg->vs;
+    const uint32_t fsIboBase = vs->stage.k.numIbos;
+    const Stage& baseFs = p->program->fs->stage;
+    const uint8_t fsRot = (rot != 0 && (baseFs.fragCoordRegid != a6xx::kRegidNone || baseFs.needPixlod != 0 || baseFs.needFullQuad != 0)) ? rot : 0;
+    std::shared_ptr<CompiledStage> fs = compileStage(rc.fsBitcode.data(), rc.fsBitcode.size(), why, rc.fsConstants, fsIboBase,
+                                                     rc.hasKnown ? &rc.known : nullptr, fsRot, ycVal.any() ? &ycVal : nullptr, false, true);
+    if (fs == nullptr) return nullptr;
+    std::unique_ptr<CompiledProgram> linked = linkProgram(std::move(vs), std::move(fs), PixelFormat(p->color), why);
+    if (linked == nullptr) return nullptr;
+    const Program& was = p->program->program;
+    linked->program.vertexDescriptor = was.vertexDescriptor;
+    linked->program.blend = was.blend;
+    for (uint32_t i = 0; i + 1 < kMaxColorOutputs; i++) linked->program.moreBlend[i] = was.moreBlend[i];
+    linked->program.samples = was.samples;
+    linked->program.alphaToCoverage = was.alphaToCoverage;
+    linked->program.alphaToOne = was.alphaToOne;
+    linked->program.rasterDiscard = was.rasterDiscard;
+    std::shared_ptr<CompiledProgram> out = std::move(linked);
+    rc.msaaFbVariants.push_back(ProgramRotCache::MsaaFbVariant{rot, ycVal, out});
+    return out;
+}
+
 // (GPU-55 G3.8) Lazily compile/cache a SSBO vertex-pulling variant when any active vertex buffer has stride > 4095
 // (exceeding A620's 12-bit VFD_FETCH_STRIDE limit). Strides <= 4095 never enter this function.
 static std::shared_ptr<CompiledProgram> programForVertexPull(hakios_metal_program* p, uint8_t rot, uint32_t pullMask,
@@ -2149,6 +2185,35 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         failed(whyYc);
         cb->cb->refuse(whyYc);
         return -1;
+    }
+    // (GPU-52 G1.1) Upgrade fbRead fragment stages to per-sample txf_ms when drawing into a multisampled pass.
+    {
+        const Texture* firstAtt = rp.color0 != nullptr ? rp.color0 : (rp.depth != nullptr ? rp.depth : rp.stencil);
+        if (firstAtt != nullptr && firstAtt->samples() > 1 && (*progRef)->fs->stage.fbRead != 0) {
+            bool needsMsaaFb = false;
+            const Kernel& fk = (*progRef)->fs->stage.k;
+            for (uint32_t i = 0; i < kMaxTextureSlots && i < fk.numTextureSlots; i++) {
+                if (fk.textures[i].fbTarget != 0 && fk.textures[i].dim != kTexDimMS) needsMsaaFb = true;
+            }
+            if (needsMsaaFb) {
+                std::string whyMsaaFb;
+                std::shared_ptr<CompiledProgram> oldProg = *progRef;
+                progOwned = programForMsaaFb(p, rp.rotation, yc.any() ? &yc : nullptr, oldProg, &whyMsaaFb);
+                if (progOwned == nullptr) {
+                    failed(whyMsaaFb);
+                    cb->cb->refuse(whyMsaaFb);
+                    return -1;
+                }
+                progRef = &progOwned;
+                for (const auto& [index, _] : oldProg->fs->inlineSamplers) {
+                    if (index < fsb.samplers.size()) fsb.samplers[index] = nullptr;
+                }
+                for (const auto& [index, sampler] : (*progRef)->fs->inlineSamplers) {
+                    if (fsb.samplers.size() <= index) fsb.samplers.resize(index + 1, nullptr);
+                    fsb.samplers[index] = &sampler;
+                }
+            }
+        }
     }
     // (GPU-55 G3.7) Lazily synthesize VS/HS for post-tessellation render pipelines if not already compiled
     if ((*progRef)->program.tess.enabled && !(*progRef)->program.tess.hasSynthesized) {

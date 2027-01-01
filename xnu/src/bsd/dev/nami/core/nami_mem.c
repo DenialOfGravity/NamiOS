@@ -126,3 +126,43 @@ sysctl_sweet_surf_purge_now SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_gpu, OID_AUTO, surf_purge_now, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_surf_purge_now, "I", "GPU-23: volatile IOSurfaces purged (write 1..4 to trigger pressure purge)");
+
+/* GPU-52 G1.7: native UBWC on eligible >=500x500 BGRA/RGBA app IOSurfaces (default 1: verified on Pixel 5). */
+static int nami_gpu_app_ubwc = 1;
+int nami_gpu_app_ubwc_get(void);
+int
+nami_gpu_app_ubwc_get(void)
+{
+	return __atomic_load_n(&nami_gpu_app_ubwc, __ATOMIC_ACQUIRE);
+}
+extern int nami_app_ubwc_stats(char *buf, size_t len);
+
+static int
+sysctl_nami_gpu_app_ubwc SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, changed = 0;
+	int error = sysctl_io_number(req, nami_gpu_app_ubwc_get(), sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	if (value < 0 || value > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&nami_gpu_app_ubwc, value, __ATOMIC_RELEASE);
+	printf("NAMI GPU: app_ubwc %d\n", value);
+	return 0;
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, app_ubwc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+    sysctl_nami_gpu_app_ubwc, "I", "GPU-52: native UBWC on eligible >=500x500 BGRA/RGBA app IOSurfaces (0=off, 1=on)");
+
+static int
+sysctl_nami_gpu_app_ubwc_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[256];
+	nami_app_ubwc_stats(buf, sizeof(buf));
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_nami_gpu, OID_AUTO, app_ubwc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+    sysctl_nami_gpu_app_ubwc_stats, "A", "GPU-52: native app IOSurface UBWC counters");

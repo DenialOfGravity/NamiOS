@@ -289,7 +289,7 @@ int knownControlMask(const void* bitcode, size_t size, const FunctionConstants& 
 void setCompileBackground(bool on);
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
                                            uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint8_t rotation = 0,
-                                           const YcbcrLowering* ycbcr = nullptr, bool cacheOnly = false);
+                                           const YcbcrLowering* ycbcr = nullptr, bool cacheOnly = false, bool msaaFbRead = false);
 // (GPU-55 G3.7) Synthesize and compile the Adreno 620 pass-through VS + Metal-FP16-factor-reading HS pair
 // for a linked post-tessellation render program (MESA_SHADER_TESS_EVAL DS + vertex descriptor + TessConfig).
 bool compileTessPipelineStages(const CompiledStage& ds, const VertexDescriptor& vd, const TessConfig& config,
@@ -312,7 +312,8 @@ bool preferWithoutPreamble(const Kernel& with, const Kernel& without);
 // (redfin hm-cache) the file name (with its leading '/') a stage is filed under in the cache, "" when neither
 // HAKIOS_METAL_CACHE nor HAKIOS_METAL_CACHE_SEED is set; and the text the key starts from (HM_CACHE_KEY): bench/hm-seed
 std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants = {}, uint32_t iboBase = 0,
-                               const KnownBuffer* known = nullptr, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
+                               const KnownBuffer* known = nullptr, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr,
+                               bool msaaFbRead = false);
 const char* stageCacheKeyText();
 // (redfin hm-cache) what compileStage writes beside a stage it compiled into the writable cache (HM_CACHE_MANIFEST=1):
 // DIR/src/NAME.src, the bitcode in DIR/bc/BITCODE_NAME

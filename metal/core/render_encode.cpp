@@ -929,12 +929,16 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             }
             TexConst d = a.texture->levelDescriptor(a.level);
             if (gmem != nullptr) {
-                d.dword[0] &= ~(A6XX_TEX_CONST_0_TILE_MODE__MASK | A6XX_TEX_CONST_0_SWAP__MASK);
-                d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
-                d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel);
+                const uint32_t ns = a.texture->samples();
+                const a3xx_msaa_samples ms = ns == 4 ? MSAA_FOUR : ns == 2 ? MSAA_TWO : MSAA_ONE;
+                d.dword[0] &= ~(A6XX_TEX_CONST_0_TILE_MODE__MASK | A6XX_TEX_CONST_0_SWAP__MASK | A6XX_TEX_CONST_0_SAMPLES__MASK);
+                d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2) | A6XX_TEX_CONST_0_SAMPLES(ms);
+                d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel * ns);
                 d.dword[3] = 0;
-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
-                d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                const uint64_t gmemAddr = gmem->gmemBase + gmem->base[kt.fbTarget - 1u];
+                d.dword[4] = uint32_t(gmemAddr);
+                d.dword[5] = (d.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) |
+                             ((uint32_t(gmemAddr >> 32) << A6XX_TEX_CONST_5_BASE_HI__SHIFT) & A6XX_TEX_CONST_5_BASE_HI__MASK);
                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
             }
             memcpy(out->texWords[t], d.dword, sizeof d.dword);
@@ -1201,7 +1205,18 @@ std::atomic<uint64_t> gBlendsMadeWrites{0};   // ...how many draws' targets it t
 //   2 as 1, and the barrier only for the first fetching draw of a pass (every later one: the hardware's overlap flush alone)
 // Counted for HM_PROF (hakios_metal_fetch_counts): barriers encoded, fetching draws ordered without one.
 std::atomic<int> gEnvFetchOrder{-999}, gEnvFetchLight{-999}, gEnvBarrierLight{-999}, gEnvFetchGranX{-999}, gEnvFetchGranY{-999}, gEnvGmemUbwc{-999},
-    gEnvGmemFbRead{-999}, gEnvGmemR16f{-999}, gEnvGmemCull{-999}, gEnvGmemIsolateMl{-999};
+    gEnvGmemFbRead{-999}, gEnvGmemR16f{-999}, gEnvGmemCull{-999}, gEnvGmemIsolateMl{-999}, gEnvGmemFetchWfi{-999};
+// (GPU-52 Perf #6, davinci 65761d9c / 5d7d5778) In a tiled pass, CACHE_INVALIDATE before a framebuffer fetch
+// pipelines behind prior draws without a trailing WFI (HM_GMEM_FETCH_WFI=1 restores legacy trailing WFI for A/B).
+bool gmemFetchWfiOn() {
+    int v = gEnvGmemFetchWfi.load(std::memory_order_relaxed);
+    if (v == -999) {
+        const char* e = getenv("HM_GMEM_FETCH_WFI");
+        v = (e != nullptr && e[0] != 0 && atoi(e) != 0) ? 1 : 0;
+        gEnvGmemFetchWfi.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 // (GPU-12) HM_GMEM_UBWC=0|1|2:
 //   0 (default): compressed (UBWC) targets stay in sysmem
 //   1: allow eligible UBWC targets in GMEM (subject to normal HM_GMEM / auto tuning)
@@ -2615,9 +2630,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     const bool barrier = fs.fbRead && o.fbReadBarrier && !skipFbBarrier && (!ordered || !afterFetch);
     if (fs.fbRead && gmem == nullptr) (barrier ? gFetchBarriers : gFetchOrdered).fetch_add(1, std::memory_order_relaxed);
     if (barrier && gmem != nullptr) {
-        // (upstream 974c82ec1) CACHE_INVALIDATE pipelines behind prior draws (tu6_emit_flushes): no leading WFI needed
+        // (upstream 974c82ec1 / GPU-52 davinci 65761d9c) CACHE_INVALIDATE pipelines behind prior draws in GMEM;
+        // no trailing WFI needed unless HM_GMEM_FETCH_WFI=1.
         event(stream, CACHE_INVALIDATE);
-        stream.waitForIdle();
+        if (gmemFetchWfiOn()) stream.waitForIdle();
     }
     if (barrier && gmem == nullptr) {
         if (fetchLightModeEnv() != 0) {
@@ -3877,16 +3893,24 @@ static a3xx_msaa_samples msaaOf(uint32_t samples) { return samples == 4 ? MSAA_F
 bool tileResolves(const Texture& from, const TileResolve& r, uint32_t w, uint32_t h) {
     const Texture& t = *r.to;
     const FormatInfo &a = from.info(), &b = t.info();
-    if (from.samples() == 1 || t.samples() != 1 || from.format() != t.format() || a.srgb || a.xr != 0 || a.element != kElemFloat || b.depth ||
-        (a.fmt6 != FMT6_8_8_8_8_UNORM && a.fmt6 != FMT6_10_10_10_2_UNORM)) {
+    if (from.samples() == 1 || t.samples() != 1 || from.format() != t.format() || a.xr != 0 || a.element != kElemFloat || b.depth) {
         return false;
     }
+    const bool fastEventFmt = !a.srgb && (a.fmt6 == FMT6_8_8_8_8_UNORM || a.fmt6 == FMT6_10_10_10_2_UNORM);
+    const bool cpBlitFmt = a.fmt6 == FMT6_8_8_8_8_UNORM || a.fmt6 == FMT6_16_16_16_16_FLOAT ||
+                           a.fmt6 == FMT6_16_16_FLOAT || a.fmt6 == FMT6_16_FLOAT;
+    if (!fastEventFmt && !cpBlitFmt) return false;
     if (r.level >= t.levels() || r.slice >= std::max(1u, t.depth()) || t.buffer() == nullptr) return false;
     const TextureLevel L = t.level(r.level);
     if (L.width != w || L.height != h) return false;
     if (t.compressed()) return gmemUbwcMode() != 0 && r.level == 0 && r.slice == 0 && t.flagAddress() != 0 && t.flagPitch() != 0;
-    // (the rows past the last are not loaded first, and may be another level's, another slice's or not the texture's)
-    return h % chip().gmemAlignH == 0 && L.pitch % 64 == 0 && L.pitch >= uint64_t(alignUp(w, chip().gmemAlignW)) * b.bytesPerPixel;
+    if (L.pitch % 64 != 0) return false;
+    if (fastEventFmt) {
+        // (the rows past the last are not loaded first, and may be another level's, another slice's or not the texture's)
+        return h % chip().gmemAlignH == 0 && L.pitch >= uint64_t(alignUp(w, chip().gmemAlignW)) * b.bytesPerPixel;
+    }
+    // (GPU-52 G1.1) sRGB and half-float MSAA resolves use CP_BLIT (store_cp_blit) clipped by GRAS_2D_RESOLVE_CNTL_1/2
+    return L.pitch >= uint64_t(w) * b.bytesPerPixel;
 }
 
 bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t likely, uint32_t skip) {
@@ -4228,7 +4252,12 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
     if (program.rasterDiscard) return refuse(why, "a pipeline that rasterizes nothing");
     if (pass.layers() > 1) return refuse(why, "a layered pass");
     if (program.fs.fbRead != 0 && firstAttachment(pass) != nullptr && firstAttachment(pass)->samples() != 1) {
-        return refuse(why, "a framebuffer fetch from samples in GMEM");   // (GPU-46)
+        // (GPU-52 G1.1) Allow MSAA framebuffer fetch in GMEM when compiled with per-sample txf_ms (kTexDimMS).
+        bool allMs = true;
+        for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
+            if (program.fs.k.textures[i].fbTarget != 0 && program.fs.k.textures[i].dim != kTexDimMS) allMs = false;
+        }
+        if (!allMs) return refuse(why, "a framebuffer fetch from samples in GMEM");   // (GPU-46)
     }
     if (program.vs.writesViewport && draw.viewports != nullptr) return refuse(why, "a draw into several viewports");
     if (draw.visibilityMode != 0) return refuse(why, "a visibility result: the tiles would count each sample once a tile");
@@ -4250,7 +4279,8 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear,
-                const uint32_t (*clearWords)[4], uint64_t vsc, const LrzState* lrz, const TileResolve* resolves) {
+                const uint32_t (*clearWords)[4], uint64_t vsc, const LrzState* lrz, const TileResolve* resolves,
+                const uint32_t* fetchArea) {
     const a3xx_msaa_samples ms = msaaOf(plan.samples);   // (GPU-46) what a pixel of a bin holds; memory too, but for a resolve
     const auto [W, H] = windowOf(pass);
     const bool hasLrz = lrz != nullptr && lrz->base != 0;
@@ -4319,6 +4349,46 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         reg(stream, REG_A6XX_RB_BLIT_BASE_GMEM, plan.base[i]);
         reg(stream, REG_A6XX_RB_BLIT_INFO, rbBlitInfo(type, f.element != kElemFloat));
         event(stream, BLIT);
+    };
+    bool used2dResolve = false;
+    const uint32_t winW = W, winH = H;
+    // (GPU-52 G1.1) Turnip store_cp_blit: 2D engine MSAA resolve directly from GMEM (TILE6_2) for sRGB (linear-space
+    // average) and half-float formats (RGBA16Float/RG16Float/R16Float) that RB_BLIT event blits cannot average.
+    auto blitResolve2d = [&](uint32_t i, const TileResolve& into) {
+        const Texture& t = *into.to;
+        const FormatInfo& f = t.info();
+        const TextureLevel L = t.level(into.level);
+        const uint64_t base = t.levelAddress(into.level) + (into.slice != 0 ? uint64_t(into.slice) * t.sliceBytes(into.level) : 0);
+        const a6xx_format dstFmt = colorFmt(f);
+        const uint32_t ifmt = f.srgb ? R2D_UNORM8_SRGB : (f.fmt6 == FMT6_8_8_8_8_UNORM ? R2D_UNORM8 : R2D_FLOAT16);
+        const uint32_t blitCntl = rb2dBlitCntlCopy(dstFmt, ifmt) | A6XX_RB_2D_BLIT_CNTL_SCISSOR;
+        reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
+        reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blitCntl);
+        reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blitCntl);
+        reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(dstFmt, false, false, f.srgb));
+        regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(0), gras2dSrc(winW - 1), gras2dSrc(0), gras2dSrc(winH - 1), regXY(0, 0), regXY(winW - 1, winH - 1)});
+        const uint32_t srcInfo = (sp2dSrcInfo(f.fmt6, WZYX, f.srgb, false) & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
+                                 (uint32_t(TILE6_2) << A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) |
+                                 A6XX_SP_PS_2D_SRC_INFO_SAMPLES(ms) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE;
+        const uint64_t gmemAddr = plan.gmemBase + plan.base[i];
+        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO,
+             {srcInfo, sp2dSrcSize(winW, winH), uint32_t(gmemAddr), uint32_t(gmemAddr >> 32), sp2dSrcPitch(plan.binW * plan.bpp[i])});
+        regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
+        if (t.compressed()) {
+            regs(stream, REG_A6XX_RB_2D_DST_INFO,
+                 {rb2dDstInfo(dstFmt, TILE6_3, WZYX, f.srgb) | A6XX_RB_2D_DST_INFO_FLAGS, uint32_t(base), uint32_t(base >> 32),
+                  A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
+            regs(stream, REG_A6XX_RB_2D_DST_FLAGS,
+                 {uint32_t(t.flagAddress()), uint32_t(t.flagAddress() >> 32), A6XX_RB_2D_DST_FLAGS_PITCH(t.flagPitch())});
+        } else {
+            regs(stream, REG_A6XX_RB_2D_DST_INFO,
+                 {rb2dDstInfo(dstFmt, TILE6_LINEAR, f.swap, f.srgb), uint32_t(base), uint32_t(base >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
+            regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
+        }
+        event(stream, CACHE_INVALIDATE);
+        stream.waitForIdle();
+        command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+        used2dResolve = true;
     };
     auto blitDepth = [&](a6xx_blit_event_type type) {
         const Texture& d = *pass.depth;
@@ -4522,8 +4592,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             }
             // A framebuffer fetch reads GMEM through the texture caches, which still hold what the last tile's fetches
             // read at the same GMEM addresses (probe "GMEM: framebuffer fetch": 9221 pixels of 24 tiles from the tile
-            // before): dropped once a tile, the loads waited for first
-            if (fetch) {
+            // before): dropped once a tile, the loads waited for first.
+            // (GPU-52 Perf #6) Scope per-tile WFI + CACHE_INVALIDATE to tiles intersecting fetchArea (when known).
+            const bool tileFetches = fetch && (fetchArea == nullptr ||
+                (fetchArea[0] <= fetchArea[2] && fetchArea[1] <= fetchArea[3] &&
+                 !(x2 < fetchArea[0] || x1 > fetchArea[2] || y2 < fetchArea[1] || y1 > fetchArea[3])));
+            if (tileFetches) {
                 stream.waitForIdle();
                 event(stream, CACHE_INVALIDATE);
             }
@@ -4538,7 +4612,14 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_RESOLVE) | A6XX_CP_SET_MARKER_0_USES_GMEM);
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 if ((store >> i) & 1) blit(i, BLIT_EVENT_STORE);
-                if (resolves != nullptr && resolves[i].to != nullptr) blit(i, BLIT_EVENT_STORE, &resolves[i]);
+                if (resolves != nullptr && resolves[i].to != nullptr) {
+                    const FormatInfo& rf = resolves[i].to->info();
+                    if (rf.srgb || (rf.fmt6 != FMT6_8_8_8_8_UNORM && rf.fmt6 != FMT6_10_10_10_2_UNORM)) {
+                        blitResolve2d(i, resolves[i]);
+                    } else {
+                        blit(i, BLIT_EVENT_STORE, &resolves[i]);
+                    }
+                }
             }
             if (pass.depth != nullptr && (pass.depthStore == StoreAction::kStore || ((store >> 8) & 1))) blitDepth(BLIT_EVENT_STORE);
             if (pass.stencil != nullptr && (pass.stencilStore == StoreAction::kStore || ((store >> 9) & 1))) blitStencil(BLIT_EVENT_STORE);
@@ -4559,6 +4640,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     }
     // the stores out of the blit cache (tu6_tile_render_end's FD_CCU_CLEAN_BLIT_CACHE: PC_CCU_RESOLVE_TS on A6XX), waited
     // for as the tail waits for its flushes; then the CCU back where every other pass here expects it
+    if (used2dResolve) {
+        // (GPU-52 G1.1) CP_BLIT writes resolved tiles through the CCU color cache; flush to DRAM before RB_CCU_CNTL resets.
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
+        waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+    }
     eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
     waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
     stream.waitForIdle();
@@ -4604,7 +4691,7 @@ bool gmemCullOn() { return gmemCullOnEnv(); }
 int gmemIsolateMlMode() { return gmemIsolateMlModeEnv(); }
 void reloadFetchEnv() {
     for (std::atomic<int>* s : {&gEnvFetchOrder, &gEnvFetchLight, &gEnvBarrierLight, &gEnvFetchGranX, &gEnvFetchGranY, &gEnvGmemUbwc,
-                                &gEnvGmemFbRead, &gEnvGmemR16f, &gEnvGmemCull, &gEnvGmemIsolateMl})
+                                &gEnvGmemFbRead, &gEnvGmemR16f, &gEnvGmemCull, &gEnvGmemIsolateMl, &gEnvGmemFetchWfi})
         s->store(-999);
 }
 
@@ -4736,9 +4823,9 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         break;
     }
     }
-    // an sRGB format filtered in linear space reads and writes through the sRGB conversion (and the UNORM8_SRGB
-    // intermediate, r2d_setup_common); a copy, scaled or not, otherwise moves the stored bytes as they are
-    const bool srgb = linear && scaled && sf.srgb;
+    // an sRGB format filtered or MSAA-resolved in linear space reads and writes through the sRGB conversion (and the
+    // UNORM8_SRGB intermediate, r2d_setup_common); a 1x unscaled copy otherwise moves the stored bytes as they are
+    const bool srgb = ((linear && scaled) || (src.samples() > 1 && dst.samples() == 1)) && sf.srgb;
     if (srgb) ifmt = R2D_UNORM8_SRGB;
     tableStart(tableCpu);
     passStart(stream, DL.width, DL.height, table, o);

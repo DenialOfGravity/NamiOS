@@ -70,6 +70,8 @@ public:
 	union { uint32_t modDataPitch; uint32_t ubwcDataPitch; };
 	union { uint8_t  modReady;     uint8_t  ubwcReady; };
 	union { volatile uint8_t modLive; volatile uint8_t ubwcLive; };
+	uint8_t                   appModEligible; /* GPU-52 G1.7: non-scanout app surface pre-sized for native UBWC */
+	volatile uint8_t          linearUsed;     /* GPU-52 G1.7: CPU-locked, M2Scaler, or linear-GPU used (never flip to UBWC) */
 	/* 1258 (kern.sweet_surf_inuse, SweetSurface.cpp sweet_inuse_*): GPU holds */
 	uint64_t                  pa0;          /* physical address of byte 0 (GPU imports are matched by it) */
 	volatile SInt32           gpuHold;      /* 1 while a GPU job that uses it has not landed */
@@ -218,6 +220,12 @@ extern "C" uint64_t sweet_surface_purge_pressure(int pressure_level);
 extern "C" void sweet_surface_task_disown(task_t task);
 extern "C" int sweet_surf_stats(char *buf, size_t len);
 extern "C" uint64_t sweet_surf_purged_count(void);
+
+/* GPU-52 G1.7: native UBWC on eligible >=500x500 BGRA/RGBA app IOSurfaces */
+extern "C" int nami_gpu_app_ubwc_get(void);
+extern "C" void nami_app_ubwc_note_skip(uint32_t kind);
+extern "C" void nami_app_ubwc_note_live(void);
+extern "C" int nami_app_ubwc_stats(char *buf, size_t len);
 
 /* GPU-54 G1.4: kernel-internal NamiSharedEvent KPI for cross-process GPU ring sync */
 extern "C" {

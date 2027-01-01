@@ -1651,16 +1651,8 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         frPre->preFor_ = cb;
         submit(std::move(frPre));
     }
-    // (GPU-33) HM_REUSE: decided now, in the order the GPU gets the buffers (held until this one is sent)
-    std::unique_lock<std::mutex> reuse;
-    if (reuseMode() != 0 || reuseTurns()) {
-        reuse = reuseLock();
-        for (auto& s : chainedSlices) s.buf->reuseResolve();
-        cb->reuseResolve();
-    }
-    for (auto& s : chainedSlices) cb->chainedPre_.push_back(s.buf);
-    // (redfin / GPU-51 Perf #9) the GPU's own start and end: gated in auto mode to avoid 500 ms GetTimestamp + slab + 2x CP_REG_TO_MEM
-    // when no profiler, autotuner, framecap, standin trial, or gpuTimes() consumer needs them.
+    // (redfin / GPU-51 Perf #9 / GPU-52 Perf #12) Allocate timestamp piece & calibrate BEFORE acquiring global reuseLock()
+    // so GetTimestamp and slab allocation never block sibling queues resolving HM_REUSE.
     uint32_t pre[4] = {}, post[4] = {};
     const int stampsMode = gpuStampsMode();
     const bool wantStamps = stampsMode > 0 ||
@@ -1682,6 +1674,14 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
             cb->gpuStamps_ = CommandBuffer::Piece{};
         }
     }
+    // (GPU-33) HM_REUSE: decided now, in the order the GPU gets the buffers (held until this one is sent)
+    std::unique_lock<std::mutex> reuse;
+    if (reuseMode() != 0 || reuseTurns()) {
+        reuse = reuseLock();
+        for (auto& s : chainedSlices) s.buf->reuseResolve();
+        cb->reuseResolve();
+    }
+    for (auto& s : chainedSlices) cb->chainedPre_.push_back(s.buf);
     const bool stamped = cb->gpuStamps_.buffer != nullptr;
     std::vector<std::pair<uint32_t, uint32_t>> runs;
     runs.reserve(preTotalRuns + mainRuns.size() + 2);

@@ -2202,6 +2202,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
             std::string unused;
             if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, &unused, likely, skip)) plan = narrow;
         }
+        if (gmem) plan.gmemBase = queue_.gpu().gmemBase();
         bool hasUbwc = false;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
@@ -2442,7 +2443,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         open_->lastFetched = open_->df.lastFetched;
         open_->fbDirtyColor = open_->df.fbDirtyColor;
         if (open_->gmem) {
-            for (int i = 0; i < 4; i++) open_->area[i] = open_->df.area[i];
+            for (int i = 0; i < 4; i++) {
+                open_->area[i] = open_->df.area[i];
+                open_->fetchArea[i] = open_->df.fetchArea[i];
+            }
             open_->written = open_->df.written;
             open_->read = open_->df.read;
             open_->fetches = open_->df.fetches;
@@ -2888,6 +2892,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         }
     }
     uint32_t preArea[4] = {open_->area[0], open_->area[1], open_->area[2], open_->area[3]};
+    uint32_t preFetchArea[4] = {open_->fetchArea[0], open_->fetchArea[1], open_->fetchArea[2], open_->fetchArea[3]};
     const uint32_t preWritten = open_->written, preRead = open_->read, preFetches = open_->fetches;
     if (open_->gmem) {
         uint32_t a[4];
@@ -2896,6 +2901,18 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
             open_->area[1] = std::min(open_->area[1], a[1]);
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
+            if (program.fs.fbRead != 0) {
+                open_->fetchArea[0] = std::min(open_->fetchArea[0], a[0]);
+                open_->fetchArea[1] = std::min(open_->fetchArea[1], a[1]);
+                open_->fetchArea[2] = std::max(open_->fetchArea[2], a[2]);
+                open_->fetchArea[3] = std::max(open_->fetchArea[3], a[3]);
+            }
+        } else if (program.fs.fbRead != 0) {
+            const auto [W, H] = render::windowOf(pass);
+            open_->fetchArea[0] = 0;
+            open_->fetchArea[1] = 0;
+            open_->fetchArea[2] = W > 0 ? W - 1 : 0;
+            open_->fetchArea[3] = H > 0 ? H - 1 : 0;
         }
     }
     // (redfin memless) what the draws write and read (a framebuffer fetch) in any pass, not only GMEM's: closePass's
@@ -3014,7 +3031,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         if (!direct) (open_->gmem ? open_->bodyRegs : open_->regs).mark();   // (ws-hm-int13: was open_->df.regs = open_->regs, the whole table copied every draw; HM_DRAW_DIRECT: marked before its writes)
         open_->df.lastFetched = open_->lastFetched;
         open_->df.fbDirtyColor = preFbDirtyColor;
-        for (int i = 0; i < 4; i++) open_->df.area[i] = preArea[i];
+        for (int i = 0; i < 4; i++) {
+            open_->df.area[i] = preArea[i];
+            open_->df.fetchArea[i] = preFetchArea[i];
+        }
         open_->df.written = preWritten;
         open_->df.read = preRead;
         open_->df.fetches = preFetches;
@@ -5147,7 +5167,8 @@ void CommandBuffer::closePass(bool lazy) {
         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
         pm4::Stream tiles;
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, open_->options, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc, open_->lrz.base != 0 ? &open_->lrz : nullptr, open_->resolves);
+                           open_->clears, open_->clearWords, vsc, open_->lrz.base != 0 ? &open_->lrz : nullptr, open_->resolves,
+                           open_->read != 0 ? open_->fetchArea : nullptr);
         if (cap_ != nullptr && open_->capPassIdx != 0xffffffffu) {
             const uint32_t capPassSlot = capStampBefore(true);
             open_->capSlot = capPassSlot;

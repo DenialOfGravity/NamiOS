@@ -4547,3 +4547,44 @@ TEST(gpu55_3a_gather_compare_pull_interp_bary_and_amp) {
         }
     }
 }
+
+// (GPU-52 G1.1) Per-sample MSAA framebuffer-fetch variant: msaaFbRead=true produces kTexDimMS + perSamp=1
+// and a distinct stage cache key, while msaaFbRead=false preserves the exact 1x cache key and kTexDim2D.
+TEST(gpu52_compiler_msaa_fbread_variant_and_cache_key_isolation) {
+#ifdef HAKIOS_METAL_MESA
+    std::vector<uint8_t> bc = bitcodeOf("tri_fb_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto st1x = compileStage(bc.data(), bc.size(), &why, FunctionConstants{}, 0, nullptr, 0, nullptr, false, false);
+    if (st1x == nullptr) std::printf("       tri_fb_fs 1x failed: %s\n", why.c_str());
+    CHECK(st1x != nullptr);
+    why.clear();
+    auto stMs = compileStage(bc.data(), bc.size(), &why, FunctionConstants{}, 0, nullptr, 0, nullptr, false, true);
+    if (stMs == nullptr) std::printf("       tri_fb_fs msaaFbRead failed: %s\n", why.c_str());
+    CHECK(stMs != nullptr);
+    if (!st1x || !stMs) return;
+
+    CHECK(st1x->stage.fbRead != 0u);
+    CHECK(stMs->stage.fbRead != 0u);
+    CHECK_EQ(st1x->stage.perSamp, 0u);
+    CHECK_EQ(stMs->stage.perSamp, 1u);
+    bool saw2d = false, sawMs = false;
+    for (uint32_t i = 0; i < kMaxTextureSlots && i < st1x->stage.k.numTextureSlots; i++) {
+        if (st1x->stage.k.textures[i].fbTarget != 0) saw2d |= (st1x->stage.k.textures[i].dim == kTexDim2D);
+    }
+    for (uint32_t i = 0; i < kMaxTextureSlots && i < stMs->stage.k.numTextureSlots; i++) {
+        if (stMs->stage.k.textures[i].fbTarget != 0) sawMs |= (stMs->stage.k.textures[i].dim == kTexDimMS);
+    }
+    CHECK(saw2d);
+    CHECK(sawMs);
+
+    ScopedEnvOverride cacheEnv("HAKIOS_METAL_CACHE", "/tmp/hm_gpu52_key_test");
+    const std::string keyDefault = stageCacheFileName(bc.data(), bc.size());
+    const std::string keyFalse = stageCacheFileName(bc.data(), bc.size(), FunctionConstants{}, 0, nullptr, 0, nullptr, false);
+    const std::string keyTrue = stageCacheFileName(bc.data(), bc.size(), FunctionConstants{}, 0, nullptr, 0, nullptr, true);
+    CHECK(!keyDefault.empty());
+    CHECK(keyDefault == keyFalse);
+    CHECK(keyTrue != keyFalse);
+#endif
+}

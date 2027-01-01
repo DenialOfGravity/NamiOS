@@ -60,7 +60,7 @@ uint64_t compilerCreateCount() { return 0; }
 size_t trimCompilerCaches() { return 0; }
 CompileStats compileStats() { return CompileStats{}; }
 void setCompileBackground(bool) {}
-std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint8_t, const YcbcrLowering*) { return {}; }
+std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint8_t, const YcbcrLowering*, bool) { return {}; }
 const char* stageCacheKeyText() { return ""; }
 bool stageManifestRead(const std::string&, StageManifest*) { return false; }
 RewarmCounts stageCacheRewarm(int (*)(void*), void*) { return {}; }
@@ -78,7 +78,7 @@ std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why
     return nullptr;
 }
 
-std::unique_ptr<CompiledStage> compileStage(const void*, size_t, std::string* why, const FunctionConstants&, uint32_t, const KnownBuffer*, uint8_t, const YcbcrLowering*, bool) {
+std::unique_ptr<CompiledStage> compileStage(const void*, size_t, std::string* why, const FunctionConstants&, uint32_t, const KnownBuffer*, uint8_t, const YcbcrLowering*, bool, bool) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
@@ -1193,6 +1193,7 @@ enum class PassOrder { kCompute, kGraphics };
 namespace {
 struct FbReadCounts {
     unsigned layer = 0, sample = 0;
+    bool keepSample = false;   // (GPU-52) true for MSAA per-sample framebuffer fetch
 };
 bool countLayerSample(nir_builder*, nir_intrinsic_instr* in, void* data) {
     auto* c = static_cast<FbReadCounts*>(data);
@@ -1202,7 +1203,8 @@ bool countLayerSample(nir_builder*, nir_intrinsic_instr* in, void* data) {
 }
 bool zeroLayerSample(nir_builder* b, nir_intrinsic_instr* in, void* data) {
     const auto* own = static_cast<const FbReadCounts*>(data);
-    if (!((in->intrinsic == nir_intrinsic_load_layer_id && own->layer == 0) || (in->intrinsic == nir_intrinsic_load_sample_id && own->sample == 0))) {
+    if (!((in->intrinsic == nir_intrinsic_load_layer_id && own->layer == 0) ||
+          (in->intrinsic == nir_intrinsic_load_sample_id && own->sample == 0 && !own->keepSample))) {
         return false;
     }
     b->cursor = nir_before_instr(&in->instr);
@@ -1370,7 +1372,7 @@ bool lowerHalfDerivative(nir_builder* b, nir_intrinsic_instr* intr, void*) {
 // one, which the draw fills with that attachment's view (KernelTexture::fbTarget). FB_TARGETS: n + 1 at each such slot.
 // False with *WHY when the slots would run past the table.
 bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], uint8_t fbElems[kMaxTextureSlots],
-                 const uint8_t lutBuffers[kMaxTextureSlots], std::string* why) {
+                 const uint8_t lutBuffers[kMaxTextureSlots], std::string* why, bool msaaFbRead = false) {
     if (nir->info.stage != MESA_SHADER_FRAGMENT || !nir->info.fs.uses_fbfetch_output) return true;
     // (GPU-14) record each target's dest_type before nir_lower_fb_read overwrites it with nir_type_float32
     nir_alu_type targetType[kMaxTextureSlots];
@@ -1390,9 +1392,14 @@ bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], uint8_t f
         }
     }
     FbReadCounts own;
+    own.keepSample = msaaFbRead;
     nir_shader_intrinsics_pass(nir, countLayerSample, nir_metadata_all, &own);
     nir_lower_fb_read(nir);
     nir_shader_intrinsics_pass(nir, zeroLayerSample, nir_metadata_control_flow, &own);
+    if (msaaFbRead) {
+        // (GPU-52) Metal programmable blending on a multisampled attachment executes per-sample (RB/GRAS PER_SAMP_MODE).
+        nir->info.fs.uses_sample_shading = true;
+    }
     int slotOf[kMaxTextureSlots];   // a target's slot, -1 before its first read
     for (int& x : slotOf) x = -1;
     unsigned nextFree = 0;
@@ -1423,14 +1430,27 @@ bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], uint8_t f
                 b.cursor = nir_before_instr(instr);
                 nir_def* coord = fb->src[c].src.ssa;
                 nir_tex_instr* tx = nir_tex_instr_create(nir, 2);
-                tx->op = nir_texop_txf;
-                tx->sampler_dim = GLSL_SAMPLER_DIM_2D;
-                tx->coord_components = 2;
-                tx->dest_type = dtype;
-                tx->texture_index = slot;
-                tx->sampler_index = 0;
-                tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, coord, 2));
-                tx->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+                if (msaaFbRead) {
+                    const int ms = nir_tex_instr_src_index(fb, nir_tex_src_ms_index);
+                    nir_def* sampleId = ms >= 0 ? fb->src[ms].src.ssa : nir_load_sample_id(&b);
+                    tx->op = nir_texop_txf_ms;
+                    tx->sampler_dim = GLSL_SAMPLER_DIM_MS;
+                    tx->coord_components = 2;
+                    tx->dest_type = dtype;
+                    tx->texture_index = slot;
+                    tx->sampler_index = 0;
+                    tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, coord, 2));
+                    tx->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index, sampleId);
+                } else {
+                    tx->op = nir_texop_txf;
+                    tx->sampler_dim = GLSL_SAMPLER_DIM_2D;
+                    tx->coord_components = 2;
+                    tx->dest_type = dtype;
+                    tx->texture_index = slot;
+                    tx->sampler_index = 0;
+                    tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, coord, 2));
+                    tx->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+                }
                 nir_def_init(&tx->instr, &tx->def, 4, 32);
                 nir_builder_instr_insert(&b, &tx->instr);
                 nir_def_rewrite_uses(&fb->def, &tx->def);
@@ -2240,7 +2260,7 @@ bool rotateDerivatives(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
 }
 
 bool compileVariant(Translation& t, PassOrder order, std::string* why, uint8_t nonUniform = kKernelPlain, uint8_t rotation = 0, bool allowFbReadSink = false,
-                    uint32_t tessMode = IR3_TESS_NONE) {
+                    uint32_t tessMode = IR3_TESS_NONE, bool msaaFbRead = false) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
     PhaseClock clock;
@@ -2286,7 +2306,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why, uint8_t n
     const bool lutLowered = lowerLutBuffers(t);
     ir3_finalize_nir(compiler, &nirOptions, nir);
     clock.mark("ir3_finalize_nir", nir);
-    if (!lowerFbRead(nir, t.fbTargets, t.fbElems, t.lutBuffers, why)) return false;
+    if (!lowerFbRead(nir, t.fbTargets, t.fbElems, t.lutBuffers, why, msaaFbRead)) return false;
 
     t.shader = static_cast<ir3_shader*>(rzalloc_size(nullptr, sizeof(ir3_shader)));
     t.shader->compiler = compiler;
@@ -3175,7 +3195,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
+                                                const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr, bool msaaFbRead = false);
 }  // namespace
 
 // A stage compiled as turnip compiles it, unless that spills: ir3's preamble pass hoists what is uniform into a
@@ -3236,9 +3256,11 @@ unsigned verifyEvery() {
 }
 std::atomic<unsigned> gVerifyHits{0}, gVerifyChecked{0}, gVerifyStale{0};
 std::unique_ptr<CompiledStage> compileStageFresh(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants,
-                                                 uint32_t iboBase, const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
+                                                 uint32_t iboBase, const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr,
+                                                 bool msaaFbRead = false);
 void verifyLater(const std::string& name, const std::string& where, const CompiledStage& cached, const void* bitcode, size_t size,
-                 const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr) {
+                 const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr,
+                 bool msaaFbRead = false) {
     const unsigned every = verifyEvery();
     if (every == 0 || gVerifyHits.fetch_add(1) % every != 0) return;
     auto bc = std::make_shared<std::string>(static_cast<const char*>(bitcode), size);
@@ -3253,7 +3275,7 @@ void verifyLater(const std::string& name, const std::string& where, const Compil
         std::optional<LinkedScope> lscope;
         if (!lk->empty()) lscope.emplace(*lk);
         std::string why;
-        std::unique_ptr<CompiledStage> fresh = compileStageFresh(bc->data(), bc->size(), &why, constants, iboBase, kb.get(), rotation, yc.get());
+        std::unique_ptr<CompiledStage> fresh = compileStageFresh(bc->data(), bc->size(), &why, constants, iboBase, kb.get(), rotation, yc.get(), msaaFbRead);
         const unsigned checked = gVerifyChecked.fetch_add(1) + 1;
         if (fresh == nullptr) {
             render::notify("hm-cache: verify " + name.substr(1) + " (" + where + "): compiles no more: " + why);
@@ -3649,8 +3671,9 @@ int knownControlMask(const void* bitcode, size_t size, const FunctionConstants& 
 }
 
 std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                               const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr, bool cacheOnly = false) {   // (ws-hm-perf: compileStage below)
-    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, rotation, ycbcr);
+                                               const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr, bool cacheOnly = false,
+                                               bool msaaFbRead = false) {   // (ws-hm-perf: compileStage below)
+    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
     // the memo's key: the cache's name, or (no cache configured) the same hash made here
     std::string memoKey = name;
     if (memoKey.empty() && memoOn()) {
@@ -3700,18 +3723,22 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
             h.mix(ycbcr->slots, sizeof(ycbcr->slots));
             h.mix(&ycbcr->unnormSamplers, sizeof(ycbcr->unnormSamplers));
         }
+        if (msaaFbRead) {
+            static const char kMsaaFbTag[] = "msfb1";
+            h.mix(kMsaaFbTag, sizeof(kMsaaFbTag));
+        }
         memoKey = "/" + h.hex();
     }
     if (std::unique_ptr<CompiledStage> s = memoFind(memoKey)) {
         tStats.hits++;
         tStats.memoHits++;
         totalsAdd(6, 1);   // (redfin hm-trace)
-        verifyLater(name, "memo", *s, bitcode, size, constants, iboBase, known, rotation, ycbcr);
+        verifyLater(name, "memo", *s, bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
         return s;
     }
     // (GPU-55 G1.6) Check loaded MTLBinaryArchive entries (single relaxed atomic check when no archive is loaded)
     if (binaryArchiveHasEntries()) {
-        const std::string arKey = !name.empty() ? name : stageCacheKey(bitcode, size, constants, iboBase, known, rotation, ycbcr);
+        const std::string arKey = !name.empty() ? name : stageCacheKey(bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
         std::string blob;
         if (binaryArchiveFind(arKey, &blob)) {
             if (std::unique_ptr<CompiledStage> s = stageCacheParse(blob)) {
@@ -3746,7 +3773,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
                     totalsAdd(4, 1), totalsAdd(5, uint64_t(d));
                     if (hakios::trace::on()) hakios::trace::event("stage-seed", s->name + " " + traceStageName(name), trT0, d, sz);
                     if (!lowMem) memoKeep(memoKey, std::string(reinterpret_cast<const char*>(ptr), sz));
-                    verifyLater(name, "seed " + dir, *s, bitcode, size, constants, iboBase, known, rotation, ycbcr);
+                    verifyLater(name, "seed " + dir, *s, bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
                     return s;
                 }
             }
@@ -3760,8 +3787,8 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
             totalsAdd(2, 1), totalsAdd(3, uint64_t(d));
             if (hakios::trace::on()) hakios::trace::event("stage-disk", s->name + " " + traceStageName(name), trT0, d, blob.size());
             memoKeep(memoKey, std::move(blob));
-            verifyLater(name, "cache", *s, bitcode, size, constants, iboBase, known, rotation, ycbcr);
-            if (rotation == 0 && (ycbcr == nullptr || !ycbcr->any())) stageManifestBackfill(name, bitcode, size, constants, iboBase, known);
+            verifyLater(name, "cache", *s, bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
+            if (rotation == 0 && !msaaFbRead && (ycbcr == nullptr || !ycbcr->any())) stageManifestBackfill(name, bitcode, size, constants, iboBase, known);
             return s;
         }
     }
@@ -3780,7 +3807,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
                 totalsAdd(4, 1), totalsAdd(5, uint64_t(d));
                 if (hakios::trace::on()) hakios::trace::event("stage-seed", s->name + " " + traceStageName(name), trT0, d, blob.size());
                 memoKeep(memoKey, std::move(blob));
-                verifyLater(name, "seed " + dir, *s, bitcode, size, constants, iboBase, known, rotation, ycbcr);
+                verifyLater(name, "seed " + dir, *s, bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
                 return s;
             }
         }
@@ -3789,7 +3816,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
         if (why != nullptr) *why = "not in cache";
         return nullptr;
     }
-    std::unique_ptr<CompiledStage> chosen = compileStageFresh(bitcode, size, why, constants, iboBase, known, rotation, ycbcr);
+    std::unique_ptr<CompiledStage> chosen = compileStageFresh(bitcode, size, why, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
     {   // (redfin hm-trace)
         const int64_t d = hakios::trace::nowNs() - trT0;
         totalsAdd(0, 1), totalsAdd(1, uint64_t(d));
@@ -3802,7 +3829,7 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
     if (chosen != nullptr && !cached.empty()) totalsAdd(11, 1);
     if (chosen != nullptr && chosen->stage.kind != kStageTessEval) {
         std::string blob = stageCacheBlob(*chosen);
-        const bool saveManifest = (rotation == 0) && (ycbcr == nullptr || !ycbcr->any());
+        const bool saveManifest = (rotation == 0) && !msaaFbRead && (ycbcr == nullptr || !ycbcr->any());
         if (!cached.empty() && known != nullptr && cacheWriteAsyncOn()) {   // (redfin hm-int5) after returning
             auto bc = std::make_shared<std::string>(static_cast<const char*>(bitcode), size);
             auto kb = std::make_shared<KnownBuffer>(*known);
@@ -4291,7 +4318,8 @@ RewarmCounts stageCacheRewarm(int (*busy)(void*), void* ctx) {
 namespace {
 // a compile, no cache: the preamble's second try as compileStage has always made it
 std::unique_ptr<CompiledStage> compileStageFresh(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants,
-                                                 uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
+                                                 uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr,
+                                                 bool msaaFbRead) {
     if (theCompiler() == nullptr) {
         refuse(why, noCompilerText());
         return nullptr;
@@ -4305,7 +4333,7 @@ std::unique_ptr<CompiledStage> compileStageFresh(const void* bitcode, size_t siz
             tStats.misses++;
         }
     } count{began, cpu0};
-    return compileStageOnce(bitcode, size, why, constants, iboBase, known, rotation, ycbcr);
+    return compileStageOnce(bitcode, size, why, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
 }
 }  // namespace
 
@@ -4314,7 +4342,7 @@ std::unique_ptr<CompiledStage> compileStageFresh(const void* bitcode, size_t siz
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
+                                                const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr, bool msaaFbRead) {
     Translation t;
     if (!translate(bitcode, size, t, why, constants, known)) return nullptr;
     // the stage is the module's named metadata (air.vertex / air.fragment / air.kernel: air_to_nir.c module_stage)
@@ -4401,7 +4429,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         t.iboBase = iboBase;
         out->iboBase = iboBase;
     }
-    if (!compileVariant(t, PassOrder::kGraphics, why, false, rotation, comp::fbReadSinkEligible(bitcode, size), tessMode)) return nullptr;
+    if (!compileVariant(t, PassOrder::kGraphics, why, false, rotation, comp::fbReadSinkEligible(bitcode, size), tessMode, msaaFbRead)) return nullptr;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (out->stage.k.numIbos == 0) out->iboBase = 0;
@@ -4441,7 +4469,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         KernelTexture& kt = out->stage.k.textures[i];
         kt = KernelTexture{};
         kt.kind = kTexSampled;
-        kt.dim = kTexDim2D;
+        kt.dim = msaaFbRead ? kTexDimMS : kTexDim2D;
         kt.element = t.fbElems[i];
         kt.read = 1;
         kt.fbTarget = t.fbTargets[i];
@@ -5549,14 +5577,14 @@ std::unique_ptr<CompiledStage> compileStageWithVertexPull(const void* bitcode, s
 }
 
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                           const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr, bool cacheOnly) {
+                                           const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr, bool cacheOnly, bool msaaFbRead) {
     if (!perf::on(perf::kShaders)) {
-        std::unique_ptr<CompiledStage> s = compileStageImpl(bitcode, size, why, constants, iboBase, known, rotation, ycbcr, cacheOnly);
+        std::unique_ptr<CompiledStage> s = compileStageImpl(bitcode, size, why, constants, iboBase, known, rotation, ycbcr, cacheOnly, msaaFbRead);
         fsWave64Apply(s.get()), zOrderApply(s.get(), bitcode, size);
         return s;
     }
     const int64_t t0 = hakios::trace::nowNs();
-    std::unique_ptr<CompiledStage> s = compileStageImpl(bitcode, size, why, constants, iboBase, known, rotation, ycbcr, cacheOnly);
+    std::unique_ptr<CompiledStage> s = compileStageImpl(bitcode, size, why, constants, iboBase, known, rotation, ycbcr, cacheOnly, msaaFbRead);
     fsWave64Apply(s.get()), zOrderApply(s.get(), bitcode, size);
     if (s != nullptr) perfShader(s->name, s->stage.k, s->ir3, s->stage.kind == kStageFragment ? 1 : 0, hakios::trace::nowNs() - t0);
     return s;

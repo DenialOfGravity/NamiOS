@@ -775,6 +775,7 @@ private:
         // what the draws touch: the render area (X0 Y0 X1 Y1, the union of render::drawArea's) and the attachments they
         // write and read (a framebuffer fetch), as masks -- what closePass tiles, loads and stores
         uint32_t area[4] = {~0u, ~0u, 0, 0};
+        uint32_t fetchArea[4] = {~0u, ~0u, 0, 0};   // (GPU-52 Perf #6) union bbox of fbRead draws for per-tile CACHE_INVALIDATE scoping
         uint32_t written = 0, read = 0;
         // (upstream b42a20267) closed for a draw tiles cannot replay and continuing in sysmem: store what tiles wrote even if DontCare
         bool goesOn = false;
@@ -811,6 +812,7 @@ private:
             bool lastFetched = false;
             uint8_t fbDirtyColor = 0;   // (GPU-57)
             uint32_t area[4] = {~0u, ~0u, 0, 0};   // (GPU-16) pre-draw GMEM tracking for HM_DEADFILL rollback
+            uint32_t fetchArea[4] = {~0u, ~0u, 0, 0};
             uint32_t written = 0, read = 0, fetches = 0;
             std::vector<uint8_t> key;
         } df;
@@ -863,7 +865,7 @@ private:
         std::string name;
     };
     struct ReuseEvent { enum Kind : uint8_t { kPass, kWrite, kRead } kind; int32_t pass; const Buffer* buffer; };
-    static constexpr size_t kReuseMaxDraws = 8;
+    static constexpr size_t kReuseMaxDraws = 16;   // (GPU-52 Perf #12: bumped 8 -> 16 for App Library folders/widgets)
     bool reuseOn_ = reuseMode() != 0;
     bool reuseBroken_ = false;
     std::shared_ptr<std::atomic<bool>> reuseDone_;   // (Buffer::Content::writer)

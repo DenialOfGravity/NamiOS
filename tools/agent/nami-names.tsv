@@ -661,7 +661,7 @@ path	xnu/src/bsd/dev/sweet_torch.c	xnu/src/bsd/dev/nami/periph/nami_torch.c
 path	xnu/src/bsd/dev/sweet_ufs.c	xnu/src/bsd/dev/nami/qcom/nami_ufs.c
 path	xnu/src/bsd/dev/sweet_usb.c	xnu/src/bsd/dev/nami/qcom/nami_usb.c
 path	xnu/src/bsd/dev/sweet_venus.c	xnu/src/bsd/dev/nami/qcom/nami_venus.c
-path	xnu/src/bsd/dev/sweet_venus_abi.h	xnu/src/bsd/dev/nami/qcom/nami_venus_abi.h
+path	xnu/src/bsd/dev/sweet_venus_abi.h	xnu/src/bsd/dev/nami/core/nami_venus_abi.h
 path	xnu/src/bsd/dev/sweet_vfs_compat.c	xnu/src/bsd/dev/nami/core/nami_vfs_compat.c
 path	xnu/src/bsd/dev/sweet_vmmu.c	xnu/src/bsd/dev/nami/qcom/nami_vmmu.c
 path	xnu/src/bsd/dev/sweet_voice.c	xnu/src/bsd/dev/nami/qcom/nami_voice.c
@@ -690,7 +690,7 @@ path	xnu/src/iokit/Kernel/arm/SweetFPKext.cpp	xnu/src/iokit/Kernel/arm/nami/Nami
 path	xnu/src/iokit/Kernel/arm/SweetFramebuffer.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp
 path	xnu/src/iokit/Kernel/arm/SweetGPUABI.h	xnu/src/iokit/Kernel/arm/nami/NamiGPUABI.h
 path	xnu/src/iokit/Kernel/arm/SweetKeyStore.cpp	xnu/src/iokit/Kernel/arm/nami/NamiKeyStore.cpp
-path	xnu/src/iokit/Kernel/arm/SweetM2Scaler.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/NamiM2Scaler.cpp
+path	xnu/src/iokit/Kernel/arm/SweetM2Scaler.cpp	xnu/src/iokit/Kernel/arm/nami/NamiM2Scaler.cpp
 path	xnu/src/iokit/Kernel/arm/SweetMesa.cpp	xnu/src/iokit/Kernel/arm/nami/NamiMesa.cpp
 path	xnu/src/iokit/Kernel/arm/SweetNFC.cpp	xnu/src/iokit/Kernel/arm/nami/NamiNFC.cpp
 path	xnu/src/iokit/Kernel/arm/SweetPlatformExpert.cpp	xnu/src/iokit/Kernel/arm/nami/NamiPlatformExpert.cpp
@@ -698,7 +698,7 @@ path	xnu/src/iokit/Kernel/arm/SweetSurface.cpp	xnu/src/iokit/Kernel/arm/nami/Nam
 path	xnu/src/iokit/Kernel/arm/SweetSurface.h	xnu/src/iokit/Kernel/arm/nami/NamiSurface.h
 path	xnu/src/iokit/Kernel/arm/SweetSurfaceCoh.cpp	xnu/src/iokit/Kernel/arm/nami/NamiSurfaceCoh.cpp
 path	xnu/src/iokit/Kernel/arm/SweetTrace.h	xnu/src/iokit/Kernel/arm/nami/NamiTrace.h
-path	xnu/src/iokit/Kernel/arm/SweetVenus.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/NamiVenus.cpp
+path	xnu/src/iokit/Kernel/arm/SweetVenus.cpp	xnu/src/iokit/Kernel/arm/nami/NamiVenus.cpp
 path	xnu/src/iokit/Kernel/arm/SweetVideoMMU.cpp	xnu/src/iokit/Kernel/arm/nami/NamiVideoMMU.cpp
 path	xnu/src/iokit/Kernel/arm/SweetWatchdog.cpp	xnu/src/iokit/Kernel/arm/nami/NamiWatchdog.cpp
 path	xnu/src/iokit/Kernel/arm/sweet_fp_fixups.h	xnu/src/iokit/Kernel/arm/nami/nami_fp_fixups.h

@@ -2,7 +2,7 @@
 
 [kext]
 name = "QcomDisplayMDSS"
-version = "2.0.4"
+version = "2.0.5"
 kpi_abi_version = 2
 class = "build-bound"
 category = "soc/qcom"
@@ -16,12 +16,13 @@ provides = [
   "nami_display_gpu_ops",
   "nami_display_ops",
   "nami_dpu_ops",
+  "nami_m2scaler_ops",
   "nami_surface_mod_ops",
 ]
 description = "Qualcomm MDSS DPU/DSI display scanout (AppleCLCD) and M2Scaler"
 feature = "the display"
 sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_fb_sysctl.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_mdss_m2scaler.c",
   "xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp",
-  "xnu/src/iokit/Kernel/arm/nami/qcom/NamiM2Scaler.cpp",
 ]

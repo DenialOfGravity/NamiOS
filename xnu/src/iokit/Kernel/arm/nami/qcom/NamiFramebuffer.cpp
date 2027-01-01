@@ -68,8 +68,6 @@ extern int sweet_fb_early_retire;               /* 1035: bsd/dev/sweet_gpu.c, ke
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 void sweet_m2scaler_hw_lock(void);
 void sweet_m2scaler_hw_unlock(void);
-struct processor;                               /* 0946: the present thread on a big core (osfmk/kern/sched_prim.h) */
-struct processor *cpu_to_processor(int cpu);
 /* display_fit_* via nami_runtime.h */
 }
 #include "nami_kpi.h"
@@ -3230,9 +3228,7 @@ AppleCLCD::presentLoop(void *arg)
 		if (want != bound) {
 			uint32_t cpu = 6;
 			PE_parse_boot_argn("sweetfbcpu", &cpu, sizeof(cpu));
-			struct processor *p = want ? cpu_to_processor((int)cpu) : NULL;
-			if (!want || p != NULL) {
-				nami_kpi_thread_bind(p);
+			if (nami_kpi_thread_bind_cpu(want ? (int)cpu : -1) == KERN_SUCCESS) {
 				IOLog("SWEET FB: present thread %s CPU%u\n", want ? "bound to" : "unbound from", cpu);
 			}
 			bound = want;

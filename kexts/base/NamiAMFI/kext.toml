@@ -2,7 +2,7 @@
 
 [kext]
 name = "NamiAMFI"
-version = "2.0.1"
+version = "2.0.2"
 kpi_abi_version = 2
 class = "build-bound"
 category = "base"
@@ -11,11 +11,9 @@ verified_on = ["redfin", "qemu-virt"]
 in_tree = true
 generic = true
 depends = []
-provides = ["nami_amfi_policy"]
-description = "Generic AMFI/Sandbox/Quarantine MACF policies, XML entitlements parser, and AppleMobileFileIntegrity IOService"
+provides = ["nami_amfi_ops", "nami_amfi_policy"]
+description = "Generic pure-C AMFI/Sandbox/Quarantine MACF policies (pairs with base-kernel NamiAMFI/NamiEntitlements shells)"
 feature = "app signatures and permissions"
 sources = [
   "xnu/src/bsd/kern/nami_amfi.c",
-  "xnu/src/iokit/Kernel/arm/nami/NamiAMFI.cpp",
-  "xnu/src/iokit/Kernel/arm/nami/NamiEntitlements.cpp",
 ]

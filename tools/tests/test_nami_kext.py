@@ -998,9 +998,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             # NamiCoreCrypto registers via STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST)
             self.assertGreater(by_name["NamiCoreCrypto"]["sections"]["xnu_init"], 0)
             self.assertGreater(by_name["NamiCoreCrypto"]["relocs"], 0)
-            # NamiAMFI registers via STARTUP(EARLY_BOOT) + C++ OSMetaClass (__mod_init_func)
+            # SYS-79b: NamiAMFI is 100% pure C (registers via STARTUP(EARLY_BOOT); C++ shells moved to base kernel)
             self.assertGreater(by_name["NamiAMFI"]["sections"]["xnu_init"], 0)
-            self.assertGreater(by_name["NamiAMFI"]["sections"]["mod_init"], 0)
+            self.assertEqual(by_name["NamiAMFI"]["sections"]["mod_init"], 0)
             self.assertGreater(by_name["NamiAMFI"]["relocs"], 0)
 
     def test_granular_redfin_kexts_subsets_and_zero_qcom_to_periph(self):

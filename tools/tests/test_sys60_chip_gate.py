@@ -21,7 +21,8 @@ REPO = Path(__file__).resolve().parent.parent.parent
 SRC = REPO / "xnu" / "src"
 CORE = SRC / "bsd" / "dev" / "nami" / "core"
 QCOM = SRC / "bsd" / "dev" / "nami" / "qcom"
-IOQCOM = SRC / "iokit" / "Kernel" / "arm" / "nami" / "qcom"
+IOKIT_NAMI = SRC / "iokit" / "Kernel" / "arm" / "nami"
+IOQCOM = IOKIT_NAMI / "qcom"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_sys46_qcom_datadriven import build_dtb, cstr_list  # noqa: E402
@@ -91,14 +92,15 @@ static bool sv_initialized;
 static int sv_kernel_on = 1;
 static const int sv_video_ops;
 #define nami_video_register_ops(o, c) (registered++, 0)
-/* scaler */
+/* scaler (SYS-79b: pure-C backend in qcom/nami_mdss_m2scaler.c) */
 typedef void IOLock;
-static IOLock *sweet_m2_hw_lock;
-static int sweet_m2_mode = 1;
 static const struct nami_mdss_profile *sweet_m2_mdss_prof;
 static bool sweet_m2_mdss_probed;
-#define IOLockAlloc() ((IOLock *)&sweet_m2_mode)
-static void sweet_m2scaler_publish_now(void) { published++; }
+static const int mdss_m2scaler_ops;
+static void *m2_get_hw_lock(void) { return (void *)&mdss_m2scaler_ops; }
+#define nami_m2scaler_register_ops(o, c) (registered++, 0)
+#define nami_iface_decline(iface, why) ((void)(iface), (void)(why))
+#define IOLockAlloc() ((IOLock *)&mdss_m2scaler_ops)
 /* display registers and the table the GPU driver flips through */
 static const struct nami_mdss_profile *sweet_mdss_prof;
 static bool sweet_mdss_prof_probed;
@@ -128,6 +130,8 @@ static volatile uint8_t *sweet_mdp_window_va;
 static uint64_t sweet_mdp_window_pa;
 static void sweet_mmio_enter(const char *what, uint64_t pa) { (void)pa; if (!strcmp(what, "mdp_rd")) reads++; else writes++; }
 #define sweet_mmio_exit() ((void)0)
+#define nami_mmio_enter sweet_mmio_enter
+#define nami_mmio_exit sweet_mmio_exit
 static bool sweet_flip_on_dma;
 static IOLock *sweet_flip_lock_get(void) { return IOLockAlloc(); }
 struct nami_display_gpu_ops { bool (*flip)(uint64_t, uint64_t); int (*flip_state)(void); };
@@ -164,7 +168,7 @@ int main(int argc, char **argv)
 	RUN("icp", sweet_icp_init());
 	RUN("cam", sweet_cam_init());
 	RUN("venus", sweet_venus_init());
-	RUN("m2scaler", sweet_m2scaler_publish());
+	RUN("m2scaler", nami_mdss_m2scaler_init());
 	RUN("mdp", (sweet_mdp_wr(0x100, 1), (void)sweet_mdp_rd(0x100)));
 	RUN("stride", sweet_fb_panel_stride(4352));
 	RUN("flip", (sweet_fb_register_hooks(), published = fb_flip_on()));
@@ -176,8 +180,8 @@ COMPILED = [
     (QCOM / "nami_icp.c", "sweet_icp_init"),
     (QCOM / "nami_cam.c", "sweet_cam_init"),
     (QCOM / "nami_venus.c", "sweet_venus_init"),
-    (IOQCOM / "NamiM2Scaler.cpp", "sweet_m2_profile"),
-    (IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish"),
+    (QCOM / "nami_mdss_m2scaler.c", "sweet_m2_profile"),
+    (QCOM / "nami_mdss_m2scaler.c", "nami_mdss_m2scaler_init"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdss_profile"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_reg"),
     (IOQCOM / "NamiFramebuffer.cpp", "sweet_mdp_rd"),
@@ -257,7 +261,7 @@ class ChipGate(unittest.TestCase):
                 self.assertEqual((r["icp"]["registered"], r["icp"]["threads"]), (1, 1))
                 self.assertEqual((r["cam"]["registered"], r["cam"]["threads"]), (1, 1))
                 self.assertEqual(r["venus"]["registered"], 1)
-                self.assertEqual(r["m2scaler"]["published"], 1)
+                self.assertEqual(r["m2scaler"]["registered"], 1)
                 self.assertEqual((r["mdp"]["reads"], r["mdp"]["writes"]), (1, 1))
                 self.assertGreater(r["stride"]["writes"], 0)
                 self.assertEqual(r["flip"]["published"], 1)
@@ -304,11 +308,12 @@ class GateComesFirst(unittest.TestCase):
         self.check(QCOM / "nami_cam.c", "cam_common_maps_locked")
         self.check(QCOM / "nami_ife.c", "nami_ife_clocks_up")
         self.check(QCOM / "nami_venus.c", "sv_map_mmio")
-        self.check(IOQCOM / "NamiVenus.cpp", "sweet_venus_publish")
+        self.check(IOKIT_NAMI / "NamiVenus.cpp", "nami_venus_publish", "nami_video_is_registered")
 
     def test_display(self):
         fb = IOQCOM / "NamiFramebuffer.cpp"
-        self.check(IOQCOM / "NamiM2Scaler.cpp", "sweet_m2scaler_publish_now", "sweet_m2_profile")
+        self.check(QCOM / "nami_mdss_m2scaler.c", "mdss_m2scaler_blit", "sweet_m2_profile")
+        self.check(IOKIT_NAMI / "NamiM2Scaler.cpp", "nami_m2scaler_publish", "nami_m2scaler_is_registered")
         self.check(fb, "AppleCLCD::start", "sweet_mdss_profile")
         self.check(fb, "sweet_scan_set", "sweet_mdss_profile")
         self.check(fb, "sweet_fb_vsync_irq", "sweet_mdss_profile")

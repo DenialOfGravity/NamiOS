@@ -18,7 +18,11 @@
 
 _nami_abp_ctl
 _nami_abp_deliver
+_nami_amfi_is_active
+_nami_amfi_register_ops
 _nami_amfi_register_policy_init
+_nami_amfi_trust_cache_query
+_nami_amfi_unregister_ops
 _nami_amp_dsp_active
 _nami_amp_healthy
 _nami_amp_pmic_gpio
@@ -98,6 +102,14 @@ _nami_display_notify_frame_presented
 _nami_display_register
 _nami_dpu_register
 _nami_dpu_warm_fb_configure
+_nami_entitlements_bool
+_nami_entitlements_copy_dict
+_nami_entitlements_copy_object
+_nami_entitlements_copy_xml
+_nami_entitlements_count
+_nami_entitlements_create
+_nami_entitlements_release
+_nami_entitlements_string
 _nami_f32_to_milli
 _nami_fdt_available
 _nami_fdt_compatible
@@ -308,7 +320,6 @@ _nami_kpi_sysctl_io_string
 _nami_kpi_sysctl_remove
 _nami_kpi_task_get_audit_token
 _nami_kpi_task_shared_region_start
-_nami_kpi_thread_bind
 _nami_kpi_thread_bind_cpu
 _nami_kpi_vfs_context_kernel
 _nami_kpi_vfs_sync
@@ -317,6 +328,13 @@ _nami_log_kick
 _nami_log_read
 _nami_log_register_netlog
 _nami_log_register_sink
+_nami_m2scaler_blit
+_nami_m2scaler_driver_name
+_nami_m2scaler_get_faults
+_nami_m2scaler_is_registered
+_nami_m2scaler_query_caps
+_nami_m2scaler_register_ops
+_nami_m2scaler_unregister_ops
 _nami_mbox_close
 _nami_mbox_open
 _nami_mbox_open_by_name
@@ -651,6 +669,7 @@ _nami_gpu_accel_ops_ptr
 _nami_gpu_hw_flags
 _nami_gpu_scanout_ops_ptr
 _nami_gpu_surf_ops_ptr
+_nami_kpi_thread_bind
 _nami_pmu_active
 _nami_qsee_fs_register
 _nami_touchid_register_fpc_kset

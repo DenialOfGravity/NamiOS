@@ -9,7 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
-#include "iokit/Kernel/arm/nami/qcom/NamiNv12Turn.h"
+#include "iokit/Kernel/arm/nami/NamiNv12Turn.h"
 
 struct pic {
 	uint32_t w, h, stride;

@@ -10,7 +10,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
@@ -18,6 +18,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <kern/cs_blobs.h>
+#include "nami_amfi.h"
 
 class NamiEntitlements : public OSObject {
 	OSDeclareDefaultStructors(NamiEntitlements);
@@ -51,7 +52,7 @@ NamiEntitlements::free(void)
 }
 
 static NamiEntitlements *
-sweet_ent(const void *obj)
+nami_ent_cast(const void *obj)
 {
 	return OSDynamicCast(NamiEntitlements, (OSObject *)(uintptr_t)obj);
 }
@@ -59,8 +60,9 @@ sweet_ent(const void *obj)
 extern "C" {
 /* Parsed entitlements for one XML blob (header included), or NULL. Retained. */
 void *
-sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
+nami_entitlements_create(const void *blob_ptr, size_t blob_len)
 {
+	const CS_GenericBlob *blob = (const CS_GenericBlob *)blob_ptr;
 	if (blob == NULL || blob_len <= sizeof(CS_GenericBlob) ||
 	    ntohl(blob->magic) != CSMAGIC_EMBEDDED_ENTITLEMENTS ||
 	    ntohl(blob->length) != blob_len) {
@@ -103,9 +105,9 @@ sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
 
 /* The entitlements as an OSDictionary. Retained. */
 void *
-sweet_entitlements_copy_dict(const void *obj)
+nami_entitlements_copy_dict(const void *obj)
 {
-	NamiEntitlements *ent = sweet_ent(obj);
+	NamiEntitlements *ent = nami_ent_cast(obj);
 	if (ent == NULL) {
 		return NULL;
 	}
@@ -115,10 +117,10 @@ sweet_entitlements_copy_dict(const void *obj)
 
 /* A kalloc_data copy of the XML blob; the caller frees it (blob length). */
 bool
-sweet_entitlements_copy_xml(const void *obj, CS_GenericBlob **out)
+nami_entitlements_copy_xml(const void *obj, void **out)
 {
-	NamiEntitlements *ent = sweet_ent(obj);
-	if (ent == NULL) {
+	NamiEntitlements *ent = nami_ent_cast(obj);
+	if (ent == NULL || out == NULL) {
 		return false;
 	}
 	CS_GenericBlob *copy = (CS_GenericBlob *)kalloc_data(ent->xml_len, Z_WAITOK);
@@ -132,17 +134,17 @@ sweet_entitlements_copy_xml(const void *obj, CS_GenericBlob **out)
 
 /* name is true (a boolean entitlement). */
 bool
-sweet_entitlements_bool(const void *obj, const char *name)
+nami_entitlements_bool(const void *obj, const char *name)
 {
-	NamiEntitlements *ent = sweet_ent(obj);
+	NamiEntitlements *ent = nami_ent_cast(obj);
 	return ent != NULL && ent->dict->getObject(name) == kOSBooleanTrue;
 }
 
 /* name is the string value, or an array containing it. */
 bool
-sweet_entitlements_string(const void *obj, const char *name, const char *value)
+nami_entitlements_string(const void *obj, const char *name, const char *value)
 {
-	NamiEntitlements *ent = sweet_ent(obj);
+	NamiEntitlements *ent = nami_ent_cast(obj);
 	if (ent == NULL || value == NULL) {
 		return false;
 	}
@@ -163,17 +165,17 @@ sweet_entitlements_string(const void *obj, const char *name, const char *value)
 
 /* Number of entitlements. */
 unsigned int
-sweet_entitlements_count(const void *obj)
+nami_entitlements_count(const void *obj)
 {
-	NamiEntitlements *ent = sweet_ent(obj);
+	NamiEntitlements *ent = nami_ent_cast(obj);
 	return ent != NULL ? ent->dict->getCount() : 0;
 }
 
 /* The value of name, or NULL. Retained. */
 void *
-sweet_entitlements_copy_object(const void *obj, const char *name)
+nami_entitlements_copy_object(const void *obj, const char *name)
 {
-	NamiEntitlements *ent = sweet_ent(obj);
+	NamiEntitlements *ent = nami_ent_cast(obj);
 	OSObject *v = ent != NULL ? ent->dict->getObject(name) : NULL;
 	if (v != NULL) {
 		v->retain();
@@ -181,7 +183,7 @@ sweet_entitlements_copy_object(const void *obj, const char *name)
 	return v;
 }
 
-/* Release an OSObject returned by sweet_entitlements_* without private C osobject_release. */
+/* Release an OSObject returned by nami_entitlements_* without private C osobject_release. */
 void
 nami_entitlements_release(void *obj)
 {
@@ -190,4 +192,4 @@ nami_entitlements_release(void *obj)
 	}
 }
 }
-#endif /* SWEET */
+#endif /* ARM64_BOARD_CONFIG_NAMI */

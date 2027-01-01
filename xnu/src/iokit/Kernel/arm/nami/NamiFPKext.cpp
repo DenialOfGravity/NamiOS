@@ -66,6 +66,7 @@
 #include "nami_fp_imports.h"
 #include "nami_fp_fixups.h"
 #include "nami_fw.h"
+#include "nami_ios_profile.h"
 
 extern "C" {
 #include <sys/errno.h>
@@ -144,25 +145,32 @@ static uint8_t gFpaid[16] = {
     0x88, 0x16, 0xad, 0x52, 0x3e, 0xc7, 0x60, 0x19,
 };
 
-/* ---- the 24C69 FairPlayIOKit segments (linked VAs, zero-slide) --------------
- * va/fileoff/filesize/vmsize from the stripped MH_FILESET; prot for the
- * kernel_pmap mapping.  16K pages: page_base = va & ~0x3fff, the sub-page
- * offset is preserved by copying the file bytes at buf+page_off. */
-struct fp_seg {
-	uint64_t va;
-	uint64_t fileoff;
-	uint64_t filesize;
-	uint64_t vmsize;
-	vm_prot_t prot;
+/* ---- 24C69 FairPlayIOKit fallback layout (SYS-68) ----------------------------
+ * Active segment VAs, __mod_init_func address/count, and IOAESAccelerator vtable
+ * slots are loaded at runtime from /chosen/nami-ios "fairplay" (profiles/).
+ * This 24C69 table is used only as a backwards-compatible fallback if the ADT
+ * property is absent. */
+static const struct nami_ios_fp_cfg fp_default_24c69_cfg = {
+	NAMI_IOS_FP_MAGIC,
+	NAMI_IOS_FP_VERSION,
+	5u,
+	0x2a05b8u,
+	0xfffffff007f8c870ULL,
+	3u,
+	170u,
+	172u,
+	0x1du,
+	{
+		{ 0xfffffff0077b4bc0ULL, 0x0ULL,      0x48000ULL,  0x48000ULL,  VM_PROT_READ,                    0u }, /* __TEXT */
+		{ 0xfffffff009530800ULL, 0x48000ULL,  0x23c000ULL, 0x23c000ULL, VM_PROT_READ | VM_PROT_EXECUTE,  0u }, /* __TEXT_EXEC */
+		{ 0xfffffff00afe7b50ULL, 0x284000ULL, 0x4000ULL,   0x10000ULL,  VM_PROT_READ | VM_PROT_WRITE,    0u }, /* __DATA */
+		{ 0xfffffff007f8c870ULL, 0x288000ULL, 0x18000ULL,  0x18000ULL,  VM_PROT_READ | VM_PROT_WRITE,    0u }, /* __DATA_CONST */
+		{ 0xfffffff00b090000ULL, 0x2a0000ULL, 0x5b8ULL,    0x4000ULL,   VM_PROT_READ,                    0u }, /* __LINKEDIT */
+	},
 };
-static const struct fp_seg fp_segs[] = {
-	{ 0xfffffff0077b4bc0ULL, 0x0,      0x48000,  0x48000,  VM_PROT_READ },                    /* __TEXT */
-	{ 0xfffffff009530800ULL, 0x48000,  0x23c000, 0x23c000, VM_PROT_READ | VM_PROT_EXECUTE },  /* __TEXT_EXEC */
-	{ 0xfffffff00afe7b50ULL, 0x284000, 0x4000,   0x10000,  VM_PROT_READ | VM_PROT_WRITE },    /* __DATA */
-	{ 0xfffffff007f8c870ULL, 0x288000, 0x18000,  0x18000,  VM_PROT_READ | VM_PROT_WRITE },    /* __DATA_CONST */
-	{ 0xfffffff00b090000ULL, 0x2a0000, 0x5b8,    0x4000,   VM_PROT_READ },                    /* __LINKEDIT */
-};
-#define FP_NSEGS ((uint32_t)(sizeof(fp_segs) / sizeof(fp_segs[0])))
+
+static uint32_t fp_aes_caps = 0x1du;
+static void *fp_aes_custom_vtable[2 + NAMI_IOS_FP_MAX_SLOT + 1];
 
 static const struct fp_imp *
 fp_find_import(uint64_t target)
@@ -578,8 +586,37 @@ IOAESAccelerator::aes_pad171(void)
 uint32_t
 IOAESAccelerator::getCapabilities(void)
 {
-	IOLog("[FP-AES] getCapabilities -> 0x1d\n");
-	return 0x1d;
+	IOLog("[FP-AES] getCapabilities -> %#x\n", fp_aes_caps);
+	return fp_aes_caps;
+}
+
+static void
+fp_aes_apply_vtable_slots(IOAESAccelerator *aes, uint32_t perform_slot, uint32_t caps_slot)
+{
+	if (aes == NULL || (perform_slot == 170u && caps_slot == 172u)) {
+		return;
+	}
+	if (perform_slot < NAMI_IOS_FP_BASE_SLOTS || perform_slot > NAMI_IOS_FP_MAX_SLOT ||
+	    caps_slot < NAMI_IOS_FP_BASE_SLOTS || caps_slot > NAMI_IOS_FP_MAX_SLOT ||
+	    perform_slot == caps_slot) {
+		IOLog("[FP-AES] ignoring out-of-range vtable slots perform=%u caps=%u\n", perform_slot, caps_slot);
+		return;
+	}
+	void *const *orig_vptr = *(void *const **)aes;
+	void *const *orig_hdr = orig_vptr - 2;
+	/* Copy vtable header (-2..-1) + IOService base slots (0..167). */
+	memcpy(fp_aes_custom_vtable, orig_hdr, (2u + NAMI_IOS_FP_BASE_SLOTS) * sizeof(void *));
+	uint32_t max_slot = perform_slot > caps_slot ? perform_slot : caps_slot;
+	void *pad_fn = orig_vptr[168];
+	void *perform_fn = orig_vptr[170];
+	void *caps_fn = orig_vptr[172];
+	for (uint32_t s = NAMI_IOS_FP_BASE_SLOTS; s <= max_slot; s++) {
+		fp_aes_custom_vtable[2u + s] = pad_fn;
+	}
+	fp_aes_custom_vtable[2u + perform_slot] = perform_fn;
+	fp_aes_custom_vtable[2u + caps_slot] = caps_fn;
+	*(void ***)aes = &fp_aes_custom_vtable[2];
+	IOLog("[FP-AES] remapped IOAESAccelerator vtable slots perform=%u caps=%u\n", perform_slot, caps_slot);
 }
 
 extern "C" void
@@ -600,10 +637,18 @@ sweet_fp_load(void)
 		IOLog("[FP-LOADER] no IOService resource service yet\n");
 		return;
 	}
+	struct nami_ios_fp_cfg fp_cfg;
+	bool from_dt = nami_ios_fairplay_cfg(&fp_cfg);
+	if (!from_dt) {
+		fp_cfg = fp_default_24c69_cfg;
+	}
+	fp_aes_caps = fp_cfg.aes_capabilities ? fp_cfg.aes_capabilities : 0x1du;
 	fp_loaded = true;
-	IOLog("[FP-LOADER] fairplay27.bin: %llu bytes at %p\n", fsize, img);
-	if (fsize < 0x2a05b8) {
-		IOLog("[FP-LOADER] image too small (%llu)\n", fsize);
+	IOLog("[FP-LOADER] fairplay27.bin: %llu bytes at %p (cfg=%s segs=%u slots=%u/%u caps=%#x)\n",
+	    fsize, img, from_dt ? "nami-ios" : "24C69-fallback",
+	    fp_cfg.nsegs, fp_cfg.aes_perform_slot, fp_cfg.aes_caps_slot, fp_aes_caps);
+	if (fsize < (uint64_t)fp_cfg.min_filesize) {
+		IOLog("[FP-LOADER] image too small (%llu < %u)\n", fsize, fp_cfg.min_filesize);
 		nami_fw_free_file(img, fsize);
 		return;
 	}
@@ -619,8 +664,14 @@ sweet_fp_load(void)
 	    pik_set ? "loaded" : "zero",
 	    gFPgid[0], gFPgid[1], gFPgid[2], gFPgid[3], gFpaid[0], gFpaid[1], gFpaid[2], gFpaid[3]);
 
-	for (uint32_t s = 0; s < FP_NSEGS; s++) {
-		const struct fp_seg *seg = &fp_segs[s];
+	for (uint32_t s = 0; s < fp_cfg.nsegs; s++) {
+		const struct nami_ios_fp_seg *seg = &fp_cfg.segs[s];
+		if (seg->fileoff > fsize || seg->filesize > fsize - seg->fileoff) {
+			IOLog("[FP-LOADER] seg %u file range %#llx+%#llx exceeds image %llu\n",
+			    s, (unsigned long long)seg->fileoff, (unsigned long long)seg->filesize, fsize);
+			nami_fw_free_file(img, fsize);
+			return;
+		}
 		uint64_t page_base = seg->va & ~0x3fffULL;
 		uint64_t page_off = seg->va & 0x3fffULL;
 		uint64_t map_size = (page_off + seg->vmsize + 0x3fffULL) & ~0x3fffULL;
@@ -635,7 +686,7 @@ sweet_fp_load(void)
 		memcpy((uint8_t *)buf + page_off, img + seg->fileoff, seg->filesize);
 		for (uint64_t off = 0; off < map_size; off += 0x4000) {
 			pmap_paddr_t pa = kvtophys(buf + off);
-			kr = pmap_enter_options_addr(kernel_pmap, page_base + off, pa, seg->prot,
+			kr = pmap_enter_options_addr(kernel_pmap, page_base + off, pa, (vm_prot_t)seg->prot,
 			    VM_PROT_NONE, 0, TRUE, 0, NULL, 0);
 			if (kr != KERN_SUCCESS) {
 				IOLog("[FP-LOADER] pmap_enter_options_addr(%#llx) = %#x\n",
@@ -665,8 +716,8 @@ sweet_fp_load(void)
 	 * 16K page range, not the raw vmaddr -- the fileset packs segments at
 	 * non-page-aligned VAs, so a raw-vmaddr flush runs past the last mapped
 	 * page and data-aborts. */
-	for (uint32_t s = 0; s < FP_NSEGS; s++) {
-		const struct fp_seg *seg = &fp_segs[s];
+	for (uint32_t s = 0; s < fp_cfg.nsegs; s++) {
+		const struct nami_ios_fp_seg *seg = &fp_cfg.segs[s];
 		uint64_t page_base = seg->va & ~0x3fffULL;
 		uint64_t page_off = seg->va & 0x3fffULL;
 		uint64_t map_size = (page_off + seg->vmsize + 0x3fffULL) & ~0x3fffULL;
@@ -677,14 +728,14 @@ sweet_fp_load(void)
 	}
 
 	typedef void (*fp_ctor_t)(void);
-	const uint64_t *mod_init = (const uint64_t *)0xfffffff007f8c870ULL;
+	const uint64_t *mod_init = (const uint64_t *)(uintptr_t)fp_cfg.mod_init_va;
 	/* OSMetaClass::preModLoad sets up sStalled (NULL otherwise, so the class
 	 * ctors below would not register and allocClassWithName would return NULL).
 	 * Use the kernel identifier: postModLoad looks the bundle up by this name and
 	 * rejects unknown IDs with kOSMetaClassNoKext. */
 	void *metaHandle = OSMetaClass::preModLoad(kOSKextKernelIdentifier);
 	IOLog("[FP-LOADER] preModLoad(__kernel__) = %p\n", metaHandle);
-	for (uint32_t i = 0; i < 3; i++) {
+	for (uint32_t i = 0; i < fp_cfg.mod_init_count; i++) {
 		IOLog("[FP-LOADER] ctor[%u] = %#llx\n", i, (unsigned long long)mod_init[i]);
 		((fp_ctor_t)(uintptr_t)mod_init[i])();
 	}
@@ -703,6 +754,7 @@ sweet_fp_load(void)
 		} else if (aesRes == NULL) {
 			IOLog("[FP-LOADER] no resource service for IOAESAccelerator\n");
 		} else {
+			fp_aes_apply_vtable_slots(aes, fp_cfg.aes_perform_slot, fp_cfg.aes_caps_slot);
 			if (ap) {
 				OSString *aesName = OSString::withCString("IOAESAccelerator");
 				if (aesName) {

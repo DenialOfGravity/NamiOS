@@ -1,12 +1,14 @@
 /*
  * Polled UFS access for the shim, on the host ABL leaves running, gated
- * strictly on FDT discovery (`qcom,ufshc` or `jedec,ufs-2.0`).
+ * strictly on FDT discovery (`qcom,ufshc`, `google,gs101-ufs`, `samsung,exynos-ufs`,
+ * or generic `jedec,ufs-*`).
  *
  * Runs with the MMU off (all memory Device, so DMA needs no cache
  * maintenance). Takes over the transfer request list with our own buffers
- * and issues one SCSI command at a time on LUN 0. Writes are restricted to
- * the scratch area at the end of the userdata partition (ufs_scratch_*),
- * nothing else on the device is ever written.
+ * and issues one SCSI command at a time on LUN 0 with inline-crypto UTRD/PRDT
+ * bits explicitly cleared. Writes are restricted to the scratch area at the
+ * end of the userdata partition (ufs_scratch_*), nothing else on the device
+ * is ever written.
  *
  * Register layout and descriptor formats: JEDEC UFSHCI (JESD223).
  */
@@ -26,6 +28,9 @@
 #define REG_UTRLCLR	0x5c
 #define REG_UTRLRSR	0x60
 
+#define CAP_64AS	(1u << 24)
+#define CAP_CRYPTO	(1u << 28)
+#define HCE_CGE		(1u << 1)
 #define HCS_DP		(1u << 0)
 #define HCS_UTRLRDY	(1u << 1)
 
@@ -34,31 +39,69 @@
 
 static uintptr_t ufs_base;
 
+static inline void ufs_mb(void)
+{
+#ifdef __aarch64__
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+}
+
 static inline uint32_t ufs_rd(uint32_t off) { return *(volatile uint32_t *)(ufs_base + off); }
 static inline void ufs_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(ufs_base + off) = v; }
-
-struct utrd {
-	uint32_t dw0, dw1, dw2, dw3;
-	uint32_t ucdba, ucdbau;
-	uint32_t resp;		/* [31:16] response UPIU offset, [15:0] length (DWORDs) */
-	uint32_t prdt;		/* [31:16] PRDT offset (DWORDs), [15:0] entries */
-};
 
 struct ucd {
 	uint8_t cmd[512];
 	uint8_t resp[512];
-	struct {
-		uint32_t addr_lo, addr_hi, rsvd, dbc;
-	} prdt[1];
+	struct ufs_prdt_entry prdt[1];
 };
 
-static struct utrd utrl[32] __attribute__((aligned(1024)));
+static struct ufs_utrd utrl[32] __attribute__((aligned(1024)));
 static struct ucd ucd __attribute__((aligned(128)));
 static uint8_t data[XFER_BLOCKS * BLOCK] __attribute__((aligned(4096)));
 
 static int ready;
 static uint64_t part_first, part_blocks;	/* userdata, in 4K blocks */
 static uint64_t scratch_first;
+
+int ufs_fill_utrd_prdt(struct ufs_utrd *u, struct ufs_prdt_entry *p,
+		       uint64_t ucd_pa, uint64_t buf_pa, uint32_t len, int dir)
+{
+	if (!u)
+		return -1;
+	vzero(u, sizeof(*u));
+	if (p)
+		vzero(p, sizeof(*p));
+	if (len > UFS_PRDT_MAX_BYTES)
+		return -1;
+
+	/*
+	 * CT=1 (UFS storage), DD=dir (0 none, 1 mem->dev, 2 dev->mem), I=1.
+	 * Explicitly clear inline-crypto CE (bit 23), CCI ([7:0]), DUNL (dw1),
+	 * and DUNU (dw3) so controllers left with HCE.CGE=1 by ABL do not
+	 * encrypt/decrypt shim scratch or GPT reads.
+	 */
+	uint32_t dw0 = (1u << 28) | ((uint32_t)(dir & 3) << 25) | (1u << 24);
+	dw0 &= ~(UFS_UTRD_DW0_CRYPTO_EN | UFS_UTRD_DW0_CCI_MASK);
+	u->dw0 = dw0;
+	u->dw1 = 0;
+	u->dw2 = 0x0f;
+	u->dw3 = 0;
+	u->ucdba = (uint32_t)ucd_pa;
+	u->ucdbau = (uint32_t)(ucd_pa >> 32);
+	u->resp = (512u / 4) << 16 | (512u / 4);
+	if (len) {
+		if (!p)
+			return -1;
+		p->addr_lo = (uint32_t)buf_pa;
+		p->addr_hi = (uint32_t)(buf_pa >> 32);
+		p->rsvd = 0;
+		p->dbc = (len - 1u) & UFS_PRDT_DBC_MASK;
+		u->prdt = (1024u / 4) << 16 | 1u;
+	}
+	return 0;
+}
 
 /*
  * One SCSI command in slot 0. dir: 0 none, 1 data out (to the device),
@@ -69,9 +112,6 @@ static uint8_t cur_lun;	/* 0, or a W-LUN like 0xd0 for one command */
 static uint32_t scsi(const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len, int dir)
 {
 	static uint8_t tag;
-	uint8_t *u = (uint8_t *)&utrl[0];
-	for (unsigned i = 0; i < sizeof(utrl[0]); i++)
-		u[i] = 0;
 	vzero(&ucd, sizeof(ucd));
 
 	ucd.cmd[0] = 0x01;				/* COMMAND UPIU */
@@ -85,21 +125,10 @@ static uint32_t scsi(const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t l
 	for (unsigned i = 0; i < cdb_len; i++)
 		ucd.cmd[16 + i] = cdb[i];
 
-	uintptr_t ucd_pa = (uintptr_t)&ucd;
-	/* CT=UFS storage, DD 1 = memory to device, 2 = device to memory, I */
-	utrl[0].dw0 = (1u << 28) | ((uint32_t)dir << 25) | (1u << 24);
-	utrl[0].dw2 = 0x0f;
-	utrl[0].ucdba = (uint32_t)ucd_pa;
-	utrl[0].ucdbau = (uint32_t)(ucd_pa >> 32);
-	utrl[0].resp = (512u / 4) << 16 | (512u / 4);
-	if (len) {
-		uintptr_t buf_pa = (uintptr_t)buf;
-		ucd.prdt[0].addr_lo = (uint32_t)buf_pa;
-		ucd.prdt[0].addr_hi = (uint32_t)(buf_pa >> 32);
-		ucd.prdt[0].dbc = len - 1;
-		utrl[0].prdt = (1024u / 4) << 16 | 1;
-	}
-	__asm__ volatile("dsb sy" ::: "memory");
+	if (ufs_fill_utrd_prdt(&utrl[0], &ucd.prdt[0], (uint64_t)(uintptr_t)&ucd,
+			       (uint64_t)(uintptr_t)buf, len, dir) != 0)
+		return 2;
+	ufs_mb();
 
 	ufs_wr(REG_UTRLDBR, 1);
 	uint64_t start = ticks_now();
@@ -110,7 +139,7 @@ static uint32_t scsi(const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t l
 			return 1;
 		}
 	}
-	__asm__ volatile("dsb sy" ::: "memory");
+	ufs_mb();
 	ufs_wr(REG_IS, ufs_rd(REG_IS));
 	if (utrl[0].dw2 & 0xff)
 		return 0x100 | (utrl[0].dw2 & 0xff);	/* OCS */
@@ -179,11 +208,18 @@ int ufs_init(uintptr_t base)
 		return -1;
 	}
 	uint32_t cap = ufs_rd(REG_CAP), hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
-	log_printf("ufs: base=%lx ver=%x cap=%x hce=%x hcs=%x is=%x rsr=%x dbr=%x utrlba=%x:%x\n",
+	log_printf("ufs: base=%lx ver=%x cap=%x hce=%x hcs=%x is=%x rsr=%x dbr=%x utrlba=%x:%x crypto=%u/%u\n",
 		   (uint64_t)ufs_base, ufs_rd(REG_VER), cap, hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLRSR),
-		   ufs_rd(REG_UTRLDBR), ufs_rd(REG_UTRLBAU), ufs_rd(REG_UTRLBA));
+		   ufs_rd(REG_UTRLDBR), ufs_rd(REG_UTRLBAU), ufs_rd(REG_UTRLBA),
+		   (cap & CAP_CRYPTO) ? 1u : 0u, (hce & HCE_CGE) ? 1u : 0u);
 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
 		log_printf("ufs: host not enabled/ready\n");
+		return -1;
+	}
+	if (!(cap & CAP_64AS) &&
+	    (((uint64_t)(uintptr_t)utrl >> 32) || ((uint64_t)(uintptr_t)&ucd >> 32) ||
+	     ((uint64_t)(uintptr_t)data >> 32))) {
+		log_printf("ufs: host lacks 64-bit DMA (CAP_64AS=0) for shim buffers >= 4 GiB\n");
 		return -1;
 	}
 	if (ufs_rd(REG_UTRLDBR)) {

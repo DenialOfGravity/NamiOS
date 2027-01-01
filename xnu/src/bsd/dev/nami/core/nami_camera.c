@@ -906,7 +906,7 @@ nami_camera_startup(void)
 {
 	nami_poke_register_op('c', false, nami_camera_poke_c);
 }
-NAMI_STARTUP_ENTRY(235, "camera_core", nami_camera_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "camera_core", nami_camera_startup);
 #endif /* CONFIG_NAMI_BRINGUP_DEBUG */
 
 #else /* !KERNEL */

@@ -1893,13 +1893,224 @@ static const struct nami_spi_ops qcom_geni_spi_ops = {
 	.max_xfer_bytes = geni_bus_spi_max_xfer_bytes,
 };
 
+/* ---- Vendor-neutral core/nami_bus.h UART provider (SYS-70) ---- */
+
+static const struct nami_geni_uart_ops *
+geni_find_uart_by_pa(uint64_t ctrl_pa)
+{
+	if (ctrl_pa == 0) {
+		return NULL;
+	}
+	const struct nami_geni_uart_ops *found = NULL;
+	lck_mtx_lock(&geni_pool_mtx);
+	for (unsigned i = 0; i < geni_uart_n; i++) {
+		uint64_t se_pa = 0;
+		if (nami_soc_pa(geni_uarts[i].se_id, &se_pa) && se_pa == ctrl_pa) {
+			found = geni_uarts[i].ops;
+			break;
+		}
+	}
+	lck_mtx_unlock(&geni_pool_mtx);
+	if (found != NULL) {
+		return found;
+	}
+	uint64_t bt_pa = 0;
+	if (nami_soc_pa(NAMI_PA_BT_UART_SE, &bt_pa) && bt_pa == ctrl_pa) {
+		return &geni_btuart_default_ops;
+	}
+	return NULL;
+}
+
+static void *
+geni_bus_uart_open(uint64_t ctrl_pa, uint32_t baud, uint32_t flags)
+{
+	const struct nami_geni_uart_ops *u = geni_find_uart_by_pa(ctrl_pa);
+	if (u == NULL || u->open == NULL) {
+		return NULL;
+	}
+	if (u->open() != 0) {
+		return NULL;
+	}
+	if (baud != 0 && u->set_baud != NULL &&
+	    (u->get_baud == NULL || u->get_baud() != baud)) {
+		if (u->set_baud(baud) != 0) {
+			if (u->close != NULL) {
+				u->close();
+			}
+			return NULL;
+		}
+	}
+	if (u->set_flow != NULL) {
+		u->set_flow((flags & NAMI_UART_FLOW_RTS_CTS) != 0);
+	}
+	return (void *)(uintptr_t)u;
+}
+
+static void
+geni_bus_uart_shutdown(void *port)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u != NULL && u->close != NULL) {
+		u->close();
+	}
+}
+
+static void
+geni_bus_uart_close(void *port)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u != NULL && u->close != NULL) {
+		u->close();
+	}
+}
+
+static int
+geni_bus_uart_read(void *port, uint8_t *buf, size_t cap, size_t *out_n,
+    uint32_t timeout_ms, uint32_t flags)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u == NULL || u->read == NULL) {
+		return ENODEV;
+	}
+	unsigned cap_u = cap > 0x7fffffffu ? 0x7fffffffu : (unsigned)cap;
+	unsigned got = 0;
+	int err = u->read(buf, cap_u, &got, timeout_ms, (flags & NAMI_UART_IO_NONBLOCK) != 0);
+	if (err == 0) {
+		*out_n = got;
+	}
+	return err;
+}
+
+static int
+geni_bus_uart_write(void *port, const uint8_t *buf, size_t len)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u == NULL || u->write == NULL) {
+		return ENODEV;
+	}
+	size_t off = 0;
+	while (off < len) {
+		unsigned chunk = (len - off > 0x10000u) ? 0x10000u : (unsigned)(len - off);
+		int err = u->write(buf + off, chunk);
+		if (err != 0) {
+			return err;
+		}
+		off += chunk;
+	}
+	return 0;
+}
+
+static int
+geni_bus_uart_set_baud(void *port, uint32_t baud)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u == NULL || u->set_baud == NULL) {
+		return ENOTSUP;
+	}
+	return u->set_baud(baud);
+}
+
+static uint32_t
+geni_bus_uart_get_baud(void *port)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	return (u != NULL && u->get_baud != NULL) ? u->get_baud() : 0u;
+}
+
+static int
+geni_bus_uart_set_flow(void *port, uint32_t flow_flags)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u == NULL || u->set_flow == NULL) {
+		return ENOTSUP;
+	}
+	u->set_flow((flow_flags & NAMI_UART_FLOW_RTS_CTS) != 0);
+	return 0;
+}
+
+static int
+geni_bus_uart_drain(void *port, uint32_t timeout_ms)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u == NULL || u->drain == NULL) {
+		return ENOTSUP;
+	}
+	return u->drain(timeout_ms);
+}
+
+static int
+geni_bus_uart_flush(void *port, uint32_t flush_flags)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	(void)flush_flags;
+	if (u == NULL || u->flush == NULL) {
+		return ENOTSUP;
+	}
+	u->flush();
+	return 0;
+}
+
+static int
+geni_bus_uart_set_param(void *port, uint32_t key, uint32_t val)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u == NULL) {
+		return ENODEV;
+	}
+	if (key == NAMI_UART_PARAM_OVERSAMPLING && u->set_os != NULL) {
+		return u->set_os(val);
+	}
+	return ENOTSUP;
+}
+
+static int
+geni_bus_uart_get_param(void *port, uint32_t key, uint32_t *val_out)
+{
+	const struct nami_geni_uart_ops *u = (const struct nami_geni_uart_ops *)port;
+	if (u == NULL || val_out == NULL) {
+		return EINVAL;
+	}
+	if (key == NAMI_UART_PARAM_OVERSAMPLING && u->get_os != NULL) {
+		*val_out = u->get_os();
+		return 0;
+	}
+	if (key == NAMI_UART_PARAM_SIDEBAND_PIN && u->read_sw_ctrl != NULL) {
+		int v = u->read_sw_ctrl();
+		if (v < 0) {
+			return ENODEV;
+		}
+		*val_out = (uint32_t)v;
+		return 0;
+	}
+	return ENOTSUP;
+}
+
+static const struct nami_uart_ops qcom_geni_uart_ops = {
+	NAMI_OPS_INIT(NAMI_UART_OPS_ABI_VERSION, struct nami_uart_ops),
+	.name           = "qcom-geni-uart",
+	.open_by_fdt_pa = geni_bus_uart_open,
+	.shutdown       = geni_bus_uart_shutdown,
+	.close          = geni_bus_uart_close,
+	.read           = geni_bus_uart_read,
+	.write          = geni_bus_uart_write,
+	.set_baud       = geni_bus_uart_set_baud,
+	.get_baud       = geni_bus_uart_get_baud,
+	.set_flow       = geni_bus_uart_set_flow,
+	.drain          = geni_bus_uart_drain,
+	.flush          = geni_bus_uart_flush,
+	.set_param      = geni_bus_uart_set_param,
+	.get_param      = geni_bus_uart_get_param,
+	.ready          = NULL,
+};
+
 static void
 nami_geni_bus_startup(void)
 {
 	(void)nami_i2c_register(&qcom_geni_i2c_ops);
 	(void)nami_spi_register(&qcom_geni_spi_ops);
+	(void)nami_uart_register(&qcom_geni_uart_ops);
 }
-NAMI_STARTUP_ENTRY(6, "qcom-geni-bus", nami_geni_bus_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "qcom-geni-bus", nami_geni_bus_startup);
 
 #endif /* KERNEL */
 #endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

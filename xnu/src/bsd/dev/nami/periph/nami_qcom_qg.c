@@ -4,7 +4,7 @@
  * Moved out of base-kernel iokit/Kernel/arm/nami/NamiBattery.cpp into the
  * NamiPMICQcom drop-in kext so generic NamiBattery has zero Qualcomm/SPMI
  * dependencies. Registers versioned struct nami_fuelgauge_ops early via
- * STARTUP(TUNABLES, ...) before NamiBattery::start().
+ * NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, ...) before NamiBattery::start().
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
@@ -13,13 +13,13 @@
 #include <stdint.h>
 #include <sys/errno.h>
 #include <libkern/libkern.h>
-#include <kern/startup.h>
 
 #include "nami_battery.h"
 #include "nami_battery_profile.h"
 #include "nami_charge_model.h"
 #include "nami_fdt.h"
 #include "nami_pmic.h"
+#include "nami_startup.h"
 #include <pexpert/arm64/nami_board.h>
 
 #define QG_SAVE_SLOTS    2u
@@ -454,6 +454,6 @@ nami_qcom_qg_register_early(void)
 {
 	(void)nami_fuelgauge_register(&nami_qcom_qg_ops);
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, nami_qcom_qg_register_early);
+NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "qcom-qg", nami_qcom_qg_register_early);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

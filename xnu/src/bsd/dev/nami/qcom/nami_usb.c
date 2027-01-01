@@ -4008,5 +4008,5 @@ sweet_usb_startup(void)
 	nami_log_register_netlog(&sweet_usb_netlog_ops);
 	sweet_usb_probe();
 }
-NAMI_STARTUP_ENTRY(260, "usb", sweet_usb_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "usb", sweet_usb_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

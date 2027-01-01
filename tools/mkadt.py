@@ -432,7 +432,8 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'cpu-name', 'wlan-board-data',
-    'boot-fish', 'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
+    'boot-fish', 'audio-cfg', 'audio-mic-codec', 'audio-mic-codec-addr', 'audio-mic-codec-reset-pin',
+    'audio-mic-codec-ldo', 'battery-profile', 'default-boot-args', 'pmic-volup',
     'display-panel', 'panel-width-mm', 'panel-height-mm',
     'tlmm-pin-tiles', 'geni-clk-override', 'ab-backend',
 })
@@ -850,6 +851,16 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=N
     fw = device_data.get('firmware') or {}
     if fw.get('wlan_board_data'):
         props.append(('wlan-board-data', cstr(str(fw['wlan_board_data']))))
+    buttons_cfg = device_data.get('buttons') or {}
+    pmic_volup = buttons_cfg.get('pmic_volup')
+    if pmic_volup is not None:
+        if not isinstance(pmic_volup, (list, tuple)) or len(pmic_volup) not in (2, 3):
+            raise ValueError(f'[buttons].pmic_volup must be [sid, gpio_base] or [sid, gpio_base, active_low], got {pmic_volup!r}')
+        sid_v, gpio_v = int(pmic_volup[0]), int(pmic_volup[1])
+        alow_v = int(pmic_volup[2]) if len(pmic_volup) == 3 else 1
+        if sid_v < 0 or sid_v > 0xf or gpio_v <= 0 or gpio_v > 0xffff:
+            raise ValueError(f'[buttons].pmic_volup out of range: {pmic_volup!r}')
+        props.append(('pmic-volup', u32(sid_v, gpio_v, 1 if alow_v else 0)))
     audio = device_data.get('audio') or {}
     if audio:
         words = (
@@ -866,6 +877,15 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=N
         props.append(('audio-cfg', u32(*words)))
         if audio.get('mic_codec'):
             props.append(('audio-mic-codec', cstr(str(audio['mic_codec']))))
+        if 'mic_codec_addr' in audio:
+            props.append(('audio-mic-codec-addr', u32(int(audio['mic_codec_addr']))))
+        if 'mic_codec_reset_pin' in audio:
+            props.append(('audio-mic-codec-reset-pin', u32(int(audio['mic_codec_reset_pin']))))
+        if 'mic_codec_ldo_sid' in audio or 'mic_codec_ldo_periph' in audio:
+            props.append((
+                'audio-mic-codec-ldo',
+                u32(int(audio.get('mic_codec_ldo_sid', 0)), int(audio.get('mic_codec_ldo_periph', 0))),
+            ))
     batt = device_data.get('battery') or {}
     if batt:
         props.append(('battery-profile', pack_battery_profile(batt)))

@@ -523,7 +523,7 @@ nami_panel_s6e3hc2_register_early(void)
 {
 	(void)nami_panel_s6e3hc2_register();
 }
-NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "panel-s6e3hc2", nami_panel_s6e3hc2_register_early);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PROFILE, "panel-s6e3hc2", nami_panel_s6e3hc2_register_early);
 #endif
 
 #endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

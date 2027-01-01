@@ -1638,6 +1638,6 @@ sweet_rpmh_startup(void)
 	nami_pmem_register_rpmh(sweet_rpmh_vote);
 #endif
 }
-NAMI_STARTUP_ENTRY(35, "rpmh_hooks", sweet_rpmh_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "rpmh_hooks", sweet_rpmh_startup);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

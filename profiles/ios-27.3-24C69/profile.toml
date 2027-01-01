@@ -53,3 +53,18 @@ site = [
   { feature = "gnss-ice", addr = 0x1882e8, words = [0xd503237f, 0xa9bf7bfd, 0x910003fd, 0x97fb2dd8, 0x370000e0, 0x97fb2d1d] },
   { feature = "gnss-qmi", addr = 0x23d910, words = [0xd503237f, 0xa9bf7bfd, 0x910003fd, 0x97f8572d, 0x34000060, 0x97f857c8] },
 ]
+
+[fairplay]
+min_filesize = 0x2a05b8
+mod_init_va = 0xfffffff007f8c870
+mod_init_count = 3
+aes_perform_slot = 170
+aes_caps_slot = 172
+aes_capabilities = 0x1d
+seg = [
+  { name = "__TEXT", va = 0xfffffff0077b4bc0, fileoff = 0x0, filesize = 0x48000, vmsize = 0x48000, prot = 1 },
+  { name = "__TEXT_EXEC", va = 0xfffffff009530800, fileoff = 0x48000, filesize = 0x23c000, vmsize = 0x23c000, prot = 5 },
+  { name = "__DATA", va = 0xfffffff00afe7b50, fileoff = 0x284000, filesize = 0x4000, vmsize = 0x10000, prot = 3 },
+  { name = "__DATA_CONST", va = 0xfffffff007f8c870, fileoff = 0x288000, filesize = 0x18000, vmsize = 0x18000, prot = 3 },
+  { name = "__LINKEDIT", va = 0xfffffff00b090000, fileoff = 0x2a0000, filesize = 0x5b8, vmsize = 0x4000, prot = 1 },
+]

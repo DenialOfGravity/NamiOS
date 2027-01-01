@@ -7658,5 +7658,5 @@ sweet_modem_register(void)
 	(void)nami_audio_register_voice_modem(&sweet_qmux_voice_ops);
 	(void)sbb_register_modem_ops(&sweet_modem_ops);
 }
-NAMI_STARTUP_ENTRY(184, "bb_modem", sweet_modem_register);   /* before "bb" (185) starts the link */
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "bb_modem", sweet_modem_register); /* notifies deferred "bb" via sbb_register_modem_ops() */
 #endif /* ARM64_BOARD_CONFIG_NAMI */

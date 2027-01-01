@@ -2278,5 +2278,5 @@ sweet_sensors_startup(void)
 	nami_sensors_register(&qcom_sensor_ops);
 	sweet_sensors_init();
 }
-NAMI_STARTUP_ENTRY(130, "sensors", sweet_sensors_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "sensors", sweet_sensors_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

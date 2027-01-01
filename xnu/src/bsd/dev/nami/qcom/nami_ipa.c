@@ -2636,5 +2636,5 @@ sweet_ipa_register_sleep(void)
 {
 	nami_sleep_register_driver(&sweet_ipa_sleep_ops);
 }
-NAMI_STARTUP_ENTRY(187, "ipa_sleep", sweet_ipa_register_sleep);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "ipa_sleep", sweet_ipa_register_sleep);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

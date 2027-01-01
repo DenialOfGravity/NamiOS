@@ -28,13 +28,15 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
-#include <kern/locks.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
-extern void IOSleep(unsigned milliseconds);
-#include "nami_qcom_soc.h"
+#include "nami_pmic.h"
+#include "nami_cpufreq.h"
+#include "nami_battery.h"
+#include "nami_sleep.h"
+#include "nami_startup.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_charge_model.h"
 #include "nami_cpufreq.h"
@@ -107,7 +109,7 @@ chg_probe_fdt_once(void)
 		return chg_hw.ok;
 	}
 	while (__atomic_exchange_n(&chg_probe_lock, 1u, __ATOMIC_ACQUIRE)) {
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	if (__atomic_load_n(&chg_hw.probed, __ATOMIC_RELAXED)) {
 		bool ok = chg_hw.ok;
@@ -286,34 +288,34 @@ chg_probe_fdt_once(void)
 	};
 	for (unsigned i = 0; i < sizeof(smb_bases) / sizeof(smb_bases[0]); i++) {
 		if (smb_bases[i] != 0) {
-			(void)nami_spmi_register_range(chg_hw.smb_sid, smb_bases[i], smb_bases[i] | 0xffu,
-			    NAMI_SPMI_PERM_READ);
+			(void)nami_pmic_register_range(chg_hw.smb_sid, smb_bases[i], smb_bases[i] | 0xffu,
+			    NAMI_PMIC_PERM_READ);
 		}
 	}
 	/* Writable SMB5 charger control registers (gated by sweetchg=1 / nami.power.chg=1). */
-	(void)nami_spmi_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x42u, chg_hw.chgr_base + 0x42u, NAMI_SPMI_PERM_WRITE);
-	(void)nami_spmi_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x61u, chg_hw.chgr_base + 0x61u, NAMI_SPMI_PERM_WRITE);
-	(void)nami_spmi_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x67u, chg_hw.chgr_base + 0x68u, NAMI_SPMI_PERM_WRITE);
-	(void)nami_spmi_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x70u, chg_hw.chgr_base + 0x70u, NAMI_SPMI_PERM_WRITE);
-	(void)nami_spmi_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x40u,  chg_hw.usb_base + 0x42u,  NAMI_SPMI_PERM_WRITE);
-	(void)nami_spmi_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x65u,  chg_hw.usb_base + 0x66u,  NAMI_SPMI_PERM_WRITE);
-	(void)nami_spmi_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x70u,  chg_hw.usb_base + 0x70u,  NAMI_SPMI_PERM_WRITE);
+	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x42u, chg_hw.chgr_base + 0x42u, NAMI_PMIC_PERM_WRITE);
+	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x61u, chg_hw.chgr_base + 0x61u, NAMI_PMIC_PERM_WRITE);
+	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x67u, chg_hw.chgr_base + 0x68u, NAMI_PMIC_PERM_WRITE);
+	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x70u, chg_hw.chgr_base + 0x70u, NAMI_PMIC_PERM_WRITE);
+	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x40u,  chg_hw.usb_base + 0x42u,  NAMI_PMIC_PERM_WRITE);
+	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x65u,  chg_hw.usb_base + 0x66u,  NAMI_PMIC_PERM_WRITE);
+	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x70u,  chg_hw.usb_base + 0x70u,  NAMI_PMIC_PERM_WRITE);
 	if (chg_hw.has_bcl) {
-		(void)nami_spmi_register_range(chg_hw.bcl_sid, chg_hw.bcl_base, chg_hw.bcl_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
+		(void)nami_pmic_register_range(chg_hw.bcl_sid, chg_hw.bcl_base, chg_hw.bcl_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
 	}
 	if (chg_hw.has_adc) {
-		(void)nami_spmi_register_range(chg_hw.adc_sid, chg_hw.adc_base, chg_hw.adc_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
-		(void)nami_spmi_register_range(chg_hw.adc_sid, chg_hw.adc_base + 0x42u, chg_hw.adc_base + 0x47u,
-		    NAMI_SPMI_PERM_WRITE_QUIET);
+		(void)nami_pmic_register_range(chg_hw.adc_sid, chg_hw.adc_base, chg_hw.adc_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
+		(void)nami_pmic_register_range(chg_hw.adc_sid, chg_hw.adc_base + 0x42u, chg_hw.adc_base + 0x47u,
+		    NAMI_PMIC_PERM_WRITE_QUIET);
 	}
 	if (chg_hw.has_qg) {
-		(void)nami_spmi_register_range(chg_hw.qg_sid, chg_hw.qg_base, chg_hw.qg_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
+		(void)nami_pmic_register_range(chg_hw.qg_sid, chg_hw.qg_base, chg_hw.qg_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
 		if (chg_hw.sdam_base != 0) {
-			(void)nami_spmi_register_range(chg_hw.qg_sid, chg_hw.sdam_base, chg_hw.sdam_base | 0xffu,
-			    NAMI_SPMI_PERM_READ);
+			(void)nami_pmic_register_range(chg_hw.qg_sid, chg_hw.sdam_base, chg_hw.sdam_base | 0xffu,
+			    NAMI_PMIC_PERM_READ);
 		}
 	}
 
@@ -385,7 +387,7 @@ chg_rd(unsigned addr, uint8_t *v)
 	if (!chg_resolve_addr(addr, &sid, &real)) {
 		return false;
 	}
-	return sweet_spmi_read(sid, real, v) == 0;
+	return nami_pmic_read(sid, real, v) == 0;
 }
 
 static int
@@ -395,7 +397,7 @@ chg_wr_raw(unsigned addr, uint8_t val)
 	if (!chg_resolve_addr(addr, &sid, &real)) {
 		return -1;
 	}
-	return sweet_spmi_write(sid, real, val);
+	return nami_pmic_write(sid, real, val);
 }
 
 /* Write if different; true if the register now holds the value. */
@@ -409,7 +411,7 @@ chg_set(unsigned addr, uint8_t val)
 	if (cur == val) {
 		return true;
 	}
-	if (!sweet_spmi_write_enabled()) {
+	if (!nami_pmic_write_enabled()) {
 		return false;
 	}
 	/* PWR-21: a voltage step or recharge needs writes for as long as the phone is up, so the budget refills. */
@@ -469,8 +471,7 @@ static bool k9_tick(void);     /* 1123 */
  * 1875 mV. The QG's SDAM copy of the temperature (0xb148) is only written by Android's driver, so it is
  * frozen here; the thermistor itself is ADC channel 0x4a (100 k pull-up).
  */
-static LCK_GRP_DECLARE(adc_grp, "sweet_adc5");
-static LCK_MTX_DECLARE(adc_mtx, &adc_grp);
+static nami_kpi_mtx_t adc_mtx;
 
 /* Raw code -> *mv at the ADC pin; ratiometric for thermistors, absolute for voltages. */
 static int
@@ -482,15 +483,15 @@ adc_read(unsigned channel, bool therm, int *mv)
 	const uint8_t set[6] = { therm ? 0x18 : 0x28, 0x80, (uint8_t)channel, therm ? 2 : 0, 0x80, 0x80 };
 	int ret = -1;
 	uint8_t st = 0, lo = 0, hi = 0;
-	lck_mtx_lock(&adc_mtx);
+	nami_kpi_mtx_lock(adc_mtx);
 	for (unsigned i = 0; i < sizeof(set); i++) {
-		if (nami_spmi_write_quiet(chg_hw.adc_sid, chg_hw.adc_base + 0x42u + i, set[i]) != 0) {
+		if (nami_pmic_write_quiet(chg_hw.adc_sid, chg_hw.adc_base + 0x42u + i, set[i]) != 0) {
 			goto out;
 		}
 	}
 	for (unsigned i = 0; i < 50; i++) {
-		IOSleep(2);
-		if (sweet_spmi_read(chg_hw.adc_sid, chg_hw.adc_base + 0x08u, &st) != 0) {
+		nami_kpi_sleep_ms(2);
+		if (nami_pmic_read(chg_hw.adc_sid, chg_hw.adc_base + 0x08u, &st) != 0) {
 			goto out;
 		}
 		if ((st & 3) == 1) {
@@ -498,8 +499,8 @@ adc_read(unsigned channel, bool therm, int *mv)
 		}
 	}
 	if ((st & 3) == 1 &&
-	    sweet_spmi_read(chg_hw.adc_sid, chg_hw.adc_base + 0x50u, &lo) == 0 &&
-	    sweet_spmi_read(chg_hw.adc_sid, chg_hw.adc_base + 0x51u, &hi) == 0) {
+	    nami_pmic_read(chg_hw.adc_sid, chg_hw.adc_base + 0x50u, &lo) == 0 &&
+	    nami_pmic_read(chg_hw.adc_sid, chg_hw.adc_base + 0x51u, &hi) == 0) {
 		unsigned code = lo | ((unsigned)hi << 8);
 		if (code != 0x8000) {
 			*mv = (int)((int64_t)(int16_t)code * 1875 / 0x70e4);
@@ -507,8 +508,8 @@ adc_read(unsigned channel, bool therm, int *mv)
 		}
 	}
 out:
-	(void)nami_spmi_write_quiet(chg_hw.adc_sid, chg_hw.adc_base + 0x46u, 0);
-	lck_mtx_unlock(&adc_mtx);
+	(void)nami_pmic_write_quiet(chg_hw.adc_sid, chg_hw.adc_base + 0x46u, 0);
+	nami_kpi_mtx_unlock(adc_mtx);
 	return ret;
 }
 
@@ -517,7 +518,7 @@ out:
  * more than 5 C away from the last (within 30 s) that a second conversion does not confirm.
  */
 int sweet_battery_temperature(int *c10);
-static LCK_MTX_DECLARE(bt_mtx, &adc_grp);
+static nami_kpi_mtx_t bt_mtx;
 static struct {
 	uint64_t when;
 	int c10, mv;
@@ -530,10 +531,10 @@ int
 sweet_battery_temperature(int *c10)
 {
 	uint64_t now = mach_continuous_time(), ns;
-	if (!chg_probe_fdt_once() || !chg_hw.has_adc || sweet_spmi_init() != 0) {
+	if (!chg_probe_fdt_once() || !chg_hw.has_adc || nami_pmic_init() != 0) {
 		return -1;
 	}
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	absolutetime_to_nanoseconds(now - bt.when, &ns);
 	if (!bt.when || ns > 4 * NSEC_PER_SEC) {
 		int mv = 0, a = 0, b = 0;
@@ -557,7 +558,7 @@ sweet_battery_temperature(int *c10)
 	bool ok = bt.ok;
 	/* pretending is for a cell that really is at 20..42 C, where every other row of the policy is stricter */
 	*c10 = bt_test && ok && bt.c10 >= 2000 && bt.c10 < 4200 ? bt_test : bt.c10;
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	return ok ? 0 : -1;
 }
 
@@ -589,8 +590,7 @@ extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int m
 static int bcl_throttle = -1;   /* -1 = init from boot-arg sweetbcl (default 1) */
 static int bcl_test_lvl = 0;    /* synthetic test level 0..2 via kern.sweet_bcl_test */
 static int bcl_level = 0;
-static LCK_GRP_DECLARE(bcl_grp, "sweet_bcl");
-static LCK_MTX_DECLARE(bcl_lock, &bcl_grp);
+static nami_kpi_mtx_t bcl_lock;
 static uint32_t bcl_trips = 0;
 static uint32_t bcl_cool_ticks = 0;
 static uint8_t bcl_last_en = 0, bcl_last_irq = 0;
@@ -612,7 +612,7 @@ bcl_apply_level_locked(int nlvl, const char *why)
 	    bcl_level, nlvl, bcl_last_mv, bcl_last_ma, why, cap_str);
 	bcl_level = nlvl;
 	for (unsigned d = 0; d < ndom; d++) {
-		(void)sweet_cpufreq_bcl_cap(d, nami_bcl_cap_khz_for_dom(nlvl, d, ndom));
+		(void)nami_cpufreq_bcl_cap(d, nami_bcl_cap_khz_for_dom(nlvl, d, ndom));
 	}
 }
 
@@ -623,7 +623,7 @@ sweet_bcl_tick(void)
 	bool ok = chg_rd(0x1d46, &en) && chg_rd(0x1d08, &irq) &&
 	    chg_rd(0x1d76, &vr) && chg_rd(0x1d86, &ir) && chg_rd(0x4805, &sub);
 
-	lck_mtx_lock(&bcl_lock);
+	nami_kpi_mtx_lock(bcl_lock);
 	if (bcl_throttle < 0) {
 		int v = 1;
 		PE_parse_boot_argn("sweetbcl", &v, sizeof(v));
@@ -638,17 +638,17 @@ sweet_bcl_tick(void)
 	if (!bcl_throttle) {
 		bcl_cool_ticks = 0;
 		bcl_apply_level_locked(0, "disabled");
-		lck_mtx_unlock(&bcl_lock);
+		nami_kpi_mtx_unlock(bcl_lock);
 		return;
 	}
 	if (bcl_test_lvl > 0) {
 		bcl_cool_ticks = 0;
 		bcl_apply_level_locked(bcl_test_lvl, "test");
-		lck_mtx_unlock(&bcl_lock);
+		nami_kpi_mtx_unlock(bcl_lock);
 		return;
 	}
 	if (!ok || !(en & 0x80) || bcl_last_mv < 0) {
-		lck_mtx_unlock(&bcl_lock);
+		nami_kpi_mtx_unlock(bcl_lock);
 		return;
 	}
 	int disch_ma = bcl_last_ma > 0 ? bcl_last_ma : 0;
@@ -683,16 +683,16 @@ sweet_bcl_tick(void)
 		bcl_cool_ticks = 0;
 	}
 	bcl_apply_level_locked(want, want > bcl_level ? "trip" : "recovered");
-	lck_mtx_unlock(&bcl_lock);
+	nami_kpi_mtx_unlock(bcl_lock);
 }
 
 static int
 sysctl_sweet_bcl_throttle SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	lck_mtx_lock(&bcl_lock);
+	nami_kpi_mtx_lock(bcl_lock);
 	int val = bcl_throttle < 0 ? 1 : bcl_throttle;
-	lck_mtx_unlock(&bcl_lock);
+	nami_kpi_mtx_unlock(bcl_lock);
 	int changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
@@ -701,26 +701,24 @@ sysctl_sweet_bcl_throttle SYSCTL_HANDLER_ARGS
 	if (val != 0 && val != 1) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&bcl_lock);
+	nami_kpi_mtx_lock(bcl_lock);
 	bcl_throttle = val;
 	if (!val) {
 		bcl_test_lvl = 0;
 		bcl_cool_ticks = 0;
 		bcl_apply_level_locked(0, "sysctl-off");
 	}
-	lck_mtx_unlock(&bcl_lock);
+	nami_kpi_mtx_unlock(bcl_lock);
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, bcl_throttle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_bcl_throttle, "I", "PWR-10: PM7250B BCL active CPU frequency capping (1=on, 0=off)");
 
 static int
 sysctl_sweet_bcl_test SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	lck_mtx_lock(&bcl_lock);
+	nami_kpi_mtx_lock(bcl_lock);
 	int val = bcl_test_lvl;
-	lck_mtx_unlock(&bcl_lock);
+	nami_kpi_mtx_unlock(bcl_lock);
 	int changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
@@ -729,39 +727,35 @@ sysctl_sweet_bcl_test SYSCTL_HANDLER_ARGS
 	if (val < 0 || val > 2) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&bcl_lock);
+	nami_kpi_mtx_lock(bcl_lock);
 	bcl_test_lvl = val;
 	bcl_cool_ticks = 0;
 	if (bcl_throttle != 0) {
 		bcl_apply_level_locked(val, val ? "sysctl-test" : "sysctl-test-clear");
 	}
-	lck_mtx_unlock(&bcl_lock);
+	nami_kpi_mtx_unlock(bcl_lock);
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, bcl_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_bcl_test, "I", "PWR-10: force synthetic BCL throttle level (0=live, 1=warn, 2=crit)");
 
 static int
 sysctl_sweet_bcl_state SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[160];
-	lck_mtx_lock(&bcl_lock);
+	nami_kpi_mtx_lock(bcl_lock);
 	int thr = bcl_throttle < 0 ? 1 : bcl_throttle;
 	int lvl = bcl_level;
 	int tst = bcl_test_lvl;
 	uint32_t trips = bcl_trips;
 	int mv = bcl_last_mv, ma = bcl_last_ma;
 	uint8_t en = bcl_last_en, irq = bcl_last_irq;
-	lck_mtx_unlock(&bcl_lock);
+	nami_kpi_mtx_unlock(bcl_lock);
 	char cap_str[64];
 	nami_bcl_format_caps_mhz(lvl, nami_cpufreq_ndom(), cap_str, sizeof(cap_str));
 	snprintf(buf, sizeof(buf), "on=%d level=%d test=%d trips=%u v=%dmV i=%+dmA en=%02x irq=%02x cap=%sMHz",
 	    thr, lvl, tst, trips, mv, ma, en, irq, cap_str);
 	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, bcl_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_bcl_state, "A", "PWR-10: PM7250B BCL throttling state and counters");
 
 void
 sweet_charger_tick(void)
@@ -820,10 +814,10 @@ sweet_charger_tick(void)
 	if (fv_want != fv) {
 		ok &= chg_set(0x1070, (uint8_t)fv_want);
 	}
-	if (changed || (!ok && sweet_spmi_write_enabled() && (chg.ticks % 12) == 0)) {
+	if (changed || (!ok && nami_pmic_write_enabled() && (chg.ticks % 12) == 0)) {
 		printf("SWEET CHG: plugged %s (APSD %02x) %s (snk %02x)%s -> ICL %s%u mA, FCC %u mA, FV %u mV: %s\n",
 		    chg.src, apsd, chg_rp_name(snk), snk, hot ? " HOT" : "", icl ? "" : "hardware ", icl ? icl : 500,
-		    fcc, 3600 + fv_want * 10, !sweet_spmi_write_enabled() ? "dry run (sweetchg=0)" :
+		    fcc, 3600 + fv_want * 10, !nami_pmic_write_enabled() ? "dry run (sweetchg=0)" :
 		    ok ? "applied" : "NOT all applied");
 	}
 }
@@ -887,7 +881,7 @@ sweet_charger_dump(void)
 	printf("SWEET CHG: FCC %u mA, FV %u mV, JEITA_EN %02x zone %s, die %02x, temp-range %02x, WD_CFG %02x SBB %02x; "
 	    "battery %d mV %d mA; writes %s, %u done; policy ICL %u FCC %u FV %u\n", fcc * 50u, 3600u + fv * 10u, jeita,
 	    (st7 & 0x08) ? "too-hot" : (st7 & 0x04) ? "too-cold" : (st7 & 0x20) ? "soft-hot" : (st7 & 0x10) ? "soft-cold" :
-	    "normal", die, range, wd, sbb, mv, ma, sweet_spmi_write_enabled() ? "ENABLED" : "off (sweetchg=0)", chg.writes,
+	    "normal", die, range, wd, sbb, mv, ma, nami_pmic_write_enabled() ? "ENABLED" : "off (sweetchg=0)", chg.writes,
 	    chg.icl, chg.fcc, chg.fv ? 3600 + chg.fv * 10 : 0);
 }
 
@@ -918,8 +912,7 @@ sweet_charger_dump(void)
  * Every write is read back and logged by sweet_spmi_write(). "SWEET CHG30:" every 30 s while kern.sweet_chg=1.
  * kern.sweet_chg_dump=1: read-only dump of SID 2 peripherals 0x10 0x11 0x12 0x13 0x15 0x16 (0x00-0xff) + "w chg".
  */
-static LCK_GRP_DECLARE(k9_grp, "sweet_chg");
-static LCK_MTX_DECLARE(k9_mtx, &k9_grp);
+static nami_kpi_mtx_t k9_mtx;
 static int k9_on = 1;
 static int k9_sdp_ma = 900;
 static int k9_rp3_ma = 2000;            /* PWR-04: Type-C Rp 3.0 A input limit (1500..3000 mA, default 2000; AICL stays on) */
@@ -1073,7 +1066,7 @@ k9_cell(bool hot)
 			k9.recharged = now;
 			printf("SWEET CHG: recharge at %d.%02d %% (%d mV, FV %u mV)\n", soc / 100, soc % 100, mv, w.fv_mv);
 			(void)chg_enable(false);
-			IOSleep(50);
+			nami_kpi_sleep_ms(50);
 		}
 		ok &= chg_enable(true);
 	}
@@ -1106,7 +1099,7 @@ chg_test_poll(void)
 	if (!__atomic_load_n(&chg_test.addr, __ATOMIC_RELAXED)) {
 		return;
 	}
-	lck_mtx_lock(&k9_mtx);
+	nami_kpi_mtx_lock(k9_mtx);
 	if (chg_test.addr) {
 		int mv = 0, ma = 0, c10 = 0, soc = __atomic_load_n(&chg_soc, __ATOMIC_RELAXED);
 		const char *why = NULL;
@@ -1123,7 +1116,7 @@ chg_test_poll(void)
 			(void)chg_test_end(why);
 		}
 	}
-	lck_mtx_unlock(&k9_mtx);
+	nami_kpi_mtx_unlock(k9_mtx);
 }
 
 static void
@@ -1169,22 +1162,22 @@ static bool
 k9_tick(void)
 {
 	if (__atomic_load_n(&k9_on, __ATOMIC_RELAXED) && !__atomic_load_n(&k9_saved, __ATOMIC_RELAXED)) {
-		if (sweet_spmi_init() != 0) {
+		if (nami_pmic_init() != 0) {
 			return false;
 		}
 	}
-	lck_mtx_lock(&k9_mtx);
+	nami_kpi_mtx_lock(k9_mtx);
 	if (!k9_on) {
-		lck_mtx_unlock(&k9_mtx);
+		nami_kpi_mtx_unlock(k9_mtx);
 		return false;
 	}
 	if (!k9_saved) {
 		if (!k9_save()) {
 			k9_on = 0;
-			lck_mtx_unlock(&k9_mtx);
+			nami_kpi_mtx_unlock(k9_mtx);
 			return false;
 		}
-		sweet_spmi_write_runtime(1);
+		nami_pmic_write_runtime(1);
 		k9_ticks = 0;
 		k9.plugged = false;
 		k9.icl = k9.fcc = 0;
@@ -1195,7 +1188,7 @@ k9_tick(void)
 	uint8_t usbin, apsd_st, apsd, snk, st7, die, range;
 	if (!chg_rd(0x1310, &usbin) || !chg_rd(0x1307, &apsd_st) || !chg_rd(0x1308, &apsd) ||
 	    !chg_rd(0x1506, &snk) || !chg_rd(0x100d, &st7) || !chg_rd(0x1607, &die) || !chg_rd(0x1606, &range)) {
-		lck_mtx_unlock(&k9_mtx);
+		nami_kpi_mtx_unlock(k9_mtx);
 		return true;
 	}
 	bool log30 = (k9_ticks++ % 6) == 0;
@@ -1264,7 +1257,7 @@ out:
 	if (log30) {
 		k9_line();
 	}
-	lck_mtx_unlock(&k9_mtx);
+	nami_kpi_mtx_unlock(k9_mtx);
 	return true;
 }
 
@@ -1280,16 +1273,16 @@ sysctl_sweet_chg SYSCTL_HANDLER_ARGS
 	if (value != 0 && value != 1) {
 		return EINVAL;
 	}
-	if (sweet_spmi_init() != 0) {
+	if (nami_pmic_init() != 0) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&k9_mtx);
+	nami_kpi_mtx_lock(k9_mtx);
 	if (value && !k9_on) {
 		if (!k9_save()) {
-			lck_mtx_unlock(&k9_mtx);
+			nami_kpi_mtx_unlock(k9_mtx);
 			return EIO;
 		}
-		sweet_spmi_write_runtime(1);
+		nami_pmic_write_runtime(1);
 		k9_on = 1;
 		k9_ticks = 0;
 		k9.plugged = false;
@@ -1299,19 +1292,17 @@ sysctl_sweet_chg SYSCTL_HANDLER_ARGS
 		    k9_sdp_ma, chg_fcc_max_ma());
 	} else if (!value && k9_on) {
 		if (chg_test.addr && !chg_test_end("kern.sweet_chg=0")) {
-			lck_mtx_unlock(&k9_mtx);
+			nami_kpi_mtx_unlock(k9_mtx);
 			return EIO;
 		}
 		k9_on = 0;
 		k9_restore(true, "kern.sweet_chg=0");
-		sweet_spmi_write_runtime(0);
+		nami_pmic_write_runtime(0);
 		k9.plugged = false;
 	}
-	lck_mtx_unlock(&k9_mtx);
+	nami_kpi_mtx_unlock(k9_mtx);
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, chg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_chg, "I",
-    "1123: 1 = kernel keeps USB charging set up (ICL from port type, FCC <= ABL, default); 0 = ABL's setup");
 
 static int
 sysctl_sweet_chg_sdp_ma SYSCTL_HANDLER_ARGS
@@ -1329,8 +1320,6 @@ sysctl_sweet_chg_sdp_ma SYSCTL_HANDLER_ARGS
 	printf("SWEET CHG: 1123 SDP input limit %d mA%s\n", value, value > 500 ? " (above USB 2.0; AICL still on)" : "");
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, chg_sdp_ma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_chg_sdp_ma,
-    "I", "1123: SDP (PC port) input limit with kern.sweet_chg=1: 500 (hardware) .. 900 mA (default 900)");
 
 static int
 sysctl_sweet_chg_rp3_ma SYSCTL_HANDLER_ARGS
@@ -1348,8 +1337,6 @@ sysctl_sweet_chg_rp3_ma SYSCTL_HANDLER_ARGS
 	printf("SWEET CHG: PWR-04 Type-C Rp 3.0 A input limit %d mA (AICL stays on)\n", value);
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, chg_rp3_ma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_chg_rp3_ma,
-    "I", "PWR-04: Type-C Rp 3.0 A input limit with kern.sweet_chg=1: 1500..3000 mA (default 2000)");
 
 /*
  * PWR-04, PWR-21: what the port offers, for SweetBattery (iOS AdapterDetails): its advertised current (not the
@@ -1361,7 +1348,7 @@ int
 sweet_charger_get_adapter(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc)
 {
 	uint8_t usbin = 0, apsd_st = 0, apsd = 0, snk = 0;
-	if (sweet_spmi_init() != 0 || !chg_rd(0x1310, &usbin) || !chg_rd(0x1307, &apsd_st) ||
+	if (nami_pmic_init() != 0 || !chg_rd(0x1310, &usbin) || !chg_rd(0x1307, &apsd_st) ||
 	    !chg_rd(0x1308, &apsd) || !chg_rd(0x1506, &snk)) {
 		return -1;
 	}
@@ -1401,7 +1388,7 @@ static int
 sysctl_sweet_chg_state SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	if (sweet_spmi_init() != 0) {
+	if (nami_pmic_init() != 0) {
 		return ENXIO;
 	}
 	uint8_t st1 = 0, fcc = 0, fv = 0, st7 = 0, icfg = 0, iclst = 0, aicl = 0;
@@ -1456,8 +1443,6 @@ sysctl_sweet_chg_state SYSCTL_HANDLER_ARGS
 	    (dcin & 0x10) ? 1 : 0, dcin_icl * 50u, bcl_str);
 	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, chg_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_chg_state, "A", "PWR-04: PM7250B charger, Type-C, battery, and PD PHY status");
 
 static int
 sysctl_sweet_chg_dump SYSCTL_HANDLER_ARGS
@@ -1468,7 +1453,7 @@ sysctl_sweet_chg_dump SYSCTL_HANDLER_ARGS
 	if (error || !changed || value != 1) {
 		return error;
 	}
-	if (sweet_spmi_init() != 0) {
+	if (nami_pmic_init() != 0) {
 		return ENXIO;
 	}
 	static const uint8_t periph[] = { 0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x1d };
@@ -1491,14 +1476,12 @@ sysctl_sweet_chg_dump SYSCTL_HANDLER_ARGS
 	printf("SWEET CHG: 1123 kern.sweet_chg=%d, ABL values %s\n", k9_on, k9_saved ? "saved" : "not saved yet");
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, chg_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_chg_dump, "I",
-    "1123: write 1 = read-only dump of the PM7250B charger registers to the klog");
 
 static int
 sysctl_sweet_batt SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	if (sweet_spmi_init() != 0) {
+	if (nami_pmic_init() != 0) {
 		return ENXIO;
 	}
 	int vraw = 0, iraw = 0;
@@ -1513,8 +1496,6 @@ sysctl_sweet_batt SYSCTL_HANDLER_ARGS
 	size_t outlen = (n >= 0 && (size_t)n < sizeof(s)) ? (size_t)n + 1 : sizeof(s);
 	return SYSCTL_OUT(req, s, outlen);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, batt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_batt, "A",
-    "PM7250B battery voltage, current, and USBIN plug state");
 
 /*
  * ---- PWR-21: external power signal (used by the sleep code, PWR-20) ----
@@ -1536,7 +1517,7 @@ void sweet_power_external_start(void);
 extern void sweet_pm_notify_external_changed(int external);
 extern void sweet_battery_kick(void);   /* SweetBattery.cpp: poll now, iOS sees the cable at once */
 
-static LCK_MTX_DECLARE(ext_mtx, &k9_grp);
+static nami_kpi_mtx_t ext_mtx;
 static int ext_state = -1;
 static int ext_notified = -1;           /* ext_mtx */
 static bool ext_notifying;              /* ext_mtx: one thread delivers, so changes arrive in order */
@@ -1553,10 +1534,10 @@ int
 sweet_power_external_refresh(void)
 {
 	uint8_t usbin;
-	if (sweet_spmi_init() != 0) {
+	if (nami_pmic_init() != 0) {
 		return sweet_power_external();
 	}
-	lck_mtx_lock(&ext_mtx);
+	nami_kpi_mtx_lock(ext_mtx);
 	if (chg_rd(0x1310, &usbin)) {   /* a failed read keeps the last state */
 		__atomic_store_n(&ext_state, (usbin & 0x10) ? 1 : 0, __ATOMIC_RELAXED);
 	}
@@ -1565,37 +1546,29 @@ sweet_power_external_refresh(void)
 		while (ext_notified != ext_state) {
 			int now = ext_notified = ext_state;
 			ext_changes++;
-			lck_mtx_unlock(&ext_mtx);
+			nami_kpi_mtx_unlock(ext_mtx);
 			printf("SWEET CHG: external power %s\n", now ? "present" : "gone");
 			sweet_pm_notify_external_changed(now);
 			sweet_battery_kick();
-			lck_mtx_lock(&ext_mtx);
+			nami_kpi_mtx_lock(ext_mtx);
 		}
 		ext_notifying = false;
 	}
 	int ret = ext_state;
-	lck_mtx_unlock(&ext_mtx);
+	nami_kpi_mtx_unlock(ext_mtx);
 	return ret;
 }
 
 static void
 ext_thread(__unused void *arg, __unused wait_result_t wr)
 {
-	static int chan;
 	for (;;) {
 		(void)sweet_power_external_refresh();
 		chg_test_poll();
-		uint64_t deadline, leeway;
-		clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
-		nanoseconds_to_absolutetime(250 * NSEC_PER_MSEC, &leeway);
-		(void)assert_wait_deadline_with_leeway(&chan, THREAD_UNINT, TIMEOUT_URGENCY_SYS_BACKGROUND, deadline,
-		    leeway);
-		thread_block(THREAD_CONTINUE_NULL);
+		nami_kpi_sleep_leeway_ms(1000, 250);
 	}
 }
 
-#include "nami_sleep.h"
-#include "nami_startup.h"
 static const struct nami_power_supply_ops sweet_charger_ps_ops = {
 	NAMI_OPS_INIT(NAMI_POWER_SUPPLY_OPS_ABI_VERSION, struct nami_power_supply_ops),
 	.external         = sweet_power_external,
@@ -1627,11 +1600,6 @@ sweet_power_external_start(void)
 	}
 }
 
-SYSCTL_INT(_nami_power, OID_AUTO, external, CTLFLAG_RD | CTLFLAG_LOCKED, &ext_state, 0,
-    "PWR-21: cable supplies VBUS: 1 yes, 0 no, -1 not read yet (cached, 1 s)");
-SYSCTL_UINT(_nami_power, OID_AUTO, external_changes, CTLFLAG_RD | CTLFLAG_LOCKED, &ext_changes, 0,
-    "PWR-21: times kern.sweet_power_external changed, first reading included");
-
 /* PWR-21: discharge tests with the cable in; both end by themselves (chg_test_poll). */
 static int
 sysctl_sweet_chg_test SYSCTL_HANDLER_ARGS
@@ -1639,7 +1607,7 @@ sysctl_sweet_chg_test SYSCTL_HANDLER_ARGS
 #pragma unused(arg1)
 	int value = 0, changed = 0, err;
 	uint8_t cur;
-	lck_mtx_lock(&k9_mtx);
+	nami_kpi_mtx_lock(k9_mtx);
 	if (chg_test.addr == (unsigned)arg2) {
 		uint64_t now = mach_continuous_time(), ns = 0;
 		if (chg_test.end > now) {
@@ -1647,7 +1615,7 @@ sysctl_sweet_chg_test SYSCTL_HANDLER_ARGS
 		}
 		value = (int)(ns / NSEC_PER_SEC) + 1;
 	}
-	lck_mtx_unlock(&k9_mtx);
+	nami_kpi_mtx_unlock(k9_mtx);
 	err = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (err || !changed) {
 		return err;
@@ -1655,7 +1623,7 @@ sysctl_sweet_chg_test SYSCTL_HANDLER_ARGS
 	if (value < 0 || value > CHG_TEST_MAX_S) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&k9_mtx);
+	nami_kpi_mtx_lock(k9_mtx);
 	if (!k9_on || !k9_saved || !ext_started) {
 		err = ENXIO;
 	} else if (value == 0) {
@@ -1678,16 +1646,9 @@ sysctl_sweet_chg_test SYSCTL_HANDLER_ARGS
 			printf("SWEET CHG: discharge test: %s for %d s\n", bit ? "USB input suspended" : "charging off", value);
 		}
 	}
-	lck_mtx_unlock(&k9_mtx);
+	nami_kpi_mtx_unlock(k9_mtx);
 	return err;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, chg_suspend_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0x1340,
-    sysctl_sweet_chg_test, "I", "PWR-21: run from the battery with the cable in for N s (test; ends below 30 % etc.; 0 = stop)");
-SYSCTL_PROC(_nami_power, OID_AUTO, chg_pause_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0x1042,
-    sysctl_sweet_chg_test, "I", "PWR-21: do not charge for N s, the phone runs from USB (test; 0 = stop)");
-
-SYSCTL_INT(_nami_power, OID_AUTO, batt_temp_test, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_test, 0,
-    "PWR-21: test: pretend this battery temperature, 0.01 C (0 = the real one)");
 
 static int
 sysctl_sweet_batt_adc SYSCTL_HANDLER_ARGS
@@ -1695,7 +1656,7 @@ sysctl_sweet_batt_adc SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int therm = 0, vbat = 0, usb = 0, c10 = 0, mv = 0, ma = 0;
 	char s[160];
-	if (!chg_probe_fdt_once() || !chg_hw.has_adc || sweet_spmi_init() != 0) {
+	if (!chg_probe_fdt_once() || !chg_hw.has_adc || nami_pmic_init() != 0) {
 		return ENXIO;
 	}
 	bool tok = adc_read(chg_hw.adc_therm_ch, true, &therm) == 0 && sweet_therm_c10(therm, &c10) == 0;
@@ -1707,26 +1668,22 @@ sysctl_sweet_batt_adc SYSCTL_HANDLER_ARGS
 	    vok ? "ok" : "bad", mv, ma, usb * 16, uok ? "ok" : "bad", bt.reads, bt.fails);
 	return SYSCTL_OUT(req, s, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, batt_adc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_batt_adc,
-    "A", "PWR-21: battery thermistor, battery and USB voltage measured now by the PM7250B ADC5");
 
 /*
  * PWR-21: raw register pages for diagnosis, read only: kern.sweet_pmic_page=0x10 (SID 2 peripheral), then read
- * kern.sweet_pmic_regs (256 bytes, 16 rows). Peripherals outside sweet_spmi_read()'s list show "??".
+ * kern.sweet_pmic_regs (256 bytes, 16 rows). Peripherals outside nami_pmic_read()'s list show "??".
  */
 static int pmic_page = 0x10;
-SYSCTL_INT(_nami_power, OID_AUTO, pmic_page, CTLFLAG_RW | CTLFLAG_LOCKED, &pmic_page, 0,
-    "PWR-21: PM7250B peripheral (address bits 15:8) shown by kern.sweet_pmic_regs");
 
 static int
 sysctl_sweet_pmic_regs SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	static char buf[16 * 56 + 1];
-	if (sweet_spmi_init() != 0) {
+	if (nami_pmic_init() != 0) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&k9_mtx);
+	nami_kpi_mtx_lock(k9_mtx);
 	int len = 0;
 	unsigned page = (unsigned)pmic_page & 0xffu;
 	for (unsigned o = 0; o < 0x100; o++) {
@@ -1741,11 +1698,9 @@ sysctl_sweet_pmic_regs SYSCTL_HANDLER_ARGS
 		}
 	}
 	int err = SYSCTL_OUT(req, buf, (size_t)len + 1);
-	lck_mtx_unlock(&k9_mtx);
+	nami_kpi_mtx_unlock(k9_mtx);
 	return err;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, pmic_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_pmic_regs, "A", "PWR-21: read-only dump of the PM7250B peripheral in kern.sweet_pmic_page");
 
 /* Also here, so that external_refresh works on a board where nothing starts the poll. */
 static void
@@ -1758,9 +1713,6 @@ sweet_charger_register_power(void)
 	nami_power_supply_register(&sweet_charger_ps_ops);
 }
 NAMI_STARTUP_ENTRY(30, "charger_power", sweet_charger_register_power);
-
-#include <kern/startup.h>
-#include "nami_battery.h"
 
 static const struct nami_charger_ops sweet_charger_ops = {
 	NAMI_OPS_INIT(NAMI_CHARGER_OPS_ABI_VERSION, struct nami_charger_ops),
@@ -1778,7 +1730,52 @@ static const struct nami_charger_ops sweet_charger_ops = {
 static void
 sweet_charger_register_early(void)
 {
+	if (adc_mtx == NULL)  adc_mtx  = nami_kpi_mtx_alloc("sweet_adc5");
+	if (bt_mtx == NULL)   bt_mtx   = nami_kpi_mtx_alloc("sweet_bt");
+	if (bcl_lock == NULL) bcl_lock = nami_kpi_mtx_alloc("sweet_bcl");
+	if (k9_mtx == NULL)   k9_mtx   = nami_kpi_mtx_alloc("sweet_chg");
+	if (ext_mtx == NULL)  ext_mtx  = nami_kpi_mtx_alloc("sweet_ext");
+
+	(void)nami_kpi_sysctl_add_proc("power", "bcl_throttle", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_bcl_throttle, "PWR-10: PM7250B BCL active CPU frequency capping (1=on, 0=off)");
+	(void)nami_kpi_sysctl_add_proc("power", "bcl_test", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_bcl_test, "PWR-10: force synthetic BCL throttle level (0=live, 1=warn, 2=crit)");
+	(void)nami_kpi_sysctl_add_proc("power", "bcl_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_bcl_state, "PWR-10: PM7250B BCL throttling state and counters");
+	(void)nami_kpi_sysctl_add_proc("power", "chg", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_chg,
+	    "1123: 1 = kernel keeps USB charging set up (ICL from port type, FCC <= ABL, default); 0 = ABL's setup");
+	(void)nami_kpi_sysctl_add_proc("power", "chg_sdp_ma", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_chg_sdp_ma,
+	    "1123: SDP (PC port) input limit with kern.sweet_chg=1: 500 (hardware) .. 900 mA (default 900)");
+	(void)nami_kpi_sysctl_add_proc("power", "chg_rp3_ma", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_chg_rp3_ma,
+	    "PWR-04: Type-C Rp 3.0 A input limit with kern.sweet_chg=1: 1500..3000 mA (default 2000)");
+	(void)nami_kpi_sysctl_add_proc("power", "chg_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_chg_state, "PWR-04: PM7250B charger, Type-C, battery, and PD PHY status");
+	(void)nami_kpi_sysctl_add_proc("power", "chg_dump", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_chg_dump, "1123: write 1 = read-only dump of the PM7250B charger registers to the klog");
+	(void)nami_kpi_sysctl_add_proc("power", "batt", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_batt, "PM7250B battery voltage, current, and USBIN plug state");
+	(void)nami_kpi_sysctl_add_int("power", "external", NAMI_SYSCTL_RD, &ext_state,
+	    "PWR-21: cable supplies VBUS: 1 yes, 0 no, -1 not read yet (cached, 1 s)");
+	(void)nami_kpi_sysctl_add_uint("power", "external_changes", NAMI_SYSCTL_RD, &ext_changes,
+	    "PWR-21: times kern.sweet_power_external changed, first reading included");
+	(void)nami_kpi_sysctl_add_proc("power", "chg_suspend_s", NAMI_SYSCTL_RW, "I", NULL, 0x1340,
+	    sysctl_sweet_chg_test,
+	    "PWR-21: run from the battery with the cable in for N s (test; ends below 30 % etc.; 0 = stop)");
+	(void)nami_kpi_sysctl_add_proc("power", "chg_pause_s", NAMI_SYSCTL_RW, "I", NULL, 0x1042,
+	    sysctl_sweet_chg_test, "PWR-21: do not charge for N s, the phone runs from USB (test; 0 = stop)");
+	(void)nami_kpi_sysctl_add_int("power", "batt_temp_test", NAMI_SYSCTL_RW, &bt_test,
+	    "PWR-21: test: pretend this battery temperature, 0.01 C (0 = the real one)");
+	(void)nami_kpi_sysctl_add_proc("power", "batt_adc", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_batt_adc, "PWR-21: battery thermistor, battery and USB voltage measured now by the PM7250B ADC5");
+	(void)nami_kpi_sysctl_add_int("power", "pmic_page", NAMI_SYSCTL_RW, &pmic_page,
+	    "PWR-21: PM7250B peripheral (address bits 15:8) shown by kern.sweet_pmic_regs");
+	(void)nami_kpi_sysctl_add_proc("power", "pmic_regs", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_pmic_regs, "PWR-21: read-only dump of the PM7250B peripheral in kern.sweet_pmic_page");
+
 	nami_charger_register(&sweet_charger_ops);
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_charger_register_early);
+NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "charger-early", sweet_charger_register_early);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

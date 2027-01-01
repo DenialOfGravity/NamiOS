@@ -93,6 +93,7 @@ main(void)
 
 	/* 1. Key allowlist & process target matching */
 	CHECK(hm_env_key_allowed("HM_UBWC_DISPLAY"));
+	CHECK(hm_env_key_allowed("HM_LOW_MEM"));
 	CHECK(hm_env_key_allowed("HAKIOS_METAL_CACHE"));
 	CHECK(hm_env_key_allowed("CA_DISABLE_FRAMEBUFFER_COMPRESSION"));
 	CHECK(hm_env_key_allowed("RB_USE_HEAPS"));
@@ -103,6 +104,14 @@ main(void)
 	CHECK(!hm_env_key_allowed("PATH"));
 	CHECK(!hm_env_key_allowed("DYLD_INSERT_LIBRARIES"));
 	CHECK(!hm_env_key_allowed("HM_BAD-KEY"));
+
+	CHECK(hm_env_is_low_mem_daemon("routined"));
+	CHECK(hm_env_is_low_mem_daemon("chronod"));
+	CHECK(hm_env_is_low_mem_daemon("iconservicesagent"));
+	CHECK(!hm_env_is_low_mem_daemon("backboardd"));
+	CHECK(!hm_env_is_low_mem_daemon("Maps"));
+	CHECK(!hm_env_is_low_mem_daemon("Camera"));
+	CHECK(!hm_env_is_low_mem_daemon("cameracaptured"));
 
 	CHECK(hm_env_target_matches("*", "backboardd"));
 	CHECK(hm_env_target_matches("*", "Photos"));
@@ -196,6 +205,65 @@ main(void)
 	CHECK(ca_bits == 4); /* only bit 2 (IOSurface compression) stays false */
 	CHECK(luma == 0);
 
+	/* 4b. HM_LOW_MEM auto-default for tight-jetsam daemons, CLI/env override, and explicit opt-in */
+	write_file(root, "env",
+		"Maps:HM_LOW_MEM=1\n"
+		"Maps:HM_RT_CACHE=64\n"
+		"Maps:HM_POOL_KEEP_MB=8\n"
+		"chronod:HM_RT_CACHE=32\n");
+
+	clear_hm_env();
+	hm_env_prepare_process(root, "routined", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK(st.rejected == 0);
+	CHECK(hm_env_low_mem_active());
+	CHECK_ENV("HM_LOW_MEM", "1");
+	CHECK_ENV("HM_POOL_KEEP_MB", "0");
+	CHECK_ENV("HM_RT_CACHE", "0");
+	CHECK_ENV("HM_PREWARM", "0");
+
+	clear_hm_env();
+	hm_env_prepare_process(root, "chronod", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK(hm_env_low_mem_active());
+	CHECK_ENV("HM_LOW_MEM", "1");
+	CHECK_ENV("HM_POOL_KEEP_MB", "0");
+	CHECK_ENV("HM_RT_CACHE", "0"); /* HM_LOW_MEM forces RT cache off over env file */
+	CHECK_ENV("HM_PREWARM", "0");
+
+	clear_hm_env();
+	hm_env_prepare_process(root, "iconservicesagent", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK(hm_env_low_mem_active());
+	CHECK_ENV("HM_LOW_MEM", "1");
+	CHECK_ENV("HM_POOL_KEEP_MB", "0");
+	CHECK_ENV("HM_RT_CACHE", "0");
+	CHECK_ENV("HM_PREWARM", "0");
+
+	/* CLI override HM_LOW_MEM=0 disables auto-default on tight-jetsam daemons */
+	clear_hm_env();
+	setenv("HM_LOW_MEM", "0", 1);
+	hm_env_prepare_process(root, "chronod", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK(!hm_env_low_mem_active());
+	CHECK_ENV("HM_LOW_MEM", "0");
+	CHECK_ENV("HM_RT_CACHE", "32");
+
+	/* Env-file HM_LOW_MEM=1 on non-daemon process forces low-mem pool/cache/prewarm defaults */
+	clear_hm_env();
+	hm_env_prepare_process(root, "Maps", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK(hm_env_low_mem_active());
+	CHECK_ENV("HM_LOW_MEM", "1");
+	CHECK_ENV("HM_POOL_KEEP_MB", "0");
+	CHECK_ENV("HM_RT_CACHE", "0");
+	CHECK_ENV("HM_PREWARM", "0");
+
+	/* Env-file HM_LOW_MEM=0 overrides auto-default for a daemon */
+	write_file(root, "env",
+		"routined:HM_LOW_MEM=0\n"
+		"routined:HM_RT_CACHE=16\n");
+	clear_hm_env();
+	hm_env_prepare_process(root, "routined", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+	CHECK(!hm_env_low_mem_active());
+	CHECK_ENV("HM_LOW_MEM", "0");
+	CHECK_ENV("HM_RT_CACHE", "16");
+
 	/* 5. Parse the real hm-env.default shipped in the repo with 0 rejections across target processes */
 	if (access("hm-env.default", R_OK) == 0) {
 		char cp_cmd[PATH_MAX + 64];
@@ -263,6 +331,18 @@ main(void)
 		CHECK(st.rejected == 0);
 		CHECK_ENV("RB_MAX_GLYPH_MASK_AREA", "262144");
 		CHECK_ENV("RB_SCHEDULER", "7");
+
+		const char *low_mem_daemons[3] = { "routined", "chronod", "iconservicesagent" };
+		for (int i = 0; i < 3; i++) {
+			clear_hm_env();
+			hm_env_prepare_process(root, low_mem_daemons[i], ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
+			CHECK(st.rejected == 0);
+			CHECK(hm_env_low_mem_active());
+			CHECK_ENV("HM_LOW_MEM", "1");
+			CHECK_ENV("HM_POOL_KEEP_MB", "0");
+			CHECK_ENV("HM_RT_CACHE", "0");
+			CHECK_ENV("HM_PREWARM", "0");
+		}
 	}
 
 	char rm_cmd[PATH_MAX + 32];

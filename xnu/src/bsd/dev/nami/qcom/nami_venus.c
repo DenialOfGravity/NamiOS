@@ -50,7 +50,14 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #include "nami_qcom_soc.h"
+#include "nami_iommu.h"
 #include "nami_surface.h"
+
+static inline nami_iommu_domain_t *
+sv_iommu_dom(void)
+{
+	return nami_iommu_find(NAMI_IOMMU_DOMAIN_VIDEO);
+}
 
 /* bsd/dev/sweet_flags.c (KMV-05) */
 extern int sweet_flag_venus_on(void);
@@ -2257,8 +2264,13 @@ sv_hw_hfi_init(void)
 		}
 		SV_SAY("firmware version: %.80s\n", sv.fw_ver);
 	}
-	if (sweet_vmmu_k_attach((uint32_t)sv.win_cb, SV_SMMU_TBL_PA) != 0) {
-		SV_SAY("sweet_vmmu_k_attach(CB%d) failed\n", sv.win_cb);
+	struct nami_iommu_attach_cfg acfg = {
+		.context_id = (uint32_t)sv.win_cb,
+		.flags = 0u,
+		.table_pa = SV_SMMU_TBL_PA,
+	};
+	if (nami_iommu_attach(sv_iommu_dom(), &acfg) != 0) {
+		SV_SAY("nami_iommu_attach(CB%d) failed\n", sv.win_cb);
 		return -EIO;
 	}
 	return 0;
@@ -2393,7 +2405,7 @@ sv_hw_down(const char *why)
 		sv.hfi_init = false;
 		sv.sys_init = false;
 	}
-	sweet_vmmu_k_detach();
+	nami_iommu_detach(sv_iommu_dom());
 	while (sv.nsmr > 0) {
 		(void)sv_smmu_release_one(&sv.smrs[--sv.nsmr]);
 	}
@@ -2854,13 +2866,13 @@ static int
 sv_alloc_vbuf(struct sv_vbuf *out, uint32_t size)
 {
 	void *kva = NULL;
-	uint32_t plen = 0;
-	uint32_t iova = sweet_vmmu_k_alloc(size, 0, &kva, &plen);
-	if (!iova || !kva) {
+	uint64_t iova64 = 0, plen64 = 0;
+	if (nami_iommu_alloc_map(sv_iommu_dom(), size, 0ULL, NAMI_IOMMU_PROT_RW,
+	    &kva, &iova64, &plen64) != 0 || !iova64 || iova64 > 0xffffffffULL || !kva) {
 		return -ENOMEM;
 	}
-	out->iova = iova;
-	out->size = plen;
+	out->iova = (uint32_t)iova64;
+	out->size = (uint32_t)plen64;
 	out->kva = (uint8_t *)kva;
 	out->fw = 0;
 	return 0;
@@ -3017,7 +3029,7 @@ sv_dec_place_surface(struct sv_vbuf *b, uint32_t *surf_id_out)
 		size_t y_off = (size_t)sv.cy * st + (size_t)sv.cx * bpx;
 		size_t c_off = ylen + (size_t)(sv.cy / 2) * st + (size_t)(sv.cx & ~1) * bpx;
 		size_t span = c_off + crows * st;
-		if (span > b->size || sweet_vmmu_k_sync(b->iova, span, 2) != 0) {
+		if (span > b->size || nami_iommu_sync(sv_iommu_dom(), b->iova, 0ULL, span, NAMI_IOMMU_SYNC_FROM_DEVICE) != 0) {
 			nami_surface_cpu_release(si.handle);
 			sv_cred_return(id, -EIO, 0, 0);
 			return false;
@@ -3057,7 +3069,7 @@ sv_dec_frame_out(struct sv_vbuf *b, const uint32_t *f)
 	uint8_t *payload = NULL;
 	uint32_t plen = 0;
 	if (!placed) {
-		if (need > b->size || sweet_vmmu_k_sync(b->iova, need, 2) != 0) {
+		if (need > b->size || nami_iommu_sync(sv_iommu_dom(), b->iova, 0ULL, need, NAMI_IOMMU_SYNC_FROM_DEVICE) != 0) {
 			return;
 		}
 		payload = kalloc_data(need, Z_WAITOK);
@@ -3197,10 +3209,10 @@ sv_dec_reconfig(void)
 	}
 	/* Free old DPBs and OPBs so VMMU slots do not accumulate */
 	for (int i = 0; i < sv.ndpb; i++) {
-		if (sv.dpb[i].iova) (void)sweet_vmmu_k_unmap(sv.dpb[i].iova);
+		if (sv.dpb[i].iova) (void)nami_iommu_unmap(sv_iommu_dom(), sv.dpb[i].iova);
 	}
 	for (int i = 0; i < sv.nopb; i++) {
-		if (sv.opb[i].iova) (void)sweet_vmmu_k_unmap(sv.opb[i].iova);
+		if (sv.opb[i].iova) (void)nami_iommu_unmap(sv_iommu_dom(), sv.opb[i].iova);
 	}
 	sv.ndpb = sv.nopb = 0;
 
@@ -3249,7 +3261,7 @@ sv_dec_start_hfi(const uint8_t *au, uint32_t len)
 		sps.cw = (int)w;
 		sps.ch = (int)h;
 	}
-	sweet_vmmu_k_reset("new decode session");
+	nami_iommu_reset(sv_iommu_dom(), "new decode session");
 	sv.w = sps.w; sv.h = sps.h;
 	sv.cx = sps.cx; sv.cy = sps.cy;
 	sv.cw = sps.cw; sv.ch = sps.ch;
@@ -3364,7 +3376,7 @@ sv_dec_etb(const uint8_t *au, uint32_t len, uint64_t ts, bool eos, uint32_t seq)
 		if (len > b->size) return -E2BIG;
 		memcpy(b->kva, au, len);
 		if (len & 3u) bzero(b->kva + len, 4u - (len & 3u));
-		if (sweet_vmmu_k_sync(b->iova, sv_align_up(len, 4u), 1) != 0) return -EIO;
+		if (nami_iommu_sync(sv_iommu_dom(), b->iova, 0ULL, sv_align_up(len, 4u), NAMI_IOMMU_SYNC_TO_DEVICE) != 0) return -EIO;
 		fill = len;
 	} else {
 		fl = SV_F_EOS;
@@ -3383,7 +3395,7 @@ static void
 sv_enc_reset_maps(void)
 {
 	for (int k = 0; k < SV_EMAP_MAX; k++) {
-		if (sv.emap[k].iova) (void)sweet_vmmu_k_unmap(sv.emap[k].iova);
+		if (sv.emap[k].iova) (void)nami_iommu_unmap(sv_iommu_dom(), sv.emap[k].iova);
 	}
 	bzero(sv.emap, sizeof(sv.emap));
 	bzero(sv.etag, sizeof(sv.etag));
@@ -3438,7 +3450,7 @@ sv_enc_pkt(int n)
 		if (b) b->fw = 0;
 		if (len && b && (uint64_t)off + len <= b->size) {
 			uint32_t need = sv_align_up(off + len, 4u);
-			if (sweet_vmmu_k_sync(b->iova, need, 2) == 0) {
+			if (nami_iommu_sync(sv_iommu_dom(), b->iova, 0ULL, need, NAMI_IOMMU_SYNC_FROM_DEVICE) == 0) {
 				uint8_t *out = kalloc_data(len, Z_WAITOK);
 				if (out) {
 					memcpy(out, b->kva + off, len);
@@ -3494,7 +3506,7 @@ sv_enc_open_hfi(const struct sweet_venus_msg *m, const struct sweet_venus_enc_op
 	if (W < 32 || H < 32 || W > 4096 || H > 2304 || (W & 1) || (H & 1)) {
 		return -EINVAL;
 	}
-	sweet_vmmu_k_reset("new encode session");
+	nami_iommu_reset(sv_iommu_dom(), "new encode session");
 	sv_enc_reset_maps();
 	sv.w = W; sv.h = H;
 	sv.cx = sv.cy = 0; sv.cw = W; sv.ch = H;
@@ -3647,7 +3659,7 @@ sv_enc_etb_slot(int k, uint32_t iova, uint32_t off, uint32_t alloc, uint64_t ts_
 	if (!iova) {
 		iova = sv.enc_own[k].iova;
 		alloc = sv.enc_own[k].len;
-		if (sweet_vmmu_k_sync(iova, fill, 1) != 0) return -EIO;
+		if (nami_iommu_sync(sv_iommu_dom(), iova, 0ULL, fill, NAMI_IOMMU_SYNC_TO_DEVICE) != 0) return -EIO;
 	}
 	if (fill + off > alloc) fill = (alloc > off) ? (alloc - off) : 0;
 	if (idr) {
@@ -3720,13 +3732,13 @@ sv_enc_handle_frame(const struct sweet_venus_msg *m)
 				if (!sv.emap[j].busy && (victim < 0 || sv.emap[j].use < sv.emap[victim].use)) victim = j;
 			}
 			if (victim >= 0) {
-				if (sv.emap[victim].iova) (void)sweet_vmmu_k_unmap(sv.emap[victim].iova);
-				uint32_t plen = 0;
-				uint32_t iova = sweet_vmmu_k_map_surface(m->surface, &plen, NULL);
-				if (iova) {
+				if (sv.emap[victim].iova) (void)nami_iommu_unmap(sv_iommu_dom(), sv.emap[victim].iova);
+				uint64_t iova64 = 0, plen64 = 0;
+				if (nami_iommu_map_surface(sv_iommu_dom(), m->surface, 0ULL, NAMI_IOMMU_PROT_RW,
+				    &iova64, &plen64, NULL) == 0 && iova64 && iova64 <= 0xffffffffULL) {
 					sv.emap[victim].id = m->surface;
-					sv.emap[victim].iova = iova;
-					sv.emap[victim].len = plen;
+					sv.emap[victim].iova = (uint32_t)iova64;
+					sv.emap[victim].len = (uint32_t)plen64;
 					sv.emap[victim].busy = 0;
 					sv.emap[victim].use = ++sv.emap_clock;
 					em = victim;
@@ -3743,7 +3755,7 @@ sv_enc_handle_frame(const struct sweet_venus_msg *m)
 		uint32_t iova = sv.emap[em].iova + yo;
 		uint32_t len = (sv.emap[em].len > yo) ? (sv.emap[em].len - yo) : 0;
 		nami_surface_cpu_lock(si.handle, true);
-		int ssync = sweet_vmmu_k_sync(iova, sz < len ? sz : len, 1);
+		int ssync = nami_iommu_sync(sv_iommu_dom(), iova, 0ULL, sz < len ? sz : len, NAMI_IOMMU_SYNC_TO_DEVICE);
 		nami_surface_cpu_unlock(si.handle, true);
 		nami_surface_cpu_release(si.handle);
 		if (ssync != 0) {
@@ -3809,7 +3821,7 @@ sv_sess_end(const char *why)
 		sv.hfi_open = false;
 	}
 	sv_enc_reset_maps();
-	sweet_vmmu_k_reset("session end");
+	nami_iommu_reset(sv_iommu_dom(), "session end");
 	sv.nin = sv.ndpb = sv.nopb = sv.nintl = 0;
 	sv.n_placed = 0;
 	lck_mtx_lock(&sv_lock);
@@ -3841,7 +3853,7 @@ sv_sess_fail(int32_t err, uint32_t seq)
 		sv.hfi_open = false;
 	}
 	sv_enc_reset_maps();
-	sweet_vmmu_k_reset("session failed");
+	nami_iommu_reset(sv_iommu_dom(), "session failed");
 	sv.nin = sv.ndpb = sv.nopb = sv.nintl = 0;
 	sv.sess = SV_S_FAILED;
 	if (sv.fw_dead || sv.gate_failed) {
@@ -4642,9 +4654,14 @@ sysctl_sweet_venus_state SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	struct sweet_venus_info info;
 	sweet_venus_uc_info(&info);
-	uint32_t vmaps = 0, fsr = 0, sid = 0;
-	uint64_t vbytes = 0, far = 0;
-	sweet_vmmu_k_status(&vmaps, &vbytes, &fsr, &far, &sid);
+	uint32_t vmaps = 0, fsr = 0;
+	uint64_t vbytes = 0;
+	struct nami_iommu_status ist;
+	if (nami_iommu_get_status(sv_iommu_dom(), &ist) == 0) {
+		vmaps = ist.maps;
+		vbytes = ist.mapped_bytes;
+		fsr = ist.last_fsr;
+	}
 	char buf[384];
 	snprintf(buf, sizeof(buf),
 	    "kernel=%u up=%u pc=%u fault=%u sess=%u(%s/%s) %ux%u cl=%u nsess=%u pc_n=%u frames=%u err=%d vmmu=%u/%lluKB fsr=0x%x",
@@ -5060,5 +5077,5 @@ sweet_venus_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(220, "venus", sweet_venus_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "venus", sweet_venus_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

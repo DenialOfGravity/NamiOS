@@ -488,10 +488,11 @@ hm_boot_arg_set(const char *what)
  * Celosia scene, AegirPoster, CollectionsPoster, etc.), SBRendererService (aborts without Metal),
  * and core first-party apps. metal_procs=, metal_all=1, and metal_not= boot-args can still override. */
 #define HM_POSTERS "PosterBoard,AegirPoster,MercuryPosterExtension,CollectionsPoster,EmojiPosterExtension,GradientPosterExtension,GradientBackgroundPosterExtension,PhotosPosterProvider,PhotosClockPoster,PhotosMemoriesPoster,ClockPosterExtension,ExtragalacticPoster,WeatherPoster,WeatherFace,KaleidoscopePoster,UnityPoster,Unity2025Poster"
-/* (GPU-43) services that ask for Metal and work on black pictures without it (Core Image then has no context, and says
- * nothing). Not chronod (98 MB) and routined (40 MB hard): their memory limits are too tight for a compiler; not
- * cameracaptured and Camera: untested. */
-#define HM_SERVICES "mediaanalysisd,photoanalysisd,deferredmediad,mediaplaybackd,assetsd"
+/* (GPU-43 / GPU-54 G1.3) Services that ask for Metal and silently produce black CoreImage outputs without it
+ * (hmetal L80). chronod (98 MB jetsam) and routined (40 MB hard jetsam) auto-default to HM_LOW_MEM=1 (lazy
+ * compiler init, zero idle BO pool retention, bounded shader memo, 2s idle purge); cameracaptured is enabled
+ * now that SYS-04 camera bring-up is complete. Any single process can still be excluded via metal_not=. */
+#define HM_SERVICES "mediaanalysisd,photoanalysisd,deferredmediad,mediaplaybackd,assetsd,chronod,routined,cameracaptured"
 #define HM_SHOWN   "iconservicesagent,Weather,Maps," HM_POSTERS ",SBRendererService,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator," HM_SERVICES
 
 static bool
@@ -517,10 +518,11 @@ hm_app(void)
 	if (_NSGetExecutablePath(path, &size) != 0 || strstr(path, ".appex/") != NULL) {
 		return false;
 	}
-	/* (GPU-43) Apple's own apps too (Home, News, TV; the screenshot editor), but the untested Camera */
+	/* (GPU-43 / GPU-54 G1.3) User apps and Apple's own apps (including Camera.app now that SYS-04 is done;
+	 * metal_not=Camera or metal_apps=0 can still exclude cleanly). */
 	return strstr(path, "/containers/Bundle/Application/") != NULL ||
-	       ((strncmp(path, "/Applications/", 14) == 0 || strstr(path, "/var/staged_system_apps/") != NULL) &&
-	       strstr(path, "/Camera.app/") == NULL);
+	       strncmp(path, "/Applications/", 14) == 0 ||
+	       strstr(path, "/var/staged_system_apps/") != NULL;
 }
 
 static bool
@@ -924,24 +926,32 @@ hm_device_caps(NamiMetalDevice *dev)
 			}
 			const char *hmProg = getprogname();
 			if (hmProg == NULL || strcmp(hmProg, "backboardd") != 0) {
+				const char *lmEnv = getenv("HM_LOW_MEM");
+				const BOOL lowMem = (lmEnv != NULL && lmEnv[0] != '\0' && atoi(lmEnv) != 0);
+				const uint64_t idleSecs = lowMem ? 2u : 5u;
 				static dispatch_source_t hmIdleTimer;
 				static uint64_t hmLastSeenStep = 0, hmPurgedAtStep = UINT64_MAX;
 				hmIdleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 				if (hmIdleTimer != NULL) {
-					dispatch_source_set_timer(hmIdleTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+					dispatch_source_set_timer(hmIdleTimer,
+					    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(idleSecs * NSEC_PER_SEC)),
+					    idleSecs * NSEC_PER_SEC, lowMem ? (NSEC_PER_SEC / 2) : (1 * NSEC_PER_SEC));
 					dispatch_source_set_event_handler(hmIdleTimer, ^{
 						uint64_t cur = __atomic_load_n(&hmGpu16LastCommitStep, __ATOMIC_RELAXED);
 						if (cur != hmLastSeenStep) { hmLastSeenStep = cur; return; }
 						if (hmPurgedAtStep == cur) return;
 						int availMb = 9999;
 						size_t sz = sizeof(availMb);
-						if (sysctlbyname("nami.gpu.pool_avail_mb", &availMb, &sz, NULL, 0) == 0 && availMb < 384) {
+						const BOOL haveAvail = (sysctlbyname("nami.gpu.pool_avail_mb", &availMb, &sz, NULL, 0) == 0);
+						if (lowMem || (haveAvail && availMb < 384)) {
 							hmPurgedAtStep = cur;
 							unsigned purged = 0; uint64_t trimmed = 0;
 							uint64_t freed = hakios_metal_device_purge(gpuForPressure, &purged, &trimmed);
 							if (freed != 0 || trimmed != 0) {
-								hm_print("HM_PURGE: idle 5s (pool %d MB free): purged %u resources (%.2f MiB), trimmed %.2f MiB\n",
-								    availMb, purged, (double)freed / (1024.0 * 1024.0), (double)trimmed / (1024.0 * 1024.0));
+								hm_print("HM_PURGE: idle %llus%s (pool %d MB free): purged %u resources (%.2f MiB), trimmed %.2f MiB\n",
+								    (unsigned long long)idleSecs, lowMem ? " [low-mem]" : "",
+								    haveAvail ? availMb : -1, purged,
+								    (double)freed / (1024.0 * 1024.0), (double)trimmed / (1024.0 * 1024.0));
 							}
 						}
 					});
@@ -986,7 +996,12 @@ hm_device_caps(NamiMetalDevice *dev)
 		 hakios_metal_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
 	hmt_start();   /* (redfin hm-trace) HM_TRACE's sink; the hm-cache lines at 60 s and 180 s */
-	hm_prewarm_start_device();   /* (GPU-56) iOS 27 QuartzCore opens default.metallib directly, not via newPipelineLibraryWithFilePath: */
+	{
+		const char *lmEnv = getenv("HM_LOW_MEM");
+		if (lmEnv == NULL || lmEnv[0] == '\0' || atoi(lmEnv) == 0) {
+			hm_prewarm_start_device();   /* (GPU-56) iOS 27 QuartzCore opens default.metallib directly, not via newPipelineLibraryWithFilePath: */
+		}
+	}
 	return self;
 }
 
@@ -1046,8 +1061,8 @@ hm_device_caps(NamiMetalDevice *dev)
 	return hm_gpu_caps_supports_sample_count(hm_device_caps(self), (unsigned)sampleCount) ? YES : NO;
 }
 
-/* profile 0's own maxVertexAmplificationCount is 1 */
-- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
+/* (GPU-55 G3.10) Multiview vertex amplification: up to 4 views via view-expanded draws + [[amplification_id]] */
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count >= 1 && count <= 4; }
 
 /* (GPU-55 G1.2) Function pointers & visible function tables (compute + render).
  * Set HM_FUNCTION_POINTERS=0 to disable capability advertisement for A/B testing. */
@@ -1372,6 +1387,65 @@ hm_prog_blend_cap_on(void)
 - (BOOL)supportsBufferWithIOSurface
 {
 	return hm_parity_caps_on() ? YES : [super supportsBufferWithIOSurface];
+}
+/* (GPU-55 G3.11) Pull-model interpolation & FS barycentric coordinates */
+- (BOOL)supportsPullModelInterpolation
+{
+	return hm_parity_caps_on() ? YES : [super supportsPullModelInterpolation];
+}
+- (BOOL)supportsShaderBarycentricCoordinates
+{
+	return hm_parity_caps_on() ? YES : [super supportsShaderBarycentricCoordinates];
+}
+- (BOOL)areBarycentricCoordsSupported
+{
+	return [self supportsShaderBarycentricCoordinates];
+}
+/* (GPU-55 G3.7) Adreno 620 hardware tessellation (HS/DS/TFB, factor up to 64) */
+- (BOOL)supportsTessellation
+{
+	return (hm_parity_caps_on() && hm_device_3d_caps_on(self)) ? YES : NO;
+}
+- (NSUInteger)maxTessellationFactor
+{
+	return (hm_parity_caps_on() && hm_device_3d_caps_on(self)) ? 64u : 16u;
+}
+- (BOOL)supportsSharedTextureHandles
+{
+	return YES;
+}
+/* (GPU-55 G3.5) Counter sample buffers & GPU timestamp queries (A620 ALWAYS_ON 19.2 MHz) */
+- (NSArray<id<MTLCounterSet>> *)counterSets
+{
+	static NSArray *sets;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NamiMetalCounter *ts = [[NamiMetalCounter alloc] initWithName:MTLCommonCounterTimestamp];
+		NamiMetalCounterSet *tsSet = [[NamiMetalCounterSet alloc] initWithName:MTLCommonCounterSetTimestamp counters:@[ ts ]];
+		sets = [[NSArray alloc] initWithObjects:tsSet, nil];
+		[tsSet release];
+		[ts release];
+	});
+	return sets;
+}
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint
+{
+	return samplingPoint == MTLCounterSamplingPointAtStageBoundary ||
+	       samplingPoint == MTLCounterSamplingPointAtDrawBoundary ||
+	       samplingPoint == MTLCounterSamplingPointAtDispatchBoundary ||
+	       samplingPoint == MTLCounterSamplingPointAtBlitBoundary;
+}
+- (id)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor error:(NSError **)error
+{
+	return [[NamiMetalCounterSampleBuffer alloc] initWithHakiosDevice:self descriptor:descriptor error:error];
+}
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp
+{
+	uint64_t cpuNs = 0, gpuNs = 0;
+	if (hakios_metal_device_sample_timestamps(_gpu, &cpuNs, &gpuNs) == 0) {
+		if (cpuTimestamp != NULL) *cpuTimestamp = (MTLTimestamp)cpuNs;
+		if (gpuTimestamp != NULL) *gpuTimestamp = (MTLTimestamp)gpuNs;
+	}
 }
 - (BOOL)supportsProgrammableBlending
 {
@@ -2374,9 +2448,11 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 		MTLVertexAttributeDescriptor *a = vd != nil ? [[vd attributes] objectAtIndexedSubscript:i] : nil;
 		MTLVertexBufferLayoutDescriptor *l = vd != nil ? [[vd layouts] objectAtIndexedSubscript:i] : nil;
 
+		const NSUInteger rawStride = l != nil ? [l stride] : 0;
+		const unsigned stride = (rawStride == NSUIntegerMax) ? HAKIOS_METAL_VERTEX_STRIDE_DYNAMIC : (unsigned)rawStride;
 		if (hakios_metal_program_set_vertex_attribute(program, i, a != nil ? (unsigned)[a format] : 0, a != nil ? (unsigned)[a offset] : 0,
 							      a != nil ? (unsigned)[a bufferIndex] : 0) != 0 ||
-		    hakios_metal_program_set_vertex_layout(program, i, l != nil ? (unsigned)[l stride] : 0,
+		    hakios_metal_program_set_vertex_layout(program, i, stride,
 							   l != nil ? (unsigned)[l stepFunction] : 1, l != nil ? (unsigned)[l stepRate] : 1) != 0) {
 			return NO;
 		}
@@ -2421,14 +2497,15 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	 * factors included: the draw takes a stage's [[color(0), index(1)]] as the second source */
 	if ([d depthAttachmentPixelFormat] != MTLPixelFormatInvalid && [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float &&
 	    [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
+	    [d depthAttachmentPixelFormat] != (MTLPixelFormat)255 &&
 	    !([d depthAttachmentPixelFormat] == MTLPixelFormatDepth16Unorm && hakios_metal_depth16_on())) {   /* (redfin hm-int5) HM_DEPTH16 */
-		return [NSString stringWithFormat:@"a depth attachment pixel format of %lu; Depth32Float (252) and Depth32Float_Stencil8 "
-						  "(260) are the depth formats served (Depth16Unorm, 250, too unless HM_DEPTH16=0)", (unsigned long)[d depthAttachmentPixelFormat]];
+		return [NSString stringWithFormat:@"a depth attachment pixel format of %lu; Depth32Float (252), Depth32Float_Stencil8 (260) and "
+						  "Depth24Unorm_Stencil8 (255) are the depth formats served (Depth16Unorm, 250, too unless HM_DEPTH16=0)", (unsigned long)[d depthAttachmentPixelFormat]];
 	}
-	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture or (GPU-44) a Stencil8 one, alone or beside any depth format */
+	/* the stencil is the S8 plane of a Depth32Float_Stencil8 / Depth24Unorm_Stencil8 texture or (GPU-44) a Stencil8 one */
 	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
-	    [d stencilAttachmentPixelFormat] != MTLPixelFormatStencil8) {
-		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) and Stencil8 (253) "
+	    [d stencilAttachmentPixelFormat] != (MTLPixelFormat)255 && [d stencilAttachmentPixelFormat] != MTLPixelFormatStencil8) {
+		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260), Depth24Unorm_Stencil8 (255) and Stencil8 (253) "
 						  "are the stencil formats served", (unsigned long)[d stencilAttachmentPixelFormat]];
 	}
 	if ([d rasterSampleCount] != 1 && [d rasterSampleCount] != 2 && [d rasterSampleCount] != 4) {
@@ -2438,8 +2515,17 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	 * which knows which attributes the vertex function reads and refuses an unserved one at the draw, by name */
 	/* (GPU-44) alpha to coverage, alpha to one and rasterizationEnabled are the program's (hakios_metal_program_set_raster after
 	 * the compile). The input topology class only matters to a layered pass; each draw names its own primitive type. */
-	if ([d maxVertexAmplificationCount] > 1) {
-		return [NSString stringWithFormat:@"maxVertexAmplificationCount %lu; profile 0 amplifies nothing (1)", (unsigned long)[d maxVertexAmplificationCount]];
+	if ([d maxVertexAmplificationCount] > 4) {
+		return [NSString stringWithFormat:@"maxVertexAmplificationCount %lu; up to 4 views are served", (unsigned long)[d maxVertexAmplificationCount]];
+	}
+	/* (GPU-55 G3.7) Hardware tessellation descriptor validation */
+	if ([d tessellationFactorFormat] != MTLTessellationFactorFormatHalf) {
+		return [NSString stringWithFormat:@"tessellationFactorFormat %lu; only MTLTessellationFactorFormatHalf (0) is served",
+						  (unsigned long)[d tessellationFactorFormat]];
+	}
+	if ([d maxTessellationFactor] > 64) {
+		return [NSString stringWithFormat:@"maxTessellationFactor %lu; up to 64 is served",
+						  (unsigned long)[d maxTessellationFactor]];
 	}
 	/* (GPU-55 G1.2) Linked visible functions (including AIR-backed binaryFunctions) are compiled into the stage.
 	 * Only refuse binaryFunctions that have no readable AIR bitcodeData. */
@@ -2465,10 +2551,7 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 			return @"preloaded dynamic library is not from this device";
 		}
 	}
-	if ([d supportIndirectCommandBuffers]) {
-		HM_ONCE("a render pipeline was asked to support indirect command buffers; the flag is kept by Metal's base class, and the "
-			"encoder refuses -executeCommandsInBuffer: by name\n");
-	}
+	/* (GPU-55 G3.4) supportIndirectCommandBuffers is honored on both render and compute PSOs. */
 	return nil;
 }
 
@@ -2671,6 +2754,21 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 		NSString *why2 = [NSString stringWithFormat:@"the vertex descriptor: %s", hakios_metal_error()];
 		hm_program_free(program);
 		return [self hakiosRefuse:error what:"a render pipeline" why:why2];
+	}
+	/* (GPU-55 G3.7) Configure A620 hardware tessellation (VS+HS synthesis) for post-tessellation vertex pipelines */
+	if (hakios_metal_program_is_tessellation(program)) {
+		if (hakios_metal_program_set_tessellation(program,
+				(unsigned)[descriptor tessellationPartitionMode],
+				(unsigned)[descriptor maxTessellationFactor],
+				[descriptor isTessellationFactorScaleEnabled] ? 1 : 0,
+				(unsigned)[descriptor tessellationFactorFormat],
+				(unsigned)[descriptor tessellationControlPointIndexType],
+				(unsigned)[descriptor tessellationFactorStepFunction],
+				(unsigned)[descriptor tessellationOutputWindingOrder]) != 0) {
+			NSString *why2 = [NSString stringWithFormat:@"tessellation pipeline setup: %s", hakios_metal_error()];
+			hm_program_free(program);
+			return [self hakiosRefuse:error what:"a render pipeline" why:why2];
+		}
 	}
 	{
 		MTLRenderPipelineColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
@@ -2893,16 +2991,227 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
  * takes function by function (bitcodeData). Without the service -- a program run before launchd -- there is no library,
  * and the base's NSError says so. */
+/* (GPU-55) Davinci stitched-library disk cache helpers: canonical descriptor key + MTLB persistence. */
+static void
+hm_stitch_u32(NSMutableData *buf, uint32_t v)
+{
+	[buf appendBytes:&v length:4];
+}
+
+static void
+hm_stitch_u64(NSMutableData *buf, uint64_t v)
+{
+	[buf appendBytes:&v length:8];
+}
+
+static void
+hm_stitch_str(NSMutableData *buf, NSString *s)
+{
+	const char *utf8 = s != nil ? [s UTF8String] : "";
+	uint32_t len = utf8 != NULL ? (uint32_t)strlen(utf8) : 0;
+	hm_stitch_u32(buf, len);
+	if (len != 0) [buf appendBytes:utf8 length:len];
+}
+
+static void
+hm_stitch_append_node(NSMutableData *buf, id node, NSArray *graphNodes, unsigned depth)
+{
+	if (node == nil || depth > 16) {
+		uint8_t tag = '0';
+		[buf appendBytes:&tag length:1];
+		return;
+	}
+	if ([node isKindOfClass:[MTLFunctionStitchingInputNode class]]) {
+		uint8_t tag = 'I';
+		[buf appendBytes:&tag length:1];
+		hm_stitch_u64(buf, (uint64_t)[(MTLFunctionStitchingInputNode *)node argumentIndex]);
+		return;
+	}
+	if ([node isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+		NSUInteger idx = graphNodes != nil ? [graphNodes indexOfObjectIdenticalTo:node] : NSNotFound;
+		if (idx != NSNotFound) {
+			uint8_t tag = 'R';
+			[buf appendBytes:&tag length:1];
+			hm_stitch_u32(buf, (uint32_t)idx);
+			return;
+		}
+		MTLFunctionStitchingFunctionNode *fn = (MTLFunctionStitchingFunctionNode *)node;
+		uint8_t tag = 'F';
+		[buf appendBytes:&tag length:1];
+		hm_stitch_str(buf, [fn name]);
+		NSArray *args = [fn arguments];
+		hm_stitch_u32(buf, (uint32_t)[args count]);
+		for (id a in args) hm_stitch_append_node(buf, a, graphNodes, depth + 1);
+		NSArray *deps = [fn controlDependencies];
+		hm_stitch_u32(buf, (uint32_t)[deps count]);
+		for (id d in deps) hm_stitch_append_node(buf, d, graphNodes, depth + 1);
+		return;
+	}
+	uint8_t tag = 'U';
+	[buf appendBytes:&tag length:1];
+	hm_stitch_str(buf, NSStringFromClass([node class]));
+	if ([node respondsToSelector:@selector(argumentIndex)]) {
+		hm_stitch_u64(buf, (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, @selector(argumentIndex)));
+	}
+	SEL nameSel = @selector(name);
+	if ([node respondsToSelector:nameSel]) {
+		id n = ((id (*)(id, SEL))objc_msgSend)(node, nameSel);
+		if ([n isKindOfClass:[NSString class]]) hm_stitch_str(buf, (NSString *)n);
+	}
+}
+
+static NSData *
+hm_stitch_descriptor_key(id descriptor)
+{
+	if (descriptor == nil) return nil;
+	NSArray *graphs = [descriptor respondsToSelector:@selector(functionGraphs)] ? [descriptor functionGraphs] : nil;
+	NSArray *funcs = [descriptor respondsToSelector:@selector(functions)] ? [descriptor functions] : nil;
+	if ([graphs count] == 0) return nil;
+
+	NSMutableData *key = [NSMutableData dataWithCapacity:256];
+	[key appendBytes:"HMST1" length:5];
+	uint64_t opts = [descriptor respondsToSelector:@selector(options)]
+		? (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(options)) : 0ull;
+	hm_stitch_u64(key, opts);
+
+	hm_stitch_u32(key, (uint32_t)[graphs count]);
+	for (MTLFunctionStitchingGraph *g in graphs) {
+		hm_stitch_str(key, [g functionName]);
+		NSArray *attrs = [g attributes];
+		hm_stitch_u32(key, (uint32_t)[attrs count]);
+		for (id a in attrs) {
+			hm_stitch_str(key, NSStringFromClass([a class]));
+			if ([a respondsToSelector:@selector(name)]) {
+				id an = ((id (*)(id, SEL))objc_msgSend)(a, @selector(name));
+				if ([an isKindOfClass:[NSString class]]) hm_stitch_str(key, (NSString *)an);
+			}
+		}
+		NSArray *nodes = [g nodes];
+		hm_stitch_u32(key, (uint32_t)[nodes count]);
+		for (MTLFunctionStitchingFunctionNode *n in nodes) {
+			hm_stitch_str(key, [n name]);
+			NSArray *args = [n arguments];
+			hm_stitch_u32(key, (uint32_t)[args count]);
+			for (id a in args) hm_stitch_append_node(key, a, nodes, 0);
+			NSArray *deps = [n controlDependencies];
+			hm_stitch_u32(key, (uint32_t)[deps count]);
+			for (id d in deps) hm_stitch_append_node(key, d, nodes, 0);
+		}
+		hm_stitch_append_node(key, [g outputNode], nodes, 0);
+	}
+
+	SEL bitcodeSel = sel_getUid("bitcodeData");
+	hm_stitch_u32(key, (uint32_t)[funcs count]);
+	for (id f in funcs) {
+		if (![f respondsToSelector:bitcodeSel]) return nil;
+		NSData *bc = ((NSData *(*)(id, SEL))objc_msgSend)(f, bitcodeSel);
+		if (bc == nil || [bc length] == 0) return nil;
+		hm_stitch_str(key, [f respondsToSelector:@selector(name)] ? [f name] : @"");
+		uint32_t ft = [f respondsToSelector:@selector(functionType)] ? (uint32_t)[(id<MTLFunction>)f functionType] : 0u;
+		hm_stitch_u32(key, ft);
+		hm_stitch_u32(key, (uint32_t)[bc length]);
+		[key appendData:bc];
+		hakios_metal_constant consts[64];
+		unsigned ccount = hm_function_constants(f, consts, 64);
+		hm_stitch_u32(key, (uint32_t)ccount);
+		for (unsigned ci = 0; ci < ccount; ci++) {
+			hm_stitch_u32(key, (uint32_t)consts[ci].index);
+			hm_stitch_u64(key, consts[ci].bits);
+			hm_stitch_u64(key, consts[ci].more[0]);
+			hm_stitch_u64(key, consts[ci].more[1]);
+			hm_stitch_u64(key, consts[ci].more[2]);
+		}
+	}
+	return key;
+}
+
+static uint8_t
+hm_mtlb_type_for_function_type(MTLFunctionType ft)
+{
+	switch (ft) {
+	case MTLFunctionTypeVertex:       return 0;
+	case MTLFunctionTypeFragment:     return 1;
+	case MTLFunctionTypeKernel:       return 2;
+	case MTLFunctionTypeVisible:      return 4;
+	case MTLFunctionTypeIntersection: return 6;
+	default:                          return 4;
+	}
+}
+
+static void
+hm_stitch_cache_store_library(NSData *key, id<MTLLibrary> library)
+{
+	if (key == nil || library == nil) return;
+	NSArray *names = [library functionNames];
+	const NSUInteger n = [names count];
+	if (n == 0 || n > 256) return;
+
+	SEL bitcodeSel = sel_getUid("bitcodeData");
+	struct hakios_metal_stitch_fn fns[256];
+	NSMutableArray *keepFns = [NSMutableArray arrayWithCapacity:n];
+	NSMutableArray *keepBc = [NSMutableArray arrayWithCapacity:n];
+	size_t count = 0;
+	for (NSUInteger i = 0; i < n; i++) {
+		NSString *fname = [names objectAtIndex:i];
+		id<MTLFunction> fn = [library newFunctionWithName:fname];
+		if (fn == nil) return;
+		[keepFns addObject:fn];
+		[fn release];
+		if (![fn respondsToSelector:bitcodeSel]) return;
+		NSData *bc = ((NSData *(*)(id, SEL))objc_msgSend)(fn, bitcodeSel);
+		if (bc == nil || [bc length] < 4) return;
+		[keepBc addObject:bc];
+		fns[count].name = [fname UTF8String];
+		fns[count].mtlb_type = hm_mtlb_type_for_function_type([fn functionType]);
+		fns[count].bitcode = [bc bytes];
+		fns[count].bitcode_size = [bc length];
+		count++;
+	}
+	void *mtlb = NULL;
+	const size_t mtlbLen = hakios_metal_stitch_build_mtlb(fns, count, &mtlb);
+	if (mtlb != NULL && mtlbLen > 0) {
+		(void)hakios_metal_stitch_cache_save([key bytes], [key length], mtlb, mtlbLen);
+	}
+	free(mtlb);
+}
+
 /* A stitched library -- a graph of visible functions made into one (RenderBox/IconRendering Liquid Glass effects) --
- * is made by Metal's base class via MTLCompilerService into AIR, which pipelines then link via hm_linked_of. */
+ * is made by Metal's base class via MTLCompilerService into AIR, which pipelines then link via hm_linked_of.
+ * (GPU-55) Persist stitched AIR metallibs in the davinci stitch disk cache so repeat launches skip MTLCompilerService. */
 - (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error
 {
+	const NSUInteger opts = (descriptor != nil && [descriptor respondsToSelector:@selector(options)])
+		? ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(options)) : 0;
+	const BOOL allowCache = (opts & (NSUInteger)1u) == 0;   /* MTLStitchedLibraryOptionFailOnBinaryArchiveMiss (iOS 18+) */
+	NSData *cacheKey = allowCache ? hm_stitch_descriptor_key(descriptor) : nil;
+
+	if (cacheKey != nil) {
+		void *cachedMtlb = NULL;
+		const size_t cachedLen = hakios_metal_stitch_cache_load([cacheKey bytes], [cacheKey length], &cachedMtlb);
+		if (cachedLen > 0 && cachedMtlb != NULL) {
+			dispatch_data_t dd = dispatch_data_create(cachedMtlb, cachedLen, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+			NSError *loadErr = nil;
+			id cachedLib = [(id<MTLDevice>)self newLibraryWithData:dd error:&loadErr];
+			dispatch_release(dd);
+			if (cachedLib != nil) {
+				HM_ONCE("stitch-cache: loaded stitched library directly from disk cache (%zu bytes, skipped MTLCompilerService)\n", cachedLen);
+				if (error != NULL) *error = nil;
+				return cachedLib;
+			}
+		} else {
+			free(cachedMtlb);
+		}
+	}
+
 	struct objc_super up = { self, [self superclass] };
 	NSError *mine = nil;
 	id library = nil;
 
 	if ([[self superclass] instancesRespondToSelector:_cmd]) {
 		library = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(&up, _cmd, descriptor, &mine);
+	}
+	if (library != nil && cacheKey != nil) {
+		hm_stitch_cache_store_library(cacheKey, library);
 	}
 	{
 		static unsigned told;
@@ -3889,6 +4198,7 @@ hm_refuse_sampler(NSString *why)
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)(MTLTextureUsagePixelFormatView | 0x30000);
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+			   [descriptor pixelFormat] == (MTLPixelFormat)255 ||
 			   [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm || [descriptor pixelFormat] == MTLPixelFormatStencil8;   /* (redfin hm-int5) */
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray || type == MTLTextureType2DMultisampleArray
 				    ? (unsigned)[descriptor arrayLength] :
@@ -4190,6 +4500,172 @@ hm_refuse_sampler(NSString *why)
 					 userInfo:@{ NSLocalizedDescriptionKey: @"unrecognized dynamic library file format" }];
 	}
 	return nil;
+}
+
+/* --- (GPU-55 G3.11) Shared textures via IOSurface Mach port / global ID --- */
+
+static void
+hm_shared_format_info(MTLPixelFormat pf, unsigned *bpp, OSType *fourcc)
+{
+	*bpp = 4;
+	*fourcc = 0;
+	switch ((unsigned)pf) {
+	case 80: case 81: *bpp = 4; *fourcc = 'BGRA'; break;
+	case 70: case 71: case 72: case 73: case 74: *bpp = 4; *fourcc = 'RGBA'; break;
+	case 115: case 110: case 112: case 113: case 114: *bpp = 8; *fourcc = 'RGhA'; break;
+	case 125: case 123: case 124: *bpp = 16; *fourcc = 0; break;
+	case 10: case 11: case 12: case 13: case 14: case 1: *bpp = 1; *fourcc = 'L008'; break;
+	case 20: case 22: case 23: case 24: case 25: case 30: case 31: case 32: case 33: case 34:
+	case 40: case 41: case 42: case 43: *bpp = 2; *fourcc = 0; break;
+	case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65:
+	case 90: case 91: case 92: case 93: case 94: *bpp = 4; *fourcc = 0; break;
+	case 103: case 104: case 105: *bpp = 8; *fourcc = 0; break;
+	default: *bpp = 4; *fourcc = 0; break;
+	}
+}
+
+static MTLPixelFormat
+hm_pixel_format_from_fourcc(OSType fourcc, size_t bpe)
+{
+	switch (fourcc) {
+	case 'BGRA': return MTLPixelFormatBGRA8Unorm;
+	case 'RGBA': return MTLPixelFormatRGBA8Unorm;
+	case 'RGhA': return MTLPixelFormatRGBA16Float;
+	case 'L008': return MTLPixelFormatR8Unorm;
+	case '2C08': return MTLPixelFormatRG8Unorm;
+	default:
+		if (bpe == 1) return MTLPixelFormatR8Unorm;
+		if (bpe == 2) return MTLPixelFormatRG8Unorm;
+		if (bpe == 8) return MTLPixelFormatRGBA16Float;
+		if (bpe == 16) return MTLPixelFormatRGBA32Float;
+		return MTLPixelFormatBGRA8Unorm;
+	}
+}
+
+- (id)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	if (descriptor == nil || [descriptor width] == 0 || [descriptor height] == 0) {
+		return nil;
+	}
+	unsigned bpp = 4;
+	OSType fourcc = 0;
+	hm_shared_format_info([descriptor pixelFormat], &bpp, &fourcc);
+	const size_t w = (size_t)[descriptor width];
+	const size_t h = (size_t)[descriptor height];
+	const size_t bpr = ((w * bpp) + 63u) & ~(size_t)63u;
+	const size_t allocBytes = ((bpr * h) + 4095u) & ~(size_t)4095u;
+	NSMutableDictionary *props = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+		@(w), (id)kIOSurfaceWidth,
+		@(h), (id)kIOSurfaceHeight,
+		@(bpp), (id)kIOSurfaceBytesPerElement,
+		@(bpr), (id)kIOSurfaceBytesPerRow,
+		@(allocBytes), (id)kIOSurfaceAllocSize,
+		nil];
+	if (fourcc != 0) {
+		[props setObject:@(fourcc) forKey:(id)kIOSurfacePixelFormat];
+	}
+	IOSurfaceRef surf = IOSurfaceCreate((CFDictionaryRef)props);
+	if (surf == NULL) {
+		hm_print("refused: newSharedTextureWithDescriptor (%lux%lu, fmt %lu): IOSurfaceCreate failed\n",
+			 (unsigned long)w, (unsigned long)h, (unsigned long)[descriptor pixelFormat]);
+		return nil;
+	}
+	NamiMetalTexture *tex = [self newTextureWithDescriptor:descriptor iosurface:surf plane:0];
+	CFRelease(surf);
+	if (tex != nil) [tex hakiosSetShareable:YES];
+	return tex;
+}
+
+- (id)newSharedTextureWithHandle:(MTLSharedTextureHandle *)sharedHandle
+{
+	if (sharedHandle == nil) return nil;
+	IOSurfaceRef surf = NULL;
+	BOOL releaseSurf = NO;
+	MTLPixelFormat pf = MTLPixelFormatInvalid;
+	MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+	NSUInteger w = 0, h = 0;
+
+	if ([sharedHandle isKindOfClass:[NamiMetalSharedTextureHandle class]]) {
+		NamiMetalSharedTextureHandle *nh = (NamiMetalSharedTextureHandle *)sharedHandle;
+		mach_port_t port = [nh hakiosMachPort];
+		if (port != MACH_PORT_NULL) {
+			surf = IOSurfaceLookupFromMachPort(port);
+			releaseSurf = (surf != NULL);
+		}
+		if (surf == NULL && [nh hakiosSurfaceID] != 0) {
+			surf = IOSurfaceLookup([nh hakiosSurfaceID]);
+			releaseSurf = (surf != NULL);
+		}
+		pf = [nh hakiosPixelFormat];
+		usage = [nh hakiosUsage];
+		w = [nh hakiosWidth];
+		h = [nh hakiosHeight];
+	} else {
+		SEL sSurf = sel_getUid("ioSurface");
+		SEL sPort = sel_getUid("createMachPort");
+		if ([sharedHandle respondsToSelector:sSurf]) {
+			surf = ((IOSurfaceRef (*)(id, SEL))objc_msgSend)(sharedHandle, sSurf);
+		}
+		if (surf == NULL && [sharedHandle respondsToSelector:sPort]) {
+			mach_port_t port = ((mach_port_t (*)(id, SEL))objc_msgSend)(sharedHandle, sPort);
+			if (port != MACH_PORT_NULL) {
+				surf = IOSurfaceLookupFromMachPort(port);
+				mach_port_deallocate(mach_task_self(), port);
+				releaseSurf = (surf != NULL);
+			}
+		}
+	}
+	if (surf == NULL) {
+		hm_print("refused: newSharedTextureWithHandle: could not resolve backing IOSurface\n");
+		return nil;
+	}
+	if (w == 0) w = IOSurfaceGetWidth(surf);
+	if (h == 0) h = IOSurfaceGetHeight(surf);
+	if (pf == MTLPixelFormatInvalid) {
+		pf = hm_pixel_format_from_fourcc(IOSurfaceGetPixelFormat(surf), IOSurfaceGetBytesPerElement(surf));
+	}
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
+	[desc setUsage:usage != MTLTextureUsageUnknown ? usage : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)];
+	[desc setStorageMode:MTLStorageModeShared];
+	NamiMetalTexture *tex = [self newTextureWithDescriptor:desc iosurface:surf plane:0];
+	if (releaseSurf) CFRelease(surf);
+	if (tex != nil) [tex hakiosSetShareable:YES];
+	return tex;
+}
+
+/* --- (GPU-55 G3.4) MTLIndirectCommandBuffer --- */
+
+- (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+			     maxCommandCount:(NSUInteger)maxCount
+				     options:(MTLResourceOptions)options
+{
+	if (descriptor == nil || ![descriptor isKindOfClass:[MTLIndirectCommandBufferDescriptor class]]) {
+		hm_print("refused: newIndirectCommandBufferWithDescriptor: invalid or nil descriptor\n");
+		return nil;
+	}
+	const MTLIndirectCommandType types = [descriptor commandTypes];
+	const MTLIndirectCommandType renderMask = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+	const MTLIndirectCommandType computeMask = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+	const BOOL hasRender = (types & renderMask) != 0;
+	const BOOL hasCompute = (types & computeMask) != 0;
+	if (types == 0 || (types & ~(renderMask | computeMask)) != 0 || (hasRender && hasCompute)) {
+		hm_print("refused: newIndirectCommandBufferWithDescriptor: unsupported or mixed commandTypes %#lx\n", (unsigned long)types);
+		return nil;
+	}
+	if (![descriptor inheritBuffers]) {
+		if ((hasRender && ([descriptor maxVertexBufferBindCount] > HM_MAX_BUFFERS || [descriptor maxFragmentBufferBindCount] > HM_MAX_BUFFERS)) ||
+		    (hasCompute && [descriptor maxKernelBufferBindCount] > HM_MAX_BUFFERS)) {
+			hm_print("refused: newIndirectCommandBufferWithDescriptor: buffer bind count exceeds %d (v=%lu f=%lu k=%lu)\n",
+				 HM_MAX_BUFFERS, (unsigned long)[descriptor maxVertexBufferBindCount],
+				 (unsigned long)[descriptor maxFragmentBufferBindCount], (unsigned long)[descriptor maxKernelBufferBindCount]);
+			return nil;
+		}
+	}
+	if (maxCount > 1048576u || maxCount > SIZE_MAX / sizeof(struct hm_icb_slot)) {
+		hm_print("refused: newIndirectCommandBufferWithDescriptor: maxCommandCount %lu too large\n", (unsigned long)maxCount);
+		return nil;
+	}
+	return [[NamiMetalIndirectCommandBuffer alloc] initWithHakiosDevice:self descriptor:descriptor maxCommandCount:maxCount options:options];
 }
 
 /* --- (GPU-55 G1.9) MTLResidencySet --- */

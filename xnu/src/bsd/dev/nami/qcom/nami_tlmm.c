@@ -1247,7 +1247,7 @@ nami_tlmm_bus_startup(void)
 {
 	(void)nami_gpio_register(&qcom_tlmm_gpio_ops);
 }
-NAMI_STARTUP_ENTRY(5, "qcom-tlmm-bus", nami_tlmm_bus_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "qcom-tlmm-bus", nami_tlmm_bus_startup);
 
 #endif /* KERNEL */
 #endif /* !KERNEL || ARM64_BOARD_CONFIG_NAMI */

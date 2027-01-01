@@ -173,6 +173,6 @@ nami_query_startup(void)
 	}
 	printf("NAMI QUERY: not started (err %d)\n", err);
 }
-NAMI_STARTUP_ENTRY(270, "usb-query", nami_query_startup);       /* after "usb" (260), which makes the interface */
+NAMI_STARTUP_ENTRY(NAMI_PHASE_LATE, "usb-query", nami_query_startup); /* after usb (NAMI_PHASE_COMMS) creates the interface */
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

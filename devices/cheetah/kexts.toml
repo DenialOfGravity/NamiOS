@@ -1,0 +1,91 @@
+# Experimental drop-in `.kext` selection manifest for Google Pixel 7 Pro (cheetah, Google Tensor G2 / GS201).
+#
+# STATUS: experimental / unverified on hardware (SYS-78).
+# Kext definitions live in the central `kexts/` registry (SYS-38).
+#
+# Pixel 7 Pro uses Google Tensor G2 (GS201 / Exynos-derived SoC + Mali-G710 MC10 GPU), so none of
+# the Qualcomm Snapdragon kexts apply. Only the two generic OSS base kexts are selected today;
+# every hardware block required for phased bring-up is tracked in [[missing]] below (see SYS-78).
+
+[pack]
+device = "cheetah"
+soc = "gs201"
+kpi_abi_version = 2
+status = "experimental"
+
+kexts = [
+  # Generic OSS platform kexts (2)
+  "NamiCoreCrypto",
+  "NamiAMFI",
+]
+
+# Hardware on Pixel 7 Pro (cheetah / GS201) that no kext drives yet (tracked in SYS-78).
+[[missing]]
+category = "soc/exynos"
+feature = "SoC fabric, ACPM, CMU, pinctrl, USI, UFS, USB DWC3, SysMMU v8"
+chip = "Google Tensor G2 (GS201)"
+
+[[missing]]
+category = "soc/gpu"
+feature = "GPU (requires MaliG710CSF kext + NamiMetalMali.bundle)"
+chip = "ARM Mali-G710 MC10 CSF"
+
+[[missing]]
+category = "soc/display"
+feature = "display controller (Command-Mode DSC)"
+chip = "Exynos DECON0 / DPP / DSIM0"
+
+[[missing]]
+category = "periph/panel"
+feature = "screen"
+chip = "Samsung S6E3HC4 (1440x3120 120 Hz LTPO)"
+
+[[missing]]
+category = "periph/touch"
+feature = "touch"
+chip = "Synaptics TCM SPI"
+
+[[missing]]
+category = "periph/pmic"
+feature = "PMIC, charger, fuel gauge, USB-C TCPC"
+chip = "Samsung S2MPG12/S2MPG13 + Maxim MAX77759 + NXP PCA9468"
+
+[[missing]]
+category = "periph/haptic"
+feature = "haptics"
+chip = "Cirrus Logic CS40L26A"
+
+[[missing]]
+category = "soc/audio"
+feature = "audio & sensor DSP + stereo speakers"
+chip = "Google AoC + dual Cirrus CS35L41 (SPI)"
+
+[[missing]]
+category = "soc/wifi"
+feature = "Wi-Fi 6E & Bluetooth (over Exynos PCIe1 + UART)"
+chip = "Broadcom BCM4389"
+
+[[missing]]
+category = "soc/modem"
+feature = "cellular modem (over Exynos PCIe0 CPIF)"
+chip = "Samsung Exynos Modem 5300"
+
+[[missing]]
+category = "periph/nfc"
+feature = "NFC & eSE"
+chip = "STMicro ST21NFC / ST54J"
+
+[[missing]]
+category = "periph/bio"
+feature = "optical under-display fingerprint"
+chip = "Goodix UDFPS"
+
+[[missing]]
+category = "soc/video"
+feature = "hardware video decode/encode"
+chip = "Samsung MFC + BigWave AV1"
+
+[[missing]]
+category = "soc/camera"
+feature = "camera ISP"
+chip = "Google LWIS ISP"

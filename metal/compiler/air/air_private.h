@@ -74,6 +74,10 @@ enum air_ptr_class {
     * (e.g. CoreRE C++ lighting functor callback): .binding is the index in
     * c->m->functions[]. */
    AIR_PTR_STATIC_FN,
+
+   /* (GPU-55 G3.11) A pull-model fragment interpolant input (`interpolant<T>`):
+    * .binding is the index in c->interp_vars[]. */
+   AIR_PTR_INTERPOLANT,
 };
 
 struct air_ptr {
@@ -408,9 +412,10 @@ struct air_ctx {
    unsigned num_computed_locations;
    nir_load_const_instr *tg_bases_block;   /* the bases' UBO index, set once the bindings are all known */
    /* a post-tessellation vertex function's control points (translate_input): the
-    * function the module declares to read one, and an input array a location */
+    * function the module declares to read one, and an input array per struct member */
    const struct air_function *cp_fn;
-   nir_variable *cp_vars[16];
+   nir_variable *cp_vars[32];
+   unsigned cp_var_count;
    unsigned cp_count;
 
    /* pointer phis between DIFFERENT resources (resolve_pointer_phi), by phi */
@@ -421,6 +426,10 @@ struct air_ctx {
    /* every other immediate naming that block (runtime_word), set with it */
    nir_load_const_instr *rt_block_uses[32];
    unsigned num_rt_block_uses;
+
+   /* (GPU-55 G3.11) Pull-model fragment interpolant inputs (AIR_PTR_INTERPOLANT). */
+   nir_variable *interp_vars[32];
+   unsigned num_interp_vars;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;

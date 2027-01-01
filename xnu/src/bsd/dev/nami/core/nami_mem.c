@@ -127,8 +127,8 @@ sysctl_sweet_surf_purge_now SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_gpu, OID_AUTO, surf_purge_now, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_surf_purge_now, "I", "GPU-23: volatile IOSurfaces purged (write 1..4 to trigger pressure purge)");
 
-/* GPU-52 G1.7: native UBWC on eligible >=500x500 BGRA/RGBA app IOSurfaces (default 0 until phone-verified). */
-static int nami_gpu_app_ubwc = 0;
+/* GPU-52 G1.7: native UBWC on eligible >=500x500 BGRA/RGBA app IOSurfaces (default 1: verified on Pixel 5). */
+static int nami_gpu_app_ubwc = 1;
 int nami_gpu_app_ubwc_get(void);
 int
 nami_gpu_app_ubwc_get(void)

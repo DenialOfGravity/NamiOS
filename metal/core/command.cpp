@@ -1,4 +1,5 @@
 #include "hakios-metal/command.hpp"
+#include "hakios-metal/compiler.hpp"
 #include "hakios-metal/texture.hpp"
 #include "hakios-metal/render.hpp"
 
@@ -157,18 +158,23 @@ bool poolTrimOn() {
     static const bool on = [] { const char* e = getenv("HM_POOL_TRIM"); return e == nullptr || e[0] == 0 || atoi(e) != 0; }();
     return on;
 }   // (redfin hm-int4) 0: no trimming, outgrown private buffers kept (hm-int3)
+bool lowMemOn() {
+    const char* e = getenv("HM_LOW_MEM");
+    return e != nullptr && e[0] != 0 && atoi(e) != 0;
+}
 int64_t poolIdleNs() {
-    static const int64_t s = [] { const char* e = getenv("HM_POOL_IDLE_S"); return e != nullptr && e[0] != 0 ? int64_t(atoi(e)) : 10; }();
-    return s * 1000000000ll;
+    if (const char* e = getenv("HM_POOL_IDLE_S"); e != nullptr && e[0] != 0) return int64_t(atoi(e)) * 1000000000ll;
+    return (lowMemOn() ? 2ll : 10ll) * 1000000000ll;   // (GPU-54 G1.3) tighter 2s idle trim under HM_LOW_MEM=1
 }
 int64_t rtCacheIdleNs() {   // (ws-hm-pool) HM_RT_CACHE_IDLE_S
     static const int64_t s = [] { const char* e = getenv("HM_RT_CACHE_IDLE_S"); return e != nullptr && e[0] != 0 ? int64_t(atoi(e)) : 0; }();
     return s * 1000000000ll;
 }
 
-uint64_t poolKeepBytes() {   // (ws-hm-pool) HM_POOL_KEEP_MB
-    static const uint64_t mb = [] { const char* e = getenv("HM_POOL_KEEP_MB"); return e != nullptr && e[0] != 0 ? uint64_t(strtoull(e, nullptr, 10)) : 0ull; }();
-    return mb << 20;
+uint64_t poolKeepBytes() {   // (ws-hm-pool / GPU-54 G1.3) HM_POOL_KEEP_MB; forced 0 under HM_LOW_MEM=1
+    if (lowMemOn()) return 0ull;
+    const char* e = getenv("HM_POOL_KEEP_MB");
+    return (e != nullptr && e[0] != 0 ? uint64_t(strtoull(e, nullptr, 10)) : 0ull) << 20;
 }
 
 
@@ -215,9 +221,15 @@ uint64_t runPoolPurgeHook(Gpu& gpu) {
 
 uint64_t trimQueuesForGpu(const Gpu& gpu, bool force) {
     uint64_t freed = 0;
-    std::lock_guard<std::mutex> g(gQueuesLock);
-    for (CommandQueue* q : gQueues) {
-        if (&q->gpu() == &gpu) freed += q->trim(force);
+    {
+        std::lock_guard<std::mutex> g(gQueuesLock);
+        for (CommandQueue* q : gQueues) {
+            if (&q->gpu() == &gpu) freed += q->trim(force);
+        }
+    }
+    if (force && (lowMemOn() || gpu.lowMem())) {
+        forgetSurfaceBuffers(&gpu);
+        (void)trimCompilerCaches();
     }
     return freed;
 }
@@ -239,6 +251,10 @@ uint64_t trimAllQueues(bool force) {
     }
     // (redfin ui90) HM_HEAP's empty slabs: all of them forced, all but HM_HEAP_KEEP otherwise
     for (Gpu* gpu : gpus) freed += gpu->heapTrim(force);
+    if (force && lowMemOn()) {
+        for (Gpu* gpu : gpus) forgetSurfaceBuffers(gpu);
+        (void)trimCompilerCaches();
+    }
     return freed;
 }
 
@@ -440,6 +456,9 @@ void CommandQueue::maybeTrim() {
     const int64_t idle = poolIdleNs();
     if (poolTrimOn() && idle != 0 && now - lastPoolUseNs_.load() > idle) {
         gpu_.heapTrim(false);   // (redfin ui90) HM_HEAP: idle, its empty slabs but HM_HEAP_KEEP
+        if (lowMemOn() || gpu_.lowMem()) {
+            (void)gpu_.markIdleBosVolatile();
+        }
         if (now - lastPoolUseNs_.load() > 2 * idle) {
             (void)Texture::purgeDecodedCopies(0);
             gpu_.cacheDrop(0);   // (GPU-16) drop stale XR/YCbCr copies + RT cache after 2x idle
@@ -497,16 +516,21 @@ uint64_t CommandQueue::trim(bool force) {
         }
     }
     if (std::unique_lock<std::mutex> g(lock_, std::try_to_lock); g.owns_lock()) {
-        // (GPU-41) On forced trim (backgrounding, memory pressure, ENOMEM), drop ALL idle command stream BOs:
-        // heavy apps like Apple Maps grow individual stream BOs to multi-MB, so keeping 8 pinned 27-67 MB forever.
-        // On non-forced idle trim, keep up to keepStreams small streams within a byte budget.
-        const size_t keepStreams = force ? 0 : (poolKeepBytes() != 0 ? 32 : 8);
+        // (GPU-41 / GPU-54 G1.3) On forced trim (backgrounding, memory pressure, ENOMEM), drop ALL idle command stream
+        // BOs. Under HM_LOW_MEM=1, keep at most 1 small stream while active (marked Volatile for kernel reclaim) and 0
+        // once idle.
+        const bool lowMem = lowMemOn() || gpu_.lowMem();
+        const bool isIdle = (idle != 0 && now - lastPoolUseNs_.load() > idle);
+        const size_t keepStreams = force ? 0 : (lowMem ? (isIdle ? 0 : 1) : (poolKeepBytes() != 0 ? 32 : 8));
         while (idle_.size() > keepStreams) {
             freed += idle_.back()->size();
             dropBo.push_back(std::move(idle_.back()));
             idle_.pop_back();
         }
-        if (!force && idle != 0 && now - lastPoolUseNs_.load() > idle) {
+        if (lowMem && !force) {
+            for (auto& b : idle_) (void)gpu_.markBoVolatile(*b);
+        }
+        if (!force && isIdle) {
             const uint64_t maxStreamBytes = poolKeepBytes() != 0 ? poolKeepBytes() : (2ull << 20);
             uint64_t heldStreams = 0;
             for (const auto& b : idle_) heldStreams += b->size();
@@ -539,7 +563,7 @@ uint64_t CommandQueue::trim(bool force) {
                 privatePerFiber_[l] = 0;
             }
         }
-        if (force) {
+        if (force || (lowMem && isIdle)) {
             for (auto it = resident_.begin(); it != resident_.end();) {
                 if (it->second.buffer.use_count() == 1) {
                     freed += it->second.buffer->length();
@@ -559,14 +583,20 @@ std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* wh
     const uint64_t size = sizeClass(bytes);
     std::shared_ptr<Buffer> b;
     lastPoolUseNs_.store(poolNowNs());
-    {
-        std::lock_guard<std::mutex> g(poolLock_);
-        auto it = freeBuffers_.find(size);
-        if (it != freeBuffers_.end() && !it->second.empty()) {
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> g(poolLock_);
+            auto it = freeBuffers_.find(size);
+            if (it == freeBuffers_.end() || it->second.empty()) break;
             b = std::move(it->second.back());
             it->second.pop_back();
             freeBytes_ -= size;
         }
+        if (b->bo().isVolatile() && !gpu_.restoreBoNonVolatile(const_cast<Bo&>(b->bo()))) {
+            b.reset();
+            continue;
+        }
+        break;
     }
     if (b == nullptr) return newBuffer(gpu_, size, why, kPoolPieces);
     gBuffersReused++;
@@ -578,8 +608,14 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
     // (only one no one else holds, of a size takeBuffer makes: a piece's buffer kept elsewhere is still someone's)
     if (b == nullptr || b.use_count() != 1 || b->contents() == nullptr || b->length() != sizeClass(b->length())) return;
     lastPoolUseNs_.store(poolNowNs());
+    const bool lowMem = lowMemOn() || gpu_.lowMem();
+    // (GPU-54 G1.3) Under HM_LOW_MEM=1 retain at most 1 slab (256 KiB) in freeBuffers_ and mark it Volatile for kernel reclaim.
+    const uint64_t maxFreeBytes = lowMem ? kSlabBytes : (32ull << 20);
     std::lock_guard<std::mutex> g(poolLock_);
-    if (freeBytes_ + b->length() > (32ull << 20)) return;
+    if (freeBytes_ + b->length() > maxFreeBytes) return;
+    if (lowMem && !b->heaped()) {
+        (void)gpu_.markBoVolatile(const_cast<Bo&>(b->bo()));
+    }
     freeBytes_ += b->length();
     freeBuffers_[b->length()].push_back(std::move(b));
 }
@@ -605,8 +641,9 @@ std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string
         residentBytes_ -= 4ull * r.words.size();
         it = resident_.erase(it);   // (the pointer's words have changed: a freed program's)
     }
-    // (past 64 MB of programs, the ones kept are let go: a command buffer in flight keeps its own)
-    if (residentBytes_ > (64ull << 20)) {
+    // (past 64 MB of programs — or 4 MB under HM_LOW_MEM=1 — the ones kept are let go: a command buffer in flight keeps its own)
+    const uint64_t maxResident = (lowMemOn() || gpu_.lowMem()) ? (4ull << 20) : (64ull << 20);
+    if (residentBytes_ > maxResident) {
         resident_.clear();
         residentBytes_ = 0;
     }
@@ -648,7 +685,8 @@ void keepRecent(const Gpu* gpu, const std::shared_ptr<Buffer>& b, std::vector<st
         }
     }
     gRecentSurfaces.emplace_back(gpu, b);
-    while (gRecentSurfaces.size() > kRecentSurfaces) {
+    const size_t maxRecent = (lowMemOn() || gpu->lowMem()) ? 2u : kRecentSurfaces;
+    while (gRecentSurfaces.size() > maxRecent) {
         dropped->push_back(std::move(gRecentSurfaces.front().second));
         gRecentSurfaces.erase(gRecentSurfaces.begin());
     }
@@ -1379,12 +1417,16 @@ size_t CommandQueue::idleCommandBuffers() {
 std::unique_ptr<Bo> CommandQueue::takeCommandBo(size_t bytes, int* error) {
     {
         std::lock_guard<std::mutex> g(lock_);
-        for (auto it = idle_.begin(); it != idle_.end(); ++it) {
+        for (auto it = idle_.begin(); it != idle_.end();) {
             if ((*it)->size() >= bytes) {
                 std::unique_ptr<Bo> bo = std::move(*it);
-                idle_.erase(it);
-                return bo;
+                it = idle_.erase(it);
+                if (!bo->isVolatile() || gpu_.restoreBoNonVolatile(*bo)) {
+                    return bo;
+                }
+                continue;
             }
+            ++it;
         }
     }
     return gpu_.newBo(std::max(bytes, kCommandBo), kBoGpuReadOnly | kBoWriteCombined, error);

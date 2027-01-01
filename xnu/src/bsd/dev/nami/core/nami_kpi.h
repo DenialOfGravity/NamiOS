@@ -30,7 +30,9 @@ extern "C" {
 
 struct processor;
 struct PE_Video;
+struct sysctl_oid;
 struct sysctl_req;
+struct vfs_context;
 
 /*
  * Version of the NamiOS kernel KPI bridge (SYS-23, bumped to v2 in SYS-56).
@@ -47,10 +49,80 @@ uint32_t nami_kpi_abi_version(void);
 /* Wait-queue cancellation: assert_wait* and thread_block are exported, clear_wait is not. */
 kern_return_t nami_kpi_clear_wait(thread_t thread, wait_result_t result);
 
-/* Thread priority & CPU affinity: kernel_thread_start is exported, these two are not. */
+/* Thread priority & CPU affinity: kernel_thread_start is exported, these are not. */
 kern_return_t     nami_kpi_kernel_thread_start_priority(thread_continue_t continuation,
                       void *parameter, integer_t priority, thread_t *new_thread);
 struct processor *nami_kpi_thread_bind(struct processor *processor);
+/* Bind current thread to logical CPU `cpu` (>= 0), or unbind when `cpu < 0` (SYS-69). */
+kern_return_t     nami_kpi_thread_bind_cpu(int cpu);
+
+/*
+ * Synchronous cross-CPU call (SYS-69).
+ * Replaces Private.arm64.exports cpu_broadcast_xcall() for portable kexts.
+ * Runs `fn(arg)` synchronously on all online CPUs (plus caller when `include_self` is true).
+ * Returns the number of CPUs invoked (0 if `fn == NULL`).
+ */
+typedef void (*nami_xcall_fn_t)(void *arg);
+unsigned int nami_kpi_cpu_xcall(bool include_self, nami_xcall_fn_t fn, void *arg);
+
+/*
+ * Portable wired kernel VM and physically contiguous DMA page allocation (SYS-69).
+ * Replaces Unsupported.exports kmem_alloc_external()/kmem_free_external() + kernel_map
+ * and BSD_KERNEL_PRIVATE nami_kpi_kmem_alloc_contig(). Free both with nami_kpi_kmem_free().
+ */
+#define NAMI_KMEM_ZERO         (1u << 0) /* Zero-fill allocated pages (KMA_ZERO) */
+#define NAMI_KMEM_DATA         (1u << 1) /* Pure data allocation (KMA_DATA) */
+#define NAMI_KMEM_NOPAGEWAIT   (1u << 2) /* Non-blocking (KMA_NOPAGEWAIT) */
+
+#define NAMI_CONTIG_ZERO       (1u << 0) /* Zero-fill allocated pages (KMA_ZERO) */
+#define NAMI_CONTIG_DATA       (1u << 1) /* Pure data / DMA buffer (KMA_DATA) */
+#define NAMI_CONTIG_NOPAGEWAIT (1u << 2) /* Non-blocking (KMA_NOPAGEWAIT) */
+#define NAMI_CONTIG_32BIT      (1u << 3) /* Restrict physical pages below 4 GiB */
+
+kern_return_t nami_kpi_kmem_alloc(vm_offset_t *addrp, vm_size_t size, uint32_t flags);
+void          nami_kpi_kmem_free(vm_offset_t addr, vm_size_t size);
+kern_return_t nami_kpi_alloc_contig(vm_offset_t *addrp, vm_size_t size,
+                  vm_offset_t align_mask, uint64_t max_phys_addr, uint32_t flags);
+
+/*
+ * Portable C heap allocation (SYS-69).
+ * Replaces private kalloc_type()/kalloc_data()/IOMalloc() macros (FROM_MACROS).
+ * Allocations are zero-filled; free with nami_kpi_free(ptr, size).
+ */
+void *nami_kpi_alloc(size_t size);
+void *nami_kpi_alloc_nowait(size_t size);
+void  nami_kpi_free(void *ptr, size_t size);
+
+/*
+ * Portable opaque mutex, rwlock, and spinlock wrappers (SYS-69).
+ * Replaces LCK_GRP_DECLARE / LCK_*_DECLARE macros (FROM_MACROS) so portable kexts
+ * never pull _lck_*_startup_init private symbols.
+ */
+typedef struct nami_kpi_mtx  *nami_kpi_mtx_t;
+typedef struct nami_kpi_rw   *nami_kpi_rw_t;
+typedef struct nami_kpi_spin *nami_kpi_spin_t;
+
+nami_kpi_mtx_t  nami_kpi_mtx_alloc(const char *name);
+void            nami_kpi_mtx_free(nami_kpi_mtx_t mtx);
+void            nami_kpi_mtx_lock(nami_kpi_mtx_t mtx);
+bool            nami_kpi_mtx_trylock(nami_kpi_mtx_t mtx);
+void            nami_kpi_mtx_unlock(nami_kpi_mtx_t mtx);
+
+nami_kpi_rw_t   nami_kpi_rw_alloc(const char *name);
+void            nami_kpi_rw_free(nami_kpi_rw_t rw);
+void            nami_kpi_rw_lock_shared(nami_kpi_rw_t rw);
+void            nami_kpi_rw_lock_exclusive(nami_kpi_rw_t rw);
+void            nami_kpi_rw_unlock_shared(nami_kpi_rw_t rw);
+void            nami_kpi_rw_unlock_exclusive(nami_kpi_rw_t rw);
+
+nami_kpi_spin_t nami_kpi_spin_alloc(const char *name);
+void            nami_kpi_spin_free(nami_kpi_spin_t spin);
+void            nami_kpi_spin_lock(nami_kpi_spin_t spin);
+bool            nami_kpi_spin_trylock(nami_kpi_spin_t spin);
+void            nami_kpi_spin_unlock(nami_kpi_spin_t spin);
+
+/* Kernel VFS context (vfs_context_kernel is in Private.exports, not BSDKernel.exports; SYS-69). */
+struct vfs_context *nami_kpi_vfs_context_kernel(void);
 
 /*
  * Consolidated multi-SoC MMIO & carveout mapping (SYS-43).
@@ -233,6 +305,7 @@ void           nami_kpi_dma_unpin(nami_dma_pin_t pin);
 int      nami_kpi_pe_current_console(struct PE_Video *info);
 uint64_t nami_kpi_hwclock(void);
 void     nami_kpi_sleep_ms(uint32_t ms);
+void     nami_kpi_sleep_leeway_ms(uint32_t ms, uint32_t leeway_ms);
 void     nami_kpi_delay_us(uint32_t us);
 
 /* Sysctl read/write helpers with change detection (not in BSDKernel.exports). */
@@ -240,6 +313,36 @@ int nami_kpi_sysctl_io_number(struct sysctl_req *req, long long bigValue,
         size_t valueSize, void *pValue, int *changed);
 int nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
         size_t valueSize, int trunc, int *changed);
+
+/*
+ * Dynamic portable sysctl registration under `nami.<subsys>.<name>` (SYS-69).
+ * Replaces static SYSCTL_* macros (which pull _sysctl_register_oid_early FROM_MACROS
+ * under XNU_KERNEL_PRIVATE or embed struct sysctl_oid layout in kext binaries).
+ * `subsys` is one of: "board", "gpu", "display", "power", "sched", "ufs", "usb",
+ * "net", "audio", "cam", "input", "sec", "debug" (or "nami").
+ * String literals passed for `name`, `fmt`, and `descr` must remain valid while registered.
+ */
+typedef struct sysctl_oid *nami_sysctl_oid_t;
+typedef int (*nami_sysctl_handler_t)(struct sysctl_oid *oidp, void *arg1, int arg2,
+    struct sysctl_req *req);
+
+#define NAMI_SYSCTL_RD       (1u << 0) /* Read-only (CTLFLAG_RD | CTLFLAG_LOCKED) */
+#define NAMI_SYSCTL_RW       (1u << 1) /* Read-write (CTLFLAG_RW | CTLFLAG_LOCKED) */
+#define NAMI_SYSCTL_ANYBODY  (1u << 2) /* Non-root writable (CTLFLAG_ANYBODY) */
+#define NAMI_SYSCTL_MASKED   (1u << 3) /* Hidden from sysctl -a (CTLFLAG_MASKED) */
+
+nami_sysctl_oid_t nami_kpi_sysctl_add_int(const char *subsys, const char *name,
+                      uint32_t flags, int *ptr, const char *descr);
+nami_sysctl_oid_t nami_kpi_sysctl_add_uint(const char *subsys, const char *name,
+                      uint32_t flags, unsigned int *ptr, const char *descr);
+nami_sysctl_oid_t nami_kpi_sysctl_add_quad(const char *subsys, const char *name,
+                      uint32_t flags, int64_t *ptr, const char *descr);
+nami_sysctl_oid_t nami_kpi_sysctl_add_string(const char *subsys, const char *name,
+                      uint32_t flags, char *buf, size_t len, const char *descr);
+nami_sysctl_oid_t nami_kpi_sysctl_add_proc(const char *subsys, const char *name,
+                      uint32_t flags, const char *fmt, void *arg1, int arg2,
+                      nami_sysctl_handler_t handler, const char *descr);
+void              nami_kpi_sysctl_remove(nami_sysctl_oid_t oid);
 
 /* Shared region slide lookup (vm_shared_region_* are private VM KPIs, not exported). */
 kern_return_t nami_kpi_task_shared_region_start(task_t task, uint64_t *start_out);

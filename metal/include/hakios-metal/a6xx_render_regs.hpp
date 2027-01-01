@@ -31,6 +31,8 @@ inline constexpr uint32_t A6XX_GRAS_CL_CNTL_PERSP_DIVISION_DISABLE = 0x00000200;
 
 // clip and cull distance masks of the VS: both 0 without clip distances (tu_pipeline.cc:1009-1011)
 inline constexpr uint32_t REG_A6XX_GRAS_VS_CL_CNTL = 0x8001;                                // a6xx.xml.h:4267
+inline constexpr uint32_t REG_A6XX_GRAS_DS_CL_CNTL = 0x8002;                                // a6xx.xml.h:4282 (same layout as GRAS_VS_CL_CNTL)
+inline constexpr uint32_t REG_A6XX_GRAS_DS_LAYER_CNTL = 0x809d;                             // a6xx.xml.h:4578 (same layout as GRAS_VS_LAYER_CNTL)
 inline constexpr uint32_t A6XX_GRAS_VS_CL_CNTL_CLIP_MASK__MASK = 0x000000ff;                // a6xx.xml.h:4268
 inline constexpr uint32_t A6XX_GRAS_VS_CL_CNTL_CLIP_MASK__SHIFT = 0;                        // a6xx.xml.h:4269
 inline constexpr uint32_t A6XX_GRAS_VS_CL_CNTL_CULL_MASK__MASK = 0x0000ff00;                // a6xx.xml.h:4274
@@ -2102,6 +2104,117 @@ inline constexpr uint32_t CP_DRAW_INDX_OFFSET_3_FIRST_INDX__SHIFT = 0;          
 constexpr uint32_t CP_DRAW_INDX_OFFSET_3_FIRST_INDX(uint32_t v) {
     return field(v, CP_DRAW_INDX_OFFSET_3_FIRST_INDX__SHIFT, CP_DRAW_INDX_OFFSET_3_FIRST_INDX__MASK);
 }
+
+// --- (GPU-55 G3.7) Adreno 620 hardware tessellation (HS/DS/PC_TESS/VPC_DS) registers and PM4 constants -------------------
+inline constexpr a6xx_state_block SB6_HS_TEX = static_cast<a6xx_state_block>(1);             // adreno_pm4.xml.h:406
+inline constexpr a6xx_state_block SB6_DS_TEX = static_cast<a6xx_state_block>(2);             // adreno_pm4.xml.h:407
+inline constexpr a6xx_state_block SB6_HS_SHADER = static_cast<a6xx_state_block>(9);          // adreno_pm4.xml.h:412
+inline constexpr a6xx_state_block SB6_DS_SHADER = static_cast<a6xx_state_block>(10);         // adreno_pm4.xml.h:413
+inline constexpr pc_di_primtype DI_PT_PATCHES0 = static_cast<pc_di_primtype>(31);            // adreno_pm4.xml.h:141 (DI_PT_PATCHES1..31 = 32..62, 32 = 63)
+inline constexpr uint32_t CP_SET_SUBDRAW_SIZE = 0x35;                                        // adreno_pm4.xml.h: CP_SET_SUBDRAW_SIZE = 53
+
+enum a6xx_tess_spacing : uint32_t {
+    TESS_EQUAL = 0,               // a6xx.xml.h
+    TESS_FRACTIONAL_ODD = 2,      // a6xx.xml.h
+    TESS_FRACTIONAL_EVEN = 3,     // a6xx.xml.h
+};
+enum a6xx_tess_output : uint32_t {
+    TESS_POINTS = 0,              // a6xx.xml.h
+    TESS_LINES = 1,               // a6xx.xml.h
+    TESS_CW_TRIS = 2,             // a6xx.xml.h
+    TESS_CCW_TRIS = 3,            // a6xx.xml.h
+};
+
+// PC tessellation control, patch sizes, and factor buffer address (tu_pipeline.cc:1182-1219, tu_cmd_buffer.cc:96)
+inline constexpr uint32_t REG_A6XX_PC_TESS_NUM_VERTEX = 0x9800;                              // a6xx.xml.h:7433
+inline constexpr uint32_t REG_A6XX_PC_HS_INPUT_SIZE = 0x9801;                                // a6xx.xml.h:7436
+inline constexpr uint32_t REG_A6XX_PC_TESS_CNTL = 0x9802;                                    // a6xx.xml.h:7446
+inline constexpr uint32_t A6XX_PC_TESS_CNTL_SPACING__MASK = 0x00000003;                      // a6xx.xml.h:7447
+inline constexpr uint32_t A6XX_PC_TESS_CNTL_SPACING__SHIFT = 0;                              // a6xx.xml.h:7448
+inline constexpr uint32_t A6XX_PC_TESS_CNTL_OUTPUT__MASK = 0x0000000c;                       // a6xx.xml.h:7453
+inline constexpr uint32_t A6XX_PC_TESS_CNTL_OUTPUT__SHIFT = 2;                               // a6xx.xml.h:7454
+constexpr uint32_t A6XX_PC_TESS_CNTL_SPACING(a6xx_tess_spacing v) {
+    return field(v, A6XX_PC_TESS_CNTL_SPACING__SHIFT, A6XX_PC_TESS_CNTL_SPACING__MASK);
+}
+constexpr uint32_t A6XX_PC_TESS_CNTL_OUTPUT(a6xx_tess_output v) {
+    return field(v, A6XX_PC_TESS_CNTL_OUTPUT__SHIFT, A6XX_PC_TESS_CNTL_OUTPUT__MASK);
+}
+inline constexpr uint32_t REG_A6XX_PC_HS_OUT_CNTL = 0x9b03;                                  // a6xx.xml.h:7624
+inline constexpr uint32_t REG_A6XX_PC_DS_OUT_CNTL = 0x9b04;                                  // a6xx.xml.h:7644
+inline constexpr uint32_t REG_A6XX_PC_TESSFACTOR_ADDR = 0x9e08;                              // a6xx.xml.h (64-bit, followed by WFI)
+
+// VPC DS registers (same field layouts as VPC_VS_*)
+inline constexpr uint32_t REG_A6XX_VPC_DS_CLIP_CNTL = 0x9103;                                // a6xx.xml.h:6884
+inline constexpr uint32_t REG_A6XX_VPC_DS_CLIP_CNTL_V2 = 0x9313;                             // a6xx.xml.h:6947
+inline constexpr uint32_t REG_A6XX_VPC_DS_LAYER_CNTL = 0x9106;                               // a6xx.xml.h:7010
+inline constexpr uint32_t REG_A6XX_VPC_DS_LAYER_CNTL_V2 = 0x9316;                            // a6xx.xml.h:7073
+inline constexpr uint32_t REG_A6XX_VPC_DS_PACK = 0x9303;                                     // a6xx.xml.h:7295
+
+// SP_HS (Hull Shader / TCS) registers
+inline constexpr uint32_t REG_A6XX_SP_HS_CTRL_REG0 = 0xa830;                                 // a6xx.xml.h:8234
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_HALFREGFOOTPRINT__MASK = 0x0000007e;          // a6xx.xml.h:8241
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_HALFREGFOOTPRINT__SHIFT = 1;                  // a6xx.xml.h:8242
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_FULLREGFOOTPRINT__MASK = 0x00001f80;          // a6xx.xml.h:8247
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_FULLREGFOOTPRINT__SHIFT = 7;                  // a6xx.xml.h:8248
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_BRANCHSTACK__MASK = 0x000fc000;               // a6xx.xml.h:8254
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_BRANCHSTACK__SHIFT = 14;                      // a6xx.xml.h:8255
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_EARLYPREAMBLE = 0x00100000;                   // a6xx.xml.h:8260
+constexpr uint32_t A6XX_SP_HS_CTRL_REG0_HALFREGFOOTPRINT(uint32_t v) {
+    return field(v, A6XX_SP_HS_CTRL_REG0_HALFREGFOOTPRINT__SHIFT, A6XX_SP_HS_CTRL_REG0_HALFREGFOOTPRINT__MASK);
+}
+constexpr uint32_t A6XX_SP_HS_CTRL_REG0_FULLREGFOOTPRINT(uint32_t v) {
+    return field(v, A6XX_SP_HS_CTRL_REG0_FULLREGFOOTPRINT__SHIFT, A6XX_SP_HS_CTRL_REG0_FULLREGFOOTPRINT__MASK);
+}
+constexpr uint32_t A6XX_SP_HS_CTRL_REG0_BRANCHSTACK(uint32_t v) {
+    return field(v, A6XX_SP_HS_CTRL_REG0_BRANCHSTACK__SHIFT, A6XX_SP_HS_CTRL_REG0_BRANCHSTACK__MASK);
+}
+inline constexpr uint32_t REG_A6XX_SP_HS_WAVE_INPUT_SIZE = 0xa831;                           // a6xx.xml.h:8263
+inline constexpr uint32_t REG_A6XX_SP_HS_OBJ_FIRST_EXEC_OFFSET = 0xa833;                     // a6xx.xml.h:8269
+inline constexpr uint32_t REG_A6XX_SP_HS_OBJ_START = 0xa834;                                 // a6xx.xml.h:8272
+inline constexpr uint32_t REG_A6XX_SP_HS_PVT_MEM_PARAM = 0xa836;                             // a6xx.xml.h:8275
+inline constexpr uint32_t REG_A6XX_SP_HS_PVT_MEM_ADDR = 0xa837;                              // a6xx.xml.h:8291
+inline constexpr uint32_t REG_A6XX_SP_HS_PVT_MEM_SIZE = 0xa839;                              // a6xx.xml.h:8294
+inline constexpr uint32_t REG_A6XX_SP_HS_TEX_COUNT = 0xa83a;                                 // a6xx.xml.h:8305
+inline constexpr uint32_t REG_A6XX_SP_HS_INSTRLEN = 0xa83c;                                  // a6xx.xml.h:8334
+inline constexpr uint32_t REG_A6XX_SP_HS_PVT_MEM_HW_STACK_OFFSET = 0xa83d;                   // a6xx.xml.h:8337
+inline constexpr uint32_t REG_A6XX_SP_HS_TEX_SAMP = 0xa8a2;                                  // a6xx.xml.h:8728
+inline constexpr uint32_t REG_A6XX_SP_HS_TEX_CONST = 0xa8aa;                                 // a6xx.xml.h:8740
+
+// SP_DS (Domain Shader / TES) registers
+inline constexpr uint32_t REG_A6XX_SP_DS_CTRL_REG0 = 0xa840;                                 // a6xx.xml.h:8350
+inline constexpr uint32_t A6XX_SP_DS_CTRL_REG0_HALFREGFOOTPRINT__MASK = 0x0000007e;          // a6xx.xml.h:8357
+inline constexpr uint32_t A6XX_SP_DS_CTRL_REG0_HALFREGFOOTPRINT__SHIFT = 1;                  // a6xx.xml.h:8358
+inline constexpr uint32_t A6XX_SP_DS_CTRL_REG0_FULLREGFOOTPRINT__MASK = 0x00001f80;          // a6xx.xml.h:8363
+inline constexpr uint32_t A6XX_SP_DS_CTRL_REG0_FULLREGFOOTPRINT__SHIFT = 7;                  // a6xx.xml.h:8364
+inline constexpr uint32_t A6XX_SP_DS_CTRL_REG0_BRANCHSTACK__MASK = 0x000fc000;               // a6xx.xml.h:8370
+inline constexpr uint32_t A6XX_SP_DS_CTRL_REG0_BRANCHSTACK__SHIFT = 14;                      // a6xx.xml.h:8371
+inline constexpr uint32_t A6XX_SP_DS_CTRL_REG0_EARLYPREAMBLE = 0x00100000;                   // a6xx.xml.h:8376
+constexpr uint32_t A6XX_SP_DS_CTRL_REG0_HALFREGFOOTPRINT(uint32_t v) {
+    return field(v, A6XX_SP_DS_CTRL_REG0_HALFREGFOOTPRINT__SHIFT, A6XX_SP_DS_CTRL_REG0_HALFREGFOOTPRINT__MASK);
+}
+constexpr uint32_t A6XX_SP_DS_CTRL_REG0_FULLREGFOOTPRINT(uint32_t v) {
+    return field(v, A6XX_SP_DS_CTRL_REG0_FULLREGFOOTPRINT__SHIFT, A6XX_SP_DS_CTRL_REG0_FULLREGFOOTPRINT__MASK);
+}
+constexpr uint32_t A6XX_SP_DS_CTRL_REG0_BRANCHSTACK(uint32_t v) {
+    return field(v, A6XX_SP_DS_CTRL_REG0_BRANCHSTACK__SHIFT, A6XX_SP_DS_CTRL_REG0_BRANCHSTACK__MASK);
+}
+inline constexpr uint32_t REG_A6XX_SP_DS_PRIMITIVE_CNTL = 0xa842;                            // a6xx.xml.h:8382
+inline constexpr uint32_t REG_A6XX_SP_DS_OUT = 0xa843;                                       // a6xx.xml.h:8400
+inline constexpr uint32_t REG_A6XX_SP_DS_OUT__STRIDE = 1;                                    // a6xx.xml.h:8400
+inline constexpr uint32_t REG_A6XX_SP_DS_OUT_REG = 0xa843;                                   // a6xx.xml.h:8402
+inline constexpr uint32_t REG_A6XX_SP_DS_VPC_DST = 0xa853;                                   // a6xx.xml.h:8432
+inline constexpr uint32_t REG_A6XX_SP_DS_VPC_DST__STRIDE = 1;                                // a6xx.xml.h:8432
+inline constexpr uint32_t REG_A6XX_SP_DS_VPC_DST_REG = 0xa853;                               // a6xx.xml.h:8434
+inline constexpr uint32_t REG_A6XX_SP_DS_OBJ_FIRST_EXEC_OFFSET = 0xa85b;                     // a6xx.xml.h:8461
+inline constexpr uint32_t REG_A6XX_SP_DS_OBJ_START = 0xa85c;                                 // a6xx.xml.h:8464
+inline constexpr uint32_t REG_A6XX_SP_DS_PVT_MEM_PARAM = 0xa85e;                             // a6xx.xml.h:8467
+inline constexpr uint32_t REG_A6XX_SP_DS_PVT_MEM_ADDR = 0xa85f;                              // a6xx.xml.h:8483
+inline constexpr uint32_t REG_A6XX_SP_DS_PVT_MEM_SIZE = 0xa861;                              // a6xx.xml.h:8486
+inline constexpr uint32_t REG_A6XX_SP_DS_TEX_COUNT = 0xa862;                                 // a6xx.xml.h:8491
+inline constexpr uint32_t REG_A6XX_SP_DS_INSTRLEN = 0xa864;                                  // a6xx.xml.h:8520
+inline constexpr uint32_t REG_A6XX_SP_DS_PVT_MEM_HW_STACK_OFFSET = 0xa865;                   // a6xx.xml.h:8523
+inline constexpr uint32_t REG_A6XX_SP_DS_TEX_SAMP = 0xa8a4;                                  // a6xx.xml.h:8731
+inline constexpr uint32_t REG_A6XX_SP_DS_TEX_CONST = 0xa8ac;                                 // a6xx.xml.h:8743
 
 
 }  // namespace hakios::metal::a6xx

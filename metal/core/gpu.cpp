@@ -17,6 +17,11 @@ namespace hakios::metal {
 namespace {
 constexpr uint64_t kPage = 0x4000;  // Darwin's page; the driver rounds to its own (4 KB) inside it
 
+bool lowMemEnvOn() {
+    const char* e = getenv("HM_LOW_MEM");
+    return e != nullptr && e[0] != 0 && atoi(e) != 0;
+}
+
 MsmTimespec deadline(Transport& t, int64_t ns) {
     // the driver takes a deadline, not a length: a time of the clock that goes on while the machine sleeps
     // (mach_continuous_time, which is Darwin's CLOCK_MONOTONIC), as Linux's msm takes one of CLOCK_MONOTONIC
@@ -49,18 +54,30 @@ Gpu::Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {
     } else {
         ubwc_ = UbwcConfig{t.highestBankBit, t.ubwcSwizzle, t.macrotileMode, false};
     }
+    // (GPU-54 G1.3) HM_LOW_MEM=1: disable RT cache + prewarm, keep 0 empty slabs, and use smaller 512 KiB slabs.
+    lowMem_ = lowMemEnvOn();
     // (ws-hm-pool) HM_RT_CACHE / HM_RT_CACHE_SLACK / HM_RT_CACHE_ZERO_KB, and HM_RT_PREWARM
     BoCacheConfig cc;
-    if (const char* e = getenv("HM_RT_CACHE"); e != nullptr && e[0] != 0) cc.limitBytes = uint64_t(strtoull(e, nullptr, 10)) << 20;
+    if (!lowMem_) {
+        if (const char* e = getenv("HM_RT_CACHE"); e != nullptr && e[0] != 0) cc.limitBytes = uint64_t(strtoull(e, nullptr, 10)) << 20;
+    }
     if (const char* e = getenv("HM_RT_CACHE_SLACK"); e != nullptr && e[0] != 0) cc.slackPct = uint32_t(atoi(e));
     if (const char* e = getenv("HM_RT_CACHE_ZERO_KB"); e != nullptr && e[0] != 0) cc.zeroBytes = uint64_t(strtoull(e, nullptr, 10)) << 10;
     cacheCfg_ = cc;
-    // (redfin ui90) HM_HEAP / HM_HEAP_MAX_KB / HM_HEAP_SLAB_KB / HM_HEAP_KEEP
+    // (redfin ui90 / GPU-54 G1.3) HM_HEAP / HM_HEAP_MAX_KB / HM_HEAP_SLAB_KB / HM_HEAP_KEEP
+    if (lowMem_) {
+        heapCfg_.maxBlock = 256ull << 10;
+        heapCfg_.slabBytes = 512ull << 10;
+        heapCfg_.keepEmpty = 0;
+    }
     if (const char* e = getenv("HM_HEAP"); e != nullptr && e[0] != 0) heapCfg_.on = atoi(e) != 0;
     if (const char* e = getenv("HM_HEAP_MAX_KB"); e != nullptr && e[0] != 0) heapCfg_.maxBlock = uint64_t(strtoull(e, nullptr, 10)) << 10;
     if (const char* e = getenv("HM_HEAP_SLAB_KB"); e != nullptr && e[0] != 0) heapCfg_.slabBytes = std::max<uint64_t>(uint64_t(strtoull(e, nullptr, 10)) << 10, 64 << 10);
-    if (const char* e = getenv("HM_HEAP_KEEP"); e != nullptr && e[0] != 0) heapCfg_.keepEmpty = uint32_t(atoi(e));
-    if (const char* e = getenv("HM_RT_PREWARM"); e != nullptr && e[0] != 0 && cc.limitBytes != 0) {
+    if (const char* e = getenv("HM_HEAP_KEEP"); e != nullptr && e[0] != 0) {
+        uint32_t k = uint32_t(std::max(0, atoi(e)));
+        heapCfg_.keepEmpty = lowMem_ ? std::min<uint32_t>(k, 1u) : k;
+    }
+    if (!lowMem_) if (const char* e = getenv("HM_RT_PREWARM"); e != nullptr && e[0] != 0 && cc.limitBytes != 0) {
         // "KB[xN],KB[xN],...": made now, into the cache, so that the first render targets of those sizes cost nothing
         const char* p = e;
         while (*p != 0) {
@@ -153,6 +170,60 @@ void Gpu::heapEraseFree(uint32_t id, uint64_t offset, uint64_t size) {
         }
     }
 }
+bool Gpu::markBoVolatile(Bo& bo) {
+    if (!bo.owned_ || &bo.gpu_ != this) return false;
+    if (bo.volatile_) return true;
+    HakiosBoPurgeable req{bo.handle_, kBoPurgeVolatile};
+    const int e = t_->call(kHakiosBoPurgeable, &req, sizeof(req));
+    if (e != 0) return false;
+    // NativeAdreno transport unmaps bo.cpu before transitioning to Volatile so kernel reclaim sees retainCount == 1.
+    bo.cpu_ = nullptr;
+    bo.volatile_ = true;
+    bo.purged_ = (req.state == kBoPurgeEmpty);
+    return true;
+}
+
+bool Gpu::restoreBoNonVolatile(Bo& bo) {
+    if (!bo.owned_ || &bo.gpu_ != this) return false;
+    if (!bo.volatile_) return bo.cpu_ != nullptr;
+    if (bo.purged_) return false;
+    HakiosBoPurgeable req{bo.handle_, kBoPurgeNonVolatile};
+    const int e = t_->call(kHakiosBoPurgeable, &req, sizeof(req));
+    if (e != 0 || req.state != kBoPurgeNonVolatile) {
+        bo.purged_ = true;
+        return false;
+    }
+    void* cpu = t_->map(bo.handle_, bo.size_);
+    if (cpu == nullptr) {
+        bo.purged_ = true;
+        return false;
+    }
+    bo.cpu_ = cpu;
+    bo.volatile_ = false;
+    return true;
+}
+
+uint32_t Gpu::markIdleBosVolatile() {
+    uint32_t marked = 0;
+    {
+        std::lock_guard<std::mutex> g(heapLock_);
+        for (auto& x : slabs_) {
+            if (x != nullptr && x->used == 0 && x->bo != nullptr && !x->bo->isVolatile()) {
+                if (markBoVolatile(*x->bo)) marked++;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> g(cacheLock_);
+        for (auto& c : cacheLru_) {
+            if (c.bo != nullptr && !c.bo->isVolatile()) {
+                if (markBoVolatile(*c.bo)) marked++;
+            }
+        }
+    }
+    return marked;
+}
+
 std::unique_ptr<Bo> Gpu::heapTake(uint64_t size, HeapBlock* block, bool* fresh) {
     const uint64_t cls = heapClass(size);
     HeapConfig cfg = heap();
@@ -175,12 +246,27 @@ std::unique_ptr<Bo> Gpu::heapTake(uint64_t size, HeapBlock* block, bool* fresh) 
         if (*fresh) heapStats_.fresh++;
         return bo;
     };
-    {
-        std::lock_guard<std::mutex> g(heapLock_);
-        auto it = heapFree_.lower_bound(cls);
-        if (it != heapFree_.end()) {
+    for (;;) {
+        std::unique_ptr<Bo> deadSlab;
+        {
+            std::lock_guard<std::mutex> g(heapLock_);
+            auto it = heapFree_.lower_bound(cls);
+            if (it == heapFree_.end()) break;
             const uint64_t have = it->first, key = it->second;
-            return carve(uint32_t(key >> 32), (key & 0xffffffffull) * kPage, have);
+            const uint32_t id = uint32_t(key >> 32);
+            const uint64_t off = (key & 0xffffffffull) * kPage;
+            Slab& s = *slabs_[id - 1];
+            if (s.bo->isVolatile() && !restoreBoNonVolatile(*s.bo)) {
+                const uint64_t bytes = s.bo->size();
+                heapEraseFree(id, 0, bytes);
+                heapStats_.slabs--;
+                heapStats_.slabBytes -= bytes;
+                heapStats_.slabsClosed++;
+                deadSlab = std::move(s.bo);
+                slabs_[id - 1].reset();
+                continue;
+            }
+            return carve(id, off, have);
         }
     }
     // a new slab, made outside the lock (newBo's retry trims this heap)
@@ -243,15 +329,19 @@ void Gpu::heapGive(const HeapBlock& block) {
         heapInsertFree(block.slab, offset, size);
         if (s.used == 0) {
             // an empty slab: kept for the next blocks, but not more than two of them past a trim
+            // (GPU-54 G1.3) Under HM_LOW_MEM=1 cap empty slabs at keepEmpty (0 or 1) and mark any kept one Volatile.
             uint32_t empty = 0;
             for (const auto& x : slabs_) empty += x != nullptr && x->used == 0 ? 1 : 0;
-            if (empty > 2) {
+            const uint32_t maxEmpty = lowMem_ ? std::min<uint32_t>(heapCfg_.keepEmpty, 1u) : 2u;
+            if (empty > maxEmpty) {
                 heapEraseFree(block.slab, 0, s.bo->size());
                 heapStats_.slabs--;
                 heapStats_.slabBytes -= s.bo->size();
                 heapStats_.slabsClosed++;
                 close.push_back(std::move(s.bo));
                 slabs_[block.slab - 1].reset();
+            } else if (lowMem_) {
+                (void)markBoVolatile(*s.bo);
             }
         }
     }
@@ -262,6 +352,9 @@ uint64_t Gpu::heapTrimLocked(bool force, std::vector<std::unique_ptr<Bo>>* close
     for (auto& x : slabs_) {
         if (x == nullptr || x->used != 0) continue;
         if (!force && kept < heapCfg_.keepEmpty) {
+            if (lowMem_ && x->bo != nullptr && !x->bo->isVolatile()) {
+                (void)markBoVolatile(*x->bo);
+            }
             kept++;
             continue;
         }
@@ -313,20 +406,33 @@ Gpu::BoCacheConfig Gpu::boCache() const {
 
 std::unique_ptr<Bo> Gpu::cacheTake(uint64_t size, bool count) {
     const uint64_t want = (size + kPage - 1) & ~(kPage - 1);
-    std::lock_guard<std::mutex> g(cacheLock_);
-    if (cacheCfg_.limitBytes == 0) return nullptr;
-    auto it = cacheBySize_.lower_bound(want);
-    if (it == cacheBySize_.end() || it->first > want + want * cacheCfg_.slackPct / 100) {
-        if (count) cacheStats_.misses++;
-        return nullptr;
+    for (;;) {
+        std::unique_ptr<Bo> bo;
+        {
+            std::lock_guard<std::mutex> g(cacheLock_);
+            if (cacheCfg_.limitBytes == 0) return nullptr;
+            auto it = cacheBySize_.lower_bound(want);
+            if (it == cacheBySize_.end() || it->first > want + want * cacheCfg_.slackPct / 100) {
+                if (count) cacheStats_.misses++;
+                return nullptr;
+            }
+            bo = std::move(it->second->bo);
+            cacheLru_.erase(it->second);
+            cacheBySize_.erase(it);
+            cacheStats_.held -= bo->size();
+        }
+        if (bo->isVolatile() && !restoreBoNonVolatile(*bo)) {
+            std::lock_guard<std::mutex> g(cacheLock_);
+            cacheStats_.dropped++;
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> g(cacheLock_);
+            cacheStats_.hits++;
+            cacheStats_.hitBytes += bo->size();
+        }
+        return bo;
     }
-    std::unique_ptr<Bo> bo = std::move(it->second->bo);
-    cacheLru_.erase(it->second);
-    cacheBySize_.erase(it);
-    cacheStats_.held -= bo->size();
-    cacheStats_.hits++;
-    cacheStats_.hitBytes += bo->size();
-    return bo;
 }
 
 std::unique_ptr<Bo> Gpu::cacheGive(std::unique_ptr<Bo> bo) {

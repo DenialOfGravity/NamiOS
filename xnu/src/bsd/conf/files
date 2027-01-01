@@ -144,6 +144,7 @@ bsd/dev/nami/core/nami_kpi.c			standard
 bsd/dev/nami/core/nami_sensors.c		standard
 bsd/dev/nami/core/nami_nfc.c			standard
 bsd/dev/nami/core/nami_pmic.c			standard
+bsd/dev/nami/core/nami_thermal.c		standard
 bsd/dev/nami/core/nami_wdt.c			standard
 bsd/dev/nami/core/nami_rtc.c			standard
 bsd/dev/nami/core/nami_reboot.c			standard

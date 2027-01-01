@@ -187,6 +187,9 @@ MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 240000, MACHINE_T
 /* Forward functions definitions */
 void panic_display_times(void);
 void panic_print_symbol_name(vm_address_t search);
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+extern bool nami_kext_panic_format_addr(uint64_t addr, char *buf, size_t cap);
+#endif
 
 
 /* Global variables */
@@ -290,6 +293,13 @@ do_print_backtrace_internal(pmap_t pmap, vm_offset_t topfp, const char *cur_mark
 		 */
 		if (i < FP_MAX_NUM_TO_EVALUATE && lr) {
 			if (is_64_bit) {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+				char kext_sym[80];
+				if (nami_kext_panic_format_addr(lr, kext_sym, sizeof(kext_sym))) {
+					paniclog_append_noflush("%s\t  lr: 0x%016llx  fp: 0x%016llx  (%s)\n",
+					    cur_marker, lr, fp, kext_sym);
+				} else
+#endif
 				paniclog_append_noflush("%s\t  lr: 0x%016llx  fp: 0x%016llx\n", cur_marker, lr, fp);
 			} else {
 				paniclog_append_noflush("%s\t  lr: 0x%08x  fp: 0x%08x\n", cur_marker, (uint32_t)lr, (uint32_t)fp);
@@ -419,6 +429,14 @@ panic_display_last_pc_lr(void)
 			continue;
 		}
 
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		char kext_pc[80];
+		if (nami_kext_panic_format_addr(current_cpu_datap->ipi_pc, kext_pc, sizeof(kext_pc))) {
+			paniclog_append_noflush("CORE %u: PC=0x%016llx (%s), LR=0x%016llx, FP=0x%016llx\n", cpu,
+			    current_cpu_datap->ipi_pc, kext_pc, (uint64_t)VM_KERNEL_STRIP_PTR(current_cpu_datap->ipi_lr),
+			    (uint64_t)VM_KERNEL_STRIP_PTR(current_cpu_datap->ipi_fp));
+		} else
+#endif
 		paniclog_append_noflush("CORE %u: PC=0x%016llx, LR=0x%016llx, FP=0x%016llx\n", cpu,
 		    current_cpu_datap->ipi_pc, (uint64_t)VM_KERNEL_STRIP_PTR(current_cpu_datap->ipi_lr),
 		    (uint64_t)VM_KERNEL_STRIP_PTR(current_cpu_datap->ipi_fp));
@@ -930,7 +948,14 @@ panic_display_times()
 void
 panic_print_symbol_name(vm_address_t search)
 {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	char kext_sym[80];
+	if (nami_kext_panic_format_addr((uint64_t)search, kext_sym, sizeof(kext_sym))) {
+		paniclog_append_noflush(" %s", kext_sym);
+	}
+#else
 #pragma unused(search)
+#endif
 	// empty stub. Really only used on x86_64.
 	return;
 }

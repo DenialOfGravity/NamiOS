@@ -766,6 +766,11 @@ static const struct nami_pmic_ops sweet_spmi_pmic_ops = {
 	.write_quiet          = nami_spmi_write_quiet,
 	.set_reboot_reason    = sweet_pon_set_reboot_reason,
 	.set_ps_hold_shutdown = sweet_pon_set_ps_hold_shutdown,
+	.write                = sweet_spmi_write,
+	.write_enabled        = sweet_spmi_write_enabled,
+	.write_runtime        = sweet_spmi_write_runtime,
+	.bus_lock             = sweet_spmi_bus_lock,
+	.bus_unlock           = sweet_spmi_bus_unlock,
 };
 
 static void

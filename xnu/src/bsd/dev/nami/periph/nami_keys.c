@@ -17,13 +17,13 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <mach/mach_time.h>
-#include "nami_qcom_soc.h"
+#include "nami_pmic.h"
+#include "nami_bus.h"
 #include "nami_qcom_pmic_profile.h"
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_hid_key(int key, int down);
 extern void nami_hid_key_phys(int key, int down);
 extern volatile int sweet_display_off;
@@ -164,16 +164,16 @@ keys_irq_wr(int src, uint8_t off, uint8_t val)
 		return false;
 	}
 	uint32_t status = 0;
-	int bus = sweet_spmi_bus_lock();
+	int bus = nami_pmic_bus_lock();
 	keys_wr(k->ch, 0x10u, val);                             /* WDATA0 */
 	keys_wr(k->ch, 0x00u, (uint32_t)off << 4);              /* EXT_WRITEL, one byte */
 	for (unsigned i = 0; i < 1000 && !(status & 1u); ++i) {
 		status = keys_rd(k->ch, 0x08u);
 		if (!(status & 1u)) {
-			delay(1);
+			nami_kpi_delay_us(1);
 		}
 	}
-	sweet_spmi_bus_unlock(bus);
+	nami_pmic_bus_unlock(bus);
 	if ((status & 0xfu) != 1u) {
 		keys_irq_errs++;
 		printf("SWEET KEYS: %s write %#x = %#x failed, status %#x\n", k->name, off, val, status);
@@ -260,7 +260,9 @@ keys_irq_service(void)
 			for (int i = 0; i < KSRC_COUNT; ++i) {
 				ours |= keys_src[i].live && keys_src[i].apid == apid;
 			}
-			vm_offset_t ch = (ours || keys_chnl_pa == 0) ? 0 : ml_io_map((vm_offset_t)(keys_chnl_pa + 0x10000ULL * apid), 0x1000);
+			vm_offset_t ch = (ours || keys_chnl_pa == 0) ? 0 :
+			    nami_kpi_io_map(keys_chnl_pa + 0x10000ULL * apid, 0x1000,
+			        NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 			if (ch) {
 				printf("SWEET KEYS: interrupt from APID %u (status %#x) has no driver: off\n", apid,
 				    keys_rd(ch, KEYS_IRQ_STATUS));
@@ -289,8 +291,8 @@ keys_irq_init(void)
 		printf("SWEET KEYS: irq: missing spmi/pdc board address, polling only\n");
 		return;
 	}
-	keys_intr = ml_io_map((vm_offset_t)intr_pa, 0x1000);
-	keys_pdc = ml_io_map((vm_offset_t)pdc_pa, 0x1000);
+	keys_intr = nami_kpi_io_map(intr_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
+	keys_pdc = nami_kpi_io_map(pdc_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (!keys_intr || !keys_pdc) {
 		printf("SWEET KEYS: irq: mapping failed, polling only\n");
 		return;
@@ -303,7 +305,8 @@ keys_irq_init(void)
 		k->apid = keys_find_apid(k->ppid, keys_apids);
 		uint32_t owner = k->apid == KEYS_NO_APID ? 7u : (keys_rd(keys_cnfg, 0x700u + 4u * k->apid) & 7u);
 		if (owner == keys_ee) {
-			k->ch = ml_io_map((vm_offset_t)(keys_chnl_pa + 0x10000ULL * k->apid), 0x1000);
+			k->ch = nami_kpi_io_map(keys_chnl_pa + 0x10000ULL * k->apid, 0x1000,
+			    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		}
 		printf("SWEET KEYS: irq: %s apid %u owner %u rt/type/hi/lo %02x %02x %02x %02x latched %02x en %02x | arb en %x st %x\n",
 		    k->name, k->apid, owner, keys_irq_rd(i, 0x10), keys_irq_rd(i, 0x11), keys_irq_rd(i, 0x12),
@@ -351,7 +354,7 @@ keys_test_run(int req)
 		(void)keys_irq_wr(p, 0x12, keys_irq_rd(p, 0x12) & (uint8_t)~bit);
 		(void)keys_irq_wr(p, 0x13, keys_irq_rd(p, 0x13) | bit);
 		(void)keys_irq_wr(p, 0x11, keys_irq_rd(p, 0x11) & (uint8_t)~bit);
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		uint8_t latched = keys_irq_rd(p, 0x18);
 		uint32_t st = keys_rd(keys_src[p].ch, KEYS_IRQ_STATUS), flag = keys_irq_flag;
 		(void)keys_irq_wr(p, 0x11, keys_irq_rd(p, 0x11) | bit);
@@ -382,7 +385,7 @@ keys_test_run(int req)
 		}
 		first = b[0];
 		last = tick;
-		delay_for_interval(1, NSEC_PER_MSEC);
+		nami_kpi_sleep_ms(1);
 	}
 	(void)keys_read(rtc, (uint16_t)(keys_rtc_rw_base + 0x49u), &b[1]);
 	(void)keys_read(rtc, (uint16_t)(keys_rtc_rw_base + 0x4au), &b[2]);
@@ -466,8 +469,6 @@ sysctl_sweet_keys_test SYSCTL_HANDLER_ARGS
 	thread_wakeup(&keys_sleep_chan);
 	return 0;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, keys_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_keys_test, "I",
-    "PWR-20: simulated power tap: N = by the PMIC RTC alarm in N s (also asleep), -1 = by KPDPWR's own interrupt now");
 
 static int
 sysctl_sweet_keys_stats SYSCTL_HANDLER_ARGS
@@ -479,8 +480,6 @@ sysctl_sweet_keys_stats SYSCTL_HANDLER_ARGS
 	    keys_src[KSRC_RTC].hits, keys_foreign, keys_irq_errs, keys_taps, keys_dropped);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, keys_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_keys_stats,
-    "A", "PWR-20: PMIC interrupt counters; missed_taps = presses seen only by the latch");
 
 /* PWR-09: lock-free SPMI observer read of PON KPDPWR while AP sleeps on CPU0. */
 bool sweet_keys_power_pressed_nosleep(void);
@@ -555,7 +554,7 @@ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
 	uint32_t off = 0x80u * apid; /* obs + EE(0)*0x10000 */
 	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
 	bool ok = false;
-	int bus = sweet_spmi_bus_lock();        /* 1062 */
+	int bus = nami_pmic_bus_lock();        /* 1062 */
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(keys_obs + off) = cmd; /* EXT_READL, one byte */
 	__asm__ volatile("dsb osh" ::: "memory");
@@ -571,10 +570,10 @@ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
 		if ((sweet_pm_idle_flags & 0x10u) && i < 64u) {
 			__asm__ volatile("yield");
 		} else {
-			delay(1);
+			nami_kpi_delay_us(1);
 		}
 	}
-	sweet_spmi_bus_unlock(bus);
+	nami_pmic_bus_unlock(bus);
 	return ok;
 }
 
@@ -700,7 +699,7 @@ keys_thread(void *arg, wait_result_t result)
 				keys_taps++;
 				keys_note_press();
 				nami_hid_key_phys(0, 1);
-				delay_for_interval(20, NSEC_PER_MSEC);
+				nami_kpi_sleep_ms(20);
 				nami_hid_key_phys(0, 0);
 			}
 		}
@@ -976,23 +975,23 @@ sweet_keys_init(void)
 		return;
 	}
 	if (keys_pon_present) {
-		(void)nami_spmi_register_range(keys_pon_sid, keys_pon_base, keys_pon_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
+		(void)nami_pmic_register_range(keys_pon_sid, keys_pon_base, keys_pon_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
 	}
 	if (keys_volup_present && !keys_volup_is_tlmm) {
-		(void)nami_spmi_register_range(keys_volup_sid, keys_volup_base, keys_volup_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
+		(void)nami_pmic_register_range(keys_volup_sid, keys_volup_base, keys_volup_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
 	}
 	if (keys_usbin_present) {
-		(void)nami_spmi_register_range(keys_usbin_sid, keys_usbin_base, keys_usbin_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
+		(void)nami_pmic_register_range(keys_usbin_sid, keys_usbin_base, keys_usbin_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
 	}
 	if (keys_rtc_present) {
-		(void)nami_spmi_register_range(keys_rtc_sid, keys_rtc_alarm_base, keys_rtc_alarm_base | 0xffu,
-		    NAMI_SPMI_PERM_READ);
+		(void)nami_pmic_register_range(keys_rtc_sid, keys_rtc_alarm_base, keys_rtc_alarm_base | 0xffu,
+		    NAMI_PMIC_PERM_READ);
 	}
 	if (keys_volup_present && keys_volup_is_tlmm) {
-		if (!nami_tlmm_pin_ready(keys_volup_tlmm_pin)) {
+		if (!nami_gpio_pin_ready(keys_volup_tlmm_pin)) {
 			printf("SWEET KEYS: TLMM volup gpio%u unavailable\n", keys_volup_tlmm_pin);
 			keys_volup_present = false;
 		}
@@ -1005,9 +1004,9 @@ sweet_keys_init(void)
 			printf("SWEET KEYS: missing spmi board address, skipping\n");
 			return;
 		}
-		keys_core = ml_io_map((vm_offset_t)core_pa, 0x2000);
-		keys_cnfg = ml_io_map((vm_offset_t)cnfg_pa, 0x1000);
-		keys_obs = ml_io_map((vm_offset_t)obs_pa, 0x10000);
+		keys_core = nami_kpi_io_map(core_pa, 0x2000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
+		keys_cnfg = nami_kpi_io_map(cnfg_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
+		keys_obs = nami_kpi_io_map(obs_pa, 0x10000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (!keys_core || !keys_cnfg || !keys_obs) {
 			printf("SWEET KEYS: MMIO mapping failed\n");
 			return;
@@ -1096,6 +1095,12 @@ static const struct nami_wake_keys_ops sweet_keys_ops = {
 static void
 sweet_keys_startup(void)
 {
+	(void)nami_kpi_sysctl_add_proc("input", "keys_test", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_keys_test,
+	    "PWR-20: simulated power tap: N = by the PMIC RTC alarm in N s (also asleep), -1 = by KPDPWR's own interrupt now");
+	(void)nami_kpi_sysctl_add_proc("input", "keys_stats", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_keys_stats,
+	    "PWR-20: PMIC interrupt counters; missed_taps = presses seen only by the latch");
 	nami_wake_keys_register(&sweet_keys_ops);
 	sweet_keys_init();
 }

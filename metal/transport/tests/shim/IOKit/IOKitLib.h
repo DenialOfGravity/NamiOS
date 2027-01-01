@@ -25,6 +25,7 @@ constexpr IOReturn kIOReturnBusy = int(0xe00002d5);
 constexpr IOReturn kIOReturnTimeout = int(0xe00002d6);
 constexpr IOReturn kIOReturnNotReady = int(0xe00002d8);
 constexpr IOReturn kIOReturnNotPermitted = int(0xe00002e2);
+constexpr IOReturn kIOReturnAborted = int(0xe00002eb);
 constexpr IOReturn kIOReturnNotFound = int(0xe00002f0);
 
 enum : uint32_t {

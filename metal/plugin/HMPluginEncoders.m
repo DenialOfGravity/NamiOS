@@ -312,18 +312,56 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 	return YES;
 }
 
-/* the same copy with blit options: MTLBlitOptionNone is the copy above; the others (a depth or stencil plane of a
- * combined format, PVRTC rows) are layouts this device does not have, refused by name */
+/* (GPU-55 G3.5) Shared counter timestamp sampling helper for render/compute/blit encoders. */
+static void
+hm_sample_counter_in(hakios_metal_cb *cb, id sampleBuffer, NSUInteger sampleIndex, BOOL barrier)
+{
+	if (cb == NULL || sampleBuffer == nil || sampleIndex == MTLCounterDontSample) return;
+	if (![sampleBuffer isKindOfClass:[NamiMetalCounterSampleBuffer class]]) {
+		hm_print("refused: sampleCountersInBuffer: buffer of class %s is not this device's\n",
+			 class_getName(object_getClass(sampleBuffer)));
+		return;
+	}
+	NamiMetalCounterSampleBuffer *sb = (NamiMetalCounterSampleBuffer *)sampleBuffer;
+	if (sampleIndex >= [sb sampleCount]) {
+		hm_print("refused: sampleCountersInBuffer: index %lu >= sampleCount %lu\n",
+			 (unsigned long)sampleIndex, (unsigned long)[sb sampleCount]);
+		return;
+	}
+	hakios_metal_cb_sample_timestamp(cb, [sb hakiosBuffer], (uint32_t)sampleIndex, barrier ? 1 : 0);
+}
+
+/* (GPU-55 G3.10) Blit options: MTLBlitOptionNone, DepthFromDepthStencil (1), StencilFromDepthStencil (2). */
 - (void)copyFromBuffer:(id)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
    sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture
       destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options
 {
 	HMT(HMT_BLIT, _commandBuffer);   /* (redfin hm-trace) */
+	if (options == MTLBlitOptionDepthFromDepthStencil || options == MTLBlitOptionStencilFromDepthStencil) {
+		hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
+		hakios_metal_buffer *from = hm_buffer_of(self, sourceBuffer, "source");
+		hakios_metal_texture *to = from != NULL ? hm_blit_texture(cb, destinationTexture, "destination") : NULL;
+		if (from == NULL) {
+			hakios_metal_cb_refuse(cb, "a depth/stencil buffer-to-texture copy named a buffer that is not this device's");
+			return;
+		}
+		if (to == NULL) return;
+		const unsigned opt = (options == MTLBlitOptionDepthFromDepthStencil) ? 1u : 2u;
+		if (hakios_metal_cb_copy_buffer_to_depth_stencil(cb, from, (uint64_t)sourceOffset, (uint64_t)sourceBytesPerRow,
+								 to, (unsigned)destinationLevel, (unsigned)destinationSlice,
+								 (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y,
+								 (unsigned)sourceSize.width, (unsigned)sourceSize.height, opt) != 0) {
+			hm_print("refused: depth/stencil buffer-to-texture copy (option %u): %s\n", opt, hakios_metal_error());
+			hakios_metal_cb_refuse(cb, hakios_metal_error());
+		}
+		return;
+	}
 	if (options != MTLBlitOptionNone) {
-		char why[120];
+		char why[160];
 
-		snprintf(why, sizeof(why), "a buffer-to-texture copy with blit options %#lx: only MTLBlitOptionNone is served", (unsigned long)options);
+		snprintf(why, sizeof(why), "a buffer-to-texture copy with blit options %#lx: None, DepthFromDepthStencil and StencilFromDepthStencil are served",
+			 (unsigned long)options);
 		hm_print("refused: %s\n", why);
 		hakios_metal_cb_refuse([_commandBuffer hakiosCommandBuffer], why);
 		return;
@@ -351,6 +389,52 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 		return;
 	}
 	[(NamiMetalTexture *)destinationTexture hmwbBlitWrite:_commandBuffer level:destinationLevel];   /* (ws-hm-alib) HM_BLIT_WB */
+	/* (GPU-55 G3.10) Hardware block-compressed formats (BC, ETC2/EAC, ASTC) across 2D, 2DArray, Cube, CubeArray & 3D:
+	 * route cleanly through GPU CP_MEMCPY per slice/level with block-aligned row/image strides (no CPU-only refusal). */
+	{
+		const unsigned format = hakios_metal_texture_format(to);
+		unsigned bw = 1, bh = 1, bbytes = 0;
+		const BOOL isPvrtc = (format >= 160 && format <= 167);
+		const BOOL isHwBlock = !isPvrtc && hakios_metal_format_block(format, &bw, &bh, &bbytes) && (bw > 1 || bh > 1);
+		if (isHwBlock) {
+			if (sourceSize.width == 0 || sourceSize.height == 0 || sourceSize.depth == 0) return;
+			if (hakios_metal_cb_copy_buffer_to_block_texture(cb, from, (uint64_t)sourceOffset, (uint64_t)sourceBytesPerRow,
+									 (uint64_t)sourceBytesPerImage, to, (unsigned)destinationLevel,
+									 (unsigned)destinationSlice, (unsigned)destinationOrigin.x,
+									 (unsigned)destinationOrigin.y, (unsigned)destinationOrigin.z,
+									 (unsigned)sourceSize.width, (unsigned)sourceSize.height,
+									 (unsigned)sourceSize.depth) == 0) {
+				return;
+			}
+			/* Fallback to CPU block upload only if sourceOffset/stride was not 4-byte aligned for CP_MEMCPY. */
+			const uint8_t *base = hakios_metal_buffer_contents(from);
+			const BOOL planes = hakios_metal_texture_type(to) == MTLTextureType3D;
+			const BOOL multi = planes || hm_layered(hakios_metal_texture_type(to));
+			int rc = -1;
+			if (base != NULL &&
+			    hakios_metal_buffer_holds_region(from, sourceOffset, to, (unsigned)sourceSize.width, (unsigned)sourceSize.height,
+							     multi ? (unsigned)sourceSize.depth : 0, sourceBytesPerRow,
+							     multi ? sourceBytesPerImage : 0) == 0) {
+				rc = multi
+					? hakios_metal_texture_replace_3d(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
+									  (unsigned)destinationOrigin.y,
+									  (unsigned)(planes ? destinationOrigin.z : destinationSlice),
+									  (unsigned)sourceSize.width, (unsigned)sourceSize.height,
+									  (unsigned)sourceSize.depth, base + sourceOffset, sourceBytesPerRow,
+									  sourceBytesPerImage)
+					: hakios_metal_texture_replace_level(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
+									     (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
+									     (unsigned)sourceSize.height, base + sourceOffset, sourceBytesPerRow);
+			}
+			if (rc != 0) {
+				hm_print("refused: a buffer-to-texture copy of %lux%lux%lu into block format %u: %s\n",
+					 (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth,
+					 format, base == NULL ? "the buffer is mapped nowhere" : hakios_metal_error());
+				hakios_metal_cb_refuse(cb, "a buffer-to-texture copy into a block-compressed texture");
+			}
+			return;
+		}
+	}
 	/* a layer of an array or cube, or planes of a 3D texture: the processor copies them out of the buffer's shared memory
 	 * when the copy is encoded, as for block formats below -- the 2D copy writes one 2D image, and Resident Evil 4 fills
 	 * its 64-layer and 3D tables so */
@@ -408,18 +492,10 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 		hakios_metal_cb_refuse(cb, why);
 		return;
 	}
-	/* A block-compressed format (BC 130-143, PVRTC 160-167, ETC2/EAC 170-183, ASTC 186-236): the 2D engine copies texels,
-	 * and a buffer's rows of blocks are no texture it can read, so the blocks are copied by the processor out of the
-	 * buffer's memory, which it shares with the GPU -- PVRTC decoded to the RGBA8 its texture holds -- when the copy is
-	 * encoded, not when it runs: what an engine wrote into its staging buffer before encoding the upload, as engines do.
-	 * Resident Evil 4 loads its ASTC and ETC2 textures so, and drew its missing-texture magenta while these were refused. */
+	/* PVRTC (160-167): decoded on CPU to RGBA8 since A620 has no PVRTC hardware decoder. */
 	{
 		const unsigned format = hakios_metal_texture_format(to);
-		unsigned bw = 1, bh = 1, bbytes = 0;
-		const BOOL isBlock = (hakios_metal_format_block(format, &bw, &bh, &bbytes) && (bw > 1 || bh > 1)) ||
-				     (format >= 160 && format <= 167); /* PVRTC */
-
-		if (isBlock) {
+		if (format >= 160 && format <= 167) {
 			const uint8_t *base = hakios_metal_buffer_contents(from);
 
 			if (base == NULL || hakios_metal_buffer_holds_region(from, sourceOffset, to, (unsigned)sourceSize.width,
@@ -427,10 +503,10 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 			    hakios_metal_texture_replace_level(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
 									       (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
 									       (unsigned)sourceSize.height, base + sourceOffset, sourceBytesPerRow) != 0) {
-				hm_print("refused: a buffer-to-texture copy of %lux%lu at (%lu, %lu) into block format %u: %s\n", (unsigned long)sourceSize.width,
+				hm_print("refused: a buffer-to-texture copy of %lux%lu at (%lu, %lu) into PVRTC format %u: %s\n", (unsigned long)sourceSize.width,
 					 (unsigned long)sourceSize.height, (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y, format,
 					 base == NULL ? "the buffer is mapped nowhere" : hakios_metal_error());
-				hakios_metal_cb_refuse(cb, "a buffer-to-texture copy into a block-compressed texture");
+				hakios_metal_cb_refuse(cb, "a buffer-to-texture copy into a PVRTC texture");
 			}
 			return;
 		}
@@ -438,6 +514,45 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 	if (!hm_rows_in(self, cb, from, sourceOffset, sourceBytesPerRow, sourceSize, to, destinationLevel, 0, destinationOrigin)) {
 		hakios_metal_cb_refuse(cb, "a buffer-to-texture copy's rows could not be made a texture");
 	}
+}
+
+- (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options
+{
+	HMT(HMT_BLIT, _commandBuffer);
+	if (options == MTLBlitOptionDepthFromDepthStencil || options == MTLBlitOptionStencilFromDepthStencil) {
+		hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
+		hakios_metal_texture *from = hm_blit_texture(cb, sourceTexture, "source");
+		hakios_metal_buffer *to = from != NULL ? hm_buffer_of(self, destinationBuffer, "destination") : NULL;
+		if (from == NULL) return;
+		[(NamiMetalTexture *)sourceTexture hmwbBlitRead:_commandBuffer];
+		if (to == NULL) {
+			hakios_metal_cb_refuse(cb, "a depth/stencil texture-to-buffer copy named a buffer that is not this device's");
+			return;
+		}
+		const unsigned opt = (options == MTLBlitOptionDepthFromDepthStencil) ? 1u : 2u;
+		if (hakios_metal_cb_copy_depth_stencil_to_buffer(cb, from, (unsigned)sourceLevel, (unsigned)sourceSlice,
+								 (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+								 (unsigned)sourceSize.width, (unsigned)sourceSize.height,
+								 to, (uint64_t)destinationOffset, (uint64_t)destinationBytesPerRow, opt) != 0) {
+			hm_print("refused: depth/stencil texture-to-buffer copy (option %u): %s\n", opt, hakios_metal_error());
+			hakios_metal_cb_refuse(cb, hakios_metal_error());
+		}
+		return;
+	}
+	if (options != MTLBlitOptionNone) {
+		char why[160];
+		snprintf(why, sizeof(why), "a texture-to-buffer copy with blit options %#lx: None, DepthFromDepthStencil and StencilFromDepthStencil are served",
+			 (unsigned long)options);
+		hm_print("refused: %s\n", why);
+		hakios_metal_cb_refuse([_commandBuffer hakiosCommandBuffer], why);
+		return;
+	}
+	[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+		     toBuffer:destinationBuffer destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+	     destinationBytesPerImage:destinationBytesPerImage];
 }
 
 - (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
@@ -474,6 +589,18 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 	}
 	{
 		const unsigned format = hakios_metal_texture_format(from);
+		unsigned bw = 1, bh = 1, bbytes = 0;
+		const BOOL isPvrtc = (format >= 160 && format <= 167);
+		const BOOL isHwBlock = !isPvrtc && hakios_metal_format_block(format, &bw, &bh, &bbytes) && (bw > 1 || bh > 1);
+		if (isHwBlock) {
+			if (hakios_metal_cb_copy_block_texture_to_buffer(cb, from, (unsigned)sourceLevel, (unsigned)sourceSlice,
+									 (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceOrigin.z,
+									 (unsigned)sourceSize.width, (unsigned)sourceSize.height, (unsigned)sourceSize.depth,
+									 to, (uint64_t)destinationOffset, (uint64_t)destinationBytesPerRow,
+									 (uint64_t)destinationBytesPerImage) == 0) {
+				return;
+			}
+		}
 		if (format >= 130 && format <= 236) {
 			uint8_t *base = (uint8_t *)hakios_metal_buffer_contents(to);
 			const BOOL multi = planes || hm_layered(hakios_metal_texture_type(from));
@@ -515,14 +642,106 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 	}
 }
 
-/* indirect command buffers: every one of those selectors is declared by <MTLBlitCommandEncoder>, so each is refused
- * through -forwardInvocation: with its name and its caller */
+/* (GPU-55 G3.4) Blit operations on Indirect Command Buffers */
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+	HMT(HMT_BLIT, _commandBuffer);
+	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
+	if (buffer == nil || ![buffer isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		hm_print("refused: resetCommandsInBuffer: buffer is %s, not an indirect command buffer of this device\n",
+			 buffer != nil ? class_getName(object_getClass(buffer)) : "nil");
+		hakios_metal_cb_refuse(cb, "resetCommandsInBuffer: invalid indirect command buffer");
+		return;
+	}
+	NamiMetalIndirectCommandBuffer *icb = (NamiMetalIndirectCommandBuffer *)buffer;
+	const NSUInteger sz = [icb size];
+	if (range.location >= sz || range.length == 0) return;
+	const NSUInteger len = MIN(range.length, sz - range.location);
+	[icb hakiosResetRange:NSMakeRange(range.location, len)];
+	NamiMetalBuffer *gb = [icb hakiosBuffer];
+	if (gb != nil && [gb hakiosBuffer] != NULL) {
+		const uint64_t off = (uint64_t)range.location * sizeof(struct hm_icb_slot);
+		const uint64_t bytes = (uint64_t)len * sizeof(struct hm_icb_slot);
+		(void)hakios_metal_cb_fill(cb, [gb hakiosBuffer], off, bytes, 0);
+	}
+}
+
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)sourceRange
+		      destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)destinationIndex
+{
+	HMT(HMT_BLIT, _commandBuffer);
+	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
+	if (source == nil || destination == nil ||
+	    ![source isKindOfClass:[NamiMetalIndirectCommandBuffer class]] ||
+	    ![destination isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		hm_print("refused: copyIndirectCommandBuffer: source or destination is not an indirect command buffer of this device\n");
+		hakios_metal_cb_refuse(cb, "copyIndirectCommandBuffer: invalid indirect command buffer");
+		return;
+	}
+	NamiMetalIndirectCommandBuffer *srcIcb = (NamiMetalIndirectCommandBuffer *)source;
+	NamiMetalIndirectCommandBuffer *dstIcb = (NamiMetalIndirectCommandBuffer *)destination;
+	if (![srcIcb hakiosCopyRange:sourceRange toICB:dstIcb destinationIndex:destinationIndex]) {
+		hm_print("refused: copyIndirectCommandBuffer: range (%lu, %lu) -> %lu out of bounds (src %lu, dst %lu)\n",
+			 (unsigned long)sourceRange.location, (unsigned long)sourceRange.length, (unsigned long)destinationIndex,
+			 (unsigned long)[srcIcb size], (unsigned long)[dstIcb size]);
+		hakios_metal_cb_refuse(cb, "copyIndirectCommandBuffer: range out of bounds");
+		return;
+	}
+	if (sourceRange.length == 0) return;
+	const BOOL overlaps = (srcIcb == dstIcb) &&
+		(sourceRange.location < destinationIndex + sourceRange.length) &&
+		(destinationIndex < sourceRange.location + sourceRange.length);
+	NamiMetalBuffer *sb = [srcIcb hakiosBuffer];
+	NamiMetalBuffer *db = [dstIcb hakiosBuffer];
+	if (!overlaps && sb != nil && db != nil && [sb hakiosBuffer] != NULL && [db hakiosBuffer] != NULL) {
+		const uint64_t srcOff = (uint64_t)sourceRange.location * sizeof(struct hm_icb_slot);
+		const uint64_t dstOff = (uint64_t)destinationIndex * sizeof(struct hm_icb_slot);
+		const uint64_t bytes = (uint64_t)sourceRange.length * sizeof(struct hm_icb_slot);
+		(void)hakios_metal_cb_copy(cb, [sb hakiosBuffer], srcOff, [db hakiosBuffer], dstOff, bytes);
+	}
+}
+
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range
+{
+	HMT(HMT_BLIT, _commandBuffer);
+	(void)range;
+	if (indirectCommandBuffer != nil && ![indirectCommandBuffer isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		hm_print("refused: optimizeIndirectCommandBuffer: foreign indirect command buffer class %s\n",
+			 class_getName(object_getClass(indirectCommandBuffer)));
+	}
+}
+
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index
+{
+	if (_endCounterCount < HM_MAX_PASS_COUNTER_SAMPLES && sampleBuffer != nil) {
+		_endCounters[_endCounterCount].buffer = [sampleBuffer retain];
+		_endCounters[_endCounterCount].index = index;
+		_endCounterCount++;
+	}
+}
+
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier
+{
+	hm_sample_counter_in([_commandBuffer hakiosCommandBuffer], sampleBuffer, sampleIndex, barrier);
+}
+
+- (void)dealloc
+{
+	for (unsigned i = 0; i < _endCounterCount; i++) [_endCounters[i].buffer release];
+	[super dealloc];
+}
 
 /* the base class retains the command buffer in its initialiser and releases it only here; its -dealloc aborts on an
  * encoder released without this */
 - (void)endEncoding
 {
 	HMT(HMT_PASS, _commandBuffer);   /* (redfin hm-trace) */
+	for (unsigned i = 0; i < _endCounterCount; i++) {
+		hm_sample_counter_in([_commandBuffer hakiosCommandBuffer], _endCounters[i].buffer, _endCounters[i].index, YES);
+		[_endCounters[i].buffer release];
+		_endCounters[i].buffer = nil;
+	}
+	_endCounterCount = 0;
 	if (__builtin_expect(hakios_metal_framecap_active(), 0)) {
 		hakios_metal_framecap_cb_event([_commandBuffer hakiosCommandBuffer], 15, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 0);
 	}
@@ -591,7 +810,22 @@ hm_rows_out(NamiMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios_metal
 		[_samplers[i] release];
 	}
 	[_scratch release];
+	for (unsigned i = 0; i < _endCounterCount; i++) [_endCounters[i].buffer release];
 	[super dealloc];
+}
+
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index
+{
+	if (_endCounterCount < HM_MAX_PASS_COUNTER_SAMPLES && sampleBuffer != nil) {
+		_endCounters[_endCounterCount].buffer = [sampleBuffer retain];
+		_endCounters[_endCounterCount].index = index;
+		_endCounterCount++;
+	}
+}
+
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier
+{
+	hm_sample_counter_in([_commandBuffer hakiosCommandBuffer], sampleBuffer, sampleIndex, barrier);
 }
 
 - (id)device { return [_commandBuffer device]; }
@@ -1091,6 +1325,9 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 	} else if ([resource isKindOfClass:[NamiMetalTexture class]]) {
 		hakios_metal_texture *ht = [(NamiMetalTexture *)resource hakiosTexture];
 		if (ht != NULL) hakios_metal_cb_use_texture([_commandBuffer hakiosCommandBuffer], ht, write);
+	} else if ([resource isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		NamiMetalBuffer *gb = [(NamiMetalIndirectCommandBuffer *)resource hakiosBuffer];
+		if (gb != nil) [self useResource:gb usage:usage];
 	}
 }
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
@@ -1134,12 +1371,162 @@ hm_clamped_sampler(id sampler, float lodMinClamp, float lodMaxClamp)
 - (void)signalProgress:(unsigned)value { (void)value; }
 - (void)waitForProgress:(unsigned)value { (void)value; }
 
-/* function tables, acceleration structures, stage-in regions, imageblocks and indirect command buffers are declared by
- * <MTLComputeCommandEncoder> and refused through -forwardInvocation: above, by name */
+/* (GPU-55 G3.4) Compute Indirect Command Buffer replay */
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange
+{
+	HMT(HMT_COMPUTE, _commandBuffer);
+	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
+	if (indirectCommandBuffer == nil || ![indirectCommandBuffer isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		hm_print("refused: compute executeCommandsInBuffer: %s is not an indirect command buffer of this device\n",
+			 indirectCommandBuffer != nil ? class_getName(object_getClass(indirectCommandBuffer)) : "nil");
+		hakios_metal_cb_refuse(cb, "compute executeCommandsInBuffer: invalid indirect command buffer");
+		return;
+	}
+	NamiMetalIndirectCommandBuffer *icb = (NamiMetalIndirectCommandBuffer *)indirectCommandBuffer;
+	if (([icb hakiosCommandTypes] & (MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads)) == 0) {
+		hm_print("refused: compute executeCommandsInBuffer: ICB does not allow compute commands (%#lx)\n",
+			 (unsigned long)[icb hakiosCommandTypes]);
+		hakios_metal_cb_refuse(cb, "compute executeCommandsInBuffer: ICB is not a compute indirect command buffer");
+		return;
+	}
+	const NSUInteger sz = [icb size];
+	if (executionRange.location >= sz || executionRange.length == 0) return;
+	const NSUInteger end = executionRange.location + MIN(executionRange.length, sz - executionRange.location);
+	const BOOL inheritPSO = [icb hakiosInheritPipelineState];
+	const BOOL inheritBufs = [icb hakiosInheritBuffers];
+	const NSUInteger maxK = [icb hakiosMaxKernelBuffers];
+
+	/* Save outer compute encoder state so ICB commands do not leak into subsequent direct dispatches. */
+	NamiMetalComputePipelineState *savedPipeline = [_pipeline retain];
+	NamiMetalBuffer *savedBuffers[HM_MAX_BUFFERS];
+	NamiMetalVisibleFunctionTable *savedVfts[HM_MAX_BUFFERS];
+	uint64_t savedOffsets[HM_MAX_BUFFERS];
+	const unsigned savedHighest = _highest;
+	const uint32_t savedVftMask = _vftMask;
+	NSUInteger savedTg[8];
+	memcpy(savedTg, _threadgroupLengths, sizeof(savedTg));
+	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
+		savedBuffers[i] = [_buffers[i] retain];
+		savedVfts[i] = [_vfts[i] retain];
+		savedOffsets[i] = _offsets[i];
+	}
+
+	for (NSUInteger idx = executionRange.location; idx < end; idx++) {
+		struct hm_icb_slot slot;
+		struct hm_icb_objs objs;
+		if (![icb hakiosSnapshotSlotAtIndex:idx outSlot:&slot outObjs:&objs]) continue;
+		if (slot.command_kind != HM_ICB_CMD_CONCURRENT_DISPATCH &&
+		    slot.command_kind != HM_ICB_CMD_CONCURRENT_DISPATCH_THREADS) {
+			[icb hakiosReleaseSnapshotObjs:&objs];
+			continue;
+		}
+		if ((slot.flags & HM_ICB_FLAG_BARRIER) != 0) {
+			[self memoryBarrierWithScope:MTLBarrierScopeBuffers];
+		}
+		if (!inheritPSO) {
+			if (objs.pipeline == nil) {
+				[icb hakiosReleaseSnapshotObjs:&objs];
+				continue;
+			}
+			[self setComputePipelineState:objs.pipeline];
+		}
+		if (!inheritBufs) {
+			for (NSUInteger bi = 0; bi < maxK && bi < HM_MAX_BUFFERS; bi++) {
+				if ((slot.vertex_buf_mask & (1u << bi)) != 0 && objs.vertexBufs[bi] != nil) {
+					[self setBuffer:objs.vertexBufs[bi] offset:(NSUInteger)slot.vertex_buf_offset[bi] atIndex:bi];
+				} else {
+					[self setBuffer:nil offset:0 atIndex:bi];
+				}
+			}
+		}
+		for (unsigned t = 0; t < HM_ICB_MAX_TG_MEM; t++) {
+			if ((slot.tg_mem_mask & (1u << t)) != 0) {
+				[self setThreadgroupMemoryLength:(NSUInteger)slot.tg_mem_len[t] atIndex:t];
+			} else {
+				[self setThreadgroupMemoryLength:savedTg[t] atIndex:t];
+			}
+		}
+		if ((slot.flags & HM_ICB_FLAG_HAS_STAGE_IN) != 0) {
+			MTLRegion r = MTLRegionMake3D(slot.stage_in_origin[0], slot.stage_in_origin[1], slot.stage_in_origin[2],
+						      slot.stage_in_size[0], slot.stage_in_size[1], slot.stage_in_size[2]);
+			[self setStageInRegion:r];
+		}
+		MTLSize grid = MTLSizeMake(slot.grid_size[0], slot.grid_size[1], slot.grid_size[2]);
+		MTLSize tg = MTLSizeMake(slot.tg_size[0], slot.tg_size[1], slot.tg_size[2]);
+		if (slot.command_kind == HM_ICB_CMD_CONCURRENT_DISPATCH_THREADS) {
+			[self dispatchThreads:grid threadsPerThreadgroup:tg];
+		} else {
+			[self dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+		}
+		[icb hakiosReleaseSnapshotObjs:&objs];
+	}
+
+	/* Restore outer compute encoder state cleanly. */
+	[_pipeline release];
+	_pipeline = savedPipeline;
+	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
+		[_buffers[i] release];
+		_buffers[i] = savedBuffers[i];
+		[_vfts[i] release];
+		_vfts[i] = savedVfts[i];
+		_offsets[i] = savedOffsets[i];
+	}
+	_highest = savedHighest;
+	_vftMask = savedVftMask;
+	memcpy(_threadgroupLengths, savedTg, sizeof(savedTg));
+}
+
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+		 indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+	   indirectBufferOffset:(NSUInteger)indirectBufferOffset
+{
+	HMT(HMT_COMPUTE, _commandBuffer);
+	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
+	if (indirectCommandBuffer == nil || ![indirectCommandBuffer isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		hm_print("refused: compute executeCommandsInBuffer:indirectBuffer: invalid ICB\n");
+		hakios_metal_cb_refuse(cb, "compute executeCommandsInBuffer: invalid indirect command buffer");
+		return;
+	}
+	if (indirectRangeBuffer == nil || ![indirectRangeBuffer isKindOfClass:[NamiMetalBuffer class]]) {
+		hm_print("refused: compute executeCommandsInBuffer:indirectBuffer: invalid indirect range buffer\n");
+		hakios_metal_cb_refuse(cb, "compute executeCommandsInBuffer: invalid indirect range buffer");
+		return;
+	}
+	NamiMetalBuffer *rb = (NamiMetalBuffer *)indirectRangeBuffer;
+	if ([rb hakiosHasCallerBytes]) [rb hakiosBeginUseOn:_commandBuffer];
+	const NSUInteger bufLen = [rb length];
+	if (indirectBufferOffset > bufLen || sizeof(MTLIndirectCommandBufferExecutionRange) > bufLen - indirectBufferOffset) {
+		hm_print("refused: compute executeCommandsInBuffer:indirectBufferOffset:%lu out of bounds (len %lu)\n",
+			 (unsigned long)indirectBufferOffset, (unsigned long)bufLen);
+		hakios_metal_cb_refuse(cb, "compute executeCommandsInBuffer: indirect range offset out of bounds");
+		return;
+	}
+	MTLIndirectCommandBufferExecutionRange range = { 0, 0 };
+	const void *src = hakios_metal_buffer_read([rb hakiosBuffer], (uint64_t)indirectBufferOffset, sizeof(range), &range);
+	if (src == NULL) {
+		const uint8_t *raw = (const uint8_t *)[rb contents];
+		if (raw == NULL) return;
+		memcpy(&range, raw + indirectBufferOffset, sizeof(range));
+	} else if (src != &range) {
+		memcpy(&range, src, sizeof(range));
+	}
+	const NSUInteger icbSize = [(NamiMetalIndirectCommandBuffer *)indirectCommandBuffer size];
+	if ((NSUInteger)range.location >= icbSize || range.length == 0) return;
+	const NSUInteger clampedLen = MIN((NSUInteger)range.length, icbSize - (NSUInteger)range.location);
+	[self executeCommandsInBuffer:indirectCommandBuffer withRange:NSMakeRange((NSUInteger)range.location, clampedLen)];
+}
+
+/* acceleration structures are declared by <MTLComputeCommandEncoder> and refused through -forwardInvocation: above */
 
 - (void)endEncoding
 {
 	HMT(HMT_PASS, _commandBuffer);   /* (redfin hm-trace) */
+	for (unsigned i = 0; i < _endCounterCount; i++) {
+		hm_sample_counter_in([_commandBuffer hakiosCommandBuffer], _endCounters[i].buffer, _endCounters[i].index, YES);
+		[_endCounters[i].buffer release];
+		_endCounters[i].buffer = nil;
+	}
+	_endCounterCount = 0;
 	/* the bindings were handed to hakios-metal at each dispatch, which holds them until the GPU is done */
 	[_scratch release];
 	_scratch = nil;
@@ -1362,7 +1749,22 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 	}
 	[_scratch release];
 	[_visibilityCounted release];
+	for (unsigned i = 0; i < _endCounterCount; i++) [_endCounters[i].buffer release];
 	[super dealloc];
+}
+
+- (void)hakiosAddEndCounterSample:(id)sampleBuffer index:(NSUInteger)index
+{
+	if (_endCounterCount < HM_MAX_PASS_COUNTER_SAMPLES && sampleBuffer != nil) {
+		_endCounters[_endCounterCount].buffer = [sampleBuffer retain];
+		_endCounters[_endCounterCount].index = index;
+		_endCounterCount++;
+	}
+}
+
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier
+{
+	hm_sample_counter_in([self hakiosCb], sampleBuffer, sampleIndex, barrier);
 }
 
 - (id)device { return [_commandBuffer device]; }
@@ -1516,10 +1918,49 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 	}
 }
 
+- (void)hakiosSetVertexStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	if (index >= HM_MAX_BUFFERS) return;
+	if (stride == NSUIntegerMax) {
+		_vsStrideMask &= ~(1u << index);
+		_vsStrides[index] = 0;
+	} else {
+		_vsStrides[index] = (uint32_t)stride;
+		_vsStrideMask |= (1u << index);
+	}
+}
+
 - (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	HMT(HMT_BIND, _commandBuffer);   /* (redfin hm-trace) */
+	if (index < HM_MAX_BUFFERS) _vsStrideMask &= ~(1u << index);
 	[self hakiosBind:buffer offset:offset atIndex:index stage:"vertex" table:_vsBuffers offsets:_vsOffsets highest:&_vsHighest];
+}
+
+- (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	[self setVertexBuffer:buffer offset:offset atIndex:index];
+	[self hakiosSetVertexStride:stride atIndex:index];
+}
+
+- (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	[self setVertexBufferOffset:offset atIndex:index];
+	[self hakiosSetVertexStride:stride atIndex:index];
+}
+
+- (void)setVertexBuffers:(const id *)buffers offsets:(const NSUInteger *)offsets attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range
+{
+	HMT(HMT_BIND, _commandBuffer);
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexBuffer:buffers[i] offset:offsets[i] attributeStride:(strides != NULL ? strides[i] : NSUIntegerMax) atIndex:range.location + i];
+	}
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	[self setVertexBytes:bytes length:length atIndex:index];
+	[self hakiosSetVertexStride:stride atIndex:index];
 }
 
 - (void)setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -1960,12 +2401,24 @@ hm_resolve_stencil(hakios_metal_cb *cb, NamiMetalTexture *from, NamiMetalTexture
 	_pass.visibility_offset = offset;
 }
 
+- (void)setPointSize:(float)size
+{
+	HMT(HMT_STATE, _commandBuffer);
+	_pass.point_size = size > 0.0f ? size : 1.0f;
+}
+
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)mappings
 {
-	(void)mappings;
-	if (count > 1) {
-		hm_print("refused: vertex amplification count %lu; profile 0 amplifies nothing; the next draw is failed\n", (unsigned long)count);
+	HMT(HMT_STATE, _commandBuffer);
+	if (count < 1 || count > 4) {
+		hm_print("refused: vertex amplification count %lu; 1 to 4 views are served; the next draw is failed\n", (unsigned long)count);
 		snprintf(_refused, sizeof(_refused), "vertex amplification count %lu is not served", (unsigned long)count);
+		return;
+	}
+	_ampCount = (unsigned)count;
+	for (NSUInteger i = 0; i < count; i++) {
+		_ampVpOff[i] = mappings != NULL ? mappings[i].viewportArrayIndexOffset : 0u;
+		_ampRtOff[i] = mappings != NULL ? mappings[i].renderTargetArrayIndexOffset : 0u;
 	}
 }
 
@@ -2465,6 +2918,14 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_set_viewports(cb, NULL, 0, NULL, 0);
 		_viewportsSent = NO;
 	}
+	if (__builtin_expect(_vsStrideMask != 0 || _vsStridesSent, 0)) {
+		hakios_metal_cb_set_vertex_strides(cb, _vsStrides, _vsStrideMask);
+		_vsStridesSent = (_vsStrideMask != 0);
+	}
+	if (__builtin_expect(_ampCount > 1 || _ampSent, 0)) {
+		hakios_metal_cb_set_vertex_amplification(cb, _ampCount > 1 ? _ampCount : 1u, _ampVpOff, _ampRtOff);
+		_ampSent = (_ampCount > 1);
+	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
 	if (indexBuffer != nil) {
 		drawn = hakios_metal_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
@@ -2593,20 +3054,261 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	     indexOffset:0 baseVertex:0 baseInstance:0];
 }
 
+/* (GPU-55 G3.7) Hardware tessellation factor buffer, scale, and patch draws (direct + indirect) */
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride
+{
+	HMT(HMT_STATE, _commandBuffer);
+	hakios_metal_cb *cb = [self hakiosCb];
+	if (buffer == nil) {
+		hakios_metal_cb_set_tessellation_factor_buffer(cb, NULL, 0, 0);
+		return;
+	}
+	if (![buffer isKindOfClass:[NamiMetalBuffer class]]) {
+		hm_print("refused: tessellation factor buffer is a %s, not a buffer of this device; the next draw is failed\n",
+			 class_getName(object_getClass(buffer)));
+		snprintf(_refused, sizeof(_refused), "tessellation factor buffer is not from this device");
+		return;
+	}
+	if ([(NamiMetalBuffer *)buffer hakiosHasCallerBytes]) {
+		[(NamiMetalBuffer *)buffer hakiosBeginUseOn:_commandBuffer];
+	}
+	hakios_metal_cb_set_tessellation_factor_buffer(cb, [(NamiMetalBuffer *)buffer hakiosBuffer],
+						       (uint64_t)offset, (unsigned)instanceStride);
+}
+
+- (void)setTessellationFactorScale:(float)scale
+{
+	HMT(HMT_STATE, _commandBuffer);
+	hakios_metal_cb_set_tessellation_factor_scale([self hakiosCb], scale);
+}
+
+- (void)hakiosDrawPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount
+	 patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+  controlPointIndexBuffer:(id)cpIndexBuffer controlPointIndexBufferOffset:(NSUInteger)cpIndexBufferOffset
+	    instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance indexed:(BOOL)indexed
+{
+	hakios_metal_cb *cb = [self hakiosCb];
+	id indirectArgs = _indirectArgs;
+	NSUInteger indirectOffset = _indirectOffset;
+	_indirectArgs = nil;
+	if (_pipeline == nil) {
+		hm_print("refused: a patch draw with no render pipeline state; the command buffer is failed\n");
+		hakios_metal_cb_refuse(cb, "a patch draw with no render pipeline state");
+		return;
+	}
+	if (_refused[0] != '\0') {
+		hm_print("refused: this patch draw, because %s; the command buffer is failed\n", _refused);
+		hakios_metal_cb_refuse(cb, _refused);
+		return;
+	}
+	static __thread hakios_metal_buffer *vs[HM_MAX_BUFFERS], *fs[HM_MAX_BUFFERS];
+	static __thread hakios_metal_texture *fsTex[HM_MAX_TEXTURES], *vsTex[HM_MAX_TEXTURES];
+	static __thread hakios_metal_sampler *fsSamp[HM_MAX_SAMPLERS], *vsSamp[HM_MAX_SAMPLERS];
+	for (unsigned i = 0; i < _vsHighest; i++) {
+		vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] hakiosBuffer] : NULL;
+	}
+	for (unsigned i = 0; i < _fsHighest; i++) {
+		fs[i] = _fsBuffers[i] != nil ? [_fsBuffers[i] hakiosBuffer] : NULL;
+	}
+	for (unsigned i = 0; i < _fsHighestTexture; i++) {
+		fsTex[i] = _fsTextures[i] != nil ? [_fsTextures[i] hakiosSampledTexture] : NULL;
+	}
+	for (unsigned i = 0; i < _fsHighestSampler; i++) {
+		fsSamp[i] = _fsSamplers[i] != nil ? [_fsSamplers[i] hakiosSampler] : NULL;
+	}
+	for (unsigned i = 0; i < _vsHighestTexture; i++) {
+		vsTex[i] = _vsTextures[i] != nil ? [_vsTextures[i] hakiosSampledTexture] : NULL;
+	}
+	for (unsigned i = 0; i < _vsHighestSampler; i++) {
+		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
+	}
+	if (__builtin_expect(_vsVftMask != 0, 0)) {
+		for (uint32_t m = _vsVftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _vsHighest && _vsVfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_vsVfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_vsBuffers[i] release];
+					_vsBuffers[i] = snap;
+					_vsOffsets[i] = off;
+					vs[i] = [snap hakiosBuffer];
+					if (_hmFast) _hmVsH[i] = vs[i];
+				}
+			}
+		}
+	}
+	if (__builtin_expect(_fsVftMask != 0, 0)) {
+		for (uint32_t m = _fsVftMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _fsHighest && _fsVfts[i] != nil) {
+				NSUInteger off = 0;
+				NamiMetalBuffer *snap = [_fsVfts[i] hakiosSnapshotForCommandBuffer:_commandBuffer offset:&off];
+				if (snap != nil) {
+					[snap retain];
+					[_fsBuffers[i] release];
+					_fsBuffers[i] = snap;
+					_fsOffsets[i] = off;
+					fs[i] = [snap hakiosBuffer];
+					if (_hmFast) _hmFsH[i] = fs[i];
+				}
+			}
+		}
+	}
+	if (__builtin_expect(_vsCallerMask != 0, 0)) {
+		for (uint32_t m = _vsCallerMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _vsHighest && _vsBuffers[i] != nil) [_vsBuffers[i] hakiosBeginUseOn:_commandBuffer];
+		}
+	}
+	if (__builtin_expect(_fsCallerMask != 0, 0)) {
+		for (uint32_t m = _fsCallerMask; m != 0; m &= m - 1) {
+			const unsigned i = (unsigned)__builtin_ctz(m);
+			if (i < _fsHighest && _fsBuffers[i] != nil) [_fsBuffers[i] hakiosBeginUseOn:_commandBuffer];
+		}
+	}
+	if (__builtin_expect(_vsHighestTexture != 0 || _vsHighestSampler != 0 || _vsTexSent, 0)) {
+		_vsTexSent = (_vsHighestTexture != 0 || _vsHighestSampler != 0);
+		hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
+	}
+	hakios_metal_program *program = [_pipeline hakiosProgramFor:fs offsets:_fsOffsets count:_fsHighest
+							  vsBuffers:vs vsOffsets:_vsOffsets vsCount:_vsHighest
+							offscreenRT:_hmOffscreenRT
+							 syncUsedMs:(_commandBuffer != nil ? &_commandBuffer->_hmSpecSyncMs : NULL)];
+	if (program == NULL) {
+		return;
+	}
+	hakios_metal_buffer *patchIdxBuf = NULL;
+	if (patchIndexBuffer != nil) {
+		if (![patchIndexBuffer isKindOfClass:[NamiMetalBuffer class]]) {
+			hm_print("refused: a patch draw with a patchIndexBuffer of class %s, not a buffer of this device\n",
+				 class_getName(object_getClass(patchIndexBuffer)));
+			hakios_metal_cb_refuse(cb, "a patch draw's patchIndexBuffer is not from this device");
+			return;
+		}
+		if ([(NamiMetalBuffer *)patchIndexBuffer hakiosHasCallerBytes]) {
+			[(NamiMetalBuffer *)patchIndexBuffer hakiosBeginUseOn:_commandBuffer];
+		}
+		patchIdxBuf = [(NamiMetalBuffer *)patchIndexBuffer hakiosBuffer];
+	}
+	hakios_metal_buffer *cpIdxBuf = NULL;
+	if (indexed) {
+		if (cpIndexBuffer == nil || ![cpIndexBuffer isKindOfClass:[NamiMetalBuffer class]]) {
+			hm_print("refused: an indexed patch draw without a valid controlPointIndexBuffer; the command buffer is failed\n");
+			hakios_metal_cb_refuse(cb, "an indexed patch draw requires a controlPointIndexBuffer from this device");
+			return;
+		}
+		if ([(NamiMetalBuffer *)cpIndexBuffer hakiosHasCallerBytes]) {
+			[(NamiMetalBuffer *)cpIndexBuffer hakiosBeginUseOn:_commandBuffer];
+		}
+		cpIdxBuf = [(NamiMetalBuffer *)cpIndexBuffer hakiosBuffer];
+	}
+	if (_pass.visibility_mode != 0) {
+		if (_visibilityBuffer != nil && [_visibilityBuffer hakiosHasCallerBytes]) {
+			[_visibilityBuffer hakiosBeginUseOn:_commandBuffer];
+		}
+		if (_visibilityCounted == nil) _visibilityCounted = [[NSMutableIndexSet alloc] init];
+		_pass.visibility_reset = ![_visibilityCounted containsIndex:(NSUInteger)(_pass.visibility_offset / 8)];
+	}
+	if (indirectArgs != nil) {
+		if (![indirectArgs isKindOfClass:[NamiMetalBuffer class]]) {
+			hm_print("refused: an indirect patch draw whose arguments are in a %s, not a buffer of this device\n",
+				 class_getName(object_getClass(indirectArgs)));
+			hakios_metal_cb_refuse(cb, "an indirect patch draw's arguments in a buffer that is not this device's");
+			return;
+		}
+		if ([(NamiMetalBuffer *)indirectArgs hakiosHasCallerBytes]) {
+			[(NamiMetalBuffer *)indirectArgs hakiosBeginUseOn:_commandBuffer];
+		}
+		hakios_metal_cb_set_indirect(cb, [(NamiMetalBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
+	}
+	if (__builtin_expect(_viewportCount > 1 || _scissorCount > 1, 0)) {
+		if (_viewportCount > 1) {
+			hakios_metal_cb_set_viewports(cb, _viewports, _viewportCount, _scissorCount > 1 ? _scissors : _hasScissor ? &_scissor : NULL,
+						      _scissorCount > 1 ? _scissorCount : _hasScissor ? 1 : 0);
+		} else {
+			struct hakios_metal_viewport vp[16];
+			struct hakios_metal_viewport base;
+			if (_hasViewport) {
+				base = _viewport;
+			} else {
+				hakios_metal_texture *ref = _pass.color0 != NULL ? _pass.color0 : _pass.depth != NULL ? _pass.depth : _pass.stencil;
+				const double rw = ref != NULL ? (double)hakios_metal_texture_width(ref) : 0.0;
+				const double rh = ref != NULL ? (double)hakios_metal_texture_height(ref) : 0.0;
+				base = (struct hakios_metal_viewport){ 0.0, 0.0, rw, rh, 0.0, 1.0 };
+			}
+			for (unsigned i = 0; i < _scissorCount && i < 16; i++) vp[i] = base;
+			hakios_metal_cb_set_viewports(cb, vp, _scissorCount, _scissors, _scissorCount);
+		}
+		_viewportsSent = YES;
+	} else if (__builtin_expect(_viewportsSent, 0)) {
+		hakios_metal_cb_set_viewports(cb, NULL, 0, NULL, 0);
+		_viewportsSent = NO;
+	}
+	if (__builtin_expect(_vsStrideMask != 0 || _vsStridesSent, 0)) {
+		hakios_metal_cb_set_vertex_strides(cb, _vsStrides, _vsStrideMask);
+		_vsStridesSent = (_vsStrideMask != 0);
+	}
+	if (__builtin_expect(_ampCount > 1 || _ampSent, 0)) {
+		hakios_metal_cb_set_vertex_amplification(cb, _ampCount > 1 ? _ampCount : 1u, _ampVpOff, _ampRtOff);
+		_ampSent = (_ampCount > 1);
+	}
+	int drawn;
+	if (indexed) {
+		drawn = hakios_metal_cb_draw_indexed_patches(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+							     (unsigned)patches, (unsigned)patchStart, (unsigned)patchCount,
+							     patchIdxBuf, (uint64_t)patchIndexBufferOffset,
+							     cpIdxBuf, (uint64_t)cpIndexBufferOffset,
+							     (unsigned)instances, (unsigned)baseInstance,
+							     vs, _vsOffsets, _vsHighest, fs, _fsOffsets, _fsHighest,
+							     fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+	} else {
+		drawn = hakios_metal_cb_draw_patches(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+						     (unsigned)patches, (unsigned)patchStart, (unsigned)patchCount,
+						     patchIdxBuf, (uint64_t)patchIndexBufferOffset,
+						     (unsigned)instances, (unsigned)baseInstance,
+						     vs, _vsOffsets, _vsHighest, fs, _fsOffsets, _fsHighest,
+						     fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+	}
+	if (drawn == 0 && _pass.visibility_mode != 0) {
+		[_visibilityCounted addIndex:(NSUInteger)(_pass.visibility_offset / 8)];
+	}
+	if (drawn != 0) {
+		hm_print("refused: a %spatch draw of %s, %lu CPs, %lu patch(es) from %lu, %lu instance(s): %s\n",
+			 indexed ? "indexed " : "", hakios_metal_program_name([_pipeline hakiosProgram]),
+			 (unsigned long)patches, (unsigned long)patchCount, (unsigned long)patchStart, (unsigned long)instances,
+			 hakios_metal_error());
+		hakios_metal_cb_refuse(cb, hakios_metal_error());
+		return;
+	}
+	_hmDraws++;
+	hm_spend_clears(&_pass);
+}
+
 - (void)drawPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
      patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	[self hakiosDrawPatches:patches patchStart:patchStart patchCount:patchCount patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
+		  instanceCount:instances baseInstance:baseInstance indexed:NO];
 }
 
 - (void)drawPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
      indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (indirectBuffer == nil) {
+		hm_print("refused: an indirect patch draw with no argument buffer; the command buffer is failed\n");
+		hakios_metal_cb_refuse([self hakiosCb], "an indirect patch draw with no argument buffer");
+		return;
+	}
+	_indirectArgs = indirectBuffer;
+	_indirectOffset = indirectBufferOffset;
+	[self hakiosDrawPatches:patches patchStart:0 patchCount:1 patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
+		  instanceCount:1 baseInstance:0 indexed:NO];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
@@ -2614,9 +3316,9 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
  controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer;
-	(void)controlPointIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	[self hakiosDrawPatches:patches patchStart:patchStart patchCount:patchCount patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:controlPointIndexBuffer
+  controlPointIndexBufferOffset:controlPointIndexBufferOffset instanceCount:instances baseInstance:baseInstance indexed:YES];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
@@ -2624,9 +3326,16 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	    indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
-	(void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (indirectBuffer == nil) {
+		hm_print("refused: an indirect indexed patch draw with no argument buffer; the command buffer is failed\n");
+		hakios_metal_cb_refuse([self hakiosCb], "an indirect indexed patch draw with no argument buffer");
+		return;
+	}
+	_indirectArgs = indirectBuffer;
+	_indirectOffset = indirectBufferOffset;
+	[self hakiosDrawPatches:patches patchStart:0 patchCount:1 patchIndexBuffer:patchIndexBuffer
+	 patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:controlPointIndexBuffer
+  controlPointIndexBufferOffset:controlPointIndexBufferOffset instanceCount:1 baseInstance:0 indexed:YES];
 }
 
 /* the mesh draws are REAL in _MTLCommandEncoder (they re-send themselves), so they are overridden rather than left to
@@ -2650,18 +3359,213 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	[self hakiosRefuseDraw:_cmd what:"has no mesh or object stages; the command buffer is failed"];
 }
 
+/* (GPU-55 G3.4) Render Indirect Command Buffer replay */
 - (void)executeCommandsInBuffer:(id)icb withRange:(NSRange)range
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)icb; (void)range;
-	[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	hakios_metal_cb *cb = [self hakiosCb];
+	if (icb == nil || ![icb isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		hm_print("refused: render executeCommandsInBuffer: %s is not an indirect command buffer of this device\n",
+			 icb != nil ? class_getName(object_getClass(icb)) : "nil");
+		hakios_metal_cb_refuse(cb, "render executeCommandsInBuffer: invalid indirect command buffer");
+		return;
+	}
+	NamiMetalIndirectCommandBuffer *nicb = (NamiMetalIndirectCommandBuffer *)icb;
+	if (([nicb hakiosCommandTypes] & (MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed)) == 0) {
+		hm_print("refused: render executeCommandsInBuffer: ICB does not allow render commands (%#lx)\n",
+			 (unsigned long)[nicb hakiosCommandTypes]);
+		hakios_metal_cb_refuse(cb, "render executeCommandsInBuffer: ICB is not a render indirect command buffer");
+		return;
+	}
+	const NSUInteger sz = [nicb size];
+	if (range.location >= sz || range.length == 0) return;
+	const NSUInteger end = range.location + MIN(range.length, sz - range.location);
+	const BOOL inheritPSO = [nicb hakiosInheritPipelineState];
+	const BOOL inheritBufs = [nicb hakiosInheritBuffers];
+	const NSUInteger maxV = [nicb hakiosMaxVertexBuffers];
+	const NSUInteger maxF = [nicb hakiosMaxFragmentBuffers];
+
+	/* Save outer render encoder state so ICB replay does not clobber subsequent direct draws. */
+	NamiMetalRenderPipelineState *savedPipeline = [_pipeline retain];
+	const BOOL savedPipeLuma = _hmPipeLuma;
+	NamiMetalBuffer *savedVs[HM_MAX_BUFFERS], *savedFs[HM_MAX_BUFFERS];
+	NamiMetalVisibleFunctionTable *savedVsVft[HM_MAX_BUFFERS], *savedFsVft[HM_MAX_BUFFERS];
+	uint64_t savedVsOff[HM_MAX_BUFFERS], savedFsOff[HM_MAX_BUFFERS];
+	uint32_t savedVsStrides[HM_MAX_BUFFERS];
+	hakios_metal_buffer *savedHmVs[HM_MAX_BUFFERS], *savedHmFs[HM_MAX_BUFFERS];
+	const unsigned savedVsHigh = _vsHighest, savedFsHigh = _fsHighest;
+	const uint32_t savedVsVftMask = _vsVftMask, savedFsVftMask = _fsVftMask;
+	const uint32_t savedVsCaller = _vsCallerMask, savedFsCaller = _fsCallerMask;
+	const uint32_t savedVsStrideMask = _vsStrideMask;
+	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
+		savedVs[i] = [_vsBuffers[i] retain];
+		savedFs[i] = [_fsBuffers[i] retain];
+		savedVsVft[i] = [_vsVfts[i] retain];
+		savedFsVft[i] = [_fsVfts[i] retain];
+		savedVsOff[i] = _vsOffsets[i];
+		savedFsOff[i] = _fsOffsets[i];
+		savedVsStrides[i] = _vsStrides[i];
+		savedHmVs[i] = _hmVsH[i];
+		savedHmFs[i] = _hmFsH[i];
+	}
+	const struct hakios_metal_render_pass savedPassState = _pass;
+	const MTLWinding savedWinding = _frontFacingWinding;
+
+	for (NSUInteger idx = range.location; idx < end; idx++) {
+		struct hm_icb_slot slot;
+		struct hm_icb_objs objs;
+		if (![nicb hakiosSnapshotSlotAtIndex:idx outSlot:&slot outObjs:&objs]) continue;
+		if (slot.command_kind != HM_ICB_CMD_DRAW && slot.command_kind != HM_ICB_CMD_DRAW_INDEXED) {
+			[nicb hakiosReleaseSnapshotObjs:&objs];
+			continue;
+		}
+		if ((slot.flags & HM_ICB_FLAG_BARRIER) != 0) {
+			hakios_metal_cb_memory_barrier(cb);
+		}
+		if (!inheritPSO) {
+			if (objs.pipeline == nil) {
+				[nicb hakiosReleaseSnapshotObjs:&objs];
+				continue;
+			}
+			[self setRenderPipelineState:objs.pipeline];
+		}
+		if (!inheritBufs) {
+			for (NSUInteger bi = 0; bi < maxV && bi < HM_MAX_BUFFERS; bi++) {
+				if ((slot.vertex_buf_mask & (1u << bi)) != 0 && objs.vertexBufs[bi] != nil) {
+					if ((slot.vertex_stride_mask & (1u << bi)) != 0) {
+						[self setVertexBuffer:objs.vertexBufs[bi] offset:(NSUInteger)slot.vertex_buf_offset[bi]
+							attributeStride:(NSUInteger)slot.vertex_buf_stride[bi] atIndex:bi];
+					} else {
+						[self setVertexBuffer:objs.vertexBufs[bi] offset:(NSUInteger)slot.vertex_buf_offset[bi] atIndex:bi];
+					}
+				} else {
+					[self setVertexBuffer:nil offset:0 atIndex:bi];
+				}
+			}
+			for (NSUInteger bi = 0; bi < maxF && bi < HM_MAX_BUFFERS; bi++) {
+				if ((slot.fragment_buf_mask & (1u << bi)) != 0 && objs.fragmentBufs[bi] != nil) {
+					[self setFragmentBuffer:objs.fragmentBufs[bi] offset:(NSUInteger)slot.fragment_buf_offset[bi] atIndex:bi];
+				} else {
+					[self setFragmentBuffer:nil offset:0 atIndex:bi];
+				}
+			}
+		}
+		if (![nicb hakiosInheritDepthStencilState] && (slot.flags & HM_ICB_FLAG_HAS_DEPTH_STENCIL) != 0) {
+			[self setDepthStencilState:objs.depthStencil];
+		}
+		if (![nicb hakiosInheritDepthBias] && (slot.flags & HM_ICB_FLAG_HAS_DEPTH_BIAS) != 0) {
+			[self setDepthBias:slot.depth_bias slopeScale:slot.depth_slope_scale clamp:slot.depth_bias_clamp];
+		}
+		if (![nicb hakiosInheritDepthClipMode] && (slot.flags & HM_ICB_FLAG_HAS_DEPTH_CLIP) != 0) {
+			[self setDepthClipMode:(MTLDepthClipMode)slot.depth_clip_mode];
+		}
+		if (![nicb hakiosInheritCullMode] && (slot.flags & HM_ICB_FLAG_HAS_CULL_MODE) != 0) {
+			[self setCullMode:(MTLCullMode)slot.cull_mode];
+		}
+		if (![nicb hakiosInheritFrontFacingWinding] && (slot.flags & HM_ICB_FLAG_HAS_WINDING) != 0) {
+			[self setFrontFacingWinding:(MTLWinding)slot.front_winding];
+		}
+		if (![nicb hakiosInheritTriangleFillMode] && (slot.flags & HM_ICB_FLAG_HAS_FILL_MODE) != 0) {
+			[self setTriangleFillMode:(MTLTriangleFillMode)slot.fill_mode];
+		}
+
+		if (slot.command_kind == HM_ICB_CMD_DRAW_INDEXED) {
+			[self drawIndexedPrimitives:(MTLPrimitiveType)slot.primitive_type
+					 indexCount:(NSUInteger)slot.vertex_count
+					  indexType:(MTLIndexType)slot.index_type
+					indexBuffer:objs.indexBuf
+				  indexBufferOffset:(NSUInteger)slot.index_buf_offset
+				      instanceCount:(NSUInteger)slot.instance_count
+					 baseVertex:(NSInteger)slot.base_vertex
+				       baseInstance:(NSUInteger)slot.base_instance];
+		} else {
+			[self drawPrimitives:(MTLPrimitiveType)slot.primitive_type
+				 vertexStart:(NSUInteger)slot.vertex_start
+				 vertexCount:(NSUInteger)slot.vertex_count
+			       instanceCount:(NSUInteger)slot.instance_count
+				baseInstance:(NSUInteger)slot.base_instance];
+		}
+		[nicb hakiosReleaseSnapshotObjs:&objs];
+	}
+
+	/* Restore outer render encoder state cleanly (keep spent clear load_actions intact!). */
+	[_pipeline release];
+	_pipeline = savedPipeline;
+	_hmPipeLuma = savedPipeLuma;
+	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
+		[_vsBuffers[i] release];
+		_vsBuffers[i] = savedVs[i];
+		[_fsBuffers[i] release];
+		_fsBuffers[i] = savedFs[i];
+		[_vsVfts[i] release];
+		_vsVfts[i] = savedVsVft[i];
+		[_fsVfts[i] release];
+		_fsVfts[i] = savedFsVft[i];
+		_vsOffsets[i] = savedVsOff[i];
+		_fsOffsets[i] = savedFsOff[i];
+		_vsStrides[i] = savedVsStrides[i];
+		_hmVsH[i] = savedHmVs[i];
+		_hmFsH[i] = savedHmFs[i];
+	}
+	_vsHighest = savedVsHigh;
+	_fsHighest = savedFsHigh;
+	_vsVftMask = savedVsVftMask;
+	_fsVftMask = savedFsVftMask;
+	_vsCallerMask = savedVsCaller;
+	_fsCallerMask = savedFsCaller;
+	_vsStrideMask = savedVsStrideMask;
+	_frontFacingWinding = savedWinding;
+	_pass.depth_state_set = savedPassState.depth_state_set;
+	_pass.depth_compare = savedPassState.depth_compare;
+	_pass.depth_write = savedPassState.depth_write;
+	_pass.stencil_state_set = savedPassState.stencil_state_set;
+	_pass.stencil_front = savedPassState.stencil_front;
+	_pass.stencil_back = savedPassState.stencil_back;
+	_pass.depth_bias = savedPassState.depth_bias;
+	_pass.depth_slope_scale = savedPassState.depth_slope_scale;
+	_pass.depth_bias_clamp = savedPassState.depth_bias_clamp;
+	_pass.depth_clamp = savedPassState.depth_clamp;
+	_pass.cull_mode = savedPassState.cull_mode;
+	_pass.winding = savedPassState.winding;
+	_pass.fill_mode = savedPassState.fill_mode;
 }
 
 - (void)executeCommandsInBuffer:(id)icb indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	HMT(HMT_DRAW, _commandBuffer);   /* (redfin hm-trace) */
-	(void)icb; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	hakios_metal_cb *cb = [self hakiosCb];
+	if (icb == nil || ![icb isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		hm_print("refused: render executeCommandsInBuffer:indirectBuffer: invalid ICB\n");
+		hakios_metal_cb_refuse(cb, "render executeCommandsInBuffer: invalid indirect command buffer");
+		return;
+	}
+	if (indirectBuffer == nil || ![indirectBuffer isKindOfClass:[NamiMetalBuffer class]]) {
+		hm_print("refused: render executeCommandsInBuffer:indirectBuffer: invalid indirect range buffer\n");
+		hakios_metal_cb_refuse(cb, "render executeCommandsInBuffer: invalid indirect range buffer");
+		return;
+	}
+	NamiMetalBuffer *rb = (NamiMetalBuffer *)indirectBuffer;
+	if ([rb hakiosHasCallerBytes]) [rb hakiosBeginUseOn:_commandBuffer];
+	const NSUInteger bufLen = [rb length];
+	if (indirectBufferOffset > bufLen || sizeof(MTLIndirectCommandBufferExecutionRange) > bufLen - indirectBufferOffset) {
+		hm_print("refused: render executeCommandsInBuffer:indirectBufferOffset:%lu out of bounds (len %lu)\n",
+			 (unsigned long)indirectBufferOffset, (unsigned long)bufLen);
+		hakios_metal_cb_refuse(cb, "render executeCommandsInBuffer: indirect range offset out of bounds");
+		return;
+	}
+	MTLIndirectCommandBufferExecutionRange execRange = { 0, 0 };
+	const void *src = hakios_metal_buffer_read([rb hakiosBuffer], (uint64_t)indirectBufferOffset, sizeof(execRange), &execRange);
+	if (src == NULL) {
+		const uint8_t *raw = (const uint8_t *)[rb contents];
+		if (raw == NULL) return;
+		memcpy(&execRange, raw + indirectBufferOffset, sizeof(execRange));
+	} else if (src != &execRange) {
+		memcpy(&execRange, src, sizeof(execRange));
+	}
+	const NSUInteger icbSize = [(NamiMetalIndirectCommandBuffer *)icb size];
+	if ((NSUInteger)execRange.location >= icbSize || execRange.length == 0) return;
+	const NSUInteger clampedLen = MIN((NSUInteger)execRange.length, icbSize - (NSUInteger)execRange.location);
+	[self executeCommandsInBuffer:icb withRange:NSMakeRange((NSUInteger)execRange.location, clampedLen)];
 }
 
 /*
@@ -2693,6 +3597,9 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	} else if ([resource isKindOfClass:[NamiMetalTexture class]]) {
 		hakios_metal_texture *ht = [(NamiMetalTexture *)resource hakiosTexture];
 		if (ht != NULL) hakios_metal_cb_use_texture([self hakiosCb], ht, write);
+	} else if ([resource isKindOfClass:[NamiMetalIndirectCommandBuffer class]]) {
+		NamiMetalBuffer *gb = [(NamiMetalIndirectCommandBuffer *)resource hakiosBuffer];
+		if (gb != nil) [self useResource:gb usage:usage];
 	}
 }
 - (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
@@ -2765,6 +3672,12 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	}
 	hm_spend_clears(&_pass);
 	hakios_metal_cb_encoder_end([self hakiosCb]);   /* (redfin memless) the draws above are this encoder's last */
+	for (unsigned i = 0; i < _endCounterCount; i++) {
+		hm_sample_counter_in([self hakiosCb], _endCounters[i].buffer, _endCounters[i].index, YES);
+		[_endCounters[i].buffer release];
+		_endCounters[i].buffer = nil;
+	}
+	_endCounterCount = 0;
 	if (_hmStandinKey != 0) {
 		[(NamiMetalCommandQueue *)[_commandBuffer commandQueue] hakiosPassOf:_hmStandinKey hadDraws:_hmDraws];
 	}

@@ -66,7 +66,7 @@ void sweet_nfc_init(void);
 static bool nfc_tx_allowed(const uint8_t *tx, unsigned nt);
 int sweet_nfc_uc_call(uint32_t sel, uint32_t nin, uint64_t v);         /* 1119: SweetNFC.cpp's user client */
 void sweet_nfc_uc_event(int open, uint32_t type);
-extern int SweetNFCPublish(bool on, const char *why);                  /* 1119: iokit/Kernel/arm/SweetNFC.cpp */
+#include "nami_runtime.h"
 static bool gw_bus_ok(const uint8_t *tx, unsigned nt);
 static bool rdr_bus_ok(const uint8_t *tx, unsigned nt);            /* 1152 */
 static void nfc_p1_boot_thread(void *arg, wait_result_t wr);
@@ -4323,12 +4323,12 @@ nfc_p1_set(uint32_t v, const char *why)
 		return 0;
 	}
 	if (v == 1) {
-		e = SweetNFCPublish(true, why);
+		e = nami_nub_ctl(NAMI_NUB_NFC_PUBLISH, true, why);
 		if (e == 0 || e == EALREADY) {
 			gw_dereg_pending = false;
 			e = gw_ctl != NULL ? 0 : gw_ctl_register();     /* 1125: still registered after a withdraw */
 			if (e) {
-				(void)SweetNFCPublish(false, "control registration failed");
+				(void)nami_nub_ctl(NAMI_NUB_NFC_PUBLISH, false, "control registration failed");
 			}
 		}
 		if (e == 0) {
@@ -4338,7 +4338,7 @@ nfc_p1_set(uint32_t v, const char *why)
 		/* 1125: no EBUSY. The IOService goes first (terminating nfcd's user client), the control is closed for new
 		 * clients and answers nothing; with a client still connected it is deregistered when that client closes. */
 		nfc_p1 = 0;
-		(void)SweetNFCPublish(false, why);
+		(void)nami_nub_ctl(NAMI_NUB_NFC_PUBLISH, false, why);
 		gw_session_stop(why);
 		rdr_down(why);                 /* 1152 */
 		if (gw.connected) {

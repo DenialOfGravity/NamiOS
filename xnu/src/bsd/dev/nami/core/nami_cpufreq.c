@@ -15,6 +15,12 @@
 
 const struct nami_cpufreq_ops *nami_cpufreq_ops_ptr;
 
+const struct nami_cpufreq_ops *
+nami_cpufreq_ops_get(void)
+{
+	return __atomic_load_n(&nami_cpufreq_ops_ptr, __ATOMIC_ACQUIRE);
+}
+
 int
 nami_cpufreq_register(const struct nami_cpufreq_ops *ops)
 {

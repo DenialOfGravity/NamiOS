@@ -98,9 +98,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
-extern volatile int sweet_display_off;
-extern uint32_t sweet_pm_idle_flags;
-extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c) */
+#include "nami_runtime.h"
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include <mach/mach_types.h>
@@ -135,10 +133,7 @@ extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c) */
 #include "nami_qcom_ipc.h"              /* QcomIPC versioned interface (SYS-72) */
 #include "nami_kpi.h"
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern int sweet_vfs_mkdir(const char *path, int mode);
-extern int sweet_vfs_unlink(const char *path);
-extern int sweet_vfs_rename(const char *from, const char *to);
-extern int sweet_vfs_rmdir(const char *path);
+/* VFS ops via nami_runtime.h */
 
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 /* (sys/redwood_input.h of HackiOS: what the battery manager below would hand on) */
@@ -5209,7 +5204,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			printf("SWEET FASTRPC: fremove %s: REFUSED\n", fname);
 			return (uint32_t)EACCES;
 		}
-		int err = sweet_vfs_unlink(host);
+		int err = nami_vfs_op(NAMI_VFS_OP_UNLINK, host, NULL, 0);
 		if (err != 0) {
 			return kfrpc_err(err, true);
 		}
@@ -5285,7 +5280,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			printf("SWEET FASTRPC: mkdir %s: REFUSED\n", dname);
 			return (uint32_t)EACCES;
 		}
-		int err = sweet_vfs_mkdir(host, 0755);
+		int err = nami_vfs_op(NAMI_VFS_OP_MKDIR, host, NULL, 0755);
 		if (err != 0 && err != EEXIST) {
 			return kfrpc_err(err, true);
 		}
@@ -5304,7 +5299,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			printf("SWEET FASTRPC: rmdir %s: REFUSED\n", dname);
 			return (uint32_t)EACCES;
 		}
-		int err = sweet_vfs_rmdir(host);
+		int err = nami_vfs_op(NAMI_VFS_OP_RMDIR, host, NULL, 0);
 		return err == 0 ? 0 : kfrpc_err(err, true);
 	}
 	case 31: { /* stat(name) -> kfrpc_stat_out (96 B) */
@@ -5405,7 +5400,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			printf("SWEET FASTRPC: frename %s -> %s: REFUSED\n", src_n, dst_n);
 			return (uint32_t)EACCES;
 		}
-		int err = sweet_vfs_rename(hsrc, hdst);
+		int err = nami_vfs_op(NAMI_VFS_OP_RENAME, hsrc, hdst, 0);
 		if (err != 0) {
 			return kfrpc_err(err, true);
 		}
@@ -5775,7 +5770,7 @@ SYSCTL_PROC(_nami_audio, OID_AUTO, fastrpc_stats, CTLTYPE_STRING | CTLFLAG_RD | 
  * kernel_pmap.  The loader lives in iokit/Kernel/arm/SweetFPKext.cpp; the
  * sysctl trigger is here because iokit/ lacks BSD_KERNEL_PRIVATE, so
  * SYSCTL_PROC / SYSCTL_HANDLER_ARGS are hidden in .cpp files. */
-extern void sweet_fp_load(void);
+/* nami_fp_load from nami_runtime.h */
 
 static int
 sysctl_sweet_fp_load SYSCTL_HANDLER_ARGS
@@ -5788,7 +5783,7 @@ sysctl_sweet_fp_load SYSCTL_HANDLER_ARGS
 		return err;
 	}
 	if (val) {
-		sweet_fp_load();
+		(void)nami_fp_load(false);
 	}
 	return 0;
 }
@@ -6248,11 +6243,11 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	while (link_wanted) {
 		uint64_t now = now_us();
 		uint64_t idle_us = now >= adsp_last_act_us ? now - adsp_last_act_us : 0;
-		if (sweet_pm_idle_flags & 8) {
+		if (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 8) {
 			uint32_t wait_us = (idle_us >= 2000000ull)
-			    ? (sweet_display_off ? 50000u : 25000u)
+			    ? (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? 50000u : 25000u)
 			    : 10000u;
-			bool long_wait = (sweet_wake_opt & 1) && sweet_ipcc_irq_live();
+			bool long_wait = (nami_rt_param_get(NAMI_RT_WAKE_OPT) & 1) && sweet_ipcc_irq_live();
 			if (long_wait) {
 				wait_us = 250000u;      /* 1310: the IPCC IRQ wakes us (adsp_wake); the timeout is a fallback */
 			}
@@ -6638,13 +6633,13 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 static void
 fp_autoload_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	extern int sweet_fp_try_load(void);
+	/* nami_fp_load(true) via nami_runtime.h */
 	bool loaded = false;
 	unsigned tried;
 
 	for (tried = 0; tried < 120; tried++) {
 		sleep_ms(500);
-		if (sweet_fp_try_load()) {
+		if (nami_fp_load(true)) {
 			loaded = true;
 			break;
 		}

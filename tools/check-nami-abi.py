@@ -305,26 +305,36 @@ def check_in_tree_registrants(target_structs: dict[str, dict], errors: list[str]
     return checked
 
 
-def parse_core_exports(errors: list[str]) -> tuple[list[str], list[str]]:
-    """Split tools/nami-core.exports into (active_symbols, deprecated_v1_symbols)."""
+def parse_core_exports(errors: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split tools/nami-core.exports into (active_symbols, v1_compat_symbols, v2_deprecated_symbols)."""
     if not os.path.isfile(CORE_EXPORTS):
         errors.append("missing tools/nami-core.exports")
-        return [], []
+        return [], [], []
     active: list[str] = []
-    deprecated: list[str] = []
-    in_deprecated = False
+    v1_compat: list[str] = []
+    v2_deprecated: list[str] = []
+    section = "active"
     for raw in open(CORE_EXPORTS, encoding="utf-8").read().splitlines():
         if raw.strip().startswith(DEPRECATED_EXPORTS_MARKER):
-            in_deprecated = True
+            section = "v1_compat"
             continue
         sym = raw.split("#", 1)[0].strip()
         if not sym:
             continue
-        if in_deprecated:
-            deprecated.append(sym)
+        low = sym.lower()
+        if low == "[deprecated]":
+            section = "v2_deprecated"
+            continue
+        if low == "[active]":
+            section = "active"
+            continue
+        if section == "v1_compat":
+            v1_compat.append(sym)
+        elif section == "v2_deprecated":
+            v2_deprecated.append(sym)
         else:
             active.append(sym)
-    return active, deprecated
+    return active, v1_compat, v2_deprecated
 
 
 def parse_deprecated_kpi_header(errors: list[str]) -> list[str]:
@@ -377,17 +387,23 @@ def check_v1_compat_hygiene(
 ) -> tuple[int, int, int]:
     """
     Verify:
-      - active tools/nami-core.exports has 0 overlap with xnu/src/config/*.exports
+      - active & [deprecated] tools/nami-core.exports have 0 overlap with each other or Apple config/*.exports
       - under KPI ABI v2+, zero NAMI_KPI_ABI_V1_COMPAT blocks or deprecated v1 shims remain
       - 0 in-tree driver source files call removed/deprecated v1 symbols
-      - when --kexts DIR is given, 0 .kext Mach-Os import any removed/deprecated v1 symbol
-    Returns (active_exports_count, deprecated_exports_count, kext_checked_count).
+      - when --kexts DIR is given, 0 .kext Mach-Os import any removed v1 or [deprecated] v2 symbol (SYS-73)
+    Returns (active_exports_count, v2_deprecated_exports_count, kext_checked_count).
     """
-    active_exp, dep_exp = parse_core_exports(errors)
+    active_exp, v1_dep_exp, v2_dep_exp = parse_core_exports(errors)
+    both_exp = set(active_exp) | set(v2_dep_exp)
+    dup_active_dep = sorted(set(active_exp) & set(v2_dep_exp))
+    if dup_active_dep:
+        errors.append(
+            f"tools/nami-core.exports lists symbol(s) in both active and [deprecated]: {dup_active_dep[:8]}"
+        )
     if kpi_ver >= 2:
-        if dep_exp:
+        if v1_dep_exp:
             errors.append(
-                f"tools/nami-core.exports still contains {len(dep_exp)} deprecated v1 compat export(s) under KPI ABI v{kpi_ver}"
+                f"tools/nami-core.exports still contains {len(v1_dep_exp)} deprecated v1 compat export(s) under KPI ABI v{kpi_ver}"
             )
         for fp in V1_COMPAT_FILES:
             if os.path.isfile(fp):
@@ -397,7 +413,7 @@ def check_v1_compat_hygiene(
                         f"{os.path.relpath(fp, REPO_ROOT)}: leftover NAMI_KPI_ABI_V1_COMPAT under KPI ABI v{kpi_ver}"
                     )
         removed_sym_set = {f"_{fn}" for fn in REMOVED_V1_KPI_FUNCTIONS}
-        reintroduced = sorted(set(active_exp) & removed_sym_set)
+        reintroduced = sorted(both_exp & removed_sym_set)
         if reintroduced:
             errors.append(
                 f"tools/nami-core.exports reintroduces removed v1 symbol(s): {reintroduced}"
@@ -406,7 +422,7 @@ def check_v1_compat_hygiene(
     else:
         dep_kpi_fns = parse_deprecated_kpi_header(errors)
 
-    # Check active nami-core.exports has zero overlap with Apple's config/*.exports
+    # Check nami-core.exports has zero overlap with Apple's config/*.exports
     apple_syms: set[str] = set()
     for ef in sorted(glob.glob(os.path.join(CONFIG_DIR, "*.exports"))):
         if re.search(r"\.x86_64|^Unused|^Kasan|^Kcov", os.path.basename(ef)):
@@ -417,10 +433,10 @@ def check_v1_compat_hygiene(
                 t = tok.strip()
                 if t and "*" not in t:
                     apple_syms.add(t)
-    overlap = sorted(set(active_exp) & apple_syms)
+    overlap = sorted(both_exp & apple_syms)
     if overlap:
         errors.append(
-            f"tools/nami-core.exports active section overlaps Apple config/*.exports: {overlap[:8]}"
+            f"tools/nami-core.exports overlaps Apple config/*.exports: {overlap[:8]}"
         )
 
     # Static source check: zero external driver sources call any deprecated v1 KPI function
@@ -456,7 +472,7 @@ def check_v1_compat_hygiene(
         sys.modules["nami_kext_link_abi"] = nkl
         spec.loader.exec_module(nkl)
 
-        dep_sym_set = set(dep_exp) | {f"_{fn}" for fn in dep_kpi_fns}
+        dep_sym_set = set(v1_dep_exp) | set(v2_dep_exp) | {f"_{fn}" for fn in dep_kpi_fns}
         kpaths = nkl.collect_kext_paths(kext_dirs=[os.path.expanduser(kexts_dir)])
         if not kpaths:
             errors.append(f"--kexts {kexts_dir}: no *.kext files found")
@@ -466,10 +482,10 @@ def check_v1_compat_hygiene(
             bad = sorted(s for s in meta["undef_symbols"] if s in dep_sym_set)
             if bad:
                 errors.append(
-                    f"{meta['name']} ({os.path.basename(kp)}): imports deprecated v1 symbol(s): {', '.join(bad)}"
+                    f"{meta['name']} ({os.path.basename(kp)}): imports deprecated symbol(s): {', '.join(bad)}"
                 )
 
-    return len(active_exp), len(dep_exp), kext_count
+    return len(active_exp), len(v2_dep_exp), kext_count
 
 
 def main() -> int:
@@ -494,7 +510,7 @@ def main() -> int:
         for fn_name, (sname, hrel) in sorted(reg_fns.items()):
             crel = fn_locations.get(fn_name, "MISSING")
             print(f"  {sname:28s}  {expected_version_macro(sname):38s}  {fn_name}() -> {crel}")
-        print(f"Core exports: {active_exp_n} active, {dep_exp_n} deprecated v1 compat")
+        print(f"Core exports: {active_exp_n} active, {dep_exp_n} [deprecated] v2 compat")
 
     if errors:
         print(f"NAMI ABI AUDIT FAILED ({len(errors)} error(s)):", file=sys.stderr)

@@ -49,8 +49,7 @@ void sweet_usb_probe(void);
 static void sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
-extern volatile int sweet_display_off;
-extern uint32_t sweet_pm_idle_flags;
+#include "nami_runtime.h"
 /* DWC3 IRQ INTID loaded from NAMI_IRQ_USB_DWC3 */
 
 #include <pexpert/arm64/nami_board.h>
@@ -817,18 +816,18 @@ static struct {
 static inline void
 dwc_wr(uint32_t off, uint32_t v)
 {
-	sweet_mmio_enter("dwc_wr", usb_dwc3_pa + off);
+	nami_mmio_enter("dwc_wr", usb_dwc3_pa + off);
 	*(volatile uint32_t *)(ud.dwc + off) = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 static inline uint32_t
 dwc_rd(uint32_t off)
 {
-	sweet_mmio_enter("dwc_rd", usb_dwc3_pa + off);
+	nami_mmio_enter("dwc_rd", usb_dwc3_pa + off);
 	uint32_t v = usb_rd(ud.dwc, off);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
@@ -951,7 +950,19 @@ static int ud_recover = 1;
 static uint64_t ud_resets, ud_rearms, ud_stuck, ud_stale, ud_tx_done;
 static volatile bool ud_irq_on;
 static uint64_t ud_irqs;
-SYSCTL_UINT(_nami_usb, OID_AUTO, pm_idle, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_pm_idle_flags, 0,
+static int
+sysctl_nami_usb_pm_idle SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t v = nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS);
+	int changed = 0;
+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	if (err == 0 && changed) {
+		(void)nami_rt_param_set(NAMI_RT_PM_IDLE_FLAGS, v);
+	}
+	return err;
+}
+SYSCTL_PROC(_nami_usb, OID_AUTO, pm_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_nami_usb_pm_idle, "IU",
     "1299/1300 PM idle flags (1 vsync pause, 2 orient quiesce, 4 usb irq, 8 ipcc irq/backoff, 16 ipa/keys)");
 SYSCTL_QUAD(_nami_usb, OID_AUTO, irqs, CTLFLAG_RD | CTLFLAG_LOCKED, &ud_irqs, "");
 static uint32_t ud_cfg_count;
@@ -1863,8 +1874,7 @@ static errno_t ud_if_output(ifnet_t ifp, mbuf_t m);
  * kern.sweet_netlog: 1 (default) every line, 2 only "SWEET STALL" lines (dumps, bark), 0 off.
  * kern.sweet_netlog_stats: counters. Host: tools-claude/netlog-rx.py.
  */
-extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);    /* sweet_ufs.c */
-extern uint64_t sweet_log_position(void);
+/* nami_log_read via nami_runtime.h */
 #define UD_NL_TRB       0x3000u
 #define UD_NL_BUF       0x3100u
 #define NL_PORT         6666
@@ -1968,13 +1978,13 @@ static void
 ud_netlog_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	static char buf[8192], pl[NL_PAYLOAD], fr[UD_FRAME_MAX];
-	uint64_t total = sweet_log_position();
+	uint64_t total = nami_log_read(NULL, NULL, 0);
 	nl_pos = total > (256u << 10) ? total - (256u << 10) : 0;    /* the boot so far (at most 256 KB) */
 	for (;;) {
 		ud_sleep_ms((sweet_netlog != 0 && nl_link_up()) ? 50 : 500);
 		int mode = sweet_netlog;
 		if (mode == 0) {
-			nl_pos = sweet_log_position();
+			nl_pos = nami_log_read(NULL, NULL, 0);
 			continue;
 		}
 		if (!nl_link_up()) {
@@ -1982,7 +1992,7 @@ ud_netlog_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		for (int k = 0; k < 16 && __atomic_load_n(&ud.txq_count, __ATOMIC_RELAXED) < UD_TXQ / 2; k++) {
 			uint64_t pos = os_atomic_load(&nl_pos, relaxed), p = pos;
-			uint32_t n = sweet_log_copy(&p, buf, sizeof(buf));
+			uint32_t n = (uint32_t)nami_log_read(&p, buf, sizeof(buf));
 			uint64_t base = p - n;          /* sweet_log_copy skips ahead when we fell a ring behind */
 			if (n == 0) {
 				break;
@@ -2124,13 +2134,13 @@ sweet_netlog_polled_impl(bool in_panic)
 			locked = true;
 		}
 	}
-	uint64_t end = sweet_log_position(), pos = os_atomic_load(&nl_pos, relaxed);
+	uint64_t end = nami_log_read(NULL, NULL, 0), pos = os_atomic_load(&nl_pos, relaxed);
 	if (end - pos > (64u << 10)) {
 		pos = end - (64u << 10);
 	}
 	for (int guard = 0; guard < 256 && pos < end; guard++) {
 		uint64_t p = pos;
-		uint32_t n = sweet_log_copy(&p, buf, 4096);
+		uint32_t n = (uint32_t)nami_log_read(&p, buf, 4096);
 		uint64_t base = p - n;
 		if (n == 0) {
 			break;
@@ -2205,7 +2215,7 @@ sysctl_sweet_netlog_stats SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char t[200];
 	int n = snprintf(t, sizeof(t), "mode %d | frames %llu polled %llu | drops %llu polled drops %llu | bytes %llu | pos %llu of %llu",
-	    sweet_netlog, nl_frames, nl_polled, nl_drops, nl_pdrops, nl_bytes, nl_pos, sweet_log_position());
+	    sweet_netlog, nl_frames, nl_polled, nl_drops, nl_pdrops, nl_bytes, nl_pos, nami_log_read(NULL, NULL, 0));
 	return SYSCTL_OUT(req, t, (size_t)MIN(n, (int)sizeof(t) - 1) + 1);
 }
 SYSCTL_PROC(_nami_usb, OID_AUTO, netlog_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
@@ -2683,13 +2693,13 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
 			quiet = 0;
 			last_ms = ud_now_ms();
 		}
-		sweet_stall_beat(SWEET_STALL_USB, "usb:evcount");        /* 1311 */
+		nami_stall_beat(SWEET_STALL_USB, "usb:evcount");        /* 1311 */
 		dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);
 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
 		uint64_t now_ms = ud_now_ms();
 		uint32_t dt = (uint32_t)(now_ms >= last_ms ? now_ms - last_ms : 0);
 		last_ms = now_ms;
-		bool irq_mode = ud_irq_on && (sweet_pm_idle_flags & 4) && fast != 1;
+		bool irq_mode = ud_irq_on && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 4) && fast != 1;
 		/* 1034: kern.sweet_usb_poll_us polls faster while TX is in flight or within 5 ms of an event
 		 * (not 0969's 200 ms: the live log's 100 ms datagrams would keep it on); disabled while IRQ-driven */
 		uint32_t pus = irq_mode ? 0 : (uint32_t)ud_poll_us;
@@ -2813,7 +2823,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
 		SWEET_WHERE(SWEET_STALL_USB, "usb:sleep");               /* 1311 */
 		if (irq_mode) {
 			uint32_t lnk = (dwc_rd(DSTS) >> 18) & 0xf;
-			unsigned wait_ms = (!ud.configured || lnk >= 3) ? 500 : (ud.tx_busy ? 10 : (sweet_display_off ? 500 : 200));
+			unsigned wait_ms = (!ud.configured || lnk >= 3) ? 500 : (ud.tx_busy ? 10 : (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? 500 : 200));
 			ud_sleep_irq_ms(wait_ms);
 		} else if (fastpoll) {
 			ud_sleep_us_crit(pus);
@@ -2895,10 +2905,7 @@ ud_sync_bounded(int timeout_ms)
  * pixels (0..1079, 0..2279): "tap X Y", "swipe X1 Y1 X2 Y2 MS" (finger 9,
  * so a real finger is not disturbed). For driving the UI from the Mac.
  */
-extern void sweet_hid_touch(int finger, int down, int x, int y);
-extern void sweet_hid_key(int key, int down);
-extern int sweet_motion_rot(int o, uint32_t secs);
-extern void sweet_motion_fakes_stop(void);
+/* HID & motion helpers via nami_runtime.h */
 
 static bool
 ud_num_u64(const char **p, uint64_t *out)
@@ -2941,9 +2948,9 @@ ud_touch_cmd(const char *cmd)
 	}
 	int x1 = (int)ux1, y1 = (int)uy1;
 	if (cmd[0] == 't') {
-		sweet_hid_touch(10, 1, x1, y1);
+		nami_hid_touch(10, 1, x1, y1);
 		ud_sleep_ms(80);
-		sweet_hid_touch(10, 0, x1, y1);
+		nami_hid_touch(10, 0, x1, y1);
 		printf("SWEET CMD: tap %d %d\n", x1, y1);
 		return;
 	}
@@ -2966,10 +2973,10 @@ ud_touch_cmd(const char *cmd)
 	for (int i = 0; i <= steps; i++) {
 		int x = x1 + (int)((int64_t)(x2 - x1) * i / steps);
 		int y = y1 + (int)((int64_t)(y2 - y1) * i / steps);
-		sweet_hid_touch(10, 1, x, y);
+		nami_hid_touch(10, 1, x, y);
 		ud_sleep_ms(10);
 	}
-	sweet_hid_touch(10, 0, x2, y2);
+	nami_hid_touch(10, 0, x2, y2);
 	printf("SWEET CMD: swipe %d,%d -> %d,%d in %d steps\n", x1, y1, x2, y2, steps);
 }
 
@@ -3070,10 +3077,10 @@ ud_rp_thread(void *arg __unused, wait_result_t wr __unused)
 		ud_rp_late[bin < UD_RP_LATE_BINS ? bin : UD_RP_LATE_BINS - 1]++;
 		if (s->f == UD_RP_ORIENT) {
 			uint32_t left = ud_rp[ud_rp_n - 1].t > s->t ? (ud_rp[ud_rp_n - 1].t - s->t) / 1000000u : 0;
-			(void)sweet_motion_rot(s->d, left + 10);
+			(void)nami_motion_ctl(NAMI_MOTION_OP_ROT, s->d, left + 10);
 			rots++;
 		} else if (s->f < 10) {
-			sweet_hid_touch(s->f, s->d, s->x, s->y);
+			nami_hid_touch(s->f, s->d, s->x, s->y);
 			down[s->f] = s->d != 0;
 			lx[s->f] = s->x;
 			ly[s->f] = s->y;
@@ -3082,11 +3089,11 @@ ud_rp_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	for (int f = 0; f < 10; f++) {
 		if (down[f]) {
-			sweet_hid_touch(f, 0, lx[f], ly[f]);
+			nami_hid_touch(f, 0, lx[f], ly[f]);
 		}
 	}
 	if (rots && i < ud_rp_n) {
-		sweet_motion_fakes_stop();      /* stopped early: the live sensor again (done: the hold runs out 10 s on) */
+		(void)nami_motion_ctl(NAMI_MOTION_OP_FAKES_STOP, 0, 0);      /* stopped early: the live sensor again (done: the hold runs out 10 s on) */
 	}
 	printf("SWEET REPLAY: %s %u/%u late p50/p99/max %u/%u/%llu us, %u orientation(s)\n", i < ud_rp_n ? "stopped" : "done",
 	    i, ud_rp_n, ud_rp_late_q(i, 50), ud_rp_late_q(i, 99), late_max / NSEC_PER_USEC, rots);
@@ -3339,9 +3346,9 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
 				printf("SWEET CMD: key: usage key N [MS] (0 power, 1 vol+, 2 vol-, 3 home)\n");
 				continue;
 			}
-			sweet_hid_key(k, 1);
+			nami_hid_key(k, 1);
 			delay(ms * 1000u);
-			sweet_hid_key(k, 0);
+			nami_hid_key(k, 0);
 			printf("SWEET CMD: key %d pressed %u ms\n", k, ms);
 			continue;
 		}
@@ -3358,10 +3365,9 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
 			continue;
 		}
 		if (strncmp(cmd, "rtc", 3) == 0) {
-			extern int sweet_rtc_seconds(uint32_t *secs);   /* SweetPlatformExpert.cpp */
 			uint32_t rtc = 0;
 			struct timeval tv;
-			int rc = sweet_rtc_seconds(&rtc);
+			int rc = nami_rtc_seconds(&rtc);
 			microtime(&tv);
 			printf("SWEET CMD: rtc %u%s, time of day %ld\n", rtc, rc ? " (read failed)" : "", (long)tv.tv_sec);
 			if (!rc) {
@@ -3400,8 +3406,7 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
  * so the boot is included. Nothing here may print (it would feed itself).
  * Boot-arg sweetusblog=0 disables it.
  */
-extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
-extern uint64_t sweet_log_position(void);
+/* nami_log_read via nami_runtime.h */
 
 static void
 ud_log_thread(void *arg __unused, wait_result_t wr __unused)
@@ -3409,7 +3414,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
 	static char chunk[1400];
 	socket_t so = NULL;
 	struct sockaddr_in to;
-	uint64_t pos = sweet_log_position();
+	uint64_t pos = nami_log_read(NULL, NULL, 0);
 
 	/* sunfish: replay the whole console ring by default (boot-arg
 	 * sweetusblogback = bytes) so early boot (cpufreq, keys) is included. */
@@ -3431,7 +3436,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
 			continue;
 		}
 		uint32_t n, burst = 0;
-		while ((n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {
+		while ((n = (uint32_t)nami_log_read(&pos, chunk, sizeof(chunk))) > 0) {
 			struct iovec iov = { .iov_base = chunk, .iov_len = n };
 			struct msghdr msg = {
 				.msg_name = &to, .msg_namelen = sizeof(to),

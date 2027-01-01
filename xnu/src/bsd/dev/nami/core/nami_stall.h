@@ -11,6 +11,7 @@
 #define SWEET_STALL_H
 #include <stdbool.h>
 #include <stdint.h>
+#include "nami_runtime.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,7 +42,7 @@ extern struct sweet_stall_hb sweet_stall_hb[SWEET_STALL_N];
 
 void sweet_stall_beat(unsigned id, const char *where);
 void sweet_stall_idle(unsigned id, const char *where);
-#define SWEET_WHERE(id, tag)    (sweet_stall_hb[(id)].where = (tag))
+#define SWEET_WHERE(id, tag)    nami_stall_ctl(NAMI_STALL_OP_WHERE, (id), (tag))
 
 /* 1311 / SYS-55: vendor-neutral watchdog bark dump callback (invoked by SoC WDT IRQ handler) */
 bool nami_stall_wdt_bark_enabled(void);
@@ -49,6 +50,30 @@ void nami_stall_wdt_bark_irq(uint32_t intid, uint32_t bark_s, uint32_t bite_s, u
 
 void sweet_mmio_enter(const char *tag, uint64_t pa);
 void sweet_mmio_exit(void);
+
+static inline void
+nami_stall_beat(unsigned id, const char *where)
+{
+	nami_stall_ctl(NAMI_STALL_OP_BEAT, id, where);
+}
+
+static inline void
+nami_stall_idle(unsigned id, const char *where)
+{
+	nami_stall_ctl(NAMI_STALL_OP_IDLE, id, where);
+}
+
+static inline void
+nami_mmio_enter(const char *tag, uint64_t pa)
+{
+	nami_mmio_trace(true, tag, pa);
+}
+
+static inline void
+nami_mmio_exit(void)
+{
+	nami_mmio_trace(false, NULL, 0);
+}
 
 #ifdef __cplusplus
 }

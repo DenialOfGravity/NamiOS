@@ -416,9 +416,7 @@ struct ring {
 static LCK_GRP_DECLARE(ipa_grp, "sweet-ipa");
 static LCK_MTX_DECLARE(ipa_lock, &ipa_grp);     /* rx queue, tx queue, requests; a leaf lock: nothing is called under it */
 
-extern volatile int sweet_display_off;
-extern uint32_t sweet_pm_idle_flags;
-extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c) */
+#include "nami_runtime.h"
 static volatile int ipa_state;                  /* kern.sweet_ipa_state */
 static volatile int ipa_drv;                    /* kern.sweet_ipa_drv: 1 INIT_DRIVER accepted, -1 refused/none */
 static bool started;
@@ -538,9 +536,9 @@ ipa_rd(uint32_t off)
 		mmio_refused("ipa", off);
 		return 0xffffffffu;
 	}
-	sweet_mmio_enter("ipa_rd", ipa_reg_pa + off);
+	nami_mmio_enter("ipa_rd", ipa_reg_pa + off);
 	uint32_t v = *(volatile uint32_t *)(ipa_va + off);
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
@@ -552,10 +550,10 @@ ipa_wr(uint32_t off, uint32_t v)
 		mmio_refused("ipa", off);
 		return;
 	}
-	sweet_mmio_enter("ipa_wr", ipa_reg_pa + off);
+	nami_mmio_enter("ipa_wr", ipa_reg_pa + off);
 	*(volatile uint32_t *)(ipa_va + off) = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 static uint32_t
@@ -586,9 +584,9 @@ gsi_rd(uint32_t off)
 		mmio_refused("gsi", off);
 		return 0xffffffffu;
 	}
-	sweet_mmio_enter("gsi_rd", gsi_base_pa + off);
+	nami_mmio_enter("gsi_rd", gsi_base_pa + off);
 	uint32_t v = *(volatile uint32_t *)(gsi_va + (off - ipa_cfg->gsi_ee0_lo));
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
@@ -599,10 +597,10 @@ gsi_wr(uint32_t off, uint32_t v)
 		mmio_refused("gsi", off);
 		return;
 	}
-	sweet_mmio_enter("gsi_wr", gsi_base_pa + off);
+	nami_mmio_enter("gsi_wr", gsi_base_pa + off);
 	__asm__ volatile ("dsb sy" ::: "memory");      /* ring/TRE memory written before any command or doorbell */
 	*(volatile uint32_t *)(gsi_va + (off - ipa_cfg->gsi_ee0_lo)) = v;
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 /* the one other-EE register: the modem's EE1 RX channel state (read only, nami.net.ipa_ee1=1) */
@@ -622,9 +620,9 @@ ee1_ch7_state(void)
 			return 0;
 		}
 	}
-	sweet_mmio_enter("gsi_ee1", gsi_base_pa + ee1_off);
+	nami_mmio_enter("gsi_ee1", gsi_base_pa + ee1_off);
 	uint32_t v = *(volatile uint32_t *)(ee1_va + (ee1_off & 0xfffu));
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return (v >> CH_STATE_SHIFT) & 0xf;
 }
 
@@ -1623,7 +1621,7 @@ static void
 links(int up)
 {
 	for (uint32_t u = 0; u < SWEET_PDP_NUNITS; u++) {
-		(void)sweet_pdp_link(u, up);
+		(void)nami_pdp_ctl(NAMI_PDP_OP_LINK, u, (uint32_t)up, NULL);
 	}
 	SAY("pdp_ip0..%u link %s\n", SWEET_PDP_NUNITS - 1, up ? "up" : "down");
 }
@@ -1750,7 +1748,7 @@ rx_packet(uint8_t mux, const uint8_t *ip, uint32_t n)
 	if (v == 6) {
 		sx.rx_pkts_v6++;
 	}
-	(void)sweet_pdp_input(SWEET_PDP_BY_MUX(mux), m);       /* always consumes m */
+	(void)nami_pdp_input(SWEET_PDP_BY_MUX(mux), m);       /* always consumes m */
 }
 
 /* wland qmap_deagg: each data frame (v5 header skipped, padding stripped) on, command frames counted */
@@ -2272,27 +2270,27 @@ ipa_thread(__unused void *param, __unused wait_result_t wr)
 		uint32_t us = 20000;
 		if (ipa_state == 3 && dp_stage == 2) {
 			uint32_t active_us = poll_us < 500 ? 500 : poll_us;
-			if (sweet_pm_idle_flags & 0x10u) {
+			if (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 0x10u) {
 				uint64_t idle_ms = (last_traffic && now >= last_traffic) ? (now - last_traffic) : 5000;
 				if (idle_ms < 500) {
 					us = active_us;
 				} else if (idle_ms < 2000) {
 					us = active_us > 10000 ? active_us : 10000;
 				} else {
-					uint32_t deep_us = sweet_display_off ? 50000u : 20000u;
+					uint32_t deep_us = nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? 50000u : 20000u;
 					us = active_us > deep_us ? active_us : deep_us;
 				}
 			} else {
 				us = active_us;
 			}
-			if (sweet_wake_opt & 0x40) {
+			if (nami_rt_param_get(NAMI_RT_WAKE_OPT) & 0x40) {
 				/* 1310: data plane idle 2 s: polled (no IRQ), 100 ms */
 				uint64_t idle_ms = (last_traffic && now >= last_traffic) ? (now - last_traffic) : 5000;
 				if (idle_ms >= 2000 && us < 100000) {
 					us = 100000;
 				}
 			}
-		} else if ((sweet_wake_opt & 2) && (ipa_state < 2 || (ipa_state == 3 && dp_stage == 0 && !use_ee1)) &&
+		} else if ((nami_rt_param_get(NAMI_RT_WAKE_OPT) & 2) && (ipa_state < 2 || (ipa_state == 3 && dp_stage == 0 && !use_ee1)) &&
 		    sweet_ipcc_irq_live()) {
 			us = 250000;    /* 1310: only QMI to wait for, which arrives through sbb's IPCC IRQ (sweet_ipa_qrtr_in wakes) */
 		}
@@ -2397,7 +2395,7 @@ sweet_ipa_init(void)
 	}
 	PE_parse_boot_argn("sweetipaqtime", &ipa_qtime_en, sizeof(ipa_qtime_en));
 	started = true;
-	sweet_pdp_set_output(ipa_output);
+	(void)nami_pdp_ctl(NAMI_PDP_OP_SET_OUTPUT, 0, 0, (void *)ipa_output);
 	if (kernel_thread_start(ipa_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
 		SAY("sweetbb & 0x10: kernel IPA data path; waiting for wland's kern.sweet_ipa_up=1 (nothing mapped yet)\n");

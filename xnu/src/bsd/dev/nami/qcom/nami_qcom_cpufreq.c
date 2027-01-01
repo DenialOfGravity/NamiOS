@@ -57,7 +57,7 @@
 #include "nami_qcom_soc.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern uint64_t sweet_cpu_idle_abs(int cpu);    /* osfmk/kern/sched_prim.c (0961) */
+#include "nami_runtime.h"
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 int sweet_cpufreq_gov(int on, unsigned period_ms);
@@ -123,7 +123,7 @@ static bool cf_ready;
 static volatile int cf_gov_on;
 static unsigned cf_gov_ms = 30;
 static bool cf_gov_thread;
-extern uint32_t sweet_wake_opt;         /* 1310 (sweet_wakeprof.c): 0x20 = 100 ms ticks while every CPU is < 10 % busy */
+/* wake_opt via nami_runtime.h */
 static volatile bool cf_gov_slow;       /* 1310: the governor is on its 100 ms idle tick */
 static int cf_gov_chan;
 
@@ -176,7 +176,7 @@ static volatile int cf_l3_boost = 1;            /* Perf #13: 0=off/baseline, 1=d
 static volatile uint64_t cf_l3_ui_until;
 static volatile uint64_t cf_l3_gpu_until;
 
-extern volatile int sweet_display_off;
+/* display_off via nami_runtime.h */
 
 #include "nami_gpu.h"
 void sweet_cpufreq_boost(int why);
@@ -189,7 +189,7 @@ sweet_cpufreq_boost(int why)
 	if (why == NAMI_CPUFREQ_BOOST_GPU_L3) {
 		__atomic_store_n(&cf_l3_gpu_until, now + d, __ATOMIC_RELEASE);
 		if (cf_l3.ready && __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED) == 1 &&
-		    !cf_l3.boosted && !sweet_display_off && cf_gov_on) {
+		    !cf_l3.boosted && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && cf_gov_on) {
 			cf_gov_slow = false;
 			thread_wakeup((event_t)&cf_gov_chan);
 		}
@@ -199,10 +199,10 @@ sweet_cpufreq_boost(int why)
 		__atomic_store_n(&cf_l3_gpu_until, now + d, __ATOMIC_RELEASE);
 		bool wake = false;
 		if (cf_l3.ready && __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED) == 1 &&
-		    !cf_l3.boosted && !sweet_display_off) {
+		    !cf_l3.boosted && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 			wake = true;
 		}
-		if (cf_boost_on && cf_ready && cf_boost_khz != 0 && !sweet_display_off) {
+		if (cf_boost_on && cf_ready && cf_boost_khz != 0 && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 			bool was = now < cf_boost_until;
 			if (now + d > cf_boost_until) {
 				cf_boost_until = now + d;
@@ -222,7 +222,7 @@ sweet_cpufreq_boost(int why)
 	nami_gpu_dcvs_boost(why);      /* 1036: the GPU governor takes the same touch / frames-flowing hints */
 	__atomic_store_n(&cf_l3_ui_until, now + d, __ATOMIC_RELEASE);
 	bool wake_l3 = (cf_l3.ready && __atomic_load_n(&cf_l3_boost, __ATOMIC_RELAXED) == 1 &&
-	    !cf_l3.boosted && !sweet_display_off);
+	    !cf_l3.boosted && !nami_rt_param_get(NAMI_RT_DISPLAY_OFF));
 	if (!cf_boost_on || !cf_ready || cf_boost_khz == 0) {
 		if (wake_l3 && cf_gov_on) {
 			cf_gov_slow = false;
@@ -356,22 +356,21 @@ SYSCTL_PROC(_nami_sched, OID_AUTO, gov_framehold, CTLTYPE_INT | CTLFLAG_RW | CTL
  * 1164 (interim until AMP): 64 app main class: the main thread of SpringBoard and of the foreground app (darwin role
  * TASK_FOREGROUND_APPLICATION); setting / clearing the bit tags / untags all tasks at once. Line SWEET UI: bigcore 5s every 5 s while tagged threads run (also with 0: baseline).
  */
-extern int sweet_ui_bigcore;
-extern void sweet_ui_appmain_sync(const char *why);   /* 1164: osfmk/kern/sched_prim.c */
+/* ui_bigcore & ui_appmain_sync via nami_runtime.h */
 static int
 sysctl_sweet_ui_bigcore SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = nami_kpi_sysctl_io_number(req, sweet_ui_bigcore, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nami_rt_param_get(NAMI_RT_UI_BIGCORE), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
 	if (value < 0 || value > 1023) {
 		return EINVAL;
 	}
-	int old = sweet_ui_bigcore;
-	sweet_ui_bigcore = value;
+	int old = (int)nami_rt_param_get(NAMI_RT_UI_BIGCORE);
+	(void)nami_rt_param_set(NAMI_RT_UI_BIGCORE, (uint32_t)value);
 	printf("SWEET UI: bigcore %d (1041: 1 CA display threads, 2 render-server threads on CPU6/7: idle, else preempt lower; "
 	    "1106: 4 display gold / render-server prime first, 8 no preempting the other class, 16 preempt equal priority; "
 	    "1121: 32 hakios.metal.defer* threads named from now on are display class; "
@@ -380,7 +379,7 @@ sysctl_sweet_ui_bigcore SYSCTL_HANDLER_ARGS
 	    "DSP-04: 256 idle-only app main; DSP-06: 512 subordinate app main: idle + untagged preempt + Tier-2 pull, always yields to display/rs)\n",
 	    value);
 	if ((old ^ value) & (64 | 128)) {
-		sweet_ui_appmain_sync("sysctl");      /* 1164: after the store */
+		(void)nami_sched_ui_ctl(NAMI_SCHED_UI_APPMAIN_SYNC, 0, "sysctl");      /* 1164: after the store */
 	}
 	return 0;
 }
@@ -394,14 +393,12 @@ SYSCTL_PROC(_nami_sched, OID_AUTO, ui_bigcore, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
  * thread off an A55 when CPU6/7 is about to idle. Line SWEET UI: rebal 5s every 5 s while not 0.
  */
 #if defined(SWEET_AMP) && SWEET_AMP
-/* KRN-07: Edge scheduler without CLPC (osfmk/kern/sched_clutch.c sweet_edge_default_pset) */
-extern int sweet_edge_p_buckets;
-extern int sweet_edge_psets_report(char *buf, size_t len);
+/* KRN-07: Edge scheduler via nami_runtime.h */
 static int
 sysctl_sweet_edge_p_buckets SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int v = __atomic_load_n(&sweet_edge_p_buckets, __ATOMIC_RELAXED);
+	int v = (int)nami_rt_param_get(NAMI_RT_EDGE_P_BUCKETS);
 	int err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err || req->newptr == USER_ADDR_NULL) {
 		return err;
@@ -412,18 +409,17 @@ sysctl_sweet_edge_p_buckets SYSCTL_HANDLER_ARGS
 	if ((v & ~0x3f) != 0) {
 		return EINVAL;
 	}
-	__atomic_store_n(&sweet_edge_p_buckets, v, __ATOMIC_RELAXED);
+	(void)nami_rt_param_set(NAMI_RT_EDGE_P_BUCKETS, (uint32_t)v);
 	return 0;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, edge_p_buckets, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_edge_p_buckets, "I",
     "KRN-07: sched buckets that prefer the P cluster (0..0x3f: bit 0 FIXPRI, 1 FG, 2 IN, 3 DF, 4 UT, 5 BG)");
-extern int sweet_edge_p_pin;
 static int
 sysctl_sweet_edge_p_pin SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int v = __atomic_load_n(&sweet_edge_p_pin, __ATOMIC_RELAXED);
+	int v = (int)nami_rt_param_get(NAMI_RT_EDGE_P_PIN);
 	int err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err || req->newptr == USER_ADDR_NULL) {
 		return err;
@@ -434,8 +430,8 @@ sysctl_sweet_edge_p_pin SYSCTL_HANDLER_ARGS
 	if ((v & ~0xf) != 0) {
 		return EINVAL;
 	}
-	__atomic_store_n(&sweet_edge_p_pin, v, __ATOMIC_RELAXED);
-	sweet_ui_appmain_sync("ppin");
+	(void)nami_rt_param_set(NAMI_RT_EDGE_P_PIN, (uint32_t)v);
+	(void)nami_sched_ui_ctl(NAMI_SCHED_UI_APPMAIN_SYNC, 0, "ppin");
 	return 0;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, edge_p_pin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
@@ -446,26 +442,23 @@ sysctl_sweet_edge_psets SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char s[384];
-	int n = sweet_edge_psets_report(s, sizeof(s));
+	int n = nami_clpc_format(1, s, sizeof(s));
 	return SYSCTL_OUT(req, s, (size_t)MIN(MAX(n, 0), (int)sizeof(s) - 1) + 1);
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, edge_psets, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_edge_psets, "A", "KRN-07: scheduler psets (type, cluster, cpus)");
-/* KRN-07 SweetCLPC (osfmk/kern/sweet_clpc.c): 0 mask, 1 other, 2 uitypes, 3 ut, 4 target, 5 hold ms, 6 dump */
-extern int sweet_clpc_get(int which);
-extern int sweet_clpc_set(int which, int v);
-extern int sweet_clpc_report(char *buf, size_t len);
+/* KRN-07 SweetCLPC via nami_runtime.h */
 static int
 sysctl_sweet_clpc SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg2)
 	int which = (int)(uintptr_t)arg1;
-	int v = sweet_clpc_get(which);
+	int v = nami_clpc_ctl(NAMI_CLPC_OP_GET, which, 0);
 	int err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err || req->newptr == USER_ADDR_NULL) {
 		return err;
 	}
-	return sweet_clpc_set(which, v) == 0 ? 0 : EINVAL;
+	return nami_clpc_ctl(NAMI_CLPC_OP_SET, which, v) == 0 ? 0 : EINVAL;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, clpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, (void *)0, 0, sysctl_sweet_clpc, "I",
     "KRN-07 SweetCLPC mask: 1 diag, 2 place (UI groups P), 4 freq (frame floors)");
@@ -486,51 +479,45 @@ sysctl_sweet_clpc_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char s[512];
-	int n = sweet_clpc_report(s, sizeof(s));
+	int n = nami_clpc_format(0, s, sizeof(s));
 	return SYSCTL_OUT(req, s, (size_t)MIN(MAX(n, 0), (int)sizeof(s) - 1) + 1);
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, clpc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_clpc_stats, "A", "KRN-07: SweetCLPC groups and counters");
 #endif /* SWEET_AMP */
-extern int sweet_ui_rebal;
-extern int sweet_ui_rebal_set(int value, const char *why);
 static int
 sysctl_sweet_ui_rebal SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = nami_kpi_sysctl_io_number(req, sweet_ui_rebal, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nami_rt_param_get(NAMI_RT_UI_REBAL), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
-	return sweet_ui_rebal_set(value, "sysctl") == 0 ? 0 : EINVAL;
+	return nami_sched_ui_ctl(NAMI_SCHED_UI_REBAL_SET, value, "sysctl") == 0 ? 0 : EINVAL;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, ui_rebal, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_ui_rebal, "I", "SWEET UI 1163/DSP-04: 1 hold on idle big core, 2 pull off A55 when CPU6/7 idles, 4 hold on preempt-target running big core (default 7, 0 off)");
 
-extern int sweet_ui_app_pull_us;
 static int
 sysctl_sweet_ui_app_pull_us SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = nami_kpi_sysctl_io_number(req, sweet_ui_app_pull_us, sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nami_rt_param_get(NAMI_RT_UI_APP_PULL_US), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
 	if (value < 0 || value > 50000) {
 		return EINVAL;
 	}
-	sweet_ui_app_pull_us = value;
+	(void)nami_rt_param_set(NAMI_RT_UI_APP_PULL_US, (uint32_t)value);
 	printf("SWEET UI: app_pull_us %d (DSP-06: min A55 runtime us for Tier-2 subordinate appmain pull; 0 off)\n", value);
 	return 0;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, ui_app_pull_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_ui_app_pull_us, "I", "SWEET UI DSP-06: min A55 runtime (us) for Tier-2 subordinate appmain pull (0 off, default 2000)");
 
-extern uint32_t sweet_pm_idle_flags;
-extern int sweet_idle_mode_get(void);
-extern int sweet_idle_mode_set(int mode);
 static uint32_t cf_silver_floor_khz = 576000u;
 static uint32_t cf_silver_sleep_khz = 300000u;
 
@@ -538,7 +525,7 @@ void sweet_cpufreq_display_changed(void);
 void
 sweet_cpufreq_display_changed(void)
 {
-	if (!sweet_display_off) {
+	if (!nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 		thread_wakeup(&cf_gov_chan);
 	}
 	nami_gpu_bus_pm_tick();
@@ -586,51 +573,39 @@ static int
 sysctl_sweet_idle SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int val = sweet_idle_mode_get(), changed = 0;
+	int val = (int)nami_syssleep_ctl(NAMI_SYSSLEEP_IDLE_MODE_GET, 0), changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
-	int rc = sweet_idle_mode_set(val);
+	int rc = (int)nami_syssleep_ctl(NAMI_SYSSLEEP_IDLE_MODE_SET, (uint32_t)val);
 	return rc == 0 ? 0 : (rc == -2 ? ENXIO : EINVAL);
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_idle, "I", "PSCI CPU_SUSPEND idle: 0 off, 1 pc, 2 rail-pc (1-7), 3 +CPU0, 4 +cluster(0x41002244), 5 +AOSS(0x4100c244)");
 
-extern void sweet_idle_stats(char *buf, size_t len);
 static int
 sysctl_sweet_idle_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[192];
-	sweet_idle_stats(buf, sizeof(buf));
+	nami_syssleep_format(NAMI_SYSSLEEP_FMT_IDLE_STATS, buf, sizeof(buf));
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, idle_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_idle_stats, "A", "1621: PSCI CPU/cluster idle collapse counters");
 
 /* PWR-09: System sleep (AP suspend) controls and telemetry (default 0 = off). */
-extern int sweet_syssleep_mode_get(void);
-extern int sweet_syssleep_mode_set(int mode);
-extern uint32_t sweet_syssleep_wake_get(void);
-extern int sweet_syssleep_wake_set(uint32_t mask);
-extern int sweet_syssleep_poll_ms_get(void);
-extern int sweet_syssleep_poll_ms_set(int ms);
-extern uint32_t sweet_syssleep_alarm_rel_get(void);
-extern void sweet_syssleep_set_alarm_rel(uint32_t secs);
-extern void sweet_syssleep_clear_alarm(void);
-extern void sweet_syssleep_stats(char *buf, size_t len);
-
 static int
 sysctl_sweet_syssleep SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int val = sweet_syssleep_mode_get(), changed = 0;
+	int val = (int)nami_syssleep_ctl(NAMI_SYSSLEEP_MODE_GET, 0), changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
-	return sweet_syssleep_mode_set(val) == 0 ? 0 : EINVAL;
+	return nami_syssleep_ctl(NAMI_SYSSLEEP_MODE_SET, (uint32_t)val) == 0 ? 0 : EINVAL;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, syssleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_syssleep, "I",
@@ -640,13 +615,13 @@ static int
 sysctl_sweet_syssleep_wake SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	uint32_t val = sweet_syssleep_wake_get();
+	uint32_t val = (uint32_t)nami_syssleep_ctl(NAMI_SYSSLEEP_WAKE_GET, 0);
 	int changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, (int)val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
-	return sweet_syssleep_wake_set(val) == 0 ? 0 : EINVAL;
+	return nami_syssleep_ctl(NAMI_SYSSLEEP_WAKE_SET, val) == 0 ? 0 : EINVAL;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, syssleep_wake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_syssleep_wake, "I",
@@ -656,12 +631,12 @@ static int
 sysctl_sweet_syssleep_poll_ms SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int val = sweet_syssleep_poll_ms_get(), changed = 0;
+	int val = (int)nami_syssleep_ctl(NAMI_SYSSLEEP_POLL_MS_GET, 0), changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
 	}
-	return sweet_syssleep_poll_ms_set(val) == 0 ? 0 : EINVAL;
+	return nami_syssleep_ctl(NAMI_SYSSLEEP_POLL_MS_SET, (uint32_t)val) == 0 ? 0 : EINVAL;
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, syssleep_poll_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_syssleep_poll_ms, "I",
@@ -671,7 +646,7 @@ static int
 sysctl_sweet_syssleep_alarm_s SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int val = (int)sweet_syssleep_alarm_rel_get(), changed = 0;
+	int val = (int)nami_syssleep_ctl(NAMI_SYSSLEEP_ALARM_REL_GET, 0), changed = 0;
 	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
 	if (err || !changed) {
 		return err;
@@ -680,9 +655,9 @@ sysctl_sweet_syssleep_alarm_s SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	if (val == 0) {
-		sweet_syssleep_clear_alarm();
+		(void)nami_syssleep_ctl(NAMI_SYSSLEEP_CLEAR_ALARM, 0);
 	} else {
-		sweet_syssleep_set_alarm_rel((uint32_t)val);
+		(void)nami_syssleep_ctl(NAMI_SYSSLEEP_ALARM_REL_SET, (uint32_t)val);
 	}
 	return 0;
 }
@@ -695,14 +670,14 @@ sysctl_sweet_syssleep_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[512];
-	sweet_syssleep_stats(buf, sizeof(buf));
+	nami_syssleep_format(NAMI_SYSSLEEP_FMT_STATS, buf, sizeof(buf));
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, syssleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_syssleep_stats, "A",
     "PWR-09: AP system sleep counters, wake reasons, and PSCI/CPU/RPMh telemetry");
 
-extern void sweet_syssleep_log(char *buf, size_t len);
+/* syssleep_log via nami_runtime.h */
 static int
 sysctl_sweet_syssleep_log SYSCTL_HANDLER_ARGS
 {
@@ -712,7 +687,7 @@ sysctl_sweet_syssleep_log SYSCTL_HANDLER_ARGS
 	if (buf == NULL) {
 		return ENOMEM;
 	}
-	sweet_syssleep_log(buf, len);
+	nami_syssleep_format(NAMI_SYSSLEEP_FMT_LOG, buf, len);
 	int err = SYSCTL_OUT(req, buf, strlen(buf) + 1);
 	kfree_data(buf, len);
 	return err;
@@ -723,7 +698,7 @@ SYSCTL_PROC(_nami_sched, OID_AUTO, syssleep_log, CTLTYPE_STRING | CTLFLAG_RD | C
 
 /* PWR-20: sweet_sleep_on_ac / sweet_sleep_on_ac_end / nami.sched.sleep_on_ac moved to core/nami_cpufreq.c (SYS-12 step 5). */
 
-extern int sweet_pm_request_sleep(void);
+/* pm_request_sleep via nami_runtime.h */
 static int
 sysctl_sweet_syssleep_now SYSCTL_HANDLER_ARGS
 {
@@ -733,7 +708,7 @@ sysctl_sweet_syssleep_now SYSCTL_HANDLER_ARGS
 	if (err || !changed || val == 0) {
 		return err;
 	}
-	return sweet_pm_request_sleep();
+	return nami_pm_event(NAMI_PM_REQUEST_SLEEP, 0);
 }
 SYSCTL_PROC(_nami_sched, OID_AUTO, syssleep_now, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_syssleep_now, "I",
@@ -762,13 +737,13 @@ cf_hold_pos(const struct cf_dom *d, int pct)
  * Counted in the SWEET GOV 5s line as "| clpc N load M" (ticks the floor / the load raised a domain).
  */
 #if defined(SWEET_AMP)
-extern uint32_t sweet_clpc_need_khz(unsigned dom, uint64_t now);
-extern int sweet_clpc_freq_active(void);
-extern uint32_t sweet_clpc_p_load(void);
+static inline uint32_t cf_clpc_need_khz(unsigned dom, uint64_t now) { return nami_clpc_need_khz(dom, now); }
+static inline int cf_clpc_freq_active(void) { return nami_clpc_ctl(NAMI_CLPC_OP_FREQ_ACTIVE, 0, 0); }
+static inline uint32_t cf_clpc_p_load(void) { return (uint32_t)nami_clpc_ctl(NAMI_CLPC_OP_P_LOAD, 0, 0); }
 #else
-static inline uint32_t sweet_clpc_need_khz(unsigned dom __unused, uint64_t now __unused) { return 0; }
-static inline int sweet_clpc_freq_active(void) { return 0; }
-static inline uint32_t sweet_clpc_p_load(void) { return 0; }
+static inline uint32_t cf_clpc_need_khz(unsigned dom __unused, uint64_t now __unused) { return 0; }
+static inline int cf_clpc_freq_active(void) { return 0; }
+static inline uint32_t cf_clpc_p_load(void) { return 0; }
 #endif
 static uint32_t cf_clpc_ticks, cf_clpc_load;
 
@@ -806,10 +781,10 @@ cf_pa(vm_offset_t base, uint32_t off)     /* 1311: for the MMIO breadcrumb */
 static uint32_t
 cf_rd(vm_offset_t base, uint32_t off)
 {
-	sweet_mmio_enter("cpufreq", cf_pa(base, off));    /* 1311 */
+	nami_mmio_enter("cpufreq", cf_pa(base, off));    /* 1311 */
 	uint32_t v = *(volatile uint32_t *)(base + off);
 	__asm__ volatile ("dmb oshld" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
@@ -871,11 +846,11 @@ sweet_cpufreq_set(unsigned dom, unsigned idx, const char *why)
 	}
 	struct cf_dom *d = &cf[dom];
 	lck_mtx_lock(&cf_lock);
-	sweet_mmio_enter("cpufreq_set", (uint64_t)d->pa + CF_PERF);      /* 1311 */
+	nami_mmio_enter("cpufreq_set", (uint64_t)d->pa + CF_PERF);      /* 1311 */
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(d->base + CF_PERF) = idx;
 	__asm__ volatile ("dsb osh" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	d->req = idx;
 	int rb = (int)cf_rd(d->base, CF_PERF);
 	lck_mtx_unlock(&cf_lock);
@@ -947,7 +922,7 @@ cf_busy(struct cf_load *ld, unsigned busy[CF_MAX_CPU])
 	uint64_t now = mach_absolute_time();
 	uint64_t dt = now - ld->t;
 	for (unsigned c = 0; c < cf_ncpu; ++c) {
-		uint64_t idle = sweet_cpu_idle_abs((int)c);
+		uint64_t idle = (uint64_t)nami_sched_ui_ctl(NAMI_SCHED_UI_CPU_IDLE_ABS, (int)c, NULL);
 		uint64_t di = idle - ld->idle[c];
 		/* idle 0: no such CPU (cpus=N) or not started yet: not busy */
 		busy[c] = (idle && ld->t && dt && di <= dt) ? (unsigned)(100 - (di * 100) / dt) : 0;
@@ -1002,9 +977,8 @@ sweet_cpufreq_log(void)
 		len += snprintf(line + len, sizeof(line) - len, " changes");
 	}
 	{
-		extern void sweet_idle_stats(char *buf, size_t len);   /* 0965, osfmk/arm64/cpu.c */
 		char idle[120];
-		sweet_idle_stats(idle, sizeof(idle));
+		nami_syssleep_format(NAMI_SYSSLEEP_FMT_IDLE_STATS, idle, sizeof(idle));
 		len += snprintf(line + len, sizeof(line) - len, "; %s", idle);
 	}
 	printf("%s\n", line);
@@ -1071,7 +1045,7 @@ cf_gov_log(uint64_t now)
 			}
 			len += snprintf(line + len, sizeof(line) - len, " ms%s", i + 1 < cf_ndom ? " |" : "");
 		}
-		if ((sweet_clpc_freq_active() || cf_clpc_ticks || cf_clpc_load) && len < (int)sizeof(line) - 40) {
+		if ((cf_clpc_freq_active() || cf_clpc_ticks || cf_clpc_load) && len < (int)sizeof(line) - 40) {
 			len += snprintf(line + len, sizeof(line) - len, " | clpc %u load %u", cf_clpc_ticks, cf_clpc_load);  /* 1182 */
 		}
 		printf("%s\n", line);
@@ -1146,11 +1120,11 @@ cf_l3_set_locked(unsigned idx, uint64_t now)
 	if (idx == cf_l3.req) {
 		return;
 	}
-	sweet_mmio_enter("cpufreq_l3_set", cf_l3.pa + CF_PERF);
+	nami_mmio_enter("cpufreq_l3_set", cf_l3.pa + CF_PERF);
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(cf_l3.base + CF_PERF) = idx;
 	__asm__ volatile ("dsb osh" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	(void)cf_rd(cf_l3.base, CF_PERF);
 	bool was = cf_l3.boosted;
 	cf_l3.req = idx;
@@ -1301,13 +1275,13 @@ cf_l3_gov_tick(uint64_t now, bool ui_active, unsigned big_util, bool big_high, b
 	} else {
 		bool gpu_burst = (now < __atomic_load_n(&cf_l3_gpu_until, __ATOMIC_ACQUIRE));
 		bool ui_burst = ui_active || (now < __atomic_load_n(&cf_l3_ui_until, __ATOMIC_ACQUIRE));
-		bool want = !sweet_display_off && !thermal_throttled &&
+		bool want = !nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && !thermal_throttled &&
 		    (ui_burst || big_util >= cf_up || big_high || gpu_burst);
 		if (want) {
 			cf_l3.down_ticks = 0;
 			cf_l3_set_locked(max_idx, now);
 			keep_fast = true;
-		} else if (sweet_display_off || thermal_throttled || ++cf_l3.down_ticks >= 3u) {
+		} else if (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) || thermal_throttled || ++cf_l3.down_ticks >= 3u) {
 			cf_l3.down_ticks = 0;
 			cf_l3_set_locked(base_idx, now);
 		} else {
@@ -1419,12 +1393,12 @@ cf_gov_tick(struct cf_load *ld)
 	bool boost = cf_boost_on && now < cf_boost_until;
 	int hold = cf_framehold > 0 && now < cf_frame_until ? cf_framehold : 0;      /* 1037 */
 	SWEET_WHERE(SWEET_STALL_GOV, "gov:clpc");       /* 1311 */
-	bool clpc = sweet_clpc_freq_active() != 0;     /* 1182: frames and Edge load instead of boost / hold */
+	bool clpc = cf_clpc_freq_active() != 0;     /* 1182: frames and Edge load instead of boost / hold */
 	uint32_t pload = 0;
 	if (clpc) {
 		boost = false;
 		hold = 0;
-		pload = sweet_clpc_p_load();
+		pload = cf_clpc_p_load();
 	}
 	cf_boost_seen |= boost;
 	cf_boost_seen |= hold != 0;
@@ -1452,7 +1426,7 @@ cf_gov_tick(struct cf_load *ld)
 		if (d->req < d->n) {
 			d->at_ms[d->req] += (uint32_t)tick_ms;
 		}
-		uint32_t need = clpc ? sweet_clpc_need_khz(i, now) : 0;        /* 1182 */
+		uint32_t need = clpc ? cf_clpc_need_khz(i, now) : 0;        /* 1182 */
 		unsigned np = need ? cf_khz_pos(d, need) : 0;
 		np = np > ceil ? ceil : np;
 		cf_boost_seen |= need != 0;
@@ -1492,7 +1466,7 @@ cf_gov_tick(struct cf_load *ld)
 		if (util >= 95) {
 			target *= 2;            /* saturated: the real demand is unknown, ramp fast */
 		}
-		uint32_t fl_khz = (i == 0) ? (sweet_display_off ? cf_silver_sleep_khz : cf_silver_floor_khz) : 0;
+		uint32_t fl_khz = (i == 0) ? (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? cf_silver_sleep_khz : cf_silver_floor_khz) : 0;
 		unsigned fl_pos = fl_khz ? cf_khz_pos(d, fl_khz) : d->floor_pos;
 		unsigned want = fl_pos < ceil ? fl_pos : ceil;
 		while (want < ceil && d->khz[d->ch[want]] < target) {
@@ -1546,7 +1520,7 @@ cf_gov_thread_fn(void *arg __unused, wait_result_t wr __unused)
 	struct cf_load ld = { { 0 }, 0 };
 	for (;;) {
 		if (!cf_gov_on) {
-			sweet_stall_idle(SWEET_STALL_GOV, "gov:off");  /* 1311: not watched while off */
+			nami_stall_idle(SWEET_STALL_GOV, "gov:off");  /* 1311: not watched while off */
 			assert_wait((event_t)&cf_gov_on, THREAD_UNINT);
 			if (!cf_gov_on) {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -1556,13 +1530,13 @@ cf_gov_thread_fn(void *arg __unused, wait_result_t wr __unused)
 			ld.t = 0;
 			continue;
 		}
-		sweet_stall_beat(SWEET_STALL_GOV, "gov:tick");  /* 1311 */
+		nami_stall_beat(SWEET_STALL_GOV, "gov:tick");  /* 1311 */
 		unsigned maxbusy = cf_gov_tick(&ld);
 		SWEET_WHERE(SWEET_STALL_GOV, "gov:sleep");
 		uint64_t deadline;
-		unsigned g_ms = (sweet_display_off && (sweet_pm_idle_flags & 1u)) ? 100u : cf_gov_ms;
+		unsigned g_ms = (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 1u)) ? 100u : cf_gov_ms;
 		/* 1310: every CPU < 10 % busy (no boost / frame hold): 100 ms; the next busier tick, a swap or a boost: back */
-		cf_gov_slow = (sweet_wake_opt & 0x20u) && maxbusy < 10 && g_ms < 100u;
+		cf_gov_slow = (nami_rt_param_get(NAMI_RT_WAKE_OPT) & 0x20u) && maxbusy < 10 && g_ms < 100u;
 		if (cf_gov_slow) {
 			g_ms = 100u;
 		}
@@ -1824,7 +1798,7 @@ sweet_cpufreq_init(void)
 	unsigned want = 1;
 	{
 		int rb = 0;      /* 1163: sweetuirebal=N sets kern.sweet_ui_rebal at boot */
-		if (PE_parse_boot_argn("sweetuirebal", &rb, sizeof(rb)) && sweet_ui_rebal_set(rb, "boot-arg sweetuirebal") != 0) {
+		if (PE_parse_boot_argn("sweetuirebal", &rb, sizeof(rb)) && nami_sched_ui_ctl(NAMI_SCHED_UI_REBAL_SET, rb, "boot-arg sweetuirebal") != 0) {
 			printf("SWEET UI: sweetuirebal=%d ignored (0..7)\n", rb);
 		}
 	}
@@ -1917,8 +1891,7 @@ sweet_cpufreq_init(void)
 	if (want == 2) {
 		(void)sweet_cpufreq_gov(1, 0);
 	}
-	extern void sweet_stall_start(void);
-	sweet_stall_start();    /* 1311: stall detector, osfmk/arm64/sweet_stall.c (arms itself 15 s later) */
+	nami_stall_ctl(NAMI_STALL_OP_START, 0, NULL);    /* 1311: stall detector, osfmk/arm64/sweet_stall.c (arms itself 15 s later) */
 	/* SYS-72: QcomThermal self-starts via NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "thermal", ...). */
 }
 

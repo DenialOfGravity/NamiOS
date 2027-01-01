@@ -252,21 +252,21 @@ SYSCTL_UINT(_nami_power, OID_AUTO, rpmh_recover, CTLFLAG_RW | CTLFLAG_LOCKED, &r
 static uint32_t
 rh_read(vm_offset_t base, uint32_t off)
 {
-	sweet_mmio_enter("rpmh_rd", (uint64_t)off);
+	nami_mmio_enter("rpmh_rd", (uint64_t)off);
 	uint32_t v = *(volatile uint32_t *)(base + off);
 	__asm__ volatile("dmb oshld" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 	return v;
 }
 
 static void
 rh_write(vm_offset_t base, uint32_t off, uint32_t value)
 {
-	sweet_mmio_enter("rpmh_wr", (uint64_t)off);
+	nami_mmio_enter("rpmh_wr", (uint64_t)off);
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(base + off) = value;
 	__asm__ volatile("dsb osh" ::: "memory");
-	sweet_mmio_exit();
+	nami_mmio_exit();
 }
 
 static bool
@@ -1546,7 +1546,7 @@ sweet_rpmh_sw_flush(void)
 	return err;
 }
 
-extern volatile int sweet_display_off;
+#include "nami_runtime.h"
 void sweet_rpmh_sw_tick(void);
 void
 sweet_rpmh_sw_tick(void)
@@ -1554,7 +1554,7 @@ sweet_rpmh_sw_tick(void)
 	if ((rh_sw_mode & 1u) == 0) {
 		return;
 	}
-	int disp = sweet_display_off ? 1 : 0;
+	int disp = nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? 1 : 0;
 	if (rh_sw_dirty || disp != rh_sw_last_disp || rh_sw_flushes == 0) {
 		rh_sw_last_disp = disp;
 		(void)sweet_rpmh_sw_flush();
@@ -1589,7 +1589,7 @@ sysctl_sweet_rpmh_sw_state SYSCTL_HANDLER_ARGS
 	int n = snprintf(buf, sizeof(buf),
 	    "mode=%u entries=%u/%u sleep_cmds=%u wake_cmds=%u flushes=%u errs=%u dirty=%d disp_off=%d",
 	    rh_sw_mode, rh_sw_cnt, RH_SW_MAX, rh_sw_sleep_cmds, rh_sw_wake_cmds,
-	    rh_sw_flushes, rh_sw_flush_errs, rh_sw_dirty ? 1 : 0, sweet_display_off ? 1 : 0);
+	    rh_sw_flushes, rh_sw_flush_errs, rh_sw_dirty ? 1 : 0, nami_rt_param_get(NAMI_RT_DISPLAY_OFF) ? 1 : 0);
 	if (n < 0) {
 		return EINVAL;
 	}

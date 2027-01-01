@@ -24,6 +24,30 @@ const struct nami_gpu_surface_ops *nami_gpu_surf_ops_ptr;
 const struct nami_gpu_scanout_ops *nami_gpu_scanout_ops_ptr;
 const struct nami_gpu_accel_ops *nami_gpu_accel_ops_ptr;
 uint32_t nami_gpu_hw_flags;
+
+const struct nami_gpu_surface_ops *
+nami_gpu_surface_ops_get(void)
+{
+	return __atomic_load_n(&nami_gpu_surf_ops_ptr, __ATOMIC_ACQUIRE);
+}
+
+const struct nami_gpu_scanout_ops *
+nami_gpu_scanout_ops_get(void)
+{
+	return __atomic_load_n(&nami_gpu_scanout_ops_ptr, __ATOMIC_ACQUIRE);
+}
+
+const struct nami_gpu_accel_ops *
+nami_gpu_accel_ops_get(void)
+{
+	return __atomic_load_n(&nami_gpu_accel_ops_ptr, __ATOMIC_ACQUIRE);
+}
+
+bool
+nami_gpu_is_coherent_dma(void)
+{
+	return (__atomic_load_n(&nami_gpu_hw_flags, __ATOMIC_ACQUIRE) & NAMI_GPU_CAP_COHERENT_DMA) != 0u;
+}
 static const struct nami_gpu_pm_ops *nami_gpu_pm_ops_ptr;
 static const struct nami_gpu_surface_mem_ops *nami_gpu_surf_mem_ops_ptr;
 

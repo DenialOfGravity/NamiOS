@@ -35,13 +35,7 @@ extern void thread_deallocate(thread_t);
 extern void IOSleep(unsigned milliseconds);
 
 /* SweetMesa.cpp in-kernel backend hooks */
-extern void sweet_mesa_kbackend_attach(void);
-extern void sweet_mesa_kbackend_detach(void);
-extern void sweet_mesa_kbackend_wake(void);
-extern int sweet_mesa_kbackend_wait(uint32_t *seq, uint32_t *cmd, uint8_t *data, uint32_t *len, uint32_t cap, uint32_t timeout_ms);
-extern int sweet_mesa_kbackend_reply(uint32_t seq, int32_t status, const uint8_t *data, uint32_t len);
-extern int sweet_mesa_kbackend_event(uint32_t subtype, const uint8_t *data, uint32_t len);
-extern uint32_t sweet_mesa_kbackend_flags(void);
+#include "nami_runtime.h"
 
 static void sweet_fpcd_boot_start(void);
 static int sweet_fpcd_is_active(void);
@@ -965,7 +959,7 @@ static uint64_t g_storm_t_ms;
 static int
 fpc_irq_storm(void)
 {
-	uint32_t v = nami_fpc_irq_count();
+	uint32_t v = (uint32_t)nami_bio_irq_ctl(NAMI_BIO_IRQ_COUNT, 0);
 	uint64_t now = now_ms();
 	int storm = 0;
 	uint32_t dv = 0;
@@ -992,25 +986,25 @@ static int
 fpc_hal_wait(const struct fpc_hal_cb *cb, uint64_t t0_ms, long deadline_ms, long cap_ms)
 {
 	uint64_t tw = now_ms();
-	uint32_t c0 = nami_fpc_irq_count();
+	uint32_t c0 = (uint32_t)nami_bio_irq_ctl(NAMI_BIO_IRQ_COUNT, 0);
 	for (;;) {
 		if (fpc_irq_storm()) return -3;
 		if (cb && cb->stop && cb->stop(cb->ctx)) {
-			return nami_fpc_level() ? 1 : -2;
+			return nami_bio_irq_ctl(NAMI_BIO_IRQ_LEVEL, 0) ? 1 : -2;
 		}
-		if (nami_fpc_irq_count() != c0) return 1;
+		if ((uint32_t)nami_bio_irq_ctl(NAMI_BIO_IRQ_COUNT, 0) != c0) return 1;
 		long left = deadline_ms ? (deadline_ms - (long)(now_ms() - t0_ms)) : 0x7fffffff;
 		if (cap_ms > 0 && cap_ms - (long)(now_ms() - tw) < left) {
 			left = cap_ms - (long)(now_ms() - tw);
 		}
 		if (left <= 0) {
-			return nami_fpc_level() ? 1 : 0;
+			return nami_bio_irq_ctl(NAMI_BIO_IRQ_LEVEL, 0) ? 1 : 0;
 		}
 		long edge_sl = (cb && cb->edge_ms > 0) ? cb->edge_ms : 500;
-		int hit = nami_fpc_wait_edge(left < edge_sl ? (int)left : (int)edge_sl);
+		int hit = (int)nami_bio_irq_ctl(NAMI_BIO_IRQ_WAIT_EDGE, left < edge_sl ? (int)left : (int)edge_sl);
 		if (hit == 1 || hit == 2) return 1;
 		if (hit < 0) return -1;
-		if (nami_fpc_irq_count() != c0) return 1;
+		if ((uint32_t)nami_bio_irq_ctl(NAMI_BIO_IRQ_COUNT, 0) != c0) return 1;
 	}
 }
 
@@ -1040,7 +1034,7 @@ fpc_capture_hal(uint32_t appid, long deadline_ms, const struct fpc_hal_cb *cb, i
 		int hit = fpc_hal_wait(cb, t0, deadline_ms, 0);
 		long up_ms = (long)(now_ms() - ta);
 		if (hit == -3) {
-			if (nami_fpc_level()) fpc_hal_cmd(cb, appid, d, 1, &st);
+			if (nami_bio_irq_ctl(NAMI_BIO_IRQ_LEVEL, 0)) fpc_hal_cmd(cb, appid, d, 1, &st);
 			fpc_hal_cmd(cb, appid, d, 5, &st5);
 			return FPC_HAL_STORM;
 		}
@@ -1073,7 +1067,7 @@ fpc_capture_hal(uint32_t appid, long deadline_ms, const struct fpc_hal_cb *cb, i
 			    round, up_ms, (long)(now_ms() - t_down), tries > 4 ? 4 : tries, why, *st4);
 		}
 		if (!why && *st4 == 0) return FPC_HAL_GOOD;
-		if (why == 4 && nami_fpc_level()) fpc_hal_cmd(cb, appid, d, 4, &st5);
+		if (why == 4 && nami_bio_irq_ctl(NAMI_BIO_IRQ_LEVEL, 0)) fpc_hal_cmd(cb, appid, d, 4, &st5);
 		fpc_hal_cmd(cb, appid, d, 5, &st5);
 		if (why == 4) return FPC_HAL_STORM;
 		if (why == 2) return FPC_HAL_CANCEL;
@@ -1127,7 +1121,12 @@ ev_send2(unsigned code, int32_t status, uint32_t fid, int32_t score, uint32_t re
 	ev.op = op;
 	ev.percent = pct;
 	ev.hat_status = hat_st;
-	(void)sweet_mesa_kbackend_event(fpcd_ev_subtype(code), (const uint8_t *)&ev, sizeof(ev));
+	struct nami_bio_kbackend_msg kmsg = {
+		.cmd_or_subtype = fpcd_ev_subtype(code),
+		.cbuf           = (const uint8_t *)&ev,
+		.len            = (uint32_t)sizeof(ev),
+	};
+	(void)nami_bio_kbackend_io(NAMI_BIO_KB_IO_EVENT, &kmsg);
 }
 
 static void
@@ -1702,7 +1701,7 @@ op_set_nowait(int op)
 	S.gen++;
 	wakeup(&S.op);
 	lck_mtx_unlock(st_mx);
-	(void)nami_fpc_wait_edge(0); /* kick edge waiter immediately */
+	(void)nami_bio_irq_ctl(NAMI_BIO_IRQ_WAIT_EDGE, 0); /* kick edge waiter immediately */
 }
 
 static int
@@ -2192,7 +2191,7 @@ kfpcd_bridge_thread(__unused void *arg, __unused wait_result_t wr)
 	dbid_refresh();
 	lck_mtx_unlock(ta_mx);
 
-	sweet_mesa_kbackend_attach();
+	nami_bio_kbackend_ctl(NAMI_BIO_KB_ATTACH, 0);
 	g_attached = 1;
 	FSAY("online: appid=%u resident=%d ids=%u", g_appid, g_ta_resident, S.nids);
 	if (!g_ta_resident) {
@@ -2204,17 +2203,31 @@ kfpcd_bridge_thread(__unused void *arg, __unused wait_result_t wr)
 	if (req_buf && rep_buf) {
 		while (!g_stop) {
 			uint32_t seq = 0, cmd = 0, rlen = 0, olen = 0;
-			int err = sweet_mesa_kbackend_wait(&seq, &cmd, req_buf, &rlen, SMB_DATA_MAX, 30000);
+			struct nami_bio_kbackend_msg wmsg = {
+				.buf        = req_buf,
+				.cap        = SMB_DATA_MAX,
+				.timeout_ms = 30000,
+			};
+			int err = nami_bio_kbackend_io(NAMI_BIO_KB_IO_WAIT, &wmsg);
+			seq = wmsg.seq;
+			cmd = wmsg.cmd_or_subtype;
+			rlen = wmsg.len;
 			if (err == ETIMEDOUT || err == EINTR) continue;
 			if (err != 0) { sleep_ms(50); continue; }
 			int st = dispatch_cmd(cmd, req_buf, rlen, rep_buf, &olen);
-			(void)sweet_mesa_kbackend_reply(seq, st, rep_buf, olen);
+			struct nami_bio_kbackend_msg rmsg = {
+				.seq    = seq,
+				.status = st,
+				.cbuf   = rep_buf,
+				.len    = olen,
+			};
+			(void)nami_bio_kbackend_io(NAMI_BIO_KB_IO_REPLY, &rmsg);
 		}
 	}
 	if (req_buf) { bzero(req_buf, SMB_DATA_MAX); kfpcd_free(req_buf, SMB_DATA_MAX); }
 	if (rep_buf) { bzero(rep_buf, SMB_DATA_MAX); kfpcd_free(rep_buf, SMB_DATA_MAX); }
 
-	sweet_mesa_kbackend_detach();
+	nami_bio_kbackend_ctl(NAMI_BIO_KB_DETACH, 0);
 	cat_free(&g_cat_out, &g_cat_out_len);
 	cat_free(&g_cat_in, &g_cat_in_total);
 	g_cat_in_have = 0;
@@ -2301,7 +2314,7 @@ sysctl_sweet_qsee_kernel SYSCTL_HANDLER_ARGS
 		g_stop = 1;
 		lck_mtx_unlock(st_mx);
 		op_set_nowait(OP_NONE);
-		sweet_mesa_kbackend_wake();
+		nami_bio_kbackend_ctl(NAMI_BIO_KB_WAKE, 0);
 		nami_ta_wake_waiters();
 		lck_mtx_lock(st_mx);
 		wakeup(&S.op);
@@ -2342,8 +2355,8 @@ sysctl_sweet_qsee_state SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_input, OID_AUTO, qsee_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_qsee_state, "A", "KMV-02: in-kernel TEE + FPC backend status and counters");
 
-static const struct nami_fpcd_ops sweet_fpcd_ops = {
-	NAMI_OPS_INIT(NAMI_FPCD_OPS_ABI_VERSION, struct nami_fpcd_ops),
+static const struct nami_bio_daemon_ops sweet_fpcd_ops = {
+	NAMI_OPS_INIT(NAMI_BIO_DAEMON_OPS_ABI_VERSION, struct nami_bio_daemon_ops),
 	.boot_start = sweet_fpcd_boot_start,
 	.is_active  = sweet_fpcd_is_active,
 };
@@ -2354,7 +2367,7 @@ sweet_fpcd_startup(void)
 	kfpcd_init_locks();
 	NAMI_SYSCTL_REGISTER(_nami_input, qsee_kernel);
 	NAMI_SYSCTL_REGISTER(_nami_input, qsee_state);
-	nami_fpcd_register(&sweet_fpcd_ops);
+	nami_bio_daemon_register(&sweet_fpcd_ops);
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "fpcd_hooks", sweet_fpcd_startup);
 

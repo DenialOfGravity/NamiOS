@@ -816,8 +816,7 @@ static bool mapped, copp_open, stream_open, stream_runs;
 static uint32_t map_handle, copp;
 static volatile uint32_t returned;              /* periods the DSP is done with (a bit each) */
 static volatile uint32_t written_done, underflows, write_errors;
-extern uint32_t sweet_pm_idle_flags;
-extern volatile int sweet_display_off;
+#include "nami_runtime.h"
 #define QUIET_BEFORE_OFF_US     2000000ull
 static volatile uint32_t snd_period_frames = 256; /* SYS-08: 5.33 ms default (matches 256/512/1024 CA cycles; was 960) */
 static volatile uint32_t snd_periods = 3;         /* SYS-08: 3 in-flight = 16.0 ms (was 8 x 20 ms = 160 ms) */
@@ -1105,7 +1104,7 @@ period_fill(unsigned period, uint32_t frames)
 	}
 	if (level >= 3 && (guard_on || !nami_amp_dsp_active())) {
 		/* every period, silence too: its filter and its averages go on (sweet_guard.c) */
-		redwood_guard_process(samples, frames);
+		nami_guard_process(samples, frames);
 		guard_frames += frames;
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");       /* (write-combining: out to memory before the DSP is told) */
@@ -1124,7 +1123,7 @@ static uint64_t
 quiet_before_off_us(void)
 {
 	uint32_t ms = snd_quiet_ms;
-	if (sweet_display_off && ms > 2000u) {
+	if (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && ms > 2000u) {
 		ms = 2000u;
 	}
 	return (uint64_t)ms * 1000ull;
@@ -1168,7 +1167,7 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 			inflight &= ~back;
 			idle |= back;
 		}
-		bool idle_pause = (sweet_pm_idle_flags & 0x20u) && level >= 4 && !cm && !amps_on && !speaker_io_active &&
+		bool idle_pause = (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 0x20u) && level >= 4 && !cm && !amps_on && !speaker_io_active &&
 		    now >= tone_until_us && ring_head == ring_tail &&
 		    (last_sound_us == 0 || now - last_sound_us > quiet_us + 500000ull);
 		if (!idle_pause) {
@@ -1353,14 +1352,14 @@ guard_say(const char *when)
 {
 	struct redwood_guard_report r;
 
-	redwood_guard_take_report(&r);
+	(void)nami_guard_ctl(NAMI_GUARD_OP_TAKE_REPORT, false, 0, 0, &r);
 	if (r.blocks == 0) {
 		return;
 	}
 	SAY("guard %s: %u blocks, peaks in %u out %u; held down by the 0.2 s/3 s/60 s averages in %u/%u/%u; %u frames "
 	    "limited; gain now %d/10 dB (least %d/10)\n", when, r.blocks, r.peak_in, r.peak_out, r.rms_blocks, r.fast_blocks,
-	    r.slow_blocks, r.limited_frames, redwood_guard_decibels(r.gain * r.gain >> 30),
-	    redwood_guard_decibels(r.least_gain * r.least_gain >> 30));
+	    r.slow_blocks, r.limited_frames, nami_guard_ctl(NAMI_GUARD_OP_DECIBELS, false, 0, r.gain * r.gain >> 30, NULL),
+	    nami_guard_ctl(NAMI_GUARD_OP_DECIBELS, false, 0, r.least_gain * r.least_gain >> 30, NULL));
 }
 
 static void
@@ -1397,7 +1396,7 @@ watch(void)
 		uint32_t b, g;
 		bool m;
 
-		if (level >= 4 && redwood_audio_volume(&b, &m, &g) && g != generation) {
+		if (level >= 4 && nami_audio_volume(&b, &m, &g) && g != generation) {
 			generation = g;
 			ios_below = b > 816 ? 816 : b;
 			ios_muted = m;
@@ -1410,7 +1409,7 @@ watch(void)
 			/* 1065: a call began, changed amplifier or level, or ended */
 			if (vmask != 0) {
 				nami_amp_select(vmask);
-				redwood_guard_attenuation(vbelow);
+				(void)nami_guard_ctl(NAMI_GUARD_OP_ATTENUATION, false, vbelow, 0, NULL);
 				if (amps_on) {
 					(void)nami_amp_volume(vbelow);
 					(void)nami_amp_start();        /* (the one the call wants, if it was not on) */
@@ -1420,7 +1419,7 @@ watch(void)
 			} else {
 				amps_off("the call ended");
 				nami_amp_select(3);
-				redwood_guard_attenuation(below + ios_below);
+				(void)nami_guard_ctl(NAMI_GUARD_OP_ATTENUATION, false, below + ios_below, 0, NULL);
 				SAY("voice: the call let the amplifiers go\n");
 			}
 			voice_applied = vmask;
@@ -1431,7 +1430,7 @@ watch(void)
 
 			below = below_wanted;
 			effective = below + ios_below;
-			redwood_guard_attenuation(voice_applied ? voice_below_applied : effective);
+			(void)nami_guard_ctl(NAMI_GUARD_OP_ATTENUATION, false, voice_applied ? voice_below_applied : effective, 0, NULL);
 			if (amps_on) {
 				(void)nami_amp_volume(voice_applied ? voice_below_applied : effective);
 			}
@@ -1442,7 +1441,7 @@ watch(void)
 			uint32_t at = voice_applied ? voice_below_applied : below + ios_below;      /* 1065: a call's level */
 
 			/* the guard is armed at the level they will play at before they are started */
-			redwood_guard_attenuation(at);
+			(void)nami_guard_ctl(NAMI_GUARD_OP_ATTENUATION, false, at, 0, NULL);
 			guard_say("(silence before)");
 			if (!nami_amp_start()) {
 				SAY("THE AMPLIFIERS DID NOT START: given up\n");
@@ -1482,7 +1481,7 @@ watch(void)
 				guard_say("(5 s)");
 			}
 		}
-		unsigned wms = (sweet_pm_idle_flags & 0x20u) ? ((amps_on || wanted) ? 25u : 500u) : 10u;
+		unsigned wms = (nami_rt_param_get(NAMI_RT_PM_IDLE_FLAGS) & 0x20u) ? ((amps_on || wanted) ? 25u : 500u) : 10u;
 		assert_wait_timeout((event_t)&watch_wake, THREAD_UNINT, wms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
 	}
@@ -1499,7 +1498,7 @@ take_down(void)
 {
 	stopping = true;
 	if (level >= 4) {
-		redwood_audio_set_sink("nothing", NULL);
+		nami_audio_set_sink("nothing", NULL);
 	}
 	thread_wakeup(&feeder_wake);
 	thread_wakeup(&watch_wake);
@@ -1582,8 +1581,8 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		char t[16], t2[16];
 
 		/* the guard first, at the amplifiers' level; then the amplifiers, powered down (sweet_cs35l41.c) */
-		redwood_guard_configure(true, level >= 4 ? guard_gain : 0);
-		redwood_guard_attenuation(below);
+		(void)nami_guard_ctl(NAMI_GUARD_OP_CONFIGURE, true, level >= 4 ? guard_gain : 0, 0, NULL);
+		(void)nami_guard_ctl(NAMI_GUARD_OP_ATTENUATION, false, below, 0, NULL);
 		below_wanted = below;
 		SAY("guard armed: high-pass 200 Hz, gain %s dB, limits reckoned at %s dB under Android's level\n",
 		    db(t, level >= 4 ? guard_gain : 0), db(t2, below));
@@ -1604,7 +1603,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			thread_deallocate(watcher);
 		}
 		if (level >= 4) {
-			redwood_audio_set_sink("the speakers (bsd/dev/sweet_sound.c, the ADSP)", ios_sink);
+			nami_audio_set_sink("the speakers (bsd/dev/sweet_sound.c, the ADSP)", ios_sink);
 			SAY("WHAT IOS PLAYS GOES TO THE SPEAKERS from here on (sound=4)\n");
 		}
 		sleep_ms(1500);
@@ -1924,7 +1923,7 @@ sysctl_sweet_snd_gain SYSCTL_HANDLER_ARGS
 			val = (int)REDWOOD_GUARD_MAX_GAIN;
 		}
 		guard_gain = (uint32_t)val;
-		redwood_guard_configure(guard_hpf, level >= 4 ? guard_gain : 0);
+		(void)nami_guard_ctl(NAMI_GUARD_OP_CONFIGURE, guard_hpf, level >= 4 ? guard_gain : 0, 0, NULL);
 		SAY("guard gain set to %u/8 dB (hpf %u)\n", guard_gain, guard_hpf ? 1u : 0u);
 	}
 	return err;
@@ -1941,7 +1940,7 @@ sysctl_sweet_snd_hpf SYSCTL_HANDLER_ARGS
 
 	if (err == 0 && req->newptr != USER_ADDR_NULL) {
 		guard_hpf = val != 0;
-		redwood_guard_configure(guard_hpf, level >= 4 ? guard_gain : 0);
+		(void)nami_guard_ctl(NAMI_GUARD_OP_CONFIGURE, guard_hpf, level >= 4 ? guard_gain : 0, 0, NULL);
 		SAY("guard HPF %s (gain %u/8 dB)\n", guard_hpf ? "on" : "off", guard_gain);
 	}
 	return err;

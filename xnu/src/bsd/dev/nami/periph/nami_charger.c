@@ -1514,8 +1514,7 @@ sysctl_sweet_batt SYSCTL_HANDLER_ARGS
 int sweet_power_external(void);
 int sweet_power_external_refresh(void);
 void sweet_power_external_start(void);
-extern void sweet_pm_notify_external_changed(int external);
-extern void sweet_battery_kick(void);   /* SweetBattery.cpp: poll now, iOS sees the cable at once */
+#include "nami_runtime.h"
 
 static nami_kpi_mtx_t ext_mtx;
 static int ext_state = -1;
@@ -1548,8 +1547,8 @@ sweet_power_external_refresh(void)
 			ext_changes++;
 			nami_kpi_mtx_unlock(ext_mtx);
 			printf("SWEET CHG: external power %s\n", now ? "present" : "gone");
-			sweet_pm_notify_external_changed(now);
-			sweet_battery_kick();
+			(void)nami_pm_event(NAMI_PM_NOTIFY_EXTERNAL, now);
+			(void)nami_pm_event(NAMI_PM_BATTERY_KICK, 0);
 			nami_kpi_mtx_lock(ext_mtx);
 		}
 		ext_notifying = false;

@@ -43,8 +43,7 @@
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern int sweet_vfs_unlink(const char *path);
-extern int64_t sweet_f32_to_milli(uint32_t bits);
+#include "nami_runtime.h"
 
 /* Exported by sweet_qmux.c */
 extern void sweet_qmux_pds_ind(uint32_t pipe, uint32_t sess, uint32_t cid, uint16_t msg, const uint8_t *tl, uint32_t tn);
@@ -600,7 +599,7 @@ loc_unlink_file(const char *path)
 	}
 	char p[192];
 	norm_path(path, p, sizeof(p));
-	(void)sweet_vfs_unlink(p);
+	(void)nami_vfs_op(NAMI_VFS_OP_UNLINK, p, NULL, 0);
 }
 
 /* ---- PDS emulation (matches wt/gnss-fix/phone/locd/pdsemu.c) ---- */
@@ -1320,7 +1319,7 @@ loc_sv_summary(const uint8_t *tl, uint32_t tn, struct loc_sv_sum *s)
 		if (!(vm & 0x80u)) {
 			continue;
 		}
-		int32_t snr_milli = (int32_t)sweet_f32_to_milli(snr_bits);
+		int32_t snr_milli = (int32_t)nami_f32_to_milli(snr_bits);
 		if (snr_milli <= 0 || snr_milli > 99000) {
 			continue;
 		}

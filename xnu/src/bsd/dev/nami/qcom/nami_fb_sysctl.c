@@ -279,7 +279,8 @@ extern uint32_t sweet_fb_hz;
  * reads/writes of AppleARMBacklight + AppleCLCD, bit 1 IOMFB calls ("SWEET BLT:", rate-limited); kern.sweet_bl_fix
  * bit 0 IOMFBBrightnessLevel = factor (no DCS), bit 1 boot value 1.0, bit 2 ALS keep-alive until sensd.
  */
-extern uint32_t sweet_bl_trace, sweet_bl_fix, sweet_bl_min;
+#include "nami_runtime.h"
+extern uint32_t sweet_bl_trace, sweet_bl_min;
 SYSCTL_UINT(_nami_display, OID_AUTO, bl_min, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_bl_min, 0,
     "USR-03: minimum DCS 0x51 panel brightness level (4..1023, boot-arg sweetblmin=)");
 SYSCTL_UINT(_nami_display, OID_AUTO, bl_trace, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_bl_trace, 0,
@@ -290,10 +291,10 @@ static int
 sysctl_sweet_bl_fix SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int value = (int)sweet_bl_fix, changed = 0;
+	int value = (int)nami_rt_param_get(NAMI_RT_BL_FIX), changed = 0;
 	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error == 0 && changed) {
-		sweet_bl_fix = (uint32_t)value;
+		(void)nami_rt_param_set(NAMI_RT_BL_FIX, (uint32_t)value);
 		sweet_bl_fix_changed();
 	}
 	return error;
@@ -313,8 +314,19 @@ extern uint32_t sweet_mdp_layers;          /* DSP-01/02/05 */
 SYSCTL_UINT(_nami_display, OID_AUTO, mdp_layers, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_mdp_layers, 0,
     "SWEET FB DSP-01/02/05: bit 0=2L, bit 1=1L, bit 2=trace, bit 3=DMA0-2 1:1 (VIG1 free), bit 4=3L (DMA2), bit 5=VIG0 NV12/scaled");
 /* 1186: display off blanks the panel (DCS 0x28 + 0x51 0), display on restores it (SweetFramebuffer.cpp) */
-extern uint32_t sweet_fb_sleep_blank;
-SYSCTL_UINT(_nami_display, OID_AUTO, fb_sleep_blank, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_sleep_blank, 0,
+static int
+sysctl_nami_fb_sleep_blank SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t v = nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK);
+	int changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, (int)v, sizeof(v), &v, &changed);
+	if (err == 0 && changed) {
+		(void)nami_rt_param_set(NAMI_RT_FB_SLEEP_BLANK, v);
+	}
+	return err;
+}
+SYSCTL_PROC(_nami_display, OID_AUTO, fb_sleep_blank, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_nami_fb_sleep_blank, "IU",
     "SWEET FB 1186/1624: bit 0 = DCS 0x28 + backlight 0, bit 1 = MDP autorefresh pause + DCS 0x10/0x11 Sleep In/Out");
 extern uint32_t sweet_wakefix;              /* 1264 (SweetFramebuffer.cpp) */
 SYSCTL_UINT(_nami_display, OID_AUTO, wakefix, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_wakefix, 0,
@@ -379,25 +391,22 @@ SYSCTL_PROC(_nami_display, OID_AUTO, surf_inuse, CTLTYPE_INT | CTLFLAG_RW | CTLF
 /* 1107: SweetFramebuffer.cpp (touch -> latch stages); kern.sweet_touch_trace 0|1, default 1 */
 extern uint32_t sweet_touch_trace;
 /* 1113: SweetFramebuffer.cpp, per-frame pacing trace (SWEET PACE lines); 0 off (default), 1 5 s lines, 2 + slow frames */
-extern uint32_t sweet_pace_trace;
+/* pace_trace via nami_runtime.h */
 /*
  * 1114: kern.sweet_pace_trace bits: 1 5 s lines, 2 one line per 3+ vsync frame (16 per 5 s; 1113), 4 tick classes,
  * thread run/wait, touch state into a ring of frames (3+ vsyncs; 8 = every frame) printed by kern.sweet_pace_dump=1
  * (SweetFramebuffer.cpp). Writing a value with 4 looks up SpringBoard's main thread for the scheduler accounting
  * (osfmk/kern/sched_prim.c sweet_pace_sched). Default 0.
  */
-extern uint32_t sweet_pace_sched;
 extern uint32_t sweet_pace_dump(void);
-extern uint64_t sweet_pace_set_sb(task_t task);
-extern task_t sweet_prof_find_task(const char *name, size_t len, int pid, int *pid_out, char *name_out, size_t name_len);
 
 static void
 sweet_pace_sb_refresh(void)
 {
 	int pid = -1;
 	char nm[32] = "";
-	task_t t = sweet_prof_find_task("SpringBoard", 11, -1, &pid, nm, sizeof(nm));
-	uint64_t tid = sweet_pace_set_sb(t);
+	task_t t = nami_prof_find_task("SpringBoard", 11, -1, &pid, nm, sizeof(nm));
+	uint64_t tid = nami_pace_ctl(NAMI_PACE_OP_SET_SB, t);
 	printf("SWEET PACE: SpringBoard pid %d main thread %llu (1114 scheduler accounting)\n", t != TASK_NULL ? pid : -1, tid);
 }
 
@@ -405,7 +414,7 @@ static int
 sysctl_sweet_pace_trace SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int value = (int)sweet_pace_trace, changed = 0;
+	int value = (int)nami_rt_param_get(NAMI_RT_PACE_TRACE), changed = 0;
 	int error = nami_kpi_sysctl_io_number(req, value, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
@@ -416,8 +425,8 @@ sysctl_sweet_pace_trace SYSCTL_HANDLER_ARGS
 	if (value & 4) {
 		sweet_pace_sb_refresh();
 	}
-	sweet_pace_sched = (value & 4) ? 1 : 0;
-	sweet_pace_trace = (uint32_t)value;
+	(void)nami_rt_param_set(NAMI_RT_PACE_SCHED, (value & 4) ? 1u : 0u);
+	(void)nami_rt_param_set(NAMI_RT_PACE_TRACE, (uint32_t)value);
 	printf("SWEET PACE: trace %d (1113: 1 5 s lines, 2 slow lines; 1114: 4 ring + tick classes + threads + touch, "
 	    "8 ring keeps every frame; kern.sweet_pace_dump=1 prints the ring)\n", value);
 	return 0;
@@ -434,7 +443,7 @@ sysctl_sweet_pace_dump SYSCTL_HANDLER_ARGS
 	if (error || !changed || value <= 0) {
 		return error;
 	}
-	if (sweet_pace_trace & 4) {
+	if (nami_rt_param_get(NAMI_RT_PACE_TRACE) & 4) {
 		uint32_t n = sweet_pace_dump();
 		sweet_pace_sb_refresh();        /* SpringBoard may have restarted */
 		printf("SWEET PACE: dump done, %u frames\n", n);
@@ -566,8 +575,19 @@ SYSCTL_PROC(_nami_display, OID_AUTO, scangate_queue, CTLTYPE_INT | CTLFLAG_RW | 
 SYSCTL_PROC(_nami_display, OID_AUTO, scangate_tribuf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     (void *)1, 0, sysctl_sweet_scangate, "I", "SWEET SCANOUT: SwapWait polls 1 busy until latched (0996), 2 until off screen (1109; default 2 since 1112)");
 
-extern int sweet_fast_abstime;
-SYSCTL_INT(_nami_display, OID_AUTO, fast_abstime, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fast_abstime, 0,
+static int
+sysctl_nami_fast_abstime SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = (int)nami_rt_param_get(NAMI_RT_FAST_ABSTIME);
+	int changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	if (err == 0 && changed) {
+		(void)nami_rt_param_set(NAMI_RT_FAST_ABSTIME, (uint32_t)v);
+	}
+	return err;
+}
+SYSCTL_PROC(_nami_display, OID_AUTO, fast_abstime, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_nami_fast_abstime, "I",
     "GPU-26: 1 = answer EL0 mach_absolute_time / mach_continuous_time traps in locore.s");
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

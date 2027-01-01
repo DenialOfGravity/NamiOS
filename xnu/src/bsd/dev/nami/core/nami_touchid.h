@@ -20,12 +20,14 @@
 extern "C" {
 #endif
 
-#define NAMI_FPCD_OPS_ABI_VERSION    1u
-#define NAMI_QSEE_FS_OPS_ABI_VERSION 1u
-#define NAMI_TEE_FS_OPS_ABI_VERSION  NAMI_QSEE_FS_OPS_ABI_VERSION /* vendor-neutral alias */
-#define NAMI_FPC_IRQ_OPS_ABI_VERSION 1u
-#define NAMI_TA_OPS_ABI_VERSION      1u
-#define NAMI_TA_FS_CB_ABI_VERSION    1u
+#define NAMI_FPCD_OPS_ABI_VERSION       1u
+#define NAMI_BIO_DAEMON_OPS_ABI_VERSION 1u
+#define NAMI_QSEE_FS_OPS_ABI_VERSION    1u
+#define NAMI_TEE_FS_OPS_ABI_VERSION     1u
+#define NAMI_FPC_IRQ_OPS_ABI_VERSION    1u
+#define NAMI_BIO_IRQ_OPS_ABI_VERSION    1u
+#define NAMI_TA_OPS_ABI_VERSION         1u
+#define NAMI_TA_FS_CB_ABI_VERSION       1u
 
 #define NAMI_TA_APP_NAME_MAX         64u
 
@@ -45,7 +47,21 @@ struct nami_fpcd_ops {
 	int  (*is_active)(void);
 };
 
+/* Vendor-neutral biometric daemon ops (SYS-73; layout-identical to nami_fpcd_ops). */
+struct nami_bio_daemon_ops {
+	NAMI_ABI_HEADER;
+	void (*boot_start)(void);
+	int  (*is_active)(void);
+};
+
 struct nami_qsee_fs_ops {
+	NAMI_ABI_HEADER;
+	int (*read_file)(const char *path, uint8_t **buf_out, size_t *len_out, size_t max_len);
+	int (*write_file)(const char *dir, const char *tmp, const char *path, const uint8_t *data, size_t len);
+};
+
+/* Vendor-neutral TEE secure-storage FS ops (SYS-73; layout-identical to nami_qsee_fs_ops). */
+struct nami_tee_fs_ops {
 	NAMI_ABI_HEADER;
 	int (*read_file)(const char *path, uint8_t **buf_out, size_t *len_out, size_t max_len);
 	int (*write_file)(const char *dir, const char *tmp, const char *path, const uint8_t *data, size_t len);
@@ -58,6 +74,22 @@ struct nami_fpc_irq_ops {
 	int      (*level)(void);
 	int      (*wait)(int ms);
 	int      (*wait_edge)(int ms);
+};
+
+/* Vendor-neutral biometric sensor IRQ ops (SYS-73; layout-identical to nami_fpc_irq_ops). */
+struct nami_bio_irq_ops {
+	NAMI_ABI_HEADER;
+	uint32_t (*irq_count)(void);
+	int      (*level)(void);
+	int      (*wait)(int ms);
+	int      (*wait_edge)(int ms);
+};
+
+enum nami_bio_irq_op {
+	NAMI_BIO_IRQ_COUNT     = 1,
+	NAMI_BIO_IRQ_LEVEL     = 2,
+	NAMI_BIO_IRQ_WAIT      = 3,
+	NAMI_BIO_IRQ_WAIT_EDGE = 4,
 };
 
 /*
@@ -143,11 +175,15 @@ struct nami_ta_ops {
 };
 
 int      nami_fpcd_register(const struct nami_fpcd_ops *ops);
+int      nami_bio_daemon_register(const struct nami_bio_daemon_ops *ops);
 int      nami_qsee_fs_register(const struct nami_qsee_fs_ops *ops);
+int      nami_tee_fs_register(const struct nami_tee_fs_ops *ops);
 int      nami_fpc_irq_register(const struct nami_fpc_irq_ops *ops);
+int      nami_bio_irq_register(const struct nami_bio_irq_ops *ops);
 int      nami_ta_register(const struct nami_ta_ops *ops);
 void     nami_touchid_register_rpmb_kset(int (*fn)(int value));
 void     nami_touchid_register_fpc_kset(int (*fn)(int value));
+void     nami_touchid_register_bio_kset(int (*fn)(int value));
 
 void     nami_fpcd_boot_start(void);
 int      nami_fpcd_is_active(void);
@@ -160,6 +196,7 @@ uint32_t nami_fpc_irq_count(void);
 int      nami_fpc_level(void);
 int      nami_fpc_wait(int ms);
 int      nami_fpc_wait_edge(int ms);
+int64_t  nami_bio_irq_ctl(uint32_t op, int arg);
 
 bool     nami_ta_available(void);
 int      nami_ta_wait_provider(uint32_t timeout_ms);

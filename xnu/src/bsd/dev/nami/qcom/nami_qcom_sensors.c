@@ -3,7 +3,7 @@
  *
  * Talks QMI service 400 (SNS) directly over sweet_adsp.c's QRTR link using integer-only NanoPB +
  * raw IEEE-754 bit patterns, derives UIDeviceOrientation from accel in integer milli-units, and
- * posts samples straight to sweet_hid_sensor().
+ * posts samples straight to nami_hid_sensor().
  *
  * Demand- & interrupt-driven: SweetHID open/close/ReportInterval and SweetFramebuffer display sleep
  * wake the worker immediately via sweet_sensors_wake(); when display is off or no streaming sensor
@@ -34,7 +34,7 @@ extern int redwood_qrtr_send(uint32_t type, uint32_t from_port, uint32_t to_node
 extern bool redwood_qrtr_server(uint32_t service, uint32_t instance, uint32_t *node, uint32_t *port, uint32_t *version);
 extern bool redwood_qrtr_connected(uint32_t *peer_node);
 extern void redwood_qrtr_del_client(uint32_t port);
-extern volatile int sweet_display_off;
+#include "nami_runtime.h"
 
 void sweet_sensors_init(void);
 void sweet_sensors_wake(void);
@@ -223,7 +223,7 @@ sysctl_gyro_deg SYSCTL_HANDLER_ARGS
 			return EPERM;
 		}
 		ss_gyro_deg = v ? 1 : 0;
-		(void)sweet_hid_sensor_knob("gyrodeg", ss_gyro_deg);
+		(void)nami_hid_sensor_ctl(NAMI_HID_SENSOR_KNOB, "gyrodeg", ss_gyro_deg, NULL, 0);
 	}
 	return e;
 }
@@ -389,7 +389,7 @@ sysctl_sns_stats SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char buf[768];
 	struct sweet_spu_stats spu;
-	sweet_spu_get_stats(&spu);
+	(void)nami_hid_sensor_ctl(NAMI_HID_SENSOR_SPU_STATS, NULL, 0, &spu, 0);
 	int at = snprintf(buf, sizeof(buf), "online %d posted %llu orient %llu drops %u resets %u |",
 	    ss_ready_cnt, (unsigned long long)ss.total_posted, (unsigned long long)ss.orient_posted,
 	    ss.rx_drops, ss.resets);
@@ -781,9 +781,9 @@ sns_orientation_hyst(int64_t x, int64_t y, int64_t z, int cur)
 static void
 sns_orient_filter(uint64_t ts, const uint32_t *v_bits)
 {
-	int64_t x = sweet_f32_to_milli(v_bits[0]);
-	int64_t y = sweet_f32_to_milli(v_bits[1]);
-	int64_t z = sweet_f32_to_milli(v_bits[2]);
+	int64_t x = nami_f32_to_milli(v_bits[0]);
+	int64_t y = nami_f32_to_milli(v_bits[1]);
+	int64_t z = nami_f32_to_milli(v_bits[2]);
 	int o = sns_orientation_hyst(x, y, z, ss.orient_cur);
 	if (!o) {
 		return;
@@ -798,9 +798,9 @@ sns_orient_filter(uint64_t ts, const uint32_t *v_bits)
 		m.type = 10u; /* MOTION_TYPE_ORIENTATION */
 		m.flags = 3u;
 		m.ts_mach = ts;
-		m.v[0] = sweet_milli_to_f32((int64_t)o * 1000LL);
+		m.v[0] = nami_milli_to_f32((int64_t)o * 1000LL);
 		ss.orient_cur = o;
-		if (sweet_hid_sensor(&m) == 0) {
+		if (nami_hid_sensor(&m) == 0) {
 			ss.orient_posted++;
 			ss.total_posted++;
 		}
@@ -919,7 +919,8 @@ struct __attribute__((packed)) sweet_dm_report_v2 {
 static void
 sns_emit_devmotion(uint64_t ts)
 {
-	if (!ss_devmotion_en || !ss.have_acc || !ss.have_mag || !sweet_hid_devmotion_want(NULL)) {
+	if (!ss_devmotion_en || !ss.have_acc || !ss.have_mag ||
+	    !nami_hid_sensor_ctl(NAMI_HID_SENSOR_DEVMOTION_WANT, NULL, 0, NULL, 0)) {
 		return;
 	}
 	int64_t bias[3] = { ss.mag_bias_m[0], ss.mag_bias_m[1], ss.mag_bias_m[2] };
@@ -1036,22 +1037,22 @@ sns_emit_devmotion(uint64_t ts)
 	rep.status = 0x0100u;
 	rep.client_id = 0;
 	for (int i = 0; i < 3; i++) {
-		rep.mag_raw[i] = sweet_milli_to_f32(ss.mag_lp_m[i]);
-		rep.mag_bias[i] = sweet_milli_to_f32(bias[i]);
+		rep.mag_raw[i] = nami_milli_to_f32(ss.mag_lp_m[i]);
+		rep.mag_bias[i] = nami_milli_to_f32(bias[i]);
 	}
 	for (int i = 0; i < 4; i++) {
-		rep.quat[i] = sweet_milli_to_f32((ss.q_q16[i] * 1000LL) >> 16);
+		rep.quat[i] = nami_milli_to_f32((ss.q_q16[i] * 1000LL) >> 16);
 	}
 	if (ss.have_gyro) {
 		rep.gyro[0] = ss.last_gyro_f32[0];
 		rep.gyro[1] = ss.last_gyro_f32[1];
 		rep.gyro[2] = ss.last_gyro_f32[2];
 	}
-	rep.heading = sweet_milli_to_f32(hdg);
-	rep.heading_acc = sweet_milli_to_f32(level >= 3 ? 12000LL : 25000LL);
+	rep.heading = nami_milli_to_f32(hdg);
+	rep.heading_acc = nami_milli_to_f32(level >= 3 ? 12000LL : 25000LL);
 
 	ss.last_hdg_mdeg = hdg;
-	sweet_hid_devmotion_post(ts, (const uint8_t *)&rep, (uint32_t)sizeof(rep));
+	(void)nami_hid_sensor_ctl(NAMI_HID_SENSOR_DEVMOTION_POST, NULL, (int64_t)ts, (void *)&rep, (uint32_t)sizeof(rep));
 	ss.dm_posted++;
 	if (ss.dm_posted <= 3 || (ss.dm_posted % 500) == 0) {
 		SNS_SAY("dm #%llu: hdg=%d.%01d deg lvl=%u fit=%u q=(%lld,%lld,%lld,%lld) mag=(%lld,%lld,%lld) bias=(%lld,%lld,%lld)\n",
@@ -1079,7 +1080,7 @@ sns_als_average(uint64_t ts, uint32_t *v, int nv)
 	ss.als_ts = ts;
 	bool full = ss.als_n >= 32u, first = ss.als_n == 0;
 	for (int i = 0; i < nv && i < 4; i++) {
-		int64_t m = sweet_f32_to_milli(v[i]);
+		int64_t m = nami_f32_to_milli(v[i]);
 		if (full) {
 			ss.als_sum[i] -= ss.als_m[ss.als_pos][i];
 		}
@@ -1092,7 +1093,7 @@ sns_als_average(uint64_t ts, uint32_t *v, int nv)
 		return false;
 	}
 	for (int i = 0; i < nv && i < 4; i++) {
-		v[i] = sweet_milli_to_f32(ss.als_sum[i] / (int64_t)ss.als_n);
+		v[i] = nami_milli_to_f32(ss.als_sum[i] / (int64_t)ss.als_n);
 	}
 	return true;
 }
@@ -1125,8 +1126,8 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 			}
 		}
 		if (got > 0 && rc == 0) {
-			v[0] = sweet_milli_to_f32((int64_t)near * 1000LL);
-			v[1] = sweet_milli_to_f32((int64_t)raw * 1000LL);
+			v[0] = nami_milli_to_f32((int64_t)near * 1000LL);
+			v[1] = nami_milli_to_f32((int64_t)raw * 1000LL);
 			nv = 2;
 		} else {
 			struct pb_rd rs = { p, p + n };
@@ -1142,8 +1143,8 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 			if (nd <= 0) {
 				return;
 			}
-			int nr = sweet_f32_to_milli(d[0]) >= 500 ? 1 : 0;
-			v[0] = sweet_milli_to_f32((int64_t)nr * 1000LL);
+			int nr = nami_f32_to_milli(d[0]) >= 500 ? 1 : 0;
+			v[0] = nami_milli_to_f32((int64_t)nr * 1000LL);
 			v[1] = (nd > 1) ? d[1] : d[0];
 			nv = 2;
 		}
@@ -1162,7 +1163,7 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 			return;
 		}
 		if (s->k->motion_index == SWEET_SENSOR_PRESSURE) {
-			v[0] = sweet_milli_to_f32(sweet_f32_to_milli(d[0]) / 10LL); /* hPa -> kPa */
+			v[0] = nami_milli_to_f32(nami_f32_to_milli(d[0]) / 10LL); /* hPa -> kPa */
 			nv = 1;
 		} else if (s->k->motion_index == SWEET_SENSOR_ALS) {
 			v[0] = d[0];
@@ -1188,8 +1189,8 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 			}
 			for (int i = 0; i < nv; i++) {
 				if (cal) {
-					int64_t val = sweet_f32_to_milli(d[i]) - cal->bias_milli[i];
-					v[i] = sweet_milli_to_f32(val);
+					int64_t val = nami_f32_to_milli(d[i]) - cal->bias_milli[i];
+					v[i] = nami_milli_to_f32(val);
 				} else {
 					v[i] = d[i];
 				}
@@ -1202,7 +1203,7 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 			}
 			if (s->k->motion_index == SWEET_SENSOR_ACCEL && nv >= 3) {
 				for (int i = 0; i < 3; i++) {
-					int64_t am = sweet_f32_to_milli(d[i]);
+					int64_t am = nami_f32_to_milli(d[i]);
 					ss.acc_m[i] = ss.have_acc ? ((ss.acc_m[i] * 7LL + am) / 8LL) : am;
 				}
 				ss.have_acc = true;
@@ -1210,7 +1211,7 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 				int64_t vm[3];
 				bool sane = true;
 				for (int i = 0; i < 3; i++) {
-					vm[i] = sweet_f32_to_milli(d[i]);
+					vm[i] = nami_f32_to_milli(d[i]);
 					if (i == 2 && ss_mag_zflip) vm[i] = -vm[i];
 					if (vm[i] > 300000LL || vm[i] < -300000LL) {
 						sane = false;
@@ -1266,7 +1267,7 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 				int64_t gm[3];
 				for (int i = 0; i < 3; i++) {
 					ss.last_gyro_f32[i] = v[i];
-					gm[i] = sweet_f32_to_milli(v[i]);
+					gm[i] = nami_f32_to_milli(v[i]);
 				}
 				ss.have_gyro = true;
 				uint64_t g_ms = ts ? (ts / (TICKS_PER_S / 1000ULL)) : ss_now_ms();
@@ -1280,9 +1281,9 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 	/* Raw 19.2 MHz QTimer ticks (continuous domain); 0 lets SweetHID stamp mach_absolute_time. */
 	uint64_t orient_ts = ts ? ts : mach_continuous_time();
 	if (sweet_als_raw && s->k->motion_index == SWEET_SENSOR_ALS) {
-		long long t = (long long)(orient_ts * 10ULL / 192ULL), a = (long long)sweet_f32_to_milli(v[0]);
+		long long t = (long long)(orient_ts * 10ULL / 192ULL), a = (long long)nami_f32_to_milli(v[0]);
 		printf("SWEET ALSR: %lld.%06lld %lld %lld %lld %lld\n", t / 1000000LL, t % 1000000LL, a,
-		    (long long)sweet_f32_to_milli(v[1]), (long long)sweet_f32_to_milli(v[2]), (long long)sweet_f32_to_milli(v[3]));
+		    (long long)nami_f32_to_milli(v[1]), (long long)nami_f32_to_milli(v[2]), (long long)nami_f32_to_milli(v[3]));
 	}
 	if (s->k->motion_index == SWEET_SENSOR_ALS && !sns_als_average(orient_ts, v, nv)) {
 		return;
@@ -1295,7 +1296,7 @@ sns_post_sample(struct sns_stream *s, uint32_t msg_id, uint64_t ts, const uint8_
 		m.flags = ((uint32_t)status & 3u) | extra_flags;
 		m.ts_mach = ts;
 		memcpy(m.v, v, sizeof(m.v));
-		if (sweet_hid_sensor(&m) == 0) {
+		if (nami_hid_sensor(&m) == 0) {
 			ss.total_posted++;
 		}
 	}
@@ -1327,7 +1328,7 @@ sns_handle_cal(struct sns_stream *s, const uint8_t *p, size_t n)
 	int prev_st = cal->status;
 	bool first = !cal->valid;
 	for (int i = 0; i < 3; i++) {
-		cal->bias_milli[i] = sweet_f32_to_milli(b[i]);
+		cal->bias_milli[i] = nami_f32_to_milli(b[i]);
 	}
 	cal->status = st;
 	cal->valid = true;
@@ -1821,7 +1822,7 @@ ss_start_sensor(struct sns_stream *s, int64_t hz_mhz, const struct sns_batch_cfg
 		uint8_t pl[8];
 		struct pb_buf w;
 		pb_init(&w, pl, sizeof(pl));
-		pb_fixed32(&w, 1, sweet_milli_to_f32(hz_mhz));
+		pb_fixed32(&w, 1, nami_milli_to_f32(hz_mhz));
 		if (w.err) {
 			return -1;
 		}
@@ -1867,12 +1868,15 @@ ss_apply_demand(void)
 {
 	struct sweet_motion_want w;
 	struct sweet_motion_batch b;
-	sweet_hid_sensor_want(&w);
-	sweet_hid_sensor_batch(&b);
+	(void)nami_hid_sensor_ctl(NAMI_HID_SENSOR_WANT, NULL, 0, &w, 0);
+	nami_hid_sensor_batch(&b);
 	bool orient_want = (w.present & (1u << SWEET_SENSOR_ORIENT)) != 0 &&
 	    w.clients[SWEET_SENSOR_ORIENT] > 0;
 	uint32_t dm_ivl = 20000u, dm_batch_us = 0;
-	bool dm_want = ss_devmotion_en && (sweet_hid_devmotion_want_ex(&dm_ivl, &dm_batch_us) != 0);
+	uint32_t dm_out[2] = { 0, 0 };
+	bool dm_want = ss_devmotion_en && (nami_hid_sensor_ctl(NAMI_HID_SENSOR_DEVMOTION_WANT, NULL, 0, dm_out, 0) != 0);
+	dm_ivl = dm_out[0];
+	dm_batch_us = dm_out[1];
 	if (orient_want && !ss.orient_clients_seen) {
 		ss.orient_cur = ss.orient_cand = 0;
 	}
@@ -1944,7 +1948,7 @@ ss_apply_demand(void)
 				if (orient_only && bus < 200000u) {
 					bus = 200000u; /* 200 ms FIFO batching for background orientation */
 				}
-				if (sweet_display_off && idx != SWEET_SENSOR_PROX) {
+				if (nami_rt_param_get(NAMI_RT_DISPLAY_OFF) && idx != SWEET_SENSOR_PROX) {
 					bcfg.delivery = SNS_DELIVERY_NO_WAKEUP;
 					if (bus < 1000000u) {
 						bus = 1000000u;
@@ -1967,7 +1971,7 @@ ss_apply_demand(void)
 				    w.interval_set[idx] && w.interval_us[idx] >= 50000u && bus < w.interval_us[idx]) {
 					bus = w.interval_us[idx];
 				}
-				if (sweet_display_off) {
+				if (nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 					bcfg.delivery = SNS_DELIVERY_NO_WAKEUP;
 				} else if (bus >= 100000u) {
 					bcfg.delivery = SNS_DELIVERY_NO_WAKEUP;
@@ -2145,7 +2149,7 @@ ss_thread(__unused void *param, __unused wait_result_t wr)
 			bool stale = false;
 			for (unsigned i = 0; i < SNS_NSENSORS; i++) {
 				if (ss.st[i].node && ss.st[i].active && !ss.st[i].k->on_change && ss.st[i].hz_mhz > 0) {
-					if (ss.st[i].delivery == SNS_DELIVERY_NO_WAKEUP && sweet_display_off) {
+					if (ss.st[i].delivery == SNS_DELIVERY_NO_WAKEUP && nami_rt_param_get(NAMI_RT_DISPLAY_OFF)) {
 						continue; /* ADSP buffers in FIFO while display is off */
 					}
 					any_stream = true;
@@ -2242,7 +2246,7 @@ sweet_sensors_init(void)
 	uint32_t on = 1;
 	PE_parse_boot_argn("sweetalssync", &sweet_als_sync, sizeof(sweet_als_sync));
 	PE_parse_boot_argn("sweetsns", &on, sizeof(on));
-	if (!on || !sweet_motion_mask()) {
+	if (!on || !nami_motion_ctl(NAMI_MOTION_OP_MASK, 0, 0)) {
 		ss_enabled = 0;
 		SNS_SAY("off (sweetsns=%u)\n", on);
 		return;

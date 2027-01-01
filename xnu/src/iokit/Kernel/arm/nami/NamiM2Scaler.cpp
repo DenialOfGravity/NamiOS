@@ -1627,6 +1627,23 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 			dstH = dg.h - dstY;
 		}
 
+		/* GPU-52 G1.7: mark non-UBWC surfaces linear before M2Scaler touches them; warn if live app UBWC hits M2Scaler. */
+		if (src->appModEligible) {
+			if (__atomic_load_n(&src->modLive, __ATOMIC_ACQUIRE) != 0) {
+				nami_app_ubwc_note_skip(2);
+				IOLog("NAMI M2: WARNING: live app UBWC src surface %u (%ux%u)\n", src->id, src->width, src->height);
+			} else {
+				__atomic_store_n(&src->linearUsed, 1, __ATOMIC_RELEASE);
+			}
+		}
+		if (dst->appModEligible) {
+			if (__atomic_load_n(&dst->modLive, __ATOMIC_ACQUIRE) != 0) {
+				nami_app_ubwc_note_skip(2);
+				IOLog("NAMI M2: WARNING: live app UBWC dst surface %u (%ux%u)\n", dst->id, dst->width, dst->height);
+			} else {
+				__atomic_store_n(&dst->linearUsed, 1, __ATOMIC_RELEASE);
+			}
+		}
 		bool usedHw = !sg.isRaw32 && !dg.isRaw32 &&     /* GPU-23: 'w30r' is the processor's alone */
 		    m2_try_hw(src, &sg, dst, &dg, &req, srcX16, srcY16, srcW16, srcH16, dstX, dstY, dstW, dstH);
 		IOReturn rc = kIOReturnSuccess;

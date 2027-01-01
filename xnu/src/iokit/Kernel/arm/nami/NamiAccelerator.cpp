@@ -1736,6 +1736,13 @@ NamiAcceleratorUserClient::v2SubmitOne(const NativeAdrenoAbiSubmit *rq, uint32_t
 	}
 	const uint32_t coh_flags = nami_gpu_is_coherent_dma() ? NAMI_SURF_COH_HW_COHERENT : NAMI_SURF_COH_NONE;
 	const uint32_t nhold = held->n;
+	/* GPU-52 G1.7: any GPU submission touching an app surface before UBWC activation pins it linear forever. */
+	for (uint32_t i = 0; i < nhold; i++) {
+		NamiSurface *hs = (NamiSurface *)held->surfs[i];
+		if (hs != NULL && hs->appModEligible && __atomic_load_n(&hs->modLive, __ATOMIC_ACQUIRE) == 0) {
+			__atomic_store_n(&hs->linearUsed, 1, __ATOMIC_RELEASE);
+		}
+	}
 	if (inuse && nhold > 0) {
 		nami_surface_gpu_hold_handles(held->surfs, held->wr, nhold, submit_ring, NAMI_SURF_FENCE_PENDING, hpend);
 	}
@@ -2301,6 +2308,31 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		}
 		IOLockUnlock(fLock);
 		NamiSurface *s = pa != 0 ? (NamiSurface *)nami_surface_scan_find_pa(pa) : NULL;
+		bool appSurf = false;
+		if (s == NULL && pa != 0 && nami_gpu_app_ubwc_get() != 0) {
+			uint32_t sid = nami_surface_find_id_by_pa(pa);
+			NamiSurface *cand = sid != 0 ? (NamiSurface *)nami_surface_retain_by_id(sid) : NULL;
+			if (cand != NULL && cand->pa0 == pa && cand->scanSlot == 0 && cand->appModEligible != 0) {
+				bool live = __atomic_load_n(&cand->modLive, __ATOMIC_ACQUIRE) != 0;
+				if (!live) {
+					if (__atomic_load_n(&cand->linearUsed, __ATOMIC_ACQUIRE) != 0) {
+						nami_app_ubwc_note_skip(0);
+						cand->release();
+						cand = NULL;
+					} else if (cand->ownerTask != current_task()) {
+						nami_app_ubwc_note_skip(1);
+						cand->release();
+						cand = NULL;
+					}
+				}
+				if (cand != NULL) {
+					s = cand;
+					appSurf = true;
+				}
+			} else {
+				OSSafeReleaseNULL(cand);
+			}
+		}
 		struct nami_surface_mod_layout ml;
 		if (s == NULL || !nami_surface_get_mod_layout(s, &ml) ||
 		    ml.modifier != gpu_mod || !ml.ready ||
@@ -2315,8 +2347,18 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 			rp->bytes = sizeof(w);
 			rp->handle = rq->handle;
 			if (nami_surface_activate_mod(s, gpu_mod)) {
-				IOLog("SWEET MTL: v2 %s: mod 0x%x: surface %u (slot %u, PA %#llx) compressed from now on (meta %#x/%u, colour %#x/%u)\n",
-				    fName, gpu_mod, s->id, s->scanSlot - 1, s->scanPA, ml.meta_offset, ml.meta_pitch, ml.data_offset, ml.data_pitch);
+				if (appSurf) {
+					static uint32_t app_ubwc_logged;
+					nami_app_ubwc_note_live();
+					if (__atomic_fetch_add(&app_ubwc_logged, 1u, __ATOMIC_RELAXED) < 32u) {
+						IOLog("NAMI GPU: v2 %s: app mod 0x%x: surface %u (%ux%u, PA %#llx) compressed (meta %#x/%u, colour %#x/%u)\n",
+						    fName, gpu_mod, s->id, s->width, s->height, (unsigned long long)s->pa0,
+						    ml.meta_offset, ml.meta_pitch, ml.data_offset, ml.data_pitch);
+					}
+				} else {
+					IOLog("SWEET MTL: v2 %s: mod 0x%x: surface %u (slot %u, PA %#llx) compressed from now on (meta %#x/%u, colour %#x/%u)\n",
+					    fName, gpu_mod, s->id, s->scanSlot - 1, s->scanPA, ml.meta_offset, ml.meta_pitch, ml.data_offset, ml.data_pitch);
+				}
 			}
 		}
 		s->release();

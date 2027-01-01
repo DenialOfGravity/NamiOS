@@ -80,9 +80,9 @@ const char* cacheKeyText();
 std::string cacheSealed(std::string blob);        // (GPU-50 B32) BLOB with its checksum behind it
 size_t cacheSealedSize(const std::string& blob);   // how many bytes the checksum covers, 0 when it is wrong
 std::string stageCacheKey(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
-                          const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
+                          const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr, bool msaaFbRead = false);
 std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
-                           const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr);
+                           const KnownBuffer* known, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr, bool msaaFbRead = false);
 std::string stageCacheWritable(const std::string& name);
 bool cacheShardOn();
 std::string shardSubdirPath(const std::string& baseDir, const std::string& fileName, bool createDir);

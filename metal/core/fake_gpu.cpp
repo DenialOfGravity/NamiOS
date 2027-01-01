@@ -641,7 +641,8 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
         const uint32_t ccu = reg(REG_A6XX_RB_CCU_CNTL);
         const uint64_t cache = uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT)) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
                                uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT)) << 21;
-        if (pitch != uint64_t(binW) * bpp || base + uint64_t(binW) * binH * bpp > cache ||
+        const uint64_t gmemOff = (base >= 0x100000ull && base < 0x100000ull + gmem_.size()) ? (base - 0x100000ull) : base;
+        if (pitch != uint64_t(binW) * bpp || gmemOff + uint64_t(binW) * binH * bpp > cache ||
             fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT) != A6XX_TEX_2D ||
             fieldOf(d[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT) != 1) {
             fault(who + text(": a GMEM read of pitch %llu at %#llx: ", pitch, base) + text("not the %llu-pixel bin's rows, ", binW) +
@@ -1107,6 +1108,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     // SP_PS_2D_SRC_FLAGS, r2d_src over a UBWC view) that something wrote in compressed form, with those flags
     const uint32_t sinfo = reg(REG_A6XX_SP_PS_2D_SRC_INFO);
     const uint64_t sbase = reg64(REG_A6XX_SP_PS_2D_SRC);
+    const bool srcGmem = copy && fieldOf(sinfo, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) == TILE6_2;
     const bool srcUbwc = copy && fieldOf(sinfo, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) == TILE6_3 && (sinfo & 0x1000u) != 0;
     // (ws-hm-int6) the coherence model for the 2D engine: its source is read through the texture caches (SP_PS_2D_SRC,
     // the TP), so a source -- and a UBWC source's flags -- a draw, fill or copy left in the CCU, or flushed without a
@@ -1145,7 +1147,9 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         // tiled layout counts them) and the image counted as written, which a sample of it then requires
         const uint64_t flags = reg64(REG_A6XX_RB_2D_DST_FLAGS);
         const uint64_t rows = (uint64_t(y1) + 1 + 15) / 16 * 16;
-        if ((copy && at(sbase, 64) == nullptr) || flags == 0 || at(flags, 64) == nullptr || at(base, rows * pitch) == nullptr ||
+        const uint64_t sGmemOff = (sbase >= 0x100000ull && sbase < 0x100000ull + gmem_.size()) ? (sbase - 0x100000ull) : sbase;
+        const bool srcOk = !copy || (srcGmem ? (inTile_ && sGmemOff < gmem_.size()) : (at(sbase, 64) != nullptr));
+        if (!srcOk || flags == 0 || at(flags, 64) == nullptr || at(base, rows * pitch) == nullptr ||
             (reg(REG_A6XX_RB_2D_DST_FLAGS + 2) & 0xffu) == 0) {
             fault(std::string("a ") + (copy ? "copy" : "fill") + " into a UBWC image: an image, a flag buffer and its pitch in reach is what this model takes");
             return false;
@@ -1161,8 +1165,14 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         ubwcWritten_.insert(base);
         ubwcFlags_[base] = flags;
         if (copy) {
-            stats_.ubwcCopies++;
-            if (srcUbwc) stats_.ubwcToUbwcCopies++;
+            if (srcGmem) {
+                stats_.tileResolves++;
+                stats_.tileStores++;
+                stats_.ubwcTileStores++;
+            } else {
+                stats_.ubwcCopies++;
+                if (srcUbwc) stats_.ubwcToUbwcCopies++;
+            }
         } else {
             stats_.ubwcFills++;
         }
@@ -1272,12 +1282,14 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
         return true;
     }
     const uint32_t sfmt = info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK;
+    const uint32_t stile = fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT);
+    const bool fromGmem = stile == TILE6_2;
     // (the TP's format at the source, the colour column's at the destination: they differ for RGB10A2 alone)
     const bool sameFormat = sfmt == fmt || (sfmt == FMT6_10_10_10_2_UNORM && fmt == FMT6_10_10_10_2_UNORM_DEST);
-    if (!sameFormat || fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) != TILE6_LINEAR ||
-        fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__SHIFT) !=
-            fieldOf(reg(REG_A6XX_RB_2D_DST_INFO), A6XX_RB_2D_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_2D_DST_INFO_COLOR_SWAP__SHIFT)) {
-        fault(text("a copy from format %llu into %llu, or from a tiled source, or across swaps: one linear format is what this model copies", sfmt, fmt));
+    const uint32_t sswap = fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__SHIFT);
+    const uint32_t dswap = fieldOf(reg(REG_A6XX_RB_2D_DST_INFO), A6XX_RB_2D_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_2D_DST_INFO_COLOR_SWAP__SHIFT);
+    if (!sameFormat || (!fromGmem && (stile != TILE6_LINEAR || sswap != dswap)) || (fromGmem && (!inTile_ || sswap != WZYX))) {
+        fault(text("a copy from format %llu into %llu, or from a tiled source, or across swaps: one linear format (or GMEM TILE6_2 in a tile) is what this model copies", sfmt, fmt));
         return false;
     }
     const uint32_t sw = size & A6XX_SP_PS_2D_SRC_SIZE_WIDTH__MASK, sh = fieldOf(size, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__MASK, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__SHIFT);
@@ -1293,6 +1305,118 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
     auto coord = [&](uint32_t r) { return fieldOf(reg(r), A6XX_GRAS_2D_SRC_TL_X__MASK, A6XX_GRAS_2D_SRC_TL_X__SHIFT); };
     const uint32_t sx0 = coord(REG_A6XX_GRAS_2D_SRC_TL_X), sx1 = coord(REG_A6XX_GRAS_2D_SRC_BR_X), sy0 = coord(REG_A6XX_GRAS_2D_SRC_TL_Y),
                    sy1 = coord(REG_A6XX_GRAS_2D_SRC_BR_Y);
+    if (fromGmem) {
+        // (GPU-52 G1.1) Turnip store_cp_blit: 2D MSAA resolve directly from GMEM (TILE6_2) clipped by GRAS_2D_RESOLVE_CNTL_1/2.
+        uint32_t binW = 0, binH = 0, win[4] = {};
+        if (!tileState(&binW, &binH, win)) return false;
+        const uint32_t blitCntl = reg(REG_A6XX_RB_2D_BLIT_CNTL);
+        const uint64_t gmemOff = (sbase >= 0x100000ull && sbase < 0x100000ull + gmem_.size()) ? (sbase - 0x100000ull) : sbase;
+        if ((blitCntl & A6XX_RB_2D_BLIT_CNTL_SCISSOR) == 0 || spitch != uint64_t(binW) * bpp * ns ||
+            gmemOff + uint64_t(binW) * binH * bpp * ns > gmem_.size()) {
+            fault(text("a GMEM 2D resolve from %#llx (pitch %llu): ", sbase, spitch) +
+                  text("bin %llux%llu needs SCISSOR and valid GMEM bounds", binW, binH));
+            return false;
+        }
+        const uint32_t cx0 = std::max(x0, win[0]), cy0 = std::max(y0, win[1]);
+        const uint32_t cx1 = std::min(x1, win[2]), cy1 = std::min(y1, win[3]);
+        if (cx0 <= cx1 && cy0 <= cy1) {
+            if (at(base + uint64_t(cy0) * pitch, uint64_t(cy1 - cy0) * pitch + uint64_t(cx1 + 1) * bpp) == nullptr) {
+                fault(text("a GMEM 2D resolve into %#llx: outside every buffer", base));
+                return false;
+            }
+            const bool swapBR = bpp == 4 && dswap == WXYZ && fmt == FMT6_8_8_8_8_UNORM;
+            const bool isSrgb = ifmt == R2D_UNORM8_SRGB || (info & A6XX_SP_PS_2D_SRC_INFO_SRGB) != 0;
+            const bool isHalf = fmt == FMT6_16_16_16_16_FLOAT || fmt == FMT6_16_16_FLOAT || fmt == FMT6_16_FLOAT;
+            auto srgbToLin = [](uint8_t u) -> double {
+                const double s = u / 255.0;
+                return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+            };
+            auto linToSrgb = [](double l) -> uint8_t {
+                l = std::clamp(l, 0.0, 1.0);
+                const double s = l <= 0.0031308 ? l * 12.92 : 1.055 * std::pow(l, 1.0 / 2.4) - 0.055;
+                return uint8_t(std::clamp(int(std::lround(s * 255.0)), 0, 255));
+            };
+            auto halfToF32 = [](uint16_t h) -> float {
+                const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+                const uint32_t exp = (h >> 10) & 0x1fu;
+                const uint32_t mant = h & 0x3ffu;
+                uint32_t bits = 0;
+                if (exp == 0) {
+                    if (mant != 0) {
+                        float f = float(mant) * (1.0f / 16777216.0f);
+                        return sign ? -f : f;
+                    }
+                    bits = sign;
+                } else if (exp == 31) {
+                    bits = sign | 0x7f800000u | (mant << 13);
+                } else {
+                    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                float f = 0;
+                memcpy(&f, &bits, 4);
+                return f;
+            };
+            auto f32ToHalf = [](float f) -> uint16_t {
+                uint32_t bits = 0;
+                memcpy(&bits, &f, 4);
+                const uint16_t sign = uint16_t((bits >> 16) & 0x8000u);
+                const int exp = int((bits >> 23) & 0xffu) - 127 + 15;
+                const uint32_t mant = bits & 0x7fffffu;
+                if (exp <= 0) return sign;
+                if (exp >= 31) return uint16_t(sign | 0x7c00u);
+                return uint16_t(sign | (uint32_t(exp) << 10) | ((mant + 0x1000u) >> 13));
+            };
+            for (uint32_t y = cy0; y <= cy1; y++) {
+                for (uint32_t x = cx0; x <= cx1; x++) {
+                    const uint8_t* px = gmem_.data() + gmemOff + (uint64_t(y - win[1]) * binW + (x - win[0])) * bpp * ns;
+                    uint8_t* out = at(base + uint64_t(y) * pitch + uint64_t(x) * bpp, bpp);
+                    if (isHalf && average) {
+                        for (uint32_t c = 0; c < bpp / 2; c++) {
+                            double sum = 0.0;
+                            for (uint32_t k = 0; k < ns; k++) {
+                                uint16_t h = 0;
+                                memcpy(&h, px + k * bpp + 2 * c, 2);
+                                sum += double(halfToF32(h));
+                            }
+                            const uint16_t res = f32ToHalf(float(sum / ns));
+                            memcpy(out + 2 * c, &res, 2);
+                        }
+                    } else if (isSrgb && bpp == 4 && average) {
+                        uint8_t rgba[4];
+                        for (uint32_t c = 0; c < 3; c++) {
+                            double sum = 0.0;
+                            for (uint32_t k = 0; k < ns; k++) sum += srgbToLin(px[k * 4 + c]);
+                            rgba[c] = linToSrgb(sum / ns);
+                        }
+                        uint32_t asum = 0;
+                        for (uint32_t k = 0; k < ns; k++) asum += px[k * 4 + 3];
+                        rgba[3] = uint8_t((asum + ns / 2) / ns);
+                        if (swapBR) std::swap(rgba[0], rgba[2]);
+                        memcpy(out, rgba, 4);
+                    } else if (ns > 1 && average) {
+                        uint8_t tmp[16] = {};
+                        for (uint32_t c = 0; c < bpp; c++) {
+                            uint32_t sum = 0;
+                            for (uint32_t k = 0; k < ns; k++) sum += px[k * bpp + c];
+                            tmp[c] = uint8_t((sum + ns / 2) / ns);
+                        }
+                        if (swapBR) std::swap(tmp[0], tmp[2]);
+                        memcpy(out, tmp, bpp);
+                    } else {
+                        memcpy(out, px, bpp);
+                        if (swapBR) std::swap(out[0], out[2]);
+                    }
+                }
+            }
+        }
+        stats_.tileResolves++;
+        stats_.tileStores++;
+        if (cx0 <= cx1 && cy0 <= cy1) stats_.storedPixels += uint64_t(cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+        drawsInSubmission_++;
+        drawsWithoutCcuFlush_++;
+        drawsWithoutCacheFlush_++;
+        return true;
+    }
     if (sw == 0 || sh == 0 || sx1 < sx0 || sy1 < sy0 || sx1 >= sw || sy1 >= sh || spitch < uint64_t(sw) * bpp * ns || sbase % 64 != 0 ||
         at(sbase, uint64_t(sh - 1) * spitch + uint64_t(sw) * bpp * ns) == nullptr) {
         fault(text("a copy from (%llu, %llu) ", sx0, sy0) + text("to (%llu, %llu) of a ", sx1, sy1) + text("%llu x %llu source", sw, sh) +

@@ -276,6 +276,92 @@ sweet_surface_scan_len(void)
 	return base_len;
 }
 
+/* GPU-52 G1.7: native UBWC on eligible >=500x500 BGRA/RGBA app IOSurfaces (nami.gpu.app_ubwc) */
+static struct {
+	uint64_t ready;
+	uint64_t live;
+	uint64_t skip_linear;
+	uint64_t skip_reader;
+	uint64_t cpu_after_live;
+	uint64_t m2_after_live;
+} nami_app_ubwc_st;
+
+extern "C" void
+nami_app_ubwc_note_skip(uint32_t kind)
+{
+	if (kind == 0) {
+		__atomic_fetch_add(&nami_app_ubwc_st.skip_linear, 1, __ATOMIC_RELAXED);
+	} else if (kind == 1) {
+		__atomic_fetch_add(&nami_app_ubwc_st.skip_reader, 1, __ATOMIC_RELAXED);
+	} else if (kind == 2) {
+		__atomic_fetch_add(&nami_app_ubwc_st.m2_after_live, 1, __ATOMIC_RELAXED);
+	}
+}
+
+extern "C" void
+nami_app_ubwc_note_live(void)
+{
+	__atomic_fetch_add(&nami_app_ubwc_st.live, 1, __ATOMIC_RELAXED);
+}
+
+extern "C" int
+nami_app_ubwc_stats(char *buf, size_t len)
+{
+	return snprintf(buf, len,
+	    "on=%d ready=%llu live=%llu skip_linear=%llu skip_reader=%llu cpu_after_live=%llu m2_after_live=%llu",
+	    nami_gpu_app_ubwc_get(),
+	    (unsigned long long)__atomic_load_n(&nami_app_ubwc_st.ready, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&nami_app_ubwc_st.live, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&nami_app_ubwc_st.skip_linear, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&nami_app_ubwc_st.skip_reader, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&nami_app_ubwc_st.cpu_after_live, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&nami_app_ubwc_st.m2_after_live, __ATOMIC_RELAXED));
+}
+
+/*
+ * GPU-52 G1.7: prepare UBWC modifier layout on eligible non-scanout app IOSurfaces
+ * (single-plane BGRA/RGBA, 4 BPE, >= 500x500) before IOBufferMemoryDescriptor allocation.
+ * Linear bytesPerRow stays untouched; allocSize grows to cover UBWC meta + data if needed.
+ * Activation stays deferred until the creating process asks GetMetadata on a never-CPU-locked surface.
+ */
+static void
+sweet_app_mod_ready(NamiSurface *s)
+{
+	if (s == NULL || s->scanSlot != 0 || nami_gpu_app_ubwc_get() == 0 || sweet_surface_ubwc_boot() == 0) {
+		return;
+	}
+	if (s->planeCount > 1 || s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 || s->offset != 0) {
+		return;
+	}
+	if (s->pixelFormat != 0x42475241u /* 'BGRA' */ && s->pixelFormat != 0x52474241u /* 'RGBA' */) {
+		return;
+	}
+	if (s->width < 500u || s->height < 500u) {
+		return;
+	}
+	struct nami_display_mod_layout ml;
+	if (nami_display_compute_mod_layout(s->width, s->height, s->pixelFormat, SWEET_SURFACE_MAX_ALLOC, &ml) != 0) {
+		return;
+	}
+	if (ml.total_size == 0 || ml.total_size > SWEET_SURFACE_MAX_ALLOC) {
+		return;
+	}
+	s->modModifier    = ml.modifier;
+	s->modVersion     = ml.version;
+	s->modVendorParam = ml.vendor_param;
+	s->modMeta        = ml.meta_offset;
+	s->modMetaPitch   = ml.meta_pitch;
+	s->modMetaSize    = ml.meta_size;
+	s->modData        = ml.data_offset;
+	s->modDataPitch   = ml.data_pitch;
+	s->modReady       = 1;
+	s->appModEligible = 1;
+	if (ml.total_size > s->allocSize) {
+		s->allocSize = (uint32_t)ml.total_size;
+	}
+	__atomic_fetch_add(&nami_app_ubwc_st.ready, 1, __ATOMIC_RELAXED);
+}
+
 /*
  * SYS-55: vendor-neutral compressed/tiled display surface layout via the active
  * display driver's nami_surface_mod_ops callback (core/nami_display.h). When no
@@ -2840,6 +2926,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			ret = kIOReturnNoResources;
 		}
 	} else if (ret == kIOReturnSuccess) {
+		sweet_app_mod_ready(s);         /* GPU-52 G1.7: size buffer for UBWC if eligible & nami.gpu.app_ubwc=1 */
 		IOBufferMemoryDescriptor *mem = NULL;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
@@ -4946,6 +5033,16 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
 	IOLockUnlock(fLock);
 	if (s == NULL) {
 		return kIOReturnNotFound;
+	}
+	__atomic_store_n(&s->linearUsed, 1, __ATOMIC_RELEASE);
+	if (s->appModEligible && __atomic_load_n(&s->modLive, __ATOMIC_ACQUIRE) != 0) {
+		uint64_t n = __atomic_fetch_add(&nami_app_ubwc_st.cpu_after_live, 1, __ATOMIC_RELAXED);
+		if (n < 16) {
+			char who[32];
+			proc_selfname(who, sizeof(who));
+			IOLog("NAMI GPU: app_ubwc WARNING: trapLock by %s on live UBWC surface %u (%ux%u fmt %#x opt %#x)\n",
+			    who, s->id, s->width, s->height, s->pixelFormat, (uint32_t)(uintptr_t)options);
+		}
 	}
 	sweet_inuse_lock_wait(s, ((uintptr_t)options & kIOSurfaceLockReadOnly) != 0);     /* 1258 bit 3 */
 	sweet_surface_coh_lock(s, (uint32_t)(uintptr_t)options);   /* 1314 */

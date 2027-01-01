@@ -3797,6 +3797,128 @@ static void t_gpu55_tess(void)
 	result("gpu55_tess", ok, @"quad=%08x tri=%08x %@", pxQ, pxT, err ?: @"ok");
 }
 
+/* (GPU-52 G1.1) 4x MSAA GMEM fbRead + linear-space sRGB and HDR RGBA16Float MSAA tile resolves.
+ * Writes HM3D_OUT/ms-fbread.raw, ms-srgb-edge.raw, ms-fp16-hdr.raw when HM3D_OUT is set for GMEM vs sysmem diffing. */
+static void t_gpu52_msaa(void)
+{
+	const char *dir = getenv("HM3D_OUT");
+	/* 1. 4x MSAA fbRead (color(0)) across multiple tiles with memoryless MSAA target + resolve */
+	{
+		const unsigned w = 700, h = 444;
+		id<MTLTexture> ms = sized(MTLPixelFormatBGRA8Unorm, w, h, 4, YES);
+		id<MTLTexture> z = sized(MTLPixelFormatDepth32Float_Stencil8, w, h, 4, YES);
+		id<MTLTexture> out = sized(MTLPixelFormatBGRA8Unorm, w, h, 1, NO);
+		id<MTLRenderPipelineState> pFlat = pipeline(@"vquad", @"flat", MTLPixelFormatDepth32Float_Stencil8, ^(MTLRenderPipelineDescriptor *d) {
+			d.rasterSampleCount = 4;
+			d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+			d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+		});
+		id<MTLRenderPipelineState> pFb = pipeline(@"vquad", @"overit", MTLPixelFormatDepth32Float_Stencil8, ^(MTLRenderPipelineDescriptor *d) {
+			d.rasterSampleCount = 4;
+			d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+			d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+		});
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *d = pass(ms, z);
+		d.stencilAttachment.texture = z;
+		d.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+		d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		d.colorAttachments[0].resolveTexture = out;
+		d.depthAttachment.storeAction = d.stencilAttachment.storeAction = MTLStoreActionDontCare;
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+		triangles(e, pFlat, 7, 80, 1.0f);
+		/* Overlay 60 diagonal triangles using framebuffer fetch [[color(0)]] with alpha 0.5 */
+		[e setRenderPipelineState:pFb];
+		[e setDepthStencilState:depthState(MTLCompareFunctionAlways, NO)];
+		srand(19);
+		for (unsigned i = 0; i < 60; i++) {
+			float r[7];
+			for (unsigned k = 0; k < 7; k++) r[k] = (float)(rand() % 10000) / 10000.0f;
+			struct U u = { { r[0] * 2 - 1, r[1] * 2 - 1, r[0] * 2 - 1 + (r[2] - 0.5f), r[1] * 2 - 1 + (r[3] - 0.5f) },
+				       { r[4], r[5], r[6], 0.5f }, 0.5f, { 0 } };
+			[e setVertexBytes:&u length:sizeof(u) atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:3];
+		}
+		[e endEncoding];
+		NSString *err = finish(cb);
+		NSMutableData *px = [NSMutableData dataWithLength:w * h * 4];
+		[out getBytes:px.mutableBytes bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+		uint64_t hash = 0xcbf29ce484222325ull;
+		const uint8_t *b = px.bytes;
+		unsigned edges = 0;
+		for (NSUInteger i = 0; i < px.length; i++) hash = (hash ^ b[i]) * 0x100000001b3ull;
+		for (NSUInteger i = 4; i < px.length; i += 4) edges += memcmp(b + i, b + i - 4, 4) != 0;
+		if (dir) [px writeToFile:[NSString stringWithFormat:@"%s/ms-fbread.raw", dir] atomically:NO];
+		result("gpu52-ms-fbread", !err && edges > w, @"%ux%u, %016llx, %u edges, %@", w, h, hash, edges, err ?: @"ok");
+	}
+	/* 2. 4x MSAA BGRA8Unorm_sRGB resolve: 50% edge coverage between black(0) and white(1) must average in linear light (~188), not sRGB byte space (128) */
+	{
+		const unsigned w = 256, h = 256;
+		id<MTLTexture> ms = sized(MTLPixelFormatBGRA8Unorm_sRGB, w, h, 4, YES);
+		id<MTLTexture> out = sized(MTLPixelFormatBGRA8Unorm_sRGB, w, h, 1, NO);
+		id<MTLRenderPipelineState> p = pipeline(@"vquad", @"flat", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+			d.rasterSampleCount = 4;
+			d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+		});
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *d = pass(ms, nil);
+		d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+		d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		d.colorAttachments[0].resolveTexture = out;
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+		[e setRenderPipelineState:p];
+		/* Full-height quad ending at x = 128.5 px (NDC = 1.0/256) so column 128 has 2 of 4 samples covered -> linear 0.5 -> sRGB ~188 */
+		struct U u = { { -1.0f, -1.0f, 1.0f / 256.0f, 1.0f }, { 1, 1, 1, 1 }, 0.5f, { 0 } };
+		[e setVertexBytes:&u length:sizeof(u) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[e endEncoding];
+		NSString *err = finish(cb);
+		NSMutableData *px = [NSMutableData dataWithLength:w * h * 4];
+		[out getBytes:px.mutableBytes bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+		if (dir) [px writeToFile:[NSString stringWithFormat:@"%s/ms-srgb-edge.raw", dir] atomically:NO];
+		const uint8_t *b = px.bytes;
+		const uint8_t inside = b[(128 * w + 64) * 4 + 2];
+		const uint8_t edge   = b[(128 * w + 128) * 4 + 2];
+		const uint8_t outside = b[(128 * w + 200) * 4 + 2];
+		BOOL ok = !err && inside == 255 && outside == 0 && edge >= 180 && edge <= 195;
+		result("gpu52-ms-srgb", ok, @"inside=%u edge=%u (want ~188 linear, not 128) outside=%u %@", inside, edge, outside, err ?: @"ok");
+	}
+	/* 3. 4x MSAA RGBA16Float HDR resolve: verify unclamped half-float averaging (0.0 + 4.0 -> 2.0 at 50% edge) */
+	{
+		const unsigned w = 256, h = 256;
+		id<MTLTexture> ms = sized(MTLPixelFormatRGBA16Float, w, h, 4, YES);
+		id<MTLTexture> out = sized(MTLPixelFormatRGBA16Float, w, h, 1, NO);
+		id<MTLRenderPipelineState> p = pipeline(@"vquad", @"flat", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+			d.rasterSampleCount = 4;
+			d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+		});
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *d = pass(ms, nil);
+		d.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 2.0, 0.5, 1.0);
+		d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		d.colorAttachments[0].resolveTexture = out;
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+		[e setRenderPipelineState:p];
+		struct U u = { { -1.0f, -1.0f, 1.0f / 256.0f, 1.0f }, { 4.0f, 0.0f, 2.5f, 1.0f }, 0.5f, { 0 } };
+		[e setVertexBytes:&u length:sizeof(u) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[e endEncoding];
+		NSString *err = finish(cb);
+		NSMutableData *px = [NSMutableData dataWithLength:w * h * 8];
+		[out getBytes:px.mutableBytes bytesPerRow:w * 8 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+		if (dir) [px writeToFile:[NSString stringWithFormat:@"%s/ms-fp16-hdr.raw", dir] atomically:NO];
+		const __fp16 *hpx = (const __fp16 *)px.bytes;
+		const float inR = (float)hpx[(128 * w + 64) * 4 + 0];
+		const float edR = (float)hpx[(128 * w + 128) * 4 + 0];
+		const float edG = (float)hpx[(128 * w + 128) * 4 + 1];
+		const float edB = (float)hpx[(128 * w + 128) * 4 + 2];
+		const float outG = (float)hpx[(128 * w + 200) * 4 + 1];
+		BOOL ok = !err && fabsf(inR - 4.0f) < 0.05f && fabsf(edR - 2.0f) < 0.05f && fabsf(edG - 1.0f) < 0.05f &&
+		          fabsf(edB - 1.5f) < 0.05f && fabsf(outG - 2.0f) < 0.05f;
+		result("gpu52-ms-fp16", ok, @"inR=%.2f edge=(%.2f,%.2f,%.2f) outG=%.2f %@", inR, edR, edG, edB, outG, err ?: @"ok");
+	}
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -3811,6 +3933,7 @@ int main(int argc, char **argv)
 			{ "gpu55_vft", t_gpu55_vft }, { "gpu55_archive_residency", t_gpu55_archive_residency }, { "gpu55_atomics_tg", t_gpu55_atomics_tg },
 			{ "gpu55_heap_bindless", t_gpu55_heap_bindless }, { "gpu55_counters_stride", t_gpu55_counters_stride }, { "gpu55_g310_g311", t_gpu55_g310_g311 },
 			{ "gpu55_icb_io", t_gpu55_icb_io }, { "gpu55_mtl4", t_gpu55_mtl4 }, { "gpu55_tess", t_gpu55_tess },
+			{ "gpu52_msaa", t_gpu52_msaa },
 		};
 		setenv("HAKIOS_METAL_ALL", "1", 1);   /* the plug-in shows itself to the processes it lists alone */
 		NSString *path = @(getenv("HM3D_BUNDLE") ?: "/System/Library/Extensions/NamiMetal.bundle");

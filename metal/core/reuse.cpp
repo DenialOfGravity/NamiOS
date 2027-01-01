@@ -35,7 +35,7 @@ std::atomic<uint64_t> gEpoch{1};
 std::mutex gLock;                       // everything below, and each Buffer's Content
 uint64_t gNextId = 0, gSerial = 0, gChecks = 0;
 constexpr uint64_t kMinPixels = 40000;   // a smaller pass costs less than its key
-constexpr uint32_t kMaxBytes = 4096;
+constexpr uint32_t kMaxBytes = 8192;   // (GPU-52 Perf #12: bumped 4096 -> 8192)
 constexpr uint32_t kGammaLutSlot = 7, kGammaLutBytes = 0x20000;   // (reuseDraw)
 
 uint64_t mix(uint64_t h, uint64_t v) {
@@ -257,7 +257,7 @@ void CommandBuffer::reuseDraw(const Program& program, const RenderPass& pass, co
         index = int32_t(p.indices.size());
         p.indices.push_back(ReuseIndex{d.indexBuffer, d.indexOffset, d.indexType == 0 ? 2u : 4u, d.vertexCount, d.baseVertex});
     }
-    if (d.vertexCount > 96 || d.instanceCount > 8) p.refused = "many vertices";
+    if (d.vertexCount > 256 || d.instanceCount > 16) p.refused = "many vertices";   // (GPU-52 Perf #12: bumped 96/8 -> 256/16)
     // the vertex attributes the stage reads, and only their bytes: what lies between them in a vertex is stale
     constexpr uint32_t kGeneric0 = 15;   // (render_encode.cpp: kVertAttribGeneric0)
     for (uint32_t i = 0; i < program.vs.numInputs; i++) {

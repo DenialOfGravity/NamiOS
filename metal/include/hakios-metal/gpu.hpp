@@ -255,6 +255,8 @@ public:
     uint32_t chipId();
     // (redfin) the UBWC configuration, read once when the Gpu is made
     const UbwcConfig& ubwc() const { return ubwc_; }
+    // (GPU-52) UCHE GMEM window base reported by kParamGmemBase (0x100000 on Pixel 5, 0 on FakeGpu)
+    uint64_t gmemBase() const { return gmemBase_; }
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();
 
@@ -409,6 +411,7 @@ private:
     std::unique_ptr<Transport> t_;
     uint64_t id_ = [] { static std::atomic<uint64_t> next{1}; return next.fetch_add(1, std::memory_order_relaxed); }();
     bool lowMem_ = false;
+    uint64_t gmemBase_ = 0;
     UbwcConfig ubwc_;
     // (ws-hm-pool) the reuse cache: newest first; by size for the lookup
     struct Cached {

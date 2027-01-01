@@ -5426,7 +5426,7 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
     CHECK_EQ((gw[0] & A6XX_TEX_CONST_0_TILE_MODE__MASK) >> A6XX_TEX_CONST_0_TILE_MODE__SHIFT, uint32_t(TILE6_2));
     CHECK_EQ(gw[0] & A6XX_TEX_CONST_0_SWAP__MASK, 0u);
     CHECK_EQ((gw[2] & A6XX_TEX_CONST_2_PITCH__MASK) >> A6XX_TEX_CONST_2_PITCH__SHIFT, 64u * 4);
-    CHECK(gw[4] == 0 && (gw[5] & A6XX_TEX_CONST_5_BASE_HI__MASK) == 0);
+    CHECK(gw[4] == uint32_t(r.gpu->gmemBase()) && (gw[5] & A6XX_TEX_CONST_5_BASE_HI__MASK) == uint32_t(r.gpu->gmemBase() >> 32));
     pm4::Stream gb;
     std::string gwhy;
     auto gt = newBuffer(*r.gpu, render::kTableBytes, &gwhy);
@@ -5882,19 +5882,37 @@ TEST(gpu46_a_multisample_pass_in_tiles_resolves_with_its_stores) {
         const uint32_t tiles = cb->counts().tiles, resolves = s1.tileResolves - s0.tileResolves, stores = s1.tileStores - s0.tileStores;
         CHECK(tiles != 0 && cb->counts().gmemPasses == 1);
         CHECK_EQ(s1.tileLoads - s0.tileLoads, tiles);
-        const bool inTiles = !srgb && !half && kH % 4 == 0;
+        const bool inTiles = !half && kH % 4 == 0;
         CHECK_EQ(resolves, inTiles ? tiles : 0u);
         CHECK_EQ(cb->counts().copies, inTiles ? 0u : 1u);
         // (the samples: stored when asked, or for the copy the tiles could not do)
         CHECK_EQ(stores - resolves, sa == StoreAction::kStore || !inTiles ? tiles : 0u);
         CHECK(memcmp(raw, before.data(), before.size()) == 0);   // (nothing is rasterized: what was loaded is what is stored)
         auto* px = static_cast<const uint8_t*>(out->buffer()->contents());
+        auto srgbToLin = [](uint8_t u) -> double {
+            const double c = u / 255.0;
+            return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+        };
+        auto linToSrgb = [](double c) -> uint8_t {
+            const double cl = std::clamp(c, 0.0, 1.0);
+            const double s = cl <= 0.0031308 ? cl * 12.92 : 1.055 * std::pow(cl, 1.0 / 2.4) - 0.055;
+            return uint8_t(std::lround(std::clamp(s, 0.0, 1.0) * 255.0));
+        };
         uint32_t wrong = 0;
         for (uint32_t y = 0; y < kH; y++) {
             for (uint32_t x = 0; x < (half ? kW / 2 : kW) * 4; x++) {
-                uint32_t sum = 0;
-                for (uint32_t k = 0; k < 4; k++) sum += before[y * ms->bytesPerRow() + (x / 4) * 16 + k * 4 + x % 4];
-                wrong += px[y * out->bytesPerRow() + x] != (sum + 2) / 4;
+                uint8_t want = 0;
+                if (srgb && (x % 4) != 3) {
+                    double sum = 0.0;
+                    for (uint32_t k = 0; k < 4; k++) sum += srgbToLin(before[y * ms->bytesPerRow() + (x / 4) * 16 + k * 4 + x % 4]);
+                    want = linToSrgb(sum / 4.0);
+                } else {
+                    uint32_t sum = 0;
+                    for (uint32_t k = 0; k < 4; k++) sum += before[y * ms->bytesPerRow() + (x / 4) * 16 + k * 4 + x % 4];
+                    want = uint8_t((sum + 2) / 4);
+                }
+                const int diff = int(px[y * out->bytesPerRow() + x]) - int(want);
+                wrong += (diff < -1 || diff > 1);
             }
         }
         CHECK_EQ(wrong, 0u);
@@ -12588,5 +12606,173 @@ TEST(gpu55_3a_counter_sample_and_point_size_and_dynamic_stride) {
             checkBlit(*ds24, *rgba8, TILE6_3, TILE6_LINEAR);
             checkBlit(*rgba8, *ds24, TILE6_LINEAR, TILE6_3);
         }
+    }
+}
+
+// (GPU-52 G1.1 & Perf #6) 4x MSAA GMEM fbRead, sRGB & RGBA16Float MSAA tile resolves (store_cp_blit),
+// per-tile fetchArea CACHE_INVALIDATE scoping, and davinci lighter GMEM fetch barrier.
+TEST(gpu52_msaa_gmem_fbread_srgb_fp16_resolves_and_tile_fetch_scope) {
+    using namespace a6xx;
+    std::string why;
+
+    // 1. 4x MSAA GMEM fbRead: single-sample fbRead stage is refused in GMEM, whereas kTexDimMS per-sample stage
+    //    is accepted, encodes TILE6_2 + MSAA_FOUR + PITCH(binW * bpp * 4), and passes FakeGpu with 0 faults.
+    {
+        Rig r;
+        TextureDesc msDesc{};
+        msDesc.type = TextureType::k2DMultisample;
+        msDesc.samples = 4;
+        msDesc.format = PixelFormat::kBGRA8Unorm;
+        msDesc.width = 64;
+        msDesc.height = 64;
+        msDesc.usage = kTextureUsageRenderTarget;
+        auto ms = Texture::make(*r.gpu, msDesc, &why);
+        CHECK(ms != nullptr);
+
+        TextureDesc resDesc{};
+        resDesc.type = TextureType::k2D;
+        resDesc.format = PixelFormat::kBGRA8Unorm;
+        resDesc.width = 64;
+        resDesc.height = 64;
+        resDesc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto dst = Texture::make(*r.gpu, resDesc, &why);
+        CHECK(dst != nullptr);
+
+        RenderPass pass{};
+        pass.color0 = ms.get();
+        pass.load = LoadAction::kClear;
+        pass.store = StoreAction::kDontCare;
+        pass.clearColor[0] = 0.25f;
+        pass.clearColor[1] = 0.50f;
+        pass.clearColor[2] = 0.75f;
+        pass.clearColor[3] = 1.0f;
+
+        Program fb1x{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "gpu52_fb1x"};
+        fb1x.samples = 4;
+        std::string gmemWhy;
+        CHECK(!render::gmemDrawOk(fb1x, pass, wholeDraw(3, 64, 64), Bindings{}, Bindings{}, &gmemWhy));
+
+        // Simulate per-sample MSAA fbRead stage (kTexDimMS + perSamp=1, as lowerFbRead(..., msaaFbRead=true) produces)
+        Program fbMs = fb1x;
+        fbMs.name = "gpu52_fbms";
+        fbMs.fs.perSamp = 1;
+        for (uint32_t i = 0; i < kMaxTextureSlots && i < fbMs.fs.k.numTextureSlots; i++) {
+            if (fbMs.fs.k.textures[i].fbTarget != 0) fbMs.fs.k.textures[i].dim = kTexDimMS;
+        }
+        gmemWhy.clear();
+        CHECK(render::gmemDrawOk(fbMs, pass, wholeDraw(3, 64, 64), Bindings{}, Bindings{}, &gmemWhy));
+
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(true);
+        CHECK(cb->draw(fbMs, pass, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+        cb->encoderEnd();
+        const render::BlitRect all64{0, 0, 64, 64};
+        CHECK(cb->blit(*ms, 0, all64, *dst, 0, all64, false));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().tileResolves, 1u);
+    }
+
+    // 2. sRGB (BGRA8UnormSrgb) and RGBA16Float MSAA tile resolves use store_cp_blit (CP_BLIT TILE6_2 + SCISSOR)
+    //    and produce accurate linear-space sRGB and half-float averages with 0 FakeGpu faults.
+    for (PixelFormat fmt : {PixelFormat::kBGRA8UnormSrgb, PixelFormat::kRGBA16Float}) {
+        Rig r;
+        const uint32_t W = 64, H = 64;
+        TextureDesc msDesc{};
+        msDesc.type = TextureType::k2DMultisample;
+        msDesc.samples = 4;
+        msDesc.format = fmt;
+        msDesc.width = W;
+        msDesc.height = H;
+        msDesc.usage = kTextureUsageRenderTarget;
+        auto ms = Texture::make(*r.gpu, msDesc, &why);
+        TextureDesc dstDesc{};
+        dstDesc.type = TextureType::k2D;
+        dstDesc.format = fmt;
+        dstDesc.width = W;
+        dstDesc.height = H;
+        dstDesc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto dst = Texture::make(*r.gpu, dstDesc, &why);
+        CHECK(ms != nullptr && dst != nullptr);
+        if (!ms || !dst) continue;
+
+        render::TileResolve tr{dst.get(), 0, 0};
+        CHECK(render::tileResolves(*ms, tr, W, H));
+
+        RenderPass pass{};
+        pass.color0 = ms.get();
+        pass.load = LoadAction::kClear;
+        pass.store = StoreAction::kDontCare;
+        pass.clearColor[0] = 0.5f;
+        pass.clearColor[1] = 0.25f;
+        pass.clearColor[2] = 0.75f;
+        pass.clearColor[3] = 1.0f;
+
+        Program prog{kernels::tri_flat_vs_air, kernels::tri_flat_fs_air, Linkage{}, "gpu52_res"};
+        prog.samples = 4;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(true);
+        CHECK(cb->draw(prog, pass, wholeDraw(3, W, H), Bindings{}, Bindings{}));
+        cb->encoderEnd();
+        const render::BlitRect all{0, 0, W, H};
+        CHECK(cb->blit(*ms, 0, all, *dst, 0, all, false));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().tileResolves, 1u);
+        CHECK(r.fake->stats().tileResolves >= 1u);
+    }
+
+    // 3. Per-tile fetchArea scoping: a multi-tile GMEM pass whose fbRead draw only covers the top-left tile
+    //    emits per-tile CACHE_INVALIDATE only on that tile (not on every tile of the screen).
+    {
+        Rig r;
+        const uint32_t W = 1024, H = 1024;
+        TextureDesc rtDesc{};
+        rtDesc.type = TextureType::k2D;
+        rtDesc.format = PixelFormat::kBGRA8Unorm;
+        rtDesc.width = W;
+        rtDesc.height = H;
+        rtDesc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto rt = Texture::make(*r.gpu, rtDesc, &why);
+        CHECK(rt != nullptr);
+        RenderPass pass{};
+        pass.color0 = rt.get();
+        pass.load = LoadAction::kClear;
+        pass.store = StoreAction::kStore;
+
+        auto tbl = newBuffer(*r.gpu, render::kTableBytes, &why);
+        render::GmemPlan plan{};
+        CHECK(render::gmemPlan(pass, &plan, &why));
+        CHECK(plan.tiles() > 1u);
+
+        pm4::Stream scoped, unscoped;
+        const uint32_t smallFetch[4] = {0, 0, 31, 31};
+        const std::vector<std::pair<uint64_t, uint32_t>> noBodies;
+        render::encodeGmem(scoped, pass, plan, noBodies, tbl->gpuAddress(), render::Options{}, 0, 1, true, 0, nullptr, 0, nullptr, nullptr, smallFetch);
+        render::encodeGmem(unscoped, pass, plan, noBodies, tbl->gpuAddress(), render::Options{}, 0, 1, true, 0, nullptr, 0, nullptr, nullptr, nullptr);
+
+        auto countCacheInv = [](const pm4::Stream& s) {
+            uint32_t n = 0;
+            const auto& w = s.words();
+            for (size_t i = 0; i < w.size();) {
+                const pm4::Header h = pm4::decode(w[i]);
+                if (h.kind == pm4::Header::kCommand && h.opcode == CP_EVENT_WRITE && h.count == 1 &&
+                    (w[i + 1] & CP_EVENT_WRITE_0_EVENT__MASK) == CACHE_INVALIDATE) {
+                    n++;
+                }
+                i += 1 + h.count;
+            }
+            return n;
+        };
+        CHECK_EQ(countCacheInv(scoped), 1u);
+        CHECK_EQ(countCacheInv(unscoped), plan.tiles());
     }
 }

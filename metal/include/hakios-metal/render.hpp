@@ -748,6 +748,8 @@ struct GmemPlan {
     uint32_t tiles() const { return cols * rows; }
     // (GPU-46) the pass's samples a pixel: BPP, DEPTH_BPP and STENCIL_BPP count all of a pixel's
     uint32_t samples = 1;
+    // (GPU-52) UCHE GMEM window base (0x100000 on Pixel 5, 0 on FakeGpu) for TILE6_2 TEX_CONST / SP_PS_2D_SRC
+    uint64_t gmemBase = 0;
     // (redfin memless) attachments the bins leave out (gmemPlan's SKIP): memoryless ones no draw of the pass is to touch.
     // No room, never loaded, stored or cleared in the tiles; a draw that writes or fetches one is not drawn in them.
     uint32_t skip = 0;
@@ -817,7 +819,8 @@ struct StateBlockUploader {
 };
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0,
-                const uint32_t (*clearWords)[4] = nullptr, uint64_t vsc = 0, const LrzState* lrz = nullptr, const TileResolve* resolves = nullptr);
+                const uint32_t (*clearWords)[4] = nullptr, uint64_t vsc = 0, const LrzState* lrz = nullptr, const TileResolve* resolves = nullptr,
+                const uint32_t* fetchArea = nullptr);
 // the visibility streams' memory a binned GMEM pass needs: each pipe's draw stream and its size word, each pipe's
 // primitive stream
 constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;

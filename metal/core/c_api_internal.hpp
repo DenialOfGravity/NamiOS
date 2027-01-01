@@ -246,15 +246,22 @@ struct ProgramRotCache {
         VertexDescriptor vd{};
         std::shared_ptr<CompiledProgram> prog;
     };
+    struct MsaaFbVariant {
+        uint8_t rot = 0;
+        YcbcrLowering yc{};
+        std::shared_ptr<CompiledProgram> prog;
+    };
     std::mutex lock;
     std::shared_ptr<CompiledProgram> rotated[3];
     std::vector<YcVariant> ycVariants;
     std::vector<PullVariant> pullVariants;
+    std::vector<MsaaFbVariant> msaaFbVariants;
     void invalidate() {
         std::lock_guard<std::mutex> g(lock);
         for (auto& r : rotated) r.reset();
         ycVariants.clear();
         pullVariants.clear();
+        msaaFbVariants.clear();
     }
 };
 struct hakios_metal_program {

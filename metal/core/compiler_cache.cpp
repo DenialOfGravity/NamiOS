@@ -572,7 +572,7 @@ const char* cacheKeyText() {
 
 // The 128-bit hash the cache names files by (unconditional key helper used by both disk cache and BinaryArchive)
 
-std::string stageCacheKey(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
+std::string stageCacheKey(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr, bool msaaFbRead) {
     Hash128 h;
     // (redfin hm-cache) and the chip: the host's hm-seed compiles for the phone's (--chip), the tests for two
     const uint32_t layout[5] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase, a6xx::chip().chipId, stageCodegenFlags()};
@@ -626,14 +626,18 @@ std::string stageCacheKey(const void* bitcode, size_t size, const FunctionConsta
         static const char kFbSinkTag[] = "fbsink1";
         h.mix(kFbSinkTag, sizeof(kFbSinkTag));
     }
+    if (msaaFbRead) {
+        static const char kMsaaFbTag[] = "msfb1";
+        h.mix(kMsaaFbTag, sizeof(kMsaaFbTag));
+    }
     return "/" + h.hex() + ".stage";
 }
 
-std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
+std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr, bool msaaFbRead) {
     const char* dir = getenv("HAKIOS_METAL_CACHE");
     const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
     if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0)) return {};
-    return stageCacheKey(bitcode, size, constants, iboBase, known, rotation, ycbcr);
+    return stageCacheKey(bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
 }
 
 // (GPU-56) Sharded writable cache: <dir>/<ab>/<hash>.stage so APFS directories stay <= ~60 entries instead of 15,000+.
@@ -1297,9 +1301,9 @@ void stageManifestBackfill(const std::string& name, const void* bitcode, size_t 
 using namespace comp;
 
 // (redfin hm-cache) for bench/hm-seed: the name a stage is filed under, "" without a cache configured
-std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr) {
+std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr, bool msaaFbRead) {
     cacheWritesDrain();   // (redfin hm-int5) HM_CACHE_WRITE_ASYNC
-    return stageCacheName(bitcode, size, constants, iboBase, known, rotation, ycbcr);
+    return stageCacheName(bitcode, size, constants, iboBase, known, rotation, ycbcr, msaaFbRead);
 }
 const char* stageCacheKeyText() { return cacheKeyText(); }
 

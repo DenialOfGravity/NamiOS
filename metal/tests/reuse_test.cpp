@@ -427,3 +427,31 @@ TEST(gpu49_b26_reuse_keeps_opaque_fbread_and_over_16_targets) {
     });
     CHECK_EQ(draws, 19u);   // all 17 + first pass on #18 (read by copy!) + second pass on #18
 }
+
+// (GPU-52 Perf #12) Relaxed HM_REUSE caps: 12-draw passes (previously >8) and 120-vertex draws (previously >96) reuse cleanly.
+TEST(gpu52_reuse_higher_draw_and_vertex_caps) {
+    ReuseRig r;
+    auto twelveDraws = [&](CommandBuffer& cb) {
+        for (int i = 0; i < 12; i++) r.blit(cb, *r.image, *r.other, true, i == 0 ? LoadAction::kClear : LoadAction::kLoad);
+    };
+    CHECK_EQ(r.run(twelveDraws), 12u);
+    CHECK_EQ(r.run(twelveDraws), 0u);
+
+    std::string why;
+    auto bigVb = newBuffer(*r.gpu, 120 * 16, &why);
+    CHECK(bigVb != nullptr);
+    memset(bigVb->contents(), 0, 120 * 16);
+    auto manyVerts = [&](CommandBuffer& cb) {
+        RenderPass p;
+        p.color0 = r.half.get();
+        p.load = LoadAction::kClear;
+        Draw d;
+        d.vertexCount = 120;
+        d.viewport = Viewport{0, 0, 256, 256, 0, 1};
+        Bindings b;
+        b.buffers = {Binding{bigVb.get(), 0}, Binding{r.mat.get(), 0}};
+        CHECK(cb.draw(r.cover, p, d, b, Bindings{}, r.o));
+    };
+    CHECK_EQ(r.run(manyVerts), 1u);
+    CHECK_EQ(r.run(manyVerts), 0u);
+}

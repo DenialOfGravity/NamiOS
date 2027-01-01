@@ -1,0 +1,37 @@
+# ExynosSoC — Samsung Exynos / Google Tensor (GS201) SoC foundation drop-in kext (SYS-78).
+#
+# Out-of-tree (`in_tree = false`), portable KPI ABI v2 kext. Zero Pixel 5 / Qualcomm
+# impact; all MMIO bases are discovered from live FDT or /chosen/nami-board.
+
+[kext]
+name = "ExynosSoC"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/exynos"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_blkdev_ops",
+  "nami_gpio_ops",
+  "nami_reboot_ops",
+  "nami_spi_ops",
+  "nami_vreg_ops",
+  "nami_wdt_ops",
+]
+platform = true
+platform_abi_version = 1
+include_dirs = ["include"]
+extra_cflags = ["-DNAMI_EXYNOS_SOC_PROVIDER=1"]
+description = "Samsung Exynos / Google Tensor G2 (GS201) SoC foundation (ACPM IPC, PMU reboot, S3C WDT, UFSHCI, USI/S3C SPI, multi-bank pinctrl GPIO & keys)"
+feature = "power, storage, SPI, GPIO, and regulators"
+sources = [
+  "src/exynos_acpm.c",
+  "src/exynos_platform.c",
+  "src/exynos_ufs.c",
+  "src/exynos_gpio.c",
+  "src/exynos_spi.c",
+]

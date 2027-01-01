@@ -59,6 +59,7 @@ def _find_nodrivers_kernel() -> tuple[Path | None, Path | None]:
         candidates.append(Path(env_k).expanduser())
     home = Path.home()
     candidates.extend([
+        home / "redfin27-build/work/xnu-nodrivers/build/xnu.obj/kernel.release.nami",
         home / "redfin27-build/work/xnu-nodrivers/build/xnu.obj/kernel.development.nami",
         home / "redfin27-build/sys72-kernel.development.nami",
     ])
@@ -110,7 +111,7 @@ class TestSys72ManifestAndGraphContracts(unittest.TestCase):
         reg = bdk.load_kext_registry(REPO_ROOT)
         declared = {n: set(kd["depends"]) for n, kd in reg.items()}
         platform = {n for n, kd in reg.items() if kd["platform"]}
-        self.assertEqual(platform, {"QcomSoC", "QcomIPC"})
+        self.assertEqual(platform, {"QcomSoC", "QcomIPC", "ExynosSoC"})
 
         allowed = nl.read_allowed_links()
         self.assertEqual(allowed, set(), f"layer-audit.allow must stay empty, got {allowed}")
@@ -131,7 +132,7 @@ class TestSys72ManifestAndGraphContracts(unittest.TestCase):
     def test_all_six_device_packs_sync_versions_and_headroom(self):
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
         self.assertEqual(sync["device_count"], 6)
-        self.assertEqual(sync["registry_count"], 33)
+        self.assertEqual(sync["registry_count"], 38)
         by_dev = {d["device"]: d for d in sync["devices"]}
 
         for dev in QCOM_DEVICES:
@@ -140,12 +141,23 @@ class TestSys72ManifestAndGraphContracts(unittest.TestCase):
             for k in ("QcomSoC", "QcomIPC", *LEAF_KEXTS):
                 self.assertIn(k, kset, f"{dev} missing {k}")
 
-        # Non-Qualcomm cheetah stays clean
-        self.assertEqual(set(by_dev["cheetah"]["kexts"]), {"NamiCoreCrypto", "NamiAMFI"})
+        # Non-Qualcomm cheetah stays clean (zero Qcom* kexts)
+        self.assertEqual(
+            set(by_dev["cheetah"]["kexts"]),
+            {
+                "NamiCoreCrypto",
+                "NamiAMFI",
+                "ExynosSoC",
+                "ExynosDisplayDECON",
+                "NamiPanelS6E3HC4",
+                "NamiPMICMax77759",
+                "NamiTouchSynapticsTCM",
+            },
+        )
 
         # Versions check passes cleanly
         vres = kv.check_kext_versions(REPO_ROOT)
-        self.assertEqual(vres["total"], 33)
+        self.assertEqual(vres["total"], 38)
 
         # core/nami_iface.c tracks nami_rpmb_ops
         iface_c = (CORE_DIR / "nami_iface.c").read_text(encoding="utf-8")

@@ -65,12 +65,13 @@ gicr_size = 0x100000
 gicr_stride = 0x20000
 
 # 12 GiB LPDDR5 high-DRAM layout verified from cloudripper-1.0 ABL (0x880000000..0xb00000000 = 10 GiB).
-# XNU takes 10 GiB - 20 MiB (0x880000000..0xafec00000); top 20 MiB holds pram (0xaff000000),
-# shim ramlog mirror/mailbox (0xaff200000 / 0xaff800000), and 4 MiB top guard (0xaffc00000..0xb00000000).
+# Capped to ~6.23 GiB (0x880000000..0xa0ec00000, matching hackios-cheetah-27.2's proven <= 6.25 GiB
+# window) so XNU's VM compressor does not starve kmem_data_shared_range / Mali GPU BO allocations.
+# Tail above high_mem_size holds pram (0xa0f000000) and shim ramlog mirror/mailbox.
 [memory]
 high_phys_base = 0x880000000
-high_mem_size = 0x27ec00000
-panic_log_pa = 0xaff000000
+high_mem_size = 0x18ec00000
+panic_log_pa = 0xa0f000000
 splash_fb_size = 0x1124000  # 1440 * 3120 * 4 = 0x1123800 (page-aligned)
 
 [display]
@@ -121,6 +122,7 @@ init_boot_partition_size = 8388608      # 0x00800000 (8 MiB init_boot_a/init_boo
 vendor_boot_partition_size = 67108864   # 0x04000000 (64 MiB vendor_boot_a/vendor_boot_b)
 header_version = "4"
 ramdisk_partition = "boot"              # keeps `ram-boot` unlocked for bring-up; see ABL v4 note above
+embed_payload = true                    # Boot v4 ABL ignores boot.img ramdisk during `fastboot boot`; embed NAMIXNU in Image
 kernel_compression = "lz4"              # ABL natively decompresses LZ4 Frame (Image.lz4) and LZ4 Legacy
 os_version = "13.0.0"
 os_patch_level = "2022-09"
@@ -182,7 +184,17 @@ usb_dwc3 = 0x11210000       # /usb@11210000/dwc3 (synopsys,dwc3, 0x10000)
 gpu = 0x28000000            # /mali@28000000 (arm,malit6xx, Mali-G710 MC10 CSF, 0x1000000)
 decon0 = 0x1c240000         # /drmdecon@0x1C240000 (samsung,exynos-decon, 0x6000)
 dsim0 = 0x1c2c0000          # /drmdsim@0x1C2C0000 (samsung,exynos-dsim, 0x300)
+dpp0_dma = 0x1c0b0000       # /drmdpp@0x1C0B0000 (DPP0 DMA base/size probe)
 splash_fb = 0xfac00000      # ABL early framebuffer (1440x3120x4 = 0x1123800)
+pmu = 0x18060000            # Exynos PMU (/pmu, reboot cmd +0x810, PS_HOLD +0x3e9c via SMC 0x82000504)
+acpm_mbox = 0x18210000      # ACPM AP<->APM mailbox (/acpm_ipc)
+acpm_sram = 0x18500000      # ACPM shared SRAM (0x48000 B, initdata at +0xA000)
+gpio_alive_d = 0x180d0000   # /pinctrl@180D0000 (gpa10 +0xe0: power bit0, vol-down bit1)
+gpio_alive = 0x180e0000     # /pinctrl@180E0000 (gpa7 +0x20: touch irq; gpa8 +0x40: vol-up bit5)
+gpio_hsi2 = 0x11840000      # /pinctrl@11840000 (gph1 +0x20: touch bus mux bit0)
+gpio_peric1 = 0x10c40000    # /pinctrl@10C40000 (gpp20 +0x00 SPI CS; gpp23 +0x60 RST; gpp25 +0xa0 FG I2C)
+cmu_peric1 = 0x10c00000     # CMU_PERIC1 clock control
+sysreg_peric1 = 0x10c21000  # SYSREG_PERIC1 USI0 protocol select
 uart_debug = 0x10a00000     # /uart@10A00000 (samsung,exynos-uart, earlycon=exynos4210,0x10A00000)
 uart_bt = 0x181b0000        # /serial@181B0000 (samsung,exynos-uart, BCM4389 BT HCI)
 wdt_cl0 = 0x10060000        # /watchdog_cl0@10060000 (google,gs201-cl0-wdt)

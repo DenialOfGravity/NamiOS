@@ -18,6 +18,8 @@ import os
 import plistlib
 import shutil
 import stat
+import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -631,12 +633,13 @@ def build_boot_image(
         if placement != "boot" and hdr_ver != "4":
             raise InstallerError(f"ramdisk_partition={placement!r} requires Android boot header v4 (got v{hdr_ver})")
 
-        # Honor [boot].kernel_compression (lz4, gzip, none/raw)
+        # Honor [boot].embed_payload (Boot v4 RAM-boot where ABL ignores boot.img's ramdisk)
+        embed_payload = bool(prof.boot_embed_payload and placement == "boot")
         comp = (prof.boot_kernel_compression or "lz4").strip().lower()
         if comp not in ("lz4", "gzip", "none", "raw"):
             raise InstallerError(f"Unsupported [boot].kernel_compression={comp!r} (expected lz4, gzip, or none)")
         kernel_img_path = shim_lz4_path
-        if comp in ("none", "raw", "gzip"):
+        if embed_payload or comp in ("none", "raw", "gzip"):
             raw_cand = shim_lz4_path.with_name("Image") if shim_lz4_path.name == "Image.lz4" else None
             raw_path: Path | None = raw_cand if (raw_cand is not None and raw_cand.is_file()) else None
             if raw_path is None:
@@ -644,7 +647,7 @@ def build_boot_image(
                     lz4_bin = shutil.which("lz4")
                     if lz4_bin is None:
                         raise InstallerError(
-                            f"Device '{prof.codename}' requires kernel_compression={comp!r}, "
+                            f"Device '{prof.codename}' requires raw shim Image (embed_payload={embed_payload}, kernel_compression={comp!r}), "
                             f"but raw shim Image is missing and 'lz4' is not installed to decompress {shim_lz4_path.name}."
                         )
                     raw_path = t / "Image"
@@ -653,15 +656,48 @@ def build_boot_image(
                         raise InstallerError(f"Failed decompressing {shim_lz4_path.name}: {dr.stderr.strip()}")
                 else:
                     raw_path = shim_lz4_path
+
+            if embed_payload:
+                emb_path = t / "Image.embedded"
+                img_bytes = raw_path.read_bytes()
+                pad = (-len(img_bytes)) & 15
+                pay_bytes = payload_bin.read_bytes()
+                total_len = len(img_bytes) + pad + len(pay_bytes)
+                if total_len > (96 << 20):
+                    raise InstallerError(
+                        f"Embedded shim+payload image is {total_len >> 20} MiB (exceeds 96 MiB Boot v4 kernel window)."
+                    )
+                buf = bytearray(img_bytes)
+                if pad:
+                    buf.extend(b"\x00" * pad)
+                buf.extend(pay_bytes)
+                struct.pack_into("<Q", buf, 16, total_len)
+                emb_path.write_bytes(buf)
+                raw_path = emb_path
+
             if comp == "gzip":
                 gz_path = t / "Image.gz"
                 with raw_path.open("rb") as fin, gzip.open(gz_path, "wb", compresslevel=9) as fout:
                     shutil.copyfileobj(fin, fout)
                 kernel_img_path = gz_path
+            elif comp == "lz4":
+                lz4_bin = shutil.which("lz4")
+                if lz4_bin is None:
+                    raise InstallerError(
+                        f"Device '{prof.codename}' requires lz4 compression for embedded payload, but 'lz4' is not installed."
+                    )
+                lz4_out = t / "Image.embedded.lz4"
+                cr = subprocess.run([lz4_bin, "-q", "-9", "-B7", "-f", str(raw_path), str(lz4_out)], capture_output=True, text=True)
+                if cr.returncode != 0 or not lz4_out.is_file():
+                    raise InstallerError(f"Failed compressing embedded shim Image with lz4: {cr.stderr.strip()}")
+                kernel_img_path = lz4_out
             else:
                 kernel_img_path = raw_path
 
-        log(f"  assembling Android v{hdr_ver} boot image (ramdisk={placement}, kernel={comp}, mkbootimg.py)...")
+        log(
+            f"  assembling Android v{hdr_ver} boot image "
+            f"(ramdisk={'embedded' if embed_payload else placement}, kernel={comp}, mkbootimg.py)..."
+        )
         mkb_cmd = [
             "--header_version",
             hdr_ver,
@@ -676,7 +712,7 @@ def build_boot_image(
             "--output",
             str(tmp_img),
         ]
-        if placement == "boot":
+        if placement == "boot" and not embed_payload:
             mkb_cmd += ["--ramdisk", str(payload_bin)]
         hdr_num = int(hdr_ver) if hdr_ver.isdigit() else 3
         if hdr_num < 3:

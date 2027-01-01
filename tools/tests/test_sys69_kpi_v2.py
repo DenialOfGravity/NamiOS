@@ -370,7 +370,7 @@ class TestSys69KpiV2AndPanicAttr(unittest.TestCase):
         self.assertEqual(nkl.META_SIZE, 96)
         reg = bdk.load_kext_registry(REPO)
         periph = {n: kd for n, kd in reg.items() if kd["category"].startswith("periph/")}
-        self.assertEqual(len(periph), 8, sorted(periph))
+        self.assertEqual(len(periph), 11, sorted(periph))
         for name, kd in sorted(periph.items()):
             self.assertEqual(kd["class"], "portable", f"{name} must be portable")
             self.assertEqual(kd["depends"], [], f"{name} must have depends=[]")

@@ -1,0 +1,23 @@
+# NamiPMICMax77759 — Maxim MAX77759 fuel gauge & charger drop-in kext
+# (Google Pixel 6/7 family; SYS-78).
+
+[kext]
+name = "NamiPMICMax77759"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "periph/pmic"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_charger_ops",
+  "nami_fuelgauge_ops",
+]
+description = "Maxim MAX77759 ModelGauge m5 fuel gauge and charger driver"
+feature = "battery percentage and charging status"
+sources = [
+  "src/nami_max77759.c",
+]

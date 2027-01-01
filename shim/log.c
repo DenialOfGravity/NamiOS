@@ -7,10 +7,32 @@
 char log_buf[LOG_SIZE] __attribute__((aligned(4096)));
 uint32_t log_len;
 static uintptr_t pl011_base;
+static uintptr_t exynos_uart_base;
 
 void log_set_pl011(uintptr_t base)
 {
 	pl011_base = base;
+}
+
+void log_set_exynos_uart(uintptr_t base)
+{
+	exynos_uart_base = base;
+}
+
+static void exynos_uart_putc(char c)
+{
+	if (!exynos_uart_base)
+		return;
+	if (c == '\n') {
+		for (int i = 0; i < 4096; i++)
+			if (*(volatile uint32_t *)(exynos_uart_base + 0x10) & (1u << 1))
+				break;
+		*(volatile uint32_t *)(exynos_uart_base + 0x20) = '\r';
+	}
+	for (int i = 0; i < 4096; i++)
+		if (*(volatile uint32_t *)(exynos_uart_base + 0x10) & (1u << 1))
+			break;
+	*(volatile uint32_t *)(exynos_uart_base + 0x20) = (uint8_t)c;
 }
 
 static void pl011_putc(char c)
@@ -38,8 +60,10 @@ static void put(struct sink *s, char c)
 	if (s->len + 1 < s->size)
 		s->buf[s->len] = c;
 	s->len++;
-	if (s->serial)
+	if (s->serial) {
 		pl011_putc(c);
+		exynos_uart_putc(c);
+	}
 }
 
 static void put_num(struct sink *s, uint64_t v, unsigned base, int width, int zero, int neg)

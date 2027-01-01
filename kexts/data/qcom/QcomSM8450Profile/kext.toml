@@ -1,0 +1,24 @@
+# QcomSM8450Profile — Standalone pure-data hardware profile kext for Qualcomm SM8450 (SYS-77 Stage 3A).
+#
+# Experimental / unverified on silicon. Registers SM8450 DPU 8.1 (display.mdss),
+# Adreno 730 (gpu.a7xx), and PMK8350+PM8350+PM8350C+PM8350B+PM8450 (pmic.qcom,
+# SPMI PMIC Arbiter v7) data profiles into core/nami_profile with zero QcomSoC
+# dependency.
+
+[kext]
+name = "QcomSM8450Profile"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "data/qcom"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = ["nami_profile_desc"]
+description = "Qualcomm SM8450 (waipio) DPU 8.1, Adreno 730 & PMK8350/PM8350/PM8450 (SPMI v7) data profile"
+feature = "settings for this chip's display, graphics and charging"
+sources = [
+  "src/nami_qcom_sm8450_profile.c",
+]

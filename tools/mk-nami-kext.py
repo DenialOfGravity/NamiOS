@@ -757,6 +757,11 @@ def compile_kext(
                 alpha_pll_h = qcom_src / "nami_qcom_alpha_pll.h"
                 if alpha_pll_h.is_file():
                     shutil.copyfile(alpha_pll_h, portable_pexpert_dir / alpha_pll_h.name)
+                # Also expose versioned public QcomSoC platform interface headers (same set as --export-sdk).
+                for name in ("nami_qcom_soc.h", "nami_qcom_scm.h", "nami_spmi.h", "nami_tlmm.h", "nami_geni.h"):
+                    src_h = qcom_src / name
+                    if src_h.is_file():
+                        shutil.copyfile(src_h, portable_pexpert_dir / name)
 
         inc_flags = include_flags_for_tree(
             REPO_ROOT,

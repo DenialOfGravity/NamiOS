@@ -57,8 +57,28 @@ struct nami_i2c_ops {
 	int       (*require_tx_filter)(uint64_t ctrl_pa, uint16_t addr, nami_i2c_tx_filter_t fn); /* optional */
 };
 
+#define NAMI_I2C_PROVIDER_OPS_ABI_VERSION 1u
+
+struct nami_i2c_provider_ops {
+	NAMI_ABI_HEADER;
+	const char *name;
+	void     *(*open)(void *ctx, uint64_t ctrl_pa, uint32_t khz, uint32_t flags);
+	void      (*close)(void *ctx, void *bus); /* optional */
+	int       (*xfer)(void *ctx, void *bus, uint16_t addr,
+	              const struct nami_i2c_msg *msgs, unsigned nmsgs);
+	bool      (*ready)(void *ctx, void *bus); /* optional; default true while open */
+	int       (*set_khz)(void *ctx, void *bus, uint32_t khz); /* optional */
+	uint32_t  (*get_khz)(void *ctx, void *bus); /* optional */
+	uint32_t  (*last_status)(void *ctx, void *bus); /* optional diagnostic IRQ/status */
+	int       (*require_tx_filter)(void *ctx, uint64_t ctrl_pa, uint16_t addr,
+	              nami_i2c_tx_filter_t fn); /* optional */
+};
+
 int             nami_i2c_register(const struct nami_i2c_ops *ops);
+int             nami_i2c_register_provider(const struct nami_i2c_provider_ops *ops,
+                    void *ctx, uint32_t fdt_phandle);
 nami_i2c_bus_t *nami_i2c_open_by_fdt_pa(uint64_t ctrl_pa, uint32_t khz, uint32_t flags);
+nami_i2c_bus_t *nami_i2c_open_by_phandle(uint32_t fdt_phandle, uint32_t khz, uint32_t flags);
 void            nami_i2c_close(nami_i2c_bus_t *bus);
 int             nami_i2c_xfer(nami_i2c_bus_t *bus, uint16_t addr,
                     const struct nami_i2c_msg *msgs, unsigned nmsgs);
@@ -103,8 +123,23 @@ struct nami_spi_ops {
 	size_t  (*max_xfer_bytes)(void *bus); /* optional; 0 = unbounded/unknown */
 };
 
+#define NAMI_SPI_PROVIDER_OPS_ABI_VERSION 1u
+
+struct nami_spi_provider_ops {
+	NAMI_ABI_HEADER;
+	const char *name;
+	void   *(*open)(void *ctx, uint64_t ctrl_pa, uint32_t cs, uint32_t hz, uint32_t mode_flags);
+	void    (*close)(void *ctx, void *bus); /* optional */
+	int     (*xfer)(void *ctx, void *bus, const void *tx, void *rx, size_t len, uint32_t flags);
+	bool    (*ready)(void *ctx, void *bus); /* optional */
+	size_t  (*max_xfer_bytes)(void *ctx, void *bus); /* optional; 0 = unbounded/unknown */
+};
+
 int             nami_spi_register(const struct nami_spi_ops *ops);
+int             nami_spi_register_provider(const struct nami_spi_provider_ops *ops,
+                    void *ctx, uint32_t fdt_phandle);
 nami_spi_bus_t *nami_spi_open_by_fdt_pa(uint64_t ctrl_pa, uint32_t cs, uint32_t hz, uint32_t mode_flags);
+nami_spi_bus_t *nami_spi_open_by_phandle(uint32_t fdt_phandle, uint32_t cs, uint32_t hz, uint32_t mode_flags);
 void            nami_spi_close(nami_spi_bus_t *bus);
 int             nami_spi_xfer(nami_spi_bus_t *bus, const void *tx, void *rx, size_t len, uint32_t flags);
 bool            nami_spi_ready(nami_spi_bus_t *bus);
@@ -169,6 +204,8 @@ struct nami_gpio_ops {
 };
 
 int               nami_gpio_register(const struct nami_gpio_ops *ops);
+int               nami_gpio_register_provider(const struct nami_gpio_ops *ops, void *ctx,
+                      uint32_t fdt_phandle);
 int               nami_gpio_register_controller(const struct nami_gpio_ops *ops, void *ctx,
                       uint64_t ctrl_pa, uint32_t fdt_phandle);
 nami_gpio_ctrl_t *nami_gpio_default(void);
@@ -243,8 +280,32 @@ struct nami_uart_ops {
 	bool      (*ready)(void *port);                                       /* optional; default true */
 };
 
+#define NAMI_UART_PROVIDER_OPS_ABI_VERSION 1u
+
+struct nami_uart_provider_ops {
+	NAMI_ABI_HEADER;
+	const char *name;
+	void     *(*open)(void *ctx, uint64_t ctrl_pa, uint32_t baud, uint32_t flags);
+	void      (*shutdown)(void *ctx, void *port); /* optional: abort pending I/O without releasing handle */
+	void      (*close)(void *ctx, void *port);    /* optional: final release */
+	int       (*read)(void *ctx, void *port, uint8_t *buf, size_t cap, size_t *out_n,
+	              uint32_t timeout_ms, uint32_t flags);
+	int       (*write)(void *ctx, void *port, const uint8_t *buf, size_t len);
+	int       (*set_baud)(void *ctx, void *port, uint32_t baud);                     /* optional */
+	uint32_t  (*get_baud)(void *ctx, void *port);                                    /* optional */
+	int       (*set_flow)(void *ctx, void *port, uint32_t flow_flags);               /* optional */
+	int       (*drain)(void *ctx, void *port, uint32_t timeout_ms);                  /* optional */
+	int       (*flush)(void *ctx, void *port, uint32_t flush_flags);                 /* optional */
+	int       (*set_param)(void *ctx, void *port, uint32_t key, uint32_t val);       /* optional */
+	int       (*get_param)(void *ctx, void *port, uint32_t key, uint32_t *val_out);  /* optional */
+	bool      (*ready)(void *ctx, void *port);                                       /* optional; default true */
+};
+
 int               nami_uart_register(const struct nami_uart_ops *ops);
+int               nami_uart_register_provider(const struct nami_uart_provider_ops *ops,
+                      void *ctx, uint32_t fdt_phandle);
 nami_uart_port_t *nami_uart_open_by_fdt_pa(uint64_t ctrl_pa, uint32_t baud, uint32_t flags);
+nami_uart_port_t *nami_uart_open_by_phandle(uint32_t fdt_phandle, uint32_t baud, uint32_t flags);
 void              nami_uart_shutdown(nami_uart_port_t *port);
 void              nami_uart_close(nami_uart_port_t *port);
 int               nami_uart_read(nami_uart_port_t *port, uint8_t *buf, size_t cap,
@@ -272,9 +333,22 @@ struct nami_vreg_ops {
 	int (*disable)(const char *resource_name); /* optional */
 };
 
+#define NAMI_VREG_PROVIDER_OPS_ABI_VERSION 1u
+
+struct nami_vreg_provider_ops {
+	NAMI_ABI_HEADER;
+	const char *name;
+	int (*enable)(void *ctx, const char *resource_name, uint32_t mv);
+	int (*disable)(void *ctx, const char *resource_name); /* optional */
+};
+
 int nami_vreg_register(const struct nami_vreg_ops *ops);
+int nami_vreg_register_provider(const struct nami_vreg_provider_ops *ops, void *ctx,
+        uint32_t fdt_phandle);
 int nami_vreg_enable(const char *resource_name, uint32_t mv);
 int nami_vreg_disable(const char *resource_name);
+int nami_vreg_enable_by_phandle(uint32_t fdt_phandle, const char *resource_name, uint32_t mv);
+int nami_vreg_disable_by_phandle(uint32_t fdt_phandle, const char *resource_name);
 
 #ifndef KERNEL
 void nami_bus_reset_for_test(void);

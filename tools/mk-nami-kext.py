@@ -26,6 +26,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
 VALID_KEXT_CLASSES = ("portable", "build-bound")
+VALID_BUILD_ID_KINDS = ("auto", "abi-hash", "uuid")
 
 
 def _load_module(name: str, path: Path):
@@ -45,6 +46,13 @@ def _load_linker():
 
 def _load_kext_version():
     return _load_module("kext_version", TOOLS_DIR / "kext_version.py")
+
+
+def _load_abi_hash():
+    p = TOOLS_DIR / "nami_abi_hash.py"
+    if not p.is_file():
+        return None
+    return _load_module("nami_abi_hash", p)
 
 
 def find_toolchain() -> tuple[Path, Path]:
@@ -308,7 +316,7 @@ def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: P
     # Host kext tools, so that kexts can be built, checked, and versioned with the SDK alone
     tools_dst = dest_dir / "tools"
     tools_dst.mkdir()
-    for tname in ("mk-nami-kext.py", "nami-kext-link.py", "nami_links.py", "kext_version.py"):
+    for tname in ("mk-nami-kext.py", "nami-kext-link.py", "nami_links.py", "kext_version.py", "nami_abi_hash.py"):
         shutil.copy2(repo_root / "tools" / tname, tools_dst / tname)
 
     shutil.copyfile(sdk_files / "README.md", dest_dir / "README.md")
@@ -469,6 +477,9 @@ def compile_kext(
     xnu_build_dir: Path | None = None,
     kernel_path: Path | None = None,
     kernel_uuid: str | None = None,
+    kernel_abi_table: dict[int, bytes] | None = None,
+    build_id_kind: str = "auto",
+    abi_xnu_headers_only: bool = True,
     exports_dir: Path | None = None,
     dep_kexts: list[Path] | None = None,
     bundle_meta: tuple[str, str] | None = None,
@@ -484,6 +495,7 @@ def compile_kext(
     verbose: bool = False,
 ) -> dict:
     nkl = _load_linker()
+    nah = _load_abi_hash()
     clang, ld = find_toolchain()
     if sdk_dir is None:
         sdk_dir = default_xnu_sdk()
@@ -494,6 +506,8 @@ def compile_kext(
         kext_class = "build-bound" if in_tree else "portable"
     if kext_class not in VALID_KEXT_CLASSES:
         raise ValueError(f"invalid kext class {kext_class!r} (expected one of {', '.join(VALID_KEXT_CLASSES)})")
+    if build_id_kind not in VALID_BUILD_ID_KINDS:
+        raise ValueError(f"invalid build_id_kind {build_id_kind!r} (expected one of {', '.join(VALID_BUILD_ID_KINDS)})")
     use_private = kext_class == "build-bound"
     use_in_tree_hdrs = use_private and in_tree
 
@@ -502,20 +516,39 @@ def compile_kext(
 
     resolved_uuid_str: str | None = None
     resolved_uuid_bytes: bytes | None = None
+    eff_abi_table: dict[int, bytes] | None = None
+    want_abi_hash = False
     if use_private:
+        cand_k = kernel_path
+        if (cand_k is None or not cand_k.is_file()) and xnu_build_dir is not None:
+            ck = xnu_build_dir / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
+            if ck.is_file():
+                cand_k = ck
+
         raw_u = kernel_uuid
-        if raw_u is None and kernel_path is not None and kernel_path.is_file():
-            raw_u = nkl.extract_kernel_uuid(kernel_path)
-        if raw_u is None and xnu_build_dir is not None:
-            cand_k = xnu_build_dir / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
-            if cand_k.is_file():
-                raw_u = nkl.extract_kernel_uuid(cand_k)
-        if raw_u is None:
+        if raw_u is None and cand_k is not None and cand_k.is_file():
+            raw_u = nkl.extract_kernel_uuid(cand_k)
+        if raw_u is not None:
+            resolved_uuid_str, resolved_uuid_bytes = _parse_uuid_bytes(raw_u)
+
+        if build_id_kind != "uuid" and nah is not None:
+            if kernel_abi_table is not None:
+                eff_abi_table = kernel_abi_table
+            elif cand_k is not None and cand_k.is_file():
+                eff_abi_table = nah.read_kernel_abi_table(cand_k)
+            if eff_abi_table and nah.find_dwarfdump():
+                want_abi_hash = True
+
+        if build_id_kind == "abi-hash" and not want_abi_hash:
             raise ValueError(
-                "build-bound kext requires --kernel or --kernel-uuid to stamp the kernel LC_UUID "
+                "build-bound kext requested --build-id-kind abi-hash, but either llvm-dwarfdump is missing "
+                "or the target kernel has no embedded __DATA_CONST,__nami_kabi ABI layout table"
+            )
+        if not want_abi_hash and resolved_uuid_bytes is None:
+            raise ValueError(
+                "build-bound kext requires --kernel or --kernel-uuid to stamp the kernel build ID "
                 "(or declare class = \"portable\" if it uses only public XNU + core/ KPIs)"
             )
-        resolved_uuid_str, resolved_uuid_bytes = _parse_uuid_bytes(raw_u)
 
     base_flags = [
         # Portable (!use_in_tree_hdrs) kexts target arm64-apple-ios26.0 so xnu-sdk's
@@ -629,42 +662,14 @@ def compile_kext(
         for inc in include_dirs or []:
             inc_flags += ["-I", str(inc)]
 
-        compile_sources = list(sources)
-        if bundle_meta is not None:
-            bname, bver = bundle_meta
-            kv = _load_kext_version()
-            kv.parse_semver(bver, context=f"bundle_meta '{bname}'")
-            flag_parts = [
-                "NAMI_KEXT_F_BUILD_BOUND" if use_private else "NAMI_KEXT_F_PORTABLE",
-            ]
-            if platform:
-                flag_parts.append("NAMI_KEXT_F_PLATFORM")
-            meta_lines = [
-                '#include "nami_kext.h"',
-                f'NAMI_KEXT_META_FLAGS("{bname}", "{bver}", {" | ".join(flag_parts)});',
-            ]
-            if use_private and resolved_uuid_bytes is not None:
-                hex_bytes = ", ".join(f"0x{b:02x}u" for b in resolved_uuid_bytes)
-                meta_lines.append(f"NAMI_KEXT_BUILD_ID_UUID({hex_bytes});")
-            meta_src = tmp / "__nami_bundle_meta.c"
-            meta_src.write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
-            compile_sources.insert(0, meta_src)
-        elif use_private and resolved_uuid_bytes is not None:
-            hex_bytes = ", ".join(f"0x{b:02x}u" for b in resolved_uuid_bytes)
-            bid_src = tmp / "__nami_bundle_build_id.c"
-            bid_src.write_text(
-                '#include "nami_kext.h"\n'
-                f"NAMI_KEXT_BUILD_ID_UUID({hex_bytes});\n",
-                encoding="utf-8",
-            )
-            compile_sources.insert(0, bid_src)
-
-        def _compile_one(item: tuple[int, Path]) -> Path:
-            idx, src = item
+        def _compile_one(item: tuple[int, Path, bool]) -> Path:
+            idx, src, emit_dwarf = item
             if not src.is_file():
                 raise FileNotFoundError(f"source file not found: {src}")
             obj = tmp / f"obj_{idx:03d}_{src.stem}.o"
             cmd = [str(clang)] + list(base_flags)
+            if emit_dwarf:
+                cmd += ["-g"]
             is_cpp = src.suffix in (".cpp", ".cc", ".cxx", ".mm")
             if use_in_tree_hdrs:
                 if is_cpp:
@@ -694,12 +699,75 @@ def compile_kext(
                 raise RuntimeError(f"clang failed for {src}:\n{r.stderr or r.stdout}")
             return obj
 
-        workers = jobs if jobs > 0 else min(max(os.cpu_count() or 4, 1), max(len(compile_sources), 1))
-        if workers > 1 and len(compile_sources) > 1:
+        driver_items = [(idx + 1, src, want_abi_hash) for idx, src in enumerate(sources)]
+        workers = jobs if jobs > 0 else min(max(os.cpu_count() or 4, 1), max(len(driver_items), 1))
+        if workers > 1 and len(driver_items) > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                objs = list(ex.map(_compile_one, enumerate(compile_sources)))
+                driver_objs = list(ex.map(_compile_one, driver_items))
         else:
-            objs = [_compile_one(item) for item in enumerate(compile_sources)]
+            driver_objs = [_compile_one(item) for item in driver_items]
+
+        # SYS-74: compute kind=2 ABI_HASH from compiled driver DWARF when available,
+        # falling back safely to kind=1 LC_UUID if any referenced XNU type is uncovered.
+        abi_hash_bytes: bytes | None = None
+        abi_dep_tids: list[int] = []
+        build_id_fallback_reason: str | None = None
+        if want_abi_hash and nah is not None and eff_abi_table is not None:
+            abi_res = nah.compute_kext_abi_hash(
+                driver_objs,
+                eff_abi_table,
+                headers_only=True,
+                xnu_headers_only=abi_xnu_headers_only,
+                require_full_coverage=True,
+                jobs=jobs,
+            )
+            if abi_res["ok"]:
+                abi_hash_bytes = abi_res["abi_hash"]
+                abi_dep_tids = list(abi_res["type_ids"])
+            else:
+                build_id_fallback_reason = abi_res["reason"]
+                if build_id_kind == "abi-hash":
+                    raise ValueError(
+                        f"cannot emit NAMI_BUILD_ID_KIND_ABI_HASH (kind=2) for {output.name}: "
+                        f"{build_id_fallback_reason}"
+                    )
+                if resolved_uuid_bytes is None:
+                    raise ValueError(
+                        f"cannot emit kind=2 ABI_HASH ({build_id_fallback_reason}) and no kernel UUID "
+                        f"was provided for kind=1 fallback"
+                    )
+
+        meta_lines: list[str] = []
+        if bundle_meta is not None:
+            bname, bver = bundle_meta
+            kv = _load_kext_version()
+            kv.parse_semver(bver, context=f"bundle_meta '{bname}'")
+            flag_parts = [
+                "NAMI_KEXT_F_BUILD_BOUND" if use_private else "NAMI_KEXT_F_PORTABLE",
+            ]
+            if platform:
+                flag_parts.append("NAMI_KEXT_F_PLATFORM")
+            meta_lines.append('#include "nami_kext.h"')
+            meta_lines.append(f'NAMI_KEXT_META_FLAGS("{bname}", "{bver}", {" | ".join(flag_parts)});')
+
+        if use_private:
+            if not meta_lines:
+                meta_lines.append('#include "nami_kext.h"')
+            if abi_hash_bytes is not None and abi_dep_tids:
+                hex_bytes = ", ".join(f"0x{b:02x}u" for b in abi_hash_bytes)
+                tid_lits = ", ".join(f"0x{tid:016x}ULL" for tid in abi_dep_tids)
+                meta_lines.append(f"NAMI_KEXT_BUILD_ID_ABI_HASH({hex_bytes});")
+                meta_lines.append(f"NAMI_KEXT_ABI_DEPS({len(abi_dep_tids)}u, {tid_lits});")
+            elif resolved_uuid_bytes is not None:
+                hex_bytes = ", ".join(f"0x{b:02x}u" for b in resolved_uuid_bytes)
+                meta_lines.append(f"NAMI_KEXT_BUILD_ID_UUID({hex_bytes});")
+
+        objs: list[Path] = []
+        if meta_lines:
+            meta_src = tmp / ("__nami_bundle_meta.c" if bundle_meta is not None else "__nami_bundle_build_id.c")
+            meta_src.write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
+            objs.append(_compile_one((0, meta_src, False)))
+        objs.extend(driver_objs)
 
         ld_cmd = [str(ld), "-arch", "arm64", "-kext", "-r", *[str(o) for o in objs], "-o", str(output)]
         if verbose:
@@ -708,7 +776,15 @@ def compile_kext(
         if r.returncode != 0:
             raise RuntimeError(f"ld64 -kext -r failed:\n{r.stderr or r.stdout}")
 
-    info: dict = {"output": str(output), "size": output.stat().st_size, "objects": len(objs)}
+    info: dict = {
+        "output": str(output),
+        "size": output.stat().st_size,
+        "objects": len(objs),
+        "build_id_kind": (2 if abi_hash_bytes is not None else (1 if use_private else None)),
+        "abi_hash": abi_hash_bytes.hex() if abi_hash_bytes is not None else None,
+        "abi_dep_count": len(abi_dep_tids),
+        "build_id_fallback_reason": build_id_fallback_reason,
+    }
     if check_meta:
         meta = nkl.read_kext_meta(output)
         info["meta"] = meta
@@ -743,6 +819,8 @@ def main() -> int:
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS (for --in-tree)")
     ap.add_argument("--kernel", type=Path, default=None, help="base kernel Mach-O for immediate KPI/ABI check and LC_UUID stamping")
     ap.add_argument("--kernel-uuid", default=None, help="explicit kernel LC_UUID to stamp into build-bound kexts")
+    ap.add_argument("--build-id-kind", choices=VALID_BUILD_ID_KINDS, default="auto",
+                    help="build-bound stamp mode: 'auto' (kind=2 ABI_HASH with kind=1 fallback), 'abi-hash', or 'uuid'")
     ap.add_argument("--class", dest="kext_class", choices=VALID_KEXT_CLASSES, default=None,
                     help="kext class: 'portable' (default; public headers + closed KPI) or 'build-bound' (tied to kernel LC_UUID)")
     ap.add_argument("--exports-dir", type=Path, default=None, help="KPI export directory or kpi-exports.txt")
@@ -813,6 +891,7 @@ def main() -> int:
             xnu_build_dir=args.xnu_build_dir,
             kernel_path=args.kernel,
             kernel_uuid=args.kernel_uuid,
+            build_id_kind=args.build_id_kind,
             exports_dir=args.exports_dir,
             dep_kexts=args.dep_kext,
             bundle_meta=bmeta,

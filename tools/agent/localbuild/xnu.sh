@@ -338,6 +338,12 @@ tail -300 "$X/build/build.log" > "$OUT/tail.txt"
 gzip -9 -c "$X/build/build.log" > "$OUT/make.log.gz"
 K=$DST/System/Library/Kernels/$KNAME
 if [ $rc = 0 ] && [ -f "$K" ]; then
+	# SYS-74: stamp embedded DWARF private type-layout table (__DATA_CONST,__nami_kabi) for kind=2 ABI_HASH kexts.
+	if [ -f "$R/tools/nami_abi_hash.py" ] && [ -d "$X/build/xnu.obj/${KERNEL_CONFIG}_${ARCH_CONFIG}_${MACHINE_CONFIG}" ]; then
+		python3 "$R/tools/nami_abi_hash.py" stamp-kernel \
+			--kernel "$K" \
+			--obj-dir "$X/build/xnu.obj/${KERNEL_CONFIG}_${ARCH_CONFIG}_${MACHINE_CONFIG}" || die "nami_abi_hash stamp-kernel failed"
+	fi
 	gzip -9 -c "$K" > "$OUT/$KNAME.gz"
 	(cd "$(dirname "$K")" && sha256sum "$KNAME") > "$OUT/SHA256SUMS"
 	rm -f "$OUT/errors.txt" "$OUT/errors-context.txt"

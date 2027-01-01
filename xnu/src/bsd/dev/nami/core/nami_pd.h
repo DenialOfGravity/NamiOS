@@ -34,6 +34,9 @@ struct nami_pd_ops {
 	uint32_t  (*get_perf_level)(void *ctx, void *pd_priv);              /* optional */
 };
 
+int        nami_pd_register(const struct nami_pd_ops *ops);
+int        nami_pd_register_provider(const struct nami_pd_ops *ops, void *ctx,
+               uint32_t fdt_phandle);
 int        nami_pd_register_controller(const struct nami_pd_ops *ops, void *ctx,
                uint64_t ctrl_pa, uint32_t fdt_phandle);
 nami_pd_t *nami_pd_get(uint32_t ctrl_phandle, uint32_t pd_id);

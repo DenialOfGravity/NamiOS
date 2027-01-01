@@ -489,7 +489,9 @@ def _load_dir_kext_manifest(dir_path):
     }
 
 
-def collect_and_verify_kexts(kexts_env, image_name=None, kernel_uuid=None, mp_dir=None, build_policy=0):
+def collect_and_verify_kexts(
+    kexts_env, image_name=None, kernel_uuid=None, mp_dir=None, build_policy=0, kernel_abi_table=None
+):
     """Expand `MKIMAGE_KEXTS`, verify every packed `.kext` SHA-256 and SYS-61 build stamp, and build KEXTS-MANIFEST data.
 
     Returns `(mp_kext_args, image_manifest, readme_note)`. Raises `ValueError` on missing entries,
@@ -542,13 +544,32 @@ def collect_and_verify_kexts(kexts_env, image_name=None, kernel_uuid=None, mp_di
             except nkl.KextLinkError as exc:
                 raise ValueError(f'MKIMAGE_KEXTS {kfile}: {exc}') from exc
             kcls = bin_meta['class']
+            bkind = bin_meta.get('build_id_kind')
             kuuid = bin_meta['kernel_uuid']
-            if kcls == 'build-bound' and want_uuid and kuuid != want_uuid:
-                raise ValueError(
-                    f"MKIMAGE_KEXTS {kfile}: build-bound kext '{bin_meta['name']}@{bin_meta['version']}' "
-                    f"was built for kernel UUID {kuuid}, but target kernel has UUID {want_uuid}; "
-                    "rebuild or download the matching kext pack for this kernel"
-                )
+            if kcls == 'build-bound':
+                if bkind == nkl.NAMI_BUILD_ID_KIND_ABI_HASH:
+                    nah = nkl._load_abi_hash()
+                    if nah is None:
+                        raise ValueError(
+                            f"MKIMAGE_KEXTS {kfile}: build-bound kext '{bin_meta['name']}@{bin_meta['version']}' "
+                            "uses ABI_HASH (kind=2), but nami_abi_hash.py is unavailable"
+                        )
+                    ok, reason = nah.verify_kext_abi_hash(
+                        bytes.fromhex(bin_meta['abi_hash'] or ''),
+                        bin_meta.get('abi_dep_type_ids') or [],
+                        kernel_abi_table,
+                    )
+                    if not ok:
+                        raise ValueError(
+                            f"MKIMAGE_KEXTS {kfile}: build-bound kext '{bin_meta['name']}@{bin_meta['version']}' "
+                            f"failed ABI_HASH (kind=2) check: {reason}; rebuild against this kernel"
+                        )
+                elif want_uuid and kuuid != want_uuid:
+                    raise ValueError(
+                        f"MKIMAGE_KEXTS {kfile}: build-bound kext '{bin_meta['name']}@{bin_meta['version']}' "
+                        f"was built for kernel UUID {kuuid}, but target kernel has UUID {want_uuid}; "
+                        "rebuild or download the matching kext pack for this kernel"
+                    )
             if kcls == 'unstamped' and build_policy >= 1:
                 raise ValueError(
                     f"MKIMAGE_KEXTS {kfile}: kext '{bin_meta['name']}@{bin_meta['version']}' was built "
@@ -570,8 +591,9 @@ def collect_and_verify_kexts(kexts_env, image_name=None, kernel_uuid=None, mp_di
             if isinstance(mdata.get('device'), str) and mdata['device']:
                 devices.add(mdata['device'])
             ent_cls = ent.get('class') or (bin_meta['class'] if bin_meta else None)
+            ent_bkind = ent.get('build_id_kind') if 'build_id_kind' in ent else (bin_meta.get('build_id_kind') if bin_meta else None)
             ent_kuuid = ent.get('kernel_uuid') if 'kernel_uuid' in ent else (bin_meta['kernel_uuid'] if bin_meta else None)
-            if ent_cls == 'build-bound' and want_uuid and ent_kuuid and ent_kuuid.upper() != want_uuid:
+            if ent_cls == 'build-bound' and ent_bkind != 2 and want_uuid and ent_kuuid and ent_kuuid.upper() != want_uuid:
                 raise ValueError(
                     f"MKIMAGE_KEXTS {kfile}: manifest records kernel UUID {ent_kuuid} != target kernel UUID {want_uuid}"
                 )
@@ -579,7 +601,9 @@ def collect_and_verify_kexts(kexts_env, image_name=None, kernel_uuid=None, mp_di
                 'name': ent['name'],
                 'filename': fname,
                 'class': ent_cls,
+                'build_id_kind': ent_bkind,
                 'kernel_uuid': ent_kuuid,
+                'abi_hash': ent.get('abi_hash') if 'abi_hash' in ent else (bin_meta.get('abi_hash') if bin_meta else None),
                 'sha256': actual_sha,
                 'git_sha': ent.get('git_sha'),
                 'dirty': bool(ent['dirty']),
@@ -878,6 +902,7 @@ def main():
         if kexts_env:
             kern_uuid = None
             kern_bpol = 0
+            kern_abi_table = None
             nkl_path = os.path.join(mp_dir, 'nami-kext-link.py')
             if os.path.isfile(nkl_path):
                 import importlib.util
@@ -889,9 +914,11 @@ def main():
                     ksyms_k, _ = nkl_m.extract_kernel_symbols(kern)
                     kern_uuid = ksyms_k.kernel_uuid
                     kern_bpol = ksyms_k.build_policy
+                    kern_abi_table = getattr(ksyms_k, 'kernel_abi_table', None)
             try:
                 mp_kext_args, kext_manifest, kext_note = collect_and_verify_kexts(
-                    kexts_env, image_name=name, kernel_uuid=kern_uuid, mp_dir=mp_dir, build_policy=kern_bpol
+                    kexts_env, image_name=name, kernel_uuid=kern_uuid, mp_dir=mp_dir,
+                    build_policy=kern_bpol, kernel_abi_table=kern_abi_table
                 )
             except ValueError as e:
                 die(str(e))

@@ -28,7 +28,7 @@
 
 #include "nami_iommu.h"
 
-#define NAMI_IOMMU_MAX_DOMAINS 16u
+#define NAMI_IOMMU_MAX_DOMAINS 32u
 #define NAMI_IOMMU_NAME_MAX    32u
 
 #ifdef KERNEL
@@ -82,14 +82,10 @@ iommu_copy_name(char *dst, size_t cap, const char *src)
 	dst[n] = '\0';
 }
 
-int
-nami_iommu_register_domain(const struct nami_iommu_ops *ops, void *ctx,
+static int
+iommu_register_domain_adopted(const struct nami_iommu_ops *ops, void *ctx,
     uint32_t kind, const char *name, uint64_t ctrl_pa, uint32_t fdt_phandle)
 {
-	ops = NAMI_ABI_ADOPT("nami_iommu_ops", ops, NAMI_IOMMU_OPS_ABI_VERSION);
-	if (ops == NULL) {
-		return EINVAL;
-	}
 	if (kind >= NAMI_IOMMU_DOMAIN_MAX) {
 		return EINVAL;
 	}
@@ -139,6 +135,37 @@ nami_iommu_register_domain(const struct nami_iommu_ops *ops, void *ctx,
 	return 0;
 }
 
+int
+nami_iommu_register_domain(const struct nami_iommu_ops *ops, void *ctx,
+    uint32_t kind, const char *name, uint64_t ctrl_pa, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_iommu_ops", ops, NAMI_IOMMU_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return iommu_register_domain_adopted(ops, ctx, kind, name, ctrl_pa, fdt_phandle);
+}
+
+int
+nami_iommu_register_provider(const struct nami_iommu_ops *ops, void *ctx, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_iommu_ops", ops, NAMI_IOMMU_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return iommu_register_domain_adopted(ops, ctx, NAMI_IOMMU_DOMAIN_GENERIC, ops->name, 0ULL, fdt_phandle);
+}
+
+int
+nami_iommu_register(const struct nami_iommu_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_iommu_ops", ops, NAMI_IOMMU_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return iommu_register_domain_adopted(ops, NULL, NAMI_IOMMU_DOMAIN_GENERIC, ops->name, 0ULL, 0u);
+}
+
 nami_iommu_domain_t *
 nami_iommu_find(uint32_t kind)
 {
@@ -181,9 +208,6 @@ nami_iommu_find_by_pa(uint64_t ctrl_pa)
 nami_iommu_domain_t *
 nami_iommu_find_by_phandle(uint32_t fdt_phandle)
 {
-	if (fdt_phandle == 0) {
-		return NULL;
-	}
 	uint32_t n = __atomic_load_n(&g_iommu_domain_n, __ATOMIC_ACQUIRE);
 	for (uint32_t i = 0; i < n; i++) {
 		if (g_iommu_domains[i].fdt_phandle == fdt_phandle) {

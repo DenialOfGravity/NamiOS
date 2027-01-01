@@ -38,6 +38,9 @@ struct nami_clk_ops {
 	int       (*reset)(void *ctx, void *clk_priv, bool assert_reset);   /* optional */
 };
 
+int         nami_clk_register(const struct nami_clk_ops *ops);
+int         nami_clk_register_provider(const struct nami_clk_ops *ops, void *ctx,
+                uint32_t fdt_phandle);
 int         nami_clk_register_controller(const struct nami_clk_ops *ops, void *ctx,
                 uint64_t ctrl_pa, uint32_t fdt_phandle);
 nami_clk_t *nami_clk_get(uint32_t ctrl_phandle, uint32_t clk_id);

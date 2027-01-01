@@ -31,7 +31,9 @@
 #include <sys/systm.h>
 #include <kern/startup.h>
 #include <libkern/libkern.h>
+#include <libkern/kernel_mach_header.h>
 #include <libkern/zlib.h>
+#include <mach-o/loader.h>
 #include <os/atomic_private.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
@@ -39,6 +41,7 @@
 
 #include "nami_fdt.h"
 #include "nami_kext.h"
+#include "nami_kext_build_id.h"
 #include "nami_kpi.h"
 #include "nami_startup.h"
 #include "nami_sysctl.h"
@@ -63,8 +66,26 @@ struct nami_kext_state {
 static bool                    g_kext_inited;
 /* Exported constant read by tools/nami-kext-link.py to verify base kernel KPI ABI. */
 const uint32_t                 nami_kext_kernel_kpi_abi_version = NAMI_KPI_ABI_VERSION;
-/* Exported constant read by tools/nami-kext-link.py to enforce SYS-61 kext class/build stamps. */
+/* Exported constant read by tools/nami-kext-link.py to enforce SYS-61/SYS-74 kext class/build stamps. */
 const uint32_t                 nami_kext_kernel_build_policy = 1u;
+/*
+ * Embedded sorted kernel private ABI type-layout table (SYS-74).
+ * Stamped post-link by tools/nami_abi_hash.py into __DATA_CONST,__nami_kabi and read
+ * both by host prelink tools and during nami_kext_early_init() for kind=2 validation.
+ */
+const struct nami_kernel_abi_table
+__PLACE_IN_SECTION(NAMI_KERNEL_ABI_SEGMENT "," NAMI_KERNEL_ABI_SECTION)
+__attribute__((used, aligned(8)))
+nami_kext_kernel_abi_table = {
+	.hdr = {
+		.magic       = { 'N', 'A', 'M', 'I', 'K', 'A', 'B', 'I' },
+		.version     = NAMI_KERNEL_ABI_VERSION,
+		.count       = 0u,
+		.max_entries = NAMI_KERNEL_ABI_MAX_ENTRIES,
+		.flags       = 0u,
+		.reserved    = 0ULL,
+	},
+};
 static bool                    g_kext_region_valid;
 static uint64_t                g_kext_region_va;
 static uint64_t                g_kext_region_sz;
@@ -293,6 +314,30 @@ rebuild_summary(void)
 	}
 }
 
+static bool
+nami_kext_read_kernel_uuid(uint8_t out[16])
+{
+	const kernel_mach_header_t *mh = &_mh_execute_header;
+	if (mh->magic != MH_MAGIC_64) {
+		return false;
+	}
+	const uint8_t *cmd_ptr = (const uint8_t *)(mh + 1);
+	const uint8_t *cmd_end = cmd_ptr + mh->sizeofcmds;
+	for (uint32_t i = 0; i < mh->ncmds && cmd_ptr + sizeof(struct load_command) <= cmd_end; i++) {
+		const struct load_command *lc = (const struct load_command *)(const void *)cmd_ptr;
+		if (lc->cmdsize < sizeof(struct load_command) || cmd_ptr + lc->cmdsize > cmd_end) {
+			break;
+		}
+		if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+			const struct uuid_command *uc = (const struct uuid_command *)(const void *)cmd_ptr;
+			memcpy(out, uc->uuid, 16u);
+			return true;
+		}
+		cmd_ptr += lc->cmdsize;
+	}
+	return false;
+}
+
 void
 nami_kext_early_init(const void *boot_args_ptr)
 {
@@ -395,6 +440,8 @@ nami_kext_early_init(const void *boot_args_ptr)
 	uint64_t payload_size = range->length - manifest_pages;
 	uint32_t kernel_kpi_ver = nami_kpi_abi_version();
 	uint64_t valid_idx_mask = (m->count == 64u) ? ~0ULL : ((1ULL << m->count) - 1ULL);
+	uint8_t kernel_uuid[16];
+	bool has_kernel_uuid = nami_kext_read_kernel_uuid(kernel_uuid);
 
 	g_kext_total = m->count;
 	for (uint32_t i = 0; i < m->count; i++) {
@@ -455,6 +502,24 @@ nami_kext_early_init(const void *boot_args_ptr)
 			st->reject_reason = "abi-mismatch";
 			g_kext_rejected++;
 			continue;
+		}
+		if ((meta->flags & NAMI_KEXT_F_BUILD_BOUND) != 0u) {
+			const uint8_t *ro_base = (const uint8_t *)(uintptr_t)e->data_const_ro.vmaddr;
+			size_t ro_size = (size_t)e->data_const_ro.vmsize;
+			const struct nami_build_id_record *bid =
+			    nami_kext_find_build_id_in_ro(ro_base, ro_size);
+			const struct nami_abi_deps_header *deps =
+			    (bid != NULL && bid->kind == NAMI_BUILD_ID_KIND_ABI_HASH)
+			    ? nami_kext_find_abi_deps_in_ro(ro_base, ro_size)
+			    : NULL;
+			const char *bid_err = NULL;
+			if (!nami_kext_verify_build_id(bid, kernel_uuid, has_kernel_uuid, deps,
+			    &nami_kext_kernel_abi_table.hdr, nami_kext_kernel_abi_table.entries,
+			    &bid_err)) {
+				st->reject_reason = bid_err ? bid_err : "bad-build-id";
+				g_kext_rejected++;
+				continue;
+			}
 		}
 
 		/* The counter itself: mach_absolute_time() needs this CPU's data, which is not there yet. */

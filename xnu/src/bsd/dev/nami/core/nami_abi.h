@@ -126,13 +126,14 @@ nami_abi_valid(const void *ptr, uint32_t got_ver, uint32_t got_size,
  * Shorter-table copies, one small pool per registration call site.  Registrations
  * happen once at boot; an identical table re-registered gets the same copy, and a
  * copy is never freed or rewritten because readers keep the pointer.
+ * Raised to 32 slots in SYS-74 to support multi-instance phandle-routed SoC providers.
  */
-#define NAMI_ABI_COPY_SLOTS 8u
+#define NAMI_ABI_COPY_SLOTS 32u
 
 static inline const void *
 nami_abi_adopt(const void *src, uint32_t want_ver,
     uint32_t want_size, uint32_t align, unsigned char *slots, uint32_t stride,
-    uint32_t *claimed, uint32_t *ready)
+    uint32_t *claimed, uint64_t *ready)
 {
 	const uint32_t *hdr = (const uint32_t *)src;
 
@@ -147,9 +148,9 @@ nami_abi_adopt(const void *src, uint32_t want_ver,
 		return src;
 	}
 
-	const uint32_t done = __atomic_load_n(ready, __ATOMIC_ACQUIRE);
+	const uint64_t done = __atomic_load_n(ready, __ATOMIC_ACQUIRE);
 	for (uint32_t i = 0; i < NAMI_ABI_COPY_SLOTS; i++) {
-		if ((done & (1u << i)) != 0u &&
+		if ((done & (1ULL << i)) != 0ULL &&
 		    __builtin_memcmp(slots + (size_t)i * stride, src, got_size) == 0) {
 			return slots + (size_t)i * stride;
 		}
@@ -161,7 +162,7 @@ nami_abi_adopt(const void *src, uint32_t want_ver,
 	unsigned char *copy = slots + (size_t)i * stride;
 	__builtin_memset(copy, 0, want_size);
 	__builtin_memcpy(copy, src, got_size);
-	__atomic_fetch_or(ready, 1u << i, __ATOMIC_RELEASE);
+	__atomic_fetch_or(ready, 1ULL << i, __ATOMIC_RELEASE);
 	return copy;
 }
 
@@ -176,7 +177,8 @@ nami_abi_adopt(const void *src, uint32_t want_ver,
 	__extension__ ({ \
 		static unsigned char _nami_abi_slots[NAMI_ABI_COPY_SLOTS][(sizeof(*(ops)) + 7u) & ~(size_t)7u] \
 		    __attribute__((aligned(8))); \
-		static uint32_t _nami_abi_claimed, _nami_abi_ready; \
+		static uint32_t _nami_abi_claimed; \
+		static uint64_t _nami_abi_ready; \
 		__typeof__(ops) _nami_abi_got = (__typeof__(ops))nami_abi_adopt((ops), (uint32_t)(expected_ver), \
 		    (uint32_t)sizeof(*(ops)), (uint32_t)__alignof__(*(ops)), &_nami_abi_slots[0][0], \
 		    (uint32_t)sizeof(_nami_abi_slots[0]), &_nami_abi_claimed, &_nami_abi_ready); \

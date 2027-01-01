@@ -51,10 +51,14 @@ class KextFile:
     size: int
     kext_class: str = "unstamped"
     kernel_uuid: str = ""
+    build_id_kind: int | None = None
+    abi_hash: str = ""
+    abi_dep_type_ids: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "version": self.version, "abi": self.abi, "size": self.size,
-                "class": self.kext_class, "kernel_uuid": self.kernel_uuid, "path": str(self.path)}
+                "class": self.kext_class, "build_id_kind": self.build_id_kind, "kernel_uuid": self.kernel_uuid,
+                "abi_hash": self.abi_hash, "path": str(self.path)}
 
 
 @lru_cache(maxsize=512)
@@ -70,6 +74,8 @@ def _read(path: Path, _mtime: int, size: int) -> KextFile:
     return KextFile(
         hashlib.sha256(raw).hexdigest(), path, meta["name"], meta["version"], meta["kpi_abi_version"], len(raw),
         meta.get("class", "unstamped"), meta.get("kernel_uuid") or "",
+        meta.get("build_id_kind"), meta.get("abi_hash") or "",
+        tuple(meta.get("abi_dep_type_ids") or ()),
     )
 
 
@@ -341,12 +347,26 @@ class KextManager:
             if img.abi is not None and k.abi != img.abi:
                 raise InstallerError(f"{k.name} {k.version} is for kernel interface {k.abi}, and this image's kernel has {img.abi}. "
                                      "Build a new system from the release it belongs to.")
-            if k.kext_class == "build-bound" and img.kernel_uuid and k.kernel_uuid.upper() != img.kernel_uuid.upper():
-                raise InstallerError(
-                    f"{k.name} {k.version} is tied to kernel build {k.kernel_uuid}, "
-                    f"but {img.path.name} has kernel build {img.kernel_uuid}. "
-                    "Download the matching kext pack for this kernel release."
-                )
+            if k.kext_class == "build-bound":
+                if k.build_id_kind == 2:
+                    nkl = _linker()
+                    nah = nkl._load_abi_hash()
+                    ok, reason = (
+                        nah.verify_kext_abi_hash(bytes.fromhex(k.abi_hash), list(k.abi_dep_type_ids), img.kernel_abi_table)
+                        if nah is not None and k.abi_hash
+                        else (False, "ABI_HASH verifier unavailable")
+                    )
+                    if not ok:
+                        raise InstallerError(
+                            f"{k.name} {k.version} failed kernel ABI layout check ({reason}) against {img.path.name}. "
+                            "Download the matching kext pack for this kernel release."
+                        )
+                elif img.kernel_uuid and k.kernel_uuid.upper() != img.kernel_uuid.upper():
+                    raise InstallerError(
+                        f"{k.name} {k.version} is tied to kernel build {k.kernel_uuid}, "
+                        f"but {img.path.name} has kernel build {img.kernel_uuid}. "
+                        "Download the matching kext pack for this kernel release."
+                    )
             if k.kext_class == "unstamped" and img.build_policy >= 1:
                 raise InstallerError(
                     f"{k.name} {k.version} was built before SYS-61 (no class/build stamp) and cannot be linked onto "

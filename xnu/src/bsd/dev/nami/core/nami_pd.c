@@ -25,7 +25,7 @@
 
 #include "nami_pd.h"
 
-#define NAMI_PD_MAX_CTRLS   16u
+#define NAMI_PD_MAX_CTRLS   32u
 #define NAMI_PD_MAX_HANDLES 64u
 
 #ifdef KERNEL
@@ -57,14 +57,10 @@ static uint32_t            g_pd_ctrl_n;
 static struct nami_pd      g_pd_handles[NAMI_PD_MAX_HANDLES];
 static bool                g_pd_warned_none;
 
-int
-nami_pd_register_controller(const struct nami_pd_ops *ops, void *ctx,
+static int
+pd_register_adopted(const struct nami_pd_ops *ops, void *ctx,
     uint64_t ctrl_pa, uint32_t fdt_phandle)
 {
-	ops = NAMI_ABI_ADOPT("nami_pd_ops", ops, NAMI_PD_OPS_ABI_VERSION);
-	if (ops == NULL) {
-		return EINVAL;
-	}
 	if (ops->get == NULL || ops->power_on == NULL) {
 		return EINVAL;
 	}
@@ -96,6 +92,37 @@ nami_pd_register_controller(const struct nami_pd_ops *ops, void *ctx,
 	return 0;
 }
 
+int
+nami_pd_register_controller(const struct nami_pd_ops *ops, void *ctx,
+    uint64_t ctrl_pa, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_pd_ops", ops, NAMI_PD_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return pd_register_adopted(ops, ctx, ctrl_pa, fdt_phandle);
+}
+
+int
+nami_pd_register_provider(const struct nami_pd_ops *ops, void *ctx, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_pd_ops", ops, NAMI_PD_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return pd_register_adopted(ops, ctx, 0ULL, fdt_phandle);
+}
+
+int
+nami_pd_register(const struct nami_pd_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_pd_ops", ops, NAMI_PD_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return pd_register_adopted(ops, NULL, 0ULL, 0u);
+}
+
 static nami_pd_t *
 pd_alloc_handle(const struct nami_pd_ops *ops, void *ctrl_ctx, void *priv)
 {
@@ -119,7 +146,7 @@ pd_alloc_handle(const struct nami_pd_ops *ops, void *ctrl_ctx, void *priv)
 }
 
 static nami_pd_t *
-pd_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t pd_id, const char *pd_name)
+pd_get_common(uint64_t ctrl_pa, bool match_phandle, uint32_t phandle, uint32_t pd_id, const char *pd_name)
 {
 	struct nami_pd_ctrl snap[NAMI_PD_MAX_CTRLS];
 	uint32_t n = 0;
@@ -139,7 +166,7 @@ pd_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t pd_id, const char *pd
 		if (ctrl_pa != 0 && snap[i].ctrl_pa != ctrl_pa) {
 			continue;
 		}
-		if (phandle != 0 && snap[i].fdt_phandle != phandle) {
+		if (match_phandle && snap[i].fdt_phandle != phandle) {
 			continue;
 		}
 		void *priv = snap[i].ops->get(snap[i].ctx, pd_id, pd_name);
@@ -153,10 +180,7 @@ pd_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t pd_id, const char *pd
 nami_pd_t *
 nami_pd_get(uint32_t ctrl_phandle, uint32_t pd_id)
 {
-	if (ctrl_phandle == 0) {
-		return NULL;
-	}
-	return pd_get_common(0ULL, ctrl_phandle, pd_id, NULL);
+	return pd_get_common(0ULL, true, ctrl_phandle, pd_id, NULL);
 }
 
 nami_pd_t *
@@ -165,7 +189,7 @@ nami_pd_get_by_pa(uint64_t ctrl_pa, uint32_t pd_id)
 	if (ctrl_pa == 0) {
 		return NULL;
 	}
-	return pd_get_common(ctrl_pa, 0u, pd_id, NULL);
+	return pd_get_common(ctrl_pa, false, 0u, pd_id, NULL);
 }
 
 nami_pd_t *
@@ -174,7 +198,7 @@ nami_pd_get_by_name(const char *pd_name)
 	if (pd_name == NULL || pd_name[0] == '\0') {
 		return NULL;
 	}
-	return pd_get_common(0ULL, 0u, 0u, pd_name);
+	return pd_get_common(0ULL, false, 0u, 0u, pd_name);
 }
 
 void

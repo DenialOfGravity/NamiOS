@@ -49,11 +49,21 @@ NAMI_KEXT_NAME_MAX = 48
 NAMI_KEXT_VERSION_MAX = 24
 NAMI_KPI_ABI_VERSION_DEFAULT = 2
 
-# Kernel build-binding records in __DATA_CONST,__nami_build_id (SYS-61, core/nami_kext.h).
+# Kernel build-binding records in __DATA_CONST,__nami_build_id (SYS-61, SYS-74, core/nami_kext.h).
 # Separate section so struct nami_kext_meta stays 96 bytes unchanged.
 NAMI_BUILD_ID_MAGIC = b"NAMIBLD1"
 NAMI_BUILD_ID_SECTION = "__nami_build_id"
 NAMI_BUILD_ID_KIND_UUID = 1
+NAMI_BUILD_ID_KIND_ABI_HASH = 2
+
+# Companion per-kext type-ID dependency list in __DATA_CONST,__nami_abi_deps (SYS-74).
+NAMI_ABI_DEPS_MAGIC = b"NAMIABID"
+NAMI_ABI_DEPS_SECTION = "__nami_abi_deps"
+NAMI_ABI_DEPS_VERSION = 1
+
+ABI_DEPS_HDR_FMT = "<8sII"
+ABI_DEPS_HDR_SIZE = struct.calcsize(ABI_DEPS_HDR_FMT)
+assert ABI_DEPS_HDR_SIZE == 16
 
 # Platform interface ABI records in __DATA_CONST,__nami_plat_abi (SYS-64, core/nami_kext.h).
 # Separate section so struct nami_kext_meta stays 96 bytes unchanged.
@@ -160,6 +170,23 @@ RELEASED_COLLISIONS = {
 }
 
 
+def _load_abi_hash():
+    mod_name = "nami_abi_hash"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    import importlib.util
+    path = Path(__file__).resolve().parent / "nami_abi_hash.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if not (spec and spec.loader):
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _is_sysctl_oid_symbol(name: str) -> bool:
     return name.startswith("_sysctl__")
 
@@ -169,7 +196,8 @@ class KernelSymbols(dict):
     define again (the others are file-local statics). `all_defined`: every defined (`N_SECT`/`N_ABS`) symbol in
     the kernel symtab, including non-exported/static ones. `sysctl_oids`: every defined `_sysctl__*` OID symbol
     in the kernel symtab (including static/private-extern OIDs). `weak`: the ones that are weak definitions.
-    `kernel_uuid`: uppercase Mach-O LC_UUID string if present. `build_policy`: SYS-61 enforcement version (>=1)."""
+    `kernel_uuid`: uppercase Mach-O LC_UUID string if present. `build_policy`: SYS-61 enforcement version (>=1).
+    `kernel_abi_table`: optional `{type_id: layout_hash16}` embedded in `__DATA_CONST,__nami_kabi` (SYS-74)."""
 
     def __init__(
         self,
@@ -181,6 +209,7 @@ class KernelSymbols(dict):
         sysctl_oids=None,
         kernel_uuid: str | None = None,
         build_policy: int = 0,
+        kernel_abi_table: dict[int, bytes] | None = None,
     ):
         super().__init__(symbols)
         self.exported = frozenset(exported)
@@ -192,6 +221,7 @@ class KernelSymbols(dict):
             self.sysctl_oids = frozenset(sysctl_oids)
         self.kernel_uuid = kernel_uuid.upper() if kernel_uuid else None
         self.build_policy = int(build_policy)
+        self.kernel_abi_table = dict(kernel_abi_table) if kernel_abi_table is not None else None
 
 
 class KextLinkError(RuntimeError):
@@ -294,6 +324,8 @@ class ParsedKext:
     build_id_kind: int | None = None
     build_id_bytes: bytes | None = None
     build_id_uuid: str | None = None
+    build_id_abi_hash: str | None = None
+    abi_dep_type_ids: list[int] = field(default_factory=list)
 
     @property
     def kext_class(self) -> str:
@@ -438,9 +470,9 @@ def _parse_platform_abi_sections(
 
 def _parse_build_id_sections(
     sections: list[MachOSection], label: str
-) -> tuple[int | None, bytes | None, str | None]:
-    """Parse optional __DATA_CONST,__nami_build_id record (48 bytes, core/nami_kext.h, SYS-61)."""
-    found: tuple[int, bytes, str | None] | None = None
+) -> tuple[int | None, bytes | None, str | None, str | None]:
+    """Parse optional __DATA_CONST,__nami_build_id record (48 bytes, core/nami_kext.h, SYS-61, SYS-74)."""
+    found: tuple[int, bytes, str | None, str | None] | None = None
     for sec in sections:
         if sec.segname != "__DATA_CONST" or sec.sectname != NAMI_BUILD_ID_SECTION:
             continue
@@ -462,7 +494,14 @@ def _parse_build_id_sections(
                     )
                 val = raw_val[:16]
                 u_str = str(uuid.UUID(bytes=val)).upper()
-                rec = (kind, val, u_str)
+                rec = (kind, val, u_str, None)
+            elif kind == NAMI_BUILD_ID_KIND_ABI_HASH:
+                if vlen != 32:
+                    raise KextLinkError(
+                        f"{label}: invalid {NAMI_BUILD_ID_SECTION} ABI_HASH length {vlen} (expected 32)"
+                    )
+                val = raw_val[:32]
+                rec = (kind, val, None, val.hex())
             else:
                 raise KextLinkError(
                     f"{label}: unsupported {NAMI_BUILD_ID_SECTION} kind {kind} at +{off:#x}"
@@ -470,12 +509,48 @@ def _parse_build_id_sections(
             if found is not None and found != rec:
                 raise KextLinkError(
                     f"{label}: conflicting {NAMI_BUILD_ID_SECTION} stamps inside one kext "
-                    f"({found[2]} vs {rec[2]})"
+                    f"({found[2] or found[3]} vs {rec[2] or rec[3]})"
                 )
             found = rec
     if found is None:
-        return None, None, None
+        return None, None, None, None
     return found
+
+
+def _parse_abi_deps_sections(sections: list[MachOSection], label: str) -> list[int]:
+    """Parse optional __DATA_CONST,__nami_abi_deps type-ID list (SYS-74)."""
+    found: list[int] | None = None
+    for sec in sections:
+        if sec.segname != "__DATA_CONST" or sec.sectname != NAMI_ABI_DEPS_SECTION:
+            continue
+        if len(sec.data) < ABI_DEPS_HDR_SIZE:
+            raise KextLinkError(
+                f"{label}: {sec.segname},{sec.sectname} truncated ({len(sec.data)} < {ABI_DEPS_HDR_SIZE})"
+            )
+        magic, ver, count = struct.unpack_from(ABI_DEPS_HDR_FMT, sec.data, 0)
+        if magic != NAMI_ABI_DEPS_MAGIC:
+            raise KextLinkError(
+                f"{label}: invalid {NAMI_ABI_DEPS_SECTION} magic {magic!r} (expected {NAMI_ABI_DEPS_MAGIC!r})"
+            )
+        if ver != NAMI_ABI_DEPS_VERSION or count == 0:
+            raise KextLinkError(
+                f"{label}: invalid {NAMI_ABI_DEPS_SECTION} header (version={ver}, count={count})"
+            )
+        need = ABI_DEPS_HDR_SIZE + count * 8
+        if len(sec.data) < need:
+            raise KextLinkError(
+                f"{label}: {sec.segname},{sec.sectname} truncated ({len(sec.data)} < {need})"
+            )
+        tids = list(struct.unpack_from(f"<{count}Q", sec.data, ABI_DEPS_HDR_SIZE))
+        for i in range(1, len(tids)):
+            if tids[i] <= tids[i - 1]:
+                raise KextLinkError(
+                    f"{label}: {sec.segname},{sec.sectname} type_ids are not strictly ascending"
+                )
+        if found is not None and found != tids:
+            raise KextLinkError(f"{label}: conflicting {NAMI_ABI_DEPS_SECTION} sections inside one kext")
+        found = tids
+    return found or []
 
 
 def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None = None) -> ParsedKext:
@@ -507,7 +582,8 @@ def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None 
         version = "0.0.0"
 
     plat_provides, plat_requires = _parse_platform_abi_sections(sections, lbl)
-    bid_kind, bid_bytes, bid_uuid = _parse_build_id_sections(sections, lbl)
+    bid_kind, bid_bytes, bid_uuid, bid_abi_hash = _parse_build_id_sections(sections, lbl)
+    abi_dep_tids = _parse_abi_deps_sections(sections, lbl)
 
     is_portable = bool(flags & NAMI_KEXT_F_PORTABLE)
     is_build_bound = bool(flags & NAMI_KEXT_F_BUILD_BOUND)
@@ -522,6 +598,14 @@ def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None 
     if bid_kind is not None and not is_build_bound:
         raise KextLinkError(
             f"{lbl}: kext '{name}@{version}' embeds __DATA_CONST,{NAMI_BUILD_ID_SECTION} without NAMI_KEXT_F_BUILD_BOUND"
+        )
+    if bid_kind == NAMI_BUILD_ID_KIND_ABI_HASH and not abi_dep_tids:
+        raise KextLinkError(
+            f"{lbl}: build-bound kext '{name}@{version}' uses ABI_HASH (kind=2) without __DATA_CONST,{NAMI_ABI_DEPS_SECTION}"
+        )
+    if abi_dep_tids and bid_kind != NAMI_BUILD_ID_KIND_ABI_HASH:
+        raise KextLinkError(
+            f"{lbl}: kext '{name}@{version}' embeds __DATA_CONST,{NAMI_ABI_DEPS_SECTION} without kind=2 ABI_HASH"
         )
 
     return ParsedKext(
@@ -538,6 +622,8 @@ def parse_kext(path_or_bytes: str | os.PathLike[str] | bytes, label: str | None 
         build_id_kind=bid_kind,
         build_id_bytes=bid_bytes,
         build_id_uuid=bid_uuid,
+        build_id_abi_hash=bid_abi_hash,
+        abi_dep_type_ids=abi_dep_tids,
     )
 
 
@@ -555,6 +641,9 @@ def read_kext_meta(path_or_bytes: str | os.PathLike[str] | bytes) -> dict:
         "class": k.kext_class,
         "build_id_kind": k.build_id_kind,
         "kernel_uuid": k.build_id_uuid,
+        "abi_hash": k.build_id_abi_hash,
+        "abi_dep_count": len(k.abi_dep_type_ids),
+        "abi_dep_type_ids": list(k.abi_dep_type_ids),
         "platform_provides": dict(k.platform_provides),
         "platform_requires": dict(k.platform_requires),
         "sections": [(s.segname, s.sectname, s.size) for s in k.sections if not s.is_debug],
@@ -666,9 +755,17 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
                 return struct.unpack_from("<I", buf, fileoff + (va - vmaddr))[0]
         return None
 
-    # Read embedded `nami_kext_kernel_kpi_abi_version` and `nami_kext_kernel_build_policy`.
+    # Read embedded `nami_kext_kernel_kpi_abi_version`, `nami_kext_kernel_build_policy`,
+    # and optional `__DATA_CONST,__nami_kabi` type-layout table (SYS-74).
     kpi_ver = _read_u32_sym("_nami_kext_kernel_kpi_abi_version")
     build_policy = _read_u32_sym("_nami_kext_kernel_build_policy") or 0
+    abi_table: dict[int, bytes] | None = None
+    nah = _load_abi_hash()
+    if nah is not None:
+        try:
+            abi_table = nah.read_kernel_abi_table_from_bytes(buf)
+        except ValueError as exc:
+            raise KextLinkError(f"{kernel_path}: {exc}") from exc
 
     result = KernelSymbols(
         syms,
@@ -678,6 +775,7 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
         sysctl_oids=sysctl_oids,
         kernel_uuid=kernel_uuid,
         build_policy=build_policy,
+        kernel_abi_table=abi_table,
     )
     return result, kpi_ver
 
@@ -1235,10 +1333,14 @@ def check_build_id(
     kernel_uuid: str | None = None,
     allow_unstamped: bool = False,
 ) -> None:
-    """Enforce SYS-61 two-class kext build binding and alpha5 transition rules.
+    """Enforce SYS-61 / SYS-74 kext build binding and alpha5 transition rules.
 
-    - `portable` kexts (NAMI_KEXT_F_PORTABLE): work on every KPI v2 kernel with no LC_UUID check.
-    - `build-bound` kexts (NAMI_KEXT_F_BUILD_BOUND + __nami_build_id): must match the kernel's LC_UUID.
+    - `portable` kexts (NAMI_KEXT_F_PORTABLE): work on every KPI v2 kernel with no build-id check.
+    - `build-bound` kexts (NAMI_KEXT_F_BUILD_BOUND + __nami_build_id):
+        - `kind = 1` (NAMI_BUILD_ID_KIND_UUID): must match the kernel's LC_UUID.
+        - `kind = 2` (NAMI_BUILD_ID_KIND_ABI_HASH): validated against the kernel's embedded
+          `__DATA_CONST,__nami_kabi` DWARF type-layout table (survives unrelated LC_UUID rebuilds;
+          refuses when any referenced XNU type is missing or its layout changed).
     - `unstamped` pre-SYS-61 kexts (e.g. v27.3-alpha5): allowed on pre-SYS-61 kernels (`build_policy == 0`)
       so existing alpha5 boot images remain editable; refused on post-SYS-61 kernels (`build_policy >= 1`).
     """
@@ -1251,11 +1353,34 @@ def check_build_id(
         if cls == "portable":
             continue
         if cls == "build-bound":
-            if eff_uuid is not None and k.build_id_uuid != eff_uuid:
+            if k.build_id_kind == NAMI_BUILD_ID_KIND_UUID:
+                if eff_uuid is not None and k.build_id_uuid != eff_uuid:
+                    errors.append(
+                        f"{k.path}: build-bound kext '{k.meta_name}@{k.meta_version}' was built for kernel "
+                        f"UUID {k.build_id_uuid}, but target kernel has UUID {eff_uuid}; "
+                        f"download or rebuild the matching kext pack for this kernel"
+                    )
+            elif k.build_id_kind == NAMI_BUILD_ID_KIND_ABI_HASH:
+                nah = _load_abi_hash()
+                if nah is None:
+                    errors.append(
+                        f"{k.path}: build-bound kext '{k.meta_name}@{k.meta_version}' uses ABI_HASH (kind=2), "
+                        f"but tools/nami_abi_hash.py is unavailable"
+                    )
+                    continue
+                ok, reason = nah.verify_kext_abi_hash(
+                    k.build_id_bytes or b"",
+                    k.abi_dep_type_ids,
+                    kernel_syms.kernel_abi_table,
+                )
+                if not ok:
+                    errors.append(
+                        f"{k.path}: build-bound kext '{k.meta_name}@{k.meta_version}' failed ABI_HASH (kind=2) "
+                        f"validation against target kernel: {reason}; rebuild the kext against this kernel"
+                    )
+            else:
                 errors.append(
-                    f"{k.path}: build-bound kext '{k.meta_name}@{k.meta_version}' was built for kernel "
-                    f"UUID {k.build_id_uuid}, but target kernel has UUID {eff_uuid}; "
-                    f"download or rebuild the matching kext pack for this kernel"
+                    f"{k.path}: build-bound kext '{k.meta_name}@{k.meta_version}' has unsupported build_id kind {k.build_id_kind}"
                 )
             continue
         # Unstamped pre-SYS-61 kext
@@ -1879,7 +2004,12 @@ def main() -> int:
         if args.cmd == "inspect":
             meta = read_kext_meta(args.kext)
             cls = meta["class"]
-            ku = f", kernel_uuid={meta['kernel_uuid']}" if meta["kernel_uuid"] else ""
+            if meta["build_id_kind"] == NAMI_BUILD_ID_KIND_ABI_HASH and meta["abi_hash"]:
+                ku = f", abi_hash={meta['abi_hash'][:16]}... (deps={meta['abi_dep_count']})"
+            elif meta["kernel_uuid"]:
+                ku = f", kernel_uuid={meta['kernel_uuid']}"
+            else:
+                ku = ""
             print(
                 f"{meta['name']}@{meta['version']} "
                 f"(class={cls}, kpi_abi={meta['kpi_abi_version']}, flags={meta['flags']:#x}{ku})"

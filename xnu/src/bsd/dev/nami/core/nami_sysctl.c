@@ -11,21 +11,21 @@
 #include "nami_sysctl.h"
 #include "nami_kpi.h"
 
-SYSCTL_NODE(, OID_AUTO, nami, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "NamiOS subsystem controls");
+SYSCTL_EXTENSIBLE_NODE(, OID_AUTO, nami, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "NamiOS subsystem controls");
 
-SYSCTL_NODE(_nami, OID_AUTO, board,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Board pack metadata and defaults");
-SYSCTL_NODE(_nami, OID_AUTO, gpu,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Adreno GPU, Metal transport, and coherency");
-SYSCTL_NODE(_nami, OID_AUTO, display, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Display, framebuffer, scanout, and scaler");
-SYSCTL_NODE(_nami, OID_AUTO, power,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Battery, charger, thermal, RPMh, SPMI, and sleep");
-SYSCTL_NODE(_nami, OID_AUTO, sched,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "AMP/CLPC scheduler, cpufreq, and stall control");
-SYSCTL_NODE(_nami, OID_AUTO, ufs,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "UFS storage and APFS volume controls");
-SYSCTL_NODE(_nami, OID_AUTO, usb,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "USB Ethernet gadget and transport");
-SYSCTL_NODE(_nami, OID_AUTO, net,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Wi-Fi, Bluetooth, cellular modem, IPA, and GNSS");
-SYSCTL_NODE(_nami, OID_AUTO, audio,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "ADSP audio, speakers, voice, and haptics");
-SYSCTL_NODE(_nami, OID_AUTO, cam,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Camera, ICP, torch, and Venus video");
-SYSCTL_NODE(_nami, OID_AUTO, input,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Touch, keys, sensors, NFC, and Touch ID");
-SYSCTL_NODE(_nami, OID_AUTO, sec,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Passcode, QSEE, ACM, DSC, and exec inject");
-SYSCTL_NODE(_nami, OID_AUTO, debug,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Bring-up tracing and diagnostic controls");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, board,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Board pack metadata and defaults");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, gpu,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Adreno GPU, Metal transport, and coherency");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, display, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Display, framebuffer, scanout, and scaler");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, power,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Battery, charger, thermal, RPMh, SPMI, and sleep");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, sched,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "AMP/CLPC scheduler, cpufreq, and stall control");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, ufs,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "UFS storage and APFS volume controls");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, usb,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "USB Ethernet gadget and transport");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, net,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Wi-Fi, Bluetooth, cellular modem, IPA, and GNSS");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, audio,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "ADSP audio, speakers, voice, and haptics");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, cam,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Camera, ICP, torch, and Venus video");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, input,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Touch, keys, sensors, NFC, and Touch ID");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, sec,     CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Passcode, QSEE, ACM, DSC, and exec inject");
+SYSCTL_EXTENSIBLE_NODE(_nami, OID_AUTO, debug,   CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Bring-up tracing and diagnostic controls");
 
 /* AGT-16: physical vs synthetic input telemetry, root-only Wi-Fi-safe HID inject, and display power state */
 extern volatile uint64_t nami_input_last_phys_touch_ms;

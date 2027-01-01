@@ -225,3 +225,7 @@ Evidence: r27-sys73-1 crash #37 far=_sysctl__nami_debug_fstrace+8 in sysctl_regi
 ### L55 · 2027-01-01 14:26 · SYS-74/antigravity · r27-sys74-uuid3 (436C0957) · observed
 Post-link-stamped const globals in XNU (like nami_kext_kernel_abi_table in __DATA_CONST,__nami_kabi initialized to .count = 0 and stamped post-link by tools/nami_abi_hash.py) are constant-folded by Clang/LLVM in the same TU, dead-code-eliminating the runtime verifier and rejecting all build-bound kexts with abi-hash-no-table at boot. Always read post-link-stamped const tables via a __attribute__((noinline)) helper using __asm__ volatile("" : "+r"(ptr) :: "memory") and verify the linked kernel disassembly.
 Evidence: r27-sys74-1 vs r27-sys74-2 llvm-objdump + Pixel 5 boot
+
+### L56 · 2027-01-01 16:07 · SYS-79/antigravity · r27-sys79d-2 (143122E8) · observed
+nami_kpi_alloc()/nami_kpi_free() use KHEAP_DEFAULT (typed/default heap), whereas kalloc_data()/kfree_data()/IOFreeData() use KHEAP_DATA_BUFFERS. Any cross-module buffer handoff (like QcomQSEE nami_qsee_read_file() -> NamiMesa.cpp mesa_pcfg_load()) MUST free with nami_kpi_free() once the producer switches from kalloc_data() to nami_kpi_alloc(), or XNU panics immediately in kfree() with 'found in kalloc type zone ... but being freed to data. heap'.
+Evidence: r27-sys79d-1 panic vs r27-sys79d-2 fix

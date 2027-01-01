@@ -184,18 +184,56 @@ sleep_ms(uint32_t ms)
 
 static struct {
 	unsigned gpio;
+	uint32_t phandle;
+	uint64_t ctrl_pa;
+	nami_gpio_ctrl_t *ctrl;
 	const char *what;
 } pins[] = {
-	{ NFC_PIN_NONE, "VEN" },
-	{ NFC_PIN_NONE, "IRQ" },
-	{ NFC_PIN_NONE, "PIDLE" },
-	{ NFC_PIN_NONE, "CLKREQ" },
+	{ NFC_PIN_NONE, 0u, 0ULL, NULL, "VEN" },
+	{ NFC_PIN_NONE, 0u, 0ULL, NULL, "IRQ" },
+	{ NFC_PIN_NONE, 0u, 0ULL, NULL, "PIDLE" },
+	{ NFC_PIN_NONE, 0u, 0ULL, NULL, "CLKREQ" },
 };
 #define P_VEN    0
 #define P_IRQ    1
 #define P_PIDLE  2
 #define P_CLKREQ 3
 #define NPINS    (sizeof(pins) / sizeof(pins[0]))
+
+static void
+nfc_fdt_gpio_ctrl_meta(nami_fdt_node_t ctrl, uint32_t *out_phandle, uint64_t *out_pa)
+{
+	uint32_t ph = 0;
+	uint64_t pa = 0;
+	if (ctrl != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_get_u32(ctrl, "phandle", &ph)) {
+			(void)nami_fdt_get_u32(ctrl, "linux,phandle", &ph);
+		}
+		(void)nami_fdt_get_reg(ctrl, 0, &pa, NULL);
+	}
+	if (out_phandle != NULL) {
+		*out_phandle = ph;
+	}
+	if (out_pa != NULL) {
+		*out_pa = pa;
+	}
+}
+
+static nami_gpio_ctrl_t *
+nfc_resolve_gpio_ctrl(uint32_t phandle, uint64_t ctrl_pa)
+{
+	nami_gpio_ctrl_t *ctrl = NULL;
+	if (phandle != 0) {
+		ctrl = nami_gpio_find_by_phandle(phandle);
+	}
+	if (ctrl == NULL && ctrl_pa != 0) {
+		ctrl = nami_gpio_find_by_pa(ctrl_pa);
+	}
+	if (ctrl == NULL) {
+		ctrl = nami_gpio_default();
+	}
+	return ctrl;
+}
 
 static bool
 nfc_probe_fdt(void)
@@ -225,24 +263,42 @@ nfc_probe_fdt(void)
 	}
 	uint64_t se_pa = 0;
 	uint32_t addr = 0, ven_pin = 0, irq_pin = 0, pidle_pin = 0, clkreq_pin = 0;
+	nami_fdt_node_t ven_ctrl = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t irq_ctrl = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t pidle_ctrl = NAMI_FDT_NODE_INVALID;
+	nami_fdt_node_t clkreq_ctrl = NAMI_FDT_NODE_INVALID;
 	if (!nami_fdt_get_reg(parent, 0, &se_pa, NULL) || se_pa == 0 ||
 	    !nami_fdt_get_u32_index(node, "reg", 0, &addr) || addr == 0 || addr > 0x7fu) {
 		SAY("st,st21nfc invalid FDT bus/addr, skipping\n");
 		return false;
 	}
-	if (!nami_fdt_get_gpio(node, "reset-gpios", 0, NULL, &ven_pin, NULL) ||
-	    !nami_fdt_get_gpio(node, "irq-gpios", 0, NULL, &irq_pin, NULL)) {
+	if (!nami_fdt_get_gpio(node, "reset-gpios", 0, &ven_ctrl, &ven_pin, NULL) ||
+	    !nami_fdt_get_gpio(node, "irq-gpios", 0, &irq_ctrl, &irq_pin, NULL)) {
 		SAY("st,st21nfc missing reset/irq gpios in FDT, skipping\n");
 		return false;
 	}
 	nfc_se_pa = se_pa;
 	nfc_addr = (uint8_t)addr;
 	pins[P_VEN].gpio = ven_pin;
+	nfc_fdt_gpio_ctrl_meta(ven_ctrl, &pins[P_VEN].phandle, &pins[P_VEN].ctrl_pa);
 	pins[P_IRQ].gpio = irq_pin;
-	pins[P_PIDLE].gpio = nami_fdt_get_gpio(node, "pidle-gpios", 0, NULL, &pidle_pin, NULL) ?
-	    pidle_pin : NFC_PIN_NONE;
-	pins[P_CLKREQ].gpio = nami_fdt_get_gpio(node, "clkreq-gpios", 0, NULL, &clkreq_pin, NULL) ?
-	    clkreq_pin : NFC_PIN_NONE;
+	nfc_fdt_gpio_ctrl_meta(irq_ctrl, &pins[P_IRQ].phandle, &pins[P_IRQ].ctrl_pa);
+	if (nami_fdt_get_gpio(node, "pidle-gpios", 0, &pidle_ctrl, &pidle_pin, NULL)) {
+		pins[P_PIDLE].gpio = pidle_pin;
+		nfc_fdt_gpio_ctrl_meta(pidle_ctrl, &pins[P_PIDLE].phandle, &pins[P_PIDLE].ctrl_pa);
+	} else {
+		pins[P_PIDLE].gpio = NFC_PIN_NONE;
+		pins[P_PIDLE].phandle = 0;
+		pins[P_PIDLE].ctrl_pa = 0;
+	}
+	if (nami_fdt_get_gpio(node, "clkreq-gpios", 0, &clkreq_ctrl, &clkreq_pin, NULL)) {
+		pins[P_CLKREQ].gpio = clkreq_pin;
+		nfc_fdt_gpio_ctrl_meta(clkreq_ctrl, &pins[P_CLKREQ].phandle, &pins[P_CLKREQ].ctrl_pa);
+	} else {
+		pins[P_CLKREQ].gpio = NFC_PIN_NONE;
+		pins[P_CLKREQ].phandle = 0;
+		pins[P_CLKREQ].ctrl_pa = 0;
+	}
 	nfc_hw_ok = true;
 	SAY("FDT bound se=%#llx addr=%#x ven=gpio%u irq=gpio%u pidle=%d clkreq=%d\n",
 	    (unsigned long long)nfc_se_pa, nfc_addr, ven_pin, irq_pin,
@@ -261,7 +317,8 @@ pins_map(void)
 		if (pins[i].gpio == NFC_PIN_NONE) {
 			continue;
 		}
-		if (!nami_gpio_pin_ready(pins[i].gpio)) {
+		pins[i].ctrl = nfc_resolve_gpio_ctrl(pins[i].phandle, pins[i].ctrl_pa);
+		if (!nami_gpio_ctrl_pin_ready(pins[i].ctrl, pins[i].gpio)) {
 			SAY("GPIO pin gpio%u unavailable, skipping\n", pins[i].gpio);
 			return false;
 		}
@@ -277,8 +334,10 @@ pins_log(const char *when)
 		if (g == NFC_PIN_NONE) {
 			continue;
 		}
+		nami_gpio_ctrl_t *ctrl = pins[i].ctrl ? pins[i].ctrl :
+		    nfc_resolve_gpio_ctrl(pins[i].phandle, pins[i].ctrl_pa);
 		struct nami_gpio_info gi;
-		(void)nami_gpio_get_info(g, &gi);
+		(void)nami_gpio_ctrl_get_info(ctrl, g, &gi);
 		uint32_t cfg = gi.raw_cfg, io = gi.raw_io;
 
 		SAY("%s: gpio%u %s @%#llx cfg %#x (func %u pull %u drive %umA %s) io %#x (in %u out %u)\n", when,
@@ -293,15 +352,19 @@ pin_in(unsigned p)
 	if (p >= NPINS || pins[p].gpio == NFC_PIN_NONE) {
 		return 0u;
 	}
-	int v = nami_gpio_read(pins[p].gpio);
+	nami_gpio_ctrl_t *ctrl = pins[p].ctrl ? pins[p].ctrl :
+	    nfc_resolve_gpio_ctrl(pins[p].phandle, pins[p].ctrl_pa);
+	int v = nami_gpio_ctrl_read(ctrl, pins[p].gpio);
 	return v > 0 ? 1u : 0u;
 }
 
 static void
 lines_log(const char *when)
 {
+	nami_gpio_ctrl_t *vctrl = pins[P_VEN].ctrl ? pins[P_VEN].ctrl :
+	    nfc_resolve_gpio_ctrl(pins[P_VEN].phandle, pins[P_VEN].ctrl_pa);
 	struct nami_gpio_info ven_info;
-	(void)nami_gpio_get_info(pins[P_VEN].gpio, &ven_info);
+	(void)nami_gpio_ctrl_get_info(vctrl, pins[P_VEN].gpio, &ven_info);
 	SAY("%s: VEN(gpio%u) out %u, IRQ(gpio%u) %u, PIDLE %u, CLKREQ %u\n", when,
 	    pins[P_VEN].gpio, ven_info.out_val,
 	    pins[P_IRQ].gpio, pin_in(P_IRQ), pin_in(P_PIDLE), pin_in(P_CLKREQ));
@@ -314,7 +377,9 @@ ven(bool high)
 	if (!nfc_hw_ok || pins[P_VEN].gpio == NFC_PIN_NONE) {
 		return;
 	}
-	(void)nami_gpio_config(pins[P_VEN].gpio,
+	nami_gpio_ctrl_t *vctrl = pins[P_VEN].ctrl ? pins[P_VEN].ctrl :
+	    nfc_resolve_gpio_ctrl(pins[P_VEN].phandle, pins[P_VEN].ctrl_pa);
+	(void)nami_gpio_ctrl_config(vctrl, pins[P_VEN].gpio,
 	    NAMI_GPIO_DIR_OUT | (high ? NAMI_GPIO_OUT_HIGH : NAMI_GPIO_OUT_LOW),
 	    high ? NAMI_GPIO_PULL_UP : NAMI_GPIO_PULL_NONE, 2u, 0u);
 }

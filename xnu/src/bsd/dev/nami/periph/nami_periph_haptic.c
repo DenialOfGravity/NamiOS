@@ -80,7 +80,9 @@ static struct {
 	bool     rst_is_pmic;
 	unsigned rst_sid;
 	unsigned rst_base;      /* PMIC GPIO peripheral base (e.g. 0xc000) */
-	unsigned rst_pin;       /* TLMM GPIO pin when !rst_is_pmic */
+	unsigned rst_pin;       /* SoC GPIO pin when !rst_is_pmic */
+	uint32_t rst_phandle;   /* FDT GPIO controller phandle when !rst_is_pmic */
+	uint64_t rst_ctrl_pa;   /* FDT GPIO controller reg PA when !rst_is_pmic */
 	uint32_t bus_khz;
 	/* DRV2624 LRA tuning parameters from FDT (with safe defaults) */
 	uint32_t rated_v;
@@ -142,6 +144,41 @@ hap_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
 	return false;
 }
 
+static void
+hap_fdt_gpio_ctrl_meta(nami_fdt_node_t ctrl, uint32_t *out_phandle, uint64_t *out_pa)
+{
+	uint32_t ph = 0;
+	uint64_t pa = 0;
+	if (ctrl != NAMI_FDT_NODE_INVALID) {
+		if (!nami_fdt_get_u32(ctrl, "phandle", &ph)) {
+			(void)nami_fdt_get_u32(ctrl, "linux,phandle", &ph);
+		}
+		(void)nami_fdt_get_reg(ctrl, 0, &pa, NULL);
+	}
+	if (out_phandle != NULL) {
+		*out_phandle = ph;
+	}
+	if (out_pa != NULL) {
+		*out_pa = pa;
+	}
+}
+
+static nami_gpio_ctrl_t *
+hap_resolve_gpio_ctrl(uint32_t phandle, uint64_t ctrl_pa)
+{
+	nami_gpio_ctrl_t *ctrl = NULL;
+	if (phandle != 0) {
+		ctrl = nami_gpio_find_by_phandle(phandle);
+	}
+	if (ctrl == NULL && ctrl_pa != 0) {
+		ctrl = nami_gpio_find_by_pa(ctrl_pa);
+	}
+	if (ctrl == NULL) {
+		ctrl = nami_gpio_default();
+	}
+	return ctrl;
+}
+
 static bool
 hap_probe_fdt(void)
 {
@@ -201,6 +238,7 @@ hap_probe_fdt(void)
 			hp.has_rst = true;
 			hp.rst_is_pmic = false;
 			hp.rst_pin = pin;
+			hap_fdt_gpio_ctrl_meta(ctrl, &hp.rst_phandle, &hp.rst_ctrl_pa);
 		}
 	}
 
@@ -261,11 +299,12 @@ hap_enable_line(void)
 		return true;
 	}
 	if (!hp.rst_is_pmic) {
-		if (!nami_gpio_pin_ready(hp.rst_pin)) {
+		nami_gpio_ctrl_t *gctrl = hap_resolve_gpio_ctrl(hp.rst_phandle, hp.rst_ctrl_pa);
+		if (!nami_gpio_ctrl_pin_ready(gctrl, hp.rst_pin)) {
 			printf("SWEET HAPTIC: GPIO rst gpio%u unavailable\n", hp.rst_pin);
 			return false;
 		}
-		return nami_gpio_config(hp.rst_pin, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH,
+		return nami_gpio_ctrl_config(gctrl, hp.rst_pin, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH,
 		    NAMI_GPIO_PULL_NONE, 2u, 0u) == 0;
 	}
 	(void)nami_pmic_register_range(hp.rst_sid, hp.rst_base, hp.rst_base | 0xffu,

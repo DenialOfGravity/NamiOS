@@ -1,0 +1,19 @@
+# NamiTouchStmFts — STMicroelectronics FTS (st,fts) I2C touchscreen drop-in kext.
+
+[kext]
+name = "NamiTouchStmFts"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "periph/touch"
+status = "verified"
+verified_on = ["r8q"]
+in_tree = false
+generic = false
+depends = []
+provides = ["nami_touch_ops"]
+description = "STMicroelectronics FTS (st,fts) I2C multitouch driver"
+feature = "the touchscreen"
+sources = [
+  "src/nami_stm_fts.c",
+]

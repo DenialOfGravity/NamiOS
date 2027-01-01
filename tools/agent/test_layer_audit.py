@@ -29,27 +29,35 @@ class Hardware(unittest.TestCase):
                                   '#define BURST_INTID 3\nml_io_map(SMMU_PA, 0x1000);\n'), set())
 
 
-class Build(unittest.TestCase):
-    def make(self):
-        b = la.Build.__new__(la.Build)
-        b.owner = {'_sweet_haptic': ('periph', 'sweet_haptic'), '_sweet_fb_go': ('iokit_qcom', 'SweetFramebuffer'),
-                   '_nami_x': ('core', 'nami_x'), '_br_sha1': ('ours', 'sha')}
-        b.apple = {'_kvtophys', '_IOSleep', '_sysctl_register_oid_early', '_sweet_spi_mask'}
-        b.uses = {('core', 'sweet_passcode'): {'_sweet_haptic', '_kvtophys'}, ('apple', 'debug'): {'_sweet_haptic'},
-                  ('iokit', 'SweetNFC'): {'_sweet_haptic', '_sweet_fb_go'},
-                  ('iokit_qcom', 'SweetFramebuffer'): {'_kvtophys', '_IOSleep'},
-                  ('qcom', 'sweet_adsp'): {'_sweet_haptic', '_nami_x', '_br_sha1', *b.apple}}
-        return b
+class ExternalSources(unittest.TestCase):
+    def test_external_kext_sources_reads_kext_toml_registry(self):
+        with tempfile.TemporaryDirectory(prefix='la-ext-') as td:
+            kdir = os.path.join(td, 'kexts', 'periph', 'panel', 'NamiDemo')
+            os.makedirs(kdir)
+            with open(os.path.join(kdir, 'kext.toml'), 'w', encoding='utf-8') as fh:
+                fh.write(
+                    '[kext]\n'
+                    'name = "NamiDemo"\n'
+                    'version = "2.0.0"\n'
+                    'kpi_abi_version = 2\n'
+                    'sources = ["xnu/src/bsd/dev/nami/periph/nami_demo.c"]\n'
+                )
+            self.assertEqual(
+                la.external_kext_sources(td),
+                {'xnu/src/bsd/dev/nami/periph/nami_demo.c'},
+            )
 
-    def test_only_general_code_calling_a_driver_counts(self):
-        self.assertEqual(self.make().calls(), {'call core/sweet_passcode _sweet_haptic (sweet_haptic)',
-                                               'call apple/debug _sweet_haptic (sweet_haptic)',
-                                               'call iokit/SweetNFC _sweet_haptic (sweet_haptic)',
-                                               'call iokit/SweetNFC _sweet_fb_go (SweetFramebuffer)'})
-
-    def test_only_unexported_apple_symbols_in_drivers_count(self):
-        self.assertEqual(self.make().kpi(lambda s: s == '_IOSleep'),
-                         {'kpi qcom/sweet_adsp _kvtophys', 'kpi iokit_qcom/SweetFramebuffer _kvtophys'})
+    def test_pick_default_kexts_dir_uses_env(self):
+        with tempfile.TemporaryDirectory(prefix='la-kdir-') as td:
+            old = os.environ.get('NAMI_KEXTS_DIR')
+            os.environ['NAMI_KEXTS_DIR'] = td
+            try:
+                self.assertEqual(la.pick_default_kexts_dir(), td)
+            finally:
+                if old is None:
+                    os.environ.pop('NAMI_KEXTS_DIR', None)
+                else:
+                    os.environ['NAMI_KEXTS_DIR'] = old
 
 
 class Check(unittest.TestCase):
@@ -262,16 +270,22 @@ class KextAudit(unittest.TestCase):
     def test_cli_is_kext_only_staged_and_check_kexts_failure(self):
         nkl = self.tk.nkl
         with tempfile.TemporaryDirectory(prefix='la-kext-cli-') as td:
-            # 1. Verify --is-kext-only --staged inside a temp git repo
+            # 1. Verify --is-kext-only --staged inside a temp git repo using kexts/**/kext.toml
             repo = os.path.join(td, 'repo')
-            os.makedirs(os.path.join(repo, 'xnu/src/bsd/conf'))
+            os.makedirs(os.path.join(repo, 'kexts/periph/panel/NamiPanelS6E3HC2'))
             os.makedirs(os.path.join(repo, 'xnu/src/bsd/dev/nami/periph'))
             os.makedirs(os.path.join(repo, 'xnu/src/bsd/dev/nami/core'))
             subprocess.run(['git', '-C', repo, 'init', '-b', 'main'], check=True, capture_output=True)
             subprocess.run(['git', '-C', repo, 'config', 'user.email', 't@n.local'], check=True, capture_output=True)
             subprocess.run(['git', '-C', repo, 'config', 'user.name', 'T'], check=True, capture_output=True)
-            with open(os.path.join(repo, 'xnu/src/bsd/conf/files'), 'w', encoding='utf-8') as fh:
-                fh.write('bsd/dev/nami/periph/nami_panel_s6e3hc2.c optional config_nami_drivers\n')
+            with open(os.path.join(repo, 'kexts/periph/panel/NamiPanelS6E3HC2/kext.toml'), 'w', encoding='utf-8') as fh:
+                fh.write(
+                    '[kext]\n'
+                    'name = "NamiPanelS6E3HC2"\n'
+                    'version = "2.0.0"\n'
+                    'kpi_abi_version = 2\n'
+                    'sources = ["xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c"]\n'
+                )
             with open(os.path.join(repo, 'xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c'), 'w', encoding='utf-8') as fh:
                 fh.write('int p = 1;\n')
             with open(os.path.join(repo, 'xnu/src/bsd/dev/nami/core/nami_kpi.c'), 'w', encoding='utf-8') as fh:

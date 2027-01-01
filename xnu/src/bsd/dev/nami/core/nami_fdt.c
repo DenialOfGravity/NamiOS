@@ -90,11 +90,6 @@ static uint32_t                            g_soc_resolver_count = 0;
 #endif
 
 #ifdef KERNEL
-extern const struct nami_fdt_early_entry nami_fdt_early_start[]
-    __SECTION_START_SYM(NAMI_FDT_EARLY_SEGMENT, NAMI_FDT_EARLY_SECTION);
-extern const struct nami_fdt_early_entry nami_fdt_early_end[]
-    __SECTION_END_SYM(NAMI_FDT_EARLY_SEGMENT, NAMI_FDT_EARLY_SECTION);
-
 static bool g_early_resolvers_loaded = false;
 
 static void
@@ -104,14 +99,6 @@ nami_fdt_load_early_resolvers(void)
 		return;
 	}
 	g_early_resolvers_loaded = true;
-	uintptr_t bytes = (uintptr_t)nami_fdt_early_end - (uintptr_t)nami_fdt_early_start;
-	size_t n = bytes / sizeof(struct nami_fdt_early_entry);
-	for (size_t i = 0; i < n; i++) {
-		const struct nami_fdt_early_entry *e = &nami_fdt_early_start[i];
-		if (e->register_fn != NULL) {
-			e->register_fn();
-		}
-	}
 	nami_kext_run_fdt_resolvers();
 }
 #endif /* KERNEL */

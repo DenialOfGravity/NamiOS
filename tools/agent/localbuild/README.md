@@ -14,8 +14,7 @@ tools/agent/localbuild/build.sh TARGET [REF]
 
 | Target | Builds |
 |---|---|
-| `xnu` | The kernel with all drivers in it, `kernel.development.nami.gz` |
-| `xnu` with `NAMI_NO_DRIVERS=1` | The base kernel that drop-in kexts are linked onto |
+| `xnu` | The generic driverless base kernel, `kernel.development.nami.gz` (sole XNU build mode since SYS-75; drop-in kexts link onto it) |
 | `shim` | The boot shim, `shim-Image.lz4`, and two test images that start only the shim |
 | `hmesa` | Mesa 25.0.7 and the Metal shader compiler. Needed once before `metal-mesa`, and again after a change in `metal/compiler/` |
 | `metal-mesa` (same as `hmetal-mesa`) | The Metal driver with host tests; `NamiMetal.bundle` is in the result's `bench/` folder |
@@ -44,14 +43,12 @@ Kexts have their own tool, `tools/build-device-kexts.py`: see [the kext guide](.
 ## Build a kernel
 
 ```bash
-# all drivers built in
+# generic driverless base kernel (sole XNU build mode since SYS-75)
 tools/agent/localbuild/build.sh xnu task/MY-BRANCH
-
-# base kernel for kexts
-NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu task/MY-BRANCH
 ```
 
-`LB_SUFFIX` is added to the name of the result folder. **Without it, the base kernel overwrites the full kernel of the same commit.**
+`LB_SUFFIX` (optional) is added to the name of the result folder when you want to keep multiple builds of the same
+commit apart (e.g. `LB_SUFFIX=-sys75`). Passing `NAMI_NO_DRIVERS=1` is accepted as a harmless no-op.
 
 A first build takes a few minutes. After that only changed files are compiled, usually in well under a minute.
 
@@ -63,10 +60,8 @@ A first build takes a few minutes. After that only changed files are compiled, u
 | `PA_CCACHE=0` | Do not use the compiler cache |
 | `PA_DISK_WARN_GB` / `PA_DISK_MIN_GB` | Host disk free-space thresholds on `/mnt/c` (defaults `30` / `12` GiB; warns below warn, refuses below min to prevent WSL `ext4.vhdx` exhaustion; override path via `PA_HOST_DISK_PATH`, bypass via `PA_IGNORE_DISK_LOW=1`) |
 
-Two full kernels can build at the same time, in `work/xnu-slot-0` and `work/xnu-slot-1`; a third waits. Base kernels
-(`NAMI_NO_DRIVERS=1`) use separate `flock`-locked slots (`work/xnu-nodrivers` as slot 0 and `work/xnu-nodrivers-slot-1`
-as slot 1) so concurrent driverless builds never clobber each other or monolithic `xnu-slot-*`. Pass `build.sh --help`
-for usage.
+Two base kernels can build at the same time in `flock`-locked slots (`work/xnu-nodrivers` as slot 0 and
+`work/xnu-nodrivers-slot-1` as slot 1); a third waits. Pass `build.sh --help` for usage.
 
 ## Results
 

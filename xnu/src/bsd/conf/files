@@ -104,16 +104,10 @@ bsd/dev/random/randomdev.c		standard
 
 bsd/dev/memdev.c			standard
 bsd/dev/mem.c				standard
-bsd/dev/nami/qcom/nami_rpmh.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_spmi.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_tlmm.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_geni.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_ufs.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_sysctl.c		standard
 bsd/dev/nami/core/nami_board.c		standard
 bsd/dev/nami/core/nami_fdt.c		standard
 bsd/dev/nami/core/nami_cpu_topo.c	standard
-bsd/dev/nami/qcom/nami_qcom_fdt.c	optional config_nami_drivers
 bsd/dev/nami/core/nami_startup.c		standard
 bsd/dev/nami/core/nami_kext.c			standard
 bsd/dev/nami/core/nami_iface.c			standard
@@ -151,83 +145,32 @@ bsd/dev/nami/core/nami_rtc.c			standard
 bsd/dev/nami/core/nami_reboot.c			standard
 bsd/dev/nami/core/nami_battery.c		standard
 bsd/dev/nami/core/nami_camera.c		standard
-bsd/dev/nami/qcom/nami_qcom_scm.c		optional config_nami_drivers
-bsd/dev/nami/qcom/nami_qcom_platform.c		optional config_nami_drivers
-bsd/dev/nami/qcom/nami_qcom_sm7250_profile.c	optional config_nami_drivers
-bsd/dev/nami/qcom/nami_usb.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_sample.c			standard
-bsd/dev/nami/qcom/nami_qcom_cpufreq.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_flags.c			standard
 bsd/dev/nami/core/nami_stall_ctl.c		standard
-bsd/dev/nami/qcom/nami_thermal.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_poke.c			optional config_nami_bringup_debug
 bsd/dev/nami/core/nami_shimlog.c		standard
 bsd/dev/nami/core/nami_bootfish.c		standard
 bsd/dev/nami/core/nami_pmem.c			optional config_nami_bringup_debug
-bsd/dev/nami/qcom/nami_qcom_gpu.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_gpu_perf.c		optional config_nami_drivers
-bsd/dev/nami/qcom/nami_a6xx.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_gpool.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_llcc.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_mem.c			standard
-bsd/dev/nami/qcom/nami_qcom_pmu.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_fb_sysctl.c		optional config_nami_drivers
-bsd/dev/nami/periph/nami_panel_s6e3hc2.c	optional config_nami_drivers
-bsd/dev/nami/periph/nami_sects.c			optional config_nami_drivers
-bsd/dev/nami/periph/nami_keys.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_vfs_compat.c		standard
 bsd/dev/nami/core/nami_exec_inject.c		standard
-bsd/dev/nami/periph/nami_charger.c			optional config_nami_drivers
-bsd/dev/nami/periph/nami_qcom_qg.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_files.c			optional config_nami_bringup_debug
 bsd/dev/nami/core/nami_wakeprof.c		standard
-bsd/dev/nami/periph/nami_periph_haptic.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_motion.c			standard
-bsd/dev/nami/qcom/nami_geniuart.c		optional config_nami_drivers
 bsd/dev/nami/core/nami_btbridge.c		standard
-bsd/dev/nami/qcom/nami_bt.c			optional config_nami_drivers
 bsd/dev/nami/core/redwood_net.c			standard
 bsd/dev/nami/core/redwood_sta.c			standard
 bsd/dev/nami/core/redwood_apple80211.c		standard
-bsd/dev/nami/qcom/flame_sta.c			optional config_nami_drivers
-bsd/dev/nami/qcom/flame_wlan.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_wlan.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_audio.c			standard
-bsd/dev/nami/qcom/nami_sound.c			optional config_nami_drivers
-bsd/dev/nami/periph/nami_cs35l41.c			optional config_nami_drivers
-bsd/dev/nami/periph/nami_rt5514.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_guard.c			standard
-bsd/dev/nami/qcom/nami_mic.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_adsp.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_qcom_sensors.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_voice.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_voicedev.c		standard
-bsd/dev/nami/qcom/nami_vproxy.c			optional config_nami_drivers
-bsd/dev/nami/periph/nami_fpc.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_qsee.c			optional config_nami_drivers
-bsd/dev/nami/periph/nami_fpcd.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_passcode.c		standard
-bsd/dev/nami/periph/nami_periph_nfc.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_abp.c			standard
 bsd/dev/nami/core/nami_dsc.c			standard
 bsd/dev/nami/core/nami_ios_profile.c		standard
 bsd/dev/nami/core/nami_iotrace.c			standard
 bsd/dev/nami/core/nami_pdp.c			standard
-bsd/dev/nami/qcom/nami_bb.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_qmux.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_ssr.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_ipa.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_efs.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_ims.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_loc.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_mpss.c			optional config_nami_drivers
-bsd/dev/nami/periph/nami_torch.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_cam.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_ife.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_icp.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_vmmu.c			optional config_nami_drivers
-bsd/dev/nami/qcom/nami_venus.c			optional config_nami_drivers
-bsd/kern/nami_amfi.c			optional config_nami_amfi
 bsd/miscfs/apfs/apfs_deflate.c		optional sweet_apfs
 bsd/miscfs/apfs/apfs_zbitmap.c		optional sweet_apfs
 bsd/miscfs/apfs/apfs_lib.c		optional sweet_apfs

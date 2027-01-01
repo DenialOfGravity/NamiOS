@@ -84,9 +84,8 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
   `nami_kpi_kmem_{alloc,free}`/`nami_kpi_alloc_contig`, `nami_kpi_cpu_xcall`, `nami_kpi_thread_bind_cpu`,
   `nami_kpi_vfs_context_kernel`, `nami_kpi_io_map`, `nami_kpi_sleep_ms`/`nami_kpi_delay_us`, and `PE_parse_boot_argn`).
   `FROM_MACROS` remain permitted only in `build-bound` kexts.
-- **Keep drop-in kext packaging & KPI ABI v2 versioning in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`/`SYS-38`/`SYS-39`/`SYS-56`):**
-  - Every driver source tagged `config_nami_{drivers,corecrypto,amfi}` in `xnu/src/{bsd,iokit,libkern}/conf/files*` MUST
-    also be listed in `kexts/**/kext.toml` and `devices/redfin/kexts.toml` under its matching kext (verified by `python3 tools/build-device-kexts.py --all-devices --check-sync`).
+- **Keep drop-in kext packaging & KPI ABI v2 versioning in lockstep (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`/`SYS-38`/`SYS-39`/`SYS-56`/`SYS-75`):**
+  - **Single source of truth (`SYS-75`):** the driverless base kernel + drop-in `.kext` pack is the sole XNU build mode (monolithic built-in-driver XNU builds are retired). Every driver source under `xnu/src/bsd/dev/nami/{qcom,periph}/` and `xnu/src/iokit/Kernel/arm/nami/qcom/` MUST be claimed by a `kexts/**/kext.toml` (and selected in `devices/<codename>/kexts.toml` where applicable), and `xnu/src/{bsd,iokit,libkern}/conf/files*` MUST contain zero driver / `config_nami_{drivers,corecrypto,amfi}` entries (verified by `python3 tools/build-device-kexts.py --all-devices --check-sync`).
   - **Strict SemVer & KPI ABI v2 (`2.0.0` baseline):** every `kexts/**/kext.toml` must declare `kpi_abi_version = 2` (matching `NAMI_KPI_ABI_VERSION` in `core/nami_kpi.h`) and clean numeric SemVer `MAJOR.MINOR.PATCH` (max 23 chars, no git-SHA suffixes, `MAJOR >= kpi_abi_version`), enforced by `--all-devices --check-sync`. Before packing any release, every kext modified since the previous `v*` tag MUST increment its version (`python3 tools/build-device-kexts.py --bump-versions`, checked automatically by `tools/mk-release.py` and `python3 tools/build-device-kexts.py --check-versions`).
   - **Kexts talk through `core/` (`SYS-62`):** no direct link to a kext that is not a platform kext
     (`platform = true` in `kext.toml`, today `QcomSoC`), no dependency loop, and `depends` matches what the built `.kext`
@@ -97,16 +96,16 @@ does that in order). It keeps drivers swappable, portable to a new XNU base, and
     independently optional and swappable.
   - When changing drivers, `core/nami_kpi.*`, `core/nami_kext.*`, or `devices/redfin/kexts.toml`, run
     `python3 tools/build-device-kexts.py --device redfin` (or add `--only <KextName>` for a 1–3 s incremental check) to verify standalone `.kext` compilation and
-    prelinking against `NAMI_NO_DRIVERS=1`.
-  - **Fast kext-only & single-build edit-boot-merge loop (`SYS-39` / `AGT-13`):** for kext-only or mixed base+kext
+    prelinking against the driverless base kernel.
+  - **Fast kext-only & single-build edit-boot-merge loop (`SYS-39` / `AGT-13` / `SYS-75`):** for kext-only or mixed base+kext
     branches, commit cleanly, rebuild (`pa27 kexts --only <KextName>` auto-seeds unmodified siblings from the matching
-    pack), pack onto a `NAMI_NO_DRIVERS=1` kernel with `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s
+    pack), pack onto the base kernel with `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (verifies `.kext` SHA-256s
     and embeds `KEXTS-MANIFEST.json`), boot `verified`, check `pa27 merge-check <ID>`, and run
-    `python3 tools/layer-audit.py --check --kexts DIR --base main` (verifies source `hw` + fresh `NAMI_NO_DRIVERS=1`
-    base kernel + `.kext` Mach-O `kpi`/prelink + zero `qcom -> periph` with zero second monolithic `xnu-slot-0` build).
+    `python3 tools/layer-audit.py --check --kexts DIR --base main` (verifies source `hw`/`weak`/`link` + fresh
+    base kernel + `.kext` Mach-O `kpi`/prelink + zero `qcom -> periph`).
     Dirty (`dirty: true`) kexts are refused for merges. On the maintainer's machine,
     `pa27 kext-cycle <Kext> [--dirty] [--check CMD]` wraps rebuild, sibling seed, worktree-safe repack, and RAM boot
-    into one command (superseding monolithic `pa27 cycle` for driver work).
+    into one command (replacing retired `pa27 cycle`).
   - **Vertical-slice branching rule:** when changing a shared interface alongside driver/kext work, land the
     `core/nami_*.h` interface contract on `main` first, then run short-lived (<1–2 h) parallel kext or device-pack
     branches against it rather than long-lived monolithic branches.
@@ -117,10 +116,10 @@ Enforced automatically: `tools/hooks/agent-check.py` runs `layer-audit.py --chec
 `tools/agent/tools-doc.py --check` and `tools/agent/check-docs-sync.py --check`, which fail if tooling and agent
 instructions drift out of sync) on every change — invoked both by `tools/hooks/pre-commit` on every non-merge
 commit (for Claude, Gemini, Antigravity, Codex, Pi) and by Claude Code's Stop hook. `tools/hooks/pre-merge-commit` runs
-the full `layer-audit.py --check` (`hw`, `call`, `kpi`, about 1 s against the newest full-driver `xnu` build),
-`check-nami-abi.py --check`, and `build-device-kexts.py --all-devices --check-sync` before any merge into `main`. Run
-them yourself after a kernel build to catch violations early. `layer-audit.py` fails only on uses not in
-`tools/layer-audit.allow`; if one has to stay, for example in a hot path, add its line with a "# why".
+the full kext-native `layer-audit.py --check --staged` (`hw`, `weak`, `link`, `.kext` Mach-O `call`/`kpi`/prelink
+against the base kernel), `check-nami-abi.py --check`, and `build-device-kexts.py --all-devices --check-sync` before
+any merge into `main`. Run them yourself after a kernel/kext build to catch violations early. `layer-audit.py` fails
+only on uses not in `tools/layer-audit.allow`; if one has to stay, for example in a hot path, add its line with a "# why".
 
 **Old names that are still right — and how to retire them gradually** (owner, 2026-12-27; do not copy old names into
 new code, and do not launch unrelated repo-wide renames inside feature branches):

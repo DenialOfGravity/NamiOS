@@ -684,7 +684,7 @@ path	xnu/src/iokit/Kernel/arm/SweetBatteryModel.h	xnu/src/iokit/Kernel/arm/nami/
 path	xnu/src/iokit/Kernel/arm/SweetBatteryPack.cpp	xnu/src/iokit/Kernel/arm/nami/NamiBatteryPack.cpp
 path	xnu/src/iokit/Kernel/arm/SweetBatteryPack.h	xnu/src/iokit/Kernel/arm/nami/NamiBatteryPack.h
 path	xnu/src/iokit/Kernel/arm/SweetCPU.cpp	xnu/src/iokit/Kernel/arm/nami/NamiCPU.cpp
-path	xnu/src/iokit/Kernel/arm/SweetDisplayMask.h	xnu/src/iokit/Kernel/arm/nami/qcom/NamiDisplayMask.h
+path	xnu/src/iokit/Kernel/arm/SweetDisplayMask.h	xnu/src/iokit/Kernel/arm/nami/NamiDisplayMask.h
 path	xnu/src/iokit/Kernel/arm/SweetEntitlements.cpp	xnu/src/iokit/Kernel/arm/nami/NamiEntitlements.cpp
 path	xnu/src/iokit/Kernel/arm/SweetFPKext.cpp	xnu/src/iokit/Kernel/arm/nami/NamiFPKext.cpp
 path	xnu/src/iokit/Kernel/arm/SweetFramebuffer.cpp	xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp

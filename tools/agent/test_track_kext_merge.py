@@ -137,14 +137,20 @@ class TrackKextMergeCheckTests(unittest.TestCase):
         self._git(repo, "config", "user.email", "test@namios.local")
         self._git(repo, "config", "user.name", "Nami Test")
 
-        (repo / "xnu/src/bsd/conf").mkdir(parents=True)
+        (repo / "kexts/periph/panel/NamiPanelS6E3HC2").mkdir(parents=True)
+        (repo / "kexts/soc/qcom/QcomSoC").mkdir(parents=True)
         (repo / "xnu/src/bsd/dev/nami/core").mkdir(parents=True)
         (repo / "xnu/src/bsd/dev/nami/periph").mkdir(parents=True)
         (repo / "xnu/src/bsd/dev/nami/qcom").mkdir(parents=True)
 
-        (repo / "xnu/src/bsd/conf/files").write_text(
-            "bsd/dev/nami/periph/nami_panel_s6e3hc2.c optional config_nami_drivers\n"
-            "bsd/dev/nami/qcom/nami_geni.c optional config_nami_drivers\n",
+        (repo / "kexts/periph/panel/NamiPanelS6E3HC2/kext.toml").write_text(
+            '[kext]\nname = "NamiPanelS6E3HC2"\nversion = "2.0.0"\nkpi_abi_version = 2\n'
+            'sources = ["xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c"]\n',
+            encoding="utf-8",
+        )
+        (repo / "kexts/soc/qcom/QcomSoC/kext.toml").write_text(
+            '[kext]\nname = "QcomSoC"\nversion = "2.0.0"\nkpi_abi_version = 2\n'
+            'sources = ["xnu/src/bsd/dev/nami/qcom/nami_geni.c"]\n',
             encoding="utf-8",
         )
         (repo / "xnu/src/bsd/dev/nami/core/nami_kpi.c").write_text("int kpi_v = 1;\n", encoding="utf-8")

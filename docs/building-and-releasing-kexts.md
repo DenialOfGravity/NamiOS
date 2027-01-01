@@ -277,15 +277,16 @@ Add `kexts/periph/panel/NamiPanelMyPanel/kext.toml` ([format](../kexts/README.md
 python3 tools/build-device-kexts.py --all-devices --check-sync
 ```
 
-Sources can live beside `kext.toml` in `src/`, or in `xnu/src/`. A source in `xnu/src/` must also be listed in
-`xnu/src/{bsd,iokit}/conf/files*` with `optional config_nami_drivers`, so that the all-in-one kernel contains it as well.
-`--check-sync` fails if the two lists differ.
+Sources can live beside `kext.toml` in `src/`, or in `xnu/src/`. `kexts/**/kext.toml` is the single source of truth
+(since SYS-75, driver sources are never added to `xnu/src/{bsd,iokit,libkern}/conf/files*`). `--check-sync` verifies
+that every driver source under `xnu/src/bsd/dev/nami/{qcom,periph}/` and `xnu/src/iokit/Kernel/arm/nami/qcom/` is
+claimed by a `kext.toml` and that `files*` contains zero monolithic driver entries.
 
 ### 3.4 Before you send it
 
 ```bash
 python3 tools/check-nami-abi.py --check
-python3 tools/layer-audit.py --check --source-only    # without --source-only after a full kernel build
+python3 tools/layer-audit.py --check --kexts dist/redfin-kexts   # or --source-only before building kexts
 python3 tools/xnu-diff-audit.py --check
 python3 tools/tests/test_nami_kext.py
 python3 tools/qemu-smoke.py
@@ -295,16 +296,17 @@ python3 tools/qemu-smoke.py
 
 ## 4. Build kexts
 
-Kexts link against a base kernel without drivers. Build that once (`REF` is a branch or commit; only committed code is built):
+Kexts link against the generic driverless base kernel (the sole XNU build mode since SYS-75). Build it once (`REF` is
+a branch or commit; only committed code is built):
 
 ```bash
-NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu REF
+tools/agent/localbuild/build.sh xnu REF
 ```
 
-`LB_SUFFIX` keeps the result apart from a full build of the same commit. Then build a phone's kexts:
+Then build a phone's kexts:
 
 ```bash
-python3 tools/build-device-kexts.py --device redfin --out dist/redfin-kexts              # all 17
+python3 tools/build-device-kexts.py --device redfin --out dist/redfin-kexts              # all 25
 python3 tools/build-device-kexts.py --device redfin --out dist/redfin-kexts --only NamiTouchSecTS   # one, in 1-3 s
 python3 tools/build-device-kexts.py --device sunfish --out dist/sunfish-kexts            # another phone
 ```
@@ -438,7 +440,7 @@ stops and names the command that makes it. The SDK takes XNU's headers from your
 |---|---|
 | A kext compiles against headers you did not expect | All worktrees share `~/redfin27-build/work/xnu-nodrivers`. Its headers are from whichever commit was built there last. Rebuild the driverless kernel from your branch |
 | `--xnu-build-dir` finds no headers | It wants the build slot itself (`.../xnu-nodrivers`), not the `build/` folder inside |
-| The kext links, but the full kernel build reports a duplicate sysctl | A sysctl defined both in `core/` and in a kext is not seen when linking the kext. Only the full build finds it |
+| Duplicate sysctl symbol between `core/` and a kext | `tools/nami-kext-link.py` refuses duplicate `_sysctl__*` OIDs across base kernel and kexts at prelink time |
 | Debug "poke" commands do nothing | Kexts are built without `CONFIG_NAMI_BRINGUP_DEBUG` |
 | Changing a `config/MASTER` file has no effect | Build once with `XNU_CLEAN=1` |
 | The kernel log says the ABI does not match | Kext and base kernel come from different releases. Take both from the same one |

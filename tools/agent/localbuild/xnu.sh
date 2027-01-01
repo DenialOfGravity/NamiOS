@@ -8,13 +8,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 R=$1 OUT=$2
-if [ -n "${XNU_SLOT_DIR:-}" ]; then
-	X=$XNU_SLOT_DIR
-elif [ "${NAMI_NO_DRIVERS:-0}" = 1 ]; then
-	X=$WORK/xnu-nodrivers
-else
-	X=$WORK/xnu
-fi
+X=${XNU_SLOT_DIR:-$WORK/xnu-nodrivers}
 SDK=${XNU_SDK_DIR:-$WORK/xnu-sdk}
 DST=$X/dst
 FR=$SDK
@@ -33,7 +27,7 @@ mkdir -p "$X" "$SDK" "$DST"
 if [ -n "${XNU_SLOTS:-}" ] && [ -z "${JOBS_FIXED:-}" ]; then
 	active_slots=0
 	for ((si=0; si<XNU_SLOTS; si++)); do
-		slk="$WORK/xnu-slot-$si.lock"
+		[ "$si" = 0 ] && slk="$WORK/xnu-nodrivers.lock" || slk="$WORK/xnu-nodrivers-slot-$si.lock"
 		[ -e "$slk" ] && ! flock -n "$slk" true 2>/dev/null && active_slots=$((active_slots + 1))
 	done
 	[ "$active_slots" -gt 1 ] && JOBS=$(( (JOBS + active_slots - 1) / active_slots ))
@@ -218,8 +212,8 @@ if [ "${XNU_CLEAN:-0}" = 1 ]; then rm -rf "$X/build"; fi
 rm -rf "$X"/build/xnu.obj/kernel.* "$DST"/System/Library/Kernels/kernel.*
 
 # Compiler or flags changed since the last build -> make does not notice: rebuild every object and the two libraries
-FLAGS_ID="$(sha1sum < "$XNU_CLANG" | cut -c1-12) $DARWIN_TRIPLE $CROSS_EXTRA_FLAGS $(sha1sum < "$CLT/bin/clang" | cut -c1-12)"
-[ "${NAMI_NO_DRIVERS:-0}" = 1 ] && FLAGS_ID="$FLAGS_ID nodrv=1"
+# Keep `nodrv=1` tag in FLAGS_ID (SYS-75: driverless base kernel is the sole build mode; preserves warm slot cache).
+FLAGS_ID="$(sha1sum < "$XNU_CLANG" | cut -c1-12) $DARWIN_TRIPLE $CROSS_EXTRA_FLAGS $(sha1sum < "$CLT/bin/clang" | cut -c1-12) nodrv=1"
 if [ "$(cat "$X/build/.lb-flags" 2>/dev/null)" != "$FLAGS_ID" ]; then
 	say "compiler/flags changed in slot: full slot rebuild ($FLAGS_ID)"
 	rm -rf "$X/build/xnu.obj" "$X/build/xnu.sym" "$DST"
@@ -328,7 +322,6 @@ KEEP=-k; [ "${XNU_KEEP_GOING:-1}" = 0 ] && KEEP=
 say "make install ($JOBS jobs, slot ${XNU_SLOT_IDX:-legacy}) -> $X/build/build.log"
 ( cd "$X/xnu" && make install -j"$JOBS" -Otarget $KEEP VERBOSE=YES SDKROOT=macosx \
 	TARGET_CONFIGS="$KERNEL_CONFIG $ARCH_CONFIG $MACHINE_CONFIG" CONCISE=0 LOGCOLORS=n BUILD_WERROR=0 BUILD_LTO=0 \
-	NAMI_NO_DRIVERS="${NAMI_NO_DRIVERS:-0}" \
 	SRCROOT="$X/xnu" OBJROOT="$X/build/xnu.obj" SYMROOT="$X/build/xnu.sym" DSTROOT="$DST" \
 	LD_KERNEL_LIBS="$DST/usr/local/lib/kernel/libcc_kext.a" "${LINUX_ARGS[@]}" ) > "$X/build/build.log" 2>&1
 rc=$?

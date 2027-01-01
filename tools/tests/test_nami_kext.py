@@ -957,13 +957,13 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                     self.assertTrue(text_va <= ctor_va < text_va + text_sz)
 
     def test_build_and_prelink_corecrypto_and_amfi_kexts(self):
-        """SYS-33/SYS-38: Compile & prelink generic NamiCoreCrypto.kext + NamiAMFI.kext against NAMI_NO_DRIVERS=1."""
+        """SYS-33/SYS-38/SYS-75: Compile & prelink generic NamiCoreCrypto.kext + NamiAMFI.kext against base kernel."""
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
-        # Always verify kexts/ + devices/redfin/kexts.toml <-> XNU config_nami_{drivers,corecrypto,amfi} sync
+        # SYS-75: zero monolithic driver entries remain in XNU conf/files*, and kexts/ claims every on-disk driver.
         _, resolved = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
         declared = {s for kd in resolved for s in kd["_repo_rel_sources"]}
-        xnu_ext = bdk.list_xnu_config_nami_drivers(REPO_ROOT)
-        self.assertEqual(declared, xnu_ext)
+        self.assertEqual(bdk.list_xnu_config_nami_drivers(REPO_ROOT), set())
+        self.assertTrue(bdk.list_on_disk_driver_sources(REPO_ROOT).issubset(declared))
 
         try:
             mk_kext.find_toolchain()

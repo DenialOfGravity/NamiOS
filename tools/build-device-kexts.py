@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build all drop-in `.kext` bundles selected in `devices/<device>/kexts.toml`
-from the central `kexts/` registry and validate them together against a
-zero-driver `NAMI_NO_DRIVERS=1` base kernel (SYS-31/SYS-34/SYS-38).
+from the central `kexts/` registry and validate them together against the
+generic driverless base kernel (SYS-31/SYS-34/SYS-38/SYS-75).
+
+`kexts/**/kext.toml` is the single source of truth for driver sources.
 
 Usage:
   python3 tools/build-device-kexts.py --all-devices --check-sync
@@ -50,31 +52,79 @@ def _load_mod(name: str, path: Path):
 
 VALID_KEXT_CLASSES = ("portable", "build-bound")
 
-EXTERNAL_KEXT_OPTIONS = (
+FORBIDDEN_XNU_KEXT_OPTIONS = (
     "config_nami_drivers",
     "config_nami_corecrypto",
     "config_nami_amfi",
 )
+# Backward-compatible alias for callers/tests inspecting retired monolithic options.
+EXTERNAL_KEXT_OPTIONS = FORBIDDEN_XNU_KEXT_OPTIONS
+
+FORBIDDEN_XNU_DRIVER_PREFIXES = (
+    "bsd/dev/nami/qcom/",
+    "bsd/dev/nami/periph/",
+    "iokit/Kernel/arm/nami/qcom/",
+)
+
+FORBIDDEN_XNU_DRIVER_FILES = frozenset({
+    "bsd/kern/nami_amfi.c",
+    "iokit/Kernel/arm/nami/NamiAMFI.cpp",
+    "iokit/Kernel/arm/nami/NamiEntitlements.cpp",
+    "libkern/crypto/nami_corecrypto.c",
+})
+
+IN_TREE_DRIVER_DIRS = (
+    "xnu/src/bsd/dev/nami/qcom",
+    "xnu/src/bsd/dev/nami/periph",
+    "xnu/src/iokit/Kernel/arm/nami/qcom",
+)
+DRIVER_SOURCE_EXTS = (".c", ".cpp", ".s", ".S")
+
+
+def list_forbidden_xnu_driver_entries(repo_root: Path = REPO_ROOT) -> set[str]:
+    """Return any forbidden monolithic driver entries remaining in XNU conf/files* (must be empty)."""
+    out: set[str] = set()
+    for rel_dir in (
+        "xnu/src/bsd/conf",
+        "xnu/src/iokit/conf",
+        "xnu/src/libkern/conf",
+    ):
+        cdir = repo_root / rel_dir
+        if not cdir.is_dir():
+            continue
+        for p in sorted(cdir.glob("files*")):
+            if not p.is_file():
+                continue
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                tokens = s.split()
+                src = tokens[0]
+                if (
+                    any(opt in tokens[1:] for opt in FORBIDDEN_XNU_KEXT_OPTIONS)
+                    or src.startswith(FORBIDDEN_XNU_DRIVER_PREFIXES)
+                    or src in FORBIDDEN_XNU_DRIVER_FILES
+                ):
+                    out.add(f"xnu/src/{src}")
+    return out
 
 
 def list_xnu_config_nami_drivers(repo_root: Path = REPO_ROOT) -> set[str]:
-    """Return every source path tagged for external drop-in kext extraction in XNU conf/files*."""
+    """Return any leftover monolithic driver entries in XNU conf/files* (expected empty since SYS-75)."""
+    return list_forbidden_xnu_driver_entries(repo_root)
+
+
+def list_on_disk_driver_sources(repo_root: Path = REPO_ROOT) -> set[str]:
+    """Return every driver source file under xnu/src/{bsd/dev/nami/{qcom,periph},iokit/Kernel/arm/nami/qcom}/."""
     out: set[str] = set()
-    for rel_conf in (
-        "xnu/src/bsd/conf/files",
-        "xnu/src/iokit/conf/files.arm64",
-        "xnu/src/libkern/conf/files",
-    ):
-        p = repo_root / rel_conf
-        if not p.is_file():
+    for rel_dir in IN_TREE_DRIVER_DIRS:
+        d = repo_root / rel_dir
+        if not d.is_dir():
             continue
-        for line in p.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            tokens = s.split()
-            if any(opt in tokens[1:] for opt in EXTERNAL_KEXT_OPTIONS):
-                out.add(f"xnu/src/{tokens[0]}")
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and p.suffix in DRIVER_SOURCE_EXTS:
+                out.add(p.relative_to(repo_root).as_posix())
     return out
 
 
@@ -432,13 +482,21 @@ def _check_xnu_sync(
     *,
     repo_root: Path,
 ) -> None:
-    xnu_drivers = list_xnu_config_nami_drivers(repo_root)
-    missing = sorted(xnu_drivers - declared_sources)
-    extra = sorted(declared_sources - xnu_drivers)
-    if missing or extra:
+    """Enforce SYS-75 single source of truth:
+    1. Zero driver / config_nami_{drivers,corecrypto,amfi} entries in xnu/src/{bsd,iokit,libkern}/conf/files*.
+    2. Every driver source under qcom/, periph/, and iokit/Kernel/arm/nami/qcom/ is claimed by a kexts/**/kext.toml.
+    """
+    forbidden = sorted(list_forbidden_xnu_driver_entries(repo_root))
+    if forbidden:
         raise RuntimeError(
-            f"{label} out of sync with config_nami_{{drivers,corecrypto,amfi}}: "
-            f"missing={missing} extra={extra}"
+            f"forbidden monolithic driver entries remain in xnu/src/*/conf/files* "
+            f"(kexts/**/kext.toml is the single source of truth): {forbidden}"
+        )
+    on_disk = list_on_disk_driver_sources(repo_root)
+    unclaimed = sorted(on_disk - declared_sources)
+    if unclaimed:
+        raise RuntimeError(
+            f"{label}: unclaimed driver source(s) on disk not declared in kexts/**/kext.toml: {unclaimed}"
         )
 
 
@@ -460,7 +518,7 @@ def check_device_kexts_sync(
     repo_root: Path = REPO_ROOT,
     registry: dict[str, dict] | None = None,
 ) -> dict:
-    """Fast host-only check: registry valid, device kexts.toml valid with dep closure, and XNU config_nami_* in sync."""
+    """Fast host-only check: registry valid, device kexts.toml valid with dep closure, zero monolithic entries in files*, and every on-disk driver claimed."""
     if registry is None and (repo_root / "kexts").is_dir():
         registry = load_kext_registry(repo_root)
 
@@ -471,16 +529,16 @@ def check_device_kexts_sync(
 
     _check_links(kext_defs, str(manifest_path), repo_root=repo_root)
 
-    if device == "redfin":
+    if registry is not None:
+        in_tree_sources = {
+            rel
+            for kd in registry.values()
+            if kd.get("in_tree", True)
+            for rel in kd["_repo_rel_sources"]
+        }
+        _check_xnu_sync(in_tree_sources, str(repo_root / "kexts"), repo_root=repo_root)
+    elif device == "redfin":
         _check_xnu_sync(declared_sources, str(manifest_path), repo_root=repo_root)
-        if registry is not None:
-            in_tree_sources = {
-                rel
-                for kd in registry.values()
-                if kd.get("in_tree", True)
-                for rel in kd["_repo_rel_sources"]
-            }
-            _check_xnu_sync(in_tree_sources, str(repo_root / "kexts"), repo_root=repo_root)
 
     return {
         "device": device,
@@ -696,9 +754,18 @@ def build_device_kexts(
     pack, all_kext_defs = resolve_device_kexts(device, repo_root=repo_root, registry=registry)
     all_kext_by_name = {kd["name"]: kd for kd in all_kext_defs}
 
-    if verify_sync and device == "redfin":
-        declared_sources = {rel for kd in all_kext_defs for rel in kd["_repo_rel_sources"]}
-        _check_xnu_sync(declared_sources, str(manifest_path), repo_root=repo_root)
+    if verify_sync:
+        if registry is not None:
+            reg_sources = {
+                rel
+                for kd in registry.values()
+                if kd.get("in_tree", True)
+                for rel in kd["_repo_rel_sources"]
+            }
+            _check_xnu_sync(reg_sources, str(repo_root / "kexts"), repo_root=repo_root)
+        elif device == "redfin":
+            declared_sources = {rel for kd in all_kext_defs for rel in kd["_repo_rel_sources"]}
+            _check_xnu_sync(declared_sources, str(manifest_path), repo_root=repo_root)
 
     if only:
         wanted = set(only)
@@ -944,7 +1011,7 @@ def main() -> int:
     ap.add_argument(
         "--check-sync",
         action="store_true",
-        help="fast source-only check that kexts/ registry, kexts.toml dep closure, SemVer/ABI, paths, and XNU conf/files* are in sync",
+        help="fast source-only check that kexts/ registry covers all on-disk drivers, XNU conf/files* has zero driver entries, and kexts.toml dep closure & SemVer/ABI are valid",
     )
     ap.add_argument(
         "--check-versions",
@@ -962,11 +1029,11 @@ def main() -> int:
         help="base git tag or commit ref for --check-versions / --bump-versions (default: latest v* tag)",
     )
     ap.add_argument("--dry-run", action="store_true", help="preview --bump-versions without editing files")
-    ap.add_argument("--kernel", type=Path, default=None, help="NAMI_NO_DRIVERS=1 base kernel for strict check")
+    ap.add_argument("--kernel", type=Path, default=None, help="generic base kernel for strict prelink check")
     ap.add_argument("--build-id-kind", choices=("auto", "abi-hash", "uuid"), default="auto",
                     help="build-bound stamp mode (default: auto = kind=2 ABI_HASH with kind=1 fallback)")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS")
-    ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_*")
+    ap.add_argument("--no-sync-check", action="store_true", help="skip checking registry/on-disk driver sync and XNU files* cleanliness")
     ap.add_argument(
         "--only",
         action="append",

@@ -223,7 +223,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/agent/localbuild/env.sh`](../tools/agent/localbuild/env.sh) | Sourced by setup.sh and build.sh: where everything lives on the build host. |
 | [`tools/agent/localbuild/tc.py`](../tools/agent/localbuild/tc.py) | Run one step of UniXNU's scripts/linux/setup-toolchain.py as the user, into our prefix (no root, no /usr/bin shims). |
 | [`tools/agent/localbuild/diag.sh`](../tools/agent/localbuild/diag.sh) | Scratch commands that the agent action build-diag runs in the build environment; edit it for the question at hand. |
-| [`tools/build-device-kexts.py`](../tools/build-device-kexts.py) | Build all drop-in `.kext` bundles selected in `devices/<device>/kexts.toml` from the central `kexts/` registry and validate them together against a zero-driver `NAMI_NO_DRIVERS=1` base kernel |
+| [`tools/build-device-kexts.py`](../tools/build-device-kexts.py) | Build all drop-in `.kext` bundles selected in `devices/<device>/kexts.toml` from the central `kexts/` registry and validate them together against the generic driverless base kernel |
 | [`tools/mk-nami-kext.py`](../tools/mk-nami-kext.py) | Compile one or more C/C++ NamiOS driver sources into a standalone relocatable ARM64 Mach-O `.kext` binary |
 | [`tools/nami-kext-link.py`](../tools/nami-kext-link.py) | Host-side drop-in kext prelinker & validator for NamiOS (SYS-29). |
 | [`tools/nami_abi_hash.py`](../tools/nami_abi_hash.py) | Deterministic DWARF type-layout ABI hashing for NamiOS KPI v2 Tier B (SYS-74). |
@@ -267,7 +267,7 @@ Built by `phone/tools/build.sh`.
 | Tool | What it does |
 |---|---|
 | [`tools/validate-repo.py`](../tools/validate-repo.py) | Validate repository integrity, patch sequences, and script syntax. |
-| [`tools/layer-audit.py`](../tools/layer-audit.py) | Keep the NamiOS kernel layers separable (AGENTS.md "Keep layers separable"; task SYS-12). |
+| [`tools/layer-audit.py`](../tools/layer-audit.py) | Keep the NamiOS kernel layers separable (AGENTS.md "Keep layers separable"; task SYS-12, SYS-75). |
 | [`tools/nami_links.py`](../tools/nami_links.py) | Rules for the links between driver kexts (SYS-62), used by layer-audit.py and build-device-kexts.py. |
 | [`tools/check-nami-abi.py`](../tools/check-nami-abi.py) | Static ABI versioning coverage audit for NamiOS driver registration interfaces (SYS-23). |
 | [`tools/check-kext-ifaces.py`](../tools/check-kext-ifaces.py) | Compare `nami.debug.ifaces` from a booted phone against what each kext declares in `kext.toml` (SYS-61 step 5). |

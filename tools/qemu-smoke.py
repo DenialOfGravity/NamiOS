@@ -104,18 +104,17 @@ def ensure_shim(shim_path: Path, rebuild: bool) -> Path:
 
 def build_nodrivers_kernel(out_dir: Path) -> Path:
     xnu_sh = REPO_ROOT / "tools" / "agent" / "localbuild" / "xnu.sh"
-    lock_file = Path.home() / "redfin27-build" / "work" / "xnu-slot-0.lock"
+    lock_file = Path.home() / "redfin27-build" / "work" / "xnu-nodrivers.lock"
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env["NAMI_NO_DRIVERS"] = "1"
     cmd = ["flock", "-w", "600", str(lock_file), "bash", str(xnu_sh), str(REPO_ROOT), str(out_dir)]
-    print("[qemu-smoke] building NAMI_NO_DRIVERS=1 kernel...", flush=True)
+    print("[qemu-smoke] building driverless base kernel...", flush=True)
     t0 = time.monotonic()
     r = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=False)
     if r.returncode != 0:
-        raise RuntimeError(f"NAMI_NO_DRIVERS=1 build failed (rc={r.returncode})")
-    print(f"[qemu-smoke] NAMI_NO_DRIVERS=1 build ok in {time.monotonic() - t0:.1f}s", flush=True)
+        raise RuntimeError(f"base kernel build failed (rc={r.returncode})")
+    print(f"[qemu-smoke] base kernel build ok in {time.monotonic() - t0:.1f}s", flush=True)
     kpath = out_dir / "kernel.development.nami.gz"
     if not kpath.is_file():
         raise RuntimeError(f"expected kernel not found: {kpath}")

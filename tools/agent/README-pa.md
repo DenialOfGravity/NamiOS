@@ -51,7 +51,7 @@ one action; this file has the details that don't fit there. All scripts of the r
 - `pa27 shot --panel`: reads staged MDP/DPU layers directly, resolving Display SMMU IOVAs (`< 0x80000000`) via
   `apps_smmu` page tables and decoding semi-planar `NV12`/`NV21` VIG layers into BGRA (`tools/agent/mdp-layers.py`).
 - **Deprecated commands (kept for backwards compatibility only):**
-  - `pa27 cycle`: monolithic full-XNU build-boot loop — **superseded by `pa27 kext-cycle`** for driver/kext work.
+  - `pa27 cycle`: **retired in SYS-75** (monolithic full-XNU builds removed; use `pa27 kext-cycle <KEXT>` for driver/kext work or `pa27 boot NAME --reboot` for base-kernel images).
   - `pa27 fallback`: **retired in SYS-10** (SweetMetal2 and the dispatcher were removed; NamiMetal is the only driver).
   - `pa27 lock`: **retired in HK-05** (use automatic resource locks, `pa27 run --class ...`, or `pa27 lease acquire`).
 - Locks (`HK-05`, `tools/agent/palock.py`, `/tmp/pa-locks/`): ordered resource-scoped `flock`s (`train`, `perf`,

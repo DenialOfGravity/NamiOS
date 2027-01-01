@@ -89,7 +89,7 @@ def default_xnu_build_dir() -> Path | None:
     env_dir = os.environ.get("NAMI_XNU_BUILD_DIR")
     if env_dir and Path(env_dir).is_dir():
         return Path(env_dir)
-    for name in ("xnu-nodrivers", "xnu-slot-0", "xnu-slot-1"):
+    for name in ("xnu-nodrivers", "xnu-nodrivers-slot-1"):
         cand = Path.home() / "redfin27-build" / "work" / name
         if (cand / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
             return cand

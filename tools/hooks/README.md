@@ -14,8 +14,8 @@ Git hooks for every checkout of this repo. Enable once per clone (worktrees shar
   `NAMI_SKIP_AGENT_CHECK=1`). Nothing is committed while `secret-scan.py` reports findings.
 - `pre-merge-commit` (+ `pre-commit` for a merge finished after conflicts): `git merge task/<ID>` (including sub-branches
   like `task/SYS-60-steps4-5`, canonicalized to `SYS-60`) into `main` runs `tools/agent/track.py merge-check <ID>`,
-  single-build `layer-audit.py --check --kexts DIR --staged` (auditing fresh `NAMI_NO_DRIVERS=1` base + all `.kext`
-  Mach-Os without needing a second monolithic `xnu-slot-0` build), `check-nami-abi.py --check`, and
+  kext-native `layer-audit.py --check [--kexts DIR] --staged` (auditing the driverless base kernel + all `.kext`
+  Mach-Os, auto-discovering `NAMI_KEXTS_DIR` or the newest built pack when omitted), `check-nami-abi.py --check`, and
   `build-device-kexts.py --all-devices --check-sync`. `pa27 checkpoint <ID> "merged: ..." --state done` runs `merge-check` too.
 - `pre-push` also refuses a push that would publish:
   1. `archive/*` tags, `refs/archive/*`, or `priv*` / `scratch/*` branches,

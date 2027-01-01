@@ -21,7 +21,7 @@
  *        nami_kext_run_mod_init() runs accepted kexts' C++ OSMetaClass ctors.
  *   6. core/nami_startup.c:
  *        Feeds accepted __nami_iokit_pub, __nami_rootdev, and __nami_init
- *        (merged and sorted by (rank, name) with built-in entries).
+ *        (merged and sorted by (rank, name) with base-kernel core/ entries).
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 

@@ -412,7 +412,7 @@ extern "C" int cpp_header_smoke(void) {
         for kp in sorted(kdir.glob("*.kext")):
             pk = nkl.parse_kext(kp)
             meta = nkl.read_kext_meta(kp)
-            name = pk.name
+            name = meta["name"]
             mod_sz = sum(s.size for s in pk.sections if s.sectname == "__mod_init_func")
             pub_sz = sum(s.size for s in pk.sections if s.sectname == "__nami_iokit_pub")
             if mod_sz > 0:

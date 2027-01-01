@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A/B windows of system sleep on the cable (tasks/PWR-24.md).
-sleep-ab.py UUID8 KEY --out DIR --task ID [--secs 90] [--order 0110] [--mask 23]
+sleep-ab.py UUID8 KEY --out DIR --task ID [--secs 90] [--order 0110|7,15,15,7] [--mask 23]
 Screen off and nobody using the phone; stops when the first two windows had no sleep at all.
 Every window sleeps through nami.sched.sleep_on_ac=SECS, which ends by itself. Only KEY and nami.sched.syssleep_wake
 are changed; both go back by name, with a read-back, on every exit."""
@@ -159,12 +159,33 @@ def report(a, b, val, secs):
     return val, d, {k: n - k0.get(k, 0) for k, n in k1.items() if n > k0.get(k, 0)}, pk[1] - pk[0]
 
 
+def parse_order(spec):
+    """Parse --order into a list of non-negative ints.
+
+    Accepts comma-separated decimal values (e.g. '7,15,15,7') for multi-digit
+    bitmasks as well as legacy single-digit strings of 0..7 (e.g. '0110', '7337').
+    """
+    if not isinstance(spec, str) or not spec:
+        raise ValueError('empty --order')
+    if ',' in spec:
+        parts = [s.strip() for s in spec.split(',')]
+        if not parts or any(not re.fullmatch(r'[0-9]+', s) for s in parts):
+            raise ValueError(f'bad --order {spec!r}: expected comma-separated integers (e.g. 7,15,15,7)')
+        vals = [int(s) for s in parts]
+        if any(v > 0xffff for v in vals):
+            raise ValueError(f'bad --order {spec!r}: value out of range')
+        return vals
+    if re.fullmatch(r'[0-7]+', spec):
+        return [int(c) for c in spec]
+    raise ValueError(f'bad --order {spec!r}: use digits 0-7 or comma-separated integers (e.g. 7,15,15,7)')
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('uuid')
     p.add_argument('key', choices=KEYS)
     p.add_argument('--secs', type=int, default=90)
-    p.add_argument('--order', default='0110')
+    p.add_argument('--order', default='0110', help='single digits 0-7 (e.g. 7337) or comma-separated ints (e.g. 7,15,15,7)')
     p.add_argument('--mask', type=int, default=23)
     p.add_argument('--out', required=True)
     p.add_argument('--task', required=True, help='the lease is taken in this name')
@@ -172,8 +193,12 @@ def main():
     p.add_argument('--step', type=int, default=10)
     a = p.parse_args()
     least = 1 if TOOL != 'pa27' else 20
-    if not least <= a.secs <= 180 or not re.fullmatch('[0-7]+', a.order):
-        sys.exit('bad --secs or --order')
+    try:
+        order = parse_order(a.order)
+    except ValueError as e:
+        sys.exit(str(e))
+    if not least <= a.secs <= 180:
+        sys.exit('bad --secs')
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     if len(a.uuid) < 8 or not get('kern.uuid').upper().startswith(a.uuid.upper()):
@@ -191,22 +216,22 @@ def main():
         sys.exit('no lease: ' + o[-200:])
     orig, rows = {}, []
     try:
-        for k, v in ((WAKE, a.mask), (a.key, int(a.order[0]))):
+        for k, v in ((WAKE, a.mask), (a.key, order[0])):
             orig[k] = num(k)
             setk(k, v)
-        for i, c in enumerate(a.order):
+        for i, v in enumerate(order):
             pa27('lease', 'renew', a.task, '--ttl', ttl)
-            if num(a.key) != int(c):
-                setk(a.key, int(c))
+            if num(a.key) != v:
+                setk(a.key, v)
             time.sleep(3)
-            x = grab(f'{a.out}/{i}-{c}-before')
+            x = grab(f'{a.out}/{i}-{v}-before')
             rc, o = pa27('sh', f'{SC} {AC} {a.secs}')
             if rc:
                 raise RuntimeError('window did not start: ' + o[-200:])
             time.sleep(a.secs + 5)
             if num(AC):
                 raise RuntimeError('window did not end')
-            rows.append(report(x, grab(f'{a.out}/{i}-{c}-after'), c, a.secs))
+            rows.append(report(x, grab(f'{a.out}/{i}-{v}-after'), v, a.secs))
             if len(rows) == 2 and not any(x[1]['sleeps'] for x in rows):
                 raise RuntimeError('no sleep in two windows: screen on, phone in use, or something holds sleep off')
     finally:

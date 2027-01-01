@@ -67,6 +67,8 @@ scale = 1000
 power = [28800, 11400, 1]
 volup = [51300, 10500, 1]
 voldown = [62200, 10500, 1]
+# Boot shim SPMI PMIC GPIO fallback when ABL strips DTBO gpio-keys: [sid, gpio_base, active_low] (PM8150L GPIO5).
+pmic_volup = [4, 0xc400, 1]
 
 # Declarative ADT hardware feature presentation (drives /arm-io/isp, /product/camera, /product/haptics,
 # /arm-io/mesa, and /backlight in tools/mkadt.py without hardcoded Pixel 5 flags).

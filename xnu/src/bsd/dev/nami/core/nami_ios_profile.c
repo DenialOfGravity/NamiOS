@@ -20,6 +20,7 @@
 #include <mach/vm_attributes.h>
 #include <os/atomic_private.h>
 #include <pexpert/device_tree.h>
+#include <pexpert/arm64/nami_board.h>
 #include <vm/vm_map.h>
 #include <vm/vm_map_xnu.h>
 #include "nami_sysctl.h"
@@ -35,6 +36,10 @@ extern uint64_t sweet_current_task_main_macho(void);    /* osfmk/platform/nami/n
 static SECURITY_READ_ONLY_LATE(struct nami_ios_site) ios_sites[NAMI_IOS_MAX_SITES];
 static SECURITY_READ_ONLY_LATE(uint32_t) ios_nsites;
 static SECURITY_READ_ONLY_LATE(char) ios_build[16] = "none";
+static SECURITY_READ_ONLY_LATE(char) ios_baseband[32] = "";
+static SECURITY_READ_ONLY_LATE(bool) ios_baseband_present;
+static SECURITY_READ_ONLY_LATE(struct nami_ios_fp_cfg) ios_fp_cfg;
+static SECURITY_READ_ONLY_LATE(bool) ios_fp_cfg_valid;
 
 /* the last result per feature, for the sysctl */
 #define IOS_MAX_TRIED   24
@@ -49,29 +54,76 @@ nami_ios_profile_init(void)
 	void const *data;
 	unsigned int size;
 
-	if (SecureDTLookupEntry(NULL, "/chosen/nami-ios", &node) != kSuccess) {
-		return;
+	if (SecureDTLookupEntry(NULL, "/chosen/nami-ios", &node) == kSuccess) {
+		if (SecureDTGetProperty(node, "build", &data, &size) == kSuccess && size > 1) {
+			strlcpy(ios_build, data, MIN(sizeof(ios_build), size));
+		}
+		if (SecureDTGetProperty(node, "baseband-chipset", &data, &size) == kSuccess && data != NULL) {
+			ios_baseband_present = true;
+			if (size > 0) {
+				strlcpy(ios_baseband, data, MIN(sizeof(ios_baseband), size));
+			}
+		}
+		if (SecureDTGetProperty(node, "fairplay", &data, &size) == kSuccess && data != NULL) {
+			struct nami_ios_fp_cfg fp;
+			if (nami_ios_fp_cfg_check(data, size, &fp)) {
+				ios_fp_cfg = fp;
+				ios_fp_cfg_valid = true;
+			}
+		}
+		if (SecureDTGetProperty(node, "sites", &data, &size) == kSuccess) {
+			int n = nami_ios_blob_check(data, size);
+			if (n > 0) {
+				memcpy(ios_sites, (const uint8_t *)data + sizeof(struct nami_ios_blob_hdr),
+				    (size_t)n * sizeof(ios_sites[0]));
+				ios_nsites = (uint32_t)n;
+			}
+		}
 	}
-	if (SecureDTGetProperty(node, "build", &data, &size) == kSuccess && size > 1) {
-		strlcpy(ios_build, data, MIN(sizeof(ios_build), size));
-	}
-	if (SecureDTGetProperty(node, "sites", &data, &size) != kSuccess) {
-		return;
-	}
-	int n = nami_ios_blob_check(data, size);
-	if (n > 0) {
-		memcpy(ios_sites, (const uint8_t *)data + sizeof(struct nami_ios_blob_hdr), (size_t)n * sizeof(ios_sites[0]));
-		ios_nsites = (uint32_t)n;
+	if (!ios_baseband_present &&
+	    SecureDTLookupEntry(NULL, "/product", &node) == kSuccess &&
+	    SecureDTGetProperty(node, "baseband-chipset", &data, &size) == kSuccess && data != NULL) {
+		ios_baseband_present = true;
+		if (size > 0) {
+			strlcpy(ios_baseband, data, MIN(sizeof(ios_baseband), size));
+		}
 	}
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, nami_ios_profile_init);
+
+const char *
+nami_ios_baseband_chipset(void)
+{
+	return ios_baseband_present ? ios_baseband : "";
+}
+
+enum nami_bb_patch_mode
+nami_ios_baseband_patch_mode(void)
+{
+	bool is_qcom = nami_ios_soc_is_qcom(nami_board_soc());
+	return nami_ios_classify_baseband(ios_baseband_present ? ios_baseband : NULL, is_qcom);
+}
+
+bool
+nami_ios_fairplay_cfg(struct nami_ios_fp_cfg *out)
+{
+	if (!ios_fp_cfg_valid) {
+		return false;
+	}
+	if (out != NULL) {
+		*out = ios_fp_cfg;
+	}
+	return true;
+}
 
 /* What this image is, for a log that was read off the phone (installer/report.py parses the line). */
 __startup_func
 static void
 nami_ios_profile_announce(void)
 {
-	printf("NAMI IOS: image for iOS build %s, %u sites, kernel uuid %s\n", ios_build, ios_nsites, kernel_uuid_string);
+	printf("NAMI IOS: image for iOS build %s, %u sites, bb=%s (mode=%u), fp=%s, kernel uuid %s\n",
+	    ios_build, ios_nsites, ios_baseband_present ? (ios_baseband[0] ? ios_baseband : "none") : "default",
+	    (unsigned)nami_ios_baseband_patch_mode(), ios_fp_cfg_valid ? "dt" : "fallback", kernel_uuid_string);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, nami_ios_profile_announce);
 

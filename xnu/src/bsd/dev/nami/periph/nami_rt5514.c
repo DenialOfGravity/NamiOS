@@ -319,20 +319,42 @@ rt_fdt_find_i2c(uint64_t *se_pa, uint8_t *i2c_addr)
 static void
 nami_rt5514_startup(void)
 {
-	struct nami_audio_cfg acfg;
+	char codec_name[32];
 	bool board_wants = false;
 	bool fdt_present = false;
 
-	if (nami_board_audio_cfg(&acfg)) {
-		board_wants = (strcmp(acfg.mic_codec, "rt5514") == 0);
-		if (board_wants) {
-			rt_i2c_addr = (uint8_t)acfg.mic_codec_addr;
-			if (acfg.mic_codec_reset_pin != 0) {
-				rt_reset_pin = acfg.mic_codec_reset_pin;
-				rt_has_reset_pin = true;
+	codec_name[0] = '\0';
+	if (nami_board_prop_str("audio-mic-codec", codec_name, sizeof(codec_name)) &&
+	    strcmp(codec_name, "rt5514") == 0) {
+		board_wants = true;
+		uint32_t v = 0, sid = 0, periph = 0;
+		bool got_explicit = false;
+		if (nami_board_prop_u32("audio-mic-codec-addr", &v)) {
+			rt_i2c_addr = (uint8_t)v;
+			got_explicit = true;
+		}
+		if (nami_board_prop_u32("audio-mic-codec-reset-pin", &v) && v != 0) {
+			rt_reset_pin = v;
+			rt_has_reset_pin = true;
+			got_explicit = true;
+		}
+		if (nami_board_prop_u32_pair("audio-mic-codec-ldo", &sid, &periph)) {
+			rt_ldo_sid = sid;
+			rt_ldo_periph = periph;
+			got_explicit = true;
+		}
+		if (!got_explicit) {
+			/* Fallback for older ADTs that only carry packed audio-cfg. */
+			struct nami_audio_cfg acfg;
+			if (nami_board_audio_cfg(&acfg)) {
+				rt_i2c_addr = (uint8_t)acfg.mic_codec_addr;
+				if (acfg.mic_codec_reset_pin != 0) {
+					rt_reset_pin = acfg.mic_codec_reset_pin;
+					rt_has_reset_pin = true;
+				}
+				rt_ldo_sid = acfg.mic_codec_ldo_sid;
+				rt_ldo_periph = acfg.mic_codec_ldo_periph;
 			}
-			rt_ldo_sid = acfg.mic_codec_ldo_sid;
-			rt_ldo_periph = acfg.mic_codec_ldo_periph;
 		}
 	}
 	if (nami_fdt_available()) {

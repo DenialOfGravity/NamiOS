@@ -103,7 +103,11 @@ class IosProfileTest(unittest.TestCase):
         features = {s['feature']: s for s in ip.load_sites()}
         for p in PROFILES:
             d = tomllib.loads(p.read_text())
-            self.assertEqual(ip.dump(d['ios']['version'], d['ios']['build'], d['image']), p.read_text(), f'{p}: edited by hand?')
+            self.assertEqual(
+                ip.dump(d['ios']['version'], d['ios']['build'], d['image'], fairplay=d.get('fairplay')),
+                p.read_text(),
+                f'{p}: edited by hand?',
+            )
             self.assertEqual(p.relative_to(REPO).as_posix(), ip.profile_rel(d['ios']['version'], d['ios']['build']))
             want = []
             for im in d['image']:

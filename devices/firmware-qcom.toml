@@ -4,16 +4,27 @@
 # `base = "qcom"`: its [stock] and [phone] keys and its [[files]] of the same id then replace the ones here, and
 # `leave_out = ["id", ...]` drops some. Without `base` it stands alone. docs/porting-to-your-device.md explains it.
 #
+# Supported [stock].layout presets for Qualcomm phones from different vendors (SYS-68):
+#   - layout = "google-factory" (default here): Google Pixel factory ZIP containing a nested
+#     `image-{codename}-*.zip` (`vendor.img`) plus a `radio-{codename}-*.img` FBPK/FAT radio image.
+#   - layout = "flat-images": Flat fastboot/OTA archive or unpacked folder (OnePlus, Xiaomi, Nothing,
+#     Motorola, etc.) with `image_zip = ""`, `vendor = "vendor.img"`, and `modem = "modem.img"`
+#     (override `modem = "NON-HLOS.bin"` when a vendor names its FAT modem image `NON-HLOS.bin`).
+#   - layout = "phone-only": No downloadable archive (`archive = ""`, `image_zip = ""`, `modem = ""`);
+#     the installer pulls firmware directly from the phone's `vendor`, `modem`, and `persist` partitions.
+# Any explicit key under [stock] in a device's `firmware.toml` overrides the chosen layout preset.
+#
 # {codename} is the phone's codename. {gpu} stands for gpu_boot_files in its device.toml. Only names are listed here;
-# the files themselves belong to Google and Qualcomm and stay out of git.
+# the files themselves belong to the OEM and Qualcomm and stay out of git.
 
 [stock]
+layout = "google-factory"
 source = "Google"
 url = "https://developers.google.com/android/images#{codename}"
-archive = "{codename}-*-factory-*.zip"    # what the user downloads
-image_zip = "image-{codename}-*.zip"      # the ZIP inside it with the vendor image; "" when that is directly in the archive
+archive = "{codename}-*-factory-*.zip"    # what the user downloads; "" for phone-only pull
+image_zip = "image-{codename}-*.zip"      # nested ZIP with vendor.img; "" when flat or in a folder
 vendor = "vendor.img"                     # ext4, sparse or not
-modem = "radio-{codename}-*.img"          # a FAT image, or a Google radio pack with one; "" when there is none
+modem = "radio-{codename}-*.img"          # FAT image, NON-HLOS.bin, or Google FBPK radio pack; "" when none
 
 [phone]
 modem = "modem"         # partition with the modem's files, in the slot in use; "" when there is none

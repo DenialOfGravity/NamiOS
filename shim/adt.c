@@ -295,6 +295,34 @@ int adt_board_u32_cells(uintptr_t adt, uint32_t adt_size, const char *prop_name,
 	return 0;
 }
 
+int adt_board_u32_triple(uintptr_t adt, uint32_t adt_size, const char *prop_name,
+			 uint32_t *a, uint32_t *b, uint32_t *c)
+{
+	uint8_t buf[12];
+	uint32_t len = 0;
+	if (!adt_read_chosen_child_prop(adt, adt_size, "nami-board", prop_name, buf, sizeof(buf), &len))
+		return 0;
+	if (len == 4U) {
+		if (a) *a = rd_le32((uintptr_t)buf);
+		if (b) *b = 0;
+		if (c) *c = 0;
+		return 1;
+	}
+	if (len == 8U) {
+		if (a) *a = rd_le32((uintptr_t)buf);
+		if (b) *b = rd_le32((uintptr_t)(buf + 4));
+		if (c) *c = 0;
+		return 2;
+	}
+	if (len == 12U) {
+		if (a) *a = rd_le32((uintptr_t)buf);
+		if (b) *b = rd_le32((uintptr_t)(buf + 4));
+		if (c) *c = rd_le32((uintptr_t)(buf + 8));
+		return 3;
+	}
+	return 0;
+}
+
 static void memmove_dev(uintptr_t dst, uintptr_t src, uint32_t len)
 {
 	if (dst == src || len == 0)

@@ -90,14 +90,72 @@ static volatile int camlog_fd = -1;
 static off_t camlog_size;
 static char camlog_path[256];
 
+static pthread_once_t camera_tb_once = PTHREAD_ONCE_INIT;
+static mach_timebase_info_data_t camera_tb_cached;
+
+static uint64_t
+camera_gcd_u64(uint64_t a, uint64_t b)
+{
+	while (b != 0) {
+		uint64_t t = a % b;
+		a = b;
+		b = t;
+	}
+	return a ? a : 1;
+}
+
+/*
+ * Resolve camera host timebase (SYS-68): honors optional sysctl `nami.cam.timebase_hz`
+ * or `/private/var/local/camera-timebase` (Hz) override, otherwise uses the kernel's
+ * live `mach_timebase_info()` (preserving Pixel 5 / 24 MHz / other SoC defaults).
+ */
+static void
+camera_tb_init(void)
+{
+	uint64_t hz = 0;
+	uint32_t hz32 = 0;
+	size_t sz = sizeof(hz32);
+	if (sysctlbyname("nami.cam.timebase_hz", &hz32, &sz, NULL, 0) == 0 && hz32 >= 1000000u) {
+		hz = hz32;
+	} else {
+		int fd = open("/private/var/local/camera-timebase", O_RDONLY);
+		if (fd >= 0) {
+			char buf[32];
+			ssize_t n = read(fd, buf, sizeof(buf) - 1);
+			close(fd);
+			if (n > 0) {
+				buf[n] = '\0';
+				hz = strtoull(buf, NULL, 10);
+			}
+		}
+	}
+	if (hz >= 1000000ULL && hz <= 1000000000ULL) {
+		uint64_t num = 1000000000ULL;
+		uint64_t g = camera_gcd_u64(num, hz);
+		camera_tb_cached.numer = (uint32_t)(num / g);
+		camera_tb_cached.denom = (uint32_t)(hz / g);
+		return;
+	}
+	mach_timebase_info(&camera_tb_cached);
+	if (camera_tb_cached.denom == 0) {
+		camera_tb_cached.numer = 1;
+		camera_tb_cached.denom = 1;
+	}
+}
+
+static void
+camera_timebase_info(mach_timebase_info_data_t *out)
+{
+	pthread_once(&camera_tb_once, camera_tb_init);
+	*out = camera_tb_cached;
+}
+
 uint64_t
 redwood_camera_ms(void)
 {
-	static mach_timebase_info_data_t tb;
+	mach_timebase_info_data_t tb;
 
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
+	camera_timebase_info(&tb);
 	return mach_absolute_time() * tb.numer / tb.denom / 1000000u;
 }
 
@@ -2334,7 +2392,7 @@ torch_keep(void *arg)
 	bool dimmed = false;
 
 	(void)arg;
-	mach_timebase_info(&tb);
+	camera_timebase_info(&tb);
 	pthread_mutex_lock(&torch_lock);
 	while (torch_want > 0) {
 		uint64_t generation = torch_generation;
@@ -2884,11 +2942,9 @@ render_into(struct output *out, CVPixelBufferRef pb, const struct isp *isp, cons
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(still ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE, 0), &job,
 	    render_piece);
 	if (job.still) {
-		static mach_timebase_info_data_t tb;
+		mach_timebase_info_data_t tb;
 
-		if (tb.denom == 0) {
-			mach_timebase_info(&tb);
-		}
+		camera_timebase_info(&tb);
 		double clipped, y = picture_y(pb, &clipped);
 
 		say("%s: %ux%u made of every pixel of frame %llu in %.0f ms: luma mean %.0f, %.1f %% at 250 or above", out->name, width,
@@ -3518,23 +3574,59 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 	}
 }
 
+/* Look up sensor tuning name via optional sysctl `nami.cam.sensor<N>` or `/private/var/local/camera-sensors.conf`,
+ * falling back to Pixel 5 defaults (`imx363`, `imx355`, `imx481`; SYS-68). */
+static void
+camera_sensor_name(uint32_t sensor, char *out, size_t cap)
+{
+	static const char *const defaults[] = { "none", "imx363", "imx355", "imx481" };
+	char sc[32];
+
+	out[0] = '\0';
+	snprintf(sc, sizeof(sc), "nami.cam.sensor%u", sensor);
+	size_t sz = cap - 1;
+	if (sysctlbyname(sc, out, &sz, NULL, 0) == 0 && sz > 0) {
+		out[sz] = '\0';
+		if (out[0] != '\0') {
+			return;
+		}
+	}
+	FILE *f = fopen("/private/var/local/camera-sensors.conf", "r");
+	if (f != NULL) {
+		char line[128];
+		while (fgets(line, sizeof(line), f)) {
+			unsigned id = 0;
+			char name[48];
+			if (sscanf(line, " %u = %47s", &id, name) == 2 && id == sensor) {
+				snprintf(out, cap, "%s", name);
+				fclose(f);
+				return;
+			}
+		}
+		fclose(f);
+	}
+	if (sensor < sizeof(defaults) / sizeof(defaults[0])) {
+		snprintf(out, cap, "%s", defaults[sensor]);
+	}
+}
+
 /* the sensor's colour tuning, when the image has one (fw/camera-<sensor>.isp, tools/redfin-camtune.py) */
 static void
 load_tuning(struct isp *isp, uint32_t sensor)
 {
-	/* redfin: the kernel's sensors 1 back IMX363, 2 front IMX355, 3 ultra-wide IMX481 (xnu 0923); no macro camera */
-	static const char *const names[] = { "none", "imx363", "imx355", "imx481" };
-	char path[96];
+	char sname[48];
+	char path[112];
 
-	if (sensor >= sizeof(names) / sizeof(names[0])) {
+	camera_sensor_name(sensor, sname, sizeof(sname));
+	if (sname[0] == '\0' || strcmp(sname, "none") == 0) {
 		return;
 	}
-	snprintf(path, sizeof(path), "/private/var/local/fw/camera-%s.isp", names[sensor]);
+	snprintf(path, sizeof(path), "/private/var/local/fw/camera-%s.isp", sname);
 	if (isp_load_tuning(isp, path)) {
-		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", names[sensor], path,
+		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", sname, path,
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
 	} else {
-		say("no colour tuning for the %s (%s): no colour matrix, no lens shading", names[sensor], path);
+		say("no colour tuning for the %s (%s): no colour matrix, no lens shading", sname, path);
 		isp_set_ccm(isp, (const float[9]){ 1, 0, 0, 0, 1, 0, 0, 0, 1 });
 		isp->lsc.on = false;
 	}
@@ -3574,11 +3666,9 @@ struct pace {
 static double
 pace_ms(uint64_t a, uint64_t b)
 {
-	static mach_timebase_info_data_t tb;
+	mach_timebase_info_data_t tb;
 
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
+	camera_timebase_info(&tb);
 	return b > a ? (double)(b - a) * tb.numer / tb.denom / 1e6 : 0;
 }
 

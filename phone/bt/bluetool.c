@@ -38,9 +38,23 @@
 #define SERVICE		"com.apple.BlueTool"
 #define LOG_PATH	"/private/var/tmp/bluetool-redfin.log"
 #define RESULT_PATH	"/var/local/bluetool.result"
+#define CONFIG_PATH	"/private/var/local/bluetool.conf"
 #define BTD_READY	"/private/var/tmp/btd-bridge.pid"	/* btd --bridge writes its pid there once the chip is up */
 #define BTD_WAIT_S	20
 
+#define DEFAULT_BT_FIRMWARE	"qca/crbtfw32.tlv"
+#define DEFAULT_BT_MANUFACTURER	"Qualcomm"
+#define DEFAULT_BT_BAUD		3000000u
+#define DEFAULT_BT_READY_SYSCTL	"nami.net.bt_ready"
+
+struct bt_config {
+	char firmware[128];
+	char manufacturer[64];
+	char ready_sysctl[64];
+	unsigned int baud;
+};
+
+static struct bt_config bt_cfg;
 static FILE *log_file;
 static unsigned requests;
 
@@ -80,12 +94,106 @@ static int64_t result_to_give(void)
 	return v;
 }
 
-/* NET-06: query kernel BT bridge readiness via nami.net.bt_ready first; fall back to btd-bridge.pid for userland btd */
+static void copy_str(char *dst, size_t cap, const char *src)
+{
+	if (!dst || !cap)
+		return;
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	snprintf(dst, cap, "%s", src);
+}
+
+static void trim_ws(char *s)
+{
+	char *p = s;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (p != s)
+		memmove(s, p, strlen(p) + 1);
+	size_t n = strlen(s);
+	while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+		s[--n] = '\0';
+}
+
+static void load_config_file(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return;
+	char line[256];
+	while (fgets(line, sizeof(line), f)) {
+		char *hash = strchr(line, '#');
+		if (hash)
+			*hash = '\0';
+		char *eq = strchr(line, '=');
+		if (!eq)
+			continue;
+		*eq = '\0';
+		char *k = line;
+		char *v = eq + 1;
+		trim_ws(k);
+		trim_ws(v);
+		if (!k[0] || !v[0])
+			continue;
+		if (!strcmp(k, "firmware"))
+			copy_str(bt_cfg.firmware, sizeof(bt_cfg.firmware), v);
+		else if (!strcmp(k, "manufacturer"))
+			copy_str(bt_cfg.manufacturer, sizeof(bt_cfg.manufacturer), v);
+		else if (!strcmp(k, "ready_sysctl"))
+			copy_str(bt_cfg.ready_sysctl, sizeof(bt_cfg.ready_sysctl), v);
+		else if (!strcmp(k, "baud")) {
+			unsigned long b = strtoul(v, NULL, 10);
+			if (b >= 9600 && b <= 12000000)
+				bt_cfg.baud = (unsigned int)b;
+		}
+	}
+	fclose(f);
+}
+
+/*
+ * Load BT identity/baud with Pixel 5 defaults, overridden by optional kernel
+ * sysctls (nami.net.bt_{firmware,manufacturer,baud}) and /private/var/local/bluetool.conf
+ * (SYS-68). CLI flags may override after this call.
+ */
+static void load_bt_config(const char *cfg_path)
+{
+	copy_str(bt_cfg.firmware, sizeof(bt_cfg.firmware), DEFAULT_BT_FIRMWARE);
+	copy_str(bt_cfg.manufacturer, sizeof(bt_cfg.manufacturer), DEFAULT_BT_MANUFACTURER);
+	copy_str(bt_cfg.ready_sysctl, sizeof(bt_cfg.ready_sysctl), DEFAULT_BT_READY_SYSCTL);
+	bt_cfg.baud = DEFAULT_BT_BAUD;
+
+	char buf[128];
+	size_t sz = sizeof(buf) - 1;
+	if (sysctlbyname("nami.net.bt_firmware", buf, &sz, NULL, 0) == 0 && sz > 0) {
+		buf[sz] = '\0';
+		if (buf[0])
+			copy_str(bt_cfg.firmware, sizeof(bt_cfg.firmware), buf);
+	}
+	sz = sizeof(buf) - 1;
+	if (sysctlbyname("nami.net.bt_manufacturer", buf, &sz, NULL, 0) == 0 && sz > 0) {
+		buf[sz] = '\0';
+		if (buf[0])
+			copy_str(bt_cfg.manufacturer, sizeof(bt_cfg.manufacturer), buf);
+	}
+	unsigned int baud = 0;
+	sz = sizeof(baud);
+	if (sysctlbyname("nami.net.bt_baud", &baud, &sz, NULL, 0) == 0 &&
+	    baud >= 9600 && baud <= 12000000) {
+		bt_cfg.baud = baud;
+	}
+
+	load_config_file(cfg_path ? cfg_path : CONFIG_PATH);
+}
+
+/* NET-06: query kernel BT bridge readiness via bt_cfg.ready_sysctl first; fall back to btd-bridge.pid for userland btd */
 static int btd_ready(void)
 {
 	int kready = 0;
 	size_t sz = sizeof(kready);
-	if (sysctlbyname("nami.net.bt_ready", &kready, &sz, NULL, 0) == 0)
+	if (bt_cfg.ready_sysctl[0] &&
+	    sysctlbyname(bt_cfg.ready_sysctl, &kready, &sz, NULL, 0) == 0)
 		return kready == 1;
 	FILE *f = fopen(BTD_READY, "r");
 	int pid = 0;
@@ -130,8 +238,8 @@ static void answer(xpc_connection_t peer, xpc_object_t msg)
 	}
 	xpc_dictionary_set_int64(reply, "result", result);
 	xpc_dictionary_set_string(reply, "output", "");
-	xpc_dictionary_set_string(reply, "firmware", "qca/crbtfw32.tlv");
-	xpc_dictionary_set_string(reply, "manufacturer", "Qualcomm");
+	xpc_dictionary_set_string(reply, "firmware", bt_cfg.firmware);
+	xpc_dictionary_set_string(reply, "manufacturer", bt_cfg.manufacturer);
 	addr = xpc_dictionary_get_value(msg, "btaddress");
 	args = xpc_dictionary_get_value(msg, "kMsgArgs");
 	if (!addr && args && xpc_get_type(args) == XPC_TYPE_DICTIONARY)
@@ -151,19 +259,39 @@ int main(int argc, char **argv)
 	listen_fn listen;
 	xpc_connection_t listener;
 
+	const char *cfg_path = NULL;
+	const char *cli_fw = NULL;
+	const char *cli_mfg = NULL;
+	unsigned int cli_baud = 0;
+
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-R"))
 			serve = 1;
+		else if (!strcmp(argv[i], "--config") && i + 1 < argc)
+			cfg_path = argv[++i];
+		else if (!strcmp(argv[i], "--firmware") && i + 1 < argc)
+			cli_fw = argv[++i];
+		else if (!strcmp(argv[i], "--manufacturer") && i + 1 < argc)
+			cli_mfg = argv[++i];
+		else if (!strcmp(argv[i], "--baud") && i + 1 < argc)
+			cli_baud = (unsigned int)strtoul(argv[++i], NULL, 10);
 		else if (!strcmp(argv[i], "-h")) {
-			fprintf(stderr, "bluetool -R: answers bluetoothd's BlueTool requests with result 0 (redfin, btd owns the chip)\n");
+			fprintf(stderr, "bluetool -R [--config PATH] [--firmware NAME] [--manufacturer NAME] [--baud RATE]\n");
 			return 0;
 		}
 	}
 	if (!serve) {
-		/* someone ran "BlueTool -c ..." by hand: nothing to do, the controller is btd's */
-		fprintf(stderr, "bluetool: redfin stand-in, the controller belongs to btd; only -R serves\n");
+		/* someone ran "BlueTool -c ..." by hand: nothing to do, the controller is owned by the BT bridge */
+		fprintf(stderr, "bluetool: NamiOS stand-in, the controller belongs to the BT bridge; only -R serves\n");
 		return 0;
 	}
+	load_bt_config(cfg_path);
+	if (cli_fw && cli_fw[0])
+		copy_str(bt_cfg.firmware, sizeof(bt_cfg.firmware), cli_fw);
+	if (cli_mfg && cli_mfg[0])
+		copy_str(bt_cfg.manufacturer, sizeof(bt_cfg.manufacturer), cli_mfg);
+	if (cli_baud >= 9600 && cli_baud <= 12000000)
+		bt_cfg.baud = cli_baud;
 	/* the iOS SDK hides xpc_connection_create_mach_service; libxpc exports it (the real BlueTool calls it) */
 	listen = (listen_fn)dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
 	if (!listen) {
@@ -175,7 +303,8 @@ int main(int argc, char **argv)
 		say("cannot listen on " SERVICE);
 		return 1;
 	}
-	say("serving " SERVICE " (result %lld)", (long long)result_to_give());
+	say("serving " SERVICE " (result %lld, fw=%s, mfg=%s, baud=%u, ready=%s)",
+	    (long long)result_to_give(), bt_cfg.firmware, bt_cfg.manufacturer, bt_cfg.baud, bt_cfg.ready_sysctl);
 	xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
 		if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) {
 			say_object("listener event:", peer);

@@ -22,6 +22,9 @@
 #endif
 
 #include "nami_pmic.h"
+#ifdef KERNEL
+#include "nami_regmap.h"
+#endif
 
 #define NAMI_PMIC_MAX_PROVIDERS 32u
 
@@ -310,28 +313,87 @@ nami_pmic_dev_bus_unlock(nami_pmic_dev_t *dev, int held)
 	}
 }
 
+#ifdef KERNEL
+static nami_regmap_t *
+pmic_compat_regmap_for_sid(unsigned sid)
+{
+	char name[24];
+	snprintf(name, sizeof(name), "qcom-spmi-sid%u", sid);
+	return nami_regmap_find_by_name(name);
+}
+#endif
+
 int
 nami_pmic_init(void)
 {
-	return nami_pmic_dev_init(nami_pmic_default());
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		return nami_pmic_dev_init(dev);
+	}
+#ifdef KERNEL
+	return nami_regmap_default() != NULL ? 0 : -1;
+#else
+	return -1;
+#endif
 }
 
 int
 nami_pmic_register_range(unsigned sid, unsigned start_addr, unsigned end_addr, unsigned perms)
 {
-	return nami_pmic_dev_register_range(nami_pmic_default(), sid, start_addr, end_addr, perms);
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		return nami_pmic_dev_register_range(dev, sid, start_addr, end_addr, perms);
+	}
+#ifdef KERNEL
+	nami_regmap_t *rm = pmic_compat_regmap_for_sid(sid);
+	if (rm == NULL) {
+		return -1;
+	}
+	return nami_regmap_allow_range(rm, start_addr, end_addr, perms) == 0 ? 0 : -1;
+#else
+	return -1;
+#endif
 }
 
 int
 nami_pmic_read(unsigned sid, unsigned addr, uint8_t *out)
 {
-	return nami_pmic_dev_read(nami_pmic_default(), sid, addr, out);
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		return nami_pmic_dev_read(dev, sid, addr, out);
+	}
+#ifdef KERNEL
+	if (out == NULL) {
+		return -1;
+	}
+	nami_regmap_t *rm = pmic_compat_regmap_for_sid(sid);
+	uint32_t v = 0;
+	if (rm == NULL || nami_regmap_read(rm, addr, &v) != 0) {
+		return -1;
+	}
+	*out = (uint8_t)v;
+	return 0;
+#else
+	return -1;
+#endif
 }
 
 int
 nami_pmic_write_quiet(unsigned sid, unsigned addr, uint8_t val)
 {
-	return nami_pmic_dev_write_quiet(nami_pmic_default(), sid, addr, val);
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		return nami_pmic_dev_write_quiet(dev, sid, addr, val);
+	}
+#ifdef KERNEL
+	nami_regmap_t *rm = pmic_compat_regmap_for_sid(sid);
+	if (rm == NULL) {
+		return -1;
+	}
+	return nami_regmap_write_flags(rm, addr, val, NAMI_REGMAP_F_QUIET) == 0 ? 0 : -1;
+#else
+	return -1;
+#endif
 }
 
 int
@@ -349,31 +411,79 @@ nami_pmic_set_ps_hold_shutdown(void)
 int
 nami_pmic_write(unsigned sid, unsigned addr, uint8_t val)
 {
-	return nami_pmic_dev_write(nami_pmic_default(), sid, addr, val);
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		return nami_pmic_dev_write(dev, sid, addr, val);
+	}
+#ifdef KERNEL
+	nami_regmap_t *rm = pmic_compat_regmap_for_sid(sid);
+	if (rm == NULL) {
+		return -1;
+	}
+	return nami_regmap_write(rm, addr, val) == 0 ? 0 : -1;
+#else
+	return -1;
+#endif
 }
 
 int
 nami_pmic_write_enabled(void)
 {
-	return nami_pmic_dev_write_enabled(nami_pmic_default());
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		return nami_pmic_dev_write_enabled(dev);
+	}
+#ifdef KERNEL
+	return nami_regmap_write_allowed(nami_regmap_default()) ? 1 : 0;
+#else
+	return 0;
+#endif
 }
 
 void
 nami_pmic_write_runtime(int on)
 {
-	nami_pmic_dev_write_runtime(nami_pmic_default(), on);
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		nami_pmic_dev_write_runtime(dev, on);
+		return;
+	}
+#ifdef KERNEL
+	(void)nami_regmap_set_write_allowed(nami_regmap_default(), on != 0);
+#endif
 }
 
 int
 nami_pmic_bus_lock(void)
 {
-	return nami_pmic_dev_bus_lock(nami_pmic_default());
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		return nami_pmic_dev_bus_lock(dev);
+	}
+#ifdef KERNEL
+	nami_regmap_t *rm = nami_regmap_default();
+	if (rm == NULL) {
+		return 0;
+	}
+	return nami_regmap_lock(rm) == 0 ? 1 : 0;
+#else
+	return 0;
+#endif
 }
 
 void
 nami_pmic_bus_unlock(int held)
 {
-	nami_pmic_dev_bus_unlock(nami_pmic_default(), held);
+	nami_pmic_dev_t *dev = nami_pmic_default();
+	if (dev != NULL) {
+		nami_pmic_dev_bus_unlock(dev, held);
+		return;
+	}
+#ifdef KERNEL
+	if (held) {
+		nami_regmap_unlock(nami_regmap_default());
+	}
+#endif
 }
 
 #ifndef KERNEL

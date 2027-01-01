@@ -54,7 +54,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "nami_pmic.h"
+#include "nami_regmap.h"
 #include "nami_thermal.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_kpi.h"
@@ -113,9 +113,13 @@ void sweet_torch_flash_off(void);
 static struct {
 	bool     fdt_probed, fdt_ok;
 	unsigned fl_sid, fl_base;
+	uint32_t fl_phandle;
+	nami_regmap_t *fl_rm;
 	uint8_t  ch_mask;               /* active LED channel bitmask from FDT (e.g. 0x3) */
 	bool     has_alarm;
 	unsigned alarm_sid, alarm_base;
+	uint32_t alarm_phandle;
+	nami_regmap_t *alarm_rm;
 	bool alarm_gen2;
 	bool alarm_ok;                  /* 1062: the PMIC temperature alarm probed fine */
 	unsigned noalarm_ma;            /* 1062 */
@@ -148,14 +152,36 @@ tc_sleep(unsigned ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+static nami_regmap_t *
+tc_find_regmap(uint32_t phandle, unsigned sid)
+{
+	nami_regmap_t *rm = NULL;
+	if (phandle != 0u) {
+		rm = nami_regmap_find_by_phandle(phandle);
+	}
+	if (rm == NULL) {
+		char name[24];
+		snprintf(name, sizeof(name), "qcom-spmi-sid%u", sid);
+		rm = nami_regmap_find_by_name(name);
+	}
+	return rm;
+}
+
 static bool
-tc_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+tc_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid, uint32_t *out_phandle)
 {
 	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
 		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
 			uint32_t sid = 0;
 			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
 				*out_sid = sid;
+				if (out_phandle != NULL) {
+					uint32_t ph = 0;
+					if (!nami_fdt_get_u32(cur, "phandle", &ph)) {
+						(void)nami_fdt_get_u32(cur, "linux,phandle", &ph);
+					}
+					*out_phandle = ph;
+				}
 				return true;
 			}
 		}
@@ -194,8 +220,9 @@ tc_probe_fdt(void)
 		nami_fdt_node_t node = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-flash-led-v2");
 		if (node != NAMI_FDT_NODE_INVALID) {
 			unsigned fl_sid = 0;
+			uint32_t fl_ph = 0;
 			uint32_t fl_base = 0;
-			if (tc_fdt_pmic_sid(node, &fl_sid) &&
+			if (tc_fdt_pmic_sid(node, &fl_sid, &fl_ph) &&
 			    nami_fdt_get_u32_index(node, "reg", 0, &fl_base) && fl_base <= 0xff00u) {
 				uint8_t mask = 0;
 				for (nami_fdt_node_t ch = nami_fdt_first_child(node); ch != NAMI_FDT_NODE_INVALID;
@@ -215,6 +242,7 @@ tc_probe_fdt(void)
 				}
 				from_fdt = true;
 				tc.fl_sid = fl_sid;
+				tc.fl_phandle = fl_ph;
 				tc.fl_base = fl_base;
 				tc.ch_mask = mask;
 
@@ -227,12 +255,14 @@ tc_probe_fdt(void)
 						continue;
 					}
 					unsigned asid = 0;
+					uint32_t aph = 0;
 					uint32_t abase = 0;
-					if (tc_fdt_pmic_sid(an, &asid) &&
+					if (tc_fdt_pmic_sid(an, &asid, &aph) &&
 					    nami_fdt_get_u32_index(an, "reg", 0, &abase) && abase <= 0xff00u &&
 					    (asid == pair_sid || asid == fl_sid)) {
 						tc.has_alarm = true;
 						tc.alarm_sid = asid;
+						tc.alarm_phandle = aph;
 						tc.alarm_base = abase;
 						break;
 					}
@@ -262,16 +292,24 @@ tc_probe_fdt(void)
 static int
 tc_read(uint8_t reg, uint8_t *val)
 {
-	return nami_pmic_read(tc.fl_sid, tc.fl_base + reg, val);
+	uint32_t v = 0;
+	if (tc.fl_rm == NULL || nami_regmap_read(tc.fl_rm, tc.fl_base + reg, &v) != 0) {
+		return -1;
+	}
+	*val = (uint8_t)v;
+	return 0;
 }
 
 static int
 tc_alarm_read(uint8_t reg, uint8_t *val)
 {
-	if (!tc.has_alarm) {
+	uint32_t v = 0;
+	if (!tc.has_alarm || tc.alarm_rm == NULL ||
+	    nami_regmap_read(tc.alarm_rm, tc.alarm_base + reg, &v) != 0) {
 		return -1;
 	}
-	return nami_pmic_read(tc.alarm_sid, tc.alarm_base + reg, val);
+	*val = (uint8_t)v;
+	return 0;
 }
 
 static bool
@@ -309,7 +347,8 @@ tc_write_x(uint8_t reg, uint8_t mask, uint8_t val, bool dark)
 		old = 0;
 	}
 	uint8_t v = (uint8_t)((old & ~mask) | (val & mask));
-	if (nami_pmic_write_quiet(tc.fl_sid, tc.fl_base + reg, v) || tc_read(reg, &back)) {
+	if (nami_regmap_write_flags(tc.fl_rm, tc.fl_base + reg, v, NAMI_REGMAP_F_QUIET) != 0 ||
+	    tc_read(reg, &back)) {
 		tc.dead = true;
 		return -1;
 	}
@@ -625,8 +664,8 @@ torch_thread(void *arg, wait_result_t wr __unused)
 	} else {
 		printf("SWEET TORCH: started again (kern.sweet_torch_reinit)\n");
 	}
-	if (!tc.fdt_ok || nami_pmic_init() != 0) {
-		printf("SWEET TORCH: SPMI unavailable, skipping\n");
+	if (!tc.fdt_ok || tc.fl_rm == NULL) {
+		printf("SWEET TORCH: regmap unavailable, skipping\n");
 		goto out;
 	}
 	(void)tc_probe_alarm("start");  /* 1062: retried; without it the torch is limited, not refused */
@@ -850,11 +889,13 @@ sweet_torch_init(void)
 	if (!tc_probe_fdt()) {
 		return;
 	}
-	unsigned fl_perms = NAMI_PMIC_PERM_READ | (mode >= 2 ? NAMI_PMIC_PERM_WRITE_QUIET : 0u);
-	(void)nami_pmic_register_range(tc.fl_sid, tc.fl_base, tc.fl_base | 0xffu, fl_perms);
+	tc.fl_rm = tc_find_regmap(tc.fl_phandle, tc.fl_sid);
+	uint32_t fl_perms = NAMI_REGMAP_PERM_READ | (mode >= 2 ? NAMI_REGMAP_PERM_WRITE_QUIET : 0u);
+	(void)nami_regmap_allow_range(tc.fl_rm, tc.fl_base, tc.fl_base | 0xffu, fl_perms);
 	if (tc.has_alarm) {
-		(void)nami_pmic_register_range(tc.alarm_sid, tc.alarm_base, tc.alarm_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		tc.alarm_rm = tc_find_regmap(tc.alarm_phandle, tc.alarm_sid);
+		(void)nami_regmap_allow_range(tc.alarm_rm, tc.alarm_base, tc.alarm_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
 	}
 	thread_t t;
 	__atomic_store_n(&torch_running, 1, __ATOMIC_RELEASE);

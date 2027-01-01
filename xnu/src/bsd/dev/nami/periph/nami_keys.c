@@ -17,7 +17,7 @@
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include <mach/mach_time.h>
-#include "nami_pmic.h"
+#include "nami_regmap.h"
 #include "nami_bus.h"
 #include "nami_qcom_pmic_profile.h"
 #include <pexpert/arm64/nami_board.h>
@@ -39,6 +39,7 @@ static uint64_t keys_chnl_pa;
 /* FDT-discovered key topology (zero hardcoded board SIDs/bases/GPIOs) */
 static bool     keys_pon_present;
 static unsigned keys_pon_sid;
+static uint32_t keys_pon_phandle;
 static uint16_t keys_pon_base;
 static uint8_t  keys_kpdpwr_bit = 1u << 0;
 static uint8_t  keys_resin_bit  = 1u << 1;
@@ -47,11 +48,13 @@ static bool     keys_volup_present;
 static bool     keys_volup_is_tlmm;
 static bool     keys_volup_active_low = true;
 static unsigned keys_volup_sid;
+static uint32_t keys_volup_phandle;
 static uint16_t keys_volup_base;
 static unsigned keys_volup_tlmm_pin;
 
 static bool     keys_usbin_present;
 static unsigned keys_usbin_sid;
+static uint32_t keys_usbin_phandle;
 static uint16_t keys_usbin_base;
 
 static bool     keys_rtc_present;
@@ -59,6 +62,29 @@ static unsigned keys_rtc_sid;
 static uint16_t keys_rtc_rw_base;
 static uint16_t keys_rtc_alarm_base;
 static uint8_t  keys_rtc_bit = 1u << 1;
+
+static nami_regmap_t *keys_bus_rm;
+
+static nami_regmap_t *
+keys_find_regmap(uint32_t phandle, unsigned sid)
+{
+	nami_regmap_t *rm = NULL;
+	if (phandle != 0u) {
+		rm = nami_regmap_find_by_phandle(phandle);
+	}
+	if (rm == NULL) {
+		char name[24];
+		snprintf(name, sizeof(name), "qcom-spmi-sid%u", sid);
+		rm = nami_regmap_find_by_name(name);
+	}
+	return rm;
+}
+
+static inline nami_regmap_t *
+keys_get_bus_rm(void)
+{
+	return keys_bus_rm != NULL ? keys_bus_rm : nami_regmap_default();
+}
 
 static uint32_t keys_pdc_pin = 1u;
 static bool     keys_pdc_pin_found;
@@ -162,7 +188,8 @@ keys_irq_wr(int src, uint8_t off, uint8_t val)
 		return false;
 	}
 	uint32_t status = 0;
-	int bus = nami_pmic_bus_lock();
+	nami_regmap_t *brm = keys_get_bus_rm();
+	(void)nami_regmap_lock(brm);
 	keys_wr(k->ch, 0x10u, val);                             /* WDATA0 */
 	keys_wr(k->ch, 0x00u, (uint32_t)off << 4);              /* EXT_WRITEL, one byte */
 	for (unsigned i = 0; i < 1000 && !(status & 1u); ++i) {
@@ -171,7 +198,7 @@ keys_irq_wr(int src, uint8_t off, uint8_t val)
 			nami_kpi_delay_us(1);
 		}
 	}
-	nami_pmic_bus_unlock(bus);
+	nami_regmap_unlock(brm);
 	if ((status & 0xfu) != 1u) {
 		keys_irq_errs++;
 		printf("SWEET KEYS: %s write %#x = %#x failed, status %#x\n", k->name, off, val, status);
@@ -552,7 +579,8 @@ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
 	uint32_t off = 0x80u * apid; /* obs + EE(0)*0x10000 */
 	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
 	bool ok = false;
-	int bus = nami_pmic_bus_lock();        /* 1062 */
+	nami_regmap_t *brm = keys_get_bus_rm();
+	(void)nami_regmap_lock(brm);        /* 1062 */
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(keys_obs + off) = cmd; /* EXT_READL, one byte */
 	__asm__ volatile("dsb osh" ::: "memory");
@@ -571,7 +599,7 @@ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
 			nami_kpi_delay_us(1);
 		}
 	}
-	nami_pmic_bus_unlock(bus);
+	nami_regmap_unlock(brm);
 	return ok;
 }
 
@@ -721,13 +749,20 @@ keys_thread(void *arg, wait_result_t result)
 }
 
 static bool
-keys_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+keys_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid, uint32_t *out_phandle)
 {
 	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
 		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
 			uint32_t sid = 0;
 			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
 				*out_sid = sid;
+				if (out_phandle != NULL) {
+					uint32_t ph = 0;
+					if (!nami_fdt_get_u32(cur, "phandle", &ph)) {
+						(void)nami_fdt_get_u32(cur, "linux,phandle", &ph);
+					}
+					*out_phandle = ph;
+				}
 				return true;
 			}
 		}
@@ -804,12 +839,14 @@ keys_probe_fdt(void)
 		}
 		if (pon != NAMI_FDT_NODE_INVALID) {
 			unsigned sid = 0;
+			uint32_t ph = 0;
 			uint32_t base = 0;
-			if (keys_fdt_pmic_sid(pon, &sid) &&
+			if (keys_fdt_pmic_sid(pon, &sid, &ph) &&
 			    nami_fdt_get_u32_index(pon, "reg", 0, &base) && base <= 0xff00u) {
 				from_fdt = true;
 				keys_pon_present = true;
 				keys_pon_sid = sid;
+				keys_pon_phandle = ph;
 				keys_pon_base = (uint16_t)base;
 				keys_src[KSRC_PWR].present = true;
 				keys_src[KSRC_PWR].ppid = (uint16_t)((sid << 8) | (base >> 8));
@@ -856,14 +893,16 @@ keys_probe_fdt(void)
 				if (ctrl != NAMI_FDT_NODE_INVALID &&
 				    nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
 					unsigned sid = 0;
+					uint32_t ph = 0;
 					uint32_t base = 0;
-					if (keys_fdt_pmic_sid(ctrl, &sid) &&
+					if (keys_fdt_pmic_sid(ctrl, &sid, &ph) &&
 					    nami_fdt_get_u32_index(ctrl, "reg", 0, &base) && pin >= 1u) {
 						fdt_volup = true;
 						from_fdt = true;
 						keys_volup_present = true;
 						keys_volup_is_tlmm = false;
 						keys_volup_sid = sid;
+						keys_volup_phandle = ph;
 						keys_volup_base = (uint16_t)(base + (pin - 1u) * 0x100u);
 						break;
 					}
@@ -882,7 +921,8 @@ keys_probe_fdt(void)
 		nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
 		if (smb != NAMI_FDT_NODE_INVALID) {
 			unsigned sid = 0;
-			if (keys_fdt_pmic_sid(smb, &sid)) {
+			uint32_t ph = 0;
+			if (keys_fdt_pmic_sid(smb, &sid, &ph)) {
 				for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
 				    ch = nami_fdt_next_sibling(ch)) {
 					uint32_t ubase = 0;
@@ -890,6 +930,7 @@ keys_probe_fdt(void)
 					    nami_fdt_get_u32_index(ch, "reg", 0, &ubase) && ubase <= 0xff00u) {
 						keys_usbin_present = true;
 						keys_usbin_sid = sid;
+						keys_usbin_phandle = ph;
 						keys_usbin_base = (uint16_t)ubase;
 						keys_src[KSRC_USBIN].present = true;
 						keys_src[KSRC_USBIN].ppid = (uint16_t)((sid << 8) | (ubase >> 8));
@@ -973,20 +1014,28 @@ sweet_keys_init(void)
 		return;
 	}
 	if (keys_pon_present) {
-		(void)nami_pmic_register_range(keys_pon_sid, keys_pon_base, keys_pon_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		nami_regmap_t *rm = keys_find_regmap(keys_pon_phandle, keys_pon_sid);
+		keys_bus_rm = rm;
+		(void)nami_regmap_allow_range(rm, keys_pon_base, keys_pon_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
 	}
 	if (keys_volup_present && !keys_volup_is_tlmm) {
-		(void)nami_pmic_register_range(keys_volup_sid, keys_volup_base, keys_volup_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		nami_regmap_t *rm = keys_find_regmap(keys_volup_phandle, keys_volup_sid);
+		if (keys_bus_rm == NULL) {
+			keys_bus_rm = rm;
+		}
+		(void)nami_regmap_allow_range(rm, keys_volup_base, keys_volup_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
 	}
 	if (keys_usbin_present) {
-		(void)nami_pmic_register_range(keys_usbin_sid, keys_usbin_base, keys_usbin_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		nami_regmap_t *rm = keys_find_regmap(keys_usbin_phandle, keys_usbin_sid);
+		(void)nami_regmap_allow_range(rm, keys_usbin_base, keys_usbin_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
 	}
 	if (keys_rtc_present) {
-		(void)nami_pmic_register_range(keys_rtc_sid, keys_rtc_alarm_base, keys_rtc_alarm_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		nami_regmap_t *rm = keys_find_regmap(0u, keys_rtc_sid);
+		(void)nami_regmap_allow_range(rm, keys_rtc_alarm_base, keys_rtc_alarm_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
 	}
 	if (keys_volup_present && keys_volup_is_tlmm) {
 		if (!nami_gpio_pin_ready(keys_volup_tlmm_pin)) {

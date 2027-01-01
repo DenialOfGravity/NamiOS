@@ -65,6 +65,7 @@ static LCK_GRP_DECLARE(sp_bus_grp, "sweet_spmi_bus");
 static LCK_MTX_DECLARE(sp_bus_mtx, &sp_bus_grp);
 static int sp_bus_on = -1;
 static unsigned sp_bus_waits;
+static thread_t sp_bus_owner;
 
 int
 sweet_spmi_bus_lock(void)
@@ -78,10 +79,14 @@ sweet_spmi_bus_lock(void)
 	if (!sp_bus_on) {
 		return 0;
 	}
+	if (__atomic_load_n(&sp_bus_owner, __ATOMIC_ACQUIRE) == current_thread()) {
+		return 0;
+	}
 	if (!lck_mtx_try_lock(&sp_bus_mtx)) {
 		__atomic_fetch_add(&sp_bus_waits, 1u, __ATOMIC_RELAXED);
 		lck_mtx_lock(&sp_bus_mtx);
 	}
+	__atomic_store_n(&sp_bus_owner, current_thread(), __ATOMIC_RELEASE);
 	return 1;
 }
 
@@ -89,6 +94,7 @@ void
 sweet_spmi_bus_unlock(int held)
 {
 	if (held) {
+		__atomic_store_n(&sp_bus_owner, (thread_t)NULL, __ATOMIC_RELEASE);
 		lck_mtx_unlock(&sp_bus_mtx);
 	}
 }
@@ -756,27 +762,170 @@ sweet_pon_set_ps_hold_shutdown(void)
 }
 
 #include <kern/startup.h>
-#include "nami_pmic.h"
+#include "nami_regmap.h"
 
-static const struct nami_pmic_ops sweet_spmi_pmic_ops = {
-	NAMI_OPS_INIT(NAMI_PMIC_OPS_ABI_VERSION, struct nami_pmic_ops),
-	.init                 = sweet_spmi_init,
-	.register_range       = nami_spmi_register_range,
-	.read                 = sweet_spmi_read,
-	.write_quiet          = nami_spmi_write_quiet,
-	.set_reboot_reason    = sweet_pon_set_reboot_reason,
-	.set_ps_hold_shutdown = sweet_pon_set_ps_hold_shutdown,
-	.write                = sweet_spmi_write,
-	.write_enabled        = sweet_spmi_write_enabled,
-	.write_runtime        = sweet_spmi_write_runtime,
-	.bus_lock             = sweet_spmi_bus_lock,
-	.bus_unlock           = sweet_spmi_bus_unlock,
+#define SP_MAX_SIDS 16u
+
+struct spmi_regmap_ctx {
+	uint8_t sid;
+	char    name[20];
+};
+
+static struct spmi_regmap_ctx sp_rm_ctxs[SP_MAX_SIDS];
+
+static int
+spmi_rm_read(void *ctx, uint32_t reg, uint32_t *val_out, uint32_t flags)
+{
+	(void)flags;
+	struct spmi_regmap_ctx *sctx = (struct spmi_regmap_ctx *)ctx;
+	if (sctx == NULL || val_out == NULL || reg > 0xffffu) {
+		return EINVAL;
+	}
+	if (!sp_ready && sweet_spmi_init() != 0) {
+		return ENODEV;
+	}
+	uint8_t v = 0;
+	if (sweet_spmi_read(sctx->sid, reg, &v) != 0) {
+		return EIO;
+	}
+	*val_out = v;
+	return 0;
+}
+
+static int
+spmi_rm_write(void *ctx, uint32_t reg, uint32_t val, uint32_t flags)
+{
+	struct spmi_regmap_ctx *sctx = (struct spmi_regmap_ctx *)ctx;
+	if (sctx == NULL || reg > 0xffffu || val > 0xffu) {
+		return EINVAL;
+	}
+	if (!sp_ready && sweet_spmi_init() != 0) {
+		return ENODEV;
+	}
+	int rc;
+	if ((flags & NAMI_REGMAP_F_QUIET) != 0u) {
+		rc = nami_spmi_write_quiet(sctx->sid, reg, (uint8_t)val);
+	} else {
+		rc = sweet_spmi_write(sctx->sid, reg, (uint8_t)val);
+	}
+	return rc == 0 ? 0 : EIO;
+}
+
+static int
+spmi_rm_update_bits(void *ctx, uint32_t reg, uint32_t mask, uint32_t val, uint32_t flags)
+{
+	uint32_t cur = 0;
+	int err = spmi_rm_read(ctx, reg, &cur, flags);
+	if (err != 0) {
+		return err;
+	}
+	uint32_t next = (cur & ~mask) | (val & mask);
+	return spmi_rm_write(ctx, reg, next, flags);
+}
+
+static int
+spmi_rm_lock(void *ctx)
+{
+	(void)ctx;
+	(void)sweet_spmi_bus_lock();
+	return 0;
+}
+
+static void
+spmi_rm_unlock(void *ctx)
+{
+	(void)ctx;
+	if (__atomic_load_n(&sp_bus_owner, __ATOMIC_ACQUIRE) == current_thread()) {
+		sweet_spmi_bus_unlock(1);
+	}
+}
+
+static int
+spmi_rm_allow_range(void *ctx, uint32_t start_reg, uint32_t end_reg, uint32_t perms)
+{
+	struct spmi_regmap_ctx *sctx = (struct spmi_regmap_ctx *)ctx;
+	if (sctx == NULL || start_reg > end_reg || end_reg > 0xffffu) {
+		return EINVAL;
+	}
+	unsigned sp_perms = 0;
+	if (perms & NAMI_REGMAP_PERM_READ) {
+		sp_perms |= NAMI_SPMI_PERM_READ;
+	}
+	if (perms & NAMI_REGMAP_PERM_WRITE) {
+		sp_perms |= NAMI_SPMI_PERM_WRITE;
+	}
+	if (perms & NAMI_REGMAP_PERM_WRITE_QUIET) {
+		sp_perms |= NAMI_SPMI_PERM_WRITE_QUIET;
+	}
+	if (sp_perms == 0u) {
+		return EINVAL;
+	}
+	return nami_spmi_register_range(sctx->sid, start_reg, end_reg, sp_perms) == 0 ? 0 : EINVAL;
+}
+
+static bool
+spmi_rm_write_allowed(void *ctx)
+{
+	(void)ctx;
+	return sweet_spmi_write_enabled() != 0;
+}
+
+static int
+spmi_rm_set_write_allowed(void *ctx, bool allow)
+{
+	(void)ctx;
+	sweet_spmi_write_runtime(allow ? 1 : 0);
+	return 0;
+}
+
+static const struct nami_regmap_ops qcom_spmi_regmap_ops = {
+	NAMI_OPS_INIT(NAMI_REGMAP_OPS_ABI_VERSION, struct nami_regmap_ops),
+	.name              = "qcom-spmi",
+	.reg_bits          = 16u,
+	.val_bits          = 8u,
+	.read              = spmi_rm_read,
+	.write             = spmi_rm_write,
+	.update_bits       = spmi_rm_update_bits,
+	.lock              = spmi_rm_lock,
+	.unlock            = spmi_rm_unlock,
+	.allow_range       = spmi_rm_allow_range,
+	.write_allowed     = spmi_rm_write_allowed,
+	.set_write_allowed = spmi_rm_set_write_allowed,
 };
 
 static void
-sweet_spmi_register_pmic(void)
+sweet_spmi_register_regmaps(void)
 {
-	nami_pmic_register(&sweet_spmi_pmic_ops);
+	uint32_t sid_phandle[SP_MAX_SIDS];
+	memset(sid_phandle, 0, sizeof(sid_phandle));
+
+	if (nami_fdt_available()) {
+		nami_fdt_node_t n = NAMI_FDT_NODE_INVALID;
+		while ((n = nami_fdt_next_node(n, NULL)) != NAMI_FDT_NODE_INVALID) {
+			if (!nami_fdt_node_enabled(n) ||
+			    !nami_fdt_node_is_compatible(n, "qcom,spmi-pmic")) {
+				continue;
+			}
+			uint32_t sid = 0;
+			if (!nami_fdt_get_u32_index(n, "reg", 0, &sid) || sid >= SP_MAX_SIDS) {
+				continue;
+			}
+			uint32_t ph = 0;
+			if (!nami_fdt_get_u32(n, "phandle", &ph)) {
+				(void)nami_fdt_get_u32(n, "linux,phandle", &ph);
+			}
+			if (ph != 0u && sid_phandle[sid] == 0u) {
+				sid_phandle[sid] = ph;
+			}
+		}
+	}
+
+	for (unsigned sid = 0; sid < SP_MAX_SIDS; sid++) {
+		sp_rm_ctxs[sid].sid = (uint8_t)sid;
+		snprintf(sp_rm_ctxs[sid].name, sizeof(sp_rm_ctxs[sid].name), "qcom-spmi-sid%u", sid);
+		(void)nami_regmap_register_named(&qcom_spmi_regmap_ops, &sp_rm_ctxs[sid],
+		    sid_phandle[sid], sp_rm_ctxs[sid].name);
+	}
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_spmi_register_pmic);
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_spmi_register_regmaps);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

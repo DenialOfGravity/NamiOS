@@ -709,3 +709,5 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk bound-checks
 bsd/skywalk/packet/pbufpool.c			optional skywalk bound-checks
 bsd/skywalk/packet/pbufpool_kern.c		optional skywalk bound-checks
 bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk bound-checks
+bsd/dev/nami/core/nami_regmap.c			standard
+bsd/dev/nami/core/nami_adc.c			standard

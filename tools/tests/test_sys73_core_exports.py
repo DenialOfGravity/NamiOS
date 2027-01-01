@@ -492,14 +492,18 @@ int main(void) {
 
         # Verify strict prelink against freshly built nodrivers kernel if present
         kern = None
-        for slot in ("xnu-sys73-nodrivers", "xnu-nodrivers"):
-            cand = (
-                Path.home() / "redfin27-build" / "work" / slot
-                / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
-            )
-            if cand.is_file():
-                kern = cand
-                break
+        kern_env = os.environ.get("NAMI_TEST_KERNEL")
+        if kern_env and Path(kern_env).expanduser().is_file():
+            kern = Path(kern_env).expanduser()
+        if kern is None:
+            for slot in ("xnu-sys73-nodrivers", "xnu-nodrivers"):
+                cand = (
+                    Path.home() / "redfin27-build" / "work" / slot
+                    / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
+                )
+                if cand.is_file():
+                    kern = cand
+                    break
         if kern is not None:
             _, info = nkl.prelink_kexts(kern, kpaths, base_va=0xFFFFFE0008000000, strict=True)
             self.assertEqual(info["count"], len(kpaths))

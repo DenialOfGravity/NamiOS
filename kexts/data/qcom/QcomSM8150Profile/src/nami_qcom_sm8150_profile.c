@@ -16,8 +16,9 @@
 
 /* ---- Adreno 640 (SM8150 / msmnile) structural hardware tables ---- */
 
+/* Legacy non-A650 GMU RSC sequencer uCode (upstream Linux a6xx_gmu.c:626-630). */
 static const uint32_t sm8150_rsc_seq[] = {
-	0xeaaae5a0u, 0xe1a1ebabu, 0xa2e0a581u, 0xecac82e2u, 0x0020edadu,
+	0xa7a506a0u, 0xa1e6a6e7u, 0xa2e081e1u, 0xe9a982e2u, 0x0020e8a8u,
 };
 
 static const struct nami_a6xx_reg_val sm8150_rscc_regs[] = {
@@ -37,6 +38,38 @@ static const struct nami_a6xx_reg_val sm8150_rscc_regs[] = {
 
 static const uint32_t sm8150_pdc_seq[] = {
 	0xfebea1e1u, 0xa5a4a3a2u, 0x8382a6e0u, 0xbce3e284u, 0x002081fcu,
+};
+
+/* Adreno 640 hardware clock gating (upstream Linux v6.14 a6xx_catalog.c a640_hwcg, 49 regs). */
+static const struct nami_a6xx_reg_val sm8150_a640_hwcg_regs[] = {
+	{ 0x00b0u, 0x02222222u }, { 0x00b4u, 0x02222220u }, { 0x00b8u, 0x00000080u }, { 0x00bcu, 0x0000f3cfu },
+	{ 0x00c0u, 0x02222222u }, { 0x00c4u, 0x22222222u }, { 0x00c8u, 0x22222222u }, { 0x00ccu, 0x00022222u },
+	{ 0x00d0u, 0x11111111u }, { 0x00d4u, 0x11111111u }, { 0x00d8u, 0x11111111u }, { 0x00dcu, 0x00011111u },
+	{ 0x00e0u, 0x77777777u }, { 0x00e4u, 0x77777777u }, { 0x00e8u, 0x77777777u }, { 0x00ecu, 0x00077777u },
+	{ 0x00f0u, 0x22222222u }, { 0x00f4u, 0x01002222u }, { 0x00f8u, 0x00002220u }, { 0x0100u, 0x00040f00u },
+	{ 0x0104u, 0x05222022u }, { 0x0105u, 0x00005555u }, { 0x0106u, 0x00000011u }, { 0x0107u, 0x00445044u },
+	{ 0x0108u, 0x04222222u }, { 0x0111u, 0x00002222u }, { 0x0114u, 0x00222222u }, { 0x0117u, 0x00000002u },
+	{ 0x011bu, 0x00002222u }, { 0x0109u, 0x00004000u }, { 0x0112u, 0x00002222u }, { 0x0115u, 0x00000200u },
+	{ 0x011cu, 0x00000000u }, { 0x010au, 0x00000000u }, { 0x0113u, 0x00000000u }, { 0x0116u, 0x04104004u },
+	{ 0x011du, 0x00000000u }, { 0x0120u, 0x00000222u }, { 0x0121u, 0x00000111u }, { 0x0122u, 0x00000000u },
+	{ 0x010bu, 0x22222222u }, { 0x0110u, 0x00000004u }, { 0x010fu, 0x00000002u }, { 0x0533u, 0x00000182u },
+	{ 0x0044u, 0x00000000u }, { 0x0042u, 0x00000000u }, { 0x0118u, 0x00000222u }, { 0x0119u, 0x00000111u },
+	{ 0x011au, 0x00000555u },
+};
+
+/* Adreno 640 CP_PROTECT (upstream Linux v6.14 a6xx_catalog.c a630_protect_regs, 32 slots). */
+static const uint32_t sm8150_a640_protect_regs[] = {
+	A6_PROT_RDONLY(0x00000, 0x04ff), A6_PROT_RDONLY(0x00501, 0x0005), A6_PROT_RDONLY(0x0050b, 0x02f4),
+	A6_PROT_NORDWR(0x0050e, 0x0000), A6_PROT_NORDWR(0x00510, 0x0000), A6_PROT_NORDWR(0x00534, 0x0000),
+	A6_PROT_NORDWR(0x00800, 0x0082), A6_PROT_NORDWR(0x008a0, 0x0008), A6_PROT_NORDWR(0x008ab, 0x0024),
+	A6_PROT_RDONLY(0x008de, 0x00ae), A6_PROT_NORDWR(0x00900, 0x004d), A6_PROT_NORDWR(0x0098d, 0x0272),
+	A6_PROT_NORDWR(0x00e00, 0x0001), A6_PROT_NORDWR(0x00e03, 0x000c), A6_PROT_NORDWR(0x03c00, 0x00c3),
+	A6_PROT_RDONLY(0x03cc4, 0x1fff), A6_PROT_NORDWR(0x08630, 0x01cf), A6_PROT_NORDWR(0x08e00, 0x0000),
+	A6_PROT_NORDWR(0x08e08, 0x0000), A6_PROT_NORDWR(0x08e50, 0x001f), A6_PROT_NORDWR(0x09624, 0x01db),
+	A6_PROT_NORDWR(0x09e70, 0x0001), A6_PROT_NORDWR(0x09e78, 0x0187), A6_PROT_NORDWR(0x0a630, 0x01cf),
+	A6_PROT_NORDWR(0x0ae02, 0x0000), A6_PROT_NORDWR(0x0ae50, 0x032f), A6_PROT_NORDWR(0x0b604, 0x0000),
+	A6_PROT_NORDWR(0x0be02, 0x0001), A6_PROT_NORDWR(0x0be20, 0x17df), A6_PROT_NORDWR(0x0f000, 0x0bff),
+	A6_PROT_RDONLY(0x0fc00, 0x1fff), A6_PROT_NORDWR(0x11c00, 0x0000),
 };
 
 static const uint32_t sm8150_a640_fallback_khz[] = { 0u, 257000u, 345000u, 427000u, 499000u, 585000u };
@@ -71,10 +104,10 @@ static const struct nami_a6xx_profile sm8150_a640_profile = {
 	.tpl1_nc_mode_cntl            = (2u << 1),
 	.sp_nc_mode_cntl              = (2u << 1),
 	.uche_mode_cntl               = (2u << 21),
-	.rbbm_clock_cntl_on           = 0u,
-	.gmu_cgc_mode                 = 0u,
-	.gmu_cgc_delay                = 0u,
-	.gmu_cgc_hyst                 = 0u,
+	.rbbm_clock_cntl_on           = 0x8aa8aa82u,
+	.gmu_cgc_mode                 = 0x00020202u,
+	.gmu_cgc_delay                = 0x00010111u,
+	.gmu_cgc_hyst                 = 0x00005555u,
 	.gpucc = {
 		.cx_gdscr             = 0x106cu,
 		.gx_gdscr             = 0x100cu,
@@ -85,6 +118,7 @@ static const struct nami_a6xx_profile sm8150_a640_profile = {
 		.hlos1_vote_smmu      = 0u,
 	},
 	.gcc = {
+		/* Verified against Linux v6.14 gcc-sm8150.c:1574 & LOS msm-4.14 gcc-sm8150.c:2008 (0x36004 is gcc_tsif_ahb_clk) */
 		.cfg_ahb              = 0x71004u,
 		.ddrss_gpu_axi        = 0x71154u,
 		.memnoc_gfx           = 0x7100cu,
@@ -96,10 +130,10 @@ static const struct nami_a6xx_profile sm8150_a640_profile = {
 	.rscc_reg_count               = (uint32_t)(sizeof(sm8150_rscc_regs) / sizeof(sm8150_rscc_regs[0])),
 	.pdc_seq                      = sm8150_pdc_seq,
 	.pdc_seq_count                = (uint32_t)(sizeof(sm8150_pdc_seq) / sizeof(sm8150_pdc_seq[0])),
-	.hwcg_regs                    = NULL,
-	.hwcg_count                   = 0u,
-	.protect_regs                 = NULL,
-	.protect_count                = 0u,
+	.hwcg_regs                    = sm8150_a640_hwcg_regs,
+	.hwcg_count                   = (uint32_t)(sizeof(sm8150_a640_hwcg_regs) / sizeof(sm8150_a640_hwcg_regs[0])),
+	.protect_regs                 = sm8150_a640_protect_regs,
+	.protect_count                = (uint32_t)(sizeof(sm8150_a640_protect_regs) / sizeof(sm8150_a640_protect_regs[0])),
 	.protect_slots                = 32u,
 	.bcm_mc                       = "MC0",
 	.bcm_sh                       = "SH0",

@@ -2247,6 +2247,10 @@ pll2_down(void)
 static bool
 refgen_on(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		printf("SWEET CAM: refgen_on declined on non-SM7250 (soc '%s')\n", nami_board_soc());
+		return false;
+	}
 	if (!sc.refgen) {
 		uint64_t refgen_pa = 0;
 		if (!nami_soc_pa(NAMI_PA_CAM_REFGEN, &refgen_pa)) {
@@ -4474,6 +4478,9 @@ cam_job(void *arg __unused, wait_result_t w __unused)
 int
 sweet_cam_cmd_args(unsigned what, uint64_t a, uint64_t b, uint64_t c)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		return ENOTSUP;
+	}
 	if (cm.mode < 2 || !cm.tlmm) {
 		printf("SWEET CAM: not ready (sweetcam=%u)\n", cm.mode);
 		return ENXIO;

@@ -921,6 +921,10 @@ icp_smmu_down(void)
 static int
 icp_smmu_up(void)
 {
+	if (!nami_qcom_chip_is_sm7250()) {
+		ICP_SAY("SMMU setup declined on non-SM7250 (soc '%s')\n", nami_board_soc());
+		return ENOTSUP;
+	}
 	icp_smmu_free_tbls();
 	int err;
 	if ((err = icp_smmu_alloc_tbl(&icp.l1_tbl.va, &icp.l1_tbl.pa)) != 0 ||

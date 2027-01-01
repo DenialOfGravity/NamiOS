@@ -911,8 +911,10 @@ TEST(a620_chip_row_is_mesas_fd620) {
     CHECK(chipFor(0x06020000) == &kChipA620);   // our kernel's (xnu/patches/0904)
     CHECK(chipFor(0x060200ff) == &kChipA620);   // Mesa's wildcard
     CHECK(chipFor(0x06010800) == &kChipA618);   // (SYS-32) SM7150 / Pixel 4a sunfish A618
+    CHECK(chipFor(0x06010900) == &kChipA619);   // (SYS-65) SM4350/SM6350/SM7225 A619
     CHECK(chipFor(0x06040001) == &kChipA640);   // (SYS-32) SM8150 / Pixel 4 flame A640
-    CHECK(chipFor(0x06050002) == nullptr);      // A650: no row yet
+    CHECK(chipFor(0x06050002) == &kChipA650);   // (SYS-65) SM8250 / kona A650
+    CHECK(chipFor(0x06060000) == nullptr);      // A660: no row yet
     CHECK_EQ(c.gen, 1u);
     CHECK(!c.hasLpac && !c.hasLrzFeedback && !c.hasEarlyPreamble && !c.hasTexFilterCubic);
     CHECK(c.hasCpRegWrite && c.hasGmemFastClear && c.supportsDoubleThreadsize && c.hasFsTexPrefetch);

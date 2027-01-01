@@ -447,6 +447,15 @@ a6_board_addrs_init(void)
 	a6_resolve_fw_names(chip);
 	a6_opp_init_from_fdt(chip);
 
+	a6_pa_cmddb = 0;
+	a6_pa_rpmh_dict = 0;
+	a6_pa_zap = 0;
+	a6_pa_kregistry = 0;
+	(void)nami_soc_pa(NAMI_PA_CMD_DB, &a6_pa_cmddb);
+	(void)nami_soc_pa(NAMI_PA_RPMH_DICT, &a6_pa_rpmh_dict);
+	(void)nami_soc_pa(NAMI_PA_GPU_ZAP, &a6_pa_zap);
+	(void)nami_soc_pa(NAMI_PA_KREGISTRY, &a6_pa_kregistry);
+
 	if (!a6_init_fb_alias() ||
 	    !nami_soc_pa(NAMI_PA_GPU, &a6_pa_gpu) ||
 	    !nami_soc_pa(NAMI_PA_GPUCC, &a6_pa_gpucc) ||
@@ -454,10 +463,8 @@ a6_board_addrs_init(void)
 	    !nami_soc_pa(NAMI_PA_GCC, &a6_pa_gcc) ||
 	    !nami_soc_pa(NAMI_PA_GPU_RSCC, &a6_pa_rscc) ||
 	    !nami_soc_pa(NAMI_PA_PDC, &a6_pa_pdc) ||
-	    !nami_soc_pa(NAMI_PA_CMD_DB, &a6_pa_cmddb) ||
-	    !nami_soc_pa(NAMI_PA_RPMH_DICT, &a6_pa_rpmh_dict) ||
-	    !nami_soc_pa(NAMI_PA_GPU_ZAP, &a6_pa_zap) ||
-	    !nami_soc_pa(NAMI_PA_KREGISTRY, &a6_pa_kregistry)) {
+	    (a6_pa_cmddb == 0 && a6_pa_rpmh_dict == 0) ||
+	    (a6_pa_zap == 0 && a6_pa_kregistry == 0)) {
 		a6_log("missing gpu board address, skipping\n");
 		return false;
 	}
@@ -987,6 +994,37 @@ static void hfi_table(struct a6_gpu *g)
 	}
 }
 
+/*
+ * Map one GMU firmware segment's GMU VA range [addr, addr + size) to its
+ * target physical address (MMIO ITCM/DTCM or DRAM cache pool).
+ *
+ * A650-family (`gmu_vma_a650 == true`, e.g. A620/A650): DTCM sits at 0x10004000
+ * and cache blocks resolve through gmu_prealloc_pa() (from type-1 PREALLOC_REQ).
+ * Legacy A6xx (`gmu_vma_a650 == false`, e.g. A618/A640): DTCM sits at 0x40000,
+ * ICACHE at 0x4000..0x40000, and DCACHE at 0x44000..0x80000.
+ */
+static uint64_t a6_gmu_fw_block_dst(const struct a6_gpu *g, uint32_t addr, uint32_t size)
+{
+	if (size == 0)
+		return 0;
+	if (addr < 0x4000u && size <= 0x4000u - addr)
+		return GMU_REG(GMU_ITCM) + addr;
+	if (a6_chip->gmu_vma_a650) {
+		if (addr >= GMU_VA_DTCM && size <= 0x4000u && addr - GMU_VA_DTCM <= 0x4000u - size)
+			return GMU_REG(GMU_DTCM) + (addr - GMU_VA_DTCM);
+		if (addr >= VA_ICACHE && size <= GMU_CACHE_END && addr <= GMU_CACHE_END - size)
+			return gmu_prealloc_pa(addr, size);
+		return 0;
+	}
+	if (addr >= 0x40000u && size <= 0x4000u && addr - 0x40000u <= 0x4000u - size)
+		return GMU_REG(GMU_DTCM) + (addr - 0x40000u);
+	if (addr >= VA_ICACHE && size <= CACHE_SIZE && addr - VA_ICACHE <= CACHE_SIZE - size)
+		return GMEM_ICACHE(g) + (addr - VA_ICACHE);
+	if (addr >= VA_DCACHE && size <= CACHE_SIZE && addr - VA_DCACHE <= CACHE_SIZE - size)
+		return GMEM_DCACHE(g) + (addr - VA_DCACHE);
+	return 0;
+}
+
 static int fw_load(struct a6_gpu *g)
 {
 	uint32_t len;
@@ -1000,24 +1038,16 @@ static int fw_load(struct a6_gpu *g)
 		memcpy(&addr, p, 4);
 		memcpy(&size, p + 4, 4);
 		const uint8_t *data = p + 16;
-		uint64_t dst = 0;
 		if (size == 0) {		/* metadata (kgsl load_gmu_fw skips zero-size blocks) */
 			p = data;
 			continue;
 		}
-		if (addr < 0x4000)
-			dst = GMU_REG(GMU_ITCM) + addr;
-		else if (addr >= GMU_VA_DTCM && addr + size <= GMU_VA_DTCM + 0x4000)
-			dst = GMU_REG(GMU_DTCM) + (addr - GMU_VA_DTCM);
-		else if (addr >= VA_ICACHE && addr + size <= GMU_CACHE_END)
-			dst = gmu_prealloc_pa(addr, size);
-		else if (addr >= 0x40000 && addr < 0x44000)
-			dst = GMU_REG(GMU_DTCM) + (addr - 0x40000);
-		else if (addr >= VA_ICACHE && addr + size <= VA_ICACHE + CACHE_SIZE)
-			dst = GMEM_ICACHE(g) + (addr - VA_ICACHE);
-		else if (addr >= VA_DCACHE && addr + size <= VA_DCACHE + CACHE_SIZE)
-			dst = GMEM_DCACHE(g) + (addr - VA_DCACHE);
-		if (!dst || data + size > end) {
+		if (size > (size_t)(end - data)) {
+			a6_log("gmu fw: truncated block %x size %x\n", addr, size);
+			return -1;
+		}
+		uint64_t dst = a6_gmu_fw_block_dst(g, addr, size);
+		if (!dst) {
 			a6_log("gmu fw: bad block %x size %x\n", addr, size);
 			return -1;
 		}

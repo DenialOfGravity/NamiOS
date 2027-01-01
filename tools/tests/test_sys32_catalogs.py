@@ -264,15 +264,18 @@ int main() {
     /* Chip lookup */
     assert(chipFor(0x06010800u) == &kChipA618);
     assert(chipFor(0x060108ffu) == &kChipA618);
+    assert(chipFor(0x06010900u) == &kChipA619);
+    assert(chipFor(0x06010901u) == &kChipA619);
     assert(chipFor(0x06020000u) == &kChipA620);
     assert(chipFor(0x06020001u) == &kChipA620);
     assert(chipFor(0x06030500u) == &kChipA635);
     assert(chipFor(0x06040001u) == &kChipA640);
     assert(chipFor(0x06040000u) == &kChipA640);
     assert(chipFor(0x060400ffu) == &kChipA640);
+    assert(chipFor(0x06050002u) == &kChipA650);
+    assert(chipFor(0x060500ffu) == &kChipA650);
     assert(chipFor(0u) == nullptr);
-    assert(chipFor(0x06050002u) == nullptr);
-    assert(chipFor(0x06010900u) == nullptr);
+    assert(chipFor(0x06060000u) == nullptr);
 
     /* CCU calculations */
     assert(rbCcuCntlSysmem(kChipA618) == 0x08000000u);

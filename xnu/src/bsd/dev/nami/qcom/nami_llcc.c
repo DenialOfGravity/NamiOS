@@ -73,6 +73,34 @@ static const struct llcc_soc_cfg llcc_soc_table[] = {
 			{ 12, 1024, 1, 1, 0xfff, 0 }, /* GPU */
 		},
 	},
+	{
+		/* Linux v6.14 drivers/soc/qcom/llcc-qcom.c sm7150_data[] + LOS sdmmagpie.dtsi (2 banks, stride 0x80000) */
+		.soc         = "sm7150",
+		.fdt_substr  = "sdmmagpie",
+		.bank_stride = 0x80000ULL,
+		.bcast_size  = 0x50000ULL,
+		.max_banks   = 2u,
+		.gpu_scid    = 12u,
+		.nslices     = 2u,
+		.slices      = {
+			{ 11, 256,  1, 1, 0xf,   0 }, /* GPUHTW */
+			{ 12, 256,  1, 1, 0xf,   0 }, /* GPU */
+		},
+	},
+	{
+		/* Linux v6.14 drivers/soc/qcom/llcc-qcom.c sm8150_data[] + sm8150.dtsi (4 banks, stride 0x80000) */
+		.soc         = "sm8150",
+		.fdt_substr  = "msmnile",
+		.bank_stride = 0x80000ULL,
+		.bcast_size  = 0x50000ULL,
+		.max_banks   = 4u,
+		.gpu_scid    = 12u,
+		.nslices     = 2u,
+		.slices      = {
+			{ 11, 512,  1, 1, 0xfff, 0 }, /* GPUHTW */
+			{ 12, 2560, 1, 1, 0xfff, 0 }, /* GPU */
+		},
+	},
 };
 
 int sweet_gpu_llcc = -1;                        /* 1318: start value from boot-arg sweetui90 bit 4 */
@@ -145,11 +173,22 @@ llcc_map(void)
 					continue;
 				}
 				if (nami_fdt_node_compatible_has_prefix(n, "qcom,llcc-v") ||
-				    nami_fdt_node_is_compatible(n, "qcom,llcc")) {
+				    nami_fdt_node_is_compatible(n, "qcom,llcc") ||
+				    nami_fdt_node_is_compatible(n, "qcom,llcc-core") ||
+				    (nami_fdt_node_compatible_contains(n, "-llcc") &&
+				     !nami_fdt_node_compatible_contains(n, "pmu") &&
+				     !nami_fdt_node_compatible_contains(n, "edac"))) {
 					(void)nami_fdt_get_reg_by_name(n, "llcc_base", &llcc_pa, &llcc_sz);
 					(void)nami_fdt_get_reg_by_name(n, "llcc_broadcast_base", &bcast_pa, &bcast_sz);
 					if (!llcc_pa) {
 						(void)nami_fdt_get_reg(n, 0, &llcc_pa, &llcc_sz);
+					}
+					if (!bcast_pa && llcc_pa) {
+						uint32_t bcast_off = 0;
+						if (nami_fdt_get_u32(n, "qcom,llcc-broadcast-off", &bcast_off) &&
+						    bcast_off != 0) {
+							bcast_pa = llcc_pa + (uint64_t)bcast_off;
+						}
 					}
 					if (!bcast_pa) {
 						(void)nami_fdt_get_reg(n, 1, &bcast_pa, &bcast_sz);

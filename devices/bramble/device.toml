@@ -120,9 +120,25 @@ gpu_boot_files = [
 wlan_board_data = "bdwlan-bramble.bin"
 modem_rfc = ""
 
-# FDT-first: live FDT from ABL resolves SoC addrs/IRQs/SMMU streams at boot (SYS-13).
-# Run `./devices/bramble/pull-soc.sh` and `python3 tools/soc-args.py <dtb> --emit-toml`
-# on a real device to populate verified overrides and board_only_addrs.
+# FDT-first: live FDT from ABL resolves SoC addrs/IRQs/SMMU streams, cont_splash_region
+# display carveouts (mdss_carve, dsi_pkt_mem), and rmtfs_mem at boot (SYS-13, SYS-65).
+# Silicon-fixed SM7250 MMIO constants absent from ABL's FDT are listed below; board-specific
+# low-RAM carveouts (wlan_pool, venus_qblk/venus_smmu_tbl/venus_np_slot, optional klog_mirror)
+# require a real Pixel 4a (5G) `/sys/firmware/fdt` dump (`./devices/bramble/pull-soc.sh`).
 [soc]
 fdt_first = true
-board_only_addrs = []
+board_only_addrs = [
+    "tlmm_south",
+    "tlmm_west",
+    "tlmm_east",
+    "rpmh_dict",
+    "cpufreq_l3",
+]
+
+[soc.addrs]
+# SM7250 (lito) silicon-fixed MMIO bases absent from ABL's FDT
+tlmm_south = 0xf100000
+tlmm_west = 0xf500000
+tlmm_east = 0xf900000
+rpmh_dict = 0xc3f000c
+cpufreq_l3 = 0x18321000

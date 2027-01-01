@@ -119,6 +119,31 @@ static const struct usb_cbcr_desc sm7250_usb_cbcr[] = {
 	{ "clkref",      0x8c010 },
 };
 
+static const struct usb_cbcr_desc sm7150_usb_cbcr[] = {
+	/* SM7150 (sdmmagpie, Linux v6.14 gcc-sm7150.c); index 0 master and 3 cfg-noc-axi gate DWC3 reads. */
+	{ "master",      0x0f010 },
+	{ "sleep",       0x0f014 },
+	{ "utmi",        0x0f018 },
+	{ "cfg-noc-axi", 0x0502c },
+	{ "aggre-axi",   0x8201c },
+	{ "phy-aux",     0x0f050 },
+	{ "phy-com-aux", 0x0f054 },
+	{ "ahb2phy",     0x6a004 },
+	{ "clkref",      0x8c010 },
+};
+
+static const struct usb_cbcr_desc sm8150_usb_cbcr[] = {
+	/* SM8150 (msmnile, Linux v6.14 gcc-sm8150.c); index 0 master and 3 cfg-noc-axi gate DWC3 reads. */
+	{ "master",      0x0f010 },
+	{ "sleep",       0x0f014 },
+	{ "utmi",        0x0f018 },
+	{ "cfg-noc-axi", 0x0f078 },
+	{ "aggre-axi",   0x0f07c },
+	{ "phy-aux",     0x0f050 },
+	{ "phy-com-aux", 0x0f054 },
+	{ "clkref",      0x8c008 },
+};
+
 /*
  * SM7250 (lito) QMP USB3-DP combo PHY cold-boot init table (ssphy@88e8000).
  * Register sequence from AOSP lito-usb.dtsi + phy-msm-ssusb-qmp.c.
@@ -176,6 +201,56 @@ static const struct usb_soc_glue usb_soc_glues[] = {
 		.spmi_cc_reg       = 0x150bu,
 		.qmp_init_tbl      = sm7250_qmp_init_tbl,
 		.qmp_init_n        = (unsigned)(sizeof(sm7250_qmp_init_tbl) / sizeof(sm7250_qmp_init_tbl[0])),
+	},
+	{
+		.soc               = "sm7150",
+		.gcc_size          = 0x00090000u,
+		.gdscr_off         = 0x0f004u,
+		.usb30_bcr_off     = 0x0f000u,
+		.master_rcgr_off   = 0x0f01cu,
+		.master_rcgr_cfg   = 0x00000105u, /* GPLL0_OUT_MAIN 600MHz / 3 = 200MHz */
+		.utmi_rcgr_off     = 0x0f034u,
+		.utmi_rcgr_cfg     = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_aux_rcgr_off  = 0x0f060u,
+		.phy_aux_rcgr_cfg  = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_pipe_cbcr_off = 0x0f058u,    /* BRANCH_HALT_SKIP */
+		.hsphy_bcr_off     = 0x26000u,    /* GCC_QUSB2PHY_PRIM_BCR (gcc-sm7150.c) */
+		.ssphy_bcr_off     = 0x50000u,    /* GCC_USB3_PHY_PRIM_BCR */
+		.dpphy_bcr_off     = 0x50008u,    /* GCC_USB3_DP_PHY_PRIM_BCR */
+		.cbcrs             = sm7150_usb_cbcr,
+		.ncbcrs            = (unsigned)(sizeof(sm7150_usb_cbcr) / sizeof(sm7150_usb_cbcr[0])),
+		.master_idx        = 0u,
+		.cfgnoc_idx        = 3u,
+		.aggre_idx         = 4u,
+		.spmi_cc_sid       = 0u,          /* PM6150 SMB5 TYPEC_MISC_STATUS */
+		.spmi_cc_reg       = 0x150bu,
+		.qmp_init_tbl      = NULL,        /* HS cold-boot supported; SS QMP unverified on SM7150 */
+		.qmp_init_n        = 0u,
+	},
+	{
+		.soc               = "sm8150",
+		.gcc_size          = 0x00090000u,
+		.gdscr_off         = 0x0f004u,
+		.usb30_bcr_off     = 0x0f000u,
+		.master_rcgr_off   = 0x0f01cu,
+		.master_rcgr_cfg   = 0x00000105u, /* GPLL0_OUT_MAIN 600MHz / 3 = 200MHz */
+		.utmi_rcgr_off     = 0x0f034u,
+		.utmi_rcgr_cfg     = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_aux_rcgr_off  = 0x0f060u,
+		.phy_aux_rcgr_cfg  = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_pipe_cbcr_off = 0x0f058u,    /* BRANCH_HALT_SKIP */
+		.hsphy_bcr_off     = 0x12000u,    /* GCC_QUSB2PHY_PRIM_BCR (gcc-sm8150.c) */
+		.ssphy_bcr_off     = 0x50000u,    /* GCC_USB3_PHY_PRIM_BCR */
+		.dpphy_bcr_off     = 0x50008u,    /* GCC_USB3_DP_PHY_PRIM_BCR */
+		.cbcrs             = sm8150_usb_cbcr,
+		.ncbcrs            = (unsigned)(sizeof(sm8150_usb_cbcr) / sizeof(sm8150_usb_cbcr[0])),
+		.master_idx        = 0u,
+		.cfgnoc_idx        = 3u,
+		.aggre_idx         = 4u,
+		.spmi_cc_sid       = 2u,          /* PM8150B SMB5 TYPEC_MISC_STATUS */
+		.spmi_cc_reg       = 0x150bu,
+		.qmp_init_tbl      = NULL,        /* HS cold-boot supported; SS QMP unverified on SM8150 */
+		.qmp_init_n        = 0u,
 	},
 };
 

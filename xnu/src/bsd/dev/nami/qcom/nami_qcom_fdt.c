@@ -275,9 +275,13 @@ static bool
 match_llcc_ctrl(nami_fdt_node_t n, const void *ctx)
 {
 	(void)ctx;
-	return nami_fdt_node_compatible_has_prefix(n, "qcom,llcc-") &&
+	return (nami_fdt_node_compatible_has_prefix(n, "qcom,llcc-") ||
+	        nami_fdt_node_compatible_contains(n, "-llcc")) &&
 	       !nami_fdt_node_compatible_contains(n, "pmu") &&
-	       !nami_fdt_node_compatible_contains(n, "edac");
+	       !nami_fdt_node_compatible_contains(n, "edac") &&
+	       !nami_fdt_node_compatible_contains(n, "perfmon") &&
+	       !nami_fdt_node_compatible_contains(n, "erp") &&
+	       !nami_fdt_node_compatible_contains(n, "amon");
 }
 
 static bool
@@ -299,6 +303,111 @@ resolve_regname_by_compat(const char *compat, const char *rname, uint64_t *out_p
 {
 	nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, compat);
 	return (n >= 0) && nami_fdt_get_reg_by_name(n, rname, out_pa, NULL);
+}
+
+/*
+ * Resolve inline RSCC base inside the GMU register block (gmu_pa + 0x23000) for
+ * legacy Adreno A6xx (A618/A630/A640) where reg-names = "rscc" is absent.
+ */
+static bool
+resolve_gpu_rscc(uint64_t *out_pa)
+{
+	/* 1. Explicit separate "rscc" region on kgsl-3d0 (SM7250/A650-family downstream DT). */
+	if (resolve_regname_by_compat("qcom,kgsl-3d0", "rscc", out_pa)) {
+		return true;
+	}
+	/* 2. Explicit separate "rscc" region on a dedicated GMU node (upstream A650+ DT). */
+	if (resolve_regname_by_compat("qcom,gpu-gmu", "rscc", out_pa)) {
+		return true;
+	}
+	int depth = 0;
+	for (nami_fdt_node_t n = nami_fdt_next_node(NAMI_FDT_NODE_INVALID, &depth);
+	     n >= 0; n = nami_fdt_next_node(n, &depth)) {
+		if (!nami_fdt_node_enabled(n)) {
+			continue;
+		}
+		if (nami_fdt_node_compatible_has_prefix(n, "qcom,adreno-gmu") &&
+		    nami_fdt_get_reg_by_name(n, "rscc", out_pa, NULL)) {
+			return true;
+		}
+	}
+	/* 3. Legacy A618/A630/A640: RSCC lives inline at GMU base + 0x23000. */
+	uint64_t gmu_pa = 0;
+	nami_fdt_node_t gmu = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,gpu-gmu");
+	if (gmu >= 0) {
+		if (nami_fdt_get_reg_by_name(gmu, "kgsl_gmu_reg", &gmu_pa, NULL) ||
+		    nami_fdt_get_reg_by_name(gmu, "gmu", &gmu_pa, NULL) ||
+		    nami_fdt_get_reg(gmu, 0U, &gmu_pa, NULL)) {
+			if (gmu_pa != 0) {
+				*out_pa = gmu_pa + 0x23000ULL;
+				return true;
+			}
+		}
+	}
+	depth = 0;
+	for (nami_fdt_node_t n = nami_fdt_next_node(NAMI_FDT_NODE_INVALID, &depth);
+	     n >= 0; n = nami_fdt_next_node(n, &depth)) {
+		if (!nami_fdt_node_enabled(n) ||
+		    !nami_fdt_node_compatible_has_prefix(n, "qcom,adreno-gmu")) {
+			continue;
+		}
+		if ((nami_fdt_get_reg_by_name(n, "gmu", &gmu_pa, NULL) ||
+		     nami_fdt_get_reg(n, 0U, &gmu_pa, NULL)) && gmu_pa != 0) {
+			*out_pa = gmu_pa + 0x23000ULL;
+			return true;
+		}
+	}
+	if ((resolve_regname_by_compat("qcom,kgsl-3d0", "kgsl_gmu_reg", &gmu_pa) ||
+	     resolve_regname_by_compat("qcom,kgsl-3d0", "gmu", &gmu_pa)) && gmu_pa != 0) {
+		*out_pa = gmu_pa + 0x23000ULL;
+		return true;
+	}
+	return false;
+}
+
+static bool
+resolve_splash_region(uint64_t *out_pa, uint64_t *out_sz)
+{
+	nami_fdt_node_t n = nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "cont_splash_region");
+	if (n < 0) {
+		return false;
+	}
+	uint64_t pa = 0, sz = 0;
+	if (!(nami_fdt_get_reg(n, 0U, &pa, &sz) || nami_fdt_get_reg_raw(n, 0U, &pa, &sz)) ||
+	    pa == 0 || sz == 0) {
+		return false;
+	}
+	*out_pa = pa;
+	*out_sz = sz;
+	return true;
+}
+
+static bool
+resolve_llcc_bcast(uint64_t *out_pa)
+{
+	int depth = 0;
+	for (nami_fdt_node_t n = nami_fdt_next_node(NAMI_FDT_NODE_INVALID, &depth);
+	     n >= 0; n = nami_fdt_next_node(n, &depth)) {
+		if (!nami_fdt_node_enabled(n) || !match_llcc_ctrl(n, NULL)) {
+			continue;
+		}
+		uint64_t pa = 0;
+		if (nami_fdt_get_reg_by_name(n, "llcc_broadcast_base", &pa, NULL) && pa != 0) {
+			*out_pa = pa;
+			return true;
+		}
+		uint32_t bcast_off = 0;
+		if (nami_fdt_get_u32(n, "qcom,llcc-broadcast-off", &bcast_off) && bcast_off != 0 &&
+		    nami_fdt_get_reg(n, 0U, &pa, NULL) && pa != 0) {
+			*out_pa = pa + (uint64_t)bcast_off;
+			return true;
+		}
+		if (nami_fdt_get_reg(n, 1U, &pa, NULL) && pa != 0) {
+			*out_pa = pa;
+			return true;
+		}
+	}
+	return false;
 }
 
 static bool
@@ -427,10 +536,11 @@ qcom_resolve_pa(nami_pa_id_t id, uint64_t *out_pa)
 		ok = find_nth_pa_by_addr(match_compat_prefix, "qcom,tsens", 1U, 1U, &val);
 		break;
 	case NAMI_PA_GPU:
-		ok = resolve_reg_by_compat("qcom,kgsl-3d0", 0U, &val);
+		ok = resolve_reg_by_compat("qcom,kgsl-3d0", 0U, &val) ||
+		     resolve_reg_by_compat("qcom,adreno", 0U, &val);
 		break;
 	case NAMI_PA_GPU_RSCC:
-		ok = resolve_regname_by_compat("qcom,kgsl-3d0", "rscc", &val);
+		ok = resolve_gpu_rscc(&val);
 		break;
 	case NAMI_PA_GPUCC:
 		ok = find_nth_pa_by_addr(match_compat_substr, "gpucc", 0U, 0U, &val);
@@ -588,11 +698,28 @@ qcom_resolve_pa(nami_pa_id_t id, uint64_t *out_pa)
 	case NAMI_PA_IPA_FW_MEM:
 		ok = resolve_reg_by_name_prefix("pil_ipa_fw_", 0U, &val);
 		break;
+	case NAMI_PA_RMTFS_MEM: {
+		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,rmtfs-mem");
+		if (n < 0) {
+			n = nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "rmtfs_mem");
+		}
+		if (n >= 0) {
+			ok = nami_fdt_get_reg(n, 0U, &val, NULL) ||
+			     nami_fdt_get_reg_raw(n, 0U, &val, NULL);
+		}
+		if (!ok) {
+			ok = resolve_mem_by_compat_or_name("qcom,rmtfs_sharedmem", "memory-region", false, &val);
+		}
+		if (ok && val >= 0x100000000ULL) {
+			ok = false; /* RMTFS modem DMA address must sit below 4 GiB */
+		}
+		break;
+	}
 	case NAMI_PA_LLCC:
 		ok = find_nth_pa_by_addr(match_llcc_ctrl, NULL, 0U, 0U, &val);
 		break;
 	case NAMI_PA_LLCC_BCAST:
-		ok = find_nth_pa_by_addr(match_llcc_ctrl, NULL, 1U, 0U, &val);
+		ok = resolve_llcc_bcast(&val);
 		break;
 	case NAMI_PA_LPI_TLMM: {
 		int depth = 0;
@@ -639,6 +766,36 @@ qcom_resolve_pa(nami_pa_id_t id, uint64_t *out_pa)
 	case NAMI_PA_SPLASH_FB:
 		ok = resolve_reg_by_name_prefix("cont_splash_region", 0U, &val);
 		break;
+	case NAMI_PA_MDSS_CARVE: {
+		/*
+		 * When not overridden in device.toml, derive scanout carve-out inside
+		 * <4 GiB cont_splash_region only when >= 33 MiB (2x10 MiB FB alias +
+		 * 12 MiB scanout slot + 1 MiB DSI packet tail).
+		 */
+		uint64_t spa = 0, ssz = 0;
+		if (resolve_splash_region(&spa, &ssz) &&
+		    spa + ssz > spa && spa + ssz <= 0x100000000ULL &&
+		    ssz >= 0x2100000ULL) {
+			val = spa + 0x1400000ULL;
+			ok = true;
+		}
+		break;
+	}
+	case NAMI_PA_DSI_PKT_MEM: {
+		/*
+		 * When not overridden in device.toml, place the 4 KB DSI command DMA
+		 * buffer in the final 4 KB page of <4 GiB cont_splash_region when >= 21 MiB
+		 * (matching tools/mkadt.py derive_reserved_memory_carveouts()).
+		 */
+		uint64_t spa = 0, ssz = 0;
+		if (resolve_splash_region(&spa, &ssz) &&
+		    spa + ssz > spa && spa + ssz <= 0x100000000ULL &&
+		    ssz >= 0x1500000ULL) {
+			val = spa + ssz - 0x1000ULL;
+			ok = true;
+		}
+		break;
+	}
 	case NAMI_PA_MDSS:
 		ok = resolve_reg_by_compat("qcom,sde-kms", 0U, &val) ||
 		     resolve_reg_by_compat("qcom,mdss", 0U, &val);

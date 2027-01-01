@@ -275,8 +275,7 @@ REMOVED_V1_SYMBOLS = frozenset({
     '_nami_kpi_clean_poc_dcache',
     '_nami_kpi_flush_poc_dcache',
     '_nami_kpi_kernel_uuid_string',
-    '_nami_kpi_kmem_alloc',
-    '_nami_kpi_kmem_free',
+    # Note: _nami_kpi_kmem_alloc / _nami_kpi_kmem_free reintroduced in SYS-69 as portable-safe v2 wrappers.
     '_nami_kpi_vnode_size',
     '_nami_kpi_vnode_setsize',
     '_nami_kpi_cpu_broadcast_xcall_simple',

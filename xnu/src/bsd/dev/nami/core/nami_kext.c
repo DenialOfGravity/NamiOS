@@ -907,21 +907,80 @@ nami_kext_summary_string(void)
 }
 
 const char *
+nami_kext_addr_info(uint64_t addr, uint64_t *offset_out, const char **seg_out)
+{
+	if (addr == 0) {
+		return NULL;
+	}
+	uint32_t total = g_kext_total;
+	if (total > NAMI_KEXT_MAX_BUNDLED) {
+		total = NAMI_KEXT_MAX_BUNDLED;
+	}
+	for (uint32_t i = 0; i < total; i++) {
+		const struct nami_kext_entry *e = &g_kexts[i].entry;
+		if (e->text_rx.vmsize != 0 && addr >= e->text_rx.vmaddr &&
+		    addr < e->text_rx.vmaddr + e->text_rx.vmsize) {
+			if (offset_out != NULL) {
+				*offset_out = addr - e->text_rx.vmaddr;
+			}
+			if (seg_out != NULL) {
+				*seg_out = "text";
+			}
+			return e->name;
+		}
+		if (e->data_const_ro.vmsize != 0 && addr >= e->data_const_ro.vmaddr &&
+		    addr < e->data_const_ro.vmaddr + e->data_const_ro.vmsize) {
+			if (offset_out != NULL) {
+				*offset_out = addr - e->data_const_ro.vmaddr;
+			}
+			if (seg_out != NULL) {
+				*seg_out = "ro";
+			}
+			return e->name;
+		}
+		if (e->data_rw.vmsize != 0 && addr >= e->data_rw.vmaddr &&
+		    addr < e->data_rw.vmaddr + e->data_rw.vmsize) {
+			if (offset_out != NULL) {
+				*offset_out = addr - e->data_rw.vmaddr;
+			}
+			if (seg_out != NULL) {
+				*seg_out = "rw";
+			}
+			return e->name;
+		}
+	}
+	return NULL;
+}
+
+const char *
 nami_kext_owner_of_addr(const void *ptr)
 {
 	if (ptr == NULL) {
 		return "unknown";
 	}
-	uint64_t addr = (uint64_t)(uintptr_t)ptr;
-	for (uint32_t i = 0; i < g_kext_total; i++) {
-		const struct nami_kext_entry *e = &g_kexts[i].entry;
-		if ((e->text_rx.vmsize != 0 && addr >= e->text_rx.vmaddr && addr < e->text_rx.vmaddr + e->text_rx.vmsize) ||
-		    (e->data_const_ro.vmsize != 0 && addr >= e->data_const_ro.vmaddr && addr < e->data_const_ro.vmaddr + e->data_const_ro.vmsize) ||
-		    (e->data_rw.vmsize != 0 && addr >= e->data_rw.vmaddr && addr < e->data_rw.vmaddr + e->data_rw.vmsize)) {
-			return e->name;
-		}
+	const char *name = nami_kext_addr_info((uint64_t)(uintptr_t)ptr, NULL, NULL);
+	return name != NULL ? name : "kernel";
+}
+
+bool
+nami_kext_panic_format_addr(uint64_t addr, char *buf, size_t cap)
+{
+	if (buf == NULL || cap == 0) {
+		return false;
 	}
-	return "kernel";
+	buf[0] = '\0';
+	uint64_t off = 0;
+	const char *seg = NULL;
+	const char *name = nami_kext_addr_info(addr, &off, &seg);
+	if (name == NULL) {
+		return false;
+	}
+	if (seg != NULL && strcmp(seg, "text") != 0) {
+		snprintf(buf, cap, "%s(%s)+0x%llx", name, seg, (unsigned long long)off);
+	} else {
+		snprintf(buf, cap, "%s+0x%llx", name, (unsigned long long)off);
+	}
+	return true;
 }
 
 static int

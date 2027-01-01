@@ -18,7 +18,7 @@
 #include "nami_battery_profile.h"
 #include "nami_charge_model.h"
 #include "nami_fdt.h"
-#include "nami_pmic.h"
+#include "nami_regmap.h"
 #include "nami_startup.h"
 #include <pexpert/arm64/nami_board.h>
 
@@ -29,22 +29,63 @@ static struct {
 	bool     probed;
 	bool     ready;
 	unsigned batt_sid;
+	uint32_t batt_phandle;
+	nami_regmap_t *batt_rm;
 	unsigned qg_base;
 	unsigned sdam_base;
 	unsigned save_base;
 	unsigned chg_sid;
+	uint32_t chg_phandle;
+	nami_regmap_t *chg_rm;
 	unsigned chgr_base;
 	unsigned dcdc_base;
 	unsigned usb_base;
 	bool     has_chg;
 	bool     has_adc;
 	unsigned adc_sid;
+	uint32_t adc_phandle;
+	nami_regmap_t *adc_rm;
 	unsigned adc_base;
 	unsigned last_fifo;
 	unsigned last_n;
 	int64_t  last_sum_i;
 	int64_t  last_sum_v;
 } qg_hw;
+
+static nami_regmap_t *
+qg_find_regmap(uint32_t phandle, unsigned sid)
+{
+	nami_regmap_t *rm = NULL;
+	if (phandle != 0u) {
+		rm = nami_regmap_find_by_phandle(phandle);
+	}
+	if (rm == NULL) {
+		char name[24];
+		snprintf(name, sizeof(name), "qcom-spmi-sid%u", sid);
+		rm = nami_regmap_find_by_name(name);
+	}
+	return rm;
+}
+
+static int
+qg_rd8(nami_regmap_t *rm, unsigned addr, uint8_t *out)
+{
+	uint32_t v = 0;
+	if (rm == NULL || nami_regmap_read(rm, addr, &v) != 0) {
+		return -1;
+	}
+	*out = (uint8_t)v;
+	return 0;
+}
+
+static int
+qg_wr8_quiet(nami_regmap_t *rm, unsigned addr, uint8_t val)
+{
+	if (rm == NULL || nami_regmap_write_flags(rm, addr, val, NAMI_REGMAP_F_QUIET) != 0) {
+		return -1;
+	}
+	return 0;
+}
 
 static uint8_t
 qg_crc8(const uint8_t *data, unsigned len, uint8_t crc)
@@ -59,13 +100,20 @@ qg_crc8(const uint8_t *data, unsigned len, uint8_t crc)
 }
 
 static bool
-qg_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+qg_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid, uint32_t *out_phandle)
 {
 	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
 		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
 			uint32_t sid = 0;
 			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
 				*out_sid = sid;
+				if (out_phandle != NULL) {
+					uint32_t ph = 0;
+					if (!nami_fdt_get_u32(cur, "phandle", &ph)) {
+						(void)nami_fdt_get_u32(cur, "linux,phandle", &ph);
+					}
+					*out_phandle = ph;
+				}
 				return true;
 			}
 		}
@@ -83,8 +131,8 @@ qg_read_word(unsigned address, uint16_t *value)
 	uint16_t previous = 0;
 	for (unsigned attempt = 0; attempt < 4u; ++attempt) {
 		uint8_t lo = 0, hi = 0;
-		if (nami_pmic_read(qg_hw.batt_sid, address, &lo) ||
-		    nami_pmic_read(qg_hw.batt_sid, address + 1u, &hi)) {
+		if (qg_rd8(qg_hw.batt_rm, address, &lo) ||
+		    qg_rd8(qg_hw.batt_rm, address + 1u, &hi)) {
 			return false;
 		}
 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
@@ -114,12 +162,12 @@ qg_read_gauge(unsigned *fifo, unsigned *n, int64_t *sum_i, int64_t *sum_v)
 {
 	for (unsigned attempt = 0; attempt < 4u; ++attempt) {
 		uint8_t f0 = 0, f1 = 0, b[8], n0 = 0;
-		bool ok = !nami_pmic_read(qg_hw.batt_sid, qg_hw.qg_base + 0x0au, &f0) &&
-		    !nami_pmic_read(qg_hw.batt_sid, qg_hw.qg_base + 0x8eu, &n0);
+		bool ok = !qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x0au, &f0) &&
+		    !qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x8eu, &n0);
 		for (unsigned i = 0; ok && i < 8u; ++i) {
-			ok = !nami_pmic_read(qg_hw.batt_sid, qg_hw.qg_base + 0x88u + i, &b[i]);
+			ok = !qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x88u + i, &b[i]);
 		}
-		if (!ok || nami_pmic_read(qg_hw.batt_sid, qg_hw.qg_base + 0x0au, &f1)) {
+		if (!ok || qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x0au, &f1)) {
 			return false;
 		}
 		if (f0 != f1 || n0 != b[6]) {
@@ -174,11 +222,13 @@ qg_probe(void)
 		return ENODEV;
 	}
 	unsigned sid = 0;
-	if (!qg_fdt_pmic_sid(qg, &sid)) {
+	uint32_t batt_ph = 0;
+	if (!qg_fdt_pmic_sid(qg, &sid, &batt_ph)) {
 		printf("SWEET BATTERY: qcom,qpnp-qg missing SPMI SID in FDT; static fallback\n");
 		return ENODEV;
 	}
 	qg_hw.batt_sid = sid;
+	qg_hw.batt_phandle = batt_ph;
 	for (nami_fdt_node_t ch = nami_fdt_first_child(qg); ch != NAMI_FDT_NODE_INVALID;
 	    ch = nami_fdt_next_sibling(ch)) {
 		if (!nami_fdt_node_enabled(ch)) {
@@ -207,11 +257,13 @@ qg_probe(void)
 		if (nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u, &adc_ph)) {
 			nami_fdt_node_t adcn = nami_fdt_find_phandle(adc_ph);
 			unsigned asid = 0;
+			uint32_t apmic_ph = 0;
 			uint32_t abase = 0;
-			if (adcn != NAMI_FDT_NODE_INVALID && qg_fdt_pmic_sid(adcn, &asid) &&
+			if (adcn != NAMI_FDT_NODE_INVALID && qg_fdt_pmic_sid(adcn, &asid, &apmic_ph) &&
 			    nami_fdt_get_u32_index(adcn, "reg", 0, &abase) && abase <= 0xff00u) {
 				qg_hw.has_adc = true;
 				qg_hw.adc_sid = asid;
+				qg_hw.adc_phandle = apmic_ph;
 				qg_hw.adc_base = abase;
 			}
 		}
@@ -219,7 +271,7 @@ qg_probe(void)
 
 	/* SMB5 charger bases for external/capable/terminated/zone reads. */
 	nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
-	if (smb != NAMI_FDT_NODE_INVALID && qg_fdt_pmic_sid(smb, &qg_hw.chg_sid)) {
+	if (smb != NAMI_FDT_NODE_INVALID && qg_fdt_pmic_sid(smb, &qg_hw.chg_sid, &qg_hw.chg_phandle)) {
 		for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
 		    ch = nami_fdt_next_sibling(ch)) {
 			uint32_t base = 0;
@@ -242,31 +294,43 @@ qg_probe(void)
 	    qg_hw.chg_sid, qg_hw.chgr_base, qg_hw.dcdc_base, qg_hw.usb_base,
 	    qg_hw.adc_sid, qg_hw.adc_base);
 
-	(void)nami_pmic_register_range(qg_hw.batt_sid, qg_hw.qg_base, qg_hw.qg_base | 0xffu,
-	    NAMI_PMIC_PERM_READ);
-	if (qg_hw.sdam_base != 0) {
-		(void)nami_pmic_register_range(qg_hw.batt_sid, qg_hw.sdam_base, qg_hw.sdam_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
-		(void)nami_pmic_register_range(qg_hw.batt_sid, qg_hw.save_base,
-		    qg_hw.save_base + QG_SAVE_SLOTS * QG_SAVE_SLOT_LEN - 1u,
-		    NAMI_PMIC_PERM_WRITE_QUIET);
+	qg_hw.batt_rm = qg_find_regmap(qg_hw.batt_phandle, qg_hw.batt_sid);
+	if (qg_hw.batt_rm == NULL) {
+		return ENXIO;
 	}
 	if (qg_hw.has_chg) {
-		(void)nami_pmic_register_range(qg_hw.chg_sid, qg_hw.chgr_base, qg_hw.chgr_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
-		(void)nami_pmic_register_range(qg_hw.chg_sid, qg_hw.dcdc_base, qg_hw.dcdc_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
-		(void)nami_pmic_register_range(qg_hw.chg_sid, qg_hw.usb_base, qg_hw.usb_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		qg_hw.chg_rm = qg_find_regmap(qg_hw.chg_phandle, qg_hw.chg_sid);
 	}
 	if (qg_hw.has_adc) {
-		(void)nami_pmic_register_range(qg_hw.adc_sid, qg_hw.adc_base, qg_hw.adc_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
-		(void)nami_pmic_register_range(qg_hw.adc_sid, qg_hw.adc_base + 0x42u, qg_hw.adc_base + 0x47u,
-		    NAMI_PMIC_PERM_WRITE_QUIET);
+		qg_hw.adc_rm = qg_find_regmap(qg_hw.adc_phandle, qg_hw.adc_sid);
 	}
 
-	if (nami_pmic_init() != 0) {
+	(void)nami_regmap_allow_range(qg_hw.batt_rm, qg_hw.qg_base, qg_hw.qg_base | 0xffu,
+	    NAMI_REGMAP_PERM_READ);
+	if (qg_hw.sdam_base != 0) {
+		(void)nami_regmap_allow_range(qg_hw.batt_rm, qg_hw.sdam_base, qg_hw.sdam_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
+		(void)nami_regmap_allow_range(qg_hw.batt_rm, qg_hw.save_base,
+		    qg_hw.save_base + QG_SAVE_SLOTS * QG_SAVE_SLOT_LEN - 1u,
+		    NAMI_REGMAP_PERM_WRITE_QUIET);
+	}
+	if (qg_hw.has_chg && qg_hw.chg_rm != NULL) {
+		(void)nami_regmap_allow_range(qg_hw.chg_rm, qg_hw.chgr_base, qg_hw.chgr_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
+		(void)nami_regmap_allow_range(qg_hw.chg_rm, qg_hw.dcdc_base, qg_hw.dcdc_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
+		(void)nami_regmap_allow_range(qg_hw.chg_rm, qg_hw.usb_base, qg_hw.usb_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
+	}
+	if (qg_hw.has_adc && qg_hw.adc_rm != NULL) {
+		(void)nami_regmap_allow_range(qg_hw.adc_rm, qg_hw.adc_base, qg_hw.adc_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
+		(void)nami_regmap_allow_range(qg_hw.adc_rm, qg_hw.adc_base + 0x42u, qg_hw.adc_base + 0x47u,
+		    NAMI_REGMAP_PERM_WRITE_QUIET);
+	}
+
+	uint8_t probe_type = 0;
+	if (qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x04u, &probe_type) != 0) {
 		return ENXIO;
 	}
 	qg_hw.ready = true;
@@ -282,17 +346,17 @@ qg_sample(uint64_t interval_ms, struct nami_fuelgauge_sample *out)
 	uint8_t type = 0, sub = 0, present = 0, usb = 0, path = 0, charger = 0, error = 0, zone = 0, icl = 0;
 	uint16_t raw_v = 0, raw_i = 0;
 	bool valid =
-	    !nami_pmic_read(qg_hw.batt_sid, qg_hw.qg_base + 0x04u, &type) && type == 0x0du &&
-	    !nami_pmic_read(qg_hw.batt_sid, qg_hw.qg_base + 0x05u, &sub) && sub == 4u &&
-	    !nami_pmic_read(qg_hw.batt_sid, qg_hw.qg_base + 0x08u, &present) && (present & 1u) &&
+	    !qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x04u, &type) && type == 0x0du &&
+	    !qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x05u, &sub) && sub == 4u &&
+	    !qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x08u, &present) && (present & 1u) &&
 	    qg_read_word(qg_hw.qg_base + 0xc0u, &raw_v) && raw_v != 0x8000u &&
 	    qg_read_word(qg_hw.qg_base + 0xc2u, &raw_i) && raw_i != 0x8000u &&
-	    !nami_pmic_read(qg_hw.chg_sid, qg_hw.usb_base + 0x10u, &usb) &&
-	    !nami_pmic_read(qg_hw.chg_sid, qg_hw.dcdc_base + 0x0bu, &path) &&
-	    !nami_pmic_read(qg_hw.chg_sid, qg_hw.chgr_base + 0x06u, &charger) &&
-	    !nami_pmic_read(qg_hw.chg_sid, qg_hw.chgr_base + 0x07u, &error) &&
-	    !nami_pmic_read(qg_hw.chg_sid, qg_hw.usb_base + 0x40u, &icl) &&
-	    !nami_pmic_read(qg_hw.chg_sid, qg_hw.chgr_base + 0x0du, &zone);
+	    !qg_rd8(qg_hw.chg_rm, qg_hw.usb_base + 0x10u, &usb) &&
+	    !qg_rd8(qg_hw.chg_rm, qg_hw.dcdc_base + 0x0bu, &path) &&
+	    !qg_rd8(qg_hw.chg_rm, qg_hw.chgr_base + 0x06u, &charger) &&
+	    !qg_rd8(qg_hw.chg_rm, qg_hw.chgr_base + 0x07u, &error) &&
+	    !qg_rd8(qg_hw.chg_rm, qg_hw.usb_base + 0x40u, &icl) &&
+	    !qg_rd8(qg_hw.chg_rm, qg_hw.chgr_base + 0x0du, &zone);
 
 	int mv = valid ? (int)(((uint64_t)raw_v * 194637ULL) / 1000000ULL) : 0;
 	if (!valid || mv < 2800 || mv > 4600) {
@@ -364,7 +428,7 @@ qg_read_health(struct nami_fuelgauge_health *out)
 	uint8_t live[18], b[18];
 	for (unsigned i = 0; i < sizeof(live); ++i) {
 		live[i] = 0;
-		(void)nami_pmic_read(qg_hw.batt_sid, qg_hw.sdam_base + 0x46u + i, &live[i]);
+		(void)qg_rd8(qg_hw.batt_rm, qg_hw.sdam_base + 0x46u + i, &live[i]);
 	}
 	out->vendor_sig = qg_crc8(live, (unsigned)sizeof(live), 0xffu);
 
@@ -378,7 +442,7 @@ qg_read_health(struct nami_fuelgauge_health *out)
 	}
 
 	for (unsigned i = 0; i < sizeof(b); ++i) {
-		if (nami_pmic_read(qg_hw.batt_sid, qg_hw.sdam_base + 0x58u + i, &b[i])) {
+		if (qg_rd8(qg_hw.batt_rm, qg_hw.sdam_base + 0x58u + i, &b[i])) {
 			return 0;
 		}
 	}
@@ -416,7 +480,7 @@ qg_read_record(uint32_t slot, uint8_t *buf, size_t len)
 	}
 	unsigned base = qg_hw.save_base + slot * QG_SAVE_SLOT_LEN;
 	for (size_t i = 0; i < len; ++i) {
-		if (nami_pmic_read(qg_hw.batt_sid, base + (unsigned)i, &buf[i])) {
+		if (qg_rd8(qg_hw.batt_rm, base + (unsigned)i, &buf[i])) {
 			return EIO;
 		}
 	}
@@ -432,7 +496,7 @@ qg_write_record(uint32_t slot, const uint8_t *buf, size_t len)
 	}
 	unsigned base = qg_hw.save_base + slot * QG_SAVE_SLOT_LEN;
 	for (size_t i = 0; i < len; ++i) {
-		if (nami_pmic_write_quiet(qg_hw.batt_sid, base + (unsigned)i, buf[i])) {
+		if (qg_wr8_quiet(qg_hw.batt_rm, base + (unsigned)i, buf[i])) {
 			return EIO;
 		}
 	}

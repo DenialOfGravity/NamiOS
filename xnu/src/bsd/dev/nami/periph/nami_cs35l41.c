@@ -35,7 +35,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include "nami_pmic.h"
+#include "nami_regmap.h"
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -86,11 +86,13 @@ sleep_ms(uint32_t ms)
 #define CS_MAX_PMIC_GPIOS 6u
 
 struct cs_pmic_gpio {
-	unsigned sid;
-	unsigned peripheral;
-	bool     has_vin;
-	uint8_t  vin;
-	char     name[48];
+	unsigned       sid;
+	uint32_t       pmic_phandle;
+	nami_regmap_t *rm;
+	unsigned       peripheral;
+	bool           has_vin;
+	uint8_t        vin;
+	char           name[48];
 };
 
 static struct cs_pmic_gpio pmic_gpios[CS_MAX_PMIC_GPIOS];
@@ -112,14 +114,36 @@ cs_init_locks(void)
 
 static void cs_probe_fdt_once(void);
 
+static nami_regmap_t *
+cs_find_regmap(uint32_t phandle, unsigned sid)
+{
+	nami_regmap_t *rm = NULL;
+	if (phandle != 0u) {
+		rm = nami_regmap_find_by_phandle(phandle);
+	}
+	if (rm == NULL) {
+		char name[24];
+		snprintf(name, sizeof(name), "qcom-spmi-sid%u", sid);
+		rm = nami_regmap_find_by_name(name);
+	}
+	return rm;
+}
+
 static bool
-cs_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+cs_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid, uint32_t *out_phandle)
 {
 	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
 		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
 			uint32_t sid = 0;
 			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
 				*out_sid = sid;
+				if (out_phandle != NULL) {
+					uint32_t ph = 0;
+					if (!nami_fdt_get_u32(cur, "phandle", &ph)) {
+						(void)nami_fdt_get_u32(cur, "linux,phandle", &ph);
+					}
+					*out_phandle = ph;
+				}
 				return true;
 			}
 		}
@@ -150,7 +174,7 @@ cs_parse_gpio_pin_name(const char *pins, unsigned *out_pin)
 }
 
 static int
-cs_register_pmic_gpio(unsigned sid, unsigned peripheral, bool has_vin, uint8_t vin, const char *label)
+cs_register_pmic_gpio(unsigned sid, uint32_t pmic_phandle, unsigned peripheral, bool has_vin, uint8_t vin, const char *label)
 {
 	for (unsigned i = 0; i < n_pmic_gpios; i++) {
 		if (pmic_gpios[i].sid == sid && pmic_gpios[i].peripheral == peripheral) {
@@ -162,33 +186,52 @@ cs_register_pmic_gpio(unsigned sid, unsigned peripheral, bool has_vin, uint8_t v
 	}
 	unsigned idx = n_pmic_gpios++;
 	pmic_gpios[idx].sid = sid;
+	pmic_gpios[idx].pmic_phandle = pmic_phandle;
+	pmic_gpios[idx].rm = cs_find_regmap(pmic_phandle, sid);
 	pmic_gpios[idx].peripheral = peripheral;
 	pmic_gpios[idx].has_vin = has_vin;
 	pmic_gpios[idx].vin = vin;
 	snprintf(pmic_gpios[idx].name, sizeof(pmic_gpios[idx].name), "%s (%u:%#x)",
 	    label ? label : "PMIC GPIO", sid, peripheral << 8);
 	unsigned base = peripheral << 8;
-	(void)nami_pmic_register_range(sid, base, base | 0xffu,
-	    NAMI_PMIC_PERM_READ | NAMI_PMIC_PERM_WRITE_QUIET);
+	(void)nami_regmap_allow_range(pmic_gpios[idx].rm, base, base | 0xffu,
+	    NAMI_REGMAP_PERM_READ | NAMI_REGMAP_PERM_WRITE_QUIET);
 	return (int)idx;
 }
 
 static int
 spmi_rd_reg(unsigned which, unsigned reg, uint8_t *val)
 {
-	if (which >= n_pmic_gpios || nami_pmic_init() != 0) {
+	if (which >= n_pmic_gpios) {
 		return -1;
 	}
-	return nami_pmic_read(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
+	if (pmic_gpios[which].rm == NULL) {
+		pmic_gpios[which].rm = cs_find_regmap(pmic_gpios[which].pmic_phandle, pmic_gpios[which].sid);
+	}
+	uint32_t v = 0;
+	if (pmic_gpios[which].rm == NULL ||
+	    nami_regmap_read(pmic_gpios[which].rm, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), &v) != 0) {
+		return -1;
+	}
+	*val = (uint8_t)v;
+	return 0;
 }
 
 static int
 spmi_wr_reg(unsigned which, unsigned reg, uint8_t val)
 {
-	if (which >= n_pmic_gpios || nami_pmic_init() != 0) {
+	if (which >= n_pmic_gpios) {
 		return -1;
 	}
-	return nami_pmic_write_quiet(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
+	if (pmic_gpios[which].rm == NULL) {
+		pmic_gpios[which].rm = cs_find_regmap(pmic_gpios[which].pmic_phandle, pmic_gpios[which].sid);
+	}
+	if (pmic_gpios[which].rm == NULL ||
+	    nami_regmap_write_flags(pmic_gpios[which].rm, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu),
+	    val, NAMI_REGMAP_F_QUIET) != 0) {
+		return -1;
+	}
+	return 0;
 }
 
 static void
@@ -453,16 +496,17 @@ cs_probe_amp_reset(nami_fdt_node_t node, struct amp *a)
 		}
 		const char *pins = nami_fdt_get_string(pn, "pins");
 		unsigned pin_num = 0, sid = 0;
+		uint32_t pmic_ph = 0;
 		uint32_t ctrl_base = 0;
 		if (!cs_parse_gpio_pin_name(pins, &pin_num) ||
-		    !cs_fdt_pmic_sid(ctrl, &sid) ||
+		    !cs_fdt_pmic_sid(ctrl, &sid, &pmic_ph) ||
 		    !nami_fdt_get_u32_index(ctrl, "reg", 0, &ctrl_base)) {
 			continue;
 		}
 		uint32_t vin = 0;
 		bool has_vin = nami_fdt_get_u32(pn, "power-source", &vin);
 		unsigned periph = (ctrl_base >> 8) + (pin_num - 1u);
-		int idx = cs_register_pmic_gpio(sid, periph, has_vin, (uint8_t)vin, a->name);
+		int idx = cs_register_pmic_gpio(sid, pmic_ph, periph, has_vin, (uint8_t)vin, a->name);
 		if (idx >= 0) {
 			a->has_rst = true;
 			a->rst_is_tlmm = false;
@@ -477,11 +521,12 @@ cs_probe_amp_reset(nami_fdt_node_t node, struct amp *a)
 	    nami_fdt_get_gpio(node, "reset-gpio", 0, &ctrl, &pin, &flags)) {
 		if (ctrl != NAMI_FDT_NODE_INVALID && nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
 			unsigned sid = 0;
+			uint32_t pmic_ph = 0;
 			uint32_t ctrl_base = 0;
-			if (cs_fdt_pmic_sid(ctrl, &sid) &&
+			if (cs_fdt_pmic_sid(ctrl, &sid, &pmic_ph) &&
 			    nami_fdt_get_u32_index(ctrl, "reg", 0, &ctrl_base) && pin >= 1u) {
 				unsigned periph = (ctrl_base >> 8) + (pin - 1u);
-				int idx = cs_register_pmic_gpio(sid, periph, false, 0, a->name);
+				int idx = cs_register_pmic_gpio(sid, pmic_ph, periph, false, 0, a->name);
 				if (idx >= 0) {
 					a->has_rst = true;
 					a->rst_is_tlmm = false;
@@ -520,8 +565,9 @@ cs_probe_fdt_once(void)
 			continue;
 		}
 		unsigned sid = 0;
+		uint32_t pmic_ph = 0;
 		uint32_t ctrl_base = 0;
-		if (!cs_fdt_pmic_sid(gn, &sid) || !nami_fdt_get_u32_index(gn, "reg", 0, &ctrl_base)) {
+		if (!cs_fdt_pmic_sid(gn, &sid, &pmic_ph) || !nami_fdt_get_u32_index(gn, "reg", 0, &ctrl_base)) {
 			continue;
 		}
 		for (nami_fdt_node_t ch = nami_fdt_first_child(gn); ch != NAMI_FDT_NODE_INVALID;
@@ -537,7 +583,7 @@ cs_probe_fdt_once(void)
 			}
 			uint32_t vin = 0;
 			bool has_vin = nami_fdt_get_u32(ch, "power-source", &vin);
-			(void)cs_register_pmic_gpio(sid, (ctrl_base >> 8) + (pin_num - 1u),
+			(void)cs_register_pmic_gpio(sid, pmic_ph, (ctrl_base >> 8) + (pin_num - 1u),
 			    has_vin, (uint8_t)vin, cname);
 		}
 	}

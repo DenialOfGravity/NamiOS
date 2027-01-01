@@ -61,6 +61,7 @@ class DeviceProfile:
     status: str = "reference"
     fdt_first: bool = False
     boot_ramdisk_partition: str = "boot"
+    boot_embed_payload: bool = False
     init_boot_partition_size: int = 8 * 1024 * 1024
     vendor_boot_partition_size: int = 64 * 1024 * 1024
     ab_backend: str = "none"
@@ -212,6 +213,7 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         status=str(dev.get("status", "reference")),
         fdt_first=bool(raw.get("soc", {}).get("fdt_first", False)),
         boot_ramdisk_partition=str(boot.get("ramdisk_partition", "boot")).strip().lower() or "boot",
+        boot_embed_payload=bool(boot.get("embed_payload", False)),
         init_boot_partition_size=int(boot.get("init_boot_partition_size", 8 * 1024 * 1024)),
         vendor_boot_partition_size=int(boot.get("vendor_boot_partition_size", 64 * 1024 * 1024)),
         ab_backend=str(raw.get("storage", {}).get("ab_backend", "none")),

@@ -100,13 +100,14 @@ def _find_kernel() -> Path | None:
         p = Path(env).expanduser()
         if p.is_file():
             return p
-    for slot in ("xnu-nodrivers-slot-1", "xnu-nodrivers"):
-        cand = (
-            Path.home() / "redfin27-build" / "work" / slot
-            / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
-        )
-        if cand.is_file():
-            return cand
+    for slot in ("xnu-nodrivers", "xnu-nodrivers-slot-1"):
+        for kname in ("kernel.release.nami", "kernel.development.nami"):
+            cand = (
+                Path.home() / "redfin27-build" / "work" / slot
+                / "dst" / "System" / "Library" / "Kernels" / kname
+            )
+            if cand.is_file():
+                return cand
     return None
 
 

@@ -86,8 +86,11 @@ class TestSys61Contracts(unittest.TestCase):
                 "QcomSM8250Profile", "QcomSM8350Profile",
                 "QcomPCIeDWC", "QcomMHI",
                 "QcomSMMU", "QcomThermal", "QcomQSEE",
-                "NamiPanelS6E3HC2", "NamiRT5514", "NamiPMICQcom",
-                "NamiTouchSecTS", "NamiAmpCS35L41", "NamiHapticDRV2624",
+                "ExynosSoC", "ExynosDisplayDECON",
+                "NamiPanelS6E3HC2", "NamiPanelS6E3HC4",
+                "NamiRT5514", "NamiPMICQcom", "NamiPMICMax77759",
+                "NamiTouchSecTS", "NamiTouchSynapticsTCM",
+                "NamiAmpCS35L41", "NamiHapticDRV2624",
                 "NamiNFCST54J", "NamiFPC",
             ]),
         )

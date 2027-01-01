@@ -46,6 +46,15 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   <https://github.com/coreycusick/ios-guacamole>, MIT / APSL-2.0): SM8150 `xnu-12377` + `Sweet*` iOS 27
   bridge design (`tb24`, `spawnattr27`, `pac-emul`, `swap27`, `hid-abi26`, `rename-swap-purgeable`, `cpemul-vfs`,
   `apple80211-scan27`, `passcode`, `cell1`), `tools/launchd-fips-noverify.py`, and `tools/ios27root/` plists.
+- **hackios-cheetah-27.2 / hackios-lynx-27.2 & PixOS** (teemofoxters, Maksim (qkuz), ArThirtyFour, and
+  PixOS-Project contributors, <https://github.com/teemofoxters/hackios-cheetah-27.2> &
+  <https://github.com/qkuz/hackios-lynx-27.2>, MIT / APSL-2.0): Google Tensor G2 (`gs201`) / Pixel 7 Pro
+  (`cheetah`) hardware bring-up reference and driver sequences adapted into `shim/decon.c`,
+  `kexts/soc/exynos/ExynosSoC/` (ACPM mailbox client [MIT], PMU/SMC reboot, S3C WDT, Exynos USI/SPI,
+  Synopsys DWC3 gadget [APSL-2.0]), `kexts/soc/exynos/ExynosDisplayDECON/` (DECON0/DPP0/DSIM0 scanout &
+  DSI host), `kexts/periph/panel/NamiPanelS6E3HC4/`, `kexts/periph/pmic/NamiPMICMax77759/` (MAX77759 FG &
+  charger [APSL-2.0]), and `kexts/periph/touch/NamiTouchSynapticsTCM/` (Synaptics S3908 TCM v1 SPI touch
+  [APSL-2.0 / MIT]).
 - **Mesa / Freedreno / Turnip** (MIT): Mesa 25.0.7 NIR / ir3 shader compiler backend and Freedreno layout/ISA
   libraries used by `metal/` for Adreno 620.
 - **iauth** (tiann, <https://github.com/tiann/iauth>, GPL-3.0-or-later): standalone on-device Absinthe/NAC

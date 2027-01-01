@@ -25,7 +25,7 @@ fi
 CC="$LLVM/clang --target=aarch64-none-elf"
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-builtin -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align
 	-fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra ${SHIM_CFLAGS:-}"
-SRCS="start.S shim.c copy.c bootscreen.c console.c log.c util.c mmu.c fdt.c adt.c loader.c ufs.c spmi.c sde.c showlog.c diag.c disptest.c gpuprobe.c gpufw.S smmuprobe.c ramlog.c"
+SRCS="start.S shim.c copy.c bootscreen.c console.c decon.c log.c util.c mmu.c fdt.c adt.c loader.c ufs.c spmi.c sde.c showlog.c diag.c disptest.c gpuprobe.c gpufw.S smmuprobe.c ramlog.c"
 mkdir -p out
 objs=
 for f in $SRCS; do
@@ -55,7 +55,40 @@ if [ "${SHIM_IMAGE_ONLY:-0}" = "1" ]; then
 	exit 0
 fi
 
-if [ -n "${1:-}" ]; then
+# Read [boot] packaging settings from devices/${NAMI_DEVICE:-redfin}/device.toml,
+# falling back to safe defaults if packaging a standalone probe without a device pack.
+DEV_NAME="${NAMI_DEVICE:-redfin}"
+DEV_TOML="$ROOT/devices/$DEV_NAME/device.toml"
+eval "$(python3 - "$DEV_TOML" <<'PY'
+import os, shlex, sys, tomllib
+
+path = sys.argv[1]
+boot = {}
+if os.path.isfile(path):
+    with open(path, 'rb') as f:
+        boot = tomllib.load(f).get('boot') or {}
+
+def emit(k, v):
+    print(f"{k}={shlex.quote(str(v))}")
+
+emit("BOOT_HDR_VER", boot.get("header_version", "3"))
+emit("BOOT_PART_SIZE", boot.get("partition_size", 100663296))
+emit("BOOT_EMBED_PAYLOAD", "1" if boot.get("embed_payload", False) else "0")
+emit("BOOT_OS_VER", boot.get("os_version", "14.0.0"))
+emit("BOOT_OS_PATCH", boot.get("os_patch_level", "2023-11"))
+emit("BOOT_CMDLINE", boot.get("header_cmdline", "console=null"))
+emit("BOOT_AVB_FOOTER", "1" if boot.get("avb_footer", True) else "0")
+emit("BOOT_AVB_NAME", boot.get("avb_partition_name", "boot"))
+emit("BOOT_COMPRESS", boot.get("kernel_compression", "lz4"))
+emit("BOOT_BASE", boot.get("base", ""))
+emit("BOOT_PAGESIZE", boot.get("pagesize", ""))
+emit("BOOT_KERNEL_OFF", boot.get("kernel_offset", ""))
+emit("BOOT_RAMDISK_OFF", boot.get("ramdisk_offset", ""))
+emit("BOOT_TAGS_OFF", boot.get("tags_offset", ""))
+PY
+)"
+
+if [ -n "${1:-}" ] && [ "$BOOT_EMBED_PAYLOAD" != "1" ]; then
 	cp "$1" out/ramdisk.bin
 else
 	# Bootloaders dislike a zero-size ramdisk on some builds: an empty newc cpio.
@@ -75,38 +108,6 @@ open(sys.argv[1], 'wb').write(gzip.compress(data, 9))
 PY
 	fi
 fi
-
-# Read [boot] packaging settings from devices/${NAMI_DEVICE:-redfin}/device.toml,
-# falling back to safe defaults if packaging a standalone probe without a device pack.
-DEV_NAME="${NAMI_DEVICE:-redfin}"
-DEV_TOML="$ROOT/devices/$DEV_NAME/device.toml"
-eval "$(python3 - "$DEV_TOML" <<'PY'
-import os, shlex, sys, tomllib
-
-path = sys.argv[1]
-boot = {}
-if os.path.isfile(path):
-    with open(path, 'rb') as f:
-        boot = tomllib.load(f).get('boot') or {}
-
-def emit(k, v):
-    print(f"{k}={shlex.quote(str(v))}")
-
-emit("BOOT_HDR_VER", boot.get("header_version", "3"))
-emit("BOOT_PART_SIZE", boot.get("partition_size", 100663296))
-emit("BOOT_OS_VER", boot.get("os_version", "14.0.0"))
-emit("BOOT_OS_PATCH", boot.get("os_patch_level", "2023-11"))
-emit("BOOT_CMDLINE", boot.get("header_cmdline", "console=null"))
-emit("BOOT_AVB_FOOTER", "1" if boot.get("avb_footer", True) else "0")
-emit("BOOT_AVB_NAME", boot.get("avb_partition_name", "boot"))
-emit("BOOT_COMPRESS", boot.get("kernel_compression", "lz4"))
-emit("BOOT_BASE", boot.get("base", ""))
-emit("BOOT_PAGESIZE", boot.get("pagesize", ""))
-emit("BOOT_KERNEL_OFF", boot.get("kernel_offset", ""))
-emit("BOOT_RAMDISK_OFF", boot.get("ramdisk_offset", ""))
-emit("BOOT_TAGS_OFF", boot.get("tags_offset", ""))
-PY
-)"
 
 find_tool() {
 	local var="$1" bin="$2"
@@ -135,12 +136,40 @@ MKBOOTIMG=$(find_tool MKBOOTIMG mkbootimg \
 	"$HOME/redfin27-build/src/mkbootimg/mkbootimg.py" \
 	"$HOME/redfin-build/tools/mkbootimg/mkbootimg.py")
 
+KERNEL_RAW="out/Image"
+if [ -n "${1:-}" ] && [ "$BOOT_EMBED_PAYLOAD" = "1" ]; then
+	cp out/Image out/Image.embedded
+	python3 - out/Image.embedded "$1" <<'PY'
+import os, struct, sys
+
+img_path, pay_path = sys.argv[1], sys.argv[2]
+with open(img_path, 'r+b') as fh:
+    fh.seek(0, os.SEEK_END)
+    end_off = fh.tell()
+    pad = (-end_off) & 15
+    if pad:
+        fh.write(b'\x00' * pad)
+    with open(pay_path, 'rb') as pf:
+        pay = pf.read()
+    fh.write(pay)
+    total = fh.tell()
+    if total > (96 << 20):
+        raise SystemExit(f"embedded image too large for 96 MiB Boot v4 kernel slot: {total} bytes")
+    fh.seek(16)
+    fh.write(struct.pack('<Q', total))
+PY
+	KERNEL_RAW="out/Image.embedded"
+fi
+
 KERNEL_BIN="out/Image.lz4"
 if [ "$BOOT_COMPRESS" = "none" ] || [ "$BOOT_COMPRESS" = "raw" ]; then
-	KERNEL_BIN="out/Image"
+	KERNEL_BIN="$KERNEL_RAW"
 elif [ "$BOOT_COMPRESS" = "gzip" ]; then
-	gzip -9 -c out/Image > out/Image.gz
+	gzip -9 -c "$KERNEL_RAW" > out/Image.gz
 	KERNEL_BIN="out/Image.gz"
+elif [ "$KERNEL_RAW" != "out/Image" ]; then
+	lz4 -q -9 -B7 -f "$KERNEL_RAW" out/Image.embedded.lz4
+	KERNEL_BIN="out/Image.embedded.lz4"
 fi
 
 OUT=${2:-out/shim-boot.img}

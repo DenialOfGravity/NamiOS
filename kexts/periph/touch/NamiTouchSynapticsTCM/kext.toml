@@ -1,0 +1,20 @@
+# NamiTouchSynapticsTCM — Synaptics S3908 TCM v1 SPI touchscreen drop-in kext
+# (Google Pixel 7 Pro / cheetah; SYS-78).
+
+[kext]
+name = "NamiTouchSynapticsTCM"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "periph/touch"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = []
+description = "Synaptics TCM v1 (S3908) SPI touchscreen driver"
+feature = "touch"
+sources = [
+  "src/nami_synaptics_tcm.c",
+]

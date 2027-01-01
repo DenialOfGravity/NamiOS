@@ -31,13 +31,26 @@ _XNU_NODRIVERS_DIR = Path(
     os.environ.get("NAMI_XNU_BUILD_DIR")
     or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
 )
-DEFAULT_NODRIVERS_KERNEL = (
+_DEFAULT_NODRIVERS_RELEASE = (
+    _XNU_NODRIVERS_DIR
+    / "dst"
+    / "System"
+    / "Library"
+    / "Kernels"
+    / "kernel.release.nami"
+)
+_DEFAULT_NODRIVERS_DEV = (
     _XNU_NODRIVERS_DIR
     / "dst"
     / "System"
     / "Library"
     / "Kernels"
     / "kernel.development.nami"
+)
+DEFAULT_NODRIVERS_KERNEL = (
+    _DEFAULT_NODRIVERS_RELEASE
+    if _DEFAULT_NODRIVERS_RELEASE.is_file()
+    else _DEFAULT_NODRIVERS_DEV
 )
 
 
@@ -1101,12 +1114,12 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertEqual(summary["prelink_check"]["count"], 25)
 
     def test_central_kext_registry_and_all_devices_sync(self):
-        """SYS-38/SYS-53/SYS-72/SYS-77: Verify central kexts/ registry (31 canonical kexts) and --all-devices --check-sync across all packs."""
+        """SYS-38/SYS-53/SYS-72/SYS-77/SYS-78: Verify central kexts/ registry (36 canonical kexts) and --all-devices --check-sync across all 6 packs."""
         import tomllib
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 31, f"expected 31 canonical registry kexts, got {sorted(reg)}")
+        self.assertEqual(len(reg), 36, f"expected 36 canonical registry kexts, got {sorted(reg)}")
         self.assertEqual(
             sorted(k for k, v in reg.items() if v.get("category") == "base"),
             ["NamiAMFI", "NamiCoreCrypto"],
@@ -1120,14 +1133,18 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             16,
         )
         self.assertEqual(
+            sorted(k for k, v in reg.items() if v.get("category") == "soc/exynos"),
+            ["ExynosDisplayDECON", "ExynosSoC"],
+        )
+        self.assertEqual(
             len([k for k, v in reg.items() if str(v.get("category", "")).startswith("periph/")]),
-            8,
+            11,
         )
 
         # Verify all 6 device packs are thin name-only manifests with zero inline [[kext]] blocks
-        expected_devices = {"redfin": 25, "bramble": 23, "barbet": 22, "sunfish": 22, "flame": 18, "cheetah": 2}
+        expected_devices = {"redfin": 25, "bramble": 23, "barbet": 22, "sunfish": 22, "flame": 18, "cheetah": 7}
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
-        self.assertEqual(sync["registry_count"], 31)
+        self.assertEqual(sync["registry_count"], 36)
         by_dev = {d["device"]: d for d in sync["devices"]}
         self.assertTrue(set(expected_devices).issubset(by_dev), f"missing expected devices: {set(expected_devices) - set(by_dev)}")
         for dev, count in expected_devices.items():

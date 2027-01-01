@@ -74,7 +74,7 @@ def _find_kexts_dir() -> Path | None:
 class TestSys79abCppExtract(unittest.TestCase):
     def test_only_namiframebuffer_cpp_remains_in_all_31_kexts(self):
         registry = bdk.load_kext_registry(repo_root=REPO_ROOT)
-        self.assertEqual(len(registry), 31, f"expected 31 registry kexts, got {len(registry)}")
+        self.assertEqual(len(registry), 36, f"expected 36 registry kexts, got {len(registry)}")
 
         cpp_by_kext: dict[str, list[str]] = {}
         for name, kd in sorted(registry.items()):
@@ -85,7 +85,7 @@ class TestSys79abCppExtract(unittest.TestCase):
         self.assertEqual(
             cpp_by_kext,
             {},
-            f"All 31 registry kexts must be 100% pure C (0 .cpp files); got {cpp_by_kext}",
+            f"All 36 registry kexts must be 100% pure C (0 .cpp files); got {cpp_by_kext}",
         )
         self.assertNotIn("QcomCameraVenus", cpp_by_kext)
         self.assertNotIn("NamiAMFI", cpp_by_kext)

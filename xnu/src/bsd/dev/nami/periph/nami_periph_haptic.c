@@ -41,7 +41,7 @@
 #include <pexpert/pexpert.h>
 #include "nami_bus.h"
 #include "nami_fdt.h"
-#include "nami_pmic.h"
+#include "nami_regmap.h"
 #include "nami_kpi.h"
 
 extern kern_return_t thread_terminate(thread_t);
@@ -79,6 +79,7 @@ static struct {
 	bool     has_rst;
 	bool     rst_is_pmic;
 	unsigned rst_sid;
+	uint32_t rst_pmic_phandle;
 	unsigned rst_base;      /* PMIC GPIO peripheral base (e.g. 0xc000) */
 	unsigned rst_pin;       /* SoC GPIO pin when !rst_is_pmic */
 	uint32_t rst_phandle;   /* FDT GPIO controller phandle when !rst_is_pmic */
@@ -129,14 +130,36 @@ hap_sleep(unsigned ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+static nami_regmap_t *
+hap_find_regmap(uint32_t phandle, unsigned sid)
+{
+	nami_regmap_t *rm = NULL;
+	if (phandle != 0u) {
+		rm = nami_regmap_find_by_phandle(phandle);
+	}
+	if (rm == NULL) {
+		char name[24];
+		snprintf(name, sizeof(name), "qcom-spmi-sid%u", sid);
+		rm = nami_regmap_find_by_name(name);
+	}
+	return rm;
+}
+
 static bool
-hap_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+hap_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid, uint32_t *out_phandle)
 {
 	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
 		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
 			uint32_t sid = 0;
 			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
 				*out_sid = sid;
+				if (out_phandle != NULL) {
+					uint32_t ph = 0;
+					if (!nami_fdt_get_u32(cur, "phandle", &ph)) {
+						(void)nami_fdt_get_u32(cur, "linux,phandle", &ph);
+					}
+					*out_phandle = ph;
+				}
 				return true;
 			}
 		}
@@ -226,12 +249,14 @@ hap_probe_fdt(void)
 	    nami_fdt_get_gpio(node, "enable-gpios", 0, &ctrl, &pin, &flags)) {
 		if (ctrl != NAMI_FDT_NODE_INVALID && nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
 			unsigned sid = 0;
+			uint32_t ph = 0;
 			uint32_t base = 0;
-			if (hap_fdt_pmic_sid(ctrl, &sid) &&
+			if (hap_fdt_pmic_sid(ctrl, &sid, &ph) &&
 			    nami_fdt_get_u32_index(ctrl, "reg", 0, &base) && pin >= 1u) {
 				hp.has_rst = true;
 				hp.rst_is_pmic = true;
 				hp.rst_sid = sid;
+				hp.rst_pmic_phandle = ph;
 				hp.rst_base = base + (pin - 1u) * 0x100u;
 			}
 		} else {
@@ -291,7 +316,7 @@ hap_probe_fdt(void)
 	return true;
 }
 
-/* Enable reset/NRST line via core/nami_pmic.h (PMIC GPIO) or core/nami_bus.h (SoC GPIO). */
+/* Enable reset/NRST line via core/nami_regmap.h (PMIC GPIO) or core/nami_bus.h (SoC GPIO). */
 static bool
 hap_enable_line(void)
 {
@@ -307,18 +332,20 @@ hap_enable_line(void)
 		return nami_gpio_ctrl_config(gctrl, hp.rst_pin, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH,
 		    NAMI_GPIO_PULL_NONE, 2u, 0u) == 0;
 	}
-	(void)nami_pmic_register_range(hp.rst_sid, hp.rst_base, hp.rst_base | 0xffu,
-	    NAMI_PMIC_PERM_READ | NAMI_PMIC_PERM_WRITE_QUIET);
-	if (nami_pmic_init() != 0) {
+	nami_regmap_t *rm = hap_find_regmap(hp.rst_pmic_phandle, hp.rst_sid);
+	if (rm == NULL) {
+		printf("SWEET HAPTIC: PMIC regmap unavailable\n");
+		return false;
+	}
+	(void)nami_regmap_allow_range(rm, hp.rst_base, hp.rst_base | 0xffu,
+	    NAMI_REGMAP_PERM_READ | NAMI_REGMAP_PERM_WRITE_QUIET);
+	uint32_t type = 0, sub = 0;
+	if (nami_regmap_read(rm, hp.rst_base + 0x04u, &type) != 0 ||
+	    nami_regmap_read(rm, hp.rst_base + 0x05u, &sub) != 0) {
 		printf("SWEET HAPTIC: PMIC bus unavailable\n");
 		return false;
 	}
-	uint8_t type = 0, sub = 0;
-	if (nami_pmic_read(hp.rst_sid, hp.rst_base + 0x04u, &type) != 0 ||
-	    nami_pmic_read(hp.rst_sid, hp.rst_base + 0x05u, &sub) != 0) {
-		return false;
-	}
-	if (type != 0x10) {
+	if (type != 0x10u) {
 		printf("SWEET HAPTIC: SPMI %u:%#x is type %#x subtype %#x, not a GPIO\n",
 		    hp.rst_sid, hp.rst_base, type, sub);
 		return false;
@@ -326,15 +353,16 @@ hap_enable_line(void)
 	/* DIG_OUT_SOURCE_CTL 0x44 = 0x80 (high), MODE_CTL 0x40 = 1 (output), EN_CTL 0x46 = 0x80 */
 	static const struct { uint8_t off, val; } seq[] = { { 0x44, 0x80 }, { 0x40, 0x01 }, { 0x46, 0x80 } };
 	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
-		if (nami_pmic_write_quiet(hp.rst_sid, hp.rst_base + seq[i].off, seq[i].val) != 0) {
+		if (nami_regmap_write_flags(rm, hp.rst_base + seq[i].off, seq[i].val,
+		    NAMI_REGMAP_F_QUIET) != 0) {
 			printf("SWEET HAPTIC: SPMI write %u:%#x failed\n", hp.rst_sid, hp.rst_base + seq[i].off);
 			return false;
 		}
 	}
-	uint8_t mode = 0, src = 0, en = 0;
-	(void)nami_pmic_read(hp.rst_sid, hp.rst_base + 0x40u, &mode);
-	(void)nami_pmic_read(hp.rst_sid, hp.rst_base + 0x44u, &src);
-	(void)nami_pmic_read(hp.rst_sid, hp.rst_base + 0x46u, &en);
+	uint32_t mode = 0, src = 0, en = 0;
+	(void)nami_regmap_read(rm, hp.rst_base + 0x40u, &mode);
+	(void)nami_regmap_read(rm, hp.rst_base + 0x44u, &src);
+	(void)nami_regmap_read(rm, hp.rst_base + 0x46u, &en);
 	printf("SWEET HAPTIC: PMIC GPIO %u:%#x (subtype %#x) mode %#x out %#x en %#x\n",
 	    hp.rst_sid, hp.rst_base, sub, mode, src, en);
 	return true;

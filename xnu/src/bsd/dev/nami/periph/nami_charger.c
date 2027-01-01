@@ -32,7 +32,8 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
-#include "nami_pmic.h"
+#include "nami_adc.h"
+#include "nami_regmap.h"
 #include "nami_cpufreq.h"
 #include "nami_battery.h"
 #include "nami_sleep.h"
@@ -75,26 +76,57 @@ static struct {
 	bool     probed;
 	bool     ok;
 	unsigned smb_sid;
+	uint32_t smb_phandle;
+	nami_regmap_t *smb_rm;
 	unsigned chgr_base, dcdc_base, batif_base, usb_base, dc_base, typec_base, misc_base, pdphy_base;
 	bool     has_pdphy;
 	bool     has_bcl;
 	unsigned bcl_sid, bcl_base;
+	uint32_t bcl_phandle;
+	nami_regmap_t *bcl_rm;
 	bool     has_adc;
 	unsigned adc_sid, adc_base;
+	uint32_t adc_pmic_phandle;
+	uint32_t adc_node_phandle;
+	nami_regmap_t *adc_rm;
 	unsigned adc_therm_ch, adc_vbat_ch, adc_vusb_ch;
 	bool     has_qg;
 	unsigned qg_sid, qg_base, sdam_base;
+	uint32_t qg_phandle;
+	nami_regmap_t *qg_rm;
 } chg_hw;
 static unsigned chg_probe_lock;
 
+static nami_regmap_t *
+chg_find_regmap(uint32_t phandle, unsigned sid)
+{
+	nami_regmap_t *rm = NULL;
+	if (phandle != 0u) {
+		rm = nami_regmap_find_by_phandle(phandle);
+	}
+	if (rm == NULL) {
+		char name[24];
+		snprintf(name, sizeof(name), "qcom-spmi-sid%u", sid);
+		rm = nami_regmap_find_by_name(name);
+	}
+	return rm;
+}
+
 static bool
-chg_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
+chg_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid, uint32_t *out_phandle)
 {
 	for (nami_fdt_node_t cur = nami_fdt_parent(node); cur >= 0; cur = nami_fdt_parent(cur)) {
 		if (nami_fdt_node_is_compatible(cur, "qcom,spmi-pmic")) {
 			uint32_t sid = 0;
 			if (nami_fdt_get_u32_index(cur, "reg", 0, &sid) && sid <= 15u) {
 				*out_sid = sid;
+				if (out_phandle != NULL) {
+					uint32_t ph = 0;
+					if (!nami_fdt_get_u32(cur, "phandle", &ph)) {
+						(void)nami_fdt_get_u32(cur, "linux,phandle", &ph);
+					}
+					*out_phandle = ph;
+				}
 				return true;
 			}
 		}
@@ -166,7 +198,7 @@ chg_probe_fdt_once(void)
 	bool from_fdt = false;
 	if (nami_fdt_available()) {
 		nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
-		if (smb != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(smb, &chg_hw.smb_sid)) {
+		if (smb != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(smb, &chg_hw.smb_sid, &chg_hw.smb_phandle)) {
 			from_fdt = true;
 			for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
 			    ch = nami_fdt_next_sibling(ch)) {
@@ -197,7 +229,7 @@ chg_probe_fdt_once(void)
 		if (pd != NAMI_FDT_NODE_INVALID) {
 			unsigned psid = 0;
 			uint32_t pbase = 0;
-			if (chg_fdt_pmic_sid(pd, &psid) && psid == chg_hw.smb_sid &&
+			if (chg_fdt_pmic_sid(pd, &psid, NULL) && psid == chg_hw.smb_sid &&
 			    nami_fdt_get_u32_index(pd, "reg", 0, &pbase) && pbase <= 0xff00u) {
 				chg_hw.has_pdphy = true;
 				chg_hw.pdphy_base = pbase;
@@ -208,18 +240,20 @@ chg_probe_fdt_once(void)
 		nami_fdt_node_t bcl = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,bcl-v5");
 		if (bcl != NAMI_FDT_NODE_INVALID) {
 			unsigned bsid = 0;
+			uint32_t bph = 0;
 			uint32_t bbase = 0;
-			if (chg_fdt_pmic_sid(bcl, &bsid) &&
+			if (chg_fdt_pmic_sid(bcl, &bsid, &bph) &&
 			    nami_fdt_get_u32_index(bcl, "reg", 0, &bbase) && bbase <= 0xff00u) {
 				chg_hw.has_bcl = true;
 				chg_hw.bcl_sid = bsid;
+				chg_hw.bcl_phandle = bph;
 				chg_hw.bcl_base = bbase;
 			}
 		}
 
 		/* Optional QG fuel gauge + batt-therm ADC5 channel. */
 		nami_fdt_node_t qg = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-qg");
-		if (qg != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(qg, &chg_hw.qg_sid)) {
+		if (qg != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(qg, &chg_hw.qg_sid, &chg_hw.qg_phandle)) {
 			for (nami_fdt_node_t ch = nami_fdt_first_child(qg); ch != NAMI_FDT_NODE_INVALID;
 			    ch = nami_fdt_next_sibling(ch)) {
 				uint32_t base = 0;
@@ -240,11 +274,14 @@ chg_probe_fdt_once(void)
 				    nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u + 1u, &ch_id)) {
 					nami_fdt_node_t adcn = nami_fdt_find_phandle(adc_ph);
 					unsigned asid = 0;
+					uint32_t apmic_ph = 0;
 					uint32_t abase = 0;
-					if (adcn != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(adcn, &asid) &&
+					if (adcn != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(adcn, &asid, &apmic_ph) &&
 					    nami_fdt_get_u32_index(adcn, "reg", 0, &abase) && abase <= 0xff00u) {
 						chg_hw.has_adc = true;
 						chg_hw.adc_sid = asid;
+						chg_hw.adc_pmic_phandle = apmic_ph;
+						chg_hw.adc_node_phandle = adc_ph;
 						chg_hw.adc_base = abase;
 						chg_hw.adc_therm_ch = ch_id;
 						for (nami_fdt_node_t ac = nami_fdt_first_child(adcn);
@@ -280,7 +317,18 @@ chg_probe_fdt_once(void)
 		return false;
 	}
 
-	/* Register ONLY FDT-discovered SPMI ranges (read + writable charger regs + ADC5 quiet writes). */
+	chg_hw.smb_rm = chg_find_regmap(chg_hw.smb_phandle, chg_hw.smb_sid);
+	if (chg_hw.has_bcl) {
+		chg_hw.bcl_rm = chg_find_regmap(chg_hw.bcl_phandle, chg_hw.bcl_sid);
+	}
+	if (chg_hw.has_adc) {
+		chg_hw.adc_rm = chg_find_regmap(chg_hw.adc_pmic_phandle, chg_hw.adc_sid);
+	}
+	if (chg_hw.has_qg) {
+		chg_hw.qg_rm = chg_find_regmap(chg_hw.qg_phandle, chg_hw.qg_sid);
+	}
+
+	/* Register ONLY FDT-discovered regmap ranges (read + writable charger regs + ADC5 quiet writes). */
 	const unsigned smb_bases[] = {
 		chg_hw.chgr_base, chg_hw.dcdc_base, chg_hw.batif_base, chg_hw.usb_base,
 		chg_hw.dc_base, chg_hw.typec_base, chg_hw.misc_base,
@@ -288,34 +336,34 @@ chg_probe_fdt_once(void)
 	};
 	for (unsigned i = 0; i < sizeof(smb_bases) / sizeof(smb_bases[0]); i++) {
 		if (smb_bases[i] != 0) {
-			(void)nami_pmic_register_range(chg_hw.smb_sid, smb_bases[i], smb_bases[i] | 0xffu,
-			    NAMI_PMIC_PERM_READ);
+			(void)nami_regmap_allow_range(chg_hw.smb_rm, smb_bases[i], smb_bases[i] | 0xffu,
+			    NAMI_REGMAP_PERM_READ);
 		}
 	}
 	/* Writable SMB5 charger control registers (gated by sweetchg=1 / nami.power.chg=1). */
-	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x42u, chg_hw.chgr_base + 0x42u, NAMI_PMIC_PERM_WRITE);
-	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x61u, chg_hw.chgr_base + 0x61u, NAMI_PMIC_PERM_WRITE);
-	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x67u, chg_hw.chgr_base + 0x68u, NAMI_PMIC_PERM_WRITE);
-	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.chgr_base + 0x70u, chg_hw.chgr_base + 0x70u, NAMI_PMIC_PERM_WRITE);
-	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x40u,  chg_hw.usb_base + 0x42u,  NAMI_PMIC_PERM_WRITE);
-	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x65u,  chg_hw.usb_base + 0x66u,  NAMI_PMIC_PERM_WRITE);
-	(void)nami_pmic_register_range(chg_hw.smb_sid, chg_hw.usb_base + 0x70u,  chg_hw.usb_base + 0x70u,  NAMI_PMIC_PERM_WRITE);
+	(void)nami_regmap_allow_range(chg_hw.smb_rm, chg_hw.chgr_base + 0x42u, chg_hw.chgr_base + 0x42u, NAMI_REGMAP_PERM_WRITE);
+	(void)nami_regmap_allow_range(chg_hw.smb_rm, chg_hw.chgr_base + 0x61u, chg_hw.chgr_base + 0x61u, NAMI_REGMAP_PERM_WRITE);
+	(void)nami_regmap_allow_range(chg_hw.smb_rm, chg_hw.chgr_base + 0x67u, chg_hw.chgr_base + 0x68u, NAMI_REGMAP_PERM_WRITE);
+	(void)nami_regmap_allow_range(chg_hw.smb_rm, chg_hw.chgr_base + 0x70u, chg_hw.chgr_base + 0x70u, NAMI_REGMAP_PERM_WRITE);
+	(void)nami_regmap_allow_range(chg_hw.smb_rm, chg_hw.usb_base + 0x40u,  chg_hw.usb_base + 0x42u,  NAMI_REGMAP_PERM_WRITE);
+	(void)nami_regmap_allow_range(chg_hw.smb_rm, chg_hw.usb_base + 0x65u,  chg_hw.usb_base + 0x66u,  NAMI_REGMAP_PERM_WRITE);
+	(void)nami_regmap_allow_range(chg_hw.smb_rm, chg_hw.usb_base + 0x70u,  chg_hw.usb_base + 0x70u,  NAMI_REGMAP_PERM_WRITE);
 	if (chg_hw.has_bcl) {
-		(void)nami_pmic_register_range(chg_hw.bcl_sid, chg_hw.bcl_base, chg_hw.bcl_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		(void)nami_regmap_allow_range(chg_hw.bcl_rm, chg_hw.bcl_base, chg_hw.bcl_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
 	}
 	if (chg_hw.has_adc) {
-		(void)nami_pmic_register_range(chg_hw.adc_sid, chg_hw.adc_base, chg_hw.adc_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
-		(void)nami_pmic_register_range(chg_hw.adc_sid, chg_hw.adc_base + 0x42u, chg_hw.adc_base + 0x47u,
-		    NAMI_PMIC_PERM_WRITE_QUIET);
+		(void)nami_regmap_allow_range(chg_hw.adc_rm, chg_hw.adc_base, chg_hw.adc_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
+		(void)nami_regmap_allow_range(chg_hw.adc_rm, chg_hw.adc_base + 0x42u, chg_hw.adc_base + 0x47u,
+		    NAMI_REGMAP_PERM_WRITE_QUIET);
 	}
 	if (chg_hw.has_qg) {
-		(void)nami_pmic_register_range(chg_hw.qg_sid, chg_hw.qg_base, chg_hw.qg_base | 0xffu,
-		    NAMI_PMIC_PERM_READ);
+		(void)nami_regmap_allow_range(chg_hw.qg_rm, chg_hw.qg_base, chg_hw.qg_base | 0xffu,
+		    NAMI_REGMAP_PERM_READ);
 		if (chg_hw.sdam_base != 0) {
-			(void)nami_pmic_register_range(chg_hw.qg_sid, chg_hw.sdam_base, chg_hw.sdam_base | 0xffu,
-			    NAMI_PMIC_PERM_READ);
+			(void)nami_regmap_allow_range(chg_hw.qg_rm, chg_hw.sdam_base, chg_hw.sdam_base | 0xffu,
+			    NAMI_REGMAP_PERM_READ);
 		}
 	}
 
@@ -341,31 +389,31 @@ chg_probe_fdt_once(void)
 	return true;
 }
 
-/* Translate canonical SMB5/BCL/ADC5/QG peripheral address to FDT-bound (sid, addr). */
+/* Translate canonical SMB5/BCL/ADC5/QG peripheral address to FDT-bound (regmap, addr). */
 static bool
-chg_resolve_addr(unsigned addr, unsigned *out_sid, unsigned *out_addr)
+chg_resolve_addr(unsigned addr, nami_regmap_t **out_rm, unsigned *out_addr)
 {
 	if (!chg_probe_fdt_once()) {
 		return false;
 	}
 	unsigned page = addr & 0xff00u, off = addr & 0xffu;
 	switch (page) {
-	case 0x1000u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.chgr_base | off;  return chg_hw.chgr_base != 0;
-	case 0x1100u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.dcdc_base | off;  return chg_hw.dcdc_base != 0;
-	case 0x1200u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.batif_base | off; return chg_hw.batif_base != 0;
-	case 0x1300u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.usb_base | off;   return chg_hw.usb_base != 0;
-	case 0x1400u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.dc_base | off;    return chg_hw.dc_base != 0;
-	case 0x1500u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.typec_base | off; return chg_hw.typec_base != 0;
-	case 0x1600u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.misc_base | off;  return chg_hw.misc_base != 0;
-	case 0x1700u: *out_sid = chg_hw.smb_sid; *out_addr = chg_hw.pdphy_base | off; return chg_hw.has_pdphy;
-	case 0x1d00u: *out_sid = chg_hw.bcl_sid; *out_addr = chg_hw.bcl_base | off;   return chg_hw.has_bcl;
-	case 0x3100u: *out_sid = chg_hw.adc_sid; *out_addr = chg_hw.adc_base | off;   return chg_hw.has_adc;
-	case 0x4800u: *out_sid = chg_hw.qg_sid;  *out_addr = chg_hw.qg_base | off;    return chg_hw.has_qg;
-	case 0xb100u: *out_sid = chg_hw.qg_sid;  *out_addr = chg_hw.sdam_base | off;  return chg_hw.sdam_base != 0;
+	case 0x1000u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.chgr_base | off;  return chg_hw.smb_rm != NULL && chg_hw.chgr_base != 0;
+	case 0x1100u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.dcdc_base | off;  return chg_hw.smb_rm != NULL && chg_hw.dcdc_base != 0;
+	case 0x1200u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.batif_base | off; return chg_hw.smb_rm != NULL && chg_hw.batif_base != 0;
+	case 0x1300u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.usb_base | off;   return chg_hw.smb_rm != NULL && chg_hw.usb_base != 0;
+	case 0x1400u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.dc_base | off;    return chg_hw.smb_rm != NULL && chg_hw.dc_base != 0;
+	case 0x1500u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.typec_base | off; return chg_hw.smb_rm != NULL && chg_hw.typec_base != 0;
+	case 0x1600u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.misc_base | off;  return chg_hw.smb_rm != NULL && chg_hw.misc_base != 0;
+	case 0x1700u: *out_rm = chg_hw.smb_rm; *out_addr = chg_hw.pdphy_base | off; return chg_hw.smb_rm != NULL && chg_hw.has_pdphy;
+	case 0x1d00u: *out_rm = chg_hw.bcl_rm; *out_addr = chg_hw.bcl_base | off;   return chg_hw.bcl_rm != NULL && chg_hw.has_bcl;
+	case 0x3100u: *out_rm = chg_hw.adc_rm; *out_addr = chg_hw.adc_base | off;   return chg_hw.adc_rm != NULL && chg_hw.has_adc;
+	case 0x4800u: *out_rm = chg_hw.qg_rm;  *out_addr = chg_hw.qg_base | off;    return chg_hw.qg_rm != NULL && chg_hw.has_qg;
+	case 0xb100u: *out_rm = chg_hw.qg_rm;  *out_addr = chg_hw.sdam_base | off;  return chg_hw.qg_rm != NULL && chg_hw.sdam_base != 0;
 	default:
-		*out_sid = chg_hw.smb_sid;
+		*out_rm = chg_hw.smb_rm;
 		*out_addr = addr;
-		return true;
+		return chg_hw.smb_rm != NULL;
 	}
 }
 
@@ -383,21 +431,28 @@ static struct {
 static bool
 chg_rd(unsigned addr, uint8_t *v)
 {
-	unsigned sid = 0, real = 0;
-	if (!chg_resolve_addr(addr, &sid, &real)) {
+	nami_regmap_t *rm = NULL;
+	unsigned real = 0;
+	uint32_t val32 = 0;
+	if (!chg_resolve_addr(addr, &rm, &real)) {
 		return false;
 	}
-	return nami_pmic_read(sid, real, v) == 0;
+	if (nami_regmap_read(rm, real, &val32) != 0) {
+		return false;
+	}
+	*v = (uint8_t)val32;
+	return true;
 }
 
 static int
 chg_wr_raw(unsigned addr, uint8_t val)
 {
-	unsigned sid = 0, real = 0;
-	if (!chg_resolve_addr(addr, &sid, &real)) {
+	nami_regmap_t *rm = NULL;
+	unsigned real = 0;
+	if (!chg_resolve_addr(addr, &rm, &real)) {
 		return -1;
 	}
-	return nami_pmic_write(sid, real, val);
+	return nami_regmap_write(rm, real, val) == 0 ? 0 : -1;
 }
 
 /* Write if different; true if the register now holds the value. */
@@ -411,7 +466,7 @@ chg_set(unsigned addr, uint8_t val)
 	if (cur == val) {
 		return true;
 	}
-	if (!nami_pmic_write_enabled()) {
+	if (!nami_regmap_write_allowed(chg_hw.smb_rm)) {
 		return false;
 	}
 	/* PWR-21: a voltage step or recharge needs writes for as long as the phone is up, so the budget refills. */
@@ -473,45 +528,103 @@ static bool k9_tick(void);     /* 1123 */
  */
 static nami_kpi_mtx_t adc_mtx;
 
-/* Raw code -> *mv at the ADC pin; ratiometric for thermistors, absolute for voltages. */
+/* Raw 16-bit code from ADC5 channel; ratiometric for thermistors, absolute for voltages. */
 static int
-adc_read(unsigned channel, bool therm, int *mv)
+adc_read_code(unsigned channel, bool therm, int16_t *code_out)
 {
-	if (!chg_probe_fdt_once() || !chg_hw.has_adc || channel == 0xffu) {
+	if (!chg_probe_fdt_once() || !chg_hw.has_adc || chg_hw.adc_rm == NULL ||
+	    adc_mtx == NULL || channel == 0xffu || code_out == NULL) {
 		return -1;
 	}
 	const uint8_t set[6] = { therm ? 0x18 : 0x28, 0x80, (uint8_t)channel, therm ? 2 : 0, 0x80, 0x80 };
 	int ret = -1;
-	uint8_t st = 0, lo = 0, hi = 0;
+	uint32_t st = 0, lo = 0, hi = 0;
 	nami_kpi_mtx_lock(adc_mtx);
 	for (unsigned i = 0; i < sizeof(set); i++) {
-		if (nami_pmic_write_quiet(chg_hw.adc_sid, chg_hw.adc_base + 0x42u + i, set[i]) != 0) {
+		if (nami_regmap_write_flags(chg_hw.adc_rm, chg_hw.adc_base + 0x42u + i, set[i],
+		    NAMI_REGMAP_F_QUIET) != 0) {
 			goto out;
 		}
 	}
 	for (unsigned i = 0; i < 50; i++) {
 		nami_kpi_sleep_ms(2);
-		if (nami_pmic_read(chg_hw.adc_sid, chg_hw.adc_base + 0x08u, &st) != 0) {
+		if (nami_regmap_read(chg_hw.adc_rm, chg_hw.adc_base + 0x08u, &st) != 0) {
 			goto out;
 		}
-		if ((st & 3) == 1) {
+		if ((st & 3u) == 1u) {
 			break;
 		}
 	}
-	if ((st & 3) == 1 &&
-	    nami_pmic_read(chg_hw.adc_sid, chg_hw.adc_base + 0x50u, &lo) == 0 &&
-	    nami_pmic_read(chg_hw.adc_sid, chg_hw.adc_base + 0x51u, &hi) == 0) {
-		unsigned code = lo | ((unsigned)hi << 8);
-		if (code != 0x8000) {
-			*mv = (int)((int64_t)(int16_t)code * 1875 / 0x70e4);
+	if ((st & 3u) == 1u &&
+	    nami_regmap_read(chg_hw.adc_rm, chg_hw.adc_base + 0x50u, &lo) == 0 &&
+	    nami_regmap_read(chg_hw.adc_rm, chg_hw.adc_base + 0x51u, &hi) == 0) {
+		unsigned code = (lo & 0xffu) | ((hi & 0xffu) << 8);
+		if (code != 0x8000u) {
+			*code_out = (int16_t)code;
 			ret = 0;
 		}
 	}
 out:
-	(void)nami_pmic_write_quiet(chg_hw.adc_sid, chg_hw.adc_base + 0x46u, 0);
+	(void)nami_regmap_write_flags(chg_hw.adc_rm, chg_hw.adc_base + 0x46u, 0u, NAMI_REGMAP_F_QUIET);
 	nami_kpi_mtx_unlock(adc_mtx);
 	return ret;
 }
+
+/* Raw code -> *mv at the ADC pin; ratiometric for thermistors, absolute for voltages. */
+static int
+adc_read(unsigned channel, bool therm, int *mv)
+{
+	int16_t code = 0;
+	if (adc_read_code(channel, therm, &code) != 0) {
+		return -1;
+	}
+	*mv = (int)((int64_t)code * 1875 / 0x70e4);
+	return 0;
+}
+
+static int
+qcom_adc5_read_raw(void *ctx, uint32_t chan, int32_t *raw_out)
+{
+	(void)ctx;
+	int16_t code = 0;
+	if (adc_read_code(chan, chan == chg_hw.adc_therm_ch, &code) != 0) {
+		return EIO;
+	}
+	*raw_out = (int32_t)code;
+	return 0;
+}
+
+static int
+qcom_adc5_read_mv(void *ctx, uint32_t chan, int32_t *mv_out)
+{
+	(void)ctx;
+	int mv = 0;
+	if (adc_read(chan, chan == chg_hw.adc_therm_ch, &mv) != 0) {
+		return EIO;
+	}
+	*mv_out = (int32_t)mv;
+	return 0;
+}
+
+static int
+qcom_adc5_read_temp_mc(void *ctx, uint32_t chan, int32_t *mc_out)
+{
+	(void)ctx;
+	int mv = 0, c10 = 0;
+	if (adc_read(chan, true, &mv) != 0 || sweet_therm_c10(mv, &c10) != 0) {
+		return EIO;
+	}
+	*mc_out = (int32_t)(c10 * 10);
+	return 0;
+}
+
+static const struct nami_adc_ops qcom_pmic_adc5_ops = {
+	NAMI_OPS_INIT(NAMI_ADC_OPS_ABI_VERSION, struct nami_adc_ops),
+	.name         = "qcom-pmic-adc5",
+	.read_mv      = qcom_adc5_read_mv,
+	.read_temp_mc = qcom_adc5_read_temp_mc,
+	.read_raw     = qcom_adc5_read_raw,
+};
 
 /*
  * Battery temperature, centi-degC; measured again when the last one is over 4 s old. 0 = ok. -1 = no reading, or one
@@ -531,7 +644,7 @@ int
 sweet_battery_temperature(int *c10)
 {
 	uint64_t now = mach_continuous_time(), ns;
-	if (!chg_probe_fdt_once() || !chg_hw.has_adc || nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || !chg_hw.has_adc || chg_hw.adc_rm == NULL) {
 		return -1;
 	}
 	nami_kpi_mtx_lock(bt_mtx);
@@ -814,10 +927,10 @@ sweet_charger_tick(void)
 	if (fv_want != fv) {
 		ok &= chg_set(0x1070, (uint8_t)fv_want);
 	}
-	if (changed || (!ok && nami_pmic_write_enabled() && (chg.ticks % 12) == 0)) {
+	if (changed || (!ok && nami_regmap_write_allowed(chg_hw.smb_rm) && (chg.ticks % 12) == 0)) {
 		printf("SWEET CHG: plugged %s (APSD %02x) %s (snk %02x)%s -> ICL %s%u mA, FCC %u mA, FV %u mV: %s\n",
 		    chg.src, apsd, chg_rp_name(snk), snk, hot ? " HOT" : "", icl ? "" : "hardware ", icl ? icl : 500,
-		    fcc, 3600 + fv_want * 10, !nami_pmic_write_enabled() ? "dry run (sweetchg=0)" :
+		    fcc, 3600 + fv_want * 10, !nami_regmap_write_allowed(chg_hw.smb_rm) ? "dry run (sweetchg=0)" :
 		    ok ? "applied" : "NOT all applied");
 	}
 }
@@ -881,7 +994,7 @@ sweet_charger_dump(void)
 	printf("SWEET CHG: FCC %u mA, FV %u mV, JEITA_EN %02x zone %s, die %02x, temp-range %02x, WD_CFG %02x SBB %02x; "
 	    "battery %d mV %d mA; writes %s, %u done; policy ICL %u FCC %u FV %u\n", fcc * 50u, 3600u + fv * 10u, jeita,
 	    (st7 & 0x08) ? "too-hot" : (st7 & 0x04) ? "too-cold" : (st7 & 0x20) ? "soft-hot" : (st7 & 0x10) ? "soft-cold" :
-	    "normal", die, range, wd, sbb, mv, ma, nami_pmic_write_enabled() ? "ENABLED" : "off (sweetchg=0)", chg.writes,
+	    "normal", die, range, wd, sbb, mv, ma, nami_regmap_write_allowed(chg_hw.smb_rm) ? "ENABLED" : "off (sweetchg=0)", chg.writes,
 	    chg.icl, chg.fcc, chg.fv ? 3600 + chg.fv * 10 : 0);
 }
 
@@ -1162,7 +1275,7 @@ static bool
 k9_tick(void)
 {
 	if (__atomic_load_n(&k9_on, __ATOMIC_RELAXED) && !__atomic_load_n(&k9_saved, __ATOMIC_RELAXED)) {
-		if (nami_pmic_init() != 0) {
+		if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 			return false;
 		}
 	}
@@ -1177,7 +1290,7 @@ k9_tick(void)
 			nami_kpi_mtx_unlock(k9_mtx);
 			return false;
 		}
-		nami_pmic_write_runtime(1);
+		(void)nami_regmap_set_write_allowed(chg_hw.smb_rm, true);
 		k9_ticks = 0;
 		k9.plugged = false;
 		k9.icl = k9.fcc = 0;
@@ -1273,7 +1386,7 @@ sysctl_sweet_chg SYSCTL_HANDLER_ARGS
 	if (value != 0 && value != 1) {
 		return EINVAL;
 	}
-	if (nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 		return ENXIO;
 	}
 	nami_kpi_mtx_lock(k9_mtx);
@@ -1282,7 +1395,7 @@ sysctl_sweet_chg SYSCTL_HANDLER_ARGS
 			nami_kpi_mtx_unlock(k9_mtx);
 			return EIO;
 		}
-		nami_pmic_write_runtime(1);
+		(void)nami_regmap_set_write_allowed(chg_hw.smb_rm, true);
 		k9_on = 1;
 		k9_ticks = 0;
 		k9.plugged = false;
@@ -1297,7 +1410,7 @@ sysctl_sweet_chg SYSCTL_HANDLER_ARGS
 		}
 		k9_on = 0;
 		k9_restore(true, "kern.sweet_chg=0");
-		nami_pmic_write_runtime(0);
+		(void)nami_regmap_set_write_allowed(chg_hw.smb_rm, false);
 		k9.plugged = false;
 	}
 	nami_kpi_mtx_unlock(k9_mtx);
@@ -1348,7 +1461,7 @@ int
 sweet_charger_get_adapter(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc)
 {
 	uint8_t usbin = 0, apsd_st = 0, apsd = 0, snk = 0;
-	if (nami_pmic_init() != 0 || !chg_rd(0x1310, &usbin) || !chg_rd(0x1307, &apsd_st) ||
+	if (!chg_rd(0x1310, &usbin) || !chg_rd(0x1307, &apsd_st) ||
 	    !chg_rd(0x1308, &apsd) || !chg_rd(0x1506, &snk)) {
 		return -1;
 	}
@@ -1388,7 +1501,7 @@ static int
 sysctl_sweet_chg_state SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	if (nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 		return ENXIO;
 	}
 	uint8_t st1 = 0, fcc = 0, fv = 0, st7 = 0, icfg = 0, iclst = 0, aicl = 0;
@@ -1453,7 +1566,7 @@ sysctl_sweet_chg_dump SYSCTL_HANDLER_ARGS
 	if (error || !changed || value != 1) {
 		return error;
 	}
-	if (nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 		return ENXIO;
 	}
 	static const uint8_t periph[] = { 0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x1d };
@@ -1481,7 +1594,7 @@ static int
 sysctl_sweet_batt SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	if (nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 		return ENXIO;
 	}
 	int vraw = 0, iraw = 0;
@@ -1533,7 +1646,7 @@ int
 sweet_power_external_refresh(void)
 {
 	uint8_t usbin;
-	if (nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 		return sweet_power_external();
 	}
 	nami_kpi_mtx_lock(ext_mtx);
@@ -1655,7 +1768,7 @@ sysctl_sweet_batt_adc SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	int therm = 0, vbat = 0, usb = 0, c10 = 0, mv = 0, ma = 0;
 	char s[160];
-	if (!chg_probe_fdt_once() || !chg_hw.has_adc || nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || !chg_hw.has_adc || chg_hw.adc_rm == NULL) {
 		return ENXIO;
 	}
 	bool tok = adc_read(chg_hw.adc_therm_ch, true, &therm) == 0 && sweet_therm_c10(therm, &c10) == 0;
@@ -1679,7 +1792,7 @@ sysctl_sweet_pmic_regs SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	static char buf[16 * 56 + 1];
-	if (nami_pmic_init() != 0) {
+	if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 		return ENXIO;
 	}
 	nami_kpi_mtx_lock(k9_mtx);
@@ -1707,9 +1820,15 @@ sweet_charger_register_power(void)
 {
 	if (!chg_probe_fdt_once()) {
 		nami_iface_decline("nami_power_supply_ops", "chip-absent");
+		nami_iface_decline("nami_adc_ops", "chip-absent");
 		return;
 	}
 	nami_power_supply_register(&sweet_charger_ps_ops);
+	if (chg_hw.has_adc && chg_hw.adc_rm != NULL) {
+		(void)nami_adc_register(&qcom_pmic_adc5_ops, NULL, chg_hw.adc_node_phandle);
+	} else {
+		nami_iface_decline("nami_adc_ops", "chip-absent");
+	}
 }
 NAMI_STARTUP_ENTRY(30, "charger_power", sweet_charger_register_power);
 

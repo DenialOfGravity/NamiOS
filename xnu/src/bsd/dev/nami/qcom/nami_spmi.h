@@ -39,6 +39,9 @@ void sweet_spmi_write_runtime(int on);       /* 1123: nami.power.chg */
  */
 int sweet_spmi_bus_lock(void);
 void sweet_spmi_bus_unlock(int held);
+/* Intra-QcomSoC PON helpers for nami_qcom_platform.c (SYS-79e). */
+int sweet_pon_set_reboot_reason(uint8_t reason);
+int sweet_pon_set_ps_hold_shutdown(void);
 #ifdef __cplusplus
 }
 #endif

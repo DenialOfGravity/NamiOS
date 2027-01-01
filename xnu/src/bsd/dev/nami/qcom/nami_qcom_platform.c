@@ -19,11 +19,12 @@
 #include <sys/systm.h>
 
 #include "nami_kpi.h"
-#include "nami_pmic.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_qcom_soc.h"
 #include "nami_reboot.h"
+#include "nami_regmap.h"
 #include "nami_rtc.h"
+#include "nami_spmi.h"
 #include "nami_stall.h"
 #include "nami_wdt.h"
 
@@ -183,20 +184,27 @@ qcom_pm8150_rtc_read_seconds(uint64_t *secs_out)
 	unsigned rtc_sid = prof->rtc_sid;
 	unsigned rtc_base = prof->rtc_rw_base;
 	unsigned rdata0 = rtc_base + prof->rtc_rdata0_off;
-	(void)nami_pmic_register_range(rtc_sid, rtc_base, rtc_base | 0xffu, NAMI_PMIC_PERM_READ);
-	if (nami_pmic_init() != 0) {
+	char rm_name[24];
+	snprintf(rm_name, sizeof(rm_name), "qcom-spmi-sid%u", rtc_sid);
+	nami_regmap_t *rm = nami_regmap_find_by_name(rm_name);
+	if (rm == NULL) {
 		return -1;
 	}
+	(void)nami_regmap_allow_range(rm, rtc_base, rtc_base | 0xffu, NAMI_REGMAP_PERM_READ);
 	for (int tries = 0; tries < 3; tries++) {
 		for (unsigned i = 0; i < 4; i++) {
-			if (nami_pmic_read(rtc_sid, rdata0 + i, &b[i]) != 0) {
+			uint32_t v = 0;
+			if (nami_regmap_read(rm, rdata0 + i, &v) != 0) {
 				return -1;
 			}
+			b[i] = (uint8_t)v;
 		}
 		/* Low byte rolled over between reads: retry (matches Linux rtc-pm8xxx). */
-		if (nami_pmic_read(rtc_sid, rdata0, &again) != 0) {
+		uint32_t v_again = 0;
+		if (nami_regmap_read(rm, rdata0, &v_again) != 0) {
 			return -1;
 		}
+		again = (uint8_t)v_again;
 		if (again >= b[0]) {
 			uint32_t secs = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
 			    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
@@ -243,18 +251,18 @@ qcom_reboot_prepare(uint32_t reason)
 {
 	if (reason == NAMI_REBOOT_REASON_SHUTDOWN) {
 		/* Program PM8150 PS_HOLD = SHUTDOWN (0x4) and clear bootloader cookie before PSCI_SYSTEM_OFF. */
-		(void)nami_pmic_set_reboot_reason(0x00u);
+		(void)sweet_pon_set_reboot_reason(0x00u);
 		if (qcom_imem_reason_va != NULL) {
 			*qcom_imem_reason_va = 0;
 		}
-		(void)nami_pmic_set_ps_hold_shutdown();
+		(void)sweet_pon_set_ps_hold_shutdown();
 	} else if (reason == NAMI_REBOOT_REASON_BOOTLOADER) {
-		(void)nami_pmic_set_reboot_reason(0x02u); /* PON_REASON_BOOTLOADER */
+		(void)sweet_pon_set_reboot_reason(0x02u); /* PON_REASON_BOOTLOADER */
 		if (qcom_imem_reason_va != NULL) {
 			*qcom_imem_reason_va = QCOM_RESTART_BOOTLDR;
 		}
 	} else {
-		(void)nami_pmic_set_reboot_reason(0x00u); /* normal reboot into boot slot */
+		(void)sweet_pon_set_reboot_reason(0x00u); /* normal reboot into boot slot */
 		if (qcom_imem_reason_va != NULL) {
 			*qcom_imem_reason_va = 0;
 		}

@@ -295,7 +295,8 @@ main(void)
 		hm_env_prepare_process(root, "Maps", ucache, 501, &st, &ca_bits, &luma, used, sizeof(used));
 		CHECK(st.rejected == 0);
 		CHECK_ENV("HM_PREWARM", "0");
-		CHECK_ENV("HM_UBWC_DISPLAY", NULL);
+		CHECK_ENV("HM_UBWC_DISPLAY", "1");
+		CHECK_ENV("HM_DEFER", NULL);
 		CHECK_ENV("HM_GMEM", "auto,128");
 		CHECK_ENV("HM_GMEM_DEPTH", "1");
 		CHECK_ENV("HM_RT_CACHE", "64");

@@ -1,0 +1,23 @@
+# QcomPCIeDWC — Standalone portable Qualcomm Synopsys DesignWare PCIe Gen3 Root
+# Complex kext for SM8250 / SM8350 / SM8450+ (SYS-77 Stage 1).
+#
+# Experimental / unverified on silicon. Registers struct nami_pcie_rc_ops into
+# core/nami_pcie.c using only portable KPI ABI v2 APIs (zero QcomSoC dep).
+
+[kext]
+name = "QcomPCIeDWC"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/qcom"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = ["nami_pcie_rc_ops"]
+description = "Qualcomm Synopsys DesignWare PCIe Gen3 Root Complex (PARF + iATU v2)"
+feature = "PCIe host bridge for Snapdragon SM8250/SM8350/SM8450+ devices"
+sources = [
+  "src/nami_qcom_pcie.c",
+]

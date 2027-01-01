@@ -161,6 +161,7 @@ extern "C" {
 }
 
 #include "nami_touchid.h"
+#include "nami_kpi.h"
 
 #define SAY(fmt, ...) IOLog("SWEET MESA: " fmt, ##__VA_ARGS__)
 
@@ -2191,7 +2192,8 @@ mesa_pcfg_load(void)
 		}
 	}
 	if (b != NULL) {
-		IOFreeData(b, n);
+		/* Allocated by nami_qsee_read_file() via nami_kpi_alloc() (KHEAP_DEFAULT). */
+		nami_kpi_free(b, n);
 	}
 }
 

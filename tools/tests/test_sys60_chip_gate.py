@@ -147,6 +147,8 @@ static bool mdss_has_flip(void *ctx);
 static int nami_fb_hw_register(const void *ops, void *ctx) { (void)ops; (void)ctx; fb_hw_registered = true; registered++; return 0; }
 static bool nami_fb_hw_has_flip(void) { return fb_hw_registered && mdss_has_flip(NULL); }
 #define nami_display_register(o) ((void)(o))
+static void sweet_fb_cmd(const char *a, const char *e) { (void)a; (void)e; }
+#define nami_poke_register_p_fallback(fn) ((void)(fn))
 static void nami_display_gpu_register(const struct nami_display_gpu_ops *o) { display_gpu = o; }
 static const struct nami_display_gpu_ops *nami_display_gpu(void) { return display_gpu; }
 #define A6_FB_BUF_OFF 0x1000u

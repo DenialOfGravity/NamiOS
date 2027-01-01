@@ -117,11 +117,14 @@ class RecordCheck(unittest.TestCase):
     def test_finished_task_left_a_newer_file(self):
         self.assertEqual(len(self.run_check("/var/local/bin/namictl")), 1)
         self.assertIn("GPU-53", self.run_check("/S/NamiMetal.bundle/NamiMetal")[0])
+        unlisted = self.run_check("/var/local/bin/myprobe")
+        self.assertEqual(len(unlisted), 1)
+        self.assertIn("unlisted temp file", unlisted[0])
 
     def test_not_reported(self):
         self.assertEqual(self.run_check("/var/local/bin/namictl", value="old"), [])      # recorded
         self.assertEqual(self.run_check("/var/local/bin/namictl", done=False), [])       # still being worked on
-        self.assertEqual(self.run_check("/var/local/bin/myprobe"), [])                   # not a managed file
+        self.assertEqual(self.run_check("/var/local/bin/myprobe", done=False), [])       # unlisted but still active
         self.assertEqual(self.run_check("/var/local/bin/namictl", recorded=4e9), [])     # the record is newer
 
     def test_flashed_image(self):

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import struct
@@ -42,8 +43,64 @@ def _load(name: str, path: Path):
 
 
 nkl = _load("nami_kext_link_sys73", TOOLS_DIR / "nami-kext-link.py")
+bdk = _load("build_device_kexts_sys73", TOOLS_DIR / "build-device-kexts.py")
+mk = _load("mk_nami_kext_sys73", TOOLS_DIR / "mk-nami-kext.py")
 chk_abi = _load("check_nami_abi_sys73", TOOLS_DIR / "check-nami-abi.py")
 layer_audit = _load("layer_audit_sys73", TOOLS_DIR / "layer-audit.py")
+
+
+def _find_local_kernel() -> Path | None:
+    kern_env = os.environ.get("NAMI_TEST_KERNEL")
+    if kern_env and Path(kern_env).expanduser().is_file():
+        return Path(kern_env).expanduser()
+    xnu_dir = Path(
+        os.environ.get("NAMI_XNU_BUILD_DIR")
+        or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
+    )
+    for slot in (xnu_dir, Path.home() / "redfin27-build" / "work" / "xnu-nodrivers-slot-1"):
+        for kname in ("kernel.release.nami", "kernel.development.nami"):
+            cand = slot / "dst" / "System" / "Library" / "Kernels" / kname
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _find_clean_redfin_kexts_dir(kern: Path | None) -> Path | None:
+    """Return NAMI_TEST_KEXTS_DIR, or the newest clean redfin kext pack matching `kern`'s UUID."""
+    kdir_env = os.environ.get("NAMI_TEST_KEXTS_DIR")
+    if kdir_env:
+        p = Path(kdir_env).expanduser()
+        return p if p.is_dir() else None
+
+    kuuid = nkl.extract_kernel_uuid(kern) if kern is not None else None
+    _, expected_kexts = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
+    expected_names = {kd["name"] for kd in expected_kexts}
+
+    roots = [Path.home() / "ios27-redfin-data" / "builds" / "kexts", Path.home() / "redfin27-build"]
+    manifests: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            manifests.extend(root.glob("*/kexts-manifest.json"))
+    manifests.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    for mf in manifests:
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("device") != "redfin":
+            continue
+        entries = data.get("kext_entries") or []
+        if any(e.get("dirty") for e in entries):
+            continue
+        if {e.get("name") for e in entries} != expected_names:
+            continue
+        if kuuid and data.get("kernel_uuid") != kuuid:
+            continue
+        kdir = mf.parent
+        if all((kdir / f"{name}.kext").is_file() for name in expected_names):
+            return kdir
+    return None
 
 
 def _build_synthetic_kernel(path: Path, extra_syms: list[str], *, kpi_abi: int = 2) -> Path:
@@ -475,10 +532,32 @@ int main(void) {
             self.assertIn("SYS-73 C runtime accessors PASS", run_r.stdout)
 
     def test_redfin_built_kexts_zero_deprecated(self):
-        kdir_env = os.environ.get("NAMI_TEST_KEXTS_DIR")
-        kdir = Path(kdir_env).expanduser() if kdir_env else Path.home() / "redfin27-build" / "kexts-sys73"
-        if not kdir.is_dir():
-            self.skipTest(f"{kdir} not built yet")
+        kern = _find_local_kernel()
+        kdir = _find_clean_redfin_kexts_dir(kern)
+        td: tempfile.TemporaryDirectory[str] | None = None
+        if kdir is None:
+            xnu_build = Path(
+                os.environ.get("NAMI_XNU_BUILD_DIR")
+                or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
+            )
+            try:
+                mk.find_toolchain()
+            except FileNotFoundError:
+                self.skipTest("no matching redfin kext pack and XNU cross-toolchain not installed")
+            if kern is None or not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
+                self.skipTest("no matching redfin kext pack and local NAMI_NO_DRIVERS=1 kernel not built")
+            td = tempfile.TemporaryDirectory(prefix="sys73-kexts-")
+            self.addCleanup(td.cleanup)
+            kdir = Path(td.name)
+            bdk.build_device_kexts(
+                "redfin",
+                kdir,
+                kernel_path=kern,
+                xnu_build_dir=xnu_build,
+                repo_root=REPO_ROOT,
+                verify_sync=True,
+            )
+
         kpaths = nkl.collect_kext_paths(kext_dirs=[str(kdir)])
         self.assertGreaterEqual(len(kpaths), 25)
         _, dep_syms = nkl.parse_core_exports_file(CORE_EXPORTS)
@@ -490,20 +569,6 @@ int main(void) {
                 bad.append(f"{meta['name']}: {', '.join(hits)}")
         self.assertEqual(bad, [], f"Redfin kexts still importing [deprecated] symbols:\n" + "\n".join(bad))
 
-        # Verify strict prelink against freshly built nodrivers kernel if present
-        kern = None
-        kern_env = os.environ.get("NAMI_TEST_KERNEL")
-        if kern_env and Path(kern_env).expanduser().is_file():
-            kern = Path(kern_env).expanduser()
-        if kern is None:
-            for slot in ("xnu-sys73-nodrivers", "xnu-nodrivers"):
-                cand = (
-                    Path.home() / "redfin27-build" / "work" / slot
-                    / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
-                )
-                if cand.is_file():
-                    kern = cand
-                    break
         if kern is not None:
             _, info = nkl.prelink_kexts(kern, kpaths, base_va=0xFFFFFE0008000000, strict=True)
             self.assertEqual(info["count"], len(kpaths))

@@ -348,4 +348,4 @@ sweet_pmu_startup(void)
 {
 	nami_pmu_register(&sweet_pmu_ops);
 }
-NAMI_STARTUP_ENTRY(15, "pmu", sweet_pmu_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "pmu", sweet_pmu_startup);

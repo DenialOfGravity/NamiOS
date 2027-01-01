@@ -177,11 +177,22 @@ struct hakios_metal_queue {
 };
 struct hakios_metal_cb {
     std::shared_ptr<CommandBuffer> cb;
+    std::shared_ptr<CommandQueue> queue;   // (GPU-55 G3.5/G3.10) queue for counter sampling & staging allocs
     // hakios_metal_cb_set_vertex_textures's tables, sticky as an encoder's state is: the texture objects held so that
     // what a later draw names is alive, the samplers copied (their four words are all a draw takes)
     std::vector<std::shared_ptr<Texture>> vsTextures;
     std::vector<std::optional<Sampler>> vsSamplers;
     uint32_t threadgroupLengths[Bindings::kMaxThreadgroupArgs] = {};   // (GPU-55 G2.4) setThreadgroupMemoryLength:atIndex: 0..7
+    uint32_t vsStrides[kMaxVertexBuffers] = {};                        // (GPU-55 G3.8) dynamic vertex attribute strides
+    uint32_t vsStrideMask = 0;
+    uint32_t ampCount = 1;                                             // (GPU-55 G3.10) multiview vertex amplification (1..4)
+    uint32_t ampVpOff[4] = {};
+    uint32_t ampRtOff[4] = {};
+    // (GPU-55 G3.7) Sticky render-encoder tessellation state
+    std::shared_ptr<Buffer> tessFactorBuffer;
+    uint64_t tessFactorOffset = 0;
+    uint32_t tessFactorInstanceStride = 0;
+    float tessFactorScale = 1.0f;
     std::shared_ptr<Buffer> indirect;  // hakios_metal_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // hakios_metal_cb_draw_time's, read at its first call (I 0)
     std::vector<CommandBuffer::TraceDraw> traceDraws; // (redfin hm-trace) hakios_metal_cb_trace_draw's, read at I 0
@@ -228,13 +239,22 @@ struct ProgramRotCache {
         YcbcrLowering yc;
         std::shared_ptr<CompiledProgram> prog;
     };
+    struct PullVariant {
+        uint32_t pullMask = 0;
+        uint8_t rot = 0;
+        YcbcrLowering yc{};
+        VertexDescriptor vd{};
+        std::shared_ptr<CompiledProgram> prog;
+    };
     std::mutex lock;
     std::shared_ptr<CompiledProgram> rotated[3];
     std::vector<YcVariant> ycVariants;
+    std::vector<PullVariant> pullVariants;
     void invalidate() {
         std::lock_guard<std::mutex> g(lock);
         for (auto& r : rotated) r.reset();
         ycVariants.clear();
+        pullVariants.clear();
     }
 };
 struct hakios_metal_program {

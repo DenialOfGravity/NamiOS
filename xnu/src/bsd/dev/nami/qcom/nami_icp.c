@@ -2129,5 +2129,5 @@ sweet_icp_init(void)
 }
 
 #include "nami_startup.h"
-NAMI_STARTUP_ENTRY(250, "icp", sweet_icp_init);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_LATE, "icp", sweet_icp_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

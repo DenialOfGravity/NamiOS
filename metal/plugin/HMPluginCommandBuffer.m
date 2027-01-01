@@ -832,8 +832,25 @@ HM_REFUSES_OUT_LOUD
 
 - (id)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor
 {
-	(void)descriptor;   /* its sample buffer attachments name counters this GPU does not publish */
-	return [self computeCommandEncoder];
+	NamiMetalComputeCommandEncoder *enc = [self computeCommandEncoder];
+	if (enc != nil && descriptor != nil && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+		MTLComputePassSampleBufferAttachmentDescriptorArray *atts = [descriptor sampleBufferAttachments];
+		for (NSUInteger i = 0; i < 4; i++) {
+			MTLComputePassSampleBufferAttachmentDescriptor *a = [atts objectAtIndexedSubscript:i];
+			id rawSb = a != nil ? [a sampleBuffer] : nil;
+			if (![rawSb isKindOfClass:[NamiMetalCounterSampleBuffer class]]) continue;
+			NamiMetalCounterSampleBuffer *sb = (NamiMetalCounterSampleBuffer *)rawSb;
+			const NSUInteger startIdx = [a startOfEncoderSampleIndex];
+			if (startIdx != MTLCounterDontSample && startIdx < [sb sampleCount]) {
+				hakios_metal_cb_sample_timestamp(_cb, [sb hakiosBuffer], (uint32_t)startIdx, 1);
+			}
+			const NSUInteger endIdx = [a endOfEncoderSampleIndex];
+			if (endIdx != MTLCounterDontSample && endIdx < [sb sampleCount]) {
+				[enc hakiosAddEndCounterSample:sb index:endIdx];
+			}
+		}
+	}
+	return enc;
 }
 
 - (id)blitCommandEncoder
@@ -849,9 +866,25 @@ HM_REFUSES_OUT_LOUD
 
 - (id)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor
 {
-	HMT(HMT_PASS, self);   /* (redfin hm-trace) */
-	(void)descriptor;
-	return [self blitCommandEncoder];
+	NamiMetalBlitCommandEncoder *enc = [self blitCommandEncoder];
+	if (enc != nil && descriptor != nil && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+		MTLBlitPassSampleBufferAttachmentDescriptorArray *atts = [descriptor sampleBufferAttachments];
+		for (NSUInteger i = 0; i < 4; i++) {
+			MTLBlitPassSampleBufferAttachmentDescriptor *a = [atts objectAtIndexedSubscript:i];
+			id rawSb = a != nil ? [a sampleBuffer] : nil;
+			if (![rawSb isKindOfClass:[NamiMetalCounterSampleBuffer class]]) continue;
+			NamiMetalCounterSampleBuffer *sb = (NamiMetalCounterSampleBuffer *)rawSb;
+			const NSUInteger startIdx = [a startOfEncoderSampleIndex];
+			if (startIdx != MTLCounterDontSample && startIdx < [sb sampleCount]) {
+				hakios_metal_cb_sample_timestamp(_cb, [sb hakiosBuffer], (uint32_t)startIdx, 1);
+			}
+			const NSUInteger endIdx = [a endOfEncoderSampleIndex];
+			if (endIdx != MTLCounterDontSample && endIdx < [sb sampleCount]) {
+				[enc hakiosAddEndCounterSample:sb index:endIdx];
+			}
+		}
+	}
+	return enc;
 }
 
 /*
@@ -1103,6 +1136,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass 
 	MTLClearColor clear;
 
 	memset(pass, 0, sizeof(*pass));
+	pass->point_size = 1.0f;
 	*texture = nil;
 	if (d == nil || ![d isKindOfClass:[MTLRenderPassDescriptor class]]) {
 		snprintf(why, size, "the pass descriptor is %s, not an MTLRenderPassDescriptor", d != nil ? class_getName(object_getClass(d)) : "nil");
@@ -1456,6 +1490,32 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 		}
 
 		[encoder hakiosTakeResolves:descriptor];   /* hm_read_render_pass judged them */
+		/* (GPU-55 G3.5) Render pass sampleBufferAttachments (start/end of vertex & fragment stages). */
+		if (descriptor != nil && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+			MTLRenderPassSampleBufferAttachmentDescriptorArray *atts = [descriptor sampleBufferAttachments];
+			for (NSUInteger i = 0; i < 4; i++) {
+				MTLRenderPassSampleBufferAttachmentDescriptor *a = [atts objectAtIndexedSubscript:i];
+				id rawSb = a != nil ? [a sampleBuffer] : nil;
+				if (![rawSb isKindOfClass:[NamiMetalCounterSampleBuffer class]]) continue;
+				NamiMetalCounterSampleBuffer *sb = (NamiMetalCounterSampleBuffer *)rawSb;
+				const NSUInteger sv = [a startOfVertexSampleIndex];
+				if (sv != MTLCounterDontSample && sv < [sb sampleCount]) {
+					hakios_metal_cb_sample_timestamp(_cb, [sb hakiosBuffer], (uint32_t)sv, 1);
+				}
+				const NSUInteger sf = [a startOfFragmentSampleIndex];
+				if (sf != MTLCounterDontSample && sf < [sb sampleCount]) {
+					hakios_metal_cb_sample_timestamp(_cb, [sb hakiosBuffer], (uint32_t)sf, 1);
+				}
+				const NSUInteger ev = [a endOfVertexSampleIndex];
+				if (ev != MTLCounterDontSample && ev < [sb sampleCount]) {
+					[encoder hakiosAddEndCounterSample:sb index:ev];
+				}
+				const NSUInteger ef = [a endOfFragmentSampleIndex];
+				if (ef != MTLCounterDontSample && ef < [sb sampleCount]) {
+					[encoder hakiosAddEndCounterSample:sb index:ef];
+				}
+			}
+		}
 		if ([[descriptor visibilityResultBuffer] isKindOfClass:[NamiMetalBuffer class]]) {
 			[encoder hakiosSetVisibilityBuffer:(NamiMetalBuffer *)[descriptor visibilityResultBuffer]];
 		}

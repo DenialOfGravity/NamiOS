@@ -1185,5 +1185,5 @@ sweet_voice_register_hooks(void)
 	nami_audio_register_voice_route(sweet_voice_route_from_ios);
 	(void)nami_audio_register_voice_path(&sweet_voice_path_ops);
 }
-NAMI_STARTUP_ENTRY(115, "voice_hooks", sweet_voice_register_hooks);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "voice_hooks", sweet_voice_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

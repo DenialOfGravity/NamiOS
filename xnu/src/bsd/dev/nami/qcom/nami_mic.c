@@ -1074,5 +1074,5 @@ sweet_mic_register_hooks(void)
 {
 	nami_audio_register_mic(&sweet_mic_ops);
 }
-NAMI_STARTUP_ENTRY(125, "mic_hooks", sweet_mic_register_hooks);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "mic_hooks", sweet_mic_register_hooks);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

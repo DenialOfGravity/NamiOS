@@ -2356,6 +2356,6 @@ sweet_fpcd_startup(void)
 	NAMI_SYSCTL_REGISTER(_nami_input, qsee_state);
 	nami_fpcd_register(&sweet_fpcd_ops);
 }
-NAMI_STARTUP_ENTRY(165, "fpcd_hooks", sweet_fpcd_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "fpcd_hooks", sweet_fpcd_startup);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

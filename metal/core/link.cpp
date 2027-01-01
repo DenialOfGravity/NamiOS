@@ -98,7 +98,9 @@ bool refuse(std::string* why, const std::string& text) {
 }  // namespace
 
 bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
-    if (vs.kind != kStageVertex) return refuse(why, std::string(vs.k.name ? vs.k.name : "the first stage") + " is not a vertex stage");
+    if (vs.kind != kStageVertex && vs.kind != kStageTessEval) {
+        return refuse(why, std::string(vs.k.name ? vs.k.name : "the first stage") + " is not a vertex stage");
+    }
     if (fs.kind != kStageFragment) return refuse(why, std::string(fs.k.name ? fs.k.name : "the second stage") + " is not a fragment stage");
     Linkage l{};
     // --- ir3_link_shaders' walk: the FS's bary inputs (ir3_next_varying: compmask && bary, ir3_shader.h:1222-1229),

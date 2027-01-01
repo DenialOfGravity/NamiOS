@@ -71,4 +71,43 @@ nami_pmic_set_ps_hold_shutdown(void)
 	return (ops != NULL && ops->set_ps_hold_shutdown != NULL) ? ops->set_ps_hold_shutdown() : -1;
 }
 
+int
+nami_pmic_write(unsigned sid, unsigned addr, uint8_t val)
+{
+	const struct nami_pmic_ops *ops = os_atomic_load(&nami_pmic_cur, acquire);
+	return (ops != NULL && ops->write != NULL) ? ops->write(sid, addr, val) : -1;
+}
+
+int
+nami_pmic_write_enabled(void)
+{
+	const struct nami_pmic_ops *ops = os_atomic_load(&nami_pmic_cur, acquire);
+	return (ops != NULL && ops->write_enabled != NULL) ? ops->write_enabled() : 0;
+}
+
+void
+nami_pmic_write_runtime(int on)
+{
+	const struct nami_pmic_ops *ops = os_atomic_load(&nami_pmic_cur, acquire);
+	if (ops != NULL && ops->write_runtime != NULL) {
+		ops->write_runtime(on);
+	}
+}
+
+int
+nami_pmic_bus_lock(void)
+{
+	const struct nami_pmic_ops *ops = os_atomic_load(&nami_pmic_cur, acquire);
+	return (ops != NULL && ops->bus_lock != NULL) ? ops->bus_lock() : 0;
+}
+
+void
+nami_pmic_bus_unlock(int held)
+{
+	const struct nami_pmic_ops *ops = os_atomic_load(&nami_pmic_cur, acquire);
+	if (ops != NULL && ops->bus_unlock != NULL) {
+		ops->bus_unlock(held);
+	}
+}
+
 #endif /* ARM64_BOARD_CONFIG_NAMI */

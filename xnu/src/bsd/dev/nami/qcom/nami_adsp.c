@@ -6766,5 +6766,5 @@ redwood_adsp_startup(void)
 #endif
 	redwood_adsp_init();
 }
-NAMI_STARTUP_ENTRY(120, "adsp", redwood_adsp_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "adsp", redwood_adsp_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

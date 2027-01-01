@@ -12421,3 +12421,172 @@ TEST(gpu53_a1bgr5_rb_swap_and_msaa_array_target) {
         CHECK(e.ok);
     }
 }
+
+// (GPU-55 Stage 3a) Counter sample buffer CP_REG_TO_MEM PM4 encoding, 19.2 MHz tick->ns resolution,
+// FakeGpu timestamp recording, setPointSize: GRAS_SU_POINT_SIZE register encoding, and dynamic vertex strides.
+TEST(gpu55_3a_counter_sample_and_point_size_and_dynamic_stride) {
+    using namespace a6xx;
+
+    // 1. G3.5: resolveTimestampTicks sentinel & 19.2 MHz conversion
+    CHECK_EQ(render::resolveTimestampTicks(0), UINT64_MAX);
+    CHECK_EQ(render::resolveTimestampTicks(UINT64_MAX), UINT64_MAX);
+    CHECK_EQ(render::resolveTimestampTicks(12), 625ull);
+    CHECK_EQ(render::resolveTimestampTicks(19200000ull), 1000000000ull);
+
+    // 2. G3.5: encodeTimestampSample PM4 packet check (with & without barrier)
+    {
+        pm4::Stream sWith, sNo;
+        render::encodeTimestampSample(sWith, 0x10000000ull, true);
+        render::encodeTimestampSample(sNo, 0x10000000ull, false);
+        CHECK_EQ(sWith.size(), 5u);  // CP_WAIT_FOR_IDLE (1) + CP_REG_TO_MEM (4)
+        CHECK_EQ(sNo.size(), 4u);    // CP_REG_TO_MEM (4)
+        CHECK_EQ(sWith.words()[0], pm4::type7(a6xx::CP_WAIT_FOR_IDLE, 0));
+        CHECK_EQ(sWith.words()[1], pm4::type7(a6xx::CP_REG_TO_MEM, 3));
+        CHECK_EQ(sWith.words()[2] & 0x3ffffu, 0x0980u);  // REG_A6XX_RBBM_ALWAYS_ON_COUNTER_LO
+        CHECK((sWith.words()[2] & (1u << 30)) != 0u);  // 64B bit
+        CHECK_EQ(sWith.words()[3], 0x10000000u);
+        CHECK_EQ(sWith.words()[4], 0u);
+    }
+
+    // 3. G3.5: recordTimestampSample end-to-end on FakeGpu
+    {
+        Rig r;
+        std::string why;
+        auto ctrBuf = newBuffer(*r.gpu, 4 * sizeof(uint64_t), &why);
+        CHECK(ctrBuf != nullptr);
+        if (ctrBuf != nullptr) {
+            auto* slots = static_cast<uint64_t*>(ctrBuf->contents());
+            for (int i = 0; i < 4; i++) slots[i] = UINT64_MAX;
+            auto t = target(r);
+            RenderPass p{};
+            p.color0 = t.get();
+            p.load = LoadAction::kClear;
+            auto cb = r.queue->commandBuffer();
+            CHECK(render::recordTimestampSample(*r.queue, *cb, ctrBuf, 0, true, &why));
+            CHECK(cb->draw(flatProgram(), p, wholeDraw(3, 64, 64), Bindings{}, Bindings{}));
+            CHECK(render::recordTimestampSample(*r.queue, *cb, ctrBuf, 2, true, &why));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            const uint64_t ns0 = render::resolveTimestampTicks(slots[0]);
+            const uint64_t ns1 = render::resolveTimestampTicks(slots[1]);
+            const uint64_t ns2 = render::resolveTimestampTicks(slots[2]);
+            const uint64_t ns3 = render::resolveTimestampTicks(slots[3]);
+            CHECK(ns0 != UINT64_MAX && ns0 > 0);
+            CHECK_EQ(ns1, UINT64_MAX);
+            CHECK(ns2 != UINT64_MAX && ns2 >= ns0);
+            CHECK_EQ(ns3, UINT64_MAX);
+        }
+    }
+
+    // 4. G3.11: Draw::pointSize -> GRAS_SU_POINT_SIZE (fixed point 12.4)
+    {
+        Rig r;
+        auto t = target(r);
+        RenderPass p{};
+        p.color0 = t.get();
+        p.load = LoadAction::kClear;
+        Draw dDefault = wholeDraw(3, 64, 64);
+        Encoded eDef(r, handProgram(), p, dDefault);
+        CHECK(eDef.ok);
+        CHECK_EQ(eDef.reg(REG_A6XX_GRAS_SU_POINT_SIZE), 16u);  // 1.0 * 16
+
+        Draw dCustom = wholeDraw(3, 64, 64);
+        dCustom.pointSize = 5.5f;
+        Encoded eCust(r, handProgram(), p, dCustom);
+        CHECK(eCust.ok);
+        CHECK_EQ(eCust.reg(REG_A6XX_GRAS_SU_POINT_SIZE), 88u);  // 5.5 * 16
+    }
+
+    // 5. G3.8: kVertexStrideDynamic refusal when unset, and dynamic VFD_FETCH_STRIDE override when set
+    {
+        Rig r;
+        auto t = target(r);
+        std::string why;
+        auto vb = newBuffer(*r.gpu, 4096, &why);
+        CHECK(vb != nullptr);
+        Program prog{kernels::tri_attr_vs_air, kernels::tri_flat_fs_air, Linkage{}, "dyn_stride"};
+        prog.vertexDescriptor.attributes[0] = VertexAttribute{VertexFormat::kFloat2, 0, 0};
+        prog.vertexDescriptor.attributes[1] = VertexAttribute{VertexFormat::kFloat4, 8, 0};
+        prog.vertexDescriptor.layouts[0] = VertexLayout{kVertexStrideDynamic, VertexStep::kPerVertex, 1};
+        RenderPass p{};
+        p.color0 = t.get();
+        p.load = LoadAction::kClear;
+        Bindings vsb;
+        vsb.buffers.push_back(Binding{vb.get(), 0});
+
+        // Unset dynamic stride must refuse cleanly
+        Draw dUnset = wholeDraw(3, 64, 64);
+        Encoded eBad(r, prog, p, dUnset, render::Options{}, vsb);
+        CHECK(!eBad.ok);
+        CHECK(eBad.error.find("MTLBufferLayoutStrideDynamic") != std::string::npos);
+
+        // Set dynamic stride 32 -> VFD_FETCH_STRIDE == 32
+        Draw dSet = wholeDraw(3, 64, 64);
+        dSet.vertexStrideMask = 1u << 0;
+        dSet.vertexStrides[0] = 32;
+        Encoded eGood(r, prog, p, dSet, render::Options{}, vsb);
+        CHECK(eGood.ok);
+        CHECK_EQ(eGood.reg(REG_A6XX_VFD_FETCH_STRIDE), 32u);
+    }
+
+    // 6. G3.10: render::encodeBlit TILE6_3 <-> TILE6_LINEAR depth/stencil plane blit registers
+    {
+        Rig r;
+        std::string why;
+        TextureDesc dsDesc{};
+        dsDesc.type = TextureType::k2D;
+        dsDesc.format = PixelFormat::kDepth32FloatStencil8;
+        dsDesc.width = 16; dsDesc.height = 8;
+        dsDesc.usage = kTextureUsageRenderTarget;
+        auto ds32 = Texture::make(*r.gpu, dsDesc, &why);
+        TextureDesc linF32{};
+        linF32.type = TextureType::k2D;
+        linF32.format = PixelFormat::kR32Float;
+        linF32.width = 16; linF32.height = 8;
+        linF32.usage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+        auto r32 = Texture::make(*r.gpu, linF32, &why);
+        auto stView = Texture::view(ds32, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why);
+        TextureDesc linU8 = linF32;
+        linU8.format = PixelFormat::kR8Uint;
+        auto r8 = Texture::make(*r.gpu, linU8, &why);
+        TextureDesc ds24Desc = dsDesc;
+        ds24Desc.format = PixelFormat::kDepth24UnormStencil8;
+        auto ds24 = Texture::make(*r.gpu, ds24Desc, &why);
+        TextureDesc linRgba8 = linF32;
+        linRgba8.format = PixelFormat::kRGBA8Uint;
+        auto rgba8 = Texture::make(*r.gpu, linRgba8, &why);
+        auto tbl = newBuffer(*r.gpu, render::kTableBytes, &why);
+        CHECK(ds32 && r32 && stView && r8 && ds24 && rgba8 && tbl);
+        if (ds32 && r32 && stView && r8 && ds24 && rgba8 && tbl) {
+            auto checkBlit = [&](const Texture& src, const Texture& dst, uint32_t wantSrcTile, uint32_t wantDstTile) {
+                pm4::Stream s;
+                std::string bw;
+                const render::BlitRect rect{0, 0, 16, 8, 0};
+                CHECK(render::encodeBlit(s, src, 0, rect, dst, 0, rect, false, tbl->gpuAddress(),
+                                         static_cast<uint8_t*>(tbl->contents()), &bw));
+                uint32_t srcInfo = 0, dstInfo = 0;
+                const auto& w = s.words();
+                for (size_t i = 0; i < w.size();) {
+                    pm4::Header h = pm4::decode(w[i]);
+                    if (h.kind == pm4::Header::kRegisters) {
+                        for (uint32_t k = 0; k < h.count; k++) {
+                            if (h.reg + k == REG_A6XX_SP_PS_2D_SRC_INFO) srcInfo = w[i + 1 + k];
+                            if (h.reg + k == REG_A6XX_RB_2D_DST_INFO) dstInfo = w[i + 1 + k];
+                        }
+                    }
+                    i += 1 + h.count;
+                }
+                CHECK_EQ((srcInfo & A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) >> A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, wantSrcTile);
+                CHECK_EQ((dstInfo & A6XX_RB_2D_DST_INFO_TILE_MODE__MASK) >> A6XX_RB_2D_DST_INFO_TILE_MODE__SHIFT, wantDstTile);
+            };
+            checkBlit(*ds32, *r32, TILE6_3, TILE6_LINEAR);
+            checkBlit(*r32, *ds32, TILE6_LINEAR, TILE6_3);
+            checkBlit(*stView, *r8, TILE6_3, TILE6_LINEAR);
+            checkBlit(*r8, *stView, TILE6_LINEAR, TILE6_3);
+            checkBlit(*ds24, *rgba8, TILE6_3, TILE6_LINEAR);
+            checkBlit(*rgba8, *ds24, TILE6_LINEAR, TILE6_3);
+        }
+    }
+}

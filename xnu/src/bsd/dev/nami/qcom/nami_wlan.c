@@ -6511,5 +6511,5 @@ sweet_wlan_startup(void)
 	sbb_register_wlan_qrtr(sweet_wlan_qrtr_enqueue, sweet_wlan_wake);
 	sweet_wlan_init();
 }
-NAMI_STARTUP_ENTRY(180, "wlan", sweet_wlan_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_COMMS, "wlan", sweet_wlan_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

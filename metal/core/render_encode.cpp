@@ -50,7 +50,13 @@ a6xx_format colorFmt(const FormatInfo& f) { return f.rbFmt != FMT6_NONE ? f.rbFm
 a3xx_color_swap colorSwap(const FormatInfo& f) { return f.hasRbSwap ? f.rbSwap : f.swap; }
 
 
-const char* stageName(const Stage& s) { return s.k.name != nullptr ? s.k.name : s.kind == kStageVertex ? "the vertex stage" : "the fragment stage"; }
+const char* stageName(const Stage& s) {
+    if (s.k.name != nullptr) return s.k.name;
+    if (s.kind == kStageVertex) return "the vertex stage";
+    if (s.kind == kStageTessCtrl) return "the tessellation control stage";
+    if (s.kind == kStageTessEval) return "the tessellation evaluation stage";
+    return "the fragment stage";
+}
 
 void reg(pm4::Stream& st, uint32_t r, uint32_t v) { st.registers(r, &v, 1); }
 
@@ -101,8 +107,15 @@ void waitForWordAtLeast(pm4::Stream& st, uint64_t address, uint32_t value) {
 // CP_LOAD_STATE6_GEOM for the vertex stage's loads, _FRAG for the fragment stage's (tu6_stage2opcode, tu_shader.cc:1349;
 // fd6_stage2opcode, fd6_emit.h:331-334): the program from GPU memory (ST6_SHADER, 128-byte units) or constants in
 // the packet (ST6_CONSTANTS, vec4 units, the two address words zero as Mesa writes them)
-uint32_t loadOpcode(const Stage& s) { return s.kind == kStageVertex ? uint32_t(CP_LOAD_STATE6_GEOM) : uint32_t(CP_LOAD_STATE6_FRAG); }
-a6xx_state_block shaderBlock(const Stage& s) { return s.kind == kStageVertex ? SB6_VS_SHADER : SB6_FS_SHADER; }
+uint32_t loadOpcode(const Stage& s) { return s.kind == kStageFragment ? uint32_t(CP_LOAD_STATE6_FRAG) : uint32_t(CP_LOAD_STATE6_GEOM); }
+a6xx_state_block shaderBlock(const Stage& s) {
+    switch (s.kind) {
+    case kStageVertex: return SB6_VS_SHADER;
+    case kStageTessCtrl: return SB6_HS_SHADER;
+    case kStageTessEval: return SB6_DS_SHADER;
+    default: return SB6_FS_SHADER;
+    }
+}
 
 void loadIndirect(pm4::Stream& st, const Stage& s, a6xx_state_type type, uint32_t dstOff, uint32_t units, uint64_t from) {
     uint32_t w[3] = {loadState6_0(dstOff, type, SS6_INDIRECT, shaderBlock(s), units), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(from)),
@@ -290,11 +303,24 @@ void noticeOnce(const void* key, uint32_t stage, uint32_t block, Fn&& makeText, 
     if (gNotice != nullptr) gNotice(text.c_str()); else std::fprintf(stderr, "hakios-metal: %s\n", text.c_str());
 }
 
+// (GPU-55 G3.8 / G3.10) Synthetic per-draw VS UBO blocks: runtime constants (amplification_id/count) & vertex-pull metadata.
+constexpr uint32_t kTableRtConstsAt = 576;    // 128 bytes (32 dwords; words 24..27 = amplification id/count/vpOff/rtOff)
+constexpr uint32_t kTableVpullMetaAt = 704;   // 320 bytes (up to 20 pulled vertex buffers x 4 dwords)
+static_assert(kTableRtConstsAt >= kTableHoleAt + 64 && kTableVpullMetaAt + 320 <= kTableVsAt, "runtime & vpull tables fit");
+
+struct SyntheticUbos {
+    const uint32_t* rtWords = nullptr;
+    uint32_t rtWordCount = 0;
+    uint32_t vpullUbo = 0;
+    const uint32_t* vpullWords = nullptr;
+    uint32_t vpullWordCount = 0;
+};
+
 // The stage's pushed ranges against its own [[buffer(n)]] table, by compute's rules (compute.cpp: the range is ir3's,
 // in whole vec4 and padded -- a 16-byte float4 is pushed as 64 bytes -- so the read must stay inside the bound object's
 // pages, not inside the length bound; it must land inside the stage's constlen). False with *why naming the stage.
 bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* out, std::string* why, const uint32_t* readEnd = nullptr,
-                  const void* key = nullptr, ProgramMemo* memo = nullptr) {
+                  const void* key = nullptr, ProgramMemo* memo = nullptr, const SyntheticUbos* syn = nullptr) {
     const Kernel& k = s.k;
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     for (uint32_t i = 0; i < k.numUboRanges; i++) {
@@ -321,6 +347,50 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
             for (uint32_t d = 0; d < r.sizeDwords; d++) {
                 const uint64_t at = uint64_t(r.startDword + d) * 4;
                 if (at + 4 <= k.constantDataSize) dst[d] = k.words[k.constantDataOffset / 4 + r.startDword + d];
+            }
+            continue;
+        }
+        if (syn != nullptr && syn->rtWords != nullptr && k.threadgroupBasesUbo != 0 && r.block == k.threadgroupBasesUbo - 1) {
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, name() + ": its runtime constants range runs past its constlen");
+            }
+            out->emplace_back();
+            PushedRange& p = out->back();
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            uint32_t* dst = nullptr;
+            if (r.sizeDwords <= 16) {
+                p.inlineCount = r.sizeDwords;
+                std::memset(p.inlineWords, 0, size_t(r.sizeDwords) * 4);
+                dst = p.inlineWords;
+            } else {
+                p.words.assign(r.sizeDwords, 0u);
+                dst = p.words.data();
+            }
+            for (uint32_t d = 0; d < r.sizeDwords; d++) {
+                if (r.startDword + d < syn->rtWordCount) dst[d] = syn->rtWords[r.startDword + d];
+            }
+            continue;
+        }
+        if (syn != nullptr && syn->vpullWords != nullptr && syn->vpullUbo != 0 && r.block == syn->vpullUbo - 1) {
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, name() + ": its vertex-pull metadata range runs past its constlen");
+            }
+            out->emplace_back();
+            PushedRange& p = out->back();
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            uint32_t* dst = nullptr;
+            if (r.sizeDwords <= 16) {
+                p.inlineCount = r.sizeDwords;
+                std::memset(p.inlineWords, 0, size_t(r.sizeDwords) * 4);
+                dst = p.inlineWords;
+            } else {
+                p.words.assign(r.sizeDwords, 0u);
+                dst = p.words.data();
+            }
+            for (uint32_t d = 0; d < r.sizeDwords; d++) {
+                if (r.startDword + d < syn->vpullWordCount) dst[d] = syn->vpullWords[r.startDword + d];
             }
             continue;
         }
@@ -516,14 +586,21 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         const VertexLayout& l = vd.layouts[a.bufferIndex];
         const bool constant = l.step == VertexStep::kConstant;
         const bool perInstance = l.step == VertexStep::kPerInstance;
-        if (l.step != VertexStep::kPerVertex && !perInstance && !constant) {
+        const bool perVert = l.step == VertexStep::kPerVertex || l.step == VertexStep::kPerPatchControlPoint;
+        if (!perVert && !perInstance && !constant) {
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps in an unknown way: constant, per-vertex and per-instance fetch are served");
         }
         if (perInstance && l.stepRate == 0) {
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
         }
-        if ((!constant && l.stride == 0) || l.stride > 0xfff) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
+        // (GPU-55 G3.8) Resolve dynamic attribute stride (setVertexBuffer:offset:attributeStride:atIndex: / MTLBufferLayoutStrideDynamic)
+        const bool hasDynStride = ((draw.vertexStrideMask >> a.bufferIndex) & 1u) != 0 && draw.vertexStrides[a.bufferIndex] != kVertexStrideDynamic;
+        const uint32_t effStride = hasDynStride ? draw.vertexStrides[a.bufferIndex] : l.stride;
+        if (!constant && effStride == kVertexStrideDynamic) {
+            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " uses MTLBufferLayoutStrideDynamic and no attributeStride was set");
+        }
+        if ((!constant && effStride == 0) || effStride > 0xfff) {
+            return refuse(why, name + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(effStride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
         }
         if (a.bufferIndex >= b.buffers.size() || b.buffers[a.bufferIndex].buffer == nullptr) {
             return refuse(why, name + ": no buffer bound at index " + n(a.bufferIndex) + " (the vertex buffer of [[attribute(" + n(loc) + ")]])");
@@ -533,7 +610,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + ": offset " + n(x.offset) + " lies past its end");
         }
         const uint64_t bytes = x.buffer->length() - x.offset;
-        const uint32_t hwStride = constant ? 0 : l.stride;
+        const uint32_t hwStride = constant ? 0 : effStride;
         // the last element the draw fetches: for a constant attribute element 0 (VFD_FETCH_STRIDE 0); for a per-instance
         // attribute baseInstance + (instanceCount - 1) / stepRate (VFD_INSTANCE_START_OFFSET is added after the divisor,
         // as Vulkan's firstInstance is); for a per-vertex one the last vertex, which an indexed draw names only in its
@@ -944,9 +1021,12 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
 // below it may be one no ldc reads (QuartzCore's path_blit_vert_lph reads 1 and 2 and leaves 0 unbound), and an
 // unbound one there gets a descriptor of size 0, which the ldc's bound check turns into zeros, rather than whatever
 // the block held.
-bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::vector<uint32_t>* out, std::string* why) {
+bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::vector<uint32_t>* out, std::string* why,
+                    const SyntheticUbos* syn = nullptr, int32_t* rtPatchSlot = nullptr, int32_t* vpullPatchSlot = nullptr) {
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     out->clear();
+    if (rtPatchSlot != nullptr) *rtPatchSlot = -1;
+    if (vpullPatchSlot != nullptr) *vpullPatchSlot = -1;
     for (uint32_t u = 0; u < s.k.numUbos; u++) {
         if (s.k.constantDataUbo != 0 && u == s.k.constantDataUbo - 1) {
             // the constant data, where the program's words were uploaded (they carry it at constantDataOffset)
@@ -954,6 +1034,18 @@ bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::ve
             uboDescriptor(program + s.k.constantDataOffset, (s.k.constantDataSize + 15) / 16, d);
             out->push_back(d[0]);
             out->push_back(d[1]);
+            continue;
+        }
+        if (syn != nullptr && syn->rtWords != nullptr && s.k.threadgroupBasesUbo != 0 && u == s.k.threadgroupBasesUbo - 1) {
+            if (rtPatchSlot != nullptr) *rtPatchSlot = int32_t(u);
+            out->push_back(0);
+            out->push_back(0);
+            continue;
+        }
+        if (syn != nullptr && syn->vpullWords != nullptr && syn->vpullUbo != 0 && u == syn->vpullUbo - 1) {
+            if (vpullPatchSlot != nullptr) *vpullPatchSlot = int32_t(u);
+            out->push_back(0);
+            out->push_back(0);
             continue;
         }
         const uint32_t bufIdx = (s.k.uboMapped && u < kMaxHwUbos) ? s.k.uboMap[u] : u;
@@ -1822,8 +1914,40 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         fsDrawn = &*fsCopy;
     }
     const Stage& fs = *fsDrawn;
-    // --- the two stages ---
-    if (vs.kind != kStageVertex) {
+    const bool isTess = program.tess.enabled;
+    // --- the two stages (or four stages VS+HS+DS+FS for hardware tessellation) ---
+    if (isTess) {
+        if (vs.kind != kStageTessEval) {
+            return refuse(why, std::string(stageName(vs)) + " is not a tessellation evaluation stage");
+        }
+        if (!program.tess.hasSynthesized) {
+            return refuse(why, std::string(stageName(vs)) + " has no synthesized VS/HS tessellation stages (call compileTessPipelineStages / set_tessellation)");
+        }
+        if (!draw.tess.enabled) {
+            return refuse(why, std::string(stageName(vs)) + " requires a patch draw (drawPatches / drawIndexedPatches)");
+        }
+        if (draw.tess.factorBuffer == nullptr) {
+            return refuse(why, std::string(stageName(vs)) + ": no tessellationFactorBuffer bound");
+        }
+        if (draw.tess.factorOffset % 4 != 0 || draw.tess.factorOffset > draw.tess.factorBuffer->length()) {
+            return refuse(why, std::string(stageName(vs)) + ": tessellationFactorBuffer offset " + n(draw.tess.factorOffset) + " is not a multiple of 4 inside the buffer");
+        }
+        if (draw.tess.patchIndexBuffer != nullptr &&
+            (draw.tess.patchIndexOffset % 4 != 0 || draw.tess.patchIndexOffset > draw.tess.patchIndexBuffer->length())) {
+            return refuse(why, std::string(stageName(vs)) + ": patchIndexBuffer offset " + n(draw.tess.patchIndexOffset) + " is not a multiple of 4 inside the buffer");
+        }
+        if (draw.tess.tessBoAddr == 0 || draw.tess.vsProgramAddr == 0 || draw.tess.hsProgramAddr == 0) {
+            return refuse(why, std::string(stageName(vs)) + ": missing GPU address for tessBo, synthetic VS, or synthetic HS");
+        }
+        if (cache != nullptr) {
+            cache->valid = false;
+            cache = nullptr;
+        }
+        if (groups != nullptr) {
+            groups->known = 0;
+            groups = nullptr;
+        }
+    } else if (vs.kind != kStageVertex) {
         return refuse(why, std::string(stageName(vs)) + " is not a vertex stage");
     }
     if (fs.kind != kStageFragment) {
@@ -1835,29 +1959,162 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!checkStage(vs, why, pass.rotation) || !checkStage(fs, why, pass.rotation)) {
         return false;
     }
+    uint32_t tessHwCp = 1;
+    if (isTess) {
+        const uint32_t reqCp = draw.tess.patchControlPoints != 0 ? draw.tess.patchControlPoints : uint32_t(program.tess.controlPoints);
+        if (draw.tess.patchControlPoints != 0 && draw.tess.patchControlPoints < program.tess.controlPoints) {
+            return refuse(why, std::string(stageName(vs)) + " declares " + n(program.tess.controlPoints) +
+                                   " patch control points but draw passed " + n(draw.tess.patchControlPoints));
+        }
+        tessHwCp = std::max<uint32_t>(reqCp, 1u);
+        if (tessHwCp > 32) {
+            return refuse(why, std::string(stageName(vs)) + ": patch control point count " + n(tessHwCp) + " exceeds 32");
+        }
+        if (!checkStage(program.tess.vs, why, 0) || !checkStage(program.tess.hs, why, 0)) {
+            return false;
+        }
+    }
+    // (GPU-55 G3.8 / G3.10) Prepare synthetic VS UBOs for multiview amplification runtime constants and >4095 vertex pulling.
+    uint32_t rtConstWords[32] = {};
+    rtConstWords[24] = draw.amplificationId;
+    rtConstWords[25] = draw.amplificationCount != 0 ? draw.amplificationCount : 1u;
+    rtConstWords[26] = draw.ampViewportOffset;
+    rtConstWords[27] = draw.ampLayerOffset;
+
+    uint32_t vpullMetaWords[4 * 20] = {};
+    Bindings vsPullBindings;
+    const Bindings* vsEffBindings = &vsBindings;
+    SyntheticUbos vsSyn{};
+    if (vs.k.threadgroupBasesUbo != 0) {
+        vsSyn.rtWords = rtConstWords;
+        vsSyn.rtWordCount = 32;
+    }
+    if (program.vertexPull.pullMask != 0 && program.vertexPull.numPulledBuffers != 0) {
+        const auto& vp = program.vertexPull;
+        if (vp.numPulledBuffers > 20) {
+            return refuse(why, std::string(stageName(vs)) + ": more than 20 pulled vertex buffers");
+        }
+        vsPullBindings = vsBindings;
+        for (uint32_t k = 0; k < vp.numPulledBuffers; k++) {
+            const uint32_t bIdx = vp.bufIndex[k];
+            const uint32_t sSlot = vp.ssboSlot[k];
+            const VertexLayout& l = program.vertexDescriptor.layouts[bIdx];
+            const bool constant = l.step == VertexStep::kConstant;
+            const bool hasDyn = ((draw.vertexStrideMask >> bIdx) & 1u) != 0 && draw.vertexStrides[bIdx] != kVertexStrideDynamic;
+            const uint32_t effStride = hasDyn ? draw.vertexStrides[bIdx] : l.stride;
+            if (!constant && effStride == kVertexStrideDynamic) {
+                return refuse(why, std::string(stageName(vs)) + ": pulled vertex buffer " + n(bIdx) + " uses MTLBufferLayoutStrideDynamic and no attributeStride was set");
+            }
+            if (!constant && effStride == 0) {
+                return refuse(why, std::string(stageName(vs)) + ": pulled vertex buffer " + n(bIdx) + " has stride 0");
+            }
+            if (bIdx >= vsBindings.buffers.size() || vsBindings.buffers[bIdx].buffer == nullptr) {
+                return refuse(why, std::string(stageName(vs)) + ": no buffer bound at index " + n(bIdx) + " (pulled vertex buffer)");
+            }
+            const Binding& xb = vsBindings.buffers[bIdx];
+            if (xb.offset > xb.buffer->length()) {
+                return refuse(why, std::string(stageName(vs)) + ": pulled vertex buffer " + n(bIdx) + " offset past end");
+            }
+            vpullMetaWords[4 * k + 0] = constant ? 0u : effStride;
+            vpullMetaWords[4 * k + 1] = draw.baseInstance;
+            vpullMetaWords[4 * k + 2] = l.stepRate != 0 ? l.stepRate : 1u;
+            vpullMetaWords[4 * k + 3] = 0u;
+            if (vsPullBindings.buffers.size() <= sSlot) vsPullBindings.buffers.resize(sSlot + 1);
+            vsPullBindings.buffers[sSlot] = xb;
+        }
+        vsEffBindings = &vsPullBindings;
+        vsSyn.vpullUbo = vp.metaUbo;
+        vsSyn.vpullWords = vpullMetaWords;
+        vsSyn.vpullWordCount = 4 * vp.numPulledBuffers;
+    }
+
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
     // (ws-hm-int13) the four per-draw vectors below reused, this thread's (were four new ones a draw)
     static thread_local std::vector<PushedRange> tlsVsRanges, tlsFsRanges;
     std::vector<PushedRange>& vsRanges = tlsVsRanges;
     std::vector<PushedRange>& fsRanges = tlsFsRanges;
     vsRanges.clear(), fsRanges.clear();
-    if (!pushedRanges(vs, vsBindings, &vsRanges, why, program.cbReadEnd[0], &program, memo) || !pushedRanges(fs, fsBindings, &fsRanges, why, program.cbReadEnd[1], &program, memo)) {
+    if (!pushedRanges(vs, vsBindings, &vsRanges, why, program.cbReadEnd[0], &program, memo, &vsSyn) || !pushedRanges(fs, fsBindings, &fsRanges, why, program.cbReadEnd[1], &program, memo)) {
         return false;
     }
     {
         uint32_t copyAt = kConstCopyAt;
         if (!placeCopies(&vsRanges, &copyAt, vs, why) || !placeCopies(&fsRanges, &copyAt, fs, why)) return false;
     }
-    if (vs.k.constlen + fs.k.constlen > kMaxConstPipeline) {
+    const uint32_t totalConstlen = vs.k.constlen + fs.k.constlen + (isTess ? program.tess.vs.k.constlen + program.tess.hs.k.constlen : 0u);
+    if (totalConstlen > kMaxConstPipeline) {
         // ir3_compiler.c:185-188 max_const_pipeline = 512 vec4 for gen 6; ir3_trim_constlen (tu_pipeline.cc:2207) trims
         // a pipeline over it, here the sum is refused instead
-        return refuse(why, "the two stages need " + n(vs.k.constlen + fs.k.constlen) + " vec4 of constants together (" + n(vs.k.constlen) + " + " +
-                               n(fs.k.constlen) + "): the pipeline has " + n(kMaxConstPipeline) + " (ir3_compiler.c max_const_pipeline)");
+        if (!isTess) {
+            return refuse(why, "the two stages need " + n(totalConstlen) + " vec4 of constants together (" + n(vs.k.constlen) + " + " +
+                                   n(fs.k.constlen) + "): the pipeline has " + n(kMaxConstPipeline) + " (ir3_compiler.c max_const_pipeline)");
+        }
+        return refuse(why, "the stages need " + n(totalConstlen) + " vec4 of constants together: the pipeline has " + n(kMaxConstPipeline) +
+                               " (ir3_compiler.c max_const_pipeline)");
     }
     // the VS's [[stage_in]] attributes through the pipeline's vertex descriptor and the VS's own [[buffer(n)]] table
     VertexFetch fetch;
-    if (!vertexFetch(vs, program.vertexDescriptor, draw, vsBindings, &fetch, why)) {
+    if (isTess) {
+        Draw tessFetchDraw = draw;
+        tessFetchDraw.vertexStart = draw.tess.patchStart * tessHwCp;
+        tessFetchDraw.vertexCount = draw.tess.patchCount * tessHwCp;
+        if (!vertexFetch(program.tess.vs, program.vertexDescriptor, tessFetchDraw, vsBindings, &fetch, why)) {
+            return false;
+        }
+    } else if (!vertexFetch(vs, program.vertexDescriptor, draw, vsBindings, &fetch, why)) {
         return false;
+    }
+    // (GPU-55 G3.7) Build 256-byte synthetic HS UBO 0 parameters (factors, scale, patchStart, patchIndexBuffer, per-patch attributes)
+    uint32_t hsUboWords[64] = {};
+    std::vector<PushedRange> hsRanges;
+    if (isTess) {
+        const uint64_t fAddr = draw.tess.factorBuffer->gpuAddress() + draw.tess.factorOffset;
+        hsUboWords[0] = uint32_t(fAddr);
+        hsUboWords[1] = uint32_t(fAddr >> 32);
+        hsUboWords[2] = draw.tess.factorInstanceStride;
+        hsUboWords[3] = fui(program.tess.config.factorScaleEnabled ? draw.tess.factorScale : 1.0f);
+        hsUboWords[4] = draw.tess.patchStart;
+        hsUboWords[5] = draw.baseInstance;
+        hsUboWords[6] = fui(float(program.tess.config.maxTessellationFactor));
+        hsUboWords[7] = (draw.tess.patchIndexBuffer != nullptr ? 1u : 0u);
+        const uint64_t piAddr = draw.tess.patchIndexBuffer != nullptr ? draw.tess.patchIndexBuffer->gpuAddress() + draw.tess.patchIndexOffset : 0;
+        hsUboWords[8] = uint32_t(piAddr);
+        hsUboWords[9] = uint32_t(piAddr >> 32);
+        for (uint32_t k = 0; k < program.tess.numPatchAttrs && k < kTessMaxPatchAttrs; k++) {
+            const uint32_t loc = program.tess.patchAttrLoc[k];
+            const VertexAttribute& a = program.vertexDescriptor.attributes[loc];
+            uint64_t addr = 0;
+            uint32_t stride = 0;
+            uint32_t stepRate = 1;
+            if (a.bufferIndex < kMaxVertexBuffers) {
+                const VertexLayout& l = program.vertexDescriptor.layouts[a.bufferIndex];
+                const bool hasDyn = ((draw.vertexStrideMask >> a.bufferIndex) & 1u) != 0 && draw.vertexStrides[a.bufferIndex] != kVertexStrideDynamic;
+                stride = (l.step == VertexStep::kConstant) ? 0u : (hasDyn ? draw.vertexStrides[a.bufferIndex] : l.stride);
+                stepRate = (l.step == VertexStep::kConstant) ? 0u : std::max<uint32_t>(l.stepRate, 1u);
+                if (a.bufferIndex < vsBindings.buffers.size() && vsBindings.buffers[a.bufferIndex].buffer != nullptr) {
+                    const Binding& xb = vsBindings.buffers[a.bufferIndex];
+                    if (xb.offset <= xb.buffer->length()) {
+                        addr = xb.buffer->gpuAddress() + xb.offset + a.offset;
+                    }
+                }
+            }
+            hsUboWords[12 + 4 * k + 0] = uint32_t(addr);
+            hsUboWords[12 + 4 * k + 1] = uint32_t(addr >> 32);
+            hsUboWords[12 + 4 * k + 2] = stride;
+            hsUboWords[12 + 4 * k + 3] = stepRate;
+        }
+        const Stage& synHs = program.tess.hs;
+        for (uint32_t r = 0; r < synHs.k.numUboRanges; r++) {
+            const KernelUboRange& ur = synHs.k.uboRanges[r];
+            if (ur.block != 0 || ur.startDword >= 64 || ur.sizeDwords == 0) continue;
+            PushedRange pr{};
+            pr.offsetVec4 = ur.offsetVec4;
+            pr.units = (ur.sizeDwords + 3) / 4;
+            pr.words.assign(size_t(pr.units) * 4, 0u);
+            const uint32_t avail = std::min<uint32_t>(ur.sizeDwords, 64u - ur.startDword);
+            memcpy(pr.words.data(), &hsUboWords[ur.startDword], size_t(avail) * 4);
+            hsRanges.push_back(std::move(pr));
+        }
     }
 
     if (vs.cullMask != 0) {
@@ -1965,11 +2222,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     std::vector<uint32_t>& vsUbos = tlsVsUbos;
     std::vector<uint32_t>& fsUbos = tlsFsUbos;
     vsUbos.clear(), fsUbos.clear();
-    if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
+    int32_t rtUboPatchSlot = -1, vpullUboPatchSlot = -1;
+    if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why, &vsSyn, &rtUboPatchSlot, &vpullUboPatchSlot) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
         return false;
     }
     GfxIbos ibos;
-    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, &ibos, why)) {
+    if (!gfxIbos(vs, *vsEffBindings, fs, fsBindings, program.fsIboBase, &ibos, why)) {
         return false;
     }
     for (int i = 0; i < 4; i++) {
@@ -2021,6 +2279,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return refuse(why, "primitive " + n(uint32_t(draw.primitive)) + ": MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4)");
     }
     const bool indirect = draw.indirect != nullptr;
+    const uint32_t drawVertCount = isTess ? draw.tess.patchCount * tessHwCp : draw.vertexCount;
     if (indirect) {
         const uint64_t words = draw.indexBuffer != nullptr ? 5 : 4;
         if (draw.indirectOffset % 4 != 0 || draw.indirectOffset > draw.indirect->length() ||
@@ -2033,8 +2292,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (vs.k.driverParamsOffsetVec4 == 0) {
             return refuse(why, std::string(stageName(vs)) + " reads its base vertex and instance from c0, which an indirect draw cannot write (DST_OFF 0 is none)");
         }
-    } else if (draw.vertexCount == 0) {
-        return refuse(why, "a draw of 0 vertices");
+    } else if (drawVertCount == 0) {
+        return refuse(why, isTess ? "a patch draw of 0 patches" : "a draw of 0 vertices");
     } else if (draw.instanceCount == 0) {
         return refuse(why, "a draw of 0 instances");
     }
@@ -2062,8 +2321,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             return refuse(why, "an index buffer offset of " + n(draw.indexOffset) + ": a multiple of the index size (" + n(indexSize) + ") inside the buffer");
         }
         maxIndices = (draw.indexBuffer->length() - draw.indexOffset) / indexSize;
-        if (!indirect && draw.vertexCount > maxIndices) {
-            return refuse(why, "a draw of " + n(draw.vertexCount) + " indices from an index buffer holding " + n(maxIndices) + " past its offset");
+        const uint64_t firstIdx = isTess ? uint64_t(draw.tess.patchStart) * tessHwCp : 0ull;
+        if (!indirect && firstIdx + drawVertCount > maxIndices) {
+            return refuse(why, "a draw of " + n(drawVertCount) + " indices from an index buffer holding " + n(maxIndices) + " past its offset");
         }
         if (maxIndices > 0xffffffffull) maxIndices = 0xffffffffull;
     }
@@ -2183,6 +2443,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (fs.fbRead) need(kTableFbReadFlushAt, kTableFbReadFlushAt + 4);
         if (draw.visibilityMode != 0) need(0, 256);
         if (ibos.holeMask != 0) need(kTableHoleAt, kTableHoleAt + 64);
+        if (rtUboPatchSlot >= 0) need(kTableRtConstsAt, kTableRtConstsAt + 128);
+        if (vpullUboPatchSlot >= 0) need(kTableVpullMetaAt, kTableVpullMetaAt + vsSyn.vpullWordCount * 4);
+        if (isTess) need(kTableHsUboAt, kTableHsUboAt + 256);
         need(kGfxIboAt, kGfxIboAt + 64 * ibos.count);
         const bool fsLoads = o.fsTextures && fsTex.numTex != 0 && !skipFsTex;
         const bool vsLoads = o.vsTextures && vsTex.numTex != 0;
@@ -2219,11 +2482,43 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if (fsLoads) memcpy(tableCpu + kFsTexSampAt, fsTex.sampWords, 16ull * fsTex.numSamp);
             if (vsLoads) memcpy(tableCpu + kVsTexConstAt, vsTex.texWords, 64ull * vsTex.numTex);
             if (vsLoads) memcpy(tableCpu + kVsTexSampAt, vsTex.sampWords, 16ull * vsTex.numSamp);
+            if (rtUboPatchSlot >= 0) {
+                memcpy(tableCpu + kTableRtConstsAt, rtConstWords, sizeof(rtConstWords));
+                uint32_t d[2];
+                uboDescriptor(table + kTableRtConstsAt, sizeof(rtConstWords) / 16, d);
+                vsUbos[2 * rtUboPatchSlot] = d[0];
+                vsUbos[2 * rtUboPatchSlot + 1] = d[1];
+            }
+            if (vpullUboPatchSlot >= 0) {
+                memcpy(tableCpu + kTableVpullMetaAt, vpullMetaWords, size_t(vsSyn.vpullWordCount) * 4);
+                uint32_t d[2];
+                uboDescriptor(table + kTableVpullMetaAt, (vsSyn.vpullWordCount + 3) / 4, d);
+                vsUbos[2 * vpullUboPatchSlot] = d[0];
+                vsUbos[2 * vpullUboPatchSlot + 1] = d[1];
+            }
+            if (isTess) {
+                memcpy(tableCpu + kTableHsUboAt, hsUboWords, sizeof(hsUboWords));
+            }
         }
     } else {
         memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
         if (draw.visibilityMode != 0) memset(tableCpu + kTableVisibilityAt, 0, 32);
         if (ibos.holeMask != 0) memset(tableCpu + kTableHoleAt, 0, 64);
+        if (isTess) memcpy(tableCpu + kTableHsUboAt, hsUboWords, sizeof(hsUboWords));
+        if (rtUboPatchSlot >= 0) {
+            memcpy(tableCpu + kTableRtConstsAt, rtConstWords, sizeof(rtConstWords));
+            uint32_t d[2];
+            uboDescriptor(table + kTableRtConstsAt, sizeof(rtConstWords) / 16, d);
+            vsUbos[2 * rtUboPatchSlot] = d[0];
+            vsUbos[2 * rtUboPatchSlot + 1] = d[1];
+        }
+        if (vpullUboPatchSlot >= 0) {
+            memcpy(tableCpu + kTableVpullMetaAt, vpullMetaWords, size_t(vsSyn.vpullWordCount) * 4);
+            uint32_t d[2];
+            uboDescriptor(table + kTableVpullMetaAt, (vsSyn.vpullWordCount + 3) / 4, d);
+            vsUbos[2 * vpullUboPatchSlot] = d[0];
+            vsUbos[2 * vpullUboPatchSlot + 1] = d[1];
+        }
         memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
         for (uint32_t slot = 0; slot < ibos.count; slot++) {
             if ((ibos.holeMask >> slot) & 1ull) {
@@ -2354,8 +2649,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const Texture& d = *pass.depth;
         // (a depth array's layer: that many tiled planes on, sliceBytes apart)
         const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
-        // (redfin hm-int4) Depth16Unorm: DEPTH6_16 (2 bytes a pixel); the rest DEPTH6_32
-        const a6xx_depth_format depthFmt = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
+        // (redfin hm-int4 / GPU-55 G3.10) Depth16Unorm: DEPTH6_16; Depth24UnormStencil8: DEPTH6_24_8; rest: DEPTH6_32
+        const a6xx_depth_format depthFmt = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16
+                                         : d.format() == PixelFormat::kDepth24UnormStencil8 ? DEPTH6_24_8
+                                         : DEPTH6_32;
         regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
              {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFmt), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
               A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(pass.layers() > 1 ? d.sliceBytes() : d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32),
@@ -2523,6 +2820,21 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
         else if (ibos.count != 0) reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        if (isTess) {
+            const Stage& synVs = program.tess.vs;
+            const Stage& synHs = program.tess.hs;
+            reg(stream, REG_A6XX_SP_VS_CONFIG, spXsConfig(synVs.k.numSamp, synVs.k.numSamp, synVs.k.numIbos));
+            reg(stream, REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(synVs.k.constlen));
+            reg(stream, REG_A6XX_SP_HS_CONFIG, spXsConfig(synHs.k.numSamp, synHs.k.numSamp, synHs.k.numIbos));
+            reg(stream, REG_A6XX_HLSQ_HS_CNTL, hlsqHsCntl(synHs.k.constlen));
+            reg(stream, REG_A6XX_SP_DS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numIbos, vs.k.bindlessTex != 0, vs.k.bindlessSamp != 0));
+            reg(stream, REG_A6XX_HLSQ_DS_CNTL, hlsqDsCntl(vs.k.constlen));
+            reg(stream, REG_A6XX_SP_GS_CONFIG, 0);
+            reg(stream, REG_A6XX_HLSQ_GS_CNTL, 0);
+            reg(stream, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numIbos, fs.k.bindlessTex != 0, fs.k.bindlessSamp != 0));
+            reg(stream, REG_A6XX_HLSQ_FS_CNTL, hlsqFsCntl(fs.k.constlen));
+            reg(stream, REG_A6XX_SP_IBO_COUNT, ibos.count);
+        } else {
         const uint32_t pc[5] = {spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numIbos, vs.k.bindlessTex != 0, vs.k.bindlessSamp != 0),
                                 hlsqVsCntl(vs.k.constlen),
                                 spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numIbos, fs.k.bindlessTex != 0, fs.k.bindlessSamp != 0),
@@ -2542,6 +2854,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // itself: CP_LOAD_STATE6 (the plain opcode) of ST6_SHADER into SB6_IBO, as both witnesses load it (tu_pipeline.cc:
         // 183, fd6_image.cc:308-335 -- bindless there, from the table here, the SP_CS_IBO way), then SP_IBO at it
         reg(stream, REG_A6XX_SP_IBO_COUNT, ibos.count);
+        }
         }
         if (ibos.count != 0) {
             uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_IBO, ibos.count), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kGfxIboAt)),
@@ -2622,8 +2935,88 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
     };
     if (o.programVs) {
+        if (isTess) {
+            const Program::TessInfo& ti = program.tess;
+            const Stage& synVs = ti.vs;
+            const Stage& synHs = ti.hs;
+            const std::vector<PushedRange> emptyRanges;
+            const std::vector<uint32_t> emptyUbos;
+            std::vector<uint32_t> hsUbos;
+            if (synHs.k.numUbos != 0) {
+                uint32_t d[2];
+                uboDescriptor(table + kTableHsUboAt, 16, d);
+                hsUbos.push_back(d[0]);
+                hsUbos.push_back(d[1]);
+            }
+            programOf(synVs, vsBindings, emptyRanges, emptyUbos, draw.tess.vsProgramAddr,
+                      spVsCtrlReg0(uint32_t(synVs.k.maxReg + 1), uint32_t(synVs.k.maxHalfReg + 1), synVs.k.branchstackHw, synVs.k.mergedRegs, synVs.k.earlyPreamble && chip().hasEarlyPreamble),
+                      REG_A6XX_SP_VS_CTRL_REG0, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET);
+            programOf(synHs, vsBindings, hsRanges, hsUbos, draw.tess.hsProgramAddr,
+                      spHsCtrlReg0(uint32_t(synHs.k.maxReg + 1), uint32_t(synHs.k.maxHalfReg + 1), synHs.k.branchstackHw, synHs.k.earlyPreamble && chip().hasEarlyPreamble),
+                      REG_A6XX_SP_HS_CTRL_REG0, REG_A6XX_SP_HS_INSTRLEN, REG_A6XX_SP_HS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_HS_PVT_MEM_HW_STACK_OFFSET);
+            programOf(vs, vsBindings, vsRanges, vsUbos, vsProgram,
+                      spDsCtrlReg0(uint32_t(vs.k.maxReg + 1), uint32_t(vs.k.maxHalfReg + 1), vs.k.branchstackHw, vs.k.earlyPreamble && chip().hasEarlyPreamble),
+                      REG_A6XX_SP_DS_CTRL_REG0, REG_A6XX_SP_DS_INSTRLEN, REG_A6XX_SP_DS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_DS_PVT_MEM_HW_STACK_OFFSET);
+            // (GPU-55 G3.7) A620 hardware tessellation buffers, primitive params, link maps, wave sizing, PC_TESS_CNTL, CP_SET_SUBDRAW_SIZE
+            const uint64_t tessFactorIova = draw.tess.tessBoAddr;
+            const uint64_t tessParamIova = draw.tess.tessBoAddr + kTessFactorBoSize;
+            reg64(stream, REG_A6XX_PC_TESSFACTOR_ADDR, tessFactorIova);
+            stream.waitForIdle();
+            if (ti.vsPrimParamOff >= 0 && uint32_t(ti.vsPrimParamOff) < synVs.k.constlen) {
+                const uint32_t vsParams[4] = {ti.vsOutputSize * tessHwCp * 4u, ti.vsOutputSize * 4u, 0u, 0u};
+                loadDirect(stream, synVs, ST6_CONSTANTS, uint32_t(ti.vsPrimParamOff), 1, vsParams, 4);
+            }
+            if (ti.hsPrimParamOff >= 0 && uint32_t(ti.hsPrimParamOff) + 2 <= synHs.k.constlen) {
+                const uint32_t hsParams[8] = {ti.vsOutputSize * tessHwCp * 4u, ti.vsOutputSize * 4u, ti.hsOutputSize, tessHwCp,
+                                              uint32_t(tessParamIova), uint32_t(tessParamIova >> 32),
+                                              uint32_t(tessFactorIova), uint32_t(tessFactorIova >> 32)};
+                loadDirect(stream, synHs, ST6_CONSTANTS, uint32_t(ti.hsPrimParamOff), 2, hsParams, 8);
+            }
+            if (ti.dsPrimParamOff >= 0 && uint32_t(ti.dsPrimParamOff) + 2 <= vs.k.constlen) {
+                const uint32_t dsParams[8] = {0u, 0u, ti.hsOutputSize, ti.hsTcsVerticesOut,
+                                              uint32_t(tessParamIova), uint32_t(tessParamIova >> 32),
+                                              uint32_t(tessFactorIova), uint32_t(tessFactorIova >> 32)};
+                loadDirect(stream, vs, ST6_CONSTANTS, uint32_t(ti.dsPrimParamOff), 2, dsParams, 8);
+            }
+            // VS -> HS and HS -> DS link maps (tu6_emit_link_map, tu_pipeline.cc:680-693)
+            auto emitLinkMap = [&](const Stage& consumer, int32_t mapOff, uint32_t inputSize, const uint32_t producerLoc[kTessOutputLocCount]) {
+                if (mapOff < 0 || inputSize == 0) return;
+                const uint32_t base = uint32_t(mapOff);
+                if (base >= consumer.k.constlen) return;
+                uint32_t sz = (inputSize + 3u) & ~3u;
+                const uint32_t maxDwords = (consumer.k.constlen - base) * 4u;
+                if (sz > maxDwords) sz = maxDwords & ~3u;
+                if (sz == 0) return;
+                uint32_t padded[kTessOutputLocCount + 4] = {};
+                memcpy(padded, producerLoc, std::min<size_t>(sz, kTessOutputLocCount) * 4);
+                loadDirect(stream, consumer, ST6_CONSTANTS, base, sz / 4u, padded, sz);
+            };
+            emitLinkMap(synHs, ti.hsPrimMapOff, ti.hsInputSize, ti.vsOutputLoc);
+            emitLinkMap(vs, ti.dsPrimMapOff, ti.dsInputSize, ti.hsOutputLoc);
+
+            reg(stream, REG_A6XX_PC_TESS_NUM_VERTEX, ti.hsTcsVerticesOut);
+            const uint32_t patchLocalMem16b = std::max<uint32_t>(tessHwCp * ti.vsOutputSize / 4u, 1u);
+            reg(stream, REG_A6XX_PC_HS_INPUT_SIZE, patchLocalMem16b);
+            // A620 has tess_use_shared = false: VS + HS share the 64-lane wave & 16 KiB local mem (tu_pipeline.cc:1185-1210)
+            const uint32_t maxPatchesPerWave = 64u / std::max<uint32_t>(tessHwCp, ti.hsTcsVerticesOut);
+            const uint32_t patchesPerWave = std::max<uint32_t>(1u, std::min<uint32_t>(16384u / (patchLocalMem16b * 16u), maxPatchesPerWave));
+            const uint32_t waveInputSize = (patchesPerWave * patchLocalMem16b * 16u + 255u) / 256u;
+            reg(stream, REG_A6XX_SP_HS_WAVE_INPUT_SIZE, waveInputSize);
+
+            const a6xx_tess_spacing spacing = ti.config.partitionMode == TessPartitionMode::kFractionalOdd ? TESS_FRACTIONAL_ODD
+                                              : ti.config.partitionMode == TessPartitionMode::kFractionalEven ? TESS_FRACTIONAL_EVEN
+                                                                                                              : TESS_EQUAL;
+            const a6xx_tess_output tessOut = ti.config.outputWinding == 1 ? TESS_CCW_TRIS : TESS_CW_TRIS;
+            reg(stream, REG_A6XX_PC_TESS_CNTL, pcTessCntl(spacing, tessOut));
+
+            const uint32_t factorStride = ti.patchKind == 2 ? 28u : 20u;
+            const uint32_t paramBytes = std::max<uint32_t>(ti.hsOutputSize * 4u, 4u);
+            const uint32_t subdrawPatches = std::max<uint32_t>(1u, std::min<uint32_t>(kTessFactorBoSize / factorStride, kTessParamBoSize / paramBytes));
+            command1(stream, CP_SET_SUBDRAW_SIZE, subdrawPatches * tessHwCp);
+        } else {
         programOf(vs, vsBindings, vsRanges, vsUbos, vsProgram, spVsCtrlReg0(uint32_t(vs.k.maxReg + 1), uint32_t(vs.k.maxHalfReg + 1), vs.k.branchstackHw, vs.k.mergedRegs, vs.k.earlyPreamble && chip().hasEarlyPreamble),
                   REG_A6XX_SP_VS_CTRL_REG0, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET);
+        }
     }
     // 10a. the VS's driver params, every draw since they are the draw's own (tu6_emit_vs_params, tu_cmd_buffer.cc:
     // 6135-6205: one vec4 of draw id, vertex offset, first instance, 0). The AIR front end reads Metal's [[base_vertex]]
@@ -2665,6 +3058,21 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // 10c. the VS's, the same group by CP_LOAD_STATE6_GEOM into SB6_VS_TEX (fd6_texture.cc's VS_TEX); its count as well
     // written 0 without textures, so that no earlier owner's stays
     if (o.vsTextures) {
+        if (isTess) {
+            if (vsTex.numTex != 0) {
+                uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_DS_TEX, vsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kVsTexSampAt)),
+                                 CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + kVsTexSampAt) >> 32))};
+                stream.packet(CP_LOAD_STATE6_GEOM, w, 3);
+                reg64(stream, REG_A6XX_SP_DS_TEX_SAMP, table + kVsTexSampAt);
+                uint32_t t[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, SB6_DS_TEX, vsTex.numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kVsTexConstAt)),
+                                 CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + kVsTexConstAt) >> 32))};
+                stream.packet(CP_LOAD_STATE6_GEOM, t, 3);
+                reg64(stream, REG_A6XX_SP_DS_TEX_CONST, table + kVsTexConstAt);
+            }
+            reg(stream, REG_A6XX_SP_DS_TEX_COUNT, vsTex.numTex);
+            reg(stream, REG_A6XX_SP_VS_TEX_COUNT, 0);
+            reg(stream, REG_A6XX_SP_HS_TEX_COUNT, 0);
+        } else {
         if (vsTex.numTex != 0) {
             uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_VS_TEX, vsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kVsTexSampAt)),
                              CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + kVsTexSampAt) >> 32))};
@@ -2676,6 +3084,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             reg64(stream, REG_A6XX_SP_VS_TEX_CONST, table + kVsTexConstAt);
         }
         reg(stream, REG_A6XX_SP_VS_TEX_COUNT, vsTex.numTex);
+        }
     }
     // 10d. (GPU-55 G2.6) Bindless descriptor sets (A620 SP_BINDLESS_BASE[0..4] + HLSQ_BINDLESS_BASE[0..4]):
     // FS uses sets 0..2, VS uses sets 3..4 (disjoint so both stages coexist without collision).
@@ -2711,7 +3120,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (redfin hm-perf) HM_GROUP_SKIP: the part decided by the program and its vertex descriptor (the multiview, control,
         // decode and destination registers); the fetches' bases and the offsets, the draw's own, are written every draw
         const uint32_t nf = std::min<uint32_t>(fetch.count, kMaxVertexAttributes);
-        const uint32_t ctrl1 = vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone);
+        const uint32_t ctrl1 = isTess
+                                   ? vfdControl1(program.tess.vs.vertexIdRegid, program.tess.vs.instanceIdRegid, program.tess.vsPrimIdRegid, kRegidNone)
+                                   : vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone);
+        const uint32_t ctrl2 = isTess ? vfdControl2(program.tess.hsRelPatchRegid, program.tess.hsInvocationRegid) : vfdControl2None();
+        const uint32_t ctrl3 = isTess
+                                   ? vfdControl3(program.tess.dsPrimIdRegid, program.tess.dsRelPatchRegid, program.tess.dsTessCoordXRegid,
+                                                 validReg(program.tess.dsTessCoordXRegid) ? program.tess.dsTessCoordXRegid + 1u : kRegidNone)
+                                   : vfdControl3None();
         const uint32_t ctrl6 = fs.readsPrimid ? A6XX_VFD_CONTROL_6_PRIMID4PSEN : 0u;
         bool vfdSame = false;
         if (groups != nullptr) {
@@ -2728,7 +3144,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
         regs(stream, REG_A6XX_VFD_CONTROL_0,
              {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
-              ctrl1, vfdControl2None(), vfdControl3None(), vfdControl4None(),
+              ctrl1, ctrl2, ctrl3, vfdControl4None(),
               vfdControl5None(), ctrl6});
         }
         if (fetch.count != 0) {
@@ -2751,7 +3167,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // them (tu_cmd_buffer.cc:6178-6180): the fetch of per-instance attributes starts there, while the instance id
         // the VS reads stays zero based and Metal's base is added from the driver params below; the restart index the
         // index type's all-ones (vk_index_to_restart: 0xffff for 16-bit indices, tu_cmd_buffer.cc:2840-2862)
-        regs(stream, REG_A6XX_VFD_INDEX_OFFSET, {draw.indexBuffer != nullptr ? uint32_t(draw.baseVertex) : draw.vertexStart, draw.baseInstance});
+        const uint32_t vfdIdxOff = draw.indexBuffer != nullptr ? uint32_t(draw.baseVertex) : (isTess ? draw.tess.patchStart * tessHwCp : draw.vertexStart);
+        regs(stream, REG_A6XX_VFD_INDEX_OFFSET, {vfdIdxOff, draw.baseInstance});
         reg(stream, REG_A6XX_PC_RESTART_INDEX, draw.indexBuffer != nullptr && draw.indexType == 0 ? 0xffffu : 0xffffffffu);
     } else {
         groupForget(GroupKeys::kVfd);
@@ -2768,7 +3185,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     const bool fragDepthSb = fs.depthRegid != kRegidNone && pass.depth != nullptr;
     const bool fragSmaskSb = fs.sampleMaskRegid != kRegidNone;
     const bool fragStencilRefSb = fs.stencilRefRegid != kRegidNone && pass.stencil != nullptr;
-    const bool useSb = memo != nullptr && stateBlockOn() && (o.vpc || o.fsInputs || o.fsOutputs);
+    const bool useSb = !isTess && memo != nullptr && stateBlockOn() && (o.vpc || o.fsInputs || o.fsOutputs);
     if (useSb) {
         const uint64_t sbKey = uint64_t(dropMask) | (uint64_t(numRt) << 8) | (uint64_t(numOut) << 12) |
                                (uint64_t(fsThreads) << 16) | (uint64_t(fragDepthSb ? 1 : 0) << 24) |
@@ -2922,6 +3339,30 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
     } else {
     if (o.vpc) {
+        if (isTess) {
+            for (uint32_t i = 0; i < (link.cnt + 1) / 2; i++) {
+                const Linkage::Var& a = link.var[2 * i];
+                const bool hasB = 2 * i + 1 < link.cnt;
+                const Linkage::Var& b = link.var[hasB ? 2 * i + 1 : 2 * i];
+                reg(stream, regSpDsOutReg(i), spVsOutReg(a.regid, a.compmask, hasB ? b.regid : 0u, hasB ? b.compmask : 0u));
+            }
+            for (uint32_t i = 0; i < (link.cnt + 3) / 4; i++) {
+                uint32_t loc[4] = {0, 0, 0, 0};
+                for (uint32_t j = 0; j < 4 && 4 * i + j < link.cnt; j++) loc[j] = link.var[4 * i + j].loc;
+                reg(stream, regSpDsVpcDstReg(i), spVsVpcDstReg(loc[0], loc[1], loc[2], loc[3]));
+            }
+            reg(stream, REG_A6XX_VPC_DS_PACK, vpcVsPack(link.maxLoc, link.positionLoc, link.psizeLoc));
+            reg(stream, REG_A6XX_VPC_DS_CLIP_CNTL, vpcVsClipCntl(clipMask, link.clip0Loc, link.clip1Loc));
+            reg(stream, REG_A6XX_VPC_DS_CLIP_CNTL_V2, vpcVsClipCntl(clipMask, link.clip0Loc, link.clip1Loc));
+            reg(stream, REG_A6XX_GRAS_DS_CL_CNTL, grasVsClCntl(clipMask, 0));
+            reg(stream, REG_A6XX_PC_VS_OUT_CNTL, 0);
+            reg(stream, REG_A6XX_PC_HS_OUT_CNTL, 0);
+            reg(stream, REG_A6XX_PC_DS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone, layerLoc != kLocNone, viewLoc != kLocNone, validReg(program.tess.dsPrimIdRegid), clipMask));
+            reg(stream, REG_A6XX_SP_DS_PRIMITIVE_CNTL, spVsPrimitiveCntl(link.cnt));
+            reg(stream, REG_A6XX_VPC_DS_LAYER_CNTL, vpcVsLayerCntl(layerLoc, viewLoc));
+            reg(stream, REG_A6XX_VPC_DS_LAYER_CNTL_V2, vpcVsLayerCntl(layerLoc, viewLoc));
+            reg(stream, REG_A6XX_GRAS_DS_LAYER_CNTL, grasVsLayerCntl(layerLoc != kLocNone, viewLoc != kLocNone));
+        } else {
         for (uint32_t i = 0; i < (link.cnt + 1) / 2; i++) {
             const Linkage::Var& a = link.var[2 * i];
             const bool hasB = 2 * i + 1 < link.cnt;
@@ -2942,6 +3383,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_VPC_VS_LAYER_CNTL, vpcVsLayerCntl(layerLoc, viewLoc));
         reg(stream, REG_A6XX_VPC_VS_LAYER_CNTL_V2, vpcVsLayerCntl(layerLoc, viewLoc));
         reg(stream, REG_A6XX_GRAS_VS_LAYER_CNTL, grasVsLayerCntl(layerLoc != kLocNone, viewLoc != kLocNone));
+        }
         stream.registers(regVpcVaryingInterpMode(0), link.interpMode, kVpcVaryingRegs);
         stream.registers(regVpcVaryingPsReplMode(0), link.psReplMode, kVpcVaryingRegs);
         reg(stream, REG_A6XX_PC_PS_CNTL, fs.readsPrimid ? A6XX_PC_PS_CNTL_PRIMITIVEIDEN : 0u);
@@ -3035,6 +3477,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (GPU-44) wireframe (tu6_polygon_mode), depth clamp (tu6_emit_rast: no near and far clip, the clamp to the
         // viewport's range that GRAS_CL_Z_CLAMP and RB_Z_CLAMP hold already), a wider line, no rasterization
         const uint32_t halfWidth = !(draw.lineWidth > 0) || draw.lineWidth == 1 ? 2u : std::clamp(uint32_t(std::lround(std::min(draw.lineWidth, 127.0f) * 2)), 1u, 255u);
+        // (GPU-55 G3.11) -setPointSize: SPI fallback when VS omits [[point_size]] (12.4 fixed-point sixteenths)
+        const uint32_t pointSize16 = !(draw.pointSize > 0) || draw.pointSize == 1.0f ? 16u : std::clamp(uint32_t(std::lround(std::min(draw.pointSize, 4092.0f) * 16.0f)), 1u, 0xffc0u);
         const a6xx_polygon_mode poly = draw.fillMode == 1 ? POLYMODE6_LINES : POLYMODE6_TRIANGLES;
         const uint32_t rk[GroupKeys::kRastWords] = {
             grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0, halfWidth, RECTANGULAR, bias),
@@ -3046,7 +3490,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
                 : grasScCntlSysmem(),
             draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u,
-            grasClCntl(true, true, draw.depthClamp, draw.depthClamp, draw.depthClamp), uint32_t(poly) | (program.rasterDiscard ? 4u : 0u)};
+            grasClCntl(true, true, draw.depthClamp, draw.depthClamp, draw.depthClamp), uint32_t(poly) | (program.rasterDiscard ? 4u : 0u),
+            pointSize16};
         if (!groupSame(GroupKeys::kRast, groups != nullptr ? groups->rast : nullptr, rk, GroupKeys::kRastWords)) {
         reg(stream, REG_A6XX_GRAS_CL_CNTL, rk[6]);
         reg(stream, REG_A6XX_GRAS_SU_CNTL, rk[0]);
@@ -3054,7 +3499,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(poly));
         reg(stream, REG_A6XX_PC_RASTER_CNTL, program.rasterDiscard ? A6XX_PC_RASTER_CNTL_DISCARD : 0u);
         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, program.rasterDiscard ? A6XX_VPC_UNKNOWN_9107_RASTER_DISCARD : 0u);
-        regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
+        regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(pointSize16)});
         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {rk[1], rk[2], rk[3]});
         reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
         reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
@@ -3231,6 +3676,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, snapshots);
         event(stream, ZPASS_DONE);
     }
+    auto drawWord0 = [&](pc_di_src_sel srcSel, a4xx_index_size idxSz) -> uint32_t {
+        const pc_di_vis_cull_mode vis = o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY;
+        if (isTess) {
+            const a6xx_patch_type pt = program.tess.patchKind == 2 ? TESS_QUADS : TESS_TRIANGLES;
+            return drawIndxOffset0Tess(tessHwCp, srcSel, idxSz, vis, pt);
+        }
+        return drawIndxOffset0(prim, srcSel, vis) | (srcSel == DI_SRC_SEL_DMA ? CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(idxSz) : 0u);
+    };
+    const a4xx_index_size idxSz = draw.indexType == 0 ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT;
     if (indirect) {
         // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
         // words, setting VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET, and writing the VS's params at DST_OFF
@@ -3238,26 +3692,25 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const uint32_t dstOff = vs.k.driverParamsOffsetVec4 > 0 ? uint32_t(vs.k.driverParamsOffsetVec4) : 0;
         if (draw.indexBuffer != nullptr) {
             const uint64_t base = draw.indexBuffer->gpuAddress() + draw.indexOffset;
-            uint32_t w[9] = {drawIndxOffset0(prim, DI_SRC_SEL_DMA, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY) |
-                                 CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(draw.indexType == 0 ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT),
+            uint32_t w[9] = {drawWord0(DI_SRC_SEL_DMA, idxSz),
                              drawIndirectMulti1(INDIRECT_OP_INDEXED, dstOff), 1, uint32_t(base), uint32_t(base >> 32), uint32_t(maxIndices),
                              uint32_t(args), uint32_t(args >> 32), 20};
             if (chip().indirectDrawWfmQuirk) stream.waitForMe();   // (redfin) gen1's indirect_draw_wfm_quirk (turnip draw_wfm)
             stream.packet(CP_DRAW_INDIRECT_MULTI, w, 9);
         } else {
-            uint32_t w[6] = {drawIndxOffset0(prim, DI_SRC_SEL_AUTO_INDEX, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY),
+            uint32_t w[6] = {drawWord0(DI_SRC_SEL_AUTO_INDEX, INDEX4_SIZE_32_BIT),
                              drawIndirectMulti1(INDIRECT_OP_NORMAL, dstOff), 1, uint32_t(args), uint32_t(args >> 32), 16};
             if (chip().indirectDrawWfmQuirk) stream.waitForMe();
             stream.packet(CP_DRAW_INDIRECT_MULTI, w, 6);
         }
     } else if (draw.indexBuffer != nullptr) {
         const uint64_t base = draw.indexBuffer->gpuAddress() + draw.indexOffset;
-        uint32_t w[7] = {drawIndxOffset0(prim, DI_SRC_SEL_DMA, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY) |
-                             CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(draw.indexType == 0 ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT),
-                         draw.instanceCount, draw.vertexCount, 0, uint32_t(base), uint32_t(base >> 32), uint32_t(maxIndices)};
+        const uint32_t firstIndx = isTess ? draw.tess.patchStart * tessHwCp : 0u;
+        uint32_t w[7] = {drawWord0(DI_SRC_SEL_DMA, idxSz),
+                         draw.instanceCount, drawVertCount, firstIndx, uint32_t(base), uint32_t(base >> 32), uint32_t(maxIndices)};
         stream.packet(CP_DRAW_INDX_OFFSET, w, 7);
     } else {
-        uint32_t w[3] = {drawIndxOffset0(prim, DI_SRC_SEL_AUTO_INDEX, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY), draw.instanceCount, draw.vertexCount};
+        uint32_t w[3] = {drawWord0(DI_SRC_SEL_AUTO_INDEX, INDEX4_SIZE_32_BIT), draw.instanceCount, drawVertCount};
         stream.packet(CP_DRAW_INDX_OFFSET, w, 3);
     }
     if (counting) {
@@ -3761,6 +4214,9 @@ uint32_t drawnAttachments(const Program& program, const RenderPass& pass) {
 }
 
 bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings, const Bindings& fsBindings, std::string* why) {
+    if (program.tess.enabled || draw.tess.enabled) {
+        return refuse(why, "hardware tessellation draws run in sysmem");
+    }
     if ((program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2))) {
         return refuse(why, "a stage that writes its device buffers: replayed per tile it would write them per tile");
     }
@@ -4155,11 +4611,14 @@ void reloadFetchEnv() {
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
     const FormatInfo &sf = src.info(), &df = dst.info();
-    // (GPU-44) depth into depth of the same format, the engine told both are TILE6_3 (resolve_sysmem and the 2D copies of
-    // turnip do so): a resolve of the samples (sample 0, Metal's default depth resolve filter) or part of a level. The
-    // depth plane alone: a rectangle of the stencil plane is not copied, so a copy that is no resolve is refused with one
+    // (GPU-44 / GPU-55 G3.10) depth into depth of the same format (TILE6_3 -> TILE6_3), OR depth/stencil plane to/from
+    // linear buffer rows of matching hardware format (TILE6_3 <-> TILE6_LINEAR, e.g. Depth32Float <-> R32Float,
+    // Stencil8/X32_Stencil8 <-> R8Uint, Depth16Unorm <-> R16Unorm, Depth24Unorm_Stencil8 <-> RGBA8Uint) for
+    // MTLBlitOptionDepthFromDepthStencil / MTLBlitOptionStencilFromDepthStencil.
     const bool tiledDepth = sf.depth && df.depth && src.format() == dst.format() && !linear && o.rotate2d == 0 && (src.samples() != 1 || !sf.stencil);
-    if ((sf.depth || df.depth) && !tiledDepth) {
+    const bool depthLinearCopy = (sf.depth != df.depth) && sf.fmt6 == df.fmt6 && !linear && o.rotate2d == 0 && src.samples() == 1 && dst.samples() == 1;
+    const bool depthBlit = tiledDepth || depthLinearCopy;
+    if ((sf.depth || df.depth) && !depthBlit) {
         return refuse(why, std::string("a copy of a ") + (sf.depth ? sf.name : df.name) + " texture: into its own format, unscaled, and with a stencil plane " +
                                "a whole level or a resolve is what is served");
     }
@@ -4208,7 +4667,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     if (src.samples() != 1 && (scaled || linear)) {
         return refuse(why, "a resolve that scales or filters: a multisample source is resolved pixel for pixel");
     }
-    if (tiledDepth && scaled) {
+    if (depthBlit && scaled) {
         return refuse(why, std::string("a scaled copy of a ") + sf.name + " texture");
     }
     if (linear && scaled && sf.element != kElemFloat) {
@@ -4251,7 +4710,13 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     case FMT6_10_10_10_2_UINT: ifmt = R2D_INT16; break;
     case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: ifmt = R2D_INT32; break;
     case FMT6_8_UINT:
-        if (tiledDepth) {   // (GPU-44) a stencil plane, sample 0 of a multisample one
+        if (depthBlit) {   // (GPU-44 / GPU-55 G3.10) a stencil plane (TILE6_3 <-> TILE6_3 or TILE6_LINEAR)
+            ifmt = R2D_INT8;
+            break;
+        }
+        [[fallthrough]];
+    case FMT6_8_8_8_8_UINT:
+        if (depthBlit) {   // (GPU-55 G3.10) Depth24Unorm_Stencil8 packed 32-bit plane
             ifmt = R2D_INT8;
             break;
         }
@@ -4288,8 +4753,8 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     const uint64_t from = src.levelAddress(srcLevel) + uint64_t(s.slice) * src.sliceBytes(srcLevel), to = dst.levelAddress(dstLevel) + uint64_t(d.slice) * dst.sliceBytes(dstLevel);
     const a3xx_msaa_samples srcSamples = src.samples() == 4 ? MSAA_FOUR : src.samples() == 2 ? MSAA_TWO : MSAA_ONE;
     const uint32_t srcInfo = sp2dSrcInfo(srcFmt, srcSwap, srgb, linear && scaled) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES(srcSamples) |
-                             (srcSamples != MSAA_ONE && sf.element == kElemFloat && !tiledDepth ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u) |
-                             (tiledDepth ? uint32_t(TILE6_3) << A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT : 0u);
+                             (srcSamples != MSAA_ONE && sf.element == kElemFloat && !depthBlit ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u) |
+                             (sf.depth ? uint32_t(TILE6_3) << A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT : 0u);
     if (src.compressed()) {
         // (redfin hmv2) from a UBWC layout (r2d_src over a UBWC view; fdl6_view_init's TPL1_A2D_SRC_TEXTURE_INFO): TILE6_3,
         // FLAGS (bit 12), and the flag buffer's address and pitch (tu_cs_image_flag_ref)
@@ -4309,7 +4774,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
                                                 A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {uint32_t(dst.flagAddress()), uint32_t(dst.flagAddress() >> 32), A6XX_RB_2D_DST_FLAGS_PITCH(dst.flagPitch())});
     } else {
-        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(dstFmt, tiledDepth ? TILE6_3 : TILE6_LINEAR, dstSwap, srgb), uint32_t(to), uint32_t(to >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
+        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(dstFmt, df.depth ? TILE6_3 : TILE6_LINEAR, dstSwap, srgb), uint32_t(to), uint32_t(to >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     }
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
@@ -4354,6 +4819,27 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
     event(stream, PC_CCU_INVALIDATE_COLOR);
     stream.waitForIdle();
     passTail(stream, table, o, false);
+}
+
+// (GPU-55 G3.5) Emit 64-bit CP_REG_TO_MEM of A620 19.2 MHz ALWAYS_ON counter (0x0980) to `gpuAddr`,
+// preceded by CP_WAIT_FOR_IDLE when `barrier` is true.
+void encodeTimestampSample(pm4::Stream& s, uint64_t gpuAddr, bool barrier) {
+    constexpr uint32_t kAlwaysOnCounter = 0x0980u;
+    if (barrier) s.waitForIdle();
+    const uint32_t w[3] = {
+        CP_REG_TO_MEM_0_REG(kAlwaysOnCounter) | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B,
+        uint32_t(gpuAddr),
+        uint32_t(gpuAddr >> 32),
+    };
+    s.packet(CP_REG_TO_MEM, w, 3);
+}
+
+// Convert raw 19.2 MHz A620 ALWAYS_ON ticks to nanoseconds (ticks * 1e9 / 19.2e6 = ticks * 625 / 12).
+// Unsampled slots (0 or UINT64_MAX) resolve to UINT64_MAX (MTLCounterErrorValue).
+uint64_t resolveTimestampTicks(uint64_t rawTicks) {
+    if (rawTicks == 0 || rawTicks == UINT64_MAX) return UINT64_MAX;
+    const __uint128_t ns = (__uint128_t(rawTicks) * 625u) / 12u;
+    return ns >= UINT64_MAX ? UINT64_MAX - 1u : uint64_t(ns);
 }
 
 void setNotice(void (*fn)(const char*)) {

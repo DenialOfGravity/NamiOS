@@ -112,7 +112,7 @@ B=$O/NamiMetal.bundle
 rm -rf "$B" && mkdir -p "$B"
 U=""; for s in open first_problem status formats variant_hook; do U="$U -Wl,-U,_native_bridge_metal_$s"; done
 PLUGIN_OBJS=""
-for f in "$PLUGIN/HMPluginEnv.m" "$PLUGIN/HMPluginTelemetry.m" "$PLUGIN/HMPluginSpec.m" "$PLUGIN/HMPluginReflection.m" "$PLUGIN/HMPluginDevice.m" "$PLUGIN/HMPluginResources.m" "$PLUGIN/HMPluginCommandBuffer.m" "$PLUGIN/HMPluginEncoders.m"; do
+for f in "$PLUGIN/HMPluginEnv.m" "$PLUGIN/HMPluginTelemetry.m" "$PLUGIN/HMPluginSpec.m" "$PLUGIN/HMPluginReflection.m" "$PLUGIN/HMPluginDevice.m" "$PLUGIN/HMPluginResources.m" "$PLUGIN/HMPluginICB.m" "$PLUGIN/HMPluginCommandBuffer.m" "$PLUGIN/HMPluginEncoders.m" "$PLUGIN/HMPluginIO.m" "$PLUGIN/HMPluginMetal4.m"; do
 	o="$O/obj/$(basename "$f" .m).o"
 	"$CC" -x objective-c -fno-objc-arc -O2 -g -Wall -Werror -Wno-deprecated-declarations -I"$METAL/include" -I"$PLUGIN" -c "$f" -o "$o" 2>&1 | grep -v "was built for newer 'iOS' version" || true
 	[ -f "$o" ]

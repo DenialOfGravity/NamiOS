@@ -47,6 +47,9 @@ struct nami_phy_ops {
 	int   (*reset)(void *ctx, void *phy_priv);                           /* optional */
 };
 
+int         nami_phy_register(const struct nami_phy_ops *ops);
+int         nami_phy_register_provider(const struct nami_phy_ops *ops, void *ctx,
+                uint32_t fdt_phandle);
 int         nami_phy_register_controller(const struct nami_phy_ops *ops, void *ctx,
                 uint64_t ctrl_pa, uint32_t fdt_phandle);
 nami_phy_t *nami_phy_get(uint32_t ctrl_phandle, uint32_t phy_id);

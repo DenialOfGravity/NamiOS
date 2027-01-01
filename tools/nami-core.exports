@@ -592,6 +592,42 @@ _sysctl__nami_sched_children
 _sysctl__nami_ufs_children
 _sysctl__nami_usb_children
 
+# --- SYS-74: multi-instance phandle-routed providers ---
+_nami_clk_register
+_nami_clk_register_provider
+_nami_gpio_register_provider
+_nami_i2c_open_by_phandle
+_nami_i2c_register_provider
+_nami_iommu_register
+_nami_iommu_register_provider
+_nami_mbox_register
+_nami_mbox_register_provider
+_nami_pd_register
+_nami_pd_register_provider
+_nami_phy_register
+_nami_phy_register_provider
+_nami_pmic_default
+_nami_pmic_dev_bus_lock
+_nami_pmic_dev_bus_unlock
+_nami_pmic_dev_init
+_nami_pmic_dev_read
+_nami_pmic_dev_register_range
+_nami_pmic_dev_set_ps_hold_shutdown
+_nami_pmic_dev_set_reboot_reason
+_nami_pmic_dev_write
+_nami_pmic_dev_write_enabled
+_nami_pmic_dev_write_quiet
+_nami_pmic_dev_write_runtime
+_nami_pmic_find_by_phandle
+_nami_pmic_register_provider
+_nami_spi_open_by_phandle
+_nami_spi_register_provider
+_nami_uart_open_by_phandle
+_nami_uart_register_provider
+_nami_vreg_disable_by_phandle
+_nami_vreg_enable_by_phandle
+_nami_vreg_register_provider
+
 # Soft-deprecated KPI ABI v2 compatibility exports (SYS-73; hard removal in KPI v3 / SYS-79).
 # Allowed in default `nami-kext-link.py` mode for released v2 binaries; refused under `--strict`.
 [deprecated]

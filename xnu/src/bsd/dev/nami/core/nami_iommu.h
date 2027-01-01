@@ -143,6 +143,9 @@ struct nami_iommu_ops {
 };
 
 /* Registration & discovery */
+int                  nami_iommu_register(const struct nami_iommu_ops *ops);
+int                  nami_iommu_register_provider(const struct nami_iommu_ops *ops, void *ctx,
+                         uint32_t fdt_phandle);
 int                  nami_iommu_register_domain(const struct nami_iommu_ops *ops, void *ctx,
                          uint32_t kind, const char *name, uint64_t ctrl_pa, uint32_t fdt_phandle);
 nami_iommu_domain_t *nami_iommu_find(uint32_t kind);

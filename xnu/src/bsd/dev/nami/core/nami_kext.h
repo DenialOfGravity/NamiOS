@@ -81,13 +81,14 @@ _Static_assert(sizeof(struct nami_kext_meta) == 96, "nami_kext_meta must be 96 b
 #define NAMI_BUILD_ID_SECTION       "__nami_build_id"
 #define NAMI_BUILD_ID_MAGIC         "NAMIBLD1"
 #define NAMI_BUILD_ID_KIND_UUID     1u /* 16-byte raw kernel Mach-O LC_UUID in value[0..15] */
+#define NAMI_BUILD_ID_KIND_ABI_HASH 2u /* 32-byte SHA-256 XNU type-layout hash in value[0..31] (SYS-74) */
 
 struct nami_build_id_record {
 	char    magic[8];        /* "NAMIBLD1" */
 	uint8_t kind;            /* NAMI_BUILD_ID_KIND_* */
-	uint8_t len;             /* valid byte count in value[] (16 for UUID) */
+	uint8_t len;             /* valid byte count in value[] (16 for UUID, 32 for ABI_HASH) */
 	uint8_t reserved[6];     /* 0 */
-	uint8_t value[32];       /* kernel LC_UUID (16B, zero-padded) or future 32B hash */
+	uint8_t value[32];       /* kernel LC_UUID (16B, zero-padded) or 32B ABI layout SHA-256 */
 } __attribute__((aligned(8)));
 
 #if defined(__cplusplus)
@@ -113,6 +114,110 @@ _Static_assert(sizeof(struct nami_build_id_record) == 48, "nami_build_id_record 
 			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, \
 		}, \
 	}
+
+#define NAMI_KEXT_BUILD_ID_ABI_HASH( \
+    b0,  b1,  b2,  b3,  b4,  b5,  b6,  b7, \
+    b8,  b9,  b10, b11, b12, b13, b14, b15, \
+    b16, b17, b18, b19, b20, b21, b22, b23, \
+    b24, b25, b26, b27, b28, b29, b30, b31) \
+	static const struct nami_build_id_record \
+	__NAMI_KEXT_PLACE_IN_SECTION(NAMI_BUILD_ID_SEGMENT "," NAMI_BUILD_ID_SECTION) \
+	__attribute__((used, aligned(8))) \
+	__nami_kext_build_id_rec = { \
+		.magic    = { 'N', 'A', 'M', 'I', 'B', 'L', 'D', '1' }, \
+		.kind     = NAMI_BUILD_ID_KIND_ABI_HASH, \
+		.len      = 32u, \
+		.reserved = { 0, 0, 0, 0, 0, 0 }, \
+		.value    = { \
+			(uint8_t)(b0),  (uint8_t)(b1),  (uint8_t)(b2),  (uint8_t)(b3), \
+			(uint8_t)(b4),  (uint8_t)(b5),  (uint8_t)(b6),  (uint8_t)(b7), \
+			(uint8_t)(b8),  (uint8_t)(b9),  (uint8_t)(b10), (uint8_t)(b11), \
+			(uint8_t)(b12), (uint8_t)(b13), (uint8_t)(b14), (uint8_t)(b15), \
+			(uint8_t)(b16), (uint8_t)(b17), (uint8_t)(b18), (uint8_t)(b19), \
+			(uint8_t)(b20), (uint8_t)(b21), (uint8_t)(b22), (uint8_t)(b23), \
+			(uint8_t)(b24), (uint8_t)(b25), (uint8_t)(b26), (uint8_t)(b27), \
+			(uint8_t)(b28), (uint8_t)(b29), (uint8_t)(b30), (uint8_t)(b31), \
+		}, \
+	}
+
+/*
+ * Companion per-kext sorted type-ID dependency list for NAMI_BUILD_ID_KIND_ABI_HASH (SYS-74).
+ * Placed in __DATA_CONST,__nami_abi_deps: header (16B) immediately followed by
+ * `count` strictly ascending uint64_t type_id values.
+ */
+#define NAMI_ABI_DEPS_SEGMENT       "__DATA_CONST"
+#define NAMI_ABI_DEPS_SECTION       "__nami_abi_deps"
+#define NAMI_ABI_DEPS_MAGIC         "NAMIABID"
+#define NAMI_ABI_DEPS_VERSION       1u
+
+struct nami_abi_deps_header {
+	char     magic[8];          /* "NAMIABID" */
+	uint32_t version;           /* NAMI_ABI_DEPS_VERSION (1) */
+	uint32_t count;             /* number of sorted uint64_t type_ids following */
+} __attribute__((aligned(8)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_abi_deps_header) == 16, "nami_abi_deps_header must be 16 bytes");
+#else
+_Static_assert(sizeof(struct nami_abi_deps_header) == 16, "nami_abi_deps_header must be 16 bytes");
+#endif
+
+#define NAMI_KEXT_ABI_DEPS(count_val, ...) \
+	static const struct { \
+		struct nami_abi_deps_header hdr; \
+		uint64_t type_ids[(count_val)]; \
+	} __nami_kext_abi_deps_rec \
+	__NAMI_KEXT_PLACE_IN_SECTION(NAMI_ABI_DEPS_SEGMENT "," NAMI_ABI_DEPS_SECTION) \
+	__attribute__((used, aligned(8))) = { \
+		.hdr = { \
+			.magic   = { 'N', 'A', 'M', 'I', 'A', 'B', 'I', 'D' }, \
+			.version = NAMI_ABI_DEPS_VERSION, \
+			.count   = (uint32_t)(count_val), \
+		}, \
+		.type_ids = { __VA_ARGS__ }, \
+	}
+
+/*
+ * Base-kernel embedded private type-layout table placed in __DATA_CONST,__nami_kabi (SYS-74).
+ * Stamped post-link by tools/nami_abi_hash.py from kernel DWARF objects and read both by
+ * host prelink tools (tools/nami-kext-link.py) and at boot time by core/nami_kext.c.
+ */
+#define NAMI_KERNEL_ABI_SEGMENT     "__DATA_CONST"
+#define NAMI_KERNEL_ABI_SECTION     "__nami_kabi"
+#define NAMI_KERNEL_ABI_MAGIC       "NAMIKABI"
+#define NAMI_KERNEL_ABI_VERSION     1u
+#define NAMI_KERNEL_ABI_MAX_ENTRIES 8192u
+
+struct nami_kernel_abi_entry {
+	uint64_t type_id;           /* sorted strictly ascending */
+	uint8_t  layout_hash[16];   /* first 16 bytes of SHA-256(canonical DWARF layout) */
+} __attribute__((aligned(8)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_kernel_abi_entry) == 24, "nami_kernel_abi_entry must be 24 bytes");
+#else
+_Static_assert(sizeof(struct nami_kernel_abi_entry) == 24, "nami_kernel_abi_entry must be 24 bytes");
+#endif
+
+struct nami_kernel_abi_header {
+	char     magic[8];          /* "NAMIKABI" */
+	uint32_t version;           /* NAMI_KERNEL_ABI_VERSION (1) */
+	uint32_t count;             /* active sorted entries (0 = unstamped) */
+	uint32_t max_entries;       /* capacity (NAMI_KERNEL_ABI_MAX_ENTRIES) */
+	uint32_t flags;             /* 0 */
+	uint64_t reserved;          /* 0 */
+} __attribute__((aligned(8)));
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct nami_kernel_abi_header) == 32, "nami_kernel_abi_header must be 32 bytes");
+#else
+_Static_assert(sizeof(struct nami_kernel_abi_header) == 32, "nami_kernel_abi_header must be 32 bytes");
+#endif
+
+struct nami_kernel_abi_table {
+	struct nami_kernel_abi_header hdr;
+	struct nami_kernel_abi_entry  entries[NAMI_KERNEL_ABI_MAX_ENTRIES];
+} __attribute__((aligned(8)));
 
 /*
  * Platform interface ABI records placed in __DATA_CONST,__nami_plat_abi

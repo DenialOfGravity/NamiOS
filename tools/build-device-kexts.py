@@ -660,7 +660,10 @@ def _load_existing_kext_entries(
             "version": ent.get("version"),
             "kpi_abi_version": ent.get("kpi_abi_version"),
             "class": ent.get("class"),
+            "build_id_kind": ent.get("build_id_kind"),
             "kernel_uuid": ent.get("kernel_uuid"),
+            "abi_hash": ent.get("abi_hash"),
+            "abi_dep_count": ent.get("abi_dep_count"),
             "platform_provides": dict(ent.get("platform_provides") or {}),
             "platform_requires": dict(ent.get("platform_requires") or {}),
             "sha256": sha,
@@ -681,6 +684,7 @@ def build_device_kexts(
     verify_sync: bool = True,
     only: list[str] | None = None,
     extra_defines: list[str] | None = None,
+    build_id_kind: str = "auto",
     jobs: int = 0,
     verbose: bool = False,
 ) -> dict:
@@ -720,12 +724,17 @@ def build_device_kexts(
     if kpath is None and DEFAULT_NODRIVERS_KERNEL.is_file():
         kpath = DEFAULT_NODRIVERS_KERNEL
     kernel_uuid: str | None = None
-    if kpath is not None and kpath.is_file():
-        kernel_uuid = nkl.extract_kernel_uuid(kpath)
-    elif xnu_build_dir is not None:
+    kernel_abi_table: dict[int, bytes] | None = None
+    nah = _load_mod("nami_abi_hash", TOOLS_DIR / "nami_abi_hash.py") if (TOOLS_DIR / "nami_abi_hash.py").is_file() else None
+    eff_kpath = kpath
+    if (eff_kpath is None or not eff_kpath.is_file()) and xnu_build_dir is not None:
         cand_k = xnu_build_dir / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
         if cand_k.is_file():
-            kernel_uuid = nkl.extract_kernel_uuid(cand_k)
+            eff_kpath = cand_k
+    if eff_kpath is not None and eff_kpath.is_file():
+        kernel_uuid = nkl.extract_kernel_uuid(eff_kpath)
+        if nah is not None:
+            kernel_abi_table = nah.read_kernel_abi_table(eff_kpath)
 
     new_entries: dict[str, dict] = {}
     t0 = time.monotonic()
@@ -748,6 +757,8 @@ def build_device_kexts(
             out_kext,
             xnu_build_dir=xnu_build_dir,
             kernel_uuid=kernel_uuid if kext_class == "build-bound" else None,
+            kernel_abi_table=kernel_abi_table if kext_class == "build-bound" else None,
+            build_id_kind=build_id_kind,
             bundle_meta=(name, version),
             platform=bool(kd.get("platform")),
             kext_class=kext_class,
@@ -774,11 +785,17 @@ def build_device_kexts(
                 f"got {bin_meta['name']}@{bin_meta['version']} (abi={bin_meta['kpi_abi_version']}, class={bin_meta['class']}), "
                 f"expected {name}@{version} (abi={kpi_abi}, class={kext_class})"
             )
-        if kext_class == "build-bound" and kernel_uuid and bin_meta["kernel_uuid"] != kernel_uuid:
-            out_kext.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"{out_kext}: embedded kernel UUID {bin_meta['kernel_uuid']} != target kernel UUID {kernel_uuid}"
-            )
+        if kext_class == "build-bound":
+            if bin_meta["build_id_kind"] == nkl.NAMI_BUILD_ID_KIND_UUID:
+                if kernel_uuid and bin_meta["kernel_uuid"] != kernel_uuid:
+                    out_kext.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"{out_kext}: embedded kernel UUID {bin_meta['kernel_uuid']} != target kernel UUID {kernel_uuid}"
+                    )
+            elif bin_meta["build_id_kind"] == nkl.NAMI_BUILD_ID_KIND_ABI_HASH:
+                if not bin_meta["abi_hash"] or bin_meta["abi_dep_count"] <= 0:
+                    out_kext.unlink(missing_ok=True)
+                    raise RuntimeError(f"{out_kext}: invalid kind=2 ABI_HASH metadata")
         want_plat_abi = kd.get("platform_abi_version")
         got_plat_prov = bin_meta["platform_provides"]
         if want_plat_abi is not None:
@@ -807,7 +824,10 @@ def build_device_kexts(
             "version": version,
             "kpi_abi_version": kpi_abi,
             "class": kext_class,
+            "build_id_kind": bin_meta["build_id_kind"],
             "kernel_uuid": bin_meta["kernel_uuid"],
+            "abi_hash": bin_meta["abi_hash"],
+            "abi_dep_count": bin_meta["abi_dep_count"],
             "platform_provides": dict(bin_meta["platform_provides"]),
             "platform_requires": dict(bin_meta["platform_requires"]),
             "sha256": _sha256_file(out_kext),
@@ -815,9 +835,15 @@ def build_device_kexts(
             "dirty": kext_dirty,
             "sources": list(kd["_repo_rel_sources"]),
         }
+        bid_note = ""
+        if bin_meta["build_id_kind"] == nkl.NAMI_BUILD_ID_KIND_ABI_HASH:
+            bid_note = f", bid=abi-hash({bin_meta['abi_dep_count']}t)"
+        elif bin_meta["build_id_kind"] == nkl.NAMI_BUILD_ID_KIND_UUID:
+            fb = info.get("build_id_fallback_reason")
+            bid_note = f", bid=uuid(fallback: {fb})" if fb else ", bid=uuid"
         print(
             f"[build-device-kexts] built {name}@{version} "
-            f"(class={kext_class}, abi={kpi_abi}, {info['objects'] - 1} sources, "
+            f"(class={kext_class}{bid_note}, abi={kpi_abi}, {info['objects'] - 1} sources, "
             f"{info['size'] // 1024} KiB, {time.monotonic() - t_k:.1f}s) -> {out_kext}"
         )
 
@@ -833,7 +859,10 @@ def build_device_kexts(
                 pent["version"] = pmeta["version"]
                 pent["kpi_abi_version"] = pmeta["kpi_abi_version"]
                 pent["class"] = pmeta["class"]
+                pent["build_id_kind"] = pmeta["build_id_kind"]
                 pent["kernel_uuid"] = pmeta["kernel_uuid"]
+                pent["abi_hash"] = pmeta["abi_hash"]
+                pent["abi_dep_count"] = pmeta["abi_dep_count"]
             merged_entries.append(pent)
     final_paths = [out_dir / ent["filename"] for ent in merged_entries]
 
@@ -934,6 +963,8 @@ def main() -> int:
     )
     ap.add_argument("--dry-run", action="store_true", help="preview --bump-versions without editing files")
     ap.add_argument("--kernel", type=Path, default=None, help="NAMI_NO_DRIVERS=1 base kernel for strict check")
+    ap.add_argument("--build-id-kind", choices=("auto", "abi-hash", "uuid"), default="auto",
+                    help="build-bound stamp mode (default: auto = kind=2 ABI_HASH with kind=1 fallback)")
     ap.add_argument("--xnu-build-dir", type=Path, default=None, help="XNU build work dir containing EXPORT_HDRS")
     ap.add_argument("--no-sync-check", action="store_true", help="skip checking sync against XNU config_nami_*")
     ap.add_argument(
@@ -998,6 +1029,7 @@ def main() -> int:
             xnu_build_dir=args.xnu_build_dir.expanduser().resolve() if args.xnu_build_dir else None,
             verify_sync=not args.no_sync_check,
             only=only_list,
+            build_id_kind=args.build_id_kind,
             jobs=args.jobs,
             verbose=args.verbose,
         )

@@ -25,7 +25,7 @@
 
 #include "nami_mbox.h"
 
-#define NAMI_MBOX_MAX_CTRLS 16u
+#define NAMI_MBOX_MAX_CTRLS 32u
 #define NAMI_MBOX_MAX_CHANS 32u
 
 #ifdef KERNEL
@@ -57,14 +57,10 @@ static uint32_t              g_mbox_ctrl_n;
 static struct nami_mbox_chan g_mbox_chans[NAMI_MBOX_MAX_CHANS];
 static bool                  g_mbox_warned_none;
 
-int
-nami_mbox_register_controller(const struct nami_mbox_ops *ops, void *ctx,
+static int
+mbox_register_adopted(const struct nami_mbox_ops *ops, void *ctx,
     uint64_t ctrl_pa, uint32_t fdt_phandle)
 {
-	ops = NAMI_ABI_ADOPT("nami_mbox_ops", ops, NAMI_MBOX_OPS_ABI_VERSION);
-	if (ops == NULL) {
-		return EINVAL;
-	}
 	if (ops->open == NULL || ops->send == NULL) {
 		return EINVAL;
 	}
@@ -96,6 +92,37 @@ nami_mbox_register_controller(const struct nami_mbox_ops *ops, void *ctx,
 	return 0;
 }
 
+int
+nami_mbox_register_controller(const struct nami_mbox_ops *ops, void *ctx,
+    uint64_t ctrl_pa, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_mbox_ops", ops, NAMI_MBOX_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return mbox_register_adopted(ops, ctx, ctrl_pa, fdt_phandle);
+}
+
+int
+nami_mbox_register_provider(const struct nami_mbox_ops *ops, void *ctx, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_mbox_ops", ops, NAMI_MBOX_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return mbox_register_adopted(ops, ctx, 0ULL, fdt_phandle);
+}
+
+int
+nami_mbox_register(const struct nami_mbox_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_mbox_ops", ops, NAMI_MBOX_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return mbox_register_adopted(ops, NULL, 0ULL, 0u);
+}
+
 static nami_mbox_chan_t *
 mbox_alloc_chan(const struct nami_mbox_ops *ops, void *ctrl_ctx, void *priv)
 {
@@ -119,7 +146,7 @@ mbox_alloc_chan(const struct nami_mbox_ops *ops, void *ctrl_ctx, void *priv)
 }
 
 static nami_mbox_chan_t *
-mbox_open_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t client_id, uint32_t signal_id,
+mbox_open_common(uint64_t ctrl_pa, bool match_phandle, uint32_t phandle, uint32_t client_id, uint32_t signal_id,
     const char *chan_name, nami_mbox_rx_fn_t rx_cb, void *rx_arg)
 {
 	struct nami_mbox_ctrl snap[NAMI_MBOX_MAX_CTRLS];
@@ -140,7 +167,7 @@ mbox_open_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t client_id, uint32_
 		if (ctrl_pa != 0 && snap[i].ctrl_pa != ctrl_pa) {
 			continue;
 		}
-		if (phandle != 0 && snap[i].fdt_phandle != phandle) {
+		if (match_phandle && snap[i].fdt_phandle != phandle) {
 			continue;
 		}
 		void *priv = snap[i].ops->open(snap[i].ctx, client_id, signal_id, chan_name, rx_cb, rx_arg);
@@ -155,10 +182,7 @@ nami_mbox_chan_t *
 nami_mbox_open(uint32_t ctrl_phandle, uint32_t client_id, uint32_t signal_id,
     nami_mbox_rx_fn_t rx_cb, void *rx_arg)
 {
-	if (ctrl_phandle == 0) {
-		return NULL;
-	}
-	return mbox_open_common(0ULL, ctrl_phandle, client_id, signal_id, NULL, rx_cb, rx_arg);
+	return mbox_open_common(0ULL, true, ctrl_phandle, client_id, signal_id, NULL, rx_cb, rx_arg);
 }
 
 nami_mbox_chan_t *
@@ -168,7 +192,7 @@ nami_mbox_open_by_pa(uint64_t ctrl_pa, uint32_t client_id, uint32_t signal_id,
 	if (ctrl_pa == 0) {
 		return NULL;
 	}
-	return mbox_open_common(ctrl_pa, 0u, client_id, signal_id, NULL, rx_cb, rx_arg);
+	return mbox_open_common(ctrl_pa, false, 0u, client_id, signal_id, NULL, rx_cb, rx_arg);
 }
 
 nami_mbox_chan_t *
@@ -177,7 +201,7 @@ nami_mbox_open_by_name(const char *chan_name, nami_mbox_rx_fn_t rx_cb, void *rx_
 	if (chan_name == NULL || chan_name[0] == '\0') {
 		return NULL;
 	}
-	return mbox_open_common(0ULL, 0u, 0u, 0u, chan_name, rx_cb, rx_arg);
+	return mbox_open_common(0ULL, false, 0u, 0u, 0u, chan_name, rx_cb, rx_arg);
 }
 
 void

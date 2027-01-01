@@ -25,7 +25,7 @@
 
 #include "nami_clk.h"
 
-#define NAMI_CLK_MAX_CTRLS   16u
+#define NAMI_CLK_MAX_CTRLS   32u
 #define NAMI_CLK_MAX_HANDLES 64u
 
 #ifdef KERNEL
@@ -57,14 +57,10 @@ static uint32_t             g_clk_ctrl_n;
 static struct nami_clk      g_clk_handles[NAMI_CLK_MAX_HANDLES];
 static bool                 g_clk_warned_none;
 
-int
-nami_clk_register_controller(const struct nami_clk_ops *ops, void *ctx,
+static int
+clk_register_adopted(const struct nami_clk_ops *ops, void *ctx,
     uint64_t ctrl_pa, uint32_t fdt_phandle)
 {
-	ops = NAMI_ABI_ADOPT("nami_clk_ops", ops, NAMI_CLK_OPS_ABI_VERSION);
-	if (ops == NULL) {
-		return EINVAL;
-	}
 	if (ops->get == NULL || ops->enable == NULL) {
 		return EINVAL;
 	}
@@ -96,6 +92,37 @@ nami_clk_register_controller(const struct nami_clk_ops *ops, void *ctx,
 	return 0;
 }
 
+int
+nami_clk_register_controller(const struct nami_clk_ops *ops, void *ctx,
+    uint64_t ctrl_pa, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_clk_ops", ops, NAMI_CLK_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return clk_register_adopted(ops, ctx, ctrl_pa, fdt_phandle);
+}
+
+int
+nami_clk_register_provider(const struct nami_clk_ops *ops, void *ctx, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_clk_ops", ops, NAMI_CLK_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return clk_register_adopted(ops, ctx, 0ULL, fdt_phandle);
+}
+
+int
+nami_clk_register(const struct nami_clk_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_clk_ops", ops, NAMI_CLK_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return clk_register_adopted(ops, NULL, 0ULL, 0u);
+}
+
 static nami_clk_t *
 clk_alloc_handle(const struct nami_clk_ops *ops, void *ctrl_ctx, void *priv)
 {
@@ -119,7 +146,7 @@ clk_alloc_handle(const struct nami_clk_ops *ops, void *ctrl_ctx, void *priv)
 }
 
 static nami_clk_t *
-clk_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t clk_id, const char *clk_name)
+clk_get_common(uint64_t ctrl_pa, bool match_phandle, uint32_t phandle, uint32_t clk_id, const char *clk_name)
 {
 	struct nami_clk_ctrl snap[NAMI_CLK_MAX_CTRLS];
 	uint32_t n = 0;
@@ -139,7 +166,7 @@ clk_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t clk_id, const char *
 		if (ctrl_pa != 0 && snap[i].ctrl_pa != ctrl_pa) {
 			continue;
 		}
-		if (phandle != 0 && snap[i].fdt_phandle != phandle) {
+		if (match_phandle && snap[i].fdt_phandle != phandle) {
 			continue;
 		}
 		void *priv = snap[i].ops->get(snap[i].ctx, clk_id, clk_name);
@@ -153,10 +180,7 @@ clk_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t clk_id, const char *
 nami_clk_t *
 nami_clk_get(uint32_t ctrl_phandle, uint32_t clk_id)
 {
-	if (ctrl_phandle == 0) {
-		return NULL;
-	}
-	return clk_get_common(0ULL, ctrl_phandle, clk_id, NULL);
+	return clk_get_common(0ULL, true, ctrl_phandle, clk_id, NULL);
 }
 
 nami_clk_t *
@@ -165,7 +189,7 @@ nami_clk_get_by_pa(uint64_t ctrl_pa, uint32_t clk_id)
 	if (ctrl_pa == 0) {
 		return NULL;
 	}
-	return clk_get_common(ctrl_pa, 0u, clk_id, NULL);
+	return clk_get_common(ctrl_pa, false, 0u, clk_id, NULL);
 }
 
 nami_clk_t *
@@ -174,7 +198,7 @@ nami_clk_get_by_name(const char *clk_name)
 	if (clk_name == NULL || clk_name[0] == '\0') {
 		return NULL;
 	}
-	return clk_get_common(0ULL, 0u, 0u, clk_name);
+	return clk_get_common(0ULL, false, 0u, 0u, clk_name);
 }
 
 void

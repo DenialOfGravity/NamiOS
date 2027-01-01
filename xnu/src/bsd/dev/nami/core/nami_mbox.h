@@ -34,6 +34,9 @@ struct nami_mbox_ops {
 	bool  (*ready)(void *ctx, void *chan_priv);                         /* optional; default true */
 };
 
+int               nami_mbox_register(const struct nami_mbox_ops *ops);
+int               nami_mbox_register_provider(const struct nami_mbox_ops *ops, void *ctx,
+                      uint32_t fdt_phandle);
 int               nami_mbox_register_controller(const struct nami_mbox_ops *ops, void *ctx,
                       uint64_t ctrl_pa, uint32_t fdt_phandle);
 nami_mbox_chan_t *nami_mbox_open(uint32_t ctrl_phandle, uint32_t client_id, uint32_t signal_id,

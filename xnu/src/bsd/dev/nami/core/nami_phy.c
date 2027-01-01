@@ -25,7 +25,7 @@
 
 #include "nami_phy.h"
 
-#define NAMI_PHY_MAX_CTRLS   16u
+#define NAMI_PHY_MAX_CTRLS   32u
 #define NAMI_PHY_MAX_HANDLES 32u
 
 #ifdef KERNEL
@@ -57,14 +57,10 @@ static uint32_t             g_phy_ctrl_n;
 static struct nami_phy      g_phy_handles[NAMI_PHY_MAX_HANDLES];
 static bool                 g_phy_warned_none;
 
-int
-nami_phy_register_controller(const struct nami_phy_ops *ops, void *ctx,
+static int
+phy_register_adopted(const struct nami_phy_ops *ops, void *ctx,
     uint64_t ctrl_pa, uint32_t fdt_phandle)
 {
-	ops = NAMI_ABI_ADOPT("nami_phy_ops", ops, NAMI_PHY_OPS_ABI_VERSION);
-	if (ops == NULL) {
-		return EINVAL;
-	}
 	if (ops->get == NULL || ops->power_on == NULL) {
 		return EINVAL;
 	}
@@ -96,6 +92,37 @@ nami_phy_register_controller(const struct nami_phy_ops *ops, void *ctx,
 	return 0;
 }
 
+int
+nami_phy_register_controller(const struct nami_phy_ops *ops, void *ctx,
+    uint64_t ctrl_pa, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_phy_ops", ops, NAMI_PHY_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return phy_register_adopted(ops, ctx, ctrl_pa, fdt_phandle);
+}
+
+int
+nami_phy_register_provider(const struct nami_phy_ops *ops, void *ctx, uint32_t fdt_phandle)
+{
+	ops = NAMI_ABI_ADOPT("nami_phy_ops", ops, NAMI_PHY_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return phy_register_adopted(ops, ctx, 0ULL, fdt_phandle);
+}
+
+int
+nami_phy_register(const struct nami_phy_ops *ops)
+{
+	ops = NAMI_ABI_ADOPT("nami_phy_ops", ops, NAMI_PHY_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return phy_register_adopted(ops, NULL, 0ULL, 0u);
+}
+
 static nami_phy_t *
 phy_alloc_handle(const struct nami_phy_ops *ops, void *ctrl_ctx, void *priv)
 {
@@ -119,7 +146,7 @@ phy_alloc_handle(const struct nami_phy_ops *ops, void *ctrl_ctx, void *priv)
 }
 
 static nami_phy_t *
-phy_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t phy_id, const char *phy_name)
+phy_get_common(uint64_t ctrl_pa, bool match_phandle, uint32_t phandle, uint32_t phy_id, const char *phy_name)
 {
 	struct nami_phy_ctrl snap[NAMI_PHY_MAX_CTRLS];
 	uint32_t n = 0;
@@ -139,7 +166,7 @@ phy_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t phy_id, const char *
 		if (ctrl_pa != 0 && snap[i].ctrl_pa != ctrl_pa) {
 			continue;
 		}
-		if (phandle != 0 && snap[i].fdt_phandle != phandle) {
+		if (match_phandle && snap[i].fdt_phandle != phandle) {
 			continue;
 		}
 		void *priv = snap[i].ops->get(snap[i].ctx, phy_id, phy_name);
@@ -153,10 +180,7 @@ phy_get_common(uint64_t ctrl_pa, uint32_t phandle, uint32_t phy_id, const char *
 nami_phy_t *
 nami_phy_get(uint32_t ctrl_phandle, uint32_t phy_id)
 {
-	if (ctrl_phandle == 0) {
-		return NULL;
-	}
-	return phy_get_common(0ULL, ctrl_phandle, phy_id, NULL);
+	return phy_get_common(0ULL, true, ctrl_phandle, phy_id, NULL);
 }
 
 nami_phy_t *
@@ -165,7 +189,7 @@ nami_phy_get_by_pa(uint64_t ctrl_pa, uint32_t phy_id)
 	if (ctrl_pa == 0) {
 		return NULL;
 	}
-	return phy_get_common(ctrl_pa, 0u, phy_id, NULL);
+	return phy_get_common(ctrl_pa, false, 0u, phy_id, NULL);
 }
 
 nami_phy_t *
@@ -174,7 +198,7 @@ nami_phy_get_by_name(const char *phy_name)
 	if (phy_name == NULL || phy_name[0] == '\0') {
 		return NULL;
 	}
-	return phy_get_common(0ULL, 0u, 0u, phy_name);
+	return phy_get_common(0ULL, false, 0u, 0u, phy_name);
 }
 
 void

@@ -254,6 +254,11 @@ class BootImage:
         return int(getattr(syms, "build_policy", 0))
 
     @property
+    def kernel_abi_table(self) -> dict[int, bytes] | None:
+        syms = self.symbols()[0]
+        return getattr(syms, "kernel_abi_table", None)
+
+    @property
     def drivers_built_in(self) -> bool:
         """An all-in-one kernel, or one from before kexts: nothing in it can be swapped."""
         syms, _abi = self.symbols()

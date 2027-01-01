@@ -19,6 +19,7 @@
 - [ios27-bringup.md](ios27-bringup.md): what iOS 27.3 needs from the kernel, and how it differs from iOS 16.7
 - [xnu/README.md](../xnu/README.md): the kernel source and the rules for Apple's files
 - [metal/README.md](../metal/README.md): the Adreno Metal driver
+- [adreno-a7xx-plan.md](adreno-a7xx-plan.md): Adreno 7xx (`SM8450`–`SM8650`) kernel & Metal driver enablement plan (SYS-77 Stage 3)
 - [profiles/README.md](../profiles/README.md): data for one iOS build, for features the kernel adjusts in memory
 - [phone/store/README.md](../phone/store/README.md): Apple Account and App Store support
 

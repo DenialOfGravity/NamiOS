@@ -64,14 +64,163 @@ struct nami_mdss_profile {
 	uint32_t    mdp_smmu_mask;         /* SM7250: 0x402, SM7150: 0x440, SM8150: 0x420 */
 
 	/* Scaler / M2Scaler limits and pipe counts */
-	uint16_t    max_scaler_linewidth;  /* 2560 on SM7250/SM7150/SM8150 */
+	uint16_t    max_scaler_linewidth;  /* 2560 on SM7250/SM7150/SM8150, 4096 on SM8350 */
 	uint8_t     m2_preload_h;          /* VIG1 QSEED horizontal preload (5 QSEED3LITE, 4 QSEED3) */
 	uint8_t     m2_preload_v;          /* VIG1 QSEED vertical preload (3 QSEED3LITE, 4 QSEED3) */
-	uint8_t     num_ctls;              /* 4 on SM7250, 6 on SM7150/SM8150 */
-	uint8_t     num_vigs;              /* 2 on SM7250/SM7150, 4 on SM8150 */
-	uint8_t     num_dmas;              /* 3 on SM7250/SM7150, 4 on SM8150 */
+	uint8_t     num_ctls;              /* 4 on SM7250, 6 on SM7150/SM8150/SM8350 */
+	uint8_t     num_vigs;              /* 2 on SM7250/SM7150, 4 on SM8150/SM8350 */
+	uint8_t     num_dmas;              /* 3 on SM7250/SM7150, 4 on SM8150/SM8350 */
 	bool        has_dest_scaler;       /* DS0/DS1 present at 0x61000/0x61800/0x62000 */
+
+	/*
+	 * SYS-77: DPU >= 7.0 register layout overrides (strictly additive tail;
+	 * zero-initialized legacy DPU 5.x/6.x profiles default to legacy layout).
+	 * All block base offsets below are MDP-relative (relative to MDSS + 0x1000),
+	 * matching upstream Linux drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_*.h.
+	 */
+	uint32_t    intf_base_off;         /* INTF_0 MDP-relative offset: 0 -> legacy 0x6a000; DPU >= 7.0 -> 0x34000 */
+	uint32_t    intf_stride;           /* INTF block stride: 0 -> legacy 0x800; DPU >= 7.0 -> 0x1000 */
+	uint32_t    dsc_base_off;          /* DSC_0 MDP-relative offset: 0 -> legacy 0x80000 */
+	uint32_t    dsc_stride;            /* DSC block stride: 0 -> legacy 0x400; DPU >= 7.0 DCE -> 0x1000 */
+	bool        intf_tear_in_intf;     /* true when INTF_TEAR_* lives in INTF (+0x280; DPU >= 5.0; tear IRQ at INTF+0x800 on DPU >= 7.0) */
+	uint8_t     reserved1[3];
 };
+
+/* Pre-SYS-77 ABI v1 minimum size so older binary profile kexts remain accepted. */
+#define NAMI_MDSS_PROFILE_V1_MIN_SIZE      offsetof(struct nami_mdss_profile, intf_base_off)
+
+/* Upstream Linux DPU register map constants (MDP-relative unless noted *_MDSS_*). */
+#define NAMI_MDSS_MDP_TOP_OFF              0x1000u  /* mdss_mdp offset inside MDSS (0x0ae00000) */
+#define NAMI_MDSS_LEGACY_INTF_BASE_OFF     0x6a000u /* DPU 5.x/6.x INTF_0 (MDP-relative) */
+#define NAMI_MDSS_LEGACY_INTF_STRIDE       0x800u   /* DPU 5.x/6.x INTF stride (INTF_1 DSI0 = 0x6a800, MDSS 0x6b800) */
+#define NAMI_MDSS_LEGACY_INTF_TEAR_BASE    0x6d700u /* DPU 5.x/6.x MDP_INTF_TEAR_OFF(0) (MDP-relative) */
+#define NAMI_MDSS_LEGACY_INTF_TEAR_STRIDE  0x100u   /* DPU 5.x/6.x tear-IRQ stride (INTF_1 = 0x6d800, MDSS 0x6e800) */
+#define NAMI_MDSS_DPU7_INTF_BASE_OFF       0x34000u /* DPU >= 7.0 INTF_0 (MDP-relative, dpu_7_0_sm8350.h / dpu_8_1_sm8450.h) */
+#define NAMI_MDSS_DPU7_INTF_STRIDE         0x1000u  /* DPU >= 7.0 INTF stride (INTF_1 DSI0 = 0x35000, MDSS 0x36000) */
+#define NAMI_MDSS_DPU7_INTF_TEAR_DELTA     0x800u   /* DPU >= 7.0 dpu_intr_set_7xxx tear IRQ at INTF_n + 0x800 (INTF_1 = 0x35800, MDSS 0x36800) */
+#define NAMI_MDSS_LEGACY_DSC_BASE_OFF      0x80000u /* DPU 5.x/6.x DSC_0 (MDP-relative; MDSS 0x81000) */
+#define NAMI_MDSS_LEGACY_DSC_STRIDE        0x400u   /* DPU 5.x/6.x DSC stride (DSC_1 = 0x80400, MDSS 0x81400) */
+#define NAMI_MDSS_DPU7_DSC_STRIDE          0x1000u  /* DPU >= 7.0 DCE block stride (dce_0 at 0x80000, dce_1 at 0x81000) */
+
+/*
+ * Return true when `prof` describes Qualcomm DPU >= 7.0 (SM8350 DPU 7.0,
+ * SM8450 DPU 8.1, etc.), which relocated INTF blocks to 0x34000 (stride 0x1000)
+ * and INTF tear interrupts to INTF_n + 0x800 (0x34800 + 0x1000 * n).
+ */
+static inline bool
+nami_mdss_is_dpu7_plus(const struct nami_mdss_profile *prof)
+{
+	return prof != NULL && prof->dpu_major >= 7u;
+}
+
+/*
+ * Decode MDSS_HW_VERSION (MDSS + 0x0000 / MDP + 0x0000):
+ *   major = (mdss_hw_ver >> 28) & 0xf   (e.g. 6 on SM7250, 7 on SM8350, 8 on SM8450)
+ *   minor = (mdss_hw_ver >> 16) & 0xfff (e.g. 1 on SM7250/SM8450, 0 on SM8350)
+ * Returns false on invalid/unclocked reads (0, 0xffffffff, or major == 0).
+ */
+static inline bool
+nami_mdss_detect_dpu_version(uint32_t mdss_hw_ver, uint8_t *major_out, uint8_t *minor_out)
+{
+	if (mdss_hw_ver == 0u || mdss_hw_ver == 0xffffffffu) {
+		if (major_out != NULL) {
+			*major_out = 0u;
+		}
+		if (minor_out != NULL) {
+			*minor_out = 0u;
+		}
+		return false;
+	}
+	uint8_t maj = (uint8_t)((mdss_hw_ver >> 28) & 0xfu);
+	uint16_t min12 = (uint16_t)((mdss_hw_ver >> 16) & 0xfffu);
+	if (maj == 0u || min12 > 0xffu) {
+		if (major_out != NULL) {
+			*major_out = 0u;
+		}
+		if (minor_out != NULL) {
+			*minor_out = 0u;
+		}
+		return false;
+	}
+	if (major_out != NULL) {
+		*major_out = maj;
+	}
+	if (minor_out != NULL) {
+		*minor_out = (uint8_t)min12;
+	}
+	return true;
+}
+
+/*
+ * MDP-relative offset of INTF_<intf_idx> (matches Linux dpu_*.h catalogs):
+ *   DPU 5.x/6.x: 0x6a000 + intf_idx * 0x800  (INTF_0=0x6a000, INTF_1/DSI0=0x6a800, INTF_2/DSI1=0x6b000)
+ *   DPU >= 7.0:  0x34000 + intf_idx * 0x1000 (INTF_0=0x34000, INTF_1/DSI0=0x35000, INTF_2/DSI1=0x36000)
+ */
+static inline uint32_t
+nami_mdss_intf_off(const struct nami_mdss_profile *prof, uint32_t intf_idx)
+{
+	bool dpu7 = nami_mdss_is_dpu7_plus(prof);
+	uint32_t base = (prof != NULL && prof->intf_base_off != 0u) ? prof->intf_base_off :
+	    (dpu7 ? NAMI_MDSS_DPU7_INTF_BASE_OFF : NAMI_MDSS_LEGACY_INTF_BASE_OFF);
+	uint32_t stride = (prof != NULL && prof->intf_stride != 0u) ? prof->intf_stride :
+	    (dpu7 ? NAMI_MDSS_DPU7_INTF_STRIDE : NAMI_MDSS_LEGACY_INTF_STRIDE);
+	return base + intf_idx * stride;
+}
+
+/* MDSS-relative offset (from NAMI_PA_MDSS = 0x0ae00000) of INTF_<intf_idx>. */
+static inline uint32_t
+nami_mdss_intf_mdss_off(const struct nami_mdss_profile *prof, uint32_t intf_idx)
+{
+	return NAMI_MDSS_MDP_TOP_OFF + nami_mdss_intf_off(prof, intf_idx);
+}
+
+/*
+ * MDP-relative offset of INTF_<intf_idx>'s tear-check interrupt register triad
+ * (+0x00 EN, +0x04 STATUS, +0x08 CLEAR; Linux dpu_hw_interrupts.c):
+ *   DPU 5.x/6.x (dpu_intr_set_legacy): 0x6d700 + intf_idx * 0x100 (INTF_1=0x6d800, MDSS 0x6e800)
+ *   DPU >= 7.0  (dpu_intr_set_7xxx):   INTF_n + 0x800             (INTF_1=0x35800, MDSS 0x36800)
+ */
+static inline uint32_t
+nami_mdss_intf_tear_intr_off(const struct nami_mdss_profile *prof, uint32_t intf_idx)
+{
+	if (nami_mdss_is_dpu7_plus(prof)) {
+		return nami_mdss_intf_off(prof, intf_idx) + NAMI_MDSS_DPU7_INTF_TEAR_DELTA;
+	}
+	return NAMI_MDSS_LEGACY_INTF_TEAR_BASE + intf_idx * NAMI_MDSS_LEGACY_INTF_TEAR_STRIDE;
+}
+
+/* MDSS-relative offset of INTF_<intf_idx>'s tear-check interrupt register triad. */
+static inline uint32_t
+nami_mdss_intf_tear_intr_mdss_off(const struct nami_mdss_profile *prof, uint32_t intf_idx)
+{
+	return NAMI_MDSS_MDP_TOP_OFF + nami_mdss_intf_tear_intr_off(prof, intf_idx);
+}
+
+/* MDP-relative offset of DSC_<dsc_idx> (DPU 5.x/6.x: 0x80000 + 0x400*n; DPU >= 7.0 DCE: 0x80000 + 0x1000*n). */
+static inline uint32_t
+nami_mdss_dsc_off(const struct nami_mdss_profile *prof, uint32_t dsc_idx)
+{
+	bool dpu7 = nami_mdss_is_dpu7_plus(prof);
+	uint32_t base = (prof != NULL && prof->dsc_base_off != 0u) ? prof->dsc_base_off :
+	    NAMI_MDSS_LEGACY_DSC_BASE_OFF;
+	uint32_t stride = (prof != NULL && prof->dsc_stride != 0u) ? prof->dsc_stride :
+	    (dpu7 ? NAMI_MDSS_DPU7_DSC_STRIDE : NAMI_MDSS_LEGACY_DSC_STRIDE);
+	return base + dsc_idx * stride;
+}
+
+/* MDSS-relative offset of DSC_<dsc_idx> (DPU 5.x/6.x: 0x81000 + 0x400*n). */
+static inline uint32_t
+nami_mdss_dsc_mdss_off(const struct nami_mdss_profile *prof, uint32_t dsc_idx)
+{
+	return NAMI_MDSS_MDP_TOP_OFF + nami_mdss_dsc_off(prof, dsc_idx);
+}
+
+/* True when command-mode tear-check registers live inside INTF (+0x280; DPU >= 5.0). */
+static inline bool
+nami_mdss_has_intf_tear(const struct nami_mdss_profile *prof)
+{
+	return prof != NULL && (prof->intf_tear_in_intf || prof->dpu_major >= 5u);
+}
 
 static inline bool
 nami_mdss_streq(const char *a, const char *b)
@@ -143,7 +292,7 @@ nami_mdss_profile_lookup(const char *board_codename, const char *board_soc,
 				    (const struct nami_mdss_profile *)nami_profile_find_ex(
 				        NAMI_MDSS_PROFILE_DOMAIN, s,
 				        NAMI_MDSS_PROFILE_ABI_VERSION,
-				        sizeof(struct nami_mdss_profile),
+				        NAMI_MDSS_PROFILE_V1_MIN_SIZE,
 				        &cand_info);
 				if (cand != NULL && !nami_mdss_streq(cand_info.key, "*")) {
 					fdt_prof = cand;
@@ -172,7 +321,7 @@ nami_mdss_profile_lookup(const char *board_codename, const char *board_soc,
 		    (const struct nami_mdss_profile *)nami_profile_find_ex(
 		        NAMI_MDSS_PROFILE_DOMAIN, board_soc,
 		        NAMI_MDSS_PROFILE_ABI_VERSION,
-		        sizeof(struct nami_mdss_profile),
+		        NAMI_MDSS_PROFILE_V1_MIN_SIZE,
 		        &soc_info);
 		if (soc_prof == NULL || nami_mdss_streq(soc_info.key, "*")) {
 			return NULL;
@@ -189,7 +338,7 @@ nami_mdss_profile_lookup(const char *board_codename, const char *board_soc,
 		    (const struct nami_mdss_profile *)nami_profile_find_ex(
 		        NAMI_MDSS_PROFILE_DOMAIN, board_codename,
 		        NAMI_MDSS_PROFILE_ABI_VERSION,
-		        sizeof(struct nami_mdss_profile),
+		        NAMI_MDSS_PROFILE_V1_MIN_SIZE,
 		        &binfo);
 		if (bprof != NULL && !nami_mdss_streq(binfo.key, "*") &&
 		    nami_mdss_streq(bprof->soc, resolved->soc)) {

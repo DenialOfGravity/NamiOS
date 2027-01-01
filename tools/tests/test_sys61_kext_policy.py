@@ -83,6 +83,8 @@ class TestSys61Contracts(unittest.TestCase):
             portable,
             sorted([
                 "QcomSM7150Profile", "QcomSM8150Profile", "QcomSM7250Profile",
+                "QcomSM8250Profile", "QcomSM8350Profile",
+                "QcomPCIeDWC", "QcomMHI",
                 "NamiPanelS6E3HC2", "NamiRT5514", "NamiPMICQcom",
                 "NamiTouchSecTS", "NamiAmpCS35L41", "NamiHapticDRV2624",
                 "NamiNFCST54J", "NamiFPC",

@@ -49,7 +49,14 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_mdss_profile.h"
+#include "nami_iommu.h"
 #include "nami_qcom_soc.h"
+
+static inline nami_iommu_domain_t *
+mdp_iommu_dom(void)
+{
+	return nami_iommu_find(NAMI_IOMMU_DOMAIN_DISPLAY);
+}
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void sweet_bootfish_stop(void);  /* bsd/dev/sweet_bootfish.c */
@@ -7388,12 +7395,13 @@ AppleCLCD::mdpCmd(const char *s, const char *end)
 		sweet_mdp_smmu(end - q >= 4 && !strncmp(q, "walk", 4));
 	} else if (wl == 3 && !strncmp(w, "mmu", 3)) {
 		IOLockUnlock(sweet_mdp.lock);
+		nami_iommu_domain_t *mdom = mdp_iommu_dom();
 		if (nums >= 1 && num[0] == 1) {
-			(void)sweet_mdpmmu_enable();
+			(void)nami_iommu_enable(mdom);
 		} else if (nums >= 1 && num[0] == 0) {
-			(void)sweet_mdpmmu_disable();
+			(void)nami_iommu_disable(mdom);
 		}
-		sweet_mdpmmu_status();
+		nami_iommu_log_status(mdom);
 		return;
 	} else if ((wl == 4 && !strncmp(w, "test", 4)) || (wl == 5 && !strncmp(w, "scale", 5)) ||
 	    (wl == 6 && !strncmp(w, "ssplit", 6)) || (wl == 3 && !strncmp(w, "dma", 3)) ||
@@ -8290,7 +8298,7 @@ sweet_scan_drop_frame(NamiSurface **sp, sweet_scan_aux *aux)
 				sweet_scan_drop(&aux->ly[i].s);
 			}
 			if (aux->ly[i].mmuSlot >= 0) {
-				sweet_mdpmmu_release(aux->ly[i].mmuSlot);
+				nami_iommu_release_slot(mdp_iommu_dom(), aux->ly[i].mmuSlot);
 			}
 		}
 		sweet_scan_aux_clear(aux);
@@ -8705,8 +8713,8 @@ sweet_scan_leave(AppleCLCD *fb, const char *why)
 		sweet_mdp_restore_locked(fb, why);      /* fDirty: the latest frame the normal way */
 	}
 	IOLockUnlock(sweet_mdp.lock);
-	if (sweet_mdpmmu_active()) {
-		sweet_mdpmmu_reap(true);                /* DSP-01: unpin idle SMMU slots when leaving direct scanout */
+	if (nami_iommu_active(mdp_iommu_dom())) {
+		nami_iommu_reap(mdp_iommu_dom(), true); /* DSP-01: unpin idle SMMU slots when leaving direct scanout */
 	}
 }
 
@@ -8936,14 +8944,18 @@ sweet_scan_prep_layer(AppleCLCD *fb, const uint8_t *rec, uint32_t l, NamiSurface
 		out->iova = (uint32_t)s->scanPA;
 		out->mmuSlot = -1;
 	} else {
-		uint32_t iova = 0;
+		uint64_t iova64 = 0;
 		int slot = -1;
-		int err = sweet_mdpmmu_acquire(s->id, (uint64_t)(uintptr_t)s->memory, &iova, &slot);
-		if (err != 0) {
+		int err = nami_iommu_acquire_surface(mdp_iommu_dom(), s->id, (uint64_t)(uintptr_t)s->memory,
+		    NAMI_IOMMU_PROT_READ, &iova64, &slot);
+		if (err != 0 || iova64 > 0xffffffffULL) {
+			if (err == 0 && slot >= 0) {
+				nami_iommu_release_slot(mdp_iommu_dom(), slot);
+			}
 			*why = "mdpmmu_acquire";
 			return false;
 		}
-		out->iova = iova;
+		out->iova = (uint32_t)iova64;
 		out->mmuSlot = slot;
 	}
 	return true;
@@ -9046,7 +9058,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 		} else {
 			for (uint32_t i = 0; i < nbits; i++) {
 				if (aux.ly[i].mmuSlot >= 0) {
-					sweet_mdpmmu_release(aux.ly[i].mmuSlot);
+					nami_iommu_release_slot(mdp_iommu_dom(), aux.ly[i].mmuSlot);
 				}
 				OSSafeReleaseNULL(sv[i]);
 			}
@@ -9086,7 +9098,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 		IOLockUnlock(fb->fLock);
 		for (uint32_t i = 0; i < SWEET_SCAN_MAX_LAYERS; i++) {
 			if (aux.ly[i].mmuSlot >= 0) {
-				sweet_mdpmmu_release(aux.ly[i].mmuSlot);
+				nami_iommu_release_slot(mdp_iommu_dom(), aux.ly[i].mmuSlot);
 			}
 			OSSafeReleaseNULL(aux.ly[i].s);
 		}
@@ -9148,7 +9160,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 		IOLockUnlock(fb->fLock);
 		for (uint32_t i = 0; i < SWEET_SCAN_MAX_LAYERS; i++) {
 			if (aux.ly[i].mmuSlot >= 0) {
-				sweet_mdpmmu_release(aux.ly[i].mmuSlot);
+				nami_iommu_release_slot(mdp_iommu_dom(), aux.ly[i].mmuSlot);
 			}
 			OSSafeReleaseNULL(aux.ly[i].s);
 		}
@@ -10874,7 +10886,7 @@ sweet_scan_stats_locked(uint64_t now)
 	if (nami_surface_scan_mod_boot() != 0) {
 		sweet_ubwc_stats_locked();      /* 1111 */
 	}
-	if (sweet_mdpmmu_active()) {
+	if (nami_iommu_active(mdp_iommu_dom())) {
 		sweet_scan.wantReap = true;     /* DSP-01: reap stale idle SMMU slots outside fLock */
 	}
 	if (sweet_scan.stLayers2 != 0 || sweet_scan.stLayers3 != 0 || sweet_scan.stLayersFail != 0 || sweet_scan.stSsplit1 != 0) {
@@ -10990,7 +11002,7 @@ sweet_scan_thread(void *arg)
 		if (__improbable(sweet_scan.wantReap)) {
 			sweet_scan.wantReap = false;
 			IOLockUnlock(fb->fLock);
-			sweet_mdpmmu_reap(false);
+			nami_iommu_reap(mdp_iommu_dom(), false);
 			IOLockLock(fb->fLock);
 		}
 		SWEET_WHERE(SWEET_STALL_SCAN, "scan:release");

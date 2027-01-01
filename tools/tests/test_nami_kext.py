@@ -27,11 +27,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 SAMPLE_KEXT_SRC = REPO_ROOT / "tools" / "tests" / "sample_kext" / "nami_sample_kext.c"
+_XNU_NODRIVERS_DIR = Path(
+    os.environ.get("NAMI_XNU_BUILD_DIR")
+    or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
+)
 DEFAULT_NODRIVERS_KERNEL = (
-    Path.home()
-    / "redfin27-build"
-    / "work"
-    / "xnu-nodrivers"
+    _XNU_NODRIVERS_DIR
     / "dst"
     / "System"
     / "Library"

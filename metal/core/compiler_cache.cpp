@@ -1,9 +1,28 @@
 // Stage disk cache, async writer, in-memory memo, and manifest (split from compiler.cpp, GPU-38).
 // SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#ifndef HAKIOS_METAL_CACHE_FORMAT
+#define HAKIOS_METAL_CACHE_FORMAT 12  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default); 11: GPU-55 Stage 2a (Kernel::threadgroupBasesUbo, numThreadgroupArgs, image/FP32 atomics, simd rotate/fill); 12: GPU-55 Stage 2b (Kernel::bindlessTex/Samp/bindlessArrays, dual TEX+IBO)
+#endif
+#ifndef HAKIOS_METAL_MESA_ID
+#define HAKIOS_METAL_MESA_ID "unknown-mesa"
+#endif
+#define HM_STR2(x) #x
+#define HM_STR(x) HM_STR2(x)
 
 // Outside the Mesa guard: it needs no compiler, and tests/compiler_test.cpp links against it without MESA=1 (SYS-48).
 namespace hakios::metal::comp {
@@ -29,35 +48,499 @@ std::string cacheSealed(std::string blob) {
     blob.append(reinterpret_cast<const char*>(&sum), sizeof(sum));
     return blob;
 }
-size_t cacheSealedSize(const std::string& blob) {
+size_t cacheSealedSize(const char* data, size_t size) {
     uint64_t sum = 0;
-    if (blob.size() < sizeof(sum)) return 0;
-    const size_t n = blob.size() - sizeof(sum);
-    memcpy(&sum, blob.data() + n, sizeof(sum));
-    return sum == cacheChecksum(blob.data(), n) ? n : 0;
+    if (data == nullptr || size < sizeof(sum)) return 0;
+    const size_t n = size - sizeof(sum);
+    memcpy(&sum, data + n, sizeof(sum));
+    return sum == cacheChecksum(data, n) ? n : 0;
 }
+size_t cacheSealedSize(const std::string& blob) {
+    return cacheSealedSize(blob.data(), blob.size());
+}
+
+// --- (GPU-55) Davinci stitched-library disk cache & thin MTLB builder (outside MESA guard) ---------------
+namespace {
+
+constexpr uint32_t kStitchCacheMagic = 0x4c534d48u;  // "HMSL"
+constexpr uint32_t kStitchCacheVersion = 1u;
+const char* const kStitchCacheSalt = "hm-stitch-v1 fmt " HM_STR(HAKIOS_METAL_CACHE_FORMAT) " mesa " HAKIOS_METAL_MESA_ID;
+
+struct StitchHash128 {
+    uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
+    void mix(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; i++) {
+            h[0] = (h[0] ^ b[i]) * 0x100000001b3ull;
+            h[1] = (h[1] ^ b[i]) * 0x1000193ull + (h[1] >> 29);
+        }
+    }
+    std::string hex() const {
+        char t[40];
+        snprintf(t, sizeof(t), "%016llx%016llx", (unsigned long long)h[0], (unsigned long long)h[1]);
+        return t;
+    }
+};
+
+static bool stitchEnvOn(const char* name, bool fallback) {
+    const char* e = getenv(name);
+    return e == nullptr || e[0] == '\0' ? fallback : atoi(e) != 0;
+}
+
+static bool stitchShardOn() {
+#ifdef HAKIOS_METAL_NATIVE_ADRENO
+    return stitchEnvOn("HM_CACHE_SHARD", true);
+#else
+    return stitchEnvOn("HM_CACHE_SHARD", false);
+#endif
+}
+
+static void stitchMkdirSticky(const std::string& p) {
+    if (mkdir(p.c_str(), 01777) == 0) {
+        (void)chmod(p.c_str(), 01777);
+    }
+}
+
+static std::string stitchWritableDir() {
+    if (!stitchEnvOn("HM_STITCH_CACHE", true)) return {};
+    const char* dir = getenv("HAKIOS_METAL_CACHE");
+    if (dir != nullptr && dir[0] != '\0') return std::string(dir) + "/stitch";
+#ifdef HAKIOS_METAL_NATIVE_ADRENO
+    return "/var/local/hmetal/cache/stitch";
+#else
+    return {};
+#endif
+}
+
+static std::string stitchKeyHex(const void* keyData, size_t keyLen) {
+    StitchHash128 h;
+    h.mix(kStitchCacheSalt, strlen(kStitchCacheSalt));
+    const uint64_t len64 = uint64_t(keyLen);
+    h.mix(&len64, sizeof(len64));
+    h.mix(keyData, keyLen);
+    return h.hex();
+}
+
+static bool stitchPayloadMagicOk(const uint8_t* p, size_t n) {
+    if (p == nullptr || n < 4) return false;
+    if (memcmp(p, "MTLB", 4) == 0) return true;
+    // Universal metallib (big-endian 0xCAFEBABE)
+    if (p[0] == 0xca && p[1] == 0xfe && p[2] == 0xba && p[3] == 0xbe) return true;
+    return false;
+}
+
+struct StitchCacheState {
+    std::mutex lock;
+    std::unordered_map<std::string, std::string> memo;
+    std::deque<std::string> order;
+    size_t memoBytes = 0;
+    std::atomic<uint64_t> totals[4]{};  // [0] memo hits, [1] disk hits, [2] misses, [3] corrupted
+};
+
+static StitchCacheState& stitchState() {
+    static auto* s = new StitchCacheState;
+    return *s;
+}
+
+static size_t stitchMemoLimit() {
+    if (const char* e = getenv("HM_STITCH_MEMO_MB"); e != nullptr && e[0] != '\0') {
+        return size_t(std::max(0, atoi(e))) << 20;
+    }
+    return (stitchEnvOn("HM_LOW_MEM", false) ? size_t(1) : size_t(8)) << 20;
+}
+
+static void stitchMemoPut(const std::string& hex, const std::string& payload) {
+    const size_t limit = stitchMemoLimit();
+    if (payload.empty() || payload.size() > limit) return;
+    StitchCacheState& s = stitchState();
+    std::lock_guard<std::mutex> g(s.lock);
+    auto existing = s.memo.find(hex);
+    if (existing != s.memo.end()) {
+        s.memoBytes -= existing->second.size();
+        existing->second = payload;
+        s.memoBytes += existing->second.size();
+    } else {
+        s.memoBytes += payload.size();
+        s.memo.emplace(hex, payload);
+        s.order.push_back(hex);
+    }
+    while (s.memoBytes > limit && !s.order.empty()) {
+        auto it = s.memo.find(s.order.front());
+        if (it != s.memo.end()) {
+            s.memoBytes -= it->second.size();
+            s.memo.erase(it);
+        }
+        s.order.pop_front();
+    }
+}
+
+static bool stitchWriteAtomic(const std::string& path, const std::string& data) {
+    static std::atomic<uint64_t> seq{0};
+    const size_t slash = path.rfind('/');
+    if (slash != std::string::npos) {
+        const std::string parent = path.substr(0, slash);
+        struct stat pst;
+        if (stat(parent.c_str(), &pst) != 0) stitchMkdirSticky(parent);
+    }
+    const std::string tmp = path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) return false;
+    (void)fchmod(fileno(f), 0644);
+    const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool stitchReadSealedFile(const std::string& path, std::string* outPayload, bool* wasCorrupt) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        return false;
+    }
+    std::string raw;
+    char chunk[65536];
+    for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) raw.append(chunk, n);
+    fclose(f);
+    const size_t bodySize = cacheSealedSize(raw);
+    if (bodySize < 16) {
+        if (wasCorrupt != nullptr) *wasCorrupt = true;
+        return false;
+    }
+    uint32_t hdr[4] = {};
+    memcpy(hdr, raw.data(), sizeof(hdr));
+    if (hdr[0] != kStitchCacheMagic || hdr[1] != kStitchCacheVersion || hdr[2] == 0 ||
+        size_t(hdr[2]) != bodySize - 16 || !stitchPayloadMagicOk(reinterpret_cast<const uint8_t*>(raw.data() + 16), hdr[2])) {
+        if (wasCorrupt != nullptr) *wasCorrupt = true;
+        return false;
+    }
+    outPayload->assign(raw.data() + 16, hdr[2]);
+    return true;
+}
+
+static bool stitchLoadFromDir(const std::string& dir, const std::string& hex, std::string* outPayload, bool* wasCorrupt) {
+    if (dir.empty() || hex.size() < 4) return false;
+    const std::string file = hex + ".stitch";
+    const std::string sharded = dir + "/" + hex.substr(0, 2) + "/" + file;
+    const std::string flat = dir + "/" + file;
+    if (stitchShardOn()) {
+        if (stitchReadSealedFile(sharded, outPayload, wasCorrupt)) return true;
+        return stitchReadSealedFile(flat, outPayload, wasCorrupt);
+    }
+    if (stitchReadSealedFile(flat, outPayload, wasCorrupt)) return true;
+    return stitchReadSealedFile(sharded, outPayload, wasCorrupt);
+}
+
+// Standard FIPS 180-4 SHA-256 for genuine MTLB HASH tags (no external crypto dependency).
+static void stitchSha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+    static constexpr uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    auto rotr = [](uint32_t x, unsigned n) -> uint32_t { return (x >> n) | (x << (32 - n)); };
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    auto process = [&](const uint8_t block[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            w[i] = (uint32_t(block[4 * i]) << 24) | (uint32_t(block[4 * i + 1]) << 16) |
+                   (uint32_t(block[4 * i + 2]) << 8) | uint32_t(block[4 * i + 3]);
+        }
+        for (int i = 16; i < 64; i++) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; i++) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+    size_t off = 0;
+    while (len - off >= 64) {
+        process(data + off);
+        off += 64;
+    }
+    uint8_t tail[128] = {};
+    const size_t rem = len - off;
+    if (rem > 0) memcpy(tail, data + off, rem);
+    tail[rem] = 0x80;
+    const size_t padLen = rem < 56 ? 64 : 128;
+    const uint64_t bits = uint64_t(len) * 8ull;
+    for (int i = 0; i < 8; i++) tail[padLen - 1 - i] = uint8_t(bits >> (8 * i));
+    process(tail);
+    if (padLen == 128) process(tail + 64);
+    for (int i = 0; i < 8; i++) {
+        out[4 * i] = uint8_t(h[i] >> 24);
+        out[4 * i + 1] = uint8_t(h[i] >> 16);
+        out[4 * i + 2] = uint8_t(h[i] >> 8);
+        out[4 * i + 3] = uint8_t(h[i]);
+    }
+}
+
+static void appendLe16(std::string& s, uint16_t v) {
+    const uint8_t b[2] = {uint8_t(v), uint8_t(v >> 8)};
+    s.append(reinterpret_cast<const char*>(b), 2);
+}
+static void appendLe32(std::string& s, uint32_t v) {
+    const uint8_t b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
+    s.append(reinterpret_cast<const char*>(b), 4);
+}
+static void appendLe64(std::string& s, uint64_t v) {
+    appendLe32(s, uint32_t(v));
+    appendLe32(s, uint32_t(v >> 32));
+}
+static void appendTag(std::string& s, const char fourcc[4], const void* data, uint16_t len) {
+    s.append(fourcc, 4);
+    appendLe16(s, len);
+    s.append(static_cast<const char*>(data), len);
+}
+
+}  // namespace
 }  // namespace hakios::metal::comp
+
+extern "C" {
+
+struct hakios_metal_stitch_fn {
+    const char* name;
+    uint8_t mtlb_type;
+    const void* bitcode;
+    size_t bitcode_size;
+};
+
+size_t hakios_metal_stitch_cache_load(const void* key_data, size_t key_len, void** out_data) {
+    using namespace hakios::metal::comp;
+    if (out_data != nullptr) *out_data = nullptr;
+    if (key_data == nullptr || key_len == 0 || !stitchEnvOn("HM_STITCH_CACHE", true)) return 0;
+    const std::string hex = stitchKeyHex(key_data, key_len);
+    StitchCacheState& s = stitchState();
+    {
+        std::lock_guard<std::mutex> g(s.lock);
+        auto it = s.memo.find(hex);
+        if (it != s.memo.end()) {
+            const size_t n = it->second.size();
+            if (out_data != nullptr) {
+                void* buf = malloc(n);
+                if (buf == nullptr) return 0;
+                memcpy(buf, it->second.data(), n);
+                *out_data = buf;
+            }
+            s.totals[0].fetch_add(1, std::memory_order_relaxed);
+            return n;
+        }
+    }
+    std::string payload;
+    bool corrupt = false;
+    const std::string wdir = stitchWritableDir();
+    bool hit = stitchLoadFromDir(wdir, hex, &payload, &corrupt);
+    if (!hit) {
+        const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+        for (const char* p = seed; !hit && p != nullptr && *p != '\0';) {
+            const char* colon = strchr(p, ':');
+            const std::string sd(p, colon != nullptr ? size_t(colon - p) : strlen(p));
+            p = colon != nullptr ? colon + 1 : nullptr;
+            if (!sd.empty()) hit = stitchLoadFromDir(sd + "/stitch", hex, &payload, &corrupt);
+        }
+    }
+    if (corrupt) s.totals[3].fetch_add(1, std::memory_order_relaxed);
+    if (!hit) {
+        s.totals[2].fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    stitchMemoPut(hex, payload);
+    const size_t n = payload.size();
+    if (out_data != nullptr) {
+        void* buf = malloc(n);
+        if (buf == nullptr) return 0;
+        memcpy(buf, payload.data(), n);
+        *out_data = buf;
+    }
+    s.totals[1].fetch_add(1, std::memory_order_relaxed);
+    return n;
+}
+
+int hakios_metal_stitch_cache_save(const void* key_data, size_t key_len, const void* metallib_data, size_t metallib_len) {
+    using namespace hakios::metal::comp;
+    if (key_data == nullptr || key_len == 0 || metallib_data == nullptr || metallib_len == 0 || metallib_len > 0x7fffffffu) {
+        return -1;
+    }
+    if (!stitchEnvOn("HM_STITCH_CACHE", true)) return -1;
+    if (!stitchPayloadMagicOk(static_cast<const uint8_t*>(metallib_data), metallib_len)) return -1;
+    const std::string hex = stitchKeyHex(key_data, key_len);
+    const std::string payload(static_cast<const char*>(metallib_data), metallib_len);
+    stitchMemoPut(hex, payload);
+    const std::string wdir = stitchWritableDir();
+    if (wdir.empty()) return 0;
+    stitchMkdirSticky(wdir);
+    const std::string file = hex + ".stitch";
+    const std::string path = stitchShardOn() ? (wdir + "/" + hex.substr(0, 2) + "/" + file) : (wdir + "/" + file);
+    if (stitchShardOn()) stitchMkdirSticky(wdir + "/" + hex.substr(0, 2));
+    std::string body;
+    body.reserve(16 + metallib_len + 8);
+    appendLe32(body, kStitchCacheMagic);
+    appendLe32(body, kStitchCacheVersion);
+    appendLe32(body, uint32_t(metallib_len));
+    appendLe32(body, 0u);
+    body.append(payload);
+    const std::string sealed = cacheSealed(std::move(body));
+    return stitchWriteAtomic(path, sealed) ? 0 : -1;
+}
+
+void hakios_metal_stitch_cache_totals(unsigned long long out[4]) {
+    using namespace hakios::metal::comp;
+    if (out == nullptr) return;
+    StitchCacheState& s = stitchState();
+    for (int i = 0; i < 4; i++) out[i] = (unsigned long long)s.totals[i].load(std::memory_order_relaxed);
+}
+
+void hakios_metal_stitch_cache_clear_memo(void) {
+    using namespace hakios::metal::comp;
+    StitchCacheState& s = stitchState();
+    std::lock_guard<std::mutex> g(s.lock);
+    s.memo.clear();
+    s.order.clear();
+    s.memoBytes = 0;
+}
+
+size_t hakios_metal_stitch_build_mtlb(const struct hakios_metal_stitch_fn* fns, size_t count, void** out_mtlb) {
+    using namespace hakios::metal::comp;
+    if (out_mtlb != nullptr) *out_mtlb = nullptr;
+    if (fns == nullptr || count == 0 || out_mtlb == nullptr) return 0;
+
+    std::string pubMeta, prvMeta, bitcode, entries;
+    std::string emptyMeta;
+    appendLe32(emptyMeta, 4u);
+    emptyMeta.append("ENDT", 4);
+
+    for (size_t i = 0; i < count; i++) {
+        if (fns[i].name == nullptr || fns[i].name[0] == '\0' || fns[i].bitcode == nullptr || fns[i].bitcode_size < 4) {
+            return 0;
+        }
+        const size_t nameLen = strlen(fns[i].name);
+        if (nameLen + 1 > 0xffffu) return 0;
+
+        const auto* raw = static_cast<const uint8_t*>(fns[i].bitcode);
+        const size_t rawLen = fns[i].bitcode_size;
+        std::string wrapped;
+        if (raw[0] == 0xde && raw[1] == 0xc0 && raw[2] == 0x17 && raw[3] == 0x0b) {
+            wrapped.assign(reinterpret_cast<const char*>(raw), rawLen);
+        } else if (raw[0] == 'B' && raw[1] == 'C' && raw[2] == 0xc0 && raw[3] == 0xde) {
+            wrapped.reserve(20 + rawLen);
+            appendLe32(wrapped, 0x0b17c0deu);
+            appendLe32(wrapped, 0u);
+            appendLe32(wrapped, 0x14u);
+            appendLe32(wrapped, uint32_t(rawLen));
+            appendLe32(wrapped, 0xffffffffu);
+            wrapped.append(reinterpret_cast<const char*>(raw), rawLen);
+        } else {
+            return 0;
+        }
+
+        const uint64_t pubOff = pubMeta.size();
+        const uint64_t prvOff = prvMeta.size();
+        const uint64_t bcOff = bitcode.size();
+        pubMeta.append(emptyMeta);
+        prvMeta.append(emptyMeta);
+        bitcode.append(wrapped);
+
+        uint8_t sha[32];
+        stitchSha256(reinterpret_cast<const uint8_t*>(wrapped.data()), wrapped.size(), sha);
+
+        std::string body;
+        appendTag(body, "NAME", fns[i].name, uint16_t(nameLen + 1));
+        appendTag(body, "TYPE", &fns[i].mtlb_type, 1);
+        appendTag(body, "HASH", sha, 32);
+        std::string mdsz;
+        appendLe64(mdsz, uint64_t(wrapped.size()));
+        appendTag(body, "MDSZ", mdsz.data(), 8);
+        std::string offt;
+        appendLe64(offt, pubOff);
+        appendLe64(offt, prvOff);
+        appendLe64(offt, bcOff);
+        appendTag(body, "OFFT", offt.data(), 24);
+        static const uint8_t vers[8] = {2, 0, 5, 0, 3, 0, 0, 0};
+        appendTag(body, "VERS", vers, 8);
+        body.append("ENDT", 4);
+
+        appendLe32(entries, uint32_t(4 + body.size()));
+        entries.append(body);
+    }
+
+    const uint64_t listOff = 0x58u;
+    const uint64_t listLen = entries.size();
+    const uint64_t pubOff = listOff + 4 + listLen + 4;
+    const uint64_t prvOff = pubOff + pubMeta.size();
+    const uint64_t bcOff = prvOff + prvMeta.size();
+    const uint64_t total = bcOff + bitcode.size();
+
+    std::string out;
+    out.reserve(size_t(total));
+    out.append("MTLB", 4);
+    appendLe16(out, 0x0001u);  // platform (iOS)
+    appendLe16(out, 2u);       // container major
+    appendLe16(out, 7u);       // container minor
+    out.push_back(0);          // file type: executable
+    out.push_back(char(0x82)); // OS: iOS
+    appendLe16(out, 16u);      // OS major
+    appendLe16(out, 0u);       // OS minor
+    appendLe64(out, total);
+    appendLe64(out, listOff);
+    appendLe64(out, listLen);
+    appendLe64(out, pubOff);
+    appendLe64(out, pubMeta.size());
+    appendLe64(out, prvOff);
+    appendLe64(out, prvMeta.size());
+    appendLe64(out, bcOff);
+    appendLe64(out, bitcode.size());
+    appendLe32(out, uint32_t(count));
+    out.append(entries);
+    out.append("ENDT", 4);
+    out.append(pubMeta);
+    out.append(prvMeta);
+    out.append(bitcode);
+
+    void* buf = malloc(out.size());
+    if (buf == nullptr) return 0;
+    memcpy(buf, out.data(), out.size());
+    *out_mtlb = buf;
+    return out.size();
+}
+
+}  // extern "C"
 
 #ifdef HAKIOS_METAL_MESA
 
 #include "compiler_internal.hpp"
 
-#include <algorithm>
-#include <atomic>
 #include <condition_variable>
-#include <cstdio>
-#include <cstdlib>
-#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
-#include <unordered_map>
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/trace.hpp"
@@ -73,14 +556,6 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // HAKIOS_METAL_MESA_ID, build.sh). A rebuild of the plug-in or a change elsewhere in the core then keeps the cache, so a
 // bundle swap no longer empties it. A forgotten bump is what HM_CACHE_VERIFY=N is for. HM_CACHE_KEY=build: the old
 // key, the hash of this file, the headers and the Mesa archives (HAKIOS_METAL_CACHE_BUILD), empty after any core change.
-#ifndef HAKIOS_METAL_CACHE_FORMAT
-#define HAKIOS_METAL_CACHE_FORMAT 12  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default); 11: GPU-55 Stage 2a (Kernel::threadgroupBasesUbo, numThreadgroupArgs, image/FP32 atomics, simd rotate/fill); 12: GPU-55 Stage 2b (Kernel::bindlessTex/Samp/bindlessArrays, dual TEX+IBO)
-#endif
-#ifndef HAKIOS_METAL_MESA_ID
-#define HAKIOS_METAL_MESA_ID "unknown-mesa"
-#endif
-#define HM_STR2(x) #x
-#define HM_STR(x) HM_STR2(x)
 const char* const kCacheFormat = "hm-stage-format " HM_STR(HAKIOS_METAL_CACHE_FORMAT) " mesa " HAKIOS_METAL_MESA_ID;
 #ifdef HAKIOS_METAL_CACHE_BUILD
 const char* const kCacheBuild = HAKIOS_METAL_CACHE_BUILD;
@@ -423,19 +898,28 @@ const PackEntry* lookupPackEntry(const MappedPack& p, uint32_t kind, uint64_t h0
 }
 }  // namespace
 
-bool seedPackFind(const std::string& seedDir, uint32_t kind, const std::string& name, std::string* outBlob) {
+bool seedPackView(const std::string& seedDir, uint32_t kind, const std::string& name, const uint8_t** outData, size_t* outSize) {
     uint64_t h0 = 0, h1 = 0;
     if (!extractNameHash(kind, name, &h0, &h1)) return false;
     std::shared_ptr<MappedPack> p = openSeedPack(seedDir);
     if (p == nullptr) return false;
     const PackEntry* e = lookupPackEntry(*p, kind, h0, h1);
     if (e == nullptr) return false;
-    if (outBlob != nullptr) outBlob->assign(reinterpret_cast<const char*>(p->base + e->offset), e->size);
+    if (outData != nullptr) *outData = p->base + e->offset;
+    if (outSize != nullptr) *outSize = e->size;
+    return true;
+}
+
+bool seedPackFind(const std::string& seedDir, uint32_t kind, const std::string& name, std::string* outBlob) {
+    const uint8_t* ptr = nullptr;
+    size_t sz = 0;
+    if (!seedPackView(seedDir, kind, name, &ptr, &sz)) return false;
+    if (outBlob != nullptr) outBlob->assign(reinterpret_cast<const char*>(ptr), sz);
     return true;
 }
 
 bool seedPackContains(const std::string& seedDir, uint32_t kind, const std::string& name) {
-    return seedPackFind(seedDir, kind, name, nullptr);
+    return seedPackView(seedDir, kind, name, nullptr, nullptr);
 }
 
 bool writeFileAtomically(const std::string& path, const std::string& data) {
@@ -545,8 +1029,8 @@ bool stageWithinLimits(const CompiledStage& c) {
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
-std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + cacheSealedSize(data)};
+std::unique_ptr<CompiledStage> stageCacheParseView(const uint8_t* data, size_t size) {
+    CacheReader r{data, data + cacheSealedSize(reinterpret_cast<const char*>(data), size)};
     auto s = std::make_unique<CompiledStage>();
     if (r.u32() != kCacheMagic || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
     s->words.resize(r.count(4));
@@ -596,6 +1080,10 @@ std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
     return s;
 }
 
+std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
+    return stageCacheParseView(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+}
+
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, std::string* blob, bool trusted) {
     std::string data;
     if (!cachePendingFind(path, &data)) {
@@ -638,8 +1126,16 @@ std::deque<std::string> gMemoOrder;
 size_t gMemoBytes = 0;
 bool memoOn() { return envOn("HM_STAGE_MEMO", true); }   // (read each time: the host tests turn it off and on)
 size_t memoLimit() {
-    static const size_t mb = [] { const char* e = getenv("HM_STAGE_MEMO_MB"); return e != nullptr && e[0] ? size_t(atoi(e)) : size_t(48); }();
-    return mb << 20;
+    if (const char* e = getenv("HM_STAGE_MEMO_MB"); e != nullptr && e[0] != 0) return size_t(std::max(0, atoi(e))) << 20;
+    return (envOn("HM_LOW_MEM", false) ? size_t(2) : size_t(48)) << 20;   // (GPU-54 G1.3) tight 2 MiB cap under HM_LOW_MEM=1
+}
+size_t memoClear() {
+    std::lock_guard<std::mutex> g(gMemoLock);
+    const size_t freed = gMemoBytes;
+    gMemo.clear();
+    gMemoOrder.clear();
+    gMemoBytes = 0;
+    return freed;
 }
 std::shared_ptr<const std::string> memoBlobFind(const std::string& key) {
     if (!memoOn() || key.empty()) return nullptr;
@@ -659,13 +1155,14 @@ std::unique_ptr<CompiledStage> memoFind(const std::string& key) {
     return stageCacheParse(*blob);
 }
 void memoKeep(const std::string& key, std::string blob) {
-    if (!memoOn() || key.empty() || blob.size() > memoLimit()) return;
+    const size_t limit = memoLimit();
+    if (!memoOn() || key.empty() || blob.size() > limit) return;
     std::lock_guard<std::mutex> g(gMemoLock);
     if (gMemo.count(key) != 0) return;
     gMemoBytes += blob.size();
     gMemo.emplace(key, std::make_shared<const std::string>(std::move(blob)));
     gMemoOrder.push_back(key);
-    while (gMemoBytes > memoLimit() && !gMemoOrder.empty()) {
+    while (gMemoBytes > limit && !gMemoOrder.empty()) {
         auto it = gMemo.find(gMemoOrder.front());
         if (it != gMemo.end()) {
             gMemoBytes -= it->second->size();
@@ -848,18 +1345,19 @@ FnCacheState& fnCacheState() {
     return *s;
 }
 size_t fnMemoLimit() {
-    static const size_t mb = [] { const char* e = getenv("HM_FN_MEMO_MB"); return e != nullptr && e[0] ? size_t(atoi(e)) : size_t(16); }();
-    return mb << 20;
+    if (const char* e = getenv("HM_FN_MEMO_MB"); e != nullptr && e[0] != 0) return size_t(std::max(0, atoi(e))) << 20;
+    return (envOn("HM_LOW_MEM", false) ? size_t(1) : size_t(16)) << 20;   // (GPU-54 G1.3) tight 1 MiB cap under HM_LOW_MEM=1
 }
 void fnMemoPut(const std::string& hex, const std::string& blob) {
-    if (blob.size() > fnMemoLimit()) return;
+    const size_t limit = fnMemoLimit();
+    if (blob.size() > limit) return;
     FnCacheState& s = fnCacheState();
     std::lock_guard<std::mutex> g(s.lock);
     if (s.memo.count(hex) != 0) return;
     s.memoBytes += blob.size();
     s.memo.emplace(hex, blob);
     s.order.push_back(hex);
-    while (s.memoBytes > fnMemoLimit() && !s.order.empty()) {
+    while (s.memoBytes > limit && !s.order.empty()) {
         auto it = s.memo.find(s.order.front());
         if (it != s.memo.end()) {
             s.memoBytes -= it->second.size();
@@ -867,6 +1365,15 @@ void fnMemoPut(const std::string& hex, const std::string& blob) {
         }
         s.order.pop_front();
     }
+}
+size_t fnMemoClear() {
+    FnCacheState& s = fnCacheState();
+    std::lock_guard<std::mutex> g(s.lock);
+    const size_t freed = s.memoBytes;
+    s.memo.clear();
+    s.order.clear();
+    s.memoBytes = 0;
+    return freed;
 }
 }  // namespace
 
@@ -945,19 +1452,27 @@ bool fnCacheLoad(const void* key, size_t keyLen, std::string* outBlob) {
     }
     const int64_t t0 = hakios::trace::nowNs();
     std::string blob;
-    // 1. mmap'd packed seed (kind=2): zero-syscall RAM binary search
+    // 1. mmap'd packed seed (kind=2): zero-syscall RAM binary search (zero-copy view; under HM_LOW_MEM=1 avoid duplicating clean mmap pages into dirty heap memo)
     const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+    const bool lowMem = envOn("HM_LOW_MEM", false);
     for (const char* p = seed; p != nullptr && *p != 0;) {
         const char* colon = strchr(p, ':');
         const std::string sd(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (sd.empty()) continue;
-        if (seedPackFind(sd, 2, hex, &blob)) {
+        const uint8_t* ptr = nullptr;
+        size_t sz = 0;
+        if (seedPackView(sd, 2, hex, &ptr, &sz)) {
             const int64_t dur = hakios::trace::nowNs() - t0;
             s.totals[1].fetch_add(1, std::memory_order_relaxed);
             s.totals[3].fetch_add(uint64_t(dur), std::memory_order_relaxed);
-            fnMemoPut(hex, blob);
-            if (outBlob != nullptr) *outBlob = std::move(blob);
+            if (!lowMem) {
+                std::string copy(reinterpret_cast<const char*>(ptr), sz);
+                fnMemoPut(hex, copy);
+                if (outBlob != nullptr) *outBlob = std::move(copy);
+            } else if (outBlob != nullptr) {
+                outBlob->assign(reinterpret_cast<const char*>(ptr), sz);
+            }
             return true;
         }
     }
@@ -1021,6 +1536,10 @@ void fnCacheSave(const void* key, size_t keyLen, const void* blob, size_t blobLe
 void fnCacheTotals(uint64_t out[4]) {
     FnCacheState& s = fnCacheState();
     for (int i = 0; i < 4; i++) out[i] = s.totals[i].load(std::memory_order_relaxed);
+}
+
+size_t trimCompilerCaches() {
+    return comp::memoClear() + fnMemoClear();
 }
 
 // --- (GPU-55 G1.6) MTLBinaryArchive serialized container & lookup store ---------------------------------

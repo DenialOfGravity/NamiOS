@@ -1932,6 +1932,7 @@ static const struct nami_cpufreq_ops sweet_cpufreq_ops = {
 	.ndom    = sweet_cpufreq_ndom,
 	.cpu_dom = sweet_cpufreq_cpu_dom,
 	.boost   = sweet_cpufreq_boost,
+	.bcl_cap = sweet_cpufreq_bcl_cap,
 };
 
 static void

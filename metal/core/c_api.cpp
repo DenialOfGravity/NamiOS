@@ -668,6 +668,7 @@ hakios_metal_cb* hakios_metal_cb_new(hakios_metal_queue* q) {
     if (!hakios::metal::framecap::active()) hakios::metal::framecap::pollTriggerOnCommit();
     auto* r = new hakios_metal_cb;
     r->cb = q->queue->commandBuffer();
+    r->queue = q->queue;
     r->deferrer = q->deferrer;
     if (r->cb->capEnsureAttached()) {
         hakios::metal::framecap::CallRecord cr;
@@ -1939,6 +1940,58 @@ static std::shared_ptr<CompiledProgram> programForYcbcr(hakios_metal_program* p,
     return out;
 }
 
+// (GPU-55 G3.8) Lazily compile/cache a SSBO vertex-pulling variant when any active vertex buffer has stride > 4095
+// (exceeding A620's 12-bit VFD_FETCH_STRIDE limit). Strides <= 4095 never enter this function.
+static std::shared_ptr<CompiledProgram> programForVertexPull(hakios_metal_program* p, uint8_t rot, uint32_t pullMask,
+                                                             const YcbcrLowering* yc, std::string* why) {
+    if (p == nullptr || pullMask == 0) return p != nullptr ? p->program : nullptr;
+    if (p->rot == nullptr || p->rot->vsBitcode.empty() || p->rot->fsBitcode.empty()) {
+        *why = "vertex pulling (stride > 4095) requires program bitcode";
+        return nullptr;
+    }
+    const VertexDescriptor& vd = p->program->program.vertexDescriptor;
+    const YcbcrLowering ycVal = yc != nullptr ? *yc : YcbcrLowering{};
+    ProgramRotCache& rc = *p->rot;
+    std::lock_guard<std::mutex> g(rc.lock);
+    for (const ProgramRotCache::PullVariant& v : rc.pullVariants) {
+        if (v.pullMask == pullMask && v.rot == rot && v.yc == ycVal && memcmp(&v.vd, &vd, sizeof(vd)) == 0) {
+            return v.prog;
+        }
+    }
+    std::optional<LinkedScope> scope;
+    if (!rc.linked.empty()) scope.emplace(rc.linked);
+    VertexPullSpec spec{};
+    spec.pullMask = pullMask;
+    spec.vd = vd;
+    Program::VertexPullInfo pullInfo{};
+    std::shared_ptr<CompiledStage> vs = compileStageWithVertexPull(rc.vsBitcode.data(), rc.vsBitcode.size(), spec, &pullInfo, why,
+                                                                   rc.vsConstants, 0, rot);
+    if (vs == nullptr) return nullptr;
+    const uint32_t fsIboBase = vs->stage.k.numIbos;
+    const Stage& baseFs = p->program->fs->stage;
+    const uint8_t fsRot = (rot != 0 && (baseFs.fragCoordRegid != a6xx::kRegidNone || baseFs.needPixlod != 0 || baseFs.needFullQuad != 0)) ? rot : 0;
+    std::shared_ptr<CompiledStage> fs =
+        (fsIboBase == rc.fsIboBase && fsRot == 0 && !ycVal.any())
+            ? p->program->fs
+            : std::shared_ptr<CompiledStage>(compileStage(rc.fsBitcode.data(), rc.fsBitcode.size(), why, rc.fsConstants, fsIboBase,
+                                                          rc.hasKnown ? &rc.known : nullptr, fsRot, ycVal.any() ? &ycVal : nullptr));
+    if (fs == nullptr) return nullptr;
+    std::unique_ptr<CompiledProgram> linked = linkProgram(std::move(vs), std::move(fs), PixelFormat(p->color), why);
+    if (linked == nullptr) return nullptr;
+    const Program& was = p->program->program;
+    linked->program.vertexDescriptor = was.vertexDescriptor;
+    linked->program.vertexPull = pullInfo;
+    linked->program.blend = was.blend;
+    for (uint32_t i = 0; i + 1 < kMaxColorOutputs; i++) linked->program.moreBlend[i] = was.moreBlend[i];
+    linked->program.samples = was.samples;
+    linked->program.alphaToCoverage = was.alphaToCoverage;
+    linked->program.alphaToOne = was.alphaToOne;
+    linked->program.rasterDiscard = was.rasterDiscard;
+    std::shared_ptr<CompiledProgram> out = std::move(linked);
+    rc.pullVariants.push_back(ProgramRotCache::PullVariant{pullMask, rot, ycVal, vd, out});
+    return out;
+}
+
 
 // the pass's texture objects, alive until the GPU is done with them, whatever the caller frees meanwhile
 // (ws-hm-plugcpu) HM_PLUG_FAST: the same, each object once a command buffer
@@ -1981,7 +2034,8 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
                hakios_metal_buffer* indexBuffer, unsigned indexType, uint64_t indexOffset, int baseVertex, unsigned baseInstance,
                hakios_metal_buffer* const* vsBuffers, const uint64_t* vsOffsets, unsigned vsCount, hakios_metal_buffer* const* fsBuffers,
                const uint64_t* fsOffsets, unsigned fsCount, hakios_metal_texture* const* fsTextures, unsigned fsTextureCount,
-               hakios_metal_sampler* const* fsSamplers, unsigned fsSamplerCount) {
+               hakios_metal_sampler* const* fsSamplers, unsigned fsSamplerCount,
+               const Draw::TessDraw* tessDraw = nullptr) {
     // an indirect draw's words in place of the counts (hakios_metal_cb_set_indirect): taken first, so that this draw
     // alone has them whether it is drawn or refused
     std::shared_ptr<Buffer> indirect = std::move(cb->indirect);
@@ -2096,6 +2150,63 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         cb->cb->refuse(whyYc);
         return -1;
     }
+    // (GPU-55 G3.7) Lazily synthesize VS/HS for post-tessellation render pipelines if not already compiled
+    if ((*progRef)->program.tess.enabled && !(*progRef)->program.tess.hasSynthesized) {
+        std::string whyTess;
+        Program& mp = (*progRef)->program;
+        if (!compileTessPipelineStages(*(*progRef)->vs, mp.vertexDescriptor, mp.tess.config, &mp.tess, &whyTess)) {
+            failed(whyTess);
+            cb->cb->refuse(whyTess);
+            return -1;
+        }
+    }
+    // (GPU-55 G3.8) Check if any active vertex attribute's effective stride exceeds A620's 12-bit VFD_FETCH_STRIDE (4095);
+    // if so, switch to a lazily compiled SSBO vertex-pulling variant. Strides <= 4095 skip this completely.
+    if (!(*progRef)->program.tess.enabled) {
+        constexpr uint32_t kVertAttribGeneric0 = 15;   // Mesa 25.0.7 VERT_ATTRIB_GENERIC0 (matches render_encode.cpp)
+        uint32_t pullMask = 0;
+        const Stage& baseVs = (*progRef)->program.vs;
+        const VertexDescriptor& vd = (*progRef)->program.vertexDescriptor;
+        for (uint32_t i = 0; i < baseVs.numInputs; i++) {
+            const StageInput& in = baseVs.inputs[i];
+            if (in.sysval || in.regid == a6xx::kRegidNone) continue;
+            if (in.slot < kVertAttribGeneric0 || in.slot - kVertAttribGeneric0 >= kMaxVertexAttributes) continue;
+            const uint32_t loc = in.slot - kVertAttribGeneric0;
+            const VertexAttribute& a = vd.attributes[loc];
+            if (a.format == VertexFormat::kInvalid || a.bufferIndex >= kMaxVertexBuffers) continue;
+            const VertexLayout& l = vd.layouts[a.bufferIndex];
+            if (l.step == VertexStep::kConstant) continue;
+            const uint32_t effStride = ((cb->vsStrideMask >> a.bufferIndex) & 1u) ? cb->vsStrides[a.bufferIndex] : l.stride;
+            if ((effStride != kVertexStrideDynamic && effStride > 0xfffu) || a.offset > 0xfffu) {
+                pullMask |= (1u << loc);
+            }
+        }
+        if (pullMask != 0) {
+            std::shared_ptr<CompiledProgram> oldProg = *progRef;
+            std::string whyPull;
+            progOwned = programForVertexPull(p, rp.rotation, pullMask, yc.any() ? &yc : nullptr, &whyPull);
+            if (progOwned == nullptr) {
+                failed(whyPull);
+                cb->cb->refuse(whyPull);
+                return -1;
+            }
+            progRef = &progOwned;
+            for (const auto& [index, _] : oldProg->vs->inlineSamplers) {
+                if (index < vsb.samplers.size()) vsb.samplers[index] = nullptr;
+            }
+            for (const auto& [index, _] : oldProg->fs->inlineSamplers) {
+                if (index < fsb.samplers.size()) fsb.samplers[index] = nullptr;
+            }
+            for (const auto& [index, sampler] : (*progRef)->vs->inlineSamplers) {
+                if (vsb.samplers.size() <= index) vsb.samplers.resize(index + 1, nullptr);
+                vsb.samplers[index] = &sampler;
+            }
+            for (const auto& [index, sampler] : (*progRef)->fs->inlineSamplers) {
+                if (fsb.samplers.size() <= index) fsb.samplers.resize(index + 1, nullptr);
+                fsb.samplers[index] = &sampler;
+            }
+        }
+    }
     // what MTLRenderCommandEncoder's default viewport covers: the first attachment the pass has, colour before depth
     // (a depth-only pass's is the depth texture)
     const Texture* target = rp.color0;
@@ -2143,6 +2254,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         d.fillMode = pass->fill_mode;   // (GPU-44)
         d.depthClamp = pass->depth_clamp != 0;
         if (pass->line_width > 0) d.lineWidth = pass->line_width;
+        if (pass->point_size > 0) d.pointSize = pass->point_size;   // (GPU-55 G3.11)
         if (pass->stencil_state_set) {
             auto face = [](const hakios_metal_render_pass::hakios_metal_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};
@@ -2160,11 +2272,75 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
+    // (GPU-55 G3.8) Copy dynamic vertex attribute strides from encoder state.
+    d.vertexStrideMask = cb->vsStrideMask;
+    if (d.vertexStrideMask != 0) {
+        for (uint32_t i = 0; i < kMaxVertexBuffers; i++) d.vertexStrides[i] = cb->vsStrides[i];
+    }
+    // (GPU-55 G3.7) Attach hardware tessellation draw parameters from encoder + drawPatches call.
+    if (tessDraw != nullptr) {
+        d.tess = *tessDraw;
+        d.tess.factorBuffer = cb->tessFactorBuffer.get();
+        d.tess.factorOffset = cb->tessFactorOffset;
+        d.tess.factorInstanceStride = cb->tessFactorInstanceStride;
+        d.tess.factorScale = cb->tessFactorScale;
+        if (cb->tessFactorBuffer != nullptr) cb->cb->keepOnce(cb->tessFactorBuffer);
+    }
     {
         prof::Scope tCore(prof::kDeferCoreDraw);
-        if (!cb->cb->draw((*progRef)->program, rp, d, vsb, fsb)) {
-            failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
-            return -1;
+        if (cb->ampCount <= 1) {
+            if (!cb->cb->draw((*progRef)->program, rp, d, vsb, fsb)) {
+                failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+                return -1;
+            }
+        } else {
+            // (GPU-55 G3.10) Multiview vertex amplification: expand draw across cb->ampCount views (2..4),
+            // feeding [[amplification_id]] / [[amplification_count]] and per-view viewport/RT-array offsets.
+            const uint32_t nViews = std::min<uint32_t>(cb->ampCount, 4u);
+            uint32_t clearedSlicesMask = 0;
+            for (uint32_t v = 0; v < nViews; v++) {
+                Draw dv = d;
+                dv.amplificationId = v;
+                dv.amplificationCount = nViews;
+                dv.ampViewportOffset = cb->ampVpOff[v];
+                dv.ampLayerOffset = cb->ampRtOff[v];
+                if (v > 0) dv.visibilityReset = false;
+                if (viewports != nullptr && !(*progRef)->program.vs.writesViewport && viewports->count > 0) {
+                    const uint32_t vpIdx = std::min(dv.ampViewportOffset, viewports->count - 1);
+                    dv.viewport = viewports->viewport[vpIdx];
+                    if (dv.ampViewportOffset < viewports->scissors) {
+                        dv.scissor = viewports->scissor[dv.ampViewportOffset];
+                    }
+                }
+                RenderPass rpv = rp;
+                auto hasMultiSlices = [](const Texture* t) {
+                    return t != nullptr && (t->type() == TextureType::k2DArray || t->type() == TextureType::kCube ||
+                                            t->type() == TextureType::kCubeArray || t->type() == TextureType::k3D ||
+                                            t->type() == TextureType::k2DMultisampleArray);
+                };
+                if (rpv.arrayLength == 0 && !(*progRef)->program.vs.writesLayer && dv.ampLayerOffset != 0) {
+                    if (hasMultiSlices(rpv.color0)) rpv.slice += dv.ampLayerOffset;
+                    for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+                        if (hasMultiSlices(rpv.more[i].texture)) rpv.more[i].slice += dv.ampLayerOffset;
+                    }
+                    if (hasMultiSlices(rpv.depth)) rpv.depthSlice += dv.ampLayerOffset;
+                }
+                const uint32_t sliceKey = (rpv.slice < 32) ? (1u << rpv.slice) : 0u;
+                const bool spendClears = (v > 0) && (rpv.arrayLength > 0 || (clearedSlicesMask & sliceKey) != 0);
+                if (spendClears) {
+                    if (rpv.load == LoadAction::kClear) rpv.load = LoadAction::kLoad;
+                    for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+                        if (rpv.more[i].load == LoadAction::kClear) rpv.more[i].load = LoadAction::kLoad;
+                    }
+                    if (rpv.depthLoad == LoadAction::kClear) rpv.depthLoad = LoadAction::kLoad;
+                    if (rpv.stencilLoad == LoadAction::kClear) rpv.stencilLoad = LoadAction::kLoad;
+                }
+                clearedSlicesMask |= sliceKey;
+                if (!cb->cb->draw((*progRef)->program, rpv, dv, vsb, fsb)) {
+                    failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+                    return -1;
+                }
+            }
         }
     }
     if (fast) {   // (ws-hm-plugcpu) what follows, each object once a command buffer
@@ -2466,6 +2642,12 @@ void hakios_metal_cb_encoder_end(hakios_metal_cb* cb) {   // (redfin memless)
         markPosted(cb);
         return cb->deferrer->postEncoderEnd(cb->pending, cb);
     }
+    cb->vsStrideMask = 0;
+    cb->ampCount = 1;
+    cb->tessFactorBuffer.reset();
+    cb->tessFactorOffset = 0;
+    cb->tessFactorInstanceStride = 0;
+    cb->tessFactorScale = 1.0f;
     cb->cb->encoderEnd();
 }
 
@@ -2529,7 +2711,15 @@ void runDeferredDraw(uint8_t kind, hakios_metal_cb* cb, DrawPost* j) {
                                                       c->fsSamplers.get(), j->fsSamplerCount));
     }
 }
-void runDeferredEncoderEnd(hakios_metal_cb* cb) { cb->cb->encoderEnd(); }
+void runDeferredEncoderEnd(hakios_metal_cb* cb) {
+    cb->vsStrideMask = 0;
+    cb->ampCount = 1;
+    cb->tessFactorBuffer.reset();
+    cb->tessFactorOffset = 0;
+    cb->tessFactorInstanceStride = 0;
+    cb->tessFactorScale = 1.0f;
+    cb->cb->encoderEnd();
+}
 void runDeferredCommit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
     hakios_metal_cb_commit(cb, callback, context);
 }
@@ -2755,6 +2945,643 @@ void hakios_metal_cb_use_texture(hakios_metal_cb* cb, hakios_metal_texture* t, i
     };
     if (deferring(cb)) { markPosted(cb); cb->deferrer->post(cb->pending, std::move(fn)); }
     else fn();
+}
+
+// --- (GPU-55 G3.5) Counter sample buffer timestamps -------------------------------------------------------
+int hakios_metal_cb_sample_timestamp(hakios_metal_cb* cb, hakios_metal_buffer* buf, uint32_t sample_index, int barrier) {
+    if (cb == nullptr || buf == nullptr) {
+        failed("sample_timestamp with null command buffer or counter buffer");
+        return -1;
+    }
+    if (deferring(cb)) {
+        std::shared_ptr<Buffer> b = liveBuf(buf);
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [cb, b = std::move(b), sample_index, barrier] {
+            hakios_metal_buffer bh{b};
+            refusedThere(cb, hakios_metal_cb_sample_timestamp(cb, &bh, sample_index, barrier));
+        });
+        return 0;
+    }
+    syncAll(cb);
+    std::shared_ptr<Buffer> bl = liveBuf(buf);
+    if (bl == nullptr || cb->queue == nullptr) {
+        failed("sample_timestamp with unmaterialized buffer or missing queue");
+        return -1;
+    }
+    std::string why;
+    if (!render::recordTimestampSample(*cb->queue, *cb->cb, bl, sample_index, barrier != 0, &why)) {
+        failed(why);
+        cb->cb->refuseWork(why);
+        return -1;
+    }
+    return 0;
+}
+
+uint64_t hakios_metal_resolve_timestamp_ticks(uint64_t raw_ticks) {
+    return render::resolveTimestampTicks(raw_ticks);
+}
+
+int hakios_metal_device_sample_timestamps(hakios_metal_device* dev, uint64_t* cpu_ns, uint64_t* gpu_ns) {
+    if (dev == nullptr || dev->gpu == nullptr) {
+        failed("sample_timestamps on null device");
+        return -1;
+    }
+    const int64_t t0 = dev->gpu->transport().nowNs();
+    uint64_t ticks = 0;
+    const int err = dev->gpu->param(kParamTimestamp, &ticks);
+    const int64_t t1 = dev->gpu->transport().nowNs();
+    const uint64_t cpuMid = (t0 >= 0 && t1 >= t0) ? uint64_t(t0 + (t1 - t0) / 2) : uint64_t(t1 > 0 ? t1 : 0);
+    if (cpu_ns != nullptr) *cpu_ns = cpuMid;
+    if (err != 0 || ticks == 0) {
+        if (gpu_ns != nullptr) *gpu_ns = cpuMid;
+        return 0;
+    }
+    if (gpu_ns != nullptr) {
+        *gpu_ns = uint64_t((static_cast<unsigned __int128>(ticks) * 625u) / 12u);
+    }
+    return 0;
+}
+
+// --- (GPU-55 G3.7) Hardware tessellation (Adreno 620 HS/DS/TFB) -------------------------------------------
+int hakios_metal_program_set_tessellation(hakios_metal_program* p, unsigned partition_mode,
+                                          unsigned max_tessellation_factor, int factor_scale_enabled,
+                                          unsigned factor_format, unsigned cp_index_type,
+                                          unsigned factor_step_function, unsigned output_winding) {
+    if (p == nullptr || p->program == nullptr) {
+        failed("set_tessellation on null program");
+        return -1;
+    }
+    if (partition_mode > 3 || max_tessellation_factor == 0 || max_tessellation_factor > 64 ||
+        factor_format != 0 || cp_index_type > 2 || factor_step_function > 3 || output_winding > 1) {
+        failed("invalid tessellation pipeline descriptor parameters");
+        return -1;
+    }
+    TessConfig cfg{};
+    cfg.partitionMode = TessPartitionMode(partition_mode);
+    cfg.maxTessellationFactor = max_tessellation_factor;
+    cfg.factorScaleEnabled = factor_scale_enabled != 0;
+    cfg.factorFormat = factor_format;
+    cfg.cpIndexType = cp_index_type;
+    cfg.factorStep = TessFactorStep(factor_step_function);
+    cfg.outputWinding = output_winding;
+    Program& mp = p->program->program;
+    mp.tess.config = cfg;
+    mp.tess.hasSynthesized = false;
+    if (mp.tess.enabled && p->program->vs != nullptr) {
+        std::string why;
+        if (!compileTessPipelineStages(*p->program->vs, mp.vertexDescriptor, cfg, &mp.tess, &why)) {
+            failed(why);
+            return -1;
+        }
+    }
+    if (p->rot != nullptr) p->rot->invalidate();
+    return 0;
+}
+
+int hakios_metal_program_is_tessellation(hakios_metal_program* p) {
+    return (p != nullptr && p->program != nullptr && p->program->program.tess.enabled) ? 1 : 0;
+}
+
+void hakios_metal_cb_set_tessellation_factor_buffer(hakios_metal_cb* cb, hakios_metal_buffer* buffer,
+                                                    uint64_t offset, unsigned instance_stride) {
+    if (cb == nullptr) return;
+    std::shared_ptr<Buffer> buf = buffer != nullptr ? liveBuf(buffer) : nullptr;
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, buf = std::move(buf), offset, instance_stride] {
+            cb->tessFactorBuffer = buf;
+            cb->tessFactorOffset = offset;
+            cb->tessFactorInstanceStride = instance_stride;
+        });
+    }
+    cb->tessFactorBuffer = std::move(buf);
+    cb->tessFactorOffset = offset;
+    cb->tessFactorInstanceStride = instance_stride;
+}
+
+void hakios_metal_cb_set_tessellation_factor_scale(hakios_metal_cb* cb, float scale) {
+    if (cb == nullptr) return;
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, scale] { cb->tessFactorScale = scale; });
+    }
+    cb->tessFactorScale = scale;
+}
+
+static int drawPatchesImpl(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios_metal_render_pass* pass,
+                           const struct hakios_metal_viewport* viewport, const struct hakios_metal_scissor* scissor,
+                           unsigned cp_count, unsigned patch_start, unsigned patch_count,
+                           hakios_metal_buffer* patch_index_buffer, uint64_t patch_index_offset,
+                           hakios_metal_buffer* cp_index_buffer, uint64_t cp_index_offset,
+                           unsigned instance_count, unsigned base_instance,
+                           hakios_metal_buffer* const* vs_buffers, const uint64_t* vs_offsets, unsigned vs_count,
+                           hakios_metal_buffer* const* fs_buffers, const uint64_t* fs_offsets, unsigned fs_count,
+                           hakios_metal_texture* const* fs_textures, unsigned fs_texture_count,
+                           hakios_metal_sampler* const* fs_samplers, unsigned fs_sampler_count) {
+    if (cb == nullptr || p == nullptr || p->program == nullptr) {
+        failed("draw_patches with null command buffer or program");
+        return -1;
+    }
+    if (deferring(cb)) {
+        auto c = std::make_shared<DrawCopy>();
+        c->take(p, pass, viewport, scissor, vs_buffers, vs_offsets, vs_count, fs_buffers, fs_offsets, fs_count,
+                fs_textures, fs_texture_count, fs_samplers, fs_sampler_count);
+        std::shared_ptr<Buffer> piBuf = patch_index_buffer != nullptr ? liveBuf(patch_index_buffer) : nullptr;
+        std::shared_ptr<Buffer> cpBuf = cp_index_buffer != nullptr ? liveBuf(cp_index_buffer) : nullptr;
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [=] {
+            hakios_metal_buffer piWrap(piBuf), cpWrap(cpBuf);
+            refusedThere(cb, drawPatchesImpl(cb, &c->program, c->pass.get(), c->vp(), c->sc(),
+                                             cp_count, patch_start, patch_count,
+                                             piBuf ? &piWrap : nullptr, patch_index_offset,
+                                             cpBuf ? &cpWrap : nullptr, cp_index_offset,
+                                             instance_count, base_instance,
+                                             c->vs.get(), c->vso(), vs_count,
+                                             c->fs.get(), c->fso(), fs_count,
+                                             c->fsTextures.get(), fs_texture_count,
+                                             c->fsSamplers.get(), fs_sampler_count));
+        });
+        return 0;
+    }
+    std::shared_ptr<Buffer> piBuf = patch_index_buffer != nullptr ? liveBuf(patch_index_buffer) : nullptr;
+    if (piBuf != nullptr) cb->cb->keepOnce(piBuf);
+    Draw::TessDraw td{};
+    td.enabled = true;
+    td.patchControlPoints = cp_count;
+    td.patchStart = patch_start;
+    td.patchCount = patch_count;
+    td.patchIndexBuffer = piBuf.get();
+    td.patchIndexOffset = patch_index_offset;
+    unsigned indexType = 0;   // UInt16
+    if (cp_index_buffer != nullptr) {
+        const uint32_t cpType = p->program->program.tess.config.cpIndexType;
+        if (cpType == 2) indexType = 1;        // MTLTessellationControlPointIndexTypeUInt32 -> MTLIndexTypeUInt32
+        else if (cpType == 1) indexType = 0;   // MTLTessellationControlPointIndexTypeUInt16 -> MTLIndexTypeUInt16
+        else {
+            failed("drawIndexedPatches requires tessellationControlPointIndexType UInt16 or UInt32");
+            cb->cb->refuse(lastError);
+            return -1;
+        }
+    }
+    const int r = drawCommon(cb, p, pass, viewport, scissor, 3 /* kTriangle */, 0, 0, instance_count,
+                             cp_index_buffer, indexType, cp_index_offset, 0, base_instance,
+                             vs_buffers, vs_offsets, vs_count,
+                             fs_buffers, fs_offsets, fs_count,
+                             fs_textures, fs_texture_count, fs_samplers, fs_sampler_count, &td);
+    if (r == 0 && cp_index_buffer != nullptr) cb->cb->keepOnce(liveBuf(cp_index_buffer));
+    return r;
+}
+
+int hakios_metal_cb_draw_patches(hakios_metal_cb* cb, hakios_metal_program* program,
+                                 const struct hakios_metal_render_pass* pass, const struct hakios_metal_viewport* viewport,
+                                 const struct hakios_metal_scissor* scissor,
+                                 unsigned cp_count, unsigned patch_start, unsigned patch_count,
+                                 hakios_metal_buffer* patch_index_buffer, uint64_t patch_index_offset,
+                                 unsigned instance_count, unsigned base_instance,
+                                 hakios_metal_buffer* const* vs_buffers, const uint64_t* vs_offsets, unsigned vs_count,
+                                 hakios_metal_buffer* const* fs_buffers, const uint64_t* fs_offsets, unsigned fs_count,
+                                 hakios_metal_texture* const* fs_textures, unsigned fs_texture_count,
+                                 hakios_metal_sampler* const* fs_samplers, unsigned fs_sampler_count) {
+    return drawPatchesImpl(cb, program, pass, viewport, scissor, cp_count, patch_start, patch_count,
+                           patch_index_buffer, patch_index_offset, nullptr, 0, instance_count, base_instance,
+                           vs_buffers, vs_offsets, vs_count, fs_buffers, fs_offsets, fs_count,
+                           fs_textures, fs_texture_count, fs_samplers, fs_sampler_count);
+}
+
+int hakios_metal_cb_draw_indexed_patches(hakios_metal_cb* cb, hakios_metal_program* program,
+                                         const struct hakios_metal_render_pass* pass, const struct hakios_metal_viewport* viewport,
+                                         const struct hakios_metal_scissor* scissor,
+                                         unsigned cp_count, unsigned patch_start, unsigned patch_count,
+                                         hakios_metal_buffer* patch_index_buffer, uint64_t patch_index_offset,
+                                         hakios_metal_buffer* cp_index_buffer, uint64_t cp_index_offset,
+                                         unsigned instance_count, unsigned base_instance,
+                                         hakios_metal_buffer* const* vs_buffers, const uint64_t* vs_offsets, unsigned vs_count,
+                                         hakios_metal_buffer* const* fs_buffers, const uint64_t* fs_offsets, unsigned fs_count,
+                                         hakios_metal_texture* const* fs_textures, unsigned fs_texture_count,
+                                         hakios_metal_sampler* const* fs_samplers, unsigned fs_sampler_count) {
+    return drawPatchesImpl(cb, program, pass, viewport, scissor, cp_count, patch_start, patch_count,
+                           patch_index_buffer, patch_index_offset, cp_index_buffer, cp_index_offset, instance_count, base_instance,
+                           vs_buffers, vs_offsets, vs_count, fs_buffers, fs_offsets, fs_count,
+                           fs_textures, fs_texture_count, fs_samplers, fs_sampler_count);
+}
+
+// --- (GPU-55 G3.8) Dynamic vertex attribute strides -------------------------------------------------------
+void hakios_metal_cb_set_vertex_strides(hakios_metal_cb* cb, const uint32_t* strides, uint32_t mask) {
+    if (cb == nullptr) return;
+    std::array<uint32_t, kMaxVertexBuffers> arr{};
+    if (strides != nullptr) {
+        for (uint32_t i = 0; i < kMaxVertexBuffers; i++) {
+            if ((mask >> i) & 1u) arr[i] = strides[i];
+        }
+    }
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, arr, mask] {
+            for (uint32_t i = 0; i < kMaxVertexBuffers; i++) cb->vsStrides[i] = arr[i];
+            cb->vsStrideMask = mask;
+        });
+    }
+    for (uint32_t i = 0; i < kMaxVertexBuffers; i++) cb->vsStrides[i] = arr[i];
+    cb->vsStrideMask = mask;
+}
+
+// --- (GPU-55 G3.10) Multiview vertex amplification --------------------------------------------------------
+void hakios_metal_cb_set_vertex_amplification(hakios_metal_cb* cb, unsigned count,
+                                              const uint32_t* viewport_offsets, const uint32_t* rt_array_offsets) {
+    if (cb == nullptr) return;
+    const uint32_t c = (count >= 1 && count <= 4) ? count : 1u;
+    std::array<uint32_t, 4> vp{}, rt{};
+    for (uint32_t i = 0; i < c; i++) {
+        if (viewport_offsets != nullptr) vp[i] = viewport_offsets[i];
+        if (rt_array_offsets != nullptr) rt[i] = rt_array_offsets[i];
+    }
+    if (deferring(cb)) {
+        markPosted(cb);
+        return cb->deferrer->post(cb->pending, [cb, c, vp, rt] {
+            cb->ampCount = c;
+            for (uint32_t i = 0; i < 4; i++) {
+                cb->ampVpOff[i] = vp[i];
+                cb->ampRtOff[i] = rt[i];
+            }
+        });
+    }
+    cb->ampCount = c;
+    for (uint32_t i = 0; i < 4; i++) {
+        cb->ampVpOff[i] = vp[i];
+        cb->ampRtOff[i] = rt[i];
+    }
+}
+
+// --- (GPU-55 G3.10) GPU block-compressed buffer<->texture copies (2D/2DArray/Cube/3D) ---------------------
+static int copyBlockTextureCommon(hakios_metal_cb* cb, bool bufToTex, hakios_metal_buffer* buf, uint64_t bufOffset,
+                                  uint64_t bufBpr, uint64_t bufBpi, hakios_metal_texture* tex, unsigned level,
+                                  unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w, unsigned h, unsigned d) {
+    if (cb == nullptr || buf == nullptr || tex == nullptr) {
+        failed("block texture copy with null command buffer, buffer, or texture");
+        return -1;
+    }
+    if (deferring(cb)) {
+        std::shared_ptr<Buffer> b = liveBuf(buf);
+        std::shared_ptr<Texture> t = liveTex(tex);
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [cb, bufToTex, b = std::move(b), bufOffset, bufBpr, bufBpi, t = std::move(t),
+                                         level, slice, x, y, z, w, h, d] {
+            hakios_metal_buffer bh{b};
+            hakios_metal_texture th{t};
+            refusedThere(cb, copyBlockTextureCommon(cb, bufToTex, &bh, bufOffset, bufBpr, bufBpi, &th,
+                                                    level, slice, x, y, z, w, h, d));
+        });
+        return 0;
+    }
+    syncAll(cb);
+    std::shared_ptr<Buffer> bl = liveBuf(buf);
+    std::shared_ptr<Texture> tl = liveTex(tex);
+    if (bl == nullptr || tl == nullptr || tl->buffer() == nullptr) {
+        failed("block texture copy with unmaterialized buffer or texture");
+        return -1;
+    }
+    const FormatInfo& fi = tl->info();
+    if (fi.blockW <= 1 || fi.pvrtcBpp != 0) {
+        failed(std::string("GPU block copy only serves hardware block-compressed formats, not ") + fi.name);
+        return -1;
+    }
+    if (level >= tl->levels()) {
+        failed("block texture copy level out of range");
+        return -1;
+    }
+    const TextureLevel L = tl->level(level);
+    const uint32_t maxSlices = std::max(1u, tl->levelDepth(level));
+    const bool is3d = (tl->type() == TextureType::k3D);
+    const uint32_t startSlice = is3d ? z : slice;
+    const uint32_t numSlices = (d == 0) ? 1u : d;
+    if (uint64_t(startSlice) + numSlices > maxSlices) {
+        failed("block texture copy slice/depth out of range");
+        return -1;
+    }
+    if (w == 0 || h == 0) return 0;
+    if (x % fi.blockW != 0 || y % fi.blockH != 0) {
+        failed("block texture copy origin must be block-aligned");
+        return -1;
+    }
+    if (uint64_t(x) + w > L.width || uint64_t(y) + h > L.height) {
+        failed("block texture copy region exceeds level bounds");
+        return -1;
+    }
+    const uint32_t bx = x / fi.blockW, by = y / fi.blockH;
+    const uint32_t blocksW = blocksAcross(fi, w);
+    const uint32_t blocksH = blocksDown(fi, h);
+    const uint64_t rowBytes = uint64_t(blocksW) * fi.bytesPerPixel;
+    if (bufBpr == 0) bufBpr = rowBytes;
+    if (bufBpr < rowBytes) {
+        failed("block texture copy bytesPerRow smaller than block row size");
+        return -1;
+    }
+    if (numSlices > 1 && bufBpi < bufBpr * blocksH) {
+        failed("block texture copy bytesPerImage smaller than slice size");
+        return -1;
+    }
+    if ((bufOffset & 3u) != 0 || (bufBpr & 3u) != 0 || (numSlices > 1 && (bufBpi & 3u) != 0) || (rowBytes & 3u) != 0) {
+        failed("block texture copy offsets and strides must be 4-byte aligned for GPU CP_MEMCPY");
+        return -1;
+    }
+    const uint64_t texBase = tl->gpuAddress() - tl->buffer()->gpuAddress();
+    const uint64_t sliceStride = tl->sliceBytes(level);
+    const bool wholeRowPitch = (bx == 0 && blocksW == blocksAcross(fi, L.width) && bufBpr == L.pitch);
+    for (uint32_t s = 0; s < numSlices; s++) {
+        const uint64_t texSliceOff = texBase + L.offset + uint64_t(startSlice + s) * sliceStride + uint64_t(by) * L.pitch + uint64_t(bx) * fi.bytesPerPixel;
+        const uint64_t bufSliceOff = bufOffset + uint64_t(s) * bufBpi;
+        if (wholeRowPitch) {
+            const uint64_t total = uint64_t(blocksH) * L.pitch;
+            const bool ok = bufToTex ? cb->cb->copy(*bl, bufSliceOff, *tl->buffer(), texSliceOff, total)
+                                     : cb->cb->copy(*tl->buffer(), texSliceOff, *bl, bufSliceOff, total);
+            if (!ok) {
+                failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+                return -1;
+            }
+        } else {
+            for (uint32_t r = 0; r < blocksH; r++) {
+                const uint64_t tOff = texSliceOff + uint64_t(r) * L.pitch;
+                const uint64_t bOff = bufSliceOff + uint64_t(r) * bufBpr;
+                const bool ok = bufToTex ? cb->cb->copy(*bl, bOff, *tl->buffer(), tOff, rowBytes)
+                                         : cb->cb->copy(*tl->buffer(), tOff, *bl, bOff, rowBytes);
+                if (!ok) {
+                    failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+                    return -1;
+                }
+            }
+        }
+    }
+    cb->cb->keep(bl);
+    cb->cb->keep(tl->buffer());
+    cb->cb->keepAlive(tl);
+    return 0;
+}
+
+int hakios_metal_cb_copy_buffer_to_block_texture(hakios_metal_cb* cb, hakios_metal_buffer* from, uint64_t src_offset,
+                                                 uint64_t src_bytes_per_row, uint64_t src_bytes_per_image,
+                                                 hakios_metal_texture* to, unsigned dst_level, unsigned dst_slice,
+                                                 unsigned dst_x, unsigned dst_y, unsigned dst_z,
+                                                 unsigned w, unsigned h, unsigned d) {
+    return copyBlockTextureCommon(cb, true, from, src_offset, src_bytes_per_row, src_bytes_per_image, to,
+                                  dst_level, dst_slice, dst_x, dst_y, dst_z, w, h, d);
+}
+
+int hakios_metal_cb_copy_block_texture_to_buffer(hakios_metal_cb* cb, hakios_metal_texture* from, unsigned src_level,
+                                                 unsigned src_slice, unsigned src_x, unsigned src_y, unsigned src_z,
+                                                 unsigned w, unsigned h, unsigned d, hakios_metal_buffer* to,
+                                                 uint64_t dst_offset, uint64_t dst_bytes_per_row, uint64_t dst_bytes_per_image) {
+    return copyBlockTextureCommon(cb, false, to, dst_offset, dst_bytes_per_row, dst_bytes_per_image, from,
+                                  src_level, src_slice, src_x, src_y, src_z, w, h, d);
+}
+
+// --- (GPU-55 G3.10) Depth/Stencil buffer<->texture blit options (DepthFromDepthStencil=1, StencilFromDepthStencil=2) ---
+int hakios_metal_cb_copy_depth_stencil_to_buffer(hakios_metal_cb* cb, hakios_metal_texture* from, unsigned src_level,
+                                                 unsigned src_slice, unsigned src_x, unsigned src_y, unsigned w, unsigned h,
+                                                 hakios_metal_buffer* to, uint64_t dst_offset, uint64_t dst_bytes_per_row,
+                                                 unsigned blit_option) {
+    if (cb == nullptr || from == nullptr || to == nullptr) {
+        failed("copy_depth_stencil_to_buffer with null argument");
+        return -1;
+    }
+    if (deferring(cb)) {
+        std::shared_ptr<Texture> f = liveTex(from);
+        std::shared_ptr<Buffer> t = liveBuf(to);
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [cb, f = std::move(f), src_level, src_slice, src_x, src_y, w, h,
+                                         t = std::move(t), dst_offset, dst_bytes_per_row, blit_option] {
+            hakios_metal_texture fh{f};
+            hakios_metal_buffer th{t};
+            refusedThere(cb, hakios_metal_cb_copy_depth_stencil_to_buffer(cb, &fh, src_level, src_slice, src_x, src_y,
+                                                                           w, h, &th, dst_offset, dst_bytes_per_row, blit_option));
+        });
+        return 0;
+    }
+    syncAll(cb);
+    std::shared_ptr<Texture> fl = liveTex(from);
+    std::shared_ptr<Buffer> tl = liveBuf(to);
+    if (fl == nullptr || tl == nullptr || cb->queue == nullptr) {
+        failed("copy_depth_stencil_to_buffer with unmaterialized resource");
+        return -1;
+    }
+    if (w == 0 || h == 0) return 0;
+    if (blit_option != 1 && blit_option != 2) {
+        failed("copy_depth_stencil_to_buffer requires DepthFromDepthStencil (1) or StencilFromDepthStencil (2)");
+        return -1;
+    }
+    const PixelFormat fmt = fl->format();
+    const bool isD32S8 = (fmt == PixelFormat::kDepth32FloatStencil8);
+    const bool isD24S8 = (fmt == PixelFormat::kDepth24UnormStencil8);
+    if (!isD32S8 && !isD24S8 && fmt != PixelFormat::kDepth32Float && fmt != PixelFormat::kDepth16Unorm && fmt != PixelFormat::kStencil8) {
+        failed(std::string("copy_depth_stencil_to_buffer does not support format ") + fl->info().name);
+        return -1;
+    }
+    std::string why;
+    std::shared_ptr<Texture> srcTex = fl;
+    PixelFormat linearFmt = PixelFormat::kR32Float;
+    uint32_t outElemBytes = 4;
+    if (isD32S8) {
+        if (blit_option == 2) {
+            srcTex = Texture::view(fl, PixelFormat::kX32Stencil8, fl->type(), 0, fl->levels(), 0, fl->depth(), &why);
+            if (srcTex == nullptr) { failed(why); return -1; }
+            linearFmt = PixelFormat::kR8Uint;
+            outElemBytes = 1;
+        } else {
+            linearFmt = PixelFormat::kR32Float;
+            outElemBytes = 4;
+        }
+    } else if (isD24S8) {
+        linearFmt = PixelFormat::kRGBA8Uint;
+        outElemBytes = (blit_option == 2) ? 1u : 4u;
+    } else if (fmt == PixelFormat::kDepth16Unorm) {
+        linearFmt = PixelFormat::kR16Unorm;
+        outElemBytes = 2;
+    } else if (fmt == PixelFormat::kStencil8) {
+        linearFmt = PixelFormat::kR8Uint;
+        outElemBytes = 1;
+    }
+    const uint64_t rowBytes = uint64_t(w) * outElemBytes;
+    const uint64_t dstBpr = dst_bytes_per_row ? dst_bytes_per_row : rowBytes;
+    if (dstBpr < rowBytes || dst_offset + uint64_t(h - 1) * dstBpr + rowBytes > tl->length()) {
+        failed("copy_depth_stencil_to_buffer destination buffer too small");
+        return -1;
+    }
+    TextureDesc sd{};
+    sd.type = TextureType::k2D;
+    sd.format = linearFmt;
+    sd.width = w;
+    sd.height = h;
+    sd.usage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+    std::shared_ptr<Texture> staging = Texture::make(cb->queue->gpu(), sd, &why);
+    if (staging == nullptr) { failed(why); return -1; }
+    const render::BlitRect sr{src_x, src_y, w, h, src_slice};
+    const render::BlitRect dr{0, 0, w, h, 0};
+    if (!cb->cb->blit(*srcTex, src_level, sr, *staging, 0, dr, false)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    const uint64_t stgPitch = staging->bytesPerRow();
+    if (!isD24S8 && (dst_offset & 3u) == 0 && (dstBpr & 3u) == 0 && (rowBytes & 3u) == 0) {
+        for (uint32_t r = 0; r < h; r++) {
+            if (!cb->cb->copy(*staging->buffer(), uint64_t(r) * stgPitch, *tl, dst_offset + uint64_t(r) * dstBpr, rowBytes)) {
+                failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+                return -1;
+            }
+        }
+    } else if (tl->contents() != nullptr && staging->contents() != nullptr) {
+        // Extract packed D24S8 depth/stencil plane or unaligned 1-byte stencil rows upon GPU completion.
+        cb->cb->addCompletedHandler([staging, tl, dst_offset, dstBpr, w, h, isD24S8, blit_option, rowBytes, stgPitch](CommandBuffer& done) {
+            if (done.status() != CommandBuffer::kCompleted) return;
+            const auto* srcBase = static_cast<const uint8_t*>(staging->contents());
+            auto* dstBase = static_cast<uint8_t*>(tl->contents()) + dst_offset;
+            if (isD24S8) {
+                for (uint32_t r = 0; r < h; r++) {
+                    const auto* srow = reinterpret_cast<const uint32_t*>(srcBase + uint64_t(r) * stgPitch);
+                    if (blit_option == 1) {
+                        auto* drow = reinterpret_cast<uint32_t*>(dstBase + uint64_t(r) * dstBpr);
+                        for (uint32_t x = 0; x < w; x++) drow[x] = srow[x] & 0x00ffffffu;
+                    } else {
+                        uint8_t* drow = dstBase + uint64_t(r) * dstBpr;
+                        for (uint32_t x = 0; x < w; x++) drow[x] = uint8_t(srow[x] >> 24);
+                    }
+                }
+            } else {
+                for (uint32_t r = 0; r < h; r++) {
+                    memcpy(dstBase + uint64_t(r) * dstBpr, srcBase + uint64_t(r) * stgPitch, size_t(rowBytes));
+                }
+            }
+        });
+    } else {
+        failed("copy_depth_stencil_to_buffer requires 4-byte aligned rows or CPU-mapped destination buffer");
+        return -1;
+    }
+    cb->cb->keep(tl);
+    cb->cb->keepAlive(fl);
+    cb->cb->keepAlive(srcTex);
+    cb->cb->keepAlive(staging);
+    return 0;
+}
+
+int hakios_metal_cb_copy_buffer_to_depth_stencil(hakios_metal_cb* cb, hakios_metal_buffer* from, uint64_t src_offset,
+                                                 uint64_t src_bytes_per_row, hakios_metal_texture* to, unsigned dst_level,
+                                                 unsigned dst_slice, unsigned dst_x, unsigned dst_y, unsigned w, unsigned h,
+                                                 unsigned blit_option) {
+    if (cb == nullptr || from == nullptr || to == nullptr) {
+        failed("copy_buffer_to_depth_stencil with null argument");
+        return -1;
+    }
+    if (deferring(cb)) {
+        std::shared_ptr<Buffer> f = liveBuf(from);
+        std::shared_ptr<Texture> t = liveTex(to);
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [cb, f = std::move(f), src_offset, src_bytes_per_row, t = std::move(t),
+                                         dst_level, dst_slice, dst_x, dst_y, w, h, blit_option] {
+            hakios_metal_buffer fh{f};
+            hakios_metal_texture th{t};
+            refusedThere(cb, hakios_metal_cb_copy_buffer_to_depth_stencil(cb, &fh, src_offset, src_bytes_per_row, &th,
+                                                                           dst_level, dst_slice, dst_x, dst_y, w, h, blit_option));
+        });
+        return 0;
+    }
+    syncAll(cb);
+    std::shared_ptr<Buffer> fl = liveBuf(from);
+    std::shared_ptr<Texture> tl = liveTex(to);
+    if (fl == nullptr || tl == nullptr || cb->queue == nullptr) {
+        failed("copy_buffer_to_depth_stencil with unmaterialized resource");
+        return -1;
+    }
+    if (w == 0 || h == 0) return 0;
+    if (blit_option != 1 && blit_option != 2) {
+        failed("copy_buffer_to_depth_stencil requires DepthFromDepthStencil (1) or StencilFromDepthStencil (2)");
+        return -1;
+    }
+    const PixelFormat fmt = tl->format();
+    const bool isD32S8 = (fmt == PixelFormat::kDepth32FloatStencil8);
+    const bool isD24S8 = (fmt == PixelFormat::kDepth24UnormStencil8);
+    if (!isD32S8 && !isD24S8 && fmt != PixelFormat::kDepth32Float && fmt != PixelFormat::kDepth16Unorm && fmt != PixelFormat::kStencil8) {
+        failed(std::string("copy_buffer_to_depth_stencil does not support format ") + tl->info().name);
+        return -1;
+    }
+    std::string why;
+    std::shared_ptr<Texture> dstTex = tl;
+    PixelFormat linearFmt = PixelFormat::kR32Float;
+    uint32_t inElemBytes = 4;
+    if (isD32S8) {
+        if (blit_option == 2) {
+            dstTex = Texture::view(tl, PixelFormat::kX32Stencil8, tl->type(), 0, tl->levels(), 0, tl->depth(), &why);
+            if (dstTex == nullptr) { failed(why); return -1; }
+            linearFmt = PixelFormat::kR8Uint;
+            inElemBytes = 1;
+        } else {
+            linearFmt = PixelFormat::kR32Float;
+            inElemBytes = 4;
+        }
+    } else if (isD24S8) {
+        linearFmt = PixelFormat::kRGBA8Uint;
+        inElemBytes = (blit_option == 2) ? 1u : 4u;
+    } else if (fmt == PixelFormat::kDepth16Unorm) {
+        linearFmt = PixelFormat::kR16Unorm;
+        inElemBytes = 2;
+    } else if (fmt == PixelFormat::kStencil8) {
+        linearFmt = PixelFormat::kR8Uint;
+        inElemBytes = 1;
+    }
+    const uint64_t rowBytes = uint64_t(w) * inElemBytes;
+    const uint64_t srcBpr = src_bytes_per_row ? src_bytes_per_row : rowBytes;
+    if (srcBpr < rowBytes || src_offset + uint64_t(h - 1) * srcBpr + rowBytes > fl->length()) {
+        failed("copy_buffer_to_depth_stencil source buffer too small");
+        return -1;
+    }
+    TextureDesc sd{};
+    sd.type = TextureType::k2D;
+    sd.format = linearFmt;
+    sd.width = w;
+    sd.height = h;
+    sd.usage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+    std::shared_ptr<Texture> staging = Texture::make(cb->queue->gpu(), sd, &why);
+    if (staging == nullptr) { failed(why); return -1; }
+    const uint64_t stgPitch = staging->bytesPerRow();
+    if (!isD24S8 && (src_offset & 3u) == 0 && (srcBpr & 3u) == 0 && (rowBytes & 3u) == 0) {
+        for (uint32_t r = 0; r < h; r++) {
+            if (!cb->cb->copy(*fl, src_offset + uint64_t(r) * srcBpr, *staging->buffer(), uint64_t(r) * stgPitch, rowBytes)) {
+                failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+                return -1;
+            }
+        }
+    } else if (fl->contents() != nullptr && staging->contents() != nullptr) {
+        const auto* srcBase = static_cast<const uint8_t*>(fl->contents()) + src_offset;
+        auto* dstBase = static_cast<uint8_t*>(staging->contents());
+        if (isD24S8) {
+            for (uint32_t r = 0; r < h; r++) {
+                auto* drow = reinterpret_cast<uint32_t*>(dstBase + uint64_t(r) * stgPitch);
+                if (blit_option == 1) {
+                    const auto* srow = reinterpret_cast<const uint32_t*>(srcBase + uint64_t(r) * srcBpr);
+                    for (uint32_t x = 0; x < w; x++) drow[x] = srow[x] & 0x00ffffffu;
+                } else {
+                    const uint8_t* srow = srcBase + uint64_t(r) * srcBpr;
+                    for (uint32_t x = 0; x < w; x++) drow[x] = uint32_t(srow[x]) << 24;
+                }
+            }
+        } else {
+            for (uint32_t r = 0; r < h; r++) {
+                memcpy(dstBase + uint64_t(r) * stgPitch, srcBase + uint64_t(r) * srcBpr, size_t(rowBytes));
+            }
+        }
+        staging->buffer()->cpuWrote();
+    } else {
+        failed("copy_buffer_to_depth_stencil requires 4-byte aligned rows or CPU-mapped source buffer");
+        return -1;
+    }
+    const render::BlitRect sr{0, 0, w, h, 0};
+    const render::BlitRect dr{dst_x, dst_y, w, h, dst_slice};
+    if (!cb->cb->blit(*staging, 0, sr, *dstTex, dst_level, dr, false)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    cb->cb->keep(fl);
+    cb->cb->keepAlive(tl);
+    cb->cb->keepAlive(dstTex);
+    cb->cb->keepAlive(staging);
+    return 0;
 }
 
 // --- (GPU-55 G1.6) MTLBinaryArchive C API -----------------------------------------------------------------

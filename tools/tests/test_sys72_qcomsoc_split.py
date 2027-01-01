@@ -131,7 +131,7 @@ class TestSys72ManifestAndGraphContracts(unittest.TestCase):
     def test_all_six_device_packs_sync_versions_and_headroom(self):
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
         self.assertEqual(sync["device_count"], 6)
-        self.assertEqual(sync["registry_count"], 31)
+        self.assertEqual(sync["registry_count"], 32)
         by_dev = {d["device"]: d for d in sync["devices"]}
 
         for dev in QCOM_DEVICES:
@@ -145,7 +145,7 @@ class TestSys72ManifestAndGraphContracts(unittest.TestCase):
 
         # Versions check passes cleanly
         vres = kv.check_kext_versions(REPO_ROOT)
-        self.assertEqual(vres["total"], 31)
+        self.assertEqual(vres["total"], 32)
 
         # core/nami_iface.c tracks nami_rpmb_ops
         iface_c = (CORE_DIR / "nami_iface.c").read_text(encoding="utf-8")

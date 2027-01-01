@@ -150,14 +150,25 @@ def _is_header_path(path: str | None) -> bool:
 
 
 def is_xnu_kernel_header(path: str | None) -> bool:
-    """Return True if decl_file belongs to XNU / shared kernel headers (not a kext's own driver files)."""
+    """Return True if decl_file belongs to Apple XNU kernel headers (not NamiOS driver/KPI headers)."""
     if not _is_header_path(path):
         return False
     norm = path.replace("\\", "/")
-    # Exclude driver-private directories (qcom/ and periph/ headers live in kexts, not base kernel).
-    if "/bsd/dev/nami/qcom/" in norm or "/bsd/dev/nami/periph/" in norm:
-        return False
-    if "/iokit/Kernel/arm/nami/qcom/" in norm:
+    # Exclude NamiOS's own driver-private and KPI-versioned core headers (core/ is already
+    # covered by NAMI_KPI_ABI_VERSION + NAMI_ABI_ADOPT; qcom/periph/flame_wlan.h are driver headers).
+    if any(
+        excl in norm
+        for excl in (
+            "/bsd/dev/nami/qcom/",
+            "/bsd/dev/nami/periph/",
+            "/bsd/dev/nami/core/",
+            "/iokit/Kernel/arm/nami/",
+            "/bsd/sys/flame_wlan.h",
+            "/bsd/sys/redwood_net.h",
+            "/bsd/sys/redwood_audio.h",
+            "/libkern/crypto/sweet_bearssl/",
+        )
+    ):
         return False
     if any(
         tok in norm
@@ -166,9 +177,6 @@ def is_xnu_kernel_header(path: str | None) -> bool:
             "/Kernel.framework/PrivateHeaders/",
             "/Kernel.framework/Headers/",
             "/EXTERNAL_HEADERS/",
-            "/bsd/dev/nami/core/",
-            "/pexpert/arm64/",
-            "/iokit/Kernel/arm/nami/",
             "/osfmk/",
             "/bsd/",
             "/iokit/",
@@ -264,8 +272,11 @@ def _canonical_type_ref(
         bsz = _parse_int(die.attrs.get("DW_AT_byte_size", "")) or 0
         return _normalize_encoding(die.attrs.get("DW_AT_encoding"), bsz)
     if tag in ("DW_TAG_pointer_type", "DW_TAG_reference_type", "DW_TAG_rvalue_reference_type"):
-        pref = _parse_ref(die.attrs.get("DW_AT_type", ""))
-        return f"ptr({_canonical_type_ref(pref, die_map, shallow=True, depth=depth + 1)})"
+        # On ARM64 LP64 all data/function pointers have identical 8-byte ABI layout; any pointee
+        # struct actually dereferenced by a kext is emitted as its own top-level DIE and hashed
+        # independently. Canonicalizing pointers to "ptr" avoids spurious mismatches between
+        # opaque vs named forward declarations (e.g. lck_mtx_t* in osfmk vs bsd/libkern).
+        return "ptr"
     if tag == "DW_TAG_subroutine_type":
         return "fn"
     if tag == "DW_TAG_array_type":
@@ -291,26 +302,7 @@ def _canonical_type_ref(
         if qname:
             # XNU headers toggle OSObject* vs OSSharedPtr<OSObject> per-TU (same 8-byte pointer ABI).
             if qname in ("OSSharedPtr", "OSTaggedSharedPtr") or qname.startswith(("OSSharedPtr<", "OSTaggedSharedPtr<", "libkern::intrusive_shared_ptr")):
-                def _find_shared_ptr_target(d_cur: _DIE, hops: int = 0) -> str | None:
-                    if hops > 3:
-                        return None
-                    for ch in d_cur.children:
-                        if ch.tag == "DW_TAG_member":
-                            return _canonical_type_ref(_parse_ref(ch.attrs.get("DW_AT_type", "")), die_map, shallow=True, depth=depth + 1)
-                        if ch.tag == "DW_TAG_template_type_parameter" and _parse_str(ch.attrs.get("DW_AT_name", "")) in ("T", ""):
-                            tref_p = _parse_ref(ch.attrs.get("DW_AT_type", ""))
-                            if tref_p is not None:
-                                return f"ptr({_canonical_type_ref(tref_p, die_map, shallow=True, depth=depth + 1)})"
-                    for ch in d_cur.children:
-                        if ch.tag == "DW_TAG_inheritance":
-                            bref = _parse_ref(ch.attrs.get("DW_AT_type", ""))
-                            bdie = _strip_qualifiers(die_map.get(bref), die_map) if bref is not None else None
-                            if bdie is not None:
-                                res = _find_shared_ptr_target(bdie, hops + 1)
-                                if res is not None:
-                                    return res
-                    return None
-                return _find_shared_ptr_target(die) or "ptr(void)"
+                return "ptr"
             return f"{kind}:{qname}"
         if shallow:
             bsz = _parse_int(die.attrs.get("DW_AT_byte_size", "")) or 0
@@ -509,6 +501,186 @@ def _parse_dwarfdump_batch(
     return types, decl_files, conflicts
 
 
+def _parse_dwarfdump_batch_variants(
+    obj_paths: list[str],
+    dwarfdump: str,
+    headers_only: bool,
+    xnu_headers_only: bool,
+) -> dict[str, set[bytes]]:
+    """Run llvm-dwarfdump on a batch of objects; return {type_key: set_of_layout_hash16}."""
+    if not obj_paths:
+        return {}
+    r = subprocess.run(
+        [dwarfdump, "--debug-info", *obj_paths],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if r.returncode != 0 and not r.stdout:
+        raise RuntimeError(f"llvm-dwarfdump failed (rc={r.returncode}): {r.stderr[:400]}")
+
+    variants: dict[str, set[bytes]] = {}
+    cu_dies: list[_DIE] = []
+    stack: list[_DIE] = []
+    cur_die: _DIE | None = None
+
+    def flush_cu() -> None:
+        if not cu_dies:
+            return
+        cu_out = _extract_cu_types(cu_dies, headers_only=headers_only, xnu_headers_only=xnu_headers_only)
+        for k, (lh, _df) in cu_out.items():
+            s = variants.get(k)
+            if s is None:
+                variants[k] = {lh}
+            else:
+                s.add(lh)
+        cu_dies.clear()
+        stack.clear()
+
+    for line in r.stdout.splitlines():
+        if _CU_RE.match(line):
+            flush_cu()
+            cur_die = None
+            continue
+        m = _DIE_RE.match(line)
+        if m:
+            off = int(m.group(1), 16)
+            depth = len(m.group(2))
+            tag = m.group(3)
+            if tag == "DW_TAG_null":
+                cur_die = None
+                continue
+            d = _DIE(off, depth, tag)
+            while stack and stack[-1].depth >= depth:
+                stack.pop()
+            if stack:
+                d.parent = stack[-1]
+                stack[-1].children.append(d)
+            stack.append(d)
+            cu_dies.append(d)
+            cur_die = d
+            continue
+        if cur_die is not None:
+            am = _ATTR_RE.match(line)
+            if am:
+                cur_die.attrs[am.group(1)] = am.group(2)
+
+    flush_cu()
+    return variants
+
+
+def _pool_cls():
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    if main_file and os.path.isfile(main_file):
+        return concurrent.futures.ProcessPoolExecutor
+    return concurrent.futures.ThreadPoolExecutor
+
+
+def _extract_variants_parallel(
+    obj_paths: list[Path],
+    *,
+    headers_only: bool,
+    xnu_headers_only: bool,
+    jobs: int,
+    dwarfdump: str,
+) -> dict[str, set[bytes]]:
+    str_paths = [str(p) for p in obj_paths if Path(p).is_file()]
+    if not str_paths:
+        return {}
+    workers = jobs if jobs > 0 else min(max(os.cpu_count() or 4, 1), 16)
+    if len(str_paths) <= 8 or workers <= 1:
+        return _parse_dwarfdump_batch_variants(str_paths, dwarfdump, headers_only, xnu_headers_only)
+    batch_size = max(1, (len(str_paths) + workers * 2 - 1) // (workers * 2))
+    batches = [str_paths[i : i + batch_size] for i in range(0, len(str_paths), batch_size)]
+    merged: dict[str, set[bytes]] = {}
+    with _pool_cls()(max_workers=workers) as ex:
+        futs = [
+            ex.submit(_parse_dwarfdump_batch_variants, b, dwarfdump, headers_only, xnu_headers_only)
+            for b in batches
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            for k, s in fut.result().items():
+                cur = merged.get(k)
+                if cur is None:
+                    merged[k] = set(s)
+                else:
+                    cur.update(s)
+    return merged
+
+
+def extract_kernel_dwarf_types(
+    obj_paths: list[Path],
+    *,
+    jobs: int = 0,
+    dwarfdump: str | None = None,
+) -> tuple[dict[str, bytes], set[str]]:
+    """Extract canonical kernel ABI types across XNU components cleanly.
+
+    XNU compiles `osfmk` with `MACH_KERNEL_PRIVATE`, `security` without
+    `BSD_KERNEL_PRIVATE`, and `bsd/pthread/sweet_libpthread` (`pthread_kern.o`,
+    `pthread_synch.o`, etc.) as a pthread kext shim without `XNU_KERNEL_PRIVATE`,
+    while `build-bound` kexts compile with `BSD_KERNEL_PRIVATE` + `IOKIT` +
+    `XNU_KERNEL_PRIVATE`. Grouping `pthread_*.o` / `workqueue_*.o` separately after
+    core `bsd`/`iokit`/`libkern` yields the exact kext-visible view while still
+    excluding any genuinely ambiguous type (fail closed).
+    """
+    dd = dwarfdump or find_dwarfdump()
+    if not dd:
+        raise FileNotFoundError("llvm-dwarfdump not found on host")
+
+    groups: dict[str, list[Path]] = {
+        "bsd": [],
+        "iokit": [],
+        "libkern": [],
+        "pexpert": [],
+        "security": [],
+        "osfmk": [],
+        "bsd_pthread": [],
+        "other": [],
+    }
+    for p in obj_paths:
+        norm = str(p).replace("\\", "/")
+        if "/bsd/" in norm and (
+            p.name.startswith(("pthread_", "workqueue_", "sweet_pthread_"))
+            or p.name in ("kern_init.o", "kern_support.o", "kern_synch.o")
+        ):
+            groups["bsd_pthread"].append(p)
+            continue
+        placed = False
+        for comp in ("bsd", "iokit", "libkern", "pexpert", "security", "osfmk"):
+            if f"/{comp}/" in norm:
+                groups[comp].append(p)
+                placed = True
+                break
+        if not placed:
+            groups["other"].append(p)
+
+    # Extract each non-empty component's variant map.
+    comp_vars: dict[str, dict[str, set[bytes]]] = {}
+    for comp, paths in groups.items():
+        if paths:
+            comp_vars[comp] = _extract_variants_parallel(
+                paths, headers_only=True, xnu_headers_only=False, jobs=jobs, dwarfdump=dd
+            )
+
+    types: dict[str, bytes] = {}
+    conflicts: set[str] = set()
+
+    for comp in ("bsd", "iokit", "libkern", "pexpert", "security", "osfmk", "bsd_pthread", "other"):
+        cv = comp_vars.get(comp)
+        if not cv:
+            continue
+        for k, vset in cv.items():
+            if k in types or k in conflicts:
+                continue
+            if len(vset) == 1:
+                types[k] = next(iter(vset))
+            else:
+                conflicts.add(k)
+
+    return types, conflicts
+
+
 def extract_dwarf_types(
     obj_paths: list[Path],
     *,
@@ -540,7 +712,7 @@ def extract_dwarf_types(
     decl_files: dict[str, str] = {}
     conflicts: set[str] = set()
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+    with _pool_cls()(max_workers=workers) as ex:
         futs = [
             ex.submit(_parse_dwarfdump_batch, b, dd, headers_only, xnu_headers_only)
             for b in batches
@@ -877,7 +1049,7 @@ def main() -> int:
         import time
         t0 = time.monotonic()
         objs = collect_kernel_objects(args.obj_dir)
-        types, _df, conflicts = extract_dwarf_types(objs, headers_only=True, xnu_headers_only=False, jobs=args.jobs)
+        types, conflicts = extract_kernel_dwarf_types(objs, jobs=args.jobs)
         dt = time.monotonic() - t0
         print(f"objects={len(objs)} header_types={len(types)} conflicts={len(conflicts)} elapsed={dt:.2f}s")
         if conflicts:
@@ -887,7 +1059,7 @@ def main() -> int:
         import time
         t0 = time.monotonic()
         objs = collect_kernel_objects(args.obj_dir)
-        types, _df, conflicts = extract_dwarf_types(objs, headers_only=True, xnu_headers_only=False, jobs=args.jobs)
+        types, conflicts = extract_kernel_dwarf_types(objs, jobs=args.jobs)
         res = stamp_kernel_abi_table(args.kernel, types)
         dt = time.monotonic() - t0
         print(

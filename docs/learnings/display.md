@@ -196,3 +196,7 @@ Evidence: 25-28 Dec netlogs (all 1-slot boots show it, no 7-slot boot does); for
 ### L46 · 2026-12-29 00:53 · SYS-60/antigravity · r27-sys64-1 (11506D06) · observed
 Qualcomm apps_smmu assigns non-secure and secure MDP streams adjacent IDs differing only in bit 0 (SM7250 0xb40/0xb41 mask 0x402, SM7150 0x800/0x801 mask 0x440, SM8150 0x800/0x801 mask 0x420); dynamic SMR-to-CB discovery for MDP stage-1 page tables (nami_smmu_find_cb_for_stream in nami_vmmu.c) must enforce bit-0 equality when bit 0 is unmasked and S2CR.TYPE==0 (translation), whereas diagnostic sweet_mdp_smmu intentionally masks 0x7ffe to dump both banks.
 Evidence: task/SYS-60-step4 b6e570c6: nami_mdss_profile.h nami_smmu_find_cb_for_stream + nami_vmmu.c vmu_discover_mdp_cb + tools/tests/test_sys60_mdss_profile.py
+
+### L47 · 2027-01-01 15:22 · SYS-77/antigravity · r27-sys77-2 (A1B43060) · observed
+Qualcomm DPU >= 7.0 (SM8350/SM8450+) moves INTF blocks from MDP+0x6a000 (stride 0x800, INTF1=0x6a800, tear IRQ=0x6d800) to MDP+0x34000 (stride 0x1000, INTF1=0x35000, tear IRQ=0x35800) and widens DSC stride from 0x400 to 0x1000. NamiFramebuffer.cpp addresses MDSS from NAMI_PA_MDSS (MDP+0x1000), so always use nami_mdss_{intf,intf_tear_intr,dsc}_mdss_off() helpers in nami_mdss_profile.h.
+Evidence: r27-sys77-2 Pixel 5 DPU 6.1 match + Linux dpu_7_0_sm8350.h / dpu_8_1_sm8450.h

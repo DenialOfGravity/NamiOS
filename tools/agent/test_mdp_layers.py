@@ -5,10 +5,17 @@ import os
 import struct
 import sys
 
-import pytest
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from _pytest_compat import ensure_pf_sandbox, pytest, run_module  # noqa: E402
+
+if __name__ == '__main__':
+    ensure_pf_sandbox()
+
 from PIL import Image
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
 _SPEC = importlib.util.spec_from_file_location('mdp_layers', os.path.join(_HERE, 'mdp-layers.py'))
 mdp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mdp)
@@ -305,3 +312,7 @@ def test_iova_display_layer_plan_smmu_fetch_and_compose(tmp_path, capsys):
     mdp.compose(r, str(tmp_path), str(out_bgra))
     got = out_bgra.read_bytes()
     assert got == surf_bytes
+
+
+if __name__ == '__main__':
+    sys.exit(run_module(globals()))

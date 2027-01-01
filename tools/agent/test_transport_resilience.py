@@ -25,11 +25,14 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+
+from _pytest_compat import ensure_pf_sandbox, pytest, run_module  # noqa: E402
+
+if __name__ == '__main__':
+    ensure_pf_sandbox()
 
 import klog
 import palock
@@ -539,3 +542,7 @@ def test_maintainer_md_has_anti_polling_guidance():
     section = md[idx:idx + 1200]
     assert 'pa27 lease acquire ID --class perf|exclusive --wait 600' in section
     assert 'schedule' in section
+
+
+if __name__ == '__main__':
+    sys.exit(run_module(globals()))

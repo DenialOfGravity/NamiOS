@@ -13,11 +13,14 @@ import time
 import urllib.error
 import urllib.request
 
-import pytest
-
 _AGENT_DIR = os.path.dirname(os.path.realpath(__file__))
 if _AGENT_DIR not in sys.path:
     sys.path.insert(0, _AGENT_DIR)
+
+from _pytest_compat import ensure_pf_sandbox, pytest, run_module  # noqa: E402
+
+if __name__ == '__main__':
+    ensure_pf_sandbox()
 
 import namiview
 import palock
@@ -598,3 +601,7 @@ def test_cli_owner_hold_subprocess(tmp_path):
         check=True,
     )
     assert json.loads(r_off.stdout)["active"] is False
+
+
+if __name__ == '__main__':
+    sys.exit(run_module(globals()))

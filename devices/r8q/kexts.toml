@@ -1,0 +1,30 @@
+# Drop-in `.kext` selection manifest for Samsung Galaxy S20 FE 4G (SM-G780G) (r8q, SM8250).
+#
+# Kext definitions live in the central `kexts/` registry (SYS-38, v27.3-alpha6 modular layout).
+# Verified on real hardware (NamiOS v27.3-alpha6, 22/22 kexts loaded, MDP DPU 6.0 direct scanout + UBWC).
+
+[pack]
+device = "r8q"
+soc = "sm8250"
+kpi_abi_version = 2
+status = "verified"
+
+kexts = [
+  "NamiCoreCrypto",
+  "NamiAMFI",
+  "QcomSM8250Profile",
+  "QcomSoC",
+  "QcomIPC",
+  "QcomPMU",
+  "QcomQSEE",
+  "QcomSMMU",
+  "QcomStorageUFS",
+  "QcomThermal",
+  "QcomUSB",
+  "QcomAdrenoA6xx",
+  "QcomDisplayMDSS",
+  "QcomAudioADSP",
+  "QcomModemIPA",
+  "NamiAmpCS35L41",
+  "NamiPMICQcom",
+]

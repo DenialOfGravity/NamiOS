@@ -16,6 +16,7 @@
 #include "bootscreen.h"
 #include "console.h"
 #include "decon.h"
+#include "exynos_wdt.h"
 #include "fdt.h"
 #include "loader.h"
 #include "ramlog.h"
@@ -96,6 +97,9 @@ struct shim_hw {
 	int has_volup;
 	int volup_from_adt;
 	struct fdt_volup_info volup;
+
+	char ufs_write_part[UFS_PART_NAME_MAX];
+	int ufs_write_allowed;
 };
 
 static struct shim_hw hw;
@@ -160,12 +164,29 @@ static void apply_volup_override(int cells, uint32_t c0, uint32_t c1, uint32_t c
 	hw.volup_from_adt = from_adt;
 }
 
+static void apply_ufs_write_policy(const char *raw_part)
+{
+	hw.ufs_write_allowed = ufs_policy_normalize_part(raw_part, hw.ufs_write_part,
+							 sizeof(hw.ufs_write_part));
+}
+
 static void apply_board_overrides(uintptr_t dtb)
 {
 	/* 1. Optional FDT /chosen explicit overrides. */
 	uint64_t val64 = 0;
 	uint32_t c0 = 0, c1 = 0, c2 = 0;
 	int cells;
+	char bootargs[512];
+	char ufs_part[UFS_PART_NAME_MAX];
+
+	/* Default-deny UFS writes unless explicitly permitted by device pack / probe cmdline. */
+	hw.ufs_write_part[0] = '\0';
+	hw.ufs_write_allowed = 0;
+	if (fdt_chosen_str(dtb, "bootargs", bootargs, sizeof(bootargs)) &&
+	    ufs_parse_bootarg_part(bootargs, "nami.shim_ufs_write", ufs_part, sizeof(ufs_part)))
+		apply_ufs_write_policy(ufs_part);
+	if (fdt_chosen_str(dtb, "shim-ufs-write-partition", ufs_part, sizeof(ufs_part)))
+		apply_ufs_write_policy(ufs_part);
 
 	if (fdt_chosen_u64(dtb, "qcom,imem-restart", &val64)) {
 		hw.imem_reason = val64;
@@ -191,6 +212,15 @@ static void apply_board_overrides(uintptr_t dtb)
 	if (!loader_peek_adt(dtb, &adt_pa, &adt_sz))
 		return;
 
+	/*
+	 * When an XNU payload ADT is present, /chosen/nami-board is the authoritative
+	 * source of the device pack's UFS write policy (default-deny if absent/empty).
+	 */
+	if (adt_board_str(adt_pa, adt_sz, "shim-ufs-write-partition", ufs_part, sizeof(ufs_part)))
+		apply_ufs_write_policy(ufs_part);
+	else
+		apply_ufs_write_policy((const char *)0);
+
 	if (adt_board_u64(adt_pa, adt_sz, "qcom,imem-restart", &val64)) {
 		hw.imem_reason = val64;
 		hw.imem_cookie = val64 ? (hw.imem_cookie ? hw.imem_cookie : RESTART_BOOTLOADER) : 0U;
@@ -210,6 +240,10 @@ static void apply_board_overrides(uintptr_t dtb)
 	}
 	if (!hw.smmu_base && adt_board_u64(adt_pa, adt_sz, "apps_smmu", &val64))
 		hw.smmu_base = val64;
+	if (!hw.exynos_wdt0 && adt_board_u64(adt_pa, adt_sz, "wdt_cl0", &val64))
+		hw.exynos_wdt0 = val64;
+	if (!hw.exynos_wdt1 && adt_board_u64(adt_pa, adt_sz, "wdt_cl1", &val64))
+		hw.exynos_wdt1 = val64;
 }
 
 static void fdt_discover_hw(uintptr_t dtb)
@@ -293,6 +327,7 @@ static void fdt_discover_hw(uintptr_t dtb)
 	if (hw.has_volup)
 		log_printf("fdt: volup sid=%u gpio=%x alow=%d\n",
 			   hw.volup.sid, hw.volup.gpio_base, hw.volup.active_low);
+	log_printf("ufs policy: write=%s\n", hw.ufs_write_allowed ? hw.ufs_write_part : "denied");
 }
 
 /* Header line, then the text; zero-padded to whole blocks. */
@@ -404,16 +439,16 @@ static void __attribute__((noreturn)) reset(void)
 static void wdt_off(void)
 {
 	if (hw.exynos_wdt0) {
-		uintptr_t b0 = (uintptr_t)hw.exynos_wdt0;
-		uint32_t c0 = rd32(b0);
-		wr32(b0, c0 & ~0x21U);	/* WTCON: clear ENABLE (bit 5) + RSTEN (bit 0) */
-		log_printf("wdt: exynos0 %lx con %x -> %x\n", hw.exynos_wdt0, c0, rd32(b0));
+		volatile uint32_t *w0 = (volatile uint32_t *)(uintptr_t)hw.exynos_wdt0;
+		uint32_t c0 = w0[EXYNOS_WTCON / 4u];
+		exynos_wdt_disarm_regs(w0);
+		log_printf("wdt: exynos0 %lx con %x -> %x\n", hw.exynos_wdt0, c0, w0[EXYNOS_WTCON / 4u]);
 	}
 	if (hw.exynos_wdt1) {
-		uintptr_t b1 = (uintptr_t)hw.exynos_wdt1;
-		uint32_t c1 = rd32(b1);
-		wr32(b1, c1 & ~0x21U);
-		log_printf("wdt: exynos1 %lx con %x -> %x\n", hw.exynos_wdt1, c1, rd32(b1));
+		volatile uint32_t *w1 = (volatile uint32_t *)(uintptr_t)hw.exynos_wdt1;
+		uint32_t c1 = w1[EXYNOS_WTCON / 4u];
+		exynos_wdt_disarm_regs(w1);
+		log_printf("wdt: exynos1 %lx con %x -> %x\n", hw.exynos_wdt1, c1, w1[EXYNOS_WTCON / 4u]);
 	}
 	if (!hw.wdt_base) {
 		if (!hw.exynos_wdt0 && !hw.exynos_wdt1)
@@ -428,17 +463,31 @@ static void wdt_off(void)
 
 static void wdt_arm(unsigned bite_s)
 {
-	if (!hw.wdt_base)
+	if (hw.wdt_base) {
+		uintptr_t b = (uintptr_t)hw.wdt_base;
+		log_printf("wdt: en %x sts %x bark %x bite %x\n", rd32(b + 0x08),
+			   rd32(b + 0x0c), rd32(b + 0x10), rd32(b + 0x14));
+		wr32(b + 0x08, 0);
+		wr32(b + 0x10, (bite_s - 2) * WDT_HZ);	/* bark: nobody listens */
+		wr32(b + 0x14, bite_s * WDT_HZ);
+		wr32(b + 0x04, 1);
+		wr32(b + 0x08, 1);
+		log_printf("wdt: armed, bite in %u s (en %x)\n", bite_s, rd32(b + 0x08));
 		return;
-	uintptr_t b = (uintptr_t)hw.wdt_base;
-	log_printf("wdt: en %x sts %x bark %x bite %x\n", rd32(b + 0x08),
-		   rd32(b + 0x0c), rd32(b + 0x10), rd32(b + 0x14));
-	wr32(b + 0x08, 0);
-	wr32(b + 0x10, (bite_s - 2) * WDT_HZ);	/* bark: nobody listens */
-	wr32(b + 0x14, bite_s * WDT_HZ);
-	wr32(b + 0x04, 1);
-	wr32(b + 0x08, 1);
-	log_printf("wdt: armed, bite in %u s (en %x)\n", bite_s, rd32(b + 0x08));
+	}
+	if (hw.exynos_wdt0) {
+		if (hw.exynos_wdt1)
+			exynos_wdt_disarm_regs((volatile uint32_t *)(uintptr_t)hw.exynos_wdt1);
+		volatile uint32_t *w0 = (volatile uint32_t *)(uintptr_t)hw.exynos_wdt0;
+		log_printf("wdt: exynos0 %lx con %x dat %x cnt %x\n", hw.exynos_wdt0,
+			   w0[EXYNOS_WTCON / 4u], w0[EXYNOS_WTDAT / 4u], w0[EXYNOS_WTCNT / 4u]);
+		uint32_t wtcon = 0, count = 0;
+		exynos_wdt_arm_regs(w0, cntfrq_hz(), bite_s, &wtcon, &count);
+		log_printf("wdt: exynos0 armed, bite in %u s (con %x dat %x cnt %x)\n",
+			   bite_s, w0[EXYNOS_WTCON / 4u], w0[EXYNOS_WTDAT / 4u],
+			   w0[EXYNOS_WTCNT / 4u]);
+		return;
+	}
 }
 
 void exc_handler(uint64_t slot, uint64_t *regs)
@@ -746,9 +795,18 @@ void shim_main(uintptr_t dtb)
 #endif
 
 #ifndef SHIM_SKIP_UFS
-	if (hw.ufs_base)
-		ufs_ok = !ufs_init((uintptr_t)hw.ufs_base);
-	if (ufs_ok && ramlog_ok)
+	if (hw.ufs_base) {
+#ifdef SHIM_SHOWLOG
+		const char *ufs_part = hw.ufs_write_allowed ? hw.ufs_write_part : "userdata";
+		ufs_ok = !ufs_init((uintptr_t)hw.ufs_base, ufs_part, 0);
+#else
+		if (hw.ufs_write_allowed)
+			ufs_ok = !ufs_init((uintptr_t)hw.ufs_base, hw.ufs_write_part, 1);
+		else
+			log_printf("ufs: writes disabled by device policy, skipped\n");
+#endif
+	}
+	if (ufs_ok && ramlog_ok && hw.ufs_write_allowed)
 		ramlog_rescue();
 #else
 	(void)ramlog_ok;

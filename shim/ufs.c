@@ -1,14 +1,14 @@
 /*
  * Polled UFS access for the shim, on the host ABL leaves running, gated
  * strictly on FDT discovery (`qcom,ufshc`, `google,gs101-ufs`, `samsung,exynos-ufs`,
- * or generic `jedec,ufs-*`).
+ * or generic `jedec,ufs-*`) and explicit device-pack write policy (default-deny).
  *
  * Runs with the MMU off (all memory Device, so DMA needs no cache
  * maintenance). Takes over the transfer request list with our own buffers
  * and issues one SCSI command at a time on LUN 0 with inline-crypto UTRD/PRDT
- * bits explicitly cleared. Writes are restricted to the scratch area at the
- * end of the userdata partition (ufs_scratch_*), nothing else on the device
- * is ever written.
+ * bits explicitly cleared. Writes are restricted to the scratch/rescue tail of
+ * the explicitly permitted partition (`part_name`), and refused completely when
+ * no partition is permitted or `-DSHIM_NO_UFS_WRITE` is set.
  *
  * Register layout and descriptor formats: JEDEC UFSHCI (JESD223).
  */
@@ -68,8 +68,15 @@ static inline void ufs_mb(void)
 #endif
 }
 
+#ifdef HOST_TEST_UFS_MMIO
+extern uint32_t ufs_test_rd32(uintptr_t base, uint32_t off);
+extern void ufs_test_wr32(uintptr_t base, uint32_t off, uint32_t v);
+static inline uint32_t ufs_rd(uint32_t off) { return ufs_test_rd32(ufs_base, off); }
+static inline void ufs_wr(uint32_t off, uint32_t v) { ufs_test_wr32(ufs_base, off, v); }
+#else
 static inline uint32_t ufs_rd(uint32_t off) { return *(volatile uint32_t *)(ufs_base + off); }
 static inline void ufs_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(ufs_base + off) = v; }
+#endif
 
 struct ucd {
 	uint8_t cmd[512];
@@ -82,8 +89,93 @@ static struct ucd ucd __attribute__((aligned(128)));
 static uint8_t data[XFER_BLOCKS * BLOCK] __attribute__((aligned(4096)));
 
 static int ready;
-static uint64_t part_first, part_blocks;	/* userdata, in 4K blocks */
+static int write_allowed;
+static char active_part[UFS_PART_NAME_MAX];
+static uint64_t part_first, part_blocks;	/* permitted partition, in 4K blocks */
 static uint64_t scratch_first;
+
+static int is_part_char(char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static char to_lower_ascii(char c)
+{
+	return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static int streq_ci(const char *a, const char *b)
+{
+	while (*a && *b) {
+		if (to_lower_ascii(*a++) != to_lower_ascii(*b++))
+			return 0;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+int ufs_policy_normalize_part(const char *part, char *out, uint32_t cap)
+{
+	if (out && cap)
+		out[0] = '\0';
+	if (!part || !part[0] || !out || cap < 2u)
+		return 0;
+	if (streq_ci(part, "none"))
+		return 0;
+	uint32_t len = 0;
+	while (part[len]) {
+		if (len >= UFS_PART_NAME_MAX - 1u || len >= cap - 1u || !is_part_char(part[len])) {
+			out[0] = '\0';
+			return 0;
+		}
+		out[len] = part[len];
+		len++;
+	}
+	out[len] = '\0';
+	return len > 0u ? 1 : 0;
+}
+
+int ufs_parse_bootarg_part(const char *bootargs, const char *key, char *out, uint32_t cap)
+{
+	if (out && cap)
+		out[0] = '\0';
+	if (!bootargs || !key || !key[0] || !out || cap == 0u)
+		return 0;
+	uint32_t klen = 0;
+	while (key[klen])
+		klen++;
+	int found = 0;
+	const char *p = bootargs;
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (!*p)
+			break;
+		const char *tok = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+			p++;
+		uint32_t tlen = (uint32_t)(p - tok);
+		if (tlen > klen && tok[klen] == '=') {
+			int match = 1;
+			for (uint32_t i = 0; i < klen; i++) {
+				if (tok[i] != key[i]) {
+					match = 0;
+					break;
+				}
+			}
+			if (match) {
+				const char *val = tok + klen + 1u;
+				uint32_t vlen = tlen - klen - 1u;
+				uint32_t copy = vlen < cap - 1u ? vlen : cap - 1u;
+				for (uint32_t i = 0; i < copy; i++)
+					out[i] = val[i];
+				out[copy] = '\0';
+				found = 1;
+			}
+		}
+	}
+	return found;
+}
 
 int ufs_fill_utrd_prdt(struct ufs_utrd *u, struct ufs_prdt_entry *p,
 		       uint64_t ucd_pa, uint64_t buf_pa, uint32_t len, int dir)
@@ -216,8 +308,15 @@ static uint32_t le32(const uint8_t *p)
 	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-static int find_userdata(void)
+static int find_partition(const char *want)
 {
+	if (!want || !want[0])
+		return -5;
+	uint32_t wlen = 0;
+	while (want[wlen] && wlen < UFS_PART_NAME_MAX - 1u)
+		wlen++;
+	if (wlen == 0u || want[wlen] != '\0')
+		return -5;
 	if (read_blocks(1, 1, data))
 		return -1;
 	static const char sig[] = "EFI PART";
@@ -230,17 +329,24 @@ static int find_userdata(void)
 		return -3;
 	if (read_blocks(entry_lba, (nent * esz + BLOCK - 1) / BLOCK, data))
 		return -4;
-	static const char want[] = "userdata";
 	for (uint32_t i = 0; i < nent; i++) {
 		const uint8_t *e = data + i * esz;
 		int match = 1;
-		for (int c = 0; c < 9; c++)
-			if (e[56 + 2 * c] != (uint8_t)want[c] || e[57 + 2 * c])
+		for (uint32_t c = 0; c <= wlen; c++) {
+			uint8_t exp = (c < wlen) ? (uint8_t)want[c] : 0u;
+			if (e[56 + 2 * c] != exp || e[57 + 2 * c] != 0u) {
 				match = 0;
+				break;
+			}
+		}
 		if (!match)
 			continue;
-		part_first = le64(e + 32);
-		part_blocks = le64(e + 40) - part_first + 1;
+		uint64_t first = le64(e + 32);
+		uint64_t last = le64(e + 40);
+		if (last < first)
+			return -6;
+		part_first = first;
+		part_blocks = last - first + 1;
 		return 0;
 	}
 	return -5;
@@ -281,13 +387,22 @@ static int ufs_detect_exynos(uint32_t ver, uint32_t cap, uint32_t hcpmid)
 	return 0;
 }
 
-int ufs_init(uintptr_t base)
+int ufs_init(uintptr_t base, const char *part_name, int allow_write)
 {
 	ready = 0;
+	write_allowed = 0;
 	is_exynos = 0;
+	part_first = 0;
+	part_blocks = 0;
+	scratch_first = 0;
+	active_part[0] = '\0';
 	ufs_base = base;
 	if (!ufs_base) {
 		log_printf("ufs: absent in FDT, skipped\n");
+		return -1;
+	}
+	if (!ufs_policy_normalize_part(part_name, active_part, sizeof(active_part))) {
+		log_printf("ufs: no partition allowed by policy, skipped\n");
 		return -1;
 	}
 	uint32_t ver = ufs_rd(REG_VER), cap = ufs_rd(REG_CAP);
@@ -386,20 +501,32 @@ int ufs_init(uintptr_t base)
 		log_printf("ufs: tur after ssu rc=%x key %x asc %x ascq %x\n", rc,
 			   ucd.resp[36] & 0xf, ucd.resp[46], ucd.resp[47]);
 	}
-	int prc = find_userdata();
+	int prc = find_partition(active_part);
 	if (prc) {
-		log_printf("ufs: userdata not found (%d)\n", prc);
+		log_printf("ufs: partition '%s' not found (%d)\n", active_part, prc);
 		return -1;
 	}
 	if (part_blocks < UFS_SCRATCH_TAIL + UFS_RESCUE_BLOCKS + 16) {
-		log_printf("ufs: userdata too small\n");
+		log_printf("ufs: partition '%s' too small\n", active_part);
 		return -1;
 	}
 	scratch_first = part_first + part_blocks - UFS_SCRATCH_TAIL;
 	ready = 1;
-	log_printf("ufs: userdata first=%lx blocks=%lx scratch=%lx+%x\n",
-		   part_first, part_blocks, scratch_first, UFS_SCRATCH_BLOCKS);
+#ifdef SHIM_NO_UFS_WRITE
+	(void)allow_write;
+	write_allowed = 0;
+#else
+	write_allowed = allow_write ? 1 : 0;
+#endif
+	log_printf("ufs: part='%s' first=%lx blocks=%lx scratch=%lx+%x write=%d\n",
+		   active_part, part_first, part_blocks, scratch_first, UFS_SCRATCH_BLOCKS,
+		   write_allowed);
 	return 0;
+}
+
+int ufs_write_is_allowed(void)
+{
+	return ready && write_allowed;
 }
 
 /*
@@ -423,8 +550,8 @@ static int write_lba(uint64_t lba, uint32_t count, const void *buf);
 /* Write count blocks to the scratch area, then flush the device cache. */
 int ufs_scratch_write(uint32_t idx, uint32_t count, const void *buf)
 {
-	if (!ready || count == 0 || count > XFER_BLOCKS || idx >= UFS_SCRATCH_BLOCKS ||
-	    count > UFS_SCRATCH_BLOCKS - idx)
+	if (!ready || !write_allowed || count == 0 || count > XFER_BLOCKS ||
+	    idx >= UFS_SCRATCH_BLOCKS || count > UFS_SCRATCH_BLOCKS - idx)
 		return -1;
 	return write_lba(scratch_first + idx, count, buf);
 }
@@ -432,8 +559,8 @@ int ufs_scratch_write(uint32_t idx, uint32_t count, const void *buf)
 /* Write count blocks to the rescue area just below the scratch area. */
 int ufs_rescue_write(uint32_t idx, uint32_t count, const void *buf)
 {
-	if (!ready || count == 0 || count > XFER_BLOCKS || idx >= UFS_RESCUE_BLOCKS ||
-	    count > UFS_RESCUE_BLOCKS - idx)
+	if (!ready || !write_allowed || count == 0 || count > XFER_BLOCKS ||
+	    idx >= UFS_RESCUE_BLOCKS || count > UFS_RESCUE_BLOCKS - idx)
 		return -1;
 	return write_lba(scratch_first - UFS_RESCUE_BLOCKS + idx, count, buf);
 }
@@ -444,6 +571,8 @@ static int write_lba(uint64_t lba, uint32_t count, const void *buf)
 	(void)lba; (void)count; (void)buf;
 	return -1;
 #endif
+	if (!ready || !write_allowed)
+		return -1;
 	if (lba < part_first || lba + count > part_first + part_blocks)
 		return -1;
 	vcopy(data, buf, count * BLOCK);

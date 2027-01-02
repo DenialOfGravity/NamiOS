@@ -157,6 +157,27 @@ int adt_board_u32_triple(uintptr_t adt, uint32_t adt_size, const char *prop_name
 	return 0;
 }
 
+int adt_board_str(uintptr_t adt, uint32_t adt_size, const char *prop_name,
+		  char *out, uint32_t cap)
+{
+	if (!out || cap == 0)
+		return 0;
+	out[0] = '\0';
+	uint32_t len = 0;
+	if (!adt_read_chosen_child_prop(adt, adt_size, "nami-board", prop_name, out, cap, &len))
+		return 0;
+	if (len >= cap) {
+		/* Allow exact-cap string only if its trailing byte is NUL. */
+		if (len > cap || out[cap - 1] != '\0') {
+			out[0] = '\0';
+			return 0;
+		}
+	} else {
+		out[len] = '\0';
+	}
+	return 1;
+}
+
 static void memmove_dev(uintptr_t dst, uintptr_t src, uint32_t len)
 {
 	if (dst == src || len == 0)

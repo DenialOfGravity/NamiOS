@@ -63,13 +63,19 @@ eval "$(python3 - "$DEV_TOML" <<'PY'
 import os, shlex, sys, tomllib
 
 path = sys.argv[1]
-boot = {}
+doc = {}
 if os.path.isfile(path):
     with open(path, 'rb') as f:
-        boot = tomllib.load(f).get('boot') or {}
+        doc = tomllib.load(f)
+boot = doc.get('boot') or {}
+storage = doc.get('storage') or {}
 
 def emit(k, v):
     print(f"{k}={shlex.quote(str(v))}")
+
+ufs_part = str(storage.get("shim_ufs_write_partition") or "").strip()
+if ufs_part.lower() == "none":
+    ufs_part = ""
 
 emit("BOOT_HDR_VER", boot.get("header_version", "3"))
 emit("BOOT_PART_SIZE", boot.get("partition_size", 100663296))
@@ -77,6 +83,7 @@ emit("BOOT_EMBED_PAYLOAD", "1" if boot.get("embed_payload", False) else "0")
 emit("BOOT_OS_VER", boot.get("os_version", "14.0.0"))
 emit("BOOT_OS_PATCH", boot.get("os_patch_level", "2023-11"))
 emit("BOOT_CMDLINE", boot.get("header_cmdline", "console=null"))
+emit("BOOT_UFS_WRITE_PART", ufs_part)
 emit("BOOT_AVB_FOOTER", "1" if boot.get("avb_footer", True) else "0")
 emit("BOOT_AVB_NAME", boot.get("avb_partition_name", "boot"))
 emit("BOOT_COMPRESS", boot.get("kernel_compression", "lz4"))
@@ -172,13 +179,24 @@ elif [ "$KERNEL_RAW" != "out/Image" ]; then
 	KERNEL_BIN="out/Image.embedded.lz4"
 fi
 
+# Probe-only images carry no payload ADT: pass the device pack's explicit UFS write
+# partition via boot image cmdline (leaving out/Image and out/Image.lz4 board-agnostic
+# and default-deny). Unknown/empty packs omit the arg -> zero UFS writes.
+EFFECTIVE_CMDLINE="$BOOT_CMDLINE"
+if [ -z "${1:-}" ] && [ -n "$BOOT_UFS_WRITE_PART" ]; then
+	case "${SHIM_CFLAGS:-}" in
+	*SHIM_NO_UFS_WRITE*|*SHIM_SKIP_UFS*) ;;
+	*) EFFECTIVE_CMDLINE="${EFFECTIVE_CMDLINE:+$EFFECTIVE_CMDLINE }nami.shim_ufs_write=$BOOT_UFS_WRITE_PART" ;;
+	esac
+fi
+
 OUT=${2:-out/shim-boot.img}
 MK_ARGS=(
 	--header_version "$BOOT_HDR_VER"
 	--kernel "$KERNEL_BIN"
 	--os_version "$BOOT_OS_VER"
 	--os_patch_level "$BOOT_OS_PATCH"
-	--cmdline "$BOOT_CMDLINE"
+	--cmdline "$EFFECTIVE_CMDLINE"
 	-o "$OUT"
 )
 if [ "$BOOT_HDR_VER" != "4" ] || [ "$BOOT_EMBED_PAYLOAD" != "1" ]; then

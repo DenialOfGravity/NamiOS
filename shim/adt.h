@@ -22,6 +22,9 @@ int adt_board_u32_cells(uintptr_t adt, uint32_t adt_size, const char *prop_name,
 			uint32_t *a, uint32_t *b);
 int adt_board_u32_triple(uintptr_t adt, uint32_t adt_size, const char *prop_name,
 			 uint32_t *a, uint32_t *b, uint32_t *c);
+/* Read a NUL-terminated string property from `/chosen/nami-board`. Returns 1 if present (even if empty). */
+int adt_board_str(uintptr_t adt, uint32_t adt_size, const char *prop_name,
+		  char *out, uint32_t cap);
 
 /*
  * Update an existing property (in-place when aligned size matches) or insert a new

@@ -241,6 +241,60 @@ int fdt_chosen_u32_triple(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t
 	return 0;
 }
 
+int fdt_chosen_str(uintptr_t fdt, const char *prop, char *out, uint32_t cap)
+{
+	if (!out || cap == 0 || !prop || !prop[0])
+		return 0;
+	out[0] = '\0';
+	uintptr_t p, end, strings, str_end;
+	if (!fdt_bounds(fdt, &p, &end, &strings, &str_end))
+		return 0;
+	int depth = 0, in_chosen = 0;
+
+	while (p + 4 <= end) {
+		uint32_t tok = be32(p);
+		p += 4;
+		switch (tok) {
+		case FDT_BEGIN_NODE: {
+			uintptr_t name = p;
+			depth++;
+			in_chosen = (depth == 2 && streq_dev(name, end, "chosen"));
+			p = align4(skip_str_bounded(p, end));
+			break;
+		}
+		case FDT_END_NODE:
+			if (in_chosen)
+				return 0;
+			if (depth > 0)
+				depth--;
+			break;
+		case FDT_PROP: {
+			if (p + 8 > end)
+				return 0;
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (len > end - val)
+				return 0;
+			if (in_chosen && nameoff < str_end - strings &&
+			    streq_dev(strings + nameoff, str_end, prop)) {
+				uint32_t copy = len < cap - 1 ? len : cap - 1;
+				for (uint32_t i = 0; i < copy; i++)
+					out[i] = (char)rd_u8(val + i);
+				out[copy] = '\0';
+				return 1;
+			}
+			p = align4(val + len);
+			break;
+		}
+		case FDT_NOP:
+			break;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}
+
 /* --- Structured single-pass tree walker with ancestor cells/ranges --- */
 
 struct fdt_level {

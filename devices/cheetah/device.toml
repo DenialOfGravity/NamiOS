@@ -114,6 +114,7 @@ backlight_node = true
 
 [storage]
 ab_backend = "none"         # non-Qualcomm A/B metadata; keep disabled until verified
+shim_ufs_write_partition = "" # Android owns userdata on cheetah; zero shim UFS writes
 
 [boot]
 fish = "cheetah"
@@ -174,6 +175,7 @@ board_only_addrs = [
     "splash_fb",
     "cmu_peric0",
     "cmu_peric1",
+    "klog_ll",
 ]
 
 [soc.addrs]
@@ -235,6 +237,10 @@ nfc_i2c = 0x10970000        # /hsi2c@10970000 (ST21NFC/ST54J + Cirrus CS40L26A h
 haptic_i2c = 0x10970000     # /hsi2c@10970000 (Cirrus Logic CS40L26A haptics @0x43, 400 kHz, rst gpp24[3])
 chg_i2c = 0x10d60000        # /hsi2c@10D60000 (MAX77759 charger/FG/TCPC + PCA9468)
 ramoops = 0xfd3ff000        # /reserved-memory/ramoops_mem@fd3ff000 (0x400000)
+# Reset-surviving 4 MiB LASTLOG carve-out (2x 2 MiB rings, core/nami_log.c, SYS-84):
+# 0xfcc00000..0xfd000000 sits in low DRAM (warm-reset-retained bank), 14.86 MiB above early_fb
+# end (0xfbd24000) and 3.94 MiB below dss_log_reserved@fd3f0000 / ramoops_mem@fd3ff000.
+klog_ll = 0xfcc00000
 
 # GS201 GIC interrupt IDs (GIC INTID = SPI number + 32), verified from merged Cheetah MP DTB.
 [soc.irqs]
